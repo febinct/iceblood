@@ -1,0 +1,154 @@
+/// Staging for SQL issued by native callbacks. A read-only outer statement
+/// can adopt the resulting transaction. A caller which is itself modifying
+/// tables has its own pending commit and must not have it replaced.
+namespace engine
+
+/// The first ordinary table or schema in a session without a catalog
+/// allocates a private database, using the same storage as ATTACH ':memory:'.
+priv fn nested_database(mut lake: Lake, s: sql.Statement, dir: str) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if lake.root.len() > 0 || lake.rest.len() > 0 || lake.chosen.len() > 0 { return }
+    match s {
+        .CreateTable { make } if !make.temp && lake.in_folder(make.name) is .None && !is_place(make.name) => {}
+        .CreateSchema { name, .. } if lake.space_in_folder(name) is .None => {}
+        _ => return,
+    }
+    lake.attach_memory(catalog.USUAL_NAME, false, dir)?
+    lake.use_path([catalog.USUAL_NAME.clone()])?
+}
+
+priv fn allow_nested(key: u64) fails { Error } {
+    let (lease, queries) = hold_nested(key)?
+    let n = queries.frames.len()
+    if n > 0 { queries.frames[n - 1].writable = true }
+    std.hot.box_restore(move lease, move queries)
+}
+
+/// The host couldn't deliver a result (for example, its vectors were too
+/// large). Never commit a write for which the caller got an error.
+pub fn abort_nested(key: u64) {
+    let held: Result<(std.hot.BoxLease<NestedQueries>, NestedQueries), Error> = try hold_nested(key)
+    let .Ok(pair) = move held else { return }
+    let (lease, queries) = move pair
+    let n = queries.frames.len()
+    if n > 0 && queries.frames[n - 1].dirty { queries.frames[n - 1].aborted = true }
+    std.hot.box_restore(move lease, move queries)
+}
+
+priv fn nested_files(l: Lake) -> Vec<ledger.Open> {
+    let .Some(t) = l.turn else { return [] }
+    let out = [o.clone() for (_, o) in t.changed]
+    for d in t.dropped { out.push(d.open.clone()) }
+    move out
+}
+
+priv fn discard_nested(staged: Lake, old: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    ledger.forget_held(nested_files(staged), pool, nested_files(old))
+    if staged.temps.dir.len() == 0 { return }
+    if staged.turn is .Some(t) {
+        let saved: u64 = if old.turn is .Some(before) { before.schemas.len() } else { 0 }
+        undo_schemas(t, saved)
+    }
+    if staged.temps.dir != old.temps.dir {
+        std.sys.Fs.remove_tree(staged.temps.dir) catch { std.sys.IoError { .. } => return }
+    } else {
+        // The session removes anything that couldn't be reclaimed now.
+        for i in old.temps.made..staged.temps.made {
+            std.sys.Fs.remove_tree("${staged.temps.dir}/${i + 1}") catch { std.sys.IoError { .. } => continue }
+        }
+    }
+}
+
+/// Commit an implicit transaction only after the caller has succeeded.
+/// Otherwise transfer the pending writes, including the original BEGIN's
+/// rollback state. Leave the caller's workers, logs and scan caches alone.
+priv fn publish_nested(mut lake: Lake, key: u64, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let (lease, queries) = hold_nested(key)?
+    let n = queries.frames.len()
+    if n == 0 || !queries.frames[n - 1].dirty {
+        std.hot.box_restore(move lease, move queries)
+        return
+    }
+    if queries.frames[n - 1].aborted {
+        std.hot.box_restore(move lease, move queries)
+        fail said("failed to return a nested SQL result")
+    }
+    let staged = std.mem.replace<Lake>(mut queries.frames[n - 1].lake, Lake.empty())
+    queries.frames[n - 1].dirty = false
+    std.hot.box_restore(move lease, move queries)
+    if staged.rest.len() > 0 { nested_grants(key, pool, false)? }
+    if !lake.in_turn() {
+        staged.end(true, pool) catch { e => {
+            if e is .Ledger { error: .Unsure { .. } | .Partly { .. } } {
+                // Files might be live. Reserve their names until session close.
+                lake.temps.dir = std.mem.take(mut staged.temps.dir)
+                lake.temps.made = staged.temps.made
+            } else { discard_nested(staged, lake, pool) }
+            fail e
+        } }
+    }
+    staged.kept.sequences = std.mem.take(mut lake.kept.sequences)
+    lake.turn = std.mem.take(mut staged.turn)
+    lake.kept = std.mem.replace<sql.Kept>(mut staged.kept, sql.Kept {})
+    lake.temps = std.mem.replace<Temps>(mut staged.temps, Temps {})
+    lake.folders = std.mem.take(mut staged.folders)
+    lake.root = std.mem.take(mut staged.root)
+    lake.inside = std.mem.take(mut staged.inside)
+    lake.space = std.mem.take(mut staged.space)
+    lake.others = std.mem.take(mut staged.others)
+    lake.chosen = std.mem.take(mut staged.chosen)
+    lake.path_given = std.mem.take(mut staged.path_given)
+    lake.mounts = std.mem.take(mut staged.mounts)
+    lake.rest = std.mem.take(mut staged.rest)
+    lake.restart()
+}
+
+priv fn nested_writer(key: u64) -> std.sync.Shared<std.sync.Mutex<()>> fails { Error } {
+    let (lease, queries) = hold_nested(key)?
+    let n = queries.frames.len()
+    if n == 0 || !queries.frames[n - 1].writable {
+        std.hot.box_restore(move lease, move queries)
+        fail said("nested SQL writes require an executing query")
+    }
+    let writer = queries.writer.share()
+    std.hot.box_restore(move lease, move queries)
+    move writer
+}
+
+/// A writer refreshes its snapshot *after* waiting. Never hold a handle
+/// lease here: binding needs it to share snapshots with other readers.
+priv fn write_nested(text: str, parts: Vec<(u64, str)>, key: u64, pool: objstore.Pool, limits: Limits, values: Vec<Value>) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let (old, _, _) = nested_snapshot(key)?
+    if old.nested_pins != key { fail said("the nested SQL statement has finished") }
+    if !old.writes || !old.follows || old.turn is .Some(t) && t.reads { fail said("nested SQL cannot change a read-only session or transaction") }
+    let own = nested_reader(old.clone(), pool, true)
+    if !own.in_turn() { own.begin(false)? }
+    let answer = nested_batch(text, parts, mut own, pool, limits, values) catch { e => {
+        discard_nested(own, old, pool)
+        fail e
+    } }
+    let held: Result<(std.hot.BoxLease<NestedQueries>, NestedQueries), Error> = try hold_nested(key)
+    match move held {
+        .Ok(pair) => {
+            let (lease, queries) = move pair
+            let n = queries.frames.len()
+            if n == 0 {
+                std.hot.box_restore(move lease, move queries)
+                answer.close()
+                discard_nested(own, old, pool)
+                fail said("the nested SQL statement has finished")
+            }
+            own.kept.sequences = old.kept.sequences.clone()
+            queries.frames[n - 1].lake = move own
+            queries.frames[n - 1].dirty = true
+            std.hot.box_restore(move lease, move queries)
+        }
+        .Err(e) => {
+            answer.close()
+            discard_nested(own, old, pool)
+            fail e
+        }
+    }
+    move answer
+}

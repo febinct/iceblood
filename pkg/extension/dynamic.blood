@@ -70,26 +70,43 @@ priv fn bind_schema(f: NativeFunction, args: Vec<Column>, present: u64, state: u
     check_arguments(f, args, 1)?
     let t = at<NativeDynamic>(f.user).read()
     check_presence(args, t.optional, present)?
+    invoke_schema(f, if state == 0 { f.scalar } else { f.init }, t.user, args, present, state, mut initialized)?
+}
+
+priv fn raw_resolve(address: u64, args: Vec<Column>, constants: u64) -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
+    let f = at<NativeFunction>(address).read()
+    if f.flags & RESOLVE_SCALAR == 0 { fail .Message { what: "expected a scalar resolver" } }
+    check_arguments(f, args, 1)?
+    if constants >> args.len() != 0 { fail .Message { what: "invalid constant argument mask" } }
+    let initialized: bool = false
+    invoke_schema(f, f.init, f.user, args, constants, 0, mut initialized)?
+}
+
+/// Dynamic scans and scalar resolvers share the borrowed one-row schema frame.
+priv fn invoke_schema(f: NativeFunction, callback: u64, user: u64, args: Vec<Column>, mask: u64, state: u64, mut initialized: bool) -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
     let start: u64 = FRAME_BYTES + SCHEMA_BYTES + 8
-    let head: u64 = start + extra_size(args)?
+    let extra: u64 = if args.len() == 0 { 0 } else { extra_size(args[0].supplemental)? }
+    let head: u64 = start + extra
     let (p, _) = arguments(args, 1, head, 0)?
     defer CallApi.free(at<u8>(p))
     let out: u64 = p + FRAME_BYTES
     let other: u64 = out + SCHEMA_BYTES
-    at<u64>(other).write(present)
+    at<u64>(other).write(mask)
     let frame = NativeCall {
         count: 1, argc: f.argc, args: if f.argc == 0 { 0 } else { p + head },
-        out, state, other, user: t.user, error: p + CALL_BYTES,
+        out, state, other, user, error: p + CALL_BYTES,
     }
-    extra_types(args, p + start, mut frame)
+    if extra != 0 { extra_types(args[0].supplemental, p + start, mut frame) }
     at<NativeCall>(p).write(frame)
-    let status: i32 = CallApi.invoke(if state == 0 { f.scalar } else { f.init }, p)
+    let status: i32 = CallApi.invoke(callback, p)
     let done = at<NativeCall>(p).read()
     defer { if done.release != 0 { CallApi.release(done.release, done.owner) } }
     if status != 1 { fail call_error(p + CALL_BYTES) }
     initialized = state != 0
     if done.out != out { fail .Message { what: "extension replaced its table schema" } }
-    read_schema(at<NativeSchema>(out).read(), descriptor_text(f.name, "function name")?)?
+    let s = at<NativeSchema>(out).read()
+    if f.flags & RESOLVE_SCALAR != 0 && s.count != 1 { fail .Message { what: "scalar resolver must return one column" } }
+    read_schema(s, descriptor_text(f.name, "function name")?)?
 }
 
 /// Only an open cursor owns native state. Keep the copied registry beside

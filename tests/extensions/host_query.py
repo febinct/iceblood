@@ -2,22 +2,31 @@
 
 import json
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 
 from check import cli
 
 
-def script(binary, plugin, statements, expected):
+def script(binary, plugin, statements, expected, *, workers=1, options=(), error=None):
     # Run every statement in one session. Only the probes project 'id'.
     sql = "; ".join(statements)
     # --no-init skips init.sql but still permits a catalog from the environment.
     env = os.environ.copy()
     env.pop("ICEBERG_CATALOG_URI", None)
-    result = subprocess.run([binary, "--no-init", "--workers", "1", "--mode", "jsonlines",
-                             "--extension", plugin, sql], env=env, text=True, capture_output=True, timeout=30)
+    command = [binary, "--no-init", "--workers", str(workers), "--mode", "jsonlines",
+               *options, "--extension", plugin]
+    # Continue after a failed statement to inspect the same session.
+    if error:
+        text = ".bail off\n" + ";\n".join(statements) + ";\n"
+    else:
+        text = None
+        command.append(sql)
+    result = subprocess.run(command, input=text, env=env, text=True, capture_output=True, timeout=30)
     rows = [tuple(row.values()) for row in map(json.loads, result.stdout.splitlines()) if "id" in row]
-    if result.returncode or rows != expected:
-        raise AssertionError(f"{sql}\nexpected {expected!r}\nexit {result.returncode}\n"
+    if result.returncode != int(bool(error)) or (error and error not in result.stderr) or rows != expected:
+        raise AssertionError(f"{sql}\nexpected {expected!r}, error {error!r}\nexit {result.returncode}\n"
                              f"{result.stderr}\n{result.stdout}")
     return result
 
@@ -26,20 +35,36 @@ def table(sql):
     return "host_rows('" + sql.replace("'", "''") + "')"
 
 
-def checks(binary, library):
-    failed = cli(binary, f"{library}=select missing_at_startup")(
-        "select 1", error="there is no column missing_at_startup")
-    if "host_query close:" in failed.stderr:
-        raise AssertionError(f"closed a rejected extension\n{failed.stderr}")
+def read(sql):
+    return "select * from " + table(sql)
 
+
+def released(result):
+    if result.stderr.count("host_query close: 0 live") != 1:
+        raise AssertionError(f"unreleased query results\n{result.stderr}")
+
+
+def checks(binary, library):
     callbacks(binary, library)
+    with tempfile.TemporaryDirectory() as tmp:
+        options = ("--temp", tmp)
+        startup = "create temp table boot as select 42::bigint as id, 'OK' as label; "
+        failed = cli(binary, f"{library}={startup}select missing_at_startup", options=options)(
+            "select 1", error="there is no column missing_at_startup")
+        if "host_query close:" in failed.stderr:
+            raise AssertionError(f"closed a rejected extension\n{failed.stderr}")
+        plugin = f"{library}={startup}create temp view ready as from boot; select * from ready"
+        released(script(binary, plugin, [
+            "select * from ready", read("update boot set id = id + 1 returning id, label"),
+            "select * from ready",
+        ], [(42, "OK"), (43, "OK"), (43, "OK")], options=options))
+        writes(binary, library, options)
+        if files := list(Path(tmp).iterdir()):
+            raise AssertionError(f"leaked temporary storage: {files}")
 
 
 def callbacks(binary, library):
     run = cli(binary, library, lifecycle=("host_query",))
-
-    def read(sql):
-        return "select * from " + table(sql)
 
     # Reuse one SQL string before, during and after an uncommitted change.
     rows = read("select id, label from items order by id nulls last")
@@ -66,8 +91,7 @@ def callbacks(binary, library):
         (1, "café"), (2, None), (None, ""),
         (0, "inventory.main"), (0, "inventory.stock"),
     ])
-    if p.stderr.count("host_query close: 0 live") != 1:
-        raise AssertionError(f"unreleased query results\n{p.stderr}")
+    released(p)
 
     run(read("select 1::bigint as id, '' as label where false"), [])
     many = table("select i as id, 'a' || chr(0) || 'b' as label from range(9001) t(i)")
@@ -79,6 +103,61 @@ def callbacks(binary, library):
     run(read("select 1::bigint as id"), error="expected id BIGINT and label VARCHAR")
     run(read("select missing_in_callback"), error="there is no column missing_in_callback")
     run(read("select * from host_rows('select 1')"), error="there is no table function host_rows")
-    run("create temp table items(id bigint); " + read("insert into items values (1)"), error="read-only")
-    run(read("select 1; create temp table items(id bigint)"), error="end of the statement")
+    run("create macro recur() as host_batch(); " + read("select recur()"),
+        error="there is no function host_batch")
     run("create sequence s; " + read("select nextval('s')"), error="no sequence called s")
+    for statement in ("begin", "commit", "rollback"):
+        run("begin; " + read(statement), error="nested SQL cannot control the transaction")
+    run("create temp table items(id bigint); begin transaction read only; " +
+        read("insert into items values (1)"), error="nested SQL cannot change a read-only session or transaction")
+
+
+def writes(binary, library, options):
+    rows = "select id, label from items order by id"
+    released(script(binary, library, [
+        read("create temp table items(id bigint, label varchar); insert into items values (1, 'a;b'); " + rows),
+        rows, "begin", "insert into items values (2, 'outer')",
+        read("update items set label = 'inner' where id = 2 returning id, label"),
+        rows, "rollback", rows,
+        "begin", read("insert into items values (3, 'keep') returning id, label"), "commit", rows,
+        read("delete from items where id = 1 returning id, label"), rows,
+        read("attach ':memory:' as scratch; create table scratch.t as from items; select * from scratch.t"),
+        "select * from scratch.t",
+    ], [
+        (1, "a;b"), (1, "a;b"), (2, "inner"), (1, "a;b"), (2, "inner"), (1, "a;b"),
+        (3, "keep"), (1, "a;b"), (3, "keep"), (1, "a;b"), (3, "keep"), (3, "keep"), (3, "keep"),
+    ], options=options))
+
+    # Distinguish failure in nested SQL, rejection of its successful result
+    # by the callback, and failure to export an otherwise valid result.
+    setup = "create temp table items as select 5::bigint as id, 'before' as label"
+    for last, message in [
+        ("select bad_after_write", "there is no column bad_after_write"),
+        ("select id from items", "expected id BIGINT and label VARCHAR"),
+        ("select i as id, repeat('x', 1024) as label from range(4096) t(i)",
+         "nested SQL result exceeds the extension memory limit"),
+    ]:
+        released(script(binary, library, [
+            setup, read("delete from items; " + last), rows,
+        ], [(5, "before")], error=message, options=(*options, "--memory", "16")))
+
+    # COMMIT after callback failure must also discard earlier caller writes.
+    failed = script(binary, library, [
+        setup, "begin", "insert into items values (8, 'pending')",
+        read("delete from items; select 1 as bad_schema"), "commit", rows,
+    ], [(5, "before")], error="expected id BIGINT and label VARCHAR", options=options)
+    released(failed)
+    if "nothing was committed" not in failed.stderr:
+        raise AssertionError(f"expected aborted transaction\n{failed.stderr}")
+
+    # The nested write and its callback succeed. Only the outer query fails.
+    changed = table("update items set id = 6 returning id, label")
+    released(script(binary, library, [
+        setup, f"select error('outer saw ' || id) from {changed}", rows,
+    ], [(5, "before")], error="outer saw 6", options=options))
+
+    released(script(binary, library, [
+        "create temp table batches(n bigint)",
+        "select sum(host_batch()) as id from range(4096)",
+        "select sum(n) as id, count(*) > 1 as concurrent from batches",
+    ], [(4096,), (4096, True)], workers=2, options=options))

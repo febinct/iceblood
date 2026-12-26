@@ -46,6 +46,7 @@ struct DisabledLogger {
 std::shared_ptr<void> make_config_services(Module &);
 void check_config_services(Module &, void *services);
 void *database_logger(Module &);
+void *http_provider(Module &);
 // SettingScope values GLOBAL (0), LOCAL (1) or INVALID (3).
 uint8_t lookup_setting(Module &, const std::string &, Value &, void *client = nullptr);
 }

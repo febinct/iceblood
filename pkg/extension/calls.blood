@@ -269,17 +269,15 @@ priv fn arguments(args: Vec<Column>, count: u64, head: u64, output: u64) -> (u64
 }
 
 /// The optional ib_call_with_types suffix borrows the same frame as args.
-priv fn extra_size(args: Vec<Column>) -> u64 fails { Error } {
-    if args.len() == 0 { return 0 }
+priv fn extra_size(types: Vec<Shape>) -> u64 fails { Error } {
     let room: u64 = MAX_SCHEMA_BYTES
-    schema_room(mut room, SHAPE_BYTES * args[0].supplemental.len())?
-    for shape in args[0].supplemental { field_bytes(shape.fields, mut room)? }
+    schema_room(mut room, SHAPE_BYTES * types.len())?
+    for shape in types { field_bytes(shape.fields, mut room)? }
     (MAX_SCHEMA_BYTES - room + 7) / 8 * 8
 }
 
-priv fn extra_types(args: Vec<Column>, start: u64, mut frame: NativeCall) needs { CallApi, std.Unsafe } {
-    if args.len() == 0 || args[0].supplemental.len() == 0 { return }
-    let types: view Vec<Shape> = args[0].supplemental
+priv fn extra_types(types: Vec<Shape>, start: u64, mut frame: NativeCall) needs { CallApi, std.Unsafe } {
+    if types.len() == 0 { return }
     frame.type_count = types.len()
     frame.types = start
     let ptr: u64 = start + SHAPE_BYTES * types.len()
@@ -293,11 +291,12 @@ priv fn extra_types(args: Vec<Column>, start: u64, mut frame: NativeCall) needs 
 }
 
 /// Only scalar and finalize have an output. The others return an empty column.
-priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>, extra: Vec<Shape> = []) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let output: bool = room is .Some(_)
     let constants: bool = f.flags & CONSTANT_ARGUMENTS != 0
     let start: u64 = if constants { FRAME_BYTES + 8 } else { FRAME_BYTES }
-    let head: u64 = start + extra_size(args)?
+    let types: view Vec<Shape> = if args.len() == 0 { extra } else { args[0].supplemental }
+    let head: u64 = start + extra_size(types)?
     let (p, cursor) = arguments(args, count, head, if output { f.result } else { 0 })?
     defer CallApi.free(at<u8>(p))
     if constants { at<u64>(p + FRAME_BYTES).write(other) }
@@ -309,7 +308,7 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
         count, argc: args.len(), args: if args.len() == 0 { 0 } else { vectors },
         out: result, state, other: if constants { p + FRAME_BYTES } else { other }, user: f.user, error: p + CALL_BYTES,
     }
-    extra_types(args, p + start, mut frame)
+    extra_types(types, p + start, mut frame)
     at<NativeCall>(p).write(frame)
     let status: i32 = CallApi.invoke(callback, p)
     let done: NativeCall = at<NativeCall>(p).read()
@@ -327,12 +326,15 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
     read_result(out, count)?
 }
 
-priv fn raw_scalar(address: u64, args: Vec<Column>, count: u64, room: BatchRoom, constants: u64) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_scalar(address: u64, args: Vec<Column>, count: u64, room: BatchRoom, constants: u64, result: u64, extra: Vec<Shape>) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
     check_arguments(f, args, count)?
     let mask: u64 = if f.flags & CONSTANT_ARGUMENTS == 0 { 0 } else { constants }
     if mask >> args.len() != 0 { fail .Message { what: "invalid constant argument mask" } }
-    invoke(f, f.scalar, 0, mask, args, count, .Some(room))?
+    // Modify only our stack copy. Concurrent bindings of this overload may differ.
+    if f.flags & RESOLVE_SCALAR != 0 { f.result = checked_type(result, "scalar result", 1024)? }
+    else if result != 0 { fail .Message { what: "unexpected scalar result type" } }
+    invoke(f, f.scalar, 0, mask, args, count, .Some(room), extra)?
 }
 
 /// A failed batch can leave no memory for cleanup. Reserve the destroy frame

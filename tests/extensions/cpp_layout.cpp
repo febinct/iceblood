@@ -2,6 +2,13 @@
 // Compile with -fno-access-control -Wno-invalid-offsetof and IB_DUCKDB_PATCH=0 or 1.
 #include "../../extensions/duckdb/cpp/registration.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/main/http/http_transport_manager.hpp"
+#include "duckdb/main/http/http_retry_budget.hpp"
+#include "duckdb/function/cast/default_casts.hpp"
+#include "duckdb/common/types/type_manager.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/parallel/task_scheduler_pool.hpp"
 #include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
@@ -25,6 +32,7 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
@@ -66,6 +74,55 @@ static_assert(uint8_t(CatalogType::TYPE_ENTRY) == 8);
 SIZE(ColumnDefinition, 208);
 SIZE(ColumnList, 112);
 SIZE(CatalogEntryLookup, 144);
+SIZE(ResolveScalarFunctionTypesInput, 48);
+SIZE(StatementProperties, 136);
+SIZE(StatementProperties::ModificationInfo, 32);
+FIELD(StatementProperties, modified_databases, 56);
+SIZE(FunctionModifiedDatabasesInput, 16);
+FIELD(ScalarFunctionCallbacks, get_modified_databases, 88);
+SIZE(FunctionBindExpressionInput, 32);
+FIELD(FunctionBindExpressionInput, bind_data, 16);
+FIELD(FunctionBindExpressionInput, children, 24);
+FIELD(TableFunction, bind_replace, 184);
+FIELD(TableFunction, bind_operator, 192);
+FIELD(LogicalOperator, type, 8);
+FIELD(LogicalOperator, children, 16);
+FIELD(LogicalOperator, expressions, 40);
+FIELD(LogicalProjection, table_index, 104);
+static_assert(uint8_t(LogicalOperatorType::LOGICAL_PROJECTION) == 1 && uint8_t(LogicalOperatorType::LOGICAL_DUMMY_SCAN) == 29);
+SIZE(BoundCastInfo, patch ? 40 : 32);
+SIZE(BindCastInput, patch ? 40 : 32);
+SIZE(CastParameters, 64);
+SIZE(CastFunctionSet, 96);
+SIZE(TypeManager, 16);
+FIELD(TaskScheduler, pools, 56);
+FIELD(TaskSchedulerPool, current_thread_count, 72);
+SIZE(HTTPParams, patch ? 320 : 312);
+FIELD(HTTPParams, http_util, patch ? 256 : 248);
+FIELD(HTTPParams, keep_alive, patch ? 56 : 44);
+SIZE(HTTPResponse, 256);
+SIZE(HTTPHeaders, 112);
+SIZE(BaseRequest, 304);
+FIELD(BaseRequest, params, 216);
+FIELD(GetRequestInfo, content_handler, 304);
+SIZE(PutRequestInfo, patch ? 352 : 328);
+SIZE(PostRequestInfo, 360);
+SIZE(HTTPTransportConfig, 112);
+SIZE(HTTPClientPool::ClientBucket, 240);
+SIZE(HTTPTransportManager, 280);
+SIZE(HTTPClient, 40);
+SIZE(HTTPUtil, 112);
+SIZE(HTTPRetryQuota, 64);
+FIELD(HTTPRetryQuota, capacity, 48);
+FIELD(HTTPRetryQuota, last_used_ms, 56);
+FIELD(HTTPUtil, retry_quotas, 56);
+FIELD(DBConfigOptions, http_proxy, 624);
+static_assert(HTTPProxyPasswordSetting::SettingIndex == (patch ? 91 : 89));
+static_assert(HTTPProxyUsernameSetting::SettingIndex == (patch ? 92 : 90));
+#if IB_DUCKDB_PATCH
+static_assert(HTTPRetryQuotaThrottledSetting::SettingIndex == 93);
+static_assert(HTTPRetryThrottledWaitMsSetting::SettingIndex == 94);
+#endif
 SIZE(Identifier, 32);
 FIELD(Identifier, value, 0);
 SIZE(vector<Identifier>, 24);
@@ -162,6 +219,14 @@ FIELD(ClientContext, client_data, patch ? 576 : 552);
 FIELD(ClientContext, connection_id, patch ? 816 : 792);
 FIELD(ClientConfig, user_settings, 264);
 SIZE(ClientData, 168);
+FIELD(ClientData, profiler, 0);
+FIELD(ClientConfig, enable_profiler, 0);
+SIZE(QueryProfiler, patch ? 528 : 368);
+FIELD(QueryProfiler, context, 0);
+FIELD(QueryProfiler, running, 8);
+FIELD(QueryProfiler, query_metrics, patch ? 96 : 88);
+FIELD(QueryMetrics, bytes_read, 64);
+FIELD(QueryProfiler, is_explain_analyze, patch ? 520 : 360);
 FIELD(ClientData, default_database, 104);
 FIELD(ClientData, file_opener, 136);
 FIELD(ClientData, client_file_system, 144);
@@ -387,6 +452,10 @@ int main() {
              SLOT(SecretManager::PersistentSecretsEnabled, 4) &&
              SLOT(Logger::ShouldLog, 2) &&
              SLOT(Catalog::LookupSchema, 9) &&
+             SLOT(FileOpener::GetHTTPUtil, 6) &&
+             SLOT(TableRef::ToString, 2) &&
+             SLOT(BufferManager::GetMaxMemory, 14) &&
+             SLOT(Expression::Copy, patch ? 19 : 18) &&
              SLOT(Catalog::TryLookupEntryInternal, patch ? 49 : 48) &&
              SLOT(TableCatalogEntry::GetColumns, 21) &&
              SLOT(SchemaCatalogEntry::CreateFunction, patch ? 22 : 21) &&

@@ -21,7 +21,7 @@ using Names = std::vector<std::string>;
 struct TypeInfo {
     void *vptr = nullptr;
     uint8_t kind = 0, id, physical, immortal = 1;
-    uint32_t refs = 0;
+    mutable uint32_t refs = 0;
     std::string alias;
     void *extension = nullptr;
     TypeInfo(uint8_t id, uint8_t physical, std::string alias = {})
@@ -112,14 +112,21 @@ struct State {
 using Owner = std::unique_ptr<State>;
 struct ExpressionState;
 using Callback = std::function<void(Chunk &, ExpressionState &, Vector &)>;
+struct Rewrite;
+struct ModifiedDatabases;
+struct Expression;
 struct Scalar {
     Signature signature;
     uint8_t stability = 0, special = 0;
     Callback execute;
-    char select_and_resolve[16]{};
+    void *select = nullptr;
+    void (*resolve)(void *) = nullptr;
     Owner (*bind)(void *);
     Owner (*init)(void *, const void *, State *);
-    char reserved[88]{};
+    void *statistics = nullptr, *lambda = nullptr;
+    std::unique_ptr<Expression> (*bind_expression)(Rewrite &) = nullptr;
+    void (*modified_databases)(void *, ModifiedDatabases &) = nullptr;
+    char reserved[56]{};
     std::shared_ptr<void> info;
     std::vector<uint8_t> argument_properties;
 };
@@ -172,10 +179,13 @@ struct BindInput {
 struct InitInput { State *bind; std::vector<Index> columns; };
 struct ScanInput { State *bind, *local, *global; };
 
+struct TableRef;
+struct LogicalOperator;
 struct Table {
     Signature signature;
     Owner (*bind)(void *, BindInput &, std::vector<Type> &, Names &);
-    char reserved[16]{};
+    std::unique_ptr<TableRef> (*replace)(void *, BindInput &) = nullptr;
+    std::unique_ptr<LogicalOperator> (*bind_operator)(void *, BindInput &, Index, Names &) = nullptr;
     Owner (*global)(void *, InitInput &);
     Owner (*local)(void *, InitInput &, State *);
     void (*scan)(void *, ScanInput &, Chunk &);
@@ -210,8 +220,9 @@ void *pointer(const void *object, size_t offset) {
 
 struct Schema {
     void *entry;
-    explicit Schema(void *loader) {
-        auto manager = pointer(pointer(loader, 0), 1712);
+    bool legacy;
+    explicit Schema(void *loader, bool legacy = false) : legacy(legacy) {
+        auto manager = pointer(pointer(loader, 0), legacy ? 1656 : 1712);
         auto catalog = pointer(pointer(manager, 8), 392);
         using Find = void *(*)(void *, Transaction, const Lookup &, uint8_t);
         auto find = reinterpret_cast<Find>(pointer(pointer(catalog, 0), 9 * sizeof(void *)));
@@ -226,7 +237,7 @@ struct Schema {
         using Visit = std::function<void(Entry &)>;
         using Scan = void (*)(void *, uint8_t, const Visit &);
         auto methods = pointer(entry, 0);
-        auto find = reinterpret_cast<Find>(pointer(methods, 32 * sizeof(void *)));
+        auto find = reinterpret_cast<Find>(pointer(methods, (legacy ? 31 : 32) * sizeof(void *)));
         auto scan = reinterpret_cast<Scan>(pointer(methods, 19 * sizeof(void *)));
         auto shift = find(entry, {}, Lookup{26, {"cpp_shift"}});
         if (!shift || shift->name != "cpp_shift" || find(entry, {}, Lookup{26, {"absent"}}))
@@ -253,7 +264,7 @@ struct Schema {
         info.name = name;
         (info.functions.emplace_back(std::move(function)), ...);
         using Register = void *(*)(void *, Transaction, Create &);
-        auto slot = kind == 25 ? 26 : 22;
+        auto slot = (kind == 25 ? 26 : 22) - legacy;
         auto create = reinterpret_cast<Register>(pointer(pointer(entry, 0), slot * sizeof(void *)));
         create(entry, {}, info);
     }

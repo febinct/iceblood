@@ -242,20 +242,25 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops) -> u
         let workers: u64 = std.num.min(a.opt.workers, std.num.min(std.tasks.Tasks.width(), room))
         let queue = std.sync.Channel.new<extension.Request>(workers)
         defer extension.release(move queue)
-        let nested = engine.open_nested(query_memory(a), a.temp)?
-        defer engine.close_nested(nested)
+        let lake = engine.Lake.start(a.start)?
+        let pool = open_pool(a, lake.grants()) catch { e => { lake.close(); fail e } }
+        defer pool.close()
+        let nested = engine.open_nested(query_memory(a), a.temp) catch { e => { lake.close(); fail e } }
+        defer engine.close_nested(nested, pool)
+        engine.start_nested(nested, move lake, pool)?
         a.start.nested = nested
         let modules: Vec<extension.Module> = []
         defer close_extensions(a, modules)
         provide { NestedCallbacks } {
             register_extensions(mut a, mut modules, queue, workers)?
         }
+        engine.finish_nested_start(nested, pool)?
         let n: u64 = if a.start.extensions.any(|f: extension.Function| -> bool { f.flags & 8 != 0 }) { workers } else { 1 }
         let serial: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         defer { let _ = serial.into_inner() }
         scope {
             let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 0..n { crew.push_linear(fork { extension.serve(queue, serial) }) }
+            for _ in 0..n { crew.push_linear(fork { extension.serve(queue, serial, || { engine.abort_nested(nested) }) }) }
             defer { crew.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { t.join_ok() }) }
             defer queue.close()
             execute_local(a, first, words, out, stops)?

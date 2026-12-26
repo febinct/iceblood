@@ -57,16 +57,12 @@ struct Publication {
 using Publications = std::vector<std::unique_ptr<Publication>>;
 static_assert(sizeof(Publication) == 48);
 
-void check_offline(void *manager, void *db) {
-    assert(manager && at<uint64_t>(manager, 256) == 0);
-    auto *util = at<Publications>(manager, 48).at(0)->transport.get();
-    assert(util && method<std::string (*)(void *)>(util, 2)(util) == "none");
-    using Initialize = std::unique_ptr<void, Destroy> (*)(void *, void *, const std::string &);
-    try {
-        method<Initialize>(util, 4)(util, db, "fixture");
-        assert(false);
-    } catch (const std::runtime_error &) {
-    }
+void check_transport(void *manager, uint64_t epoch, const std::string &name) {
+    assert(manager && at<uint64_t>(manager, 256) == epoch);
+    auto *util = at<Publications>(manager, 48).at(epoch)->transport.get();
+    assert(util && method<std::string (*)(void *)>(util, 2)(util) == name);
+    assert(at<uint64_t>(manager, 72) > 0 && at<bool>(manager, 272)); // initialized capacity
+    assert(!at<bool>(manager, 248)); // pool open
 }
 
 constexpr size_t setting_index = 256;
@@ -99,9 +95,9 @@ template<bool patch> void install(void *loader) {
     set.name = "demo";
     set.functions["fixture"] = Provider{"demo", "fixture", nullptr, {{"limit", option.type}}};
 
-    // Even if an extension publishes a transport, it must never be selected for a query.
+    // A provider published during loading remains current after registration.
     auto *http = at<void *>(db, patch ? 1672 : 1616);
-    check_offline(http, db);
+    check_transport(http, 0, "Built-In");
     auto &providers_http = at<Publications>(http, 48);
     providers_http.push_back(std::make_unique<Publication>(Publication{std::make_shared<Transport>(), 0, 1, 0, false}));
     at<uint64_t>(http, 256) = 1;
@@ -203,8 +199,8 @@ template<bool patch> void check(bool fail) {
         transport = at<Publications>(http, 48).at(1)->transport;
         assert(!transport.expired());
         if (!fail) {
-            check_offline(http, m.db);
-            assert(at<bool>(http, 248)); // pool closed
+            check_transport(http, 1, "fixture");
+            assert(http_provider(m) == transport.lock().get());
             check_secrets(m.db);
             check_clients<patch>(m);
         }

@@ -87,6 +87,43 @@ struct CurrentRandomEngine : RandomEngine {
 };
 static_assert(sizeof(RandomEngine) == 56 && sizeof(CurrentRandomEngine) == 64);
 
+// Packages constructing a ThreadContext consult QueryProfiler::IsEnabled
+// through ClientData. Even with profiling off, file I/O updates live counters.
+// 2.0.1 added a tracked-pattern pointer, six counters and synchronized metrics.
+struct Timing {
+    uint64_t duration;
+    int64_t start, end;
+    bool bounded;
+};
+struct MetricMaps {
+    std::unordered_map<std::string, Timing> timings;
+    std::unordered_map<std::string, uint64_t> counters;
+};
+struct CurrentMetricMaps {
+    std::mutex lock;
+    MetricMaps maps;
+    std::unordered_map<std::string, Value> values;
+};
+template<bool current> struct DisabledProfiler {
+    void *client;
+    std::atomic<bool> running{false};
+    bool started = false;
+    std::mutex lock;
+    bool required = false;
+    void *tree_and_metrics[current ? 3 : 2]{};
+    uint64_t peak_memory = 0, peak_stream = 0, peak_temp = 0;
+    double blocked = 0;
+    std::string query;
+    std::atomic<uint64_t> live[current ? 9 : 3]{};
+    std::conditional_t<current, CurrentMetricMaps, MetricMaps> metrics;
+    void *timer = nullptr, *result = nullptr;
+    std::unordered_map<void *, void *> tree;
+    bool explain_analyze = false, finalized = false;
+
+    explicit DisabledProfiler(void *client) : client(client) {}
+};
+static_assert(sizeof(DisabledProfiler<false>) == 368 && sizeof(DisabledProfiler<true>) == 528);
+
 template<class Engine> struct ClientData {
     Shared profiler, temporary;
     std::unordered_map<std::string, Shared> prepared;
@@ -173,6 +210,8 @@ template<class Prefix> struct Client : Prefix {
 template<class Prefix> Shared make_client(Module &module) {
     auto client = std::make_shared<Client<Prefix>>();
     client->self = client;
+    using Profiler = DisabledProfiler<std::is_same_v<Prefix, InternalClient>>;
+    client->data->profiler = std::make_shared<Profiler>(client.get());
     client->database = Shared(module.catalog, module.db);
     auto *log = module.files ? database_logger(module) : nullptr;
     client->logger = std::make_shared<DisabledLogger>(log ? at<void *>(log, 8) : nullptr);
@@ -384,7 +423,7 @@ void *Context::execution() { return &impl->execution; }
 struct Expression::Impl {
     std::unique_ptr<Node> expr;
     CallData *call;
-    const Literals &literals;
+    Literals &literals;
     Executor executor;
     Root root;
     FunctionState state;
@@ -428,6 +467,36 @@ bool Expression::arguments_unchanged() const {
     }
     return true;
 }
+// A resolver sees the incoming types. Bind and local initialization see
+// the cast expressions, including the new values of foldable arguments.
+void Expression::cast_argument(size_t i, const LogicalType &target,
+                               Value (*convert)(const Value &, const LogicalType &)) {
+    auto *node = static_cast<Node *>(children().at(i));
+    if (auto *value = impl->literals.get(i)) {
+        auto cast = convert(*value, target);
+        at<Value>(node, sizeof(Node)) = cast;
+        impl->literals.replace(i, std::move(cast));
+    }
+    node->result = target;
+    impl->state.types[i] = target;
+}
+
+const LogicalType &expression_type(const void *expr) {
+    if (!expr) throw std::runtime_error("missing C++ scalar expression");
+    return at<Node>(expr).result;
+}
+
+const Value *constant_value(const void *expr) {
+    if (!expr || at<Node>(expr).type != 75 || at<Node>(expr).kind != 31) return nullptr;
+    return &at<Value>(expr, sizeof(Node));
+}
+
+uint64_t reference_index(const void *expr) {
+    if (!expr || at<Node>(expr).type != 227 || at<Node>(expr).kind != 36)
+        throw std::runtime_error("unsupported C++ scalar replacement expression");
+    return at<uint64_t>(expr, sizeof(Node));
+}
+
 void Expression::set_bind_info(void *p) { impl->call->bind = p; }
 void Expression::set_local_state(void *p) { impl->state.local = p; }
 }

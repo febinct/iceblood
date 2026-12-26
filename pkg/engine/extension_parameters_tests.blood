@@ -1,0 +1,41 @@
+namespace engine
+
+test "native SQL extracts unbound statements and counts parameters separately" {
+    let (schema, columns) = extract_sql("-- ;\ncreate table t as select 0 as i; insert into t values (?), (?) returning i; ; select ';?', $$2, $$2, $$1; -- ?")?
+    assert schema.fields == [
+        extension.Field { name: "sql", kind: 4 },
+        extension.Field { name: "param_count", kind: 2 },
+        extension.Field { name: "kind", kind: 4 },
+    ]
+    assert std.text.from_utf8_lossy(columns[0].texts[2]) == "select ';?', $$2, $$2, $$1"
+    assert columns[1].bits == [0, 2, 2]
+    assert [std.text.from_utf8_lossy(b) for b in columns[2].texts] == ["CTAS", "INSERT_RETURNING", "SELECT"]
+    for c in columns { assert c.valid == [1, 1, 1] }
+    let (_, session) = extract_sql("attach ':memory:' as aux; use aux; detach aux")?
+    assert [std.text.from_utf8_lossy(b) for b in session[2].texts] == ["ATTACH", "SET", "DETACH"]
+    let (_, blank) = extract_sql(" ; -- comment")?
+    assert blank[0].texts.len() == 0
+    assert (try extract_sql("select 1;\nselect ?, $$1")) is .Err(.Query { line: 2, .. })
+}
+
+test "native SQL binds exact numeric widths and opaque bytes without interpolating SQL" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let values = parameter_values([
+            extension.Column { kind: 5, valid: [1], bits: [-7] },
+            extension.Column { kind: 6, valid: [1], bits: [-1] },
+            extension.Column { kind: 22, valid: [1], bits: [-1], high: [-1] },
+            extension.Column { kind: 0x10502, valid: [1], bits: [-150], high: [-1] },
+            extension.Column { kind: 7, valid: [1], texts: [[0, 255]] },
+            extension.Column { kind: 4, valid: [1], texts: [[39, 59, 63]] },
+            extension.Column { kind: 1, valid: [0], bits: [0] },
+        ])?
+        let row = answer_with("select typeof($$1), $$1, $$2, $$3, $$4, $$5, $$6, $$7 is null", values)?
+        assert row == "INTEGER,-7,18446744073709551615,340282366920938463463374607431768211455,-1.50,\\x00\\xFF,';?,true"
+    }
+}
+
+test "native SQL requires one scalar row per bound value" {
+    assert (try parameter_values([extension.Column { kind: extension.NESTED, valid: [0], texts: [[]] }])) is .Err(_)
+    assert (try parameter_values([extension.Column { kind: 2, valid: [1, 1], bits: [1, 2] }])) is .Err(_)
+    assert (try parameter_values([extension.Column { kind: 21, valid: [1], bits: [1] }])) is .Err(_)
+}

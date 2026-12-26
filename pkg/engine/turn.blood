@@ -12,6 +12,11 @@ pub struct Turn {
     priv seen: Vec<(str, tabular.Table)> = [],
     /// The keys of those that it made.
     priv made: Vec<str> = [],
+    /// Session-private schema directories created by nested SQL, in order.
+    priv schemas: Vec<str> = [],
+    /// Private tables written by a callback, still private after USE or
+    /// after the outer transaction adopts the callback's pending commits.
+    priv nested_private: Vec<str> = [],
     /// The table that `COMMIT` drops, if any.
     priv dropped: Vec<Dropped> = [],
     /// The session's temporary tables, temporary views and macros as they were at `BEGIN`.
@@ -72,6 +77,21 @@ pub fn Lake.begin(mut l: Lake, reads: bool) needs { objstore.Host } fails { Erro
 /// Whether a transaction is open.
 pub fn Lake.in_turn(l: Lake) -> bool { l.turn is .Some(_) }
 
+/// Session tables and attached :memory: databases are in the session's
+/// temporary directory. Use the stable key even if USE has since changed.
+priv fn private_table(l: Lake, key: str) -> bool {
+    l.temps.dir.len() > 0 && key.starts_with("${l.temps.dir}/") && !objstore.climbs(key)
+}
+
+/// Only directories created in a session-owned database can be undone.
+priv fn undo_schemas(t: Turn, saved: u64) needs { std.sys.Fs } {
+    for i in saved..t.schemas.len() {
+        let dir = t.schemas[t.schemas.len() - 1 - (i - saved)].clone()
+        // Keep directories with files. Session shutdown will reclaim them.
+        if !(holds_files(dir, .Dir) ?? true) { std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => continue } }
+    }
+}
+
 /// Commits or rolls back. No transaction is open afterwards, also after an error.
 pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
     let word: str = if commit { "commit" } else { "rollback" }
@@ -79,10 +99,10 @@ pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.
     let os: Vec<ledger.Open> = [o.clone() for (_, o) in t.changed]
     let gone: Vec<ledger.Open> = [d.open.clone() for d in t.dropped]
     if commit && !t.broken {
-        let non_temp: Vec<ledger.Open> = [o.clone() for o in os if !l.is_temp_place(o.name)]
+        let non_temp: Vec<ledger.Open> = [o.clone() for (k, o) in t.changed if !l.is_temp_place(o.name) && !t.nested_private.contains(k)]
         // Temporary tables, and local folder tables in a trigger turn, commit one by one after catalog commits.
-        let mine: Vec<ledger.Open> = [o.clone() for o in os if l.is_temp_place(o.name) || (t.has_triggers && !in_catalog(o.name, l))]
-        os = [o.clone() for o in os if !(l.is_temp_place(o.name) || (t.has_triggers && !in_catalog(o.name, l)))]
+        let mine: Vec<ledger.Open> = [o.clone() for (k, o) in t.changed if l.is_temp_place(o.name) || t.nested_private.contains(k) || (t.has_triggers && !in_catalog(o.name, l))]
+        os = [o.clone() for (k, o) in t.changed if !(l.is_temp_place(o.name) || t.nested_private.contains(k) || (t.has_triggers && !in_catalog(o.name, l)))]
         let done: Result<(), Error> = try {
             l.check_commit(non_temp)?
             ledger.commit_held(mut os, mut l.rest, pool) catch { e => fail ledger_error(e) }
@@ -95,6 +115,7 @@ pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.
             if e is .Ledger { error: .Unsure { .. } } { fail e.clone() }
             ledger.forget_held(os, pool)
             ledger.forget_held(mine, pool)
+            undo_schemas(t, 0)
             if t.before is .Some(b) { l.restore(b) }
             fail e.clone()
         }
@@ -107,7 +128,13 @@ pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.
                 .Err(e) => {
                     ledger.forget_held([o.clone() for o in mine[(if e is .Unsure { .. } { i + 1 } else { i })..]], pool)
                     // Whoever takes this for a conflict runs the statement again, and then the others are changed twice.
-                    if made.len() == 0 { fail ledger_error(e) }
+                    if made.len() == 0 {
+                        if !(e is .Unsure { .. }) && t.nested_private.len() + t.schemas.len() > 0 {
+                            undo_schemas(t, 0)
+                            if t.before is .Some(b) { l.restore(b) }
+                        }
+                        fail ledger_error(e)
+                    }
                     fail .Ledger { error: .Partly { made: made, name: mine[i].name.clone(), why: match e { .Conflict { .. } => "another writer changed it at the same time", _ => e.text() } } }
                 }
             }
@@ -116,6 +143,7 @@ pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.
     }
     ledger.forget_held(os, pool)
     ledger.forget_held(gone, pool)
+    undo_schemas(t, 0)
     if t.before is .Some(b) { l.restore(b) }
     // DuckDB says nothing here, and then the changes are missing.
     if commit { fail said("nothing was committed: a statement of this transaction failed, so it was rolled back") }
@@ -153,8 +181,13 @@ fn Lake.drop_in_turn(mut l: Lake, name: Vec<str>, pool: objstore.Pool) -> bool n
     let whole: Vec<str> = if in_catalog(name, l) { full_name(name, l) } else { l.really(l.placed(name)) }
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return false }
     let own: bool = t.made.contains(key)
+    // A nested caller may still be scanning files that DROP would unlink.
+    if own && l.nested_read {
+        l.turn = .Some(move t)
+        fail said("nested SQL cannot drop an uncommitted table")
+    }
     let other: Option<str> = .None
-    for (k, x) in t.changed { if k != key && !l.is_temp_place(x.name) { other = .Some(std.text.join(x.name, ".")) } }
+    for (k, x) in t.changed { if k != key && !l.is_temp_place(x.name) && !t.nested_private.contains(k) { other = .Some(std.text.join(x.name, ".")) } }
     if !own && other is .Some(n) {
         l.turn = .Some(move t)
         fail said("COMMIT can't change $n and drop ${std.text.join(name, ".")} in one step: DROP it after COMMIT, or replace a table with CREATE OR REPLACE TABLE")
@@ -207,6 +240,7 @@ pub fn Lake.leave(mut l: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, 
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return false }
     ledger.forget_held([o.clone() for (_, o) in t.changed], pool)
     ledger.forget_held([d.open.clone() for d in t.dropped], pool)
+    undo_schemas(t, 0)
     true
 }
 
@@ -282,6 +316,7 @@ fn Lake.keep(mut l: Lake, o: ledger.Open) {
     if !o.has_changed() { return }
     let key: str = l.key(o.name)
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return }
+    if l.nested_read && private_table(l, key) && !t.nested_private.contains(key) { t.nested_private.push(key.clone()) }
     let rest: Vec<(str, ledger.Open)> = [(k.clone(), x.clone()) for (k, x) in t.changed if k != key]
     rest.push((key, o.clone()))
     t.changed = move rest
@@ -395,6 +430,7 @@ fn Lake.check_turn(mut l: Lake, s: sql.Statement, pool: objstore.Pool) needs { s
     if session_only(s, l) { return }
     // One that is there already isn't made.
     if s is .CreateSchema { name: space, absent: true } && l.has_space(space, pool)? { return }
+    if l.nested_read && s is .CreateSchema { name, .. } && !space_in_catalog(name, l) && private_table(l, space_dir(l.short_space(name), l)?) { return }
     let name: Vec<str> = changed_by(s)?
     if name.len() == 0 || l.is_temp_place(name) { return }
     if t.reads { fail said("Cannot write to ${std.text.join(name, ".")} - transaction is launched in read-only mode") }
@@ -403,8 +439,9 @@ fn Lake.check_turn(mut l: Lake, s: sql.Statement, pool: objstore.Pool) needs { s
     let key: str = l.key(name)
     if t.changed.any(|c: (str, ledger.Open)| -> bool { c.0 != key && std.text.eq_ignore_ascii_case(c.0, key) }) && l.look_up([name.clone()], pool) { key = l.key(name) }
     for d in t.dropped { if d.key != key { fail said("COMMIT can't drop ${std.text.join(d.name, ".")} and change ${std.text.join(name, ".")} in one step: COMMIT the DROP first") } }
+    if l.nested_read && private_table(l, key) || t.nested_private.contains(key) { return }
     for (k, o) in t.changed {
-        if k == key || l.is_temp_place(o.name) { continue }
+        if k == key || l.is_temp_place(o.name) || t.nested_private.contains(k) { continue }
         if l.trigger_depth > 0 && !in_catalog(o.name, l) && !in_catalog(name, l) { continue }
         let both: str = "${std.text.join(o.name, ".")} and ${std.text.join(name, ".")}"
         if !in_catalog(o.name, l) || !in_catalog(name, l) { fail said("a transaction can't change both $both: only a catalog can change several tables at once, and tables in folders have none") }

@@ -42,6 +42,21 @@ def checks(binary, path):
     run("select * from any_bind(extra := null::double, item := [1, 2])", [(0x20000, -3, 3)])
     run("select * from any_bind('x', extra := 2::decimal(8,1))", [(4, 0x10801, 3)])
     run("select * from any_bind(1, item := 2)", error="no overload")
+    run("select typeof(any_choose(1, 0)) as i, typeof(any_choose(1::bigint, 0)) as b, "
+        "any_choose('abc', 0) as s, any_choose(null::tinyint, 6) as n", [("INTEGER", "BIGINT", "abc", None)])
+    run("select any_choose([1], 0)[1], any_choose([2::bigint], 0)[1], any_nullary()[1]", [(1, 2, 42)])
+    run("select sum(any_choose(i, 0)), sum(any_choose(i, 1)[1]) from range(8193) t(i)",
+        [(sum(range(8193)), 8193 * 42)])
+    run("select any_choose(1, i::integer) from range(1) t(i)", error="mode must be constant")
+    run("select any_choose(1, 2)", error="replaced its output vector")
+    run("select any_choose(1, 3)", error="invalid nested extension result")
+    run("select typeof(any_choose(1, 4))", error="failed to resolve")
+    run("select any_choose(1, 5)", error="unsupported extension type")
+    run("select any_choose(1, 7)", error="scalar resolver must return one column")
+    for invalid in ("no_resolve", "fixed_resolve"):
+        cli(binary, f"{path}={invalid}")("select 1", error="invalid scalar resolver")
+    for invalid in ("agg_resolve", "table_resolve"):
+        cli(binary, f"{path}={invalid}")("select 1", error="unsupported extension flags")
     for invalid in ("result", "column", "child"):
         cli(binary, f"{path}={invalid}")("select 1", error="unsupported extension type")
     cli(binary, f"{path}=duplicate")("select 1", error="duplicate")

@@ -51,7 +51,7 @@ priv struct Done {
 /// while the query runs if they can, see [[heading_of]], and the answer has only the rest.
 pub fn execute(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, limits: Limits, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let most: Limits = lake.limits(limits)
-    if lake.nested_read { most.scan.workers = 1 }
+    if lake.nested_read { most.scan.workers = 1; most.memory = std.num.min(most.memory, limits.memory) }
     let scope_key = enter_nested(mut lake, pool, most)?
     defer leave_nested(mut lake, scope_key, pool)
     most.memory = pool.limit_memory(most.memory)
@@ -67,6 +67,7 @@ pub fn execute(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Poo
                 }
                 pool.go_on()
             }
+            if scope_key != 0 { publish_nested(mut lake, scope_key, pool) catch { e => { a.close(); fail e } } }
             move a
         }
         .Err(e) => { fail if pool.out_of_memory() is .Some(what) { over_limit(what, most) } else { e } }
@@ -112,7 +113,7 @@ priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objs
     lake.sources.next_statement()
     lake.forget_names()
     let t0: u64 = std.perf.now_ns()
-    let want_trace: bool = !pool.trace.is_on() && lake.follows && (!(lake.profiling.format is .Off | .NoOutput) || should_record_log(lake, "HTTP", .Debug))
+    let want_trace: bool = !lake.nested_read && !pool.trace.is_on() && lake.follows && (!(lake.profiling.format is .Off | .NoOutput) || should_record_log(lake, "HTTP", .Debug))
     if want_trace { pool.record() }
     let reading: u64 = pool.trace.begin("parse")
     let parsed: Result<(sql.Statement, u64), sql.SyntaxError> = try sql.parse_statement(text)
@@ -124,17 +125,16 @@ priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objs
             fail syntax_error(text, at, what)
         }
     }
-    if lake.nested_read { check_nested(s)? }
     if most.trial > 0 && !(s is .Query { .. }) {
         if want_trace { let _ = pool.recorded() }
         fail .Trial
     }
     let queries: bool = s is .Query { .. }
-    let do_profile: bool = should_profile_stmt(lake, s)
-    let log_run: LogRun = begin_log_statement(mut lake, s, text, pool) catch { e => {
+    let do_profile: bool = !lake.nested_read && should_profile_stmt(lake, s)
+    let log_run: LogRun = if lake.nested_read { LogRun {} } else { begin_log_statement(mut lake, s, text, pool) catch { e => {
         if want_trace { let _ = pool.recorded() }
         fail e
-    } }
+    } } }
     let got: Result<Answer, Error> = try run_filled(s, wanted, text, values, mut lake, pool, most, flow)
     let total_ns: u64 = std.perf.now_ns() - t0
     let rec: Option<trace.Recording> = if want_trace {
@@ -180,6 +180,7 @@ priv fn run_parsed(s: sql.Statement, text: str, known: Vec<exec.Ex>, mut lake: L
         let (of, own) = lake.executed(call, text, limits)?
         return run_parsed(of, own, known, mut lake, pool, limits, flow)?
     }
+    if lake.nested != 0 && lake.nested_pins != 0 && s is .Query { .. } { allow_nested(lake.nested_pins)? }
     let j = Job { text: text.clone(), known: known.clone(), limits: limits.clone(), zone: lake.kept.zone.clone(), arrows: lake.kept.arrows, collation: lake.kept.collation.clone() }
     if s is .Begin { .. } | .Commit | .Rollback {
         take_turn(s, mut lake, pool)?
@@ -187,6 +188,7 @@ priv fn run_parsed(s: sql.Statement, text: str, known: Vec<exec.Ex>, mut lake: L
         return nothing(j, pool)?
     }
     lake.rejects.now.clear()
+    if lake.nested_read && lake.writes { nested_database(mut lake, s, limits.dir)? }
     if lake.turn is .None { return run_spelled(j, s, mut lake, pool, flow)? }
     // Without the statement that is refused here, COMMIT would make a part of the changes. An index is none.
     let index: bool = s is .CreateIndex { .. } | .DropIndex { .. } | .Reindex { .. }
@@ -442,7 +444,7 @@ priv fn answer_to(j: Job, text: str, pool: objstore.Pool) -> Answer needs { std.
     j.run(prepare(text, mut none, pool)?, pool)?
 }
 
-priv fn counted(j: Job, n: u64, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } { answer_to(j, "SELECT $n AS \"Count\"", pool)? }
+priv fn counted(j: Job, n: u64, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } { answer_to(j, "SELECT $n::BIGINT AS \"Count\"", pool)? }
 
 priv fn nothing(j: Job, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } { answer_to(j, "SELECT true AS \"Success\" LIMIT 0", pool)? }
 

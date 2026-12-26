@@ -10,6 +10,16 @@ import tempfile
 import zipfile
 
 
+STOCK = (
+    "create or replace temp table stock as select * from (values (3), (3), (7), (null), (1)) t(amount); "
+    "select * from ossie_load('@fixture', rebind := map {'memory':'temp'}); "
+)
+HEADING = (
+    " from (select [{'kind':'block', 'element_type':'heading', 'content':'Hello', 'level':1, "
+    "'encoding':'text', 'attributes':map {'heading_level':'1'}, 'element_order':0}] as b)"
+)
+
+
 # Keep expected results here so the Iceblood test can run without DuckDB.
 # Use aliases for distinct fields in the CLI's object-per-row JSON output.
 CASES = {
@@ -47,6 +57,9 @@ CASES = {
     ],
     "curl_httpfs": [
         ("select curl_httpfs_http_util_name()", [["MultiCurl"]]),
+        # This scans the host's TCP sockets, which can include unrelated loopback clients.
+        ('select * from curl_httpfs_get_tcp_connection() where coalesce("IP", \'\') = \'\' '
+         'or coalesce("TCP connection number", 0) <= 0', []),
     ],
     "keboola": [
         ("select keboola_version()", [["0.1.10"]]),
@@ -59,6 +72,10 @@ CASES = {
     ],
     "duckir": [
         ("select hex(duckir_vss_encode_query('[1,2]'))", [["0000803F00000040"]]),
+        ("select i, hex(duckir_vss_encode_query('[' || v || ']')) as encoded "
+         "from (values (1,'1.25,-2.5'), (2,null), (3,'0.0,10')) t(i,v) order by i",
+         [[1, "0000A03F000020C0"], [2, None], [3, "0000000000002041"]]),
+        ("select * from duckir_vss_index_info()", []),
     ],
     "cache_httpfs": [
         ("select * from cache_httpfs_get_cache_type()", [["on_disk", "enabled", "enabled", "enabled"]]),
@@ -113,6 +130,11 @@ CASES = {
         ("create or replace temp table stock as select * from (values (3), (7)) t(amount); "
          "select * from ossie_load('@fixture', rebind := map {'memory':'temp'}); "
          "select stock_level from ossie_query(['stock_level'])", [[10]]),
+        (STOCK + 'select q."stock.amount" as amount, q.stock_level as total '
+         "from ossie_query(['stock_level'], ['stock.amount']) q order by amount nulls last",
+         [[1, 1], [3, 6], [7, 7], [None, None]]),
+        (STOCK + "select amount, total from ossie_query(['stock_level'], ['stock.amount'], "
+         "['stock.amount > 1']) as q(amount,total) where total < 7", [[3, 6]]),
     ],
     "firebird": [
         ("select count(remote_sql) from firebird_last_query()", [[0]]),
@@ -192,6 +214,13 @@ CASES = {
         ("select html_unescape('A &amp; B')", [["A & B"]]),
         ("select xml_extract_all_text('<p>café</p>'::varchar)", [["café"]]),
         ("select xml_extract_all_text(to_xml({'title':'café'}))", [["café"]]),
+        ("select epoch_us(ts) as stamp from parse_xml('<root><row><ts>2026-05-19T11:00:00-07:00</ts></row></root>', "
+         "record_element := '//row', columns := {'ts':'TIMESTAMPTZ'})", [[1779213600000000]]),
+        ("select sku, qty from read_xml('@fixture', record_element := '//item') order by sku",
+         [["a1", 12], ["b2", 4], ["c3", None]]),
+        ("select qty, typeof(qty) as t from read_xml('@fixture', record_element := '//item', "
+         "columns := {'qty':'BIGINT'}) order by qty nulls last",
+         [[4, "BIGINT"], [12, "BIGINT"], [None, "BIGINT"]]),
     ],
     "panduck": [
         ("select panduck_builtin_format_for('paper.tex')", [["latex"]]),
@@ -206,6 +235,18 @@ CASES = {
          "from (select dcs_sheet('h1 { color: red; }') as s)",
          [['{"line":1,"column":1}', '{"line":1,"column":6}']]),
         ("select dcs_format(dcs_sheet('h1 { color: red; }'))", [["h1 { color: red; }\n"]]),
+        ("select i, dcs_format(css) as direct, dcs_format(dcs_sheet(css)) as parsed "
+         "from (values (1,'p{color:red}'), (2,null), (3,'em{display:inline}')) t(i,css) order by i",
+         [[1, "p { color: red; }\n", "p { color: red; }\n"], [2, None, None],
+          [3, "em { display: inline; }\n", "em { display: inline; }\n"]]),
+        ("select dcs_apply(b, 'h1{color:red}')[1].attributes['style'] as style" + HEADING, [["color: red"]]),
+        ("select i, r[1].attributes['style'] as style, r[1].extra as extra from (select i, "
+         "dcs_apply([{'kind':'block', 'element_type':'heading', 'content':'Hello', 'level':1, "
+         "'encoding':'text', 'attributes':map {'heading_level':'1'}, 'element_order':0, 'extra':nullif(i,1)}], "
+         "case when i = 0 then 'h1{color:green}' else 'h1{color:red}' end) as r from range(3) t(i)) order by i",
+         [[0, "color: green", 0], [1, "color: red", None], [2, "color: red", 2]]),
+        ("select dcs_select(b, 'h1')[1] as matched, len(dcs_select(b, 'p')) as skipped, "
+         "dcs_explain(b, 'h1{color:red}')[1].after as style" + HEADING, [[0, 0, "color: red"]]),
     ],
     "waddle": [
         ("select sum(length(waddle(case when i in (63,64,2047,2048,4096) then null "
@@ -270,6 +311,13 @@ CASES = {
 
 FIXTURES = {
     "zim": ("invalid.zim", "invalid ZIM"),
+    "webbed": ("inventory.xml", """
+        <inventory>
+          <item><sku>b2</sku><qty>4</qty></item>
+          <item><sku>a1</sku><qty>12</qty></item>
+          <item><sku>c3</sku></item>
+        </inventory>
+    """),
     "markdown": ("intro.md", "# Intro\n\nSome text.\n"),
     "panduck": ("intro.org", "* Intro\n\nSome text.\n"),
     "duck_hunt": ("sample.log", "main.c:8:3: error: undeclared identifier\n"),

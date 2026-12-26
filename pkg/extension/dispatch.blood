@@ -3,9 +3,9 @@
 /// an executable pointer. Commands and replies travel once per batch.
 namespace extension
 
-@derive(Copy)
 priv enum Work {
-    Scalar
+    Resolve
+    Scalar { result: u64, extra: Vec<Shape> }
     Start
     Update
     Partial
@@ -130,11 +130,11 @@ priv linear struct Pending {
     reply: std.sync.Channel<Result<Value, Error>>,
 }
 
-priv fn submit(work: Work, key: u64, state: u64, other: u64, move args: Vec<Column>, count: u64, move room: BatchRoom) -> Pending {
+priv fn submit(move work: Work, key: u64, state: u64, other: u64, move args: Vec<Column>, count: u64, move room: BatchRoom) -> Pending {
     let (send, address, parallel) = target<(std.sync.Sink<Request>, u64, bool)>(key, |t: Target| -> (std.sync.Sink<Request>, u64, bool) { (t.send.share(), t.address, t.workers > 1) })
     defer send.release()
     let reply = std.sync.Channel.new<Result<Value, Error>>(1)
-    let request = Request { room: move room, work, parallel, address, state, other, args: move args, count, reply: reply.sink() }
+    let request = Request { room: move room, work: move work, parallel, address, state, other, args: move args, count, reply: reply.sink() }
     match send.send(move request) {
         .Ok(()) => {},
         .Err(.Closed { item }) | .Err(.Full { item }) => discard_request(move item),
@@ -184,13 +184,22 @@ priv fn check_packed_in(types: Vec<Shape>, mut c: Column, count: u64, source: st
     }
 }
 
-priv fn check_output(key: u64, mut c: Column, count: u64, most: u64) fails { Error } {
+priv fn check_output(key: u64, mut c: Column, count: u64, most: u64, extra: Vec<Shape> = []) fails { Error } {
     if c.kind < NESTED { return }
     // All slices have released their native buffers. Only the copied output
     // and its row slots still share room with map validation.
     let left: u64 = most
     output_room(mut left, count * 25, false)?
     for bytes in c.texts { output_room(mut left, bytes.len(), false)? }
+    if extra.len() > 0 {
+        let base = registered_types(key)
+        if c.kind >= NESTED + base {
+            c.kind -= base
+            check_packed_in(extra, mut c, count, "result", left)?
+            c.kind += base
+            return
+        }
+    }
     check_packed(key, mut c, count, "result", left)?
 }
 
@@ -199,13 +208,25 @@ pub fn supply(mut args: Vec<Column>, shapes: Vec<Shape>) {
     if args.len() != 0 && shapes.len() != 0 { args[0].supplemental = shapes.clone() }
 }
 
+priv fn registered_types(key: u64) -> u64 {
+    target<u64>(key, |t: Target| -> u64 { t.shapes.with(|types: Vec<Shape>| -> u64 { types.len() }) })
+}
+
+priv fn rebase_types(mut extra: Vec<Shape>, base: u64) {
+    for shape in mut extra {
+        for f in mut shape.fields {
+            if f.kind >= NESTED { f.kind += base }
+        }
+    }
+}
+
 priv fn check_inputs(key: u64, mut args: Vec<Column>, count: u64, most: u64) fails { Error } {
     if args.len() == 0 || args[0].supplemental.len() == 0 {
         for c in mut args { check_packed(key, mut c, count, "argument", most)? }
         return
     }
     let extra = std.mem.take(mut args[0].supplemental)
-    let base = target<u64>(key, |t: Target| -> u64 { t.shapes.with(|types: Vec<Shape>| -> u64 { types.len() }) })
+    let base = registered_types(key)
     if base + extra.len() > 1024 { fail .Message { what: "too many ANY argument types" } }
     for c in mut args {
         if c.kind < NESTED + base { check_packed(key, mut c, count, "argument", most)? }
@@ -216,18 +237,14 @@ priv fn check_inputs(key: u64, mut args: Vec<Column>, count: u64, most: u64) fai
             c.kind += base
         }
     }
-    for shape in mut extra {
-        for f in mut shape.fields {
-            if f.kind >= NESTED { f.kind += base }
-        }
-    }
+    rebase_types(mut extra, base)
     args[0].supplemental = move extra
 }
 
 priv fn send_call(work: Work, key: u64, state: u64, other: u64, args: Vec<Column>, count: u64, most: u64 = 0) -> Value fails { Error } {
     let owned = args.clone()
     check_inputs(key, mut owned, count, most)?
-    let p = submit(work, key, state, other, move owned, count, BatchRoom { most })
+    let p = submit(work.clone(), key, state, other, move owned, count, BatchRoom { most })
     defer release_reply(move p)
     receive(p)?
 }
@@ -280,23 +297,37 @@ priv fn split(work: Work, key: u64, state: u64, args: Vec<Column>, count: u64, n
     for i in 0..n {
         let to: u64 = from + (count - from) / (n - i)
         let partial: bool = i > 0 && work is .Update
-        pending.push_linear(submit(if partial { .Partial } else { work }, key, if partial { 0 } else { state }, constants, std.mem.take(mut batches[i]), to - from, BatchRoom { most, shared: .Some(shared.share()) }))
+        pending.push_linear(submit(if partial { .Partial } else { work.clone() }, key, if partial { 0 } else { state }, constants, std.mem.take(mut batches[i]), to - from, BatchRoom { most, shared: .Some(shared.share()) }))
         from = to
     }
     move pending
 }
 
-pub fn scalar(address: u64, args: Vec<Column>, count: u64, available: u64, constants: u64 = 0) -> Column fails { Error } {
+pub fn resolve_scalar(address: u64, args: Vec<Column>, constants: u64, most: u64) -> TableSchema fails { Error } {
+    let .Schema(schema) = send_call(.Resolve, address, 0, constants, args, 1, most)? else { fail .Message { what: "missing scalar schema" } }
+    move schema
+}
+
+pub fn scalar(address: u64, args: Vec<Column>, count: u64, available: u64, constants: u64 = 0, result: u64 = 0, shapes: Vec<Shape> = []) -> Column fails { Error } {
+    // No first argument to carry the shape table of a nullary scalar.
+    let extra: Vec<Shape> = []
+    if result >= NESTED {
+        let base = registered_types(address)
+        if base + shapes.len() > 1024 { fail .Message { what: "too many scalar result types" } }
+        let _ = checked_type(result, "scalar result", base + shapes.len())?
+        if args.len() == 0 { extra = shapes.clone(); rebase_types(mut extra, base) }
+    }
+    let work: Work = .Scalar { result, extra: move extra }
     let most: u64 = std.num.min(available, MAX_BATCH_BYTES)
     let n: u64 = pieces(address, count)
     if n == 1 {
-        let .Batch(c) = send_call(.Scalar, address, 0, constants, args, count, most)? else { fail .Message { what: "missing scalar result" } }
-        check_output(address, mut c, count, most)?
+        let .Batch(c) = send_call(work, address, 0, constants, args, count, most)? else { fail .Message { what: "missing scalar result" } }
+        check_output(address, mut c, count, most, shapes)?
         return move c
     }
-    let pending = split(.Scalar, address, 0, args, count, n, most, constants)?
+    let pending = split(work, address, 0, args, count, n, most, constants)?
     defer { pending.drain_with(|move p: Pending| { release_reply(move p) }) }
-    let out = Column { kind: result_kind(address) }
+    let out = Column { kind: if result == 0 { result_kind(address) } else { result } }
     let error: Option<Error> = .None
     for i in 0..n {
         let value: Value = receive(pending[i]) catch { e => {
@@ -311,7 +342,7 @@ pub fn scalar(address: u64, args: Vec<Column>, count: u64, available: u64, const
         }
     }
     if move error is .Some(e) { fail move e }
-    check_output(address, mut out, count, most)?
+    check_output(address, mut out, count, most, shapes)?
     move out
 }
 
@@ -387,7 +418,8 @@ pub fn destroy(address: u64, state: u64) {
 
 priv fn execute(work: Work, address: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: BatchRoom) -> Value needs { CallApi, std.Unsafe } fails { Error } {
     match work {
-        .Scalar => .Batch(raw_scalar(address, args, count, room, other)?),
+        .Resolve => .Schema(raw_resolve(address, args, other)?),
+        .Scalar { result, extra } => .Batch(raw_scalar(address, args, count, room, other, result, extra)?),
         .Start => .Started(raw_start(address, args)?),
         .Update => {
             raw_update(address, state, args, count)?
@@ -422,12 +454,15 @@ priv fn execute(work: Work, address: u64, state: u64, other: u64, args: Vec<Colu
 
 /// All legacy callbacks share a single lock, including their output copies
 /// and release hooks. Never hold it while waiting on a channel.
-pub fn serve(calls: std.sync.Channel<Request>, serial: std.sync.Mutex<()>) needs { CallApi, std.Unsafe } {
+pub fn serve(calls: std.sync.Channel<Request>, serial: std.sync.Mutex<()>, on_failure: || -> ()) needs { CallApi, std.Unsafe } {
     while (try calls.recv()).ok() is .Some(item) {
         let Request { room, work, parallel, address, state, other, args, count, reply } = move item
         defer drop_room(move room)
         let result: Result<Value, Error> = if parallel { try execute(work, address, state, other, args, count, room) }
         else { serial.with(|mut _: ()| -> Result<Value, Error> { try execute(work, address, state, other, args, count, room) }) }
+        // TRY can turn a callback error into NULL. Discard any SQL writes
+        // before returning that error to the caller.
+        if result is .Err(_) { on_failure() }
         let _ = reply.send(move result)
         reply.release()
     }

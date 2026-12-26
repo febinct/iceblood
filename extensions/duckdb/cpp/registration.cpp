@@ -176,7 +176,6 @@ void describe(Module &m, Function &fn) {
         register_table(m, fn, raw);
         return;
     }
-    fn.desc.result = read_type(m, &at<const void *>(raw, layout::signature + layout::result));
     auto handling = at<uint8_t>(raw, layout::properties + layout::null_handling);
     if (handling > 1) throw std::runtime_error("unknown null handling");
     if (handling) fn.desc.flags |= IB_CALLED_ON_NULL;
@@ -189,6 +188,7 @@ void describe(Module &m, Function &fn) {
         register_scalar(m, fn, raw);
     } else {
         if (stability) throw std::runtime_error("volatile aggregate");
+        fn.desc.result = read_type(m, &at<const void *>(raw, layout::signature + layout::result));
         register_aggregate(m, fn, raw);
     }
 }

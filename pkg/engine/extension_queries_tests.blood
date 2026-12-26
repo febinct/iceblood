@@ -3,11 +3,11 @@ namespace engine
 test "nested SQL sees the current database, temporary views and uncommitted rows only during a statement" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
         let key = open_nested(16 * 1024 * 1024, std.sys.temp_dir())?
-        defer close_nested(key)
-        let (initial, limits, config) = nested_snapshot(key)?
-        assert config is .None && !initial.has_tables() && limits.memory == 16 * 1024 * 1024
         let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
         defer pool.close()
+        defer close_nested(key, pool)
+        let (initial, limits, config) = nested_snapshot(key)?
+        assert config is .None && !initial.has_tables() && limits.memory == 16 * 1024 * 1024
         let startup = nested_query("select 6 * 7", move initial, pool, limits)?
         assert startup.show(0, 0) == "42"
         startup.close()
@@ -45,7 +45,7 @@ priv fn refused_nested(text: str, lake: Lake, pool: objstore.Pool) -> Option<Err
     .None
 }
 
-test "nested SQL rejects changes even through WITH or a prepared statement and cannot take sequence values" {
+test "nested SQL outside a statement rejects changes even through WITH or EXECUTE and cannot take sequence values" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
         let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
         defer pool.close()
@@ -101,10 +101,10 @@ priv fn nested_count(key: u64, pool: objstore.Pool) -> str needs { std.sys.Fs, s
 test "nested SQL and its caller keep the first snapshot across concurrent commits" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
         let key = open_nested()?
-        defer close_nested(key)
         let dir = new_dir()
         let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
         defer pool.close()
+        defer close_nested(key, pool)
         let other = objstore.Pool.open(objstore.StoreConfig {}, 1)?
         defer other.close()
         let lake = Lake.folder(dir)
@@ -132,12 +132,12 @@ test "nested SQL and its caller keep the first snapshot across concurrent commit
 test "a mounted table first read by nested SQL stays pinned in the outer transaction" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
         let key = open_nested()?
-        defer close_nested(key)
         let d = files_dir()
         numbers_in(d, "one", 0)?
         numbers_in(d, "two", 100)?
         let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
         defer pool.close()
+        defer close_nested(key, pool)
         let lake = Lake.empty()
         lake.nested = key
         assert set_up("attach '$d' as lake (type listing)", mut lake)?
@@ -155,5 +155,164 @@ test "a mounted table first read by nested SQL stays pinned in the outer transac
         lake.end(true, pool)?
         assert least_in(mut lake, pool)? == "100"
         std.sys.Fs.remove_tree(d)?
+    }
+}
+
+priv fn nested_rows(key: u64, text: str, pool: objstore.Pool, values: Vec<Value> = []) -> str
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let (snapshot, limits, _) = nested_snapshot(key)?
+    let a = nested_query(text, move snapshot, pool, limits, values)?
+    defer a.close()
+    std.text.join([std.text.join([a.show(r, c) for c in 0..a.names.len()], ",") for r in 0..a.rows()], ";")
+}
+
+test "nested SQL during startup shares one session with subsequent callbacks and the CLI" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        defer close_nested(key, pool)
+        start_nested(key, Lake.empty(), pool)?
+        assert nested_rows(key, "create schema if not exists products; create table products.names(n varchar)", pool)? == ""
+        assert nested_rows(key, "create table t(i int); insert into t values (3); select ';', i from t", pool)? == ";,3"
+        assert nested_rows(key, "attach ':memory:' as aux; create table aux.n as from t; create temp table extra as select 7 as v", pool)? == "1"
+        assert nested_rows(key, "create macro add_one(x) as x + 1; create temp view v as select add_one(i) as n from aux.n", pool)? == ""
+        assert nested_catalogs(key).contains("aux")
+        finish_nested_start(key, pool)?
+        let lake = Lake.start(Start { bare: true, nested: key })?
+        assert !lake.in_turn()
+        assert answered("select count(*) from products.names", mut lake, pool)? == "0"
+        assert answered("select i, n, v from t, v, extra", mut lake, pool)? == "3,4,7"
+        lake.begin(false)?
+        let tx = enter_nested(mut lake, pool, Limits {}, true)?
+        // The transaction can stage one DROP only, including private databases.
+        assert (try nested_rows(key, "drop table t; drop table aux.n", pool)) is .Err(_)
+        assert nested_rows(key, "select i from t", pool)? == "3"
+        assert nested_rows(key, "create schema staged; create table staged.one as select 1 as i", pool)? == "1"
+        publish_nested(mut lake, tx, pool)?
+        leave_nested(mut lake, tx, pool)
+        assert std.sys.Fs.exists("${lake.root}/staged")?
+        lake.end(false, pool)?
+        assert !std.sys.Fs.exists("${lake.root}/staged")?
+        // Ordinary attached tables still require a single target. A callback
+        // may stage several private tables for the caller to commit together.
+        lake.begin(false)?
+        let _ = answered("insert into t values (4)", mut lake, pool)?
+        assert (try answered("insert into aux.n values (4)", mut lake, pool)) is .Err(_)
+        lake.end(false, pool)?
+        lake.begin(false)?
+        let writes = enter_nested(mut lake, pool, Limits {}, true)?
+        assert nested_rows(key, "insert into t values (4); insert into aux.n values (5)", pool)? == "1"
+        publish_nested(mut lake, writes, pool)?
+        leave_nested(mut lake, writes, pool)
+        assert set_up("use aux", mut lake)?
+        lake.end(true, pool)?
+        assert answered("select max(i) from n", mut lake, pool)? == "5"
+        assert answered("select max(i) from iceberg.t", mut lake, pool)? == "4"
+        let dir = lake.temps.dir.clone()
+        lake.close()
+        assert !std.sys.Fs.exists(dir)?
+    }
+}
+
+test "nested SQL saves pending caller writes across a failed batch and rolls back with its caller" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let other = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer other.close()
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        defer close_nested(key, pool)
+        let dir = new_dir()
+        let lake = Lake.folder(dir)
+        defer lake.close()
+        lake.nested = key
+        assert answered("create table t as select 1 as i", mut lake, pool)? == "1"
+        let data: u64 = files_under("$dir/t/data")
+        let _ = answered("begin", mut lake, pool)?
+        assert answered("insert into t values (2)", mut lake, pool)? == "1"
+        let entered = enter_nested(mut lake, pool, Limits {}, true)?
+        let (snap, limits, _) = nested_snapshot(key)?
+        let insert = "insert into t values (?)"
+        let args: Vec<Value> = [.Int(exec.Wide.of(3))]
+        let schema = nested_describe(insert, move snap, other, limits, args)?
+        assert schema.fields[0].name == "Count" && schema.fields[0].kind == 2
+        assert nested_count(key, other)? == "2"
+        let (change, _, _) = nested_snapshot(key)?
+        let count = nested_query(insert, move change, other, limits, args)?
+        assert count.extension_result()?.0.fields[0].kind == 2 && count.show(0, 0) == "1"
+        count.close()
+        let files = files_under("$dir/t/data")
+        assert (try nested_rows(key, "insert into t values (4); select error('discard')", other)) is .Err(_)
+        assert files_under("$dir/t/data") == files
+        assert nested_rows(key, "select i from t order by i", other)? == "1;2;3"
+        assert (try nested_rows(key, "select ?; select 1", other, args)) is .Err(_)
+        assert nested_rows(key, "create temp table staged as select 1 as i", other)? == "1"
+        publish_nested(mut lake, entered, pool)?
+        leave_nested(mut lake, entered, pool)
+        assert answered("select i from t order by i", mut lake, pool)? == "1;2;3"
+        assert answered("from staged", mut lake, pool)? == "1"
+        let _ = answered("rollback", mut lake, pool)?
+        assert answered("from t", mut lake, pool)? == "1" && files_under("$dir/t/data") == data
+        assert (try answered("from staged", mut lake, pool)) is .Err(_)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "nested SQL discards an abandoned write and enforces the caller's permissions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        defer close_nested(key, pool)
+        let lake = Lake.empty()
+        lake.nested = key
+        let start = enter_nested(mut lake, pool, Limits {}, true)?
+        assert nested_rows(key, "create temp table t as select 2 as i", pool)? == "1"
+        let (staged, _, _) = nested_snapshot(key)?
+        assert std.sys.Fs.exists(staged.temps.dir)?
+        for s in ["commit", "rollback", "begin", "copy (select 1) to 'blocked.csv'", "set memory_limit = '1GB'"] {
+            assert (try nested_rows(key, s, pool)) is .Err(_)
+        }
+        abort_nested(key)
+        assert (try publish_nested(mut lake, start, pool)) is .Err(_)
+        leave_nested(mut lake, start, pool)
+        assert !std.sys.Fs.exists(staged.temps.dir)?
+        lake.begin(true)?
+        let ro = enter_nested(mut lake, pool, Limits {}, true)?
+        assert (try nested_rows(key, "create temp table t(i int)", pool)) is .Err(_)
+        leave_nested(mut lake, ro, pool)
+        lake.end(false, pool)?
+        let planning = enter_nested(mut lake, pool, Limits {})?
+        assert (try nested_rows(key, "create temp table t(i int)", pool)) is .Err(_)
+        leave_nested(mut lake, planning, pool)
+    }
+}
+
+test "nested SQL reclaims new temporary paths after a definite commit conflict" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        defer close_nested(key, pool)
+        let lake = Lake.empty()
+        defer lake.close()
+        lake.nested = key
+        let _ = answered("attach ':memory:' as db", mut lake, pool)?
+        assert set_up("use db", mut lake)?
+        let tx = enter_nested(mut lake, pool, Limits {}, true)?
+        let sql_text = "create schema uncommitted; create table collision(i int); create temp table extra as select 10 as n"
+        assert nested_rows(key, sql_text, pool)? == "1"
+        let room = "${lake.temps.dir}/${lake.temps.made + 1}"
+        assert std.sys.Fs.exists(room)?
+        let writer = Lake.folder(lake.root)
+        assert answered("create table collision as select 20 as i", mut writer, pool)? == "1"
+        assert (try publish_nested(mut lake, tx, pool)) is .Err(_)
+        leave_nested(mut lake, tx, pool)
+        assert !std.sys.Fs.exists(room)? && !std.sys.Fs.exists("${lake.root}/uncommitted")?
+        assert answered("from collision", mut lake, pool)? == "20"
+        assert answered("create temp table extra as select 30 as n", mut lake, pool)? == "1"
+        assert answered("from extra", mut lake, pool)? == "30"
     }
 }

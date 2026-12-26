@@ -1,4 +1,4 @@
-#include "bridge.h"
+#include "query.h"
 #include "../packed.h"
 
 #include <ctype.h>
@@ -1057,6 +1057,38 @@ bool ib_duck_read_value(duckdb_value v, duckdb_type expected, void *out) {
         return true;
     default: return false;
     }
+}
+
+/* A STRING or BLOB borrows the bytes of the input value until the
+   parameter or appender makes its own copy. */
+ib_parameter ib_duck_parameter(duckdb_value handle) {
+    value *v = payload(handle);
+    duckdb_type id = value_id(handle);
+    ib_parameter p = {.tag = exact_leaf(id), .valid = 1};
+    switch (id) {
+    case DUCKDB_TYPE_SQLNULL: return (ib_parameter){.tag = IB_INTEGER};
+    case DUCKDB_TYPE_VARCHAR: case DUCKDB_TYPE_BLOB: p.slot.bytes = v->bytes; break;
+    case DUCKDB_TYPE_FLOAT: case DUCKDB_TYPE_DOUBLE: p.slot.real = v->real; break;
+    case DUCKDB_TYPE_DATE: p.slot.number = v->date.days; break;
+    case DUCKDB_TYPE_TIME: p.slot.number = v->time.micros; break;
+    case DUCKDB_TYPE_TIMESTAMP: case DUCKDB_TYPE_TIMESTAMP_TZ: p.slot.number = v->timestamp.micros; break;
+    case DUCKDB_TYPE_TIMESTAMP_NS: case DUCKDB_TYPE_TIMESTAMP_TZ_NS: p.slot.number = v->timestamp_ns.nanos; break;
+    case DUCKDB_TYPE_INTERVAL:
+        p.slot.interval = (ib_interval){v->interval.micros, v->interval.days, v->interval.months};
+        break;
+    case DUCKDB_TYPE_HUGEINT:
+        p.slot.wide = (ib_wide){(uint64_t)v->integer, (uint64_t)((u128)v->integer >> 64)};
+        break;
+    case DUCKDB_TYPE_UHUGEINT: p.slot.wide = (ib_wide){v->uhuge.lower, v->uhuge.upper}; break;
+    case DUCKDB_TYPE_DECIMAL:
+        p.tag = IB_DECIMAL(v->decimal.width, v->decimal.scale);
+        p.slot.wide = (ib_wide){v->decimal.value.lower, (uint64_t)v->decimal.value.upper};
+        break;
+    default:
+        if (id >= DUCKDB_TYPE_BOOLEAN && id <= DUCKDB_TYPE_UBIGINT) p.slot.bits = (uint64_t)v->integer;
+        else p.tag = 0;
+    }
+    return p;
 }
 
 /* Bind getters return owned values. Preserve the declared type even when a

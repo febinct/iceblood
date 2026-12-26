@@ -18,6 +18,7 @@ struct Request {
     std::string catalog{};
     uint64_t type_count = 0;
     const ib_nested_type *types = nullptr;
+    uint64_t result = 0; // resolved scalar result tag, zero for fixed signatures
 };
 
 struct Reply {
@@ -58,6 +59,9 @@ std::string read_catalog(const ib_host &host);
 std::string catalog();
 // On success release result.owner via result.release. Throws on error.
 void query(const std::string &sql, ib_query_result &result);
+// A table replacement is exactly one read-only SELECT. A describe request
+// returns the schema and never executes the replacement.
+void table_plan(const std::string &sql, bool execute, ib_query_result &result);
 // One WKT value in, one owned WKB value out.
 std::string geometry(const std::string &wkt);
 

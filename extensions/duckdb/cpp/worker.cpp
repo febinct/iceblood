@@ -96,16 +96,17 @@ class Worker {
         if (r.index >= module.count) throw std::runtime_error("invalid extension function index");
         const auto &fn = module.functions[r.index];
         const bool table = fn.kind == IB_TABLE;
-        const bool bind = table && (fn.flags & IB_DYNAMIC_SCHEMA) && (r.op == Op::Scalar || r.op == Op::Init);
+        const bool resolve = fn.kind == IB_SCALAR && (fn.flags & IB_RESOLVE_SCALAR) && r.op == Op::Init;
+        const bool bind = resolve || (table && (fn.flags & IB_DYNAMIC_SCHEMA) && (r.op == Op::Scalar || r.op == Op::Init));
         // Aggregate bind sees concrete types even when there are no rows.
         const bool bind_args = fn.kind == IB_AGGREGATE && r.op == Op::Init && has_any(fn);
-        const bool inputs = bind_args || r.op == Op::Scalar || (table ? r.op == Op::Init : r.op == Op::Update);
+        const bool inputs = resolve || bind_args || r.op == Op::Scalar || (table ? r.op == Op::Init : r.op == Op::Update);
         if (r.argc != (inputs ? fn.argc : 0)) throw std::runtime_error("extension argument count mismatch");
         validate_arguments(r, fn, module);
         frame.extended.type_count = r.type_count;
         frame.extended.types = r.types;
 
-        const bool one = (table && inputs) || r.op == Op::Finalize;
+        const bool one = resolve || (table && inputs) || r.op == Op::Finalize;
         const bool batch = (r.op == Op::Scalar && !table) || r.op == Op::Update;
         if ((!batch && r.count != (one ? 1U : 0U)) || (table && batch && !r.count))
             throw std::runtime_error("invalid extension row count");
@@ -131,6 +132,11 @@ class Worker {
             callback = fn.scalar;
             break;
         case Op::Init:
+            if (resolve) {
+                if (r.handle || r.other >> fn.argc) throw std::runtime_error("invalid scalar resolve request");
+                callback = fn.init;
+                break;
+            }
             if (fn.kind == IB_SCALAR || !next) throw std::runtime_error("invalid extension state initialization");
             created = std::make_unique<State>(fn);
             call.state = created->data.get();
@@ -162,9 +168,9 @@ class Worker {
         default:
             throw std::runtime_error("invalid extension operation");
         }
-        if (fn.kind == IB_SCALAR || r.op == Op::Finalize) {
+        if ((fn.kind == IB_SCALAR && !resolve) || r.op == Op::Finalize) {
             reply.columns = 1;
-            call.out = storage.allocate(fn.result, r.count);
+            call.out = storage.allocate(r.result ? r.result : fn.result, r.count);
         }
         auto *out = call.out;
         std::vector<ib_vector> original;

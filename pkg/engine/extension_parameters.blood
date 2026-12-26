@@ -1,0 +1,102 @@
+/// Bound parameters and statement metadata for native SQL clients.
+namespace engine
+
+/// Only the parameter decoder can supply a constant to the binder this way.
+@derive(Eq, Show)
+pub struct NativeParameter {
+    priv constant: exec.Ex,
+}
+
+/// Keep the widths of the native slots, including unsigned and 128-bit
+/// integers. The host has already checked each value against its descriptor.
+pub fn parameter_values(columns: Vec<extension.Column>) -> Vec<Value> fails { Error } {
+    if columns.len() > 65535 { fail said("nested SQL accepts at most 65535 parameters") }
+    let values: Vec<Value> = Vec.with_capacity(columns.len())
+    for c in columns {
+        let t = exec.extension_type(c.kind)
+        if t == .Null || c.kind >= 0x10000 && exec.extension_leaf(t) != .Some(c.kind) {
+            fail said("invalid nested SQL parameter type")
+        }
+        let strings = extension.string_slot(c.kind)
+        let slots = if strings { c.texts.len() } else { c.bits.len() }
+        if c.valid.len() != 1 || c.valid[0] > 1 || slots != 1 || extension.wide_slot(c.kind) && c.high.len() != 1 {
+            fail said("expected one row per nested SQL parameter")
+        }
+        if c.valid[0] == 0 { values.push(.Null); continue }
+        let constant = if strings {
+            exec.Ex { op: .Const, typ: t, s: exec.show_bytes(t, c.texts[0]) }
+        } else {
+            exec.Ex.number(t, exec.extension_number(c, 0))
+        }
+        values.push(.Native(NativeParameter { constant: move constant }))
+    }
+    move values
+}
+
+priv fn parameter_statement_kind(s: sql.Statement, source: str) -> str {
+    match s {
+        .Query { .. } | .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases | .ShowIndexes { .. } => "SELECT",
+        .Explain { .. } => "EXPLAIN",
+        .Stepped { of, .. } => parameter_statement_kind(of, source),
+        .Change { of, returning, .. } => {
+            let kind = parameter_statement_kind(of, source)
+            if returning.len() > 0 { "${kind}_RETURNING" } else { move kind }
+        }
+        // The parser lowers COPY FROM to INSERT.
+        .Insert { .. } => if std.text.lower(source).starts_with("copy") { "COPY" } else { "INSERT" },
+        .Update { .. } => "UPDATE",
+        .Delete { .. } | .Truncate { .. } => "DELETE",
+        .Merge { .. } => "MERGE_INTO",
+        .CreateTable { make } => if make.query.len() > 0 { "CTAS" } else { "CREATE" },
+        .CreateSchema { .. } | .CreateView { .. } | .CreateIndex { .. } | .CreateTrigger { .. } => "CREATE",
+        .Drop { .. } | .DropIndex { .. } | .DropTrigger { .. } => "DROP",
+        .Alter { .. } | .Reindex { .. } | .RenameView { .. } | .CommentView { .. } => "ALTER",
+        .AttachMemory { .. } => "ATTACH",
+        .Copy { .. } => "COPY",
+        .CopyDatabase { .. } => "COPY_DATABASE",
+        .Export { .. } | .Import { .. } => "EXPORT",
+        .Maintain { task } => if task is .Call { .. } { "CALL" } else { "ALTER" },
+        .Execute { .. } => "EXECUTE",
+        .Begin { .. } | .Commit | .Rollback => "TRANSACTION",
+        .Keep { keep } => match keep {
+            .CreateMacro { .. } | .CreateType { .. } | .CreateSequence { .. } => "CREATE",
+            .DropMacro { .. } | .DropType { .. } | .DropSequence { .. } | .Deallocate { .. } => "DROP",
+            .Prepare { .. } => "PREPARE",
+            .Comment { .. } => "ALTER",
+            .Variable { .. } | .Option { .. } | .ResetVariable { .. } | .ResetOption { .. } => "SET",
+        }
+    }
+}
+
+priv fn parameter_statement(source: str) -> (str, u64) fails { sql.SyntaxError } {
+    if sql.parse_step(source)? is .Some(step) {
+        if step is .Use { .. } { return ("SET", 0) }
+        if step is .Detach { .. } { return ("DETACH", 0) }
+    }
+    let (s, n) = sql.parse_statement(source)?
+    (parameter_statement_kind(s, source), n)
+}
+
+/// Extract without binding: an earlier statement can create a table or
+/// switch databases before a later statement is prepared.
+pub fn extract_sql(text: str) -> (extension.TableSchema, Vec<extension.Column>) fails { Error } {
+    let schema = extension.TableSchema { fields: [
+        extension.Field { name: "sql", kind: 4 },
+        extension.Field { name: "param_count", kind: 2 },
+        extension.Field { name: "kind", kind: 4 },
+    ], shapes: [] }
+    let statements = extension.Column { kind: 4 }
+    let counts = extension.Column { kind: 2 }
+    let kinds = extension.Column { kind: 4 }
+    for (start, source) in sql.split(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) } {
+        let (kind, n) = parameter_statement(source) catch { sql.SyntaxError { at, what } => fail syntax_error(text, start + at, what) }
+        if n > 65535 { fail said("nested SQL accepts at most 65535 parameters") }
+        statements.valid.push(1)
+        statements.texts.push(std.bytes.of_str(source))
+        counts.valid.push(1)
+        counts.bits.push(n.to_i64())
+        kinds.valid.push(1)
+        kinds.texts.push(std.bytes.of_str(kind))
+    }
+    (move schema, [move statements, move counts, move kinds])
+}

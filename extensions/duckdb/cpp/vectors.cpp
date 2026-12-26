@@ -684,9 +684,12 @@ struct Chunk::Impl {
     }
 };
 
-Chunk::Chunk(const std::vector<Value> &values) : impl(std::make_unique<Impl>(1)) {
-    for (const auto &value : values) {
-        auto &v = impl->add(value.type, 0);
+Chunk::Chunk(const std::vector<Value> &values, const std::vector<uint64_t> *tags, uint64_t count)
+    : impl(std::make_unique<Impl>(count)) {
+    require(!tags || tags->size() == values.size(), "C++ constant schema mismatch");
+    for (size_t i = 0; i < values.size(); ++i) {
+        const auto &value = values[i];
+        auto &v = impl->add(value.type, tags ? tags->at(i) : 0);
         v.buffer->set_type(constant);
         v.buffer->set(v.type, 0, value);
     }
@@ -733,14 +736,22 @@ Chunk::~Chunk() = default;
 void *Chunk::chunk() { return &impl->data; }
 void *Chunk::detach() { return new DataChunk(std::move(impl->data)); }
 void destroy_chunk(void *p) { static_cast<DataChunk *>(p)->~DataChunk(); }
+Value vector_value(const void *p, uint64_t row) {
+    const auto &v = resolve(*static_cast<const Vector *>(p), row);
+    return v.buffer->get(v.type, row);
+}
+void set_vector_value(void *p, uint64_t row, const Value &value) {
+    auto &v = *static_cast<Vector *>(p);
+    require(v.buffer && v.buffer->encoding == flat && row < v.buffer->capacity(), "invalid C++ cast output vector");
+    v.buffer->set(v.type, row, value);
+}
 Value chunk_value(const void *p, uint64_t col, uint64_t row) {
     require(p, "missing C++ result chunk");
     const auto &data = *static_cast<const DataChunk *>(p);
     require(col < data.columns.size(), "C++ result column out of range");
     const auto &source = data.columns[col];
     require(source.buffer && row < data.count.value_or(source.buffer->count), "C++ result row out of range");
-    const auto &v = resolve(source, row);
-    return v.buffer->get(v.type, row);
+    return vector_value(&source, row);
 }
 void *Chunk::vectors() { return impl->data.columns.data(); }
 void *Chunk::vector(uint64_t i) { return &impl->data.columns.at(i); }
@@ -749,6 +760,30 @@ uint64_t Chunk::size() const {
     auto &d = impl->data;
     if (d.count) return *d.count;
     return d.columns.empty() || !d.columns[0].buffer ? 0 : d.columns[0].buffer->count;
+}
+
+void Chunk::cast(size_t column, const LogicalType &target, Value (*convert)(const Value &, const LogicalType &)) {
+    auto &source = impl->data.columns.at(column);
+    auto result = make_vector(target, impl->budget, batch);
+    result.buffer->set_size(size());
+    bool literal = source.buffer->encoding == constant;
+    if (literal) result.buffer->set_type(constant);
+    for (uint64_t i = 0; i < (literal ? 1 : size()); ++i) {
+        auto value = source.buffer->get(source.type, i);
+        result.buffer->set(target, i, convert(value, target));
+    }
+    source = std::move(result);
+    impl->schema[column] = target;
+    impl->tags[column] = 0; // the input tag no longer describes this column
+}
+
+// A replacement reference can have a different nested type index from the
+// output. Compare the full types, then pack with the registered output tag.
+void Chunk::project(ib_call &call, size_t column, uint64_t offset, const LogicalType &result) const {
+    require(offset <= call.count && size() <= call.count - offset, "invalid C++ scalar projection range");
+    const auto &v = impl->data.columns.at(column);
+    check_output(result, v);
+    for (uint64_t i = 0; i < size(); ++i) store(call, *call.out, offset + i, v, i);
 }
 
 void Chunk::copy(ib_call &call, uint64_t n, uint64_t to, uint64_t from) const {

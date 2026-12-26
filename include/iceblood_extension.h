@@ -32,7 +32,7 @@ extern "C" {
 #define IB_LIST 24
 #define IB_STRUCT 25
 #define IB_MAP 26
-/* Input only. The vector carries the concrete type for each call. */
+/* Polymorphic input, or an IB_RESOLVE_SCALAR result. Vectors carry concrete types. */
 #define IB_ANY 27
 #define IB_JSON 28
 /* Shape kinds. Each has one BLOB field named by its CRS ("" if unknown).
@@ -62,6 +62,10 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 #define IB_CONSTANT_ARGUMENTS 32
 /* IB_DYNAMIC_SCHEMA only. user points to ib_table_with_options. */
 #define IB_TYPED_OPTIONS 64
+/* Scalar with IB_ANY result. init writes a one-field ib_table_schema
+   to call.out. Its single argument row contains typed NULL placeholders
+   for nonconstant expressions. call.other points to the constant mask. */
+#define IB_RESOLVE_SCALAR 128
 #define IB_MAX_ARGS 16
 /* One presence bit per slot, only for tables with IB_DYNAMIC_SCHEMA. */
 #define IB_MAX_DYNAMIC_ARGS 64
@@ -139,8 +143,8 @@ typedef struct {
     const ib_nested_type *types;
 } ib_extension_with_types;
 
-/* When a signature includes IB_ANY and argc is nonzero, the frame
-   carries any additional argument shapes after the module's shape table.
+/* For IB_RESOLVE_SCALAR, or IB_ANY input with nonzero argc, the frame
+   carries additional argument and result shapes after the module's shape table.
    IB_NESTED(module_type_count + i) refers to types[i] for this call. */
 typedef struct {
     ib_call base;
@@ -187,7 +191,8 @@ typedef struct {
     const ib_nested_type *types;
 } ib_table_schema;
 
-/* Optional read-only SQL services. Copy the host table during startup.
+/* Optional SQL services. Check size before accessing each appended field.
+   Copy the host table during startup. Writes share the calling transaction.
    Use it only during callbacks, including initialization. The byte length
    excludes the terminator. Zero the result before each call and invoke its
    release function once if set, even on failure. Neither input is retained.
@@ -206,10 +211,21 @@ typedef struct {
     void *user;
     int32_t (*query)(void *user, const char *sql, uint64_t length, ib_query_result *result, char error[IB_ERROR_SIZE]);
     int32_t (*catalog)(void *user, char *out, uint64_t capacity);
-    /* Bind a single read-only statement without executing it. */
+    /* Bind a single statement without executing it. */
     int32_t (*describe)(void *user, const char *sql, uint64_t length, ib_query_result *result, char error[IB_ERROR_SIZE]);
     /* Parse WKT and return a single BLOB column with one ISO WKB value. */
     int32_t (*geometry)(void *user, const char *wkt, uint64_t length, ib_query_result *result, char error[IB_ERROR_SIZE]);
+    /* Parse without binding. One row per statement: sql VARCHAR,
+       param_count BIGINT, kind VARCHAR. */
+    int32_t (*extract)(void *user, const char *sql, uint64_t length, ib_query_result *result, char error[IB_ERROR_SIZE]);
+    /* Bind one row of scalar vectors in parameter order. */
+    int32_t (*query_params)(void *user, const char *sql, uint64_t length, uint64_t nparams, const ib_vector *values,
+                      ib_query_result *result, char error[IB_ERROR_SIZE]);
+    int32_t (*describe_params)(void *user, const char *sql, uint64_t length, uint64_t nparams, const ib_vector *values,
+                      ib_query_result *result, char error[IB_ERROR_SIZE]);
+    /* A generated plan must contain a single read-only query. */
+    int32_t (*query_plan)(void *user, const char *sql, uint64_t length, ib_query_result *result, char error[IB_ERROR_SIZE]);
+    int32_t (*describe_plan)(void *user, const char *sql, uint64_t length, ib_query_result *result, char error[IB_ERROR_SIZE]);
 } ib_host;
 const ib_extension *iceblood_extension_init_host_v1(uint64_t abi, const char *config,
                                                     char error[IB_ERROR_SIZE], const ib_host *host);

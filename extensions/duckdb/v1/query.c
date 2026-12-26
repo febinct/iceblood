@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "bridge.h"
+#include "query.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +8,7 @@
    destroy_result; each fetched chunk owns its physical DuckDB buffers. */
 typedef struct {
     ib_query_result data;
+    ib_duck_kind kind;
     duckdb_logical_type *types;
     idx_t next;
     enum { UNUSED, CHUNKS, LEGACY } mode;
@@ -18,13 +19,13 @@ static result_data *data_of(duckdb_result *r) {
     return r ? r->internal_data : NULL;
 }
 
-static const char *result_error(duckdb_result *r) {
+const char *ib_duck_result_error(duckdb_result *r) {
     result_data *d = data_of(r);
     return d && d->error[0] ? d->error : NULL;
 }
 
 static duckdb_error_type result_error_type(duckdb_result *r) {
-    return result_error(r) ? DUCKDB_ERROR_EXECUTOR : DUCKDB_ERROR_INVALID;
+    return ib_duck_result_error(r) ? DUCKDB_ERROR_EXECUTOR : DUCKDB_ERROR_INVALID;
 }
 
 static idx_t column_count(duckdb_result *r) {
@@ -45,20 +46,29 @@ static duckdb_type column_type(duckdb_result *r, idx_t i) {
     return i < column_count(r) ? ib_duck_type_id(data_of(r)->types[i]) : DUCKDB_TYPE_INVALID;
 }
 
+const ib_table_schema *ib_duck_schema(duckdb_result *r) {
+    return column_count(r) ? &data_of(r)->data.schema : NULL;
+}
+
 static duckdb_logical_type column_logical_type(duckdb_result *r, idx_t i) {
     return i < column_count(r) ? ib_duck_clone_type(data_of(r)->types[i]) : NULL;
 }
 
 static duckdb_statement_type result_statement_type(duckdb_result r) {
-    return column_count(&r) ? DUCKDB_STATEMENT_TYPE_SELECT : DUCKDB_STATEMENT_TYPE_INVALID;
+    return column_count(&r) ? data_of(&r)->kind.statement : DUCKDB_STATEMENT_TYPE_INVALID;
 }
 
 static duckdb_result_type result_return_type(duckdb_result r) {
-    return column_count(&r) ? DUCKDB_RESULT_TYPE_QUERY_RESULT : DUCKDB_RESULT_TYPE_INVALID;
+    return column_count(&r) ? data_of(&r)->kind.result : DUCKDB_RESULT_TYPE_INVALID;
 }
 
 static bool result_is_streaming(duckdb_result r) { (void)r; return false; }
-static idx_t rows_changed(duckdb_result *r) { (void)r; return 0; }
+static idx_t rows_changed(duckdb_result *r) {
+    if (row_count(r) != 1 || column_count(r) != 1 || result_return_type(*r) != DUCKDB_RESULT_TYPE_CHANGED_ROWS ||
+        column_type(r, 0) != DUCKDB_TYPE_BIGINT) return 0;
+    const ib_vector *count = data_of(r)->data.columns;
+    return count->valid[0] ? *(const uint64_t *)count->data : 0;
+}
 
 static void free_column(duckdb_column *col, idx_t count) {
     void *data = col->deprecated_data;
@@ -70,7 +80,7 @@ static void free_column(duckdb_column *col, idx_t count) {
     free(col->deprecated_nullmask);
 }
 
-static void destroy_result(duckdb_result *r) {
+void ib_duck_destroy_result(duckdb_result *r) {
     if (!r) return;
     result_data *d = data_of(r);
     if (d) {
@@ -88,12 +98,18 @@ static void destroy_result(duckdb_result *r) {
     *r = (duckdb_result){0};
 }
 
-static void execute(result_data *d, const ib_host *host, const char *sql, bool describe) {
-    if (!host || !(describe ? host->describe : host->query) || !sql) {
+static void execute(result_data *d, const ib_host *host, const char *sql, idx_t count,
+                    const ib_vector *params, bool describe) {
+    if (!host || !sql || (count ? !(describe ? host->describe_params : host->query_params)
+                               : !(describe ? host->describe : host->query))) {
         ib_duck_error("nested SQL requires a live Iceblood connection and query");
         return;
     }
-    if (!(describe ? host->describe : host->query)(host->user, sql, strlen(sql), &d->data, d->error)) {
+    int32_t ok = count ? (describe ? host->describe_params : host->query_params)(
+                              host->user, sql, strlen(sql), count, params, &d->data, d->error)
+                       : (describe ? host->describe : host->query)(
+                              host->user, sql, strlen(sql), &d->data, d->error);
+    if (!ok) {
         ib_duck_error("Iceblood nested SQL failed");
         return;
     }
@@ -123,7 +139,8 @@ static void execute(result_data *d, const ib_host *host, const char *sql, bool d
     }
 }
 
-static duckdb_state run_sql(const ib_host *host, const char *sql, duckdb_result *out, bool describe) {
+duckdb_state ib_duck_sql(const ib_host *host, const char *sql, ib_duck_kind kind, idx_t count,
+                         const ib_vector *params, duckdb_result *out, bool describe, const char *failure) {
     duckdb_result r = {0};
     result_data *d = calloc(1, sizeof(*d));
     if (!d) {
@@ -135,155 +152,19 @@ static duckdb_state run_sql(const ib_host *host, const char *sql, duckdb_result 
     /* A failed query is recoverable by the caller. Keep its diagnostic
        separate from the active scalar, aggregate, bind or init callback. */
     char *previous = ib_duck_enter(d->error);
-    execute(d, host, sql, describe);
+    d->kind = kind;
+    if (failure) ib_duck_error(failure);
+    else execute(d, host, sql, count, params, describe);
     bool ok = ib_duck_leave(previous);
     if (!ok) r.deprecated_error_message = d->error;
     else {
         r.deprecated_column_count = column_count(&r);
         r.deprecated_row_count = row_count(&r);
+        r.deprecated_rows_changed = rows_changed(&r);
     }
     if (out) *out = r;
-    else destroy_result(&r);
+    else ib_duck_destroy_result(&r);
     return ok ? DuckDBSuccess : DuckDBError;
-}
-
-static duckdb_state query(duckdb_connection con, const char *sql, duckdb_result *out) {
-    return run_sql(ib_duck_host(con), sql, out, false);
-}
-
-/* The host parser accepts one parameterless read-only statement. Bind it
-   without fetching rows, and execute against the current snapshot each
-   time. Prepared handles can outlive the extracted statement array. */
-typedef struct {
-    const ib_host *host;
-    duckdb_result schema;
-    idx_t refs;
-    char sql[];
-} statement;
-
-static statement *bind_statement(duckdb_connection con, const char *sql) {
-    size_t n = sql ? strlen(sql) : 0;
-    statement *s = n < SIZE_MAX - sizeof(*s) ? calloc(1, sizeof(*s) + n + 1) : NULL;
-    if (!s) {
-        ib_duck_error("out of memory preparing Iceblood query");
-        return NULL;
-    }
-    s->refs = 1;
-    s->host = ib_duck_host(con);
-    if (n) memcpy(s->sql, sql, n);
-    run_sql(s->host, sql, &s->schema, true);
-    if (!s->schema.internal_data) {
-        free(s);
-        return NULL;
-    }
-    return s;
-}
-
-static void release_statement(statement *s) {
-    if (s && !--s->refs) {
-        destroy_result(&s->schema);
-        free(s);
-    }
-}
-
-static idx_t extract_statements(duckdb_connection con, const char *sql, duckdb_extracted_statements *out) {
-    if (!out) return 0;
-    *out = calloc(1, sizeof(**out));
-    if (!*out) return 0;
-    statement *s = bind_statement(con, sql);
-    (*out)->internal_ptr = s;
-    return s && column_count(&s->schema) ? 1 : 0;
-}
-
-static const char *extract_statements_error(duckdb_extracted_statements handle) {
-    statement *s = handle ? handle->internal_ptr : NULL;
-    return s ? result_error(&s->schema) : "invalid extracted statements";
-}
-
-static void destroy_extracted(duckdb_extracted_statements *handle) {
-    if (handle && *handle) {
-        release_statement((*handle)->internal_ptr);
-        free(*handle);
-        *handle = NULL;
-    }
-}
-
-static duckdb_state prepared_handle(statement *s, duckdb_prepared_statement *out) {
-    if (out) *out = s ? calloc(1, sizeof(**out)) : NULL;
-    if (!out || !*out) {
-        release_statement(s);
-        return DuckDBError;
-    }
-    (*out)->internal_ptr = s;
-    return column_count(&s->schema) ? DuckDBSuccess : DuckDBError;
-}
-
-static duckdb_state prepare(duckdb_connection con, const char *sql, duckdb_prepared_statement *out) {
-    return prepared_handle(bind_statement(con, sql), out);
-}
-
-static duckdb_state prepare_extracted_statement(duckdb_connection con, duckdb_extracted_statements handle,
-                                                idx_t index, duckdb_prepared_statement *out) {
-    statement *s = handle ? handle->internal_ptr : NULL;
-    if (!s || index || !s->host || s->host != ib_duck_host(con)) {
-        if (out) *out = NULL;
-        return DuckDBError;
-    }
-    ++s->refs;
-    return prepared_handle(s, out);
-}
-
-static void destroy_prepare(duckdb_prepared_statement *handle) {
-    if (handle && *handle) {
-        release_statement((*handle)->internal_ptr);
-        free(*handle);
-        *handle = NULL;
-    }
-}
-
-static duckdb_result *prepared_schema(duckdb_prepared_statement p) {
-    statement *s = p ? p->internal_ptr : NULL;
-    return s ? &s->schema : NULL;
-}
-
-static const char *prepare_error(duckdb_prepared_statement p) {
-    return p ? result_error(prepared_schema(p)) : "invalid prepared statement";
-}
-
-static idx_t nparams(duckdb_prepared_statement p) { (void)p; return 0; }
-
-static duckdb_state clear_bindings(duckdb_prepared_statement p) {
-    return column_count(prepared_schema(p)) ? DuckDBSuccess : DuckDBError;
-}
-
-static duckdb_statement_type prepared_statement_type(duckdb_prepared_statement p) {
-    return p ? result_statement_type(*prepared_schema(p)) : DUCKDB_STATEMENT_TYPE_INVALID;
-}
-
-static idx_t prepared_statement_column_count(duckdb_prepared_statement p) {
-    return column_count(prepared_schema(p));
-}
-
-static const char *prepared_statement_column_name(duckdb_prepared_statement p, idx_t i) {
-    const char *name = column_name(prepared_schema(p), i);
-    return name ? strdup(name) : NULL;
-}
-
-static duckdb_type prepared_statement_column_type(duckdb_prepared_statement p, idx_t i) {
-    return column_type(prepared_schema(p), i);
-}
-
-static duckdb_logical_type prepared_statement_column_logical_type(duckdb_prepared_statement p, idx_t i) {
-    return column_logical_type(prepared_schema(p), i);
-}
-
-static duckdb_state execute_prepared(duckdb_prepared_statement p, duckdb_result *out) {
-    if (!prepared_statement_column_count(p)) {
-        if (out) *out = (duckdb_result){0};
-        return DuckDBError;
-    }
-    statement *s = p->internal_ptr;
-    return run_sql(s->host, s->sql, out, false);
 }
 
 static idx_t result_chunk_count(duckdb_result r) {
@@ -435,25 +316,9 @@ static char *value_varchar_internal(duckdb_result *r, idx_t col, idx_t row) {
 
 void ib_duck_query_api(duckdb_ext_api_v1 *api) {
 #define INSTALL(name) api->duckdb_##name = name
-    INSTALL(query);
-    INSTALL(extract_statements);
-    INSTALL(extract_statements_error);
-    INSTALL(destroy_extracted);
-    INSTALL(prepare);
-    INSTALL(prepare_extracted_statement);
-    INSTALL(destroy_prepare);
-    INSTALL(prepare_error);
-    INSTALL(nparams);
-    INSTALL(clear_bindings);
-    INSTALL(prepared_statement_type);
-    INSTALL(prepared_statement_column_count);
-    INSTALL(prepared_statement_column_name);
-    INSTALL(prepared_statement_column_type);
-    INSTALL(prepared_statement_column_logical_type);
-    INSTALL(execute_prepared);
-    api->duckdb_execute_prepared_streaming = execute_prepared;
-    INSTALL(destroy_result);
-    INSTALL(result_error);
+    ib_duck_prepare_api(api);
+    api->duckdb_destroy_result = ib_duck_destroy_result;
+    api->duckdb_result_error = ib_duck_result_error;
     INSTALL(result_error_type);
     INSTALL(column_count);
     INSTALL(column_name);

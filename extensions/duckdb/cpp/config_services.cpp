@@ -1,4 +1,5 @@
 #include "config_services.hpp"
+#include "http.hpp"
 #include <deque>
 #include <map>
 #include <unordered_set>
@@ -113,51 +114,55 @@ struct Logs {
 static_assert(sizeof(LogType) == 48 && sizeof(Logs) == 360);
 static_assert(offsetof(Logs, logger) == 200 && offsetof(Logs, sinks) == 248);
 
-// GetHTTPUtil always dereferences the current publication, even when the
-// database has no transport. No requests or clients can be created here.
-struct NoHTTP {
-    std::mutex lock;
-    Registry<Shared> quotas;
-
-    [[noreturn]] static void unavailable() {
-        throw std::runtime_error("HTTP transport is unavailable in Iceblood C++ extensions");
-    }
-    virtual ~NoHTTP() = default;
-    virtual String name() const { return "none"; }
-    virtual uint8_t policy() const { return 1; } // EPHEMERAL
-    virtual Owned database_params(void *, const String &) { unavailable(); }
-    virtual Owned client_params(void *, const String &) { unavailable(); }
-    virtual Owned opener_params(void *, void *) { unavailable(); }
-    virtual Owned client(void *, const String &) { unavailable(); }
-    virtual Owned extended(void *, const String &, void *) { unavailable(); }
-    virtual void close(Owned &&) { unavailable(); }
-    virtual Owned send(void *, Owned &) { unavailable(); }
-    virtual void log(void *, void *) { unavailable(); }
-    virtual bool retry(void *, void *) { return false; }
-    virtual void prepare(void *, uint64_t, uint64_t) { unavailable(); }
+// Packages run the transport manager's nonvirtual code. They insert pool
+// buckets directly into this map, and may leave reusable clients here until
+// teardown. Destroy clients before releasing any provider publications.
+struct ClientKey {
+    uint64_t provider, connection, session, domain, origin_hash, config_hash;
+};
+struct KeyHash {
+    // Only package code inserts or looks up buckets. Its libstdc++ nodes
+    // include the cached hash because the hash operator can throw.
+    size_t operator()(const ClientKey &) const = delete;
+};
+struct TransportConfig {
+    String proxy;
+    uint64_t port;
+    String username, password;
+    bool override_verify, verify;
+};
+struct ClientBucket {
+    ClientKey key;
+    String origin;
+    TransportConfig config;
+    std::vector<Owned> idle;
+    uint64_t reserved;
+    std::optional<uint64_t> non_empty_index;
 };
 struct Publication {
-    Shared provider = std::make_shared<NoHTTP>();
-    uint8_t policy = 1;
+    Shared provider;
+    uint8_t policy = 1; // EPHEMERAL
     uint64_t epoch = 0, connection = 0;
     bool poisoned = false;
 };
 struct Transport {
     std::mutex lock;
     std::vector<std::unique_ptr<Publication>> providers;
-    // SetHTTPUtil checks for idle clients after appending a publication.
-    // The worker has no capacity and never initializes a client pool.
-    uint64_t capacity = 0, reserved = 0;
-    std::unordered_multimap<uint64_t, void *> buckets;
+    uint64_t capacity = 16, reserved = 0;
+    std::unordered_multimap<ClientKey, ClientBucket, KeyHash> buckets;
     std::vector<void *> idle;
     std::deque<void *> waiters;
     bool closed = false;
     uint64_t current = 0, next = 1;
-    bool initialized = false;
+    bool initialized = true;
 
-    Transport() { providers.push_back(std::make_unique<Publication>()); }
+    explicit Transport(Module &m) {
+        providers.push_back(std::make_unique<Publication>(Publication{http::make_provider(m)}));
+        buckets.reserve(capacity);
+        idle.reserve(capacity);
+    }
 };
-static_assert(sizeof(NoHTTP) == 112 && sizeof(Publication) == 48);
+static_assert(sizeof(TransportConfig) == 112 && sizeof(ClientBucket) == 240 && sizeof(Publication) == 48);
 static_assert(sizeof(Transport) == 280 && offsetof(Transport, current) == 256);
 
 struct Services {
@@ -167,7 +172,7 @@ struct Services {
     Logs logs;
     Transport http;
 
-    explicit Services(void *db) : secrets(db) { logs.db = db; }
+    explicit Services(Module &m) : secrets(m.db), http(m) { logs.db = m.db; }
 };
 
 Settings &global(Module &m) {
@@ -197,7 +202,7 @@ void Settings::disable_loading(Module &module) {
 }
 
 std::shared_ptr<void> make_config_services(Module &m) {
-    auto services = std::make_shared<Services>(m.db);
+    auto services = std::make_shared<Services>(m);
     const size_t patch = m.version == "v2.0.0" ? 0 : 56;
     at<void *>(m.db, 96) = &services->secrets;
     at<void *>(m.db, 1128 + patch) = &services->errors;
@@ -209,15 +214,6 @@ std::shared_ptr<void> make_config_services(Module &m) {
 
 void check_config_services(Module &m, void *services) {
     auto &s = *static_cast<Services *>(services);
-    {
-        // Retain publications for the package's lifetime, but expose only
-        // the disabled provider to callbacks and reject new publications.
-        std::lock_guard<std::mutex> lock(s.http.lock);
-        s.http.current = 0;
-        s.http.closed = true;
-        if (s.http.providers.size() > 1)
-            m.skip(m.name, "HTTP transport providers are unavailable in Iceblood SQL");
-    }
     if (!s.secrets.functions.empty() || !s.secrets.types.empty() || !s.secrets.stores.empty())
         m.skip(m.name, "secret providers are unavailable in Iceblood SQL");
     if (!s.indexes.types.empty())
@@ -226,6 +222,15 @@ void check_config_services(Module &m, void *services) {
         m.skip(m.name, "extension logging is disabled");
     if (!global(m).parameters.empty())
         m.skip(m.name, "extension settings cannot be changed from Iceblood SQL");
+}
+
+void *http_provider(Module &m) {
+    if (!m.db) throw std::runtime_error("HTTP requires a database");
+    auto *manager = at<Transport *>(m.db, m.version == "v2.0.0" ? 1616 : 1672);
+    if (!manager) throw std::runtime_error("HTTP transport manager is unavailable");
+    std::lock_guard<std::mutex> lock(manager->lock);
+    if (manager->closed) throw std::runtime_error("HTTP transport manager is closed");
+    return manager->providers.at(manager->current)->provider.get();
 }
 
 void *database_logger(Module &m) {
@@ -275,14 +280,23 @@ uint8_t lookup_setting(Module &m, const String &name, Value &out, void *client) 
     else if (key == "extension_directory") index = 75 + shift;
     else if (key == "file_search_path") index = 83 + shift;
     else if (key == "home_directory") index = 88 + shift;
+    else if (key == "http_proxy_password" || key == "http_proxy_username") {
+        client = nullptr; // proxy credentials are global-only
+        index = (key == "http_proxy_password" ? 89 : 90) + shift;
+    } else if (!legacy && key == "http_retry_quota_throttled") index = 93;
+    else if (!legacy && key == "http_retry_throttled_wait_ms") index = 94;
     else return INVALID;
     auto scope = lookup(index);
     if (scope != INVALID) return scope;
     out = Value{};
-    if (key == "enable_external_access") {
+    if (key == "enable_external_access" || key == "http_retry_quota_throttled") {
         out.type = make_type(m, IB_BOOL);
         out.is_null = false;
         out.data.lo = 1;
+    } else if (key == "http_retry_throttled_wait_ms") {
+        out.type = make_type(m, IB_UBIGINT);
+        out.is_null = false;
+        out.data.lo = 0;
     } else {
         out.type = make_type(m, IB_VARCHAR);
         out.set_bytes({});

@@ -1,6 +1,8 @@
 // Exercise the callback ABI without a DuckDB installation.
 #include "context.hpp"
+#include "http.hpp"
 #include "types.hpp"
+#include <atomic>
 #include <cassert>
 #include <mutex>
 #include <unordered_map>
@@ -35,12 +37,76 @@ void check_opener(void *files, Module &module, void *client, void *logger) {
     struct File { std::string path; Shared options; } file{"sample", {}};
     assert(method<GetForFile>(opener, 2)(opener, "autoinstall_known_extensions", v, &file) == 0);
     assert(!v.is_null && v.type.id() == 10 && v.data.lo == 0);
+    auto *provider = method<Accessor>(opener, 6)(opener);
+    assert(provider);
+    using Initialize = std::unique_ptr<http::Params> (*)(void *, void *, void *);
+    auto params = method<Initialize>(provider, 6)(provider, opener, &file);
+    assert(params);
+    auto &settings = params->settings(module.version == "v2.0.0");
+    assert(settings.db == module.db && settings.provider == provider);
+    assert(settings.logger.get() == (client ? logger : nullptr));
+}
+
+void check_http(Module &m, void *client, void *other, bool legacy) {
+    // The opener borrows the current transport, not its predecessor at
+    // database construction. Each call owns a snapshot of the settings.
+    auto *db_files = at<void *>(m.db, legacy ? 1808 : 1864);
+    auto *opener = method<Accessor>(db_files, 65)(db_files);
+    auto *provider = method<Accessor>(opener, 6)(opener);
+    auto initialize = [&](void *ctx) {
+        auto *data = at<void *>(ctx, legacy ? 552 : 576);
+        auto *local = at<void *>(data, 136);
+        assert(method<Accessor>(local, 6)(local) == provider);
+        using Initialize = std::unique_ptr<http::Params> (*)(void *, void *, void *);
+        return method<Initialize>(provider, 6)(provider, local, nullptr);
+    };
+
+    using Slots = std::vector<std::pair<bool, Value>>;
+    auto &proxy = at<std::string>(m.db, 16 + 104 + 624);
+    auto &global = at<Slots>(m.db, legacy ? 1280 : 1336);
+    auto user = legacy ? 90u : 92u;
+    global.resize(user + 1);
+    Value value;
+    value.type = make_type(m, IB_VARCHAR);
+    value.set_bytes("fixture-user");
+    global[user] = {true, value};
+    value.set_bytes("fixture-password");
+    global[user - 1] = {true, value};
+    if (!legacy) {
+        auto &local = at<Slots>(client, 368);
+        local.resize(95);
+        value = Value{};
+        value.is_null = false;
+        value.type = make_type(m, IB_BOOL);
+        local[93] = {true, value};
+        value.type = make_type(m, IB_UBIGINT);
+        value.data.lo = 123;
+        local[94] = {true, value};
+    }
+    proxy = "http://proxy.invalid:4567";
+    auto first = initialize(client);
+    proxy.clear();
+    auto second = initialize(other);
+    auto &a = first->settings(legacy);
+    auto &b = second->settings(legacy);
+    assert(a.logger && b.logger && a.logger != b.logger);
+    assert(a.proxy == "proxy.invalid" && a.proxy_port == 4567);
+    assert(a.proxy_user == "fixture-user" && a.proxy_password == "fixture-password");
+    assert(b.proxy.empty() && !b.proxy_port && b.proxy_user.empty() && b.proxy_password.empty());
+    if (!legacy) {
+        auto &local = static_cast<http::CurrentParams &>(*first);
+        auto &defaults = static_cast<http::CurrentParams &>(*second);
+        assert(!local.quota_throttled && local.throttled_wait_ms == 123);
+        assert(defaults.quota_throttled && !defaults.throttled_wait_ms);
+    }
+    proxy = "proxy.invalid:70000";
     try {
-        method<Accessor>(opener, 6)(opener);
+        initialize(client);
         assert(false);
     } catch (const std::runtime_error &e) {
-        assert(std::strstr(e.what(), "HTTP"));
+        assert(std::strstr(e.what(), "proxy port"));
     }
+    proxy.clear();
 }
 
 void check_services(bool legacy) {
@@ -72,8 +138,21 @@ void check_services(bool legacy) {
     heap->free(heap->private_data, block, 4096);
 
     Context other(module);
+    check_http(module, client, other.client(), legacy);
     auto *other_data = at<void *>(other.client(), legacy ? 552 : 576);
     assert(at<void *>(other_data, 152) == buffers);
+    // OperatorProfiler reads both flags even when a package creates its
+    // own ThreadContext. Live I/O counters still belong to one client.
+    auto profiler = at<Shared>(data);
+    auto second_profiler = at<Shared>(other_data);
+    assert(profiler && second_profiler && profiler != second_profiler);
+    assert(at<void *>(profiler.get()) == client && at<void *>(second_profiler.get()) == other.client());
+    assert(!at<bool>(profiler.get(), legacy ? 360 : 520));
+    assert(!at<bool>(at<void *>(profiler.get()), legacy ? 80 : 104));
+    assert(!at<std::atomic<bool>>(profiler.get(), 8).load());
+    auto bytes_read = legacy ? 152 : 160;
+    assert(at<std::atomic<uint64_t>>(profiler.get(), bytes_read).fetch_add(32) == 0);
+    assert(at<std::atomic<uint64_t>>(second_profiler.get(), bytes_read).load() == 0);
     // DatabaseManager::GetDatabases(context) appends this slot to its result.
     auto temp = at<Shared>(data, 16);
     assert(temp && temp != at<Shared>(other_data, 16));

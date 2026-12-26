@@ -18,7 +18,7 @@ constexpr uint64_t max_schema = 1ULL << 26;
 constexpr uint64_t max_columns = 1024;
 constexpr uint64_t max_sql = 1ULL << 20;
 constexpr size_t max_catalog = 65536; // includes the host's double NUL
-enum class Tag : uint64_t { Load = 0x49424350500200, Request, Reply, Query, Result, Geometry };
+enum class Tag : uint64_t { Load = 0x49424350500200, Request, Reply, Query, Result, Geometry, QueryPlan, DescribePlan };
 
 static void check(bool ok) {
     if (!ok) throw std::runtime_error("invalid C++ extension worker message");
@@ -86,13 +86,18 @@ void validate_arguments(const Request &r, const ib_function &fn, const ib_extens
                         ? reinterpret_cast<const ib_extension_with_types *>(&module) : nullptr;
     uint64_t n = registry ? registry->type_count : 0;
     check(n <= 1024 && r.type_count <= 1024 - n);
-    check(!r.type_count || (r.types && r.argc && has_any(fn)));
+    const bool resolved = fn.kind == IB_SCALAR && (fn.flags & IB_RESOLVE_SCALAR) && r.op == Op::Scalar;
+    check(!r.type_count || (r.types && (resolved || (r.argc && has_any(fn)))));
+    if (resolved) {
+        width(r.result);
+        check(r.result < IB_NESTED(0) + n + r.type_count);
+    } else check(!r.result);
     ArgumentTypes shapes{n, registry ? registry->types : nullptr, r, {}};
     if (r.type_count) {
         shapes.costs.resize(n + r.type_count);
         for (size_t i = n; i < shapes.costs.size(); ++i) shapes.expand(i);
     }
-    uint64_t bytes = 0;
+    uint64_t bytes = r.result >= IB_NESTED(0) + n ? shapes.costs[r.result - IB_NESTED(0)].bytes : 0;
     for (size_t i = 0; i < r.argc; ++i) {
         // The decoder has already validated concrete types, including typed NULLs.
         auto type = r.args[i].type;
@@ -279,6 +284,11 @@ static Message run_host(const ib_host *host, Tag tag, const std::string &text) {
             if (!host || host->size < offsetof(ib_host, geometry) + sizeof(host->geometry) || !host->geometry)
                 throw std::runtime_error("host geometry conversion unavailable");
             callback = host->geometry;
+        } else if (tag == Tag::QueryPlan || tag == Tag::DescribePlan) {
+            if (!host || host->size < offsetof(ib_host, describe_plan) + sizeof(host->describe_plan) ||
+                !host->query_plan || !host->describe_plan)
+                throw std::runtime_error("host table plans unavailable");
+            callback = tag == Tag::QueryPlan ? host->query_plan : host->describe_plan;
         }
         if (!callback) throw std::runtime_error("host SQL unavailable");
         Result result;
@@ -287,6 +297,7 @@ static Message run_host(const ib_host *host, Tag tag, const std::string &text) {
             error[sizeof(error) - 1] = 0;
             throw std::runtime_error(*error ? error : "host operation failed without a message");
         }
+        if (tag == Tag::DescribePlan && r.count) throw std::runtime_error("unexpected rows in table plan schema");
         if (tag == Tag::Geometry && (r.count != 1 || r.schema.count != 1 || !r.columns ||
             r.columns->type != IB_BLOB || !r.columns->valid || *r.columns->valid != 1 ||
             !r.columns->data || !static_cast<const ib_string *>(r.columns->data)->size))
@@ -336,8 +347,10 @@ struct Reader {
             auto n = length - sizeof(Tag);
             Tag received;
             read_all(fd, reinterpret_cast<unsigned char *>(&received), sizeof(received));
-            if ((received == Tag::Query || received == Tag::Geometry) && (tag == Tag::Load || tag == Tag::Reply)) {
-                check(n <= (received == Tag::Query ? max_sql : max_value));
+            if ((received == Tag::Query || received == Tag::Geometry ||
+                 received == Tag::QueryPlan || received == Tag::DescribePlan) &&
+                (tag == Tag::Load || tag == Tag::Reply)) {
+                check(n <= (received == Tag::Geometry ? max_value : max_sql));
                 std::string text(n, 0);
                 read_all(fd, reinterpret_cast<unsigned char *>(text.data()), n);
                 check(text.find('\0') == std::string::npos);
@@ -513,7 +526,7 @@ std::string catalog() { return query_catalog; }
 
 static void invoke_host(Tag tag, const std::string &text, ib_query_result &result) {
     if (!has_query_host())
-        throw std::runtime_error(tag == Tag::Query ? "host SQL unavailable" : "host geometry conversion unavailable");
+        throw std::runtime_error(tag == Tag::Geometry ? "host geometry conversion unavailable" : "host SQL unavailable");
     if (text.find('\0') != std::string::npos) throw std::runtime_error("embedded NUL in host request");
     auto storage = std::make_unique<Storage>();
     std::string error;
@@ -556,6 +569,11 @@ static void invoke_host(Tag tag, const std::string &text, ib_query_result &resul
 void query(const std::string &sql, ib_query_result &result) {
     if (sql.size() > max_sql) throw std::runtime_error("host SQL exceeds 1 MiB");
     invoke_host(Tag::Query, sql, result);
+}
+
+void table_plan(const std::string &sql, bool execute, ib_query_result &result) {
+    if (sql.size() > max_sql) throw std::runtime_error("host SQL exceeds 1 MiB");
+    invoke_host(execute ? Tag::QueryPlan : Tag::DescribePlan, sql, result);
 }
 
 std::string geometry(const std::string &wkt) {
@@ -623,6 +641,7 @@ Message encode(const Request &req) {
     w.word(req.index);
     w.word(req.handle);
     w.word(req.other);
+    w.word(req.result);
     w.word(req.count);
     w.word(req.argc);
     validate_catalog(req.catalog);
@@ -642,6 +661,7 @@ bool receive_request(int fd, Request &req, Storage &storage) {
     req.index = r.word();
     req.handle = r.word();
     req.other = r.word();
+    req.result = r.word();
     req.count = r.word(max_frame);
     req.argc = r.word(IB_MAX_DYNAMIC_ARGS);
     auto length = r.word(max_catalog - 2);

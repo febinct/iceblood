@@ -342,6 +342,63 @@ void queries() {
     assert(releases == 4 && reply.error.empty() && reply.handle == 123);
 }
 
+void table_plans() {
+    Pair p;
+    int releases = 0;
+    ib_host host{};
+    host.user = &releases;
+    host.describe_plan = [](void *user, const char *sql, uint64_t n, ib_query_result *out, char *) -> int32_t {
+        static const ib_field name{"a.b", IB_INTEGER};
+        static const ib_vector col{IB_INTEGER, nullptr, nullptr};
+        out->schema = {1, &name, 0, nullptr};
+        out->columns = &col;
+        out->owner = user;
+        out->release = [](void *p) { ++*static_cast<int *>(p); };
+        if (std::string(sql, n) == "unexpected rows") out->count = 1;
+        return 1;
+    };
+    host.query_plan = [](void *user, const char *sql, uint64_t n, ib_query_result *out, char *) -> int32_t {
+        assert(std::string(sql, n) == "select * from t");
+        static const ib_field name{"a.b", IB_INTEGER};
+        static int64_t number = 43;
+        static uint8_t valid = 1;
+        static const ib_vector col{IB_INTEGER, &number, &valid};
+        out->schema = {1, &name, 0, nullptr};
+        out->columns = &col;
+        out->count = 1;
+        out->owner = user;
+        out->release = [](void *p) { ++*static_cast<int *>(p); };
+        return 1;
+    };
+    host.query = [](void *, const char *, uint64_t, ib_query_result *, char *) -> int32_t {
+        throw std::logic_error("table plan used unrestricted SQL");
+    };
+    std::thread worker([&] {
+        QueryScope scope(p.fd[1]);
+        ib_query_result schema{}, result{};
+        rejects([&] { table_plan("select * from t", true, result); }); // old host
+        send_reply(p.fd[1], {});
+        rejects([&] { table_plan(std::string(1048577, 'x'), false, schema); });
+        rejects([&] { table_plan("unexpected rows", false, schema); });
+        table_plan("select * from t", false, schema);
+        assert(!schema.count && schema.schema.count == 1 && !std::strcmp(schema.schema.columns[0].name, "a.b"));
+        schema.release(schema.owner);
+        table_plan("select * from t", true, result);
+        assert(result.count == 1 && *static_cast<int64_t *>(result.columns[0].data) == 43);
+        result.release(result.owner);
+        send_reply(p.fd[1], {});
+    });
+    Reply reply;
+    Storage first, second;
+    host.size = offsetof(ib_host, describe_plan);
+    receive_reply(p.fd[0], reply, first, &host);
+    assert(!releases);
+    host.size = sizeof(host);
+    receive_reply(p.fd[0], reply, second, &host);
+    worker.join();
+    assert(releases == 3);
+}
+
 void geometry_calls() {
     Pair p;
     int releases = 0;
@@ -459,6 +516,7 @@ int main() {
     supplemental();
     catalogs();
     queries();
+    table_plans();
     geometry_calls();
     query_disconnect();
     failures();

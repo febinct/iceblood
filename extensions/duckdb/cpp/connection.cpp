@@ -8,8 +8,9 @@
 #include <unordered_map>
 
 namespace ibcpp {
-Query::Query(const std::string &sql) {
-    ipc::query(sql, response.result);
+Query::Query(const std::string &sql, bool read_only) {
+    if (read_only) ipc::table_plan(sql, true, response.result);
+    else ipc::query(sql, response.result);
     const auto &s = data().schema;
     if (s.type_count) schema.shapes.assign(s.types, s.types + s.type_count);
     for (uint64_t i = 0; i < s.count; ++i) {

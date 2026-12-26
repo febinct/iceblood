@@ -1,6 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include <iceblood_extension.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 /* Keep each result through fetch and let the host borrow its strings. */
 typedef struct {
@@ -10,7 +13,7 @@ typedef struct {
 
 static const ib_field fields[] = {{"id", IB_BIGINT}, {"label", IB_VARCHAR}};
 static ib_host host;
-static int live;
+static atomic_int live, entered;
 
 static void release(ib_query_result *r) {
     if (r->release) {
@@ -69,21 +72,52 @@ static int32_t destroy(ib_call *c) {
     return 1;
 }
 
+/* Record the size of each worker's slice. Make the first two calls overlap,
+   but bound the wait so a serialization regression reports an error. */
+static int32_t batch(ib_call *c) {
+    if (++entered == 1) {
+        for (int i = 0; i < 2000 && entered < 2; ++i)
+            nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+        if (entered < 2) {
+            strcpy(c->error, "no concurrent host query");
+            return 0;
+        }
+    }
+    char sql[128];
+    snprintf(sql, sizeof(sql), "insert into batches values (%llu) returning n as id, 'OK' as label",
+             (unsigned long long)c->count);
+    ib_query_result r = {0};
+    if (!query((ib_string){sql, strlen(sql)}, &r, c->error)) return 0;
+    int ok = r.count == 1 && r.columns[0].valid[0] && *(int64_t *)r.columns[0].data == (int64_t)c->count;
+    release(&r);
+    if (!ok) {
+        strcpy(c->error, "incorrect batch size from returning");
+        return 0;
+    }
+    for (uint64_t i = 0; i < c->count; ++i) {
+        ((int64_t *)c->out->data)[i] = 1;
+        c->out->valid[i] = 1;
+    }
+    return 1;
+}
+
 static void shutdown_fixture(void *user) {
     (void)user;
-    fprintf(stderr, "host_query close: %d live\n", live);
+    fprintf(stderr, "host_query close: %d live\n", atomic_load(&live));
 }
 
 const ib_extension *iceblood_extension_init_host_v1(uint64_t abi, const char *config,
                                                     char error[IB_ERROR_SIZE], const ib_host *api) {
     static const uint64_t args[] = {IB_VARCHAR};
     static ib_table table = {fields, NULL};
-    static const ib_function rows = {
-        .name = "host_rows", .kind = IB_TABLE, .argc = 1, .args = args, .result = 2, .user = &table,
-        .state_size = sizeof(cursor), .init = init, .update = fetch, .destroy = destroy,
+    static const ib_function functions[] = {
+        {.name = "host_rows", .kind = IB_TABLE, .argc = 1, .args = args, .result = 2, .user = &table,
+         .state_size = sizeof(cursor), .init = init, .update = fetch, .destroy = destroy},
+        {.name = "host_batch", .kind = IB_SCALAR, .result = IB_BIGINT,
+         .flags = IB_PARALLEL | IB_VOLATILE, .scalar = batch},
     };
     static const ib_extension ext = {
-        IB_ABI_V1, sizeof(ib_extension), "host_query", "1", 1, &rows, NULL, shutdown_fixture
+        IB_ABI_V1, sizeof(ib_extension), "host_query", "1", 2, functions, NULL, shutdown_fixture
     };
     if (abi != IB_ABI_V1 || !api || api->size < sizeof(host) || !api->query) {
         strcpy(error, "missing query host");

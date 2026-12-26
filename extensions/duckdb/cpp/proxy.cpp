@@ -66,7 +66,8 @@ struct Proxy {
     void start(const char *config) {
         auto path = worker_path();
         char queries[] = "--host-queries";
-        char *argv[] = {path.data(), const_cast<char *>(config), (host.query || host.geometry) ? queries : nullptr, nullptr};
+        bool nested = host.query || host.geometry || host.query_plan;
+        char *argv[] = {path.data(), const_cast<char *>(config), nested ? queries : nullptr, nullptr};
         SpawnActions actions;
         int sockets[2];
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0)
@@ -134,7 +135,8 @@ uint64_t word(const void *p) {
 int32_t Function::invoke(Op op, ib_call &call) {
     const auto &fn = proxy->api.base.functions[index];
     const bool dynamic = fn.kind == IB_TABLE && (fn.flags & IB_DYNAMIC_SCHEMA);
-    const bool bind = dynamic && (op == Op::Scalar || op == Op::Init);
+    const bool resolved = fn.kind == IB_SCALAR && (fn.flags & IB_RESOLVE_SCALAR);
+    const bool bind = (dynamic && (op == Op::Scalar || op == Op::Init)) || (resolved && op == Op::Init);
     Request req{op, index};
     if (call.state && op != Op::Init) req.handle = word(call.state);
     if (bind || op == Op::Combine || (op == Op::Scalar && (fn.flags & IB_CONSTANT_ARGUMENTS) && call.other))
@@ -142,7 +144,8 @@ int32_t Function::invoke(Op op, ib_call &call) {
     req.count = call.count;
     req.argc = call.argc;
     req.args = call.args;
-    if (req.argc && has_any(fn)) {
+    if (resolved && op == Op::Scalar) req.result = call.out->type;
+    if (resolved || (req.argc && has_any(fn))) {
         auto &extended = reinterpret_cast<const ib_call_with_types &>(call);
         req.type_count = extended.type_count;
         req.types = extended.types;
@@ -167,7 +170,7 @@ int32_t Function::invoke(Op op, ib_call &call) {
         std::snprintf(call.error, IB_ERROR_SIZE, "%s", reply.error.c_str());
         return 0;
     }
-    if (op == Op::Init) {
+    if (op == Op::Init && !resolved) {
         if (!reply.handle) throw std::runtime_error("missing state handle");
         if (dynamic && !proxy->widths.emplace(reply.handle, reply.schema.count).second)
             throw std::runtime_error("duplicate table cursor");
@@ -272,6 +275,10 @@ static const ib_extension *init(uint64_t abi, const char *config, char error[IB_
             if (host->size >= offsetof(ib_host, describe)) proxy->host.catalog = host->catalog;
             if (host->size >= offsetof(ib_host, geometry) + sizeof(host->geometry))
                 proxy->host.geometry = host->geometry;
+            if (host->size >= offsetof(ib_host, describe_plan) + sizeof(host->describe_plan)) {
+                proxy->host.query_plan = host->query_plan;
+                proxy->host.describe_plan = host->describe_plan;
+            }
         }
         proxy->start(config);
         std::string message;

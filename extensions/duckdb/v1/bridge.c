@@ -2,6 +2,7 @@
 #include "bridge.h"
 
 #include <dlfcn.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,19 +133,28 @@ typedef struct handle {
         struct _duckdb_connection connection;
         struct _duckdb_table_function table;
     } as;
+    struct module *owner;
     definition *builder;
     function_set set;
     struct handle *next, **prev;
 } handle;
 
+/* Opaque database and connection handles have no DuckDB C++ object.
+   Leave the public word null. A library using private C++ registration
+   must not interpret the adapter module as a DatabaseWrapper. */
 typedef struct {
+    struct _duckdb_database handle;
+    struct module *owner;
+} database_handle;
+
+typedef struct module {
     ib_extension_with_types desc;
     ib_registry registry;
     ib_host host;
     char name[256], version[33];
     void *library;
     duckdb_ext_api_v1 api;
-    struct _duckdb_database database;
+    database_handle database;
     duckdb_database db;
     handle *handles;
     definition *registered, **tail;
@@ -173,20 +183,22 @@ static void free_definitions(definition *d) {
     }
 }
 
-static handle *create_handle(void) {
-    if (!loading) {
+static handle *module_handle(module *m) {
+    if (!m) {
         ib_duck_error("DuckDB registration is only available during initialization");
         return NULL;
     }
     handle *h = allocate(sizeof(*h));
     if (h) {
-        h->prev = &loading->handles;
-        h->next = loading->handles;
+        h->prev = &m->handles;
+        h->next = m->handles;
         if (h->next) h->next->prev = &h->next;
-        loading->handles = h;
+        m->handles = h;
     }
     return h;
 }
+
+static handle *create_handle(void) { return module_handle(loading); }
 
 static void destroy_handle(handle *h) {
     if (!h) return;
@@ -200,16 +212,20 @@ static void destroy_handle(handle *h) {
 
 static duckdb_state connect_db(duckdb_database db, duckdb_connection *out) {
     if (out) *out = NULL;
-    if (!loading || db != &loading->database || !out) return fail("invalid DuckDB database");
-    handle *h = create_handle();
+    /* A serialized callback may open another connection to the database
+       retained at startup. Keep registration gated on loading. */
+    module *m = db ? ((database_handle *)db)->owner : NULL;
+    if (!m || db != &m->database.handle || !out || (loading ? loading != m : !current_error))
+        return fail("invalid DuckDB database");
+    handle *h = module_handle(m);
     if (!h) return DuckDBError;
-    h->as.connection.internal_ptr = loading;
+    h->owner = m;
     *out = &h->as.connection;
     return DuckDBSuccess;
 }
 
 const ib_host *ib_duck_host(duckdb_connection con) {
-    module *m = con ? con->internal_ptr : NULL;
+    module *m = con ? ((handle *)con)->owner : NULL;
     return m && (loading == m || current_error) ? &m->host : NULL;
 }
 
@@ -395,7 +411,7 @@ static duckdb_state register_one(definition *d) {
 }
 
 static duckdb_state register_members(duckdb_connection con, definition *members) {
-    if (!loading || !con || con->internal_ptr != loading || !members)
+    if (!loading || !con || ((handle *)con)->owner != loading || !members)
         return fail("invalid DuckDB registration");
     for (definition *d = members; d; d = d->next)
         if (ib_duck_failed() || register_one(d) != DuckDBSuccess) return DuckDBError;
@@ -536,7 +552,7 @@ static void table_function_supports_projection_pushdown(duckdb_table_function fn
 
 static duckdb_state register_table_function(duckdb_connection con, duckdb_table_function fn) {
     handle *h = (handle *)fn;
-    if (!loading || !con || con->internal_ptr != loading || !h || !h->builder || ib_duck_failed())
+    if (!loading || !con || ((handle *)con)->owner != loading || !h || !h->builder || ib_duck_failed())
         return fail("invalid DuckDB table registration");
     ib_duck_function *f = &h->builder->fn;
     const char *name = f->desc.name;
@@ -861,8 +877,8 @@ static bool load(module *m, const char *path, char *error) {
 
     fill_api(&m->api);
     m->tail = &m->registered;
-    m->database.internal_ptr = m;
-    m->db = &m->database;
+    m->database.owner = m;
+    m->db = &m->database.handle;
     struct _duckdb_extension_info info = {m};
     struct duckdb_extension_access access = {extension_error, get_database, get_api};
     module *previous_module = loading;
@@ -907,7 +923,8 @@ DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(
         snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB extension");
         return NULL;
     }
-    if (host && host->size >= sizeof(ib_host)) m->host = *host;
+    if (host && host->size >= offsetof(ib_host, extract))
+        memcpy(&m->host, host, host->size >= sizeof(ib_host) ? sizeof(ib_host) : offsetof(ib_host, extract));
     m->desc.base = (ib_extension){.abi = abi, .size = sizeof(ib_extension), .name = m->name,
                              .version = m->version, .user = m, .close = close_module};
     if (!load(m, config, error)) {

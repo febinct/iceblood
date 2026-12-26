@@ -1,0 +1,49 @@
+namespace extension
+
+test "nested SQL copies one valid or NULL slot per parameter before releasing input" {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            assert query_parameters(0, 0, 0)?.len() == 0
+            let input: Vec<Column> = [
+                Column { kind: 4, valid: [1], texts: [[97, 0, 98]] },
+                Column { kind: 5, valid: [0], bits: [121] },
+                Column { kind: 21, valid: [1], bits: [-1], high: [4] },
+            ]
+            let (p, _) = arguments(input, 1, 0, 0)?
+            defer CallApi.free(at<u8>(p))
+            let output = query_parameters(p, 3, 1024)?
+            let v = at<NativeVector>(p).read()
+            at<u8>(at<NativeString>(v.data).read().data).write(99)
+            assert output[0].texts == [[97, 0, 98]]
+            assert output[1].valid == [0] && output[1].bits == [0]
+            assert output[2].bits == [-1] && output[2].high == [4]
+            at<NativeString>(v.data).write(NativeString { data: 0, size: 1024 })
+            assert (try query_parameters(p, 3, 1024)) is .Err(.Message { what: "extension result batch exceeds memory limit" })
+        }
+    }
+}
+
+test "nested SQL rejects malformed descriptors and invalid scalar values" {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            assert (try query_parameters(0, 1, 1024)) is .Err(_)
+            assert (try query_parameters(8, 65536, std.u64.MAX)) is .Err(_)
+            let p = new_block(64)?
+            defer CallApi.free(at<u8>(p))
+            let v = NativeVector { kind: 8, data: p + 24, valid: p + 40 }
+            at<NativeVector>(p).write(v)
+            at<u8>(v.valid).write(1)
+            at<i64>(v.data).write(128)
+            assert (try query_parameters(p, 1, 1024)) is .Err(.Message { what: "extension returned an out-of-range TINYINT" })
+            at<u8>(v.valid).write(2)
+            assert (try query_parameters(p, 1, 1024)) is .Err(.Message { what: "invalid extension result validity byte" })
+            at<u8>(v.valid).write(0)
+            for kind in [ANY, NESTED, 0x10000, 0x10102] {
+                at<NativeVector>(p).write(NativeVector { kind, ..v })
+                assert (try query_parameters(p, 1, 1024)) is .Err(_)
+            }
+            at<NativeVector>(p).write(NativeVector { valid: 0, ..v })
+            assert (try query_parameters(p, 1, 1024)) is .Err(_)
+        }
+    }
+}

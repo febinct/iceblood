@@ -1,5 +1,6 @@
 #include <iceblood_extension.h>
 #include <string.h>
+#include <stdlib.h>
 
 static int32_t reject(ib_call *c, const char *message) {
     strcpy(c->error, message);
@@ -149,6 +150,65 @@ static const ib_nested_type shape = {IB_LIST, 1, &child};
     .user=table_, .scalar=bind_table, .state_size=sizeof(cursor), .init=bind_table, \
     .update=fetch, .destroy=destroy }
 static ib_table_with_options wildcard = {{1, names, NULL, 2}, 2};
+/* Return the first argument's type or, for a different literal mode,
+   a schema-local BIGINT[] independent of the registered INTEGER[]. */
+static int32_t resolve(ib_call *c) {
+    static const ib_field element = {NULL, IB_BIGINT};
+    static const ib_nested_type list = {IB_LIST, 1, &element};
+    if (c->count != 1 || c->state || !c->other || !c->out || !check_types(c))
+        return reject(c, "bad resolver frame");
+    uint64_t mask = *(const uint64_t *)c->other;
+    int64_t mode = 1;
+    if (c->argc) {
+        if (!(mask & 2) || !c->args[1].valid[0]) return reject(c, "mode must be constant");
+        if (!(mask & 1) && c->args[0].valid[0]) return reject(c, "expected placeholder");
+        mode = *(int64_t *)c->args[1].data;
+        if (mode == 6 && (mask != 3 || c->args[0].valid[0])) return reject(c, "expected literal NULL");
+    }
+    ib_table_schema *schema = (ib_table_schema *)c->out;
+    ib_field *field = malloc(sizeof(*field));
+    if (!field) return reject(c, "allocation failed");
+    c->owner = field;
+    c->release = free;
+    if (mode == 4) return reject(c, "failed to resolve");
+    field->name = "result";
+    field->type = mode == 5 ? IB_ANY : mode == 1 || mode == 3 ? IB_NESTED(0) : c->args[0].type;
+    schema->columns = field;
+    schema->count = mode == 7 ? 0 : 1;
+    if (field->type >= IB_NESTED(0)) {
+        if (field->type == IB_NESTED(1)) field->type = IB_NESTED(0);
+        else if (mode == 0) { schema->types = &shape; schema->type_count = 1; return 1; }
+        schema->types = &list;
+        schema->type_count = 1;
+    }
+    return 1;
+}
+
+static int32_t resolved(ib_call *c) {
+    static const char packed[] = {1,0,0,0, 1, 42,0,0,0,0,0,0,0};
+    const ib_call_with_types *frame = (const ib_call_with_types *)c;
+    if (c->state || !c->other) return reject(c, "bad bound frame");
+    int64_t mode = c->argc ? *(int64_t *)c->args[1].data : 1;
+    if (mode == 2) { c->out->type = IB_ANY; return 1; }
+    if (mode == 1 || mode == 3) {
+        if (c->out->type != IB_NESTED(1) || frame->type_count != 1 ||
+            frame->types[0].kind != IB_LIST || frame->types[0].fields[0].type != IB_BIGINT)
+            return reject(c, "bad bound list type");
+        for (uint64_t i = 0; i < c->count; ++i) {
+            c->out->valid[i] = 1;
+            ((ib_string *)c->out->data)[i] = (ib_string){packed, mode == 3 ? 1 : sizeof(packed)};
+        }
+        return 1;
+    }
+    const ib_vector *v = c->args;
+    if (c->out->type != v->type || !check_types(c)) return reject(c, "bad bound result tag");
+    size_t width = v->type >= IB_NESTED(0) || v->type == IB_VARCHAR ? sizeof(ib_string) : sizeof(int64_t);
+    memcpy(c->out->data, v->data, c->count * width);
+    memcpy(c->out->valid, v->valid, c->count);
+    return 1;
+}
+
+#define RESOLVER_FLAGS (IB_RESOLVE_SCALAR | IB_CONSTANT_ARGUMENTS | IB_PARALLEL | IB_CALLED_ON_NULL)
 static ib_function functions[] = {
     {.name="any_tag", .kind=IB_SCALAR, .args=any, .argc=1, .result=IB_BIGINT,
      .flags=IB_CALLED_ON_NULL | IB_PARALLEL, .scalar=scalar},
@@ -157,6 +217,10 @@ static ib_function functions[] = {
      .result=IB_BIGINT, .scalar=exact},
     {.name="any_payload", .kind=IB_SCALAR, .args=any, .argc=3, .result=IB_BIGINT,
      .flags=IB_PARALLEL | IB_CONSTANT_ARGUMENTS, .scalar=payload},
+    {.name="any_choose", .kind=IB_SCALAR, .args=(const uint64_t[]){IB_ANY, IB_INTEGER}, .argc=2,
+     .flags=RESOLVER_FLAGS, .result=IB_ANY, .init=resolve, .scalar=resolved},
+    {.name="any_nullary", .kind=IB_SCALAR, .flags=RESOLVER_FLAGS,
+     .result=IB_ANY, .init=resolve, .scalar=resolved},
     {.name="any_total", .kind=IB_AGGREGATE, .args=any, .argc=1, .result=IB_BIGINT,
      .flags=IB_PARALLEL, .state_size=sizeof(total), .init=init, .update=update,
      .combine=combine, .finalize=finish},
@@ -179,6 +243,10 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
     else if (!strcmp(config, "column")) fields[0].type = IB_ANY;
     else if (!strcmp(config, "child")) child.type = IB_ANY;
     else if (!strcmp(config, "duplicate")) functions[2].args = any;
+    else if (!strcmp(config, "no_resolve")) functions[4].init = NULL;
+    else if (!strcmp(config, "fixed_resolve")) functions[4].result = IB_INTEGER;
+    else if (!strcmp(config, "agg_resolve")) functions[6].flags |= IB_RESOLVE_SCALAR;
+    else if (!strcmp(config, "table_resolve")) functions[7].flags |= IB_RESOLVE_SCALAR;
     else if (*config) { strcpy(error, "unknown any config"); return NULL; }
     return &ext.base;
 }

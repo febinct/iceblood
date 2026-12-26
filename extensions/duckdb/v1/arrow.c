@@ -82,12 +82,37 @@ static layout arrow_layout(duckdb_type type) {
         return (layout){"d:38,0", 16};
     case DUCKDB_TYPE_VARCHAR: return (layout){"u", 0};
     case DUCKDB_TYPE_BLOB: return (layout){"z", 0};
+    case DUCKDB_TYPE_LIST: return (layout){"+l", 0};
     default: return (layout){0};
     }
 }
 
 static duckdb_error_data invalid(const char *msg) {
     return ib_duck_error_data(DUCKDB_ERROR_INVALID_INPUT, msg);
+}
+
+static const char *export_field(duckdb_ext_api_v1 *api, duckdb_logical_type logical, const char *name,
+                                struct ArrowSchema *field) {
+    const char *oom = "out of memory exporting Arrow schema";
+    duckdb_type type = ib_duck_type_id(logical);
+    const char *format = arrow_layout(type).format;
+    if (!format || !name) return "unsupported DuckDB Arrow column type or missing name";
+    char decimal[32];
+    if (type == DUCKDB_TYPE_DECIMAL) {
+        snprintf(decimal, sizeof(decimal), "d:%u,%u", api->duckdb_decimal_width(logical),
+                 api->duckdb_decimal_scale(logical));
+        format = decimal;
+    }
+    *field = (struct ArrowSchema){.release = release_schema, .format = strdup(format),
+                                  .flags = 2, .name = strdup(name)};
+    if (!field->name || !field->format) return oom;
+    if (type == DUCKDB_TYPE_LIST) {
+        field->children = calloc(1, sizeof(*field->children));
+        if (!field->children || !(field->children[0] = calloc(1, sizeof(*field->children[0])))) return oom;
+        field->n_children = 1;
+        return export_field(api, ib_duck_member(logical, 0), "item", field->children[0]);
+    }
+    return NULL;
 }
 
 static duckdb_error_data to_arrow_schema(duckdb_arrow_options options, duckdb_logical_type *types,
@@ -100,24 +125,14 @@ static duckdb_error_data to_arrow_schema(duckdb_arrow_options options, duckdb_lo
     if (count) out->children = calloc(count, sizeof(*out->children));
     if (!out->format || !out->name || (count && !out->children)) goto oom;
     for (idx_t i = 0; i < count; ++i) {
-        duckdb_type type = ib_duck_type_id(types[i]);
-        const char *format = arrow_layout(type).format;
-        if (!format || !names[i]) {
-            release_schema(out);
-            return invalid("unsupported DuckDB Arrow column type or missing name");
-        }
-        char decimal[32];
-        if (type == DUCKDB_TYPE_DECIMAL) {
-            snprintf(decimal, sizeof(decimal), "d:%u,%u", api.duckdb_decimal_width(types[i]),
-                     api.duckdb_decimal_scale(types[i]));
-            format = decimal;
-        }
-        struct ArrowSchema *field = malloc(sizeof(*field));
+        struct ArrowSchema *field = calloc(1, sizeof(*field));
         if (!field) goto oom;
         out->children[out->n_children++] = field;
-        *field = (struct ArrowSchema){.release = release_schema, .format = strdup(format),
-                                      .flags = 2, .name = strdup(names[i])};
-        if (!field->name || !field->format) goto oom;
+        const char *err = export_field(&api, types[i], names[i], field);
+        if (err) {
+            release_schema(out);
+            return invalid(err);
+        }
     }
     return NULL;
 oom:
@@ -159,6 +174,30 @@ static const char *export_column(duckdb_ext_api_v1 *api, duckdb_vector vector, d
         for (idx_t i = 0; i < n; ++i) a->null_count += !valid(mask, i);
     }
     const void *data = api->duckdb_vector_get_data(vector);
+    if (type == DUCKDB_TYPE_LIST) {
+        /* Query vectors store the child in row order. Check the offsets
+           before exporting a caller-supplied vector as a contiguous list. */
+        idx_t size = api->duckdb_list_vector_get_size(vector);
+        duckdb_vector child = api->duckdb_list_vector_get_child(vector);
+        if (size > INT32_MAX || !ib_duck_vector_type(child, size)) return "invalid Arrow list child";
+        int32_t *offsets = allocate_buffer(a, 1, (n + 1) * sizeof(*offsets), left);
+        if (!offsets) return oom;
+        const duckdb_list_entry *entries = data;
+        idx_t end = 0;
+        for (idx_t i = 0; i < n; ++i) {
+            if (valid(mask, i) && entries[i].length) {
+                if (entries[i].offset != end || entries[i].length > size - end)
+                    return "non-contiguous Arrow list";
+                end += entries[i].length;
+            }
+            offsets[i + 1] = (int32_t)end;
+        }
+        a->children = calloc(1, sizeof(*a->children));
+        if (!a->children || !(a->children[0] = calloc(1, sizeof(*a->children[0])))) return oom;
+        a->n_children = 1;
+        a->children[0]->release = release_array;
+        return export_column(api, child, ib_duck_member(logical, 0), end, a->children[0], left);
+    }
     if (variable) {
         int32_t *offsets = allocate_buffer(a, 1, (n + 1) * sizeof(int32_t), left);
         if (!offsets) return oom;

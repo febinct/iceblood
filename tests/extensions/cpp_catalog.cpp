@@ -2,6 +2,7 @@
 #include "catalog.hpp"
 #include "context.hpp"
 #include "types.hpp"
+#include "vectors.hpp"
 #include "wire.hpp"
 #include <functional>
 #include <thread>
@@ -70,8 +71,12 @@ struct Param {
 struct Definition {
     char prefix[128]{};
     std::vector<Param> parameters;
+    std::shared_ptr<void> options;
+    LogicalType result;
+    void (*callbacks[40])(){};
 };
 static_assert(offsetof(Registration, defs) == 408 && sizeof(Param) == 64);
+static_assert(offsetof(Definition, callbacks) == 176);
 
 template<bool patch> void conflicts(void *schema) {
     using Create = void *(*)(void *, Transaction, Registration &);
@@ -128,7 +133,48 @@ template<bool patch> void conflicts(void *schema) {
     assert(at<Definitions>(tbl, 416) == Definitions{a});
     assert(!create(schema, {}, info));
     assert((at<Definitions>(tbl, 416) == Definitions{a, c}));
-    // The scalar and table share a name, so neither is exported to SQL.
+    // Registration only. These callbacks must be present for publication.
+    auto usable = std::make_shared<Definition>();
+    auto callback = +[] {};
+    usable->callbacks[0] = callback;
+    usable->callbacks[5] = callback;
+
+    // Both kinds have usable signatures. Roll back the whole group,
+    // including any interned shapes from the conflicting definitions.
+    Module types;
+    d->result = make_type(types, types.shape(IB_LIST, {{"", IB_INTEGER}}));
+    d->callbacks[7] = callback; // Scalar bind
+    info.defs = {usable};
+    info.conflict = 2;
+    assert(table(schema, {}, info));
+
+    // A skipped scalar sharing a table name must not hide its sibling.
+    info.conflict = 0;
+    info.kind = 26;
+    info.path.back() = "only_table";
+    info.defs = {a};
+    assert(create(schema, {}, info));
+    info.kind = 25;
+    info.defs = {usable};
+    info.path.back() = "ONLY_TABLE";
+    assert(table(schema, {}, info));
+    // Reverse order, with a skipped table and a usable scalar.
+    info.path.back() = "only_scalar";
+    info.defs = {a};
+    assert(table(schema, {}, info));
+    info.kind = 26;
+    auto scalar = std::make_shared<Definition>();
+    scalar->result = make_type(types, IB_INTEGER);
+    scalar->callbacks[7] = callback;
+    info.defs = {scalar};
+    assert(create(schema, {}, info));
+
+    // These built-ins are bound outside the generated function list.
+    // They must not prevent the two usable siblings from loading.
+    for (auto name : {"Current_Query", "stem", "sum_no_overflow", "parquet_metadata", "read_json_objects_auto"}) {
+        info.path.back() = name;
+        assert(create(schema, {}, info));
+    }
 }
 
 using Keys = std::unordered_map<std::string, uint64_t>;
@@ -175,6 +221,11 @@ template<bool patch> void install(void *loader) {
 
     auto *buffers = at<std::shared_ptr<void>>(db, patch ? 1696 : 1640).get();
     auto *external = cache(db, patch);
+    assert(method<uint64_t (*)(void *)>(buffers, 14)(buffers) == (uint64_t{1} << 30));
+    auto *scheduler = at<void *>(db, patch ? 1736 : 1680);
+    assert(at<void *>(scheduler) == db);
+    assert(at<std::atomic<uint64_t>>(at<void *>(scheduler, 56), 72) == 1);
+    assert(at<std::atomic<uint64_t>>(at<void *>(scheduler, 64), 72) == 0);
     assert(external && at<void *>(external) == buffers);
     {
         std::lock_guard<std::mutex> guard(at<std::mutex>(external, 80));
@@ -205,6 +256,15 @@ template<bool patch> void install(void *loader) {
     // A provider can outlive the temporary loader, including on an exception.
     auto *types = at<void *>(db, patch ? 1632 : 1576);
     auto *casts = at<void *>(types, 8);
+    using Parse = LogicalType (*)(const std::string &, void *);
+    auto parse = at<Parse>(types);
+    assert(parse("bigINT", nullptr).id() == 14);
+    assert(parse(" TIMESTAMP WITH TIME ZONE ", nullptr).id() == 32);
+    assert(parse("int []", nullptr).child().id() == 13);
+    assert(parse("Decimal(18, 4)[][]", nullptr).child().child() == make_type(Module{}, IB_DECIMAL(18, 4)));
+    fails([&] { parse("decimal(12,13)", nullptr); }, "unsupported");
+    fails([&] { parse("decimal()", nullptr); }, "modifier");
+    fails([&] { parse("int); drop table t; --", nullptr); }, "unsupported");
     at<std::vector<Provider>>(casts, 24).push_back({nullptr, std::make_unique<ProviderInfo>()});
     if (!patch) throw std::runtime_error("entry point failed");
 }
@@ -271,7 +331,7 @@ void user_catalog(bool patch) {
         ib_host api{};
         api.size = sizeof(ib_host);
         api.user = &metadata;
-        api.query = Metadata::query;
+        api.query_plan = api.describe_plan = Metadata::query;
         ipc::Storage storage;
         ipc::Reply reply;
         ipc::receive_reply(sockets[0], reply, storage, &api);
@@ -339,6 +399,99 @@ void user_catalog(bool patch) {
     assert(attached_catalogs(m).empty());
 }
 
+// The package calls the default binder after checking its registered
+// providers. 2.0.1 added a stability byte to the returned object.
+struct Parameters {
+    void *data = nullptr;
+    bool strict = false;
+    std::string *error = nullptr;
+    void *other[4]{};
+    bool nullify_parent = false;
+};
+struct OldCast {
+    bool (*execute)(const void *, void *, uint64_t, Parameters &);
+    void *init;
+    std::unique_ptr<void, Destroy> data;
+    void *statistics;
+};
+struct NewCast : OldCast { uint8_t stability; };
+static_assert(sizeof(OldCast) == 32 && sizeof(NewCast) == 40 && sizeof(Parameters) == 64);
+
+struct CastResponse {
+    uint8_t valid[2]{1, 0};
+    int64_t data[2]{23, 0};
+    ib_field field{"converted", IB_INTEGER};
+    ib_vector column{IB_INTEGER, data, valid};
+    int calls = 0, released = 0;
+
+    static int32_t query(void *state, const char *sql, uint64_t length, ib_query_result *result, char *) {
+        auto &self = *static_cast<CastResponse *>(state);
+        ++self.calls;
+        assert(std::string(sql, length).find(';') == std::string::npos);
+        *result = {2, {1, &self.field, 0, nullptr}, &self.column,
+                   [](void *p) { ++static_cast<CastResponse *>(p)->released; }, &self};
+        return 1;
+    }
+};
+
+template<class Bound> void cast_values(bool patch) {
+    Module m;
+    m.name = "catalog_test";
+    m.version = patch ? "v2.0.1" : "v2.0.0";
+    load_catalog(m, [](void *) {});
+    auto *types = at<void *>(m.db, patch ? 1632 : 1576);
+    auto *casts = at<void *>(types, 8);
+    using Bind = Bound (*)(void *, const LogicalType &, const LogicalType &);
+    auto bind = at<Bind>(casts, 8);
+    auto text = make_type(m, IB_VARCHAR), integer = make_type(m, IB_INTEGER);
+    auto cast = bind(nullptr, text, integer);
+    assert(cast.execute && !cast.init && !cast.data && !cast.statistics);
+    assert(bind(nullptr, text, make_type(m, m.shape(IB_LIST, {{"", IB_FLOAT}}))).execute);
+    assert(!bind(nullptr, text, pointer_type()).execute);
+    if constexpr (std::is_same_v<Bound, NewCast>) {
+        assert(cast.stability == 0);
+        assert(bind(nullptr, text, make_type(m, IB_TIMESTAMPTZ)).stability == 2);
+    }
+
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    CastResponse response;
+    std::thread host([&] {
+        ib_host api{};
+        api.size = sizeof(ib_host);
+        api.user = &response;
+        api.query_plan = api.describe_plan = CastResponse::query;
+        ipc::Storage storage;
+        ipc::Reply reply;
+        ipc::receive_reply(sockets[0], reply, storage, &api);
+        assert(reply.error.empty());
+    });
+    {
+        ipc::QueryScope scope(sockets[1]);
+        ib_string values[3]{{"23", 2}, {}, {"';--", 4}};
+        uint8_t valid[3]{1, 0, 1};
+        ib_vector arg{IB_VARCHAR, values, valid};
+        Chunk input(m, &arg, 1, 3), output(m, std::vector<uint64_t>{IB_INTEGER}, 3);
+        Parameters p;
+        std::string error;
+        p.error = &error;
+        assert(!cast.execute(input.vector(), output.vector(), 3, p));
+        assert(error.find("integer") != std::string::npos);
+        auto value = chunk_value(output.chunk(), 0, 0);
+        assert(!value.is_null && value.data.lo == 23);
+        assert(chunk_value(output.chunk(), 0, 1).is_null && chunk_value(output.chunk(), 0, 2).is_null);
+        p.error = nullptr;
+        fails([&] { cast.execute(input.vector(), output.vector(), 3, p); }, "cannot cast");
+        p.strict = true;
+        fails([&] { cast.execute(input.vector(), output.vector(), 3, p); }, "strict");
+        ipc::send_reply(sockets[1], {});
+    }
+    host.join();
+    assert(response.calls == 2 && response.released == 2);
+    close(sockets[0]);
+    close(sockets[1]);
+}
+
 void check(bool patch) {
     int before = destroyed;
     std::weak_ptr<void> owner, files;
@@ -357,7 +510,12 @@ void check(bool patch) {
             fails([&] { method<Add>(schema, 22)(schema, {}, late); }, "read-only");
         }
         else fails([&] { load_catalog(m, install<false>); }, "entry point failed");
-        assert(m.db && m.functions.empty() && destroyed == before);
+        assert(m.db && destroyed == before && m.shapes.empty() && m.fields.empty());
+        if (patch) {
+            assert(m.functions.size() == 2);
+            assert(m.functions[0]->name == "ONLY_TABLE" && m.functions[0]->desc.kind == IB_TABLE);
+            assert(m.functions[1]->name == "only_scalar" && m.functions[1]->desc.kind == IB_SCALAR);
+        } else assert(m.functions.empty());
         assert(m.files && at<void *>(m.db, 88) == m.files.get());
         assert(at<Keys>(cache(m.db, patch), 24).at("file") == 1);
         files = m.files;
@@ -371,6 +529,8 @@ void check(bool patch) {
 int main() {
     check(false);
     check(true);
+    cast_values<OldCast>(false);
+    cast_values<NewCast>(true);
     user_catalog(false);
     user_catalog(true);
     Module unsupported;

@@ -3,6 +3,10 @@
 
 namespace ibcpp {
 struct LogicalType;
+struct Value;
+const LogicalType &expression_type(const void *);
+const Value *constant_value(const void *);
+uint64_t reference_index(const void *);
 // A concrete parameter retains its declaration, including aliases. ANY
 // takes its type from the current call, never a preceding invocation.
 LogicalType argument_type(const Module &, const Function &, size_t index, const ib_call &call = {});
@@ -40,6 +44,7 @@ public:
     void *bound_function();
     std::vector<void *> &children();
     bool arguments_unchanged() const;
+    void cast_argument(size_t, const LogicalType &, Value (*convert)(const Value &, const LogicalType &));
     void set_bind_info(void *);
     void set_local_state(void *);
 };

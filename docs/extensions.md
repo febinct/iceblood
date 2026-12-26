@@ -33,22 +33,33 @@ Aggregates support GROUP BY, grouping sets and FILTER. DISTINCT, ORDER BY within
 Empty groups receive an initialized state to finalize. Grouped aggregation can sort and spill the input rows.
 Live callback states remain in memory.
 
-## Read-only SQL from a callback
+## SQL from a callback
 
 Export `iceblood_extension_init_host_v1` to receive an `ib_host` alongside the configuration.
 Iceblood prefers that entry point and falls back to `iceblood_extension_init_v1`. Copy the host
 table at initialization and call it synchronously from a callback. The [query fixture](../tests/extensions/host_query.c)
 shows how to retain a result while a table cursor is open.
 
-- `query` takes one UTF-8 read-only statement of up to 1 MiB. `describe` binds a parameter-free
-  statement without executing it. `catalog` lists visible databases with the current one first.
-  `geometry` converts WKT to a one-row WKB result using Iceblood's parser.
-- During initialization there is no outer statement, so the catalog is empty. During a query the
-  callback can read session variables, temporary objects, and the outer transaction's changes.
-  Iceberg tables and mounted sources share first-open pins across callbacks. Ordinary files follow
-  the same visibility rules as other file scans.
-- The nested binder cannot call native extensions. Writes, session changes, sequence mutations and
-  multi-statement requests fail. A read-only query can still read files within the session's permissions.
+- `query` runs up to 1 MiB of UTF-8 SQL and returns the last statement's result. `describe` binds
+  one statement without executing it. `extract` returns the text, parameter count and kind of
+  each statement without binding. Check `host->size` before using appended callbacks.
+- `query_params` and `describe_params` accept one row of scalar vectors in parameter order.
+  Use at most 65,535 values. A NULL binds as an untyped NULL. Generated plans use `query_plan`
+  and `describe_plan`, which require a single read-only query.
+- `catalog` lists visible databases with the current one first. `geometry` converts WKT to
+  a one-row WKB result using Iceblood's parser. Iceberg tables and mounted sources share
+  first-open pins across callbacks.
+- Initialization shares a session across all modules. Successful registration publishes its
+  changes to the CLI session. During an executing SELECT, writes are serialized and staged until
+  the outer statement succeeds. An open transaction retains those writes until COMMIT or ROLLBACK.
+  Failed batches discard their changes. As with temporary tables, committing several
+  session-private tables writes them sequentially. A partial commit reports which writes succeeded.
+  A query can create tables, temporary views, session variables
+  and in-memory databases, and insert, update or delete rows. With no database configured,
+  creating a table uses session-private storage. A read-only session or transaction refuses writes.
+- Callbacks cannot invoke other native functions, control transactions, attach external catalogs,
+  change sequences, run COPY or write while the outer statement is itself writing. Ordinary
+  file reads follow session permissions. SQL rollback cannot undo a native library's own I/O.
 - Zero the `ib_query_result` before each call. The return value is 1 on success. The schema and
   vectors belong to the result. Call `release(owner)` exactly once when set, including on error.
   Results are materialized in memory, with room reserved for copies and the same limits on
@@ -74,13 +85,16 @@ The original seven type codes and v1 descriptor sizes are unchanged. The DuckDB 
 
 ### Polymorphic inputs
 
-Use `IB_ANY` for a whole argument. Results and nested fields require concrete types.
+Use `IB_ANY` for a whole argument. For a scalar with an `IB_ANY` result, set `IB_RESOLVE_SCALAR`.
+Its `init` callback receives one row with constants and typed NULLs for other expressions.
+The mask in `call.other` distinguishes literal NULLs. Write a single concrete field to the
+`ib_table_schema` at `call.out`. Nested fields always require concrete types.
 Exact matches take precedence over ANY, followed by conversions. An untyped NULL prefers
 ANY and arrives as a NULL INTEGER. A typed NULL retains its type. Aggregate initialization
 receives empty vectors with the bound types, including for an empty group.
 
-Read each argument's actual tag from `ib_vector.type`. For a call with ANY parameters and
-nonzero `argc`, cast the frame to `ib_call_with_types`. Additional shapes start at the module's
+Read each argument's actual tag from `ib_vector.type`. For a scalar resolver or a call with ANY
+parameters and nonzero `argc`, cast the frame to `ib_call_with_types`. Additional shapes start at the module's
 type count and are valid for this invocation. See [the ANY fixture](../tests/extensions/any.c).
 Dynamic tables can mark typed catch-all keyword slots using `IB_TYPED_OPTIONS` and
 `ib_table_with_options`. These slots score as ANY during overload selection.
@@ -245,9 +259,10 @@ Variadic parameters and scalar bind or worker initialization callbacks remain un
 
 ### DuckDB stable C API v1
 
-Connections can run read-only SQL through `duckdb_query`, fetch chunks or read individual
-values. Extraction and preparation support one statement without parameters. The adapter
-can export primitive, text, binary, temporal and decimal columns through the Arrow C Data
+Connections can run batches through `duckdb_query`, fetch chunks, read individual values
+and append rows. Extract statements separately to prepare each after the preceding statements
+have run. Prepared statements support scalar parameters and repeated execution. The adapter
+can export primitive, text, binary, temporal, decimal and supported LIST columns through the Arrow C Data
 Interface. Spatial query results require a different interface.
 
 Build the separate adapter with DuckDB 2.0.1's `duckdb.h` and `duckdb_extension.h`. It accepts packaged
@@ -275,7 +290,8 @@ function must register. To check a list result with the same H3 library, run
 ## DuckDB C++ extensions
 
 The experimental C++ adapter accepts Linux ARM64 packages for DuckDB 2.0.0 and 2.0.1.
-Build it with Make, a C++17 compiler, the libstdc++ C++11 ABI and glibc 2.34 or newer.
+Build it with Make, a C++17 compiler, the libstdc++ C++11 ABI, glibc 2.34 or newer
+and the libcurl development headers for version 7.85 or newer.
 Neither the build nor execution requires a DuckDB installation, headers or library.
 
 ```sh
@@ -302,11 +318,15 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   updates see NULLs after FILTER. Scalar bind and local state last for one Iceblood callback.
   Scalar bind callbacks see literal arguments as constants, including casts and negation of
   literals. Other arguments and aggregate inputs are typed references. The adapter skips
-  query-stable scalars and rejects bind rewrites.
+  query-stable scalars. A resolver can select input and result types. An expression callback
+  can return a constant, an input reference or the original implementation. Lambda arguments,
+  arbitrary expression trees, argument rewrites and writes to foreign databases are unsupported.
 - Dynamic tables accept constants, named arguments, typed defaults and supported typed keyword
   options. Scans request all columns on one worker. A table in/out callback can consume one
   constant input row. Iceblood drains the last batch once when the callback consumes that row.
-  Asynchronous scans, table inputs, plan replacements and input finalizers are unsupported.
+  Table replacements can return a query or a constant projection over a dummy scan. Iceblood
+  binds the generated SQL for its schema and materializes it at execution. Outer CTEs,
+  correlated plans, arbitrary operators, asynchronous scans and input finalizers are unsupported.
 - Packages can open local files for reading or writing, seek, sync, inspect metadata, list
   directories and scan globs. For example, `select count(*) from read_lines('logs/*.txt')`
   scans matching text files. Path expansion honors the file opener's home and search path.
@@ -317,10 +337,11 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
 - Each worker tracks its loaded package, connections, function catalog and object cache.
   Each client gets its own settings, random generator and read-only catalog transaction.
   Extensions can look up schemas, tables, views and column types in the current Iceblood
-  database, attached databases and temporary catalog. Nested namespaces, constraints, generated
+  database, attached databases and temporary catalog. The worker can ask Iceblood for casts
+  and reports one execution thread. Nested namespaces, constraints, generated
   expressions, storage blocks, profiling, task scheduling and the DuckDB OS utility service
   are unavailable.
-- Packages importing the supported C++ connection and result methods can issue read-only SQL
+- Packages importing the supported C++ connection and result methods can issue nested SQL
   during startup and callbacks. Packages that include their own nonvirtual query methods use
   their own code. Calls into their private planner or prepared statement machinery can still fail.
 - ANY parameters can receive primitive and nested types. The adapter also accepts LIST(ANY)
@@ -330,10 +351,12 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   storage type in Iceblood SQL. For example, the community `geography`
   package uses tagged S2 bytes. Use `s2_aswkb` and `s2_geogfromwkb` for explicit conversion.
 - A `DuckDB partial` warning identifies skipped registrations or hooks. A package can load with
-  only a subset of its functions. Custom types without a supported storage type, macros, casts, replacement
-  scans, SQL settings and storage hooks remain unsupported. Registering a secret provider or
-  HTTP transport does not enable persistent secrets or HTTP sessions. The adapter disables
-  automatic installation and loading of dependencies.
+  only a subset of its functions. Custom types without a supported storage type, macros, custom cast registration, replacement
+  scans, SQL settings and storage hooks remain unsupported. The adapter disables automatic
+  installation and loading of dependencies.
+- Packages can register HTTP transports. The built-in provider dynamically loads libcurl
+  7.85 or newer, verifies TLS certificates and follows same-origin GET and HEAD redirects.
+  It does not retry POST or streaming callbacks. Persistent secrets remain unsupported.
 - C++ packages can contain statically linked DuckDB code and use private engine objects.
   Matching version and platform metadata alone cannot guarantee compatibility. Check the
   particular queries you intend to run.
@@ -350,7 +373,7 @@ python3 tests/extensions/check.py ./iceblood --blood ./blood_example.so
 ```
 
 To exercise the C++ adapter, including registration, callback ownership and process failures,
-use the native fixture suite. The community runner accepts explicit paths to trusted packages
+use the native fixture suite with OpenSSL available for its loopback TLS test. The community runner accepts explicit paths to trusted packages
 and compares against recorded rows. Both commands run without DuckDB.
 
 ```sh
@@ -363,6 +386,15 @@ For an optional comparison against a signed community installation, add
 community runner. It checks that the two engines use byte-identical packages. To check
 layouts against upstream declarations, run `make -C extensions/duckdb/cpp layout PATCH=1
 DUCKDB_INCLUDE=/path/to/duckdb/src/include` with the 2.0.1 headers, or `PATCH=0` with 2.0.0.
+
+For core packages, run the signed comparison offline with a matching Python interpreter.
+The runner verifies each package and checks that the probe cannot already run in plain Iceblood.
+Keep Avro alongside Iceberg for the reference engine.
+
+```sh
+python3 tests/extensions/cpp_core.py ./iceblood ./target/duckcpp.so --reference /path/to/python \
+  --v1 ./target/duckv1.so --v2 ./target/duckv2.so /path/to/core/*.gz
+```
 
 To check the C adapters, use DuckDB 2.0.1's Python package and headers.
 

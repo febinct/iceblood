@@ -7,7 +7,7 @@ CXXFLAGS ?= -O2 -Wall -Wextra
 FLAGS = $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fPIC -fvisibility=hidden -fno-strict-aliasing -I$(ROOT)/include -I.. -I. -I$(OBJ)
 BACKEND = $(addprefix $(OBJ)/,module.o loader.o catalog.o registration.o context.o types.o \
     vectors.o scalar.o aggregates.o tables.o constants.o engine_services.o config_services.o client_services.o \
-    filesystem.o file_io.o paths.o glob.o transactions.o loaded.o aliases.o connection.o)
+    filesystem.o file_io.o paths.o glob.o transactions.o loaded.o aliases.o connection.o casts.o http.o)
 TESTS = $(ROOT)/tests/extensions
 ENGINE = $(ROOT)/pkg/engine
 .PHONY: all check layout
@@ -28,16 +28,19 @@ $(OBJ)/%.o: %.cpp
 # Do not let an overload of a built-in prevent otherwise usable siblings
 # from loading. The engine performs the final conflict check.
 $(OBJ)/registration.o: $(OBJ)/builtins.inc
-$(OBJ)/builtins.inc: $(ENGINE)/function_names.blood $(ENGINE)/suggest.blood
+$(OBJ)/builtins.inc: builtins.awk $(addprefix $(ENGINE)/,function_names.blood suggest.blood extensions.blood \
+    functions.blood numbers.blood file_views.blood catalog_views.blood macros.blood bind_expr.blood \
+    statistics.blood mixes.blood vectors.blood) $(ROOT)/pkg/sql/made_types.blood
 	mkdir -p "$(@D)"
-	sed -nE 's/^priv const (FUNCTION_NAMES|TABLE_FUNCTIONS): str = "([^"]*)"$$/" \2 "/p' $^ > "$@"
+	awk -f $^ > "$@"
 
 $(OBJ)/test-%: $(TESTS)/cpp_%.cpp $(BACKEND) $(OBJ)/wire.o
 	$(CXX) $(FLAGS) $^ $(LDFLAGS) -ldl -pthread -o "$@"
 
 UNITS = types context wire aggregates vectors catalog constants filesystem services glob transactions loaded aliases
-check: all $(addprefix $(OBJ)/test-,$(UNITS))
+check: all $(OBJ)/test-http $(addprefix $(OBJ)/test-,$(UNITS))
 	@set -e; for test in $(UNITS); do "$(OBJ)/test-$$test"; done
+	python3 -B $(TESTS)/cpp_http.py "$(OBJ)/test-http"
 	python3 -B $(TESTS)/check_cpp.py "$(ICEBLOOD)" "$(OUT)/duckcpp.so"
 
 layout:

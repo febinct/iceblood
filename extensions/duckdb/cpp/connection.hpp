@@ -10,7 +10,7 @@ class Query {
     } response;
     Module schema;
 public:
-    explicit Query(const std::string &sql);
+    explicit Query(const std::string &sql, bool read_only = false);
     Query(const Query &) = delete;
     Query &operator=(const Query &) = delete;
     std::vector<std::string> names;

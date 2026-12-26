@@ -1,5 +1,6 @@
 #include "catalog.hpp"
 #include "aliases.hpp"
+#include "casts.hpp"
 #include "connection.hpp"
 #include "wire.hpp"
 #include "client_services.hpp"
@@ -61,6 +62,9 @@ template<size_t N> struct VTable {
 // The package can request the worker's heap allocator via BufferManager.
 // There is no storage engine behind it. In particular, a package starting
 // a nested database cannot allocate, pin or spill DuckDB blocks.
+// Advertise the same batch ceiling as the worker's vector allocator.
+// This is not an allocation against the host's query memory budget.
+constexpr uint64_t buffer_limit = uint64_t{1} << 30;
 struct Buffers {
     Method *vptr;
     void *db;
@@ -69,6 +73,7 @@ struct Buffers {
     explicit Buffers(void *database) : db(database) {
         vptr = table.methods.data();
         table.methods.fill(+[] { throw std::runtime_error("DuckDB buffer management is unsupported"); });
+        table.set(14, +[](Buffers *) { return buffer_limit; }); // GetMaxMemory
         table.set(23, +[](Buffers *) { return allocator(); });
         table.set(31, +[](Buffers *) -> const std::string & {
             static const std::string empty;
@@ -188,7 +193,7 @@ struct Casts {
         std::unique_ptr<void, Destroy> info;
     };
     void *config;
-    Provider fallback{unsupported, nullptr};
+    Provider fallback{nullptr, nullptr};
     std::vector<Provider> providers;
     std::vector<std::pair<Method, Method>> combine_rules;
     void *map = nullptr;
@@ -196,7 +201,7 @@ struct Casts {
     bool found = false;
 };
 struct TypeManager {
-    Method parse = unsupported;
+    decltype(&parse_type) parse = parse_type;
     Casts *casts;
 };
 static_assert(sizeof(Casts) == 96 && offsetof(Casts, map) == 72);
@@ -248,7 +253,7 @@ template<size_t ConfigSize> struct Options {
     uint64_t checkpoint_size = 0;
     bool load_extensions = false;
     std::string repository;
-    uint64_t max_memory = UINT64_MAX, max_swap = 0, threads = 1, async_threads = 0, http_capacity = 0;
+    uint64_t max_memory = buffer_limit, max_swap = 0, threads = 1, async_threads = 0, http_capacity = 0;
     bool use_temp = false;
     std::string temp_directory;
     std::byte checkpoint_flags[8]{};
@@ -276,6 +281,27 @@ template<size_t ConfigSize> struct Options {
     std::optional<uint64_t> write_buffer;
 };
 static_assert(sizeof(Options<1624>) == 1008 && sizeof(Options<1680>) == 1064);
+
+// NumberOfThreads reads these atomics in the package. Scans are
+// synchronous on the worker. There are no background threads or queues.
+struct ThreadPool {
+    void *db;
+    uint8_t kind;
+    std::vector<void *> threads, markers;
+    std::atomic<uint64_t> requested, active;
+    void *semaphore = nullptr;
+};
+struct Scheduler {
+    void *db;
+    std::mutex lock;
+    ThreadPool *pools[2];
+    void *queues[2]{};
+    ThreadPool regular, async;
+
+    explicit Scheduler(void *database)
+        : db(database), pools{&regular, &async}, regular{db, 0, {}, {}, 1, 1}, async{db, 1, {}, {}, 0, 0} {}
+};
+static_assert(offsetof(Scheduler, pools) == 56 && offsetof(ThreadPool, active) == 72);
 
 struct LinkedExtension {
     std::string name;
@@ -582,7 +608,7 @@ struct Catalog {
 
     void load_schemas() {
         if (loaded || !live || attached->type == 3) return;
-        Query rows("select catalog_name, schema_name from information_schema.schemata");
+        Query rows("select catalog_name, schema_name from information_schema.schemata", true);
         std::vector<std::unique_ptr<Schema>> result;
         for (uint64_t i = 0; i < rows.count(); ++i) {
             if (!same_name(rows.value(0, i).bytes(), attached->entry.name)) continue;
@@ -713,7 +739,7 @@ struct Table {
 
     const Columns &columns() {
         if (data) return *data;
-        Query q(relation.describe());
+        Query q(relation.describe(), true);
         auto result = std::make_unique<Columns>();
         for (size_t i = 0; i < q.names.size(); ++i) {
             if (!result->indexes.emplace(q.names[i], i).second)
@@ -770,7 +796,7 @@ struct View {
         relation.parents(methods);
         methods.set(16, +[](View *v) {
             if (!v->data) {
-                Query q(v->relation.describe());
+                Query q(v->relation.describe(), true);
                 v->data = std::make_shared<Info>(Info{q.types, q.names});
                 v->state = 0;
             }
@@ -782,7 +808,7 @@ struct View {
 void Schema::load_relations() {
     auto &owner = *static_cast<Catalog *>(catalog);
     if (listed || !owner.live) return;
-    Query rows("select table_catalog, table_schema, table_name, table_type from information_schema.tables");
+    Query rows("select table_catalog, table_schema, table_name, table_type from information_schema.tables", true);
     std::vector<std::shared_ptr<Entry>> result;
     for (uint64_t i = 0; i < rows.count(); ++i) {
         if (!same_name(rows.value(0, i).bytes(), owner.attached->entry.name) ||
@@ -804,6 +830,7 @@ void Schema::load_relations() {
 template<size_t ConfigSize> struct Graph {
     Module *owner;
     Database<ConfigSize> database;
+    Scheduler scheduler{&database};
     ExternalFileCache file_cache;
     std::shared_ptr<void> opener, files, local_files, config;
     Manager manager;
@@ -823,9 +850,11 @@ template<size_t ConfigSize> struct Graph {
         file_cache.buffers = database.buffer_manager.get();
         database.file_cache = &file_cache;
         database.manager = &manager;
+        database.scheduler = &scheduler;
         database.types = &types;
         types.casts = &casts;
         casts.config = &database.replacement_lock;
+        casts.fallback.bind = default_cast_binder(ConfigSize == 1680);
         database.callbacks = &callbacks;
         database.extensions = &extensions;
         database.validity.db = &database;
@@ -925,20 +954,31 @@ template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
     // or add overloads. Keep its complete catalog until registration finishes.
     // Publish only signatures that the Iceblood binder can distinguish.
     const auto &entries = graph->catalog.schema.entries;
+    std::unordered_set<std::string> published;
     for (auto &fn : entries) {
         if (fn->entry.extension.empty()) {
             if (!fn->overloads.empty()) module.skip(fn->name, "cannot extend an Iceblood built-in");
             continue;
         }
-        bool conflict = false;
+        if (!published.insert(type_key(fn->name)).second) continue;
+
+        // Scalar/aggregate and table entries can share a name. Filter
+        // unusable overloads first. Only two callable kinds conflict.
+        auto functions = module.functions.size(), shapes = module.shapes.size(), fields = module.fields.size();
+        publish(module, fn->entry.kind, fn->name, fn->overloads);
         for (auto &other : entries) {
-            if (fn->entry.kind != other->entry.kind && same_name(fn->name, other->name)) {
-                conflict = true;
-                break;
+            if (other->entry.kind == fn->entry.kind || other->entry.extension.empty() ||
+                !same_name(fn->name, other->name)) continue;
+            auto after_first = module.functions.size();
+            publish(module, other->entry.kind, other->name, other->overloads);
+            if (after_first != functions && module.functions.size() != after_first) {
+                module.functions.resize(functions);
+                module.shapes.resize(shapes);
+                module.fields.resize(fields);
+                module.skip(fn->name, "multiple function kinds share a name");
             }
+            break;
         }
-        if (conflict) module.skip(fn->name, "multiple function kinds share a name");
-        else publish(module, fn->entry.kind, fn->name, fn->overloads);
     }
     if (!graph->casts.providers.empty() || !graph->casts.combine_rules.empty())
         module.skip(module.name, "custom cast rules are unavailable in Iceblood SQL");

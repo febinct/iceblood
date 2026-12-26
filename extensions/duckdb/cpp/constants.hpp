@@ -9,6 +9,7 @@ class Literals {
     std::vector<Value> values;
 public:
     Literals(const Module &, const Function &, const ib_call &);
+    void replace(size_t i, Value v) { values.at(i) = std::move(v); }
     const Value *get(size_t i) const { return i < values.size() && ((mask >> i) & 1) ? &values[i] : nullptr; }
 };
 

@@ -1,4 +1,4 @@
-"""Read-only Iceblood queries through the stable DuckDB C API."""
+"""Iceblood queries and writes through the stable DuckDB C API."""
 
 from check import build, cli
 from host_query import script
@@ -15,7 +15,16 @@ def queries(binary, bridge, path):
     run("select stable_query_total(q) from (values (1, 'select 43::bigint as n'), "
         "(2, 'select -9::bigint as n'), (3, null)) t(i, q) order by i", [(43,), (-9,), (None,)])
     run("select stable_query_total('select query_missing_column')", error="there is no column query_missing_column")
-    run("select stable_query_total('create table via_extension(i int)')", error="read-only")
+    script(binary, plugin, [
+        "select i as id, label from v1_writes order by i",
+        "begin",
+        "select stable_query_total('update v1_writes set i = i + 1 where i = 7; "
+        "delete from v1_writes where i = 8') as id",
+        "select stable_query_total('select i::bigint as n from v1_writes') as id",
+        "rollback",
+        "select stable_query_total('insert into v1_writes values (2, null); select i::bigint as n from v1_writes') as id",
+        "select count(*) as id from v1_writes",
+    ], [(3, "quoted ';? --"), (5, None), (7, ";?"), (7, ";?"), (11, "from appender"), (2,), (19,), (35,), (6,)])
     run("select stable_query_total('select stable_query_total(null::varchar) as n')",
         error="there is no function stable_query_total")
     print("ok DuckDB C v1 nested SQL", flush=True)
