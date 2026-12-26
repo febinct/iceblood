@@ -1,0 +1,117 @@
+namespace extsdk
+
+/// One SQL argument or result. Text is UTF-8 and blobs are unrestricted bytes.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Bool(bool)
+    Bigint(i64)
+    Double(f64)
+    Varchar(str)
+    Integer(i32)
+    Ubigint(u64)
+    Blob(Vec<u8>)
+}
+
+priv fn row(c: Call, i: u64, mut args: Vec<Value>) needs { C, std.Unsafe } fails { Error } {
+    if i >= c.count || (c.argc > 0 && c.args == 0) { fail .Message("missing extension arguments") }
+    args.clear()
+    for k in 0..c.argc { args.push(read_value(at<Column>(c.args + k * 24).read(), i)?) }
+}
+
+@overflow(wrap)
+priv fn read_value(v: Column, i: u64) -> Value needs { C, std.Unsafe } fails { Error } {
+    if v.valid == 0 { fail .Message("missing validity vector") }
+    if at<u8>(v.valid + i).read() == 0 { return .Null }
+    if v.data == 0 { fail .Message("missing argument vector") }
+    if v.kind == 4 || v.kind == 7 {
+        let item: Bytes = at<Bytes>(v.data + i * 16).read()
+        let bytes: Vec<u8> = read_bytes(item.data, item.size)?
+        if v.kind == 4 { return .Varchar(text(bytes)?) }
+        return .Blob(move bytes)
+    }
+    let bits: u64 = at<u64>(v.data + i * 8).read()
+    match v.kind {
+        1 => .Bool(bits != 0)
+        2 => .Bigint(bits.to_i64())
+        3 => .Double(std.f64.from_bits(bits))
+        5 => .Integer(bits.to_i32())
+        6 => .Ubigint(bits)
+        _ => fail .Message("unknown extension argument type")
+    }
+}
+
+priv fn output(c: Call) -> Column needs { std.Unsafe } fails { Error } {
+    if c.out == 0 { fail .Message("missing output") }
+    let v: Column = at<Column>(c.out).read()
+    if v.data == 0 || v.valid == 0 { fail .Message("missing output vector") }
+    v
+}
+
+priv fn string_at(v: Column, i: u64, data: [u8], mut bytes: Vec<u8>) needs { std.Unsafe } {
+    at<Bytes>(v.data + i * 16).write(Bytes { data: bytes.len(), size: data.len() })
+    bytes.push_bytes(data)
+}
+
+/// String pointers are offsets until publish. A failed callback can drop all its output in Blood.
+@overflow(wrap)
+priv fn put(v: Column, i: u64, value: Value, mut bytes: Vec<u8>) needs { std.Unsafe } fails { Error } {
+    let valid: std.ffi.MutPtr<u8> = at<u8>(v.valid + i)
+    if value is .Null { valid.write(0); return }
+    let slot: std.ffi.MutPtr<u64> = at<u64>(v.data + i * 8)
+    match value {
+        .Bool(x) if v.kind == 1 => slot.write(if x { 1 } else { 0 })
+        .Bigint(x) if v.kind == 2 => slot.write(x.to_u64())
+        .Double(x) if v.kind == 3 => slot.write(x.to_bits())
+        .Varchar(x) if v.kind == 4 => string_at(v, i, x, mut bytes)
+        .Integer(x) if v.kind == 5 => slot.write(x.to_i64().to_u64())
+        .Ubigint(x) if v.kind == 6 => slot.write(x)
+        .Blob(x) if v.kind == 7 => string_at(v, i, x, mut bytes)
+        _ => fail .Message("extension result does not match its declared SQL type")
+    }
+    valid.write(1)
+}
+
+priv fn publish(raw: u64, v: Column, n: u64, bytes: [u8]) needs { C, std.Unsafe } fails { Error } {
+    if v.kind != 4 && v.kind != 7 { return }
+    let c: Call = at<Call>(raw).read()
+    c.owner = allocate(bytes.len())?
+    c.release = C.release().raw()
+    at<Call>(raw).write(c)
+    copy(c.owner, bytes)
+    for i in 0..n {
+        if at<u8>(v.valid + i).read() == 0 { continue }
+        let p = at<Bytes>(v.data + i * 16)
+        let item: Bytes = p.read()
+        item.data += c.owner
+        p.write(item)
+    }
+}
+
+/// Implement one row. Iceblood skips rows containing NULL unless called_on_null is set.
+pub trait Scalar {
+    fn eval(f: Self, args: Vec<Value>, config: str) -> Result<Value, str>;
+}
+
+/// Entry for a scalar @c_fn. The host receives 0 on error, including a Blood trap.
+pub fn scalar<F: Scalar>(raw: u64, f: F) -> i32 needs { C, std.Unsafe } {
+    if raw == 0 { return 0 }
+    let c: Call = at<Call>(raw).read()
+    if c.count == 0 { return 1 }
+    let done: Result<(), Error> = try {
+        let config: str = config_at(c.user)?
+        let v: Column = output(c)?
+        let bytes: Vec<u8> = []
+        let args: Vec<Value> = []
+        for i in 0..c.count {
+            row(c, i, mut args)?
+            let result = f.eval(args, config)
+            match move result {
+                .Ok(x) => put(v, i, x, mut bytes)?
+                .Err(msg) => fail Error.Message(move msg)
+            }
+        }
+        publish(raw, v, c.count, bytes)?
+    }
+    status(c.error, done)
+}

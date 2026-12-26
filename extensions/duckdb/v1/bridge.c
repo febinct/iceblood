@@ -1,0 +1,831 @@
+#define _POSIX_C_SOURCE 200809L
+#include "bridge.h"
+
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "unsupported.inc"
+
+/* A v1 setter or callback often has no error return. Remember failures even
+   when an extension ignores an API result or overwrites its own error. */
+static _Thread_local char *current_error;
+
+char *ib_duck_enter(char *error) {
+    char *previous = current_error;
+    current_error = error;
+    if (error) *error = 0;
+    return previous;
+}
+
+bool ib_duck_failed(void) {
+    return current_error && current_error[0];
+}
+
+int32_t ib_duck_leave(char *previous) {
+    bool success = !ib_duck_failed();
+    current_error = previous;
+    return success;
+}
+
+void ib_duck_error(const char *message) {
+    if (current_error && !*current_error)
+        snprintf(current_error, IB_ERROR_SIZE, "%s", message && *message ? message : "DuckDB extension error");
+}
+
+static duckdb_state fail(const char *message) {
+    ib_duck_error(message);
+    return DuckDBError;
+}
+
+static void *allocate(size_t bytes) {
+    void *p = calloc(1, bytes);
+    if (!p) ib_duck_error("out of memory in DuckDB adapter");
+    return p;
+}
+
+static char *copy_text(const char *text) {
+    size_t bytes = strlen(text) + 1;
+    char *copy = allocate(bytes);
+    if (copy) memcpy(copy, text, bytes);
+    return copy;
+}
+
+static const char *library_version(void) { return "v2.0.1"; }
+
+static int32_t scalar(ib_call *call) {
+    ib_duck_function *fn = call->user;
+    struct _duckdb_function_info info = {fn};
+    char *previous = ib_duck_enter(call->error);
+    for (idx_t offset = 0; offset < call->count && !ib_duck_failed();) {
+        idx_t count = call->count - offset;
+        if (count > IB_DUCK_VECTOR_SIZE) count = IB_DUCK_VECTOR_SIZE;
+        bool strict = !(fn->desc.flags & IB_CALLED_ON_NULL);
+        if (strict) {
+            bool any = false;
+            for (idx_t i = 0; i < count && !any; ++i) {
+                any = true;
+                for (idx_t arg = 0; arg < call->argc; ++arg)
+                    if (!call->args[arg].valid[offset + i]) { any = false; break; }
+            }
+            if (!any) {
+                memset(call->out->valid + offset, 0, count);
+                offset += count;
+                continue;
+            }
+        }
+        duckdb_data_chunk input = NULL;
+        duckdb_vector output = NULL;
+        if (!ib_duck_input_slice(call, offset, count, &input) || !ib_duck_output(call, count, &output)) {
+            ib_duck_error("could not create DuckDB scalar vectors");
+        } else if (!ib_duck_failed()) {
+            fn->scalar(&info, input, output);
+            if (!ib_duck_failed() && !ib_duck_store_slice(call, offset, count, output))
+                ib_duck_error("could not store DuckDB scalar result");
+            if (strict && !ib_duck_failed()) {
+                for (idx_t arg = 0; arg < call->argc; ++arg)
+                    for (idx_t i = offset; i < offset + count; ++i)
+                        if (!call->args[arg].valid[i]) call->out->valid[i] = 0;
+            }
+        }
+        ib_duck_free_vector(output);
+        ib_duck_free_chunk(input);
+        offset += count;
+    }
+    return ib_duck_leave(previous);
+}
+
+/* DuckDB copies signatures into sets and into the catalog. Copies share
+   ownership of extra_info, which may point into the loadable library. */
+typedef struct {
+    size_t refs;
+    void *data;
+    duckdb_delete_callback_t destroy;
+} extra_info;
+
+typedef struct definition {
+    ib_duck_function fn;
+    uint64_t tags[IB_MAX_ARGS];
+    duckdb_type varargs;
+    bool aliased_argument, aliased_result;
+    extra_info *extra;
+    struct definition *next;
+} definition;
+
+typedef struct {
+    char *name;
+    definition *members, **tail;
+} function_set;
+
+/* Track entrypoint handles so an early return cannot strand a builder,
+   set or connection. Their opaque DuckDB handles are the first members. */
+typedef struct handle {
+    union {
+        struct _duckdb_scalar_function scalar;
+        struct _duckdb_aggregate_function aggregate;
+        struct _duckdb_scalar_function_set scalar_set;
+        struct _duckdb_aggregate_function_set aggregate_set;
+        struct _duckdb_connection connection;
+        struct _duckdb_table_function table;
+    } as;
+    definition *builder;
+    function_set set;
+    duckdb_table_function_bind_t table_bind;
+    duckdb_table_function_init_t table_init;
+    duckdb_table_function_t table_scan;
+    struct handle *next, **prev;
+} handle;
+
+typedef struct {
+    ib_extension desc;
+    char name[256], version[33];
+    void *library;
+    duckdb_ext_api_v1 api;
+    struct _duckdb_database database;
+    duckdb_database db;
+    handle *handles;
+    definition *registered, **tail;
+    definition *skipped_tables;
+    ib_function *functions;
+    bool requested;
+} module;
+
+static _Thread_local module *loading;
+
+static void release_extra(extra_info *extra) {
+    if (extra && !--extra->refs) {
+        if (extra->destroy) extra->destroy(extra->data);
+        free(extra);
+    }
+}
+
+static void free_definitions(definition *d) {
+    while (d) {
+        definition *next = d->next;
+        release_extra(d->extra);
+        free((void *)d->fn.desc.name);
+        free(d);
+        d = next;
+    }
+}
+
+static handle *create_handle(void) {
+    if (!loading) {
+        ib_duck_error("DuckDB registration is only available during initialization");
+        return NULL;
+    }
+    handle *h = allocate(sizeof(*h));
+    if (h) {
+        h->prev = &loading->handles;
+        h->next = loading->handles;
+        if (h->next) h->next->prev = &h->next;
+        loading->handles = h;
+    }
+    return h;
+}
+
+static void destroy_handle(handle *h) {
+    if (!h) return;
+    *h->prev = h->next;
+    if (h->next) h->next->prev = h->prev;
+    free_definitions(h->builder);
+    free_definitions(h->set.members);
+    free(h->set.name);
+    free(h);
+}
+
+static duckdb_state connect_db(duckdb_database db, duckdb_connection *out) {
+    if (out) *out = NULL;
+    if (!loading || db != &loading->database || !out) return fail("invalid DuckDB database");
+    handle *h = create_handle();
+    if (!h) return DuckDBError;
+    h->as.connection.internal_ptr = loading;
+    *out = &h->as.connection;
+    return DuckDBSuccess;
+}
+
+static void disconnect(duckdb_connection *con) {
+    if (!con) return;
+    destroy_handle((handle *)*con);
+    *con = NULL;
+}
+
+static handle *create_builder(uint64_t kind) {
+    handle *h = create_handle();
+    if (!h) return NULL;
+    h->builder = allocate(sizeof(definition));
+    if (!h->builder) {
+        destroy_handle(h);
+        return NULL;
+    }
+    h->builder->fn.desc.kind = kind;
+    return h;
+}
+
+static handle *create_set(const char *name) {
+    if (!name || !*name) {
+        ib_duck_error("missing DuckDB function set name");
+        return NULL;
+    }
+    handle *h = create_handle();
+    if (!h) return NULL;
+    h->set.name = copy_text(name);
+    if (!h->set.name) {
+        destroy_handle(h);
+        return NULL;
+    }
+    h->set.tail = &h->set.members;
+    return h;
+}
+
+static definition *snapshot(definition *src, const char *name) {
+    definition *copy = allocate(sizeof(*copy));
+    if (!copy) return NULL;
+    *copy = *src;
+    copy->next = NULL;
+    copy->fn.desc.name = copy_text(name);
+    if (!copy->fn.desc.name) {
+        free(copy);
+        return NULL;
+    }
+    if (copy->extra) ++copy->extra->refs;
+    copy->fn.desc.user = &copy->fn;
+    copy->fn.desc.args = copy->tags;
+    return copy;
+}
+
+static void set_name(definition *d, const char *name) {
+    if (!name || !*name) {
+        ib_duck_error("empty DuckDB function name");
+        return;
+    }
+    char *copy = copy_text(name);
+    free((void *)d->fn.desc.name);
+    d->fn.desc.name = copy;
+}
+
+static void set_extra(definition *d, void *data, duckdb_delete_callback_t destroy) {
+    if (!data) return;
+    extra_info *extra = allocate(sizeof(*extra));
+    if (!extra) {
+        if (destroy) destroy(data);
+        return;
+    }
+    *extra = (extra_info){1, data, destroy};
+    release_extra(d->extra);
+    d->extra = extra;
+    d->fn.extra = data;
+}
+
+static bool aliased(duckdb_logical_type type) {
+    char *alias = ib_duck_alias(type);
+    bool result = alias && *alias;
+    free(alias);
+    return result;
+}
+
+static void add_parameter(definition *d, duckdb_logical_type type) {
+    d->aliased_argument |= aliased(type);
+    idx_t i = d->fn.desc.argc++;
+    if (i < IB_MAX_ARGS) d->fn.args[i] = ib_duck_type_id(type);
+}
+
+static duckdb_state add_to_set(handle *set, handle *fn) {
+    if (!set || !fn || !fn->builder) return fail("invalid DuckDB function set member");
+    definition *d = snapshot(fn->builder, set->set.name);
+    if (!d) return DuckDBError;
+    *set->set.tail = d;
+    set->set.tail = &d->next;
+    return DuckDBSuccess;
+}
+
+static duckdb_state skip(const char *name, const char *reason, unsigned detail) {
+    fprintf(stderr, "DuckDB partial: %s: %s: unsupported %s (%u)\n", loading->name, name, reason, detail);
+    return DuckDBSuccess;
+}
+
+static duckdb_state register_one(definition *d) {
+    ib_duck_function *fn = &d->fn;
+    const char *name = fn->desc.name;
+    if (!name || !*name || fn->result == DUCKDB_TYPE_INVALID)
+        return fail("incomplete DuckDB function signature");
+    if (fn->desc.kind == IB_SCALAR ? !fn->scalar : (!fn->size || !fn->init || !fn->update ||
+                                                    !fn->combine || !fn->finalize))
+        return fail("missing DuckDB function callback");
+    if (d->aliased_argument || d->aliased_result) return skip(name, "aliased signature", 0);
+    if (d->varargs) return skip(name, "variadic signature", d->varargs);
+    if (fn->desc.argc > IB_MAX_ARGS) return skip(name, "argument count", (unsigned)fn->desc.argc);
+    fn->desc.result = ib_duck_map(fn->result);
+    if (!fn->desc.result) return skip(name, "return type", fn->result);
+    for (idx_t i = 0; i < fn->desc.argc; ++i) {
+        if (!fn->args[i]) return fail("invalid DuckDB argument type");
+        d->tags[i] = ib_duck_map(fn->args[i]);
+        if (!d->tags[i]) return skip(name, "argument type", fn->args[i]);
+    }
+    for (definition *other = loading->registered; other; other = other->next) {
+        if (strcasecmp(name, other->fn.desc.name)) continue;
+        if (fn->desc.kind != other->fn.desc.kind) return fail("conflicting DuckDB function kinds");
+        if (fn->desc.argc == other->fn.desc.argc &&
+            !memcmp(d->tags, other->tags, fn->desc.argc * sizeof(*d->tags)))
+            return fail("duplicate or indistinguishable DuckDB overload");
+    }
+    if (loading->desc.count == 65535) return fail("too many DuckDB functions");
+    definition *copy = snapshot(d, name);
+    if (!copy) return DuckDBError;
+    if (fn->desc.kind == IB_SCALAR) copy->fn.desc.scalar = scalar;
+    else if (!ib_duck_aggregate_prepare(&copy->fn) || ib_duck_failed()) {
+        free_definitions(copy);
+        return fail("could not prepare DuckDB aggregate");
+    }
+    *loading->tail = copy;
+    loading->tail = &copy->next;
+    ++loading->desc.count;
+    return DuckDBSuccess;
+}
+
+static duckdb_state register_members(duckdb_connection con, definition *members) {
+    if (!loading || !con || con->internal_ptr != loading || !members)
+        return fail("invalid DuckDB registration");
+    for (definition *d = members; d; d = d->next)
+        if (ib_duck_failed() || register_one(d) != DuckDBSuccess) return DuckDBError;
+    return DuckDBSuccess;
+}
+
+static void *get_extra(duckdb_function_info info) {
+    ib_duck_function *fn = info ? info->internal_ptr : NULL;
+    return fn ? fn->extra : NULL;
+}
+
+// The adapter rejects bind and init callbacks, so there is no associated data.
+static void *no_data(duckdb_function_info info) {
+    (void)info;
+    return NULL;
+}
+
+static void set_error(duckdb_function_info info, const char *message) {
+    (void)info;
+    ib_duck_error(message);
+}
+
+#define BUILDER(h) \
+    if (!(h)) { ib_duck_error("missing DuckDB function builder"); return; } \
+    definition *d = ((handle *)(h))->builder
+
+#define BUILDERS(kind, id) \
+    static duckdb_##kind##_function create_##kind##_function(void) { \
+        handle *h = create_builder(id); \
+        return h ? &h->as.kind : NULL; \
+    } \
+    static void destroy_##kind##_function(duckdb_##kind##_function *fn) { \
+        if (fn) { destroy_handle((handle *)*fn); *fn = NULL; } \
+    } \
+    static void kind##_function_set_name(duckdb_##kind##_function fn, const char *name) { \
+        BUILDER(fn); \
+        set_name(d, name); \
+    } \
+    static void kind##_function_set_special_handling(duckdb_##kind##_function fn) { \
+        BUILDER(fn); \
+        d->fn.desc.flags |= IB_CALLED_ON_NULL; \
+    } \
+    static void kind##_function_add_parameter(duckdb_##kind##_function fn, duckdb_logical_type type) { \
+        BUILDER(fn); \
+        add_parameter(d, type); \
+    } \
+    static void kind##_function_set_return_type(duckdb_##kind##_function fn, duckdb_logical_type type) { \
+        BUILDER(fn); \
+        d->aliased_result = aliased(type); \
+        d->fn.result = ib_duck_type_id(type); \
+    } \
+    static void kind##_function_set_extra_info(duckdb_##kind##_function fn, void *data, duckdb_delete_callback_t cb) { \
+        BUILDER(fn); \
+        set_extra(d, data, cb); \
+    } \
+    static duckdb_state register_##kind##_function(duckdb_connection con, duckdb_##kind##_function fn) { \
+        return register_members(con, fn ? ((handle *)fn)->builder : NULL); \
+    } \
+    static duckdb_##kind##_function_set create_##kind##_function_set(const char *name) { \
+        handle *h = create_set(name); \
+        return h ? &h->as.kind##_set : NULL; \
+    } \
+    static void destroy_##kind##_function_set(duckdb_##kind##_function_set *set) { \
+        if (set) { destroy_handle((handle *)*set); *set = NULL; } \
+    } \
+    static duckdb_state add_##kind##_function_to_set(duckdb_##kind##_function_set set, duckdb_##kind##_function fn) { \
+        return add_to_set((handle *)set, (handle *)fn); \
+    } \
+    static duckdb_state register_##kind##_function_set(duckdb_connection con, duckdb_##kind##_function_set set) { \
+        return register_members(con, set ? ((handle *)set)->set.members : NULL); \
+    }
+
+BUILDERS(scalar, IB_SCALAR)
+BUILDERS(aggregate, IB_AGGREGATE)
+
+/* A mixed extension can require successful table registration before it
+   defines any scalar functions. Validate the builder and keep its resources
+   alive, but never put a table in the Iceblood function array. */
+static duckdb_table_function create_table_function(void) {
+    handle *h = create_builder(0);
+    return h ? &h->as.table : NULL;
+}
+
+static void destroy_table_function(duckdb_table_function *fn) {
+    if (fn) {
+        destroy_handle((handle *)*fn);
+        *fn = NULL;
+    }
+}
+
+static void table_function_set_name(duckdb_table_function fn, const char *name) {
+    BUILDER(fn);
+    set_name(d, name);
+}
+
+static void table_function_set_extra_info(duckdb_table_function fn, void *data, duckdb_delete_callback_t cb) {
+    BUILDER(fn);
+    set_extra(d, data, cb);
+}
+
+static void table_function_add_parameter(duckdb_table_function fn, duckdb_logical_type type) {
+    if (!fn || ib_duck_type_id(type) == DUCKDB_TYPE_INVALID) ib_duck_error("invalid DuckDB table parameter");
+}
+
+static void table_function_add_named_parameter(duckdb_table_function fn, const char *name, duckdb_logical_type type) {
+    if (!name || !*name) ib_duck_error("missing DuckDB table parameter name");
+    table_function_add_parameter(fn, type);
+}
+
+static void table_function_set_bind(duckdb_table_function fn, duckdb_table_function_bind_t bind) {
+    if (fn) ((handle *)fn)->table_bind = bind;
+    else ib_duck_error("missing DuckDB table builder");
+}
+
+static void table_function_set_init(duckdb_table_function fn, duckdb_table_function_init_t init) {
+    if (fn) ((handle *)fn)->table_init = init;
+    else ib_duck_error("missing DuckDB table builder");
+}
+
+static void table_function_set_function(duckdb_table_function fn, duckdb_table_function_t scan) {
+    if (fn) ((handle *)fn)->table_scan = scan;
+    else ib_duck_error("missing DuckDB table builder");
+}
+
+/* Optional execution settings have no effect on an unavailable scan. */
+static void table_function_set_local_init(duckdb_table_function fn, duckdb_table_function_init_t init) {
+    (void)init;
+    if (!fn) ib_duck_error("missing DuckDB table builder");
+}
+
+static void table_function_supports_projection_pushdown(duckdb_table_function fn, bool pushdown) {
+    (void)pushdown;
+    if (!fn) ib_duck_error("missing DuckDB table builder");
+}
+
+static duckdb_state register_table_function(duckdb_connection con, duckdb_table_function fn) {
+    handle *h = (handle *)fn;
+    if (!loading || !con || con->internal_ptr != loading || !h || !h->builder || ib_duck_failed())
+        return fail("invalid DuckDB table registration");
+    const char *name = h->builder->fn.desc.name;
+    if (!name || !*name || !h->table_bind || !h->table_init || !h->table_scan)
+        return fail("incomplete DuckDB table function");
+    for (definition *d = loading->skipped_tables; d; d = d->next)
+        if (!strcasecmp(d->fn.desc.name, name)) return fail("duplicate DuckDB table function");
+    definition *copy = snapshot(h->builder, name);
+    if (!copy) return DuckDBError;
+    copy->next = loading->skipped_tables;
+    loading->skipped_tables = copy;
+    fprintf(stderr, "DuckDB partial: %s: %s: unsupported table function\n", loading->name, name);
+    return DuckDBSuccess;
+}
+
+static void scalar_function_set_varargs(duckdb_scalar_function fn, duckdb_logical_type type) {
+    BUILDER(fn);
+    d->varargs = ib_duck_type_id(type);
+}
+
+static void scalar_function_set_volatile(duckdb_scalar_function fn) {
+    BUILDER(fn);
+    d->fn.desc.flags |= IB_VOLATILE;
+}
+
+static void scalar_function_set_function(duckdb_scalar_function fn, duckdb_scalar_function_t function) {
+    BUILDER(fn);
+    d->fn.scalar = function;
+}
+
+static void aggregate_function_set_functions(duckdb_aggregate_function fn, duckdb_aggregate_state_size size,
+                                             duckdb_aggregate_init_t init, duckdb_aggregate_update_t update,
+                                             duckdb_aggregate_combine_t combine, duckdb_aggregate_finalize_t finalize) {
+    BUILDER(fn);
+    d->fn.size = size;
+    d->fn.init = init;
+    d->fn.update = update;
+    d->fn.combine = combine;
+    d->fn.finalize = finalize;
+}
+
+static void aggregate_function_set_destructor(duckdb_aggregate_function fn, duckdb_aggregate_destroy_t destroy) {
+    BUILDER(fn);
+    d->fn.destroy = destroy;
+}
+
+typedef struct {
+    struct _duckdb_error_data handle;
+    duckdb_error_type type;
+    char message[];
+} error_data;
+
+static duckdb_error_data create_error_data(duckdb_error_type type, const char *message) {
+    if (!message) message = "";
+    error_data *err = allocate(sizeof(*err) + strlen(message) + 1);
+    if (!err) return NULL;
+    err->type = type;
+    strcpy(err->message, message);
+    return &err->handle;
+}
+
+static void destroy_error_data(duckdb_error_data *err) {
+    if (err) {
+        free(*err);
+        *err = NULL;
+    }
+}
+
+static duckdb_error_type error_data_error_type(duckdb_error_data err) {
+    return err ? ((error_data *)err)->type : DUCKDB_ERROR_INVALID_TYPE;
+}
+
+static const char *error_data_message(duckdb_error_data err) {
+    return err ? ((error_data *)err)->message : NULL;
+}
+
+static bool error_data_has_error(duckdb_error_data err) {
+    return err != NULL;
+}
+
+static duckdb_error_data valid_utf8_check(const char *str, idx_t len) {
+    if (ib_duck_utf8(str, len)) return NULL;
+    return create_error_data(DUCKDB_ERROR_INVALID_INPUT, "invalid UTF-8");
+}
+
+static void fill_api(duckdb_ext_api_v1 *api) {
+    *api = defaults;
+    api->duckdb_connect = connect_db;
+    api->duckdb_malloc = malloc;
+    api->duckdb_free = free;
+#define INSTALL(name) api->duckdb_##name = name
+    INSTALL(disconnect);
+    INSTALL(library_version);
+    INSTALL(create_error_data);
+    INSTALL(destroy_error_data);
+    INSTALL(error_data_message);
+    INSTALL(error_data_has_error);
+    INSTALL(error_data_error_type);
+    INSTALL(valid_utf8_check);
+#define INSTALL_BUILDERS(kind) \
+    INSTALL(create_##kind##_function); \
+    INSTALL(destroy_##kind##_function); \
+    INSTALL(kind##_function_set_name); \
+    INSTALL(kind##_function_set_special_handling); \
+    INSTALL(kind##_function_add_parameter); \
+    INSTALL(kind##_function_set_return_type); \
+    INSTALL(kind##_function_set_extra_info); \
+    INSTALL(register_##kind##_function); \
+    INSTALL(create_##kind##_function_set); \
+    INSTALL(destroy_##kind##_function_set); \
+    INSTALL(add_##kind##_function_to_set); \
+    INSTALL(register_##kind##_function_set); \
+    api->duckdb_##kind##_function_get_extra_info = get_extra; \
+    api->duckdb_##kind##_function_set_error = set_error
+    INSTALL_BUILDERS(scalar);
+    INSTALL_BUILDERS(aggregate);
+    api->duckdb_scalar_function_get_bind_data = no_data;
+    api->duckdb_scalar_function_get_state = no_data;
+    INSTALL(scalar_function_set_varargs);
+    INSTALL(scalar_function_set_volatile);
+    INSTALL(scalar_function_set_function);
+    INSTALL(aggregate_function_set_functions);
+    INSTALL(aggregate_function_set_destructor);
+    INSTALL(create_table_function);
+    INSTALL(destroy_table_function);
+    INSTALL(table_function_set_name);
+    INSTALL(table_function_add_parameter);
+    INSTALL(table_function_add_named_parameter);
+    INSTALL(table_function_set_extra_info);
+    INSTALL(table_function_set_bind);
+    INSTALL(table_function_set_init);
+    INSTALL(table_function_set_local_init);
+    INSTALL(table_function_set_function);
+    INSTALL(table_function_supports_projection_pushdown);
+    INSTALL(register_table_function);
+    ib_duck_types_api(api);
+    ib_duck_vectors_api(api);
+}
+
+static void close_module(void *user) {
+    module *m = user;
+    /* An extra_info destructor can disconnect a retained connection or
+       destroy another builder/set. Detach all remaining definitions first:
+       every handle stays live until the extension releases it or its last
+       destructor has returned, even when the entrypoint failed. */
+    for (handle *h = m->handles; h; h = h->next) {
+        if (h->builder) {
+            *m->tail = h->builder;
+            m->tail = &h->builder->next;
+            h->builder = NULL;
+        }
+        if (h->set.members) {
+            *m->tail = h->set.members;
+            m->tail = h->set.tail;
+            h->set.members = NULL;
+            h->set.tail = &h->set.members;
+        }
+    }
+    free_definitions(m->registered);
+    free_definitions(m->skipped_tables);
+    while (m->handles) destroy_handle(m->handles);
+    free(m->functions);
+    if (m->library) dlclose(m->library);
+    free(m);
+}
+
+/* Only the stable C_STRUCT prefix is append-only. Validate both the package
+   and the requested table before exposing any function pointers. */
+static bool supported(const char *version) {
+    if (!version || strncmp(version, "v1.", 3) || version[3] < '2' || version[3] > '5' ||
+        version[4] != '.' || !version[5]) return false;
+    const char *patch = version + 5;
+    if (*patch == '0' && patch[1]) return false;
+    if (version[3] == '5' && (patch[1] || *patch > '6')) return false;
+    return strspn(patch, "0123456789") == strlen(patch);
+}
+
+static void extension_error(duckdb_extension_info info, const char *message) {
+    (void)info;
+    ib_duck_error(message);
+}
+
+static duckdb_database *get_database(duckdb_extension_info info) {
+    if (!loading || !info || info->internal_ptr != loading) {
+        ib_duck_error("invalid DuckDB extension handle");
+        return NULL;
+    }
+    return &loading->db;
+}
+
+static const void *get_api(duckdb_extension_info info, const char *version) {
+    if (!loading || !info || info->internal_ptr != loading) {
+        ib_duck_error("invalid DuckDB extension handle");
+        return NULL;
+    }
+    if (!supported(version)) {
+        ib_duck_error("unsupported DuckDB C API version requested during initialization");
+        return NULL;
+    }
+    loading->requested = true;
+    return &loading->api;
+}
+
+#if defined(__APPLE__)
+#define OS "osx"
+#elif defined(__linux__)
+#define OS "linux"
+#else
+#error DuckDB adapter requires macOS or Linux
+#endif
+
+#if defined(__aarch64__) || defined(__arm64__)
+#define ARCH "arm64"
+#elif defined(__x86_64__)
+#define ARCH "amd64"
+#else
+#error Unsupported DuckDB extension architecture
+#endif
+
+#if defined(__linux__) && !defined(__GLIBC__)
+#define PLATFORM OS "_" ARCH "_musl"
+#else
+#define PLATFORM OS "_" ARCH
+#endif
+
+// DuckDB's scripts/append_metadata.cmake stores eight 32-byte fields in
+// reverse order, followed by 256 signature bytes. Match the ABI, not trust:
+// as for every native extension, the caller must trust the executable.
+static bool matches(const char field[32], const char *expected) {
+    size_t len = strlen(expected);
+    return len <= 32 && !memcmp(field, expected, len) && !memcmp(field + len, (char[32]){0}, 32 - len);
+}
+
+static bool metadata(module *m, const char *path, char *error) {
+    char fields[8][32];
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        snprintf(error, IB_ERROR_SIZE, "cannot open DuckDB extension: %s", path);
+        return false;
+    }
+    bool read_ok = !fseek(file, -512, SEEK_END) && fread(fields, 1, sizeof(fields), file) == sizeof(fields);
+    fclose(file);
+    if (!read_ok || !matches(fields[7], "4"))
+        snprintf(error, IB_ERROR_SIZE, "invalid DuckDB extension metadata");
+    else if (!matches(fields[3], "C_STRUCT"))
+        snprintf(error, IB_ERROR_SIZE, "expected DuckDB C_STRUCT extension");
+    else if (!memchr(fields[5], 0, 32) || !matches(fields[5], fields[5]) || !supported(fields[5]))
+        snprintf(error, IB_ERROR_SIZE, "unsupported DuckDB C API version %.32s", fields[5]);
+    else if (!matches(fields[6], PLATFORM))
+        snprintf(error, IB_ERROR_SIZE, "expected DuckDB platform " PLATFORM ", got %.32s", fields[6]);
+    else {
+        memcpy(m->version, fields[4][0] ? fields[4] : fields[5], 32);
+        return true;
+    }
+    return false;
+}
+
+static bool load(module *m, const char *path, char *error) {
+    const char *base = path ? strrchr(path, '/') : NULL;
+    if (!base || path[0] == '@' || !strncmp(path, "//", 2) || strstr(path, "://")) {
+        snprintf(error, IB_ERROR_SIZE, "expected an explicit DuckDB extension path such as ./example.duckdb_extension");
+        return false;
+    }
+    ++base;
+    const char *suffix = strrchr(base, '.');
+    if (!suffix || suffix == base || (size_t)(suffix - base) >= sizeof(m->name)) {
+        snprintf(error, IB_ERROR_SIZE, "invalid DuckDB extension filename");
+        return false;
+    }
+    memcpy(m->name, base, suffix - base);
+    if (strcmp(suffix, ".duckdb_extension")) {
+        snprintf(error, IB_ERROR_SIZE, "expected a packaged .duckdb_extension file");
+        return false;
+    }
+    if (!metadata(m, path, error)) return false;
+
+    int mode = RTLD_NOW | RTLD_LOCAL;
+#ifdef RTLD_FIRST
+    mode |= RTLD_FIRST;
+#endif
+    m->library = dlopen(path, mode);
+    if (!m->library) {
+        snprintf(error, IB_ERROR_SIZE, "cannot load DuckDB extension: %s", dlerror());
+        return false;
+    }
+    char symbol[sizeof(m->name) + sizeof("_init_c_api")];
+    snprintf(symbol, sizeof(symbol), "%s_init_c_api", m->name);
+    typedef bool (*entry_fn)(duckdb_extension_info, struct duckdb_extension_access *);
+    entry_fn entry = (entry_fn)dlsym(m->library, symbol);
+    if (!entry) {
+        snprintf(error, IB_ERROR_SIZE, "missing DuckDB C v1 entry point %s", symbol);
+        return false;
+    }
+
+    fill_api(&m->api);
+    m->tail = &m->registered;
+    m->database.internal_ptr = m;
+    m->db = &m->database;
+    struct _duckdb_extension_info info = {m};
+    struct duckdb_extension_access access = {extension_error, get_database, get_api};
+    module *previous_module = loading;
+    loading = m;
+    char *previous_error = ib_duck_enter(error);
+    bool ok = entry(&info, &access);
+    if (!ok) ib_duck_error("DuckDB extension initialization failed");
+    if (!m->requested || !m->desc.count)
+        ib_duck_error("DuckDB extension registered no supported scalar or aggregate functions");
+    loading = previous_module;
+    if (!ib_duck_leave(previous_error)) return false;
+
+    m->functions = calloc(m->desc.count, sizeof(*m->functions));
+    if (!m->functions) {
+        snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB extension descriptors");
+        return false;
+    }
+    size_t i = 0;
+    for (definition *d = m->registered; d; d = d->next) {
+        // Both callback kinds receive nullable batches. Preserve the original
+        // flags on the definition so the scalar wrapper can propagate NULLs.
+        m->functions[i] = d->fn.desc;
+        m->functions[i++].flags |= IB_CALLED_ON_NULL;
+    }
+    m->desc.functions = m->functions;
+    return true;
+}
+
+DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
+                                                                   char error[IB_ERROR_SIZE]) {
+    if (abi != IB_ABI_V1) {
+        snprintf(error, IB_ERROR_SIZE, "unsupported Iceblood extension ABI");
+        return NULL;
+    }
+    module *m = calloc(1, sizeof(*m));
+    if (!m) {
+        snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB extension");
+        return NULL;
+    }
+    m->desc = (ib_extension){.abi = abi, .size = sizeof(ib_extension), .name = m->name,
+                             .version = m->version, .user = m, .close = close_module};
+    if (!load(m, config, error)) {
+        close_module(m);
+        return NULL;
+    }
+    return &m->desc;
+}

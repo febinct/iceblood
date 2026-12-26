@@ -1,0 +1,168 @@
+/// The interpreter has no FFI authority. Only the local command can create a
+/// connection to a native worker. Bound plans carry a checked handle, never
+/// an executable pointer. Commands and replies travel once per batch.
+namespace extension
+
+@derive(Copy)
+priv enum Work {
+    Scalar
+    Start
+    Update
+    Combine
+    Finish
+    Destroy
+}
+
+priv enum Value {
+    Started(u64)
+    Batch(Column)
+    Done
+}
+
+pub linear struct Request {
+    work: Work,
+    address: u64,
+    state: u64,
+    other: u64,
+    args: Vec<Column>,
+    count: u64,
+    reply: std.sync.Sink<Result<Value, Error>>,
+}
+
+priv linear struct Target {
+    send: std.sync.Sink<Request>,
+    address: u64,
+    args: Vec<u64>,
+    result: u64,
+    flags: u64,
+}
+
+priv fn discard_request(move r: Request) {
+    let Request { work, address, state, other, args, count, reply } = move r
+    reply.close()
+    reply.release()
+}
+
+pub fn release(move calls: std.sync.Channel<Request>) {
+    calls.close_drain(|move r: Request| { discard_request(move r) })
+}
+
+priv fn drop_target(move t: Target) {
+    let Target { send, address, args, result, flags } = move t
+    send.release()
+}
+
+pub fn bind(calls: std.sync.Channel<Request>, f: Function) -> Function fails { Error } {
+    let h: u64 = match std.hot.try_box_new_shared<Target>(Target { send: calls.sink(), address: f.address, args: f.args.clone(), result: f.result, flags: f.flags }) {
+        .Ok(key) => key,
+        .Err(t) => {
+            drop_target(move t)
+            fail .Message { what: "too many native functions" }
+        },
+    }
+    let bound = f.clone()
+    bound.address = h
+    move bound
+}
+
+/// Called after the last query and before closing the libraries.
+pub fn unbind(f: Function) { drop_target(std.hot.box_into_inner<Target>(f.address)) }
+
+/// A lease lasts only long enough to read metadata or share a sender. Never
+/// wait for the worker while holding one, even if the callback fails.
+priv fn target<T: ?Discard>(key: u64, read: |Target| -> T) -> T {
+    let tag = std.hot.box_key<Target>()
+    loop {
+        match std.hot.try_box_lease<Target>(key, tag) {
+            .Claimed(pair) => {
+                let (lease, t) = move pair
+                let x: T = read(t)
+                std.hot.box_restore(move lease, move t)
+                return move x
+            },
+            .Busy => continue,
+            .Invalid => { assert false },
+        }
+    }
+}
+
+pub fn arg_kind(address: u64, index: u64) -> u64 { target<u64>(address, |t: Target| -> u64 { t.args[index] }) }
+pub fn flags(address: u64) -> u64 { target<u64>(address, |t: Target| -> u64 { t.flags }) }
+pub fn result_kind(address: u64) -> u64 { target<u64>(address, |t: Target| -> u64 { t.result }) }
+
+priv fn send_call(work: Work, key: u64, state: u64, other: u64, args: Vec<Column>, count: u64) -> Value fails { Error } {
+    let (send, address) = target<(std.sync.Sink<Request>, u64)>(key, |t: Target| -> (std.sync.Sink<Request>, u64) { (t.send.share(), t.address) })
+    defer send.release()
+    let replies = std.sync.Channel.new<Result<Value, Error>>(1)
+    defer replies.release()
+    let request = Request { work: work, address: address, state: state, other: other, args: args.clone(), count: count, reply: replies.sink() }
+    match send.send(move request) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            discard_request(move item)
+            fail .Message { what: "extension worker unavailable" }
+        },
+    }
+    let answer = replies.recv() catch { std.sync.ChannelClosed => fail .Message { what: "extension worker stopped" } }
+    match move answer {
+        .Ok(v) => move v,
+        .Err(e) => fail move e,
+    }
+}
+
+pub fn scalar(address: u64, args: Vec<Column>, count: u64) -> Column fails { Error } {
+    let .Batch(c) = send_call(.Scalar, address, 0, 0, args, count)? else { fail .Message { what: "missing scalar result" } }
+    move c
+}
+
+pub fn start(address: u64) -> u64 fails { Error } {
+    let .Started(s) = send_call(.Start, address, 0, 0, [], 0)? else { fail .Message { what: "missing aggregate state" } }
+    s
+}
+
+pub fn update(address: u64, state: u64, args: Vec<Column>, count: u64) fails { Error } {
+    let _ = send_call(.Update, address, state, 0, args, count)?
+}
+
+pub fn combine(address: u64, state: u64, other: u64) fails { Error } {
+    let _ = send_call(.Combine, address, state, other, [], 0)?
+}
+
+pub fn finish(address: u64, state: u64) -> Column fails { Error } {
+    let .Batch(c) = send_call(.Finish, address, state, 0, [], 0)? else { fail .Message { what: "missing aggregate result" } }
+    move c
+}
+
+/// Destruction runs while unwinding an earlier failure. It has no result slot.
+pub fn destroy(address: u64, state: u64) {
+    let _ = send_call(.Destroy, address, state, 0, [], 0) catch { Error.Message { .. } => return }
+}
+
+priv fn execute(work: Work, address: u64, state: u64, other: u64, args: Vec<Column>, count: u64) -> Value needs { CallApi, std.Unsafe } fails { Error } {
+    match work {
+        .Scalar => .Batch(raw_scalar(address, args, count)?),
+        .Start => .Started(raw_start(address)?),
+        .Update => {
+            raw_update(address, state, args, count)?
+            .Done
+        },
+        .Combine => {
+            raw_combine(address, state, other)?
+            .Done
+        },
+        .Finish => .Batch(raw_finish(address, state)?),
+        .Destroy => {
+            raw_destroy(address, state)
+            .Done
+        },
+    }
+}
+
+pub fn serve(calls: std.sync.Channel<Request>) needs { CallApi, std.Unsafe } {
+    while (try calls.recv()).ok() is .Some(item) {
+        let Request { work, address, state, other, args, count, reply } = move item
+        let result: Result<Value, Error> = try execute(work, address, state, other, args, count)
+        let _ = reply.send(move result)
+        reply.release()
+    }
+}

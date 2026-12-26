@@ -1,0 +1,97 @@
+namespace extsdk
+
+/// Implement on the state of one group. Both combine and finalize borrow their inputs.
+pub trait Aggregate {
+    fn update(mut state: Self, args: Vec<Value>) -> Result<(), str>;
+    fn combine(mut state: Self, other: Self) -> Result<(), str>;
+    fn finalize(state: Self) -> Result<Value, str>;
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Update, Combine, Finalize, Destroy }
+
+/// C owns an eight-byte slot per group. Only the handle crosses the boundary, so the state
+/// can include Blood strings and vectors and move between worker threads.
+pub fn aggregate<T: Aggregate + std.Portable + std.Storable>(raw: u64, phase: Phase) -> i32 needs { C, std.Unsafe } {
+    if raw == 0 { return 0 }
+    let c: Call = at<Call>(raw).read()
+    let done: Result<(), Error> = try run<T>(raw, c, phase)
+    status(c.error, done)
+}
+
+pub fn initialize<T: Aggregate + std.Portable + std.Storable>(raw: u64, make: fn(str) -> Result<T, str>) -> i32 needs { C, std.Unsafe } {
+    if raw == 0 { return 0 }
+    let c: Call = at<Call>(raw).read()
+    let done: Result<(), Error> = try {
+        if c.state == 0 { fail Error.Message("missing aggregate state") }
+        if at<u64>(c.state).read() != 0 { fail Error.Message("aggregate state already initialized") }
+        let config: str = config_at(c.user)?
+        open_state<T>(c, make(config))?
+    }
+    status(c.error, done)
+}
+
+priv fn open_state<T: std.Portable + std.Storable>(c: Call, move made: Result<T, str>) needs { std.Unsafe } fails { Error } {
+    let state: T = match move made {
+        .Ok(x) => move x
+        .Err(msg) => fail .Message(move msg)
+    }
+    match std.hot.try_box_new_shared<T>(move state) {
+        .Ok(h) => at<u64>(c.state).write(h)
+        .Err(_) => fail .Message("too many live aggregate states")
+    }
+}
+
+priv fn hold<T: std.Storable>(addr: u64) -> (std.hot.BoxLease<T>, T) needs { std.Unsafe } fails { Error } {
+    if addr == 0 { fail .Message("missing aggregate state") }
+    let key: std.hot.BoxKey<T> = std.hot.box_key<T>()
+    match std.hot.try_box_lease<T>(at<u64>(addr).read(), key) {
+        .Claimed { value: held } => move held
+        .Invalid => fail .Message("invalid aggregate state")
+        .Busy => fail .Message("aggregate state in concurrent use")
+    }
+}
+
+priv fn run<T: Aggregate + std.Portable + std.Storable>(raw: u64, c: Call, phase: Phase) needs { C, std.Unsafe } fails { Error } {
+    if c.state == 0 { fail .Message("missing aggregate state") }
+    if phase is .Destroy && at<u64>(c.state).read() == 0 { return }
+    let (lease, state): (std.hot.BoxLease<T>, T) = hold<T>(c.state)?
+    if phase is .Destroy {
+        std.hot.box_retire(move lease)
+        at<u64>(c.state).write(0)
+        return
+    }
+    let done: Result<(), Error> = try apply<T>(raw, c, phase, mut state)
+    std.hot.box_restore(move lease, move state)
+    done?
+}
+
+priv fn apply<T: Aggregate + std.Storable>(raw: u64, c: Call, phase: Phase, mut state: T) needs { C, std.Unsafe } fails { Error } {
+    match phase {
+        .Update => {
+            let args: Vec<Value> = []
+            for i in 0..c.count {
+                row(c, i, mut args)?
+                let added: Result<(), str> = state.update(args)
+                if move added is .Err(msg) { fail .Message(move msg) }
+            }
+        }
+        .Combine => {
+            let (lease, other): (std.hot.BoxLease<T>, T) = hold<T>(c.other)?
+            let combined: Result<(), str> = state.combine(other)
+            std.hot.box_restore(move lease, move other)
+            if move combined is .Err(msg) { fail .Message(move msg) }
+        }
+        .Finalize => {
+            let v: Column = output(c)?
+            let bytes: Vec<u8> = []
+            let result: Result<Value, str> = state.finalize()
+            match move result {
+                .Ok(x) => put(v, 0, x, mut bytes)?
+                .Err(msg) => fail .Message(move msg)
+            }
+            publish(raw, v, 1, bytes)?
+        }
+        .Destroy => fail .Message("unexpected aggregate callback")
+    }
+}

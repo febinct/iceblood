@@ -1,0 +1,151 @@
+/// Calls over the flat vectors of iceblood_extension.h.
+namespace exec
+
+/// SQL types at binding time, before [[Type.kept]] chooses a register representation.
+pub fn extension_type(kind: u64) -> Type {
+    match kind {
+        1 => .Bool,
+        2 => .Int,
+        3 => .Double,
+        4 => .Text,
+        5 => .Whole(.I32),
+        6 => .Whole(.U64),
+        7 => .Blob,
+        _ => .Null,
+    }
+}
+
+/// Nulls have slots too, so that the same row number indexes every vector.
+priv fn extension_push(mut col: extension.Column, valid: bool, bits: i64, text: [u8]) {
+    col.valid.push(if valid { 1 } else { 0 })
+    if col.kind is 4 | 7 {
+        col.texts.push(if valid { text.to_vec() } else { [] })
+    } else { col.bits.push(if valid { bits } else { 0 }) }
+}
+
+/// Keep all 64 bits of an unsigned integer, and only one representation of zero and NaN.
+priv fn extension_number(col: extension.Column, row: u64) -> Wide {
+    let v: i64 = col.bits[row]
+    match col.kind {
+        6 => Wide { hi: 0, lo: v.to_u64() },
+        3 => Wide.of(unreal(real(v))),
+        _ => Wide.of(v),
+    }
+}
+
+priv fn has_scalar(e: Ex) -> bool {
+    if e.op is .Call(.Extension { .. }) { return true }
+    for a in e.args { if has_scalar(a) { return true } }
+    false
+}
+
+/// CASE and COALESCE usually run all arms and mask errors afterwards. For a callback that can
+/// have side effects or refuse a whole batch, pass it only the rows that choose that arm.
+priv fn select_scalar(mut c: Compiler, rows: u32) {
+    let r: u32 = if c.active is .Some(outer) { c.emit(.And, [outer, rows], .Bool, .None) } else { rows }
+    c.active = .Some(r)
+}
+
+/// Even a constant has a register. The last one drives the call, including one with no SQL arguments.
+priv fn compile_scalar(mut c: Compiler, e: Ex) -> u32 fails { Error } {
+    let rs: Vec<u32> = []
+    let args: Vec<TextArg> = []
+    let last: u64 = e.args.len() - 1
+    for a in e.args[0..last] {
+        let r: u32 = c.expr(a)?
+        let m: Meta = c.p.meta[r.to_u64()]
+        args.push(TextArg { reg: .Some(r), s: [], v: 0, typ: m.typ, names: m.names })
+        rs.push(r)
+    }
+    rs.push(if c.active is .Some(r) { r } else { c.expr(e.args[last])? })
+    let call = TextCall { op: .Plain(e.op), args: move args, typ: e.typ, v: e.v, w: if c.row_errors { 1 } else { 0 }, s: [], out: 0 }
+    c.add_call(move call, rs)
+}
+
+priv fn eval_scalar(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, call: TextCall, address: u64, flags: u64, mut d: Reg, n: u64) {
+    for r in x.args {
+        let arg: view Reg = w.regs[r.to_u64()]
+        d.blame(arg)
+        if flags & 1 == 0 { d.share_nulls(arg, n) }
+    }
+    let active: view Reg = w.regs[x.args[call.args.len()].to_u64()]
+    let rows: Vec<u64> = []
+    for i in 0..n {
+        if d.bad && bit(d.err, i) { d.vals[i] = 0; continue }
+        if active.vals[i] == 0 || d.nulls && !bit(d.valid, i) || w.full { d.set_null(i) }
+        else { rows.push(i) }
+    }
+    if rows.len() == 0 { return }
+    // TRY, AND and OR can forgive an error on one row. The ABI reports one failure per
+    // call and a volatile call can't be retried, so keep those rows separate from the start.
+    if call.w != 0 {
+        for i in 0..rows.len() { scalar_batch(mut w, cx, names, x, call, address, mut d, rows[i..i + 1]) }
+    } else { scalar_batch(mut w, cx, names, x, call, address, mut d, rows) }
+}
+
+priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, call: TextCall, address: u64, mut d: Reg, rows: [u64]) {
+    let args: Vec<extension.Column> = []
+    for k in 0..call.args.len() {
+        let col = extension.Column { kind: extension.arg_kind(address, k) }
+        let g: view TextArg = call.args[k]
+        let r: view Reg = w.regs[x.args[k].to_u64()]
+        for i in rows {
+            let valid: bool = !r.nulls || bit(r.valid, i)
+            let text: [u8] = if valid && g.typ.is_bytes() { w.arg_text(cx, names, g, i) } else { "" }
+            extension_push(mut col, valid, r.vals[i], text)
+        }
+        args.push(move col)
+    }
+    let out: extension.Column = extension.scalar(address, args, rows.len()) catch {
+        extension.Error.Message { what } => {
+            w.why = what.clone()
+            for i in rows { d.fail_for(i, Why.Said.bit() | w.note_why(site_of(x.dst.to_u64()), i)) }
+            return
+        }
+    }
+    for k in 0..rows.len() {
+        let i: u64 = rows[k]
+        if out.valid[k] == 0 { d.set_null(i) }
+        else if call.typ.is_bytes() {
+            let text: [u8] = out.texts[k]
+            if text.len() > LARGE && !w.fits(text.len()) { return }
+            d.vals[i] = w.store_value(call.out, text)
+        } else { d.put(i, .Some(extension_number(out, k))) }
+    }
+}
+
+/// A computed wide key can restart an entire group of pipelines, including
+/// branches that had already run. Never replay a volatile callback.
+priv fn volatile_callback(e: Ex) -> bool {
+    if e.op is .Call(.Extension { flags, .. }) && flags & 2 != 0 { return true }
+    for a in e.args { if volatile_callback(a) { return true } }
+    false
+}
+
+priv fn calls_volatile(p: Pipeline) -> bool {
+    for s in p.steps {
+        match s {
+            .Filter { all } => { if all.any(volatile_callback) { return true } }
+            .Compute { items } => { for (_, e) in items { if volatile_callback(e) { return true } } }
+            .Join { join } => {
+                if join.probe.any(volatile_callback) || join.residual.any(volatile_callback) { return true }
+                if join.nearest is .Some(n) && volatile_callback(n.probe) { return true }
+            }
+            .Unnest { lists, .. } => { if lists.any(volatile_callback) { return true } }
+        }
+    }
+    if p.finish is .Aggregate { aggs, .. } {
+        for a in aggs { if a.arg.any(volatile_callback) || a.filter.any(volatile_callback) { return true } }
+    }
+    false
+}
+
+/// ASOF and very long keys may need the single-word implementation, even
+/// when the plan contains a volatile expression.
+priv fn can_widen(p: Pipeline) -> bool {
+    if p.finish is .Aggregate { keys, .. } && keys.len() > MAX_KEYS / 2 { return false }
+    for s in p.steps {
+        if s is .Join { join } && (join.nearest is .Some(_) || join.probe.len() > MAX_KEYS / 2) { return false }
+    }
+    true
+}

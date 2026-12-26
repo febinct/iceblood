@@ -1,0 +1,114 @@
+namespace extsdk
+
+@derive(Copy, Eq, Show)
+pub enum Type { Bool, Bigint, Double, Varchar, Integer, Ubigint, Blob }
+
+priv fn code(t: Type) -> u64 {
+    match t { .Bool => 1, .Bigint => 2, .Double => 3, .Varchar => 4, .Integer => 5, .Ubigint => 6, .Blob => 7 }
+}
+
+/// Addresses supplied by the extension's @c_symbol declarations.
+@derive(Copy)
+pub enum Callbacks {
+    Scalar(u64)
+    Aggregate { init: u64, update: u64, combine: u64, finalize: u64, destroy: u64 }
+}
+
+pub struct Function {
+    pub name: str,
+    pub args: Vec<Type>,
+    pub result: Type,
+    pub callbacks: Callbacks,
+    pub called_on_null: bool = false,
+    pub volatile: bool = false,
+}
+
+pub struct Extension {
+    pub name: str,
+    pub version: str,
+    pub functions: Vec<Function>,
+}
+
+/// Returns the extension descriptor or zero with a diagnostic for the host.
+pub fn register(abi: u64, config: u64, error: u64, ext: Extension) -> u64 needs { C, std.Unsafe } {
+    if abi != 1 { report(error, "expected Iceblood extension ABI 1"); return 0 }
+    let desc: Result<u64, Error> = try describe(ext, config)
+    match desc {
+        .Ok(p) => p
+        .Err(.Message(msg)) => { report(error, msg); 0 }
+    }
+}
+
+priv const HEADER_BYTES: u64 = 64
+priv const ENTRY_BYTES: u64 = 112
+
+priv fn check_name(name: str) fails { Error } {
+    if name.len() == 0 || name.contains("\0") { fail .Message("expected a nonempty name or version without NUL") }
+}
+
+priv fn put_text(p: u64, s: str) needs { C, std.Unsafe } {
+    copy(p, s)
+    at<u8>(p + s.len()).write(0)
+}
+
+/// One allocation for the descriptor, function table, argument types, names, version and configuration.
+/// The host releases it once on close, including when it refuses a registration.
+priv fn describe(ext: Extension, config: u64) -> u64 needs { C, std.Unsafe } fails { Error } {
+    check_name(ext.name)?
+    check_name(ext.version)?
+    let settings: str = config_at(config)?
+    let table: u64 = HEADER_BYTES + ext.functions.len() * ENTRY_BYTES
+    let types: u64 = 0
+    let names: u64 = ext.name.len() + ext.version.len() + settings.len() + 3
+    for f in ext.functions {
+        check_name(f.name)?
+        if f.args.len() > 16 { fail .Message("an extension function takes at most 16 arguments") }
+        if f.callbacks is .Aggregate { destroy, .. } {
+            if destroy == 0 { fail .Message("an SDK aggregate must supply its destroy callback") }
+            if f.volatile { fail .Message("only scalar functions can be volatile") }
+        }
+        types += f.args.len() * 8
+        names += f.name.len() + 1
+    }
+    let block: u64 = allocate(table + types + names)?
+    let name: u64 = block + table + types
+    let version: u64 = name + ext.name.len() + 1
+    let user: u64 = version + ext.version.len() + 1
+    let next: u64 = user + settings.len() + 1
+    put_text(name, ext.name)
+    put_text(version, ext.version)
+    put_text(user, settings)
+    let args: u64 = block + table
+    for i in 0..ext.functions.len() {
+        let f: view Function = ext.functions[i]
+        put_text(next, f.name)
+        for j in 0..f.args.len() { at<u64>(args + 8 * j).write(code(f.args[j])) }
+        at<Entry>(block + HEADER_BYTES + i * ENTRY_BYTES).write(entry(f, next, args, user))
+        next += f.name.len() + 1
+        args += f.args.len() * 8
+    }
+    at<Descriptor>(block).write(Descriptor {
+        name: name, version: version, count: ext.functions.len(), functions: block + HEADER_BYTES,
+        user: block, close: C.release().raw(),
+    })
+    block
+}
+
+priv fn entry(f: Function, name: u64, args: u64, user: u64) -> Entry {
+    let flags: u64 = if f.called_on_null { 1 } else { 0 }
+    if f.volatile { flags += 2 }
+    let e = Entry { name: name, kind: 1, argc: f.args.len(), args: args, result: code(f.result), flags: flags, user: user }
+    match f.callbacks {
+        .Scalar(p) => { e.scalar = p }
+        .Aggregate { init, update, combine, finalize, destroy } => {
+            e.kind = 2
+            e.state_size = 8
+            e.init = init
+            e.update = update
+            e.combine = combine
+            e.finalize = finalize
+            e.destroy = destroy
+        }
+    }
+    e
+}

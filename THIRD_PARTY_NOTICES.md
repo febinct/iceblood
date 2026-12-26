@@ -21,6 +21,8 @@ The notebook window is also linked with `pkg/ui`, `pkg/md`, `pkg/ansi` and `pkg/
 
 | File | Adapted from |
 | --- | --- |
+| `extensions/duckdb/`, `tests/extensions/check.py` | DuckDB 2.0.0 and 2.0.1 extension entry points, generated callbacks and metadata layout from `src/include/duckdb_extension_v2.h`, `src/include/duckdb_v2.h`, `src/main/extension/extension_load.cpp` and `scripts/append_metadata.cmake` |
+| `extensions/duckdb/v1/`, `tests/extensions/check_v1.py` | DuckDB 2.0.1 stable C API from `src/include/duckdb.h`, `src/include/duckdb_extension.h`, `src/main/capi/v1/`, `src/common/types/blob.cpp`, `src/common/types/value.cpp` and `scripts/append_metadata.cmake` |
 | `pkg/collation/` | Collation elements, sort keys and language tags: `extension/icu/collation/` |
 | `pkg/csv/machine.blood` | Dialect state machine and transition table: `csv_state_machine_cache.cpp` |
 | `pkg/csv/count.blood` | Dialect detection and candidate ranking: `dialect_detection.cpp`, `column_count_scanner.cpp` |
