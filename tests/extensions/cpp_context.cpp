@@ -99,7 +99,10 @@ void check_services(bool legacy) {
     auto *search = at<void *>(data, 96);
     assert(at<void *>(search) == client);
     auto *entries = at<void *>(search, 8);
-    assert(at<std::string>(entries, legacy ? 72 : 96) == "system");
+    const size_t stride = legacy ? 72 : 96;
+    assert(at<std::string>(entries) == "temp");
+    assert(at<std::string>(entries, stride) == "system");
+    assert(at<std::string>(entries, stride * 2) == "system");
     assert(at<std::string>(data, 104) == "system");
 }
 

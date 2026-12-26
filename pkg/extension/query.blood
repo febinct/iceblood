@@ -1,0 +1,116 @@
+/// A single allocation owns the schema, vectors and payloads. The extension
+/// can retain a result until its cursor closes, independently of the query.
+namespace extension
+
+@repr(C) @derive(Copy)
+priv struct NativeAnswer {
+    count: u64,
+    schema: NativeSchema,
+    columns: u64,
+    release: u64,
+    owner: u64,
+}
+
+pub fn wkt_bytes(p: u64, n: u64) -> Vec<u8> needs { CallApi, std.Unsafe } fails { Error } {
+    if p == 0 || n == 0 || n > MAX_VALUE_BYTES || p > std.u64.MAX - n {
+        fail .Message { what: "invalid extension WKT length" }
+    }
+    get_bytes(p, n)
+}
+
+pub fn query_text(p: u64, n: u64) -> str needs { CallApi, std.Unsafe } fails { Error } {
+    if p == 0 || n == 0 || n > 1024 * 1024 || p > std.u64.MAX - n {
+        fail .Message { what: "nested SQL must be between 1 byte and 1 MiB" }
+    }
+    let bytes = get_bytes(p, n)
+    if bytes.contains(0) { fail .Message { what: "NUL in nested SQL" } }
+    std.text.from_utf8(bytes) catch { _ => fail .Message { what: "nested SQL must be UTF-8" } }
+}
+
+pub fn query_error(error: u64, what: str) -> i32 needs { CallApi, std.Unsafe } {
+    if error != 0 {
+        let n: u64 = std.num.min(what.len(), CALL_ERROR_BYTES - 1)
+        while !what.is_char_boundary(n) { n -= 1 }
+        put_bytes(error, std.bytes.of_str(what)[0..n])
+        at<u8>(error + n).write(0)
+    }
+    0
+}
+
+pub fn catalog_names(p: u64, capacity: u64, names: Vec<str>) -> i32 needs { CallApi, std.Unsafe } {
+    if p == 0 || names.len() == 0 { return 0 }
+    let size: u64 = 1
+    for name in names {
+        if name.len() == 0 || name.len() > 4095 || name.contains("\0") { return -1 }
+        size += name.len() + 1
+        if size > capacity || size > 65536 { return -1 }
+    }
+    let ptr = p
+    for name in names {
+        put_bytes(ptr, std.bytes.of_str(name))
+        at<u8>(ptr + name.len()).write(0)
+        ptr += name.len() + 1
+    }
+    at<u8>(ptr).write(0)
+    1
+}
+
+priv fn field_bytes(fields: Vec<Field>, mut left: u64) fails { Error } {
+    for f in fields {
+        if f.name.len() > 4095 || f.name.contains("\0") { fail .Message { what: "invalid nested SQL column name" } }
+        schema_room(mut left, FIELD_BYTES + f.name.len() + 1)?
+    }
+}
+
+priv fn put_fields(fields: Vec<Field>, mut ptr: u64, mut name: u64) needs { CallApi, std.Unsafe } {
+    for f in fields {
+        at<NativeField>(ptr).write(NativeField { name, kind: f.kind })
+        put_bytes(name, std.bytes.of_str(f.name))
+        name += f.name.len() + 1
+        ptr += FIELD_BYTES
+    }
+}
+
+pub fn query_result(out: u64, schema: TableSchema, mut columns: Vec<Column>, count: u64, most: u64)
+    needs { CallApi, std.Unsafe } fails { Error }
+{
+    let n = columns.len()
+    let m = schema.shapes.len()
+    if out == 0 || n == 0 || n > 1024 || n != schema.fields.len() || m > 1024 {
+        fail .Message { what: "invalid nested SQL result schema" }
+    }
+    let room: u64 = MAX_SCHEMA_BYTES
+    schema_room(mut room, SHAPE_BYTES * m)?
+    field_bytes(schema.fields, mut room)?
+    let fields: u64 = n
+    for shape in schema.shapes {
+        field_bytes(shape.fields, mut room)?
+        fields += shape.fields.len()
+    }
+    let head: u64 = (MAX_SCHEMA_BYTES - room + 7) / 8 * 8
+    let left: u64 = std.num.min(most, MAX_BATCH_BYTES)
+    output_room(mut left, head + n * VECTOR_BYTES, false)?
+    if count > left / n / 8 { fail .Message { what: "nested SQL result exceeds memory limit" } }
+    for c in columns {
+        output_room(mut left, slots_size(c.kind, count), false)?
+        for text in c.texts {
+            if text.len() > MAX_VALUE_BYTES { fail .Message { what: "nested SQL value exceeds 512 MiB" } }
+            output_room(mut left, text.len(), false)?
+        }
+    }
+    for c in mut columns {
+        if c.kind >= NESTED { check_packed_in(schema.shapes, mut c, count, "query result", left)? }
+    }
+    let (p, _) = arguments(columns, count, head, 0)?
+    let ptr = p + SHAPE_BYTES * m
+    let first = ptr
+    let name = ptr + FIELD_BYTES * fields
+    put_fields(schema.fields, mut ptr, mut name)
+    for i in 0..m {
+        let shape: view Shape = schema.shapes[i]
+        at<NativeShape>(p + i * SHAPE_BYTES).write(NativeShape { kind: shape.kind, count: shape.fields.len(), fields: ptr })
+        put_fields(shape.fields, mut ptr, mut name)
+    }
+    let s = NativeSchema { count: n, columns: first, type_count: m, types: if m == 0 { 0 } else { p } }
+    at<NativeAnswer>(out).write(NativeAnswer { count, schema: s, columns: p + head, release: CallApi.dispose().raw(), owner: p })
+}

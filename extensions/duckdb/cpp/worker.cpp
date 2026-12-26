@@ -4,8 +4,10 @@
 #include "wire.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <unistd.h>
@@ -23,7 +25,8 @@ void *callback_user(const ib_function &fn) {
 
 struct Frame {
     char error[IB_ERROR_SIZE]{};
-    ib_call call{};
+    ib_call_with_types extended{};
+    ib_call &call = extended.base;
 
     Frame() { call.error = error; }
     ~Frame() {
@@ -94,11 +97,13 @@ class Worker {
         const auto &fn = module.functions[r.index];
         const bool table = fn.kind == IB_TABLE;
         const bool bind = table && (fn.flags & IB_DYNAMIC_SCHEMA) && (r.op == Op::Scalar || r.op == Op::Init);
-        const bool inputs = r.op == Op::Scalar || (table ? r.op == Op::Init : r.op == Op::Update);
+        // Aggregate bind sees concrete types even when there are no rows.
+        const bool bind_args = fn.kind == IB_AGGREGATE && r.op == Op::Init && has_any(fn);
+        const bool inputs = bind_args || r.op == Op::Scalar || (table ? r.op == Op::Init : r.op == Op::Update);
         if (r.argc != (inputs ? fn.argc : 0)) throw std::runtime_error("extension argument count mismatch");
-        for (uint64_t i = 0; i < r.argc; ++i) {
-            if (r.args[i].type != fn.args[i]) throw std::runtime_error("extension argument type mismatch");
-        }
+        validate_arguments(r, fn, module);
+        frame.extended.type_count = r.type_count;
+        frame.extended.types = r.types;
 
         const bool one = (table && inputs) || r.op == Op::Finalize;
         const bool batch = (r.op == Op::Scalar && !table) || r.op == Op::Update;
@@ -191,12 +196,14 @@ class Worker {
 public:
     explicit Worker(const ib_extension &module) : module(module) {}
 
-    void serve() {
+    void serve(int query_fd) {
         while (true) {
             Message message;
             {
+                std::optional<QueryScope> scope;
                 Invocation call;
                 if (!receive_request(channel, call.request, call.storage) || call.request.op == Op::Close) return;
+                scope.emplace(query_fd, call.request.catalog);
                 try {
                     dispatch(call);
                     message = encode(call.reply);
@@ -224,18 +231,23 @@ void unload(const ib_extension *module) {
 
 int main(int argc, char **argv) {
     using namespace ibcpp::ipc;
-    if (argc != 2 || fcntl(channel, F_SETFD, FD_CLOEXEC) < 0) return 1;
+    const bool queries = argc == 3 && !std::strcmp(argv[2], "--host-queries");
+    if ((!queries && argc != 2) || fcntl(channel, F_SETFD, FD_CLOEXEC) < 0) return 1;
+    const int query_fd = queries ? channel : -1;
     try {
         char error[IB_ERROR_SIZE]{};
-        std::unique_ptr<const ib_extension, decltype(&unload)> module(
-            iceblood_extension_init_v1(IB_ABI_V1, argv[1], error), unload);
+        std::unique_ptr<const ib_extension, decltype(&unload)> module(nullptr, unload);
+        {
+            QueryScope scope(query_fd);
+            module.reset(iceblood_extension_init_v1(IB_ABI_V1, argv[1], error));
+        }
         if (!module) {
             error[sizeof(error) - 1] = 0;
             send_load(channel, *error ? error : "C++ extension initialization failed", nullptr);
             return 1;
         }
         send_load(channel, {}, module.get());
-        Worker(*module).serve();
+        Worker(*module).serve(query_fd);
         return 0;
     } catch (...) {
         // A failed transport cannot carry a second error. The parent reports

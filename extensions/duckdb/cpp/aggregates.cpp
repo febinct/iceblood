@@ -129,7 +129,8 @@ struct Bound {
     std::shared_ptr<void> info;
     BoundSignature signature;
 
-    Bound(const Function &fn, const void *raw) : info(at<std::shared_ptr<void>>(raw, 376)), signature(fn) {
+    Bound(const Function &fn, const void *raw, const ib_call &call)
+        : info(at<std::shared_ptr<void>>(raw, 376)), signature(fn, call) {
         auto *bytes = static_cast<const uint8_t *>(raw);
         std::memcpy(&properties, bytes + layout::properties, sizeof(properties));
         std::memcpy(&callbacks, bytes + 192, sizeof(callbacks));
@@ -141,11 +142,14 @@ struct Aggregate {
     Bound bound;
     std::unique_ptr<Expression> expression;
     Owned data;
+    std::vector<uint64_t> tags;
 
-    Aggregate(Module &m, Function &fn, const void *raw) : bound(fn, raw) {
+    Aggregate(Module &m, Function &fn, const void *raw, const ib_call &call = {}) : bound(fn, raw, call) {
+        for (size_t i = 0; i < fn.args.size(); ++i)
+            tags.push_back(call.args ? call.args[i].type : fn.args[i]);
         auto &cb = bound.callbacks;
         if (cb.bind) {
-            expression = std::make_unique<Expression>(m, fn);
+            expression = std::make_unique<Expression>(m, fn, call);
             auto &children = expression->children();
             BindInput input{expression->client(), &bound.signature.simple, &children, nullptr, &bound};
             data = cb.bind(&input);
@@ -162,25 +166,37 @@ struct Aggregate {
             throw std::runtime_error("missing required aggregate callback");
     }
     StateInput state() const { return {&bound, data.get()}; }
+    size_t size() const {
+        auto input = state();
+        auto n = bound.callbacks.size(&input);
+        if (!n || n > PTRDIFF_MAX) throw std::runtime_error("invalid aggregate state size");
+        return n;
+    }
 };
 
 // Keep the one-element vector ready for destroy even after an allocation
-// failure in update or finalize. The aligned extension payload follows Group.
+// failure in update or finalize. A fixed signature stores its payload inline.
+// ANY resolves at group initialization, even for groups with no update calls.
 struct alignas(16) Group {
+    std::shared_ptr<Aggregate> agg;
+    std::vector<std::max_align_t> dynamic;
     Arena arena;
     Chunk single;
-    explicit Group(Module &m) : single(m, payload(), 1) {}
-    void *payload() { return this + 1; }
+    Group(Function &fn, const ib_call &call)
+        : agg(fn.data ? std::static_pointer_cast<Aggregate>(fn.data)
+                      : std::make_shared<Aggregate>(*fn.module, fn, fn.definition.get(), call)),
+          dynamic(fn.data ? 0 : 1 + (agg->size() - 1) / sizeof(std::max_align_t)),
+          single(*fn.module, payload(), 1) {}
+    void *payload() { return dynamic.empty() ? static_cast<void *>(this + 1) : dynamic.data(); }
 };
-
-Aggregate &aggregate(ib_call *call) {
-    return *static_cast<Aggregate *>(at<Function>(call->user).data.get());
-}
 
 int32_t init(ib_call *call) {
     return guarded(call, [&] {
-        auto &agg = aggregate(call);
-        auto *group = new (call->state) Group(*at<Function>(call->user).module);
+        auto &fn = at<Function>(call->user);
+        if (!fn.data && (call->argc != fn.args.size() || !call->args))
+            throw std::runtime_error("missing C++ aggregate input types");
+        auto *group = new (call->state) Group(fn, *call);
+        auto &agg = *group->agg;
         auto input = agg.state();
         void *state = group->payload();
         try {
@@ -194,13 +210,21 @@ int32_t init(ib_call *call) {
 
 int32_t update(ib_call *call) {
     return guarded(call, [&] {
-        auto &agg = aggregate(call);
         auto &group = at<Group>(call->state);
-        auto &m = *at<Function>(call->user).module;
+        auto &agg = *group.agg;
+        auto &fn = at<Function>(call->user);
+        auto &m = *fn.module;
+        if (call->argc != agg.tags.size()) throw std::runtime_error("C++ aggregate argument count changed");
+        for (size_t i = 0; i < call->argc; ++i) {
+            if (call->args[i].type != agg.tags[i] ||
+                (fn.args[i] == IB_ANY && agg.tags[i] >= IB_NESTED(0) &&
+                 !(argument_type(m, fn, i, *call) == agg.bound.signature.logical_args[i])))
+                throw std::runtime_error("C++ aggregate input type changed");
+        }
         Input input{agg.state(), &group.arena};
         for (uint64_t offset = 0; offset < call->count;) {
             auto count = std::min<uint64_t>(2048, call->count - offset);
-            Chunk args(m, call->args, call->argc, count, offset);
+            Chunk args(m, call->args, call->argc, count, offset, 0, &agg.bound.signature.logical_args);
             Chunk states(m, group.payload(), count);
             agg.bound.callbacks.update(args.vectors(), &input, call->argc, states.vector(), count);
             offset += count;
@@ -210,9 +234,11 @@ int32_t update(ib_call *call) {
 
 int32_t combine(ib_call *call) {
     return guarded(call, [&] {
-        auto &agg = aggregate(call);
         auto &group = at<Group>(call->state);
+        auto &agg = *group.agg;
         auto &other = *const_cast<Group *>(static_cast<const Group *>(call->other));
+        if (other.agg->tags != agg.tags || other.agg->bound.signature.logical_args != agg.bound.signature.logical_args)
+            throw std::runtime_error("C++ aggregate input type changed");
         Input input{agg.state(), &group.arena};
         agg.bound.callbacks.combine(other.single.vector(), group.single.vector(), &input, 1);
     });
@@ -221,15 +247,16 @@ int32_t combine(ib_call *call) {
 int32_t finalize(ib_call *call) {
     return guarded(call, [&] {
         auto &fn = at<Function>(call->user);
-        auto &agg = aggregate(call);
         auto &group = at<Group>(call->state);
+        auto &agg = *group.agg;
         auto &cb = agg.bound.callbacks;
         FinalizeInput input{{agg.state(), &group.arena}, nullptr, nullptr};
         if (cb.init_local) {
             input.owned = cb.init_local(&agg.bound, agg.data.get());
             input.local = input.owned.get();
         }
-        Chunk output(*fn.module, std::vector<uint64_t>{fn.desc.result}, 1);
+        const std::vector<LogicalType> results{agg.bound.signature.logical_result};
+        Chunk output(*fn.module, std::vector<uint64_t>{fn.desc.result}, 1, &results);
         cb.finalize(group.single.vector(), &input, output.vector(), 1, 0);
         output.copy(*call, 1);
     });
@@ -238,7 +265,7 @@ int32_t finalize(ib_call *call) {
 int32_t destroy(ib_call *call) {
     auto &group = at<Group>(call->state);
     auto status = guarded(call, [&] {
-        auto &agg = aggregate(call);
+        auto &agg = *group.agg;
         Input input{agg.state(), &group.arena};
         if (auto callback = agg.bound.callbacks.destroy)
             callback(group.single.vector(), &input, 1);
@@ -249,12 +276,14 @@ int32_t destroy(ib_call *call) {
 } // namespace
 
 void register_aggregate(Module &m, Function &fn, const void *raw) {
-    auto agg = std::make_shared<Aggregate>(m, fn, raw);
-    auto input = agg->state();
-    auto size = agg->bound.callbacks.size(&input);
-    if (!size || size > PTRDIFF_MAX - sizeof(Group))
-        throw std::runtime_error("invalid aggregate state size");
-    fn.desc.state_size = sizeof(Group) + size;
+    fn.desc.state_size = sizeof(Group);
+    if (std::find(fn.args.begin(), fn.args.end(), IB_ANY) == fn.args.end()) {
+        auto agg = std::make_shared<Aggregate>(m, fn, raw);
+        auto size = agg->size();
+        if (size > PTRDIFF_MAX - sizeof(Group)) throw std::runtime_error("invalid aggregate state size");
+        fn.desc.state_size += size;
+        fn.data = std::move(agg);
+    }
     // The aggregate executor decides which NULL rows to skip after FILTER.
     fn.desc.flags = IB_CALLED_ON_NULL;
     fn.desc.init = init;
@@ -262,6 +291,5 @@ void register_aggregate(Module &m, Function &fn, const void *raw) {
     fn.desc.combine = combine;
     fn.desc.finalize = finalize;
     fn.desc.destroy = destroy;
-    fn.data = std::move(agg);
 }
 }

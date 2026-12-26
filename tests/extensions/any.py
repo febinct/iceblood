@@ -1,0 +1,47 @@
+"""Check the SQL type observed by native ANY parameters before register lowering."""
+
+from check import cli
+
+
+def checks(binary, path):
+    run = cli(binary, path)
+    types = ("boolean bigint double varchar integer ubigint blob tinyint smallint utinyint "
+             "usmallint uinteger float date time timestamp timestamptz timestamp_ns "
+             "timestamptz_ns uuid hugeint uhugeint interval").split()
+    cases = [(t, i) for i, t in enumerate(types, 1)]
+    cases += [("decimal(38,3)", 0x12603), ("json", 28), ("integer[]", 0x20000)]
+    run("select " + ", ".join(f"any_tag(null::{t}) as c{i}" for t, i in cases),
+        [tuple(-i for _, i in cases)])
+    run("select any_tag(null) as n, any_tag(1) as i, any_tag(1::bigint) as b, any_tag([1, null]) as l, "
+        "any_tag('true'::json), any_tag('x' collate nocase)", [(-5, 5, 2, 0x20000, 28, 4)])
+    run("select any_tag([1::bigint]), any_tag({'a b':[1::bigint]})", [(0x20001, 0x20002)])
+    run("select any_tag(1::bignum)", error="no overload")
+    run("select sum(any_tag([i])), any_total([i]) from range(1025) t(i)",
+        [(0x20001 * 1025, 1025000000 + 0x20001)])
+    run("select any_total(null::bigint[]) from range(0)", [(0x20001,)])
+    run("select any_pick(1::bigint) as b, any_pick(1) as i, any_pick('x') as s, any_pick(null::varchar) as n",
+        [(100, 5, 4, -4)])
+    run("select any_pick(null) as n, any_pick(null::bigint) as b", [(-5, 100)])
+    run("select sum(any_payload(i::integer, '-1.234'::decimal(38,3), 'abc')) "
+        "from range(8193) t(i)", [(sum(range(8193)),)])
+    run("select any_total(i::integer) as a, any_total(i) as b, any_total(null::varchar) as n "
+        "from range(8193) t(i)", [(8193000005, 8193000002, 4)])
+    run("select any_total(i::tinyint) from range(0) t(i)", [(8,)])
+    run("select i % 2 as k, any_total(i::smallint) filter (where i < 3) "
+        "from range(6) t(i) group by k order by k", [(0, 2000009), (1, 1000009)])
+    run("select * from any_row(null::float)", [(-13,)])
+    run("select i, arg from range(3) t(i), lateral any_row(i::smallint) order by i",
+        [(0, 9), (1, 9), (2, 9)])
+    run("select * from any_row([1::bigint])", [(0x20001,)])
+    run("select * from any_bind({'a b':[1::bigint]}, extra := [2::bigint])", [(0x20002, 0x20001, 3)])
+    run("select * from any_opts(1::bigint, extra := 2::bigint)", [(2, 2, 3)])
+    run("select * from any_opts('x', extra := 1::integer)", [(4, 2, 103)])
+    run("select * from any_opts('x', extra := 'y')", error="no overload")
+    run("select * from any_bind('x')", [(4, -5, 1)])
+    run("select * from any_bind(1, extra := null)", [(5, -5, 3)])
+    run("select * from any_bind(extra := null::double, item := [1, 2])", [(0x20000, -3, 3)])
+    run("select * from any_bind('x', extra := 2::decimal(8,1))", [(4, 0x10801, 3)])
+    run("select * from any_bind(1, item := 2)", error="no overload")
+    for invalid in ("result", "column", "child"):
+        cli(binary, f"{path}={invalid}")("select 1", error="unsupported extension type")
+    cli(binary, f"{path}=duplicate")("select 1", error="duplicate")

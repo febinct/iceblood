@@ -1,0 +1,55 @@
+/// GEOMETRY and GEOGRAPHY have descriptors for their CRS, but their values
+/// are byte strings. A file can supply big-endian WKB. Give every callback
+/// little-endian ISO WKB, canonicalizing in place before comparing map keys.
+namespace extension
+
+priv fn spatial(kind: u64) -> bool { kind == GEOMETRY || kind == GEOGRAPHY }
+
+priv fn valid_wkb(mut b: [u8]) -> bool {
+    let at: u64 = 0
+    (try geometry(mut b, mut at, .None, 0)) is .Ok(_) && at == b.len()
+}
+
+/// Match exec's geometry reader: at most 16 levels, one dimensionality,
+/// and only the corresponding base type inside each MULTI.
+priv fn geometry(mut b: [u8], mut at: u64, parent: Option<wkb.Head>, depth: u64) fails { wkb.Bad } {
+    if depth >= 16 { fail .Bad }
+    let start: u64 = at
+    let h = wkb.head(b, mut at)?
+    if parent is .Some(p) && (h.z != p.z || h.m != p.m || p.kind != 7 && p.kind != h.kind + 3) { fail .Bad }
+    // A CRS belongs to the descriptor. Refuse inline SRIDs and reserved
+    // bits instead of ignoring them or shifting the following fields.
+    let pos: u64 = start + 1
+    let word: u64 = wkb.word(b, mut pos, h.big)?
+    if word & 0x3fff_0000 != 0 { fail .Bad }
+    let code: u64 = h.kind + (if h.z { 1000u64 } else { 0u64 }) + (if h.m { 2000u64 } else { 0u64 })
+    b[start] = 1
+    std.bytes.store_u32_le_slice(mut b, start + 1, code.to_u32())
+    let n: u64 = if h.kind == 1 { 1 } else { geometry_count(mut b, mut at, h.big)? }
+    match h.kind {
+        1 | 2 => coordinates(mut b, mut at, h, n)?,
+        3 => {
+            for _ in 0..n {
+                let count = geometry_count(mut b, mut at, h.big)?
+                coordinates(mut b, mut at, h, count)?
+            }
+        }
+        _ => { for _ in 0..n { geometry(mut b, mut at, .Some(h), depth + 1)? } }
+    }
+}
+
+priv fn geometry_count(mut b: [u8], mut at: u64, big: bool) -> u64 fails { wkb.Bad } {
+    let n = wkb.word(b, mut at, big)?
+    if big { std.bytes.store_u32_le_slice(mut b, at - 4, n.to_u32()) }
+    n
+}
+
+priv fn coordinates(mut b: [u8], mut at: u64, h: wkb.Head, n: u64) fails { wkb.Bad } {
+    let bytes: u64 = 8 * h.dims() * n
+    if bytes > b.len() - at { fail .Bad }
+    if !h.big { at += bytes; return }
+    for _ in 0..n * h.dims() {
+        let bits: u64 = wkb.real(b, mut at, true)?
+        std.bytes.store_u64_le_slice(mut b, at - 8, bits)
+    }
+}

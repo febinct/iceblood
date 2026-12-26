@@ -44,7 +44,8 @@ void close_module(void *module) { delete static_cast<Module *>(module); }
 
 const ib_extension *load(std::unique_ptr<Module> &m, const char *path) {
     metadata(*m, path);
-    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    // Statically linked packages must keep using their own Connection methods.
+    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
     if (!library) throw std::runtime_error(dlerror());
     m->library.reset(library, [](void *lib) { dlclose(lib); });
     auto symbol = m->name + "_duckdb_cpp_init";

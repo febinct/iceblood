@@ -2,6 +2,11 @@
 #include "catalog.hpp"
 #include "context.hpp"
 #include "types.hpp"
+#include "wire.hpp"
+#include <functional>
+#include <thread>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <atomic>
 #include <cassert>
 #include <mutex>
@@ -16,6 +21,9 @@ struct CreateType {
     uint8_t kind = 8;
     char other[254]{};
     std::vector<std::string> path{"main", "custom"};
+    std::string padding;
+    LogicalType type;
+    void *query = nullptr;
 };
 static_assert(offsetof(CreateType, path) == 264);
 
@@ -143,7 +151,7 @@ template<bool patch> void install(void *loader) {
     assert(schema && at<void *>(schema, 256) == catalog);
     assert(at<void *>(system, 400));
     using Rule = uint8_t (*)(void *, uint8_t);
-    fails([&] { method<Rule>(catalog, patch ? 43 : 42)(catalog, 1); }, "user catalog lookup");
+    assert(method<Rule>(catalog, patch ? 43 : 42)(catalog, 1) == 0);
     conflicts<patch>(schema);
     assert(!find(catalog, {}, {2, {"other"}}, 1));
     fails([&] { find(catalog, {}, {2, {"other"}}, 0); }, "schema");
@@ -201,6 +209,136 @@ template<bool patch> void install(void *loader) {
     if (!patch) throw std::runtime_error("entry point failed");
 }
 
+// Exercise the actual request protocol with one schema, one table and a
+// view. This unit fixture also covers quoted names, 2.0.0's different slots,
+// repeated lookups and a host error during lazy column discovery.
+struct Metadata {
+    uint8_t valid[3]{1, 1, 1};
+    ib_string db[3]{{"Warehouse", 9}, {"Warehouse", 9}, {"Other", 5}};
+    ib_string spaces[3]{{"Sales", 5}, {"Sales", 5}, {"private", 7}};
+    ib_string names[3]{{"in\"voices", 9}, {"latest", 6}, {"wrong", 5}};
+    ib_string kinds[3]{{"BASE TABLE", 10}, {"VIEW", 4}, {"BASE TABLE", 10}};
+    ib_field fields[4]{{"db", IB_VARCHAR}, {"schema", IB_VARCHAR}, {"name", IB_VARCHAR}, {"type", IB_VARCHAR}};
+    ib_vector data[4]{{IB_VARCHAR, db, valid}, {IB_VARCHAR, spaces, valid},
+                      {IB_VARCHAR, names, valid}, {IB_VARCHAR, kinds, valid}};
+    ib_field columns[2]{{"Number", IB_BIGINT}, {"customer", IB_VARCHAR}};
+    ib_vector empty[2]{{IB_BIGINT, nullptr, nullptr}, {IB_VARCHAR, nullptr, nullptr}};
+    int requests = 0;
+
+    static int32_t query(void *self, const char *sql, uint64_t length, ib_query_result *result, char *error) {
+        auto &m = *static_cast<Metadata *>(self);
+        std::string text(sql, length);
+        ++m.requests;
+        if (text.find("from information_schema.schemata") != std::string::npos) {
+            *result = {1, {2, m.fields, 0, nullptr}, m.data, nullptr, nullptr};
+        } else if (text.find("from information_schema.tables") != std::string::npos) {
+            *result = {3, {4, m.fields, 0, nullptr}, m.data, nullptr, nullptr};
+        } else if (text == R"(select * from "Warehouse"."Sales"."in""voices" limit 0)") {
+            *result = {0, {2, m.columns, 0, nullptr}, m.empty, nullptr, nullptr};
+        } else {
+            assert(text == R"(select * from "Warehouse"."Sales"."latest" limit 0)");
+            std::strcpy(error, "view is invalid");
+            return 0;
+        }
+        return 1;
+    }
+};
+
+struct Qualified {
+    uint8_t kind;
+    std::vector<std::string> path;
+    std::string empty{};
+    void *at_clause = nullptr;
+};
+struct Result {
+    void *schema, *entry;
+    bool error;
+    uint8_t kind;
+    std::string message, formatted;
+    std::unordered_map<std::string, std::string> extra;
+};
+
+void user_catalog(bool patch) {
+    Module m;
+    m.name = "catalog_test";
+    m.version = patch ? "v2.0.1" : "v2.0.0";
+    load_catalog(m, [](void *) {});
+    assert(&connection_module(m.db) == &m && attached_catalogs(m).empty());
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    Metadata metadata;
+    std::thread host([&] {
+        ib_host api{};
+        api.size = sizeof(ib_host);
+        api.user = &metadata;
+        api.query = Metadata::query;
+        ipc::Storage storage;
+        ipc::Reply reply;
+        ipc::receive_reply(sockets[0], reply, storage, &api);
+        assert(reply.error.empty());
+    });
+    {
+        ipc::QueryScope scope(sockets[1], std::string("Session\0Warehouse", 17));
+        Context ctx(m);
+        auto *client = ctx.client();
+        auto *manager = at<void *>(m.db, patch ? 1712 : 1656);
+        auto &databases = at<Names<std::shared_ptr<void>>>(manager, 72);
+        assert(databases.size() == 2 && at<std::string>(manager, 128) == "Session");
+        auto *db = databases.at("warehouse").get();
+        assert(db && at<std::string>(db, 32) == "Warehouse" && at<int>(db, 408) == 1);
+        auto *data = at<void *>(client, patch ? 576 : 552);
+        assert(at<std::string>(data, 104) == "Session");
+        auto *meta = at<void *>(client, patch ? 600 : 576);
+        auto &opened = at<std::vector<void *>>(meta, 232);
+        assert(opened.size() == 4);
+        assert(at<Names<void *>>(meta, 376).at("session") == databases.at("Session").get());
+        assert(at<Names<void *>>(meta, 376).at("temp") == at<void *>(data, 16));
+        auto *catalog = at<void *>(db, 392);
+        using Find = Result (*)(void *, Transaction, const Qualified &);
+        auto find = method<Find>(catalog, patch ? 49 : 48);
+        auto absent = find(catalog, {}, {1, {"Warehouse", "private", "wrong"}});
+        assert(!absent.error && !absent.schema && !absent.entry);
+        Qualified path{1, {"Warehouse", "SALES", "in\"VOICES"}};
+        auto found = find(catalog, {}, path);
+        assert(!found.error && found.schema && found.entry);
+        using Schema = void *(*)(void *, Transaction, const Lookup &, uint8_t);
+        assert(method<Schema>(catalog, 9)(catalog, {}, {2, {"Warehouse", "Sales"}}, 0) == found.schema);
+        assert(at<std::string>(found.entry, 32) == "in\"voices");
+        assert(!at<bool>(found.entry, 66) && at<void *>(found.entry, 264) == found.schema);
+        assert(found.entry == find(catalog, {}, path).entry);
+        path.at_clause = client;
+        fails([&] { find(catalog, {}, path); }, "time travel");
+        using Get = const void *(*)(void *, const std::string &);
+        auto get = method<Get>(found.entry, 18);
+        auto *column = get(found.entry, "CUSTOMER");
+        assert(at<std::string>(column) == "customer" && at<LogicalType>(column, 32).id() == 25);
+        assert(at<LogicalType>(get(found.entry, "number"), 32).id() == 14);
+        fails([&] { get(found.entry, "missing"); }, "no such");
+        using Visit = std::function<void(char &)>;
+        using Scan = void (*)(void *, uint8_t, const Visit &);
+        std::vector<std::string> names;
+        method<Scan>(found.schema, 19)(found.schema, 1, [&](char &e) { names.push_back(at<std::string>(&e, 32)); });
+        assert((names == std::vector<std::string>{"in\"voices", "latest"}));
+        auto *view = find(catalog, {}, {1, {"Sales", "latest"}}).entry;
+        assert(view && at<uint8_t>(view, 16) == 3);
+        using Info = std::shared_ptr<void> (*)(void *);
+        fails([&] { method<Info>(view, 16)(view); }, "view is invalid");
+        // A second client can overlap a retained cursor. Its default
+        // attachment must leave this transaction's lookup targets alive.
+        Context other(m);
+        assert(databases.at("warehouse").get() != db);
+        assert(at<Names<void *>>(meta, 376).at("wAreHouse") == db);
+        assert(get(found.entry, "customer") == column);
+        ipc::send_reply(sockets[1], {});
+    }
+    host.join();
+    assert(metadata.requests == 4);
+    close(sockets[0]);
+    close(sockets[1]);
+    Context legacy(m);
+    assert(attached_catalogs(m).empty());
+}
+
 void check(bool patch) {
     int before = destroyed;
     std::weak_ptr<void> owner, files;
@@ -233,6 +371,8 @@ void check(bool patch) {
 int main() {
     check(false);
     check(true);
+    user_catalog(false);
+    user_catalog(true);
     Module unsupported;
     unsupported.version = "v2.1.0";
     fails([&] { load_catalog(unsupported, install<true>); }, "unsupported");

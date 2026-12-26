@@ -44,7 +44,7 @@ priv fn check_extension_call(c: sql.Call, kind: ExtensionKind) fails { exec.Erro
 }
 
 /// Prefer exact types, then widening or a fitting whole literal, before conversion
-/// to DOUBLE. An untyped NULL gives no preference. A cast selects an exact signature.
+/// to DOUBLE. An untyped NULL gives no preference among concrete types. A cast selects an exact signature.
 priv fn extension_cast_cost(x: exec.Ex, t: exec.Type) -> Option<u64> {
     if x.typ == t || x.typ == .Null || t == .Text && is_collated(x.typ) { return .Some(0) }
     if (t.is_whole() || t == .Vast) && x.typ.is_whole() {
@@ -86,6 +86,46 @@ priv fn extension_slot(f: extension.Function, i: u64, positional: u64, names: Ve
     .None
 }
 
+/// Prefer an existing tag. Each call has its own additional shapes, whose
+/// indices start after those of the module. References within the supplement
+/// stay local until dispatch has validated the packed input.
+priv fn extension_any(b: Binder, f: extension.Function, t: exec.Type, mut shapes: Vec<extension.Shape>, mut left: u64) -> u64 fails { exec.Error } {
+    let .Nested(k) = t else { return exec.extension_leaf(t) ?? fail wrong("unsupported ANY argument to ${f.name}") }
+    let parts: [tabular.Part] = b.shapes[k.to_u64()][0..b.shapes[k.to_u64()].len()]
+    if parts.len() == 0 || parts.len() > 4096 { fail wrong("ANY argument type must have 1 to 4096 nodes") }
+    for p in parts[0..parts.len()] {
+        let bytes: u64 = 128 + p.name.len() + p.detail.len()
+        if bytes > left { fail wrong("ANY argument types exceed 64 MiB") }
+        left -= bytes
+    }
+    if !parts.any(|p: tabular.Part| -> bool { p.form == .Value && p.typ is .Other | .Unknown }) {
+        for i in 0..f.shapes.len() {
+            let kind: u64 = extension.NESTED + i
+            if extension_part_cost(parts[0..parts.len()], 0, f.shapes, kind) == .Some(0) { return kind }
+        }
+    }
+    let kind: u64 = result_part(parts[0..parts.len()], 0, 0, mut shapes) catch { _ =>
+        fail wrong("unsupported nested ANY argument to ${f.name}")
+    }
+    if shapes.len() + f.shapes.len() > 1024 { fail wrong("ANY arguments exceed 1024 nested extension types") }
+    f.shapes.len() + kind
+}
+
+/// Save concrete argument tags before lowering INTEGER and BIGINT to the same
+/// register type. The empty vector uses the unmodified registration.
+priv fn extension_inputs(b: Binder, k: u64, args: Vec<exec.Ex>) -> extension.Inputs fails { exec.Error } {
+    let f: view extension.Function = b.extensions[k]
+    if !f.args.contains(extension.ANY) { return extension.Inputs {} }
+    let inputs = extension.Inputs { kinds: f.args.clone() }
+    let left: u64 = 64 * 1024 * 1024
+    for i in 0..inputs.kinds.len() {
+        if inputs.kinds[i] == extension.ANY {
+            inputs.kinds[i] = extension_any(b, f, args[i].typ, mut inputs.shapes, mut left)?
+        }
+    }
+    move inputs
+}
+
 priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, names: Vec<str>) -> Option<u64> {
     let positional: u64 = args.len() - names.len()
     if f.dynamic() {
@@ -99,14 +139,22 @@ priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, nam
         let bit: u64 = 1u64 << j
         if present & bit != 0 { return .None }
         present |= bit
-        if args[i].typ == .Null { continue }
         let kind: u64 = f.args[j]
-        if kind < extension.NESTED {
-            cost += extension_value_cost(args[i], kind)?
-        } else {
+        let step: u64 = if kind == extension.ANY {
+            let t: exec.Type = args[i].typ
+            if !(t is .Null | .Nested(_)) && exec.extension_leaf(t) is .None { return .None }
+            1u64 << 24
+        } else if args[i].typ == .Null {
+            // An untyped NULL prefers ANY, retaining ties among concrete overloads.
+            1u64 << 32
+        } else if kind < extension.NESTED { extension_value_cost(args[i], kind)? }
+        else {
             let .Nested(k) = args[i].typ else { return .None }
-            cost += extension_part_cost(b.shapes[k.to_u64()], 0, f.shapes, kind)?
+            extension_part_cost(b.shapes[k.to_u64()], 0, f.shapes, kind)?
         }
+        // Typed keyword options still require a legal cast, but score as
+        // wildcards. All 64 wildcard slots together cost less than a widening.
+        cost += if f.options & bit != 0 { 1u64 << 24 } else { step }
     }
     if f.dynamic() {
         let required: u64 = if f.args.len() == 64 { std.u64.MAX } else { (1u64 << f.args.len()) - 1 }
@@ -148,7 +196,11 @@ priv fn resolve_extension(mut b: Binder, name: str, at: u64, table: bool, mut ar
     }
     for i in 0..args.len() {
         let kind: u64 = b.extensions[k].args[i]
-        if kind < extension.NESTED { args[i] = cast(args[i].clone(), exec.extension_type(kind))? }
+        if kind == extension.ANY {
+            // SQL NULL has no physical type. Omitted slots also need a valid
+            // vector, and remain distinguishable by the table's presence mask.
+            if args[i].typ == .Null { args[i] = exec.Ex.null(.Whole(.I32)) }
+        } else if kind < extension.NESTED { args[i] = cast(args[i].clone(), exec.extension_type(kind))? }
         else {
             let parts: Vec<tabular.Part> = extension_parts(b.extensions[k].shapes, kind)?
             args[i] = become(mut b, args[i], parts)?
@@ -161,12 +213,14 @@ priv fn extension_scalar(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Err
     let args: Vec<exec.Ex> = bind_all(mut b, c.args)?
     let collation = collation_of(args)?
     let (k, _) = resolve_extension(mut b, c.name, c.at, false, mut args)?
+    let inputs = extension_inputs(b, k, args)?
     let seed: i64 = if b.extensions[k].flags & 2 != 0 { seed_at(mut b, c.at) } else { 0 }
     let t: exec.Type = extension_result(mut b, k, collation)?
     let f: view extension.Function = b.extensions[k]
     // The last argument is the row mask for CASE and COALESCE, outside the SQL signature.
     args.push(exec.Ex.truth(true))
-    exec.Ex { op: .Call(.Extension { address: f.address, flags: f.flags }), typ: t, args: move args, v: seed, s: c.name.clone() }
+    let signature: str = exec.extension_signature(c.name, inputs)
+    exec.Ex { op: .Call(.Extension { address: f.address, flags: f.flags }), typ: t, args: move args, v: seed, s: move signature }
 }
 
 priv fn extension_group(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
@@ -178,11 +232,12 @@ priv fn extension_group(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Erro
     let filter: Vec<exec.Ex> = []
     for e in bind_inner(mut b, c.filter)? { truth(mut b, e)?.conjuncts(mut filter) }
     let t: exec.Type = extension_result(mut b, k, collation)?
+    let inputs = extension_inputs(b, k, args)?
     let kind: exec.AggKind = .Extension((b.extensions[k].address, t))
     if b.extensions[k].flags & 2 == 0 {
-        for a in b.calls[top].aggs { if a.kind == kind && a.arg == args && a.filter == filter { return exec.Ex.col(a.id, t) } }
+        for a in b.calls[top].aggs { if a.kind == kind && a.native_args == inputs && a.arg == args && a.filter == filter { return exec.Ex.col(a.id, t) } }
     }
     let id: u64 = new_column(mut b, c.name, t)
-    b.calls[top].aggs.push(exec.Agg { id: id, kind: kind, arg: move args, distinct: false, filter: move filter })
+    b.calls[top].aggs.push(exec.Agg { id: id, kind: kind, arg: move args, native_args: move inputs, distinct: false, filter: move filter })
     exec.Ex.col(id, t)
 }

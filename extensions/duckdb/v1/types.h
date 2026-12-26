@@ -16,6 +16,8 @@ bool ib_duck_is_null(duckdb_value value);
 uint64_t ib_duck_tag(ib_registry *registry, duckdb_logical_type type);
 uint64_t ib_duck_exact_tag(ib_registry *registry, duckdb_logical_type type);
 duckdb_logical_type ib_duck_logical(const ib_registry *registry, uint64_t tag);
+duckdb_logical_type ib_duck_query_type(const ib_table_schema *schema, uint64_t tag);
+bool ib_duck_query_value(duckdb_logical_type type, const ib_vector *column, idx_t row, duckdb_type to, void *out);
 duckdb_logical_type ib_duck_clone_type(duckdb_logical_type type);
 /* Retain only frozen vector metadata. Public type handles are mutable. */
 duckdb_logical_type ib_duck_retain_type(duckdb_logical_type type);

@@ -1,0 +1,249 @@
+/// SQL requested while an extension is running. The local command owns one
+/// handle for its lifetime. Callbacks may overlap, but all read the same
+/// session as it stood when the outer statement started.
+namespace engine
+
+priv struct NestedQueries {
+    priv memory: u64,
+    priv dir: str,
+    priv frames: Vec<NestedFrame> = [],
+}
+
+priv struct NestedFrame {
+    priv lake: Lake,
+    priv limits: Limits,
+    priv config: objstore.StoreConfig,
+    priv pins: Vec<(str, tabular.Table)> = [],
+    priv grants: objstore.CatalogGrants,
+    priv sources: KeptSources = KeptSources {},
+}
+
+pub fn open_nested(memory: u64 = std.u64.MAX, dir: str = "") -> u64 fails { Error } {
+    match std.hot.try_box_new_shared<NestedQueries>(NestedQueries { memory, dir: dir.clone() }) {
+        .Ok(key) => key,
+        .Err(_) => fail said("too many open nested SQL sessions"),
+    }
+}
+
+/// After the last native worker and the module shutdown hooks have returned.
+pub fn close_nested(key: u64) { let _ = std.hot.box_into_inner<NestedQueries>(key) }
+
+/// Leases cover only a push, pop or copy. A nested query has its own pool:
+/// the caller may hold the scan workers or a connection while it waits.
+priv fn hold_nested(key: u64) -> (std.hot.BoxLease<NestedQueries>, NestedQueries) fails { Error } {
+    let tag = std.hot.box_key<NestedQueries>()
+    loop {
+        match std.hot.try_box_lease<NestedQueries>(key, tag) {
+            .Claimed(pair) => return move pair,
+            .Busy => continue,
+            .Invalid => fail said("the nested SQL session is closed"),
+        }
+    }
+}
+
+priv fn enter_nested(mut lake: Lake, pool: objstore.Pool, limits: Limits) -> u64 fails { Error } {
+    let key: u64 = lake.nested
+    if key == 0 || lake.nested_pins != 0 { return 0 }
+    // Never give a callback a way back to the dispatch queue, including
+    // through macros, views and dynamic table binding. Skip the registry copy.
+    let functions: Vec<extension.Function> = std.mem.take(mut lake.extensions)
+    let copy: Lake = lake.clone()
+    lake.extensions = move functions
+    copy.nested = 0
+    let grants = if lake.rest.len() > 0 { pool.copy_grants() } else { objstore.CatalogGrants.empty() }
+    let (lease, queries) = hold_nested(key)?
+    lake.nested_pins = key
+    copy.nested_pins = key
+    let cap = limits.clone()
+    if cap.memory == std.u64.MAX { cap.memory = queries.memory }
+    if cap.dir.len() == 0 { cap.dir = queries.dir.clone() }
+    queries.frames.push(NestedFrame { lake: move copy, limits: move cap, config: pool.cfg.clone(), grants: move grants })
+    std.hot.box_restore(move lease, move queries)
+    key
+}
+
+priv fn leave_nested(mut lake: Lake, key: u64, pool: objstore.Pool) needs { std.sys.Clock } {
+    if key == 0 { return }
+    lake.nested_pins = 0
+    // No session to restore if the host already closed its handle.
+    let held: Result<(std.hot.BoxLease<NestedQueries>, NestedQueries), Error> = try hold_nested(key)
+    match move held {
+        .Ok(pair) => {
+            let (lease, queries) = move pair
+            let frame = queries.frames.try_pop()
+            std.hot.box_restore(move lease, move queries)
+            if lake.turn is .Some(_) && frame is .Some(f) {
+                for (name, table) in f.pins { see_table(mut lake, name, table) }
+                pool.use_grants(f.grants)
+                for x in f.sources.all { use_nested_source(mut lake.sources, x, true, pool) }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// The first successful open wins, whether it was in the caller or a
+/// callback. Check again after I/O: two callbacks may open the same table
+/// concurrently. Return a prior snapshot if there is one.
+priv fn nested_pin(key: u64, name: str, fresh: Option<view tabular.Table> = .None) -> Option<tabular.Table> fails { Error } {
+    if key == 0 { return .None }
+    let (lease, queries) = hold_nested(key)?
+    let n: u64 = queries.frames.len()
+    if n == 0 {
+        std.hot.box_restore(move lease, move queries)
+        fail said("the nested SQL statement has finished")
+    }
+    let old: Option<tabular.Table> = .None
+    for (k, table) in queries.frames[n - 1].pins { if k == name { old = .Some(table.clone()); break } }
+    if old is .None && fresh is .Some(t) {
+        queries.frames[n - 1].pins.push((name.clone(), t.to_owned()))
+    }
+    std.hot.box_restore(move lease, move queries)
+    move old
+}
+
+/// An Iceberg catalog can authorize file access when it returns the table.
+/// Readers sharing a snapshot skip that lookup. Copy grants between pools
+/// only at binding boundaries and never hold the handle while using a pool.
+priv fn nested_grants(key: u64, pool: objstore.Pool, publish: bool) needs { std.sys.Clock } fails { Error } {
+    let additions = if publish { pool.copy_grants() } else { objstore.CatalogGrants.empty() }
+    let (lease, queries) = hold_nested(key)?
+    let n: u64 = queries.frames.len()
+    let grants = objstore.CatalogGrants.empty()
+    if n > 0 {
+        if publish { queries.frames[n - 1].grants.include(additions) }
+        else { grants = queries.frames[n - 1].grants.clone() }
+    }
+    std.hot.box_restore(move lease, move queries)
+    if !publish { pool.use_grants(grants) }
+}
+
+/// During module initialization there is no outer statement. That connection
+/// sees the empty catalog and can still run queries over constants and files.
+/// The owning session alone may close its temporary tables or end its transaction.
+pub fn nested_snapshot(key: u64) -> (Lake, Limits, Option<objstore.StoreConfig>) fails { Error } {
+    let (lease, queries) = hold_nested(key)?
+    let n: u64 = queries.frames.len()
+    let current: (Lake, Limits, Option<objstore.StoreConfig>) = if n == 0 {
+        (Lake.empty(), Limits { memory: queries.memory, dir: queries.dir.clone() }, .None)
+    } else {
+        let f: view NestedFrame = queries.frames[n - 1]
+        (f.lake.clone(), f.limits.clone(), .Some(f.config.clone()))
+    }
+    std.hot.box_restore(move lease, move queries)
+    move current
+}
+
+/// A read-only lake still accepts session statements and temporary DDL.
+/// Check the parsed statement, including any data-changing CTEs (Stepped).
+priv fn check_nested(s: sql.Statement) fails { Error } {
+    match s {
+        .Query { .. } | .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases | .ShowIndexes { .. } => {}
+        _ => fail said("nested SQL requires a read-only query"),
+    }
+}
+
+priv fn nested_reader(move lake: Lake, pool: objstore.Pool) -> Lake {
+    // A standalone statement cannot advance session sequences, create CSV
+    // reject tables or emit a profiling file. Preserve variables, views,
+    // uncommitted tables and the session's lockdown and lookup rules.
+    let own: Lake = lake.read_only().alone()
+    own.nested = 0
+    own.nested_read = true
+    own.extensions = []
+    own.kept.sequences = []
+    own.trusting = false
+    own.foreseen = .None
+    own.restart()
+    // Each pool assigns its own numbers to mounted tables.
+    for x in mut own.sources.all { x.number = pool.listings.number() }
+    move own
+}
+
+pub fn nested_query(text: str, move lake: Lake, pool: objstore.Pool, limits: Limits) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let own = nested_reader(move lake, pool)
+    execute(text, [], mut own, pool, Limits { whole: true, ..limits.clone() })?
+}
+
+/// A client context asks for the current and attached databases on each
+/// callback. Read the names without opening a connection or copying tables.
+pub fn nested_catalogs(key: u64) -> Vec<str> {
+    let held: Result<(std.hot.BoxLease<NestedQueries>, NestedQueries), Error> = try hold_nested(key)
+    match move held {
+        .Ok(pair) => {
+            let (lease, queries) = move pair
+            let n: u64 = queries.frames.len()
+            let names = if n == 0 { Lake.empty().databases() } else { queries.frames[n - 1].lake.databases() }
+            std.hot.box_restore(move lease, move queries)
+            move names
+        }
+        .Err(_) => [],
+    }
+}
+
+/// Bind a parameter-free statement for the native prepared result API.
+/// Discovering dynamic pivot columns would require running a query.
+pub fn nested_describe(text: str, move lake: Lake, pool: objstore.Pool, limits: Limits) -> extension.TableSchema
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let own = nested_reader(move lake, pool)
+    own.sources.next_statement()
+    own.forget_names()
+    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    check_nested(s)?
+    if wanted != 0 { fail .MissingValues { wanted, given: 0 } }
+    let most = own.limits(limits)
+    most.scan.workers = 1
+    let filled = own.fill_in(s, text, [], most)?
+    own.check_turn(filled, pool)?
+    let left: u64 = most.memory / 5
+    if filled is .Query { query } {
+        if names_in(query).pivots.len() > 0 { fail said("preparing nested SQL with PIVOT requires explicit IN values") }
+        let p = prepare_query(query, text, [], mut own, pool, most.scan)?
+        return native_schema(p.statement.names, p.statement.types, p.statement.shapes, mut left)?
+    }
+    let (names, types, shapes) = shape_shown(filled)
+    native_schema(names, types, shapes, mut left)?
+}
+
+/// Keep the source's opened state, but use a listing number from this pool.
+priv fn use_nested_source(mut local: KeptSources, x: KeptSource, turn: bool, pool: objstore.Pool) {
+    if local.find(x.kind, x.call) is .Some(i) {
+        let old: view KeptSource = local.all[i]
+        if old.opened.len() > 0 && old.opened[0].version.len() > 0 && old.opened[0].version == x.opened[0].version {
+            local.all[i].used = local.statements
+            local.all[i].pinned = turn
+            return
+        }
+        local.drop(i)
+    }
+    local.all.push(KeptSource { number: pool.listings.number(), used: local.statements, pinned: turn, ..x.clone() })
+}
+
+/// A mounted source pins its opened state as well as table metadata. Import
+/// pins before opening, then reconcile two simultaneous first opens.
+priv fn nested_sources(key: u64, asked: Vec<SourceTable>, mut local: KeptSources, turn: bool, pool: objstore.Pool, publish: bool) fails { exec.Error } {
+    let held: Result<(std.hot.BoxLease<NestedQueries>, NestedQueries), Error> = try hold_nested(key)
+    let needed: Vec<KeptSource> = []
+    match move held {
+        .Err(_) => fail wrong("the nested SQL session is closed"),
+        .Ok(pair) => {
+            let (lease, queries) = move pair
+            let n = queries.frames.len()
+            if n > 0 {
+                for t in asked {
+                    if queries.frames[n - 1].sources.find(t.kind, t.call) is .Some(i) {
+                        needed.push(queries.frames[n - 1].sources.all[i].clone())
+                    } else if publish && local.find(t.kind, t.call) is .Some(i) {
+                        queries.frames[n - 1].sources.all.push(local.all[i].clone())
+                    }
+                }
+            }
+            std.hot.box_restore(move lease, move queries)
+            if n == 0 { fail wrong("the nested SQL statement has finished") }
+        }
+    }
+    for x in needed { use_nested_source(mut local, x, turn, pool) }
+}

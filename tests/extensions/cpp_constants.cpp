@@ -141,6 +141,17 @@ static void rendering() {
     wide = {uint16_t(-120), 45};
     assert(render_literal(value(IB_DECIMAL(4, 2), &wide)) == "-1.20");
     assert(render_literal(Value{make_type(m, IB_DECIMAL(4, 2))}) == "NULL::DECIMAL(4,2)");
+    auto geo = m.shape(IB_GEOMETRY, {{"EPSG:4326", IB_BLOB}});
+    assert(render_literal(Value{make_type(m, geo)}) == "NULL::GEOMETRY('EPSG:4326')");
+    std::string point(21, '\0'); // Little-endian POINT(0 0).
+    point[0] = point[1] = 1;
+    std::string encoded = "'\\x01\\x01";
+    for (size_t i = 2; i < point.size(); ++i) encoded += "\\x00";
+    assert(render_literal(text(geo, point)) == encoded + "'::BLOB::GEOMETRY('EPSG:4326')");
+    assert(render_literal(Value{make_type(m, IB_JSON)}) == "NULL::JSON");
+    auto alias = text(IB_BLOB, "abc");
+    alias.type.set_alias("custom");
+    assert(render_literal(alias) == "'abc'::custom");
     assert(render_literal(text(IB_VARCHAR, std::string("a\0'b", 4))) == std::string("'a\0''b'", 7));
     assert(render_literal(text(IB_BLOB, std::string("a\0'\xFF", 4))) == "'a\\x00\\x27\\xFF'::BLOB");
     assert(render_literal(text(IB_UUID, "0123456789abcdef")) == "'30313233-3435-3637-3839-616263646566'::UUID");

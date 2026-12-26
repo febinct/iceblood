@@ -79,10 +79,12 @@ def main():
         print("ok Iceblood DuckDB C v1 adapter", flush=True)
 
         from duck_nested_v1 import checks as nested_checks
+        from duck_query_v1 import checks as query_checks
         from duck_table_v1 import checks as table_checks
 
         nested_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
         table_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
+        query_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent, platform)
 
 
 if __name__ == "__main__":

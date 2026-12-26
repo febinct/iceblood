@@ -20,6 +20,7 @@ pub extern service Loader {
     @target(os: "windows")
     fn free_library(handle: u64) -> i32 = "FreeLibrary"
     @indirect fn initialize(call: u64, abi: u64, @ptr config: [u8], @ptr mut error: [u8]) -> u64
+    @indirect fn initialize_host(call: u64, abi: u64, @ptr config: [u8], @ptr mut error: [u8], @ptr host: [u64]) -> u64
     @indirect fn shutdown(call: u64, user: u64)
 }
 
@@ -45,6 +46,7 @@ priv struct NativeField { priv name: u64, priv kind: u64 }
 priv struct NativeTable { priv columns: u64, priv user: u64 }
 
 priv const CONSTANT_ARGUMENTS: u64 = 32
+priv const TYPED_OPTIONS: u64 = 64
 priv const FIELD_BYTES: u64 = 16
 priv const MODULE_BYTES: u64 = 64
 priv const FUNCTION_BYTES: u64 = 112
@@ -58,13 +60,13 @@ priv fn valid_array(address: u64, size: u64) -> bool {
     address != 0 && address % 8 == 0 && address <= std.u64.MAX - size
 }
 
-priv fn descriptor_text(address: u64, field: str) -> str needs { std.Unsafe } fails { Error } {
+priv fn descriptor_text(address: u64, field: str, empty: bool = false) -> str needs { std.Unsafe } fails { Error } {
     if address == 0 || address > std.u64.MAX - 4096 { fail .Message { what: "invalid $field" } }
     let bytes: Vec<u8> = []
     for i in 0..4096 {
         let b: u8 = at<u8>(address + i).read()
         if b == 0 {
-            if bytes.len() == 0 { fail .Message { what: "empty $field" } }
+            if !empty && bytes.len() == 0 { fail .Message { what: "empty $field" } }
             return std.text.from_utf8(bytes) catch { _ => fail .Message { what: "$field isn't UTF-8" } }
         }
         bytes.push(b)
@@ -107,15 +109,24 @@ priv fn unload(handle: u64) needs { Loader } {
     }
 }
 
-priv fn initialize(handle: u64, config: str) -> u64 needs { Loader, std.Unsafe } fails { Error } {
+priv fn initialize(handle: u64, config: str, host: [u64]) -> u64 needs { Loader, std.Unsafe } fails { Error } {
+    let extended: u64 = if host.len() == 0 { 0 } else {
+        match std.os.target() {
+            .MacOs | .Linux => Loader.symbol(handle, c"iceblood_extension_init_host_v1"),
+            .Windows => Loader.procedure(handle, c"iceblood_extension_init_host_v1"),
+            .Wasm => 0,
+        }
+    }
     let entry: u64 = match std.os.target() {
         .MacOs | .Linux => Loader.symbol(handle, c"iceblood_extension_init_v1"),
         .Windows => Loader.procedure(handle, c"iceblood_extension_init_v1"),
         .Wasm => 0,
     }
-    if entry == 0 { fail .Message { what: "missing iceblood_extension_init_v1" } }
+    if extended == 0 && entry == 0 { fail .Message { what: "missing iceblood_extension_init_v1" } }
     let error: Vec<u8> = Vec.filled<u8>(512, 0)
-    let address: u64 = Loader.initialize(entry, ABI_V1, "$config\0", mut error)
+    let address: u64 = if extended != 0 {
+        Loader.initialize_host(extended, ABI_V1, "$config\0", mut error, host)
+    } else { Loader.initialize(entry, ABI_V1, "$config\0", mut error) }
     if address == 0 {
         let n: u64 = 0
         while n < error.len() && error[n] != 0 { n += 1 }
@@ -135,7 +146,7 @@ priv fn checked_type(kind: u64, name: str, types: u64) -> u64 fails { Error } {
         if kind - NESTED >= types { fail .Message { what: "$name: invalid nested extension type $kind" } }
         return kind
     }
-    if kind >= 1 && kind <= 23 { return kind }
+    if kind >= 1 && kind <= 23 || kind == JSON { return kind }
     let precision: u64 = (kind >> 8) & 255
     if kind >> 16 == 1 && precision >= 1 && precision <= 38 && (kind & 255) <= precision { return kind }
     fail .Message { what: "$name: unsupported extension type $kind" }
@@ -180,7 +191,7 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
     let aggregate: bool = f.kind == 2
     let table: bool = f.kind == 3
     let dynamic: bool = f.flags & DYNAMIC_SCHEMA != 0
-    let allowed: u64 = if table { 8 | DYNAMIC_SCHEMA } else if aggregate { 9 } else { 11 | CONSTANT_ARGUMENTS }
+    let allowed: u64 = if table && dynamic { 8 | DYNAMIC_SCHEMA | TYPED_OPTIONS } else if table { 8 } else if aggregate { 9 } else { 11 | CONSTANT_ARGUMENTS }
     if (f.flags & allowed) != f.flags { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
     if aggregate || table {
         if f.state_size == 0 || f.state_size > std.i64.MAX.to_u64() {
@@ -201,11 +212,22 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
     if !dynamic && f.argc > 16 { fail .Message { what: "$name: more than 16 arguments" } }
     if f.argc > 0 && !valid_array(f.args, f.argc * 8) { fail .Message { what: "$name: invalid argument types" } }
     let args: Vec<u64> = []
-    for i in 0..f.argc { args.push(checked_type(at<u64>(f.args + i * 8).read(), name, types)?) }
+    for i in 0..f.argc {
+        let kind: u64 = at<u64>(f.args + i * 8).read()
+        args.push(if kind == ANY { ANY } else { checked_type(kind, name, types)? })
+    }
     let (positional, optional, names): (u64, u64, Vec<str>) = if dynamic { parameters(f, name)? } else { (f.argc, 0, []) }
+    let options: u64 = 0
+    if f.flags & TYPED_OPTIONS != 0 {
+        if !valid_array(f.user, 40) { fail .Message { what: "$name: invalid typed options" } }
+        options = at<u64>(f.user + 32).read()
+        if (options & optional) != options || (positional == 64 && options != 0) || (positional < 64 && options & ((1u64 << positional) - 1) != 0) {
+            fail .Message { what: "$name: invalid typed option mask" }
+        }
+    }
     let fields: Vec<Field> = if table && !dynamic { table_fields(f, name, types)? } else { [] }
     let result: u64 = if table { f.result } else { checked_type(f.result, name, types)? }
-    Function { name: move name, args: move args, result, aggregate, fields: move fields, positional, optional, names: move names, flags: f.flags, address }
+    Function { name: move name, args: move args, result, aggregate, fields: move fields, positional, optional, options, names: move names, flags: f.flags, address }
 }
 
 priv fn read_module(handle: u64, descriptor: u64) -> Module needs { std.Unsafe } fails { Error } {
@@ -234,12 +256,13 @@ priv fn shutdown(descriptor: u64) needs { Loader, std.Unsafe } {
 }
 
 /// Open one trusted PATH[=CONFIG]. Never search for a bare library name.
-pub fn load(spec: str) -> Module needs { Loader, std.Unsafe } fails { Error } {
+pub fn load(spec: str, key: u64 = 0, query: u64 = 0, catalog: u64 = 0, describe: u64 = 0, geometry: u64 = 0) -> Module needs { Loader, std.Unsafe } fails { Error } {
     if spec.contains("\0") { fail .Message { what: "NUL in extension argument" } }
     let cut: u64 = spec.find("=") ?? spec.len()
     let handle: u64 = open_library(spec[0..cut])?
     let config: str = if cut == spec.len() { "" } else { spec[cut + 1..].clone() }
-    let descriptor: u64 = initialize(handle, config) catch { Error.Message { what } => {
+    let host: Vec<u64> = if query == 0 { [] } else { [48, key, query, catalog, describe, geometry] }
+    let descriptor: u64 = initialize(handle, config, host) catch { Error.Message { what } => {
         unload(handle)
         fail .Message { what: "${spec[0..cut]}: $what" }
     } }

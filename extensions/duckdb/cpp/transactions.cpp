@@ -1,4 +1,5 @@
 #include "transactions.hpp"
+#include "catalog.hpp"
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -12,7 +13,7 @@ using Counter = std::atomic<uint64_t>;
 // A callback can read the package's registered entries. It cannot control
 // the lifetime of the snapshot, start a nested transaction or write to it.
 [[noreturn]] void read_only() {
-    throw std::runtime_error("only read-only C++ system catalog transactions are supported");
+    throw std::runtime_error("only read-only C++ catalog transactions are supported");
 }
 
 struct Manager {
@@ -82,27 +83,34 @@ struct MetaTransaction {
     bool read_only_flag = true;
     std::mutex reference_lock;
     References<Shared> referenced;
-    std::unordered_map<std::string, void *> used;
+    Names<void *> used;
     std::unique_ptr<void, Destroy> secrets;
 };
 static_assert(sizeof(MetaTransaction) == 440 && offsetof(MetaTransaction, transactions) == 176);
 static_assert(offsetof(MetaTransaction, read_only_flag) == 264 && offsetof(MetaTransaction, secrets) == 432);
 
 struct Session {
-    Transaction transaction;
+    std::vector<std::unique_ptr<Transaction>> transactions;
     MetaTransaction meta;
 
-    Session(Manager *manager, const Shared &client, const Shared &system, uint64_t query, uint64_t id)
-        : transaction(manager, client, query) {
+    Session(const Shared &client, uint64_t query, uint64_t id) {
         using namespace std::chrono;
         meta.client = client.get();
         meta.start = duration_cast<microseconds>(system_clock::now().time_since_epoch()).count();
         meta.id = id;
         meta.validity.db = at<Shared>(client.get(), 16).get();
         meta.query = query;
-        meta.transactions.emplace(system.get(), Reference{0, &transaction});
-        meta.opened.push_back(system.get());
-        meta.referenced.emplace(system.get(), system);
+    }
+
+    void add(const Shared &attachment, const Shared &client) {
+        auto *manager = at<Manager *>(attachment.get(), 400);
+        if (!manager || manager->system != attachment.get()) throw std::runtime_error("missing catalog transaction manager");
+        auto tx = std::make_unique<Transaction>(manager, client, meta.query);
+        meta.transactions.emplace(attachment.get(), Reference{0, tx.get()});
+        transactions.push_back(std::move(tx));
+        meta.opened.push_back(attachment.get());
+        meta.referenced.emplace(attachment.get(), attachment);
+        meta.used.emplace(at<std::string>(attachment.get(), 32), attachment.get());
     }
 };
 }
@@ -111,14 +119,15 @@ std::shared_ptr<void> make_transaction_manager(void *system) {
     return std::make_shared<Manager>(system);
 }
 
-std::shared_ptr<void> make_transaction(Module &module, const std::shared_ptr<void> &client) {
+std::shared_ptr<void> make_transaction(Module &module, const Shared &client, const Shared &temporary) {
     auto *databases = at<void *>(module.db, module.version == "v2.0.0" ? 1656 : 1712);
     const auto &system = at<Shared>(databases, 8);
-    auto *manager = at<Manager *>(system.get(), 400);
-    if (!manager || manager->system != system.get()) throw std::runtime_error("missing system transaction manager");
     auto query = at<Counter>(databases, 168).fetch_add(1, std::memory_order_relaxed);
     auto id = at<Counter>(databases, 176).fetch_add(1, std::memory_order_relaxed);
-    auto session = std::make_shared<Session>(manager, client, system, query, id);
+    auto session = std::make_shared<Session>(client, query, id);
+    session->add(system, client);
+    session->add(temporary, client);
+    for (auto &attachment : attached_catalogs(module)) session->add(attachment, client);
     return Shared(session, &session->meta);
 }
 }

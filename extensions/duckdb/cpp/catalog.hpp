@@ -1,7 +1,14 @@
 #pragma once
-#include "abi.hpp"
+#include "loaded.hpp"
 
 namespace ibcpp {
+// The package calls its own hash and equality functions on these maps.
+template<class T> using Names = std::unordered_map<std::string, T, IdentifierHash, IdentifierEqual>;
+
+Module &connection_module(void *db);
+// Called once when a client starts. Metadata is fetched lazily on lookup.
+std::string refresh_catalog(Module &);
+std::vector<std::shared_ptr<void>> attached_catalogs(Module &);
 std::shared_ptr<void> make_temporary_catalog(Module &);
 // Run a packaged C++ entry point with its own system catalog and default schema.
 void load_catalog(Module &, void (*entry)(void *));

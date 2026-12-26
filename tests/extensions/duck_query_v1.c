@@ -1,0 +1,226 @@
+// A stable C extension that queries through an independently opened connection.
+#define DUCKDB_EXTENSION_NAME duck_query_v1
+#define DUCKDB_API_ALLOW_DEPRECATED 1
+#include <duckdb_extension.h>
+#include "../../extensions/duckdb/v1/arrow.h"
+#include <stdio.h>
+#include <string.h>
+
+DUCKDB_EXTENSION_EXTERN
+
+#define CHECK(test) ((test) ? true : (fprintf(stderr, "nested SQL check failed: %s\n", #test), false))
+
+static bool legacy_values(duckdb_connection con) {
+    duckdb_result r;
+    if (duckdb_query(con, "select -4::smallint as n, null::bigint as missing, 'long string from a query' as words, "
+                          "12.34::decimal(7,2) as amount, unhex('00ff') as bytes", &r) != DuckDBSuccess) {
+        fprintf(stderr, "legacy query failed: %s\n", duckdb_result_error(&r));
+        duckdb_destroy_result(&r);
+        return false;
+    }
+    duckdb_string words = duckdb_value_string(&r, 2, 0);
+    duckdb_decimal amount = duckdb_value_decimal(&r, 3, 0);
+    duckdb_blob bytes = duckdb_value_blob(&r, 4, 0);
+    int16_t *numbers = duckdb_column_data(&r, 0);
+    bool *missing = duckdb_nullmask_data(&r, 1);
+    char *text = duckdb_value_varchar_internal(&r, 2, 0);
+    bool ok = CHECK(duckdb_row_count(&r) == 1 && duckdb_column_count(&r) == 5) &&
+              CHECK(numbers && *numbers == -4) && CHECK(missing && *missing) &&
+              CHECK(duckdb_value_is_null(&r, 1, 0) && !duckdb_value_is_null(&r, 0, 0)) &&
+              CHECK(duckdb_value_int64(&r, 0, 0) == -4 && duckdb_value_int32(&r, 1, 0) == 0) &&
+              CHECK(amount.width == 7 && amount.scale == 2 && amount.value.lower == 1234) &&
+              CHECK(text && strcmp(text, "long string from a query") == 0);
+    duckdb_destroy_result(&r);
+    ok = ok && CHECK(words.size == strlen("long string from a query") &&
+                     !memcmp(words.data, "long string from a query", words.size)) &&
+         CHECK(bytes.size == 2 && !memcmp(bytes.data, "\0\xff", 2));
+    duckdb_free(words.data);
+    duckdb_free(bytes.data);
+    return ok;
+}
+
+static bool nested_values(duckdb_connection con) {
+    duckdb_result r;
+    if (duckdb_query(con, "select ['long string in list', null] as names", &r) != DuckDBSuccess) {
+        fprintf(stderr, "nested query failed: %s\n", duckdb_result_error(&r));
+        duckdb_destroy_result(&r);
+        return false;
+    }
+    duckdb_logical_type list = duckdb_column_logical_type(&r, 0);
+    duckdb_data_chunk chunk = duckdb_result_get_chunk(r, 0);
+    bool ok = duckdb_result_chunk_count(r) == 1 && !duckdb_result_get_chunk(r, 1);
+    duckdb_destroy_result(&r);
+    ok = ok && list && duckdb_get_type_id(list) == DUCKDB_TYPE_LIST && chunk && duckdb_data_chunk_get_size(chunk) == 1;
+    duckdb_logical_type text = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
+    duckdb_logical_type expected = duckdb_create_list_type(text);
+    duckdb_vector retained = duckdb_create_vector(expected, 1);
+    if (ok) duckdb_vector_reference_vector(retained, duckdb_data_chunk_get_vector(chunk, 0));
+    duckdb_destroy_logical_type(&text);
+    duckdb_destroy_logical_type(&expected);
+    duckdb_destroy_logical_type(&list);
+    duckdb_destroy_data_chunk(&chunk);
+    if (ok && duckdb_list_vector_get_size(retained) == 2) {
+        duckdb_vector v = duckdb_list_vector_get_child(retained);
+        duckdb_string_t *words = duckdb_vector_get_data(v);
+        ok = duckdb_string_t_length(words[0]) == strlen("long string in list") &&
+             !memcmp(duckdb_string_t_data(words), "long string in list", strlen("long string in list")) &&
+             !duckdb_validity_row_is_valid(duckdb_vector_get_validity(v), 1);
+    } else ok = false;
+    duckdb_destroy_vector(&retained);
+    return ok;
+}
+
+static bool export_batch(duckdb_result *r) {
+    duckdb_arrow_options options = duckdb_result_get_arrow_options(r);
+    const char *names[5];
+    duckdb_logical_type types[5];
+    for (idx_t i = 0; i < 5; ++i) {
+        names[i] = duckdb_column_name(r, i);
+        types[i] = duckdb_column_logical_type(r, i);
+    }
+    struct ArrowSchema schema = {0};
+    struct ArrowArray batch = {0};
+    duckdb_error_data error = duckdb_to_arrow_schema(options, types, names, 5, &schema);
+    for (idx_t i = 0; i < 5; ++i) duckdb_destroy_logical_type(&types[i]);
+    duckdb_data_chunk chunk = duckdb_fetch_chunk(*r);
+    if (!error && chunk) error = duckdb_data_chunk_to_arrow(options, chunk, &batch);
+    duckdb_destroy_data_chunk(&chunk);
+    duckdb_destroy_arrow_options(&options);
+    duckdb_destroy_result(r);
+    // Rust clients import the batch after the DuckDB chunk has been freed.
+    bool ok = CHECK(!error && schema.release && schema.n_children == 5 && batch.release && batch.n_children == 5) &&
+              CHECK(batch.length == 3 && !strcmp(schema.format, "+s") && !strcmp(schema.children[0]->name, "qty")) &&
+              CHECK(!strcmp(schema.children[0]->format, "i") && !strcmp(schema.children[1]->format, "u")) &&
+              CHECK(!strcmp(schema.children[2]->format, "b")) && CHECK(!strcmp(schema.children[3]->format, "d:7,2")) &&
+              CHECK(!strcmp(schema.children[4]->format, "z"));
+    if (ok) {
+        struct ArrowArray **cols = batch.children;
+        const int32_t *offsets = cols[1]->buffers[1];
+        const duckdb_hugeint *decimals = cols[3]->buffers[1];
+        ok = CHECK(((const int32_t *)cols[0]->buffers[1])[2] == 2) && CHECK(cols[1]->null_count == 1) &&
+             CHECK((*(const uint8_t *)cols[1]->buffers[0] & 7) == 5) &&
+             CHECK(offsets[0] == 0 && offsets[1] == 4 && offsets[2] == 4 && offsets[3] == 8) &&
+             CHECK(!memcmp(cols[1]->buffers[2], "testtest", 8)) && CHECK((*(const uint8_t *)cols[2]->buffers[1] & 7) == 2) &&
+             CHECK(decimals[0].upper == -1 && decimals[0].lower == (uint64_t)-1234) &&
+             CHECK(!memcmp(cols[4]->buffers[2], "\0\xff\0\xff\0\xff", 6));
+    }
+    if (schema.release) schema.release(&schema);
+    if (batch.release) batch.release(&batch);
+    if (error) fprintf(stderr, "Arrow export: %s\n", duckdb_error_data_message(error));
+    duckdb_destroy_error_data(&error);
+    return ok && !batch.release && !schema.release;
+}
+
+static bool prepared(duckdb_connection con) {
+    duckdb_prepared_statement p = NULL;
+    bool ok = duckdb_prepare(con, "create table forbidden(i int)", &p) == DuckDBError &&
+              duckdb_prepare_error(p) && *duckdb_prepare_error(p);
+    duckdb_destroy_prepare(&p);
+    duckdb_extracted_statements statements = NULL;
+    const char *sql = "select i::integer as qty, case when i=1 then null else 'test' end as label,"
+                      " i=1 as flag, -12.34::decimal(7,2) as amount, unhex('00ff') as payload from range(3) t(i)";
+    if (duckdb_extract_statements(con, sql, &statements) != 1) {
+        fprintf(stderr, "extraction: %s\n", duckdb_extract_statements_error(statements));
+        duckdb_destroy_extracted(&statements);
+        return false;
+    }
+    ok = CHECK(ok) && CHECK(duckdb_prepare_extracted_statement(con, statements, 0, &p) == DuckDBSuccess);
+    duckdb_destroy_extracted(&statements);
+    const char *name = duckdb_prepared_statement_column_name(p, 0);
+    ok = ok && CHECK(!duckdb_prepare_error(p)) && CHECK(duckdb_prepared_statement_type(p) == DUCKDB_STATEMENT_TYPE_SELECT) &&
+         CHECK(duckdb_prepared_statement_column_count(p) == 5 && name && !strcmp(name, "qty")) &&
+         CHECK(duckdb_prepared_statement_column_type(p, 0) == DUCKDB_TYPE_INTEGER && duckdb_nparams(p) == 0) &&
+         CHECK(duckdb_clear_bindings(p) == DuckDBSuccess) && CHECK(duckdb_execute_prepared(p, NULL) == DuckDBSuccess);
+    duckdb_free((void *)name);
+    duckdb_result r = {0};
+    if (ok) ok = duckdb_execute_prepared(p, &r) == DuckDBSuccess;
+    duckdb_destroy_prepare(&p);
+    if (!ok) {
+        duckdb_destroy_result(&r);
+        return false;
+    }
+    return export_batch(&r);
+}
+
+static bool startup(duckdb_connection con) {
+    duckdb_result r;
+    // A recoverable query error must not poison registration or the next query.
+    bool ok = duckdb_query(con, "select * from query_missing_table", &r) == DuckDBError &&
+              duckdb_result_error(&r) && *duckdb_result_error(&r) &&
+              duckdb_result_error_type(&r) != DUCKDB_ERROR_INVALID &&
+              duckdb_result_return_type(r) == DUCKDB_RESULT_TYPE_INVALID;
+    duckdb_destroy_result(&r);
+    return CHECK(ok) && CHECK(duckdb_query(con, "select 42", NULL) == DuckDBSuccess) &&
+           CHECK(legacy_values(con)) && CHECK(nested_values(con)) && CHECK(prepared(con));
+}
+
+static void total(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
+    duckdb_connection con = duckdb_scalar_function_get_extra_info(info);
+    duckdb_vector sql = duckdb_data_chunk_get_vector(input, 0);
+    duckdb_string_t *queries = duckdb_vector_get_data(sql);
+    int64_t *totals = duckdb_vector_get_data(output);
+    for (idx_t i = 0; i < duckdb_data_chunk_get_size(input); ++i) {
+        if (!duckdb_validity_row_is_valid(duckdb_vector_get_validity(sql), i)) continue;
+        idx_t length = duckdb_string_t_length(queries[i]);
+        char *text = duckdb_malloc(length + 1);
+        memcpy(text, duckdb_string_t_data(&queries[i]), length);
+        text[length] = 0;
+        duckdb_result r;
+        duckdb_state state = duckdb_query(con, text, &r);
+        duckdb_free(text);
+        if (state != DuckDBSuccess) {
+            duckdb_scalar_function_set_error(info, duckdb_result_error(&r));
+            duckdb_destroy_result(&r);
+            return;
+        }
+        if (duckdb_column_count(&r) != 1 || duckdb_column_type(&r, 0) != DUCKDB_TYPE_BIGINT ||
+            strcmp(duckdb_column_name(&r, 0), "n") || duckdb_column_name(&r, 1) ||
+            duckdb_result_return_type(r) != DUCKDB_RESULT_TYPE_QUERY_RESULT ||
+            duckdb_result_statement_type(r) != DUCKDB_STATEMENT_TYPE_SELECT ||
+            duckdb_rows_changed(&r) || duckdb_result_is_streaming(r)) {
+            duckdb_scalar_function_set_error(info, "expected one BIGINT column named n");
+            duckdb_destroy_result(&r);
+            return;
+        }
+        totals[i] = 0;
+        duckdb_data_chunk chunk;
+        while ((chunk = duckdb_fetch_chunk(r))) {
+            duckdb_vector v = duckdb_data_chunk_get_vector(chunk, 0);
+            int64_t *values = duckdb_vector_get_data(v);
+            for (idx_t j = 0; j < duckdb_data_chunk_get_size(chunk); ++j)
+                if (duckdb_validity_row_is_valid(duckdb_vector_get_validity(v), j)) totals[i] += values[j];
+            duckdb_destroy_data_chunk(&chunk);
+        }
+        if (duckdb_result_error(&r)) duckdb_scalar_function_set_error(info, duckdb_result_error(&r));
+        duckdb_destroy_result(&r);
+    }
+}
+
+static void close_connection(void *ptr) {
+    duckdb_connection con = ptr;
+    duckdb_disconnect(&con);
+    fprintf(stderr, "v1 SQL close: %d live\n", con != NULL);
+}
+
+DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, struct duckdb_extension_access *access) {
+    if (!startup(con)) {
+        access->set_error(info, "nested startup result check failed");
+        return false;
+    }
+    duckdb_connection extra = NULL;
+    if (duckdb_connect(*access->get_database(info), &extra) != DuckDBSuccess) return false;
+    duckdb_scalar_function f = duckdb_create_scalar_function();
+    duckdb_logical_type text = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
+    duckdb_logical_type number = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
+    duckdb_scalar_function_set_name(f, "stable_query_total");
+    duckdb_scalar_function_add_parameter(f, text);
+    duckdb_scalar_function_set_return_type(f, number);
+    duckdb_scalar_function_set_extra_info(f, extra, close_connection);
+    duckdb_scalar_function_set_volatile(f);
+    duckdb_scalar_function_set_function(f, total);
+    bool ok = duckdb_register_scalar_function(con, f) == DuckDBSuccess;
+    duckdb_destroy_scalar_function(&f);
+    duckdb_destroy_logical_type(&number);
+    duckdb_destroy_logical_type(&text);
+    return ok;
+}

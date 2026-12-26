@@ -1,4 +1,7 @@
 #include "catalog.hpp"
+#include "aliases.hpp"
+#include "connection.hpp"
+#include "wire.hpp"
 #include "client_services.hpp"
 #include "config_services.hpp"
 #include "context.hpp"
@@ -148,10 +151,8 @@ static_assert(offsetof(System, catalog) == 392 && sizeof(System) == 768);
 struct Manager {
     void *db;
     std::shared_ptr<System> system = std::make_shared<System>();
-    // The package has its own system catalog. Iceblood's SQL databases
-    // are not DuckDB attachments, so there is no default attachment.
     std::mutex lock;
-    std::unordered_map<std::string, std::shared_ptr<System>> attachments;
+    Names<std::shared_ptr<System>> attachments;
     std::string default_database;
     std::atomic<uint64_t> next_oid{3}, query{0}, transaction{0}, remote_count{0};
     std::mutex teardown_lock;
@@ -332,13 +333,7 @@ static_assert(offsetof(Database<1680>, extensions) == 1760 && offsetof(Database<
 static_assert(offsetof(Database<1680>, types) == 1632 && offsetof(Database<1680>, callbacks) == 1656);
 #pragma GCC diagnostic pop
 
-bool same_name(const std::string &a, const std::string &b) {
-    auto fold = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i)
-        if (fold(a[i]) != fold(b[i])) return false;
-    return true;
-}
+constexpr IdentifierEqual same_name{};
 
 struct Description {
     std::vector<LogicalType> types;
@@ -428,6 +423,13 @@ struct Schema {
     // Adapter state follows the last field visible to the extension.
     Module *module;
     bool published = false;
+    TypeRegistry<Entry> types;
+    // A client sees its own immutable names and column lists. Pointers from
+    // a lookup or scan remain valid through the catalog transaction.
+    std::vector<std::shared_ptr<Entry>> relations;
+    bool listed = false;
+    void load_relations();
+
     std::vector<std::unique_ptr<FunctionEntry>> entries, replaced;
     VTable<16> functions{typeid(FunctionEntry)};
 
@@ -437,11 +439,18 @@ struct Schema {
         return nullptr;
     }
 
-    static FunctionEntry *lookup(Schema *self, Transaction, const void *info) {
+    static void *lookup(Schema *self, Transaction, const void *info) {
         const auto &path = at<std::vector<std::string>>(info, 8);
         if (path.empty()) return nullptr;
         const auto kind = at<uint8_t>(info);
         const auto &name = path.back();
+        if (kind == 8) return self->types.find(name);
+        if (kind == 1 || kind == 3) {
+            self->load_relations();
+            for (auto &relation : self->relations)
+                if (same_name(relation->name, name)) return relation.get();
+            return nullptr;
+        }
         if (auto *fn = self->find(kind, name)) return fn;
         // The host owns these metrics (pkg/engine/vectors.blood). Packages
         // can append overloads to a catalog entry. Host callbacks are never
@@ -450,7 +459,7 @@ struct Schema {
         for (auto metric : {"array_distance", "list_distance", "<->",
                             "array_cosine_distance", "list_cosine_distance", "<=>"}) {
             if (!same_name(name, metric)) continue;
-            auto owned = std::make_unique<FunctionEntry>(self->entries.size() + self->replaced.size() + 3,
+            auto owned = std::make_unique<FunctionEntry>(self->entries.size() + self->replaced.size() + self->types.count() + 3,
                                                          kind, name, self->catalog, self);
             owned->entry.vptr = self->functions.methods.data();
             auto *fn = owned.get();
@@ -461,6 +470,12 @@ struct Schema {
     }
 
     static void scan(Schema *self, uint8_t kind, const std::function<void(Entry &)> &visit) {
+        if (kind == 8) return self->types.scan(visit);
+        if (kind == 1 || kind == 3) {
+            self->load_relations();
+            for (auto &relation : self->relations) visit(*relation);
+            return;
+        }
         size_t count = self->entries.size();
         for (size_t i = 0; i < count; ++i) {
             auto &e = self->entries[i]->entry;
@@ -480,6 +495,8 @@ struct Schema {
         auto &m = *module;
         const auto &path = at<std::vector<std::string>>(info, layout::name_path);
         uint8_t kind = at<uint8_t>(info, layout::catalog_type);
+        auto oid = entries.size() + replaced.size() + types.count() + 3;
+        if (kind == 8) return types.create(m, info, catalog, this, functions.methods.data(), oid);
         if (kind != layout::scalar && kind != layout::table && kind != layout::aggregate) {
             m.skip(path.empty() ? "" : path.back(), "unsupported catalog entry");
             return nullptr;
@@ -505,7 +522,7 @@ struct Schema {
         }
 
         if (defs.size() > 65535) throw std::runtime_error("too many C++ overloads");
-        auto owned = std::make_unique<FunctionEntry>(entries.size() + replaced.size() + 3, kind, name, catalog, this);
+        auto owned = std::make_unique<FunctionEntry>(oid, kind, name, catalog, this);
         auto *fn = owned.get();
         fn->entry.vptr = functions.methods.data();
         fn->entry.extension = m.name;
@@ -524,28 +541,268 @@ struct Schema {
 };
 static_assert(offsetof(Schema, catalog) == 256 && offsetof(Schema, module) == 272);
 
+struct LookupInfo {
+    uint8_t kind;
+    std::vector<std::string> path;
+    std::string empty;
+    void *at_clause = nullptr;
+};
+struct LookupResult {
+    Schema *schema;
+    void *entry;
+    // ErrorData. An absent entry has no error when RETURN_NULL is requested.
+    bool initialized = false;
+    uint8_t type = 0;
+    std::string message, formatted;
+    std::unordered_map<std::string, std::string> extra;
+
+    LookupResult(Schema *schema, void *entry) : schema(schema), entry(entry) {}
+};
+static_assert(offsetof(LookupInfo, at_clause) == 64 && sizeof(LookupResult) == 144);
+
 struct Catalog {
     Method *vptr;
     System *attached;
-    std::byte default_table[112]{};
+    std::mutex default_table_lock;
+    std::string default_table, default_schema;
     Schema schema;
+    bool live = false, loaded = false;
+    std::vector<std::unique_ptr<Schema>> schemas;
+
+    void init_schema(Schema &s, const std::string &name, uint64_t oid) {
+        s.catalog = this;
+        s.module = schema.module;
+        s.published = true;
+        s.entry.vptr = schema.entry.vptr;
+        s.entry.name = name;
+        s.entry.oid = oid;
+        s.entry.temporary = attached->type == 3;
+        s.entry.internal = false;
+    }
+
+    void load_schemas() {
+        if (loaded || !live || attached->type == 3) return;
+        Query rows("select catalog_name, schema_name from information_schema.schemata");
+        std::vector<std::unique_ptr<Schema>> result;
+        for (uint64_t i = 0; i < rows.count(); ++i) {
+            if (!same_name(rows.value(0, i).bytes(), attached->entry.name)) continue;
+            auto name = rows.value(1, i).bytes();
+            if (same_name(name, "main")) continue;
+            auto s = std::make_unique<Schema>();
+            init_schema(*s, name, result.size() + 3);
+            result.push_back(std::move(s));
+        }
+        schemas.swap(result);
+        loaded = true;
+    }
+
+    Schema *find(const std::string &name) {
+        if (same_name(name, schema.entry.name)) return &schema;
+        load_schemas();
+        Schema *match = nullptr;
+        for (auto &s : schemas) {
+            if (!same_name(name, s->entry.name)) continue;
+            if (match) throw std::runtime_error("ambiguous Iceblood schema: " + name);
+            match = s.get();
+        }
+        return match;
+    }
 
     static bool no(Catalog *) { return false; }
-    static uint8_t lookup_rule(Catalog *, uint8_t) {
-        throw std::runtime_error("DuckDB user catalog lookup is unsupported");
-    }
+    static uint8_t lookup_rule(Catalog *, uint8_t) { return 0; } // STANDARD
     static Schema *lookup(Catalog *self, Transaction, const void *lookup_info, uint8_t on_missing) {
         if (!lookup_info || at<uint8_t>(lookup_info) != 2)
             throw std::runtime_error("invalid C++ schema lookup");
         const auto &path = at<std::vector<std::string>>(lookup_info, 8);
-        if (path.size() == 1 && same_name(path[0], self->schema.entry.name)) return &self->schema;
+        // Bound schema lookups carry a leading catalog identifier.
+        if (path.size() == 1 || path.size() == 2) {
+            if (auto *s = self->find(path.back())) return s;
+        }
         if (on_missing == 1) return nullptr;
-        throw std::runtime_error("C++ extension requires a schema other than main");
+        throw std::runtime_error("C++ extension requested an unknown schema");
+    }
+    static LookupResult lookup_entry(Catalog *self, Transaction tx, const LookupInfo &info) {
+        if (info.at_clause) throw std::runtime_error("C++ catalog time travel is unsupported");
+        auto &path = info.path;
+        if (path.empty() || path.size() > 3) throw std::runtime_error("invalid C++ catalog lookup");
+        auto *s = &self->schema;
+        if (path.size() >= 2 && !path[path.size() - 2].empty()) s = self->find(path[path.size() - 2]);
+        return {s, s ? Schema::lookup(s, tx, &info) : nullptr};
+    }
+    static void scan(Catalog *self, void *, std::function<void(Schema &)> visit) {
+        self->load_schemas();
+        visit(self->schema);
+        for (auto &s : self->schemas) visit(*s);
     }
 };
 static_assert(offsetof(Catalog, attached) == 8);
 
+// DuckDB stores user tables and views in a single namespace. A name-only
+// lookup must also work for tables whose column types Iceblood cannot export.
+struct Relation {
+    Entry entry;
+    Catalog *catalog;
+    Schema *schema;
+    std::unordered_set<std::string> dependencies;
+
+    Relation(Schema &s, uint64_t oid, uint8_t kind, const std::string &name)
+        : entry(oid, kind, name), catalog(static_cast<Catalog *>(s.catalog)), schema(&s) {
+        entry.temporary = s.entry.temporary;
+        entry.internal = false;
+    }
+    static std::string quote(const std::string &s) {
+        std::string out(1, '"');
+        for (char c : s) {
+            if (!c) throw std::runtime_error("NUL in Iceblood identifier");
+            if (c == '"') out += c;
+            out += c;
+        }
+        return out + '"';
+    }
+    std::string describe() const {
+        // Iceblood resolves temporary objects first for a bare table name.
+        auto prefix = entry.temporary ? "" : quote(catalog->attached->entry.name) + "." + quote(schema->entry.name) + ".";
+        return "select * from " + prefix + quote(entry.name) + " limit 0";
+    }
+    template<size_t N> void parents(VTable<N> &vt) {
+        entry.vptr = vt.methods.data();
+        auto parent = +[](Relation *r) { return r->catalog; };
+        auto owner = +[](Relation *r) { return r->schema; };
+        vt.set(11, parent);
+        vt.set(12, parent);
+        vt.set(13, owner);
+        vt.set(14, owner);
+    }
+};
+static_assert(sizeof(Relation) == 328);
+
+struct Column {
+    std::string name;
+    LogicalType type;
+    uint8_t compression = 0;
+    uint64_t storage, index;
+    uint8_t category = 0;
+    void *expression = nullptr;
+    Value comment;
+    std::vector<std::pair<std::string, std::string>> tags;
+    Names<size_t> tag_indexes;
+
+    Column(const std::string &name, const LogicalType &type, uint64_t i)
+        : name(name), type(type), storage(i), index(i) {}
+};
+struct Columns {
+    std::vector<Column> columns;
+    Names<uint64_t> indexes;
+    std::vector<uint64_t> physical;
+    bool duplicates = false;
+
+    uint64_t find(const std::string &name, bool optional) const {
+        auto it = indexes.find(name);
+        if (it != indexes.end()) return it->second;
+        if (optional) return UINT64_MAX;
+        throw std::runtime_error("no such Iceblood column: " + name);
+    }
+};
+static_assert(sizeof(Column) == 208 && sizeof(Columns) == 112);
+
+struct Table {
+    Relation relation;
+    std::vector<void *> constraints;
+    std::unique_ptr<Columns> data;
+    VTable<48> methods{typeid(Table)};
+
+    const Columns &columns() {
+        if (data) return *data;
+        Query q(relation.describe());
+        auto result = std::make_unique<Columns>();
+        for (size_t i = 0; i < q.names.size(); ++i) {
+            if (!result->indexes.emplace(q.names[i], i).second)
+                throw std::runtime_error("ambiguous Iceblood column: " + q.names[i]);
+            result->columns.emplace_back(q.names[i], q.types.at(i), i);
+            result->physical.push_back(i);
+        }
+        data = std::move(result);
+        return *data;
+    }
+    Table(Schema &s, uint64_t oid, const std::string &name) : relation(s, oid, 1, name) {
+        relation.parents(methods);
+        methods.set(17, +[](Table *t, const std::string &name) { return t->columns().indexes.count(name) != 0; });
+        methods.set(18, +[](Table *t, const std::string &name) -> const Column & {
+            auto &list = t->columns();
+            return list.columns.at(list.find(name, false));
+        });
+        methods.set(19, +[](Table *t, uint64_t i) -> const Column & { return t->columns().columns.at(i); });
+        methods.set(20, +[](Table *t) {
+            std::vector<LogicalType> types;
+            for (auto &col : t->columns().columns) types.push_back(col.type);
+            return types;
+        });
+        methods.set(21, +[](Table *t) -> const Columns & { return t->columns(); });
+        methods.set(25, +[](Table *t, std::string &name, bool optional) {
+            auto &list = t->columns();
+            auto index = list.find(name, optional);
+            if (index != UINT64_MAX) name = list.columns.at(index).name;
+            return index;
+        });
+        methods.set(28, +[](Table *) { return false; }); // IsDuckTable
+        methods.set(29, +[](Table *) -> void * { return nullptr; });
+    }
+};
+
+struct View {
+    struct Info {
+        std::vector<LogicalType> types;
+        std::vector<std::string> names;
+    };
+    Relation relation;
+    void *query = nullptr;
+    std::string sql;
+    std::vector<std::string> aliases;
+    uint8_t security = 0;
+    std::mutex lock;
+    std::shared_ptr<Info> data;
+    int state = 2;
+    uint64_t thread = 0;
+    Names<Value> comments;
+    VTable<20> methods{typeid(View)};
+
+    View(Schema &s, uint64_t oid, const std::string &name) : relation(s, oid, 3, name) {
+        relation.parents(methods);
+        methods.set(16, +[](View *v) {
+            if (!v->data) {
+                Query q(v->relation.describe());
+                v->data = std::make_shared<Info>(Info{q.types, q.names});
+                v->state = 0;
+            }
+            return v->data;
+        });
+    }
+};
+
+void Schema::load_relations() {
+    auto &owner = *static_cast<Catalog *>(catalog);
+    if (listed || !owner.live) return;
+    Query rows("select table_catalog, table_schema, table_name, table_type from information_schema.tables");
+    std::vector<std::shared_ptr<Entry>> result;
+    for (uint64_t i = 0; i < rows.count(); ++i) {
+        if (!same_name(rows.value(0, i).bytes(), owner.attached->entry.name) ||
+            !same_name(rows.value(1, i).bytes(), entry.name)) continue;
+        auto name = rows.value(2, i).bytes();
+        auto oid = i + 1;
+        if (rows.value(3, i).bytes() == "VIEW") {
+            auto view = std::make_shared<View>(*this, oid, name);
+            result.emplace_back(view, &view->relation.entry);
+        } else {
+            auto table = std::make_shared<Table>(*this, oid, name);
+            result.emplace_back(table, &table->relation.entry);
+        }
+    }
+    relations.swap(result);
+    listed = true;
+}
+
 template<size_t ConfigSize> struct Graph {
+    Module *owner;
     Database<ConfigSize> database;
     ExternalFileCache file_cache;
     std::shared_ptr<void> opener, files, local_files, config;
@@ -561,7 +818,7 @@ template<size_t ConfigSize> struct Graph {
     VTable<37> schema_table{typeid(Schema)};
     VTable<16> system_table{typeid(System)};
 
-    explicit Graph(Module &module) : extensions(&database, module) {
+    explicit Graph(Module &module) : owner(&module), extensions(&database, module) {
         database.buffer_manager = std::make_shared<Buffers>(&database);
         file_cache.buffers = database.buffer_manager.get();
         database.file_cache = &file_cache;
@@ -587,7 +844,19 @@ template<size_t ConfigSize> struct Graph {
         catalog_table.set(7, +[](Catalog *) -> std::string { return "iceblood"; });
         catalog_table.set(9, Catalog::lookup);
         catalog_table.set(10, Catalog::no); // SupportsNestedSchemas
-        catalog_table.set(ConfigSize == 1624 ? 42 : 43, Catalog::lookup_rule);
+        catalog_table.set(11, +[](Catalog *c, void *, const std::string &name) { return c->find(name) != nullptr; });
+        catalog_table.set(12, Catalog::scan);
+        if constexpr (ConfigSize == 1680) {
+            catalog_table.set(13, +[](Catalog *c, void *client, const void *) {
+                std::vector<Schema *> result;
+                Catalog::scan(c, client, [&](Schema &s) { result.push_back(&s); });
+                return result;
+            });
+        }
+        constexpr size_t rule = ConfigSize == 1624 ? 42 : 43;
+        catalog_table.set(rule, Catalog::lookup_rule);
+        catalog_table.set(rule + 1, +[](Catalog *) { return std::optional<std::string>("main"); });
+        catalog_table.set(rule + 6, Catalog::lookup_entry);
 
         auto &schema = catalog.schema;
         schema.module = &module;
@@ -596,13 +865,20 @@ template<size_t ConfigSize> struct Graph {
         schema_table.set(11, Schema::parent_catalog);
         schema_table.set(12, Schema::parent_catalog);
         schema_table.set(16, Schema::parent_schema);
+        using Visit = std::function<void(Entry &)>;
+        schema_table.set(17, +[](Schema *s, void *, uint8_t kind, const Visit &visit) { Schema::scan(s, kind, visit); });
+        schema_table.set(18, +[](Schema *s, Transaction, uint8_t kind, const Visit &visit) { Schema::scan(s, kind, visit); });
         schema_table.set(19, Schema::scan);
+        if constexpr (ConfigSize == 1680) {
+            struct Scan { uint8_t kind; const Visit &visit; };
+            schema_table.set(20, +[](Schema *s, const void *, const Scan &info) { Schema::scan(s, info.kind, info.visit); });
+        }
         // 2.0.1 added a Scan overload before the creation methods.
         constexpr size_t create = ConfigSize == 1624 ? 21 : 22;
         schema_table.set(create, Schema::create);
         schema_table.set(create + 4, Schema::create_table);
-        // All use CreateInfo. The dispatcher reports skipped COPY, PRAGMA,
-        // collation, coordinate system and custom type registrations by name.
+        // All use CreateInfo. Report skipped COPY, PRAGMA, collation
+        // and coordinate system registrations by name.
         for (size_t slot = create + 5; slot <= create + 9; ++slot)
             schema_table.set(slot, Schema::create);
         schema_table.set(create + 10, Schema::lookup);
@@ -672,41 +948,90 @@ template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
         module.skip(module.name, "replacement scans are unavailable in Iceblood SQL");
 }
 
-} // namespace
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+static_assert(offsetof(Graph<1624>, database) == sizeof(Module *));
+static_assert(offsetof(Graph<1680>, database) == sizeof(Module *));
+#pragma GCC diagnostic pop
 
-// GetDatabases(context) includes a temporary attachment even when there are
-// no user databases. Give each client its own empty, read-only catalog. An
-// extension can retain the attachment past the end of the callback.
-std::shared_ptr<void> make_temporary_catalog(Module &module) {
-    struct Temporary {
+Manager &databases(Module &m) { return *at<Manager *>(m.db, m.version == "v2.0.0" ? 1656 : 1712); }
+
+std::shared_ptr<System> attachment(Module &module, const std::string &name, bool temporary) {
+    struct Attachment {
         std::shared_ptr<void> graph;
         System db;
         Catalog catalog;
         std::shared_ptr<void> transactions;
     };
-    auto owner = std::make_shared<Temporary>();
-    owner->graph = module.catalog;
-    auto &manager = *at<Manager *>(module.db, module.version == "v2.0.0" ? 1656 : 1712);
+    auto owner = std::make_shared<Attachment>();
+    // The manager owns the user databases. Only a client owns temp.
+    if (temporary) owner->graph = module.catalog;
+    auto &manager = databases(module);
     auto &db = owner->db;
     auto &catalog = owner->catalog;
     auto &source = *static_cast<Catalog *>(manager.system->catalog);
-    std::shared_ptr<void> attachment(owner, &db);
-    db.self = attachment;
+    std::shared_ptr<System> result(owner, &db);
+    db.self = result;
     db.db = db.validity.db = module.db;
     db.entry.vptr = manager.system->entry.vptr;
-    db.entry.name = "temp";
-    db.entry.oid = 0;
-    db.type = 3; // TEMP_DATABASE
+    db.entry.name = name;
+    db.entry.oid = temporary ? 0 : manager.next_oid++;
+    db.entry.internal = false;
+    db.entry.temporary = temporary;
+    db.type = temporary ? 3 : 1; // TEMP_DATABASE or READ_ONLY_DATABASE
     db.catalog = db.parent_catalog = &catalog;
     owner->transactions = make_transaction_manager(&db);
     db.transaction_manager = owner->transactions.get();
     catalog.attached = &db;
     catalog.vptr = source.vptr;
+    catalog.live = ipc::has_query_host();
     catalog.schema.entry.vptr = source.schema.entry.vptr;
-    catalog.schema.catalog = &catalog;
     catalog.schema.module = &module;
-    catalog.schema.published = true;
-    return attachment;
+    catalog.init_schema(catalog.schema, "main", 2);
+    return result;
+}
+} // namespace
+
+Module &connection_module(void *db) {
+    if (!db) throw std::runtime_error("missing C++ database");
+    return *at<Module *>(static_cast<unsigned char *>(db) - sizeof(Module *));
+}
+
+std::shared_ptr<void> make_temporary_catalog(Module &module) {
+    return attachment(module, "temp", true);
+}
+
+std::vector<std::shared_ptr<void>> attached_catalogs(Module &module) {
+    auto &manager = databases(module);
+    std::lock_guard<std::mutex> guard(manager.lock);
+    std::vector<std::shared_ptr<void>> result;
+    result.reserve(manager.attachments.size());
+    for (auto &item : manager.attachments) result.push_back(item.second);
+    return result;
+}
+
+// DatabaseManager::GetDatabase(name) reads its map in package code before
+// the first virtual call. Publish a fresh set of attachments for this client.
+// Older transactions retain the attachments they can still refer to.
+std::string refresh_catalog(Module &module) {
+    auto names = ipc::catalog();
+    auto &manager = databases(module);
+    Names<std::shared_ptr<System>> attachments;
+    auto current = names.substr(0, names.find('\0'));
+    for (size_t start = 0; start < names.size();) {
+        auto end = names.find('\0', start);
+        auto name = names.substr(start, end - start);
+        if (name.empty() || same_name(name, "system") || same_name(name, "temp"))
+            throw std::runtime_error("invalid Iceblood database name");
+        auto added = attachments.emplace(name, attachment(module, name, false));
+        if (!added.second) throw std::runtime_error("ambiguous Iceblood database name: " + name);
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    std::lock_guard<std::mutex> guard(manager.lock);
+    manager.attachments.swap(attachments);
+    manager.default_database = current;
+    return current.empty() ? "system" : current;
 }
 
 void load_catalog(Module &module, void (*entry)(void *)) {

@@ -1,0 +1,159 @@
+namespace engine
+
+test "nested SQL sees the current database, temporary views and uncommitted rows only during a statement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let key = open_nested(16 * 1024 * 1024, std.sys.temp_dir())?
+        defer close_nested(key)
+        let (initial, limits, config) = nested_snapshot(key)?
+        assert config is .None && !initial.has_tables() && limits.memory == 16 * 1024 * 1024
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let startup = nested_query("select 6 * 7", move initial, pool, limits)?
+        assert startup.show(0, 0) == "42"
+        startup.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        lake.nested = key
+        let _ = answered("attach ':memory:' as db", mut lake, pool)?
+        assert set_up("use db", mut lake)?
+        for s in ["create table t as select 2 as n", "create temp view v as select n from t", "set variable inc = 4", "begin", "insert into t values (3)"] {
+            let _ = answered(s, mut lake, pool)?
+        }
+        let entered = enter_nested(mut lake, pool, Limits { dir: std.sys.temp_dir(), whole: false })?
+        assert nested_catalogs(key)[0] == "db"
+        let (copy, inherited, cfg) = nested_snapshot(key)?
+        let other = objstore.Pool.open(cfg ?? objstore.StoreConfig {}, 1)?
+        defer other.close()
+        let a = nested_query("select current_database(), n + getvariable('inc') from v order by n", move copy, other, inherited)?
+        assert a.rows() == 2 && a.show(0, 0) == "db" && a.show(0, 1) == "6" && a.show(1, 1) == "7"
+        a.close()
+        leave_nested(mut lake, entered, pool)
+        assert nested_catalogs(key) == Lake.empty().databases()
+        let _ = answered("rollback", mut lake, pool)?
+        assert answered("from v", mut lake, pool)? == "2"
+        assert (try prepare("select :", mut lake, pool)) is .Err(_)
+        assert nested_snapshot(key)?.2 is .None
+    }
+}
+
+priv fn refused_nested(text: str, lake: Lake, pool: objstore.Pool) -> Option<Error>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    let copy = lake.clone()
+    let answer = nested_query(text, move copy, pool, Limits {}) catch { e => return .Some(move e) }
+    answer.close()
+    .None
+}
+
+test "nested SQL rejects changes even through WITH or a prepared statement and cannot take sequence values" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        for s in ["create temp table t as select 7 as i", "create sequence s", "prepare p as delete from t"] {
+            let _ = answered(s, mut lake, pool)?
+        }
+        for s in ["delete from t", "with d as (delete from t returning i) select * from d", "drop table t", "create temp table u as from t",
+            "execute p", "begin", "set threads = 2", "copy t to 'blocked.csv'"] {
+            assert refused_nested(s, lake, pool) is .Some(.Query { what: "nested SQL requires a read-only query", .. })
+        }
+        for s in ["select 42; drop table t", "select nextval('s')", "select setval('s', 20)", "select ?"] {
+            assert refused_nested(s, lake, pool) is .Some(_)
+        }
+        let schema = nested_describe("select i as n, error('do not execute')::varchar as label from t", lake.clone(), pool, Limits {})?
+        assert schema.fields[0].name == "n" && schema.fields[0].kind == 5 && schema.fields[1].kind == 4
+        assert (try nested_describe("select ?", lake.clone(), pool, Limits {})) is .Err(.MissingValues { .. })
+        assert (try nested_describe("delete from t", lake.clone(), pool, Limits {})) is .Err(.Query { .. })
+        assert answered("select i, nextval('s') from t", mut lake, pool)? == "7,1"
+    }
+}
+
+test "nested SQL exports typed vectors, validity and independent nested shapes within the result budget" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let text = "select i::smallint as n, null::varchar as s, 340282366920938463463374607431768211455::uhugeint as u, 'true'::json as j, {'items': [i, null]} as r, '123456789012345678901.23'::decimal(24,2) as d from range(2) t(i) order by i"
+        let a = nested_query(text, Lake.empty(), pool, Limits {})?
+        defer a.close()
+        let (schema, columns) = a.extension_result()?
+        assert schema.fields[0].name == "n" && columns[0].kind == 9 && columns[0].bits == [0, 1]
+        assert columns[1].kind == 4 && columns[1].valid == [0, 0]
+        assert columns[2].kind == 22 && columns[2].bits[0] == -1 && columns[2].high[0] == -1
+        assert columns[3].kind == 28 && std.bytes.eq(columns[3].texts[0], "true")
+        let top: view extension.Shape = schema.shapes[columns[4].kind - extension.NESTED]
+        assert top.kind == extension.STRUCT && top.fields[0].name == "items"
+        let child: view extension.Shape = schema.shapes[top.fields[0].kind - extension.NESTED]
+        assert child.kind == extension.LIST && child.fields[0].kind == 2
+        assert columns[4].texts[0] != columns[4].texts[1]
+        assert columns[5].kind == 0x11802 && columns[5].high[0] == 669
+        assert (try a.extension_result(32)) is .Err(.Memory { .. })
+    }
+}
+
+priv fn nested_count(key: u64, pool: objstore.Pool) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (copy, limits, _) = nested_snapshot(key)?
+    let a = nested_query("select count(*) from t", move copy, pool, limits)?
+    defer a.close()
+    a.show(0, 0)
+}
+
+test "nested SQL and its caller keep the first snapshot across concurrent commits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let key = open_nested()?
+        defer close_nested(key)
+        let dir = new_dir()
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let other = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer other.close()
+        let lake = Lake.folder(dir)
+        lake.nested = key
+        let writer = Lake.folder(dir)
+        let _ = rows_of("create table t as select 1 as i", mut writer, other)?
+        let outer = enter_nested(mut lake, pool, Limits {})?
+        assert rows_of("select count(*) from t", mut lake, pool)? == "1"
+        let _ = rows_of("insert into t values (2)", mut writer, other)?
+        assert nested_count(key, pool)? == "1"
+        leave_nested(mut lake, outer, pool)
+        let _ = rows_of("begin", mut lake, pool)?
+        let first = enter_nested(mut lake, pool, Limits {})?
+        assert nested_count(key, pool)? == "2"
+        let _ = rows_of("insert into t values (3)", mut writer, other)?
+        assert nested_count(key, pool)? == "2"
+        leave_nested(mut lake, first, pool)
+        assert rows_of("select count(*) from t", mut lake, pool)? == "2"
+        let _ = rows_of("rollback", mut lake, pool)?
+        assert rows_of("select count(*) from t", mut lake, pool)? == "3"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a mounted table first read by nested SQL stays pinned in the outer transaction" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let key = open_nested()?
+        defer close_nested(key)
+        let d = files_dir()
+        numbers_in(d, "one", 0)?
+        numbers_in(d, "two", 100)?
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        lake.nested = key
+        assert set_up("attach '$d' as lake (type listing)", mut lake)?
+        lake.begin(false)?
+        let start = enter_nested(mut lake, pool, Limits {})?
+        let (copy, limits, _) = nested_snapshot(key)?
+        let other = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer other.close()
+        let a = nested_query("select min(id) from lake.one", move copy, other, limits)?
+        assert a.show(0, 0) == "0"
+        a.close()
+        leave_nested(mut lake, start, pool)
+        std.sys.Fs.write("$d/one.json", std.sys.Fs.read("$d/two.json")?)?
+        assert least_in(mut lake, pool)? == "0"
+        lake.end(true, pool)?
+        assert least_in(mut lake, pool)? == "100"
+        std.sys.Fs.remove_tree(d)?
+    }
+}

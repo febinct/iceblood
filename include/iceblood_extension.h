@@ -32,6 +32,13 @@ extern "C" {
 #define IB_LIST 24
 #define IB_STRUCT 25
 #define IB_MAP 26
+/* Input only. The vector carries the concrete type for each call. */
+#define IB_ANY 27
+#define IB_JSON 28
+/* Shape kinds. Each has one BLOB field named by its CRS ("" if unknown).
+   Flat values are ISO WKB in ib_string, nested values are length-prefixed. */
+#define IB_GEOMETRY 29
+#define IB_GEOGRAPHY 30
 /* Descriptor initializers require a constant expression. For a computed
    index, use ib_nested_type_id so the expression is evaluated once. */
 #define IB_NESTED(index) ((uint64_t)(index) < 1024 ? UINT64_C(0x20000) + (uint64_t)(index) : UINT64_C(0))
@@ -53,6 +60,8 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
    invocation. Bit i means argument i is a bound constant (possibly NULL).
    A clear bit makes no promise, even if the vector contains one row. */
 #define IB_CONSTANT_ARGUMENTS 32
+/* IB_DYNAMIC_SCHEMA only. user points to ib_table_with_options. */
+#define IB_TYPED_OPTIONS 64
 #define IB_MAX_ARGS 16
 /* One presence bit per slot, only for tables with IB_DYNAMIC_SCHEMA. */
 #define IB_MAX_DYNAMIC_ARGS 64
@@ -130,6 +139,15 @@ typedef struct {
     const ib_nested_type *types;
 } ib_extension_with_types;
 
+/* When a signature includes IB_ANY and argc is nonzero, the frame
+   carries any additional argument shapes after the module's shape table.
+   IB_NESTED(module_type_count + i) refers to types[i] for this call. */
+typedef struct {
+    ib_call base;
+    uint64_t type_count;
+    const ib_nested_type *types;
+} ib_call_with_types;
+
 /* Nested slots are ib_string. The outer validity byte stays in the vector.
    List and map start with a little-endian uint32_t element or pair count.
    Struct fields follow declaration order with no count. Each child starts
@@ -158,12 +176,43 @@ typedef struct {
     uint64_t optional;
 } ib_dynamic_table;
 
+/* Named options accepted by a catch-all parameter. The binder scores
+   them as ANY and converts supplied values to their declared types. */
+typedef struct { ib_dynamic_table base; uint64_t options; } ib_table_with_options;
+
 typedef struct {
     uint64_t count;
     const ib_field *columns;
     uint64_t type_count;
     const ib_nested_type *types;
 } ib_table_schema;
+
+/* Optional read-only SQL services. Copy the host table during startup.
+   Use it only during callbacks, including initialization. The byte length
+   excludes the terminator. Zero the result before each call and invoke its
+   release function once if set, even on failure. Neither input is retained.
+   Catalog writes NUL-separated database names, current first, terminated
+   by two NUL bytes. It returns 1 on success, 0 if unavailable, or -1 if the
+   names cannot be represented in the supplied buffer. */
+typedef struct {
+    uint64_t count;
+    ib_table_schema schema;
+    const ib_vector *columns;
+    void (*release)(void *);
+    void *owner;
+} ib_query_result;
+typedef struct {
+    uint64_t size;
+    void *user;
+    int32_t (*query)(void *user, const char *sql, uint64_t length, ib_query_result *result, char error[IB_ERROR_SIZE]);
+    int32_t (*catalog)(void *user, char *out, uint64_t capacity);
+    /* Bind a single read-only statement without executing it. */
+    int32_t (*describe)(void *user, const char *sql, uint64_t length, ib_query_result *result, char error[IB_ERROR_SIZE]);
+    /* Parse WKT and return a single BLOB column with one ISO WKB value. */
+    int32_t (*geometry)(void *user, const char *wkt, uint64_t length, ib_query_result *result, char error[IB_ERROR_SIZE]);
+} ib_host;
+const ib_extension *iceblood_extension_init_host_v1(uint64_t abi, const char *config,
+                                                    char error[IB_ERROR_SIZE], const ib_host *host);
 
 /* Startup only. config is an optional argument, empty by default.
    The descriptor, functions and user data remain live until close(user). */

@@ -1,4 +1,6 @@
 #include "types.hpp"
+#include "aliases.hpp"
+#include "crs.hpp"
 #include "packed.h"
 #include <atomic>
 #include <type_traits>
@@ -17,9 +19,14 @@ constexpr Leaf leaves[] = {
     {IB_UBIGINT,31,8}, {IB_TIMESTAMPTZ,32,9}, {IB_TIMESTAMPTZ_NS,33,9},
     {IB_UHUGEINT,49,203}, {IB_HUGEINT,50,204}, {IB_UUID,54,204}
 };
-constexpr uint8_t decimal_id = 21, struct_id = 100, list_id = 101, map_id = 102;
-constexpr uint8_t decimal_info = 2, list_info = 4, struct_info = 5;
+constexpr uint8_t decimal_id = 21, geometry_id = 60, struct_id = 100, list_id = 101, map_id = 102;
+constexpr uint8_t decimal_info = 2, list_info = 4, struct_info = 5, any_info = 10, geo_info = 13;
 struct Decimal { uint8_t width, scale; };
+using CRS = crs::Definition;
+struct AnyParameters {
+    LogicalType target;
+    uint64_t score;
+};
 using Fields = std::vector<std::pair<std::string, LogicalType>>;
 static_assert(sizeof(Fields::value_type) == 40);
 
@@ -35,7 +42,7 @@ Leaf leaf(uint64_t ib) {
 }
 }
 
-uint8_t physical_type(uint64_t ib) { return leaf(ib).physical; }
+uint8_t physical_type(uint64_t ib) { return ib == IB_JSON ? 200 : leaf(ib).physical; }
 
 // The ABI puts an intrusive counter after the four tag bytes. The
 // destructor for the last reference belongs to the allocating module.
@@ -52,6 +59,7 @@ struct TypeInfo {
     virtual void serialize(void *) const { throw std::runtime_error("C++ type serialization unsupported"); }
     virtual std::unique_ptr<TypeInfo> clone() const {
         auto copy = std::make_unique<TypeInfo>(kind, id, physical);
+        copy->alias = alias;
         copy->refs = 0; // unadopted
         return copy;
     }
@@ -66,6 +74,7 @@ template<class T> struct Parameterized : TypeInfo {
         : TypeInfo(kind, id, physical), param(std::move(param)) {}
     std::unique_ptr<TypeInfo> clone() const override {
         auto copy = std::make_unique<Parameterized>(kind, id, physical, param);
+        copy->alias = alias;
         copy->refs = 0;
         return copy;
     }
@@ -86,6 +95,14 @@ bool TypeInfo::equal(const TypeInfo *other) const {
     if (this == other) return true;
     if (id != other->id || alias != other->alias || extension != other->extension) return false;
     if (kind != other->kind) return false;
+    if (kind == any_info) {
+        const auto &a = param<AnyParameters>(this), &b = param<AnyParameters>(other);
+        return a.score == b.score && a.target == b.target;
+    }
+    if (kind == geo_info) {
+        const auto &a = param<CRS>(this), &b = param<CRS>(other);
+        return a.kind == b.kind && a.definition == b.definition;
+    }
     if (kind == decimal_info) {
         auto a = param<Decimal>(this), b = param<Decimal>(other);
         return a.width == b.width && a.scale == b.scale;
@@ -121,6 +138,37 @@ LogicalType::~LogicalType() {
 }
 uint8_t LogicalType::id() const { return info->id; }
 uint8_t LogicalType::physical() const { return info->physical; }
+const std::string &LogicalType::alias() const { return info->alias; }
+bool LogicalType::has_extension() const { return info->extension != nullptr; }
+void LogicalType::set_alias(std::string name) {
+    if (name == info->alias) return;
+    // Shared type information, including builtin types, is immutable.
+    auto copy = info->kind ? info->clone() : std::make_unique<TypeInfo>(1, id(), physical());
+    copy->alias = std::move(name);
+    copy->id = id();
+    copy->physical = physical();
+    copy->refs = 1;
+    *this = LogicalType(copy.release());
+}
+const std::string &LogicalType::crs() const {
+    static const std::string empty;
+    if (id() != geometry_id || info->kind <= 1) return empty;
+    if (info->kind != geo_info) throw std::runtime_error("invalid C++ geometry type");
+    const auto &c = param<CRS>(info);
+    if (c.kind > 4 || (c.kind == 0) != c.definition.empty()) throw std::runtime_error("invalid C++ geometry CRS");
+    return c.definition;
+}
+bool is_any(const LogicalType &type) {
+    if (type.id() != any_id) return false;
+    if (type.physical() == 255 && type.alias().empty() && !type.has_extension()) {
+        if (!type.info->kind) return true;
+        if (type.info->kind == any_info) {
+            const auto &p = param<AnyParameters>(type.info);
+            if (p.target.info && p.target.id() == any_id && !p.target.info->kind && p.score == 5) return true;
+        }
+    }
+    throw std::runtime_error("unsupported constrained C++ ANY parameter");
+}
 LogicalType LogicalType::child() const {
     if (info->kind != list_info) throw std::runtime_error("expected a list or map");
     return param<LogicalType>(info);
@@ -131,6 +179,7 @@ LogicalType LogicalType::child(size_t index) const {
 }
 
 LogicalType pointer_type() { return LogicalType(new TypeInfo(0, 51, 8)); }
+LogicalType type_type() { return LogicalType(new TypeInfo(0, 6, 200)); }
 LogicalType copy_type(const void *logical) {
     if (!logical || !at<TypeInfo *>(logical)) throw std::runtime_error("missing C++ logical type");
     return at<LogicalType>(logical);
@@ -142,21 +191,14 @@ LogicalType structure(Fields fields) {
     return LogicalType(new Parameterized<Fields>(struct_info, struct_id, 24, std::move(fields)));
 }
 
-// An alias can specify the encoding or constraints of a value. Matching its
-// physical lane does not make it interchangeable with the underlying type.
-void check_metadata(const TypeInfo &t) {
-    if (!t.alias.empty()) {
-        std::string name = t.alias.substr(0, 128);
-        for (char &c : name)
-            if (static_cast<unsigned char>(c) < 32 || c == 127) c = '?';
-        throw std::runtime_error("unsupported C++ type alias " + name);
-    }
-    if (t.extension) throw std::runtime_error("unsupported C++ extension type metadata");
-}
+uint64_t decode(Module &, const LogicalType &, size_t, size_t &);
 
-uint64_t decode(Module &m, const TypeInfo *t, size_t depth, size_t &nodes) {
-    if (!t || ++nodes > 4096) throw std::runtime_error("invalid or oversized C++ type");
-    check_metadata(*t);
+uint64_t storage_type(Module &m, const LogicalType &logical, size_t depth, size_t &nodes) {
+    auto *t = logical.info;
+    if (t->id == geometry_id && t->physical == 200) {
+        if (depth >= 32 || ++nodes > 4096) throw std::runtime_error("oversized C++ geometry type");
+        return m.shape(IB_GEOMETRY, {{logical.crs(), IB_BLOB}});
+    }
     for (auto type : leaves)
         if (t->id == type.id && t->physical == type.physical && t->kind <= 1) return type.ib;
     if (t->id == decimal_id && t->kind == decimal_info) {
@@ -166,16 +208,18 @@ uint64_t decode(Module &m, const TypeInfo *t, size_t depth, size_t &nodes) {
     }
     if (depth >= 32) throw std::runtime_error("C++ type nesting exceeds 32 levels");
     if ((t->id == list_id || t->id == map_id) && t->physical == 23 && t->kind == list_info) {
-        auto *element = param<LogicalType>(t).info;
-        if (t->id == list_id) return m.shape(IB_LIST, {{"", decode(m, element, depth + 1, nodes)}});
+        const auto &child = param<LogicalType>(t);
+        if (t->id == list_id) return m.shape(IB_LIST, {{"", decode(m, child, depth + 1, nodes)}});
+        auto *element = child.info;
         // A map has a synthetic struct per entry, absent from Iceblood's shape graph.
         if (!element || element->id != struct_id || element->kind != struct_info ||
             element->physical != 24 || param<Fields>(element).size() != 2)
             throw std::runtime_error("invalid C++ map entry");
-        check_metadata(*element);
+        if (!child.alias().empty() || child.has_extension())
+            throw std::runtime_error("unsupported C++ map entry metadata");
         auto &fields = param<Fields>(element);
-        return m.shape(IB_MAP, {{"", decode(m, fields[0].second.info, depth + 1, nodes)},
-                                {"", decode(m, fields[1].second.info, depth + 1, nodes)}});
+        return m.shape(IB_MAP, {{"", decode(m, fields[0].second, depth + 1, nodes)},
+                                {"", decode(m, fields[1].second, depth + 1, nodes)}});
     }
     if (t->id == struct_id && t->physical == 24 && t->kind == struct_info) {
         const auto &fields = param<Fields>(t);
@@ -184,20 +228,37 @@ uint64_t decode(Module &m, const TypeInfo *t, size_t depth, size_t &nodes) {
         for (const auto &[name, type] : fields) {
             if (name.empty() || name.size() > 4095 || name.find('\0') != std::string::npos)
                 throw std::runtime_error("invalid C++ struct field name");
-            children.emplace_back(name, decode(m, type.info, depth + 1, nodes));
+            children.emplace_back(name, decode(m, type, depth + 1, nodes));
         }
         return m.shape(IB_STRUCT, children);
     }
     throw std::runtime_error("unsupported C++ logical type " + std::to_string(t->id));
 }
+
+uint64_t decode(Module &m, const LogicalType &type, size_t depth, size_t &nodes) {
+    if (!type.info || ++nodes > 4096) throw std::runtime_error("invalid or oversized C++ type");
+    return alias_type(m, type, storage_type(m, type, depth, nodes));
+}
+
+LogicalType geometry(const std::string &definition) {
+    if (definition.empty()) return LogicalType(new TypeInfo(0, geometry_id, 200));
+    auto metadata = crs::Reader(definition).read();
+    return LogicalType(new Parameterized<CRS>(geo_info, geometry_id, 200, std::move(metadata)));
+}
 }
 
 uint64_t read_type(Module &m, const void *logical) {
     size_t nodes = 0;
-    return decode(m, logical ? at<TypeInfo *>(logical) : nullptr, 0, nodes);
+    return decode(m, copy_type(logical), 0, nodes);
 }
 
 LogicalType make_type(const Module &m, uint64_t ib) {
+    if (ib == IB_ANY) return LogicalType(new TypeInfo(0, any_id, 255));
+    if (ib == IB_JSON) {
+        LogicalType json(new TypeInfo(1, 25, 200));
+        json.info->alias = "JSON";
+        return json;
+    }
     if (ib < IB_NESTED(0)) {
         auto t = leaf(ib);
         if (t.id == decimal_id) {
@@ -207,6 +268,13 @@ LogicalType make_type(const Module &m, uint64_t ib) {
         return LogicalType(new TypeInfo(0, t.id, t.physical));
     }
     const auto &s = m.shapes.at(ib - IB_NESTED(0));
+    if (s.kind == IB_GEOMETRY) {
+        if (s.count != 1 || !s.fields || !s.fields[0].name || s.fields[0].type != IB_BLOB)
+            throw std::runtime_error("invalid C++ geometry descriptor");
+        return geometry(s.fields[0].name);
+    }
+    // GEOGRAPHY packages may use a custom S2 encoding instead of WKB.
+    if (s.kind == IB_GEOGRAPHY) throw std::runtime_error("unsupported C++ GEOGRAPHY input");
     if (s.kind == IB_LIST)
         return LogicalType(new Parameterized<LogicalType>(list_info, list_id, 23, make_type(m, s.fields[0].type)));
     Fields fields;
@@ -359,6 +427,7 @@ struct Unpack {
 }
 
 Value make_value(const LogicalType &type, const ib_vector &arg, uint64_t row) {
+    require(type.id() != any_id && arg.type != IB_ANY);
     Value v{type};
     require(arg.valid && arg.valid[row] <= 1);
     if (!arg.valid[row]) return v;

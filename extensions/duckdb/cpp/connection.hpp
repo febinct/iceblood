@@ -1,0 +1,23 @@
+#pragma once
+#include "types.hpp"
+
+namespace ibcpp {
+// The response owns the columns, strings and shape descriptors.
+class Query {
+    struct Response {
+        ib_query_result result{};
+        ~Response() { if (result.release) result.release(result.owner); }
+    } response;
+    Module schema;
+public:
+    explicit Query(const std::string &sql);
+    Query(const Query &) = delete;
+    Query &operator=(const Query &) = delete;
+    std::vector<std::string> names;
+    std::vector<LogicalType> types;
+    const ib_query_result &data() const { return response.result; }
+    uint64_t count() const { return data().count; }
+    Value value(uint64_t column, uint64_t row) const;
+    void *chunk(uint64_t offset, uint64_t count) const;
+};
+}

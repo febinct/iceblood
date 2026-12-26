@@ -32,25 +32,26 @@ void descriptor() {
     Pair p;
     {
         const ib_field member{"child", IB_BIGINT};
-        const ib_nested_type type{IB_STRUCT, 1, &member};
+        const ib_field crs{"EPSG:4326", IB_BLOB}, unknown{"", IB_BLOB};
+        const ib_nested_type types[]{{IB_STRUCT, 1, &member}, {IB_GEOMETRY, 1, &crs}, {IB_GEOGRAPHY, 1, &unknown}};
         const ib_field column{"items", IB_NESTED(0)};
-        const uint64_t args[]{IB_BIGINT, IB_VARCHAR};
+        const uint64_t args[]{IB_BIGINT, IB_ANY};
         const char *names[]{nullptr, "label"};
-        ib_dynamic_table dynamic{1, names, &p, 2};
+        ib_table_with_options dynamic{{1, names, &p, 2}, 2};
         ib_table fixed{&column, &p};
         auto callback = [](ib_call *) -> int32_t { return 1; };
         ib_function f[] = {
-            {"rows", IB_TABLE, 2, args, 0, IB_DYNAMIC_SCHEMA, &dynamic, callback, 16,
+            {"rows", IB_TABLE, 2, args, 0, IB_DYNAMIC_SCHEMA | IB_TYPED_OPTIONS, &dynamic.base, callback, 16,
              callback, callback, nullptr, nullptr, callback},
             {"items", IB_TABLE, 0, nullptr, 1, 0, &fixed, nullptr, 8,
              callback, callback, nullptr, nullptr, callback},
         };
         ib_extension_with_types ext{
-            {IB_ABI_V1, sizeof(ext), "test", "1.0", 2, f, &p, nullptr}, 1, &type};
+            {IB_ABI_V1, sizeof(ext), "test", "1.0", 2, f, &p, nullptr}, 3, types};
         send_load(p.fd[0], {}, &ext.base);
         Reply reply;
         reply.handle = 42;
-        reply.schema = {1, &column, 1, &type};
+        reply.schema = {1, &column, 3, types};
         send_reply(p.fd[0], reply);
     }
     Storage load;
@@ -59,11 +60,15 @@ void descriptor() {
     std::vector<uint64_t> callbacks;
     receive_load(p.fd[1], error, ext, callbacks, load);
     assert(error.empty() && ext.base.size == sizeof(ext) && ext.base.count == 2);
-    assert(ext.base.user == nullptr && ext.type_count == 1 && ext.types[0].kind == IB_STRUCT);
+    assert(ext.base.user == nullptr && ext.type_count == 3 && ext.types[0].kind == IB_STRUCT);
+    assert(ext.types[1].kind == IB_GEOMETRY && ext.types[1].fields[0].type == IB_BLOB);
+    assert(!std::strcmp(ext.types[1].fields[0].name, "EPSG:4326"));
     auto &fn = ext.base.functions[0];
+    assert(fn.args[0] == IB_BIGINT && fn.flags == (IB_DYNAMIC_SCHEMA | IB_TYPED_OPTIONS));
+    assert(static_cast<const ib_table_with_options *>(fn.user)->options == 2);
     auto t = static_cast<const ib_dynamic_table *>(fn.user);
     assert(!t->user && t->positional == 1 && t->optional == 2);
-    assert(!t->names[0] && !std::strcmp(t->names[1], "label") && fn.args[1] == IB_VARCHAR);
+    assert(!t->names[0] && !std::strcmp(t->names[1], "label") && fn.args[1] == IB_ANY);
     assert(!fn.scalar && callbacks[0] == (bit(Op::Scalar) | bit(Op::Init) | bit(Op::Update) | bit(Op::Destroy)));
     auto fixed = static_cast<const ib_table *>(ext.base.functions[1].user);
     assert(!fixed->user && fixed->columns[0].type == IB_NESTED(0));
@@ -72,16 +77,19 @@ void descriptor() {
     receive_reply(p.fd[1], reply, bind);
     assert(reply.handle == 42 && !std::strcmp(reply.schema.columns[0].name, "items"));
     assert(!std::strcmp(reply.schema.types[0].fields[0].name, "child"));
+    assert(reply.schema.type_count == 3 && reply.schema.types[2].kind == IB_GEOGRAPHY);
+    assert(!std::strcmp(reply.schema.types[2].fields[0].name, ""));
 }
 
 static bool variable(uint64_t type) {
-    return type == IB_VARCHAR || type == IB_UUID || type == IB_BLOB || type == IB_NESTED(1023);
+    return type == IB_VARCHAR || type == IB_JSON || type == IB_UUID || type == IB_BLOB || type == IB_NESTED(1023);
 }
 
 void vectors() {
     Pair p;
     std::vector<ib_field> fields;
     for (uint64_t type = IB_BOOL; type <= IB_INTERVAL; ++type) fields.push_back({nullptr, type});
+    fields.push_back({nullptr, IB_JSON});
     fields.push_back({nullptr, IB_NESTED(1023)});
     fields.push_back({nullptr, IB_DECIMAL(38, 9)});
     Storage source;
@@ -136,6 +144,269 @@ void vectors() {
     }
 }
 
+void supplemental() {
+    const ib_field crs{"EPSG:4326", IB_BLOB};
+    const ib_nested_type geometry{IB_GEOMETRY, 1, &crs};
+    ib_extension_with_types module{};
+    module.base.size = sizeof(module);
+    module.types = &geometry;
+    module.type_count = 1;
+    const uint64_t args[]{IB_NESTED(0), IB_ANY};
+    ib_function fn{};
+    fn.argc = 2;
+    fn.args = args;
+    Pair p;
+    {
+        // Zero-row aggregate bind. The struct contains both a registered
+        // geometry and a forward reference to a call-local list.
+        ib_field fields[]{{"geom", IB_NESTED(0)}, {"items", IB_NESTED(2)}};
+        ib_field child{nullptr, IB_JSON};
+        ib_nested_type extra[]{{IB_STRUCT, 2, fields}, {IB_LIST, 1, &child}};
+        ib_vector inputs[]{{IB_NESTED(0), nullptr, nullptr}, {IB_NESTED(1), nullptr, nullptr}};
+        send_request(p.fd[0], Request{Op::Init, 0, 0, 0, 0, 2, inputs, {}, 2, extra});
+    }
+    Request r;
+    Storage storage;
+    if (!receive_request(p.fd[1], r, storage)) throw std::runtime_error("unexpected EOF");
+    validate_arguments(r, fn, module.base);
+    assert(!r.count && r.type_count == 2 && r.types[1].fields[0].type == IB_JSON);
+    assert(r.types[0].fields[0].type == IB_NESTED(0) && r.args[1].type == IB_NESTED(1));
+    assert(!std::strcmp(r.types[0].fields[1].name, "items"));
+    r.type_count = 1;
+    rejects([&] { validate_arguments(r, fn, module.base); }); // dangling forward reference
+    r.type_count = 1024;
+    rejects([&] { validate_arguments(r, fn, module.base); }); // combined registry limit
+    ib_field child{nullptr, IB_NESTED(1)};
+    ib_nested_type shape{IB_LIST, 1, &child};
+    r.type_count = 1;
+    r.types = &shape;
+    rejects([&] { validate_arguments(r, fn, module.base); }); // cycle
+    child.type = IB_ANY;
+    rejects([&] { validate_arguments(r, fn, module.base); }); // unresolved child
+    shape.kind = IB_GEOMETRY;
+    child.type = IB_BLOB;
+    rejects([&] { validate_arguments(r, fn, module.base); }); // missing CRS field name
+    std::vector<ib_field> links(32);
+    std::vector<ib_nested_type> lists(32);
+    for (size_t i = 0; i < lists.size(); ++i) {
+        links[i] = {nullptr, ib_nested_type_id(i)};
+        lists[i] = {IB_LIST, 1, &links[i]};
+    }
+    r.types = lists.data();
+    r.type_count = 31;
+    validate_arguments(r, fn, module.base);
+    r.type_count = 32;
+    rejects([&] { validate_arguments(r, fn, module.base); }); // registered child makes depth 33
+    ib_field pair[]{{nullptr, IB_NESTED(2)}, {nullptr, IB_NESTED(2)}};
+    std::vector<ib_field> leaves(2047, {"leaf", IB_INTEGER});
+    ib_nested_type repeated[]{{IB_MAP, 2, pair}, {IB_STRUCT, leaves.size(), leaves.data()}};
+    r.types = repeated;
+    r.type_count = 2;
+    rejects([&] { validate_arguments(r, fn, module.base); }); // 1 + 2 * 2048 nodes
+}
+
+void catalogs() {
+    ib_host host{};
+    assert(read_catalog(host).empty());
+    std::string list;
+    host.user = &list;
+    host.catalog = [](void *p, char *out, uint64_t capacity) -> int32_t {
+        auto &value = *static_cast<std::string *>(p);
+        if (value.empty()) return 0;
+        if (value.size() > capacity) return -1;
+        std::memcpy(out, value.data(), value.size());
+        return 1;
+    };
+    assert(read_catalog(host).empty());
+    list.assign("live\0\0", 6);
+    assert(read_catalog(host) == "live");
+    list.pop_back();
+    rejects([&] { read_catalog(host); }); // single terminator
+    list.assign(4096, 'x');
+    list.append(2, '\0');
+    rejects([&] { read_catalog(host); });
+    list.clear();
+    for (size_t i = 0; i < 16; ++i) {
+        list.append(i == 15 ? 4094 : 4095, char('a' + i));
+        list.push_back('\0');
+    }
+    list.push_back('\0');
+    assert(list.size() == 65536);
+    Request request;
+    request.catalog = read_catalog(host);
+    assert(request.catalog == list.substr(0, 65534));
+    Pair p;
+    std::thread sender([&] { send_request(p.fd[0], request); });
+    Request received;
+    Storage storage;
+    if (!receive_request(p.fd[1], received, storage)) throw std::runtime_error("unexpected EOF");
+    sender.join();
+    assert(received.catalog == request.catalog);
+    list.insert(list.size() - 2, 1, 'z');
+    rejects([&] { read_catalog(host); });
+    request.catalog.push_back('z');
+    rejects([&] { encode(request); });
+    request.catalog.assign("live\0", 5);
+    rejects([&] { encode(request); });
+}
+
+void queries() {
+    Pair p;
+    int releases = 0;
+    ib_host host{};
+    host.size = sizeof(host);
+    host.user = &releases;
+    host.query = [](void *user, const char *sql, uint64_t length, ib_query_result *out, char *error) -> int32_t {
+        assert(!out->owner && !out->release && !out->columns);
+        out->owner = user;
+        out->release = [](void *p) { ++*static_cast<int *>(p); };
+        std::string statement(sql, length);
+        if (statement == "bad") {
+            std::strcpy(error, "host SQL error");
+            return 0;
+        }
+        static const ib_field fields[]{{"k", IB_BIGINT}, {"v", IB_JSON}};
+        static int64_t numbers[]{-12, 34};
+        static uint8_t valid[]{1, 1}, some[]{0, 1};
+        static ib_string strings[]{{nullptr, UINT64_MAX}, {"[23]", 4}};
+        static ib_vector columns[]{{IB_BIGINT, numbers, valid}, {IB_JSON, strings, some}};
+        out->columns = columns;
+        out->schema = {2, fields, 0, nullptr};
+        if (statement == "oversize") out->count = UINT64_MAX;
+        else if (statement == "empty") out->count = 0;
+        else {
+            assert(statement == "select k, v from t");
+            out->count = 2;
+        }
+        return 1;
+    };
+    std::thread worker([&] {
+        int fd = p.fd[1];
+        ib_query_result result{};
+        assert(!has_query_host() && catalog().empty());
+        rejects([&] { query("empty", result); });
+        {
+            QueryScope scope(fd);
+            assert(has_query_host() && catalog().empty());
+            query("empty", result);
+            assert(result.schema.count == 2 && !result.count && result.columns[0].type == IB_BIGINT);
+            result.release(result.owner);
+            ib_function fn{};
+            ib_extension ext{IB_ABI_V1, sizeof(ext), "test", "1", 1, &fn, nullptr, nullptr};
+            send_load(fd, {}, &ext);
+        }
+        Request request;
+        Storage storage;
+        if (!receive_request(fd, request, storage)) throw std::runtime_error("unexpected EOF");
+        assert(request.op == Op::Init && request.argc == 2 && !request.count);
+        assert(request.args[0].type == IB_INTEGER && request.args[1].type == IB_JSON);
+        {
+            QueryScope scope(fd, request.catalog);
+            assert(catalog() == std::string("live\0warehouse", 14));
+            ib_query_result failed{};
+            rejects([&] { query(std::string(1048577, 'x'), failed); });
+            rejects([&] { query(std::string("bad\0sql", 7), failed); });
+            rejects([&] { query("oversize", failed); });
+            try {
+                query("bad", failed);
+                throw std::logic_error("host error lost");
+            } catch (const std::runtime_error &e) {
+                assert(!std::strcmp(e.what(), "host SQL error"));
+            }
+            assert(!failed.release && !failed.owner);
+            ib_query_result rows{};
+            query("select k, v from t", rows);
+            assert(rows.count == 2 && rows.schema.count == 2);
+            assert(!std::strcmp(rows.schema.columns[1].name, "v"));
+            assert(static_cast<int64_t *>(rows.columns[0].data)[0] == -12);
+            assert(!rows.columns[1].valid[0] && rows.columns[1].valid[1]);
+            auto value = static_cast<ib_string *>(rows.columns[1].data)[1];
+            assert(value.size == 4 && !std::memcmp(value.data, "[23]", 4));
+            rows.release(rows.owner);
+        }
+        assert(!has_query_host() && catalog().empty());
+        send_reply(fd, Reply{{}, 123});
+    });
+    Storage load;
+    ib_extension_with_types ext{};
+    std::vector<uint64_t> callbacks;
+    std::string error;
+    receive_load(p.fd[0], error, ext, callbacks, load, &host);
+    assert(error.empty() && releases == 1);
+    ib_vector types[]{{IB_INTEGER, nullptr, nullptr}, {IB_JSON, nullptr, nullptr}};
+    send_request(p.fd[0], Request{Op::Init, 0, 0, 0, 0, 2, types, std::string("live\0warehouse", 14)});
+    Storage storage;
+    Reply reply;
+    receive_reply(p.fd[0], reply, storage, &host);
+    worker.join();
+    assert(releases == 4 && reply.error.empty() && reply.handle == 123);
+}
+
+void geometry_calls() {
+    Pair p;
+    int releases = 0;
+    ib_host host{};
+    host.user = &releases;
+    host.geometry = [](void *user, const char *text, uint64_t size, ib_query_result *out, char *error) -> int32_t {
+        out->owner = user;
+        out->release = [](void *p) { ++*static_cast<int *>(p); };
+        static const ib_field field{"wkb", IB_BLOB};
+        static const char point[21]{1, 1}; // little-endian POINT (0 0)
+        static ib_string data{point, sizeof(point)};
+        static uint8_t valid = 1;
+        static ib_vector column{IB_BLOB, &data, &valid};
+        std::string wkt(text, size);
+        if (wkt == "bad") {
+            std::strcpy(error, "WKT parse failed");
+            return 0;
+        }
+        column.type = wkt == "wrong type" ? IB_VARCHAR : IB_BLOB;
+        valid = wkt != "null";
+        out->schema = {1, &field, 0, nullptr};
+        out->columns = &column;
+        out->count = wkt == "empty" ? 0 : 1;
+        if (size > (1u << 20)) assert(wkt.substr(1u << 20) == "POINT (0 0)");
+        return 1;
+    };
+    std::thread worker([&] {
+        rejects([&] { geometry("POINT (0 0)"); });
+        QueryScope scope(p.fd[1]);
+        rejects([&] { geometry("POINT (0 0)"); }); // older host
+        send_reply(p.fd[1], {});
+        rejects([&] { geometry(std::string("x\0y", 3)); });
+        try {
+            geometry("bad");
+            throw std::logic_error("geometry error lost");
+        } catch (const std::runtime_error &e) {
+            assert(!std::strcmp(e.what(), "WKT parse failed"));
+        }
+        for (auto text : {"wrong type", "null", "empty"}) rejects([&] { geometry(text); });
+        auto wkb = geometry(std::string(1u << 20, ' ') + "POINT (0 0)");
+        assert(wkb == std::string("\1\1", 2) + std::string(19, '\0'));
+        send_reply(p.fd[1], {});
+    });
+    Reply reply;
+    Storage first, second;
+    host.size = offsetof(ib_host, geometry);
+    receive_reply(p.fd[0], reply, first, &host);
+    assert(!releases);
+    host.size = sizeof(host);
+    receive_reply(p.fd[0], reply, second, &host);
+    worker.join();
+    assert(releases == 5);
+}
+
+void query_disconnect() {
+    Pair p;
+    QueryScope scope(p.fd[1]);
+    // A truncated result makes the stream unusable even if the package
+    // catches the query exception and tries to return a successful reply.
+    shutdown(p.fd[0], SHUT_WR);
+    ib_query_result result{};
+    rejects([&] { query("select 1", result); });
+    rejects([&] { send_reply(p.fd[1], Reply{}); });
+}
+
 void failures() {
     Pair p;
     Reply result;
@@ -157,6 +428,9 @@ void failures() {
     rejects([&] { receive_load(p.fd[1], error, decoded, callbacks, load); });
     rejects([&] { storage.allocate(IB_HUGEINT, UINT64_MAX); });
     rejects([&] { storage.allocate(IB_NESTED(1024), 1); });
+    rejects([&] { storage.allocate(IB_ANY, 1); }); // signature only
+    rejects([&] { storage.allocate(IB_GEOMETRY, 1); }); // descriptor kinds, never slot types
+    rejects([&] { storage.allocate(IB_GEOGRAPHY, 1); });
     rejects([&] { storage.allocate(0x10102, 1); }); // scale greater than precision
     for (size_t n : {1, 8, 12}) {
         Pair partial;
@@ -182,5 +456,10 @@ void failures() {
 int main() {
     descriptor();
     vectors();
+    supplemental();
+    catalogs();
+    queries();
+    geometry_calls();
+    query_disconnect();
     failures();
 }

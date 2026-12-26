@@ -27,9 +27,35 @@ pub fn extension_type(kind: u64) -> Type {
         21 => .Whole(.I128),
         22 => .Vast,
         23 => .Interval,
+        extension.JSON => .Json,
         _ if kind >> 16 == 1 => .Decimal { precision: (kind >> 8 & 255).to_u32(), scale: (kind & 255).to_u32() },
         _ => .Null,
     }
+}
+
+/// Invert the primitive tag table while the original SQL widths are visible.
+pub fn extension_leaf(t: Type) -> Option<u64> {
+    if t is .Decimal { precision, scale } {
+        if precision == 0 || precision > 38 || scale > precision { return .None }
+        return .Some(0x10000 | (precision.to_u64() << 8) | scale.to_u64())
+    }
+    if t is .Collated(_) { return .Some(4) }
+    if t == .Json { return .Some(extension.JSON) }
+    for kind in 1..24 { if extension_type(kind) == t { return .Some(kind) } }
+    .None
+}
+
+/// An extension identifier cannot contain a space. Keep the concrete tags in
+/// the expression key so identical registers at different SQL widths cannot
+/// share one scalar result. Only calls with ANY need the suffix.
+pub fn extension_signature(name: str, inputs: extension.Inputs) -> str {
+    if inputs.kinds.len() == 0 { name.clone() } else { "$name ${std.json.encode(inputs)}" }
+}
+
+priv fn scalar_inputs(signature: str) -> extension.Inputs fails { Error } {
+    let at: u64 = signature.find(" ") ?? signature.len()
+    if at == signature.len() { return extension.Inputs {} }
+    std.json.decode<extension.Inputs>(signature[at + 1..]) catch { _ => fail wrong("invalid extension signature") }
 }
 
 /// Each input is live in the engine, the dispatch request and the native frame.
@@ -112,6 +138,8 @@ priv fn compile_scalar(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     let rs: Vec<u32> = []
     let args: Vec<TextArg> = []
     let last: u64 = e.args.len() - 1
+    let inputs = scalar_inputs(e.s)?
+    if inputs.kinds.len() != 0 && inputs.kinds.len() != last { fail wrong("invalid extension signature") }
     for a in e.args[0..last] {
         let r: u32 = c.expr(a)?
         let m: Meta = c.p.meta[r.to_u64()]
@@ -120,7 +148,7 @@ priv fn compile_scalar(mut c: Compiler, e: Ex) -> u32 fails { Error } {
         rs.push(r)
     }
     rs.push(if c.active is .Some(r) { r } else { c.expr(e.args[last])? })
-    let call = TextCall { op: .Plain(e.op), args: move args, typ: e.typ, v: e.v, w: if c.row_errors { 1 } else { 0 }, s: [], out: 0 }
+    let call = TextCall { op: .Plain(e.op), args: move args, native_args: move inputs, typ: e.typ, v: e.v, w: if c.row_errors { 1 } else { 0 }, s: [], out: 0 }
     c.add_call(move call, rs)
 }
 
@@ -179,8 +207,9 @@ priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: I
     let args: Vec<extension.Column> = []
     let constants: u64 = 0
     for k in 0..call.args.len() {
-        let col = extension.Column { kind: extension.arg_kind(address, k) }
         let g: view TextArg = call.args[k]
+        let kind: u64 = if call.native_args.kinds.len() == 0 { extension.arg_kind(address, k) } else { call.native_args.kinds[k] }
+        let col = extension.Column { kind: kind }
         if g.v != 0 { constants |= 1u64 << k }
         let r: view Reg = w.regs[x.args[k].to_u64()]
         for i in rows {
@@ -190,6 +219,7 @@ priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: I
         }
         args.push(move col)
     }
+    extension.supply(mut args, call.native_args.shapes)
     let out: extension.Column = extension.scalar(address, args, rows.len(), most, constants) catch {
         extension.Error.Message { what } => {
             w.why = what.clone()

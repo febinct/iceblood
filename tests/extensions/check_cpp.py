@@ -11,10 +11,10 @@ import tempfile
 from check import HERE, cli, common
 
 
-def build(out, source="cpp_fixture.cpp"):
+def build(out, source="cpp_fixture.cpp", flags=()):
     cxx = shlex.split(os.environ.get("CXX", "c++"))
     subprocess.run([*cxx, "-std=c++17", "-D_GLIBCXX_USE_CXX11_ABI=1", "-Wall", "-Wextra", "-Werror",
-                    "-fPIC", "-fvisibility=hidden", "-shared", HERE / source, "-o", out], check=True)
+                    "-fPIC", "-fvisibility=hidden", "-shared", *flags, HERE / source, "-o", out], check=True)
 
 
 def package(path, platform="linux_arm64", version="v2.0.1", abi="CPP"):
@@ -29,6 +29,8 @@ def package(path, platform="linux_arm64", version="v2.0.1", abi="CPP"):
 def queries(run):
     common(run, "cpp")
     run("select cpp_shift()", [(37,)])
+    run("select cpp_lists(['one', 'two']) as a, cpp_lists([1,2]) as b", [(101, 101)])
+    run("select cpp_lists(1::bigint)", error="expected a LIST argument")
     run("select sum(cpp_literal(-2::bigint, i)) from range(8193) t(i)", [(sum(range(8193)) - 2 * 8193,)])
     run("select cpp_literal(7::bigint, i) from range(1) t(i)", [(7,)])
     run("select cpp_literal(i, i) from range(1) t(i)", error="expected a bound constant")
@@ -39,9 +41,22 @@ def queries(run):
                  "(3, 'abcdefghijkl'), (4, 'abcdefghijklm')) t(i, s) order by i",
                  [("",), ("café",), (None,), ("abcdefghijkl",), ("abcdefghijklm",)])
     skipped = [line for line in result.stderr.splitlines() if "DuckDB partial:" in line]
-    if len(skipped) != 3 or not all(any(f"cppfixture: {name}:" in line for line in skipped)
-                                    for name in ("cpp_text", "cpp_options", "cpp_stable")):
+    expected = ("cpp_any", "cpp_ambiguous", "cpp_nested_choice", "cpp_stable")
+    if len(skipped) != len(expected) or not all(any(f"cppfixture: {name}:" in line for line in skipped)
+                                                for name in expected):
         raise AssertionError(f"unexpected partial registration warnings\n{result.stderr}")
+    run("select cpp_any(1::bigint) as a, cpp_any('abc'::varchar) as b, "
+        "cpp_any(null::double) as c, cpp_any(3::decimal(8,2)) as d",
+        [(777, 25, -23, 21)])
+    run("select cpp_any(s) from (values (1, 'x'), (2, null)) t(i, s) order by i", [(25,), (-25,)])
+    run("select cpp_any([1, 2]) as a, cpp_any({'x': ['text', null]}) as b", [(101, 100)])
+    run("select cpp_alias(3::bigint) as a, cpp_alias(i) as b from range(2) t(i) order by i", [(4, 1), (4, 2)])
+    run("select cpp_nested_choice({'outer_field': {'x': 42::bigint}})", [(1,)])
+    run("select cpp_any_sum(s) as a, cpp_any_sum(i) as b from (values (1::bigint, 'x'), (2, null)) t(i, s)",
+        [(25, 28)])
+    run("select cpp_any_sum(i::double) from range(0) t(i)", [(-23,)])
+    run("select cpp_any_sum(i::smallint) from range(8193) t(i)", [(8193 * 12,)])
+    run("select cpp_any_sum([i, i+1]) from range(3) t(i)", [(303,)])
     run("select hex(cpp_text('a' || chr(0) || 'bcdefghijkl'))", [("610062636465666768696A6B6C",)])
     result = run("select cpp_total(cpp_shift(case when i in (63,64,65,2047,2048) then null else i end)) "
                  "from range(8193) t(i)",
@@ -70,7 +85,11 @@ def queries(run):
     run("select * from cpp_options(2)", [(0,), (5,)])
     run("select * from cpp_options(2, stride := 7)", [(0,), (7,)])
     run("select * from cpp_options(2, stride := null::bigint)", [])
-    for option in ("untyped := 7", "missing := 3", "7"):
+    run("select * from cpp_options(2, untyped := 'text')", [(0,), (25,)])
+    run("select * from cpp_options(2, untyped := null::double)", [(0,), (-23,)])
+    run("select * from cpp_options(2, untyped := [2,4])", [(0,), (101,)])
+    run("select * from cpp_option_choice(2::bigint, untyped := 7::bigint)", [(0,), (14,)])
+    for option in ("missing := 3", "7"):
         run(f"select * from cpp_options(2, {option})", error="no overload")
     run("select * from cpp_steps()", [(0,), (2,), (4,)])
     run("select * from cpp_steps(count := 2)", [(0,), (2,)])
@@ -78,6 +97,9 @@ def queries(run):
     run("select * from cpp_steps(2, step := null::bigint)", [])
     run("select * from cpp_steps(null::bigint)", [])
     run("select * from cpp_steps(2, 4)", error="no overload")
+    run("select * from cpp_any_steps()", [(0,), (14,)])
+    run("select * from cpp_any_steps(step := 'text')", [(0,), (25,)])
+    run("select * from cpp_any_steps(step := null::double)", [(0,), (-23,)])
 
 
 def main():
@@ -103,6 +125,14 @@ def main():
                 raise AssertionError(f"opened incompatible extension for {key}\n{result.stderr}")
         package(fixture)
         queries(cli(args.iceblood, f"{bridge}={fixture}", lifecycle=("cpp",)))
+
+        from cpp_query import checks as query_checks
+        for patch in (0, 1):
+            connection = fixture.parent / str(patch) / "cppquery.duckdb_extension"
+            connection.parent.mkdir()
+            build(connection, "cpp_query.cpp", [f"-DIB_DUCKDB_PATCH={patch}"])
+            package(connection, version=f"v2.0.{patch}")
+            query_checks(args.iceblood, bridge, connection)
 
         from cpp_table import check_table
         from cpp_fault import checks as fault_checks

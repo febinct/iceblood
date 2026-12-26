@@ -1,6 +1,7 @@
 #include "vectors.hpp"
 #include "context.hpp"
 #include "types.hpp"
+#include "wire.hpp"
 #include <algorithm>
 #include <deque>
 #include <optional>
@@ -416,13 +417,26 @@ Value Buffer::get(const LogicalType &type, uint64_t index) const {
 
 void Buffer::set(const LogicalType &type, uint64_t index, const Value &v) {
     uint64_t i = row(index);
-    validity().set(i, !v.is_null);
     if (v.is_null) {
+        validity().set(i, false);
         if (kind == structure)
             for (auto &f : fields()) f.buffer->set(f.type, i, v);
         return;
     }
-    require(type == v.type, "C++ extension vector value needs a cast");
+    if (!(type == v.type)) {
+        // SetValue can supply a VARCHAR for the declared text alias. A
+        // GEOMETRY vector instead needs the engine's WKT parser, even
+        // though the two physical lanes are both string_t.
+        bool text = kind == strings && v.type.id() == 25 && v.type.alias().empty() &&
+                    !v.type.has_extension() && !type.has_extension();
+        if (text && type.id() == 60 && type.alias().empty()) {
+            auto wkb = ipc::geometry(v.bytes());
+            static_cast<Lanes *>(this)->put_text(i, wkb.data(), wkb.size());
+            validity().set(i, true);
+            return;
+        }
+        require(text && type.id() == 25 && !type.alias().empty(), "C++ extension vector value needs a cast");
+    }
     if (kind == strings) {
         auto &s = v.bytes();
         static_cast<Lanes *>(this)->put_text(i, s.data(), s.size());
@@ -448,6 +462,7 @@ void Buffer::set(const LogicalType &type, uint64_t index, const Value &v) {
         require(width == at<uint64_t>(this, 96), "invalid C++ extension value width");
         std::memcpy(static_cast<char *>(data()) + i * width, &v.data, width);
     }
+    validity().set(i, true);
 }
 
 Ref Buffer::flatten(const LogicalType &t) const {
@@ -632,7 +647,8 @@ void store(ib_call &call, ib_vector &out, uint64_t j, const Vector &src, uint64_
     auto &b = *v.buffer;
     out.valid[j] = b.validity().valid(i);
     if (!out.valid[j]) return;
-    if (out.type == IB_VARCHAR || out.type == IB_BLOB || out.type == IB_UUID || out.type >= IB_NESTED(0)) {
+    if (out.type == IB_VARCHAR || out.type == IB_JSON || out.type == IB_BLOB || out.type == IB_UUID ||
+        out.type >= IB_NESTED(0)) {
         auto &r = Result::owner(call);
         auto &s = r.strings.emplace_back();
         pack(v, i, s, false, false);
@@ -676,12 +692,16 @@ Chunk::Chunk(const std::vector<Value> &values) : impl(std::make_unique<Impl>(1))
     }
 }
 
-Chunk::Chunk(const Module &m, const ib_vector *inputs, uint64_t argc, uint64_t n, uint64_t offset, uint64_t constants)
+Chunk::Chunk(const Module &m, const ib_vector *inputs, uint64_t argc, uint64_t n, uint64_t offset, uint64_t constants,
+             const std::vector<LogicalType> *logical)
     : impl(std::make_unique<Impl>(n)) {
+    require(!logical || logical->size() == argc, "C++ extension input schema mismatch");
     impl->data.count = n;
     for (uint64_t i = 0; i < argc; ++i) {
         auto &a = inputs[i];
-        auto &v = impl->add(make_type(m, a.type), a.type);
+        // Preserve the package's aliases and type parameters. ANY is bound
+        // to the concrete input type for each callback.
+        auto &v = impl->add(logical && !is_any((*logical)[i]) ? (*logical)[i] : make_type(m, a.type), a.type);
         // Constant vectors have logical cardinality n and one physical lane.
         const bool literal = i < 64 && (constants & (uint64_t{1} << i));
         if (literal) v.buffer->set_type(constant);
@@ -696,9 +716,12 @@ Chunk::Chunk(const Module &m, const ib_vector *inputs, uint64_t argc, uint64_t n
     }
 }
 
-Chunk::Chunk(const Module &m, const std::vector<uint64_t> &types, uint64_t n)
+Chunk::Chunk(const Module &m, const std::vector<uint64_t> &types, uint64_t n,
+             const std::vector<LogicalType> *logical)
     : impl(std::make_unique<Impl>(n)) {
-    for (auto t : types) impl->add(make_type(m, t), t);
+    require(!logical || logical->size() == types.size(), "C++ extension output schema mismatch");
+    for (size_t i = 0; i < types.size(); ++i)
+        impl->add(logical ? (*logical)[i] : make_type(m, types[i]), types[i]);
 }
 
 Chunk::Chunk(const Module &, void *state, uint64_t n) : impl(std::make_unique<Impl>(n)) {
@@ -708,6 +731,17 @@ Chunk::Chunk(const Module &, void *state, uint64_t n) : impl(std::make_unique<Im
 
 Chunk::~Chunk() = default;
 void *Chunk::chunk() { return &impl->data; }
+void *Chunk::detach() { return new DataChunk(std::move(impl->data)); }
+void destroy_chunk(void *p) { static_cast<DataChunk *>(p)->~DataChunk(); }
+Value chunk_value(const void *p, uint64_t col, uint64_t row) {
+    require(p, "missing C++ result chunk");
+    const auto &data = *static_cast<const DataChunk *>(p);
+    require(col < data.columns.size(), "C++ result column out of range");
+    const auto &source = data.columns[col];
+    require(source.buffer && row < data.count.value_or(source.buffer->count), "C++ result row out of range");
+    const auto &v = resolve(source, row);
+    return v.buffer->get(v.type, row);
+}
 void *Chunk::vectors() { return impl->data.columns.data(); }
 void *Chunk::vector(uint64_t i) { return &impl->data.columns.at(i); }
 void *Chunk::data(uint64_t i) { return impl->data.columns.at(i).buffer->data(); }

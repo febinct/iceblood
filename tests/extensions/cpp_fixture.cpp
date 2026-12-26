@@ -24,10 +24,23 @@ struct TypeInfo {
     uint32_t refs = 0;
     std::string alias;
     void *extension = nullptr;
-    TypeInfo(uint8_t id, uint8_t physical) : id(id), physical(physical) {}
+    TypeInfo(uint8_t id, uint8_t physical, std::string alias = {})
+        : id(id), physical(physical), alias(std::move(alias)) {}
 };
 using Type = const TypeInfo *;
 const TypeInfo bigint(14, 9), varchar(25, 200), table(103, 255), any(3, 255);
+const TypeInfo distance(14, 9, "distance"), duration(14, 9, "duration");
+struct ListInfo : TypeInfo {
+    Type child = &any;
+    ListInfo() : TypeInfo(101, 23) { kind = 4; }
+};
+const ListInfo any_list;
+struct StructInfo : TypeInfo {
+    std::vector<std::pair<std::string, Type>> fields;
+    StructInfo(const char *name, Type type) : TypeInfo(100, 24), fields{{name, type}} { kind = 5; }
+};
+const StructInfo plain_inner("x", &bigint), aliased_inner("X", &distance);
+const StructInfo plain_outer("outer_field", &plain_inner), aliased_outer("outer_field", &aliased_inner);
 
 struct Validity {
     Index *bits;
@@ -136,7 +149,9 @@ struct Aggregate {
     void (*update)(Vector *, AggregateInput &, Index, Vector &, Index);
     void (*combine)(Vector &, Vector &, AggregateInput &, Index);
     void (*finalize)(Vector &, void *, Vector &, Index, Index);
-    char reserved[56]{};
+    char reserved[40]{};
+    Owner (*bind)(void *) = nullptr;
+    void *unbind = nullptr;
     void (*destroy)(Vector &, void *, Index);
     char tail[80]{};
     std::shared_ptr<void> info;
@@ -258,6 +273,23 @@ struct Counts {
 State::State(Number n) : n(n) { ++counts.live; }
 State::~State() { --counts.live; }
 
+// Check both the bound signature and the child expression, including the
+// Value inside a constant. References carry the type without a Value.
+Type argument(void *input) {
+    auto *child = static_cast<const uint8_t *>(static_cast<std::vector<void *> *>(pointer(input, 16))->at(0));
+    auto *simple = static_cast<char *>(pointer(input, 8));
+    Type type = reinterpret_cast<const std::vector<Type> *>(simple + 88)->at(0);
+    auto result = static_cast<Type>(pointer(child, 56));
+    if (type->id == any.id || type->id != result->id || type->alias != result->alias)
+        throw std::runtime_error("incorrect bound argument type");
+    if (child[9] == 31) {
+        auto &literal = *reinterpret_cast<const Value *>(child + 72);
+        if (type->id != literal.type->id || type->alias != literal.type->alias)
+            throw std::runtime_error("incorrect literal type");
+    }
+    return type;
+}
+
 void scalars(Schema &schema) {
     auto shift = std::make_shared<Scalar>();
     shift->special = 1;
@@ -319,9 +351,55 @@ void scalars(Schema &schema) {
             else out.get<String>(i) = arg.get<String>(i);
         }
     };
-    auto unsupported = std::make_shared<Scalar>(*text);
-    unsupported->signature.parameters[0].type = &any;
-    schema.add(26, "cpp_text", std::move(unsupported), std::move(text));
+    schema.add(26, "cpp_text", std::move(text));
+
+    auto polymorphic = std::make_shared<Scalar>();
+    polymorphic->signature.parameters[0].type = &any;
+    polymorphic->special = 1;
+    polymorphic->bind = [](void *input) { return std::make_unique<State>(argument(input)->id); };
+    polymorphic->execute = [](Chunk &input, ExpressionState &state, Vector &out) {
+        auto *bind = static_cast<State *>(pointer(pointer(&state, 8), 496));
+        auto &arg = input.columns.at(0);
+        if (arg.type->id != bind->n) throw std::runtime_error("incorrect ANY vector type");
+        for (Index i = 0; i < input.count; ++i)
+            out.get<Number>(i) = arg.valid(i) ? bind->n : -bind->n;
+    };
+    auto exact = std::make_shared<Scalar>();
+    exact->execute = [](Chunk &input, ExpressionState &, Vector &out) {
+        for (Index i = 0; i < input.count; ++i) out.get<Number>(i) = 777;
+    };
+    auto alias = std::make_shared<Scalar>();
+    alias->signature.parameters[0].type = alias->signature.result = &distance;
+    alias->bind = [](void *input) -> Owner {
+        if (argument(input)->alias != distance.alias) throw std::runtime_error("missing bound alias");
+        return {};
+    };
+    alias->execute = [](Chunk &input, ExpressionState &, Vector &out) {
+        auto &arg = input.columns.at(0);
+        if (arg.type->alias != distance.alias || out.type->alias != distance.alias)
+            throw std::runtime_error("missing vector alias");
+        for (Index i = 0; i < input.count; ++i) out.get<Number>(i) = arg.get<Number>(i) + 1;
+    };
+    auto other = std::make_shared<Scalar>(*alias);
+    other->signature.parameters[0].type = &duration;
+    schema.add(26, "cpp_alias", std::make_shared<Scalar>(*alias));
+    schema.add(26, "cpp_ambiguous", std::make_shared<Scalar>(*alias), std::move(other));
+    auto lists = std::make_shared<Scalar>(*polymorphic);
+    lists->signature.parameters[0].type = &any_list;
+    schema.add(26, "cpp_lists", std::move(lists));
+    schema.add(26, "cpp_any", std::move(alias), std::move(polymorphic), std::move(exact));
+
+    auto nested = std::make_shared<Scalar>();
+    nested->signature.parameters[0].type = &plain_outer;
+    nested->execute = [](Chunk &input, ExpressionState &, Vector &out) {
+        for (Index i = 0; i < input.count; ++i) out.get<Number>(i) = 1;
+    };
+    auto aliased = std::make_shared<Scalar>(*nested);
+    aliased->signature.parameters[0].type = &aliased_outer;
+    aliased->execute = [](Chunk &, ExpressionState &, Vector &) {
+        throw std::runtime_error("selected ambiguous nested alias");
+    };
+    schema.add(26, "cpp_nested_choice", std::move(aliased), std::move(nested));
 
     auto bad_bind = std::make_shared<Scalar>();
     bad_bind->bind = [](void *input) {
@@ -399,7 +477,30 @@ void aggregate(Schema &schema) {
             state->seen = true;
         }
     };
-    schema.add(27, "cpp_nulls", std::move(total));
+    schema.add(27, "cpp_nulls", std::make_shared<Aggregate>(*total));
+
+    total->signature.parameters[0].type = &any;
+    total->bind = [](void *input) -> Owner {
+        argument(input);
+        return {};
+    };
+    total->update = [](Vector *args, AggregateInput &input, Index, Vector &states, Index n) {
+        input.check();
+        for (Index i = 0; i < n; ++i) {
+            auto *state = states.get<Total *>(i);
+            if (args[0].valid(i)) state->sum += args[0].type->id;
+            state->seen = true;
+        }
+    };
+    total->finalize = [](Vector &states, void *input, Vector &out, Index n, Index offset) {
+        auto *bound = static_cast<char *>(pointer(input, 0));
+        auto type = reinterpret_cast<const std::vector<Type> *>(bound + 216 + 88)->at(0);
+        for (Index i = 0; i < n; ++i) {
+            auto *state = states.get<Total *>(i);
+            out.get<Number>(offset + i) = state->seen ? state->sum : -Number(type->id);
+        }
+    };
+    schema.add(27, "cpp_any_sum", std::move(total));
 }
 
 // The native test driver reads these events across the worker process boundary.
@@ -507,12 +608,23 @@ void rows(Schema &schema) {
         names = {"i"};
         types = {&bigint};
         if (in.named->empty()) return std::make_unique<TableState>(n, 5);
+        if (in.named->size() == 1 && in.named->front().first == "untyped") {
+            auto &v = in.named->front().second;
+            return std::make_unique<TableState>(n, v.is_null ? -Number(v.type->id) : Number(v.type->id));
+        }
         if (in.named->size() != 1 || in.named->front().first != "stride")
             throw std::runtime_error("unexpected option");
         auto &stride = in.named->front().second;
         if (stride.is_null) return std::make_unique<TableState>(0);
         return std::make_unique<TableState>(n, stride.number);
     };
+    auto broad = std::make_shared<Table>(*kwargs);
+    broad->signature.parameters[0].type = &any;
+    broad->signature.kwargs = std::make_shared<Options>(Options{{"untyped", {}, &bigint}, {"stride", {}, &bigint}});
+    broad->bind = [](void *, BindInput &, std::vector<Type> &, Names &) -> Owner {
+        throw std::runtime_error("option type overrode the positional overload");
+    };
+    schema.add(25, "cpp_option_choice", std::move(broad), std::make_shared<Table>(*kwargs));
     schema.add(25, "cpp_options", std::move(kwargs));
 
     auto value = [](Number n) { return std::make_shared<Value>(Value{&bigint, false, n, {}}); };
@@ -528,7 +640,15 @@ void rows(Schema &schema) {
         if (count.number < 0) throw std::runtime_error("negative row count");
         return std::make_unique<TableState>(count.number, step.number);
     };
-    schema.add(25, "cpp_steps", std::move(fn));
+    schema.add(25, "cpp_steps", std::make_shared<Table>(*fn));
+    fn->signature.parameters[1].type = &any;
+    fn->bind = [](void *, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
+        auto &v = in.named->at(0).second;
+        names = {"i"};
+        types = {&bigint};
+        return std::make_unique<TableState>(2, v.is_null ? -Number(v.type->id) : Number(v.type->id));
+    };
+    schema.add(25, "cpp_any_steps", std::move(fn));
 }
 } // namespace
 

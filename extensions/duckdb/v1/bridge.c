@@ -140,6 +140,7 @@ typedef struct handle {
 typedef struct {
     ib_extension_with_types desc;
     ib_registry registry;
+    ib_host host;
     char name[256], version[33];
     void *library;
     duckdb_ext_api_v1 api;
@@ -205,6 +206,11 @@ static duckdb_state connect_db(duckdb_database db, duckdb_connection *out) {
     h->as.connection.internal_ptr = loading;
     *out = &h->as.connection;
     return DuckDBSuccess;
+}
+
+const ib_host *ib_duck_host(duckdb_connection con) {
+    module *m = con ? con->internal_ptr : NULL;
+    return m && (loading == m || current_error) ? &m->host : NULL;
 }
 
 static void disconnect(duckdb_connection *con) {
@@ -606,7 +612,7 @@ typedef struct {
     char message[];
 } error_data;
 
-static duckdb_error_data create_error_data(duckdb_error_type type, const char *message) {
+duckdb_error_data ib_duck_error_data(duckdb_error_type type, const char *message) {
     if (!message) message = "";
     error_data *err = allocate(sizeof(*err) + strlen(message) + 1);
     if (!err) return NULL;
@@ -636,7 +642,7 @@ static bool error_data_has_error(duckdb_error_data err) {
 
 static duckdb_error_data valid_utf8_check(const char *str, idx_t len) {
     if (ib_duck_utf8(str, len)) return NULL;
-    return create_error_data(DUCKDB_ERROR_INVALID_INPUT, "invalid UTF-8");
+    return ib_duck_error_data(DUCKDB_ERROR_INVALID_INPUT, "invalid UTF-8");
 }
 
 static void fill_api(duckdb_ext_api_v1 *api) {
@@ -647,7 +653,7 @@ static void fill_api(duckdb_ext_api_v1 *api) {
 #define INSTALL(name) api->duckdb_##name = name
     INSTALL(disconnect);
     INSTALL(library_version);
-    INSTALL(create_error_data);
+    api->duckdb_create_error_data = ib_duck_error_data;
     INSTALL(destroy_error_data);
     INSTALL(error_data_message);
     INSTALL(error_data_has_error);
@@ -692,6 +698,8 @@ static void fill_api(duckdb_ext_api_v1 *api) {
     ib_duck_types_api(api);
     ib_duck_vectors_api(api);
     ib_duck_table_api(api);
+    ib_duck_query_api(api);
+    ib_duck_arrow_api(api);
 }
 
 static void close_module(void *user) {
@@ -888,8 +896,8 @@ static bool load(module *m, const char *path, char *error) {
     return true;
 }
 
-DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
-                                                                   char error[IB_ERROR_SIZE]) {
+DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(
+    uint64_t abi, const char *config, char error[IB_ERROR_SIZE], const ib_host *host) {
     if (abi != IB_ABI_V1) {
         snprintf(error, IB_ERROR_SIZE, "unsupported Iceblood extension ABI");
         return NULL;
@@ -899,6 +907,7 @@ DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_v1(uint64_t abi
         snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB extension");
         return NULL;
     }
+    if (host && host->size >= sizeof(ib_host)) m->host = *host;
     m->desc.base = (ib_extension){.abi = abi, .size = sizeof(ib_extension), .name = m->name,
                              .version = m->version, .user = m, .close = close_module};
     if (!load(m, config, error)) {
@@ -906,4 +915,9 @@ DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_v1(uint64_t abi
         return NULL;
     }
     return &m->desc.base;
+}
+
+DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
+                                                                   char error[IB_ERROR_SIZE]) {
+    return iceblood_extension_init_host_v1(abi, config, error, NULL);
 }

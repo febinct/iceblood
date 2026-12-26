@@ -2,6 +2,11 @@
 // Compile with -fno-access-control -Wno-invalid-offsetof and IB_DUCKDB_PATCH=0 or 1.
 #include "../../extensions/duckdb/cpp/registration.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/parser/parsed_data/create_type_info.hpp"
+#include "duckdb/common/types/geometry_crs.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -42,6 +47,25 @@ constexpr bool patch = IB_DUCKDB_PATCH == 1;
 #define SIZE(T, n) static_assert(sizeof(T) == (n), #T)
 #define FIELD(T, f, n) static_assert(offsetof(T, f) == (n), #T "::" #f)
 
+static_assert(uint8_t(LogicalTypeId::GEOMETRY) == 60 && uint8_t(LogicalTypeId::ANY) == 3);
+static_assert(uint8_t(LogicalTypeInfoType::GEO_TYPE_INFO) == 13);
+SIZE(GeoTypeInfo, 128);
+FIELD(GeoTypeInfo, crs, 56);
+SIZE(CoordinateReferenceSystem, 72);
+FIELD(CoordinateReferenceSystem, definition, 8);
+FIELD(CoordinateReferenceSystem, identifier, 40);
+FIELD(CreateTypeInfo, type, 320);
+FIELD(CreateTypeInfo, query, 328);
+FIELD(CreateTypeInfo, constructors, 336);
+FIELD(TypeCatalogEntry, user_type, 328);
+FIELD(TypeCatalogEntry, constructors, 336);
+FIELD(TypeConstructor, bind_function, 176);
+FIELD(BindLogicalTypeInput, base_type, 8);
+SIZE(TypeConstructorSet, 56);
+static_assert(uint8_t(CatalogType::TYPE_ENTRY) == 8);
+SIZE(ColumnDefinition, 208);
+SIZE(ColumnList, 112);
+SIZE(CatalogEntryLookup, 144);
 SIZE(Identifier, 32);
 FIELD(Identifier, value, 0);
 SIZE(vector<Identifier>, 24);
@@ -65,6 +89,11 @@ static_assert(uint8_t(FunctionParameterKind::KEYWORD_ONLY) == abi_layout::keywor
 static_assert(uint8_t(FunctionParameterKind::VAR_KEYWORD) == abi_layout::kwargs);
 SIZE(FunctionParameter, abi_layout::parameter_size);
 FIELD(FunctionParameter, name, 0);
+#if IB_DUCKDB_PATCH
+FIELD(FunctionParameter, named, 57);
+#endif
+FIELD(Function, extra_info, 40);
+FIELD(Function, qualified_name, 72);
 FIELD(FunctionParameter, type, abi_layout::parameter_type);
 FIELD(FunctionParameter, default_value, abi_layout::default_value);
 FIELD(FunctionParameter, kind, abi_layout::parameter_kind);
@@ -358,6 +387,8 @@ int main() {
              SLOT(SecretManager::PersistentSecretsEnabled, 4) &&
              SLOT(Logger::ShouldLog, 2) &&
              SLOT(Catalog::LookupSchema, 9) &&
+             SLOT(Catalog::TryLookupEntryInternal, patch ? 49 : 48) &&
+             SLOT(TableCatalogEntry::GetColumns, 21) &&
              SLOT(SchemaCatalogEntry::CreateFunction, patch ? 22 : 21) &&
              SLOT(SchemaCatalogEntry::CreateTableFunction, patch ? 26 : 25) &&
              SLOT(SchemaCatalogEntry::LookupEntry, patch ? 32 : 31) &&

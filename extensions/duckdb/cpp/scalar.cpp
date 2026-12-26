@@ -56,7 +56,7 @@ void execute(ib_call &call) {
     Expression expr(module, fn, call);
     auto destroy = [](BoundScalar *p) { p->~BoundScalar(); };
     std::unique_ptr<BoundScalar, decltype(destroy)> bound(
-        new (expr.bound_function()) BoundScalar{source, BoundSignature(fn)}, destroy);
+        new (expr.bound_function()) BoundScalar{source, BoundSignature(fn, call)}, destroy);
     auto &scalar = bound->scalar;
     auto &signature = bound->signature;
     Owned bind_data;
@@ -78,10 +78,11 @@ void execute(ib_call &call) {
 
     const uint64_t constants = call.other ? at<uint64_t>(call.other) : 0;
     const std::vector<uint64_t> results{fn.desc.result};
+    const std::vector<LogicalType> logical_results{signature.logical_result};
     for (uint64_t offset = 0; offset < call.count;) {
         auto count = std::min<uint64_t>(call.count - offset, 2048);
-        Chunk input(module, call.args, call.argc, count, offset, constants);
-        Chunk output(module, results, count);
+        Chunk input(module, call.args, call.argc, count, offset, constants, &signature.logical_args);
+        Chunk output(module, results, count, &logical_results);
         scalar.execute(at<duckdb::DataChunk>(input.chunk()), at<duckdb::ExpressionState>(expr.state()),
                        at<duckdb::Vector>(output.vector()));
         output.copy(call, count, offset);

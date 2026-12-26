@@ -1,5 +1,6 @@
 #include "vectors.hpp"
 #include "types.hpp"
+#include "context.hpp"
 #include <cassert>
 
 using namespace ibcpp;
@@ -45,6 +46,68 @@ int main() {
     round_trip(m, IB_BLOB, ib_string{"a\0bc", 4});
     round_trip(m, IB_VARCHAR, ib_string{"abcdefghijkl", 12});
     round_trip(m, IB_VARCHAR, ib_string{"abcdefghijklm", 13});
+    round_trip(m, IB_JSON, ib_string{"{\"longer\":true}", 15});
+
+    auto geo = m.shape(IB_GEOMETRY, {{"OGC:CRS84", IB_BLOB}});
+    std::string point;
+    put<uint8_t>(point, 1);
+    put<uint32_t>(point, 1);
+    put<double>(point, 1.25);
+    put<double>(point, -2.5);
+    round_trip(m, geo, ib_string{point.data(), point.size()});
+    auto feature = m.shape(IB_STRUCT, {{"geometry", geo}, {"properties", IB_JSON}});
+    std::string data;
+    put<uint8_t>(data, 1);
+    put<uint32_t>(data, point.size());
+    data += point;
+    put<uint8_t>(data, 1);
+    put<uint32_t>(data, 2);
+    data += "{}";
+    round_trip(m, feature, ib_string{data.data(), data.size()});
+    uint8_t valid = 1;
+    ib_string packed{data.data(), data.size()};
+    ib_vector input{feature, &packed, &valid};
+    std::vector<LogicalType> declared{make_type(m, IB_ANY)};
+    Chunk dynamic(m, &input, 1, 1, 0, 1, &declared);
+    auto row = chunk_value(dynamic.chunk(), 0, 0);
+    assert(row.children().at(0).type.crs() == "OGC:CRS84" && row.children().at(0).bytes() == point);
+    assert(row.children().at(1).type.alias() == "JSON" && row.children().at(1).bytes() == "{}");
+    auto shape = read_type(m, &row.type);
+    assert(shape == feature);
+
+    // A bind callback may reconstruct either the payload or the whole
+    // nested value, but must retain the WKB and the CRS.
+    Function fn;
+    fn.args = {geo, feature};
+    fn.desc.result = IB_BIGINT;
+    uint64_t mask = 3;
+    ib_string wkb{point.data(), point.size()};
+    ib_vector args[] = {{geo, &wkb, &valid}, input};
+    ib_call bound{};
+    bound.argc = 2;
+    bound.args = args;
+    bound.count = 1;
+    bound.other = &mask;
+    auto other = m.shape(IB_GEOMETRY, {{"EPSG:3857", IB_BLOB}});
+    for (auto version : {"v2.0.0", "v2.0.1"}) {
+        m.version = version;
+        Expression expr(m, fn, bound);
+        auto &literal = at<Value>(expr.children().at(0), 72);
+        auto &nested = at<Value>(expr.children().at(1), 72);
+        assert(literal.bytes() == point && literal.type.crs() == "OGC:CRS84");
+        literal.set_bytes(point);
+        nested = make_value(m, input);
+        assert(expr.arguments_unchanged());
+        literal.type = make_type(m, other);
+        assert(!expr.arguments_unchanged());
+        literal.type = make_type(m, geo);
+        auto modified = nested.children();
+        auto bytes = point;
+        bytes.back() ^= 1;
+        modified[0].set_bytes(bytes);
+        nested.set_children(std::move(modified));
+        assert(!expr.arguments_unchanged());
+    }
 
     auto tags = m.shape(IB_LIST, {{"", IB_VARCHAR}});
     auto pair = m.shape(IB_STRUCT, {{"tags", tags}, {"n", IB_UHUGEINT}, {"iv", IB_INTERVAL}});
@@ -109,6 +172,39 @@ int main() {
     auto get = at<Value (*)(void *, const LogicalType &, uint64_t)>(at<void *>(constant), 14 * 8);
     assert(get(constant, v.type, 0).bytes() == "owned text from value");
 
+    // Package SetValue calls can supply a plain string for a text alias.
+    // A differently aliased value or a BLOB must still require a cast.
+    auto yaml = make_type(m, IB_VARCHAR);
+    yaml.set_alias("yaml");
+    std::vector<LogicalType> targets{yaml, make_type(m, IB_JSON), make_type(m, geo)};
+    Chunk typed(m, std::vector<uint64_t>{IB_VARCHAR, IB_JSON, geo}, 1, &targets);
+    for (size_t j = 0; j < targets.size(); ++j) {
+        auto *buffer = at<void *>(typed.vector(j), 8);
+        auto write = [&](const Value &value) { set(buffer, targets[j], 0, value); };
+        auto reject = [&](const Value &value) {
+            bool failed = false;
+            try { write(value); } catch (const std::runtime_error &) { failed = true; }
+            assert(failed);
+        };
+        write(Value{targets[j]});
+        Value plain{make_type(m, IB_VARCHAR)};
+        plain.set_bytes(j == 2 ? "POINT (9 4)" : "{\"answer\":42}");
+        Value binary{make_type(m, IB_BLOB)};
+        binary.set_bytes(plain.bytes());
+        reject(binary);
+        auto different = plain;
+        different.type.set_alias("md");
+        reject(different);
+        if (j == 2) {
+            reject(plain); // No geometry service in this standalone process.
+            assert(chunk_value(typed.chunk(), j, 0).is_null);
+        } else {
+            write(plain);
+            auto value = chunk_value(typed.chunk(), j, 0);
+            assert(value.type == targets[j] && value.bytes() == plain.bytes());
+        }
+    }
+
     std::shared_ptr<void> buffer, heap;
     const char *retained;
     std::string text = "caller owned string";
@@ -171,6 +267,21 @@ int main() {
     mismatch = false;
     try {
         decimals.copy(call, 1);
+    } catch (const std::runtime_error &) { mismatch = true; }
+    assert(mismatch);
+
+    // Replacing the output vector with a different CRS is a type change,
+    // even though both geometries use identical storage.
+    Chunk coordinates(m, std::vector<uint64_t>{geo}, 1);
+    at<LogicalType>(coordinates.vector()) = make_type(m, other);
+    ib_string geom{};
+    ib_vector coords{geo, &geom, a};
+    call = {};
+    call.count = 1;
+    call.out = &coords;
+    mismatch = false;
+    try {
+        coordinates.copy(call, 1);
     } catch (const std::runtime_error &) { mismatch = true; }
     assert(mismatch);
 

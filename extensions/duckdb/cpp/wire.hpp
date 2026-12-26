@@ -15,6 +15,9 @@ struct Request {
     Op op = Op::Scalar;
     uint64_t index = 0, handle = 0, other = 0, count = 0, argc = 0;
     const ib_vector *args = nullptr;
+    std::string catalog{};
+    uint64_t type_count = 0;
+    const ib_nested_type *types = nullptr;
 };
 
 struct Reply {
@@ -25,6 +28,8 @@ struct Reply {
 };
 
 size_t width(uint64_t type);
+bool has_any(const ib_function &fn);
+void validate_arguments(const Request &request, const ib_function &fn, const ib_extension &module);
 
 // One owner per decoded descriptor or call. Variable-width values in copied
 // output still borrow the frame, so retain it until the host calls release.
@@ -38,11 +43,29 @@ private:
     std::vector<unsigned char> frame;
 };
 
+// Only the worker thread running initialization or a callback can send
+// synchronous queries. Do not let a background thread consume its reply.
+struct QueryScope {
+    explicit QueryScope(int fd, const std::string &catalog = {});
+    ~QueryScope();
+    QueryScope(const QueryScope &) = delete;
+    QueryScope &operator=(const QueryScope &) = delete;
+};
+bool has_query_host();
+// Current database first, then other visible names, separated by NUL.
+// No trailing terminator. An empty string means no catalog is available.
+std::string read_catalog(const ib_host &host);
+std::string catalog();
+// On success release result.owner via result.release. Throws on error.
+void query(const std::string &sql, ib_query_result &result);
+// One WKT value in, one owned WKB value out.
+std::string geometry(const std::string &wkt);
+
 // Native errors are data. A protocol or transport failure throws and ends
 // the connection. Only EOF between requests is a normal shutdown.
 void send_load(int fd, const std::string &error, const ib_extension *extension);
 void receive_load(int fd, std::string &error, ib_extension_with_types &extension,
-                  std::vector<uint64_t> &callbacks, Storage &storage);
+                  std::vector<uint64_t> &callbacks, Storage &storage, const ib_host *host = nullptr);
 using Message = std::vector<unsigned char>;
 Message encode(const Request &request);
 Message encode(const Reply &reply);
@@ -50,7 +73,7 @@ void transmit(int fd, const Message &message);
 inline void send_request(int fd, const Request &request) { transmit(fd, encode(request)); }
 bool receive_request(int fd, Request &request, Storage &storage);
 inline void send_reply(int fd, const Reply &reply) { transmit(fd, encode(reply)); }
-void receive_reply(int fd, Reply &reply, Storage &storage);
+void receive_reply(int fd, Reply &reply, Storage &storage, const ib_host *host = nullptr);
 void copy_output(const Reply &reply, ib_vector *out, uint64_t columns, uint64_t count);
 
 } // namespace ibcpp::ipc

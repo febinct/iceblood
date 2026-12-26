@@ -1,10 +1,11 @@
 #pragma once
 #include "types.hpp"
+#include "context.hpp"
 #include "registration.hpp"
 
 namespace ibcpp {
 // Scalar and aggregate bind callbacks receive this same BoundSimpleFunction
-// subobject. The unmodified argument and return types follow the definition.
+// subobject. Resolve ANY before exposing either copy of the argument list.
 struct BoundSimple {
     std::vector<std::string> path;
     std::string empty, extra;
@@ -19,15 +20,14 @@ struct BoundSignature {
     std::vector<LogicalType> logical_args;
     LogicalType logical_result;
 
-    explicit BoundSignature(const Function &fn) : definition(fn.definition) {
+    explicit BoundSignature(const Function &fn, const ib_call &call) : definition(fn.definition) {
         const auto *raw = definition.get();
         simple.path = {"system", "main", fn.name};
         simple.extra = at<std::string>(raw, 40);
         simple.positional = fn.args.size();
-        const auto *params = at<const unsigned char *>(raw, layout::signature);
         for (size_t i = 0; i < fn.args.size(); ++i)
-            simple.args.push_back(copy_type(params + layout::parameter_size * i + layout::parameter_type));
-        simple.result = copy_type(static_cast<const unsigned char *>(raw) + layout::signature + layout::result);
+            simple.args.push_back(argument_type(*fn.module, fn, i, call));
+        simple.result = result_type(*fn.module, fn);
         logical_args = simple.args;
         logical_result = simple.result;
     }

@@ -20,8 +20,9 @@ struct Function {
     std::shared_ptr<const void> definition;
     std::vector<const char *> names;
     std::vector<const void *> defaults;
+    std::vector<const void *> declared; // Parameter types retained by the definition.
     std::shared_ptr<void> data; // callback-specific retained objects
-    ib_dynamic_table table{}; // Module::add assigns table.user and desc.user
+    ib_table_with_options table{}; // Module::add assigns table.base.user and desc.user
 };
 struct Module {
     ib_extension_with_types api{};

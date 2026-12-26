@@ -33,6 +33,27 @@ Aggregates support GROUP BY, grouping sets and FILTER. DISTINCT, ORDER BY within
 Empty groups receive an initialized state to finalize. Grouped aggregation can sort and spill the input rows.
 Live callback states remain in memory.
 
+## Read-only SQL from a callback
+
+Export `iceblood_extension_init_host_v1` to receive an `ib_host` alongside the configuration.
+Iceblood prefers that entry point and falls back to `iceblood_extension_init_v1`. Copy the host
+table at initialization and call it synchronously from a callback. The [query fixture](../tests/extensions/host_query.c)
+shows how to retain a result while a table cursor is open.
+
+- `query` takes one UTF-8 read-only statement of up to 1 MiB. `describe` binds a parameter-free
+  statement without executing it. `catalog` lists visible databases with the current one first.
+  `geometry` converts WKT to a one-row WKB result using Iceblood's parser.
+- During initialization there is no outer statement, so the catalog is empty. During a query the
+  callback can read session variables, temporary objects, and the outer transaction's changes.
+  Iceberg tables and mounted sources share first-open pins across callbacks. Ordinary files follow
+  the same visibility rules as other file scans.
+- The nested binder cannot call native extensions. Writes, session changes, sequence mutations and
+  multi-statement requests fail. A read-only query can still read files within the session's permissions.
+- Zero the `ib_query_result` before each call. The return value is 1 on success. The schema and
+  vectors belong to the result. Call `release(owner)` exactly once when set, including on error.
+  Results are materialized in memory, with room reserved for copies and the same limits on
+  vector values, columns and type descriptors as native calls.
+
 ## Native types
 
 | SQL types | C vector slots |
@@ -44,11 +65,32 @@ Live callback states remain in memory.
 | DATE, TIME | Signed 64-bit days from 1970-01-01 or microseconds from midnight, respectively |
 | TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS, TIMESTAMPTZ_NS | Signed 64-bit microseconds or nanoseconds from the Unix epoch. Zoned timestamps use UTC |
 | INTERVAL | `ib_interval` with independent microseconds, days and months |
-| VARCHAR, BLOB, UUID | `ib_string` with an explicit byte count. Use UTF-8 for VARCHAR and 16 bytes in RFC order for UUID |
+| VARCHAR, BLOB, UUID, JSON | `ib_string` with an explicit byte count. VARCHAR and JSON use UTF-8, UUID uses 16 bytes in RFC order |
+| GEOMETRY, GEOGRAPHY | `ib_string` holding little-endian ISO WKB. The type descriptor carries the coordinate reference system (CRS) |
 
 Use `IB_DECIMAL(p, s)` for precision 1 through 38 and scale 0 through p. Use a validity byte of 0 for SQL NULL
 and 1 for a value, including an empty string or zero-length BLOB. A result outside the declared range fails the call.
 The original seven type codes and v1 descriptor sizes are unchanged. The DuckDB adapters have their own type limits.
+
+### Polymorphic inputs
+
+Use `IB_ANY` for a whole argument. Results and nested fields require concrete types.
+Exact matches take precedence over ANY, followed by conversions. An untyped NULL prefers
+ANY and arrives as a NULL INTEGER. A typed NULL retains its type. Aggregate initialization
+receives empty vectors with the bound types, including for an empty group.
+
+Read each argument's actual tag from `ib_vector.type`. For a call with ANY parameters and
+nonzero `argc`, cast the frame to `ib_call_with_types`. Additional shapes start at the module's
+type count and are valid for this invocation. See [the ANY fixture](../tests/extensions/any.c).
+Dynamic tables can mark typed catch-all keyword slots using `IB_TYPED_OPTIONS` and
+`ib_table_with_options`. These slots score as ANY during overload selection.
+
+### Spatial types
+
+Declare an `IB_GEOMETRY` or `IB_GEOGRAPHY` shape with one BLOB field. Set the field name
+to the CRS, or an empty string for an unspecified CRS. Use `IB_NESTED(index)` as the type
+tag. Iceblood validates WKB, including dimensionality, child types and length, and normalizes
+big-endian input. Keep the SRID out of the payload. See [the spatial fixture](../tests/extensions/geo.c).
 
 ## Lists, structs and maps
 
@@ -72,7 +114,7 @@ Lists and maps start with a four-byte unsigned count of elements or pairs. Alter
 Keys must be present and unique. A struct contains its fields in order with no count.
 See [the C fixture](../tests/extensions/nested.c) for examples.
 
-- VARCHAR, BLOB and UUID start with a four-byte unsigned byte count. UUID has 16 bytes.
+- VARCHAR, BLOB, UUID, JSON, GEOMETRY and GEOGRAPHY start with a four-byte unsigned byte count. UUID has 16 bytes.
 - UBIGINT, HUGEINT and UHUGEINT use 16 bytes, low word first. Zero-extend UBIGINT and flip the high
   word's sign bit for UHUGEINT.
 - DECIMAL stores the signed unscaled integer in 8 bytes through precision 18 and 16 bytes above it.
@@ -161,7 +203,7 @@ waits for in-flight native callbacks to return.
 
 Both adapters support scalar, aggregate and table functions. They translate LIST, STRUCT and MAP
 values recursively, including NULL children, empty containers and the native leaf types above.
-Fixed-size ARRAY, GEOMETRY and custom logical types are outside this subset. The adapters implement
+Fixed-size ARRAY remains unsupported. The adapters implement
 selected value constructors and conversions. Extensions that need arbitrary DuckDB casts or string
 formatting of nested or temporal values can fail.
 
@@ -170,8 +212,8 @@ request all columns. Iceblood applies filters and projections. When a DuckDB chu
 requested capacity, the adapter keeps the remaining rows for the next fetch.
 
 A `DuckDB partial` warning names a skipped signature. Other unsupported registrations can prevent
-the entire extension from loading. Calls to services such as executing or preparing SQL, installing
-replacement scans, registering COPY functions or defining macros can fail at startup or during a
+the entire extension from loading. Calls to services such as installing replacement scans,
+registering COPY functions or defining macros can fail at startup or during a
 query. Test the functions you intend to use. Use the separate adapter below for C++ binaries.
 Unstable C extensions built for DuckDB 1.x remain unsupported.
 
@@ -196,11 +238,17 @@ The adapter accepts packaged `C_STRUCT_UNSTABLE` v2 extensions matching the host
 version. Table parameters may be positional only, named only or both. A default value must already
 have its declared type. The adapter accepts partition and progress declarations but does not use
 them to schedule scans. Scalar and aggregate parameters are positional. In a module with tables,
-the adapter skips scalar and aggregate signatures with named-only parameters, defaults or ANY
-inputs and prints a partial registration warning. Variadic parameters and scalar bind or worker
-initialization callbacks remain unsupported.
+the adapter skips scalar and aggregate signatures with named-only parameters or defaults
+and prints a partial registration warning. ANY parameters receive the bound type. The adapter
+supports GEOMETRY, JSON, aliases with supported storage types and BLOB-to-GEOMETRY vector casts.
+Variadic parameters and scalar bind or worker initialization callbacks remain unsupported.
 
 ### DuckDB stable C API v1
+
+Connections can run read-only SQL through `duckdb_query`, fetch chunks or read individual
+values. Extraction and preparation support one statement without parameters. The adapter
+can export primitive, text, binary, temporal and decimal columns through the Arrow C Data
+Interface. Spatial query results require a different interface.
 
 Build the separate adapter with DuckDB 2.0.1's `duckdb.h` and `duckdb_extension.h`. It accepts packaged
 `C_STRUCT` binaries for API versions 1.2.0 through 1.5.6 on the same platform. The version here identifies
@@ -267,11 +315,22 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   Memory mapping, extended directory listings, directory changes, renames and general deletion
   are unsupported. Aborting an exclusive creation can remove the newly created file.
 - Each worker tracks its loaded package, connections, function catalog and object cache.
-  Each client gets its own settings, random generator, empty temporary catalog and read-only
-  system catalog transaction. These catalogs do not expose Iceblood tables. Nested connections,
-  storage blocks, profiling, task scheduling and the DuckDB OS utility service are unavailable.
+  Each client gets its own settings, random generator and read-only catalog transaction.
+  Extensions can look up schemas, tables, views and column types in the current Iceblood
+  database, attached databases and temporary catalog. Nested namespaces, constraints, generated
+  expressions, storage blocks, profiling, task scheduling and the DuckDB OS utility service
+  are unavailable.
+- Packages importing the supported C++ connection and result methods can issue read-only SQL
+  during startup and callbacks. Packages that include their own nonvirtual query methods use
+  their own code. Calls into their private planner or prepared statement machinery can still fail.
+- ANY parameters can receive primitive and nested types. The adapter also accepts LIST(ANY)
+  and checks the outer list type before calling the package. GEOMETRY preserves its CRS and JSON
+  retains its SQL type. Text assigned to a geometry column goes through Iceblood's WKT parser.
+  Other supported aliases retain the package's logical type inside the worker and use the
+  storage type in Iceblood SQL. For example, the community `geography`
+  package uses tagged S2 bytes. Use `s2_aswkb` and `s2_geogfromwkb` for explicit conversion.
 - A `DuckDB partial` warning identifies skipped registrations or hooks. A package can load with
-  only a subset of its functions. Aliased and custom types, macros, custom casts, replacement
+  only a subset of its functions. Custom types without a supported storage type, macros, casts, replacement
   scans, SQL settings and storage hooks remain unsupported. Registering a secret provider or
   HTTP transport does not enable persistent secrets or HTTP sessions. The adapter disables
   automatic installation and loading of dependencies.

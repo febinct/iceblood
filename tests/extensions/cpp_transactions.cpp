@@ -58,10 +58,14 @@ void check(bool legacy) {
         assert(!at<void *>(meta, 256) && at<bool>(meta, 264));
         assert(!at<void *>(meta, 432)); // No transaction-scoped secret storage.
         auto &opened = at<std::vector<void *>>(meta, 232);
-        assert(opened.size() == 1 && opened.front() == system);
+        assert(opened.size() == 2 && opened.front() == system);
         using Registry = std::unordered_map<void *, Reference, AddressHash>;
         auto &registry = at<Registry>(meta, 176);
-        assert(registry.size() == 1 && registry.at(system).state == 0);
+        assert(registry.size() == 2 && registry.at(system).state == 0);
+        auto *temp = opened.back();
+        assert(at<std::string>(temp, 32) == "temp");
+        auto *temp_tx = registry.at(temp).transaction;
+        assert(at<void *>(temp_tx, 8) == at<void *>(temp, 400) && at<bool>(temp_tx, 40));
         auto *tx = registry.at(system).transaction;
         assert(tx && tx != at<Registry>(other, 176).at(system).transaction);
         assert(at<void *>(tx, 8) == manager);

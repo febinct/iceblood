@@ -1,0 +1,118 @@
+/// Convert an in-memory query answer to native column vectors. A result has
+/// its own shape table, independent of the calling module's declarations.
+namespace engine
+
+priv fn result_leaf(t: exec.Type) -> u64 fails { Error } {
+    // Like CREATE TABLE AS, give an untyped NULL an INTEGER slot.
+    if t == .Null { return 5 }
+    // The engine keeps timestamps of coarser resolutions in microseconds.
+    if t is .TimestampS | .TimestampMs { return 16 }
+    exec.extension_leaf(t) ?? fail said("nested SQL cannot return ${t.name()} to an extension")
+}
+
+priv fn result_shape(move shape: extension.Shape, mut shapes: Vec<extension.Shape>) -> u64 fails { Error } {
+    for i in 0..shapes.len() { if shapes[i] == shape { return extension.NESTED + i } }
+    if shapes.len() >= 1024 { fail said("nested SQL result exceeds 1024 nested types") }
+    shapes.push(move shape)
+    extension.NESTED + shapes.len() - 1
+}
+
+priv fn result_part(parts: [tabular.Part], i: u64, depth: u64, mut shapes: Vec<extension.Shape>) -> u64 fails { Error } {
+    let p: view tabular.Part = parts[i]
+    if p.form == .Value && !is_geo(p) {
+        if p.typ is .Other | .Unknown { return result_leaf(.Null)? }
+        return result_leaf(part_kind(p) ?? fail said("nested SQL cannot return ${p.typ} to an extension"))?
+    }
+    if depth >= 32 { fail said("nested SQL result type exceeds depth 32") }
+    if is_geo(p) {
+        let kind: u64 = if p.typ == .Geometry { extension.GEOMETRY } else { extension.GEOGRAPHY }
+        return result_shape(extension.Shape { kind, fields: [extension.Field { name: p.detail.clone(), kind: 7 }] }, mut shapes)?
+    }
+    if tabular.is_union(parts, i) || tabular.is_tuple(parts, i) || p.size <= 1 {
+        fail said("nested SQL cannot return a union, tuple or empty struct to an extension")
+    }
+    let kind: u64 = if p.form == .List { extension.LIST } else if p.form == .Map { extension.MAP } else { extension.STRUCT }
+    let fields: Vec<extension.Field> = []
+    for child in tabular.parts_of(parts, i) {
+        let name: str = if p.form == .Struct { parts[child].name.clone() } else { "" }
+        let leaf: u64 = result_part(parts, child, depth + 1, mut shapes)?
+        fields.push(extension.Field { name: move name, kind: leaf })
+    }
+    result_shape(extension.Shape { kind, fields: move fields }, mut shapes)?
+}
+
+priv fn native_result_type(layouts: Vec<Vec<tabular.Part>>, t: exec.Type, mut shapes: Vec<extension.Shape>, mut left: u64) -> u64 fails { Error } {
+    let .Nested(k) = t else { return result_leaf(t)? }
+    let parts: view Vec<tabular.Part> = layouts[k.to_u64()]
+    if parts.len() == 0 || parts.len() > 4096 { fail said("nested SQL result type must have 1 to 4096 nodes") }
+    for p in parts[0..parts.len()] { result_room(mut left, 128 + p.name.len() + p.detail.len())? }
+    result_part(parts[0..parts.len()], 0, 0, mut shapes)?
+}
+
+priv fn result_room(mut left: u64, bytes: u64) fails { Error } {
+    if bytes > left { fail .Memory { what: "nested SQL result exceeds the extension memory limit" } }
+    left -= bytes
+}
+
+/// Keep declared decimal precision even for wide registers. Arithmetic can
+/// carry into another digit, so check the actual magnitude before narrowing.
+priv fn result_width(c: exec.Col, t: exec.Type) -> exec.Type fails { Error } {
+    if t == .Int && c.high.len() > 0 { return .Whole(.I128) }
+    let .Decimal { precision, scale } = t else { return t }
+    let limit: exec.Wide = exec.Wide.pow10(precision) ?? fail said("nested SQL result exceeds decimal precision 38")
+    let fits: bool = true
+    for i in 0..c.vals.len() {
+        if !c.has(i) { continue }
+        let magnitude: exec.Wide = c.at(i).abs() ?? LIMIT
+        if magnitude.cmp(LIMIT) != .Less { fail said("nested SQL result exceeds decimal precision 38") }
+        if magnitude.cmp(limit) != .Less { fits = false }
+    }
+    if fits { t } else { .Decimal { precision: 38, scale } }
+}
+
+priv fn native_schema(names: Vec<str>, types: Vec<exec.Type>, layouts: Vec<Vec<tabular.Part>>, mut left: u64) -> extension.TableSchema fails { Error } {
+    if names.len() == 0 || names.len() > 1024 { fail said("nested SQL must return 1 to 1024 columns") }
+    let budget: u64 = std.num.min(left, 64 * 1024 * 1024)
+    let schema: u64 = budget
+    let fields: Vec<extension.Field> = []
+    let shapes: Vec<extension.Shape> = []
+    for i in 0..types.len() {
+        result_room(mut schema, 128 + names[i].len())?
+        let kind: u64 = native_result_type(layouts, types[i], mut shapes, mut schema)?
+        fields.push(extension.Field { name: names[i].clone(), kind })
+    }
+    left -= budget - schema
+    extension.TableSchema { fields: move fields, shapes: move shapes }
+}
+
+/// Repeated dictionary entries become separate values. Charge each one
+/// before copying, and include space for the vector slots and validity.
+pub fn Answer.extension_result(a: Answer, memory: u64 = std.u64.MAX) -> (extension.TableSchema, Vec<extension.Column>) fails { Error } {
+    if a.on_disk() { fail said("nested SQL result must be in memory") }
+    let rows: u64 = a.rows()
+    let left: u64 = std.num.min(memory, 1024 * 1024 * 1024)
+    let types: Vec<exec.Type> = []
+    for i in 0..a.types.len() { types.push(result_width(a.column(i), a.types[i])?) }
+    let schema = native_schema(a.names, types, a.runner.ctx.shapes, mut left)?
+    let columns: Vec<extension.Column> = []
+    for i in 0..schema.fields.len() {
+        let c: view exec.Col = a.column(i)
+        let out = extension.Column { kind: schema.fields[i].kind }
+        let bytes: bool = extension.string_slot(out.kind)
+        let width: u64 = if bytes { 48 } else if extension.wide_slot(out.kind) { 17 } else { 9 }
+        if rows > left / width { fail .Memory { what: "nested SQL result exceeds the extension memory limit" } }
+        left -= rows * width
+        out.valid = Vec.with_capacity(rows)
+        if bytes { out.texts = Vec.with_capacity(rows) } else { out.bits = Vec.with_capacity(rows) }
+        if extension.wide_slot(out.kind) { out.high = Vec.with_capacity(rows) }
+        for row in 0..rows {
+            let valid: bool = c.has(row)
+            let text: [u8] = if bytes && valid { a.words(i).at(c.vals[row].to_u64()) } else { "" }
+            if text.len() > 512 * 1024 * 1024 { fail said("nested SQL result value exceeds 512 MiB") }
+            result_room(mut left, text.len())?
+            exec.extension_push(mut out, valid, c.at(row), text)
+        }
+        columns.push(move out)
+    }
+    (move schema, move columns)
+}

@@ -3,15 +3,18 @@
 
 namespace ibcpp {
 struct Value;
+struct LogicalType;
 class Chunk {
 public:
     explicit Chunk(const std::vector<Value> &values);
     Chunk(const Module &, const ib_vector *inputs, uint64_t argc, uint64_t count, uint64_t offset = 0,
-          uint64_t constants = 0);
-    Chunk(const Module &, const std::vector<uint64_t> &output_types, uint64_t count);
+          uint64_t constants = 0, const std::vector<LogicalType> *logical = nullptr);
+    Chunk(const Module &, const std::vector<uint64_t> &output_types, uint64_t count,
+          const std::vector<LogicalType> *logical = nullptr);
     Chunk(const Module &, void *state, uint64_t count);
     ~Chunk();
     void *chunk();
+    void *detach();
     void *vectors();
     void *vector(uint64_t i = 0);
     void *data(uint64_t i = 0);
@@ -22,4 +25,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
+// The package owns the allocation after detach. Its destructor hook only
+// releases the chunk's columns and caches.
+void destroy_chunk(void *);
+Value chunk_value(const void *, uint64_t col, uint64_t row);
 }

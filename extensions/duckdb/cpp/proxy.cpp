@@ -55,6 +55,7 @@ struct Proxy {
     int fd = -1;
     pid_t pid = -1;
     std::mutex mutex;
+    ib_host host{};
     Storage descriptors;
     ib_extension_with_types api{};
     std::vector<Function> functions;
@@ -64,7 +65,8 @@ struct Proxy {
 
     void start(const char *config) {
         auto path = worker_path();
-        char *argv[] = {path.data(), const_cast<char *>(config), nullptr};
+        char queries[] = "--host-queries";
+        char *argv[] = {path.data(), const_cast<char *>(config), (host.query || host.geometry) ? queries : nullptr, nullptr};
         SpawnActions actions;
         int sockets[2];
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0)
@@ -140,11 +142,17 @@ int32_t Function::invoke(Op op, ib_call &call) {
     req.count = call.count;
     req.argc = call.argc;
     req.args = call.args;
+    if (req.argc && has_any(fn)) {
+        auto &extended = reinterpret_cast<const ib_call_with_types &>(call);
+        req.type_count = extended.type_count;
+        req.types = extended.types;
+    }
 
     std::unique_ptr<Storage> storage;
     Message message;
     try {
         storage = std::make_unique<Storage>();
+        req.catalog = read_catalog(proxy->host);
         message = encode(req);
     } catch (const std::exception &e) {
         // Nothing was sent. The module and its live cursors remain usable.
@@ -153,7 +161,7 @@ int32_t Function::invoke(Op op, ib_call &call) {
     }
     Reply reply;
     transmit(proxy->fd, message);
-    receive_reply(proxy->fd, reply, *storage);
+    receive_reply(proxy->fd, reply, *storage, &proxy->host);
     if (dynamic && op == Op::Destroy) proxy->widths.erase(req.handle);
     if (!reply.error.empty()) {
         std::snprintf(call.error, IB_ERROR_SIZE, "%s", reply.error.c_str());
@@ -182,9 +190,22 @@ int32_t Function::invoke(Op op, ib_call &call) {
     return 1;
 }
 
+// The host disallows extension dispatch during nested SQL. Reject direct
+// re-entry here too, before attempting to lock a waiting proxy again.
+thread_local bool in_callback = false;
+struct CallbackScope {
+    CallbackScope() { in_callback = true; }
+    ~CallbackScope() { in_callback = false; }
+};
+
 template<Op op> int32_t callback(ib_call *call) noexcept {
     auto &fn = *static_cast<Function *>(call->user);
     auto &proxy = *fn.proxy;
+    if (in_callback) {
+        std::snprintf(call->error, IB_ERROR_SIZE, "recursive C++ extension callback");
+        return 0;
+    }
+    CallbackScope scope;
     try {
         std::lock_guard<std::mutex> guard(proxy.mutex);
         if (proxy.fd < 0) {
@@ -233,8 +254,7 @@ void Proxy::install(const std::vector<uint64_t> &callbacks) {
 } // namespace
 } // namespace ibcpp::ipc
 
-extern "C" __attribute__((visibility("default")))
-const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config, char error[IB_ERROR_SIZE]) {
+static const ib_extension *init(uint64_t abi, const char *config, char error[IB_ERROR_SIZE], const ib_host *host) {
     using namespace ibcpp::ipc;
     if (abi != IB_ABI_V1 || !config || !*config) {
         std::snprintf(error, IB_ERROR_SIZE, "%s", abi != IB_ABI_V1 ? "unsupported Iceblood ABI" :
@@ -244,10 +264,19 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
     std::unique_ptr<Proxy> proxy;
     try {
         proxy = std::make_unique<Proxy>();
+        if (host) {
+            if (host->size < offsetof(ib_host, catalog)) throw std::runtime_error("invalid Iceblood host descriptor");
+            proxy->host.size = host->size;
+            proxy->host.user = host->user;
+            proxy->host.query = host->query;
+            if (host->size >= offsetof(ib_host, describe)) proxy->host.catalog = host->catalog;
+            if (host->size >= offsetof(ib_host, geometry) + sizeof(host->geometry))
+                proxy->host.geometry = host->geometry;
+        }
         proxy->start(config);
         std::string message;
         std::vector<uint64_t> callbacks;
-        receive_load(proxy->fd, message, proxy->api, callbacks, proxy->descriptors);
+        receive_load(proxy->fd, message, proxy->api, callbacks, proxy->descriptors, &proxy->host);
         if (!message.empty()) {
             std::snprintf(error, IB_ERROR_SIZE, "%s", message.c_str());
             return nullptr;
@@ -261,4 +290,15 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
         std::snprintf(error, IB_ERROR_SIZE, "unknown C++ extension worker failure");
     }
     return nullptr;
+}
+
+extern "C" __attribute__((visibility("default")))
+const ib_extension *iceblood_extension_init_host_v1(uint64_t abi, const char *config, char error[IB_ERROR_SIZE],
+                                                   const ib_host *host) {
+    return init(abi, config, error, host);
+}
+
+extern "C" __attribute__((visibility("default")))
+const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config, char error[IB_ERROR_SIZE]) {
+    return init(abi, config, error, nullptr);
 }

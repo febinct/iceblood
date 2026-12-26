@@ -35,12 +35,78 @@ int main() {
     auto ptr = pointer_type();
     assert(ptr.id() == 51 && ptr.physical() == 8);
     rejects([&] { read_type(m, &ptr); });
+    auto any = make_type(m, IB_ANY);
+    assert(is_any(any) && !is_any(ptr));
+    rejects([&] { read_type(m, &any); }); // no unresolved result or child type
+    auto constrained = any;
+    constrained.set_alias("constrained");
+    rejects([&] { is_any(constrained); });
+    assert(is_any(any));
+    // Two foreign ANY_PARAMS types can have the same physical and logical
+    // IDs but different targets or costs.
+    struct Any {
+        void *vptr = nullptr;
+        uint8_t kind = 10, id = any_id, physical = 255, immortal = 1;
+        uint32_t refs = 0;
+        std::string alias;
+        void *extension = nullptr;
+        LogicalType target;
+        uint64_t score = 5;
+    };
+    static_assert(offsetof(Any, target) == 56 && offsetof(Any, score) == 64);
+    Any x1, x2;
+    x1.target = x2.target = any;
+    LogicalType first(reinterpret_cast<TypeInfo *>(&x1)), second(reinterpret_cast<TypeInfo *>(&x2));
+    assert(first == second && is_any(first));
+    x2.score = 7;
+    assert(!(first == second));
+    rejects([&] { is_any(second); });
+    x2.score = 5;
+    x2.target = make_type(m, IB_INTEGER);
+    assert(!(first == second));
+    rejects([&] { is_any(second); });
     rejects([&] { make_type(m, 0x10304); }); // decimal(3,4)
     auto decimal = make_type(m, IB_DECIMAL(7, 2));
     at<uint8_t>(decimal.info, 57) = 8;
     rejects([&] { read_type(m, &decimal); });
 
     uint8_t valid[] = {1, 0};
+    rejects([&] { make_value(m, {IB_ANY, nullptr, valid}, 1); });
+    auto shape = m.shape(IB_GEOMETRY, {{"", IB_BLOB}});
+    auto wgs84 = m.shape(IB_GEOMETRY, {{"EPSG:4326", IB_BLOB}});
+    auto projected = m.shape(IB_GEOMETRY, {{"EPSG:3857", IB_BLOB}});
+    auto geog = m.shape(IB_GEOGRAPHY, {{"EPSG:4326", IB_BLOB}});
+    assert(shape != wgs84 && projected != wgs84 && geog != wgs84);
+    auto plain = make_type(m, shape);
+    assert(plain.crs().empty() && plain.child_count() == 0 && read_type(m, &plain) == shape);
+    auto geom = make_type(m, wgs84);
+    assert(geom.id() == 60 && geom.physical() == 200 && geom.crs() == "EPSG:4326");
+    assert(at<uint8_t>(geom.info, 8) == 13 && at<uint8_t>(geom.info, 56) == 2);
+    assert(at<std::string>(geom.info, 64) == "EPSG:4326" && read_type(m, &geom) == wgs84);
+    assert(!(geom == plain) && !(geom == make_type(m, projected)));
+    auto check_crs = [&](const std::string &definition, uint8_t kind, const std::string &identifier) {
+        auto id = m.shape(IB_GEOMETRY, {{definition, IB_BLOB}});
+        auto type = make_type(m, id);
+        assert(at<uint8_t>(type.info, 56) == kind && at<std::string>(type.info, 96) == identifier);
+        assert(type.crs() == definition && read_type(m, &type) == id);
+    };
+    check_crs("local grid", 1, "");
+    check_crs("OGC:CRS84", 2, "");
+    check_crs(R"(GEOGCRS["WGS 84",DATUM["Earth",ID["EPSG",6326]],ID["EPSG",4326]])", 4, "EPSG:4326");
+    check_crs(R"(BOUNDCRS[SOURCECRS[],TARGETCRS[],ABRIDGEDTRANSFORMATION["Shift ""A"""]])", 4, "Shift \"A\"");
+    check_crs(R"({"type":"GeographicCRS","id":{"code":4326,"authority":"EPSG"},"name":"WGS 84"})", 3, "EPSG:4326");
+    check_crs(R"({"type":"BoundCRS","transformation":{"name":"Gr\u00f6n"}})", 3, "Grön");
+    check_crs(R"({"type":"GeographicCRS","id":{"authority":"EPSG"})", 1, "");
+    check_crs(R"(GEOGCRS["broken")", 1, "");
+    rejects([&] { make_type(m, geog); });
+    rejects([&] { m.shape(IB_GEOMETRY, {{"", IB_VARCHAR}}); });
+    rejects([&] { m.shape(IB_GEOMETRY, {{"", IB_BLOB}, {"", IB_BLOB}}); });
+    rejects([&] { m.shape(IB_GEOMETRY, {{std::string("a\0b", 3), IB_BLOB}}); });
+    rejects([&] { m.shape(IB_GEOMETRY, {{std::string(4096, 'x'), IB_BLOB}}); });
+    auto json = make_type(m, IB_JSON);
+    assert(json.alias() == "JSON" && json.id() == 25 && json.physical() == 200);
+    assert(at<uint8_t>(json.info, 8) == 1 && read_type(m, &json) == IB_JSON);
+    assert(!(json == make_type(m, IB_VARCHAR)));
     ib_wide wide[] = {{0, 0}, {uint64_t(-2), UINT64_MAX}};
     uint8_t both[] = {1, 1};
     auto d = make_value(m, {IB_DECIMAL(3,1), wide, both}, 1);
@@ -83,15 +149,11 @@ int main() {
     at<void *>(entry.info, 48) = nullptr;
     auto key = entry.child(0);
     at<std::string>(key.info, 16) = "JSON";
-    try {
-        read_type(output, &schema);
-        assert(false);
-    } catch (const std::runtime_error &e) {
-        assert(std::string(e.what()).find("JSON") != std::string::npos);
-    }
+    auto json_map = read_type(output, &schema);
+    assert(output.shapes.at(json_map - IB_NESTED(0)).fields[0].type == IB_JSON);
     at<std::string>(key.info, 16).clear();
-    assert(output.shapes.empty());
     auto k = read_type(output, &schema);
+    assert(k != json_map);
     const auto &mapping = output.shapes.at(k - IB_NESTED(0));
     assert(mapping.kind == IB_MAP && mapping.fields[0].type == IB_VARCHAR);
     const auto &fields = output.shapes.at(mapping.fields[1].type - IB_NESTED(0));

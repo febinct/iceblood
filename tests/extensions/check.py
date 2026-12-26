@@ -180,6 +180,9 @@ def main():
     from native_abi import checks as abi_checks
     from native_sql import native_sql_checks
     from parallel import checks as parallel_checks
+    from geo import checks as geo_checks
+    from any import checks as any_checks
+    from host_query import checks as host_checks
     from tables import checks as table_checks, lifecycle
     from nested import checks as nested_checks
     from lateral import checks as lateral_checks
@@ -206,7 +209,8 @@ def main():
         native_sql_checks(binary, native)
         print("ok Iceblood C ABI and SQL", flush=True)
         for name, checks in [("types", type_checks), ("tables", table_checks),
-                             ("nested", nested_checks), ("parallel", parallel_checks)]:
+                             ("nested", nested_checks), ("parallel", parallel_checks),
+                             ("geo", geo_checks), ("any", any_checks), ("host_query", host_checks)]:
             library = folder / (name + native.suffix)
             build(name + ".c", HERE.parents[1] / "include", library)
             checks(binary, library)
@@ -274,6 +278,8 @@ def main():
         from duck_table_v2 import checks as table_checks
 
         nested_checks(binary, bridge, args.duckdb_include, folder)
+        from geo_v2 import checks as geo_v2_checks
+        geo_v2_checks(binary, bridge, args.duckdb_include, folder)
         table_checks(binary, bridge, args.duckdb_include, folder)
 
 

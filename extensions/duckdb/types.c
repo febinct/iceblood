@@ -13,7 +13,7 @@
 #define KIND(i, d) [IB_##i] = {ID(d), #d}
 
 static const struct { DUCKDB_V2_LOGICAL_TYPE_ID id; const char *name; } kinds[] = {
-    [0] = {ID(TYPE), "TYPE"}, [IB_SIGNATURE_ANY] = {ID(ANY), "ANY"},
+    [0] = {ID(TYPE), "TYPE"}, [IB_ANY] = {ID(ANY), "ANY"},
     KIND(BOOL, BOOLEAN), KIND(TINYINT, TINYINT), KIND(SMALLINT, SMALLINT), KIND(INTEGER, INTEGER),
     KIND(BIGINT, BIGINT), KIND(UTINYINT, UTINYINT), KIND(USMALLINT, USMALLINT), KIND(UINTEGER, UINTEGER),
     KIND(UBIGINT, UBIGINT), KIND(FLOAT, FLOAT), KIND(DOUBLE, DOUBLE), KIND(VARCHAR, VARCHAR), KIND(BLOB, BLOB),
@@ -21,12 +21,13 @@ static const struct { DUCKDB_V2_LOGICAL_TYPE_ID id; const char *name; } kinds[] 
     [IB_TIMESTAMPTZ] = {ID(TIMESTAMP_TZ), "TIMESTAMP WITH TIME ZONE"},
     [IB_TIMESTAMPTZ_NS] = {ID(TIMESTAMP_TZ_NS), "TIMESTAMPTZ_NS"},
     KIND(UUID, UUID), KIND(HUGEINT, HUGEINT), KIND(UHUGEINT, UHUGEINT), KIND(INTERVAL, INTERVAL),
-    KIND(LIST, LIST), KIND(STRUCT, STRUCT), KIND(MAP, MAP),
+    KIND(GEOMETRY, GEOMETRY), KIND(LIST, LIST), KIND(STRUCT, STRUCT), KIND(MAP, MAP),
 };
 #undef KIND
 
 logical *ib_leaf(uint64_t kind) {
-    if (kind >= IB_LIST && kind != IB_SIGNATURE_ANY && (!ib_decimal(kind) || IB_DECIMAL((kind >> 8) & 255, kind & 255) != kind)) return NULL;
+    if (kind >= IB_LIST && kind != IB_ANY && kind != IB_GEOMETRY &&
+        (!ib_decimal(kind) || IB_DECIMAL((kind >> 8) & 255, kind & 255) != kind)) return NULL;
     logical *t = calloc(1, sizeof(*t));
     if (!t) return NULL;
     t->handle.internal_ptr = t;
@@ -47,6 +48,8 @@ void ib_release(logical *t) {
         free(t->fields[i].name);
         ib_release(t->fields[i].child);
     }
+    free(t->alias);
+    free(t->crs);
     free(t->fields);
     free(t);
 }
@@ -56,6 +59,7 @@ static bool valid_name(const duckdb_v2_str *s) {
 }
 
 logical *ib_composite(uint64_t kind, idx_t count, const duckdb_v2_identifier_t *names, logical *const *children) {
+    if (kind != IB_LIST && kind != IB_STRUCT && kind != IB_MAP) return NULL;
     if (!count || count >= 4096 || !children || (kind == IB_STRUCT && !names) ||
         (kind == IB_LIST && count != 1) || (kind == IB_MAP && count != 2)) return NULL;
     logical *t = ib_leaf(0);
@@ -66,7 +70,7 @@ logical *ib_composite(uint64_t kind, idx_t count, const duckdb_v2_identifier_t *
     t->count = count;
     for (idx_t i = 0; i < count; ++i) {
         logical *child = children[i];
-        if (!child || !child->kind || child->depth >= 32 || t->nodes + child->nodes > 4096) goto bad;
+        if (!child || !child->kind || child->kind == IB_ANY || child->depth >= 32 || t->nodes + child->nodes > 4096) goto bad;
         t->nodes += child->nodes;
         if (t->depth <= child->depth) t->depth = child->depth + 1;
         t->fields[i].child = ib_retain(child);
@@ -88,9 +92,67 @@ bad:
     return NULL;
 }
 
-bool ib_same_type(const logical *a, const logical *b) {
+static char *copy_name(const duckdb_v2_str *name) {
+    if (!name || !valid_name(name)) return NULL;
+    char *s = malloc(name->len + 1);
+    if (!s) return NULL;
+    memcpy(s, name->ptr, name->len);
+    s[name->len] = 0;
+    return s;
+}
+
+static logical *geometry(const duckdb_v2_str *crs) {
+    logical *t = ib_leaf(IB_GEOMETRY);
+    if (t && crs && !(t->crs = copy_name(crs))) { ib_release(t); return NULL; }
+    return t;
+}
+
+// Copy the root only. Immutable child handles retain nested aliases.
+logical *ib_alias(logical *base, const duckdb_v2_str *name) {
+    if (!base || !base->kind || base->kind == IB_ANY) return NULL;
+    logical *t = ib_leaf(0);
+    if (!t) return NULL;
+    t->kind = base->kind;
+    t->nodes = base->nodes;
+    t->depth = base->depth;
+    t->alias = copy_name(name);
+    if (!t->alias) goto bad;
+    if (base->crs && !(t->crs = copy_name(&(duckdb_v2_str){base->crs, strlen(base->crs)}))) goto bad;
+    if (!base->count) return t;
+    t->fields = calloc(base->count, sizeof(member));
+    if (!t->fields) goto bad;
+    t->count = base->count;
+    for (idx_t i = 0; i < base->count; ++i) {
+        const char *field = base->fields[i].name;
+        if (field && !(t->fields[i].name = copy_name(&(duckdb_v2_str){field, strlen(field)}))) goto bad;
+        t->fields[i].child = ib_retain(base->fields[i].child);
+    }
+    return t;
+bad:
+    ib_release(t);
+    return NULL;
+}
+
+static logical *json(void) {
+    logical *t = ib_leaf(IB_VARCHAR);
+    logical *alias = ib_alias(t, &(duckdb_v2_str){"JSON", 4});
+    ib_release(t);
+    return alias;
+}
+
+static DUCKDB_V2_ERROR factory_create_type_with_alias(factory_handle factory, type_handle base,
+        const duckdb_v2_identifier_t *name, type_handle *out, error_handle *err) {
+    if (!factory || !out || !base) return ib_duck_error(err, "invalid type alias arguments");
+    logical *t = ib_alias(ib_logical(base), name);
+    if (!t) return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "invalid DuckDB type alias");
+    *out = &t->handle;
+    return OK;
+}
+
+bool ib_same_storage(const logical *a, const logical *b) {
     if (a == b) return true;
     if (!a || !b || a->kind != b->kind || a->count != b->count) return false;
+    if (strcmp(a->crs ? a->crs : "", b->crs ? b->crs : "")) return false;
     for (idx_t i = 0; i < a->count; ++i) {
         if (a->kind == IB_STRUCT && strcasecmp(a->fields[i].name, b->fields[i].name)) return false;
         if (!ib_same_type(a->fields[i].child, b->fields[i].child)) return false;
@@ -98,12 +160,23 @@ bool ib_same_type(const logical *a, const logical *b) {
     return true;
 }
 
+bool ib_same_type(const logical *a, const logical *b) {
+    return a == b || (ib_same_storage(a, b) && !strcmp(a->alias ? a->alias : "", b->alias ? b->alias : ""));
+}
+
 // Nested indices only have meaning within their registry. Rebuild the
 // descriptor tree when a module signature becomes a table result column.
 uint64_t ib_duck_type_id(ib_registry *r, type_handle h) {
     logical *t = ib_logical(h);
     if (!t) return 0;
-    if (!t->count) return t->kind == IB_SIGNATURE_ANY ? 0 : t->kind;
+    if (t->kind == IB_GEOMETRY) {
+        ib_field crs = {t->crs ? t->crs : "", IB_BLOB};
+        return ib_registry_add(r, IB_GEOMETRY, 1, &crs);
+    }
+    // Only JSON over VARCHAR has a distinct host alias. In particular an
+    // extension's GEOGRAPHY over BLOB need not contain WKB.
+    if (t->kind == IB_VARCHAR && t->alias && !strcasecmp(t->alias, "JSON")) return IB_JSON;
+    if (!t->count) return t->kind == IB_ANY ? 0 : t->kind;
     if (!r) return 0;
     ib_field *fields = calloc(t->count, sizeof(*fields));
     if (!fields) return 0;
@@ -119,28 +192,61 @@ done:
     return tag;
 }
 
-type_handle ib_duck_type(const ib_registry *r, uint64_t tag) {
-    if (!tag) return NULL;
-    logical *t = NULL;
-    if (tag < IB_NESTED(0)) {
-        t = ib_leaf(tag);
-    } else {
-        const ib_nested_type *s = r ? ib_registry_get(r, tag) : NULL;
-        if (!s) return NULL;
-        logical **children = calloc(s->count, sizeof(*children));
-        duckdb_v2_str *names = calloc(s->count, sizeof(*names));
-        if (children && names) {
-            for (idx_t i = 0; i < s->count; ++i) {
-                const char *name = s->fields[i].name;
-                if (name) names[i] = (duckdb_v2_str){name, strlen(name)};
-                children[i] = ib_logical(ib_duck_type(r, s->fields[i].type));
-                if (!children[i]) break;
-            }
-            t = ib_composite(s->kind, s->count, names, children);
-            for (idx_t i = 0; i < s->count; ++i) ib_release(children[i]);
+// Dynamic descriptors follow the module's registered shapes. Both sets
+// of fields are borrowed for this invocation. Type handles copy all names.
+const ib_registry *ib_input_types(ib_duck_function *fn, const ib_call *call, ib_registry *view) {
+    const ib_registry *r = fn->registry;
+    for (idx_t i = 0; i < call->argc; ++i) {
+        if (fn->desc.args[i] != IB_ANY || call->args[i].type < IB_NESTED(0) + r->count) continue;
+        const ib_call_with_types *args = (const ib_call_with_types *)call;
+        if (!args->types || args->type_count > 1024 - r->count) {
+            snprintf(call->error, IB_ERROR_SIZE, "invalid DuckDB ANY input types");
+            return NULL;
         }
-        free(children);
-        free(names);
+        for (idx_t j = 0; j < args->type_count; ++j) {
+            if (args->types[j].kind == IB_GEOGRAPHY) {
+                snprintf(call->error, IB_ERROR_SIZE, "DuckDB C v2 has no native GEOGRAPHY type for ANY");
+                return NULL;
+            }
+        }
+        view->count = r->count + args->type_count;
+        memcpy(view->types, r->types, r->count * sizeof(*view->types));
+        memcpy(view->types + r->count, args->types, args->type_count * sizeof(*view->types));
+        return view;
+    }
+    return r;
+}
+
+logical *ib_argument(ib_duck_function *fn, const ib_registry *types, idx_t index, const ib_vector *arg) {
+    return fn->desc.args[index] == IB_ANY ? ib_logical(ib_duck_type(types, arg->type))
+                                         : ib_retain(fn->arguments[index]);
+}
+
+type_handle ib_duck_type(const ib_registry *r, uint64_t tag) {
+    logical *t = NULL;
+    if (tag == IB_JSON) t = json();
+    else if ((tag && tag < IB_LIST) || ib_decimal(tag)) t = ib_leaf(tag);
+    else if (tag >= IB_NESTED(0)) {
+        const ib_nested_type *s = ib_registry_get(r, tag);
+        if (s && s->kind == IB_GEOMETRY) {
+            const char *crs = s->fields[0].name;
+            t = geometry(*crs ? &(duckdb_v2_str){crs, strlen(crs)} : NULL);
+        } else if (s) {
+            logical **children = calloc(s->count, sizeof(*children));
+            duckdb_v2_str *names = calloc(s->count, sizeof(*names));
+            if (children && names) {
+                for (idx_t i = 0; i < s->count; ++i) {
+                    const char *name = s->fields[i].name;
+                    if (name) names[i] = (duckdb_v2_str){name, strlen(name)};
+                    children[i] = ib_logical(ib_duck_type(r, s->fields[i].type));
+                    if (!children[i]) break;
+                }
+                t = ib_composite(s->kind, s->count, names, children);
+                for (idx_t i = 0; i < s->count; ++i) ib_release(children[i]);
+            }
+            free(children);
+            free(names);
+        }
     }
     return t ? &t->handle : NULL;
 }
@@ -173,6 +279,7 @@ static DUCKDB_V2_ERROR logical_type_get_id(type_handle type, DUCKDB_V2_LOGICAL_T
 }
 
 static const char *type_name(const logical *t) {
+    if (t->alias) return t->alias;
     return ib_decimal(t->kind) ? "DECIMAL" : kinds[t->kind].name;
 }
 
@@ -185,7 +292,8 @@ static DUCKDB_V2_ERROR logical_type_get_name(type_handle type, duckdb_v2_identif
 
 static DUCKDB_V2_ERROR logical_type_get_param_count(type_handle type, idx_t *count, error_handle *err) {
     if (!type || !count) return ib_duck_error(err, "invalid type or parameter count");
-    *count = ib_decimal(ib_logical(type)->kind) ? 2 : ib_logical(type)->count;
+    logical *t = ib_logical(type);
+    *count = ib_decimal(t->kind) ? 2 : t->crs ? 1 : t->count;
     return OK;
 }
 
@@ -198,7 +306,12 @@ static DUCKDB_V2_ERROR factory_create_type_from_id(factory_handle factory, DUCKD
     for (size_t i = 1; i <= IB_MAP; ++i) if (kinds[i].id == id) kind = i;
     logical *t = NULL;
     if (!count && id == ID(ANY)) {
-        t = ib_leaf(IB_SIGNATURE_ANY);
+        t = ib_leaf(IB_ANY);
+    } else if (id == ID(GEOMETRY)) {
+        duckdb_v2_str crs;
+        if (count == 1 && ib_varchar_param(values[0], &crs) &&
+            (!names || !names->len || (names->ptr && ib_duck_same_identifier(*names, (duckdb_v2_str){"crs", 3}))))
+            t = geometry(&crs);
     } else if (!count && kind && kind < IB_LIST) {
         t = ib_leaf(kind);
     } else if (id == ID(DECIMAL) && count == 2 && (!names || (!names[0].len && !names[1].len))) {
@@ -219,9 +332,9 @@ static DUCKDB_V2_ERROR factory_create_type_from_id(factory_handle factory, DUCKD
     return OK;
 }
 
-// Parse only the built-in spelling of supported types. Identifiers and
-// strings arrive as views and need not have a trailing NUL.
-typedef struct { const char *p, *end; } parser;
+// Built-ins and this module's aliases arrive as views without a required
+// trailing NUL.
+typedef struct { const char *p, *end; factory_handle factory; } parser;
 
 static void spaces(parser *p) {
     while (p->p < p->end && isspace((unsigned char)*p->p)) ++p->p;
@@ -254,8 +367,28 @@ static unsigned number(parser *p) {
     return start == p->p ? 39 : x;
 }
 
+static logical *parse_geometry(parser *p) {
+    if (!take(p, '(')) return geometry(NULL);
+    if (!take(p, '\'')) return NULL;
+    char crs[4096];
+    size_t n = 0;
+    while (p->p < p->end) {
+        char c = *p->p++;
+        if (c == '\'') {
+            if (p->p == p->end || *p->p != '\'')
+                return take(p, ')') ? geometry(&(duckdb_v2_str){crs, n}) : NULL;
+            ++p->p;
+        }
+        if (n == sizeof(crs) - 1) return NULL;
+        crs[n++] = c;
+    }
+    return NULL;
+}
+
 static logical *primitive(parser *p) {
-    if (word(p, "any")) return ib_leaf(IB_SIGNATURE_ANY);
+    if (word(p, "geometry")) return parse_geometry(p);
+    if (word(p, "json")) return json();
+    if (word(p, "any")) return ib_leaf(IB_ANY);
     static const struct { const char *name; uint64_t id; } aliases[] = {
         {"bool", IB_BOOL}, {"logical", IB_BOOL}, {"int1", IB_TINYINT}, {"int2", IB_SMALLINT},
         {"short", IB_SMALLINT}, {"int", IB_INTEGER}, {"int4", IB_INTEGER}, {"int32", IB_INTEGER},
@@ -349,7 +482,15 @@ static logical *parse_type(parser *p, unsigned depth) {
     logical *t;
     if (word(p, "struct")) t = parse_fields(p, depth, IB_STRUCT);
     else if (word(p, "map")) t = parse_fields(p, depth, IB_MAP);
-    else t = primitive(p);
+    else {
+        const char *start = p->p;
+        t = primitive(p);
+        if (!t && p->factory && p->p == start) {
+            char *alias = field_name(p);
+            if (alias) t = ib_lookup_alias(p->factory, &(duckdb_v2_str){alias, strlen(alias)});
+            free(alias);
+        }
+    }
     while (t && take(p, '[')) {
         logical *list = take(p, ']') ? ib_composite(IB_LIST, 1, NULL, &t) : NULL;
         ib_release(t);
@@ -362,7 +503,7 @@ static DUCKDB_V2_ERROR factory_create_type_from_text(factory_handle factory, con
                                                      type_handle *out, error_handle *err) {
     if (!factory || !out || !text || !text->ptr || !ib_duck_utf8(text->ptr, text->len) || memchr(text->ptr, 0, text->len))
         return ib_duck_error(err, "invalid type text or output");
-    parser p = {text->ptr, text->ptr + text->len};
+    parser p = {text->ptr, text->ptr + text->len, factory};
     logical *t = parse_type(&p, 0);
     spaces(&p);
     if (!t || p.p != p.end) {
@@ -374,7 +515,7 @@ static DUCKDB_V2_ERROR factory_create_type_from_text(factory_handle factory, con
 }
 
 // The by-name type factory takes an owned identifier, separate from its
-// logical type parameters. Only built-in types can be resolved here.
+// logical type parameters.
 typedef duckdb_v2_qname_handle qname_handle;
 typedef struct {
     struct _duckdb_v2_qname handle;
@@ -406,7 +547,7 @@ static DUCKDB_V2_ERROR qname_create(const duckdb_v2_identifier_t *parts, idx_t n
 
 static DUCKDB_V2_ERROR qname_parse(const duckdb_v2_str *name, qname_handle *out, error_handle *err) {
     if (!name || !name->ptr || !out) return ib_duck_error(err, "missing qualified name");
-    parser p = {name->ptr, name->ptr + name->len};
+    parser p = {name->ptr, name->ptr + name->len, NULL};
     duckdb_v2_identifier_t parts[3];
     idx_t count = 0;
     DUCKDB_V2_ERROR status = DUCKDB_V2_ERROR_INPUT_INVALID;
@@ -446,7 +587,14 @@ static DUCKDB_V2_ERROR factory_create_type_from_name(factory_handle factory, qna
     qname *q = (qname *)name;
     if (q->count != 1) return ib_duck_unsupported(err, "catalog-qualified DuckDB types");
     const duckdb_v2_str *text = &q->parts[0];
-    if (!count) return factory_create_type_from_text(factory, text, out, err);
+    if (!count) {
+        logical *alias = ib_lookup_alias(factory, text);
+        if (!alias) return factory_create_type_from_text(factory, text, out, err);
+        *out = &alias->handle;
+        return OK;
+    }
+    if (!strcasecmp(text->ptr, "geometry"))
+        return factory_create_type_from_id(factory, ID(GEOMETRY), names, values, count, out, err);
     const char *part = text->ptr;
     if (!strcasecmp(part, "decimal") || !strcasecmp(part, "numeric"))
         return factory_create_type_from_id(factory, ID(DECIMAL), names, values, count, out, err);
@@ -466,12 +614,22 @@ static void append(text_buffer *b, const char *s) {
 }
 
 static void render(text_buffer *b, const logical *t) {
+    if (t->alias) { append(b, t->alias); return; }
     if (t->kind == IB_LIST) {
         render(b, t->fields[0].child);
         append(b, "[]");
         return;
     }
     append(b, type_name(t));
+    if (t->crs) {
+        append(b, "('");
+        for (const char *s = t->crs; *s; ++s) {
+            if (*s == '\'') append(b, "'");
+            if (b->out) b->out[b->len] = *s;
+            ++b->len;
+        }
+        append(b, "')");
+    }
     if (ib_decimal(t->kind)) {
         char params[16];
         snprintf(params, sizeof(params), "(%u,%u)", (unsigned)(t->kind >> 8 & 255), (unsigned)(t->kind & 255));
@@ -519,6 +677,7 @@ void ib_duck_types_api(duckdb_ext_api_v2 *api) {
     INSTALL(factory_create_type_from_name);
     INSTALL(factory_create_type_from_id);
     INSTALL(factory_create_type_from_text);
+    INSTALL(factory_create_type_with_alias);
     INSTALL(logical_type_destroy);
     INSTALL(logical_type_copy);
     INSTALL(logical_type_get_id);

@@ -63,7 +63,7 @@ struct Bound {
     explicit Bound(const Function &fn)
         : callbacks(at<Behavior>(fn.definition.get(), behavior_offset)),
           path{"system", "main", fn.name}, extra(at<std::string>(fn.definition.get(), 40)),
-          positional(fn.table.positional), definition(fn.definition) {}
+          positional(fn.table.base.positional), definition(fn.definition) {}
 };
 static_assert(sizeof(Bound) == 488 && offsetof(Bound, definition) == 472);
 
@@ -172,6 +172,7 @@ struct Cursor {
     // Output shape indexes belong to this bind, never to the catalog.
     Module output;
     Names names;
+    Types results;
     std::vector<uint64_t> types;
     std::vector<ib_field> columns;
     std::vector<Value> arguments;
@@ -190,23 +191,25 @@ struct Cursor {
             if (!supplied && !fn.defaults.at(i)) {
                 // Typed **kwargs reserve optional slots, but omitted options
                 // do not appear in the call's named argument map.
-                if (i >= bound.positional && ((fn.table.optional >> i) & 1)) continue;
+                if ((fn.table.options >> i) & 1) continue;
                 throw std::runtime_error("missing required C++ table argument");
             }
-            auto value = supplied ? make_value(*fn.module, call.args[i]) : copy_value(fn.defaults[i]);
-            if (value.is_null) value.type = make_type(*fn.module, fn.args[i]);
+            auto value = supplied ? make_value(argument_type(*fn.module, fn, i, call), call.args[i])
+                                  : copy_value(fn.defaults[i]);
+            if (!supplied && value.is_null && fn.args[i] != IB_ANY)
+                value.type = argument_type(*fn.module, fn, i);
             bound.arguments.push_back(value.type);
             if (i < bound.positional) {
                 arguments.push_back(std::move(value));
             } else {
-                const auto name = fn.table.names[i];
+                const auto name = fn.table.base.names[i];
                 bound.keywords.emplace_back(name);
                 named.index.emplace(name, named.values.size());
                 named.values.emplace_back(name, std::move(value));
             }
         }
 
-        Types inputs, results;
+        Types inputs;
         Names input_names;
         if (bound.callbacks.in_out) {
             for (const auto &value : arguments) inputs.push_back(value.type);
@@ -248,7 +251,7 @@ struct Cursor {
                 return;
             }
             chunk.reset();
-            chunk = std::make_unique<Chunk>(output, types, 0);
+            chunk = std::make_unique<Chunk>(output, types, 0, &results);
             offset = 0;
             ScanInput in{bind.get(), local.get(), global.get()};
             if (bound.callbacks.scan) {
@@ -305,7 +308,7 @@ int32_t close_cursor(ib_call *call) {
 void register_table(Module &, Function &fn, const void *raw) {
     check_scan(at<Behavior>(raw, behavior_offset));
     fn.desc.kind = IB_TABLE;
-    fn.desc.flags = IB_DYNAMIC_SCHEMA;
+    fn.desc.flags = IB_DYNAMIC_SCHEMA | (fn.table.options ? IB_TYPED_OPTIONS : 0);
     fn.desc.result = 0;
     fn.desc.state_size = sizeof(Cursor *);
     fn.desc.scalar = start<false>;

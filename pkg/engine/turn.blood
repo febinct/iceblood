@@ -268,7 +268,7 @@ priv fn Lake.know_made(mut l: Lake, name: Vec<str>) needs { std.sys.Fs } {
 }
 
 /// Remembers how the transaction first saw a table.
-priv fn Lake.see(mut l: Lake, key: str, seen: tabular.Table) {
+priv fn see_table(mut l: Lake, key: str, seen: tabular.Table) {
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return }
     if !t.seen.any(|x: (str, tabular.Table)| -> bool { x.0 == key }) { t.seen.push((key.clone(), seen.clone())) }
     l.turn = .Some(move t)
@@ -294,7 +294,10 @@ priv fn target_in_turn(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> l
     if lake.changed_one(key) is .Some(o) { return o }
     if lake.is_dropped(key) { fail .Catalog { error: .NoTable { name: name.clone() } } }
     let o: ledger.Open = open_fresh(name, mut lake, pool)?
-    if lake.seen_one(key) is .Some(x) {
+    if lake.nested_pins != 0 && in_catalog(name, lake) { nested_grants(lake.nested_pins, pool, true)? }
+    let prior: Option<tabular.Table> = lake.seen_one(key)
+    if prior is .None { prior = nested_pin(lake.nested_pins, key, .Some(o.table))? }
+    if prior is .Some(x) {
         // An ALTER of another writer makes no snapshot.
         if snap_of(x) != snap_of(o.table) || !has_shape(o.table, x) {
             // A catalog may leave out the snapshot.
@@ -302,7 +305,7 @@ priv fn target_in_turn(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> l
             let back: Option<ledger.Open> = whole.back_at(x) catch { e => fail ledger_error(e) }
             return back ?? fail .Ledger { error: .Conflict { name: name.clone() } }
         }
-    } else { lake.see(key, o.table) }
+    } else { see_table(mut lake, key, o.table) }
     o.hold()
 }
 
@@ -325,12 +328,19 @@ priv fn open_in_turn(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) 
         let key: str = lake.key(n)
         if lake.is_dropped(key) { fail .Catalog { error: .NoTable { name: n.clone() } } }
         let known: Option<tabular.Table> = if lake.changed_one(key) is .Some(o) { .Some(o.table.clone()) } else { lake.seen_one(key) }
+        if known is .None { known = nested_pin(lake.nested_pins, key)? }
         if known is .Some(t) { out.push(TableInfo { path: n.clone(), table: t.clone() }) } else { new.push(n.clone()) }
     }
-    for t in open_now(new, mut lake, pool)? {
-        lake.see(lake.key(t.path), t.table)
-        out.push(t.clone())
+    let rest: bool = lake.nested_pins != 0 && lake.rest.len() > 0
+    if rest && out.len() > 0 { nested_grants(lake.nested_pins, pool, false)? }
+    let opened = open_now(new, mut lake, pool)?
+    if rest && opened.len() > 0 { nested_grants(lake.nested_pins, pool, true)? }
+    for t in mut opened {
+        let key: str = lake.key(t.path)
+        if nested_pin(lake.nested_pins, key, .Some(t.table))? is .Some(first) { t.table = move first }
+        if lake.turn is .Some(_) { see_table(mut lake, key, t.table) }
     }
+    out.append_move(move opened)
     out
 }
 

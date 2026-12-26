@@ -80,6 +80,11 @@ CASES = {
     "geography": [
         ("select count(*) from s2_dependencies()", [[5]]),
         ("select count(*) from s2_data_cities()", [[243]]),
+        ("select s2_astext(geog) from s2_data_cities() where name = 'Vatican City'",
+         [["POINT (12.4533865 41.90328219999999)"]]),
+        ("select s2_astext(s2_geogfromwkb(s2_aswkb(s2_geogfromtext(wkt)))) "
+         "from (values (1, 'POINT (0 1)'), (2, null), (3, 'POINT EMPTY')) t(i,wkt) order by i",
+         [["POINT (0 1)"], [None], ["POINT EMPTY"]]),
     ],
     "raster": [
         ("select count(*) from RT_Drivers()", [[132]]),
@@ -102,6 +107,12 @@ CASES = {
         ("select model, datasets, fields, metrics from ossie_load('@fixture')", [["inventory", 1, 1, 1]]),
         ("select model, spec_version, relationships from ossie_load('@fixture', validate_sources := false)",
          [["inventory", "0.2.0.dev0", 0]]),
+        ("create or replace temp table stock(amount integer); "
+         "select model, datasets from ossie_load('@fixture', validate_sources := true, "
+         "rebind := map {'memory':'temp'})", [["inventory", 1]]),
+        ("create or replace temp table stock as select * from (values (3), (7)) t(amount); "
+         "select * from ossie_load('@fixture', rebind := map {'memory':'temp'}); "
+         "select stock_level from ossie_query(['stock_level'])", [[10]]),
     ],
     "firebird": [
         ("select count(remote_sql) from firebird_last_query()", [[0]]),
@@ -115,6 +126,25 @@ CASES = {
         ("select target_table, current_version, latest_stored_version from duck_schema_version('no_table')",
          [["no_table", 0, 0]]),
         ("select count(*) from duck_schema_version()", [[0]]),
+        ("attach ':memory:' as warehouse; create table warehouse.stock(amount integer); "
+         "select target_catalog, target_schema, target_table, current_version, latest_stored_version "
+         "from duck_schema_version('stock', catalog_name := 'warehouse', schema_name := 'main')",
+         [["warehouse", "main", "stock", 0, 0]]),
+        ("attach ':memory:' as versions; create schema versions._duck_schema; "
+         "create table versions.stock(amount integer); "
+         "create table versions._duck_schema.table_versions as "
+         "select 'main' as target_schema, 'stock' as target_table, n as version, state as status, "
+         "'CREATE TABLE stock(amount INTEGER);' as table_definition, 'initial' as description, "
+         "timestamp '2023-02-01 00:00:00' as applied_at "
+         "from (values (1::bigint, 'APPLIED'), (2::bigint, 'ROLLED_BACK')) t(n,state); "
+         "use versions; select target_table, current_version, latest_stored_version, description "
+         "from duck_schema_version('stock')", [["stock", 1, 2, "initial"]]),
+    ],
+    "gatekeeper": [
+        ("select allowed, code from gatekeeper_validate('select sum(1)', use_default_functions := true)",
+         [[True, "ok"]]),
+        ("select allowed, code from gatekeeper_validate('select sum(1)', use_default_functions := false)",
+         [[False, "forbidden"]]),
     ],
     "rdf": [
         ("select is_valid_r2rml('@fixture')", [[True]]),
@@ -123,6 +153,8 @@ CASES = {
     "stac": [
         ("select collection, id, stac_version, datetime from stac_read('@fixture')",
          [["inventory", "sample", "1.0.0", "2020-02-10T01:02:03Z"]]),
+        ("select st_astext(geometry) as wkt, st_crs(geometry) as crs, bbox.minx, bbox.miny "
+         "from stac_read('@fixture')", [["POINT (9 4)", "EPSG:4326", 9.0, 4.0]]),
     ],
     "anofox_statistics": [
         ("select (cramers_v_agg(i%2, i%2) * 1000)::bigint from range(10000) t(i)", [[1000]]),
@@ -154,10 +186,12 @@ CASES = {
         ("select md_valid('# Iceblood')", [[True]]),
         ("select title, content, start_line, end_line from read_markdown_sections('@fixture', "
          "content_as_varchar := true)", [["Intro", "Some text.\n", 1, 3]]),
+        ("select value_to_md([1, 2])::varchar", [["[1, 2]"]]),
     ],
     "webbed": [
         ("select html_unescape('A &amp; B')", [["A & B"]]),
         ("select xml_extract_all_text('<p>café</p>'::varchar)", [["café"]]),
+        ("select xml_extract_all_text(to_xml({'title':'café'}))", [["café"]]),
     ],
     "panduck": [
         ("select panduck_builtin_format_for('paper.tex')", [["latex"]]),
@@ -168,6 +202,10 @@ CASES = {
     "dmb": [
         ("select selector, property, value from dcs_rules('h1 { color: red; }')", [["h1", "color", "red"]]),
         ("select len(dcs_sheet('h1 { color: red; }'))", [[1]]),
+        ("select s[1].extra::varchar as rule_extra, s[1].declarations[1].extra::varchar as decl_extra "
+         "from (select dcs_sheet('h1 { color: red; }') as s)",
+         [['{"line":1,"column":1}', '{"line":1,"column":6}']]),
+        ("select dcs_format(dcs_sheet('h1 { color: red; }'))", [["h1 { color: red; }\n"]]),
     ],
     "waddle": [
         ("select sum(length(waddle(case when i in (63,64,2047,2048,4096) then null "
@@ -210,6 +248,9 @@ CASES = {
     "yaml": [
         ("select yaml_exists('answer: 42'::varchar, '$.answer'::varchar)", [[True]]),
         ("select yaml_value('title: abc'::varchar, '$.title'::varchar)", [["abc"]]),
+        ("select yaml_to_json(to_yaml({'answer':42,'note':'héllo'}))::varchar",
+         [['{"answer":42,"note":"héllo"}']]),
+        ("select yaml_array_length(yaml_agg(i)) from range(4099) t(i)", [[4099]]),
     ],
     "read_lines": [
         ("select * from parse_lines('alpha\nbeta') order by line_number", [[1, "alpha\n", 0], [2, "beta", 6]]),
@@ -220,6 +261,9 @@ CASES = {
         ("select line_number, content, byte_offset from read_lines('@fixture', '4098-4099', 'both') "
          "order by line_number", [[4098, "測試", 28673], [4099, "last", 28680]]),
         ("select count(*) as n, max(byte_offset) as last_offset from read_lines('@fixture*')", [[4099, 28680]]),
+        ("select line_number, content from read_lines('@fixture', 2, null::boolean)", [[2, "\n"]]),
+        ("select line_number, content from read_lines('@fixture', lines := [2, 4], trim := true) "
+         "order by line_number", [[2, ""], [4, "測試"]]),
     ],
 }
 
@@ -244,9 +288,10 @@ FIXTURES = {
           rr:subjectMap [rr:template "urn:reading:{id}"];
           rr:predicateObjectMap [rr:predicate <urn:value>; rr:objectMap [rr:column "value"]] .
     """),
+    # STAC 0.5.0 reads integer point ordinates as zero. Use JSON floating-point numbers.
     "stac": ("item.json", """
         {"stac_extensions":[],"collection":"inventory","stac_version":"1.0.0","type":"Feature",
-         "id":"sample","geometry":{"type":"Point","coordinates":[9,4]},"bbox":[9,4,9,4],
+         "id":"sample","geometry":{"type":"Point","coordinates":[9.0,4.0]},"bbox":[9,4,9,4],
          "properties":{"datetime":"2020-02-10T01:02:03Z"},"links":[],"assets":{}}
     """),
 }
@@ -297,6 +342,16 @@ def reference(path, directory):
         print(json.dumps([db.execute(sql).fetchall() for sql in sql_queries]))
 
 
+def last_result(output):
+    # The CLI emits one array per result. DuckDB's execute().fetchall() returns the last.
+    decoder = json.JSONDecoder()
+    while True:
+        rows, end = decoder.raw_decode(output)
+        output = output[end:].lstrip()
+        if not output:
+            return [list(row.values()) for row in rows]
+
+
 def run(args, path, folder):
     name = path.stem
     cases = queries(name, folder)
@@ -319,7 +374,7 @@ def run(args, path, folder):
                 if p.returncode < 0 or "extension initialization failed" in p.stderr:
                     break
                 continue
-            actual = [list(row.values()) for row in json.loads(p.stdout)]
+            actual = last_result(p.stdout)
             if json.dumps(actual) != json.dumps(rows):
                 results["errors"].append([sql, {"expected": rows, "actual": actual}])
             else:

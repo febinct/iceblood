@@ -36,6 +36,10 @@ bool ib_duck_failed(void);
 
 int32_t ib_duck_aggregate_prepare(ib_duck_function *fn);
 void ib_duck_table_prepare(ib_duck_function *fn);
+const ib_host *ib_duck_host(duckdb_connection con);
+duckdb_error_data ib_duck_error_data(duckdb_error_type type, const char *message);
+void ib_duck_arrow_api(duckdb_ext_api_v1 *api);
+void ib_duck_query_api(duckdb_ext_api_v1 *api);
 void ib_duck_table_api(duckdb_ext_api_v1 *api);
 
 #endif

@@ -2,6 +2,12 @@
 #include "abi.hpp"
 
 namespace ibcpp {
+struct LogicalType;
+// A concrete parameter retains its declaration, including aliases. ANY
+// takes its type from the current call, never a preceding invocation.
+LogicalType argument_type(const Module &, const Function &, size_t index, const ib_call &call = {});
+LogicalType result_type(const Module &, const Function &);
+
 struct Allocator {
     uint8_t *(*allocate)(void *, uint64_t);
     void (*free)(void *, uint8_t *, uint64_t);

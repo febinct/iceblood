@@ -2,6 +2,7 @@
 #include "bridge.h"
 #include "tables.h"
 #include "types.h"
+#include "vectors.h"
 
 #include <dlfcn.h>
 #include <stdio.h>
@@ -205,6 +206,13 @@ typedef struct definition {
     const char *skipped;
 } definition;
 
+typedef struct custom_type {
+    struct _duckdb_v2_custom_type handle;
+    module *owner;
+    char *name;
+    logical *base;
+} custom_type;
+
 struct _duckdb_extension_info {
     ib_extension_with_types desc;
     ib_registry registry;
@@ -216,7 +224,80 @@ struct _duckdb_extension_info {
     bool requested, loading, has_table;
     definition *definitions;
     ib_function *functions;
+    size_t alias_count;
+    logical *aliases[1024];
 };
+
+logical *ib_lookup_alias(factory_handle factory, const duckdb_v2_str *name) {
+    module *m = factory->internal_ptr;
+    for (size_t i = 0; i < m->alias_count; ++i) {
+        logical *t = m->aliases[i];
+        if (ib_duck_same_identifier(*name, (duckdb_v2_str){t->alias, strlen(t->alias)})) return ib_retain(t);
+    }
+    return NULL;
+}
+
+typedef duckdb_v2_custom_type_handle custom_handle;
+
+static DUCKDB_V2_ERROR custom_type_create(factory_handle factory, custom_handle *out, error_handle *err) {
+    if (!factory || !out) return ib_duck_error(err, "invalid custom type factory or result");
+    custom_type *t = calloc(1, sizeof(*t));
+    if (!t) return ib_duck_fail(err, DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, "cannot allocate custom type");
+    t->handle.internal_ptr = t;
+    t->owner = factory->internal_ptr;
+    *out = &t->handle;
+    return OK;
+}
+
+static DUCKDB_V2_ERROR custom_type_set_name(custom_handle h, const duckdb_v2_identifier_t *name, error_handle *err) {
+    if (!h || !name || !name->len || name->len >= 4096 || !ib_duck_utf8(name->ptr, name->len) ||
+        memchr(name->ptr, 0, name->len)) return ib_duck_error(err, "invalid custom type name");
+    custom_type *t = h->internal_ptr;
+    char *copy = malloc(name->len + 1);
+    if (!copy) return ib_duck_fail(err, DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, "cannot allocate custom type name");
+    memcpy(copy, name->ptr, name->len);
+    copy[name->len] = 0;
+    free(t->name);
+    t->name = copy;
+    return OK;
+}
+
+static DUCKDB_V2_ERROR custom_type_set_base_type(custom_handle h, type_handle base, error_handle *err) {
+    if (!h || !base) return ib_duck_error(err, "invalid custom base type");
+    custom_type *t = h->internal_ptr;
+    logical *next = ib_retain(ib_logical(base));
+    ib_release(t->base);
+    t->base = next;
+    return OK;
+}
+
+static DUCKDB_V2_ERROR custom_type_destroy(custom_handle *h) {
+    if (h && *h) {
+        custom_type *t = (*h)->internal_ptr;
+        free(t->name);
+        ib_release(t->base);
+        free(t);
+        *h = NULL;
+    }
+    return OK;
+}
+
+static DUCKDB_V2_ERROR extension_register_custom_type(module_handle m, custom_handle h, error_handle *err) {
+    custom_type *t = h ? h->internal_ptr : NULL;
+    if (!m || !m->loading || !t || t->owner != m || !t->name || !t->base || t->base->kind == IB_ANY)
+        return ib_duck_error(err, "invalid custom type registration");
+    duckdb_v2_str name = {t->name, strlen(t->name)};
+    logical *previous = ib_lookup_alias(&m->factory, &name);
+    if (previous) {
+        ib_release(previous);
+        return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "duplicate custom type name");
+    }
+    if (m->alias_count == 1024) return unsupported(err, "too many custom types");
+    logical *alias = ib_alias(t->base, &name);
+    if (!alias) return ib_duck_error(err, "cannot create custom type alias");
+    m->aliases[m->alias_count++] = alias;
+    return OK;
+}
 
 static DUCKDB_V2_ERROR context_get_factory(duckdb_v2_context_handle ctx, factory_handle *out, error_handle *err) {
     if (!ctx || !out) return ib_duck_error(err, "invalid context or factory output");
@@ -328,7 +409,6 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
     // Preserve supported scans in modules which also register functions
     // with signatures outside the scalar and aggregate binding contract.
     if (!table && (value || named)) d->skipped = "non-table parameters with names or defaults";
-    if (!table && ib_logical(type)->kind == IB_SIGNATURE_ANY) d->skipped = "ANY parameter";
     size_t count = d->fn.desc.argc;
     if (count == (d->fn.desc.kind == IB_TABLE ? IB_MAX_DYNAMIC_ARGS : IB_MAX_ARGS)) return unsupported(err, "too many DuckDB function parameters");
     module *m = d->fn.context->internal_ptr;
@@ -337,10 +417,8 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
         return unsupported(err, "invalid DuckDB parameter name");
     DUCKDB_V2_ERROR status = m->api.duckdb_v2_validate_utf8(name, err);
     if (status) return status;
-    uint64_t tag = ib_duck_type_id(d->fn.registry, type);
-    if (!tag && ib_logical(type)->kind != IB_SIGNATURE_ANY)
-        return unsupported(err, "unsupported DuckDB parameter type");
-    if (!tag && table) return unsupported(err, "unsupported DuckDB table parameter type");
+    uint64_t tag = ib_logical(type)->kind == IB_ANY ? IB_ANY : ib_duck_type_id(d->fn.registry, type);
+    if (!tag) return unsupported(err, "unsupported DuckDB parameter type");
     if (value && table) {
         type_handle actual = NULL;
         bool same = false;
@@ -349,7 +427,7 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
         status = m->api.duckdb_v2_logical_type_is_equal(type, actual, &same, err);
         m->api.duckdb_v2_logical_type_destroy(&actual);
         if (status) return status;
-        if (!same) return unsupported(err, "DuckDB parameter defaults must have the declared type");
+        if (!same && tag != IB_ANY) return unsupported(err, "DuckDB parameter defaults must have the declared type");
     }
     char *copy = malloc(name->len + 1);
     if (!copy) return ib_duck_fail(err, DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, "cannot copy parameter name");
@@ -366,11 +444,13 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
     size_t at = named ? count : positional ? scan->positional_only++ : scan->desc.positional;
     if (!named) ++scan->desc.positional;
     if (at < count) {
+        memmove(d->fn.arguments + at + 1, d->fn.arguments + at, (count - at) * sizeof(d->fn.arguments[0]));
         memmove(d->args + at + 1, d->args + at, (count - at) * sizeof(d->args[0]));
         memmove(d->parameters + at + 1, d->parameters + at, (count - at) * sizeof(d->parameters[0]));
         memmove(scan->defaults + at + 1, scan->defaults + at, (count - at) * sizeof(scan->defaults[0]));
     }
     d->parameters[at] = (duckdb_v2_identifier_t){copy, name->len};
+    d->fn.arguments[at] = ib_retain(ib_logical(type));
     d->args[at] = tag;
     scan->defaults[at] = saved;
     ++d->fn.desc.argc;
@@ -382,6 +462,8 @@ static DUCKDB_V2_ERROR function_signature_set_return_type(signature_handle sig, 
     if (!d || d->registered || !type) return ib_duck_error(err, "invalid DuckDB return type");
     uint64_t tag = ib_duck_type_id(d->fn.registry, type);
     if (!tag) return unsupported(err, "unsupported DuckDB return type");
+    ib_release(d->fn.result);
+    d->fn.result = ib_retain(ib_logical(type));
     d->fn.desc.result = tag;
     return OK;
 }
@@ -545,6 +627,11 @@ static void fill_api(duckdb_ext_api_v2 *api) {
     *api = defaults;
 #define INSTALL(name) api->duckdb_v2_##name = name
     INSTALL(context_get_factory);
+    INSTALL(custom_type_create);
+    INSTALL(custom_type_set_name);
+    INSTALL(custom_type_set_base_type);
+    INSTALL(custom_type_destroy);
+    INSTALL(extension_register_custom_type);
     INSTALL(library_version);
     INSTALL(error_info_destroy);
     INSTALL(error_info_get_code);
@@ -601,12 +688,15 @@ static void close_module(void *user) {
         definition *d = m->definitions;
         m->definitions = d->next;
         for (size_t i = 0; i < d->fn.desc.argc; ++i) {
+            ib_release(d->fn.arguments[i]);
             ib_duck_value_destroy(&d->scan.defaults[i]);
             free((void *)d->parameters[i].ptr);
         }
+        ib_release(d->fn.result);
         free(d->name);
         free(d);
     }
+    for (size_t i = 0; i < m->alias_count; ++i) ib_release(m->aliases[i]);
     ib_registry_clear(&m->registry);
     free(m->functions);
     free(m);

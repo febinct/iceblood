@@ -1,7 +1,49 @@
 #include "abi.hpp"
+#include "aliases.hpp"
+#include "context.hpp"
 #include "registration.hpp"
+#include "types.hpp"
+#include <algorithm>
+#include <map>
 
 namespace ibcpp {
+LogicalType argument_type(const Module &m, const Function &fn, size_t i, const ib_call &call) {
+    const auto expected = fn.args.at(i);
+    if (call.args) {
+        if (i >= call.argc) throw std::runtime_error("missing C++ argument");
+        const auto runtime = call.args[i].type;
+        if (!runtime || runtime == IB_ANY || (expected != IB_ANY && runtime != expected))
+            throw std::runtime_error("C++ argument type mismatch");
+        if (expected == IB_ANY) {
+            // LIST(ANY) is polymorphic in its element type only. A
+            // primitive or a struct must never enter the package as a list.
+            auto concrete = [&](const Module &owner) {
+                auto type = make_type(owner, runtime);
+                if (!fn.declared.empty() && logical_id(fn.declared.at(i)) == 101 && type.id() != 101)
+                    throw std::runtime_error("expected a LIST argument for " + fn.name);
+                return type;
+            };
+            if (runtime < IB_NESTED(0) + m.shapes.size()) return concrete(m);
+            // The worker validates the combined shape graph. Only the
+            // copied LogicalType outlives the callback, including for an
+            // aggregate whose bind data survives until finalization.
+            const auto &extra = reinterpret_cast<const ib_call_with_types &>(call);
+            if (!extra.types || extra.type_count > 1024 - m.shapes.size())
+                throw std::runtime_error("invalid C++ argument shape table");
+            Module view;
+            view.shapes = m.shapes;
+            view.shapes.insert(view.shapes.end(), extra.types, extra.types + extra.type_count);
+            return concrete(view);
+        }
+    }
+    return fn.declared.empty() ? make_type(m, expected) : copy_type(fn.declared.at(i));
+}
+
+LogicalType result_type(const Module &m, const Function &fn) {
+    if (!fn.definition) return make_type(m, fn.desc.result);
+    return copy_type(&at<const void *>(fn.definition.get(), layout::signature + layout::result));
+}
+
 namespace {
 using Definition = std::shared_ptr<const void>;
 static_assert(sizeof(std::string) == 32 && sizeof(Definition) == 16 && sizeof(void *) == 8);
@@ -49,9 +91,18 @@ const char *parameter_name(const void *param) {
     return name.c_str();
 }
 
+uint64_t parameter(Module &m, Function &fn, const void *logical) {
+    auto declared = copy_type(logical);
+    const bool list_any = declared.id() == 101 && declared.alias().empty() &&
+                          !declared.has_extension() && is_any(declared.child());
+    uint64_t type = is_any(declared) || list_any ? IB_ANY : read_type(m, logical);
+    fn.args.push_back(type);
+    fn.declared.push_back(logical);
+    return type;
+}
+
 // A trailing **kwargs receives only supplied options. Expose each supported
-// canonical name as an optional slot with no default. The binder rejects any
-// unregistered name, including options with no concrete type.
+// canonical name as an optional slot with no default.
 void options(Module &m, Function &fn, const void *raw) {
     const auto *schema = at<const void *>(raw, layout::signature + layout::typed_kwargs);
     if (!schema) return m.skip(fn.name, "untyped keyword options are unavailable");
@@ -64,14 +115,15 @@ void options(Module &m, Function &fn, const void *raw) {
         try {
             if (fn.args.size() == IB_MAX_DYNAMIC_ARGS)
                 throw std::runtime_error("too many parameters");
-            fn.args.push_back(read_type(m, &at<const void *>(entry, layout::option_type)));
+            parameter(m, fn, &at<const void *>(entry, layout::option_type));
         } catch (const std::runtime_error &err) {
             m.shapes.resize(shapes);
             m.fields.resize(fields);
             m.skip(fn.name, std::string("unsupported option ") + name + ": " + err.what());
             continue;
         }
-        fn.table.optional |= UINT64_C(1) << fn.names.size();
+        fn.table.options |= UINT64_C(1) << fn.names.size();
+        fn.table.base.optional |= UINT64_C(1) << fn.names.size();
         fn.names.push_back(name);
         fn.defaults.push_back(nullptr);
     }
@@ -94,26 +146,26 @@ void parameters(Module &m, Function &fn, const void *raw) {
         const void *value = at<const void *>(param, layout::default_value);
         if (!table && (kind == layout::keyword || value))
             throw std::runtime_error("named-only parameters and defaults require a table function");
-        auto type = read_type(m, &at<const void *>(param, layout::parameter_type));
-        fn.args.push_back(type);
+        auto type = parameter(m, fn, &at<const void *>(param, layout::parameter_type));
         if (!table) continue;
 
         if (kind != layout::keyword) {
-            if (fn.table.positional != i) throw std::runtime_error("positional parameter after keyword");
-            ++fn.table.positional;
+            if (fn.table.base.positional != i) throw std::runtime_error("positional parameter after keyword");
+            ++fn.table.base.positional;
         }
         fn.names.push_back(kind == layout::positional ? nullptr : parameter_name(param));
         if (value) {
-            // Value starts with its logical type, followed by is_null. Omitted NULLs
-            // take the parameter type at bind time.
-            if (!at<uint8_t>(value, 8) && read_type(m, value) != type)
+            // ANY defaults retain their own value type, including typed NULL.
+            // A concrete default must already satisfy the declaration.
+            if (type != IB_ANY && !at<uint8_t>(value, 8) &&
+                !(copy_type(value) == copy_type(fn.declared.back())))
                 throw std::runtime_error("table parameter default requires a cast");
-            fn.table.optional |= UINT64_C(1) << i;
+            fn.table.base.optional |= UINT64_C(1) << i;
         }
         fn.defaults.push_back(value);
     }
     if (kwargs) options(m, fn, raw);
-    if (table) fn.table.names = fn.names.data();
+    if (table) fn.table.base.names = fn.names.data();
 }
 
 void describe(Module &m, Function &fn) {
@@ -121,7 +173,6 @@ void describe(Module &m, Function &fn) {
     if (!raw) throw std::runtime_error("missing function definition");
     parameters(m, fn, raw);
     if (fn.desc.kind == IB_TABLE) {
-        fn.desc.flags = IB_DYNAMIC_SCHEMA;
         register_table(m, fn, raw);
         return;
     }
@@ -141,6 +192,53 @@ void describe(Module &m, Function &fn) {
         register_aggregate(m, fn, raw);
     }
 }
+
+// Opaque aliases can erase to the same host signature. Prefer a plain
+// storage overload. Without one, two different encodings are ambiguous.
+using Key = std::vector<std::pair<std::string, uint64_t>>;
+struct Candidate {
+    std::unique_ptr<Function> fn;
+    bool alias, ambiguous = false;
+};
+
+std::string folded(std::string name) {
+    for (auto &c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return name;
+}
+
+// The module interns exact names for output. In an input signature the
+// binder folds STRUCT fields at every depth, but a CRS is case-sensitive.
+struct InputTypes {
+    std::map<uint64_t, uint64_t> normalized;
+    std::map<std::pair<uint64_t, Key>, uint64_t> shapes;
+
+    uint64_t key(const Module &m, uint64_t tag) {
+        if (tag < IB_NESTED(0)) return tag;
+        auto known = normalized.find(tag);
+        if (known != normalized.end()) return known->second;
+        const auto &shape = m.shapes.at(tag - IB_NESTED(0));
+        Key fields;
+        for (size_t i = 0; i < shape.count; ++i) {
+            const auto &field = shape.fields[i];
+            std::string name = field.name ? field.name : "";
+            if (shape.kind == IB_STRUCT) name = folded(std::move(name));
+            fields.emplace_back(std::move(name), key(m, field.type));
+        }
+        auto id = shapes.emplace(std::make_pair(shape.kind, std::move(fields)),
+                                 ib_nested_type_id(shapes.size())).first->second;
+        normalized.emplace(tag, id);
+        return id;
+    }
+};
+
+Key signature(const Function &fn, InputTypes &types) {
+    size_t positional = fn.desc.kind == IB_TABLE ? fn.table.base.positional : fn.args.size();
+    Key key;
+    for (size_t i = 0; i < fn.args.size(); ++i)
+        key.emplace_back(i < positional ? std::string{} : folded(fn.names[i]), types.key(*fn.module, fn.args[i]));
+    std::sort(key.begin() + positional, key.end());
+    return key;
+}
 }
 
 void publish(Module &m, uint8_t catalog_type, const std::string &name, const std::vector<Definition> &overloads) {
@@ -154,6 +252,8 @@ void publish(Module &m, uint8_t catalog_type, const std::string &name, const std
     if (!identifier(name)) return m.skip(name, "unsupported function name");
     if (builtin(name)) return m.skip(name, "conflicts with an Iceblood built-in");
     if (overloads.empty()) return m.skip(name, "empty function set");
+    InputTypes types;
+    std::map<Key, Candidate> candidates;
     for (const auto &definition : overloads) {
         auto fn = std::make_unique<Function>();
         fn->module = &m;
@@ -169,7 +269,25 @@ void publish(Module &m, uint8_t catalog_type, const std::string &name, const std
             m.skip(name, err.what());
             continue;
         }
-        m.add(std::move(fn));
+        bool alias = std::any_of(fn->declared.begin(), fn->declared.end(),
+                                 [](const void *type) { return has_alias(copy_type(type)); });
+        auto key = signature(*fn, types);
+        auto [it, added] = candidates.try_emplace(std::move(key));
+        auto &choice = it->second;
+        if (!added) {
+            if (choice.alias == alias) {
+                choice.ambiguous = true;
+                continue;
+            }
+            m.skip(name, "alias overload conflicts with its storage type");
+            if (alias) continue;
+        }
+        choice = {std::move(fn), alias};
+    }
+    for (auto &entry : candidates) {
+        auto &choice = entry.second;
+        if (choice.ambiguous) m.skip(name, "indistinguishable C++ overloads");
+        else m.add(std::move(choice.fn));
     }
 }
 }

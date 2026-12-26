@@ -13,6 +13,8 @@
 typedef struct {
     ib_function desc;
     ib_registry *registry;
+    // Retain DuckDB aliases separately from their native storage tags.
+    struct logical *arguments[IB_MAX_DYNAMIC_ARGS], *result;
     duckdb_v2_context_handle context;
     duckdb_v2_opaque user;
     duckdb_v2_scalar_function_exec_callback_fn exec;

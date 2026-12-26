@@ -10,8 +10,11 @@ struct Shape {
 }
 
 uint64_t Module::shape(uint64_t kind, const std::vector<std::pair<std::string, uint64_t>> &children) {
+    const bool spatial = kind == IB_GEOMETRY || kind == IB_GEOGRAPHY;
+    const bool named = spatial || kind == IB_STRUCT;
     if (children.empty() || children.size() >= 4096 ||
         !(kind == IB_STRUCT || (kind == IB_LIST && children.size() == 1) ||
+          (spatial && children.size() == 1 && children[0].second == IB_BLOB) ||
           (kind == IB_MAP && children.size() == 2)))
         throw std::runtime_error("invalid C++ extension type shape");
     size_t used = 0;
@@ -21,7 +24,7 @@ uint64_t Module::shape(uint64_t kind, const std::vector<std::pair<std::string, u
         if (t.kind != kind || t.count != children.size()) continue;
         size_t j = 0;
         while (j < t.count && t.fields[j].type == children[j].second &&
-               (kind != IB_STRUCT || t.fields[j].name == children[j].first)) ++j;
+               (!named || t.fields[j].name == children[j].first)) ++j;
         if (j == t.count) return ib_nested_type_id(i);
     }
     if (shapes.size() >= 1024) throw std::runtime_error("too many C++ extension types");
@@ -40,9 +43,9 @@ uint64_t Module::shape(uint64_t kind, const std::vector<std::pair<std::string, u
         } else ++s->nodes;
         if (s->nodes > 4096 || s->depth > 32) throw std::runtime_error("C++ extension type too large");
         const char *label = nullptr;
-        if (kind == IB_STRUCT) {
-            if (name.empty() || name.size() >= 4096 || name.find('\0') != std::string::npos)
-                throw std::runtime_error("invalid C++ struct field name");
+        if (named) {
+            if ((!spatial && name.empty()) || name.size() >= 4096 || name.find('\0') != std::string::npos)
+                throw std::runtime_error(spatial ? "invalid C++ CRS" : "invalid C++ struct field name");
             s->bytes += name.size() + 1;
             s->names.push_back(name);
             label = s->names.back().c_str();
@@ -63,8 +66,8 @@ void Module::add(std::unique_ptr<Function> fn) {
     desc.argc = fn->args.size();
     desc.user = fn.get();
     if (desc.kind == IB_TABLE) {
-        fn->table.user = fn.get();
-        desc.user = &fn->table;
+        fn->table.base.user = fn.get();
+        desc.user = &fn->table.base;
     }
     functions.push_back(std::move(fn));
 }

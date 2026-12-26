@@ -6,6 +6,7 @@ pub struct ExtensionAgg {
     pub result: Type,
     pub id: u64,
     pub args: Vec<u64>,
+    pub inputs: extension.Inputs,
     pub keep: Option<u64>,
 }
 
@@ -21,6 +22,7 @@ priv struct ExtensionInput {
     priv args: Vec<u64>,
     priv keep: Option<u64>,
     priv kinds: Vec<u64>,
+    priv shapes: Vec<extension.Shape>,
     priv nulls: bool,
     priv most: u64,
 }
@@ -30,7 +32,8 @@ priv fn extension_input(cx: Context, table: u64, a: ExtensionAgg) -> ExtensionIn
         address: a.address,
         args: places(cx, table, a.args)?,
         keep: if a.keep is .Some(k) { .Some(cx.column(table, k)?) } else { .None },
-        kinds: [extension.arg_kind(a.address, i) for i in 0..a.args.len()],
+        kinds: if a.inputs.kinds.len() == 0 { [extension.arg_kind(a.address, i) for i in 0..a.args.len()] } else { a.inputs.kinds.clone() },
+        shapes: a.inputs.shapes.clone(),
         nulls: (extension.flags(a.address) & 1) != 0,
         most: cx.disk.memory,
     }
@@ -77,12 +80,13 @@ priv fn extension_batch(x: ExtensionInput, r: Rows, shared: Vec<parquet.StrTable
         n += 1
     }
     if n == 0 { return end }
+    extension.supply(mut args, x.shapes)
     let remaining: u64 = x.most - 3 * bytes
     if first {
         extension.update(x.address, state, args, n, remaining)?
         return end
     }
-    let partial: u64 = extension.start(x.address)?
+    let partial: u64 = extension.start(x.address, x.kinds, x.shapes)?
     defer extension.destroy(x.address, partial)
     extension.update(x.address, partial, args, n, remaining)?
     extension.combine(x.address, state, partial)?
@@ -125,7 +129,7 @@ pub fn Context.extension_values(mut cx: Context, table: u64, keys: Vec<u64>, by:
         let out: Col = extension_column(a.result, firsts.len())
         let names: parquet.StrTable = parquet.StrTable.new()
         for i in 0..firsts.len() {
-            let state: u64 = extension.start(x.address) catch { e => fail aggregate_error(e) }
+            let state: u64 = extension.start(x.address, x.kinds, x.shapes) catch { e => fail aggregate_error(e) }
             defer extension.destroy(x.address, state)
             feed_extension(x, cx.stores[store], cx.dicts, g.order[g.starts[i].to_u64()..g.ends[i].to_u64()], state, true, ext.halt)?
             extension_result(x, state, i, mut out, mut names)?
@@ -140,7 +144,7 @@ pub fn Context.extension_values(mut cx: Context, table: u64, keys: Vec<u64>, by:
 /// A global aggregate finalizes even if there were no input rows. Read spilled inputs a piece at a time.
 priv fn Context.extension_total(mut cx: Context, table: u64, a: ExtensionAgg, halt: std.sync.Atomic<bool>) -> Col needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let x: ExtensionInput = extension_input(cx, table, a)?
-    let state: u64 = extension.start(x.address) catch { e => fail aggregate_error(e) }
+    let state: u64 = extension.start(x.address, x.kinds, x.shapes) catch { e => fail aggregate_error(e) }
     defer extension.destroy(x.address, state)
     if cx.on_disk(table) {
         let from: u64 = 0

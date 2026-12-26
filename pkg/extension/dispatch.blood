@@ -194,9 +194,39 @@ priv fn check_output(key: u64, mut c: Column, count: u64, most: u64) fails { Err
     check_packed(key, mut c, count, "result", left)?
 }
 
+/// One copy per invocation, including an independently scheduled slice.
+pub fn supply(mut args: Vec<Column>, shapes: Vec<Shape>) {
+    if args.len() != 0 && shapes.len() != 0 { args[0].supplemental = shapes.clone() }
+}
+
+priv fn check_inputs(key: u64, mut args: Vec<Column>, count: u64, most: u64) fails { Error } {
+    if args.len() == 0 || args[0].supplemental.len() == 0 {
+        for c in mut args { check_packed(key, mut c, count, "argument", most)? }
+        return
+    }
+    let extra = std.mem.take(mut args[0].supplemental)
+    let base = target<u64>(key, |t: Target| -> u64 { t.shapes.with(|types: Vec<Shape>| -> u64 { types.len() }) })
+    if base + extra.len() > 1024 { fail .Message { what: "too many ANY argument types" } }
+    for c in mut args {
+        if c.kind < NESTED + base { check_packed(key, mut c, count, "argument", most)? }
+        else {
+            // Only vector roots carry module-relative indices at bind time.
+            c.kind -= base
+            check_packed_in(extra, mut c, count, "argument", most)?
+            c.kind += base
+        }
+    }
+    for shape in mut extra {
+        for f in mut shape.fields {
+            if f.kind >= NESTED { f.kind += base }
+        }
+    }
+    args[0].supplemental = move extra
+}
+
 priv fn send_call(work: Work, key: u64, state: u64, other: u64, args: Vec<Column>, count: u64, most: u64 = 0) -> Value fails { Error } {
     let owned = args.clone()
-    for c in mut owned { check_packed(key, mut c, count, "argument", most)? }
+    check_inputs(key, mut owned, count, most)?
     let p = submit(work, key, state, other, move owned, count, BatchRoom { most })
     defer release_reply(move p)
     receive(p)?
@@ -215,7 +245,7 @@ priv fn section<T: Clone>(xs: Vec<T>, from: u64, to: u64) -> Vec<T> {
 
 priv fn portion(c: Column, from: u64, to: u64) -> Column {
     Column {
-        kind: c.kind, valid: section(c.valid, from, to), bits: section(c.bits, from, to),
+        kind: c.kind, supplemental: c.supplemental.clone(), valid: section(c.valid, from, to), bits: section(c.bits, from, to),
         high: section(c.high, from, to), texts: section(c.texts, from, to),
     }
 }
@@ -239,7 +269,7 @@ priv fn split(work: Work, key: u64, state: u64, args: Vec<Column>, count: u64, n
     for i in 0..n {
         let to: u64 = from + (count - from) / (n - i)
         let cols: Vec<Column> = [portion(c, from, to) for c in args]
-        for c in mut cols { check_packed(key, mut c, to - from, "argument", most)? }
+        check_inputs(key, mut cols, to - from, most)?
         batches.push(move cols)
         from = to
     }
@@ -285,8 +315,12 @@ pub fn scalar(address: u64, args: Vec<Column>, count: u64, available: u64, const
     move out
 }
 
-pub fn start(address: u64) -> u64 fails { Error } {
-    let .Started(s) = send_call(.Start, address, 0, 0, [], 0)? else { fail .Message { what: "missing aggregate state" } }
+pub fn start(address: u64, kinds: Vec<u64> = [], shapes: Vec<Shape> = []) -> u64 fails { Error } {
+    let args: Vec<Column> = if target<bool>(address, |t: Target| -> bool { t.args.contains(ANY) }) {
+        [Column { kind: kind } for kind in kinds]
+    } else { [] }
+    supply(mut args, shapes)
+    let .Started(s) = send_call(.Start, address, 0, 0, args, 0)? else { fail .Message { what: "missing aggregate state" } }
     s
 }
 
@@ -354,13 +388,13 @@ pub fn destroy(address: u64, state: u64) {
 priv fn execute(work: Work, address: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: BatchRoom) -> Value needs { CallApi, std.Unsafe } fails { Error } {
     match work {
         .Scalar => .Batch(raw_scalar(address, args, count, room, other)?),
-        .Start => .Started(raw_start(address)?),
+        .Start => .Started(raw_start(address, args)?),
         .Update => {
             raw_update(address, state, args, count)?
             .Done
         },
         .Partial => {
-            let partial: u64 = raw_start(address)?
+            let partial: u64 = raw_start(address, args)?
             errdefer raw_destroy(address, partial)
             raw_update(address, partial, args, count)?
             .Started(partial)

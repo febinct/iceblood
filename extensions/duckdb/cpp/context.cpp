@@ -47,8 +47,7 @@ struct Registry {
 };
 
 // Search entries gained a vector of parent schemas in 2.0.1. A package
-// reads the default catalog directly from the second entry, even when
-// there are no user-defined schemas or attached databases.
+// reads the default catalog directly from the second entry.
 struct Schema {
     std::string catalog, name = "main";
     bool precedence = false;
@@ -61,9 +60,10 @@ static_assert(sizeof(Schema) == 72 && sizeof(NestedSchema) == 96);
 template<class Entry> struct SearchPath {
     void *client;
     std::vector<Entry> paths, explicit_paths;
-    explicit SearchPath(void *context) : client(context), paths(2) {
-        // Unqualified main followed by the adapter's system catalog.
-        paths[1].catalog = "system";
+    SearchPath(void *context, const std::string &database) : client(context), paths(3) {
+        paths[0].catalog = "temp";
+        paths[1].catalog = database;
+        paths[2].catalog = "system";
     }
 };
 
@@ -178,9 +178,10 @@ template<class Prefix> Shared make_client(Module &module) {
     client->logger = std::make_shared<DisabledLogger>(log ? at<void *>(log, 8) : nullptr);
     if (module.files) {
         using Entry = std::conditional_t<std::is_same_v<Prefix, ClientPrefix>, Schema, NestedSchema>;
-        client->path = std::make_shared<SearchPath<Entry>>(client.get());
+        auto database = refresh_catalog(module);
+        client->path = std::make_shared<SearchPath<Entry>>(client.get(), database);
         client->data->search_path = client->path.get();
-        client->data->database = "system";
+        client->data->database = database;
         client->data->temporary = make_temporary_catalog(module);
         client->opener = make_file_opener(module, client.get());
         client->data->opener = client->opener.get();
@@ -190,7 +191,7 @@ template<class Prefix> Shared make_client(Module &module) {
         // across all callback contexts and has no per-query spill state.
         client->data->buffers = at<Shared>(module.db, module.version == "v2.0.0" ? 1640 : 1696).get();
         client->registration = track_client(module, client, client->connection);
-        client->active = make_transaction(module, client);
+        client->active = make_transaction(module, client, client->data->temporary);
         client->transaction = client->active.get();
     } else {
         static std::atomic<uint64_t> next{1};
@@ -297,11 +298,14 @@ template<class Base> struct Call final : Copyable<Base> {
     Function &fn;
     Literals literals;
     Call(Module &m, Function &f, const ib_call &call)
-        : Copyable<Base>(141, 33, make_type(m, f.desc.result)), fn(f), literals(m, f, call) {
+        : Copyable<Base>(141, 33, result_type(m, f)), fn(f), literals(m, f, call) {
         data.arguments.reserve(f.args.size());
         for (size_t i = 0; i < f.args.size(); ++i) {
             if (auto *v = literals.get(i)) data.arguments.push_back(new Constant<Base>(*v));
-            else data.arguments.push_back(new Reference<Base>(make_type(m, f.args[i]), i));
+            else {
+                auto type = argument_type(m, f, i, call);
+                data.arguments.push_back(new Reference<Base>(type, i));
+            }
         }
     }
     std::string render() const override {

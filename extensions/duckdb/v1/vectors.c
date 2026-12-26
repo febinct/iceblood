@@ -283,10 +283,13 @@ static void reference_vector(duckdb_vector dst, duckdb_vector src) {
     dst->internal_ptr = b;
 }
 
+duckdb_logical_type ib_duck_vector_type(duckdb_vector v, idx_t count) {
+    buffer *b = v ? v->internal_ptr : NULL;
+    return b && count <= b->capacity ? b->logical : NULL;
+}
+
 static duckdb_logical_type vector_type(duckdb_vector v) {
-    if (!v) return NULL;
-    buffer *b = v->internal_ptr;
-    return ib_duck_clone_type(b->logical);
+    return ib_duck_clone_type(ib_duck_vector_type(v, 0));
 }
 
 static void *vector_data(duckdb_vector v) {
@@ -812,6 +815,24 @@ static bool import_column(buffer *b, const ib_vector *in, idx_t offset, idx_t co
         } else if (!put_number(b, i, slots[row])) return false;
     }
     return true;
+}
+
+/* Chunks and referenced vectors can outlive the query result. Import
+   into independent buffers, including strings in nested children. */
+duckdb_data_chunk ib_duck_query_chunk(const ib_query_result *result, duckdb_logical_type *types,
+                                      idx_t offset, idx_t count) {
+    if (offset > result->count || count > result->count - offset || count > vector_size()) return NULL;
+    chunk *c = new_chunk(result->schema.count, count);
+    if (!c) return NULL;
+    c->rows = count;
+    for (idx_t i = 0; i < c->columns; ++i) {
+        c->args[i] = make_vector(types[i], count, c->account);
+        if (!c->args[i] || !import_column(c->args[i]->internal_ptr, &result->columns[i], offset, count)) {
+            ib_duck_free_chunk(&c->handle);
+            return NULL;
+        }
+    }
+    return &c->handle;
 }
 
 int32_t ib_duck_input_slice(ib_call *call, idx_t offset, idx_t count, duckdb_data_chunk *out) {

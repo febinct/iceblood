@@ -3,6 +3,7 @@
 #include "types.h"
 #include "vectors.h"
 #include "packed.h"
+#include "geometry.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +32,7 @@ static DUCKDB_V2_ERROR oom(error_handle *err) {
 }
 
 static bool bytes(const logical *t) {
-    return t->count || t->kind == IB_VARCHAR || t->kind == IB_BLOB || t->kind == IB_UUID;
+    return t->count || t->kind == IB_VARCHAR || t->kind == IB_BLOB || t->kind == IB_UUID || t->kind == IB_GEOMETRY;
 }
 
 static size_t slot_size(const logical *t) {
@@ -83,7 +84,7 @@ static DUCKDB_V2_ERROR value_is_null(value_handle h, bool *out, error_handle *er
 }
 
 static DUCKDB_V2_ERROR value_create_null(factory_handle factory, type_handle type, value_handle *out, error_handle *err) {
-    if (!factory || !type || !out) return invalid(err);
+    if (!factory || !type || !out || ib_logical(type)->kind == IB_ANY) return invalid(err);
     value *v = create(ib_retain(ib_logical(type)));
     if (!v) return oom(err);
     v->valid = false;
@@ -91,7 +92,7 @@ static DUCKDB_V2_ERROR value_create_null(factory_handle factory, type_handle typ
     return OK;
 }
 
-static DUCKDB_V2_ERROR value_get_logical_type(value_handle h, type_handle *out, error_handle *err) {
+DUCKDB_V2_ERROR ib_value_type(value_handle h, type_handle *out, error_handle *err) {
     if (!h || !out) return invalid(err);
     *out = &ib_retain(info(h)->type)->handle;
     return OK;
@@ -118,6 +119,15 @@ static DUCKDB_V2_ERROR value_create_type(factory_handle factory, type_handle typ
     return wrap_type(ib_logical(type), out, err);
 }
 
+static bool copy_bytes(value *v, const void *data, size_t n);
+
+bool ib_varchar_param(value_handle h, duckdb_v2_str *out) {
+    value *v = info(h);
+    if (!v || !v->valid || v->type->kind != IB_VARCHAR) return false;
+    *out = (duckdb_v2_str){v->slot.str.data, v->slot.str.size};
+    return true;
+}
+
 static DUCKDB_V2_ERROR logical_type_get_param(type_handle h, idx_t i, duckdb_v2_identifier_t *name,
                                               value_handle *out, error_handle *err) {
     if (!h || !name || !out) return invalid(err);
@@ -127,6 +137,12 @@ static DUCKDB_V2_ERROR logical_type_get_param(type_handle h, idx_t i, duckdb_v2_
         value *v = create(ib_leaf(IB_UTINYINT));
         if (!v) return oom(err);
         v->slot.u = i ? t->kind & 255 : (t->kind >> 8) & 255;
+        *out = &v->handle;
+        return OK;
+    }
+    if (t->crs && i == 0) {
+        value *v = create(ib_leaf(IB_VARCHAR));
+        if (!v || !copy_bytes(v, t->crs, strlen(t->crs))) { release(v); return oom(err); }
         *out = &v->handle;
         return OK;
     }
@@ -409,9 +425,9 @@ static bool index_value(value *v) {
     return r.size <= (512u << 20) && walk(&r, v->type, v, CHECK) && r.at == r.size;
 }
 
-value_handle ib_duck_value(const ib_registry *r, const ib_vector *arg) {
+value_handle ib_duck_value(logical *type, const ib_vector *arg) {
     if (!arg || !arg->valid || (*arg->valid && !arg->data)) return NULL;
-    value *v = create(ib_logical(ib_duck_type(r, arg->type)));
+    value *v = create(ib_retain(type));
     if (!v) return NULL;
     v->valid = *arg->valid;
     if (v->valid) {
@@ -427,13 +443,36 @@ value_handle ib_duck_value(const ib_registry *r, const ib_vector *arg) {
     return &v->handle;
 }
 
-bool ib_duck_value_get(value_handle h, const ib_registry *r, ib_vector *out) {
+static DUCKDB_V2_ERROR value_cast(factory_handle factory, value_handle h, type_handle target, value_handle *out,
+                                   error_handle *err) {
+    value *src = info(h);
+    logical *type = ib_logical(target);
+    if (!factory || !src || !type || !out || type->kind == IB_ANY) return invalid(err);
+    bool to_geo = src->type->kind == IB_BLOB && type->kind == IB_GEOMETRY;
+    bool from_geo = src->type->kind == IB_GEOMETRY && type->kind == IB_BLOB;
+    if (src->valid && !to_geo && !from_geo && !ib_same_storage(src->type, type))
+        return ib_duck_unsupported(err, "unsupported DuckDB value cast");
+    uint8_t valid = src->valid;
+    ib_vector cell = {0, &src->slot, &valid};
+    value_handle copy = ib_duck_value(type, &cell);
+    if (!copy) return oom(err);
+    if (to_geo && valid) {
+        ib_string *s = &info(copy)->slot.str;
+        size_t n = s->size;
+        if (!ib_wkb((char *)s->data, &n)) {
+            ib_duck_value_destroy(&copy);
+            return ib_duck_fail(err, DUCKDB_V2_ERROR_TYPE_CONVERSION, "Could not convert BLOB to GEOMETRY: invalid WKB");
+        }
+        s->size = n;
+    }
+    *out = copy;
+    return OK;
+}
+
+bool ib_duck_value_get(value_handle h, logical *type, ib_vector *out) {
     value *v = info(h);
     if (!v || !out || !out->valid || !out->data) return false;
-    logical *t = ib_logical(ib_duck_type(r, out->type));
-    bool ok = t && (!v->valid || ib_same_type(v->type, t));
-    ib_release(t);
-    if (!ok) return false;
+    if (!type || (v->valid && !ib_same_storage(v->type, type))) return false;
     *out->valid = v->valid;
     if (v->valid) memcpy(out->data, &v->slot, slot_size(v->type));
     return true;
@@ -647,13 +686,14 @@ void ib_duck_values_api(duckdb_ext_api_v2 *api) {
     BOTH(interval);
     BOTH(decimal);
     INSTALL(logical_type_get_param);
-    INSTALL(value_get_logical_type);
+    api->duckdb_v2_value_get_logical_type = ib_value_type;
     INSTALL(value_get_child_count);
     INSTALL(value_get_child);
     INSTALL(value_create_list);
     INSTALL(value_create_map);
     INSTALL(value_create_struct);
     INSTALL(value_create_null);
+    INSTALL(value_cast);
     INSTALL(value_is_null);
     api->duckdb_v2_value_destroy = ib_duck_value_destroy;
 #undef REGISTER

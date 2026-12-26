@@ -296,15 +296,24 @@ uint64_t ib_duck_tag(ib_registry *registry, duckdb_logical_type type) {
 
 static duckdb_logical_type decimal_type(uint8_t width, uint8_t scale);
 
-duckdb_logical_type ib_duck_logical(const ib_registry *registry, uint64_t tag) {
+static duckdb_logical_type logical_from(const ib_nested_type *types, idx_t count, uint64_t tag, unsigned depth) {
     switch (tag) {
 #define LEAF(duck, native) case IB_##native: return ib_duck_type(DUCKDB_TYPE_##duck);
     LEAVES(LEAF)
 #undef LEAF
     }
     if ((tag >> 16) == 1) return decimal_type((uint8_t)(tag >> 8), (uint8_t)tag);
-    const ib_nested_type *shape = ib_registry_get(registry, tag);
-    if (!shape) return NULL;
+    if (tag == IB_JSON) {
+        duckdb_logical_type json = ib_duck_type(DUCKDB_TYPE_VARCHAR);
+        ib_duck_set_alias(json, "JSON");
+        return json;
+    }
+    idx_t index = tag - IB_NESTED(0);
+    if (!types || index >= count || depth >= 32) return NULL;
+    const ib_nested_type *shape = &types[index];
+    if (!shape->fields || !shape->count || shape->count >= 4096 ||
+        !(shape->kind == IB_STRUCT || (shape->kind == IB_LIST && shape->count == 1) ||
+          (shape->kind == IB_MAP && shape->count == 2))) return NULL;
     duckdb_type id = shape->kind == IB_LIST ? DUCKDB_TYPE_LIST :
                      shape->kind == IB_MAP ? DUCKDB_TYPE_MAP : DUCKDB_TYPE_STRUCT;
     logical *t = new_type(id, shape->count);
@@ -312,14 +321,22 @@ duckdb_logical_type ib_duck_logical(const ib_registry *registry, uint64_t tag) {
     duckdb_logical_type result = &t->handle;
     for (idx_t i = 0; i < shape->count; i++) {
         ib_field f = shape->fields[i];
-        t->members[i].child = ib_duck_logical(registry, f.type);
-        if (f.name) t->members[i].name = copy_bytes(f.name, strlen(f.name));
-        if (!include_child(t, info(t->members[i].child)) || (f.name && !t->members[i].name)) {
+        t->members[i].child = logical_from(types, count, f.type, depth + 1);
+        if (shape->kind == IB_STRUCT && f.name) t->members[i].name = copy_bytes(f.name, strlen(f.name));
+        if (!include_child(t, info(t->members[i].child)) || (shape->kind == IB_STRUCT && !t->members[i].name)) {
             ib_duck_destroy_type(&result);
             return NULL;
         }
     }
     return result;
+}
+
+duckdb_logical_type ib_duck_logical(const ib_registry *registry, uint64_t tag) {
+    return logical_from(registry ? registry->types : NULL, registry ? registry->count : 0, tag, 0);
+}
+
+duckdb_logical_type ib_duck_query_type(const ib_table_schema *schema, uint64_t tag) {
+    return logical_from(schema->types, schema->type_count, tag, 0);
 }
 
 static duckdb_logical_type union_type(duckdb_logical_type *children, const char **names, idx_t n) {
@@ -1325,6 +1342,57 @@ static bool cast_child(value *dst, duckdb_value src) {
         return true;
     default: return false;
     }
+}
+
+/* The legacy result accessors use zero on NULL or failed casts. Check
+   casts explicitly instead of interpreting getter sentinels as failures. */
+bool ib_duck_query_value(duckdb_logical_type type, const ib_vector *column, idx_t row, duckdb_type to, void *out) {
+    duckdb_type from = ib_duck_type_id(type);
+    if (!column->valid[row] || column->type >= IB_NESTED(0)) return false;
+    bool wide = from == DUCKDB_TYPE_VARCHAR || from == DUCKDB_TYPE_BLOB || from == DUCKDB_TYPE_UUID ||
+                from == DUCKDB_TYPE_INTERVAL || from == DUCKDB_TYPE_DECIMAL ||
+                from == DUCKDB_TYPE_HUGEINT || from == DUCKDB_TYPE_UHUGEINT;
+    ib_vector slot = {column->type == IB_JSON ? IB_VARCHAR : column->type,
+                      (char *)column->data + row * (wide ? 16 : 8), column->valid + row};
+    value src = {.type = type};
+    src.handle.internal_ptr = &src;
+    if (!bind_slot(&src, &slot)) return false;
+    bool ok = false;
+    if (to == DUCKDB_TYPE_DECIMAL) {
+        if (from == to) {
+            *(duckdb_decimal *)out = src.decimal;
+            ok = true;
+        }
+    } else if (to == DUCKDB_TYPE_BLOB || (from == DUCKDB_TYPE_VARCHAR && to == from)) {
+        if (from == to) {
+            if (to == DUCKDB_TYPE_BLOB) *(duckdb_blob *)out = (duckdb_blob){(void *)src.bytes.data, src.bytes.size};
+            else *(duckdb_string *)out = (duckdb_string){(char *)src.bytes.data, src.bytes.size};
+            src.bytes.data = NULL;
+            ok = true;
+        }
+    } else if (to == DUCKDB_TYPE_TIMESTAMP &&
+               (from == DUCKDB_TYPE_TIMESTAMP_TZ || from == DUCKDB_TYPE_TIMESTAMP_NS ||
+                from == DUCKDB_TYPE_TIMESTAMP_TZ_NS)) {
+        int64_t micros = from == DUCKDB_TYPE_TIMESTAMP_TZ ? src.timestamp.micros : src.timestamp_ns.nanos;
+        if (from != DUCKDB_TYPE_TIMESTAMP_TZ && micros != INT64_MIN && micros != INT64_MAX) micros /= 1000;
+        *(duckdb_timestamp *)out = (duckdb_timestamp){micros};
+        ok = true;
+    } else if (from == to) {
+        ok = ib_duck_read_value(&src.handle, to, out);
+    } else {
+        logical target = {.id = to};
+        target.handle.internal_ptr = &target;
+        value dst = {.type = &target.handle};
+        dst.handle.internal_ptr = &dst;
+        if (cast_child(&dst, &src.handle)) {
+            if (to == DUCKDB_TYPE_VARCHAR) {
+                *(duckdb_string *)out = (duckdb_string){(char *)dst.bytes.data, dst.bytes.size};
+                ok = true;
+            } else ok = ib_duck_read_value(&dst.handle, to, out);
+        }
+    }
+    clear_payload(&src);
+    return ok;
 }
 
 static char *sql_string(duckdb_value handle) {

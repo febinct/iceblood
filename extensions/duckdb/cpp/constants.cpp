@@ -1,4 +1,5 @@
 #include "constants.hpp"
+#include "context.hpp"
 #include <charconv>
 #include <cmath>
 #include <ctime>
@@ -15,8 +16,7 @@ Literals::Literals(const Module &module, const Function &fn, const ib_call &call
     values.resize(call.argc);
     for (size_t i = 0; i < call.argc; ++i) {
         if (!get(i)) continue;
-        if (call.args[i].type != fn.args[i]) throw std::runtime_error("C++ scalar literal type mismatch");
-        values[i] = make_value(module, call.args[i]);
+        values[i] = make_value(argument_type(module, fn, i, call), call.args[i]);
     }
 }
 
@@ -123,6 +123,7 @@ using Fields = std::vector<std::pair<std::string, LogicalType>>;
 const Fields &fields(const LogicalType &type) { return at<Fields>(type.info, 56); }
 
 std::string sql_type(const LogicalType &t) {
+    if (!t.alias().empty()) return t.alias();
     switch (t.id()) {
     case 10: return "BOOLEAN";
     case 11: return "TINYINT";
@@ -149,6 +150,7 @@ std::string sql_type(const LogicalType &t) {
     case 49: return "UHUGEINT";
     case 50: return "HUGEINT";
     case 54: return "UUID";
+    case 60: return t.crs().empty() ? "GEOMETRY" : "GEOMETRY(" + quote(t.crs()) + ")";
     case 100: {
         std::string out = "STRUCT(";
         for (const auto &[name, child] : fields(t)) {
@@ -320,11 +322,14 @@ std::string render_literal(const Value &v) {
     case 22: return floating(at<float>(&v.data));
     case 23: return floating(at<double>(&v.data));
     case 25: return quote(v.bytes());
-    case 26: return quote(blob(v.bytes())) + "::BLOB";
-    case 54: return quote(uuid(v.data)) + "::UUID";
+    case 26: return quote(blob(v.bytes())) + "::" + sql_type(v.type);
+    case 54: return quote(uuid(v.data)) + "::" + sql_type(v.type);
+    // Both supported versions store normalized little-endian WKB. The
+    // BLOB cast preserves every ordinate without a WKT formatting pass.
+    case 60: return quote(blob(v.bytes())) + "::BLOB::" + sql_type(v.type);
     case 15: case 16: case 19: case 20: case 32: case 33:
         return quote(temporal(v)) + "::" + sql_type(v.type);
-    case 27: return quote(interval(v)) + "::INTERVAL";
+    case 27: return quote(interval(v)) + "::" + sql_type(v.type);
     case 100: case 101: case 102: {
         bool object = v.type.id() == 100, map = v.type.id() == 102;
         std::string text = object ? "{" : map ? "MAP {" : "[";

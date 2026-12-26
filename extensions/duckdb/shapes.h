@@ -29,10 +29,14 @@ static inline void ib_registry_clear(ib_registry *r) {
 }
 
 static inline uint64_t ib_registry_add(ib_registry *r, uint64_t kind, uint64_t count, const ib_field *fields) {
+    bool geo = kind == IB_GEOMETRY || kind == IB_GEOGRAPHY;
+    bool named = kind == IB_STRUCT || geo;
     if (!r || !fields || !count || count >= 4096 ||
-        !(kind == IB_STRUCT || (kind == IB_LIST && count == 1) || (kind == IB_MAP && count == 2))) return 0;
+        !(kind == IB_STRUCT || (kind == IB_LIST && count == 1) || (kind == IB_MAP && count == 2) ||
+          (geo && count == 1 && fields[0].type == IB_BLOB))) return 0;
     size_t bytes = count * sizeof(ib_field);
-    unsigned nodes = 1, depth = 1;
+    // A CRS descriptor represents a leaf. Its field is metadata only.
+    unsigned nodes = geo ? 0 : 1, depth = geo ? 0 : 1;
     for (uint64_t j = 0; j < count; ++j) {
         uint64_t tag = fields[j].type;
         if (!tag) return 0;
@@ -44,8 +48,8 @@ static inline uint64_t ib_registry_add(ib_registry *r, uint64_t kind, uint64_t c
             if (depth < levels) depth = levels;
         } else ++nodes;
         if (nodes > 4096 || depth > 32) return 0;
-        if (kind == IB_STRUCT) {
-            if (!fields[j].name || !*fields[j].name) return 0;
+        if (named) {
+            if (!fields[j].name || (!geo && !*fields[j].name)) return 0;
             size_t length = strlen(fields[j].name);
             if (length >= 4096) return 0;
             bytes += length + 1;
@@ -56,7 +60,7 @@ static inline uint64_t ib_registry_add(ib_registry *r, uint64_t kind, uint64_t c
         if (kind != t->kind || count != t->count) continue;
         uint64_t j = 0;
         while (j < count && t->fields[j].type == fields[j].type &&
-               (kind != IB_STRUCT || !strcmp(t->fields[j].name, fields[j].name))) ++j;
+               (!named || !strcmp(t->fields[j].name, fields[j].name))) ++j;
         if (j == count) return ib_nested_type_id(i);
     }
     if (r->count >= 1024 || bytes > (64u << 20) - r->bytes) return 0;
@@ -65,7 +69,7 @@ static inline uint64_t ib_registry_add(ib_registry *r, uint64_t kind, uint64_t c
     char *names = (char *)(copy + count);
     for (uint64_t j = 0; j < count; ++j) {
         copy[j] = (ib_field){NULL, fields[j].type};
-        if (kind == IB_STRUCT) {
+        if (named) {
             size_t size = strlen(fields[j].name) + 1;
             copy[j].name = memcpy(names, fields[j].name, size);
             names += size;

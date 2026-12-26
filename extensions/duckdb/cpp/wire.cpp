@@ -2,6 +2,8 @@
 
 #include <cerrno>
 #include <cstring>
+#include <cstdio>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -14,14 +16,16 @@ constexpr uint64_t max_frame = 1ULL << 30;
 constexpr uint64_t max_value = 1ULL << 29;
 constexpr uint64_t max_schema = 1ULL << 26;
 constexpr uint64_t max_columns = 1024;
-enum class Tag : uint64_t { Load = 0x49424350500100, Request, Reply };
+constexpr uint64_t max_sql = 1ULL << 20;
+constexpr size_t max_catalog = 65536; // includes the host's double NUL
+enum class Tag : uint64_t { Load = 0x49424350500200, Request, Reply, Query, Result, Geometry };
 
 static void check(bool ok) {
     if (!ok) throw std::runtime_error("invalid C++ extension worker message");
 }
 
 static bool strings(uint64_t type) {
-    return type == IB_VARCHAR || type == IB_BLOB || type == IB_UUID ||
+    return type == IB_VARCHAR || type == IB_JSON || type == IB_BLOB || type == IB_UUID ||
            (type >= IB_NESTED(0) && type <= IB_NESTED(1023));
 }
 
@@ -32,6 +36,77 @@ size_t width(uint64_t type) {
     if (type == IB_INTERVAL) return sizeof(ib_interval);
     check(type >= IB_BOOL && type <= IB_TIMESTAMPTZ_NS);
     return sizeof(uint64_t);
+}
+
+bool has_any(const ib_function &fn) {
+    for (size_t i = 0; i < fn.argc; ++i) if (fn.args[i] == IB_ANY) return true;
+    return false;
+}
+
+// Supplemental shapes may link to registered shapes and to one another.
+// Match the host's limits before the adapter expands the graph recursively.
+// Cache per-shape costs, but charge every occurrence of a shared child.
+struct ArgumentTypes {
+    struct Cost {
+        size_t depth = 0, nodes = 0, bytes = 0;
+    };
+    uint64_t registered;
+    const ib_nested_type *types;
+    const Request &request;
+    std::vector<Cost> costs;
+
+    Cost expand(size_t index, size_t depth = 0) {
+        check(index < costs.size() && depth < 32);
+        if (costs[index].nodes) return costs[index];
+        auto &t = index < registered ? types[index] : request.types[index - registered];
+        const bool spatial = t.kind == IB_GEOMETRY || t.kind == IB_GEOGRAPHY;
+        check(t.fields && t.count && t.count < 4096 &&
+              (t.kind == IB_STRUCT || (t.kind == IB_MAP && t.count == 2) ||
+               ((spatial || t.kind == IB_LIST) && t.count == 1)));
+        Cost total{1, 1, 128};
+        for (size_t i = 0; i < t.count; ++i) {
+            auto &field = t.fields[i];
+            if (t.kind == IB_STRUCT) check(field.name && *field.name);
+            if (spatial) check(field.name && field.type == IB_BLOB);
+            if (field.name) total.bytes += std::strlen(field.name);
+            width(field.type); // reject non-concrete leaves, including ANY
+            Cost child{0, 1, 128};
+            if (field.type >= IB_NESTED(0)) child = expand(field.type - IB_NESTED(0), depth + 1);
+            if (child.depth >= total.depth) total.depth = child.depth + 1;
+            total.nodes += child.nodes;
+            total.bytes += child.bytes;
+            check(total.depth <= 32 && total.nodes <= 4096 && total.bytes <= max_schema);
+        }
+        return costs[index] = total;
+    }
+};
+
+void validate_arguments(const Request &r, const ib_function &fn, const ib_extension &module) {
+    auto registry = module.size == sizeof(ib_extension_with_types)
+                        ? reinterpret_cast<const ib_extension_with_types *>(&module) : nullptr;
+    uint64_t n = registry ? registry->type_count : 0;
+    check(n <= 1024 && r.type_count <= 1024 - n);
+    check(!r.type_count || (r.types && r.argc && has_any(fn)));
+    ArgumentTypes shapes{n, registry ? registry->types : nullptr, r, {}};
+    if (r.type_count) {
+        shapes.costs.resize(n + r.type_count);
+        for (size_t i = n; i < shapes.costs.size(); ++i) shapes.expand(i);
+    }
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < r.argc; ++i) {
+        // The decoder has already validated concrete types, including typed NULLs.
+        auto type = r.args[i].type;
+        if (fn.args[i] != IB_ANY && type != fn.args[i])
+            throw std::runtime_error("extension argument type mismatch");
+        if (type < IB_NESTED(0)) continue;
+        auto index = type - IB_NESTED(0);
+        if (index >= n + (fn.args[i] == IB_ANY ? r.type_count : 0))
+            throw std::runtime_error("unknown extension argument shape");
+        if (index >= n) {
+            bytes += shapes.costs[index].bytes;
+            check(bytes <= max_schema);
+        }
+    }
 }
 
 static void charge(uint64_t type, uint64_t count, uint64_t &left) {
@@ -157,6 +232,7 @@ struct Writer {
             auto &t = *static_cast<const ib_dynamic_table *>(f.user);
             word(t.positional);
             word(t.optional);
+            if (f.flags & IB_TYPED_OPTIONS) word(reinterpret_cast<const ib_table_with_options &>(t).options);
             word(t.names != nullptr);
             if (t.names) for (size_t i = 0; i < f.argc; ++i) name(t.names[i]);
         } else {
@@ -189,21 +265,91 @@ struct Writer {
     }
 };
 
+// Borrow the host's vectors only while encoding. Release on every path,
+// including a failed query, a result exceeding the budget or a bad schema.
+static Message run_host(const ib_host *host, Tag tag, const std::string &text) {
+    struct Result {
+        ib_query_result value{};
+        ~Result() { if (value.release) value.release(value.owner); }
+    };
+    char error[IB_ERROR_SIZE]{};
+    try {
+        auto callback = host ? host->query : nullptr;
+        if (tag == Tag::Geometry) {
+            if (!host || host->size < offsetof(ib_host, geometry) + sizeof(host->geometry) || !host->geometry)
+                throw std::runtime_error("host geometry conversion unavailable");
+            callback = host->geometry;
+        }
+        if (!callback) throw std::runtime_error("host SQL unavailable");
+        Result result;
+        auto &r = result.value;
+        if (callback(host->user, text.data(), text.size(), &r, error) != 1) {
+            error[sizeof(error) - 1] = 0;
+            throw std::runtime_error(*error ? error : "host operation failed without a message");
+        }
+        if (tag == Tag::Geometry && (r.count != 1 || r.schema.count != 1 || !r.columns ||
+            r.columns->type != IB_BLOB || !r.columns->valid || *r.columns->valid != 1 ||
+            !r.columns->data || !static_cast<const ib_string *>(r.columns->data)->size))
+            throw std::runtime_error("host geometry conversion expected a single WKB value");
+        Writer w(Tag::Result);
+        w.limit = max_schema;
+        w.name("");
+        auto &schema = r.schema;
+        check(schema.count && schema.count <= max_columns && schema.columns && r.columns);
+        w.word(schema.count);
+        w.fields(schema.columns, schema.count);
+        w.types(schema.types, schema.type_count);
+        for (size_t i = 0; i < schema.count; ++i) {
+            auto &field = schema.columns[i];
+            check(field.name && field.type == r.columns[i].type);
+            check(field.type < IB_NESTED(0) || field.type - IB_NESTED(0) < schema.type_count);
+        }
+        w.limit = max_frame;
+        w.word(r.count);
+        w.vectors(r.columns, schema.count, r.count);
+        return w.finish();
+    } catch (const std::exception &e) {
+        std::snprintf(error, sizeof(error), "%s", *e.what() ? e.what() : "host operation failed");
+    } catch (...) {
+        std::snprintf(error, sizeof(error), "unknown host operation failure");
+    }
+    Writer w(Tag::Result);
+    w.name(error);
+    return w.finish();
+}
+
 struct Reader {
     Storage &storage;
     size_t pos = 0;
 
-    bool receive(int fd, Tag tag) {
-        uint64_t size;
-        if (!read_all(fd, reinterpret_cast<unsigned char *>(&size), sizeof(size), tag == Tag::Request))
-            return false;
-        check(size >= sizeof(uint64_t) && size <= (tag == Tag::Load ? max_schema : max_frame));
+    // While waiting for initialization or a callback, the parent services
+    // synchronous SQL requests on the invoking thread. Inspect the tag before
+    // allocating so a nested query cannot consume the full frame budget.
+    bool receive(int fd, Tag tag, const ib_host *host = nullptr) {
         auto &frame = storage.frame;
         check(frame.empty());
-        frame.resize(size);
-        read_all(fd, frame.data(), size);
-        check(word() == static_cast<uint64_t>(tag));
-        return true;
+        for (;;) {
+            uint64_t length;
+            if (!read_all(fd, reinterpret_cast<unsigned char *>(&length), sizeof(length), tag == Tag::Request))
+                return false;
+            check(length >= sizeof(Tag) && length <= max_frame - sizeof(length));
+            auto n = length - sizeof(Tag);
+            Tag received;
+            read_all(fd, reinterpret_cast<unsigned char *>(&received), sizeof(received));
+            if ((received == Tag::Query || received == Tag::Geometry) && (tag == Tag::Load || tag == Tag::Reply)) {
+                check(n <= (received == Tag::Query ? max_sql : max_value));
+                std::string text(n, 0);
+                read_all(fd, reinterpret_cast<unsigned char *>(text.data()), n);
+                check(text.find('\0') == std::string::npos);
+                transmit(fd, run_host(host, received, text));
+                continue;
+            }
+            check(received == tag);
+            if (tag == Tag::Load) check(length <= max_schema - sizeof(length));
+            frame.resize(n);
+            read_all(fd, frame.data(), n);
+            return true;
+        }
     }
 
     void done() const { check(pos == storage.frame.size()); }
@@ -265,13 +411,16 @@ struct Reader {
         f.flags = word();
         // The proxy installs the callback user pointer before host validation.
         check(f.kind == IB_TABLE || !(f.flags & IB_DYNAMIC_SCHEMA));
+        check((f.flags & IB_DYNAMIC_SCHEMA) || !(f.flags & IB_TYPED_OPTIONS));
         f.state_size = word();
         callbacks = word(bit(Op::Close) - 1);
         if (f.kind != IB_TABLE) return;
         if (f.flags & IB_DYNAMIC_SCHEMA) {
-            auto t = make<ib_dynamic_table>();
+            auto table = make<ib_table_with_options>();
+            auto t = &table->base;
             t->positional = word();
             t->optional = word();
+            if (f.flags & IB_TYPED_OPTIONS) table->options = word();
             if (word(1)) {
                 auto names = make<const char *>(f.argc);
                 for (size_t i = 0; i < f.argc; ++i) names[i] = name();
@@ -314,6 +463,112 @@ struct Reader {
     }
 };
 
+static void validate_catalog(const std::string &names) {
+    if (names.empty()) return;
+    if (names.size() > max_catalog - 2) throw std::runtime_error("catalog list exceeds 64 KiB");
+    for (size_t start = 0; ; ) {
+        auto end = names.find('\0', start);
+        if (end == std::string::npos) end = names.size();
+        if (end == start || end - start > 4095) throw std::runtime_error("invalid catalog name length");
+        if (end == names.size()) return;
+        start = end + 1;
+    }
+}
+
+std::string read_catalog(const ib_host &host) {
+    if (!host.catalog) return {};
+    // Retry a short buffer once. A nonzero fill ensures we cannot mistake
+    // an incomplete write for the required double NUL.
+    std::string names(4096, '\1');
+    int status = host.catalog(host.user, names.data(), names.size());
+    if (!status) return {};
+    if (status == -1) {
+        names.assign(max_catalog, '\1');
+        status = host.catalog(host.user, names.data(), names.size());
+    }
+    if (status != 1) throw std::runtime_error("invalid or oversized host catalog list");
+    auto end = names.find("\0\0", 0, 2);
+    if (!end || end == std::string::npos) throw std::runtime_error("invalid host catalog terminator");
+    names.resize(end);
+    validate_catalog(names);
+    return names;
+}
+
+static thread_local int query_fd = -1;
+static thread_local std::string query_catalog;
+
+QueryScope::QueryScope(int fd, const std::string &name) {
+    check(query_fd == -1);
+    query_catalog = name;
+    query_fd = fd;
+}
+
+QueryScope::~QueryScope() {
+    query_fd = -1;
+    query_catalog.clear();
+}
+
+bool has_query_host() { return query_fd >= 0; }
+std::string catalog() { return query_catalog; }
+
+static void invoke_host(Tag tag, const std::string &text, ib_query_result &result) {
+    if (!has_query_host())
+        throw std::runtime_error(tag == Tag::Query ? "host SQL unavailable" : "host geometry conversion unavailable");
+    if (text.find('\0') != std::string::npos) throw std::runtime_error("embedded NUL in host request");
+    auto storage = std::make_unique<Storage>();
+    std::string error;
+    try {
+        // WKT can be as large as a vector slot. Send directly from the
+        // caller's buffer instead of retaining another copy until reply.
+        uint64_t header[]{sizeof(Tag) + text.size(), static_cast<uint64_t>(tag)};
+        write_all(query_fd, reinterpret_cast<const unsigned char *>(header), sizeof(header));
+        write_all(query_fd, reinterpret_cast<const unsigned char *>(text.data()), text.size());
+        Reader r{*storage};
+        r.receive(query_fd, Tag::Result);
+        auto message = r.name();
+        check(message);
+        error = message;
+        if (error.empty()) {
+            ib_table_schema schema{};
+            schema.count = r.word(max_columns);
+            check(schema.count);
+            schema.columns = r.fields(schema.count);
+            schema.types = r.types(schema.type_count);
+            check(r.pos <= max_schema);
+            auto rows = r.word(max_frame);
+            auto columns = r.vectors(schema.count, rows);
+            for (size_t i = 0; i < schema.count; ++i)
+                check(schema.columns[i].name && schema.columns[i].type == columns[i].type);
+            r.done();
+            result = {rows, schema, columns, [](void *p) { delete static_cast<Storage *>(p); }, storage.release()};
+            return;
+        }
+        r.done();
+    } catch (...) {
+        // A package may catch our exception. Never let a partially consumed
+        // frame masquerade as the next request if it does.
+        shutdown(query_fd, SHUT_RDWR);
+        throw;
+    }
+    throw std::runtime_error(error);
+}
+
+void query(const std::string &sql, ib_query_result &result) {
+    if (sql.size() > max_sql) throw std::runtime_error("host SQL exceeds 1 MiB");
+    invoke_host(Tag::Query, sql, result);
+}
+
+std::string geometry(const std::string &wkt) {
+    if (wkt.size() > max_value) throw std::runtime_error("WKT exceeds 512 MiB");
+    ib_query_result result{};
+    invoke_host(Tag::Geometry, wkt, result);
+    std::unique_ptr<void, decltype(result.release)> owner(result.owner, result.release);
+    check(result.count == 1 && result.schema.count == 1 && result.columns->type == IB_BLOB && *result.columns->valid);
+    auto &value = *static_cast<const ib_string *>(result.columns->data);
+    check(value.size);
+    return std::string(value.data, value.size);
+}
+
 void transmit(int fd, const Message &message) {
     write_all(fd, message.data(), message.size());
 }
@@ -339,9 +594,9 @@ void send_load(int fd, const std::string &error, const ib_extension *ext) {
 }
 
 void receive_load(int fd, std::string &error, ib_extension_with_types &ext,
-                  std::vector<uint64_t> &callbacks, Storage &storage) {
+                  std::vector<uint64_t> &callbacks, Storage &storage, const ib_host *host) {
     Reader r{storage};
-    r.receive(fd, Tag::Load);
+    r.receive(fd, Tag::Load, host);
     auto message = r.name();
     check(message);
     error = message;
@@ -370,6 +625,12 @@ Message encode(const Request &req) {
     w.word(req.other);
     w.word(req.count);
     w.word(req.argc);
+    validate_catalog(req.catalog);
+    w.word(req.catalog.size());
+    w.bytes(req.catalog.data(), req.catalog.size());
+    w.limit = max_schema;
+    w.types(req.types, req.type_count);
+    w.limit = max_frame;
     w.vectors(req.args, req.argc, req.count);
     return w.finish();
 }
@@ -383,6 +644,11 @@ bool receive_request(int fd, Request &req, Storage &storage) {
     req.other = r.word();
     req.count = r.word(max_frame);
     req.argc = r.word(IB_MAX_DYNAMIC_ARGS);
+    auto length = r.word(max_catalog - 2);
+    req.catalog.assign(reinterpret_cast<const char *>(r.bytes(length)), length);
+    validate_catalog(req.catalog);
+    req.types = r.types(req.type_count);
+    check(r.pos <= max_schema);
     req.args = r.vectors(req.argc, req.count);
     r.done();
     return true;
@@ -404,9 +670,9 @@ Message encode(const Reply &reply) {
     return w.finish();
 }
 
-void receive_reply(int fd, Reply &reply, Storage &storage) {
+void receive_reply(int fd, Reply &reply, Storage &storage, const ib_host *host) {
     Reader r{storage};
-    r.receive(fd, Tag::Reply);
+    r.receive(fd, Tag::Reply, host);
     auto message = r.name();
     check(message);
     reply = {};

@@ -19,6 +19,7 @@ typedef struct {
     duckdb_v2_opaque bind, global, local;
     ib_registry registry;
     ib_field columns[1024];
+    logical *types[1024];
     idx_t count;
     duckdb_v2_data_chunk_handle chunk;
     idx_t offset;
@@ -28,6 +29,7 @@ typedef struct {
     cursor *scan;
     const ib_vector *args;
     uint64_t present;
+    const ib_registry *types;
 } bind_input;
 
 static void release(duckdb_v2_opaque data) {
@@ -98,7 +100,11 @@ static DUCKDB_V2_ERROR function_bind_get_arg_type(bind_handle info, idx_t index,
     if (!in || !type || index >= in->scan->table->fn->desc.argc)
         return ib_duck_error(err, "invalid DuckDB table argument index or type output");
     ib_duck_function *fn = in->scan->table->fn;
-    *type = ib_duck_type(fn->registry, fn->desc.args[index]);
+    if (fn->desc.args[index] == IB_ANY && !(in->present & (UINT64_C(1) << index))) {
+        return ib_value_type(in->scan->table->defaults[index], type, err);
+    }
+    logical *t = ib_argument(fn, in->types, index, &in->args[index]);
+    *type = t ? &t->handle : NULL;
     return *type ? OK : ib_duck_error(err, "cannot copy DuckDB table argument type");
 }
 
@@ -108,8 +114,11 @@ static DUCKDB_V2_ERROR function_bind_get_arg_value(bind_handle info, idx_t index
     if (!in || !value || index >= in->scan->table->fn->desc.argc)
         return ib_duck_error(err, "invalid DuckDB table argument index or value output");
     ib_duck_table *table = in->scan->table;
-    *value = in->present & (UINT64_C(1) << index) ? ib_duck_value(table->fn->registry, &in->args[index])
-                                                  : ib_duck_value_copy(table->defaults[index]);
+    if (in->present & (UINT64_C(1) << index)) {
+        logical *t = ib_argument(table->fn, in->types, index, &in->args[index]);
+        *value = ib_duck_value(t, &in->args[index]);
+        ib_release(t);
+    } else *value = ib_duck_value_copy(table->defaults[index]);
     return *value ? OK : ib_duck_error(err, "cannot copy DuckDB table argument");
 }
 
@@ -127,6 +136,7 @@ static DUCKDB_V2_ERROR bind_add_result_column(result_handle info, const duckdb_v
     if (!copy) return ib_duck_fail(err, DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, "cannot copy table column name");
     memcpy(copy, name->ptr, name->len);
     copy[name->len] = 0;
+    scan->types[scan->count] = ib_retain(ib_logical(type));
     scan->columns[scan->count++] = (ib_field){copy, tag};
     return OK;
 }
@@ -204,7 +214,10 @@ static void close_cursor(void *ptr) {
     release(scan->local);
     release(scan->global);
     release(scan->bind);
-    for (idx_t i = 0; i < scan->count; ++i) free((void *)scan->columns[i].name);
+    for (idx_t i = 0; i < scan->count; ++i) {
+        ib_release(scan->types[i]);
+        free((void *)scan->columns[i].name);
+    }
     ib_registry_clear(&scan->registry);
     free(scan);
 }
@@ -224,7 +237,12 @@ static cursor *bind_table(ib_call *call) {
         return NULL;
     }
     scan->table = table;
-    bind_input input = {scan, call->args, present};
+    ib_registry view;
+    bind_input input = {scan, call->args, present, ib_input_types(table->fn, call, &view)};
+    if (!input.types) {
+        close_cursor(scan);
+        return NULL;
+    }
     struct _duckdb_v2_function_bind_info info = {&input};
     struct _duckdb_v2_table_function_bind_info result = {scan};
     ib_duck_error_slot slot = {0};
@@ -283,7 +301,7 @@ static int32_t next(ib_call *call) {
         ib_duck_free_chunk(scan->chunk);
         scan->chunk = NULL;
         scan->offset = 0;
-        if (!ib_duck_table_chunk(call, &scan->registry, scan->columns, scan->count, &scan->chunk)) return 0;
+        if (!ib_duck_table_chunk(call, &scan->registry, scan->columns, scan->types, scan->count, &scan->chunk)) return 0;
         struct _duckdb_v2_table_function_exec_info info = {scan};
         ib_duck_error_slot slot = {0};
         error_handle err = ib_duck_begin(&slot);

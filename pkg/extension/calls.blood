@@ -5,6 +5,7 @@ namespace extension
 pub shareable extern service CallApi {
     fn calloc(n: u64, size: u64) -> std.ffi.MutPtr<u8> = "calloc";
     fn free(p: std.ffi.MutPtr<u8>) = "free";
+    @c_symbol("free") fn dispose() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> ()>;
     fn copy_out(to: std.ffi.MutPtr<u8>, @ptr from: [u8], n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
     fn copy_in(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.Ptr<u8> = "memcpy";
     @indirect fn invoke(callback: u64, frame: u64) -> i32;
@@ -23,6 +24,8 @@ priv struct NativeCall {
     priv error: u64,
     priv release: u64 = 0,
     priv owner: u64 = 0,
+    priv type_count: u64 = 0,
+    priv types: u64 = 0,
 }
 
 @repr(C) @derive(Copy)
@@ -44,13 +47,13 @@ priv struct NativeWide {
     priv hi: i64,
 }
 
-priv const CALL_BYTES: u64 = 80
+priv const CALL_BYTES: u64 = 96
 priv const VECTOR_BYTES: u64 = 24
 priv const CALL_ERROR_BYTES: u64 = 512
 priv const FRAME_BYTES: u64 = CALL_BYTES + CALL_ERROR_BYTES
 priv const MAX_VALUE_BYTES: u64 = 512 * 1024 * 1024
 
-pub fn string_slot(kind: u64) -> bool { kind is 4 | 7 | 20 || kind >= NESTED }
+pub fn string_slot(kind: u64) -> bool { kind is 4 | 7 | 20 || kind == JSON || kind >= NESTED }
 
 pub fn wide_slot(kind: u64) -> bool { kind is 21 | 22 | 23 || kind >> 16 == 1 }
 
@@ -203,6 +206,7 @@ priv fn read_result(v: NativeVector, count: u64) -> Column needs { CallApi, std.
             if s.size > MAX_VALUE_BYTES { fail .Message { what: "extension result string exceeds 512 MiB" } }
             let bytes: Vec<u8> = get_bytes(s.data, s.size)
             if v.kind == 4 && !std.bytes.is_valid_utf8(bytes) { fail .Message { what: "extension returned invalid UTF-8 for VARCHAR" } }
+            if v.kind == JSON && !valid_json(bytes) { fail .Message { what: "extension returned invalid JSON" } }
             out.texts.push(move bytes)
         } else if wide {
             let w: NativeWide = if valid == 0 { NativeWide { lo: 0, hi: 0 } } else { at<NativeWide>(v.data + i * 16).read() }
@@ -220,10 +224,18 @@ priv fn read_result(v: NativeVector, count: u64) -> Column needs { CallApi, std.
 priv fn check_arguments(f: NativeFunction, args: Vec<Column>, count: u64) needs { std.Unsafe } fails { Error } {
     if args.len() != f.argc { fail .Message { what: "extension argument count mismatch" } }
     for i in 0..args.len() {
-        let kind: u64 = at<u64>(f.args + 8 * i).read()
+        let declared: u64 = at<u64>(f.args + 8 * i).read()
+        // Dispatch has checked packed values against this module's registry.
+        // Wildcards themselves are never vector types.
+        let kind: u64 = if declared == ANY { checked_type(args[i].kind, "ANY argument", 1024)? } else { declared }
         let n: u64 = if string_slot(kind) { args[i].texts.len() } else { args[i].bits.len() }
         if args[i].kind != kind || args[i].valid.len() != count || n != count || wide_slot(kind) && args[i].high.len() != count {
             fail .Message { what: "extension argument type or length mismatch" }
+        }
+        if kind == JSON {
+            for j in 0..count {
+                if args[i].valid[j] != 0 && !valid_json(args[i].texts[j]) { fail .Message { what: "invalid extension JSON argument" } }
+            }
         }
         if kind == 20 {
             for j in 0..count {
@@ -256,11 +268,36 @@ priv fn arguments(args: Vec<Column>, count: u64, head: u64, output: u64) -> (u64
     (p, cursor)
 }
 
+/// The optional ib_call_with_types suffix borrows the same frame as args.
+priv fn extra_size(args: Vec<Column>) -> u64 fails { Error } {
+    if args.len() == 0 { return 0 }
+    let room: u64 = MAX_SCHEMA_BYTES
+    schema_room(mut room, SHAPE_BYTES * args[0].supplemental.len())?
+    for shape in args[0].supplemental { field_bytes(shape.fields, mut room)? }
+    (MAX_SCHEMA_BYTES - room + 7) / 8 * 8
+}
+
+priv fn extra_types(args: Vec<Column>, start: u64, mut frame: NativeCall) needs { CallApi, std.Unsafe } {
+    if args.len() == 0 || args[0].supplemental.len() == 0 { return }
+    let types: view Vec<Shape> = args[0].supplemental
+    frame.type_count = types.len()
+    frame.types = start
+    let ptr: u64 = start + SHAPE_BYTES * types.len()
+    let name: u64 = ptr
+    for shape in types[0..types.len()] { name += FIELD_BYTES * shape.fields.len() }
+    for i in 0..types.len() {
+        let shape: view Shape = types[i]
+        at<NativeShape>(start + i * SHAPE_BYTES).write(NativeShape { kind: shape.kind, count: shape.fields.len(), fields: ptr })
+        put_fields(shape.fields, mut ptr, mut name)
+    }
+}
+
 /// Only scalar and finalize have an output. The others return an empty column.
 priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let output: bool = room is .Some(_)
     let constants: bool = f.flags & CONSTANT_ARGUMENTS != 0
-    let head: u64 = if constants { FRAME_BYTES + 8 } else { FRAME_BYTES }
+    let start: u64 = if constants { FRAME_BYTES + 8 } else { FRAME_BYTES }
+    let head: u64 = start + extra_size(args)?
     let (p, cursor) = arguments(args, count, head, if output { f.result } else { 0 })?
     defer CallApi.free(at<u8>(p))
     if constants { at<u64>(p + FRAME_BYTES).write(other) }
@@ -272,6 +309,7 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
         count, argc: args.len(), args: if args.len() == 0 { 0 } else { vectors },
         out: result, state, other: if constants { p + FRAME_BYTES } else { other }, user: f.user, error: p + CALL_BYTES,
     }
+    extra_types(args, p + start, mut frame)
     at<NativeCall>(p).write(frame)
     let status: i32 = CallApi.invoke(callback, p)
     let done: NativeCall = at<NativeCall>(p).read()
@@ -321,8 +359,19 @@ priv fn destroy_state(f: NativeFunction, state: u64) needs { CallApi, std.Unsafe
     if done.release != 0 { CallApi.release(done.release, done.owner) }
 }
 
-priv fn raw_start(address: u64) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
-    start_state(at<NativeFunction>(address).read(), [], 0)?
+/// Bind a polymorphic aggregate even when its group is empty. A partial
+/// receives a batch for update but init sees only the concrete types.
+priv fn raw_start(address: u64, args: Vec<Column>) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+    let f = at<NativeFunction>(address).read()
+    for i in 0..f.argc {
+        if at<u64>(f.args + 8 * i).read() == ANY {
+            let empty: Vec<Column> = [Column { kind: c.kind } for c in args]
+            check_arguments(f, empty, 0)?
+            supply(mut empty, args[0].supplemental)
+            return start_state(f, empty, 0)?
+        }
+    }
+    start_state(f, [], 0)?
 }
 
 priv fn raw_update(address: u64, state: u64, args: Vec<Column>, count: u64) needs { CallApi, std.Unsafe } fails { Error } {

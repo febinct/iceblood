@@ -1,0 +1,94 @@
+/// Only the local command grants these callbacks to a native module.
+namespace iceblood
+
+priv extern service NestedCallbacks {
+    @c_symbol("iceblood_wkt") fn geometry() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> i32>;
+    @c_symbol("iceblood_nested_query") fn query() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> i32>;
+    @c_symbol("iceblood_nested_describe") fn describe() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> i32>;
+    @c_symbol("iceblood_nested_catalog") fn catalog() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+}
+
+/// DuckDB vector writers can assign text to a GEOMETRY column. Reuse the
+/// engine parser directly so that the callback can read the value immediately.
+@export("iceblood_wkt")
+pub fn nested_geometry(key: u64, p: u64, length: u64, out: u64, error: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { extension.CallApi } {
+            let _ = key
+            let bytes = extension.wkt_bytes(p, length) catch {
+                extension.Error.Message { what } => return extension.query_error(error, what)
+            }
+            let .Some(wkb_value) = exec.parse_shape(bytes) else { return extension.query_error(error, "invalid WKT geometry") }
+            let schema = extension.TableSchema { fields: [extension.Field { name: "wkb", kind: 7 }], shapes: [] }
+            let columns: Vec<extension.Column> = [extension.Column { kind: 7, valid: [1], texts: [move wkb_value] }]
+            extension.query_result(out, schema, mut columns, 1, 1024 * 1024 * 1024) catch {
+                extension.Error.Message { what } => return extension.query_error(error, what)
+            }
+            1
+        }
+    }
+}
+
+@export("iceblood_nested_catalog")
+pub fn nested_catalog(key: u64, out: u64, capacity: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { extension.CallApi } {
+            extension.catalog_names(out, capacity, engine.nested_catalogs(key))
+        }
+    }
+}
+
+@export("iceblood_nested_query")
+pub fn nested_query(key: u64, text: u64, length: u64, out: u64, error: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, objstore.Host, objstore.Machine,
+                  objstore.Memory = objstore.SystemMemory, std.tasks.PoolTasks, extension.CallApi } {
+            provide { objstore.Files = objstore.LocalFiles } { serve_nested(key, text, length, out, error, false) }
+        }
+    }
+}
+
+@export("iceblood_nested_describe")
+pub fn nested_describe(key: u64, text: u64, length: u64, out: u64, error: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, objstore.Host, objstore.Machine,
+                  objstore.Memory = objstore.SystemMemory, std.tasks.PoolTasks, extension.CallApi } {
+            provide { objstore.Files = objstore.LocalFiles } { serve_nested(key, text, length, out, error, true) }
+        }
+    }
+}
+
+priv fn serve_nested(key: u64, p: u64, length: u64, out: u64, error: u64, describe: bool) -> i32
+    needs { extension.CallApi, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.tasks.Tasks, objstore.Host }
+{
+    run_nested(key, p, length, out, describe) catch {
+        extension.Error.Message { what } => return extension.query_error(error, what)
+        e => return extension.query_error(error, engine.reason(e))
+    }
+    1
+}
+
+priv fn run_nested(key: u64, p: u64, length: u64, out: u64, describe: bool)
+    needs { extension.CallApi, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.tasks.Tasks, objstore.Host }
+    fails { extension.Error, engine.Error }
+{
+    let text = extension.query_text(p, length)?
+    let (lake, limits, config) = engine.nested_snapshot(key)?
+    let pool = objstore.Pool.open(config ?? objstore.StoreConfig.from_env(), 1) catch {
+        e => fail extension.Error.Message { what: objstore.error_text(e) }
+    }
+    defer pool.close()
+    // The engine, converted columns, validation scratch and contiguous
+    // native frame can all be live at once, as in exec.extension_room.
+    let available = limits.memory / 5
+    if describe {
+        let schema = engine.nested_describe(text, move lake, pool, limits)?
+        let empty: Vec<extension.Column> = [extension.Column { kind: f.kind } for f in schema.fields]
+        extension.query_result(out, schema, mut empty, 0, available)?
+        return
+    }
+    let answer = engine.nested_query(text, move lake, pool, limits)?
+    defer answer.close()
+    let (schema, columns) = answer.extension_result(available)?
+    extension.query_result(out, schema, mut columns, answer.rows(), available)?
+}
