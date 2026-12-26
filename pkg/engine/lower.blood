@@ -844,6 +844,12 @@ priv fn lower_rarer(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) 
         .Cut { .. } => lower_cut(mut r, p, ks, pool)?,
         .Window { input, calls } => if distinct_totals(mut r, p, ks, pool)? is .Some(q) { q.clone() } else if narrow_windows(mut r, p, ks, pool)? is .Some(q) { q.clone() } else { windowed(mut r, input, ks, calls, .None, pool)? },
         .Match { .. } => lower_match(mut r, p, ks, pool)?,
+        .Apply { input, scan, on, keep } => {
+            let mine: Vec<u64> = input.outputs()
+            let out: Pipe = lower(mut r, input, [k.clone() for k in ks if mine.contains(k.id)], pool)?
+            out.steps.push(.Apply { scan: scan.clone(), on: on.clone(), keep: keep })
+            out
+        }
         .Unnest { input, lists, ids, place, keep } => {
             let mine: Vec<u64> = input.outputs()
             let out: Pipe = lower(mut r, input, [k.clone() for k in ks if mine.contains(k.id)], pool)?
@@ -1016,9 +1022,12 @@ priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -
     let from: Pipe = lower(mut r, input, if limit is .None && offset == 0 { ks.clone() } else { [] }, pool)?
     if limit is .None { if in_file_order(mut r, from, ids, keys, .None, offset, pool)? is .Some(t) { return table_pipe(t) } }
     if limit is .Some(n) && (keys.len() == 0 || line is .Some(_)) && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, keys, n, offset, pool)?) }
+    if limit is .Some(n) && keys.len() == 0 && from.source is .Union { parts, .. } && (applies(from) || parts.any(reads_cursor)) {
+        return table_pipe(limited_cursors(mut r, from, ids, n, offset, pool)?)
+    }
     // Any rows of a scan do for a plain limit. Those of a table may be in an order worth keeping.
     let many: bool = limit is .Some(n) && keys.len() > 0 && line is .None && too_many_first(r, input, keys[0].id, std.u64.saturating_add(n, offset))
-    if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_) | .Extension(_)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
+    if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_) | .Extension(_) || applies(from)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
     let first: Option<exec.SortKey> = if keys.len() > 0 { .Some(keys[0].clone()) } else { .None }
     // The table lacks rows that others may want, so it isn't kept for them.
     let t: u64 = if many && at_hand(mut r, from, ids) is .None {
@@ -1029,6 +1038,29 @@ priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -
     let sorted: u64 = exec.sort(mut r.ctx, t, keys, limit, offset, .Some(pool.halted()))?
     noted(mut r, "sort by ${std.text.join(["#${k.id}" for k in keys], ", ")}", begin, r.ctx.rows(sorted), [], pool)
     table_pipe(sorted)
+}
+
+priv fn reads_cursor(p: Pipe) -> bool { p.source is .Extension(_) || applies(p) }
+
+/// A plain LIMIT over a UNION ALL shares one budget among all branches. Opening
+/// later cursors once that budget is exhausted could even make the query fail.
+priv fn limited_cursors(mut r: Runner, p: Pipe, ids: Vec<u64>, limit: u64, offset: u64, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let parts: Vec<Pipe> = branches_of(p)
+    let goal: u64 = std.u64.saturating_add(limit, offset)
+    let first: exec.Finish = .Top { ids: ids.clone(), keys: [], limit: goal, offset: 0 }
+    let t: u64 = finish(mut r, by_itself(parts[0]), first, pool)?
+    for i in 1..parts.len() {
+        let rows: u64 = r.ctx.rows(t)
+        if rows >= goal { break }
+        let rest: exec.Finish = .Top { ids: ids.clone(), keys: [], limit: goal - rows, offset: 0 }
+        let u: u64 = finish(mut r, by_itself(parts[i]), rest, pool)?
+        t = exec.set_op(mut r.ctx, .UnionAll, t, u)?
+    }
+    if offset == 0 { return t }
+    r.ctx.write_nests(t)?
+    exec.sort(mut r.ctx, t, [], .Some(limit), offset, .Some(pool.halted()))?
 }
 
 @cold

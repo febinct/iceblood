@@ -125,11 +125,15 @@ priv fn initialize(handle: u64, config: str) -> u64 needs { Loader, std.Unsafe }
     let abi: u64 = at<u64>(address).read()
     if abi != ABI_V1 { fail .Message { what: "unsupported extension ABI $abi" } }
     let size: u64 = at<u64>(address + 8).read()
-    if size != MODULE_BYTES { fail .Message { what: "invalid extension descriptor size $size" } }
+    if size != MODULE_BYTES && size != EXTENDED_BYTES || !valid_array(address, size) { fail .Message { what: "invalid extension descriptor size $size" } }
     address
 }
 
-priv fn checked_type(kind: u64, name: str) -> u64 fails { Error } {
+priv fn checked_type(kind: u64, name: str, types: u64) -> u64 fails { Error } {
+    if kind >= NESTED && kind < NESTED + 1024 {
+        if kind - NESTED >= types { fail .Message { what: "$name: invalid nested extension type $kind" } }
+        return kind
+    }
     if kind >= 1 && kind <= 23 { return kind }
     let precision: u64 = (kind >> 8) & 255
     if kind >> 16 == 1 && precision >= 1 && precision <= 38 && (kind & 255) <= precision { return kind }
@@ -142,7 +146,7 @@ priv fn identifier(name: str) -> bool {
     true
 }
 
-priv fn table_fields(f: NativeFunction, name: str) -> Vec<Field> needs { std.Unsafe } fails { Error } {
+priv fn table_fields(f: NativeFunction, name: str, types: u64) -> Vec<Field> needs { std.Unsafe } fails { Error } {
     if f.result == 0 || f.result > 1024 { fail .Message { what: "$name: invalid table column count" } }
     if !valid_array(f.user, 16) { fail .Message { what: "$name: invalid table schema" } }
     let table: NativeTable = at<NativeTable>(f.user).read()
@@ -158,12 +162,12 @@ priv fn table_fields(f: NativeFunction, name: str) -> Vec<Field> needs { std.Uns
         for field in fields {
             if std.text.ascii_lower_str(field.name) == lower { fail .Message { what: "$name: duplicate table column $label" } }
         }
-        fields.push(Field { name: move label, kind: checked_type(c.kind, name)? })
+        fields.push(Field { name: move label, kind: checked_type(c.kind, name, types)? })
     }
     move fields
 }
 
-priv fn read_function(address: u64) -> Function needs { std.Unsafe } fails { Error } {
+priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
     let name: str = std.text.ascii_lower_str(descriptor_text(f.name, "function name")?)
     if !identifier(name) { fail .Message { what: "invalid function name $name" } }
@@ -190,9 +194,9 @@ priv fn read_function(address: u64) -> Function needs { std.Unsafe } fails { Err
     if f.argc > 16 { fail .Message { what: "$name: more than 16 arguments" } }
     if f.argc > 0 && !valid_array(f.args, f.argc * 8) { fail .Message { what: "$name: invalid argument types" } }
     let args: Vec<u64> = []
-    for i in 0..f.argc { args.push(checked_type(at<u64>(f.args + i * 8).read(), name)?) }
-    let fields: Vec<Field> = if table { table_fields(f, name)? } else { [] }
-    let result: u64 = if table { f.result } else { checked_type(f.result, name)? }
+    for i in 0..f.argc { args.push(checked_type(at<u64>(f.args + i * 8).read(), name, types)?) }
+    let fields: Vec<Field> = if table { table_fields(f, name, types)? } else { [] }
+    let result: u64 = if table { f.result } else { checked_type(f.result, name, types)? }
     Function { name: move name, args: move args, result, aggregate, fields: move fields, flags: f.flags, address }
 }
 
@@ -203,8 +207,16 @@ priv fn read_module(handle: u64, descriptor: u64) -> Module needs { std.Unsafe }
     if m.count == 0 || m.count > 65535 || !valid_array(m.functions, m.count * FUNCTION_BYTES) {
         fail .Message { what: "invalid extension function table" }
     }
+    let left: u64 = MAX_SCHEMA_BYTES
+    let expanded: Vec<u64> = []
+    let shapes = read_shapes(descriptor, m.size, mut left, mut expanded)?
+    let schema_bytes: u64 = MAX_SCHEMA_BYTES - left
     let functions: Vec<Function> = []
-    for i in 0..m.count { functions.push(read_function(m.functions + i * FUNCTION_BYTES)?) }
+    for i in 0..m.count {
+        let f = read_function(m.functions + i * FUNCTION_BYTES, shapes.len())?
+        if signature_room(f, expanded, schema_bytes, mut left)? { f.shapes = shapes.clone() }
+        functions.push(move f)
+    }
     Module { name: move name, version: move version, functions: move functions, handle, descriptor }
 }
 

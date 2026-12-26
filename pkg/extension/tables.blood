@@ -15,27 +15,7 @@ priv fn raw_table_destroy(address: u64, state: u64) needs { CallApi, std.Unsafe 
     destroy_state(f, state)
 }
 
-priv fn table_room(mut left: u64, size: u64) fails { Error } {
-    if size > left { fail .Message { what: "extension table batch exceeds memory limit" } }
-    left -= size
-}
-
-/// Account for every output, including unprojected columns, before copying any
-/// payload. A string in Column.texts has three words in addition to its bytes.
-priv fn table_output_room(v: NativeVector, count: u64, mut left: u64) needs { std.Unsafe } fails { Error } {
-    let strings: bool = string_slot(v.kind)
-    let width: u64 = if strings { 24 } else { slot_bytes(v.kind) }
-    table_room(mut left, count * (width + 1))?
-    if !strings { return }
-    for i in 0..count {
-        if at<u8>(v.valid + i).read() != 1 { continue }
-        let s: NativeString = at<NativeString>(v.data + i * 16).read()
-        if s.size > MAX_VALUE_BYTES { fail .Message { what: "extension table batch exceeds memory limit" } }
-        table_room(mut left, s.size)?
-    }
-}
-
-priv fn raw_next_table(address: u64, state: u64, capacity: u64, most: u64) -> Vec<Column> needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_next_table(address: u64, state: u64, capacity: u64, most: u64) -> (Vec<Column>, u64) needs { CallApi, std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
     let table: NativeTable = at<NativeTable>(f.user).read()
     let size: u64 = FRAME_BYTES + f.result * VECTOR_BYTES
@@ -46,14 +26,14 @@ priv fn raw_next_table(address: u64, state: u64, capacity: u64, most: u64) -> Ve
     // Lay out the vectors as offsets, then retain their original addresses to
     // check the descriptors before reading even a short or empty batch.
     let left: u64 = most
-    table_room(mut left, f.result * VECTOR_BYTES)?
+    output_room(mut left, f.result * VECTOR_BYTES, true)?
     let vectors: Vec<NativeVector> = Vec.with_capacity(f.result)
     for i in 0..f.result {
         let field: NativeField = at<NativeField>(table.columns + i * FIELD_BYTES).read()
         vectors.push(vector_at(field.kind, size, capacity))
         size += slots_size(field.kind, capacity)
     }
-    table_room(mut left, size)?
+    output_room(mut left, size, true)?
     let p: u64 = new_block(size)?
     defer CallApi.free(at<u8>(p))
     let out: u64 = p + FRAME_BYTES
@@ -73,16 +53,17 @@ priv fn raw_next_table(address: u64, state: u64, capacity: u64, most: u64) -> Ve
     if status != 1 { fail call_error(p + CALL_BYTES) }
     if done.count > capacity { fail .Message { what: "extension table returned more rows than capacity" } }
     // Column owns four vectors and the type code.
-    table_room(mut left, f.result * (4 * 24 + 8))?
+    output_room(mut left, f.result * (4 * 24 + 8), true)?
     for i in 0..vectors.len() {
         let v: NativeVector = vectors[i]
         let returned: NativeVector = at<NativeVector>(out + i * VECTOR_BYTES).read()
         if done.out != out || returned.kind != v.kind || returned.data != v.data || returned.valid != v.valid {
             fail .Message { what: "extension replaced its output vector" }
         }
-        table_output_room(v, done.count, mut left)?
+        vector_room(v, done.count, mut left, true)?
     }
     let columns: Vec<Column> = Vec.with_capacity(f.result)
     for v in vectors { columns.push(read_result(v, done.count)?) }
-    move columns
+    // The frame and descriptor copies are freed before validation.
+    (move columns, left + size + f.result * VECTOR_BYTES)
 }

@@ -71,7 +71,7 @@ def checks(binary, path):
         ("select * from native_rows(1, 2)", "no overload"),
         ("select * from native_rows(false)", "no overload"),
         ("select * from native_rows(x := 1)", "positional arguments only"),
-        ("select * from native_rows(random()::bigint)", "constant arguments only"),
+        ("select * from native_rows(random()::bigint)", "does not take subqueries or volatile arguments"),
         ("select * from native_rows(1) t(a,b,c,d,e,f)", "names more columns than it has"),
     ]:
         lifecycle(run(query, error=error))

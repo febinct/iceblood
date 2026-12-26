@@ -29,10 +29,11 @@ def package(path, platform, version="v2.0.1"):
         f.write(bytes(256))
 
 
-def cli(binary, *plugins, lifecycle=(), safe=False, workers=4, memory=None):
+def cli(binary, *plugins, lifecycle=(), safe=False, workers=4, memory=None, options=()):
     command = [binary, "--no-init", "--workers", str(workers), "--mode", "json"]
     if memory is not None:
         command.extend(["--memory", str(memory)])
+    command.extend(options)
     for plugin in plugins:
         command.extend(["--extension", plugin])
 
@@ -179,7 +180,12 @@ def main():
     from native_abi import checks as abi_checks
     from native_sql import native_sql_checks
     from parallel import checks as parallel_checks
-    from tables import checks as table_checks
+    from tables import checks as table_checks, lifecycle
+    from nested import checks as nested_checks
+    from lateral import checks as lateral_checks
+    from review import checks as review_checks
+    from metadata import checks as metadata_checks
+    from nested_budget import checks as budget_checks
     from rich_types import checks as type_checks
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -199,19 +205,38 @@ def main():
         abi_checks(binary, native)
         native_sql_checks(binary, native)
         print("ok Iceblood C ABI and SQL", flush=True)
-        for name, checks in [("types", type_checks), ("tables", table_checks), ("parallel", parallel_checks)]:
+        for name, checks in [("types", type_checks), ("tables", table_checks),
+                             ("nested", nested_checks), ("parallel", parallel_checks)]:
             library = folder / (name + native.suffix)
             build(name + ".c", HERE.parents[1] / "include", library)
             checks(binary, library)
+            if name == "tables":
+                both = cli(binary, native, library, lifecycle=("native", "tables"))
+                for op in ("in", ">= any"):
+                    lifecycle(both(f"select native_next() {op} (select i from native_rows(t.n)) as ok, "
+                                   "native_next() as x from (values (3)) t(n)", [(True, 2)]), 1, 2, 1)
+                # The aggregate over the right side must leave the scalar under CASE or TRY.
+                for expr, first in [("case when n=3 then {} else false end", False), ("try({})", None)]:
+                    for op, last in [(">= any", False), ("= all", False), ("<> any", True)]:
+                        guarded = expr.format(f"native_shift(n-125) {op}(select i from native_rows(t.n))")
+                        lifecycle(both(f"select n, {guarded} as r from (values(2),(3)) t(n) order by n",
+                                       [(2, first), (3, last)]), 2, 4, 2)
+                lateral_checks(binary, library)
+                review_checks(binary, library)
+                metadata_checks(binary, library)
+            if name == "nested":
+                budget_checks(binary, library)
             print(f"ok native {name}", flush=True)
         if args.blood:
             from sdk import sdk_checks
             from table_sdk import checks as blood_tables
+            from nested_sdk import checks as blood_nested
 
             blood = args.blood.resolve()
             blood_checks(binary, blood)
             sdk_checks(binary, blood, cli)
             blood_tables(binary, blood)
+            blood_nested(binary, blood)
             both = cli(binary, native, blood, lifecycle=("native",))
             both("select native_total(blood_square(i)) as a, blood_sum_squares(native_sub(i, 1)) as b "
                  "from range(9001) t(i)", [(sum(i*i for i in range(9001)), sum((i-1)**2 for i in range(9001)))])

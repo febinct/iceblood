@@ -34,3 +34,43 @@ test "extension names cannot shadow built-ins, aliases or macros in another case
     assert !extension_conflict("ext_pick")
     assert !extension_conflict("has_privilege")
 }
+
+/// Both modules use the same number for different list types. One also declares
+/// a struct and a map referring back to those parts.
+priv fn nested_extensions(q: sql.Query) -> Statement fails { exec.Error } {
+    let list: u64 = extension.NESTED
+    let record: u64 = list + 1
+    let map: u64 = list + 2
+    let small: Vec<extension.Shape> = [
+        extension.Shape { kind: extension.LIST, fields: [extension.Field { name: "", kind: 5 }] },
+    ]
+    let large: Vec<extension.Shape> = [
+        extension.Shape { kind: extension.LIST, fields: [extension.Field { name: "", kind: 2 }] },
+        extension.Shape { kind: extension.STRUCT, fields: [extension.Field { name: "Items", kind: list }] },
+        extension.Shape { kind: extension.MAP, fields: [extension.Field { name: "", kind: 4 }, extension.Field { name: "", kind: record }] },
+    ]
+    let fs: Vec<extension.Function> = [
+        extension.Function { name: "ext_list", args: [list], result: list, aggregate: false, flags: 0, address: 1, shapes: move small },
+        extension.Function { name: "ext_list", args: [list], result: list, aggregate: false, flags: 0, address: 2, shapes: large.clone() },
+        extension.Function { name: "ext_record", args: [record], result: record, aggregate: false, flags: 0, address: 3, shapes: large.clone() },
+        extension.Function { name: "ext_collect", args: [list], result: map, aggregate: true, flags: 0, address: 4, shapes: large.clone() },
+        extension.Function { name: "ext_scan", args: [map], result: 2, aggregate: false, flags: 0, address: 5, shapes: move large, fields: [extension.Field { name: "entry", kind: record }, extension.Field { name: "second", kind: record }] },
+    ]
+    bind(q, [], [], [], 0, exec.Luck.seeded(0), false, fs)?
+}
+
+test "extension overloads bind nested SQL types before their register widths coincide" {
+    let s = nested_extensions(sql.parse("select ext_list([1])[1], ext_list(null::bigint[])[1], ext_list([1::smallint])[1], ext_record({'items': [1]}).items[1]")?)?
+    assert s.kinds == [exec.Type.Whole(.I32), .Int, .Whole(.I32), .Int]
+    let a = nested_extensions(sql.parse("select ext_collect([1])['k'].items[1]")?)?
+    assert a.kinds == [exec.Type.Int]
+    let t = nested_extensions(sql.parse("select x.items[1], y.items[1] from ext_scan(map(['k'], [{'Items': [null]}])) as t(x,y)")?)?
+    assert t.kinds == [exec.Type.Int, .Int]
+}
+
+test "untyped nulls cannot choose a nested overload and unrelated structures need explicit casts" {
+    for call in ["ext_list(null)", "ext_list([])", "ext_list([null])", "ext_list(['a'])", "ext_record({'other': [1]})", "* from ext_scan([1])"] {
+        let q = sql.parse("select $call")?
+        assert (try nested_extensions(q)) is .Err(.Query { .. })
+    }
+}

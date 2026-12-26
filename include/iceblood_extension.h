@@ -29,6 +29,13 @@ extern "C" {
 #define IB_HUGEINT 21
 #define IB_UHUGEINT 22
 #define IB_INTERVAL 23
+#define IB_LIST 24
+#define IB_STRUCT 25
+#define IB_MAP 26
+/* Descriptor initializers require a constant expression. For a computed
+   index, use ib_nested_type_id so the expression is evaluated once. */
+#define IB_NESTED(index) ((uint64_t)(index) < 1024 ? UINT64_C(0x20000) + (uint64_t)(index) : UINT64_C(0))
+static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(index); }
 /* 1 <= precision <= 38 and 0 <= scale <= precision. */
 #define IB_DECIMAL(precision, scale) \
     ((uint64_t)(precision) >= 1 && (uint64_t)(precision) <= 38 && (uint64_t)(scale) <= (uint64_t)(precision) \
@@ -100,6 +107,27 @@ typedef struct {
     void *user;
     void (*close)(void *);
 } ib_extension;
+/* Optional descriptor suffix. Set base.size = sizeof(ib_extension_with_types)
+   and return &base. Scalar, aggregate and table signatures refer to entries
+   in types by IB_NESTED(zero_based_index). IB_LIST has one element field,
+   IB_MAP has key and value fields, IB_STRUCT has named fields in order.
+   Only struct field names are significant. References must be acyclic. */
+typedef struct {
+    uint64_t kind, count;
+    const ib_field *fields;
+} ib_nested_type;
+typedef struct {
+    ib_extension base;
+    uint64_t type_count;
+    const ib_nested_type *types;
+} ib_extension_with_types;
+
+/* Nested slots are ib_string. The outer validity byte stays in the vector.
+   List and map start with a little-endian uint32_t element or pair count.
+   Struct fields follow declaration order with no count. Each child starts
+   with byte 0 for NULL, or 1 followed by its packed value. No padding.
+   Keys must be non-NULL and unique. See docs/extensions.md for leaf formats. */
+
 /* Startup only. config is an optional argument, empty by default.
    The descriptor, functions and user data remain live until close(user). */
 const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config, char error[IB_ERROR_SIZE]);

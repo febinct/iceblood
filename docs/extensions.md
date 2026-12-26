@@ -12,7 +12,7 @@ library. SQL cannot load native code, and the server and MCP commands do not acc
 ## Write a function
 
 - [Blood SDK and example](../extensions/blood_example/README.md) covers scalar functions, variable-length results,
-  an aggregate with portable state, a decimal scalar and a table cursor.
+  an aggregate with portable state, decimals, table cursors and nested values.
 - [C header](../include/iceblood_extension.h) and [C test extension](../tests/extensions/native.c) show the
   descriptors, batch layout, output ownership and aggregate lifecycle. Export `iceblood_extension_init_v1` with
   C linkage and default visibility. Keep the descriptors and callback data live until shutdown.
@@ -44,10 +44,44 @@ Use `IB_DECIMAL(p, s)` for precision 1 through 38 and scale 0 through p. Use a v
 and 1 for a value, including an empty string or zero-length BLOB. A result outside the declared range fails the call.
 The original seven type codes and v1 descriptor sizes are unchanged. The DuckDB adapters have their own type limits.
 
+## Lists, structs and maps
+
+In Blood, declare shapes in `Extension.types` and use `.Nested(i)` in the signature.
+The [nested example](../extensions/blood_example/nested.blood) passes a struct to a scalar,
+returns a map, scans its entries and aggregates lists into a struct.
+
+In C, return the base of an `ib_extension_with_types` and set `base.size` to the size of the whole descriptor.
+Use `IB_NESTED(i)` for a constant zero-based index or `ib_nested_type_id(i)` for a computed one.
+An `ib_nested_type` has one field for a list, key then value for a map, or named fields in order
+for a struct. Fields may refer to other entries in either direction. Overloads compare the complete
+types across libraries. Struct names match by position, ignoring ASCII case. Cast explicitly to reorder fields.
+
+A library may declare 1 to 1,024 shapes. No cycles are allowed. Each expanded shape has at most
+32 container levels and 4,096 nodes including leaves. A 64 MiB schema budget covers descriptors
+and expanded signatures, including repeated references and table columns.
+
+Each non-NULL nested slot holds an `ib_string` of packed little-endian bytes without padding.
+The vector carries the root validity. Each child has a one-byte tag, 0 for NULL or 1 followed by the value.
+Lists and maps start with a four-byte unsigned count of elements or pairs. Alternate keys and values in a map.
+Keys must be present and unique. A struct contains its fields in order with no count.
+See [the C fixture](../tests/extensions/nested.c) for examples.
+
+- VARCHAR, BLOB and UUID start with a four-byte unsigned byte count. UUID has 16 bytes.
+- UBIGINT, HUGEINT and UHUGEINT use 16 bytes, low word first. Zero-extend UBIGINT and flip the high
+  word's sign bit for UHUGEINT.
+- DECIMAL stores the signed unscaled integer in 8 bytes through precision 18 and 16 bytes above it.
+- INTERVAL stores microseconds in the low word. The high word is `months * 2^32 + days` minus one
+  if microseconds are negative, modulo 2^64.
+- Other leaves use the same eight bytes as flat slots, including double precision for FLOAT.
+
+A single packed value can occupy up to 512 MiB. The host checks the whole batch, including repeated
+values and space to validate map keys. Scalar and aggregate result batches have a 1 GiB ceiling.
+The query memory budget can impose a smaller limit.
+
 ## Table functions
 
 A table function declares a fixed schema for each overload. Each scan owns a separate cursor.
-Use positional constant arguments, including typed NULLs. A table reference can have its own table and column aliases. For example, the Blood example
+Pass positional expressions, including typed NULLs and columns from earlier tables. A table reference can have its own table and column aliases. For example, the Blood example
 loaded with `--extension ./blood_example.so=row-` supplies this query.
 
 ```sql
@@ -59,7 +93,22 @@ limit 3
 
 The first row is `(11, 'row-11', 'row-10')`. The binder reads column names and types without opening a
 cursor. Dynamic PIVOT discovery requires explicit IN values for native sources, and snapshot selectors cannot
-scan them. Correlated arguments are unsupported.
+scan them.
+
+A correlated call opens a new cursor for each outer row it reaches, even for repeated arguments.
+`LATERAL` is optional. Comma, CROSS, INNER and LEFT joins support correlated calls.
+LEFT JOIN emits a NULL-extended row when no row satisfies ON. For example, this returns
+`(0, NULL)`, `(1, 0)`, `(2, 0)` and `(2, 1)`.
+
+```sql
+select n, i
+from range(3) t(n)
+left join lateral blood_labels(n) r on true
+order by n, i
+```
+
+Direct table arguments cannot contain subqueries or volatile expressions. Correlated RIGHT and FULL
+joins are unsupported. A correlated CTE runs per reference even with a materialization hint.
 
 For C, see [the table fixture](../tests/extensions/tables.c). Set `kind = IB_TABLE`, set `result` to the number
 of columns (1 through 1,024) and point `user` at an `ib_table` with an array of named fields. The callbacks

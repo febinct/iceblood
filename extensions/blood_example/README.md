@@ -57,3 +57,25 @@ scans with `parallel: true` because each cursor keeps its own state.
 
 [Absolute](types.blood) shows how `DECIMAL(38,2)` preserves the scale and both words of the signed
 unscaled integer. It returns `12345678901234567890.12` for the second query.
+
+## Pass lists, structs and maps
+
+```sql
+select label, items[1], len(items)
+from blood_items(blood_item_map({'label': 'a', 'items': [7::bigint, null]}));
+
+select blood_list_stats(items)
+from blood_items(map(['a', 'b', 'c'], [[7::bigint, null], [], null]));
+```
+
+The first query returns `a`, `7` and `2`. The second counts two non-NULL lists with two items
+between them. A NULL element counts as an item. An empty list counts as a list.
+
+[The nested example](nested.blood) declares each shape once in `Extension.types`. Use
+`.Nested(i)` with a zero-based index in function signatures, table columns and child types.
+For example, `.List(.Bigint)` at index zero lets `.Map(.Varchar, .Nested(0))` describe
+`MAP(VARCHAR, BIGINT[])`. At run time match `.List(values)`, `.Struct(fields)` in declaration
+order, or `.Map(pairs)` in entry order. Keys must be unique and non-NULL. Use `.Null` for a
+missing value at any other level. The SDK allows 512 MiB per input row for variable-length
+data and decoded nested `Value` slots combined. Variable-length results share a 512 MiB limit
+across all rows and columns of each output batch.

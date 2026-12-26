@@ -34,6 +34,8 @@ pub enum Plan {
     Rows { ids: Vec<u64>, rows: Vec<Vec<exec.Ex>> }
     /// One invocation of a native table function.
     Extension(exec.ExtensionScan)
+    /// One native cursor per input row. With `keep`, a row with no match gets nulls.
+    Apply { input: Plan, scan: exec.ExtensionScan, on: Vec<exec.Ex>, keep: bool }
     /// Rows that table `table` of the query brings along. `ids[i]` numbers its field `fields[i]`.
     Held { table: u64, ids: Vec<u64>, fields: Vec<u64> }
     /// Table `table` of the query. `ids[i]` numbers its field `fields[i]`. `extra` holds columns that
@@ -209,6 +211,11 @@ pub fn Plan.outputs(p: Plan) -> Vec<u64> {
     match p {
         .One => [],
         .Extension(x) => [id for (id, _, _) in x.columns],
+        .Apply { input, scan, .. } => {
+            let out: Vec<u64> = input.outputs()
+            for (id, _, _) in scan.columns { out.push(id) }
+            out
+        }
         .Rows { ids, .. } | .Held { ids, .. } | .Scan { ids, .. } | .Set { ids, .. } | .Shared { ids, .. } | .Stored { ids, .. } | .Recurse { ids, .. } => ids.clone(),
         .Filter { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Secure { input, .. } => input.outputs(),
         .Region { inner: reg } => reg.ids.clone(),
@@ -252,7 +259,7 @@ pub fn Plan.outputs(p: Plan) -> Vec<u64> {
 pub fn Plan.inputs(p: Plan) -> Vec<Plan> {
     match p {
         .One | .Rows { .. } | .Held { .. } | .Extension(_) | .Scan { .. } | .Shared { .. } | .Stored { .. } => [],
-        .Filter { input, .. } | .Project { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } | .Match { input, .. } | .Unnest { input, .. } | .Secure { input, .. } => [input.clone()],
+        .Filter { input, .. } | .Project { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } | .Match { input, .. } | .Unnest { input, .. } | .Apply { input, .. } | .Secure { input, .. } => [input.clone()],
         .Join { left, right, .. } | .Set { left, right, .. } => [left.clone(), right.clone()],
         .Recurse { base, step, cycle, .. } => {
             let out: Vec<Plan> = [base.clone(), step.clone()]
@@ -280,6 +287,7 @@ priv fn own_expressions(p: Plan) -> Vec<exec.Ex> {
         .Scan { filter, .. } => { out = filter.clone() }
         .Filter { all, .. } => { out = all.clone() }
         .Unnest { lists, .. } => { out = lists.clone() }
+        .Apply { scan, on, .. } => { out = scan.args.clone(); out.append_cloned(on) }
         .Cut { limit, offset, .. } => { out = [limit.clone(), offset.clone()] }
         .Match { spec, .. } => {
             for all in spec.tests { out.append_cloned(all) }
@@ -370,6 +378,7 @@ pub fn Plan.over(p: Plan, move new: Vec<Plan>) -> Plan {
         .Cut { keys, limit, offset, percent, .. } => Plan.Cut { input: std.mem.replace<Plan>(mut new[0], .One), keys: keys.clone(), limit: limit.clone(), offset: offset.clone(), percent: percent },
         .Window { calls, .. } => Plan.Window { input: std.mem.replace<Plan>(mut new[0], .One), calls: calls.clone() },
         .Match { spec, .. } => Plan.Match { input: std.mem.replace<Plan>(mut new[0], .One), spec: spec.clone() },
+        .Apply { scan, on, keep, .. } => Plan.Apply { input: std.mem.replace<Plan>(mut new[0], .One), scan: scan.clone(), on: on.clone(), keep: keep },
         .Unnest { lists, ids, place, keep, .. } => Plan.Unnest { input: std.mem.replace<Plan>(mut new[0], .One), lists: lists.clone(), ids: ids.clone(), place: place, keep: keep },
         .Set { kind, ids, left_ids, right_ids, .. } => Plan.Set {
             kind: kind, left: std.mem.replace<Plan>(mut new[0], .One), right: std.mem.replace<Plan>(mut new[1], .One), ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone(),
@@ -394,6 +403,7 @@ pub fn Plan.with_params(p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Erro
             for i in 0..m.later.len() { m.later[i] = filled(spec.later[i], values)? }
             Plan.Match { input: input.clone(), spec: move m }
         }
+        .Apply { input, scan, on, keep } => Plan.Apply { input: input.clone(), scan: scan.clone(), on: filled(on, values)?, keep: keep },
         .Unnest { input, lists, ids, place, keep } => {
             let out: Vec<exec.Ex> = []
             for e in lists { out.push(refold(e.with_params(values))?) }
@@ -481,6 +491,7 @@ pub fn Plan.describe(p: Plan, depth: u64, mut out: Vec<str>) {
         .Rows { rows, .. } => "${rows.len()} rows",
         .Held { table, .. } => "metadata $table",
         .Extension(x) => "table function ${x.name}",
+        .Apply { scan, on, keep, .. } => "${if keep { "left " } else { "" }}lateral table function ${scan.name} ${describe_all(on)}",
         .Scan { table, ids, filter, .. } => "scan $table [${list(ids)}] ${describe_all(filter)}",
         .Filter { all, .. } => "filter ${describe_all(all)}",
         .Project { items, .. } => {

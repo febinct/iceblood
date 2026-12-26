@@ -37,25 +37,35 @@ pub enum Value {
     Uhugeint(Wide)
     Interval(Interval)
     Decimal { precision: u8, scale: u8, unscaled: Wide }
+    List(Vec<Value>)
+    /// Values in declared field order.
+    Struct(Vec<Value>)
+    /// Keys are non-NULL and unique.
+    Map(Vec<(Value, Value)>)
 }
 
-priv fn row(c: Call, i: u64, mut args: Vec<Value>) needs { C, std.Unsafe } fails { Error } {
+priv fn row(c: Call, i: u64, mut args: Vec<Value>, types: Types, limit: u64 = PACKED_LIMIT) needs { C, std.Unsafe } fails { Error } {
     if i >= c.count || (c.argc > 0 && c.args == 0) { fail .Message("missing extension arguments") }
     args.clear()
-    for k in 0..c.argc { args.push(read_value(at<Column>(c.args + k * 24).read(), i)?) }
+    // Charge all variable inputs and decoded collection slots to the same row.
+    let remaining: u64 = limit
+    for k in 0..c.argc { args.push(read_cell(at<Column>(c.args + k * 24).read(), i, types, mut remaining)?) }
 }
 
-priv fn variable(kind: u64) -> bool { kind == 4 || kind == 7 || kind == 20 }
+priv fn variable(kind: u64) -> bool { kind == 4 || kind == 7 || kind == 20 || kind >= NESTED }
 
 @overflow(wrap)
-priv fn read_value(v: Column, i: u64) -> Value needs { C, std.Unsafe } fails { Error } {
+priv fn read_cell(v: Column, i: u64, types: Types, mut remaining: u64) -> Value needs { C, std.Unsafe } fails { Error } {
     if v.valid == 0 { fail .Message("missing validity vector") }
     if at<u8>(v.valid + i).read() == 0 { return .Null }
     if v.data == 0 { fail .Message("missing argument vector") }
     if variable(v.kind) {
         let item: Bytes = at<Bytes>(v.data + i * 16).read()
         if v.kind == 20 && item.size != 16 { fail .Message("expected 16 UUID bytes") }
+        if item.size > remaining { fail .Message("extension argument row exceeds 512 MiB") }
+        remaining -= item.size
         let bytes: Vec<u8> = read_bytes(item.data, item.size)?
+        if v.kind >= NESTED { return unpack_nested(types, nested_index(v.kind)?, bytes, mut remaining)? }
         if v.kind == 20 { return .Uuid(move bytes) }
         if v.kind == 4 { return .Varchar(text(bytes)?) }
         return .Blob(move bytes)
@@ -105,25 +115,33 @@ priv fn output(c: Call) -> Column needs { std.Unsafe } fails { Error } {
     v
 }
 
-priv fn string_at(v: Column, i: u64, data: [u8], mut bytes: Vec<u8>) needs { std.Unsafe } {
+priv fn string_at(v: Column, i: u64, data: [u8], mut bytes: Vec<u8>, limit: u64) needs { std.Unsafe } fails { Error } {
+    if bytes.len() > limit || data.len() > limit - bytes.len() { fail .Message("extension result batch exceeds 512 MiB") }
     at<Bytes>(v.data + i * 16).write(Bytes { data: bytes.len(), size: data.len() })
     bytes.push_bytes(data)
 }
 
 /// String pointers are offsets until publish. A failed callback can drop all its output in Blood.
 @overflow(wrap)
-priv fn put(v: Column, i: u64, value: Value, mut bytes: Vec<u8>) needs { std.Unsafe } fails { Error } {
+priv fn put(v: Column, i: u64, value: Value, mut bytes: Vec<u8>, types: Types = Types {}, limit: u64 = PACKED_LIMIT) needs { std.Unsafe } fails { Error } {
     let valid: std.ffi.MutPtr<u8> = at<u8>(v.valid + i)
     if value is .Null { valid.write(0); return }
+    if v.kind >= NESTED {
+        let start: u64 = bytes.len()
+        pack_nested(types, nested_index(v.kind)?, value, mut bytes, limit)?
+        at<Bytes>(v.data + i * 16).write(Bytes { data: start, size: bytes.len() - start })
+        valid.write(1)
+        return
+    }
     let slot: std.ffi.MutPtr<u64> = at<u64>(v.data + i * 8)
     match value {
         .Bool(x) if v.kind == 1 => slot.write(if x { 1 } else { 0 })
         .Bigint(x) if v.kind == 2 => slot.write(x.to_u64())
         .Double(x) if v.kind == 3 => slot.write(x.to_bits())
-        .Varchar(x) if v.kind == 4 => string_at(v, i, x, mut bytes)
+        .Varchar(x) if v.kind == 4 => string_at(v, i, x, mut bytes, limit)?
         .Integer(x) if v.kind == 5 => slot.write(x.to_i64().to_u64())
         .Ubigint(x) if v.kind == 6 => slot.write(x)
-        .Blob(x) if v.kind == 7 => string_at(v, i, x, mut bytes)
+        .Blob(x) if v.kind == 7 => string_at(v, i, x, mut bytes, limit)?
         .Tinyint(x) if v.kind == 8 => slot.write(x.to_i64().to_u64())
         .Smallint(x) if v.kind == 9 => slot.write(x.to_i64().to_u64())
         .Utinyint(x) if v.kind == 10 => slot.write(x.to_u64())
@@ -144,7 +162,7 @@ priv fn put(v: Column, i: u64, value: Value, mut bytes: Vec<u8>) needs { std.Uns
         .TimestampTzNs(x) if v.kind == 19 => slot.write(x.to_u64())
         .Uuid(x) if v.kind == 20 => {
             if x.len() != 16 { fail .Message("expected 16 UUID bytes") }
-            string_at(v, i, x, mut bytes)
+            string_at(v, i, x, mut bytes, limit)?
         }
         .Hugeint(x) if v.kind == 21 => at<Wide>(v.data + i * 16).write(x)
         .Uhugeint(x) if v.kind == 22 => at<Wide>(v.data + i * 16).write(x)
@@ -189,15 +207,16 @@ pub fn scalar<F: Scalar>(raw: u64, f: F) -> i32 needs { C, std.Unsafe } {
     let c: Call = at<Call>(raw).read()
     if c.count == 0 { return 1 }
     let done: Result<(), Error> = try {
-        let config: str = config_at(c.user)?
+        let ctx = context(c.user)
+        let config: str = config_at(ctx.config)?
         let v: Column = output(c)?
         let bytes: Vec<u8> = []
         let args: Vec<Value> = []
         for i in 0..c.count {
-            row(c, i, mut args)?
+            row(c, i, mut args, ctx.types)?
             let result = f.eval(args, config)
             match move result {
-                .Ok(x) => put(v, i, x, mut bytes)?
+                .Ok(x) => put(v, i, x, mut bytes, ctx.types)?
                 .Err(msg) => fail Error.Message(move msg)
             }
         }

@@ -12,24 +12,13 @@ pub enum TablePhase { Next, Destroy }
 @repr(C) @derive(Copy)
 priv struct Schema { columns: u64, user: u64 }
 
-@repr(C) @derive(Copy)
-priv struct Context { config: u64, width: u64 }
+priv fn schema_size(f: Function) -> u64 { 16 + CONTEXT_BYTES + 16 * f.columns.len() }
 
-@repr(C) @derive(Copy)
-priv struct NativeField { name: u64, kind: u64 }
-
-priv fn schema_size(f: Function) -> u64 { 32 + 16 * f.columns.len() }
-
-priv fn write_schema(f: Function, p: u64, config: u64, mut name: u64) needs { C, std.Unsafe } {
-    at<Schema>(p).write(Schema { columns: p + 32, user: p + 16 })
-    at<Context>(p + 16).write(Context { config, width: f.columns.len() })
-    let address: u64 = p + 32
-    for field in f.columns {
-        put_text(name, field.name)
-        at<NativeField>(address).write(NativeField { name, kind: code(field.kind) })
-        name += field.name.len() + 1
-        address += 16
-    }
+priv fn write_schema(f: Function, p: u64, ctx: Context, mut name: u64) needs { C, std.Unsafe } {
+    let address: u64 = p + 16 + CONTEXT_BYTES
+    at<Schema>(p).write(Schema { columns: address, user: p + 16 })
+    at<Context>(p + 16).write(Context { width: f.columns.len(), ..ctx })
+    write_fields(f.columns, mut address, mut name)
 }
 
 pub fn open_table<T: Table + std.Portable + std.Storable>(raw: u64, make: fn(Vec<Value>, str) -> Result<T, str>) -> i32 needs { C, std.Unsafe } {
@@ -38,9 +27,10 @@ pub fn open_table<T: Table + std.Portable + std.Storable>(raw: u64, make: fn(Vec
     let done: Result<(), Error> = try {
         if c.state == 0 || c.user == 0 { fail Error.Message("missing table state or schema") }
         if at<u64>(c.state).read() != 0 { fail Error.Message("table state already initialized") }
-        let config: str = config_at(at<Context>(c.user).read().config)?
+        let ctx = context(c.user)
+        let config: str = config_at(ctx.config)?
         let args: Vec<Value> = []
-        row(c, 0, mut args)?
+        row(c, 0, mut args, ctx.types)?
         let made: Result<T, str> = make(args, config)
         let scan: Result<(T, bool), str> = match move made {
             .Ok(rows) => .Ok((move rows, false))
@@ -69,7 +59,8 @@ priv fn run_table<T: Table + std.Portable + std.Storable>(raw: u64, c: Call, pha
 
 priv fn batch<T: Table>(raw: u64, c: Call, mut rows: T, mut exhausted: bool) needs { C, std.Unsafe } fails { Error } {
     if c.user == 0 || c.out == 0 { fail .Message("missing table schema or output") }
-    let width: u64 = at<Context>(c.user).read().width
+    let ctx = context(c.user)
+    let width: u64 = ctx.width
     let columns: Vec<Column> = []
     let strings: bool = false
     for j in 0..width {
@@ -88,7 +79,7 @@ priv fn batch<T: Table>(raw: u64, c: Call, mut rows: T, mut exhausted: bool) nee
             .Err(msg) => fail .Message(move msg)
         }
         if values.len() != width { fail .Message("table row does not match the declared column count") }
-        for j in 0..width { put(columns[j], n, values[j], mut bytes)? }
+        for j in 0..width { put(columns[j], n, values[j], mut bytes, ctx.types)? }
         n += 1
     }
     // Publish all string columns with a single release callback.
