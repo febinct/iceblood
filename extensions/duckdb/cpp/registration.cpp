@@ -1,0 +1,175 @@
+#include "abi.hpp"
+#include "registration.hpp"
+
+namespace ibcpp {
+namespace {
+using Definition = std::shared_ptr<const void>;
+static_assert(sizeof(std::string) == 32 && sizeof(Definition) == 16 && sizeof(void *) == 8);
+
+// Read the libstdc++ vector header without instantiating a vector of a foreign type.
+struct Array {
+    uintptr_t begin, end, capacity;
+
+    size_t count(size_t stride) const {
+        if (end < begin || capacity < end || (!begin && capacity) || (end - begin) % stride)
+            throw std::runtime_error("invalid registration array");
+        return (end - begin) / stride;
+    }
+    const void *element(size_t i, size_t stride) const {
+        return reinterpret_cast<const void *>(begin + i * stride);
+    }
+};
+
+Array array(const void *base, size_t offset) {
+    Array result;
+    std::memcpy(&result, static_cast<const char *>(base) + offset, sizeof result);
+    return result;
+}
+
+bool identifier(const std::string &name) {
+    if (name.empty() || name.size() > 4095 || (name[0] >= '0' && name[0] <= '9')) return false;
+    for (char c : name)
+        if (!(c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')))
+            return false;
+    return true;
+}
+
+bool builtin(std::string name) {
+    static const std::string names =
+#include "builtins.inc"
+    ;
+    for (auto &c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return names.find(" " + name + " ") != std::string::npos;
+}
+
+const char *parameter_name(const void *param) {
+    const auto &name = at<std::string>(param);
+    if (name.empty() || name.size() > 4095 || name.find('\0') != std::string::npos)
+        throw std::runtime_error("invalid table parameter name");
+    return name.c_str();
+}
+
+// A trailing **kwargs receives only supplied options. Expose each supported
+// canonical name as an optional slot with no default. The binder rejects any
+// unregistered name, including options with no concrete type.
+void options(Module &m, Function &fn, const void *raw) {
+    const auto *schema = at<const void *>(raw, layout::signature + layout::typed_kwargs);
+    if (!schema) return m.skip(fn.name, "untyped keyword options are unavailable");
+    auto entries = array(schema, 0);
+    size_t count = entries.count(layout::option_size);
+    for (size_t i = 0; i < count; ++i) {
+        const auto *entry = entries.element(i, layout::option_size);
+        const char *name = parameter_name(entry);
+        size_t shapes = m.shapes.size(), fields = m.fields.size();
+        try {
+            if (fn.args.size() == IB_MAX_DYNAMIC_ARGS)
+                throw std::runtime_error("too many parameters");
+            fn.args.push_back(read_type(m, &at<const void *>(entry, layout::option_type)));
+        } catch (const std::runtime_error &err) {
+            m.shapes.resize(shapes);
+            m.fields.resize(fields);
+            m.skip(fn.name, std::string("unsupported option ") + name + ": " + err.what());
+            continue;
+        }
+        fn.table.optional |= UINT64_C(1) << fn.names.size();
+        fn.names.push_back(name);
+        fn.defaults.push_back(nullptr);
+    }
+}
+
+void parameters(Module &m, Function &fn, const void *raw) {
+    bool table = fn.desc.kind == IB_TABLE;
+    auto params = array(raw, layout::signature);
+    size_t count = params.count(layout::parameter_size);
+    bool kwargs = table && count &&
+        at<uint8_t>(params.element(count - 1, layout::parameter_size), layout::parameter_kind) == layout::kwargs;
+    if (kwargs) --count;
+    if (count > (table ? IB_MAX_DYNAMIC_ARGS : IB_MAX_ARGS))
+        throw std::runtime_error("too many parameters");
+    for (size_t i = 0; i < count; ++i) {
+        const void *param = params.element(i, layout::parameter_size);
+        auto kind = at<uint8_t>(param, layout::parameter_kind);
+        if (kind != layout::positional && kind != layout::standard && kind != layout::keyword)
+            throw std::runtime_error("unsupported variadic parameter");
+        const void *value = at<const void *>(param, layout::default_value);
+        if (!table && (kind == layout::keyword || value))
+            throw std::runtime_error("named-only parameters and defaults require a table function");
+        auto type = read_type(m, &at<const void *>(param, layout::parameter_type));
+        fn.args.push_back(type);
+        if (!table) continue;
+
+        if (kind != layout::keyword) {
+            if (fn.table.positional != i) throw std::runtime_error("positional parameter after keyword");
+            ++fn.table.positional;
+        }
+        fn.names.push_back(kind == layout::positional ? nullptr : parameter_name(param));
+        if (value) {
+            // Value starts with its logical type, followed by is_null. Omitted NULLs
+            // take the parameter type at bind time.
+            if (!at<uint8_t>(value, 8) && read_type(m, value) != type)
+                throw std::runtime_error("table parameter default requires a cast");
+            fn.table.optional |= UINT64_C(1) << i;
+        }
+        fn.defaults.push_back(value);
+    }
+    if (kwargs) options(m, fn, raw);
+    if (table) fn.table.names = fn.names.data();
+}
+
+void describe(Module &m, Function &fn) {
+    const void *raw = fn.definition.get();
+    if (!raw) throw std::runtime_error("missing function definition");
+    parameters(m, fn, raw);
+    if (fn.desc.kind == IB_TABLE) {
+        fn.desc.flags = IB_DYNAMIC_SCHEMA;
+        register_table(m, fn, raw);
+        return;
+    }
+    fn.desc.result = read_type(m, &at<const void *>(raw, layout::signature + layout::result));
+    auto handling = at<uint8_t>(raw, layout::properties + layout::null_handling);
+    if (handling > 1) throw std::runtime_error("unknown null handling");
+    if (handling) fn.desc.flags |= IB_CALLED_ON_NULL;
+    auto stability = at<uint8_t>(raw, layout::properties);
+    if (fn.desc.kind == IB_SCALAR) {
+        // Bind and local state have invocation scope. A query-stable
+        // function could observe different values in separate batches.
+        if (stability > 1) throw std::runtime_error("unsupported scalar statement stability");
+        if (stability) fn.desc.flags |= IB_VOLATILE;
+        register_scalar(m, fn, raw);
+    } else {
+        if (stability) throw std::runtime_error("volatile aggregate");
+        register_aggregate(m, fn, raw);
+    }
+}
+}
+
+void publish(Module &m, uint8_t catalog_type, const std::string &name, const std::vector<Definition> &overloads) {
+    uint64_t kind;
+    switch (catalog_type) {
+    case layout::scalar: kind = IB_SCALAR; break;
+    case layout::aggregate: kind = IB_AGGREGATE; break;
+    case layout::table: kind = IB_TABLE; break;
+    default: return m.skip(name, "unsupported catalog entry");
+    }
+    if (!identifier(name)) return m.skip(name, "unsupported function name");
+    if (builtin(name)) return m.skip(name, "conflicts with an Iceblood built-in");
+    if (overloads.empty()) return m.skip(name, "empty function set");
+    for (const auto &definition : overloads) {
+        auto fn = std::make_unique<Function>();
+        fn->module = &m;
+        fn->name = name;
+        fn->desc.kind = kind;
+        fn->definition = definition;
+        size_t shapes = m.shapes.size(), fields = m.fields.size();
+        try {
+            describe(m, *fn);
+        } catch (const std::runtime_error &err) {
+            m.shapes.resize(shapes);
+            m.fields.resize(fields);
+            m.skip(name, err.what());
+            continue;
+        }
+        m.add(std::move(fn));
+    }
+}
+}

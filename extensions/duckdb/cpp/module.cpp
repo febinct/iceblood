@@ -1,0 +1,75 @@
+#include "abi.hpp"
+
+namespace ibcpp {
+namespace {
+struct Shape {
+    std::vector<std::string> names;
+    std::vector<ib_field> columns;
+    size_t nodes = 1, depth = 1, bytes = 0;
+};
+}
+
+uint64_t Module::shape(uint64_t kind, const std::vector<std::pair<std::string, uint64_t>> &children) {
+    if (children.empty() || children.size() >= 4096 ||
+        !(kind == IB_STRUCT || (kind == IB_LIST && children.size() == 1) ||
+          (kind == IB_MAP && children.size() == 2)))
+        throw std::runtime_error("invalid C++ extension type shape");
+    size_t used = 0;
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        used += static_cast<const Shape *>(fields[i].get())->bytes;
+        const auto &t = shapes[i];
+        if (t.kind != kind || t.count != children.size()) continue;
+        size_t j = 0;
+        while (j < t.count && t.fields[j].type == children[j].second &&
+               (kind != IB_STRUCT || t.fields[j].name == children[j].first)) ++j;
+        if (j == t.count) return ib_nested_type_id(i);
+    }
+    if (shapes.size() >= 1024) throw std::runtime_error("too many C++ extension types");
+    auto s = std::make_shared<Shape>();
+    s->names.reserve(children.size());
+    s->columns.reserve(children.size());
+    s->bytes = children.size() * (sizeof(ib_field) + sizeof(std::string));
+    for (auto &[name, type] : children) {
+        if (!type) throw std::runtime_error("invalid C++ extension field type");
+        if (type >= IB_NESTED(0)) {
+            auto i = type - IB_NESTED(0);
+            if (i >= shapes.size()) throw std::runtime_error("unknown C++ extension field type");
+            auto &child = *static_cast<const Shape *>(fields[i].get());
+            s->nodes += child.nodes;
+            if (child.depth >= s->depth) s->depth = child.depth + 1;
+        } else ++s->nodes;
+        if (s->nodes > 4096 || s->depth > 32) throw std::runtime_error("C++ extension type too large");
+        const char *label = nullptr;
+        if (kind == IB_STRUCT) {
+            if (name.empty() || name.size() >= 4096 || name.find('\0') != std::string::npos)
+                throw std::runtime_error("invalid C++ struct field name");
+            s->bytes += name.size() + 1;
+            s->names.push_back(name);
+            label = s->names.back().c_str();
+        }
+        s->columns.push_back({label, type});
+    }
+    if (s->bytes + used > (64u << 20)) throw std::runtime_error("C++ extension type budget exhausted");
+    fields.push_back(s);
+    shapes.push_back({kind, children.size(), s->columns.data()});
+    return ib_nested_type_id(shapes.size() - 1);
+}
+
+void Module::add(std::unique_ptr<Function> fn) {
+    if (functions.size() >= 65535) throw std::runtime_error("too many C++ extension functions");
+    auto &desc = fn->desc;
+    desc.name = fn->name.c_str();
+    desc.args = fn->args.data();
+    desc.argc = fn->args.size();
+    desc.user = fn.get();
+    if (desc.kind == IB_TABLE) {
+        fn->table.user = fn.get();
+        desc.user = &fn->table;
+    }
+    functions.push_back(std::move(fn));
+}
+
+void Module::skip(const std::string &function, const std::string &reason) {
+    std::fprintf(stderr, "DuckDB partial: %s: %.200s: %.500s\n", name.c_str(), function.c_str(), reason.c_str());
+}
+}

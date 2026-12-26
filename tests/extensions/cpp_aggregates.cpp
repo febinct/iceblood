@@ -1,0 +1,151 @@
+// Exercise a nullary extension aggregate through the Iceblood callbacks.
+// The data and finalize-local objects are owned by the adapter.
+#include "aggregates.hpp"
+#include "context.hpp"
+#include "types.hpp"
+#include <cassert>
+
+using namespace ibcpp;
+namespace {
+int live = 0, destroyed = 0;
+bool change_args = false, fail_init = false, fail_finalize = false;
+struct Token {
+    int value;
+    explicit Token(int value) : value(value) { ++live; }
+    virtual ~Token() { --live; }
+};
+using Owner = std::unique_ptr<Token>;
+
+struct Definition {
+    void *vptr = nullptr;
+    std::string name, extra;
+    std::vector<std::string> path;
+    std::string empty;
+    std::vector<void *> parameters;
+    std::shared_ptr<void> kwargs;
+    LogicalType result;
+    uint8_t properties[16]{};
+    uint64_t (*size)(void *);
+    void (*init)(void *, void **, uint64_t);
+    void (*update)(void *, void *, uint64_t, void *, uint64_t);
+    void (*combine)(void *, void *, void *, uint64_t);
+    void (*finalize)(void *, void *, void *, uint64_t, uint64_t);
+    Owner (*local)(void *, Token *);
+    void *reserved[4]{};
+    Owner (*bind)(void *);
+    void *unbind = nullptr;
+    void (*destroy)(void *, void *, uint64_t);
+    uint8_t tail[80]{};
+    std::shared_ptr<void> info;
+};
+static_assert(sizeof(Definition) == 392);
+
+template<class T> T *values(void *vector) {
+    void *buffer = at<void *>(vector, 8);
+    auto data = at<void *(*)(void *)>(at<void *>(buffer), 16);
+    return static_cast<T *>(data(buffer));
+}
+
+void check() {
+    Module m;
+    auto raw = std::make_shared<Definition>();
+    Function fn;
+    fn.module = &m;
+    fn.name = "rows_seen";
+    fn.definition = raw;
+    fn.desc.kind = IB_AGGREGATE;
+    fn.desc.result = IB_BIGINT;
+    fn.desc.user = &fn;
+    raw->result = make_type(m, fn.desc.result);
+    raw->bind = [](void *input) {
+        assert(at<void *>(input));
+        auto *bound = at<void *>(input, 32);
+        assert(at<void *>(input, 8) == &at<uint8_t>(bound, 216));
+        if (change_args) ++at<uint64_t>(bound, 328);
+        return std::make_unique<Token>(7);
+    };
+    raw->size = [](void *input) {
+        assert(at<Token *>(input, 8)->value == 7);
+        return sizeof(uint64_t *);
+    };
+    raw->init = [](void *input, void **states, uint64_t n) {
+        assert(n == 1 && at<Token *>(input, 8)->value == 7);
+        assert(reinterpret_cast<uintptr_t>(states[0]) % 16 == 0);
+        if (fail_init) throw std::runtime_error("init failed");
+        at<uint64_t *>(states[0]) = nullptr;
+    };
+    raw->update = [](void *, void *input, uint64_t argc, void *states, uint64_t n) {
+        assert(argc == 0 && n <= 2048);
+        auto **rows = values<uint64_t **>(states);
+        auto &a = at<Allocator>(at<void *>(input, 16), 32);
+        auto &count = *rows[0];
+        if (!count) {
+            auto *p = a.allocate(a.private_data, 8);
+            at<uint64_t>(p) = 0;
+            count = reinterpret_cast<uint64_t *>(a.reallocate(a.private_data, p, 8, 4096));
+            a.free(a.private_data, p, 8);
+        }
+        for (uint64_t i = 0; i < n; ++i) ++**rows[i];
+    };
+    raw->combine = [](void *, void *, void *, uint64_t) { assert(false); };
+    raw->local = [](void *, Token *data) { return std::make_unique<Token>(data->value + 1); };
+    raw->finalize = [](void *states, void *input, void *result, uint64_t n, uint64_t offset) {
+        assert(n == 1 && offset == 0);
+        assert(at<Token *>(input, 48)->value == 8 && live == 2);
+        if (fail_finalize) throw std::runtime_error("finalize failed");
+        *values<uint64_t>(result) = **values<uint64_t **>(states)[0];
+    };
+    raw->destroy = [](void *states, void *, uint64_t) {
+        assert(**values<uint64_t **>(states)[0] == 2049);
+        ++destroyed;
+    };
+
+    change_args = true;
+    try {
+        register_aggregate(m, fn, raw.get());
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::strstr(e.what(), "changed"));
+    }
+    assert(!live);
+    change_args = false;
+    register_aggregate(m, fn, raw.get());
+    auto &f = fn.desc;
+    char error[IB_ERROR_SIZE]{};
+    ib_call call{};
+    call.error = error;
+    call.user = &fn;
+    for (int phase = 0; phase < 3; ++phase) {
+        fail_init = phase == 0;
+        fail_finalize = phase == 1;
+        std::vector<std::max_align_t> state(1 + f.state_size / sizeof(std::max_align_t));
+        call.state = state.data();
+        assert(f.init(&call) == !fail_init);
+        if (fail_init) {
+            assert(std::strcmp(error, "init failed") == 0 && !destroyed);
+            continue;
+        }
+        call.count = 2049;
+        assert(f.update(&call));
+        uint64_t result = 0;
+        uint8_t valid = 0;
+        ib_vector output{IB_BIGINT, &result, &valid};
+        call.out = &output;
+        call.count = 1;
+        assert(f.finalize(&call) == !fail_finalize && live == 1);
+        if (fail_finalize) assert(std::strcmp(error, "finalize failed") == 0);
+        else assert(valid && result == 2049);
+        if (call.release) call.release(call.owner);
+        call = {};
+        call.error = error;
+        call.user = &fn;
+        call.state = state.data();
+        assert(f.destroy(&call) && destroyed == phase);
+    }
+}
+}
+
+int main() {
+    check();
+    assert(!live);
+}

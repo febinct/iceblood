@@ -1,0 +1,263 @@
+// Keep the emulated C++ ABI and the loaded library out of the engine process.
+// One socket and one worker belong to each successful extension load.
+#include "wire.hpp"
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <memory>
+#include <mutex>
+#include <spawn.h>
+#include <stdexcept>
+#include <system_error>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <unordered_map>
+
+namespace ibcpp::ipc {
+namespace {
+
+std::string worker_path() {
+    // A local symbol identifies this DSO even if another extension exports
+    // the same Iceblood entry point. Resolve symlinks to find its companion.
+    static const char anchor = 0;
+    Dl_info info{};
+    if (!dladdr(&anchor, &info) || !info.dli_fname)
+        throw std::runtime_error("cannot locate adapter");
+    std::unique_ptr<char, decltype(&std::free)> file(realpath(info.dli_fname, nullptr), std::free);
+    if (!file) throw std::system_error(errno, std::generic_category(), "realpath");
+    std::string path(file.get());
+    path.resize(path.rfind('/') + 1);
+    return path + "duckcpp-worker";
+}
+
+void check(int rc, const char *operation) {
+    if (rc) throw std::system_error(rc, std::generic_category(), operation);
+}
+
+struct SpawnActions {
+    posix_spawn_file_actions_t value;
+    SpawnActions() { check(posix_spawn_file_actions_init(&value), "spawn actions"); }
+    ~SpawnActions() { posix_spawn_file_actions_destroy(&value); }
+};
+
+struct Proxy;
+struct Function {
+    Proxy *proxy;
+    uint64_t index;
+    int32_t invoke(Op op, ib_call &call);
+};
+
+struct Proxy {
+    int fd = -1;
+    pid_t pid = -1;
+    std::mutex mutex;
+    Storage descriptors;
+    ib_extension_with_types api{};
+    std::vector<Function> functions;
+    // The host supplies no width in a table fetch. Validate against the
+    // cursor's actual open schema before writing into the vector array.
+    std::unordered_map<uint64_t, uint64_t> widths;
+
+    void start(const char *config) {
+        auto path = worker_path();
+        char *argv[] = {path.data(), const_cast<char *>(config), nullptr};
+        SpawnActions actions;
+        int sockets[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0)
+            throw std::system_error(errno, std::generic_category(), "socketpair");
+        fd = sockets[0];
+        pid_t child;
+        try {
+            // dup2 also clears CLOEXEC if the child end already occupies 3.
+            check(posix_spawn_file_actions_adddup2(&actions.value, sockets[1], 3), "dup2");
+            check(posix_spawn_file_actions_addclosefrom_np(&actions.value, 4), "closefrom");
+            check(posix_spawn(&child, path.c_str(), &actions.value, nullptr, argv, environ),
+                  "spawn duckcpp-worker");
+        } catch (...) {
+            close(sockets[1]);
+            throw;
+        }
+        close(sockets[1]);
+        pid = child;
+    }
+
+    // EOF also shuts down a worker waiting for a partial request. Reap
+    // immediately on transport failure, even if the host keeps the module.
+    int disconnect() noexcept {
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+        int status = 0;
+        if (pid > 0) {
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            pid = -1;
+        }
+        return status;
+    }
+
+    void failure(char *error, const char *message) noexcept {
+        int status = disconnect();
+        if (WIFSIGNALED(status))
+            std::snprintf(error, IB_ERROR_SIZE, "C++ extension worker terminated by signal %d: %s",
+                          WTERMSIG(status), message);
+        else if (WIFEXITED(status) && WEXITSTATUS(status))
+            std::snprintf(error, IB_ERROR_SIZE, "C++ extension worker exited with status %d: %s",
+                          WEXITSTATUS(status), message);
+        else
+            std::snprintf(error, IB_ERROR_SIZE, "C++ extension worker: %s", message);
+    }
+
+    ~Proxy() {
+        if (pid > 0) {
+            try { send_request(fd, Request{Op::Close}); }
+            catch (...) {} // Closing the socket is sufficient on failure.
+        }
+        disconnect();
+    }
+
+    void install(const std::vector<uint64_t> &callbacks);
+};
+
+uint64_t word(const void *p) {
+    uint64_t value;
+    std::memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+int32_t Function::invoke(Op op, ib_call &call) {
+    const auto &fn = proxy->api.base.functions[index];
+    const bool dynamic = fn.kind == IB_TABLE && (fn.flags & IB_DYNAMIC_SCHEMA);
+    const bool bind = dynamic && (op == Op::Scalar || op == Op::Init);
+    Request req{op, index};
+    if (call.state && op != Op::Init) req.handle = word(call.state);
+    if (bind || op == Op::Combine) req.other = word(call.other);
+    req.count = call.count;
+    req.argc = call.argc;
+    req.args = call.args;
+
+    std::unique_ptr<Storage> storage;
+    Message message;
+    try {
+        storage = std::make_unique<Storage>();
+        message = encode(req);
+    } catch (const std::exception &e) {
+        // Nothing was sent. The module and its live cursors remain usable.
+        std::snprintf(call.error, IB_ERROR_SIZE, "cannot encode C++ extension request: %s", e.what());
+        return 0;
+    }
+    Reply reply;
+    transmit(proxy->fd, message);
+    receive_reply(proxy->fd, reply, *storage);
+    if (dynamic && op == Op::Destroy) proxy->widths.erase(req.handle);
+    if (!reply.error.empty()) {
+        std::snprintf(call.error, IB_ERROR_SIZE, "%s", reply.error.c_str());
+        return 0;
+    }
+    if (op == Op::Init) {
+        if (!reply.handle) throw std::runtime_error("missing state handle");
+        if (dynamic && !proxy->widths.emplace(reply.handle, reply.schema.count).second)
+            throw std::runtime_error("duplicate table cursor");
+        std::memcpy(call.state, &reply.handle, sizeof(reply.handle));
+    }
+    if (bind) {
+        std::memcpy(call.out, &reply.schema, sizeof(reply.schema));
+    } else if (op == Op::Scalar || op == Op::Finalize) {
+        copy_output(reply, call.out, 1, call.count);
+    } else if (op == Op::Update && fn.kind == IB_TABLE) {
+        if (reply.count > call.count) throw std::runtime_error("table exceeded batch capacity");
+        uint64_t columns = dynamic ? proxy->widths.at(req.handle) : fn.result;
+        copy_output(reply, call.out, columns, reply.count);
+        call.count = reply.count;
+    } else {
+        return 1;
+    }
+    call.release = [](void *p) { delete static_cast<Storage *>(p); };
+    call.owner = storage.release();
+    return 1;
+}
+
+template<Op op> int32_t callback(ib_call *call) noexcept {
+    auto &fn = *static_cast<Function *>(call->user);
+    auto &proxy = *fn.proxy;
+    try {
+        std::lock_guard<std::mutex> guard(proxy.mutex);
+        if (proxy.fd < 0) {
+            std::snprintf(call->error, IB_ERROR_SIZE, "C++ extension worker is no longer running");
+            return 0;
+        }
+        try {
+            return fn.invoke(op, *call);
+        } catch (const std::exception &e) {
+            proxy.failure(call->error, e.what());
+        } catch (...) {
+            proxy.failure(call->error, "unknown callback failure");
+        }
+    } catch (...) {
+        std::snprintf(call->error, IB_ERROR_SIZE, "C++ extension worker lock failed");
+    }
+    return 0;
+}
+
+void Proxy::install(const std::vector<uint64_t> &callbacks) {
+    api.base.user = this;
+    api.base.close = [](void *p) { delete static_cast<Proxy *>(p); };
+    functions.resize(api.base.count);
+    for (uint64_t i = 0; i < api.base.count; ++i) {
+        functions[i] = {this, i};
+        auto &fn = const_cast<ib_function &>(api.base.functions[i]);
+        const auto mask = callbacks.at(i);
+        fn.flags &= ~uint64_t(IB_PARALLEL);
+        if (fn.kind != IB_TABLE)
+            fn.user = &functions[i];
+        else if (fn.flags & IB_DYNAMIC_SCHEMA)
+            static_cast<ib_dynamic_table *>(fn.user)->user = &functions[i];
+        else
+            static_cast<ib_table *>(fn.user)->user = &functions[i];
+        if (mask & bit(Op::Scalar)) fn.scalar = callback<Op::Scalar>;
+        if (fn.kind != IB_SCALAR) fn.state_size = sizeof(uint64_t);
+        if (mask & bit(Op::Init)) fn.init = callback<Op::Init>;
+        if (mask & bit(Op::Update)) fn.update = callback<Op::Update>;
+        if (mask & bit(Op::Combine)) fn.combine = callback<Op::Combine>;
+        if (mask & bit(Op::Finalize)) fn.finalize = callback<Op::Finalize>;
+        // Even a trivial aggregate has a worker-side allocation to release.
+        if (fn.kind == IB_AGGREGATE || (mask & bit(Op::Destroy))) fn.destroy = callback<Op::Destroy>;
+    }
+}
+
+} // namespace
+} // namespace ibcpp::ipc
+
+extern "C" __attribute__((visibility("default")))
+const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config, char error[IB_ERROR_SIZE]) {
+    using namespace ibcpp::ipc;
+    if (abi != IB_ABI_V1 || !config || !*config) {
+        std::snprintf(error, IB_ERROR_SIZE, "%s", abi != IB_ABI_V1 ? "unsupported Iceblood ABI" :
+                      "expected the path to a C++ extension");
+        return nullptr;
+    }
+    std::unique_ptr<Proxy> proxy;
+    try {
+        proxy = std::make_unique<Proxy>();
+        proxy->start(config);
+        std::string message;
+        std::vector<uint64_t> callbacks;
+        receive_load(proxy->fd, message, proxy->api, callbacks, proxy->descriptors);
+        if (!message.empty()) {
+            std::snprintf(error, IB_ERROR_SIZE, "%s", message.c_str());
+            return nullptr;
+        }
+        proxy->install(callbacks);
+        return &proxy.release()->api.base;
+    } catch (const std::exception &e) {
+        if (proxy) proxy->failure(error, e.what());
+        else std::snprintf(error, IB_ERROR_SIZE, "C++ extension worker: %s", e.what());
+    } catch (...) {
+        std::snprintf(error, IB_ERROR_SIZE, "unknown C++ extension worker failure");
+    }
+    return nullptr;
+}

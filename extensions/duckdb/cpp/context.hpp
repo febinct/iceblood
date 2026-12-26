@@ -1,0 +1,39 @@
+#pragma once
+#include "abi.hpp"
+
+namespace ibcpp {
+struct Allocator {
+    uint8_t *(*allocate)(void *, uint64_t);
+    void (*free)(void *, uint8_t *, uint64_t);
+    uint8_t *(*reallocate)(void *, uint8_t *, uint64_t, uint64_t);
+    void *private_data;
+};
+Allocator *allocator();
+
+class Context {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+public:
+    explicit Context(Module &);
+    ~Context();
+    void *client();
+    void *execution();
+};
+
+// The callback owner constructs and destroys the bound function in place
+// and retains ownership of both the bind data and the local state.
+class Expression : public Context {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+public:
+    Expression(Module &, Function &);
+    ~Expression();
+    void *state();
+    void *expr();
+    void *bound_function();
+    std::vector<void *> &children();
+    bool arguments_unchanged() const;
+    void set_bind_info(void *);
+    void set_local_state(void *);
+};
+}

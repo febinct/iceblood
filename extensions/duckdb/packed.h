@@ -41,7 +41,7 @@ static inline bool ib_write(ib_writer *w, const void *data, size_t size) {
     if (w->size + size > w->capacity) {
         size_t cap = w->capacity ? w->capacity : 64;
         while (cap < w->size + size) cap = cap > limit / 2 ? limit : cap * 2;
-        uint8_t *next = realloc(w->data, cap);
+        uint8_t *next = (uint8_t *)realloc(w->data, cap);
         if (!next) return false;
         w->data = next;
         w->capacity = cap;

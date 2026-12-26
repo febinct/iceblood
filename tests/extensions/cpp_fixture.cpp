@@ -1,0 +1,520 @@
+// Standalone producer of the Linux libstdc++ 2.0.1 extension ABI. No adapter or
+// engine headers. Only the fields this fixture uses have names.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+using Index = uint64_t;
+using Number = int64_t;
+using Names = std::vector<std::string>;
+
+struct TypeInfo {
+    void *vptr = nullptr;
+    uint8_t kind = 0, id, physical, immortal = 1;
+    uint32_t refs = 0;
+    std::string alias;
+    void *extension = nullptr;
+    TypeInfo(uint8_t id, uint8_t physical) : id(id), physical(physical) {}
+};
+using Type = const TypeInfo *;
+const TypeInfo bigint(14, 9), varchar(25, 200), table(103, 255), any(3, 255);
+
+struct Validity {
+    Index *bits;
+    std::shared_ptr<void> owner;
+    Index capacity;
+
+    bool valid(Index i) const {
+        return !bits || (bits[i / 64] & (Index(1) << (i % 64)));
+    }
+    void invalidate(Index i) {
+        if (!bits) {
+            auto storage = std::make_shared<std::vector<Index>>(32, ~Index(0));
+            bits = storage->data();
+            owner = storage;
+            capacity = 2048;
+        }
+        bits[i / 64] &= ~(Index(1) << (i % 64));
+    }
+};
+
+struct Buffer {
+    virtual ~Buffer() = default;
+    virtual void *data() = 0;
+    virtual Index capacity() const = 0;
+    virtual void resize(Index) = 0;
+    virtual Validity &mask() = 0;
+    virtual const Validity &mask() const = 0;
+    virtual void set_size(Index) = 0;
+    std::weak_ptr<Buffer> self;
+    uint8_t encoding;
+};
+
+struct Vector {
+    Type type;
+    std::shared_ptr<Buffer> buffer;
+    Index row(Index i) const { return buffer->encoding == 2 ? 0 : i; }
+    bool valid(Index i) const { return buffer->mask().valid(row(i)); }
+    template<class T> T &get(Index i) { return static_cast<T *>(buffer->data())[row(i)]; }
+};
+
+struct Chunk {
+    std::vector<Vector> columns;
+    Index count;
+};
+
+struct Parameter {
+    std::string name = "col0";
+    Type type = &bigint;
+    std::shared_ptr<void> fallback;
+    uint8_t kind = 0, named = 0;
+};
+
+struct Signature {
+    void *vptr = nullptr;
+    std::string name;
+    std::string extra;
+    Names qualified;
+    char reserved[32]{};
+    std::vector<Parameter> parameters{Parameter{}};
+    std::shared_ptr<void> kwargs;
+    Type result = &bigint;
+};
+
+struct State {
+    Number n;
+    explicit State(Number n);
+    virtual ~State();
+};
+using Owner = std::unique_ptr<State>;
+struct ExpressionState;
+using Callback = std::function<void(Chunk &, ExpressionState &, Vector &)>;
+struct Scalar {
+    Signature signature;
+    uint8_t stability = 0, special = 0;
+    Callback execute;
+    char select_and_resolve[16]{};
+    Owner (*bind)(void *);
+    Owner (*init)(void *, const void *, State *);
+    char reserved[88]{};
+    std::shared_ptr<void> info;
+    std::vector<uint8_t> argument_properties;
+};
+
+struct StateInput {
+    void *bound;
+    void *data;
+    void check() const {
+        if (!bound || data) throw std::runtime_error("bad aggregate state input");
+    }
+};
+struct AggregateInput : StateInput {
+    void *arena;
+    uint8_t combine_mode;
+    void *clustered, *multiplicities;
+    void check() const {
+        StateInput::check();
+        if (!arena || combine_mode != 1 || clustered || multiplicities)
+            throw std::runtime_error("bad aggregate callback input");
+    }
+};
+struct Aggregate {
+    Signature signature;
+    char properties[16]{};
+    Index (*size)(StateInput &);
+    void (*init)(StateInput &, void **, Index);
+    void (*update)(Vector *, AggregateInput &, Index, Vector &, Index);
+    void (*combine)(Vector &, Vector &, AggregateInput &, Index);
+    void (*finalize)(Vector &, void *, Vector &, Index, Index);
+    char reserved[56]{};
+    void (*destroy)(Vector &, void *, Index);
+    char tail[80]{};
+    std::shared_ptr<void> info;
+};
+
+struct Value {
+    Type type;
+    bool is_null;
+    Number number;
+    char reserved[24];
+};
+struct BindInput {
+    std::vector<Value> *arguments;
+    std::vector<std::pair<std::string, Value>> *named;
+    std::vector<Type> *input_types;
+    Names *input_names;
+};
+struct InitInput { State *bind; std::vector<Index> columns; };
+struct ScanInput { State *bind, *local, *global; };
+
+struct Table {
+    Signature signature;
+    Owner (*bind)(void *, BindInput &, std::vector<Type> &, Names &);
+    char reserved[16]{};
+    Owner (*global)(void *, InitInput &);
+    Owner (*local)(void *, InitInput &, State *);
+    void (*scan)(void *, ScanInput &, Chunk &);
+    uint8_t (*in_out)(void *, ScanInput &, Chunk &, Chunk &);
+    char reserved_after_scan[232]{};
+    std::shared_ptr<void> info;
+    char tail[16]{};
+};
+
+struct Create {
+    char prefix[9]{};
+    uint8_t kind;
+    char reserved[254]{};
+    Names path;
+    char padding[88]{};
+    std::string name;
+    std::vector<std::shared_ptr<const void>> functions;
+};
+static_assert(sizeof(Parameter) == 64 && sizeof(Signature) == 176 && sizeof(Create) == 432);
+static_assert(sizeof(Scalar) == 376 && sizeof(Aggregate) == 392 && sizeof(Table) == 496);
+static_assert(sizeof(Value) == 48 && sizeof(Vector) == 24);
+
+struct Transaction { Index fields[5]{}; };
+struct Lookup { uint8_t kind = 2; Names path{"main"}; };
+
+void *pointer(const void *object, size_t offset) {
+    void *result;
+    std::memcpy(&result, static_cast<const char *>(object) + offset, sizeof(result));
+    if (!result) throw std::runtime_error("missing catalog pointer");
+    return result;
+}
+
+struct Schema {
+    void *entry;
+    explicit Schema(void *loader) {
+        auto manager = pointer(pointer(loader, 0), 1712);
+        auto catalog = pointer(pointer(manager, 8), 392);
+        using Find = void *(*)(void *, Transaction, const Lookup &, uint8_t);
+        auto find = reinterpret_cast<Find>(pointer(pointer(catalog, 0), 9 * sizeof(void *)));
+        entry = find(catalog, {}, Lookup{}, 0);
+        if (!entry) throw std::runtime_error("missing main schema");
+        if (find(catalog, {}, Lookup{2, {"absent"}}, 1))
+            throw std::runtime_error("unexpected schema");
+    }
+    void check_catalog() const {
+        struct Entry { char prefix[32]; std::string name; };
+        using Find = Entry *(*)(void *, Transaction, const Lookup &);
+        using Visit = std::function<void(Entry &)>;
+        using Scan = void (*)(void *, uint8_t, const Visit &);
+        auto methods = pointer(entry, 0);
+        auto find = reinterpret_cast<Find>(pointer(methods, 32 * sizeof(void *)));
+        auto scan = reinterpret_cast<Scan>(pointer(methods, 19 * sizeof(void *)));
+        auto shift = find(entry, {}, Lookup{26, {"cpp_shift"}});
+        if (!shift || shift->name != "cpp_shift" || find(entry, {}, Lookup{26, {"absent"}}))
+            throw std::runtime_error("bad scalar catalog lookup");
+        // A package can append overloads to an existing function set.
+        auto &overloads = *reinterpret_cast<std::vector<std::shared_ptr<const void>> *>(
+            reinterpret_cast<char *>(shift) + 416);
+        auto late = std::make_shared<Scalar>();
+        late->signature.name = "cpp_shift";
+        late->signature.parameters.clear();
+        late->execute = [](Chunk &input, ExpressionState &, Vector &out) {
+            for (Index i = 0; i < input.count; ++i) out.get<Number>(i) = 37;
+        };
+        overloads.push_back(std::move(late));
+        int seen = 0;
+        scan(entry, 26, [&](Entry &item) { seen += &item == shift; });
+        if (seen != 1) throw std::runtime_error("bad scalar catalog scan");
+    }
+    template<class... T> void add(uint8_t kind, const char *name, std::shared_ptr<T>... function) {
+        ((function->signature.name = name, function->signature.qualified = {name}), ...);
+        Create info{};
+        info.kind = kind;
+        info.path = {"main", name};
+        info.name = name;
+        (info.functions.emplace_back(std::move(function)), ...);
+        using Register = void *(*)(void *, Transaction, Create &);
+        auto slot = kind == 25 ? 26 : 22;
+        auto create = reinterpret_cast<Register>(pointer(pointer(entry, 0), slot * sizeof(void *)));
+        create(entry, {}, info);
+    }
+};
+
+// The registration's last reference goes away when add returns. The adapter
+// must retain the captured object until shutdown and release it before unload.
+struct Counts {
+    int live = 0, initialized = 0, combined = 0, opened = 0;
+    int table_states = 0, scans = 0;
+    ~Counts() {
+        std::fprintf(stderr, "cpp close: %d live, %d initialized, %d combined, %d opened\n",
+                     live, initialized, combined, opened);
+    }
+} counts;
+
+State::State(Number n) : n(n) { ++counts.live; }
+State::~State() { --counts.live; }
+
+void scalars(Schema &schema) {
+    auto shift = std::make_shared<Scalar>();
+    shift->special = 1;
+    shift->bind = [](void *input) {
+        // An independently allocated but equivalent result type is valid.
+        static const TypeInfo same(14, 9);
+        auto *simple = static_cast<char *>(pointer(input, 8));
+        Type result = &same;
+        std::memcpy(simple + 144, &result, sizeof(result));
+        return std::make_unique<State>(1);
+    };
+    shift->init = [](void *, const void *expr, State *bound) {
+        if (!bound || pointer(expr, 496) != bound)
+            throw std::runtime_error("missing scalar bind data");
+        return std::make_unique<State>(bound->n);
+    };
+    shift->execute = [delta = std::make_shared<State>(1)](Chunk &input, ExpressionState &state, Vector &out) {
+        auto *local = static_cast<State *>(pointer(&state, 176));
+        auto &arg = input.columns.at(0);
+        if (input.count > 2048 || arg.type->id != bigint.id) throw std::runtime_error("bad scalar batch");
+        for (Index i = 0; i < input.count; ++i) {
+            auto n = arg.valid(i) ? arg.get<Number>(i) : 40;
+            if (n == -123) throw std::runtime_error("scalar rejected -123");
+            if (n == 3) out.buffer->mask().invalidate(i);
+            else out.get<Number>(i) = n + delta->n + local->n;
+        }
+    };
+    schema.add(26, "cpp_shift", std::move(shift));
+
+    auto text = std::make_shared<Scalar>();
+    text->signature.parameters[0].type = text->signature.result = &varchar;
+    text->execute = [](Chunk &input, ExpressionState &, Vector &out) {
+        // A string slot holds inline bytes through 12 bytes, then a borrowed pointer.
+        struct String { uint32_t length; char payload[12]; };
+        auto &arg = input.columns.at(0);
+        for (Index i = 0; i < input.count; ++i) {
+            if (!arg.valid(i)) out.buffer->mask().invalidate(i);
+            else out.get<String>(i) = arg.get<String>(i);
+        }
+    };
+    auto unsupported = std::make_shared<Scalar>(*text);
+    unsupported->signature.parameters[0].type = &any;
+    schema.add(26, "cpp_text", std::move(unsupported), std::move(text));
+
+    auto bad_bind = std::make_shared<Scalar>();
+    bad_bind->bind = [](void *input) {
+        auto *bound = static_cast<char *>(pointer(input, 32));
+        Index no_arguments = 0;
+        std::memcpy(bound + 312, &no_arguments, sizeof(no_arguments));
+        return std::make_unique<State>(0);
+    };
+    schema.add(26, "cpp_bad_bind", std::move(bad_bind));
+
+    auto next = std::make_shared<Scalar>();
+    next->signature.parameters.clear();
+    next->stability = 1;
+    next->execute = [counter = std::make_shared<State>(0)](Chunk &input, ExpressionState &, Vector &out) {
+        for (Index i = 0; i < input.count; ++i) out.get<Number>(i) = ++counter->n;
+    };
+    auto stable = std::make_shared<Scalar>(*next);
+    stable->stability = 2;
+    schema.add(26, "cpp_stable", std::move(stable));
+    schema.add(26, "cpp_next", std::move(next));
+}
+
+void aggregate(Schema &schema) {
+    struct Total {
+        Number sum = 0;
+        bool seen = false;
+        Total() { ++counts.live; ++counts.initialized; }
+        ~Total() { --counts.live; }
+    };
+    auto total = std::make_shared<Aggregate>();
+    total->size = [](StateInput &input) { input.check(); return sizeof(Total); };
+    total->init = [](StateInput &input, void **states, Index n) {
+        input.check();
+        for (Index i = 0; i < n; ++i) new(states[i]) Total;
+    };
+    total->update = [](Vector *args, AggregateInput &input, Index argc, Vector &states, Index n) {
+        input.check();
+        if (argc != 1 || n > 2048) throw std::runtime_error("bad aggregate batch");
+        for (Index i = 0; i < n; ++i) {
+            if (!args[0].valid(i)) continue;
+            auto x = args[0].get<Number>(i);
+            if (x == -123) throw std::runtime_error("aggregate rejected -123");
+            auto *state = states.get<Total *>(i);
+            state->sum += x;
+            state->seen = true;
+        }
+    };
+    total->combine = [](Vector &from, Vector &to, AggregateInput &input, Index n) {
+        input.check();
+        for (Index i = 0; i < n; ++i) {
+            auto *src = from.get<Total *>(i), *dst = to.get<Total *>(i);
+            ++counts.combined;
+            dst->sum += src->sum;
+            dst->seen |= src->seen;
+        }
+    };
+    total->finalize = [](Vector &states, void *, Vector &out, Index n, Index offset) {
+        for (Index i = 0; i < n; ++i) {
+            auto *state = states.get<Total *>(i);
+            if (!state->seen) out.buffer->mask().invalidate(i + offset);
+            else out.get<Number>(i + offset) = state->sum;
+        }
+    };
+    total->destroy = [](Vector &states, void *, Index n) {
+        for (Index i = 0; i < n; ++i) states.get<Total *>(i)->~Total();
+    };
+    schema.add(27, "cpp_total", std::make_shared<Aggregate>(*total));
+
+    // Default C++ aggregates can inspect every input row, including NULLs.
+    total->update = [](Vector *args, AggregateInput &input, Index, Vector &states, Index n) {
+        input.check();
+        for (Index i = 0; i < n; ++i) {
+            auto *state = states.get<Total *>(i);
+            state->sum += !args[0].valid(i);
+            state->seen = true;
+        }
+    };
+    schema.add(27, "cpp_nulls", std::move(total));
+}
+
+// The native test driver reads these events across the worker process boundary.
+void trace() {
+    if (auto path = std::getenv("CPP_FIXTURE_TRACE")) {
+        if (auto file = std::fopen(path, "a")) {
+            std::fprintf(file, "live=%d scans=%d\n", counts.table_states, counts.scans);
+            std::fclose(file);
+        }
+    }
+}
+
+struct TableState : State {
+    Number step;
+    explicit TableState(Number n, Number step = 1) : State(n), step(step) { ++counts.table_states; trace(); }
+    ~TableState() override { --counts.table_states; trace(); }
+};
+
+void rows(Schema &schema) {
+    auto fn = std::make_shared<Table>();
+    fn->signature.result = &table;
+    fn->bind = [](void *, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
+        auto &arg = in.arguments->at(0);
+        Number n = arg.is_null ? 0 : arg.number;
+        if (n == -2) {
+            names = {std::string(4096, 'a')};
+            types = {&bigint};
+            return {};
+        }
+        if (n < 0) throw std::runtime_error("negative row count");
+        names = {"i", "remaining"};
+        types = {&bigint, &bigint};
+        return std::make_unique<TableState>(n);
+    };
+    fn->global = [](void *, InitInput &in) -> Owner {
+        if (in.columns != std::vector<Index>{0, 1} && in.columns != std::vector<Index>{0})
+            throw std::runtime_error("missing scan columns");
+        ++counts.opened;
+        return std::make_unique<TableState>(0);
+    };
+    fn->local = [](void *, InitInput &in, State *global) -> Owner {
+        if (!global || global->n != 0) throw std::runtime_error("missing global state");
+        if (in.bind->n == 124) throw std::runtime_error("local init rejected 124");
+        return std::make_unique<TableState>(in.bind->n);
+    };
+    fn->scan = [](void *, ScanInput &in, Chunk &out) {
+        ++counts.scans;
+        trace();
+        auto &next = in.global->n;
+        auto step = static_cast<TableState *>(in.bind)->step;
+        auto &remaining = in.local->n;
+        if (in.bind->n == 125 && next) throw std::runtime_error("scan rejected 125");
+        out.count = std::min<Number>(remaining, 17);
+        for (Index i = 0; i < out.count; ++i) {
+            out.columns.at(0).get<Number>(i) = next++ * step;
+            --remaining;
+            if (out.columns.size() == 2) out.columns.at(1).get<Number>(i) = remaining;
+        }
+        for (auto &v : out.columns) v.buffer->set_size(out.count);
+    };
+    schema.add(25, "cpp_rows", std::make_shared<Table>(*fn));
+
+    auto echo = std::make_shared<Table>(*fn);
+    echo->scan = nullptr;
+    echo->bind = [](void *, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
+        if (in.input_types->size() != 1 || in.input_types->front()->id != bigint.id ||
+            *in.input_names != Names{""})
+            throw std::runtime_error("bad table input schema");
+        names = {"i"};
+        types = {&bigint};
+        return std::make_unique<TableState>(2);
+    };
+    echo->in_out = [](void *execution, ScanInput &in, Chunk &args, Chunk &out) -> uint8_t {
+        if (!execution || args.count != 1 || args.columns.size() != 1)
+            throw std::runtime_error("bad table input batch");
+        if (!in.local->n) {
+            out.count = 0;
+            return 0;
+        }
+        auto &arg = args.columns[0];
+        auto n = arg.valid(0) ? arg.get<Number>(0) : 0;
+        if (n == -12) return 3; // BLOCKED
+        if (n == -13) return 4; // unknown status
+        if (n == -14 && in.global->n) throw std::runtime_error("echo rejected second call");
+        ++in.global->n;
+        --in.local->n;
+        auto &result = out.columns.at(0);
+        result.buffer->set_size(1);
+        if (arg.valid(0)) result.get<Number>(0) = n;
+        else result.buffer->mask().invalidate(0);
+        out.count = 1;
+        return n == -11 ? 0 : 1;
+    };
+    schema.add(25, "cpp_echo", std::move(echo));
+
+    struct Option { std::string name; Names aliases; Type type; };
+    using Options = std::vector<Option>;
+    auto kwargs = std::make_shared<Table>(*fn);
+    kwargs->signature.parameters.push_back({"options", &any, {}, 4, 1});
+    kwargs->signature.kwargs = std::make_shared<Options>(Options{{"untyped", {}, &any}, {"stride", {}, &bigint}});
+    kwargs->bind = [](void *, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
+        auto &count = in.arguments->at(0);
+        Number n = count.is_null ? 0 : count.number;
+        if (n < 0) throw std::runtime_error("negative row count");
+        names = {"i"};
+        types = {&bigint};
+        if (in.named->empty()) return std::make_unique<TableState>(n, 5);
+        if (in.named->size() != 1 || in.named->front().first != "stride")
+            throw std::runtime_error("unexpected option");
+        auto &stride = in.named->front().second;
+        if (stride.is_null) return std::make_unique<TableState>(0);
+        return std::make_unique<TableState>(n, stride.number);
+    };
+    schema.add(25, "cpp_options", std::move(kwargs));
+
+    auto value = [](Number n) { return std::make_shared<Value>(Value{&bigint, false, n, {}}); };
+    fn->signature.parameters = {{"count", &bigint, value(3), 1, 1}, {"step", &bigint, value(2), 3, 1}};
+    fn->bind = [](void *, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
+        if (in.arguments->size() != 1 || in.named->size() != 1 || in.named->front().first != "step")
+            throw std::runtime_error("missing positional or named argument");
+        auto &count = in.arguments->front();
+        auto &step = in.named->front().second;
+        names = {"i"};
+        types = {&bigint};
+        if (count.is_null || step.is_null) return std::make_unique<TableState>(0);
+        if (count.number < 0) throw std::runtime_error("negative row count");
+        return std::make_unique<TableState>(count.number, step.number);
+    };
+    schema.add(25, "cpp_steps", std::move(fn));
+}
+} // namespace
+
+extern "C" __attribute__((visibility("default"))) void cppfixture_duckdb_cpp_init(void *loader) {
+    Schema schema(loader);
+    scalars(schema);
+    aggregate(schema);
+    rows(schema);
+    schema.check_catalog();
+}

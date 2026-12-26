@@ -166,8 +166,8 @@ requested capacity, the adapter keeps the remaining rows for the next fetch.
 A `DuckDB partial` warning names a skipped signature. Other unsupported registrations can prevent
 the entire extension from loading. Calls to services such as executing or preparing SQL, installing
 replacement scans, registering COPY functions or defining macros can fail at startup or during a
-query. Test the functions you intend to use. C++ binaries and unstable C extensions built for
-DuckDB 1.x require different runtimes.
+query. Test the functions you intend to use. Use the separate adapter below for C++ binaries.
+Unstable C extensions built for DuckDB 1.x remain unsupported.
 
 ### DuckDB C API v2
 
@@ -218,6 +218,48 @@ signatures, including variadic functions and unsupported argument or result type
 function must register. To check a list result with the same H3 library, run
 `select len(h3_get_res0_cells())` and expect 122 cells.
 
+## DuckDB C++ extensions
+
+The experimental C++ adapter accepts Linux ARM64 packages for DuckDB 2.0.0 and 2.0.1.
+Build it with Make, a C++17 compiler, the libstdc++ C++11 ABI and glibc 2.34 or newer.
+Neither the build nor execution requires a DuckDB installation, headers or library.
+
+```sh
+make -C extensions/duckdb/cpp
+./iceblood --no-init --extension ./target/duckcpp.so=/path/to/poached.duckdb_extension \
+  "select byte_position, category from tokenize_sql('select x from t') order by byte_position"
+```
+
+The 2.0.1 community build of `poached` returns four tokens at byte positions 0, 7, 9 and 14.
+Keep the original package filename. Install `duckcpp.so` and `duckcpp-worker` from the same build
+in the same directory. Each package runs in its own Iceblood helper process. Iceblood plans and
+executes the SQL. The helper calls the package's native code and exchanges batched values with
+Iceblood over a private socket.
+
+**Load only trusted packages.** The helper inherits your permissions. It isolates process faults
+but provides no sandbox or signature verification. A worker that exits unexpectedly fails the
+current operation. Restart the CLI to reload that package. Cancellation waits for a running
+callback. Worker allocations are separate from the query memory budget. A message can occupy
+up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
+
+### Compatibility
+
+- Fixed scalar and aggregate signatures can use native leaves, LIST, STRUCT and MAP. Aggregate
+  updates see NULLs after FILTER. Scalar bind and local state last for one Iceblood callback.
+  The adapter skips query-stable scalars and rejects bind rewrites. It presents scalar and
+  aggregate arguments as typed references, so functions requiring literals at bind time can fail.
+- Dynamic tables accept constants, named arguments, typed defaults and supported typed keyword
+  options. Scans request all columns on one worker. A table in/out callback can consume one
+  constant input row. Iceblood drains the last batch once when the callback consumes that row.
+  Asynchronous scans, table inputs, plan replacements and input finalizers are unsupported.
+- A `DuckDB partial` warning identifies skipped registrations. A package can load with only a
+  subset of its functions. Aliased and custom types, macros, casts, replacement scans, storage
+  hooks, arbitrary database access and DuckDB filesystem services are unavailable. For example,
+  `parse_lines` can split text in memory even when the package cannot open a file.
+- C++ packages can contain statically linked DuckDB code and use private engine objects.
+  Matching version and platform metadata alone cannot guarantee compatibility. Check the
+  particular queries you intend to run.
+
 ## Verification
 
 Test the native ABI and SQL execution with Python 3, a C11 compiler and the local CLI. Add `--blood`
@@ -229,7 +271,22 @@ blood test pkg/extsdk pkg/extension
 python3 tests/extensions/check.py ./iceblood --blood ./blood_example.so
 ```
 
-To check the optional adapters, use DuckDB 2.0.1's Python package and headers:
+To exercise the C++ adapter, including registration, callback ownership and process failures,
+use the native fixture suite. The community runner accepts explicit paths to trusted packages
+and compares against recorded rows. Both commands run without DuckDB.
+
+```sh
+make -C extensions/duckdb/cpp check ICEBLOOD="$PWD/iceblood"
+python3 tests/extensions/cpp_community.py ./iceblood ./target/duckcpp.so /path/to/poached.duckdb_extension
+```
+
+For an optional comparison against a signed community installation, add
+`--reference /path/to/python --extension-directory /path/to/extension-directory` to the
+community runner. It checks that the two engines use byte-identical packages. To check
+layouts against upstream declarations, run `make -C extensions/duckdb/cpp layout PATCH=1
+DUCKDB_INCLUDE=/path/to/duckdb/src/include` with the 2.0.1 headers, or `PATCH=0` with 2.0.0.
+
+To check the C adapters, use DuckDB 2.0.1's Python package and headers.
 
 ```sh
 python3 tests/extensions/check.py ./iceblood ./target/duckdb.so /path/to/duckdb/src/include
