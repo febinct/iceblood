@@ -40,7 +40,10 @@ def checks(binary, path):
     # Every failure below must still release returned buffers and destroy initialized states.
     for phase in ("init", "combine", "finalize"):
         configured(f"fail-{phase}")("select native_total(i) from range(8193) t(i)", error="callback rejected")
-    for kind, error in [("blob", "invalid extension result string"), ("vector", "replaced its output vector")]:
+    for kind, error in [
+        ("blob", "invalid extension result string"), ("oversize", "extension result string exceeds 512 MiB"),
+        ("vector", "replaced its output vector"),
+    ]:
         configured(f"malformed-{kind}")("select native_shift(0::bigint)", error=error)
 
     # A compatible ABI prefix lets the loader call close even when registration fails.

@@ -32,7 +32,7 @@ priv enum ExtensionKind {
 }
 
 priv fn extension_kind(extensions: Vec<extension.Function>, name: str) -> ExtensionKind {
-    for f in extensions { if same_name(f.name, name) { return if f.aggregate { .Aggregate } else { .Scalar } } }
+    for f in extensions { if f.fields.len() == 0 && same_name(f.name, name) { return if f.aggregate { .Aggregate } else { .Scalar } } }
     .Absent
 }
 
@@ -43,42 +43,63 @@ priv fn check_extension_call(c: sql.Call, kind: ExtensionKind) fails { exec.Erro
     if kind == .Scalar && c.filter.len() > 0 { fail at_error(c.at, "FILTER needs an aggregate and ${c.name} isn't one") }
 }
 
-/// Prefer an exact type, then widening integers, then a literal that fits, then conversion to DOUBLE.
-/// An untyped NULL gives no preference. Explicit casts can resolve a tie.
+/// Prefer exact types, then widening or a fitting whole literal, before conversion
+/// to DOUBLE. An untyped NULL gives no preference. A cast selects an exact signature.
+priv fn extension_cast_cost(x: exec.Ex, t: exec.Type) -> Option<u64> {
+    if x.typ == t || x.typ == .Null || t == .Text && is_collated(x.typ) { return .Some(0) }
+    if (t.is_whole() || t == .Vast) && x.typ.is_whole() {
+        if (t == .Vast && !has_sign(x.typ)) || (t.is_whole() && exec.holds_all(t, x.typ)) {
+            // Keep INTEGER and BIGINT's relative costs and prefer the narrower widening.
+            return .Some(match t.bits() { 16 => 1, 32 => 2, 64 => 4, _ => 5 })
+        }
+        if is_literal(x) && takes(t, x) { return .Some(6) }
+    }
+    if t is .Decimal { precision, scale } {
+        let whole: u32 = precision - scale
+        if x.typ is .Decimal { .. } && x.typ.scale() <= scale && whole_digits(x.typ) <= whole {
+            return .Some(if x.typ.scale() == scale { 1 } else { 2 })
+        }
+        if x.typ.is_whole() {
+            if x.typ.digits() <= whole { return .Some(7) }
+            if is_literal(x) && x.value().abs()?.cmp(exec.Wide.pow10(whole)?) == .Less { return .Some(7) }
+        }
+    }
+    if t == .Double && x.typ.is_number() { return .Some(8) }
+    .None
+}
+
 priv fn extension_cost(args: Vec<exec.Ex>, types: Vec<u64>) -> Option<u64> {
     if args.len() != types.len() { return .None }
     let cost: u64 = 0
+    let precision: u64 = 0
     for i in 0..args.len() {
-        let x: view exec.Ex = args[i]
         let t: exec.Type = exec.extension_type(types[i])
-        if x.typ == t || x.typ == .Null || t == .Text && is_collated(x.typ) { continue }
-        if t.is_whole() && x.typ.is_whole() {
-            if exec.holds_all(t, x.typ) { cost += if t == .Whole(.I32) { 1 } else { 2 } }
-            else if is_literal(x) && takes(t, x) { cost += 3 }
-            else { return .None }
-        } else if t == .Double && x.typ.is_number() { cost += 4 }
-        else { return .None }
+        let step: u64 = extension_cast_cost(args[i], t)?
+        cost += step
+        if step > 0 && t is .Decimal { precision: p, .. } { precision += p.to_u64() }
     }
-    .Some(cost)
+    // Break ties between lossless widenings in favor of the smallest sufficient
+    // precision. Even 16 DECIMAL(38, ...) arguments cost less than one cast step.
+    .Some(cost * 1024 + precision)
 }
 
 /// Returns the descriptor's index, converting the arguments only once the overload is known.
-priv fn extension_overload(b: Binder, c: sql.Call, mut args: Vec<exec.Ex>) -> u64 fails { exec.Error } {
+priv fn resolve_extension(b: Binder, name: str, at: u64, table: bool, mut args: Vec<exec.Ex>) -> u64 fails { exec.Error } {
     let best: Option<u64> = .None
     let least: u64 = std.u64.MAX
     let tied: bool = false
     for i in 0..b.extensions.len() {
         let f: view extension.Function = b.extensions[i]
-        if !same_name(c.name, f.name) { continue }
+        if table != (f.fields.len() > 0) || !same_name(name, f.name) { continue }
         let .Some(cost) = extension_cost(args, f.args) else { continue }
         if cost == least { tied = true }
         if cost < least { best = .Some(i); least = cost; tied = false }
     }
     let .Some(k) = best else {
         let types: Vec<str> = [type_text(b, x.typ) for x in args]
-        fail at_error(c.at, "no overload of ${c.name} takes (${std.text.join(types, ", ")})")
+        fail at_error(at, "no overload of $name takes (${std.text.join(types, ", ")})")
     }
-    if tied { fail at_error(c.at, "ambiguous call to ${c.name}, cast its arguments to select an overload") }
+    if tied { fail at_error(at, "ambiguous call to $name, cast its arguments to select an overload") }
     let types: view Vec<u64> = b.extensions[k].args
     for i in 0..args.len() { args[i] = cast(args[i].clone(), exec.extension_type(types[i]))? }
     k
@@ -87,7 +108,7 @@ priv fn extension_overload(b: Binder, c: sql.Call, mut args: Vec<exec.Ex>) -> u6
 priv fn extension_scalar(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
     let args: Vec<exec.Ex> = bind_all(mut b, c.args)?
     let collation = collation_of(args)?
-    let k: u64 = extension_overload(b, c, mut args)?
+    let k: u64 = resolve_extension(b, c.name, c.at, false, mut args)?
     let seed: i64 = if b.extensions[k].flags & 2 != 0 { seed_at(mut b, c.at) } else { 0 }
     let f: view extension.Function = b.extensions[k]
     let t: exec.Type = if f.result == 4 { collation ?? .Text } else { exec.extension_type(f.result) }
@@ -101,7 +122,7 @@ priv fn extension_group(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Erro
     if b.calls[top].refuse.len() > 0 { fail at_error(c.at, "${c.name} can't be used in ${b.calls[top].refuse}") }
     let args: Vec<exec.Ex> = bind_inner(mut b, c.args)?
     let collation = collation_of(args)?
-    let k: u64 = extension_overload(b, c, mut args)?
+    let k: u64 = resolve_extension(b, c.name, c.at, false, mut args)?
     let filter: Vec<exec.Ex> = []
     for e in bind_inner(mut b, c.filter)? { truth(mut b, e)?.conjuncts(mut filter) }
     let kind: exec.AggKind = .Extension(b.extensions[k].address)

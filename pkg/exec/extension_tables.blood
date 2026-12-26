@@ -1,0 +1,104 @@
+/// A cursor over a native table function, feeding the same chunk reader as a table on disk.
+namespace exec
+
+pub struct ExtensionScan {
+    pub name: str,
+    pub address: u64,
+    pub args: Vec<Ex>,
+    /// Each retained column's number, place in the declared schema and register type.
+    pub columns: Vec<(u64, u64, Type)>,
+}
+
+/// Even a scalar extension in an argument only runs once the scan starts.
+priv fn table_arguments(x: ExtensionScan) -> Vec<extension.Column> fails { Error } {
+    let args: Vec<extension.Column> = []
+    for e in x.args {
+        let a: Ex = constant(e)?
+        let c = extension.Column { kind: extension.arg_kind(x.address, args.len()) }
+        if a.typ.is_bytes() {
+            let bytes: Vec<u8> = if a.op == .Null { [] } else { bytes_of(a.typ, a.s) }
+            extension_push(mut c, a.op != .Null, Wide.of(0), bytes)
+        } else { extension_push(mut c, a.op != .Null, a.value(), []) }
+        args.push(move c)
+    }
+    args
+}
+
+/// A fresh dictionary per column and chunk. A count with no columns still gets all the rows.
+priv fn table_chunk(x: ExtensionScan, batch: Vec<extension.Column>, n: u64, most: u64) -> (Rows, Vec<parquet.StrTable>) fails { Error } {
+    let cols: Vec<Col> = []
+    let names: Vec<parquet.StrTable> = []
+    let size: u64 = 0
+    for (_, field, t) in x.columns {
+        let values: view extension.Column = batch[field]
+        let c = Col { typ: t, vals: Vec.filled<i64>(n, 0) }
+        let words: parquet.StrTable = parquet.StrTable.new()
+        for i in 0..n {
+            if values.valid[i] == 0 { c.put_null(i) }
+            else if t.is_bytes() {
+                if values.texts[i].len() > LONGEST { fail wrong("a table function would give a value of more than 512 MB") }
+                c.vals[i] = words.intern(values.texts[i]).to_i64()
+            } else { c.put(i, extension_number(values, i)) }
+        }
+        size += words.size() + c.bytes()
+        if size > most { fail wrong("a batch from ${x.name} needs more than ${most >> 20} MB. More of --memory allows more") }
+        cols.push(move c)
+        names.push(move words)
+    }
+    (Rows.of(n, move cols), move names)
+}
+
+/// Apply an unordered slice to the rows that survived the whole pipeline.
+priv fn take_cursor_rows(mut w: Worker, p: Prog, rows: u64) -> u64 {
+    let skip: u64 = std.num.min(rows, w.skip_rows)
+    w.skip_rows -= skip
+    let n: u64 = std.num.min(rows - skip, w.take_rows)
+    w.take_rows -= n
+    if skip > 0 && n > 0 {
+        for i in 0..n { w.idx[i] = (skip + i).to_u32() }
+        let done: Vec<u32> = []
+        for r in p.outs {
+            if done.contains(r) { continue }
+            w.regs[r.to_u64()].keep(w.idx, n)
+            done.push(r)
+        }
+    }
+    n
+}
+
+/// A single worker owns this cursor. It can stop after a plain LIMIT, including one after a filter.
+priv fn run_extension(cx: Context, x: ExtensionScan, branch: u64, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet>) -> Vec<Worker> needs { std.sys.Fs } fails { Error } {
+    if is_set(flags.halt) { fail .Scan { error: .Cancelled } }
+    let args: Vec<extension.Column> = table_arguments(x)?
+    let state: u64 = extension.open_table(x.address, args) catch { e => fail aggregate_error(e) }
+    defer extension.destroy(x.address, state)
+    let p: view Prog = cx.progs[branch]
+    let drops: bool = p.ins.any(|ins: Ins| -> bool { drops_rows(ins.op) })
+    let most: u64 = std.num.max(cx.disk.memory, LEAST_ROOM)
+    let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+    let w: Worker = Worker.new(cx, branch)
+    if p.sink is .Collect && p.order.len() == 0 && p.limit > 0 {
+        w.skip_rows = p.offset
+        w.take_rows = p.limit
+    }
+    while w.error is .None && w.take_rows > 0 {
+        if is_set(flags.halt) { fail .Scan { error: .Cancelled } }
+        let capacity: u64 = if drops { BATCH } else { std.num.min(BATCH, std.u64.saturating_add(w.take_rows, w.skip_rows)) }
+        let batch: Vec<extension.Column> = extension.next_table(x.address, state, capacity, most) catch { e => fail aggregate_error(e) }
+        if is_set(flags.halt) { fail .Scan { error: .Cancelled } }
+        let n: u64 = batch[0].valid.len()
+        if n == 0 { break }
+        let (rows, names) = table_chunk(x, batch, n, most)?
+        w.chunk = move rows
+        w.renumbered(cx)
+        w.run_rows(cx, flags.halt, flags.tight, sets, none, names, [], 0, n, outlet)
+        w.stretch += 1
+        if outlet is .Some(o) && o.lines_up(p) {
+            w.leave_run(cx, o)
+            if !o.settle(branch, w.stretch, cx.workers, false) { w.stop(.Disk { what: "the rows can't be written" }) }
+        }
+    }
+    let done: Vec<Worker> = [move w]
+    cx.end_line(outlet, branch, mut done)
+    move done
+}

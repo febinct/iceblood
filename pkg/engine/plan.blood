@@ -32,6 +32,8 @@ pub enum Plan {
     One
     /// Literal rows.
     Rows { ids: Vec<u64>, rows: Vec<Vec<exec.Ex>> }
+    /// One invocation of a native table function.
+    Extension(exec.ExtensionScan)
     /// Rows that table `table` of the query brings along. `ids[i]` numbers its field `fields[i]`.
     Held { table: u64, ids: Vec<u64>, fields: Vec<u64> }
     /// Table `table` of the query. `ids[i]` numbers its field `fields[i]`. `extra` holds columns that
@@ -206,6 +208,7 @@ pub struct Statement {
 pub fn Plan.outputs(p: Plan) -> Vec<u64> {
     match p {
         .One => [],
+        .Extension(x) => [id for (id, _, _) in x.columns],
         .Rows { ids, .. } | .Held { ids, .. } | .Scan { ids, .. } | .Set { ids, .. } | .Shared { ids, .. } | .Stored { ids, .. } | .Recurse { ids, .. } => ids.clone(),
         .Filter { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Secure { input, .. } => input.outputs(),
         .Region { inner: reg } => reg.ids.clone(),
@@ -248,7 +251,7 @@ pub fn Plan.outputs(p: Plan) -> Vec<u64> {
 /// The plans directly under `p`.
 pub fn Plan.inputs(p: Plan) -> Vec<Plan> {
     match p {
-        .One | .Rows { .. } | .Held { .. } | .Scan { .. } | .Shared { .. } | .Stored { .. } => [],
+        .One | .Rows { .. } | .Held { .. } | .Extension(_) | .Scan { .. } | .Shared { .. } | .Stored { .. } => [],
         .Filter { input, .. } | .Project { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } | .Match { input, .. } | .Unnest { input, .. } | .Secure { input, .. } => [input.clone()],
         .Join { left, right, .. } | .Set { left, right, .. } => [left.clone(), right.clone()],
         .Recurse { base, step, cycle, .. } => {
@@ -272,7 +275,7 @@ pub fn Plan.inputs(p: Plan) -> Vec<Plan> {
 priv fn own_expressions(p: Plan) -> Vec<exec.Ex> {
     let out: Vec<exec.Ex> = []
     match p {
-        .One | .Held { .. } | .Shared { .. } | .Stored { .. } | .Sort { .. } | .Window { .. } | .Set { .. } | .Recurse { .. } | .Secure { .. } => {}
+        .One | .Held { .. } | .Extension(_) | .Shared { .. } | .Stored { .. } | .Sort { .. } | .Window { .. } | .Set { .. } | .Recurse { .. } | .Secure { .. } => {}
         .Rows { rows, .. } => { for r in rows { for e in r { out.push(e.clone()) } } }
         .Scan { filter, .. } => { out = filter.clone() }
         .Filter { all, .. } => { out = all.clone() }
@@ -342,7 +345,7 @@ priv fn depends(p: Plan, shared: Vec<u64>, params: Vec<u64>) -> bool {
 /// `p` over other plans than its [[Plan.inputs]], in the same order.
 pub fn Plan.over(p: Plan, move new: Vec<Plan>) -> Plan {
     match p {
-        .One | .Rows { .. } | .Held { .. } | .Scan { .. } | .Shared { .. } | .Stored { .. } => p.clone(),
+        .One | .Rows { .. } | .Held { .. } | .Extension(_) | .Scan { .. } | .Shared { .. } | .Stored { .. } => p.clone(),
         .Filter { all, .. } => Plan.Filter { input: std.mem.replace<Plan>(mut new[0], .One), all: all.clone() },
         .Project { items, .. } => Plan.Project { input: std.mem.replace<Plan>(mut new[0], .One), items: items.clone() },
         .Join { join, .. } => Plan.Join { left: std.mem.replace<Plan>(mut new[0], .One), right: std.mem.replace<Plan>(mut new[1], .One), join: join.clone() },
@@ -381,7 +384,7 @@ pub fn Plan.with_params(p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Erro
     for i in p.inputs() { below.push(i.with_params(values)?) }
     let q: Plan = p.over(below)
     match q {
-        .One | .Shared { .. } | .Stored { .. } | .Rows { .. } | .Held { .. } | .Sort { .. } | .Window { .. } | .Set { .. } | .Recurse { .. } | .Secure { .. } => q.clone(),
+        .One | .Shared { .. } | .Stored { .. } | .Rows { .. } | .Held { .. } | .Extension(_) | .Sort { .. } | .Window { .. } | .Set { .. } | .Recurse { .. } | .Secure { .. } => q.clone(),
         .Scan { table, ids, fields, filter, extra } => Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: filled(filter, values, true)?, extra: extra.clone() },
         .Filter { input, all } => Plan.Filter { input: input.clone(), all: filled(all, values, true)? },
         .Cut { input, keys, limit, offset, percent } => settled_cut(input, keys, refold(limit.with_params(values))?, refold(offset.with_params(values))?, percent)?,
@@ -477,6 +480,7 @@ pub fn Plan.describe(p: Plan, depth: u64, mut out: Vec<str>) {
         .One => "one row",
         .Rows { rows, .. } => "${rows.len()} rows",
         .Held { table, .. } => "metadata $table",
+        .Extension(x) => "table function ${x.name}",
         .Scan { table, ids, filter, .. } => "scan $table [${list(ids)}] ${describe_all(filter)}",
         .Filter { all, .. } => "filter ${describe_all(all)}",
         .Project { items, .. } => {

@@ -93,7 +93,11 @@ static int32_t malformed(ib_call *c) {
         return 1;
     }
     switch (c->out->type) {
-    case IB_BLOB: *(ib_string *)c->out->data = (ib_string){NULL, 1}; break;
+    case IB_BLOB:
+        /* Reject the declared size before allocating or reading the payload. */
+        *(ib_string *)c->out->data = c->user == &live
+            ? (ib_string){"", (UINT64_C(512) << 20) + 1} : (ib_string){NULL, 1};
+        break;
     case IB_VARCHAR: *(ib_string *)c->out->data = (ib_string){"\xff", 1}; break;
     case IB_INTEGER: *(int64_t *)c->out->data = INT64_MAX; break;
     case IB_BOOL: *(int64_t *)c->out->data = 2; break;
@@ -243,6 +247,10 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
     else if (!strncmp(config, "malformed-", 10)) {
         functions[0].scalar = malformed;
         if (!strcmp(config, "malformed-blob")) functions[0].result = IB_BLOB;
+        if (!strcmp(config, "malformed-oversize")) {
+            functions[0].result = IB_BLOB;
+            functions[0].user = &live;
+        }
         if (!strcmp(config, "malformed-vector")) functions[0].user = NULL;
         if (!strcmp(config, "malformed-text")) functions[0].result = IB_VARCHAR;
         if (!strcmp(config, "malformed-int")) functions[0].result = IB_INTEGER;

@@ -38,6 +38,13 @@ priv struct NativeFunction {
     priv state_size: u64, priv init: u64, priv update: u64, priv combine: u64, priv finalize: u64, priv destroy: u64,
 }
 
+@repr(C) @derive(Copy)
+priv struct NativeField { priv name: u64, priv kind: u64 }
+
+@repr(C) @derive(Copy)
+priv struct NativeTable { priv columns: u64, priv user: u64 }
+
+priv const FIELD_BYTES: u64 = 16
 priv const MODULE_BYTES: u64 = 64
 priv const FUNCTION_BYTES: u64 = 112
 priv const ABI_V1: u64 = 1
@@ -123,33 +130,70 @@ priv fn initialize(handle: u64, config: str) -> u64 needs { Loader, std.Unsafe }
 }
 
 priv fn checked_type(kind: u64, name: str) -> u64 fails { Error } {
-    if kind < 1 || kind > 7 { fail .Message { what: "$name: unsupported extension type $kind" } }
-    kind
+    if kind >= 1 && kind <= 23 { return kind }
+    let precision: u64 = (kind >> 8) & 255
+    if kind >> 16 == 1 && precision >= 1 && precision <= 38 && (kind & 255) <= precision { return kind }
+    fail .Message { what: "$name: unsupported extension type $kind" }
+}
+
+priv fn identifier(name: str) -> bool {
+    if name.len() == 0 || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for b in std.bytes.of_str(name) { if b != '_' && !std.text.is_ascii_alnum(b) { return false } }
+    true
+}
+
+priv fn table_fields(f: NativeFunction, name: str) -> Vec<Field> needs { std.Unsafe } fails { Error } {
+    if f.result == 0 || f.result > 1024 { fail .Message { what: "$name: invalid table column count" } }
+    if !valid_array(f.user, 16) { fail .Message { what: "$name: invalid table schema" } }
+    let table: NativeTable = at<NativeTable>(f.user).read()
+    if !valid_array(table.columns, f.result * FIELD_BYTES) { fail .Message { what: "$name: invalid table schema" } }
+    let fields: Vec<Field> = []
+    for i in 0..f.result {
+        let c: NativeField = at<NativeField>(table.columns + i * FIELD_BYTES).read()
+        let label: str = descriptor_text(c.name, "table column name") catch { Error.Message { what } =>
+            fail .Message { what: "$name: invalid table column name: $what" }
+        }
+        if !identifier(label) { fail .Message { what: "$name: invalid table column name $label" } }
+        let lower: str = std.text.ascii_lower_str(label)
+        for field in fields {
+            if std.text.ascii_lower_str(field.name) == lower { fail .Message { what: "$name: duplicate table column $label" } }
+        }
+        fields.push(Field { name: move label, kind: checked_type(c.kind, name)? })
+    }
+    move fields
 }
 
 priv fn read_function(address: u64) -> Function needs { std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
     let name: str = std.text.ascii_lower_str(descriptor_text(f.name, "function name")?)
-    for b in std.bytes.of_str(name) {
-        if b != '_' && !std.text.is_ascii_alnum(b) { fail .Message { what: "invalid function name $name" } }
-    }
-    if std.text.is_ascii_digit(name.byte(0)) { fail .Message { what: "invalid function name $name" } }
-    if f.kind != 1 && f.kind != 2 { fail .Message { what: "$name: unsupported extension function kind" } }
+    if !identifier(name) { fail .Message { what: "invalid function name $name" } }
+    if f.kind < 1 || f.kind > 3 { fail .Message { what: "$name: unsupported extension function kind" } }
     let aggregate: bool = f.kind == 2
-    if f.flags > 3 || (aggregate && f.flags > 1) { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
-    if aggregate {
-        if f.state_size == 0 || f.state_size > std.i64.MAX.to_u64() { fail .Message { what: "$name: invalid aggregate state size" } }
+    let table: bool = f.kind == 3
+    let allowed: u64 = if table { 8 } else if aggregate { 9 } else { 11 }
+    if (f.flags & allowed) != f.flags { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
+    if aggregate || table {
+        if f.state_size == 0 || f.state_size > std.i64.MAX.to_u64() {
+            let kind: str = if table { "table" } else { "aggregate" }
+            fail .Message { what: "$name: invalid $kind state size" }
+        }
         if f.init == 0 { fail .Message { what: "$name: missing init callback" } }
         if f.update == 0 { fail .Message { what: "$name: missing update callback" } }
-        if f.combine == 0 { fail .Message { what: "$name: missing combine callback" } }
-        if f.finalize == 0 { fail .Message { what: "$name: missing finalize callback" } }
+        if table {
+            if f.destroy == 0 { fail .Message { what: "$name: missing destroy callback" } }
+            if f.combine != 0 || f.finalize != 0 || f.scalar != 0 { fail .Message { what: "$name: invalid table callbacks" } }
+        } else {
+            if f.combine == 0 { fail .Message { what: "$name: missing combine callback" } }
+            if f.finalize == 0 { fail .Message { what: "$name: missing finalize callback" } }
+        }
     } else if f.scalar == 0 { fail .Message { what: "$name: missing scalar callback" } }
     if f.argc > 16 { fail .Message { what: "$name: more than 16 arguments" } }
     if f.argc > 0 && !valid_array(f.args, f.argc * 8) { fail .Message { what: "$name: invalid argument types" } }
     let args: Vec<u64> = []
     for i in 0..f.argc { args.push(checked_type(at<u64>(f.args + i * 8).read(), name)?) }
-    let result: u64 = checked_type(f.result, name)?
-    Function { name: move name, args: move args, result, aggregate, flags: f.flags, address }
+    let fields: Vec<Field> = if table { table_fields(f, name)? } else { [] }
+    let result: u64 = if table { f.result } else { checked_type(f.result, name)? }
+    Function { name: move name, args: move args, result, aggregate, fields: move fields, flags: f.flags, address }
 }
 
 priv fn read_module(handle: u64, descriptor: u64) -> Module needs { std.Unsafe } fails { Error } {

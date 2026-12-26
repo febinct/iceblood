@@ -11,24 +11,63 @@ pub fn extension_type(kind: u64) -> Type {
         5 => .Whole(.I32),
         6 => .Whole(.U64),
         7 => .Blob,
+        8 => .Whole(.I8),
+        9 => .Whole(.I16),
+        10 => .Whole(.U8),
+        11 => .Whole(.U16),
+        12 => .Whole(.U32),
+        13 => .Single,
+        14 => .Date,
+        15 => .Time,
+        16 => .Timestamp,
+        17 => .TimestampTz,
+        18 => .TimestampNs,
+        19 => .TimestampTzNs,
+        20 => .Uuid,
+        21 => .Whole(.I128),
+        22 => .Vast,
+        23 => .Interval,
+        _ if kind >> 16 == 1 => .Decimal { precision: (kind >> 8 & 255).to_u32(), scale: (kind & 255).to_u32() },
         _ => .Null,
     }
 }
 
-/// Nulls have slots too, so that the same row number indexes every vector.
-priv fn extension_push(mut col: extension.Column, valid: bool, bits: i64, text: [u8]) {
+/// Nulls have slots too. The ABI uses unsigned words for UHUGEINT and independent
+/// signed fields for INTERVAL, where registers use the order-preserving encodings.
+pub fn extension_push(mut col: extension.Column, valid: bool, v: Wide, text: [u8]) {
     col.valid.push(if valid { 1 } else { 0 })
-    if col.kind is 4 | 7 {
+    if col.kind is 4 | 7 | 20 {
         col.texts.push(if valid { text.to_vec() } else { [] })
-    } else { col.bits.push(if valid { bits } else { 0 }) }
+        return
+    }
+    col.bits.push(if valid { v.lo.to_i64() } else { 0 })
+    if col.kind >= 21 {
+        let hi: i64 = if !valid { 0 } else {
+            match col.kind {
+                22 => vast_words(v).hi.to_i64(),
+                23 => {
+                    let s: Span = Span.of(v)
+                    (s.months << 32) | s.days.to_u32().to_i64()
+                }
+                _ => v.hi,
+            }
+        }
+        col.high.push(hi)
+    }
 }
 
-/// Keep all 64 bits of an unsigned integer, and only one representation of zero and NaN.
-priv fn extension_number(col: extension.Column, row: u64) -> Wide {
+/// Undo [[extension_push]], keeping all 64 bits of UBIGINT and one representation of zero and NaN.
+pub fn extension_number(col: extension.Column, row: u64) -> Wide {
     let v: i64 = col.bits[row]
     match col.kind {
         6 => Wide { hi: 0, lo: v.to_u64() },
-        3 => Wide.of(unreal(real(v))),
+        3 | 13 => Wide.of(unreal(real(v))),
+        22 => vast_from(std.u64.Wide { hi: col.high[row].to_u64(), lo: v.to_u64() }),
+        23 => {
+            let hi: i64 = col.high[row]
+            Span { micros: v, days: hi.to_i32().to_i64(), months: hi >> 32 }.wide()
+        }
+        _ if col.kind >= 21 => words(col.high[row], v),
         _ => Wide.of(v),
     }
 }
@@ -92,7 +131,7 @@ priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: I
         for i in rows {
             let valid: bool = !r.nulls || bit(r.valid, i)
             let text: [u8] = if valid && g.typ.is_bytes() { w.arg_text(cx, names, g, i) } else { "" }
-            extension_push(mut col, valid, r.vals[i], text)
+            extension_push(mut col, valid, r.at(i), text)
         }
         args.push(move col)
     }
@@ -123,6 +162,7 @@ priv fn volatile_callback(e: Ex) -> bool {
 }
 
 priv fn calls_volatile(p: Pipeline) -> bool {
+    if p.source is .Extension(_) { return true }
     for s in p.steps {
         match s {
             .Filter { all } => { if all.any(volatile_callback) { return true } }

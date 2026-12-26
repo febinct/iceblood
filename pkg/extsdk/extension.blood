@@ -1,10 +1,69 @@
 namespace extsdk
 
 @derive(Copy, Eq, Show)
-pub enum Type { Bool, Bigint, Double, Varchar, Integer, Ubigint, Blob }
+pub enum Type {
+    Bool
+    Bigint
+    Double
+    Varchar
+    Integer
+    Ubigint
+    Blob
+    Tinyint
+    Smallint
+    Utinyint
+    Usmallint
+    Uinteger
+    Float
+    Date
+    Time
+    Timestamp
+    TimestampTz
+    TimestampNs
+    TimestampTzNs
+    Uuid
+    Hugeint
+    Uhugeint
+    Interval
+    Decimal { precision: u8, scale: u8 }
+    /// Only as the result of a table function, whose fields each have their own type.
+    Table
+}
+
+/// Zero is never a valid column type.
+priv fn decimal_code(precision: u8, scale: u8) -> u64 {
+    if precision == 0 || precision > 38 || scale > precision { return 0 }
+    0x10000 | (precision.to_u64() << 8) | scale.to_u64()
+}
 
 priv fn code(t: Type) -> u64 {
-    match t { .Bool => 1, .Bigint => 2, .Double => 3, .Varchar => 4, .Integer => 5, .Ubigint => 6, .Blob => 7 }
+    match t {
+        .Bool => 1
+        .Bigint => 2
+        .Double => 3
+        .Varchar => 4
+        .Integer => 5
+        .Ubigint => 6
+        .Blob => 7
+        .Tinyint => 8
+        .Smallint => 9
+        .Utinyint => 10
+        .Usmallint => 11
+        .Uinteger => 12
+        .Float => 13
+        .Date => 14
+        .Time => 15
+        .Timestamp => 16
+        .TimestampTz => 17
+        .TimestampNs => 18
+        .TimestampTzNs => 19
+        .Uuid => 20
+        .Hugeint => 21
+        .Uhugeint => 22
+        .Interval => 23
+        .Decimal { precision, scale } => decimal_code(precision, scale)
+        .Table => 0
+    }
 }
 
 /// Addresses supplied by the extension's @c_symbol declarations.
@@ -12,6 +71,12 @@ priv fn code(t: Type) -> u64 {
 pub enum Callbacks {
     Scalar(u64)
     Aggregate { init: u64, update: u64, combine: u64, finalize: u64, destroy: u64 }
+    Table { init: u64, next: u64, destroy: u64 }
+}
+
+pub struct Field {
+    pub name: str,
+    pub kind: Type,
 }
 
 pub struct Function {
@@ -21,6 +86,8 @@ pub struct Function {
     pub callbacks: Callbacks,
     pub called_on_null: bool = false,
     pub volatile: bool = false,
+    pub parallel: bool = false,
+    pub columns: Vec<Field> = [],
 }
 
 pub struct Extension {
@@ -51,7 +118,32 @@ priv fn put_text(p: u64, s: str) needs { C, std.Unsafe } {
     at<u8>(p + s.len()).write(0)
 }
 
-/// One allocation for the descriptor, function table, argument types, names, version and configuration.
+priv fn check_function(f: Function) fails { Error } {
+    check_name(f.name)?
+    if f.args.len() > 16 { fail .Message("an extension function takes at most 16 arguments") }
+    for t in f.args {
+        if code(t) == 0 { fail .Message("invalid extension argument type") }
+    }
+    if f.volatile && !(f.callbacks is .Scalar(_)) { fail .Message("only scalar functions can be volatile") }
+    if f.callbacks is .Table { init, next, destroy } {
+        if init == 0 || next == 0 || destroy == 0 { fail .Message("missing SDK table callback") }
+        if f.called_on_null { fail .Message("table functions always receive NULL arguments") }
+        if f.result != .Table || f.columns.len() == 0 || f.columns.len() > 1024 {
+            fail .Message("expected a Table result with 1 to 1024 columns")
+        }
+        for field in f.columns {
+            check_name(field.name)?
+            if code(field.kind) == 0 { fail .Message("invalid extension column type") }
+        }
+        return
+    }
+    if f.columns.len() != 0 || code(f.result) == 0 { fail .Message("invalid extension result type") }
+    if f.callbacks is .Aggregate { destroy, .. } {
+        if destroy == 0 { fail .Message("an SDK aggregate must supply its destroy callback") }
+    }
+}
+
+/// One allocation for the descriptor, function table, argument types, schemas, names, version and configuration.
 /// The host releases it once on close, including when it refuses a registration.
 priv fn describe(ext: Extension, config: u64) -> u64 needs { C, std.Unsafe } fails { Error } {
     check_name(ext.name)?
@@ -61,14 +153,13 @@ priv fn describe(ext: Extension, config: u64) -> u64 needs { C, std.Unsafe } fai
     let types: u64 = 0
     let names: u64 = ext.name.len() + ext.version.len() + settings.len() + 3
     for f in ext.functions {
-        check_name(f.name)?
-        if f.args.len() > 16 { fail .Message("an extension function takes at most 16 arguments") }
-        if f.callbacks is .Aggregate { destroy, .. } {
-            if destroy == 0 { fail .Message("an SDK aggregate must supply its destroy callback") }
-            if f.volatile { fail .Message("only scalar functions can be volatile") }
-        }
+        check_function(f)?
         types += f.args.len() * 8
         names += f.name.len() + 1
+        if f.callbacks is .Table { .. } {
+            types += schema_size(f)
+            for field in f.columns { names += field.name.len() + 1 }
+        }
     }
     let block: u64 = allocate(table + types + names)?
     let name: u64 = block + table + types
@@ -83,9 +174,15 @@ priv fn describe(ext: Extension, config: u64) -> u64 needs { C, std.Unsafe } fai
         let f: view Function = ext.functions[i]
         put_text(next, f.name)
         for j in 0..f.args.len() { at<u64>(args + 8 * j).write(code(f.args[j])) }
-        at<Entry>(block + HEADER_BYTES + i * ENTRY_BYTES).write(entry(f, next, args, user))
+        let e = entry(f, next, args, user)
         next += f.name.len() + 1
         args += f.args.len() * 8
+        if f.callbacks is .Table { .. } {
+            e.user = args
+            write_schema(f, args, user, mut next)
+            args += schema_size(f)
+        }
+        at<Entry>(block + HEADER_BYTES + i * ENTRY_BYTES).write(e)
     }
     at<Descriptor>(block).write(Descriptor {
         name: name, version: version, count: ext.functions.len(), functions: block + HEADER_BYTES,
@@ -97,6 +194,7 @@ priv fn describe(ext: Extension, config: u64) -> u64 needs { C, std.Unsafe } fai
 priv fn entry(f: Function, name: u64, args: u64, user: u64) -> Entry {
     let flags: u64 = if f.called_on_null { 1 } else { 0 }
     if f.volatile { flags += 2 }
+    if f.parallel { flags += 8 }
     let e = Entry { name: name, kind: 1, argc: f.args.len(), args: args, result: code(f.result), flags: flags, user: user }
     match f.callbacks {
         .Scalar(p) => { e.scalar = p }
@@ -107,6 +205,14 @@ priv fn entry(f: Function, name: u64, args: u64, user: u64) -> Entry {
             e.update = update
             e.combine = combine
             e.finalize = finalize
+            e.destroy = destroy
+        }
+        .Table { init, next, destroy } => {
+            e.kind = 3
+            e.result = f.columns.len()
+            e.state_size = 8
+            e.init = init
+            e.update = next
             e.destroy = destroy
         }
     }

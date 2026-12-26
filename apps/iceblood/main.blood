@@ -231,14 +231,27 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops) -> u
         if a.extensions.len() == 0 { return execute_local(a, first, words, out, stops)? }
         if a.start.safe { fail BadArg { msg: "--safe-mode disables --extension" } }
         if first is "notebook" | "tables" | "fetch" | "serve" | "mcp" { fail BadArg { msg: "--extension requires local SQL, the shell or pipe" } }
-        let queue = std.sync.Channel.unbounded<extension.Request>()
+        // Parked callbacks still occupy carriers. Reserve the caller, memory
+        // governor, signal and trace tasks, and pipe reader and cancellation.
+        let own: u64 = 2 + (if stops.watched { 1 } else { 0 }) + (if out is .Some(_) { 1 } else { 0 })
+        if first == "pipe" { own += 2 } else if stops.watched || stops.shell { own += 1 }
+        let carriers: u64 = std.tasks.Tasks.carrier_limit()
+        if carriers <= own { fail BadArg { msg: "too few worker threads for --extension" } }
+        // Leave two shares for scan and execution workers, as in server.engine_threads.
+        let room: u64 = std.num.max((carriers - own) / 3, 1)
+        let workers: u64 = std.num.min(a.opt.workers, std.num.min(std.tasks.Tasks.width(), room))
+        let queue = std.sync.Channel.new<extension.Request>(workers)
         defer extension.release(move queue)
         let modules: Vec<extension.Module> = []
         defer close_extensions(a, modules)
-        register_extensions(mut a, mut modules, queue)?
+        register_extensions(mut a, mut modules, queue, workers)?
+        let n: u64 = if a.start.extensions.any(|f: extension.Function| -> bool { f.flags & 8 != 0 }) { workers } else { 1 }
+        let serial: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        defer { let _ = serial.into_inner() }
         scope {
-            let worker: std.tasks.Task<(), std.tasks.NoError> = fork { extension.serve(queue) }
-            defer worker.join_ok()
+            let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..n { crew.push_linear(fork { extension.serve(queue, serial) }) }
+            defer { crew.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { t.join_ok() }) }
             defer queue.close()
             execute_local(a, first, words, out, stops)?
         }

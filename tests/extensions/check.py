@@ -29,8 +29,10 @@ def package(path, platform, version="v2.0.1"):
         f.write(bytes(256))
 
 
-def cli(binary, *plugins, lifecycle=(), safe=False):
-    command = [binary, "--no-init", "--workers", "4", "--mode", "json"]
+def cli(binary, *plugins, lifecycle=(), safe=False, workers=4, memory=None):
+    command = [binary, "--no-init", "--workers", str(workers), "--mode", "json"]
+    if memory is not None:
+        command.extend(["--memory", str(memory)])
     for plugin in plugins:
         command.extend(["--extension", plugin])
 
@@ -176,6 +178,9 @@ def blood_checks(binary, path):
 def main():
     from native_abi import checks as abi_checks
     from native_sql import native_sql_checks
+    from parallel import checks as parallel_checks
+    from tables import checks as table_checks
+    from rich_types import checks as type_checks
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iceblood")
@@ -194,12 +199,19 @@ def main():
         abi_checks(binary, native)
         native_sql_checks(binary, native)
         print("ok Iceblood C ABI and SQL", flush=True)
+        for name, checks in [("types", type_checks), ("tables", table_checks), ("parallel", parallel_checks)]:
+            library = folder / (name + native.suffix)
+            build(name + ".c", HERE.parents[1] / "include", library)
+            checks(binary, library)
+            print(f"ok native {name}", flush=True)
         if args.blood:
             from sdk import sdk_checks
+            from table_sdk import checks as blood_tables
 
             blood = args.blood.resolve()
             blood_checks(binary, blood)
             sdk_checks(binary, blood, cli)
+            blood_tables(binary, blood)
             both = cli(binary, native, blood, lifecycle=("native",))
             both("select native_total(blood_square(i)) as a, blood_sum_squares(native_sub(i, 1)) as b "
                  "from range(9001) t(i)", [(sum(i*i for i in range(9001)), sum((i-1)**2 for i in range(9001)))])

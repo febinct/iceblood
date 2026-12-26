@@ -1,6 +1,6 @@
 # Native extensions
 
-The local command, shell and pipe can load scalar and aggregate functions from a shared library at startup.
+The local command, shell and pipe can load scalar, aggregate and table functions from a shared library at startup.
 Pass `--extension PATH[=CONFIG]` once per library. The first `=` separates the path from an optional string.
 Use an explicit path with a directory, or an absolute drive path on Windows. The process passes the string to the
 library during initialization. Keep credentials out of command-line arguments.
@@ -11,22 +11,77 @@ library. SQL cannot load native code, and the server and MCP commands do not acc
 
 ## Write a function
 
-- [Blood SDK and example](../extensions/blood_example/README.md) covers scalar functions, variable-length results
-  and an aggregate with a portable state.
+- [Blood SDK and example](../extensions/blood_example/README.md) covers scalar functions, variable-length results,
+  an aggregate with portable state, a decimal scalar and a table cursor.
 - [C header](../include/iceblood_extension.h) and [C test extension](../tests/extensions/native.c) show the
   descriptors, batch layout, output ownership and aggregate lifecycle. Export `iceblood_extension_init_v1` with
   C linkage and default visibility. Keep the descriptors and callback data live until shutdown.
 
-Functions take up to 16 positional arguments. The supported types are BOOLEAN, INTEGER, BIGINT, UBIGINT, DOUBLE,
-VARCHAR and BLOB. Names are case-insensitive ASCII identifiers. Overloads may differ by argument type or arity.
-Duplicate signatures, mixed scalar and aggregate overloads and built-in name collisions fail at startup.
+Functions take up to 16 positional arguments. Names are case-insensitive ASCII identifiers. Overloads may differ by argument type or arity.
+Duplicate signatures, overloads of different function kinds and built-in name collisions fail at startup.
 Use explicit casts to resolve ambiguous calls.
 
 By default, a NULL argument gives a NULL result or skips the aggregate update. Use `IB_CALLED_ON_NULL` to handle
 NULLs inside the function. Mark a scalar `IB_VOLATILE` if calls with identical inputs can give different results.
 Aggregates support GROUP BY, grouping sets and FILTER. DISTINCT, ORDER BY within the aggregate and OVER are rejected.
 Empty groups receive an initialized state to finalize. Grouped aggregation can sort and spill the input rows.
-Live callback states remain in memory. The local host serializes callbacks on a dedicated worker.
+Live callback states remain in memory.
+
+## Native types
+
+| SQL types | C vector slots |
+| --- | --- |
+| BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT | Signed 64-bit, with 0 or 1 for BOOLEAN |
+| UTINYINT, USMALLINT, UINTEGER, UBIGINT | Unsigned 64-bit |
+| FLOAT, DOUBLE | `double`, rounded to single precision for FLOAT |
+| HUGEINT, UHUGEINT, DECIMAL(p,s) | `ib_wide` in low, high word order. Signed values use two's complement. DECIMAL holds the integer scaled by 10 to the power s |
+| DATE, TIME | Signed 64-bit days from 1970-01-01 or microseconds from midnight, respectively |
+| TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS, TIMESTAMPTZ_NS | Signed 64-bit microseconds or nanoseconds from the Unix epoch. Zoned timestamps use UTC |
+| INTERVAL | `ib_interval` with independent microseconds, days and months |
+| VARCHAR, BLOB, UUID | `ib_string` with an explicit byte count. Use UTF-8 for VARCHAR and 16 bytes in RFC order for UUID |
+
+Use `IB_DECIMAL(p, s)` for precision 1 through 38 and scale 0 through p. Use a validity byte of 0 for SQL NULL
+and 1 for a value, including an empty string or zero-length BLOB. A result outside the declared range fails the call.
+The original seven type codes and v1 descriptor sizes are unchanged. The DuckDB adapters have their own type limits.
+
+## Table functions
+
+A table function declares a fixed schema for each overload. Each scan owns a separate cursor.
+Use positional constant arguments, including typed NULLs. A table reference can have its own table and column aliases. For example, the Blood example
+loaded with `--extension ./blood_example.so=row-` supplies this query.
+
+```sql
+select i, label, previous_label
+from blood_labels(10000)
+where i > 10
+limit 3
+```
+
+The first row is `(11, 'row-11', 'row-10')`. The binder reads column names and types without opening a
+cursor. Dynamic PIVOT discovery requires explicit IN values for native sources, and snapshot selectors cannot
+scan them. Correlated arguments are unsupported.
+
+For C, see [the table fixture](../tests/extensions/tables.c). Set `kind = IB_TABLE`, set `result` to the number
+of columns (1 through 1,024) and point `user` at an `ib_table` with an array of named fields. The callbacks
+receive the table's own user pointer. Column names are unique case-insensitive ASCII identifiers.
+
+1. `init` gets one row of arguments, including NULLs, and zeroed state. Clean up partial initialization on failure.
+2. `update` reads capacity from `count`, writes all declared vectors in schema order and sets `count` to the
+   rows produced. A short batch continues the scan. Zero ends it. The host copies variable-length results
+   before invoking the optional per-call release hook.
+3. After successful initialization, `destroy` runs once, including on errors, cancellation and early LIMIT.
+
+## Parallel callbacks
+
+Callbacks are serialized by default. Set `IB_PARALLEL` in C or `parallel: true` in Blood for each function
+that can run concurrently. The host can split scalar batches and reassemble results in input order.
+Each parallel aggregate update gets a distinct state. The host combines partial states in input order.
+Table calls on a single cursor stay sequential. Independent cursors may overlap.
+
+The process limits callback concurrency by `--workers` and available runtime threads. Use `--workers 1`
+for serial operation. There is no thread affinity. An opted-in callback can overlap a serialized callback,
+including one from the same library. Synchronize shared data and release hooks accordingly. Cancellation
+waits for in-flight native callbacks to return.
 
 ## DuckDB C API v2
 
@@ -85,7 +140,7 @@ to exercise the [compiled Blood example](../extensions/blood_example/README.md) 
 in the same query. These tests run without DuckDB.
 
 ```sh
-blood test pkg/extsdk
+blood test pkg/extsdk pkg/extension
 python3 tests/extensions/check.py ./iceblood --blood ./blood_example.so
 ```
 

@@ -4,8 +4,19 @@ import argparse
 from pathlib import Path
 
 
+def decimal_checks(run):
+    # The first two negatives require a borrow and no borrow across the word boundary.
+    limit = "9" * 36 + ".99"
+    run("select blood_absolute(x::decimal(38,2))::varchar from (values "
+        f"(0, '-{limit}'), (1, '-184467440737095516.16'), (2, null), (3, '0.00'), "
+        f"(4, '{limit}'), (5, '-0.01')) t(k, x) order by k",
+        [(limit,), ("184467440737095516.16",), (None,), ("0.00",), (limit,), ("0.01",)])
+    run("select typeof(blood_absolute(-1.23::decimal(4,2)))", [("DECIMAL(38,2)",)])
+
+
 def sdk_checks(binary, path, cli):
     run = cli(binary, path)
+    decimal_checks(run)
     run("select blood_greet(s) from (values (0, ''), (1, null), (2, 'a' || chr(0) || 'b'), "
         "(3, repeat('é', 4097)), (4, 'end')) t(i, s) order by i",
         [("",), (None,), ("a\0b",), ("é" * 4097,), ("end",)])

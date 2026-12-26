@@ -17,6 +17,7 @@ priv enum Draft {
     One
     Table(u64)
     Scan(ScanDraft)
+    Extension(exec.ExtensionScan)
     /// The rows of each of `parts`, all of which have the columns `ids`.
     Union { parts: Vec<Pipe>, ids: Vec<u64> }
     /// The rows of `table` that join `notes`, in another part of the same union, matches nothing to. `alone`
@@ -380,6 +381,7 @@ priv fn source_of(r: Runner, p: Pipe, out: f64 = 0.0, move rel: Option<scan.Rela
     match p.source {
         .One | .Union { .. } => .One,
         .Table(t) => .Table { table: t },
+        .Extension(x) => .Extension(x.clone()),
         .Missed { table, notes, .. } => .Missed { table: table, notes: notes },
         .Scan(d) => {
             let ids: Vec<Option<u64>> = []
@@ -836,6 +838,7 @@ priv fn lower_rarer(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) 
         .Sort { .. } => lower_sort(mut r, p, ks, pool)?,
         .Rows { ids, rows } => table_pipe(literal_rows(mut r, ids, rows, pool)?),
         .Held { .. } => lower_held(mut r, p),
+        .Extension(x) => Pipe { source: .Extension(x.clone()), steps: [] },
         .Join { .. } => lower_join(mut r, p, pool)?,
         .Recurse { base, step, ids, step_ids, cycle } => table_pipe(recurse(mut r, base, step, ids, step_ids, cycle, pool)?),
         .Cut { .. } => lower_cut(mut r, p, ks, pool)?,
@@ -1015,7 +1018,7 @@ priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -
     if limit is .Some(n) && (keys.len() == 0 || line is .Some(_)) && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, keys, n, offset, pool)?) }
     // Any rows of a scan do for a plain limit. Those of a table may be in an order worth keeping.
     let many: bool = limit is .Some(n) && keys.len() > 0 && line is .None && too_many_first(r, input, keys[0].id, std.u64.saturating_add(n, offset))
-    if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
+    if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_) | .Extension(_)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
     let first: Option<exec.SortKey> = if keys.len() > 0 { .Some(keys[0].clone()) } else { .None }
     // The table lacks rows that others may want, so it isn't kept for them.
     let t: u64 = if many && at_hand(mut r, from, ids) is .None {
@@ -1309,7 +1312,7 @@ priv fn plan_groups(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
         }
     }
     if r.opt.takes(.IdKeys) && !leading && !changed && ks.len() == 0 {
-        if joined_ids_as_keys(mut r, input, agg) is .Some(q) {
+        if joined_ids_as_keys(mut r, input, agg) is .Some(q) && !draws_in(q) {
             let tried: Result<Grouping, exec.Error> = try { grouped_by_ids(mut r, q, best, pool, pieces)? }
             match move tried {
                 .Ok(g) => { return move g }
@@ -1331,7 +1334,7 @@ priv fn plan_groups(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
     if r.opt.takes(.IdKeys) && !leading && !changed && ks.len() == 0 && !(beside && quiet_guess(mut r, .Aggregate { input: input.clone(), agg: agg.clone() }) <= MANY_GROUPS) {
         // Several texts a row cost more to number than they do as integers. All groups' texts would cost more to make than that saves.
         let few: Vec<u64> = if agg.keys.len() < 2 { [] } else if best is .Some(_) { [id for (id, _) in agg.keys] } else { unread }
-        if ids_as_keys(mut r, input, agg, few) is .Some(q) {
+        if ids_as_keys(mut r, input, agg, few) is .Some(q) && !draws_in(q) {
             let tried: Result<Grouping, exec.Error> = try { grouped_by_ids(mut r, q, best, pool, pieces)? }
             match move tried {
                 .Ok(g) => { return move g }
@@ -1560,7 +1563,7 @@ priv fn looks_back(c: exec.WindowCall) -> bool {
 priv fn can_stream_full(p: Pipe, plan: Plan) -> bool {
     match p.source {
         .Scan(_) | .Table(_) | .One => {}
-        .Union { .. } | .Missed { .. } => return false,
+        .Extension(_) | .Union { .. } | .Missed { .. } => return false,
     }
     if draws_in(plan) { return false }
     for s in p.steps {

@@ -13,16 +13,49 @@ extern "C" {
 #define IB_INTEGER 5
 #define IB_UBIGINT 6
 #define IB_BLOB 7
+#define IB_TINYINT 8
+#define IB_SMALLINT 9
+#define IB_UTINYINT 10
+#define IB_USMALLINT 11
+#define IB_UINTEGER 12
+#define IB_FLOAT 13
+#define IB_DATE 14
+#define IB_TIME 15
+#define IB_TIMESTAMP 16
+#define IB_TIMESTAMPTZ 17
+#define IB_TIMESTAMP_NS 18
+#define IB_TIMESTAMPTZ_NS 19
+#define IB_UUID 20
+#define IB_HUGEINT 21
+#define IB_UHUGEINT 22
+#define IB_INTERVAL 23
+/* 1 <= precision <= 38 and 0 <= scale <= precision. */
+#define IB_DECIMAL(precision, scale) \
+    ((uint64_t)(precision) >= 1 && (uint64_t)(precision) <= 38 && (uint64_t)(scale) <= (uint64_t)(precision) \
+         ? (UINT64_C(0x10000) | ((uint64_t)(precision) << 8) | (uint64_t)(scale)) : UINT64_C(0))
 #define IB_SCALAR 1
 #define IB_AGGREGATE 2
+#define IB_TABLE 3
 #define IB_CALLED_ON_NULL 1
 #define IB_VOLATILE 2
+/* Independent invocations may overlap. Synchronize any shared data. */
+#define IB_PARALLEL 8
 #define IB_MAX_ARGS 16
 #define IB_ERROR_SIZE 512
 
 typedef struct { const char *data; uint64_t size; } ib_string;
-/* Flat values. Every fixed-width value occupies one 64-bit slot (IEEE bits for
-   DOUBLE). Strings and blobs use ib_string. valid[i] is 1 for a value, 0 for NULL. */
+typedef struct { uint64_t lo, hi; } ib_wide;
+typedef struct { int64_t micros; int32_t days, months; } ib_interval;
+typedef struct { const char *name; uint64_t type; } ib_field;
+typedef struct { const ib_field *columns; void *user; } ib_table;
+/* Flat values. valid[i] is 1 for a value, 0 for NULL. Each slot is 64 bits
+   unless listed below. Sign-extend signed integers and zero-extend unsigned.
+   FLOAT and DOUBLE use double slots. DATE is days from 1970-01-01. TIME is
+   microseconds from midnight. Timestamps count microseconds from the epoch
+   or nanoseconds for _NS. TIMESTAMPTZ uses UTC.
+   VARCHAR, BLOB and UUID use ib_string (UUID is 16 bytes in RFC order).
+   HUGEINT, UHUGEINT and unscaled DECIMAL use ib_wide, signed values in
+   two's complement. INTERVAL uses ib_interval. */
 typedef struct { uint64_t type; void *data; uint8_t *valid; } ib_vector;
 /* Each callback returns 1 on success or 0 with a NUL-terminated error.
    Pointers are borrowed for this call. Output strings live through return,
@@ -44,11 +77,18 @@ typedef struct {
     const char *name;
     uint64_t kind, argc;
     const uint64_t *args;
+    /* For IB_TABLE, result is the number of output columns (1..1024),
+       user points to an ib_table, and callbacks receive ib_table.user.
+       init reads a single row of arguments, including NULLs. Each update
+       gets out[result] and count = capacity. Set count to the number of
+       rows written, zero for EOF. destroy runs once after successful init,
+       including early termination. Leave scalar, combine and finalize NULL. */
     uint64_t result, flags;
     void *user;
     ib_callback scalar;
-    /* Zeroed, 16-byte aligned state. init, update, combine, finalize required.
-       combine reads other, leaving it valid. destroy is optional. */
+    /* Zeroed, 16-byte aligned state. Tables require init, update and destroy.
+       Aggregates require init, update, combine and finalize. Their destroy
+       is optional. combine reads other, leaving it valid. */
     uint64_t state_size;
     ib_callback init, update, combine, finalize, destroy;
 } ib_function;
