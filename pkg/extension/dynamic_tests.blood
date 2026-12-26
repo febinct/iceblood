@@ -1,0 +1,122 @@
+namespace extension
+
+test "dynamic tables require a describe callback and unambiguous parameter names" {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            let p = new_block(256)?
+            defer CallApi.free(at<u8>(p))
+            let params = p + FUNCTION_BYTES
+            let names = params + 32
+            let args = names + 24
+            let text = args + 24
+            put_bytes(text, "scan\0One\0Two\0ONE\0")
+            let f = NativeFunction {
+                name: text, kind: 3, argc: 3, args, result: 0, flags: DYNAMIC_SCHEMA, user: params,
+                scalar: 1, state_size: 8, init: 1, update: 1, combine: 0, finalize: 0, destroy: 1,
+            }
+            at<NativeFunction>(p).write(f)
+            for i in 0..3 { at<u64>(args + 8 * i).write(2) }
+            at<NativeDynamic>(params).write(NativeDynamic { positional: 1, names, user: 0, optional: 0 })
+            at<u64>(names + 8).write(text + 5)
+            at<u64>(names + 16).write(text + 9)
+            let scan = read_function(p, 0)?
+            assert scan.is_table() && scan.dynamic() && scan.positional == 1
+            assert scan.names == ["", "one", "two"]
+            at<u64>(names + 16).write(text + 13)
+            assert (try read_function(p, 0)) is .Err(.Message { what: "scan: duplicate table parameter one" })
+            at<NativeDynamic>(params).write(NativeDynamic { positional: 2, names, user: 0, optional: 2 })
+            put_bytes(text + 17, "Ä\0ä\0")
+            at<u64>(names).write(text + 17)
+            at<u64>(names + 16).write(text + 9)
+            let standard = read_function(p, 0)?
+            assert standard.optional == 2 && standard.names == ["ä", "one", "two"]
+            at<u64>(names + 16).write(text + 20)
+            assert (try read_function(p, 0)) is .Err(.Message { what: "scan: duplicate table parameter ä" })
+            at<NativeDynamic>(params).write(NativeDynamic { positional: 1, names, user: 0, optional: 8 })
+            assert (try read_function(p, 0)) is .Err(.Message { what: "scan: invalid table parameter list" })
+            at<NativeDynamic>(params).write(NativeDynamic { positional: 1, names: 0, user: 0, optional: 0 })
+            assert (try read_function(p, 0)) is .Err(.Message { what: "scan: invalid table parameter list" })
+            at<NativeDynamic>(params).write(NativeDynamic { positional: 3, names: 0, user: 0, optional: 0 })
+            assert read_function(p, 0)?.names == ["", "", ""]
+            f.result = 1
+            at<NativeFunction>(p).write(f)
+            assert (try read_function(p, 0)) is .Err(.Message { what: "scan: invalid dynamic table descriptor" })
+            f.result = 0
+            f.scalar = 0
+            at<NativeFunction>(p).write(f)
+            assert (try read_function(p, 0)) is .Err(.Message { what: "scan: invalid table callbacks" })
+        }
+    }
+}
+
+test "a present NULL is distinct from an omitted named parameter" {
+    let args: Vec<Column> = [Column { kind: 2, valid: [0], bits: [0] } for _ in 0..2]
+    check_presence(args, 2, 1)?
+    check_presence(args, 2, 3)?
+    assert (try check_presence(args, 2, 2)) is .Err(_)
+    assert (try check_presence(args, 2, 7)) is .Err(_)
+    check_presence(args, 1, 2)?
+    assert (try check_presence(args, 1, 1)) is .Err(_)
+    args[1].valid[0] = 1
+    assert (try check_presence(args, 2, 1)) is .Err(_)
+}
+
+test "overloads compare named parameters by name and type regardless of order" {
+    let a = Function {
+        name: "t", args: [2, 4, 5], result: 0, aggregate: false, flags: DYNAMIC_SCHEMA, address: 0,
+        positional: 1, names: ["", "a", "b"],
+    }
+    let b = a.clone()
+    b.names = ["", "B", "a"]
+    assert !same_signature(a, b)
+    b.args = [2, 5, 4]
+    assert same_signature(a, b)
+    b.names[1] = "c"
+    assert !same_signature(a, b)
+    b = a.clone()
+    b.positional = 2
+    b.names[1] = ""
+    assert !same_signature(a, b)
+}
+
+test "a bound schema owns its names and resolves a fresh registry on every bind" {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            let p = new_block(128)?
+            defer CallApi.free(at<u8>(p))
+            let columns = p + 24
+            let field = columns + 32
+            let text = field + FIELD_BYTES
+            put_bytes(text, "été 1\0été 2\0")
+            at<NativeShape>(p).write(NativeShape { kind: LIST, count: 1, fields: field })
+            at<NativeField>(field).write(NativeField { kind: 2, name: 0 })
+            at<NativeField>(columns).write(NativeField { kind: NESTED, name: text })
+            at<NativeField>(columns + FIELD_BYTES).write(NativeField { kind: 4, name: text + 8 })
+            let s = NativeSchema { count: 2, columns, type_count: 1, types: p }
+            let actual = read_schema(s, "scan")?
+            put_bytes(text + 8, "été 1\0")
+            assert (try read_schema(s, "scan")) is .Err(.Message { what: "scan: duplicate table column été 1" })
+            assert actual.fields[1].name == "été 2"
+            at<NativeField>(field).write(NativeField { kind: NESTED, name: 0 })
+            assert (try read_schema(s, "scan")) is .Err(.Message { what: "cycle in nested extension types" })
+            let expected = TableSchema {
+                fields: [Field { name: "été 1", kind: NESTED + 1 }, Field { name: "été 2", kind: 4 }],
+                shapes: [list_shape(4), list_shape(2)],
+            }
+            assert same_schema(expected, actual)
+            expected.shapes[1].fields[0].kind = 5
+            assert !same_schema(expected, actual)
+        }
+    }
+}
+
+test "a table rebind must preserve the spelling of nested result fields" {
+    let a = TableSchema {
+        fields: [Field { name: "entry", kind: NESTED }],
+        shapes: [Shape { kind: STRUCT, fields: [Field { name: "Item", kind: 2 }] }],
+    }
+    let b = a.clone()
+    b.shapes[0].fields[0].name = "item"
+    assert !same_schema(a, b)
+    assert same_type(a.shapes, NESTED, b.shapes, NESTED)
+}

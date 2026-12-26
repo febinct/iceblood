@@ -270,6 +270,12 @@ def main():
             "select native_total(duck_shift(i)) from range(5) t(i)", [(15,)])
         print("ok DuckDB adapter", flush=True)
 
+        from duck_nested_v2 import checks as nested_checks
+        from duck_table_v2 import checks as table_checks
+
+        nested_checks(binary, bridge, args.duckdb_include, folder)
+        table_checks(binary, bridge, args.duckdb_include, folder)
+
 
 if __name__ == "__main__":
     main()

@@ -8,7 +8,7 @@ pub fn extension_conflict(name: str) -> bool {
     if n == COLLATE_NAME || n == "bignum_of_all" { return true }
     for item in functions() { if same_name(n, item) { return true } }
     for item in table_functions() { if same_name(n, item) { return true } }
-    if is_file_view(n) || is_json_reader(n) || catalog_view(n) is .Some(_) || n is "duckdb_functions" | "parquet_bloom_probe" { return true }
+    if is_file_view(n) || sql.is_json_reader(n) || catalog_view(n) is .Some(_) || n is "duckdb_functions" | "parquet_bloom_probe" { return true }
     if shape_called(n, 0, .Null) is .Some(_) || macro_named(n) is .Some(_) || list_statistic(n) is .Some(_) || metric_named(n) is .Some(_) { return true }
     if is_aggregate(sql.Call { name: n.clone(), at: 0, args: [] }) || is_user(n) || sql.takes_lambda(n) { return true }
     for s in exec.SPREADS { if n == "array_$s" || n == "list_$s" { return true } }
@@ -32,7 +32,7 @@ priv enum ExtensionKind {
 }
 
 priv fn extension_kind(extensions: Vec<extension.Function>, name: str) -> ExtensionKind {
-    for f in extensions { if f.fields.len() == 0 && same_name(f.name, name) { return if f.aggregate { .Aggregate } else { .Scalar } } }
+    for f in extensions { if !f.is_table() && same_name(f.name, name) { return if f.aggregate { .Aggregate } else { .Scalar } } }
     .Absent
 }
 
@@ -77,12 +77,30 @@ priv fn extension_value_cost(x: exec.Ex, kind: u64) -> Option<u64> {
     .Some((step << 32) + precision)
 }
 
-priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function) -> Option<u64> {
-    if args.len() != f.args.len() { return .None }
+/// SQL supplies positional arguments followed by named ones in any order.
+priv fn extension_slot(f: extension.Function, i: u64, positional: u64, names: Vec<str>) -> Option<u64> {
+    if i < positional { return .Some(i) }
+    for j in 0..f.names.len() {
+        if f.names[j].len() > 0 && same_name(f.names[j], names[i - positional]) { return .Some(j) }
+    }
+    .None
+}
+
+priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, names: Vec<str>) -> Option<u64> {
+    let positional: u64 = args.len() - names.len()
+    if f.dynamic() {
+        if positional > f.positional || args.len() > f.args.len() { return .None }
+    } else if names.len() != 0 || args.len() != f.args.len() { return .None }
     let cost: u64 = 0
+    let present: u64 = 0
     for i in 0..args.len() {
+        let j: u64 = extension_slot(f, i, positional, names)?
+        // A standard argument can be given by position or by name, once.
+        let bit: u64 = 1u64 << j
+        if present & bit != 0 { return .None }
+        present |= bit
         if args[i].typ == .Null { continue }
-        let kind: u64 = f.args[i]
+        let kind: u64 = f.args[j]
         if kind < extension.NESTED {
             cost += extension_value_cost(args[i], kind)?
         } else {
@@ -90,18 +108,22 @@ priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function) -> 
             cost += extension_part_cost(b.shapes[k.to_u64()], 0, f.shapes, kind)?
         }
     }
+    if f.dynamic() {
+        let required: u64 = if f.args.len() == 64 { std.u64.MAX } else { (1u64 << f.args.len()) - 1 }
+        if (present | f.optional) & required != required { return .None }
+    }
     .Some(cost)
 }
 
-/// Returns the descriptor's index, converting the arguments only once the overload is known.
-priv fn resolve_extension(mut b: Binder, name: str, at: u64, table: bool, mut args: Vec<exec.Ex>) -> u64 fails { exec.Error } {
+/// The descriptor and supplied-argument mask. Convert only once the overload is known.
+priv fn resolve_extension(mut b: Binder, name: str, at: u64, table: bool, mut args: Vec<exec.Ex>, names: Vec<str> = []) -> (u64, u64) fails { exec.Error } {
     let best: Option<u64> = .None
     let least: u64 = std.u64.MAX
     let tied: bool = false
     for i in 0..b.extensions.len() {
         let f: view extension.Function = b.extensions[i]
-        if table != (f.fields.len() > 0) || !same_name(name, f.name) { continue }
-        let .Some(cost) = extension_cost(b, args, f) else { continue }
+        if table != f.is_table() || !same_name(name, f.name) { continue }
+        let .Some(cost) = extension_cost(b, args, f, names) else { continue }
         if cost == least { tied = true }
         if cost < least { best = .Some(i); least = cost; tied = false }
     }
@@ -110,6 +132,20 @@ priv fn resolve_extension(mut b: Binder, name: str, at: u64, table: bool, mut ar
         fail at_error(at, "no overload of $name takes (${std.text.join(types, ", ")})")
     }
     if tied { fail at_error(at, "ambiguous call to $name, cast its arguments to select an overload") }
+    let present: u64 = 0
+    if b.extensions[k].dynamic() {
+        let f: view extension.Function = b.extensions[k]
+        let positional: u64 = args.len() - names.len()
+        let supplied = std.mem.take(mut args)
+        for _ in f.args { args.push(exec.Ex.null(.Null)) }
+        let i: u64 = 0
+        for a in move supplied {
+            let .Some(j) = extension_slot(f, i, positional, names) else { fail at_error(at, "unknown argument to $name") }
+            args[j] = move a
+            present |= 1u64 << j
+            i += 1
+        }
+    }
     for i in 0..args.len() {
         let kind: u64 = b.extensions[k].args[i]
         if kind < extension.NESTED { args[i] = cast(args[i].clone(), exec.extension_type(kind))? }
@@ -118,13 +154,13 @@ priv fn resolve_extension(mut b: Binder, name: str, at: u64, table: bool, mut ar
             args[i] = become(mut b, args[i], parts)?
         }
     }
-    k
+    (k, present)
 }
 
 priv fn extension_scalar(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
     let args: Vec<exec.Ex> = bind_all(mut b, c.args)?
     let collation = collation_of(args)?
-    let k: u64 = resolve_extension(mut b, c.name, c.at, false, mut args)?
+    let (k, _) = resolve_extension(mut b, c.name, c.at, false, mut args)?
     let seed: i64 = if b.extensions[k].flags & 2 != 0 { seed_at(mut b, c.at) } else { 0 }
     let t: exec.Type = extension_result(mut b, k, collation)?
     let f: view extension.Function = b.extensions[k]
@@ -138,7 +174,7 @@ priv fn extension_group(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Erro
     if b.calls[top].refuse.len() > 0 { fail at_error(c.at, "${c.name} can't be used in ${b.calls[top].refuse}") }
     let args: Vec<exec.Ex> = bind_inner(mut b, c.args)?
     let collation = collation_of(args)?
-    let k: u64 = resolve_extension(mut b, c.name, c.at, false, mut args)?
+    let (k, _) = resolve_extension(mut b, c.name, c.at, false, mut args)?
     let filter: Vec<exec.Ex> = []
     for e in bind_inner(mut b, c.filter)? { truth(mut b, e)?.conjuncts(mut filter) }
     let t: exec.Type = extension_result(mut b, k, collation)?

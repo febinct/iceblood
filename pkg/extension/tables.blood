@@ -3,6 +3,7 @@ namespace extension
 
 priv fn raw_open_table(address: u64, args: Vec<Column>) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
+    if f.flags & DYNAMIC_SCHEMA != 0 { fail .Message { what: "dynamic table requires a bound schema" } }
     check_arguments(f, args, 1)?
     f.user = at<NativeTable>(f.user).read().user
     start_state(f, args, 1)?
@@ -11,13 +12,36 @@ priv fn raw_open_table(address: u64, args: Vec<Column>) -> u64 needs { CallApi, 
 priv fn raw_table_destroy(address: u64, state: u64) needs { CallApi, std.Unsafe } {
     if state == 0 { return }
     let f: NativeFunction = at<NativeFunction>(address).read()
-    f.user = at<NativeTable>(f.user).read().user
+    if f.flags & DYNAMIC_SCHEMA != 0 {
+        let cursor = std.hot.box_into_inner<DynamicCursor>(state)
+        destroy_state_for_table(f, cursor.state)
+    } else { destroy_state_for_table(f, state) }
+}
+
+priv fn destroy_state_for_table(function: NativeFunction, state: u64) needs { CallApi, std.Unsafe } {
+    let f = function
+    f.user = if f.flags & DYNAMIC_SCHEMA != 0 { at<NativeDynamic>(f.user).read().user } else { at<NativeTable>(f.user).read().user }
     destroy_state(f, state)
 }
 
-priv fn raw_next_table(address: u64, state: u64, capacity: u64, most: u64) -> (Vec<Column>, u64) needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_next_table(address: u64, state: u64, capacity: u64, most: u64) -> Value needs { CallApi, std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
-    let table: NativeTable = at<NativeTable>(f.user).read()
+    if f.flags & DYNAMIC_SCHEMA == 0 {
+        return .Rows(table_batch(f, at<NativeTable>(f.user).read(), [], state, capacity, most)?)
+    }
+    let (lease, cursor) = hold_cursor(state)?
+    defer std.hot.box_restore(move lease, move cursor)
+    f.result = cursor.schema.fields.len()
+    let t = NativeTable { columns: 0, user: at<NativeDynamic>(f.user).read().user }
+    let (cols, scratch) = table_batch(f, t, cursor.schema.fields, cursor.state, capacity, most)?
+    for c in mut cols {
+        let n: u64 = c.valid.len()
+        if c.kind >= NESTED { check_packed_in(cursor.schema.shapes, mut c, n, "result", scratch)? }
+    }
+    .CheckedRows(move cols)
+}
+
+priv fn table_batch(f: NativeFunction, table: NativeTable, fields: Vec<Field>, state: u64, capacity: u64, most: u64) -> (Vec<Column>, u64) needs { CallApi, std.Unsafe } fails { Error } {
     let size: u64 = FRAME_BYTES + f.result * VECTOR_BYTES
     // At most 16 data bytes and 8 bytes of padded validity per slot.
     if capacity == 0 || capacity > (std.i64.MAX.to_u64() - size) / (24 * f.result) {
@@ -29,9 +53,9 @@ priv fn raw_next_table(address: u64, state: u64, capacity: u64, most: u64) -> (V
     output_room(mut left, f.result * VECTOR_BYTES, true)?
     let vectors: Vec<NativeVector> = Vec.with_capacity(f.result)
     for i in 0..f.result {
-        let field: NativeField = at<NativeField>(table.columns + i * FIELD_BYTES).read()
-        vectors.push(vector_at(field.kind, size, capacity))
-        size += slots_size(field.kind, capacity)
+        let kind: u64 = if fields.len() == 0 { at<NativeField>(table.columns + i * FIELD_BYTES).read().kind } else { fields[i].kind }
+        vectors.push(vector_at(kind, size, capacity))
+        size += slots_size(kind, capacity)
     }
     output_room(mut left, size, true)?
     let p: u64 = new_block(size)?

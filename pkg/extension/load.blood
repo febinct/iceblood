@@ -150,18 +150,22 @@ priv fn table_fields(f: NativeFunction, name: str, types: u64) -> Vec<Field> nee
     if f.result == 0 || f.result > 1024 { fail .Message { what: "$name: invalid table column count" } }
     if !valid_array(f.user, 16) { fail .Message { what: "$name: invalid table schema" } }
     let table: NativeTable = at<NativeTable>(f.user).read()
-    if !valid_array(table.columns, f.result * FIELD_BYTES) { fail .Message { what: "$name: invalid table schema" } }
+    read_fields(table.columns, f.result, name, types, false)?
+}
+
+priv fn read_fields(columns: u64, count: u64, name: str, types: u64, quoted: bool) -> Vec<Field> needs { std.Unsafe } fails { Error } {
+    if !valid_array(columns, count * FIELD_BYTES) { fail .Message { what: "$name: invalid table schema" } }
     let fields: Vec<Field> = []
-    for i in 0..f.result {
-        let c: NativeField = at<NativeField>(table.columns + i * FIELD_BYTES).read()
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..count {
+        let c: NativeField = at<NativeField>(columns + i * FIELD_BYTES).read()
         let label: str = descriptor_text(c.name, "table column name") catch { Error.Message { what } =>
             fail .Message { what: "$name: invalid table column name: $what" }
         }
-        if !identifier(label) { fail .Message { what: "$name: invalid table column name $label" } }
+        if !quoted && !identifier(label) { fail .Message { what: "$name: invalid table column name $label" } }
         let lower: str = std.text.ascii_lower_str(label)
-        for field in fields {
-            if std.text.ascii_lower_str(field.name) == lower { fail .Message { what: "$name: duplicate table column $label" } }
-        }
+        if seen.contains(lower) { fail .Message { what: "$name: duplicate table column $label" } }
+        seen.insert(move lower, true)
         fields.push(Field { name: move label, kind: checked_type(c.kind, name, types)? })
     }
     move fields
@@ -174,7 +178,8 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
     if f.kind < 1 || f.kind > 3 { fail .Message { what: "$name: unsupported extension function kind" } }
     let aggregate: bool = f.kind == 2
     let table: bool = f.kind == 3
-    let allowed: u64 = if table { 8 } else if aggregate { 9 } else { 11 }
+    let dynamic: bool = f.flags & DYNAMIC_SCHEMA != 0
+    let allowed: u64 = if table { 8 | DYNAMIC_SCHEMA } else if aggregate { 9 } else { 11 }
     if (f.flags & allowed) != f.flags { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
     if aggregate || table {
         if f.state_size == 0 || f.state_size > std.i64.MAX.to_u64() {
@@ -185,19 +190,21 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
         if f.update == 0 { fail .Message { what: "$name: missing update callback" } }
         if table {
             if f.destroy == 0 { fail .Message { what: "$name: missing destroy callback" } }
-            if f.combine != 0 || f.finalize != 0 || f.scalar != 0 { fail .Message { what: "$name: invalid table callbacks" } }
+            if f.combine != 0 || f.finalize != 0 || (f.scalar != 0) != dynamic { fail .Message { what: "$name: invalid table callbacks" } }
         } else {
             if f.combine == 0 { fail .Message { what: "$name: missing combine callback" } }
             if f.finalize == 0 { fail .Message { what: "$name: missing finalize callback" } }
         }
     } else if f.scalar == 0 { fail .Message { what: "$name: missing scalar callback" } }
-    if f.argc > 16 { fail .Message { what: "$name: more than 16 arguments" } }
+    if dynamic && f.argc > 64 { fail .Message { what: "$name: more than 64 table arguments" } }
+    if !dynamic && f.argc > 16 { fail .Message { what: "$name: more than 16 arguments" } }
     if f.argc > 0 && !valid_array(f.args, f.argc * 8) { fail .Message { what: "$name: invalid argument types" } }
     let args: Vec<u64> = []
     for i in 0..f.argc { args.push(checked_type(at<u64>(f.args + i * 8).read(), name, types)?) }
-    let fields: Vec<Field> = if table { table_fields(f, name, types)? } else { [] }
+    let (positional, optional, names): (u64, u64, Vec<str>) = if dynamic { parameters(f, name)? } else { (f.argc, 0, []) }
+    let fields: Vec<Field> = if table && !dynamic { table_fields(f, name, types)? } else { [] }
     let result: u64 = if table { f.result } else { checked_type(f.result, name, types)? }
-    Function { name: move name, args: move args, result, aggregate, fields: move fields, flags: f.flags, address }
+    Function { name: move name, args: move args, result, aggregate, fields: move fields, positional, optional, names: move names, flags: f.flags, address }
 }
 
 priv fn read_module(handle: u64, descriptor: u64) -> Module needs { std.Unsafe } fails { Error } {

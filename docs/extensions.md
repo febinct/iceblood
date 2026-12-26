@@ -17,7 +17,7 @@ library. SQL cannot load native code, and the server and MCP commands do not acc
   descriptors, batch layout, output ownership and aggregate lifecycle. Export `iceblood_extension_init_v1` with
   C linkage and default visibility. Keep the descriptors and callback data live until shutdown.
 
-Functions take up to 16 positional arguments. Names are case-insensitive ASCII identifiers. Overloads may differ by argument type or arity.
+Functions take up to 16 positional arguments, except for dynamic tables, which accept up to 64 arguments. Names are case-insensitive ASCII identifiers. Overloads may differ by argument type or arity.
 Duplicate signatures, overloads of different function kinds and built-in name collisions fail at startup.
 Use explicit casts to resolve ambiguous calls.
 
@@ -80,7 +80,7 @@ The query memory budget can impose a smaller limit.
 
 ## Table functions
 
-A table function declares a fixed schema for each overload. Each scan owns a separate cursor.
+By default, a table function declares a fixed schema for each overload. Each scan owns a separate cursor.
 Pass positional expressions, including typed NULLs and columns from earlier tables. A table reference can have its own table and column aliases. For example, the Blood example
 loaded with `--extension ./blood_example.so=row-` supplies this query.
 
@@ -110,7 +110,7 @@ order by n, i
 Direct table arguments cannot contain subqueries or volatile expressions. Correlated RIGHT and FULL
 joins are unsupported. A correlated CTE runs per reference even with a materialization hint.
 
-For C, see [the table fixture](../tests/extensions/tables.c). Set `kind = IB_TABLE`, set `result` to the number
+For fixed schemas in C, see [the table fixture](../tests/extensions/tables.c). Set `kind = IB_TABLE`, set `result` to the number
 of columns (1 through 1,024) and point `user` at an `ib_table` with an array of named fields. The callbacks
 receive the table's own user pointer. Column names are unique case-insensitive ASCII identifiers.
 
@@ -119,6 +119,25 @@ receive the table's own user pointer. Column names are unique case-insensitive A
    rows produced. A short batch continues the scan. Zero ends it. The host copies variable-length results
    before invoking the optional per-call release hook.
 3. After successful initialization, `destroy` runs once, including on errors, cancellation and early LIMIT.
+
+### Tables with a schema determined by arguments
+
+In C, set `kind = IB_TABLE`, `flags = IB_DYNAMIC_SCHEMA`, `result = 0` and point `user` at an
+`ib_dynamic_table`. Declare positional slots first. Give a positional slot a name to let callers
+supply it by name as well. All remaining slots require names. Mark optional slots in the
+`optional` bit mask. Arguments must be constant and cannot call scalar extensions. Use a fixed
+schema for correlated calls.
+
+The `scalar` callback describes the result during planning without opening a cursor. The `init`
+callback binds again when execution opens the cursor. Both receive one row of arguments and a
+64-bit presence mask through `other`. A clear bit means the argument was omitted and the
+callback should supply its default. An explicit NULL has its bit set.
+
+Return an `ib_table_schema` through `out` in both callbacks. Nested type indexes refer to that
+schema's own type array. Iceblood copies the schema before release and compares column order,
+names and complete types at open. A mismatch closes the cursor and fails the query. Separate
+executions of a prepared statement can return different schemas. Fetch and destroy work as
+for fixed schemas.
 
 ## Parallel callbacks
 
@@ -132,7 +151,25 @@ for serial operation. There is no thread affinity. An opted-in callback can over
 including one from the same library. Synchronize shared data and release hooks accordingly. Cancellation
 waits for in-flight native callbacks to return.
 
-## DuckDB C API v2
+## DuckDB C extensions
+
+Both adapters support scalar, aggregate and table functions. They translate LIST, STRUCT and MAP
+values recursively, including NULL children, empty containers and the native leaf types above.
+Fixed-size ARRAY, GEOMETRY and custom logical types are outside this subset. The adapters implement
+selected value constructors and conversions. Extensions that need arbitrary DuckDB casts or string
+formatting of nested or temporal values can fail.
+
+Table functions use the dynamic schema contract above. The adapters scan with one worker and
+request all columns. Iceblood applies filters and projections. When a DuckDB chunk exceeds the
+requested capacity, the adapter keeps the remaining rows for the next fetch.
+
+A `DuckDB partial` warning names a skipped signature. Other unsupported registrations can prevent
+the entire extension from loading. Calls to services such as executing or preparing SQL, installing
+replacement scans, registering COPY functions or defining macros can fail at startup or during a
+query. Test the functions you intend to use. C++ binaries and unstable C extensions built for
+DuckDB 1.x require different runtimes.
+
+### DuckDB C API v2
 
 The optional adapter builds on Linux and macOS. Use the official
 [DuckDB 2.0.1 headers](https://github.com/duckdb/duckdb/tree/v2.0.1/src/include) or the
@@ -150,14 +187,14 @@ This returns `NWBK` with the Linux ARM64 community build of `iban` for DuckDB 2.
 which determines the entry point. Verify the binary in the matching DuckDB installation before loading it.
 
 The adapter accepts packaged `C_STRUCT_UNSTABLE` v2 extensions matching the host platform and the adapter's header
-version. It implements fixed scalar and aggregate signatures, primitive types, flat vector access, validity,
-strings, scratch chunks and basic function metadata. Standard parameters are passed positionally. Registration
-of unsupported features can prevent the entire extension from loading, even if some functions use only supported
-types. Examples include table functions, macros, nested and custom types, and scalar bind or worker initialization.
-Single-cell value APIs and constant result vectors are outside this subset. C++ binaries and unstable C extensions built for
-DuckDB 1.x require different runtimes.
+version. Table parameters may be positional only, named only or both. A default value must already
+have its declared type. The adapter accepts partition and progress declarations but does not use
+them to schedule scans. Scalar and aggregate parameters are positional. In a module with tables,
+the adapter skips scalar and aggregate signatures with named-only parameters, defaults or ANY
+inputs and prints a partial registration warning. Variadic parameters and scalar bind or worker
+initialization callbacks remain unsupported.
 
-## DuckDB stable C API v1
+### DuckDB stable C API v1
 
 Build the separate adapter with DuckDB 2.0.1's `duckdb.h` and `duckdb_extension.h`. It accepts packaged
 `C_STRUCT` binaries for API versions 1.2.0 through 1.5.6 on the same platform. The version here identifies
@@ -170,17 +207,16 @@ make -C extensions/duckdb/v1 DUCKDB_INCLUDE=/path/to/duckdb/src/include
 ```
 
 This returns `89283082a0fffff` with the Linux ARM64 community build of `h3`. The adapter splits batches at
-2,048 rows. TINYINT, SMALLINT, UTINYINT and USMALLINT use INTEGER arguments, UINTEGER uses BIGINT and
+2,048 rows. For top-level scalar and aggregate arguments, TINYINT, SMALLINT, UTINYINT and USMALLINT use INTEGER arguments, UINTEGER uses BIGINT and
 FLOAT uses DOUBLE. A narrowing conversion can fail at execution. Overloads that become indistinguishable
 fail at startup. Overload selection uses these wider types. Cast to BIGINT explicitly to avoid selecting
 a narrow integer overload for an INTEGER argument. Aggregate state size must be fixed at registration.
 Aggregate updates receive nullable rows after FILTER. Default scalars receive mixed batches and propagate NULLs.
 
-A `DuckDB partial` warning names each skipped table function, variadic or aliased signature, or unsupported argument
-or result type. For example, H3 cell lookup works and functions returning lists are omitted. At least one
-scalar or aggregate must register. Calls into unsupported services such as executing SQL, preparing statements
-or adding a replacement scan fail with the API name. These calls can occur at startup or during a query.
-A successful load alone does not establish that a function works.
+Table arguments and nested children retain their declared widths. The adapter skips unsupported
+signatures, including variadic functions and unsupported argument or result types. At least one
+function must register. To check a list result with the same H3 library, run
+`select len(h3_get_res0_cells())` and expect 122 cells.
 
 ## Verification
 
@@ -200,5 +236,6 @@ python3 tests/extensions/check.py ./iceblood ./target/duckdb.so /path/to/duckdb/
 python3 tests/extensions/check_v1.py ./iceblood ./target/duckv1.so /path/to/duckdb/src/include
 ```
 
-Each test compiles one C extension against DuckDB's headers, packages it once and runs the same file in both engines.
+The runners compile and package each C fixture once and run the same binary in both engines.
+They compare nested results and table scans, then check Iceblood-specific error and cleanup paths.
 Only the test's in-memory DuckDB connection accepts the locally built unsigned fixture.

@@ -2,6 +2,7 @@
 #define IB_DUCKDB_BRIDGE_H
 
 #include "iceblood_extension.h"
+#include "shapes.h"
 
 /* Use the official vtable, without redirecting field names to the global
    duckdb_ext_api that lives inside a loadable DuckDB extension. */
@@ -11,6 +12,7 @@
 
 typedef struct {
     ib_function desc;
+    ib_registry *registry;
     duckdb_v2_context_handle context;
     duckdb_v2_opaque user;
     duckdb_v2_scalar_function_exec_callback_fn exec;
@@ -39,8 +41,8 @@ DUCKDB_V2_ERROR ib_duck_error(duckdb_v2_error_info_handle *err, const char *mess
 DUCKDB_V2_ERROR ib_duck_propagate(duckdb_v2_error_info_handle *err, duckdb_v2_error_info_handle *source);
 int32_t ib_duck_finish(ib_call *call, duckdb_v2_error_info_handle *err);
 
-duckdb_v2_logical_type_handle ib_duck_type(uint64_t ib_type);
-uint64_t ib_duck_type_id(duckdb_v2_logical_type_handle type);
+DUCKDB_V2_ERROR ib_duck_unsupported(duckdb_v2_error_info_handle *err, const char *message);
+bool ib_duck_same_identifier(duckdb_v2_identifier_t a, duckdb_v2_identifier_t b);
 
 void ib_duck_vectors_api(duckdb_ext_api_v2 *api);
 void ib_duck_aggregates_api(duckdb_ext_api_v2 *api);

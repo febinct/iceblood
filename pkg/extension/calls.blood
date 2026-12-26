@@ -233,19 +233,17 @@ priv fn check_arguments(f: NativeFunction, args: Vec<Column>, count: u64) needs 
     }
 }
 
-/// Only scalar and finalize have an output. The others return an empty column.
-priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>) -> Column needs { CallApi, std.Unsafe } fails { Error } {
-    let output: bool = room is .Some(_)
-    let head: u64 = FRAME_BYTES
-    let data: u64 = head + (args.len() + (if output { 1 } else { 0 })) * VECTOR_BYTES
-    let payload: u64 = data + (if output { slots_size(f.result, count) } else { 0 })
+/// Keep variable-length inputs alive through release, including when a
+/// returned field name or result string borrows bytes from an argument.
+priv fn arguments(args: Vec<Column>, count: u64, head: u64, output: u64) -> (u64, u64) needs { CallApi, std.Unsafe } fails { Error } {
+    let data: u64 = head + (args.len() + (if output != 0 { 1 } else { 0 })) * VECTOR_BYTES
+    let payload: u64 = data + (if output != 0 { slots_size(output, count) } else { 0 })
     let bytes: u64 = 0
     for c in args {
         payload += slots_size(c.kind, count)
         for s in c.texts { bytes += s.len() }
     }
     let p: u64 = new_block(payload + bytes)?
-    defer CallApi.free(at<u8>(p))
     let vectors: u64 = p + head
     let cursor: u64 = p + data
     let next: u64 = p + payload
@@ -255,6 +253,15 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
         write_argument(v, args[i], mut next)
         cursor += slots_size(v.kind, count)
     }
+    (p, cursor)
+}
+
+/// Only scalar and finalize have an output. The others return an empty column.
+priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+    let output: bool = room is .Some(_)
+    let (p, cursor) = arguments(args, count, FRAME_BYTES, if output { f.result } else { 0 })?
+    defer CallApi.free(at<u8>(p))
+    let vectors: u64 = p + FRAME_BYTES
     let result: u64 = if output { vectors + args.len() * VECTOR_BYTES } else { 0 }
     let out: NativeVector = vector_at(f.result, cursor, count)
     if output { at<NativeVector>(result).write(out) }

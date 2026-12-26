@@ -1,0 +1,136 @@
+/// Tables whose result columns depend on the argument values. Describe
+/// borrows a schema for planning. Init binds again for each execution.
+namespace extension
+
+priv const DYNAMIC_SCHEMA: u64 = 16
+priv const SCHEMA_BYTES: u64 = 32
+
+@repr(C) @derive(Copy)
+priv struct NativeDynamic { priv positional: u64, priv names: u64, priv user: u64, priv optional: u64 }
+
+@repr(C) @derive(Copy)
+priv struct NativeSchema { priv count: u64, priv columns: u64, priv type_count: u64, priv types: u64 }
+
+priv fn parameters(f: NativeFunction, name: str) -> (u64, u64, Vec<str>) needs { std.Unsafe } fails { Error } {
+    if f.result != 0 || !valid_array(f.user, 32) { fail .Message { what: "$name: invalid dynamic table descriptor" } }
+    let t = at<NativeDynamic>(f.user).read()
+    if t.positional > f.argc || f.argc < 64 && t.optional >> f.argc != 0 || (t.names != 0 || t.positional < f.argc) && !valid_array(t.names, f.argc * 8) {
+        fail .Message { what: "$name: invalid table parameter list" }
+    }
+    let names: Vec<str> = []
+    for i in 0..f.argc {
+        let p: u64 = if t.names == 0 { 0 } else { at<u64>(t.names + 8 * i).read() }
+        if i < t.positional && p == 0 {
+            names.push("")
+        } else {
+            let key = std.text.lower(descriptor_text(p, "table parameter name")?)
+            if names.contains(key) { fail .Message { what: "$name: duplicate table parameter $key" } }
+            names.push(move key)
+        }
+    }
+    (t.positional, t.optional, move names)
+}
+
+/// The registry is local to this bind, including tags identical to an
+/// argument tag. Charge repeated column types before the binder expands them.
+priv fn read_schema(s: NativeSchema, name: str) -> TableSchema needs { std.Unsafe } fails { Error } {
+    if s.count == 0 || s.count > 1024 { fail .Message { what: "$name: invalid table column count" } }
+    let left: u64 = MAX_SCHEMA_BYTES
+    let expanded: Vec<u64> = []
+    let shapes: Vec<Shape> = if s.type_count == 0 { [] } else {
+        read_types(NativeTypes { count: s.type_count, types: s.types }, mut left, mut expanded)?
+    }
+    let fields = read_fields(s.columns, s.count, name, shapes.len(), true)?
+    for field in fields {
+        let bytes: u64 = if field.kind >= NESTED { expanded[field.kind - NESTED] } else { 128 }
+        schema_room(mut left, field.name.len() + bytes)?
+    }
+    TableSchema { fields: move fields, shapes: move shapes }
+}
+
+priv fn same_schema(a: TableSchema, b: TableSchema) -> bool {
+    if a.fields.len() != b.fields.len() { return false }
+    for i in 0..a.fields.len() {
+        if a.fields[i].name != b.fields[i].name || !same_type(a.shapes, a.fields[i].kind, b.shapes, b.fields[i].kind, true) { return false }
+    }
+    true
+}
+
+priv fn check_presence(args: Vec<Column>, optional: u64, present: u64) fails { Error } {
+    if args.len() < 64 && present >> args.len() != 0 { fail .Message { what: "invalid table argument mask" } }
+    for i in 0..args.len() {
+        if (present >> i) & 1 == 0 && ((optional >> i) & 1 == 0 || args[i].valid[0] != 0) {
+            fail .Message { what: "missing table argument" }
+        }
+    }
+}
+
+priv fn bind_schema(f: NativeFunction, args: Vec<Column>, present: u64, state: u64, mut initialized: bool) -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
+    if f.flags & DYNAMIC_SCHEMA == 0 { fail .Message { what: "expected a dynamic extension table" } }
+    check_arguments(f, args, 1)?
+    let t = at<NativeDynamic>(f.user).read()
+    check_presence(args, t.optional, present)?
+    let head: u64 = FRAME_BYTES + SCHEMA_BYTES + 8
+    let (p, _) = arguments(args, 1, head, 0)?
+    defer CallApi.free(at<u8>(p))
+    let out: u64 = p + FRAME_BYTES
+    let other: u64 = out + SCHEMA_BYTES
+    at<u64>(other).write(present)
+    at<NativeCall>(p).write(NativeCall {
+        count: 1, argc: f.argc, args: if f.argc == 0 { 0 } else { p + head },
+        out, state, other, user: t.user, error: p + CALL_BYTES,
+    })
+    let status: i32 = CallApi.invoke(if state == 0 { f.scalar } else { f.init }, p)
+    let done = at<NativeCall>(p).read()
+    defer { if done.release != 0 { CallApi.release(done.release, done.owner) } }
+    if status != 1 { fail call_error(p + CALL_BYTES) }
+    initialized = state != 0
+    if done.out != out { fail .Message { what: "extension replaced its table schema" } }
+    read_schema(at<NativeSchema>(out).read(), descriptor_text(f.name, "function name")?)?
+}
+
+/// Only an open cursor owns native state. Keep the copied registry beside
+/// it to validate batches even if init assigned different type indices.
+priv struct DynamicCursor {
+    priv state: u64,
+    priv schema: TableSchema,
+}
+
+priv fn raw_open_dynamic(address: u64, args: Vec<Column>, present: u64) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+    let f = at<NativeFunction>(address).read()
+    let p = new_block(FRAME_BYTES + f.state_size)?
+    let state: u64 = p + FRAME_BYTES
+    let initialized: bool = false
+    errdefer {
+        if initialized { destroy_state_for_table(f, state) }
+        else { CallApi.free(at<u8>(p)) }
+    }
+    let schema = bind_schema(f, args, present, state, mut initialized)?
+    match std.hot.try_box_new_shared<DynamicCursor>(DynamicCursor { state, schema: move schema }) {
+        .Ok(key) => key,
+        .Err(_) => fail .Message { what: "too many dynamic table cursors" },
+    }
+}
+
+priv fn hold_cursor(key: u64) -> (std.hot.BoxLease<DynamicCursor>, DynamicCursor) fails { Error } {
+    match std.hot.try_box_lease<DynamicCursor>(key, std.hot.box_key<DynamicCursor>()) {
+        .Claimed(pair) => move pair,
+        .Busy => fail .Message { what: "extension table cursor in use" },
+        .Invalid => fail .Message { what: "invalid extension table cursor" },
+    }
+}
+
+pub fn describe_table(address: u64, args: Vec<Column>, present: u64, most: u64) -> TableSchema fails { Error } {
+    let .Schema(schema) = send_call(.Describe, address, 0, present, args, 1, most)? else { fail .Message { what: "missing table schema" } }
+    move schema
+}
+
+pub fn open_dynamic(address: u64, args: Vec<Column>, present: u64, schema: TableSchema, most: u64) -> u64 fails { Error } {
+    let .Started(key) = send_call(.OpenDynamic, address, 0, present, args, 1, most)? else { fail .Message { what: "missing table state" } }
+    errdefer destroy(address, key)
+    let (lease, cursor) = hold_cursor(key)?
+    let same: bool = same_schema(cursor.schema, schema)
+    std.hot.box_restore(move lease, move cursor)
+    if !same { fail .Message { what: "extension table schema changed between describe and init" } }
+    key
+}

@@ -1,9 +1,7 @@
 """Run one stable DuckDB C extension in DuckDB 2.0.1 and Iceblood."""
 
 import argparse
-import json
 from pathlib import Path
-import subprocess
 import tempfile
 
 import duckdb
@@ -23,6 +21,10 @@ def package(path, platform, version):
 
 def checks(run):
     common(run, "legacy")
+    run("select legacy_list([1::bigint, null, -3])[3] as n, legacy_list([1::bigint, null])[2] as missing, "
+        "length(legacy_list([]::bigint[])) as empty, legacy_list(null::bigint[]) is null as absent",
+        [(-3, None, 0, True)])
+    run("select n from legacy_empty()", [])
     run("select sum(legacy_constant(i)) from range(4099) t(i)", [(4099 * 42,)])
     run("select legacy_rows(x), legacy_rows(x) filter(where x is not null) "
         "from (values (1::bigint), (null), (2)) t(x)", [(3, 2)])
@@ -39,14 +41,6 @@ def checks(run):
     run("select legacy_total(legacy_shift(case when i in (63, 64, 65, 2047, 2048) "
         "then null else i end)) from range(8193) t(i)",
         [(sum(42 if i in (63, 64, 65, 2047, 2048) else i + 2 for i in range(8193) if i != 3),)])
-
-
-def partial_registration(binary, plugin):
-    p = subprocess.run([binary, "--no-init", "--mode", "json", "--extension", plugin,
-                        "select legacy_shift(5::bigint) as n"], text=True, capture_output=True, timeout=30)
-    skipped = any("DuckDB partial:" in line and "legacy_empty" in line for line in p.stderr.splitlines())
-    if p.returncode or not skipped or json.loads(p.stdout) != [{"n": 7}]:
-        raise AssertionError(f"expected skipped table and working scalar\n{p.stderr}\n{p.stdout}")
 
 
 def main():
@@ -66,22 +60,29 @@ def main():
         package(fixture, platform, "v1.5.6")
         db.execute("load '" + str(fixture).replace("'", "''") + "'")
         checks(reference(db))
-        reference(db)("select legacy_list([1::bigint, 2])", [([1, 2],)])
-        reference(db)("select n from legacy_empty()", [])
+        reference(db)("select legacy_array([1::bigint, 2]::bigint[2])[2]", [(2,)])
         print("ok DuckDB C v1 reference", flush=True)
 
         bridge = args.bridge.resolve()
         plugin = f"{bridge}={fixture}"
-        partial_registration(args.iceblood, plugin)
         run = cli(args.iceblood, plugin, lifecycle=("legacy", "connection"))
         checks(run)
-        # A list overload is outside the native ABI. Its siblings still run.
-        run("select legacy_list([1::bigint, 2])", error="there is no function legacy_list")
+        # Fixed-size arrays still have no native type. Only this sibling is skipped.
+        p = run("select legacy_array([1::bigint, 2])", error="there is no function legacy_array")
+        skipped = [line for line in p.stderr.splitlines() if "DuckDB partial:" in line]
+        if len(skipped) != 1 or "legacy_array" not in skipped[0]:
+            raise AssertionError(f"expected only legacy_array to be skipped\n{p.stderr}")
         # Iceblood starts a second partial state at row 4096.
         run("select legacy_total(case when i = 4096 then -124 else i end) from range(8193) t(i)",
             error="combine rejected -124")
         cli(args.iceblood, f"{bridge}={wrong}")("select 1", error="unsupported DuckDB C API version")
         print("ok Iceblood DuckDB C v1 adapter", flush=True)
+
+        from duck_nested_v1 import checks as nested_checks
+        from duck_table_v1 import checks as table_checks
+
+        nested_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
+        table_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
 
 
 if __name__ == "__main__":

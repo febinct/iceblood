@@ -47,7 +47,11 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 #define IB_VOLATILE 2
 /* Independent invocations may overlap. Synchronize any shared data. */
 #define IB_PARALLEL 8
+/* IB_TABLE only. The result schema depends on constant arguments. */
+#define IB_DYNAMIC_SCHEMA 16
 #define IB_MAX_ARGS 16
+/* One presence bit per slot, only for tables with IB_DYNAMIC_SCHEMA. */
+#define IB_MAX_DYNAMIC_ARGS 64
 #define IB_ERROR_SIZE 512
 
 typedef struct { const char *data; uint64_t size; } ib_string;
@@ -84,7 +88,7 @@ typedef struct {
     const char *name;
     uint64_t kind, argc;
     const uint64_t *args;
-    /* For IB_TABLE, result is the number of output columns (1..1024),
+    /* For IB_TABLE without IB_DYNAMIC_SCHEMA, result is the number of output columns (1..1024),
        user points to an ib_table, and callbacks receive ib_table.user.
        init reads a single row of arguments, including NULLs. Each update
        gets out[result] and count = capacity. Set count to the number of
@@ -127,6 +131,35 @@ typedef struct {
    Struct fields follow declaration order with no count. Each child starts
    with byte 0 for NULL, or 1 followed by its packed value. No padding.
    Keys must be non-NULL and unique. See docs/extensions.md for leaf formats. */
+
+/* A dynamic table sets IB_DYNAMIC_SCHEMA, result = 0 and user to an
+   ib_dynamic_table. Names is NULL for a wholly positional signature.
+   Otherwise it has argc entries. The first `positional` slots accept arguments
+   by position, and also by name when the entry is non-NULL. The remaining
+   slots accept named arguments only. Bit i of optional permits omitting
+   slot i. The bind callback supplies defaults for omitted arguments. All callbacks receive user.
+
+   The scalar callback describes a scan without opening it. Both scalar and
+   init receive count = 1, all argument slots (NULL for omitted arguments),
+   a const uint64_t presence mask at other (bit i for argument i), and a
+   zeroed ib_table_schema at (ib_table_schema *)out. Fill that schema on
+   success. Output type indexes refer to its own types array. The host copies
+   it before release, and checks it again at open. The scalar callback has
+   no state. As for fixed tables, clean up a failed init yourself. A successful
+   init receives one destroy even on a schema mismatch. */
+typedef struct {
+    uint64_t positional;
+    const char *const *names;
+    void *user;
+    uint64_t optional;
+} ib_dynamic_table;
+
+typedef struct {
+    uint64_t count;
+    const ib_field *columns;
+    uint64_t type_count;
+    const ib_nested_type *types;
+} ib_table_schema;
 
 /* Startup only. config is an optional argument, empty by default.
    The descriptor, functions and user data remain live until close(user). */

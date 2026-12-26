@@ -5,6 +5,9 @@ pub struct ExtensionScan {
     pub name: str,
     pub address: u64,
     pub args: Vec<Ex>,
+    /// Retain the complete result schema even after projection pruning.
+    pub schema: Option<extension.TableSchema> = .None,
+    pub present: u64 = 0,
     /// Each retained column's number, place in the declared schema and register type.
     pub columns: Vec<(u64, u64, Type)>,
     /// A slice inside LATERAL, per cursor after its local predicate.
@@ -12,12 +15,11 @@ pub struct ExtensionScan {
     pub offset: u64 = 0,
 }
 
-/// Even a scalar extension in an argument only runs once the scan starts.
-priv fn open_source(cx: Context, x: ExtensionScan, most: u64) -> u64 fails { Error } {
+priv fn source_arguments(x: ExtensionScan, shapes: Vec<Vec<tabular.Part>>, most: u64) -> (Vec<extension.Column>, u64) fails { Error } {
     let left: u64 = extension_room(most)
     let args: Vec<extension.Column> = []
     for e in x.args {
-        let a: Ex = constant_with_shapes(e, cx.shapes, most)?
+        let a: Ex = constant_with_shapes(e, shapes, most)?
         let c = extension.Column { kind: extension.arg_kind(x.address, args.len()) }
         if a.typ.is_bytes() {
             let bytes: Vec<u8> = if a.op == .Null { [] } else { bytes_of(a.typ, a.s) }
@@ -26,7 +28,37 @@ priv fn open_source(cx: Context, x: ExtensionScan, most: u64) -> u64 fails { Err
         } else { extension_push(mut c, a.op != .Null, a.value(), []) }
         args.push(move c)
     }
-    extension.open_table(x.address, args, most - 3 * (extension_room(most) - left)) catch { e => fail aggregate_error(e) }
+    (move args, most - 3 * (extension_room(most) - left))
+}
+
+/// Charge the retained representation, including escapes in packed constants,
+/// before evaluating the next expression. The native frame has its own check.
+priv fn freeze_table_args(mut args: Vec<Ex>, shapes: Vec<Vec<tabular.Part>>, most: u64) fails { Error } {
+    let left: u64 = extension_room(most)
+    for e in mut args {
+        if !e.is_const() { e = constant_with_shapes(e, shapes, most - (extension_room(most) - left))? }
+        reserve_argument(mut left, e.s.len())?
+    }
+}
+
+/// Dynamic binding needs concrete values. Freeze them so that opening the
+/// cursor sees the same arguments, without running scalar callbacks at bind.
+pub fn describe_source(mut x: ExtensionScan, shapes: Vec<Vec<tabular.Part>>) -> extension.TableSchema fails { Error } {
+    if x.args.any(has_scalar) { fail wrong("${x.name} requires constant arguments without scalar extension calls") }
+    // Preparation precedes the execution memory budget. Bound the input batch separately.
+    let most: u64 = 1 << 30
+    freeze_table_args(mut x.args, shapes, most)?
+    let (args, room) = source_arguments(x, shapes, most)?
+    extension.describe_table(x.address, args, x.present, room) catch { e => fail aggregate_error(e) }
+}
+
+/// Fixed schemas defer argument evaluation, including scalar callbacks, until execution.
+priv fn open_source(cx: Context, x: ExtensionScan, most: u64) -> u64 fails { Error } {
+    let (args, room) = source_arguments(x, cx.shapes, most)?
+    if x.schema is .Some(schema) {
+        return extension.open_dynamic(x.address, args, x.present, schema, room) catch { e => fail aggregate_error(e) }
+    }
+    extension.open_table(x.address, args, room) catch { e => fail aggregate_error(e) }
 }
 
 /// A fresh dictionary per column and chunk. A count with no columns still gets all the rows.

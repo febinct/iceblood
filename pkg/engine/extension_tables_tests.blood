@@ -50,3 +50,75 @@ test "ambiguous, volatile and query arguments fail before opening a table functi
         assert (try bound_extension_table(query)) is .Err(.Query { .. })
     }
 }
+
+priv fn dynamic_rows() -> extension.Function {
+    extension.Function { name: "ext_dynamic", args: [2, 4, 5], positional: 1, optional: 6, names: ["", "label", "step"], result: 0, aggregate: false, flags: 16, address: 4 }
+}
+
+test "named table arguments are cast in declaration order and explicit nulls stay present" {
+    let b: Binder = new_binder([], [], 0, exec.Luck.seeded(0), [], [dynamic_rows()])
+    let args: Vec<exec.Ex> = [exec.Ex.int(5), exec.Ex.null(.Null)]
+    let (_, mask) = resolve_extension(mut b, "ext_dynamic", 0, true, mut args, ["step"])?
+    assert mask == 5
+    assert args.len() == 3 && args[1] == exec.Ex.null(.Text) && args[2] == exec.Ex.null(.Whole(.I32))
+    let all: Vec<exec.Ex> = [exec.Ex.int(5), exec.Ex.null(.Null), exec.Ex.text("abc")]
+    let (_, full) = resolve_extension(mut b, "ext_dynamic", 0, true, mut all, ["STEP", "label"])?
+    assert full == 7 && all[1] == exec.Ex.text("abc") && all[2] == exec.Ex.null(.Whole(.I32))
+}
+
+priv fn standard_rows() -> extension.Function {
+    extension.Function { name: "ext_standard", args: [2, 4, 5, 4], positional: 3, optional: 12, names: ["", "label", "step", "heading"], result: 0, aggregate: false, flags: 16, address: 5 }
+}
+
+test "standard table parameters accept names or positions and defaults stay absent" {
+    let b: Binder = new_binder([], [], 0, exec.Luck.seeded(0), [], [standard_rows()])
+    let args: Vec<exec.Ex> = [exec.Ex.int(5), exec.Ex.text("abc")]
+    let (_, mask) = resolve_extension(mut b, "ext_standard", 0, true, mut args)?
+    assert mask == 3 && args[2] == exec.Ex.null(.Whole(.I32))
+    let mixed: Vec<exec.Ex> = [exec.Ex.int(5), exec.Ex.text("out"), exec.Ex.text("abc")]
+    let (_, supplied) = resolve_extension(mut b, "ext_standard", 0, true, mut mixed, ["heading", "label"])?
+    assert supplied == 11 && mixed[1] == exec.Ex.text("abc") && mixed[3] == exec.Ex.text("out")
+    let explicit: Vec<exec.Ex> = [exec.Ex.int(5), exec.Ex.null(.Null), exec.Ex.text("abc")]
+    let (_, given) = resolve_extension(mut b, "ext_standard", 0, true, mut explicit, ["step", "label"])?
+    assert given == 7 && explicit[2] == exec.Ex.null(.Whole(.I32))
+}
+
+test "missing required named arguments rule out overloads before a dynamic bind" {
+    let fs: Vec<extension.Function> = [
+        extension.Function { name: "ext_match", args: [2], positional: 1, names: [""], result: 0, aggregate: false, flags: 16, address: 6 },
+        extension.Function { name: "ext_match", args: [2, 4], positional: 1, names: ["", "label"], result: 0, aggregate: false, flags: 16, address: 7 },
+    ]
+    let b: Binder = new_binder([], [], 0, exec.Luck.seeded(0), [], fs)
+    let one: Vec<exec.Ex> = [exec.Ex.int(1)]
+    assert resolve_extension(mut b, "ext_match", 0, true, mut one)? == (0, 1)
+    let both: Vec<exec.Ex> = [exec.Ex.int(1), exec.Ex.null(.Null)]
+    assert resolve_extension(mut b, "ext_match", 0, true, mut both, ["label"])? == (1, 3)
+}
+
+test "invalid dynamic table calls fail before asking the extension for a schema" {
+    let fs: Vec<extension.Function> = [
+        dynamic_rows(),
+        standard_rows(),
+        extension.Function { name: "ext_size", args: [], result: 2, aggregate: false, flags: 0, address: 3 },
+    ]
+    for text in [
+        "select * from ext_standard(1, step := 2)",
+        "select * from ext_standard(label := 'a')",
+        "select * from ext_standard(1, 'a', label := 'b')",
+        "select * from ext_standard(1, 'a', 2, 'b')",
+        "select ext_dynamic(1)",
+        "select * from ext_dynamic()",
+        "select * from ext_dynamic(1, 'text')",
+        "select * from ext_dynamic(1, unknown := null)",
+        "select * from ext_dynamic(1, label := 2)",
+        "select * from ext_dynamic(1, step := 1, STEP := 2)",
+        "select * from ext_dynamic(1, step := (select 2))",
+        "select * from ext_dynamic(1, step := random()::integer)",
+        "select * from ext_dynamic(ext_size())",
+        "select * from (values (1)) t(i), ext_dynamic(t.i)",
+        "select * from (values (1)) t(i), ext_dynamic(1, step := t.i)",
+    ] {
+        let q = sql.parse(text)?
+        assert (try bind(q, [], [], [], 0, exec.Luck.seeded(0), false, fs)) is .Err(.Query { .. })
+    }
+}

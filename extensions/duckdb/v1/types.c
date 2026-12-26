@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "../packed.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -9,24 +10,34 @@
 #include <string.h>
 #include <strings.h>
 
+#define LEAVES(X) \
+    X(BOOLEAN, BOOL) X(TINYINT, TINYINT) X(SMALLINT, SMALLINT) X(INTEGER, INTEGER) X(BIGINT, BIGINT) \
+    X(UTINYINT, UTINYINT) X(USMALLINT, USMALLINT) X(UINTEGER, UINTEGER) X(UBIGINT, UBIGINT) \
+    X(FLOAT, FLOAT) X(DOUBLE, DOUBLE) X(VARCHAR, VARCHAR) X(BLOB, BLOB) X(DATE, DATE) X(TIME, TIME) \
+    X(TIMESTAMP, TIMESTAMP) X(TIMESTAMP_TZ, TIMESTAMPTZ) \
+    X(HUGEINT, HUGEINT) X(UHUGEINT, UHUGEINT) X(INTERVAL, INTERVAL) X(UUID, UUID) \
+    X(TIMESTAMP_NS, TIMESTAMP_NS) X(TIMESTAMP_TZ_NS, TIMESTAMPTZ_NS)
+
+static uint64_t exact_leaf(duckdb_type type) {
+    switch (type) {
+#define TAG(duck, native) case DUCKDB_TYPE_##duck: return IB_##native;
+    LEAVES(TAG)
+#undef TAG
+    default: return 0;
+    }
+}
+
 /* Keep the declared DuckDB type for the physical vector layout. The native
    type is the carrier used by the binder and the column interchange. */
 uint64_t ib_duck_map(duckdb_type type) {
     switch (type) {
-    case DUCKDB_TYPE_BOOLEAN: return IB_BOOL;
     case DUCKDB_TYPE_TINYINT:
     case DUCKDB_TYPE_SMALLINT:
     case DUCKDB_TYPE_UTINYINT:
-    case DUCKDB_TYPE_USMALLINT:
-    case DUCKDB_TYPE_INTEGER: return IB_INTEGER;
-    case DUCKDB_TYPE_UINTEGER:
-    case DUCKDB_TYPE_BIGINT: return IB_BIGINT;
-    case DUCKDB_TYPE_UBIGINT: return IB_UBIGINT;
-    case DUCKDB_TYPE_FLOAT:
-    case DUCKDB_TYPE_DOUBLE: return IB_DOUBLE;
-    case DUCKDB_TYPE_VARCHAR: return IB_VARCHAR;
-    case DUCKDB_TYPE_BLOB: return IB_BLOB;
-    default: return 0;
+    case DUCKDB_TYPE_USMALLINT: return IB_INTEGER;
+    case DUCKDB_TYPE_UINTEGER: return IB_BIGINT;
+    case DUCKDB_TYPE_FLOAT: return IB_DOUBLE;
+    default: return exact_leaf(type);
     }
 }
 
@@ -56,7 +67,9 @@ typedef struct {
     duckdb_type id;
     char *alias;
     idx_t size, count;
-    uint8_t width, scale;
+    size_t refs;
+    uint16_t nodes;
+    uint8_t width, scale, depth;
     member members[];
 } logical;
 
@@ -75,6 +88,8 @@ static logical *new_type(duckdb_type id, idx_t count) {
         type->handle.internal_ptr = type;
         type->id = id;
         type->count = count;
+        type->refs = 1;
+        type->nodes = 1;
     }
     return type;
 }
@@ -93,12 +108,21 @@ duckdb_logical_type ib_duck_type(duckdb_type id) {
     return type ? &type->handle : NULL;
 }
 
-static void destroy_type(duckdb_logical_type *handle) {
+/* Vector trees freeze one snapshot at their public boundary. Retain its
+   subtrees so a referenced child can outlive the parent without copying
+   every descendant and field name at every level. */
+duckdb_logical_type ib_duck_retain_type(duckdb_logical_type handle) {
+    if (handle) ++info(handle)->refs;
+    return handle;
+}
+
+void ib_duck_destroy_type(duckdb_logical_type *handle) {
     if (!handle || !*handle) return;
     logical *type = info(*handle);
     *handle = NULL;
+    if (--type->refs) return;
     for (idx_t i = 0; i < type->count; i++) {
-        destroy_type(&type->members[i].child);
+        ib_duck_destroy_type(&type->members[i].child);
         free(type->members[i].name);
     }
     free(type->alias);
@@ -118,12 +142,14 @@ void ib_duck_set_alias(duckdb_logical_type handle, const char *alias) {
     type->alias = copy;
 }
 
-static duckdb_logical_type clone_type(duckdb_logical_type handle) {
+duckdb_logical_type ib_duck_clone_type(duckdb_logical_type handle) {
     logical *src = info(handle);
     if (!src) return NULL;
     logical *dst = new_type(src->id, src->count);
     if (!dst) return NULL;
     duckdb_logical_type result = &dst->handle;
+    dst->nodes = src->nodes;
+    dst->depth = src->depth;
     dst->size = src->size;
     dst->width = src->width;
     dst->scale = src->scale;
@@ -132,29 +158,48 @@ static duckdb_logical_type clone_type(duckdb_logical_type handle) {
     for (idx_t i = 0; i < src->count; i++) {
         member m = src->members[i];
         if (m.name && !(dst->members[i].name = copy_bytes(m.name, strlen(m.name)))) goto fail;
-        if (m.child && !(dst->members[i].child = clone_type(m.child))) goto fail;
+        if (m.child && !(dst->members[i].child = ib_duck_clone_type(m.child))) goto fail;
     }
     return result;
 fail:
-    destroy_type(&result);
+    ib_duck_destroy_type(&result);
     return NULL;
+}
+
+/* Reject oversized trees before cloning. Repeated MAP(t, t) can expand
+   a small number of API calls into exponentially many descriptors. */
+static bool include_child(logical *parent, logical *child) {
+    if (!child || child->depth >= 32 || parent->nodes + child->nodes > 4096) return false;
+    parent->nodes += child->nodes;
+    if (parent->depth <= child->depth) parent->depth = child->depth + 1;
+    return true;
 }
 
 static duckdb_logical_type nested(duckdb_type id, duckdb_logical_type *children, const char **names,
                                   idx_t count, idx_t size) {
-    if (!count || (id != DUCKDB_TYPE_ENUM && !children)) return NULL;
+    if (!count || (id != DUCKDB_TYPE_ENUM && (!children || count >= 4096))) return NULL;
     if ((id == DUCKDB_TYPE_ENUM || id == DUCKDB_TYPE_UNION || id == DUCKDB_TYPE_STRUCT) && !names) return NULL;
     logical *type = new_type(id, count);
     if (!type) return NULL;
     duckdb_logical_type result = &type->handle;
     type->size = size;
     for (idx_t i = 0; i < count; i++) {
-        if (names && (!names[i] || !(type->members[i].name = copy_bytes(names[i], strlen(names[i]))))) goto fail;
-        if (children && !(type->members[i].child = clone_type(children[i]))) goto fail;
+        if (children && !include_child(type, info(children[i]))) goto fail;
+        if (names) {
+            if (!names[i]) goto fail;
+            size_t n = strlen(names[i]);
+            if (id == DUCKDB_TYPE_STRUCT) {
+                if (!n || n > 4095 || !ib_duck_utf8(names[i], n)) goto fail;
+                for (idx_t j = 0; j < i; ++j) if (!strcasecmp(names[i], names[j])) goto fail;
+            }
+            type->members[i].name = copy_bytes(names[i], n);
+            if (!type->members[i].name) goto fail;
+        }
+        if (children && !(type->members[i].child = ib_duck_clone_type(children[i]))) goto fail;
     }
     return result;
 fail:
-    destroy_type(&result);
+    ib_duck_destroy_type(&result);
     return NULL;
 }
 
@@ -175,6 +220,108 @@ static duckdb_logical_type struct_type(duckdb_logical_type *children, const char
     return nested(DUCKDB_TYPE_STRUCT, children, names, n, 0);
 }
 
+idx_t ib_duck_members(duckdb_logical_type type) {
+    return info(type) ? info(type)->count : 0;
+}
+
+duckdb_logical_type ib_duck_member(duckdb_logical_type type, idx_t i) {
+    return i < ib_duck_members(type) ? info(type)->members[i].child : NULL;
+}
+
+duckdb_logical_type ib_duck_entry(duckdb_logical_type map) {
+    if (ib_duck_type_id(map) != DUCKDB_TYPE_MAP) return NULL;
+    const char *names[] = {"key", "value"};
+    logical *type = new_type(DUCKDB_TYPE_STRUCT, 2);
+    if (!type) return NULL;
+    duckdb_logical_type result = &type->handle;
+    for (idx_t i = 0; i < 2; ++i) {
+        duckdb_logical_type child = ib_duck_member(map, i);
+        type->members[i].name = copy_bytes(names[i], strlen(names[i]));
+        if (!type->members[i].name || !include_child(type, info(child))) {
+            ib_duck_destroy_type(&result);
+            return NULL;
+        }
+        type->members[i].child = ib_duck_retain_type(child);
+    }
+    return result;
+}
+
+static bool same_text(const char *a, const char *b) {
+    return a == b || (a && b && !strcmp(a, b));
+}
+
+bool ib_duck_equal(duckdb_logical_type a, duckdb_logical_type b) {
+    if (a == b) return true;
+    logical *x = info(a), *y = info(b);
+    if (!x || !y || x->id != y->id || x->count != y->count || x->size != y->size ||
+        x->width != y->width || x->scale != y->scale || !same_text(x->alias, y->alias)) return false;
+    for (idx_t i = 0; i < x->count; i++) {
+        const char *left = x->members[i].name, *right = y->members[i].name;
+        if (x->id == DUCKDB_TYPE_STRUCT ? strcasecmp(left, right) : !same_text(left, right)) return false;
+        if (!ib_duck_equal(x->members[i].child, y->members[i].child)) return false;
+    }
+    return true;
+}
+
+uint64_t ib_duck_exact_tag(ib_registry *registry, duckdb_logical_type handle) {
+    logical *type = info(handle);
+    if (!type || type->alias) return 0;
+    uint64_t kind;
+    switch (type->id) {
+    case DUCKDB_TYPE_DECIMAL: return IB_DECIMAL(type->width, type->scale);
+    case DUCKDB_TYPE_LIST: kind = IB_LIST; break;
+    case DUCKDB_TYPE_STRUCT: kind = IB_STRUCT; break;
+    case DUCKDB_TYPE_MAP: kind = IB_MAP; break;
+    default: return exact_leaf(type->id);
+    }
+    ib_field *fields = allocate(type->count * sizeof(*fields));
+    if (!fields) return 0;
+    uint64_t tag = 0;
+    for (idx_t i = 0; i < type->count; i++) {
+        fields[i].name = type->members[i].name;
+        fields[i].type = ib_duck_exact_tag(registry, type->members[i].child);
+        if (!fields[i].type) goto done;
+    }
+    tag = ib_registry_add(registry, kind, type->count, fields);
+done:
+    free(fields);
+    return tag;
+}
+
+uint64_t ib_duck_tag(ib_registry *registry, duckdb_logical_type type) {
+    if (!info(type) || info(type)->alias) return 0;
+    uint64_t tag = ib_duck_map(info(type)->id);
+    return tag ? tag : ib_duck_exact_tag(registry, type);
+}
+
+static duckdb_logical_type decimal_type(uint8_t width, uint8_t scale);
+
+duckdb_logical_type ib_duck_logical(const ib_registry *registry, uint64_t tag) {
+    switch (tag) {
+#define LEAF(duck, native) case IB_##native: return ib_duck_type(DUCKDB_TYPE_##duck);
+    LEAVES(LEAF)
+#undef LEAF
+    }
+    if ((tag >> 16) == 1) return decimal_type((uint8_t)(tag >> 8), (uint8_t)tag);
+    const ib_nested_type *shape = ib_registry_get(registry, tag);
+    if (!shape) return NULL;
+    duckdb_type id = shape->kind == IB_LIST ? DUCKDB_TYPE_LIST :
+                     shape->kind == IB_MAP ? DUCKDB_TYPE_MAP : DUCKDB_TYPE_STRUCT;
+    logical *t = new_type(id, shape->count);
+    if (!t) return NULL;
+    duckdb_logical_type result = &t->handle;
+    for (idx_t i = 0; i < shape->count; i++) {
+        ib_field f = shape->fields[i];
+        t->members[i].child = ib_duck_logical(registry, f.type);
+        if (f.name) t->members[i].name = copy_bytes(f.name, strlen(f.name));
+        if (!include_child(t, info(t->members[i].child)) || (f.name && !t->members[i].name)) {
+            ib_duck_destroy_type(&result);
+            return NULL;
+        }
+    }
+    return result;
+}
+
 static duckdb_logical_type union_type(duckdb_logical_type *children, const char **names, idx_t n) {
     return n <= UINT8_MAX + 1u ? nested(DUCKDB_TYPE_UNION, children, names, n, 0) : NULL;
 }
@@ -188,7 +335,7 @@ static idx_t member_count(duckdb_logical_type t, duckdb_type id) {
 }
 
 static duckdb_logical_type child_type(duckdb_logical_type t, duckdb_type id, idx_t i) {
-    return i < member_count(t, id) ? clone_type(info(t)->members[i].child) : NULL;
+    return i < member_count(t, id) ? ib_duck_clone_type(info(t)->members[i].child) : NULL;
 }
 
 static char *child_name(duckdb_logical_type t, duckdb_type id, idx_t i) {
@@ -229,7 +376,7 @@ static duckdb_logical_type decimal_type(uint8_t width, uint8_t scale) {
 static uint8_t decimal_width(duckdb_logical_type t) { return info(t) ? info(t)->width : 0; }
 static uint8_t decimal_scale(duckdb_logical_type t) { return info(t) ? info(t)->scale : 0; }
 
-static duckdb_type decimal_storage(duckdb_logical_type t) {
+duckdb_type ib_duck_decimal_storage(duckdb_logical_type t) {
     uint8_t width = decimal_width(t);
     if (!width) return DUCKDB_TYPE_INVALID;
     if (width <= 4) return DUCKDB_TYPE_SMALLINT;
@@ -297,8 +444,11 @@ static duckdb_decimal double_to_decimal(double x, uint8_t width, uint8_t scale) 
 
 /* The type returned by get_value_type is borrowed. Separate variable-length
    payloads from the numeric union so a blob getter can return an owned copy. */
-typedef struct {
+typedef struct value {
     struct _duckdb_value handle;
+    struct value *children;
+    idx_t count;
+    bool null;
     duckdb_logical_type type;
     ib_string bytes;
     union {
@@ -319,14 +469,16 @@ typedef struct {
 } value;
 
 static value *payload(duckdb_value v) { return v ? v->internal_ptr : NULL; }
-static duckdb_logical_type value_type(duckdb_value v) { return payload(v) ? payload(v)->type : NULL; }
-static duckdb_type value_id(duckdb_value v) { return ib_duck_type_id(value_type(v)); }
+duckdb_logical_type ib_duck_value_type(duckdb_value v) { return payload(v) ? payload(v)->type : NULL; }
+static duckdb_type value_id(duckdb_value v) {
+    return payload(v) && payload(v)->null ? DUCKDB_TYPE_SQLNULL : ib_duck_type_id(ib_duck_value_type(v));
+}
 
 static value *new_value(duckdb_logical_type owned) {
     if (!owned) return NULL;
     value *v = allocate(sizeof(value));
     if (!v) {
-        destroy_type(&owned);
+        ib_duck_destroy_type(&owned);
         return NULL;
     }
     v->handle.internal_ptr = v;
@@ -334,12 +486,20 @@ static value *new_value(duckdb_logical_type owned) {
     return v;
 }
 
+/* Only the root owns the logical type tree. Children borrow their member
+   type, including typed NULLs, and are stored inline in the parent array. */
+static void clear_payload(value *v) {
+    for (idx_t i = 0; i < v->count; i++) clear_payload(&v->children[i]);
+    free(v->children);
+    free((void *)v->bytes.data);
+}
+
 static void destroy_value(duckdb_value *handle) {
     if (!handle || !*handle) return;
     value *v = payload(*handle);
     *handle = NULL;
-    destroy_type(&v->type);
-    free((void *)v->bytes.data);
+    clear_payload(v);
+    ib_duck_destroy_type(&v->type);
     free(v);
 }
 
@@ -348,6 +508,170 @@ bool ib_duck_is_null(duckdb_value v) { return value_id(v) == DUCKDB_TYPE_SQLNULL
 static duckdb_value null_value(void) {
     value *v = new_value(ib_duck_type(DUCKDB_TYPE_SQLNULL));
     return v ? &v->handle : NULL;
+}
+
+idx_t ib_duck_children(duckdb_value v) { return payload(v) ? payload(v)->count : 0; }
+
+duckdb_value ib_duck_child(duckdb_value v, idx_t i) {
+    return i < ib_duck_children(v) ? &payload(v)->children[i].handle : NULL;
+}
+
+static bool add_children(value *v, idx_t count) {
+    if (!count) return true;
+    idx_t members = ib_duck_members(v->type);
+    if (!members || count > SIZE_MAX / sizeof(value)) return false;
+    v->children = allocate(count * sizeof(value));
+    if (!v->children) return false;
+    v->count = count;
+    for (idx_t i = 0; i < count; i++) {
+        value *child = &v->children[i];
+        child->handle.internal_ptr = child;
+        child->type = ib_duck_member(v->type, i % members);
+    }
+    return true;
+}
+
+static bool cast_child(value *dst, duckdb_value handle);
+
+static bool copy_payload(value *dst, duckdb_value handle) {
+    value *src = payload(handle);
+    if (!src) return false;
+    if (ib_duck_is_null(handle)) {
+        dst->null = true;
+        return true;
+    }
+    if (!ib_duck_equal(dst->type, src->type)) return cast_child(dst, handle);
+    duckdb_logical_type type = dst->type;
+    *dst = *src;
+    dst->type = type;
+    dst->handle.internal_ptr = dst;
+    dst->children = NULL;
+    dst->count = 0;
+    if (src->bytes.data) {
+        dst->bytes.data = copy_bytes(src->bytes.data, src->bytes.size);
+        if (!dst->bytes.data) return false;
+        dst->bytes.size = src->bytes.size;
+    }
+
+    if (!add_children(dst, src->count)) return false;
+    for (idx_t i = 0; i < src->count; i++) {
+        if (!copy_payload(&dst->children[i], &src->children[i].handle)) return false;
+    }
+    return true;
+}
+
+/* Sort pointers to the converted keys so duplicate detection neither changes
+   entry order nor depends on the source representation. */
+static i128 interval_key(duckdb_interval x) {
+    return ((i128)x.months * 30 + x.days) * INT64_C(86400000000) + x.micros;
+}
+
+static int compare_key(const value *a, const value *b) {
+    if (a->null || b->null) return a->null - b->null;
+#define CMP(x, y) (((x) > (y)) - ((x) < (y)))
+    switch (ib_duck_type_id(a->type)) {
+    case DUCKDB_TYPE_STRUCT: case DUCKDB_TYPE_LIST: case DUCKDB_TYPE_MAP:
+        for (idx_t i = 0; i < a->count && i < b->count; ++i) {
+            int cmp = compare_key(&a->children[i], &b->children[i]);
+            if (cmp) return cmp;
+        }
+        return CMP(a->count, b->count);
+    case DUCKDB_TYPE_VARCHAR: case DUCKDB_TYPE_BLOB: {
+        size_t n = a->bytes.size < b->bytes.size ? a->bytes.size : b->bytes.size;
+        int cmp = n ? memcmp(a->bytes.data, b->bytes.data, n) : 0;
+        return cmp ? cmp : CMP(a->bytes.size, b->bytes.size);
+    }
+    case DUCKDB_TYPE_FLOAT: case DUCKDB_TYPE_DOUBLE:
+        if (isnan(a->real) || isnan(b->real)) return !!isnan(a->real) - !!isnan(b->real);
+        return CMP(a->real, b->real);
+    case DUCKDB_TYPE_INTERVAL: return CMP(interval_key(a->interval), interval_key(b->interval));
+    case DUCKDB_TYPE_UUID: case DUCKDB_TYPE_UHUGEINT:
+        if (a->uhuge.upper != b->uhuge.upper) return CMP(a->uhuge.upper, b->uhuge.upper);
+        return CMP(a->uhuge.lower, b->uhuge.lower);
+    case DUCKDB_TYPE_DECIMAL: return CMP(unpack(a->decimal.value), unpack(b->decimal.value));
+    case DUCKDB_TYPE_DATE: return CMP(a->date.days, b->date.days);
+    case DUCKDB_TYPE_TIME: return CMP(a->time.micros, b->time.micros);
+    case DUCKDB_TYPE_TIME_TZ: return CMP(a->time_tz.bits, b->time_tz.bits);
+    case DUCKDB_TYPE_TIME_NS: return CMP(a->time_ns.nanos, b->time_ns.nanos);
+    case DUCKDB_TYPE_TIMESTAMP_S: return CMP(a->timestamp_s.seconds, b->timestamp_s.seconds);
+    case DUCKDB_TYPE_TIMESTAMP_MS: return CMP(a->timestamp_ms.millis, b->timestamp_ms.millis);
+    case DUCKDB_TYPE_TIMESTAMP: case DUCKDB_TYPE_TIMESTAMP_TZ:
+        return CMP(a->timestamp.micros, b->timestamp.micros);
+    case DUCKDB_TYPE_TIMESTAMP_NS: case DUCKDB_TYPE_TIMESTAMP_TZ_NS:
+        return CMP(a->timestamp_ns.nanos, b->timestamp_ns.nanos);
+    default: return CMP(a->integer, b->integer);
+    }
+#undef CMP
+}
+
+static int compare_key_ptr(const void *a, const void *b) {
+    return compare_key(*(const value *const *)a, *(const value *const *)b);
+}
+
+static bool unique_keys(const value *v, idx_t count) {
+    if (count < 2) return true;
+    const value **keys = allocate(count * sizeof(*keys));
+    if (!keys) return false;
+    for (idx_t i = 0; i < count; i++) keys[i] = &v->children[2 * i];
+    qsort(keys, count, sizeof(*keys), compare_key_ptr);
+    idx_t i = 1;
+    while (i < count && compare_key(keys[i - 1], keys[i])) i++;
+    free(keys);
+    return i == count;
+}
+
+static duckdb_value nested_value(duckdb_logical_type owned, duckdb_value *values, duckdb_value *keys, idx_t count) {
+    value *v = new_value(owned);
+    if (!v) return NULL;
+    duckdb_value result = &v->handle;
+    bool map = value_id(result) == DUCKDB_TYPE_MAP;
+    if (count && (!values || (map && (!keys || count > SIZE_MAX / 2)))) goto fail;
+    if (!add_children(v, map ? count * 2 : count)) goto fail;
+    for (idx_t i = 0; i < count; i++) {
+        if (map && (ib_duck_is_null(keys[i]) || !copy_payload(&v->children[2 * i], keys[i]))) goto fail;
+        if (!copy_payload(&v->children[map ? 2 * i + 1 : i], values[i])) goto fail;
+    }
+    if (map && !unique_keys(v, count)) goto fail;
+    return result;
+fail:
+    destroy_value(&result);
+    return NULL;
+}
+
+static duckdb_value create_list_value(duckdb_logical_type child, duckdb_value *values, idx_t count) {
+    return nested_value(list_type(child), values, NULL, count);
+}
+
+static duckdb_value create_struct_value(duckdb_logical_type type, duckdb_value *values) {
+    if (ib_duck_type_id(type) != DUCKDB_TYPE_STRUCT) return NULL;
+    return nested_value(ib_duck_clone_type(type), values, NULL, struct_count(type));
+}
+
+static duckdb_value create_map_value(duckdb_logical_type type, duckdb_value *keys, duckdb_value *values, idx_t count) {
+    if (ib_duck_type_id(type) != DUCKDB_TYPE_MAP) return NULL;
+    return nested_value(ib_duck_clone_type(type), values, keys, count);
+}
+
+static duckdb_value get_child(duckdb_value parent, duckdb_type id, idx_t i) {
+    if (value_id(parent) != id) return NULL;
+    duckdb_value src = ib_duck_child(parent, i);
+    if (!src) return NULL;
+    value *v = new_value(ib_duck_clone_type(ib_duck_value_type(src)));
+    if (!v) return NULL;
+    duckdb_value result = &v->handle;
+    if (!copy_payload(v, src)) destroy_value(&result);
+    return result;
+}
+
+static idx_t get_list_size(duckdb_value v) { return value_id(v) == DUCKDB_TYPE_LIST ? ib_duck_children(v) : 0; }
+static idx_t get_map_size(duckdb_value v) { return value_id(v) == DUCKDB_TYPE_MAP ? ib_duck_children(v) / 2 : 0; }
+static duckdb_value get_list_child(duckdb_value v, idx_t i) { return get_child(v, DUCKDB_TYPE_LIST, i); }
+static duckdb_value get_struct_child(duckdb_value v, idx_t i) { return get_child(v, DUCKDB_TYPE_STRUCT, i); }
+static duckdb_value get_map_key(duckdb_value v, idx_t i) {
+    return i < get_map_size(v) ? get_child(v, DUCKDB_TYPE_MAP, i * 2) : NULL;
+}
+static duckdb_value get_map_value(duckdb_value v, idx_t i) {
+    return i < get_map_size(v) ? get_child(v, DUCKDB_TYPE_MAP, i * 2 + 1) : NULL;
 }
 
 static duckdb_value bytes_value(duckdb_type id, const void *src, idx_t n) {
@@ -477,13 +801,13 @@ static duckdb_value make_integer(duckdb_type id, i128 x) {
 
 /* Parse integers in decimal digits. Routing UINT64_MAX through double
    would round it up to 2^64. One guard digit suffices for decimal rounding. */
-static bool parse_integer(ib_string bytes, i128 *result) {
+static bool parse_integer(ib_string bytes, unsigned scale, bool allow_base, i128 *result) {
     const char *s = bytes.data;
     if (memchr(s, 0, bytes.size)) return false;
     while (isspace((unsigned char)*s)) s++;
     bool negative = *s == '-';
     unsigned base = 10;
-    if (!negative && *s == '0') {
+    if (allow_base && !negative && *s == '0') {
         if (s[1] == 'x' || s[1] == 'X') base = 16;
         if (s[1] == 'b' || s[1] == 'B') base = 2;
     }
@@ -524,7 +848,7 @@ static bool parse_integer(ib_string bytes, i128 *result) {
     }
     while (isspace((unsigned char)*s)) s++;
     if (*s) return false;
-    int64_t places = n ? n + exponent - fractional : 0;
+    int64_t places = n ? n + exponent + scale - fractional : 0;
     if (places > 127) return false;
     u128 limit = ((u128)1 << 127) - !negative, magnitude = 0;
     for (int64_t i = 0; i < places; i++) {
@@ -543,7 +867,7 @@ static bool get_integer(duckdb_value v, i128 *out) {
         *out = payload(v)->integer;
         return true;
     }
-    if (id == DUCKDB_TYPE_VARCHAR) return parse_integer(payload(v)->bytes, out);
+    if (id == DUCKDB_TYPE_VARCHAR) return parse_integer(payload(v)->bytes, 0, true, out);
     if (id == DUCKDB_TYPE_FLOAT || id == DUCKDB_TYPE_DOUBLE) {
         double x = nearbyint(payload(v)->real);
         if (!(x >= -0x1p127 && x < 0x1p127)) return false;
@@ -606,7 +930,7 @@ static duckdb_value make_real(duckdb_type id, double x) {
 static duckdb_value create_double(double x) { return make_real(DUCKDB_TYPE_DOUBLE, x); }
 static duckdb_value create_float(float x) { return make_real(DUCKDB_TYPE_FLOAT, x); }
 
-static double parse_real_text(const char *s, bool single) {
+static double parse_real_text(const char *s, bool single, bool *valid) {
     while (isspace((unsigned char)*s)) s++;
     const char *unsigned_part = s + (*s == '+' || *s == '-');
     if (*unsigned_part == '0' && (unsigned_part[1] == 'x' || unsigned_part[1] == 'X')) return NAN;
@@ -615,13 +939,15 @@ static double parse_real_text(const char *s, bool single) {
     double result = single ? strtof(s, &end) : strtod(s, &end);
     if (end == s || (errno == ERANGE && (isinf(result) || result == 0))) return NAN;
     while (isspace((unsigned char)*end)) end++;
+    if (valid) *valid = !*end;
     return *end ? NAN : result;
 }
 
-static double parse_real(ib_string bytes, bool single) {
+static double parse_real(ib_string bytes, bool single, bool *valid) {
+    if (valid) *valid = false;
     const char *s = bytes.data;
     if (memchr(s, 0, bytes.size)) return NAN;
-    if (!strchr(s, '_')) return parse_real_text(s, single);
+    if (!strchr(s, '_')) return parse_real_text(s, single, valid);
     char *digits = allocate(bytes.size + 1);
     if (!digits) return NAN;
     char *p = digits;
@@ -632,7 +958,7 @@ static double parse_real(ib_string bytes, bool single) {
             return NAN;
         }
     }
-    double result = parse_real_text(digits, single);
+    double result = parse_real_text(digits, single, valid);
     free(digits);
     return result;
 }
@@ -642,7 +968,7 @@ static double get_double(duckdb_value v) {
     case DUCKDB_TYPE_FLOAT: case DUCKDB_TYPE_DOUBLE: return payload(v)->real;
     case DUCKDB_TYPE_DECIMAL: return decimal_to_double(payload(v)->decimal);
     case DUCKDB_TYPE_UHUGEINT: return uhuge_to_double(payload(v)->uhuge);
-    case DUCKDB_TYPE_VARCHAR: return parse_real(payload(v)->bytes, false);
+    case DUCKDB_TYPE_VARCHAR: return parse_real(payload(v)->bytes, false, NULL);
     default: {
         i128 x;
         return get_integer(v, &x) ? (double)x : NAN;
@@ -662,7 +988,7 @@ static bool get_bool(duckdb_value v) {
 }
 
 static float get_float(duckdb_value v) {
-    if (value_id(v) == DUCKDB_TYPE_VARCHAR) return (float)parse_real(payload(v)->bytes, true);
+    if (value_id(v) == DUCKDB_TYPE_VARCHAR) return (float)parse_real(payload(v)->bytes, true, NULL);
     duckdb_type id = value_id(v);
     if ((id >= DUCKDB_TYPE_BOOLEAN && id <= DUCKDB_TYPE_UBIGINT) || id == DUCKDB_TYPE_HUGEINT)
         return (float)payload(v)->integer;
@@ -680,12 +1006,179 @@ bool ib_duck_read_value(duckdb_value v, duckdb_type expected, void *out) {
     STORE(bool, BOOLEAN, bool, 0, 0)
     STORE(float, FLOAT, float, 0, 0)
     STORE(double, DOUBLE, double, 0, 0)
+    STORE(date, DATE, duckdb_date, 0, 0)
+    STORE(time, TIME, duckdb_time, 0, 0)
+    STORE(timestamp, TIMESTAMP, duckdb_timestamp, 0, 0)
+    STORE(timestamp_tz, TIMESTAMP_TZ, duckdb_timestamp, 0, 0)
+    STORE(timestamp_ns, TIMESTAMP_NS, duckdb_timestamp_ns, 0, 0)
+    STORE(timestamp_tz_ns, TIMESTAMP_TZ_NS, duckdb_timestamp_ns, 0, 0)
+    STORE(hugeint, HUGEINT, duckdb_hugeint, 0, 0)
+    STORE(uhugeint, UHUGEINT, duckdb_uhugeint, 0, 0)
+    STORE(interval, INTERVAL, duckdb_interval, 0, 0)
 #undef STORE
+    case DUCKDB_TYPE_UUID: {
+        duckdb_uhugeint uuid = get_uuid(v);
+        uuid.upper ^= UINT64_C(1) << 63;
+        memcpy(out, &uuid, sizeof(uuid));
+        return true;
+    }
+    case DUCKDB_TYPE_DECIMAL: {
+        duckdb_decimal d = get_decimal(v);
+        i128 x = unpack(d.value), limit = power10(d.width);
+        if (x <= -limit || x >= limit) return false;
+        switch (ib_duck_decimal_storage(ib_duck_value_type(v))) {
+        case DUCKDB_TYPE_SMALLINT: memcpy(out, &(int16_t){(int16_t)x}, sizeof(int16_t)); break;
+        case DUCKDB_TYPE_INTEGER: memcpy(out, &(int32_t){(int32_t)x}, sizeof(int32_t)); break;
+        case DUCKDB_TYPE_BIGINT: memcpy(out, &(int64_t){(int64_t)x}, sizeof(int64_t)); break;
+        case DUCKDB_TYPE_HUGEINT: memcpy(out, &d.value, sizeof(d.value)); break;
+        default: return false;
+        }
+        return true;
+    }
     case DUCKDB_TYPE_VARCHAR: case DUCKDB_TYPE_BLOB:
         memcpy(out, &payload(v)->bytes, sizeof(ib_string));
         return true;
     default: return false;
     }
+}
+
+/* Bind getters return owned values. Preserve the declared type even when a
+   SQL NULL uses no slot, or the carrier is wider than a legacy parameter. */
+static bool bind_number(value *v, uint64_t lo, uint64_t hi) {
+    int64_t x = (int64_t)lo;
+    switch (ib_duck_type_id(v->type)) {
+#define BIND_INT(name, id, ctype, lower, upper) \
+    case DUCKDB_TYPE_##id: \
+        v->integer = sizeof(ctype) == 8 && (lower) == 0 ? (i128)lo : (i128)x; \
+        return v->integer >= (i128)(lower) && v->integer <= (i128)(upper);
+    INTEGERS(BIND_INT)
+#undef BIND_INT
+    case DUCKDB_TYPE_BOOLEAN: v->integer = lo; return lo <= 1;
+    case DUCKDB_TYPE_FLOAT:
+    case DUCKDB_TYPE_DOUBLE:
+        memcpy(&v->real, &lo, sizeof(lo));
+        if (ib_duck_type_id(v->type) == DUCKDB_TYPE_FLOAT) {
+            float f = (float)v->real;
+            if (isfinite(v->real) && !isfinite(f)) return false;
+            v->real = f;
+        }
+        return true;
+    case DUCKDB_TYPE_DATE: v->date = (duckdb_date){(int32_t)x}; return x >= INT32_MIN && x <= INT32_MAX;
+    case DUCKDB_TYPE_TIME: v->time = (duckdb_time){x}; return true;
+    case DUCKDB_TYPE_TIMESTAMP: case DUCKDB_TYPE_TIMESTAMP_TZ:
+        v->timestamp = (duckdb_timestamp){x}; return true;
+    case DUCKDB_TYPE_TIMESTAMP_NS: case DUCKDB_TYPE_TIMESTAMP_TZ_NS:
+        v->timestamp_ns = (duckdb_timestamp_ns){x}; return true;
+    case DUCKDB_TYPE_HUGEINT: v->integer = unpack((duckdb_hugeint){lo, (int64_t)hi}); return true;
+    case DUCKDB_TYPE_UHUGEINT: v->uhuge = (duckdb_uhugeint){lo, hi}; return true;
+    case DUCKDB_TYPE_DECIMAL:
+        v->decimal = (duckdb_decimal){decimal_width(v->type), decimal_scale(v->type), {lo, (int64_t)hi}};
+        return true;
+    default: return false;
+    }
+}
+
+static bool bind_bytes(value *v, const char *data, size_t size) {
+    if (ib_duck_type_id(v->type) == DUCKDB_TYPE_UUID) {
+        if (size != 16 || !data) return false;
+        u128 bits = 0;
+        for (size_t i = 0; i < 16; i++) bits = (bits << 8) | (uint8_t)data[i];
+        v->uhuge = (duckdb_uhugeint){(uint64_t)bits, (uint64_t)(bits >> 64)};
+        return true;
+    }
+    v->bytes = (ib_string){copy_bytes(data, size), size};
+    return v->bytes.data != NULL;
+}
+
+static bool bind_packed(value *v, ib_reader *r, size_t *left) {
+    duckdb_type id = ib_duck_type_id(v->type);
+    if (id == DUCKDB_TYPE_LIST || id == DUCKDB_TYPE_MAP || id == DUCKDB_TYPE_STRUCT) {
+        uint32_t count = 1;
+        if (id != DUCKDB_TYPE_STRUCT && !ib_read_u32(r, &count)) return false;
+        idx_t n = count * ib_duck_members(v->type);
+        if (n > r->size - r->at || n > *left / sizeof(value) || !add_children(v, n)) return false;
+        *left -= n * sizeof(value);
+        for (idx_t i = 0; i < n; i++) {
+            uint8_t valid;
+            if (!ib_read_u8(r, &valid) || valid > 1 || (!valid && id == DUCKDB_TYPE_MAP && !(i % 2))) return false;
+            v->children[i].null = !valid;
+            if (valid && !bind_packed(&v->children[i], r, left)) return false;
+        }
+        return true;
+    }
+    if (id == DUCKDB_TYPE_VARCHAR || id == DUCKDB_TYPE_BLOB || id == DUCKDB_TYPE_UUID) {
+        uint32_t size;
+        if (!ib_read_u32(r, &size) || size > r->size - r->at || size >= *left) return false;
+        *left -= size + 1;
+        const char *data = (const char *)r->data + r->at;
+        r->at += size;
+        return bind_bytes(v, data, size);
+    }
+    uint64_t lo, hi;
+    if (!ib_read_u64(r, &lo)) return false;
+    hi = lo >> 63 ? UINT64_MAX : 0;
+    if (id == DUCKDB_TYPE_HUGEINT || id == DUCKDB_TYPE_UHUGEINT || id == DUCKDB_TYPE_UBIGINT ||
+        id == DUCKDB_TYPE_INTERVAL || decimal_width(v->type) > 18) {
+        if (!ib_read_u64(r, &hi)) return false;
+        if (id == DUCKDB_TYPE_UHUGEINT) hi ^= UINT64_C(1) << 63;
+        if (id == DUCKDB_TYPE_UBIGINT && hi) return false;
+        if (id == DUCKDB_TYPE_INTERVAL) {
+            /* Undo the sign extension of the low and middle terms. */
+            hi += lo >> 63;
+            int32_t days = (int32_t)hi;
+            int32_t months = (int32_t)((hi >> 32) + (days < 0));
+            v->interval = (duckdb_interval){months, days, (int64_t)lo};
+            return true;
+        }
+    }
+    return bind_number(v, lo, hi);
+}
+
+static bool bind_slot(value *v, const ib_vector *arg) {
+    if (!*arg->valid) {
+        v->null = true;
+        return true;
+    }
+    if (!arg->data) return false;
+    if (arg->type >= IB_NESTED(0)) {
+        ib_string bytes = *(const ib_string *)arg->data;
+        size_t left = 512u << 20;
+        if (!bytes.data || bytes.size > left) return false;
+        ib_reader r = {(const uint8_t *)bytes.data, bytes.size, 0};
+        return bind_packed(v, &r, &left) && r.at == r.size;
+    }
+    if (arg->type == IB_VARCHAR || arg->type == IB_BLOB || arg->type == IB_UUID) {
+        ib_string bytes = *(const ib_string *)arg->data;
+        return bind_bytes(v, bytes.data, bytes.size);
+    }
+    if (arg->type == IB_INTERVAL) {
+        ib_interval x = *(const ib_interval *)arg->data;
+        v->interval = (duckdb_interval){x.months, x.days, x.micros};
+        return true;
+    }
+    ib_wide x = {0};
+    bool wide = arg->type == IB_HUGEINT || arg->type == IB_UHUGEINT || (arg->type >> 16) == 1;
+    memcpy(&x, arg->data, wide ? sizeof(x) : sizeof(x.lo));
+    return bind_number(v, x.lo, x.hi);
+}
+
+duckdb_value ib_duck_value(const ib_registry *registry, const ib_vector *arg, duckdb_type expected) {
+    if (!arg || !arg->valid) return NULL;
+    uint64_t carrier = exact_leaf(expected);
+    if (carrier && carrier != arg->type) return NULL;
+    duckdb_logical_type type = carrier ? ib_duck_type(expected) : ib_duck_logical(registry, arg->type);
+    if (!type || ib_duck_type_id(type) != expected) {
+        ib_duck_destroy_type(&type);
+        return NULL;
+    }
+    value *v = new_value(type);
+    if (!v) return NULL;
+    duckdb_value result = &v->handle;
+    if (!bind_slot(v, arg)) {
+        ib_duck_error("invalid or out-of-range DuckDB table argument");
+        destroy_value(&result);
+    }
+    return result;
 }
 
 static char *format_integer(u128 magnitude, bool negative, unsigned scale) {
@@ -755,6 +1248,85 @@ static char *get_varchar(duckdb_value handle) {
     return NULL;
 }
 
+static bool cast_decimal(value *dst, duckdb_value src) {
+    uint8_t width = decimal_width(dst->type), scale = decimal_scale(dst->type);
+    duckdb_type id = value_id(src);
+    if (id == DUCKDB_TYPE_FLOAT || id == DUCKDB_TYPE_DOUBLE) {
+        dst->decimal = double_to_decimal(payload(src)->real, width, scale);
+        return dst->decimal.width != 0;
+    }
+    i128 x;
+    if (id == DUCKDB_TYPE_BOOLEAN) x = payload(src)->integer * power10(scale);
+    else if (id == DUCKDB_TYPE_VARCHAR) {
+        if (!parse_integer(payload(src)->bytes, scale, false, &x)) return false;
+    } else {
+        /* Format exact numeric sources before changing scale. Going through
+           double would lose digits in DECIMAL(38, s) and 128-bit integers. */
+        char *text = get_varchar(src);
+        if (!text) return false;
+        bool ok = parse_integer((ib_string){text, strlen(text)}, scale, false, &x);
+        free(text);
+        if (!ok) return false;
+    }
+    i128 limit = power10(width);
+    if (x <= -limit || x >= limit) return false;
+    dst->decimal = (duckdb_decimal){width, scale, pack(x)};
+    return true;
+}
+
+/* A failed cast invalidates the constructor. Do not use the numeric getters'
+   error sentinels as values: every integer bit pattern is a legal child. */
+static bool cast_child(value *dst, duckdb_value src) {
+    duckdb_type from = value_id(src), to = ib_duck_type_id(dst->type);
+    if (info(dst->type)->alias || info(ib_duck_value_type(src))->alias) return false;
+    bool numeric = (from >= DUCKDB_TYPE_BOOLEAN && from <= DUCKDB_TYPE_DOUBLE) ||
+                   from == DUCKDB_TYPE_HUGEINT || from == DUCKDB_TYPE_UHUGEINT || from == DUCKDB_TYPE_DECIMAL;
+    if (to == DUCKDB_TYPE_VARCHAR && (numeric || from == DUCKDB_TYPE_BLOB)) {
+        char *text = get_varchar(src);
+        if (!text) return false;
+        dst->bytes = (ib_string){text, strlen(text)};
+        return true;
+    }
+    if (!numeric && from != DUCKDB_TYPE_VARCHAR) return false;
+    if (to == DUCKDB_TYPE_BOOLEAN) {
+        dst->integer = get_bool(src);
+        if (from != DUCKDB_TYPE_VARCHAR || dst->integer) return true;
+        ib_string s = payload(src)->bytes;
+        return (s.size == 1 && *s.data && strchr("NnFf0", *s.data)) ||
+               (s.size == 2 && !strncasecmp(s.data, "no", 2)) ||
+               (s.size == 5 && !strncasecmp(s.data, "false", 5));
+    }
+    if (to == DUCKDB_TYPE_DECIMAL) return cast_decimal(dst, src);
+    if (to == DUCKDB_TYPE_FLOAT || to == DUCKDB_TYPE_DOUBLE) {
+        bool single = to == DUCKDB_TYPE_FLOAT;
+        if (from == DUCKDB_TYPE_VARCHAR) {
+            bool valid;
+            dst->real = parse_real(payload(src)->bytes, single, &valid);
+            return valid;
+        }
+        dst->real = single ? get_float(src) : get_double(src);
+        return !isnan(dst->real) || ((from == DUCKDB_TYPE_FLOAT || from == DUCKDB_TYPE_DOUBLE) &&
+                                    isnan(payload(src)->real));
+    }
+    i128 x;
+    if (!get_integer(src, &x)) return false;
+    switch (to) {
+#define CHECK_INT(name, id, ctype, lower, upper) \
+    case DUCKDB_TYPE_##id: \
+        if (x < (i128)(lower) || x > (i128)(upper)) return false; \
+        dst->integer = x; \
+        return true;
+    INTEGERS(CHECK_INT)
+#undef CHECK_INT
+    case DUCKDB_TYPE_HUGEINT: dst->integer = x; return true;
+    case DUCKDB_TYPE_UHUGEINT:
+        if (x < 0) return false;
+        dst->uhuge = (duckdb_uhugeint){(uint64_t)x, (uint64_t)(x >> 64)};
+        return true;
+    default: return false;
+    }
+}
+
 static char *sql_string(duckdb_value handle) {
     if (!handle) return NULL;
     duckdb_type id = value_id(handle);
@@ -798,7 +1370,7 @@ static char *sql_string(duckdb_value handle) {
 void ib_duck_types_api(duckdb_ext_api_v1 *api) {
     api->duckdb_create_logical_type = ib_duck_type;
     api->duckdb_get_type_id = ib_duck_type_id;
-    api->duckdb_destroy_logical_type = destroy_type;
+    api->duckdb_destroy_logical_type = ib_duck_destroy_type;
     api->duckdb_logical_type_get_alias = ib_duck_alias;
     api->duckdb_logical_type_set_alias = ib_duck_set_alias;
     api->duckdb_create_list_type = list_type;
@@ -824,7 +1396,7 @@ void ib_duck_types_api(duckdb_ext_api_v1 *api) {
     api->duckdb_enum_internal_type = enum_storage;
     api->duckdb_decimal_width = decimal_width;
     api->duckdb_decimal_scale = decimal_scale;
-    api->duckdb_decimal_internal_type = decimal_storage;
+    api->duckdb_decimal_internal_type = ib_duck_decimal_storage;
     api->duckdb_hugeint_to_double = huge_to_double;
     api->duckdb_uhugeint_to_double = uhuge_to_double;
     api->duckdb_double_to_hugeint = double_to_huge;
@@ -840,8 +1412,17 @@ void ib_duck_types_api(duckdb_ext_api_v1 *api) {
     api->duckdb_create_time_tz_value = create_time_tz;
     api->duckdb_get_time_tz = get_time_tz;
     api->duckdb_create_null_value = null_value;
+    api->duckdb_create_list_value = create_list_value;
+    api->duckdb_create_struct_value = create_struct_value;
+    api->duckdb_create_map_value = create_map_value;
+    api->duckdb_get_list_size = get_list_size;
+    api->duckdb_get_list_child = get_list_child;
+    api->duckdb_get_struct_child = get_struct_child;
+    api->duckdb_get_map_size = get_map_size;
+    api->duckdb_get_map_key = get_map_key;
+    api->duckdb_get_map_value = get_map_value;
     api->duckdb_is_null_value = ib_duck_is_null;
-    api->duckdb_get_value_type = value_type;
+    api->duckdb_get_value_type = ib_duck_value_type;
     api->duckdb_destroy_value = destroy_value;
 #define PAIR(name, ...) \
     api->duckdb_create_##name = create_##name; \

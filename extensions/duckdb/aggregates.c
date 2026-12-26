@@ -94,7 +94,7 @@ static int32_t aggregate_init(ib_call *call) {
 static int32_t aggregate_update(ib_call *call) {
     if (!call->count) return 1;
     aggregate_call ctx = {.fn = call->user, .state = call->state, .count = call->count};
-    if (!ib_duck_input(call, &ctx.args)) return 0;
+    if (!ib_duck_input(call, ctx.fn->registry, &ctx.args)) return 0;
 
     ctx.rows = &ctx.state;
     if (ctx.count > 1) {
@@ -127,7 +127,7 @@ static int32_t aggregate_combine(ib_call *call) {
 
 static int32_t aggregate_finalize(ib_call *call) {
     aggregate_call ctx = {.fn = call->user, .state = call->state};
-    if (!ib_duck_output(call, &ctx.result)) return 0;
+    if (!ib_duck_output(call, ctx.fn->registry, &ctx.result)) return 0;
     struct _duckdb_v2_aggregate_function_finalize_info info = {&ctx};
     ib_duck_error_slot slot = {0};
     duckdb_v2_error_info_handle error = ib_duck_begin(&slot);

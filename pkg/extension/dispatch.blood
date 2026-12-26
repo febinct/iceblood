@@ -13,6 +13,8 @@ priv enum Work {
     Finish
     Destroy
     Open
+    Describe
+    OpenDynamic
     Next(u64)
 }
 
@@ -20,6 +22,8 @@ priv enum Value {
     Started(u64)
     Batch(Column)
     Rows((Vec<Column>, u64))
+    Schema(TableSchema)
+    CheckedRows(Vec<Column>)
     Done
 }
 
@@ -158,23 +162,25 @@ priv fn check_packed(key: u64, mut c: Column, count: u64, source: str, scratch: 
     if c.kind < NESTED { return }
     let shapes = target<std.sync.Shared<Vec<Shape>>>(key, |t: Target| -> std.sync.Shared<Vec<Shape>> { t.shapes.share() })
     defer shapes.release()
-    let ok: Result<bool, Error> = shapes.with(|types: Vec<Shape>| -> Result<bool, Error> {
-        if c.kind - NESTED >= types.len() || c.valid.len() != count || c.texts.len() != count || c.bits.len() != 0 || c.high.len() != 0 { return .Ok(false) }
-        for i in 0..count {
-            if c.valid[i] == 0 { continue }
-            let size: u64 = c.texts[i].len()
-            if c.valid[i] != 1 || size > MAX_VALUE_BYTES { return .Ok(false) }
-            match (try valid_packed_with_limit(types, c.kind, mut c.texts[i].slice_mut(0, size), scratch)) {
-                .Ok(true) => {},
-                other => return other.clone(),
-            }
-        }
-        .Ok(true)
+    let result = shapes.with(|types: Vec<Shape>| -> Result<(), Error> {
+        try check_packed_in(types, mut c, count, source, scratch)
     })
-    match move ok {
-        .Ok(true) => {},
-        .Ok(false) => fail .Message { what: "invalid nested extension $source" },
-        .Err(e) => fail e.clone(),
+    match move result {
+        .Ok(()) => {},
+        .Err(e) => fail move e,
+    }
+}
+
+priv fn check_packed_in(types: Vec<Shape>, mut c: Column, count: u64, source: str, scratch: u64) fails { Error } {
+    if c.kind - NESTED >= types.len() || c.valid.len() != count || c.texts.len() != count || c.bits.len() != 0 || c.high.len() != 0 {
+        fail .Message { what: "invalid nested extension $source" }
+    }
+    for i in 0..count {
+        if c.valid[i] == 0 { continue }
+        let size: u64 = c.texts[i].len()
+        if c.valid[i] != 1 || size > MAX_VALUE_BYTES || !valid_packed_with_limit(types, c.kind, mut c.texts[i].slice_mut(0, size), scratch)? {
+            fail .Message { what: "invalid nested extension $source" }
+        }
     }
 }
 
@@ -327,7 +333,12 @@ pub fn open_table(address: u64, args: Vec<Column>, most: u64) -> u64 fails { Err
 }
 
 pub fn next_table(address: u64, state: u64, capacity: u64, most: u64) -> Vec<Column> fails { Error } {
-    let .Rows((cols, scratch)) = send_call(.Next(most), address, state, 0, [], capacity)? else { fail .Message { what: "missing table result" } }
+    let value = send_call(.Next(most), address, state, 0, [], capacity)?
+    let (cols, scratch) = match move value {
+        .CheckedRows(cols) => return move cols,
+        .Rows(pair) => move pair,
+        _ => fail .Message { what: "missing table result" },
+    }
     for c in mut cols {
         let n: u64 = c.valid.len()
         check_packed(address, mut c, n, "result", scratch)?
@@ -360,7 +371,13 @@ priv fn execute(work: Work, address: u64, state: u64, other: u64, args: Vec<Colu
         },
         .Finish => .Batch(raw_finish(address, state, room)?),
         .Open => .Started(raw_open_table(address, args)?),
-        .Next(most) => .Rows(raw_next_table(address, state, count, most)?),
+        .Describe => {
+            let initialized: bool = false
+            .Schema(bind_schema(at<NativeFunction>(address).read(), args, other, 0, mut initialized)?)
+        },
+        .OpenDynamic => .Started(raw_open_dynamic(address, args, other)?),
+        .Next(most) => raw_next_table(address, state, count, most)?,
+
         .Destroy => {
             if at<NativeFunction>(address).read().kind == 3 { raw_table_destroy(address, state) }
             else { raw_destroy(address, state) }

@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "../packed.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,23 +8,33 @@
    validity mask and all out-of-line strings under the same reference count. */
 typedef struct allocation {
     struct allocation *next;
+    size_t total;
     char bytes[];
 } allocation;
 
+/* One packed NULL may expand to a row in every child of a wide struct.
+   Bound physical storage across the chunk, including later list growth.
+   Referenced buffers keep their original account after the chunk dies. */
+#define VECTOR_LIMIT (1u << 30)
+typedef struct { size_t refs, bytes; } budget;
+
 typedef struct {
     size_t refs;
+    budget *account;
+    duckdb_logical_type logical;
     duckdb_type type;
     idx_t capacity;
     void *data;
     allocation *strings;
-    char *alias;
-    uint64_t *valid;
-    uint64_t mask[];
+    uint64_t *valid, *mask;
+    idx_t children, size;
+    duckdb_vector child[];
 } buffer;
 
 typedef struct {
     struct _duckdb_data_chunk handle;
     idx_t columns, rows, capacity;
+    budget *account;
     duckdb_vector args[];
 } chunk;
 
@@ -40,6 +51,21 @@ static int32_t fail(const char *message) {
     return 0;
 }
 
+static budget *new_budget(void) {
+    budget *account = calloc(1, sizeof(*account));
+    if (!account) ib_duck_error("out of memory creating DuckDB vector budget");
+    else account->refs = 1;
+    return account;
+}
+
+static void drop_budget(budget *account) {
+    if (!--account->refs) free(account);
+}
+
+static bool fits(size_t used, size_t extra) {
+    return extra <= VECTOR_LIMIT - used || fail("DuckDB vector memory limit exceeded");
+}
+
 static void free_bytes(void *head) {
     allocation *a = head;
     while (a) {
@@ -52,12 +78,19 @@ static void free_bytes(void *head) {
 static allocation *allocate_bytes(allocation *head, size_t n) {
     allocation *a = n <= SIZE_MAX - sizeof(*a) ? malloc(sizeof(*a) + n) : NULL;
     if (!a) ib_duck_error("out of memory copying DuckDB strings");
-    else a->next = head;
+    else {
+        a->next = head;
+        a->total = (head ? head->total : 0) + sizeof(*a) + n;
+    }
     return a;
 }
 
 static bool variable(duckdb_type type) {
     return type == DUCKDB_TYPE_VARCHAR || type == DUCKDB_TYPE_BLOB;
+}
+
+static bool list_type(duckdb_type type) {
+    return type == DUCKDB_TYPE_LIST || type == DUCKDB_TYPE_MAP;
 }
 
 static size_t width(duckdb_type type) {
@@ -66,6 +99,13 @@ static size_t width(duckdb_type type) {
     case DUCKDB_TYPE_SMALLINT: case DUCKDB_TYPE_USMALLINT: return 2;
     case DUCKDB_TYPE_INTEGER: case DUCKDB_TYPE_UINTEGER: case DUCKDB_TYPE_FLOAT: return 4;
     case DUCKDB_TYPE_BIGINT: case DUCKDB_TYPE_UBIGINT: case DUCKDB_TYPE_DOUBLE: return 8;
+    case DUCKDB_TYPE_HUGEINT: case DUCKDB_TYPE_UHUGEINT:
+    case DUCKDB_TYPE_UUID: case DUCKDB_TYPE_INTERVAL: return 16;
+    case DUCKDB_TYPE_DATE: return 4;
+    case DUCKDB_TYPE_TIME: case DUCKDB_TYPE_TIMESTAMP: case DUCKDB_TYPE_TIMESTAMP_TZ:
+    case DUCKDB_TYPE_TIMESTAMP_NS: case DUCKDB_TYPE_TIMESTAMP_TZ_NS: return 8;
+    case DUCKDB_TYPE_STRUCT: return 0;
+    case DUCKDB_TYPE_LIST: case DUCKDB_TYPE_MAP: return sizeof(duckdb_list_entry);
     case DUCKDB_TYPE_VARCHAR: case DUCKDB_TYPE_BLOB: return sizeof(duckdb_string_t);
     default: return 0;
     }
@@ -100,48 +140,122 @@ static uint64_t *writable_mask(buffer *b) {
     return b->valid;
 }
 
-static buffer *new_buffer(duckdb_type type, idx_t capacity) {
-    size_t stride = width(type);
-    if (!stride || capacity > SIZE_MAX / stride) {
-        ib_duck_error("unsupported DuckDB vector type or capacity");
-        return NULL;
+static void clear_strings(buffer *b) {
+    if (b->strings) {
+        b->account->bytes -= b->strings->total;
+        free_bytes(b->strings);
+        b->strings = NULL;
     }
-    if (!capacity) capacity = 1;
-    buffer *b = calloc(1, sizeof(*b) + mask_bytes(capacity));
-    if (!b || !(b->data = calloc(capacity, stride))) {
-        free(b);
-        ib_duck_error("out of memory creating DuckDB vector");
-        return NULL;
-    }
-    b->refs = 1;
-    b->type = type;
-    b->capacity = capacity;
-    return b;
 }
 
 static void release_buffer(buffer *b) {
     if (--b->refs) return;
-    free_bytes(b->strings);
-    free(b->alias);
+    for (idx_t i = 0; i < b->children; ++i) ib_duck_free_vector(b->child[i]);
+    ib_duck_destroy_type(&b->logical);
+    clear_strings(b);
+    b->account->bytes -= mask_bytes(b->capacity) + width(b->type) * b->capacity;
+    drop_budget(b->account);
     free(b->data);
+    free(b->mask);
     free(b);
 }
 
-static duckdb_vector new_vector(duckdb_type type, idx_t capacity) {
+static buffer *child(buffer *b, idx_t i) { return b->child[i]->internal_ptr; }
+
+/* Preserve borrowed child handles across reserve. A struct's children are
+   row-aligned, while a list's child has an independent size and capacity. */
+static bool grow(buffer *b, idx_t capacity) {
+    /* A struct child may have been independently sliced or referenced. */
+    if (b->type == DUCKDB_TYPE_STRUCT)
+        for (idx_t i = 0; i < b->children; ++i)
+            if (!grow(child(b, i), capacity)) return false;
+    if (capacity <= b->capacity) return true;
+    size_t stride = width(b->type);
+    if ((!stride && b->type != DUCKDB_TYPE_STRUCT) || (stride && capacity > SIZE_MAX / stride))
+        return fail("unsupported DuckDB vector type or capacity");
+    size_t masks = mask_bytes(capacity) - mask_bytes(b->capacity);
+    size_t bytes = (capacity - b->capacity) * stride;
+    if (!fits(b->account->bytes, masks) || !fits(b->account->bytes + masks, bytes)) return false;
+    bool writable = b->valid != NULL;
+    uint64_t *mask = realloc(b->mask, mask_bytes(capacity));
+    if (!mask) return fail("out of memory creating DuckDB vector validity");
+    b->mask = mask;
+    if (writable) {
+        memset((char *)mask + mask_bytes(b->capacity), 0xff, masks);
+        b->valid = mask;
+    }
+    if (stride) {
+        void *data = b->data ? realloc(b->data, capacity * stride) : calloc(capacity, stride);
+        if (!data) return fail("out of memory creating DuckDB vector");
+        if (b->capacity) memset((char *)data + b->capacity * stride, 0, bytes);
+        b->data = data;
+    }
+    b->account->bytes += masks + bytes;
+    b->capacity = capacity;
+    return true;
+}
+
+static duckdb_vector make_vector(duckdb_logical_type type, idx_t capacity, budget *account);
+
+static buffer *new_buffer(duckdb_logical_type type, idx_t capacity, budget *account) {
+    duckdb_type id = ib_duck_type_id(type);
+    idx_t n = list_type(id) ? 1 : id == DUCKDB_TYPE_STRUCT ? ib_duck_members(type) : 0;
+    buffer *b = n <= (SIZE_MAX - sizeof(*b)) / sizeof(duckdb_vector)
+        ? calloc(1, sizeof(*b) + n * sizeof(duckdb_vector)) : NULL;
+    if (!b) {
+        ib_duck_error("out of memory creating DuckDB vector");
+        return NULL;
+    }
+    if (account) ++account->refs;
+    else if (!(account = new_budget())) { free(b); return NULL; }
+    b->account = account;
+    b->refs = 1;
+    b->type = id == DUCKDB_TYPE_DECIMAL ? ib_duck_decimal_storage(type) : id;
+    b->logical = ib_duck_retain_type(type);
+    if (!b->logical) goto error;
+    for (idx_t i = 0; i < n; ++i) {
+        duckdb_logical_type t = id == DUCKDB_TYPE_MAP ? ib_duck_entry(type) : ib_duck_member(type, i);
+        b->child[i] = make_vector(t, list_type(id) ? vector_size() : capacity, account);
+        if (id == DUCKDB_TYPE_MAP) ib_duck_destroy_type(&t);
+        if (!b->child[i]) goto error;
+        b->children++;
+    }
+    if (grow(b, capacity ? capacity : 1)) return b;
+error:
+    release_buffer(b);
+    return NULL;
+}
+
+static duckdb_vector make_vector(duckdb_logical_type type, idx_t capacity, budget *account) {
+    if (!type) return NULL;
     duckdb_vector v = malloc(sizeof(*v));
     if (!v) {
         ib_duck_error("out of memory creating DuckDB vector handle");
         return NULL;
     }
-    v->internal_ptr = new_buffer(type, capacity);
+    v->internal_ptr = new_buffer(type, capacity, account);
     if (v->internal_ptr) return v;
     free(v);
     return NULL;
 }
 
+static duckdb_vector snapshot_vector(duckdb_logical_type type, idx_t capacity, budget *account) {
+    duckdb_logical_type snapshot = ib_duck_clone_type(type);
+    duckdb_vector v = make_vector(snapshot, capacity, account);
+    ib_duck_destroy_type(&snapshot);
+    return v;
+}
+
 static duckdb_vector create_vector(duckdb_logical_type type, idx_t capacity) {
-    duckdb_vector v = new_vector(ib_duck_type_id(type), capacity);
-    if (v) ((buffer *)v->internal_ptr)->alias = ib_duck_alias(type);
+    return snapshot_vector(type, capacity, NULL);
+}
+
+static duckdb_vector host_vector(const ib_registry *registry, uint64_t tag, duckdb_type id, idx_t capacity,
+                                 budget *account) {
+    duckdb_logical_type type = id == DUCKDB_TYPE_DECIMAL || ib_registry_get(registry, tag)
+        ? ib_duck_logical(registry, tag) : ib_duck_type(id);
+    duckdb_vector v = make_vector(type, capacity, account);
+    ib_duck_destroy_type(&type);
     return v;
 }
 
@@ -160,6 +274,10 @@ static void destroy_vector(duckdb_vector *v) {
 static void reference_vector(duckdb_vector dst, duckdb_vector src) {
     if (!dst || !src) return;
     buffer *b = src->internal_ptr;
+    if (!ib_duck_equal(((buffer *)dst->internal_ptr)->logical, b->logical)) {
+        ib_duck_error("DuckDB vector reference type mismatch");
+        return;
+    }
     b->refs++;
     release_buffer(dst->internal_ptr);
     dst->internal_ptr = b;
@@ -168,9 +286,7 @@ static void reference_vector(duckdb_vector dst, duckdb_vector src) {
 static duckdb_logical_type vector_type(duckdb_vector v) {
     if (!v) return NULL;
     buffer *b = v->internal_ptr;
-    duckdb_logical_type type = ib_duck_type(b->type);
-    if (b->alias) ib_duck_set_alias(type, b->alias);
-    return type;
+    return ib_duck_clone_type(b->logical);
 }
 
 static void *vector_data(duckdb_vector v) {
@@ -189,6 +305,7 @@ static chunk *new_chunk(idx_t columns, idx_t capacity) {
     chunk *c = columns <= (SIZE_MAX - sizeof(*c)) / sizeof(*c->args)
         ? calloc(1, sizeof(*c) + columns * sizeof(*c->args)) : NULL;
     if (!c) ib_duck_error("out of memory creating DuckDB chunk");
+    else if (!(c->account = new_budget())) { free(c); return NULL; }
     else {
         c->columns = columns;
         c->capacity = capacity;
@@ -200,6 +317,7 @@ void ib_duck_free_chunk(duckdb_data_chunk handle) {
     chunk *c = (chunk *)handle;
     if (!c) return;
     for (idx_t i = 0; i < c->columns; ++i) ib_duck_free_vector(c->args[i]);
+    drop_budget(c->account);
     free(c);
 }
 
@@ -208,7 +326,7 @@ static duckdb_data_chunk create_chunk(duckdb_logical_type *types, idx_t columns)
     chunk *c = new_chunk(columns, vector_size());
     if (!c) return NULL;
     for (idx_t i = 0; i < columns; ++i) {
-        c->args[i] = create_vector(types[i], c->capacity);
+        c->args[i] = snapshot_vector(types[i], c->capacity, c->account);
         if (!c->args[i]) {
             ib_duck_free_chunk(&c->handle);
             return NULL;
@@ -223,42 +341,96 @@ static void destroy_chunk(duckdb_data_chunk *handle) {
     *handle = NULL;
 }
 
-static buffer *like_buffer(buffer *src, idx_t count) {
-    buffer *dst = new_buffer(src->type, count);
-    if (dst && src->alias) {
-        dst->alias = malloc(strlen(src->alias) + 1);
-        if (!dst->alias) {
-            ib_duck_error("out of memory copying DuckDB vector alias");
-            release_buffer(dst);
-            return NULL;
+static duckdb_vector struct_child(duckdb_vector v, idx_t index) {
+    buffer *b = v ? v->internal_ptr : NULL;
+    return b && b->type == DUCKDB_TYPE_STRUCT && index < b->children ? b->child[index] : NULL;
+}
+
+static duckdb_vector list_child(duckdb_vector v) {
+    buffer *b = v ? v->internal_ptr : NULL;
+    return b && list_type(b->type) ? b->child[0] : NULL;
+}
+
+static idx_t list_size(duckdb_vector v) { return list_child(v) ? ((buffer *)v->internal_ptr)->size : 0; }
+
+static duckdb_state set_list_size(duckdb_vector v, idx_t size) {
+    if (!list_child(v)) return DuckDBError;
+    // DuckDB permits set_size before reserve. Check both bounds at read time.
+    ((buffer *)v->internal_ptr)->size = size;
+    return DuckDBSuccess;
+}
+
+/* Check the full row-aligned subtree before allocating. On initial creation
+   lists also own a standard-size child. Later reserves grow it independently. */
+static bool measure(duckdb_logical_type logical, idx_t rows, bool initial, size_t *bytes) {
+    duckdb_type type = ib_duck_type_id(logical);
+    size_t stride = width(type == DUCKDB_TYPE_DECIMAL ? ib_duck_decimal_storage(logical) : type);
+    if (stride && rows > VECTOR_LIMIT / stride) return fail("DuckDB vector memory limit exceeded");
+    if (!fits(*bytes, mask_bytes(rows))) return false;
+    *bytes += mask_bytes(rows);
+    if (!fits(*bytes, rows * stride)) return false;
+    *bytes += rows * stride;
+    if (type == DUCKDB_TYPE_STRUCT || (initial && list_type(type))) {
+        if (type == DUCKDB_TYPE_MAP) {
+            if (!fits(*bytes, mask_bytes(rows))) return false;
+            *bytes += mask_bytes(rows);
         }
-        strcpy(dst->alias, src->alias);
+        for (idx_t j = 0; j < ib_duck_members(logical); ++j)
+            if (!measure(ib_duck_member(logical, j), rows, initial, bytes)) return false;
     }
-    return dst;
+    return true;
+}
+
+static bool reserve(buffer *b, idx_t n) {
+    buffer *items = child(b, 0);
+    if (n <= items->capacity) return items->type != DUCKDB_TYPE_STRUCT || grow(items, n);
+    idx_t capacity = items->capacity;
+    while (capacity < n) {
+        if (capacity > UINT64_MAX / 2) return fail("DuckDB list capacity overflow");
+        capacity *= 2;
+    }
+    size_t bytes = items->account->bytes;
+    return measure(items->logical, capacity - items->capacity, false, &bytes) && grow(items, capacity);
+}
+
+static duckdb_state list_reserve(duckdb_vector v, idx_t n) {
+    return list_child(v) && reserve(v->internal_ptr, n) ? DuckDBSuccess : DuckDBError;
+}
+
+static bool list_bounds(buffer *b, duckdb_list_entry entry) {
+    if (b->size > child(b, 0)->capacity || entry.offset > b->size || entry.length > b->size - entry.offset)
+        return fail("DuckDB list entry out of bounds");
+    return true;
+}
+
+static bool reset_vector(duckdb_vector v, idx_t capacity, budget *account) {
+    buffer *b = v->internal_ptr;
+    if (b->refs > 1 || b->capacity < capacity) {
+        buffer *fresh = new_buffer(b->logical, capacity, account);
+        if (!fresh) return false;
+        v->internal_ptr = fresh;
+        release_buffer(b);
+        return true;
+    }
+    clear_strings(b);
+    b->valid = NULL;
+    b->size = 0;
+    if (variable(b->type) || list_type(b->type)) memset(b->data, 0, b->capacity * width(b->type));
+    for (idx_t i = 0; i < b->children; ++i)
+        if (!reset_vector(b->child[i], list_type(b->type) ? vector_size() : b->capacity, account)) return false;
+    return true;
 }
 
 static void reset_chunk(duckdb_data_chunk handle) {
     chunk *c = (chunk *)handle;
     if (!c) return;
     c->rows = 0;
-    for (idx_t i = 0; i < c->columns; ++i) {
-        buffer *b = c->args[i]->internal_ptr;
-        if (b->refs > 1 || b->capacity < c->capacity) {
-            buffer *fresh = like_buffer(b, c->capacity);
-            if (!fresh) return;
-            c->args[i]->internal_ptr = fresh;
-            release_buffer(b);
-        } else {
-            free_bytes(b->strings);
-            b->strings = NULL;
-            b->valid = NULL;
-            if (variable(b->type)) memset(b->data, 0, b->capacity * width(b->type));
-        }
-    }
+    for (idx_t i = 0; i < c->columns; ++i)
+        if (!reset_vector(c->args[i], c->capacity, c->account)) return;
 }
 
 static idx_t chunk_columns(duckdb_data_chunk c) { return c ? ((chunk *)c)->columns : 0; }
-static idx_t chunk_rows(duckdb_data_chunk c) { return c ? ((chunk *)c)->rows : 0; }
+idx_t ib_duck_chunk_size(duckdb_data_chunk c) { return c ? ((chunk *)c)->rows : 0; }
 
 static duckdb_vector chunk_vector(duckdb_data_chunk c, idx_t col) {
     return col < chunk_columns(c) ? ((chunk *)c)->args[col] : NULL;
@@ -303,8 +475,10 @@ static bool write_string(buffer *b, idx_t row, const char *data, idx_t n, bool c
         s.value.inlined.length = (uint32_t)n;
         if (n) memcpy(s.value.inlined.inlined, data, n);
     } else {
+        if (!fits(b->account->bytes, sizeof(allocation) + n)) return false;
         allocation *a = allocate_bytes(b->strings, n);
         if (!a) return false;
+        b->account->bytes += sizeof(*a) + n;
         b->strings = a;
         memcpy(a->bytes, data, n);
         s.value.pointer.length = (uint32_t)n;
@@ -330,32 +504,75 @@ static void assign_unchecked(duckdb_vector v, idx_t i, const char *data, idx_t n
     if (v) write_string(v->internal_ptr, i, data, n, false);
 }
 
-/* Materialize constants and selections as flat vectors. Data accessors can
-   then expose the physical layout directly for every callback. */
-static void reference_value(duckdb_vector v, duckdb_value value) {
-    if (!v || !value) return;
-    buffer *old = v->internal_ptr;
-    // A referenced constant can supply the entire output of a scalar.
-    buffer *b = like_buffer(old, old->capacity < vector_size() ? vector_size() : old->capacity);
-    if (!b) return;
-    if (ib_duck_is_null(value)) {
-        memset(writable_mask(b), 0, mask_bytes(b->capacity));
-    } else {
+static bool mark_null(buffer *b, idx_t row) {
+    if (row >= b->capacity) return fail("DuckDB child vector out of bounds");
+    set_invalid(writable_mask(b), row);
+    if (b->type == DUCKDB_TYPE_STRUCT)
+        for (idx_t i = 0; i < b->children; ++i)
+            if (!mark_null(child(b, i), row)) return false;
+    return true;
+}
+
+/* Lists and maps append to a single child vector. Map entries are structs
+   even though the host stores just the alternating key and value. */
+static bool append(buffer *b, idx_t row, idx_t count) {
+    if (count > UINT64_MAX - b->size) return fail("DuckDB list length overflow");
+    if (!reserve(b, b->size + count)) return false;
+    ((duckdb_list_entry *)b->data)[row] = (duckdb_list_entry){b->size, count};
+    b->size += count;
+    return true;
+}
+
+static bool put_value(buffer *b, idx_t row, duckdb_value v) {
+    if (!v) return false;
+    if (ib_duck_is_null(v)) return mark_null(b, row);
+    if (!ib_duck_equal(ib_duck_value_type(v), b->logical)) return false;
+    if (b->type == DUCKDB_TYPE_STRUCT) {
+        for (idx_t j = 0; j < b->children; ++j)
+            if (!put_value(child(b, j), row, ib_duck_child(v, j))) return false;
+        return true;
+    }
+    if (list_type(b->type)) {
+        bool map = b->type == DUCKDB_TYPE_MAP;
+        idx_t start = b->size, count = ib_duck_children(v);
+        buffer *items = child(b, 0);
+        if ((map && count % 2) || !append(b, row, map ? count / 2 : count)) return false;
+        for (idx_t j = 0; j < count; ++j) {
+            buffer *dst = map ? child(items, j % 2) : items;
+            if (!put_value(dst, start + (map ? j / 2 : j), ib_duck_child(v, j))) return false;
+        }
+        return true;
+    }
+    if (variable(b->type)) {
         ib_string s;
-        bool text = variable(b->type);
-        if (!ib_duck_read_value(value, b->type, text ? (void *)&s : b->data)) {
-            ib_duck_error("DuckDB value does not match vector type");
-            release_buffer(b);
-            return;
-        }
-        if (text && !write_string(b, 0, s.data, s.size, false)) {
-            release_buffer(b);
-            return;
-        }
+        return ib_duck_read_value(v, b->type, &s) && write_string(b, row, s.data, s.size, false);
+    }
+    return ib_duck_read_value(v, ib_duck_type_id(b->logical), (char *)b->data + row * width(b->type));
+}
+
+/* Broadcast the parent entries, sharing list ranges and string storage. */
+static void broadcast(buffer *b) {
+    if (!is_valid(b->valid, 0)) memset(b->valid, 0, mask_bytes(b->capacity));
+    if (b->type == DUCKDB_TYPE_STRUCT) {
+        for (idx_t i = 0; i < b->children; ++i) broadcast(child(b, i));
+    } else {
         size_t stride = width(b->type);
         for (idx_t i = 1; i < b->capacity; ++i)
             memcpy((char *)b->data + i * stride, b->data, stride);
     }
+}
+
+static void reference_value(duckdb_vector v, duckdb_value value) {
+    if (!v || !value) return;
+    buffer *old = v->internal_ptr;
+    buffer *b = new_buffer(old->logical, old->capacity < vector_size() ? vector_size() : old->capacity, old->account);
+    if (!b) return;
+    if (!put_value(b, 0, value)) {
+        ib_duck_error("DuckDB value does not match vector type");
+        release_buffer(b);
+        return;
+    }
+    broadcast(b);
     v->internal_ptr = b;
     release_buffer(old);
 }
@@ -374,26 +591,36 @@ static duckdb_selection_vector create_selection(idx_t count) {
 static void destroy_selection(duckdb_selection_vector sel) { free(sel); }
 static sel_t *selection_data(duckdb_selection_vector sel) { return sel ? ((selection *)sel)->rows : NULL; }
 
+static bool copy_row(buffer *src, buffer *dst, idx_t row, idx_t pos) {
+    if (row >= src->capacity || pos >= dst->capacity) return fail("DuckDB selection index out of range");
+    if (!is_valid(src->valid, row)) return mark_null(dst, pos);
+    if (dst->valid) set_valid(dst->valid, pos);
+    if (variable(src->type)) {
+        duckdb_string_t *s = (duckdb_string_t *)src->data + row;
+        return write_string(dst, pos, string_data(s), string_length(*s), false);
+    }
+    if (src->type == DUCKDB_TYPE_STRUCT) {
+        for (idx_t j = 0; j < src->children; ++j)
+            if (!copy_row(child(src, j), child(dst, j), row, pos)) return false;
+    } else if (list_type(src->type)) {
+        duckdb_list_entry entry = ((duckdb_list_entry *)src->data)[row];
+        idx_t base = dst->size;
+        if (!list_bounds(src, entry) || !append(dst, pos, entry.length)) return false;
+        for (idx_t j = 0; j < entry.length; ++j)
+            if (!copy_row(child(src, 0), child(dst, 0), entry.offset + j, base + j)) return false;
+    } else {
+        size_t stride = width(src->type);
+        memcpy((char *)dst->data + pos * stride, (char *)src->data + row * stride, stride);
+    }
+    return true;
+}
+
 static bool copy_rows(buffer *src, buffer *dst, selection *sel, idx_t count, idx_t start, idx_t pos) {
-    if (src->type != dst->type || start > count || (sel && count > sel->count) ||
+    if (!ib_duck_equal(src->logical, dst->logical) || start > count || (sel && count > sel->count) ||
         pos > dst->capacity || count - start > dst->capacity - pos)
         return fail("invalid DuckDB vector copy");
-    size_t stride = width(src->type);
-    for (idx_t i = start; i < count; ++i, ++pos) {
-        idx_t row = sel ? sel->rows[i] : i;
-        if (row >= src->capacity) return fail("DuckDB selection index out of range");
-        if (!is_valid(src->valid, row)) {
-            set_invalid(writable_mask(dst), pos);
-            continue;
-        }
-        if (dst->valid) set_valid(dst->valid, pos);
-        if (variable(src->type)) {
-            duckdb_string_t *s = (duckdb_string_t *)src->data + row;
-            if (!write_string(dst, pos, string_data(s), string_length(*s), false)) return false;
-        } else {
-            memcpy((char *)dst->data + pos * stride, (char *)src->data + row * stride, stride);
-        }
-    }
+    for (idx_t i = start; i < count; ++i, ++pos)
+        if (!copy_row(src, dst, sel ? sel->rows[i] : i, pos)) return false;
     return true;
 }
 
@@ -401,12 +628,16 @@ static void copy_selection(duckdb_vector from, duckdb_vector to, duckdb_selectio
                            idx_t count, idx_t start, idx_t pos) {
     if (!from || !to) return;
     buffer *src = from->internal_ptr, *dst = to->internal_ptr;
-    if (src != dst) {
+    if (src != dst && !src->children) {
         copy_rows(src, dst, (selection *)sel, count, start, pos);
         return;
     }
-    /* The destination may overlap later source rows. */
-    buffer *tmp = new_buffer(src->type, src->capacity);
+    if (start > count || pos > dst->capacity || count - start > dst->capacity - pos) {
+        ib_duck_error("invalid DuckDB vector copy");
+        return;
+    }
+    /* Overlap may be in a referenced child even with distinct parents. */
+    buffer *tmp = new_buffer(src->logical, count - start, NULL);
     if (!tmp) return;
     if (copy_rows(src, tmp, (selection *)sel, count, start, 0))
         copy_rows(tmp, dst, NULL, count - start, 0, pos);
@@ -420,7 +651,7 @@ static void slice_vector(duckdb_vector v, duckdb_selection_vector sel, idx_t cou
         ib_duck_error("DuckDB selection exceeds vector capacity");
         return;
     }
-    buffer *dst = like_buffer(src, count);
+    buffer *dst = new_buffer(src->logical, count, src->account);
     if (!dst) return;
     if (!copy_rows(src, dst, (selection *)sel, count, 0, 0)) {
         release_buffer(dst);
@@ -445,6 +676,7 @@ static bool put_number(buffer *b, idx_t i, int64_t x) {
         if (x < INT16_MIN || x > INT16_MAX) return fail("DuckDB SMALLINT argument out of range");
         ((int16_t *)b->data)[i] = (int16_t)x;
         break;
+    case DUCKDB_TYPE_DATE:
     case DUCKDB_TYPE_INTEGER:
         if (x < INT32_MIN || x > INT32_MAX) return fail("DuckDB INTEGER argument out of range");
         ((int32_t *)b->data)[i] = (int32_t)x;
@@ -474,19 +706,110 @@ static bool put_number(buffer *b, idx_t i, int64_t x) {
     return true;
 }
 
+/* UUID uses RFC byte order in the host and a sign-biased HUGEINT in DuckDB. */
+static bool put_uuid(buffer *b, idx_t i, const char *data, size_t size) {
+    if (!data || size != 16) return fail("invalid DuckDB UUID input");
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t hi = 0, lo = 0;
+    for (size_t j = 0; j < 8; ++j) {
+        hi = hi << 8 | p[j];
+        lo = lo << 8 | p[j + 8];
+    }
+    ((duckdb_hugeint *)b->data)[i] = (duckdb_hugeint){lo, (int64_t)(hi ^ (UINT64_C(1) << 63))};
+    return true;
+}
+
+static void get_uuid(buffer *b, idx_t i, uint8_t out[16]) {
+    duckdb_hugeint x = ((duckdb_hugeint *)b->data)[i];
+    uint64_t hi = (uint64_t)x.upper ^ (UINT64_C(1) << 63);
+    for (size_t j = 0; j < 8; ++j) {
+        out[7 - j] = (uint8_t)(hi >> (8 * j));
+        out[15 - j] = (uint8_t)(x.lower >> (8 * j));
+    }
+}
+
+static bool put_word(buffer *b, idx_t i, uint64_t x) {
+    if (width(b->type) != 8) return put_number(b, i, (int64_t)x);
+    memcpy((char *)b->data + 8 * i, &x, 8);
+    return true;
+}
+
+/* Read packed values directly into the physical child vectors. A map has
+   no validity byte on the intermediate key/value struct. */
+static bool unpack(ib_reader *r, buffer *b, idx_t i, bool tagged) {
+    if (tagged) {
+        uint8_t tag;
+        if (!ib_read_u8(r, &tag) || tag > 1) return false;
+        if (!tag) return mark_null(b, i);
+    }
+    if (b->type == DUCKDB_TYPE_STRUCT) {
+        for (idx_t j = 0; j < b->children; ++j)
+            if (!unpack(r, child(b, j), i, true)) return false;
+        return true;
+    }
+    uint32_t n;
+    if (list_type(b->type)) {
+        idx_t base = b->size;
+        bool map = b->type == DUCKDB_TYPE_MAP;
+        if (!ib_read_u32(r, &n) || n > (r->size - r->at) / (map ? 2 : 1) || !append(b, i, n))
+            return false;
+        for (idx_t j = 0; j < n; ++j)
+            if (!unpack(r, child(b, 0), base + j, !map)) return false;
+        return true;
+    }
+    if (variable(b->type) || b->type == DUCKDB_TYPE_UUID) {
+        if (!ib_read_u32(r, &n) || n > r->size - r->at) return false;
+        const char *data = (const char *)r->data + r->at;
+        r->at += n;
+        return b->type == DUCKDB_TYPE_UUID ? put_uuid(b, i, data, n) : write_string(b, i, data, n, false);
+    }
+    uint64_t lo, hi;
+    if (!ib_read_u64(r, &lo)) return false;
+    if (width(b->type) != 16) {
+        if (b->type == DUCKDB_TYPE_UBIGINT && (!ib_read_u64(r, &hi) || hi)) return false;
+        return put_word(b, i, lo);
+    }
+    if (!ib_read_u64(r, &hi)) return false;
+    if (b->type == DUCKDB_TYPE_INTERVAL) {
+        hi += lo >> 63;
+        int32_t days = (int32_t)hi;
+        int32_t months = (int32_t)((hi - days) >> 32);
+        ((duckdb_interval *)b->data)[i] = (duckdb_interval){months, days, (int64_t)lo};
+    } else {
+        if (b->type == DUCKDB_TYPE_UHUGEINT) hi ^= UINT64_C(1) << 63;
+        ib_wide pair = {lo, hi};
+        memcpy((char *)b->data + i * sizeof(pair), &pair, sizeof(pair));
+    }
+    return true;
+}
+
 static bool import_column(buffer *b, const ib_vector *in, idx_t offset, idx_t count) {
-    if (ib_duck_map(b->type) != in->type) return fail("DuckDB input type mismatch");
     const ib_string *strings = in->data;
     const int64_t *slots = in->data;
-    bool wide = width(b->type) == sizeof(int64_t);
-    if (wide && count) memcpy(b->data, slots + offset, count * sizeof(int64_t));
+    bool decimal = ib_duck_type_id(b->logical) == DUCKDB_TYPE_DECIMAL;
+    bool direct = width(b->type) == 8 && !decimal;
+    if (direct && count) memcpy(b->data, slots + offset, count * sizeof(int64_t));
     for (idx_t i = 0; i < count; ++i) {
         idx_t row = offset + i;
         if (!in->valid[row]) {
-            set_invalid(writable_mask(b), i);
+            if (!mark_null(b, i)) return false;
+        } else if (direct) {
+            continue;
+        } else if (b->children) {
+            ib_reader r = {(const uint8_t *)strings[row].data, strings[row].size, 0};
+            if (!r.data || !unpack(&r, b, i, false) || r.at != r.size) return fail("invalid DuckDB nested input");
         } else if (variable(b->type)) {
             if (!write_string(b, i, strings[row].data, strings[row].size, false)) return false;
-        } else if (!wide && !put_number(b, i, slots[row])) return false;
+        } else if (b->type == DUCKDB_TYPE_UUID) {
+            if (!put_uuid(b, i, strings[row].data, strings[row].size)) return false;
+        } else if (b->type == DUCKDB_TYPE_INTERVAL) {
+            ib_interval x = ((const ib_interval *)in->data)[row];
+            ((duckdb_interval *)b->data)[i] = (duckdb_interval){x.months, x.days, x.micros};
+        } else if (width(b->type) == 16) {
+            memcpy((char *)b->data + 16 * i, (const char *)in->data + 16 * row, 16);
+        } else if (decimal) {
+            if (!put_word(b, i, ((const ib_wide *)in->data)[row].lo)) return false;
+        } else if (!put_number(b, i, slots[row])) return false;
     }
     return true;
 }
@@ -500,7 +823,11 @@ int32_t ib_duck_input_slice(ib_call *call, idx_t offset, idx_t count, duckdb_dat
     if (!c) return 0;
     c->rows = count;
     for (idx_t i = 0; i < c->columns; ++i) {
-        c->args[i] = new_vector(fn->args[i], count);
+        if (call->args[i].type != fn->desc.args[i]) {
+            ib_duck_free_chunk(&c->handle);
+            return fail("DuckDB input type mismatch");
+        }
+        c->args[i] = host_vector(fn->registry, fn->desc.args[i], fn->args[i], count, c->account);
         if (!c->args[i] || !import_column(c->args[i]->internal_ptr, &call->args[i], offset, count)) {
             ib_duck_free_chunk(&c->handle);
             return 0;
@@ -513,9 +840,9 @@ int32_t ib_duck_input_slice(ib_call *call, idx_t offset, idx_t count, duckdb_dat
 int32_t ib_duck_output(ib_call *call, idx_t count, duckdb_vector *out) {
     ib_duck_function *fn = call->user;
     *out = NULL;
-    if (count > vector_size() || count > call->count || ib_duck_map(fn->result) != call->out->type)
+    if (count > vector_size() || count > call->count || fn->desc.result != call->out->type)
         return fail("invalid DuckDB output batch");
-    *out = new_vector(fn->result, count);
+    *out = host_vector(fn->registry, fn->desc.result, fn->result, count, NULL);
     return *out != NULL;
 }
 
@@ -526,6 +853,7 @@ static int64_t get_number(buffer *b, idx_t i) {
     case DUCKDB_TYPE_TINYINT: return ((int8_t *)b->data)[i];
     case DUCKDB_TYPE_SMALLINT: return ((int16_t *)b->data)[i];
     case DUCKDB_TYPE_USMALLINT: return ((uint16_t *)b->data)[i];
+    case DUCKDB_TYPE_DATE:
     case DUCKDB_TYPE_INTEGER: return ((int32_t *)b->data)[i];
     case DUCKDB_TYPE_UINTEGER: return ((uint32_t *)b->data)[i];
     case DUCKDB_TYPE_FLOAT: {
@@ -538,49 +866,178 @@ static int64_t get_number(buffer *b, idx_t i) {
     }
 }
 
+static uint64_t get_word(buffer *b, idx_t i) {
+    if (width(b->type) != 8) return (uint64_t)get_number(b, i);
+    uint64_t x;
+    memcpy(&x, (char *)b->data + 8 * i, 8);
+    return x;
+}
+
+static bool pack(ib_writer *w, buffer *b, idx_t i, bool tagged) {
+    if (i >= b->capacity) return fail("DuckDB child vector out of bounds");
+    bool valid = is_valid(b->valid, i);
+    if (tagged && !ib_write_u8(w, valid)) return false;
+    if (!valid) return tagged || fail("NULL DuckDB map entry");
+    if (b->type == DUCKDB_TYPE_STRUCT) {
+        for (idx_t j = 0; j < b->children; ++j)
+            if (!pack(w, child(b, j), i, true)) return false;
+        return true;
+    }
+    if (list_type(b->type)) {
+        duckdb_list_entry entry = ((duckdb_list_entry *)b->data)[i];
+        if (!list_bounds(b, entry) || entry.length > UINT32_MAX || !ib_write_u32(w, entry.length)) return false;
+        for (idx_t j = 0; j < entry.length; ++j)
+            if (!pack(w, child(b, 0), entry.offset + j, b->type == DUCKDB_TYPE_LIST)) return false;
+        return true;
+    }
+    if (variable(b->type)) {
+        duckdb_string_t *s = (duckdb_string_t *)b->data + i;
+        uint32_t n = string_length(*s);
+        return string_data(s) && ib_write_u32(w, n) && ib_write(w, string_data(s), n);
+    }
+    if (b->type == DUCKDB_TYPE_UUID) {
+        uint8_t bytes[16];
+        get_uuid(b, i, bytes);
+        return ib_write_u32(w, sizeof(bytes)) && ib_write(w, bytes, sizeof(bytes));
+    }
+    if (b->type == DUCKDB_TYPE_INTERVAL) {
+        duckdb_interval x = ((duckdb_interval *)b->data)[i];
+        uint64_t hi = ((uint64_t)x.months << 32) + x.days - (x.micros < 0);
+        return ib_write_u64(w, x.micros) && ib_write_u64(w, hi);
+    }
+    if (width(b->type) == 16) {
+        ib_wide pair;
+        memcpy(&pair, (char *)b->data + i * sizeof(pair), sizeof(pair));
+        if (b->type == DUCKDB_TYPE_UHUGEINT) pair.hi ^= UINT64_C(1) << 63;
+        return ib_write_u64(w, pair.lo) && ib_write_u64(w, pair.hi);
+    }
+    return ib_write_u64(w, get_word(b, i)) && (b->type != DUCKDB_TYPE_UBIGINT || ib_write_u64(w, 0));
+}
+
 /* The extension may have copied duckdb_string_t directly from its input.
-   Pack all live bytes before destroying either vector. One release frees the
-   whole call, including earlier batches when a later batch fails. */
-static int32_t store_strings(ib_call *call, buffer *b, idx_t offset, idx_t count) {
-    duckdb_string_t *src = b->data;
-    ib_string *dst = call->out->data;
+   Copy live bytes before destroying either vector. One release frees every
+   column and slice, even if a later slice fails. */
+static char *output_bytes(ib_call *call, size_t n) {
+    allocation *head = call->owner;
+    if (n > VECTOR_LIMIT || sizeof(allocation) + n > VECTOR_LIMIT - (head ? head->total : 0)) {
+        ib_duck_error("DuckDB result batch exceeds memory limit");
+        return NULL;
+    }
+    allocation *a = allocate_bytes(head, n);
+    if (!a) return NULL;
+    call->owner = a;
+    call->release = free_bytes;
+    return a->bytes;
+}
+
+static bool store_strings(ib_call *call, buffer *b, ib_string *dst, idx_t start, idx_t count) {
+    duckdb_string_t *src = (duckdb_string_t *)b->data + start;
     size_t total = 0;
     for (idx_t i = 0; i < count; ++i) {
-        if (!is_valid(b->valid, i)) continue;
+        if (!is_valid(b->valid, start + i)) continue;
         uint32_t n = string_length(src[i]);
         if (!string_data(src + i) || n > SIZE_MAX - total) return fail("invalid DuckDB output string");
         total += n;
     }
-    allocation *a = allocate_bytes(call->owner, total ? total : 1);
-    if (!a) return 0;
-    call->owner = a;
-    call->release = free_bytes;
-    char *p = a->bytes;
+    char *p = output_bytes(call, total ? total : 1);
+    if (!p) return false;
     for (idx_t i = 0; i < count; ++i) {
-        call->out->valid[offset + i] = is_valid(b->valid, i);
-        if (!call->out->valid[offset + i]) continue;
+        if (!is_valid(b->valid, start + i)) continue;
         uint32_t n = string_length(src[i]);
-        dst[offset + i] = (ib_string){p, n};
+        dst[i] = (ib_string){p, n};
         if (n) memcpy(p, string_data(src + i), n);
         p += n;
     }
-    return 1;
+    return true;
+}
+
+static bool store_nested(ib_call *call, buffer *b, ib_vector *out, idx_t start, idx_t offset, idx_t count) {
+    ib_writer w = {0};
+    bool ok = true;
+    for (idx_t i = 0; i < count; ++i) {
+        idx_t row = offset + i;
+        if (!out->valid[row]) continue;
+        w.size = 0;
+        if (!pack(&w, b, start + i, false)) {
+            ok = fail("could not pack DuckDB nested output");
+            break;
+        }
+        char *p = output_bytes(call, w.size);
+        if (!p) { ok = false; break; }
+        memcpy(p, w.data, w.size);
+        ((ib_string *)out->data)[row] = (ib_string){p, w.size};
+    }
+    free(w.data);
+    return ok;
+}
+
+static bool store_column(ib_call *call, buffer *b, ib_vector *out, idx_t start, idx_t offset, idx_t count,
+                         bool strict) {
+    if (start > b->capacity || count > b->capacity - start || offset > call->count || count > call->count - offset)
+        return fail("DuckDB function returned wrong vector size");
+    for (idx_t i = 0; i < count; ++i) {
+        out->valid[offset + i] = is_valid(b->valid, start + i);
+        if (strict && b->children)
+            for (idx_t j = 0; j < call->argc; ++j)
+                if (!call->args[j].valid[offset + i]) out->valid[offset + i] = 0;
+    }
+    if (b->children) return store_nested(call, b, out, start, offset, count);
+    if (variable(b->type)) return store_strings(call, b, (ib_string *)out->data + offset, start, count);
+    bool decimal = ib_duck_type_id(b->logical) == DUCKDB_TYPE_DECIMAL;
+    if (width(b->type) == 8 && !decimal) {
+        if (count) memcpy((int64_t *)out->data + offset, (int64_t *)b->data + start, count * 8);
+        return true;
+    }
+    char *bytes = b->type == DUCKDB_TYPE_UUID ? output_bytes(call, 16 * count) : NULL;
+    if (b->type == DUCKDB_TYPE_UUID && !bytes) return false;
+    for (idx_t i = 0; i < count; ++i) {
+        idx_t row = offset + i, src = start + i;
+        if (!out->valid[row]) continue;
+        if (b->type == DUCKDB_TYPE_UUID) {
+            get_uuid(b, src, (uint8_t *)bytes + 16 * i);
+            ((ib_string *)out->data)[row] = (ib_string){bytes + 16 * i, 16};
+        } else if (b->type == DUCKDB_TYPE_INTERVAL) {
+            duckdb_interval x = ((duckdb_interval *)b->data)[src];
+            ((ib_interval *)out->data)[row] = (ib_interval){x.micros, x.days, x.months};
+        } else if (width(b->type) == 16) {
+            memcpy((char *)out->data + row * 16, (char *)b->data + src * 16, 16);
+        } else if (decimal) {
+            uint64_t x = get_word(b, src);
+            ((ib_wide *)out->data)[row] = (ib_wide){x, (int64_t)x < 0 ? UINT64_MAX : 0};
+        } else ((int64_t *)out->data)[row] = get_number(b, src);
+    }
+    return !ib_duck_failed();
 }
 
 int32_t ib_duck_store_slice(ib_call *call, idx_t offset, idx_t count, duckdb_vector out) {
     buffer *b = out->internal_ptr;
     ib_duck_function *fn = call->user;
-    if (offset > call->count || count > call->count - offset || count > b->capacity || b->type != fn->result)
-        return fail("DuckDB function returned wrong vector size or type");
-    if (variable(b->type)) return store_strings(call, b, offset, count);
-    int64_t *slots = call->out->data;
-    bool wide = width(b->type) == sizeof(int64_t);
-    if (wide && count) memcpy(slots + offset, b->data, count * sizeof(int64_t));
+    if (ib_duck_type_id(b->logical) != fn->result) return fail("DuckDB function returned wrong vector type");
+    bool strict = fn->desc.kind == IB_SCALAR && !(fn->desc.flags & IB_CALLED_ON_NULL);
+    return store_column(call, b, call->out, 0, offset, count, strict);
+}
+
+duckdb_data_chunk ib_duck_table_chunk(const ib_registry *registry, const ib_field *columns, idx_t count) {
+    if (!count || count > 1024) return NULL;
+    duckdb_logical_type types[1024] = {0};
+    duckdb_data_chunk result = NULL;
+    size_t bytes = 0;
     for (idx_t i = 0; i < count; ++i) {
-        call->out->valid[offset + i] = is_valid(b->valid, i);
-        if (!wide && call->out->valid[offset + i]) slots[offset + i] = get_number(b, i);
+        types[i] = ib_duck_logical(registry, columns[i].type);
+        if (!types[i] || !measure(types[i], vector_size(), true, &bytes)) goto done;
     }
-    return !ib_duck_failed();
+    result = create_chunk(types, count);
+done:
+    for (idx_t i = 0; i < count; ++i) ib_duck_destroy_type(&types[i]);
+    return result;
+}
+
+int32_t ib_duck_store_chunk(ib_call *call, duckdb_data_chunk handle, idx_t offset, idx_t count) {
+    chunk *c = (chunk *)handle;
+    if (!c || offset > c->rows || count > c->rows - offset) return fail("invalid DuckDB table slice");
+    for (idx_t i = 0; i < c->columns; ++i)
+        if (!store_column(call, c->args[i]->internal_ptr, &call->out[i], offset, 0, count, false)) return 0;
+    return 1;
 }
 
 void ib_duck_vectors_api(duckdb_ext_api_v1 *api) {
@@ -593,7 +1050,7 @@ void ib_duck_vectors_api(duckdb_ext_api_v1 *api) {
     api->duckdb_data_chunk_reset = reset_chunk;
     api->duckdb_data_chunk_get_column_count = chunk_columns;
     api->duckdb_data_chunk_get_vector = chunk_vector;
-    api->duckdb_data_chunk_get_size = chunk_rows;
+    api->duckdb_data_chunk_get_size = ib_duck_chunk_size;
     api->duckdb_data_chunk_set_size = set_rows;
     api->duckdb_vector_get_column_type = vector_type;
     api->duckdb_vector_get_data = vector_data;
@@ -605,6 +1062,11 @@ void ib_duck_vectors_api(duckdb_ext_api_v1 *api) {
     api->duckdb_validity_set_row_validity = set_validity;
     api->duckdb_validity_set_row_invalid = set_invalid;
     api->duckdb_validity_set_row_valid = set_valid;
+    api->duckdb_list_vector_get_child = list_child;
+    api->duckdb_list_vector_get_size = list_size;
+    api->duckdb_list_vector_set_size = set_list_size;
+    api->duckdb_list_vector_reserve = list_reserve;
+    api->duckdb_struct_vector_get_child = struct_child;
     api->duckdb_create_vector = create_vector;
     api->duckdb_destroy_vector = destroy_vector;
     api->duckdb_slice_vector = slice_vector;

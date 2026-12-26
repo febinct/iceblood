@@ -95,7 +95,7 @@ static void constant(duckdb_function_info info, duckdb_data_chunk input, duckdb_
     duckdb_destroy_vector(&scratch);
 }
 
-static void copy_list(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
+static void copy_vector(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
     (void)info;
     duckdb_vector_reference_vector(output, duckdb_data_chunk_get_vector(input, 0));
 }
@@ -334,18 +334,21 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, s
     }
     duckdb_logical_type bigint = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
     duckdb_logical_type list = duckdb_create_list_type(bigint);
+    duckdb_logical_type array = duckdb_create_array_type(bigint, 2);
     duckdb_logical_type text = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
     duckdb_logical_type blob = duckdb_create_logical_type(DUCKDB_TYPE_BLOB);
     bool ok = scalar(con, "legacy_mask", bigint, mask) &&
               table(con) &&
               scalar(con, "legacy_constant", bigint, constant) &&
               scalar(con, "legacy_shift", bigint, shift) &&
-              scalar(con, "legacy_list", list, copy_list) &&
+              scalar(con, "legacy_list", list, copy_vector) &&
+              scalar(con, "legacy_array", array, copy_vector) &&
               scalar(con, "legacy_text", text, copy_bytes) &&
               scalar(con, "legacy_blob", blob, copy_bytes) &&
               aggregate(con, bigint, false) && aggregate(con, bigint, true);
     duckdb_destroy_logical_type(&bigint);
     duckdb_destroy_logical_type(&list);
+    duckdb_destroy_logical_type(&array);
     duckdb_destroy_logical_type(&text);
     duckdb_destroy_logical_type(&blob);
     if (!ok) access->set_error(info, "legacy registration failed");
