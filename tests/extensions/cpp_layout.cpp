@@ -20,6 +20,8 @@
 #include "duckdb/common/compressed_file_system.hpp"
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/logical_type_info.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
@@ -29,6 +31,7 @@
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/database.hpp"
@@ -40,6 +43,7 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
@@ -111,6 +115,7 @@ SIZE(CastParameters, 64);
 SIZE(CastFunctionSet, 96);
 SIZE(TypeManager, 16);
 FIELD(TaskScheduler, pools, 56);
+FIELD(TaskSchedulerPool, requested_thread_count, 64);
 FIELD(TaskSchedulerPool, current_thread_count, 72);
 SIZE(HTTPParams, patch ? 320 : 312);
 FIELD(HTTPParams, http_util, patch ? 256 : 248);
@@ -156,6 +161,7 @@ static_assert(uint8_t(CatalogType::TABLE_FUNCTION_ENTRY) == abi_layout::table);
 static_assert(uint8_t(CatalogType::SCALAR_FUNCTION_ENTRY) == abi_layout::scalar);
 static_assert(uint8_t(CatalogType::AGGREGATE_FUNCTION_ENTRY) == abi_layout::aggregate);
 static_assert(uint8_t(FunctionParameterKind::POSITIONAL_ONLY) == abi_layout::positional);
+static_assert(uint8_t(FunctionParameterKind::VAR_POSITIONAL) == abi_layout::varargs);
 static_assert(uint8_t(FunctionParameterKind::STANDARD) == abi_layout::standard);
 static_assert(uint8_t(FunctionParameterKind::KEYWORD_ONLY) == abi_layout::keyword);
 static_assert(uint8_t(FunctionParameterKind::VAR_KEYWORD) == abi_layout::kwargs);
@@ -174,6 +180,7 @@ FIELD(FunctionSignature, typed_kwargs, abi_layout::typed_kwargs);
 FIELD(TypedKwargs, options, 0);
 SIZE(TypedKwarg, abi_layout::option_size);
 FIELD(TypedKwarg, name, 0);
+FIELD(TypedKwarg, aliases, 32);
 FIELD(TypedKwarg, type, abi_layout::option_type);
 FIELD(FunctionSignature, return_type, abi_layout::result);
 FIELD(ScalarFunction, signature, abi_layout::signature);
@@ -248,7 +255,11 @@ FIELD(ExtensionCallbackManager, callback_registry, 48);
 FIELD(DBConfig, callback_manager, patch ? 1640 : 1584);
 SIZE(ParserExtension, 40);
 FIELD(ParserExtension, parser_info, 24);
+FIELD(MetaTransaction, transaction_validity, 24);
+FIELD(ValidChecker, is_invalidated, 48);
+FIELD(ValidChecker, invalidated_msg, 56);
 FIELD(RegisteredStateManager, registered_state, 48);
+FIELD(RegisteredStateManager, state_snapshot, 104);
 FIELD(RegisteredStateManager, has_states, 120);
 static_assert(GeneratedSettingInfo::MaxSettingIndex == (patch ? 144 : 140));
 SIZE(ErrorData, 128);
@@ -289,6 +300,7 @@ FIELD(LogManager, registered_log_types, 304);
 FIELD(ObjectCache, non_evictable_entries, 144);
 FIELD(ConnectionManager, connections, 48);
 FIELD(ConnectionManager, connection_count, 104);
+FIELD(ConnectionManager, current_connection_id, 112);
 static_assert(AutoinstallKnownExtensionsSetting::SettingIndex == 16);
 static_assert(AutoloadKnownExtensionsSetting::SettingIndex == 17);
 static_assert(FileSearchPathSetting::SettingIndex == (patch ? 85 : 83));
@@ -301,6 +313,7 @@ FIELD(ClientContext, logger, patch ? 88 : 64);
 FIELD(ClientContext, config, patch ? 104 : 80);
 FIELD(ClientContext, client_data, patch ? 576 : 552);
 FIELD(ClientContext, connection_id, patch ? 816 : 792);
+FIELD(ClientContext, connection_type, patch ? 824 : 800);
 FIELD(ClientConfig, user_settings, 264);
 SIZE(ClientData, 168);
 FIELD(ClientData, profiler, 0);
@@ -318,6 +331,11 @@ FIELD(ClientData, client_buffer_manager, 152);
 SIZE(CatalogSearchEntry, patch ? 96 : 72);
 SIZE(CatalogSearchPath, 56);
 FIELD(ExpressionExecutor, context, 32);
+SIZE(BoundColumnRefExpression, 96);
+FIELD(BoundColumnRefExpression, binding, 72);
+FIELD(BoundColumnRefExpression, depth, 88);
+FIELD(ColumnBinding, column_index, 8);
+static_assert(uint8_t(ExpressionType::BOUND_COLUMN_REF) == 228 && uint8_t(ExpressionClass::BOUND_COLUMN_REF) == 28);
 SIZE(BoundConstantExpression, 120);
 FIELD(BoundConstantExpression, value, 72);
 static_assert(uint8_t(ExpressionClass::BOUND_CONSTANT) == 31);
@@ -449,6 +467,10 @@ SIZE(ArenaChunk, 56);
 
 SIZE(TableFunction, 496);
 FIELD(TableFunction, bind, 176);
+FIELD(TableFunction, get_multi_file_reader, 352);
+FIELD(BoundTableFunction, get_multi_file_reader, 176);
+FIELD(TableFunctionBindInput, table_function, 48);
+SIZE(FileGlobInput, 40);
 FIELD(TableFunction, init_global, 200);
 FIELD(TableFunction, init_local, 208);
 FIELD(TableFunction, function, 216);
@@ -486,7 +508,10 @@ bool filesystem_slots() {
     using Glob = vector<OpenFileInfo> (FileSystem::*)(const string &, FileOpener *);
     using Client = optional_ptr<ClientContext> (FileOpener::*)();
     using Database = optional_ptr<DatabaseInstance> (FileOpener::*)();
-    return slot(Client(&FileOpener::TryGetClientContext), 4, "TryGetClientContext") &&
+    using ListCsv = shared_ptr<MultiFileList> (MultiFileReader::*)(ClientContext &, const vector<string> &, const FileGlobInput &);
+    return SLOT(MultiFileList::GetAllFiles, 4) &&
+           slot(ListCsv(&MultiFileReader::CreateFileList), 3, "CreateFileList") &&
+           slot(Client(&FileOpener::TryGetClientContext), 4, "TryGetClientContext") &&
            slot(Database(&FileOpener::TryGetDatabase), 5, "TryGetDatabase") &&
            SLOT(FileOpener::GetLogger, 7) &&
            SLOT(FileHandle::GetProgress, 2) &&
@@ -503,6 +528,9 @@ bool filesystem_slots() {
            SLOT(FileSystem::GetStatsIfExists, 15) &&
            SLOT(FileSystem::Truncate, 16) &&
            SLOT(FileSystem::DirectoryExists, 17) &&
+           SLOT(FileSystem::CreateDirectory, 18) &&
+           SLOT(FileSystem::CreateDirectoryExtended, 19) &&
+           SLOT(FileSystem::CreateDirectoriesRecursive, 20) &&
            slot(List(&FileSystem::ListFiles), 23, "ListFiles") &&
            SLOT(FileSystem::FileExists, 25) &&
            SLOT(FileSystem::FileSync, 30) &&

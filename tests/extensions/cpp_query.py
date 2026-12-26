@@ -12,6 +12,17 @@ def checks(binary, bridge, library):
         expr = "cpp_query('" + sql.replace("'", "''") + "')"
         return f"select try({expr}) as id" if catch else f"select {expr} as id"
 
+    # The fixture prepares once and executes twice. Binding (including NULL
+    # and embedded NUL bytes) must work for reads and for writes, and neither
+    # describe nor the rejected calls may execute the insert.
+    run("select cpp_prepared('select ?::bigint as id, ?::varchar as label /* ?; */')", [(68,)])
+    run("select cpp_prepared('select 1; select 2')", error="expected exactly one SQL statement")
+    script(binary, plugin, [
+        "create temp table prepared_items(id bigint, label varchar)",
+        "select cpp_prepared('insert into prepared_items values (?, ?) returning id, label') as id",
+        "select id, hex(label) from prepared_items order by id",
+    ], [(68,), (-31, "71756F74656420273F3B007461696C"), (99, None)])
+
     # The fixture checks the schema, row count, NULL pairs and every string on fetch.
     rows = query("select id, label from items")
     script(binary, plugin, [

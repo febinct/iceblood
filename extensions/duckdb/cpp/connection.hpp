@@ -9,8 +9,10 @@ class Query {
         ~Response() { if (result.release) result.release(result.owner); }
     } response;
     Module schema;
+    void read_schema();
 public:
     explicit Query(const std::string &sql, bool read_only = false);
+    Query(const std::string &sql, const std::vector<Value> &arguments, bool describe);
     Query(const Query &) = delete;
     Query &operator=(const Query &) = delete;
     std::vector<std::string> names;

@@ -13,6 +13,44 @@ namespace ibcpp {
 Query::Query(const std::string &sql, bool read_only) {
     if (read_only) ipc::table_plan(sql, true, response.result);
     else ipc::query(sql, response.result);
+    read_schema();
+}
+
+Query::Query(const std::string &sql, const std::vector<Value> &arguments, bool describe) {
+    if (arguments.size() > 65535) throw std::runtime_error("too many nested SQL parameters");
+    struct Slot {
+        union {
+            ib_wide number;
+            ib_interval interval;
+            ib_string text;
+        };
+        uint8_t valid;
+    };
+    std::vector<Slot> slots(arguments.size());
+    std::vector<ib_vector> params(arguments.size());
+    // Use the same lane widening, UUID and string packing as callback
+    // results. Release the string owner after the synchronous wire call.
+    struct Output : ib_call {
+        Output() : ib_call{} { count = 1; }
+        ~Output() { if (release) release(owner); }
+    } call;
+    Module local;
+    for (size_t i = 0; i < arguments.size(); ++i) {
+        auto &value = arguments[i];
+        auto &param = params[i];
+        param = {IB_INTEGER, &slots[i], &slots[i].valid};
+        // The host binds SQL NULL independently of the slot type.
+        if (value.is_null) continue;
+        param.type = read_type(local, &value.type);
+        if (param.type >= IB_NESTED(0)) throw std::runtime_error("nested SQL requires scalar parameters");
+        call.out = &param;
+        Chunk({value}).project(call, 0, 0, value.type);
+    }
+    ipc::query_params(sql, params.size(), params.data(), describe, response.result);
+    read_schema();
+}
+
+void Query::read_schema() {
     const auto &s = data().schema;
     if (s.type_count) schema.shapes.assign(s.types, s.types + s.type_count);
     for (uint64_t i = 0; i < s.count; ++i) {
@@ -39,7 +77,10 @@ namespace duckdb {
 #define EXPORT __attribute__((visibility("default")))
 using ibcpp::at;
 using std::string;
-using std::vector;
+// These parameter types participate in the exported C++ symbol names.
+template<class T, bool safe = true, class Allocator = std::allocator<T>>
+struct vector : std::vector<T, Allocator> {};
+using Values = std::vector<ibcpp::Value>;
 using std::unique_ptr;
 
 struct DatabaseInstance;
@@ -51,6 +92,7 @@ struct ExtensionLoader {
 DatabaseInstance &ExtensionLoader::GetDatabaseInstance() const { return *db; }
 
 // Inline unique_ptr, vector and optional_idx accessors use these reporters.
+[[noreturn]] EXPORT void ThrowNullSharedPtrDereference() { throw std::runtime_error("null shared query object"); }
 [[noreturn]] EXPORT void ThrowNullUniquePtrDereference() { throw std::runtime_error("null query object"); }
 [[noreturn]] EXPORT void ThrowVectorIndexOutOfBounds(uint64_t, uint64_t) {
     throw std::out_of_range("query vector index out of bounds");
@@ -62,10 +104,69 @@ void optional_idx::ThrowNotSet() { throw std::runtime_error("missing query index
 
 struct Value : ibcpp::Value {
     explicit Value(ibcpp::Value v) : ibcpp::Value(std::move(v)) {}
+    EXPORT Value(const Value &);
+    EXPORT Value(Value &&) noexcept;
+    EXPORT Value &operator=(const Value &);
+    EXPORT Value &operator=(Value &&) noexcept;
+    EXPORT Value(string);
+    EXPORT Value(const char *);
+    EXPORT Value(std::nullptr_t);
+    EXPORT Value(bool);
+    EXPORT Value(int32_t);
+    EXPORT Value(int64_t);
+    EXPORT Value(float);
+    EXPORT Value(double);
     EXPORT ~Value();
     template<class T> EXPORT T GetValue() const;
+    template<class T> EXPORT static Value CreateValue(T);
+    EXPORT static Value BOOLEAN(bool);
+    EXPORT static Value TINYINT(int8_t);
+    EXPORT static Value SMALLINT(int16_t);
+    EXPORT static Value INTEGER(int32_t);
+    EXPORT static Value BIGINT(int64_t);
+    EXPORT static Value UTINYINT(uint8_t);
+    EXPORT static Value USMALLINT(uint16_t);
+    EXPORT static Value UINTEGER(uint32_t);
+    EXPORT static Value UBIGINT(uint64_t);
+    EXPORT static Value FLOAT(float);
+    EXPORT static Value DOUBLE(double);
 };
+Value::Value(const Value &) = default;
+Value::Value(Value &&) noexcept = default;
+Value &Value::operator=(const Value &) = default;
+Value &Value::operator=(Value &&) noexcept = default;
 Value::~Value() = default;
+Value::Value(std::nullptr_t) { type = ibcpp::make_type({}, IB_VARCHAR); }
+Value::Value(string value) : Value(nullptr) { set_bytes(std::move(value)); }
+Value::Value(const char *value) : Value(string(value ? value : "")) {}
+template<> EXPORT Value Value::CreateValue<string>(string value) { return Value(std::move(value)); }
+template<> EXPORT Value Value::CreateValue<const char *>(const char *value) { return Value(value); }
+template<> EXPORT Value Value::CreateValue<Value>(Value value) { return value; }
+
+#define NUMBER(T, name, tag) \
+    Value Value::name(T n) { \
+        ibcpp::Value value{ibcpp::make_type({}, tag), false}; \
+        std::memcpy(&value.data, &n, sizeof(n)); \
+        return Value(std::move(value)); \
+    } \
+    template<> EXPORT Value Value::CreateValue<T>(T n) { return name(n); }
+NUMBER(bool, BOOLEAN, IB_BOOL)
+NUMBER(int8_t, TINYINT, IB_TINYINT)
+NUMBER(int16_t, SMALLINT, IB_SMALLINT)
+NUMBER(int32_t, INTEGER, IB_INTEGER)
+NUMBER(int64_t, BIGINT, IB_BIGINT)
+NUMBER(uint8_t, UTINYINT, IB_UTINYINT)
+NUMBER(uint16_t, USMALLINT, IB_USMALLINT)
+NUMBER(uint32_t, UINTEGER, IB_UINTEGER)
+NUMBER(uint64_t, UBIGINT, IB_UBIGINT)
+NUMBER(float, FLOAT, IB_FLOAT)
+NUMBER(double, DOUBLE, IB_DOUBLE)
+#undef NUMBER
+Value::Value(bool v) : Value(BOOLEAN(v)) {}
+Value::Value(int32_t v) : Value(INTEGER(v)) {}
+Value::Value(int64_t v) : Value(BIGINT(v)) {}
+Value::Value(float v) : Value(FLOAT(v)) {}
+Value::Value(double v) : Value(DOUBLE(v)) {}
 static_assert(sizeof(Value) == 48);
 
 template<class T, uint8_t id> T scalar(const Value &v) {
@@ -109,7 +210,16 @@ Value DataChunk::GetValue(uint64_t col, uint64_t row) const {
 }
 
 struct Properties {
-    std::unordered_map<string, uint64_t> reads, writes;
+    struct Identity {
+        uint64_t oid = UINT64_MAX;
+        std::optional<uint64_t> version;
+    };
+    struct Modification {
+        Identity identity;
+        uint64_t flags = 0;
+    };
+    ibcpp::Names<Identity> reads;
+    ibcpp::Names<Modification> writes;
     bool requires_transaction = true, bound = true;
     uint8_t result_type = 0;
     uint64_t parameters = 0;
@@ -123,12 +233,108 @@ struct Error {
 };
 static_assert(sizeof(Properties) == 136 && sizeof(Error) == 128);
 
-struct Identifier { string name; };
+struct Identifier {
+    string name;
+    EXPORT uint64_t Hash() const;
+};
+uint64_t Identifier::Hash() const { return ibcpp::IdentifierHash{}(name); }
+EXPORT bool operator==(const Identifier &a, const Identifier &b) {
+    return ibcpp::IdentifierEqual{}(a.name, b.name);
+}
+struct IdentifierHashFunction {
+    size_t operator()(const Identifier &id) const { return id.Hash(); }
+};
+struct IdentifierEquality {
+    bool operator()(const Identifier &a, const Identifier &b) const { return a == b; }
+};
+template<class T> using Named = std::unordered_map<Identifier, T, IdentifierHashFunction, IdentifierEquality>;
+struct BoundParameterData { Value value; ibcpp::LogicalType type; };
+using Arguments = Named<BoundParameterData>;
+struct QueryParameters {
+    const Arguments *args = nullptr;
+    std::shared_ptr<void> format;
+};
+static_assert(sizeof(QueryParameters) == 24 && sizeof(BoundParameterData) == 56);
+
+static Values arguments(const QueryParameters &options, const vector<Value> *values) {
+    if (options.format) throw std::runtime_error("alternate result formats are unsupported");
+    if (values && options.args) throw std::runtime_error("multiple nested SQL argument lists");
+    if (values) return {values->begin(), values->end()};
+    Values result;
+    if (!options.args) return result;
+    for (size_t i = 1; i <= options.args->size(); ++i) {
+        auto entry = options.args->find({std::to_string(i)});
+        if (entry == options.args->end())
+            throw std::runtime_error("nested SQL requires consecutive positional parameters");
+        result.push_back(entry->second.value);
+    }
+    return result;
+}
+
+struct Statement {
+    uint8_t kind, result;
+    uint64_t count;
+    bool writable = false;
+
+    void describe(Properties &properties) const {
+        properties.result_type = result;
+        properties.parameters = count;
+        // IsReadOnly() is inline and tests the modification map itself.
+        // The host identifies writes, but provides no target catalog,
+        // catalog version or OID. Use INVALID_CATALOG and unknown identity.
+        if (writable) properties.writes.try_emplace("");
+    }
+};
+
+// Use the host parser to count parameters and distinguish a writable
+// statement with RETURNING from one producing an affected-row count.
+static Statement extract(const string &sql, bool single) {
+    struct Response : ib_query_result {
+        Response() : ib_query_result{} {}
+        ~Response() { if (release) release(owner); }
+    } info;
+    if (!ibcpp::ipc::extract(sql, info)) {
+        // A query-only host predates statement metadata. Plain Query can
+        // still execute, but has no reliable type or read-only guarantee.
+        if (!single) return {0, 0, 0, true};
+        throw std::runtime_error("host SQL extraction unavailable");
+    }
+    if (!info.count || (single && info.count != 1))
+        throw std::runtime_error("expected exactly one SQL statement");
+    auto i = info.count - 1;
+    if (info.schema.count != 3 || !info.columns || info.columns[0].type != IB_VARCHAR ||
+        info.columns[1].type != IB_BIGINT || info.columns[2].type != IB_VARCHAR ||
+        !info.columns[1].valid[i] || !info.columns[2].valid[i])
+        throw std::runtime_error("invalid nested SQL statement metadata");
+    auto count = static_cast<const uint64_t *>(info.columns[1].data)[i];
+    if (count > 65535) throw std::runtime_error("too many nested SQL parameters");
+    auto text = static_cast<const ib_string *>(info.columns[2].data)[i];
+    string name(text.data, text.size);
+    auto suffix = name.find("_RETURNING");
+    if (suffix != string::npos) name.resize(suffix);
+    static const std::unordered_map<string, Statement> kinds = {
+        {"SELECT", {1, 0, 0}}, {"INSERT", {2, 1, 0}}, {"UPDATE", {3, 1, 0}}, {"CREATE", {4, 2, 0}},
+        {"CTAS", {4, 1, 0}}, {"DELETE", {5, 1, 0}}, {"PREPARE", {6, 2, 0}}, {"EXECUTE", {7, 0, 0}},
+        {"ALTER", {8, 2, 0}}, {"TRANSACTION", {9, 2, 0}}, {"COPY", {10, 1, 0}}, {"EXPLAIN", {14, 0, 0}},
+        {"DROP", {15, 2, 0}}, {"EXPORT", {16, 2, 0}}, {"CALL", {19, 0, 0}}, {"SET", {20, 2, 0}},
+        {"ATTACH", {25, 2, 0}}, {"DETACH", {26, 2, 0}}, {"COPY_DATABASE", {28, 2, 0}}, {"MERGE_INTO", {30, 1, 0}}
+    };
+    auto statement = kinds.at(name);
+    for (size_t row = 0; row < info.count; ++row) {
+        auto value = static_cast<const ib_string *>(info.columns[2].data)[row];
+        string kind(value.data, value.size);
+        if (kind != "SELECT" && kind != "EXPLAIN") statement.writable = true;
+    }
+    statement.count = count;
+    if (suffix != string::npos) statement.result = 0;
+    return statement;
+}
+
 struct BaseQueryResult {
     uint8_t statement = 1; // SELECT
     Properties properties;
-    vector<ibcpp::LogicalType> types;
-    vector<Identifier> names;
+    std::vector<ibcpp::LogicalType> types;
+    std::vector<Identifier> names;
     bool metadata = true, success = true;
     Error error;
 
@@ -136,8 +342,8 @@ struct BaseQueryResult {
     EXPORT bool MetadataAvailable() const;
     EXPORT uint8_t GetStatementType() const;
     EXPORT const Properties &GetStatementProperties() const;
-    EXPORT const vector<ibcpp::LogicalType> &GetTypes() const;
-    EXPORT const vector<Identifier> &GetNames() const;
+    EXPORT const std::vector<ibcpp::LogicalType> &GetTypes() const;
+    EXPORT const std::vector<Identifier> &GetNames() const;
     EXPORT uint64_t ColumnCount() const;
     EXPORT bool HasError() const;
     EXPORT const string &GetError() const;
@@ -151,8 +357,8 @@ static_assert(sizeof(BaseQueryResult) == 336);
 bool BaseQueryResult::MetadataAvailable() const { return metadata; }
 uint8_t BaseQueryResult::GetStatementType() const { return statement; }
 const Properties &BaseQueryResult::GetStatementProperties() const { return properties; }
-const vector<ibcpp::LogicalType> &BaseQueryResult::GetTypes() const { return types; }
-const vector<Identifier> &BaseQueryResult::GetNames() const { return names; }
+const std::vector<ibcpp::LogicalType> &BaseQueryResult::GetTypes() const { return types; }
+const std::vector<Identifier> &BaseQueryResult::GetNames() const { return names; }
 uint64_t BaseQueryResult::ColumnCount() const { return types.size(); }
 bool BaseQueryResult::HasError() const { return !success; }
 const string &BaseQueryResult::GetError() const { return error.message; }
@@ -177,21 +383,26 @@ struct QueryResult : BaseQueryResult {
     struct Cursor {
         ibcpp::Query query;
         uint64_t offset = 0;
-        explicit Cursor(const string &sql) : query(sql) {}
+        Cursor(const string &sql, const Values &args) : query(sql, args, false) {}
     };
     unique_ptr<Cursor> cursor;
 
-    explicit QueryResult(const string &sql) {
-        try {
-            cursor = std::make_unique<Cursor>(sql);
-            for (auto &name : cursor->query.names) names.push_back({name});
-            types = cursor->query.types;
-        } catch (const std::exception &e) {
-            statement = 0;
-            success = false;
-            error = {true, 32, e.what(), e.what(), {}}; // INVALID_INPUT
-        }
+    explicit QueryResult(const string &message) {
+        statement = 0;
+        success = false;
+        error = {true, 32, message, message, {}}; // INVALID_INPUT
     }
+    QueryResult(const string &sql, Statement info, const Values &args) {
+        if (info.count != args.size()) throw std::runtime_error("nested SQL parameter count mismatch");
+        statement = info.kind;
+        info.describe(properties);
+        cursor = std::make_unique<Cursor>(sql, args);
+        for (auto &name : cursor->query.names) names.push_back({name});
+        types = cursor->query.types;
+    }
+    EXPORT uint8_t Poll();
+    EXPORT uint8_t ExecuteTask();
+    EXPORT void WaitForTask();
     EXPORT ~QueryResult() override;
     EXPORT void Complete();
     EXPORT void Materialize();
@@ -204,6 +415,9 @@ struct QueryResult : BaseQueryResult {
 static_assert(sizeof(QueryResult) == 464);
 QueryResult::~QueryResult() = default;
 // The host returns a detached, already complete result.
+uint8_t QueryResult::Poll() { return success ? 4 : 5; } // FINISHED or EXECUTION_ERROR
+uint8_t QueryResult::ExecuteTask() { ThrowIfError(""); return Poll(); }
+void QueryResult::WaitForTask() {}
 void QueryResult::Complete() {}
 void QueryResult::Materialize() {}
 bool QueryResult::IsOpen() { return false; }
@@ -220,34 +434,173 @@ unique_ptr<DataChunk> QueryResult::FetchRaw() {
     return unique_ptr<DataChunk>(static_cast<DataChunk *>(chunk));
 }
 
-struct QueryParameters {
-    void *args;
-    std::shared_ptr<void> format;
-};
+struct PreparedStatement;
 struct ClientContext {
     EXPORT unique_ptr<QueryResult> Query(const string &sql, QueryParameters parameters);
+    EXPORT unique_ptr<QueryResult> Submit(const string &sql, const QueryParameters &parameters);
+    EXPORT unique_ptr<QueryResult> Submit(const string &sql, Arguments &values, QueryParameters parameters);
+    EXPORT unique_ptr<PreparedStatement> Prepare(const string &sql);
     EXPORT uint8_t TryGetCurrentSetting(const Identifier &, Value &) const;
+    EXPORT uint64_t GetConnectionId() const;
+    EXPORT void *GetLogger() const;
 
     ibcpp::Module &module() const { return ibcpp::connection_module(at<std::shared_ptr<void>>(this, 16).get()); }
+    unique_ptr<QueryResult> run(const string &sql, const QueryParameters &parameters, bool single,
+                                const vector<Value> *values = nullptr, const Statement *prepared = nullptr);
 };
+
+uint64_t ClientContext::GetConnectionId() const { return ibcpp::connection_id(module(), this); }
+void *ClientContext::GetLogger() const { return ibcpp::client_logger(module(), this); }
 
 uint8_t ClientContext::TryGetCurrentSetting(const Identifier &key, Value &result) const {
     return ibcpp::lookup_setting(module(), key.name, result, const_cast<ClientContext *>(this));
 }
 
-unique_ptr<QueryResult> ClientContext::Query(const string &sql, QueryParameters parameters) {
-    if (parameters.args || parameters.format)
-        throw std::runtime_error("nested SQL parameters and alternate result formats are unsupported");
-    auto scope = ibcpp::begin_callback_query(module(), this);
-    auto result = std::make_unique<QueryResult>(sql);
-    ibcpp::end_callback_query(scope, result->HasError() ? result->GetError().c_str() : nullptr);
+unique_ptr<QueryResult> ClientContext::run(const string &sql, const QueryParameters &parameters, bool single,
+                                            const vector<Value> *values, const Statement *prepared) {
+    std::shared_ptr<void> scope;
+    unique_ptr<QueryResult> result;
+    try {
+        scope = ibcpp::begin_callback_query(module(), this);
+        auto args = arguments(parameters, values);
+        auto info = prepared ? *prepared : extract(sql, single || !args.empty());
+        result = std::make_unique<QueryResult>(sql, info, args);
+    } catch (const std::exception &e) {
+        result = std::make_unique<QueryResult>(e.what());
+    }
+    try {
+        if (scope) ibcpp::end_callback_query(scope, result->HasError() ? result->GetError().c_str() : nullptr);
+    } catch (const std::exception &e) {
+        // A successful write is pending in the outer callback. Propagate
+        // its observer failure to the host so those writes roll back.
+        if (!result->properties.writes.empty()) throw;
+        if (!result->HasError()) return std::make_unique<QueryResult>(e.what());
+    }
     return result;
+}
+unique_ptr<QueryResult> ClientContext::Query(const string &sql, QueryParameters parameters) {
+    return run(sql, parameters, false);
+}
+unique_ptr<QueryResult> ClientContext::Submit(const string &sql, const QueryParameters &parameters) {
+    return run(sql, parameters, true);
+}
+unique_ptr<QueryResult> ClientContext::Submit(const string &sql, Arguments &values, QueryParameters parameters) {
+    parameters.args = &values;
+    return run(sql, parameters, true);
+}
+
+// The host describes a query without running it. Rebind on each execution
+// so a changed catalog or argument type is visible to the binder.
+struct PreparedStatement {
+    std::weak_ptr<void> context;
+    string name, query;
+    bool success = false;
+    Error error;
+    std::vector<Identifier> names;
+    std::vector<ibcpp::LogicalType> types;
+    uint8_t kind = 0;
+    Properties properties;
+    Named<uint64_t> positions;
+    Named<ibcpp::LogicalType> expected;
+    void *written = nullptr;
+
+    explicit PreparedStatement(const string &sql) : query(sql) {}
+    EXPORT ~PreparedStatement();
+    EXPORT bool HasError() const;
+    EXPORT const string &GetError();
+    EXPORT Error &GetErrorObject();
+    EXPORT std::shared_ptr<void> TryGetContext() const;
+    EXPORT const string &GetName() const;
+    EXPORT const string &GetQuery() const;
+    EXPORT bool MetadataAvailable() const;
+    EXPORT uint64_t ColumnCount() const;
+    EXPORT uint8_t GetStatementType() const;
+    EXPORT const Properties &GetStatementProperties() const;
+    EXPORT const std::vector<ibcpp::LogicalType> &GetTypes() const;
+    EXPORT const std::vector<Identifier> &GetNames() const;
+    EXPORT const Named<uint64_t> &GetNamedParameterMap() const;
+    EXPORT uint64_t GetParameterCount() const;
+    EXPORT unique_ptr<QueryResult> Execute(vector<Value> &, const QueryParameters &);
+    EXPORT unique_ptr<QueryResult> Execute(Arguments &, const QueryParameters &);
+    EXPORT unique_ptr<QueryResult> Submit(vector<Value> &, const QueryParameters &);
+    EXPORT unique_ptr<QueryResult> Submit(Arguments &, const QueryParameters &);
+    unique_ptr<QueryResult> run(const QueryParameters &, const vector<Value> *values);
+};
+static_assert(sizeof(PreparedStatement) == 528);
+PreparedStatement::~PreparedStatement() = default;
+bool PreparedStatement::HasError() const { return !success; }
+const string &PreparedStatement::GetError() { return error.message; }
+Error &PreparedStatement::GetErrorObject() { return error; }
+std::shared_ptr<void> PreparedStatement::TryGetContext() const { return context.lock(); }
+const string &PreparedStatement::GetName() const { return name; }
+const string &PreparedStatement::GetQuery() const { return query; }
+bool PreparedStatement::MetadataAvailable() const { return success && properties.bound; }
+uint64_t PreparedStatement::ColumnCount() const { return types.size(); }
+uint8_t PreparedStatement::GetStatementType() const { return kind; }
+const Properties &PreparedStatement::GetStatementProperties() const { return properties; }
+const std::vector<ibcpp::LogicalType> &PreparedStatement::GetTypes() const { return types; }
+const std::vector<Identifier> &PreparedStatement::GetNames() const { return names; }
+const Named<uint64_t> &PreparedStatement::GetNamedParameterMap() const { return positions; }
+uint64_t PreparedStatement::GetParameterCount() const { return positions.size(); }
+
+unique_ptr<PreparedStatement> ClientContext::Prepare(const string &sql) {
+    auto result = std::make_unique<PreparedStatement>(sql);
+    std::shared_ptr<void> scope;
+    try {
+        scope = ibcpp::begin_callback_query(module(), this);
+        auto info = extract(sql, true);
+        ibcpp::Query description(sql, Values(info.count), true);
+        result->kind = info.kind;
+        info.describe(result->properties);
+        // The schema was described with NULL placeholders. Only the
+        // execution with concrete values knows the final types.
+        result->properties.bound = info.count == 0;
+        result->properties.rebind = true;
+        result->types = std::move(description.types);
+        for (auto &name : description.names) result->names.push_back({std::move(name)});
+        for (uint64_t i = 1; i <= info.count; ++i)
+            result->positions.emplace(Identifier{std::to_string(i)}, i);
+        result->context = at<std::weak_ptr<void>>(this);
+        result->success = true;
+    } catch (const std::exception &e) {
+        result->error = {true, 32, e.what(), e.what(), {}};
+    }
+    try {
+        if (scope) ibcpp::end_callback_query(scope, result->HasError() ? result->GetError().c_str() : nullptr);
+    } catch (const std::exception &e) {
+        if (!result->HasError()) {
+            result = std::make_unique<PreparedStatement>(sql);
+            result->error = {true, 32, e.what(), e.what(), {}};
+        }
+    }
+    return result;
+}
+
+unique_ptr<QueryResult> PreparedStatement::run(const QueryParameters &parameters, const vector<Value> *values) {
+    if (!success) return std::make_unique<QueryResult>(error.message);
+    auto client = context.lock();
+    if (!client) return std::make_unique<QueryResult>("prepared statement connection was closed");
+    Statement info{kind, properties.result_type, properties.parameters, !properties.writes.empty()};
+    return static_cast<ClientContext *>(client.get())->run(query, parameters, true, values, &info);
+}
+unique_ptr<QueryResult> PreparedStatement::Execute(vector<Value> &values, const QueryParameters &parameters) {
+    return run(parameters, &values);
+}
+unique_ptr<QueryResult> PreparedStatement::Execute(Arguments &values, const QueryParameters &parameters) {
+    return run({&values, parameters.format}, nullptr);
+}
+unique_ptr<QueryResult> PreparedStatement::Submit(vector<Value> &values, const QueryParameters &parameters) {
+    return Execute(values, parameters);
+}
+unique_ptr<QueryResult> PreparedStatement::Submit(Arguments &values, const QueryParameters &parameters) {
+    return Execute(values, parameters);
 }
 
 struct Connection {
     std::shared_ptr<void> context;
     uint64_t id = 0;
 
+    Connection(DatabaseInstance &db, bool internal, ClientContext *parent);
     EXPORT explicit Connection(DatabaseInstance &db);
     EXPORT explicit Connection(DuckDB &db);
     EXPORT Connection(Connection &&) noexcept;
@@ -256,38 +609,65 @@ struct Connection {
     EXPORT static Connection CreateInternal(DatabaseInstance &db);
     EXPORT static Connection CreateInternal(ClientContext &client);
     EXPORT unique_ptr<QueryResult> Query(const string &sql);
+    EXPORT unique_ptr<QueryResult> QueryParamsRecursive(const string &sql, vector<Value> &values);
+    EXPORT unique_ptr<QueryResult> Submit(const string &sql, const QueryParameters &parameters);
+    EXPORT unique_ptr<QueryResult> Submit(const string &sql, Arguments &values, const QueryParameters &parameters);
+    EXPORT unique_ptr<QueryResult> Submit(const string &sql, vector<Value> &values, const QueryParameters &parameters);
+    EXPORT unique_ptr<PreparedStatement> Prepare(const string &sql);
+    EXPORT bool IsAutoCommit();
+    EXPORT bool HasActiveTransaction();
+
+    ClientContext &client() const {
+        if (!context) throw std::runtime_error("missing SQL connection");
+        return *static_cast<ClientContext *>(context.get());
+    }
 };
 static_assert(sizeof(Connection) == 24);
 
-Connection::Connection(DatabaseInstance &db) {
-    auto &module = ibcpp::connection_module(&db);
-    auto owner = std::make_shared<ibcpp::Context>(module, ibcpp::Context::Role::connection);
-    context = std::shared_ptr<void>(owner, owner->client());
-    id = at<uint64_t>(context.get(), module.version == "v2.0.0" ? 792 : 816);
+Connection::Connection(DatabaseInstance &db, bool internal, ClientContext *parent) {
+    context = ibcpp::make_connection_client(ibcpp::connection_module(&db), id, internal, parent);
 }
+Connection::Connection(DatabaseInstance &db) : Connection(db, false, nullptr) {}
 Connection::Connection(DuckDB &db) : Connection(*db.instance) {}
-Connection::Connection(Connection &&) noexcept = default;
-Connection &Connection::operator=(Connection &&) noexcept = default;
-Connection::~Connection() = default;
+Connection::Connection(Connection &&other) noexcept { *this = std::move(other); }
+Connection &Connection::operator=(Connection &&other) noexcept {
+    std::swap(context, other.context);
+    std::swap(id, other.id);
+    return *this;
+}
+Connection::~Connection() {
+    if (context) ibcpp::close_connection_client(context.get());
+}
 Connection Connection::CreateInternal(DatabaseInstance &db) {
-    Connection conn(db);
-    const auto &module = ibcpp::connection_module(&db);
-    at<uint8_t>(conn.context.get(), module.version == "v2.0.0" ? 800 : 824) = 1;
-    return conn;
+    return Connection(db, true, nullptr);
 }
 Connection Connection::CreateInternal(ClientContext &client) {
     auto db = at<std::shared_ptr<DatabaseInstance>>(&client, 16);
-    auto result = CreateInternal(*db);
-    if (ibcpp::connection_module(db.get()).version == "v2.0.1") {
-        auto base = at<std::shared_ptr<void>>(&client, 56);
-        at<std::shared_ptr<void>>(result.context.get(), 56) = base ? base : at<std::weak_ptr<void>>(&client).lock();
-        at<uint64_t>(result.context.get(), 72) = at<uint64_t>(&client, 72) + 1;
-    }
-    return result;
+    return Connection(*db, true, &client);
 }
 unique_ptr<QueryResult> Connection::Query(const string &sql) {
-    if (!context) throw std::runtime_error("missing SQL connection");
-    return static_cast<ClientContext *>(context.get())->Query(sql, {});
+    return client().Query(sql, {});
+}
+unique_ptr<QueryResult> Connection::QueryParamsRecursive(const string &sql, vector<Value> &values) {
+    return client().run(sql, {}, true, &values);
+}
+unique_ptr<QueryResult> Connection::Submit(const string &sql, const QueryParameters &parameters) {
+    return client().Submit(sql, parameters);
+}
+unique_ptr<QueryResult> Connection::Submit(const string &sql, Arguments &values, const QueryParameters &parameters) {
+    return client().Submit(sql, values, parameters);
+}
+unique_ptr<QueryResult> Connection::Submit(const string &sql, vector<Value> &values, const QueryParameters &parameters) {
+    return client().run(sql, parameters, true, &values);
+}
+unique_ptr<PreparedStatement> Connection::Prepare(const string &sql) {
+    return client().Prepare(sql);
+}
+bool Connection::IsAutoCommit() {
+    return at<bool>(context.get(), client().module().version == "v2.0.0" ? 568 : 592);
+}
+bool Connection::HasActiveTransaction() {
+    return at<void *>(context.get(), client().module().version == "v2.0.0" ? 576 : 600) != nullptr;
 }
 #undef EXPORT
 }

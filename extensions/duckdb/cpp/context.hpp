@@ -20,6 +20,13 @@ struct Allocator {
 };
 Allocator *allocator();
 
+// A connection, the manager and shared_from_this() must all refer to the
+// same control block. The optional parent is borrowed during creation.
+std::shared_ptr<void> make_connection_client(Module &, uint64_t &id, bool internal = false, void *parent = nullptr);
+void close_connection_client(void *) noexcept;
+uint64_t connection_id(const Module &, const void *client);
+void *client_logger(const Module &, const void *client);
+
 class Context {
     struct Impl;
     std::unique_ptr<Impl> impl;

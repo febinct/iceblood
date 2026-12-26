@@ -18,7 +18,7 @@
     X(HUGEINT, HUGEINT) X(UHUGEINT, UHUGEINT) X(INTERVAL, INTERVAL) X(UUID, UUID) \
     X(TIMESTAMP_NS, TIMESTAMP_NS) X(TIMESTAMP_TZ_NS, TIMESTAMPTZ_NS)
 
-static uint64_t exact_leaf(duckdb_type type) {
+uint64_t ib_duck_exact_leaf(duckdb_type type) {
     switch (type) {
 #define TAG(duck, native) case DUCKDB_TYPE_##duck: return IB_##native;
     LEAVES(TAG)
@@ -37,7 +37,7 @@ uint64_t ib_duck_map(duckdb_type type) {
     case DUCKDB_TYPE_USMALLINT: return IB_INTEGER;
     case DUCKDB_TYPE_UINTEGER: return IB_BIGINT;
     case DUCKDB_TYPE_FLOAT: return IB_DOUBLE;
-    default: return exact_leaf(type);
+    default: return ib_duck_exact_leaf(type);
     }
 }
 
@@ -272,7 +272,7 @@ uint64_t ib_duck_exact_tag(ib_registry *registry, duckdb_logical_type handle) {
     case DUCKDB_TYPE_LIST: kind = IB_LIST; break;
     case DUCKDB_TYPE_STRUCT: kind = IB_STRUCT; break;
     case DUCKDB_TYPE_MAP: kind = IB_MAP; break;
-    default: return exact_leaf(type->id);
+    default: return ib_duck_exact_leaf(type->id);
     }
     ib_field *fields = allocate(type->count * sizeof(*fields));
     if (!fields) return 0;
@@ -669,13 +669,17 @@ static duckdb_value create_map_value(duckdb_logical_type type, duckdb_value *key
     return nested_value(ib_duck_clone_type(type), values, keys, count);
 }
 
-duckdb_value ib_duck_clone_value(duckdb_value src) {
+duckdb_value ib_duck_cast_value(duckdb_value src, duckdb_logical_type type) {
     if (!src) return NULL;
-    value *v = new_value(ib_duck_clone_type(ib_duck_value_type(src)));
+    value *v = new_value(ib_duck_clone_type(type));
     if (!v) return NULL;
     duckdb_value result = &v->handle;
     if (!copy_payload(v, src)) ib_duck_destroy_value(&result);
     return result;
+}
+
+duckdb_value ib_duck_clone_value(duckdb_value src) {
+    return ib_duck_cast_value(src, ib_duck_value_type(src));
 }
 
 static duckdb_value get_child(duckdb_value parent, duckdb_type id, idx_t i) {
@@ -1066,7 +1070,7 @@ bool ib_duck_read_value(duckdb_value v, duckdb_type expected, void *out) {
 ib_parameter ib_duck_parameter(duckdb_value handle) {
     value *v = payload(handle);
     duckdb_type id = value_id(handle);
-    ib_parameter p = {.tag = exact_leaf(id), .valid = 1};
+    ib_parameter p = {.tag = ib_duck_exact_leaf(id), .valid = 1};
     switch (id) {
     case DUCKDB_TYPE_SQLNULL: return (ib_parameter){.tag = IB_INTEGER};
     case DUCKDB_TYPE_VARCHAR: case DUCKDB_TYPE_BLOB: p.slot.bytes = v->bytes; break;
@@ -1215,7 +1219,7 @@ static bool bind_slot(value *v, const ib_vector *arg) {
 
 duckdb_value ib_duck_value(const ib_registry *registry, const ib_vector *arg, duckdb_type expected) {
     if (!arg || !arg->valid) return NULL;
-    uint64_t carrier = exact_leaf(expected);
+    uint64_t carrier = ib_duck_exact_leaf(expected);
     if (carrier && carrier != arg->type && ib_duck_map(expected) != arg->type) return NULL;
     duckdb_logical_type type = carrier ? ib_duck_type(expected) : ib_duck_logical(registry, arg->type);
     if (!type || ib_duck_type_id(type) != expected) {

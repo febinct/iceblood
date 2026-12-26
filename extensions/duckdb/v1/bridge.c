@@ -197,6 +197,9 @@ typedef struct module {
     ib_host host;
     char name[256], version[33];
     void *library;
+    void *adapter;
+    const ib_extension *dependency;
+    bool alias_loaded, skipped;
     duckdb_ext_api_v1 api;
     database_handle database;
     duckdb_database db;
@@ -204,6 +207,7 @@ typedef struct module {
     idx_t last_connection;
     ib_duck_replacements replacements;
     ib_duck_copies copies;
+    ib_duck_config config;
     definition *registered, **tail;
     definition *skipped_tables;
     ib_function *functions;
@@ -269,8 +273,11 @@ static duckdb_state connect_db(duckdb_database db, duckdb_connection *out) {
     if (out) *out = NULL;
     /* A serialized callback may open another connection to the database
        retained at startup. Keep registration gated on loading. */
-    module *m = db ? ((database_handle *)db)->owner : NULL;
-    if (!m || db != &m->database.handle || !out || (loading ? loading != m : !current_error))
+    // A package may pass a private copy of the public handle. During
+    // registration compare identity before reading the adapter suffix.
+    module *m = loading;
+    if (!m && current_error && db) m = ((database_handle *)db)->owner;
+    if (!m || db != &m->database.handle || !out)
         return fail("invalid DuckDB database");
     handle *h = module_handle(m);
     if (!h) return DuckDBError;
@@ -285,6 +292,36 @@ const ib_host *ib_duck_host(duckdb_connection con) {
     return m && (loading == m || current_error) ? &m->host : NULL;
 }
 
+static const char *skip_space(const char *s) {
+    return s + strspn(s, " \t\r\n\f\v");
+}
+
+static bool take_word(const char **sql, const char *word) {
+    size_t n = strlen(word);
+    if (strncasecmp(*sql, word, n)) return false;
+    const char *end = *sql + n, *next = skip_space(end);
+    if (end == next && *end && *end != ';') return false;
+    *sql = next;
+    return true;
+}
+
+/* Alias entry points issue result-less INSTALL and LOAD statements.
+   An explicitly supplied local package is already installed. Only LOAD
+   of that exact name publishes its descriptors. Never resolve a path
+   or a repository from the extension's SQL. */
+bool ib_duck_alias_command(duckdb_connection con, const char *sql) {
+    if (!loading || !loading->dependency || !con || ((handle *)con)->owner != loading || !sql) return false;
+    sql = skip_space(sql);
+    bool install = take_word(&sql, "install");
+    if (!install && !take_word(&sql, "load")) return false;
+    if (!take_word(&sql, loading->dependency->name)) return false;
+    if (install && take_word(&sql, "from") && !take_word(&sql, "community")) return false;
+    if (*sql == ';') sql = skip_space(sql + 1);
+    if (*sql) return false;
+    if (!install) loading->alias_loaded = true;
+    return true;
+}
+
 static void disconnect(duckdb_connection *con) {
     if (!con) return;
     destroy_handle((handle *)*con);
@@ -297,25 +334,35 @@ static void disconnect(duckdb_connection *con) {
 typedef struct {
     struct _duckdb_client_context handle;
     idx_t id;
+    ib_duck_config *config;
 } client_context;
 
-duckdb_client_context ib_duck_client_context(duckdb_connection con) {
+ib_duck_config *ib_duck_loading_config(duckdb_connection con) {
+    return loading && (!con || ((handle *)con)->owner == loading) ? &loading->config : NULL;
+}
+
+ib_duck_config *ib_duck_context_config(duckdb_client_context ctx) {
+    return ctx ? ((client_context *)ctx)->config : NULL;
+}
+
+duckdb_client_context ib_duck_client_context(duckdb_connection con, ib_duck_config *config) {
     client_context *ctx = allocate(sizeof(*ctx));
     if (!ctx) return NULL;
+    ctx->config = config;
     if (con) ctx->id = ((handle *)con)->connection_id;
     return &ctx->handle;
 }
 
 static void connection_get_client_context(duckdb_connection con, duckdb_client_context *out) {
-    if (con && out) *out = ib_duck_client_context(con);
+    if (con && out) *out = ib_duck_client_context(con, &((handle *)con)->owner->config);
 }
 
 static void bind_context(duckdb_bind_info info, duckdb_client_context *out) {
-    if (info && out) *out = ib_duck_client_context(NULL);
+    if (info && out) *out = ib_duck_client_context(NULL, ((scalar_call *)info->internal_ptr)->fn->config);
 }
 
 static void scalar_function_init_get_client_context(duckdb_init_info info, duckdb_client_context *out) {
-    if (info && out) *out = ib_duck_client_context(NULL);
+    if (info && out) *out = ib_duck_client_context(NULL, ((scalar_call *)info->internal_ptr)->fn->config);
 }
 
 static idx_t client_context_get_connection_id(duckdb_client_context ctx) {
@@ -338,6 +385,7 @@ static handle *create_builder(uint64_t kind) {
         return NULL;
     }
     h->builder->fn.desc.kind = kind;
+    h->builder->fn.config = &loading->config;
     h->builder->fn.registry = &loading->registry;
     return h;
 }
@@ -477,6 +525,7 @@ static duckdb_state add_to_set(handle *set, handle *fn) {
 }
 
 static duckdb_state skip(const char *name, const char *reason, unsigned detail) {
+    loading->skipped = true;
     fprintf(stderr, "DuckDB partial: %s: %s: unsupported %s (%u)\n", loading->name, name, reason, detail);
     return DuckDBSuccess;
 }
@@ -500,8 +549,16 @@ static duckdb_state register_one(definition *d) {
     for (definition *other = loading->registered; other; other = other->next) {
         if (strcasecmp(name, other->fn.desc.name)) continue;
         if (fn->desc.kind != other->fn.desc.kind) return fail("conflicting DuckDB function kinds");
-        if (fn->desc.argc == other->fn.desc.argc &&
-            !memcmp(d->tags, other->tags, fn->desc.argc * sizeof(*d->tags)))
+        if (fn->desc.argc != other->fn.desc.argc) continue;
+        // Preserve legacy widening for single signatures, but resolve
+        // overloads on the declared widths (e.g. FLOAT versus DOUBLE).
+        for (idx_t i = 0; i < fn->desc.argc; ++i) {
+            uint64_t tag = ib_duck_exact_leaf(fn->args[i]);
+            if (tag) d->tags[i] = tag;
+            tag = ib_duck_exact_leaf(other->fn.args[i]);
+            if (tag) other->tags[i] = tag;
+        }
+        if (!memcmp(d->tags, other->tags, fn->desc.argc * sizeof(*d->tags)))
             return fail("duplicate or indistinguishable DuckDB overload");
     }
     if (loading->desc.base.count == 65535) return fail("too many DuckDB functions");
@@ -908,7 +965,6 @@ static void fill_api(duckdb_ext_api_v1 *api) {
     INSTALL(connection_get_client_context);
     INSTALL(client_context_get_connection_id);
     INSTALL(destroy_client_context);
-    api->duckdb_table_function_get_client_context = bind_context;
     api->duckdb_scalar_function_get_client_context = bind_context;
     INSTALL(scalar_function_get_extra_info);
     INSTALL(scalar_function_get_bind_data);
@@ -948,6 +1004,7 @@ static void fill_api(duckdb_ext_api_v1 *api) {
     INSTALL(table_function_supports_projection_pushdown);
     INSTALL(register_table_function);
     ib_duck_types_api(api);
+    ib_duck_config_api(api);
     ib_duck_vectors_api(api);
     ib_duck_table_api(api);
     ib_duck_query_api(api);
@@ -982,6 +1039,9 @@ static void close_module(void *user) {
     /* A library finalizer can also disconnect a retained handle. */
     if (m->library) dlclose(m->library);
     while (m->handles) destroy_handle(m->handles);
+    if (m->dependency && m->dependency->close) m->dependency->close(m->dependency->user);
+    if (m->adapter) dlclose(m->adapter);
+    ib_duck_config_close(&m->config);
     free(m->functions);
     ib_registry_clear(&m->registry);
     free(m);
@@ -1078,7 +1138,70 @@ static bool metadata(module *m, const char *path, char *error) {
     return false;
 }
 
-static bool load(module *m, const char *path, char *error) {
+/* A pure alias can delegate to a different DuckDB ABI. Its adapter owns
+   the complete function and type tables until the alias is closed. */
+static bool load_dependency(module *m, char *spec, int mode, const ib_host *host, char *error) {
+    char *path = strchr(spec, '=');
+    if (!path) goto invalid;
+    *path++ = 0;
+    const char *base = strrchr(path, '/');
+    const char *suffix = strrchr(path, '.');
+    if (!strchr(spec, '/') || spec[0] == '@' || !strncmp(spec, "//", 2) || strstr(spec, "://") ||
+        !base || path[0] == '@' || !strncmp(path, "adapter:", 8) || !strncmp(path, "//", 2) || strstr(path, "://") ||
+        !suffix || suffix <= base + 1 || strcmp(suffix, ".duckdb_extension")) goto invalid;
+    ++base;
+    size_t n = suffix - base;
+    if (n >= sizeof(m->name) || strspn(base, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != n)
+        goto invalid;
+    if (strlen(m->name) == n && !strncasecmp(base, m->name, n)) {
+        snprintf(error, IB_ERROR_SIZE, "duplicate DuckDB alias and dependency name");
+        return false;
+    }
+    m->adapter = dlopen(spec, mode);
+    if (!m->adapter) {
+        snprintf(error, IB_ERROR_SIZE, "cannot load DuckDB dependency adapter: %s", dlerror());
+        return false;
+    }
+    typedef const ib_extension *(*init_fn)(uint64_t, const char *, char *, const ib_host *);
+    init_fn init = (init_fn)dlsym(m->adapter, "iceblood_extension_init_host_v1");
+    if (!init) {
+        snprintf(error, IB_ERROR_SIZE, "missing Iceblood dependency adapter entry point");
+        return false;
+    }
+    const ib_extension *ext = init(IB_ABI_V1, path, error, host);
+    if (!ext) {
+        error[IB_ERROR_SIZE - 1] = 0;
+        if (!*error) snprintf(error, IB_ERROR_SIZE, "DuckDB dependency initialization failed");
+        return false;
+    }
+    if (ext->abi != IB_ABI_V1 || (ext->size != sizeof(*ext) && ext->size != sizeof(ib_extension_with_types))) {
+        snprintf(error, IB_ERROR_SIZE, "incompatible DuckDB dependency descriptor");
+        return false;
+    }
+    m->dependency = ext;
+    if (!ext->name || strncasecmp(ext->name, base, n) || ext->name[n] ||
+        !ext->functions || !ext->count || ext->count > 65535) {
+        snprintf(error, IB_ERROR_SIZE, "invalid DuckDB dependency descriptor");
+        return false;
+    }
+    return true;
+invalid:
+    snprintf(error, IB_ERROR_SIZE, "expected adapter:/path/to/adapter.so=/path/to/package.duckdb_extension");
+    return false;
+}
+
+static bool load(module *m, const char *path, const ib_host *host, char *error) {
+    const char *dependency = NULL;
+    if (path && !strncmp(path, "adapter:", 8)) {
+        dependency = path + 8;
+        const char *separator = ".duckdb_extension;";
+        const char *end = strstr(dependency, separator);
+        if (!end || strstr(end + strlen(separator), separator)) {
+            snprintf(error, IB_ERROR_SIZE, "expected one DuckDB dependency followed by one alias");
+            return false;
+        }
+        path = end + strlen(separator);
+    }
     const char *base = path ? strrchr(path, '/') : NULL;
     if (!base || path[0] == '@' || !strncmp(path, "//", 2) || strstr(path, "://")) {
         snprintf(error, IB_ERROR_SIZE, "expected an explicit DuckDB extension path such as ./example.duckdb_extension");
@@ -1101,6 +1224,16 @@ static bool load(module *m, const char *path, char *error) {
 #ifdef RTLD_FIRST
     mode |= RTLD_FIRST;
 #endif
+    if (dependency) {
+        char *spec = strndup(dependency, path - dependency - 1);
+        if (!spec) {
+            snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB dependency path");
+            return false;
+        }
+        bool ok = load_dependency(m, spec, mode, host, error);
+        free(spec);
+        if (!ok) return false;
+    }
     m->library = dlopen(path, mode);
     if (!m->library) {
         snprintf(error, IB_ERROR_SIZE, "cannot load DuckDB extension: %s", dlerror());
@@ -1116,6 +1249,7 @@ static bool load(module *m, const char *path, char *error) {
     }
 
     fill_api(&m->api);
+    m->config.api = &m->api;
     m->tail = &m->registered;
     m->database.owner = m;
     m->db = &m->database.handle;
@@ -1127,12 +1261,27 @@ static bool load(module *m, const char *path, char *error) {
     bool ok = entry(&info, &access);
     if (!ok) ib_duck_error("DuckDB extension initialization failed");
     if (m->replacements.first) ++m->desc.base.count;
-    m->desc.base.count += m->copies.count;
+    m->desc.base.count += m->copies.count + m->config.count;
     if (m->desc.base.count > 65535) ib_duck_error("too many DuckDB functions");
-    if (!m->requested || !m->desc.base.count)
+    if (m->dependency && (!m->alias_loaded || m->desc.base.count || m->skipped))
+        ib_duck_error("expected a DuckDB alias that loads only the supplied dependency");
+    if (!m->requested || (!m->desc.base.count && !m->alias_loaded))
         ib_duck_error("DuckDB extension registered no supported functions");
     loading = previous_module;
     if (!ib_duck_leave(previous_error)) return false;
+
+    if (m->dependency) {
+        const ib_extension *ext = m->dependency;
+        m->desc.base.count = ext->count;
+        m->desc.base.functions = ext->functions;
+        m->desc.base.size = ext->size;
+        if (ext->size == sizeof(ib_extension_with_types)) {
+            const ib_extension_with_types *typed = (const ib_extension_with_types *)ext;
+            m->desc.type_count = typed->type_count;
+            m->desc.types = typed->types;
+        }
+        return true;
+    }
 
     m->functions = calloc(m->desc.base.count, sizeof(*m->functions));
     if (!m->functions) {
@@ -1148,6 +1297,7 @@ static bool load(module *m, const char *path, char *error) {
     }
     if (m->replacements.first) m->functions[i++] = ib_duck_replacements_function(&m->replacements, m->name);
     ib_duck_copy_functions(&m->copies, m->functions + i);
+    ib_duck_config_functions(&m->config, m->functions + i + m->copies.count);
     m->desc.base.functions = m->functions;
     if (m->registry.count) {
         m->desc.base.size = sizeof(m->desc);
@@ -1172,7 +1322,7 @@ DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(
         memcpy(&m->host, host, host->size >= sizeof(ib_host) ? sizeof(ib_host) : offsetof(ib_host, extract));
     m->desc.base = (ib_extension){.abi = abi, .size = sizeof(ib_extension), .name = m->name,
                              .version = m->version, .user = m, .close = close_module};
-    if (!load(m, config, error)) {
+    if (!load(m, config, host, error)) {
         close_module(m);
         return NULL;
     }

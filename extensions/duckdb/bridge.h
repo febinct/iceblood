@@ -9,6 +9,7 @@
 #define DUCKDB_V2_API_ALLOW_UNSTABLE 1
 #define DUCKDB_BUILD_STATIC_EXTENSION
 #include <duckdb_extension_v2.h>
+#include "factory.h"
 
 typedef struct {
     ib_function desc;
@@ -19,6 +20,9 @@ typedef struct {
     const duckdb_v2_identifier_t *parameters;
     const duckdb_v2_value_handle *defaults;
     idx_t positional, positional_only, variadic;
+    // Native arity can be shorter than the fixed prefix seen by callbacks.
+    idx_t supplied;
+    uint64_t null_defaults, default_tags[IB_MAX_ARGS];
     duckdb_v2_opaque user;
     duckdb_v2_scalar_function_bind_callback_fn scalar_bind;
     duckdb_v2_scalar_function_init_callback_fn scalar_init;
@@ -32,6 +36,10 @@ typedef struct {
     duckdb_v2_aggregate_function_finalize_callback_fn finalize;
     duckdb_v2_aggregate_function_destroy_callback_fn destroy;
 } ib_duck_function;
+
+static inline bool ib_duck_null_default(const ib_duck_function *fn) {
+    return !(fn->desc.flags & IB_CALLED_ON_NULL) && (fn->null_defaults >> fn->supplied);
+}
 
 /* A callback receives a live handle, even on success. Calls through the API
    may instead pass a pointer to NULL and take ownership of the new error. */

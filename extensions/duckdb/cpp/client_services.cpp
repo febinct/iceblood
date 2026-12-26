@@ -1,4 +1,6 @@
 #include "client_services.hpp"
+#include "catalog.hpp"
+#include "context.hpp"
 #include "config_services.hpp"
 #include "http.hpp"
 #include "types.hpp"
@@ -27,7 +29,7 @@ struct FileOpener {
     // Providers can be published after this opener was created.
     virtual void *http() { return http_provider(module); }
     virtual void *logger() const {
-        if (client) return at<std::shared_ptr<void>>(client, module.version == "v2.0.0" ? 64 : 88).get();
+        if (client) return client_logger(module, client);
         auto *log = database_logger(module);
         if (!log) throw std::runtime_error("C++ extension database logger is unavailable");
         return log;
@@ -66,5 +68,39 @@ void populate_http_params(Module &m, void *client, http::Settings &settings) {
 
 std::shared_ptr<void> make_file_opener(Module &m, void *client) {
     return std::make_shared<FileOpener>(m, client);
+}
+}
+
+namespace duckdb {
+using ibcpp::at;
+
+DatabaseInstance &DatabaseInstance::GetDatabase(ClientContext &client) {
+    auto &db = at<std::shared_ptr<DatabaseInstance>>(&client, 16);
+    if (!db) throw std::runtime_error("missing extension client database");
+    return *db;
+}
+const DatabaseInstance &DatabaseInstance::GetDatabase(const ClientContext &client) {
+    return GetDatabase(const_cast<ClientContext &>(client));
+}
+
+DatabaseManager &DatabaseInstance::GetDatabaseManager() {
+    auto &m = ibcpp::connection_module(this);
+    return *at<DatabaseManager *>(this, m.version == "v2.0.0" ? 1656 : 1712);
+}
+
+ClientData &ClientData::Get(ClientContext &client) {
+    auto &m = ibcpp::connection_module(&DatabaseInstance::GetDatabase(client));
+    return *at<ClientData *>(&client, m.version == "v2.0.0" ? 552 : 576);
+}
+const ClientData &ClientData::Get(const ClientContext &client) {
+    return Get(const_cast<ClientContext &>(client));
+}
+
+ClientConfig &ClientConfig::GetConfig(ClientContext &client) {
+    auto &m = ibcpp::connection_module(&DatabaseInstance::GetDatabase(client));
+    return at<ClientConfig>(&client, m.version == "v2.0.0" ? 80 : 104);
+}
+const ClientConfig &ClientConfig::GetConfig(const ClientContext &client) {
+    return GetConfig(const_cast<ClientContext &>(client));
 }
 }

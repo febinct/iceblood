@@ -84,11 +84,18 @@ def queries(run):
     run("select * from cpp_echo(-14) limit 1", [(-14,)])
     run("select * from cpp_options(2)", [(0,), (5,)])
     run("select * from cpp_options(2, stride := 7)", [(0,), (7,)])
+    run("select * from cpp_options(2, stride := '42')", [(0,), (42,)])
+    run("select * from cpp_options(2, INCREMENT := 8)", [(0,), (8,)])
+    run("select * from cpp_options(2, stride := 1, increment := 2)", error="duplicate C++ table argument stride")
     run("select * from cpp_options(2, stride := null::bigint)", [])
     run("select * from cpp_options(2, untyped := 'text')", [(0,), (25,)])
     run("select * from cpp_options(2, untyped := null::double)", [(0,), (-23,)])
     run("select * from cpp_options(2, untyped := [2,4])", [(0,), (101,)])
     run("select * from cpp_option_choice(2::bigint, untyped := 7::bigint)", [(0,), (14,)])
+    # The exact positional overload accepts a BIGINT option. A failed cast
+    # must not fall back to the ANY positional overload with an ANY option.
+    run("select * from cpp_option_choice(2::bigint, increment := '42')", [(0,), (42,)])
+    run("select * from cpp_option_choice(2::bigint, increment := 'abc')", error="BIGINT")
     for option in ("missing := 3", "7"):
         run(f"select * from cpp_options(2, {option})", error="no overload")
     run("select * from cpp_steps()", [(0,), (2,), (4,)])

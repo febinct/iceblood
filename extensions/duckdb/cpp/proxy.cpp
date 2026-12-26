@@ -66,7 +66,8 @@ struct Proxy {
     void start(const char *config) {
         auto path = worker_path();
         char queries[] = "--host-queries";
-        bool nested = host.query || host.geometry || host.query_plan;
+        bool nested = host.query || host.describe || host.geometry || host.extract ||
+                      host.query_params || host.describe_params || host.query_plan;
         char *argv[] = {path.data(), const_cast<char *>(config), nested ? queries : nullptr, nullptr};
         SpawnActions actions;
         int sockets[2];
@@ -244,7 +245,7 @@ void Proxy::install(const std::vector<uint64_t> &callbacks) {
         else
             static_cast<ib_table *>(fn.user)->user = &functions[i];
         if (mask & bit(Op::Scalar)) fn.scalar = callback<Op::Scalar>;
-        if (fn.kind != IB_SCALAR) fn.state_size = sizeof(uint64_t);
+        if (fn.kind != IB_SCALAR && fn.kind != IB_SETTING) fn.state_size = sizeof(uint64_t);
         if (mask & bit(Op::Init)) fn.init = callback<Op::Init>;
         if (mask & bit(Op::Update)) fn.update = callback<Op::Update>;
         if (mask & bit(Op::Combine)) fn.combine = callback<Op::Combine>;
@@ -273,8 +274,16 @@ static const ib_extension *init(uint64_t abi, const char *config, char error[IB_
             proxy->host.user = host->user;
             proxy->host.query = host->query;
             if (host->size >= offsetof(ib_host, describe)) proxy->host.catalog = host->catalog;
+            if (host->size >= offsetof(ib_host, describe) + sizeof(host->describe))
+                proxy->host.describe = host->describe;
             if (host->size >= offsetof(ib_host, geometry) + sizeof(host->geometry))
                 proxy->host.geometry = host->geometry;
+            if (host->size >= offsetof(ib_host, extract) + sizeof(host->extract))
+                proxy->host.extract = host->extract;
+            if (host->size >= offsetof(ib_host, query_params) + sizeof(host->query_params))
+                proxy->host.query_params = host->query_params;
+            if (host->size >= offsetof(ib_host, describe_params) + sizeof(host->describe_params))
+                proxy->host.describe_params = host->describe_params;
             if (host->size >= offsetof(ib_host, describe_plan) + sizeof(host->describe_plan)) {
                 proxy->host.query_plan = host->query_plan;
                 proxy->host.describe_plan = host->describe_plan;

@@ -80,6 +80,7 @@ static ib_duck_kind statement_kind(extraction *x, idx_t index) {
 }
 
 static duckdb_state query(duckdb_connection con, const char *sql, duckdb_result *out) {
+    if (!out && ib_duck_alias_command(con, sql)) return DuckDBSuccess;
     const ib_host *host = ib_duck_host(con);
     ib_duck_kind kind = {DUCKDB_STATEMENT_TYPE_SELECT, DUCKDB_RESULT_TYPE_QUERY_RESULT};
     if (out && host && host->extract) {

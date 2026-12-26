@@ -6,6 +6,7 @@ duckdb_type ib_duck_type_id(duckdb_logical_type type);
 duckdb_logical_type ib_duck_type(duckdb_type type);
 char *ib_duck_alias(duckdb_logical_type type);
 void ib_duck_set_alias(duckdb_logical_type type, const char *alias);
+uint64_t ib_duck_exact_leaf(duckdb_type type);
 uint64_t ib_duck_map(duckdb_type type);
 bool ib_duck_utf8(const char *s, idx_t n);
 bool ib_duck_read_value(duckdb_value value, duckdb_type expected, void *out);
@@ -27,6 +28,7 @@ duckdb_type ib_duck_decimal_storage(duckdb_logical_type type);
 duckdb_logical_type ib_duck_entry(duckdb_logical_type map);
 duckdb_value ib_duck_value(const ib_registry *registry, const ib_vector *arg, duckdb_type expected);
 
+duckdb_value ib_duck_cast_value(duckdb_value src, duckdb_logical_type type);
 duckdb_value ib_duck_clone_value(duckdb_value src);
 void ib_duck_destroy_value(duckdb_value *handle);
 

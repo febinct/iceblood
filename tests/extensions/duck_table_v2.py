@@ -7,6 +7,9 @@ from check import build, cli, package, reference
 
 
 def queries(run, duck=False):
+    run("select duck_defaulted() as a, duck_defaulted(8) as b, duck_defaulted(null::bigint) as c",
+        [(0, 8, None)])
+    run("select duck_defaulted(i) from range(3) t(i) order by i", [(0,), (1,), (2,)])
     run("select * from duck_scan(option63 := 5)", [(12,), (13,)])
     run("select * from duck_scan()", [(7,), (8,)])
     run("select * from duck_scan(delta := 4)", [(4,), (5,)])
@@ -62,9 +65,6 @@ def checks(binary, bridge, include, folder):
 
     run = cli(binary, f"{bridge}={fixture}", lifecycle=("duck_scan", "duck_items"))
     queries(run)
-    skipped = run("select duck_defaulted()", error="there is no function duck_defaulted")
-    if "DuckDB partial: duck_table_v2: duck_defaulted:" not in skipped.stderr:
-        raise AssertionError(skipped.stderr)
     # No speculative binding on load. A rebind with a renamed column must
     # release the new states and fail before the first fetch.
     for result, counts in [

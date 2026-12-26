@@ -611,7 +611,7 @@ void rows(Schema &schema) {
     using Options = std::vector<Option>;
     auto kwargs = std::make_shared<Table>(*fn);
     kwargs->signature.parameters.push_back({"options", &any, {}, 4, 1});
-    kwargs->signature.kwargs = std::make_shared<Options>(Options{{"untyped", {}, &any}, {"stride", {}, &bigint}});
+    kwargs->signature.kwargs = std::make_shared<Options>(Options{{"untyped", {}, &any}, {"stride", {"increment"}, &bigint}});
     kwargs->bind = [](void *, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
         auto &count = in.arguments->at(0);
         Number n = count.is_null ? 0 : count.number;
@@ -631,7 +631,7 @@ void rows(Schema &schema) {
     };
     auto broad = std::make_shared<Table>(*kwargs);
     broad->signature.parameters[0].type = &any;
-    broad->signature.kwargs = std::make_shared<Options>(Options{{"untyped", {}, &bigint}, {"stride", {}, &bigint}});
+    broad->signature.kwargs = std::make_shared<Options>(Options{{"untyped", {}, &bigint}, {"stride", {"increment"}, &any}});
     broad->bind = [](void *, BindInput &, std::vector<Type> &, Names &) -> Owner {
         throw std::runtime_error("option type overrode the positional overload");
     };

@@ -1,5 +1,6 @@
 #include "transactions.hpp"
 #include "catalog.hpp"
+#include "client_services.hpp"
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -129,5 +130,50 @@ std::shared_ptr<void> make_transaction(Module &module, const Shared &client, con
     session->add(temporary, client);
     for (auto &attachment : attached_catalogs(module)) session->add(attachment, client);
     return Shared(session, &session->meta);
+}
+}
+
+namespace duckdb {
+using ibcpp::at;
+
+MetaTransaction &MetaTransaction::Get(ClientContext &client) {
+    auto &m = ibcpp::connection_module(&DatabaseInstance::GetDatabase(client));
+    auto *active = at<MetaTransaction *>(&client, m.version == "v2.0.0" ? 576 : 600);
+    if (!active) throw std::runtime_error("no active C++ catalog transaction");
+    return *active;
+}
+uint64_t MetaTransaction::GetActiveQuery() {
+    return at<ibcpp::MetaTransaction>(this).query.load();
+}
+bool MetaTransaction::IsReadOnly() const {
+    return at<ibcpp::MetaTransaction>(this).read_only_flag;
+}
+
+Transaction *MetaTransaction::TryGetTransaction(AttachedDatabase &db) {
+    auto &meta = at<ibcpp::MetaTransaction>(this);
+    std::lock_guard<std::mutex> guard(meta.lock);
+    auto it = meta.transactions.find(&db);
+    if (it == meta.transactions.end()) return nullptr;
+    return reinterpret_cast<Transaction *>(it->second.transaction);
+}
+
+Transaction &MetaTransaction::GetTransaction(AttachedDatabase &db) {
+    // Only the attachments captured by this statement belong to its snapshot.
+    auto *tx = TryGetTransaction(db);
+    if (!tx) throw std::runtime_error("database outside the C++ catalog transaction");
+    return *tx;
+}
+
+Transaction *Transaction::TryGet(ClientContext &client, AttachedDatabase &db) {
+    return MetaTransaction::Get(client).TryGetTransaction(db);
+}
+Transaction &Transaction::Get(ClientContext &client, AttachedDatabase &db) {
+    return MetaTransaction::Get(client).GetTransaction(db);
+}
+Transaction &Transaction::Get(ClientContext &client, Catalog &catalog) {
+    return Get(client, *at<AttachedDatabase *>(&catalog, 8));
+}
+bool Transaction::IsReadOnly() {
+    return at<ibcpp::Transaction>(this).read_only_flag;
 }
 }

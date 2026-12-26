@@ -202,7 +202,7 @@ struct ib_duck_copy {
 };
 
 static DUCKDB_V2_ERROR copy_create(factory_handle factory, copy_handle *out, error_handle *err) {
-    ib_duck_copy **head = ib_duck_copy_list(factory ? factory->internal_ptr : NULL);
+    ib_duck_copy **head = ib_duck_copy_list(ib_factory_module(factory));
     if (!head || !out) return ib_duck_error(err, "COPY functions require a loading extension");
     ib_duck_copy *c = calloc(1, sizeof(*c));
     if (!c) return no_memory(err);
@@ -287,7 +287,7 @@ static duckdb_v2_str string(const char *s) {
 static DUCKDB_V2_ERROR register_copy(duckdb_v2_extension_handle module, copy_handle h, error_handle *err) {
     ib_duck_copy **head = ib_duck_copy_list(module);
     ib_duck_copy *c = builder(h);
-    if (!head || !c || c->factory->internal_ptr != module || !c->name || !*c->name)
+    if (!head || !c || ib_factory_module(c->factory) != module || !c->name || !*c->name)
         return invalid(err, "invalid COPY registration");
     bool to = c->to_bind || c->to_batch_size || c->to_init || c->to_batch || c->to_flush ||
               c->to_finalize || c->to_statistics;

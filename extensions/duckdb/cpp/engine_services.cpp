@@ -1,5 +1,8 @@
 #include "engine_services.hpp"
+#include "catalog.hpp"
+#include "client_services.hpp"
 #include "config_services.hpp"
+#include "transactions.hpp"
 #include <exception>
 #include <array>
 #include <atomic>
@@ -19,10 +22,10 @@ struct ClientHash {
 struct Connections {
     std::mutex lock;
     std::unordered_map<void *, std::weak_ptr<void>, ClientHash> clients;
-    std::atomic<uint64_t> count{0}, next{1};
+    std::atomic<uint64_t> count{0}, current_id{0};
 };
 static_assert(offsetof(Connections, clients) == 48 && offsetof(Connections, count) == 104);
-static_assert(sizeof(Connections) == 120);
+static_assert(offsetof(Connections, current_id) == 112 && sizeof(Connections) == 120);
 
 using Shared = std::shared_ptr<void>;
 template<typename F> F method(void *object, size_t slot) {
@@ -48,7 +51,8 @@ struct Registration {
 
     Registration(Module &m, std::shared_ptr<Connections> owner, const Shared &client, uint64_t &id)
         : manager(std::move(owner)), key(client.get()), hooks(connection_hooks(m)) {
-        id = manager->next.fetch_add(1, std::memory_order_relaxed);
+        // Private packages use this same counter and add one after the fetch.
+        id = manager->current_id.fetch_add(1, std::memory_order_relaxed) + 1;
         // Callback code can inspect the connection list. Publish a client
         // only when every observer has successfully initialized it.
         size_t opened = 0;
@@ -77,14 +81,27 @@ struct Registration {
 // or a whole table cursor is a single statement at this boundary. An
 // imported Connection::Query instead supplies explicit per-call boundaries.
 struct QueryScope {
-    void *client, *registry, *transaction;
+    void *client, *registry;
+    void *&transaction;
+    Shared owner, owned;
     bool patch, started = false, statement = false, finished = false;
     int depth = std::uncaught_exceptions();
     char failure[IB_ERROR_SIZE]{};
 
-    QueryScope(void *client, bool patch)
+    QueryScope(Module &m, void *client, bool patch)
         : client(client), registry(at<void *>(client, patch ? 80 : 56)),
-          transaction(at<void *>(client, patch ? 600 : 576)), patch(patch) {}
+          transaction(at<void *>(client, patch ? 600 : 576)), owner(at<std::weak_ptr<void>>(client).lock()),
+          patch(patch) {
+        if (!owner || at<Shared>(client, 16).get() != m.db)
+            throw std::runtime_error("invalid extension query client");
+        // A connection can issue many queries. Give each one its own
+        // snapshot, preserving an enclosing callback's existing transaction.
+        if (!transaction) {
+            auto *data = at<void *>(client, patch ? 576 : 552);
+            owned = make_transaction(m, owner, at<Shared>(data, 16));
+            transaction = owned.get();
+        }
+    }
 
     // Snapshot each event independently. State installed while evaluating
     // the function must see QueryEnd, and can remove itself during dispatch.
@@ -105,7 +122,10 @@ struct QueryScope {
     using Rollback = void (*)(void *, void *, void *, HookError *);
 
     void begin() {
-        for (auto &s : states()) method<Tx>(s.get(), patch ? 9 : 6)(s.get(), transaction, client);
+        // A nested query borrows the enclosing bind or execution snapshot.
+        // Only the owner reports transaction boundaries to client state.
+        if (owned)
+            for (auto &s : states()) method<Tx>(s.get(), patch ? 9 : 6)(s.get(), owned.get(), client);
         started = true;
         for (auto &s : states()) method<Begin>(s.get(), 2)(s.get(), client);
         if (patch) {
@@ -132,10 +152,15 @@ struct QueryScope {
         };
         if (statement)
             dispatch([&](void *s, HookError *e) { method<End>(s, 8)(s, client, e); });
-        dispatch([&](void *s, HookError *e) {
-            if (e) method<Rollback>(s, patch ? 12 : 9)(s, transaction, client, e);
-            else method<Tx>(s, patch ? 10 : 7)(s, transaction, client);
-        });
+        // A connection's commit and rollback callbacks receive the prior
+        // transaction after it has been removed from the client.
+        if (owned) {
+            transaction = nullptr;
+            dispatch([&](void *s, HookError *e) {
+                if (e) method<Rollback>(s, patch ? 12 : 9)(s, owned.get(), client, e);
+                else method<Tx>(s, patch ? 10 : 7)(s, owned.get(), client);
+            });
+        }
         if (started)
             dispatch([&](void *s, HookError *e) { method<End>(s, 5)(s, client, e); });
         if (failure) std::rethrow_exception(failure);
@@ -148,6 +173,7 @@ struct QueryScope {
         } catch (...) {
             std::fputs("DuckDB partial: client state cleanup callback threw\n", stderr);
         }
+        if (owned && transaction == owned.get()) transaction = nullptr;
     }
 };
 
@@ -229,7 +255,7 @@ std::shared_ptr<void> make_engine_services(Module &m) {
 }
 
 std::shared_ptr<void> begin_callback_query(Module &m, void *client) {
-    auto scope = std::make_shared<QueryScope>(client, m.version == "v2.0.1");
+    auto scope = std::make_shared<QueryScope>(m, client, m.version == "v2.0.1");
     scope->begin();
     return scope;
 }
@@ -247,5 +273,40 @@ std::shared_ptr<void> track_client(Module &m, const std::shared_ptr<void> &clien
     auto manager = at<Connections *>(m.db, cache_offset(m) + sizeof(void *));
     if (!manager || !client) throw std::runtime_error("missing extension connection state");
     return std::make_shared<Registration>(m, std::shared_ptr<Connections>(m.catalog, manager), client, id);
+}
+}
+
+namespace duckdb {
+ConnectionManager &DatabaseInstance::GetConnectionManager() {
+    auto &m = ibcpp::connection_module(this);
+    return *ibcpp::at<ConnectionManager *>(this, ibcpp::cache_offset(m) + sizeof(void *));
+}
+
+ConnectionManager &ConnectionManager::Get(DatabaseInstance &db) {
+    return db.GetConnectionManager();
+}
+ConnectionManager &ConnectionManager::Get(ClientContext &client) {
+    return Get(DatabaseInstance::GetDatabase(client));
+}
+
+uint64_t ConnectionManager::GetConnectionCount() const {
+    return ibcpp::at<ibcpp::Connections>(this).count.load();
+}
+
+std::vector<std::shared_ptr<void>> ConnectionManager::GetConnectionList() {
+    auto &manager = ibcpp::at<ibcpp::Connections>(this);
+    std::vector<std::shared_ptr<void>> live;
+    std::lock_guard<std::mutex> guard(manager.lock);
+    live.reserve(manager.clients.size());
+    for (auto it = manager.clients.begin(); it != manager.clients.end();) {
+        if (auto client = it->second.lock()) {
+            live.push_back(std::move(client));
+            ++it;
+        } else {
+            it = manager.clients.erase(it);
+        }
+    }
+    manager.count = live.size();
+    return live;
 }
 }

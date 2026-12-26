@@ -17,8 +17,12 @@ constexpr uint64_t max_value = 1ULL << 29;
 constexpr uint64_t max_schema = 1ULL << 26;
 constexpr uint64_t max_columns = 1024;
 constexpr uint64_t max_sql = 1ULL << 20;
+constexpr uint64_t max_params = 65535;
 constexpr size_t max_catalog = 65536; // includes the host's double NUL
-enum class Tag : uint64_t { Load = 0x49424350500200, Request, Reply, Query, Result, Geometry, QueryPlan, DescribePlan };
+enum class Tag : uint64_t {
+    Load = 0x49424350500200, Request, Reply, Query, Result, Geometry, QueryPlan, DescribePlan,
+    Extract, Describe, QueryParams, DescribeParams
+};
 
 static void check(bool ok) {
     if (!ok) throw std::runtime_error("invalid C++ extension worker message");
@@ -41,6 +45,13 @@ size_t width(uint64_t type) {
 bool has_any(const ib_function &fn) {
     for (size_t i = 0; i < fn.argc; ++i) if (fn.args[i] == IB_ANY) return true;
     return false;
+}
+
+static void validate_setting(const ib_function &fn, uint64_t callbacks) {
+    check(fn.argc == 2 && fn.args && fn.args[0] == IB_BIGINT && fn.args[1] == IB_VARCHAR);
+    check(fn.result == IB_VARCHAR && !fn.state_size && callbacks == bit(Op::Scalar));
+    // The host resolves the declared type against the module's registry.
+    check((fn.flags >> 16) && !(fn.flags & (0xffff ^ IB_SETTING_GLOBAL)));
 }
 
 // Supplemental shapes may link to registered shapes and to one another.
@@ -82,6 +93,10 @@ struct ArgumentTypes {
 };
 
 void validate_arguments(const Request &r, const ib_function &fn, const ib_extension &module) {
+    if (fn.kind == IB_SETTING) {
+        check(r.op == Op::Scalar && !r.handle && !r.other && r.count == 1 && r.argc == 2);
+        check(r.args && r.args[0].valid && *r.args[0].valid == 1);
+    }
     auto registry = module.size == sizeof(ib_extension_with_types)
                         ? reinterpret_cast<const ib_extension_with_types *>(&module) : nullptr;
     uint64_t n = registry ? registry->type_count : 0;
@@ -221,6 +236,10 @@ struct Writer {
 
     void function(const ib_function &f) {
         check(f.argc <= IB_MAX_DYNAMIC_ARGS);
+        auto callbacks = (f.scalar ? bit(Op::Scalar) : 0) | (f.init ? bit(Op::Init) : 0) |
+                         (f.update ? bit(Op::Update) : 0) | (f.combine ? bit(Op::Combine) : 0) |
+                         (f.finalize ? bit(Op::Finalize) : 0) | (f.destroy ? bit(Op::Destroy) : 0);
+        if (f.kind == IB_SETTING) validate_setting(f, callbacks);
         name(f.name);
         word(f.kind);
         word(f.argc);
@@ -228,9 +247,7 @@ struct Writer {
         word(f.result);
         word(f.flags);
         word(f.state_size);
-        word((f.scalar ? bit(Op::Scalar) : 0) | (f.init ? bit(Op::Init) : 0) |
-             (f.update ? bit(Op::Update) : 0) | (f.combine ? bit(Op::Combine) : 0) |
-             (f.finalize ? bit(Op::Finalize) : 0) | (f.destroy ? bit(Op::Destroy) : 0));
+        word(callbacks);
         if (f.kind != IB_TABLE) return;
         check(f.user);
         if (f.flags & IB_DYNAMIC_SCHEMA) {
@@ -272,14 +289,16 @@ struct Writer {
 
 // Borrow the host's vectors only while encoding. Release on every path,
 // including a failed query, a result exceeding the budget or a bad schema.
-static Message run_host(const ib_host *host, Tag tag, const std::string &text) {
+static Message run_host(const ib_host *host, Tag tag, const std::string &text,
+                        uint64_t count = 0, const ib_vector *params = nullptr) {
     struct Result {
         ib_query_result value{};
         ~Result() { if (value.release) value.release(value.owner); }
     };
     char error[IB_ERROR_SIZE]{};
     try {
-        auto callback = host ? host->query : nullptr;
+        decltype(ib_host::query) callback = nullptr;
+        decltype(ib_host::query_params) bound = nullptr;
         if (tag == Tag::Geometry) {
             if (!host || host->size < offsetof(ib_host, geometry) + sizeof(host->geometry) || !host->geometry)
                 throw std::runtime_error("host geometry conversion unavailable");
@@ -289,15 +308,37 @@ static Message run_host(const ib_host *host, Tag tag, const std::string &text) {
                 !host->query_plan || !host->describe_plan)
                 throw std::runtime_error("host table plans unavailable");
             callback = tag == Tag::QueryPlan ? host->query_plan : host->describe_plan;
+        } else if (host) {
+            if (tag == Tag::Query) callback = host->query;
+            if (tag == Tag::Describe && host->size >= offsetof(ib_host, describe) + sizeof(host->describe))
+                callback = host->describe;
+            if (tag == Tag::Extract && host->size >= offsetof(ib_host, extract) + sizeof(host->extract))
+                callback = host->extract;
+            if (tag == Tag::QueryParams && host->size >= offsetof(ib_host, query_params) + sizeof(host->query_params))
+                bound = host->query_params;
+            if (tag == Tag::DescribeParams &&
+                host->size >= offsetof(ib_host, describe_params) + sizeof(host->describe_params))
+                bound = host->describe_params;
         }
-        if (!callback) throw std::runtime_error("host SQL unavailable");
+        // A missing extraction callback is distinct from a parser error,
+        // even when the parser reports "host SQL unavailable" itself.
+        if (tag == Tag::Extract && !callback) {
+            Writer w(Tag::Result);
+            w.name(nullptr);
+            return w.finish();
+        }
+        if (!callback && !bound) throw std::runtime_error("host SQL unavailable");
         Result result;
         auto &r = result.value;
-        if (callback(host->user, text.data(), text.size(), &r, error) != 1) {
+        auto ok = bound ? bound(host->user, text.data(), text.size(), count, params, &r, error)
+                        : callback(host->user, text.data(), text.size(), &r, error);
+        if (ok != 1) {
             error[sizeof(error) - 1] = 0;
             throw std::runtime_error(*error ? error : "host operation failed without a message");
         }
         if (tag == Tag::DescribePlan && r.count) throw std::runtime_error("unexpected rows in table plan schema");
+        if ((tag == Tag::Describe || tag == Tag::DescribeParams) && r.count)
+            throw std::runtime_error("unexpected rows in prepared statement schema");
         if (tag == Tag::Geometry && (r.count != 1 || r.schema.count != 1 || !r.columns ||
             r.columns->type != IB_BLOB || !r.columns->valid || *r.columns->valid != 1 ||
             !r.columns->data || !static_cast<const ib_string *>(r.columns->data)->size))
@@ -335,7 +376,7 @@ struct Reader {
 
     // While waiting for initialization or a callback, the parent services
     // synchronous SQL requests on the invoking thread. Inspect the tag before
-    // allocating so a nested query cannot consume the full frame budget.
+    // allocating to apply separate limits for text and vector payloads.
     bool receive(int fd, Tag tag, const ib_host *host = nullptr) {
         auto &frame = storage.frame;
         check(frame.empty());
@@ -347,9 +388,27 @@ struct Reader {
             auto n = length - sizeof(Tag);
             Tag received;
             read_all(fd, reinterpret_cast<unsigned char *>(&received), sizeof(received));
-            if ((received == Tag::Query || received == Tag::Geometry ||
-                 received == Tag::QueryPlan || received == Tag::DescribePlan) &&
-                (tag == Tag::Load || tag == Tag::Reply)) {
+            const bool nested = tag == Tag::Load || tag == Tag::Reply;
+            if (nested && (received == Tag::QueryParams || received == Tag::DescribeParams)) {
+                // Decode into a separate frame. The parameter slots borrow
+                // these bytes until the synchronous host callback returns.
+                Storage args;
+                args.frame.resize(n);
+                read_all(fd, args.frame.data(), n);
+                Reader r{args};
+                auto size = r.word(max_sql);
+                std::string text(reinterpret_cast<const char *>(r.bytes(size)), size);
+                check(text.find('\0') == std::string::npos);
+                auto count = r.word(max_params);
+                check(count);
+                auto params = r.vectors(count, 1);
+                r.done();
+                for (size_t i = 0; i < count; ++i) check(params[i].type < IB_NESTED(0));
+                transmit(fd, run_host(host, received, text, count, params));
+                continue;
+            }
+            if (nested && (received == Tag::Query || received == Tag::Geometry || received == Tag::Extract ||
+                           received == Tag::Describe || received == Tag::QueryPlan || received == Tag::DescribePlan)) {
                 check(n <= (received == Tag::Geometry ? max_value : max_sql));
                 std::string text(n, 0);
                 read_all(fd, reinterpret_cast<unsigned char *>(text.data()), n);
@@ -427,6 +486,7 @@ struct Reader {
         check((f.flags & IB_DYNAMIC_SCHEMA) || !(f.flags & IB_TYPED_OPTIONS));
         f.state_size = word();
         callbacks = word(bit(Op::Close) - 1);
+        if (f.kind == IB_SETTING) validate_setting(f, callbacks);
         if (f.kind != IB_TABLE) return;
         if (f.flags & IB_DYNAMIC_SCHEMA) {
             auto table = make<ib_table_with_options>();
@@ -524,21 +584,42 @@ QueryScope::~QueryScope() {
 bool has_query_host() { return query_fd >= 0; }
 std::string catalog() { return query_catalog; }
 
-static void invoke_host(Tag tag, const std::string &text, ib_query_result &result) {
+static bool invoke_host(Tag tag, const std::string &text, ib_query_result &result,
+                        uint64_t count = 0, const ib_vector *params = nullptr) {
     if (!has_query_host())
         throw std::runtime_error(tag == Tag::Geometry ? "host geometry conversion unavailable" : "host SQL unavailable");
     if (text.find('\0') != std::string::npos) throw std::runtime_error("embedded NUL in host request");
+    Message request;
+    if (count) {
+        check(count <= max_params && params);
+        for (size_t i = 0; i < count; ++i) check(params[i].type < IB_NESTED(0));
+        Writer w(tag);
+        w.word(text.size());
+        w.bytes(text.data(), text.size());
+        w.word(count);
+        w.vectors(params, count, 1);
+        request = w.finish();
+    }
     auto storage = std::make_unique<Storage>();
     std::string error;
     try {
-        // WKT can be as large as a vector slot. Send directly from the
-        // caller's buffer instead of retaining another copy until reply.
-        uint64_t header[]{sizeof(Tag) + text.size(), static_cast<uint64_t>(tag)};
-        write_all(query_fd, reinterpret_cast<const unsigned char *>(header), sizeof(header));
-        write_all(query_fd, reinterpret_cast<const unsigned char *>(text.data()), text.size());
+        if (count) {
+            transmit(query_fd, request);
+            Message{}.swap(request);
+        } else {
+            // WKT can be as large as a vector slot. Send directly from the
+            // caller's buffer instead of retaining another copy until reply.
+            uint64_t header[]{sizeof(Tag) + text.size(), static_cast<uint64_t>(tag)};
+            write_all(query_fd, reinterpret_cast<const unsigned char *>(header), sizeof(header));
+            write_all(query_fd, reinterpret_cast<const unsigned char *>(text.data()), text.size());
+        }
         Reader r{*storage};
         r.receive(query_fd, Tag::Result);
         auto message = r.name();
+        if (!message && tag == Tag::Extract) {
+            r.done();
+            return false;
+        }
         check(message);
         error = message;
         if (error.empty()) {
@@ -554,7 +635,7 @@ static void invoke_host(Tag tag, const std::string &text, ib_query_result &resul
                 check(schema.columns[i].name && schema.columns[i].type == columns[i].type);
             r.done();
             result = {rows, schema, columns, [](void *p) { delete static_cast<Storage *>(p); }, storage.release()};
-            return;
+            return true;
         }
         r.done();
     } catch (...) {
@@ -569,6 +650,18 @@ static void invoke_host(Tag tag, const std::string &text, ib_query_result &resul
 void query(const std::string &sql, ib_query_result &result) {
     if (sql.size() > max_sql) throw std::runtime_error("host SQL exceeds 1 MiB");
     invoke_host(Tag::Query, sql, result);
+}
+
+bool extract(const std::string &sql, ib_query_result &result) {
+    if (sql.size() > max_sql) throw std::runtime_error("host SQL exceeds 1 MiB");
+    return invoke_host(Tag::Extract, sql, result);
+}
+
+void query_params(const std::string &sql, uint64_t count, const ib_vector *params, bool describe,
+                  ib_query_result &result) {
+    if (sql.size() > max_sql) throw std::runtime_error("host SQL exceeds 1 MiB");
+    auto tag = count ? (describe ? Tag::DescribeParams : Tag::QueryParams) : (describe ? Tag::Describe : Tag::Query);
+    invoke_host(tag, sql, result, count, params);
 }
 
 void table_plan(const std::string &sql, bool execute, ib_query_result &result) {

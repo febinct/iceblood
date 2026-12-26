@@ -1,6 +1,7 @@
 #include "config_services.hpp"
 #include "catalog.hpp"
 #include "http.hpp"
+#include <algorithm>
 #include <type_traits>
 #include <deque>
 #include <map>
@@ -167,11 +168,79 @@ struct Transport {
 static_assert(sizeof(TransportConfig) == 112 && sizeof(ClientBucket) == 240 && sizeof(Publication) == 48);
 static_assert(sizeof(Transport) == 280 && offsetof(Transport, current) == 256);
 
-// The connection manager inside a statically linked package must still
-// reject connections to its private engine. Only Iceblood can open clients.
-struct ConnectionGuard {
+std::atomic<uint64_t> blocked_queries{0};
+
+// A package's private ConnectionManager publishes its own ClientContext.
+// Allow metadata and connection callbacks, but never let the package plan
+// SQL on the worker's catalog. These callbacks cannot return a QueryResult.
+// Guard both paths: Prepare can begin a transaction without a query, and
+// Query can run in a transaction that has already begun.
+struct PrivateState {
+    static constexpr const char *reason = "private DuckDB query execution is unsupported";
+    [[noreturn]] static void unavailable() {
+        if (!blocked_queries.fetch_add(1, std::memory_order_relaxed))
+            std::fputs("DuckDB partial: private DuckDB query execution is unsupported\n", stderr);
+        throw std::runtime_error(reason);
+    }
+    virtual ~PrivateState() = default;
+    virtual void query(void *) { unavailable(); }
+    virtual void end() {}
+    virtual void end(void *) {}
+    virtual void end(void *, HookError *) {}
+};
+// 2.0.1 added three statement events before TransactionBegin.
+struct StatementState : PrivateState {
+    virtual void statement(void *) { unavailable(); }
+    virtual void finish(void *) {}
+    virtual void finish(void *, HookError *) {}
+};
+template<class Base> struct TransactionState : Base {
+    virtual void begin(void *transaction, void *) {
+        // BeginTransaction publishes current_transaction before notifying
+        // observers. A second ExtractPlan on the same connection would skip
+        // this callback. Invalidate only this transaction until rollback.
+        if (transaction) {
+            auto *validity = static_cast<uint8_t *>(transaction) + 24;
+            std::lock_guard<std::mutex> guard(at<std::mutex>(validity));
+            at<String>(validity, 56) = Base::reason;
+            at<std::atomic<bool>>(validity, 48).store(true, std::memory_order_release);
+        }
+        Base::unavailable();
+    }
+    virtual void commit(void *, void *) {}
+    virtual void rollback(void *, void *) {}
+    virtual void rollback(void *, void *, HookError *) {}
+    virtual bool can_rebind() { return false; }
+    virtual int planning_error(void *, void *, HookError *) { return 0; }
+    virtual int finalize_prepare(void *, void *, uint8_t) { return 0; }
+    virtual int rebind(void *, void *, int) { return 0; }
+    virtual void profile(void *) {}
+    virtual void start_task(void *) {}
+    virtual void stop_task(void *) {}
+};
+
+template<bool patch> struct ConnectionGuard {
+    void *db;
+    explicit ConnectionGuard(void *db) : db(db) {}
     virtual ~ConnectionGuard() = default;
-    virtual void opened(void *) { throw std::runtime_error("nested DuckDB connections are unsupported"); }
+    virtual void opened(void *client) {
+        if (!client || at<Shared>(client, 16).get() != db)
+            throw std::runtime_error("nested DuckDB connections require a matching client database");
+        auto *registry = at<void *>(client, patch ? 80 : 56);
+        if (!registry) throw std::runtime_error("missing private client state registry");
+        // ConnectionManager holds its own lock here. Only mutate the
+        // client's registry, including RegisteredStateManager's snapshot.
+        using Base = std::conditional_t<patch, StatementState, PrivateState>;
+        auto state = std::make_shared<TransactionState<Base>>();
+        std::lock_guard<std::mutex> lock(at<std::mutex>(registry));
+        auto &states = at<Registry<Shared>>(registry, 48);
+        if (!states.emplace("iceblood.private_connection", std::move(state)).second)
+            throw std::runtime_error("duplicate private connection state");
+        std::atomic_store(&at<Shared>(registry, 104), Shared{});
+        at<std::atomic<bool>>(registry, 120).store(true, std::memory_order_release);
+    }
+    // The context can outlive the connection. Its registry owns the guard
+    // also when a subsequent open callback throws and closed is never called.
     virtual void closed(void *) {}
     virtual void begin_load(void *, const String &) {}
     virtual void loaded(void *, const String &) {}
@@ -192,8 +261,10 @@ template<bool patch> struct Hooks {
     std::vector<Optimizer> optimizers;
     std::vector<Shared> operators;
     Map storage;
-    std::vector<Shared> callbacks{std::make_shared<ConnectionGuard>()};
+    std::vector<Shared> callbacks;
     Map profilers;
+
+    explicit Hooks(void *db) : callbacks{std::make_shared<ConnectionGuard<patch>>(db)} {}
 };
 struct Callbacks {
     std::mutex lock;
@@ -201,8 +272,8 @@ struct Callbacks {
     std::vector<String> schemas;
 
     explicit Callbacks(const Module &m) {
-        if (m.version == "v2.0.0") registry = std::make_shared<Hooks<false>>();
-        else registry = std::make_shared<Hooks<true>>();
+        if (m.version == "v2.0.0") registry = std::make_shared<Hooks<false>>(m.db);
+        else registry = std::make_shared<Hooks<true>>(m.db);
     }
     template<class F> void visit(const Module &m, F use) const {
         auto owner = std::atomic_load(&registry);
@@ -293,8 +364,10 @@ void check_config_services(Module &m, void *services) {
         m.skip(m.name, "custom index types are unavailable in Iceblood SQL");
     if (!s.logs.sinks.empty() || !s.logs.types.empty())
         m.skip(m.name, "extension logging is disabled");
-    if (!global(m).parameters.empty())
-        m.skip(m.name, "extension settings cannot be changed from Iceblood SQL");
+}
+
+uint64_t private_query_attempts() {
+    return blocked_queries.load(std::memory_order_relaxed);
 }
 
 std::vector<Shared> connection_hooks(Module &m) {
@@ -362,6 +435,19 @@ void add_setting(Module &m, const String &name, Option option) {
     if (config.parameters.emplace(name, std::move(option)).second) ++config.version;
 }
 
+std::vector<std::pair<String, Option>> registered_settings(Module &m) {
+    std::vector<std::pair<String, Option>> result;
+    {
+        auto &config = global(m);
+        std::lock_guard<std::mutex> lock(config.lock);
+        result.assign(config.parameters.begin(), config.parameters.end());
+    }
+    std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) {
+        return fold(a.first) < fold(b.first);
+    });
+    return result;
+}
+
 bool read_option(Module &m, const String &name, Option &option) {
     auto &config = global(m);
     std::lock_guard<std::mutex> lock(config.lock);
@@ -371,14 +457,18 @@ bool read_option(Module &m, const String &name, Option &option) {
     return true;
 }
 
-void set_option(Module &m, void *client, const Option &option, uint8_t scope, const Value *value) {
+void set_option(Module &m, void *client, const Option &option, uint8_t scope, const Value *value,
+                const std::function<void(uint8_t, const Value *)> &prepare) {
     constexpr uint8_t SESSION = 2, GLOBAL = 3;
     auto resolved = scope ? scope : option.scope;
     if (!resolved) resolved = SESSION;
     if (!option.index || !client || at<Shared>(client, 16).get() != m.db ||
-        (resolved != SESSION && resolved != GLOBAL) ||
-        !(resolved == SESSION ? option.session : option.global))
+        (resolved != SESSION && resolved != GLOBAL))
         throw std::runtime_error("invalid extension setting scope");
+    if (resolved == SESSION && !option.session)
+        throw std::runtime_error("extension setting can only be set globally");
+    if (resolved == GLOBAL && !option.global)
+        throw std::runtime_error("extension setting can only be set per session");
     auto &config = global(m);
     const auto base = m.version == "v2.0.0" ? 140u : 144u;
     {
@@ -399,13 +489,22 @@ void set_option(Module &m, void *client, const Option &option, uint8_t scope, co
         using Set = void (*)(void *, void *, uint8_t, Value &, bool);
         at<Set>(at<void *>(option.info.get()), 2 * sizeof(void *))(option.info.get(), client, resolved, target, !value);
     }
+    if (value && !target.is_null && !(target.type == option.type))
+        throw std::runtime_error("extension setting callback changed the declared type");
+    // In 2.0.0 a session reset writes the adjusted default even when
+    // NULL, and a global reset stores only non-NULL defaults. In 2.0.1
+    // both clear the slot, so a session inherits subsequent global SETs.
+    const bool store = value || (m.version == "v2.0.0" && (resolved == SESSION || !target.is_null));
+    // A callback may enlarge the result beyond the wire limit. Finish
+    // preparing its reply before publishing a changed global value.
+    if (prepare) prepare(resolved, store ? &target : nullptr);
     auto update = [&](auto &slots) {
         auto index = *option.index;
         if (index >= slots.size()) {
-            if (!value) return;
+            if (!store) return;
             slots.resize(index + 1);
         }
-        slots[index] = {value != nullptr, value ? std::move(target) : Value{}};
+        slots[index] = {store, store ? std::move(target) : Value{}};
     };
     if (resolved == GLOBAL) {
         std::lock_guard<std::mutex> lock(config.lock);

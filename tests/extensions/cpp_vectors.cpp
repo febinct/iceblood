@@ -31,8 +31,38 @@ template<class T> static void round_trip(Module &m, uint64_t tag, T x) {
     }
 }
 
+static void boolean_cast(Module &m) {
+    // A package can implicitly construct an INTEGER when passing a bool
+    // to SetValue. Test the full source width and ignore bytes outside it.
+    Chunk flags(m, std::vector<uint64_t>{IB_BOOL}, 3);
+    auto *bits = at<void *>(flags.vector(), 8);
+    auto set = at<void (*)(void *, const LogicalType &, uint64_t, const Value &)>(at<void *>(bits), 15 * 8);
+    auto boolean = make_type(m, IB_BOOL);
+    Value number{make_type(m, IB_INTEGER)};
+    set(bits, boolean, 0, number);
+    assert(chunk_value(flags.chunk(), 0, 0).is_null);
+    number.is_null = false;
+    number.data.lo = UINT64_C(1) << 32;
+    set(bits, boolean, 0, number);
+    number.data.lo = 256;
+    set(bits, boolean, 1, number);
+    number.data.lo = UINT64_MAX;
+    set(bits, boolean, 2, number);
+    auto zero = chunk_value(flags.chunk(), 0, 0);
+    assert(!zero.is_null && zero.data.lo == 0);
+    assert(chunk_value(flags.chunk(), 0, 1).data.lo == 1);
+    assert(chunk_value(flags.chunk(), 0, 2).data.lo == 1);
+    number.type.set_alias("status");
+    try {
+        set(bits, boolean, 0, number);
+        assert(false);
+    } catch (const std::runtime_error &) {}
+    assert(chunk_value(flags.chunk(), 0, 0).data.lo == 0);
+}
+
 int main() {
     Module m;
+    boolean_cast(m);
     round_trip(m, IB_DOUBLE, -5.5);
     round_trip(m, IB_FLOAT, 2.125);
     round_trip(m, IB_TINYINT, int64_t(-2));

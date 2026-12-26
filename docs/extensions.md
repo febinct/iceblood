@@ -68,12 +68,27 @@ shows how to retain a result while a table cursor is open.
   Results are materialized in memory, with room reserved for copies and the same limits on
   vector values, columns and type descriptors as native calls.
 
+## Registered settings
+
+An `IB_SETTING` entry publishes a typed option for `SET`, `RESET`, `current_setting` and
+`duckdb_settings()`. Settings and functions have separate names. Settings already implemented
+by Iceblood take precedence. A module can supply an option that Iceblood otherwise accepts
+without using. The CLI applies extension assignments from the startup file in order once
+registration finishes.
+
+The setter receives a scope and the new value. It can reject a change or normalize the
+value. A session override takes precedence over a global value. Reset behavior follows
+the package version. The effective type can differ from the input type, for example when
+a BOOLEAN option has an INTEGER default. The [C header](../include/iceblood_extension.h)
+describes the callback operations and result encoding. Text values are limited to 8 MiB.
+A conversion that needs nested SQL must also fit the nested statement limit.
+
 ## Replacement scans and COPY
 
 An `IB_REPLACEMENT` entry runs during binding when a table name could not be resolved.
 Existing tables, views and CTEs take precedence. Iceblood calls the registered handlers in
 load order with the original name as a VARCHAR. A NULL result declines the name. Otherwise
-return one call to a registered table function with constant arguments, up to 1 MiB. SQL
+return one call to a registered table function with positional or named constant arguments, up to 1 MiB. SQL
 statements, subqueries and expressions referring to the outer row are invalid. Aliases and
 column names on the original reference still apply.
 
@@ -262,7 +277,7 @@ Unstable C extensions built for DuckDB 1.x remain unsupported.
 The optional adapter builds on Linux and macOS. Use the official
 [DuckDB 2.0.1 headers](https://github.com/duckdb/duckdb/tree/v2.0.1/src/include) or the
 [2.0.0 headers](https://github.com/duckdb/duckdb/tree/v2.0.0/src/include) for the exact version recorded in the
-extension. Each build uses a single version. It requires a C11 compiler, Python 3, Make, `duckdb_v2.h` and
+extension. Each build uses a single version. It requires C11 and C++17 compilers, Python 3, Make, `duckdb_v2.h` and
 `duckdb_extension_v2.h`. It has no link dependency on DuckDB.
 
 ```sh
@@ -284,10 +299,17 @@ Scalar type resolution sees concrete types and literal arguments. Bind and worke
 for one Iceblood invocation. Dynamic aliases use their storage type. Aggregate bind gets
 typed references and defaults per group and cannot change the result type. Scalar and
 aggregate calls accept positional arguments, including unambiguous variadic signatures up to
-16 arguments. A named default can be omitted but cannot be overridden in SQL.
+16 arguments. Callers can omit trailing positional defaults. Named-only defaults cannot
+be overridden in a scalar or aggregate call. Ambiguous shortened signatures are skipped.
 
-Settings belong to the module. Session values shadow global values. Macros require untyped
-parameters without defaults. Multi-file readers accept paths, lists and globs and require
+The adapter registers replacement scans with positional and named literal arguments.
+Iceblood applies all filters even when the package provides a filter pushdown callback.
+Unsupported casts and PRAGMAs produce partial registration warnings. The C++17 guard
+rejects initializers that request a private database through the opaque C factory.
+
+C v2 settings belong to the module. Session values shadow global values. SQL macros
+can declare typed parameters and scalar defaults. A package can register only macros.
+Calls in their bodies must still bind in Iceblood. Multi-file readers accept paths, lists and globs and require
 matching field IDs and schemas. File callbacks support regular local files and nonrecursive
 POSIX globs. Remote files, custom search paths, rename and deletion are unavailable.
 
@@ -299,7 +321,19 @@ for UTF-8 and binary columns. Nested, dictionary and UUID layouts are unsupporte
 
 The stable adapter supports scalar binding, folding, bind-data copies and local state.
 Bindings last for one Iceblood invocation across its DuckDB chunks. Replacement scans and
-COPY formats use the native callbacks above.
+COPY formats use the native callbacks above. Registered primitive settings are available
+through SQL and the client context. Overloads of the same arity retain their declared
+integer and floating-point widths.
+
+A stable C alias can refer to an explicitly supplied package. For example, the `arrow`
+alias delegates to `nanoarrow`. This uses the already loaded dependency for the alias's
+installation and load requests without downloading anything.
+
+```sh
+./iceblood --no-init \
+  --extension './target/duckv1.so=adapter:./target/duckcpp.so=/path/to/nanoarrow.duckdb_extension;/path/to/arrow.duckdb_extension' \
+  "select nanoarrow_version()"
+```
 
 Connections can run batches through `duckdb_query`, fetch chunks, read individual values
 and append rows. Extract statements separately to prepare each after the preceding statements
@@ -377,7 +411,8 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
 
 ### Compatibility
 
-- Fixed scalar and aggregate signatures can use native leaves, LIST, STRUCT and MAP. Aggregate
+- Scalars support trailing positional defaults and unambiguous variadic calls with up to
+  16 arguments. Scalar and aggregate signatures can use native leaves, LIST, STRUCT and MAP. Aggregate
   updates see NULLs after FILTER. Scalar bind and local state last for one Iceblood callback.
   Scalar bind callbacks see literal arguments as constants, including casts and negation of
   literals. Other arguments and aggregate inputs are typed references. The adapter skips
@@ -385,18 +420,26 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   can return a constant, an input reference or the original implementation. Lambda arguments,
   arbitrary expression trees, argument rewrites and writes to foreign databases are unsupported.
 - Dynamic tables accept constants, named arguments, typed defaults and supported typed keyword
-  options. Scans request all columns on one worker. A table in/out callback can consume one
+  options and their aliases. A name and its alias cannot both supply the same argument.
+  Option values are cast after overload selection. Scans request all columns on one worker. A table in/out callback can consume one
   constant input row. Iceblood drains the last batch once when the callback consumes that row.
   Table replacements can return a query or a constant projection over a dummy scan. Iceblood
   binds the generated SQL for its schema and materializes it at execution. Outer CTEs,
   correlated plans, arbitrary operators, asynchronous scans and input finalizers are unsupported.
-- Packages can open local files for reading or writing, seek, sync, inspect metadata, list
-  directories and scan globs. For example, `select count(*) from read_lines('logs/*.txt')`
+- Packages can open local files for reading or writing, seek, sync, inspect metadata,
+  list or create directories, create parent directories recursively and scan globs. For example, `select count(*) from read_lines('logs/*.txt')`
   scans matching text files. Path expansion honors the file opener's home and search path.
   A package can register filesystem providers and compression codecs. A provider that returned
   a handle or extended glob result stays alive until worker exit, even after unregistration.
   Memory mapping, extended directory listings, directory changes, renames and general deletion
   are unsupported. Aborting an exclusive creation can remove the newly created file.
+- The worker catalog exposes `read_csv` for a path or list of paths. For example, the Glue
+  package can supply the Hive file list and column types. Iceblood reads the selected files,
+  checks the schema at execution and materializes the result. Per-file open options and
+  projection pushdown are unavailable.
+- The worker publishes registered settings for booleans, numbers, text, text lists and maps
+  from text to text. Changing a setting does not activate an unsupported provider or planner hook.
+  Debug and deprecated options are hidden from `duckdb_settings()`.
 - Extension observers receive load success and failure events. Worker clients invoke
   connection and state callbacks for scalar batches, table cursors and imported SQL calls.
   Statement callbacks require 2.0.1. A failed cursor reports rollback at close.
@@ -413,8 +456,15 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   expressions, storage blocks, profiling, task scheduling and the DuckDB OS utility service
   are unavailable.
 - Packages importing the supported C++ connection and result methods can issue nested SQL
-  during startup and callbacks. Packages that include their own nonvirtual query methods use
-  their own code. Calls into their private planner or prepared statement machinery can still fail.
+  during startup and callbacks. Prepared statements accept consecutive positional scalar
+  parameters. The worker binds parameter-dependent metadata at execution. Batches return the
+  final result. Submission is synchronous. Typed value access requires a non-NULL value of
+  the requested type. Write metadata identifies a modification without naming its catalog.
+- A package can open and close its own connection. Its local settings are separate, but
+  SQL forwarded to Iceblood sees the calling session. A statically linked copy of
+  `Connection::Query` calls the package's private planner. The connection guard rejects
+  those queries. A direct call to a private client method outside that guard can still
+  terminate the worker.
 - ANY parameters can receive primitive and nested types. The adapter also accepts LIST(ANY)
   and checks the outer list type before calling the package. GEOMETRY preserves its CRS and JSON
   retains its SQL type. Text assigned to a geometry column goes through Iceblood's WKT parser.
@@ -423,7 +473,7 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   package uses tagged S2 bytes. Use `s2_aswkb` and `s2_geogfromwkb` for explicit conversion.
 - A `DuckDB partial` warning identifies skipped registrations or hooks. A package can load with
   only a subset of its functions. Custom types without a supported storage type, macros, custom cast registration, replacement
-  scans, SQL settings and storage hooks remain unsupported. The adapter disables automatic
+  scans and storage hooks remain unsupported. The adapter disables automatic
   installation and loading of dependencies.
 - Packages can register HTTP transports. The built-in provider dynamically loads libcurl
   7.85 or newer, verifies TLS certificates and follows same-origin GET and HEAD redirects.
@@ -476,6 +526,6 @@ python3 tests/extensions/check.py ./iceblood ./target/duckdb.so /path/to/duckdb/
 python3 tests/extensions/check_v1.py ./iceblood ./target/duckv1.so /path/to/duckdb/src/include
 ```
 
-The runners compile and package each C fixture once and run the same binary in both engines.
+The runners compile and package each public C fixture once and run the same binary in both engines.
 They compare nested results and table scans, then check Iceblood-specific error and cleanup paths.
 Only the test's in-memory DuckDB connection accepts the locally built unsigned fixture.

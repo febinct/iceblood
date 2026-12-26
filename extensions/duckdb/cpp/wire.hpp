@@ -59,6 +59,12 @@ std::string read_catalog(const ib_host &host);
 std::string catalog();
 // On success release result.owner via result.release. Throws on error.
 void query(const std::string &sql, ib_query_result &result);
+// False only when an older host does not supply the extraction callback.
+bool extract(const std::string &sql, ib_query_result &result);
+// One row of flat parameter vectors, in placeholder order. Describing a
+// statement returns its schema without executing it.
+void query_params(const std::string &sql, uint64_t count, const ib_vector *params, bool describe,
+                  ib_query_result &result);
 // A table replacement is exactly one read-only SELECT. A describe request
 // returns the schema and never executes the replacement.
 void table_plan(const std::string &sql, bool execute, ib_query_result &result);

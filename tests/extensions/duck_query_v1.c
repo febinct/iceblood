@@ -305,6 +305,70 @@ static void close_connection(void *ptr) {
     fprintf(stderr, "v1 SQL close: %d live\n", con != NULL);
 }
 
+static void destroy_setting(void *ptr) {
+    duckdb_value value = ptr;
+    duckdb_destroy_value(&value);
+}
+
+static void read_setting(duckdb_init_info info) {
+    duckdb_client_context ctx = NULL;
+    duckdb_scalar_function_init_get_client_context(info, &ctx);
+    duckdb_value value = duckdb_client_context_get_config_option(ctx, "STABLE_LIMIT", NULL);
+    duckdb_destroy_client_context(&ctx);
+    if (!value) duckdb_scalar_function_init_set_error(info, "missing stable_limit");
+    else duckdb_scalar_function_init_set_state(info, value, destroy_setting);
+}
+
+static void limit_plus_width(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
+    duckdb_value value = duckdb_scalar_function_get_state(info);
+    duckdb_logical_type type = duckdb_vector_get_column_type(duckdb_data_chunk_get_vector(input, 0));
+    int64_t width = duckdb_get_type_id(type) == DUCKDB_TYPE_FLOAT ? 4 : 8;
+    duckdb_destroy_logical_type(&type);
+    int64_t *out = duckdb_vector_get_data(output);
+    for (idx_t i = 0; i < duckdb_data_chunk_get_size(input); ++i) out[i] = duckdb_get_int64(value) + width;
+}
+
+static bool config_and_overloads(duckdb_connection con) {
+    duckdb_config_option option = duckdb_create_config_option();
+    duckdb_logical_type number = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
+    duckdb_value initial = duckdb_create_int32(7);
+    duckdb_config_option_set_name(option, "stable_limit");
+    duckdb_config_option_set_description(option, "Test limit");
+    duckdb_config_option_set_type(option, number);
+    duckdb_config_option_set_default_value(option, initial);
+    duckdb_destroy_value(&initial);
+    bool ok = CHECK(duckdb_register_config_option(con, option) == DuckDBSuccess) &&
+              CHECK(duckdb_register_config_option(con, option) == DuckDBError);
+    duckdb_destroy_config_option(&option);
+    duckdb_client_context ctx = NULL;
+    duckdb_connection_get_client_context(con, &ctx);
+    duckdb_config_option_scope scope;
+    duckdb_value value = duckdb_client_context_get_config_option(ctx, "stable_limit", &scope);
+    ok = ok && CHECK(value && duckdb_get_int64(value) == 7 && scope == DUCKDB_CONFIG_OPTION_SCOPE_GLOBAL);
+    duckdb_destroy_value(&value);
+    value = duckdb_client_context_get_config_option(ctx, "not_a_setting", &scope);
+    ok = ok && CHECK(!value && scope == DUCKDB_CONFIG_OPTION_SCOPE_INVALID);
+    duckdb_destroy_client_context(&ctx);
+    duckdb_scalar_function_set set = duckdb_create_scalar_function_set("stable_limit_plus_width");
+    for (int i = 0; i < 2; ++i) {
+        duckdb_scalar_function f = duckdb_create_scalar_function();
+        duckdb_logical_type type = duckdb_create_logical_type(i ? DUCKDB_TYPE_DOUBLE : DUCKDB_TYPE_FLOAT);
+        duckdb_scalar_function_set_name(f, "stable_limit_plus_width");
+        duckdb_scalar_function_add_parameter(f, type);
+        duckdb_scalar_function_set_return_type(f, number);
+        duckdb_scalar_function_set_volatile(f);
+        duckdb_scalar_function_set_init(f, read_setting);
+        duckdb_scalar_function_set_function(f, limit_plus_width);
+        ok = ok && CHECK(duckdb_add_scalar_function_to_set(set, f) == DuckDBSuccess);
+        duckdb_destroy_scalar_function(&f);
+        duckdb_destroy_logical_type(&type);
+    }
+    ok = ok && CHECK(duckdb_register_scalar_function_set(con, set) == DuckDBSuccess);
+    duckdb_destroy_scalar_function_set(&set);
+    duckdb_destroy_logical_type(&number);
+    return ok;
+}
+
 DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, struct duckdb_extension_access *access) {
     // Iceblood supplies no private DatabaseWrapper or ClientContext.
     // A package probing the public handle must see that they are absent.
@@ -313,7 +377,7 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, s
         access->set_error(info, "opaque handles expose private adapter pointers");
         return false;
     }
-    if (!startup(con)) {
+    if (!startup(con) || !config_and_overloads(con)) {
         access->set_error(info, "nested startup result check failed");
         return false;
     }

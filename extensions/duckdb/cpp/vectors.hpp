@@ -16,10 +16,12 @@ public:
     ~Chunk();
     void *chunk();
     void *detach();
+    void move_to(void *output);
     void *vectors();
     void *vector(uint64_t i = 0);
     void *data(uint64_t i = 0);
     uint64_t size() const;
+    void append_constant(const Value &);
     void cast(size_t column, const LogicalType &target, Value (*convert)(const Value &, const LogicalType &));
     void project(ib_call &, size_t column, uint64_t offset, const LogicalType &result) const;
     void copy(ib_call &, uint64_t count, uint64_t out_offset = 0, uint64_t src_offset = 0) const;

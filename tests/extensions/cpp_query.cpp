@@ -15,6 +15,7 @@
 static_assert(sizeof(duckdb::Connection) == 24);
 static_assert(sizeof(duckdb::BaseQueryResult) == 336);
 static_assert(sizeof(duckdb::QueryResult) == 464);
+static_assert(sizeof(duckdb::PreparedStatement) == 528);
 #else
 namespace duckdb {
 struct DatabaseInstance;
@@ -23,6 +24,11 @@ struct Value {
     void *type;
     bool null;
     char tail[39];
+    Value(Value &&) noexcept;
+    Value(const Value &);
+    Value(std::nullptr_t);
+    Value(std::string);
+    static Value BIGINT(int64_t);
     ~Value();
     bool IsNull() const { return null; }
     template<class T> T GetValue() const;
@@ -46,7 +52,11 @@ struct BaseQueryResult {
     const std::string &GetError() const;
     uint64_t ColumnCount() const;
 };
+enum class QueryResultState : uint8_t { FINISHED = 4, EXECUTION_ERROR = 5 };
 struct QueryResult : BaseQueryResult {
+    QueryResultState Poll();
+    QueryResultState ExecuteTask();
+    bool IsOpen();
     const Identifier &ColumnName(uint64_t) const;
     uint64_t RowCount();
     std::unique_ptr<DataChunk> FetchRaw();
@@ -56,12 +66,36 @@ struct QueryResult : BaseQueryResult {
         return chunk;
     }
 };
+template<class T, bool safe = true, class Allocator = std::allocator<T>>
+struct vector : std::vector<T, Allocator> {};
+struct QueryParameters {
+    void *args = nullptr;
+    std::shared_ptr<void> format;
+};
+struct PreparedStatement {
+    alignas(8) char storage[528];
+    ~PreparedStatement();
+    bool HasError() const;
+    const std::string &GetError();
+    const std::string &GetQuery() const;
+    bool MetadataAvailable() const;
+    uint64_t ColumnCount() const;
+    uint64_t GetParameterCount() const;
+    std::unique_ptr<QueryResult> Execute(vector<Value> &, const QueryParameters & = {});
+    std::unique_ptr<QueryResult> Submit(vector<Value> &, const QueryParameters & = {});
+};
 struct Connection {
     std::shared_ptr<void> context;
     uint64_t id;
     explicit Connection(DatabaseInstance &);
+    Connection(Connection &&) noexcept;
+    Connection &operator=(Connection &&) noexcept;
     ~Connection();
+    bool IsAutoCommit();
+    bool HasActiveTransaction();
     std::unique_ptr<QueryResult> Query(const std::string &);
+    std::unique_ptr<QueryResult> Submit(const std::string &, vector<Value> &, const QueryParameters & = {});
+    std::unique_ptr<PreparedStatement> Prepare(const std::string &);
 };
 }
 #endif
@@ -91,6 +125,67 @@ void check_items(void *client) {
     std::string id = "ID", label = "label";
     if (index(table, id, false) != 0 || index(table, label, false) != 1)
         throw std::runtime_error("wrong temp.items columns");
+}
+
+int64_t prepared(duckdb::DatabaseInstance &db, const std::string &sql) {
+    using namespace duckdb;
+    vector<Value> values;
+    int64_t sum = 0;
+    auto stmt = [&] {
+        Connection first(db);
+        auto statement = first.Prepare(sql);
+        if (statement->HasError()) throw std::runtime_error(statement->GetError());
+        if (statement->MetadataAvailable() || statement->GetQuery() != sql ||
+            statement->GetParameterCount() != 2 || statement->ColumnCount() != 2)
+            throw std::runtime_error("bad prepared statement metadata");
+#ifdef IB_DUCKDB_HEADERS
+        if (statement->GetStatementProperties().IsReadOnly() != (sql.find("select") == 0))
+            throw std::runtime_error("bad prepared modification metadata");
+#endif
+        auto known = first.Prepare("select 42::bigint as id");
+        if (known->HasError() || !known->MetadataAvailable() || known->ColumnCount() != 1 ||
+            known->GetParameterCount() != 0)
+            throw std::runtime_error("bad unparameterized statement metadata");
+        Connection moved(std::move(first));
+        Connection connection(db);
+        connection = std::move(moved);
+        if (!connection.IsAutoCommit() || connection.HasActiveTransaction())
+            throw std::runtime_error("prepared transaction still active");
+        auto missing = statement->Execute(values);
+        if (!missing->HasError() || missing->Poll() != QueryResultState::EXECUTION_ERROR)
+            throw std::runtime_error("missing parameters accepted");
+        std::string label("quoted '?;\0tail", 15);
+        auto verify = [&](auto result, int64_t number, bool null) {
+            if (result->HasError()) throw std::runtime_error(result->GetError());
+            if (result->Poll() != QueryResultState::FINISHED || result->IsOpen() ||
+                result->ExecuteTask() != QueryResultState::FINISHED || result->RowCount() != 1)
+                throw std::runtime_error("bad prepared result state");
+            auto chunk = result->Fetch();
+            auto text = chunk->GetValue(1, 0);
+            auto id = chunk->GetValue(0, 0).template GetValue<int64_t>();
+            if (id != number || text.IsNull() != null ||
+                (!null && text.template GetValue<std::string>() != label))
+                throw std::runtime_error("bad bound value");
+            return id;
+        };
+        values.push_back(Value::BIGINT(-31));
+        values.emplace_back(label);
+        sum += verify(statement->Execute(values), -31, false);
+        values.clear();
+        values.push_back(Value::BIGINT(99));
+        values.emplace_back(nullptr);
+        sum += verify(statement->Submit(values), 99, true);
+        verify(connection.Submit("select ?::bigint as id, ?::varchar as label", values), 99, true);
+#ifdef IB_DUCKDB_HEADERS
+        if (!connection.context->GetConnectionId()) throw std::runtime_error("missing connection id");
+        verify(connection.Query("select ?::bigint as id, ?::varchar as label", int64_t(-31), label), -31, false);
+#endif
+        return statement;
+    }();
+    auto closed = stmt->Execute(values);
+    if (!closed->HasError() || closed->GetError().find("closed") == std::string::npos)
+        throw std::runtime_error("prepared statement kept its connection open");
+    return sum;
 }
 
 int64_t execute(duckdb::DatabaseInstance &db, const std::string &sql) {
@@ -198,18 +293,26 @@ void cppquery_duckdb_cpp_init(duckdb::ExtensionLoader &loader) {
     auto &db = loader.GetDatabaseInstance();
     if (execute(db, "select 42::bigint as id, 'x'::varchar as label") != 42)
         throw std::runtime_error("failed nested SQL during registration");
-    auto function = std::make_shared<Scalar>();
-    function->call = [&db](Input &in, ExpressionState &, Vector &out) {
-        auto &buffer = *in.columns.at(0).buffer;
-        auto input = static_cast<Text *>(buffer.data());
-        auto output = static_cast<int64_t *>(out.buffer->data());
-        for (uint64_t i = 0; i < in.count; ++i)
-            output[i] = execute(db, input[buffer.encoding == 2 ? 0 : i].get());
-    };
-    Create create;
-    create.functions.push_back(function);
     auto manager = at<void *>(&db, legacy ? 1656 : 1712);
     auto schema = main_schema(at<void *>(manager, 8));
     using Register = void *(*)(void *, Transaction, Create &);
-    at<Register>(at<void *>(schema), (legacy ? 21 : 22) * 8)(schema, {}, create);
+    auto publish = [&](const std::string &name, auto run) {
+        auto function = std::make_shared<Scalar>();
+        function->name = name;
+        function->qualified = {name};
+        function->call = [&db, run](Input &in, ExpressionState &, Vector &out) {
+            auto &buffer = *in.columns.at(0).buffer;
+            auto input = static_cast<Text *>(buffer.data());
+            auto output = static_cast<int64_t *>(out.buffer->data());
+            for (uint64_t i = 0; i < in.count; ++i)
+                output[i] = run(db, input[buffer.encoding == 2 ? 0 : i].get());
+        };
+        Create create;
+        create.name = name;
+        create.path = {"main", name};
+        create.functions.push_back(function);
+        at<Register>(at<void *>(schema), (legacy ? 21 : 22) * 8)(schema, {}, create);
+    };
+    publish("cpp_query", execute);
+    publish("cpp_prepared", prepared);
 }

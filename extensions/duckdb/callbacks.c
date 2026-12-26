@@ -70,6 +70,11 @@ static DUCKDB_V2_ERROR function_bind_get_arg_name(bind_handle info, idx_t index,
     return OK;
 }
 
+static bool omitted(const ib_duck_bind_input *in, idx_t index) {
+    if (in->fn->desc.kind == IB_TABLE) return !(in->constants & (UINT64_C(1) << index));
+    return index >= in->fn->supplied;
+}
+
 static DUCKDB_V2_ERROR function_bind_get_arg_type(bind_handle info, idx_t index,
                                                   duckdb_v2_logical_type_handle *type, error_handle *err) {
     ib_duck_bind_input *in = info ? info->internal_ptr : NULL;
@@ -80,7 +85,7 @@ static DUCKDB_V2_ERROR function_bind_get_arg_type(bind_handle info, idx_t index,
     // types live in the signature. ANY always has a typed input vector.
     logical *t;
     if (fn->desc.args[index] != IB_ANY) t = ib_retain(fn->arguments[index]);
-    else if (in->defaults && in->defaults[index] && !(in->constants & (UINT64_C(1) << index)))
+    else if (omitted(in, index))
         return ib_value_type(in->defaults[index], type, err);
     else t = ib_argument(fn, in->types, index, &in->args[index]);
     *type = t ? &t->handle : NULL;
@@ -96,7 +101,7 @@ static DUCKDB_V2_ERROR function_bind_get_arg_value(bind_handle info, idx_t index
         logical *t = ib_argument(in->fn, in->types, index, &in->args[index]);
         *value = ib_duck_value(t, &in->args[index]);
         ib_release(t);
-    } else if (in->defaults && (index >= in->positional + in->fn->variadic || in->fn->desc.kind == IB_TABLE)) {
+    } else if (omitted(in, index)) {
         *value = ib_duck_value_copy(in->defaults[index]);
     } else {
         return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "DuckDB argument is not constant");
@@ -149,7 +154,7 @@ int32_t ib_duck_scalar_start(ib_call *call, ib_duck_scalar_state *state) {
         fn->scalar_bind(&info, &result, fn->context, &err);
         if (!ib_duck_finish(call, &err)) return 0;
     }
-    if (fn->scalar_init) {
+    if (fn->scalar_init && !ib_duck_null_default(fn)) {
         struct _duckdb_v2_scalar_function_init_info info = {state};
         ib_duck_error_slot slot = {0};
         error_handle err = ib_duck_begin(&slot);

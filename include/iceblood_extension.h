@@ -55,6 +55,15 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
    registered scans in order. No flags or state. */
 #define IB_REPLACEMENT 4
 #define IB_COPY 5
+/* IB_SETTING is a one-row scalar callback with BIGINT operation and nullable
+   VARCHAR input. Read = 0, set = 4, reset = 8. Add 1 for SESSION or 2 for
+   GLOBAL to a set/reset operation. A NULL input to SET sets SQL NULL.
+   Store the declared type in flags >> 16. The VARCHAR reply starts with
+   three bytes: effective type (0 for unset, 24 for the declared nested
+   type), validity, and session override. The remaining bytes are the value
+   as UTF-8. Op 12 returns just the description or NULL for a hidden option. */
+#define IB_SETTING 6
+#define IB_SETTING_GLOBAL 512
 #define IB_CALLED_ON_NULL 1
 #define IB_VOLATILE 2
 /* Independent invocations may overlap. Synchronize any shared data. */

@@ -195,6 +195,15 @@ template<bool patch> void declarations(void *loader) {
     info.path.back() = "window_and_table";
     info.kind = 32;
     if (module.loading_dependency) {
+        // The system reader already exists before the first package loads.
+        Registration duplicate;
+        duplicate.kind = 25;
+        duplicate.path.back() = "Read_CSV";
+        auto *reader = get(schema, {}, {25, duplicate.path});
+        assert(reader && !get(schema, {}, {26, duplicate.path}));
+        duplicate.defs = at<Definitions>(reader, 416);
+        fails([&] { create(schema, {}, duplicate); }, "already exists");
+
         info.defs = {std::shared_ptr<Definition>(new Definition, [db](Definition *def) {
             // This catalog-only overload dies during graph teardown.
             auto *extensions = at<Extensions *>(db, patch ? 1760 : 1704);
@@ -385,6 +394,8 @@ template<bool patch> void install(void *loader) {
     assert(method<uint64_t (*)(void *)>(buffers, 14)(buffers) == (uint64_t{1} << 30));
     auto *scheduler = at<void *>(db, patch ? 1736 : 1680);
     assert(at<void *>(scheduler) == db);
+    // Cleanup must not request background threads in either pool.
+    for (size_t offset : {56, 64}) assert(at<std::atomic<uint64_t>>(at<void *>(scheduler, offset), 64) == 0);
     assert(at<std::atomic<uint64_t>>(at<void *>(scheduler, 56), 72) == 1);
     assert(at<std::atomic<uint64_t>>(at<void *>(scheduler, 64), 72) == 0);
     assert(external && at<void *>(external) == buffers);
@@ -517,6 +528,25 @@ void user_catalog(bool patch) {
         auto *catalog = at<void *>(db, 392);
         using Find = Result (*)(void *, Transaction, const Qualified &);
         auto find = method<Find>(catalog, patch ? 49 : 48);
+        // The reader stays in system.main after publication. Neither
+        // Iceblood SQL nor an attached catalog gets a second read_csv.
+        assert(m.functions.empty() && m.shapes.empty() && m.fields.empty());
+        assert(!find(catalog, {}, {25, {"Warehouse", "main", "read_csv"}}).entry);
+        auto *system = at<void *>(at<void *>(manager, 8), 392);
+        auto reader = find(system, {}, {25, {"system", "MAIN", "READ_CSV"}});
+        assert(!reader.error && reader.schema && reader.entry);
+        assert(at<std::string>(reader.entry, 384) == "read_csv");
+        auto &defs = at<Definitions>(reader.entry, 416);
+        assert(defs.size() == 2);
+        for (size_t i = 0; i < defs.size(); ++i) {
+            auto *raw = defs[i].get();
+            const auto &args = at<std::vector<Param>>(raw, 128);
+            assert(args.size() == 2 && args[1].kind == 4); // **options
+            if (i) assert(args[0].type.id() == 101 && is_any(args[0].type.child()));
+            else assert(args[0].type == make_type(m, IB_VARCHAR));
+            // Bind, global initialization and scan must all be callable.
+            assert(at<void *>(raw, 176) && at<void *>(raw, 200) && at<void *>(raw, 216));
+        }
         auto absent = find(catalog, {}, {1, {"Warehouse", "private", "wrong"}});
         assert(!absent.error && !absent.schema && !absent.entry);
         Qualified path{1, {"Warehouse", "SALES", "in\"VOICES"}};

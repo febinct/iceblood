@@ -42,13 +42,25 @@ pub struct Ready {
     pub names: Vec<str>,
 }
 
+/// Built-ins read normalized strings. A registered option may cast numbers
+/// and booleans differently from text and preserve the case of bare words.
+pub enum OptionLiteral {
+    Text
+    Word(str)
+    Number
+    Bool(bool)
+    Null
+    Nested(str)
+}
+
 pub enum Keeping {
     /// `SET VARIABLE name = value`.
     Variable { name: str, value: Expr }
-    /// `SET name = values`, which are texts, numbers and words. `wide` stands for `SET GLOBAL`.
-    Option { name: str, values: Vec<str>, at: u64, wide: bool, listed: bool = false, bare: bool = false }
+    /// `wide` and `session` record explicit GLOBAL and SESSION. Extensions choose
+    /// their own scope when neither is specified. Keep SQL NULL distinct from 'null'.
+    Option { name: str, values: Vec<str>, at: u64, wide: bool, session: bool = false, listed: bool = false, bare: bool = false, literal: OptionLiteral = .Text }
     ResetVariable { name: str }
-    ResetOption { name: str, at: u64, wide: bool }
+    ResetOption { name: str, at: u64, wide: bool, session: bool = false }
     CreateMacro { make: Macro, replace: bool, absent: bool, at: u64 }
     /// `table` for `DROP MACRO TABLE`. Without it the one that makes a value goes first.
     DropMacro { name: str, absent: bool, table: bool }
@@ -93,42 +105,42 @@ fn Parser.keeping(mut p: Parser) -> Option<Keeping> fails { SyntaxError } {
             p.equals()?
             return .Some(.Variable { name: name, value: p.expr()? })
         }
-        let wide: bool = p.take_scope()?
+        let (wide, session) = p.take_scope()?
         if p.is_word("time") && p.word_at(1, "zone") {
             p.i += 2
-            if p.take_word("default") || p.take_word("local") { return .Some(.ResetOption { name: "timezone", at: at, wide: wide }) }
-            let (values, listed) = p.option_values()?
-            return .Some(.Option { name: "timezone", values: move values, at: at, wide: wide, listed: listed })
+            if p.take_word("default") || p.take_word("local") { return .Some(.ResetOption { name: "timezone", at: at, wide, session }) }
+            let (values, listed, literal) = p.option_values()?
+            return .Some(.Option { name: "timezone", values: move values, at: at, wide, session, listed, literal: move literal })
         }
         let name: str = std.text.lower(p.any_name("an option")?)
         // `SET SCHEMA 's'` is standard SQL.
         if !(name == "schema" && p.tokens[p.i].kind == .Text) { p.equals()? }
-        if p.take_word("default") { return .Some(.ResetOption { name: name, at: at, wide: wide }) }
-        let (values, listed) = p.option_values()?
-        return .Some(.Option { name: name, values: move values, at: at, wide: wide, listed: listed })
+        if p.take_word("default") { return .Some(.ResetOption { name: name, at: at, wide, session }) }
+        let (values, listed, literal) = p.option_values()?
+        return .Some(.Option { name: name, values: move values, at: at, wide, session, listed, literal: move literal })
     }
     if p.take_word("reset") {
         if p.take_word("variable") { return .Some(.ResetVariable { name: p.any_name("a variable's name")? }) }
-        let wide: bool = p.take_scope()?
+        let (wide, session) = p.take_scope()?
         if p.is_word("time") && p.word_at(1, "zone") {
             p.i += 2
-            return .Some(.ResetOption { name: "timezone", at: at, wide: wide })
+            return .Some(.ResetOption { name: "timezone", at: at, wide, session })
         }
-        return .Some(.ResetOption { name: std.text.lower(p.any_name("an option")?), at: at, wide: wide })
+        return .Some(.ResetOption { name: std.text.lower(p.any_name("an option")?), at: at, wide, session })
     }
     if p.is_word("pragma") {
         if p.queries_pragma() { return .None }
         p.i += 1
         let name: str = std.text.lower(p.any_name("an option")?)
         if p.take_symbol("=") {
-            let (values, listed) = p.option_values()?
-            return .Some(.Option { name: name, values: move values, at: at, wide: false, listed: listed })
+            let (values, listed, literal) = p.option_values()?
+            return .Some(.Option { name: name, values: move values, at: at, wide: false, listed, literal: move literal })
         }
         if p.take_symbol("(") {
             if p.take_symbol(")") { return .Some(.Option { name: name, values: [], at: at, wide: false, bare: true }) }
-            let (values, listed) = p.option_values()?
+            let (values, listed, literal) = p.option_values()?
             p.expect_symbol(")")?
-            return .Some(.Option { name: name, values: move values, at: at, wide: false, listed: listed })
+            return .Some(.Option { name: name, values: move values, at: at, wide: false, listed, literal: move literal })
         }
         return .Some(.Option { name: name, values: [], at: at, wide: false, bare: true })
     }
@@ -185,30 +197,74 @@ fn Parser.is_macro(p: Parser) -> bool { p.is_word("macro") || p.is_word("functio
 
 priv fn Parser.equals(mut p: Parser) fails { SyntaxError } { if !p.take_word("to") { p.expect_symbol("=")? } }
 
-/// Reads which values of an option are meant, and returns whether it is `GLOBAL`. Both last as long as the session.
-priv fn Parser.take_scope(mut p: Parser) -> bool fails { SyntaxError } {
+/// Explicit GLOBAL, explicit SESSION, or neither for the option's default scope.
+priv fn Parser.take_scope(mut p: Parser) -> (bool, bool) fails { SyntaxError } {
     let wide: bool = p.is_word("global")
-    if !(wide || p.is_word("session") || p.is_word("local")) || p.symbol_at(1, "=") || p.word_at(1, "to") { return false }
+    if !(wide || p.is_word("session") || p.is_word("local")) || p.symbol_at(1, "=") || p.word_at(1, "to") { return (false, false) }
     // It would outlast the transaction.
     if p.is_word("local") { fail p.unexpected("SESSION, GLOBAL or an option") }
     p.i += 1
-    wide
+    (wide, !wide)
 }
 
-priv fn Parser.option_values(mut p: Parser) -> (Vec<str>, bool) fails { SyntaxError } {
+/// Quoted text for a nested cast. The nested reader uses backslash escapes
+/// and distinguishes SQL NULL from a string containing the word NULL.
+priv fn nested_text_item(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+priv fn Parser.map_item(p: Parser, e: Expr) -> str fails { SyntaxError } {
+    match e {
+        .Text { value } => nested_text_item(value),
+        .Number { text } => nested_text_item(text),
+        .Negate(.Number { text }) => nested_text_item("-$text"),
+        .Bool(b) => nested_text_item("$b"),
+        .Null => "NULL",
+        _ => fail p.unexpected("a literal map key or value"),
+    }
+}
+
+priv fn Parser.option_map(mut p: Parser) -> str fails { SyntaxError } {
+    let pairs = p.pairs(false)?
+    let items: Vec<str> = []
+    for i in 0..(pairs.len() / 2) {
+        let key = p.map_item(pairs[2 * i])?
+        let value = p.map_item(pairs[2 * i + 1])?
+        items.push("$key=$value")
+    }
+    "{${std.text.join(items, ", ")}}"
+}
+
+priv fn Parser.option_values(mut p: Parser) -> (Vec<str>, bool, OptionLiteral) fails { SyntaxError } {
+    if p.is_word("map") && p.symbol_at(1, "{") {
+        p.i += 1
+        return ([], false, .Nested(p.option_map()?))
+    }
+    let literal: OptionLiteral = .Text
     let out: Vec<str> = []
     let listed: bool = p.take_symbol("[")
-    if listed && p.take_symbol("]") { return (out, true) }
+    let items: Vec<str> = []
+    if listed && p.take_symbol("]") { return (out, true, .Nested("[]")) }
     loop {
         let less: bool = p.take_symbol("-")
         let t: Token = p.tokens[p.i].clone()
         if t.kind == .End || t.kind == .Symbol || t.kind == .Parameter { fail p.unexpected("a value") }
         p.i += 1
-        out.push(if less { "-${t.text}" } else { t.text })
+        let v = if less { "-${t.text}" } else { t.text }
+        if listed {
+            if t.kind == .Word && v == "null" { items.push("NULL") }
+            else if t.said.len() > 0 && !(v is "true" | "false") { items.push(nested_text_item(t.said)) }
+            else { items.push(nested_text_item(v)) }
+        } else if t.kind == .Number { literal = .Number }
+        else if t.kind == .Word && v == "null" { literal = .Null }
+        else if t.kind == .Word && v is "true" | "false" { literal = .Bool(v == "true") }
+        else if t.said.len() > 0 { literal = .Word(t.said) }
+        out.push(move v)
         if !p.take_symbol(",") || listed && p.is_symbol("]") { break }
     }
-    if listed { p.expect_symbol("]")? }
-    (out, listed)
+    if listed {
+        p.expect_symbol("]")?
+        literal = .Nested("[${std.text.join(items, ", ")}]")
+    }
+    (out, listed, move literal)
 }
 
 priv fn Parser.create_macro(mut p: Parser, replace: bool, at: u64) -> Keeping fails { SyntaxError } {

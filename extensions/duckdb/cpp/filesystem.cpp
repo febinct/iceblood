@@ -1,9 +1,12 @@
 #include "filesystem.hpp"
 #include "glob.hpp"
 #include <algorithm>
+#include <cerrno>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <string_view>
+#include <sys/stat.h>
 #include <unordered_set>
 
 namespace ibcpp {
@@ -11,6 +14,19 @@ namespace {
 using Name = FileSystem::Name;
 using System = FileSystem::System;
 using Handle = FileSystem::Handle;
+namespace fs = std::filesystem;
+
+// CreateDirectoryOptions consists of a single mode byte in both releases.
+constexpr uint8_t single = 0, recursive = 1;
+
+bool create_directory_local(const fs::path &path) {
+    // The default std::filesystem mode (0777) would grant extra write
+    // permissions under a permissive umask. Only mkdir can report creation.
+    if (::mkdir(path.c_str(), 0755) == 0) return true;
+    auto error = errno;
+    if (error == EEXIST && fs::is_directory(path)) return false;
+    throw fs::filesystem_error("create directory", path, std::error_code(error, std::generic_category()));
+}
 
 [[noreturn]] void unsupported(const char *operation) {
     throw std::runtime_error(std::string("unsupported C++ extension filesystem operation: ") + operation);
@@ -269,6 +285,28 @@ bool FileSystem::DirectoryExists(Name path, void *given) {
     auto fs = route(path);
     return fs ? fs->DirectoryExists(path, effective(given)) : paths::directory_exists(path, effective(given));
 }
+void FileSystem::CreateDirectory(Name path, void *given) {
+    CreateDirectoryExtended(path, single, given);
+}
+bool FileSystem::CreateDirectoryExtended(Name path, const uint8_t &mode, void *given) {
+    if (mode != single && mode != recursive) throw std::runtime_error("unknown directory creation mode");
+    auto source = effective(given);
+    if (auto provider = route(path)) return provider->CreateDirectoryExtended(path, mode, source);
+    fs::path target = paths::local(path, source);
+    if (mode == single) return create_directory_local(target);
+
+    fs::path prefix;
+    bool created = false;
+    for (const auto &part : target.lexically_normal()) {
+        if (part.empty()) continue;
+        prefix /= part;
+        created = !fs::is_directory(prefix) && create_directory_local(prefix);
+    }
+    return created;
+}
+void FileSystem::CreateDirectoriesRecursive(Name path, void *given) {
+    CreateDirectoryExtended(path, recursive, given);
+}
 bool FileSystem::FileExists(Name path, void *given) {
     auto fs = route(path);
     return fs ? fs->FileExists(path, effective(given)) : paths::file_exists(path, effective(given));
@@ -415,9 +453,6 @@ FileSystem::Opaque FileSystem::MemoryMapFile(const OpenFileInfo &, FileFlags, co
     unsupported("memory mapping");
 }
 Handle FileSystem::OpenCompressedFile(void *, Handle, bool) { unsupported("compression without a codec"); }
-void FileSystem::CreateDirectory(Name, void *) { unsupported("create directory"); }
-bool FileSystem::CreateDirectoryExtended(Name, const uint8_t &, void *) { unsupported("create directory"); }
-void FileSystem::CreateDirectoriesRecursive(Name, void *) { unsupported("create directory tree"); }
 void FileSystem::RemoveDirectory(Name, void *) { unsupported("remove directory"); }
 bool FileSystem::RemoveDirectoryExtended(Name, const uint8_t &, void *) { unsupported("remove directory"); }
 void FileSystem::MoveFile(Name, Name, void *) { unsupported("move file"); }

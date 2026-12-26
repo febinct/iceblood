@@ -27,6 +27,18 @@ def queries(binary, bridge, path):
     ], [(3, "quoted ';? --"), (5, None), (7, ";?"), (7, ";?"), (11, "from appender"), (2,), (19,), (35,), (6,)])
     run("select stable_query_total('select stable_query_total(null::varchar) as n')",
         error="there is no function stable_query_total")
+    script(binary, plugin, [
+        "select current_setting('stable_limit') as id, stable_limit_plus_width(1::float) as f, "
+        "stable_limit_plus_width(1::double) as d",
+        "set global stable_limit = 20",
+        "set session stable_limit = 10",
+        "select stable_limit_plus_width(1::float) as id",
+        "reset session stable_limit",
+        "select stable_limit_plus_width(1::float) as id",
+        "reset global stable_limit",
+        "select current_setting('stable_limit') as id",
+    ], [(7, 11, 15), (14,), (24,), (7,)])
+    run("set stable_limit = 'bad'", error="invalid value for DuckDB setting")
     print("ok DuckDB C v1 nested SQL", flush=True)
 
 
@@ -37,3 +49,22 @@ def checks(binary, bridge, include, folder, platform):
     build("duck_query_v1.c", include, path)
     package(path, platform, "v1.5.6")
     queries(binary, bridge, path)
+
+    alias = folder / "duck_alias_v1.duckdb_extension"
+    build("duck_alias_v1.c", include, alias)
+    package(alias, platform, "v1.5.6")
+    aliases(binary, bridge, path, alias)
+
+
+def aliases(binary, bridge, path, alias):
+    install_only = alias.with_name("duck_install_v1.duckdb_extension")
+    install_only.hardlink_to(alias)
+    prefix = f"{bridge}=adapter:{bridge}={path};"
+    cli(binary, prefix + str(alias), lifecycle=("v1 SQL",))(
+        "select stable_query_total('select 42::bigint as n')", [(42,)])
+    cli(binary, prefix + str(install_only), lifecycle=("v1 SQL",))(
+        "select 1", error="expected a DuckDB alias")
+    cli(binary, f"{bridge}={alias}")("select 1", error="alias dependency unavailable")
+    cli(binary, prefix + str(path))("select 1", error="duplicate DuckDB alias")
+    cli(binary, f"{bridge}=adapter:implicit.so={path};{alias}")("select 1", error="expected adapter:")
+    print("ok DuckDB C v1 local alias", flush=True)

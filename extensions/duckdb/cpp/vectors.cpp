@@ -424,6 +424,17 @@ void Buffer::set(const LogicalType &type, uint64_t index, const Value &v) {
         return;
     }
     if (!(type == v.type)) {
+        // Value(bool) is explicit. Passing a bool directly to SetValue can
+        // therefore select Value(int32_t), even for a BOOLEAN column.
+        if (kind == standard && type.id() == 10 && v.type.id() == 13 &&
+            type.alias().empty() && v.type.alias().empty() && !type.has_extension() && !v.type.has_extension()) {
+            require(at<uint64_t>(this, 96) == 1, "invalid C++ extension boolean width");
+            int32_t value;
+            std::memcpy(&value, &v.data, sizeof(value));
+            static_cast<uint8_t *>(data())[i] = value != 0;
+            validity().set(i, true);
+            return;
+        }
         // SetValue can supply a VARCHAR for the declared text alias. A
         // GEOMETRY vector instead needs the engine's WKT parser, even
         // though the two physical lanes are both string_t.
@@ -735,6 +746,16 @@ Chunk::Chunk(const Module &, void *state, uint64_t n) : impl(std::make_unique<Im
 Chunk::~Chunk() = default;
 void *Chunk::chunk() { return &impl->data; }
 void *Chunk::detach() { return new DataChunk(std::move(impl->data)); }
+// Replace the vectors of an existing table output, retaining its own cache.
+void Chunk::move_to(void *output) {
+    auto &target = *static_cast<DataChunk *>(output);
+    auto &source = impl->data;
+    require(target.columns.size() == source.columns.size(), "C++ table output column count mismatch");
+    for (size_t i = 0; i < source.columns.size(); ++i)
+        require(target.columns[i].type == source.columns[i].type, "C++ table output type mismatch");
+    target.columns = std::move(source.columns);
+    target.count = source.count;
+}
 void destroy_chunk(void *p) { static_cast<DataChunk *>(p)->~DataChunk(); }
 Value vector_value(const void *p, uint64_t row) {
     const auto &v = resolve(*static_cast<const Vector *>(p), row);
@@ -760,6 +781,12 @@ uint64_t Chunk::size() const {
     auto &d = impl->data;
     if (d.count) return *d.count;
     return d.columns.empty() || !d.columns[0].buffer ? 0 : d.columns[0].buffer->count;
+}
+
+void Chunk::append_constant(const Value &value) {
+    auto &v = impl->add(value.type, 0);
+    v.buffer->set_type(constant);
+    v.buffer->set(v.type, 0, value);
 }
 
 void Chunk::cast(size_t column, const LogicalType &target, Value (*convert)(const Value &, const LogicalType &)) {

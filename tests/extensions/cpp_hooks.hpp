@@ -14,11 +14,20 @@ struct DBConfig {
     static DBConfig &GetConfig(DatabaseInstance &);
 };
 struct ClientContext;
+struct BaseQueryResult {
+    virtual ~BaseQueryResult();
+    bool HasError() const;
+    const std::string &GetError() const;
+};
+struct QueryResult : BaseQueryResult {
+    uint64_t RowCount();
+};
 struct Connection {
     std::shared_ptr<ClientContext> context;
     uint64_t id;
     explicit Connection(DatabaseInstance &);
     ~Connection();
+    std::unique_ptr<QueryResult> Query(const std::string &);
 };
 struct ErrorData {
     bool initialized;
@@ -40,6 +49,7 @@ struct ExtensionCallback {
 }
 
 namespace {
+constexpr auto private_error = "private DuckDB query execution is unsupported";
 struct Hook : duckdb::ExtensionCallback {
     using Database = duckdb::DatabaseInstance;
     Database &db;
@@ -66,6 +76,7 @@ struct Hook : duckdb::ExtensionCallback {
     void OnExtensionLoadFail(Database &owner, const std::string &name, const duckdb::ErrorData &error) override {
         report(owner, "failed", name);
         const char *expected = name == "cpprejected" ? "loaded callback rejected consumer" : "consumer registration failed";
+        if (name == "cppguard") expected = private_error;
         if (error.initialized && error.raw == expected && db.ExtensionIsLoaded("cpphooks"))
             std::fputs("graph original error\n", stderr);
         // A failing observer must not mask the package's registration error.

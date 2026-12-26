@@ -7,7 +7,14 @@
 #include <duckdb_extension.h>
 
 typedef struct {
+    struct config_option *first;
+    duckdb_ext_api_v1 *api;
+    size_t count;
+} ib_duck_config;
+
+typedef struct {
     ib_function desc;
+    ib_duck_config *config;
     ib_registry *registry;
     duckdb_type args[IB_MAX_DYNAMIC_ARGS], result;
     void *extra;
@@ -38,10 +45,16 @@ bool ib_duck_failed(void);
 
 int32_t ib_duck_aggregate_prepare(ib_duck_function *fn);
 void ib_duck_table_prepare(ib_duck_function *fn);
-duckdb_client_context ib_duck_client_context(duckdb_connection con);
+duckdb_client_context ib_duck_client_context(duckdb_connection con, ib_duck_config *config);
+ib_duck_config *ib_duck_loading_config(duckdb_connection con);
+ib_duck_config *ib_duck_context_config(duckdb_client_context ctx);
+void ib_duck_config_api(duckdb_ext_api_v1 *api);
+void ib_duck_config_close(ib_duck_config *config);
+void ib_duck_config_functions(ib_duck_config *config, ib_function *out);
 ib_duck_function *ib_duck_copy_table(duckdb_table_function table);
 void ib_duck_release_table(ib_duck_function *fn);
 const ib_host *ib_duck_host(duckdb_connection con);
+bool ib_duck_alias_command(duckdb_connection con, const char *sql);
 duckdb_error_data ib_duck_error_data(duckdb_error_type type, const char *message);
 void ib_duck_arrow_api(duckdb_ext_api_v1 *api);
 void ib_duck_query_api(duckdb_ext_api_v1 *api);

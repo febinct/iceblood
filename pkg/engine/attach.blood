@@ -40,6 +40,8 @@ priv fn told_settings(name: str, kind: str, provider: str, scope: Vec<str>, sett
 pub struct Start {
     /// Native functions explicitly enabled by the local host.
     pub extensions: Vec<extension.Function> = [],
+    /// The local host will load its extensions between startup and the first command.
+    pub defer_settings: bool = false,
     /// The local command's nested SQL handle, or zero without one.
     pub nested: u64 = 0,
     /// A directory or URL of tables without a catalog, to look names up in.
@@ -61,15 +63,16 @@ pub fn Lake.empty() -> Lake { Lake { root: "", space: [], rest: [], open: true }
 /// one, and then what `s` says. No catalog is contacted.
 pub fn Lake.start(s: Start) -> Lake needs { std.sys.Fs, std.sys.Env } fails { Error } {
     if s.nested != 0 && take_nested_start(s.nested)? is .Some(start) {
-        start.extensions = s.extensions.clone()
+        errdefer start.close()
+        load_registered(mut start, s.extensions)?
         start.nested = s.nested
         if s.safe { start.disable_external_access() }
         return move start
     }
     let l: Lake = Lake.empty()
-    l.extensions = s.extensions.clone()
+    load_registered(mut l, s.extensions)?
     l.nested = s.nested
-    if !s.bare { read_init(mut l, s.init)? }
+    if !s.bare { read_init(mut l, s.init, s.defer_settings)? }
     if catalog.Config.from_env() is .Some(cfg) { let _ = l.know(cfg, true, true) }
     if s.folder.len() > 0 {
         l.root = if s.folder.len() > 1 && s.folder.ends_with("/") { s.folder[0..s.folder.len() - 1].clone() } else { s.folder.clone() }
@@ -81,7 +84,7 @@ pub fn Lake.start(s: Start) -> Lake needs { std.sys.Fs, std.sys.Env } fails { Er
 }
 
 /// Carries out the statements in `named`, or in the user's own file if it is there.
-priv fn read_init(mut l: Lake, named: str) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+priv fn read_init(mut l: Lake, named: str, defer_settings: bool) needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let given: str = if named.len() > 0 { named.clone() } else { std.sys.Env.var("ICEBLOOD_INIT") ?? "" }
     let home: str = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
     if given.len() == 0 && home.len() == 0 { return }
@@ -89,7 +92,11 @@ priv fn read_init(mut l: Lake, named: str) needs { std.sys.Fs, std.sys.Env } fai
     if given.len() == 0 && !(std.sys.Fs.exists(path) ?? false) { return }
     let text: str = std.sys.Fs.read_text(path) catch { _ => fail said("can't read $path") }
     for (at, s) in sql.split(text) catch { sql.SyntaxError { at, what } => fail in_file(path, text, 0, syntax_error(text, at, what)) } {
-        let done: Result<bool, Error> = try set_up(s, mut l)
+        let origin: str = if defer_settings {
+            let (line, column) = sql.position(text, at)
+            "$path:$line:$column"
+        } else { "" }
+        let done: Result<bool, Error> = try set_up_at(s, mut l, origin)
         match done {
             .Ok(true) => {}
             .Ok(false) => fail in_file(path, text, at, .Query { line: 1, column: 1, what: "only ATTACH, DETACH, USE, CREATE SECRET, DROP SECRET, SET with a plain value, CREATE MACRO and PREPARE can be in this file" }),
@@ -115,8 +122,13 @@ pub fn error_at_text(e: Error, text: str, at: u64) -> Error {
 
 /// Carries out `text` if it is a statement that sets up the session, and returns whether it was.
 pub fn set_up(text: str, mut lake: Lake) -> bool needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    set_up_at(text, mut lake, "")?
+}
+
+priv fn set_up_at(text: str, mut lake: Lake, origin: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let .Some(step) = sql.parse_step(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) } else {
         let .Some(k) = sql.parse_keeping(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) } else { return false }
+        if origin.len() > 0 && defer_setting(mut lake, k, origin)? { return true }
         return lake.take_step(k)?
     }
     if lake.turn is .Some(_) && !(step is .Use { .. } | .Extension { .. }) { fail said("catalogs and secrets can't change inside a transaction: COMMIT or ROLLBACK first") }

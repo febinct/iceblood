@@ -202,6 +202,7 @@ struct SettingInfo {
         assert(scope == 2 || scope == 3);
         assert(v.data.lo % 2 == 0);
         if (v.data.lo == 100) throw std::runtime_error("rejected");
+        if (v.data.lo == 102) v.type = make_type(Module{}, IB_DOUBLE);
         if (reset) ++resets;
         ++v.data.lo;
     }
@@ -227,6 +228,11 @@ template<bool patch> void check_settings(Module &m) {
     config.AddExtensionOption({"PAINT"}, {});
     assert(config.TryGetExtensionOption({"paint"}, option));
     assert(option.index == (patch ? 145 : 141) && option.info == info);
+    auto settings = registered_settings(m);
+    assert(settings.size() == 2 && settings[0].first == "Paint" && settings[1].first == "service_limit");
+    assert(settings[0].second.info == info && settings[1].second.index == setting_index);
+    settings[0].second.value.data.lo = 8;
+    assert(config.TryGetExtensionOption({"paint"}, option) && option.value.data.lo == 4);
     Context a(m), b(m);
     Value value = option.value, result;
     set_option(m, a.client(), option, 3, &value);
@@ -241,12 +247,45 @@ template<bool patch> void check_settings(Module &m) {
     } catch (const std::runtime_error &e) {
         assert(!std::strcmp(e.what(), "rejected"));
     }
+    value.data.lo = 51;
+    try {
+        set_option(m, a.client(), option, 2, &value);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::strstr(e.what(), "declared type"));
+    }
     assert(lookup_setting(m, "paint", result, a.client()) == 1 && result.data.lo == 15);
     set_option(m, a.client(), option, 2, nullptr);
-    assert(lookup_setting(m, "paint", result, a.client()) == 0 && result.data.lo == 9);
+    assert(lookup_setting(m, "paint", result, a.client()) == (patch ? 0 : 1) && result.data.lo == 9);
     set_option(m, a.client(), option, 3, nullptr);
-    assert(lookup_setting(m, "paint", result, a.client()) == 0 && result.data.lo == 4);
+    assert(lookup_setting(m, "paint", result, b.client()) == 0 && result.data.lo == (patch ? 4 : 9));
+    value.data.lo = 6;
+    set_option(m, b.client(), option, 3, &value);
+    assert(lookup_setting(m, "paint", result, a.client()) == (patch ? 0 : 1));
+    assert(result.data.lo == (patch ? 13 : 9));
     assert(info->resets == 2);
+    value.data.lo = 10;
+    try {
+        set_option(m, a.client(), option, 3, &value, [](uint8_t scope, const Value *adjusted) {
+            assert(scope == 3 && adjusted && adjusted->data.lo == 21);
+            throw std::runtime_error("reply too large");
+        });
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(!std::strcmp(e.what(), "reply too large"));
+    }
+    assert(lookup_setting(m, "paint", result, b.client()) == 0 && result.data.lo == 13);
+    for (bool global : {true, false}) {
+        option.session = !global;
+        option.global = global;
+        try {
+            set_option(m, a.client(), option, global ? 2 : 3, &value);
+            assert(false);
+        } catch (const std::runtime_error &e) {
+            assert(std::strstr(e.what(), global ? "globally" : "per session"));
+        }
+    }
+    option.global = true;
     option.index = 17;
     try {
         set_option(m, a.client(), option, 3, &value);
@@ -389,6 +428,53 @@ void failed_scan(Module &m) {
     assert(fn.desc.destroy(&call) && !cursor);
 }
 
+template<bool patch> void check_private_connection(Module &m) {
+    using Event = void (*)(void *, void *);
+    using Tx = void (*)(void *, void *, void *);
+    auto *callbacks = at<void *>(m.db, patch ? 1656 : 1600);
+    auto registry = at<Shared>(callbacks, 48);
+    auto *guard = at<std::vector<Shared>>(registry.get(), 232).at(0).get();
+    auto rejects = [](auto call, const char *message) {
+        try {
+            call();
+            assert(false);
+        } catch (const std::runtime_error &e) {
+            assert(std::strstr(e.what(), message));
+        }
+    };
+    Weak retained;
+    auto before = private_query_attempts();
+    {
+        Context connection(m, Context::Role::bind);
+        auto *client = connection.client();
+        auto *states = at<void *>(client, patch ? 80 : 56);
+        auto &snapshot = at<Shared>(states, 104);
+        snapshot = std::make_shared<std::vector<Shared>>();
+        auto open = [&] { method<Event>(guard, 2)(guard, client); };
+        open();
+        assert(!snapshot && at<std::atomic<bool>>(states, 120));
+        auto &entries = at<Map<Shared>>(states, 48);
+        assert(entries.size() == 1);
+        retained = entries.begin()->second;
+        auto *state = retained.lock().get();
+        rejects(open, "duplicate private connection");
+        assert(entries.size() == 1 && state == entries.begin()->second.get());
+        auto *transaction = at<void *>(client, patch ? 600 : 576);
+        assert(private_query_attempts() == before);
+        assert(transaction && !at<std::atomic<bool>>(transaction, 72));
+        rejects([&] { method<Tx>(state, patch ? 9 : 6)(state, transaction, client); }, "private DuckDB query");
+        assert(at<std::atomic<bool>>(transaction, 72) && !at<std::string>(transaction, 80).empty());
+        assert(!at<std::atomic<bool>>(m.db, patch ? 1816 : 1760));
+        method<Event>(guard, 3)(guard, client);
+        // A retained client remains guarded even after its connection closes.
+        assert(!retained.expired());
+        rejects([&] { method<Event>(state, 2)(state, client); }, "private DuckDB query");
+        if (patch) rejects([&] { method<Event>(state, 6)(state, client); }, "private DuckDB query");
+    }
+    assert(retained.expired());
+    assert(private_query_attempts() == before + (patch ? 3 : 2));
+}
+
 template<bool patch> void check_state(Module &m) {
     auto hook = std::make_shared<ClientHook<patch>>();
     add_callback(m, hook);
@@ -456,6 +542,7 @@ template<bool patch> void check(bool fail) {
             check_clients<patch>(m);
             check_settings<patch>(m);
             check_parsers(m);
+            check_private_connection<patch>(m);
             check_state<patch>(m);
         }
         assert(!option.expired() && !index.expired() && !cached.expired());

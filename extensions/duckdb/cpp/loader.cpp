@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "settings.hpp"
 #include <array>
 #include <dlfcn.h>
 #include <fstream>
@@ -203,6 +204,7 @@ const ib_extension *load(std::unique_ptr<Module> &m, const char *path) {
         m->loading_dependency = loaded.size() < group.size();
         load_catalog(*m, load_entry);
     }
+    publish_settings(*m);
     if (m->functions.size() > 65535 - m->descriptors.size())
         throw std::runtime_error("too many extension functions");
     if (m->functions.empty() && m->descriptors.empty())

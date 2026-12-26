@@ -6,6 +6,7 @@
 #include "transactions.hpp"
 #include "engine_services.hpp"
 #include "filesystem.hpp"
+#include "settings.hpp"
 #include "types.hpp"
 #include <atomic>
 #include <cstdlib>
@@ -126,7 +127,7 @@ static_assert(sizeof(DisabledProfiler<false>) == 368 && sizeof(DisabledProfiler<
 
 template<class Engine> struct ClientData {
     Shared profiler, temporary;
-    std::unordered_map<std::string, Shared> prepared;
+    Names<Shared> prepared;
     std::unique_ptr<Engine> random = std::make_unique<Engine>();
     void *search_path = nullptr;
     std::string database;
@@ -148,7 +149,7 @@ struct ClientConfig {
     std::function<void()> display;
     uint8_t coverage = 0;
     std::vector<std::pair<bool, Value>> settings;
-    std::unordered_map<std::string, Value> variables;
+    Names<Value> variables;
     std::function<void()> collector;
     std::optional<std::string> dialect;
     std::vector<std::string> grammars;
@@ -202,14 +203,17 @@ template<class Prefix> struct Client : Prefix {
     Shared path, opener, files, registration, active;
     ~Client() {
         registration.reset();
+        // A prepared plan may own handles that borrow the client filesystem.
+        data->prepared.clear();
         active.reset();
         registry.reset();
     }
 };
 
-template<class Prefix> Shared make_client(Module &module) {
+template<class Prefix> Shared make_client(Module &module, Context::Role role, bool internal = false) {
     auto client = std::make_shared<Client<Prefix>>();
     client->self = client;
+    client->kind = internal;
     using Profiler = DisabledProfiler<std::is_same_v<Prefix, InternalClient>>;
     client->data->profiler = std::make_shared<Profiler>(client.get());
     client->database = Shared(module.catalog, module.db);
@@ -229,9 +233,14 @@ template<class Prefix> Shared make_client(Module &module) {
         // The client holds the database alive. Its allocator is shared
         // across all callback contexts and has no per-query spill state.
         client->data->buffers = at<Shared>(module.db, module.version == "v2.0.0" ? 1640 : 1696).get();
+        if (role != Context::Role::connection) apply_session_settings(module, client.get());
         client->registration = track_client(module, client, client->connection);
-        client->active = make_transaction(module, client, client->data->temporary);
-        client->transaction = client->active.get();
+        // Bind-only callbacks have no QueryScope. Query contexts instead
+        // release the transaction at query end even when the client survives.
+        if (role == Context::Role::bind) {
+            client->active = make_transaction(module, client, client->data->temporary);
+            client->transaction = client->active.get();
+        }
     } else {
         static std::atomic<uint64_t> next{1};
         client->connection = next.fetch_add(1, std::memory_order_relaxed);
@@ -302,6 +311,21 @@ template<class Base> struct Reference final : Copyable<Base> {
     std::unique_ptr<Node> copy() const override { return std::make_unique<Reference>(*this); }
 };
 
+// An aggregate binder runs before the executor has an input chunk.
+// A physical BoundReference would dereference that absent chunk when
+// a package tries EvaluateScalar on a nonconstant argument.
+template<class Base> struct ColumnRef final : Copyable<Base> {
+    uint64_t table = 0, column, depth = 0;
+    ColumnRef(LogicalType type, uint64_t i) : Copyable<Base>(228, 28, type), column(i) {}
+    std::string render() const override { return "#" + std::to_string(column); }
+    bool equals(const Node &other) const override {
+        return other.kind == 28 && this->result == other.result && table == at<uint64_t>(&other, 72)
+            && column == at<uint64_t>(&other, 80) && depth == at<uint64_t>(&other, 88);
+    }
+    std::unique_ptr<Node> copy() const override { return std::make_unique<ColumnRef>(*this); }
+};
+static_assert(sizeof(ColumnRef<Node>) == 96 && sizeof(ColumnRef<CurrentNode>) == 96);
+
 template<class Base> struct Constant final : Copyable<Base> {
     Value value;
     explicit Constant(const Value &v) : Copyable<Base>(75, 31, v.type), value(v) {}
@@ -343,7 +367,8 @@ template<class Base> struct Call final : Copyable<Base> {
             if (auto *v = literals.get(i)) data.arguments.push_back(new Constant<Base>(*v));
             else {
                 auto type = argument_type(m, f, i, call);
-                data.arguments.push_back(new Reference<Base>(type, i));
+                if (f.desc.kind == IB_AGGREGATE) data.arguments.push_back(new ColumnRef<Base>(type, i));
+                else data.arguments.push_back(new Reference<Base>(type, i));
             }
         }
     }
@@ -407,13 +432,51 @@ Allocator *allocator() {
     return &heap;
 }
 
+uint64_t connection_id(const Module &m, const void *client) {
+    return at<uint64_t>(client, m.version == "v2.0.0" ? 792 : 816);
+}
+
+void *client_logger(const Module &m, const void *client) {
+    return at<Shared>(client, m.version == "v2.0.0" ? 64 : 88).get();
+}
+
+Shared make_connection_client(Module &m, uint64_t &id, bool internal, void *parent) {
+    const bool legacy = m.version == "v2.0.0";
+    Shared base;
+    if (parent) {
+        if (!internal || legacy || at<Shared>(parent, 16).get() != m.db)
+            throw std::runtime_error("invalid C++ connection parent");
+        base = at<Shared>(parent, 56);
+        if (!base) base = at<Weak>(parent).lock();
+        if (!base) throw std::runtime_error("expired C++ connection parent");
+    }
+    auto client = legacy ? make_client<ClientPrefix>(m, Context::Role::connection, internal)
+                         : make_client<InternalClient>(m, Context::Role::connection, internal);
+    // CreateInternal(caller) attaches the base after the open callbacks.
+    if (parent) {
+        auto &nested = at<InternalClient>(client.get());
+        nested.parent = std::move(base);
+        nested.depth = at<uint64_t>(parent, 72) + 1;
+    }
+    id = connection_id(m, client.get());
+    return client;
+}
+
+void close_connection_client(void *client) noexcept {
+    // The Connection has closed even if an extension or prepared statement
+    // retains a shared_ptr to its ClientContext.
+    auto &m = connection_module(at<Shared>(client, 16).get());
+    if (m.version == "v2.0.0") at<Client<ClientPrefix>>(client).registration.reset();
+    else at<Client<InternalClient>>(client).registration.reset();
+}
+
 struct Context::Impl {
     Shared client;
     Thread thread;
     Execution execution;
     Shared query_scope;
     Impl(Module &m, Role role)
-        : client(m.version == "v2.0.0" ? make_client<ClientPrefix>(m) : make_client<InternalClient>(m)),
+        : client(m.version == "v2.0.0" ? make_client<ClientPrefix>(m, role) : make_client<InternalClient>(m, role)),
           execution{client.get(), &thread, nullptr} {
         if (m.files && role == Role::query) query_scope = begin_callback_query(m, client.get());
     }
@@ -469,6 +532,8 @@ bool Expression::arguments_unchanged() const {
         if (arg != state.children[i]->expr || !(arg->result == state.types[i])) return false;
         if (auto *v = impl->literals.get(i)) {
             if (arg->type != 75 || arg->kind != 31 || !same_literal(*v, at<Value>(arg, 72))) return false;
+        } else if (arg->kind == 28) {
+            if (arg->type != 228 || at<uint64_t>(arg, 72) || at<uint64_t>(arg, 80) != i || at<uint64_t>(arg, 88)) return false;
         } else if (arg->type != 227 || arg->kind != 36 || at<uint64_t>(arg, 72) != i) return false;
     }
     return true;

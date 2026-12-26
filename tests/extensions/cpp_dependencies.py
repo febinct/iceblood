@@ -4,6 +4,7 @@ import os
 import shutil
 
 from check import cli
+from host_query import script
 
 
 def fixtures(folder, patch):
@@ -16,16 +17,17 @@ def fixtures(folder, patch):
     # A hard link to the dependency would reuse its dlopen handle.
     consumer = folder / "cppconsumer.duckdb_extension"
     shutil.copyfile(hooks, consumer)
-    for name in ("cpppartial", "cpprejected", "cppabsent"):
+    for name in ("cpppartial", "cpprejected", "cppguard", "cppabsent"):
         os.link(consumer, folder / f"{name}.duckdb_extension")
     os.link(hooks, folder / "CppHooks.duckdb_extension")
 
 
-def lifecycle(result, parent, retained=False):
+def lifecycle(result, parent, retained=False, recovery=False):
     events = [line[6:] for line in result.stderr.splitlines() if line.startswith("graph ")]
     active = set()
     held = None
     startup = []
+    guarded = []
     for event in events:
         kind, _, detail = event.partition(" ")
         if kind == "open":
@@ -42,16 +44,21 @@ def lifecycle(result, parent, retained=False):
         elif kind == "client":
             assert detail in active, events
             startup.append(kind)
+        elif kind in ("guarded", "recovered"):
+            assert detail in active, events
+            guarded.append(kind)
         elif kind in ("begin", "loaded", "failed", "original"):
             assert not active, events
             startup.append(event)
     assert not active, events
     # A loaded callback sees the committed flag, but an observer veto must
     # clear it before invoking the failure callback.
-    outcome = [] if parent == "cpppartial" else [f"loaded {parent} 1"]
+    outcome = [] if parent in ("cpppartial", "cppguard") else [f"loaded {parent} 1"]
     if parent != "cppconsumer":
         outcome.extend([f"failed {parent} 0", "original error"])
     assert startup == ["loaded cpphooks 1", f"begin {parent} 0", "client", *outcome], events
+    expected = ["guarded", "recovered"] if recovery else ["guarded"] if parent == "cppguard" else []
+    assert guarded == expected, events
     assert events.count("mapped") == 2, events
     if retained:
         # The dependency's last connection still owns the database and the
@@ -97,6 +104,7 @@ def checks(binary, bridge, root):
         assert events[-1] == "unload cpphooks", events
 
         for parent, reason in [("cpppartial", "consumer registration failed"),
+                               ("cppguard", "private DuckDB query execution is unsupported"),
                                ("cpprejected", "loaded callback rejected consumer")]:
             failed = run(hooks, folder / f"{parent}.duckdb_extension")("select 1", error=reason)
             lifecycle(failed, parent)
@@ -104,5 +112,12 @@ def checks(binary, bridge, root):
             "select cpp_producer(i) as a, cpp_consumer(i) as b from range(3) t(i) order by i",
             [(7, 21), (8, 24), (9, 27)])
         lifecycle(loaded, "cppconsumer")
+        # The package ignores the private query failure and returns a value.
+        # The worker must reject that result, then serve the next statement.
+        recovered = script(binary, f"{bridge}={hooks};{consumer}", [
+            "select cpp_consumer(i - 43) as id from range(1) t(i)",
+            "select cpp_consumer(i) as id from range(1) t(i)",
+        ], [(21,)], error="private DuckDB query execution is unsupported")
+        lifecycle(recovered, "cppconsumer", recovery=True)
         retained = run(hooks, consumer)("select cpp_producer(-42::bigint)", [(-35,)])
         lifecycle(retained, "cppconsumer", retained=True)

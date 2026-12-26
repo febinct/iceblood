@@ -231,7 +231,7 @@ static DUCKDB_V2_ERROR custom_option_create(factory_handle factory, custom_handl
     *out = NULL;
     option *o = calloc(1, sizeof(*o));
     if (!o) return oom(err);
-    o->config = ib_duck_settings(factory->internal_ptr);
+    o->config = ib_duck_settings(ib_factory_module(factory));
     o->handle.internal_ptr = o;
     o->supports_global = o->supports_session = true;
     *out = &o->handle;

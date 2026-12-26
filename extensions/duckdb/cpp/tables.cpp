@@ -1,5 +1,6 @@
 #include "tables.hpp"
 #include "context.hpp"
+#include "registration.hpp"
 #include "types.hpp"
 #include "vectors.hpp"
 #include "wire.hpp"
@@ -265,9 +266,14 @@ struct Cursor {
             if (i < bound.positional) {
                 arguments.push_back(std::move(value));
             } else {
-                const auto name = fn.table.base.names[i];
+                // Every spelling of a typed option refers to the same
+                // declaration. The package sees its canonical name once.
+                const auto name = (fn.table.options >> i) & 1
+                    ? at<std::string>(static_cast<const char *>(fn.declared[i]) - layout::option_type).c_str()
+                    : fn.table.base.names[i];
+                if (!named.index.emplace(name, named.values.size()).second)
+                    throw std::runtime_error(std::string("duplicate C++ table argument ") + name);
                 bound.keywords.emplace_back(name);
-                named.index.emplace(name, named.values.size());
                 named.values.emplace_back(name, std::move(value));
             }
         }

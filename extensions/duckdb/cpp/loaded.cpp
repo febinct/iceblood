@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "client_services.hpp"
 #include <algorithm>
 #include <filesystem>
 
@@ -86,11 +87,6 @@ namespace duckdb {
 struct ExtensionManager {
     __attribute__((visibility("default"))) bool ExtensionIsLoaded(const std::string &name);
 };
-struct DatabaseInstance {
-    __attribute__((visibility("default"))) ExtensionManager &GetExtensionManager();
-    __attribute__((visibility("default"))) bool ExtensionIsLoaded(const std::string &name);
-};
-
 bool ExtensionManager::ExtensionIsLoaded(const std::string &name) {
     return ibcpp::at<ibcpp::Extensions>(this).is_loaded(name);
 }

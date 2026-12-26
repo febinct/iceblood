@@ -312,7 +312,7 @@ CASES = {
 }
 
 
-# C packages use the same runner, passing duckv1.so for orc and duckv2.so for the others.
+# C packages use the same runner, passing duckv1.so for orc and arrow and duckv2.so for the others.
 COPY_INPUT = "select * from (values (1, 'alpha'), (2, 'beta')) t(n, label)"
 COPY_ROWS = [[1, "alpha"], [2, "beta"]]
 FORMATS = {"orc": "orc", "qvd_next": "qvd", "read_prs": "dta"}
@@ -370,6 +370,89 @@ C_CASES = {
 }
 
 
+# Keep these separate so we can compare the original probe set across adapter changes.
+EXTRA_CASES = {
+    "drain3": [
+        ("create temp table logs as select * from (values ('GET 42'), ('GET 43')) l(msg); "
+         "select msg, cluster_id, template, params from drain_parse('logs','msg') order by msg",
+         [["GET 42", 1, "GET <*>", ["42"]], ["GET 43", 1, "GET <*>", ["43"]]]),
+    ],
+    "yaml": [
+        ("select yaml_build_object('x',42,'ok',true)::varchar", [["{x: 42, ok: true}"]]),
+    ],
+    "webbed": [
+        ("select len(xml_extract_attributes('<hello id=\"1\"/>'::varchar,'//hello'::varchar))", [[1]]),
+    ],
+    "gcs": [
+        ("select current_setting('gcs_enable_metadata_cache') as enabled, "
+         "current_setting('gcs_max_metadata_cache_entries') as entries", [[True, 10000]]),
+        ("set gcs_transfer_concurrency = 12; select current_setting('gcs_transfer_concurrency')", [[12]]),
+        ("set gcs_transfer_concurrency = 12; reset gcs_transfer_concurrency; "
+         "select current_setting('gcs_transfer_concurrency')", [[5]]),
+    ],
+    "duck_lineage": [
+        ("select current_setting('duck_lineage_namespace') as ns, "
+         "current_setting('duck_lineage_max_retries') as retries", [["duckdb", 3]]),
+        ("set duck_lineage_namespace = 'local'; select current_setting('duck_lineage_namespace')", [["local"]]),
+        ("set duck_lineage_namespace = 'local'; reset duck_lineage_namespace; "
+         "select current_setting('duck_lineage_namespace')", [["duckdb"]]),
+    ],
+    "duckdb_delta_sharing": [
+        ("select current_setting('delta_sharing_max_pages') as pages, "
+         "current_setting('delta_sharing_query_telemetry_enabled') as telemetry", [[1000, False]]),
+        ("set delta_sharing_max_pages = 17; select current_setting('delta_sharing_max_pages')", [[17]]),
+    ],
+    "prql": [
+        ("from x = [{a=2}, {a=3}] | aggregate {s = sum a}", [[5]]),
+    ],
+    "sitting_duck": [
+        ("select detect_language('hello.py') as py, detect_language('hello.rs') as rs", [["python", "rust"]]),
+        ("select type, name from parse_ast('x = 42', 'python') where name = 'x' order by node_id",
+         [["assignment", "x"], ["identifier", "x"]]),
+    ],
+    "agent_runs": [
+        ("select sku from read_xml_records('@fixture', record_element := '/catalog/book') order by sku",
+         [["A1"], ["B2"]]),
+        ("select current_setting('agent_runs_failure_cleanup')", [[True]]),
+    ],
+    "delta_export": [
+        # This package queries the DuckLake metadata tables on a private connection.
+        # An empty source table exercises export planning without writing any Delta files.
+        ("attach ':memory:' as __ducklake_metadata_memory; use __ducklake_metadata_memory; "
+         "create table ducklake_metadata(key varchar, value varchar); "
+         "create table ducklake_schema(schema_id bigint, schema_name varchar, schema_uuid varchar, "
+         "path varchar, path_is_relative boolean, end_snapshot bigint); "
+         "create table ducklake_table(schema_id bigint, table_id bigint, table_name varchar, "
+         "table_uuid varchar, path varchar, path_is_relative boolean, end_snapshot bigint); "
+         "create table ducklake_snapshot(snapshot_id bigint); "
+         "create table ducklake_snapshot_changes(snapshot_id bigint, changes_made varchar); "
+         "create table ducklake_data_file(table_id bigint, data_file_id bigint, begin_snapshot bigint, "
+         "end_snapshot bigint, path varchar, path_is_relative boolean, record_count bigint, file_size_bytes bigint); "
+         "create table ducklake_column(column_order bigint, nulls_allowed boolean, table_id bigint, "
+         "column_id bigint, column_name varchar, column_type varchar, parent_column bigint, "
+         "begin_snapshot bigint, end_snapshot bigint); "
+         "create table ducklake_file_column_stats(data_file_id bigint, column_id bigint, value_count bigint, "
+         "min_value varchar, max_value varchar, null_count bigint); "
+         "create table ducklake_delete_file(table_id bigint, data_file_id bigint, path varchar, "
+         "path_is_relative boolean, begin_snapshot bigint, end_snapshot bigint); "
+         "insert into ducklake_schema values (1, 'inventory', 'schema', null, true, null); "
+         "insert into ducklake_table values (1, 2, 'stock', 'table', null, true, null); "
+         "select table_name, status, data_snapshot from delta_export()", [["inventory.stock", "no_data_files", None]]),
+    ],
+    # The alias forwards to nanoarrow. This is a dependency check only.
+    "arrow": CASES["nanoarrow"],
+    # Bind both signatures without calling the volatile GUI function.
+    "file_dialog": [
+        ("select choose_file() limit 0", []),
+        ("select choose_file('*.txt') limit 0", []),
+    ],
+}
+
+
+def probes(name):
+    return CASES.get(name, []) + C_CASES.get(name, []) + EXTRA_CASES.get(name, [])
+
+
 # zlib-compressed outputs from the COPY_INPUT statements above. Keep direct reads
 # independent of COPY support in Iceblood and of DuckDB availability at test time.
 FILE_DATA = {
@@ -418,6 +501,7 @@ def asn_fixture(folder):
 
 
 FIXTURES = {
+    "agent_runs": ("catalog.xml", "<catalog><book><sku>B2</sku></book><book><sku>A1</sku></book></catalog>"),
     "zim": ("invalid.zim", "invalid ZIM"),
     "webbed": ("inventory.xml", """
         <inventory>
@@ -454,17 +538,20 @@ FIXTURES = {
 
 
 def queries(name, folder):
+    cases = probes(name)
+    if not cases:
+        raise ValueError(f"no SQL probe for {name}")
     if name in FORMATS:
         fmt = FORMATS[name]
         fixture = Path(folder, "input." + fmt).resolve()
         fixture.write_bytes(zlib.decompress(base64.b64decode(FILE_DATA[fmt])))
         output = fixture.with_name("output." + fmt)
         return [(sql.replace("@fixture", str(fixture).replace("'", "''"))
-                    .replace("@output", str(output).replace("'", "''")), rows) for sql, rows in C_CASES[name]]
+                    .replace("@output", str(output).replace("'", "''")), rows) for sql, rows in cases]
     if name in C_CASES:
         if name == "duckdb_geoip_rs":
             asn_fixture(folder)
-        return C_CASES[name]
+        return cases
     if name == "zipfs":
         fixture = Path(folder, "files.zip").resolve()
         with zipfile.ZipFile(fixture, "w") as archive:
@@ -488,24 +575,25 @@ def queries(name, folder):
         fixture = Path(folder, filename).resolve()
         fixture.write_text(contents, encoding="utf8")
     else:
-        return CASES[name]
-    return [(sql.replace("@fixture", str(fixture).replace("'", "''")), rows) for sql, rows in CASES[name]]
+        return cases
+    return [(sql.replace("@fixture", str(fixture).replace("'", "''")), rows) for sql, rows in cases]
 
 
-def reference(path, directory):
+def reference(path, directory, *dependencies):
     # Run in a separate process. LOAD by absolute path assumes a core signature in DuckDB 2.0.1.
     import duckdb
 
     sql_queries = json.load(sys.stdin)
-    if path.stem not in CASES and path.stem not in C_CASES:
+    if not probes(path.stem):
         raise ValueError(path.stem)
     with duckdb.connect(config={"extension_directory": directory, "threads": 1,
                                 "autoinstall_known_extensions": False, "autoload_known_extensions": False}) as db:
         db.execute(f'load "{path.stem}" from community')
-        installed, = db.execute("select install_path from duckdb_extensions() "
-                                "where extension_name = ? and loaded", [path.stem]).fetchone()
-        if not filecmp.cmp(path, installed, shallow=False):
-            raise AssertionError(f"{path} differs from {installed}")
+        for package in (path, *dependencies):
+            installed, = db.execute("select install_path from duckdb_extensions() "
+                                    "where extension_name = ? and loaded", [package.stem]).fetchone()
+            if not filecmp.cmp(package, installed, shallow=False):
+                raise AssertionError(f"{package} differs from {installed}")
         print(json.dumps([db.execute(sql).fetchall() for sql in sql_queries]))
 
 
@@ -535,23 +623,51 @@ def run(args, path, folder):
     if name == "duckdb_geoip_rs":
         env["MAXMIND_MMDB_DIR"] = str(Path(folder).resolve())
     results = {"name": name, "matched": 0, "total": len(cases), "errors": []}
+    counter = {"arrow": "dependency_matched", "file_dialog": "binding_matched"}.get(name, "matched")
+    results[counter] = 0
+    dependencies = []
+    if name == "arrow":
+        if not args.cpp or not args.nanoarrow or args.nanoarrow.stem != "nanoarrow":
+            raise ValueError("arrow needs --cpp and --nanoarrow pointing to the nanoarrow package")
+        dependencies = [args.nanoarrow.absolute()]
+    if name == "duckdb_delta_sharing" and (not args.parquet or args.parquet.stem != "parquet"):
+        raise ValueError("duckdb_delta_sharing needs --parquet pointing to the matching core package")
     if args.reference:
         data = subprocess.check_output([args.reference, "-B", __file__, "--oracle", str(path),
-                                        str(args.extension_directory)], text=True, timeout=30,
+                                        str(args.extension_directory), *dependencies], text=True, timeout=30,
                                        input=json.dumps([sql for sql, _ in isolated_cases("oracle")]), env=env)
         expected = json.loads(data)
     else:
         expected = [rows for _, rows in cases]
     cli = [args.iceblood, "--no-init", "--workers", "2", "--mode", "json"]
     command = [*cli, "--extension", f"{args.bridge.resolve()}={path}"]
+    control_commands = {"without extension": cli}
+    if name == "duckdb_delta_sharing":
+        # DuckDB links Parquet. Iceblood must load it explicitly, and the dependency
+        # alone must not satisfy any of the parent extension's probes.
+        control_cli = [*cli, "--extension", f"{args.bridge.resolve()}={args.parquet.absolute()}"]
+        dependency = subprocess.run([*control_cli, "select 1"], capture_output=True, text=True, timeout=30, env=env)
+        if dependency.returncode:
+            results["errors"].append(["parquet load", dependency.returncode, dependency.stderr[-1024:]])
+            return results
+        control_commands["with parquet only"] = control_cli
+        command[-1] = f"{control_cli[-1]};{path}"
+    if name == "arrow":
+        plain = subprocess.run([*command, "select 1"], capture_output=True, text=True, timeout=30, env=env)
+        if plain.returncode <= 0 or "extension initialization failed" not in plain.stderr:
+            results["errors"].append(["expected rejection without nanoarrow", plain.returncode, plain.stderr[-1024:]])
+            return results
+        command[-1] = f"{args.bridge.resolve()}=adapter:{args.cpp.resolve()}={dependencies[0]};{path}"
     controls = isolated_cases("control")
     for (sql, _), (plain_sql, _), rows in zip(cases, controls, expected, strict=True):
         try:
-            if name in C_CASES:
-                control = subprocess.run([*cli, plain_sql], capture_output=True, text=True, timeout=30, env=env)
+            if name in C_CASES or name in EXTRA_CASES:
+                for label, argv in control_commands.items():
+                    control = subprocess.run([*argv, plain_sql], capture_output=True, text=True, timeout=30, env=env)
+                    if control.returncode <= 0:
+                        results["errors"].append([f"unexpected control result {label}", plain_sql, control.returncode])
+                        break
                 if control.returncode <= 0:
-                    results["errors"].append(["unexpected control result without extension", plain_sql,
-                                              control.returncode])
                     continue
             p = subprocess.run([*command, sql], capture_output=True, text=True, timeout=30, env=env)
             results.setdefault("partial", p.stderr.count("DuckDB partial:"))
@@ -564,7 +680,7 @@ def run(args, path, folder):
             if json.dumps(actual) != json.dumps(rows):
                 results["errors"].append([sql, {"expected": rows, "actual": actual}])
             else:
-                results["matched"] += 1
+                results[counter] += 1
         except (ValueError, subprocess.TimeoutExpired) as e:
             results["errors"].append([sql, str(e)])
     return results
@@ -577,12 +693,15 @@ def main():
     parser.add_argument("extensions", type=Path, nargs="+")
     parser.add_argument("--reference", help="Python with matching DuckDB installed")
     parser.add_argument("--extension-directory", type=Path, help="DuckDB community installation root")
+    parser.add_argument("--cpp", type=Path, help="C++ adapter for arrow's dependency")
+    parser.add_argument("--nanoarrow", type=Path, help="trusted nanoarrow package for arrow")
+    parser.add_argument("--parquet", type=Path, help="trusted core parquet package for duckdb_delta_sharing")
     args = parser.parse_args()
     if bool(args.reference) != bool(args.extension_directory):
         parser.error("supply --reference and --extension-directory together")
     failed = False
     for path in args.extensions:
-        if path.stem not in CASES and path.stem not in C_CASES:
+        if not probes(path.stem):
             parser.error(f"no SQL probe for {path.name}")
         try:
             with tempfile.TemporaryDirectory() as folder:
@@ -596,6 +715,6 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--oracle"]:
-        reference(Path(sys.argv[2]), sys.argv[3])
+        reference(Path(sys.argv[2]), sys.argv[3], *map(Path, sys.argv[4:]))
     else:
         sys.exit(main())

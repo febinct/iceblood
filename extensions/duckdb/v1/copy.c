@@ -21,6 +21,7 @@ typedef struct copy_function {
     struct _duckdb_copy_function handle;
     struct copy_function *next, **prev;
     ib_duck_copies *owner;
+    ib_duck_config *config;
     bool registered;
     char *name;
     owned extra;
@@ -39,6 +40,7 @@ static duckdb_copy_function create_copy_function(void) {
         return NULL;
     }
     f->owner = list;
+    f->config = ib_duck_loading_config(NULL);
     f->handle.internal_ptr = f;
     f->prev = &list->first;
     f->next = list->first;
@@ -132,7 +134,7 @@ typedef struct {
         return info ? ((writer *)info->internal_ptr)->fn->extra.data : NULL; \
     } \
     static duckdb_client_context stage##_get_client_context(duckdb_copy_function_##stage##_info info) { \
-        return info ? ib_duck_client_context(NULL) : NULL; \
+        return info ? ib_duck_client_context(NULL, ((writer *)info->internal_ptr)->fn->config) : NULL; \
     }
 #define GET(stage, field, member) \
     static void *stage##_get_##field(duckdb_copy_function_##stage##_info info) { \

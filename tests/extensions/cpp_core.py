@@ -78,11 +78,67 @@ EXTRA_SQL = {
 }
 
 
+# Keep the original SQL and EXTRA_SQL counts comparable across adapter revisions.
+AZURE_SCOPES = "set session azure_read_transfer_concurrency = 11; set global azure_read_transfer_concurrency = 4; "
+AZURE_VALUE = ("select current_setting('azure_read_transfer_concurrency') as concurrency, input_type, scope "
+               "from duckdb_settings() where name = 'azure_read_transfer_concurrency'")
+# The CLI renders nested values as text. Check the typed collections in SQL.
+HTTPFS_NESTED = ("select len(current_setting('s3_url_scheme_aliases')) as aliases, "
+                 "cardinality(current_setting('extra_http_headers')) as headers, "
+                 "current_setting('s3_url_scheme_aliases')[2] as second_alias, "
+                 "current_setting('extra_http_headers')['a'] as header_value")
+MORE_SQL = {
+    "azure": (
+        "set azure_context_caching = false; set azure_read_transfer_concurrency = '1.5'; "
+        "select current_setting('azure_context_caching') as caching, current_setting('azure_read_buffer_size') as bytes, "
+        "current_setting('azure_read_transfer_concurrency') as concurrency",
+        AZURE_SCOPES + AZURE_VALUE,
+        # 2.0.0 restores the default locally. 2.0.1 reveals the global setting.
+        AZURE_SCOPES + "reset session azure_read_transfer_concurrency; " + AZURE_VALUE,
+    ),
+    "glue": (
+        "select label, n from hive_scan('@dir/raw', schema := {'n': 'INTEGER', 'label': 'VARCHAR'}, "
+        "format := 'csv', header := false, delim := '|', nullstr := 'NA') order by n",
+        "select count(*) as items, sum(n) as total from hive_scan('@dir/batches', "
+        "schema := {'n': 'INTEGER'}, format := 'csv', header := true)",
+        "select n from hive_scan('@dir/absent', schema := {'n': 'INTEGER'}, format := 'csv')",
+    ),
+    "httpfs": (
+        "set httpfs_client_implementation = 'curl'; select current_setting('httpfs_client_implementation')",
+        "set global httpfs_client_implementation = 'httplib'; reset global httpfs_client_implementation; "
+        "select current_setting('httpfs_client_implementation')",
+        "set http_retry_backoff = 2.25; select current_setting('http_retry_backoff') as backoff, "
+        "current_setting('http_retries') as retries, current_setting('s3_enable_deprecated_url_parameters') as deprecated",
+        HTTPFS_NESTED,
+        "set s3_url_scheme_aliases = '[a,b]'; set extra_http_headers = '{a=1}'; " + HTTPFS_NESTED,
+    ),
+    "legacy_parser": (
+        "set enable_legacy_parser = true; select current_setting('enable_legacy_parser')",
+        "set enable_legacy_parser = true; reset enable_legacy_parser; select current_setting('enable_legacy_parser')",
+    ),
+}
+
+# Require evidence of the specific conversion or callback error from both engines.
+# Rejections are reported separately and never count toward successful SQL probes.
+REJECTIONS = {
+    "glue": (
+        ("select n from hive_scan('@dir/bad', schema := {'n': 'INTEGER'}, format := 'csv', header := true)",
+         "notanint"),
+    ),
+    "httpfs": (
+        ("set httpfs_client_implementation = 'CURL'", "unsupported option for httpfs_client_implementation"),
+        ("set session httpfs_client_implementation = 'curl'", "global"),
+        ("set s3_list_concurrency = 0", "s3_list_concurrency must be at least 1"),
+    ),
+}
+
+
 def probes(name):
     if sql := SQL[name]:
         yield sql
     if sql := EXTRA_SQL.get(name):
         yield sql
+    yield from MORE_SQL.get(name, ())
 
 
 def quote(path):
@@ -102,6 +158,20 @@ def fixture(db, name, root):
             csv = root / "csv"
             csv.mkdir()
             (csv / "one.csv").write_text("n\n42\n")
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "Jack's.csv").write_text('5|"a|é"\n-2|"b""c"\n', encoding="utf-8")
+            # Hive's file reader includes data without a .csv suffix and skips hidden files.
+            (raw / "more.dat").write_text("9|NA\n8|foo\n")
+            (raw / ".hidden.csv").write_text("77|hidden\n")
+            (raw / "_SUCCESS").write_text("notanint|marker\n")
+            # Cross a full 2048-row vector and consume the tail.
+            batches = root / "batches"
+            batches.mkdir()
+            (batches / "many.csv").write_text("n\n" + "".join(f"{i}\n" for i in range(2051)))
+            bad = root / "bad"
+            bad.mkdir()
+            (bad / "bad.csv").write_text("n\n42\nnotanint\n")
         if name == "delta":
             log = data / "_delta_log"
             log.mkdir()
@@ -174,6 +244,15 @@ def reference(path, dependencies):
                     result["expected"][original] = [sql, db.execute(sql).fetchall()]
                 except duckdb.Error as error:
                     result["errors"].append(["reference", sql, str(error)])
+            for original, message in REJECTIONS.get(path.stem, ()):
+                sql = original.replace("@dir", quote(root))
+                try:
+                    db.execute(sql).fetchall()
+                except duckdb.Error as error:
+                    if message not in str(error).lower():
+                        result["errors"].append(["unexpected reference error", sql, str(error)])
+                else:
+                    result["errors"].append(["reference accepted invalid input", sql])
         except (duckdb.Error, OSError, ValueError) as error:
             result["errors"].append(["reference", str(error)])
     print(json.dumps(result))
@@ -213,6 +292,10 @@ def check(args, source, root, result):
     path = unpack(source, root)
     name = path.stem
     result["total"] = len(list(probes(name)))
+    result["baseline_total"] = result["total"] - len(MORE_SQL.get(name, ()))
+    result["baseline_matched"] = 0
+    result["rejections"] = len(REJECTIONS.get(name, ()))
+    result["rejected"] = 0
     abi = package_abi(path)
     result["abi"] = abi
     adapter = {"CPP": args.bridge, "C_STRUCT": args.v1, "C_STRUCT_UNSTABLE": args.v2}.get(abi)
@@ -278,6 +361,15 @@ def check(args, source, root, result):
             result["matched"] += 1
             if original == SQL[name]:
                 result["prior_matched"] = 1
+            if original in (SQL[name], EXTRA_SQL.get(name)):
+                result["baseline_matched"] += 1
+    for original, message in REJECTIONS.get(name, ()):
+        sql = original.replace("@dir", quote(root))
+        p = run([*command, sql])
+        if p.returncode <= 0 or message not in p.stderr.lower():
+            result["errors"].append(["expected rejection", sql, message, p.returncode, p.stderr[-1024:]])
+        else:
+            result["rejected"] += 1
 
 
 def main():

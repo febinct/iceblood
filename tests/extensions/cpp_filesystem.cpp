@@ -17,6 +17,8 @@ using Path = const std::string &;
 using Handle = std::unique_ptr<FileHandle>;
 using Subsystem = std::unique_ptr<FileSystem>;
 using Exists = bool (*)(void *, Path, void *);
+using CreateDirectory = void (*)(void *, Path, void *);
+using CreateExtended = bool (*)(void *, Path, const uint8_t &, void *);
 using Transfer = int64_t (*)(void *, FileHandle &, void *, int64_t);
 using Positioned = void (*)(void *, FileHandle &, void *, int64_t, uint64_t);
 constexpr uint64_t read_flag = 1, write_flag = 2, create = 8, overwrite = 16, private_file = 64;
@@ -180,6 +182,12 @@ void search_paths(Module &m, void *client, void *files, Path dir, bool patch) {
     assert(method<std::string (*)(void *)>(files, 32)(files) == sub);
     assert(method<std::string (*)(void *, Path)>(files, 33)(files, "~/b.txt") == sub + "/b.txt");
     assert(open_file(files, "~/b.txt", read_flag));
+    method<CreateDirectory>(files, 18)(files, "~/cache", nullptr);
+    method<CreateDirectory>(files, 20)(files, "~/cache/one/two", nullptr);
+    assert(fs::is_directory(sub + "/cache/one/two"));
+    fs::remove(sub + "/cache/one/two");
+    fs::remove(sub + "/cache/one");
+    fs::remove(sub + "/cache");
     assert(!method<Exists>(files, 25)(files, "data.bin", nullptr));
     auto glob = method<std::vector<OpenFileInfo> (*)(void *, Path, void *)>(files, 36);
     auto local = glob(files, "a.txt", nullptr);
@@ -214,6 +222,38 @@ void errors(void *files, Path path) {
     assert(fs::file_size(path) == 6 && !fs::exists(path + ".duckdb_extension"));
 }
 
+void directories(void *files, void *local, Path dir, Path file) {
+    auto single = method<CreateDirectory>(files, 18);
+    auto extended = method<CreateExtended>(files, 19);
+    auto recursive = method<CreateDirectory>(local, 20);
+    auto path = dir + "/new";
+    fails([&] { single(files, path + "/child", nullptr); });
+    fails([&] { single(files, file, nullptr); });
+    fails([&] { recursive(local, file + "/child", nullptr); });
+    fails([&] { single(files, path + '\0' + "tail", nullptr); });
+    fails([&] { recursive(local, "file://remote" + path, nullptr); });
+    fails([&] { recursive(local, "s3://bucket/prefix", nullptr); });
+    fails([&] { extended(files, path, 2, nullptr); });
+    assert(!fs::exists(path));
+    single(files, "file://localhost" + path, nullptr);
+    assert(fs::is_directory(path));
+    single(files, path, nullptr);
+    assert(!extended(files, path, 0, nullptr));
+    assert(extended(files, path + "/one", 0, nullptr));
+    assert(extended(files, path + "/unused/../two/three/", 1, nullptr));
+    assert(!extended(files, path + "/two/three", 1, nullptr));
+    assert(!fs::exists(path + "/unused") && fs::is_directory(path + "/two/three"));
+    fs::remove(path + "/two/three");
+    fs::remove(path + "/two");
+    fs::remove(path + "/one");
+    recursive(local, "file://" + path + "/child/leaf/", nullptr);
+    recursive(local, path + "/child/leaf", nullptr);
+    assert(fs::is_directory(path + "/child/leaf"));
+    fs::remove(path + "/child/leaf");
+    fs::remove(path + "/child");
+    fs::remove(path);
+}
+
 void abort_writes(void *files, Path existing) {
     auto abort_write = method<void (*)(void *, FileHandle &)>(files, 31);
     auto writer = open_file(files, existing, write_flag | create);
@@ -237,6 +277,7 @@ void abort_writes(void *files, Path existing) {
 
 struct Provider : FileSystem {
     int &destroyed;
+    std::vector<uint8_t> modes;
     explicit Provider(int &count) : destroyed(count) {}
     ~Provider() override { ++destroyed; }
     std::string GetName() const override { return "fixture"; }
@@ -244,6 +285,11 @@ struct Provider : FileSystem {
     bool FileExists(Path path, void *opener) override {
         assert(opener && path == "fixture://test");
         return true;
+    }
+    bool CreateDirectoryExtended(Path path, const uint8_t &mode, void *opener) override {
+        assert(opener && path == "fixture://test");
+        modes.push_back(mode);
+        return mode == 1;
     }
 };
 
@@ -349,6 +395,7 @@ void check(bool patch, Path dir) {
         assert(client_files);
         read_file(client_files, path, patch);
         paths(files, dir, path, patch);
+        directories(files, local, dir, path);
         assert(method<Exists>(local, 25)(local, path, nullptr));
 
         // A provider is installed on DBConfig, then reached through the database's opener.
@@ -357,8 +404,12 @@ void check(bool patch, Path dir) {
         add(root, std::make_unique<Provider>(destroyed));
         assert(method<Exists>(files, 25)(files, "fixture://test", nullptr));
         assert(method<Exists>(client_files, 25)(client_files, "fixture://test", nullptr));
+        method<CreateDirectory>(files, 18)(files, "fixture://test", nullptr);
+        method<CreateDirectory>(client_files, 20)(client_files, "fixture://test", nullptr);
+        assert(method<CreateExtended>(files, 19)(files, "fixture://test", 1, nullptr));
         auto owned = extract(root, "fixture");
         assert(owned && !extract(root, "fixture") && destroyed == 0);
+        assert(static_cast<Provider *>(owned.get())->modes == std::vector<uint8_t>({0, 1, 1}));
         owned.reset();
         assert(destroyed == 1);
         add(root, std::make_unique<Provider>(destroyed));
@@ -371,11 +422,15 @@ void check(bool patch, Path dir) {
         assert(method<bool (*)(void *, Path)>(files, 55)(files, "fixture"));
         assert(method<bool (*)(void *, Path)>(files, 56)(files, "fixture://test"));
         fails([&] { method<Exists>(client_files, 25)(client_files, "fixture://test", nullptr); });
+        fails([&] { method<CreateDirectory>(client_files, 18)(client_files, "fixture://test", nullptr); });
         assert(!extract(root, "fixture"));
         fails([&] { disable(root, {}); });
 
         routing(root, files, client_files, context.client(), path);
         search_paths(module, context.client(), client_files, dir, patch);
+        disable(root, {"fixture", "LocalFileSystem"});
+        fails([&] { method<CreateDirectory>(local, 20)(local, dir + "/disabled/leaf", nullptr); });
+        assert(!fs::exists(dir + "/disabled"));
     }
     assert(destroyed == 3);
     fs::remove(dir + "/a.txt");

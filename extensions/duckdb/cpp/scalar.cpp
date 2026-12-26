@@ -212,7 +212,8 @@ void verify_result(const Module &module, const ib_call &call, const LogicalType 
 }
 
 void invoke(ib_call &call, bool describe) {
-    auto &fn = *static_cast<Function *>(call.user);
+    auto &overload = *static_cast<Function *>(call.user);
+    auto &fn = overload.data ? *static_cast<Function *>(overload.data.get()) : overload;
     auto &module = *fn.module;
     const auto &source = at<Scalar>(fn.definition.get(), layout::properties);
     const bool dynamic = fn.desc.flags & IB_RESOLVE_SCALAR;
@@ -226,11 +227,20 @@ void invoke(ib_call &call, bool describe) {
     const auto declared = simple.result;
     // A callback can replace the entire bound function. Preserve an
     // independent record of the host vector types across specialization.
-    const auto incoming = signature.logical_args;
+    auto incoming = signature.logical_args;
+    std::vector<Value> defaults;
+    for (size_t i = call.argc; i < incoming.size(); ++i) {
+        auto *literal = constant_value(expr.children().at(i));
+        if (!literal) throw std::runtime_error("missing C++ scalar default");
+        defaults.push_back(*literal);
+    }
     duckdb::Names names;
     if (scalar.resolve || scalar.bind) {
-        for (auto *type : fn.declared)
-            names.push_back(at<std::string>(static_cast<const char *>(type) - layout::parameter_type));
+        for (auto *type : fn.declared) {
+            auto *param = static_cast<const char *>(type) - layout::parameter_type;
+            if (at<uint8_t>(param, layout::parameter_kind) == layout::varargs) names.emplace_back();
+            else names.push_back(at<std::string>(param));
+        }
     }
     duckdb::BindFunctionInput args{expr.client(), &simple, &expr.children(), &names};
     auto valid = [&] {
@@ -319,6 +329,14 @@ void invoke(ib_call &call, bool describe) {
         expr.set_local_state(local.get());
     }
 
+    // Only the supplied prefix has host vectors. A strict function also
+    // propagates a NULL default, unless bind replaced the expression.
+    incoming.resize(call.argc);
+    if (!replacement && !source.nulls &&
+        std::any_of(defaults.begin(), defaults.end(), [](const Value &v) { return v.is_null; })) {
+        std::fill_n(call.out->valid, call.count, 0);
+        return;
+    }
     const uint64_t constants = call.other ? at<uint64_t>(call.other) : 0;
     const std::vector<uint64_t> results{call.out->type};
     const std::vector<LogicalType> logical_results{result};
@@ -345,6 +363,7 @@ void invoke(ib_call &call, bool describe) {
             Chunk(std::vector<Value>{*constant}, &results, count).copy(call, count, offset);
         } else {
             Chunk input(module, call.args, call.argc, count, offset, constants, &incoming);
+            for (auto &value : defaults) input.append_constant(value);
             for (auto i : casts)
                 if (!replacement || i == reference) input.cast(i, simple.args[i], cast_argument);
             if (replacement) {

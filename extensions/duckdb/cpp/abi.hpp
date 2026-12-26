@@ -13,6 +13,7 @@
 namespace ibcpp {
 struct Module;
 struct Libraries;
+struct SessionSettings;
 struct Function {
     Module *module = nullptr;
     std::string name;
@@ -35,6 +36,7 @@ struct Module {
     std::shared_ptr<void> catalog;
     void *db = nullptr;
     std::vector<std::shared_ptr<void>> fields;
+    std::shared_ptr<SessionSettings> session_settings;
     std::vector<ib_nested_type> shapes;
     std::vector<std::unique_ptr<Function>> functions;
     std::vector<ib_function> descriptors;

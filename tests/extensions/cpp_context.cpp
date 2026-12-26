@@ -1,10 +1,14 @@
 // Exercise the callback ABI without a DuckDB installation.
 #include "context.hpp"
+#include "client_services.hpp"
+#include "config_services.hpp"
+#include "engine_services.hpp"
 #include "http.hpp"
 #include "types.hpp"
 #include <atomic>
 #include <cassert>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
 using namespace ibcpp;
@@ -123,6 +127,7 @@ void check_services(bool legacy) {
     }
     // The client owns the wrapper even after the callback context goes away.
     auto *client = retained.get();
+    assert(!at<void *>(client, legacy ? 576 : 600));
     auto *data = at<void *>(client, legacy ? 552 : 576);
     auto *files = at<void *>(data, 144);
     assert(method<Accessor>(files, 65)(files) == at<void *>(data, 136));
@@ -183,6 +188,169 @@ void check_services(bool legacy) {
     assert(at<std::string>(entries, stride) == "system");
     assert(at<std::string>(entries, stride * 2) == "system");
     assert(at<std::string>(data, 104) == "system");
+}
+
+// Statement events precede transaction events only in 2.0.1.
+struct QueryEvents {
+    std::string events;
+    virtual ~QueryEvents() = default;
+    virtual void query(void *) { events += 'q'; }
+    virtual void end() { assert(false); }
+    virtual void end(void *) { assert(false); }
+    virtual void end(void *, HookError *error) { events += error ? 'E' : 'e'; }
+};
+struct StatementEvents : QueryEvents {
+    virtual void statement(void *) { events += 's'; }
+    virtual void finish(void *) { assert(false); }
+    virtual void finish(void *, HookError *error) { events += error ? 'F' : 'f'; }
+};
+template<bool patch> struct TransactionEvents : std::conditional_t<patch, StatementEvents, QueryEvents> {
+    virtual void begin(void *tx, void *client) {
+        assert(tx && at<void *>(client, patch ? 600 : 576) == tx);
+        this->events += 't';
+    }
+    virtual void commit(void *tx, void *client) {
+        assert(tx && !at<void *>(client, patch ? 600 : 576));
+        this->events += 'c';
+    }
+    virtual void rollback(void *, void *) { assert(false); }
+    virtual void rollback(void *, void *, HookError *) { this->events += 'r'; }
+};
+template<bool patch> struct NestedHook {
+    std::shared_ptr<TransactionEvents<patch>> state = std::make_shared<TransactionEvents<patch>>();
+    virtual ~NestedHook() = default;
+    virtual void open(void *client) {
+        auto *registry = at<void *>(client, patch ? 80 : 56);
+        at<std::unordered_map<std::string, Shared>>(registry, 48)["nested"] = state;
+        at<std::atomic<bool>>(registry, 120) = true;
+    }
+    virtual void close(void *) {}
+};
+
+template<bool patch> void check_nested_queries() {
+    Module m;
+    m.name = "nested";
+    m.version = patch ? "v2.0.1" : "v2.0.0";
+    load_catalog(m, [](void *) {});
+    auto hook = std::make_shared<NestedHook<patch>>();
+    add_callback(m, hook);
+    for (auto role : {Context::Role::bind, Context::Role::query}) {
+        auto &events = hook->state->events;
+        events.clear();
+        {
+            Context outer(m, role);
+            auto &client = at<duckdb::ClientContext>(outer.client());
+            auto *original = &duckdb::MetaTransaction::Get(client);
+            for (const char *error : {"", "nested failure"}) {
+                auto nested = begin_callback_query(m, outer.client());
+                end_callback_query(nested, *error ? error : nullptr);
+                assert(&duckdb::MetaTransaction::Get(client) == original);
+            }
+        }
+        if (role == Context::Role::bind)
+            assert(events == (patch ? "qsfeqsFE" : "qeqE"));
+        else
+            assert(events == (patch ? "tqsqsfeqsFEfce" : "tqqeqEce"));
+    }
+}
+
+struct Observer {
+    bool legacy;
+    std::vector<uint64_t> opened, closed;
+    explicit Observer(bool legacy) : legacy(legacy) {}
+    virtual ~Observer() = default;
+    virtual void open(void *client) {
+        auto &context = at<duckdb::ClientContext>(client);
+        auto &db = duckdb::DatabaseInstance::GetDatabase(context);
+        auto &manager = duckdb::ConnectionManager::Get(db);
+        assert(manager.GetConnectionCount() == opened.size());
+        assert(at<uint8_t>(client, legacy ? 800 : 824) == !opened.empty());
+        assert(!at<void *>(client, legacy ? 576 : 600));
+        if (!legacy) assert(!at<Shared>(client, 56) && !at<uint64_t>(client, 72));
+        opened.push_back(at<uint64_t>(client, legacy ? 792 : 816));
+    }
+    virtual void close(void *client) {
+        assert(at<Weak>(client).lock().get() == client);
+        closed.push_back(at<uint64_t>(client, legacy ? 792 : 816));
+    }
+};
+
+void check_connections(bool legacy) {
+    Module m;
+    m.name = "connections";
+    m.version = legacy ? "v2.0.0" : "v2.0.1";
+    load_catalog(m, [](void *) {});
+    auto hook = std::make_shared<Observer>(legacy);
+    add_callback(m, hook);
+    auto &db = at<duckdb::DatabaseInstance>(m.db);
+    auto &manager = db.GetConnectionManager();
+    auto &current = at<std::atomic<uint64_t>>(&manager, 112);
+    // A package using its private AssignConnectionId runs between two
+    // imported connections and must not consume the next client's ID.
+    uint64_t first, second;
+    auto root = make_connection_client(m, first);
+    auto other = current.fetch_add(1) + 1;
+    auto nested = make_connection_client(m, second, true, legacy ? nullptr : root.get());
+    assert(first + 1 == other && second == other + 1);
+    assert((hook->opened == std::vector<uint64_t>{first, second}));
+    assert(manager.GetConnectionCount() == 2);
+    auto self = at<Weak>(root.get()).lock();
+    assert(self == root && !root.owner_before(self) && !self.owner_before(root));
+
+    auto &client = at<duckdb::ClientContext>(root.get());
+    assert(&duckdb::ConnectionManager::Get(client) == &manager);
+    assert(&db.GetDatabaseManager() == at<void *>(m.db, legacy ? 1656 : 1712));
+    auto &data = duckdb::ClientData::Get(client);
+    assert(&data == at<void *>(root.get(), legacy ? 552 : 576));
+    assert(&duckdb::ClientConfig::GetConfig(client) == &at<duckdb::ClientConfig>(root.get(), legacy ? 80 : 104));
+    auto &temp = *at<duckdb::AttachedDatabase *>(&data, 16);
+    auto &catalog = *at<duckdb::Catalog *>(&temp, 392);
+    auto &other_data = duckdb::ClientData::Get(at<duckdb::ClientContext>(nested.get()));
+    auto &foreign = *at<duckdb::AttachedDatabase *>(&other_data, 16);
+    uint64_t query;
+    {
+        auto scope = begin_callback_query(m, root.get());
+        auto &tx = duckdb::MetaTransaction::Get(client);
+        query = tx.GetActiveQuery();
+        auto &local = duckdb::Transaction::Get(client, temp);
+        assert(tx.IsReadOnly() && local.IsReadOnly());
+        assert(&local == &duckdb::Transaction::Get(client, catalog));
+        assert(!duckdb::Transaction::TryGet(client, foreign));
+        try {
+            duckdb::Transaction::Get(client, foreign);
+            assert(false);
+        } catch (const std::runtime_error &e) {
+            assert(std::strstr(e.what(), "outside"));
+        }
+        end_callback_query(scope, "aborted");
+        assert(!at<void *>(root.get(), legacy ? 576 : 600));
+    }
+    {
+        auto scope = begin_callback_query(m, root.get());
+        assert(duckdb::MetaTransaction::Get(client).GetActiveQuery() != query);
+    }
+    try {
+        duckdb::MetaTransaction::Get(client);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::strstr(e.what(), "no active"));
+    }
+    if (!legacy) {
+        assert(at<Shared>(nested.get(), 56) == root && at<uint64_t>(nested.get(), 72) == 1);
+        uint64_t third;
+        auto child = make_connection_client(m, third, true, nested.get());
+        assert(at<Shared>(child.get(), 56) == root && at<uint64_t>(child.get(), 72) == 2);
+        close_connection_client(child.get());
+        assert(hook->closed == std::vector<uint64_t>{third});
+    }
+    close_connection_client(root.get());
+    root.reset();
+    assert(hook->closed.back() == first && manager.GetConnectionCount() == 1);
+    assert(manager.GetConnectionList() == std::vector<Shared>{nested});
+    assert(&duckdb::ClientData::Get(client) == &data);
+    close_connection_client(nested.get());
+    assert(hook->closed.back() == second && hook->closed.size() == hook->opened.size());
+    assert(manager.GetConnectionList().empty() && !manager.GetConnectionCount());
 }
 
 void check(bool legacy) {
@@ -262,10 +430,23 @@ void check(bool legacy) {
         assert(!e.arguments_unchanged());
     }
     assert(cached.expired() && session.expired());
+    fn.desc.kind = IB_AGGREGATE;
+    Expression aggregate(module, fn, ib_call{}, Context::Role::bind);
+    assert(aggregate.arguments_unchanged());
+    auto second = aggregate.children().at(1);
+    assert(at<uint8_t>(second, 8) == 228 && at<uint8_t>(second, 9) == 28);
+    assert(!method<bool (*)(void *)>(second, 16)(second));
+    assert(at<uint64_t>(second, 72) == 0 && at<uint64_t>(second, 80) == 1 && at<uint64_t>(second, 88) == 0);
+    at<uint64_t>(second, 80) = 0;
+    assert(!aggregate.arguments_unchanged());
 }
 }
 
 int main() {
+    check_nested_queries<true>();
+    check_nested_queries<false>();
+    check_connections(true);
+    check_connections(false);
     check_services(true);
     check_services(false);
     check(true);

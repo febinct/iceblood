@@ -586,9 +586,11 @@ int32_t ib_duck_input(ib_call *call, ib_duck_function *fn, duckdb_v2_data_chunk_
     if (!c) return fail(call, "out of memory creating input chunk");
     for (idx_t i = 0; i < c->columns; i++) {
         const ib_vector *arg = i < call->argc ? &call->args[i] : NULL;
-        uint64_t tag = arg ? arg->type : fn->desc.args[i];
+        uint64_t tag = arg ? arg->type : fn->default_tags[i];
         if (fits(&c->remaining, types, tag, call->count)) {
-            logical *type = arg ? ib_argument(fn, types, i, arg) : ib_retain(fn->arguments[i]);
+            type_handle actual = NULL;
+            if (!arg) ib_value_type(fn->defaults[i], &actual, NULL);
+            logical *type = arg ? ib_argument(fn, types, i, arg) : ib_logical(actual);
             c->args[i] = new_vector(types, tag, type, call->count, call->count, &c->remaining);
             ib_release(type);
         }
@@ -1188,8 +1190,14 @@ int32_t ib_duck_scalar(ib_call *call) {
     ib_duck_function *fn = call->user;
     scalar_call ctx = {.state.fn = fn};
     int32_t ok = 0;
-    if (!ib_duck_scalar_start(call, &ctx.state) || !ib_duck_input(call, fn, &ctx.args) ||
-        !ib_duck_output(call, fn, &ctx.result)) goto done;
+    if (!ib_duck_scalar_start(call, &ctx.state)) goto done;
+    // DuckDB binds omitted defaults before strict null handling at execution.
+    if (ib_duck_null_default(fn)) {
+        if (call->count) memset(call->out->valid, 0, call->count);
+        ok = 1;
+        goto done;
+    }
+    if (!ib_duck_input(call, fn, &ctx.args) || !ib_duck_output(call, fn, &ctx.result)) goto done;
     struct _duckdb_v2_scalar_function_exec_info info = {&ctx};
     ib_duck_error_slot slot = {0};
     duckdb_v2_error_info_handle error = ib_duck_begin(&slot);

@@ -81,6 +81,63 @@ void descriptor() {
     assert(!std::strcmp(reply.schema.types[2].fields[0].name, ""));
 }
 
+void settings() {
+    Pair p;
+    const uint64_t signature[]{IB_BIGINT, IB_VARCHAR};
+    const uint64_t flags = (IB_NESTED(0) << 16) | IB_SETTING_GLOBAL;
+    ib_function setting{"paths", IB_SETTING, 2, signature, IB_VARCHAR, flags, &p,
+                        [](ib_call *) -> int32_t { return 1; }, 0, nullptr, nullptr, nullptr, nullptr, nullptr};
+    const ib_field child{nullptr, IB_VARCHAR};
+    const ib_nested_type list{IB_LIST, 1, &child};
+    ib_extension_with_types module{{IB_ABI_V1, sizeof(module), "test", "1", 1, &setting, nullptr, nullptr},
+                                   1, &list};
+    auto load = [&] { send_load(p.fd[0], {}, &module.base); };
+    setting.flags |= IB_CONSTANT_ARGUMENTS;
+    rejects(load);
+    setting.flags = flags;
+    setting.init = setting.scalar;
+    rejects(load);
+    setting.init = nullptr;
+    setting.result = IB_INTEGER;
+    rejects(load);
+    setting.result = IB_VARCHAR;
+    load();
+    Storage descriptors;
+    ib_extension_with_types decoded{};
+    std::vector<uint64_t> callbacks;
+    std::string error;
+    receive_load(p.fd[1], error, decoded, callbacks, descriptors);
+    const auto &fn = decoded.base.functions[0];
+    assert(error.empty() && fn.kind == IB_SETTING && !fn.state_size && !fn.user && fn.flags == flags);
+    assert(callbacks[0] == bit(Op::Scalar) && fn.args[1] == IB_VARCHAR && decoded.types[0].kind == IB_LIST);
+
+    uint8_t valid = 1, present = 1;
+    uint64_t op = 5;
+    ib_string text{"['x']", 5};
+    ib_vector args[]{{IB_BIGINT, &op, &valid}, {IB_VARCHAR, &text, &present}};
+    Request request{Op::Scalar, 0, 0, 0, 1, 2, args};
+    for (auto action : {5, 0, 10}) {
+        op = action;
+        present = action == 5;
+        send_request(p.fd[0], request);
+        Request received;
+        Storage frame;
+        if (!receive_request(p.fd[1], received, frame)) throw std::runtime_error("unexpected EOF");
+        validate_arguments(received, fn, decoded.base);
+        assert(*static_cast<const uint64_t *>(received.args[0].data) == op);
+        assert(*received.args[1].valid == present);
+        if (present) {
+            auto value = static_cast<const ib_string *>(received.args[1].data);
+            assert(value->size == text.size && !std::memcmp(value->data, text.data, text.size));
+        }
+    }
+    valid = 0;
+    rejects([&] { validate_arguments(request, fn, decoded.base); });
+    valid = 1;
+    request.count = 2;
+    rejects([&] { validate_arguments(request, fn, decoded.base); });
+}
+
 static bool variable(uint64_t type) {
     return type == IB_VARCHAR || type == IB_JSON || type == IB_UUID || type == IB_BLOB || type == IB_NESTED(1023);
 }
@@ -342,6 +399,108 @@ void queries() {
     assert(releases == 4 && reply.error.empty() && reply.handle == 123);
 }
 
+void prepared() {
+    Pair p;
+    int releases = 0;
+    ib_host host{};
+    host.user = &releases;
+    host.extract = [](void *user, const char *sql, uint64_t n, ib_query_result *out, char *error) -> int32_t {
+        if (std::string(sql, n) == "bad") {
+            std::strcpy(error, "host SQL unavailable");
+            return 0;
+        }
+        assert(std::string(sql, n) == "select ?, ?");
+        static const ib_field fields[]{{"sql", IB_VARCHAR}, {"param_count", IB_BIGINT}, {"kind", IB_VARCHAR}};
+        static ib_string statement{"select ?, ?", 11}, kind{"SELECT", 6};
+        static uint64_t count = 2;
+        static uint8_t valid = 1;
+        static const ib_vector values[]{{IB_VARCHAR, &statement, &valid}, {IB_BIGINT, &count, &valid},
+                                        {IB_VARCHAR, &kind, &valid}};
+        *out = {1, {3, fields, 0, nullptr}, values, [](void *p) { ++*static_cast<int *>(p); }, user};
+        return 1;
+    };
+    host.describe = [](void *user, const char *sql, uint64_t n, ib_query_result *out, char *) -> int32_t {
+        assert(std::string(sql, n) == "select 1");
+        static const ib_field field{"one", IB_INTEGER};
+        static const ib_vector value{IB_INTEGER, nullptr, nullptr};
+        *out = {0, {1, &field, 0, nullptr}, &value, [](void *p) { ++*static_cast<int *>(p); }, user};
+        return 1;
+    };
+    host.describe_params = [](void *user, const char *sql, uint64_t n, uint64_t count,
+                              const ib_vector *args, ib_query_result *out, char *) -> int32_t {
+        assert(std::string(sql, n) == "select ?, ?" && count == 2);
+        assert(args[0].type == IB_BLOB && !*args[0].valid && args[1].type == IB_INTEGER && !*args[1].valid);
+        static const ib_field fields[]{{"a", IB_BLOB}, {"b", IB_INTEGER}};
+        *out = {0, {2, fields, 0, nullptr}, args, [](void *p) { ++*static_cast<int *>(p); }, user};
+        return 1;
+    };
+    host.query_params = [](void *user, const char *sql, uint64_t n, uint64_t count,
+                           const ib_vector *args, ib_query_result *out, char *error) -> int32_t {
+        assert(count == 2 && args[0].type == IB_BLOB && args[1].type == IB_INTEGER && !*args[1].valid);
+        static const ib_field fields[]{{"a", IB_BLOB}, {"b", IB_INTEGER}};
+        *out = {1, {2, fields, 0, nullptr}, args, [](void *p) { ++*static_cast<int *>(p); }, user};
+        if (std::string(sql, n) == "bad") {
+            std::strcpy(error, "parameter mismatch");
+            return 0;
+        }
+        assert(std::string(sql, n) == "select ?, ?");
+        return 1;
+    };
+    std::thread worker([&] {
+        QueryScope scope(p.fd[1]);
+        ib_query_result out{};
+        uint8_t valid = 0, null = 0;
+        int64_t number = 0;
+        ib_string blob{"a\0b", 3};
+        ib_vector args[]{{IB_BLOB, &blob, &valid}, {IB_INTEGER, &number, &null}};
+        if (extract("select ?, ?", out)) throw std::logic_error("short host advertised SQL extraction");
+        rejects([&] { query_params("select ?, ?", 2, args, true, out); });
+        send_reply(p.fd[1], {});
+        try {
+            extract("bad", out);
+            throw std::logic_error("parser failure reported as a missing extraction callback");
+        } catch (const std::runtime_error &e) {
+            assert(!std::strcmp(e.what(), "host SQL unavailable") && !out.release);
+        }
+        if (!extract("select ?, ?", out)) throw std::logic_error("present extraction callback not found");
+        assert(out.count == 1 && out.schema.count == 3 && *static_cast<uint64_t *>(out.columns[1].data) == 2);
+        out.release(out.owner);
+        out = {};
+        rejects([&] { query_params("select ?", 65536, args, false, out); });
+        rejects([&] { query_params("select ?", 1, nullptr, true, out); });
+        rejects([&] { query_params(std::string("x\0y", 3), 2, args, false, out); });
+        query_params("select 1", 0, nullptr, true, out);
+        assert(!out.count && out.schema.count == 1 && !std::strcmp(out.schema.columns[0].name, "one"));
+        out.release(out.owner);
+        query_params("select ?, ?", 2, args, true, out);
+        assert(!out.count && out.schema.count == 2 && out.columns[0].type == IB_BLOB);
+        out.release(out.owner);
+        out = {};
+        valid = 1;
+        try {
+            query_params("bad", 2, args, false, out);
+            throw std::logic_error("prepared statement error lost");
+        } catch (const std::runtime_error &e) {
+            assert(!std::strcmp(e.what(), "parameter mismatch") && !out.release);
+        }
+        query_params("select ?, ?", 2, args, false, out);
+        auto value = static_cast<const ib_string *>(out.columns[0].data);
+        assert(out.count == 1 && *out.columns[0].valid && !*out.columns[1].valid);
+        assert(value->size == 3 && !std::memcmp(value->data, blob.data, 3));
+        out.release(out.owner);
+        send_reply(p.fd[1], {});
+    });
+    Reply reply;
+    Storage first, second;
+    host.size = offsetof(ib_host, extract);
+    receive_reply(p.fd[0], reply, first, &host);
+    assert(!releases);
+    host.size = sizeof(host);
+    receive_reply(p.fd[0], reply, second, &host);
+    worker.join();
+    assert(releases == 5);
+}
+
 void table_plans() {
     Pair p;
     int releases = 0;
@@ -512,10 +671,12 @@ void failures() {
 
 int main() {
     descriptor();
+    settings();
     vectors();
     supplemental();
     catalogs();
     queries();
+    prepared();
     table_plans();
     geometry_calls();
     query_disconnect();

@@ -6,6 +6,7 @@
 #include "client_services.hpp"
 #include "config_services.hpp"
 #include "context.hpp"
+#include "csv.hpp"
 #include "engine_services.hpp"
 #include "filesystem.hpp"
 #include "parser.hpp"
@@ -266,6 +267,8 @@ struct ThreadPool {
     void *db;
     uint8_t kind;
     std::vector<void *> threads, markers;
+    // RelaunchThreads runs during client cleanup. Only active includes
+    // the calling thread; a nonzero request would start a background worker.
     std::atomic<uint64_t> requested, active;
     void *semaphore = nullptr;
 };
@@ -277,9 +280,10 @@ struct Scheduler {
     ThreadPool regular, async;
 
     explicit Scheduler(void *database)
-        : db(database), pools{&regular, &async}, regular{db, 0, {}, {}, 1, 1}, async{db, 1, {}, {}, 0, 0} {}
+        : db(database), pools{&regular, &async}, regular{db, 0, {}, {}, 0, 1}, async{db, 1, {}, {}, 0, 0} {}
 };
-static_assert(offsetof(Scheduler, pools) == 56 && offsetof(ThreadPool, active) == 72);
+static_assert(offsetof(Scheduler, pools) == 56);
+static_assert(offsetof(ThreadPool, requested) == 64 && offsetof(ThreadPool, active) == 72);
 
 struct LinkedExtension {
     std::string name;
@@ -551,9 +555,20 @@ struct Schema {
     std::vector<std::unique_ptr<FunctionEntry>> entries, replaced;
     VTable<16> functions{typeid(FunctionEntry)};
 
-    // Lazy host declarations can acquire package overloads. Preserve the
+    // Host declarations can acquire package overloads. Preserve the
     // original set to distinguish a lookup from an attempted replacement.
     std::unordered_map<FunctionEntry *, Definitions> builtins;
+
+    FunctionEntry *builtin(uint8_t kind, const std::string &name, Definitions defs) {
+        auto oid = entries.size() + replaced.size() + types.count() + 3;
+        auto owned = std::make_unique<FunctionEntry>(oid, kind, name, catalog, this);
+        auto *fn = owned.get();
+        fn->entry.vptr = functions.methods.data();
+        fn->overloads = std::move(defs);
+        entries.push_back(std::move(owned));
+        builtins.emplace(fn, fn->overloads);
+        return fn;
+    }
 
     FunctionEntry *find(uint8_t kind, const std::string &name) const {
         for (auto &fn : entries)
@@ -583,14 +598,9 @@ struct Schema {
                              "array_cosine_distance", "list_cosine_distance", "<=>",
                              "strptime", "try_strptime"}) {
             if (!same_name(name, builtin)) continue;
-            auto oid = self->entries.size() + self->replaced.size() + self->types.count() + 3;
-            auto owned = std::make_unique<FunctionEntry>(oid, kind, builtin, self->catalog, self);
-            auto *fn = owned.get();
-            fn->entry.vptr = self->functions.methods.data();
-            if (fn->name == "strptime" || fn->name == "try_strptime") fn->overloads = timestamp_parsers(fn->name);
-            self->entries.push_back(std::move(owned));
-            self->builtins.emplace(fn, fn->overloads);
-            return fn;
+            Definitions defs;
+            if (same_name(name, "strptime") || same_name(name, "try_strptime")) defs = timestamp_parsers(builtin);
+            return self->builtin(kind, builtin, std::move(defs));
         }
         return nullptr;
     }
@@ -1034,6 +1044,9 @@ template<size_t ConfigSize> struct Graph {
         schema.functions.set(12, parent);
         schema.functions.set(13, owner);
         schema.functions.set(14, owner);
+        // Packages can copy a table function at registration or look it
+        // up during a scan, after the system catalog becomes read-only.
+        schema.builtin(layout::table, "read_csv", csv_functions());
     }
 
     // Service constructors and their package callbacks borrow the database.

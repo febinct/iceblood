@@ -2,6 +2,7 @@
 // the socket. The parent refers to registered functions by index and live
 // aggregate states and cursors by handle.
 #include "abi.hpp"
+#include "config_services.hpp"
 #include "wire.hpp"
 
 #include <cstdlib>
@@ -141,7 +142,7 @@ class Worker {
         ib_callback callback = nullptr;
         switch (r.op) {
         case Op::Scalar:
-            if (!bind && fn.kind != IB_SCALAR) throw std::runtime_error("invalid scalar request");
+            if (!bind && fn.kind != IB_SCALAR && fn.kind != IB_SETTING) throw std::runtime_error("invalid scalar request");
             if (fn.kind == IB_SCALAR && (fn.flags & IB_CONSTANT_ARGUMENTS)) {
                 if (r.other >> fn.argc) throw std::runtime_error("invalid constant argument mask");
                 call.other = &r.other;
@@ -154,7 +155,7 @@ class Worker {
                 callback = fn.init;
                 break;
             }
-            if (fn.kind == IB_SCALAR || !next) throw std::runtime_error("invalid extension state initialization");
+            if (fn.kind == IB_SCALAR || fn.kind == IB_SETTING || !next) throw std::runtime_error("invalid extension state initialization");
             created = std::make_unique<State>(fn);
             call.state = created->data.get();
             callback = fn.init;
@@ -185,7 +186,7 @@ class Worker {
         default:
             throw std::runtime_error("invalid extension operation");
         }
-        if ((fn.kind == IB_SCALAR && !resolve) || r.op == Op::Finalize) {
+        if ((fn.kind == IB_SCALAR && !resolve) || fn.kind == IB_SETTING || r.op == Op::Finalize) {
             reply.columns = 1;
             call.out = storage.allocate(r.result ? r.result : fn.result, r.count);
         }
@@ -228,7 +229,10 @@ public:
                 if (!receive_request(channel, call.request, call.storage) || call.request.op == Op::Close) return;
                 scope.emplace(query_fd, call.request.catalog);
                 try {
+                    const auto before = private_query_attempts();
                     dispatch(call);
+                    if (private_query_attempts() != before)
+                        throw std::runtime_error("private DuckDB query execution is unsupported");
                     message = encode(call.reply);
                 } catch (const std::exception &e) {
                     if (call.reply.handle) states.erase(call.reply.handle);

@@ -50,6 +50,10 @@ static scan *bound(duckdb_bind_info info) {
     return ((binding *)info->internal_ptr)->s;
 }
 
+static void table_function_get_client_context(duckdb_bind_info info, duckdb_client_context *out) {
+    if (info && out) *out = ib_duck_client_context(NULL, bound(info)->fn->config);
+}
+
 static void *bind_get_extra_info(duckdb_bind_info info) {
     return bound(info)->fn->extra;
 }
@@ -334,6 +338,7 @@ void ib_duck_table_prepare(ib_duck_function *fn) {
 
 void ib_duck_table_api(duckdb_ext_api_v1 *api) {
 #define INSTALL(name) api->duckdb_##name = name
+    INSTALL(table_function_get_client_context);
     INSTALL(bind_get_extra_info);
     INSTALL(bind_add_result_column);
     INSTALL(table_function_bind_get_result_column_count);

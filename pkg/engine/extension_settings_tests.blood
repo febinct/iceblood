@@ -1,0 +1,89 @@
+namespace engine
+
+priv fn test_option(name: str, kind: u64) -> extension.Function {
+    extension.Function { name: name.clone(), args: [], result: kind, aggregate: false, setting: true, flags: 0, address: 0 }
+}
+
+test "extension settings keep the effective type, nulls and scope across SQL and metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let lake = Lake.empty()
+        let aliases = test_option("ext_domains", extension.NESTED)
+        aliases.shapes = [extension.Shape { kind: extension.LIST, fields: [extension.Field { name: "", kind: 4 }] }]
+        lake.kept.registered = [
+            registered_option(test_option("ext_switch", 1), 5, .Some("1"), false)?,
+            registered_option(test_option("ext_empty", 4), 4, .None, false)?,
+            registered_option(test_option("http_keep_alive", 1), 1, .Some("false"), true)?,
+            registered_option(test_option("ext_label", 4), 4, .Some("it's true"), true)?,
+            registered_option(aliases, extension.NESTED, .Some("[local, test]"), false)?,
+            registered_option(test_option("ext_unset", 4), 0, .None, false)?,
+        ]
+        for option in mut lake.kept.registered {
+            if option.name != "ext_domains" { option.description = .Some("") }
+        }
+        lake.kept.registered[0].description = .Some("the extension's switch")
+        assert run_seq(mut lake, pool, ["SELECT count(*) FROM duckdb_settings() WHERE name='ext_domains'"])? == "0"
+        assert run_seq(mut lake, pool, ["SELECT description FROM duckdb_settings() WHERE name='ext_switch'"])? == "the extension's switch"
+        assert run_seq(mut lake, pool, ["SELECT typeof(current_setting('EXT_switch')), current_setting('ext_switch') + 1, typeof(current_setting('ext_empty')), current_setting('ext_empty') IS NULL, current_setting('ext_label'), current_setting('ext_domains')[2]"])? == "INTEGER,2,VARCHAR,true,it's true,test"
+        assert run_seq(mut lake, pool, ["SELECT current_setting('http_keep_alive')"])? == "false"
+        assert run_seq(mut lake, pool, ["SELECT name, value, input_type, scope FROM duckdb_settings() WHERE name IN ('ext_switch', 'ext_empty', 'ext_label', 'http_keep_alive') ORDER BY name"])? == "ext_empty,NULL,VARCHAR,GLOBAL;ext_label,it's true,VARCHAR,LOCAL;ext_switch,1,BOOLEAN,GLOBAL;http_keep_alive,false,BOOLEAN,LOCAL"
+        assert (try run_seq(mut lake, pool, ["SELECT current_setting('ext_unset')"])) is .Err(.Query { .. })
+        let other = Lake.empty()
+        assert (try run_seq(mut other, pool, ["SELECT current_setting('ext_switch')"])) is .Err(.Query { .. })
+    }
+}
+
+test "extension settings respect configuration locks and cannot be called as functions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        for name in ["threads", "WORKER_THREADS", "Temp_Directory", "allowed_configs", "enable_progress_bar"] {
+            assert extension_setting_conflict(name)
+        }
+        assert !extension_setting_conflict("http_keep_alive")
+        let f = test_option("ext_switch", 1)
+        let lake = Lake.empty()
+        lake.kept.registered.push(registered_option(f, 1, .Some("true"), false)?)
+        lake.extensions.push(f.clone())
+        assert set_up("SET lock_configuration = true", mut lake)?
+        for sql_text in ["SET SESSION ext_switch = false", "RESET GLOBAL ext_switch", "PRAGMA ext_switch = 0"] {
+            let .Err(.Query { what, .. }) = try set_up(sql_text, mut lake) else { assert false; continue }
+            assert what.contains("configuration is locked")
+        }
+        let q = sql.parse("SELECT ext_switch()")?
+        assert (try bind(q, [], [], [], 0, exec.Luck.seeded(0), false, lake.extensions)) is .Err(.Query { .. })
+    }
+}
+
+test "extension settings in startup SQL are checked in order and unknown names still fail" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let dir = a_dir("extension_options")?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        let path = "$dir/init.sql"
+        write_str(path, "SET http_keep_alive=false; SET threads=2; SET lock_configuration=true")?
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let key = open_nested()?
+        defer close_nested(key, pool)
+        let start = Start { init: path.clone(), defer_settings: true }
+        start_nested(key, Lake.start(start)?, pool)?
+        assert nested_rows(key, "SELECT current_setting('threads'), current_setting('http_keep_alive')", pool)? == "2,false"
+        finish_nested_start(key, pool)?
+        let lake = Lake.start(Start { bare: true, nested: key })?
+        assert run_seq(mut lake, pool, ["SELECT current_setting('http_keep_alive')"])? == "false"
+        write_str(path, "SET lock_configuration=true; SET ext_option=42")?
+        let .Err(.Query { what, .. }) = try Lake.start(start) else { assert false; return }
+        assert what.contains("configuration is locked")
+        write_str(path, "SET ext_option=42; SET lock_configuration=true")?
+        start_nested(key, Lake.start(start)?, pool)?
+        finish_nested_start(key, pool)?
+        assert (try Lake.start(Start { bare: true, nested: key })) is .Err(.Unsupported { .. })
+    }
+}
+
+test "extension settings cast numbers and booleans separately from quoted strings" {
+    let flag = test_option("ext_switch", 1)
+    let count = test_option("ext_count", 6)
+    assert setting_argument(flag, .Number, ["-1"], false)? == .Some("true")
+    assert setting_argument(flag, .Text, ["2"], false)? == .Some("2")
+    assert setting_argument(count, .Bool(false), ["false"], false)? == .Some("0")
+}

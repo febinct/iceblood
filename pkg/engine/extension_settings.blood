@@ -1,0 +1,137 @@
+/// Keep the effective values in the session so nested queries can read them
+/// without dispatching back to the worker that issued the query.
+namespace engine
+
+/// An extension may supply a setting that is otherwise accepted but inert.
+pub fn extension_setting_conflict(name: str) -> bool {
+    let n = std.text.lower(name)
+    if n is "enable_progress_bar" | "progress_bar_time" { return true }
+    if choice_called(n) is .Some(c) { return c.counts }
+    false
+}
+
+priv fn setting_type(f: extension.Function, kind: u64) -> str fails { Error } {
+    if kind < extension.NESTED {
+        let t = exec.extension_type(kind)
+        if t == .Null || exec.extension_leaf(t) != .Some(kind) { fail said("invalid type for setting ${f.name}") }
+        return t.name()
+    }
+    if kind - extension.NESTED >= f.shapes.len() { fail said("unknown type for setting ${f.name}") }
+    let parts = extension_parts(f.shapes, kind) catch { e => fail located("", e) }
+    if parts.len() == 0 { fail said("empty type for setting ${f.name}") }
+    exec.part_name(parts, 0)
+}
+
+priv fn registered_option(f: extension.Function, kind: u64, move value: Option<str>, local: bool) -> sql.RegisteredOption fails { Error } {
+    let input_type = setting_type(f, f.result)?
+    let typ: Option<sql.TypeName> = .None
+    if kind != 0 || value is .Some(_) {
+        let actual = if kind == f.result { input_type.clone() } else { setting_type(f, kind)? }
+        let t = type_of_text(actual) catch { e => fail located("", e) }
+        typ = .Some(move t)
+    }
+    sql.RegisteredOption { name: std.text.lower(f.name), input_type: move input_type, typ: move typ, value: move value, local }
+}
+
+/// During extension loading nested SQL must already see the startup catalogs,
+/// macros and built-in options. Defer only potential extension settings.
+priv struct PendingSetting {
+    priv name: str,
+    priv origin: str,
+    priv step: sql.Keeping,
+}
+
+priv fn defer_setting(mut l: Lake, k: sql.Keeping, origin: str) -> bool fails { Error } {
+    let name: str = match k {
+        .Option { name, bare: false, .. } | .ResetOption { name, .. } => name.clone(),
+        _ => return false,
+    }
+    if extension_setting_conflict(name) { return false }
+    // Check permission in script order. A later lock cannot change it.
+    check_config_change(l, name, "")?
+    let unknown = choice_called(name) is .None
+    l.pending_settings.push(PendingSetting { name: move name, origin: origin.clone(), step: k.clone() })
+    // An inert built-in still has its ordinary value during nested startup,
+    // and keeps it afterwards unless an extension registers that option.
+    unknown
+}
+
+priv fn load_registered(mut l: Lake, fs: Vec<extension.Function>) fails { Error } {
+    l.extensions = fs.clone()
+    for f in fs {
+        if !f.setting { continue }
+        let name = std.text.lower(f.name)
+        if extension_setting_conflict(name) { fail said("extension setting $name conflicts with a built-in") }
+        if l.kept.registered.any(|o: sql.RegisteredOption| -> bool { o.name == name }) { fail said("duplicate extension setting $name") }
+        let (kind, value, local) = extension.setting(f.address) catch { extension.Error.Message { what } => fail said(what) }
+        let option = registered_option(f, kind, move value, local)?
+        option.description = extension.setting_description(f.address) catch { extension.Error.Message { what } => fail said(what) }
+        l.kept.registered.push(move option)
+        clear_kept_option(mut l, name)
+        l.wide.retain(|o: (str, str)| -> bool { o.0 != name })
+    }
+    for item in move std.mem.take(mut l.pending_settings) {
+        let applied = apply_registered(mut l, item.name, item.step) catch {
+            Error.Query { what, .. } => fail said("${item.origin}: $what")
+            e => fail e
+        }
+        if !applied { let _ = l.known_choice(item.name)? }
+    }
+}
+
+priv fn change_registered(mut l: Lake, name: str, k: sql.Keeping) -> bool fails { Error } {
+    if !l.kept.registered.any(|o: sql.RegisteredOption| -> bool { o.name == name }) { return false }
+    check_config_change(l, name, "")?
+    apply_registered(mut l, name, k)?
+}
+
+/// Normalize typed SQL literals before sending text to the extension's
+/// setter. In particular 2 casts to true while '2' is not a boolean.
+priv fn setting_argument(f: extension.Function, literal: sql.OptionLiteral, values: Vec<str>, listed: bool) -> Option<str> fails { Error } {
+    if literal is .Nested(text) {
+        let form = if listed { extension.LIST } else { extension.MAP }
+        if f.result < extension.NESTED || f.shapes[f.result - extension.NESTED].kind != form {
+            fail said("the option ${f.name} takes ${setting_type(f, f.result)?}")
+        }
+        return .Some(text.clone())
+    }
+    if listed || values.len() != 1 { fail said("the option ${f.name} takes one value") }
+    let arg: exec.Ex = match literal {
+        .Bool(b) => exec.Ex.truth(b),
+        .Number => bind_number(values[0]) catch { e => fail located("", e) },
+        .Word(word) => return .Some(word.clone()),
+        .Null => return .None,
+        _ => return .Some(values[0].clone()),
+    }
+    if f.result >= extension.NESTED { fail said("the option ${f.name} takes ${setting_type(f, f.result)?}") }
+    let casted = cast(move arg, exec.extension_type(f.result)) catch { e => fail located("", e) }
+    let result = exec.constant(casted) catch { e => fail located("", e) }
+    .Some(if result.typ == .Text { result.s } else { exec.show_kind(result.typ, result.value()) })
+}
+
+/// Publish only the worker's successful result. Its callback can normalize
+/// the value, reject a change or leave a session override in place.
+priv fn apply_registered(mut l: Lake, name: str, k: sql.Keeping) -> bool fails { Error } {
+    for i in 0..l.kept.registered.len() {
+        if l.kept.registered[i].name != name { continue }
+        for f in l.extensions {
+            if !f.setting || !same_name(f.name, name) { continue }
+            let (wide, session, change): (bool, bool, extension.SettingAction) = match k {
+                .Option { values, wide, session, listed, literal, .. } => {
+                    let arg = setting_argument(f, literal, values, listed)?
+                    (wide, session, .Set(move arg))
+                }
+                .ResetOption { wide, session, .. } => (wide, session, .Reset),
+                _ => return false,
+            }
+            let scope: u64 = if wide { 2 } else if session { 1 } else { 0 }
+            let (kind, result, local) = extension.setting(f.address, scope, change) catch { extension.Error.Message { what } => fail said(what) }
+            let option = registered_option(f, kind, move result, local)?
+            option.description = std.mem.take(mut l.kept.registered[i].description)
+            l.kept.registered[i] = move option
+            return true
+        }
+        fail said("cannot change extension setting $name in nested SQL")
+    }
+    false
+}

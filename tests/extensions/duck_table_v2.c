@@ -1,4 +1,4 @@
-// A table-only extension built against DuckDB's public v2 headers.
+// A table extension built against DuckDB's public v2 headers.
 #define DUCKDB_EXTENSION_NAME duck_table_v2
 #define DUCKDB_EXTENSION_API_VERSION_UNSTABLE
 #define DUCKDB_EXTENSION_API_VERSION_MAJOR 2
@@ -270,10 +270,12 @@ static void partition_data(duckdb_v2_table_function_partition_data_info_handle i
     if (required) CALL(table_function_partition_data_set_batch_index, info, (idx_t)fetches);
 }
 
-static void unused(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle context, error_slot err) {
-    (void)info;
+static void echo(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle context, error_slot err) {
     (void)context;
-    fail(err, "unsupported sibling was exposed");
+    duckdb_v2_vector_handle input, output;
+    CALL(scalar_function_exec_get_arg, info, 0, &input);
+    CALL(scalar_function_exec_get_result, info, &output);
+    CALL(vector_reference, output, input);
 }
 
 DUCKDB_EXTENSION_ENTRYPOINT(duckdb_v2_extension_handle extension, duckdb_v2_context_handle context, error_slot err) {
@@ -365,7 +367,7 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_v2_extension_handle extension, duckdb_v2_cont
     CALL(scalar_function_get_signature, fn, &signature);
     CALL(function_signature_add_parameter, signature, &arg, number, zero, DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD);
     CALL(function_signature_set_return_type, signature, number);
-    CALL(scalar_function_set_exec_callback, fn, unused);
+    CALL(scalar_function_set_exec_callback, fn, echo);
     CALL(extension_register_scalar_function, extension, fn);
     duckdb_v2_scalar_function_destroy(&fn);
     duckdb_v2_logical_type_destroy(&number);

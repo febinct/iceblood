@@ -53,6 +53,8 @@ priv const FUNCTION_BYTES: u64 = 112
 priv const ABI_V1: u64 = 1
 priv const REPLACEMENT: u64 = 4
 priv const COPY: u64 = 5
+priv const SETTING: u64 = 6
+priv const SETTING_GLOBAL: u64 = 512
 
 priv fn at<T>(addr: u64) -> std.ffi.MutPtr<T> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(addr) }
 
@@ -111,7 +113,7 @@ priv fn unload(handle: u64) needs { Loader } {
     }
 }
 
-priv fn initialize(handle: u64, config: str, host: [u64]) -> u64 needs { Loader, std.Unsafe } fails { Error } {
+priv fn initialize(handle: u64, config: str, host: [u64]) -> (u64, bool) needs { Loader, std.Unsafe } fails { Error } {
     let extended: u64 = if host.len() == 0 { 0 } else {
         match std.os.target() {
             .MacOs | .Linux => Loader.symbol(handle, c"iceblood_extension_init_host_v1"),
@@ -140,7 +142,7 @@ priv fn initialize(handle: u64, config: str, host: [u64]) -> u64 needs { Loader,
     if abi != ABI_V1 { fail .Message { what: "unsupported extension ABI $abi" } }
     let size: u64 = at<u64>(address + 8).read()
     if size != MODULE_BYTES && size != EXTENDED_BYTES || !valid_array(address, size) { fail .Message { what: "invalid extension descriptor size $size" } }
-    address
+    (address, extended != 0)
 }
 
 priv fn checked_type(kind: u64, name: str, types: u64) -> u64 fails { Error } {
@@ -210,6 +212,17 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
     let name: str = std.text.ascii_lower_str(descriptor_text(f.name, "function name")?)
     if !identifier(name) { fail .Message { what: "invalid function name $name" } }
     if f.kind == REPLACEMENT || f.kind == COPY { return registration(f, move name, address)? }
+    if f.kind == SETTING {
+        let kind = checked_type(f.flags >> 16, name, types)?
+        if !setting_leaf(kind) && kind < NESTED || f.argc != 2 || !valid_array(f.args, 16)
+            || at<u64>(f.args).read() != 2 || at<u64>(f.args + 8).read() != 4 || f.result != 4
+            || f.flags & 65535 != (f.flags & SETTING_GLOBAL) || f.scalar == 0 || f.state_size != 0
+            || f.init != 0 || f.update != 0 || f.combine != 0 || f.finalize != 0 || f.destroy != 0 {
+            fail .Message { what: "$name: invalid setting descriptor" }
+        }
+        return Function { name: move name, args: [2, 4], result: kind, aggregate: false, setting: true,
+            setting_global: f.flags & SETTING_GLOBAL != 0, flags: f.flags, address }
+    }
     if f.kind < 1 || f.kind > 3 { fail .Message { what: "$name: unsupported extension function kind" } }
     let aggregate: bool = f.kind == 2
     let table: bool = f.kind == 3
@@ -257,11 +270,14 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
     Function { name: move name, args: move args, result, aggregate, fields: move fields, positional, optional, options, names: move names, flags: f.flags, address }
 }
 
-priv fn read_module(handle: u64, descriptor: u64) -> Module needs { std.Unsafe } fails { Error } {
+priv fn read_module(handle: u64, descriptor: u64, host: bool) -> Module needs { std.Unsafe } fails { Error } {
     let m: NativeModule = at<NativeModule>(descriptor).read()
     let name: str = descriptor_text(m.name, "extension name")?
     let version: str = descriptor_text(m.version, "extension version")?
-    if m.count == 0 || m.count > 65535 || !valid_array(m.functions, m.count * FUNCTION_BYTES) {
+    // A host-aware initializer can publish only SQL macros. Such a
+    // module has no native functions and must omit the array entirely.
+    let sql_only = host && m.count == 0 && m.functions == 0
+    if !sql_only && (m.count == 0 || m.count > 65535 || !valid_array(m.functions, m.count * FUNCTION_BYTES)) {
         fail .Message { what: "invalid extension function table" }
     }
     let left: u64 = MAX_SCHEMA_BYTES
@@ -290,11 +306,11 @@ pub fn load(spec: str, key: u64 = 0, query: u64 = 0, catalog: u64 = 0, describe:
     let handle: u64 = open_library(spec[0..cut])?
     let config: str = if cut == spec.len() { "" } else { spec[cut + 1..].clone() }
     let host: Vec<u64> = if query == 0 { [] } else { [88, key, query, catalog, describe, geometry, extract, query_params, describe_params, query_plan, describe_plan] }
-    let descriptor: u64 = initialize(handle, config, host) catch { Error.Message { what } => {
+    let (descriptor, hosted) = initialize(handle, config, host) catch { Error.Message { what } => {
         unload(handle)
         fail .Message { what: "${spec[0..cut]}: $what" }
     } }
-    read_module(handle, descriptor) catch { Error.Message { what } => {
+    read_module(handle, descriptor, hosted) catch { Error.Message { what } => {
         shutdown(descriptor)
         unload(handle)
         fail .Message { what: "${spec[0..cut]}: $what" }

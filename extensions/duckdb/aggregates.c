@@ -104,7 +104,7 @@ static int32_t bind_group(ib_call *call, aggregate_call *ctx) {
     bound_group *group = call->state;
     ib_registry view;
     // The host gives aggregates input types, not constant expressions.
-    // Named-only defaults are available even for an empty group.
+    // Omitted defaults are available even for an empty group.
     ib_duck_bind_input input = {fn, call->args, 0, ib_input_types(fn, call, &view),
                                 fn->positional, fn->defaults, &group->bind};
     if (!input.types) return 0;
@@ -164,6 +164,7 @@ static aggregate_call get_group(ib_call *call) {
 static int32_t aggregate_update(ib_call *call) {
     if (!call->count) return 1;
     aggregate_call ctx = get_group(call);
+    if (ib_duck_null_default(ctx.fn)) return 1;
     if (!ib_duck_input(call, ctx.fn, &ctx.args)) return 0;
 
     ctx.rows = &ctx.state;

@@ -30,6 +30,39 @@ duckdb::DatabaseInstance &start(void *loader, const char *name) {
     return db;
 }
 
+// A package with its own ConnectionManager sees the guard in the registry.
+// Dispatch that callback on a real client, then use the imported query API
+// to exercise its registered transaction state without linking DuckDB.
+std::string guarded_query(duckdb::DatabaseInstance &db, duckdb::Connection &connection) {
+    using Shared = std::shared_ptr<void>;
+    auto manager = static_cast<char *>(pointer(&db, legacy ? 1600 : 1656));
+    auto owner = std::atomic_load(reinterpret_cast<Shared *>(manager + 48));
+    auto &hooks = *reinterpret_cast<std::vector<Shared> *>(static_cast<char *>(owner.get()) + 232);
+    auto guard = std::static_pointer_cast<duckdb::ExtensionCallback>(hooks.at(0));
+    auto &client = *connection.context;
+    guard->OnConnectionOpened(client);
+    auto result = connection.Query("select 1");
+    guard->OnConnectionClosed(client);
+    if (!result || !result->HasError() || result->RowCount() || result->GetError() != private_error)
+        throw std::runtime_error("expected a failed private query result");
+    std::fprintf(stderr, "graph guarded %p\n", static_cast<void *>(&client));
+    return result->GetError();
+}
+
+void check_recovery(duckdb::DatabaseInstance &db) {
+    std::weak_ptr<void> previous;
+    {
+        duckdb::Connection guarded(db);
+        previous = *reinterpret_cast<std::weak_ptr<void> *>(guarded.context.get());
+        guarded_query(db, guarded);
+    }
+    if (!previous.expired()) throw std::runtime_error("private client retained after query failure");
+    duckdb::Connection healthy(db);
+    if (healthy.Query("select * from range(3)")->RowCount() != 3)
+        throw std::runtime_error("query failed on subsequent connection");
+    std::fprintf(stderr, "graph recovered %p\n", static_cast<void *>(healthy.context.get()));
+}
+
 void consume(void *loader, const char *name) {
     auto &db = start(loader, name);
     if (!db.ExtensionIsLoaded("CppHooks")) throw std::runtime_error("missing explicit dependency");
@@ -52,6 +85,7 @@ void consume(void *loader, const char *name) {
     duckdb::Connection client(db);
     std::fprintf(stderr, "graph client %p\n", static_cast<void *>(client.context.get()));
     if (!std::strcmp(name, "cpppartial")) throw StartupError{};
+    if (!std::strcmp(name, "cppguard")) throw std::runtime_error(guarded_query(db, client));
 }
 }
 
@@ -63,6 +97,7 @@ extern "C" __attribute__((visibility("default"))) void cpphooks_duckdb_cpp_init(
     fn->execute = [&db](Chunk &in, ExpressionState &, Vector &out) {
         for (Index i = 0; i < in.count; ++i) {
             auto n = in.columns.at(0).get<Number>(i);
+            if (n == -43) check_recovery(db);
             if (n == -42 && !retained) {
                 retained = std::make_unique<duckdb::Connection>(db);
                 std::fprintf(stderr, "graph retained %p\n", static_cast<void *>(retained->context.get()));
@@ -83,4 +118,8 @@ extern "C" __attribute__((visibility("default"))) void cpppartial_duckdb_cpp_ini
 
 extern "C" __attribute__((visibility("default"))) void cpprejected_duckdb_cpp_init(void *loader) {
     consume(loader, "cpprejected");
+}
+
+extern "C" __attribute__((visibility("default"))) void cppguard_duckdb_cpp_init(void *loader) {
+    consume(loader, "cppguard");
 }

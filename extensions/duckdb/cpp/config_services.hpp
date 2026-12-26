@@ -60,11 +60,16 @@ struct ParserHook {
 static_assert(sizeof(ParserHook) == 40);
 void run_load_hooks(Module &, const std::function<void()> &);
 std::vector<std::shared_ptr<void>> connection_hooks(Module &);
+// The worker runs one request at a time. Detect private query errors
+// swallowed by an extension before it returned to the worker.
+uint64_t private_query_attempts();
 void add_callback(Module &, std::shared_ptr<void>);
 void add_parser(Module &, ParserHook);
 void add_setting(Module &, const std::string &, Option);
+std::vector<std::pair<std::string, Option>> registered_settings(Module &);
 bool read_option(Module &, const std::string &, Option &);
-void set_option(Module &, void *client, const Option &, uint8_t scope, const Value *value);
+void set_option(Module &, void *client, const Option &, uint8_t scope, const Value *value,
+                const std::function<void(uint8_t, const Value *)> &prepare = {});
 
 std::shared_ptr<void> make_config_services(Module &);
 void check_config_services(Module &, void *services);

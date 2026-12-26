@@ -8,15 +8,21 @@
 
 namespace ibcpp {
 Literals::Literals(const Module &module, const Function &fn, const ib_call &call) {
-    if (!call.other) return;
-    mask = at<uint64_t>(call.other);
-    if (!mask) return;
-    if (!call.count || !call.args || call.argc != fn.args.size() || call.argc > IB_MAX_ARGS || (mask >> call.argc))
+    if (call.other) mask = at<uint64_t>(call.other);
+    auto n = fn.args.size();
+    if (!mask && (fn.desc.kind != IB_SCALAR || call.argc >= n || fn.defaults.empty())) return;
+    if (!call.count || (call.argc && !call.args) || call.argc > n || n > IB_MAX_ARGS || (mask >> call.argc))
         throw std::runtime_error("invalid C++ scalar literal mask");
-    values.resize(call.argc);
+    values.resize(n);
     for (size_t i = 0; i < call.argc; ++i) {
         if (!get(i)) continue;
         values[i] = make_value(argument_type(module, fn, i, call), call.args[i]);
+    }
+    for (size_t i = call.argc; i < n; ++i) {
+        if (i >= fn.defaults.size() || !fn.defaults[i]) throw std::runtime_error("missing C++ scalar argument");
+        mask |= UINT64_C(1) << i;
+        values[i] = copy_value(fn.defaults[i]);
+        if (values[i].is_null) values[i].type = argument_type(module, fn, i, call);
     }
 }
 
