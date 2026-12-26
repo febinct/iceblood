@@ -25,6 +25,8 @@ priv enum Conflict {
 priv enum FieldIds { None, Auto, Given { ids: Vec<(str, i32)> } }
 
 priv struct CopyPlan {
+    /// A registered format receives one path and owns the file.
+    priv native: Option<u64> = .None,
     /// As in DuckDB, files are such that any reader can take them.
     priv opt: pqwrite.Options = pqwrite.Options { codec: .Snappy, deltas: false, group_rows: GROUP_ROWS },
     /// Chunks with a dictionary get a Bloom filter unless told otherwise, as DuckDB's do.
@@ -70,7 +72,7 @@ fn CopyPlan.many(p: CopyPlan) -> bool { p.parts.len() > 0 || p.sorted || p.sprea
 
 priv fn makes_many(p: CopyPlan) -> bool { p.many() }
 
-priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
+priv fn copy_plan(c: sql.CopyTo, text: str, extensions: Vec<extension.Function> = []) -> CopyPlan fails { Error } {
     let p = CopyPlan {}
     let named: bool = false
     if c.open is .Some(_) { fail said("the file of COPY can only be a parameter in a statement after PREPARE") }
@@ -92,7 +94,12 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
             p.text = .Some(exec.TextPlan.for_blobs(low))
             p.ending = "blob"
         }
-        _ => fail .Unsupported { what: "COPY with FORMAT $format" },
+        _ => {
+            p.native = .Some(copy_address(extensions, format)?)
+            if c.to.len() == 0 { fail said("COPY needs a file's name") }
+            if low.starts_with("http://") || low.starts_with("https://") { fail .Unsupported { what: "writing to a web server" } }
+            return p
+        }
     }
     for o in c.options {
         if o.name == "format" { continue }
@@ -338,11 +345,25 @@ priv fn with_target(c: sql.CopyTo, text: str, known: Vec<exec.Ex>, mut lake: Lak
     let out: sql.CopyTo = c.clone()
     let .Some(e) = c.open.clone() else { return out }
     if e is .Parameter { .. } { return out }
-    let a: Answer = constant_answer(e, "VARCHAR", text, known, mut lake, pool)?
-    if a.rows() != 1 || !a.column(0).has(0) { fail said("the name of COPY's file is null") }
-    out.to = a.show(0, 0)
+    out.to = copy_path(e, text, known, mut lake, pool)?
     out.open = .None
     out
+}
+
+priv fn copy_path(e: sql.Expr, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, from: bool = false) -> str
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if e is .Text { value } { return value.clone() }
+    if from {
+        let b: Binder = new_binder([], known)
+        let arg = option_value(mut b, e) catch { x => fail located(text, x) }
+        if !(arg.typ is .Text | .Null) { fail said("COPY FROM needs a file name as text") }
+        if arg.op == .Const { return arg.s.clone() }
+    }
+    let a: Answer = constant_answer(e, "VARCHAR", text, known, mut lake, pool)?
+    defer a.close()
+    if a.rows() != 1 || !a.column(0).has(0) { fail said("the name of COPY's file is null") }
+    a.show(0, 0)
 }
 
 /// Writes the files of `c`. Its answer is that of the query which comes back, with the steps and scans that it took.
@@ -350,7 +371,8 @@ priv fn copy_files(j: Job, given: sql.CopyTo, mut lake: Lake, pool: objstore.Poo
     may_open(lake)?
     let c: sql.CopyTo = with_target(given, j.text, j.known, mut lake, pool)?
     check_external_path(lake, c.to)?
-    let p: CopyPlan = copy_plan(c, j.text)?
+    let p: CopyPlan = copy_plan(c, j.text, lake.extensions)?
+    if p.native is .Some(address) { return copy_to_extension(j, c, address, mut lake, pool)? }
     let q: Prepared = prepare_query(c.query, j.text, j.known, mut lake, pool, scan.ScanOptions {}, p.text is .None)?
     // As the query has them, not as texts of a given format.
     let columns: Option<str> = if p.types_back { .Some(columns_told(q.statement)) } else { .None }

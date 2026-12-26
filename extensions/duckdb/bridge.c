@@ -1,11 +1,18 @@
 // The unstable DuckDB 2.0 C API, hosted by an ordinary Iceblood extension.
 #include "bridge.h"
+#include "arrow.h"
+#include "callbacks.h"
+#include "config.h"
+#include "copy.h"
+#include "files.h"
+#include "packed.h"
 #include "tables.h"
 #include "types.h"
 #include "vectors.h"
 
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -197,12 +204,19 @@ typedef struct definition {
     duckdb_v2_identifier_t parameters[IB_MAX_DYNAMIC_ARGS];
     ib_duck_table scan;
     struct _duckdb_v2_table_function table;
+    struct _duckdb_v2_macro_function macro;
+    struct _duckdb_v2_multi_file_function multi_file;
+    char *single_file, *reader_type, *extension;
+    char *body;
+    bool table_macro;
     struct _duckdb_v2_scalar_function scalar;
     struct _duckdb_v2_aggregate_function aggregate;
     struct _duckdb_v2_function_signature signature;
     struct _duckdb_v2_function_docs docs;
     char *name;
-    bool registered;
+    bool registered, borrowed, kwargs;
+    logical *varargs;
+    ib_duck_function *arities;
     const char *skipped;
 } definition;
 
@@ -221,12 +235,29 @@ struct _duckdb_extension_info {
     struct _duckdb_v2_context context;
     struct _duckdb_v2_factory factory;
     duckdb_ext_api_v2 api;
-    bool requested, loading, has_table;
+    ib_duck_config settings;
+    ib_duck_copy *copies;
+    struct _duckdb_v2_file_system file_system;
+    const ib_host *host;
+    bool requested, loading;
     definition *definitions;
     ib_function *functions;
     size_t alias_count;
     logical *aliases[1024];
 };
+
+ib_duck_copy **ib_duck_copy_list(module_handle m) {
+    return m && m->loading ? &m->copies : NULL;
+}
+
+duckdb_v2_file_system_handle ib_duck_file_system(duckdb_v2_context_handle context) {
+    module *m = context ? context->internal_ptr : NULL;
+    return m ? &m->file_system : NULL;
+}
+
+ib_duck_config *ib_duck_settings(module_handle m) {
+    return m ? &m->settings : NULL;
+}
 
 logical *ib_lookup_alias(factory_handle factory, const duckdb_v2_str *name) {
     module *m = factory->internal_ptr;
@@ -299,10 +330,13 @@ static DUCKDB_V2_ERROR extension_register_custom_type(module_handle m, custom_ha
     return OK;
 }
 
+factory_handle ib_duck_context_factory(duckdb_v2_context_handle ctx) {
+    module *m = ctx ? ctx->internal_ptr : NULL;
+    return m ? &m->factory : NULL;
+}
+
 static DUCKDB_V2_ERROR context_get_factory(duckdb_v2_context_handle ctx, factory_handle *out, error_handle *err) {
-    if (!ctx || !out) return ib_duck_error(err, "invalid context or factory output");
-    module *m = ctx->internal_ptr;
-    *out = &m->factory;
+    if (!out || !(*out = ib_duck_context_factory(ctx))) return ib_duck_error(err, "invalid context or factory output");
     return OK;
 }
 
@@ -326,6 +360,10 @@ static definition *create(factory_handle factory, uint64_t kind, error_handle *e
     d->next = m->definitions;
     m->definitions = d;
     d->fn.context = &m->context;
+    d->fn.defaults = d->scan.defaults;
+    d->fn.parameters = d->parameters;
+    d->macro.internal_ptr = d;
+    d->multi_file.internal_ptr = d;
     d->fn.desc.kind = kind;
     d->fn.desc.args = d->args;
     d->fn.desc.user = &d->fn;
@@ -373,8 +411,10 @@ static DUCKDB_V2_ERROR set_property(definition *d, DUCKDB_V2_FUNCTION_PROPERTY_K
         else break;
         return OK;
     case DUCKDB_V2_FUNCTION_PROPERTY_COLLATION_HANDLING:
-        if (value == DUCKDB_V2_FUNCTION_PROPERTY_COLLATION_HANDLING_PROPAGATE) return OK;
-        break;
+        if (value == DUCKDB_V2_FUNCTION_PROPERTY_COLLATION_HANDLING_IGNORE) *flags |= IB_IGNORE_COLLATION;
+        else if (value == DUCKDB_V2_FUNCTION_PROPERTY_COLLATION_HANDLING_PROPAGATE) *flags &= ~IB_IGNORE_COLLATION;
+        else break;
+        return OK;
     case DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY:
         // Iceblood always checks the return code, even for infallible functions.
         if (value == DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE ||
@@ -404,11 +444,28 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
     bool table = d->fn.desc.kind == IB_TABLE;
     bool named = kind == DUCKDB_V2_FUNCTION_PARAMETER_KIND_NAMED_ONLY;
     bool positional = kind == DUCKDB_V2_FUNCTION_PARAMETER_KIND_POSITIONAL_ONLY;
+    if (!d->fn.desc.kind && (kind != DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD || !name || !name->len))
+        return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "macros require standard parameters");
+    if (kind == DUCKDB_V2_FUNCTION_PARAMETER_KIND_POSITIONAL_VARIADIC ||
+        kind == DUCKDB_V2_FUNCTION_PARAMETER_KIND_NAMED_VARIADIC) {
+        if (value || !name || name->len >= 4096 || !ib_duck_utf8(name->ptr, name->len))
+            return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "invalid variadic parameter");
+        if (kind == DUCKDB_V2_FUNCTION_PARAMETER_KIND_NAMED_VARIADIC) {
+            if (d->kwargs) return ib_duck_error(err, "duplicate named variadic parameter");
+            d->kwargs = true;
+        } else {
+            if (d->varargs) return ib_duck_error(err, "duplicate positional variadic parameter");
+            d->varargs = ib_retain(ib_logical(type));
+            if (table) d->skipped = "variadic table parameters";
+        }
+        return OK;
+    }
     if (!named && !positional && kind != DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD)
-        return unsupported(err, "unsupported DuckDB variadic parameter");
-    // Preserve supported scans in modules which also register functions
-    // with signatures outside the scalar and aggregate binding contract.
-    if (!table && (value || named)) d->skipped = "non-table parameters with names or defaults";
+        return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "invalid parameter kind");
+    // Callers cannot override named defaults on native scalar or aggregate
+    // functions. Publish their positional form only when all defaults exist.
+    if (!table && ((value && !named) || (named && (!value || ib_logical(type)->kind == IB_ANY))))
+        d->skipped = "non-table parameters with names or defaults";
     size_t count = d->fn.desc.argc;
     if (count == (d->fn.desc.kind == IB_TABLE ? IB_MAX_DYNAMIC_ARGS : IB_MAX_ARGS)) return unsupported(err, "too many DuckDB function parameters");
     module *m = d->fn.context->internal_ptr;
@@ -419,7 +476,7 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
     if (status) return status;
     uint64_t tag = ib_logical(type)->kind == IB_ANY ? IB_ANY : ib_duck_type_id(d->fn.registry, type);
     if (!tag) return unsupported(err, "unsupported DuckDB parameter type");
-    if (value && table) {
+    if (value && (table || (named && !d->skipped))) {
         type_handle actual = NULL;
         bool same = false;
         status = m->api.duckdb_v2_value_get_logical_type(value, &actual, err);
@@ -460,7 +517,8 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
 static DUCKDB_V2_ERROR function_signature_set_return_type(signature_handle sig, type_handle type, error_handle *err) {
     definition *d = sig ? sig->internal_ptr : NULL;
     if (!d || d->registered || !type) return ib_duck_error(err, "invalid DuckDB return type");
-    uint64_t tag = ib_duck_type_id(d->fn.registry, type);
+    uint64_t tag = d->fn.desc.kind == IB_SCALAR && ib_logical(type)->kind == IB_ANY
+                       ? IB_ANY : ib_duck_type_id(d->fn.registry, type);
     if (!tag) return unsupported(err, "unsupported DuckDB return type");
     ib_release(d->fn.result);
     d->fn.result = ib_retain(ib_logical(type));
@@ -501,13 +559,17 @@ static DUCKDB_V2_ERROR add_function(module *m, definition *d, error_handle *err)
                 return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "duplicate DuckDB parameter name");
         }
     }
+    d->fn.positional = d->scan.desc.positional;
+    d->fn.positional_only = d->scan.positional_only;
+    if (d->varargs && d->fn.desc.argc != d->fn.positional)
+        d->skipped = "variadic parameters with named defaults";
     if (d->skipped) {
         d->registered = true;
         return OK;
     }
     if (d->fn.desc.kind == IB_SCALAR) {
-        if (!d->fn.exec) return ib_duck_error(err, "missing DuckDB scalar exec callback");
-        d->fn.desc.scalar = ib_duck_scalar;
+        DUCKDB_V2_ERROR status = ib_duck_scalar_prepare(&d->fn, err);
+        if (status) return status;
     } else if (d->fn.desc.kind == IB_TABLE) {
         DUCKDB_V2_ERROR status = ib_duck_table_prepare(&d->scan, &d->fn, d->parameters, err);
         if (status) return status;
@@ -516,7 +578,6 @@ static DUCKDB_V2_ERROR add_function(module *m, definition *d, error_handle *err)
         if (status) return status;
     }
     d->registered = true;
-    if (d->fn.desc.kind == IB_TABLE) m->has_table = true;
     ++m->desc.base.count;
     return OK;
 }
@@ -601,7 +662,10 @@ static DUCKDB_V2_ERROR table_function_set_projection_pushdown(table_handle h, bo
     X(table, exec) \
     X(table, partition_data) \
     X(table, partitioning) \
+    X(table, claim_batch) \
+    X(table, get_bind_info) \
     X(table, progress) \
+    X(scalar, resolve_types) \
     X(scalar, exec) \
     X(aggregate, size) \
     X(aggregate, init) \
@@ -623,10 +687,206 @@ static DUCKDB_V2_ERROR table_function_set_projection_pushdown(table_handle h, bo
 
 CALLBACKS(SET_CALLBACK)
 
+#define BIND_CALLBACKS(X) \
+    X(scalar, bind) \
+    X(scalar, init) \
+    X(aggregate, bind)
+#define SET_BIND_CALLBACK(kind, phase) \
+    static DUCKDB_V2_ERROR kind##_function_set_##phase##_callback( \
+        kind##_handle h, duckdb_v2_##kind##_function_##phase##_callback_fn callback, error_handle *err) { \
+        MUTABLE(h); \
+        d->fn.kind##_##phase = callback; \
+        return OK; \
+    }
+BIND_CALLBACKS(SET_BIND_CALLBACK)
+
+static DUCKDB_V2_ERROR copy_text(char **target, const duckdb_v2_str *text, error_handle *err) {
+    if (!text || !text->len || text->len >= 1u << 20 || !ib_duck_utf8(text->ptr, text->len) ||
+        memchr(text->ptr, 0, text->len)) return ib_duck_error(err, "invalid DuckDB registration text");
+    char *copy = malloc(text->len + 1);
+    if (!copy) return ib_duck_fail(err, DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, "cannot copy registration text");
+    memcpy(copy, text->ptr, text->len);
+    copy[text->len] = 0;
+    free(*target);
+    *target = copy;
+    return OK;
+}
+
+typedef duckdb_v2_multi_file_function_handle multi_handle;
+
+static DUCKDB_V2_ERROR multi_file_function_create(factory_handle factory, multi_handle *out, error_handle *err) {
+    if (!out) return ib_duck_error(err, "missing DuckDB multi-file function output");
+    definition *d = create(factory, IB_TABLE, err);
+    if (!d) return DUCKDB_V2_ERROR_API;
+    *out = &d->multi_file;
+    return OK;
+}
+
+static DUCKDB_V2_ERROR multi_file_function_set_name(multi_handle h, duckdb_v2_str *name, error_handle *err) {
+    MUTABLE(h);
+    return set_name(d, name, err);
+}
+
+static DUCKDB_V2_ERROR multi_file_function_set_single_file_function(multi_handle h, duckdb_v2_str *name,
+                                                                    error_handle *err) {
+    MUTABLE(h);
+    return copy_text(&d->single_file, name, err);
+}
+
+static DUCKDB_V2_ERROR multi_file_function_set_reader_type(multi_handle h, duckdb_v2_str *type, error_handle *err) {
+    MUTABLE(h);
+    return copy_text(&d->reader_type, type, err);
+}
+
+static DUCKDB_V2_ERROR multi_file_function_set_file_extension(multi_handle h, duckdb_v2_str *ext, error_handle *err) {
+    MUTABLE(h);
+    return copy_text(&d->extension, ext, err);
+}
+
+static DUCKDB_V2_ERROR multi_file_function_destroy(multi_handle *h) {
+    if (h) *h = NULL;
+    return OK;
+}
+
+static DUCKDB_V2_ERROR extension_register_multi_file_function(module_handle m, multi_handle h, error_handle *err) {
+    MUTABLE(h);
+    if (!m || !m->loading || d->fn.context != &m->context || !d->name || !d->single_file)
+        return ib_duck_error(err, "incomplete DuckDB multi-file registration");
+    duckdb_v2_str name = {d->single_file, strlen(d->single_file)};
+    for (definition *single = m->definitions; single; single = single->next) {
+        if (!single->registered || single->skipped || single->fn.desc.kind != IB_TABLE || single->scan.multi_file ||
+            !ib_duck_same_identifier(name, (duckdb_v2_str){single->name, strlen(single->name)})) continue;
+        if (single->fn.positional != 1 || (single->args[0] != IB_VARCHAR && single->args[0] != IB_ANY)) continue;
+        // Share the frozen reader, including the callback owner, until shutdown.
+        // Only the outer signature also accepts a list of path patterns.
+        d->borrowed = d->registered = true;
+        d->scan = single->scan;
+        d->fn = single->fn;
+        memcpy(d->args, single->args, sizeof(d->args));
+        d->args[0] = IB_ANY;
+        d->fn.desc.args = d->args;
+        d->fn.desc.name = d->name;
+        d->fn.desc.user = &d->scan.desc;
+        d->scan.desc.user = &d->scan;
+        d->scan.fn = &d->fn;
+        d->scan.multi_file = true;
+        d->scan.extension = d->extension;
+        d->scan.reader_type = d->reader_type ? d->reader_type : d->name;
+        ++m->desc.base.count;
+        return OK;
+    }
+    return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "missing or incompatible single-file reader");
+}
+
+typedef duckdb_v2_macro_function_handle macro_handle;
+
+static DUCKDB_V2_ERROR macro_function_create(factory_handle factory, DUCKDB_V2_MACRO_FUNCTION_TYPE kind,
+                                              macro_handle *out, error_handle *err) {
+    if (!out || (kind != DUCKDB_V2_MACRO_FUNCTION_TYPE_TABLE && kind != DUCKDB_V2_MACRO_FUNCTION_TYPE_SCALAR))
+        return ib_duck_error(err, "invalid macro type or output");
+    definition *d = create(factory, 0, err);
+    if (!d) return DUCKDB_V2_ERROR_API;
+    d->table_macro = kind == DUCKDB_V2_MACRO_FUNCTION_TYPE_TABLE;
+    *out = &d->macro;
+    return OK;
+}
+
+static DUCKDB_V2_ERROR macro_function_set_name(macro_handle h, const duckdb_v2_str *name, error_handle *err) {
+    MUTABLE(h);
+    return set_name(d, name, err);
+}
+
+static DUCKDB_V2_ERROR macro_function_set_body(macro_handle h, const duckdb_v2_str *text, error_handle *err) {
+    MUTABLE(h);
+    return copy_text(&d->body, text, err);
+}
+
+static DUCKDB_V2_ERROR macro_function_get_signature(macro_handle h, signature_handle *out, error_handle *err) {
+    MUTABLE(h);
+    if (!out) return ib_duck_error(err, "missing macro signature output");
+    *out = &d->signature;
+    return OK;
+}
+
+static DUCKDB_V2_ERROR macro_function_get_docs(macro_handle h, docs_handle *out, error_handle *err) {
+    MUTABLE(h);
+    if (!out) return ib_duck_error(err, "missing macro documentation output");
+    *out = &d->docs;
+    return OK;
+}
+
+static DUCKDB_V2_ERROR macro_function_destroy(macro_handle *h) {
+    if (h) *h = NULL;
+    return OK;
+}
+
+static bool append(ib_writer *sql, const char *text) {
+    return ib_write(sql, text, strlen(text));
+}
+
+static bool identifier(ib_writer *sql, const char *name) {
+    if (!append(sql, "\"")) return false;
+    for (; *name; ++name) {
+        if (!ib_write_u8(sql, *name) || (*name == '"' && !ib_write_u8(sql, '"'))) return false;
+    }
+    return append(sql, "\"");
+}
+
+static DUCKDB_V2_ERROR extension_register_macro_function(module_handle m, macro_handle h, error_handle *err) {
+    MUTABLE(h);
+    if (!m || !m->loading || d->fn.context != &m->context || !d->name || !d->body || d->fn.result)
+        return ib_duck_error(err, "incomplete or invalid macro registration");
+    for (idx_t i = 0; i < d->fn.desc.argc; ++i) {
+        if (d->args[i] != IB_ANY || d->scan.defaults[i]) {
+            d->skipped = "macro parameters with types or defaults";
+            d->registered = true;
+            return OK;
+        }
+    }
+    const ib_host *host = m->host;
+    if (!host || host->size < offsetof(ib_host, extract) + sizeof(host->extract) || !host->extract || !host->query)
+        return unsupported(err, "macro registration requires host SQL");
+    ib_writer sql = {0};
+    bool ok = append(&sql, "create macro ") && identifier(&sql, d->name) && append(&sql, "(");
+    for (idx_t i = 0; ok && i < d->fn.desc.argc; ++i)
+        ok = (!i || append(&sql, ", ")) && identifier(&sql, d->parameters[i].ptr);
+    if (!ok || !append(&sql, d->table_macro ? ") as table " : ") as ") || !append(&sql, d->body)) {
+        free(sql.data);
+        return ib_duck_fail(err, DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, "cannot allocate macro SQL");
+    }
+    char message[IB_ERROR_SIZE] = {0};
+    ib_query_result result = {0};
+    ok = host->extract(host->user, (const char *)sql.data, sql.size, &result, message) && result.count == 1;
+    if (result.release) result.release(result.owner);
+    if (ok) {
+        result = (ib_query_result){0};
+        ok = host->query(host->user, (const char *)sql.data, sql.size, &result, message);
+        if (result.release) result.release(result.owner);
+    }
+    free(sql.data);
+    if (!ok) return ib_duck_error(err, *message ? message : "macro must contain one statement");
+    d->registered = true;
+    return OK;
+}
+
 static void fill_api(duckdb_ext_api_v2 *api) {
     *api = defaults;
 #define INSTALL(name) api->duckdb_v2_##name = name
     INSTALL(context_get_factory);
+    INSTALL(multi_file_function_create);
+    INSTALL(multi_file_function_set_name);
+    INSTALL(multi_file_function_set_single_file_function);
+    INSTALL(multi_file_function_set_reader_type);
+    INSTALL(multi_file_function_set_file_extension);
+    INSTALL(multi_file_function_destroy);
+    INSTALL(extension_register_multi_file_function);
+    INSTALL(macro_function_create);
+    INSTALL(macro_function_set_name);
+    INSTALL(macro_function_set_body);
+    INSTALL(macro_function_get_signature);
+    INSTALL(macro_function_get_docs);
+    INSTALL(macro_function_destroy);
+    INSTALL(extension_register_macro_function);
     INSTALL(custom_type_create);
     INSTALL(custom_type_set_name);
     INSTALL(custom_type_set_base_type);
@@ -641,6 +901,11 @@ static void fill_api(duckdb_ext_api_v2 *api) {
     INSTALL(error_info_set_text);
     ib_duck_types_api(api);
     ib_duck_tables_api(api);
+    ib_duck_callbacks_api(api);
+    ib_duck_arrow_api(api);
+    ib_duck_config_api(api);
+    ib_duck_copy_api(api);
+    ib_duck_files_api(api);
     INSTALL(function_signature_add_parameter);
     INSTALL(function_signature_set_return_type);
     INSTALL(function_docs_set_description);
@@ -662,6 +927,7 @@ static void fill_api(duckdb_ext_api_v2 *api) {
     INSTALL(table_function_set_projection_pushdown);
 #define INSTALL_CALLBACK(kind, phase) INSTALL(kind##_function_set_##phase##_callback);
     CALLBACKS(INSTALL_CALLBACK)
+    BIND_CALLBACKS(INSTALL_CALLBACK)
     ib_duck_vectors_api(api);
     ib_duck_aggregates_api(api);
 }
@@ -682,17 +948,29 @@ static void close_module(void *user) {
     module *m = user;
     // Destructors can own other function builders. Keep all handles live
     // until the last extension callback and library finalizer have returned.
-    for (definition *d = m->definitions; d; d = d->next) release_user(d);
+    for (definition *d = m->definitions; d; d = d->next) {
+        if (!d->borrowed) release_user(d);
+    }
+    ib_duck_copy_release(m->copies);
+    ib_duck_config_release(&m->settings);
     if (m->library) dlclose(m->library);
+    ib_duck_copy_destroy(m->copies);
+    ib_duck_config_destroy(&m->settings);
     while (m->definitions) {
         definition *d = m->definitions;
         m->definitions = d->next;
-        for (size_t i = 0; i < d->fn.desc.argc; ++i) {
+        for (size_t i = 0; !d->borrowed && i < d->fn.desc.argc; ++i) {
             ib_release(d->fn.arguments[i]);
             ib_duck_value_destroy(&d->scan.defaults[i]);
             free((void *)d->parameters[i].ptr);
         }
         ib_release(d->fn.result);
+        free(d->single_file);
+        free(d->reader_type);
+        free(d->extension);
+        ib_release(d->varargs);
+        free(d->arities);
+        free(d->body);
         free(d->name);
         free(d);
     }
@@ -756,6 +1034,45 @@ static bool metadata(module *m, const char *path, char *error) {
     return false;
 }
 
+// Native functions have a fixed arity. Expand a variadic signature only
+// when ordinary overloads cannot collide with one of its arities. The
+// original definition owns all types, callback data and parameter names.
+static bool expand_variadic(module *m, definition *d, char *error) {
+    duckdb_v2_str name = {d->name, strlen(d->name)};
+    for (definition *other = m->definitions; other; other = other->next) {
+        if (other != d && other->registered && other->fn.desc.kind == d->fn.desc.kind &&
+            ib_duck_same_identifier(name, (duckdb_v2_str){other->name, strlen(other->name)})) {
+            d->skipped = "overloaded variadic functions";
+            --m->desc.base.count;
+            return true;
+        }
+    }
+    idx_t fixed = d->fn.positional;
+    if (fixed == IB_MAX_ARGS) return true;
+    uint64_t tag = d->varargs->kind == IB_ANY ? IB_ANY : ib_duck_type_id(&m->registry, &d->varargs->handle);
+    if (!tag) {
+        snprintf(error, IB_ERROR_SIZE, "unsupported DuckDB variadic type");
+        return false;
+    }
+    d->arities = calloc(IB_MAX_ARGS - fixed, sizeof(*d->arities));
+    if (!d->arities) {
+        snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB overloads");
+        return false;
+    }
+    for (idx_t i = fixed; i < IB_MAX_ARGS; ++i) {
+        d->args[i] = tag;
+        d->fn.arguments[i] = d->varargs;
+        d->parameters[i] = (duckdb_v2_str){"", 0};
+        ib_duck_function *fn = &d->arities[i - fixed];
+        *fn = d->fn;
+        fn->variadic = i + 1 - fixed;
+        fn->desc.argc = i + 1;
+        fn->desc.user = fn;
+        ++m->desc.base.count;
+    }
+    return true;
+}
+
 static bool load(module *m, const char *path, char *error) {
     const char *base = path ? strrchr(path, '/') : NULL;
     if (!base || path[0] == '@' || !strncmp(path, "//", 2) || strstr(path, "://")) {
@@ -796,16 +1113,29 @@ static bool load(module *m, const char *path, char *error) {
     fill_api(&m->api);
     m->context.internal_ptr = m;
     m->factory.internal_ptr = m;
+    m->file_system.internal_ptr = m;
+    if (!ib_duck_config_init(&m->settings, &m->context, &m->factory, &m->api)) {
+        snprintf(error, IB_ERROR_SIZE, "cannot initialize DuckDB configuration");
+        return false;
+    }
     ib_duck_error_slot slot = {0};
     error_handle err = ib_duck_begin(&slot);
     duckdb_v2_extension_input input = {get_api, m, &m->context, &err};
     m->loading = true;
     entry(&input);
-    m->loading = false;
+    m->loading = m->settings.loading = false;
     if (!ib_duck_finish(&(ib_call){.error = error}, &err)) return false;
+    size_t copies = ib_duck_copy_functions(m->copies, &m->context, NULL);
+    m->desc.base.count += copies;
+    for (definition *d = m->definitions; d; d = d->next) {
+        if (!d->registered || d->skipped) continue;
+        if (d->varargs && !expand_variadic(m, d, error)) return false;
+        if (d->kwargs && !d->skipped)
+            fprintf(stderr, "DuckDB partial: %s: %s: extra named arguments unavailable\n", m->name, d->name);
+    }
     for (definition *d = m->definitions; d; d = d->next) {
         if (!d->registered || !d->skipped) continue;
-        if (!m->has_table) {
+        if (!m->desc.base.count) {
             snprintf(error, IB_ERROR_SIZE, "unsupported DuckDB signature %.200s: %s", d->name, d->skipped);
             return false;
         }
@@ -820,16 +1150,25 @@ static bool load(module *m, const char *path, char *error) {
         snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB extension descriptors");
         return false;
     }
-    size_t i = m->desc.base.count;
+    size_t i = m->desc.base.count - copies;
+    if (copies) ib_duck_copy_functions(m->copies, &m->context, m->functions + i);
     for (definition *d = m->definitions; d; d = d->next) {
-        if (d->registered && !d->skipped) m->functions[--i] = d->fn.desc;
+        if (!d->registered || d->skipped || !d->fn.desc.kind) continue;
+        if (d->arities) {
+            for (idx_t n = IB_MAX_ARGS - d->fn.positional; n; --n)
+                m->functions[--i] = d->arities[n - 1].desc;
+        }
+        m->functions[--i] = d->fn.desc;
+        // The native SQL signature exposes only positional arguments for
+        // scalars and aggregates. Their bind callbacks see all defaults.
+        if (d->fn.desc.kind != IB_TABLE) m->functions[i].argc = d->fn.positional;
     }
     m->desc.base.functions = m->functions;
     return true;
 }
 
-DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
-                                                                   char error[IB_ERROR_SIZE]) {
+DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(uint64_t abi, const char *config,
+                                                                        char error[IB_ERROR_SIZE], const ib_host *host) {
     if (abi != IB_ABI_V1) {
         snprintf(error, IB_ERROR_SIZE, "unsupported Iceblood extension ABI");
         return NULL;
@@ -841,14 +1180,21 @@ DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_v1(uint64_t abi
     }
     m->desc.base = (ib_extension){.abi = abi, .size = sizeof(ib_extension), .name = m->name,
                                   .version = m->version, .user = m, .close = close_module};
+    m->host = host;
     if (!load(m, config, error)) {
         close_module(m);
         return NULL;
     }
+    m->host = NULL;
     if (m->registry.count) {
         m->desc.base.size = sizeof(m->desc);
         m->desc.type_count = m->registry.count;
         m->desc.types = m->registry.types;
     }
     return &m->desc.base;
+}
+
+DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
+                                                                   char error[IB_ERROR_SIZE]) {
+    return iceblood_extension_init_host_v1(abi, config, error, NULL);
 }

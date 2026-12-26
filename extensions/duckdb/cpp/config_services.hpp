@@ -1,5 +1,7 @@
 #pragma once
 #include "types.hpp"
+#include "loaded.hpp"
+#include <functional>
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -7,7 +9,7 @@
 
 namespace ibcpp {
 // A package's DBConfig::AddExtensionOption owns the keys and values in this
-// map. The adapter iterates the entries without recomputing Identifier hashes.
+// map. Imported APIs and package code must agree on Identifier hashing.
 struct Option {
     std::string description;
     LogicalType type;
@@ -21,7 +23,7 @@ struct Option {
 struct Settings {
     std::mutex lock;
     std::vector<std::pair<bool, Value>> settings;
-    std::unordered_map<std::string, Option> parameters;
+    std::unordered_map<std::string, Option, IdentifierHash, IdentifierEqual> parameters;
     std::atomic<uint64_t> version{0};
     ib_wide uuid{};
 
@@ -42,6 +44,27 @@ struct DisabledLogger {
     virtual void write(const char *, uint8_t, const char *) {}
     void *manager;
 };
+
+struct HookError {
+    bool set = true;
+    uint8_t type = 32; // INVALID_INPUT
+    std::string raw, message;
+    std::unordered_map<std::string, std::string> extra;
+    explicit HookError(const char *text) : raw(text), message(text) {}
+};
+static_assert(sizeof(HookError) == 128);
+struct ParserHook {
+    void (*parse)(), (*plan)(), (*override_parser)();
+    std::shared_ptr<void> info;
+};
+static_assert(sizeof(ParserHook) == 40);
+void run_load_hooks(Module &, const std::function<void()> &);
+std::vector<std::shared_ptr<void>> connection_hooks(Module &);
+void add_callback(Module &, std::shared_ptr<void>);
+void add_parser(Module &, ParserHook);
+void add_setting(Module &, const std::string &, Option);
+bool read_option(Module &, const std::string &, Option &);
+void set_option(Module &, void *client, const Option &, uint8_t scope, const Value *value);
 
 std::shared_ptr<void> make_config_services(Module &);
 void check_config_services(Module &, void *services);

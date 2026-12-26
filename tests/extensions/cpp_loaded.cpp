@@ -19,6 +19,7 @@ void check(bool patch) {
     assert(loaded.hash_function()(name) == (patch ? 969128784u : 1680172839u));
     auto info = manager.current(module);
     assert(loaded.size() == 1 && loaded.at(name) == info);
+    assert(!manager.is_loaded(name) && !manager.is_loaded("missing") && loaded.size() == 1);
     assert(at<std::string>(info.get()) == (patch ? "meta_test" : "sqlite_scanner"));
     assert(at<std::string>(info.get(), 32).empty());
     assert(!at<std::atomic<bool>>(info.get(), 112));
@@ -35,6 +36,7 @@ void check(bool patch) {
         manager.finish(module, patch ? "package description" : "");
     }
     assert(loaded.at("HELPER") == linked && !linked->install_info);
+    assert(manager.is_loaded("HELPER") && manager.is_loaded(module.path) && manager.is_loaded(name));
     assert(loaded.at(name) == info && at<std::atomic<bool>>(info.get(), 112));
     auto install = at<void *>(info.get(), 120);
     assert(install && at<uint8_t>(install) == 4);
@@ -49,6 +51,26 @@ void check(bool patch) {
     } else {
         assert(!description);
     }
+
+    // A second direct load on the same graph has independent metadata,
+    // and a pending entry never answers an ExtensionIsLoaded check.
+    auto dependency = module.name;
+    auto dependency_path = module.path;
+    module.name = "httpfs";
+    module.path = "./httpfs.duckdb_extension";
+    module.package_version = "v1";
+    auto parent = manager.current(module);
+    assert(parent != info && parent == manager.current(module));
+    assert(!manager.is_loaded("S3") && manager.is_loaded(dependency));
+    {
+        std::lock_guard<std::mutex> guard(parent->lock);
+        manager.finish(module, "parent");
+    }
+    assert(manager.is_loaded("HTTPS") && manager.is_loaded("/dir/S3.duckdb_extension"));
+    assert(manager.is_loaded("helper") && manager.is_loaded(dependency));
+    assert(parent->install_info->version == "v1" && parent->load_info->description == "parent");
+    assert(info->install_info->full_path == dependency_path && info->install_info->version == "v0.8.3");
+    assert(loaded.size() == 3);
 }
 }
 

@@ -177,6 +177,166 @@ template<bool patch> void conflicts(void *schema) {
     }
 }
 
+// A dependency can supply a declaration that a later package looks up
+// through the shared scalar/aggregate/window namespace. Only the final
+// scalar and table sets are eligible for publication.
+template<bool patch> void declarations(void *loader) {
+    auto *db = at<void *>(loader);
+    auto &module = connection_module(db);
+    auto *manager = at<void *>(db, patch ? 1712 : 1656);
+    auto *catalog = at<void *>(at<void *>(manager, 8), 392);
+    using Find = void *(*)(void *, Transaction, const Lookup &, uint8_t);
+    auto *schema = method<Find>(catalog, 9)(catalog, {}, {2, {"main"}}, 0);
+    using Create = void *(*)(void *, Transaction, Registration &);
+    using Get = void *(*)(void *, Transaction, const Lookup &);
+    auto create = method<Create>(schema, patch ? 22 : 21);
+    auto get = method<Get>(schema, patch ? 32 : 31);
+    Registration info;
+    info.path.back() = "window_and_table";
+    info.kind = 32;
+    if (module.loading_dependency) {
+        info.defs = {std::shared_ptr<Definition>(new Definition, [db](Definition *def) {
+            // This catalog-only overload dies during graph teardown.
+            auto *extensions = at<Extensions *>(db, patch ? 1760 : 1704);
+            assert(extensions->is_loaded("dependency") && extensions->is_loaded("parent"));
+            delete def;
+        })};
+        auto *entry = create(schema, {}, info);
+        assert(entry && at<uint8_t>(entry, 16) == 32);
+        assert(get(schema, {}, {32, info.path}) == entry);
+        assert(!get(schema, {}, {25, info.path}));
+        info.path.back() = "parent_replaces";
+        info.kind = 26;
+        auto def = std::make_shared<Definition>();
+        def->result = make_type(module, IB_BIGINT);
+        def->callbacks[7] = +[] {};
+        info.defs = {def};
+        assert(create(schema, {}, info));
+        return;
+    }
+    auto *window = get(schema, {}, {26, {"WINDOW_AND_TABLE"}});
+    assert(window && at<uint8_t>(window, 16) == 32 && at<Definitions>(window, 416).size() == 1);
+    assert(at<std::string>(window, 72) == "dependency");
+    using Visit = std::function<void(char &)>;
+    int count = 0;
+    method<void (*)(void *, uint8_t, const Visit &)>(schema, 19)(schema, 26, [&](char &e) {
+        if (&e == window) ++count;
+    });
+    assert(count == 1);
+    info.kind = 26;
+    info.conflict = 3;
+    fails([&] { create(schema, {}, info); }, "conflicting");
+    info.kind = 25;
+    auto table = std::make_shared<Definition>();
+    table->callbacks[0] = table->callbacks[5] = +[] {};
+    info.defs = {table};
+    assert(create(schema, {}, info));
+    info.kind = 26;
+    info.path.back() = "parent_replaces";
+    auto def = std::make_shared<Definition>();
+    def->result = make_type(module, IB_INTEGER);
+    def->callbacks[7] = +[] {};
+    info.defs = {def};
+    assert(!create(schema, {}, info));
+    assert(at<Definitions>(get(schema, {}, {26, info.path}), 416) == info.defs);
+
+    auto *minus = get(schema, {}, {26, {"-"}});
+    assert(minus && !get(schema, {}, {25, {"-"}}));
+    assert(!get(schema, {}, {26, {"unknown_operator"}}));
+    at<Definitions>(minus, 416).push_back(def);
+    assert(at<Definitions>(get(schema, {}, {26, {"-"}}), 416) == info.defs);
+    auto text = make_type(module, IB_VARCHAR);
+    for (auto name : {"STRPTIME", "Try_Strptime"}) {
+        auto *parse = get(schema, {}, {26, {name}});
+        assert(parse && !get(schema, {}, {25, {name}}));
+        auto &defs = at<Definitions>(parse, 416);
+        assert(defs.size() == 2);
+        for (size_t i = 0; i < defs.size(); ++i) {
+            auto *raw = defs[i].get();
+            const auto &params = at<std::vector<Param>>(raw, 128);
+            assert(params.size() == 2 && params[0].type == text);
+            if (i) assert(params[1].type.id() == 101 && params[1].type.child() == text);
+            else assert(params[1].type == text);
+            assert(at<LogicalType>(raw, 168) == make_type(module, IB_TIMESTAMP));
+            assert(!at<std::function<void()>>(raw, 184) && !at<void *>(raw, 232));
+        }
+        defs[0] = def;
+    }
+}
+
+template<bool patch> void shared_catalog() {
+    Module m;
+    m.version = patch ? "v2.0.1" : "v2.0.0";
+    m.name = "dependency";
+    m.loading_dependency = true;
+    load_catalog(m, declarations<patch>);
+    auto *db = m.db;
+    assert(db && m.functions.empty());
+    fails([&] { load_catalog(m, declarations<patch>); }, "already loaded");
+    m.name = "parent";
+    m.loading_dependency = false;
+    load_catalog(m, declarations<patch>);
+    assert(m.db == db && m.functions.size() == 2 && m.shapes.empty());
+    assert(m.functions[0]->name == "parent_replaces" && m.functions[0]->desc.result == IB_INTEGER);
+    assert(m.functions[1]->name == "window_and_table" && m.functions[1]->desc.kind == IB_TABLE);
+    fails([&] { load_catalog(m, declarations<patch>); }, "read-only");
+}
+
+int live_coordinates;
+struct Coordinate {
+    virtual ~Coordinate() { --live_coordinates; }
+    uint64_t oid = 1;
+    uint8_t kind = 10;
+    void *set = nullptr;
+    std::string name;
+    bool flags[3]{};
+    std::string extension;
+    uint64_t timestamp = 1;
+
+    explicit Coordinate(std::string name) : name(std::move(name)) { ++live_coordinates; }
+};
+
+struct Generator {
+    virtual ~Generator() = default;
+    void *catalog;
+    std::atomic<bool> complete{false};
+    int calls = 0;
+    virtual std::unique_ptr<Coordinate> by_client(void *, const std::string &) { assert(false); return {}; }
+    virtual std::unique_ptr<Coordinate> by_transaction(Transaction, const std::string &name) {
+        ++calls;
+        if (name == "unknown") return {};
+        return std::make_unique<Coordinate>(name);
+    }
+    virtual std::vector<std::string> names() { return {"EPSG:3857", "EPSG:4326"}; }
+    virtual bool serialized() const { return false; }
+};
+
+template<bool patch> void coordinates(void *schema) {
+    // Match a statically linked SetDefaultGenerator on the eleventh set.
+    auto *set = static_cast<char *>(schema) + 1392;
+    auto *source = new Generator;
+    source->catalog = at<void *>(set);
+    assert(source->catalog == at<void *>(schema, 256));
+    {
+        std::lock_guard<std::mutex> lock(at<std::mutex>(set, 8));
+        at<std::unique_ptr<Generator>>(set, 104).reset(source);
+    }
+    using Get = void *(*)(void *, Transaction, const Lookup &);
+    auto get = method<Get>(schema, patch ? 32 : 31);
+    assert(!get(schema, {}, {10, {"unknown"}}));
+    auto *entry = static_cast<Coordinate *>(get(schema, {}, {10, {"EPSG:4326"}}));
+    assert(entry && entry->set == set && !entry->timestamp);
+    assert(get(schema, {}, {10, {"epsg:4326"}}) == entry);
+    assert(source->calls == 2 && live_coordinates == 1);
+    using Visit = std::function<void(Coordinate &)>;
+    std::vector<std::string> names;
+    method<void (*)(void *, Transaction, uint8_t, const Visit &)>(schema, 18)(schema, {}, 10,
+        [&](Coordinate &entry) { names.push_back(entry.name); });
+    assert((names == std::vector<std::string>{"EPSG:3857", "EPSG:4326"}));
+    assert(source->complete && live_coordinates == 2);
+    assert(!get(schema, {}, {10, {"absent"}}) && source->calls == 3);
+}
+
 using Keys = std::unordered_map<std::string, uint64_t>;
 void *cache(void *db, bool patch) { return at<void *>(db, patch ? 1896 : 1840); }
 
@@ -199,6 +359,7 @@ template<bool patch> void install(void *loader) {
     using Rule = uint8_t (*)(void *, uint8_t);
     assert(method<Rule>(catalog, patch ? 43 : 42)(catalog, 1) == 0);
     conflicts<patch>(schema);
+    coordinates<patch>(schema);
     assert(!find(catalog, {}, {2, {"other"}}, 1));
     fails([&] { find(catalog, {}, {2, {"other"}}, 0); }, "schema");
     fails([&] { find(catalog, {}, {26, {"main"}}, 0); }, "invalid");
@@ -238,7 +399,7 @@ template<bool patch> void install(void *loader) {
     assert(bytes);
     heap->free(heap->private_data, bytes, 32);
     assert(method<void *(*)(void *)>(buffers, 38)(buffers) == db);
-    fails([&] { method<void (*)(void *)>(buffers, 36)(buffers); }, "buffer management");
+    fails([&] { method<void (*)(void *)>(buffers, 39)(buffers); }, "buffer management");
 
     auto *provider = at<std::shared_ptr<void>>(db, patch ? 1680 : 1624).get();
     assert(!method<bool (*)(void *)>(provider, 3)(provider));
@@ -522,13 +683,15 @@ void check(bool patch) {
         owner = m.catalog;
         assert(!owner.expired());
     }
-    assert(owner.expired() && files.expired() && destroyed == before + 1);
+    assert(owner.expired() && files.expired() && destroyed == before + 1 && !live_coordinates);
 }
 }
 
 int main() {
     check(false);
     check(true);
+    shared_catalog<false>();
+    shared_catalog<true>();
     cast_values<OldCast>(false);
     cast_values<NewCast>(true);
     user_catalog(false);

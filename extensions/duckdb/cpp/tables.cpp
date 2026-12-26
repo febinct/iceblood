@@ -391,7 +391,12 @@ template<bool open> int32_t start(ib_call *call) {
 }
 
 int32_t fetch(ib_call *call) {
-    return guarded(call, [&] { (*static_cast<Cursor **>(call->state))->fetch(*call); });
+    auto *cursor = *static_cast<Cursor **>(call->state);
+    auto status = guarded(call, [&] { cursor->fetch(*call); });
+    // The cursor outlives this call and the error buffer. Preserve the
+    // failure for the state callbacks run after the scan objects are gone.
+    if (!status) cursor->context.fail(call->error);
+    return status;
 }
 
 int32_t close_cursor(ib_call *call) {

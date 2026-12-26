@@ -149,7 +149,9 @@ struct Aggregate {
             tags.push_back(call.args ? call.args[i].type : fn.args[i]);
         auto &cb = bound.callbacks;
         if (cb.bind) {
-            expression = std::make_unique<Expression>(m, fn, call);
+            // A fixed bind can survive until unload. An ANY bind can survive
+            // several guarded updates. Neither owns the executing query.
+            expression = std::make_unique<Expression>(m, fn, call, Context::Role::bind);
             auto &children = expression->children();
             BindInput input{expression->client(), &bound.signature.simple, &children, nullptr, &bound};
             data = cb.bind(&input);

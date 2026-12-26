@@ -27,6 +27,9 @@ duckdb_type ib_duck_decimal_storage(duckdb_logical_type type);
 duckdb_logical_type ib_duck_entry(duckdb_logical_type map);
 duckdb_value ib_duck_value(const ib_registry *registry, const ib_vector *arg, duckdb_type expected);
 
+duckdb_value ib_duck_clone_value(duckdb_value src);
+void ib_duck_destroy_value(duckdb_value *handle);
+
 /* Borrowed handles. A map has two members and twice as many children as
    entries, alternating keys and values. */
 idx_t ib_duck_members(duckdb_logical_type type);

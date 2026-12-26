@@ -29,6 +29,9 @@ in `call.other` during each callback. Bit `i` identifies a bound constant, inclu
 The mask survives parallel batch splits. A clear bit gives no guarantee about the argument, even
 if the batch has only one row or every value is equal.
 
+Set `IB_IGNORE_COLLATION` on scalars or aggregates that compare raw bytes. Each argument can
+then have a different collation, and VARCHAR results have no collation.
+
 Aggregates support GROUP BY, grouping sets and FILTER. DISTINCT, ORDER BY within the aggregate and OVER are rejected.
 Empty groups receive an initialized state to finalize. Grouped aggregation can sort and spill the input rows.
 Live callback states remain in memory.
@@ -64,6 +67,29 @@ shows how to retain a result while a table cursor is open.
   vectors belong to the result. Call `release(owner)` exactly once when set, including on error.
   Results are materialized in memory, with room reserved for copies and the same limits on
   vector values, columns and type descriptors as native calls.
+
+## Replacement scans and COPY
+
+An `IB_REPLACEMENT` entry runs during binding when a table name could not be resolved.
+Existing tables, views and CTEs take precedence. Iceblood calls the registered handlers in
+load order with the original name as a VARCHAR. A NULL result declines the name. Otherwise
+return one call to a registered table function with constant arguments, up to 1 MiB. SQL
+statements, subqueries and expressions referring to the outer row are invalid. Aliases and
+column names on the original reference still apply.
+
+An `IB_COPY` entry names a format. Use `COPY (SELECT ...) TO 'file' (FORMAT name)` or
+`COPY table FROM 'file' (FORMAT name)`. The [C fixture](../tests/extensions/native_copy.c)
+shows both directions. Init receives an `ib_copy` with the path, schema, direction and
+scalar options in name order. Bare options are true. Quote text to distinguish it from
+numeric or boolean options. All pointers in that descriptor are borrowed during init.
+
+COPY TO passes input batches of up to 2,048 rows. COPY FROM supplies writable output vectors.
+Return the number of rows in `count`, including zero at EOF. Iceblood inserts the rows using
+the target table's defaults, constraints and transaction. A registered reader cannot be
+replayed automatically after a commit conflict. Finalize runs on success, including empty
+files. Destroy runs after every successful init. Writers must clean up partial files on
+failure. Registered formats require external access and a writable session, and cannot run
+through nested SQL.
 
 ## Native types
 
@@ -251,13 +277,29 @@ which determines the entry point. Verify the binary in the matching DuckDB insta
 The adapter accepts packaged `C_STRUCT_UNSTABLE` v2 extensions matching the host platform and the adapter's header
 version. Table parameters may be positional only, named only or both. A default value must already
 have its declared type. The adapter accepts partition and progress declarations but does not use
-them to schedule scans. Scalar and aggregate parameters are positional. In a module with tables,
-the adapter skips scalar and aggregate signatures with named-only parameters or defaults
-and prints a partial registration warning. ANY parameters receive the bound type. The adapter
-supports GEOMETRY, JSON, aliases with supported storage types and BLOB-to-GEOMETRY vector casts.
-Variadic parameters and scalar bind or worker initialization callbacks remain unsupported.
+them to schedule scans. ANY arguments receive the bound type. GEOMETRY, JSON, aliases with
+supported storage types and BLOB-to-GEOMETRY vector casts are supported.
+
+Scalar type resolution sees concrete types and literal arguments. Bind and worker state last
+for one Iceblood invocation. Dynamic aliases use their storage type. Aggregate bind gets
+typed references and defaults per group and cannot change the result type. Scalar and
+aggregate calls accept positional arguments, including unambiguous variadic signatures up to
+16 arguments. A named default can be omitted but cannot be overridden in SQL.
+
+Settings belong to the module. Session values shadow global values. Macros require untyped
+parameters without defaults. Multi-file readers accept paths, lists and globs and require
+matching field IDs and schemas. File callbacks support regular local files and nonrecursive
+POSIX globs. Remote files, custom search paths, rename and deletion are unavailable.
+
+The Arrow importer and exporter exchange flat scalar columns, including decimal128 and
+temporal types. Imports copy data into writable chunks and accept large and view layouts
+for UTF-8 and binary columns. Nested, dictionary and UUID layouts are unsupported.
 
 ### DuckDB stable C API v1
+
+The stable adapter supports scalar binding, folding, bind-data copies and local state.
+Bindings last for one Iceblood invocation across its DuckDB chunks. Replacement scans and
+COPY formats use the native callbacks above.
 
 Connections can run batches through `duckdb_query`, fetch chunks, read individual values
 and append rows. Extract statements separately to prepare each after the preceding statements
@@ -302,9 +344,30 @@ make -C extensions/duckdb/cpp
 
 The 2.0.1 community build of `poached` returns four tokens at byte positions 0, 7, 9 and 14.
 Keep the original package filename. Install `duckcpp.so` and `duckcpp-worker` from the same build
-in the same directory. Each package runs in its own Iceblood helper process. Iceblood plans and
+in the same directory. Each `--extension` group runs in its own Iceblood helper process. Iceblood plans and
 executes the SQL. The helper calls the package's native code and exchanges batched values with
 Iceblood over a private socket.
+
+### Explicit dependencies
+
+List trusted packages in load order, separated by semicolons, with the C++ parent last.
+Quote the whole argument in a shell. For example, to load Delta with Parquet, run
+
+```sh
+./iceblood --no-init \
+  --extension './target/duckcpp.so=/path/to/parquet.duckdb_extension;/path/to/delta.duckdb_extension' \
+  "select * from delta_scan('/path/to/table')"
+```
+
+The group shares a worker and a catalog. Use the same platform and DuckDB patch release
+throughout. Duplicate names and version mismatches fail before initialization. Loading a
+package does not authorize downloads or a search for adjacent libraries.
+
+For a C v2 dependency such as Avro in 2.0.1, use
+`capi:/path/to/adapter.so=/path/to/avro.duckdb_extension` as one entry in the list. C
+functions are visible to Iceblood SQL. They have no private C++ catalog objects. Mixed
+groups require compatible nested type registries. Load the C adapter separately for COPY
+or macros that need the SQL host. Partial registration warnings apply to the group.
 
 **Load only trusted packages.** The helper inherits your permissions. It isolates process faults
 but provides no sandbox or signature verification. A worker that exits unexpectedly fails the
@@ -334,6 +397,14 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   a handle or extended glob result stays alive until worker exit, even after unregistration.
   Memory mapping, extended directory listings, directory changes, renames and general deletion
   are unsupported. Aborting an exclusive creation can remove the newly created file.
+- Extension observers receive load success and failure events. Worker clients invoke
+  connection and state callbacks for scalar batches, table cursors and imported SQL calls.
+  Statement callbacks require 2.0.1. A failed cursor reports rollback at close.
+- Parser caches and registered grammars are available inside the worker. Iceblood continues
+  to parse user SQL. Catalog lookups include window metadata and coordinate systems.
+  Buffer services provide bounded in-memory file reads without persistent caching or spilling.
+  Worker resource registries and codecs do not provision cloud resources or add encodings to
+  Iceblood's CSV reader.
 - Each worker tracks its loaded package, connections, function catalog and object cache.
   Each client gets its own settings, random generator and read-only catalog transaction.
   Extensions can look up schemas, tables, views and column types in the current Iceblood
@@ -389,14 +460,16 @@ DUCKDB_INCLUDE=/path/to/duckdb/src/include` with the 2.0.1 headers, or `PATCH=0`
 
 For core packages, run the signed comparison offline with a matching Python interpreter.
 The runner verifies each package and checks that the probe cannot already run in plain Iceblood.
-Keep Avro alongside Iceberg for the reference engine.
+Supply Parquet for Delta, Glue and Iceberg. Include Avro for Iceberg as well. The runner
+checks that the dependencies alone cannot answer a query meant for the parent package.
 
 ```sh
 python3 tests/extensions/cpp_core.py ./iceblood ./target/duckcpp.so --reference /path/to/python \
   --v1 ./target/duckv1.so --v2 ./target/duckv2.so /path/to/core/*.gz
 ```
 
-To check the C adapters, use DuckDB 2.0.1's Python package and headers.
+To check the C adapters, use DuckDB 2.0.1's Python package and headers. Add
+`--cpp ./target/duckcpp.so` to the first command to include mixed dependency groups.
 
 ```sh
 python3 tests/extensions/check.py ./iceblood ./target/duckdb.so /path/to/duckdb/src/include

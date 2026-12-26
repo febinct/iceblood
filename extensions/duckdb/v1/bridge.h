@@ -11,6 +11,8 @@ typedef struct {
     ib_registry *registry;
     duckdb_type args[IB_MAX_DYNAMIC_ARGS], result;
     void *extra;
+    duckdb_scalar_function_bind_t scalar_bind;
+    duckdb_scalar_function_init_t scalar_init;
     duckdb_scalar_function_t scalar;
     duckdb_aggregate_state_size size;
     duckdb_aggregate_init_t init;
@@ -24,8 +26,8 @@ typedef struct {
 } ib_duck_function;
 
 /* The first failure wins. Enter/leave bracket every call into the extension.
-   Scalar and aggregate function_info points to the definition, table
-   function_info to the active scan. */
+   Scalar function_info points to the active invocation, aggregate to
+   the definition, and table to the active scan. */
 char *ib_duck_enter(char *error);
 int32_t ib_duck_leave(char *previous);
 void ib_duck_error(const char *message);
@@ -36,6 +38,9 @@ bool ib_duck_failed(void);
 
 int32_t ib_duck_aggregate_prepare(ib_duck_function *fn);
 void ib_duck_table_prepare(ib_duck_function *fn);
+duckdb_client_context ib_duck_client_context(duckdb_connection con);
+ib_duck_function *ib_duck_copy_table(duckdb_table_function table);
+void ib_duck_release_table(ib_duck_function *fn);
 const ib_host *ib_duck_host(duckdb_connection con);
 duckdb_error_data ib_duck_error_data(duckdb_error_type type, const char *message);
 void ib_duck_arrow_api(duckdb_ext_api_v1 *api);

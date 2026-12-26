@@ -511,7 +511,7 @@ static void clear_payload(value *v) {
     free((void *)v->bytes.data);
 }
 
-static void destroy_value(duckdb_value *handle) {
+void ib_duck_destroy_value(duckdb_value *handle) {
     if (!handle || !*handle) return;
     value *v = payload(*handle);
     *handle = NULL;
@@ -651,7 +651,7 @@ static duckdb_value nested_value(duckdb_logical_type owned, duckdb_value *values
     if (map && !unique_keys(v, count)) goto fail;
     return result;
 fail:
-    destroy_value(&result);
+    ib_duck_destroy_value(&result);
     return NULL;
 }
 
@@ -669,15 +669,17 @@ static duckdb_value create_map_value(duckdb_logical_type type, duckdb_value *key
     return nested_value(ib_duck_clone_type(type), values, keys, count);
 }
 
-static duckdb_value get_child(duckdb_value parent, duckdb_type id, idx_t i) {
-    if (value_id(parent) != id) return NULL;
-    duckdb_value src = ib_duck_child(parent, i);
+duckdb_value ib_duck_clone_value(duckdb_value src) {
     if (!src) return NULL;
     value *v = new_value(ib_duck_clone_type(ib_duck_value_type(src)));
     if (!v) return NULL;
     duckdb_value result = &v->handle;
-    if (!copy_payload(v, src)) destroy_value(&result);
+    if (!copy_payload(v, src)) ib_duck_destroy_value(&result);
     return result;
+}
+
+static duckdb_value get_child(duckdb_value parent, duckdb_type id, idx_t i) {
+    return value_id(parent) == id ? ib_duck_clone_value(ib_duck_child(parent, i)) : NULL;
 }
 
 static idx_t get_list_size(duckdb_value v) { return value_id(v) == DUCKDB_TYPE_LIST ? ib_duck_children(v) : 0; }
@@ -1214,7 +1216,7 @@ static bool bind_slot(value *v, const ib_vector *arg) {
 duckdb_value ib_duck_value(const ib_registry *registry, const ib_vector *arg, duckdb_type expected) {
     if (!arg || !arg->valid) return NULL;
     uint64_t carrier = exact_leaf(expected);
-    if (carrier && carrier != arg->type) return NULL;
+    if (carrier && carrier != arg->type && ib_duck_map(expected) != arg->type) return NULL;
     duckdb_logical_type type = carrier ? ib_duck_type(expected) : ib_duck_logical(registry, arg->type);
     if (!type || ib_duck_type_id(type) != expected) {
         ib_duck_destroy_type(&type);
@@ -1224,8 +1226,8 @@ duckdb_value ib_duck_value(const ib_registry *registry, const ib_vector *arg, du
     if (!v) return NULL;
     duckdb_value result = &v->handle;
     if (!bind_slot(v, arg)) {
-        ib_duck_error("invalid or out-of-range DuckDB table argument");
-        destroy_value(&result);
+        ib_duck_error("invalid or out-of-range DuckDB function argument");
+        ib_duck_destroy_value(&result);
     }
     return result;
 }
@@ -1523,7 +1525,7 @@ void ib_duck_types_api(duckdb_ext_api_v1 *api) {
     api->duckdb_get_map_value = get_map_value;
     api->duckdb_is_null_value = ib_duck_is_null;
     api->duckdb_get_value_type = ib_duck_value_type;
-    api->duckdb_destroy_value = destroy_value;
+    api->duckdb_destroy_value = ib_duck_destroy_value;
 #define PAIR(name, ...) \
     api->duckdb_create_##name = create_##name; \
     api->duckdb_get_##name = get_##name;

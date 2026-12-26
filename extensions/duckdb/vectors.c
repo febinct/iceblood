@@ -1,5 +1,5 @@
 #include "vectors.h"
-#include "types.h"
+#include "callbacks.h"
 #include "packed.h"
 #include "geometry.h"
 #include <stdio.h>
@@ -565,20 +565,35 @@ static int32_t fail(ib_call *call, const char *message) {
     return 0;
 }
 
+typedef union { ib_wide wide; ib_interval interval; ib_string str; uint64_t word; } value_slot;
+
+static bool import_default(vector *v, value_handle value, idx_t count) {
+    value_slot slot;
+    uint8_t valid;
+    ib_vector cell = {v->tag, &slot, &valid};
+    if (!ib_duck_value_get(value, v->type, &cell)) return false;
+    for (idx_t row = 0; row < count; ++row)
+        if (!import_cell(v, row, &cell, 0)) return false;
+    return true;
+}
+
 int32_t ib_duck_input(ib_call *call, ib_duck_function *fn, duckdb_v2_data_chunk_handle *out) {
     *out = NULL;
     ib_registry view;
     const ib_registry *types = ib_input_types(fn, call, &view);
     if (!types) return 0;
-    chunk *c = new_chunk(call->argc, call->count);
+    chunk *c = new_chunk(fn->desc.argc, call->count);
     if (!c) return fail(call, "out of memory creating input chunk");
     for (idx_t i = 0; i < c->columns; i++) {
-        if (fits(&c->remaining, types, call->args[i].type, call->count)) {
-            logical *type = ib_argument(fn, types, i, &call->args[i]);
-            c->args[i] = new_vector(types, call->args[i].type, type, call->count, call->count, &c->remaining);
+        const ib_vector *arg = i < call->argc ? &call->args[i] : NULL;
+        uint64_t tag = arg ? arg->type : fn->desc.args[i];
+        if (fits(&c->remaining, types, tag, call->count)) {
+            logical *type = arg ? ib_argument(fn, types, i, arg) : ib_retain(fn->arguments[i]);
+            c->args[i] = new_vector(types, tag, type, call->count, call->count, &c->remaining);
             ib_release(type);
         }
-        if (!c->args[i] || !import_column((vector *)c->args[i], &call->args[i], call->count)) {
+        vector *v = (vector *)c->args[i];
+        if (!v || !(arg ? import_column(v, arg, call->count) : import_default(v, fn->defaults[i], call->count))) {
             ib_duck_free_chunk(&c->handle);
             return fail(call, "cannot materialize DuckDB input vector");
         }
@@ -589,8 +604,13 @@ int32_t ib_duck_input(ib_call *call, ib_duck_function *fn, duckdb_v2_data_chunk_
 
 int32_t ib_duck_output(ib_call *call, ib_duck_function *fn, duckdb_v2_vector_handle *out) {
     size_t remaining = 1u << 30;
-    if (!fits(&remaining, fn->registry, call->out->type, call->count)) return fail(call, "DuckDB output exceeds memory limit");
-    *out = new_vector(fn->registry, call->out->type, fn->result, call->count, call->count, NULL);
+    ib_registry view;
+    const ib_registry *types = fn->resolve_types ? ib_input_types(fn, call, &view) : fn->registry;
+    if (!types) return 0;
+    if (!fits(&remaining, types, call->out->type, call->count)) return fail(call, "DuckDB output exceeds memory limit");
+    logical *type = fn->resolve_types ? ib_logical(ib_duck_type(types, call->out->type)) : ib_retain(fn->result);
+    *out = new_vector(types, call->out->type, type, call->count, call->count, NULL);
+    ib_release(type);
     if (*out) ((vector *)*out)->remaining = remaining;
     if (!*out) return fail(call, "cannot allocate DuckDB output vector");
     return 1;
@@ -720,6 +740,33 @@ int32_t ib_duck_table_chunk(ib_call *call, const ib_registry *r, const ib_field 
     return 1;
 }
 
+int32_t ib_duck_copy_chunk(ib_call *call, const ib_registry *r, const ib_field *columns,
+                           logical *const *types, idx_t offset, idx_t rows, duckdb_v2_data_chunk_handle *out) {
+    chunk *c = new_chunk(call->argc, rows);
+    if (!c) return fail(call, "cannot allocate COPY chunk");
+    for (idx_t i = 0; i < c->columns; ++i) {
+        uint64_t tag = columns[i].type;
+        if (!fits(&c->remaining, r, tag, rows)) goto failure;
+        c->args[i] = new_vector(r, tag, types[i], rows, rows, &c->remaining);
+        if (!c->args[i]) goto failure;
+        for (idx_t row = 0; row < rows; ++row)
+            if (!import_cell((vector *)c->args[i], row, &call->args[i], offset + row)) goto failure;
+    }
+    *out = &c->handle;
+    return 1;
+failure:
+    ib_duck_free_chunk(&c->handle);
+    return fail(call, "cannot materialize DuckDB COPY batch");
+}
+
+bool ib_duck_chunk_matches(duckdb_v2_data_chunk_handle handle, const type_handle *types, idx_t count) {
+    chunk *c = (chunk *)handle;
+    if (!c || count != c->columns) return false;
+    for (idx_t i = 0; i < count; ++i)
+        if (!ib_same_type(((vector *)c->args[i])->type, ib_logical(types[i]))) return false;
+    return true;
+}
+
 idx_t ib_duck_chunk_size(duckdb_v2_data_chunk_handle handle) {
     chunk *c = (chunk *)handle;
     return c->columns ? storage((vector *)c->args[0])->count : c->rows;
@@ -738,8 +785,6 @@ int32_t ib_duck_table_store(ib_call *call, duckdb_v2_data_chunk_handle handle, i
     }
     return 1;
 }
-
-typedef union { ib_wide wide; ib_interval interval; ib_string str; uint64_t word; } value_slot;
 
 static DUCKDB_V2_ERROR vector_get_value(duckdb_v2_vector_handle handle, idx_t row, duckdb_v2_value_handle *out,
                                         error_slot err) {
@@ -974,7 +1019,7 @@ static DUCKDB_V2_ERROR vector_cast(factory_handle factory, duckdb_v2_vector_hand
     return DUCKDB_V2_ERROR_NONE;
 }
 
-static DUCKDB_V2_ERROR chunk_copy(duckdb_v2_factory_handle factory, duckdb_v2_data_chunk_handle handle,
+DUCKDB_V2_ERROR ib_duck_chunk_copy(duckdb_v2_factory_handle factory, duckdb_v2_data_chunk_handle handle,
                                   duckdb_v2_data_chunk_handle *out, error_slot err) {
     chunk *src = (chunk *)handle;
     if (!factory || !src || !out) return invalid(err, "factory, chunk and copy result required");
@@ -1062,6 +1107,19 @@ static DUCKDB_V2_ERROR chunk_clear(duckdb_v2_data_chunk_handle handle, error_slo
     return DUCKDB_V2_ERROR_NONE;
 }
 
+DUCKDB_V2_ERROR ib_duck_scan_chunk(duckdb_v2_data_chunk_handle source, duckdb_v2_data_chunk_handle target,
+                                   error_slot err) {
+    DUCKDB_V2_ERROR status = chunk_clear(target, err);
+    if (status || !source) return status;
+    chunk *src = (chunk *)source, *dst = (chunk *)target;
+    idx_t rows = ib_duck_chunk_size(source);
+    for (idx_t i = 0; i < src->columns; ++i) {
+        if (!copy_column((vector *)dst->args[i], (vector *)src->args[i], rows))
+            return no_memory(err, "cannot scan DuckDB COPY batch");
+    }
+    return DUCKDB_V2_ERROR_NONE;
+}
+
 static DUCKDB_V2_ERROR chunk_destroy(duckdb_v2_data_chunk_handle *handle) {
     if (handle) {
         if (*handle && !((chunk *)*handle)->owned) return DUCKDB_V2_ERROR_API;
@@ -1072,7 +1130,7 @@ static DUCKDB_V2_ERROR chunk_destroy(duckdb_v2_data_chunk_handle *handle) {
 }
 
 typedef struct {
-    ib_duck_function *fn;
+    ib_duck_scalar_state state;
     duckdb_v2_data_chunk_handle args;
     duckdb_v2_vector_handle result;
 } scalar_call;
@@ -1081,14 +1139,19 @@ typedef duckdb_v2_scalar_function_exec_info_handle exec_info;
 
 static DUCKDB_V2_ERROR exec_user(exec_info info, void **data, error_slot err) {
     if (!info || !data) return invalid(err, "scalar info and user data result required");
-    *data = ((scalar_call *)info->internal_ptr)->fn->user.ptr;
+    *data = ((scalar_call *)info->internal_ptr)->state.fn->user.ptr;
     return DUCKDB_V2_ERROR_NONE;
 }
 
-/* Functions with bind or worker-local init callbacks are refused at registration. */
-static DUCKDB_V2_ERROR exec_no_data(exec_info info, void **data, error_slot err) {
-    if (!info || !data) return invalid(err, "scalar info and data result required");
-    *data = NULL;
+static DUCKDB_V2_ERROR exec_bind(exec_info info, void **data, error_slot err) {
+    if (!info || !data) return invalid(err, "scalar info and bind data result required");
+    *data = ((scalar_call *)info->internal_ptr)->state.bind.ptr;
+    return DUCKDB_V2_ERROR_NONE;
+}
+
+static DUCKDB_V2_ERROR exec_init(exec_info info, void **data, error_slot err) {
+    if (!info || !data) return invalid(err, "scalar info and init data result required");
+    *data = ((scalar_call *)info->internal_ptr)->state.local.ptr;
     return DUCKDB_V2_ERROR_NONE;
 }
 
@@ -1103,9 +1166,9 @@ static DUCKDB_V2_ERROR exec_arg_count(exec_info info, idx_t *fixed, idx_t *varia
                                       error_slot err) {
     if (!info) return invalid(err, "scalar info required");
     scalar_call *ctx = info->internal_ptr;
-    if (fixed) *fixed = ctx->fn->desc.argc;
-    if (variadic) *variadic = 0;
-    if (named) *named = 0;
+    if (fixed) *fixed = ctx->state.fn->positional;
+    if (variadic) *variadic = ctx->state.fn->variadic;
+    if (named) *named = ctx->state.fn->desc.argc - ctx->state.fn->positional - ctx->state.fn->variadic;
     if (kwargs) *kwargs = 0;
     return DUCKDB_V2_ERROR_NONE;
 }
@@ -1122,17 +1185,19 @@ static DUCKDB_V2_ERROR exec_result(exec_info info, duckdb_v2_vector_handle *out,
 }
 
 int32_t ib_duck_scalar(ib_call *call) {
-    scalar_call ctx = {.fn = call->user};
-    if (!ib_duck_input(call, ctx.fn, &ctx.args)) return 0;
-    if (!ib_duck_output(call, ctx.fn, &ctx.result)) {
-        ib_duck_free_chunk(ctx.args);
-        return 0;
-    }
+    ib_duck_function *fn = call->user;
+    scalar_call ctx = {.state.fn = fn};
+    int32_t ok = 0;
+    if (!ib_duck_scalar_start(call, &ctx.state) || !ib_duck_input(call, fn, &ctx.args) ||
+        !ib_duck_output(call, fn, &ctx.result)) goto done;
     struct _duckdb_v2_scalar_function_exec_info info = {&ctx};
     ib_duck_error_slot slot = {0};
     duckdb_v2_error_info_handle error = ib_duck_begin(&slot);
-    ctx.fn->exec(&info, ctx.fn->context, &error);
-    int32_t ok = ib_duck_finish(call, &error) && ib_duck_store(call, ctx.result);
+    fn->exec(&info, fn->context, &error);
+    ok = ib_duck_finish(call, &error) && ib_duck_store(call, ctx.result);
+done:
+    ib_duck_release_data(ctx.state.local);
+    ib_duck_release_data(ctx.state.bind);
     ib_duck_free_vector(ctx.result);
     ib_duck_free_chunk(ctx.args);
     return ok;
@@ -1143,7 +1208,7 @@ void ib_duck_vectors_api(duckdb_ext_api_v2 *api) {
     api->duckdb_v2_validate_utf8 = validate_utf8;
     api->duckdb_v2_data_chunk_create = chunk_create;
     api->duckdb_v2_data_chunk_destroy = chunk_destroy;
-    api->duckdb_v2_data_chunk_copy = chunk_copy;
+    api->duckdb_v2_data_chunk_copy = ib_duck_chunk_copy;
     api->duckdb_v2_data_chunk_clear = chunk_clear;
     api->duckdb_v2_data_chunk_get_capacity = chunk_capacity;
     api->duckdb_v2_data_chunk_get_size = chunk_size;
@@ -1167,8 +1232,8 @@ void ib_duck_vectors_api(duckdb_ext_api_v2 *api) {
     api->duckdb_v2_vector_set_size = set_size;
     api->duckdb_v2_scalar_function_exec_get_arg = exec_arg;
     api->duckdb_v2_scalar_function_exec_get_arg_count = exec_arg_count;
-    api->duckdb_v2_scalar_function_exec_get_bind_data = exec_no_data;
-    api->duckdb_v2_scalar_function_exec_get_init_data = exec_no_data;
+    api->duckdb_v2_scalar_function_exec_get_bind_data = exec_bind;
+    api->duckdb_v2_scalar_function_exec_get_init_data = exec_init;
     api->duckdb_v2_scalar_function_exec_get_result = exec_result;
     api->duckdb_v2_scalar_function_exec_get_row_count = exec_count;
     api->duckdb_v2_scalar_function_exec_get_user_data = exec_user;

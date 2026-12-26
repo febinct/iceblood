@@ -1,6 +1,7 @@
-// One process per native C++ module. No callback or extension pointer crosses
+// One process per C++ package group. No callback or extension pointer crosses
 // the socket. The parent refers to registered functions by index and live
 // aggregate states and cursors by handle.
+#include "abi.hpp"
 #include "wire.hpp"
 
 #include <cstdlib>
@@ -25,6 +26,7 @@ void *callback_user(const ib_function &fn) {
 
 struct Frame {
     char error[IB_ERROR_SIZE]{};
+    std::vector<ib_nested_type> input_types;
     ib_call_with_types extended{};
     ib_call &call = extended.base;
 
@@ -105,6 +107,21 @@ class Worker {
         validate_arguments(r, fn, module);
         frame.extended.type_count = r.type_count;
         frame.extended.types = r.types;
+        // C dependencies have their own registered prefix. Present any
+        // extra group types as supplemental types before the call's own,
+        // preserving indices in ANY arguments and resolved scalar results.
+        const auto &owner = *static_cast<const Module *>(module.user);
+        if (r.index < owner.dependency_types.size() &&
+            ((fn.flags & IB_RESOLVE_SCALAR) || (r.argc && has_any(fn)))) {
+            auto prefix = owner.dependency_types[r.index];
+            if (prefix < owner.shapes.size()) {
+                auto &types = frame.input_types;
+                types.assign(owner.shapes.begin() + prefix, owner.shapes.end());
+                if (r.type_count) types.insert(types.end(), r.types, r.types + r.type_count);
+                frame.extended.type_count = types.size();
+                frame.extended.types = types.data();
+            }
+        }
 
         const bool one = resolve || (table && inputs) || r.op == Op::Finalize;
         const bool batch = (r.op == Op::Scalar && !table) || r.op == Op::Update;

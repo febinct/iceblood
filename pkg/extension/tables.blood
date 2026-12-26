@@ -12,7 +12,10 @@ priv fn raw_open_table(address: u64, args: Vec<Column>) -> u64 needs { CallApi, 
 priv fn raw_table_destroy(address: u64, state: u64) needs { CallApi, std.Unsafe } {
     if state == 0 { return }
     let f: NativeFunction = at<NativeFunction>(address).read()
-    if f.flags & DYNAMIC_SCHEMA != 0 {
+    if f.kind == COPY {
+        let cursor = std.hot.box_into_inner<DynamicCursor>(state)
+        destroy_state(f, cursor.state)
+    } else if f.flags & DYNAMIC_SCHEMA != 0 {
         let cursor = std.hot.box_into_inner<DynamicCursor>(state)
         destroy_state_for_table(f, cursor.state)
     } else { destroy_state_for_table(f, state) }
@@ -26,14 +29,17 @@ priv fn destroy_state_for_table(function: NativeFunction, state: u64) needs { Ca
 
 priv fn raw_next_table(address: u64, state: u64, capacity: u64, most: u64) -> Value needs { CallApi, std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
-    if f.flags & DYNAMIC_SCHEMA == 0 {
+    if f.kind != COPY && f.flags & DYNAMIC_SCHEMA == 0 {
         return .Rows(table_batch(f, at<NativeTable>(f.user).read(), [], state, capacity, most)?)
     }
     let (lease, cursor) = hold_cursor(state)?
     defer std.hot.box_restore(move lease, move cursor)
+    if f.kind == COPY && (!cursor.copy_from || capacity > 2048) { fail .Message { what: "invalid COPY FROM batch" } }
     f.result = cursor.schema.fields.len()
-    let t = NativeTable { columns: 0, user: at<NativeDynamic>(f.user).read().user }
-    let (cols, scratch) = table_batch(f, t, cursor.schema.fields, cursor.state, capacity, most)?
+    let user = if f.kind == COPY { f.user } else { at<NativeDynamic>(f.user).read().user }
+    let t = NativeTable { columns: 0, user }
+    let room = if f.kind == COPY { std.num.min(most, MAX_BATCH_BYTES) } else { most }
+    let (cols, scratch) = table_batch(f, t, cursor.schema.fields, cursor.state, capacity, room)?
     for c in mut cols {
         let n: u64 = c.valid.len()
         if c.kind >= NESTED { check_packed_in(cursor.schema.shapes, mut c, n, "result", scratch)? }

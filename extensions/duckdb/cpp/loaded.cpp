@@ -1,4 +1,4 @@
-#include "loaded.hpp"
+#include "catalog.hpp"
 #include <algorithm>
 #include <filesystem>
 
@@ -13,10 +13,11 @@ namespace {
 unsigned char fold(unsigned char c) {
     return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
 }
+}
 
 // GetExtensionInfo resolves built-in aliases before probing the map.
 // Both supported versions use the aliases in main/extension/extension_alias.cpp.
-std::string key(std::string name) {
+std::string Extensions::key(std::string name) {
     std::transform(name.begin(), name.end(), name.begin(), fold);
     if (name == "http" || name == "https" || name == "s3") return "httpfs";
     if (name == "md") return "motherduck";
@@ -24,7 +25,6 @@ std::string key(std::string name) {
     if (name == "sqlite" || name == "sqlite3") return "sqlite_scanner";
     if (name == "uc_catalog") return "unity_catalog";
     return name;
-}
 }
 
 size_t IdentifierHash::operator()(const std::string &name) const {
@@ -43,14 +43,28 @@ bool IdentifierEqual::operator()(const std::string &a, const std::string &b) con
 }
 
 Extensions::Extensions(void *database, const Module &module) : db(database) {
-    auto info = std::make_shared<ExtensionInfo>();
-    info->orig_ext_name = key(module.name);
-    loaded.emplace(info->orig_ext_name, info);
+    current(module);
+}
+
+bool Extensions::is_loaded(const std::string &name) {
+    // ExtensionHelper accepts bare names and complete package paths.
+    auto slash = name.find_last_of("/\\");
+    auto base = name.substr(slash == std::string::npos ? 0 : slash + 1);
+    auto id = key(base.substr(0, base.find('.')));
+    std::lock_guard<std::mutex> guard(lock);
+    auto it = loaded.find(id);
+    return it != loaded.end() && it->second->is_loaded;
 }
 
 std::shared_ptr<ExtensionInfo> Extensions::current(const Module &module) {
+    auto id = key(module.name);
     std::lock_guard<std::mutex> guard(lock);
-    return loaded.at(key(module.name));
+    auto found = loaded.find(id);
+    if (found != loaded.end()) return found->second;
+    auto info = std::make_shared<ExtensionInfo>();
+    info->orig_ext_name = id;
+    loaded.emplace(id, info);
+    return info;
 }
 
 void Extensions::finish(const Module &module, const std::string &description) {
@@ -63,5 +77,30 @@ void Extensions::finish(const Module &module, const std::string &description) {
     if (!description.empty()) info->load_info = std::make_unique<ExtensionLoadedInfo>(ExtensionLoadedInfo{description});
     info->install_info = std::move(install);
     info->is_loaded = true;
+}
+}
+
+// Dynamically linked packages use these entry points. A statically linked
+// package reads the same manager and map directly through its own methods.
+namespace duckdb {
+struct ExtensionManager {
+    __attribute__((visibility("default"))) bool ExtensionIsLoaded(const std::string &name);
+};
+struct DatabaseInstance {
+    __attribute__((visibility("default"))) ExtensionManager &GetExtensionManager();
+    __attribute__((visibility("default"))) bool ExtensionIsLoaded(const std::string &name);
+};
+
+bool ExtensionManager::ExtensionIsLoaded(const std::string &name) {
+    return ibcpp::at<ibcpp::Extensions>(this).is_loaded(name);
+}
+
+ExtensionManager &DatabaseInstance::GetExtensionManager() {
+    auto &m = ibcpp::connection_module(this);
+    return *ibcpp::at<ExtensionManager *>(this, m.version == "v2.0.0" ? 1704 : 1760);
+}
+
+bool DatabaseInstance::ExtensionIsLoaded(const std::string &name) {
+    return GetExtensionManager().ExtensionIsLoaded(name);
 }
 }

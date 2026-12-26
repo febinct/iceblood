@@ -201,8 +201,8 @@ template<class Prefix> struct Client : Prefix {
     // tearing down the services it could retain through a file handle.
     Shared path, opener, files, registration, active;
     ~Client() {
-        active.reset();
         registration.reset();
+        active.reset();
         registry.reset();
     }
 };
@@ -411,11 +411,17 @@ struct Context::Impl {
     Shared client;
     Thread thread;
     Execution execution;
-    explicit Impl(Module &m)
+    Shared query_scope;
+    Impl(Module &m, Role role)
         : client(m.version == "v2.0.0" ? make_client<ClientPrefix>(m) : make_client<InternalClient>(m)),
-          execution{client.get(), &thread, nullptr} {}
+          execution{client.get(), &thread, nullptr} {
+        if (m.files && role == Role::query) query_scope = begin_callback_query(m, client.get());
+    }
 };
-Context::Context(Module &m) : impl(std::make_unique<Impl>(m)) {}
+Context::Context(Module &m, Role role) : impl(std::make_unique<Impl>(m, role)) {}
+void Context::fail(const char *message) noexcept {
+    if (impl->query_scope) fail_callback_query(impl->query_scope, message);
+}
 Context::~Context() = default;
 void *Context::client() { return impl->client.get(); }
 void *Context::execution() { return &impl->execution; }
@@ -441,7 +447,7 @@ struct Expression::Impl {
     }
 };
 Expression::Expression(Module &m, Function &f) : Expression(m, f, ib_call{}) {}
-Expression::Expression(Module &m, Function &f, const ib_call &call) : Context(m) {
+Expression::Expression(Module &m, Function &f, const ib_call &call, Role role) : Context(m, role) {
     if (m.version == "v2.0.0")
         impl = std::make_unique<Impl>(std::make_unique<Call<Node>>(m, f, call), client());
     else

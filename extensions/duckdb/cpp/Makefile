@@ -7,7 +7,7 @@ CXXFLAGS ?= -O2 -Wall -Wextra
 FLAGS = $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fPIC -fvisibility=hidden -fno-strict-aliasing -I$(ROOT)/include -I.. -I. -I$(OBJ)
 BACKEND = $(addprefix $(OBJ)/,module.o loader.o catalog.o registration.o context.o types.o \
     vectors.o scalar.o aggregates.o tables.o constants.o engine_services.o config_services.o client_services.o \
-    filesystem.o file_io.o paths.o glob.o transactions.o loaded.o aliases.o connection.o casts.o http.o)
+    filesystem.o file_io.o paths.o glob.o transactions.o loaded.o aliases.o connection.o casts.o http.o parser.o resources.o)
 TESTS = $(ROOT)/tests/extensions
 ENGINE = $(ROOT)/pkg/engine
 .PHONY: all check layout
@@ -37,7 +37,7 @@ $(OBJ)/builtins.inc: builtins.awk $(addprefix $(ENGINE)/,function_names.blood su
 $(OBJ)/test-%: $(TESTS)/cpp_%.cpp $(BACKEND) $(OBJ)/wire.o
 	$(CXX) $(FLAGS) $^ $(LDFLAGS) -ldl -pthread -o "$@"
 
-UNITS = types context wire aggregates vectors catalog constants filesystem services glob transactions loaded aliases
+UNITS = parser resources types context wire aggregates vectors catalog constants filesystem services glob transactions loaded aliases
 check: all $(OBJ)/test-http $(addprefix $(OBJ)/test-,$(UNITS))
 	@set -e; for test in $(UNITS); do "$(OBJ)/test-$$test"; done
 	python3 -B $(TESTS)/cpp_http.py "$(OBJ)/test-http"
@@ -45,7 +45,7 @@ check: all $(OBJ)/test-http $(addprefix $(OBJ)/test-,$(UNITS))
 
 layout:
 	mkdir -p "$(OBJ)"
-	$(CXX) -std=c++17 -fno-access-control -Wno-invalid-offsetof -DIB_DUCKDB_PATCH=$(PATCH) -I"$(DUCKDB_INCLUDE)" $(TESTS)/cpp_layout.cpp -o "$(OBJ)/layout"
+	$(CXX) -std=c++17 -fno-access-control -Wno-invalid-offsetof -DIB_DUCKDB_PATCH=$(PATCH) -I"$(DUCKDB_INCLUDE)" -I"$(DUCKDB_INCLUDE)/../../third_party/utf8proc/include" $(TESTS)/cpp_layout.cpp -o "$(OBJ)/layout"
 	$(OBJ)/layout
 
 -include $(wildcard $(OBJ)/*.d)

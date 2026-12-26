@@ -2,6 +2,7 @@
 // The data and finalize-local objects are owned by the adapter.
 #include "aggregates.hpp"
 #include "context.hpp"
+#include "config_services.hpp"
 #include "types.hpp"
 #include <cassert>
 
@@ -46,8 +47,36 @@ template<class T> T *values(void *vector) {
     return static_cast<T *>(data(buffer));
 }
 
+// The bind context is cached in the function, spanning every group. It
+// must not begin a transaction/query and commit it at extension unload.
+struct BindState {
+    virtual ~BindState() = default;
+    virtual void query(void *) { assert(false); }
+    virtual void end() { assert(false); }
+    virtual void end(void *) { assert(false); }
+    virtual void end(void *, void *) { assert(false); }
+    virtual void transaction(void *, void *) { assert(false); }
+};
+struct Observer {
+    int clients = 0;
+    virtual ~Observer() = default;
+    virtual void open(void *client) {
+        ++clients;
+        auto *registry = at<void *>(client, 56);
+        using States = std::unordered_map<std::string, std::shared_ptr<void>>;
+        at<States>(registry, 48)["bind"] = std::make_shared<BindState>();
+        at<std::atomic<bool>>(registry, 120) = true;
+    }
+    virtual void close(void *) { --clients; }
+};
+
 void check() {
     Module m;
+    m.name = "aggregate";
+    m.version = "v2.0.0";
+    load_catalog(m, [](void *) {});
+    auto observer = std::make_shared<Observer>();
+    add_callback(m, observer);
     auto raw = std::make_shared<Definition>();
     Function fn;
     fn.module = &m;
@@ -107,9 +136,10 @@ void check() {
     } catch (const std::runtime_error &e) {
         assert(std::strstr(e.what(), "changed"));
     }
-    assert(!live);
+    assert(!live && !observer->clients);
     change_args = false;
     register_aggregate(m, fn, raw.get());
+    assert(observer->clients == 1);
     auto &f = fn.desc;
     char error[IB_ERROR_SIZE]{};
     ib_call call{};
@@ -142,6 +172,8 @@ void check() {
         call.state = state.data();
         assert(f.destroy(&call) && destroyed == phase);
     }
+    fn.data.reset();
+    assert(!observer->clients);
 }
 }
 

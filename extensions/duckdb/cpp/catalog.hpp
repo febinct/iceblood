@@ -10,6 +10,7 @@ Module &connection_module(void *db);
 std::string refresh_catalog(Module &);
 std::vector<std::shared_ptr<void>> attached_catalogs(Module &);
 std::shared_ptr<void> make_temporary_catalog(Module &);
-// Run a packaged C++ entry point with its own system catalog and default schema.
+// One shared system catalog per worker. Load dependencies first and publish
+// the completed function sets after the last entry point returns.
 void load_catalog(Module &, void (*entry)(void *));
 }

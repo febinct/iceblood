@@ -78,12 +78,18 @@ def main():
         cli(args.iceblood, f"{bridge}={wrong}")("select 1", error="unsupported DuckDB C API version")
         print("ok Iceblood DuckDB C v1 adapter", flush=True)
 
+        from duck_bind_v1 import checks as bind_checks
+        from duck_arrow_v1 import checks as arrow_checks
+        from duck_replace_v1 import checks as replace_checks
         from duck_nested_v1 import checks as nested_checks
         from duck_query_v1 import checks as query_checks
         from duck_table_v1 import checks as table_checks
 
         nested_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
         table_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
+        bind_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
+        arrow_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent, platform)
+        replace_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
         query_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent, platform)
 
 

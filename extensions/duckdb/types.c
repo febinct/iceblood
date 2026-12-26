@@ -192,29 +192,43 @@ done:
     return tag;
 }
 
+// A shared extension graph can include unrelated shapes in the borrowed
+// registry. Only reject GEOGRAPHY if the argument tree actually uses it.
+static bool has_geography(const ib_registry *r, uint64_t tag) {
+    const ib_nested_type *shape = ib_registry_get(r, tag);
+    if (!shape) return false;
+    if (shape->kind == IB_GEOGRAPHY) return true;
+    for (idx_t i = 0; i < shape->count; ++i)
+        if (has_geography(r, shape->fields[i].type)) return true;
+    return false;
+}
+
 // Dynamic descriptors follow the module's registered shapes. Both sets
 // of fields are borrowed for this invocation. Type handles copy all names.
 const ib_registry *ib_input_types(ib_duck_function *fn, const ib_call *call, ib_registry *view) {
     const ib_registry *r = fn->registry;
+    // A resolved result may need additional shapes even for a nullary
+    // scalar. The resolver's planning frame can have no extra shapes yet.
+    bool dynamic = fn->resolve_types != NULL;
+    for (idx_t i = 0; !dynamic && i < call->argc; ++i)
+        dynamic = fn->desc.args[i] == IB_ANY && call->args[i].type >= IB_NESTED(0) + r->count;
+    if (!dynamic) return r;
+    const ib_call_with_types *args = (const ib_call_with_types *)call;
+    if (!args->type_count && fn->resolve_types) return r;
+    if (!args->types || args->type_count > 1024 - r->count) {
+        snprintf(call->error, IB_ERROR_SIZE, "invalid DuckDB ANY input types");
+        return NULL;
+    }
+    view->count = r->count + args->type_count;
+    memcpy(view->types, r->types, r->count * sizeof(*view->types));
+    memcpy(view->types + r->count, args->types, args->type_count * sizeof(*view->types));
     for (idx_t i = 0; i < call->argc; ++i) {
-        if (fn->desc.args[i] != IB_ANY || call->args[i].type < IB_NESTED(0) + r->count) continue;
-        const ib_call_with_types *args = (const ib_call_with_types *)call;
-        if (!args->types || args->type_count > 1024 - r->count) {
-            snprintf(call->error, IB_ERROR_SIZE, "invalid DuckDB ANY input types");
+        if (fn->desc.args[i] == IB_ANY && has_geography(view, call->args[i].type)) {
+            snprintf(call->error, IB_ERROR_SIZE, "DuckDB C v2 has no native GEOGRAPHY type for ANY");
             return NULL;
         }
-        for (idx_t j = 0; j < args->type_count; ++j) {
-            if (args->types[j].kind == IB_GEOGRAPHY) {
-                snprintf(call->error, IB_ERROR_SIZE, "DuckDB C v2 has no native GEOGRAPHY type for ANY");
-                return NULL;
-            }
-        }
-        view->count = r->count + args->type_count;
-        memcpy(view->types, r->types, r->count * sizeof(*view->types));
-        memcpy(view->types + r->count, args->types, args->type_count * sizeof(*view->types));
-        return view;
     }
-    return r;
+    return view;
 }
 
 logical *ib_argument(ib_duck_function *fn, const ib_registry *types, idx_t index, const ib_vector *arg) {

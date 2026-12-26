@@ -126,9 +126,13 @@ def main():
         package(fixture)
         queries(cli(args.iceblood, f"{bridge}={fixture}", lifecycle=("cpp",)))
 
+        from cpp_dependencies import checks as dependency_checks, fixtures as dependency_fixtures
         from cpp_planning import checks as planning_checks
         from cpp_query import checks as query_checks
+        graph = fixture.parent / "package graph; mode = test"
+        graph.mkdir()
         for patch in (0, 1):
+            dependency_fixtures(graph / str(patch), patch)
             connection = fixture.parent / str(patch) / "cppquery.duckdb_extension"
             connection.parent.mkdir()
             flags = [f"-DIB_DUCKDB_PATCH={patch}"]
@@ -139,6 +143,7 @@ def main():
             build(connection, "cpp_query.cpp", flags)
             package(connection, version=f"v2.0.{patch}")
             query_checks(args.iceblood, bridge, connection)
+        dependency_checks(args.iceblood, bridge, graph)
 
         from cpp_table import check_table
         from cpp_fault import checks as fault_checks

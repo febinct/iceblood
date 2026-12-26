@@ -1,6 +1,8 @@
 #include "connection.hpp"
 #include "catalog.hpp"
 #include "context.hpp"
+#include "config_services.hpp"
+#include "engine_services.hpp"
 #include "vectors.hpp"
 #include "wire.hpp"
 #include <algorithm>
@@ -224,11 +226,22 @@ struct QueryParameters {
 };
 struct ClientContext {
     EXPORT unique_ptr<QueryResult> Query(const string &sql, QueryParameters parameters);
+    EXPORT uint8_t TryGetCurrentSetting(const Identifier &, Value &) const;
+
+    ibcpp::Module &module() const { return ibcpp::connection_module(at<std::shared_ptr<void>>(this, 16).get()); }
 };
+
+uint8_t ClientContext::TryGetCurrentSetting(const Identifier &key, Value &result) const {
+    return ibcpp::lookup_setting(module(), key.name, result, const_cast<ClientContext *>(this));
+}
+
 unique_ptr<QueryResult> ClientContext::Query(const string &sql, QueryParameters parameters) {
     if (parameters.args || parameters.format)
         throw std::runtime_error("nested SQL parameters and alternate result formats are unsupported");
-    return std::make_unique<QueryResult>(sql);
+    auto scope = ibcpp::begin_callback_query(module(), this);
+    auto result = std::make_unique<QueryResult>(sql);
+    ibcpp::end_callback_query(scope, result->HasError() ? result->GetError().c_str() : nullptr);
+    return result;
 }
 
 struct Connection {
@@ -248,7 +261,7 @@ static_assert(sizeof(Connection) == 24);
 
 Connection::Connection(DatabaseInstance &db) {
     auto &module = ibcpp::connection_module(&db);
-    auto owner = std::make_shared<ibcpp::Context>(module);
+    auto owner = std::make_shared<ibcpp::Context>(module, ibcpp::Context::Role::connection);
     context = std::shared_ptr<void>(owner, owner->client());
     id = at<uint64_t>(context.get(), module.version == "v2.0.0" ? 792 : 816);
 }
@@ -274,7 +287,7 @@ Connection Connection::CreateInternal(ClientContext &client) {
 }
 unique_ptr<QueryResult> Connection::Query(const string &sql) {
     if (!context) throw std::runtime_error("missing SQL connection");
-    return std::make_unique<QueryResult>(sql);
+    return static_cast<ClientContext *>(context.get())->Query(sql, {});
 }
 #undef EXPORT
 }

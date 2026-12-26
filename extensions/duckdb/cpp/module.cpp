@@ -71,8 +71,4 @@ void Module::add(std::unique_ptr<Function> fn) {
     }
     functions.push_back(std::move(fn));
 }
-
-void Module::skip(const std::string &function, const std::string &reason) {
-    std::fprintf(stderr, "DuckDB partial: %s: %.200s: %.500s\n", name.c_str(), function.c_str(), reason.c_str());
-}
 }

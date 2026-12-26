@@ -1,0 +1,76 @@
+/// A replacement runs only after tables and views have had first refusal.
+/// Bind the returned call in its own scope, just like a view. It cannot
+/// introduce another unresolved name or recurse through a subquery.
+namespace engine
+
+priv fn plain_replacement_call(c: sql.Call) -> bool {
+    !c.star && !c.distinct && !c.bare && !c.method && c.named.len() == 0 &&
+        c.order.len() == 0 && c.ignore is .None && c.filter.len() == 0 && c.over.len() == 0
+}
+
+priv fn replacement_literal(e: sql.Expr) -> bool {
+    match e {
+        .Null | .Number { .. } | .Text { .. } | .Bool(_) => true,
+        .Cast { arg, .. } | .Negate(arg) => replacement_literal(arg),
+        .Binary { op: .Add, left, right } => replacement_literal(left) && replacement_literal(right),
+        .Call { call } => plain_replacement_call(call) && call.args.len() == 1 &&
+            (call.name is "unhex" | "make_date" | "make_timestamp" | "make_timestamp_ns" | "make_timestamptz" |
+                "to_months" | "to_days" | "to_microseconds") && replacement_literal(call.args[0]),
+        _ => false,
+    }
+}
+
+priv fn replacement_query(text: str, fs: Vec<extension.Function>) -> sql.Query fails { Error } {
+    let expr = sql.parse_condition(text) catch { sql.SyntaxError { what, .. } => fail said("invalid replacement scan: $what") }
+    let .Call { call } = expr else { fail said("expected one replacement table function") }
+    if !plain_replacement_call(call) || !call.args.all(replacement_literal) {
+        fail said("a replacement scan needs a table function with constant arguments")
+    }
+    if !extension_table(fs, call.name) { fail said("there is no extension table function ${call.name}") }
+    let source = sql.TableRef.Function { name: call.name.clone(), args: call.args.clone(), named: [], alias: "", columns: [], at: 0 }
+    sql.select_from([sql.SelectItem { expr: sql.every_column(), alias: "", text: "*" }], [move source], [])
+}
+
+priv fn replacement_scan(n: Vec<str>, lake: Lake) -> Option<TableInfo> needs { std.sys.Fs } fails { Error } {
+    let name = std.text.join(n, ".")
+    if name.len() > 1024 * 1024 || name.contains("\0") { return .None }
+    may_open(lake)?
+    check_external_pattern(lake, name)?
+    let input = extension.Column { kind: 4, valid: [1], texts: [std.bytes.of_str(name)] }
+    for f in lake.extensions {
+        if !f.replacement { continue }
+        let answer = extension.scalar(f.address, [input.clone()], 1, 2 * 1024 * 1024) catch {
+            extension.Error.Message { what } => fail said(what)
+        }
+        if answer.valid[0] == 0 { continue }
+        if answer.texts[0].len() > 1024 * 1024 { fail said("replacement scan exceeds 1 MiB") }
+        let text = std.text.from_utf8(answer.texts[0]) catch { _ => fail said("replacement scan is not UTF-8") }
+        let q = replacement_query(text, lake.extensions)?
+        return .Some(view_info(n, ViewInfo { query: move q, columns: [], space: [] }))
+    }
+    .None
+}
+
+/// A failed batch can include both real and missing tables. Never offer a
+/// table that opened successfully, even if another one failed in that batch.
+priv fn replacement_views(names: Vec<Vec<str>>, no_db: bool, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let out: Vec<TableInfo> = []
+    for n in names {
+        let missing_catalog = if names.len() == 1 { no_db } else {
+            let opened: Result<Vec<TableInfo>, Error> = try open_tables([n.clone()], mut lake, pool)
+            match opened {
+                .Ok(_) => continue,
+                .Err(problem) => {
+                    if !says_missing(problem) && problem != no_catalog() { continue }
+                    problem == no_catalog()
+                },
+            }
+        }
+        if !missing_catalog && !is_place(n) && find_view(n, mut lake, pool)? is .Some(_) { continue }
+        if named_view(n) is .Some(_) { continue }
+        if replacement_scan(n, lake)? is .Some(v) { out.push(move v) }
+    }
+    move out
+}

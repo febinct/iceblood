@@ -13,6 +13,9 @@ duckdb_state ib_duck_sql(const ib_host *host, const char *sql, ib_duck_kind kind
 void ib_duck_destroy_result(duckdb_result *r);
 const char *ib_duck_result_error(duckdb_result *r);
 const ib_table_schema *ib_duck_schema(duckdb_result *r);
+/* Borrow immutable column types while the result is alive. */
+duckdb_logical_type const *ib_duck_result_types(duckdb_result *r);
+duckdb_data_chunk ib_duck_fetch_chunk(duckdb_result r);
 typedef struct {
     uint64_t tag;
     uint8_t valid;

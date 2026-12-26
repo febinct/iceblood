@@ -1,0 +1,159 @@
+/// COPY owns a cursor with its own schema. Only init borrows the path,
+/// descriptors and option values. Subsequent calls use the cursor's state.
+namespace extension
+
+@repr(C) @derive(Copy)
+priv struct NativeCopy {
+    priv path: u64,
+    priv from: u64,
+    priv schema: NativeSchema,
+}
+
+/// The contiguous suffix of ib_copy follows its embedded ib_table_schema.
+@repr(C) @derive(Copy)
+priv struct NativeCopyOptions {
+    priv count: u64,
+    priv fields: u64,
+    priv values: u64,
+}
+
+priv const COPY_OPTIONS: u64 = 16 + SCHEMA_BYTES
+priv const COPY_BYTES: u64 = COPY_OPTIONS + 24
+
+priv struct CopySpec {
+    priv path: str,
+    priv from: bool,
+    priv schema: TableSchema,
+    priv options: Vec<Field>,
+    priv extra: u64,
+    priv head: u64,
+}
+
+/// Charge the channel copy and native argument frame before cloning any
+/// payload. Map validation can borrow the remaining space between calls.
+priv fn copy_vectors(fields: Vec<Field>, args: Vec<Column>, count: u64, mut left: u64) fails { Error } {
+    if fields.len() != args.len() { fail .Message { what: "COPY column count mismatch" } }
+    output_room(mut left, FRAME_BYTES + args.len() * (128 + VECTOR_BYTES), false)?
+    for i in 0..args.len() {
+        let c: view Column = args[i]
+        check_argument(c, fields[i].kind, count)?
+        let strings = string_slot(c.kind)
+        if c.supplemental.len() != 0 || strings && c.bits.len() != 0 || !strings && c.texts.len() != 0
+            || !wide_slot(c.kind) && c.high.len() != 0 {
+            fail .Message { what: "invalid COPY input vector" }
+        }
+        let width: u64 = if strings { 24 } else { slot_bytes(c.kind) }
+        output_room(mut left, slots_size(c.kind, count) + (width + 1) * count, false)?
+        for s in c.texts {
+            if s.len() > MAX_VALUE_BYTES { fail .Message { what: "COPY value exceeds 512 MiB" } }
+            output_room(mut left, 2 * s.len(), false)?
+        }
+    }
+}
+
+priv fn copy_spec(path: str, from: bool, schema: TableSchema, names: Vec<str>, values: Vec<Column>, most: u64) -> CopySpec fails { Error } {
+    if path.len() == 0 || path.contains("\0") { fail .Message { what: "invalid COPY path" } }
+    if schema.fields.len() == 0 || schema.fields.len() > 1024 || schema.shapes.len() > 1024 {
+        fail .Message { what: "invalid COPY schema" }
+    }
+    if names.len() != values.len() { fail .Message { what: "COPY option count mismatch" } }
+    let options: Vec<Field> = []
+    for i in 0..names.len() {
+        let name: view str = names[i]
+        if name.len() == 0 || name == "format" || name != std.text.lower(name)
+            || i > 0 && std.slice.cmp(std.bytes.of_str(names[i - 1]), std.bytes.of_str(name)) != .Less {
+            fail .Message { what: "invalid COPY option name or order" }
+        }
+        options.push(Field { name: names[i].clone(), kind: checked_type(values[i].kind, "COPY option", 0)? })
+    }
+    for field in schema.fields { let _ = checked_type(field.kind, "COPY column", schema.shapes.len())? }
+    let extra = extra_size(schema.shapes)?
+    let room: u64 = MAX_SCHEMA_BYTES
+    schema_room(mut room, COPY_BYTES + extra + path.len() + 1)?
+    field_bytes(schema.fields, mut room)?
+    field_bytes(options, mut room)?
+    let head = (MAX_SCHEMA_BYTES - room + 7) / 8 * 8
+    let left = std.num.min(most, MAX_BATCH_BYTES)
+    // Include both the request and cursor's copies of the schema. Field
+    // descriptors with names use up to twice their native footprint.
+    output_room(mut left, head * 5, false)?
+    copy_vectors(options, values, 1, mut left)?
+    CopySpec { path: path.clone(), from, schema: schema.clone(), options: move options, extra, head }
+}
+
+pub fn open_copy(address: u64, path: str, from: bool, schema: TableSchema, names: Vec<str>, values: Vec<Column>, most: u64) -> u64 fails { Error } {
+    let spec = copy_spec(path, from, schema, names, values, most)?
+    let p = submit(.OpenCopy(move spec), address, 0, 0, values.clone(), 1, BatchRoom { most })
+    defer release_reply(move p)
+    let .Started(s) = receive(p)? else { fail .Message { what: "missing COPY state" } }
+    s
+}
+
+priv fn copy_batch(state: u64, args: Vec<Column>, count: u64, most: u64) -> Vec<Column> fails { Error } {
+    let (lease, cursor) = hold_cursor(state)?
+    defer std.hot.box_restore(move lease, move cursor)
+    if cursor.copy_from || count == 0 || count > 2048 { fail .Message { what: "invalid COPY TO batch" } }
+    let left = std.num.min(most, MAX_BATCH_BYTES)
+    copy_vectors(cursor.schema.fields, args, count, mut left)?
+    let owned = args.clone()
+    for c in mut owned {
+        if c.kind >= NESTED { check_packed_in(cursor.schema.shapes, mut c, count, "COPY argument", left)? }
+    }
+    move owned
+}
+
+pub fn write_copy(address: u64, state: u64, args: Vec<Column>, count: u64, most: u64) fails { Error } {
+    let owned = copy_batch(state, args, count, most)?
+    let p = submit(.WriteCopy, address, state, 0, move owned, count, BatchRoom { most })
+    defer release_reply(move p)
+    let _ = receive(p)?
+}
+
+pub fn finish_copy(address: u64, state: u64) fails { Error } {
+    let _ = send_call(.FinishCopy, address, state, 0, [], 0)?
+}
+
+/// The option vectors follow the string and field descriptors in the
+/// same zeroed allocation. The state and reserved destroy frame outlive it.
+priv fn copy_frame(spec: CopySpec, values: Vec<Column>) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+    let (p, _) = arguments(values, 1, spec.head, 0)?
+    let types = p + COPY_BYTES
+    put_types(spec.schema.shapes, types)
+    let first = types + spec.extra
+    let ptr = first
+    let name = first + FIELD_BYTES * (spec.schema.fields.len() + spec.options.len())
+    put_fields(spec.schema.fields, mut ptr, mut name)
+    let options = ptr
+    put_fields(spec.options, mut ptr, mut name)
+    put_bytes(name, std.bytes.of_str(spec.path))
+    let m = spec.schema.shapes.len()
+    let schema = NativeSchema { count: spec.schema.fields.len(), columns: first, type_count: m, types: if m == 0 { 0 } else { types } }
+    at<NativeCopy>(p).write(NativeCopy { path: name, from: if spec.from { 1 } else { 0 }, schema })
+    at<NativeCopyOptions>(p + COPY_OPTIONS).write(NativeCopyOptions {
+        count: values.len(), fields: if values.len() == 0 { 0 } else { options },
+        values: if values.len() == 0 { 0 } else { p + spec.head },
+    })
+    p
+}
+
+priv fn raw_open_copy(address: u64, spec: CopySpec, values: Vec<Column>) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+    let f = at<NativeFunction>(address).read()
+    if f.kind != COPY { fail .Message { what: "expected a COPY function" } }
+    let p = copy_frame(spec, values)?
+    defer CallApi.free(at<u8>(p))
+    let state = start_state(f, [], 0, p)?
+    errdefer destroy_state(f, state)
+    let cursor = DynamicCursor { state, schema: spec.schema.clone(), copy_from: spec.from }
+    match std.hot.try_box_new_shared<DynamicCursor>(move cursor) {
+        .Ok(key) => key,
+        .Err(_) => fail .Message { what: "too many COPY cursors" },
+    }
+}
+
+priv fn raw_copy(address: u64, state: u64, args: Vec<Column>, count: u64, finish: bool) needs { CallApi, std.Unsafe } fails { Error } {
+    let f = at<NativeFunction>(address).read()
+    if f.kind != COPY { fail .Message { what: "expected a COPY function" } }
+    let (lease, cursor) = hold_cursor(state)?
+    defer std.hot.box_restore(move lease, move cursor)
+    let _ = invoke(f, if finish { f.finalize } else { f.update }, cursor.state, 0, args, count, .None)?
+}

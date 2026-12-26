@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "bridge.h"
+#include "copy.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +17,7 @@ static void replace(payload *slot, void *data, duckdb_delete_callback_t destroy)
 
 /* The output registry belongs to a single bind, independent of the input
    signature. Keep the current chunk through any number of short reads. */
-typedef struct {
+typedef struct scan {
     ib_duck_function *fn;
     ib_registry registry;
     ib_field columns[1024];
@@ -43,6 +43,7 @@ typedef struct {
     scan *s;
     const ib_vector *args;
     uint64_t present;
+    const ib_copy *copy;
 } binding;
 
 static scan *bound(duckdb_bind_info info) {
@@ -90,6 +91,7 @@ static duckdb_logical_type table_function_bind_get_result_column_type(duckdb_bin
 }
 
 static idx_t bind_get_parameter_count(duckdb_bind_info info) {
+    if (((binding *)info->internal_ptr)->copy) return 1;
     const ib_dynamic_table *table = bound(info)->fn->desc.user;
     return table->positional;
 }
@@ -102,11 +104,29 @@ static duckdb_value parameter(binding *b, idx_t i) {
 }
 
 static duckdb_value bind_get_parameter(duckdb_bind_info info, idx_t i) {
-    return i < bind_get_parameter_count(info) ? parameter(info->internal_ptr, i) : NULL;
+    binding *b = info->internal_ptr;
+    if (i >= bind_get_parameter_count(info)) return NULL;
+    if (!b->copy) return parameter(b, i);
+    ib_string path = {b->copy->path, strlen(b->copy->path)};
+    uint8_t valid = 1;
+    ib_vector arg = {IB_VARCHAR, &path, &valid};
+    return ib_duck_value(NULL, &arg, DUCKDB_TYPE_VARCHAR);
 }
 
 static duckdb_value bind_get_named_parameter(duckdb_bind_info info, const char *name) {
     binding *b = info->internal_ptr;
+    if (b->copy) {
+        for (idx_t i = 0; name && i < b->copy->option_count; ++i) {
+            if (strcasecmp(name, b->copy->options[i].name)) continue;
+            const ib_vector *arg = &b->copy->values[i];
+            duckdb_logical_type type = ib_duck_logical(NULL, arg->type);
+            duckdb_value value = type ? ib_duck_value(NULL, arg, ib_duck_type_id(type)) : NULL;
+            ib_duck_destroy_type(&type);
+            if (!value) ib_duck_error("unsupported DuckDB COPY FROM option type");
+            return value;
+        }
+        return NULL;
+    }
     const ib_function *fn = &b->s->fn->desc;
     const ib_dynamic_table *table = fn->user;
     for (idx_t i = table->positional; name && i < fn->argc; ++i) {
@@ -195,22 +215,46 @@ static void function_set_error(duckdb_function_info info, const char *error) {
     ib_duck_error(error);
 }
 
-static scan *bind_table(ib_call *call) {
+/* COPY FROM supplies a file path and named options. Its target columns
+   are already present when the table function binds. */
+static void copy_target(duckdb_bind_info info, const ib_copy *spec) {
+    const ib_function *fn = &bound(info)->fn->desc;
+    const ib_dynamic_table *table = fn->user;
+    for (idx_t i = 0; i < spec->option_count; ++i) {
+        idx_t j = table->positional;
+        while (j < fn->argc && strcasecmp(table->names[j], spec->options[i].name)) ++j;
+        if (j == fn->argc) {
+            ib_duck_error("unknown DuckDB COPY FROM option");
+            return;
+        }
+    }
+    for (idx_t i = 0; i < spec->schema.count && !ib_duck_failed(); ++i) {
+        const ib_field *field = &spec->schema.columns[i];
+        duckdb_logical_type type = ib_duck_query_type(&spec->schema, field->type);
+        if (type) bind_add_result_column(info, field->name, type);
+        else ib_duck_error("unsupported DuckDB COPY FROM target type");
+        ib_duck_destroy_type(&type);
+    }
+}
+
+static scan *bind_table(ib_call *call, const ib_copy *copy) {
     scan *s = calloc(1, sizeof(*s));
     if (!s) {
         ib_duck_error("out of memory binding DuckDB table");
         return NULL;
     }
     s->fn = call->user;
-    binding args = {s, call->args, *(const uint64_t *)call->other};
+    binding args = {s, call->args, copy ? 0 : *(const uint64_t *)call->other, copy};
     struct _duckdb_bind_info info = {&args};
-    s->fn->table_bind(&info);
+    if (copy) copy_target(&info, copy);
+    if (!ib_duck_failed()) s->fn->table_bind(&info);
+    if (copy && s->count != copy->schema.count) ib_duck_error("DuckDB COPY FROM changed the target schema");
     if (!s->count) ib_duck_error("DuckDB table bind produced no result columns");
     if (ib_duck_failed()) {
         release_scan(s);
         return NULL;
     }
-    *(ib_table_schema *)call->out = (ib_table_schema){
+    if (!copy) *(ib_table_schema *)call->out = (ib_table_schema){
         s->count, s->columns, s->registry.count, s->registry.count ? s->registry.types : NULL
     };
     return s;
@@ -218,14 +262,14 @@ static scan *bind_table(ib_call *call) {
 
 static int32_t describe_table(ib_call *call) {
     char *previous = ib_duck_enter(call->error);
-    call->owner = bind_table(call);
+    call->owner = bind_table(call, NULL);
     call->release = release_scan;
     return ib_duck_leave(previous);
 }
 
-static int32_t open_table(ib_call *call) {
+static int32_t start_table(ib_call *call, const ib_copy *copy) {
     char *previous = ib_duck_enter(call->error);
-    scan *s = bind_table(call);
+    scan *s = bind_table(call, copy);
     if (s) {
         initialization init = {s, &s->global};
         struct _duckdb_init_info info = {&init};
@@ -238,6 +282,15 @@ static int32_t open_table(ib_call *call) {
         else *(scan **)call->state = s;
     }
     return ib_duck_leave(previous);
+}
+
+static int32_t open_table(ib_call *call) {
+    return start_table(call, NULL);
+}
+
+int32_t ib_duck_copy_from(ib_call *call, ib_duck_function *fn) {
+    call->user = fn;
+    return start_table(call, call->other);
 }
 
 static int32_t next_table(ib_call *call) {

@@ -1,16 +1,55 @@
-#include "abi.hpp"
+#include "catalog.hpp"
 #include <array>
 #include <dlfcn.h>
 #include <fstream>
 #include <string_view>
+#include <unordered_set>
 
 #if !defined(__linux__) || !defined(__aarch64__) || !defined(__GLIBCXX__) || !_GLIBCXX_USE_CXX11_ABI
 #error "The C++ extension adapter requires Linux ARM64 and the libstdc++ C++11 ABI"
 #endif
 
 namespace ibcpp {
+// Destroy the parent first. Its static destructors can still borrow a
+// dependency, even when initialization failed partway through the group.
+struct Libraries {
+    struct Library {
+        std::string adapter_path;
+        void *handle = nullptr;
+        const ib_extension *adapter = nullptr;
+    };
+    std::vector<Library> loaded;
+    ~Libraries() {
+        for (auto it = loaded.rbegin(); it != loaded.rend(); ++it) {
+            if (it->adapter && it->adapter->close) it->adapter->close(it->adapter->user);
+            if (it->handle) dlclose(it->handle);
+        }
+    }
+};
+
+void Module::skip(const std::string &function, const std::string &reason) {
+    // A final overload set can contain definitions from several packages.
+    bool grouped = !loading_dependency && libraries && libraries->loaded.size() > 1;
+    std::fprintf(stderr, "DuckDB partial: %s%s: %.200s: %.500s\n", name.c_str(),
+                 grouped ? " (dependency group)" : "", function.c_str(), reason.c_str());
+}
+
 namespace {
-void metadata(Module &m, const std::string &path) {
+struct Package {
+    std::string name, path, version, package_version, adapter;
+};
+
+Package metadata(std::string path) {
+    Package m;
+    if (path.compare(0, 5, "capi:") == 0) {
+        auto split = path.find(".so=", 5);
+        if (split == std::string::npos)
+            throw std::runtime_error("expected capi:/path/to/adapter.so=/path/to/package.duckdb_extension");
+        m.adapter = path.substr(5, split + 3 - 5);
+        if (m.adapter.find('/') == std::string::npos)
+            throw std::runtime_error("expected an explicit path to the C adapter");
+        path.erase(0, split + 4);
+    }
     constexpr std::string_view suffix = ".duckdb_extension";
     const auto slash = path.find_last_of('/');
     if (slash == std::string::npos || path.size() <= slash + 1 + suffix.size() ||
@@ -21,7 +60,7 @@ void metadata(Module &m, const std::string &path) {
         throw std::runtime_error("invalid C++ extension filename");
 
     std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error("cannot open C++ extension");
+    if (!input) throw std::runtime_error("cannot open C++ extension: " + path);
     std::array<char, 256> footer{};
     input.seekg(-512, std::ios::end);
     if (!input.read(footer.data(), footer.size())) throw std::runtime_error("invalid DuckDB extension metadata");
@@ -30,7 +69,9 @@ void metadata(Module &m, const std::string &path) {
         while (!value.empty() && !value.back()) value.pop_back();
         return value;
     };
-    if (field(7) != "4" || (!field(3).empty() && field(3) != "CPP"))
+    if (!m.adapter.empty() && field(3) != "C_STRUCT_UNSTABLE")
+        throw std::runtime_error("expected a DuckDB C_STRUCT_UNSTABLE dependency");
+    if (field(7) != "4" || (m.adapter.empty() && !field(3).empty() && field(3) != "CPP"))
         throw std::runtime_error("not a DuckDB C++ extension");
     if (field(6) != "linux_arm64") throw std::runtime_error("unsupported DuckDB C++ platform");
     m.path = path;
@@ -38,21 +79,134 @@ void metadata(Module &m, const std::string &path) {
     m.version = field(5);
     if (m.version != "v2.0.1" && m.version != "v2.0.0")
         throw std::runtime_error("unsupported DuckDB C++ version");
+    return m;
 }
 
-void close_module(void *module) { delete static_cast<Module *>(module); }
+// A semicolon only separates complete package paths. Semicolons in
+// directory names, as well as commas and spaces, are otherwise literal.
+std::vector<Package> packages(std::string_view paths) {
+    constexpr std::string_view separator = ".duckdb_extension;";
+    std::vector<Package> result;
+    std::unordered_set<std::string> names;
+    for (;;) {
+        auto end = paths.find(separator);
+        auto path = paths.substr(0, end == paths.npos ? end : end + separator.size() - 1);
+        auto package = metadata(std::string(path));
+        if (!result.empty() && result.front().version != package.version)
+            throw std::runtime_error("DuckDB C++ dependency version mismatch: " + package.path);
+        if (!names.insert(Extensions::key(package.name)).second)
+            throw std::runtime_error("duplicate DuckDB C++ extension: " + package.name);
+        result.push_back(std::move(package));
+        if (end == paths.npos) break;
+        paths.remove_prefix(path.size() + 1);
+    }
+    if (!result.back().adapter.empty()) throw std::runtime_error("expected a C++ parent extension");
+    return result;
+}
+
+// A C v2 dependency registers native Iceblood functions via its explicitly
+// supplied adapter. Enter through the same manager as C++ so the parent's
+// loaded checks and callbacks only see successful initialization.
+void load_c_adapter(Module &m, Libraries::Library &library) {
+    auto init = reinterpret_cast<decltype(&iceblood_extension_init_v1)>(
+        dlsym(library.handle, "iceblood_extension_init_v1"));
+    if (!init) throw std::runtime_error("missing Iceblood C adapter entry point");
+    char error[IB_ERROR_SIZE]{};
+    auto adapter = init(IB_ABI_V1, m.path.c_str(), error);
+    if (!adapter) {
+        error[sizeof(error) - 1] = 0;
+        throw std::runtime_error(*error ? error : "C adapter initialization failed");
+    }
+    const auto &ext = *adapter;
+    if (ext.abi != IB_ABI_V1 || (ext.size != sizeof(ib_extension) && ext.size != sizeof(ib_extension_with_types)))
+        throw std::runtime_error("incompatible C dependency descriptor");
+    library.adapter = adapter;
+    if (!ext.name || ext.name != m.name || !ext.count || !ext.functions || ext.count > 65535 - m.descriptors.size())
+        throw std::runtime_error("invalid C dependency descriptor");
+
+    // C callbacks retain their own type indices. Preserve that prefix in
+    // the worker registry before the C++ signatures are published.
+    size_t count = 0;
+    if (ext.size == sizeof(ib_extension_with_types)) {
+        const auto &typed = reinterpret_cast<const ib_extension_with_types &>(ext);
+        count = typed.type_count;
+        if (count > 1024 || (count && !typed.types)) throw std::runtime_error("invalid C dependency types");
+        for (size_t i = 0; i < count; ++i) {
+            auto &type = typed.types[i];
+            if (!type.fields || type.count >= 4096) throw std::runtime_error("invalid C dependency fields");
+            std::vector<std::pair<std::string, uint64_t>> fields;
+            for (size_t j = 0; j < type.count; ++j) {
+                auto &field = type.fields[j];
+                fields.emplace_back(field.name ? field.name : "", field.type);
+            }
+            if (m.shape(type.kind, fields) != ib_nested_type_id(i))
+                throw std::runtime_error("incompatible nested type registries in C dependencies");
+        }
+    }
+    const auto start = m.descriptors.size();
+    for (size_t i = 0; i < ext.count; ++i) {
+        const auto &fn = ext.functions[i];
+        // COPY needs a different frame and a variable number of input or
+        // output columns. Only publish callbacks the worker can marshal.
+        if (fn.kind != IB_SCALAR && fn.kind != IB_AGGREGATE && fn.kind != IB_TABLE) {
+            auto reason = fn.kind == IB_COPY ? "COPY unavailable via C++ dependencies"
+                                             : "unsupported C dependency callback kind";
+            m.skip(fn.name ? fn.name : "", reason);
+            continue;
+        }
+        m.descriptors.push_back(fn);
+        m.dependency_types.push_back(count);
+    }
+    if (start == m.descriptors.size())
+        throw std::runtime_error("C dependency registered no supported functions: " + m.name);
+}
+
+// Begin/end hooks cover mapping and symbol lookup failures as well as
+// exceptions from the entry point. No library is opened during preflight.
+void load_entry(void *loader) {
+    auto &m = connection_module(at<void *>(loader));
+    auto &library = m.libraries->loaded.back();
+    // Statically linked packages must keep using their own Connection methods.
+    auto &file = library.adapter_path.empty() ? m.path : library.adapter_path;
+    library.handle = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+    if (!library.handle) throw std::runtime_error(dlerror());
+    if (!library.adapter_path.empty()) return load_c_adapter(m, library);
+    auto symbol = m.name + "_duckdb_cpp_init";
+    auto entry = reinterpret_cast<void (*)(void *)>(dlsym(library.handle, symbol.c_str()));
+    if (!entry) throw std::runtime_error("missing C++ extension entry point " + symbol);
+    entry(loader);
+}
+
+// A package-static Connection can hold the shared graph until its library
+// shuts down. Closing the parent first would then unmap the destructors of
+// its catalog objects. Each worker loads one group. Register this owner
+// before dlopen so its destructor runs after the packages' C++ statics.
+std::unique_ptr<Module> retained;
+
+void close_module(void *module) {
+    std::unique_ptr<Module> m(static_cast<Module *>(module));
+    if (m && m->catalog.use_count() > 1) retained = std::move(m);
+}
 
 const ib_extension *load(std::unique_ptr<Module> &m, const char *path) {
-    metadata(*m, path);
-    // Statically linked packages must keep using their own Connection methods.
-    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
-    if (!library) throw std::runtime_error(dlerror());
-    m->library.reset(library, [](void *lib) { dlclose(lib); });
-    auto symbol = m->name + "_duckdb_cpp_init";
-    auto entry = reinterpret_cast<void (*)(void *)>(dlsym(library, symbol.c_str()));
-    if (!entry) throw std::runtime_error("missing C++ extension entry point " + symbol);
-    load_catalog(*m, entry);
-    if (m->functions.empty()) throw std::runtime_error("C++ extension registered no supported functions");
+    // Reject incompatible or duplicate packages before running any constructor.
+    auto group = packages(path);
+    m->libraries = std::make_shared<Libraries>();
+    auto &loaded = m->libraries->loaded;
+    loaded.reserve(group.size());
+    for (auto &package : group) {
+        m->name = std::move(package.name);
+        m->path = std::move(package.path);
+        m->version = std::move(package.version);
+        m->package_version = std::move(package.package_version);
+        loaded.push_back({std::move(package.adapter)});
+        m->loading_dependency = loaded.size() < group.size();
+        load_catalog(*m, load_entry);
+    }
+    if (m->functions.size() > 65535 - m->descriptors.size())
+        throw std::runtime_error("too many extension functions");
+    if (m->functions.empty() && m->descriptors.empty())
+        throw std::runtime_error("C++ extension registered no supported functions");
     for (auto &fn : m->functions) m->descriptors.push_back(fn->desc);
     m->api.base = {IB_ABI_V1, m->shapes.empty() ? sizeof(ib_extension) : sizeof(ib_extension_with_types),
                    m->name.c_str(), m->version.c_str(), m->descriptors.size(), m->descriptors.data(), m.get(), close_module};
@@ -76,5 +230,6 @@ extern "C" const ib_extension *iceblood_extension_init_v1(uint64_t abi, const ch
     } catch (...) {
         std::snprintf(error, IB_ERROR_SIZE, "unknown C++ extension initialization exception");
     }
+    ibcpp::close_module(m.release());
     return nullptr;
 }

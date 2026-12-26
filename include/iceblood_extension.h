@@ -50,6 +50,11 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 #define IB_SCALAR 1
 #define IB_AGGREGATE 2
 #define IB_TABLE 3
+/* One dispatcher per module. The scalar callback receives one VARCHAR
+   table name and writes a nullable VARCHAR table function call. Try the
+   registered scans in order. No flags or state. */
+#define IB_REPLACEMENT 4
+#define IB_COPY 5
 #define IB_CALLED_ON_NULL 1
 #define IB_VOLATILE 2
 /* Independent invocations may overlap. Synchronize any shared data. */
@@ -66,6 +71,9 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
    to call.out. Its single argument row contains typed NULL placeholders
    for nonconstant expressions. call.other points to the constant mask. */
 #define IB_RESOLVE_SCALAR 128
+/* Scalar or aggregate. Accept independently collated text arguments
+   and return uncollated text. Bytes are passed unchanged. */
+#define IB_IGNORE_COLLATION 256
 #define IB_MAX_ARGS 16
 /* One presence bit per slot, only for tables with IB_DYNAMIC_SCHEMA. */
 #define IB_MAX_DYNAMIC_ARGS 64
@@ -190,6 +198,24 @@ typedef struct {
     uint64_t type_count;
     const ib_nested_type *types;
 } ib_table_schema;
+
+/* IB_COPY uses the format name, zero argc, result and flags, and init,
+   update, finalize and destroy. Only init receives this descriptor through
+   other. Options exclude FORMAT and are sorted by name. Each value is a
+   single row. All pointers are borrowed for the duration of init.
+   COPY TO updates receive count rows and one argument vector per column.
+   COPY FROM receives one output vector per column and replaces count
+   (capacity) with the rows produced, zero for EOF. Finalize runs after
+   success, even for no rows. Destroy runs once after successful init,
+   including on failure or cancellation. */
+typedef struct {
+    const char *path;
+    uint64_t from;
+    ib_table_schema schema;
+    uint64_t option_count;
+    const ib_field *options;
+    const ib_vector *values;
+} ib_copy;
 
 /* Optional SQL services. Check size before accessing each appended field.
    Copy the host table during startup. Writes share the calling transaction.

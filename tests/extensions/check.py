@@ -183,6 +183,7 @@ def main():
     from geo import checks as geo_checks
     from any import checks as any_checks
     from host_query import checks as host_checks
+    from native_copy import checks as native_copy_checks
     from tables import checks as table_checks, lifecycle
     from nested import checks as nested_checks
     from lateral import checks as lateral_checks
@@ -196,7 +197,10 @@ def main():
     parser.add_argument("bridge", nargs="?", type=Path)
     parser.add_argument("duckdb_include", nargs="?", type=Path)
     parser.add_argument("--blood", type=Path)
+    parser.add_argument("--cpp", type=Path, help="also test mixed C v2 and C++ dependencies")
     args = parser.parse_args()
+    if args.cpp and not args.bridge:
+        parser.error("--cpp also requires the C v2 adapter and headers")
     if bool(args.bridge) != bool(args.duckdb_include):
         parser.error("supply both the DuckDB adapter and its include directory")
     binary = args.iceblood
@@ -210,7 +214,8 @@ def main():
         print("ok Iceblood C ABI and SQL", flush=True)
         for name, checks in [("types", type_checks), ("tables", table_checks),
                              ("nested", nested_checks), ("parallel", parallel_checks),
-                             ("geo", geo_checks), ("any", any_checks), ("host_query", host_checks)]:
+                             ("geo", geo_checks), ("any", any_checks), ("host_query", host_checks),
+                             ("native_copy", native_copy_checks)]:
             library = folder / (name + native.suffix)
             build(name + ".c", HERE.parents[1] / "include", library)
             checks(binary, library)
@@ -274,13 +279,26 @@ def main():
             "select native_total(duck_shift(i)) from range(5) t(i)", [(15,)])
         print("ok DuckDB adapter", flush=True)
 
+        from duck_callbacks import checks as callbacks_checks
+        from duck_config import checks as config_checks
+        from duck_files import checks as files_checks
+        from duck_copy import checks as copy_checks
+        from duck_arrow_v2 import checks as arrow_checks
         from duck_nested_v2 import checks as nested_checks
         from duck_table_v2 import checks as table_checks
 
+        arrow_checks(binary, bridge, args.duckdb_include, folder)
         nested_checks(binary, bridge, args.duckdb_include, folder)
         from geo_v2 import checks as geo_v2_checks
         geo_v2_checks(binary, bridge, args.duckdb_include, folder)
+        callbacks_checks(binary, bridge, args.duckdb_include, folder)
+        config_checks(binary, bridge, args.duckdb_include, folder)
+        files_checks(binary, bridge, args.duckdb_include, folder)
+        copy_checks(binary, bridge, args.duckdb_include, folder)
         table_checks(binary, bridge, args.duckdb_include, folder)
+        if args.cpp:
+            from cpp_mixed import mixed_checks
+            mixed_checks(binary, args.cpp.resolve(), bridge, folder)
 
 
 if __name__ == "__main__":

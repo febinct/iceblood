@@ -1,13 +1,16 @@
-"""Exercise trusted community C++ binaries, optionally against the identical signed DuckDB installation."""
+"""Exercise trusted community binaries with their matching adapter and optional signed reference."""
 
 import argparse
+import base64
 import filecmp
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 
 
 STOCK = (
@@ -309,6 +312,111 @@ CASES = {
 }
 
 
+# C packages use the same runner, passing duckv1.so for orc and duckv2.so for the others.
+COPY_INPUT = "select * from (values (1, 'alpha'), (2, 'beta')) t(n, label)"
+COPY_ROWS = [[1, "alpha"], [2, "beta"]]
+FORMATS = {"orc": "orc", "qvd_next": "qvd", "read_prs": "dta"}
+
+
+def file_cases(name, reader):
+    fmt = FORMATS[name]
+    return [
+        (f"select * from {reader}('@fixture') order by 1", COPY_ROWS),
+        (f"copy ({COPY_INPUT}) to '@output' (format {fmt}); "
+         f"select * from {reader}('@output') order by 1", COPY_ROWS),
+    ]
+
+
+C_CASES = {
+    "duckdb_geoip_rs": [
+        ("select i, geoip_asn_num(ip) as asn, geoip_asn_org(ip) as org from "
+         "(values (1,'10.0.0.1'), (2,'192.0.2.1'), (3,null)) t(i,ip) order by i",
+         [[1, 64496, "Example Networks"], [2, None, ""], [3, None, None]]),
+    ],
+    "units": [
+        ("select unit_convert(1::double, 'kW.h', 'J')::bigint as joules, "
+         "unit_convert_delta(10::double, 'Cel', '[degF]')::bigint as delta", [[3600000, 18]]),
+        ("select unit_valid(u) from (values (1,'kg/m3'), (2,'xyzzz'), (3,null)) t(i,u) order by i",
+         [[True], [False], [None]]),
+        ("select unit_convert(1::double, 'kW.h' collate nocase, 'J' collate noaccent)::bigint as joules, "
+         "unit_dimension('kg' collate nocase) as dimension, unit_dimension('kg' collate nocase) = 'm' as folded",
+         [[3600000, "M", False]]),
+    ],
+    "drain3": [
+        ("select drain_render('user <*> logged in from <IP>', ['bob', '10.0.0.1'])",
+         [["user bob logged in from 10.0.0.1"]]),
+        ("select a[1] as who, a[2] as ip from (select "
+         "drain_params('user <*> logged in from <IP>', 'user bob logged in from 10.0.0.1') as a)",
+         [["bob", "10.0.0.1"]]),
+        ("select c[1].size as n, c[1].template as message from "
+         "(select drain_clusters(drain_train(msg)) as c from (values ('line a'), ('line a')) t(msg))",
+         [[2, "line a"]]),
+    ],
+    "orc": file_cases("orc", "read_orc") + [
+        ("select * from '@fixture' order by 1", COPY_ROWS),
+    ],
+    "qvd_next": file_cases("qvd_next", "read_qvd") + [
+        # QVD exposes integer symbols as BIGINT. Test both direct and narrowed reads.
+        (f"create temp table stock_{kind}(n {kind}, label varchar); copy stock_{kind} from '@fixture' (format qvd); "
+         f"select n, label from stock_{kind} order by n", COPY_ROWS) for kind in ("bigint", "integer")
+    ],
+    "read_prs": file_cases("read_prs", "read_prs") + [
+        # Arrow Utf8View stores strings longer than 12 bytes out of line.
+        ("copy (select * from (values (1, 'short'), (2, 'a long label for arrow'), (3, null)) t(n, label)) "
+         "to '@output.long.dta' (format dta); "
+         "select * from read_prs('@output.long.dta', missing_string_as_null := true) order by n",
+         [[1, "short"], [2, "a long label for arrow"], [3, None]]),
+    ],
+}
+
+
+# zlib-compressed outputs from the COPY_INPUT statements above. Keep direct reads
+# independent of COPY support in Iceblood and of DuckDB availability at test time.
+FILE_DATA = {
+    "orc": (
+        "eNrzD3JmZ2BwY1QRZmBIzCnISExKLUkEi4R4MjBwsXEwCjBKsIFpJgkeIM0EpNmEmDgYgJgJhCsZGDiYBZykuIAkg4SEgroG"
+        "k5IUB48QEyOTFEdyfk5pbl68AZxlqMTEwQzE7AZMHv+BgJ/DXoBVoqFBQImJgUeDwQAs1vSFmdk/yFkaAOqEHUU="
+    ),
+    "qvd": (
+        "eNrtVF9r2zAQd7Y+DfYdjNlr5zhlYwXFhayYwYbDFoc+y/YlEchSkOTS7NNPOie24oat9Hkvtn5/dNadzkfunhoePoLSTIp5"
+        "lHycRiGIStZMbOfRusiuv0ShNlTUlEsB8+gAOrpL378jPx/rgpYcvgGtQVkmDC23aBmvc5l+mn6+vSXxQKD+VQE1Ut3LKiWx"
+        "BwYR1qYqWAMnvcdoWclWVTA2XmI9e8b4M7PPjawr9hvS68R3ItXZDD0L5kM0YElyaiET+9aQeCBQzxjwWuMa61Uj4dUQeSRx"
+        "kyDxAHp9wcxys9Fg0imJB+DrD6w2uzRBuVt7KtXdRqoHNm+bElQmVUOHSC6jwx7Sdf49Xz7kNh2HPFXcQ+Vi4dvj1xqKnWyd"
+        "dFp6atYYWz339EgXgcSjOLjTftYPQOKLZyW5XG5Wh6aUXKcza/Jg7xnKNq7ZDxBbVzErHZe9VNCt9g+1Msr+HukH0TagWOX6"
+        "AIkLFiYMbEE9s7jG6IO6/+RCI7ygPTgtgf+jRZL/LfKaFkn+0iM3L+8RA0/mFbd/vFN9HI2y2SvQbka7weghlH9BJVW9OJhu"
+        "UtkbHTHocsl2fJ/7CaJ+THZ2c5b3KeeZlzKe+Hz4B5NJEASTN/ZxRfl+R4OrEgwNgrd/ACRczZs="
+    ),
+    "dta": (
+        "eNrtVTtOAzEQ3URAaLgAfeiCSRek0VSIJigNB1jNJgO7kjdZ2QNSDsFluAs3oOYASAjstTcLS5cmSGSa53lj+Y2ef2CFhNKF"
+        "EELOtGCDYFgzWcbxeAKqSSBbC6+Mn3Bzew2qTWGK/QTUFGHmBiFAzRA0ZazRJ2EEUpTs9MoKHdcmoBrlklwpxlPE417AUcSr"
+        "qJFGfI14chDw+SjgS8S3iB8RTwcBzwZNq14VHskUlGlOZV2xxffPQ1fpkH7SklzbuEx2HLWju2ygNieYAXZlRBdWsCltCLhb"
+        "mZLE4nByfnG/jc5wdGm3bLDRdtumHzitLUtDy8m/D79/XVfaS1Cze5v28ReO6c8zCfOcDM2FjXtgirkj1C9m4f407JGucupn"
+        "LOSWqSmwYvwSKuK3K+DZTtp+jV+zLafy"
+    ),
+}
+
+
+def asn_fixture(folder):
+    # MaxMind DB with one 24-bit node. The lower half of IPv4 resolves to
+    # ASN 64496, the upper half has no record. No public IP database needed.
+    def string(text):
+        n = len(text)
+        header = bytes([0x40 + n]) if n < 29 else bytes([0x5d, n - 29])
+        return header + text.encode("ascii")
+
+    def mapping(entries):
+        return bytes([0xe0 + len(entries)]) + b"".join(string(k) + v for k, v in entries.items())
+
+    record = mapping({"autonomous_system_number": b"\xc2\xfb\xf0",
+                      "autonomous_system_organization": string("Example Networks")})
+    metadata = mapping({"binary_format_major_version": b"\xa1\x02", "binary_format_minor_version": b"\xa1\x00",
+                        "build_epoch": b"\x01\x02\x01", "database_type": string("GeoLite2-ASN"),
+                        "description": mapping({"en": string("Test")}), "ip_version": b"\xa1\x04",
+                        "languages": b"\x01\x04" + string("en"), "node_count": b"\xc1\x01", "record_size": b"\xa1\x18"})
+    tree = b"\0\0\x11\0\0\x01" + bytes(16)
+    Path(folder, "GeoLite2-ASN.mmdb").write_bytes(tree + record + b"\xab\xcd\xefMaxMind.com" + metadata)
+
+
 FIXTURES = {
     "zim": ("invalid.zim", "invalid ZIM"),
     "webbed": ("inventory.xml", """
@@ -346,6 +454,17 @@ FIXTURES = {
 
 
 def queries(name, folder):
+    if name in FORMATS:
+        fmt = FORMATS[name]
+        fixture = Path(folder, "input." + fmt).resolve()
+        fixture.write_bytes(zlib.decompress(base64.b64decode(FILE_DATA[fmt])))
+        output = fixture.with_name("output." + fmt)
+        return [(sql.replace("@fixture", str(fixture).replace("'", "''"))
+                    .replace("@output", str(output).replace("'", "''")), rows) for sql, rows in C_CASES[name]]
+    if name in C_CASES:
+        if name == "duckdb_geoip_rs":
+            asn_fixture(folder)
+        return C_CASES[name]
     if name == "zipfs":
         fixture = Path(folder, "files.zip").resolve()
         with zipfile.ZipFile(fixture, "w") as archive:
@@ -378,7 +497,7 @@ def reference(path, directory):
     import duckdb
 
     sql_queries = json.load(sys.stdin)
-    if path.stem not in CASES:
+    if path.stem not in CASES and path.stem not in C_CASES:
         raise ValueError(path.stem)
     with duckdb.connect(config={"extension_directory": directory, "threads": 1,
                                 "autoinstall_known_extensions": False, "autoload_known_extensions": False}) as db:
@@ -403,19 +522,38 @@ def last_result(output):
 def run(args, path, folder):
     name = path.stem
     cases = queries(name, folder)
+
+    def isolated_cases(subdir):
+        # A missing COPY output must not be masked by a file from another process.
+        if name not in FORMATS:
+            return cases
+        directory = Path(folder, subdir)
+        directory.mkdir()
+        return queries(name, directory)
+
+    env = os.environ.copy()
+    if name == "duckdb_geoip_rs":
+        env["MAXMIND_MMDB_DIR"] = str(Path(folder).resolve())
     results = {"name": name, "matched": 0, "total": len(cases), "errors": []}
     if args.reference:
         data = subprocess.check_output([args.reference, "-B", __file__, "--oracle", str(path),
                                         str(args.extension_directory)], text=True, timeout=30,
-                                       input=json.dumps([sql for sql, _ in cases]))
+                                       input=json.dumps([sql for sql, _ in isolated_cases("oracle")]), env=env)
         expected = json.loads(data)
     else:
         expected = [rows for _, rows in cases]
-    command = [args.iceblood, "--no-init", "--workers", "2", "--mode", "json",
-               "--extension", f"{args.bridge.resolve()}={path}"]
-    for (sql, _), rows in zip(cases, expected, strict=True):
+    cli = [args.iceblood, "--no-init", "--workers", "2", "--mode", "json"]
+    command = [*cli, "--extension", f"{args.bridge.resolve()}={path}"]
+    controls = isolated_cases("control")
+    for (sql, _), (plain_sql, _), rows in zip(cases, controls, expected, strict=True):
         try:
-            p = subprocess.run([*command, sql], capture_output=True, text=True, timeout=30)
+            if name in C_CASES:
+                control = subprocess.run([*cli, plain_sql], capture_output=True, text=True, timeout=30, env=env)
+                if control.returncode <= 0:
+                    results["errors"].append(["unexpected control result without extension", plain_sql,
+                                              control.returncode])
+                    continue
+            p = subprocess.run([*command, sql], capture_output=True, text=True, timeout=30, env=env)
             results.setdefault("partial", p.stderr.count("DuckDB partial:"))
             if p.returncode:
                 results["errors"].append([sql, p.returncode, p.stderr[-1024:]])
@@ -444,7 +582,7 @@ def main():
         parser.error("supply --reference and --extension-directory together")
     failed = False
     for path in args.extensions:
-        if path.stem not in CASES:
+        if path.stem not in CASES and path.stem not in C_CASES:
             parser.error(f"no SQL probe for {path.name}")
         try:
             with tempfile.TemporaryDirectory() as folder:

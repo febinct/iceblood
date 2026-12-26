@@ -24,7 +24,9 @@ class Context {
     struct Impl;
     std::unique_ptr<Impl> impl;
 public:
-    explicit Context(Module &);
+    enum class Role { query, connection, bind };
+    explicit Context(Module &, Role = Role::query);
+    void fail(const char *message) noexcept;
     ~Context();
     void *client();
     void *execution();
@@ -37,7 +39,7 @@ class Expression : public Context {
     std::unique_ptr<Impl> impl;
 public:
     Expression(Module &, Function &);
-    Expression(Module &, Function &, const ib_call &);
+    Expression(Module &, Function &, const ib_call &, Role = Role::query);
     ~Expression();
     void *state();
     void *expr();

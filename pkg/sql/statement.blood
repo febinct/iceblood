@@ -79,11 +79,17 @@ pub struct CopyTo {
     pub open: Option<Expr> = .None,
 }
 
+/// Registered formats distinguish quoted text from numbers and booleans.
+/// Built-in readers still interpret the spelling according to the option.
+@derive(Copy, Eq, Show)
+pub enum CopyForm { Text, Number, Flag, List }
+
 pub struct CopyOption {
     /// In small letters.
     pub name: str,
     /// One value, those of a list, or none.
     pub values: Vec<str>,
+    pub form: CopyForm = .Text,
     /// What the values are called, in `{name: value}`.
     pub keys: Vec<str>,
     /// The parameter of a prepared statement that is the value, until `EXECUTE` puts it into `values`.
@@ -1054,6 +1060,31 @@ pub fn format_named(file: str) -> str {
     if s.ends_with(".parquet") { "parquet" } else { "csv" }
 }
 
+/// A source bound only for COPY FROM, once the target column types are known.
+pub const COPY_SOURCE: str = "\0copy from"
+
+/// Options of a registered format. No reader defaults or built-in format options.
+pub fn copy_arguments(options: Vec<CopyOption>) -> Vec<(str, Expr)> fails { SyntaxError } {
+    let out: Vec<(str, Expr)> = []
+    for o in options {
+        if o.form == .List || o.keys.len() > 0 || o.order.len() > 0 || o.values.len() > 1 {
+            fail SyntaxError { at: o.at, what: "COPY option ${o.name} needs a scalar value" }
+        }
+        if o.name == "format" { continue }
+        let value: Expr = if o.open is .Some(e) { e.clone() } else if o.values.len() == 0 { .Bool(true) } else {
+            let v: view str = o.values[0]
+            match o.form {
+                .Number if v.starts_with("-") => .Negate(.Number { text: v[1..v.len()].clone() }),
+                .Number => .Number { text: o.values[0].clone() },
+                .Flag => .Bool(v == "true"),
+                _ => .Text { value: o.values[0].clone() },
+            }
+        }
+        out.push((o.name.clone(), move value))
+    }
+    out
+}
+
 /// `COPY .. FROM` is an `INSERT`.
 fn Parser.copy_from(mut p: Parser, name: Vec<str>, columns: Vec<str>) -> Statement fails { SyntaxError } {
     let at: u64 = p.tokens[p.i].at
@@ -1075,7 +1106,10 @@ fn Parser.copy_from(mut p: Parser, name: Vec<str>, columns: Vec<str>) -> Stateme
         format = "json"
         if !options.any(|o: CopyOption| -> bool { o.name == "geojson" }) { named.push(("geojson", Expr.Bool(true))) }
     }
-    if format is "csv" | "json" || format == LATER { named.push((TABLE_COLUMNS.clone(), Expr.Null)) } else if format != "parquet" { fail SyntaxError { at: at, what: "COPY FROM has the formats csv, json and parquet, not $format" } }
+    if format is "csv" | "json" || format == LATER { named.push((TABLE_COLUMNS.clone(), Expr.Null)) } else if format != "parquet" {
+        let rows: TableRef = .Function { name: COPY_SOURCE.clone(), args: [open ?? Expr.Text { value: file }, .Text { value: move format }], named: copy_arguments(options)?, alias: "", columns: [], at: at }
+        return .Insert { name: name.clone(), columns: columns.clone(), by_name: false, query: [select_from([everything()], [move rows], [])] }
+    }
     for o in options {
         if o.name == "format" { continue }
         // Each file says it itself.
@@ -1121,6 +1155,7 @@ fn Parser.copy_options(mut p: Parser) -> Vec<CopyOption> fails { SyntaxError } {
         } else if o.name == "order_by" {
             o.order = p.option_order(at)?
         } else if p.is_symbol("(") || p.is_symbol("[") {
+            o.form = .List
             let end: str = if p.is_symbol("(") { ")" } else { "]" }
             p.i += 1
             loop {
@@ -1151,6 +1186,8 @@ fn Parser.copy_options(mut p: Parser) -> Vec<CopyOption> fails { SyntaxError } {
             let from: u64 = p.i
             // No column has an empty name, which stands for none.
             if o.name is "geometry_column" | "id_column" && p.take_word("null") { o.values.push("") } else { o.values.push(p.copy_value()?) }
+            if p.tokens[p.i - 1].kind == .Number { o.form = .Number }
+            if p.tokens[from].kind == .Word && p.tokens[from].text is "true" | "false" { o.form = .Flag }
             if wrong_kind(o.name, p.tokens[from].kind, p.tokens[from].text) is .Some(why) { fail SyntaxError { at: at, what: move why } }
         }
         out.push(move o)

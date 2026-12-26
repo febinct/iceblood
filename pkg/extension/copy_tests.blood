@@ -1,0 +1,82 @@
+namespace extension
+
+test "COPY and replacement registrations stay out of scalar overload resolution" {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            let p = new_block(FUNCTION_BYTES + 16)?
+            defer CallApi.free(at<u8>(p))
+            let name = p + FUNCTION_BYTES
+            let arg = name + 8
+            put_bytes(name, "Custom\0")
+            let f = NativeFunction {
+                name, kind: COPY, argc: 0, args: 0, result: 0, flags: 0, user: 0, scalar: 0,
+                state_size: 8, init: 1, update: 1, combine: 0, finalize: 1, destroy: 1,
+            }
+            at<NativeFunction>(p).write(f)
+            let format = read_function(p, 0)?
+            assert format.name == "custom" && format.copy && !format.replacement
+            let scalar = Function { name: "custom", args: [], result: 4, aggregate: false, flags: 0, address: 0 }
+            assert !same_signature(format, scalar)
+            f.finalize = 0
+            at<NativeFunction>(p).write(f)
+            assert (try read_function(p, 0)) is .Err(.Message { what: "custom: missing finalize callback" })
+            f.scalar = 1
+            at<NativeFunction>(p).write(f)
+            assert (try read_function(p, 0)) is .Err(.Message { what: "custom: invalid COPY descriptor" })
+            f = NativeFunction {
+                name, kind: REPLACEMENT, argc: 1, args: arg, result: 4, flags: 0, user: 0, scalar: 1,
+                state_size: 0, init: 0, update: 0, combine: 0, finalize: 0, destroy: 0,
+            }
+            at<NativeFunction>(p).write(f)
+            at<u64>(arg).write(4)
+            let scan = read_function(p, 0)?
+            assert scan.replacement && !scan.copy && scan.args == [4] && scan.result == 4
+            scalar.args = [4]
+            assert !same_signature(scalar, scan)
+            at<u64>(arg).write(ANY)
+            assert (try read_function(p, 0)) is .Err(.Message { what: "custom: invalid replacement scan descriptor" })
+            at<u64>(arg).write(4)
+            f.flags = 8
+            at<NativeFunction>(p).write(f)
+            assert (try read_function(p, 0)) is .Err(.Message { what: "custom: invalid replacement scan descriptor" })
+        }
+    }
+}
+
+test "COPY init borrows a standalone schema and one row of typed options" {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            let schema = TableSchema { fields: [Field { name: "array", kind: NESTED }], shapes: [list_shape(2)] }
+            let values: Vec<Column> = [
+                Column { kind: 1, valid: [1], bits: [1] },
+                Column { kind: 4, valid: [1], texts: [[97, 0, 98]] },
+            ]
+            let spec = copy_spec("résultat.dat", true, schema, ["binary", "label"], values, 65536)?
+            let p = copy_frame(spec, values)?
+            defer CallApi.free(at<u8>(p))
+            let c = at<NativeCopy>(p).read()
+            assert c.from == 1 && descriptor_text(c.path, "path")? == "résultat.dat"
+            assert same_schema(read_schema(c.schema, "COPY")?, schema)
+            let options = at<NativeCopyOptions>(p + COPY_OPTIONS).read()
+            assert options.count == 2 && read_fields(options.fields, 2, "COPY", 0, false)? == spec.options
+            let a = read_result(at<NativeVector>(options.values).read(), 1)?
+            let b = read_result(at<NativeVector>(options.values + VECTOR_BYTES).read(), 1)?
+            assert a.kind == 1 && a.bits == values[0].bits
+            assert b.kind == 4 && b.texts == values[1].texts
+        }
+    }
+}
+
+test "COPY checks options and both copies of an input before calling the writer" {
+    let schema = TableSchema { fields: [Field { name: "s", kind: 4 }], shapes: [] }
+    let values: Vec<Column> = [Column { kind: 4, valid: [1], texts: [[65]] } for _ in 0..2]
+    assert (try copy_spec("f", false, schema, ["a", "a"], values, 65536)) is .Err(.Message { what: "invalid COPY option name or order" })
+    assert (try copy_spec("f\0x", false, schema, [], [], 65536)) is .Err(.Message { what: "invalid COPY path" })
+    let args: Vec<Column> = [Column { kind: 4, valid: [1], texts: [Vec.filled<u8>(1024, 65)] }]
+    let left: u64 = 2048
+    assert (try copy_vectors(schema.fields, args, 1, mut left)) is .Err(.Message { what: "extension result batch exceeds memory limit" })
+    left = 4096
+    copy_vectors(schema.fields, args, 1, mut left)?
+    args[0].valid.clear()
+    assert (try copy_vectors(schema.fields, args, 1, mut left)) is .Err(.Message { what: "extension argument type or length mismatch" })
+}

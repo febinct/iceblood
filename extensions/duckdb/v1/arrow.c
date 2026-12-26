@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "bridge.h"
+#include "query.h"
 #include "arrow.h"
 
 #include <stdio.h>
@@ -115,29 +115,46 @@ static const char *export_field(duckdb_ext_api_v1 *api, duckdb_logical_type logi
     return NULL;
 }
 
+static bool init_schema(struct ArrowSchema *out, idx_t count) {
+    *out = (struct ArrowSchema){.release = release_schema, .format = strdup("+s"), .name = strdup("duckdb_query_result")};
+    if (count) out->children = calloc(count, sizeof(*out->children));
+    if (out->format && out->name && (!count || out->children)) return true;
+    release_schema(out);
+    return false;
+}
+
+static struct ArrowSchema *new_field(struct ArrowSchema *out) {
+    struct ArrowSchema *field = calloc(1, sizeof(*field));
+    if (field) out->children[out->n_children++] = field;
+    return field;
+}
+
+static const char schema_oom[] = "out of memory exporting Arrow schema";
+static const char batch_oom[] = "out of memory exporting Arrow batch";
+
+static const char *export_schema(duckdb_logical_type const *types, const char **names, idx_t count,
+                                 struct ArrowSchema *out) {
+    duckdb_ext_api_v1 api = {0};
+    ib_duck_types_api(&api);
+    if (!init_schema(out, count)) return schema_oom;
+    for (idx_t i = 0; i < count; ++i) {
+        struct ArrowSchema *field = new_field(out);
+        const char *err = field ? export_field(&api, types[i], names[i], field) : schema_oom;
+        if (err) {
+            release_schema(out);
+            return err;
+        }
+    }
+    return NULL;
+}
+
 static duckdb_error_data to_arrow_schema(duckdb_arrow_options options, duckdb_logical_type *types,
                                          const char **names, idx_t count, struct ArrowSchema *out) {
     if (!options || !out || count > 1024 || (count && (!types || !names)))
         return invalid("invalid DuckDB Arrow schema arguments");
-    duckdb_ext_api_v1 api = {0};
-    ib_duck_types_api(&api);
-    *out = (struct ArrowSchema){.release = release_schema, .format = strdup("+s"), .name = strdup("duckdb_query_result")};
-    if (count) out->children = calloc(count, sizeof(*out->children));
-    if (!out->format || !out->name || (count && !out->children)) goto oom;
-    for (idx_t i = 0; i < count; ++i) {
-        struct ArrowSchema *field = calloc(1, sizeof(*field));
-        if (!field) goto oom;
-        out->children[out->n_children++] = field;
-        const char *err = export_field(&api, types[i], names[i], field);
-        if (err) {
-            release_schema(out);
-            return invalid(err);
-        }
-    }
-    return NULL;
-oom:
-    release_schema(out);
-    return ib_duck_error_data(DUCKDB_ERROR_OUT_OF_MEMORY, "out of memory exporting Arrow schema");
+    const char *err = export_schema(types, names, count, out);
+    if (err == schema_oom) return ib_duck_error_data(DUCKDB_ERROR_OUT_OF_MEMORY, err);
+    return err ? invalid(err) : NULL;
 }
 
 /* Limit total physical bytes, including repeated string data. Keep even
@@ -251,13 +268,11 @@ static const char *export_column(duckdb_ext_api_v1 *api, duckdb_vector vector, d
     return NULL;
 }
 
-static duckdb_error_data data_chunk_to_arrow(duckdb_arrow_options options, duckdb_data_chunk chunk,
-                                            struct ArrowArray *out) {
-    if (!options || !chunk || !out) return invalid("invalid Arrow conversion arguments");
+static const char *export_batch(duckdb_data_chunk chunk, struct ArrowArray *out) {
     duckdb_ext_api_v1 api = {0};
     ib_duck_vectors_api(&api);
     idx_t n = ib_duck_chunk_size(chunk), count = api.duckdb_data_chunk_get_column_count(chunk);
-    if (n > IB_DUCK_VECTOR_SIZE || count > 1024) return invalid("Arrow chunk too large");
+    if (n > IB_DUCK_VECTOR_SIZE || count > 1024) return "Arrow chunk too large";
     *out = (struct ArrowArray){.release = release_array, .length = n};
     out->buffers = calloc(1, sizeof(*out->buffers));
     if (count) out->children = calloc(count, sizeof(*out->children));
@@ -274,16 +289,151 @@ static duckdb_error_data data_chunk_to_arrow(duckdb_arrow_options options, duckd
         const char *err = type ? export_column(&api, v, type, n, a, &left) : "Arrow vector shorter than chunk";
         if (err) {
             release_array(out);
-            return invalid(err);
+            return err;
         }
     }
     return NULL;
 oom:
     release_array(out);
-    return ib_duck_error_data(DUCKDB_ERROR_OUT_OF_MEMORY, "out of memory exporting Arrow batch");
+    return batch_oom;
+}
+
+static duckdb_error_data data_chunk_to_arrow(duckdb_arrow_options options, duckdb_data_chunk chunk,
+                                            struct ArrowArray *out) {
+    if (!options || !chunk || !out) return invalid("invalid Arrow conversion arguments");
+    const char *err = export_batch(chunk, out);
+    if (err == batch_oom) return ib_duck_error_data(DUCKDB_ERROR_OUT_OF_MEMORY, err);
+    return err ? invalid(err) : NULL;
+}
+
+/* A legacy Arrow result owns the query snapshot and a cursor into it.
+   Convert each batch on demand. Released or moved batches are independent
+   of subsequent fetches and destroying the result. */
+typedef struct {
+    struct _duckdb_arrow handle;
+    duckdb_result result;
+    const char *error;
+} arrow_result;
+
+static duckdb_state run_arrow(duckdb_connection con, const char *sql, duckdb_prepared_statement prepared,
+                              duckdb_arrow *out) {
+    if (!out) return DuckDBError;
+    *out = NULL;
+    duckdb_ext_api_v1 api = {0};
+    ib_duck_prepare_api(&api);
+    if (prepared && api.duckdb_prepare_error(prepared)) return DuckDBError;
+    arrow_result *r = calloc(1, sizeof(*r));
+    if (!r) return DuckDBError;
+    *out = &r->handle;
+    return prepared ? api.duckdb_execute_prepared(prepared, &r->result)
+                    : api.duckdb_query(con, sql, &r->result);
+}
+
+static duckdb_state query_arrow(duckdb_connection con, const char *sql, duckdb_arrow *out) {
+    return run_arrow(con, sql, NULL, out);
+}
+
+static duckdb_state execute_prepared_arrow(duckdb_prepared_statement prepared, duckdb_arrow *out) {
+    if (!prepared) return DuckDBError;
+    return run_arrow(NULL, NULL, prepared, out);
+}
+
+static void destroy_arrow(duckdb_arrow *handle) {
+    if (!handle || !*handle) return;
+    arrow_result *r = (arrow_result *)*handle;
+    ib_duck_destroy_result(&r->result);
+    free(r);
+    *handle = NULL;
+}
+
+static const char *query_arrow_error(duckdb_arrow handle) {
+    arrow_result *r = (arrow_result *)handle;
+    if (!r || !r->result.internal_data) return "invalid DuckDB Arrow result";
+    return r->error ? r->error : ib_duck_result_error(&r->result);
+}
+
+static idx_t arrow_row_count(duckdb_arrow handle) {
+    return query_arrow_error(handle) ? 0 : ((arrow_result *)handle)->result.deprecated_row_count;
+}
+
+static idx_t arrow_column_count(duckdb_arrow handle) {
+    return query_arrow_error(handle) ? 0 : ((arrow_result *)handle)->result.deprecated_column_count;
+}
+
+static idx_t arrow_rows_changed(duckdb_arrow handle) {
+    return query_arrow_error(handle) ? 0 : ((arrow_result *)handle)->result.deprecated_rows_changed;
+}
+
+static duckdb_state query_arrow_schema(duckdb_arrow handle, duckdb_arrow_schema *out) {
+    if (!out) return DuckDBSuccess;
+    if (!*out || query_arrow_error(handle)) return DuckDBError;
+    arrow_result *r = (arrow_result *)handle;
+    const ib_table_schema *schema = ib_duck_schema(&r->result);
+    const char *names[1024];
+    if (!schema || schema->count > 1024) return DuckDBError;
+    for (idx_t i = 0; i < schema->count; ++i) names[i] = schema->columns[i].name;
+    r->error = export_schema(ib_duck_result_types(&r->result), names, schema->count, (struct ArrowSchema *)*out);
+    return r->error ? DuckDBError : DuckDBSuccess;
+}
+
+/* This is the ADBC parameter schema, even after binding. Its fields use
+   zero-based ordinal names and the Arrow null type for unknown types. */
+static duckdb_state prepared_arrow_schema(duckdb_prepared_statement prepared, duckdb_arrow_schema *out) {
+    if (!out) return DuckDBSuccess;
+    duckdb_ext_api_v1 api = {0};
+    ib_duck_prepare_api(&api);
+    if (!prepared || !*out || api.duckdb_prepare_error(prepared)) return DuckDBError;
+    idx_t count = api.duckdb_nparams(prepared);
+    struct ArrowSchema *schema = (struct ArrowSchema *)*out;
+    if (schema->release) schema->release(schema);
+    if (!init_schema(schema, count)) return DuckDBError;
+    for (idx_t i = 0; i < count; ++i) {
+        struct ArrowSchema *field = new_field(schema);
+        if (!field) goto oom;
+        char name[24];
+        snprintf(name, sizeof(name), "%llu", (unsigned long long)i);
+        *field = (struct ArrowSchema){.release = release_schema, .format = strdup("n"), .flags = 2, .name = strdup(name)};
+        if (!field->name || !field->format) goto oom;
+    }
+    return DuckDBSuccess;
+oom:
+    release_schema(schema);
+    return DuckDBError;
+}
+
+static duckdb_state query_arrow_array(duckdb_arrow handle, duckdb_arrow_array *out) {
+    if (!out) return DuckDBSuccess;
+    if (!*out || query_arrow_error(handle)) return DuckDBError;
+    arrow_result *r = (arrow_result *)handle;
+    duckdb_data_chunk chunk = ib_duck_fetch_chunk(r->result);
+    if (!chunk) return query_arrow_error(handle) ? DuckDBError : DuckDBSuccess;
+    r->error = export_batch(chunk, (struct ArrowArray *)*out);
+    ib_duck_free_chunk(chunk);
+    return r->error ? DuckDBError : DuckDBSuccess;
+}
+
+static void result_arrow_array(duckdb_result result, duckdb_data_chunk chunk, duckdb_arrow_array *out) {
+    if (!out) return;
+    if (!result.internal_data || !chunk || !*out) {
+        ib_duck_error("invalid DuckDB Arrow batch arguments");
+        return;
+    }
+    const char *err = export_batch(chunk, (struct ArrowArray *)*out);
+    if (err) ib_duck_error(err);
 }
 
 void ib_duck_arrow_api(duckdb_ext_api_v1 *api) {
+    api->duckdb_query_arrow = query_arrow;
+    api->duckdb_execute_prepared_arrow = execute_prepared_arrow;
+    api->duckdb_query_arrow_schema = query_arrow_schema;
+    api->duckdb_prepared_arrow_schema = prepared_arrow_schema;
+    api->duckdb_query_arrow_array = query_arrow_array;
+    api->duckdb_result_arrow_array = result_arrow_array;
+    api->duckdb_query_arrow_error = query_arrow_error;
+    api->duckdb_arrow_row_count = arrow_row_count;
+    api->duckdb_arrow_column_count = arrow_column_count;
+    api->duckdb_arrow_rows_changed = arrow_rows_changed;
+    api->duckdb_destroy_arrow = destroy_arrow;
     api->duckdb_result_get_arrow_options = result_options;
     api->duckdb_connection_get_arrow_options = connection_options;
     api->duckdb_destroy_arrow_options = destroy_options;

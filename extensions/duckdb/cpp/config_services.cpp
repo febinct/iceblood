@@ -1,5 +1,7 @@
 #include "config_services.hpp"
+#include "catalog.hpp"
 #include "http.hpp"
+#include <type_traits>
 #include <deque>
 #include <map>
 #include <unordered_set>
@@ -165,14 +167,76 @@ struct Transport {
 static_assert(sizeof(TransportConfig) == 112 && sizeof(ClientBucket) == 240 && sizeof(Publication) == 48);
 static_assert(sizeof(Transport) == 280 && offsetof(Transport, current) == 256);
 
+// The connection manager inside a statically linked package must still
+// reject connections to its private engine. Only Iceblood can open clients.
+struct ConnectionGuard {
+    virtual ~ConnectionGuard() = default;
+    virtual void opened(void *) { throw std::runtime_error("nested DuckDB connections are unsupported"); }
+    virtual void closed(void *) {}
+    virtual void begin_load(void *, const String &) {}
+    virtual void loaded(void *, const String &) {}
+    virtual void failed(void *, const String &, const void *) {}
+};
+
+// ExtensionCallbackManager publishes immutable snapshots. Copies must retain
+// every category, including those only the package's own parser can use.
+template<bool patch> struct Hooks {
+    // 2.0.1 inserted pre_bind before post_bind and get_sql_value.
+    struct Planner { Method methods[patch ? 3 : 2]; Shared info; };
+    struct Optimizer { Method optimize, pre; Shared info; };
+    using Map = std::unordered_map<String, Shared, IdentifierHash, IdentifierEqual>;
+    std::vector<Shared> dialects;
+    std::vector<ParserHook> parsers;
+    Map grammars;
+    std::vector<Planner> planners;
+    std::vector<Optimizer> optimizers;
+    std::vector<Shared> operators;
+    Map storage;
+    std::vector<Shared> callbacks{std::make_shared<ConnectionGuard>()};
+    Map profilers;
+};
+struct Callbacks {
+    std::mutex lock;
+    Shared registry;
+    std::vector<String> schemas;
+
+    explicit Callbacks(const Module &m) {
+        if (m.version == "v2.0.0") registry = std::make_shared<Hooks<false>>();
+        else registry = std::make_shared<Hooks<true>>();
+    }
+    template<class F> void visit(const Module &m, F use) const {
+        auto owner = std::atomic_load(&registry);
+        if (m.version == "v2.0.0") use(at<Hooks<false>>(owner.get()));
+        else use(at<Hooks<true>>(owner.get()));
+    }
+    template<class F> void add(const Module &m, F append) {
+        std::lock_guard<std::mutex> guard(lock);
+        visit(m, [&](const auto &current) {
+            auto next = std::make_shared<std::decay_t<decltype(current)>>(current);
+            append(*next);
+            std::atomic_store(&registry, Shared(std::move(next)));
+        });
+    }
+};
+static_assert(sizeof(Callbacks) == 88 && sizeof(Hooks<true>) == 312 && sizeof(Hooks<false>) == 312);
+static_assert(offsetof(Hooks<true>, parsers) == 24 && offsetof(Hooks<false>, parsers) == 24);
+static_assert(offsetof(Hooks<true>, callbacks) == 232 && offsetof(Hooks<false>, callbacks) == 232);
+static_assert(sizeof(Hooks<true>::Planner) == 40 && sizeof(Hooks<false>::Planner) == 32);
+static_assert(sizeof(Hooks<true>::Optimizer) == 32);
+
+Callbacks &callbacks(Module &m) {
+    return *at<Callbacks *>(m.db, m.version == "v2.0.0" ? 1600 : 1656);
+}
+
 struct Services {
     Secrets secrets;
     std::map<uint16_t, String> errors;
     Indexes indexes;
     Logs logs;
     Transport http;
+    Callbacks hooks;
 
-    explicit Services(Module &m) : secrets(m.db), http(m) { logs.db = m.db; }
+    explicit Services(Module &m) : secrets(m.db), http(m), hooks(m) { logs.db = m.db; }
 };
 
 Settings &global(Module &m) {
@@ -207,6 +271,7 @@ std::shared_ptr<void> make_config_services(Module &m) {
     at<void *>(m.db, 96) = &services->secrets;
     at<void *>(m.db, 1128 + patch) = &services->errors;
     at<void *>(m.db, 1592 + patch) = &services->indexes;
+    at<void *>(m.db, 1600 + patch) = &services->hooks;
     at<void *>(m.db, 1616 + patch) = &services->http;
     at<void *>(m.db, 1824 + patch) = &services->logs;
     return services;
@@ -214,6 +279,14 @@ std::shared_ptr<void> make_config_services(Module &m) {
 
 void check_config_services(Module &m, void *services) {
     auto &s = *static_cast<Services *>(services);
+    s.hooks.visit(m, [&](const auto &hooks) {
+        if (!hooks.parsers.empty() || !hooks.dialects.empty() || !hooks.grammars.empty())
+            m.skip(m.name, "parser extensions cannot change Iceblood SQL syntax");
+        if (!hooks.planners.empty() || !hooks.optimizers.empty() || !hooks.operators.empty())
+            m.skip(m.name, "planning hooks are unavailable in Iceblood SQL");
+        if (!hooks.storage.empty()) m.skip(m.name, "storage hooks are unavailable in Iceblood SQL");
+        if (!hooks.profilers.empty()) m.skip(m.name, "extension profiling is disabled");
+    });
     if (!s.secrets.functions.empty() || !s.secrets.types.empty() || !s.secrets.stores.empty())
         m.skip(m.name, "secret providers are unavailable in Iceblood SQL");
     if (!s.indexes.types.empty())
@@ -222,6 +295,125 @@ void check_config_services(Module &m, void *services) {
         m.skip(m.name, "extension logging is disabled");
     if (!global(m).parameters.empty())
         m.skip(m.name, "extension settings cannot be changed from Iceblood SQL");
+}
+
+std::vector<Shared> connection_hooks(Module &m) {
+    auto registry = std::atomic_load(&callbacks(m).registry);
+    const auto &hooks = at<std::vector<Shared>>(registry.get(), 232);
+    // The adapter's guard is installed before any package code can append
+    // callbacks. Never call the guard on one of our own worker connections.
+    if (hooks.empty()) throw std::runtime_error("missing extension connection guard");
+    for (const auto &hook : hooks)
+        if (!hook) throw std::runtime_error("null extension callback");
+    return {hooks.begin() + 1, hooks.end()};
+}
+
+void run_load_hooks(Module &m, const std::function<void()> &load) {
+    auto *manager = at<Extensions *>(m.db, m.version == "v2.0.0" ? 1704 : 1760);
+    auto info = manager->current(m);
+    const auto &name = info->orig_ext_name;
+    using Event = void (*)(void *, void *, const String &);
+    auto notify = [&](size_t slot) {
+        for (auto &hook : connection_hooks(m))
+            at<Event>(at<void *>(hook.get()), slot * sizeof(void *))(hook.get(), m.db, name);
+    };
+    try {
+        notify(4);
+        load();
+        notify(5); // Includes callbacks registered by this entry point.
+    } catch (...) {
+        // Finish publishes metadata before calling loaded observers. A
+        // rejecting observer must leave only earlier dependencies loaded.
+        info->is_loaded = false;
+        info->install_info.reset();
+        info->load_info.reset();
+        if (m.version != "v2.0.0") info->file_path.clear();
+        // Preserve the primary exception even if the error observer fails.
+        const char *message = "unknown C++ extension exception";
+        try { throw; } catch (const std::exception &e) { message = e.what(); } catch (...) {}
+        HookError error(message);
+        using Failed = void (*)(void *, void *, const String &, const HookError &);
+        for (auto &hook : connection_hooks(m)) {
+            try {
+                at<Failed>(at<void *>(hook.get()), 6 * sizeof(void *))(hook.get(), m.db, name, error);
+            } catch (...) {
+                m.skip(m.name, "extension load failure callback threw");
+            }
+        }
+        throw;
+    }
+}
+
+void add_callback(Module &m, Shared callback) {
+    if (!callback) throw std::runtime_error("null extension callback");
+    callbacks(m).add(m, [&](auto &hooks) { hooks.callbacks.push_back(std::move(callback)); });
+}
+
+void add_parser(Module &m, ParserHook parser) {
+    if (!parser.parse && !parser.override_parser) throw std::runtime_error("missing parser callback");
+    callbacks(m).add(m, [&](auto &hooks) { hooks.parsers.push_back(std::move(parser)); });
+}
+
+void add_setting(Module &m, const String &name, Option option) {
+    auto &config = global(m);
+    std::lock_guard<std::mutex> lock(config.lock);
+    const auto base = m.version == "v2.0.0" ? 140 : 144;
+    option.index = base + config.parameters.size();
+    if (config.parameters.emplace(name, std::move(option)).second) ++config.version;
+}
+
+bool read_option(Module &m, const String &name, Option &option) {
+    auto &config = global(m);
+    std::lock_guard<std::mutex> lock(config.lock);
+    auto match = config.parameters.find(name);
+    if (match == config.parameters.end()) return false;
+    option = match->second;
+    return true;
+}
+
+void set_option(Module &m, void *client, const Option &option, uint8_t scope, const Value *value) {
+    constexpr uint8_t SESSION = 2, GLOBAL = 3;
+    auto resolved = scope ? scope : option.scope;
+    if (!resolved) resolved = SESSION;
+    if (!option.index || !client || at<Shared>(client, 16).get() != m.db ||
+        (resolved != SESSION && resolved != GLOBAL) ||
+        !(resolved == SESSION ? option.session : option.global))
+        throw std::runtime_error("invalid extension setting scope");
+    auto &config = global(m);
+    const auto base = m.version == "v2.0.0" ? 140u : 144u;
+    {
+        std::lock_guard<std::mutex> lock(config.lock);
+        if (*option.index < base || *option.index - base >= config.parameters.size())
+            throw std::runtime_error("unregistered extension setting index");
+    }
+    auto target = value ? *value : option.value;
+    if (value && !(target.type == option.type))
+        throw std::runtime_error("extension setting requires its declared type");
+    // Both callbacks can inspect other options, rewrite the value or reject
+    // it. Do not hold the settings lock or publish anything until they return.
+    if (option.set) {
+        using Set = void (*)(void *, uint8_t, Value &);
+        reinterpret_cast<Set>(option.set)(client, value ? scope : resolved, target);
+    }
+    if (option.info) {
+        using Set = void (*)(void *, void *, uint8_t, Value &, bool);
+        at<Set>(at<void *>(option.info.get()), 2 * sizeof(void *))(option.info.get(), client, resolved, target, !value);
+    }
+    auto update = [&](auto &slots) {
+        auto index = *option.index;
+        if (index >= slots.size()) {
+            if (!value) return;
+            slots.resize(index + 1);
+        }
+        slots[index] = {value != nullptr, value ? std::move(target) : Value{}};
+    };
+    if (resolved == GLOBAL) {
+        std::lock_guard<std::mutex> lock(config.lock);
+        update(config.settings);
+        ++config.version;
+    } else {
+        update(at<decltype(config.settings)>(client, m.version == "v2.0.0" ? 344 : 368));
+    }
 }
 
 void *http_provider(Module &m) {
@@ -260,8 +452,8 @@ uint8_t lookup_setting(Module &m, const String &name, Value &out, void *client) 
         }
         return INVALID;
     };
-    for (const auto &[option, def] : config.parameters) {
-        if (fold(option) != key) continue;
+    if (auto option = config.parameters.find(name); option != config.parameters.end()) {
+        const auto &def = option->second;
         if (def.index) {
             auto scope = lookup(*def.index);
             if (scope != INVALID) return scope;
@@ -303,4 +495,125 @@ uint8_t lookup_setting(Module &m, const String &name, Value &out, void *client) 
     }
     return GLOBAL;
 }
+}
+
+// The exported entry points share the stores used by statically linked
+// packages. The layout of nontrivial arguments determines how the AArch64
+// caller passes ownership, including the shared pointer inside a parser.
+namespace duckdb {
+#define EXPORT __attribute__((visibility("default")))
+struct ClientContext;
+struct DatabaseInstance;
+struct Identifier;
+struct LogicalType : ibcpp::LogicalType {};
+struct Value;
+struct ExtensionOption : ibcpp::Option {};
+enum class SetScope : uint8_t;
+using Setter = void (*)(ClientContext &, SetScope, Value &);
+struct ExtensionCallbackManager;
+
+struct DBConfig {
+    EXPORT static DBConfig &GetConfig(DatabaseInstance &);
+    EXPORT static DBConfig &GetConfig(ClientContext &);
+    EXPORT static const DBConfig &GetConfig(const DatabaseInstance &);
+    EXPORT static const DBConfig &GetConfig(const ClientContext &);
+    EXPORT ExtensionCallbackManager &GetCallbackManager();
+    EXPORT const ExtensionCallbackManager &GetCallbackManager() const;
+    EXPORT void AddExtensionOption(const Identifier &, ExtensionOption);
+    EXPORT void AddExtensionOption(const Identifier &, std::string, LogicalType, const Value &,
+                                   Setter, SetScope, bool, bool);
+    EXPORT bool HasExtensionOption(const Identifier &) const;
+    EXPORT bool TryGetExtensionOption(const Identifier &, ExtensionOption &) const;
+    EXPORT uint8_t TryGetCurrentSetting(const Identifier &, Value &) const;
+
+    ibcpp::Module &module() const {
+        return ibcpp::connection_module(reinterpret_cast<unsigned char *>(const_cast<DBConfig *>(this)) - 16);
+    }
+};
+
+DBConfig &DBConfig::GetConfig(DatabaseInstance &db) { return ibcpp::at<DBConfig>(&db, 16); }
+DBConfig &DBConfig::GetConfig(ClientContext &client) {
+    return GetConfig(*ibcpp::at<std::shared_ptr<DatabaseInstance>>(&client, 16));
+}
+const DBConfig &DBConfig::GetConfig(const DatabaseInstance &db) { return GetConfig(const_cast<DatabaseInstance &>(db)); }
+const DBConfig &DBConfig::GetConfig(const ClientContext &client) { return GetConfig(const_cast<ClientContext &>(client)); }
+
+void DBConfig::AddExtensionOption(const Identifier &key, ExtensionOption option) {
+    ibcpp::add_setting(module(), ibcpp::at<std::string>(&key), std::move(option));
+}
+void DBConfig::AddExtensionOption(const Identifier &key, std::string description, LogicalType type,
+                                  const Value &value, Setter set, SetScope scope, bool debug, bool deprecated) {
+    ExtensionOption option;
+    option.description = std::move(description);
+    option.type = type;
+    option.value = ibcpp::at<ibcpp::Value>(&value);
+    option.set = reinterpret_cast<void (*)()>(set);
+    option.scope = uint8_t(scope);
+    option.debug = debug;
+    option.deprecated = deprecated;
+    AddExtensionOption(key, std::move(option));
+}
+bool DBConfig::TryGetExtensionOption(const Identifier &key, ExtensionOption &option) const {
+    return ibcpp::read_option(module(), ibcpp::at<std::string>(&key), option);
+}
+bool DBConfig::HasExtensionOption(const Identifier &key) const {
+    ExtensionOption option;
+    return TryGetExtensionOption(key, option);
+}
+uint8_t DBConfig::TryGetCurrentSetting(const Identifier &key, Value &result) const {
+    return ibcpp::lookup_setting(module(), ibcpp::at<std::string>(&key), ibcpp::at<ibcpp::Value>(&result));
+}
+
+struct PhysicalSet {
+    EXPORT static void SetExtensionVariable(ClientContext &, const Identifier &, ExtensionOption &, SetScope, const Value &);
+    EXPORT static void SetExtensionVariable(ClientContext &, ExtensionOption &, SetScope, const Value &);
+};
+void PhysicalSet::SetExtensionVariable(ClientContext &client, const Identifier &, ExtensionOption &option,
+                                       SetScope scope, const Value &value) {
+    SetExtensionVariable(client, option, scope, value);
+}
+void PhysicalSet::SetExtensionVariable(ClientContext &client, ExtensionOption &option, SetScope scope, const Value &value) {
+    ibcpp::set_option(DBConfig::GetConfig(client).module(), &client, option, uint8_t(scope), &ibcpp::at<ibcpp::Value>(&value));
+}
+
+template<class T, bool = true> struct shared_ptr { std::shared_ptr<T> value; };
+struct ExtensionCallback {
+    EXPORT static void Register(DBConfig &, shared_ptr<ExtensionCallback>);
+};
+struct ParserExtension : ibcpp::ParserHook {
+    EXPORT static void Register(DBConfig &, ParserExtension);
+};
+template<class T> struct ExtensionCallbackIteratorHelper {
+    const std::vector<T> &entries;
+    std::shared_ptr<void> owner;
+    EXPORT ~ExtensionCallbackIteratorHelper();
+};
+template<class T> ExtensionCallbackIteratorHelper<T>::~ExtensionCallbackIteratorHelper() = default;
+template struct ExtensionCallbackIteratorHelper<ParserExtension>;
+
+struct ExtensionCallbackManager {
+    EXPORT bool HasParserExtensions() const;
+    EXPORT ExtensionCallbackIteratorHelper<ParserExtension> ParserExtensions() const;
+};
+ExtensionCallbackManager &DBConfig::GetCallbackManager() {
+    return ibcpp::at<ExtensionCallbackManager>(&ibcpp::callbacks(module()));
+}
+const ExtensionCallbackManager &DBConfig::GetCallbackManager() const {
+    return const_cast<DBConfig *>(this)->GetCallbackManager();
+}
+void ExtensionCallback::Register(DBConfig &config, shared_ptr<ExtensionCallback> callback) {
+    ibcpp::add_callback(config.module(), std::move(callback.value));
+}
+void ParserExtension::Register(DBConfig &config, ParserExtension parser) {
+    ibcpp::add_parser(config.module(), std::move(parser));
+}
+bool ExtensionCallbackManager::HasParserExtensions() const {
+    return !ParserExtensions().entries.empty();
+}
+ExtensionCallbackIteratorHelper<ParserExtension> ExtensionCallbackManager::ParserExtensions() const {
+    auto owner = std::atomic_load(&ibcpp::at<ibcpp::Callbacks>(this).registry);
+    auto &entries = ibcpp::at<std::vector<ParserExtension>>(owner.get(), 24);
+    return {entries, std::move(owner)};
+}
+#undef EXPORT
 }

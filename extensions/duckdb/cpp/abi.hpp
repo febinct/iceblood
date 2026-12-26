@@ -12,6 +12,7 @@
 
 namespace ibcpp {
 struct Module;
+struct Libraries;
 struct Function {
     Module *module = nullptr;
     std::string name;
@@ -27,7 +28,9 @@ struct Function {
 struct Module {
     ib_extension_with_types api{};
     std::string name, version, path, package_version;
-    std::shared_ptr<void> library;
+    bool loading_dependency = false;
+    // Every package must outlive the shared catalog and its callback objects.
+    std::shared_ptr<Libraries> libraries;
     std::shared_ptr<void> files;
     std::shared_ptr<void> catalog;
     void *db = nullptr;
@@ -35,6 +38,7 @@ struct Module {
     std::vector<ib_nested_type> shapes;
     std::vector<std::unique_ptr<Function>> functions;
     std::vector<ib_function> descriptors;
+    std::vector<size_t> dependency_types; // Registered prefix per C dependency function.
     uint64_t shape(uint64_t kind, const std::vector<std::pair<std::string, uint64_t>> &fields);
     void add(std::unique_ptr<Function> fn);
     void skip(const std::string &name, const std::string &reason);

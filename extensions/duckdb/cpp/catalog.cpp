@@ -8,7 +8,9 @@
 #include "context.hpp"
 #include "engine_services.hpp"
 #include "filesystem.hpp"
+#include "parser.hpp"
 #include "registration.hpp"
+#include "resources.hpp"
 #include "transactions.hpp"
 #include "loaded.hpp"
 #include "types.hpp"
@@ -16,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -59,20 +62,25 @@ template<size_t N> struct VTable {
     template<class F> void set(size_t slot, F fn) { methods.at(slot) = reinterpret_cast<Method>(fn); }
 };
 
-// The package can request the worker's heap allocator via BufferManager.
-// There is no storage engine behind it. In particular, a package starting
-// a nested database cannot allocate, pin or spill DuckDB blocks.
-// Advertise the same batch ceiling as the worker's vector allocator.
-// This is not an allocation against the host's query memory budget.
+// The file buffer service supports uncached reads. There is no storage
+// engine or spilling. The limit is independent of the host query budget.
 constexpr uint64_t buffer_limit = uint64_t{1} << 30;
 struct Buffers {
     Method *vptr;
     void *db;
     VTable<45> table{typeid(Buffers)};
+    std::weak_ptr<void> self;
+    std::atomic<uint64_t> usage{0};
+    std::shared_ptr<void> pool = make_file_buffer_pool(buffer_limit);
 
     explicit Buffers(void *database) : db(database) {
         vptr = table.methods.data();
         table.methods.fill(+[] { throw std::runtime_error("DuckDB buffer management is unsupported"); });
+        table.set(4, +[](Buffers *b, uint8_t tag, uint64_t size, bool disposable) {
+            return allocate_file_buffer(b->self.lock(), tag, size, disposable, buffer_limit, b->usage, b->pool.get());
+        });
+        table.set(12, unpin_file_buffer);
+        table.set(13, +[](Buffers *b) { return b->usage.load(); });
         table.set(14, +[](Buffers *) { return buffer_limit; }); // GetMaxMemory
         table.set(23, +[](Buffers *) { return allocator(); });
         table.set(31, +[](Buffers *) -> const std::string & {
@@ -82,6 +90,7 @@ struct Buffers {
         auto no_temp = +[](Buffers *) { return false; };
         table.set(33, no_temp);
         table.set(34, no_temp);
+        table.set(36, +[](Buffers *b) { return b->pool.get(); });
         auto owner = +[](Buffers *self) { return self->db; };
         table.set(37, owner);
         table.set(38, owner);
@@ -206,37 +215,6 @@ struct TypeManager {
 };
 static_assert(sizeof(Casts) == 96 && offsetof(Casts, map) == 72);
 
-// Package-created connections would run an embedded SQL engine. Only
-// Iceblood's callback contexts can access the adapter's service graph.
-struct ConnectionGuard {
-    virtual ~ConnectionGuard() = default;
-    virtual void opened(void *) { throw std::runtime_error("nested DuckDB connections are unsupported"); }
-    virtual void closed(void *) {}
-    virtual void begin_load(void *, const std::string &) {}
-    virtual void loaded(void *, const std::string &) {}
-    virtual void failed(void *, const std::string &, const void *) {}
-};
-
-// ExtensionCallbackManager uses copy-on-write.
-// On the first registration the package publishes its own shared registry,
-// and its deleter runs while the package is still loaded.
-struct Callbacks {
-    struct Registry {
-        using Map = std::unordered_map<std::string, std::shared_ptr<void>>;
-        std::vector<void *> before_grammar[2];
-        Map grammar;
-        std::vector<void *> before_storage[3];
-        Map storage;
-        std::vector<std::shared_ptr<void>> callbacks{std::make_shared<ConnectionGuard>()};
-        Map profiler;
-    };
-    std::mutex lock;
-    std::shared_ptr<void> registry = std::make_shared<Registry>();
-    std::vector<std::string> schemas;
-};
-static_assert(sizeof(Callbacks) == 88 && sizeof(Callbacks::Registry) == 312);
-static_assert(offsetof(Callbacks::Registry, storage) == 176 && offsetof(Callbacks::Registry, callbacks) == 232);
-
 // The package reads configuration directly, including while constructing
 // a connection. Empty strings, sets and maps must have live libstdc++ state.
 struct AllowedPaths {
@@ -327,7 +305,7 @@ template<size_t ConfigSize> struct Database {
     void *compression = nullptr, *encoding = nullptr, *arrow = nullptr;
     TypeManager *types;
     void *collations = nullptr, *indexes = nullptr;
-    Callbacks *callbacks;
+    void *callbacks = nullptr;
     bool user_config = false;
     void *http = nullptr;
     std::shared_ptr<void> provider = std::make_shared<NoExtensions>();
@@ -405,6 +383,55 @@ bool same_overload(const void *a, const void *b) {
     return true;
 }
 
+// Scalar, aggregate and window functions share a CatalogSet. Packages use
+// TryGetFunction (a scalar lookup) to inspect other kinds in that set too.
+constexpr uint8_t window_function = 32;
+bool same_set(uint8_t a, uint8_t b) {
+    auto function = [](uint8_t kind) {
+        return kind == layout::scalar || kind == layout::aggregate || kind == window_function;
+    };
+    return a == b || (function(a) && function(b));
+}
+
+// A package can copy a host declaration to annotate it or change its bind
+// callback. Supply live C++ objects for the entire ScalarFunction copy, but
+// no callable address: only Iceblood can bind and execute its built-ins.
+struct ScalarDeclaration {
+    virtual ~ScalarDeclaration() = default;
+    std::string name, extra;
+    std::vector<std::string> path;
+    std::string empty;
+    std::vector<Parameter> parameters;
+    std::shared_ptr<void> options;
+    LogicalType result;
+    uint8_t stability = 0, nulls = 1, errors = 0, properties[4]{};
+    std::function<void()> execute;
+    Method callbacks[15]{};
+    std::shared_ptr<void> info;
+    std::vector<uint8_t> argument_properties;
+};
+static_assert(sizeof(ScalarDeclaration) == 376);
+
+// pkg/engine/moments.blood handles either a constant format or a list of
+// formats. The result can specialize at bind time for zones and nanoseconds.
+Definitions timestamp_parsers(const std::string &name) {
+    Module types;
+    auto text = make_type(types, IB_VARCHAR);
+    auto formats = make_type(types, types.shape(IB_LIST, {{"", IB_VARCHAR}}));
+    Definitions declarations;
+    for (bool list : {false, true}) {
+        auto fn = std::make_shared<ScalarDeclaration>();
+        fn->name = name;
+        fn->path = {"system", "main", name};
+        fn->errors = name == "strptime";
+        fn->parameters = {{"text", text, {}, layout::standard},
+                          {list && fn->errors ? "format-list" : "format", list ? formats : text, {}, layout::standard}};
+        fn->result = make_type(types, IB_TIMESTAMP);
+        declarations.push_back(std::move(fn));
+    }
+    return declarations;
+}
+
 struct FunctionEntry {
     Entry entry;
     void *catalog;
@@ -419,8 +446,8 @@ struct FunctionEntry {
         : entry(oid, kind, name), catalog(catalog), schema(schema), name(name) {}
 
     void alter(const Definitions &defs) {
-        if (entry.kind == layout::aggregate)
-            throw std::runtime_error("cannot alter C++ aggregate function " + name);
+        if (entry.kind == layout::aggregate || entry.kind == window_function)
+            throw std::runtime_error("cannot alter C++ aggregate or window function " + name);
         // A duplicate in a later position must leave the original set intact.
         auto merged = overloads;
         for (const auto &def : defs) {
@@ -441,10 +468,75 @@ struct FunctionEntry {
 };
 static_assert(offsetof(FunctionEntry, name) == 384 && sizeof(FunctionEntry) == 440);
 
+// DuckSchemaEntry::GetCatalogSet and CatalogSet::SetDefaultGenerator are
+// nonvirtual. The package writes a unique_ptr while holding the set lock.
+// Entries generated on demand have the package's own deleting destructor.
+struct CatalogSet {
+    struct Less {
+        bool operator()(const std::string &a, const std::string &b) const {
+            auto upper = [](unsigned char c) { return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c; };
+            return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
+                [&](char x, char y) { return upper(x) < upper(y); });
+        }
+    };
+    using Owned = std::unique_ptr<Entry, Destroy>;
+    void *catalog = nullptr;
+    std::mutex lock;
+    std::map<std::string, Owned, Less> entries;
+    std::unique_ptr<void, Destroy> generator;
+
+    template<class F> F method(size_t slot) {
+        return at<F>(at<void *>(generator.get()), slot * sizeof(void *));
+    }
+    bool complete() const { return !generator || at<std::atomic<bool>>(generator.get(), 16); }
+
+    Entry *coordinate(Transaction tx, const std::string &name) {
+        std::unique_lock<std::mutex> guard(lock);
+        auto found = entries.find(name);
+        if (found != entries.end()) return found->second.get();
+        if (complete()) return nullptr;
+        // Unless the generator requests serialization it may recursively
+        // consult the catalog. A concurrent lookup can populate our entry.
+        auto *source = generator.get();
+        auto create = method<Owned (*)(void *, Transaction, const std::string &)>(3);
+        if (!method<bool (*)(void *)>(5)(source)) guard.unlock();
+        auto entry = create(source, tx, name);
+        if (!entry) return nullptr;
+        if (entry->kind != 10 || !same_name(name, entry->name))
+            throw std::runtime_error("invalid generated coordinate system");
+        entry->set = this;
+        entry->timestamp = 0;
+        if (!guard.owns_lock()) guard.lock();
+        auto result = entries.try_emplace(entry->name, std::move(entry));
+        return result.first->second.get();
+    }
+
+    void scan_coordinates(const Transaction *tx, const std::function<void(Entry &)> &visit) {
+        std::unique_lock<std::mutex> guard(lock);
+        if (tx && !complete()) {
+            auto names = method<std::vector<std::string> (*)(void *)>(4)(generator.get());
+            guard.unlock();
+            for (const auto &name : names) {
+                if (!coordinate(*tx, name)) throw std::runtime_error("missing generated coordinate system: " + name);
+            }
+            guard.lock();
+            at<std::atomic<bool>>(generator.get(), 16) = true;
+        }
+        for (auto &item : entries) visit(*item.second);
+    }
+};
+static_assert(sizeof(CatalogSet) == 112);
+
 struct Schema {
     Entry entry{2, 2, "main"};
     void *catalog;
     void *parent = nullptr;
+    CatalogSet sets[10], coordinates;
+
+    void set_catalog(void *owner) {
+        catalog = coordinates.catalog = owner;
+        for (auto &set : sets) set.catalog = owner;
+    }
 
     // Adapter state follows the last field visible to the extension.
     Module *module;
@@ -459,18 +551,23 @@ struct Schema {
     std::vector<std::unique_ptr<FunctionEntry>> entries, replaced;
     VTable<16> functions{typeid(FunctionEntry)};
 
+    // Lazy host declarations can acquire package overloads. Preserve the
+    // original set to distinguish a lookup from an attempted replacement.
+    std::unordered_map<FunctionEntry *, Definitions> builtins;
+
     FunctionEntry *find(uint8_t kind, const std::string &name) const {
         for (auto &fn : entries)
-            if (fn->entry.kind == kind && same_name(fn->name, name)) return fn.get();
+            if (same_set(kind, fn->entry.kind) && same_name(fn->name, name)) return fn.get();
         return nullptr;
     }
 
-    static void *lookup(Schema *self, Transaction, const void *info) {
+    static void *lookup(Schema *self, Transaction tx, const void *info) {
         const auto &path = at<std::vector<std::string>>(info, 8);
         if (path.empty()) return nullptr;
         const auto kind = at<uint8_t>(info);
         const auto &name = path.back();
         if (kind == 8) return self->types.find(name);
+        if (kind == 10) return self->coordinates.coordinate(tx, name);
         if (kind == 1 || kind == 3) {
             self->load_relations();
             for (auto &relation : self->relations)
@@ -478,24 +575,29 @@ struct Schema {
             return nullptr;
         }
         if (auto *fn = self->find(kind, name)) return fn;
-        // The host owns these metrics (pkg/engine/vectors.blood). Packages
-        // can append overloads to a catalog entry. Host callbacks are never
-        // exposed to them, and publication keeps Iceblood's implementation.
         if (self->published || kind != layout::scalar || !same_name(self->entry.name, "main")) return nullptr;
-        for (auto metric : {"array_distance", "list_distance", "<->",
-                            "array_cosine_distance", "list_cosine_distance", "<=>"}) {
-            if (!same_name(name, metric)) continue;
-            auto owned = std::make_unique<FunctionEntry>(self->entries.size() + self->replaced.size() + self->types.count() + 3,
-                                                         kind, name, self->catalog, self);
-            owned->entry.vptr = self->functions.methods.data();
+        // Host operators and vector metrics are overload targets, not
+        // extension entry points. Preserve the host implementation.
+        for (auto builtin : {"+", "-", "*", "/", "//", "%", "||",
+                             "array_distance", "list_distance", "<->",
+                             "array_cosine_distance", "list_cosine_distance", "<=>",
+                             "strptime", "try_strptime"}) {
+            if (!same_name(name, builtin)) continue;
+            auto oid = self->entries.size() + self->replaced.size() + self->types.count() + 3;
+            auto owned = std::make_unique<FunctionEntry>(oid, kind, builtin, self->catalog, self);
             auto *fn = owned.get();
+            fn->entry.vptr = self->functions.methods.data();
+            if (fn->name == "strptime" || fn->name == "try_strptime") fn->overloads = timestamp_parsers(fn->name);
             self->entries.push_back(std::move(owned));
+            self->builtins.emplace(fn, fn->overloads);
             return fn;
         }
         return nullptr;
     }
 
-    static void scan(Schema *self, uint8_t kind, const std::function<void(Entry &)> &visit) {
+    static void scan(Schema *self, uint8_t kind, const std::function<void(Entry &)> &visit,
+                     const Transaction *tx = nullptr) {
+        if (kind == 10) return self->coordinates.scan_coordinates(tx, visit);
         if (kind == 8) return self->types.scan(visit);
         if (kind == 1 || kind == 3) {
             self->load_relations();
@@ -505,7 +607,7 @@ struct Schema {
         size_t count = self->entries.size();
         for (size_t i = 0; i < count; ++i) {
             auto &e = self->entries[i]->entry;
-            if (kind == e.kind) visit(e);
+            if (same_set(kind, e.kind)) visit(e);
         }
     }
 
@@ -523,7 +625,7 @@ struct Schema {
         uint8_t kind = at<uint8_t>(info, layout::catalog_type);
         auto oid = entries.size() + replaced.size() + types.count() + 3;
         if (kind == 8) return types.create(m, info, catalog, this, functions.methods.data(), oid);
-        if (kind != layout::scalar && kind != layout::table && kind != layout::aggregate) {
+        if (kind != layout::table && !same_set(kind, layout::scalar)) {
             m.skip(path.empty() ? "" : path.back(), "unsupported catalog entry");
             return nullptr;
         }
@@ -531,10 +633,8 @@ struct Schema {
         const auto conflict = at<Conflict>(info, 10);
         if (conflict > Conflict::alter) throw std::runtime_error("unknown C++ create conflict mode");
         const auto &defs = at<Definitions>(info, layout::function_set + layout::overloads);
-        // Scalars and aggregates share a namespace. Table functions have
-        // a separate set, even when Iceblood cannot publish both kinds.
         auto current = std::find_if(entries.begin(), entries.end(), [&](auto &fn) {
-            return (fn->entry.kind == layout::table) == (kind == layout::table) && same_name(fn->name, name);
+            return same_set(kind, fn->entry.kind) && same_name(fn->name, name);
         });
         if (current != entries.end()) {
             if (conflict == Conflict::ignore) return nullptr;
@@ -565,7 +665,11 @@ struct Schema {
         return fn;
     }
 };
-static_assert(offsetof(Schema, catalog) == 256 && offsetof(Schema, module) == 272);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+static_assert(offsetof(CatalogSet, lock) == 8 && offsetof(CatalogSet, entries) == 56 && offsetof(CatalogSet, generator) == 104);
+static_assert(offsetof(Schema, catalog) == 256 && offsetof(Schema, coordinates) == 1392 && offsetof(Schema, module) == 1504);
+
 
 struct LookupInfo {
     uint8_t kind;
@@ -596,7 +700,7 @@ struct Catalog {
     std::vector<std::unique_ptr<Schema>> schemas;
 
     void init_schema(Schema &s, const std::string &name, uint64_t oid) {
-        s.catalog = this;
+        s.set_catalog(this);
         s.module = schema.module;
         s.published = true;
         s.entry.vptr = schema.entry.vptr;
@@ -662,6 +766,7 @@ struct Catalog {
     }
 };
 static_assert(offsetof(Catalog, attached) == 8);
+#pragma GCC diagnostic pop
 
 // DuckDB stores user tables and views in a single namespace. A name-only
 // lookup must also work for tables whose column types Iceblood cannot export.
@@ -830,32 +935,35 @@ void Schema::load_relations() {
 template<size_t ConfigSize> struct Graph {
     Module *owner;
     Database<ConfigSize> database;
+    // Function and hook destructors can still ask which packages are loaded.
+    Extensions extensions;
     Scheduler scheduler{&database};
     ExternalFileCache file_cache;
-    std::shared_ptr<void> opener, files, local_files, config;
+    std::shared_ptr<void> parser = make_parser_cache();
+    std::shared_ptr<void> opener, files, local_files, resources, config;
     Manager manager;
     std::shared_ptr<void> transactions;
     Catalog catalog;
-    Extensions extensions;
     Casts casts;
     TypeManager types;
-    Callbacks callbacks;
     std::shared_ptr<void> engine;
     VTable<51> catalog_table{typeid(Catalog)};
     VTable<37> schema_table{typeid(Schema)};
     VTable<16> system_table{typeid(System)};
 
     explicit Graph(Module &module) : owner(&module), extensions(&database, module) {
-        database.buffer_manager = std::make_shared<Buffers>(&database);
+        auto buffers = std::make_shared<Buffers>(&database);
+        buffers->self = buffers;
+        database.buffer_manager = std::move(buffers);
         file_cache.buffers = database.buffer_manager.get();
         database.file_cache = &file_cache;
         database.manager = &manager;
+        database.parser = parser.get();
         database.scheduler = &scheduler;
         database.types = &types;
         types.casts = &casts;
         casts.config = &database.replacement_lock;
         casts.fallback.bind = default_cast_binder(ConfigSize == 1680);
-        database.callbacks = &callbacks;
         database.extensions = &extensions;
         database.validity.db = &database;
         database.settings.disable_loading(module);
@@ -889,18 +997,27 @@ template<size_t ConfigSize> struct Graph {
 
         auto &schema = catalog.schema;
         schema.module = &module;
-        schema.catalog = &catalog;
+        schema.set_catalog(&catalog);
         schema.entry.vptr = schema_table.methods.data();
         schema_table.set(11, Schema::parent_catalog);
         schema_table.set(12, Schema::parent_catalog);
         schema_table.set(16, Schema::parent_schema);
         using Visit = std::function<void(Entry &)>;
-        schema_table.set(17, +[](Schema *s, void *, uint8_t kind, const Visit &visit) { Schema::scan(s, kind, visit); });
-        schema_table.set(18, +[](Schema *s, Transaction, uint8_t kind, const Visit &visit) { Schema::scan(s, kind, visit); });
-        schema_table.set(19, Schema::scan);
+        auto scan_client = +[](Schema *s, void *client, uint8_t kind, const Visit &visit) {
+            Transaction tx{s->module->db, client, nullptr, 0, 1};
+            Schema::scan(s, kind, visit, &tx);
+        };
+        schema_table.set(17, scan_client);
+        schema_table.set(18, +[](Schema *s, Transaction tx, uint8_t kind, const Visit &visit) {
+            Schema::scan(s, kind, visit, &tx);
+        });
+        schema_table.set(19, +[](Schema *s, uint8_t kind, const Visit &visit) { Schema::scan(s, kind, visit); });
         if constexpr (ConfigSize == 1680) {
             struct Scan { uint8_t kind; const Visit &visit; };
-            schema_table.set(20, +[](Schema *s, const void *, const Scan &info) { Schema::scan(s, info.kind, info.visit); });
+            schema_table.set(20, +[](Schema *s, void *client, const Scan &info) {
+                Transaction tx{s->module->db, client, nullptr, 0, 1};
+                Schema::scan(s, info.kind, info.visit, &tx);
+            });
         }
         // 2.0.1 added a Scan overload before the creation methods.
         constexpr size_t create = ConfigSize == 1624 ? 21 : 22;
@@ -929,35 +1046,52 @@ template<size_t ConfigSize> struct Graph {
         local_files = make_local_filesystem(module, opener.get());
         database.files = files.get();
         database.local_files = local_files.get();
+        resources = make_resource_services(module);
         config = make_config_services(module);
         engine = make_engine_services(module);
     }
 };
 
 template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
-    auto graph = std::make_shared<Graph<ConfigSize>>(module);
-    module.db = &graph->database;
-    graph->database.self = std::shared_ptr<void>(graph, module.db);
-    module.catalog = graph;
-    graph->connect(module);
-    auto initial = graph->callbacks.registry;
+    auto graph = std::static_pointer_cast<Graph<ConfigSize>>(module.catalog);
+    if (!graph) {
+        graph = std::make_shared<Graph<ConfigSize>>(module);
+        module.db = &graph->database;
+        graph->database.self = std::shared_ptr<void>(graph, module.db);
+        module.catalog = graph;
+        graph->connect(module);
+    } else if (graph->catalog.schema.published) {
+        throw std::runtime_error("C++ system catalog is read-only after registration");
+    }
     {
         auto info = graph->extensions.current(module);
         std::lock_guard<std::mutex> loading(info->lock);
+        if (info->is_loaded) throw std::runtime_error("DuckDB extension already loaded: " + module.name);
         Loader loader{module.db, info->orig_ext_name, info->alias, {}, "main", info.get()};
-        entry(&loader);
-        graph->catalog.schema.published = true;
-        graph->extensions.finish(module, loader.description);
+        run_load_hooks(module, [&] {
+            entry(&loader);
+            graph->catalog.schema.published = !module.loading_dependency;
+            graph->extensions.finish(module, loader.description);
+        });
     }
+    // The parent can still extend or replace a dependency's registrations.
+    if (module.loading_dependency) return;
     check_config_services(module, graph->config.get());
+    check_resource_services(module, graph->resources.get());
     // A package can look up a just-created function, change its properties
     // or add overloads. Keep its complete catalog until registration finishes.
     // Publish only signatures that the Iceblood binder can distinguish.
-    const auto &entries = graph->catalog.schema.entries;
+    const auto &schema = graph->catalog.schema;
+    const auto &entries = schema.entries;
     std::unordered_set<std::string> published;
     for (auto &fn : entries) {
-        if (fn->entry.extension.empty()) {
-            if (!fn->overloads.empty()) module.skip(fn->name, "cannot extend an Iceblood built-in");
+        auto host = schema.builtins.find(fn.get());
+        if (host != schema.builtins.end()) {
+            if (fn->overloads != host->second) module.skip(fn->name, "cannot extend an Iceblood built-in");
+            continue;
+        }
+        if (fn->entry.kind == window_function) {
+            module.skip(fn->name, "window callbacks are unavailable in Iceblood SQL");
             continue;
         }
         if (!published.insert(type_key(fn->name)).second) continue;
@@ -967,7 +1101,8 @@ template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
         auto functions = module.functions.size(), shapes = module.shapes.size(), fields = module.fields.size();
         publish(module, fn->entry.kind, fn->name, fn->overloads);
         for (auto &other : entries) {
-            if (other->entry.kind == fn->entry.kind || other->entry.extension.empty() ||
+            if (other->entry.kind == fn->entry.kind || other->entry.kind == window_function ||
+                schema.builtins.count(other.get()) ||
                 !same_name(fn->name, other->name)) continue;
             auto after_first = module.functions.size();
             publish(module, other->entry.kind, other->name, other->overloads);
@@ -982,8 +1117,6 @@ template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
     }
     if (!graph->casts.providers.empty() || !graph->casts.combine_rules.empty())
         module.skip(module.name, "custom cast rules are unavailable in Iceblood SQL");
-    if (initial != graph->callbacks.registry)
-        module.skip(module.name, "extension hooks are unavailable in Iceblood SQL");
     if (!graph->database.replacement_scans.empty())
         module.skip(module.name, "replacement scans are unavailable in Iceblood SQL");
 }

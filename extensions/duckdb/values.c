@@ -152,15 +152,14 @@ static DUCKDB_V2_ERROR logical_type_get_param(type_handle h, idx_t i, duckdb_v2_
     return wrap_type(t->fields[i].child, out, err);
 }
 
-static bool integer(const value *v) {
-    uint64_t k = v->type->kind;
+static bool integer_kind(uint64_t k) {
     return k == IB_BOOL || k == IB_BIGINT || k == IB_INTEGER || k == IB_UBIGINT ||
            (k >= IB_TINYINT && k <= IB_UINTEGER);
 }
 
 bool ib_decimal_param(value_handle h, uint8_t *out) {
     value *v = info(h);
-    if (!v || !v->valid || !integer(v) || v->slot.u > 38) return false;
+    if (!v || !v->valid || !integer_kind(v->type->kind) || v->slot.u > 38) return false;
     *out = (uint8_t)v->slot.u;
     return true;
 }
@@ -176,7 +175,7 @@ bool ib_decimal_param(value_handle h, uint8_t *out) {
 // Preserve all bits on the exact-type path. For a getter of a different
 // integer width, check signedness and the range before narrowing.
 static bool convert(const value *v, uint64_t kind, uint64_t *out) {
-    if (!integer(v)) return false;
+    if (!integer_kind(v->type->kind)) return false;
     uint64_t x = v->slot.u;
     bool negative = v->type->kind != IB_UBIGINT && v->slot.i < 0;
     switch (kind) {
@@ -450,10 +449,16 @@ static DUCKDB_V2_ERROR value_cast(factory_handle factory, value_handle h, type_h
     if (!factory || !src || !type || !out || type->kind == IB_ANY) return invalid(err);
     bool to_geo = src->type->kind == IB_BLOB && type->kind == IB_GEOMETRY;
     bool from_geo = src->type->kind == IB_GEOMETRY && type->kind == IB_BLOB;
-    if (src->valid && !to_geo && !from_geo && !ib_same_storage(src->type, type))
-        return ib_duck_unsupported(err, "unsupported DuckDB value cast");
     uint8_t valid = src->valid;
     ib_vector cell = {0, &src->slot, &valid};
+    uint64_t word;
+    if (valid && !to_geo && !from_geo && !ib_same_storage(src->type, type)) {
+        if (!integer_kind(src->type->kind) || !integer_kind(type->kind))
+            return ib_duck_unsupported(err, "unsupported DuckDB value cast");
+        if (!convert(src, type->kind, &word))
+            return ib_duck_fail(err, DUCKDB_V2_ERROR_TYPE_CONVERSION, "integer cast out of range");
+        cell.data = &word;
+    }
     value_handle copy = ib_duck_value(type, &cell);
     if (!copy) return oom(err);
     if (to_geo && valid) {

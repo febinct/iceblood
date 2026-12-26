@@ -197,10 +197,15 @@ priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, p
             }
             .Err(e) => {
                 // Views are looked for only now, so that queries without any don't pay for them.
-                let views: Vec<TableInfo> = open_views(todo, mut lake, pool)?
+                let hooks = lake.extensions.any(|f: extension.Function| -> bool { f.replacement })
+                let views: Vec<TableInfo> = if hooks && e == no_catalog() { [] } else { open_views(todo, mut lake, pool)? }
                 if views.len() == 0 {
                     if says_missing(e) && lake.look_up(todo, pool) { continue }
                     if says_missing(e) { views = named_views(todo, lake)? }
+                    if views.len() == 0 && hooks && (says_missing(e) || e == no_catalog()) {
+                        views = replacement_views(todo, e == no_catalog(), mut lake, pool)?
+                    }
+                    if views.len() == 0 && hooks && e == no_catalog() { fail said("there is no table ${path_text(todo[0])}") }
                     if views.len() == 0 { fail e.clone() }
                 }
                 for v in views { out.push(v.clone()) }
@@ -375,20 +380,20 @@ priv fn check_stopped(pool: objstore.Pool) fails { Error } { if pool.stopped() {
 fn stopped_or(e: Error, pool: objstore.Pool) -> Error { if pool.stopped() { .Scan { error: .Cancelled } } else { e.clone() } }
 
 /// Plans `q`, which was read from `text`. TIMETZ and TIME_NS are given out as text unless whoever reads the answer knows `clocks`.
-priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions = scan.ScanOptions {}, clocks: bool = false) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions = scan.ScanOptions {}, clocks: bool = false, native_result: bool = false) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     pool.heed()
     defer pool.unheed()
-    plan_query(q, text, known, mut lake, pool, opt, clocks) catch { e => fail stopped_or(e, pool) }
+    plan_query(q, text, known, mut lake, pool, opt, clocks, native_result) catch { e => fail stopped_or(e, pool) }
 }
 
-priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions, clocks: bool) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions, clocks: bool, native_result: bool) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     check_stopped(pool)?
     let names: Names = names_in(q)
     let tables: Vec<TableInfo> = open_noted(names, text, known, mut lake, pool)?
     let binding: u64 = pool.trace.begin("bind")
     defer pool.trace.end(binding)
     let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, lake, pool, opt)?
-    let s: Statement = bind_result(q, tables, known, pivots, lake.now(), lake.lucky(), clocks, lake.extensions, lake.nested_read) catch { e => fail located(text, e) }
+    let s: Statement = bind_result(q, tables, known, pivots, lake.now(), lake.lucky(), clocks, lake.extensions, native_result || lake.nested_read) catch { e => fail located(text, e) }
     lake.sow(s)
     pool.trace.end(binding)
     check_stopped(pool)?

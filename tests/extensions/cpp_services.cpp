@@ -3,10 +3,36 @@
 #include "config_services.hpp"
 #include "context.hpp"
 #include "types.hpp"
+#include "tables.hpp"
 #include <atomic>
 #include <cassert>
 #include <map>
 #include <unordered_map>
+
+namespace duckdb {
+struct DatabaseInstance;
+struct ExtensionCallbackManager;
+struct Identifier { std::string name; };
+struct ExtensionOption : ibcpp::Option {};
+struct DBConfig {
+    static DBConfig &GetConfig(DatabaseInstance &);
+    ExtensionCallbackManager &GetCallbackManager();
+    void AddExtensionOption(const Identifier &, ExtensionOption);
+    bool TryGetExtensionOption(const Identifier &, ExtensionOption &) const;
+};
+struct ParserExtension : ibcpp::ParserHook {
+    static void Register(DBConfig &, ParserExtension);
+};
+template<class T> struct ExtensionCallbackIteratorHelper {
+    const std::vector<T> &entries;
+    std::shared_ptr<void> owner;
+    ~ExtensionCallbackIteratorHelper();
+};
+struct ExtensionCallbackManager {
+    bool HasParserExtensions() const;
+    ExtensionCallbackIteratorHelper<ParserExtension> ParserExtensions() const;
+};
+}
 
 using namespace ibcpp;
 namespace {
@@ -71,7 +97,7 @@ using Slots = std::vector<std::pair<bool, Value>>;
 template<bool patch> void install(void *loader) {
     auto *db = at<void *>(loader);
     Module types;
-    auto &options = at<Map<Option>>(db, patch ? 1360 : 1304);
+    auto &options = at<Names<Option>>(db, patch ? 1360 : 1304);
     auto &option = options["service_limit"];
     option.type = make_type(types, IB_BIGINT);
     option.index = setting_index;
@@ -169,6 +195,231 @@ template<bool patch> void check_clients(Module &m) {
     assert(!count && clients.empty() && session.expired());
 }
 
+struct SettingInfo {
+    size_t resets = 0;
+    virtual ~SettingInfo() = default;
+    virtual void set(void *, uint8_t scope, Value &v, bool reset) {
+        assert(scope == 2 || scope == 3);
+        assert(v.data.lo % 2 == 0);
+        if (v.data.lo == 100) throw std::runtime_error("rejected");
+        if (reset) ++resets;
+        ++v.data.lo;
+    }
+};
+
+void adjust(void *, uint8_t scope, Value &v) {
+    assert(scope == 0 || scope == 2 || scope == 3);
+    v.data.lo *= 2;
+}
+
+template<bool patch> void check_settings(Module &m) {
+    auto &config = duckdb::DBConfig::GetConfig(at<duckdb::DatabaseInstance>(m.db));
+    duckdb::ExtensionOption option;
+    auto info = std::make_shared<SettingInfo>();
+    option.type = make_type(m, IB_BIGINT);
+    option.scope = 2;
+    option.set = reinterpret_cast<void (*)()>(adjust);
+    option.value.type = option.type;
+    option.value.is_null = false;
+    option.value.data.lo = 4;
+    option.info = info;
+    config.AddExtensionOption({"Paint"}, option);
+    config.AddExtensionOption({"PAINT"}, {});
+    assert(config.TryGetExtensionOption({"paint"}, option));
+    assert(option.index == (patch ? 145 : 141) && option.info == info);
+    Context a(m), b(m);
+    Value value = option.value, result;
+    set_option(m, a.client(), option, 3, &value);
+    value.data.lo = 7;
+    set_option(m, a.client(), option, 0, &value);
+    assert(lookup_setting(m, "paint", result, a.client()) == 1 && result.data.lo == 15);
+    assert(lookup_setting(m, "paint", result, b.client()) == 0 && result.data.lo == 9);
+    value.data.lo = 50;
+    try {
+        set_option(m, a.client(), option, 2, &value);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(!std::strcmp(e.what(), "rejected"));
+    }
+    assert(lookup_setting(m, "paint", result, a.client()) == 1 && result.data.lo == 15);
+    set_option(m, a.client(), option, 2, nullptr);
+    assert(lookup_setting(m, "paint", result, a.client()) == 0 && result.data.lo == 9);
+    set_option(m, a.client(), option, 3, nullptr);
+    assert(lookup_setting(m, "paint", result, a.client()) == 0 && result.data.lo == 4);
+    assert(info->resets == 2);
+    option.index = 17;
+    try {
+        set_option(m, a.client(), option, 3, &value);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::strstr(e.what(), "unregistered"));
+    }
+    assert(lookup_setting(m, "autoload_known_extensions", result) == 0 && result.data.lo == 0);
+}
+
+void check_parsers(Module &m) {
+    auto &config = duckdb::DBConfig::GetConfig(at<duckdb::DatabaseInstance>(m.db));
+    auto &manager = config.GetCallbackManager();
+    assert(!manager.HasParserExtensions());
+    duckdb::ParserExtension parser{};
+    struct Token { std::string text; int type; };
+    struct ParseResult {
+        uint8_t type = 1;
+        std::unique_ptr<void, Destroy> data;
+        std::string error;
+        std::optional<uint64_t> location;
+        int64_t consumed = 0;
+    };
+    static_assert(sizeof(Token) == 40 && sizeof(ParseResult) == 72);
+    using Parse = ParseResult (*)(void *, const std::vector<Token> &);
+    Parse parse = [](void *info, const std::vector<Token> &tokens) {
+        ParseResult result;
+        if (tokens.at(0).text == "fixture") {
+            result.consumed = -1;
+            result.type = 2;
+            result.error = std::to_string(*static_cast<int *>(info));
+        }
+        return result;
+    };
+    parser.parse = reinterpret_cast<void (*)()>(parse);
+    parser.info = std::make_shared<int>(42);
+    duckdb::ParserExtension::Register(config, parser);
+    auto first = manager.ParserExtensions();
+    assert(manager.HasParserExtensions() && first.entries.size() == 1);
+    parser.info = std::make_shared<int>(77);
+    duckdb::ParserExtension::Register(config, std::move(parser));
+    auto current = manager.ParserExtensions();
+    assert(first.entries.size() == 1 && current.entries.size() == 2);
+    auto call = [&](auto &entry) {
+        auto result = reinterpret_cast<Parse>(entry.parse)(entry.info.get(), {{"fixture", 5}});
+        assert(result.type == 2 && result.consumed == -1);
+        return result.error;
+    };
+    assert(call(first.entries[0]) == "42" && call(current.entries[1]) == "77");
+}
+
+// 2.0.1 inserts StatementBegin and both StatementEnd overloads before
+// TransactionBegin. Use separate virtual tables so the wrong slot fails.
+struct State {
+    std::string &events;
+    explicit State(std::string &events) : events(events) {}
+    virtual ~State() { events += 'd'; }
+    virtual void query(void *) { events += 'q'; }
+    virtual void end() { assert(false); }
+    virtual void end(void *) { assert(false); }
+    virtual void end(void *, HookError *error) { events += error ? 'E' : 'e'; }
+};
+struct Statement : State {
+    using State::State;
+    virtual void start(void *) { events += 's'; }
+    virtual void finish(void *) { assert(false); }
+    virtual void finish(void *, HookError *error) { events += error ? 'F' : 'f'; }
+};
+template<class Base> struct Transaction : Base {
+    using Base::Base;
+    virtual void begin(void *tx, void *client) {
+        assert(at<void *>(tx) == client);
+        this->events += 't';
+    }
+    virtual void commit(void *, void *) { this->events += 'c'; }
+    virtual void rollback(void *, void *) { assert(false); }
+    virtual void rollback(void *, void *, HookError *error) {
+        assert(error && error->set && !error->raw.empty());
+        this->events += 'r';
+    }
+};
+template<bool patch> struct ClientHook {
+    std::string events;
+    bool fail = false;
+    virtual ~ClientHook() = default;
+    virtual void open(void *client) {
+        if (fail) throw std::runtime_error("open failed");
+        events += 'o';
+        auto *registry = at<void *>(client, patch ? 80 : 56);
+        using Base = std::conditional_t<patch, Statement, State>;
+        at<Map<Shared>>(registry, 48)["test"] = std::make_shared<Transaction<Base>>(events);
+        at<std::atomic<bool>>(registry, 120) = true;
+    }
+    virtual void close(void *) { events += 'x'; }
+};
+
+void failed_scan(Module &m) {
+    using Owned = std::unique_ptr<void, Destroy>;
+    struct Table {
+        char prefix[40]{};
+        std::string extra;
+        char signature[104]{};
+        Owned (*bind)(void *, void *, std::vector<LogicalType> &, std::vector<std::string> &);
+        void *reserved[4]{};
+        void (*scan)(void *, void *, void *);
+        char other[240]{};
+        Shared info;
+        char scheduling[16]{};
+    };
+    static_assert(sizeof(Table) == 496 && offsetof(Table, scan) == 216);
+    auto table = std::make_shared<Table>();
+    table->bind = [](void *, void *, std::vector<LogicalType> &types, std::vector<std::string> &names) {
+        names.push_back("id");
+        types.push_back(make_type(Module{}, IB_BIGINT));
+        return Owned{};
+    };
+    table->scan = [](void *, void *, void *) { throw std::runtime_error("scan failure"); };
+    Function fn;
+    fn.module = &m;
+    fn.definition = table;
+    register_table(m, fn, table.get());
+    void *cursor = nullptr;
+    uint64_t mask = 0;
+    ib_table_schema schema{};
+    char error[IB_ERROR_SIZE]{};
+    ib_call call{};
+    call.error = error;
+    call.user = &fn;
+    call.other = &mask;
+    call.state = &cursor;
+    call.out = reinterpret_cast<ib_vector *>(&schema);
+    assert(fn.desc.init(&call) && schema.count == 1);
+    call.count = 1;
+    uint64_t result = 0;
+    uint8_t valid = 0;
+    ib_vector output{IB_BIGINT, &result, &valid};
+    call.out = &output;
+    assert(!fn.desc.update(&call) && !std::strcmp(error, "scan failure"));
+    error[0] = 0;
+    assert(fn.desc.destroy(&call) && !cursor);
+}
+
+template<bool patch> void check_state(Module &m) {
+    auto hook = std::make_shared<ClientHook<patch>>();
+    add_callback(m, hook);
+    { Context success(m); }
+    assert(hook->events == (patch ? "otqsfcexd" : "otqcexd"));
+    hook->events.clear();
+    try {
+        Context failure(m);
+        throw std::runtime_error("aborted");
+    } catch (const std::runtime_error &e) {
+        assert(!std::strcmp(e.what(), "aborted"));
+    }
+    assert(hook->events == (patch ? "otqsFrExd" : "otqrExd"));
+    hook->events.clear();
+    failed_scan(m);
+    assert(hook->events == (patch ? "otqsFrExd" : "otqrExd"));
+    hook->events.clear();
+    auto bad = std::make_shared<ClientHook<patch>>();
+    bad->fail = true;
+    add_callback(m, bad);
+    try {
+        Context rejected(m);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(!std::strcmp(e.what(), "open failed"));
+    }
+    auto *manager = at<void *>(m.db, patch ? 1752 : 1696);
+    assert(!at<std::atomic<uint64_t>>(manager, 104) && at<Connections>(manager, 48).empty());
+    assert(hook->events == "oxd" && bad->events.empty());
+}
+
 template<bool patch> void check(bool fail) {
     Weak option, index, cached, logger, transport;
     {
@@ -185,7 +436,7 @@ template<bool patch> void check(bool fail) {
         } catch (const std::runtime_error &e) {
             assert(fail && !std::strcmp(e.what(), "fixture error"));
         }
-        option = at<Map<Option>>(m.db, patch ? 1360 : 1304).at("service_limit").info;
+        option = at<Names<Option>>(m.db, patch ? 1360 : 1304).at("service_limit").info;
         auto *indexes = at<void *>(m.db, patch ? 1648 : 1592);
         index = at<IndexTypes>(indexes, 48).at("demo").info;
         auto *cache = at<void *>(m.db, patch ? 1744 : 1688);
@@ -203,6 +454,9 @@ template<bool patch> void check(bool fail) {
             assert(http_provider(m) == transport.lock().get());
             check_secrets(m.db);
             check_clients<patch>(m);
+            check_settings<patch>(m);
+            check_parsers(m);
+            check_state<patch>(m);
         }
         assert(!option.expired() && !index.expired() && !cached.expired());
         assert(*std::static_pointer_cast<int>(cached.lock()) == 73);

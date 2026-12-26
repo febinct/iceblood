@@ -51,6 +51,8 @@ priv const FIELD_BYTES: u64 = 16
 priv const MODULE_BYTES: u64 = 64
 priv const FUNCTION_BYTES: u64 = 112
 priv const ABI_V1: u64 = 1
+priv const REPLACEMENT: u64 = 4
+priv const COPY: u64 = 5
 
 priv fn at<T>(addr: u64) -> std.ffi.MutPtr<T> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(addr) }
 
@@ -183,15 +185,36 @@ priv fn read_fields(columns: u64, count: u64, name: str, types: u64, quoted: boo
     move fields
 }
 
+priv fn registration(f: NativeFunction, move name: str, address: u64) -> Function needs { std.Unsafe } fails { Error } {
+    if f.kind == REPLACEMENT {
+        if f.argc != 1 || !valid_array(f.args, 8) || at<u64>(f.args).read() != 4 || f.result != 4
+            || f.flags != 0 || f.scalar == 0 || f.state_size != 0 || f.init != 0 || f.update != 0
+            || f.combine != 0 || f.finalize != 0 || f.destroy != 0 {
+            fail .Message { what: "$name: invalid replacement scan descriptor" }
+        }
+        return Function { name: move name, args: [4], positional: 1, result: 4, aggregate: false, replacement: true, flags: 0, address }
+    }
+    if f.argc != 0 || f.args != 0 || f.result != 0 || f.flags != 0 || f.scalar != 0 || f.combine != 0 {
+        fail .Message { what: "$name: invalid COPY descriptor" }
+    }
+    if f.state_size == 0 || f.state_size > std.i64.MAX.to_u64() { fail .Message { what: "$name: invalid COPY state size" } }
+    if f.init == 0 { fail .Message { what: "$name: missing init callback" } }
+    if f.update == 0 { fail .Message { what: "$name: missing update callback" } }
+    if f.finalize == 0 { fail .Message { what: "$name: missing finalize callback" } }
+    if f.destroy == 0 { fail .Message { what: "$name: missing destroy callback" } }
+    Function { name: move name, args: [], result: 0, aggregate: false, copy: true, flags: 0, address }
+}
+
 priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
     let name: str = std.text.ascii_lower_str(descriptor_text(f.name, "function name")?)
     if !identifier(name) { fail .Message { what: "invalid function name $name" } }
+    if f.kind == REPLACEMENT || f.kind == COPY { return registration(f, move name, address)? }
     if f.kind < 1 || f.kind > 3 { fail .Message { what: "$name: unsupported extension function kind" } }
     let aggregate: bool = f.kind == 2
     let table: bool = f.kind == 3
     let dynamic: bool = f.flags & DYNAMIC_SCHEMA != 0
-    let allowed: u64 = if table && dynamic { 8 | DYNAMIC_SCHEMA | TYPED_OPTIONS } else if table { 8 } else if aggregate { 9 } else { 11 | CONSTANT_ARGUMENTS | RESOLVE_SCALAR }
+    let allowed: u64 = if table && dynamic { 8 | DYNAMIC_SCHEMA | TYPED_OPTIONS } else if table { 8 } else if aggregate { 9 | IGNORE_COLLATION } else { 11 | CONSTANT_ARGUMENTS | RESOLVE_SCALAR | IGNORE_COLLATION }
     if (f.flags & allowed) != f.flags { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
     if aggregate || table {
         if f.state_size == 0 || f.state_size > std.i64.MAX.to_u64() {

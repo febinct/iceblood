@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "bridge.h"
+#include "copy.h"
+#include "replacements.h"
 
 #include <dlfcn.h>
 #include <stddef.h>
@@ -56,10 +58,49 @@ static char *copy_text(const char *text) {
 
 static const char *library_version(void) { return "v2.0.1"; }
 
+typedef struct {
+    void *data;
+    duckdb_delete_callback_t destroy;
+} scalar_data;
+
+static void assign_data(scalar_data *slot, void *data, duckdb_delete_callback_t destroy) {
+    if (slot->data && slot->data != data && slot->destroy) slot->destroy(slot->data);
+    *slot = (scalar_data){data, destroy};
+}
+
+/* A native invocation can span several DuckDB chunks. Never put a binding
+   or local state on the registration, even for serialized functions: an
+   extension can issue a nested query from one of its callbacks. */
+typedef struct {
+    ib_duck_function *fn;
+    ib_call *call;
+    scalar_data bind, local;
+    duckdb_copy_callback_t copy;
+} scalar_call;
+
 static int32_t scalar(ib_call *call) {
     ib_duck_function *fn = call->user;
-    struct _duckdb_function_info info = {fn};
+    scalar_call state = {.fn = fn, .call = call};
+    struct _duckdb_function_info info = {&state};
     char *previous = ib_duck_enter(call->error);
+    if (fn->scalar_bind) {
+        struct _duckdb_bind_info bind = {&state};
+        fn->scalar_bind(&bind);
+        /* Give the executor its own binding when the extension supplies a
+           copier. Otherwise move the original into execution. */
+        if (!ib_duck_failed() && state.copy && state.bind.data) {
+            void *copy = state.copy(state.bind.data);
+            if (!copy) ib_duck_error("could not copy DuckDB scalar bind data");
+            else {
+                if (state.bind.destroy) state.bind.destroy(state.bind.data);
+                state.bind.data = copy;
+            }
+        }
+    }
+    if (!ib_duck_failed() && fn->scalar_init) {
+        struct _duckdb_init_info init = {&state};
+        fn->scalar_init(&init);
+    }
     for (idx_t offset = 0; offset < call->count && !ib_duck_failed();) {
         idx_t count = call->count - offset;
         if (count > IB_DUCK_VECTOR_SIZE) count = IB_DUCK_VECTOR_SIZE;
@@ -95,6 +136,8 @@ static int32_t scalar(ib_call *call) {
         ib_duck_free_chunk(input);
         offset += count;
     }
+    assign_data(&state.local, NULL, NULL);
+    assign_data(&state.bind, NULL, NULL);
     return ib_duck_leave(previous);
 }
 
@@ -134,6 +177,7 @@ typedef struct handle {
         struct _duckdb_table_function table;
     } as;
     struct module *owner;
+    idx_t connection_id;
     definition *builder;
     function_set set;
     struct handle *next, **prev;
@@ -157,6 +201,9 @@ typedef struct module {
     database_handle database;
     duckdb_database db;
     handle *handles;
+    idx_t last_connection;
+    ib_duck_replacements replacements;
+    ib_duck_copies copies;
     definition *registered, **tail;
     definition *skipped_tables;
     ib_function *functions;
@@ -164,6 +211,14 @@ typedef struct module {
 } module;
 
 static _Thread_local module *loading;
+
+ib_duck_replacements *ib_duck_loading_replacements(duckdb_database db) {
+    return loading && db == &loading->database.handle ? &loading->replacements : NULL;
+}
+
+ib_duck_copies *ib_duck_loading_copies(duckdb_connection con) {
+    return loading && (!con || ((handle *)con)->owner == loading) ? &loading->copies : NULL;
+}
 
 static void release_extra(extra_info *extra) {
     if (extra && !--extra->refs) {
@@ -220,6 +275,7 @@ static duckdb_state connect_db(duckdb_database db, duckdb_connection *out) {
     handle *h = module_handle(m);
     if (!h) return DuckDBError;
     h->owner = m;
+    h->connection_id = ++m->last_connection;
     *out = &h->as.connection;
     return DuckDBSuccess;
 }
@@ -233,6 +289,44 @@ static void disconnect(duckdb_connection *con) {
     if (!con) return;
     destroy_handle((handle *)*con);
     *con = NULL;
+}
+
+/* The invoking Iceblood session has ID zero. Adapter connections created
+   by the extension have distinct IDs. A retained context owns its ID and
+   does not borrow a connection handle that might be disconnected. */
+typedef struct {
+    struct _duckdb_client_context handle;
+    idx_t id;
+} client_context;
+
+duckdb_client_context ib_duck_client_context(duckdb_connection con) {
+    client_context *ctx = allocate(sizeof(*ctx));
+    if (!ctx) return NULL;
+    if (con) ctx->id = ((handle *)con)->connection_id;
+    return &ctx->handle;
+}
+
+static void connection_get_client_context(duckdb_connection con, duckdb_client_context *out) {
+    if (con && out) *out = ib_duck_client_context(con);
+}
+
+static void bind_context(duckdb_bind_info info, duckdb_client_context *out) {
+    if (info && out) *out = ib_duck_client_context(NULL);
+}
+
+static void scalar_function_init_get_client_context(duckdb_init_info info, duckdb_client_context *out) {
+    if (info && out) *out = ib_duck_client_context(NULL);
+}
+
+static idx_t client_context_get_connection_id(duckdb_client_context ctx) {
+    return ctx ? ((client_context *)ctx)->id : 0;
+}
+
+static void destroy_client_context(duckdb_client_context *ctx) {
+    if (ctx) {
+        free(*ctx);
+        *ctx = NULL;
+    }
 }
 
 static handle *create_builder(uint64_t kind) {
@@ -294,6 +388,20 @@ static definition *snapshot(definition *src, const char *name) {
         copy->fn.desc.user = &copy->table;
     }
     return copy;
+}
+
+ib_duck_function *ib_duck_copy_table(duckdb_table_function table) {
+    definition *src = table ? ((handle *)table)->builder : NULL;
+    if (!src || src->fn.desc.kind != IB_TABLE || !src->fn.table_bind || !src->fn.table_init ||
+        !src->fn.table_scan || src->fn.desc.argc > IB_MAX_DYNAMIC_ARGS) return NULL;
+    definition *copy = snapshot(src, src->fn.desc.name ? src->fn.desc.name : "");
+    if (!copy) return NULL;
+    ib_duck_table_prepare(&copy->fn);
+    return &copy->fn;
+}
+
+void ib_duck_release_table(ib_duck_function *fn) {
+    free_definitions((definition *)fn);
 }
 
 static void set_name(definition *d, const char *name) {
@@ -399,8 +507,10 @@ static duckdb_state register_one(definition *d) {
     if (loading->desc.base.count == 65535) return fail("too many DuckDB functions");
     definition *copy = snapshot(d, name);
     if (!copy) return DuckDBError;
-    if (fn->desc.kind == IB_SCALAR) copy->fn.desc.scalar = scalar;
-    else if (!ib_duck_aggregate_prepare(&copy->fn) || ib_duck_failed()) {
+    if (fn->desc.kind == IB_SCALAR) {
+        copy->fn.desc.scalar = scalar;
+        if (fn->scalar_bind) copy->fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
+    } else if (!ib_duck_aggregate_prepare(&copy->fn) || ib_duck_failed()) {
         free_definitions(copy);
         return fail("could not prepare DuckDB aggregate");
     }
@@ -423,10 +533,103 @@ static void *get_extra(duckdb_function_info info) {
     return fn ? fn->extra : NULL;
 }
 
-// Scalar bind and init callbacks are unsupported.
-static void *no_data(duckdb_function_info info) {
-    (void)info;
-    return NULL;
+static void *scalar_function_get_extra_info(duckdb_function_info info) {
+    return info ? ((scalar_call *)info->internal_ptr)->fn->extra : NULL;
+}
+
+static void *scalar_function_get_bind_data(duckdb_function_info info) {
+    return info ? ((scalar_call *)info->internal_ptr)->bind.data : NULL;
+}
+
+static void *scalar_function_get_state(duckdb_function_info info) {
+    return info ? ((scalar_call *)info->internal_ptr)->local.data : NULL;
+}
+
+static void *scalar_function_bind_get_extra_info(duckdb_bind_info info) {
+    return info ? ((scalar_call *)info->internal_ptr)->fn->extra : NULL;
+}
+
+static void scalar_function_bind_set_error(duckdb_bind_info info, const char *message) {
+    if (info && message) ib_duck_error(message);
+}
+
+static void scalar_function_set_bind_data(duckdb_bind_info info, void *data, duckdb_delete_callback_t destroy) {
+    if (info) assign_data(&((scalar_call *)info->internal_ptr)->bind, data, destroy);
+}
+
+static void scalar_function_set_bind_data_copy(duckdb_bind_info info, duckdb_copy_callback_t copy) {
+    if (info) ((scalar_call *)info->internal_ptr)->copy = copy;
+}
+
+static void *scalar_function_init_get_extra_info(duckdb_init_info info) {
+    return info ? ((scalar_call *)info->internal_ptr)->fn->extra : NULL;
+}
+
+static void *scalar_function_init_get_bind_data(duckdb_init_info info) {
+    return info ? ((scalar_call *)info->internal_ptr)->bind.data : NULL;
+}
+
+static void scalar_function_init_set_error(duckdb_init_info info, const char *message) {
+    if (info && message) ib_duck_error(message);
+}
+
+static void scalar_function_init_set_state(duckdb_init_info info, void *data, duckdb_delete_callback_t destroy) {
+    if (info) assign_data(&((scalar_call *)info->internal_ptr)->local, data, destroy);
+}
+
+static idx_t scalar_function_bind_get_argument_count(duckdb_bind_info info) {
+    return info ? ((scalar_call *)info->internal_ptr)->call->argc : 0;
+}
+
+/* An expression outlives the input vectors if the extension retains it.
+   For a reference, keep the type via a NULL placeholder and never inspect
+   a row. A literal NULL is foldable, so track that separately. */
+typedef struct {
+    struct _duckdb_expression handle;
+    duckdb_value value;
+    bool constant;
+} expression;
+
+static duckdb_expression scalar_function_bind_get_argument(duckdb_bind_info info, idx_t index) {
+    if (index >= scalar_function_bind_get_argument_count(info)) return NULL;
+    scalar_call *state = info->internal_ptr;
+    ib_call *call = state->call;
+    expression *expr = allocate(sizeof(*expr));
+    if (!expr) return NULL;
+    expr->constant = call->count && call->other && (*(const uint64_t *)call->other & (UINT64_C(1) << index));
+    uint8_t absent = 0;
+    ib_vector arg = call->args[index];
+    if (!expr->constant) arg.valid = &absent;
+    expr->value = ib_duck_value(state->fn->registry, &arg, state->fn->args[index]);
+    if (!expr->value) {
+        free(expr);
+        ib_duck_error("could not bind DuckDB scalar argument");
+        return NULL;
+    }
+    return &expr->handle;
+}
+
+static void destroy_expression(duckdb_expression *expr) {
+    if (expr && *expr) {
+        ib_duck_destroy_value(&((expression *)*expr)->value);
+        free(*expr);
+        *expr = NULL;
+    }
+}
+
+static duckdb_logical_type expression_return_type(duckdb_expression expr) {
+    return expr ? ib_duck_clone_type(ib_duck_value_type(((expression *)expr)->value)) : NULL;
+}
+
+static bool expression_is_foldable(duckdb_expression expr) {
+    return expr && ((expression *)expr)->constant;
+}
+
+static duckdb_error_data expression_fold(duckdb_client_context ctx, duckdb_expression expr, duckdb_value *out) {
+    if (!expression_is_foldable(expr)) return NULL;
+    if (!ctx || !out) return ib_duck_error_data(DUCKDB_ERROR_INVALID_INPUT, "invalid expression fold arguments");
+    *out = ib_duck_clone_value(((expression *)expr)->value);
+    return *out ? NULL : ib_duck_error_data(DUCKDB_ERROR_INVALID_INPUT, "could not copy folded value");
 }
 
 static void set_error(duckdb_function_info info, const char *message) {
@@ -591,6 +794,16 @@ static duckdb_state register_table_function(duckdb_connection con, duckdb_table_
     return DuckDBSuccess;
 }
 
+static void scalar_function_set_bind(duckdb_scalar_function fn, duckdb_scalar_function_bind_t bind) {
+    BUILDER(fn);
+    if (bind) d->fn.scalar_bind = bind;
+}
+
+static void scalar_function_set_init(duckdb_scalar_function fn, duckdb_scalar_function_init_t init) {
+    BUILDER(fn);
+    if (init) d->fn.scalar_init = init;
+}
+
 static void scalar_function_set_varargs(duckdb_scalar_function fn, duckdb_logical_type type) {
     BUILDER(fn);
     d->varargs = ib_duck_type_id(type);
@@ -688,12 +901,35 @@ static void fill_api(duckdb_ext_api_v1 *api) {
     INSTALL(destroy_##kind##_function_set); \
     INSTALL(add_##kind##_function_to_set); \
     INSTALL(register_##kind##_function_set); \
-    api->duckdb_##kind##_function_get_extra_info = get_extra; \
     api->duckdb_##kind##_function_set_error = set_error
     INSTALL_BUILDERS(scalar);
     INSTALL_BUILDERS(aggregate);
-    api->duckdb_scalar_function_get_bind_data = no_data;
-    api->duckdb_scalar_function_get_state = no_data;
+    api->duckdb_aggregate_function_get_extra_info = get_extra;
+    INSTALL(connection_get_client_context);
+    INSTALL(client_context_get_connection_id);
+    INSTALL(destroy_client_context);
+    api->duckdb_table_function_get_client_context = bind_context;
+    api->duckdb_scalar_function_get_client_context = bind_context;
+    INSTALL(scalar_function_get_extra_info);
+    INSTALL(scalar_function_get_bind_data);
+    INSTALL(scalar_function_get_state);
+    INSTALL(scalar_function_set_bind);
+    INSTALL(scalar_function_bind_set_error);
+    INSTALL(scalar_function_bind_get_extra_info);
+    INSTALL(scalar_function_bind_get_argument_count);
+    INSTALL(scalar_function_bind_get_argument);
+    INSTALL(scalar_function_set_bind_data);
+    INSTALL(scalar_function_set_bind_data_copy);
+    INSTALL(scalar_function_set_init);
+    INSTALL(scalar_function_init_get_client_context);
+    INSTALL(scalar_function_init_get_extra_info);
+    INSTALL(scalar_function_init_get_bind_data);
+    INSTALL(scalar_function_init_set_error);
+    INSTALL(scalar_function_init_set_state);
+    INSTALL(destroy_expression);
+    INSTALL(expression_return_type);
+    INSTALL(expression_is_foldable);
+    INSTALL(expression_fold);
     INSTALL(scalar_function_set_varargs);
     INSTALL(scalar_function_set_volatile);
     INSTALL(scalar_function_set_function);
@@ -716,6 +952,8 @@ static void fill_api(duckdb_ext_api_v1 *api) {
     ib_duck_table_api(api);
     ib_duck_query_api(api);
     ib_duck_arrow_api(api);
+    ib_duck_replacements_api(api);
+    ib_duck_copy_api(api);
 }
 
 static void close_module(void *user) {
@@ -739,6 +977,8 @@ static void close_module(void *user) {
     }
     free_definitions(m->registered);
     free_definitions(m->skipped_tables);
+    ib_duck_replacements_close(&m->replacements);
+    ib_duck_copies_close(&m->copies);
     /* A library finalizer can also disconnect a retained handle. */
     if (m->library) dlclose(m->library);
     while (m->handles) destroy_handle(m->handles);
@@ -886,6 +1126,9 @@ static bool load(module *m, const char *path, char *error) {
     char *previous_error = ib_duck_enter(error);
     bool ok = entry(&info, &access);
     if (!ok) ib_duck_error("DuckDB extension initialization failed");
+    if (m->replacements.first) ++m->desc.base.count;
+    m->desc.base.count += m->copies.count;
+    if (m->desc.base.count > 65535) ib_duck_error("too many DuckDB functions");
     if (!m->requested || !m->desc.base.count)
         ib_duck_error("DuckDB extension registered no supported functions");
     loading = previous_module;
@@ -903,6 +1146,8 @@ static bool load(module *m, const char *path, char *error) {
         if (d->fn.desc.kind != IB_TABLE) m->functions[i].flags |= IB_CALLED_ON_NULL;
         ++i;
     }
+    if (m->replacements.first) m->functions[i++] = ib_duck_replacements_function(&m->replacements, m->name);
+    ib_duck_copy_functions(&m->copies, m->functions + i);
     m->desc.base.functions = m->functions;
     if (m->registry.count) {
         m->desc.base.size = sizeof(m->desc);

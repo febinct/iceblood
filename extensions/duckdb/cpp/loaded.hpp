@@ -37,7 +37,9 @@ struct Extensions {
     std::unordered_map<std::string, std::shared_ptr<ExtensionInfo>, IdentifierHash, IdentifierEqual> loaded;
     std::string prefix;
 
+    static std::string key(std::string name);
     Extensions(void *database, const Module &);
+    bool is_loaded(const std::string &name);
     std::shared_ptr<ExtensionInfo> current(const Module &);
     // The caller holds the current entry's lock from entry point through finish.
     void finish(const Module &, const std::string &description);

@@ -1,0 +1,149 @@
+/// Registered COPY formats use one cursor per file. COPY FROM is a source of an
+/// ordinary INSERT, so defaults, constraints and commit run on the usual path.
+namespace engine
+
+priv fn copy_address(fs: Vec<extension.Function>, format: str) -> u64 fails { Error } {
+    for f in fs { if f.copy && same_name(f.name, format) { return f.address } }
+    fail .Unsupported { what: "COPY with FORMAT $format" }
+}
+
+priv fn allow_native_copy(lake: Lake) fails { Error } {
+    if lake.nested_read { fail said("COPY cannot run in nested SQL") }
+    if !lake.writes || lake.turn is .Some(t) && t.reads { fail said("native COPY cannot run in a read-only session or transaction") }
+    may_open(lake)?
+}
+
+/// Keep typed options in name order in both directions.
+priv fn copy_input(j: Job, path: str, move options: Vec<(str, sql.Expr)>) -> exec.CopyInput fails { Error } {
+    if path.len() == 0 || path.contains("\0") { fail said("COPY needs a file's name without zero bytes") }
+    options.sort_by(|a: (str, sql.Expr), b: (str, sql.Expr)| -> std.Ordering { a.0.cmp(b.0) })
+    let b: Binder = new_binder([], j.known)
+    let out = exec.CopyInput { path: path.clone(), names: [], values: [] }
+    let left: u64 = std.num.min(j.limits.memory, 1 << 30) / 5
+    for (name, value) in options {
+        if !(value is .Text { .. } | .Number { .. } | .Bool(_) | .Negate(.Number { .. }) | .Parameter { .. }) { fail said("COPY option $name needs a scalar value") }
+        let bound = bind_expr(mut b, value) catch { e => fail located(j.text, e) }
+        let arg = exec.constant(bound) catch { e => fail located(j.text, e) }
+        let kind = exec.extension_leaf(arg.typ) ?? fail said("unsupported type for COPY option $name")
+        result_room(mut left, 128 + name.len() + arg.s.len())?
+        let c = extension.Column { kind }
+        if arg.typ.is_bytes() { exec.extension_push(mut c, arg.op != .Null, exec.Wide.of(0), exec.bytes_of(arg.typ, arg.s)) }
+        else { exec.extension_push(mut c, arg.op != .Null, arg.value(), []) }
+        out.names.push(name.clone())
+        out.values.push(move c)
+    }
+    move out
+}
+
+priv fn native_copy_source(q: sql.Query) -> bool {
+    let .Select { select } = q.body else { return false }
+    select.from.len() == 1 && select.from[0] is .Function { name, .. } && name == sql.COPY_SOURCE
+}
+
+priv fn copy_from_extension(j: Job, q: sql.Query, f: Filling, mut lake: Lake, pool: objstore.Pool) -> Option<exec.ExtensionScan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let .Select { select } = q.body else { return .None }
+    if select.from.len() != 1 { return .None }
+    let .Function { name, args, named, .. } = select.from[0] else { return .None }
+    if name != sql.COPY_SOURCE || args.len() != 2 { return .None }
+    let .Text { value: format } = args[1] else { fail said("COPY needs a format name") }
+    allow_native_copy(lake)?
+    let address: u64 = copy_address(lake.extensions, format)?
+    let path = copy_path(args[0], j.text, j.known, mut lake, pool, true)?
+    check_external_path(lake, path)?
+    let input = copy_input(j, path, named.clone())?
+    let b: Binder = new_binder([], [])
+    let names: Vec<str> = []
+    let types: Vec<exec.Type> = []
+    for i in 0..(if f.named.len() > 0 { f.named.len() } else { f.fields.len() }) {
+        let k = if f.named.len() == 0 { i } else { place_named(f.fields, f.named[i]) ?? fail said("there is no column ${f.named[i]}") }
+        let field: view tabular.Field = f.fields[k]
+        let typ = type_of_text(field_type_text(field)) catch { e => fail located(j.text, e) }
+        types.push(type_named(mut b, typ) catch { e => fail located(j.text, e) })
+        names.push(field.name.clone())
+    }
+    let left: u64 = j.limits.memory
+    let schema = native_schema(names, types, b.shapes, mut left)?
+    .Some(exec.ExtensionScan { name: format.clone(), address, args: [], inputs: extension.Inputs {}, columns: [], schema: .Some(move schema), copy: .Some(move input) })
+}
+
+priv fn bind_copy_input(mut b: Binder, move scan: exec.ExtensionScan) -> (Plan, Vec<Output>) fails { exec.Error } {
+    let .Some(schema) = std.mem.take(mut scan.schema) else { fail wrong("COPY FROM has no destination schema") }
+    let out: Vec<Output> = []
+    extension_columns(mut b, mut scan, mut out, 0, schema.fields, .Some(schema.shapes))?
+    scan.schema = .Some(move schema)
+    (.Extension(move scan), move out)
+}
+
+/// Finish reading before opening the writer: the destination may itself be an input.
+/// A spilled answer is read back in order. Find any widened numbers before init
+/// because the writer must use the same schema for every batch.
+priv fn copy_to_extension(j: Job, c: sql.CopyTo, address: u64, mut lake: Lake, pool: objstore.Pool) -> (str, Vec<str>, Vec<(str, scan.ScanStats)>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    allow_native_copy(lake)?
+    let options = sql.copy_arguments(c.options) catch { sql.SyntaxError { at, what } => fail syntax_error(j.text, at, what) }
+    let input = copy_input(j, c.to, move options)?
+    let q = prepare_query(c.query, j.text, j.known, mut lake, pool, scan.ScanOptions {}, false, true)?
+    let to = if objstore.is_local(c.to) { objstore.slashed(c.to) } else { objstore.target(c.to) }
+    lake.check_target(whole_path(to)?, false, pool)?
+    let most: u64 = j.limits.memory
+    let a = q.run_keeping(pool, j.limits.scan, most, j.limits.dir, false)?
+    defer a.close()
+    let rows: u64 = a.rows()
+    let slice: u64 = if a.on_disk() { std.num.max(1, a.rows_in(most / 4)) } else { rows }
+    let types: Vec<exec.Type> = a.types.clone()
+    if types.any(|t: exec.Type| -> bool { t is .Int | .Decimal { .. } }) {
+        let at = Piece { rows: slice, unordered: true }
+        while a.open_piece(mut at)? {
+            check_stopped(pool)?
+            for i in 0..types.len() { types[i] = result_width(a.column(i), types[i])? }
+        }
+        a.rewind(at)
+    }
+    let left: u64 = std.num.min(most, 1 << 30)
+    let schema = native_schema(a.names, types, a.runner.ctx.shapes, mut left)?
+    check_stopped(pool)?
+    let state = extension.open_copy(address, input.path, false, schema, input.names, input.values, most) catch { extension.Error.Message { what } => fail said(what) }
+    defer extension.destroy(address, state)
+    let at = Piece { rows: slice }
+    while a.open_piece(mut at)? {
+        let start: u64 = 0
+        while start < a.rows() {
+            check_stopped(pool)?
+            let n: u64 = copy_batch_size(a, schema, start, left / 5)?
+            let args = native_columns(a, schema, start, n, left / 5)?
+            extension.write_copy(address, state, args, n, most) catch { extension.Error.Message { what } => fail said(what) }
+            start += n
+        }
+    }
+    check_stopped(pool)?
+    extension.finish_copy(address, state) catch { extension.Error.Message { what } => fail said(what) }
+    (copy_answer(rows, [], false, .None), a.trace(), a.scans())
+}
+
+/// Charge expanded dictionary entries before allocating the vectors.
+priv fn copy_batch_size(a: Answer, schema: extension.TableSchema, start: u64, budget: u64) -> u64 fails { Error } {
+    let width: u64 = 0
+    let strings: Vec<u64> = []
+    for i in 0..schema.fields.len() {
+        let kind = schema.fields[i].kind
+        if extension.string_slot(kind) { strings.push(i); width += 48 }
+        else { width += if extension.wide_slot(kind) { 17 } else { 9 } }
+    }
+    let left: u64 = budget
+    let n: u64 = 0
+    for row in start..std.num.min(start + 2048, a.rows()) {
+        let bytes: u64 = width
+        for i in strings {
+            let c: view exec.Col = a.column(i)
+            if c.has(row) { bytes += a.words(i).at(c.vals[row].to_u64()).len() }
+        }
+        if bytes > left { break }
+        n += 1
+        left -= bytes
+    }
+    if n == 0 { fail .Memory { what: "one COPY row exceeds the extension memory limit" } }
+    n
+}

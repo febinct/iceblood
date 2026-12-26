@@ -1,0 +1,52 @@
+namespace engine
+
+test "COPY binds extension options in name order without reader defaults" {
+    let j = Job { text: "", known: [], limits: Limits {} }
+    let options: str = "(format records, z 'x', skip '8', a, bias 7, active false, delta -4)"
+    let (write, _) = sql.parse_statement("copy t to 'out' $options")?
+    let .Copy { copy } = write else { assert false; return }
+    let args = copy_input(j, copy.to, sql.copy_arguments(copy.options)?)?
+    assert args.names == ["a", "active", "bias", "delta", "skip", "z"]
+    assert args.values[0].kind == 1 && args.values[0].bits == [1i64]
+    assert args.values[1].kind == 1 && args.values[1].bits == [0i64]
+    assert args.values[2].kind == 5 && args.values[2].bits == [7i64]
+    assert args.values[3].kind == 5 && args.values[3].bits == [-4i64]
+    assert args.values[4].kind == 4 && args.values[4].texts == [std.bytes.of_str("8")]
+    assert args.values[5].kind == 4 && args.values[5].texts == [std.bytes.of_str("x")]
+    let (read, _) = sql.parse_statement("copy t from 'in' $options")?
+    assert (try nested_changes(read, true)) is .Err(.Query { what: "COPY cannot run in nested SQL", .. })
+    let .Insert { query, .. } = read else { assert false; return }
+    let .Select { select } = query[0].body else { assert false; return }
+    let .Function { named, .. } = select.from[0] else { assert false; return }
+    assert copy_input(j, "in", named.clone())?.names == args.names
+}
+
+test "registered formats reject compound options including a one-element list" {
+    for value in ["('x')", "['x']", "{k: 'x'}"] {
+        let (s, _) = sql.parse_statement("copy t to 'out' (format records, tag $value)")?
+        let .Copy { copy } = s else { assert false; return }
+        assert (try sql.copy_arguments(copy.options)) is .Err(_)
+        assert (try sql.parse_statement("copy t from 'in' (format records, tag $value)")) is .Err(_)
+    }
+}
+
+test "prepared COPY options keep signed numbers and quoted strings" {
+    let (s, _) = sql.parse_statement("copy t to 'out' (format records, delta ?, skip ?)")?
+    let .Execute { call } = sql.parse_statement("execute p(-4, '8')")?.0 else { assert false; return }
+    let fill = sql.Filling.new(sql.Kept {}, call.args)
+    let .Copy { copy } = fill.statement(s)? else { assert false; return }
+    let args = copy_input(Job { text: "", known: [], limits: Limits {} }, copy.to, sql.copy_arguments(copy.options)?)?
+    assert args.values[0].kind == 5 && args.values[0].bits == [-4i64]
+    assert args.values[1].kind == 4 && args.values[1].texts == [std.bytes.of_str("8")]
+}
+
+test "a native COPY source needs a non-null text path" {
+    provide { std.sys.SystemFs, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        assert (try copy_path(.Null, "", [], mut lake, pool, true)) is .Err(.Query { what: "the name of COPY's file is null", .. })
+        assert (try copy_path(.Number { text: "1" }, "", [], mut lake, pool, true)) is .Err(.Query { what: "COPY FROM needs a file name as text", .. })
+    }
+}

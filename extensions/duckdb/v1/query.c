@@ -50,6 +50,10 @@ const ib_table_schema *ib_duck_schema(duckdb_result *r) {
     return column_count(r) ? &data_of(r)->data.schema : NULL;
 }
 
+duckdb_logical_type const *ib_duck_result_types(duckdb_result *r) {
+    return column_count(r) ? data_of(r)->types : NULL;
+}
+
 static duckdb_logical_type column_logical_type(duckdb_result *r, idx_t i) {
     return i < column_count(r) ? ib_duck_clone_type(data_of(r)->types[i]) : NULL;
 }
@@ -189,7 +193,7 @@ static duckdb_data_chunk result_get_chunk(duckdb_result r, idx_t index) {
     return chunk;
 }
 
-static duckdb_data_chunk fetch_chunk(duckdb_result r) {
+duckdb_data_chunk ib_duck_fetch_chunk(duckdb_result r) {
     result_data *d = data_of(&r);
     if (!d) return NULL;
     duckdb_data_chunk chunk = result_get_chunk(r, d->next);
@@ -331,8 +335,8 @@ void ib_duck_query_api(duckdb_ext_api_v1 *api) {
     INSTALL(result_is_streaming);
     INSTALL(result_get_chunk);
     INSTALL(result_chunk_count);
-    INSTALL(fetch_chunk);
-    api->duckdb_stream_fetch_chunk = fetch_chunk;
+    api->duckdb_fetch_chunk = ib_duck_fetch_chunk;
+    api->duckdb_stream_fetch_chunk = ib_duck_fetch_chunk;
     INSTALL(column_data);
     INSTALL(nullmask_data);
     INSTALL(value_is_null);

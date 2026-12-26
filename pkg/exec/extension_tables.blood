@@ -1,6 +1,13 @@
 /// A cursor over a native table function, feeding the same chunk reader as a table on disk.
 namespace exec
 
+/// COPY FROM uses the destination schema and named options instead of table arguments.
+pub struct CopyInput {
+    pub path: str,
+    pub names: Vec<str>,
+    pub values: Vec<extension.Column>,
+}
+
 pub struct ExtensionScan {
     pub name: str,
     pub address: u64,
@@ -9,6 +16,7 @@ pub struct ExtensionScan {
     /// Retain the complete result schema even after projection pruning.
     pub schema: Option<extension.TableSchema> = .None,
     pub present: u64 = 0,
+    pub copy: Option<CopyInput> = .None,
     /// Each retained column's number, place in the declared schema and register type.
     pub columns: Vec<(u64, u64, Type)>,
     /// A slice inside LATERAL, per cursor after its local predicate.
@@ -56,6 +64,10 @@ pub fn describe_source(mut x: ExtensionScan, shapes: Vec<Vec<tabular.Part>>) -> 
 
 /// Fixed schemas defer argument evaluation, including scalar callbacks, until execution.
 priv fn open_source(cx: Context, x: ExtensionScan, most: u64) -> u64 fails { Error } {
+    if x.copy is .Some(c) {
+        let .Some(schema) = x.schema else { fail wrong("COPY FROM has no destination schema") }
+        return extension.open_copy(x.address, c.path, true, schema, c.names, c.values, most) catch { e => fail aggregate_error(e) }
+    }
     let (args, room) = source_arguments(x, cx.shapes, most)?
     if x.schema is .Some(schema) {
         return extension.open_dynamic(x.address, args, x.present, schema, room) catch { e => fail aggregate_error(e) }
@@ -118,10 +130,14 @@ priv fn run_extension(cx: Context, x: ExtensionScan, branch: u64, flags: Flags, 
     while w.error is .None && w.take_rows > 0 {
         if is_set(flags.halt) { fail .Scan { error: .Cancelled } }
         let capacity: u64 = if drops { BATCH } else { std.num.min(BATCH, std.u64.saturating_add(w.take_rows, w.skip_rows)) }
+        if x.copy is .Some(_) { capacity = std.num.min(capacity, 2048) }
         let batch: Vec<extension.Column> = extension.next_table(x.address, state, capacity, most) catch { e => fail aggregate_error(e) }
         if is_set(flags.halt) { fail .Scan { error: .Cancelled } }
         let n: u64 = batch[0].valid.len()
-        if n == 0 { break }
+        if n == 0 {
+            if x.copy is .Some(_) { extension.finish_copy(x.address, state) catch { e => fail aggregate_error(e) } }
+            break
+        }
         let (rows, names) = table_chunk(x, batch, n, most)?
         w.chunk = move rows
         w.renumbered(cx)

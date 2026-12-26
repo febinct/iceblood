@@ -44,6 +44,21 @@
 #include "duckdb/storage/arena_allocator.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/object_cache.hpp"
+#include "duckdb/catalog/catalog_entry/window_function_catalog_entry.hpp"
+#include "duckdb/parser/parsed_data/create_window_function_info.hpp"
+#include "duckdb/main/extension_manager.hpp"
+#include "duckdb/main/extension_callback_manager.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/parser/parser_extension.hpp"
+#include "duckdb/main/external_resource_type_registry.hpp"
+#include "duckdb/main/external_resources_manager.hpp"
+#include "duckdb/function/encoding_function.hpp"
+#include "duckdb/execution/operator/csv_scanner/encode/csv_encoder.hpp"
+#include "duckdb/parser/peg/compiled_grammar.hpp"
+#include "duckdb/planner/planner_extension.hpp"
+#include "duckdb/storage/buffer/block_handle.hpp"
+#include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
+#include "duckdb/storage/buffer/buffer_pool.hpp"
 #include <cstdio>
 #include <cstring>
 
@@ -170,7 +185,76 @@ FIELD(FunctionProperties, stability, 0);
 FIELD(FunctionProperties, null_handling, abi_layout::null_handling);
 
 FIELD(ExtensionLoader, db, 0);
+SIZE(DuckSchemaEntry, 1504);
+FIELD(DuckSchemaEntry, coordinate_systems, 1392);
+SIZE(CatalogSet, 112);
+FIELD(CatalogSet, catalog_lock, 8);
+FIELD(CatalogSet, map, 56);
+FIELD(CatalogSet, defaults, 104);
+FIELD(DefaultGenerator, created_all_entries, 16);
+FIELD(BufferPool, maximum_memory, 80);
+FIELD(BufferPool, memory_usage, 256);
+FIELD(BufferPool::MemoryUsage, memory_usage_caches, 256);
+SIZE(BufferPool, 17024);
+SIZE(BlockHandle, 72);
+SIZE(BlockMemory, 184);
+SIZE(FileBuffer, 64);
+FIELD(BlockHandle, memory, 64);
+FIELD(BlockMemory, buffer_manager, 16);
+FIELD(BlockMemory, buffer, 96);
+FIELD(BlockMemory, memory_usage, 136);
+FIELD(BlockMemory, destroy_buffer_upon, 128);
+FIELD(BufferHandle, handle, 0);
+FIELD(BufferHandle, node, 16);
+FIELD(FileBuffer, buffer, 16);
+FIELD(FileBuffer, size, 24);
+SIZE(BufferHandle, 24);
 SIZE(DatabaseInstance, patch ? 1944 : 1880);
+FIELD(DatabaseInstance, parser_cache, patch ? 1912 : 1856);
+FIELD(ParserCache, matcher, 48);
+SIZE(ParserCache, 192);
+FIELD(ParserCache, extension_matchers, 112);
+FIELD(ParserCache, passthrough_dialect, 184);
+FIELD(ClientConfig, current_dialect, 376);
+FIELD(ClientConfig, active_grammar_extensions, 416);
+FIELD(ClientConfig, cached_grammar, 440);
+FIELD(ClientConfig, connected_grammar, 456);
+FIELD(DatabaseInstance, external_resource_type_registry, patch ? 1720 : 1664);
+FIELD(DatabaseInstance, external_resources_manager, patch ? 1728 : 1672);
+FIELD(DBConfig, encoding_functions, patch ? 1600 : 1544);
+FIELD(EncodingFunctionSet, functions, 48);
+FIELD(EncodingFunction, encode_function, 48);
+FIELD(EncodingFunction, lookup_bytes, 64);
+FIELD(ExternalResourceTypeRegistry, types, 48);
+FIELD(ExternalResourcesManager, instances, 48);
+FIELD(ExternalResourceType, search_path, 256);
+FIELD(ExternalResource, deleter_payload, 208);
+FIELD(CSVEncoderBuffer, encoded_buffer, 24);
+SIZE(CSVEncoderBuffer, 40);
+FIELD(DatabaseInstance, extension_manager, patch ? 1760 : 1704);
+SIZE(ExtensionManager, 144);
+FIELD(ExtensionManager, loaded_extensions_info, 56);
+FIELD(ExtensionInfo, is_loaded, 112);
+SIZE(ExtensionInfo, patch ? 168 : 136);
+FIELD(WindowFunctionCatalogEntry, functions, 384);
+FIELD(CreateWindowFunctionInfo, functions, abi_layout::function_set);
+FIELD(WindowFunctionSet, functions, abi_layout::overloads);
+FIELD(Function, name, 8);
+FIELD(Function, extra_info, 40);
+FIELD(Function, qualified_name, 72);
+static_assert(static_cast<uint8_t>(CatalogType::WINDOW_FUNCTION_ENTRY) == 32);
+SIZE(ExtensionCallbackManager, 88);
+FIELD(ExtensionCallbackManager, callback_registry, 48);
+FIELD(DBConfig, callback_manager, patch ? 1640 : 1584);
+SIZE(ParserExtension, 40);
+FIELD(ParserExtension, parser_info, 24);
+FIELD(RegisteredStateManager, registered_state, 48);
+FIELD(RegisteredStateManager, has_states, 120);
+static_assert(GeneratedSettingInfo::MaxSettingIndex == (patch ? 144 : 140));
+SIZE(ErrorData, 128);
+SIZE(PlannerExtension, patch ? 40 : 32);
+FIELD(TransactionContext, current_transaction, 16);
+FIELD(ClientContext, transaction, patch ? 584 : 560);
 FIELD(DatabaseInstance, config, 16);
 FIELD(DatabaseInstance, buffer_manager, patch ? 1696 : 1640);
 FIELD(DatabaseInstance, db_manager, patch ? 1712 : 1656);
@@ -446,7 +530,10 @@ bool filesystem_slots() {
 
 int main() {
     return !(filesystem_slots() &&
+             SLOT(BufferManager::Unpin, 12) &&
+             SLOT(BufferManager::GetUsedMemory, 13) &&
              SLOT(BufferManager::GetBufferAllocator, 23) &&
+             SLOT(BufferManager::GetBufferPool, 36) &&
              SLOT(BufferManager::DeleteTemporaryFile, 44) &&
              SLOT(SecretManager::SetEnablePersistentSecrets, 2) &&
              SLOT(SecretManager::PersistentSecretsEnabled, 4) &&

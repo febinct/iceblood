@@ -16,4 +16,4 @@ all:
 	python3 unsupported.py "$(DUCKDB_INCLUDE)" > "$$dir/unsupported.inc"; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -fPIC -fvisibility=hidden \
 	    -I../../include -I"$$dir" -I"$(DUCKDB_INCLUDE)" \
-	    bridge.c types.c values.c vectors.c aggregates.c tables.c $(LDFLAGS) $(SHARED) -o "$(OUT)"
+	    bridge.c types.c values.c vectors.c aggregates.c tables.c callbacks.c copy.c config.c files.c arrow.c $(LDFLAGS) $(SHARED) -o "$(OUT)"
