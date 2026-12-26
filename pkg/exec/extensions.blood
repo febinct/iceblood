@@ -97,6 +97,16 @@ priv fn select_scalar(mut c: Compiler, rows: u32) {
     c.active = .Some(r)
 }
 
+/// Preserve literal provenance before lowering to registers. Never infer a
+/// constant from one active row or a batch of equal column values.
+priv fn scalar_constant(e: Ex) -> bool {
+    match e.op {
+        .Const | .Null => true,
+        .Cast | .Neg => e.args.len() == 1 && scalar_constant(e.args[0]),
+        _ => false,
+    }
+}
+
 /// Even a constant has a register. The last one drives the call, including one with no SQL arguments.
 priv fn compile_scalar(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     let rs: Vec<u32> = []
@@ -105,7 +115,8 @@ priv fn compile_scalar(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     for a in e.args[0..last] {
         let r: u32 = c.expr(a)?
         let m: Meta = c.p.meta[r.to_u64()]
-        args.push(TextArg { reg: .Some(r), s: [], v: 0, typ: m.typ, names: m.names })
+        // The register supplies the value. Keep its constant marker in v.
+        args.push(TextArg { reg: .Some(r), s: [], v: if scalar_constant(a) { 1 } else { 0 }, typ: m.typ, names: m.names })
         rs.push(r)
     }
     rs.push(if c.active is .Some(r) { r } else { c.expr(e.args[last])? })
@@ -166,9 +177,11 @@ priv fn scalar_end(w: Worker, cx: Context, names: [parquet.StrTable], call: Text
 
 priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, call: TextCall, address: u64, mut d: Reg, rows: [u64], most: u64) {
     let args: Vec<extension.Column> = []
+    let constants: u64 = 0
     for k in 0..call.args.len() {
         let col = extension.Column { kind: extension.arg_kind(address, k) }
         let g: view TextArg = call.args[k]
+        if g.v != 0 { constants |= 1u64 << k }
         let r: view Reg = w.regs[x.args[k].to_u64()]
         for i in rows {
             let valid: bool = !r.nulls || bit(r.valid, i)
@@ -177,7 +190,7 @@ priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: I
         }
         args.push(move col)
     }
-    let out: extension.Column = extension.scalar(address, args, rows.len(), most) catch {
+    let out: extension.Column = extension.scalar(address, args, rows.len(), most, constants) catch {
         extension.Error.Message { what } => {
             w.why = what.clone()
             for i in rows { d.fail_for(i, Why.Said.bit() | w.note_why(site_of(x.dst.to_u64()), i)) }

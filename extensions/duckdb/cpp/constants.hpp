@@ -1,0 +1,18 @@
+#pragma once
+#include "types.hpp"
+
+namespace ibcpp {
+// The host marks literals at compilation. Equal values in a callback batch
+// (including a singleton) say nothing about whether an expression is constant.
+class Literals {
+    uint64_t mask = 0;
+    std::vector<Value> values;
+public:
+    Literals(const Module &, const Function &, const ib_call &);
+    const Value *get(size_t i) const { return i < values.size() && ((mask >> i) & 1) ? &values[i] : nullptr; }
+};
+
+bool equal_literal(const Value &, const Value &);
+bool same_literal(const Value &, const Value &);
+std::string render_literal(const Value &);
+}

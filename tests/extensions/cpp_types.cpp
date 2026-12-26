@@ -73,6 +73,24 @@ int main() {
     assert(entry.id() == 100 && entry.child_count() == 2);
     assert(entry.child(0).id() == 25 && entry.child(1).child(0).child().id() == 27);
     Module output;
+    // The synthetic map entry is absent from the native shape. Its metadata
+    // must not disappear during translation, even when the children fit.
+    at<std::string>(entry.info, 16) = "custom_pair";
+    rejects([&] { read_type(output, &schema); });
+    at<std::string>(entry.info, 16).clear();
+    at<void *>(entry.info, 48) = &output;
+    rejects([&] { read_type(output, &schema); });
+    at<void *>(entry.info, 48) = nullptr;
+    auto key = entry.child(0);
+    at<std::string>(key.info, 16) = "JSON";
+    try {
+        read_type(output, &schema);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::string(e.what()).find("JSON") != std::string::npos);
+    }
+    at<std::string>(key.info, 16).clear();
+    assert(output.shapes.empty());
     auto k = read_type(output, &schema);
     const auto &mapping = output.shapes.at(k - IB_NESTED(0));
     assert(mapping.kind == IB_MAP && mapping.fields[0].type == IB_VARCHAR);

@@ -4,21 +4,33 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/common/compressed_file_system.hpp"
+#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/logical_type_info.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/logging/log_manager.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/object_cache.hpp"
 #include <cstdio>
 #include <cstring>
 
@@ -72,21 +84,94 @@ FIELD(FunctionProperties, stability, 0);
 FIELD(FunctionProperties, null_handling, abi_layout::null_handling);
 
 FIELD(ExtensionLoader, db, 0);
+SIZE(DatabaseInstance, patch ? 1944 : 1880);
+FIELD(DatabaseInstance, config, 16);
+FIELD(DatabaseInstance, buffer_manager, patch ? 1696 : 1640);
 FIELD(DatabaseInstance, db_manager, patch ? 1712 : 1656);
+FIELD(DatabaseInstance, object_cache, patch ? 1744 : 1688);
+FIELD(DatabaseInstance, connection_manager, patch ? 1752 : 1696);
+FIELD(DatabaseInstance, db_file_system, patch ? 1864 : 1808);
+FIELD(DatabaseInstance, local_db_file_system, patch ? 1872 : 1816);
+FIELD(DatabaseInstance, log_manager, patch ? 1880 : 1824);
 FIELD(AttachedDatabase, catalog, 392);
 FIELD(ScalarFunctionCatalogEntry, functions, 384);
 FIELD(CatalogEntry, tags, 160);
+FIELD(DBConfig, file_system, 72);
+FIELD(DBConfig, secret_manager, 80);
+FIELD(DBConfig, options, 104);
+FIELD(DBConfig, error_manager, patch ? 1168 : 1112);
 FIELD(DBConfig, user_settings, patch ? 1272 : 1216);
+FIELD(GlobalUserSettings, extension_parameters, 72);
+FIELD(ExtensionOption, setting_index, 104);
+FIELD(ExtensionOption, info, 128);
+FIELD(SecretManager, secret_functions, 56);
+FIELD(SecretManager, secret_types, 112);
+FIELD(SecretManager, secret_storages, 168);
+FIELD(SecretManager, config, 232);
+FIELD(SecretManager, db, 344);
+FIELD(SecretManagerConfig, allow_persistent_secrets, 104);
+FIELD(CreateSecretFunctionSet, functions, 32);
+FIELD(CreateSecretFunction, named_parameters, 72);
+FIELD(SecretType, extension, 72);
+FIELD(LogManager, global_logger, 200);
+FIELD(LogManager, db_instance, 232);
+FIELD(LogManager, registered_log_types, 304);
+FIELD(ObjectCache, non_evictable_entries, 144);
+FIELD(ConnectionManager, connections, 48);
+FIELD(ConnectionManager, connection_count, 104);
 static_assert(AutoinstallKnownExtensionsSetting::SettingIndex == 16);
 static_assert(AutoloadKnownExtensionsSetting::SettingIndex == 17);
+static_assert(FileSearchPathSetting::SettingIndex == (patch ? 85 : 83));
+static_assert(HomeDirectorySetting::SettingIndex == (patch ? 90 : 88));
 SIZE(CatalogTransaction, 40);
 SIZE(ClientContext, patch ? 856 : 832);
 FIELD(ClientContext, db, 16);
 FIELD(ClientContext, registered_state, patch ? 80 : 56);
+FIELD(ClientContext, logger, patch ? 88 : 64);
+FIELD(ClientContext, config, patch ? 104 : 80);
+FIELD(ClientContext, client_data, patch ? 576 : 552);
+FIELD(ClientContext, connection_id, patch ? 816 : 792);
+FIELD(ClientConfig, user_settings, 264);
+SIZE(ClientData, 168);
+FIELD(ClientData, default_database, 104);
+FIELD(ClientData, file_opener, 136);
+FIELD(ClientData, client_file_system, 144);
+FIELD(ClientData, client_buffer_manager, 152);
+SIZE(CatalogSearchEntry, patch ? 96 : 72);
+SIZE(CatalogSearchPath, 56);
 FIELD(ExpressionExecutor, context, 32);
+SIZE(BoundConstantExpression, 120);
+FIELD(BoundConstantExpression, value, 72);
+static_assert(uint8_t(ExpressionClass::BOUND_CONSTANT) == 31);
+static_assert(uint8_t(ExpressionType::VALUE_CONSTANT) == 75);
 FIELD(BoundFunctionExpression, function, 72);
 FIELD(BoundFunctionExpression, bind_info, 496);
 FIELD(ExecuteFunctionState, local_state, 176);
+
+SIZE(OpenFileInfo, 48);
+FIELD(OpenFileInfo, extended_info, 32);
+SIZE(FileOpenFlags, 48);
+FIELD(FileOpenFlags, flags, 0);
+FIELD(FileOpenFlags, lock, 8);
+FIELD(FileOpenFlags, caching_mode, 9);
+FIELD(FileOpenFlags, request_sizing, 10);
+FIELD(FileOpenFlags, compression, 16);
+SIZE(FileHandle, 120);
+FIELD(FileHandle, file_system, 8);
+FIELD(FileHandle, path, 16);
+FIELD(FileHandle, flags, 48);
+FIELD(FileHandle, logger, 96);
+FIELD(FileHandle, track_io, 112);
+SIZE(FileMetadata, 160);
+FIELD(FileMetadata, file_size, 0);
+FIELD(FileMetadata, last_modification_time, 8);
+FIELD(FileMetadata, file_type, 16);
+FIELD(FileMetadata, device_id, 24);
+FIELD(FileMetadata, file_id, 40);
+FIELD(FileMetadata, version_tag, 56);
+FIELD(FileMetadata, cache_valid_until, 88);
+FIELD(FileMetadata, extended_file_info, 104);
+SIZE(optional<FileMetadata>, 168);
 
 SIZE(LogicalType, 8);
 FIELD(LogicalType, type_info_, 0);
@@ -215,8 +300,64 @@ template <class T> bool slot(T member, size_t expected, const char *method) {
 }
 
 #define SLOT(method, n) slot(&method, n, #method)
+bool filesystem_slots() {
+    using Open = unique_ptr<FileHandle> (FileSystem::*)(const string &, FileOpenFlags, optional_ptr<FileOpener>);
+    using Transfer = int64_t (FileSystem::*)(FileHandle &, void *, int64_t);
+    using Positioned = void (FileSystem::*)(FileHandle &, void *, int64_t, idx_t);
+    using List = bool (FileSystem::*)(const string &, const std::function<void(const string &, bool)> &, FileOpener *);
+    using Glob = vector<OpenFileInfo> (FileSystem::*)(const string &, FileOpener *);
+    using Client = optional_ptr<ClientContext> (FileOpener::*)();
+    using Database = optional_ptr<DatabaseInstance> (FileOpener::*)();
+    return slot(Client(&FileOpener::TryGetClientContext), 4, "TryGetClientContext") &&
+           slot(Database(&FileOpener::TryGetDatabase), 5, "TryGetDatabase") &&
+           SLOT(FileOpener::GetLogger, 7) &&
+           SLOT(FileHandle::GetProgress, 2) &&
+           SLOT(FileHandle::GetFileCompressionType, 3) &&
+           SLOT(FileHandle::CanSeek, 4) &&
+           SLOT(FileHandle::Close, 5) &&
+           slot(Open(&FileSystem::OpenFile), 2, "OpenFile") &&
+           slot(Positioned(&FileSystem::Read), 4, "positional Read") &&
+           slot(Positioned(&FileSystem::Write), 5, "positional Write") &&
+           slot(Transfer(&FileSystem::Read), 6, "Read") &&
+           slot(Transfer(&FileSystem::Write), 7, "Write") &&
+           SLOT(FileSystem::GetFileSize, 9) &&
+           SLOT(FileSystem::Stats, 14) &&
+           SLOT(FileSystem::GetStatsIfExists, 15) &&
+           SLOT(FileSystem::Truncate, 16) &&
+           SLOT(FileSystem::DirectoryExists, 17) &&
+           slot(List(&FileSystem::ListFiles), 23, "ListFiles") &&
+           SLOT(FileSystem::FileExists, 25) &&
+           SLOT(FileSystem::FileSync, 30) &&
+           SLOT(FileSystem::AbortFileWrite, 31) &&
+           slot(Glob(&FileSystem::Glob), 36, "Glob") &&
+           SLOT(FileSystem::RegisterSubSystem, 37) &&
+           SLOT(FileSystem::RegisterCompressionFilesystem, 38) &&
+           SLOT(FileSystem::UnregisterSubSystem, 39) &&
+           SLOT(FileSystem::ExtractSubSystem, 40) &&
+           SLOT(FileSystem::CanHandleFile, 42) &&
+           SLOT(FileSystem::Seek, 43) &&
+           SLOT(FileSystem::Reset, 44) &&
+           SLOT(FileSystem::SeekPosition, 45) &&
+           SLOT(FileSystem::OpenCompressedFile, 51) &&
+           SLOT(FileSystem::IsLocalFileSystem, 52) &&
+           SLOT(FileSystem::GetName, 53) &&
+           SLOT(FileSystem::SetDisabledFileSystems, 54) &&
+           SLOT(FileSystem::SubSystemIsDisabled, 55) &&
+           SLOT(FileSystem::IsDisabledForPath, 56) &&
+           SLOT(FileSystem::CanonicalizePath, 57) &&
+           SLOT(FileSystem::OpenFileExtended, 58) &&
+           SLOT(FileSystem::SupportsGlobExtended, 63) &&
+           SLOT(CompressedFileSystem::GetCompressionType, 64);
+}
+
 int main() {
-    return !(SLOT(Catalog::LookupSchema, 9) &&
+    return !(filesystem_slots() &&
+             SLOT(BufferManager::GetBufferAllocator, 23) &&
+             SLOT(BufferManager::DeleteTemporaryFile, 44) &&
+             SLOT(SecretManager::SetEnablePersistentSecrets, 2) &&
+             SLOT(SecretManager::PersistentSecretsEnabled, 4) &&
+             SLOT(Logger::ShouldLog, 2) &&
+             SLOT(Catalog::LookupSchema, 9) &&
              SLOT(SchemaCatalogEntry::CreateFunction, patch ? 22 : 21) &&
              SLOT(SchemaCatalogEntry::CreateTableFunction, patch ? 26 : 25) &&
              SLOT(SchemaCatalogEntry::LookupEntry, patch ? 32 : 31) &&

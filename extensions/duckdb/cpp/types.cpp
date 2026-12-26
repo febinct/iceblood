@@ -142,9 +142,21 @@ LogicalType structure(Fields fields) {
     return LogicalType(new Parameterized<Fields>(struct_info, struct_id, 24, std::move(fields)));
 }
 
+// An alias can specify the encoding or constraints of a value. Matching its
+// physical lane does not make it interchangeable with the underlying type.
+void check_metadata(const TypeInfo &t) {
+    if (!t.alias.empty()) {
+        std::string name = t.alias.substr(0, 128);
+        for (char &c : name)
+            if (static_cast<unsigned char>(c) < 32 || c == 127) c = '?';
+        throw std::runtime_error("unsupported C++ type alias " + name);
+    }
+    if (t.extension) throw std::runtime_error("unsupported C++ extension type metadata");
+}
+
 uint64_t decode(Module &m, const TypeInfo *t, size_t depth, size_t &nodes) {
     if (!t || ++nodes > 4096) throw std::runtime_error("invalid or oversized C++ type");
-    if (!t->alias.empty() || t->extension) throw std::runtime_error("unsupported C++ type alias or extension type");
+    check_metadata(*t);
     for (auto type : leaves)
         if (t->id == type.id && t->physical == type.physical && t->kind <= 1) return type.ib;
     if (t->id == decimal_id && t->kind == decimal_info) {
@@ -160,6 +172,7 @@ uint64_t decode(Module &m, const TypeInfo *t, size_t depth, size_t &nodes) {
         if (!element || element->id != struct_id || element->kind != struct_info ||
             element->physical != 24 || param<Fields>(element).size() != 2)
             throw std::runtime_error("invalid C++ map entry");
+        check_metadata(*element);
         auto &fields = param<Fields>(element);
         return m.shape(IB_MAP, {{"", decode(m, fields[0].second.info, depth + 1, nodes)},
                                 {"", decode(m, fields[1].second.info, depth + 1, nodes)}});

@@ -25,8 +25,9 @@ struct Function {
 };
 struct Module {
     ib_extension_with_types api{};
-    std::string name, version;
+    std::string name, version, path, package_version;
     std::shared_ptr<void> library;
+    std::shared_ptr<void> files;
     std::shared_ptr<void> catalog;
     void *db = nullptr;
     std::vector<std::shared_ptr<void>> fields;

@@ -7,11 +7,76 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 
 # Keep expected results here so the Iceblood test can run without DuckDB.
 # Use aliases for distinct fields in the CLI's object-per-row JSON output.
 CASES = {
+    "duckdb_object_storage": [
+        ("select * from duckdb_objfs_cache_stats()", []),
+        ("select * from duckdb_objfs_io_stats()", []),
+    ],
+    "scalarfs": [
+        ("select from_data_uri(to_data_uri('café')), scalarfs_protocol('https://example.invalid/x')",
+         [["café", None]]),
+    ],
+    "duck_tails": [
+        ("select (text_diff_stats('one' || chr(10), 'two' || chr(10))).lines_added", [[1]]),
+        ("select diff_text('one', 'two')", [["-one\n+two\n"]]),
+    ],
+    "zim": [
+        ("select zim_check('@fixture')", [[False]]),
+    ],
+    "bigquery": [
+        ("select count(*) from bigquery_clear_cache()", [[1]]),
+    ],
+    "clickhouse_scanner": [
+        ("select * from clickhouse_type_mapping('UInt64')", [["UBIGINT", "c", False, True, True]]),
+        ("select clickhouse_client_version()", [["2.6.2"]]),
+    ],
+    "databricks": [
+        ("select databricks_type_mapping('DECIMAL(10,2)')", [["DECIMAL(10,2)"]]),
+    ],
+    "mssql": [
+        ("select mssql_version()", [["0.3.0"]]),
+        ("select count(*) from mssql_pool_stats()", [[0]]),
+    ],
+    "oracle_scanner": [
+        ("select oracle_scanner_version(),oracle_scanner_io_deadline_version()", [["0.9.1", 1]]),
+    ],
+    "curl_httpfs": [
+        ("select curl_httpfs_http_util_name()", [["MultiCurl"]]),
+    ],
+    "keboola": [
+        ("select keboola_version()", [["0.1.10"]]),
+    ],
+    "snowflake": [
+        ("select snowflake_version()", [["Snowflake Extension v0.7.0"]]),
+    ],
+    "mongo": [
+        ("select count(*) from mongo_clear_cache()", [[1]]),
+    ],
+    "duckir": [
+        ("select hex(duckir_vss_encode_query('[1,2]'))", [["0000803F00000040"]]),
+    ],
+    "cache_httpfs": [
+        ("select * from cache_httpfs_get_cache_type()", [["on_disk", "enabled", "enabled", "enabled"]]),
+    ],
+    "otlp": [
+        ("select p.host, p.port, p.ipv6 from (select otlp_uri_parser('otlp://example.invalid:4318') as p)",
+         [["example.invalid", 4318, False]]),
+        ("select count(*) from otlp_server_list()", [[0]]),
+    ],
+    "paimon": [
+        ("select snapshot_id, schema_id, commit_user, commit_kind, total_record_count, delta_record_count "
+         "from paimon_snapshots('@fixture')", [[1, 0, "inventory", "APPEND", 12, 12]]),
+    ],
+    "zipfs": [
+        ("select file_name, file_size, is_directory, is_encrypted from zip_contents('@fixture') order by file_name",
+         [["beta.txt", 6, False, False], ["folder/alpha.txt", 5, False, False]]),
+        ("select sum(file_size) from archive_contents('@fixture')", [[11]]),
+    ],
     "geography": [
         ("select count(*) from s2_dependencies()", [[5]]),
         ("select count(*) from s2_data_cities()", [[243]]),
@@ -35,6 +100,8 @@ CASES = {
     ],
     "ossie": [
         ("select model, datasets, fields, metrics from ossie_load('@fixture')", [["inventory", 1, 1, 1]]),
+        ("select model, spec_version, relationships from ossie_load('@fixture', validate_sources := false)",
+         [["inventory", "0.2.0.dev0", 0]]),
     ],
     "firebird": [
         ("select count(remote_sql) from firebird_last_query()", [[0]]),
@@ -47,13 +114,15 @@ CASES = {
     "duck_schema": [
         ("select target_table, current_version, latest_stored_version from duck_schema_version('no_table')",
          [["no_table", 0, 0]]),
+        ("select count(*) from duck_schema_version()", [[0]]),
     ],
     "rdf": [
         ("select is_valid_r2rml('@fixture')", [[True]]),
         ("select can_call_inside_out('read_csv')", [[False]]),
     ],
     "stac": [
-        ("select id, stac_version from stac_read('@fixture')", [["sample", "1.0.0"]]),
+        ("select collection, id, stac_version, datetime from stac_read('@fixture')",
+         [["inventory", "sample", "1.0.0", "2020-02-10T01:02:03Z"]]),
     ],
     "anofox_statistics": [
         ("select (cramers_v_agg(i%2, i%2) * 1000)::bigint from range(10000) t(i)", [[1000]]),
@@ -83,6 +152,8 @@ CASES = {
     ],
     "markdown": [
         ("select md_valid('# Iceblood')", [[True]]),
+        ("select title, content, start_line, end_line from read_markdown_sections('@fixture', "
+         "content_as_varchar := true)", [["Intro", "Some text.\n", 1, 3]]),
     ],
     "webbed": [
         ("select html_unescape('A &amp; B')", [["A & B"]]),
@@ -91,6 +162,8 @@ CASES = {
     "panduck": [
         ("select panduck_builtin_format_for('paper.tex')", [["latex"]]),
         ("select panduck_format_for('book.epub')", [["epub"]]),
+        ("select element_type, content from read_org_blocks('@fixture') order by element_order",
+         [["heading", "Intro"], ["paragraph", "Some text."]]),
     ],
     "dmb": [
         ("select selector, property, value from dcs_rules('h1 { color: red; }')", [["h1", "color", "red"]]),
@@ -127,6 +200,8 @@ CASES = {
     "duck_hunt": [
         ("select status_badge('ERROR') as a, status_badge(1::bigint, 2::bigint) as b", [["[FAIL]", "[FAIL]"]]),
         ("select count(*) from duck_hunt_formats()", [[110]]),
+        ("select ref_file, ref_line, ref_column, severity, message from read_duck_hunt_log('@fixture', 'gcc')",
+         [["main.c", 8, 3, "error", "undeclared identifier"]]),
     ],
     "duck_block_utils": [
         ("select duck_block_content(duck_block_text('hello there, extension!')[1])", [["hello there, extension!"]]),
@@ -138,11 +213,23 @@ CASES = {
     ],
     "read_lines": [
         ("select * from parse_lines('alpha\nbeta') order by line_number", [[1, "alpha\n", 0], [2, "beta", 6]]),
+        ("select line_number, content, byte_offset, file_path = '@fixture' as same_file "
+         "from read_lines('@fixture') where line_number in (1, 2, 3, 2048, 4099) order by line_number",
+         [[1, "café\r\n", 0, True], [2, "\n", 7, True], [3, "測試\n", 8, True],
+          [2048, "測試\n", 14323, True], [4099, "last", 28680, True]]),
+        ("select line_number, content, byte_offset from read_lines('@fixture', '4098-4099', 'both') "
+         "order by line_number", [[4098, "測試", 28673], [4099, "last", 28680]]),
+        ("select count(*) as n, max(byte_offset) as last_offset from read_lines('@fixture*')", [[4099, 28680]]),
     ],
 }
 
 
 FIXTURES = {
+    "zim": ("invalid.zim", "invalid ZIM"),
+    "markdown": ("intro.md", "# Intro\n\nSome text.\n"),
+    "panduck": ("intro.org", "* Intro\n\nSome text.\n"),
+    "duck_hunt": ("sample.log", "main.c:8:3: error: undeclared identifier\n"),
+    "read_lines": ("lines.txt", "café\r\n\n" + "測試\n" * 4096 + "last"),
     "ossie": ("model.json", """
         {"version":"0.2.0.dev0","name":"inventory",
          "datasets":[{"name":"stock","source":"memory.main.stock","fields":[
@@ -166,11 +253,30 @@ FIXTURES = {
 
 
 def queries(name, folder):
-    if name not in FIXTURES:
+    if name == "zipfs":
+        fixture = Path(folder, "files.zip").resolve()
+        with zipfile.ZipFile(fixture, "w") as archive:
+            archive.writestr("folder/alpha.txt", "hello")
+            archive.writestr("beta.txt", "world!")
+    elif name == "paimon":
+        fixture = Path(folder, "inventory.db", "stock").resolve()
+        (fixture / "schema").mkdir(parents=True)
+        (fixture / "snapshot").mkdir()
+        (fixture / "schema/schema-0").write_text(json.dumps({
+            "version": 3, "id": 0, "fields": [{"id": 0, "name": "qty", "type": "INT"}], "highestFieldId": 0,
+            "partitionKeys": [], "primaryKeys": [], "options": {"bucket": "-1"}, "timeMillis": 1700000000000,
+        }))
+        (fixture / "snapshot/snapshot-1").write_text(json.dumps({
+            "version": 3, "id": 1, "schemaId": 0, "baseManifestList": "manifest-list-0001",
+            "deltaManifestList": "manifest-list-0002", "commitUser": "inventory", "commitIdentifier": 1,
+            "commitKind": "APPEND", "timeMillis": 1700000000000, "totalRecordCount": 12, "deltaRecordCount": 12,
+        }))
+    elif name in FIXTURES:
+        filename, contents = FIXTURES[name]
+        fixture = Path(folder, filename).resolve()
+        fixture.write_text(contents, encoding="utf8")
+    else:
         return CASES[name]
-    filename, contents = FIXTURES[name]
-    fixture = Path(folder, filename).resolve()
-    fixture.write_text(contents, encoding="utf8")
     return [(sql.replace("@fixture", str(fixture).replace("'", "''")), rows) for sql, rows in CASES[name]]
 
 

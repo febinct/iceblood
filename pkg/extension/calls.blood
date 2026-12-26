@@ -259,15 +259,18 @@ priv fn arguments(args: Vec<Column>, count: u64, head: u64, output: u64) -> (u64
 /// Only scalar and finalize have an output. The others return an empty column.
 priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let output: bool = room is .Some(_)
-    let (p, cursor) = arguments(args, count, FRAME_BYTES, if output { f.result } else { 0 })?
+    let constants: bool = f.flags & CONSTANT_ARGUMENTS != 0
+    let head: u64 = if constants { FRAME_BYTES + 8 } else { FRAME_BYTES }
+    let (p, cursor) = arguments(args, count, head, if output { f.result } else { 0 })?
     defer CallApi.free(at<u8>(p))
-    let vectors: u64 = p + FRAME_BYTES
+    if constants { at<u64>(p + FRAME_BYTES).write(other) }
+    let vectors: u64 = p + head
     let result: u64 = if output { vectors + args.len() * VECTOR_BYTES } else { 0 }
     let out: NativeVector = vector_at(f.result, cursor, count)
     if output { at<NativeVector>(result).write(out) }
     let frame = NativeCall {
         count, argc: args.len(), args: if args.len() == 0 { 0 } else { vectors },
-        out: result, state, other, user: f.user, error: p + CALL_BYTES,
+        out: result, state, other: if constants { p + FRAME_BYTES } else { other }, user: f.user, error: p + CALL_BYTES,
     }
     at<NativeCall>(p).write(frame)
     let status: i32 = CallApi.invoke(callback, p)
@@ -280,16 +283,18 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
         fail .Message { what: "extension replaced its output vector" }
     }
     let left: u64 = budget.most
-    output_room(mut left, FRAME_BYTES + VECTOR_BYTES + slots_size(out.kind, count), false)?
+    output_room(mut left, head + VECTOR_BYTES + slots_size(out.kind, count), false)?
     vector_room(out, count, mut left, false)?
     reserve_batch(budget, budget.most - left)?
     read_result(out, count)?
 }
 
-priv fn raw_scalar(address: u64, args: Vec<Column>, count: u64, room: BatchRoom) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_scalar(address: u64, args: Vec<Column>, count: u64, room: BatchRoom, constants: u64) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
     check_arguments(f, args, count)?
-    invoke(f, f.scalar, 0, 0, args, count, .Some(room))?
+    let mask: u64 = if f.flags & CONSTANT_ARGUMENTS == 0 { 0 } else { constants }
+    if mask >> args.len() != 0 { fail .Message { what: "invalid constant argument mask" } }
+    invoke(f, f.scalar, 0, mask, args, count, .Some(room))?
 }
 
 /// A failed batch can leave no memory for cleanup. Reserve the destroy frame

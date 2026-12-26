@@ -119,6 +119,10 @@ class Worker {
         switch (r.op) {
         case Op::Scalar:
             if (!bind && fn.kind != IB_SCALAR) throw std::runtime_error("invalid scalar request");
+            if (fn.kind == IB_SCALAR && (fn.flags & IB_CONSTANT_ARGUMENTS)) {
+                if (r.other >> fn.argc) throw std::runtime_error("invalid constant argument mask");
+                call.other = &r.other;
+            }
             callback = fn.scalar;
             break;
         case Op::Init:

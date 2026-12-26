@@ -17,6 +17,92 @@ using Owned = std::unique_ptr<void, Destroy>;
 using Shared = std::shared_ptr<void>;
 using Weak = std::weak_ptr<void>;
 
+using Accessor = void *(*)(void *);
+void check_opener(void *files, Module &module, void *client, void *logger) {
+    assert(files && files != module.files.get());
+    assert(method<Accessor>(files, 64)(files) == module.files.get());
+    auto *opener = method<Accessor>(files, 65)(files);
+    assert(opener && at<void *>(opener, 8) == (client ? client : module.db));
+    assert(method<Accessor>(opener, 4)(opener) == client);
+    assert(method<Accessor>(opener, 5)(opener) == module.db);
+    assert(logger && method<Accessor>(opener, 7)(opener) == logger);
+    using Get = uint8_t (*)(void *, const std::string &, Value &);
+    using GetForFile = uint8_t (*)(void *, const std::string &, Value &, void *);
+    Value v;
+    assert(method<Get>(opener, 3)(opener, "missing", v) == 3);
+    assert(method<Get>(opener, 3)(opener, "autoload_known_extensions", v) == 0);
+    assert(!v.is_null && v.type.id() == 10 && v.data.lo == 0);
+    struct File { std::string path; Shared options; } file{"sample", {}};
+    assert(method<GetForFile>(opener, 2)(opener, "autoinstall_known_extensions", v, &file) == 0);
+    assert(!v.is_null && v.type.id() == 10 && v.data.lo == 0);
+    try {
+        method<Accessor>(opener, 6)(opener);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::strstr(e.what(), "HTTP"));
+    }
+}
+
+void check_services(bool legacy) {
+    Module module;
+    module.name = "client";
+    module.version = legacy ? "v2.0.0" : "v2.0.1";
+    load_catalog(module, [](void *) {});
+    auto *logs = at<void *>(module.db, legacy ? 1824 : 1880);
+    check_opener(at<void *>(module.db, legacy ? 1808 : 1864), module, nullptr, at<Shared>(logs, 200).get());
+    Shared retained;
+    {
+        Context ctx(module);
+        retained = at<Weak>(ctx.client()).lock();
+    }
+    // The client owns the wrapper even after the callback context goes away.
+    auto *client = retained.get();
+    auto *data = at<void *>(client, legacy ? 552 : 576);
+    auto *files = at<void *>(data, 144);
+    assert(method<Accessor>(files, 65)(files) == at<void *>(data, 136));
+    check_opener(files, module, client, at<Shared>(client, legacy ? 64 : 88).get());
+    auto *buffers = at<void *>(data, 152);
+    assert(buffers && buffers == at<Shared>(module.db, legacy ? 1640 : 1696).get());
+    auto *heap = method<Allocator *(*)(void *)>(buffers, 23)(buffers);
+    assert(heap == allocator());
+    auto *block = heap->allocate(heap->private_data, 16);
+    block[15] = 42;
+    block = heap->reallocate(heap->private_data, block, 16, 4096);
+    assert(block[15] == 42);
+    heap->free(heap->private_data, block, 4096);
+
+    Context other(module);
+    auto *other_data = at<void *>(other.client(), legacy ? 552 : 576);
+    assert(at<void *>(other_data, 152) == buffers);
+    // DatabaseManager::GetDatabases(context) appends this slot to its result.
+    auto temp = at<Shared>(data, 16);
+    assert(temp && temp != at<Shared>(other_data, 16));
+    assert(at<std::string>(temp.get(), 32) == "temp" && at<int>(temp.get(), 408) == 3);
+    assert(at<Weak>(temp.get(), 256).lock() == temp);
+    auto *catalog = at<void *>(temp.get(), 392);
+    assert(catalog && at<void *>(catalog, 8) == temp.get());
+    assert(method<std::string (*)(void *)>(catalog, 7)(catalog) == "iceblood");
+    assert(at<void *>(at<void *>(temp.get(), 400), 8) == temp.get());
+    auto *engine = at<void *>(data, 88);
+    auto *second = at<void *>(other_data, 88);
+    assert(engine && second && engine != second);
+    std::lock_guard<std::mutex> guard(at<std::mutex>(engine));
+    auto *state = at<void *>(engine, 48);
+    auto *other_state = at<void *>(second, 48);
+    assert(state && other_state && state != other_state);
+    assert(at<uint64_t>(state) == 1442695040888963407ULL);
+    const auto saved = at<uint64_t>(other_state, 8);
+    at<uint64_t>(state, 8) = ~saved;
+    assert(at<uint64_t>(other_state, 8) == saved);
+    if (!legacy) assert(!at<bool>(engine, 56) && !at<bool>(second, 56));
+
+    auto *search = at<void *>(data, 96);
+    assert(at<void *>(search) == client);
+    auto *entries = at<void *>(search, 8);
+    assert(at<std::string>(entries, legacy ? 72 : 96) == "system");
+    assert(at<std::string>(data, 104) == "system");
+}
+
 void check(bool legacy) {
     Module module;
     module.version = legacy ? "v2.0.0" : "v2.0.1";
@@ -98,12 +184,8 @@ void check(bool legacy) {
 }
 
 int main() {
-    auto &heap = *allocator();
-    auto *data = heap.allocate(heap.private_data, 16);
-    data[15] = 42;
-    data = heap.reallocate(heap.private_data, data, 16, 4096);
-    assert(data[15] == 42);
-    heap.free(heap.private_data, data, 4096);
+    check_services(true);
+    check_services(false);
     check(true);
     check(false);
 }

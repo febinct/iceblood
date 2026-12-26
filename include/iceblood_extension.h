@@ -49,6 +49,10 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 #define IB_PARALLEL 8
 /* IB_TABLE only. The result schema depends on constant arguments. */
 #define IB_DYNAMIC_SCHEMA 16
+/* IB_SCALAR only. call.other points to a const uint64_t mask for this
+   invocation. Bit i means argument i is a bound constant (possibly NULL).
+   A clear bit makes no promise, even if the vector contains one row. */
+#define IB_CONSTANT_ARGUMENTS 32
 #define IB_MAX_ARGS 16
 /* One presence bit per slot, only for tables with IB_DYNAMIC_SCHEMA. */
 #define IB_MAX_DYNAMIC_ARGS 64

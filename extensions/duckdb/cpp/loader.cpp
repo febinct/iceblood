@@ -33,6 +33,8 @@ void metadata(Module &m, const std::string &path) {
     if (field(7) != "4" || (!field(3).empty() && field(3) != "CPP"))
         throw std::runtime_error("not a DuckDB C++ extension");
     if (field(6) != "linux_arm64") throw std::runtime_error("unsupported DuckDB C++ platform");
+    m.path = path;
+    m.package_version = field(4);
     m.version = field(5);
     if (m.version != "v2.0.1" && m.version != "v2.0.0")
         throw std::runtime_error("unsupported DuckDB C++ version");

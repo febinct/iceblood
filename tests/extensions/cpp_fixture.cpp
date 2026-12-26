@@ -287,6 +287,27 @@ void scalars(Schema &schema) {
     };
     schema.add(26, "cpp_shift", std::move(shift));
 
+    auto literal = std::make_shared<Scalar>();
+    literal->signature.parameters.emplace_back().name = "col1";
+    literal->bind = [](void *input) {
+        auto &args = *static_cast<std::vector<void *> *>(pointer(input, 16));
+        auto *first = static_cast<const uint8_t *>(args.at(0));
+        auto *second = static_cast<const uint8_t *>(args.at(1));
+        if (first[9] != 31) throw std::runtime_error("expected a bound constant");
+        if (second[9] != 36) throw std::runtime_error("expected a column reference");
+        const auto &value = *reinterpret_cast<const Value *>(first + 72);
+        if (value.is_null || value.type->id != bigint.id) throw std::runtime_error("expected a BIGINT literal");
+        return std::make_unique<State>(value.number);
+    };
+    literal->execute = [](Chunk &input, ExpressionState &state, Vector &out) {
+        if (input.columns.at(0).buffer->encoding != 2 || input.columns.at(1).buffer->encoding != 0)
+            throw std::runtime_error("incorrect scalar argument encoding");
+        auto *bound = static_cast<State *>(pointer(pointer(&state, 8), 496));
+        for (Index i = 0; i < input.count; ++i)
+            out.get<Number>(i) = bound->n + input.columns.at(1).get<Number>(i);
+    };
+    schema.add(26, "cpp_literal", std::move(literal));
+
     auto text = std::make_shared<Scalar>();
     text->signature.parameters[0].type = text->signature.result = &varchar;
     text->execute = [](Chunk &input, ExpressionState &, Vector &out) {

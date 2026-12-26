@@ -44,7 +44,24 @@ static int32_t leave(ib_call *c, const char *error) {
     return 0;
 }
 
+static int32_t literals(ib_call *c) {
+    if (!c->other) {
+        strcpy(c->error, "missing scalar constant mask");
+        return 0;
+    }
+    uint64_t mask = *(const uint64_t *)c->other;
+    for (uint64_t i = 0; i < c->count; ++i) {
+        ((int64_t *)c->out->data)[i] = (int64_t)mask;
+        c->out->valid[i] = 1;
+    }
+    return 1;
+}
+
 static int32_t map(ib_call *c) {
+    if (c->other) {
+        strcpy(c->error, "unexpected scalar constant mask");
+        return 0;
+    }
     enter(c);
     for (uint64_t i = 0; i < c->count; ++i) {
         int64_t x = ((int64_t *)c->args[0].data)[i];
@@ -131,6 +148,9 @@ static void finish(void *user) {
 
 static const uint64_t args[] = {IB_BIGINT};
 static const ib_function functions[] = {
+    {.name = "parallel_literals", .kind = IB_SCALAR, .argc = 4,
+     .args = (const uint64_t[]){IB_BIGINT, IB_BIGINT, IB_VARCHAR, IB_BIGINT}, .result = IB_BIGINT,
+     .scalar = literals, .flags = IB_CALLED_ON_NULL | IB_PARALLEL | IB_CONSTANT_ARGUMENTS},
     {.name = "serial_map", .kind = IB_SCALAR, .argc = 1, .args = args, .result = IB_BIGINT,
      .user = &serial, .scalar = map},
     {.name = "parallel_map", .kind = IB_SCALAR, .argc = 1, .args = args, .result = IB_BIGINT,

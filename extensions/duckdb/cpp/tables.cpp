@@ -62,11 +62,8 @@ struct Bound {
 
     explicit Bound(const Function &fn)
         : callbacks(at<Behavior>(fn.definition.get(), behavior_offset)),
-          path(at<Names>(fn.definition.get(), 72)), extra(at<std::string>(fn.definition.get(), 40)),
-          positional(fn.table.positional), definition(fn.definition) {
-        if (path.empty()) path.push_back(fn.name);
-        else path.back() = fn.name;
-    }
+          path{"system", "main", fn.name}, extra(at<std::string>(fn.definition.get(), 40)),
+          positional(fn.table.positional), definition(fn.definition) {}
 };
 static_assert(sizeof(Bound) == 488 && offsetof(Bound, definition) == 472);
 

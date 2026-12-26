@@ -23,6 +23,12 @@ Use explicit casts to resolve ambiguous calls.
 
 By default, a NULL argument gives a NULL result or skips the aggregate update. Use `IB_CALLED_ON_NULL` to handle
 NULLs inside the function. Mark a scalar `IB_VOLATILE` if calls with identical inputs can give different results.
+
+A C scalar can set `IB_CONSTANT_ARGUMENTS` to receive a pointer to a read-only `uint64_t` bit mask
+in `call.other` during each callback. Bit `i` identifies a bound constant, including a literal NULL.
+The mask survives parallel batch splits. A clear bit gives no guarantee about the argument, even
+if the batch has only one row or every value is equal.
+
 Aggregates support GROUP BY, grouping sets and FILTER. DISTINCT, ORDER BY within the aggregate and OVER are rejected.
 Empty groups receive an initialized state to finalize. Grouped aggregation can sort and spill the input rows.
 Live callback states remain in memory.
@@ -246,16 +252,29 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
 
 - Fixed scalar and aggregate signatures can use native leaves, LIST, STRUCT and MAP. Aggregate
   updates see NULLs after FILTER. Scalar bind and local state last for one Iceblood callback.
-  The adapter skips query-stable scalars and rejects bind rewrites. It presents scalar and
-  aggregate arguments as typed references, so functions requiring literals at bind time can fail.
+  Scalar bind callbacks see literal arguments as constants, including casts and negation of
+  literals. Other arguments and aggregate inputs are typed references. The adapter skips
+  query-stable scalars and rejects bind rewrites.
 - Dynamic tables accept constants, named arguments, typed defaults and supported typed keyword
   options. Scans request all columns on one worker. A table in/out callback can consume one
   constant input row. Iceblood drains the last batch once when the callback consumes that row.
   Asynchronous scans, table inputs, plan replacements and input finalizers are unsupported.
-- A `DuckDB partial` warning identifies skipped registrations. A package can load with only a
-  subset of its functions. Aliased and custom types, macros, casts, replacement scans, storage
-  hooks, arbitrary database access and DuckDB filesystem services are unavailable. For example,
-  `parse_lines` can split text in memory even when the package cannot open a file.
+- Packages can open local files for reading or writing, seek, sync, inspect metadata, list
+  directories and scan globs. For example, `select count(*) from read_lines('logs/*.txt')`
+  scans matching text files. Path expansion honors the file opener's home and search path.
+  A package can register filesystem providers and compression codecs. A provider that returned
+  a handle or extended glob result stays alive until worker exit, even after unregistration.
+  Memory mapping, extended directory listings, directory changes, renames and general deletion
+  are unsupported. Aborting an exclusive creation can remove the newly created file.
+- Each worker tracks its loaded package, connections, function catalog and object cache.
+  Each client gets its own settings, random generator, empty temporary catalog and read-only
+  system catalog transaction. These catalogs do not expose Iceblood tables. Nested connections,
+  storage blocks, profiling, task scheduling and the DuckDB OS utility service are unavailable.
+- A `DuckDB partial` warning identifies skipped registrations or hooks. A package can load with
+  only a subset of its functions. Aliased and custom types, macros, custom casts, replacement
+  scans, SQL settings and storage hooks remain unsupported. Registering a secret provider or
+  HTTP transport does not enable persistent secrets or HTTP sessions. The adapter disables
+  automatic installation and loading of dependencies.
 - C++ packages can contain statically linked DuckDB code and use private engine objects.
   Matching version and platform metadata alone cannot guarantee compatibility. Check the
   particular queries you intend to run.

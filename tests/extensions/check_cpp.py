@@ -29,6 +29,9 @@ def package(path, platform="linux_arm64", version="v2.0.1", abi="CPP"):
 def queries(run):
     common(run, "cpp")
     run("select cpp_shift()", [(37,)])
+    run("select sum(cpp_literal(-2::bigint, i)) from range(8193) t(i)", [(sum(range(8193)) - 2 * 8193,)])
+    run("select cpp_literal(7::bigint, i) from range(1) t(i)", [(7,)])
+    run("select cpp_literal(i, i) from range(1) t(i)", error="expected a bound constant")
     run("select count(distinct cpp_next()) from range(100)", [(100,)])
     run("select cpp_bad_bind(1::bigint)", error="scalar bind changed")
     run("select try(cpp_shift(i-123)) from range(3) t(i) order by i", [(None,), (-120,), (-119,)])

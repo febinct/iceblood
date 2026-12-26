@@ -27,6 +27,7 @@ class Expression : public Context {
     std::unique_ptr<Impl> impl;
 public:
     Expression(Module &, Function &);
+    Expression(Module &, Function &, const ib_call &);
     ~Expression();
     void *state();
     void *expr();

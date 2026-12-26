@@ -676,13 +676,16 @@ Chunk::Chunk(const std::vector<Value> &values) : impl(std::make_unique<Impl>(1))
     }
 }
 
-Chunk::Chunk(const Module &m, const ib_vector *inputs, uint64_t argc, uint64_t n, uint64_t offset)
+Chunk::Chunk(const Module &m, const ib_vector *inputs, uint64_t argc, uint64_t n, uint64_t offset, uint64_t constants)
     : impl(std::make_unique<Impl>(n)) {
     impl->data.count = n;
     for (uint64_t i = 0; i < argc; ++i) {
         auto &a = inputs[i];
         auto &v = impl->add(make_type(m, a.type), a.type);
-        for (uint64_t j = 0; j < n; ++j) {
+        // Constant vectors have logical cardinality n and one physical lane.
+        const bool literal = i < 64 && (constants & (uint64_t{1} << i));
+        if (literal) v.buffer->set_type(constant);
+        for (uint64_t j = 0; j < (literal && n ? 1 : n); ++j) {
             if (v.buffer->kind == strings && a.valid[offset + j]) {
                 auto s = static_cast<const ib_string *>(a.data)[offset + j];
                 static_cast<Lanes &>(*v.buffer).put_text(j, s.data, s.size);

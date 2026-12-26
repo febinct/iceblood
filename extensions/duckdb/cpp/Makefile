@@ -5,7 +5,9 @@ OUT ?= $(ROOT)/target
 OBJ ?= $(OUT)/duckcpp-build
 CXXFLAGS ?= -O2 -Wall -Wextra
 FLAGS = $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fPIC -fvisibility=hidden -fno-strict-aliasing -I$(ROOT)/include -I.. -I. -I$(OBJ)
-BACKEND = $(addprefix $(OBJ)/,module.o loader.o catalog.o registration.o context.o types.o vectors.o scalar.o aggregates.o tables.o)
+BACKEND = $(addprefix $(OBJ)/,module.o loader.o catalog.o registration.o context.o types.o \
+    vectors.o scalar.o aggregates.o tables.o constants.o engine_services.o config_services.o client_services.o \
+    filesystem.o file_io.o paths.o glob.o transactions.o loaded.o)
 TESTS = $(ROOT)/tests/extensions
 ENGINE = $(ROOT)/pkg/engine
 .PHONY: all check layout
@@ -33,13 +35,9 @@ $(OBJ)/builtins.inc: $(ENGINE)/function_names.blood $(ENGINE)/suggest.blood
 $(OBJ)/test-%: $(TESTS)/cpp_%.cpp $(BACKEND) $(OBJ)/wire.o
 	$(CXX) $(FLAGS) $^ $(LDFLAGS) -ldl -pthread -o "$@"
 
-check: all $(OBJ)/test-types $(OBJ)/test-context $(OBJ)/test-wire $(OBJ)/test-aggregates $(OBJ)/test-vectors $(OBJ)/test-catalog
-	$(OBJ)/test-types
-	$(OBJ)/test-context
-	$(OBJ)/test-wire
-	$(OBJ)/test-aggregates
-	$(OBJ)/test-vectors
-	$(OBJ)/test-catalog
+UNITS = types context wire aggregates vectors catalog constants filesystem services glob transactions loaded
+check: all $(addprefix $(OBJ)/test-,$(UNITS))
+	@set -e; for test in $(UNITS); do "$(OBJ)/test-$$test"; done
 	python3 -B $(TESTS)/check_cpp.py "$(ICEBLOOD)" "$(OUT)/duckcpp.so"
 
 layout:

@@ -1,11 +1,20 @@
 #include "context.hpp"
+#include "catalog.hpp"
+#include "client_services.hpp"
+#include "config_services.hpp"
+#include "constants.hpp"
+#include "transactions.hpp"
+#include "engine_services.hpp"
+#include "filesystem.hpp"
 #include "types.hpp"
 #include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
+#include <unistd.h>
 
 namespace ibcpp {
 namespace {
@@ -37,24 +46,54 @@ struct Registry {
     std::atomic<bool> populated{false};
 };
 
-struct DisabledLogger {
-    virtual ~DisabledLogger() = default;
-    virtual bool enabled(const char *, uint8_t) { return false; }
-    virtual void flush() {}
-    virtual bool thread_safe() { return true; }
-    virtual bool configurable() { return false; }
-    virtual void configure(void *) { throw std::runtime_error("cannot configure extension logging"); }
-    virtual const void *config() { throw std::runtime_error("extension logging is disabled"); }
-    virtual void write(const char *, uint8_t, const char *) { throw std::runtime_error("extension logging is disabled"); }
-    void *manager = nullptr;
+// Search entries gained a vector of parent schemas in 2.0.1. A package
+// reads the default catalog directly from the second entry, even when
+// there are no user-defined schemas or attached databases.
+struct Schema {
+    std::string catalog, name = "main";
+    bool precedence = false;
+};
+struct NestedSchema : Schema {
+    std::vector<std::string> parents;
+};
+static_assert(sizeof(Schema) == 72 && sizeof(NestedSchema) == 96);
+
+template<class Entry> struct SearchPath {
+    void *client;
+    std::vector<Entry> paths, explicit_paths;
+    explicit SearchPath(void *context) : client(context), paths(2) {
+        // Unqualified main followed by the adapter's system catalog.
+        paths[1].catalog = "system";
+    }
 };
 
-struct ClientData {
+// The package advances the generator itself. Both versions use PCG32's
+// default stream and a mutable 64-bit state. Any initial state on that
+// stream is valid, so seed it directly from the operating system.
+struct RandomState {
+    uint64_t increment = 1442695040888963407ULL;
+    uint64_t word;
+    RandomState() {
+        if (getentropy(&word, sizeof(word)))
+            throw std::runtime_error("cannot seed C++ extension random engine");
+    }
+};
+struct RandomEngine {
+    std::mutex lock;
+    std::unique_ptr<RandomState> state = std::make_unique<RandomState>();
+};
+struct CurrentRandomEngine : RandomEngine {
+    bool explicitly_seeded = false;
+};
+static_assert(sizeof(RandomEngine) == 56 && sizeof(CurrentRandomEngine) == 64);
+
+template<class Engine> struct ClientData {
     Shared profiler, temporary;
     std::unordered_map<std::string, Shared> prepared;
-    void *random = nullptr, *search_path = nullptr;
+    std::unique_ptr<Engine> random = std::make_unique<Engine>();
+    void *search_path = nullptr;
     std::string database;
-    void *file_services[4]{};
+    void *opener = nullptr, *files = nullptr, *buffers = nullptr, *query_log = nullptr;
 };
 
 struct ClientConfig {
@@ -78,7 +117,8 @@ struct ClientConfig {
     std::vector<std::string> grammars;
     Shared cached, connected;
 };
-static_assert(sizeof(ClientConfig) == 472 && sizeof(ClientData) == 168);
+static_assert(sizeof(ClientConfig) == 472);
+static_assert(sizeof(ClientData<RandomEngine>) == 168 && sizeof(ClientData<CurrentRandomEngine>) == 168);
 
 struct Error {
     bool set = false;
@@ -103,9 +143,10 @@ static_assert(sizeof(ClientPrefix) == 56 && sizeof(InternalClient) == 80);
 
 template<class Prefix> struct Client : Prefix {
     std::unique_ptr<Registry> registry = std::make_unique<Registry>();
-    Shared logger = std::make_shared<DisabledLogger>();
+    Shared logger;
     ClientConfig config;
-    std::unique_ptr<ClientData> data = std::make_unique<ClientData>();
+    using Data = ClientData<std::conditional_t<std::is_same_v<Prefix, ClientPrefix>, RandomEngine, CurrentRandomEngine>>;
+    std::unique_ptr<Data> data = std::make_unique<Data>();
     void *transaction_owner = this;
     bool auto_commit = true, invalidate = false, rollback = false;
     void *transaction = nullptr;
@@ -118,14 +159,43 @@ template<class Prefix> struct Client : Prefix {
     uint8_t kind = 0;
     Weak attached;
     bool connected = false;
+
+    // Owners follow the ABI fields. Release extension-defined state before
+    // tearing down the services it could retain through a file handle.
+    Shared path, opener, files, registration, active;
+    ~Client() {
+        active.reset();
+        registration.reset();
+        registry.reset();
+    }
 };
 
 template<class Prefix> Shared make_client(Module &module) {
     auto client = std::make_shared<Client<Prefix>>();
     client->self = client;
     client->database = Shared(module.catalog, module.db);
-    static std::atomic<uint64_t> next{1};
-    client->connection = next.fetch_add(1, std::memory_order_relaxed);
+    auto *log = module.files ? database_logger(module) : nullptr;
+    client->logger = std::make_shared<DisabledLogger>(log ? at<void *>(log, 8) : nullptr);
+    if (module.files) {
+        using Entry = std::conditional_t<std::is_same_v<Prefix, ClientPrefix>, Schema, NestedSchema>;
+        client->path = std::make_shared<SearchPath<Entry>>(client.get());
+        client->data->search_path = client->path.get();
+        client->data->database = "system";
+        client->data->temporary = make_temporary_catalog(module);
+        client->opener = make_file_opener(module, client.get());
+        client->data->opener = client->opener.get();
+        client->files = make_filesystem(module, client->opener.get());
+        client->data->files = client->files.get();
+        // The client holds the database alive. Its allocator is shared
+        // across all callback contexts and has no per-query spill state.
+        client->data->buffers = at<Shared>(module.db, module.version == "v2.0.0" ? 1640 : 1696).get();
+        client->registration = track_client(module, client, client->connection);
+        client->active = make_transaction(module, client);
+        client->transaction = client->active.get();
+    } else {
+        static std::atomic<uint64_t> next{1};
+        client->connection = next.fetch_add(1, std::memory_order_relaxed);
+    }
     return client;
 }
 
@@ -139,9 +209,8 @@ struct Execution {
     void *pipeline;
 };
 
-// The bind API takes an owning vector of expressions. Arguments here are
-// physical column references: Iceblood does not supply a constant-expression
-// tree or source locations, even for SQL literals.
+// The bind API takes an owning vector of expressions. A scalar call can
+// supply typed literals. All remaining arguments are column references.
 struct Node {
     uint8_t type, kind;
     std::string alias;
@@ -193,6 +262,23 @@ template<class Base> struct Reference final : Copyable<Base> {
     std::unique_ptr<Node> copy() const override { return std::make_unique<Reference>(*this); }
 };
 
+template<class Base> struct Constant final : Copyable<Base> {
+    Value value;
+    explicit Constant(const Value &v) : Copyable<Base>(75, 31, v.type), value(v) {}
+    bool scalar() const override { return true; }
+    std::string render() const override { return render_literal(value); }
+    uint64_t hash() const override { return value.type.id(); }
+    bool equals(const Node &other) const override {
+        return other.kind == 31 && equal_literal(value, at<Value>(&other, 72));
+    }
+    void set_result(LogicalType type) override {
+        if (!(type == value.type)) throw std::runtime_error("cannot change a C++ scalar literal type");
+        this->result = type;
+    }
+    std::unique_ptr<Node> copy() const override { return std::make_unique<Constant>(*this); }
+};
+static_assert(sizeof(Constant<Node>) == 120 && sizeof(Constant<CurrentNode>) == 120);
+
 struct CallData {
     alignas(8) unsigned char function[400]{};
     Handles arguments;
@@ -209,10 +295,14 @@ static_assert(sizeof(CallData) == 440);
 template<class Base> struct Call final : Copyable<Base> {
     CallData data;
     Function &fn;
-    Call(Module &m, Function &f) : Copyable<Base>(141, 33, make_type(m, f.desc.result)), fn(f) {
+    Literals literals;
+    Call(Module &m, Function &f, const ib_call &call)
+        : Copyable<Base>(141, 33, make_type(m, f.desc.result)), fn(f), literals(m, f, call) {
         data.arguments.reserve(f.args.size());
-        for (auto type : f.args)
-            data.arguments.push_back(new Reference<Base>(make_type(m, type), data.arguments.size()));
+        for (size_t i = 0; i < f.args.size(); ++i) {
+            if (auto *v = literals.get(i)) data.arguments.push_back(new Constant<Base>(*v));
+            else data.arguments.push_back(new Reference<Base>(make_type(m, f.args[i]), i));
+        }
     }
     std::string render() const override {
         std::string s = fn.name + "(";
@@ -222,7 +312,11 @@ template<class Base> struct Call final : Copyable<Base> {
         }
         return s + ")";
     }
-    bool scalar() const override { return data.arguments.empty(); }
+    bool scalar() const override {
+        for (auto *arg : data.arguments)
+            if (!arg || !static_cast<Node *>(arg)->scalar()) return false;
+        return true;
+    }
     bool unstable() const override { return fn.desc.flags & IB_VOLATILE; }
     bool propagates_nulls() const override { return !(fn.desc.flags & IB_CALLED_ON_NULL); }
     bool can_throw() const override { return true; }
@@ -286,12 +380,14 @@ void *Context::execution() { return &impl->execution; }
 struct Expression::Impl {
     std::unique_ptr<Node> expr;
     CallData *call;
+    const Literals &literals;
     Executor executor;
     Root root;
     FunctionState state;
 
     template<class Base> Impl(std::unique_ptr<Call<Base>> node, void *client)
         : expr(std::move(node)), call(&static_cast<Call<Base> *>(expr.get())->data),
+          literals(static_cast<Call<Base> *>(expr.get())->literals),
           executor{{expr.get()}, nullptr, client, {&root}}, root{&state, &executor}, state(expr.get(), &root) {
         for (auto argument : call->arguments) {
             auto ref = static_cast<Node *>(argument);
@@ -301,11 +397,12 @@ struct Expression::Impl {
         }
     }
 };
-Expression::Expression(Module &m, Function &f) : Context(m) {
+Expression::Expression(Module &m, Function &f) : Expression(m, f, ib_call{}) {}
+Expression::Expression(Module &m, Function &f, const ib_call &call) : Context(m) {
     if (m.version == "v2.0.0")
-        impl = std::make_unique<Impl>(std::make_unique<Call<Node>>(m, f), client());
+        impl = std::make_unique<Impl>(std::make_unique<Call<Node>>(m, f, call), client());
     else
-        impl = std::make_unique<Impl>(std::make_unique<Call<CurrentNode>>(m, f), client());
+        impl = std::make_unique<Impl>(std::make_unique<Call<CurrentNode>>(m, f, call), client());
 }
 Expression::~Expression() = default;
 void *Expression::state() { return &impl->state; }
@@ -320,9 +417,10 @@ bool Expression::arguments_unchanged() const {
     if (args.size() != state.children.size()) return false;
     for (size_t i = 0; i < args.size(); ++i) {
         auto *arg = static_cast<Node *>(args[i]);
-        if (arg != state.children[i]->expr || arg->type != 227 || arg->kind != 36 ||
-            !(arg->result == state.types[i]) || at<uint64_t>(arg, 72) != i)
-            return false;
+        if (arg != state.children[i]->expr || !(arg->result == state.types[i])) return false;
+        if (auto *v = impl->literals.get(i)) {
+            if (arg->type != 75 || arg->kind != 31 || !same_literal(*v, at<Value>(arg, 72))) return false;
+        } else if (arg->type != 227 || arg->kind != 36 || at<uint64_t>(arg, 72) != i) return false;
     }
     return true;
 }

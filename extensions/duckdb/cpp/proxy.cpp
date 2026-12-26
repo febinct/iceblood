@@ -135,7 +135,8 @@ int32_t Function::invoke(Op op, ib_call &call) {
     const bool bind = dynamic && (op == Op::Scalar || op == Op::Init);
     Request req{op, index};
     if (call.state && op != Op::Init) req.handle = word(call.state);
-    if (bind || op == Op::Combine) req.other = word(call.other);
+    if (bind || op == Op::Combine || (op == Op::Scalar && (fn.flags & IB_CONSTANT_ARGUMENTS) && call.other))
+        req.other = word(call.other);
     req.count = call.count;
     req.argc = call.argc;
     req.args = call.args;

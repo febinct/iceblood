@@ -25,6 +25,11 @@ def checks(binary, path):
 
 def execution_checks(binary, path):
     run = runner(binary, path)
+    # Preserve provenance across worker slices, even on a final singleton.
+    run("select min(mask), max(mask) from (select parallel_literals("
+        "-7::bigint, i%2, 'hello', null::bigint) as mask from range(8193) t(i))",
+        (0, 0, 0), [(13, 13)])
+    run("select parallel_literals(i, i, 'x', i) from range(1) t(i)", (0, 0, 0), [(4,)])
     # Serial and opt-in descriptors use identical callback code in the same library.
     rows = range(8193)
     run("select serial_total(serial_map(i)) from range(8193) t(i)",

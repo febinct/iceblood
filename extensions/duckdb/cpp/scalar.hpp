@@ -21,9 +21,7 @@ struct BoundSignature {
 
     explicit BoundSignature(const Function &fn) : definition(fn.definition) {
         const auto *raw = definition.get();
-        simple.path = at<std::vector<std::string>>(raw, 72);
-        if (simple.path.empty()) simple.path.emplace_back();
-        simple.path.back() = fn.name;
+        simple.path = {"system", "main", fn.name};
         simple.extra = at<std::string>(raw, 40);
         simple.positional = fn.args.size();
         const auto *params = at<const unsigned char *>(raw, layout::signature);

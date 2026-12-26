@@ -53,7 +53,7 @@ void execute(ib_call &call) {
     auto &fn = *static_cast<Function *>(call.user);
     auto &module = *fn.module;
     auto &source = at<Scalar>(fn.definition.get(), layout::properties);
-    Expression expr(module, fn);
+    Expression expr(module, fn, call);
     auto destroy = [](BoundScalar *p) { p->~BoundScalar(); };
     std::unique_ptr<BoundScalar, decltype(destroy)> bound(
         new (expr.bound_function()) BoundScalar{source, BoundSignature(fn)}, destroy);
@@ -76,10 +76,11 @@ void execute(ib_call &call) {
         expr.set_local_state(local.get());
     }
 
+    const uint64_t constants = call.other ? at<uint64_t>(call.other) : 0;
     const std::vector<uint64_t> results{fn.desc.result};
     for (uint64_t offset = 0; offset < call.count;) {
         auto count = std::min<uint64_t>(call.count - offset, 2048);
-        Chunk input(module, call.args, call.argc, count, offset);
+        Chunk input(module, call.args, call.argc, count, offset, constants);
         Chunk output(module, results, count);
         scalar.execute(at<duckdb::DataChunk>(input.chunk()), at<duckdb::ExpressionState>(expr.state()),
                        at<duckdb::Vector>(output.vector()));
@@ -93,6 +94,7 @@ void register_scalar(Module &, Function &fn, const void *raw) {
     const auto &scalar = at<Scalar>(raw, layout::properties);
     scalar.check();
     if (!scalar.execute && !scalar.bind) throw std::runtime_error("missing scalar execution callback");
+    fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
     fn.desc.scalar = [](ib_call *call) { return guarded(call, [&] { execute(*call); }); };
 }
 }
