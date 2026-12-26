@@ -80,10 +80,19 @@ A successful load alone does not establish that a function works.
 
 ## Verification
 
-With DuckDB 2.0.1's Python package and headers, a local CLI build, both adapters and the Blood example:
+Test the native ABI and SQL execution with Python 3, a C11 compiler and the local CLI. Add `--blood`
+to exercise the [compiled Blood example](../extensions/blood_example/README.md) and call both libraries
+in the same query. These tests run without DuckDB.
 
 ```sh
-python3 tests/extensions/check.py ./iceblood ./target/duckdb.so /path/to/duckdb/src/include --blood ./blood_example.so
+blood test pkg/extsdk
+python3 tests/extensions/check.py ./iceblood --blood ./blood_example.so
+```
+
+To check the optional adapters, use DuckDB 2.0.1's Python package and headers:
+
+```sh
+python3 tests/extensions/check.py ./iceblood ./target/duckdb.so /path/to/duckdb/src/include
 python3 tests/extensions/check_v1.py ./iceblood ./target/duckv1.so /path/to/duckdb/src/include
 ```
 

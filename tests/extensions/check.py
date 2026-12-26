@@ -1,4 +1,4 @@
-"""Exercise the CLI with native and DuckDB C extensions. Requires duckdb==2.0.1."""
+"""Test the native extension API. Optional adapter tests require duckdb==2.0.1."""
 
 import argparse
 import json
@@ -8,8 +8,6 @@ import shlex
 import subprocess
 import sys
 import tempfile
-
-import duckdb
 
 
 HERE = Path(__file__).resolve().parent
@@ -57,10 +55,14 @@ def cli(binary, *plugins, lifecycle=(), safe=False):
             if p.stderr.count(f"{name} close:") != 1 or f"{name} close: 0 live" not in p.stderr:
                 raise AssertionError(f"missing release, destroy or close\n{detail}")
 
+        return p
+
     return run
 
 
 def reference(db):
+    import duckdb
+
     def run(sql, expected=None, error=None):
         try:
             got = db.execute(sql).fetchall()
@@ -155,7 +157,11 @@ def native_checks(binary, path):
         ("badtype", "unsupported extension type"), ("collision", "duplicate"),
         ("builtin", "built-in"), ("unknown", "unknown native config"),
     ]:
-        cli(binary, f"{path}={config}")("select 1", error=error)
+        compatible = config not in ("abi", "size", "unknown")
+        result = cli(binary, f"{path}={config}", lifecycle=("native",) if compatible else ())(
+            "select 1", error=error)
+        if not compatible and "native close:" in result.stderr:
+            raise AssertionError(f"shut down an invalid descriptor for {config}")
 
 
 def blood_checks(binary, path):
@@ -168,31 +174,53 @@ def blood_checks(binary, path):
 
 
 def main():
+    from native_abi import checks as abi_checks
+    from native_sql import native_sql_checks
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iceblood")
-    parser.add_argument("bridge", type=Path)
-    parser.add_argument("duckdb_include", type=Path)
+    parser.add_argument("bridge", nargs="?", type=Path)
+    parser.add_argument("duckdb_include", nargs="?", type=Path)
     parser.add_argument("--blood", type=Path)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as tmp, duckdb.connect(config={"allow_unsigned_extensions": "true"}) as db:
+    if bool(args.bridge) != bool(args.duckdb_include):
+        parser.error("supply both the DuckDB adapter and its include directory")
+    binary = args.iceblood
+    with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp).resolve()
         native = folder / ("native.dylib" if sys.platform == "darwin" else "native.so")
-        fixture = folder / "fixture.duckdb_extension"
         build("native.c", HERE.parents[1] / "include", native)
-        build("fixture.c", args.duckdb_include, fixture)
-        platform = db.execute("pragma platform").fetchone()[0]
-        wrong = folder / "wrong.duckdb_extension"
-        wrong.write_bytes(fixture.read_bytes())
-        package(wrong, platform, "v2.0.0")
-        package(fixture, platform)
-        db.execute("load '" + str(fixture).replace("'", "''") + "'")
-        common(reference(db), "duck")
-        vectors(reference(db))
-        print("ok DuckDB reference", flush=True)
-
-        binary = args.iceblood
         native_checks(binary, native)
-        print("ok Iceblood C ABI", flush=True)
+        abi_checks(binary, native)
+        native_sql_checks(binary, native)
+        print("ok Iceblood C ABI and SQL", flush=True)
+        if args.blood:
+            from sdk import sdk_checks
+
+            blood = args.blood.resolve()
+            blood_checks(binary, blood)
+            sdk_checks(binary, blood, cli)
+            both = cli(binary, native, blood, lifecycle=("native",))
+            both("select native_total(blood_square(i)) as a, blood_sum_squares(native_sub(i, 1)) as b "
+                 "from range(9001) t(i)", [(sum(i*i for i in range(9001)), sum((i-1)**2 for i in range(9001)))])
+            print("ok Blood SDK", flush=True)
+        if not args.bridge:
+            return
+
+        import duckdb
+
+        fixture = folder / "fixture.duckdb_extension"
+        with duckdb.connect(config={"allow_unsigned_extensions": "true"}) as db:
+            build("fixture.c", args.duckdb_include, fixture)
+            platform = db.execute("pragma platform").fetchone()[0]
+            wrong = folder / "wrong.duckdb_extension"
+            wrong.write_bytes(fixture.read_bytes())
+            package(wrong, platform, "v2.0.0")
+            package(fixture, platform)
+            db.execute("load '" + str(fixture).replace("'", "''") + "'")
+            common(reference(db), "duck")
+            vectors(reference(db))
+            print("ok DuckDB reference", flush=True)
         bridge = args.bridge.resolve()
         run = cli(binary, f"{bridge}={fixture}", lifecycle=("duck",))
         common(run, "duck")
@@ -204,9 +232,6 @@ def main():
         cli(binary, native, f"{bridge}={fixture}", lifecycle=("native", "duck"))(
             "select native_total(duck_shift(i)) from range(5) t(i)", [(15,)])
         print("ok DuckDB adapter", flush=True)
-        if args.blood:
-            blood_checks(binary, args.blood.resolve())
-            print("ok Blood SDK", flush=True)
 
 
 if __name__ == "__main__":

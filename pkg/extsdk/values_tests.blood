@@ -27,3 +27,58 @@ test "extension vectors preserve signed values, nulls and embedded zeros" {
         }
     }
 }
+
+@derive(Copy)
+priv struct Echo {}
+
+impl Scalar for Echo {
+    fn eval(_f: Self, args: Vec<Value>, _config: str) -> Result<Value, str> {
+        if args.len() != 1 { return .Err("expected one argument") }
+        .Ok(args[0].clone())
+    }
+}
+
+test "a scalar returns its own vector for every SQL type, including empty and binary values" {
+    provide { C, TestMemory, std.Unsafe } {
+        let cases: Vec<Vec<Value>> = [
+            [.Bool(false), .Null, .Bool(true)],
+            [.Bigint(std.i64.MIN), .Null, .Bigint(std.i64.MAX)],
+            [.Double(-0.25), .Null, .Double(1.125)],
+            [.Varchar(""), .Null, .Varchar("é\0".repeat(4097)), .Varchar("end")],
+            [.Integer(std.i32.MIN), .Null, .Integer(std.i32.MAX)],
+            [.Ubigint(0), .Null, .Ubigint(std.u64.MAX)],
+            [.Blob([]), .Null, .Blob(Vec.filled<u8>(8193, 255)), .Blob([0, 255, 0])],
+        ]
+        for k in 0..cases.len() {
+            let n: u64 = cases[k].len()
+            // A call, two columns, their slots and validity bytes.
+            let raw: u64 = allocate(80 + 48 + 2 * n * 17)?
+            defer TestMemory.free(at<u8>(raw))
+            let input = Column { kind: k + 1, data: raw + 128, valid: raw + 128 + n * 32 }
+            let output = Column { kind: k + 1, data: input.data + n * 16, valid: input.valid + n }
+            at<Column>(raw + 80).write(input)
+            at<Column>(raw + 104).write(output)
+            let call = Call {
+                count: n, argc: 1, args: raw + 80, out: raw + 104, state: 0, other: 0,
+                user: 0, error: 0, release: 0, owner: 0,
+            }
+            at<Call>(raw).write(call)
+            let bytes: Vec<u8> = []
+            for i in 0..n { put(input, i, cases[k][i], mut bytes)? }
+            publish(raw, input, n, bytes)?
+            let source: u64 = at<Call>(raw).read().owner
+            defer { if source != 0 { TestMemory.free(at<u8>(source)) } }
+            at<Call>(raw).write(call)
+            assert scalar(raw, Echo {}) == 1
+            let c: Call = at<Call>(raw).read()
+            defer { if c.owner != 0 { TestMemory.free(at<u8>(c.owner)) } }
+            if source != 0 {
+                assert c.release == C.release().raw() && c.owner != 0 && c.owner != source
+                at<u8>(source).write(0)
+            } else {
+                assert c.release == 0 && c.owner == 0
+            }
+            for i in 0..n { assert read_value(output, i)? == cases[k][i] }
+        }
+    }
+}
