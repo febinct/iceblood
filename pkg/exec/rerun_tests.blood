@@ -1,0 +1,104 @@
+/// Tests for [[exec.Rerun]].
+namespace exec
+
+test "rerun executes a compiled counter step and appends rows" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let cx: Context = Context.new(1)
+        let base: u64 = cx.add(Rows.of(1, [Col { typ: .Int, vals: [1i64] }]), [0])
+        let Some(prep) = cx.prepare_rerun(base, [0], [.Int]) else { assert false; return }
+        let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let p = Pipeline {
+            source: .Table { table: prep.work },
+            steps: [
+                .Filter { all: [Ex.call2(.Less, .Bool, Ex.col(0, .Int), Ex.int(100))] },
+                .Compute { items: [(1, Ex.call2(.Add, .Int, Ex.col(0, .Int), Ex.int(1)))] },
+            ],
+            finish: .Collect { ids: [1] },
+        }
+        let Some(rr) = Rerun.new(mut cx, move prep, move p, halt)? else { assert false; return }
+        let turns: u64 = 0
+        while turns == 0 || cx.rows(rr.work_table()) > 0 {
+            turns += 1
+            let _ = rr.step(mut cx, halt)?
+        }
+        assert turns == 100
+        assert cx.rows(rr.out_table()) == 100
+        assert cx.value(rr.out_table(), 0, 0) == .Some(1)
+        assert cx.value(rr.out_table(), 99, 0) == .Some(100)
+    }
+}
+
+test "rerun handles growing texts, nulls, wide values, and halt" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let cx: Context = Context.new(1)
+        let d0: parquet.StrTable = parquet.StrTable.new()
+        let a_id: i64 = d0.intern("a").to_i64()
+        let d_id: u64 = cx.add_dict(move d0)
+        // Two seed rows: one with text and big int near i64 max, one with nulls.
+        let big: i64 = 4_000_000_000_000_000_000i64
+        let base: u64 = cx.add(Rows.of(2, [
+            Col { typ: .Int, vals: [0, 0] },
+            Col { typ: .Int, vals: [big, 0], nulls: true, valid: [1u64] },
+            Col { typ: .Text, vals: [a_id, 0], nulls: true, valid: [1u64], dict: d_id },
+        ]), [0, 1, 2])
+        let Some(prep) = cx.prepare_rerun(base, [0, 1, 2], [.Int, .Int, .Text]) else { assert false; return }
+        let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let p = Pipeline {
+            source: .Table { table: prep.work },
+            steps: [
+                .Filter { all: [Ex.call2(.Less, .Bool, Ex.col(0, .Int), Ex.int(5))] },
+                .Compute { items: [
+                    (10, Ex.call2(.Add, .Int, Ex.col(0, .Int), Ex.int(1))),
+                    (11, Ex.call2(.Add, .Int, Ex.col(1, .Int), Ex.int(big))),
+                    (12, Ex.call2(.Concat, .Text, Ex.col(2, .Text), Ex.text("x"))),
+                ] },
+            ],
+            finish: .Collect { ids: [10, 11, 12] },
+        }
+        let Some(rr) = Rerun.new(mut cx, move prep, move p, halt)? else { assert false; return }
+        while cx.rows(rr.work_table()) > 0 { let _ = rr.step(mut cx, halt)? }
+        assert cx.rows(rr.out_table()) == 12
+        // Row 10 is turn 5 of seed 0: i=5, wide = 6 * 4e18 (past i64::MAX), text = "axxxxx".
+        assert cx.show(rr.out_table(), 10, 1) == "24000000000000000000"
+        assert cx.text(rr.out_table(), 10, 2) == "axxxxx"
+        assert cx.value(rr.out_table(), 11, 1) is .None
+        assert cx.show(rr.out_table(), 11, 2) == "NULL"
+
+        // Cancellation stops immediately.
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(true)
+        let seed: u64 = cx.add(Rows.of(1, [Col { typ: .Int, vals: [0] }, Col { typ: .Int, vals: [1] }, Col { typ: .Text, vals: [a_id], dict: d_id }]), [0, 1, 2])
+        rr.take_table(mut cx, seed)
+        let stopped: Result<u64, Error> = try rr.step(mut cx, stop)
+        assert stopped is .Err(.Scan { error: .Cancelled })
+    }
+}
+
+test "rerun joins against a static build table and recompiles when probe keys widen past 64 bits" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let cx: Context = Context.new(1)
+        let big: i64 = 4_000_000_000_000_000_000i64
+        let step_inc: i64 = 6_000_000_000_000_000_000i64
+        // Build table with two edges: big -> big + step_inc (wide), and wide -> 99.
+        let Some(wide_val) = Wide.of(big).add(Wide.of(step_inc)) else { assert false; return }
+        let src_col = Col { typ: .Int, vals: [big, 0] }
+        src_col.put(1, wide_val)
+        let dst_col = Col { typ: .Int, vals: [0, 99] }
+        dst_col.put(0, wide_val)
+        let build: u64 = cx.add(Rows.of(2, [move src_col, move dst_col]), [10, 11])
+        let base: u64 = cx.add(Rows.of(1, [Col { typ: .Int, vals: [big] }]), [0])
+        let Some(prep) = cx.prepare_rerun(base, [0], [.Int]) else { assert false; return }
+        let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let keys: JoinKeys = JoinKeys.new([Ex.col(0, .Int)], [10])?
+        let p = Pipeline {
+            source: .Table { table: prep.work },
+            steps: [.Join { join: Join { kind: .Inner, build: build, keys: move keys, residual: [] } }],
+            finish: .Collect { ids: [11] },
+        }
+        let Some(rr) = Rerun.new(mut cx, move prep, move p, halt)? else { assert false; return }
+        while cx.rows(rr.work_table()) > 0 { let _ = rr.step(mut cx, halt)? }
+        assert cx.rows(rr.out_table()) == 3
+        assert cx.show(rr.out_table(), 0, 0) == "4000000000000000000"
+        assert cx.show(rr.out_table(), 1, 0) == "10000000000000000000"
+        assert cx.show(rr.out_table(), 2, 0) == "99"
+    }
+}

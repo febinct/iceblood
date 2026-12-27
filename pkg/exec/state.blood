@@ -149,10 +149,20 @@ pub struct State {
     priv asked: Vec<u32> = [],
     /// With more groups: 1 above the number that the input's string got in the state's own dictionary, or 0.
     priv placed: Vec<i64> = [],
+    /// Groups whose leading text became pending during this batch, so [[State.copy_leaders]] visits only winners.
+    priv pending: Vec<u32> = [],
     /// `MinText` and `MaxText`: [[text_head]] of input strings by number, and of each group's value. 0 is unknown.
     priv heads: Vec<u64> = [],
     priv best: Vec<u64> = [],
-    /// What all strings behind `heads` and `best` start with, see [[State.head_of]].
+    /// When many rows tie on the 8-byte `best`, 4 contiguous big-endian words (32 bytes) after `stem4` per group.
+    priv best4: Vec<u64> = [],
+    /// Soft majority prefix (up to 8 bytes) shared by most strings, used by `best4` without ever collapsing on rare outliers.
+    priv stem4_word: u64 = 0,
+    priv stem4_mask: u64 = 0,
+    priv stem4_len: u64 = 0,
+    /// Ties on the 8-byte head before widening to `best4`.
+    priv ties: u32 = 0,
+    /// What all strings behind `heads`, `best`, and `best4` start with, see [[State.head_of]].
     priv stem: Vec<u8> = [],
     /// Whether pairs are added to `seen` without looking whether they are there, see [[Worker.store_unique]].
     priv unique: bool = false,
@@ -219,6 +229,11 @@ pub fn State.end(mut s: State) {
     s.sample = []
     s.recent = []
     s.marked = []
+    s.pending = []
+    s.best4 = []
+    s.stem4_word = 0
+    s.stem4_mask = 0
+    s.stem4_len = 0
 }
 
 /// Gives back the room that `v` doesn't use, if that is more than a fifth of it.
@@ -291,7 +306,7 @@ priv fn lengthen(mut v: Vec<i64>, n: u64, x: i64) {
 
 /// What it takes in memory, with the room it has to grow.
 pub fn State.size(s: State) -> u64 {
-    let out: u64 = (s.a.cap() + s.hi.cap() + s.lo.cap() + s.far.cap() + s.next.cap() + s.past.cap() + s.count.cap() + s.compared.cap() + s.met.cap() + s.asked.cap() / 2 + s.placed.cap() + s.marked.cap() + s.recent.cap() + s.grid.bits.cap() + s.stem.cap() / 8 + s.heads.cap() + s.best.cap()) * 8
+    let out: u64 = (s.a.cap() + s.hi.cap() + s.lo.cap() + s.far.cap() + s.next.cap() + s.past.cap() + s.count.cap() + s.compared.cap() + s.met.cap() + s.asked.cap() / 2 + s.pending.cap() / 2 + s.placed.cap() + s.marked.cap() + s.recent.cap() + s.grid.bits.cap() + s.stem.cap() / 8 + s.heads.cap() + s.best.cap() + s.best4.cap()) * 8
     // The merge copies the values that are kept.
     for g in s.seen { out += if s.spec.keeps() { g.size() * 2 } else { g.size() } }
     out + s.sketch_size()
@@ -360,6 +375,8 @@ pub fn State.forget_last(mut s: State, g: u64) {
     s.hi.truncate(g)
     s.lo.truncate(g)
     s.count.truncate(g)
+    if g < s.best.len() { s.best[g] = 0 }
+    if g * 4 < s.best4.len() { s.best4[g * 4] = 0 }
 }
 
 /// Starts counting values apart from rows. `rows` has the rows so far.
@@ -705,6 +722,21 @@ pub fn State.copy_leaders(mut s: State, gid: Vec<u32>, n: u64, names: [parquet.S
     let lasting: u64 = lasting_texts(names, own, shared, from)
     if !texts && s.a.len() > MET_GROUPS && s.placed.len() < lasting { for _ in s.placed.len()..lasting * 2 { s.placed.push(0) } }
     lasting = std.num.min(lasting, s.placed.len())
+    if texts && s.pending.len() > 0 {
+        for g32 in s.pending {
+            let g: u64 = g32.to_u64()
+            let v: i64 = s.a[g]
+            if v >= -1 { continue }
+            let id: u64 = pending_text(v).to_u64()
+            if id < lasting && s.placed[id] != 0 { s.a[g] = s.placed[id] - 1 } else {
+                let text: [u8] = string_of(own, shared, names, from, id.to_i64())
+                s.a[g] = (if later { into.gather(text) } else { into.intern(text) }).to_i64()
+                if id < lasting { s.placed[id] = s.a[g] + 1 }
+            }
+        }
+        s.pending.clear()
+        return
+    }
     for i in 0..n {
         let g: u64 = gid[i].to_u64()
         let v: i64 = s.a[g]
@@ -1239,6 +1271,12 @@ priv fn take_few(kind: StateKind, xs: [i64], valid: [u64], gid: [u32], n: u64, m
 
 /// Offers string `v` to group `g` of `MinText` or `MaxText`, whose [[State.lead_room]] was made. `known` is its [[text_head]], or 0.
 pub fn State.offer_text(mut s: State, g: u64, v: i64, known: u64, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>) {
+    if s.best4.len() > 0 {
+        s.best4.clear()
+        s.stem4_word = 0
+        s.stem4_mask = 0
+        s.stem4_len = 0
+    }
     let head: u64 = if known != 0 { known } else { s.head_of(name_of(own, shared, s.spec.names, v.to_u64())) }
     let least: bool = s.spec.kind == .MinText
     let over: u64 = s.best[g]
@@ -1250,26 +1288,69 @@ pub fn State.offer_text(mut s: State, g: u64, v: i64, known: u64, own: Vec<parqu
     s.best[g] = head
 }
 
+priv fn grow_u64(mut v: Vec<u64>, n: u64) {
+    if v.len() >= n { return }
+    v.reserve(n - v.len())
+    if v.len() + 64 <= n {
+        let zeros: Vec<u64> = Vec.filled<u64>(64, 0)
+        while v.len() + 64 <= n { v.append_copy(zeros) }
+    }
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(0) }
+    }
+}
+
+priv fn grow_u32(mut v: Vec<u32>, n: u64) {
+    if v.len() >= n { return }
+    v.reserve(n - v.len())
+    if v.len() + 64 <= n {
+        let zeros: Vec<u32> = Vec.filled<u32>(64, 0)
+        while v.len() + 64 <= n { v.append_copy(zeros) }
+    }
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(0) }
+    }
+}
+
 /// Makes room for the [[text_head]]s of `groups` groups.
-priv fn State.lead_room(mut s: State, groups: u64) { if s.best.len() < groups { for _ in s.best.len()..std.num.max(groups, s.best.len() * 2) { s.best.push(0) } } }
+priv fn State.lead_room(mut s: State, groups: u64) {
+    if s.best.len() < groups {
+        let target: u64 = std.num.max(groups, s.best.len() * 2)
+        grow_u64(mut s.best, target)
+        if s.best4.len() > 0 { grow_u64(mut s.best4, target * 4) }
+    }
+}
 
 /// How many of the first strings [[State.find_stem]] looks at.
 priv const STEM_TEXTS: u64 = 64
 /// A shorter stem leaves enough of the 8 bytes.
 priv const LEAST_STEM: u64 = 4
+/// Ties on the 8-byte head before switching to 32-byte per-group prefix heads (`best4`).
+priv const WIDE_HEAD_TIES: u32 = 64
+
+/// Shrinks `s.stem` when `a` doesn't start with it, clearing cached heads.
+@inline(never)
+priv fn State.shrink_stem(mut s: State, a: [u8]) -> u64 {
+    let k: u64 = s.stem.len()
+    let left: u64 = std.num.min(shared_bytes(s.stem[0..k], a), k - (k + 3) / 4)
+    s.stem.truncate(if left < LEAST_STEM { 0 } else { left })
+    for x in mut s.best { x = 0 }
+    for x in mut s.best4 { x = 0 }
+    for x in mut s.heads { x = 0 }
+    text_head_at(a, s.stem.len())
+}
 
 /// The [[text_head]] of what follows the stem in `a`. URLs of one site and numbered names start alike, so that their first 8 bytes tell
 /// nothing. If `a` starts otherwise, the stem ends where they part, by a quarter earlier at least so that this is soon over, and all heads
 /// are unknown.
+@inline(always)
 priv fn State.head_of(mut s: State, a: [u8]) -> u64 {
     let k: u64 = s.stem.len()
     if k == 0 { return text_head(a) }
-    if a.len() >= k && parquet.same_bytes(a[0..k], s.stem[0..k]) { return text_head(a[k..a.len()]) }
-    let left: u64 = std.num.min(shared_bytes(s.stem[0..k], a), k - (k + 3) / 4)
-    s.stem.truncate(if left < LEAST_STEM { 0 } else { left })
-    for x in mut s.best { x = 0 }
-    for x in mut s.heads { x = 0 }
-    text_head(a[s.stem.len()..a.len()])
+    if a.len() >= k && parquet.same_bytes(a[0..k], s.stem[0..k]) { return text_head_at(a, k) }
+    s.shrink_stem(a)
 }
 
 /// Goes back to the first 8 bytes of strings, by which [[may_lead]] goes.
@@ -1277,6 +1358,7 @@ priv fn State.end_stem(mut s: State) {
     if s.stem.len() == 0 { return }
     s.stem.clear()
     for x in mut s.best { x = 0 }
+    for x in mut s.best4 { x = 0 }
     for x in mut s.heads { x = 0 }
 }
 
@@ -1308,13 +1390,37 @@ priv fn shared_bytes(a: [u8], b: [u8]) -> u64 {
 
 /// The first 8 bytes of a string as a number that orders as they do, with zeros past its end. Strings with equal ones
 /// are yet to be compared.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn text_head(a: [u8]) -> u64 {
     if a.len() >= 8 { return std.bytes.load_u64_be(a, 0) }
     let out: u64 = 0
     for i in 0..a.len() { out |= a[i].to_u64() << (56 - i * 8) }
     out
+}
+
+/// Eight big-endian bytes of `a` starting at `off`, zero-padded past `a.len()`.
+@inline(always)
+@overflow(wrap)
+priv fn text_head_at(a: [u8], off: u64) -> u64 {
+    let n: u64 = a.len()
+    if off + 8 <= n { return std.bytes.load_u64_be(a, off) }
+    if off >= n { return 0 }
+    let left: u64 = n - off
+    if n >= 8 { return std.bytes.load_u64_be(a, n - 8) << ((8 - left) * 8) }
+    let out: u64 = 0
+    for i in 0..left { out |= a[off + i].to_u64() << (56 - i * 8) }
+    out
+}
+
+/// Populates the 4 big-endian words (32 bytes) after `stem` for `a` at `best4[base..base+4]`.
+@inline(always)
+@overflow(wrap)
+priv fn set_best4(mut best4: Vec<u64>, base: u64, a: [u8], stem_len: u64, w0: u64) {
+    best4[base] = w0
+    best4[base + 1] = text_head_at(a, stem_len + 8)
+    best4[base + 2] = text_head_at(a, stem_len + 16)
+    best4[base + 3] = text_head_at(a, stem_len + 24)
 }
 
 /// Which of up to 64 strings `ids` of `t` may win against one whose [[text_head]] is `best`, a bit for each: those whose own
@@ -1361,23 +1467,322 @@ priv fn State.lead_text(mut s: State, g: u64, v: i64, head: u64, table: parquet.
     let least: bool = s.spec.kind == .MinText
     let old: i64 = s.a[g]
     let mine: u64 = head
+    let a: [u8] = table.at(v.to_u64())
     if old != -1 {
         if s.best[g] == 0 {
-            let known: u64 = s.head_of(if old >= 0 { name_of(own, shared, s.spec.names, old.to_u64()) } else { table.at(pending_text(old).to_u64()) })
+            let prev: [u8] = if old >= 0 { name_of(own, shared, s.spec.names, old.to_u64()) } else { table.at(pending_text(old).to_u64()) }
+            let known: u64 = s.head_of(prev)
             s.best[g] = known
             // The stem may be another one now.
-            mine = s.head_of(table.at(v.to_u64()))
+            mine = s.head_of(a)
         }
         let over: u64 = s.best[g]
         if mine != over { if (mine < over) != least { return false } } else {
             if old == pending_text(v) { return false }
+            s.ties += 1
             let best: [u8] = if old >= 0 { kept.at(old.to_u64()) } else { table.at(pending_text(old).to_u64()) }
-            if parquet.compare_texts(table.at(v.to_u64()), best) != (if least { .Less } else { .Greater }) { return false }
+            let off: u64 = s.stem.len() + 8
+            let cmp: Ordering = if a.len() >= off && best.len() >= off { parquet.compare_texts(a[off..a.len()], best[off..best.len()]) } else { parquet.compare_texts(a, best) }
+            if cmp != (if least { .Less } else { .Greater }) { return false }
         }
     }
     s.a[g] = pending_text(v)
     s.best[g] = mine
+    s.pending.push(g.to_u32())
     true
+}
+
+/// Finds a soft majority prefix of length `4..=8` shared by at least half of the first `STEM_TEXTS` non-null rows.
+/// Stored as big-endian `stem4_word`, `stem4_mask`, `stem4_len` so checking any string takes one masked `u64` compare.
+priv fn State.init_best4(mut s: State, r: Reg, n: u64, table: parquet.StrTable) {
+    s.best4 = Vec.filled<u64>(s.best.len() * 4, 0)
+    s.stem4_word = 0
+    s.stem4_mask = 0
+    s.stem4_len = 0
+    let sample: [u64; 64] = [0; 64]
+    let lens: [u8; 64] = [0; 64]
+    let m: u64 = 0
+    for i in 0..n {
+        if r.nulls && !bit(r.valid, i) { continue }
+        let a: [u8] = table.at(r.vals[i].to_u64())
+        sample[m] = text_head(a)
+        lens[m] = std.num.min(a.len(), 8).to_u8()
+        m += 1
+        if m == STEM_TEXTS { break }
+    }
+    if m < 16 { return }
+    // Try lengths 8 down to LEAST_STEM; pick the longest prefix present in at least half of the sample.
+    let k: u64 = 8
+    while k >= LEAST_STEM {
+        let mask: u64 = if k == 8 { std.u64.MAX } else { std.u64.MAX << ((8 - k) * 8) }
+        // Check a few candidate rows (first 5) to find the majority prefix without O(m^2) work.
+        let lim: u64 = std.num.min(m, 5)
+        for c in 0..lim {
+            if lens[c].to_u64() < k { continue }
+            let cand: u64 = sample[c] & mask
+            let hits: u64 = 0
+            for j in 0..m { if lens[j].to_u64() >= k && (sample[j] & mask) == cand { hits += 1 } }
+            if hits * 10 >= m * 9 {
+                s.stem4_word = cand
+                s.stem4_mask = mask
+                s.stem4_len = k
+                return
+            }
+        }
+        k -= 1
+    }
+}
+
+/// Resolves a 4-word (32-byte) prefix tie under `s.best4`: both `a` and group `g`'s leader start with `stem4`
+/// (length `k`) and have identical bytes in `[k..k+32)`.
+@inline(never)
+@overflow(wrap)
+priv fn State.tie_text4(mut s: State, g: u64, v: i64, a: [u8], k: u64, table: parquet.StrTable, kept: parquet.StrTable) -> bool {
+    let old: i64 = s.a[g]
+    if old == pending_text(v) { return false }
+    let least: bool = s.spec.kind == .MinText
+    let best: [u8] = if old >= 0 { kept.at(old.to_u64()) } else { table.at(pending_text(old).to_u64()) }
+    let off: u64 = k + 32
+    if a.len() <= off && best.len() <= off {
+        // Every byte in `0..min(a.len(), best.len())` matched `stem4` and `b0..b3`, so the shorter string is a prefix.
+        if a.len() == best.len() || (a.len() < best.len()) != least { return false }
+    } else {
+        let cmp: Ordering = if a.len() >= off && best.len() >= off { parquet.compare_texts(a[off..a.len()], best[off..best.len()]) } else { parquet.compare_texts(a, best) }
+        if cmp != (if least { .Less } else { .Greater }) { return false }
+    }
+    s.a[g] = pending_text(v)
+    s.best[g] = 0
+    s.pending.push(g.to_u32())
+    true
+}
+
+/// Cold path for [[State.lead_texts4]]: unpopulated group (`b0 == 0`) or row that does not start with `stem4`.
+@inline(never)
+@overflow(wrap)
+priv fn State.lead_text4(mut s: State, g: u64, v: i64, a: [u8], table: parquet.StrTable, kept: parquet.StrTable, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>) -> bool {
+    let least: bool = s.spec.kind == .MinText
+    let flip: u64 = if least { 0 } else { std.u64.MAX }
+    let old: i64 = s.a[g]
+    let base: u64 = g * 4
+    let k: u64 = s.stem4_len
+    let sw: u64 = s.stem4_word
+    let sm: u64 = s.stem4_mask
+    let a_fits: bool = k == 0 || (a.len() >= k && (text_head(a) & sm) == sw)
+    let w0: u64 = if a_fits { text_head_at(a, k) } else { 0 }
+    if old != -1 {
+        let b0: u64 = s.best4[base]
+        if b0 == 0 {
+            let prev: [u8] = if old >= 0 { name_of(own, shared, s.spec.names, old.to_u64()) } else { table.at(pending_text(old).to_u64()) }
+            if k == 0 || (prev.len() >= k && (text_head(prev) & sm) == sw) {
+                let p0: u64 = text_head_at(prev, k)
+                if p0 != 0 {
+                    set_best4(mut s.best4, base, prev, k, p0)
+                    b0 = p0
+                }
+            }
+            if b0 == 0 {
+                if old == pending_text(v) { return false }
+                if parquet.compare_texts(a, prev) != (if least { .Less } else { .Greater }) { return false }
+                s.a[g] = pending_text(v)
+                s.best[g] = 0
+                if a_fits && w0 != 0 { set_best4(mut s.best4, base, a, k, w0) } else { s.best4[base] = 0 }
+                s.pending.push(g.to_u32())
+                return true
+            }
+        }
+        // `b0 != 0`, so `prev` starts with `stem4`.
+        if !a_fits {
+            let aw: u64 = text_head(a) & sm
+            if aw != sw && (aw ^ flip) > (sw ^ flip) { return false }
+            if old == pending_text(v) { return false }
+            let best: [u8] = if old >= 0 { kept.at(old.to_u64()) } else { table.at(pending_text(old).to_u64()) }
+            if parquet.compare_texts(a, best) != (if least { .Less } else { .Greater }) { return false }
+            s.a[g] = pending_text(v)
+            s.best[g] = 0
+            s.best4[base] = 0
+            s.pending.push(g.to_u32())
+            return true
+        }
+        if w0 != b0 {
+            if (w0 ^ flip) > (b0 ^ flip) { return false }
+        } else {
+            let w1: u64 = text_head_at(a, k + 8)
+            let b1: u64 = s.best4[base + 1]
+            if w1 != b1 {
+                if (w1 ^ flip) > (b1 ^ flip) { return false }
+            } else {
+                let w2: u64 = text_head_at(a, k + 16)
+                let b2: u64 = s.best4[base + 2]
+                if w2 != b2 {
+                    if (w2 ^ flip) > (b2 ^ flip) { return false }
+                } else {
+                    let w3: u64 = text_head_at(a, k + 24)
+                    let b3: u64 = s.best4[base + 3]
+                    if w3 != b3 {
+                        if (w3 ^ flip) > (b3 ^ flip) { return false }
+                    } else {
+                        return s.tie_text4(g, v, a, k, table, kept)
+                    }
+                }
+            }
+        }
+    }
+    s.a[g] = pending_text(v)
+    s.best[g] = 0
+    if a_fits && w0 != 0 { set_best4(mut s.best4, base, a, k, w0) } else { s.best4[base] = 0 }
+    s.pending.push(g.to_u32())
+    true
+}
+
+/// Cold win update for [[State.lead_texts4]] when `a` already beat `s.best4[base..base+4]`.
+@inline(never)
+@overflow(wrap)
+priv fn State.win_text4(mut s: State, g: u64, v: i64, a: [u8], k: u64) {
+    let base: u64 = g * 4
+    s.a[g] = pending_text(v)
+    s.best[g] = 0
+    s.best4[base] = std.bytes.load_u64_be(a, k)
+    s.best4[base + 1] = std.bytes.load_u64_be(a, k + 8)
+    s.best4[base + 2] = std.bytes.load_u64_be(a, k + 16)
+    s.best4[base + 3] = std.bytes.load_u64_be(a, k + 24)
+    s.pending.push(g.to_u32())
+}
+
+/// Cold path for short strings (`a.len() < k + 32`) that start with `stem4` under `s.best4`.
+@inline(never)
+@overflow(wrap)
+priv fn State.short_text4(mut s: State, g: u64, v: i64, a: [u8], k: u64, flip: u64, table: parquet.StrTable, kept: parquet.StrTable) -> bool {
+    let base: u64 = g * 4
+    let b0: u64 = s.best4[base]
+    let w0: u64 = text_head_at(a, k)
+    if w0 != b0 {
+        if (w0 ^ flip) > (b0 ^ flip) { return false }
+    } else {
+        let w1: u64 = text_head_at(a, k + 8)
+        let b1: u64 = s.best4[base + 1]
+        if w1 != b1 {
+            if (w1 ^ flip) > (b1 ^ flip) { return false }
+        } else {
+            let w2: u64 = text_head_at(a, k + 16)
+            let b2: u64 = s.best4[base + 2]
+            if w2 != b2 {
+                if (w2 ^ flip) > (b2 ^ flip) { return false }
+            } else {
+                let w3: u64 = text_head_at(a, k + 24)
+                let b3: u64 = s.best4[base + 3]
+                if w3 != b3 {
+                    if (w3 ^ flip) > (b3 ^ flip) { return false }
+                } else {
+                    return s.tie_text4(g, v, a, k, table, kept)
+                }
+            }
+        }
+    }
+    s.a[g] = pending_text(v)
+    s.best[g] = 0
+    if w0 != 0 { set_best4(mut s.best4, base, a, k, w0) } else { s.best4[base] = 0 }
+    s.pending.push(g.to_u32())
+    true
+}
+
+/// Fast loop for [[State.lead_texts]] when 32-byte per-group prefix heads (`s.best4`) are active.
+/// Keeps the hot reject path (`alen >= k + 32`) compact in registers and out-of-lines wins, ties, and short strings.
+@inline(never)
+@overflow(wrap)
+priv fn State.lead_texts4(mut s: State, r: Reg, gid: Vec<u32>, n: u64, lasting: u64, few: bool, many: bool, table: parquet.StrTable, kept: parquet.StrTable, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>) -> bool {
+    let some: bool = false
+    let flip: u64 = if s.spec.kind == .MinText { 0 } else { std.u64.MAX }
+    let nulls: bool = r.nulls
+    let k: u64 = s.stem4_len
+    let sw: u64 = s.stem4_word
+    let sm: u64 = s.stem4_mask
+    let sw_f: u64 = sw ^ flip
+    let flat: bool = table.is_flat()
+    let text: [u8] = if flat { table.text() } else { [] }
+    let stops: [u64] = if flat { table.stops() } else { [] }
+    let vals: [i64] = r.vals[0..n]
+    let gids: [u32] = gid[0..n]
+    let k32: u64 = k + 32
+    for i in 0..n {
+        if nulls && !bit(r.valid, i) { continue }
+        let v: i64 = vals[i]
+        let id: u64 = v.to_u64()
+        let g: u64 = gids[i].to_u64()
+        if id < lasting {
+            if few {
+                let w: u64 = s.met[id]
+                if (w >> g) & 1 != 0 { continue }
+                s.met[id] = w | (1u64 << g)
+            } else if many {
+                if s.asked[id] == gids[i] + 1 { continue }
+                s.asked[id] = gids[i] + 1
+            }
+        }
+        let a: [u8] = if flat {
+            let af: u64 = if id == 0 { 0 } else { stops[id - 1] }
+            text[af..stops[id]]
+        } else { table.at(id) }
+        let base: u64 = g * 4
+        let b0: u64 = s.best4[base]
+        if b0 == 0 {
+            let old: i64 = s.a[g]
+            if old >= 0 && id < lasting && id < s.placed.len() && s.placed[id] == old + 1 { continue }
+            if s.lead_text4(g, v, a, table, kept, own, shared) { some = true }
+            continue
+        }
+        let alen: u64 = a.len()
+        if k > 0 {
+            let aw: u64 = (if alen >= 8 { std.bytes.load_u64_be(a, 0) } else { text_head(a) }) & sm
+            if aw != sw || alen < k {
+                if aw != sw && (aw ^ flip) > sw_f { continue }
+                let old: i64 = s.a[g]
+                if old >= 0 && id < lasting && id < s.placed.len() && s.placed[id] == old + 1 { continue }
+                if s.lead_text4(g, v, a, table, kept, own, shared) { some = true }
+                continue
+            }
+        }
+        if alen < k32 {
+            let old: i64 = s.a[g]
+            if old >= 0 && id < lasting && id < s.placed.len() && s.placed[id] == old + 1 { continue }
+            if s.short_text4(g, v, a, k, flip, table, kept) { some = true }
+            continue
+        }
+        let w0: u64 = std.bytes.load_u64_be(a, k)
+        if w0 != b0 {
+            if (w0 ^ flip) > (b0 ^ flip) { continue }
+            s.win_text4(g, v, a, k)
+            some = true
+            continue
+        }
+        let w1: u64 = std.bytes.load_u64_be(a, k + 8)
+        let b1: u64 = s.best4[base + 1]
+        if w1 != b1 {
+            if (w1 ^ flip) > (b1 ^ flip) { continue }
+            s.win_text4(g, v, a, k)
+            some = true
+            continue
+        }
+        let w2: u64 = std.bytes.load_u64_be(a, k + 16)
+        let b2: u64 = s.best4[base + 2]
+        if w2 != b2 {
+            if (w2 ^ flip) > (b2 ^ flip) { continue }
+            s.win_text4(g, v, a, k)
+            some = true
+            continue
+        }
+        let w3: u64 = std.bytes.load_u64_be(a, k + 24)
+        let b3: u64 = s.best4[base + 3]
+        if w3 != b3 {
+            if (w3 ^ flip) > (b3 ^ flip) { continue }
+            s.win_text4(g, v, a, k)
+            some = true
+            continue
+        }
+        let old: i64 = s.a[g]
+        if old >= 0 && id < lasting && id < s.placed.len() && s.placed[id] == old + 1 { continue }
+        if s.tie_text4(g, v, a, k, table, kept) { some = true }
+    }
+    some
 }
 
 /// Adds a batch to `MinText` or `MaxText` whose strings are still those of the input, or of what the worker made for
@@ -1385,6 +1790,7 @@ priv fn State.lead_text(mut s: State, g: u64, v: i64, head: u64, table: parquet.
 @overflow(wrap)
 pub fn State.lead_texts(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64, names: [parquet.StrTable], own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>) -> bool {
     let .Some(from) = s.spec.late else { return false }
+    s.pending.clear()
     let table: view parquet.StrTable = match from { .Scan(c) => names[c], .Shared(d) => shared[d], .Own(d) => own[d], _ => names[0] }
     let some: bool = false
     let least: bool = s.spec.kind == .MinText
@@ -1392,16 +1798,17 @@ pub fn State.lead_texts(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64
     // Later numbers are of this batch only.
     let lasting: u64 = lasting_texts(names, own, shared, from)
     let few: bool = groups > 1 && groups <= MET_GROUPS
-    if groups > MET_GROUPS && s.placed.len() < lasting { for _ in s.placed.len()..lasting * 2 { s.placed.push(0) } }
     let many: bool = groups > MET_GROUPS
-    if many && s.asked.len() < lasting { for _ in s.asked.len()..lasting * 2 { s.asked.push(0) } }
-    if few && s.met.len() < lasting { for _ in s.met.len()..lasting * 2 { s.met.push(0) } }
-    if groups > 1 && s.heads.len() < lasting { for _ in s.heads.len()..lasting * 2 { s.heads.push(0) } }
-    if groups == 1 && s.compared.len() * 64 < lasting { for _ in s.compared.len()..lasting * 2 / 64 + 1 { s.compared.push(0) } }
+    if many && s.placed.len() < lasting { grow_with(mut s.placed, lasting * 2, 0) }
+    if many && s.asked.len() < lasting { grow_u32(mut s.asked, lasting * 2) }
+    if few && s.met.len() < lasting { grow_u64(mut s.met, lasting * 2) }
+    if groups > 1 && s.heads.len() < lasting { grow_u64(mut s.heads, lasting * 2) }
+    if groups == 1 && s.compared.len() * 64 < lasting { grow_u64(mut s.compared, lasting * 2 / 64 + 1) }
     if s.best.len() == 0 && groups > 1 { s.find_stem(r, n, table) }
     s.lead_room(groups)
     if groups == 1 {
         s.end_stem()
+        s.best4.clear()
         let at: u64 = 0
         while at < n {
             let m: u64 = std.num.min(64, n - at)
@@ -1423,15 +1830,19 @@ pub fn State.lead_texts(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64
         }
         return some
     }
+    if s.best4.len() == 0 && s.ties >= WIDE_HEAD_TIES && s.best.len() <= 2_000_000 {
+        s.init_best4(r, n, table)
+    }
+    if s.best4.len() > 0 { return s.lead_texts4(r, gid, n, lasting, few, many, table, kept, own, shared) }
     for i in 0..n {
         if r.nulls && !bit(r.valid, i) { continue }
         let v: i64 = r.vals[i]
         let id: u64 = v.to_u64()
+        let g: u64 = gid[i].to_u64()
         let head: u64 = 0
         if id < lasting {
             if few {
                 let w: u64 = s.met[id]
-                let g: u64 = gid[i].to_u64()
                 if (w >> g) & 1 != 0 { continue }
                 s.met[id] = w | (1u64 << g)
             } else if many {
@@ -1444,7 +1855,6 @@ pub fn State.lead_texts(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64
             head = s.head_of(table.at(id))
             if id < lasting { s.heads[id] = head }
         }
-        let g: u64 = gid[i].to_u64()
         // Most rows lose by this alone, and don't need the group's string number from another cache line.
         if s.best[g] != 0 && head != s.best[g] && (head < s.best[g]) != least { continue }
         let old: i64 = s.a[g]
@@ -1459,6 +1869,7 @@ pub fn State.lead_texts(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64
 @overflow(wrap)
 pub fn State.take_texts(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64, names: [parquet.StrTable], own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>) -> bool {
     let .Some(from) = s.spec.late else { return false }
+    s.pending.clear()
     let some: bool = false
     let nulls_too: bool = s.spec.first
     for i in 0..n {
@@ -1470,6 +1881,7 @@ pub fn State.take_texts(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64
         }
         s.a[g] = pending_text(r.vals[i])
         s.lo[g] = 1
+        s.pending.push(g.to_u32())
         some = true
     }
     if some && groups > MET_GROUPS {
@@ -1481,6 +1893,12 @@ pub fn State.take_texts(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64
 
 /// Forgets which strings were compared, as the numbers of the input or of the worker's own strings change.
 pub fn Worker.forget_compared(mut w: Worker) {
+    clear_replace_recent(mut w.replace_scratch)
+    w.forget_states_compared()
+}
+
+/// Forgets per-state comparison caches without invalidating unrelated replacement caches.
+pub fn Worker.forget_states_compared(mut w: Worker) {
     for s in mut w.states {
         s.compared.clear()
         s.met.clear()
@@ -1903,6 +2321,12 @@ pub fn State.reorder(mut s: State, list: [u32], pairs: bool, mut spare: Vec<i64>
     place_by(mut s.past, list, mut spare)
     place_by(mut s.count, list, mut spare)
     if s.best.len() > 0 { s.best = [s.best[g.to_u64()] for g in list] }
+    s.best4.clear()
+    s.pending.clear()
+    s.stem4_word = 0
+    s.stem4_mask = 0
+    s.stem4_len = 0
+    s.ties = 0
     s.met.clear()
     s.asked.clear()
     if s.uniques.len() > 0 { s.uniques = [s.uniques[g.to_u64()].clone() for g in list] }

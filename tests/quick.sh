@@ -11,11 +11,13 @@ export -f one
 one rewrites/rewrites.py ""; first=$?
 # This one measures memory, which others would take.
 one server/crowded.py "" || first=1
+one server/shared_cache_limit.py "" || first=1
 xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" $2' <<X && [ $first = 0 ] && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 remote/trips.py
 server/descriptor_table.py
 server/crashed.py
 server/full.py
+server/shared_pages.py
 server/overlaps.py
 server/states.py 12 12 4 6
 server/states.py --folder 2 6 4 6
@@ -48,6 +50,7 @@ ducklake/writers.py 1 10
 mcp/pipe.py 1 8 2
 server/streamed.py 1 15
 server/numbered.py
+server/wakeups.py 400
 python/check.py
 security/files.py
 plain-parquet/large_pages.py
@@ -196,6 +199,7 @@ sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/new_texts.py 1 100
 sql-compare/held_texts.py 1 60
+sql-compare/unread_texts.py 1 120
 sql-compare/carried_texts.py 1 1
 sql-compare/groups_of_groups.py 1 6
 sql-compare/near_unique.py 1 30
