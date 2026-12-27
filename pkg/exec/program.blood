@@ -350,6 +350,8 @@ pub struct Prog {
     priv rerun: bool = false,
     /// Which of those the rest needs too, once the rows are filtered. Empty when they all have to run again.
     priv again: Vec<bool> = [],
+    /// Instruction spans `[from, to)` of the first filter that the scan already applied when `Batch.tested[col]` is set.
+    priv skips: Vec<(u64, u64, u64)> = [],
     /// Registers of numbers, and columns of the scan's batches, that take the batch's own vector where all rows pass: nothing else reads it.
     priv lifts: Vec<(u64, u64)> = [],
     /// The scan's column that each state counts or adds up, if that is all that there is to do. See [[scan.Sink.adds_up]].
@@ -1329,6 +1331,275 @@ pub fn Compiler.filter(mut c: Compiler, all: Vec<Ex>) fails { Error } {
         if kept is .Some(m) { r = c.remember(m, r) }
         let _ = c.step(.Filter, [r], r)
     }
+}
+
+/// Like [[Compiler.filter]] for a scan's first filter: conjuncts implied by a column's scan text test are tagged to be
+/// skipped whenever `Batch.tested[col]` is set, without exposing their registers to later instructions.
+priv fn Compiler.filter_scanned(mut c: Compiler, p: Pipeline, all: Vec<Ex>) fails { Error } {
+    for e in all {
+        if e.is_true() { continue }
+        if scan_tested_column(p, e) is .Some(col) {
+            let from: u64 = c.p.ins.len()
+            let known_len: u64 = c.known.len()
+            let r: u32 = c.truth(e)?
+            let _ = c.step(.Filter, [r], r)
+            c.known.truncate(known_len)
+            c.p.skips.push((from, c.p.ins.len(), col))
+        } else {
+            let r: u32 = c.truth(e)?
+            let _ = c.step(.Filter, [r], r)
+        }
+    }
+}
+
+/// The scan column whose own exact text test (`Column.within` or `Column.one_of`) implies that pure conjunct `e` is true
+/// for every surviving non-null row, or `.None` if `e` must still be evaluated by the worker.
+pub fn scan_tested_column(p: Pipeline, e: Ex) -> Option<u64> {
+    let .Scan { spec, ids, types, .. } = p.source else { return .None }
+    if e.risky() || e.draws() { return .None }
+    let cols: Vec<u64> = e.column_list()
+    if cols.len() != 1 { return .None }
+    let id: u64 = cols[0]
+    let at: Option<u64> = .None
+    for c in 0..ids.len() {
+        if ids[c] == .Some(id) {
+            at = .Some(c)
+            break
+        }
+    }
+    let .Some(c) = at else { return .None }
+    if c >= spec.columns.len() || spec.is_made(c) { return .None }
+    let col: view scan.Column = spec.columns[c]
+    let typ: Type = types[c]
+    if col.kind != .Str || !(typ is .Text | .Blob | .Uuid) || col.known is .Some(_) || col.nested.len() > 0 || col.paths.len() > 0 || col.part is .Some(_) || col.sought || col.tally.len() > 0 || col.unit != .None {
+        return .None
+    }
+    let tested: Vec<tabular.TextRange> = if col.one_of.len() > 0 {
+        [tabular.TextRange { lo: x.clone(), end: .Some(next_bytes(x)) } for x in col.one_of]
+    } else if col.within.len() > 0 && !col.within_or_null {
+        col.within.clone()
+    } else {
+        return .None
+    }
+    let .Some(want) = exact_text_ranges(e, id, typ) else { return .None }
+    if ranges_within(tested, want) { .Some(c) } else { .None }
+}
+
+/// The exact set of non-null byte strings for which `e` evaluates to true, if `e` depends only on column `id` (of uncollated
+/// byte-ordered type `typ`) and is equivalent to a finite union of half-open byte ranges.
+priv fn exact_text_ranges(e: Ex, id: u64, typ: Type) -> Option<Vec<tabular.TextRange>> {
+    match e.op {
+        .Eq | .Same => {
+            if e.args.len() != 2 { return .None }
+            let lit: view Ex = if is_text_col(e.args[0], id, typ) && is_text_lit(e.args[1], typ) { e.args[1] }
+                else if is_text_col(e.args[1], id, typ) && is_text_lit(e.args[0], typ) { e.args[0] }
+                else { return .None }
+            let b: Vec<u8> = bytes_of(lit.typ, lit.s)
+            .Some([tabular.TextRange { lo: b.clone(), end: .Some(next_bytes(b)) }])
+        }
+        .NotEq => {
+            if e.args.len() != 2 { return .None }
+            let lit: view Ex = if is_text_col(e.args[0], id, typ) && is_text_lit(e.args[1], typ) { e.args[1] }
+                else if is_text_col(e.args[1], id, typ) && is_text_lit(e.args[0], typ) { e.args[0] }
+                else { return .None }
+            let b: Vec<u8> = bytes_of(lit.typ, lit.s)
+            .Some(complement_ranges([tabular.TextRange { lo: b.clone(), end: .Some(next_bytes(b)) }]))
+        }
+        .Less | .LessEq => {
+            if e.args.len() != 2 { return .None }
+            if is_text_col(e.args[0], id, typ) && is_text_lit(e.args[1], typ) {
+                let b: Vec<u8> = bytes_of(e.args[1].typ, e.args[1].s)
+                if e.op == .Less {
+                    return .Some(if b.len() == 0 { [] } else { [tabular.TextRange { lo: [], end: .Some(move b) }] })
+                }
+                return .Some([tabular.TextRange { lo: [], end: .Some(next_bytes(b)) }])
+            }
+            if is_text_col(e.args[1], id, typ) && is_text_lit(e.args[0], typ) {
+                let b: Vec<u8> = bytes_of(e.args[0].typ, e.args[0].s)
+                return .Some([tabular.TextRange { lo: if e.op == .Less { next_bytes(b) } else { move b } }])
+            }
+            .None
+        }
+        .In => {
+            if e.args.len() < 2 || !is_text_col(e.args[0], id, typ) { return .None }
+            let out: Vec<tabular.TextRange> = []
+            for a in e.args[1..] {
+                if !is_text_lit(a, typ) { return .None }
+                let b: Vec<u8> = bytes_of(a.typ, a.s)
+                out.push(tabular.TextRange { lo: b.clone(), end: .Some(next_bytes(b)) })
+            }
+            .Some(move out)
+        }
+        .Call(.StartsWith) => {
+            if e.args.len() != 2 || !is_text_col(e.args[0], id, typ) || !is_text_lit(e.args[1], typ) { return .None }
+            let b: Vec<u8> = bytes_of(e.args[1].typ, e.args[1].s)
+            if b.len() == 0 { return .Some([tabular.TextRange { lo: [] }]) }
+            let .Some(end) = past_prefix(b) else { return .None }
+            .Some([tabular.TextRange { lo: move b, end: .Some(move end) }])
+        }
+        .Like => {
+            if typ != .Text || e.w != 0 || e.v < 0 || e.v >= 256 || e.args.len() != 1 || !is_text_col(e.args[0], id, typ) { return .None }
+            let .Some((start, whole)) = exact_like_prefix(e.s, e.v.to_u8()) else { return .None }
+            if whole { return .Some([tabular.TextRange { lo: start.clone(), end: .Some(next_bytes(start)) }]) }
+            if start.len() == 0 { return .Some([tabular.TextRange { lo: [] }]) }
+            let .Some(end) = past_prefix(start) else { return .None }
+            .Some([tabular.TextRange { lo: move start, end: .Some(move end) }])
+        }
+        .Not => {
+            if e.args.len() != 1 { return .None }
+            let inner: view Ex = e.args[0]
+            if inner.op == .IsNull && inner.args.len() == 1 && is_text_col(inner.args[0], id, typ) {
+                return .Some([tabular.TextRange { lo: [] }])
+            }
+            // Only complement operators that never evaluate to NULL on a non-null string.
+            if !(inner.op is .Eq | .Same | .NotEq | .Less | .LessEq | .In | .Call(.StartsWith) | .Like) { return .None }
+            let .Some(rs) = exact_text_ranges(inner, id, typ) else { return .None }
+            .Some(complement_ranges(rs))
+        }
+        .Or => {
+            if e.args.len() == 0 { return .None }
+            let out: Vec<tabular.TextRange> = []
+            for a in e.args {
+                if a.op == .IsNull && a.args.len() == 1 && is_text_col(a.args[0], id, typ) { continue }
+                let .Some(rs) = exact_text_ranges(a, id, typ) else { return .None }
+                out.append_cloned(rs)
+            }
+            .Some(move out)
+        }
+        .And => {
+            if e.args.len() == 0 { return .None }
+            let cur: Vec<tabular.TextRange> = [tabular.TextRange { lo: [] }]
+            for a in e.args {
+                let .Some(rs) = exact_text_ranges(a, id, typ) else { return .None }
+                cur = intersect_ranges(cur, rs)
+            }
+            .Some(move cur)
+        }
+        _ => .None,
+    }
+}
+
+priv fn is_text_col(e: Ex, id: u64, typ: Type) -> bool { e.op == .Col && e.v.to_u64() == id && e.typ == typ }
+
+priv fn is_text_lit(e: Ex, typ: Type) -> bool { e.op == .Const && e.typ == typ }
+
+priv fn next_bytes(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b.to_vec()
+    out.push(0)
+    out
+}
+
+priv fn past_prefix(b: [u8]) -> Option<Vec<u8>> {
+    if b.len() == 0 { return .None }
+    let out: Vec<u8> = b.to_vec()
+    let last: u8 = out[out.len() - 1]
+    if last == 255 { return .None }
+    out[out.len() - 1] = last + 1
+    .Some(move out)
+}
+
+/// Parses a `LIKE` pattern that is equivalent to either an exact literal `(lit, true)` or a literal prefix `(lit, false)`.
+priv fn exact_like_prefix(pattern: str, escape: u8) -> Option<(Vec<u8>, bool)> {
+    let p: [u8] = std.bytes.of_str(pattern)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < p.len() {
+        let ch: u8 = p[i]
+        if escape != 0 && ch == escape {
+            if i + 1 >= p.len() { return .None }
+            out.push(p[i + 1])
+            i += 2
+            continue
+        }
+        if ch == '_' { return .None }
+        if ch == '%' {
+            while i < p.len() && p[i] == '%' { i += 1 }
+            return if i == p.len() { .Some((move out, false)) } else { .None }
+        }
+        out.push(ch)
+        i += 1
+    }
+    .Some((move out, true))
+}
+
+/// Merges `rs` into sorted, disjoint, non-adjacent half-open byte intervals.
+priv fn merge_ranges(rs: [tabular.TextRange]) -> Vec<tabular.TextRange> {
+    let valid: Vec<tabular.TextRange> = []
+    for r in rs {
+        if r.end is .Some(end) && std.slice.cmp(r.lo, end) != .Less { continue }
+        valid.push(tabular.TextRange { lo: r.lo.clone(), end: r.end.clone() })
+    }
+    valid.sort_by { (a: tabular.TextRange, b: tabular.TextRange) -> Ordering => std.slice.cmp(a.lo, b.lo) }
+    let out: Vec<tabular.TextRange> = []
+    for r in move valid {
+        if out.len() == 0 {
+            out.push(move r)
+            continue
+        }
+        let last: u64 = out.len() - 1
+        let .Some(prev_end) = out[last].end else { break }
+        if std.slice.cmp(r.lo, prev_end) != .Greater {
+            out[last].end = match r.end {
+                .None => .None,
+                .Some(e) => .Some(if std.slice.cmp(e, prev_end) == .Greater { move e } else { prev_end.clone() }),
+            }
+        } else {
+            out.push(move r)
+        }
+    }
+    out
+}
+
+priv fn complement_ranges(rs: [tabular.TextRange]) -> Vec<tabular.TextRange> {
+    let merged: Vec<tabular.TextRange> = merge_ranges(rs)
+    let out: Vec<tabular.TextRange> = []
+    let from: Vec<u8> = []
+    let more: bool = for r in merged {
+        if std.slice.cmp(from, r.lo) == .Less { out.push(tabular.TextRange { lo: from.clone(), end: .Some(r.lo.clone()) }) }
+        if r.end is .Some(z) {
+            from = z.clone()
+        } else {
+            break false
+        }
+    } else { true }
+    if more { out.push(tabular.TextRange { lo: move from }) }
+    out
+}
+
+priv fn intersect_ranges(a: [tabular.TextRange], b: [tabular.TextRange]) -> Vec<tabular.TextRange> {
+    let out: Vec<tabular.TextRange> = []
+    for x in a {
+        for y in b {
+            let lo: Vec<u8> = if std.slice.cmp(x.lo, y.lo) == .Less { y.lo.clone() } else { x.lo.clone() }
+            let end: Option<Vec<u8>> = match (x.end, y.end) {
+                (.Some(p), .Some(q)) => .Some(if std.slice.cmp(p, q) == .Less { p.clone() } else { q.clone() }),
+                (.Some(p), .None) | (.None, .Some(p)) => .Some(p.clone()),
+                _ => .None,
+            }
+            if end is .Some(e) && std.slice.cmp(lo, e) != .Less { continue }
+            out.push(tabular.TextRange { lo: move lo, end: move end })
+        }
+    }
+    merge_ranges(out)
+}
+
+/// Whether every byte string in `tested` lies in `want`.
+priv fn ranges_within(tested: [tabular.TextRange], want: [tabular.TextRange]) -> bool {
+    let merged: Vec<tabular.TextRange> = merge_ranges(want)
+    for r in tested {
+        if r.end is .Some(end) && std.slice.cmp(r.lo, end) != .Less { continue }
+        let covered: bool = for m in merged {
+            if std.slice.cmp(m.lo, r.lo) == .Greater { continue }
+            let fits_end: bool = match (r.end, m.end) {
+                (_, .None) => true,
+                (.None, .Some(_)) => false,
+                (.Some(re), .Some(me)) => std.slice.cmp(re, me) != .Greater,
+            }
+            if fits_end { break true }
+        } else { false }
+        if !covered { return false }
+    }
+    true
 }
 
 /// Compiles what a pair must satisfy, for as long as `binds` and `known` stay as they are.
@@ -2326,12 +2597,12 @@ priv fn compile_as(mut cx: Context, p: Pipeline, first: u64, stop: u64, alone: b
         match p.steps[i] {
             .Filter { all } => {
                 if i == 0 && first_look(p, all) is .Some((lead, rest)) {
-                    c.filter(lead)?
+                    c.filter_scanned(p, lead)?
                     c.p.look = c.p.ins.len()
-                    c.filter(rest)?
+                    c.filter_scanned(p, rest)?
                     let early: Vec<u64> = columns_of(p, lead)
                     c.p.second = [x for x in columns_of(p, rest) if !early.contains(x)]
-                } else { c.filter(all)? }
+                } else if i == 0 { c.filter_scanned(p, all)? } else { c.filter(all)? }
                 let cols: Vec<u64> = if i == 0 { screened_columns(p) } else if first == 0 { c.join_screen(p, i) } else { [] }
                 if cols.len() > 0 {
                     c.p.screen = c.p.ins.len()

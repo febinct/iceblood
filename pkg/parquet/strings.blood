@@ -538,21 +538,29 @@ pub fn hash_string(s: [u8]) -> u64 {
 pub fn hash_words(lo: u64, hi: u64) -> u64 { fold(fold(lo ^ THIRD_PRIME, hi ^ (PRIME * 16)) ^ 16, PRIME) }
 
 /// The order of two texts by their bytes, eight at a time. Those that have to be told apart often start alike, such as the URLs of a site.
+@overflow(wrap)
 pub fn compare_texts(a: [u8], b: [u8]) -> Ordering {
     let n: u64 = std.num.min(a.len(), b.len())
     let i: u64 = 0
-    // Where two URLs of one site part is hard to foretell, but it is mostly within these.
-    while i + 32 <= n {
-        let same: u32 = (std.simd.u8x32.load(a, i) == std.simd.u8x32.load(b, i)).bitmask()
-        if same != std.u32.MAX {
-            let k: u64 = i + (same ^ std.u32.MAX).trailing_zeros().to_u64()
-            return if a[k] < b[k] { .Less } else { .Greater }
+    while i + 16 <= n {
+        let (x0, y0): (u64, u64) = (std.bytes.load_u64_le(a, i), std.bytes.load_u64_le(b, i))
+        if x0 != y0 {
+            let k: u64 = std.u64.trailing_zeros(x0 ^ y0) & 56
+            return if ((x0 >> k) & 0xff) < ((y0 >> k) & 0xff) { .Less } else { .Greater }
         }
-        i += 32
+        let (x1, y1): (u64, u64) = (std.bytes.load_u64_le(a, i + 8), std.bytes.load_u64_le(b, i + 8))
+        if x1 != y1 {
+            let k: u64 = std.u64.trailing_zeros(x1 ^ y1) & 56
+            return if ((x1 >> k) & 0xff) < ((y1 >> k) & 0xff) { .Less } else { .Greater }
+        }
+        i += 16
     }
-    while i + 8 <= n {
-        let (x, y): (u64, u64) = (std.bytes.load_u64_be(a, i), std.bytes.load_u64_be(b, i))
-        if x != y { return if x < y { .Less } else { .Greater } }
+    if i + 8 <= n {
+        let (x, y): (u64, u64) = (std.bytes.load_u64_le(a, i), std.bytes.load_u64_le(b, i))
+        if x != y {
+            let k: u64 = std.u64.trailing_zeros(x ^ y) & 56
+            return if ((x >> k) & 0xff) < ((y >> k) & 0xff) { .Less } else { .Greater }
+        }
         i += 8
     }
     while i < n {
@@ -949,6 +957,15 @@ priv fn nearly_all_new(n: u64, came: u64, part: u64) -> bool { came >= SURE && n
 /// How many strings there are to find.
 pub fn StrTable.window(t: StrTable) -> u64 { t.kept - t.first }
 
+/// The first string number still looked up by slots.
+@inline
+pub fn StrTable.first_id(t: StrTable) -> u64 { t.first }
+
+/// Counts external lookups resolved against this table (e.g. a caller's L1 cache) so [[StrTable.forget]]
+/// still sees the true repeat rate instead of only cache misses.
+@inline
+pub fn StrTable.note_asked(mut t: StrTable, n: u64) { t.asked += n }
+
 /// How many strings came to be looked for since [[StrTable.forget]], those in a run of equal ones once, and how many of them were there already.
 pub fn StrTable.found(t: StrTable) -> (u64, u64) { (t.asked, std.u64.saturating_sub(t.asked, t.len() - t.first)) }
 
@@ -1282,6 +1299,38 @@ pub fn StrTable.next_batch(mut t: StrTable) {
     if t.ends.len() == t.kept { return }
     t.ends.truncate(t.kept)
     t.bytes.truncate(if t.kept == 0 { 0 } else { t.ends[t.kept - 1] })
+}
+
+/// Reserves room for `n` strings taking `bytes` total bytes in an empty flat table.
+pub fn StrTable.reserve_texts(mut t: StrTable, n: u64, bytes: u64) requires !t.fixed {
+    if n > t.ends.cap() { t.ends.reserve(n - t.ends.len()) }
+    if bytes > t.bytes.cap() { t.bytes.reserve(bytes - t.bytes.len()) }
+}
+
+/// Compacts a flat, repeat-allowing table in place to keep only entries where `live[i] == 0`,
+/// writing each kept entry's new id into `live[i]`. Keeps the already-faulted backing buffers.
+pub fn StrTable.compact_live(mut t: StrTable, mut live: Vec<i64>) requires !t.fixed && t.is_flat() && t.repeats {
+    let n: u64 = t.ends.len()
+    let dst: u64 = 0
+    let out: u64 = 0
+    for i in 0..n {
+        if live[i] != 0 { continue }
+        let from: u64 = if i == 0 { 0 } else { t.ends[i - 1] }
+        let to: u64 = t.ends[i]
+        let len: u64 = to - from
+        if dst != from && len > 0 { t.bytes.copy_within(dst, from, len) }
+        dst += len
+        t.ends[out] = dst
+        live[i] = out.to_i64()
+        out += 1
+    }
+    t.bytes.truncate(dst)
+    t.ends.truncate(out)
+    t.kept = out
+    t.first = 0
+    t.hashes.clear()
+    t.asked = 0
+    if t.slots.len() > 16 { t.slots = Vec.filled<u64>(16, FREE) }
 }
 
 /// Makes room for `n` strings in an empty table, whose slots would be filled again each time it grows.

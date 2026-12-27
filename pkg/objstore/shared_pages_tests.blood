@@ -17,7 +17,7 @@ priv fn share_with(c: Cache, chunk: u64, homes: Vec<u64>, sizes: Vec<u64>) -> bo
 /// The places and sizes of the pages found, which have the bytes that [[share_with]] gave them.
 priv fn lent_to(c: Cache, chunk: u64, places: Vec<u64>) -> Vec<(u64, u64)> needs { std.sys.Fs, std.sys.Clock } {
     let pins: Vec<Pin> = Vec.new_linear<Pin>()
-    c.shared_pages(URL, 1, chunk, places, mut pins)
+    let _ = c.shared_pages(URL, 1, chunk, places, mut pins)
     let out: Vec<(u64, u64)> = []
     pins.drain_with(|move p: Pin| {
         let some: Vec<(u64, u64)> = p.with<Vec<(u64, u64)>>(|b: [u8]| -> Vec<(u64, u64)> {
@@ -92,5 +92,50 @@ test "damaged pages are ignored" {
         let x: Vec<u8> = b.clone()
         x[i] = 200
         for p in pages_in(x) { assert p.at + p.size <= b.len() }
+    }
+}
+
+test "a chunk is wanted only once another process asks for it within the window" {
+    let (w1, e1, wr1) = next_asked(0, 11, 100)
+    assert !w1 && wr1
+    // Same process within refresh window: not wanted and no write.
+    let (w2, _, wr2) = next_asked(e1, 11, 105)
+    assert !w2 && !wr2
+    // Same process past refresh window: refreshes timestamp, still not wanted.
+    let (w3, e3, wr3) = next_asked(e1, 11, 120)
+    assert !w3 && wr3
+    // Second process within window: marks shared.
+    let (w4, e4, wr4) = next_asked(e3, 22, 130)
+    assert w4 && wr4
+    // First process sees shared without writing until refresh.
+    let (w5, _, wr5) = next_asked(e4, 11, 135)
+    assert w5 && !wr5
+    // After window expires, a single process resets to unshared.
+    let (w6, _, wr6) = next_asked(e4, 11, 200)
+    assert !w6 && wr6
+}
+
+test "the writer finds pages it shared without waiting for the bare timeout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir: str = new_dir()
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        let (a, b): (Cache, Cache) = (sharing_pages(dir), sharing_pages(dir))
+        let pins: Vec<Pin> = Vec.new_linear<Pin>()
+        // Single cache asks repeatedly: never wanted by another.
+        assert !a.shared_pages(URL, 1, 7, [7], mut pins)
+        assert !a.shared_pages(URL, 1, 7, [7], mut pins)
+        // Second cache asks for the same chunk: both see it as wanted.
+        assert b.shared_pages(URL, 1, 7, [7], mut pins)
+        assert a.shared_pages(URL, 1, 7, [7], mut pins)
+        pins.drain_with(|move p: Pin| { p.free() })
+        // `a` shares the page with its file number and immediately finds it despite `s.bare`.
+        let pages: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+        pages.push_linear(std.sync.Shared.new<Vec<u8>>(Vec.filled<u8>(1000, 7u8)))
+        assert a.share_pages(URL, 7, [7], pages.view_linear(), 1)
+        pages.drain_with(|move p: std.sync.Shared<Vec<u8>>| { std.sync.Shared.release<Vec<u8>>(move p) })
+        assert lent_to(a, 7, [7]) == [(7, 1000)]
+        a.close()
+        b.close()
+        std.sys.Fs.remove_tree(dir) ?? ()
     }
 }

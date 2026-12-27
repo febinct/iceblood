@@ -23,6 +23,9 @@ for name, base_n, del1, ins_off, ins_n, del2 in (
     for stmt in (create, d1, ins, d2):
         db.execute(stmt)
         ice_steps.append(stmt)
+create_a = "CREATE TABLE a AS SELECT i::BIGINT x FROM range(5) t(i)"
+db.execute(create_a)
+ice_steps.append(create_a)
 subprocess.run([BIN, '--no-init', '--folder', ICE_DIR, ';\n'.join(ice_steps)], check=True, capture_output=True)
 
 
@@ -30,24 +33,54 @@ def side(i):
     n = f's{i}'
     t = f"'{LAKE}/{R.choice(['t1', 't2', 't3'])}.parquet'"
     where = R.choice(['', '', ' where g < 3', ' where id % 3 = 0', " where s <> 'b'", ' where id < -999'])
-    way = R.randrange(11)
+    way = R.randrange(14)
     if way == 0: return f'{t} {n}'
     if way == 1: return f'(select id, s, m from {t}{where}) {n}'
     if way == 2: return f'(select id, m from {t}{where} order by {R.choice(["m desc, id", "s, id", "id"])}{R.choice(["", " limit 9", " limit 5 offset 3", " limit 0"])}) {n}'
-    if way == 3: return f'{R.choice("pq")} {n}'
+    if way == 3: return f'{R.choice(["p", "q", "o", "ol", "oe"])} {n}'
     if way == 4: return '(values ' + ', '.join(f'({R.choice(["null", "1", "7", "9"])})' for _ in range(R.randrange(1, 6))) + f') {n}(id)'
     if way == 5: return f'range({R.choice([0, 0, 1, 3, 5, 11, 20])}) {n}(id)'
     if way == 6: return f'{R.choice(["ice_a", "ice_b", "ice_empty"])} {n}'
     if way == 7: return f'(select id, s, m from {R.choice(["ice_a", "ice_b", "ice_empty"])}{where}) {n}'
     if way == 8: return f"(select g as id, count(*) as m from {t}{where} group by g order by g) {n}"
     if way == 9: return f"(select unnest([{', '.join(R.choice(['null', '2', '4', '8']) for _ in range(R.randrange(0, 6)))}])::bigint as id) {n}"
+    if way == 10: return f'{R.choice(["o", "ol", "oe"])} {n}'
+    if way == 11: return f'(select id, m from o{where}) {n}'
+    if way == 12: return f'(select id, m from o order by id asc{R.choice(["", " limit 5"])}) {n}'
     return f'(select id from {t} where false) {n}'
 
 
 def query():
     k = R.choice([2, 2, 3])
-    q = f"with p as (select * from '{LAKE}/t1.parquet' where g > 0), q as (select id + 1 id, s from '{LAKE}/t3.parquet') "
-    frm = ' positional join '.join(side(i) for i in range(k))
+    q = (
+        f"with p as (select * from '{LAKE}/t1.parquet' where g > 0), "
+        f"q as (select id + 1 id, s from '{LAKE}/t3.parquet'), "
+        f"o as (select id, s, m, g from '{LAKE}/t1.parquet' order by m desc, id desc), "
+        f"ol as (select id, m from '{LAKE}/t2.parquet' order by m desc, id limit 7), "
+        f"oe as (select id, s, m from ice_a order by id desc) "
+    )
+    if R.random() < 0.25:
+        cte = R.choice(['o', 'ol', 'oe'])
+        shape = R.randrange(4)
+        if shape == 0:
+            # Self-join (2 or 3 references) of the same ordered CTE.
+            frm = ' positional join '.join(f'{cte} s{i}' for i in range(k))
+        elif shape == 1:
+            # One plain reference and one (or two) ordered CTE references.
+            plain = R.choice(['p', 'q', 'ice_a', f"'{LAKE}/t2.parquet'"])
+            parts = [f'{plain} s0', f'{cte} s1'] + ([f'{cte} s2'] if k == 3 else [])
+            if R.random() < 0.5: parts.reverse()
+            frm = ' positional join '.join(f'{p.rsplit(" ", 1)[0]} s{i}' for i, p in enumerate(parts))
+        elif shape == 2:
+            # Ordered CTE joined with a filtered or re-ordered reference to itself.
+            other = R.choice([f'(select id, m from {cte} where id % 2 = 0)', f'(select id, m from {cte} order by id asc)'])
+            parts = [f'{cte} s0', f'{other} s1'] + ([f'{cte} s2'] if k == 3 else [])
+            frm = ' positional join '.join(parts)
+        else:
+            # Ordered CTE used in both a positional join and a plain inner join.
+            return f'{q}select count(*), sum(j.id1), sum(j.id2), sum(s2.id) from (select s0.id id1, s1.id id2 from {cte} s0 positional join {cte} s1) j join {cte} s2 on j.id1 = s2.id'
+    else:
+        frm = ' positional join '.join(side(i) for i in range(k))
     kind = R.randrange(10)
     if kind == 0:
         # Plain count(*) over unfiltered positional join (and chains of 3).
@@ -100,9 +133,20 @@ def norm(v):
     except (ValueError, TypeError): return re.sub(r'(:\d\d\.\d*?)0+$', r'\1', str(v))
 
 
+FIXED = [
+    "WITH c AS (SELECT x FROM a ORDER BY x DESC) SELECT count(*), sum(c2.x) FROM c POSITIONAL JOIN c c2",
+    "WITH c AS (SELECT x FROM a ORDER BY x DESC) SELECT c.x, c2.x FROM c POSITIONAL JOIN c c2",
+    "WITH c AS (SELECT x FROM a ORDER BY x DESC) SELECT count(*), sum(c2.x), sum(c3.x) FROM c POSITIONAL JOIN c c2 POSITIONAL JOIN c c3",
+    "WITH c AS (SELECT x FROM a ORDER BY x DESC) SELECT c.x, c2.x, c3.x FROM c POSITIONAL JOIN c c2 POSITIONAL JOIN c c3",
+    "WITH p AS (SELECT x FROM a), c AS (SELECT x FROM a ORDER BY x DESC) SELECT p.x, c.x FROM p POSITIONAL JOIN c",
+    "WITH p AS (SELECT x FROM a), c AS (SELECT x FROM a ORDER BY x DESC) SELECT c.x, p.x FROM c POSITIONAL JOIN p",
+    "WITH c AS (SELECT x FROM a ORDER BY x DESC) SELECT c.x, c2.x FROM c POSITIONAL JOIN c c2 LIMIT 2 OFFSET 1",
+    "WITH c AS (SELECT x FROM a ORDER BY x DESC LIMIT 3) SELECT c.x, c2.x FROM c POSITIONAL JOIN c c2 LIMIT 2",
+    "WITH c AS (SELECT x FROM a ORDER BY x DESC) SELECT count(*), sum(j.x2), sum(c3.x) FROM (SELECT c.x, c2.x x2 FROM c POSITIONAL JOIN c c2) j JOIN c c3 ON j.x = c3.x",
+]
+
 ok = bad = skipped = 0
-for _ in range(N):
-    q = query()
+for q in FIXED + [query() for _ in range(N)]:
     try: want = sorted([norm(v) for v in r] for r in db.execute(q).fetchall())
     except duckdb.Error: skipped += 1; continue
     p = subprocess.run([BIN, '--no-init', '--folder', ICE_DIR, *os.environ.get('OPTS', '').split(), q], capture_output=True, text=True)

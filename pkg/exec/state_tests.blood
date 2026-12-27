@@ -121,3 +121,110 @@ test "a sum of distinct values that takes several passes may leave 64 bits" {
     // Eight times 2^62.
     assert x.states[0].hi[0] == 2 && x.states[0].lo[0] == 0 && x.states[0].count[0] == 8
 }
+
+/// Builds a table with key column 1 (`Int`, `0..groups`) and text column 2 (`Text`) containing long shared prefixes,
+/// outliers, equal strings, empty strings, NULLs, lengths 0..40 with high bytes (> 127) and embedded NULs.
+/// Returns `(table_id, want_min, want_max)`.
+priv fn min_max_text_table(mut cx: Context, groups: u64, rows: u64, seed: u64) -> (u64, Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>) needs { std.tasks.Tasks } {
+    let t: parquet.StrTable = parquet.StrTable.new()
+    let kcol: Col = Col.new(.Int, 0)
+    let scol: Col = Col.new(.Text, 0)
+    scol.nulls = true
+    scol.valid = Vec.filled<u64>((rows + 63) / 64, 0)
+    let want_min: Vec<Option<Vec<u8>>> = [.None for _ in 0..groups]
+    let want_max: Vec<Option<Vec<u8>>> = [.None for _ in 0..groups]
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for i in 0..rows {
+        let g: u64 = if groups == 1 { 0 } else { (i * 13 + i / 9) % groups }
+        kcol.vals.push(g.to_i64())
+        // Keep the last group all-NULL when `groups > 2`, plus scattered NULLs across groups.
+        if (groups > 2 && g == groups - 1) || i % 23 == 0 {
+            scol.vals.push(0)
+            continue
+        }
+        scol.valid[i >> 6] = scol.valid[i >> 6] | (1u64 << (i & 63))
+        let s: Vec<u8> = []
+        let mode: u64 = rng.below(20)
+        if mode == 0 {
+            if i % 2 == 0 { s = [] } else { s = [0x80u8, 0, rng.below(256).to_u8()] }
+        } else if mode == 1 {
+            // Every length 0..40 with bytes > 127 and embedded NULs, some starting with "http".
+            let len: u64 = i % 41
+            for c in 0..len {
+                s.push(if c < 4 && (i & 1) == 0 { std.bytes.of_str("http")[c] } else if c % 5 == 0 { 0u8 } else if c % 3 == 0 { (128 + rng.below(128)).to_u8() } else { ('a' + rng.below(4).to_u32()).to_u8() })
+            }
+        } else if mode == 2 {
+            // `https://` outlier sharing `"http"` with majority `"http://"`.
+            s = std.bytes.of_str("https://www.shared-prefix-domain-0123456789/path/${g}/${rng.below(4)}")
+        } else {
+            // Long shared prefix (> 40 bytes) to trigger > 64 8-byte ties (`best4` + `stem4` + `tie_text4`).
+            s = std.bytes.of_str("http://www.shared-prefix-domain-0123456789/tail/${g % 7}/${rng.below(8)}/${rng.below(5)}")
+            if mode == 3 { s.push(0u8) }
+            if mode == 4 { s.push(0xc3u8); s.push(0xa9u8) }
+        }
+        scol.vals.push(t.keep(s).to_i64())
+        if want_min[g] is .Some(prev) {
+            if std.slice.cmp<u8>(s, prev) == .Less { want_min[g] = .Some(s.clone()) }
+        } else { want_min[g] = .Some(s.clone()) }
+        if want_max[g] is .Some(prev) {
+            if std.slice.cmp<u8>(s, prev) == .Greater { want_max[g] = .Some(move s) }
+        } else { want_max[g] = .Some(move s) }
+    }
+    let (lined, _) = parquet.StrTable.put_in_line([parquet.StrTable.new(), move t])
+    scol.dict = cx.add_dict(move lined)
+    (cx.add(Rows { n: rows, cols: [move kcol, move scol] }, [1, 2]), move want_min, move want_max)
+}
+
+test "MIN and MAX over texts match exact byte order across group counts, workers, and spill" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        for (groups, rows, workers, limit) in [
+            (1u64, 3_000u64, 1u64, 0u64),
+            (2u64, 4_000u64, 2u64, 0u64),
+            (16u64, 6_000u64, 4u64, 0u64),
+            (128u64, 12_000u64, 4u64, 0u64),
+            (128u64, 12_000u64, 2u64, 196_608u64),
+        ] {
+            let cx: Context = Context.new(workers)
+            if limit > 0 { cx.limit_memory(limit, "/spill") }
+            let (src, want_min, want_max) = min_max_text_table(mut cx, groups, rows, groups * 31 + workers)
+            let res: u64 = run_tables(mut cx, Pipeline {
+                source: .Table { table: src },
+                steps: [],
+                finish: .Aggregate {
+                    keys: [1],
+                    aggs: [
+                        Agg { id: 10, kind: .Min, arg: [Ex.col(2, .Text)] },
+                        Agg { id: 11, kind: .Max, arg: [Ex.col(2, .Text)] },
+                    ],
+                    sets: [],
+                    grouping: [],
+                },
+            })?
+            assert cx.rows(res) == groups
+            let kcol: view Col = cx.stored(res, 1)
+            let mncol: view Col = cx.stored(res, 10)
+            let mxcol: view Col = cx.stored(res, 11)
+            for r in 0..groups {
+                let g: u64 = kcol.vals[r].to_u64()
+                if want_min[g] is .Some(w) {
+                    assert mncol.has(r)
+                    assert cx.dicts[mncol.dict].at(mncol.vals[r].to_u64()) == w
+                } else { assert !mncol.has(r) }
+                if want_max[g] is .Some(w) {
+                    assert mxcol.has(r)
+                    assert cx.dicts[mxcol.dict].at(mxcol.vals[r].to_u64()) == w
+                } else { assert !mxcol.has(r) }
+            }
+        }
+    }
+}
+
+test "State.forget_last clears best and best4 for dropped trailing group" {
+    let spec = StateSpec { kind: .MinText, arg: 0, distinct: false, late: .Some(.Scan(0)), names: .Own(0) }
+    let s: State = State.new(spec)
+    s.grow(2)
+    s.best = [1, 2]
+    s.best4 = [1, 2, 3, 4, 5, 6, 7, 8]
+    s.forget_last(1)
+    assert s.a.len() == 1 && s.best[1] == 0 && s.best4[4] == 0
+}

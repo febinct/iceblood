@@ -1,0 +1,59 @@
+/// Tests for `Batch.tested` and unread-when-tested text filtering in `scan`.
+namespace scan
+
+@derive(Copy)
+priv struct TestedNoop {}
+
+test "filter_column sets Batch.tested only when an exact text test was applied and skips copying unread texts" {
+    let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    let rows: Vec<str> = []
+    let valid: Vec<bool> = []
+    for i in 0..120u64 {
+        valid.push(i % 10 != 0)
+        rows.push(if i % 5 == 0 { "" } else if i % 7 == 0 { "ab_match_$i" } else { "other_$i" })
+    }
+    let chunk: Vec<u8> = tf_plain_str_chunk(rows, valid, true)
+    let cs = parquet.ChunkSpec { codec: .Uncompressed, phys_type: .ByteArray, optional: true, rows: rows.len() }
+    let src = parquet.Source { bytes: chunk, kept: kept }
+
+    // 1. Prefix filter with unread_tested=true and exact=true: skips storing texts and sets Batch.tested[0].
+    {
+        let pfx = tabular.TextRange { lo: std.bytes.of_str("ab"), end: .Some(std.bytes.of_str("ac")) }
+        let col = Column { field_id: 1, name: "s", kind: .Str, loose: true, unread_tested: true, within: [pfx] }
+        let spec = ScanSpec { columns: [col.clone()], ranges: [] }
+        let w = new_worker(spec, TestedNoop {})
+        let cur: Vec<parquet.ColumnCursor> = [parquet.cursor_open(chunk, cs, 0, chunk.len())?]
+        assert test_texts(mut cur[0], col)
+        parquet.sel_all(rows.len(), mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+        let lag: u64 = 0
+        filter_column(mut w, spec, 0, mut cur, .Some(0), src, mut lag, rows.len(), .Whole, true)?
+        assert w.batch.tested[0]
+        assert w.tables[0].len() == 1
+        for i in 0..rows.len() {
+            let live: bool = ((w.batch.sel[i >> 6] >> (i & 63)) & 1) != 0
+            let expect: bool = valid[i] && i % 5 != 0 && i % 7 == 0
+            assert live == expect
+        }
+    }
+
+    // 2. Same column with exact=false: Batch.tested[0] stays false and real strings are kept for the worker filter.
+    {
+        let pfx = tabular.TextRange { lo: std.bytes.of_str("ab"), end: .Some(std.bytes.of_str("ac")) }
+        let col = Column { field_id: 1, name: "s", kind: .Str, loose: true, unread_tested: true, within: [pfx] }
+        let spec = ScanSpec { columns: [col], ranges: [] }
+        let w = new_worker(spec, TestedNoop {})
+        let cur: Vec<parquet.ColumnCursor> = [parquet.cursor_open(chunk, cs, 0, chunk.len())?]
+        parquet.sel_all(rows.len(), mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+        let lag: u64 = 0
+        filter_column(mut w, spec, 0, mut cur, .Some(0), src, mut lag, rows.len(), .Whole, false)?
+        assert !w.batch.tested[0]
+        assert w.tables[0].len() > 2
+        for i in 0..rows.len() {
+            if !valid[i] { continue }
+            let expected_bytes: [u8] = std.bytes.of_str(rows[i])
+            assert w.tables[0].at(w.batch.ids[0][i].to_u64()) == expected_bytes
+        }
+    }
+}
