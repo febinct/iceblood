@@ -57,28 +57,124 @@ pub fn rare_places(needle: [u8]) -> (u64, u64) requires needle.len() > 0 {
     (std.num.min(best.1, next.1), std.num.max(best.1, next.1))
 }
 
+/// Scans `ha` and `hb` 64 bytes at a time from `from` while 64 bytes remain before `stop`, returning
+/// the first offset where any lane matches both `xa` and `yb`, or the offset where scanning stopped.
+/// Kept call-free so SIMD constants stay in registers without spilling across cold verification calls.
+@inline(never)
+@overflow(wrap)
+priv fn scan_rare_64(ha: [u8], hb: [u8], xa: u8, yb: u8, from: u64, stop: u64) -> u64
+    requires stop <= ha.len() && stop <= hb.len()
+{
+    let x: simd<u8, 16> = std.simd.u8x16.splat(xa)
+    let y: simd<u8, 16> = std.simd.u8x16.splat(yb)
+    let ff: simd<u8, 16> = std.simd.u8x16.splat(255u8)
+    let zero: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+    let sa: [u8] = ha[0..stop]
+    let sb: [u8] = hb[0..stop]
+    let i: u64 = from
+    if stop < 64 { return i }
+    let limit: u64 = stop - 64
+    while i <= limit {
+        let m0 = (std.simd.u8x16.load(sa, i) == x) & (std.simd.u8x16.load(sb, i) == y)
+        let m1 = (std.simd.u8x16.load(sa, i + 16) == x) & (std.simd.u8x16.load(sb, i + 16) == y)
+        let m2 = (std.simd.u8x16.load(sa, i + 32) == x) & (std.simd.u8x16.load(sb, i + 32) == y)
+        let m3 = (std.simd.u8x16.load(sa, i + 48) == x) & (std.simd.u8x16.load(sb, i + 48) == y)
+        if std.simd.u8x16.reduce_add(std.simd.u8x16.select((m0 | m1) | (m2 | m3), ff, zero)) != 0u8 { return i }
+        i += 64
+    }
+    i
+}
+
+/// Same as [[scan_rare_64]] for a single rare byte (`a == b`).
+@inline(never)
+@overflow(wrap)
+priv fn scan_one_64(ha: [u8], xa: u8, from: u64, stop: u64) -> u64
+    requires stop <= ha.len()
+{
+    let x: simd<u8, 16> = std.simd.u8x16.splat(xa)
+    let ff: simd<u8, 16> = std.simd.u8x16.splat(255u8)
+    let zero: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+    let sa: [u8] = ha[0..stop]
+    let i: u64 = from
+    if stop < 64 { return i }
+    let limit: u64 = stop - 64
+    while i <= limit {
+        let m0 = std.simd.u8x16.load(sa, i) == x
+        let m1 = std.simd.u8x16.load(sa, i + 16) == x
+        let m2 = std.simd.u8x16.load(sa, i + 32) == x
+        let m3 = std.simd.u8x16.load(sa, i + 48) == x
+        if std.simd.u8x16.reduce_add(std.simd.u8x16.select((m0 | m1) | (m2 | m3), ff, zero)) != 0u8 { return i }
+        i += 64
+    }
+    i
+}
+
+/// Checks candidate matches in the 64-byte window starting at `at`.
+@cold
+@overflow(wrap)
+priv fn verify_rare_64(hay: [u8], ha: [u8], hb: [u8], needle: [u8], xa: u8, yb: u8, at: u64, to: u64) -> Option<u64>
+    requires at + 64 <= ha.len() && at + 64 <= hb.len() && to <= hay.len()
+{
+    let m: u64 = needle.len()
+    let x: simd<u8, 16> = std.simd.u8x16.splat(xa)
+    let y: simd<u8, 16> = std.simd.u8x16.splat(yb)
+    let k: u64 = 0
+    while k < 64 {
+        let hit: u32 = ((std.simd.u8x16.load(ha, at + k) == x) & (std.simd.u8x16.load(hb, at + k) == y)).bitmask()
+        while hit != 0 {
+            let pos: u64 = at + k + std.u64.trailing_zeros(hit.to_u64())
+            if pos + m > to { return .None }
+            if std.slice.eq<u8>(hay[pos..pos + m], needle) { return .Some(pos) }
+            hit &= hit - 1
+        }
+        k += 16
+    }
+    .None
+}
+
 /// The next place from `from` on where `needle` is in `hay` and ends by `to`. Looks for the needle's bytes at
-/// places `a` and `b`, 32 places at a time, also past `to` as long as `hay` goes on.
+/// places `a` and `b`, 64 places at a time, also past `to` as long as `hay` goes on.
 @overflow(wrap)
 pub fn find_rare(hay: [u8], needle: [u8], a: u64, b: u64, from: u64, to: u64) -> Option<u64>
     requires a < needle.len() && b < needle.len() && to <= hay.len()
 {
     let m: u64 = needle.len()
+    if to < m || from > to - m { return .None }
+    let last: u64 = to - m
+    let xa: u8 = needle[a]
+    let yb: u8 = needle[b]
+    let far: u64 = std.num.max(a, b)
+    let avail: u64 = hay.len() - far
+    let ha: [u8] = hay[a..a + avail]
+    let hb: [u8] = hay[b..b + avail]
     let i: u64 = from
-    let x = std.simd.u8x32.splat(needle[a])
-    let y = std.simd.u8x32.splat(needle[b])
-    while i + m <= to && i + 32 + m <= hay.len() {
-        let hit: u32 = ((std.simd.u8x32.load(hay, i + a) == x) & (std.simd.u8x32.load(hay, i + b) == y)).bitmask()
-        while hit != 0 {
-            let at: u64 = i + std.u64.trailing_zeros(hit.to_u64())
-            if at + m > to { return .None }
-            if std.slice.eq<u8>(hay[at..at + m], needle) { return .Some(at) }
-            hit &= hit - 1
+    let stop64: u64 = std.num.min(avail, std.u64.saturating_add(last, 64))
+    while stop64 >= 64 && i <= stop64 - 64 {
+        let hit: u64 = if a == b { scan_one_64(ha, xa, i, stop64) } else { scan_rare_64(ha, hb, xa, yb, i, stop64) }
+        if hit > stop64 - 64 {
+            i = hit
+            break
         }
-        i += 32
+        if verify_rare_64(hay, ha, hb, needle, xa, yb, hit, to) is .Some(pos) { return .Some(pos) }
+        i = hit + 64
     }
-    while i + m <= to {
-        if hay[i + a] == needle[a] && hay[i + b] == needle[b] && std.slice.eq<u8>(hay[i..i + m], needle) { return .Some(i) }
+    if i <= last && avail >= 16 {
+        let x: simd<u8, 16> = std.simd.u8x16.splat(xa)
+        let y: simd<u8, 16> = std.simd.u8x16.splat(yb)
+        let stop16: u64 = std.num.min(avail, std.u64.saturating_add(last, 16))
+        while stop16 >= 16 && i <= stop16 - 16 {
+            let hit: u32 = ((std.simd.u8x16.load(ha, i) == x) & (std.simd.u8x16.load(hb, i) == y)).bitmask()
+            while hit != 0 {
+                let at: u64 = i + std.u64.trailing_zeros(hit.to_u64())
+                if at > last { return .None }
+                if std.slice.eq<u8>(hay[at..at + m], needle) { return .Some(at) }
+                hit &= hit - 1
+            }
+            i += 16
+        }
+    }
+    while i <= last {
+        if ha[i] == xa && hb[i] == yb && std.slice.eq<u8>(hay[i..i + m], needle) { return .Some(i) }
         i += 1
     }
     .None
@@ -344,6 +440,37 @@ priv fn place_empty(next: u64, to: u64, mut empty: bool, mut names: StrTable, mu
     to + 1
 }
 
+/// Numbers the next `n` plain strings at `from` in `src` that hold `what`, leaving the rest as [[NO_ID]].
+/// Pre-fills `out` with [[NO_ID]] so the inner loop skips writing non-matching rows and avoids per-row
+/// option checks while walking string lengths ahead of `next`.
+@overflow(wrap)
+priv fn number_holding(src: [u8], from: u64, n: u64, what: Needle, wanted: [u64], mut next: u64, mut names: StrTable, mut out: [u32]) -> u64 fails { Error }
+    requires n <= out.len()
+{
+    std.slice.fill(mut out[0..n], NO_ID)
+    let p: u64 = from
+    let end: u64 = src.len()
+    let m: u64 = what.bytes.len()
+    let cur: u64 = next
+    let safe: u64 = (cur >> 1) + m
+    for i in 0..n {
+        if end - p < 4 { fail .Truncated }
+        let size: u64 = std.bytes.load_u32_le(src, p).to_u64()
+        p += 4
+        if size > end - p { fail .Truncated }
+        let to: u64 = p + size
+        if to >= safe {
+            if holds_next(what, src, p, to, mut cur) && (wanted.len() == 0 || bitset_test(wanted, i)) {
+                out[i] = if names.loose { names.add(src[p..to]) } else { names.intern(src[p..to]) }
+            }
+            safe = (cur >> 1) + m
+        }
+        p = to
+    }
+    next = cur
+    p
+}
+
 /// Numbers the next `n` strings of a page without a dictionary. Those that `wanted` leaves out, unless it is empty, that
 /// can't be in `among`, fail the cursor's test, don't hold `what`, are past `edge` or, with `filled`, are empty read as [[NO_ID]], and none of their bytes are copied.
 @overflow(wrap)
@@ -379,6 +506,11 @@ priv fn number_plain(mut c: ColumnCursor, file: Source, n: u64, mut names: StrTa
     if wants is .Some(t) { if t is .Spans { heads, .. } && names.loose && !names.measured && among.len() == 0 && what is .None && dull is .None && !(filled && t.wants([])) && edge is .None && !lengths && !c.raw {
         room_to_pick(mut c)
         c.val_at = number_within(src, p, n, t, heads, wanted, mut c.picked, mut c.places, mut names, mut out)?
+        return
+    } }
+    if what is .Some(w) { if !names.measured && among.len() == 0 && edge is .None && wants is .None && !lengths && !c.raw {
+        c.val_at = number_holding(src, p, n, w, wanted, mut next, mut names, mut out)?
+        c.next_match = next
         return
     } }
     // Many columns have empty strings in most rows. All of these rows get the number of the first.
