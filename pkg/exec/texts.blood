@@ -114,11 +114,11 @@ pub fn Worker.store_value(mut w: Worker, d: u64, v: [u8]) -> i64 {
 }
 
 /// Drops the texts of the batch before. Those that another call remembers stay.
-pub fn Worker.next_texts(mut w: Worker, cx: Context) {
+pub fn Worker.next_texts(mut w: Worker, cx: Context, maps: Option<[std.ReadMap]> = .None) {
     // Only now, since the last table of a worker is best left to all cores: the others would wait for it.
     if w.groups.n > w.limit { w.set_aside(cx) }
     w.took = 0
-    if w.forgets { w.forget_texts(cx) }
+    if w.forgets { w.forget_texts(cx, maps) }
     // Elements stay until [[Worker.clear_spread]].
     let spreads: view Vec<Spread> = cx.progs[w.branch].spreads
     for d in 0..w.own.len() { if w.storing[d] == .Never && !spreads.any(|s: Spread| -> bool { s.into.contains(d) }) { w.own[d].next_batch() } }
@@ -164,7 +164,7 @@ priv fn rarely_repeats(asked: u64, known: u64, rows: u64) -> bool {
 /// either, and the merge finds equal ones. It ends with the texts, so that it has each once. A sketch says how many of the
 /// texts stored so far are different, and once the others take too much, all are looked for from then on. DuckDB bounds
 /// lookups to its hash table of 2^17 groups likewise (`RadixHTAdaptivity`).
-priv fn Worker.forget_texts(mut w: Worker, cx: Context) {
+priv fn Worker.forget_texts(mut w: Worker, cx: Context, maps: Option<[std.ReadMap]> = .None) {
     w.forgets = false
     let p: view Prog = cx.progs[w.branch]
     let some: bool = false
@@ -191,7 +191,7 @@ priv fn Worker.forget_texts(mut w: Worker, cx: Context) {
         let short: bool = p.room != std.u64.MAX && cx.gathered.load(.Relaxed) > cx.budget(p) / SHORT_PART
         if if short { more * 2 > seen } else { more * (w.own[d].size() / std.num.max(w.own[d].len(), 1)) > seen * WASTED } {
             // Not while some are in a page that the scan still reads.
-            if w.own[d].awaits_pages() { w.looks = true } else { w.look_for_all(d) }
+            if w.own[d].awaits_pages() { if !w.looks.contains(d) { w.looks.push(d) } } else { w.look_for_all(d, maps) }
         }
     }
     for c in mut w.caches {
@@ -201,12 +201,13 @@ priv fn Worker.forget_texts(mut w: Worker, cx: Context) {
     w.forget_compared()
     let none: Spare = Spare {}
     w.fix(cx, mut none)
+    w.fix_held_consts(p, maps)
 }
 
 /// Looks for the texts of the keys in dictionary `d` among all of them from here on.
-pub fn Worker.look_for_all(mut w: Worker, d: u64) {
+pub fn Worker.look_for_all(mut w: Worker, d: u64, maps: Option<[std.ReadMap]> = .None) {
     w.storing[d] = .Known
-    w.own[d].look_again()
+    w.own[d].look_again(maps)
     w.limit = std.num.max(w.limit, LOCAL_GROUPS)
 }
 
@@ -262,12 +263,12 @@ pub fn Worker.store_made(mut w: Worker, d: u64) -> i64 {
 pub fn Worker.store_lasting(mut w: Worker, d: u64, v: [u8]) -> i64 { if w.storing[d] is .Never { w.own[d].keep(v).to_i64() } else { w.store_value(d, v) } }
 
 /// Stores the strings `ids` of `other` in `into`, whose numbers go to `out`. Those from `lasting` on are of this batch only.
-priv fn store_all(how: Storing, mut into: parquet.StrTable, other: parquet.StrTable, ids: [u64], lasting: u64, mut out: Vec<i64>) {
+priv fn store_all(how: Storing, mut into: parquet.StrTable, other: parquet.StrTable, ids: [u64], lasting: u64, mut out: Vec<i64>, maps: Option<[std.ReadMap]> = .None) {
     match how {
-        .Known | .Keys | .Pairs => into.intern_from(other, ids, mut out),
-        .Unique => into.note_from(other, ids, mut out),
-        .Later | .Loose => into.gather_from(other, ids, mut out),
-        .Never => { for i in ids { out.push((if i < lasting { into.keep(other.at(i)) } else { into.add(other.at(i)) }).to_i64()) } }
+        .Known | .Keys | .Pairs => into.intern_from(other, ids, mut out, maps),
+        .Unique => into.note_from(other, ids, mut out, maps),
+        .Later | .Loose => into.gather_from(other, ids, mut out, maps),
+        .Never => { for i in ids { out.push((if i < lasting { into.keep(other.at_mapped(maps, i)) } else { into.add(other.at_mapped(maps, i)) }).to_i64()) } }
     }
 }
 

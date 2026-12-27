@@ -12,7 +12,7 @@ priv const PIECE_GROUPS: u64 = 32_768
 /// [[parquet.StrTable.unite]]. Equal strings of those `apart` names may keep different numbers.
 /// Those of `counted` ones only get ids to compare, see [[parquet.StrTable.tell_apart]], and their new dictionaries stay empty. If they
 /// are `lazy` too, their tables go to `heaps`. Large ones have no slots if they may be `bare`, see [[parquet.StrTable.index]].
-pub fn Context.adopt_dicts(mut cx: Context, mut ws: Vec<Worker>, used: Vec<bool>, apart: Vec<bool> = [], counted: Vec<bool> = [], lazy: Vec<bool> = [], bare: bool = false) -> (Vec<u64>, Vec<Vec<Vec<i64>>>, Vec<Heaps>) needs { std.tasks.Tasks } {
+pub fn Context.adopt_dicts(mut cx: Context, mut ws: Vec<Worker>, used: Vec<bool>, apart: Vec<bool> = [], counted: Vec<bool> = [], lazy: Vec<bool> = [], bare: bool = false, held_maps: Option<[std.ReadMap]> = .None) -> (Vec<u64>, Vec<Vec<Vec<i64>>>, Vec<Heaps>) needs { std.tasks.Tasks } {
     let place: Vec<u64> = []
     let maps: Vec<Vec<Vec<i64>>> = []
     let heaps: Vec<Heaps> = []
@@ -28,13 +28,13 @@ pub fn Context.adopt_dicts(mut cx: Context, mut ws: Vec<Worker>, used: Vec<bool>
         if d < counted.len() && counted[d] || d < lazy.len() && lazy[d] {
             let later: bool = d < lazy.len() && lazy[d]
             let from: Vec<u64> = if later { starts_among(each) } else { [] }
-            let became: Vec<Vec<i64>> = if later { parquet.StrTable.identify(each) } else { parquet.StrTable.tell_apart(std.mem.take(mut each)) }
+            let became: Vec<Vec<i64>> = if later { parquet.StrTable.identify(each, held_maps) } else { parquet.StrTable.tell_apart(std.mem.take(mut each), held_maps) }
             for k in 0..became.len() { maps[k].push(std.mem.replace<Vec<i64>>(mut became[k], [])) }
             place.push(cx.add_dict(parquet.StrTable.new()))
             if later { heaps.push(Heaps { place: place[d], from: move from, tables: move each }) }
             continue
         }
-        let (all, became) = if d < apart.len() && apart[d] { parquet.StrTable.line_up(move each) } else if bare { parquet.StrTable.unite_bare(move each) } else { parquet.StrTable.unite(move each, true) }
+        let (all, became) = if d < apart.len() && apart[d] { parquet.StrTable.line_up(move each, held_maps) } else if bare { parquet.StrTable.unite_bare(move each, held_maps) } else { parquet.StrTable.unite(move each, true, held_maps) }
         let became: Vec<Vec<i64>> = move became
         for k in 0..became.len() { maps[k].push(std.mem.replace<Vec<i64>>(mut became[k], [])) }
         place.push(cx.add_dict(move all))
@@ -1413,7 +1413,7 @@ pub fn counted_dicts(p: Prog, used: Vec<bool>) -> Vec<bool> {
 }
 
 /// The table of what an `Aggregate` gathered.
-pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 needs { std.tasks.Tasks } fails { Error } {
+pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>, held_maps: Option<[std.ReadMap]> = .None) -> u64 needs { std.tasks.Tasks } fails { Error } {
     let ws: Vec<Worker> = move all
     let nw: u64 = ws.len()
     let open_groups: u64 = 0
@@ -1433,18 +1433,19 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
     if p.best is .Some(b) { if b.guards.len() > 0 {
         p.best = if all_safe(p, ws) { .Some(BestGroups { guards: [], ..b.clone() }) } else { .None }
     } }
-    drop_bounded(p, mut ws, used)
+    drop_bounded(p, mut ws, used, held_maps)
     let lazy: Vec<bool> = lazy_dicts(cx, p, ws, used)
-    if p.held is .Some((_, d)) { if !lazy[d] {
-        if ws.any(|w: Worker| -> bool { w.holds_pages(p) }) {
-            std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, nw), 1, |_: u64, mut some: [Worker]| { some[0].end_holding() })
+    if p.held.any(|h: (u64, u64)| -> bool { !lazy[h.1] }) {
+        let needs_flatten: bool = ws.any(|w: Worker| -> bool { p.held.any(|h: (u64, u64)| -> bool { !lazy[h.1] && (w.own[h.1].holds || w.own[h.1].has_mapped()) }) })
+        if nw > 1 && needs_flatten {
+            std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, nw), 1, |_: u64, mut some: [Worker]| { some[0].end_holding_some(p.held, lazy, held_maps) })
         } else {
-            for w in mut ws { w.end_holding() }
+            for w in mut ws { w.end_holding_some(p.held, lazy, held_maps) }
         }
-    } }
+    }
     for w in mut ws { while w.spent.try_pop() is .Some(x) { cx.spent.push(move x) } }
     let led: Vec<bool> = losing_dicts(ws, led_dicts(p, used))
-    let (place, maps, heaps) = cx.adopt_dicts(mut ws, used, led, counted_dicts(p, used), lazy, true)
+    let (place, maps, heaps) = cx.adopt_dicts(mut ws, used, led, counted_dicts(p, used), lazy, true, held_maps)
     p.heaps = move heaps
     let specs: Vec<StateSpec> = []
     for s in p.states { specs.push(StateSpec { names: if s.names is .None { .None } else { .Shared(context_dict(s.names, place)) }, ..s.clone() }) }
@@ -1475,7 +1476,7 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
     for x in parts { if x.loose { loose += x.n } }
     let by_pairs: bool = counts_pairs(specs)
     if parts.len() == 1 && sets.len() == 0 && !distinct && loose == 0 {
-        shares.push(cx.share(p, mut parts[0], .None, place))
+        shares.push(cx.share(p, mut parts[0], .None, place, held_maps))
     } else if sets.len() > 0 && nk > 0 && total > SPLIT_GROUPS && !distinct {
         shares = cx.merge_sets(p, mut parts, specs, total, place)
     } else {
@@ -1544,7 +1545,7 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
                 if x.n == 0 && (nk == 0 || (sets.len() > 0 && sets[k].len() == 0)) { x = empty_group(specs, nk) }
                 ready.push(Ready { set: k, part: move x, share: Share { n: 0, cols: [], error: .None } })
             }
-            std.tasks.par_for_chunks_mut<Ready>(mut ready.slice_mut(0, ready.len()), 1, |_k: u64, mut some: [Ready]| { ready_share(c, p, mut some[0], packing, place) })
+            std.tasks.par_for_chunks_mut<Ready>(mut ready.slice_mut(0, ready.len()), 1, |_k: u64, mut some: [Ready]| { ready_share(c, p, mut some[0], packing, place, held_maps) })
             for x in move ready { shares.push(std.mem.replace<Share>(mut x.share, Share { n: 0, cols: [], error: .None })) }
         } else if passes > 1 {
             let jobs: Vec<u64> = [k for k in 0..merges * passes]
@@ -1560,7 +1561,7 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
             })
             for k in 0..merges {
                 let set: Option<view Vec<u64>> = if sets.len() > 0 { .Some(sets[k]) } else { .None }
-                shares.push(c.share(p, mut made[k * passes], set, place))
+                shares.push(c.share(p, mut made[k * passes], set, place, held_maps))
             }
         } else {
             let pair_starts: Vec<Vec<Vec<u64>>> = if distinct && pieces > 1 { split_pairs(cx, mut parts, specs, pieces) } else { [] }
@@ -1569,10 +1570,10 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
             // The least count of the first groups of the pieces that are merged so far.
             let bar: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
             shares = if jobs.len() <= 1 {
-                [merge_share_job(c, p, parts, whole, alone, sets, specs, place, pair_starts, packing, ranges, late, bar, merges, pieces, width, nk, k) for k in jobs]
+                [merge_share_job(c, p, parts, whole, alone, sets, specs, place, held_maps, pair_starts, packing, ranges, late, bar, merges, pieces, width, nk, k) for k in jobs]
             } else {
                 std.tasks.par_map_dynamic<u64, Share>(jobs, 1, |k: u64| -> Share {
-                    merge_share_job(c, p, parts, whole, alone, sets, specs, place, pair_starts, packing, ranges, late, bar, merges, pieces, width, nk, k)
+                    merge_share_job(c, p, parts, whole, alone, sets, specs, place, held_maps, pair_starts, packing, ranges, late, bar, merges, pieces, width, nk, k)
                 })
             }
         }
@@ -1596,7 +1597,7 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
     out.cols = concat(move all, p.out_ids.len())
     for d in 0..led.len() { if led[d] { cx.settle_winners(mut out, place[d]) } }
     let heaps: Vec<Heaps> = std.mem.replace<Vec<Heaps>>(mut p.heaps, [])
-    for h in move heaps { cx.name_best(move h, mut out) }
+    for h in move heaps { cx.name_best(move h, mut out, held_maps) }
     forget_texts(p, mut out.cols)
     cx.add(move out, p.out_ids)
 }
@@ -1611,18 +1612,18 @@ priv fn merge_pair_job(c: Context, p: Prog, parts: Vec<Part>, sets: Vec<Vec<u64>
 
 priv fn merge_share_job(
     c: Context, p: Prog, parts: Vec<Part>, whole: Vec<Part>, alone: Vec<(u64, u64, u64)>, sets: Vec<Vec<u64>>, specs: Vec<StateSpec>, place: Vec<u64>,
-    pair_starts: Vec<Vec<Vec<u64>>>, packing: Option<Packing>, ranges: Option<Ranges>, late: Vec<bool>, bar: std.sync.Atomic<i64>, merges: u64, pieces: u64, width: u64, nk: u64, k: u64,
+    held_maps: Option<[std.ReadMap]>, pair_starts: Vec<Vec<Vec<u64>>>, packing: Option<Packing>, ranges: Option<Ranges>, late: Vec<bool>, bar: std.sync.Atomic<i64>, merges: u64, pieces: u64, width: u64, nk: u64, k: u64,
 ) -> Share {
     if k >= merges {
         let q: u64 = k - merges
         if q >= parts.len() {
             let (of, from, to) = alone[q - parts.len()]
             let x: Part = whole[of].part_of(p, from, to) catch { e => { return Share { n: 0, cols: [], error: .Some(e.clone()) } } }
-            return c.share(p, mut x, .None, place)
+            return c.share(p, mut x, .None, place, held_maps)
         }
         let x: Part = parts[q].part_of(p, parts[q].starts[pieces], parts[q].starts[pieces + 1]) catch { e => { return Share { n: 0, cols: [], error: .Some(e.clone()) } } }
         if packing is .Some(g) { g.unpack_keys(mut x) }
-        return c.share(p, mut x, .None, place)
+        return c.share(p, mut x, .None, place, held_maps)
     }
     let set: Option<view Vec<u64>> = if sets.len() > 0 { .Some(sets[k]) } else { .None }
     let ps: Option<view Vec<Vec<Vec<u64>>>> = if pair_starts.len() > 0 { .Some(pair_starts) } else { .None }
@@ -1632,7 +1633,7 @@ priv fn merge_share_job(
     if packing is .Some(g) { g.unpack_keys(mut x) }
     // Without keys there is a row even when there was none to read.
     if x.n == 0 && (nk == 0 || (sets.len() > 0 && sets[k].len() == 0)) { x = empty_group(specs, nk) }
-    c.share(p, mut x, set, place)
+    c.share(p, mut x, set, place, held_maps)
 }
 
 /// Turns text keys that nothing above reads into numbers. Their texts are gone, and what is left tells equal ones and nulls.
@@ -1654,8 +1655,8 @@ priv fn empty_group(specs: Vec<StateSpec>, nk: u64) -> Part {
 }
 
 /// Final groups as columns.
-pub fn Context.share(cx: Context, p: Prog, mut x: Part, set: Option<view Vec<u64>>, place: Vec<u64>) -> Share {
-    let cols: Vec<Col> = cx.group_columns(p, mut x, set, .None, place) catch { e => { return Share { n: 0, cols: [], error: .Some(e.clone()) } } }
+pub fn Context.share(cx: Context, p: Prog, mut x: Part, set: Option<view Vec<u64>>, place: Vec<u64>, maps: Option<[std.ReadMap]> = .None) -> Share {
+    let cols: Vec<Col> = cx.group_columns(p, mut x, set, .None, place, maps) catch { e => { return Share { n: 0, cols: [], error: .Some(e.clone()) } } }
     Share { n: x.n, cols: move cols, error: .None }
 }
 
@@ -1765,7 +1766,7 @@ pub fn Part.left_of(x: Part, p: Prog, from: u64, to: u64) -> Option<Vec<u32>> fa
 }
 
 /// Leaves out the groups that a filter on their aggregates or a limit is going to drop, so that their columns needn't be made.
-priv fn Context.leave_out(cx: Context, p: Prog, mut x: Part, own: Option<view Vec<parquet.StrTable>>, place: Vec<u64>) fails { Error } {
+priv fn Context.leave_out(cx: Context, p: Prog, mut x: Part, own: Option<view Vec<parquet.StrTable>>, place: Vec<u64>, maps: Option<[std.ReadMap]> = .None) fails { Error } {
     if !p.states.any(|s: StateSpec| -> bool { s.distinct }) {
         for a in p.aggs {
             if x.n == 0 { return }
@@ -1773,7 +1774,7 @@ priv fn Context.leave_out(cx: Context, p: Prog, mut x: Part, own: Option<view Ve
         }
         if x.matched(p, 0, x.n) is .Some(at) { x = x.choose(at) }
     }
-    if cx.wanted_first(p, x, own, place)? is .Some(at) { x = x.choose(at) }
+    if cx.wanted_first(p, x, own, place, maps)? is .Some(at) { x = x.choose(at) }
 }
 
 /// Groups `from..to` alone, but for those that [[leave_out]] would drop by the first aggregate it can.
@@ -1785,9 +1786,9 @@ priv fn Part.part_of(x: Part, p: Prog, from: u64, to: u64) -> Part fails { Error
 /// The result's columns for some final groups, whose keys they take over. The strings of keys are in `own`, if it's given, else in the context's
 /// dictionaries.
 @overflow(wrap)
-pub fn Context.group_columns(cx: Context, p: Prog, mut x: Part, set: Option<view Vec<u64>>, own: Option<view Vec<parquet.StrTable>>, place: Vec<u64>) -> Vec<Col> fails { Error } {
+pub fn Context.group_columns(cx: Context, p: Prog, mut x: Part, set: Option<view Vec<u64>>, own: Option<view Vec<parquet.StrTable>>, place: Vec<u64>, maps: Option<[std.ReadMap]> = .None) -> Vec<Col> fails { Error } {
     cx.add_found(p, mut x, set, own, place)
-    cx.leave_out(p, mut x, own, place)?
+    cx.leave_out(p, mut x, own, place, maps)?
     let n: u64 = x.n
     let cols: Vec<Col> = []
     for i in 0..p.keys.len() {

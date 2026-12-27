@@ -14,57 +14,97 @@ pub fn cursor_lend_ids(mut c: ColumnCursor, file: Source, n: u64, mut names: Str
     }
     let rows: u64 = cursor_segment(mut c, file, n)?
     let words: [u64; 64] = [0u64; 64]
-    if !lends(c) || rows < n && (c.out is .None || !all_wanted(sel, 0, n)) { return cursor_read_some_ids(mut c, file, n, mut names, mut out, sel, [])? }
+    if !lends(c) || rows < n && (c.out is .None && c.out_mapped is .None || !all_wanted(sel, 0, n)) { return cursor_read_some_ids(mut c, file, n, mut names, mut out, sel, [])? }
     let at: u64 = 0
+    let maps: Option<[std.ReadMap]> = if file.pinned is .Some(p) { p.maps } else { .None }
     loop {
         let nn: u64 = cursor_non_null(c, rows)
         let some: bool = rows == n && wanted_values(c, sel, 0, n, mut words)
         let (before, split): (u64, u64) = (names.places.len(), names.splits.len())
+        let mapped: Option<MappedPage> = c.out_mapped
+        let src: [u8] = if mapped is .Some(_) { page_bytes(false, [], file, c.pin) } else { c.sc.page_buf }
         // A page from the cache isn't in the processor's caches yet.
-        if c.out is .Some(_) { c.warmth += warm(c.sc.page_buf, c.val_at, c.val_at + std.num.min((c.val_end - c.val_at) / std.num.max(c.page_left, 1) * rows, c.val_end - c.val_at)) }
-        c.val_at = place_strings(c.sc.page_buf[0..c.val_end], c.val_at, nn, if some { words[0..64] } else { words[0..0] }, names.kept, mut names.places, mut out[at..at + rows])?
+        if c.out is .Some(_) || mapped is .Some(_) { c.warmth += warm(src, c.val_at, c.val_at + std.num.min((c.val_end - c.val_at) / std.num.max(c.page_left, 1) * rows, c.val_end - c.val_at)) }
+        c.val_at = place_strings(src[0..c.val_end], c.val_at, nn, if some { words[0..64] } else { words[0..0] }, names.kept, mut names.places, mut out[at..at + rows])?
         if split > 0 { for i in before..names.places.len() { names.places[i] = names.places[i] | split << PLACE_BITS } }
         if !c.all_valid { spread_ids(c.sc.def_bits, c.page_row, nn, rows, mut out[at..at + rows]) }
-        if c.out is .Some(h) { names.lent_pages.push((c.file, h)) }
+        if c.out is .Some(h) { names.lent_pages.push((c.file, h)) } else if mapped is .Some(mp) { names.lent_pages.push((c.file, mp.home)) }
         cursor_advance(mut c, rows)
         at += rows
         if at == n { break }
         // The rest of the batch is on the next page.
         rows = cursor_segment(mut c, file, n - at)?
-        let .Some(last) = take_done(mut c, names.lent_pages[split].1) else { fail .InvalidPage }
-        names.splits.push(Split { bytes: last.bytes })
-        if !lends(c) || c.out is .None {
-            copy_lent(mut names)
-            for k in 0..names.splits.len() { c.done.push(HeldPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, bytes: std.mem.take(mut names.splits[k].bytes) }) }
+        if mapped is .Some(mp) {
+            let .Some(_) = take_done_mapped(mut c, mp.home) else { fail .InvalidPage }
+            let slot: u32 = names.mapped_spans.len().to_u32()
+            names.mapped_spans.push((mp.map, mp.at, mp.len))
+            names.splits.push(Split { map_slot: slot })
+        } else {
+            let .Some(last) = take_done(mut c, names.lent_pages[split].1) else { fail .InvalidPage }
+            names.splits.push(Split { bytes: last.bytes })
+        }
+        if !lends(c) || c.out is .None && c.out_mapped is .None {
+            copy_lent(mut names, maps)
+            for k in 0..names.splits.len() {
+                let slot: u32 = names.splits[k].map_slot
+                if slot != NO_SPLIT {
+                    let (m, off, len): (u64, u64, u64) = names.mapped_spans[slot.to_u64()]
+                    c.done_mapped.push(MappedPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, map: m, at: off, len: len })
+                } else {
+                    c.done.push(HeldPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, bytes: std.mem.take(mut names.splits[k].bytes) })
+                }
+            }
             names.splits.clear()
+            names.mapped_spans.clear()
             names.lent_pages.clear()
             return cursor_read_some_ids(mut c, file, n - at, mut names, mut out[at..n], [], [])?
         }
     }
-    names.splits.push(Split { bytes: std.mem.take(mut c.sc.page_buf) })
+    if c.out_mapped is .Some(mp) {
+        let slot: u32 = names.mapped_spans.len().to_u32()
+        names.mapped_spans.push((mp.map, mp.at, mp.len))
+        names.splits.push(Split { map_slot: slot })
+    } else { names.splits.push(Split { bytes: std.mem.take(mut c.sc.page_buf) }) }
 }
 
-/// Whether the cursor is on a page of long plain strings in its own buffer.
-priv fn lends(c: ColumnCursor) -> bool { c.mode == .Plain && c.in_buf && c.val_end - c.val_at > c.page_left * SHORT_COPIED }
+/// Whether the cursor is on a page of long plain strings in its own buffer or a kept shared mapping.
+priv fn lends(c: ColumnCursor) -> bool { c.mode == .Plain && (c.in_buf || c.out_mapped is .Some(_)) && c.val_end - c.val_at > c.page_left * SHORT_COPIED }
 
 /// Copies the strings of the batch that are in pages into the table, for a batch that ends on another kind of page.
-priv fn copy_lent(mut names: StrTable) {
+priv fn copy_lent(mut names: StrTable, maps: Option<[std.ReadMap]>) {
     // Each keeps its number, which counts on from the strings that stay.
     let places: Vec<u64> = std.mem.take(mut names.places)
     for x in places {
-        names.bytes.push_bytes(text_at(names.splits[x >> PLACE_BITS].bytes, x & PLACE_MASK))
+        let k: u64 = x >> PLACE_BITS
+        let slot: u32 = names.splits[k].map_slot
+        let buf: [u8] = if slot != NO_SPLIT {
+            let (m, at, len): (u64, u64, u64) = names.mapped_spans[slot.to_u64()]
+            let .Some(ms) = maps else { assert false; return }
+            assert m < ms.len()
+            ms[m].view_of()[at..at + len]
+        } else { names.splits[k].bytes }
+        names.bytes.push_bytes(text_at(buf, x & PLACE_MASK))
         names.ends.push(names.bytes.len())
     }
 }
 
 /// Ends the batch of [[cursor_lend_ids]]: `names` loses the strings that it had only for that batch, and `c` gets its page again. Pages that
-/// it is done with wait for [[cursor_done_pages]].
+/// it is done with wait for [[cursor_done_pages]] or [[cursor_done_mapped]].
 pub fn cursor_take_back(mut c: ColumnCursor, mut names: StrTable) {
     if !names.copied || names.splits.len() == 0 { return }
     let last: u64 = names.splits.len() - 1
-    for k in 0..last { c.done.push(HeldPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, bytes: std.mem.take(mut names.splits[k].bytes) }) }
-    c.sc.page_buf = std.mem.take(mut names.splits[last].bytes)
+    for k in 0..last {
+        let slot: u32 = names.splits[k].map_slot
+        if slot != NO_SPLIT {
+            let (m, off, len): (u64, u64, u64) = names.mapped_spans[slot.to_u64()]
+            c.done_mapped.push(MappedPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, map: m, at: off, len: len })
+        } else {
+            c.done.push(HeldPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, bytes: std.mem.take(mut names.splits[k].bytes) })
+        }
+    }
+    if names.splits[last].map_slot == NO_SPLIT { c.sc.page_buf = std.mem.take(mut names.splits[last].bytes) }
     names.splits.clear()
+    names.mapped_spans.clear()
     names.places.clear()
     names.lent_pages.clear()
 }

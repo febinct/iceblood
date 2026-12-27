@@ -387,11 +387,11 @@ priv fn Worker.best_leaders(w: Worker, from: Shares, move at: Vec<(u64, u64)>, m
     kept
 }
 
-priv fn fetch_worker_leaders(p: Prog, w: Worker, from: Shares, most: u64, want: u64) -> Fetched {
+priv fn fetch_worker_leaders(p: Prog, w: Worker, from: Shares, most: u64, want: u64, maps: Option<[std.ReadMap]>) -> Fetched {
     let f = Fetched { at: w.best_leaders(from, w.leaders(most), std.num.max(want, SHARE_LEADERS)), keys: [], ends: [], hashes: [] }
     let key: Vec<u8> = []
     for (q, i) in f.at {
-        w.put_key(p, q, i, mut key)
+        w.put_key(p, q, i, mut key, maps)
         f.hashes.push(parquet.hash_string(key))
         f.keys.push_bytes(key)
         f.ends.push(f.keys.len())
@@ -419,13 +419,13 @@ priv fn meet_leader_share(ws: Vec<Worker>, found: Vec<Fetched>, from: Shares, sh
 
 /// The first groups of all tables with the shares that they have where they are among the first ones. One table only has a part of a frequent key's
 /// rows, and a different one each time, so none of them tells how much its first groups have.
-priv fn find_leaders(p: Prog, ws: Vec<Worker>, from: Shares, want: u64, parts: u64) -> Leaders needs { std.tasks.Tasks } {
+priv fn find_leaders(p: Prog, ws: Vec<Worker>, from: Shares, want: u64, parts: u64, maps: Option<[std.ReadMap]> = .None) -> Leaders needs { std.tasks.Tasks } {
     let most: u64 = std.num.min(want, std.num.max(ADDED_LEADERS / parts, 1))
     // Each key is a few reads from memory that no cache holds, so workers fetch them when there are many.
     let found: Vec<Fetched> = if parts * most <= 256 {
-        [fetch_worker_leaders(p, w, from, most, want) for w in ws]
+        [fetch_worker_leaders(p, w, from, most, want, maps) for w in ws]
     } else {
-        std.tasks.par_map<Worker, Fetched>(ws, |w: Worker| -> Fetched { fetch_worker_leaders(p, w, from, most, want) })
+        std.tasks.par_map<Worker, Fetched>(ws, |w: Worker| -> Fetched { fetch_worker_leaders(p, w, from, most, want, maps) })
     }
     let total: u64 = 0
     for f in found { total += f.at.len() }
@@ -460,7 +460,7 @@ priv fn find_leaders(p: Prog, ws: Vec<Worker>, from: Shares, want: u64, parts: u
 }
 
 /// The key of group `i` of part `q` as bytes that no other key has, whoever's dictionary its strings are in.
-priv fn Worker.put_key(w: Worker, p: Prog, q: u64, i: u64, mut out: Vec<u8>) {
+priv fn Worker.put_key(w: Worker, p: Prog, q: u64, i: u64, mut out: Vec<u8>, maps: Option<[std.ReadMap]> = .None) {
     out.clear()
     let x: view Part = w.parts[q]
     for k in 0..x.keys.len() {
@@ -471,7 +471,7 @@ priv fn Worker.put_key(w: Worker, p: Prog, q: u64, i: u64, mut out: Vec<u8>) {
         let v: i64 = x.keys[k][i]
         out.push(1)
         if p.meta[p.outs[k].to_u64()].names is .Own(d) {
-            let s: [u8] = w.own[d].at(v.to_u64())
+            let s: [u8] = w.own[d].at_mapped(maps, v.to_u64())
             put_eight(mut out, s.len().to_i64())
             out.push_bytes(s)
         } else { put_eight(mut out, v) }
@@ -482,7 +482,7 @@ priv fn put_eight(mut out: Vec<u8>, v: i64) { for b in 0..8i64 { out.push(((v >>
 
 /// A count that `want` groups are sure to reach: `leaders` with their shares in all tables, which are found by their
 /// `bins`. A share that is missed only lowers it.
-priv fn leaders_floor(p: Prog, ws: Vec<Worker>, from: Shares, leaders: Leaders, jobs: Vec<TableRun>, bins: Vec<Vec<u32>>, bits: u64, want: u64) -> i64 needs { std.tasks.Tasks } {
+priv fn leaders_floor(p: Prog, ws: Vec<Worker>, from: Shares, leaders: Leaders, jobs: Vec<TableRun>, bins: Vec<Vec<u32>>, bits: u64, want: u64, maps: Option<[std.ReadMap]> = .None) -> i64 needs { std.tasks.Tasks } {
     let keys: view parquet.StrTable = leaders.keys
     let marks: Vec<u64> = Vec.filled<u64>((1u64 << bits) / 64 + 1, 0)
     // The first stretch of each table.
@@ -494,10 +494,10 @@ priv fn leaders_floor(p: Prog, ws: Vec<Worker>, from: Shares, leaders: Leaders, 
     }
     if keys.len() < want { return 0 }
     let found: Vec<Vec<(u64, i64)>> = if jobs.len() <= 1 {
-        [leader_hits(p, ws, from, keys, jobs[i], bins[i], marks) for i in 0..jobs.len()]
+        [leader_hits(p, ws, from, keys, jobs[i], bins[i], marks, maps) for i in 0..jobs.len()]
     } else {
         let each: Vec<u64> = [i for i in 0..jobs.len()]
-        std.tasks.par_map_dynamic<u64, Vec<(u64, i64)>>(each, 1, |i: u64| -> Vec<(u64, i64)> { leader_hits(p, ws, from, keys, jobs[i], bins[i], marks) })
+        std.tasks.par_map_dynamic<u64, Vec<(u64, i64)>>(each, 1, |i: u64| -> Vec<(u64, i64)> { leader_hits(p, ws, from, keys, jobs[i], bins[i], marks, maps) })
     }
     let all: Vec<i64> = Vec.filled<i64>(keys.len(), 0)
     for mine in found { for (g, v) in mine { all[g] = std.i64.saturating_add(all[g], v) } }
@@ -505,13 +505,13 @@ priv fn leaders_floor(p: Prog, ws: Vec<Worker>, from: Shares, leaders: Leaders, 
 }
 
 /// Shares of `keys` found in stretch `j` whose bins are marked.
-priv fn leader_hits(p: Prog, ws: Vec<Worker>, from: Shares, keys: parquet.StrTable, j: TableRun, bin: Vec<u32>, marks: Vec<u64>) -> Vec<(u64, i64)> {
+priv fn leader_hits(p: Prog, ws: Vec<Worker>, from: Shares, keys: parquet.StrTable, j: TableRun, bin: Vec<u32>, marks: Vec<u64>, maps: Option<[std.ReadMap]>) -> Vec<(u64, i64)> {
     let mine: Vec<(u64, i64)> = []
     let some: Vec<u8> = []
     let xs: [i64] = ws[j.worker].parts[j.part].shares(from)
     for e in in_marked(bin, marks) {
         let g: u64 = j.from + e.to_u64()
-        ws[j.worker].put_key(p, j.part, g, mut some)
+        ws[j.worker].put_key(p, j.part, g, mut some, maps)
         if keys.find(some) is .Some(at) { mine.push((at.to_u64(), xs[g])) }
     }
     mine
@@ -633,7 +633,7 @@ priv fn bin_bits(groups: u64, total: u64, floor: u64, want: u64, has_least: bool
 }
 
 /// Drops the groups of all workers that the bounds rule out, and the strings that only they had.
-priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.tasks.Tasks } {
+priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>, maps: Option<[std.ReadMap]> = .None) needs { std.tasks.Tasks } {
     if p.sets_of.len() > 0 || p.outs.len() == 0 { return }
     let .Some((from, least)) = p.decider() else { return }
     let (groups, parts): (u64, u64) = (0, 0)
@@ -679,7 +679,7 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
         likely = std.i64.saturating_add(likely, f.floor)
     }
     let looks: bool = least is .None && !(from is .Pairs(_)) && want * 2 <= MOST_LEADERS
-    let leaders: Leaders = if looks { find_leaders(p, ws, from, want, parts) } else { Leaders { at: [], keys: parquet.StrTable.new(), floor: 0 } }
+    let leaders: Leaders = if looks { find_leaders(p, ws, from, want, parts, maps) } else { Leaders { at: [], keys: parquet.StrTable.new(), floor: 0 } }
     floor = std.num.max(floor, leaders.floor)
     if !looks { likely = floor }
     // By what is sure: the floors of the workers may add up to far more than any group has.
@@ -731,7 +731,7 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
     }
     // By Markov's inequality, at most `total / floor` bins can reach `floor`; skip the second pass when that bound is already small.
     if looks && (floor <= 0 || total / floor.to_u64() > std.num.max(std.u64.saturating_mul(want, 16), 256)) {
-        floor = std.num.max(floor, leaders_floor(p, ws, from, leaders, jobs, bins, bits, want))
+        floor = std.num.max(floor, leaders_floor(p, ws, from, leaders, jobs, bins, bits, want, maps))
     }
     if floor.to_u64() <= mean + mean / 2 { return }
     // A full bin may hold any number.
@@ -796,7 +796,7 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
     }
     std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_k: u64, mut some: [Worker]| {
         some[0].drop_empty()
-        for d in 0..used.len() { if anew[d] { some[0].keep_strings(p, d) } }
+        for d in 0..used.len() { if anew[d] { some[0].keep_strings(p, d, maps) } }
     })
 }
 
@@ -873,34 +873,78 @@ priv fn reaching_into(bins: [u32], live: [u64], first: u64, mut out: Vec<u32>) {
 /// So many times more strings than groups are left make a new dictionary for those worth it.
 priv const STRINGS_LEFT: u64 = 4
 
-/// The column of plain texts that is a grouping key as it is, of groups of which only the first by a count or sum are wanted: then nearly all
-/// texts are dropped before anybody reads them again.
-pub fn find_held(p: Prog) -> Option<(u64, u64)> {
-    if p.sets_of.len() > 0 || p.calls.len() != 1 || p.decider() is .None { return .None }
+/// The columns of plain texts that are grouping keys as they are (or through `CASE`/`COALESCE` with constants and nulls),
+/// of groups of which only the first by a count or sum are wanted: then nearly all texts are dropped before anybody reads them again.
+pub fn find_held(p: Prog) -> Vec<(u64, u64)> {
+    if p.sets_of.len() > 0 || p.decider() is .None { return [] }
     // Joins and lists make rows between batches, when strings in a page that the scan still reads can't be read.
-    if p.joins.len() > 0 || p.spreads.len() > 0 || p.lambdas.len() > 0 || p.trees.len() > 0 || p.states.any(|s: StateSpec| -> bool { s.distinct }) { return .None }
-    let call: view TextCall = p.calls[0]
-    if !(call.op is .Copy) || call.args.len() != 1 || p.states.any(|s: StateSpec| -> bool { s.names == .Own(call.out) }) { return .None }
-    if !p.outs.any(|r: u32| -> bool { p.meta[r.to_u64()].names == .Own(call.out) }) { return .None }
-    if call.args[0].names is .Scan(c) { .Some((c, call.out)) } else { .None }
+    if p.joins.len() > 0 || p.spreads.len() > 0 || p.lambdas.len() > 0 || p.trees.len() > 0 || p.states.any(|s: StateSpec| -> bool { s.distinct }) { return [] }
+    let how: Vec<Storing> = storing(p)
+    let out: Vec<(u64, u64)> = []
+    for d in 0..p.owns {
+        if how[d] != .Keys { continue }
+        if p.states.any(|s: StateSpec| -> bool { s.names == .Own(d) }) { continue }
+        if !p.outs.any(|r: u32| -> bool { p.meta[r.to_u64()].names == .Own(d) }) { continue }
+        if p.fixed.any(|f: Fixed| -> bool { p.meta[f.reg.to_u64()].names == .Own(d) }) { continue }
+        if p.calls.any(|call: TextCall| -> bool { call.args.any(|a: TextArg| -> bool { a.names == .Own(d) }) }) { continue }
+        if p.ins.any(|ins: Ins| -> bool { ins.op is .Head(_) | .Pack { .. } | .Slot { .. } && ins.args.any(|r: u32| -> bool { p.meta[r.to_u64()].names == .Own(d) }) }) { continue }
+        let col: Option<u64> = .None
+        let ok: bool = for call in p.calls {
+            if call.out != d { continue }
+            if !(call.op is .Copy) || call.args.len() != 1 { break false }
+            match call.args[0].names {
+                .Scan(c) => {
+                    if col is .Some(prev) {
+                        if prev != c { break false }
+                    } else { col = .Some(c) }
+                }
+                .Own(_) => {
+                    let .Some(r) = call.args[0].reg else { break false }
+                    if !p.fixed.any(|f: Fixed| -> bool { f.reg == r && f.s is .Some(_) }) { break false }
+                }
+                _ => { break false }
+            }
+        } else { true }
+        if !ok { continue }
+        let .Some(c) = col else { continue }
+        if out.any(|h: (u64, u64)| -> bool { h.0 == c }) { continue }
+        out.push((c, d))
+    }
+    out
+}
+
+/// The worker dictionary that holds pages of scan column `col`, if any.
+pub fn Prog.held_dict(p: Prog, col: u64) -> Option<u64> {
+    for (c, d) in p.held { if c == col { return .Some(d) } }
+    .None
 }
 
 /// Whether strings are in a page that the scan still reads.
-pub fn Worker.awaits_pages(w: Worker, p: Prog) -> bool { if p.held is .Some((_, d)) { w.own[d].awaits_pages() } else { false } }
+pub fn Worker.awaits_pages(w: Worker, p: Prog) -> bool { p.held.any(|h: (u64, u64)| -> bool { w.own[h.1].awaits_pages() }) }
 
 /// Whether the worker's keys are in pages.
-pub fn Worker.holds_pages(w: Worker, p: Prog) -> bool { if p.held is .Some((_, d)) { w.own[d].holds } else { false } }
+pub fn Worker.holds_pages(w: Worker, p: Prog) -> bool { p.held.any(|h: (u64, u64)| -> bool { w.own[h.1].holds }) }
 
 /// Copies the strings that are left out of the pages, before the merge goes through them in no order.
-pub fn Worker.end_holding(mut w: Worker) {
+pub fn Worker.end_holding(mut w: Worker, maps: Option<[std.ReadMap]> = .None) {
     for t in mut w.own {
-        if t.holds { t.flatten() }
+        if t.holds || t.has_mapped() { t.flatten(maps) }
         t.leave_unused(mut w.spent)
     }
 }
 
+/// [[Worker.end_holding]] only for the held dictionaries that aren't lazy.
+pub fn Worker.end_holding_some(mut w: Worker, held: Vec<(u64, u64)>, lazy: Vec<bool>, maps: Option<[std.ReadMap]> = .None) {
+    for (_, d) in held {
+        if !lazy[d] {
+            if w.own[d].holds || w.own[d].has_mapped() { w.own[d].flatten(maps) }
+            w.own[d].leave_unused(mut w.spent)
+        }
+    }
+}
+
 /// Replaces dictionary `d` by one with only the strings that the groups name, if those are few.
-priv fn Worker.keep_strings(mut w: Worker, p: Prog, d: u64) {
+priv fn Worker.keep_strings(mut w: Worker, p: Prog, d: u64, maps: Option<[std.ReadMap]> = .None) {
     let keys: Vec<u64> = [k for k in 0..p.outs.len() if p.meta[p.outs[k].to_u64()].names == .Own(d)]
     let states: Vec<u64> = [s for s in 0..p.states.len() if p.states[s].names == .Own(d)]
     let named: u64 = 0
@@ -908,8 +952,8 @@ priv fn Worker.keep_strings(mut w: Worker, p: Prog, d: u64) {
     if named * STRINGS_LEFT > w.own[d].len() { return }
     let old: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.new())
     for q in 0..w.parts.len() {
-        for k in keys { for e in 0..w.parts[q].n { if !w.parts[q].is_null(e, k) { w.parts[q].keys[k][e] = w.own[d].intern(old.at(w.parts[q].keys[k][e].to_u64())).to_i64() } } }
-        for s in states { for e in 0..w.parts[q].states[s].a.len() { if w.parts[q].states[s].a[e] >= 0 { w.parts[q].states[s].a[e] = w.own[d].intern(old.at(w.parts[q].states[s].a[e].to_u64())).to_i64() } } }
+        for k in keys { for e in 0..w.parts[q].n { if !w.parts[q].is_null(e, k) { w.parts[q].keys[k][e] = w.own[d].intern(old.at_mapped(maps, w.parts[q].keys[k][e].to_u64())).to_i64() } } }
+        for s in states { for e in 0..w.parts[q].states[s].a.len() { if w.parts[q].states[s].a[e] >= 0 { w.parts[q].states[s].a[e] = w.own[d].intern(old.at_mapped(maps, w.parts[q].states[s].a[e].to_u64())).to_i64() } } }
         if w.parts[q].sorted is .Some(k) { if keys.contains(k) { w.parts[q].sorted = .None } }
     }
     old.leave_pages(mut w.spent)
