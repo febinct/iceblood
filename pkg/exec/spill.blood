@@ -1521,12 +1521,28 @@ pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64) {
             for x in w.parts { mark_live(x.states[s].a, mut live) }
         }
         // A new one would grow through all sizes again, which many workers at once make the system wait for.
-        if !live.contains(0) && w.own[d].size() <= std.num.min(FRONT_BYTES * 2, p.room / 8) {
+        let room_cap: u64 = std.num.min(FRONT_BYTES * 2, p.room / 8)
+        if !live.contains(0) && w.own[d].size() <= room_cap {
             w.own[d].clear()
+            if d == w.replace_scratch.recent_out { clear_replace_recent(mut w.replace_scratch) }
             continue
         }
-        let old: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.new())
-        for i in 0..live.len() { if live[i] == 0 { live[i] = (if w.storing[d] == .Later { w.own[d].gather(old.at(i)) } else { w.own[d].intern(old.at(i)) }).to_i64() } }
+        if d == w.replace_scratch.recent_out { clear_replace_recent(mut w.replace_scratch) }
+        if w.storing[d] == .Later && w.own[d].is_flat() && w.own[d].repeats && !w.own[d].is_blind() && !w.own[d].is_frozen() && w.own[d].size() <= room_cap {
+            w.own[d].compact_live(mut live)
+        } else {
+            let old: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.new())
+            let (live_n, live_bytes): (u64, u64) = (0, 0)
+            for i in 0..live.len() {
+                if live[i] == 0 {
+                    live_n += 1
+                    live_bytes += old.at(i).len()
+                }
+            }
+            w.own[d].reserve_texts(live_n, live_bytes)
+            if w.storing[d] == .Later && old.repeats { w.own[d].repeats = true }
+            for i in 0..live.len() { if live[i] == 0 { live[i] = (if w.storing[d] == .Later { w.own[d].gather(old.at(i)) } else { w.own[d].intern(old.at(i)) }).to_i64() } }
+        }
         if by_row { for k in 0..p.outs.len() { if p.meta[p.outs[k].to_u64()].names == .Own(d) { move_ids(mut w.cols[k].vals.slice_mut(0, w.cols[k].vals.len()), live) } } }
         for s in 0..p.states.len() {
             if p.states[s].names != .Own(d) { continue }
@@ -1537,7 +1553,7 @@ pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64) {
     for k in 0..w.caches.len() { w.caches[k] = Cache { state: [], vals: [] } }
     for k in 0..w.listed.len() { if !spread[k] { w.listed[k] = Listed {} } }
     w.past_bar = []
-    w.forget_compared()
+    w.forget_states_compared()
     let none: Spare = Spare {}
     w.fix(cx, mut none)
     let left: u64 = 0
@@ -1547,7 +1563,7 @@ pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64) {
 
 /// What the worker has gathered, in bytes, with the room that its tables have to grow.
 pub fn Worker.gathered(w: Worker, p: Prog) -> u64 {
-    let out: u64 = w.parted
+    let out: u64 = w.parted + replace_scratch_size(w.replace_scratch)
     for t in w.own { out += t.size() }
     match p.sink {
         .Collect => {

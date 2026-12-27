@@ -54,6 +54,63 @@ priv const NO_TEXT: u64 = std.u64.MAX
 /// In place of the state of a cached text: its result is being worked out with others.
 priv const QUEUED: u8 = 3
 
+/// Direct-mapped cross-batch cache of interned replacement results in `w.own[out]`.
+/// Each 32-byte slot fits half a cache line and inlines strings up to 16 bytes so hits avoid touching `into`'s tables.
+/// 1024 slots = 32 KB, fitting in L1 data cache.
+priv const RECENT_SLOTS: u64 = 1024
+priv const RECENT_SHIFT: u64 = 54
+
+@derive(Copy)
+priv struct RecentSlot {
+    priv w0: u64 = 0,
+    priv w1: u64 = 0,
+    priv id: u64 = NO_TEXT,
+    priv len: u64 = 0,
+}
+
+/// Reusable batch-local scratch buffers and cross-batch result cache for [[Worker.replace_rows]].
+priv struct ReplaceScratch {
+    priv rows: Vec<u64> = [],
+    priv ids: Vec<u64> = [],
+    priv odd: Vec<u64> = [],
+    priv todo: Vec<u64> = [],
+    priv todo_from: Vec<u64> = [],
+    priv todo_to: Vec<u64> = [],
+    priv again: Vec<u64> = [],
+    priv twins: Vec<(u64, u64)> = [],
+    priv found: Vec<i64> = [],
+    priv news: Vec<u64> = [],
+    priv miss_slots: Vec<u16> = [],
+    priv recent: Vec<RecentSlot> = [],
+    priv recent_out: u64 = std.u64.MAX,
+    priv recent_first: u64 = 0,
+    priv recent_len: u64 = 0,
+}
+
+priv fn clear_replace_recent(mut s: ReplaceScratch) {
+    s.recent_out = std.u64.MAX
+    s.recent_first = 0
+    s.recent_len = 0
+}
+
+priv fn replace_scratch_size(s: ReplaceScratch) -> u64 {
+    (s.rows.cap() + s.ids.cap() + s.odd.cap() + s.todo.cap() + s.todo_from.cap() + s.todo_to.cap() + s.again.cap() + s.twins.cap() * 2 + s.found.cap() + s.news.cap()) * 8 + s.miss_slots.cap() * 2 + s.recent.cap() * 32
+}
+
+priv fn ReplaceScratch.ready_recent(mut s: ReplaceScratch, out: u64, into: parquet.StrTable) {
+    let first: u64 = into.first_id()
+    let n: u64 = into.len()
+    let empty = RecentSlot {}
+    if s.recent.len() != RECENT_SLOTS {
+        s.recent = Vec.filled<RecentSlot>(RECENT_SLOTS, empty)
+    } else if s.recent_out != out || s.recent_first != first || n < s.recent_len {
+        std.slice.fill<RecentSlot>(mut s.recent.slice_mut(0, RECENT_SLOTS), empty)
+    }
+    s.recent_out = out
+    s.recent_first = first
+    s.recent_len = n
+}
+
 /// `regexp_replace` with a constant pattern and replacement for the first `n` rows, as [[Worker.call_shorts]]: the pattern is
 /// looked up and the replacement read once for all of them. A match of the whole text that one group replaces is copied from
 /// it straight away. False if the call isn't one of these, or wrong for every row.
@@ -78,115 +135,141 @@ pub fn Worker.replace_rows(mut w: Worker, cx: Context, names: [parquet.StrTable]
     let group: Option<u32> = if !every && by.len() == 2 && by[0] == '\\' && by[1] != '\\' { .Some((by[1] - '0').to_u32()) } else { .None }
     // Texts that aren't looked up go straight to where they stay.
     let straight: bool = w.storing[call.out] is .Never
+    let use_recent: bool = !straight && group is .Some(_) && k.list[k.last].re.finds_all() && !(w.storing[call.out] is .Unique) && !w.own[call.out].is_blind()
     let made: parquet.StrTable = if straight { std.mem.replace<parquet.StrTable>(mut w.own[call.out], parquet.StrTable.gone()) } else { std.mem.replace<parquet.StrTable>(mut w.results, parquet.StrTable.gone()) }
     if !straight { made.next_batch() }
     let at: Vec<i64> = std.mem.replace<Vec<i64>>(mut k.at, [])
     let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut w.buf, [])
-    let rows: Vec<u64> = []
-    let ids: Vec<u64> = []
-    let odd: Vec<u64> = []
+    let sc: ReplaceScratch = std.mem.replace<ReplaceScratch>(mut w.replace_scratch, ReplaceScratch {})
+    sc.rows.clear()
+    sc.ids.clear()
+    sc.odd.clear()
+    sc.todo.clear()
+    sc.todo_from.clear()
+    sc.todo_to.clear()
+    sc.again.clear()
+    sc.twins.clear()
+    sc.found.clear()
+    sc.miss_slots.clear()
     let last: u64 = k.last
-    let todo: Vec<u64> = []
-    // Rows with a text that is in `todo` already.
-    let again: Vec<u64> = []
-    // Rows whose text is that of one of the two before, and which.
-    let twins: Vec<(u64, u64)> = []
     let table: view parquet.StrTable = match call.args[0].names { .Scan(c) => names[c], .Shared(c) => cx.dicts[c], .Own(c) => w.own[c], _ => names[0] }
-    let text: [u8] = table.text()
-    let (one, two): (u64, u64) = (0, 0)
-    let (tail_one, tail_two): (u64, u64) = (0, 0)
-    let (from_one, to_one): (u64, u64) = (0, 0)
-    let (from_two, to_two): (u64, u64) = (0, 0)
-    for i in 0..n {
-        if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
-        let x: u64 = w.regs[r].vals[i].to_u64()
-        if x < lasting {
-            if cache.state[x] == 1 {
-                d.vals[i] = cache.vals[x]
-                continue
-            }
-            if cache.state[x] == QUEUED {
-                again.push(i)
-                continue
-            }
-            cache.state[x] = QUEUED
-        } else {
-            let (from, to): (u64, u64) = (table.start(x), table.start(x + 1))
-            let tail: u64 = tail_of(text, from, to)
-            let of: u64 = std.u64.MAX
-            if tail == 0 { } else if tail == tail_one && parquet.same_bytes(text[from_one..to_one], text[from..to]) { of = one } else if tail == tail_two && parquet.same_bytes(text[from_two..to_two], text[from..to]) { of = two }
-            if of != std.u64.MAX {
-                twins.push((i, of))
-                continue
-            }
-            two = one
-            tail_two = tail_one
-            from_two = from_one
-            to_two = to_one
-            one = i
-            tail_one = tail
-            from_one = from
-            to_one = to
-        }
-        todo.push(i)
-    }
+    collect_replace_todo(table, w.regs[r].vals, lasting, mut cache, mut d, n, mut sc.todo, mut sc.todo_from, mut sc.todo_to, mut sc.again, mut sc.twins)
     if group is .Some(g) && k.list[last].re.finds_all() {
-        replace_together(k.list[last].re, g, table, w.regs[r].vals, straight, lasting, mut todo, mut made, mut ids, mut rows)
+        if use_recent {
+            sc.ready_recent(call.out, w.own[call.out])
+            let hits: u64 = replace_together_cached(k.list[last].re, g, table, w.regs[r].vals, lasting, w.own[call.out], sc.recent, mut cache, mut d, mut sc.todo, sc.todo_from, sc.todo_to, mut made, mut sc.ids, mut sc.rows, mut sc.miss_slots)
+            if hits > 0 { w.own[call.out].note_asked(hits) }
+        } else {
+            replace_together(k.list[last].re, g, table, w.regs[r].vals, straight, lasting, mut sc.todo, mut made, mut sc.ids, mut sc.rows)
+        }
     }
-    for i in todo {
+    for i in sc.todo {
         let x: i64 = w.regs[r].vals[i]
         let a: [u8] = string_of(w.own, cx.dicts, names, call.args[0].names, x)
         if a.len() > LARGE {
-            odd.push(i)
+            sc.odd.push(i)
             continue
         }
         if group is .Some(g) {
             let some: bool = k.list[last].re.find(a, 0, g, mut at)
             if k.list[last].re.gave_up() || some && cuts_char(a, at[2 * g.to_u64()], at[2 * g.to_u64() + 1]) {
-                odd.push(i)
+                sc.odd.push(i)
                 continue
             }
             if !some || at[0] == 0 && at[1].to_u64() == a.len() {
                 let v: [u8] = if some { group_of(a, at, g.to_u64()) } else { a }
-                ids.push((if straight && x.to_u64() < lasting { made.keep(v) } else { made.add(v) }).to_u64())
-                rows.push(i)
+                sc.ids.push((if straight && x.to_u64() < lasting { made.keep(v) } else { made.add(v) }).to_u64())
+                sc.rows.push(i)
+                if use_recent {
+                    let (w0, w1) = load_two_words(v, 0, v.len())
+                    sc.miss_slots.push((slot_hash(w0, w1, v.len()) >> RECENT_SHIFT).to_u16())
+                }
                 continue
             }
         }
         buf.clear()
         let cut: bool = replace_matches(mut k.list[last].re, a, rw, every, mut at, mut buf)
         if k.list[last].re.gave_up() || buf.len() > LARGE || cut && !std.bytes.is_valid_utf8(buf) {
-            odd.push(i)
+            sc.odd.push(i)
             continue
         }
-        ids.push((if straight && x.to_u64() < lasting { made.keep(buf) } else { made.add(buf) }).to_u64())
-        rows.push(i)
+        sc.ids.push((if straight && x.to_u64() < lasting { made.keep(buf) } else { made.add(buf) }).to_u64())
+        sc.rows.push(i)
+        if use_recent {
+            let (w0, w1) = load_two_words(buf, 0, buf.len())
+            sc.miss_slots.push((slot_hash(w0, w1, buf.len()) >> RECENT_SHIFT).to_u16())
+        }
     }
     k.at = move at
     w.regexes = move k
     w.buf = move buf
-    let found: Vec<i64> = []
     if straight {
-        for id in ids { found.push(id.to_i64()) }
+        for id in sc.ids { sc.found.push(id.to_i64()) }
         w.own[call.out] = move made
+        for j in 0..sc.rows.len() {
+            d.vals[sc.rows[j]] = sc.found[j]
+            let id: u64 = w.regs[r].vals[sc.rows[j]].to_u64()
+            if id < lasting {
+                cache.state[id] = 1
+                cache.vals[id] = sc.found[j]
+                cache.known += 1
+            }
+        }
     } else {
-        store_each(w.storing[call.out], mut w.own[call.out], made, ids, mut found)
+        if sc.ids.len() > 0 { store_each(w.storing[call.out], mut w.own[call.out], made, sc.ids, mut sc.news, mut sc.found) }
+        if use_recent && sc.rows.len() > 0 {
+            let first_id: u64 = w.own[call.out].first_id()
+            if sc.recent.len() != RECENT_SLOTS || first_id != sc.recent_first { sc.ready_recent(call.out, w.own[call.out]) }
+            let mlen: u64 = sc.miss_slots.len()
+            let mflat: bool = made.is_flat()
+            let mtext: [u8] = if mflat { made.text() } else { [] }
+            let mstops: [u64] = if mflat { made.stops() } else { [] }
+            for j in 0..sc.rows.len() {
+                let fv: i64 = sc.found[j]
+                d.vals[sc.rows[j]] = fv
+                if j < mlen && fv >= 0 && fv.to_u64() >= first_id {
+                    let mid: u64 = sc.ids[j]
+                    if mflat {
+                        let mf: u64 = if mid == 0 { 0 } else { mstops[mid - 1] }
+                        let mt: u64 = mstops[mid]
+                        let vlen: u64 = mt - mf
+                        let (w0, w1) = load_two_words(mtext, mf, vlen)
+                        sc.recent[sc.miss_slots[j].to_u64()] = RecentSlot { w0: w0, w1: w1, id: fv.to_u64(), len: vlen }
+                    } else {
+                        let mv: [u8] = made.at(mid)
+                        let (w0, w1) = load_two_words(mv, 0, mv.len())
+                        sc.recent[sc.miss_slots[j].to_u64()] = RecentSlot { w0: w0, w1: w1, id: fv.to_u64(), len: mv.len() }
+                    }
+                }
+                let id: u64 = w.regs[r].vals[sc.rows[j]].to_u64()
+                if id < lasting {
+                    cache.state[id] = 1
+                    cache.vals[id] = fv
+                    cache.known += 1
+                }
+            }
+            sc.recent_len = w.own[call.out].len()
+        } else {
+            for j in 0..sc.rows.len() {
+                d.vals[sc.rows[j]] = sc.found[j]
+                let id: u64 = w.regs[r].vals[sc.rows[j]].to_u64()
+                if id < lasting {
+                    cache.state[id] = 1
+                    cache.vals[id] = sc.found[j]
+                    cache.known += 1
+                }
+            }
+        }
         w.results = move made
     }
-    for j in 0..rows.len() {
-        d.vals[rows[j]] = found[j]
-        let id: u64 = w.regs[r].vals[rows[j]].to_u64()
-        if id < lasting {
-            cache.state[id] = 1
-            cache.vals[id] = found[j]
-            cache.known += 1
-        }
-    }
-    for i in odd { if w.regs[r].vals[i].to_u64() < lasting { cache.state[w.regs[r].vals[i].to_u64()] = 0 } }
-    for i in again {
+    for i in sc.odd { if w.regs[r].vals[i].to_u64() < lasting { cache.state[w.regs[r].vals[i].to_u64()] = 0 } }
+    for i in sc.again {
         let id: u64 = w.regs[r].vals[i].to_u64()
-        if cache.state[id] == 1 { d.vals[i] = cache.vals[id] } else { odd.push(i) }
+        if cache.state[id] == 1 { d.vals[i] = cache.vals[id] } else { sc.odd.push(i) }
     }
+    let odd: Vec<u64> = std.mem.take(mut sc.odd)
+    let twins: Vec<(u64, u64)> = std.mem.take(mut sc.twins)
+    w.replace_scratch = move sc
     // What is long, or wrong for this text alone.
     for i in odd {
         let v: Outcome = w.call_row(cx, names, call, i)
@@ -202,23 +285,247 @@ pub fn Worker.replace_rows(mut w: Worker, cx: Context, names: [parquet.StrTable]
             } else { d.vals[i] = d.vals[of] }
         }
     }
+    w.replace_scratch.odd = move odd
+    w.replace_scratch.twins = move twins
     true
 }
 
+/// Filters cached rows and immediate twins out of `0..n`, filling `todo`, `todo_from`, `todo_to`, `again`, and `twins`.
+@overflow(wrap)
+priv fn collect_replace_todo(table: parquet.StrTable, vals: Vec<i64>, lasting: u64, mut cache: Cache, mut d: Reg, n: u64, mut todo: Vec<u64>, mut todo_from: Vec<u64>, mut todo_to: Vec<u64>, mut again: Vec<u64>, mut twins: Vec<(u64, u64)>) {
+    let text: [u8] = table.text()
+    let stops: [u64] = table.stops()
+    let check_valid: bool = d.nulls || d.bad
+    let (one, two): (u64, u64) = (0, 0)
+    let (tail_one, tail_two): (u64, u64) = (0, 0)
+    let (from_one, to_one): (u64, u64) = (0, 0)
+    let (from_two, to_two): (u64, u64) = (0, 0)
+    let (id_one, id_two): (u64, u64) = (NO_TEXT, NO_TEXT)
+    if lasting == 0 {
+        for i in 0..n {
+            if check_valid && (d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i)) { continue }
+            let x: u64 = vals[i].to_u64()
+            let from: u64 = if x == 0 { 0 } else { stops[x - 1] }
+            let to: u64 = stops[x]
+            let tail: u64 = tail_of(text, from, to)
+            let of: u64 = NO_TEXT
+            if tail != 0 {
+                if tail == tail_one && to - from == to_one - from_one && parquet.same_bytes(text[from_one..to_one], text[from..to]) { of = one }
+                else if tail == tail_two && to - from == to_two - from_two && parquet.same_bytes(text[from_two..to_two], text[from..to]) { of = two }
+            }
+            if of != NO_TEXT {
+                twins.push((i, of))
+                continue
+            }
+            two = one
+            tail_two = tail_one
+            from_two = from_one
+            to_two = to_one
+            one = i
+            tail_one = tail
+            from_one = from
+            to_one = to
+            todo.push(i)
+            todo_from.push(from)
+            todo_to.push(to)
+        }
+        return
+    }
+    for i in 0..n {
+        if check_valid && (d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i)) { continue }
+        let x: u64 = vals[i].to_u64()
+        let from: u64 = 0
+        let to: u64 = 0
+        if x < lasting {
+            if cache.state[x] == 1 {
+                d.vals[i] = cache.vals[x]
+                continue
+            }
+            if cache.state[x] == QUEUED {
+                again.push(i)
+                continue
+            }
+            cache.state[x] = QUEUED
+            from = if x == 0 { 0 } else { stops[x - 1] }
+            to = stops[x]
+        } else {
+            if x == id_one {
+                twins.push((i, one))
+                continue
+            }
+            if x == id_two {
+                twins.push((i, two))
+                continue
+            }
+            from = if x == 0 { 0 } else { stops[x - 1] }
+            to = stops[x]
+            let tail: u64 = tail_of(text, from, to)
+            let of: u64 = NO_TEXT
+            if tail == 0 { }
+            else if tail == tail_one && to - from == to_one - from_one && parquet.same_bytes(text[from_one..to_one], text[from..to]) { of = one }
+            else if tail == tail_two && to - from == to_two - from_two && parquet.same_bytes(text[from_two..to_two], text[from..to]) { of = two }
+            if of != NO_TEXT {
+                twins.push((i, of))
+                continue
+            }
+            two = one
+            id_two = id_one
+            tail_two = tail_one
+            from_two = from_one
+            to_two = to_one
+            one = i
+            id_one = x
+            tail_one = tail
+            from_one = from
+            to_one = to
+        }
+        todo.push(i)
+        todo_from.push(from)
+        todo_to.push(to)
+    }
+}
+
 /// [[store_all]] for texts of `made` that `ids` name in the order they were added, some several times: each is looked up once.
-priv fn store_each(how: Storing, mut into: parquet.StrTable, made: parquet.StrTable, ids: Vec<u64>, mut out: Vec<i64>) {
-    let news: Vec<u64> = []
+priv fn store_each(how: Storing, mut into: parquet.StrTable, made: parquet.StrTable, ids: Vec<u64>, mut news: Vec<u64>, mut out: Vec<i64>) {
+    news.clear()
     for id in ids { if news.len() == 0 || id > news[news.len() - 1] { news.push(id) } }
     if news.len() == 0 || news.len() > ids.len() / 4 * 3 || news[news.len() - 1] - news[0] >= news.len() { return store_all(how, mut into, made, ids, 0, mut out) }
-    let found: Vec<i64> = []
+    let found: Vec<i64> = Vec.with_capacity<i64>(news.len())
     store_all(how, mut into, made, news, 0, mut found)
-    for id in ids { out.push(found[id - news[0]]) }
+    out.reserve(ids.len())
+    let base: u64 = news[0]
+    for id in ids { out.push(found[id - base]) }
 }
 
 /// A number that is rarely the same for two texts `text[from..to]` that differ, and 0 for none: its length and last bytes, as URLs begin alike.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn tail_of(text: [u8], from: u64, to: u64) -> u64 { if to < 8 || to == from { 0 } else { (std.bytes.load_u64_le(text, to - 8) ^ (to - from) * 0x9e37_79b9_7f4a_7c15) | 1 } }
+
+/// Packs `text[from..from+n]` into two little-endian `u64` words.
+/// For `n <= 16`, `(w0, w1, n)` uniquely represents the entire string (zero-padded).
+/// For `n > 16`, `w0` is the first 8 bytes and `w1` is the last 8 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn load_two_words(text: [u8], from: u64, n: u64) -> (u64, u64) requires from + n <= text.len() {
+    if n <= 16 {
+        if n == 0 { return (0, 0) }
+        if from + 16 <= text.len() {
+            let raw0: u64 = std.bytes.load_u64_le(text, from)
+            let raw1: u64 = std.bytes.load_u64_le(text, from + 8)
+            let m0: u64 = if n >= 8 { std.u64.MAX } else { std.u64.MAX >> ((8 - n) * 8) }
+            let m1: u64 = if n <= 8 { 0 } else { std.u64.MAX >> ((16 - n) * 8) }
+            return (raw0 & m0, raw1 & m1)
+        }
+        if n > 8 { return (std.bytes.load_u64_le(text, from), std.bytes.load_u64_le(text, from + n - 8) >> ((16 - n) * 8)) }
+        if from + 8 <= text.len() { return (std.bytes.load_u64_le(text, from) & (std.u64.MAX >> ((8 - n) * 8)), 0) }
+        let w0: u64 = 0
+        for b in 0..n { w0 |= text[from + b].to_u64() << (b * 8) }
+        return (w0, 0)
+    }
+    (std.bytes.load_u64_le(text, from), std.bytes.load_u64_le(text, from + n - 8))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slot_hash(w0: u64, w1: u64, n: u64) -> u64 { ((w0 ^ w1) ^ n * 0x9e37_79b9_7f4a_7c15) * 0x9e37_79b9_7f4a_7c15 }
+
+/// Verifies a `recent` slot hit for strings longer than 16 bytes (kept out-of-line so the fast path stays spill-free).
+@inline(never)
+@overflow(wrap)
+priv fn verify_long_slot(into: parquet.StrTable, into_flat: bool, into_text: [u8], into_stops: [u64], id: u64, text: [u8], vf: u64, vt: u64) -> bool {
+    let vlen: u64 = vt - vf
+    if id >= into.len() { return false }
+    if into_flat {
+        let cf: u64 = if id == 0 { 0 } else { into_stops[id - 1] }
+        return into_stops[id] - cf == vlen && parquet.same_bytes(into_text[cf..cf + vlen], text[vf..vt])
+    }
+    parquet.same_bytes(into.at(id), text[vf..vt])
+}
+
+/// Cold cache-miss path for [[replace_together_cached]]: deduplicates within the batch via `had` and adds to `made`.
+@inline(never)
+@overflow(wrap)
+priv fn handle_replace_miss(i: u64, rslot: u64, h: u64, text: [u8], vf: u64, vt: u64, mut had: [(u64, u64, u64); 64], mut made: parquet.StrTable, mut ids: Vec<u64>, mut rows: Vec<u64>, mut miss_slots: Vec<u16>) {
+    rows.push(i)
+    miss_slots.push(rslot.to_u16())
+    let bslot: u64 = h >> 58
+    let (a, b, known) = had[bslot]
+    if known != NO_TEXT && b - a == vt - vf && parquet.same_bytes(text[a..b], text[vf..vt]) {
+        ids.push(known)
+        return
+    }
+    let id: u64 = made.add(text[vf..vt]).to_u64()
+    ids.push(id)
+    had[bslot] = (vf, vt, id)
+}
+
+/// Like [[replace_together]], but probes the inline L1 `recent` cache of `into` first so repeated results (<= 16 bytes
+/// verified completely inline without touching `into`) write straight to `d.vals`. Returns the number of non-consecutive hits.
+@overflow(wrap)
+priv fn replace_together_cached(re: regex.Regex, g: u32, table: parquet.StrTable, vals: Vec<i64>, lasting: u64, into: parquet.StrTable, recent: Vec<RecentSlot>, mut cache: Cache, mut d: Reg, mut todo: Vec<u64>, todo_from: Vec<u64>, todo_to: Vec<u64>, mut made: parquet.StrTable, mut ids: Vec<u64>, mut rows: Vec<u64>, mut miss_slots: Vec<u16>) -> u64 {
+    let (from, to): ([u64; 256], [u64; 256]) = ([0; 256], [0; 256])
+    let good: [u8; 256] = [0; 256]
+    let left: u64 = 0
+    let done: u64 = 0
+    let on: bool = true
+    let hits: u64 = 0
+    let last_hit: u64 = NO_TEXT
+    let text: [u8] = table.text()
+    let into_flat: bool = into.is_flat()
+    let into_text: [u8] = if into_flat { into.text() } else { [] }
+    let into_stops: [u64] = if into_flat { into.stops() } else { [] }
+    let had: [(u64, u64, u64); 64] = [(0, 0, NO_TEXT); 64]
+    while on && done < todo.len() {
+        let n: u64 = std.num.min(regex.TOGETHER, todo.len() - done)
+        let starts: [u64] = todo_from[done..done + n]
+        let ends: [u64] = todo_to[done..done + n]
+        re.find_all(text, starts, ends, g, mut from[0..n], mut to[0..n], mut good[0..n])
+        let matched: u64 = 0
+        for j in 0..n {
+            let i: u64 = todo[done + j]
+            let st: u8 = good[j]
+            if st == regex.RUN_UNSURE || ends[j] - starts[j] > LARGE || (st == regex.RUN_MATCH && cuts_char(text, from[j].to_i64(), to[j].to_i64())) {
+                todo[left] = i
+                left += 1
+                continue
+            }
+            matched += 1
+            let (vf, vt): (u64, u64) = if st == regex.RUN_MATCH { (from[j], to[j]) } else { (starts[j], ends[j]) }
+            let vlen: u64 = vt - vf
+            let (w0, w1) = load_two_words(text, vf, vlen)
+            let h: u64 = slot_hash(w0, w1, vlen)
+            let rslot: u64 = h >> RECENT_SHIFT
+            let slot: RecentSlot = recent[rslot]
+            if slot.id != NO_TEXT && slot.len == vlen && slot.w0 == w0 && slot.w1 == w1 && (vlen <= 16 || verify_long_slot(into, into_flat, into_text, into_stops, slot.id, text, vf, vt)) {
+                let cv: i64 = slot.id.to_i64()
+                d.vals[i] = cv
+                if slot.id != last_hit {
+                    hits += 1
+                    last_hit = slot.id
+                }
+                if lasting > 0 {
+                    let vid: u64 = vals[i].to_u64()
+                    if vid < lasting {
+                        cache.state[vid] = 1
+                        cache.vals[vid] = cv
+                        cache.known += 1
+                    }
+                }
+                continue
+            }
+            handle_replace_miss(i, rslot, h, text, vf, vt, mut had, mut made, mut ids, mut rows, mut miss_slots)
+        }
+        done += n
+        on = matched * 2 >= n
+    }
+    for j in done..todo.len() {
+        todo[left] = todo[j]
+        left += 1
+    }
+    todo.truncate(left)
+    hits
+}
 
 /// Puts group `g` of the texts of rows `todo` that `re` matches as a whole in `made`, and takes these rows out of `todo`. Once
 /// fewer than half of some texts do, the rest are left.
@@ -243,14 +550,16 @@ priv fn replace_together(re: regex.Regex, g: u32, table: parquet.StrTable, vals:
         let before: u64 = rows.len()
         for j in 0..n {
             let i: u64 = todo[done + j]
-            if good[j] == 0 || ends[j] - starts[j] > LARGE || cuts_char(table.text(), from[j].to_i64(), to[j].to_i64()) {
+            let st: u8 = good[j]
+            if st == regex.RUN_UNSURE || ends[j] - starts[j] > LARGE || (st == regex.RUN_MATCH && cuts_char(table.text(), from[j].to_i64(), to[j].to_i64())) {
                 todo[left] = i
                 left += 1
                 continue
             }
-            let v: [u8] = table.text()[from[j]..to[j]]
+            let (vf, vt): (u64, u64) = if st == regex.RUN_MATCH { (from[j], to[j]) } else { (starts[j], ends[j]) }
+            let v: [u8] = table.text()[vf..vt]
             rows.push(i)
-            let slot: u64 = tail_of(table.text(), from[j], to[j]).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58
+            let slot: u64 = tail_of(table.text(), vf, vt).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58
             let (a, b, known) = had[slot]
             if known != NO_TEXT && parquet.same_bytes(table.text()[a..b], v) {
                 ids.push(known)
@@ -258,7 +567,7 @@ priv fn replace_together(re: regex.Regex, g: u32, table: parquet.StrTable, vals:
             }
             let id: u64 = (if straight && vals[i].to_u64() < lasting { made.keep(v) } else { made.add(v) }).to_u64()
             ids.push(id)
-            if !straight { had[slot] = (from[j], to[j], id) }
+            if !straight { had[slot] = (vf, vt, id) }
         }
         done += n
         on = (rows.len() - before) * 2 >= n
