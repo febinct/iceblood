@@ -1,0 +1,146 @@
+/// Tests for unread text columns and shared-scan joining in `serve_too`.
+namespace exec
+
+priv fn text_col(measured: bool, in_bytes: bool, unread: bool) -> scan.ScanSpec {
+    scan.ScanSpec { columns: [scan.Column { field_id: 1, name: "s", kind: .Str, measured: measured, in_bytes: in_bytes, unread: unread }], ranges: [] }
+}
+
+test "serve_too joins unread text columns with measured and full-text readers" {
+    // (first_reads, (m1, b1, u1), (m2, b2, u2)) -> expected (m, b, u)
+    let cases: Vec<(bool, (bool, bool, bool), (bool, bool, bool), (bool, bool, bool))> = [
+        (true, (false, false, true), (false, false, true), (false, false, true)),
+        (true, (false, false, true), (true, false, false), (true, false, false)),
+        (true, (true, false, false), (false, false, true), (true, false, false)),
+        (true, (false, false, true), (true, true, false), (true, true, false)),
+        (true, (true, true, false), (false, false, true), (true, true, false)),
+        (true, (false, false, true), (false, false, false), (false, false, false)),
+        (true, (false, false, false), (false, false, true), (false, false, false)),
+        (false, (false, false, false), (false, false, true), (false, false, true)),
+    ]
+    for (reads, first, second, want) in cases {
+        let into: scan.ScanSpec = text_col(first.0, first.1, first.2)
+        let seen: Vec<bool> = [reads]
+        serve_too(mut into, mut seen, text_col(second.0, second.1, second.2), [.Some(1)])
+        assert (into.columns[0].measured, into.columns[0].in_bytes, into.columns[0].unread) == want
+    }
+}
+
+test "only_measured classifies presence-only, length, byte-length, and full-text pipelines" {
+    let col = Ex.col(1, .Text)
+    let empty = Ex.word(.Text, "")
+    let neq_empty = Ex { op: .NotEq, typ: .Bool, args: [col.clone(), empty.clone()] }
+    let eq_empty_rev = Ex { op: .Eq, typ: .Bool, args: [empty.clone(), col.clone()] }
+    let is_null = Ex { op: .IsNull, typ: .Bool, args: [col.clone()] }
+    let len_chars = Ex { op: .Call(.Length), typ: .Int, args: [col.clone()] }
+    let len_bytes = Ex { op: .Call(.Word(.ByteCount)), typ: .Int, args: [col.clone()] }
+    let agg_count_star = Finish.Aggregate { keys: [2], aggs: [Agg { id: 3, kind: .Count, arg: [], distinct: false, filter: [] }], sets: [], grouping: [] }
+    let agg_count_col = Finish.Aggregate { keys: [2], aggs: [Agg { id: 3, kind: .Count, arg: [col.clone()], distinct: false, filter: [] }], sets: [], grouping: [] }
+    let agg_count_dist = Finish.Aggregate { keys: [2], aggs: [Agg { id: 3, kind: .Count, arg: [col.clone()], distinct: true, filter: [] }], sets: [], grouping: [] }
+    let agg_group_col = Finish.Aggregate { keys: [1], aggs: [Agg { id: 3, kind: .Count, arg: [], distinct: false, filter: [] }], sets: [], grouping: [] }
+
+    let p_neq = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }], finish: agg_count_star.clone() }
+    assert only_measured(p_neq, 1) == .Some(.Unread)
+
+    let p_rev = Pipeline { source: .One, steps: [.Filter { all: [eq_empty_rev] }], finish: .Collect { ids: [2] } }
+    assert only_measured(p_rev, 1) == .Some(.Unread)
+
+    let p_or_null = Pipeline { source: .One, steps: [.Filter { all: [Ex { op: .Or, typ: .Bool, args: [is_null, neq_empty.clone()] }] }], finish: agg_count_col }
+    assert only_measured(p_or_null, 1) == .Some(.Unread)
+
+    let p_dist = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }], finish: agg_count_dist }
+    assert only_measured(p_dist, 1) == .None
+
+    let p_group = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }], finish: agg_group_col }
+    assert only_measured(p_group, 1) == .None
+
+    let p_collect_col = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }], finish: .Collect { ids: [1, 2] } }
+    assert only_measured(p_collect_col, 1) == .None
+
+    let p_len = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }, .Compute { items: [(4, len_chars.clone())] }], finish: agg_count_star.clone() }
+    assert only_measured(p_len, 1) == .Some(.Chars)
+
+    let p_bytes = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }, .Compute { items: [(4, len_bytes.clone())] }], finish: agg_count_star.clone() }
+    assert only_measured(p_bytes, 1) == .Some(.Bytes)
+
+    let p_both = Pipeline { source: .One, steps: [.Compute { items: [(4, len_chars), (5, len_bytes)] }], finish: agg_count_star.clone() }
+    assert only_measured(p_both, 1) == .None
+
+    let blob_col = Ex.col(1, .Blob)
+    let blob_empty = Ex.word(.Blob, "")
+    let p_blob = Pipeline { source: .One, steps: [.Filter { all: [Ex { op: .NotEq, typ: .Bool, args: [blob_col, blob_empty] }] }], finish: agg_count_star }
+    assert only_measured(p_blob, 1) == .Some(.Unread)
+}
+
+priv fn scan_pipe(col: scan.Column, typ: Type, preds: Vec<Ex>) -> Pipeline {
+    let spec = scan.ScanSpec { columns: [col.clone()], ranges: [] }
+    Pipeline {
+        source: .Scan { rel: .Files([]), spec: move spec, ids: [.Some(1)], types: [typ] },
+        steps: [.Filter { all: preds.clone() }],
+        finish: .Collect { ids: [] },
+    }
+}
+
+test "scan_tested_column accepts only exact equivalent text predicates and rejects weaker or unsafe ones" {
+    let col = Ex.col(1, .Text)
+    let neq_empty = Ex { op: .NotEq, typ: .Bool, args: [col.clone(), Ex.word(.Text, "")] }
+    let not_eq_empty = Ex.not(Ex.eq(col.clone(), Ex.word(.Text, "")))
+    let is_not_null = Ex.not(Ex { op: .IsNull, typ: .Bool, args: [col.clone()] })
+    let like_pfx = Ex { op: .Like, typ: .Bool, args: [col.clone()], v: 0, w: 0, s: "ab%" }
+    let ilike_pfx = Ex { op: .Like, typ: .Bool, args: [col.clone()], v: 0, w: 1, s: "ab%" }
+    let like_mid = Ex { op: .Like, typ: .Bool, args: [col.clone()], v: 0, w: 0, s: "ab%cd" }
+    let like_under = Ex { op: .Like, typ: .Bool, args: [col.clone()], v: 0, w: 0, s: "ab_" }
+    let starts = Ex { op: .Call(.StartsWith), typ: .Bool, args: [col.clone(), Ex.word(.Text, "ab")] }
+    let ge_a = Ex { op: .LessEq, typ: .Bool, args: [Ex.word(.Text, "a"), col.clone()] }
+    let lt_b = Ex { op: .Less, typ: .Bool, args: [col.clone(), Ex.word(.Text, "b")] }
+    let in_ab = Ex { op: .In, typ: .Bool, args: [col.clone(), Ex.word(.Text, "a"), Ex.word(.Text, "b")] }
+    let in_with_null = Ex { op: .In, typ: .Bool, args: [col.clone(), Ex.word(.Text, "a"), Ex.null(.Text)] }
+    let not_in_with_null = Ex.not(in_with_null.clone())
+    let or_null = Ex { op: .Or, typ: .Bool, args: [Ex { op: .IsNull, typ: .Bool, args: [col.clone()] }, neq_empty.clone()] }
+    let collated_col = Ex.col(1, .Collated(NO_CASE))
+    let collated_neq = Ex { op: .NotEq, typ: .Bool, args: [collated_col, Ex.word(.Collated(NO_CASE), "")] }
+
+    // 1. within = [[0], None) (from x <> '') covers x <> '', NOT (x = ''), x IS NOT NULL, and (x IS NULL OR x <> '').
+    let c_nonempty = scan.Column { field_id: 1, name: "s", kind: .Str, within: [tabular.TextRange { lo: [0u8] }] }
+    let p1 = scan_pipe(c_nonempty.clone(), .Text, [neq_empty.clone()])
+    assert scan_tested_column(p1, neq_empty) == .Some(0)
+    assert scan_tested_column(p1, not_eq_empty) == .Some(0)
+    assert scan_tested_column(p1, is_not_null) == .Some(0)
+    assert scan_tested_column(p1, or_null) == .Some(0)
+    assert scan_tested_column(p1, ge_a) is .None
+
+    // 2. within_or_null = true: scan does not apply within, so nothing is skipped.
+    let c_or_null = scan.Column { field_id: 1, name: "s", kind: .Str, within: [tabular.TextRange { lo: [0u8] }], within_or_null: true }
+    assert scan_tested_column(scan_pipe(c_or_null, .Text, [or_null]), neq_empty) is .None
+
+    // 3. Prefix range ['ab', 'ac') covers LIKE 'ab%', starts_with('ab'), x <> '', x >= 'a', x < 'b',
+    //    but NOT ILIKE 'ab%', LIKE 'ab%cd', LIKE 'ab_', or NOT (x IN ('a', NULL)).
+    let c_pfx = scan.Column { field_id: 1, name: "s", kind: .Str, within: [tabular.TextRange { lo: b"ab".to_vec(), end: .Some(b"ac".to_vec()) }] }
+    let p_pfx = scan_pipe(c_pfx, .Text, [like_pfx.clone()])
+    assert scan_tested_column(p_pfx, like_pfx) == .Some(0)
+    assert scan_tested_column(p_pfx, starts) == .Some(0)
+    assert scan_tested_column(p_pfx, neq_empty) == .Some(0)
+    assert scan_tested_column(p_pfx, ge_a) == .Some(0)
+    assert scan_tested_column(p_pfx, lt_b) == .Some(0)
+    assert scan_tested_column(p_pfx, ilike_pfx) is .None
+    assert scan_tested_column(p_pfx, like_mid) is .None
+    assert scan_tested_column(p_pfx, like_under) is .None
+    assert scan_tested_column(p_pfx, not_in_with_null) is .None
+    assert scan_tested_column(p_pfx, in_with_null) is .None
+    assert only_measured(p_pfx, 1) is .None
+    assert only_measured(p_pfx, 1, .Some(0)) == .Some(.Unread)
+
+    // 4. Collated columns are never skipped.
+    assert scan_tested_column(scan_pipe(c_nonempty.clone(), .Collated(NO_CASE), [collated_neq.clone()]), collated_neq) is .None
+
+    // 5. one_of = {'a', 'b'} covers IN ('a', 'b') and x <> '', but NOT IN ('b', 'c').
+    let c_one = scan.Column { field_id: 1, name: "s", kind: .Str, one_of: [b"a".to_vec(), b"b".to_vec()] }
+    let p_one = scan_pipe(c_one, .Text, [in_ab.clone()])
+    assert scan_tested_column(p_one, in_ab) == .Some(0)
+    assert scan_tested_column(p_one, neq_empty) == .Some(0)
+    let in_bc = Ex { op: .In, typ: .Bool, args: [col, Ex.word(.Text, "b"), Ex.word(.Text, "c")] }
+    assert scan_tested_column(p_one, in_bc) is .None
+
+    // 6. Equality-delete key columns (`known`) are never skipped.
+    let c_known = scan.Column { field_id: 1, name: "s", kind: .Str, within: [tabular.TextRange { lo: [0u8] }], known: .Some(0) }
+    assert scan_tested_column(scan_pipe(c_known, .Text, [neq_empty.clone()]), neq_empty) is .None
+}
