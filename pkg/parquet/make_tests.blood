@@ -78,3 +78,102 @@ priv fn made_indexes_read() fails { Error } {
     let c = ColumnIndex { null_pages: [false, true], mins: [[1, 2], []], maxs: [[3], []], nulls: [0, 9], nans: [] }
     assert parse_column_index(make_column_index(c), 2)? == c
 }
+
+test "deferred zero-copy cache fill lands pages on completion and mid-page flush" {
+    let r: Result<(), Error> = try deferred_cache_fill_lands()
+    assert r is .Ok(_)
+}
+
+priv fn snappy_repeat_8(word: [u8], copies: u64) -> Vec<u8> requires word.len() == 8 && copies >= 1 {
+    let total: u64 = copies * 8
+    let out: Vec<u8> = []
+    put_uvarint(mut out, total)
+    // Literal of 8 bytes: (8 - 1) << 2
+    out.push(((8u64 - 1) << 2).to_u8())
+    out.push_bytes(word)
+    let left: u64 = total - 8
+    while left > 0 {
+        let k: u64 = std.num.min(64, left)
+        // Copy-2 with offset 8: ((k - 1) << 2) | 2, followed by u16_le(8)
+        out.push((((k - 1) << 2) | 2).to_u8())
+        out.push(8u8)
+        out.push(0u8)
+        left -= k
+    }
+    out
+}
+
+priv fn deferred_cache_fill_lands() fails { Error } {
+    let rows: u64 = 32
+    let raw: Vec<u8> = words_le([42i64 for _ in 0..rows])
+    let comp: Vec<u8> = snappy_repeat_8(words_le([42]), rows)
+    // Make a V1 SNAPPY PLAIN page header + compressed payload (no nulls, required INT64).
+    let head: Vec<u8> = []
+    let w = ThriftPageHead {}
+    w.i32(1, 0)
+    w.i32(2, raw.len().to_i64())
+    w.i32(3, comp.len().to_i64())
+    w.open(5)
+    w.i32(1, rows.to_i64())
+    w.i32(2, 0)
+    w.i32(3, 3)
+    w.i32(4, 3)
+    w.close()
+    w.out.push(CT_STOP)
+    head.push_bytes(w.out)
+    head.push_bytes(comp)
+
+    let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    kept.push_linear(pages.Cache.new(1 << 20))
+    defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+    let file_id: u64 = kept[0].file("f")
+    let spec = ChunkSpec { codec: .Snappy, phys_type: .Int64, optional: false, rows: rows, file: file_id, home: 100 }
+    let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    let valid: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    let all: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, std.u64.MAX)
+
+    // Pass 1: first sight records the request, does not cache yet.
+    let c1: ColumnCursor = cursor_open_pages(head, spec, (0, 0), [PageRef { rows: rows, at: 0, len: head.len(), fetched: true, home: 100 }])?
+    let _ = cursor_read_some_i64(mut c1, Source { bytes: head, kept: kept }, rows, mut out.slice_mut(0, rows), mut valid.slice_mut(0, BATCH_WORDS), all)?
+    assert out[0] == 42 && out[rows - 1] == 42 && kept[0].held() == 0
+
+    // Pass 2 (mid-page stop + cursor_flush_kept): second sight hands the page over on flush.
+    let c2: ColumnCursor = cursor_open_pages(head, spec, (0, 0), [PageRef { rows: rows, at: 0, len: head.len(), fetched: true, home: 100 }])?
+    let _ = cursor_read_some_i64(mut c2, Source { bytes: head, kept: kept }, 8, mut out.slice_mut(0, 8), mut valid.slice_mut(0, BATCH_WORDS), all)?
+    assert out[0] == 42 && out[7] == 42
+    cursor_flush_kept(mut c2, kept)
+    assert kept[0].held() == raw.len()
+
+    // Pass 3: served from cache without decompressing.
+    let c3: ColumnCursor = cursor_open_pages(head, spec, (0, 0), [PageRef { rows: rows, at: 0, len: head.len(), fetched: true, home: 100 }])?
+    let _ = cursor_read_some_i64(mut c3, Source { bytes: head, kept: kept }, rows, mut out.slice_mut(0, rows), mut valid.slice_mut(0, BATCH_WORDS), all)?
+    assert out[0] == 42 && out[rows - 1] == 42 && c3.stats.bytes_kept == raw.len()
+}
+
+priv struct ThriftPageHead {
+    priv out: Vec<u8> = [],
+    priv stack: Vec<i64> = [],
+    priv prev: i64 = 0,
+}
+
+priv fn ThriftPageHead.field(mut w: ThriftPageHead, id: i64, kind: u8) {
+    let d: i64 = id - w.prev
+    if d > 0 && d < 16 { w.out.push(((d << 4).to_u8()) | kind) } else { w.out.push(kind); put_uvarint(mut w.out, ((id << 1) ^ (id >> 63)).to_u64()) }
+    w.prev = id
+}
+
+priv fn ThriftPageHead.i32(mut w: ThriftPageHead, id: i64, v: i64) {
+    w.field(id, CT_I32)
+    put_uvarint(mut w.out, ((v << 1) ^ (v >> 63)).to_u64())
+}
+
+priv fn ThriftPageHead.open(mut w: ThriftPageHead, id: i64) {
+    w.field(id, CT_STRUCT)
+    w.stack.push(w.prev)
+    w.prev = 0
+}
+
+priv fn ThriftPageHead.close(mut w: ThriftPageHead) {
+    w.out.push(CT_STOP)
+    w.prev = w.stack.try_pop() ?? 0
+}

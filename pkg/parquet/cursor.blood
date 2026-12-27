@@ -266,6 +266,8 @@ pub struct ColumnCursor {
     pub holds: bool = false,
     /// Where the page in the buffer is in the file, if it was taken out.
     priv out: Option<u64> = .None,
+    /// Where the page in `sc.page_buf` is in the file, if it should be handed to `file.kept` when done.
+    priv keep_home: Option<u64> = .None,
     priv done: Vec<HeldPage> = [],
     pub stats: CursorStats,
 }
@@ -575,7 +577,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
             c.dict_len = n
             c.dict_loaded = true
             c.stats.bytes_read += blen
-            if wanted { file.kept[0].keep(c.file, c.dict_home, c.sc.dict_buf) }
+            if wanted { keep_or_hand(file.kept[0], c.file, c.dict_home, mut c.sc.dict_buf) }
             return
         }
         size_words(mut c.sc.dict_i64, n)
@@ -608,8 +610,27 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
     }
     c.stats.bytes_read += blen
     c.dict_loaded = true
-    if wanted { file.kept[0].keep(c.file, c.dict_home, c.sc.dict_buf) }
+    if wanted { keep_or_hand(file.kept[0], c.file, c.dict_home, mut c.sc.dict_buf) }
 }
+
+/// Hands `buf` directly to `kept` when its capacity is tight, avoiding a copy; copies otherwise so oversized scratch
+/// buffers do not trap untracked memory in the cache.
+priv fn keep_or_hand(kept: pages.Cache, file: u64, home: u64, mut buf: Vec<u8>) {
+    if buf.cap() <= buf.len() + buf.len() / 8 + 64 {
+        kept.hand_back(file, home, std.mem.take(mut buf))
+    } else {
+        kept.keep(file, home, buf)
+    }
+}
+
+/// Hands a finished deferred page in `c.sc.page_buf` to `kept`.
+pub fn cursor_flush_kept(mut c: ColumnCursor, kept: [pages.Cache]) {
+    let .Some(h) = c.keep_home else { return }
+    c.keep_home = .None
+    if kept.len() > 0 && c.file != 0 { keep_or_hand(kept[0], c.file, h, mut c.sc.page_buf) }
+}
+
+priv fn flush_kept(mut c: ColumnCursor, kept: [pages.Cache]) { cursor_flush_kept(mut c, kept) }
 
 /// Looks for a page of `size` bytes among those kept decompressed. If it is there, the next [[unpack]]
 /// into the same buffer has nothing to do. Returns whether the page should be kept once it is unpacked.
@@ -714,6 +735,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     let need: u64 = (if c.codec == .Uncompressed { 0 } else { hdr.uncompressed_page_size.to_u64() }) + (if twice { hdr.uncompressed_page_size.to_u64() } else { 0 }) + (if words { data_page_num_values(hdr)? * 12 } else { 0 }) + (if c.loose { data_page_num_values(hdr)? * 16 } else { 0 })
     c.held.page = file.take(c.held.page, need, c.name, c.home)?
     end_page(mut c)
+    if c.keep_home is .Some(_) { flush_kept(mut c, file.kept) }
     // The levels of other pages are elsewhere, or read by other code.
     c.pin = if c.rowed || c.leveled || hdr.data_v1 is .None { NO_PIN } else { pin_of(file, c.codec, c.home, unpacked_size(hdr)) }
     let own: bool = c.pin == NO_PIN && !c.rowed && !c.leveled && check_out(mut c, file, hdr)
@@ -726,7 +748,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
         c.sc.page_buf = move dec
         pp.in_page_buf = true
     }
-    if wanted && pp.in_page_buf { file.kept[0].keep(c.file, c.home, c.sc.page_buf) }
+    let defer_keep: bool = wanted && pp.in_page_buf
     c.pending = false
     c.stats.bytes_read += c.body_len
     c.stats.bytes_decoded += hdr.uncompressed_page_size.to_u64()
@@ -754,6 +776,10 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
                 if long > 0 { drop_lengths(mut listed, long)? }
             }
             evened(c, file, listed, pp.non_null, mut even)?
+        }
+        if defer_keep {
+            keep_or_hand(file.kept[0], c.file, c.home, mut c.sc.page_buf)
+            defer_keep = false
         }
         c.sc.page_buf = move even
         c.mode = .Plain
@@ -795,7 +821,13 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
             c.held.page = file.take(c.held.page, need + s.size, c.name, c.home)?
             plain_from_delta_strings(src, s, c.sc.delta_vals, mut plain)
         }
-        c.sc.dict_buf = std.mem.replace(mut c.sc.page_buf, move plain)
+        if defer_keep {
+            keep_or_hand(file.kept[0], c.file, c.home, mut c.sc.page_buf)
+            c.sc.page_buf = move plain
+            defer_keep = false
+        } else {
+            c.sc.dict_buf = std.mem.replace(mut c.sc.page_buf, move plain)
+        }
         c.mode = .Plain
         c.in_buf = true
         c.val_at = 0
@@ -836,6 +868,15 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
             c.val_end = pp.non_null
         }
         if c.change is .Scale(k) { scale_words(k, mut c.sc.delta_vals.slice_mut(0, c.val_end), mut c.page_high)? } else if c.change == .FromSpans { spans_of_words(mut c.sc.delta_vals.slice_mut(0, c.val_end), mut c.page_high) } else { convert_units(c.change, mut c.sc.delta_vals.slice_mut(0, c.val_end))? }
+    }
+    if defer_keep {
+        if c.mode == .Delta {
+            keep_or_hand(file.kept[0], c.file, c.home, mut c.sc.page_buf)
+        } else if !c.rowed && !c.leveled && (c.mode == .Plain || c.mode == .Lengths) {
+            c.keep_home = .Some(c.home)
+        } else {
+            file.kept[0].keep(c.file, c.home, c.sc.page_buf)
+        }
     }
     if c.page_row > 0 {
         let r: u64 = c.page_row
@@ -1001,6 +1042,7 @@ pub fn cursor_skip(mut c: ColumnCursor, file: Source, n: u64) fails { Error } {
         c.page_row += take
         c.page_left -= take
         c.rows_left -= take
+        if !c.pending && c.page_left == 0 && c.keep_home is .Some(_) { flush_kept(mut c, file.kept) }
         left -= take
     }
 }
@@ -1019,6 +1061,13 @@ priv fn cursor_advance(mut c: ColumnCursor, rows: u64) {
     c.page_row += rows
     c.page_left -= rows
     c.rows_left -= rows
+}
+
+@inline
+@overflow(wrap)
+priv fn advance_kept(mut c: ColumnCursor, file: Source, rows: u64) {
+    cursor_advance(mut c, rows)
+    if c.page_left == 0 && c.keep_home is .Some(_) { flush_kept(mut c, file.kept) }
 }
 
 /// Unpacks `nn` dictionary codes into `c.codes[0..nn]`, each checked against the dictionary.
@@ -1128,7 +1177,7 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out: 
             spread_i64(tmp[0..nn], c.sc.def_bits, c.page_row, rows, at, mut out, mut valid)
             c.dense = move tmp
         }
-        cursor_advance(mut c, rows)
+        advance_kept(mut c, file, rows)
         at += rows
     }
     nulls
@@ -1153,7 +1202,7 @@ priv fn read_words(mut c: ColumnCursor, file: Source, n: u64, mut out: [i64], mu
         // Mostly a batch lies in one page and has no nulls.
         if c.all_valid && rows == n {
             cursor_ints(mut c, file, n, mut out)?
-            cursor_advance(mut c, n)
+            advance_kept(mut c, file, n)
             return nulls
         }
         let tmp: Vec<i64> = std.mem.take(mut c.dense)
@@ -1177,7 +1226,7 @@ priv fn read_words(mut c: ColumnCursor, file: Source, n: u64, mut out: [i64], mu
             }
         }
         c.dense = move tmp
-        cursor_advance(mut c, rows)
+        advance_kept(mut c, file, rows)
         at += rows
     }
     c.over = over
@@ -1234,7 +1283,7 @@ pub fn cursor_and_range(mut c: ColumnCursor, file: Source, n: u64, lo: i64, hi: 
                 }
             }
         }
-        cursor_advance(mut c, rows)
+        advance_kept(mut c, file, rows)
         at += rows
     }
     and_hits(c.hit, n, mut sel)
@@ -1306,7 +1355,7 @@ pub fn cursor_read_valid(mut c: ColumnCursor, file: Source, n: u64, mut valid: [
             }
         }
         // The place among the values stays behind, which is harmless as nobody reads them.
-        if c.pending { cursor_skip(mut c, file, rows)? } else { cursor_advance(mut c, rows) }
+        if c.pending { cursor_skip(mut c, file, rows)? } else { advance_kept(mut c, file, rows) }
         at += rows
     }
     nulls
@@ -1428,7 +1477,7 @@ priv fn number_strings(
                 for i in at..at + rows { out[i] = NULL_ID }
                 if long { number_picked(mut c, m, given, mut names, among, what, filled, edge) }
                 scatter_u32(c.codes[0..m], c.remap, c.picked, mut out)
-                cursor_advance(mut c, rows)
+                advance_kept(mut c, file, rows)
                 at += rows
                 continue
             }
@@ -1463,7 +1512,7 @@ priv fn number_strings(
             }
         }
         if !c.all_valid { spread_ids(c.sc.def_bits, c.page_row, nn, rows, mut out[at..at + rows]) }
-        cursor_advance(mut c, rows)
+        advance_kept(mut c, file, rows)
         at += rows
     }
 }
