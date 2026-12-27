@@ -100,6 +100,7 @@ priv struct CacheEntry {
     /// `canon_order[phys]` is the canonical output index stored at physical column `phys` of `build`.
     priv canon_order: Vec<u64>,
     priv build: exec.CachedBuild,
+    priv bytes: u64 = 0,
     priv last_used: u64,
 }
 
@@ -177,7 +178,7 @@ pub fn Lake.set_join_cache_limit(mut l: Lake, max_bytes: u64, max_entry_bytes: u
         let c: JoinCache = boxed.take()
         c.max_bytes = max_bytes
         c.max_entry_bytes = if max_entry_bytes > 0 { std.num.min(max_entry_bytes, max_bytes) } else { max_bytes }
-        c.evict_to(max_bytes)
+        c.trim(max_bytes, c.max_entry_bytes)
         boxed.set(move c)
         l.join_cache = .Some(move boxed)
     }
@@ -223,6 +224,9 @@ priv fn init_join_run(mut r: Runner, meta: Option<Box<JoinMeta>>, mut cache: Opt
         cache = .Some(move boxed)
         return
     }
+    // A later request on the same slot may have a smaller grant. Enforce it before any hit.
+    let (total, each) = cache_caps(r, c)
+    c.trim(total, each)
     let mv: view JoinMeta = m.view()
     r.join_state = .Some(Box.new(JoinRunState {
         cache: move c,
@@ -242,6 +246,20 @@ priv fn finish_join_run(mut r: Runner, mut cache: Option<Box<JoinCache>>) {
     r.join_state = .Some(move boxed)
 }
 
+/// A smaller per-entry limit can invalidate even the most recently used build.
+priv fn JoinCache.trim(mut c: JoinCache, total: u64, each: u64) {
+    if c.used_bytes > each {
+        let entries: Vec<CacheEntry> = std.mem.replace(mut c.entries, [])
+        for e in move entries {
+            if e.bytes > each {
+                c.used_bytes -= e.bytes
+                c.evictions += 1
+            } else { c.entries.push(move e) }
+        }
+    }
+    c.evict_to(total)
+}
+
 /// Evicts least-recently-used entries until `used_bytes <= limit`.
 priv fn JoinCache.evict_to(mut c: JoinCache, limit: u64) {
     while c.used_bytes > limit && c.entries.len() > 0 {
@@ -250,7 +268,7 @@ priv fn JoinCache.evict_to(mut c: JoinCache, limit: u64) {
             if c.entries[i].last_used < c.entries[oldest].last_used { oldest = i }
         }
         if (try c.entries.remove(oldest)).ok() is .Some(gone) {
-            c.used_bytes = std.u64.saturating_sub(c.used_bytes, gone.build.bytes)
+            c.used_bytes = std.u64.saturating_sub(c.used_bytes, gone.bytes)
             c.evictions += 1
         } else { break }
     }
@@ -258,21 +276,22 @@ priv fn JoinCache.evict_to(mut c: JoinCache, limit: u64) {
 
 /// Inserts or replaces an entry under `max_bytes` / `max_entry_bytes`, evicting LRU entries as needed.
 priv fn JoinCache.put(mut c: JoinCache, move entry: CacheEntry, max_bytes: u64, max_entry: u64) {
-    if !c.enabled || max_bytes == 0 || entry.build.bytes > max_entry || entry.build.bytes > max_bytes { return }
+    entry.bytes = entry.build.bytes + join_key_bytes(entry.key, entry.canon_order)
+    if !c.enabled || max_bytes == 0 || entry.bytes > max_entry || entry.bytes > max_bytes { return }
     for i in 0..c.entries.len() {
         if c.entries[i].key == entry.key {
-            let old_bytes: u64 = c.entries[i].build.bytes
+            let old_bytes: u64 = c.entries[i].bytes
             c.used_bytes = std.u64.saturating_sub(c.used_bytes, old_bytes)
-            c.used_bytes += entry.build.bytes
+            c.used_bytes += entry.bytes
             c.entries[i] = move entry
             c.evict_to(max_bytes)
             return
         }
     }
-    let room: u64 = std.u64.saturating_sub(max_bytes, entry.build.bytes)
+    let room: u64 = std.u64.saturating_sub(max_bytes, entry.bytes)
     c.evict_to(room)
-    if c.used_bytes + entry.build.bytes > max_bytes { return }
-    c.used_bytes += entry.build.bytes
+    if c.used_bytes + entry.bytes > max_bytes { return }
+    c.used_bytes += entry.bytes
     c.entries.push(move entry)
 }
 
@@ -442,7 +461,8 @@ priv fn canonical_build_key(
     }
     either.sort_by(|a: Vec<Vec<scan.IntRange>>, b: Vec<Vec<scan.IntRange>>| -> std.Ordering { clause_sort_key(a).cmp(clause_sort_key(b)) })
 
-    // Walk post-scan steps (Filter / Compute only), substituting query column IDs with canonical expressions.
+    // Flattening filters and substituting computed columns loses evaluation order.
+    // A guard may be the only reason a subsequent cast or division succeeds.
     let from_ids: Vec<u64> = d.ids.clone()
     let to_exprs: Vec<exec.Ex> = [exec.Ex.col(canon_of[i], d.types[i]) for i in 0..n_scan]
     let filters: Vec<exec.Ex> = []
@@ -450,7 +470,7 @@ priv fn canonical_build_key(
         match step {
             .Filter { all } => {
                 for e in all {
-                    if e.draws() || expr_has_param(e) { return .None }
+                    if e.risky() || e.draws() || expr_has_param(e) { return .None }
                     let ce: exec.Ex = e.replace(from_ids, to_exprs)
                     if !all_cols_within(ce, n_scan) { return .None }
                     filters.push(move ce)
@@ -458,7 +478,7 @@ priv fn canonical_build_key(
             }
             .Compute { items } => {
                 for (id, e) in items {
-                    if e.draws() || expr_has_param(e) { return .None }
+                    if e.risky() || e.draws() || expr_has_param(e) { return .None }
                     let ce: exec.Ex = e.replace(from_ids, to_exprs)
                     if !all_cols_within(ce, n_scan) { return .None }
                     set_mapping(mut from_ids, mut to_exprs, id, move ce)
@@ -477,7 +497,7 @@ priv fn canonical_build_key(
         raw_outputs.push(move ce)
     }
     for e in near {
-        if e.draws() || expr_has_param(e) || e.typ is .Nested(_) { return .None }
+        if e.risky() || e.draws() || expr_has_param(e) || e.typ is .Nested(_) { return .None }
         let ce: exec.Ex = e.replace(from_ids, to_exprs)
         if !all_cols_within(ce, n_scan) { return .None }
         raw_outputs.push(move ce)
@@ -498,7 +518,7 @@ priv fn canonical_build_key(
     // Canonicalize join key expressions.
     let canon_keys: Vec<exec.Ex> = []
     for e in key_exprs {
-        if e.draws() || expr_has_param(e) || e.typ is .Nested(_) { return .None }
+        if e.risky() || e.draws() || expr_has_param(e) || e.typ is .Nested(_) { return .None }
         let ce: exec.Ex = e.replace(from_ids, to_exprs)
         if !all_cols_within(ce, n_scan) { return .None }
         canon_keys.push(move ce)
@@ -599,6 +619,24 @@ priv fn lookup_mapping(from: Vec<u64>, to: Vec<exec.Ex>, id: u64) -> Option<exec
 
 // ---- Lookup, Capture, Settle & Reclaim ----
 
+/// A hit replaces the scan before it can consume its speculative reads. A second
+/// scan of this table can still need the same files.
+priv fn skip_build_reads(mut r: Runner, p: Pipe) {
+    let .Scan(d) = p.source else { return }
+    if r.stats[d.table].reads != 1 || r.ahead.len() + r.beside.len() + r.waiting.len() == 0 { return }
+    let files: Map<str, bool> = Map.new()
+    for e in r.stats[d.table].files { files.insert(e.url.clone(), true) }
+    r.ahead = without_build_files(std.mem.take(mut r.ahead), files)
+    r.beside = without_build_files(std.mem.take(mut r.beside), files)
+    r.waiting = without_build_files(std.mem.take(mut r.waiting), files)
+}
+
+priv fn without_build_files(move reads: Vec<scan.Coming>, files: Map<str, bool>) -> Vec<scan.Coming> {
+    let out: Vec<scan.Coming> = []
+    for c in move reads { if !files.contains(c.url) { out.push(move c) } }
+    out
+}
+
 /// Attempts to satisfy a region build `(p, ids, near)` from the cross-query join build cache.
 /// On a hit, installs the cached rows + equijoin indexes into `r.ctx` under the current query's
 /// column IDs (skipping both scanning and index construction) and returns `.Some(table)`.
@@ -655,6 +693,7 @@ priv fn try_reuse_with_spec(
         let t: u64 = r.ctx.rename(st.borrowed[i].table, st.borrowed[i].table_ids.clone(), to_ids)
         if new_items.len() > 0 { note_keyed(mut r, new_items, t) }
         keep(mut r, p, ids, t)
+        skip_build_reads(mut r, p)
         st.hits += 1
         st.cache.hits += 1
         boxed.set(move st)
@@ -681,7 +720,7 @@ priv fn try_reuse_with_spec(
         r.join_state = .Some(move boxed)
         return .None
     }
-    st.cache.used_bytes = std.u64.saturating_sub(st.cache.used_bytes, entry.build.bytes)
+    st.cache.used_bytes = std.u64.saturating_sub(st.cache.used_bytes, entry.bytes)
     st.cache.clock += 1
     let used_at: u64 = st.cache.clock
 
@@ -694,6 +733,7 @@ priv fn try_reuse_with_spec(
     let (t, _) = r.ctx.import_build(move entry.build, table_ids)
     if new_items.len() > 0 { note_keyed(mut r, new_items, t) }
     keep(mut r, p, ids, t)
+    skip_build_reads(mut r, p)
     st.borrowed.push(BorrowedBuild {
         key: move entry.key,
         canon_order: move entry.canon_order,
@@ -764,7 +804,7 @@ priv fn note_candidate_with_spec(
     st.cache.misses += 1
     r.trace.push("join build cache miss: $label")
     let (_, max_entry) = cache_caps(r, st.cache)
-    if r.ctx.table_row_bytes(table) <= max_entry {
+    if r.ctx.table_row_bytes(table) <= std.u64.saturating_sub(max_entry, join_key_bytes(key, canon_order)) {
         r.ctx.hold(table)
         st.candidates.push(JoinCandidate {
             key: move key,
