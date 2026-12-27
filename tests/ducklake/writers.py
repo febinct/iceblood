@@ -2,7 +2,7 @@
 
     python3 tests/ducklake/writers.py ICEBLOOD SEED SECONDS [--duckdb] [--postgres 'host=.. port=.. user=.. dbname=..' | --mysql 'host=.. port=.. user=.. password=..']
 
-Six clients add 1 to rows, move 1 from one row to another, insert and delete rows of their own, upsert and alter. Each change that is reported
+Six clients create the catalog, a table and a schema each at the same moment. Then they add 1 to rows, move 1 from one row to another, insert and delete rows of their own, upsert and alter. Each change that is reported
 as done must be there once, and none that failed. A reader looks on: the total never falls. With --duckdb two more clients are DuckDB's.
 The catalog is a file of SQLite unless a server is given.
 """
@@ -63,7 +63,11 @@ def client(k, run):
         got = run(q)
         with lock:
             done[what if isinstance(got, list) else what + ' failed'] += 1
-            if not isinstance(got, list): errors[got[:150]] += what != 'alter'; continue
+            if not isinstance(got, list):
+                errors[got[:150]] += what != 'alter'
+                # A change of the schema fails for what it asks, never because another writer was first.
+                if run is ice and ('conflict' in got or 'uplicate' in got): problems.append(f'{q}: {got}')
+                continue
             if what == 'add': added[i] += 1
             elif what == 'move': added[i] += 1; added[j] -= 1
             elif what == 'insert': mine.update({(k, seq), (k, -seq)}); own += [seq, -seq]
@@ -79,6 +83,19 @@ def reader():
         if int(got[1][1]) != ROWS or int(got[1][0]) < last: problems.append(f'reader: {got[1]} after {last}')
         last = int(got[1][0])
 
+
+def first(k):
+    for q in (f'create table first{k} (a int)', f'create schema space{k}', f'alter table first{k} add column b int', f'create view look{k} as select {k} as k'):
+        got = ice(q)
+        if not isinstance(got, list): problems.append(f'{q}: {got}')
+
+
+together = [threading.Thread(target=first, args=(k,)) for k in range(6)]
+for t in together: t.start()
+for t in together: t.join()
+for k in range(6):
+    got = ice(f'select a, b, k from look{k} left join first{k} on true')
+    if got != [['a', 'b', 'k'], ['NULL', 'NULL', str(k)]] and got != [['a', 'b', 'k'], ['', '', str(k)]]: problems.append(f'first{k}: {got}')
 
 for q in (f'create table acc (id int, v bigint)', f'insert into acc select r, 0 from range({ROWS}) x(r)', 'create table log (client int, seq int)', 'create table ups (c int, n int)'):
     got = ice(q); assert isinstance(got, list), got
