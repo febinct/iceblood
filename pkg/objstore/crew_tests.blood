@@ -25,22 +25,92 @@ test "a caller that never waits calls for another one while somebody sleeps" {
     }
 }
 
-test "a worker is woken once for each call, and nobody is called who isn't asleep" {
+test "a worker is woken at most once per sleeper, callers and helpers stay separate, and drain clears leftovers" {
     let c = Crew.new()
     c.wake()
-    assert c.calls.available_permits() == 0
+    assert c.calls.available_permits() == 0 && c.caller_calls.available_permits() == 0
     c.lie_down()
     c.lie_down()
     c.wake()
     assert c.calls.available_permits() == 1
     c.wake_all()
-    assert c.calls.available_permits() == 3
+    assert c.calls.available_permits() == 2
+    // Repeated wakes while permits are already waiting for every sleeper don't pile up surplus permits.
     c.wake_some(1)
-    assert c.calls.available_permits() == 4
     c.wake_some(5)
-    assert c.calls.available_permits() == 6
-    c.get_up()
-    c.get_up()
     c.wake_all()
-    assert c.calls.available_permits() == 6
+    assert c.calls.available_permits() == 2
+    // Callers don't count as helper sleepers, and wake_some overflows to them when helpers are covered.
+    c.lie_down_caller()
+    assert c.has_sleepers()
+    c.wake_some(1)
+    assert c.caller_calls.available_permits() == 1
+    c.wake_caller()
+    assert c.caller_calls.available_permits() == 1
+    c.get_up()
+    c.get_up()
+    assert !c.has_sleepers()
+    c.get_up_caller()
+    c.wake_all()
+    assert c.calls.available_permits() == 2 && c.caller_calls.available_permits() == 1
+    c.drain()
+    assert c.calls.available_permits() == 0 && c.caller_calls.available_permits() == 0
+}
+
+@derive(Copy)
+priv struct CrewRound {
+    priv ready: u64 = 0,
+    priv open: u64 = 0,
+    priv done: u64 = 0,
+}
+
+test "concurrent callers and helpers wake without hangs across thousands of short rounds" {
+    provide { std.tasks.PoolTasks } {
+        let c = Crew.new()
+        for workers in [2u64, 4u64, 16u64] {
+            for round in 0u64..1_000 {
+                let items: u64 = 1 + round % (workers + 3)
+                let lock: std.sync.Mutex<CrewRound> = std.sync.Mutex.new(CrewRound { ready: 1, open: items })
+                c.drain()
+                let counts: Vec<u64> = std.tasks.run_workers<u64>(workers, |k: u64| -> u64 {
+                    let helper: bool = workers > 2 && k >= workers / 2
+                    let resting: u64 = 0 // 0 awake, 1 helper, 2 caller
+                    let ran: u64 = 0
+                    defer {
+                        if resting == 1 { c.get_up() } else if resting == 2 { c.get_up_caller() }
+                    }
+                    loop {
+                        let (got, more, over, spawned): (bool, u64, bool, u64) = lock.with(|mut s: CrewRound| -> (bool, u64, bool, u64) {
+                            if s.open == 0 { return (false, 0, true, 0) }
+                            if s.ready > 0 {
+                                s.ready -= 1
+                                let add: u64 = if s.done == 0 && s.open > 1 { s.open - 1 } else { 0 }
+                                if add > 0 { s.ready += add }
+                                s.done += 1
+                                s.open -= 1
+                                return (true, s.ready, s.open == 0, add)
+                            }
+                            (false, 0, false, 0)
+                        })
+                        if got {
+                            if resting == 1 { c.get_up(); resting = 0 } else if resting == 2 { c.get_up_caller(); resting = 0 }
+                            ran += 1
+                            if over { c.wake_all() } else if spawned > 0 { c.wake_some(spawned) } else if more > 0 { c.wake() }
+                            continue
+                        }
+                        if over { return ran }
+                        if resting == 0 {
+                            if helper { c.lie_down(); resting = 1 } else { c.lie_down_caller(); resting = 2 }
+                            continue
+                        }
+                        if resting == 1 { c.sleep() } else { c.sleep_caller() }
+                    }
+                })
+                let _ = lock.into_inner()
+                let total: u64 = 0
+                for x in counts { total += x }
+                assert total == items
+            }
+        }
+    }
 }

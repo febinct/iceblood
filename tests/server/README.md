@@ -49,6 +49,7 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `limit.py` | A query that needs more than `--engine-memory` ends its engine and nothing else. Linux only. Starts its own server |
 | `spill.py` | `--memory` with a small cache: the same answer from spilled rows, and no files left after an engine or the server is killed. Starts its own servers |
 | `transactions.py` | Transactions over HTTP: isolation, ownership, conflicts, idle timeout, slots, engine crashes before and after commit, repeated commits and their limits, outcome retention, maximum duration, ten concurrent clients. Starts its own servers |
+| `wakeups.py [RUNS]` | Lost-wakeup stress test: thousands of concurrent short queries on few (2) and many (16) workers, plus back-to-back CLI batches with cache on and off, verifying answers against DuckDB with tight timeouts so no query hangs. Starts its own servers |
 | `perf.py` | Prints transfer speed for each codec and number of streams. Checks nothing |
 
 Some of `hard.py` and `check.py` only prints answers for a person to read, such as those to malformed requests.
