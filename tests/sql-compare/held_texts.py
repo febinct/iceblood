@@ -8,7 +8,7 @@ db = duckdb.connect()
 home = tempfile.mkdtemp()
 REPEATS = 5
 FILES = []
-for f in range(5):
+for f in range(7):
     path = os.path.join(home, f't{f}.parquet')
     rows = R.choice([60_000, 250_000, 400_000])
     # Few rows repeat a text, most do, or a few texts have many of the rows.
@@ -16,11 +16,16 @@ for f in range(5):
     pad = R.choice([0, 20, 90, 700 if rows < 100_000 else 200])
     # Long texts that come again after many others: a worker looks for them among all from some point on.
     if f == 4: rows, key, pad = 400_000, 'hash(i) % 100000', 900
+    # Uncompressed and V2 files must stay on the copy path without crashing or misreading.
+    codec = 'NONE' if f == 5 else R.choice(['zstd', 'snappy', 'lz4'])
+    ver = '2.0' if f == 6 else '1.0'
     text = f"""case when hash(i * 7) % 100 < {R.choice([0, 0, 3])} then null when hash(i * 11) % 100 < {R.choice([0, 2, 50])} then ''
         else '{R.choice(['http://', 'é', ''])}' || ({key}) || repeat('x', (hash({key} + 1) % {pad + 1})::int) end"""
     pq.write_table(db.sql(f"select i::bigint i, {text} s, (hash(i) % 1000)::int v, (hash(i) % 7)::int k, md5(i::varchar) u from range({rows}) r(i)").to_arrow_table(), path,
-        compression=R.choice(['zstd', 'snappy', 'lz4']), use_dictionary=R.choice([False, False, ['k', 's']]), data_page_version='1.0', data_page_size=R.choice([70_000, 300_000, 1 << 20]), row_group_size=R.choice([50_000, 100_000, rows]))
+        compression=codec, use_dictionary=False if f in (5, 6) else R.choice([False, False, ['k', 's']]), data_page_version=ver, data_page_size=R.choice([70_000, 300_000, 1 << 20]), row_group_size=R.choice([50_000, 100_000, rows]))
     FILES.append(f"'{path}'")
+# Also scan multiple files at once so uncached held pages from different files must keep distinct identities.
+FILES.append(f"'{home}/t[0-2].parquet'")
 # A file that changed less than two seconds ago isn't cached.
 time.sleep(2.2)
 
@@ -31,7 +36,7 @@ for _ in range(N):
     key = R.choice(['s', 's', 's', 'u'])
     groups = f"select {R.choice(['', '1 one, '])}{key} s, count(*) c, sum(v) t{R.choice(['', ', max(i) m', ', min(u) m'])} from {file}{where} group by {key}"
     q = groups + R.choice([f' having count(*) > {R.choice([1, 3])}', '', '', '']) + f' order by {by} desc nulls last{R.choice(["", "", ", s nulls last"])} limit {R.choice([1, 10, 10, 500])}'
-    more = [*R.choice([[], [], ['--workers', '1'], ['--workers', '7'], ['--memory', '40'], ['--memory', '150'], ['--memory', '600']]), '--cache-memory', R.choice(['0', '20', '400', '400', '400'])]
+    more = [*R.choice([[], [], ['--workers', '1'], ['--workers', '7'], ['--memory', '40'], ['--memory', '80'], ['--memory', '150'], ['--memory', '600']]), '--cache-memory', R.choice(['0', '0', '20', '400', '400'])]
     clean = lambda rows: [tuple('' if v in (None, 'NULL') else str(v) for v in r) for r in rows]
     want = clean(db.execute(q).fetchall())
     p = subprocess.run([BIN, '--no-init', '--mode', 'csv', *more, ';\n'.join([q] * REPEATS)], capture_output=True, text=True)
