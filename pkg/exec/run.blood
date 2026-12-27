@@ -354,19 +354,48 @@ priv fn only_values(p: Pipeline, id: u64) -> bool {
     aggs.all(|a: Agg| -> bool { (a.distinct || a.kind is .Min | .Max | .Any | .BitAnd | .BitOr | .AboutDistinct) && a.filter.len() == 0 && a.arg.len() == 1 && a.arg[0].op == .Col && a.arg[0].v.to_u64() == id })
 }
 
-/// Whether `p` only groups by the text column `id` or counts its distinct values, besides at most asking whether it is null or empty.
+/// Whether `p` only groups by the text column `id` (or `CASE`/`COALESCE` of it with constants and nulls) or counts its distinct values,
+/// besides at most asking whether it is null or empty.
 priv fn only_copied(p: Pipeline, id: u64) -> bool {
     let .Aggregate { aggs, .. } = p.finish else { return false }
+    let ids: Vec<u64> = [id]
     for s in p.steps {
         let fine: bool = match s {
-            .Filter { all } => all.all(|e: Ex| -> bool { asks_presence(e, id) }),
-            .Compute { items } => items.all(|x: (u64, Ex)| -> bool { asks_presence(x.1, id) }),
+            .Filter { all } => all.all(|e: Ex| -> bool { ids.all(|x: u64| -> bool { asks_presence(e, x) }) }),
+            .Compute { items } => for (out_id, e) in items {
+                if ids.all(|x: u64| -> bool { asks_presence(e, x) }) { continue }
+                if copies_column(e, ids) {
+                    if !ids.contains(out_id) { ids.push(out_id) }
+                    continue
+                }
+                break false
+            } else { true },
             // A join may keep or compare anything.
             _ => false,
         }
         if !fine { return false }
     }
-    aggs.all(|a: Agg| -> bool { a.filter.all(|e: Ex| -> bool { asks_presence(e, id) }) && a.arg.all(|e: Ex| -> bool { asks_presence(e, id) || a.kind == .Count && e.op == .Col }) })
+    aggs.all(|a: Agg| -> bool {
+        a.filter.all(|e: Ex| -> bool { ids.all(|x: u64| -> bool { asks_presence(e, x) }) })
+            && a.arg.all(|e: Ex| -> bool { ids.all(|x: u64| -> bool { asks_presence(e, x) || a.kind == .Count && e.op == .Col }) })
+    })
+}
+
+/// Whether `e` is a `CASE` or `COALESCE` whose result branches are all one of `ids`, text/blob constants, or null,
+/// and whose conditions read `ids` at most for null or empty.
+priv fn copies_column(e: Ex, ids: Vec<u64>) -> bool {
+    if e.op == .Null || (e.op == .Const && e.typ is .Text | .Blob | .Json) { return true }
+    if e.op == .Cast && e.typ is .Text | .Blob | .Json && e.args.len() == 1 && e.args[0].op == .Const && e.args[0].typ is .Text | .Blob | .Json { return true }
+    if e.op == .Col { return ids.contains(e.v.to_u64()) }
+    if !(e.typ is .Text | .Blob | .Json) { return false }
+    if e.op == .Case {
+        for i in 0..e.args.len() / 2 {
+            if !ids.all(|x: u64| -> bool { asks_presence(e.args[i * 2], x) }) || !copies_column(e.args[i * 2 + 1], ids) { return false }
+        }
+        return e.args.len() % 2 == 0 || copies_column(e.args[e.args.len() - 1], ids)
+    }
+    if e.op == .Coalesce { return e.args.all(|a: Ex| -> bool { copies_column(a, ids) }) }
+    false
 }
 
 /// Whether `e` reads column `id` at most to see if it is null or empty.

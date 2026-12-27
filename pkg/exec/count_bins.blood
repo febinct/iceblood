@@ -714,29 +714,73 @@ priv fn reaching(bins: [u32], live: [u64], first: u64) -> Vec<u32> {
 /// So many times more strings than groups are left make a new dictionary for those worth it.
 priv const STRINGS_LEFT: u64 = 4
 
-/// The column of plain texts that is a grouping key as it is, of groups of which only the first by a count or sum are wanted: then nearly all
-/// texts are dropped before anybody reads them again.
-pub fn find_held(p: Prog) -> Option<(u64, u64)> {
-    if p.sets_of.len() > 0 || p.calls.len() != 1 || p.decider() is .None { return .None }
+/// The columns of plain texts that are grouping keys as they are (or through `CASE`/`COALESCE` with constants and nulls),
+/// of groups of which only the first by a count or sum are wanted: then nearly all texts are dropped before anybody reads them again.
+pub fn find_held(p: Prog) -> Vec<(u64, u64)> {
+    if p.sets_of.len() > 0 || p.decider() is .None { return [] }
     // Joins and lists make rows between batches, when strings in a page that the scan still reads can't be read.
-    if p.joins.len() > 0 || p.spreads.len() > 0 || p.lambdas.len() > 0 || p.trees.len() > 0 || p.states.any(|s: StateSpec| -> bool { s.distinct }) { return .None }
-    let call: view TextCall = p.calls[0]
-    if !(call.op is .Copy) || call.args.len() != 1 || p.states.any(|s: StateSpec| -> bool { s.names == .Own(call.out) }) { return .None }
-    if !p.outs.any(|r: u32| -> bool { p.meta[r.to_u64()].names == .Own(call.out) }) { return .None }
-    if call.args[0].names is .Scan(c) { .Some((c, call.out)) } else { .None }
+    if p.joins.len() > 0 || p.spreads.len() > 0 || p.lambdas.len() > 0 || p.trees.len() > 0 || p.states.any(|s: StateSpec| -> bool { s.distinct }) { return [] }
+    let how: Vec<Storing> = storing(p)
+    let out: Vec<(u64, u64)> = []
+    for d in 0..p.owns {
+        if how[d] != .Keys { continue }
+        if p.states.any(|s: StateSpec| -> bool { s.names == .Own(d) }) { continue }
+        if !p.outs.any(|r: u32| -> bool { p.meta[r.to_u64()].names == .Own(d) }) { continue }
+        if p.fixed.any(|f: Fixed| -> bool { p.meta[f.reg.to_u64()].names == .Own(d) }) { continue }
+        if p.calls.any(|call: TextCall| -> bool { call.args.any(|a: TextArg| -> bool { a.names == .Own(d) }) }) { continue }
+        if p.ins.any(|ins: Ins| -> bool { ins.op is .Head(_) | .Pack { .. } | .Slot { .. } && ins.args.any(|r: u32| -> bool { p.meta[r.to_u64()].names == .Own(d) }) }) { continue }
+        let col: Option<u64> = .None
+        let ok: bool = for call in p.calls {
+            if call.out != d { continue }
+            if !(call.op is .Copy) || call.args.len() != 1 { break false }
+            match call.args[0].names {
+                .Scan(c) => {
+                    if col is .Some(prev) {
+                        if prev != c { break false }
+                    } else { col = .Some(c) }
+                }
+                .Own(_) => {
+                    let .Some(r) = call.args[0].reg else { break false }
+                    if !p.fixed.any(|f: Fixed| -> bool { f.reg == r && f.s is .Some(_) }) { break false }
+                }
+                _ => { break false }
+            }
+        } else { true }
+        if !ok { continue }
+        let .Some(c) = col else { continue }
+        if out.any(|h: (u64, u64)| -> bool { h.0 == c }) { continue }
+        out.push((c, d))
+    }
+    out
+}
+
+/// The worker dictionary that holds pages of scan column `col`, if any.
+pub fn Prog.held_dict(p: Prog, col: u64) -> Option<u64> {
+    for (c, d) in p.held { if c == col { return .Some(d) } }
+    .None
 }
 
 /// Whether strings are in a page that the scan still reads.
-pub fn Worker.awaits_pages(w: Worker, p: Prog) -> bool { if p.held is .Some((_, d)) { w.own[d].awaits_pages() } else { false } }
+pub fn Worker.awaits_pages(w: Worker, p: Prog) -> bool { p.held.any(|h: (u64, u64)| -> bool { w.own[h.1].awaits_pages() }) }
 
 /// Whether the worker's keys are in pages.
-pub fn Worker.holds_pages(w: Worker, p: Prog) -> bool { if p.held is .Some((_, d)) { w.own[d].holds } else { false } }
+pub fn Worker.holds_pages(w: Worker, p: Prog) -> bool { p.held.any(|h: (u64, u64)| -> bool { w.own[h.1].holds }) }
 
 /// Copies the strings that are left out of the pages, before the merge goes through them in no order.
 pub fn Worker.end_holding(mut w: Worker) {
     for t in mut w.own {
         if t.holds { t.flatten() }
         t.leave_unused(mut w.spent)
+    }
+}
+
+/// [[Worker.end_holding]] only for the held dictionaries that aren't lazy.
+pub fn Worker.end_holding_some(mut w: Worker, held: Vec<(u64, u64)>, lazy: Vec<bool>) {
+    for (_, d) in held {
+        if !lazy[d] {
+            if w.own[d].holds { w.own[d].flatten() }
+            w.own[d].leave_unused(mut w.spent)
+        }
     }
 }
 
