@@ -16,6 +16,7 @@ remote/trips.py
 server/descriptor_table.py
 server/crashed.py
 server/full.py
+server/shared_pages.py
 server/overlaps.py
 server/states.py 12 12 4 6
 server/states.py --folder 2 6 4 6
