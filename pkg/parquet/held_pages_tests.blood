@@ -105,6 +105,82 @@ test "a page of which few strings stay is given back at once" {
     assert t.at(0) == [7] && t.at(1) == [2, 3] && t.at(2) == [4]
 }
 
+test "held pages work before freeze, preserve pre-interned constants, and survive mid-page freeze" {
+    let vals: Vec<Vec<u8>> = [[], std.bytes.of_str("hit"), std.bytes.of_str("alpha"), std.bytes.of_str("beta"), std.bytes.of_str("hit"), []]
+    let (bytes, at) = plain_page(vals)
+    let names: StrTable = StrTable.new()
+    names.copied = true
+    names.places = at.clone()
+    names.splits = [Split { bytes: bytes.clone() }]
+    names.lent_pages = [(2, 10)]
+
+    let t: StrTable = StrTable.new()
+    t.hold_pages()
+    // Pre-intern CASE constants before reading any scan pages.
+    let id_empty: u32 = t.intern([])
+    let id_hit: u32 = t.intern(std.bytes.of_str("hit"))
+    let ids: Vec<i64> = []
+    t.intern_from(names, [0, 1, 2, 3, 4, 5], mut ids)
+    assert t.awaits_pages() && !t.is_flat() && !t.had_loose_held()
+    // Constant strings equal to column values must share the same id.
+    assert ids[0] == id_empty.to_i64() && ids[5] == id_empty.to_i64()
+    assert ids[1] == id_hit.to_i64() && ids[4] == id_hit.to_i64()
+    assert ids[2] != ids[3]
+
+    // Copying from a separate constant table while the scan page is still awaited matches pre-interned constants cleanly.
+    let consts: StrTable = StrTable.new()
+    let c0: u32 = consts.intern([])
+    let c1: u32 = consts.intern(std.bytes.of_str("hit"))
+    let c_ids: Vec<i64> = []
+    t.intern_from(consts, [c0.to_u64(), c1.to_u64()], mut c_ids)
+    assert c_ids == [id_empty.to_i64(), id_hit.to_i64()] && !t.had_loose_held()
+
+    // Freezing mid-page while the scan page is still awaited must still match slots via at_or.
+    t.freeze()
+    let more: Vec<i64> = []
+    t.intern_from(names, [2, 3, 0], mut more)
+    assert more == [ids[2], ids[3], id_empty.to_i64()]
+
+    // Overwriting a copied-out page's original buffer must not corrupt copied strings.
+    let page = HeldPage { file: 2, home: 10, bytes: bytes.clone() }
+    t.take_page(mut page)
+    assert !t.awaits_pages() && page.bytes.len() == 0
+    assert t.at(ids[2].to_u64()) == std.bytes.of_str("alpha")
+    assert t.at(ids[3].to_u64()) == std.bytes.of_str("beta")
+}
+
+test "a fallback batch without lent_pages handles awaited slot collisions safely" {
+    provide { std.tasks.PoolTasks } {
+        let vals: Vec<Vec<u8>> = [std.bytes.of_str("page-only-one"), std.bytes.of_str("page-only-two")]
+        let (bytes, at) = plain_page(vals)
+        let names: StrTable = StrTable.new()
+        names.copied = true
+        names.places = at.clone()
+        names.splits = [Split { bytes: bytes.clone() }]
+        names.lent_pages = [(5, 99)]
+
+        let t: StrTable = StrTable.new()
+        t.hold_pages()
+        let first: Vec<i64> = []
+        t.intern_from(names, [0, 1], mut first)
+        assert t.awaits_pages() && !t.had_loose_held()
+
+        // A fallback batch has copied bytes without lent_pages while page (5, 99) is still awaited.
+        let fallback: StrTable = StrTable.new()
+        let f0: u32 = fallback.add(vals[0])
+        let second: Vec<i64> = []
+        t.intern_from(fallback, [f0.to_u64()], mut second)
+        assert t.had_loose_held() && t.may_repeat()
+
+        let page = HeldPage { file: 5, home: 99, bytes: bytes.clone() }
+        t.take_page(mut page)
+        assert !t.awaits_pages()
+        // StrTable.identify must give the awaited string and its fallback duplicate the same id.
+        let maps: Vec<Vec<i64>> = StrTable.identify([move t])
+        assert maps[0][first[0].to_u64()] == maps[0][second[0].to_u64()]
+    }
+}
+
 priv fn some_text(k: u64) -> Vec<u8> { Vec.filled<u8>(1 + k % 23, (k % 251).to_u8()) }
 
 /// Writes `bytes` to a temporary file, maps it read-only, and removes the directory entry so only the mapping holds it.

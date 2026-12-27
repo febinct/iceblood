@@ -88,8 +88,8 @@ pub struct Worker {
     priv told_rows: u64 = 0,
     /// Whether it makes room as soon as no string is in a page that the scan still reads.
     priv stalled: bool = false,
-    /// The same of [[Worker.look_for_all]].
-    priv looks: bool = false,
+    /// The same of [[Worker.look_for_all]], by dictionary.
+    priv looks: Vec<u64> = [],
     /// Whether to look at the texts of keys before the next batch, and the different ones among them, by dictionary.
     priv forgets: bool = false,
     /// Rows that it took from the batch it is at. A join may make many of each.
@@ -341,13 +341,14 @@ pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Work
     for own in set { w.regs.push(if own { Reg.empty() } else { spare.reg() }) }
     for _ in 0..p.owns { w.own.push(parquet.StrTable.new()) }
     w.storing = storing(p)
-    if p.held is .Some((_, d)) { w.own[d].hold_pages() }
+    for (_, d) in p.held { w.own[d].hold_pages() }
     for d in carried_texts(p) { w.own[d].known_part = CARRIED_KNOWN_PART }
     if w.storing.contains(.Keys) { w.limit = LOCAL_TEXTS }
     for _ in p.trees { w.kids.push([]) }
     for t in p.looks { w.sights.push(Sight.new(t.len())) }
     for _ in p.calls { w.caches.push(Cache { state: [], vals: [] }) }
     w.fix(cx, mut spare)
+    w.fix_held_consts(p)
     for _ in p.joins {
         w.rooms.push(PairRoom { pair: [], row: [], saved: [], hit: [] })
         w.shorts.push(Shortlists {})
@@ -397,6 +398,23 @@ pub fn Worker.fix(mut w: Worker, cx: Context, mut spare: Spare) {
             std.slice.fill<i64>(mut r.high.slice_mut(0, BATCH), x.hi)
         }
         w.regs[f.reg.to_u64()] = move r
+    }
+}
+
+/// Pre-interns constant texts copied into held dictionaries (e.g. `CASE ... ELSE ''`), so they stay readable even while scan pages are awaited.
+pub fn Worker.fix_held_consts(mut w: Worker, p: Prog, maps: Option<[std.ReadMap]> = .None) {
+    for (_, d) in p.held {
+        if !w.own[d].holds { continue }
+        for call in p.calls {
+            if call.out != d || !(call.op is .Copy) || call.args.len() != 1 { continue }
+            let .Some(r) = call.args[0].reg else { continue }
+            for f in p.fixed {
+                if f.reg == r {
+                    if f.s is .Some(s) { let _ = w.own[d].intern(bytes_of(f.typ, s), maps) }
+                    break
+                }
+            }
+        }
     }
 }
 
@@ -2290,7 +2308,7 @@ priv fn copy_string(mut w: Worker, cx: Context, names: [parquet.StrTable], from:
         .Own(d) => w.own[d].at_mapped(maps, id),
         .None | .Slot { .. } => names[0].at(0),
     }
-    let r: i64 = into.intern(s).to_i64()
+    let r: i64 = into.intern(s, maps).to_i64()
     w.own[out] = move into
     r
 }
@@ -2645,8 +2663,9 @@ pub fn Worker.finish_part(mut w: Worker, cx: Context, last: bool = false) {
     let blind: bool = w.repeats_keys()
     // One that begins with frozen texts isn't frozen itself, see [[Worker.set_aside]], but may have a text twice just as well. That happens
     // where keys that were numbered as they came no longer are, because a filter dropped the row that a text was new in.
-    let loose: bool = w.loose > 0 || blind || w.groups.frozen > 0 || w.froze_keys()
-    let part = Part { n: n, keys: [], marks: [], rows: [], states: [], loose: loose, alone: if blind { 0 } else { w.groups.frozen }, sorted: if loose { .None } else { w.groups.sorted_key() } }
+    let loose_held: bool = w.own.any(|t: parquet.StrTable| -> bool { t.had_loose_held() })
+    let loose: bool = w.loose > 0 || blind || w.groups.frozen > 0 || w.froze_keys() || loose_held
+    let part = Part { n: n, keys: [], marks: [], rows: [], states: [], loose: loose, alone: if blind || loose_held { 0 } else { w.groups.frozen }, sorted: if loose { .None } else { w.groups.sorted_key() } }
     part.keys = std.mem.replace<Vec<Vec<i64>>>(mut w.groups.keys, [])
     let rooms: Vec<Vec<i64>> = if last { [] } else { std.mem.take(mut w.emptied) }
     for _ in 0..w.groups.nk { w.groups.keys.push(rooms.try_pop() ?? []) }
@@ -2801,6 +2820,37 @@ priv fn Worker.run_again(mut s: Worker, shared: Work, b: scan.Batch, names: [par
     true
 }
 
+priv fn Worker.take_own_page(mut s: Worker, shared: Work, col: u64, mut p: parquet.HeldPage, maps: Option<[std.ReadMap]>) {
+    if !s.ready { return }
+    let prog: view Prog = shared.cx.progs[s.branch]
+    if prog.held_dict(col) is .Some(d) {
+        s.own[d].take_page(mut p)
+        if s.looks.contains(d) && !s.own[d].awaits_pages() {
+            s.looks = [k for k in s.looks if k != d]
+            s.look_for_all(d, maps)
+        }
+        if s.stalled && !s.awaits_pages(prog) {
+            s.stalled = false
+            s.relieve(shared.cx, is_set(shared.tight), maps)
+        }
+    }
+}
+
+priv fn Worker.settle_held(mut s: Worker, shared: Work, col: u64, file: u64, home: u64, page: [u8], maps: Option<[std.ReadMap]>) {
+    let prog: view Prog = shared.cx.progs[s.branch]
+    if prog.held_dict(col) is .Some(d) {
+        s.own[d].copy_out(file, home, page)
+        if s.looks.contains(d) && !s.own[d].awaits_pages() {
+            s.looks = [k for k in s.looks if k != d]
+            s.look_for_all(d, maps)
+        }
+    }
+    if s.stalled && !s.awaits_pages(prog) {
+        s.stalled = false
+        s.relieve(shared.cx, is_set(shared.tight), maps)
+    }
+}
+
 impl scan.Sink<Work> for Worker {
     fn outgrown(mut s: Self, shared: Work, size: u64) -> bool {
         // Strings that come back in the next row group are looked up and worked on once, so they stay while there is room.
@@ -2812,34 +2862,42 @@ impl scan.Sink<Work> for Worker {
         if shared.outlet is .Some(_) || shared.sets.parts.len() == 0 { return .None }
         shared.cx.progs[s.branch].ceded_column()
     }
-    fn wants_pages(s: Self, shared: Work) -> Option<u64> {
-        let (c, d): (u64, u64) = shared.cx.progs[s.branch].held?
-        if s.ready && !s.own[d].holds { .None } else { .Some(c) }
+    fn wants_pages(s: Self, shared: Work) -> Vec<u64> {
+        let out: Vec<u64> = []
+        for (c, d) in shared.cx.progs[s.branch].held { if !s.ready || s.own[d].holds { out.push(c) } }
+        out
     }
-    fn hold_page(mut s: Self, shared: Work, mut p: parquet.HeldPage) {
-        if !s.ready { return }
-        if shared.cx.progs[s.branch].held is .Some((_, d)) { s.own[d].take_page(mut p) }
+    fn hold_page(mut s: Self, shared: Work, col: u64, mut p: parquet.HeldPage) {
+        s.take_own_page(shared, col, mut p, .None)
     }
-    fn hold_mapped(mut s: Self, shared: Work, p: parquet.MappedPage, maps: [std.ReadMap]) -> bool {
+    fn hold_page_mapped(mut s: Self, shared: Work, col: u64, mut p: parquet.HeldPage, maps: [std.ReadMap]) {
+        s.take_own_page(shared, col, mut p, .Some(maps))
+    }
+    fn hold_mapped(mut s: Self, shared: Work, col: u64, p: parquet.MappedPage, maps: [std.ReadMap]) -> bool {
         if !s.ready { return false }
-        if shared.cx.progs[s.branch].held is .Some((_, d)) { s.own[d].take_mapped(p, maps) } else { false }
-    }
-    fn needs_texts(s: Self, shared: Work) -> bool {
-        s.ready && (s.stalled || s.looks) && s.awaits_pages(shared.cx.progs[s.branch])
-    }
-    fn settle_page(mut s: Self, shared: Work, file: u64, home: u64, page: [u8]) {
-        if shared.cx.progs[s.branch].held is .Some((_, d)) {
-            s.own[d].copy_out(file, home, page)
-            if std.mem.replace(mut s.looks, false) { s.look_for_all(d) }
+        let prog: view Prog = shared.cx.progs[s.branch]
+        let .Some(d) = prog.held_dict(col) else { return false }
+        let kept: bool = s.own[d].take_mapped(p, maps)
+        if s.looks.contains(d) && !s.own[d].awaits_pages() {
+            s.looks = [k for k in s.looks if k != d]
+            s.look_for_all(d, .Some(maps))
         }
-        if std.mem.replace(mut s.stalled, false) { s.relieve(shared.cx, is_set(shared.tight)) }
-    }
-    fn settle_mapped(mut s: Self, shared: Work, file: u64, home: u64, page: [u8], maps: [std.ReadMap]) {
-        if shared.cx.progs[s.branch].held is .Some((_, d)) {
-            s.own[d].copy_out(file, home, page)
-            if std.mem.replace(mut s.looks, false) { s.look_for_all(d, .Some(maps)) }
+        if s.stalled && !s.awaits_pages(prog) {
+            s.stalled = false
+            s.relieve(shared.cx, is_set(shared.tight), .Some(maps))
         }
-        if std.mem.replace(mut s.stalled, false) { s.relieve(shared.cx, is_set(shared.tight), .Some(maps)) }
+        kept && s.own[d].has_mapped()
+    }
+    fn needs_texts(s: Self, shared: Work, col: u64) -> bool {
+        if !s.ready { return false }
+        let .Some(d) = shared.cx.progs[s.branch].held_dict(col) else { return false }
+        (s.stalled || s.looks.contains(d)) && s.own[d].awaits_pages()
+    }
+    fn settle_page(mut s: Self, shared: Work, col: u64, file: u64, home: u64, page: [u8]) {
+        s.settle_held(shared, col, file, home, page, .None)
+    }
+    fn settle_mapped(mut s: Self, shared: Work, col: u64, file: u64, home: u64, page: [u8], maps: [std.ReadMap]) {
+        s.settle_held(shared, col, file, home, page, .Some(maps))
     }
     fn leave_pages(mut s: Self) -> Vec<parquet.HeldPage> {
         if !s.ready { return [] }

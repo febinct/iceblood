@@ -27,14 +27,15 @@ priv struct ChunkPages {
 }
 
 /// The places in the file of the pages with live rows that `u` reads, dictionaries included. `bytes` are laid out by `at`. Data pages of the
-/// column `held` are left out if the unit has all of their rows and `shared` is false: its worker takes them out of the cache. When `shared`
+/// columns `held` are left out if the unit has all of their rows and `shared` is false: its worker takes them out of the cache. When `shared`
 /// is true they stay in `places` for shared-cache lookup and sharing, and are also recorded in `holdable`.
-priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u64>, shared: bool = false) -> Vec<ChunkPages> {
+priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Vec<u64>, shared: bool = false) -> Vec<ChunkPages> {
     let all: Vec<ChunkPages> = []
     for n in 0..u.columns.len() {
         let c: view UnitColumn = u.columns[n]
         // Uncompressed pages aren't kept, and those with levels of lists or encryption are read by other code.
         if c.missing || !c.used || c.spec.codec == .Uncompressed || c.spec.leveled || c.spec.crypto is .Some(_) { continue }
+        let is_held: bool = held.contains(n)
         let out: Vec<u64> = []
         let hold: Vec<u64> = []
         if c.pages.len() > 0 {
@@ -42,7 +43,7 @@ priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u6
             for i in 0..c.pages.len() {
                 let (from, to) = page_rows(c, i, u.rows)
                 if !any_live(u.live, from, to) { continue }
-                let can_hold: bool = held == .Some(n) && all_live(u.live, from, to)
+                let can_hold: bool = is_held && all_live(u.live, from, to)
                 if can_hold && !shared { continue }
                 out.push(c.pages[i].offset)
                 if can_hold { hold.push(c.pages[i].offset) }
@@ -55,7 +56,7 @@ priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u6
         if before > 0 { out.push(c.start) }
         for i in 0..pages.len() {
             let to: u64 = if i + 1 < pages.len() { pages[i + 1].first_row } else { u.rows }
-            let can_hold: bool = held == .Some(n) && all_live(u.live, pages[i].first_row, to)
+            let can_hold: bool = is_held && all_live(u.live, pages[i].first_row, to)
             if can_hold && !shared { continue }
             let off: u64 = c.start + (pages[i].offset - start)
             out.push(off)
@@ -113,10 +114,10 @@ pub linear struct Lending {
 }
 
 /// The pages of `u` that are decompressed already. `file` is their file's number in this process's cache, or 0.
-/// Shared mappings for the `held` column are appended to `held_maps` (up to [[MOST_HELD_MAPS]] across the scan) so groups can refer to them
+/// Shared mappings for the `held` columns are appended to `held_maps` (up to [[MOST_HELD_MAPS]] across the scan) so groups can refer to them
 /// without copying.
 priv fn lend_pages(
-    pool: objstore.Pool, url: str, file: u64, u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u64>,
+    pool: objstore.Pool, url: str, file: u64, u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Vec<u64>,
     mut held_maps: Vec<std.ReadMap>, held_count: std.sync.Atomic<u64>,
 ) -> Lending needs { std.sys.Fs, std.sys.Clock } {
     let shared: bool = pool.data.shares_pages()
@@ -127,7 +128,7 @@ priv fn lend_pages(
     if shared {
         for c in mut l.chunks {
             if c.len < SHORT_CHUNK { continue }
-            if held == .Some(c.col) {
+            if held.contains(c.col) {
                 let got: Vec<objstore.Pin> = Vec.new_linear<objstore.Pin>()
                 c.wanted = pool.data.shared_pages(url, file, c.start, c.places, mut got)
                 got.drain_with(|move p: objstore.Pin| {
@@ -172,7 +173,7 @@ priv fn lend_pages(
     let rest: Vec<u64> = []
     for c in l.chunks {
         // When no other engine wants this held column yet, leave its unshared pages in `pool.pages[0]` for zero-copy check-out.
-        let leave_own: bool = shared && held == .Some(c.col) && !c.wanted
+        let leave_own: bool = shared && held.contains(c.col) && !c.wanted
         for p in c.places {
             if leave_own && c.holdable.contains(p) { continue }
             if !l.homes.any(|h: parquet.Home| -> bool { h.home == p }) { rest.push(p) }
