@@ -146,20 +146,46 @@ priv fn Unpacking.of(w: u64) -> Unpacking requires w > 0 && w <= 25 {
 
 @inline(always)
 @overflow(wrap)
-priv fn Unpacking.unpack(by: Unpacking, src: [u8], at: u64, w: u64, groups: u64, mut out: [u32], out_at: u64)
-    requires w > 0 && w <= 25 && at + groups * w + 28 <= src.len() && out_at + groups * 8 <= out.len()
-{
-    let hi_off: u64 = w / 2
-    for g in 0..groups {
-        let p: u64 = at + g * w
-        let a: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(src, p))
-        let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(src, p + hi_off))
+priv fn unpack_sliced(by: Unpacking, s_lo: [u8], s_hi: [u8], w: u64, bytes: u64, mut dst: [u32]) {
+    if bytes + 16 > s_lo.len() || bytes + 16 > s_hi.len() || dst.len() < 8 { return }
+    let p: u64 = 0
+    let d: u64 = 0
+    let d_last: u64 = dst.len() - 8
+    while p < bytes && d <= d_last {
+        let a: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(s_lo, p))
+        let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(s_hi, p))
         let j: simd<u8, 32> = std.simd.u8x32.from_array([
             a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
         ])
         let t: [u8; 32] = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(j, by.shuf))
-        std.simd.u32x8.store_slice((std.simd.u32x8.load(t[0..32], 0) >> by.shift) & by.mask, mut out, out_at + g * 8)
+        std.simd.u32x8.store_slice((std.simd.u32x8.load(t[0..32], 0) >> by.shift) & by.mask, mut dst, d)
+        p += w
+        d += 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Unpacking.unpack(by: Unpacking, src: [u8], at: u64, w: u64, groups: u64, mut out: [u32], out_at: u64)
+    requires w > 0 && w <= 25 && at + groups * w + 28 <= src.len() && out_at + groups * 8 <= out.len()
+{
+    if groups == 0 { return }
+    let hi_off: u64 = w / 2
+    let bytes: u64 = groups * w
+    let s_lo: [u8] = src[at..at + bytes + 16]
+    let s_hi: [u8] = src[at + hi_off..at + hi_off + bytes + 16]
+    unpack_sliced(by, s_lo, s_hi, w, bytes, mut out[out_at..out_at + groups * 8])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn splat_u32x8(v: simd<u32, 8>, k: u64, mut dst: [u32]) {
+    if k + 7 > dst.len() { return }
+    let i: u64 = 0
+    while i < k {
+        std.simd.u32x8.store_slice(v, mut dst, i)
+        i += 8
     }
 }
 
@@ -185,11 +211,7 @@ priv fn short_code_runs(src: [u8], mut st: RleState, n: u64, from: u64, mut out:
         if hdr & 1 == 0 {
             if done + k + 7 > n { break }
             let v = std.simd.u32x8.splat(std.bytes.load_u32_le(src, pos + 1) & keep)
-            let i: u64 = 0
-            while i < k {
-                std.simd.u32x8.store_slice(v, mut out, done + i)
-                i += 8
-            }
+            splat_u32x8(v, k, mut out[done..done + k + 7])
             pos += 1 + width
             done += k
         } else {
