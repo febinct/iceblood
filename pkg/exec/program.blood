@@ -148,6 +148,8 @@ pub struct Ins {
     priv cond: Option<u32>,
     /// Of a call that looks a path up in JSON: which walk finds it, see looks.blood.
     priv look: Option<Look> = .None,
+    /// Constant registers to fill for this instruction before it runs, see reuse.blood.
+    priv fill: Vec<(u32, Option<i64>)> = [],
 }
 
 @derive(Copy)
@@ -388,6 +390,8 @@ pub struct Prog {
     priv loads: Vec<Option<Load>> = [],
     /// Ordered emission spec when bypassing sort (L5/Y4).
     priv ordered: Option<OrderedEmit> = .None,
+    /// Which registers are still used after [[reuse_regs]]. Empty when every register is allocated.
+    priv used: Vec<bool> = [],
 }
 
 pub fn Prog.empty() -> Prog {
@@ -1069,6 +1073,10 @@ priv fn Compiler.other(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     }
 }
 
+/// Above this many operands or arms, `all_or_any` and `case_of` lower in pieces of [[WIDE_CHUNK]].
+priv const WIDE_LIMIT: u64 = 64
+priv const WIDE_CHUNK: u64 = 32
+
 @inline(never)
 priv fn Compiler.all_or_any(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     let is_or: bool = e.op == .Or
@@ -1078,18 +1086,35 @@ priv fn Compiler.all_or_any(mut c: Compiler, e: Ex) -> u32 fails { Error } {
             return c.fixed(.Bool, .Some(if is_or { 1 } else { 0 }), .None)
         }
     }
+    let op: Do = if is_or { .Or } else { .And }
     let rs: Vec<u32> = []
+    let seen: Vec<u32> = []
+    let chunks: Vec<u32> = []
     for a in e.args {
         let r: u32 = c.truth(a)?
         if c.fixed_bool(r) is .Some(.Some(b)) {
             if b == is_or { return c.fixed(.Bool, .Some(if is_or { 1 } else { 0 }), .None) }
             continue
         }
-        if !rs.contains(r) { rs.push(r) }
+        if seen.contains(r) { continue }
+        if chunks.len() == 0 && rs.len() == WIDE_LIMIT {
+            chunks.push(c.emit(op, rs[0..WIDE_CHUNK].to_vec(), .Bool, .None))
+            chunks.push(c.emit(op, rs[WIDE_CHUNK..WIDE_LIMIT].to_vec(), .Bool, .None))
+            rs.clear()
+        }
+        seen.push(r)
+        rs.push(r)
+        if chunks.len() > 0 && rs.len() == WIDE_CHUNK {
+            chunks.push(c.emit(op, std.mem.take<Vec<u32>>(mut rs), .Bool, .None))
+        }
     }
-    if rs.len() == 0 { return c.fixed(.Bool, .Some(if is_or { 0 } else { 1 }), .None) }
-    if rs.len() == 1 { return rs[0] }
-    c.emit(if is_or { .Or } else { .And }, rs, .Bool, .None)
+    if chunks.len() == 0 {
+        if rs.len() == 0 { return c.fixed(.Bool, .Some(if is_or { 0 } else { 1 }), .None) }
+        if rs.len() == 1 { return rs[0] }
+        return c.emit(op, rs, .Bool, .None)
+    }
+    if rs.len() == 1 { chunks.push(rs[0]) } else if rs.len() > 1 { chunks.push(c.emit(op, rs, .Bool, .None)) }
+    c.emit(op, chunks, .Bool, .None)
 }
 
 @inline(never)
@@ -1136,6 +1161,9 @@ priv fn Compiler.case_of(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     if e.args.len() == 2 || e.args.len() == 3 {
         if c.within(e.args[0], e.args[1], if e.args.len() == 3 { .Some(e.args[2].clone()) } else { .None }, e.typ)? is .Some(r) { return r }
     }
+    if !e.typ.is_bytes() && e.args.len() / 2 > WIDE_LIMIT {
+        if c.wide_case(e)? is .Some(r) { return r }
+    }
     let conds: Vec<u32> = []
     let vals: Vec<u32> = []
     let fallback: Option<u32> = .None
@@ -1168,6 +1196,57 @@ priv fn Compiler.case_of(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     }
     args.push(u[conds.len()])
     c.emit(.Case, args, e.typ, c.unified_names(u))
+}
+
+/// Lowers a non-byte `CASE` with over [[WIDE_LIMIT]] arms into nested `.Case` instructions of [[WIDE_CHUNK]] arms,
+/// starting from the ELSE and working back to the first arm so each piece's registers die immediately.
+priv fn Compiler.wide_case(mut c: Compiler, e: Ex) -> Option<u32> fails { Error } {
+    let kept: Vec<u64> = []
+    let fallback: Option<u64> = .None
+    for i in 0..e.args.len() / 2 {
+        let cond: view Ex = e.args[i * 2]
+        if cond.op == .Null || (cond.op == .Const && cond.typ == .Bool && cond.v == 0) { continue }
+        if cond.op == .Const && cond.typ == .Bool && cond.v != 0 {
+            fallback = .Some(i * 2 + 1)
+            break
+        }
+        kept.push(i)
+    }
+    if kept.len() <= WIDE_LIMIT { return .None }
+    let cur: u32 = if fallback is .Some(idx) {
+        c.convert(c.expr(e.args[idx])?, e.typ)?
+    } else if e.args.len() % 2 == 1 {
+        c.convert(c.expr(e.args[e.args.len() - 1])?, e.typ)?
+    } else {
+        c.fixed(e.typ, .None, .None)
+    }
+    let hi: u64 = kept.len()
+    while hi > 0 {
+        let lo: u64 = if hi > WIDE_CHUNK { hi - WIDE_CHUNK } else { 0 }
+        let args: Vec<u32> = []
+        for j in lo..hi {
+            let arm: u64 = kept[j]
+            let cond: u32 = c.truth(e.args[arm * 2])?
+            match c.fixed_bool(cond) {
+                .Some(.Some(false)) | .Some(.None) => { continue }
+                .Some(.Some(true)) => {
+                    cur = c.convert(c.expr(e.args[arm * 2 + 1])?, e.typ)?
+                    break
+                }
+                .None => {
+                    let v: u32 = c.convert(c.expr(e.args[arm * 2 + 1])?, e.typ)?
+                    args.push(cond)
+                    args.push(v)
+                }
+            }
+        }
+        if args.len() > 0 {
+            args.push(cur)
+            cur = c.emit(.Case, args, e.typ, .None)
+        }
+        hi = lo
+    }
+    .Some(cur)
 }
 
 @inline(never)
@@ -1893,9 +1972,20 @@ priv fn Compiler.note_copied(mut c: Compiler) {
     }
 }
 
+/// Whether `op` can itself fail on a row (rather than merely propagating failures from its inputs).
+priv fn op_may_fail(op: Do) -> bool {
+    op is .Arith(_) | .Real(_) | .IntDiv(_) | .Conv(_) | .Moment { .. } | .Maths(_) | .Spans(_) | .Text(_) | .Pack { .. } | .Each(_) | .Slot { .. } | .Count { .. }
+}
+
 /// Finds the conditions that only have to be right about where they are true, as in a filter.
 priv fn Compiler.find_plain(mut c: Compiler) {
     let exact: Vec<bool> = Vec.filled<bool>(c.p.meta.len(), false)
+    let may_fail: Vec<bool> = Vec.filled<bool>(c.p.meta.len(), false)
+    for x in c.p.ins {
+        if x.op is .Filter | .Found | .Touch(_) | .Note(_) | .Stage(_) { continue }
+        let bad: bool = op_may_fail(x.op) || x.args.any(|a: u32| -> bool { may_fail[a.to_u64()] })
+        if bad { may_fail[x.dst.to_u64()] = true }
+    }
     for r in c.p.outs { exact[r.to_u64()] = true }
     for r in c.p.by { exact[r.to_u64()] = true }
     for s in c.p.states {
@@ -1915,13 +2005,16 @@ priv fn Compiler.find_plain(mut c: Compiler) {
         let x: view Ins = c.p.ins[n - 1 - k]
         if x.cond is .Some(r) { exact[r.to_u64()] = true }
         if x.op is .Fetch { from: .Reg(r), .. } { exact[r.to_u64()] = true }
+        // In an AND with a fallible sibling, FALSE hides the error whereas NULL does not; keep NULL distinct from FALSE.
+        let and_risky: bool = x.op is .And | .All && x.args.any(|a: u32| -> bool { may_fail[a.to_u64()] })
         for i in 0..x.args.len() {
             let truth: bool = match x.op {
                 .Filter | .Truth => true,
                 .Mask => i == 1,
                 .Case => i % 2 == 0 && i + 1 < x.args.len(),
                 .Within { .. } => i == 3,
-                .And | .Or | .All | .Any => !exact[x.dst.to_u64()],
+                .Or | .Any => !exact[x.dst.to_u64()],
+                .And | .All => !exact[x.dst.to_u64()] && !and_risky,
                 _ => false,
             }
             if !truth { exact[x.args[i].to_u64()] = true }
@@ -1989,6 +2082,7 @@ pub fn Compiler.liveness(mut c: Compiler) {
     c.p.near = c.p.takes_near()
     c.p.loads = c.loads(made, read)
     c.p.pairs = c.p.column_pairs()
+    reuse_regs(mut c.p)
 }
 
 /// See [[Prog.lifts]]. Rows that a join spreads may go to other workers with all their columns, so there it has none.
