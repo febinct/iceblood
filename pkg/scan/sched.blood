@@ -2425,7 +2425,7 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
         // Without a filter all is used, and only the page cache may have some of it.
         let sure: bool = live_bytes(r, true) == 0 && !may_stop(plan, r) && paged == 0
         let fits: bool = plan.opt.takes(.Reads) && at.total <= std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1))
-        let done: bool = fits && paged != 0 && has_pages(r) && run_lent(mut w, shared, mut net, path, plan, pool, lock, mut r, at, chunks, paged)?
+        let done: bool = plan.opt.takes(.Reads) && paged != 0 && has_pages(r) && run_lent(mut w, shared, mut net, path, plan, pool, lock, mut r, at, chunks, paged)?
         if !done { done = fits && ((w.used > 0 || sure) && w.used >= w.offered / 4 * 3 || at.total <= ALWAYS_READ) && run_read(mut w, shared, mut net, path, plan, pool, lock, mut r, at)? }
         if !done { run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)? }
         if r.left_at > 0 { return hand_on(lock, plan, pool, r, 0, false) }
@@ -2485,20 +2485,9 @@ priv fn read_into(mut raw: Vec<u8>, net: Local, path: str, pool: objstore.Pool, 
     true
 }
 
-/// Reads `parts` of the open file into the places in `raw` that `at` gives them. Returns whether it got all.
-priv fn read_parts(mut raw: Vec<u8>, net: Local, path: str, pool: objstore.Pool, at: objstore.ReadPlan, parts: Vec<objstore.Range>) -> bool needs { std.sys.Fs, objstore.Host } {
-    for r in parts {
-        let (off, len): (u64, u64) = (r.off, r.len)
-        let .Some(to) = at.locate(off, len) else { return false }
-        if !net.file[0].with(|fd: std.os.Fd| -> bool { objstore.read_whole(fd, off, mut raw[to..to + len]) }) { return false }
-        if pool.fs_log_on() { pool.note_fs("READ", path, len, off) }
-    }
-    true
-}
-
-/// Runs a unit whose pages are known on those that the page cache has, lent in place. Of these only the headers are read. Returns
-/// `false` if that would be more than [[ALWAYS_READ]] bytes, no page is there, or as [[run_read]] does. `wanted` are the unit's pages,
-/// which `at` lays out.
+/// Runs a unit whose pages are known on those that the page cache has, lent in place. Of these only the headers are read, into a
+/// compact buffer sized to those reads rather than the full compressed chunks. Returns `false` if that would be more than
+/// [[ALWAYS_READ]] bytes, no page is there, or as [[run_read]] does. `wanted` are the unit's pages, which `at` lays out.
 priv fn run_lent<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut u: Unit, at: objstore.ReadPlan, wanted: Vec<objstore.Range>, paged: u64,
 ) -> bool needs { std.sys.Fs, objstore.Host } fails { ScanError } {
@@ -2507,21 +2496,26 @@ priv fn run_lent<C, S: Sink<C>>(
     let parts: Vec<objstore.Range> = beside_homes(at, wanted, pages.homes)
     let total: u64 = 0
     for r in parts { total += r.len }
-    if pages.homes.len() == 0 || total > ALWAYS_READ {
+    let room: u64 = std.num.min(ALWAYS_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1))
+    if pages.homes.len() == 0 || total > room {
         pages.end(pool, url)
         return false
     }
+    let part_at: objstore.ReadPlan = objstore.plan_reads(parts, 0, MOST_READ)
     let raw: Vec<u8> = std.mem.take(mut w.raw)
-    if raw.len() < at.total { raw = Vec.filled(at.total + at.total / 4, 0) }
     let ran: Result<Result<(), parquet.Error>, ScanError> = try {
         open_file(mut net, path, plan, pool, u.file)?
-        if !read_parts(mut raw, net, path, pool, at, parts) { fail .Store { error: .Local { path: path.clone() } } }
+        if !read_into(mut raw, net, path, pool, part_at) { fail .Store { error: .Local { path: path.clone() } } }
         // Pages whose header is longer than what was read of it, which is rare.
-        let long: Vec<objstore.Range> = [r for r in wanted if pages.homes.any(|h: parquet.Home| -> bool { h.home == r.off && !is_told(raw, at, r, h.size) })]
-        if long.len() > 0 && !read_parts(mut raw, net, path, pool, at, long) { fail .Store { error: .Local { path: path.clone() } } }
+        let long: Vec<objstore.Range> = [r for r in wanted if part_at.locate(r.off, r.len) is .None && pages.homes.any(|h: parquet.Home| -> bool { h.home == r.off }) && !pages.homes.any(|h: parquet.Home| -> bool { h.home == r.off && is_told(raw, part_at, r, h.size) })]
+        if long.len() > 0 {
+            for r in long { parts.push(r) }
+            part_at = objstore.plan_reads(parts, 0, MOST_READ)
+            if !read_into(mut raw, net, path, pool, part_at) { fail .Store { error: .Local { path: path.clone() } } }
+        }
         pages.with<Result<(), parquet.Error>>(|lent: Option<parquet.Lent>| -> Result<(), parquet.Error> {
-            let src = parquet.Source { bytes: raw[0..at.total], verify: always(plan), kept: pool.pages, pinned: lent }
-            try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, at, src, at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None })
+            let src = parquet.Source { bytes: raw[0..part_at.total], verify: always(plan), kept: pool.pages, pinned: lent }
+            try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, part_at, src, part_at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None })
         })
     }
     pages.end(pool, url)
@@ -2538,8 +2532,9 @@ priv fn run_lent<C, S: Sink<C>>(
 
 /// Whether the first bytes of the page at `r`, where `at` put them in `raw`, tell all that a reader needs that has its `size` bytes decompressed.
 priv fn is_told(raw: Vec<u8>, at: objstore.ReadPlan, r: objstore.Range, size: u64) -> bool {
-    let .Some(from) = at.locate(r.off, r.len) else { return false }
-    parquet.page_is_told(raw[from..from + std.num.min(r.len, PAGE_HEAD)], size)
+    let head: u64 = std.num.min(r.len, PAGE_HEAD)
+    let .Some(from) = at.locate(r.off, head) else { return false }
+    parquet.page_is_told(raw[from..from + head], size)
 }
 
 /// Reads the chunks in `at` and runs a unit on them. Returns `false` if it needs a dictionary that isn't among them.
