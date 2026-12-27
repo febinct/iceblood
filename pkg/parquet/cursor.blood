@@ -262,11 +262,16 @@ pub struct ColumnCursor {
     priv sc: QueryScratch,
     priv name: str,
     priv held: Held = Held {},
-    /// Whether to take pages of plain texts out of the cache, see [[HeldPage]].
+    /// Whether to hold pages of plain texts, see [[HeldPage]].
     pub holds: bool = false,
-    /// Where the page in the buffer is in the file, if it was taken out.
+    /// Identifies the file for uncached held pages when `file` is 0.
+    pub held_file: u64 = 0,
+    /// Where the page in the buffer is in the file, if it is held, and whether it came from the cache.
     priv out: Option<u64> = .None,
+    priv out_cached: bool = false,
     priv done: Vec<HeldPage> = [],
+    /// A returned uncached page buffer waiting for the next page.
+    priv spare: Vec<u8> = [],
     pub stats: CursorStats,
 }
 
@@ -410,6 +415,7 @@ pub fn cursor_unpack_with(mut c: ColumnCursor, move by: Unpacker) {
 /// Takes back what `c` unpacked with, and the sizes of its buffers from the bytes that may still be kept, `left`. A larger buffer
 /// is dropped. Its values can't be read any more.
 pub fn cursor_unpacker(mut c: ColumnCursor, mut left: u64) -> Unpacker {
+    if c.spare.cap() > c.sc.page_buf.cap() { c.sc.page_buf = std.mem.take(mut c.spare) }
     Unpacker {
         page: kept_room<u8>(mut c.sc.page_buf, 1, mut left), dict: kept_room<u8>(mut c.sc.dict_buf, 1, mut left),
         words: kept_room<i64>(mut c.sc.dict_i64, 8, mut left), ints: kept_room<i32>(mut c.sc.dict_i32, 4, mut left),
@@ -721,12 +727,14 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     let wanted: bool = c.pin == NO_PIN && !own && ask_kept(file, c.codec, c.file, c.home, packed_size(hdr), unpacked_size(hdr), false, mut c.sc, mut c.stats)
     // One that is kept unpacked was checked before.
     if c.pin == NO_PIN && !c.sc.unpacked && file.verify != .Never { verify_page(file.kept, file.verify, c.file, c.home, hdr, body)? }
+    if !own && c.pin == NO_PIN && !c.rowed && !c.leveled && !c.sc.unpacked { room_for_held(mut c, hdr) }
     let pp: PreparedPage = if c.pin != NO_PIN { prepare_data_page(hdr, page_bytes(false, [], file, c.pin), .Uncompressed, c.optional, mut c.sc)? } else if c.rowed { prepare_rowed_page(hdr, body, c.codec, mut c.sc)? } else if c.leveled { prepare_leveled_page(hdr, body, c.codec, c.repeats, mut c.sc)? } else { prepare_data_page(hdr, body, c.codec, c.optional, mut c.sc)? }
     if c.crypto is .Some(_) && !pp.in_page_buf {
         c.sc.page_buf = move dec
         pp.in_page_buf = true
     }
     if wanted && pp.in_page_buf { file.kept[0].keep(c.file, c.home, c.sc.page_buf) }
+    if !own && c.pin == NO_PIN && !c.rowed && !c.leveled && pp.in_page_buf { hold_unpacked(mut c, hdr) }
     c.pending = false
     c.stats.bytes_read += c.body_len
     c.stats.bytes_decoded += hdr.uncompressed_page_size.to_u64()

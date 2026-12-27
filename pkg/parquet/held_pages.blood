@@ -3,11 +3,13 @@ namespace parquet;
 // Pages of plain texts that a query takes out of the cache of decompressed pages for as long as it runs. The table of a worker's keys
 // owns such a page, and each new key is a place in it instead of a copy. Pivot's groups point into its cached pages in the same way.
 
-/// A decompressed page that was taken out of the cache: the number of its file there, and where in the file it is.
+/// A decompressed page that was taken out of the cache or unpacked without one: `cached` says whether it belongs to the cache (`file` and
+/// `home` are its place there).
 pub struct HeldPage {
     pub file: u64,
     pub home: u64,
     pub bytes: Vec<u8>,
+    pub cached: bool = true,
 }
 
 /// A page that new strings are in while the cursor still reads it.
@@ -29,6 +31,8 @@ priv const LEAST_HELD: u64 = 65_536
 /// The room of each split for strings that a table with pages copies.
 priv const APART_ROOM: u64 = 262_144
 priv const NO_PAGE: u64 = 0xffff_ffff_ffff_ffff
+/// High bit on [[HeldPage.file]] for a page that no cache owns, so `(file, home)` stays unique within a query even when `c.file` is 0.
+priv const OWN_FILE: u64 = 1u64 << 63
 
 /// Has the table hold pages from now on. Must be empty.
 pub fn StrTable.hold_pages(mut t: StrTable) { t.holds = t.len() == 0 && !t.fixed }
@@ -97,11 +101,12 @@ pub fn StrTable.take_page(mut t: StrTable, mut page: HeldPage) {
     for i in 0..t.awaits.len() {
         let a: Awaited = t.awaits[i]
         if a.file != page.file || a.home != page.home { continue }
-        if a.used < page.bytes.len() / USED_OF { return t.copy_out(page.file, page.home, page.bytes) }
+        let room: u64 = if page.cached { page.bytes.len() } else { page.bytes.cap() }
+        if a.used < room / USED_OF { return t.copy_out(page.file, page.home, page.bytes) }
         t.awaits[i] = t.awaits[t.awaits.len() - 1]
         let _ = t.awaits.try_pop()
         t.splits[a.split].bytes = std.mem.take(mut page.bytes)
-        t.pages.push((a.split, a.file, a.home))
+        if page.cached { t.pages.push((a.split, a.file, a.home)) }
         return
     }
 }
@@ -122,53 +127,99 @@ pub fn StrTable.copy_out(mut t: StrTable, file: u64, home: u64, page: [u8]) {
     }
 }
 
-/// Moves all pages to `out`, also those that it no longer needed. The strings in them can't be read any more.
+/// Moves all cached pages to `out`, also those that it no longer needed, and drops uncached ones. The strings in them can't be read any more.
 pub fn StrTable.leave_pages(mut t: StrTable, mut out: Vec<HeldPage>) {
     t.drop_pages()
     t.leave_unused(mut out)
+    t.splits = []
 }
 
 /// Moves the pages to `out` that no string is in any more.
 pub fn StrTable.leave_unused(mut t: StrTable, mut out: Vec<HeldPage>) {
     if t.left.len() == 0 { return }
-    for p in mut t.left { out.push(HeldPage { file: p.file, home: p.home, bytes: std.mem.take(mut p.bytes) }) }
+    for p in mut t.left { out.push(HeldPage { file: p.file, home: p.home, bytes: std.mem.take(mut p.bytes), cached: p.cached }) }
     t.left = []
 }
 
 fn StrTable.drop_pages(mut t: StrTable) {
-    for (k, file, home) in t.pages { t.left.push(HeldPage { file: file, home: home, bytes: std.mem.take(mut t.splits[k].bytes) }) }
+    for (k, file, home) in t.pages { t.left.push(HeldPage { file: file, home: home, bytes: std.mem.take(mut t.splits[k].bytes), cached: true }) }
     t.pages = []
 }
 
+/// Whether `c` may hold `hdr` as a [[HeldPage]]: a compressed, unencrypted V1 data page of plain `ByteArray` values of at least [[LEAST_HELD]] bytes.
+priv fn can_hold(c: ColumnCursor, hdr: PageHeader) -> bool {
+    c.holds && c.codec != .Uncompressed && c.crypto is .None && c.pt == .ByteArray && hdr.data_v1 is .Some(_) && page_encoding(hdr) == .Some(.Plain) && unpacked_size(hdr) >= LEAST_HELD
+}
+
+/// The `(file, home)` identity of the page `c` currently holds, if any.
+fn held_id(c: ColumnCursor) -> Option<(u64, u64)> {
+    let .Some(h) = c.out else { return .None }
+    .Some((if c.out_cached { c.file } else { OWN_FILE | c.held_file }, h))
+}
+
+/// Wraps `bytes` as a [[HeldPage]], deriving `cached` from the file identity.
+fn held_page(file: u64, home: u64, move bytes: Vec<u8>) -> HeldPage { HeldPage { file: file, home: home, bytes: move bytes, cached: file & OWN_FILE == 0 } }
+
 /// Takes the page at hand out of the cache, if the cursor may and the page is one of plain texts.
 fn check_out(mut c: ColumnCursor, file: Source, hdr: PageHeader) -> bool {
-    if !c.holds || file.kept.len() == 0 || c.file == 0 || c.codec == .Uncompressed || c.pt != .ByteArray || hdr.data_v1 is .None || page_encoding(hdr) != .Some(.Plain) { return false }
+    if !can_hold(c, hdr) || file.kept.len() == 0 || c.file == 0 { return false }
     let size: u64 = unpacked_size(hdr)
-    if size < LEAST_HELD { return false }
     let .Some(b) = file.kept[0].check_out(c.file, c.home, size) else { return false }
     c.sc.page_buf = move b
     c.sc.unpacked = true
     c.out = .Some(c.home)
+    c.out_cached = true
     c.stats.bytes_kept += size
     true
 }
 
-/// Ends the use of a page that was taken out.
-fn end_page(mut c: ColumnCursor) {
-    let .Some(h) = c.out else { return }
-    c.done.push(HeldPage { file: c.file, home: h, bytes: std.mem.take(mut c.sc.page_buf) })
-    c.out = .None
+/// Gives `c.sc.page_buf` exact room for a page that may be held, avoiding `size_buffer`'s extra 1/16 slack on every kept page.
+fn room_for_held(mut c: ColumnCursor, hdr: PageHeader) {
+    if !can_hold(c, hdr) { return }
+    let size: u64 = unpacked_size(hdr)
+    if c.sc.page_buf.cap() < size { c.sc.page_buf = Vec.with_capacity<u8>(size) }
 }
 
-/// The pages taken out of the cache that the cursor is done with, all of them if it reads no more.
+/// Marks the buffer that `hdr` was just decompressed into as a held page that no cache owns.
+fn hold_unpacked(mut c: ColumnCursor, hdr: PageHeader) {
+    if !can_hold(c, hdr) { return }
+    c.out = .Some(c.home)
+    c.out_cached = false
+}
+
+/// Ends the use of a page that was held, and moves any returned buffer back into `c.sc.page_buf`.
+fn end_page(mut c: ColumnCursor) {
+    if held_id(c) is .Some((file, home)) {
+        c.done.push(HeldPage { file: file, home: home, bytes: std.mem.take(mut c.sc.page_buf), cached: c.out_cached })
+        c.out = .None
+        c.out_cached = false
+    }
+    if c.spare.cap() > c.sc.page_buf.cap() { c.sc.page_buf = std.mem.take(mut c.spare) }
+}
+
+/// The held pages that the cursor is done with, all of them if it reads no more.
 pub fn cursor_done_pages(mut c: ColumnCursor, ends: bool) -> Vec<HeldPage> {
-    if ends { end_page(mut c) }
+    if ends || c.page_left == 0 { end_page(mut c) }
     if c.done.len() == 0 { return [] }
     std.mem.take(mut c.done)
 }
 
-/// The page at hand, if it was taken out.
-pub fn cursor_held_page(c: ColumnCursor) -> Option<(u64, u64, [u8])> from { c } { if c.out is .Some(h) { .Some((c.file, h, c.sc.page_buf)) } else { .None } }
+/// Gives back an uncached page buffer that the table didn't keep, so the cursor reuses it instead of allocating and faulting in another.
+pub fn cursor_reuse_page(mut c: ColumnCursor, move buf: Vec<u8>) {
+    if c.out is .None && c.page_left == 0 && c.sc.page_buf.cap() < buf.cap() {
+        c.sc.page_buf = move buf
+        c.sc.page_buf.clear()
+    } else if c.spare.cap() < buf.cap() {
+        c.spare = move buf
+        c.spare.clear()
+    }
+}
+
+/// The page at hand, if it is held.
+pub fn cursor_held_page(c: ColumnCursor) -> Option<(u64, u64, [u8])> from { c } {
+    let .Some((file, home)) = held_id(c) else { return .None }
+    .Some((file, home, c.sc.page_buf))
+}
 
 /// Takes back the page at `home` that the cursor is done with.
 fn take_done(mut c: ColumnCursor, home: u64) -> Option<HeldPage> {

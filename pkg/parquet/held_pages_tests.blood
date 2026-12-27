@@ -15,6 +15,8 @@ priv fn plain_page(all: Vec<Vec<u8>>) -> (Vec<u8>, Vec<u64>) {
 priv fn hold(mut r: std.rand.Rng, pages: Vec<Vec<Vec<u8>>>, mut t: StrTable, mut all: Vec<Vec<u8>>, mut given: u64) {
     for home in 0..pages.len() {
         let (bytes, at) = plain_page(pages[home])
+        let cached: bool = r.below(2) == 0
+        let file: u64 = if cached { 3 } else { OWN_FILE | 3 }
         let from: u64 = 0
         while from < at.len() {
             let to: u64 = std.num.min(at.len(), from + 1 + r.below(40))
@@ -25,7 +27,7 @@ priv fn hold(mut r: std.rand.Rng, pages: Vec<Vec<Vec<u8>>>, mut t: StrTable, mut
             if lent {
                 names.places = at[from..to].to_vec()
                 names.splits = [Split { bytes: bytes.clone() }]
-                names.lent_pages = [(3, home)]
+                names.lent_pages = [(file, home)]
             } else { for i in from..to { let _ = names.add(pages[home][i]) } }
             if r.below(12) == 0 { t.freeze() }
             let ids: Vec<i64> = []
@@ -36,14 +38,24 @@ priv fn hold(mut r: std.rand.Rng, pages: Vec<Vec<Vec<u8>>>, mut t: StrTable, mut
                 assert all[id].len() == 0 || all[id] == pages[home][from + i]
                 all[id] = pages[home][from + i].clone()
             }
-            if r.below(15) == 0 { t.copy_out(3, home, bytes) }
+            if r.below(15) == 0 {
+                let scratch: Vec<u8> = bytes.clone()
+                t.copy_out(file, home, scratch)
+                std.slice.fill<u8>(mut scratch.slice_mut(0, scratch.len()), 0xa5)
+            }
             if r.below(25) == 0 { let _ = t.forget() }
             from = to
         }
-        let page = HeldPage { file: 3, home: home, bytes: bytes.clone() }
+        let page = HeldPage { file: file, home: home, bytes: bytes.clone(), cached: cached }
         t.take_page(mut page)
         assert !t.awaits_pages()
-        if page.bytes.len() == 0 { given += 1 } else { assert page.bytes == bytes }
+        if page.bytes.len() == 0 {
+            if cached { given += 1 }
+        } else {
+            assert page.bytes == bytes
+            // Overwrite the returned buffer to verify no string in `t` still points into it.
+            std.slice.fill<u8>(mut page.bytes.slice_mut(0, page.bytes.len()), 0x5a)
+        }
     }
 }
 
@@ -73,7 +85,7 @@ test "strings that stay in their pages read like copies, and equal ones are foun
             if seen.lookup(id) is .Some(s) { assert s == all[k][i] } else { seen.insert(id, all[k][i].clone()) }
             if back.lookup(all[k][i]) is .Some(x) { assert x == id } else { back.insert(all[k][i].clone(), id) }
         } }
-        // The copies are the same strings, and every page comes back once.
+        // The copies are the same strings, and every cached page comes back once.
         let left: Vec<HeldPage> = []
         for k in 0..3 {
             ts[k].flatten()
@@ -81,28 +93,92 @@ test "strings that stay in their pages read like copies, and equal ones are foun
             for i in 0..all[k].len() { assert ts[k].at(i).to_vec() == all[k][i] }
             ts[k].leave_unused(mut left)
         }
-        assert left.len() == given && left.all(|p: HeldPage| -> bool { p.bytes.len() > 0 })
+        assert left.len() == given && left.all(|p: HeldPage| -> bool { p.cached && p.bytes.len() > 0 })
     }
 }
 
 test "a page of which few strings stay is given back at once" {
-    let (bytes, at) = plain_page([Vec.filled<u8>(9_000, 1), [2, 3], [4]])
+    for cached in [true, false] {
+        let (bytes, at) = plain_page([Vec.filled<u8>(9_000, 1), [2, 3], [4]])
+        let file: u64 = if cached { 1 } else { OWN_FILE | 1 }
+        let names: StrTable = StrTable.new()
+        names.copied = true
+        names.places = [at[1], at[2]]
+        names.splits = [Split { bytes: bytes.clone() }]
+        names.lent_pages = [(file, 40)]
+        let t: StrTable = StrTable.new()
+        t.hold_pages()
+        let _ = t.intern([7])
+        t.freeze()
+        let ids: Vec<i64> = []
+        t.intern_from(names, [0, 1, 0], mut ids)
+        assert ids == [1, 2, 1] && t.awaits_pages()
+        let page = HeldPage { file: file, home: 40, bytes: bytes.clone(), cached: cached }
+        t.take_page(mut page)
+        assert page.bytes == bytes && page.cached == cached && !t.awaits_pages()
+        std.slice.fill<u8>(mut page.bytes.slice_mut(0, page.bytes.len()), 0xff)
+        assert t.at(0) == [7] && t.at(1) == [2, 3] && t.at(2) == [4]
+    }
+}
+
+test "an uncached cursor holds plain V1 pages, reuses rejected buffers, and skips uncompressed or small ones" {
+    let rows: Vec<Vec<u8>> = [Vec.filled<u8>(100, (65 + i % 26).to_u8()) for i in 0..700]
+    let (plain, _) = plain_page(rows)
+    assert plain.len() >= LEAST_HELD
+    let packed: Vec<u8> = std.compress.zstd.compress(plain)
+    // Compressed V1 plain ByteArray page >= LEAST_HELD without a cache.
+    let f: Vec<u8> = copy_of(build_minimal_parquet("s", 6, 0, 6, 0, 700, packed, plain.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0))
+    let (at, len): (u64, u64) = chunk_span(read_metadata_slice(f)?, 0, 0, f.len())?
+    let spec: ChunkSpec = chunk_spec(read_metadata_slice(f)?, 0, 0)?
+    spec.home = at
+    let c: ColumnCursor = cursor_open(f, spec, at, len)?
+    c.holds = true
+    c.held_file = 7
     let names: StrTable = StrTable.new()
+    names.loose = true
     names.copied = true
-    names.places = [at[1], at[2]]
-    names.splits = [Split { bytes: bytes.clone() }]
-    names.lent_pages = [(1, 40)]
-    let t: StrTable = StrTable.new()
-    t.hold_pages()
-    let _ = t.intern([7])
-    t.freeze()
-    let ids: Vec<i64> = []
-    t.intern_from(names, [0, 1, 0], mut ids)
-    assert ids == [1, 2, 1] && t.awaits_pages()
-    let page = HeldPage { file: 1, home: 40, bytes: bytes.clone() }
-    t.take_page(mut page)
-    assert page.bytes == bytes && !t.awaits_pages()
-    assert t.at(0) == [7] && t.at(1) == [2, 3] && t.at(2) == [4]
+    let out: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move x: pages.Cache| { x.close() }) }
+    let src = Source { bytes: f, kept: none.view_linear() }
+    cursor_lend_ids(mut c, src, 200, mut names, mut out.slice_mut(0, 200), [])?
+    assert names.lent_pages.len() == 1 && names.lent_pages[0] == (OWN_FILE | 7, at)
+    cursor_take_back(mut c, mut names)
+    let .Some((hf, hh, _)) = cursor_held_page(c) else { assert false; return }
+    assert hf == (OWN_FILE | 7) && hh == at
+    // Read the rest of the page; cursor_done_pages ends it once page_left reaches 0.
+    cursor_lend_ids(mut c, src, 500, mut names, mut out.slice_mut(0, 500), [])?
+    cursor_take_back(mut c, mut names)
+    let done: Vec<HeldPage> = cursor_done_pages(mut c, false)
+    assert done.len() == 1 && !done[0].cached && done[0].file == (OWN_FILE | 7) && done[0].home == at && done[0].bytes.len() == plain.len()
+    let cap: u64 = done[0].bytes.cap()
+    cursor_reuse_page(mut c, std.mem.take(mut done[0].bytes))
+    assert c.sc.page_buf.cap() == cap && c.sc.page_buf.len() == 0
+    // Uncompressed page is not held.
+    let f_raw: Vec<u8> = copy_of(build_minimal_parquet("s", 6, 0, 0, 0, 700, plain, plain.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0))
+    let (at2, len2): (u64, u64) = chunk_span(read_metadata_slice(f_raw)?, 0, 0, f_raw.len())?
+    let spec2: ChunkSpec = chunk_spec(read_metadata_slice(f_raw)?, 0, 0)?
+    spec2.home = at2
+    let c2: ColumnCursor = cursor_open(f_raw, spec2, at2, len2)?
+    c2.holds = true
+    c2.held_file = 7
+    cursor_lend_ids(mut c2, Source { bytes: f_raw, kept: none.view_linear() }, 700, mut names, mut out.slice_mut(0, 700), [])?
+    cursor_take_back(mut c2, mut names)
+    assert cursor_done_pages(mut c2, true).len() == 0
+    // Small compressed page (< LEAST_HELD) is not held.
+    let (small, _) = plain_page([Vec.filled<u8>(100, 65) for _ in 0..10])
+    assert small.len() < LEAST_HELD
+    let small_packed: Vec<u8> = std.compress.zstd.compress(small)
+    let f_small: Vec<u8> = copy_of(build_minimal_parquet("s", 6, 0, 6, 0, 10, small_packed, small.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0))
+    let (at3, len3): (u64, u64) = chunk_span(read_metadata_slice(f_small)?, 0, 0, f_small.len())?
+    let spec3: ChunkSpec = chunk_spec(read_metadata_slice(f_small)?, 0, 0)?
+    spec3.home = at3
+    let c3: ColumnCursor = cursor_open(f_small, spec3, at3, len3)?
+    c3.holds = true
+    c3.held_file = 7
+    cursor_lend_ids(mut c3, Source { bytes: f_small, kept: none.view_linear() }, 10, mut names, mut out.slice_mut(0, 10), [])?
+    cursor_take_back(mut c3, mut names)
+    assert cursor_done_pages(mut c3, true).len() == 0
 }
 
 priv fn some_text(k: u64) -> Vec<u8> { Vec.filled<u8>(1 + k % 23, (k % 251).to_u8()) }
