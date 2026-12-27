@@ -35,7 +35,7 @@ priv fn random_dict_runs(seed: u64, n: u64, w: u64, dict_len: u64, most: u64) ->
         src.push(hdr.to_u8())
         if packed == 0 {
             let v: u64 = r.below(lim)
-            src.push(v.to_u8())
+            for b in 0..(w + 7) / 8 { src.push(((v >> (b * 8)) & 255).to_u8()) }
             for _ in 0..k { want.push(v.to_u32()) }
             continue
         }
@@ -143,6 +143,103 @@ test "packed passing rejects out-of-range codes and truncated streams" {
     let trunc: Vec<u8> = [17, 0, 0]
     let st_tr = RleState { pos: 0, bw: rle_width(6)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
     assert (try rle_passing_bits(trunc, mut st_tr, 64, p50, mut out)) is .Err(.InvalidRle)
+}
+
+test "packed codes up to 16 bits are tested directly across every width, start offset, and mid-run resume" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed + 137)
+    for w in 0u64..17 {
+        let cap: u64 = 1u64 << w
+        let sizes: Vec<u64> = if w == 0 { [1u64, 100] } else if w <= 6 { [cap, 100] } else { [cap - cap / 3, cap] }
+        for size in sizes {
+            for most in [3u64, 90] {
+                let total: u64 = 2400
+                let (stream, want) = random_dict_runs(seed + w * 1009 + size * 7 + most, total, w, size, most)
+                let passes: Vec<u8> = [r.below(2).to_u8() for _ in 0..size]
+                let padded: Vec<u8> = passes.clone()
+                if cap > padded.len() { padded.resize_u8(cap, PASS_INVALID) }
+                // Start at every byte offset 0..8 and step through odd lengths and 2,048-row batches.
+                let prefix: u64 = (w + most) % 8
+                let src: Vec<u8> = Vec.filled<u8>(prefix, 0xaa)
+                src.push_bytes(stream)
+                for tbl in [passes.clone(), padded] {
+                    for steps in [[1u64, 63, 64, 65, 2047, 160], [7, 13, 129, 777, 1474, 0], [2048, 352, 0, 0, 0, 0]] {
+                        let st_dir = RleState { pos: prefix, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+                        let st_ref = st_dir
+                        let at: u64 = 0
+                        for n in steps {
+                            let got: Vec<u64> = Vec.filled<u64>(BATCH_WORDS + 1, 0)
+                            rle_passing_wide_bits(src, mut st_dir, n, tbl, size, mut got)?
+                            let codes: Vec<u32> = Vec.filled<u32>(n, 0)
+                            rle_fill(src, mut st_ref, n, mut codes)?
+                            assert st_dir.pos == st_ref.pos && st_dir.run_left == st_ref.run_left && st_dir.lit_left == st_ref.lit_left && (st_dir.lit_left == 0 || st_dir.lit_idx == st_ref.lit_idx)
+                            for i in 0..n {
+                                assert codes[i] == want[at + i]
+                                assert ((got[i >> 6] >> (i & 63)) & 1) == passes[want[at + i].to_u64()].to_u64()
+                            }
+                            for i in n..(BATCH_WORDS + 1) * 64 {
+                                assert ((got[i >> 6] >> (i & 63)) & 1) == 0
+                            }
+                            at += n
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "wide packed passing rejects out-of-range codes and truncated streams across all widths" {
+    let empty: Vec<u8> = []
+    let out: Vec<u64> = Vec.filled<u64>(BATCH_WORDS + 1, 0)
+    let st0 = RleState { pos: 0, bw: rle_width(0)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+    assert (try rle_passing_wide_bits([], mut st0, 1, empty, 0, mut out)) is .Err(.InvalidDictionary)
+    for w in 7u64..17 {
+        let cap: u64 = 1u64 << w
+        let size: u64 = cap - 17
+        let passes: Vec<u8> = Vec.filled<u8>(size, 1)
+        let padded: Vec<u8> = passes.clone()
+        if cap > padded.len() { padded.resize_u8(cap, PASS_INVALID) }
+        // Out-of-range code in aligned 64-code chunk (idx 17), tail group (idx 70), and single group (idx 5).
+        for (groups, bad_idx) in [(10u64, 17u64), (10, 70), (1, 5)] {
+            let src: Vec<u8> = [(groups * 2 + 1).to_u8()]
+            let bits: u64 = 0
+            let held: u64 = 0
+            for i in 0..groups * 8 {
+                let v: u64 = if i == bad_idx { size } else { i % size }
+                bits |= v << held
+                held += w
+                while held >= 8 {
+                    src.push((bits & 255).to_u8())
+                    bits = bits >> 8
+                    held -= 8
+                }
+            }
+            let unpadded: Vec<u8> = src.clone()
+            for _ in 0..20 { src.push(0) }
+            for tbl in [passes.clone(), padded.clone()] {
+                for buf in [src.clone(), unpadded.clone()] {
+                    let st = RleState { pos: 0, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+                    let got: Vec<u64> = Vec.filled<u64>(BATCH_WORDS + 1, 0)
+                    assert (try rle_passing_wide_bits(buf, mut st, groups * 8, tbl, size, mut got)) is .Err(.InvalidDictionary)
+                }
+            }
+        }
+        // Out-of-range RLE repeat value (1 or 2 bytes LE).
+        let bad_rle: Vec<u8> = [20]
+        for b in 0..(w + 7) / 8 { bad_rle.push(((size >> (b * 8)) & 255).to_u8()) }
+        for _ in 0..8 { bad_rle.push(0) }
+        for tbl in [passes.clone(), padded.clone()] {
+            let st_rle = RleState { pos: 0, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+            assert (try rle_passing_wide_bits(bad_rle, mut st_rle, 10, tbl, size, mut out)) is .Err(.InvalidDictionary)
+        }
+        // Truncated streams fail cleanly, never read out of bounds.
+        let (stream, want) = random_dict_runs(500 + w, 256, w, size, 12)
+        for cut in [0u64, 1, 2, stream.len() / 2, stream.len() - 1] {
+            let st_tr = RleState { pos: 0, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+            let got: Vec<u64> = Vec.filled<u64>((want.len() + 63) / 64 + 1, 0)
+            assert (try rle_passing_wide_bits(stream[0..cut], mut st_tr, want.len(), padded, size, mut got)) is .Err(_)
+        }
+    }
 }
 
 test "cursor_keep_passing without wanting values matches wanting values across nulls and pages" {

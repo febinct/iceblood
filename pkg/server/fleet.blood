@@ -69,7 +69,13 @@ pub struct Fleet {
     priv starved: Vec<Seat>,
     /// What nobody held of the queries' memory when [[broke]] last looked.
     priv room: u64 = 0,
+    /// How much of `--total-memory` other processes and `/dev/shm` leave missing: see [[guard]].
+    priv lack: u64 = 0,
 }
+
+/// Private cache budget that lives inside an engine's `RssAnon`: with a shared `/dev/shm` pool, fetched ranges live outside `RssAnon` and only the
+/// per-engine page floor (`cache / 8`, see [[objstore.Pool.divide]]) sits in private memory.
+priv fn own_cache(cache: u64, shared: bool) -> u64 { if shared { cache / 8 } else { cache } }
 
 /// What to do for an engine.
 @derive(Copy, Eq, Show)
@@ -165,17 +171,21 @@ pub struct Grant {
 ///
 /// `memory` is what the query may hold beside it at first, which came with its turn: see [[Line.book]]. `pooled` is what all queries may hold, if
 /// [[broke]] gives it more later, and otherwise 0. `trial` is for how many milliseconds it is on trial.
-pub fn Fleet.grant(mut f: Fleet, at: Seat, budget: u64, memory: u64, trial: u64, pooled: u64 = 0) -> Grant {
+pub fn Fleet.grant(mut f: Fleet, at: Seat, budget: u64, memory: u64, trial: u64, pooled: u64 = 0, shared: bool = false) -> Grant {
     let alone: bool = !f.scopes.any(|x: Scope| -> bool { x.most > 0 })
     let g: Grant = divide(mut f.berths, at, budget)
     g.memory = memory
     if pooled > 0 {
         g.most = most_for(memory, pooled, f.room, alone)
-        if alone { g.memory = g.most }
+        if alone {
+            let cap: u64 = std.num.max(std.u64.saturating_sub(pooled, f.lack), memory)
+            g.memory = most_for(memory, cap, f.room, alone)
+        }
     }
     if f.is(at) {
+        let own: u64 = own_cache(g.cache, shared)
         f.berths[at.engine].memory = memory
-        f.scopes[at.engine] = Scope { most: g.most, aim: g.memory }
+        f.scopes[at.engine] = if g.most > 0 { Scope { most: std.u64.saturating_add(g.most, own), aim: std.u64.saturating_add(g.memory, own) } } else { Scope {} }
     }
     g.trial = trial
     g

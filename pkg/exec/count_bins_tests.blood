@@ -62,3 +62,69 @@ test "how many groups reach a floor is told by one table" {
     assert !frozen.few_reach(.Rows, total + 4 * 9000, 20)
     assert frozen.few_reach(.Rows, total + 4 * 9000, 80)
 }
+
+/// A scan pipeline with integer column #1 and three text/blob columns #2, #3, #4 (scan columns 1, 2, 3), ending in top-10 by COUNT(*).
+priv fn held_pipeline(steps: Vec<Step>, keys: Vec<u64>, text_type: Type = .Text) -> Pipeline {
+    let spec = scan.ScanSpec {
+        columns: [
+            scan.Column { field_id: 1, name: "k", kind: .Int },
+            scan.Column { field_id: 2, name: "s", kind: .Str },
+            scan.Column { field_id: 3, name: "r", kind: .Str },
+            scan.Column { field_id: 4, name: "u", kind: .Str },
+        ],
+        ranges: [],
+    }
+    Pipeline {
+        source: .Scan { rel: .Files([]), spec: move spec, ids: [.Some(1), .Some(2), .Some(3), .Some(4)], types: [.Int, text_type, text_type, text_type] },
+        steps: steps.clone(),
+        finish: .Aggregate { keys: keys.clone(), aggs: [Agg { id: 99, kind: .Count, arg: [] }], sets: [], grouping: [] },
+        best: .Some(BestGroups { key: SortKey { id: 99, descending: true, nulls_first: false }, want: 10, only: true }),
+    }
+}
+
+test "find_held and only_copied cover multiple text keys, CASE/COALESCE keys, and mixed expressions" {
+    provide { std.tasks.PoolTasks } {
+        let cx: Context = Context.new(2)
+        // Two and three text keys (plus an integer key) are all held.
+        let p2: Pipeline = held_pipeline([], [1, 2, 3])
+        assert only_copied(p2, 2) && only_copied(p2, 3)
+        let prog2: Prog = compile(mut cx, p2, 0, 0)?
+        assert prog2.held.len() == 2 && prog2.held.any(|h: (u64, u64)| -> bool { h.0 == 1 }) && prog2.held.any(|h: (u64, u64)| -> bool { h.0 == 2 })
+
+        let p3: Pipeline = held_pipeline([], [2, 3, 4])
+        let prog3: Prog = compile(mut cx, p3, 0, 0)?
+        assert prog3.held.len() == 3
+
+        // Q39-shaped CASE on BLOB (Type.Blob) with column, constant, and null alongside direct key.
+        let cond: Ex = Ex.call2(.Eq, .Bool, Ex.col(1, .Int), Ex { op: .Const, typ: .Int, v: 0 })
+        let case_bytes: Ex = Ex { op: .Case, typ: .Blob, args: [cond.clone(), Ex.col(3, .Blob), Ex { op: .Const, typ: .Blob, s: "" }] }
+        let pq39: Pipeline = held_pipeline([.Compute { items: [(10, move case_bytes)] }], [1, 10, 2], .Blob)
+        assert only_copied(pq39, 2) && only_copied(pq39, 3)
+        let prog_q39: Prog = compile(mut cx, pq39, 0, 1)?
+        assert prog_q39.held.len() == 2 && prog_q39.held.any(|h: (u64, u64)| -> bool { h.0 == 1 }) && prog_q39.held.any(|h: (u64, u64)| -> bool { h.0 == 2 })
+
+        // CASE with implicit ELSE NULL (.Mask path) and COALESCE with constant.
+        let case_null: Ex = Ex { op: .Case, typ: .Text, args: [cond.clone(), Ex.col(2, .Text)] }
+        let coal: Ex = Ex { op: .Coalesce, typ: .Text, args: [Ex.col(3, .Text), Ex.text("hit")] }
+        let pmask: Pipeline = held_pipeline([.Compute { items: [(10, move case_null), (11, move coal)] }], [10, 11])
+        assert only_copied(pmask, 2) && only_copied(pmask, 3)
+        let prog_mask: Prog = compile(mut cx, pmask, 0, 1)?
+        assert prog_mask.held.len() == 2
+
+        // Computed branch in CASE and two-column CASE are rejected, while a sibling key stays held.
+        let case_lower: Ex = Ex { op: .Case, typ: .Text, args: [cond.clone(), Ex.col(3, .Text), Ex.call1(.Call(.Lower), .Text, Ex.col(3, .Text))] }
+        let case_two: Ex = Ex { op: .Case, typ: .Text, args: [cond.clone(), Ex.col(3, .Text), Ex.col(4, .Text)] }
+        let lower_u: Ex = Ex.call1(.Call(.Lower), .Text, Ex.col(4, .Text))
+        let pmixed: Pipeline = held_pipeline([.Compute { items: [(10, move case_lower), (11, move case_two), (12, move lower_u)] }], [2, 10, 11, 12])
+        assert only_copied(pmixed, 2) && !only_copied(pmixed, 3) && !only_copied(pmixed, 4)
+        let prog_mixed: Prog = compile(mut cx, pmixed, 0, 1)?
+        assert prog_mixed.held.len() == 1 && prog_mixed.held[0].0 == 1
+
+        // Same scan column feeding two different dicts holds at most one of them.
+        let case_same: Ex = Ex { op: .Case, typ: .Text, args: [cond.clone(), Ex.col(2, .Text), Ex.text("")] }
+        let psame: Pipeline = held_pipeline([.Compute { items: [(10, move case_same)] }], [2, 10])
+        assert only_copied(psame, 2)
+        let prog_same: Prog = compile(mut cx, psame, 0, 1)?
+        assert prog_same.held.len() == 1 && prog_same.held[0].0 == 1
+    }
+}
