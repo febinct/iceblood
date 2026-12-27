@@ -10,16 +10,20 @@ fn Filling.session_view(f: Filling, name: str) -> Option<Query> fails { SyntaxEr
             for o in f.kept.registered {
                 let .Some(description) = o.description else { continue }
                 let v: str = if o.value is .Some(value) { in_quotes(value) } else { "NULL::VARCHAR" }
-                all.push("(${in_quotes(o.name)}, $v, ${in_quotes(description)}, ${in_quotes(o.input_type)}, '${if o.local { "LOCAL" } else { "GLOBAL" }}')")
+                all.push("(${in_quotes(o.name)}, $v, ${in_quotes(description)}, ${in_quotes(o.input_type)}, '${if o.local { "LOCAL" } else { "GLOBAL" }}', []::VARCHAR[])")
             }
             // In one list, as planning a query for each of them takes long.
-            let from: str = "FROM (VALUES ${std.text.join(if all.len() == 0 { [setting_row("", "")] } else { all }, ", ")}) o(name, value, description, input_type, scope)"
-            let columns: str = "SELECT name, value, description, input_type, scope $from"
+            let from: str = "FROM (VALUES ${std.text.join(if all.len() == 0 { [setting_row("", "")] } else { all }, ", ")}) o(name, value, description, input_type, scope, aliases)"
+            let columns: str = "SELECT name, value, description, input_type, scope, aliases $from"
             (if all.len() == 0 { [] } else { [columns.clone()] }, columns)
         }
         "duckdb_variables" => ([variable_row(v.0) for v in f.kept.variables], "SELECT '' AS name, '' AS value, '' AS type"),
         "duckdb_sequences" => ([sequence_row(s, f.kept.note(.Sequence, s.name)) for s in f.kept.sequences], sequence_row(sequence.Sequence { name: "", step: 1, least: 1, most: 1, cycle: false, start: 1, next: 1 }, "")),
-        "duckdb_functions" => ([functions(), f.macro_rows()], ""),
+        "duckdb_functions" => {
+            let all: Vec<str> = [functions(), f.macro_rows()]
+            if f.kept.registered_functions.len() > 0 { all.push(registered_rows(f.kept.registered_functions)) }
+            (move all, "")
+        }
         _ => return .None,
     }
     .Some(parse(if rows.len() == 0 { "$none LIMIT 0" } else { std.text.join(rows, " UNION ALL ") })?)
@@ -41,18 +45,29 @@ fn Filling.macro_rows(f: Filling) -> str {
         for g in m.forms {
             let names: str = std.text.join([in_quotes(p.name) for p in g.params], ", ")
             let types: str = "[${std.text.join([if p.typ.len() > 0 { "typeof(NULL::${p.typ[0].written()})" } else { "NULL" } for p in g.params], ", ")}]"
-            rows.push("(${in_quotes(last_schema(m.name))}, ${in_quotes(split_name(m.name).1)}, '${if g.query.len() > 0 { "table_macro" } else { "macro" }}', [$names]::VARCHAR[], ${in_quotes(g.text)}, ${in_quotes(note)}, $types::VARCHAR[])")
+            rows.push("(${in_quotes(last_schema(m.name))}, ${in_quotes(split_name(m.name).1)}, '${if g.query.len() > 0 { "table_macro" } else { "macro" }}', [$names]::VARCHAR[], ${in_quotes(g.text)}, ${in_quotes(note)}, $types::VARCHAR[], ${in_quotes(m.extension_name)})")
         }
     }
-    let from: str = if rows.len() == 0 { "(VALUES ('', '', '', []::VARCHAR[], '', '', []::VARCHAR[])) m(space, name, kind, params, body, note, types) WHERE false" } else { "(VALUES ${std.text.join(rows, ", ")}) m(space, name, kind, params, body, note, types)" }
-    "SELECT 'temp', '0', space, name, NULL, kind, NULL, nullif(note, ''), map([]::VARCHAR[], []::VARCHAR[]), NULL, params, types, NULL, body, NULL, false, NULL, (hash(kind || ' ' || space || '.' || name) & 4294967295)::BIGINT, []::VARCHAR[], NULL, []::VARCHAR[] FROM $from"
+    let from: str = if rows.len() == 0 { "(VALUES ('', '', '', []::VARCHAR[], '', '', []::VARCHAR[], '')) m(space, name, kind, params, body, note, types, package_name) WHERE false" } else { "(VALUES ${std.text.join(rows, ", ")}) m(space, name, kind, params, body, note, types, package_name)" }
+    "SELECT CASE WHEN package_name = '' THEN 'temp' ELSE 'system' END, '0', space, name, NULL, kind, NULL, nullif(note, ''), map([]::VARCHAR[], []::VARCHAR[]), NULL, params, types, NULL, body, NULL, package_name <> '', nullif(package_name, ''), (hash(kind || ' ' || space || '.' || name) & 4294967295)::BIGINT, []::VARCHAR[], NULL, []::VARCHAR[] FROM $from"
 }
 
 priv fn setting_row(name: str, value: str) -> str {
     // DuckDB spells these two with capitals.
     let shown: str = match name { "timezone" => "TimeZone", "calendar" => "Calendar", _ => name.clone() }
     let kind: str = if value is "true" | "false" { "BOOLEAN" } else if name is "threads" | "worker_threads" | "max_execution_time" { "BIGINT" } else if name == "pivot_limit" { "UBIGINT" } else if name is "allowed_directories" | "allowed_paths" | "allowed_configs" { "VARCHAR[]" } else { "VARCHAR" }
-    "(${in_quotes(shown)}, ${in_quotes(value)}, NULL::VARCHAR, '$kind', '${if name is "schema" | "search_path" { "LOCAL" } else { "GLOBAL" }}')"
+    // DuckDB 2.0 also lists each alias as its own row with no aliases.
+    // max_memory is the canonical catalog spelling, even though the
+    // session internally stores the value under memory_limit.
+    let aliases = match name {
+        "checkpoint_threshold" => "['wal_autocheckpoint']",
+        "default_null_order" => "['null_order']",
+        "max_memory" => "['memory_limit']",
+        "profiling_output" => "['profile_output']",
+        "threads" => "['worker_threads']",
+        _ => "[]::VARCHAR[]",
+    }
+    "(${in_quotes(shown)}, ${in_quotes(value)}, NULL::VARCHAR, '$kind', '${if name is "schema" | "search_path" { "LOCAL" } else { "GLOBAL" }}', $aliases)"
 }
 
 priv fn variable_row(name: str) -> str { "SELECT ${in_quotes(name)} AS name, v::VARCHAR AS value, typeof(v) AS type FROM (SELECT getvariable(${in_quotes(name)}) AS v)" }
@@ -63,3 +78,29 @@ priv fn sequence_row(s: sequence.Sequence, note: str) -> str {
 
 /// Whether `name` is an aggregate of DuckDB's.
 fn aggregates(name: str) -> bool { std.text.join(FUNCTION_ROWS.to_vec(), "").contains("\n$name\taggregate\t") }
+
+/// A single public scalar, aggregate or table overload in duckdb_functions().
+pub struct RegisteredFunction {
+    pub name: str,
+    pub extension_name: str,
+    pub kind: str,
+    pub params: Vec<str> = [],
+    pub types: Vec<str> = [],
+    pub result: str = "",
+    pub variadic: str = "",
+    pub stability: str = "",
+}
+
+/// Extension field names can contain the delimiters of the generated function
+/// list. Quote each name and type as a separate literal, including list elements.
+priv fn registered_rows(fs: Vec<RegisteredFunction>) -> str {
+    let rows: Vec<str> = []
+    for f in fs {
+        let (space, name) = split_name(f.name)
+        let params = std.text.join([in_quotes(p) for p in f.params], ", ")
+        let types = std.text.join([in_quotes(t) for t in f.types], ", ")
+        rows.push("(${in_quotes(space)}, ${in_quotes(name)}, ${in_quotes(f.kind)}, ${in_quotes(f.result)}, [$params]::VARCHAR[], [$types]::VARCHAR[], ${in_quotes(f.variadic)}, ${in_quotes(f.extension_name)}, ${in_quotes(f.stability)})")
+    }
+    let from = "(VALUES ${std.text.join(rows, ", ")}) f(space, name, kind, ret, params, types, variadic_type, package_name, stability)"
+    "SELECT 'system', '0', space, name, NULL, kind, NULL, NULL, map([]::VARCHAR[], []::VARCHAR[]), nullif(ret, ''), params, types, nullif(variadic_type, ''), NULL, nullif(stability, '') = 'VOLATILE', true, nullif(package_name, ''), (hash(kind || ' ' || space || '.' || name) & 4294967295)::BIGINT, []::VARCHAR[], nullif(stability, ''), []::VARCHAR[] FROM $from"
+}

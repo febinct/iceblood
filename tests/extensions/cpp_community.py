@@ -98,6 +98,8 @@ CASES = {
         ("select sum(file_size) from archive_contents('@fixture')", [[11]]),
     ],
     "geography": [
+        ("select s2_cell_level('5/33120'::S2_CELL)", [[5]]),
+        ("select len(['5/1'::S2_CELL, '5/3'::S2_CELL]::S2_CELL_UNION)", [[2]]),
         ("select count(*) from s2_dependencies()", [[5]]),
         ("select count(*) from s2_data_cities()", [[243]]),
         ("select s2_astext(geog) from s2_data_cities() where name = 'Vatican City'",
@@ -111,6 +113,8 @@ CASES = {
     ],
     "pdf": [
         ("select poppler_version()", [["25.07.0"]]),
+        ("select page, contains(text, 'Iceblood') from read_pdf('@fixture', grain := 'page')", [[1, True]]),
+        ("select count(*) from pdf_info('@fixture', detail := 'basic')", [[1]]),
     ],
     "nanoarrow": [
         ("select nanoarrow_version()", [["0.10.0-SNAPSHOT"]]),
@@ -122,6 +126,8 @@ CASES = {
         ("select polyglot_optimize('select 1+2 as n', 'duckdb')", [["SELECT 1 + 2 AS n"]]),
         ("select (polyglot_validate('select id from users', 'duckdb')).valid", [[True]]),
         ("select count(*) from polyglot_dialects()", [[34]]),
+        ("select polyglot_typed_division(i-3, 2) as a, polyglot_typed_division(i::double, 2) as b "
+         "from range(4) t(i) order by i", [[-1, 0.0], [-1, 0.5], [0, 1.0], [0, 1.5]]),
     ],
     "ossie": [
         ("select model, datasets, fields, metrics from ossie_load('@fixture')", [["inventory", 1, 1, 1]]),
@@ -182,6 +188,8 @@ CASES = {
          "from stac_read('@fixture')", [["POINT (9 4)", "EPSG:4326", 9.0, 4.0]]),
     ],
     "anofox_statistics": [
+        ("select round((ols_fit_agg(y::double, [x::double])).intercept, 5) "
+         "from (values (1,3),(2,5),(3,7),(4,9)) t(x,y)", [[1.0]]),
         ("select (cramers_v_agg(i%2, i%2) * 1000)::bigint from range(10000) t(i)", [[1000]]),
         ("select len(bspline_knots_agg(i::double)) from range(20) t(i)", [[5]]),
     ],
@@ -214,6 +222,7 @@ CASES = {
         ("select value_to_md([1, 2])::varchar", [["[1, 2]"]]),
     ],
     "webbed": [
+        ("select xml_valid('<p/>'::varchar) as plain, xml_valid(to_xml({'a':1})) as typed", [[True, True]]),
         ("select html_unescape('A &amp; B')", [["A & B"]]),
         ("select xml_extract_all_text('<p>café</p>'::varchar)", [["café"]]),
         ("select xml_extract_all_text(to_xml({'title':'café'}))", [["café"]]),
@@ -291,6 +300,7 @@ CASES = {
         ("select duck_blocks_to_text(duck_block_heading(3::integer, 'Probe'))", [["Probe"]]),
     ],
     "yaml": [
+        ("select yaml_valid('key: 1'::varchar) as plain, yaml_valid(to_yaml({'a':1})) as typed", [[True, True]]),
         ("select yaml_exists('answer: 42'::varchar, '$.answer'::varchar)", [[True]]),
         ("select yaml_value('title: abc'::varchar, '$.title'::varchar)", [["abc"]]),
         ("select yaml_to_json(to_yaml({'answer':42,'note':'héllo'}))::varchar",
@@ -313,7 +323,7 @@ CASES = {
 }
 
 
-# C packages use the same runner, passing duckv1.so for orc and arrow and duckv2.so for the others.
+# Use the v1 adapter for stable C and supported unstable 1.x packages, v2 for unstable 2.x.
 COPY_INPUT = "select * from (values (1, 'alpha'), (2, 'beta')) t(n, label)"
 COPY_ROWS = [[1, "alpha"], [2, "beta"]]
 FORMATS = {"orc": "orc", "qvd_next": "qvd", "read_prs": "dta"}
@@ -329,6 +339,18 @@ def file_cases(name, reader):
 
 
 C_CASES = {
+    "ducknng": [
+        ("select count(*) from ducknng_list_sockets()", [[0]]),
+        ("set global ducknng.csv_max_columns = 23; select current_setting('ducknng.csv_max_columns')", [[23]]),
+        ("set global ducknng.csv_max_columns = 23; reset global ducknng.csv_max_columns; "
+         "select current_setting('ducknng.csv_max_columns')", [[1024]]),
+    ],
+    "tantivy": [
+        ("select tantivy_version() as version, current_setting('tantivy_default_language') as lang, "
+         "current_setting('tantivy_default_top_k') as top_k", [["tantivy v0.24.2, index_format v7", "english", 10]]),
+        ("set tantivy_default_top_k = 17; select current_setting('tantivy_default_top_k')", [[17]]),
+        ("select count(*) from tantivy_list()", [[0]]),
+    ],
     "duckdb_geoip_rs": [
         ("select i, geoip_asn_num(ip) as asn, geoip_asn_org(ip) as org from "
          "(values (1,'10.0.0.1'), (2,'192.0.2.1'), (3,null)) t(i,ip) order by i",
@@ -373,13 +395,34 @@ C_CASES = {
 
 # Keep these separate so we can compare the original probe set across adapter changes.
 EXTRA_CASES = {
+    "nanoarrow": [
+        (f"copy (select i, case when i=2301 then null else 'a long label for arrow' end as label "
+         f"from range(5001) t(i) order by i) to '@output.{fmt}' (format {fmt}); "
+         f"select count(*) as n, count(label) as labels, sum(i) as total, min(label) as first_label "
+         f"from read_arrow('@output.{fmt}')", [[5001, 5000, 12502500, "a long label for arrow"]])
+        for fmt in ("arrow", "arrows")
+    ],
+    "zim": [
+        ("copy (select 'index.html' as path, 'hello' as content) to '@output.zim' (format zim); "
+         "select zim_check('@output.zim') as valid", [[True]]),
+    ],
     "drain3": [
         ("create temp table logs as select * from (values ('GET 42'), ('GET 43')) l(msg); "
-         "select msg, cluster_id, template, params from drain_parse('logs','msg') order by msg",
-         [["GET 42", 1, "GET <*>", ["42"]], ["GET 43", 1, "GET <*>", ["43"]]]),
+         # The shell prints nested columns as text. Compare the typed list as JSON on both engines.
+         "select msg, cluster_id, template, to_json(params)::varchar as params from drain_parse('logs','msg') order by msg",
+         [["GET 42", 1, "GET <*>", '["42"]'], ["GET 43", 1, "GET <*>", '["43"]']]),
+        ("select a[1].template as first_message, b[1].template as last_message from "
+         "(select drain_clusters(drain_train(msg order by i)) as a, "
+         "drain_clusters(drain_train(msg order by i desc)) as b "
+         "from (values (2, 'session was closed'), (1, 'connection opened')) t(i,msg))",
+         [["connection opened", "session was closed"]]),
     ],
     "yaml": [
         ("select yaml_build_object('x',42,'ok',true)::varchar", [["{x: 42, ok: true}"]]),
+    ],
+    "zipfs": [
+        ("create secret zip_list (type zip, passwords ['first','second'], scope 'archive://@fixture'); "
+         "select name from which_secret('archive://@fixture', 'zip')", [["zip_list"]]),
     ],
     "webbed": [
         ("select len(xml_extract_attributes('<hello id=\"1\"/>'::varchar,'//hello'::varchar))", [[1]]),
@@ -501,7 +544,28 @@ def asn_fixture(folder):
     Path(folder, "GeoLite2-ASN.mmdb").write_bytes(tree + record + b"\xab\xcd\xefMaxMind.com" + metadata)
 
 
+def pdf_fixture():
+    # One text page. Offsets in the cross-reference table count ASCII bytes.
+    text = "BT /F1 12 Tf 24 72 Td (Iceblood) Tj ET"
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 144 144] "
+        "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Length {len(text)} >>\nstream\n{text}\nendstream",
+    ]
+    pdf = "%PDF-1.4\n"
+    size = len(objects) + 1
+    xref = f"xref\n0 {size}\n0000000000 65535 f \n"
+    for i, obj in enumerate(objects, 1):
+        xref += f"{len(pdf):010d} 00000 n \n"
+        pdf += f"{i} 0 obj\n{obj}\nendobj\n"
+    return pdf + xref + f"trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{len(pdf)}\n%%EOF\n"
+
+
 FIXTURES = {
+    "pdf": ("page.pdf", pdf_fixture()),
     "agent_runs": ("catalog.xml", "<catalog><book><sku>B2</sku></book><book><sku>A1</sku></book></catalog>"),
     "zim": ("invalid.zim", "invalid ZIM"),
     "webbed": ("inventory.xml", """
@@ -553,6 +617,9 @@ def queries(name, folder):
         if name == "duckdb_geoip_rs":
             asn_fixture(folder)
         return cases
+    if name in ("nanoarrow", "zim"):
+        output = str(Path(folder, "output").resolve()).replace("'", "''")
+        cases = [(sql.replace("@output", output), rows) for sql, rows in cases]
     if name == "zipfs":
         fixture = Path(folder, "files.zip").resolve()
         with zipfile.ZipFile(fixture, "w") as archive:
@@ -589,8 +656,15 @@ def reference(path, directory, *dependencies):
         raise ValueError(path.stem)
     with duckdb.connect(config={"extension_directory": directory, "threads": 1,
                                 "autoinstall_known_extensions": False, "autoload_known_extensions": False}) as db:
-        db.execute(f'load "{path.stem}" from community')
-        for package in (path, *dependencies):
+        if duckdb.__version__.startswith("1."):
+            # A signed direct LOAD has no install_path in DuckDB 1.x.
+            for package in (*dependencies, path):
+                db.execute("load '" + str(package.resolve()).replace("'", "''") + "'")
+            installed_packages = ()
+        else:
+            db.execute(f'load "{path.stem}" from community')
+            installed_packages = (path, *dependencies)
+        for package in installed_packages:
             installed, = db.execute("select install_path from duckdb_extensions() "
                                     "where extension_name = ? and loaded", [package.stem]).fetchone()
             if not filecmp.cmp(package, installed, shallow=False):
@@ -614,7 +688,7 @@ def run(args, path, folder):
 
     def isolated_cases(subdir):
         # A missing COPY output must not be masked by a file from another process.
-        if name not in FORMATS:
+        if name not in FORMATS and name not in ("nanoarrow", "zim"):
             return cases
         directory = Path(folder, subdir)
         directory.mkdir()

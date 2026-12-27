@@ -4,6 +4,7 @@
 #include "constants.hpp"
 #include "connection.hpp"
 #include "context.hpp"
+#include "options.hpp"
 #include "wire.hpp"
 #include <algorithm>
 #include <charconv>
@@ -116,28 +117,17 @@ Value convert(const LogicalType &type, const ib_vector &arg) {
     case 29: number<uint16_t>(value, text, "usmallint"); break;
     case 30: number<uint32_t>(value, text, "uinteger"); break;
     case 31: number<uint64_t>(value, text, "ubigint"); break;
-    case 101: return host_cast(type, text, "varchar[]");
-    case 102: return host_cast(type, text, "map(varchar, varchar)");
-    default: invalid_value();
+    default:
+        // Only built-in leaf names and LIST/MAP delimiters can enter the
+        // generated cast. Never interpolate an extension-supplied alias.
+        if (!supported_option(type)) invalid_value();
+        return host_cast(type, text, render_literal_type(type).c_str());
     }
     return value;
 }
 
 uint64_t setting_type(Module &m, const LogicalType &type) {
-    switch (type.id()) {
-    case 10: case 11: case 12: case 13: case 14: case 22: case 23:
-    case 25: case 28: case 29: case 30: case 31:
-        if (type.alias().empty()) return read_type(m, &type);
-        break;
-    case 101: case 102: {
-        auto text = make_type(m, IB_VARCHAR);
-        auto child = type.child();
-        if (type.alias().empty() && (type.id() == 101 ? child == text :
-            child.child_count() == 2 && child.child(0) == text && child.child(1) == text))
-            return read_type(m, &type);
-        break;
-    }
-    }
+    if (supported_option(type)) return read_type(m, &type);
     throw std::runtime_error("unsupported extension setting type");
 }
 
@@ -148,9 +138,16 @@ template<class T> std::string floating(T n) {
     return {buf, result.ptr};
 }
 
+std::string format(const Value &value);
+
 void append_text(std::string &out, const Value &v) {
     if (v.is_null) {
         out += "NULL";
+        return;
+    }
+    if (v.type.id() != 25) {
+        if (!option_leaf(v.type, false)) invalid_value();
+        out += format(v);
         return;
     }
     const auto &text = v.bytes();
@@ -194,7 +191,7 @@ std::string format(const Value &value) {
     case 23: return floating(at<double>(&value.data));
     case 25: check_size(value.bytes().size()); return value.bytes();
     case 101: case 102: return nested_text(value);
-    default: return render_literal(value);
+    default: return render_scalar(value);
     }
 }
 

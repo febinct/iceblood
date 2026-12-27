@@ -4,13 +4,13 @@
 namespace extension
 
 priv enum Work {
-    Resolve(u64)
-    Scalar { result: u64, extra: Vec<Shape>, present: u64 }
-    Start(u64)
+    Resolve { present: u64, expressions: Vec<str> }
+    Scalar { result: u64, extra: Vec<Shape>, present: u64, expressions: Vec<str> }
+    Start { mask: u64, expressions: Vec<str> }
     Update(u64)
     Partial(u64)
     Combine
-    Finish
+    Finish { result: u64, extra: Vec<Shape> }
     Destroy
     Open
     Describe
@@ -88,7 +88,7 @@ priv fn drop_target(move t: Target) {
 pub fn bind(calls: std.sync.Channel<Request>, f: Function, workers: u64) -> Function fails { Error } {
     let t = Target {
         send: calls.sink(), address: f.address, args: f.args.clone(), result: f.result, flags: f.flags,
-        shapes: std.sync.Shared.new<Vec<Shape>>(f.shapes.clone()), workers: if f.flags & 8 == 0 { 1 } else { workers },
+        shapes: std.sync.Shared.new<Vec<Shape>>(f.shapes.clone()), workers: if f.flags & 8 == 0 || f.flags & (ORDERED | EXPRESSION_NAMES) != 0 { 1 } else { workers },
     }
     let h: u64 = match std.hot.try_box_new_shared<Target>(move t) {
         .Ok(key) => key,
@@ -307,12 +307,12 @@ priv fn split(work: Work, key: u64, state: u64, args: Vec<Column>, count: u64, n
     move pending
 }
 
-pub fn resolve_scalar(address: u64, args: Vec<Column>, constants: u64, most: u64, present: u64 = 0) -> TableSchema fails { Error } {
-    let .Schema(schema) = send_call(.Resolve(present), address, 0, constants, args, 1, most)? else { fail .Message { what: "missing scalar schema" } }
+pub fn resolve_scalar(address: u64, args: Vec<Column>, constants: u64, most: u64, present: u64 = 0, expressions: Vec<str> = []) -> TableSchema fails { Error } {
+    let .Schema(schema) = send_call(.Resolve { present, expressions: expressions.clone() }, address, 0, constants, args, 1, most)? else { fail .Message { what: "missing scalar schema" } }
     move schema
 }
 
-pub fn scalar(address: u64, args: Vec<Column>, count: u64, available: u64, constants: u64 = 0, result: u64 = 0, shapes: Vec<Shape> = [], present: u64 = 0) -> Column fails { Error } {
+pub fn scalar(address: u64, args: Vec<Column>, count: u64, available: u64, constants: u64 = 0, result: u64 = 0, shapes: Vec<Shape> = [], present: u64 = 0, expressions: Vec<str> = []) -> Column fails { Error } {
     // No first argument to carry the shape table of a nullary scalar.
     let extra: Vec<Shape> = []
     if result >= NESTED {
@@ -321,7 +321,7 @@ pub fn scalar(address: u64, args: Vec<Column>, count: u64, available: u64, const
         let _ = checked_type(result, "scalar result", base + shapes.len())?
         if args.len() == 0 { extra = shapes.clone(); rebase_types(mut extra, base) }
     }
-    let work: Work = .Scalar { result, extra: move extra, present }
+    let work: Work = .Scalar { result, extra: move extra, present, expressions: expressions.clone() }
     let most: u64 = std.num.min(available, MAX_BATCH_BYTES)
     let n: u64 = pieces(address, count)
     if n == 1 {
@@ -350,16 +350,16 @@ pub fn scalar(address: u64, args: Vec<Column>, count: u64, available: u64, const
     move out
 }
 
-pub fn start(address: u64, kinds: Vec<u64> = [], shapes: Vec<Shape> = [], present: u64 = 0, initial: Vec<Column> = [], constants: u64 = 0, most: u64 = 0) -> u64 fails { Error } {
+pub fn start(address: u64, kinds: Vec<u64> = [], shapes: Vec<Shape> = [], present: u64 = 0, initial: Vec<Column> = [], constants: u64 = 0, most: u64 = 0, expressions: Vec<str> = []) -> u64 fails { Error } {
     if flags(address) & CONSTANT_ARGUMENTS != 0 {
-        let .Started(s) = send_call(.Start(constants), address, 0, present, initial, 1, most)? else { fail .Message { what: "missing aggregate state" } }
+        let .Started(s) = send_call(.Start { mask: constants, expressions: expressions.clone() }, address, 0, present, initial, 1, most)? else { fail .Message { what: "missing aggregate state" } }
         return s
     }
     let args: Vec<Column> = if target<bool>(address, |t: Target| -> bool { t.flags & (PARAMETERS | VARIADIC) != 0 || t.args.contains(ANY) }) {
         [Column { kind: kind } for kind in kinds]
     } else { [] }
     supply(mut args, shapes)
-    let .Started(s) = send_call(.Start(0), address, 0, present, args, 0)? else { fail .Message { what: "missing aggregate state" } }
+    let .Started(s) = send_call(.Start { mask: 0, expressions: [] }, address, 0, present, args, 0)? else { fail .Message { what: "missing aggregate state" } }
     s
 }
 
@@ -393,10 +393,19 @@ pub fn combine(address: u64, state: u64, other: u64) fails { Error } {
     let _ = send_call(.Combine, address, state, other, [], 0)?
 }
 
-pub fn finish(address: u64, state: u64, available: u64) -> Column fails { Error } {
+pub fn finish(address: u64, state: u64, available: u64, result: u64 = 0, shapes: Vec<Shape> = []) -> Column fails { Error } {
+    let extra: Vec<Shape> = []
+    if result >= NESTED {
+        let base = registered_types(address)
+        if base + shapes.len() > 1024 { fail .Message { what: "too many aggregate result types" } }
+        let _ = checked_type(result, "aggregate result", base + shapes.len())?
+        extra = shapes.clone()
+        rebase_types(mut extra, base)
+    }
     let most: u64 = std.num.min(available, MAX_BATCH_BYTES)
-    let .Batch(c) = send_call(.Finish, address, state, 0, [], 0, most)? else { fail .Message { what: "missing aggregate result" } }
-    check_output(address, mut c, 1, most)?
+    let work: Work = .Finish { result, extra: move extra }
+    let .Batch(c) = send_call(work, address, state, 0, [], 0, most)? else { fail .Message { what: "missing aggregate result" } }
+    check_output(address, mut c, 1, most, shapes)?
     move c
 }
 
@@ -426,9 +435,9 @@ pub fn destroy(address: u64, state: u64) {
 
 priv fn execute(work: Work, address: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: BatchRoom) -> Value needs { CallApi, std.Unsafe } fails { Error } {
     match work {
-        .Resolve(present) => .Schema(raw_resolve(address, args, other, present)?),
-        .Scalar { result, extra, present } => .Batch(raw_scalar(address, args, count, room, other, result, extra, present)?),
-        .Start(mask) => .Started(raw_start(address, args, other, mask)?),
+        .Resolve { present, expressions } => .Schema(raw_resolve(address, args, other, present, expressions)?),
+        .Scalar { result, extra, present, expressions } => .Batch(raw_scalar(address, args, count, room, other, result, extra, present, expressions)?),
+        .Start { mask, expressions } => .Started(raw_start(address, args, other, mask, false, expressions)?),
         .Update(_) => {
             raw_update(address, state, args, count, other)?
             .Done
@@ -443,7 +452,7 @@ priv fn execute(work: Work, address: u64, state: u64, other: u64, args: Vec<Colu
             raw_combine(address, state, other)?
             .Done
         },
-        .Finish => .Batch(raw_finish(address, state, room)?),
+        .Finish { result, extra } => .Batch(raw_finish(address, state, room, result, extra)?),
         .Open => .Started(raw_open_table(address, args)?),
         .Describe => {
             let initialized: bool = false

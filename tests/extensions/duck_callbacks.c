@@ -58,6 +58,26 @@ static void identity(duckdb_v2_scalar_function_exec_info_handle info, context ct
     CALL(vector_reference, dst, src);
 }
 
+// A different value on every callback exposes repeated evaluations of a
+// statement-stable constant, even when the host invokes it one row at a time.
+static void stamp(duckdb_v2_scalar_function_exec_info_handle info, context ctx, error_slot err) {
+    (void)ctx;
+    static atomic_int invoked;
+    idx_t count;
+    void *out;
+    duckdb_v2_vector_handle arg, result;
+    duckdb_v2_vector_view v;
+    CALL(scalar_function_exec_get_row_count, info, &count);
+    CALL(scalar_function_exec_get_arg, info, 0, &arg);
+    CALL(vector_get_view, arg, &v);
+    CALL(scalar_function_exec_get_result, info, &result);
+    CALL(vector_set_size, result, count);
+    CALL(vector_get_data_mutable, result, &out);
+    int64_t delta = ++invoked;
+    for (idx_t i = 0; i < count; ++i)
+        ((int64_t *)out)[i] = ((const int64_t *)v.data)[v.sel ? v.sel[i] : i] + delta;
+}
+
 // This result shape is absent from both the registration and the inputs.
 static void list_type(bind_info info, duckdb_v2_scalar_function_resolve_types_info_handle result,
                       context ctx, error_slot err) {
@@ -353,6 +373,19 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_v2_extension_handle extension, context ctx, e
     CALL(factory_create_type_from_id, factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY, NULL, NULL, 0, &any);
     duckdb_v2_scalar_function_handle f;
     CALL(scalar_function_create, factory, &f);
+    CALL(scalar_function_set_name, f, &TEXT("callback_stamp"));
+    CALL(scalar_function_get_signature, f, &sig);
+    CALL(function_signature_add_parameter, sig, &TEXT("x"), bigint, NULL, DUCKDB_V2_FUNCTION_PARAMETER_KIND_POSITIONAL_ONLY);
+    CALL(function_signature_set_return_type, sig, bigint);
+    CALL(scalar_function_set_property, f, DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
+         DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_VOLATILE);
+    CALL(scalar_function_set_property, f, DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
+         DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_CONSISTENT_WITHIN_QUERY);
+    CALL(scalar_function_set_exec_callback, f, stamp);
+    CALL(extension_register_scalar_function, extension, f);
+    duckdb_v2_scalar_function_destroy(&f);
+
+    CALL(scalar_function_create, factory, &f);
     CALL(scalar_function_set_name, f, &TEXT("callback_identity"));
     CALL(scalar_function_get_signature, f, &sig);
     CALL(function_signature_add_parameter, sig, &TEXT("x"), any, NULL, DUCKDB_V2_FUNCTION_PARAMETER_KIND_POSITIONAL_ONLY);
@@ -415,6 +448,10 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_v2_extension_handle extension, context ctx, e
     duckdb_v2_value_destroy(&three);
     CALL(function_signature_set_return_type, sig, bigint);
     duckdb_v2_logical_type_destroy(&bigint);
+    CALL(aggregate_function_set_property, a, DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
+         DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_CONSISTENT_WITHIN_QUERY);
+    CALL(aggregate_function_set_property, a, DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
+         DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_VOLATILE);
     CALL(aggregate_function_set_bind_callback, a, bind_aggregate);
     CALL(aggregate_function_set_size_callback, a, size);
     CALL(aggregate_function_set_init_callback, a, init);

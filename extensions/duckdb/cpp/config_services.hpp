@@ -47,6 +47,7 @@ struct ParserHook {
 static_assert(sizeof(ParserHook) == 40);
 void run_load_hooks(Module &, const std::function<void()> &);
 std::vector<std::shared_ptr<void>> connection_hooks(Module &);
+std::vector<std::string> extension_schemas(Module &);
 // The worker runs one request at a time. Detect private query errors
 // swallowed by an extension before it returned to the worker.
 uint64_t private_query_attempts();

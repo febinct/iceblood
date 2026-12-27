@@ -61,6 +61,16 @@ void install(void *loader) {
     other.set_bytes("a,\"\\");
     names.value.set_children({name, Value{label.type}, other});
     add_setting(m, "names", names);
+
+    Option periods;
+    periods.type = make_type(m, m.shape(IB_LIST, {{"", IB_INTEGER}}));
+    periods.value.type = periods.type;
+    periods.value.set_children({Value{periods.type.child(), false, {7, 0}}, Value{periods.type.child()}});
+    add_setting(m, "periods", periods);
+    Option since;
+    since.type = make_type(m, IB_DATE);
+    since.value = Value{since.type, false, {1, 0}};
+    add_setting(m, "since", since);
 }
 
 std::string run(const ib_function &fn, uint64_t op = 0, const char *value = nullptr,
@@ -98,7 +108,7 @@ void check(bool legacy) {
     m.version = legacy ? "v2.0.0" : "v2.0.1";
     load_catalog(m, install);
     publish_settings(m);
-    assert(m.functions.size() == 5);
+    assert(m.functions.size() == 7);
     for (const auto &fn : m.functions) {
         auto &desc = fn->desc;
         assert(desc.kind == IB_SETTING && desc.result == IB_VARCHAR && desc.argc == 2);
@@ -153,6 +163,8 @@ void check(bool legacy) {
     assert(run(limit, 9) == expected(IB_UTINYINT, legacy, legacy ? "6" : "21"));
     assert(run(limit, 10) == expected(IB_UTINYINT, legacy, legacy ? "6" : "5"));
     auto &names = m.functions[3]->desc;
+    assert(run(m.functions[5]->desc) == expected(IB_LIST, false, "[7, NULL]"));
+    assert(run(m.functions[6]->desc) == expected(IB_DATE, false, "1970-01-02"));
     assert((names.flags >> 16) == IB_NESTED(0));
     assert(run(names) == expected(IB_LIST, false, R"(['NULL', NULL, 'a,"\\'])"));
 }

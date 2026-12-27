@@ -40,6 +40,7 @@ void add_hook(Module &module, const std::string &domain, Hook hook) {
     fn->name = domain;
     fn->args = {IB_VARCHAR, IB_VARCHAR, IB_VARCHAR};
     fn->desc.kind = IB_HOOK;
+    if (domain == "macro") fn->desc.flags = IB_QUALIFY_ON_CONFLICT;
     fn->desc.result = IB_VARCHAR;
     fn->desc.scalar = invoke;
     fn->data = std::make_shared<Hook>(std::move(hook));

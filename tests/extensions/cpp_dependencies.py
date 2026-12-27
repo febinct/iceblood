@@ -17,7 +17,7 @@ def fixtures(folder, patch):
     # A hard link to the dependency would reuse its dlopen handle.
     consumer = folder / "cppconsumer.duckdb_extension"
     shutil.copyfile(hooks, consumer)
-    for name in ("cpppartial", "cpprejected", "cppguard", "cppabsent"):
+    for name in ("cpppartial", "cpprejected", "cppguard", "cppabsent", "cppschemas"):
         os.link(consumer, folder / f"{name}.duckdb_extension")
     os.link(hooks, folder / "CppHooks.duckdb_extension")
 
@@ -82,6 +82,16 @@ def checks(binary, bridge, root):
         hooks = folder / "cpphooks.duckdb_extension"
         consumer = folder / "cppconsumer.duckdb_extension"
         other = root / str(1 - patch) / consumer.name
+        schemas = run(folder / "cppschemas.duckdb_extension")
+        result = schemas("select cpp_shadow(i) as a, CppSchemas.cpp_shadow(i) as b, "
+                         "cpp_visible(i) as c, cppschemas.cpp_visible(i) as d, "
+                         "private_functions.cpp_hidden(i) as e, cpp_direct(i) as f "
+                         "from range(2) t(i) order by i",
+                         [(1, 2, 3, 3, 4, 5), (2, 3, 4, 4, 5, 6)])
+        assert "extension profiling is disabled" in result.stderr, result.stderr
+        assert result.stderr.count("released direct function") == 1, result.stderr
+        schemas("select cpp_hidden(1::bigint)", error="there is no function cpp_hidden")
+        schemas("select cpp_create_late(1::bigint)", error="read-only outside system registration")
         for paths, reason in [
             ((hooks, other), "DuckDB C++ dependency version mismatch"),
             ((hooks, folder / "CppHooks.duckdb_extension"), "duplicate DuckDB C++ extension"),

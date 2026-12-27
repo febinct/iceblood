@@ -14,6 +14,7 @@ def checks(run):
     run("YieldNum /* ignore */ As \"a\" 'B''c' 40", [(42,)])
     run("YieldNum As \"a\" 'B''c' 0", error="NOTHING results are unsupported")
     run("YieldNum As \"a\" 'B''c' 1", error="CHANGED_ROWS results are unsupported")
+    run("plan_error", error="missing parse data")
     run("claim_all", error="consumed too many tokens")
     run("claim_one trailing", error="unconsumed tokens")
     run("fail_here x", error="bad extension argument")
@@ -27,8 +28,29 @@ def checks(run):
     prefix = "set active_grammar_extensions=['stages']; "
     run(prefix + "select 21 as x |> where x > 1 |> select x*2 as answer", [(42,)])
     run(prefix + "select '|>' as x |> select x", [("|>",)])
+    run(prefix + "with q as (select 2 as n |> select n + 1 as m) select m from q |> select m * 14", [(42,)])
+    run(prefix + "select (select 3 as n |> select n * 14) as id, '|>' as symbol", [(42, "|>")])
+    run(prefix + "select * from (select 1 as n |> ) t", error="missing query pipeline stage")
     run(prefix + "select 1 |>", error="missing query pipeline stage")
     run("set active_grammar_extensions=['missing']", error="unknown grammar extension")
+
+
+def grammar_checks(run):
+    both = "set active_grammar_extensions=['strict_casts','try_casts']; "
+    run(both + "select CONVERT_TO('42' as integer) as n, maybe_cast('bad' as integer) as m", [(42, None)])
+    run(both + 'select "convert_to"(42 as varchar)', error="`)` should be")
+    run(both + "reset active_grammar_extensions; select convert_to(42 as varchar)", error="`)` should be")
+    run(both + "select convert_to(maybe_cast('7' as integer) * 6 as bigint)", [(42,)])
+    run(both + "select 'convert_to(x as text)' as literal, convert_to('é' as varchar) as x",
+        [("convert_to(x as text)", "é")])
+    run("set active_grammar_extensions=['strict_casts','conflict']", error="conflicting grammar keyword")
+    run("set active_grammar_extensions=['unknown']", error="unknown grammar extension")
+    run("set active_grammar_extensions=['cursor']", error="unknown grammar extension")
+    run("set current_dialect='unsupported'", error="dialect changes require")
+    dialect = "set current_dialect='alternate'; "
+    run(dialect + "select coerce('42' as integer) as n, safe_coerce('bad' as int) as m", [(42, None)])
+    run(both + dialect + "reset current_dialect; select convert_to('42' as integer)", [(42,)])
+    run(dialect + "select 17 as coerce", [(17,)])
 
 
 def multiple(binary, bridge, fixture, second):
@@ -57,12 +79,18 @@ if __name__ == "__main__":
     with TemporaryDirectory() as tmp:
         binary = Path(tmp).resolve() / "syntaxfixture.so"
         build(binary, "cpp_syntax_fixture.cpp")
+        grammar = binary.with_name("grammarfixture.so")
+        build(grammar, "cpp_grammar_fixture.cpp")
         for patch in (0, 1):
             fixture = binary.with_name("syntaxfixture.duckdb_extension")
             fixture.write_bytes(binary.read_bytes())
             package(fixture, version=f"v2.0.{patch}")
             bridge = Path(sys.argv[2]).resolve()
             checks(cli(sys.argv[1], f"{bridge}={fixture}"))
+            imported = binary.with_name("grammarfixture.duckdb_extension")
+            imported.write_bytes(grammar.read_bytes())
+            package(imported, version=f"v2.0.{patch}")
+            grammar_checks(cli(sys.argv[1], f"{bridge}={imported}"))
             second = binary.with_name("syntaxsecond.duckdb_extension")
             second.write_bytes(fixture.read_bytes())
             multiple(sys.argv[1], bridge, fixture, second)

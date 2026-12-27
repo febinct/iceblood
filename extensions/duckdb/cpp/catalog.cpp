@@ -28,6 +28,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <type_traits>
@@ -526,6 +527,16 @@ struct CatalogSet {
 };
 static_assert(sizeof(CatalogSet) == 112);
 
+// DuckSchemaEntry::AddEntry can run entirely inside a package. A system
+// entry has no dependency edges but still goes through the dependency
+// manager, the catalog write lock and the schema's catalog set.
+struct Dependencies {
+    void *catalog;
+    CatalogSet subjects, dependents;
+    explicit Dependencies(void *owner) : catalog(owner) { subjects.catalog = dependents.catalog = owner; }
+};
+static_assert(sizeof(Dependencies) == 232);
+
 struct Schema {
     Entry entry{2, 2, "main"};
     void *catalog;
@@ -565,9 +576,21 @@ struct Schema {
         return fn;
     }
 
-    FunctionEntry *find(uint8_t kind, const std::string &name) const {
+    // Private AddEntry writes into these maps. Keep the original objects
+    // (and their package destructors) alive through the last callback.
+    const CatalogSet *direct_set(uint8_t kind) const {
+        if (kind == layout::table) return &sets[3];
+        if (same_set(kind, layout::scalar)) return &sets[6];
+        return nullptr;
+    }
+    Entry *find(uint8_t kind, const std::string &name) const {
         for (auto &fn : entries)
-            if (same_set(kind, fn->entry.kind) && same_name(fn->name, name)) return fn.get();
+            if (same_set(kind, fn->entry.kind) && same_name(fn->name, name)) return &fn->entry;
+        if (auto *set = direct_set(kind)) {
+            auto it = set->entries.find(name);
+            if (it != set->entries.end() && !it->second->deleted && same_set(kind, it->second->kind))
+                return it->second.get();
+        }
         return nullptr;
     }
 
@@ -588,7 +611,7 @@ struct Schema {
         if (self->published || kind != layout::scalar || !same_name(self->entry.name, "main")) return nullptr;
         // Host operators and vector metrics are overload targets, not
         // extension entry points. Preserve the host implementation.
-        for (auto builtin : {"+", "-", "*", "/", "//", "%", "||",
+        for (auto builtin : {"+", "-", "*", "%", "||",
                              "array_distance", "list_distance", "<->",
                              "array_cosine_distance", "list_cosine_distance", "<=>",
                              "strptime", "try_strptime"}) {
@@ -614,6 +637,9 @@ struct Schema {
             auto &e = self->entries[i]->entry;
             if (same_set(kind, e.kind)) visit(e);
         }
+        if (auto *set = self->direct_set(kind))
+            for (auto &item : set->entries)
+                if (!item.second->deleted && same_set(kind, item.second->kind)) visit(*item.second);
     }
 
     static void *parent_catalog(Schema *self) { return self->catalog; }
@@ -632,6 +658,10 @@ struct Schema {
         if (kind == 8) return types.create(m, info, catalog, this, functions.methods.data(), oid);
         if (kind != layout::table && !same_set(kind, layout::scalar)) {
             const std::string name = path.empty() ? "" : path.back();
+            if (!same_name(entry.name, "main")) {
+                m.skip(entry.name + "." + name, "unsupported catalog entry in an extension schema");
+                return nullptr;
+            }
             bool handled = false;
             switch (kind) {
             case 28: handled = capture_pragma(m, kind, name, info); break;
@@ -703,14 +733,43 @@ struct LookupResult {
 };
 static_assert(offsetof(LookupInfo, at_clause) == 64 && sizeof(LookupResult) == 144);
 
-struct Catalog {
-    Method *vptr;
-    System *attached;
-    std::mutex default_table_lock;
+// 2.0.1 prepended a mutex to the default table fields. Private catalog
+// methods take the write lock directly, so both layouts need live objects.
+struct CatalogData {
     std::string default_table, default_schema;
+    std::unique_ptr<Dependencies> dependencies;
+    std::mutex write_lock;
+};
+struct LockedCatalogData {
+    std::mutex default_table_lock;
+    CatalogData data;
+};
+struct CatalogFields {
+    union {
+        CatalogData legacy;
+        LockedCatalogData current;
+    };
+    const bool patch;
+    explicit CatalogFields(bool patch) : patch(patch) {
+        if (patch) new (&current) LockedCatalogData{};
+        else new (&legacy) CatalogData{};
+    }
+    ~CatalogFields() {
+        if (patch) current.~LockedCatalogData();
+        else legacy.~CatalogData();
+    }
+    CatalogData &data() { return patch ? current.data : legacy; }
+};
+
+struct Catalog {
+    Method *vptr = nullptr;
+    System *attached = nullptr;
+    CatalogFields fields;
     Schema schema;
     bool live = false, loaded = false;
     std::vector<std::unique_ptr<Schema>> schemas;
+
+    explicit Catalog(bool patch) : fields(patch) {}
 
     void init_schema(Schema &s, const std::string &name, uint64_t oid) {
         s.set_catalog(this);
@@ -721,6 +780,46 @@ struct Catalog {
         s.entry.oid = oid;
         s.entry.temporary = attached->type == 3;
         s.entry.internal = false;
+    }
+
+    void require_registration() const {
+        if (attached->type != 2 || schema.published)
+            throw std::runtime_error("C++ catalog is read-only outside system registration");
+    }
+    static Dependencies *get_dependencies(Catalog *self) {
+        self->require_registration();
+        return self->fields.data().dependencies.get();
+    }
+    static Schema *create_schema(Catalog *self, Transaction, const void *info) {
+        self->require_registration();
+        if (!info || at<uint8_t>(info, layout::catalog_type) != 2 ||
+            at<bool>(info, 11) || !at<bool>(info, 12))
+            throw std::runtime_error("expected internal C++ extension schema");
+        const auto &path = at<std::vector<std::string>>(info, layout::name_path);
+        // QualifiedName omits the empty catalog, but keeps the empty name.
+        if ((path.size() != 2 && path.size() != 3) ||
+            (path.size() == 3 && !path[0].empty() && !same_name(path[0], "system")) || !path.back().empty())
+            throw std::runtime_error("invalid or nested C++ extension schema");
+        const auto &name = path[path.size() - 2];
+        if (name.empty() || name.size() > 4095 || name.find_first_of(".\0", 0, 2) != std::string::npos)
+            throw std::runtime_error("invalid C++ extension schema name");
+        if (!at<Names<std::unique_ptr<void, Destroy>>>(info, 320).empty())
+            throw std::runtime_error("unsupported C++ extension schema options");
+        auto conflict = at<Conflict>(info, 10);
+        if (conflict != Conflict::error && conflict != Conflict::ignore)
+            throw std::runtime_error("unsupported C++ schema conflict mode");
+        if (self->find(name)) {
+            if (conflict == Conflict::ignore) return nullptr;
+            throw std::runtime_error("C++ schema already exists: " + name);
+        }
+        auto item = std::make_unique<Schema>();
+        self->init_schema(*item, name, self->schemas.size() + 3);
+        item->functions = self->schema.functions;
+        item->entry.internal = true;
+        item->entry.extension = item->module->name;
+        item->published = false;
+        self->schemas.push_back(std::move(item));
+        return self->schemas.back().get();
     }
 
     void load_schemas() {
@@ -779,6 +878,9 @@ struct Catalog {
     }
 };
 static_assert(offsetof(Catalog, attached) == 8);
+static_assert(offsetof(Catalog, fields.legacy.dependencies) == 80 && offsetof(Catalog, fields.legacy.write_lock) == 88);
+static_assert(offsetof(Catalog, fields.current.data.dependencies) == 128 &&
+              offsetof(Catalog, fields.current.data.write_lock) == 136);
 #pragma GCC diagnostic pop
 
 // DuckDB stores user tables and views in a single namespace. A name-only
@@ -945,11 +1047,21 @@ void Schema::load_relations() {
     listed = true;
 }
 
+// Packages register descriptors through their own MetricsManager methods
+// even when profiling is disabled on the connection.
+struct Metrics {
+    struct Descriptor { std::string name, type, description, unit; };
+    std::mutex lock;
+    std::vector<Descriptor> registered;
+};
+static_assert(sizeof(Metrics) == 72 && sizeof(Metrics::Descriptor) == 128);
+
 template<size_t ConfigSize> struct Graph {
     Module *owner;
     Database<ConfigSize> database;
     // Function and hook destructors can still ask which packages are loaded.
     Extensions extensions;
+    Metrics metrics;
     ArrowRegistry arrow;
     Scheduler scheduler{&database};
     ExternalFileCache file_cache;
@@ -957,7 +1069,7 @@ template<size_t ConfigSize> struct Graph {
     std::shared_ptr<void> opener, files, local_files, resources, config;
     Manager manager;
     std::shared_ptr<void> transactions;
-    Catalog catalog;
+    Catalog catalog{ConfigSize == 1680};
     Casts casts;
     TypeManager types;
     std::shared_ptr<void> engine;
@@ -980,6 +1092,7 @@ template<size_t ConfigSize> struct Graph {
         casts.config = &database.replacement_lock;
         casts.fallback.bind = default_cast_binder(ConfigSize == 1680);
         database.extensions = &extensions;
+        database.metrics = &metrics;
         database.validity.db = &database;
         database.settings.disable_loading(module);
         manager.db = &database;
@@ -991,9 +1104,11 @@ template<size_t ConfigSize> struct Graph {
         transactions = make_transaction_manager(&system);
         system.transaction_manager = transactions.get();
         catalog.attached = &system;
+        catalog.fields.data().dependencies = std::make_unique<Dependencies>(&catalog);
         catalog.vptr = catalog_table.methods.data();
         catalog_table.set(2, Catalog::no); // IsDuckCatalog
         catalog_table.set(7, +[](Catalog *) -> std::string { return "iceblood"; });
+        catalog_table.set(8, Catalog::create_schema);
         catalog_table.set(9, Catalog::lookup);
         catalog_table.set(10, Catalog::no); // SupportsNestedSchemas
         catalog_table.set(11, +[](Catalog *c, void *, const std::string &name) { return c->find(name) != nullptr; });
@@ -1008,6 +1123,7 @@ template<size_t ConfigSize> struct Graph {
         constexpr size_t rule = ConfigSize == 1624 ? 42 : 43;
         catalog_table.set(rule, Catalog::lookup_rule);
         catalog_table.set(rule + 1, +[](Catalog *) { return std::optional<std::string>("main"); });
+        catalog_table.set(rule + 2, Catalog::get_dependencies);
         catalog_table.set(rule + 6, Catalog::lookup_entry);
 
         auto &schema = catalog.schema;
@@ -1052,6 +1168,8 @@ template<size_t ConfigSize> struct Graph {
         // Packages can copy a table function at registration or look it
         // up during a scan, after the system catalog becomes read-only.
         schema.builtin(layout::table, "read_csv", csv_functions());
+        schema.builtin(layout::scalar, "/", {division_definition(false)});
+        schema.builtin(layout::scalar, "//", {division_definition(true)});
     }
 
     // Service constructors and their package callbacks borrow the database.
@@ -1069,6 +1187,63 @@ template<size_t ConfigSize> struct Graph {
         engine = make_engine_services(module);
     }
 };
+
+void publish_functions(Module &module, Catalog &catalog) {
+    // The first matching schema wins for an unqualified reference. A table
+    // lookup is independent of the scalar, aggregate and window namespace.
+    std::vector<Schema *> path{&catalog.schema};
+    for (auto &name : extension_schemas(module)) {
+        auto *schema = catalog.find(name);
+        if (!schema) throw std::runtime_error("unknown C++ extension search schema: " + name);
+        if (std::find(path.begin(), path.end(), schema) == path.end()) path.push_back(schema);
+    }
+    auto visit = [&](Schema &schema) {
+        auto emit = [&](const Entry &entry, const Definitions &overloads) {
+            const auto &name = entry.name;
+            if (name.find('.') != std::string::npos)
+                return module.skip(name, "unsupported function name");
+            if (entry.kind == window_function)
+                return module.skip(name, "window callbacks are unavailable in Iceblood SQL");
+            if (&schema != &catalog.schema) {
+                publish(module, entry.kind, schema.entry.name + "." + name, overloads);
+                for (auto *candidate : path) {
+                    if (candidate == &schema) return publish(module, entry.kind, name, overloads);
+                    if (candidate->find(entry.kind, name)) return;
+                }
+                return;
+            }
+            publish(module, entry.kind, name, overloads);
+        };
+        for (auto &fn : schema.entries) {
+            auto host = schema.builtins.find(fn.get());
+            if (host != schema.builtins.end()) {
+                if (fn->overloads == host->second) continue;
+                // Never send host declarations back as package callbacks.
+                Definitions added;
+                for (const auto &def : fn->overloads)
+                    if (std::find(host->second.begin(), host->second.end(), def) == host->second.end())
+                        added.push_back(def);
+                if (added.empty()) module.skip(fn->name, "cannot remove an Iceblood built-in");
+                else emit(fn->entry, added);
+            } else emit(fn->entry, fn->overloads);
+        }
+        for (auto kind : {layout::table, layout::scalar}) {
+            for (auto &item : schema.direct_set(kind)->entries) {
+                auto &entry = *item.second;
+                if (entry.deleted) continue;
+                if (!same_set(entry.kind, kind) || !entry.internal || !same_name(item.first, entry.name)) {
+                    module.skip(item.first, "unsupported direct C++ catalog entry");
+                    continue;
+                }
+                if (schema.find(kind, entry.name) != &entry)
+                    throw std::runtime_error("conflicting C++ catalog entries: " + entry.name);
+                emit(entry, at<Definitions>(&entry, offsetof(FunctionEntry, overloads)));
+            }
+        }
+    };
+    for (auto &schema : catalog.schemas) visit(*schema);
+    visit(catalog.schema);
+}
 
 template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
     auto graph = std::static_pointer_cast<Graph<ConfigSize>>(module.catalog);
@@ -1089,6 +1264,7 @@ template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
         run_load_hooks(module, [&] {
             entry(&loader);
             graph->catalog.schema.published = !module.loading_dependency;
+            for (auto &schema : graph->catalog.schemas) schema->published = !module.loading_dependency;
             graph->extensions.finish(module, loader.description);
         });
     }
@@ -1099,22 +1275,8 @@ template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
     // A package can look up a just-created function, change its properties
     // or add overloads. Keep its complete catalog until registration finishes.
     // Publish only signatures that the Iceblood binder can distinguish.
-    const auto &schema = graph->catalog.schema;
-    const auto &entries = schema.entries;
-    for (auto &fn : entries) {
-        auto host = schema.builtins.find(fn.get());
-        if (host != schema.builtins.end()) {
-            if (fn->overloads != host->second) module.skip(fn->name, "cannot extend an Iceblood built-in");
-            continue;
-        }
-        if (fn->entry.kind == window_function) {
-            module.skip(fn->name, "window callbacks are unavailable in Iceblood SQL");
-            continue;
-        }
-        // Table names are resolved in FROM. Scalars and aggregates
-        // already share a distinct overload set in Schema::add.
-        publish(module, fn->entry.kind, fn->name, fn->overloads);
-    }
+    publish_functions(module, graph->catalog);
+    if (!graph->metrics.registered.empty()) module.skip(module.name, "extension profiling is disabled");
     publish_macros(module);
     publish_pragmas(module);
     publish_copies(module);
@@ -1139,8 +1301,9 @@ std::shared_ptr<System> attachment(Module &module, const std::string &name, bool
         System db;
         Catalog catalog;
         std::shared_ptr<void> transactions;
+        explicit Attachment(bool patch) : catalog(patch) {}
     };
-    auto owner = std::make_shared<Attachment>();
+    auto owner = std::make_shared<Attachment>(module.version == "v2.0.1");
     // The manager owns the user databases. Only a client owns temp.
     if (temporary) owner->graph = module.catalog;
     auto &manager = databases(module);

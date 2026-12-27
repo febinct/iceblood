@@ -75,6 +75,10 @@ def callbacks(binary, library):
 
     # Reuse one SQL string before, during and after an uncommitted change.
     rows = read("select id, label from items order by id nulls last")
+    permissions = read("select readonly::bigint as id, is_insertable_into as label "
+                       "from duckdb_databases() join information_schema.tables on database_name = table_catalog "
+                       "where database_name = current_database() and table_schema = current_schema() "
+                       "and table_name = 'products'")
     tables = read("select 0::bigint as id, table_catalog || '.' || table_schema || '.' || "
                   "table_name || ' ' || table_type as label from information_schema.tables")
     p = script(binary, library, [
@@ -91,12 +95,13 @@ def callbacks(binary, library):
         "attach ':memory:' as inventory", "use inventory", "create schema stock",
         read("select 0::bigint as id, catalog_name || '.' || schema_name as label "
              "from information_schema.schemata where catalog_name='inventory' order by schema_name"),
+        "create table products(n int)", permissions, "begin transaction read only", permissions, "rollback",
     ], [
         (0, "iceberg/iceberg"), (0, "temp.main.items LOCAL TEMPORARY"), (1, "id BIGINT"), (2, "label VARCHAR"),
         (1, "café"), (2, None), (None, ""),
         (1, "café"), (2, None), (3, "new"), (None, ""),
         (1, "café"), (2, None), (None, ""),
-        (0, "inventory.main"), (0, "inventory.stock"),
+        (0, "inventory.main"), (0, "inventory.stock"), (0, "YES"), (1, "NO"),
     ])
     released(p)
 

@@ -191,7 +191,11 @@ priv struct Calls {
 }
 
 priv struct Binder {
+    /// The outermost call of a SELECT item can inspect its own result alias.
+    priv expression_alias: Option<(u64, str)> = .None,
+    priv has_stable_scalar: bool = false,
     priv extensions: Vec<extension.Function>,
+    priv sql_values: Vec<str> = [],
     /// Opaque aliases from extension casts must survive ordinary projections.
     priv cast_aliases: Map<u64, str> = Map.new(),
     priv tables: Vec<TableInfo>,
@@ -316,9 +320,10 @@ priv fn finished(mut b: Binder, move plan: Plan, output: Vec<Output>) -> Stateme
     let types: Vec<exec.Type> = [if ids[i] == output[i].id { kinds[i] } else { columns[ids[i]].typ } for i in 0..ids.len()]
     for c in mut columns { c.typ = c.typ.kept() }
     let s = Statement { plan: erased(top), output: move ids, names: move names, columns: move columns, shared: move shared, params: move params, shapes: b.shapes.clone(), types: move types, kinds: move kinds, collations: [collations_in(b.columns[o.id].typ, b.shapes) for o in output], declared: [declared_in(b, b.columns[o.id].typ) for o in output], said: move said, luck: b.luck, sown: b.sown }
-    if has_extension_hook(b.extensions, "planning") && (s.plan is .Rows { .. } | .Project { input: .Rows { .. }, .. }) {
+    if has_extension_hook(b.extensions, "planning") {
         s.planning_types = [c.typ for c in b.columns]
     }
+    s.stable_scalar = b.has_stable_scalar
     check_deep(s)?
     s
 }
@@ -2198,7 +2203,12 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
         let one: Option<exec.Ex> = .None
         for (k, e) in known { if k == i { one = .Some(e.clone()) } }
         let asked: u64 = b.pending.len() + b.params.len()
+        let saved = std.mem.take(mut b.expression_alias)
+        if items[i].alias.len() > 0 && items[i].expr is .Call { call } && b.extensions.len() != 0 {
+            b.expression_alias = .Some((call.at, items[i].alias.clone()))
+        }
         exprs.push(match one { .Some(e) => e.clone(), .None => bind_expr(mut b, items[i].expr)? })
+        b.expression_alias = move saved
         // `alias(x) AS name` is that name.
         if items[i].alias.len() > 0 && items[i].expr is .Call { call } && call.name == "alias" { exprs[i] = exec.Ex.text(items[i].alias) }
         if items[i].alias.len() > 0 && b.pending.len() + b.params.len() > asked { b.scopes[top].asking.push(items[i].alias.clone()) }

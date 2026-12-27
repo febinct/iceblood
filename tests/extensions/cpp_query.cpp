@@ -7,6 +7,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef IB_DUCKDB_HEADERS
@@ -14,7 +15,6 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 static_assert(sizeof(duckdb::Connection) == 24);
 static_assert(sizeof(duckdb::BaseQueryResult) == 336);
-static_assert(sizeof(duckdb::QueryResult) == 464);
 static_assert(sizeof(duckdb::PreparedStatement) == 528);
 #else
 namespace duckdb {
@@ -31,6 +31,7 @@ struct Value {
     static Value BIGINT(int64_t);
     ~Value();
     bool IsNull() const { return null; }
+    std::string ToString() const;
     template<class T> T GetValue() const;
 };
 struct DataChunk {
@@ -46,7 +47,46 @@ struct Identifier {
     std::string name;
     const std::string &GetIdentifierName() const { return name; }
 };
+struct ColumnDataRow {
+    DataChunk &chunk;
+    uint64_t row, base;
+    uint64_t RowIndex() const;
+    Value GetValue(uint64_t) const;
+};
+struct BufferHandle {
+    std::shared_ptr<void> handle;
+    void *node;
+    ~BufferHandle();
+};
+struct ColumnDataRowCollection {
+    std::vector<ColumnDataRow> rows;
+    std::vector<std::unique_ptr<DataChunk>> chunks;
+    std::shared_ptr<void> database;
+    std::unordered_map<uint64_t, BufferHandle> handles;
+    char state[48];
+    std::vector<uint64_t> ids;
+    size_t size() const { return rows.size(); }
+    Value GetValue(uint64_t, uint64_t) const;
+    const ColumnDataRow &operator[](uint64_t i) const;
+};
+struct ColumnDataCollection {
+    char allocator[16];
+    std::vector<void *> types;
+    uint64_t count;
+    char state[72];
+    ~ColumnDataCollection();
+    uint64_t Count() const { return count; }
+    uint64_t ColumnCount() const { return types.size(); }
+    ColumnDataRowCollection GetRows() const;
+    Value GetValue(uint64_t, uint64_t) const;
+};
+struct ChunkRetainedCollection {
+    virtual ~ChunkRetainedCollection();
+    ColumnDataCollection &Get();
+    std::unique_ptr<ColumnDataCollection> Take();
+};
 struct BaseQueryResult {
+    char metadata[328];
     virtual ~BaseQueryResult();
     bool HasError() const;
     const std::string &GetError() const;
@@ -54,6 +94,20 @@ struct BaseQueryResult {
 };
 enum class QueryResultState : uint8_t { FINISHED = 4, EXECUTION_ERROR = 5 };
 struct QueryResult : BaseQueryResult {
+    char state[120];
+    std::unique_ptr<ChunkRetainedCollection> collection;
+    ~QueryResult() override;
+    void PrepareCollected(const char *);
+    ColumnDataCollection &Collection() {
+        PrepareCollected("chunk");
+        return collection->Get();
+    }
+    std::unique_ptr<ColumnDataCollection> TakeCollection() {
+        PrepareCollected("chunk");
+        auto data = collection->Take();
+        collection.reset();
+        return data;
+    }
     QueryResultState Poll();
     QueryResultState ExecuteTask();
     bool IsOpen();
@@ -99,6 +153,11 @@ struct Connection {
 };
 }
 #endif
+
+static_assert(sizeof(duckdb::ColumnDataCollection) == 120);
+static_assert(sizeof(duckdb::ColumnDataRowCollection) == 192);
+static_assert(sizeof(duckdb::ColumnDataRow) == 24);
+static_assert(sizeof(duckdb::QueryResult) == 464);
 
 namespace {
 constexpr bool legacy = IB_DUCKDB_PATCH == 0;
@@ -225,6 +284,51 @@ int64_t execute(duckdb::DatabaseInstance &db, const std::string &sql) {
     return total;
 }
 
+int64_t collect(duckdb::DatabaseInstance &db, const std::string &sql) {
+    // Exercise the inline Collection and TakeCollection accessors, including
+    // consumption by a package after the client and result have gone away.
+    auto result = duckdb::Connection(db).Query(sql);
+    if (result->HasError()) {
+        result->Collection();
+        throw std::runtime_error("collected an unsuccessful query");
+    }
+    auto count = result->RowCount();
+    auto first = result->Fetch();
+    auto &data = result->Collection();
+    if (data.ColumnCount() != 2 || data.Count() != count || bool(first) != (count != 0))
+        throw std::runtime_error("bad collected schema");
+    auto materialized = data.GetRows();
+    const auto rows = std::move(materialized);
+    if (rows.size() != count) throw std::runtime_error("bad collected row count");
+    auto second = result->Fetch();
+    if (bool(second) != (count > 2048) ||
+        (second && second->GetValue(0, 0).ToString() != data.GetValue(0, 2048).ToString()))
+        throw std::runtime_error("collection changed the fetch cursor");
+    auto taken = result->TakeCollection();
+    bool rejected = false;
+    try {
+        result->Collection();
+    } catch (const std::exception &) {
+        rejected = true;
+    }
+    if (!rejected) throw std::runtime_error("collected a consumed result");
+    result.reset();
+    first.reset();
+    second.reset();
+    if (count && taken->GetValue(0, count - 1).ToString() != rows.GetValue(0, count - 1).ToString())
+        throw std::runtime_error("lost taken result");
+    taken.reset();
+    int64_t sum = 0;
+    for (uint64_t i = count; i > 0; --i) {
+        auto n = i - 1;
+        auto value = rows.GetValue(0, n);
+        if (rows[n].RowIndex() != n || value.ToString() != rows[n].GetValue(1).ToString())
+            throw std::runtime_error("bad random access to collected row");
+        if (!value.IsNull()) sum += value.GetValue<int64_t>();
+    }
+    return sum;
+}
+
 // Minimal producer of a volatile scalar registration on both releases.
 struct Type {
     void *vptr = nullptr;
@@ -315,4 +419,5 @@ void cppquery_duckdb_cpp_init(duckdb::ExtensionLoader &loader) {
     };
     publish("cpp_query", execute);
     publish("cpp_prepared", prepared);
+    publish("cpp_collect", collect);
 }

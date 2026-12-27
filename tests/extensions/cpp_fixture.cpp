@@ -1,6 +1,7 @@
 // Standalone producer of the Linux libstdc++ 2.0.1 extension ABI. No adapter or
 // engine headers. Only the fields this fixture uses have names.
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,8 +32,8 @@ using Type = const TypeInfo *;
 const TypeInfo bigint(14, 9), varchar(25, 200), table(103, 255), any(3, 255);
 const TypeInfo distance(14, 9, "distance"), duration(14, 9, "duration");
 struct ListInfo : TypeInfo {
-    Type child = &any;
-    ListInfo() : TypeInfo(101, 23) { kind = 4; }
+    Type child;
+    explicit ListInfo(Type child = &any, uint8_t id = 101) : TypeInfo(id, 23), child(child) { kind = 4; }
 };
 const ListInfo any_list;
 struct StructInfo : TypeInfo {
@@ -117,7 +118,7 @@ struct ModifiedDatabases;
 struct Expression;
 struct Scalar {
     Signature signature;
-    uint8_t stability = 0, special = 0;
+    uint8_t stability = 0, special = 0, errors = 0, collation = 0, capture = 0, names = 0, ordered = 0;
     Callback execute;
     void *select = nullptr;
     void (*resolve)(void *) = nullptr;
@@ -170,11 +171,14 @@ struct Value {
     Number number;
     char reserved[24];
 };
+struct BoundTable;
 struct BindInput {
     std::vector<Value> *arguments;
     std::vector<std::pair<std::string, Value>> *named;
     std::vector<Type> *input_types;
     Names *input_names;
+    void *info, *binder;
+    BoundTable *function;
 };
 struct InitInput { State *bind; std::vector<Index> columns; };
 struct ScanInput { State *bind, *local, *global; };
@@ -195,6 +199,19 @@ struct Table {
     std::shared_ptr<void> info;
     char tail[16]{};
 };
+
+struct BoundTable {
+    decltype(Table::bind) bind;
+    void *replace, *bind_operator;
+    decltype(Table::global) global;
+    decltype(Table::local) local;
+    decltype(Table::scan) scan;
+    decltype(Table::in_out) in_out;
+    decltype(Table::in_out_final) in_out_final;
+    char reserved[344];
+    std::vector<Type> arguments;
+};
+static_assert(offsetof(BoundTable, arguments) == 408);
 
 struct Create {
     char prefix[9]{};
@@ -352,6 +369,31 @@ void pragmas(Schema &schema) {
         if (*reinterpret_cast<const std::string *>(info + 16) != "café:42") throw std::runtime_error("changed PRAGMA text");
         return "select getvariable('probe')";
     };
+    static const ListInfo numbers(&bigint);
+    static const StructInfo pair = [] {
+        StructInfo entry("key", &varchar);
+        entry.fields.emplace_back("value", &bigint);
+        return entry;
+    }();
+    static const ListInfo checks(&pair, 102);
+    auto nested = std::make_shared<Pragma>();
+    nested->signature.parameters = {{"tables", &numbers, {}, 1, 1}, {"checks", &checks,
+        std::make_shared<Value>(Value{&checks, true, 0, {}}), 3, 1}};
+    nested->query = [](void *, const PragmaArgs &args) -> std::string {
+        auto children = [](const Value &v, uint8_t id) -> const std::vector<Value> & {
+            auto *info = static_cast<const char *>(pointer(&v, 32));
+            if (v.is_null || v.type->id != id || !info || info[8] != 2)
+                throw std::runtime_error("bad PRAGMA collection");
+            return *reinterpret_cast<const std::vector<Value> *>(info + 16);
+        };
+        auto &values = children(args.values.at(0), 101);
+        if (values.size() != 3 || !values.at(1).is_null || values.at(0).type->id != 14)
+            throw std::runtime_error("bad PRAGMA list");
+        auto &map = args.named.at(0).second;
+        Number extra = map.is_null ? 0 : children(children(map, 102).at(0), 100).at(1).number;
+        return "select " + std::to_string(values.at(0).number + values.at(2).number + extra);
+    };
+    schema.add(28, "cpp_nested_options", std::move(nested));
     schema.add(28, "cpp_start", std::move(start));
     schema.add(28, "cpp_query", std::move(query));
     schema.add(28, "cpp_label", std::move(text));
@@ -413,6 +455,11 @@ void scalars(Schema &schema) {
             else out.get<Number>(i) = n + delta->n + local->n;
         }
     };
+    // The same callback registered twice remains one overload. The
+    // built-in abs stays unqualified, read_text has only a table conflict.
+    auto absolute = std::make_shared<Scalar>(*shift);
+    schema.add(26, "AbS", absolute, absolute);
+    schema.add(26, "read_text", std::make_shared<Scalar>(*shift));
     schema.add(26, "cpp_shift", std::move(shift));
 
     auto literal = std::make_shared<Scalar>();
@@ -460,6 +507,9 @@ void scalars(Schema &schema) {
         for (Index i = 0; i < input.count; ++i)
             out.get<Number>(i) = arg.valid(i) ? bind->n : -bind->n;
     };
+    auto optional = std::make_shared<Scalar>(*polymorphic);
+    optional->signature.parameters[0].fallback = std::make_shared<Value>(Value{&any, true, 0, {}});
+    schema.add(26, "cpp_optional_any", std::move(optional));
     auto exact = std::make_shared<Scalar>();
     exact->execute = [](Chunk &input, ExpressionState &, Vector &out) {
         for (Index i = 0; i < input.count; ++i) out.get<Number>(i) = 777;
@@ -517,7 +567,28 @@ void scalars(Schema &schema) {
         for (Index i = 0; i < input.count; ++i)
             out.get<Number>(i) = input.columns.at(0).get<Number>(i) - input.columns.at(1).get<Number>(i);
     };
+    auto captured = std::make_shared<Scalar>(*keywords);
+    captured->capture = 1;
+    schema.add(26, "cpp_capture", std::move(captured));
     schema.add(26, "cpp_keywords", std::move(keywords));
+
+    auto named = std::make_shared<Scalar>();
+    named->names = 1;
+    named->bind = [](void *input) -> Owner {
+        auto &children = *static_cast<std::vector<void *> *>(pointer(input, 16));
+        auto child = static_cast<const char *>(children.at(0));
+        auto &alias = *reinterpret_cast<const std::string *>(child + 16);
+        if (alias != "Price" && alias != "(i + 1)") throw std::runtime_error("wrong argument name: " + alias);
+        return std::make_unique<State>(alias == "Price" ? 10 : 20);
+    };
+    named->execute = [](Chunk &input, ExpressionState &state, Vector &out) {
+        auto *expr = static_cast<const char *>(pointer(&state, 8));
+        auto &alias = *reinterpret_cast<const std::string *>(expr + 16);
+        auto *bound = static_cast<State *>(pointer(expr, 496));
+        if (alias != "alpha" && alias != "beta") throw std::runtime_error("wrong result alias: " + alias);
+        for (Index i = 0; i < input.count; ++i) out.get<Number>(i) = bound->n + (alias == "alpha" ? 1 : 2);
+    };
+    schema.add(26, "cpp_named", std::move(named));
 
     auto bad_bind = std::make_shared<Scalar>();
     bad_bind->bind = [](void *input) {
@@ -537,6 +608,9 @@ void scalars(Schema &schema) {
     auto stable = std::make_shared<Scalar>(*next);
     stable->stability = 2;
     schema.add(26, "cpp_stable", std::move(stable));
+    auto ordered = std::make_shared<Scalar>(*next);
+    ordered->ordered = 1;
+    schema.add(26, "cpp_ordered", std::move(ordered));
     schema.add(26, "cpp_next", std::move(next));
 }
 
@@ -584,7 +658,24 @@ void aggregate(Schema &schema) {
     total->destroy = [](Vector &states, void *, Index n) {
         for (Index i = 0; i < n; ++i) states.get<Total *>(i)->~Total();
     };
+    schema.add(27, "max", std::make_shared<Aggregate>(*total));
     schema.add(27, "cpp_total", std::make_shared<Aggregate>(*total));
+
+    auto draws = std::make_shared<Aggregate>(*total);
+    draws->properties[0] = 1; // VOLATILE
+    draws->properties[5] = 1; // requires_expression_names
+    draws->bind = [](void *input) -> Owner {
+        auto &children = *static_cast<std::vector<void *> *>(pointer(input, 16));
+        auto child = static_cast<const char *>(children.at(0));
+        if (*reinterpret_cast<const std::string *>(child + 16) != "i")
+            throw std::runtime_error("wrong aggregate input name");
+        return {};
+    };
+    draws->finalize = [](Vector &, void *, Vector &out, Index n, Index offset) {
+        static Number next = 0;
+        for (Index i = 0; i < n; ++i) out.get<Number>(i + offset) = ++next;
+    };
+    schema.add(27, "cpp_draw", std::move(draws));
 
     auto scaled = std::make_shared<Aggregate>(*total);
     weighted_arguments(scaled->signature);
@@ -631,6 +722,26 @@ void aggregate(Schema &schema) {
             out.get<Number>(offset + i) = state->seen ? state->sum : -Number(type->id);
         }
     };
+    // The result is chosen by bind independently for each overload use.
+    // "total" has no entry in the module's registered STRUCT descriptors.
+    auto bound = std::make_shared<Aggregate>(*total);
+    bound->signature.result = &any;
+    bound->bind = [](void *input) -> Owner {
+        static const StructInfo record("total", &bigint);
+        Type type = argument(input);
+        Type result = type->id == bigint.id ? &bigint : static_cast<Type>(&record);
+        std::memcpy(static_cast<char *>(pointer(input, 8)) + 144, &result, sizeof(result));
+        return {};
+    };
+    bound->finalize = [](Vector &states, void *, Vector &out, Index n, Index offset) {
+        auto &target = out.type->id == 100 ? *static_cast<Vector *>(pointer(out.buffer.get(), 88)) : out;
+        for (Index i = 0; i < n; ++i)
+            target.get<Number>(offset + i) = states.get<Total *>(i)->sum;
+    };
+    schema.add(27, "cpp_bound_sum", std::move(bound));
+    auto unresolved = std::make_shared<Aggregate>(*total);
+    unresolved->signature.result = &any;
+    schema.add(27, "cpp_unresolved_sum", std::move(unresolved));
     schema.add(27, "cpp_any_sum", std::move(total));
 }
 
@@ -649,6 +760,36 @@ struct TableState : State {
     explicit TableState(Number n, Number step = 1) : State(n), step(step) { ++counts.table_states; trace(); }
     ~TableState() override { --counts.table_states; trace(); }
 };
+
+// A table family declares only a bind callback. Install the selected
+// implementation on the private bound call, never on the declaration.
+std::shared_ptr<Table> dispatcher(const std::shared_ptr<Table> &selected) {
+    auto family = std::make_shared<Table>();
+    family->signature = selected->signature;
+    family->signature.parameters[0].type = &any;
+    if (selected->scan) family->signature.parameters.push_back({"extra", &any, {}, 2, 0});
+    family->info = std::make_shared<Table>(*selected);
+    family->bind = [](void *client, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
+        auto &fn = *static_cast<Table *>(in.info);
+        auto &bound = *in.function;
+        auto &arg = in.arguments->at(0);
+        if (bound.scan || bound.in_out || bound.arguments.at(0)->id != any.id || arg.type->id != bigint.id)
+            throw std::runtime_error("bad table dispatch arguments");
+        if (fn.scan) {
+            for (size_t i = 1; i < in.arguments->size(); ++i)
+                if (bound.arguments.at(i)->id != in.arguments->at(i).type->id)
+                    throw std::runtime_error("expected a concrete vararg type");
+        }
+        bound.bind = nullptr;
+        bound.global = fn.global;
+        bound.local = fn.local;
+        if (arg.number != 91) bound.scan = fn.scan;
+        if (arg.number != 92) bound.in_out = fn.in_out;
+        bound.in_out_final = fn.in_out_final;
+        return fn.bind(client, in, types, names);
+    };
+    return family;
+}
 
 void rows(Schema &schema) {
     auto fn = std::make_shared<Table>();
@@ -692,7 +833,19 @@ void rows(Schema &schema) {
         }
         for (auto &v : out.columns) v.buffer->set_size(out.count);
     };
+    schema.add(25, "upper", std::make_shared<Table>(*fn));
+    schema.add(25, "read_blob", std::make_shared<Table>(*fn));
     schema.add(25, "cpp_rows", std::make_shared<Table>(*fn));
+    schema.add(25, "cpp_dispatch", dispatcher(fn));
+
+    auto distances = std::make_shared<Table>(*fn);
+    distances->signature.parameters.clear();
+    distances->bind = [](void *, BindInput &, std::vector<Type> &types, Names &names) -> Owner {
+        names = {"i"};
+        types = {&distance};
+        return std::make_unique<TableState>(2);
+    };
+    schema.add(25, "cpp_distances", std::move(distances));
 
     auto echo = std::make_shared<Table>(*fn);
     echo->scan = nullptr;
@@ -772,6 +925,7 @@ void rows(Schema &schema) {
         result.get<Number>(0) = in.local->n ? -1 : -in.global->n;
         return in.local->n++ ? 1 : 0;
     };
+    schema.add(25, "cpp_dispatch_input", dispatcher(input));
     schema.add(25, "cpp_input", std::move(input));
 
     auto tally = std::make_shared<Table>(*fn);
@@ -839,6 +993,8 @@ void rows(Schema &schema) {
     fn->signature.parameters[1].type = &any;
     fn->bind = [](void *, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
         auto &v = in.named->at(0).second;
+        if (in.function->arguments.at(1)->id != any.id)
+            throw std::runtime_error("expected a keyword-only ANY parameter");
         names = {"i"};
         types = {&bigint};
         return std::make_unique<TableState>(2, v.is_null ? -Number(v.type->id) : Number(v.type->id));

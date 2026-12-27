@@ -1,6 +1,7 @@
 // A package with a regular COPY writer and a bind-time choice of scan.
 // Keep the fixture's ABI offsets independent of the adapter's declarations.
 #include "catalog.hpp"
+#include "context.hpp"
 #include "types.hpp"
 #include "vectors.hpp"
 #include <algorithm>
@@ -17,8 +18,12 @@ namespace {
 using Columns = std::vector<std::string>;
 using Types = std::vector<LogicalType>;
 using Options = Names<std::vector<Value>>;
-int live, combines, finishes;
-bool reject, reject_finish;
+int live, combines, finishes, locals;
+bool reject, reject_finish, patch;
+enum class Failure { none, init, local, cancel, prepare, flush, pipeline, query, publish };
+int dual_mode;
+Failure failure;
+std::vector<uint64_t> batches;
 namespace fs = std::filesystem;
 std::string opened;
 std::string contents(const fs::path &file) {
@@ -33,6 +38,7 @@ struct State {
     std::string path;
     std::fstream file;
     std::vector<std::string> pending;
+    const void *op = nullptr;
 };
 using Owned = std::unique_ptr<State>;
 struct Option { LogicalType type; int mode; };
@@ -53,7 +59,8 @@ struct Registration {
 
 void check_info(void *info, bool from) {
     assert(at<uint8_t>(info, 8) == 2 && at<bool>(info, 40) == from);
-    assert(at<std::string>(info, 48) == "records" && !at<bool>(info, 80));
+    auto &format = at<std::string>(info, 48);
+    assert((format == "records" || (!from && (format == "batched" || format == "dual"))) && !at<bool>(info, 80));
     const auto &opts = at<Options>(info, 184);
     assert(opts.at("tag").at(0).bytes() == "input");
 }
@@ -85,11 +92,15 @@ Owned global(void *, State &bind, const std::string &path) {
     assert(path == bind.path && !fs::exists(path));
     opened = path;
     auto state = std::make_unique<State>();
+    state->path = path;
     state->file.open(path, std::ios::out);
     assert(state->file);
     return state;
 }
-Owned local(void *, State &) { return std::make_unique<State>(); }
+Owned local(void *, State &) {
+    ++locals;
+    return std::make_unique<State>();
+}
 void write_rows(void *, State &, State &, State &local, void *chunk) {
     if (reject) throw std::runtime_error("rejected batch");
     auto n = at<std::optional<uint64_t>>(chunk, 24).value();
@@ -102,11 +113,122 @@ void combine(void *, State &, State &global, State &local) {
     ++combines;
     for (auto &s : local.pending) global.file << s << '\n';
 }
-void finish(void *, State &, State &global) {
+void swallowed_query(void *client) {
+    using Shared = std::shared_ptr<void>;
+    using Event = void (*)(void *, void *);
+    auto *db = at<Shared>(client, 16).get();
+    auto *callbacks = at<void *>(db, patch ? 1656 : 1600);
+    auto registry = at<Shared>(callbacks, 48);
+    auto *guard = at<std::vector<Shared>>(registry.get(), 232).at(0).get();
+    Context connection(connection_module(db), Context::Role::bind);
+    auto nested = connection.client();
+    at<Event>(at<void *>(guard), 16)(guard, nested);
+    auto *states = at<void *>(nested, patch ? 80 : 56);
+    auto *state = at<std::unordered_map<std::string, Shared>>(states, 48).begin()->second.get();
+    try {
+        at<Event>(at<void *>(state), 16)(state, nested);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::strstr(e.what(), "private DuckDB query"));
+    }
+    at<Event>(at<void *>(guard), 24)(guard, nested);
+}
+
+void finish(void *client, State &, State &global) {
+    assert(global.op && at<std::string>(global.op, at<uint8_t>(global.op, 40) == 16 ? 984 : 1032) == global.path);
     ++finishes;
     global.file << "<END>\n";
     global.file.close();
+    if (failure == Failure::query) swallowed_query(client);
+    if (failure == Failure::publish) std::ofstream(global.path + ".extra") << "sidecar";
     if (reject_finish) throw std::runtime_error("rejected finalize");
+}
+
+void check_methods(const void *op, bool batch) {
+    auto methods = at<void *>(op);
+    auto flag = [&](size_t i) { return at<bool (*)(const void *)>(methods, 8 * i)(op); };
+    assert(flag(27) && flag(44)); // is source and sink
+    assert(flag(45) == (batch || at<bool>(op, 1120)));
+    assert(flag(47) == !batch);
+    if (failure == Failure::pipeline)
+        at<void (*)(const void *, void *, void *)>(methods, 49 * 8)(op, nullptr, nullptr);
+}
+
+void check_operator(State &global, const void *op) {
+    check_methods(op, false);
+    assert(!global.op && at<uint8_t>(op, 40) == 15);
+    assert(at<Columns>(op, 984) == Columns{"payload"});
+    assert(at<Types>(op, 1008).at(0).id() == 25);
+    assert(at<std::string>(op, 1032) == global.path);
+    if (patch) assert(at<Columns>(op, 1200).empty() && at<Types>(op, 1224).empty());
+    assert(!at<bool>(op, 1121) && at<std::vector<uint64_t>>(op, patch ? 1256 : 1200).empty());
+    global.op = op;
+}
+void batch_operator(State &global, const void *op) {
+    check_methods(op, true);
+    assert(!global.op && at<uint8_t>(op, 40) == 16);
+    assert(at<std::string>(op, 984) == global.path);
+    assert(at<std::optional<uint64_t>>(op, patch ? 1080 : 1024) == 3);
+    if (patch) assert(at<Columns>(op, 1024).empty() && at<Types>(op, 1048).empty());
+    if (failure == Failure::init) throw std::runtime_error("operator refused");
+    global.op = op;
+}
+int batch_mode(bool ordered, bool indexes) {
+    assert(ordered && indexes);
+    return 2;
+}
+Owned batch_local(void *, State &) {
+    if (failure == Failure::local) throw std::runtime_error("local refused");
+    return std::make_unique<State>();
+}
+int regular_mode(bool ordered, bool) {
+    assert(ordered);
+    return dual_mode;
+}
+Owned legacy_local(void *, State &) { throw std::runtime_error("unexpected legacy local"); }
+void legacy_sink(void *, State &, State &, State &, void *) { throw std::runtime_error("unexpected sink"); }
+void legacy_combine(void *, State &, State &, State &) { throw std::runtime_error("unexpected combine"); }
+std::optional<uint64_t> desired(void *, State &) { return 3; }
+
+Owned prepare(void *, State &, State &global, void **collection) {
+    assert(global.op && *collection);
+    if (at<uint8_t>(global.op, 40) == 15) assert(at<bool>(global.op, 1120) == bool(dual_mode));
+    auto &schema = at<Types>(*collection, 16);
+    assert(schema.size() == 1 && schema[0].id() == 25);
+    auto n = at<uint64_t>(*collection, 40);
+    auto segment = *at<void **>(*collection, 48);
+    assert(at<uint8_t>(at<void *>(segment)) == 1 && at<uint64_t>(segment, 56) == n);
+    auto chunk = at<const char *>(segment, 64), end = at<const char *>(segment, 72);
+    auto vectors = at<const char *>(segment, 88);
+    auto state = std::make_unique<State>();
+    for (; chunk < end; chunk += patch ? 128 : 104) {
+        auto count = at<uint16_t>(chunk, patch ? 104 : 80);
+        auto page = vectors + 56 * at<std::vector<uint64_t>>(chunk).at(0);
+        assert(at<uint16_t>(page, 8) == count);
+        auto lanes = at<const char *>(page);
+        auto bits = at<uint64_t>(lanes, 2048 * 16);
+        for (size_t i = 0; i < count; ++i) {
+            auto value = lanes + 16 * i;
+            auto size = at<uint32_t>(value);
+            state->pending.emplace_back((bits >> i & 1)
+                ? std::string(size <= 12 ? value + 4 : at<const char *>(value, 8), size) : "<NULL>");
+        }
+    }
+    assert(state->pending.size() == n);
+    auto heap = at<void *>(segment, 136);
+    uint64_t expected_bytes = 0, used = 0;
+    for (auto &s : state->pending) if (s.size() > 12) expected_bytes += s.size();
+    for (auto block = at<void *>(heap, 16); block; block = at<void *>(block, 40))
+        used += at<uint64_t>(block, 24);
+    assert(used == expected_bytes && used == at<uint64_t>(heap, 64));
+    batches.push_back(n);
+    if (failure == Failure::prepare) return {};
+    return state;
+}
+void flush(void *, State &, State &global, State &batch) {
+    assert(live == (at<uint8_t>(global.op, 40) == 16 ? 4 : 3));
+    for (auto &s : batch.pending) global.file << s << '\n';
+    if (failure == Failure::flush) throw std::runtime_error("flush refused");
 }
 
 void scan(void *, void *input, void *chunk) {
@@ -175,7 +297,7 @@ struct Transaction { uint64_t fields[5]; };
 struct Lookup { uint8_t kind; Columns path; };
 void entry(void *loader) {
     auto *db = at<void *>(loader);
-    bool patch = connection_module(db).version == "v2.0.1";
+    patch = connection_module(db).version == "v2.0.1";
     register_arrow(db, patch);
     auto *manager = at<void *>(db, patch ? 1712 : 1656);
     auto *catalog = at<void *>(at<void *>(manager, 8), 392);
@@ -194,6 +316,7 @@ void entry(void *loader) {
     set(7, write_rows);
     set(8, combine);
     set(9, finish);
+    set(11, check_operator);
     set(19, read_rows);
     create(schema, {}, r);
     // A write-only declaration must not open a file without both
@@ -203,6 +326,30 @@ void entry(void *loader) {
         incomplete.path.back() = slot == 8 ? "no_combine" : "no_finalize";
         incomplete.callbacks[slot] = nullptr;
         incomplete.callbacks[19] = nullptr;
+        create(schema, {}, incomplete);
+    }
+    auto batch = r;
+    batch.path.back() = "batched";
+    for (auto i : {7, 8, 19}) batch.callbacks[i] = nullptr;
+    batch.callbacks[4] = reinterpret_cast<void (*)()>(batch_local);
+    batch.callbacks[10] = reinterpret_cast<void (*)()>(batch_mode);
+    batch.callbacks[11] = reinterpret_cast<void (*)()>(batch_operator);
+    batch.callbacks[13] = reinterpret_cast<void (*)()>(prepare);
+    batch.callbacks[14] = reinterpret_cast<void (*)()>(flush);
+    batch.callbacks[16] = reinterpret_cast<void (*)()>(desired);
+    create(schema, {}, batch);
+    auto dual = batch;
+    dual.path.back() = "dual";
+    dual.callbacks[4] = reinterpret_cast<void (*)()>(legacy_local);
+    dual.callbacks[7] = reinterpret_cast<void (*)()>(legacy_sink);
+    dual.callbacks[8] = reinterpret_cast<void (*)()>(legacy_combine);
+    dual.callbacks[10] = reinterpret_cast<void (*)()>(regular_mode);
+    dual.callbacks[11] = reinterpret_cast<void (*)()>(check_operator);
+    create(schema, {}, dual);
+    for (auto i : {13, 14}) {
+        auto incomplete = batch;
+        incomplete.path.back() = i == 13 ? "no_prepare" : "no_flush";
+        incomplete.callbacks[i] = nullptr;
         create(schema, {}, incomplete);
     }
     r.conflict = 1;
@@ -217,10 +364,12 @@ void check(const char *version) {
     m.version = version;
     load_catalog(m, entry);
     assert(!arrow_data.expired());
-    auto found = std::find_if(m.functions.begin(), m.functions.end(), [](auto &f) { return f->desc.kind == IB_COPY; });
+    auto found = std::find_if(m.functions.begin(), m.functions.end(), [](auto &f) {
+        return f->desc.kind == IB_COPY && f->name == "records";
+    });
     assert(found != m.functions.end());
     assert(std::count_if(m.functions.begin(), m.functions.end(),
-                         [](auto &fn) { return fn->desc.kind == IB_COPY; }) == 1);
+                         [](auto &fn) { return fn->desc.kind == IB_COPY; }) == 3);
     const auto &f = (*found)->desc;
     assert(f.state_size == sizeof(void *) && !f.flags && !f.result && !f.argc);
     char root[] = "/tmp/cpp-copy-XXXXXX";
@@ -270,10 +419,22 @@ void check(const char *version) {
     assert(!f.init(&call) && !state && !live && fs::is_symlink(link));
     assert(unlink(link.c_str()) == 0);
     spec.path = path;
-    combines = finishes = 0;
+    failure = Failure::pipeline;
+    assert(!f.init(&call) && !state && !live && std::strstr(error, "unsupported C++ COPY physical operator"));
+    for (auto fail : {Failure::query, Failure::publish}) {
+        failure = fail;
+        assert(f.init(&call));
+        assert(!f.finalize(&call));
+        assert(std::strstr(error, fail == Failure::query ? "private DuckDB query" : "multi-file"));
+        assert(!f.finalize(&call) && std::strstr(error, "already failed"));
+        assert(f.destroy(&call) && !live && !state && contents(path) == "original");
+        assert(!fs::exists(fs::path(opened).parent_path()));
+    }
+    failure = Failure::none;
+    locals = combines = finishes = 0;
     for (bool fail : {true, false}) {
         reject = fail;
-        assert(f.init(&call) && live == 3);
+        assert(f.init(&call) && live == 2);
         assert(contents(destination) == "original");
         call.other = nullptr;
         uint8_t valid[] = {1, 0};
@@ -284,13 +445,14 @@ void check(const char *version) {
         call.args = args;
         if (fail) {
             assert(!f.update(&call) && std::strstr(error, "rejected batch"));
-            assert(!combines && !finishes);
+            assert(!f.finalize(&call) && std::strstr(error, "already failed"));
+            assert(!combines && !finishes && locals == 1);
         } else {
-            assert(f.update(&call));
+            assert(f.update(&call) && live == 2);
             call.count = 1;
             text[0] = {"last", 4};
-            assert(f.update(&call));
-            assert(f.finalize(&call) && combines == 1 && finishes == 1);
+            assert(f.update(&call) && live == 2);
+            assert(f.finalize(&call) && combines == 2 && locals == 3 && finishes == 1);
         }
         assert(f.destroy(&call) && !live && !state);
         if (fail) assert(contents(destination) == "original");
@@ -337,11 +499,80 @@ void check(const char *version) {
     spec.from = 0;
     spec.schema = {2, fields, 0, nullptr};
     call.other = &spec;
-    assert(f.init(&call) && live == 3);
+    assert(f.init(&call) && live == 2);
     call.other = nullptr;
-    assert(f.finalize(&call) && combines == 2 && finishes == 2);
+    assert(f.finalize(&call) && combines == 2 && locals == 3 && finishes == 2);
     assert(f.destroy(&call) && !state && !live);
     assert(contents(path) == "<END>\n");
+    auto batched = std::find_if(m.functions.begin(), m.functions.end(), [](auto &fn) { return fn->name == "batched"; });
+    assert(batched != m.functions.end());
+    auto &b = (*batched)->desc;
+    call.user = b.user;
+    for (auto fail : {Failure::init, Failure::local, Failure::cancel, Failure::prepare, Failure::flush, Failure::none}) {
+        failure = fail;
+        batches.clear();
+        call.other = &spec;
+        if (fail == Failure::init || fail == Failure::local) {
+            assert(!b.init(&call) && !state && !live && batches.empty());
+            assert(std::strstr(error, fail == Failure::init ? "operator refused" : "local refused"));
+        } else {
+            assert(b.init(&call) && live == 3);
+            call.other = nullptr;
+            uint8_t valid[] = {1, 0};
+            uint64_t ids[] = {1, 2};
+            ib_string text[] = {{"a long text value", 17}, {}};
+            ib_vector args[] = {{IB_BIGINT, ids, valid}, {IB_VARCHAR, text, valid}};
+            call.count = call.argc = 2;
+            call.args = args;
+            assert(b.update(&call) && batches.empty());
+            call.count = 1;
+            text[0] = {"third long text", 15};
+            if (fail == Failure::none) {
+                assert(b.update(&call) && batches == std::vector<uint64_t>{3});
+                text[0] = {"last", 4};
+                assert(b.update(&call) && b.finalize(&call));
+                assert((batches == std::vector<uint64_t>{3, 1}) && finishes == 3 && combines == 2);
+            } else if (fail != Failure::cancel) {
+                assert(!b.update(&call));
+                assert(std::strstr(error, fail == Failure::prepare ? "null C++ COPY TO prepared batch" : "flush refused"));
+                assert(!b.update(&call) && std::strstr(error, "already failed"));
+                assert(!b.finalize(&call) && std::strstr(error, "already failed"));
+            }
+            assert(b.destroy(&call) && !live && !state);
+            if (fail == Failure::cancel) assert(batches.empty());
+            call.args = nullptr;
+            call.argc = call.count = 0;
+        }
+        assert(!fs::exists(fs::path(opened).parent_path()));
+        if (fail != Failure::none) assert(contents(path) == "<END>\n" && finishes == 2);
+    }
+    assert(contents(path) == "a long text value\n<NULL>\nthird long text\nlast\n<END>\n");
+    assert(unlink(path) == 0);
+    call.other = &spec;
+    batches.clear();
+    assert(b.init(&call) && b.finalize(&call) && b.destroy(&call));
+    assert(batches.empty() && finishes == 4 && !live && !state && contents(path) == "<END>\n");
+    auto dual = std::find_if(m.functions.begin(), m.functions.end(), [](auto &fn) { return fn->name == "dual"; });
+    assert(dual != m.functions.end());
+    const auto &d = (*dual)->desc;
+    call.user = d.user;
+    uint64_t id = 1;
+    ib_vector args[] = {{IB_BIGINT, &id, &yes}, arg};
+    for (auto mode : {0, 1}) {
+        dual_mode = mode;
+        batches.clear();
+        call.other = &spec;
+        assert(d.init(&call) && live == 2);
+        call.other = nullptr;
+        call.args = args;
+        call.argc = 2;
+        call.count = 1;
+        assert(d.update(&call) && d.finalize(&call) && d.destroy(&call));
+        assert(batches == std::vector<uint64_t>{1} && combines == 2 && !live && !state);
+        assert(contents(path) == "input\n<END>\n");
+        call.args = nullptr;
+        call.argc = call.count = 0;
+    }
     assert(unlink(path) == 0 && rmdir(root) == 0);
 }
 }

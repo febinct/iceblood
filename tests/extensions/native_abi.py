@@ -14,7 +14,13 @@ def checks(binary, path):
         return cli(binary, f"{path}={config}", lifecycle=("native",))
 
     check_arguments(configured("arguments"))
+    configured("arguments")("select function_name, function_type, parameters[1] as x, parameters[2] as y, "
+                            "parameter_types[2] as t, varargs from duckdb_functions() "
+                            "where extension_name='native' order by function_name",
+                            [("arg_sum", "scalar", "x", "factor", "BIGINT", "BIGINT"),
+                             ("arg_total", "aggregate", "x", "factor", "BIGINT", None)])
     run = configured("")
+    configured("volatile-agg")("select native_total(i) from range(4) t(i)", [(6,)])
     run("select native_shift(5::bigint)", [(7,)])
     configured("label=café = ok")("select native_shift(5::bigint)", [(12,)])
 
@@ -43,6 +49,10 @@ def checks(binary, path):
     hooks = configured("hooks")
     hooks("select abs(-2), native_total(i) from range(3) t(i)", [(2, 3)])
     hooks("select private_hook('action', 'key', 'payload')", error="there is no function private_hook")
+    hooks("select function_name, function_type from duckdb_functions() where extension_name='native' "
+          "and function_name in ('private_hook','abs','native_total')", [("native_total", "aggregate")])
+    run("select has_side_effects, stability, len(parameters) from duckdb_functions() "
+        "where function_name='native_next'", [(True, "VOLATILE", 0)])
 
     # Every failure below must still release returned buffers and destroy initialized states.
     for phase in ("init", "combine", "finalize"):
@@ -58,7 +68,7 @@ def checks(binary, path):
         ("name", "empty extension name"), ("version", "extension version isn't UTF-8"),
         ("table", "invalid extension function table"), ("empty", "invalid extension function table"),
         ("identifier", "invalid function name"), ("kind", "unsupported extension function kind"),
-        ("flags", "unsupported extension flags"), ("volatile-agg", "unsupported extension flags"),
+        ("flags", "unsupported extension flags"),
         ("state", "invalid aggregate state size"), ("init", "missing init callback"),
         ("update", "missing update callback"), ("finalize", "missing finalize callback"),
         ("argc", "more than 64 arguments"), ("args", "invalid argument types"),

@@ -74,18 +74,6 @@ int32_t invoke(ib_call *call) {
     });
 }
 
-std::string alias(const LogicalType &type) {
-    // JSON already has a distinct native tag.
-    if (type.alias() == "JSON") return {};
-    constexpr char digits[] = "0123456789abcdef";
-    std::string result;
-    for (unsigned char c : type.alias()) {
-        result += digits[c >> 4];
-        result += digits[c & 15];
-    }
-    return result;
-}
-
 void publish_pair(Module &m, const Registration &cast, const void *node) {
     const size_t size = cast.patch ? sizeof(Current) : sizeof(Bound);
     const auto binder = at<CastBinder>(node, size);
@@ -93,14 +81,15 @@ void publish_pair(Module &m, const Registration &cast, const void *node) {
     if (!binder && !at<Cast>(node)) throw std::runtime_error("missing C++ cast callback");
     auto from = read_type(m, &cast.source);
     auto to = read_type(m, &cast.target);
+    const auto source = encoded_alias(cast.source), target = encoded_alias(cast.target);
     // An erased child alias (or an unnamed logical type represented by
     // another storage tag) must never override casts on the storage type.
-    if ((cast.source.alias().empty() && has_alias(cast.source)) ||
-        (cast.target.alias().empty() && has_alias(cast.target)))
+    if ((source.empty() && has_alias(cast.source)) ||
+        (target.empty() && has_alias(cast.target)))
         throw std::runtime_error("C++ cast requires a distinct SQL type for its storage representation");
     if (from == IB_ANY || to == IB_ANY || !from || !to)
         throw std::runtime_error("a C++ cast needs concrete source and target types");
-    auto name = "cast_" + alias(cast.source) + "_" + alias(cast.target) + "_" +
+    auto name = "cast_" + source + "_" + target + "_" +
                 std::to_string(cost < 0 ? 0 : uint64_t(cost) + 1);
     if (name.size() > 4095) throw std::runtime_error("C++ cast aliases exceed descriptor limit");
     auto definition = std::make_shared<Registration>(cast);

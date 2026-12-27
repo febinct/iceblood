@@ -2,10 +2,16 @@
 // static objects, registration captures and exception handling code.
 #include "cpp_fixture.cpp"
 #include "cpp_hooks.hpp"
+#include <array>
+#include <map>
+#include <mutex>
+#include <unordered_map>
 
 namespace {
 constexpr bool legacy = IB_DUCKDB_PATCH == 0;
 const char *package_name = "unknown";
+// Exercise real relocations for a dlopened library with initial-exec TLS.
+thread_local volatile unsigned char local_bytes[4096] __attribute__((tls_model("initial-exec")));
 struct Library {
     Library() { std::fputs("graph mapped\n", stderr); }
     ~Library() { std::fprintf(stderr, "graph unload %s\n", package_name); }
@@ -24,6 +30,8 @@ struct StartupError : std::exception {
 };
 
 duckdb::DatabaseInstance &start(void *loader, const char *name) {
+    if (local_bytes[4095]) throw std::runtime_error("unexpected shared package TLS");
+    local_bytes[4095] = 1;
     package_name = name;
     auto &db = *static_cast<duckdb::DatabaseInstance *>(pointer(loader, 0));
     if (db.ExtensionIsLoaded(name)) throw std::runtime_error("prematurely loaded package");
@@ -122,4 +130,122 @@ extern "C" __attribute__((visibility("default"))) void cpprejected_duckdb_cpp_in
 
 extern "C" __attribute__((visibility("default"))) void cppguard_duckdb_cpp_init(void *loader) {
     consume(loader, "cppguard");
+}
+
+namespace {
+struct SchemaInfo {
+    char prefix[9]{};
+    uint8_t kind = 2, conflict = 0;
+    bool temporary = false, internal = true;
+    char reserved[251]{};
+    Names path{"cppschemas", ""};
+    std::string empty;
+    std::unordered_map<std::string, void *> options;
+};
+static_assert(offsetof(SchemaInfo, options) == 320);
+
+// A package's own DuckSchemaEntry::AddEntry stores the function object
+// in the catalog set, bypassing the virtual CreateFunction callback.
+struct DirectFunction {
+    virtual ~DirectFunction() { std::fputs("released direct function\n", stderr); }
+    Index oid = 100;
+    uint8_t kind = 26;
+    void *set = nullptr;
+    std::string name = "cpp_direct";
+    bool deleted = false, temporary = false, internal = true;
+    char reserved[317]{};
+    std::string function = name;
+    std::vector<std::shared_ptr<const void>> defs;
+};
+static_assert(sizeof(DirectFunction) == 440);
+
+std::shared_ptr<Scalar> shifted(Number amount) {
+    auto fn = std::make_shared<Scalar>();
+    fn->execute = [amount](Chunk &in, ExpressionState &, Vector &out) {
+        for (Index i = 0; i < in.count; ++i) out.get<Number>(i) = in.columns.at(0).get<Number>(i) + amount;
+    };
+    return fn;
+}
+
+template<typename T> T &field(void *base, size_t offset) {
+    return *reinterpret_cast<T *>(static_cast<char *>(base) + offset);
+}
+}
+
+extern "C" __attribute__((visibility("default"))) void cppschemas_duckdb_cpp_init(void *loader) {
+    auto &db = start(loader, "cppschemas");
+    Schema main(loader, legacy);
+    auto *catalog = pointer(main.entry, 256);
+    using CreateSchema = void *(*)(void *, Transaction, const SchemaInfo &);
+    using Find = void *(*)(void *, Transaction, const Lookup &, uint8_t);
+    auto create = field<CreateSchema>(pointer(catalog, 0), 8 * sizeof(void *));
+    auto find = field<Find>(pointer(catalog, 0), 9 * sizeof(void *));
+    SchemaInfo info;
+    auto extension = main;
+    extension.entry = create(catalog, {}, info);
+    if (!extension.entry || extension.entry != find(catalog, {}, {2, {"system", "CppSchemas"}}, 0))
+        throw std::runtime_error("missing extension schema");
+    auto rejects = [&](const char *reason) {
+        try {
+            create(catalog, {}, info);
+        } catch (const std::runtime_error &e) {
+            if (std::strstr(e.what(), reason)) return;
+            throw;
+        }
+        throw std::runtime_error("unexpected schema registration");
+    };
+    rejects("already exists");
+    info.conflict = 1;
+    if (create(catalog, {}, info)) throw std::runtime_error("duplicate schema not ignored");
+    info.path = {"system", "cppschemas", "inner", ""};
+    rejects("nested");
+    info.path = {"system", "private_functions", ""};
+    info.options.emplace("unsupported", nullptr);
+    rejects("schema options");
+    info.options.clear();
+    auto hidden = main;
+    hidden.entry = create(catalog, {}, info);
+    auto *callbacks = pointer(&db, legacy ? 1600 : 1656);
+    field<Names>(callbacks, 64).push_back("cppschemas");
+    main.add(26, "cpp_shadow", shifted(1));
+    extension.add(26, "cpp_shadow", shifted(2));
+    extension.add(26, "cpp_visible", shifted(3));
+    hidden.add(26, "cpp_hidden", shifted(4));
+    auto late = shifted(6);
+    late->execute = [create, catalog](Chunk &, ExpressionState &, Vector &) {
+        SchemaInfo info;
+        info.path = {"too_late", ""};
+        create(catalog, {}, info);
+        throw std::runtime_error("unexpected late registration");
+    };
+    main.add(26, "cpp_create_late", std::move(late));
+    using Manager = void *(*)(void *);
+    auto dependencies = field<Manager>(pointer(catalog, 0), (legacy ? 44 : 45) * sizeof(void *));
+    auto *manager = dependencies(catalog);
+    if (pointer(catalog, legacy ? 80 : 128) != manager || pointer(manager, 0) != catalog)
+        throw std::runtime_error("wrong dependency catalog");
+    auto *set = static_cast<char *>(main.entry) + 944;
+    using Functions = std::map<std::string, std::unique_ptr<DirectFunction>>;
+    auto direct = std::make_unique<DirectFunction>();
+    direct->set = set;
+    direct->defs.push_back(shifted(5));
+    auto *raw = direct.get();
+    {
+        std::lock_guard<std::mutex> write(field<std::mutex>(catalog, legacy ? 88 : 136));
+        std::lock_guard<std::mutex> read(field<std::mutex>(set, 8));
+        field<Functions>(set, 56).emplace(raw->name, std::move(direct));
+    }
+    using Get = void *(*)(void *, Transaction, const Lookup &);
+    auto get = field<Get>(pointer(main.entry, 0), (legacy ? 31 : 32) * sizeof(void *));
+    if (get(main.entry, {}, {26, {"CPP_DIRECT"}}) != raw)
+        throw std::runtime_error("direct entry not found");
+    using Metrics = std::vector<std::array<std::string, 4>>;
+    auto *metrics = pointer(&db, legacy ? 1832 : 1888);
+    field<Metrics>(metrics, 48).push_back({"reads", "uint64", "records read", "rows"});
+
+    duckdb::Connection client(db);
+    auto *path = pointer(pointer(client.context.get(), legacy ? 552 : 576), 96);
+    auto *last = static_cast<char *>(pointer(path, 16)) - (legacy ? 72 : 96);
+    if (field<std::string>(last, 0) != "system" || field<std::string>(last, 32) != "cppschemas")
+        throw std::runtime_error("missing client extension search path");
 }

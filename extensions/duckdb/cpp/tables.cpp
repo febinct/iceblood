@@ -1,4 +1,5 @@
 #include "tables.hpp"
+#include "aliases.hpp"
 #include "context.hpp"
 #include "registration.hpp"
 #include "storage.hpp"
@@ -124,6 +125,7 @@ struct Cursor {
     Types results;
     std::vector<uint64_t> types;
     std::vector<ib_field> columns;
+    std::deque<std::string> buffers;
     std::vector<Value> arguments;
     std::unique_ptr<Relation> relation;
     Owned bind, global;
@@ -157,7 +159,7 @@ struct Cursor {
             if (names[i].empty() || names[i].size() >= 4096 || names[i].find('\0') != std::string::npos)
                 throw std::runtime_error("invalid C++ table column name");
             types.push_back(read_type(output, &results[i]));
-            columns.push_back({names[i].c_str(), types.back()});
+            columns.push_back(aliased_field(names[i], types.back(), results[i]));
         }
         if (execute && !projection.empty()) {
             chunk = std::make_unique<Chunk>(projection, &types);
@@ -165,10 +167,10 @@ struct Cursor {
         }
     }
 
-    void keyword(Named &named, const std::string &name, Value value) {
+    void keyword(Named &named, const std::string &name, Value value, const void *declared = nullptr) {
         if (!named.index.emplace(name, named.values.size()).second)
             throw std::runtime_error("duplicate C++ table argument " + name);
-        bound.arguments.push_back(value.type);
+        bound.arguments.push_back(declared ? copy_type(declared) : value.type);
         bound.keywords.push_back(name);
         named.values.emplace_back(name, std::move(value));
     }
@@ -197,12 +199,19 @@ struct Cursor {
                 bound.arguments.push_back(value.type);
                 continue;
             }
-            auto value = supplied ? make_value(argument_type(*fn.module, fn, i, call), call.args[i])
+            auto value = supplied ? make_table_value(argument_type(*fn.module, fn, i, call), call.args[i], buffers)
                                   : copy_value(fn.defaults[i]);
             if (!supplied && value.is_null && fn.args[i] != IB_ANY)
                 value.type = argument_type(*fn.module, fn, i);
             if (i < bound.positional) {
-                bound.arguments.push_back(value.type);
+                // Fixed parameters retain the declaration (including ANY)
+                // in GetArguments(). The Value carries the actual type. An
+                // untyped *args instead specializes each repeated slot.
+                auto declared = copy_type(fn.declared[i]);
+                if ((fn.desc.flags & IB_VARIADIC) && declared.id() == any_id &&
+                    at<uint8_t>(fn.declared[i], layout::parameter_kind - layout::parameter_type) == layout::varargs)
+                    declared = value.type;
+                bound.arguments.push_back(std::move(declared));
                 arguments.push_back(std::move(value));
             } else if (i + 1 == fn.args.size() && ((fn.table.options >> i) & 1) &&
                        std::strcmp(fn.table.base.names[i], "**kwargs") == 0) {
@@ -214,10 +223,11 @@ struct Cursor {
             } else {
                 // Every spelling of a typed option refers to the same
                 // declaration. The package sees its canonical name once.
-                const auto name = (fn.table.options >> i) & 1
+                const bool option = (fn.table.options >> i) & 1;
+                const auto name = option
                     ? at<std::string>(static_cast<const char *>(fn.declared[i]) - layout::option_type).c_str()
                     : fn.table.base.names[i];
-                keyword(named, name, std::move(value));
+                keyword(named, name, std::move(value), option ? nullptr : fn.declared[i]);
             }
         }
 
@@ -245,10 +255,10 @@ struct Cursor {
         if (projection.empty()) {
             if (!callbacks.bind) throw std::runtime_error("null C++ table replacement without bind callback");
             bind = callbacks.bind(context.client(), in, results, names);
-            check_scan(callbacks); // bind can replace the scan or its initializers
+            check_scan(callbacks);
+            if (relation && !callbacks.in_out)
+                throw std::runtime_error("C++ TABLE parameter requires an input function");
         }
-        if (relation && !callbacks.in_out)
-            throw std::runtime_error("C++ TABLE parameter requires an input function");
     }
 
     ib_table_schema schema() const {
@@ -365,7 +375,10 @@ int32_t close_cursor(ib_call *call) {
 
 void register_table(Module &, Function &fn, const void *raw) {
     const auto &callbacks = at<Behavior>(raw, behavior_offset);
-    if (!is_storage_scan(fn) && !callbacks.replace && !callbacks.bind_operator) check_scan(callbacks);
+    // A dispatcher can select the entire bound function, including its
+    // scan and initializers, from the arguments. Check those after bind.
+    if (!is_storage_scan(fn) && !callbacks.bind && !callbacks.replace && !callbacks.bind_operator)
+        throw std::runtime_error("missing C++ table bind callback");
     fn.desc.kind = IB_TABLE;
     fn.desc.flags |= IB_DYNAMIC_SCHEMA | (fn.table.options ? IB_TYPED_OPTIONS : 0);
     for (size_t i = 0; i < fn.declared.size(); ++i) {
@@ -373,7 +386,6 @@ void register_table(Module &, Function &fn, const void *raw) {
         if ((fn.desc.flags & IB_TABLE_INPUT_MASK) || i >= fn.table.base.positional ||
             ((fn.table.base.optional >> i) & 1) || ((fn.desc.flags & IB_VARIADIC) && i + 1 == fn.table.base.positional))
             throw std::runtime_error("expected one required positional C++ TABLE parameter");
-        if (!callbacks.in_out) throw std::runtime_error("C++ TABLE parameter requires an input function");
         fn.desc.flags |= (i + 1) << IB_TABLE_INPUT_SHIFT;
     }
     fn.desc.result = 0;

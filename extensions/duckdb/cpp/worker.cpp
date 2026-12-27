@@ -28,7 +28,8 @@ void *callback_user(const ib_function &fn) {
 struct Frame {
     char error[IB_ERROR_SIZE]{};
     std::vector<ib_nested_type> input_types;
-    ib_call_with_types extended{};
+    ib_call_with_names named{};
+    ib_call_with_types &extended = named.base;
     ib_call &call = extended.base;
 
     Frame() { call.error = error; }
@@ -70,7 +71,7 @@ struct State {
     void remember(const ib_field *fields, uint64_t count) {
         if (!fields || !count || count > 1024) throw std::runtime_error("invalid table column count");
         columns.reserve(count);
-        for (uint64_t i = 0; i < count; ++i) columns.push_back({nullptr, fields[i].type});
+        for (uint64_t i = 0; i < count; ++i) columns.push_back({nullptr, fields[i].type & ~IB_ALIASED_FIELD});
     }
 };
 
@@ -103,12 +104,15 @@ class Worker {
         const bool constants = (fn.flags & IB_CONSTANT_ARGUMENTS) &&
                                ((fn.kind == IB_SCALAR && r.op == Op::Scalar) ||
                                 (fn.kind == IB_AGGREGATE && r.op == Op::Init));
-        const bool resolve = fn.kind == IB_SCALAR && (fn.flags & IB_RESOLVE_SCALAR) && r.op == Op::Init;
+        const bool resolve = (fn.flags & IB_RESOLVE_SCALAR) &&
+                             ((fn.kind == IB_SCALAR && r.op == Op::Init) ||
+                              (fn.kind == IB_AGGREGATE && r.op == Op::Scalar));
         const bool bind = resolve || (table && (fn.flags & IB_DYNAMIC_SCHEMA) && (r.op == Op::Scalar || r.op == Op::Init));
         validate_arguments(r, fn, module);
         frame.extended.type_count = r.type_count;
         frame.extended.types = r.types;
         frame.extended.present = r.present;
+        frame.named.expressions = r.expressions;
         // C dependencies have their own registered prefix. Present any
         // extra group types as supplemental types before the call's own,
         // preserving indices in ANY arguments and resolved scalar results.
@@ -128,7 +132,7 @@ class Worker {
         const bool one = resolve || (constants && r.op == Op::Init) ||
                          (table && (r.op == Op::Init || r.op == Op::Scalar)) ||
                          (fn.kind == IB_AGGREGATE && r.op == Op::Finalize);
-        const bool batch = (r.op == Op::Scalar && !table) || r.op == Op::Update;
+        const bool batch = (r.op == Op::Scalar && !bind) || r.op == Op::Update;
         if ((!batch && r.count != (one ? 1U : 0U)) || (table && batch && !r.count))
             throw std::runtime_error("invalid extension row count");
 

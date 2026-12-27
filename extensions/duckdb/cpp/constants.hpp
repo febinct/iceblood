@@ -16,5 +16,8 @@ public:
 bool parser_keyword(const std::string &lower);
 bool equal_literal(const Value &, const Value &);
 bool same_literal(const Value &, const Value &);
-std::string render_literal(const Value &);
+std::string render_literal_type(const LogicalType &);
+// Scalar VARCHAR representation, without SQL quotes or type suffixes.
+std::string render_scalar(const Value &);
+std::string render_literal(const Value &, bool exact_decimals = false);
 }

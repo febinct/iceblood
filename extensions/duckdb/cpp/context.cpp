@@ -1,4 +1,5 @@
 #include "context.hpp"
+#include "expression_node.hpp"
 #include "catalog.hpp"
 #include "client_services.hpp"
 #include "config_services.hpp"
@@ -63,10 +64,15 @@ static_assert(sizeof(Schema) == 72 && sizeof(NestedSchema) == 96);
 template<class Entry> struct SearchPath {
     void *client;
     std::vector<Entry> paths, explicit_paths;
-    SearchPath(void *context, const std::string &database) : client(context), paths(3) {
+    SearchPath(void *context, const std::string &database, Module &module) : client(context), paths(3) {
         paths[0].catalog = "temp";
         paths[1].catalog = database;
         paths[2].catalog = "system";
+        for (auto &name : extension_schemas(module)) {
+            auto &entry = paths.emplace_back();
+            entry.catalog = "system";
+            entry.name = std::move(name);
+        }
     }
 };
 
@@ -223,7 +229,7 @@ template<class Prefix> Shared make_client(Module &module, Context::Role role, bo
     if (module.files) {
         using Entry = std::conditional_t<std::is_same_v<Prefix, ClientPrefix>, Schema, NestedSchema>;
         auto database = refresh_catalog(module);
-        client->path = std::make_shared<SearchPath<Entry>>(client.get(), database);
+        client->path = std::make_shared<SearchPath<Entry>>(client.get(), database, module);
         client->data->search_path = client->path.get();
         client->data->database = database;
         client->data->temporary = make_temporary_catalog(module);
@@ -259,48 +265,9 @@ struct Execution {
     void *pipeline;
 };
 
-// The bind API takes an owning vector of expressions. A scalar call can
-// supply typed literals. All remaining arguments are column references.
-struct Node {
-    uint8_t type, kind;
-    std::string alias;
-    uint32_t start = UINT32_MAX, length = 0;
-    LogicalType result;
-    void *stats = nullptr;
-
-    Node(uint8_t type, uint8_t kind, LogicalType result) : type(type), kind(kind), result(result) {}
-    virtual ~Node() = default;
-    virtual bool aggregate() const { return false; }
-    virtual bool window() const { return false; }
-    virtual bool subquery() const { return false; }
-    virtual bool scalar() const { return false; }
-    virtual bool parameter() const { return false; }
-    virtual std::string name() const { return alias.empty() ? render() : alias; }
-    virtual std::string render() const = 0;
-    virtual uint64_t hash() const { return std::hash<std::string>{}(render()); }
-    virtual bool equals(const Node &other) const { return this == &other; }
-    virtual void verify() const {
-        if (!result.info) throw std::runtime_error("untyped extension expression");
-    }
-    virtual void set_result(LogicalType t) { result = t; }
-    virtual bool unstable() const { return false; }
-    virtual bool consistent() const { return !unstable(); }
-    virtual bool propagates_nulls() const { return true; }
-    virtual bool foldable() const { return scalar() && !unstable(); }
-    virtual bool can_throw() const { return false; }
-};
-static_assert(sizeof(Node) == 72);
-
-// RequiresRebind was inserted immediately before Copy in 2.0.1.
-struct CurrentNode : Node {
-    using Node::Node;
-    virtual bool requires_rebind() const { return false; }
-};
-template<class Base> struct Copyable : Base {
-    using Base::Base;
-    virtual std::unique_ptr<Node> copy() const = 0;
-    virtual void serialize(void *) const { throw std::runtime_error("cannot serialize extension expressions"); }
-};
+using expression_node::Node;
+using expression_node::CurrentNode;
+using expression_node::Copyable;
 
 template<class Base> struct Reference final : Copyable<Base> {
     uint64_t index;
@@ -387,6 +354,7 @@ template<class Base> struct Call final : Copyable<Base> {
         return true;
     }
     bool unstable() const override { return fn.desc.flags & IB_VOLATILE; }
+    bool requires_rebind() const { return fn.desc.flags & IB_STATEMENT_STABLE; }
     bool propagates_nulls() const override { return !(fn.desc.flags & IB_CALLED_ON_NULL); }
     bool can_throw() const override { return true; }
     std::unique_ptr<Node> copy() const override {
@@ -538,9 +506,11 @@ void *Expression::expr() { return impl->expr.get(); }
 void *Expression::bound_function() { return impl->call->function; }
 std::vector<void *> &Expression::children() { return impl->call->arguments; }
 bool Expression::arguments_unchanged() const {
+    return arguments_unchanged(impl->call->arguments);
+}
+bool Expression::arguments_unchanged(const std::vector<void *> &args) const {
     // Checking just the vector would miss edits made through IndexMutable
     // or SetReturnType on the existing objects.
-    const auto &args = impl->call->arguments;
     const auto &state = impl->state;
     if (args.size() != state.children.size()) return false;
     for (size_t i = 0; i < args.size(); ++i) {

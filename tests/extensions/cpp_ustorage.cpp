@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <vector>
+#include <unordered_map>
 
 namespace {
 struct Object {
@@ -13,11 +14,16 @@ struct Object {
 using State = std::unique_ptr<Object>;
 struct Entry;
 using Visit = std::function<void(Entry &)>;
+struct Snapshot { uint64_t id, bound; };
 struct Transaction : Object {
     void *manager;
     std::weak_ptr<void> client;
     uint64_t query = 0;
     bool read_only = true;
+    virtual void write() { std::abort(); }
+    virtual void modify(uint64_t) { std::abort(); }
+    virtual bool native() const { return false; }
+    virtual Snapshot view() const { return {18, 71}; }
 };
 struct Manager : Object {
     void *db;
@@ -95,13 +101,32 @@ struct Entry {
     uint8_t kind;
     void *set = nullptr;
     std::string name;
-    Slots<27> slots;
+    Slots<28> slots;
     Entry(uint8_t type, std::string name) : vptr(slots.methods), kind(type), name(std::move(name)) {}
+};
+struct TransactionRef {
+    void *database, *client;
+    Transaction *transaction;
+    Snapshot view;
+};
+struct Lookup {
+    uint8_t type;
+    std::vector<std::string> path;
+    std::string empty;
+    void *at_clause;
+    uint32_t offset, length;
+};
+struct Found {
+    Entry *schema = nullptr, *entry = nullptr;
+    bool failed = false;
+    uint8_t type = 0;
+    std::string raw, message;
+    std::unordered_map<std::string, std::string> extra;
 };
 struct Catalog {
     void *vptr;
     void *db;
-    Slots<49> slots;
+    Slots<50> slots;
     Entry schema{2, "shop"}, table{1, "items"};
     Manager *manager = nullptr;
     bool initialized = false, ready = false;
@@ -118,7 +143,7 @@ struct Catalog {
         slots.set(10, +[](Catalog *) { return false; });
         slots.set(12, +[](Catalog *c, void *, Visit visit) {
             assert(c->manager->active && c->ready);
-            visit(c->schema);
+            if (c->path != "lazy") visit(c->schema);
         });
         slots.set(43 + IB_DUCKDB_PATCH, +[](Catalog *c) -> std::optional<std::string> {
             if (c->path == "oversize") return std::string(4096, 'x');
@@ -150,6 +175,43 @@ struct Catalog {
             bind = std::make_unique<Bind>(*c.manager, first);
             return Function{};
         });
+        if (this->path != "lazy") return;
+        slots.set(48 + IB_DUCKDB_PATCH, +[](Catalog *c, TransactionRef tx, const Lookup &request) {
+            assert(c->manager->active && c->manager->active == tx.transaction && tx.client == c->manager->reader);
+            assert(tx.database && tx.view.id == 18 && tx.view.bound == 71);
+            assert(request.type == 1 && !request.at_clause && request.offset == UINT32_MAX && !request.length);
+            assert(request.path.size() == 3 && request.path[0] == "shelfdb" && request.path[1] == "shop");
+            Found found;
+            if (request.path[2] == "blocked") {
+                found.failed = true;
+                found.message = "storage lookup refused";
+            } else if (request.path[2] == "unlisted") {
+                found.schema = &c->schema;
+                found.entry = &c->table;
+            }
+            return found;
+        });
+        table.slots.set(27, +[](Entry *entry, void *client, State &bind, const Lookup &request) {
+            auto &c = *static_cast<Catalog *>(entry->set);
+            assert(c.manager->reader == client && request.path.at(2) == "unlisted");
+            bind = std::make_unique<Bind>(*c.manager, 90);
+            return Function{};
+        });
+    }
+};
+struct Value {
+    const Type *type;
+    bool is_null;
+    uint64_t lo, hi;
+    std::shared_ptr<void> payload;
+
+    const std::string &text() const {
+        assert(!is_null && type->id == 25);
+        return *reinterpret_cast<const std::string *>(static_cast<char *>(payload.get()) + 16);
+    }
+    const std::vector<Value> &children() const {
+        assert(!is_null && (type->id == 100 || type->id == 102));
+        return *reinterpret_cast<const std::vector<Value> *>(static_cast<char *>(payload.get()) + 16);
     }
 };
 struct Options {
@@ -157,6 +219,7 @@ struct Options {
     char flags[7];
     std::string type;
     std::optional<std::string> path;
+    std::unordered_map<std::string, Value> options;
 };
 struct Info { char header[16]; std::string name, path; };
 }
@@ -169,12 +232,28 @@ struct StorageExtension {
     std::unique_ptr<Catalog> (*attach)(int *, void *, void *, const std::string &, Info &, Options &) =
         [](int *state, void *client, void *db, const std::string &name, Info &info, Options &options) {
             assert(*state == 117 && client && db && !name.empty() && name == info.name);
-            assert(options.type == "shelf" && options.access == 2 && options.path == info.path);
+            assert(options.type == "shelf" && options.access == 2);
+            if (info.path == "prefixed") assert(options.path == "ShElF:prefixed");
+            else assert(options.path == info.path);
+            if (info.path == "typed") {
+                const auto &args = options.options;
+                assert(args.at("flag").type->id == 10 && args.at("flag").lo == 1);
+                assert(args.at("off").type->id == 10 && args.at("off").lo == 0);
+                assert(args.at("count").type->id == 13 && args.at("count").lo == 17);
+                assert(args.at("quoted").text() == "17");
+                assert(args.at("big").type->id == 14 && args.at("big").lo == 3000000000ULL);
+                assert(args.at("tags").type->id == 102);
+                const auto &entries = args.at("tags").children();
+                assert(entries.size() == 2 && entries.at(0).children().at(0).text() == "color");
+                assert(entries.at(1).children().at(1).text() == "small");
+                assert(args.at("props").type->id == 100 && args.at("props").children().at(0).text() == "page");
+            }
             if (info.path == "broken") throw std::runtime_error("rejected storage path");
             return std::make_unique<Catalog>(db, info.path);
         };
     std::unique_ptr<Manager> (*manager)(int *, void *, Catalog &) = [](int *state, void *db, Catalog &catalog) {
         assert(*state == 117 && db == catalog.db);
+        if (catalog.path == "no-manager") return std::unique_ptr<Manager>{};
         auto manager = std::make_unique<Manager>(db);
         manager->reject_rollback = catalog.path == "rollback";
         catalog.manager = manager.get();
@@ -189,4 +268,12 @@ extern "C" __attribute__((visibility("default"))) void cppstorage_duckdb_cpp_ini
     auto extension = std::make_shared<duckdb::StorageExtension>();
     duckdb::StorageExtension::Register(config, "Shelf", {extension});
     assert(duckdb::StorageExtension::Find(config, "SHELF") == extension.get());
+    auto state = std::make_shared<duckdb::StorageExtension>();
+    state->manager = nullptr;
+    duckdb::StorageExtension::Register(config, "NoManager", {state});
+    auto native = std::make_shared<duckdb::StorageExtension>();
+    native->attach = nullptr;
+    native->manager = nullptr;
+    duckdb::StorageExtension::Register(config, "LocalState", {native});
+    assert(duckdb::StorageExtension::Find(config, "localstate")->info == native->info);
 }

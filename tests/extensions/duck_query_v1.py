@@ -7,6 +7,9 @@ from host_query import script
 def queries(binary, bridge, path):
     plugin = f"{bridge}={path}"
     run = cli(binary, plugin, lifecycle=("v1 SQL",))
+    run("select registered_twice(21)", [(42,)])
+    for control in ("begin", "commit", "rollback"):
+        run(f"select stable_query_total('{control}')", error="nested SQL cannot control the transaction")
     script(binary, plugin, [
         "create temp table source_rows as select i::bigint as n from range(4101) t(i)",
         "select stable_query_total('select nullif(n, 2048) as n from source_rows') as id, "
@@ -39,6 +42,16 @@ def queries(binary, bridge, path):
         "select current_setting('stable_limit') as id",
     ], [(7, 11, 15), (14,), (24,), (7,)])
     run("set stable_limit = 'bad'", error="invalid value for DuckDB setting")
+    script(binary, plugin, [
+        "set global stable.csv_limit = 31",
+        'set session "Stable"."CSV_Limit" = 14',
+        "select current_setting('STABLE.csv_limit') as id, current_setting('stable_limit') as plain",
+        "reset session stable.csv_limit",
+        "select current_setting('stable.csv_limit') as id",
+        'reset global "stable.csv_limit"',
+        "select current_setting('stable.csv_limit') as id, len(aliases) as alias_count "
+        "from duckdb_settings() where name='stable.csv_limit'",
+    ], [(14, 7), (31,), (7, 0)])
     print("ok DuckDB C v1 nested SQL", flush=True)
 
 

@@ -230,6 +230,15 @@ static bool writable(duckdb_connection con) {
     return ok;
 }
 
+static bool register_sql(duckdb_connection con) {
+    return CHECK(duckdb_query(con, "begin transaction", NULL) == DuckDBSuccess) &&
+           CHECK(duckdb_query(con, "create macro registered_twice(x) as x + x", NULL) == DuckDBSuccess) &&
+           CHECK(duckdb_query(con, "commit", NULL) == DuckDBSuccess) &&
+           CHECK(duckdb_query(con, "begin", NULL) == DuckDBSuccess) &&
+           CHECK(duckdb_query(con, "create or replace macro registered_twice(x) as x - x", NULL) == DuckDBSuccess) &&
+           CHECK(duckdb_query(con, "rollback", NULL) == DuckDBSuccess);
+}
+
 static bool startup(duckdb_connection con) {
     duckdb_result r;
     // A recoverable query error must not poison registration or the next query.
@@ -240,7 +249,7 @@ static bool startup(duckdb_connection con) {
     duckdb_destroy_result(&r);
     return CHECK(ok) && CHECK(duckdb_query(con, "select 42", NULL) == DuckDBSuccess) &&
            CHECK(legacy_values(con)) && CHECK(nested_values(con)) && CHECK(export_list(con)) &&
-           CHECK(prepared(con)) && CHECK(writable(con));
+           CHECK(prepared(con)) && CHECK(writable(con)) && CHECK(register_sql(con));
 }
 
 static duckdb_database database;
@@ -339,6 +348,8 @@ static bool config_and_overloads(duckdb_connection con) {
     duckdb_destroy_value(&initial);
     bool ok = CHECK(duckdb_register_config_option(con, option) == DuckDBSuccess) &&
               CHECK(duckdb_register_config_option(con, option) == DuckDBError);
+    duckdb_config_option_set_name(option, "stable.csv_limit");
+    ok = ok && CHECK(duckdb_register_config_option(con, option) == DuckDBSuccess);
     duckdb_destroy_config_option(&option);
     duckdb_client_context ctx = NULL;
     duckdb_connection_get_client_context(con, &ctx);

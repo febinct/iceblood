@@ -13,6 +13,10 @@ priv linear struct NestedQueries {
 
 priv struct NestedFrame {
     priv lake: Lake,
+    priv startup: bool = false,
+    /// The registration's BEGIN snapshot. COMMIT keeps the new state
+    /// staged until every extension has loaded successfully.
+    priv registration: Option<Lake> = .None,
     priv writable: bool = false,
     priv dirty: bool = false,
     priv aborted: bool = false,
@@ -52,10 +56,20 @@ pub fn start_nested(key: u64, move lake: Lake, pool: objstore.Pool) needs { std.
     if lake.leave(pool) { fail said("cannot initialize extensions in a transaction") }
     lake.nested = key
     let limits = lake.limits(Limits {})
-    let _ = enter_nested(mut lake, pool, limits, true)?
+    let _ = enter_nested(mut lake, pool, limits, true, true)?
+}
+
+/// An extension cannot leave a transaction for the next one to finish.
+pub fn check_registration(key: u64) fails { Error } {
+    let (lease, queries) = hold_nested(key)?
+    let n = queries.frames.len()
+    let pending = n > 0 && queries.frames[n - 1].registration is .Some(_)
+    std.hot.box_restore(move lease, move queries)
+    if pending { fail said("extension registration left a transaction open") }
 }
 
 pub fn finish_nested_start(key: u64, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_registration(key)?
     let (lease, queries) = hold_nested(key)?
     let frame = queries.frames.try_pop()
     std.hot.box_restore(move lease, move queries)
@@ -102,7 +116,7 @@ priv fn hold_nested(key: u64) -> (std.hot.BoxLease<NestedQueries>, NestedQueries
     }
 }
 
-priv fn enter_nested(mut lake: Lake, pool: objstore.Pool, limits: Limits, writable: bool = false) -> u64 fails { Error } {
+priv fn enter_nested(mut lake: Lake, pool: objstore.Pool, limits: Limits, writable: bool = false, startup: bool = false) -> u64 fails { Error } {
     let key: u64 = lake.nested
     if key == 0 || lake.nested_pins != 0 { return 0 }
     // Never give a callback a way back to the dispatch queue, including
@@ -118,7 +132,7 @@ priv fn enter_nested(mut lake: Lake, pool: objstore.Pool, limits: Limits, writab
     let cap = limits.clone()
     if cap.memory == std.u64.MAX { cap.memory = queries.memory }
     if cap.dir.len() == 0 { cap.dir = queries.dir.clone() }
-    queries.frames.push(NestedFrame { lake: move copy, writable, limits: move cap, config: pool.cfg.clone(), grants: move grants })
+    queries.frames.push(NestedFrame { lake: move copy, writable, startup, limits: move cap, config: pool.cfg.clone(), grants: move grants })
     std.hot.box_restore(move lease, move queries)
     key
 }
@@ -197,15 +211,35 @@ pub fn nested_snapshot(key: u64) -> (Lake, Limits, Option<objstore.StoreConfig>)
     move current
 }
 
+priv fn nested_session_read_only(lake: Lake) -> bool {
+    !lake.writes || !lake.follows || lake.turn is .Some(t) && t.reads
+}
+
+/// A reader runs on a read-only copy even when the next callback can
+/// write. Catalog probes need the authority of the enclosing statement.
+priv fn nested_catalog_read_only(lake: Lake) -> bool fails { Error } {
+    if !lake.nested_read { return false }
+    if lake.nested_pins == 0 { return true }
+    let (lease, queries) = hold_nested(lake.nested_pins)?
+    let n = queries.frames.len()
+    let locked = n == 0 || !queries.frames[n - 1].writable || nested_session_read_only(queries.frames[n - 1].lake)
+    std.hot.box_restore(move lease, move queries)
+    locked
+}
+
 /// Check the complete syntax tree before touching the session. COPY,
 /// maintenance, transaction control and EXECUTE can escape the savepoint.
-priv fn nested_changes(s: sql.Statement, active: bool) -> bool fails { Error } {
+priv fn nested_changes(s: sql.Statement, active: bool, source: str = "") -> bool fails { Error } {
     if s is .Query { .. } | .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases | .ShowIndexes { .. } { return false }
+    // EXPLAIN ANALYZE runs its argument. Only allow a plain query.
+    if s is .Explain { of: .Query { .. }, .. } { return false }
     if !active { fail said("nested SQL requires a read-only query") }
     match s {
         .Begin { .. } | .Commit | .Rollback => fail said("nested SQL cannot control the transaction"),
         .Insert { query, .. } => {
-            if query.any(native_copy_source) { fail said("COPY cannot run in nested SQL") }
+            // COPY FROM built-in formats is lowered to an ordinary INSERT
+            // over a file reader. Keep the original statement kind.
+            if query.any(native_copy_source) || parameter_statement_kind(s, source) == "COPY" { fail said("COPY cannot run in nested SQL") }
             true
         }
         .Delete { .. } | .Update { .. } | .Merge { .. } | .Truncate { .. } | .CreateTable { .. } |
@@ -278,29 +312,33 @@ pub fn nested_query(text: str, move lake: Lake, pool: objstore.Pool, limits: Lim
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let key = lake.nested_pins
+    errdefer { if key != 0 { fail_registration(key) } }
     let parts = sql.split(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
     if parts.len() != 1 && values.len() != 0 { fail said("nested SQL parameters require one statement") }
-    let write: bool = false
+    let steps: Vec<RegistrationStep> = []
     for (offset, part) in parts {
         if nested_step(part)? is .Some(_) {
             if key == 0 { fail said("nested SQL requires a read-only query") }
             if values.len() != 0 { fail .ExtraValues { wanted: 0, given: values.len() } }
-            write = true
+            steps.push(.Write)
             continue
         }
         let (s, wanted) = sql.parse_statement(part) catch { sql.SyntaxError { at, what } => fail syntax_error(text, offset + at, what) }
-        if nested_changes(s, key != 0)? { write = true }
         if wanted != values.len() { let _ = constants_of(values, wanted)? }
+        if registration_control(s, key)? is .Some(step) { steps.push(step) }
+        else { steps.push(if nested_changes(s, key != 0, part)? { .Write } else { .Read }) }
     }
     let most = Limits { whole: true, ..limits.clone() }
-    if !write {
+    if steps.all(|s: RegistrationStep| -> bool { s is .Read }) {
         let own = nested_reader(move lake, pool)
         return nested_batch(text, parts, mut own, pool, most, values)?
     }
     let writer = nested_writer(key)?
     defer writer.release_mutex()
+    let controls = steps.any(|s: RegistrationStep| -> bool { !(s is .Read | .Write) })
     let result = writer.with_mutex(|mut _: ()| -> Result<Answer, Error> {
-        try write_nested(text, parts, key, pool, most, values)
+        if controls { try registration_batch(text, parts, steps, key, pool, most) }
+        else { try write_nested(text, parts, key, pool, most, values) }
     })
     (move result)?
 }
@@ -339,7 +377,15 @@ pub fn nested_describe(text: str, move lake: Lake, pool: objstore.Pool, limits: 
         return native_schema(["Success"], [.Bool], [], mut left)?
     }
     let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
-    let _ = nested_changes(s, active)?
+    if registration_control(s, own.nested_pins)? is .Some(_) {
+        let _ = constants_of(values, wanted)?
+        return native_schema(["Success"], [.Bool], [], mut left)?
+    }
+    // As for extract_sql and nested_query, start at the first token.
+    if s is .Insert { .. } {
+        let parts = sql.split(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+        let _ = nested_changes(s, active, parts[0].1)?
+    } else { let _ = nested_changes(s, active)? }
     let known = constants_of(values, wanted)?
     let filled = own.fill_in(s, text, [], most)?
     own.check_turn(filled, pool)?
@@ -403,6 +449,7 @@ pub fn set_up_local(text: str, mut lake: Lake, pool: objstore.Pool) -> bool
             let limits = lake.limits(Limits {})
             let key = enter_nested(mut lake, pool, limits)?
             defer leave_nested(mut lake, key, pool)
+            if attach_storage_memory(mut lake, text, s)? { return true }
             return set_up(text, mut lake)?
         }
     }

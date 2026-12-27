@@ -3,12 +3,17 @@ namespace engine
 
 /// The generated function list covers DuckDB's names. Also protect the aliases, macros and
 /// special forms that the parser and binder handle before ordinary function lookup.
-pub fn extension_conflict(name: str) -> bool {
+pub fn extension_conflict(name: str, table: Option<bool> = .None) -> bool {
     let n: str = std.text.lower(name)
+    // FROM and expression calls have separate namespaces, even before binding.
+    if table != .Some(false) {
+        for item in table_functions() { if same_name(n, item) { return true } }
+        if n == CHANGES || n is "repeat" | "repeat_row" | "fuse" { return true }
+        if is_file_view(n) || sql.is_json_reader(n) || catalog_view(n) is .Some(_) || n is "duckdb_functions" | "parquet_bloom_probe" { return true }
+        if table == .Some(true) { return false }
+    }
     if n == COLLATE_NAME || n == "bignum_of_all" { return true }
     for item in functions() { if same_name(n, item) { return true } }
-    for item in table_functions() { if same_name(n, item) { return true } }
-    if is_file_view(n) || sql.is_json_reader(n) || catalog_view(n) is .Some(_) || n is "duckdb_functions" | "parquet_bloom_probe" { return true }
     if shape_called(n, 0, .Null) is .Some(_) || macro_named(n) is .Some(_) || list_statistic(n) is .Some(_) || metric_named(n) is .Some(_) { return true }
     if is_aggregate(sql.Call { name: n.clone(), at: 0, args: [] }) || is_user(n) || sql.takes_lambda(n) { return true }
     for s in exec.SPREADS { if n == "array_$s" || n == "list_$s" { return true } }
@@ -39,7 +44,8 @@ priv fn extension_kind(extensions: Vec<extension.Function>, name: str) -> Extens
 priv fn check_extension_call(c: sql.Call, kind: ExtensionKind) fails { exec.Error } {
     if c.over.len() > 0 || c.bare { fail at_error(c.at, "${c.name} isn't a window function") }
     if c.star { fail at_error(c.at, "${c.name} does not take *") }
-    if c.distinct || c.order.len() > 0 || c.ignore is .Some(_) { fail at_error(c.at, "${c.name} takes no DISTINCT, ORDER BY, IGNORE NULLS or RESPECT NULLS") }
+    if c.distinct || c.ignore is .Some(_) { fail at_error(c.at, "${c.name} takes no DISTINCT, IGNORE NULLS or RESPECT NULLS") }
+    if kind == .Scalar && c.order.len() > 0 { fail at_error(c.at, "${c.name} isn't an aggregate, so it takes no ORDER BY") }
     if kind == .Scalar && c.filter.len() > 0 { fail at_error(c.at, "FILTER needs an aggregate and ${c.name} isn't one") }
 }
 
@@ -138,11 +144,7 @@ priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, nam
         } else if args[i].typ == .Null {
             // An untyped NULL prefers ANY, retaining ties among concrete overloads.
             1u64 << 32
-        } else if kind < extension.NESTED { extension_argument_cost(b, args[i], kind)? }
-        else {
-            let .Nested(k) = args[i].typ else { return .None }
-            extension_part_cost(b.shapes[k.to_u64()], 0, f.shapes, kind)?
-        }
+        } else { extension_argument_cost(b, args[i], f, j)? }
         // All 64 wildcard slots together cost less than a widening.
         cost += step
     }
@@ -183,26 +185,24 @@ priv fn resolve_extension(mut b: Binder, name: str, at: u64, table: bool, mut ar
             // SQL NULL has no physical type. Omitted slots also need a valid
             // vector, and remain distinguishable by the presence mask.
             if args[i].typ == .Null { args[i] = exec.Ex.null(.Whole(.I32)) }
-        } else if kind < extension.NESTED { args[i] = extension_argument_cast(mut b, args[i], kind)? }
-        else {
-            let parts: Vec<tabular.Part> = extension_parts(b.extensions[k].shapes, kind)?
-            args[i] = become(mut b, args[i], parts)?
-        }
+        } else { args[i] = extension_argument_cast(mut b, args[i], k, j)? }
     }
     (k, present)
 }
 
-priv fn resolve_scalar_type(mut b: Binder, k: u64, args: Vec<exec.Ex>, mut inputs: extension.Inputs, collation: Option<exec.Type>) -> exec.Type fails { exec.Error } {
-    if b.extensions[k].flags & extension.RESOLVE_SCALAR == 0 { return extension_result(mut b, k, collation)? }
+priv fn resolve_scalar_type(mut b: Binder, k: u64, args: Vec<exec.Ex>, mut inputs: extension.Inputs, collation: Option<exec.Type>) -> (exec.Type, str) fails { exec.Error } {
+    if b.extensions[k].flags & extension.RESOLVE_SCALAR == 0 { return (extension_result(mut b, k, collation)?, "") }
     let f: view extension.Function = b.extensions[k]
     let scan = exec.ExtensionScan { name: f.name.clone(), address: f.address, args: erased_all(args), inputs: std.mem.replace(mut inputs, extension.Inputs {}), columns: [] }
     let schema = exec.resolve_scalar(mut scan, b.shapes)?
     inputs = move scan.inputs
     inputs.result = extension.scalar_result(f, schema, mut inputs.shapes) catch { extension.Error.Message { what } => fail wrong(what) }
+    inputs.result_alias = schema.fields[0].type_alias.clone()
     let kind: u64 = schema.fields[0].kind
-    if kind == 4 { return collation ?? .Text }
-    if kind < extension.NESTED { return exec.extension_type(kind) }
-    whole_type(mut b, extension_parts(schema.shapes, kind)?)
+    let rewrite: str = if f.flags & extension.REWRITE_SCALAR != 0 { schema.fields[0].name.clone() } else { "" }
+    if kind == 4 { return (collation ?? .Text, move rewrite) }
+    if kind < extension.NESTED { return (exec.extension_type(kind), move rewrite) }
+    (whole_type(mut b, extension_parts(schema.shapes, kind)?), move rewrite)
 }
 
 priv fn extension_scalar(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
@@ -213,8 +213,14 @@ priv fn extension_scalar(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Err
     let (k, present) = resolve_extension(mut b, c.name, c.at, false, mut args, names)?
     let collation: Option<exec.Type> = if b.extensions[k].flags & extension.IGNORE_COLLATION != 0 { .None } else { (move original)? }
     let inputs = extension_inputs(b, k, args, present)?
-    let seed: i64 = if b.extensions[k].flags & 2 != 0 { seed_at(mut b, c.at) } else { 0 }
-    let t: exec.Type = resolve_scalar_type(mut b, k, args, mut inputs, collation)?
+    extension_expression_names(b, k, c, names, mut inputs)?
+    if b.extensions[k].flags & extension.STATEMENT_STABLE != 0 { b.has_stable_scalar = true }
+    let seed: i64 = if b.extensions[k].flags & (2 | extension.ORDERED) != 0 { seed_at(mut b, c.at) } else { 0 }
+    let (t, rewrite) = resolve_scalar_type(mut b, k, args, mut inputs, collation)?
+    if rewrite == "/" || rewrite == "//" {
+        if args.len() != 2 { fail wrong("expected two division operands") }
+        return arithmetic(if rewrite == "//" { .IntDiv } else { .Div }, args[0].clone(), args[1].clone())?
+    }
     let f: view extension.Function = b.extensions[k]
     // The last argument is the row mask for CASE and COALESCE, outside the SQL signature.
     args.push(exec.Ex.truth(true))
@@ -233,13 +239,26 @@ priv fn extension_group(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Erro
     let collation: Option<exec.Type> = if b.extensions[k].flags & extension.IGNORE_COLLATION != 0 { .None } else { (move original)? }
     let filter: Vec<exec.Ex> = []
     for e in bind_inner(mut b, c.filter)? { truth(mut b, e)?.conjuncts(mut filter) }
-    let t: exec.Type = extension_result(mut b, k, collation)?
     let inputs = extension_inputs(b, k, args, present)?
+    extension_expression_names(b, k, c, names, mut inputs)?
+    if b.extensions[k].flags & 2 != 0 { inputs.volatile_call = b.columns.len() + 1 }
+    let (t, _) = resolve_scalar_type(mut b, k, args, mut inputs, collation)?
     let kind: exec.AggKind = .Extension((b.extensions[k].address, t))
+    // Keep the sort expressions with the arguments through column pruning, rewrites and FILTER.
+    // Their directions distinguish otherwise identical calls but don't enter the extension signature.
+    let order: Vec<(bool, bool)> = []
+    for o in c.order {
+        refuse_constant(o.expr, "ORDER BY")?
+        let key = bind_inner(mut b, [o.expr.clone()])?
+        args.push(order_of(key[0]))
+        order.push((o.descending, o.nulls_first ?? false))
+    }
     if b.extensions[k].flags & 2 == 0 {
-        for a in b.calls[top].aggs { if a.kind == kind && a.native_args == inputs && a.arg == args && a.filter == filter { return exec.Ex.col(a.id, t) } }
+        for a in b.calls[top].aggs { if a.kind == kind && a.native_args == inputs && a.arg == args && a.rest == order && a.filter == filter { return exec.Ex.col(a.id, t) } }
     }
     let id: u64 = new_column(mut b, c.name, t)
-    b.calls[top].aggs.push(exec.Agg { id: id, kind: kind, arg: move args, native_args: move inputs, distinct: false, filter: move filter })
+    if inputs.result_alias.len() > 0 { b.cast_aliases.insert(id, inputs.result_alias.clone()) }
+    else if b.extensions[k].result_alias.len() > 0 { b.cast_aliases.insert(id, b.extensions[k].result_alias.clone()) }
+    b.calls[top].aggs.push(exec.Agg { id: id, kind: kind, arg: move args, native_args: move inputs, rest: move order, distinct: false, filter: move filter })
     exec.Ex.col(id, t)
 }

@@ -7,6 +7,7 @@ from check_v1 import package
 
 
 def queries(run):
+    run("select stable_rows(seq) as a, stable_array_rows(seq) as b from stable_rows(1)", [(42, 42)])
     run("select * from stable_rows(1 + 2) order by seq", [(0,), (1,), (2,)])
     run("select seq from stable_rows(null::bigint)", [])
     run("prepare p as select renamed from stable_rows($1, heading := $2) order by renamed; "
@@ -40,6 +41,11 @@ def checks(binary, bridge, include, folder):
 
     run = cli(binary, f"{bridge}={path}", lifecycle=("v1 table", "v1 array"))
     queries(run)
+    run("select duck_table_v1.stem(123::bigint)", [(42,)])
+    run("select schema_name, function_type, parameters[2] as p, parameter_types[1] as t, "
+        "parameter_types[3] as nested, return_type, stability, has_side_effects from duckdb_functions() "
+        "where extension_name='duck_table_v1' and function_name='stable_rows' and function_type='table'",
+        [("main", "table", "heading", "BIGINT", "BIGINT[]", None, None, None)])
     run("select seq from stable_array_rows(1, pair=[3::bigint,4])", [(0,)])
     run("select seq from stable_array_rows(1, pair=[3::bigint])", error="out-of-range DuckDB function argument")
     # The host rebinds before scanning. Reject a change inside the struct

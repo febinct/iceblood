@@ -1,117 +1,32 @@
 #include "copy.hpp"
+#include "copy_rewrite.hpp"
 #include "aliases.hpp"
 #include "casts.hpp"
-#include "catalog.hpp"
+#include "config_services.hpp"
 #include "connection.hpp"
 #include "context.hpp"
 #include "paths.hpp"
-#include "table_callbacks.hpp"
 #include "vectors.hpp"
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
 #include <system_error>
+#include <unordered_set>
+#include <variant>
 
 namespace ibcpp {
-namespace {
-using tables::Owned;
-using tables::State;
-using tables::Types;
-using Columns = std::vector<std::string>;
-using Options = Names<std::vector<Value>>;
-
-// The host supplies bound scalar options and a resolved file name. Neither
-// direction has parsed expressions or a query tree in the native COPY ABI.
-struct Info {
-    virtual ~Info() = default;
-    virtual void serialize(void *) const { throw std::runtime_error("cannot serialize C++ COPY info"); }
-    uint8_t kind = 2;
-    Columns selected;
-    bool from = false;
-    std::string format;
-    bool auto_format = false;
-    void *path_expr = nullptr;
-    std::string path;
-    Names<Owned> parsed;
-    Options options;
-    void *query = nullptr;
-    Columns qualified{"main", ""};
-    std::string empty;
-};
-static_assert(sizeof(Info) == 304);
-
-struct WriteInput {
-    const Info &info;
-    std::shared_ptr<void> data;
-    std::string extension;
-};
-struct ReadInput {
-    const Info &info;
-    void *table;
-};
-struct Option {
-    LogicalType type;
-    int mode;
-};
-struct OptionsInput {
-    Names<Option> &options;
-};
-struct SelectInput {
-    void *client;
-    Options &options;
-    std::vector<std::unique_ptr<void, Destroy>> columns;
-    uint8_t mode = 0; // COPY_TO_FILE
-};
-
-// CreateCopyFunctionInfo embeds its CopyFunction at the end of CreateInfo.
-// Use its virtual Copy for ownership, including a private mutable table
-// declaration for each FROM bind. Never retain the loader's object.
-constexpr size_t callbacks = 320 + 128;
-struct Format {
-    void *plan;
-    decltype(SelectInput::columns) (*select)(SelectInput &);
-    Owned (*bind)(void *, WriteInput &, const Columns &, const Types &);
-    void (*options)(void *, OptionsInput &);
-    Owned (*local)(void *, State *);
-    Owned (*global)(void *, State *, const std::string &);
-    void *statistics;
-    void (*sink)(void *, State *, State *, State *, void *);
-    void (*combine)(void *, State *, State *, State *);
-    void (*finalize)(void *, State *, State *);
-    void *mode, *init_operator, *propagate, *prepare, *flush, *file_size, *batch_size, *serialize, *deserialize;
-    Owned (*read)(void *, ReadInput &, Columns &, Types &);
-    std::byte table[496];
-    std::string extension;
-    std::shared_ptr<void> data;
-
-    const char *write_error() const {
-        if (plan) return "C++ COPY TO requires a plan rewrite";
-        if (init_operator) return "C++ COPY TO requires a physical operator";
-        if (bind && local && global && sink && combine && finalize) return nullptr;
-        if (prepare || flush) return "C++ COPY TO requires a prepared batch writer";
-        return "missing C++ COPY TO callbacks";
-    }
-};
-static_assert(offsetof(Format, read) == 152 && offsetof(Format, table) == 160 && sizeof(Format) == 704);
-
-Owned clone(const void *info) {
-    using Copy = Owned (*)(const void *);
-    auto result = at<Copy>(at<void *>(info), 3 * sizeof(void *))(info);
-    if (!result || at<uint8_t>(result.get(), 9) != 29) throw std::runtime_error("invalid C++ COPY declaration");
-    return result;
-}
-
-void bind_options(Info &info, const Format &format, const ib_copy &spec, void *client) {
+namespace copy {
+void validate_options(Info &info, const Format &format, void *client) {
     Names<Option> declared;
     if (format.options) {
         OptionsInput input{declared};
         format.options(client, input);
     }
     Module types;
-    for (size_t i = 0; i < spec.option_count; ++i) {
-        const auto &field = spec.options[i];
-        std::string name(field.name);
-        auto value = make_value(types, spec.values[i]);
+    for (auto &[name, values] : info.options) {
+        if (values.size() != 1 || values.front().is_null)
+            throw std::runtime_error("expected one non-null C++ COPY option: " + name);
+        auto &value = values.front();
         if (format.options) {
             auto it = declared.find(name);
             if (it == declared.end()) throw std::runtime_error("unknown C++ COPY option " + name);
@@ -127,9 +42,31 @@ void bind_options(Info &info, const Format &format, const ib_copy &spec, void *c
                 value = q.value(0, 0);
             }
         }
+        if (value.is_null) throw std::runtime_error("null C++ COPY option: " + name);
+    }
+}
+}
+
+namespace {
+using namespace copy;
+
+Owned clone(const void *info) {
+    using Copy = Owned (*)(const void *);
+    auto result = at<Copy>(at<void *>(info), 3 * sizeof(void *))(info);
+    if (!result || at<uint8_t>(result.get(), 9) != 29) throw std::runtime_error("invalid C++ COPY declaration");
+    return result;
+}
+
+void bind_options(Info &info, const Format &format, const ib_copy &spec, void *client) {
+    Module types;
+    for (size_t i = 0; i < spec.option_count; ++i) {
+        const auto &field = spec.options[i];
+        std::string name(field.name);
+        auto value = make_value(types, spec.values[i]);
         if (value.is_null || !info.options.emplace(name, std::vector<Value>{value}).second)
             throw std::runtime_error("null or duplicate C++ COPY option: " + name);
     }
+    validate_options(info, format, client);
 }
 
 // A writer may require exclusive creation or derive metadata from the
@@ -181,24 +118,341 @@ struct StagedFile {
     }
 };
 
+// The package scans an immutable, in-memory ColumnDataCollection. Each
+// vector is a page of 2048 lanes followed by its validity bitmap. A
+// variable-length child may span pages; child indexes refer to the first.
+// Only shared owners have private trailing storage: the package can move
+// the collection out of prepare() and destroy it with its own destructor.
+using Index = std::optional<uint64_t>;
+struct Block {
+    uint32_t size, capacity;
+    std::shared_ptr<void> handle;
+    std::weak_ptr<void> weak;
+};
+struct Pages {
+    uint8_t kind = 1; // IN_MEMORY_ALLOCATOR
+    Allocator *alloc = allocator();
+    std::vector<Block> blocks;
+    std::vector<void *> external;
+    bool shared = false;
+    std::mutex lock;
+    uint64_t bytes = 0;
+    Index partition;
+    std::byte unmanaged[48]{}; // No database or result set attached.
+    std::vector<std::unique_ptr<uint64_t[]>> pages;
+
+    uint64_t *allocate(size_t words) {
+        auto size = static_cast<uint32_t>(words * 8);
+        bytes += size;
+        blocks.push_back({size, size, {}, {}});
+        return pages.emplace_back(std::make_unique<uint64_t[]>(words)).get();
+    }
+};
+struct StringBlock {
+    Allocator *alloc = allocator();
+    std::unique_ptr<char[]> data;
+    uint64_t size, used, capacity;
+    StringBlock *next = nullptr, *previous = nullptr;
+    explicit StringBlock(uint64_t n) : data(new char[n]), size(n), used(n), capacity(n) {}
+};
+static_assert(sizeof(StringBlock) == 56);
+struct Heap {
+    Allocator *alloc = allocator();
+    uint64_t capacity = 2048;
+    StringBlock *head = nullptr, *tail = nullptr;
+    Allocator arena = *alloc;
+    uint64_t bytes = 0;
+    std::vector<std::unique_ptr<StringBlock>> blocks;
+
+    // A scan can retain this heap after the input vectors and collection
+    // are released. SizeInBytes walks the arena chain, AllocationSize reads
+    // its cached byte count.
+    void copy_strings(uint64_t *lanes, const uint64_t *validity, uint64_t count) {
+        auto length = [&](uint64_t i) {
+            return ((validity[i / 64] >> (i % 64)) & 1) ? static_cast<uint32_t>(lanes[2 * i]) : 0U;
+        };
+        uint64_t total = 0;
+        for (uint64_t i = 0; i < count; ++i)
+            if (auto n = length(i); n > 12) total += n;
+        if (!total) return;
+        auto block = blocks.emplace_back(std::make_unique<StringBlock>(total)).get();
+        block->next = head;
+        if (head) head->previous = block;
+        else tail = block;
+        head = block;
+        bytes += total;
+        auto out = block->data.get();
+        for (uint64_t i = 0; i < count; ++i) {
+            auto n = length(i);
+            if (n <= 12) continue;
+            auto &address = lanes[2 * i + 1];
+            std::memcpy(out, reinterpret_cast<const char *>(address), n);
+            address = reinterpret_cast<uintptr_t>(out);
+            out += n;
+        }
+    }
+};
+struct Page {
+    void *data = nullptr; // In-memory block ID and offset encode the pointer.
+    uint16_t count = 0;
+    std::vector<void *> swizzles;
+    uint64_t children = UINT64_MAX, next = UINT64_MAX;
+};
+struct Chunk200 {
+    std::vector<uint64_t> columns;
+    std::unordered_set<uint32_t> blocks;
+    uint16_t count;
+    Index bytes;
+};
+struct Chunk201 {
+    std::vector<uint64_t> columns, sizes;
+    std::unordered_set<uint32_t> blocks;
+    uint16_t count;
+    Index bytes;
+};
+static_assert(sizeof(Block) == 40 && sizeof(Page) == 56 && sizeof(Index) == 16);
+static_assert(sizeof(Chunk200) == 104 && sizeof(Chunk201) == 128);
+
+template<class Meta> struct Segment {
+    std::shared_ptr<Pages> storage;
+    uint64_t bytes = 0, previous = 0;
+    Types types;
+    uint64_t count = 0;
+    std::vector<Meta> chunks;
+    std::vector<Page> pages;
+    std::vector<uint64_t> children;
+    std::shared_ptr<Heap> heap = std::make_shared<Heap>();
+
+    uint64_t append_column(const void *column) {
+        const auto view = flat_column(column);
+        const auto first = pages.size();
+        constexpr uint64_t capacity = 2048;
+        const auto words = view.width * capacity / 8;
+        // Even an empty LIST has a child index, with zero entries.
+        for (uint64_t offset = 0; !offset || offset < view.count; offset += capacity) {
+            auto n = std::min(capacity, view.count - offset);
+            if (offset) pages.back().next = pages.size();
+            auto &page = pages.emplace_back();
+            auto lanes = storage->allocate(words + capacity / 64);
+            page.data = lanes;
+            page.count = n;
+            if (n && view.width)
+                std::memcpy(lanes, static_cast<const char *>(view.data) + offset * view.width, n * view.width);
+            std::fill_n(lanes + words, capacity / 64, UINT64_MAX);
+            if (n && view.validity)
+                std::copy_n(view.validity + offset / 64, (n + 63) / 64, lanes + words);
+            if (at<LogicalType>(column).physical() == 200) heap->copy_strings(lanes, lanes + words, n);
+        }
+        if (!view.children.empty()) {
+            auto base = children.size();
+            pages[first].children = base;
+            children.resize(base + view.children.size());
+            for (size_t i = 0; i < view.children.size(); ++i)
+                children[base + i] = append_column(view.children[i]);
+        }
+        return first;
+    }
+
+    void append(Chunk &input) {
+        auto &chunk = chunks.emplace_back();
+        chunk.count = input.size();
+        previous = bytes;
+        for (size_t col = 0; col < types.size(); ++col) {
+            chunk.columns.push_back(append_column(input.vector(col)));
+            auto total = storage->bytes + heap->bytes;
+            if constexpr (std::is_same_v<Meta, Chunk201>) chunk.sizes.push_back(total - bytes);
+            bytes = total;
+        }
+        chunk.bytes = bytes - previous;
+        count += chunk.count;
+    }
+};
+template<class Meta> struct Collection {
+    std::shared_ptr<Pages> storage = std::make_shared<Pages>();
+    Types types;
+    uint64_t count = 0;
+    std::vector<std::unique_ptr<Segment<Meta>>> segments;
+    std::vector<void *> append_functions;
+    bool sealed = true;
+    Index partition;
+
+    explicit Collection(const Types &schema) : types(schema) {
+        auto &segment = segments.emplace_back(std::make_unique<Segment<Meta>>());
+        segment->storage = storage;
+        segment->types = types;
+    }
+};
+static_assert(sizeof(Segment<Chunk200>) == 152 && sizeof(Collection<Chunk201>) == 120);
+using Pending = std::variant<std::unique_ptr<Collection<Chunk200>>, std::unique_ptr<Collection<Chunk201>>>;
+
+// initialize_operator can retain a read-only reference to the COPY node.
+// Preserve its result, input schema, staged path and single-file settings.
+// 2.0.1 added query columns, partition statistics and batch rotation.
+struct PartitionInfo {
+    bool index = false;
+    Index size;
+    std::vector<uint64_t> columns;
+};
+
+struct Physical {
+    virtual ~Physical() = default;
+    virtual std::string name() const { return kind == 16 ? "BATCH_COPY_TO_FILE" : "COPY_TO_FILE"; }
+    // Keep every slot of the 2.0 physical ABI. A package can inspect
+    // scheduling metadata, but cannot execute a second physical pipeline.
+    [[noreturn]] static void unsupported() {
+        throw std::runtime_error("unsupported C++ COPY physical operator operation");
+    }
+    virtual void parameters() const { unsupported(); }
+    virtual void render() const { unsupported(); }
+    virtual void get_children() const { unsupported(); }
+    virtual bool equals(const Physical &) const { return false; }
+    virtual void output_chunk() const { unsupported(); }
+    virtual void verify() { unsupported(); }
+    virtual void operator_state() const { unsupported(); }
+    virtual void global_operator_state() const { unsupported(); }
+    virtual void reset_operator() const { unsupported(); }
+    virtual void execute() const { unsupported(); }
+    virtual void final_execute() const { unsupported(); }
+    virtual void finalize_operator() const { unsupported(); }
+    virtual bool parallel_operator() const { return false; }
+    virtual uint8_t external_input() const { return kind == 16; }
+    virtual uint8_t external_input_cost() const { return 0; }
+    virtual uint8_t consumption() const { return 0; }
+    virtual bool needs_final_execute() const { return false; }
+    virtual bool needs_finalize() const { return false; }
+    virtual uint8_t order() const { return 1; }
+    virtual void local_source() const { unsupported(); }
+    virtual void global_source() const { unsupported(); }
+    virtual void partitioned_source() const { unsupported(); }
+    virtual void get_data() const { unsupported(); }
+    virtual void partition_data() const { unsupported(); }
+    virtual bool is_source() const { return true; }
+    virtual bool parallel_source() const { return false; }
+    virtual bool source_tasks() const { return false; }
+    virtual uint8_t source_parallelism() const { return 0; }
+    virtual bool supports_partitioning(const PartitionInfo &info) const { return !info.index && info.columns.empty(); }
+    virtual uint8_t source_order() const { return 1; }
+    virtual void progress() const { unsupported(); }
+    virtual void source_finished() const { unsupported(); }
+    virtual void sink_progress() const { unsupported(); }
+    virtual void sink_rows() const { unsupported(); }
+    virtual void combine() const { unsupported(); }
+    virtual void prepare_finalize() const { unsupported(); }
+    virtual void finalize() const { unsupported(); }
+    virtual void next_batch() const { unsupported(); }
+    virtual void update_batch_index() const { unsupported(); }
+    virtual void local_sink() const { unsupported(); }
+    virtual void global_sink() const { unsupported(); }
+    virtual bool is_sink() const { return true; }
+    virtual bool parallel_sink() const { return true; }
+    virtual PartitionInfo required() const { return {}; }
+    virtual bool sink_order_dependent() const { return kind == 15; }
+    virtual void sources() const { unsupported(); }
+    virtual void build_pipelines() { unsupported(); }
+
+    void *arena = nullptr, *head = nullptr, *tail = nullptr;
+    uint64_t children = 0;
+    uint8_t kind;
+    Types result;
+    uint64_t estimate = 1;
+    void *sink = nullptr, *op = nullptr;
+    std::mutex lock;
+    alignas(8) std::byte function[128 + sizeof(Format)];
+    State *bind;
+
+    Physical(const Module &module, const Format &format, State *state, bool batch)
+        : kind(batch ? 16 : 15), result{make_type(module, IB_BIGINT)}, bind(state) {
+        // Borrow the registered function, including its polymorphic base.
+        std::memcpy(function, reinterpret_cast<const std::byte *>(&format) - 128, sizeof(function));
+    }
+};
+static_assert(sizeof(Physical) == 984);
+struct Ordinary {
+    Columns names;
+    Types types;
+    std::string path;
+    std::vector<void *> pattern;
+    std::string extension;
+    bool parallel = false, per_thread = false;
+    Index size, bytes, batches, file_bytes;
+    bool temporary = false;
+    uint8_t overwrite = 0, result = 0;
+    bool write_empty_200 = true;
+};
+struct Partitions {
+    std::vector<uint64_t> columns;
+    bool partitioned = false, write_columns = true, hive = true;
+    void *expression = nullptr;
+};
+struct BatchOutput {
+    std::string path;
+    bool temporary = false;
+    uint8_t result = 0;
+    bool write_empty_200 = true;
+};
+// In 2.0.0 write_empty_file occupies the byte after the result mode.
+struct Regular200 : Physical {
+    using Physical::Physical;
+    Ordinary output;
+    bool parallel_sink() const override { return output.parallel; }
+    Partitions partitions;
+    std::vector<void *> order;
+};
+struct Regular201 : Physical {
+    using Physical::Physical;
+    Ordinary output;
+    bool parallel_sink() const override { return output.parallel; }
+    Columns names;
+    Types types;
+    bool write_empty = true;
+    Partitions partitions;
+    std::vector<void *> statistics, order;
+};
+struct Batch200 : Physical {
+    using Physical::Physical;
+    BatchOutput output;
+    PartitionInfo required() const override { return {true, size.value_or(122880), {}}; }
+    Index size, bytes;
+};
+struct Batch201 : Physical {
+    using Physical::Physical;
+    BatchOutput output;
+    PartitionInfo required() const override { return {true, size.value_or(122880), {}}; }
+    Columns names;
+    Types types;
+    bool write_empty = true;
+    Index size, bytes, batches, file_bytes;
+    uint8_t overwrite = 0;
+    std::vector<void *> pattern;
+    std::string extension;
+};
+static_assert(sizeof(Ordinary) == 216 && sizeof(Partitions) == 40);
+
 struct Cursor {
     Module &module;
     Context context;
-    const Format &format;
+    const Format &source;
+    const Format *writer = nullptr;
     Info info;
     std::vector<uint64_t> tags;
     Types types;
     Columns names;
     std::vector<size_t> projection;
     StagedFile file; // Outlives every callback that can hold an open handle.
+    copy::Projection transform;
+    bool prepared = false;
+    Index target;
+    Pending pending;
+    std::unique_ptr<Physical> physical;
     Owned reader, bind, global, local;
     tables::Scan scan = nullptr;
     std::unique_ptr<Chunk> output;
     size_t offset = 0;
-    bool eof = false, finished = false;
+    uint64_t buffered = 0;
+    bool eof = false, finished = false, failed = false;
 
     explicit Cursor(const Function &fn)
-        : module(*fn.module), context(module), format(at<Format>(fn.definition.get(), callbacks)) {}
+        : module(*fn.module), context(module), source(at<Format>(fn.definition.get(), callbacks)) {}
 
     ~Cursor() {
         if (!finished) context.fail("C++ COPY canceled");
@@ -209,9 +463,9 @@ struct Cursor {
         info.path = spec.path;
         info.format = fn.name;
         if (info.from) {
-            if (!format.read) throw std::runtime_error("missing C++ COPY FROM callback");
-        } else if (auto error = format.write_error()) throw std::runtime_error(error);
-        bind_options(info, format, spec, context.client());
+            if (!source.read) throw std::runtime_error("missing C++ COPY FROM callback");
+        } else if (auto error = source.write_error()) throw std::runtime_error(error);
+        bind_options(info, source, spec, context.client());
 
         // Nested IDs refer only to this COPY schema. Materialize each
         // logical type while the borrowed descriptor array is still live.
@@ -229,7 +483,7 @@ struct Cursor {
             ReadInput input{info, table};
             info.selected = names;
             auto expected = types;
-            bind = format.read(context.client(), input, names, expected);
+            bind = source.read(context.client(), input, names, expected);
             if (types != expected || names.size() != types.size())
                 throw std::runtime_error("C++ COPY FROM changed the target schema");
             const auto &tf = at<tables::Behavior>(table, tables::behavior_offset);
@@ -245,6 +499,11 @@ struct Cursor {
             }
             return;
         }
+        const auto &format = source.plan ? copy::rewrite(module, context.client(), source, info, names, types, transform) : source;
+        if (format.plan) throw std::runtime_error("unresolved C++ COPY TO rewrite");
+        if (auto error = format.write_error()) throw std::runtime_error(error);
+        writer = &format;
+        if (format.select && transform) throw std::runtime_error("unsupported chained C++ COPY TO projection");
         if (format.select) project(*fn.module);
         Names<size_t> seen;
         for (auto &name : names) {
@@ -259,17 +518,49 @@ struct Cursor {
         WriteInput input{info, format.data, format.extension};
         bind = format.bind(context.client(), input, names, types);
         if (!bind) throw std::runtime_error("null C++ COPY TO bind data");
+        if (format.batch_size) target = format.batch_size(context.client(), bind.get());
+        // The physical operator mode and the writer protocol are independent.
+        // Regular and parallel operators also prefer prepare/flush when present.
+        auto mode = format.mode ? format.mode(true, !format.ordinary()) : 0;
+        prepared = bool(format.prepare);
+        if (mode < 0 || mode > 2 || (mode == 2 && !format.prepare))
+            throw std::runtime_error("invalid C++ COPY TO execution mode");
         global = format.global(context.client(), bind.get(), info.path);
         if (!global) throw std::runtime_error("null C++ COPY TO global state");
-        local = format.local(context.execution(), bind.get());
-        if (!local) throw std::runtime_error("null C++ COPY TO local state");
+        if (format.init_operator) {
+            if (module.version == "v2.0.1") init_operator<Regular201, Batch201>(mode, input.extension);
+            else init_operator<Regular200, Batch200>(mode, input.extension);
+            format.init_operator(global.get(), physical.get());
+        }
+        if (prepared && module.version == "v2.0.1") pending.emplace<1>();
+        // A batch operator retains its local state through the last flush.
+        if (mode == 2 && format.local) local = format.local(context.execution(), bind.get());
+    }
+
+    template<class Regular, class Batch> void init_operator(int mode, const std::string &extension) {
+        if (mode == 2) {
+            auto node = std::make_unique<Batch>(module, *writer, bind.get(), true);
+            node->output.path = info.path;
+            node->size = target;
+            if constexpr (std::is_same_v<Batch, Batch201>) node->extension = extension;
+            physical = std::move(node);
+        } else {
+            auto node = std::make_unique<Regular>(module, *writer, bind.get(), false);
+            node->output.names = names;
+            node->output.types = types;
+            node->output.path = info.path;
+            node->output.extension = extension;
+            node->output.parallel = mode == 1;
+            node->output.size = target;
+            physical = std::move(node);
+        }
     }
 
     void project(const Module &m) {
         SelectInput input{context.client(), info.options, {}};
         for (size_t i = 0; i < names.size(); ++i)
             input.columns.push_back(make_column_ref(m, types[i], i, names[i]));
-        auto result = format.select(input);
+        auto result = writer->select(input);
         if (result.empty()) return;
         Columns labels;
         Types selected;
@@ -294,8 +585,48 @@ struct Cursor {
             if (call.args[i].type != tags[i]) throw std::runtime_error("C++ COPY TO column type changed");
         std::vector<ib_vector> columns;
         for (auto i : projection) columns.push_back(call.args[i]);
-        Chunk chunk(module, columns.empty() ? call.args : columns.data(), types.size(), call.count, 0, 0, &types);
-        format.sink(context.execution(), bind.get(), global.get(), local.get(), chunk.chunk());
+        auto chunk = transform ? transform(call)
+                               : std::make_unique<Chunk>(module, columns.empty() ? call.args : columns.data(),
+                                                         types.size(), call.count, 0, 0, &types);
+        if (!chunk || chunk->size() != call.count) throw std::runtime_error("invalid C++ COPY TO projection size");
+        if (!call.count) return;
+        if (!prepared) {
+            // One local state per nonempty legacy batch. Sink chunks as
+            // they arrive instead of materializing a second copy.
+            if (!local) {
+                local = writer->local(context.execution(), bind.get());
+                if (!local) throw std::runtime_error("null C++ COPY TO local state");
+            }
+            writer->sink(context.execution(), bind.get(), global.get(), local.get(), chunk->chunk());
+            buffered += call.count;
+            if (!target || buffered >= *target) combine();
+            return;
+        }
+        std::visit([&](auto &collection) {
+            using Batch = typename std::decay_t<decltype(collection)>::element_type;
+            if (!collection) collection = std::make_unique<Batch>(types);
+            auto &segment = *collection->segments.front();
+            segment.append(*chunk);
+            collection->count = segment.count;
+            // Desired row count is a hint, checked at vector boundaries.
+            // Bound the pending collection even for large strings or lists.
+            if (!target || segment.count >= *target || segment.bytes >= (64ULL << 20)) flush(collection);
+        }, pending);
+    }
+
+    void combine() {
+        if (!local) return;
+        writer->combine(context.execution(), bind.get(), global.get(), local.get());
+        local.reset();
+        buffered = 0;
+    }
+
+    template<class Batch> void flush(std::unique_ptr<Batch> &pending_batch) {
+        if (!pending_batch) return;
+        auto input = std::move(pending_batch);
+        auto batch = writer->prepare(context.client(), bind.get(), global.get(), &input);
+        if (!batch) throw std::runtime_error("null C++ COPY TO prepared batch");
+        writer->flush(context.client(), bind.get(), global.get(), batch.get());
     }
 
     void read(ib_call &call) {
@@ -324,11 +655,18 @@ struct Cursor {
 
     void finish() {
         if (!info.from) {
-            format.combine(context.execution(), bind.get(), global.get(), local.get());
+            const auto before = private_query_attempts();
+            if (prepared) std::visit([&](auto &batch) { flush(batch); }, pending);
+            else combine();
             local.reset();
-            format.finalize(context.client(), bind.get(), global.get());
+            writer->finalize(context.client(), bind.get(), global.get());
             global.reset();
             bind.reset();
+            transform = {};
+            // The worker's normal post-dispatch check comes too late to
+            // prevent publication if a callback swallowed the exception.
+            if (private_query_attempts() != before)
+                throw std::runtime_error("private DuckDB query execution is unsupported");
             file.publish();
         }
         finished = true;
@@ -351,11 +689,20 @@ template<bool finish> int32_t step(ib_call *call) {
     auto &cursor = **static_cast<Cursor **>(call->state);
     auto status = guarded(call, [&] {
         if (cursor.finished) throw std::runtime_error("C++ COPY already finalized");
+        if (cursor.failed) throw std::runtime_error("C++ COPY already failed");
         if (finish) cursor.finish();
-        else if (cursor.info.from) cursor.read(*call);
-        else cursor.write(*call);
+        else {
+            auto before = private_query_attempts();
+            if (cursor.info.from) cursor.read(*call);
+            else cursor.write(*call);
+            if (private_query_attempts() != before)
+                throw std::runtime_error("private DuckDB query execution is unsupported");
+        }
     });
-    if (!status) cursor.context.fail(call->error);
+    if (!status) {
+        cursor.failed = true;
+        cursor.context.fail(call->error);
+    }
     return status;
 }
 
@@ -392,7 +739,7 @@ void publish_copies(Module &m) {
             continue;
         }
         const auto &format = at<Format>(definition.get(), callbacks);
-        if (auto error = format.write_error()) {
+        if (auto error = format.plan ? copy::rewrite_error(m, name) : format.write_error()) {
             if (!format.read || format.plan || format.bind || format.sink || format.prepare) m.skip(name, error);
             if (!format.read) continue;
         }

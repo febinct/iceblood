@@ -2,6 +2,24 @@
 /// statements, including prepared plans and queries interrupted by a signal.
 namespace iceblood
 
+/// A later package must move its entire overload set together when one
+/// signature conflicts. Keep expression and table lookups independent.
+priv fn qualified_overloads(m: extension.Module, previous: Vec<extension.Function>) -> Vec<(str, bool)> {
+    let sets: Vec<(str, bool)> = []
+    if previous.len() == 0 { return sets }
+    for f in m.functions {
+        if !f.sql_function() || f.flags & extension.QUALIFY_ON_CONFLICT == 0 || f.name.contains(".") { continue }
+        for old in previous {
+            if f.name == old.name && old.sql_function() && old.is_table() == f.is_table()
+                && (f.aggregate != old.aggregate || extension.same_signature(f, old)) {
+                sets.push((f.name.clone(), f.is_table()))
+                break
+            }
+        }
+    }
+    move sets
+}
+
 priv fn register_extensions(mut a: Args, mut modules: Vec<extension.Module>, q: std.sync.Channel<extension.Request>, workers: u64)
     needs { extension.Loader, NestedCallbacks, std.Unsafe, std.sys.Stdio } fails { extension.Error }
 {
@@ -10,11 +28,14 @@ priv fn register_extensions(mut a: Args, mut modules: Vec<extension.Module>, q: 
             NestedCallbacks.extract().raw(), NestedCallbacks.query_params().raw(), NestedCallbacks.describe_params().raw(), NestedCallbacks.query_plan().raw(), NestedCallbacks.describe_plan().raw())?
         let i = modules.len()
         modules.push(move m)
+        engine.check_registration(a.start.nested) catch { e => fail .Message { what: engine.reason(e) } }
         for j in 0..i {
             if std.text.lower(modules[j].name) == std.text.lower(modules[i].name) {
                 fail .Message { what: "duplicate extension ${modules[i].name}" }
             }
         }
+        let qualifier = std.text.ascii_lower_str(modules[i].name)
+        let collisions = qualified_overloads(modules[i], a.start.extensions)
         for f in modules[i].functions {
             if f.copy && f.name is "parquet" | "csv" | "json" | "geojson" | "geojsonl" | "blob" {
                 fail .Message { what: "COPY format ${f.name} conflicts with a built-in" }
@@ -23,9 +44,23 @@ priv fn register_extensions(mut a: Args, mut modules: Vec<extension.Module>, q: 
                 std.sys.Stdio.eprintln("DuckDB partial: ${modules[i].name}: ${f.name}: setting belongs to Iceblood")
                 continue
             }
-            if f.sql_function() && engine.extension_conflict(f.name) { fail .Message { what: "extension function ${f.name} conflicts with a built-in" } }
+            let name = f.name.clone()
+            if f.sql_function() && (engine.extension_conflict(f.name, .Some(f.is_table()))
+                || collisions.any(|pair: (str, bool)| -> bool { pair.0 == f.name && pair.1 == f.is_table() })) {
+                if f.flags & extension.QUALIFY_ON_CONFLICT == 0 { fail .Message { what: "extension function ${f.name} conflicts with a built-in" } }
+                if !extension.function_schema(qualifier) {
+                    std.sys.Stdio.eprintln("DuckDB partial: ${modules[i].name}: ${f.name}: conflicting name without a usable package qualifier")
+                    continue
+                }
+                name = "$qualifier.${f.name}"
+                // A package may export the same definition both under its
+                // schema and through its search path. Keep its explicit entry.
+                if modules[i].functions.any(|explicit: extension.Function| -> bool {
+                    explicit.name == name && explicit.is_table() == f.is_table() && explicit.aggregate == f.aggregate && extension.same_signature(explicit, f)
+                }) { continue }
+            }
             for old in a.start.extensions {
-                if f.name != old.name { continue }
+                if name != old.name { continue }
                 if f.setting && old.setting { fail .Message { what: "duplicate extension setting ${f.name}" } }
                 if f.copy && old.copy { fail .Message { what: "duplicate COPY format ${f.name}" } }
                 if !f.sql_function() || !old.sql_function() { continue }
@@ -34,7 +69,10 @@ priv fn register_extensions(mut a: Args, mut modules: Vec<extension.Module>, q: 
                     fail .Message { what: "duplicate extension function ${f.name}" }
                 }
             }
-            a.start.extensions.push(extension.bind(q, f, workers)?)
+            let bound = extension.bind(q, f, workers)?
+            bound.name = move name
+            bound.extension_name = modules[i].name.clone()
+            a.start.extensions.push(move bound)
         }
     }
 }

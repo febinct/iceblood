@@ -47,17 +47,88 @@ priv fn end_storage(l: Lake, handles: Vec<str>, failed: bool = false) fails { Er
     if move problem is .Some(e) { fail e }
 }
 
-priv fn attach_storage(mut l: Lake, text: str, place: str, name: str, settings: Vec<sql.Setting>, replace: bool, absent: bool) -> bool
+/// An explicit TYPE owns its entire path. A type inferred from a prefix
+/// receives the rest of the path, but still sees the original in AttachOptions.
+priv fn storage_target(text: str, original: str, settings: Vec<sql.Setting>) -> Option<(str, str)> needs { std.sys.Env } fails { Error } {
+    let explicit: Option<str> = .None
+    for s in settings {
+        if s.name != "type" { continue }
+        if explicit is .Some(_) { fail said("duplicate storage TYPE") }
+        let value = text_of(s) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+        explicit = .Some(std.text.lower(value))
+    }
+    if move explicit is .Some(typ) {
+        if typ is "" | "iceberg" || source_called("read_$typ") is .Some(_) { return .None }
+        return .Some((move typ, original.clone()))
+    }
+    let colon = original.find(":") ?? return .None
+    if colon < 2 || original[colon..].starts_with("://") { return .None }
+    for c in std.bytes.of_str(original[0..colon]) {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { return .None }
+    }
+    let typ = std.text.lower(original[0..colon])
+    if typ == "iceberg" { return .None }
+    .Some((move typ, original[colon + 1..].clone()))
+}
+
+/// Registrations with no attach/manager pair delegate to native storage.
+/// Only session databases have an equivalent native format in Iceblood.
+priv fn attach_storage_memory(mut l: Lake, text: str, step: sql.SessionStep) -> bool
+    needs { std.sys.Fs, std.sys.Env, objstore.Host } fails { Error }
+{
+    let .Attach { place, name, settings, replace, absent, .. } = step else { return false }
+    if !place.ends_with(":memory:") || !has_extension_hook(l.extensions, "storage") { return false }
+    let .Some((typ, path)) = storage_target(text, place, settings)? else { return false }
+    if path != ":memory:" { return false }
+    let found = extension_hook(l.extensions, .Storage, "find", typ, "") catch { e => fail located("", e) }
+    if found != .Some("native") { return false }
+    if l.in_turn() { fail said("catalogs and secrets can't change inside a transaction: COMMIT or ROLLBACK first") }
+    if !l.follows { fail said("a server keeps no databases for its clients") }
+    may_open(l)?
+    check_external_path(l, path)?
+    for s in settings {
+        if s.name == "type" { continue }
+        if !(s.name is "read_only" | "readonly" | "read_write" | "readwrite") {
+            fail said("a database in memory has no setting ${std.text.upper(s.name)}")
+        }
+        let value = text_of(s) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+        let enabled = is_true(value, s.at) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+        if enabled == (s.name is "read_only" | "readonly") { fail said("a database in memory starts empty, so it can't be READ_ONLY") }
+    }
+    let alias = if name.len() == 0 { "memory" } else { name.clone() }
+    l.note_own_folder()
+    if absent && l.folder_called(alias) is .Some(_) { return true }
+    let (lease, queries) = hold_nested(l.nested)?
+    let dir = queries.dir.clone()
+    std.hot.box_restore(move lease, move queries)
+    let limits = l.limits(Limits { dir })
+    l.attach_memory(alias, replace, limits.dir)?
+    true
+}
+
+priv fn storage_option(mut fields: Vec<str>, s: sql.Setting, value: str) {
+    fields.push(s.name.clone())
+    if s.pairs.len() > 0 {
+        fields.push(if s.is_map { "map" } else { "struct" })
+        fields.push("${s.pairs.len()}")
+        for (key, item) in s.pairs { fields.push(key.clone()); fields.push(item.clone()) }
+    } else if s.boolean {
+        fields.push("bool")
+        fields.push(std.text.lower(value))
+    } else {
+        fields.push(if s.numeric && (try std.text.parse_i64(value)).ok() is .Some(_) { "integer" } else { "text" })
+        fields.push(value.clone())
+    }
+}
+
+priv fn attach_storage(mut l: Lake, text: str, original: str, name: str, settings: Vec<sql.Setting>, replace: bool, absent: bool) -> bool
     needs { std.sys.Fs, std.sys.Env } fails { Error }
 {
     if !has_extension_hook(l.extensions, "storage") { return false }
-    let typ: str = ""
-    for s in settings {
-        if s.name == "type" { typ = std.text.lower(text_of(s) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }) }
-    }
-    if typ is "" | "iceberg" { return false }
+    let .Some((typ, place)) = storage_target(text, original, settings)? else { return false }
     let found = extension_hook(l.extensions, .Storage, "find", typ, "") catch { e => fail located("", e) }
     let .Some(scanner) = move found else { return false }
+    if scanner == "native" { fail said("TYPE $typ requires native database storage: use ':memory:' in a local session") }
     if !scanner.starts_with(STORAGE_PREFIX) || !extension_table(l.extensions, scanner) { fail said("invalid storage scanner for TYPE $typ") }
     may_open(l)?
     check_external_path(l, place)?
@@ -69,11 +140,11 @@ priv fn attach_storage(mut l: Lake, text: str, place: str, name: str, settings: 
         if absent && !replace { return true }
         fail said("there is a catalog called $alias already")
     }
-    let fields: Vec<str> = [alias.clone(), place.clone(), if replace { "2" } else if absent { "1" } else { "0" }]
+    let fields: Vec<str> = [alias.clone(), place.clone(), if replace { "2" } else if absent { "1" } else { "0" }, original.clone()]
     let space: str = ""
     for s in settings {
         if s.name == "type" { continue }
-        if s.pairs.len() > 0 { fail said("storage options require plain values") }
+        if s.pairs.len() > 0 && s.name == "default_schema" { fail said("default_schema requires a name") }
         let value = text_of(s) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
         match s.name {
             "read_only" | "readonly" | "read_write" | "readwrite" => {
@@ -81,7 +152,7 @@ priv fn attach_storage(mut l: Lake, text: str, place: str, name: str, settings: 
                 if enabled != (s.name is "read_only" | "readonly") { fail said("tables of TYPE $typ can only be read") }
             }
             "default_schema" => { space = move value }
-            _ => { fields.push(s.name.clone()); fields.push(move value) }
+            _ => storage_option(mut fields, s, value),
         }
     }
     if fields.any(|v: str| -> bool { v.contains("\0") }) || space.contains("\0") { fail said("invalid storage option") }

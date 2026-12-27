@@ -169,8 +169,8 @@ template<bool patch> void conflicts(void *schema) {
     info.defs = {scalar};
     assert(create(schema, {}, info));
 
-    // These built-ins are bound outside the generated function list.
-    // They must not prevent the two usable siblings from loading.
+    // Only the host knows the complete set of built-ins in each namespace.
+    // All five callbacks must reach its resolver.
     for (auto name : {"Current_Query", "stem", "sum_no_overflow", "parquet_metadata", "read_json_objects_auto"}) {
         info.path.back() = name;
         assert(create(schema, {}, info));
@@ -285,9 +285,11 @@ template<bool patch> void shared_catalog() {
     m.name = "parent";
     m.loading_dependency = false;
     load_catalog(m, declarations<patch>);
-    assert(m.db == db && m.functions.size() == 2 && m.shapes.empty());
+    assert(m.db == db && m.functions.size() == 4 && m.shapes.empty());
     assert(m.functions[0]->name == "parent_replaces" && m.functions[0]->desc.result == IB_INTEGER);
     assert(m.functions[1]->name == "window_and_table" && m.functions[1]->desc.kind == IB_TABLE);
+    assert(m.functions[2]->name == "strptime" && m.functions[2]->desc.result == IB_INTEGER);
+    assert(m.functions[3]->name == "try_strptime" && m.functions[3]->desc.result == IB_INTEGER);
     fails([&] { load_catalog(m, declarations<patch>); }, "read-only");
 }
 
@@ -703,7 +705,12 @@ void check(bool patch) {
         else fails([&] { load_catalog(m, install<false>); }, "entry point failed");
         assert(m.db && destroyed == before);
         if (patch) {
-            assert(m.functions.size() == 4 && m.shapes.size() == 1 && m.fields.size() == 1);
+            assert(m.functions.size() == 9 && m.shapes.size() == 1 && m.fields.size() == 1);
+            size_t index = 4;
+            for (auto name : {"Current_Query", "stem", "sum_no_overflow", "parquet_metadata", "read_json_objects_auto"}) {
+                auto &fn = *m.functions[index++];
+                assert(fn.name == name && fn.desc.kind == IB_SCALAR && (fn.desc.flags & IB_QUALIFY_ON_CONFLICT));
+            }
             assert(m.functions[0]->desc.kind == IB_SCALAR && m.functions[0]->desc.result == IB_NESTED(0));
             assert(m.functions[1]->desc.kind == IB_TABLE && m.functions[0]->name == m.functions[1]->name);
             assert(m.functions[2]->name == "ONLY_TABLE" && m.functions[2]->desc.kind == IB_TABLE);

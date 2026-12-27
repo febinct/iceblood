@@ -132,6 +132,13 @@ static void rendering() {
     assert(real(IB_FLOAT, -std::numeric_limits<float>::infinity()) == "'-inf'::FLOAT");
     assert(real(IB_DOUBLE, std::numeric_limits<double>::infinity()) == "1e1000");
     assert(real(IB_DOUBLE, std::numeric_limits<double>::quiet_NaN()) == "'nan'::DOUBLE");
+    double negative_zero = -0.0, inf = std::numeric_limits<double>::infinity();
+    assert(render_scalar(value(IB_FLOAT, &negative_zero)) == "-0.0");
+    assert(render_scalar(value(IB_DOUBLE, &inf)) == "inf");
+    assert(render_scalar(Value{make_type(m, IB_DATE)}) == "NULL");
+    assert(render_scalar(text(IB_VARCHAR, "a'b")) == "a'b");
+    assert(render_scalar(number(IB_DATE, 11016)) == "2000-02-29");
+    assert(render_scalar(text(IB_UUID, "0123456789abcdef")) == "30313233-3435-3637-3839-616263646566");
     ib_wide wide{0, uint64_t{1} << 63};
     assert(render_literal(value(IB_HUGEINT, &wide)) == "-170141183460469231731687303715884105728");
     wide = {UINT64_MAX, UINT64_MAX};
@@ -164,6 +171,7 @@ static void rendering() {
     assert(render_literal(number(IB_TIMESTAMPTZ_NS, 1)) == "'1970-01-01 00:00:00.000000001+00'::TIMESTAMPTZ_NS");
     ib_interval iv{-100, -2, 13};
     assert(render_literal(value(IB_INTERVAL, &iv)) == "'1 year 1 month -2 days -00:00:00.0001'::INTERVAL");
+    assert(render_scalar(value(IB_INTERVAL, &iv)) == "1 year 1 month -2 days -00:00:00.0001");
     auto list = m.shape(IB_LIST, {{"", IB_INTEGER}});
     auto map = m.shape(IB_MAP, {{"", IB_VARCHAR}, {"", list}});
     auto object = m.shape(IB_STRUCT, {{"a'b", map}, {"value", IB_BOOL}});

@@ -7,6 +7,10 @@ namespace ibcpp {
 // declaration, including aliases on children. JSON has its own host tag.
 uint64_t alias_type(Module &, const LogicalType &, uint64_t storage);
 bool has_alias(const LogicalType &);
+std::string sql_alias(const LogicalType &);
+std::string encoded_alias(const LogicalType &);
+void describe_aliases(Function &);
+ib_field aliased_field(std::string &name, uint64_t tag, const LogicalType &type);
 
 struct TypeConstructors {
     std::string name;

@@ -100,3 +100,89 @@ test "a table input occupies one required positional VARCHAR slot" {
         }
     }
 }
+
+test "aliased signatures distinguish equal storage and reject malformed metadata" {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            let p = new_block(FUNCTION_BYTES + 64)?
+            defer CallApi.free(at<u8>(p))
+            let arg = p + FUNCTION_BYTES
+            let name = arg + 8
+            at<u64>(arg).write(4)
+            let f = NativeFunction {
+                name, kind: 1, argc: 1, args: arg, result: 4, flags: TYPE_ALIASES, user: 0,
+                scalar: 1, state_size: 0, init: 0, update: 0, combine: 0, finalize: 0, destroy: 0,
+            }
+            at<NativeFunction>(p).write(f)
+            put_bytes(name, "pick:41:4262\0")
+            let named = read_function(p, 0)?
+            assert named.name == "pick" && named.result_alias == "A" && named.arg_alias(0) == "Bb"
+            put_bytes(name, "pick::6242\0")
+            assert same_signature(named, read_function(p, 0)?)
+            put_bytes(name, "pick:41:\0")
+            assert !same_signature(named, read_function(p, 0)?)
+            for invalid in ["pick", "pick:41", "pick:41:00", "pick:ff:41", "pick:41:41:", "b-ad::41"] {
+                put_bytes(name, "$invalid\0")
+                assert (try read_function(p, 0)) is .Err(_)
+            }
+            f.flags = 0
+            at<NativeFunction>(p).write(f)
+            put_bytes(name, "pick:41:41\0")
+            assert (try read_function(p, 0)) is .Err(_)
+        }
+    }
+}
+
+test "only opted-in SQL functions can name a single non-system schema" {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            let p = new_block(FUNCTION_BYTES + 64)?
+            defer CallApi.free(at<u8>(p))
+            let name = p + FUNCTION_BYTES
+            put_bytes(name, "Search.Metric\0")
+            let f = NativeFunction {
+                name, kind: 1, argc: 0, args: 0, result: 2, flags: 0, user: 0,
+                scalar: 1, state_size: 0, init: 0, update: 0, combine: 0, finalize: 0, destroy: 0,
+            }
+            at<NativeFunction>(p).write(f)
+            assert (try read_function(p, 0)) is .Err(_)
+            f.flags = QUALIFY_ON_CONFLICT
+            at<NativeFunction>(p).write(f)
+            assert read_function(p, 0)?.name == "search.metric"
+            for bad in ["main.abs", "Pg_Catalog.abs", "TEMP.abs", "system.abs", "memory.abs", "information_schema.abs", "a.b.c", "a.", ".a", "a.1"] {
+                put_bytes(name, std.bytes.of_str("$bad\0"))
+                assert (try read_function(p, 0)) is .Err(_)
+            }
+        }
+    }
+}
+
+test "only a setting can group its descriptor name with dots" {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            let p = new_block(FUNCTION_BYTES + 64)?
+            defer CallApi.free(at<u8>(p))
+            let args = p + FUNCTION_BYTES
+            let name = args + 16
+            at<u64>(args).write(2)
+            at<u64>(args + 8).write(4)
+            let f = NativeFunction {
+                name, kind: SETTING, argc: 2, args, result: 4, flags: 6 << 16, user: 0,
+                scalar: 1, state_size: 0, init: 0, update: 0, combine: 0, finalize: 0, destroy: 0,
+            }
+            at<NativeFunction>(p).write(f)
+            for bad in [".limit", "ext.", "ext..limit", "ext.1x", "1ext.limit", "ext.bad-name", "ext.bad name"] {
+                put_bytes(name, std.bytes.of_str("$bad\0"))
+                let .Err(.Message { what }) = try read_function(p, 0) else { assert false; continue }
+                assert what.contains("invalid setting name")
+            }
+            put_bytes(name, "Ext.csv.Max_columns2\0")
+            let option = read_function(p, 0)?
+            assert option.setting && option.name == "ext.csv.max_columns2"
+            f.kind = 1
+            f.flags = 0
+            at<NativeFunction>(p).write(f)
+            assert (try read_function(p, 0)) is .Err(.Message { what: "invalid function name ext.csv.max_columns2" })
+        }
+    }
+}

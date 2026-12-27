@@ -159,15 +159,23 @@ struct Aggregate {
             // A fixed bind can survive until unload. An ANY bind can survive
             // several guarded updates. Neither owns the executing query.
             expression = std::make_unique<Expression>(m, fn, arguments.binding(call), Context::Role::bind);
+            arguments.label(*expression, source, call);
             auto &children = expression->children();
             BindInput input{expression->client(), &bound.signature.simple, &children, &arguments.names, &bound};
             data = cb.bind(&input);
+            if (fn.desc.flags & IB_RESOLVE_SCALAR) {
+                auto &sig = bound.signature;
+                if (has_any(sig.simple.result) || sig.simple.result.id() == 0 || sig.simple.result.id() == 2)
+                    throw std::runtime_error("aggregate bind left its result type unresolved");
+                sig.logical_result = sig.simple.result;
+            }
             if (!expression->arguments_unchanged() || !bound.signature.unchanged(fn))
                 throw std::runtime_error("aggregate bind changed its signature or arguments");
         }
-        if (bound.properties.aliases || bound.properties.names || bound.properties.ordered)
-            throw std::runtime_error("aggregate requires expression names or ordered execution");
-        if (bound.properties.stability || bound.properties.nulls > 1)
+        auto &declared = at<Properties>(raw, layout::properties);
+        if (bound.properties.aliases != declared.aliases || bound.properties.names != declared.names ||
+            bound.properties.ordered != declared.ordered || bound.properties.stability != declared.stability ||
+            bound.properties.nulls > 1)
             throw std::runtime_error("invalid aggregate properties after bind");
         if (cb.rewrite && cb.policy == 0)
             throw std::runtime_error("aggregate requires a logical plan rewrite");
@@ -198,6 +206,14 @@ struct alignas(16) Group {
           single(*fn.module, payload(), 1) {}
     void *payload() { return dynamic.empty() ? static_cast<void *>(this + 1) : dynamic.data(); }
 };
+
+int32_t describe(ib_call *call) {
+    return guarded(call, [&] {
+        auto &fn = at<Function>(call->user);
+        Aggregate agg(*fn.module, fn, fn.definition.get(), *call);
+        describe_result(*call, agg.bound.signature.logical_result);
+    });
+}
 
 int32_t init(ib_call *call) {
     return guarded(call, [&] {
@@ -253,7 +269,8 @@ int32_t combine(ib_call *call) {
         auto &other = *const_cast<Group *>(static_cast<const Group *>(call->other));
         if (other.agg->tags != agg.tags || other.agg->arguments.present != agg.arguments.present ||
             other.agg->arguments.names != agg.arguments.names ||
-            other.agg->bound.signature.logical_args != agg.bound.signature.logical_args)
+            other.agg->bound.signature.logical_args != agg.bound.signature.logical_args ||
+            !(other.agg->bound.signature.logical_result == agg.bound.signature.logical_result))
             throw std::runtime_error("C++ aggregate input type changed");
         Input input{agg.state(), &group.arena};
         agg.bound.callbacks.combine(other.single.vector(), group.single.vector(), &input, 1);
@@ -272,7 +289,9 @@ int32_t finalize(ib_call *call) {
             input.local = input.owned.get();
         }
         const std::vector<LogicalType> results{agg.bound.signature.logical_result};
-        Chunk output(*fn.module, std::vector<uint64_t>{fn.desc.result}, 1, &results);
+        if (fn.desc.flags & IB_RESOLVE_SCALAR) verify_result(*fn.module, *call, results.front());
+        auto tag = fn.desc.flags & IB_RESOLVE_SCALAR ? call->out->type : fn.desc.result;
+        Chunk output(*fn.module, std::vector<uint64_t>{tag}, 1, &results);
         cb.finalize(group.single.vector(), &input, output.vector(), 1, 0);
         output.copy(*call, 1);
     });
@@ -292,9 +311,19 @@ int32_t destroy(ib_call *call) {
 } // namespace
 
 void register_aggregate(Module &m, Function &fn, const void *raw) {
+    const auto declared = result_type(m, fn);
+    if (at<Callbacks>(raw, 192).bind && (declared.id() < any_id || has_any(declared))) {
+        fn.desc.result = IB_ANY;
+        fn.desc.flags |= IB_RESOLVE_SCALAR;
+        fn.desc.scalar = describe;
+    } else {
+        fn.desc.result = read_type(m, &declared);
+    }
     fn.desc.state_size = sizeof(Group);
-    if (!fn.args.empty() && at<Callbacks>(raw, 192).bind) fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
-    if (!(fn.desc.flags & (IB_PARAMETERS | IB_CONSTANT_ARGUMENTS)) &&
+    if ((fn.desc.flags & IB_EXPRESSION_NAMES) ||
+        ((!fn.args.empty() || (fn.desc.flags & (IB_VOLATILE | IB_STATEMENT_STABLE))) && at<Callbacks>(raw, 192).bind))
+        fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
+    if (!(fn.desc.flags & (IB_PARAMETERS | IB_CONSTANT_ARGUMENTS | IB_RESOLVE_SCALAR)) &&
         std::find(fn.args.begin(), fn.args.end(), IB_ANY) == fn.args.end()) {
         auto agg = std::make_shared<Aggregate>(m, fn, raw);
         auto size = agg->size();

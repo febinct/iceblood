@@ -1,9 +1,12 @@
 #include "storage.hpp"
+#include "client_services.hpp"
 #include "context.hpp"
 #include "hooks.hpp"
 #include "tables.hpp"
+#include <charconv>
 #include <functional>
 #include <optional>
+#include <unordered_set>
 #include <unistd.h>
 
 namespace ibcpp {
@@ -58,6 +61,10 @@ struct Provider {
     Owned (*attach)(void *, void *, void *, const std::string &, Info &, Options &);
     Owned (*manager)(void *, void *, void *);
     Shared info;
+
+    // Some extensions only register per-database state. Both ABIs use
+    // native storage unless the extension supplies the complete pair.
+    bool external() const { return attach && manager; }
 };
 static_assert(sizeof(Provider) == 40);
 
@@ -76,6 +83,57 @@ Value text_value(Module &m, std::string text) {
     result.type = make_type(m, IB_VARCHAR);
     result.set_bytes(std::move(text));
     return result;
+}
+
+Value option_value(Module &m, const std::vector<std::string> &args, size_t &pos) {
+    const auto &kind = args.at(pos++);
+    const auto &text = args.at(pos++);
+    if (kind == "text") return text_value(m, text);
+    Value value;
+    value.is_null = false;
+    if (kind == "bool" && (text == "true" || text == "false")) {
+        value.type = make_type(m, IB_BOOL);
+        value.data.lo = text == "true";
+    } else if (kind == "integer") {
+        int64_t n;
+        auto parsed = std::from_chars(text.data(), text.data() + text.size(), n);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
+            throw std::runtime_error("invalid storage integer");
+        value.type = make_type(m, n >= INT32_MIN && n <= INT32_MAX ? IB_INTEGER : IB_BIGINT);
+        value.data.lo = static_cast<uint64_t>(n);
+    } else if (kind == "map" || kind == "struct") {
+        size_t count;
+        auto parsed = std::from_chars(text.data(), text.data() + text.size(), count);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || count > (args.size() - pos) / 2)
+            throw std::runtime_error("invalid composite storage option");
+        // Build this shape locally. The module's descriptors are already published.
+        Module types;
+        std::vector<Value> entries;
+        if (kind == "struct") {
+            Names<bool> seen;
+            std::vector<std::pair<std::string, uint64_t>> fields;
+            for (size_t i = 0; i < count; ++i) {
+                if (!seen.emplace(args[pos], true).second) throw std::runtime_error("duplicate storage struct field");
+                fields.emplace_back(args[pos], IB_VARCHAR);
+                entries.push_back(text_value(m, args[pos + 1]));
+                pos += 2;
+            }
+            value.type = make_type(types, types.shape(IB_STRUCT, fields));
+            value.set_children(std::move(entries));
+            return value;
+        }
+        value.type = make_type(types, types.shape(IB_MAP, {{"", IB_VARCHAR}, {"", IB_VARCHAR}}));
+        std::unordered_set<std::string> keys;
+        for (size_t i = 0; i < count; ++i) {
+            if (!keys.insert(args[pos]).second) throw std::runtime_error("duplicate storage map key");
+            auto &pair = entries.emplace_back();
+            pair.type = value.type.child();
+            pair.set_children({text_value(m, args[pos]), text_value(m, args[pos + 1])});
+            pos += 2;
+        }
+        value.set_children(std::move(entries));
+    } else throw std::runtime_error("invalid storage option type");
+    return value;
 }
 
 std::string token() {
@@ -135,6 +193,31 @@ struct Snapshot {
     }
 };
 
+// Qualified table lookup is separate from enumeration. A catalog can bind
+// a name lazily, or expose a different set of tables for SHOW TABLES.
+struct View {
+    uint64_t transaction_id, bound;
+};
+struct CatalogRead {
+    void *db, *client, *transaction;
+    View view;
+};
+struct Lookup {
+    uint8_t kind = 1;
+    std::vector<std::string> path;
+    std::string empty;
+    void *at_clause = nullptr;
+    uint32_t offset = UINT32_MAX, length = 0;
+};
+struct LookupResult {
+    void *schema, *entry;
+    bool failed;
+    uint8_t type;
+    std::string raw, message;
+    std::unordered_map<std::string, std::string> extra;
+};
+static_assert(sizeof(CatalogRead) == 40 && sizeof(Lookup) == 80 && sizeof(LookupResult) == 144);
+
 struct Attachment {
     Shared db;
     Owned catalog, manager;
@@ -154,7 +237,7 @@ struct Attachment {
 
     Attachment(Module &m, void *client, Provider &provider, const std::string &type, const std::string &payload) {
         auto args = fields(payload);
-        if (args.size() < 3 || args.size() % 2 != 1 || args[0].empty() || args[2].size() != 1 ||
+        if (args.size() < 4 || args[0].empty() || args[2].size() != 1 ||
             args[2][0] < '0' || args[2][0] > '2')
             throw std::runtime_error("invalid storage ATTACH");
         Info info;
@@ -163,18 +246,20 @@ struct Attachment {
         info.path = args[1];
         info.conflict = args[2][0] - '0';
         options.type = type;
-        options.original_path = info.path;
-        for (size_t i = 3; i < args.size(); i += 2) {
-            if (!options.options.emplace(args[i], text_value(m, args[i + 1])).second)
-                throw std::runtime_error("duplicate storage option " + args[i]);
+        options.original_path = args[3];
+        for (size_t i = 4; i < args.size();) {
+            if (args.size() - i < 3) throw std::runtime_error("invalid storage option");
+            const auto &name = args[i++];
+            if (!options.options.emplace(name, option_value(m, args, i)).second)
+                throw std::runtime_error("duplicate storage option " + name);
         }
         info.options = options.options;
-        info.options["type"] = text_value(m, type);
+        if (*options.original_path == info.path) info.options["type"] = text_value(m, type);
         auto &ro = info.options["read_only"];
         ro.type = make_type(m, IB_BOOL);
         ro.is_null = false;
         ro.data.lo = 1;
-        db = make_storage_database(m, info.name, info.path, &provider);
+        db = make_storage_database(m, info.name, *options.original_path, &provider);
         auto *state = provider.info.get();
         catalog = provider.attach(state, client, db.get(), at<std::string>(db.get(), 32), info, options);
         if (!catalog) throw std::runtime_error("storage ATTACH returned no catalog");
@@ -218,6 +303,27 @@ struct Attachment {
         });
     }
 
+    void lookup(Module &m, void *client, const Lookup &request, const Visit &callback) {
+        using Find = LookupResult (*)(void *, CatalogRead, const Lookup &);
+        auto find = method<Find>(catalog.get(), m.version == "v2.0.0" ? 48 : 49);
+        if (!find) {
+            // A scan-only provider must still detect ambiguous names.
+            visit(client, request.path[1], [&](CatalogEntry &entry) {
+                if (IdentifierEqual{}(entry_name(&entry, 1), request.path[2])) callback(entry);
+            });
+            return;
+        }
+        auto *tx = &duckdb::Transaction::Get(at<duckdb::ClientContext>(client), at<duckdb::AttachedDatabase>(db.get()));
+        auto view = method<View (*)(void *)>(tx, 5)(tx);
+        auto result = find(catalog.get(), {m.db, client, tx, view}, request);
+        if (result.failed)
+            throw std::runtime_error(result.message.empty() ? result.raw : result.message);
+        if (result.entry) {
+            entry_name(result.entry, 1);
+            callback(*static_cast<CatalogEntry *>(result.entry));
+        }
+    }
+
     std::string list(Module &m, const std::string &schema) {
         // Browsing outside SQL has no statement, so scope that read to this call.
         auto read = snapshot ? snapshot : std::make_shared<Snapshot>();
@@ -246,10 +352,15 @@ struct Storage {
             auto found = providers.find(key);
             if (found == providers.end()) found = providers.find(Extensions::key(key));
             if (found == providers.end()) return std::nullopt;
+            auto &provider = at<Provider>(found->second.get());
+            if (!provider.external()) {
+                if (action == "find") return "native";
+                throw std::runtime_error("storage type requires native database storage");
+            }
             if (action == "find") return scan_name;
             Context ctx(module);
             auto id = token();
-            auto db = std::make_shared<Attachment>(module, ctx.client(), at<Provider>(found->second.get()), key, payload);
+            auto db = std::make_shared<Attachment>(module, ctx.client(), provider, key, payload);
             try {
                 // The reply is a 32-byte handle, NUL and a checked identifier.
                 auto result = id + '\0' + db->default_schema(module);
@@ -296,9 +407,13 @@ struct OpenScan {
     std::shared_ptr<Snapshot> read;
     Definition definition;
 
-    OpenScan(std::shared_ptr<Attachment> db, void *entry, void *client, Owned &bind)
-        : attachment(std::move(db)), read(attachment->snapshot),
-          definition(method<Definition (*)(void *, void *, Owned &)>(entry, 26)(entry, client, bind)) {}
+    static Definition open(void *entry, void *client, Owned &bind, const Lookup &request) {
+        using Scan = Definition (*)(void *, void *, Owned &, const Lookup &);
+        if (auto scan = method<Scan>(entry, 27)) return scan(entry, client, bind, request);
+        return method<Definition (*)(void *, void *, Owned &)>(entry, 26)(entry, client, bind);
+    }
+    OpenScan(std::shared_ptr<Attachment> db, void *entry, void *client, Owned &bind, const Lookup &request)
+        : attachment(std::move(db)), read(attachment->snapshot), definition(open(entry, client, bind, request)) {}
 };
 
 std::string argument(const ib_call &call, size_t i) {
@@ -330,9 +445,10 @@ StorageScan bind_storage_scan(const Function &fn, const ib_call &call, void *cli
         throw std::runtime_error("storage scan outside its snapshot");
     auto schema = argument(call, 1), table = argument(call, 2);
     StorageScan out;
-    db->visit(client, schema, [&](CatalogEntry &item) {
+    Lookup request;
+    request.path = {at<std::string>(db->db.get(), 32), schema, table};
+    db->lookup(*fn.module, client, request, [&](CatalogEntry &item) {
         auto *entry = &item;
-        if (!IdentifierEqual{}(entry_name(entry, 1), table)) return;
         if (out.owner) throw std::runtime_error("ambiguous storage table " + table);
         if (method<bool (*)(void *)>(entry, 16)(entry))
             throw std::runtime_error("generated storage columns are unsupported");
@@ -342,7 +458,7 @@ StorageScan bind_storage_scan(const Function &fn, const ib_call &call, void *cli
             auto *column = method<void *(*)(void *, uint64_t)>(entry, 19)(entry, i);
             out.names.push_back(at<std::string>(column));
         }
-        auto scan = std::make_shared<OpenScan>(db, entry, client, out.bind);
+        auto scan = std::make_shared<OpenScan>(db, entry, client, out.bind, request);
         out.function = scan->definition.data;
         out.owner = std::move(scan);
     });
@@ -353,10 +469,14 @@ StorageScan bind_storage_scan(const Function &fn, const ib_call &call, void *cli
 void publish_storage(Module &m, const Names<Shared> &providers) {
     if (providers.empty()) return;
     auto state = std::make_shared<Storage>(m);
+    bool has_scans = false;
     for (const auto &[name, extension] : providers) {
-        if (!extension || name.empty() || !at<Provider>(extension.get()).attach || !at<Provider>(extension.get()).manager)
-            m.skip(name, "storage registration requires attach and transaction manager callbacks");
-        else state->providers.emplace(name, extension);
+        if (!extension || name.empty()) {
+            m.skip(name, "invalid storage registration");
+            continue;
+        }
+        state->providers.emplace(name, extension);
+        has_scans |= at<Provider>(extension.get()).external();
     }
     if (state->providers.empty()) return;
     m.storage_state = state;
@@ -364,6 +484,7 @@ void publish_storage(Module &m, const Names<Shared> &providers) {
         return state->dispatch(action, key, payload);
     });
 
+    if (!has_scans) return;
     // Bound's declaration is empty until GetScanFunction supplies the
     // per-table callbacks. The dynamic table adapter does the actual scan.
     struct Declaration {

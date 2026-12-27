@@ -18,6 +18,23 @@ def checks(binary, library):
     run("create macro m_add(n) as n - 1; drop macro m_add; select m_add(37)", [(42,)])
     run("drop macro m_add", error="there is no macro called m_add")
 
+    qualified = cli(binary, f"{library}=conflicts")
+    result = qualified("select outer_add(n) as a, native_macros.outer_add(n) as b from outer_add()", [(18, 24)])
+    assert "partial:" not in result.stderr, result.stderr
+    qualified("select upper('x') as a, read_blob(n) as b from upper()", [("X", 102)])
+    qualified("select abs(-3) as a, native_macros.abs(-3) as b", [(3, 2)])
+    qualified("select schema_name, function_type, extension_name, internal, database_name "
+              "from duckdb_functions() where function_name='outer_add' order by function_type",
+              [("native_macros", "macro", "native_macros", True, "system"),
+               ("main", "scalar", "native_macros", True, "system"),
+               ("main", "table_macro", "native_macros", True, "system")])
+    qualified("select len(parameters) as n, parameter_types[1] as t, return_type, stability, has_side_effects "
+              "from duckdb_functions() where function_name='native_shift' order by n",
+              [(1, "BIGINT", "BIGINT", "CONSISTENT", False), (2, "BIGINT", "BIGINT", "CONSISTENT", False)])
+    run("create macro m_add(n) as n - 1; select function_type, database_name, internal, extension_name "
+        "from duckdb_functions() where function_name='m_add' order by function_type",
+        [("macro", "temp", False, None), ("table_macro", "system", True, "native_macros")])
+
     bad = cli(binary, f"{library}=malformed")
     result = bad("select m_ok() as a, m_last() as b, abs(-5) as c, getvariable('bad') as d",
                  [(7, 11, 5, None)])

@@ -1,5 +1,6 @@
 #include "scalar.hpp"
 #include "aliases.hpp"
+#include "catalog.hpp"
 #include "constants.hpp"
 #include "vectors.hpp"
 #include <algorithm>
@@ -135,8 +136,6 @@ struct Scalar {
     std::vector<uint8_t> argument_properties;
 
     void check() const {
-        if (capture_aliases || expression_names || ordered)
-            throw std::runtime_error("scalar requires expression names or ordered execution");
         if (lambda) throw std::runtime_error("scalar requires lambda binding");
     }
 };
@@ -188,27 +187,70 @@ Value cast_argument(const Value &v, const LogicalType &target) {
     return out;
 }
 
-struct ResultSchema {
-    Module types;
-    ib_field field;
-    explicit ResultSchema(const LogicalType &result) : field{"result", read_type(types, &result)} {}
-};
-
-void verify_result(const Module &module, const ib_call &call, const LogicalType &result) {
-    Module view;
-    view.shapes = module.shapes;
-    const auto &frame = reinterpret_cast<const ib_call_with_types &>(call);
-    if (frame.type_count) {
-        if (!frame.types || frame.type_count > 1024 - view.shapes.size())
-            throw std::runtime_error("invalid C++ scalar output shape table");
-        view.shapes.insert(view.shapes.end(), frame.types, frame.types + frame.type_count);
+// These two declarations are catalog targets for a package's own
+// FunctionBinder. The host binds the final arithmetic expression, including
+// constant promotion, overflow checking and division by zero policy.
+void resolve_quotient(ResolveInput &input) {
+    auto &a = input.GetArgumentType(0), &b = input.GetArgumentType(1);
+    auto rank = [](uint8_t id) -> int {
+        if (id >= 11 && id <= 14) return id - 11;
+        if (id >= 28 && id <= 31) return id - 28;
+        if (id == 49 || id == 50) return 4;
+        throw std::runtime_error("expected integral division operands");
+    };
+    auto positive = [](uint8_t id) { return (id >= 28 && id <= 31) || id == 49; };
+    auto x = rank(a.id()), y = rank(b.id());
+    if (positive(a.id()) == positive(b.id())) input.simple->result = x >= y ? a : b;
+    else {
+        auto bits = positive(a.id()) ? std::max(x + 1, y) : std::max(y + 1, x);
+        constexpr uint64_t types[] = {IB_TINYINT, IB_SMALLINT, IB_INTEGER, IB_BIGINT, IB_HUGEINT};
+        if (bits > 4) throw std::runtime_error("unsupported mixed UHUGEINT division");
+        input.simple->result = make_type(Module{}, types[bits]);
     }
-    // Compare schema-local storage types. The worker may have registered
-    // the same shape under another index, or erased an opaque alias.
-    auto expected = make_type(view, call.out->type);
-    ResultSchema actual(result);
-    if (read_type(actual.types, &expected) != actual.field.type)
-        throw std::runtime_error("C++ scalar result changed after planning");
+}
+
+std::shared_ptr<const void> division(bool integral) {
+    struct Parameter {
+        std::string name;
+        LogicalType type;
+        std::shared_ptr<void> value;
+        uint8_t kind = layout::positional;
+    };
+    struct Definition {
+        virtual ~Definition() = default;
+        std::string name, extra;
+        std::vector<std::string> path;
+        std::string empty;
+        std::vector<Parameter> args;
+        std::shared_ptr<void> options;
+        LogicalType result;
+        Scalar scalar{};
+    };
+    static_assert(sizeof(Parameter) == layout::parameter_size && sizeof(Definition) == 376);
+    auto def = std::make_shared<Definition>();
+    def->name = integral ? "//" : "/";
+    def->path = {"system", "main", def->name};
+    auto any = make_type(Module{}, IB_ANY);
+    def->args = {{"left", any, {}}, {"right", any, {}}};
+    def->result = integral ? any : make_type(Module{}, IB_DOUBLE);
+    def->scalar.nulls = 1; // preserve the original operands, even a literal NULL
+    if (integral) def->scalar.resolve = resolve_quotient;
+    return def;
+}
+
+// Check catalog identity as well as the bound node. A package-defined
+// operator, reordered arguments or an inserted cast cannot be elided.
+const char *division_rewrite(const void *node, const Expression &expr) {
+    if (at<uint8_t>(node, 8) != 141 || at<uint8_t>(node, 9) != 33) return nullptr;
+    auto &bound = at<BoundScalar>(node, 72);
+    auto &definition = bound.signature.definition;
+    const bool integral = definition == division_definition(true);
+    if (!integral && definition != division_definition(false)) return nullptr;
+    auto &children = at<std::vector<void *>>(node, 472);
+    if (children.size() != 2 || !expr.arguments_unchanged(children) || at<void *>(node, 496) ||
+        !(expression_type(node) == bound.signature.simple.result))
+        throw std::runtime_error("unsupported C++ scalar operator rewrite");
+    return integral ? "//" : "/";
 }
 
 void invoke(ib_call &call, bool describe) {
@@ -220,6 +262,7 @@ void invoke(ib_call &call, bool describe) {
     const auto &source = at<Scalar>(fn.definition.get(), layout::properties);
     const bool dynamic = fn.desc.flags & IB_RESOLVE_SCALAR;
     Expression expr(module, fn, binding);
+    arguments.label(expr, overload, call);
     auto destroy = [](BoundScalar *p) { p->~BoundScalar(); };
     std::unique_ptr<BoundScalar, decltype(destroy)> bound(
         new (expr.bound_function()) BoundScalar{source, BoundSignature(fn, binding)}, destroy);
@@ -237,7 +280,8 @@ void invoke(ib_call &call, bool describe) {
         scalar.check();
         return simple.positional == positional && simple.named == named && simple.args.size() == incoming.size() &&
                signature.logical_args == incoming && (dynamic || simple.result == declared) && scalar.nulls == source.nulls &&
-               scalar.stability == source.stability;
+               scalar.stability == source.stability && scalar.capture_aliases == source.capture_aliases &&
+               scalar.expression_names == source.expression_names && scalar.ordered == source.ordered;
     };
     std::vector<size_t> casts;
     if (scalar.resolve) {
@@ -279,7 +323,7 @@ void invoke(ib_call &call, bool describe) {
     }
     signature.logical_result = simple.result;
     at<LogicalType>(expr.expr(), 56) = simple.result;
-    const auto &result = signature.logical_result;
+    auto &result = signature.logical_result;
     Owned replacement;
     const Value *constant = nullptr;
     uint64_t reference = UINT64_MAX;
@@ -291,6 +335,15 @@ void invoke(ib_call &call, bool describe) {
             (!replacement && !expr.arguments_unchanged()))
             throw std::runtime_error("scalar bind changed its arguments, result type or properties");
         if (replacement) {
+            if (dynamic && (result.id() < any_id || has_any(result))) {
+                result = expression_type(replacement.get());
+                if (auto *op = division_rewrite(replacement.get(), expr)) {
+                    if (!describe || !casts.empty() || arguments.packed || call.argc != 2 ||
+                        (arguments.mapped && arguments.present != 3))
+                        throw std::runtime_error("unsupported C++ scalar operator operands");
+                    return describe_result(call, result, op);
+                }
+            }
             if (!(expression_type(replacement.get()) == result))
                 throw std::runtime_error("scalar replacement type mismatch");
             constant = constant_value(replacement.get());
@@ -304,14 +357,7 @@ void invoke(ib_call &call, bool describe) {
         }
     }
     if (!replacement && !scalar.execute) throw std::runtime_error("missing scalar execution callback");
-    if (describe) {
-        auto owner = std::make_unique<ResultSchema>(result);
-        const auto &shapes = owner->types.shapes;
-        *reinterpret_cast<ib_table_schema *>(call.out) = {1, &owner->field, shapes.size(), shapes.data()};
-        call.owner = owner.release();
-        call.release = [](void *p) { delete static_cast<ResultSchema *>(p); };
-        return;
-    }
+    if (describe) return describe_result(call, result);
     if (dynamic) verify_result(module, call, result);
     Owned local;
     if (!replacement && scalar.init) {
@@ -355,15 +401,46 @@ void invoke(ib_call &call, bool describe) {
 }
 }
 
+// Keep declared names (GetConstant by parameter) separate from expression
+// aliases (GetName on the child). Omitted options have no bound child and
+// a **kwargs slot expands to one child per supplied field.
+void Arguments::label(Expression &expr, const Function &fn, const ib_call &call) const {
+    if (!(fn.desc.flags & IB_EXPRESSION_NAMES)) return;
+    auto labels = reinterpret_cast<const ib_call_with_names &>(call).expressions;
+    if (!labels) throw std::runtime_error("missing C++ expression names");
+    at<std::string>(expr.expr(), 16) = labels[call.argc];
+    auto &children = expr.children();
+    size_t child = 0;
+    for (size_t i = 0; i < call.argc; ++i) {
+        if (mapped && !((present >> i) & 1) && ((mapped->table.options >> i) & 1)) continue;
+        if (packed && i + 1 == call.argc) {
+            while (child < children.size()) {
+                at<std::string>(children[child], 16) = names.at(child);
+                ++child;
+            }
+        } else {
+            at<std::string>(children.at(child), 16) = *labels[i] ? labels[i] : names.at(child);
+            ++child;
+        }
+    }
+    if (child != children.size()) throw std::runtime_error("C++ expression name count changed");
+}
+
+const std::shared_ptr<const void> &division_definition(bool integral) {
+    static const auto real = division(false), whole = division(true);
+    return integral ? whole : real;
+}
+
 void register_scalar(Module &module, Function &fn, const void *raw) {
     const auto &scalar = at<Scalar>(raw, layout::properties);
     scalar.check();
     if (!scalar.execute && !scalar.bind && !scalar.resolve && !scalar.bind_expression)
         throw std::runtime_error("missing scalar execution callback");
     const auto declared = result_type(module, fn);
-    if ((scalar.resolve || scalar.bind) && (declared.id() < any_id || has_any(declared))) {
+    if ((scalar.resolve || scalar.bind || scalar.bind_expression) && (declared.id() < any_id || has_any(declared))) {
         fn.desc.result = IB_ANY;
         fn.desc.flags |= IB_RESOLVE_SCALAR;
+        if (scalar.bind_expression) fn.desc.flags |= IB_REWRITE_SCALAR;
         fn.desc.init = [](ib_call *call) { return guarded(call, [&] { invoke(*call, true); }); };
     } else {
         fn.desc.result = read_type(module, &declared);

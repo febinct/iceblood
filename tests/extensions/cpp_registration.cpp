@@ -78,7 +78,9 @@ void check_options(Module &m) {
     auto type = make_type(m, IB_BIGINT);
     auto invalid = options(type);
     invalid->signature.options->at(0).aliases.push_back("STEP");
-    publish(m, layout::table, "typed_options", {invalid, options(type)});
+    auto missing_bind = options(type);
+    missing_bind->bind = nullptr;
+    publish(m, layout::table, "typed_options", {invalid, missing_bind, options(type)});
     assert(m.functions.size() == 1);
     auto &fn = *m.functions.front();
     auto &t = *static_cast<ib_table_with_options *>(fn.desc.user);

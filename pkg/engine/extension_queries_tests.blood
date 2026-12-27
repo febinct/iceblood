@@ -167,6 +167,145 @@ priv fn nested_rows(key: u64, text: str, pool: objstore.Pool, values: Vec<Value>
     std.text.join([std.text.join([a.show(r, c) for c in 0..a.names.len()], ",") for r in 0..a.rows()], ";")
 }
 
+test "nested SQL reports the caller's write permissions in catalog probes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        defer close_nested(key, pool)
+        let lake = Lake.empty()
+        defer lake.close()
+        lake.nested = key
+        let current = "select readonly from duckdb_databases() where database_name = current_database()"
+        assert nested_rows(key, current, pool)? == "true"
+        let _ = answered("attach ':memory:' as shop", mut lake, pool)?
+        assert set_up("use shop", mut lake)?
+        let _ = answered("create table items(n int)", mut lake, pool)?
+        let probe = "select readonly, is_insertable_into from duckdb_databases() join information_schema.tables on table_catalog = database_name where database_name = current_database() and table_schema = current_schema() and table_name = 'items'"
+        assert answered(probe, mut lake, pool)? == "false,YES"
+        let frame = enter_nested(mut lake, pool, Limits {})?
+        assert nested_rows(key, probe, pool)? == "true,NO"
+        assert (try nested_rows(key, "insert into items values (1)", pool)) is .Err(_)
+        nested_execution(frame, true)?
+        assert nested_rows(key, probe, pool)? == "false,YES"
+        assert nested_rows(key, "insert into items values (2)", pool)? == "1"
+        nested_execution(frame, false)?
+        assert nested_rows(key, current, pool)? == "true"
+        publish_nested(mut lake, frame, pool)?
+        leave_nested(mut lake, frame, pool)
+        lake.begin(true)?
+        let read = enter_nested(mut lake, pool, Limits {}, true)?
+        assert nested_rows(key, probe, pool)? == "true,NO"
+        assert (try nested_rows(key, "delete from items", pool)) is .Err(_)
+        leave_nested(mut lake, read, pool)
+        lake.end(false, pool)?
+        assert answered("from items", mut lake, pool)? == "2"
+    }
+}
+
+test "nested SQL explains parameterized queries without allowing changes through EXPLAIN ANALYZE" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        defer close_nested(key, pool)
+        let sql_text = "explain select ?::integer as n"
+        let args: Vec<Value> = [.Int(exec.Wide.of(7))]
+        let schema = nested_describe(sql_text, Lake.empty(), pool, Limits {}, args)?
+        assert schema.fields[0].name == "explain_key" && schema.fields[1].name == "explain_value"
+        assert nested_rows(key, sql_text, pool, args)?.starts_with("physical_plan,")
+        start_nested(key, Lake.empty(), pool)?
+        assert nested_rows(key, "create temp table t as select 1 as n", pool)? == "1"
+        assert nested_rows(key, "explain analyze select * from t", pool)?.starts_with("analyzed_plan,")
+        assert (try nested_rows(key, "explain analyze delete from t", pool)) is .Err(.Query { .. })
+        assert (try nested_rows(key, "explain analyze copy t to 'blocked.csv'", pool)) is .Err(.Query { .. })
+        assert nested_rows(key, "select n from t", pool)? == "1"
+    }
+}
+
+test "nested SQL rejects COPY FROM before binding built-in file readers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        defer close_nested(key, pool)
+        start_nested(key, Lake.empty(), pool)?
+        assert nested_rows(key, "create temp table t(n int)", pool)? == ""
+        for kind in ["csv", "json", "parquet"] {
+            let text = "-- input\n  CoPy t from 'absent.$kind' (format $kind)"
+            let (snapshot, limits, _) = nested_snapshot(key)?
+            assert (try nested_describe(text, move snapshot, pool, limits)) is .Err(.Query { what: "COPY cannot run in nested SQL", .. })
+            assert (try nested_rows(key, text, pool)) is .Err(.Query { what: "COPY cannot run in nested SQL", .. })
+        }
+        assert nested_rows(key, "insert into t select 3", pool)? == "1"
+        assert nested_rows(key, "select * from t", pool)? == "3"
+    }
+}
+
+test "nested SQL registration transactions save the startup session and leave caller transactions alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        defer close_nested(key, pool)
+        start_nested(key, Lake.empty(), pool)?
+        let (snapshot, limits, _) = nested_snapshot(key)?
+        let schema = nested_describe("begin", move snapshot, pool, limits)?
+        assert schema.fields[0].name == "Success"
+        assert (try nested_rows(key, "commit", pool)) is .Err(_)
+        assert nested_rows(key, "begin transaction", pool)? == ""
+        assert nested_rows(key, "create temp table t as select 3 as n", pool)? == "1"
+        assert nested_rows(key, "create macro add_two(x) as x + 2; commit", pool)? == ""
+        check_registration(key)?
+        assert nested_rows(key, "begin; insert into t values (8); select sum(n) from t", pool)? == "11"
+        assert nested_rows(key, "create or replace macro add_two(x) as x - 2", pool)? == ""
+        assert (try nested_rows(key, "select error('abort registration')", pool)) is .Err(_)
+        assert (try nested_rows(key, "commit", pool)) is .Err(_)
+        assert nested_rows(key, "rollback; select add_two(n) from t", pool)? == "5"
+        assert nested_rows(key, "begin transaction read only; select n from t", pool)? == "3"
+        assert (try nested_rows(key, "insert into t values (9)", pool)) is .Err(_)
+        assert nested_rows(key, "rollback; begin; insert into t values (6); commit", pool)? == ""
+        finish_nested_start(key, pool)?
+        let lake = Lake.start(Start { bare: true, nested: key })?
+        defer lake.close()
+        assert !lake.in_turn() && answered("select sum(add_two(n)) from t", mut lake, pool)? == "13"
+        lake.begin(false)?
+        let frame = enter_nested(mut lake, pool, Limits {}, true)?
+        for text in ["begin", "commit", "rollback", "begin; delete from t; commit"] {
+            assert (try nested_rows(key, text, pool)) is .Err(.Query { what: "nested SQL cannot control the transaction", .. })
+        }
+        leave_nested(mut lake, frame, pool)
+        assert lake.in_turn() && answered("select sum(n) from t", mut lake, pool)? == "9"
+        lake.end(false, pool)?
+    }
+}
+
+test "nested SQL withholds committed registration writes when a later module leaves a transaction open" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let dir = new_dir()
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        let observer = Lake.folder(dir)
+        defer observer.close()
+        assert answered("create table t as select 1 as n", mut observer, pool)? == "1"
+        let files = files_under("$dir/t/data")
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        start_nested(key, Lake.folder(dir), pool)?
+        assert nested_rows(key, "begin; insert into t values (2); commit", pool)? == ""
+        assert nested_rows(key, "select sum(n) from t", pool)? == "3"
+        assert answered("from t", mut observer, pool)? == "1"
+        assert nested_rows(key, "begin; create temp table u as select 4 as n", pool)? == "1"
+        let (snapshot, _, _) = nested_snapshot(key)?
+        assert std.sys.Fs.exists(snapshot.temps.dir)?
+        assert (try check_registration(key)) is .Err(.Query { what: "extension registration left a transaction open", .. })
+        assert (try finish_nested_start(key, pool)) is .Err(_)
+        close_nested(key, pool)
+        assert !std.sys.Fs.exists(snapshot.temps.dir)?
+        assert files_under("$dir/t/data") == files && answered("from t", mut observer, pool)? == "1"
+    }
+}
+
 test "nested SQL during startup shares one session with subsequent callbacks and the CLI" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
         let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?

@@ -33,6 +33,12 @@ def checks(binary, bridge, library):
     run(query("select nullif(i, 2048) as id, case when i <> 2048 then 'x' end as label "
               "from range(4101) t(i) order by i"), [(sum(range(4101)) - 2048,)])
     run(query("select missing_in_worker"), error="there is no column missing_in_worker")
+    # Random access is independent of Fetch and outlives the detached result.
+    run("select cpp_collect('select i, i::varchar from range(0) t(i)')", [(0,)])
+    run("select cpp_collect('select nullif(i, 2047), coalesce(nullif(i, 2047)::varchar, ''NULL'') "
+        "from range(4101) t(i) order by i')", [(sum(range(4101)) - 2047,)])
+    run("select cpp_collect('select -1000000000000123::bigint, ''-1000000000000123''')", [(-1000000000000123,)])
+    run("select cpp_collect('select missing_in_worker')", error="there is no column missing_in_worker")
     script(binary, plugin, [
         query("create temp table items(id bigint, label varchar); insert into items values (8, 'x'); "
               "select id, label from items"),

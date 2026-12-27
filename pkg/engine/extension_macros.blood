@@ -2,7 +2,17 @@
 /// name and kind, with all its overloads. Never run the registration text.
 namespace engine
 
-priv fn add_extension_macro(mut s: Start, text: str) -> Option<str> {
+priv fn macro_conflict(s: Start, name: str, table: bool) -> Option<str> {
+    if extension_conflict(name, .Some(table)) { return .Some("macro $name conflicts with a built-in") }
+    let occupied = if table { extension_table(s.extensions, name) } else { extension_kind(s.extensions, name) != .Absent }
+    if occupied { return .Some("macro $name conflicts with an extension function") }
+    for old in s.extension_macros {
+        if old.name == name && old.makes_table() == table { return .Some("duplicate extension macro $name") }
+    }
+    .None
+}
+
+priv fn add_extension_macro(mut s: Start, text: str, owner: str, qualify: bool) -> Option<str> {
     let parsed = sql.parse_keeping(text) catch {
         sql.SyntaxError { at, what } => return .Some("invalid macro at byte $at: $what")
     }
@@ -10,16 +20,15 @@ priv fn add_extension_macro(mut s: Start, text: str) -> Option<str> {
         return .Some("expected one CREATE MACRO definition")
     }
     if !extension.identifier(make.name) { return .Some("invalid extension macro name") }
-    if extension_conflict(make.name) { return .Some("macro ${make.name} conflicts with a built-in") }
-    if extension_kind(s.extensions, make.name) != .Absent || extension_table(s.extensions, make.name) {
-        return .Some("macro ${make.name} conflicts with an extension function")
+    let table = make.makes_table()
+    let name = make.name.clone()
+    if macro_conflict(s, name, table) is .Some(why) {
+        let qualifier = std.text.ascii_lower_str(owner)
+        if !qualify || !extension.function_schema(qualifier) { return .Some(move why) }
+        name = "$qualifier.${make.name}"
+        if macro_conflict(s, name, table) is .Some(other) { return .Some(move other) }
     }
-    for old in s.extension_macros {
-        if old.name == make.name && old.makes_table() == make.makes_table() {
-            return .Some("duplicate extension macro ${make.name}")
-        }
-    }
-    s.extension_macros.push(make.clone())
+    s.extension_macros.push(sql.Macro { name: move name, extension_name: owner.clone(), ..make.clone() })
     .None
 }
 
@@ -29,10 +38,12 @@ pub fn register_extension_macros(mut s: Start) -> Vec<str> fails { Error } {
     let warnings: Vec<str> = []
     for i in 0..s.extensions.len() {
         if !s.extensions[i].hook || s.extensions[i].name != "macro" { continue }
+        let owner = s.extensions[i].extension_name.clone()
+        let qualify = s.extensions[i].flags & extension.QUALIFY_ON_CONFLICT != 0
         let listed = call_extension_hook(s.extensions[i], "list", "", "") catch { e => fail located("", e) }
         if move listed is .Some(text) {
             for group in text.split("\0") {
-                if add_extension_macro(mut s, group) is .Some(why) { warnings.push(move why) }
+                if add_extension_macro(mut s, group, owner, qualify) is .Some(why) { warnings.push(move why) }
             }
         }
     }

@@ -22,6 +22,7 @@ struct Arguments {
     Arguments(Function &, const ib_call &);
     const ib_call &binding(const ib_call &call) const { return mapped ? empty : call; }
     bool valid(const ib_call &, uint64_t row) const;
+    void label(Expression &, const Function &, const ib_call &) const;
     std::unique_ptr<Chunk> chunk(Module &, const ib_call &, const std::vector<LogicalType> &,
                                  uint64_t count, uint64_t offset) const;
 };

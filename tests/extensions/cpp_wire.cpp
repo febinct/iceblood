@@ -249,6 +249,29 @@ void copy_frames() {
     rejects([&] { encode(r); });
 }
 
+void expression_names() {
+    Pair p;
+    ib_function fn{};
+    fn.kind = IB_SCALAR;
+    fn.flags = IB_EXPRESSION_NAMES;
+    fn.result = IB_BIGINT;
+    ib_extension m{IB_ABI_V1, sizeof(m), "test", "1", 1, &fn, nullptr, nullptr};
+    Request call{Op::Scalar, 0, 0, 0, 1};
+    rejects([&] { validate_arguments(call, fn, m); });
+    const char *labels[] = {"Total price"};
+    call.expressions = labels;
+    send_request(p.fd[0], call);
+    Request r;
+    Storage frame;
+    if (!receive_request(p.fd[1], r, frame)) throw std::runtime_error("unexpected EOF");
+    validate_arguments(r, fn, m);
+    assert(!std::strcmp(r.expressions[0], labels[0]));
+    fn.flags = 0;
+    rejects([&] { validate_arguments(r, fn, m); });
+    labels[0] = nullptr;
+    rejects([&] { encode(call); });
+}
+
 void variadic_parameters() {
     Pair p;
     const uint64_t types[]{IB_INTEGER, IB_DOUBLE, IB_VARCHAR};
@@ -823,6 +846,7 @@ int main() {
     settings();
     private_callbacks();
     copy_frames();
+    expression_names();
     variadic_parameters();
     vectors();
     supplemental();

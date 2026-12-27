@@ -135,6 +135,19 @@ static int32_t update(ib_call *c) {
     return 1;
 }
 
+/* An ordered aggregate with an observable result even for a long run of digits. */
+static int32_t digits(ib_call *c) {
+    if (c->argc != 1) return fail(c, "sort key passed as an argument");
+    total *t = c->state;
+    for (uint64_t i = 0; i < c->count; ++i) {
+        int64_t x = ((int64_t *)c->args[0].data)[i];
+        if (!c->args[0].valid[i] || x < 0 || x > 9) return fail(c, "expected a digit");
+        t->sum = (10 * t->sum + x) % 1000000007;
+        t->seen = 1;
+    }
+    return 1;
+}
+
 static int32_t combine(ib_call *c) {
     total *target = c->state;
     const total *source = c->other;
@@ -253,7 +266,11 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
         functions[0].flags = IB_PARALLEL;
     } else if (!strcmp(config, "mixed")) functions[1].name = "NATIVE_SUB";
     else if (!strcmp(config, "fail-init")) functions[1].init = reject;
-    else if (!strcmp(config, "fail-combine")) functions[1].combine = reject;
+    else if (!strcmp(config, "digits")) {
+        functions[1].name = "native_digits";
+        functions[1].update = digits;
+        functions[1].combine = reject;
+    } else if (!strcmp(config, "fail-combine")) functions[1].combine = reject;
     else if (!strcmp(config, "fail-finalize")) functions[1].finalize = reject;
     else if (!strcmp(config, "text-total")) functions[1].result = IB_VARCHAR;
     else if (!strcmp(config, "label=café = ok")) delta = 7;

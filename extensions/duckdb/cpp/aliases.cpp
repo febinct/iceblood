@@ -1,5 +1,6 @@
 #include "aliases.hpp"
 #include "registration.hpp"
+#include "context.hpp"
 
 namespace ibcpp {
 uint64_t alias_type(Module &, const LogicalType &type, uint64_t storage) {
@@ -25,6 +26,56 @@ bool has_alias(const LogicalType &type) {
     for (size_t i = 0; i < type.child_count(); ++i)
         if (has_alias(type.child(i))) return true;
     return false;
+}
+
+// A named list and a list of named elements can have identical storage.
+// Preserve the nearest alias, including its depth for unnamed outer lists.
+std::string sql_alias(const LogicalType &type) {
+    auto current = type;
+    std::string suffix;
+    while (current.id() == 101 && current.alias().empty()) {
+        if (suffix.size() >= 64) throw std::runtime_error("C++ type nesting exceeds 32 levels");
+        suffix += "[]";
+        current = current.child();
+    }
+    const auto &name = current.alias();
+    if (name.empty() || name == "JSON") return {};
+    if (name.size() >= 2 && name.compare(name.size() - 2, 2, "[]") == 0)
+        throw std::runtime_error("ambiguous C++ list alias");
+    return name + suffix;
+}
+
+std::string encoded_alias(const LogicalType &type) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string result;
+    for (unsigned char c : sql_alias(type)) {
+        result += digits[c >> 4];
+        result += digits[c & 15];
+    }
+    return result;
+}
+
+void describe_aliases(Function &fn) {
+    std::string suffix = ":";
+    if (fn.desc.kind != IB_TABLE && !(fn.desc.flags & IB_RESOLVE_SCALAR))
+        suffix += encoded_alias(result_type(*fn.module, fn));
+    for (auto type : fn.declared) suffix += ":" + encoded_alias(copy_type(type));
+    if (suffix.size() == 1 + fn.args.size()) return;
+    if (fn.name.size() + suffix.size() > 4095)
+        throw std::runtime_error("C++ aliases exceed descriptor limit");
+    fn.descriptor_name = fn.name + suffix;
+    fn.desc.flags |= IB_TYPE_ALIASES;
+}
+
+ib_field aliased_field(std::string &name, uint64_t tag, const LogicalType &type) {
+    auto alias = encoded_alias(type);
+    if (!alias.empty()) {
+        if (alias.size() + 1 + name.size() > 4095)
+            throw std::runtime_error("C++ alias exceeds field descriptor limit");
+        name = alias + ":" + name;
+        tag |= IB_ALIASED_FIELD;
+    }
+    return {name.c_str(), tag};
 }
 
 std::string type_key(std::string name) {

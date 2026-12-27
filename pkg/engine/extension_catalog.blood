@@ -1,0 +1,48 @@
+/// Copy SQL signatures once at registration. Catalog queries must not bind a
+/// dynamic scan or call an extension's scalar resolver to infer its result.
+namespace engine
+
+priv fn catalog_argument_type(f: extension.Function, kind: u64, alias: str) -> str fails { Error } {
+    if alias.len() > 0 { return alias.clone() }
+    if kind == extension.ANY { return "ANY" }
+    if kind < extension.NESTED { return exec.extension_type(kind).name() }
+    let parts = extension_parts(f.shapes, kind) catch { e => fail located("", e) }
+    if parts.len() == 0 { fail said("empty type for function ${f.name}") }
+    exec.part_name(parts, 0)
+}
+
+priv fn extension_catalog(fs: Vec<extension.Function>) -> Vec<sql.RegisteredFunction> fails { Error } {
+    let rows: Vec<sql.RegisteredFunction> = []
+    for f in fs {
+        if !f.sql_function() { continue }
+        let table = f.is_table()
+        // These scans are private implementation details of ATTACH and parser hooks.
+        if table && (f.name.starts_with(STORAGE_PREFIX) || f.name.starts_with("__ib_statement_")) { continue }
+        let row = sql.RegisteredFunction {
+            name: f.name.clone(), extension_name: f.extension_name.clone(),
+            kind: if table { "table" } else if f.aggregate { "aggregate" } else { "scalar" },
+        }
+        if !table {
+            row.result = catalog_argument_type(f, f.result, f.result_alias)?
+            row.stability = if f.flags & extension.STATEMENT_STABLE != 0 { "CONSISTENT_WITHIN_QUERY" }
+                else if f.flags & 2 != 0 { "VOLATILE" } else { "CONSISTENT" }
+        }
+        let relation = (f.flags & extension.TABLE_INPUT_MASK) >> extension.TABLE_INPUT_SHIFT
+        let positional = if f.dynamic() || f.flags & extension.PARAMETERS != 0 { f.positional } else { f.args.len() }
+        for i in 0..f.args.len() {
+            let typ = if i + 1 == relation { "TABLE" } else { catalog_argument_type(f, f.args[i], f.arg_alias(i))? }
+            if f.flags & extension.VARIADIC != 0 && i + 1 == positional {
+                row.variadic = move typ
+                continue
+            }
+            if i + 1 == f.args.len() && extension_keywords(f) {
+                if !table && row.variadic.len() == 0 { row.variadic = move typ }
+                continue
+            }
+            row.params.push(if i < f.names.len() && f.names[i].len() > 0 { f.names[i].clone() } else { "col$i" })
+            row.types.push(move typ)
+        }
+        rows.push(move row)
+    }
+    move rows
+}

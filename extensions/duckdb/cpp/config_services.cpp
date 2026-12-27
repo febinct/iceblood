@@ -2,6 +2,7 @@
 #include "catalog.hpp"
 #include "http.hpp"
 #include "planning.hpp"
+#include "operator.hpp"
 #include "storage.hpp"
 #include "syntax.hpp"
 #include "logging.hpp"
@@ -267,7 +268,7 @@ void check_config_services(Module &m, void *services) {
         publish_syntax(m, hooks.parsers, hooks.dialects, hooks.grammars);
         for (auto &p : hooks.planners) capture_planner(m, p.methods, std::size(p.methods), p.info);
         for (auto &o : hooks.optimizers) capture_optimizer(m, o.optimize, o.pre, o.info);
-        if (!hooks.operators.empty()) m.skip(m.name, "operator extension binding is unavailable");
+        capture_operators(m, hooks.operators);
         publish_planning(m);
         publish_storage(m, hooks.storage);
         if (!hooks.profilers.empty()) m.skip(m.name, "extension profiling is disabled");
@@ -279,6 +280,12 @@ void check_config_services(Module &m, void *services) {
 
 uint64_t private_query_attempts() {
     return blocked_queries.load(std::memory_order_relaxed);
+}
+
+std::vector<String> extension_schemas(Module &m) {
+    auto &manager = callbacks(m);
+    std::lock_guard<std::mutex> guard(manager.lock);
+    return manager.schemas;
 }
 
 std::vector<Shared> connection_hooks(Module &m) {
@@ -331,6 +338,11 @@ void run_load_hooks(Module &m, const std::function<void()> &load) {
 void add_callback(Module &m, Shared callback) {
     if (!callback) throw std::runtime_error("null extension callback");
     callbacks(m).add(m, [&](auto &hooks) { hooks.callbacks.push_back(std::move(callback)); });
+}
+
+void add_operator(Module &m, Shared op) {
+    if (!op) throw std::runtime_error("missing operator extension");
+    callbacks(m).add(m, [&](auto &hooks) { hooks.operators.push_back(std::move(op)); });
 }
 
 void add_parser(Module &m, ParserHook parser) {

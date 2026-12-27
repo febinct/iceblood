@@ -2,7 +2,14 @@
 // Compile with -fno-access-control -Wno-invalid-offsetof and IB_DUCKDB_PATCH=0 or 1.
 #include "../../extensions/duckdb/cpp/registration.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/catalog/dependency_manager.hpp"
+#include "duckdb/parser/parsed_data/create_schema_info.hpp"
+#include "duckdb/main/profiler/metrics_manager.hpp"
 #include "duckdb/parser/parsed_data/create_copy_function_info.hpp"
+#include "duckdb/common/types/column/column_data_collection_segment.hpp"
+#include "duckdb/execution/operator/persistent/physical_batch_copy_to_file.hpp"
+#include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/parser/parsed_data/create_pragma_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -10,6 +17,9 @@
 #include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/function/table_macro_function.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/main/http/http_transport_manager.hpp"
 #include "duckdb/main/http/http_retry_budget.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
@@ -130,6 +140,19 @@ FIELD(LogicalOperator, type, 8);
 FIELD(LogicalOperator, children, 16);
 FIELD(LogicalOperator, expressions, 40);
 FIELD(LogicalProjection, table_index, 104);
+SIZE(LogicalFilter, 128);
+FIELD(LogicalFilter, projection_map, 104);
+SIZE(LogicalGet, 1216);
+FIELD(LogicalGet, function, 112);
+FIELD(LogicalGet, returned_types, 624);
+FIELD(LogicalGet, names, 648);
+FIELD(LogicalGet, table_filters, 752);
+FIELD(LogicalGet, extra_info, 1008);
+FIELD(LogicalGet, column_ids, 1192);
+FIELD(BoundConjunctionExpression, children, 72);
+FIELD(BoundFunctionExpression, children, 472);
+static_assert(uint8_t(LogicalOperatorType::LOGICAL_GET) == 25 && uint8_t(LogicalOperatorType::LOGICAL_FILTER) == 2);
+static_assert(uint8_t(ExpressionClass::BOUND_CONJUNCTION) == 30 && uint8_t(ExpressionClass::BOUND_FUNCTION) == 33);
 static_assert(uint8_t(LogicalOperatorType::LOGICAL_PROJECTION) == 1 && uint8_t(LogicalOperatorType::LOGICAL_DUMMY_SCAN) == 29);
 SIZE(BoundCastInfo, patch ? 40 : 32);
 SIZE(BindCastInput, patch ? 40 : 32);
@@ -187,6 +210,32 @@ FIELD(TableMacroFunction, query_node, 144);
 FIELD(ColumnRefExpression, column_names, 56);
 FIELD(CreateCopyFunctionInfo, function, 320);
 FIELD(CopyFunction, plan, 128);
+FIELD(CopyFunction, execution_mode, 208);
+FIELD(CopyFunction, initialize_operator, 216);
+FIELD(CopyFunction, prepare_batch, 232);
+FIELD(CopyFunction, flush_batch, 240);
+FIELD(CopyFunction, desired_batch_size, 256);
+FIELD(PhysicalOperator, type, 40);
+FIELD(PhysicalCopyToFile, names, 984);
+FIELD(PhysicalCopyToFile, file_path, 1032);
+FIELD(PhysicalCopyToFile, per_thread_output, 1121);
+FIELD(PhysicalCopyToFile, partition_columns, patch ? 1256 : 1200);
+FIELD(PhysicalBatchCopyToFile, file_path, 984);
+FIELD(PhysicalBatchCopyToFile, batch_size, patch ? 1080 : 1024);
+SIZE(ColumnDataCollection, 120);
+FIELD(ColumnDataCollection, count, 40);
+FIELD(ColumnDataCollection, segments, 48);
+FIELD(ColumnDataAllocator, allocated_size, 120);
+FIELD(ColumnDataAllocator, managed_result_set, 144);
+SIZE(ColumnDataCollectionSegment, 152);
+FIELD(ColumnDataCollectionSegment, chunk_data, 64);
+FIELD(ColumnDataCollectionSegment, vector_data, 88);
+FIELD(ColumnDataCollectionSegment, child_indices, 112);
+SIZE(ChunkMetaData, patch ? 128 : 104);
+FIELD(ChunkMetaData, count, patch ? 104 : 80);
+SIZE(VectorMetaData, 56);
+FIELD(VectorMetaData, child_index, 40);
+FIELD(VectorMetaData, next_data, 48);
 FIELD(CopyFunction, copy_from_bind, 280);
 FIELD(CopyFunction, copy_from_function, 288);
 FIELD(CopyFunction, extension, 784);
@@ -235,9 +284,21 @@ FIELD(ScalarFunction, properties, abi_layout::properties);
 FIELD(AggregateFunction, properties, abi_layout::properties);
 FIELD(FunctionProperties, stability, 0);
 FIELD(FunctionProperties, null_handling, abi_layout::null_handling);
+FIELD(FunctionProperties, capture_argument_aliases, 4);
+FIELD(FunctionProperties, requires_expression_names, 5);
+FIELD(FunctionProperties, requires_ordered_execution, 6);
 
 FIELD(ExtensionLoader, db, 0);
+FIELD(CreateSchemaInfo, options, 320);
+FIELD(ExtensionCallbackManager, extension_schemas, 64);
+FIELD(DuckCatalog, dependency_manager, patch ? 128 : 80);
+FIELD(DuckCatalog, write_lock, patch ? 136 : 88);
+SIZE(DependencyManager, 232);
+FIELD(DependencyManager, subjects, 8);
+FIELD(DependencyManager, dependents, 120);
 SIZE(DuckSchemaEntry, 1504);
+FIELD(DuckSchemaEntry, table_functions, 608);
+FIELD(DuckSchemaEntry, functions, 944);
 FIELD(DuckSchemaEntry, coordinate_systems, 1392);
 SIZE(CatalogSet, 112);
 FIELD(CatalogSet, catalog_lock, 8);
@@ -319,6 +380,10 @@ FIELD(DatabaseInstance, connection_manager, patch ? 1752 : 1696);
 FIELD(DatabaseInstance, db_file_system, patch ? 1864 : 1808);
 FIELD(DatabaseInstance, local_db_file_system, patch ? 1872 : 1816);
 FIELD(DatabaseInstance, log_manager, patch ? 1880 : 1824);
+FIELD(DatabaseInstance, metrics_manager, patch ? 1888 : 1832);
+SIZE(MetricsManager, 72);
+FIELD(MetricsManager, registered_metrics, 48);
+SIZE(MetricInfo, 128);
 FIELD(AttachedDatabase, catalog, 392);
 FIELD(ScalarFunctionCatalogEntry, functions, 384);
 FIELD(CatalogEntry, tags, 160);
@@ -380,11 +445,13 @@ FIELD(QueryProfiler, query_metrics, patch ? 96 : 88);
 FIELD(QueryMetrics, bytes_read, 64);
 FIELD(QueryProfiler, is_explain_analyze, patch ? 520 : 360);
 FIELD(ClientData, default_database, 104);
+FIELD(ClientData, catalog_search_path, 96);
 FIELD(ClientData, file_opener, 136);
 FIELD(ClientData, client_file_system, 144);
 FIELD(ClientData, client_buffer_manager, 152);
 SIZE(CatalogSearchEntry, patch ? 96 : 72);
 SIZE(CatalogSearchPath, 56);
+FIELD(CatalogSearchPath, paths, 8);
 FIELD(ExpressionExecutor, context, 32);
 SIZE(BoundColumnRefExpression, 96);
 FIELD(BoundColumnRefExpression, binding, 72);
@@ -624,6 +691,7 @@ bool filesystem_slots() {
 }
 
 int main() {
+    using CreateSchema = optional_ptr<CatalogEntry> (Catalog::*)(CatalogTransaction, CreateSchemaInfo &);
     return !(filesystem_slots() &&
              SLOT(BufferManager::Unpin, 12) &&
              SLOT(BufferManager::GetUsedMemory, 13) &&
@@ -639,6 +707,8 @@ int main() {
              SLOT(SecretStorage::GetSecretByName, 7) &&
              SLOT(Logger::ShouldLog, 2) &&
              SLOT(CreateInfo::Copy, 3) &&
+             slot(CreateSchema(&Catalog::CreateSchema), 8, "CreateSchema") &&
+             SLOT(Catalog::GetDependencyManager, patch ? 45 : 44) &&
              SLOT(Catalog::LookupSchema, 9) &&
              SLOT(FileOpener::GetHTTPUtil, 6) &&
              SLOT(TableRef::ToString, 2) &&

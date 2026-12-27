@@ -1,0 +1,98 @@
+/// A statement-stable function with constant arguments is called once, on
+/// its first active row. Different batches and branches share the answer.
+namespace exec
+
+priv struct StableScalar {
+    priv address: u64,
+    priv args: Vec<extension.Column>,
+    priv inputs: extension.Inputs,
+    priv value: extension.Column,
+}
+
+priv struct StableValues {
+    priv bytes: u64 = 0,
+    priv entries: Vec<StableScalar> = [],
+}
+
+priv linear struct StableCalls {
+    priv values: std.sync.Shared<std.sync.Mutex<StableValues>>,
+}
+
+pub fn Context.begin_stable_scalars(mut cx: Context) fails { Error } {
+    let calls = StableCalls { values: std.sync.Shared.new_mutex<StableValues>(StableValues {}) }
+    match std.hot.try_box_new_shared<StableCalls>(move calls) {
+        .Ok(key) => { cx.stable_scalars = .Some(key) }
+        .Err(c) => {
+            let StableCalls { values } = move c
+            values.release_mutex()
+            fail wrong("no room for statement-stable extension calls")
+        }
+    }
+}
+
+pub fn Context.end_stable_scalars(mut cx: Context) {
+    if cx.stable_scalars is .Some(k) {
+        let StableCalls { values } = std.hot.box_into_inner<StableCalls>(k)
+        values.release_mutex()
+        cx.stable_scalars = .None
+    }
+}
+
+/// The lease is returned before dispatch, even on a cache miss.
+priv fn stable_values(k: u64) -> std.sync.Shared<std.sync.Mutex<StableValues>> {
+    let tag = std.hot.box_key<StableCalls>()
+    loop {
+        match std.hot.try_box_lease<StableCalls>(k, tag) {
+            .Claimed(pair) => {
+                let (lease, calls) = move pair
+                let values = calls.values.share()
+                std.hot.box_restore(move lease, move calls)
+                return move values
+            }
+            .Busy => continue,
+            .Invalid => { assert false }
+        }
+    }
+}
+
+priv fn stable_bytes(col: extension.Column) -> u64 {
+    let bytes: u64 = 192
+    for text in col.texts { bytes += text.len() }
+    for shape in col.supplemental {
+        bytes += 64
+        for field in shape.fields { bytes += 64 + field.name.len() }
+    }
+    bytes
+}
+
+priv fn stable_result(mut cache: StableValues, address: u64, args: Vec<extension.Column>, most: u64, constants: u64, inputs: extension.Inputs) -> extension.Column fails { extension.Error } {
+    for entry in cache.entries {
+        if entry.address == address && entry.args == args && entry.inputs == inputs { return entry.value.clone() }
+    }
+    let value = extension.scalar(address, args, 1, most, constants, inputs.result, inputs.shapes, inputs.present, inputs.expressions)?
+    let bytes = stable_bytes(value) + 256 + inputs.kinds.len() * 8
+    for arg in args { bytes += stable_bytes(arg) }
+    for name in inputs.expressions { bytes += 32 + name.len() }
+    for shape in inputs.shapes {
+        bytes += 64
+        for field in shape.fields { bytes += 64 + field.name.len() }
+    }
+    if bytes > std.u64.saturating_sub(most, cache.bytes) {
+        fail .Message { what: "statement-stable extension calls exceed the memory limit" }
+    }
+    cache.bytes += bytes
+    cache.entries.push(StableScalar { address, args: args.clone(), inputs: inputs.clone(), value: value.clone() })
+    move value
+}
+
+priv fn scalar_values(cx: Context, once: bool, address: u64, args: Vec<extension.Column>, count: u64, most: u64, constants: u64, inputs: extension.Inputs) -> extension.Column fails { extension.Error } {
+    if once && cx.stable_scalars is .Some(k) {
+        let cache = stable_values(k)
+        defer cache.release_mutex()
+        let result = cache.with_mutex(|mut values: StableValues| -> Result<extension.Column, extension.Error> {
+            try stable_result(mut values, address, args, most, constants, inputs)
+        })
+        return (move result)?
+    }
+    extension.scalar(address, args, count, most, constants, inputs.result, inputs.shapes, inputs.present, inputs.expressions)?
+}

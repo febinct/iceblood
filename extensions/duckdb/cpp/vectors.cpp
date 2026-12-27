@@ -483,7 +483,7 @@ void Buffer::set(const LogicalType &type, uint64_t index, const Value &v) {
         return;
     }
     require(type.id() != sqlnull_id, "non-NULL value in C++ SQLNULL vector");
-    if (!(type == v.type)) {
+    if (!type.accepts_storage(v.type)) {
         // Value(bool) is explicit. Passing a bool directly to SetValue can
         // therefore select Value(int32_t), even for a BOOLEAN column.
         if (kind == standard && type.id() == 10 && v.type.id() == 13 &&
@@ -495,9 +495,8 @@ void Buffer::set(const LogicalType &type, uint64_t index, const Value &v) {
             validity().set(i, true);
             return;
         }
-        // SetValue can supply a VARCHAR for the declared text alias. A
-        // GEOMETRY vector instead needs the engine's WKT parser, even
-        // though the two physical lanes are both string_t.
+        // GEOMETRY needs the WKT parser even though its physical lane
+        // has the same representation as VARCHAR.
         bool text = kind == strings && v.type.id() == 25 && v.type.alias().empty() &&
                     !v.type.has_extension() && !type.has_extension();
         if (text && type.id() == 60 && type.alias().empty()) {
@@ -506,7 +505,7 @@ void Buffer::set(const LogicalType &type, uint64_t index, const Value &v) {
             validity().set(i, true);
             return;
         }
-        require(text && type.id() == 25 && !type.alias().empty(), "C++ extension vector value needs a cast");
+        throw std::runtime_error("C++ extension vector value needs a cast");
     }
     if (kind == strings) {
         auto &s = v.bytes();
@@ -842,6 +841,19 @@ void Chunk::move_to(void *output) {
     target.count = source.count;
 }
 void destroy_chunk(void *p) { static_cast<DataChunk *>(p)->~DataChunk(); }
+FlatColumn flat_column(const void *p) {
+    require(p, "missing C++ extension vector");
+    const auto &v = at<Vector>(p);
+    require(v.buffer && v.buffer->encoding == flat, "expected a flat C++ extension vector");
+    check_output(v.type, v);
+    const auto &b = *v.buffer;
+    require(b.count <= b.capacity(), "invalid flat C++ extension vector size");
+    FlatColumn out{b.raw(), b.validity().bits, b.count, lane_width(v.type.physical()), {}};
+    if (b.kind == structure) {
+        for (auto &child : b.fields()) out.children.push_back(&child);
+    } else if (b.kind == list || b.kind == array_buffer) out.children.push_back(&b.child());
+    return out;
+}
 Value vector_value(const void *p, uint64_t row) {
     const auto &v = resolve(*static_cast<const Vector *>(p), row);
     return v.buffer->get(v.type, row);

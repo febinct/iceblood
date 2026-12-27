@@ -23,6 +23,119 @@ priv fn nested_execution(key: u64, writable: bool) fails { Error } {
     std.hot.box_restore(move lease, move queries)
 }
 
+@derive(Copy)
+priv enum RegistrationStep {
+    Read
+    Write
+    Begin(bool)
+    Commit
+    Rollback
+}
+
+/// Transaction statements are intercepted only at the top level of a
+/// registration request. No other callback can finish its caller's turn.
+priv fn registration_control(s: sql.Statement, key: u64) -> Option<RegistrationStep> fails { Error } {
+    if key == 0 { return .None }
+    let step: RegistrationStep = match s {
+        .Begin { reads } => .Begin(reads),
+        .Commit => .Commit,
+        .Rollback => .Rollback,
+        _ => return .None,
+    }
+    let (lease, queries) = hold_nested(key)?
+    let n = queries.frames.len()
+    let startup = n > 0 && queries.frames[n - 1].startup
+    std.hot.box_restore(move lease, move queries)
+    if startup { .Some(step) } else { .None }
+}
+
+/// A failed statement requires ROLLBACK only inside an explicit BEGIN.
+priv fn fail_registration(key: u64) {
+    let held: Result<(std.hot.BoxLease<NestedQueries>, NestedQueries), Error> = try hold_nested(key)
+    let .Ok(pair) = move held else { return }
+    let (lease, queries) = move pair
+    let n = queries.frames.len()
+    if n > 0 && queries.frames[n - 1].registration is .Some(_) { queries.frames[n - 1].lake.break_turn() }
+    std.hot.box_restore(move lease, move queries)
+}
+
+/// All modules publish together. Save the session at BEGIN instead of
+/// committing previous modules' staged changes to start another turn.
+priv fn registration_step(mut f: NestedFrame, s: RegistrationStep) -> Option<(Lake, Lake)> needs { objstore.Host } fails { Error } {
+    if !f.startup { fail said("nested SQL cannot control the transaction") }
+    if s is .Begin(reads) {
+        if f.registration is .Some(_) { fail said("cannot start a transaction within a transaction") }
+        let before = f.lake.clone()
+        if std.mem.take(mut f.lake.turn) is .Some(t) {
+            t.reads = reads
+            f.lake.turn = .Some(move t)
+        } else { f.lake.begin(reads)? }
+        f.registration = .Some(move before)
+        return .None
+    }
+    if s is .Rollback {
+        let .Some(before) = std.mem.take(mut f.registration) else { fail said("no registration transaction is active") }
+        let abandoned = std.mem.replace<Lake>(mut f.lake, move before)
+        return .Some((move abandoned, f.lake.clone()))
+    }
+    if !(s is .Commit) || f.registration is .None { fail said("no registration transaction is active") }
+    if f.lake.turn is .Some(t) && t.broken { fail said("Current transaction is aborted (please ROLLBACK)") }
+    if std.mem.take(mut f.lake.turn) is .Some(t) {
+        t.reads = false
+        f.lake.turn = .Some(move t)
+    }
+    f.registration = .None
+    .None
+}
+
+priv fn registration_result(key: u64, s: RegistrationStep, pool: objstore.Pool, limits: Limits) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let answer = nothing(Job { text: "", known: [], limits: limits.clone() }, pool)?
+    errdefer answer.close()
+    let (lease, queries) = hold_nested(key)?
+    let n = queries.frames.len()
+    if n == 0 {
+        std.hot.box_restore(move lease, move queries)
+        fail said("the nested SQL statement has finished")
+    }
+    let result: Result<Option<(Lake, Lake)>, Error> = try registration_step(mut queries.frames[n - 1], s)
+    std.hot.box_restore(move lease, move queries)
+    let cleanup = (move result)?
+    if move cleanup is .Some((abandoned, saved)) { discard_nested(abandoned, saved, pool) }
+    move answer
+}
+
+/// Keep the writer lock across explicit boundaries. Each intervening
+/// group of statements has the usual nested SQL batch semantics.
+priv fn registration_batch(text: str, parts: Vec<(u64, str)>, steps: Vec<RegistrationStep>, key: u64, pool: objstore.Pool, limits: Limits) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let i: u64 = 0
+    while i < parts.len() {
+        let start = i
+        let answer: Answer = if !(steps[i] is .Read | .Write) {
+            i += 1
+            registration_result(key, steps[start], pool, limits) catch { e => fail error_at_text(e, text, parts[start].0) }
+        } else {
+            let write = false
+            while i < parts.len() && (steps[i] is .Read | .Write) {
+                if steps[i] is .Write { write = true }
+                i += 1
+            }
+            let group = parts[start..i].to_vec()
+            if write { write_nested(text, group, key, pool, limits, [])? } else {
+                let (snapshot, _, _) = nested_snapshot(key)?
+                let reader = nested_reader(move snapshot, pool)
+                nested_batch(text, group, mut reader, pool, limits, [])?
+            }
+        }
+        if i == parts.len() { return move answer }
+        answer.close()
+    }
+    fail said("nested SQL needs a statement")
+}
+
 /// The host couldn't deliver a result (for example, its vectors were too
 /// large). Never commit a write for which the caller got an error.
 pub fn abort_nested(key: u64) {
@@ -121,7 +234,7 @@ priv fn write_nested(text: str, parts: Vec<(u64, str)>, key: u64, pool: objstore
 {
     let (old, _, _) = nested_snapshot(key)?
     if old.nested_pins != key { fail said("the nested SQL statement has finished") }
-    if !old.writes || !old.follows || old.turn is .Some(t) && t.reads { fail said("nested SQL cannot change a read-only session or transaction") }
+    if nested_session_read_only(old) { fail said("nested SQL cannot change a read-only session or transaction") }
     let own = nested_reader(old.clone(), pool, true)
     if !own.in_turn() { own.begin(false)? }
     let answer = nested_batch(text, parts, mut own, pool, limits, values) catch { e => {

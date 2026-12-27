@@ -49,10 +49,10 @@ pub fn extension_leaf(t: Type) -> Option<u64> {
 /// the expression key so identical registers at different SQL widths cannot
 /// share one scalar result. Calls with ANY inputs or a resolved result need the suffix.
 pub fn extension_signature(name: str, inputs: extension.Inputs) -> str {
-    if inputs.kinds.len() == 0 && inputs.result == 0 && inputs.present == 0 { name.clone() } else { "$name ${std.json.encode(inputs)}" }
+    if inputs.kinds.len() == 0 && inputs.result == 0 && inputs.present == 0 && inputs.expressions.len() == 0 { name.clone() } else { "$name ${std.json.encode(inputs)}" }
 }
 
-priv fn scalar_inputs(signature: str) -> extension.Inputs fails { Error } {
+pub fn scalar_inputs(signature: str) -> extension.Inputs fails { Error } {
     let at: u64 = signature.find(" ") ?? signature.len()
     if at == signature.len() { return extension.Inputs {} }
     std.json.decode<extension.Inputs>(signature[at + 1..]) catch { _ => fail wrong("invalid extension signature") }
@@ -152,7 +152,7 @@ priv fn literal_arguments(mut scan: ExtensionScan, shapes: Vec<Vec<tabular.Part>
 
 pub fn resolve_scalar(mut scan: ExtensionScan, shapes: Vec<Vec<tabular.Part>>) -> extension.TableSchema fails { Error } {
     let (args, room) = literal_arguments(mut scan, shapes, 1 << 30)?
-    extension.resolve_scalar(scan.address, args, scan.inputs.constants, room, scan.inputs.present) catch { e => fail aggregate_error(e) }
+    extension.resolve_scalar(scan.address, args, scan.inputs.constants, room, scan.inputs.present, scan.inputs.expressions) catch { e => fail aggregate_error(e) }
 }
 
 /// Even a constant has a register. The last one drives the call, including one with no SQL arguments.
@@ -204,7 +204,7 @@ priv fn eval_scalar(mut w: Worker, cx: Context, names: [parquet.StrTable], x: In
             w.full = true
             return
         }
-        scalar_batch(mut w, cx, names, x, call, address, mut d, rows[from..to], (most - 3 * bytes) / 2)
+        scalar_batch(mut w, cx, names, x, call, address, flags, mut d, rows[from..to], (most - 3 * bytes) / 2)
         from = to
     }
 }
@@ -229,7 +229,9 @@ priv fn scalar_end(w: Worker, cx: Context, names: [parquet.StrTable], call: Text
     (rows.len(), bytes)
 }
 
-priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, call: TextCall, address: u64, mut d: Reg, rows: [u64], most: u64) {
+priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, call: TextCall, address: u64, flags: u64, mut d: Reg, rows: [u64], most: u64) {
+    let once = flags & extension.STATEMENT_STABLE != 0 && call.args.all(|g: TextArg| -> bool { g.v != 0 })
+    let count = if once { 1 } else { rows.len() }
     let args: Vec<extension.Column> = []
     let constants: u64 = 0
     for k in 0..call.args.len() {
@@ -238,7 +240,7 @@ priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: I
         let col = extension.Column { kind: kind }
         if g.v != 0 { constants |= 1u64 << k }
         let r: view Reg = w.regs[x.args[k].to_u64()]
-        for i in rows {
+        for i in rows[0..count] {
             let valid: bool = !r.nulls || bit(r.valid, i)
             let text: [u8] = if valid && g.typ.is_bytes() { w.arg_text(cx, names, g, i) } else { "" }
             extension_push(mut col, valid, r.at(i), text)
@@ -246,7 +248,7 @@ priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: I
         args.push(move col)
     }
     extension.supply(mut args, call.native_args.shapes)
-    let out: extension.Column = extension.scalar(address, args, rows.len(), most, constants, call.native_args.result, call.native_args.shapes, call.native_args.present) catch {
+    let out: extension.Column = scalar_values(cx, once, address, args, count, most, constants, call.native_args) catch {
         extension.Error.Message { what } => {
             w.why = what.clone()
             for i in rows { d.fail_for(i, Why.Said.bit() | w.note_why(site_of(x.dst.to_u64()), i)) }
@@ -255,19 +257,20 @@ priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: I
     }
     for k in 0..rows.len() {
         let i: u64 = rows[k]
-        if out.valid[k] == 0 { d.set_null(i) }
+        let j = if once { 0 } else { k }
+        if out.valid[j] == 0 { d.set_null(i) }
         else if call.typ.is_bytes() {
-            let text: [u8] = out.texts[k]
+            let text: [u8] = out.texts[j]
             if text.len() > LARGE && !w.fits(text.len()) { return }
             d.vals[i] = w.store_value(call.out, text)
-        } else { d.put(i, .Some(extension_number(out, k))) }
+        } else { d.put(i, .Some(extension_number(out, j))) }
     }
 }
 
 /// A computed wide key can restart an entire group of pipelines, including
 /// branches that had already run. Never replay a volatile callback.
 priv fn volatile_callback(e: Ex) -> bool {
-    if e.op is .Call(.Extension { flags, .. }) && flags & 2 != 0 { return true }
+    if e.op is .Call(.Extension { flags, .. }) && flags & (2 | extension.ORDERED) != 0 { return true }
     for a in e.args { if volatile_callback(a) { return true } }
     false
 }

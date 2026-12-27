@@ -44,8 +44,8 @@ static_assert(sizeof(Behavior) == 320 && offsetof(Behavior, info) == 288);
 inline void check_scan(const Behavior &b) {
     if (b.in_out_final && !b.in_out)
         throw std::runtime_error("C++ table finalizer requires an input function");
-    if (!b.bind || (!b.scan && !b.in_out))
-        throw std::runtime_error("missing C++ table bind or scan callback");
+    if (!b.scan && !b.in_out)
+        throw std::runtime_error("missing C++ table scan callback after bind");
 }
 
 struct Bound {

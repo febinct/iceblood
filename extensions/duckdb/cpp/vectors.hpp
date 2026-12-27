@@ -35,6 +35,14 @@ private:
 // The package owns the allocation after detach. Its destructor hook only
 // releases the chunk's columns and caches.
 void destroy_chunk(void *);
+// Borrow the lanes and child vectors for the lifetime of this flat chunk.
+struct FlatColumn {
+    const void *data;
+    const uint64_t *validity;
+    uint64_t count, width;
+    std::vector<const void *> children;
+};
+FlatColumn flat_column(const void *vector);
 Value vector_value(const void *, uint64_t row);
 void set_vector_value(void *, uint64_t row, const Value &);
 Value chunk_value(const void *, uint64_t col, uint64_t row);

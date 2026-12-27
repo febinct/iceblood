@@ -1,0 +1,77 @@
+namespace engine
+
+/// Bind against the real schemas without invoking a module. C++ registration
+/// and dispatch are covered by tests/extensions/cpp_planning.py.
+priv fn planning_bound(text: str) -> Statement fails { sql.SyntaxError, exec.Error } {
+    let fs: Vec<extension.Function> = [
+        extension.Function { name: "planning", hook: true, args: [4, 4, 4], result: 4, aggregate: false, flags: 0, address: 0 },
+        extension.Function { name: "small_rows", fields: [extension.Field { name: "v", kind: 9 }], args: [5], result: 1, aggregate: false, flags: 0, address: 1 },
+    ]
+    bind(sql.parse(text)?, tpch_tables(), [], [], 0, exec.Luck.seeded(0), false, fs)?
+}
+
+test "a planning rewrite can expose a filter-only column by its pruned scan ordinal" {
+    let s = optimize(planning_bound("select n_nationkey as k from nation where n_regionkey = 5")?)
+    let .Some(payload) = planning_projection(s) else { assert false; return }
+    assert payload.starts_with("#2:7365715f7363616e\n")
+    assert payload.ends_with("?1\n1:c0,2,r1,5\n2:6b:r0\n")
+    apply_projection(mut s, payload.replace("r1,5", "r1,7").replace("6b:r0", "6b:r1"), false)?
+    let .Project { input: .Scan { table, ids, fields, filter, extra }, items } = s.plan else { assert false; return }
+    assert table == 1 && fields == [0, 2] && extra.len() == 0
+    assert items[0].1 == exec.Ex.col(ids[1], .Int)
+    assert exec.constant(filter[0].replace(ids, [exec.Ex.int(5), exec.Ex.int(7)]))?.is_true()
+    assert exec.constant(filter[0].replace(ids, [exec.Ex.int(7), exec.Ex.int(5)]))?.is_false()
+}
+
+test "planner arithmetic retains the table function's integer width and overflow checks" {
+    let s = planning_bound("select v + 1::smallint as k from small_rows(1)")?
+    let .Some(payload) = planning_projection(s) else { assert false; return }
+    assert payload.ends_with("9:76\n9:6b:m0,r0,1\n")
+    apply_projection(mut s, payload.replace("m0,r0,1", "m2,r0,2"), false)?
+    let .Project { input: .Extension(scan), items } = s.plan else { assert false; return }
+    let id = scan.columns[0].0
+    assert scan.name == "small_rows" && scan.args[0].v == 1
+    assert exec.constant(items[0].1.replace([id], [exec.Ex.int(11)]))?.v == 22
+    assert (try exec.constant(items[0].1.replace([id], [exec.Ex.int(16384)]))) is .Err(_)
+}
+
+test "a planning reply cannot change scan identity or send untyped or incomplete expressions" {
+    let s = planning_bound("select i < 2 or i = 3 as b from range(5) t(i)")?
+    let .Some(payload) = planning_projection(s) else { assert false; return }
+    let slot = "o,c2,2,r0,2,c0,2,r0,3"
+    assert payload.contains(slot) && payload.starts_with("#1:72616e6765\n")
+    for invalid in ["c0,2,r1,3", "c0,5,r0,3", "c0,2,r0", "a,1,0,1", "m0,0,1", "c9,2,r0,2", "c0,24,n,n"] {
+        assert (try apply_projection(mut s, payload.replace(slot, invalid), false)) is .Err(_)
+    }
+    assert (try apply_projection(mut s, payload.replace("#1:72616e6765", "#1:78"), false)) is .Err(_)
+    apply_projection(mut s, payload.replace(slot, "a,c3,2,r0,2,c6,2,r0,4"), false)?
+    let .Project { input: .Unnest { ids, .. }, items } = s.plan else { assert false; return }
+    for i in [2i64, 3, 4] {
+        assert exec.constant(items[0].1.replace(ids, [exec.Ex.int(i)]))?.is_true() == (i == 3)
+    }
+}
+
+test "the planning bridge never drops an unsupported expression or secure view" {
+    let s = planning_bound("select upper(r_name) from region")?
+    assert planning_projection(s) is .None
+    let p = planning_bound("select r_name from region")?
+    let source = std.mem.replace<Plan>(mut p.plan, .One)
+    let .Project { input, items } = move source else { assert false; return }
+    p.plan = .Project { input: .Secure { name: "guarded", input: move input }, items: move items }
+    assert planning_projection(p) is .None
+}
+
+test "planning skips lossy comparisons after widening a FLOAT column to DOUBLE" {
+    let source = "from (values (16777216::float)) t(x)"
+    let check = "x::double = 16777217::double"
+    let s = planning_bound("select $check as b $source")?
+    assert planning_projection(s) is .None
+    let .Project { input: .Rows { ids, rows }, items } = s.plan else { assert false; return }
+    assert exec.constant(items[0].1.replace(ids, rows[0]))? == exec.Ex.truth(false)
+    assert planning_projection(planning_bound("select x $source where $check")?) is .None
+    let exact = planning_bound("select 16777216::double = x::double as b $source")?
+    let .Some(payload) = planning_projection(exact) else { assert false; return }
+    apply_projection(mut exact, payload, false)?
+    let .Project { input: .Rows { ids: cols, rows: data }, items: exprs } = exact.plan else { assert false; return }
+    assert exec.constant(exprs[0].1.replace(cols, data[0]))?.is_true()
+}

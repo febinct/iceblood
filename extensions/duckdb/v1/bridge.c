@@ -192,11 +192,22 @@ typedef struct {
     struct module *owner;
 } database_handle;
 
+typedef struct {
+    uint16_t first, end;
+} slot_range;
+
+typedef struct {
+    const char *version, *minimum;
+    const slot_range *ranges;
+} unstable_layout;
+
 typedef struct module {
     ib_extension_with_types desc;
     ib_registry registry;
     ib_host host;
     char name[256], version[33];
+    const unstable_layout *unstable;
+    void *legacy_api;
     void *library;
     void *adapter;
     const ib_extension *dependency;
@@ -580,7 +591,7 @@ static duckdb_state register_one(definition *d) {
         copy->fn.desc.flags |= IB_VARIADIC;
     }
     for (definition *other = loading->registered; other; other = other->next) {
-        if (strcasecmp(name, other->fn.desc.name)) continue;
+        if (other->fn.desc.kind == IB_TABLE || strcasecmp(name, other->fn.desc.name)) continue;
         if (fn->desc.kind != other->fn.desc.kind) {
             free_definitions(copy);
             return fail("conflicting DuckDB function kinds");
@@ -852,7 +863,8 @@ static duckdb_state register_table_function(duckdb_connection con, duckdb_table_
     for (definition *d = loading->skipped_tables; d; d = d->next)
         if (!strcasecmp(d->fn.desc.name, name)) return fail("duplicate DuckDB table function");
     for (definition *d = loading->registered; d; d = d->next)
-        if (!strcasecmp(d->fn.desc.name, name)) return fail("duplicate DuckDB table function");
+        if (d->fn.desc.kind == IB_TABLE && !strcasecmp(d->fn.desc.name, name))
+            return fail("duplicate DuckDB table function");
     if (loading->desc.base.count == 65535) return fail("too many DuckDB functions");
     definition *copy = snapshot(h->builder, name);
     if (!copy) return DuckDBError;
@@ -1090,13 +1102,14 @@ static void close_module(void *user) {
     if (m->adapter) dlclose(m->adapter);
     ib_duck_config_close(&m->config);
     free(m->functions);
+    free(m->legacy_api);
     ib_registry_clear(&m->registry);
     free(m);
 }
 
 /* Only the stable C_STRUCT prefix is append-only. Validate both the package
    and the requested table before exposing any function pointers. */
-static bool supported(const char *version) {
+static bool supported_stable(const char *version) {
     if (!version || strncmp(version, "v1.", 3) || version[3] < '2' || version[3] > '5' ||
         version[4] != '.' || !version[5]) return false;
     const char *patch = version + 5;
@@ -1123,12 +1136,16 @@ static const void *get_api(duckdb_extension_info info, const char *version) {
         ib_duck_error("invalid DuckDB extension handle");
         return NULL;
     }
-    if (!supported(version)) {
+    const unstable_layout *layout = loading->unstable;
+    bool supported = layout ? version && (!strcmp(version, layout->version) ||
+                                          (layout->minimum && !strcmp(version, layout->minimum)))
+                            : supported_stable(version);
+    if (!supported) {
         ib_duck_error("unsupported DuckDB C API version requested during initialization");
         return NULL;
     }
     loading->requested = true;
-    return &loading->api;
+    return loading->legacy_api ? loading->legacy_api : &loading->api;
 }
 
 #if defined(__APPLE__)
@@ -1161,6 +1178,57 @@ static bool matches(const char field[32], const char *expected) {
     return len <= 32 && !memcmp(field, expected, len) && !memcmp(field + len, (char[32]){0}, 32 - len);
 }
 
+/* The 1.5.x versions below share the first 546 slots of the pinned v2.0.1
+   header. Earlier tables omit groups in the middle. Each range is [first,
+   end) in that header, in the order of the older duckdb_extension.h. All
+   shared structs match, including 1.3.0 VARINT (renamed BIGNUM, type 35). */
+_Static_assert(offsetof(duckdb_ext_api_v1, duckdb_create_timestamp_tz_ns) == 546 * sizeof(void (*)(void)),
+               "unexpected DuckDB C v1 prefix");
+
+static const slot_range slots_130[] = {
+    {0, 408}, {500, 504}, {511, 516}, {527, 528}, {532, 534}, {536, 544}, {0, 0}
+};
+static const slot_range slots_144[] = {
+    {0, 410}, {411, 416}, {468, 477}, {500, 520}, {527, 528}, {531, 545}, {0, 0}
+};
+
+static const unstable_layout *supported_unstable(const char field[32]) {
+    /* The footer selects the table. Some entrypoints pass a minimum API
+       instead of the build tag, including the old header default v1.2.0.
+       Accept those exact pairs only. */
+    static const unstable_layout layouts[] = {
+        {"v1.3.0", "v1.2.0", slots_130},
+        {"v1.4.4", "v1.2.0", slots_144},
+        {"v1.5.2", NULL, NULL},
+        {"v1.5.3", NULL, NULL},
+        {"v1.5.4", "v1.0.0", NULL},
+        {"v1.5.5", NULL, NULL},
+        {"v1.5.6", NULL, NULL},
+    };
+    for (size_t i = 0; i < sizeof(layouts) / sizeof(*layouts); ++i)
+        if (matches(field, layouts[i].version)) return &layouts[i];
+    return NULL;
+}
+
+/* Keep the adapter's own calls on the complete table. Only the extension
+   receives the compact 428- or 459-slot layout, valid until dlclose. */
+static bool legacy_table(module *m, char *error) {
+    if (!m->unstable || !m->unstable->ranges) return true;
+    m->legacy_api = calloc(1, sizeof(m->api));
+    if (!m->legacy_api) {
+        snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB C API table");
+        return false;
+    }
+    const size_t width = sizeof(void (*)(void));
+    unsigned char *out = m->legacy_api;
+    for (const slot_range *r = m->unstable->ranges; r->end; ++r) {
+        size_t bytes = (r->end - r->first) * width;
+        memcpy(out, (unsigned char *)&m->api + r->first * width, bytes);
+        out += bytes;
+    }
+    return true;
+}
+
 static bool metadata(module *m, const char *path, char *error) {
     char fields[8][32];
     FILE *file = fopen(path, "rb");
@@ -1170,19 +1238,29 @@ static bool metadata(module *m, const char *path, char *error) {
     }
     bool read_ok = !fseek(file, -512, SEEK_END) && fread(fields, 1, sizeof(fields), file) == sizeof(fields);
     fclose(file);
-    if (!read_ok || !matches(fields[7], "4"))
+    if (!read_ok || !matches(fields[7], "4")) {
         snprintf(error, IB_ERROR_SIZE, "invalid DuckDB extension metadata");
-    else if (!matches(fields[3], "C_STRUCT"))
-        snprintf(error, IB_ERROR_SIZE, "expected DuckDB C_STRUCT extension");
-    else if (!memchr(fields[5], 0, 32) || !matches(fields[5], fields[5]) || !supported(fields[5]))
-        snprintf(error, IB_ERROR_SIZE, "unsupported DuckDB C API version %.32s", fields[5]);
-    else if (!matches(fields[6], PLATFORM))
-        snprintf(error, IB_ERROR_SIZE, "expected DuckDB platform " PLATFORM ", got %.32s", fields[6]);
-    else {
-        memcpy(m->version, fields[4][0] ? fields[4] : fields[5], 32);
-        return true;
+        return false;
     }
-    return false;
+    if (matches(fields[3], "C_STRUCT_UNSTABLE")) {
+        m->unstable = supported_unstable(fields[5]);
+        if (!m->unstable) {
+            snprintf(error, IB_ERROR_SIZE, "unsupported DuckDB unstable C API version %.32s", fields[5]);
+            return false;
+        }
+    } else if (!matches(fields[3], "C_STRUCT")) {
+        snprintf(error, IB_ERROR_SIZE, "expected DuckDB C_STRUCT or legacy C_STRUCT_UNSTABLE extension");
+        return false;
+    } else if (!memchr(fields[5], 0, 32) || !matches(fields[5], fields[5]) || !supported_stable(fields[5])) {
+        snprintf(error, IB_ERROR_SIZE, "unsupported DuckDB C API version %.32s", fields[5]);
+        return false;
+    }
+    if (!matches(fields[6], PLATFORM)) {
+        snprintf(error, IB_ERROR_SIZE, "expected DuckDB platform " PLATFORM ", got %.32s", fields[6]);
+        return false;
+    }
+    memcpy(m->version, fields[4][0] ? fields[4] : fields[5], 32);
+    return true;
 }
 
 /* A pure alias can delegate to a different DuckDB ABI. Its adapter owns
@@ -1296,6 +1374,7 @@ static bool load(module *m, const char *path, const ib_host *host, char *error) 
     }
 
     fill_api(&m->api);
+    if (!legacy_table(m, error)) return false;
     m->config.api = &m->api;
     m->tail = &m->registered;
     m->database.owner = m;
@@ -1343,7 +1422,10 @@ static bool load(module *m, const char *path, const ib_host *host, char *error) 
             m->functions[++i] = d->fn.desc;
             m->functions[i].kind = IB_TRY_CAST;
             m->functions[i].scalar = try_cast;
-        } else if (d->fn.desc.kind != IB_TABLE) m->functions[i].flags |= IB_CALLED_ON_NULL;
+        } else {
+            m->functions[i].flags |= IB_QUALIFY_ON_CONFLICT;
+            if (d->fn.desc.kind != IB_TABLE) m->functions[i].flags |= IB_CALLED_ON_NULL;
+        }
         ++i;
     }
     if (m->replacements.first) m->functions[i++] = ib_duck_replacements_function(&m->replacements, m->name);

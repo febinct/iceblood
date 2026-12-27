@@ -21,6 +21,7 @@ struct Request {
     uint64_t result = 0; // resolved scalar result tag, zero for fixed signatures
     uint64_t present = 0; // IB_PARAMETERS, independent of the constant mask
     const ib_copy *copy = nullptr; // COPY init only
+    const char *const *expressions = nullptr;
 };
 
 struct Reply {

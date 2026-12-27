@@ -1,5 +1,6 @@
 #pragma once
 #include "abi.hpp"
+#include <deque>
 
 namespace ibcpp {
 inline constexpr uint8_t any_id = 3;
@@ -21,6 +22,7 @@ struct LogicalType {
     uint8_t physical() const;
     const std::string &alias() const;
     bool has_extension() const;
+    bool accepts_storage(const LogicalType &source) const;
     void set_alias(std::string);
     const std::string &crs() const;
     size_t child_count() const;
@@ -49,7 +51,11 @@ uint8_t logical_id(const void *logical);
 bool is_any(const LogicalType &);
 bool has_any(const LogicalType &);
 LogicalType bind_any(const LogicalType &declared, const LogicalType &concrete);
+uint64_t table_parameter_type(Module &, const LogicalType &);
+Value make_table_value(const LogicalType &, const ib_vector &, std::deque<std::string> &buffers);
 void validate_union(const std::vector<Value> &);
+void describe_result(ib_call &, const LogicalType &, const char *field = "result");
+void verify_result(const Module &, const ib_call &, const LogicalType &);
 uint8_t physical_type(uint64_t ib);
 LogicalType pointer_type();
 LogicalType unknown_type();

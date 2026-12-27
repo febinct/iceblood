@@ -4,9 +4,11 @@
 #include "connection.hpp"
 #include "context.hpp"
 #include "hooks.hpp"
+#include "options.hpp"
 #include <charconv>
 #include <limits>
 #include <string_view>
+#include <unordered_set>
 
 namespace ibcpp {
 namespace {
@@ -197,10 +199,23 @@ Value convert(const LogicalType &type, String text) {
     return value;
 }
 
-const SecretProvider *resolve(const Secrets &manager, const String &type, String provider) {
+bool discovers_credentials(const SecretProvider &fn) {
+    auto provider = type_key(fn.provider);
+    return provider == "credential_chain" || (type_key(fn.type) == "azure" && provider == "managed_identity");
+}
+
+// The parent package names the whole worker, including its dependencies.
+// Resolve the same qualifier for lookup and creation, but pass only the
+// registered name to the provider and its SecretManager.
+const SecretProvider *resolve(const Module &m, const Secrets &manager, const String &type, String provider) {
     auto it = manager.functions.find(type);
     if (it == manager.functions.end()) return nullptr;
-    if (provider.empty()) {
+    auto dot = provider.find('.');
+    if (dot != String::npos) {
+        if (!IdentifierEqual{}(m.name, provider.substr(0, dot))) return nullptr;
+        provider.erase(0, dot + 1);
+        if (provider.empty()) return nullptr;
+    } else if (provider.empty()) {
         auto kind = manager.types.find(type);
         if (kind == manager.types.end()) return nullptr;
         provider = kind->second.provider;
@@ -219,6 +234,41 @@ String take(std::string_view &source) {
     String field(source.substr(0, end));
     source.remove_prefix(end + 1);
     return field;
+}
+
+// A collection starts with an empty key and a list/map tag followed
+// by its decimal element count. Scalar fields keep their original framing.
+size_t collection_size(const String &header, bool map, std::string_view fields) {
+    if (header.front() != (map ? 'm' : 'l')) invalid();
+    size_t count;
+    auto end = header.data() + header.size();
+    auto n = std::from_chars(header.data() + 1, end, count);
+    if (n.ec != std::errc() || n.ptr != end || count > 65535 || count > fields.size()) invalid();
+    return count;
+}
+
+Value option_value(const LogicalType &type, const String &header, std::string_view &fields) {
+    if (header.empty()) return convert(type, take(fields));
+    if (!supported_option(type, true) || (type.id() != 101 && type.id() != 102)) invalid();
+    bool map = type.id() == 102;
+    auto count = collection_size(header, map, fields);
+    auto child = type.child();
+    std::unordered_set<String> keys;
+    std::vector<Value> items;
+    items.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (!map) items.push_back(convert(child, take(fields)));
+        else {
+            auto key = take(fields);
+            if (!keys.emplace(key).second) invalid();
+            Value entry{child};
+            entry.set_children({convert(child.child(0), std::move(key)), convert(child.child(1), take(fields))});
+            items.push_back(std::move(entry));
+        }
+    }
+    Value value{type};
+    value.set_children(std::move(items));
+    return value;
 }
 
 // The provider can synthesize scopes. Validate its bytes before storing
@@ -262,22 +312,29 @@ String create(Module &m, Secrets &manager, Memory &memory, const String &name, s
     input.provider = take(fields);
     input.name = name;
     input.conflict = take(fields) == "replace" ? 2 : 0;
-    auto fn = resolve(manager, input.type, input.provider);
-    if (!fn || name.empty() || type_key(fn->provider) == "credential_chain") invalid();
+    auto fn = resolve(m, manager, input.type, input.provider);
+    if (!fn || name.empty() || discovers_credentials(*fn)) invalid();
+    input.provider = fn->provider;
     check_metadata(name);
     check_metadata(input.type);
     check_metadata(input.provider);
     while (!fields.empty()) {
         auto key = take(fields);
+        String header;
+        if (key.empty()) {
+            header = take(fields);
+            key = take(fields);
+            if (key.empty() || header.empty()) invalid();
+        }
         check_metadata(key);
-        auto text = take(fields);
         if (key == "scope") {
-            input.scope.push_back(std::move(text));
+            size_t count = header.empty() ? 1 : collection_size(header, false, fields);
+            for (size_t i = 0; i < count; ++i) input.scope.push_back(take(fields));
             continue;
         }
         auto param = fn->parameters.find(key);
         if (param == fn->parameters.end()) throw std::runtime_error("unknown extension secret option");
-        if (!input.options.emplace(key, convert(param->second, std::move(text))).second)
+        if (!input.options.emplace(key, option_value(param->second, header, fields)).second)
             throw std::runtime_error("duplicate extension secret option");
     }
     Context context(m, Context::Role::bind);
@@ -306,20 +363,13 @@ void publish_secrets(Module &m) {
     for (auto &type : manager->functions) {
         for (auto &item : type.second.providers) {
             auto &fn = item.second;
-            auto key = type_key(fn.type), provider = type_key(fn.provider);
-            bool builtin = key == "s3" || key == "aws" || key == "r2" || key == "gcs" ||
-                           key == "azure" || key == "iceberg";
             if (!fn.create) m.skip(type.first, "missing secret provider callback");
-            else if (provider == "credential_chain" || (builtin && provider == "config") ||
-                     (key == "azure" && (provider == "service_principal" || provider == "managed_identity" ||
-                                         provider == "access_token")))
-                m.skip(type.first, "secret provider " + provider + " reserved for built-in authentication");
+            else if (discovers_credentials(fn))
+                m.skip(type.first, "credential discovery by secret provider " + fn.provider + " is unavailable");
             else {
                 active = true;
                 for (auto &param : fn.parameters) {
-                    auto id = param.second.id();
-                    if ((id >= 10 && id <= 14) || id == 22 || id == 23 || id == 25 || id == 26 ||
-                        (id >= 28 && id <= 31)) continue;
+                    if (supported_option(param.second, true)) continue;
                     m.skip(type.first, "unsupported secret option type for " + param.first);
                 }
             }
@@ -332,9 +382,9 @@ void publish_secrets(Module &m) {
         -> std::optional<String> {
         auto &memory = at<Memory>(manager->stores.at("memory").get());
         if (action == "provider") {
-            auto fn = resolve(*manager, key, payload);
+            auto fn = resolve(m, *manager, key, payload);
             if (!fn) return {};
-            return fn->provider;
+            return payload.find('.') == String::npos ? fn->provider : m.name + "." + fn->provider;
         }
         try {
             if (action == "create") return create(m, *manager, memory, key, payload);

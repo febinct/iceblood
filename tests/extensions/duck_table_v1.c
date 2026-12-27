@@ -1,4 +1,4 @@
-// A table-only extension compiled against the public stable C API.
+// Scalar and table functions compiled against the public stable C API.
 #define DUCKDB_EXTENSION_NAME duck_table_v1
 #define DUCKDB_EXTENSION_API_VERSION_MAJOR 1
 #define DUCKDB_EXTENSION_API_VERSION_MINOR 5
@@ -199,8 +199,30 @@ static duckdb_state register_rows(duckdb_connection con, bool fixed_array) {
     return status;
 }
 
+static void scalar_rows(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
+    (void)info;
+    int64_t *out = duckdb_vector_get_data(output);
+    for (idx_t i = 0; i < duckdb_data_chunk_get_size(input); ++i) out[i] = 42;
+}
+
+static bool register_scalar(duckdb_connection con, const char *name) {
+    duckdb_scalar_function f = duckdb_create_scalar_function();
+    duckdb_logical_type integer = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
+    duckdb_scalar_function_set_name(f, name);
+    duckdb_scalar_function_add_parameter(f, integer);
+    duckdb_scalar_function_set_return_type(f, integer);
+    duckdb_scalar_function_set_function(f, scalar_rows);
+    duckdb_destroy_logical_type(&integer);
+    duckdb_state status = duckdb_register_scalar_function(con, f);
+    duckdb_destroy_scalar_function(&f);
+    return status == DuckDBSuccess;
+}
+
 DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, struct duckdb_extension_access *access) {
-    bool ok = register_rows(con, true) == DuckDBSuccess && register_rows(con, false) == DuckDBSuccess;
+    // Resolve table and scalar calls independently in either registration order.
+    bool ok = register_scalar(con, "stable_array_rows") && register_rows(con, true) == DuckDBSuccess &&
+              register_rows(con, false) == DuckDBSuccess && register_scalar(con, "stable_rows") &&
+              register_scalar(con, "stem");
     if (!ok) access->set_error(info, "stable_rows registration failed");
     return ok;
 }

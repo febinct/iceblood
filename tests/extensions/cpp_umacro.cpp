@@ -118,6 +118,7 @@ template<bool patch> void test() {
     for (const auto &fn : m.functions) {
         if (fn->desc.kind != IB_HOOK || fn->name != "macro") continue;
         ++found;
+        assert(fn->desc.flags == IB_QUALIFY_ON_CONFLICT);
         assert(!invoke(fn->desc, "unknown"));
         std::string expected = "create macro \"m\"\"ix\" () AS (42), (x, y := 'a;b') AS (concat(x, y))";
         expected += '\0';

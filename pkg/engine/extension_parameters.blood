@@ -176,6 +176,16 @@ priv fn extension_reorder(mut b: Binder, slots: ExtensionArguments, mut args: Ve
 priv fn bind_extension_args(mut b: Binder, c: sql.Call, aggregate: bool) -> (Vec<exec.Ex>, Vec<str>) fails { exec.Error } {
     let args = if aggregate { bind_inner(mut b, c.args)? } else { bind_all(mut b, c.args)? }
     let names: Vec<str> = []
+    // Try an ordinary positional bind first. Only a capturing signature
+    // can reinterpret an expression's SQL name as a keyword.
+    if c.args.len() > 0 && b.extensions.any(|f: extension.Function| -> bool {
+        f.flags & extension.CAPTURE_ALIASES != 0 && same_name(f.name, c.name) && f.positional == 0
+    }) && !b.extensions.any(|f: extension.Function| -> bool {
+        f.sql_function() && !f.is_table() && same_name(f.name, c.name) &&
+            extension_arguments(f, c.args.len() + c.named.len(), [name.clone() for (name, _) in c.named]) is .Some(_)
+    }) {
+        for e in c.args { names.push(extension_label(b, e)?) }
+    }
     for (key, e) in c.named {
         if names.any(|name: str| -> bool { same_name(name, key) }) { fail at_error(c.at, "duplicate argument $key to ${c.name}") }
         names.push(key.clone())
@@ -183,4 +193,27 @@ priv fn bind_extension_args(mut b: Binder, c: sql.Call, aggregate: bool) -> (Vec
         else { args.push(bind_expr(mut b, e)?) }
     }
     (move args, move names)
+}
+
+/// Preserve the spelling in the source schema, even for a qualified column.
+priv fn extension_label(b: Binder, e: sql.Expr) -> str fails { exec.Error } {
+    if e is .Column { path, .. } {
+        let scope: view Scope = b.scopes[b.scopes.len() - 1]
+        let name = path[path.len() - 1]
+        if whole_column(scope, path) is .Some(id) {
+            for held in scope.columns { if held.id == id && same_name(held.name, name) { return held.name.clone() } }
+        }
+        return name.clone()
+    }
+    as_written(e) ?? fail unsupported("cannot recover the name of this extension argument")
+}
+
+priv fn extension_expression_names(b: Binder, k: u64, c: sql.Call, names: Vec<str>, mut inputs: extension.Inputs) fails { exec.Error } {
+    let f: view extension.Function = b.extensions[k]
+    if f.flags & extension.EXPRESSION_NAMES == 0 { return }
+    let .Some(slots) = extension_arguments(f, c.args.len() + c.named.len(), names) else { fail at_error(c.at, "invalid arguments to ${c.name}") }
+    inputs.expressions = ["" for _ in 0..slots.width]
+    for i in 0..c.args.len() { inputs.expressions[slots.slots[i]] = extension_label(b, c.args[i])? }
+    for i in 0..c.named.len() { inputs.expressions[slots.slots[c.args.len() + i]] = c.named[i].0.clone() }
+    inputs.expressions.push(if b.expression_alias is .Some((at, name)) && at == c.at { name.clone() } else { "" })
 }

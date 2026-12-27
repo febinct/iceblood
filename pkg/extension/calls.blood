@@ -27,6 +27,7 @@ priv struct NativeCall {
     priv type_count: u64 = 0,
     priv types: u64 = 0,
     priv present: u64 = 0,
+    priv expressions: u64 = 0,
 }
 
 @repr(C) @derive(Copy)
@@ -48,7 +49,7 @@ priv struct NativeWide {
     priv hi: i64,
 }
 
-priv const CALL_BYTES: u64 = 112 // Pad the 104-byte call to keep state 16-byte aligned.
+priv const CALL_BYTES: u64 = 112 // The optional names pointer occupies the last word.
 priv const VECTOR_BYTES: u64 = 24
 priv const CALL_ERROR_BYTES: u64 = 512
 priv const FRAME_BYTES: u64 = CALL_BYTES + CALL_ERROR_BYTES
@@ -288,13 +289,37 @@ priv fn put_types(types: Vec<Shape>, start: u64) needs { CallApi, std.Unsafe } {
     }
 }
 
+/// The final label is the result alias, including for a zero-argument call.
+priv fn label_bytes(expressions: Vec<str>, argc: u64, needed: bool) -> u64 fails { Error } {
+    if !needed && expressions.len() == 0 { return 0 }
+    if !needed || expressions.len() != argc + 1 { fail .Message { what: "invalid extension expression name count" } }
+    let room: u64 = MAX_SCHEMA_BYTES
+    for name in expressions {
+        if name.len() >= (1 << 20) || name.contains("\0") { fail .Message { what: "invalid extension expression name" } }
+        schema_room(mut room, name.len() + 9)?
+    }
+    (MAX_SCHEMA_BYTES - room + 7) / 8 * 8
+}
+
+priv fn put_labels(expressions: Vec<str>, start: u64, mut frame: NativeCall) needs { CallApi, std.Unsafe } {
+    if expressions.len() == 0 { return }
+    frame.expressions = start
+    let next: u64 = start + 8 * expressions.len()
+    for i in 0..expressions.len() {
+        at<u64>(start + 8 * i).write(next)
+        put_bytes(next, std.bytes.of_str(expressions[i]))
+        next += expressions[i].len() + 1
+    }
+}
+
 /// Only scalar and finalize have an output. The others return an empty column.
-priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>, extra: Vec<Shape> = [], present: u64 = 0, initializing: bool = false) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>, extra: Vec<Shape> = [], present: u64 = 0, initializing: bool = false, expressions: Vec<str> = []) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let output: bool = room is .Some(_)
     let constants: bool = f.flags & CONSTANT_ARGUMENTS != 0 && (f.kind == 1 || initializing)
     let start: u64 = if constants { FRAME_BYTES + 8 } else { FRAME_BYTES }
     let types: view Vec<Shape> = if args.len() == 0 { extra } else { args[0].supplemental }
-    let head: u64 = start + extra_size(types)?
+    let labels: u64 = start + extra_size(types)?
+    let head: u64 = labels + label_bytes(expressions, args.len(), f.flags & EXPRESSION_NAMES != 0 && (f.kind == 1 || initializing))?
     let (p, cursor) = arguments(args, count, head, if output { f.result } else { 0 })?
     defer CallApi.free(at<u8>(p))
     if constants { at<u64>(p + FRAME_BYTES).write(other) }
@@ -307,6 +332,7 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
         out: result, state, other: if constants { p + FRAME_BYTES } else { other }, present, user: callback_user(f), error: p + CALL_BYTES,
     }
     extra_types(types, p + start, mut frame)
+    put_labels(expressions, p + labels, mut frame)
     at<NativeCall>(p).write(frame)
     let status: i32 = CallApi.invoke(callback, p)
     let done: NativeCall = at<NativeCall>(p).read()
@@ -324,7 +350,7 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
     read_result(out, count)?
 }
 
-priv fn raw_scalar(address: u64, args: Vec<Column>, count: u64, room: BatchRoom, constants: u64, result: u64, extra: Vec<Shape>, present: u64) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_scalar(address: u64, args: Vec<Column>, count: u64, room: BatchRoom, constants: u64, result: u64, extra: Vec<Shape>, present: u64, expressions: Vec<str>) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
     check_arguments(f, args, count, present)?
     let mask: u64 = if f.flags & CONSTANT_ARGUMENTS == 0 { 0 } else { constants }
@@ -332,17 +358,17 @@ priv fn raw_scalar(address: u64, args: Vec<Column>, count: u64, room: BatchRoom,
     // Modify only our stack copy. Concurrent bindings of this overload may differ.
     if f.flags & RESOLVE_SCALAR != 0 { f.result = checked_type(result, "scalar result", 1024)? }
     else if result != 0 { fail .Message { what: "unexpected scalar result type" } }
-    invoke(f, f.scalar, 0, mask, args, count, .Some(room), extra, present)?
+    invoke(f, f.scalar, 0, mask, args, count, .Some(room), extra, present, false, expressions)?
 }
 
 /// A failed batch can leave no memory for cleanup. Reserve the destroy frame
 /// with the state. Its size is a multiple of 16, preserving state alignment.
-priv fn start_state(f: NativeFunction, args: Vec<Column>, count: u64, other: u64 = 0, present: u64 = 0) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+priv fn start_state(f: NativeFunction, args: Vec<Column>, count: u64, other: u64 = 0, present: u64 = 0, expressions: Vec<str> = []) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
     let prefix: u64 = if f.destroy == 0 { 0 } else { FRAME_BYTES }
     let p: u64 = new_block(prefix + f.state_size)?
     errdefer CallApi.free(at<u8>(p))
     let state: u64 = p + prefix
-    let _ = invoke(f, f.init, state, other, args, count, .None, [], present, true)?
+    let _ = invoke(f, f.init, state, other, args, count, .None, [], present, true, expressions)?
     state
 }
 
@@ -361,7 +387,7 @@ priv fn destroy_state(f: NativeFunction, state: u64) needs { CallApi, std.Unsafe
 
 /// Bind a polymorphic aggregate even when its group is empty. A partial
 /// gets the same literal row, using only slots marked constant at bind.
-priv fn raw_start(address: u64, args: Vec<Column>, present: u64, mask: u64, partial: bool = false) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_start(address: u64, args: Vec<Column>, present: u64, mask: u64, partial: bool = false, expressions: Vec<str> = []) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
     let f = at<NativeFunction>(address).read()
     if f.flags & CONSTANT_ARGUMENTS != 0 {
         if args.len() > 64 || args.len() < 64 && mask >> args.len() != 0 { fail .Message { what: "invalid constant argument mask" } }
@@ -372,7 +398,7 @@ priv fn raw_start(address: u64, args: Vec<Column>, present: u64, mask: u64, part
             return start_state(f, row, 1, mask, present)?
         }
         check_arguments(f, args, 1, present)?
-        return start_state(f, args, 1, mask, present)?
+        return start_state(f, args, 1, mask, present, expressions)?
     }
     let typed: bool = f.flags & (PARAMETERS | VARIADIC) != 0
     for i in 0..f.argc {
@@ -396,9 +422,11 @@ priv fn raw_combine(address: u64, state: u64, other: u64) needs { CallApi, std.U
     let _ = invoke(f, f.combine, state, other, [], 0, .None)?
 }
 
-priv fn raw_finish(address: u64, state: u64, room: BatchRoom) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_finish(address: u64, state: u64, room: BatchRoom, result: u64, extra: Vec<Shape>) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
-    invoke(f, f.finalize, state, 0, [], 1, .Some(room))?
+    if f.flags & RESOLVE_SCALAR != 0 { f.result = checked_type(result, "aggregate result", 1024)? }
+    else if result != 0 { fail .Message { what: "unexpected aggregate result type" } }
+    invoke(f, f.finalize, state, 0, [], 1, .Some(room), extra)?
 }
 
 priv fn raw_destroy(address: u64, state: u64) needs { CallApi, std.Unsafe } {

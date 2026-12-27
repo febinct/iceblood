@@ -4,6 +4,7 @@ from check import build, cli, package, reference
 
 
 def queries(run):
+    run("select count(distinct callback_stamp(41::bigint)) from range(8193)", [(1,)])
     run("select callback_shift(i, delta := 5::bigint) from range(2) t(i) order by i", [(6,), (7,)])
     run("select callback_total(i, factor := 5::bigint) from range(4) t(i)", [(30,)])
     run("select callback_variadic(x := 2::bigint)", [(8,)])
@@ -44,4 +45,5 @@ def checks(binary, bridge, include, folder):
         queries(reference(db))
     run = cli(binary, f"{bridge}={fixture}", lifecycle=("callbacks",))
     queries(run)
+    run("select min(callback_stamp(10::bigint)) + max(callback_stamp(20::bigint)) from range(8193)", [(33,)])
     run("select callback_pair([1::bigint])", error="cannot materialize DuckDB input vector")

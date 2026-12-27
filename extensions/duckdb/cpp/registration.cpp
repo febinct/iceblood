@@ -76,12 +76,13 @@ bool identifier(const std::string &name) {
     return true;
 }
 
-bool builtin(std::string name) {
-    static const std::string names =
-#include "builtins.inc"
-    ;
-    for (auto &c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    return names.find(" " + name + " ") != std::string::npos;
+bool function_name(const std::string &name) {
+    auto dot = name.find('.');
+    if (dot == std::string::npos) return identifier(name);
+    if (name.size() > 4095 || !identifier(name.substr(0, dot)) || !identifier(name.substr(dot + 1))) return false;
+    auto schema = type_key(name.substr(0, dot));
+    return schema != "main" && schema != "pg_catalog" && schema != "memory" && schema != "system" &&
+           schema != "temp" && schema != "information_schema";
 }
 
 const char *parameter_name(const void *param) {
@@ -94,7 +95,8 @@ const char *parameter_name(const void *param) {
 uint64_t parameter(Module &m, Function &fn, const void *logical) {
     auto declared = copy_type(logical);
     const bool table = fn.desc.kind == IB_TABLE && declared.id() == 103;
-    uint64_t type = table ? IB_VARCHAR : has_any(declared) ? IB_ANY : read_type(m, logical);
+    uint64_t type = table ? IB_VARCHAR : has_any(declared) ? IB_ANY :
+        fn.desc.kind == IB_TABLE ? table_parameter_type(m, declared) : read_type(m, logical);
     fn.args.push_back(type);
     fn.declared.push_back(logical);
     return type;
@@ -184,7 +186,12 @@ void parameters(Module &m, Function &fn, const void *raw) {
         }
         auto type = parameter(m, fn, &at<const void *>(param, layout::parameter_type));
         if (value) {
-            if (type == IB_ANY) {
+            if (type == IB_ANY && at<Value>(value).is_null && has_any(copy_type(value))) {
+                // ANY is a type pattern, never a vector lane. An omitted
+                // untyped NULL stays SQLNULL throughout bind and execution.
+                static const Value null{sqlnull_type()};
+                value = &null;
+            } else if (type == IB_ANY) {
                 Module schema;
                 read_type(schema, value);
                 bind_any(copy_type(fn.declared.back()), copy_type(value));
@@ -217,21 +224,22 @@ void describe(Module &m, Function &fn) {
     if (handling > 1) throw std::runtime_error("unknown null handling");
     if (handling) fn.desc.flags |= IB_CALLED_ON_NULL;
     auto stability = at<uint8_t>(raw, layout::properties);
+    if (stability > 2) throw std::runtime_error("unknown C++ function stability");
+    if (stability == 1) fn.desc.flags |= IB_VOLATILE;
+    if (stability == 2) fn.desc.flags |= IB_STATEMENT_STABLE;
+    auto properties = static_cast<const uint8_t *>(raw) + layout::properties;
+    if (properties[4]) fn.desc.flags |= IB_CAPTURE_ALIASES;
+    if (properties[4] || properties[5]) fn.desc.flags |= IB_EXPRESSION_NAMES;
+    if (properties[6]) fn.desc.flags |= IB_ORDERED;
     if (fn.desc.kind == IB_SCALAR) {
-        // Bind and local state have invocation scope. A query-stable
-        // function could observe different values in separate batches.
-        if (stability > 1) throw std::runtime_error("unsupported scalar statement stability");
-        if (stability) fn.desc.flags |= IB_VOLATILE;
         register_scalar(m, fn, raw);
     } else {
-        if (stability) throw std::runtime_error("volatile aggregate");
-        fn.desc.result = read_type(m, &at<const void *>(raw, layout::signature + layout::result));
         register_aggregate(m, fn, raw);
     }
 }
 
-// Opaque aliases can erase to the same host signature. Prefer a plain
-// storage overload. Without one, two different encodings are ambiguous.
+// Some nested and specialized types lack a distinct host signature.
+// Prefer plain storage only when the binder cannot tell them apart.
 using Key = std::vector<std::pair<std::string, uint64_t>>;
 struct Candidate {
     std::unique_ptr<Function> fn;
@@ -274,7 +282,10 @@ Key signature(const Function &fn, InputTypes &types) {
     for (size_t i = 0; i < fn.args.size(); ++i) {
         auto tag = logical_id(fn.declared[i]) == 103 ? UINT64_C(0xffff) : types.key(*fn.module, fn.args[i]);
         if (i + 1 == positional && (fn.desc.flags & IB_VARIADIC)) tag |= UINT64_C(1) << 63;
-        key.emplace_back(i < positional ? std::string{} : folded(fn.names[i]), tag);
+        auto name = i < positional ? std::string{} : folded(fn.names[i]);
+        name += '\0'; // Parameter names cannot contain NUL.
+        name += type_key(sql_alias(copy_type(fn.declared[i])));
+        key.emplace_back(std::move(name), tag);
     }
     std::sort(key.begin() + positional, key.end());
     return key;
@@ -289,8 +300,7 @@ void publish(Module &m, uint8_t catalog_type, const std::string &name, const std
     case layout::table: kind = IB_TABLE; break;
     default: return m.skip(name, "unsupported catalog entry");
     }
-    if (!identifier(name)) return m.skip(name, "unsupported function name");
-    if (builtin(name)) return m.skip(name, "conflicts with an Iceblood built-in");
+    if (!function_name(name)) return m.skip(name, "unsupported function name");
     if (overloads.empty()) return m.skip(name, "empty function set");
     InputTypes types;
     std::map<Key, Candidate> candidates;
@@ -312,7 +322,11 @@ void publish(Module &m, uint8_t catalog_type, const std::string &name, const std
         }
         choice = {std::move(fn), alias};
     };
+    // Some packages append an existing definition to their own overload
+    // set. Only pointer identity proves the callbacks and defaults coincide.
+    std::unordered_set<const void *> seen;
     for (const auto &definition : overloads) {
+        if (!seen.emplace(definition.get()).second) continue;
         auto fn = std::make_unique<Function>();
         fn->module = &m;
         fn->name = name;
@@ -321,6 +335,7 @@ void publish(Module &m, uint8_t catalog_type, const std::string &name, const std
         size_t shapes = m.shapes.size(), fields = m.fields.size();
         try {
             describe(m, *fn);
+            describe_aliases(*fn);
         } catch (const std::runtime_error &err) {
             m.shapes.resize(shapes);
             m.fields.resize(fields);
@@ -332,7 +347,12 @@ void publish(Module &m, uint8_t catalog_type, const std::string &name, const std
     for (auto &entry : candidates) {
         auto &choice = entry.second;
         if (choice.ambiguous) m.skip(name, "indistinguishable C++ overloads");
-        else m.add(std::move(choice.fn));
+        else {
+            // The host resolves names against the actual binder and other
+            // packages. The worker dispatches by index and keeps the original.
+            choice.fn->desc.flags |= IB_QUALIFY_ON_CONFLICT;
+            m.add(std::move(choice.fn));
+        }
     }
 }
 }

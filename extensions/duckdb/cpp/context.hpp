@@ -55,6 +55,7 @@ public:
     void *bound_function();
     std::vector<void *> &children();
     bool arguments_unchanged() const;
+    bool arguments_unchanged(const std::vector<void *> &) const;
     void cast_argument(size_t, const LogicalType &, Value (*convert)(const Value &, const LogicalType &));
     void set_bind_info(void *);
     void set_local_state(void *);

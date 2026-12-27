@@ -236,6 +236,11 @@ def main():
                 metadata_checks(binary, library)
             if name == "nested":
                 budget_checks(binary, library)
+            if name == "native_macros":
+                both = cli(binary, native, f"{library}=conflicts", lifecycle=("native",))
+                both("select native_shift(8) as a, native_macros.native_shift(8) as b, "
+                     "native_macros.native_shift(8, 23) as c", [(10, 18, 31)])
+                both("select native_shift(8, 23)", error="no overload of native_shift")
             print(f"ok native {name}", flush=True)
         if args.blood:
             from sdk import sdk_checks

@@ -83,12 +83,29 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 /* IB_REPLACEMENT only. NUL-separated identifiers in, optionally
    an alias followed by NUL before the returned table function call. */
 #define IB_REPLACEMENT_PATH 4096
+/* A SQL function or macro hook opts in to module-qualified names on
+   conflicts with built-ins. Functions may also specify schema.name. */
+#define IB_QUALIFY_ON_CONFLICT (UINT64_C(1) << 20)
 /* Index plus one of the dynamic table's query parameter. The host
    supplies the SQL of a single read-only query in its VARCHAR slot. */
 #define IB_TABLE_INPUT_SHIFT 24
 #define IB_TABLE_INPUT_MASK (UINT64_C(127) << IB_TABLE_INPUT_SHIFT)
+/* Type aliases on a function signature. Append :<result>:<arg0>:... to
+   the name, with UTF-8 names encoded in hex. An empty field denotes no
+   alias. Lists of aliases use the SQL [] suffix. Vector tags keep their
+   storage types. In a dynamic result schema only, an aliased column has
+   IB_ALIASED_FIELD on its tag and <hex alias>: prefixed to its name. */
+#define IB_TYPE_ALIASES UINT64_C(65536)
+#define IB_ALIASED_FIELD (UINT64_C(1) << 63)
 #define IB_CALLED_ON_NULL 1
 #define IB_VOLATILE 2
+/* A scalar or aggregate can request the argument names and result alias
+   during binding. A scalar also receives them on execution. */
+#define IB_EXPRESSION_NAMES 8192
+#define IB_ORDERED 16384
+#define IB_STATEMENT_STABLE 32768
+/* Allow positional expressions to supply implicit keyword names. */
+#define IB_CAPTURE_ALIASES 131072
 /* Independent invocations may overlap. Synchronize any shared data. */
 #define IB_PARALLEL 8
 /* IB_TABLE only. The result schema depends on constant arguments. */
@@ -99,10 +116,16 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 #define IB_CONSTANT_ARGUMENTS 32
 /* IB_DYNAMIC_SCHEMA only. user points to ib_table_with_options. */
 #define IB_TYPED_OPTIONS 64
-/* Scalar with IB_ANY result. init writes a one-field ib_table_schema
-   to call.out. Its single argument row contains typed NULL placeholders
-   for nonconstant expressions. call.other points to the constant mask. */
+/* IB_ANY result. A scalar's init or an aggregate's scalar callback writes
+   a one-field ib_table_schema to call.out. Its single argument row contains
+   typed NULL placeholders for nonconstant expressions. call.other points to
+   the constant mask. Aggregate finalize receives the planned result tag and
+   the supplemental types in ib_call_with_types. */
 #define IB_RESOLVE_SCALAR 128
+/* Opt-in scalar resolver. A field named "/" or "//" requests native
+   division on the two original operands, in their original order.
+   The host binds the operator and handles promotion and execution. */
+#define IB_REWRITE_SCALAR 262144
 /* Scalar or aggregate. Accept independently collated text arguments
    and return uncollated text. Bytes are passed unchanged. */
 #define IB_IGNORE_COLLATION 256
@@ -193,6 +216,14 @@ typedef struct {
     /* IB_PARAMETERS only. Bit i means the caller supplied slot i. */
     uint64_t present;
 } ib_call_with_types;
+
+/* IB_EXPRESSION_NAMES only. Entries 0..argc-1 name expressions in slot
+   order. Entry argc is the alias of the call. Empty strings denote omitted
+   names. The array and UTF-8 strings are borrowed for this invocation. */
+typedef struct {
+    ib_call_with_types base;
+    const char *const *expressions;
+} ib_call_with_names;
 
 /* Nested slots are ib_string. The outer validity byte stays in the vector.
    List and map start with a little-endian uint32_t element or pair count.

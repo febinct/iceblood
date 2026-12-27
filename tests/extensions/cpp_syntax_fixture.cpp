@@ -70,6 +70,9 @@ Parsed parse(void *info, const std::vector<Token> &tokens) {
         result.location = 10;
         result.consumed = -1;
         result.status = 2;
+    } else if (word == "plan_error") {
+        result.status = 0;
+        result.consumed = 1;
     } else if (word == "claim_all") result.consumed = 999;
     else if (word == "claim_one") result.consumed = 1;
     else if (word == "YieldNum") {
@@ -150,10 +153,14 @@ Plan plan(void *, void *client, std::unique_ptr<Item> item) {
     return result;
 }
 
+}
+
 struct Statement {
     virtual ~Statement() = default;
     virtual std::string render() const { return "SELECT 43 AS id"; }
 };
+
+namespace {
 struct Override {
     uint8_t status = 1;
     std::vector<std::unique_ptr<Statement>> statements;

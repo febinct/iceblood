@@ -61,7 +61,7 @@ uint64_t Module::shape(uint64_t kind, const std::vector<std::pair<std::string, u
 void Module::add(std::unique_ptr<Function> fn) {
     if (functions.size() >= 65535) throw std::runtime_error("too many C++ extension functions");
     auto &desc = fn->desc;
-    desc.name = fn->name.c_str();
+    desc.name = fn->descriptor_name.empty() ? fn->name.c_str() : fn->descriptor_name.c_str();
     desc.args = fn->args.data();
     desc.argc = fn->args.size();
     desc.user = fn.get();

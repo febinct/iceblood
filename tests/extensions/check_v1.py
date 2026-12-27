@@ -6,7 +6,7 @@ import tempfile
 
 import duckdb
 
-from check import build, cli, common, reference
+from check import build, cli, common, package as unstable_package, reference
 
 
 def package(path, platform, version):
@@ -41,6 +41,31 @@ def checks(run):
     run("select legacy_total(legacy_shift(case when i in (63, 64, 65, 2047, 2048) "
         "then null else i end)) from range(8193) t(i)",
         [(sum(42 if i in (63, 64, 65, 2047, 2048) else i + 2 for i in range(8193) if i != 3),)])
+
+
+def unstable_checks(binary, bridge, include, folder, platform):
+    fixture = folder / "duck_unstable_v1.so"
+    build("duck_unstable_v1.c", include, fixture)
+
+    def load(name, version, target=platform):
+        path = folder / f"{name}.duckdb_extension"
+        path.write_bytes(fixture.read_bytes())
+        unstable_package(path, target, version)
+        return cli(binary, f"{bridge}={path}")
+
+    for key in ("130", "130_min", "144", "144_min", "152", "153", "154", "154_min", "155", "156"):
+        run = load("legacy" + key, "v" + ".".join(key[:3]))
+        run("select unstable_echo(s) from (values (1, 'abc'), (2, 'longer than twelve')) t(i,s) order by i",
+            [("abc",), ("longer than twelve",)])
+    for version in ("v1.2.0", "v1.3.1", "v1.4.3", "v1.4.5", "v1.5.0", "v1.5.1", "v1.5.7",
+                    "v1.5.5-dev", "v1.5.5\0junk", "v2.0.0", "v2.0.1"):
+        load("legacy155", version)("select 1", error="unsupported DuckDB unstable C API version")
+    for name, version in (("legacy152", "v1.5.5"), ("legacy156", "v1.5.5"), ("legacy_null", "v1.5.5"),
+                          ("legacy130_min", "v1.5.4"), ("legacy154_min", "v1.4.4"), ("legacy144", "v1.3.0")):
+        load(name, version)("select 1", error="unsupported DuckDB C API version requested during initialization")
+    load("legacy155", "v1.5.5", "other")("select 1", error="expected DuckDB platform")
+    load("missing", "v1.5.5")("select 1", error="missing DuckDB C v1 entry point missing_init_c_api")
+    print("ok DuckDB unstable C v1 adapter", flush=True)
 
 
 def main():
@@ -85,6 +110,7 @@ def main():
         from duck_query_v1 import checks as query_checks
         from duck_table_v1 import checks as table_checks
 
+        unstable_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent, platform)
         nested_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
         table_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
         bind_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)

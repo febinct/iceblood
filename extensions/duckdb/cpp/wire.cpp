@@ -63,7 +63,8 @@ static void validate_descriptor(const ib_function &fn, uint64_t callbacks) {
     if (fn.kind == IB_REPLACEMENT || fn.kind == IB_HOOK) {
         check(fn.argc == (fn.kind == IB_HOOK ? 3u : 1u) && fn.args);
         for (size_t i = 0; i < fn.argc; ++i) check(fn.args[i] == IB_VARCHAR);
-        check(!fn.flags || (fn.kind == IB_REPLACEMENT && fn.flags == IB_REPLACEMENT_PATH));
+        check(!fn.flags || (fn.kind == IB_REPLACEMENT && fn.flags == IB_REPLACEMENT_PATH) ||
+              (fn.kind == IB_HOOK && fn.name && !std::strcmp(fn.name, "macro") && fn.flags == IB_QUALIFY_ON_CONFLICT));
         check(fn.result == IB_VARCHAR && !fn.state_size && callbacks == bit(Op::Scalar));
         return;
     }
@@ -155,6 +156,9 @@ static size_t declared_slot(const ib_function &fn, size_t argc, size_t slot) {
 }
 
 void validate_arguments(const Request &r, const ib_function &fn, const ib_extension &module) {
+    const bool names = (fn.kind == IB_SCALAR || fn.kind == IB_AGGREGATE) &&
+                       (fn.flags & IB_EXPRESSION_NAMES) && (r.op == Op::Scalar || r.op == Op::Init);
+    check(names == (r.expressions != nullptr));
     check((r.copy != nullptr) == (fn.kind == IB_COPY && r.op == Op::Init));
     if (fn.kind == IB_COPY) {
         check(!r.type_count && !r.result && !r.present && !r.other);
@@ -191,7 +195,9 @@ void validate_arguments(const Request &r, const ib_function &fn, const ib_extens
                         ? reinterpret_cast<const ib_extension_with_types *>(&module) : nullptr;
     uint64_t n = registry ? registry->type_count : 0;
     check(n <= 1024 && r.type_count <= 1024 - n);
-    const bool resolved = fn.kind == IB_SCALAR && (fn.flags & IB_RESOLVE_SCALAR) && r.op == Op::Scalar;
+    const bool resolved = (fn.flags & IB_RESOLVE_SCALAR) &&
+                          ((fn.kind == IB_SCALAR && r.op == Op::Scalar) ||
+                           (fn.kind == IB_AGGREGATE && r.op == Op::Finalize));
     check(!r.type_count || (r.types && (resolved || (r.argc && has_any(fn)))));
     if (resolved) {
         width(r.result);
@@ -837,6 +843,14 @@ Message encode(const Request &req) {
     w.word(req.present);
     w.word(req.count);
     w.word(req.argc);
+    w.word(req.expressions != nullptr);
+    if (req.expressions) {
+        check(req.argc <= IB_MAX_ARGS);
+        for (size_t i = 0; i <= req.argc; ++i) {
+            check(req.expressions[i]);
+            w.name(req.expressions[i], max_sql);
+        }
+    }
     validate_catalog(req.catalog);
     w.word(req.catalog.size());
     w.bytes(req.catalog.data(), req.catalog.size());
@@ -873,6 +887,16 @@ bool receive_request(int fd, Request &req, Storage &storage) {
     req.present = r.word();
     req.count = r.word(max_frame);
     req.argc = r.word(req.op == Op::Update ? max_columns : IB_MAX_DYNAMIC_ARGS);
+    req.expressions = nullptr;
+    if (r.word(1)) {
+        check(req.argc <= IB_MAX_ARGS);
+        auto names = r.make<const char *>(req.argc + 1);
+        for (size_t i = 0; i <= req.argc; ++i) {
+            names[i] = r.name(max_sql);
+            check(names[i]);
+        }
+        req.expressions = names;
+    }
     auto length = r.word(max_catalog - 2);
     req.catalog.assign(reinterpret_cast<const char *>(r.bytes(length)), length);
     validate_catalog(req.catalog);

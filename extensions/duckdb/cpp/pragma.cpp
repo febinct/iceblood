@@ -2,6 +2,7 @@
 #include "aliases.hpp"
 #include "context.hpp"
 #include "hooks.hpp"
+#include "options.hpp"
 #include "registration.hpp"
 #include "settings.hpp"
 #include "table_callbacks.hpp"
@@ -52,11 +53,7 @@ const auto &callbacks(const void *raw) {
 }
 
 bool supported(const LogicalType &t) {
-    if (!t.info) return false;
-    if (is_any(t)) return true;
-    auto id = t.id();
-    return t.alias().empty() && !t.has_extension() && ((id >= 10 && id <= 14) || id == 22 ||
-           id == 23 || id == 25 || (id >= 28 && id <= 31));
+    return t.info && (is_any(t) || supported_option(t));
 }
 
 void validate(const void *raw) {
@@ -101,7 +98,7 @@ std::vector<Literal> decode(std::string_view payload) {
     while (!payload.empty()) {
         if (out.size() >= 4096) throw std::runtime_error("too many PRAGMA arguments");
         auto name = field();
-        if (payload.empty() || std::string_view("sidbn").find(payload.front()) == payload.npos)
+        if (payload.empty() || std::string_view("sidbnlm").find(payload.front()) == payload.npos)
             throw std::runtime_error("invalid PRAGMA argument");
         auto tag = payload.front();
         payload.remove_prefix(1);
@@ -139,13 +136,18 @@ bool fits_integer(uint8_t id, const std::string &text) {
     case 29: return fits<uint16_t>(text);
     case 30: return fits<uint32_t>(text);
     case 31: return fits<uint64_t>(text);
+    // The host cast performs the 128-bit range check.
+    case 49: return !text.empty() && text.front() != '-';
+    case 50: return true;
     default: return id == 22 || id == 23;
     }
 }
 
 bool place(Binding &b, const LogicalType &type, const Literal &arg, std::string name = {}) {
     auto id = type.id();
-    if (is_any(type)) b.cost += 5;
+    if (arg.tag == 'l' || arg.tag == 'm') {
+        if (id != (arg.tag == 'l' ? 101 : 102)) return false;
+    } else if (is_any(type)) b.cost += 5;
     else if (arg.tag == 's') b.cost += id == 25 ? 0 : 3;
     else if (arg.tag == 'b' && id != 10) return false;
     else if (arg.tag == 'd') {
@@ -153,7 +155,7 @@ bool place(Binding &b, const LogicalType &type, const Literal &arg, std::string 
         b.cost += id == 23 ? 0 : 1;
     } else if (arg.tag == 'i') {
         if (!fits_integer(id, arg.text)) return false;
-        b.cost += id == 13 ? 0 : id == 14 ? 1 : id == 22 || id == 23 ? 3 : 2;
+        b.cost += id == 13 ? 0 : id == 14 ? 1 : id == 49 || id == 50 ? 3 : id == 22 || id == 23 ? 4 : 2;
     }
     b.slots.push_back({&type, &arg, nullptr, std::move(name)});
     return true;

@@ -5,12 +5,35 @@ import tempfile
 
 from check import cli
 from check_cpp import build, package
+from host_query import script
 
 
 def checks(binary, bridge, library):
-    run = cli(binary, f"{bridge}={library}")
+    plugin = f"{bridge}={library}"
+    run = cli(binary, plugin)
     attach = "attach 'books' as shelfdb (type shelf, read_only); "
     run(attach + "select sum(id) from shelfdb.items", [(54,)])
+    run("attach 'ShElF:prefixed'; select sum(id) from prefixed.items", [(54,)])
+    run("attach 'shelf:books' as shelfdb (type shelf); select sum(id) from shelfdb.items", [(54,)])
+    run("attach 'typed' as shelfdb (type shelf, flag, off false, count 17, quoted '17', big 3000000000, "
+        "tags map {'color':'blue','size':'small'}, props {'kind':'page'}); select sum(id) from shelfdb.items", [(54,)])
+    run("attach 'typed' as shelfdb (type shelf, tags map {'a':'1','a':'2'})", error="duplicate storage map key")
+    # Lookup-only names need the snapshot and the qualified scan overload.
+    lazy = "attach 'lazy' as shelfdb (type shelf); "
+    run(lazy + "select sum(id) from shelfdb.unlisted", [(273,)])
+    run(lazy + "from shelfdb.blocked", error="storage lookup refused")
+    run(lazy + "from shelfdb.missing", error="no such storage table")
+    # Callback-less registrations delegate to native session storage.
+    result = script(binary, plugin, [
+        "attach ':memory:' as aux (type localstate)", "create table aux.t as select 17 as id",
+        "begin", "insert into aux.t values (4)", "rollback", "select sum(id) as id from aux.t",
+    ], [(17,)])
+    assert "DuckDB partial:" not in result.stderr, result.stderr
+    script(binary, plugin, ["attach 'nomanager::memory:' as aux", "create table aux.t as select 42 as id",
+                            "from aux.t"], [(42,)])
+    run("set disabled_filesystems = 'https'; attach 'shelf:https://example.invalid' as aux", error="HTTPFileSystem")
+    run("attach 'file.db' as aux (type localstate)", error="requires native database storage")
+    run("attach ':memory:' as aux (type localstate, read_only)", error="can't be READ_ONLY")
     # Each new transaction shifts all three keys. The two scans must
     # observe a single generation, also when both cursors are live.
     changing = "attach 'changing' as shelfdb (type shelf); "
@@ -30,6 +53,7 @@ def checks(binary, bridge, library):
     run(attach + "select column_name from information_schema.columns where table_name = 'items'", [("id",)])
     run(attach + "attach if not exists 'broken' as shelfdb (type shelf); "
         "select count(*) from shelfdb.shop.items", [(3,)])
+    run("attach 'no-manager' as s (type shelf)", error="invalid transaction manager")
     run("attach 'broken' as s (type shelf)", error="rejected storage path")
     run("attach 'books' as s (type shelf, read_write)", error="can only be read")
     run(attach + "drop table shelfdb.items", error="can only be read")

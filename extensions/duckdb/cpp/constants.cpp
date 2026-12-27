@@ -214,8 +214,13 @@ std::string wide_number(const Value &v) {
     return {p, std::end(buf)};
 }
 
-template<class T> std::string floating(T n) {
+template<class T> std::string floating(T n, bool literal) {
     constexpr bool single = sizeof(T) == sizeof(float);
+    if (!literal) {
+        if (std::isnan(n)) return "nan";
+        if (std::isinf(n)) return n < 0 ? "-inf" : "inf";
+        if (n == 0 && std::signbit(n)) return "-0.0";
+    }
     if (std::isnan(n)) return single ? "'nan'::FLOAT" : "'nan'::DOUBLE";
     if (std::isinf(n)) {
         if (single) return n < 0 ? "'-inf'::FLOAT" : "'inf'::FLOAT";
@@ -329,8 +334,10 @@ std::string blob(const std::string &bytes) {
 bool equal_literal(const Value &a, const Value &b) { return compare(a, b, false); }
 bool same_literal(const Value &a, const Value &b) { return compare(a, b, true); }
 
-std::string render_literal(const Value &v) {
-    if (v.is_null) return v.type.id() == sqlnull_id ? "NULL" : "NULL::" + sql_type(v.type);
+std::string render_literal_type(const LogicalType &type) { return sql_type(type); }
+
+std::string render_scalar(const Value &v) {
+    if (v.is_null) return "NULL";
     switch (v.type.id()) {
     case 10: return at<uint8_t>(&v.data) ? "true" : "false";
     case 11: return std::to_string(at<int8_t>(&v.data));
@@ -342,22 +349,36 @@ std::string render_literal(const Value &v) {
     case 30: return std::to_string(at<uint32_t>(&v.data));
     case 31: return std::to_string(v.data.lo);
     case 21: case 49: case 50: return wide_number(v);
-    case 22: return floating(at<float>(&v.data));
-    case 23: return floating(at<double>(&v.data));
-    case 25: return quote(v.bytes());
-    case 26: return quote(blob(v.bytes())) + "::" + sql_type(v.type);
-    case 54: return quote(uuid(v.data)) + "::" + sql_type(v.type);
-    // Both supported versions store normalized little-endian WKB. The
-    // BLOB cast preserves every ordinate without a WKT formatting pass.
-    case 60: return quote(blob(v.bytes())) + "::BLOB::" + sql_type(v.type);
-    case 15: case 16: case 19: case 20: case 32: case 33:
-        return quote(temporal(v)) + "::" + sql_type(v.type);
-    case 27: return quote(interval(v)) + "::" + sql_type(v.type);
+    case 22: return floating(at<float>(&v.data), false);
+    case 23: return floating(at<double>(&v.data), false);
+    case 25: return v.bytes();
+    case 26: return blob(v.bytes());
+    case 54: return uuid(v.data);
+    case 15: case 16: case 19: case 20: case 32: case 33: return temporal(v);
+    case 27: return interval(v);
     case enum_id: {
         auto p = v.type.physical();
         auto index = p == 2 ? at<uint8_t>(&v.data) : p == 4 ? at<uint16_t>(&v.data) : at<uint32_t>(&v.data);
-        return quote(v.type.enum_label(index));
+        return v.type.enum_label(index);
     }
+    default: throw std::runtime_error("unsupported C++ scalar formatting");
+    }
+}
+
+std::string render_literal(const Value &v, bool exact_decimals) {
+    if (v.is_null) return v.type.id() == sqlnull_id ? "NULL" : "NULL::" + sql_type(v.type);
+    switch (v.type.id()) {
+    // A leading zero in DECIMAL(38,38) otherwise promotes the literal to DOUBLE.
+    case 21: return exact_decimals ? quote(wide_number(v)) + "::" + sql_type(v.type) : render_scalar(v);
+    case 22: return floating(at<float>(&v.data), true);
+    case 23: return floating(at<double>(&v.data), true);
+    case 25: return quote(v.bytes());
+    case 26: case 54: case 15: case 16: case 19: case 20: case 32: case 33: case 27:
+        return quote(render_scalar(v)) + "::" + sql_type(v.type);
+    // Both supported versions store normalized little-endian WKB. The
+    // BLOB cast preserves every ordinate without a WKT formatting pass.
+    case 60: return quote(blob(v.bytes())) + "::BLOB::" + sql_type(v.type);
+    case enum_id: return quote(render_scalar(v));
     case variant_id: return quote(encode_variant(v)) + "::JSON::VARIANT";
     case 100: case 101: case 102: case array_id: {
         bool object = v.type.id() == 100, map = v.type.id() == 102;
@@ -369,14 +390,14 @@ std::string render_literal(const Value &v) {
             if (object) text += quote(fields(v.type).at(i).first) + ": ";
             if (map) {
                 const auto &pair = child.children();
-                text += render_literal(pair.at(0)) + ": " + render_literal(pair.at(1));
-            } else text += render_literal(child);
+                text += render_literal(pair.at(0), exact_decimals) + ": " + render_literal(pair.at(1), exact_decimals);
+            } else text += render_literal(child, exact_decimals);
         }
         if (map) return text + "}::" + sql_type(v.type);
         if (v.type.id() == array_id) return text + "]::" + sql_type(v.type);
         return text + (object ? "}" : "]");
     }
-    default: throw std::runtime_error("unsupported C++ literal rendering");
+    default: return render_scalar(v);
     }
 }
 }

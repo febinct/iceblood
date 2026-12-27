@@ -33,7 +33,52 @@ test "explicit-only extension casts do not supply implicit function arguments" {
     b.extensions.push(registered_cast(1, 8, 4, 2, "", "", .Some(3)))
     b.extensions.push(registered_cast(2, 8, 4, 5, "", ""))
     let x = exec.Ex.text("12")
-    assert extension_argument_cost(b, x, 2) == .Some(3u64 << 32)
-    assert extension_argument_cost(b, x, 5) is .None
-    assert extension_argument_cast(mut b, x, 2)?.op is .Call(.Extension { address: 1, .. })
+    b.extensions.push(extension.Function { name: "convert", args: [2, 5], result: 2, aggregate: false, flags: 0, address: 3 })
+    assert extension_argument_cost(b, x, b.extensions[2], 0) == .Some(3u64 << 32)
+    assert extension_argument_cost(b, x, b.extensions[2], 1) is .None
+    assert extension_argument_cast(mut b, x, 2, 0)?.op is .Call(.Extension { address: 1, .. })
+}
+
+test "named conversions distinguish aliases from storage even at zero implicit cost" {
+    let plain = extension.Function { name: "read_alias", args: [4], result: 4, aggregate: false, flags: 0, address: 1 }
+    let fs: Vec<extension.Function> = [
+        plain.clone(),
+        extension.Function { arg_aliases: ["YAML"], address: 2, ..plain.clone() },
+        extension.Function { name: "only_yaml", arg_aliases: ["yaml"], address: 3, ..plain.clone() },
+        extension.Function { name: "emit_yaml", result_alias: "yaml", address: 4, ..plain.clone() },
+        extension.Function { name: "group_yaml", result_alias: "yaml", aggregate: true, address: 5, ..plain.clone() },
+        registered_cast(6, 8, 4, 4, "", "YAML", .Some(0)),
+        registered_cast(7, 8, 4, 4, "YAML", ""),
+    ]
+    let b = new_binder([], [], 0, exec.Luck.seeded(0), [], fs)
+    let xs: Vec<exec.Ex> = [exec.Ex.text("x")]
+    assert resolve_extension(mut b, "read_alias", 0, false, mut xs)? == (0, 0)
+    assert resolve_extension(mut b, "only_yaml", 0, false, mut xs)? == (2, 0)
+    assert xs[0].op is .Call(.Extension { address: 6, .. })
+    assert resolve_extension(mut b, "read_alias", 0, false, mut xs)? == (1, 0)
+    for source in ["emit_yaml('x')", "group_yaml('y')", "null::yaml"] {
+        let q = sql.parse("select read_alias(t.v), t.v::varchar from (select $source as v) t")?
+        let binder = new_binder([], [], 0, exec.Luck.seeded(0), [], fs)
+        let (plan, _) = bind_query(mut binder, q)?
+        let calls = own_expressions(plan)
+        assert calls[0].op is .Call(.Extension { address: 2, .. })
+        assert calls[1].op is .Call(.Extension { address: 7, .. })
+    }
+}
+
+test "a list of named cells and a named cell union select different casts with the same storage" {
+    let list = extension.Shape { kind: extension.LIST, fields: [extension.Field { name: "", kind: 6 }] }
+    let to = registered_cast(2, 8, extension.NESTED, extension.NESTED, "CELL[]", "CELL_UNION")
+    to.shapes = [list.clone()]
+    let from = registered_cast(3, 8, extension.NESTED, extension.NESTED, "CELL_UNION", "CELL[]")
+    from.shapes = [move list]
+    let fs: Vec<extension.Function> = [registered_cast(1, 8, 4, 6, "", "CELL"), move to, move from]
+    let b = new_binder([], [], 0, exec.Luck.seeded(0), [], fs)
+    let q = sql.parse("select ['x'::cell, 'y'::cell]::cell_union::cell[]")?
+    let (plan, _) = bind_query(mut b, q)?
+    let calls = own_expressions(plan)
+    assert calls[0].op is .Call(.Extension { address: 3, .. })
+    assert calls[0].args[0].op is .Call(.Extension { address: 2, .. })
+    let bad = sql.parse("select [1::ubigint]::cell_union")?
+    assert (try bind(bad, [], [], [], 0, exec.Luck.seeded(0), false, fs)) is .Err(_)
 }

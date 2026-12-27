@@ -38,6 +38,28 @@ void check(int rc, const char *operation) {
     if (rc) throw std::system_error(rc, std::generic_category(), operation);
 }
 
+// Initial-exec TLS in a dlopened package must fit in the space reserved
+// when glibc starts the worker. Keep the host environment and any explicit
+// reservation unchanged. The worker can load more than one package.
+struct WorkerEnvironment {
+    std::vector<char *> vars;
+    std::string tunables;
+    WorkerEnvironment() {
+        const std::string key = "GLIBC_TUNABLES=";
+        for (auto p = environ; *p; ++p) {
+            if (std::strncmp(*p, key.c_str(), key.size())) vars.push_back(*p);
+            else if (tunables.empty()) tunables = *p + key.size();
+        }
+        if ((":" + tunables).find(":glibc.rtld.optional_static_tls=") == std::string::npos) {
+            if (!tunables.empty()) tunables += ":";
+            tunables += "glibc.rtld.optional_static_tls=32768";
+        }
+        tunables.insert(0, key);
+        vars.push_back(tunables.data());
+        vars.push_back(nullptr);
+    }
+};
+
 struct SpawnActions {
     posix_spawn_file_actions_t value;
     SpawnActions() { check(posix_spawn_file_actions_init(&value), "spawn actions"); }
@@ -69,6 +91,7 @@ struct Proxy {
         bool nested = host.query || host.describe || host.geometry || host.extract ||
                       host.query_params || host.describe_params || host.query_plan;
         char *argv[] = {path.data(), const_cast<char *>(config), nested ? queries : nullptr, nullptr};
+        WorkerEnvironment env;
         SpawnActions actions;
         int sockets[2];
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0)
@@ -79,7 +102,7 @@ struct Proxy {
             // dup2 also clears CLOEXEC if the child end already occupies 3.
             check(posix_spawn_file_actions_adddup2(&actions.value, sockets[1], 3), "dup2");
             check(posix_spawn_file_actions_addclosefrom_np(&actions.value, 4), "closefrom");
-            check(posix_spawn(&child, path.c_str(), &actions.value, nullptr, argv, environ),
+            check(posix_spawn(&child, path.c_str(), &actions.value, nullptr, argv, env.vars.data()),
                   "spawn duckcpp-worker");
         } catch (...) {
             close(sockets[1]);
@@ -138,7 +161,9 @@ int32_t Function::invoke(Op op, ib_call &call) {
     const bool dynamic = fn.kind == IB_TABLE && (fn.flags & IB_DYNAMIC_SCHEMA);
     const bool copy = fn.kind == IB_COPY;
     const bool resolved = fn.kind == IB_SCALAR && (fn.flags & IB_RESOLVE_SCALAR);
-    const bool bind = (dynamic && (op == Op::Scalar || op == Op::Init)) || (resolved && op == Op::Init);
+    const bool aggregate = fn.kind == IB_AGGREGATE && (fn.flags & IB_RESOLVE_SCALAR);
+    const bool bind = (dynamic && (op == Op::Scalar || op == Op::Init)) ||
+                      (resolved && op == Op::Init) || (aggregate && op == Op::Scalar);
     Request req{op, index};
     if (call.state && op != Op::Init) req.handle = word(call.state);
     if (bind || op == Op::Combine ||
@@ -147,11 +172,14 @@ int32_t Function::invoke(Op op, ib_call &call) {
     req.count = call.count;
     req.argc = call.argc;
     req.args = call.args;
+    if ((fn.kind == IB_SCALAR || fn.kind == IB_AGGREGATE) && (fn.flags & IB_EXPRESSION_NAMES) &&
+        (op == Op::Scalar || op == Op::Init))
+        req.expressions = reinterpret_cast<const ib_call_with_names &>(call).expressions;
     if (copy && op == Op::Init) req.copy = static_cast<const ib_copy *>(call.other);
     if ((fn.flags & IB_PARAMETERS) && (op == Op::Scalar || op == Op::Init || op == Op::Update))
         req.present = reinterpret_cast<const ib_call_with_types &>(call).present;
-    if (resolved && op == Op::Scalar) req.result = call.out->type;
-    if (resolved || (req.argc && has_any(fn))) {
+    if ((resolved && op == Op::Scalar) || (aggregate && op == Op::Finalize)) req.result = call.out->type;
+    if (resolved || (aggregate && op == Op::Finalize) || (req.argc && has_any(fn))) {
         auto &extended = reinterpret_cast<const ib_call_with_types &>(call);
         req.type_count = extended.type_count;
         req.types = extended.types;

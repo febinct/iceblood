@@ -20,6 +20,14 @@ def checks(binary, bridge, library):
     run("select cpp_identity([i, null])[1] as n, cpp_identity([i, null])[2] is null as absent "
         "from range(2) r(i) order by i", [(0, True), (1, True)])
 
+    run("select cpp_inferred([i, 3])[1] as n, cpp_inferred('literal') as s from range(2) t(i) order by i",
+        [(0, "literal"), (1, "literal")])
+    run("select cpp_quotient(i-3, 2) from range(6) t(i) order by i",
+        [(-1,), (-1,), (0,), (0,), (0,), (1,)])
+    run("select cpp_quotient(null::bigint, 0)", [(None,)])
+    run("select cpp_quotient(7, 0)", error="division by zero")
+    run("select cpp_reordered(7, 2)", error="unsupported C++ scalar operator rewrite")
+
     # A replacement can ignore a NULL input. A null replacement uses the
     # original function's strict NULL policy and initialized local state.
     run("select cpp_rewrite(1, nullif(i, 1), null::varchar) as copied, "
@@ -44,6 +52,10 @@ def checks(binary, bridge, library):
     run("select * from cpp_replace(-2)", error="end of the statement")
     run("select * from cpp_replace(-3)", error="there is no table function cpp_replace")
 
+    # A no-op callback must not narrow the DOUBLE operand to the FLOAT column's width.
+    run("select x::double = 16777217::double as b from (values (16777216::float)) t(x)", [(False,)])
+    run("select x from (values (16777216::float)) t(x) where x::double = 16777217::double", [])
+
     # Operator, table reference, then ordinary bind/scan, in precedence order.
     run("select projected from cpp_operator(4294967297)", [(4294967297,)])
     run("select id from cpp_operator(0)", [])
@@ -55,10 +67,38 @@ def checks(binary, bridge, library):
     result = run("select 2::bigint as rewrite_me, 'a:b' as txt, null::integer as n, "
                  "1.25::decimal(4,2) as d, false as b", [(36, "a:b", None, 1.25, False)])
     assert list(json.loads(result.stdout)[0])[0] == "rewritten"
-    run("select 2::bigint as rewrite_me from range(2)", [(2,), (2,)])
+    run("select 2::bigint as rewrite_me from range(2)", [(36,), (36,)])
+    run("select i + 1::bigint as change_math from range(4) t(i) where i < 3::bigint", [(10,), (11,)])
+    run("select i = 1::bigint as test_bool from generate_series(0,2) t(i)", [(False,), (False,), (True,)])
+    run("select i < 1::bigint or i = 2::bigint as test_or from range(3) t(i)", [(True,), (True,), (False,)])
+    run("select i as test_filter from (values (1::bigint), (2::bigint)) t(i) where i < 2::bigint", [(1,), (2,)])
+    run("select i as bad_scan from range(1) t(i)", error="unsupported C++ logical plan rewrite")
+    run("select i as bad_filter from range(3) t(i) where i < 2::bigint", error="unsupported C++ logical plan rewrite")
+
+    # SQL value fallback runs only after binding real columns. An extension
+    # can decline, return one expression, or veto a built-in value.
+    run("select cpp_answer", [(42,)])
+    run("select cpp_answer from (values (7)) t(cpp_answer)", [(7,)])
+    run("select current_role", [("duckdb",)])
+    for name in ("current_user", "current_schema", "current_catalog"):
+        run(f"select {name}", error=f"there is no column {name}")
+    run("select current_schema, current_catalog from (values (7, 9)) t(current_schema, current_catalog)", [(7, 9)])
+    run("select current_schema(), current_catalog()", [("main", "iceberg")])
+    run("select cpp_broken_schema, current_schema", error="there is no column missing_schema_column")
+    run("select cpp_loop", error="recursive extension SQL value cpp_loop")
+    run("select cpp_bad_value", error="invalid extension SQL value cpp_bad_value")
     run("select 1 as change_return_type", error="unsupported C++ statement property rewrite")
     run("select 1 as reject_bind", error="statement rejected by post-bind")
     run("select 1 as reject_optimize", error="optimizer rejected the plan")
+    success = run("select 1::bigint as borrow_client", [(42,)])
+    rejected = run("select 1::bigint as reject_borrow", error="rejected after replacement")
+    for result in (success, rejected):
+        assert "planning release: client alive" in result.stderr, result.stderr
+    result = run("select (i is not distinct from j) = (j = 1::bigint) as inspect_nulls, "
+                 "i = j as strict_eq, i is not distinct from j as same_value "
+                 "from (values (null::bigint, 1::bigint), (2::bigint, 2::bigint)) t(i,j)",
+                 [(False, None, False), (False, True, True)])
+    assert list(json.loads(result.stdout)[0])[0] == "checked_nulls"
     for alias in ("lost_column", "change_type", "consume"):
         run(f"select 1 as {alias}", error="unsupported C++ logical plan rewrite")
 

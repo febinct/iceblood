@@ -77,7 +77,7 @@ def exercise(adapter_path, fixture_path, trace):
     ext = ptr.contents
     try:
         fn = next(f for f in ext.functions[:ext.count] if f.name == b"cpp_rows")
-        assert (fn.kind, fn.flags, fn.argc, fn.result) == (3, 16, 1, 0)
+        assert (fn.kind, fn.flags, fn.argc, fn.result) == (3, 16 | (1 << 20), 1, 0)
         user = Dynamic.from_address(fn.user).user
         count, mask, valid = c.c_int64(-2), U64(1), c.c_uint8(1)
         arg = Vector(2, c.addressof(count), c.pointer(valid))

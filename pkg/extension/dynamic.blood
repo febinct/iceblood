@@ -44,7 +44,7 @@ priv fn read_schema(s: NativeSchema, name: str) -> TableSchema needs { std.Unsaf
     let fields = read_fields(s.columns, s.count, name, shapes.len(), true)?
     for field in fields {
         let bytes: u64 = if field.kind >= NESTED { expanded[field.kind - NESTED] } else { 128 }
-        schema_room(mut left, field.name.len() + bytes)?
+        schema_room(mut left, field.name.len() + field.type_alias.len() + bytes)?
     }
     TableSchema { fields: move fields, shapes: move shapes }
 }
@@ -52,7 +52,8 @@ priv fn read_schema(s: NativeSchema, name: str) -> TableSchema needs { std.Unsaf
 priv fn same_schema(a: TableSchema, b: TableSchema) -> bool {
     if a.fields.len() != b.fields.len() { return false }
     for i in 0..a.fields.len() {
-        if a.fields[i].name != b.fields[i].name || !same_type(a.shapes, a.fields[i].kind, b.shapes, b.fields[i].kind, true) { return false }
+        if a.fields[i].name != b.fields[i].name || a.fields[i].type_alias != b.fields[i].type_alias
+            || !same_type(a.shapes, a.fields[i].kind, b.shapes, b.fields[i].kind, true) { return false }
     }
     true
 }
@@ -73,20 +74,21 @@ priv fn bind_schema(f: NativeFunction, args: Vec<Column>, present: u64, state: u
     invoke_schema(f, if state == 0 { f.scalar } else { f.init }, t.user, args, present, state, mut initialized)?
 }
 
-priv fn raw_resolve(address: u64, args: Vec<Column>, constants: u64, present: u64) -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_resolve(address: u64, args: Vec<Column>, constants: u64, present: u64, expressions: Vec<str>) -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
     let f = at<NativeFunction>(address).read()
     if f.flags & RESOLVE_SCALAR == 0 { fail .Message { what: "expected a scalar resolver" } }
     check_arguments(f, args, 1, present)?
     if args.len() < 64 && constants >> args.len() != 0 { fail .Message { what: "invalid constant argument mask" } }
     let initialized: bool = false
-    invoke_schema(f, f.init, callback_user(f), args, constants, 0, mut initialized, present)?
+    let callback: u64 = if f.kind == 2 { f.scalar } else { f.init }
+    invoke_schema(f, callback, callback_user(f), args, constants, 0, mut initialized, present, expressions)?
 }
 
 /// Dynamic scans and scalar resolvers share the borrowed one-row schema frame.
-priv fn invoke_schema(f: NativeFunction, callback: u64, user: u64, args: Vec<Column>, mask: u64, state: u64, mut initialized: bool, present: u64 = 0) -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
+priv fn invoke_schema(f: NativeFunction, callback: u64, user: u64, args: Vec<Column>, mask: u64, state: u64, mut initialized: bool, present: u64 = 0, expressions: Vec<str> = []) -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
     let start: u64 = FRAME_BYTES + SCHEMA_BYTES + 8
     let extra: u64 = if args.len() == 0 { 0 } else { extra_size(args[0].supplemental)? }
-    let head: u64 = start + extra
+    let head: u64 = start + extra + label_bytes(expressions, args.len(), f.flags & EXPRESSION_NAMES != 0)?
     let (p, _) = arguments(args, 1, head, 0)?
     defer CallApi.free(at<u8>(p))
     let out: u64 = p + FRAME_BYTES
@@ -97,6 +99,7 @@ priv fn invoke_schema(f: NativeFunction, callback: u64, user: u64, args: Vec<Col
         out, state, other, user, present, error: p + CALL_BYTES,
     }
     if extra != 0 { extra_types(args[0].supplemental, p + start, mut frame) }
+    put_labels(expressions, p + start + extra, mut frame)
     at<NativeCall>(p).write(frame)
     let status: i32 = CallApi.invoke(callback, p)
     let done = at<NativeCall>(p).read()

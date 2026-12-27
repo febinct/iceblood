@@ -118,6 +118,22 @@ void resolve(void *raw) {
     };
 }
 
+struct Quotient : Expression {
+    BoundScalar function{};
+    std::shared_ptr<const void> definition;
+    std::vector<Type> arguments;
+    Type logical_result;
+    std::vector<Expr> children;
+    void *bind_data = nullptr;
+    explicit Quotient(std::shared_ptr<const void> source, std::vector<Expr> operands)
+        : definition(std::move(source)), children(std::move(operands)) {
+        type = 141;
+        kind = 33;
+        result = function.result = logical_result = &bigint;
+    }
+};
+static_assert(sizeof(Quotient) == 504);
+
 void scalar_plans(Schema &schema) {
     auto cast = std::make_shared<Scalar>();
     cast->signature.parameters[0].type = &any;
@@ -133,7 +149,31 @@ void scalar_plans(Schema &schema) {
         duckdb::LogicalType old{std::exchange(in.bound->result, type)};
     };
     identity->bind_expression = [](Rewrite &in) { return std::move(in.children->at(0)); };
+    auto inferred = std::make_shared<Scalar>(*identity);
+    inferred->resolve = nullptr;
+    schema.add(26, "cpp_inferred", std::move(inferred));
     schema.add(26, "cpp_identity", std::move(identity));
+
+    using Find = void *(*)(void *, Transaction, const Lookup &);
+    auto find = reinterpret_cast<Find>(pointer(pointer(schema.entry, 0), (legacy ? 31 : 32) * sizeof(void *)));
+    auto entry = static_cast<char *>(find(schema.entry, {}, Lookup{26, {"//"}}));
+    if (!entry) throw std::runtime_error("missing division operator");
+    using Definitions = std::vector<std::shared_ptr<const void>>;
+    auto division = std::make_shared<Scalar>();
+    division->signature.parameters = {{"x", &bigint, {}}, {"y", &bigint, {}}};
+    division->signature.result = &any;
+    division->info = std::const_pointer_cast<void>(reinterpret_cast<const Definitions *>(entry + 416)->at(0));
+    division->bind_expression = [](Rewrite &in) -> Expr {
+        auto &source = *reinterpret_cast<std::shared_ptr<void> *>(reinterpret_cast<char *>(in.bound) + 160);
+        return std::make_unique<Quotient>(source, std::move(*in.children));
+    };
+    schema.add(26, "cpp_quotient", std::make_shared<Scalar>(*division));
+    division->bind_expression = [](Rewrite &in) -> Expr {
+        std::swap(in.children->at(0), in.children->at(1));
+        auto &source = *reinterpret_cast<std::shared_ptr<void> *>(reinterpret_cast<char *>(in.bound) + 160);
+        return std::make_unique<Quotient>(source, std::move(*in.children));
+    };
+    schema.add(26, "cpp_reordered", std::move(division));
 
     auto bad = std::make_shared<Scalar>();
     bad->resolve = [](void *raw) {
@@ -278,9 +318,76 @@ struct Statement {
 
 void check_input(PlanningInput &in, const Plan &plan) {
     if (!in.owner || !in.client || !in.info || !plan || plan->kind != 1 || plan->children.size() != 1 ||
-        !plan->children[0] || (plan->children[0]->kind != 29 && plan->children[0]->kind != 28) ||
+        !plan->children[0] || (plan->children[0]->kind != 29 && plan->children[0]->kind != 28 &&
+                               plan->children[0]->kind != 25 && plan->children[0]->kind != 2) ||
         plan->types.size() != plan->expressions.size())
         throw std::runtime_error("invalid planning context");
+}
+
+struct Scan : LogicalOperator {
+    char callbacks[320];
+    Names path;
+    char other[168];
+    std::vector<Type> returned;
+    Names names;
+};
+static_assert(sizeof(Scan) == 672);
+
+struct BinaryCall : Expression {
+    char callbacks[200];
+    Names path;
+    char signature[176];
+    std::vector<Expr> children;
+};
+struct BooleanPair : Expression { std::vector<Expr> children; };
+static_assert(sizeof(BinaryCall) == 496 && sizeof(BooleanPair) == 96);
+
+void expect_scan(LogicalOperator &input, const std::string &function) {
+    if (input.kind != 25) throw std::runtime_error("expected table scan");
+    auto &scan = static_cast<Scan &>(input);
+    if (scan.table_index || !scan.children.empty() || scan.path.back() != function || scan.returned != scan.types ||
+        scan.types.size() != 1 || scan.types.front()->id != 14 || scan.names.size() != 1 || scan.names.front().empty())
+        throw std::runtime_error("invalid table scan");
+}
+
+void change_right(Expr &expr, uint8_t type, const std::string &name, Number n) {
+    if (expr->kind != 33 || expr->type != type) throw std::runtime_error("expected binary function");
+    auto &call = static_cast<BinaryCall &>(*expr);
+    if (call.path.back() != name || call.children.size() != 2 || call.children.front()->kind != 28 ||
+        call.children.back()->kind != 31 || call.children.back()->result->id != 14)
+        throw std::runtime_error("incorrect binary function arguments");
+    call.children.back() = std::make_unique<Constant>(n);
+}
+
+struct BorrowedClientConstant : Constant {
+    std::weak_ptr<void> client;
+    explicit BorrowedClientConstant(void *ptr) : Constant(42), client(*static_cast<std::weak_ptr<void> *>(ptr)) {
+        if (client.lock().get() != ptr) throw std::runtime_error("invalid planner client");
+    }
+    ~BorrowedClientConstant() override {
+        std::fprintf(stderr, "planning release: client %s\n", client.expired() ? "expired" : "alive");
+    }
+};
+
+template<class Method> Method expression_method(const Expr &expr, size_t slot) {
+    return reinterpret_cast<Method>(pointer(pointer(expr.get(), 0), slot * sizeof(void *)));
+}
+bool equal_expr(const Expr &a, const Expr &b) {
+    using Equal = bool (*)(const Expression *, const Expression &);
+    return expression_method<Equal>(a, 10)(a.get(), *b);
+}
+bool propagates_nulls(const Expr &expr) {
+    using Propagates = bool (*)(const Expression *);
+    return expression_method<Propagates>(expr, 15)(expr.get());
+}
+Expr checked_copy(const Expr &expr) {
+    using Copy = Expr (*)(const Expression *);
+    using Hash = uint64_t (*)(const Expression *);
+    auto copy = expression_method<Copy>(expr, legacy ? 18 : 19)(expr.get());
+    if (!copy || !equal_expr(expr, copy) || !equal_expr(copy, expr) ||
+        expression_method<Hash>(expr, 9)(expr.get()) != expression_method<Hash>(copy, 9)(copy.get()))
+        throw std::runtime_error("unequal expression copy");
+    return copy;
 }
 
 void post_bind(PlanningInput &in, Statement &s) {
@@ -296,6 +403,56 @@ void post_bind(PlanningInput &in, Statement &s) {
     if (s.names[0] == "reject_bind") throw std::runtime_error("statement rejected by post-bind");
     if (s.names[0] == "change_type") {
         duckdb::LogicalType old{std::exchange(s.types[0], &varchar)};
+        return;
+    }
+    auto &input = *s.plan->children.front();
+    auto &expr = s.plan->expressions.front();
+    if (s.names[0] == "borrow_client" || s.names[0] == "reject_borrow") {
+        expr = std::make_unique<BorrowedClientConstant>(in.client);
+        if (s.names[0] == "reject_borrow") throw std::runtime_error("rejected after replacement");
+        return;
+    }
+    if (s.names[0] == "inspect_nulls") {
+        if (expr->type != 25 || propagates_nulls(expr) || !propagates_nulls(s.plan->expressions.at(1)) ||
+            propagates_nulls(s.plan->expressions.at(2))) throw std::runtime_error("invalid null propagation");
+        s.names[0] = "checked_nulls";
+        return;
+    }
+    if (s.names[0] == "change_math" || s.names[0] == "test_filter" || s.names[0] == "bad_filter") {
+        if (input.kind != 2 || input.children.size() != 1 || input.expressions.size() != 1 ||
+            input.types != input.children[0]->types) throw std::runtime_error("expected typed filter");
+        if (s.names[0] == "bad_filter") {
+            input.expressions.front() = std::make_unique<Constant>(1);
+        } else if (s.names[0] == "test_filter") {
+            if (input.children[0]->kind != 28) throw std::runtime_error("expected filtered VALUES");
+            change_right(input.expressions.front(), 27, "<", 3);
+        } else {
+            expect_scan(*input.children[0], "range");
+            change_right(input.expressions.front(), 27, "<", 2);
+            auto copy = checked_copy(expr);
+            change_right(copy, 141, "+", 10);
+            if (equal_expr(expr, copy)) throw std::runtime_error("equal after replacing operand");
+            expr = std::move(copy);
+        }
+        return;
+    }
+    if (s.names[0] == "test_bool") {
+        expect_scan(input, "generate_series");
+        change_right(expr, 25, "=", 2);
+        return;
+    }
+    if (s.names[0] == "test_or") {
+        if (expr->kind != 30 || expr->type != 51) throw std::runtime_error("expected OR");
+        auto copy = checked_copy(expr);
+        if (propagates_nulls(copy)) throw std::runtime_error("OR propagates nulls");
+        change_right(static_cast<BooleanPair &>(*copy).children.at(1), 25, "=", 1);
+        if (equal_expr(expr, copy)) throw std::runtime_error("equal after replacing nested operand");
+        expr = std::move(copy);
+        return;
+    }
+    if (s.names[0] == "bad_scan") {
+        expect_scan(input, "range");
+        static_cast<Scan &>(input).names[0] = "changed";
         return;
     }
     if (s.names[0] == "rewrite_values") {
@@ -362,6 +519,22 @@ struct CompiledGrammar {
 };
 std::shared_ptr<void> CompiledGrammar::DefaultGrammar() { return std::make_shared<State>(1); }
 #endif
+struct ParsedValue {
+    std::string sql;
+    explicit ParsedValue(std::string text) : sql(std::move(text)) { ++counts.live; }
+    virtual ~ParsedValue() { --counts.live; }
+    virtual bool aggregate() const { return false; }
+    virtual bool window() const { return false; }
+    virtual bool subquery() const { return false; }
+    virtual bool scalar() const { return true; }
+    virtual bool parameter() const { return false; }
+    virtual std::string name() const { return sql; }
+    virtual std::string render() const { return sql; }
+};
+struct PlannerState : State {
+    using State::State;
+    bool broken_schema = false;
+};
 struct PlannerExtension {
 #if IB_DUCKDB_PATCH != 0
     void (*before)(PlanningInput &, ParsedQuery &) = [](PlanningInput &input, ParsedQuery &query) {
@@ -372,8 +545,24 @@ struct PlannerExtension {
     };
 #endif
     void (*post)(PlanningInput &, Statement &) = post_bind;
-    void (*sql_value)() = nullptr;
-    std::shared_ptr<State> info = std::make_shared<State>(11);
+    int (*sql_value)(PlanningInput &, const std::string &, std::unique_ptr<ParsedValue> &) =
+        [](PlanningInput &input, const std::string &name, std::unique_ptr<ParsedValue> &value) {
+            if (!input.info || input.info->n != 11 || !input.client || !input.owner || value)
+                throw std::runtime_error("invalid SQL value input");
+            if (name == "cpp_answer") value = std::make_unique<ParsedValue>("40 + 2");
+            if (name == "cpp_loop") value = std::make_unique<ParsedValue>("cpp_loop");
+            if (name == "cpp_bad_value") value = std::make_unique<ParsedValue>("1; select 2");
+            auto &state = static_cast<PlannerState &>(*input.info);
+            if (name == "cpp_broken_schema") {
+                state.broken_schema = true;
+                value = std::make_unique<ParsedValue>("1");
+            }
+            if (name == "current_schema" && state.broken_schema)
+                value = std::make_unique<ParsedValue>("missing_schema_column");
+            if (name == "current_user" || name == "current_schema" || name == "current_catalog") return 1;
+            return 0;
+        };
+    std::shared_ptr<State> info = std::make_shared<PlannerState>(11);
     static void Register(DBConfig &, PlannerExtension);
 };
 struct OptimizerExtension {

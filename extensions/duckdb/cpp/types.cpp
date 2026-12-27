@@ -176,6 +176,17 @@ uint8_t LogicalType::id() const { return info->id; }
 uint8_t LogicalType::physical() const { return info->physical; }
 const std::string &LogicalType::alias() const { return info->alias; }
 bool LogicalType::has_extension() const { return info->extension != nullptr; }
+// SetValue can construct an alias from its exact storage type. A list
+// constructor can omit both the list alias and aliases on its elements.
+// Never discard a different alias or reinterpret equal-width logical types.
+bool LogicalType::accepts_storage(const LogicalType &source) const {
+    if (*this == source) return true;
+    if (id() != source.id() || physical() != source.physical() || has_extension() ||
+        source.has_extension() || !source.alias().empty()) return false;
+    if (id() == list_id) return child().accepts_storage(source.child());
+    return !alias().empty() && info->kind <= 1 && source.info->kind <= 1;
+}
+
 void LogicalType::set_alias(std::string name) {
     if (name == info->alias) return;
     // Shared type information, including builtin types, is immutable.
@@ -235,6 +246,22 @@ LogicalType copy_type(const void *logical) {
 uint8_t logical_id(const void *logical) { return copy_type(logical).id(); }
 
 namespace {
+// A table bind can borrow a list of byte spans for the cursor's lifetime.
+// Only this complete pair is representable. Neither member comes from an
+// integer supplied by SQL, and POINTER itself is never a storage type.
+bool buffer_list(const LogicalType &t) {
+    if (t.id() != list_id || t.physical() != 23 || t.info->kind != list_info ||
+        !t.alias().empty() || t.has_extension()) return false;
+    auto entry = t.child();
+    if (entry.id() != struct_id || entry.physical() != 24 || entry.info->kind != struct_info ||
+        !entry.alias().empty() || entry.has_extension()) return false;
+    auto &fields = param<Fields>(entry.info);
+    return fields.size() == 2 && fields[0].first == "ptr" && fields[1].first == "size" &&
+           fields[0].second == pointer_type() && fields[0].second.physical() == 8 &&
+           fields[1].second.id() == 31 && fields[1].second.physical() == 8 &&
+           !fields[1].second.info->kind && fields[1].second.alias().empty() && !fields[1].second.has_extension();
+}
+
 LogicalType structure(Fields fields) {
     return LogicalType(new Parameterized<Fields>(struct_info, struct_id, 24, std::move(fields)));
 }
@@ -335,9 +362,47 @@ LogicalType variant_type() {
     return LogicalType(new Parameterized<Fields>(struct_info, variant_id, 24, std::move(fields)));
 }
 
+uint64_t table_parameter_type(Module &m, const LogicalType &type) {
+    if (buffer_list(type)) return m.shape(IB_LIST, {{"", IB_BLOB}});
+    return read_type(m, &type);
+}
+
 uint64_t read_type(Module &m, const void *logical) {
     size_t nodes = 0;
     return decode(m, copy_type(logical), 0, nodes);
+}
+
+struct ResultSchema {
+    Module types;
+    std::string name;
+    ib_field field;
+    explicit ResultSchema(const LogicalType &result, const char *label = "result")
+        : name(label), field(aliased_field(name, read_type(types, &result), result)) {}
+};
+
+void describe_result(ib_call &call, const LogicalType &result, const char *field) {
+    auto owner = std::make_unique<ResultSchema>(result, field);
+    const auto &shapes = owner->types.shapes;
+    *reinterpret_cast<ib_table_schema *>(call.out) = {1, &owner->field, shapes.size(), shapes.data()};
+    call.owner = owner.release();
+    call.release = [](void *p) { delete static_cast<ResultSchema *>(p); };
+}
+
+void verify_result(const Module &module, const ib_call &call, const LogicalType &result) {
+    Module view;
+    view.shapes = module.shapes;
+    const auto &frame = reinterpret_cast<const ib_call_with_types &>(call);
+    if (frame.type_count) {
+        if (!frame.types || frame.type_count > 1024 - view.shapes.size())
+            throw std::runtime_error("invalid C++ output shape table");
+        view.shapes.insert(view.shapes.end(), frame.types, frame.types + frame.type_count);
+    }
+    // Compare schema-local storage types. The worker may have registered
+    // the same shape under another index, or erased an opaque alias.
+    auto expected = make_type(view, call.out->type);
+    ResultSchema actual(result);
+    if (read_type(actual.types, &expected) != (actual.field.type & ~IB_ALIASED_FIELD))
+        throw std::runtime_error("C++ result changed after planning");
 }
 
 LogicalType make_type(const Module &m, uint64_t ib) {
@@ -618,6 +683,41 @@ Value make_value(const LogicalType &type, const ib_vector &arg, uint64_t row) {
         fixed(v, data, false);
     }
     return v;
+}
+
+Value make_table_value(const LogicalType &type, const ib_vector &arg, std::deque<std::string> &buffers) {
+    if (!buffer_list(type)) return make_value(type, arg);
+    require(arg.type >= IB_NESTED(0) && arg.valid && arg.valid[0] == 1 && arg.data);
+    const auto &s = at<ib_string>(arg.data);
+    require(s.data && s.size <= limit);
+    Unpack parser{{reinterpret_cast<const uint8_t *>(s.data), s.size, 0}};
+    uint32_t count = 0;
+    require(ib_read_u32(&parser.r, &count) && count <= (s.size - parser.r.at) / 5);
+    parser.consume(count * (3 * sizeof(Value) + sizeof(Payload<std::vector<Value>>) + sizeof(std::string)));
+    auto entry = type.child();
+    std::vector<Value> items;
+    items.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t valid = 0;
+        uint32_t length = 0;
+        if (!ib_read_u8(&parser.r, &valid) || valid != 1)
+            throw std::runtime_error("expected non-NULL C++ input buffers");
+        require(ib_read_u32(&parser.r, &length) && length <= s.size - parser.r.at);
+        parser.consume(length);
+        auto &bytes = buffers.emplace_back(s.data + parser.r.at, length);
+        parser.r.at += length;
+        Value address{entry.child(0)}, size{entry.child(1)};
+        address.is_null = size.is_null = false;
+        address.data.lo = reinterpret_cast<uintptr_t>(bytes.data());
+        size.data.lo = bytes.size();
+        Value buffer{entry};
+        buffer.set_children({address, size});
+        items.push_back(std::move(buffer));
+    }
+    require(parser.r.at == s.size);
+    Value out{type};
+    out.set_children(std::move(items));
+    return out;
 }
 
 Value make_value(const Module &m, const ib_vector &arg, uint64_t row) {

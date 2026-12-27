@@ -6,6 +6,7 @@ pub struct ExtensionAgg {
     pub result: Type,
     pub id: u64,
     pub args: Vec<u64>,
+    pub order: Vec<SortKey> = [],
     pub inputs: extension.Inputs,
     pub initial: Vec<Ex> = [],
     pub keep: Option<u64>,
@@ -23,8 +24,11 @@ priv struct ExtensionInput {
     priv args: Vec<u64>,
     priv keep: Option<u64>,
     priv kinds: Vec<u64>,
+    priv resolved: u64,
     priv shapes: Vec<extension.Shape>,
     priv nulls: bool,
+    priv ordered: bool,
+    priv expressions: Vec<str>,
     priv named: bool,
     priv present: u64,
     priv constants: u64,
@@ -49,7 +53,10 @@ priv fn extension_input(cx: Context, table: u64, a: ExtensionAgg) -> ExtensionIn
         keep: if a.keep is .Some(k) { .Some(cx.column(table, k)?) } else { .None },
         kinds: if a.inputs.kinds.len() == 0 { [extension.arg_kind(a.address, i) for i in 0..a.args.len()] } else { a.inputs.kinds.clone() },
         shapes: a.inputs.shapes.clone(),
+        resolved: a.inputs.result,
         nulls: (flags & 1) != 0,
+        ordered: a.order.len() > 0 || flags & extension.ORDERED != 0,
+        expressions: a.inputs.expressions.clone(),
         named: flags & extension.PARAMETERS != 0,
         present: a.inputs.present,
         constants,
@@ -75,7 +82,7 @@ priv fn take_extension_row(x: ExtensionInput, r: Rows, row: u64) -> bool {
 }
 
 priv fn start_extension(x: ExtensionInput) -> u64 fails { extension.Error } {
-    extension.start(x.address, x.kinds, x.shapes, x.present, x.initial, x.constants, x.most)?
+    extension.start(x.address, x.kinds, x.shapes, x.present, x.initial, x.constants, x.most, x.expressions)?
 }
 
 priv fn extension_batch(x: ExtensionInput, r: Rows, shared: Vec<parquet.StrTable>, order: [u32], from: u64, to: u64, state: u64, first: bool) -> u64 fails { extension.Error } {
@@ -109,7 +116,8 @@ priv fn extension_batch(x: ExtensionInput, r: Rows, shared: Vec<parquet.StrTable
     if n == 0 { return end }
     extension.supply(mut args, x.shapes)
     let remaining: u64 = x.most - 3 * bytes
-    if first {
+    // A combine need not preserve the order, even when batches arrive in sequence.
+    if first || x.ordered {
         extension.update(x.address, state, args, n, remaining, x.present, x.constants)?
         return end
     }
@@ -133,7 +141,7 @@ priv fn feed_extension(x: ExtensionInput, r: Rows, shared: Vec<parquet.StrTable>
 
 priv fn extension_result(x: ExtensionInput, state: u64, at: u64, mut out: Col, mut names: parquet.StrTable) fails { Error } {
     let remaining: u64 = std.u64.saturating_sub(x.most, names.size()) / 2
-    let value: extension.Column = extension.finish(x.address, state, remaining) catch { e => fail aggregate_error(e) }
+    let value: extension.Column = extension.finish(x.address, state, remaining, x.resolved, x.shapes) catch { e => fail aggregate_error(e) }
     if value.valid[0] == 0 { out.put_null(at) } else if out.typ.is_bytes() {
         if value.texts[0].len() > LONGEST { fail wrong("an extension aggregate would give a value of more than 512 MB") }
         out.vals[at] = names.intern(value.texts[0]).to_i64()
@@ -145,20 +153,50 @@ priv fn extension_column(result: Type, n: u64) -> Col {
     Col { typ: result.kept(), vals: Vec.filled<i64>(n, 0) }
 }
 
+/// The call's own order. A spilled global input is sorted before its pieces are read.
+priv fn extension_order(cx: Context, table: u64, keys: Vec<SortKey>, halt: std.sync.Atomic<bool>) -> Vec<u32> needs { std.tasks.Tasks } fails { Error } {
+    if keys.len() == 0 || cx.rows(table) == 0 { return [] }
+    let at: Vec<u64> = places(cx, table, [k.id for k in keys])?
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let rows = sort_wide(r, keys, at, cx.dicts, dict_names(r, at), cx.workers, .Some(halt))
+    if is_set(halt) { fail .Scan { error: .Cancelled } }
+    rows
+}
+
+/// Scatter the sorted rows back into the original group numbers. Group order can differ between
+/// a counting pass and a sort, so a separate grouping per call could misalign the outputs.
+priv fn extension_group_order(g: Grouped, move rows: Vec<u32>) -> Vec<u32> {
+    if g.starts.len() <= 1 { return move rows }
+    let group: Vec<u32> = Vec.filled<u32>(rows.len(), 0)
+    for i in 0..g.starts.len() {
+        for row in g.order[g.starts[i].to_u64()..g.ends[i].to_u64()] { group[row.to_u64()] = i.to_u32() }
+    }
+    let next: Vec<u32> = g.starts.clone()
+    let sorted: Vec<u32> = Vec.filled<u32>(rows.len(), 0)
+    for row in rows {
+        let i: u64 = group[row.to_u64()].to_u64()
+        sorted[next[i].to_u64()] = row
+        next[i] = next[i] + 1
+    }
+    sorted
+}
+
 /// The group keys and extension outputs, before ordinary aggregates are lined up by group number.
-pub fn Context.extension_values(mut cx: Context, table: u64, keys: Vec<u64>, by: Vec<u64>, ext: ExtensionGroups, g: Grouped) -> u64 fails { Error } {
+pub fn Context.extension_values(mut cx: Context, table: u64, keys: Vec<u64>, by: Vec<u64>, ext: ExtensionGroups, g: Grouped) -> u64 needs { std.tasks.Tasks } fails { Error } {
     let store: u64 = cx.tables[table].store
     let firsts: Vec<u32> = [g.order[s.to_u64()] for s in g.starts]
     let cols: Vec<Col> = [cx.stores[store].cols[k].take_rows(firsts) for k in by]
     let ids: Vec<u64> = keys.clone()
     for a in ext.functions[0..ext.functions.len()] {
         let x: ExtensionInput = extension_input(cx, table, a)?
+        let sorted: Vec<u32> = if a.order.len() == 0 { [] } else { extension_group_order(g, extension_order(cx, table, a.order, ext.halt)?) }
+        let rows: view Vec<u32> = if a.order.len() == 0 { g.order } else { sorted }
         let out: Col = extension_column(a.result, firsts.len())
         let names: parquet.StrTable = parquet.StrTable.new()
         for i in 0..firsts.len() {
             let state: u64 = start_extension(x) catch { e => fail aggregate_error(e) }
             defer extension.destroy(x.address, state)
-            feed_extension(x, cx.stores[store], cx.dicts, g.order[g.starts[i].to_u64()..g.ends[i].to_u64()], state, true, ext.halt)?
+            feed_extension(x, cx.stores[store], cx.dicts, rows[g.starts[i].to_u64()..g.ends[i].to_u64()], state, true, ext.halt)?
             extension_result(x, state, i, mut out, mut names)?
         }
         if out.typ.is_bytes() { out.dict = cx.add_dict(move names) }
@@ -169,7 +207,12 @@ pub fn Context.extension_values(mut cx: Context, table: u64, keys: Vec<u64>, by:
 }
 
 /// A global aggregate finalizes even if there were no input rows. Read spilled inputs a piece at a time.
-priv fn Context.extension_total(mut cx: Context, table: u64, a: ExtensionAgg, halt: std.sync.Atomic<bool>) -> Col needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+priv fn Context.extension_total(mut cx: Context, input: u64, a: ExtensionAgg, halt: std.sync.Atomic<bool>) -> Col needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let table: u64 = input
+    if a.order.len() > 0 {
+        if !cx.on_disk(input) && !cx.sorts_here(input) { cx.evict(input)? }
+        if cx.on_disk(input) { table = sort(mut cx, input, a.order, .None, 0, .Some(halt))? }
+    }
     let x: ExtensionInput = extension_input(cx, table, a)?
     let state: u64 = start_extension(x) catch { e => fail aggregate_error(e) }
     defer extension.destroy(x.address, state)
@@ -184,7 +227,11 @@ priv fn Context.extension_total(mut cx: Context, table: u64, a: ExtensionAgg, ha
             cx.drop_piece(mark)
             from = to
         }
-    } else { feed_extension(x, cx.stores[cx.tables[table].store], cx.dicts, [], state, true, halt)? }
+    } else {
+        let order: Vec<u32> = if table == input { extension_order(cx, table, a.order, halt)? } else { [] }
+        feed_extension(x, cx.stores[cx.tables[table].store], cx.dicts, order, state, true, halt)?
+    }
+    if table != input { cx.discard(table) }
     let out: Col = extension_column(a.result, 1)
     let names: parquet.StrTable = parquet.StrTable.new()
     extension_result(x, state, 0, mut out, mut names)?
@@ -204,6 +251,8 @@ pub fn Context.extension_groups(mut cx: Context, table: u64, keys: Vec<u64>, fun
     cx.load(out)?
     for a in functions {
         let col: Col = cx.extension_total(table, a, halt)?
+        // Sorting a spilled input can evict the columns already produced.
+        if cx.on_disk(out) { cx.load(out)? }
         cx.stores[cx.tables[out].store].cols.push(move col)
         cx.tables[out].ids.push(a.id)
     }

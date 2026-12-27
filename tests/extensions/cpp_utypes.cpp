@@ -97,6 +97,9 @@ static void enums(Module &m) {
     ib_string labels[] = {{"Cold", 4}, {"room temperature", 16}};
     ib_vector src{IB_VARCHAR, labels, valid};
     Chunk values(m, &src, 1, 2);
+    auto lanes = flat_column(values.vector());
+    assert(lanes.data == values.data() && !lanes.validity && lanes.count == 2 && lanes.width == 16);
+    assert(lanes.children.empty());
     dictionary.type = at<LogicalType>(values.vector());
     dictionary.buffer = at<std::shared_ptr<void>>(values.vector(), 8);
     LogicalType type(reinterpret_cast<TypeInfo *>(&dictionary));
@@ -129,6 +132,49 @@ static void variants(Module &m) {
     rejects([&] { decode_variant(type, "{"); });
     rejects([&] { decode_variant(type, "1e1000"); });
     rejects([&] { decode_variant(type, std::string(66, '[') + std::string(66, ']')); });
+}
+
+static void buffers(Module &m) {
+    struct Record {
+        Header header{5, 100, 24};
+        std::vector<std::pair<std::string, LogicalType>> fields;
+    } entry;
+    entry.fields = {{"ptr", pointer_type()}, {"size", make_type(m, IB_UBIGINT)}};
+    struct List {
+        Header header{4, 101, 23};
+        LogicalType child;
+    } list;
+    list.child = LogicalType(reinterpret_cast<TypeInfo *>(&entry));
+    LogicalType type(reinterpret_cast<TypeInfo *>(&list));
+    rejects([&] { read_type(m, &type); });
+    rejects([&] { table_parameter_type(m, entry.fields[0].second); });
+    auto tag = table_parameter_type(m, type);
+    assert(tag == m.shape(IB_LIST, {{"", IB_BLOB}}));
+    std::string packed;
+    put<uint32_t>(packed, 2);
+    for (auto bytes : {std::string("a\0b", 3), std::string("a longer owned buffer")}) {
+        put<uint8_t>(packed, 1);
+        put<uint32_t>(packed, bytes.size());
+        packed += bytes;
+    }
+    uint8_t valid = 1;
+    ib_string s{packed.data(), packed.size()};
+    std::deque<std::string> owned;
+    auto value = make_table_value(type, {tag, &s, &valid}, owned);
+    assert(value.type == type && value.children().size() == 2);
+    auto &first = value.children().front().children();
+    auto &last = value.children().back().children();
+    packed[4] = 0;
+    rejects([&] { make_table_value(type, {tag, &s, &valid}, owned); });
+    packed[4] = 1;
+    --s.size;
+    rejects([&] { make_table_value(type, {tag, &s, &valid}, owned); });
+    packed.clear();
+    assert(first[0].type.id() == 51 && first[1].data.lo == 3);
+    assert(!std::memcmp(reinterpret_cast<const char *>(first[0].data.lo), "a\0b", 3));
+    assert(std::string(reinterpret_cast<const char *>(last[0].data.lo), last[1].data.lo) == "a longer owned buffer");
+    entry.fields[1].first = "offset";
+    rejects([&] { table_parameter_type(m, type); });
 }
 
 static void structures(Module &m) {
@@ -195,4 +241,5 @@ int main() {
     enums(m);
     variants(m);
     structures(m);
+    buffers(m);
 }

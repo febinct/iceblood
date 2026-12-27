@@ -2,7 +2,9 @@
 #include "catalog.hpp"
 #include "context.hpp"
 #include "config_services.hpp"
+#include "constants.hpp"
 #include "engine_services.hpp"
+#include "resources.hpp"
 #include "vectors.hpp"
 #include "wire.hpp"
 #include <algorithm>
@@ -113,6 +115,7 @@ struct Value : ibcpp::Value {
     EXPORT Value(float);
     EXPORT Value(double);
     EXPORT ~Value();
+    EXPORT string ToString() const;
     template<class T> EXPORT T GetValue() const;
     template<class T> EXPORT static Value CreateValue(T);
     EXPORT static Value BOOLEAN(bool);
@@ -132,6 +135,7 @@ Value::Value(Value &&) noexcept = default;
 Value &Value::operator=(const Value &) = default;
 Value &Value::operator=(Value &&) noexcept = default;
 Value::~Value() = default;
+string Value::ToString() const { return ibcpp::render_scalar(*this); }
 Value::Value(std::nullptr_t) { type = ibcpp::make_type({}, IB_VARCHAR); }
 Value::Value(string value) : Value(nullptr) { set_bytes(std::move(value)); }
 Value::Value(const char *value) : Value(string(value ? value : "")) {}
@@ -203,6 +207,111 @@ void DataChunk::Flatten() {}
 uint64_t DataChunk::DeriveSize() const { return at<std::optional<uint64_t>>(this, 24).value(); }
 Value DataChunk::GetValue(uint64_t col, uint64_t row) const {
     return Value(ibcpp::chunk_value(this, col, row));
+}
+
+// GetRows returns by value. The caller can move, iterate and destroy the
+// result inline, including the empty buffer map in its scan state.
+struct BufferHandle : ibcpp::FileRead {
+    EXPORT ~BufferHandle();
+};
+BufferHandle::~BufferHandle() {
+    if (node && handle) {
+        auto *memory = at<void *>(handle.get(), 64);
+        ibcpp::unpin_file_buffer(at<void *>(memory, 16), handle);
+    }
+}
+
+struct ColumnDataRow {
+    DataChunk &chunk;
+    uint64_t row, base;
+    EXPORT Value GetValue(uint64_t col) const;
+    EXPORT uint64_t RowIndex() const;
+};
+Value ColumnDataRow::GetValue(uint64_t col) const { return chunk.GetValue(col, row); }
+uint64_t ColumnDataRow::RowIndex() const { return base + row; }
+
+struct ColumnDataRowCollection {
+    std::vector<ColumnDataRow> rows;
+    std::vector<unique_ptr<DataChunk>> chunks;
+    std::shared_ptr<void> database;
+    std::unordered_map<uint64_t, BufferHandle> handles;
+    uint8_t buffer_policy = 2; // DISALLOW_ZERO_COPY
+    uint64_t position[4]{};
+    uint8_t scan_policy = 2;
+    std::vector<uint64_t> columns;
+
+    EXPORT Value GetValue(uint64_t col, uint64_t index) const;
+    EXPORT ColumnDataRow &operator[](uint64_t index);
+    EXPORT const ColumnDataRow &operator[](uint64_t index) const;
+};
+static_assert(sizeof(ColumnDataRow) == 24 && sizeof(ColumnDataRowCollection) == 192);
+Value ColumnDataRowCollection::GetValue(uint64_t col, uint64_t index) const {
+    return rows.at(index).GetValue(col);
+}
+ColumnDataRow &ColumnDataRowCollection::operator[](uint64_t index) { return rows.at(index); }
+const ColumnDataRow &ColumnDataRowCollection::operator[](uint64_t index) const { return rows.at(index); }
+
+struct ColumnDataCollection {
+    // Types(), ColumnCount() and Count() are inline. Keep the detached
+    // wire result in place of the allocator and use it for random reads.
+    std::shared_ptr<ibcpp::Query> query;
+    std::vector<ibcpp::LogicalType> types;
+    uint64_t count;
+    std::byte reserved[72]{};
+
+    ColumnDataCollection(const string &sql, const Values &args)
+        : query(std::make_shared<ibcpp::Query>(sql, args, false)), types(query->types), count(query->count()) {}
+    EXPORT ~ColumnDataCollection();
+    EXPORT Value GetValue(uint64_t col, uint64_t index) const;
+    EXPORT ColumnDataRowCollection GetRows() const;
+    unique_ptr<DataChunk> chunk(uint64_t offset) const {
+        if (offset >= count) return {};
+        auto data = query->chunk(offset, std::min<uint64_t>(count - offset, 2048));
+        return unique_ptr<DataChunk>(static_cast<DataChunk *>(data));
+    }
+};
+static_assert(sizeof(ColumnDataCollection) == 120 && offsetof(ColumnDataCollection, count) == 40);
+ColumnDataCollection::~ColumnDataCollection() = default;
+Value ColumnDataCollection::GetValue(uint64_t col, uint64_t index) const {
+    return Value(query->value(col, index));
+}
+ColumnDataRowCollection ColumnDataCollection::GetRows() const {
+    ColumnDataRowCollection result;
+    if (count > (1ULL << 30) / sizeof(ColumnDataRow))
+        throw std::runtime_error("C++ row index exceeds 1 GiB");
+    result.rows.reserve(count);
+    for (uint64_t base = 0; base < count; base += 2048) {
+        auto &data = *result.chunks.emplace_back(chunk(base));
+        auto n = data.DeriveSize();
+        for (uint64_t i = 0; i < n; ++i) result.rows.push_back({data, i, base});
+    }
+    return result;
+}
+
+// QueryResult::Collection and TakeCollection cast the last field of the
+// result to this type. Taking it also invokes its virtual destructor inline.
+struct ChunkRetainedCollection {
+    unique_ptr<ColumnDataCollection> data;
+    uint64_t offset = 0;
+    ChunkRetainedCollection(const string &sql, const Values &args)
+        : data(std::make_unique<ColumnDataCollection>(sql, args)) {}
+    virtual ~ChunkRetainedCollection() = default;
+    EXPORT ColumnDataCollection &Get();
+    EXPORT unique_ptr<ColumnDataCollection> Take();
+    EXPORT unique_ptr<DataChunk> FetchRaw();
+};
+ColumnDataCollection &ChunkRetainedCollection::Get() {
+    if (!data) throw std::runtime_error("query result collection already taken");
+    return *data;
+}
+unique_ptr<ColumnDataCollection> ChunkRetainedCollection::Take() {
+    Get();
+    return std::move(data);
+}
+unique_ptr<DataChunk> ChunkRetainedCollection::FetchRaw() {
+    auto result = Get().chunk(offset);
+    if (result) offset += result->DeriveSize();
+    return result;
 }
 
 struct Properties {
@@ -376,12 +485,7 @@ struct QueryResult : BaseQueryResult {
     ClientProperties client_properties;
     unique_ptr<QueryResult> next;
     std::shared_ptr<void> context, buffer, format, format_state;
-    struct Cursor {
-        ibcpp::Query query;
-        uint64_t offset = 0;
-        Cursor(const string &sql, const Values &args) : query(sql, args, false) {}
-    };
-    unique_ptr<Cursor> cursor;
+    unique_ptr<ChunkRetainedCollection> collection;
 
     explicit QueryResult(const string &message) {
         statement = 0;
@@ -392,9 +496,9 @@ struct QueryResult : BaseQueryResult {
         if (info.count != args.size()) throw std::runtime_error("nested SQL parameter count mismatch");
         statement = info.kind;
         info.describe(properties);
-        cursor = std::make_unique<Cursor>(sql, args);
-        for (auto &name : cursor->query.names) names.push_back({name});
-        types = cursor->query.types;
+        collection = std::make_unique<ChunkRetainedCollection>(sql, args);
+        for (auto &name : collection->Get().query->names) names.push_back({name});
+        types = collection->Get().types;
     }
     EXPORT uint8_t Poll();
     EXPORT uint8_t ExecuteTask();
@@ -404,6 +508,7 @@ struct QueryResult : BaseQueryResult {
     EXPORT void Materialize();
     EXPORT bool IsOpen();
     EXPORT void Close();
+    EXPORT void PrepareCollected(const char *expected);
     EXPORT uint64_t RowCount();
     EXPORT const Identifier &ColumnName(uint64_t index) const;
     EXPORT unique_ptr<DataChunk> FetchRaw();
@@ -418,16 +523,20 @@ void QueryResult::Complete() {}
 void QueryResult::Materialize() {}
 bool QueryResult::IsOpen() { return false; }
 void QueryResult::Close() {}
-uint64_t QueryResult::RowCount() { return success ? cursor->query.count() : 0; }
+void QueryResult::PrepareCollected(const char *expected) {
+    ThrowIfError("");
+    if (!expected || std::strcmp(expected, "chunk")) throw std::runtime_error("unsupported query result format");
+    if (!collection) throw std::runtime_error("query result collection already taken");
+}
+uint64_t QueryResult::RowCount() {
+    if (!success) return 0;
+    PrepareCollected("chunk");
+    return collection->Get().count;
+}
 const Identifier &QueryResult::ColumnName(uint64_t index) const { return names.at(index); }
 unique_ptr<DataChunk> QueryResult::FetchRaw() {
-    ThrowIfError("");
-    auto remaining = RowCount() - cursor->offset;
-    if (!remaining) return {};
-    auto n = std::min<uint64_t>(remaining, 2048);
-    auto chunk = cursor->query.chunk(cursor->offset, n);
-    cursor->offset += n;
-    return unique_ptr<DataChunk>(static_cast<DataChunk *>(chunk));
+    PrepareCollected("chunk");
+    return collection->FetchRaw();
 }
 
 struct PreparedStatement;

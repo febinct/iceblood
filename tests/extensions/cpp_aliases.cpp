@@ -141,7 +141,12 @@ int main() {
     auto cells = make_type(m, list);
     at<LogicalType>(cells.info, 56).set_alias("S2_CELL");
     assert(has_alias(cells));
+    assert(sql_alias(cells) == "S2_CELL[]");
+    std::string column = "cells:values";
+    auto field = aliased_field(column, list, cells);
+    assert(field.type == (IB_ALIASED_FIELD | list) && std::string(field.name) == "53325f43454c4c5b5d:cells:values");
     cells.set_alias("S2_CELL_UNION");
+    assert(sql_alias(cells) == "S2_CELL_UNION");
     assert(read_type(m, &cells) == list && cells.child().alias() == "S2_CELL");
 
     uint8_t valid[] = {1, 0};
@@ -152,6 +157,27 @@ int main() {
     ib_string packed[] = {{raw.data(), raw.size()}, {}}, output[2]{};
     ib_vector arg{list, packed, valid}, result{list, output, written};
     std::vector<LogicalType> logical{cells};
+    // A cast can construct its output with LIST(UBIGINT) or LIST(S2_CELL).
+    // Both must acquire the declared aliases, including for child vectors.
+    Chunk converted(m, std::vector<uint64_t>{list}, 2, &logical);
+    auto storage = make_value(m, arg);
+    set_vector_value(converted.vector(), 0, storage);
+    auto converted_value = vector_value(converted.vector(), 0);
+    assert(converted_value.type == cells && converted_value.children()[0].type == cells.child());
+    assert(converted_value.children()[0].data.lo == 42);
+    auto &child = at<LogicalType>(storage.type.info, 56);
+    child.set_alias("S2_CELL");
+    storage.set_children({Value{child, false, {73, 0}}});
+    set_vector_value(converted.vector(), 1, storage);
+    assert(vector_value(converted.vector(), 1).children()[0].data.lo == 73);
+    child.set_alias("unrelated");
+    rejects([&] { set_vector_value(converted.vector(), 0, storage); });
+    child = make_type(m, IB_BIGINT);
+    rejects([&] { set_vector_value(converted.vector(), 0, storage); });
+    storage.type = make_type(m, list);
+    storage.type.set_alias("different_list");
+    rejects([&] { set_vector_value(converted.vector(), 0, storage); });
+
     Chunk chunk(m, &arg, 1, 2, 0, 0, &logical);
     auto value = chunk_value(chunk.chunk(), 0, 0);
     assert(value.type == cells && value.children()[0].type.alias() == "S2_CELL");

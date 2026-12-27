@@ -45,7 +45,31 @@ def native_sql_checks(binary, path):
     empty("select i, (select native_total(native_shift(x)) filter (where x is null) "
           "from (values (0, null::bigint), (1, 2)) r(j, x) where j = i) as s "
           "from (values (0), (0), (1), (2)) l(i) order by i", [(0, 42), (0, 42), (1, 0), (2, 0)])
-    run("select native_total(i order by i) from range(2) t(i)", error="takes no DISTINCT, ORDER BY")
+    run("select native_total(i order by i) from range(2) t(i)", [(1,)])
+    run("select native_shift(i order by i) from range(2) t(i)", error="takes no ORDER BY")
+    run("select native_total(i order by sum(i)) from range(2) t(i)", error="can't be used in an aggregate")
+    digits = cli(binary, f"{path}=digits", lifecycle=("native",))
+    # The two calls differ only in their sort modifiers. A null key is a sortable row,
+    # whereas a null argument must never reach this callback.
+    digits("select k, native_digits(x order by s nulls first, x desc) as a, "
+           "native_digits(x order by s desc nulls last, x) as b, sum(x) as total "
+           "from (values (2, 6, 'a'), (1, 3, null), (2, 5, 'b'), (1, 2, 'a'), "
+           "(1, null, 'z'), (1, 1, 'a'), (2, 4, null)) t(k,x,s) group by k order by k",
+           [(1, 321, 123, 6), (2, 465, 564, 15)])
+    digits("select k, native_digits(x order by native_shift(y)) filter (where ok) as d, count(*) as n "
+           "from (values (1, 2, 5, true), (2, 8, -123, false), (1, 1, 4, true), (2, 7, -123, null)) "
+           "t(k,x,y,ok) group by grouping sets ((k), ()) order by k nulls last",
+           [(1, 12, 2), (2, None, 2), (None, 12, 4)])
+    digits("select native_digits(i order by i) from range(0) t(i)", [(None,)])
+    # Force a spill and use a callback whose combine always fails. Ordered updates
+    # must share one state even when the input spans multiple sort runs and batches.
+    limited = cli(binary, f"{path}=digits", lifecycle=("native",), workers=1, memory=4)
+    n = 100003
+    expected = 0
+    for i in reversed(range(n)):
+        expected = (10 * expected + i % 10) % 1000000007
+    limited(f"select native_digits(i % 10 order by i desc), count(*) from range({n}) t(i)",
+            [(expected, n)])
     run("select native_shift(i) filter (where true) from range(2) t(i)", error="FILTER needs an aggregate")
 
 

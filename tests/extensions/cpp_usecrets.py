@@ -1,6 +1,7 @@
 """Verify extension-owned temporary secrets through SQL and package callbacks."""
 
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 
@@ -9,7 +10,53 @@ from check_cpp import build, package
 from host_query import script
 
 
+def explicit_providers(binary, bridge, fixture):
+    run = cli(binary, f"{bridge}={fixture}")
+    keys = "key_id 'synthetic', secret 'synthetic'"
+    native = f"create secret native_gcs (type gcs, provider config, {keys}, scope 'gs://bucket/'); "
+    named = native.replace("native_gcs", "addon").replace("provider config", "provider 'CPPSecrets.Config'")
+    query = "select name from which_secret('gs://bucket/path', 'gcs')"
+    catalog = "select provider, secret_string from duckdb_secrets()"
+    result = run(named + catalog, [("cppsecrets.config", "name=addon;type=gcs;provider=cppsecrets.config;"
+                                    "serializable=false;scope=gs://bucket/;key_id=redacted;secret=redacted")])
+    if "credential_chain" not in result.stderr or "managed_identity" not in result.stderr:
+        raise AssertionError(f"missing discovery warnings\n{result.stderr}")
+    for sql in (native + named, named + native):
+        run(sql + query, [("native_gcs",)])
+    run(native + named.replace("bucket/", "bucket/p") + query, [("addon",)])
+    run(named + "drop secret addon; " + query, [])
+    # Two workers provide the same type and provider. Only one gets the
+    # values, and a worker with just this registration must still load.
+    with tempfile.TemporaryDirectory() as tmp:
+        second = Path(tmp) / "cppconfig.duckdb_extension"
+        shutil.copyfile(fixture, second)
+        both = cli(binary, f"{bridge}={fixture}", f"{bridge}={second}")
+        both(named.replace("CPPSecrets", "cppconfig") + query, [("addon",)])
+        both(named.replace("CPPSecrets", "missing"), error="TYPE and PROVIDER")
+    cases = [
+        ("aws", "config", keys), ("s3", "config", keys), ("r2", "config", keys),
+        ("iceberg", "config", "token 'synthetic'"),
+        ("azure", "config", "connection_string 'synthetic'"),
+        ("azure", "access_token", "access_token 'synthetic'"),
+        ("azure", "service_principal", "tenant_id 'synthetic', client_id 'synthetic', client_secret 'synthetic'"),
+    ]
+    sql = "".join(f"create secret ext{i} (type {kind}, provider 'cppsecrets.{provider}', {values}); "
+                  for i, (kind, provider, values) in enumerate(cases))
+    run(sql + "select type, provider from duckdb_secrets() order by name",
+        [(kind, f"cppsecrets.{provider}") for kind, provider, _ in cases])
+    run(named.replace(keys, "key_id 'synthetic'"), error="requires explicit credentials")
+    run(named.replace(keys, "key_id 'synthetic', secret getenv('FIXTURE_ONLY')"), error="requires explicit credentials")
+    run(named.replace(keys, "provider config, " + keys), error="duplicate TYPE or PROVIDER")
+    run(named.replace("type gcs", "type iceberg").replace("CPPSecrets", "missing"), error="TYPE and PROVIDER")
+    run("set enable_external_access=false; " + named, error="enable_external_access is false")
+    run("create secret (type gcs, provider 'cppsecrets.credential_chain', chain 'none')",
+        error="credential discovery by extensions is unavailable")
+    run("create secret (type azure, provider 'cppsecrets.managed_identity', client_id 'synthetic')",
+        error="credential discovery by extensions is unavailable")
+
+
 def checks(binary, bridge, fixture):
+    explicit_providers(binary, bridge, fixture)
     run = cli(binary, f"{bridge}={fixture}")
     base = "create secret (type demo, token 'synthetic', port 4111); "
     deep = "create secret deep (type DEMO, provider fixture, token 'synthetic', port 4111, scope 'demo://a'); "
@@ -51,6 +98,19 @@ def checks(binary, bridge, fixture):
     if "sensitive-sentinel" in rejected.stdout + rejected.stderr:
         raise AssertionError("provider diagnostic exposed an option value")
     run("select count(*) from duckdb_secrets()", [(0,)])
+    options = ("create secret nested (type demo, provider collections, passwords ['it''s,synthetic','NULL',''], "
+               "metadata_parameters map {'K':'x=y','k':'café'}, scope ['demo://a','demo://b']); ")
+    run(options + "select secret_string from duckdb_secrets()",
+        [("name=nested;type=demo;provider=collections;serializable=false;scope=demo://a,demo://b;"
+          "metadata_parameters=redacted;passwords=redacted",)])
+    run("create secret empty_options (type demo, provider collections, passwords [], metadata_parameters map {}); "
+        "select name from duckdb_secrets()", [("empty_options",)])
+    for bad in [options.replace("nested", "duplicate_options").replace("'k':'café'", "'K':'café'"),
+                options.replace("['it''s,synthetic','NULL','']", "'synthetic'"),
+                options.replace("map {'K':'x=y','k':'café'}", "['synthetic']")]:
+        rejected = run(bad, error="secret operation failed")
+        if "synthetic" in rejected.stdout + rejected.stderr:
+            raise AssertionError("collection diagnostic exposed secret contents")
 
 
 if __name__ == "__main__":

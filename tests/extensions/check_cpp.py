@@ -28,9 +28,24 @@ def package(path, platform="linux_arm64", version="v2.0.1", abi="CPP"):
 
 def queries(run):
     common(run, "cpp")
+    run("select abs(-8) as a, CppFixture.Abs(-8) as b, read_text(40) as c", [(8, -6, 42)])
+    run("select max(i) as a, cppfixture.max(i) as b from range(4) t(i)", [(3, 6)])
+    run("select upper('x') as a, remaining as b from upper(2) order by i", [("X", 1), ("X", 0)])
+    run("select * from cppfixture.read_blob(2) order by i", [(0, 1), (1, 0)])
+    run("prepare p as select cppfixture.abs(?::bigint); execute p(40)", [(42,)])
+    run("select cppfixture.abs('oops')", error="no overload of cppfixture.abs")
+    run("select schema_name, function_name, function_type, parameter_types[1] as arg, return_type "
+        "from duckdb_functions() where extension_name='cppfixture' and "
+        "function_name in ('abs', 'max', 'read_blob') order by function_name",
+        [("cppfixture", "abs", "scalar", "BIGINT", "BIGINT"),
+         ("cppfixture", "max", "aggregate", "BIGINT", "BIGINT"),
+         ("cppfixture", "read_blob", "table", "BIGINT", None)])
     run("pragma cpp_start; pragma CPP_QUERY(39)", [(42,)])
     run("pragma cpp_query(n = 44, bias = -2)", [(42,)])
     run("set variable probe = 42; pragma cpp_label('café:42')", [(42,)])
+    run("pragma cpp_nested_options([7, null, 35])", [(42,)])
+    run("pragma cpp_nested_options([7, null, 33], checks := map {'n': 2})", [(42,)])
+    run("pragma cpp_nested_options([7, null, 33], checks := [2])", error="no matching PRAGMA overload")
     run("pragma cpp_query(NULL)", error="PRAGMA rejects NULL")
     run("pragma cpp_query(1, n = 2)", error="no matching PRAGMA overload")
     run("pragma cpp_query(-1)", error="single query")
@@ -55,13 +70,25 @@ def queries(run):
     run("select cpp_literal(7::bigint, i) from range(1) t(i)", [(7,)])
     run("select cpp_literal(i, i) from range(1) t(i)", error="expected a bound constant")
     run("select count(distinct cpp_next()) from range(100)", [(100,)])
+    run("select count(distinct cpp_stable()) from range(8193)", [(1,)])
+    run("set variable saved = cpp_stable(); "
+        "select getvariable('saved') as val, cpp_stable() as fresh", [(1, 2)])
+    run("select cpp_named(t.price) as alpha, cpp_named(t.price) as beta "
+        'from (values (42::bigint)) t("Price")', [(11, 12)])
+    run("select cpp_named(i+1) as beta from range(1) t(i)", [(22,)])
+    run("select cpp_capture(left_value, right_value) from (values (40::bigint, 5::bigint)) "
+        "t(left_value, right_value)", [(35,)])
+    run("select cpp_draw(i) <> cpp_draw(i) from range(8193) t(i)", [(True,)])
+    run("select cpp_draw(i) <> cpp_draw(i) from range(0) t(i)", [(True,)])
+    run("select count(*) from (select i, cpp_ordered() as n from range(131073) t(i)) q "
+        "where n <> i + 1", [(0,)])
     run("select cpp_bad_bind(1::bigint)", error="scalar bind changed")
     run("select try(cpp_shift(i-123)) from range(3) t(i) order by i", [(None,), (-120,), (-119,)])
     result = run("select cpp_text(s) from (values (0, ''), (1, 'café'), (2, null), "
                  "(3, 'abcdefghijkl'), (4, 'abcdefghijklm')) t(i, s) order by i",
                  [("",), ("café",), (None,), ("abcdefghijkl",), ("abcdefghijklm",)])
     skipped = [line for line in result.stderr.splitlines() if "DuckDB partial:" in line]
-    expected = ("cpp_any", "cpp_ambiguous", "cpp_nested_choice", "cpp_stable")
+    expected = ("cpp_nested_choice",)
     if len(skipped) != len(expected) or not all(any(f"cppfixture: {name}:" in line for line in skipped)
                                                 for name in expected):
         raise AssertionError(f"unexpected partial registration warnings\n{result.stderr}")
@@ -69,11 +96,22 @@ def queries(run):
         "cpp_any(null::double) as c, cpp_any(3::decimal(8,2)) as d",
         [(777, 25, -23, 21)])
     run("select cpp_any(s) from (values (1, 'x'), (2, null)) t(i, s) order by i", [(25,), (-25,)])
+    run("select cpp_optional_any() as a, cpp_optional_any(7::integer) as b", [(-1, 13)])
     run("select cpp_any([1, 2]) as a, cpp_any({'x': ['text', null]}) as b", [(101, 100)])
     run("select cpp_alias(3::bigint) as a, cpp_alias(i) as b from range(2) t(i) order by i", [(4, 1), (4, 2)])
+    run("select cpp_any(x) as a, cpp_any(x::bigint) as b, cpp_ambiguous(x) as c "
+        "from (select cpp_alias(3::bigint) x) t", [(5, 777, 5)])
+    run("select cpp_ambiguous(3::bigint)", error="ambiguous call")
+    run("select cpp_any(i), cpp_ambiguous(i) from cpp_distances() order by i", [(1, 1), (2, 2)])
     run("select cpp_nested_choice({'outer_field': {'x': 42::bigint}})", [(1,)])
     run("select cpp_any_sum(s) as a, cpp_any_sum(i) as b from (values (1::bigint, 'x'), (2, null)) t(i, s)",
         [(25, 28)])
+    run("select cpp_bound_sum(i::bigint) as a, (cpp_bound_sum(i::smallint)).total as b "
+        "from range(8193) t(i)", [(8193 * 14, 8193 * 12)])
+    run("select (cpp_bound_sum(i::smallint)).total from range(0) t(i)", [(0,)])
+    run("select i % 2 as k, (cpp_bound_sum([i])).total from range(5) t(i) group by k order by k",
+        [(0, 303), (1, 202)])
+    run("select cpp_unresolved_sum(i) from range(1) t(i)", error="aggregate bind left its result type unresolved")
     run("select cpp_any_sum(i::double) from range(0) t(i)", [(-23,)])
     run("select cpp_any_sum(i::smallint) from range(8193) t(i)", [(8193 * 12,)])
     run("select cpp_any_sum([i, i+1]) from range(3) t(i)", [(303,)])
@@ -95,6 +133,11 @@ def queries(run):
     run("select * from cpp_rows(-1)", error="negative row count")
     run("select * from cpp_rows(124)", error="local init rejected 124")
     run("select * from cpp_rows(125)", error="scan rejected 125")
+    run("select * from cpp_dispatch(3::bigint, 'abc', [2, 3])", [(0, 2), (1, 1), (2, 0)])
+    run("select * from cpp_dispatch(91::bigint)", error="missing C++ table scan callback after bind")
+    source = "(select 3::bigint as k, 7::bigint as delta)"
+    run(f"select * from cpp_dispatch_input(2::bigint, {source})", [(12,), (-1,), (-1,)])
+    run(f"select * from cpp_dispatch_input(92::bigint, {source})", error="finalizer requires an input function")
     run("select * from cpp_echo(4294967297)", [(4294967297,), (4294967297,)])
     run("select * from cpp_echo(null::bigint)", [(None,), (None,)])
     run("select * from cpp_echo(-11)", [(-11,)])

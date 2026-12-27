@@ -164,6 +164,12 @@ pub fn identifier(name: str) -> bool {
     true
 }
 
+/// SQL name resolution strips the system schemas. Keep extension lookups
+/// distinct from those aliases as well as the catalog's information_schema.
+pub fn function_schema(name: str) -> bool {
+    identifier(name) && !(name is "main" | "pg_catalog" | "memory" | "system" | "temp" | "information_schema")
+}
+
 priv fn table_fields(f: NativeFunction, name: str, types: u64) -> Vec<Field> needs { std.Unsafe } fails { Error } {
     if f.result == 0 || f.result > 1024 { fail .Message { what: "$name: invalid table column count" } }
     if !valid_array(f.user, 16) { fail .Message { what: "$name: invalid table schema" } }
@@ -180,11 +186,20 @@ priv fn read_fields(columns: u64, count: u64, name: str, types: u64, quoted: boo
         let label: str = descriptor_text(c.name, "table column name") catch { Error.Message { what } =>
             fail .Message { what: "$name: invalid table column name: $what" }
         }
+        let alias: str = ""
+        let kind: u64 = c.kind
+        if quoted && kind & ALIASED_FIELD != 0 {
+            let cut = label.find(":") ?? fail .Message { what: "$name: missing column alias" }
+            if cut == 0 || cut + 1 == label.len() { fail .Message { what: "$name: invalid aliased column" } }
+            alias = read_alias(label[0..cut])?
+            label = label[cut + 1..].clone()
+            kind -= ALIASED_FIELD
+        }
         if !quoted && !identifier(label) { fail .Message { what: "$name: invalid table column name $label" } }
         let lower: str = std.text.ascii_lower_str(label)
         if seen.contains(lower) { fail .Message { what: "$name: duplicate table column $label" } }
         seen.insert(move lower, true)
-        fields.push(Field { name: move label, kind: checked_type(c.kind, name, types)? })
+        fields.push(Field { name: move label, kind: checked_type(kind, name, types)?, type_alias: move alias })
     }
     move fields
 }
@@ -206,10 +221,11 @@ priv fn registration(f: NativeFunction, move name: str, address: u64, types: u64
     }
     if f.kind == HOOK {
         if f.argc != 3 || !valid_array(f.args, 24) || at<u64>(f.args).read() != 4 || at<u64>(f.args + 8).read() != 4
-            || at<u64>(f.args + 16).read() != 4 || f.result != 4 || f.flags != 0 || !only_scalar(f) {
+            || at<u64>(f.args + 16).read() != 4 || f.result != 4 || !only_scalar(f)
+            || f.flags != 0 && !(name == "macro" && f.flags == QUALIFY_ON_CONFLICT) {
             fail .Message { what: "$name: invalid hook descriptor" }
         }
-        return Function { name: move name, args: [4, 4, 4], positional: 3, result: 4, aggregate: false, hook: true, flags: 0, address }
+        return Function { name: move name, args: [4, 4, 4], positional: 3, result: 4, aggregate: false, hook: true, flags: f.flags, address }
     }
     if f.kind == REPLACEMENT {
         if f.argc != 1 || !valid_array(f.args, 8) || at<u64>(f.args).read() != 4 || f.result != 4
@@ -260,8 +276,21 @@ priv fn read_parameters(f: NativeFunction, name: str, args: Vec<u64>) -> (u64, u
 
 priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
-    let name: str = std.text.ascii_lower_str(descriptor_text(f.name, "function name")?)
-    if !identifier(name) { fail .Message { what: "invalid function name $name" } }
+    let raw = std.text.ascii_lower_str(descriptor_text(f.name, "function name")?)
+    let (name, result_alias, arg_aliases): (str, str, Vec<str>) = if f.kind >= 1 && f.kind <= 3 && f.flags & TYPE_ALIASES != 0 {
+        f.flags -= TYPE_ALIASES
+        read_aliases(raw, f)?
+    } else { (move raw, "", []) }
+    if f.kind == SETTING {
+          if name.len() == 0 || name.split(".").any(|part: str| -> bool { !identifier(part) }) {
+              fail .Message { what: "invalid setting name $name" }
+          }
+      } else if !identifier(name) {
+        let parts = name.split(".")
+        if f.kind < 1 || f.kind > 3 || f.flags & QUALIFY_ON_CONFLICT == 0 || parts.len() != 2 || !function_schema(parts[0]) || !identifier(parts[1]) {
+            fail .Message { what: "invalid function name $name" }
+        }
+    }
     if f.kind is REPLACEMENT | COPY | HOOK | CAST | TRY_CAST { return registration(f, move name, address, types)? }
     if f.kind == SETTING {
         let kind = checked_type(f.flags >> 16, name, types)?
@@ -279,9 +308,14 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
     let dynamic: bool = f.flags & DYNAMIC_SCHEMA != 0
     let allowed: u64 = if table && dynamic { 8 | DYNAMIC_SCHEMA | TYPED_OPTIONS | VARIADIC | TABLE_INPUT_MASK }
         else if table { 8 }
-        else if aggregate { 9 | CONSTANT_ARGUMENTS | IGNORE_COLLATION | PARAMETERS | VARIADIC }
-        else { 11 | CONSTANT_ARGUMENTS | RESOLVE_SCALAR | IGNORE_COLLATION | PARAMETERS | VARIADIC }
-    if (f.flags & allowed) != f.flags { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
+        else { 11 | CONSTANT_ARGUMENTS | RESOLVE_SCALAR | IGNORE_COLLATION | PARAMETERS | VARIADIC |
+            EXPRESSION_NAMES | ORDERED | STATEMENT_STABLE | CAPTURE_ALIASES | (if aggregate { 0 } else { REWRITE_SCALAR }) }
+    if f.flags & CAPTURE_ALIASES != 0 && f.flags & EXPRESSION_NAMES == 0 ||
+        f.flags & STATEMENT_STABLE != 0 && f.flags & 2 != 0 ||
+        aggregate && f.flags & EXPRESSION_NAMES != 0 && f.flags & CONSTANT_ARGUMENTS == 0 {
+        fail .Message { what: "$name: unsupported extension flags ${f.flags}" }
+    }
+    if (f.flags & (allowed | QUALIFY_ON_CONFLICT)) != f.flags { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
     if aggregate || table {
         if f.state_size == 0 || f.state_size > std.i64.MAX.to_u64() {
             let kind: str = if table { "table" } else { "aggregate" }
@@ -298,7 +332,13 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
         }
     } else if f.scalar == 0 { fail .Message { what: "$name: missing scalar callback" } }
     let resolve: bool = f.flags & RESOLVE_SCALAR != 0
-    if resolve && (f.result != ANY || f.init == 0 || f.state_size != 0 || f.update != 0 || f.combine != 0 || f.finalize != 0 || f.destroy != 0) {
+    if f.flags & REWRITE_SCALAR != 0 && (aggregate || !resolve) {
+        fail .Message { what: "$name: invalid scalar rewrite" }
+    }
+    if resolve && aggregate && (f.result != ANY || f.scalar == 0) {
+        fail .Message { what: "$name: invalid aggregate resolver" }
+    }
+    if resolve && !aggregate && (f.result != ANY || f.init == 0 || f.state_size != 0 || f.update != 0 || f.combine != 0 || f.finalize != 0 || f.destroy != 0) {
         fail .Message { what: "$name: invalid scalar resolver" }
     }
     if dynamic && f.argc > 64 { fail .Message { what: "$name: more than 64 table arguments" } }
@@ -312,7 +352,9 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
     let (positional, optional, names, options) = read_parameters(f, name, args)?
     let fields: Vec<Field> = if table && !dynamic { table_fields(f, name, types)? } else { [] }
     let result: u64 = if table || resolve { f.result } else { checked_type(f.result, name, types)? }
-    Function { name: move name, args: move args, result, aggregate, fields: move fields, positional, optional, options, names: move names, flags: f.flags, address }
+    Function { name: move name, args: move args, result, aggregate, fields: move fields,
+        arg_aliases: move arg_aliases, result_alias: move result_alias,
+        positional, optional, options, names: move names, flags: f.flags, address }
 }
 
 priv fn read_module(handle: u64, descriptor: u64, host: bool) -> Module needs { std.Unsafe } fails { Error } {
