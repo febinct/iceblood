@@ -1,5 +1,6 @@
 """Exercise COPY rewrites against explicitly supplied community packages."""
 
+import gzip
 from pathlib import Path
 import sys
 import tempfile
@@ -83,10 +84,58 @@ def gorz(run):
 
 def miint(run):
     with tempfile.TemporaryDirectory() as tmp:
-        target = Path(tmp, "rows.fasta")
-        path = str(target).replace("'", "''")
-        run(f"copy (select 'test' as read_id, 'X' as sequence1) to '{path}' (format fasta)", [(1,)])
-        assert target.read_bytes() == b">test\nX\n"
+        root = Path(tmp)
+
+        def write(name, fmt, query, count=1, error=None):
+            target = root / name
+            path = str(target).replace("'", "''")
+            run(f"copy (select {query}) to '{path}' (format {fmt})", [(count,)], error=error)
+            return target
+
+        one = "'test' as read_id, 'X' as sequence1"
+        pair = one + ", 'Y' as sequence2"
+        assert write("one.fasta", "fasta", one).read_bytes() == b">test\nX\n"
+        assert write("mix.fasta", "fasta, interleave true", pair).read_bytes() == b">test\nX\n>test\nY\n"
+        write("single-{ORIENTATION}", "fasta", one)
+        assert (root / "single-R1").read_bytes() == b">test\nX\n" and not (root / "single-R2").exists()
+        write("pair-{ORIENTATION}", "fasta", pair)
+        assert (root / "pair-R1").read_bytes() == b">test\nX\n"
+        assert (root / "pair-R2").read_bytes() == b">test\nY\n"
+        write("q-{ORIENTATION}", "fastq", pair + ", [33]::utinyint[] as qual1, [34]::utinyint[] as qual2")
+        assert (root / "q-R1").read_bytes() == b"@test\nX\n+\nB\n"
+        assert (root / "q-R2").read_bytes() == b"@test\nY\n+\nC\n"
+        record = ("'row' as read_id, 4::usmallint as flags, '*' as reference, 0::bigint as position, "
+                  "0::utinyint as mapq, '*' as cigar, '*' as mate_reference, 0::bigint as mate_position, "
+                  "0::bigint as template_length")
+        assert write("row.sam", "sam, include_header false", record).read_bytes() == b"row\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*\n"
+
+        query = ("map(['a=b', 'tag'], ['x;y,%&', null]) as attributes, 'row' as seqid, 'src' as source, "
+                 "'misc' as type, 10 as position, 100 as stop_position, 3 as score, '?' as strand, 0 as phase")
+        header = b"##gff-version 3\n"
+        row = b"row\tsrc\tmisc\t10\t99\t3.0\t?\t0\ta%3Db=x%3By%2C%25%26;tag\n"
+        target = write("rows.gff", "gff", query, 2)
+        assert target.read_bytes() == header + row
+        assert write("empty.gff", "gff", query + " where false").read_bytes() == header
+        archive = write("many.gff.gz", "gff, dialect 'gff3'", query + " from range(2049)", 2050)
+        assert gzip.decompress(archive.read_bytes()) == header + row * 2049
+        nullable = ("'a' as seqid, 'b' as source, 'c' as type, 1 as position, 2 as stop_position, "
+                    "null as score, null as strand, null as phase, '' as attributes")
+        assert write("missing.gff", "gff", nullable, 2).read_bytes() == header + b"a\tb\tc\t1\t1\t.\t.\t.\t.\n"
+
+        (root / "occupied-R2").write_text("previous")
+        before = {f: f.read_bytes() for f in root.iterdir()}
+        write("occupied-{ORIENTATION}", "fasta", pair, error="split COPY destination already exists")
+        write("invalid-{ORIENTATION}", "fasta, interleave true", pair, error="interleave")
+        write("rows.gff", "gff", "1 as id", error="no seqid column")
+        for old, new, error in [
+            ("'row'", "'#comment'", "starts with '#'"),
+            ("'src'", "chr(9)", "control character"),
+            ("100 as", "10 as", "greater than position"),
+            ("0 as phase", "7 as phase", "phase"),
+            ("3 as score", "'1' as score", "score must be a number"),
+        ]:
+            write("rows.gff", "gff", query.replace(old, new), error=error)
+        assert before == {f: f.read_bytes() for f in root.iterdir()}
 
 
 def dataset(run, fmt):

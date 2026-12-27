@@ -1,0 +1,222 @@
+/// A physical tap observes exactly one edge of an optimized query. A path
+/// starts at the root, with one child ordinal appended per logical input.
+namespace engine
+
+priv struct PhysicalEdges {
+    priv hook: extension.Function,
+    priv generation: u64,
+    priv paths: Vec<str>,
+}
+
+priv fn take_physical_operator(mut s: Statement, f: extension.Function, reply: str) -> str fails { exec.Error } {
+    if !reply.starts_with("^") { return reply.clone() }
+    let end = reply.find("\n") ?? fail bad_planning_reply()
+    let fields = reply[1..end].clone().split(":")
+    if fields.len() < 2 || fields.len() > 4097 { fail bad_planning_reply() }
+    let generation = std.text.parse_u64(fields[0]) catch { _ => fail bad_planning_reply() }
+    let paths: Vec<str> = []
+    for path in fields[1..] {
+        if !path.starts_with("r") || path.len() > 129 || paths.contains(path) { fail bad_planning_reply() }
+        for i in 1..path.len() { if path.byte(i) != '0' && path.byte(i) != '1' { fail bad_planning_reply() } }
+        paths.push(path.clone())
+    }
+    s.physical.push(PhysicalEdges { hook: f.clone(), generation, paths: move paths })
+    reply[end + 1..].clone()
+}
+
+priv fn send_edge(edge: PhysicalEdges, key: str, data: str) fails { exec.Error } {
+    if call_extension_hook(edge.hook, "physical", "${edge.generation}:$key", data)? != .Some("ok") {
+        fail wrong("extension did not execute its physical operator")
+    }
+}
+
+priv fn tap_cell(ctx: exec.Context, c: exec.Col, row: u64, tag: u64) -> str fails { exec.Error } {
+    if !c.has(row) { return "n" }
+    if extension.string_slot(tag) {
+        let value: [u8] = ctx.words(c).at(c.vals[row].to_u64())
+        if value.len() > 8 * 1024 * 1024 { fail wrong("physical tap value exceeds 8 MiB") }
+        return "x${objstore.hex(value)}"
+    }
+    planning_slot(exec.Ex.number(c.typ, c.at(row)), tag) ?? fail wrong("physical tap cannot represent a column value")
+}
+
+priv fn tap_batch(s: Statement, ctx: exec.Context, t: u64, ids: Vec<u64>, start: u64, count: u64) -> str fails { exec.Error } {
+    let fields: Vec<str> = ["$count"]
+    let bytes: u64 = 0
+    for id in ids {
+        let tag = planning_tag(s.planning_types[id]) ?? fail bad_planning_reply()
+        fields.push("$tag")
+        let c: view exec.Col = ctx.stored(t, id)
+        for row in start..start + count {
+            let cell = tap_cell(ctx, c, row, tag)?
+            bytes += cell.len() + 1
+            if bytes > 32 * 1024 * 1024 { fail wrong("physical tap batch exceeds 32 MiB") }
+            fields.push(move cell)
+        }
+    }
+    fields.push("")
+    std.text.join(fields, "\n")
+}
+
+priv fn tap_at(edges: Vec<PhysicalEdges>, path: str, payload: str) fails { exec.Error } {
+    for edge in edges {
+        if edge.paths.contains(path) { send_edge(edge, path, payload)? }
+    }
+}
+
+/// The adapter represents the single zero-column row driving an expression
+/// as one INTEGER lane. A VALUES plan has this implicit child too.
+priv fn tap_one(edges: Vec<PhysicalEdges>, mut r: Runner, path: str, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let pipe = lower(mut r, .One, [], pool)?
+    let t = store(mut r, pipe, [], pool)?
+    let count = r.ctx.rows(t)
+    if count != 1 { fail wrong("physical dummy scan must produce a single row") }
+    let tag = planning_tag(.Whole(.I32)) ?? fail bad_planning_reply()
+    tap_at(edges, path, "$count\n$tag\n0\n")?
+    tap_at(edges, path, "")?
+    .Stored { table: t, ids: [] }
+}
+
+priv fn tap_tree(s: Statement, mut r: Runner, p: Plan, path: str, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let below = false
+    for edge in s.physical {
+        for child in edge.paths { if child.len() > path.len() && child.starts_with(path) { below = true } }
+    }
+    let node: Plan = if !below && !(p is .Join { .. }) { p.clone() } else {
+        match p {
+            .Region { inner } => return tap_tree(s, mut r, tap_region(inner)?, path, pool)?,
+            .Filter { input, all } if input is .Unnest { input: child, keep: false, .. } && !(child is .One) =>
+                return tap_tree(s, mut r, tap_series(input, all)?, path, pool)?,
+            .Unnest { input, .. } if !(input is .One) =>
+                return tap_tree(s, mut r, tap_series(p, [])?, path, pool)?,
+            .Shared { query, from, .. } if from != s.shared[query].outputs() => {
+                let t = r.made[query] ?? fail bad_planning_reply()
+                let read = Plan.Stored { table: t, ids: s.shared[query].outputs() }
+                let _ = tap_result(s, mut r, move read, "${path}0", pool)?
+                p.clone()
+            }
+            .Project { input, .. } | .Filter { input, .. } | .Aggregate { input, .. } | .Window { input, .. } =>
+                p.over([tap_tree(s, mut r, input, "${path}0", pool)?]),
+            .Join { left, right, .. } | .Set { left, right, .. } => {
+                let a = tap_tree(s, mut r, left, "${path}0", pool)?
+                let b = tap_tree(s, mut r, right, "${path}1", pool)?
+                // Only FULL and ASOF go directly to lower_join. Restore
+                // the execution form for each other logical join after
+                // observing its two inputs, including untapped siblings.
+                if p is .Join { join, .. } && !join.stands() {
+                    let ids = p.outputs()
+                    if join.kind == .Inner {
+                        .Region { inner: Region { parts: [move a, move b], hung: [], all: join.on.clone(), ids: move ids } }
+                    } else {
+                        let h = Hung { plan: move b, join: join.clone() }
+                        .Region { inner: Region { parts: [move a], hung: [move h], all: [], ids: move ids } }
+                    }
+                } else { p.over([move a, move b]) }
+            }
+            .Rows { .. } => { let _ = tap_one(s.physical, mut r, "${path}0", pool)?; p.clone() }
+            // The logical adapter exposes ORDER and LIMIT separately.
+            .Sort { input, keys, limit, offset } if keys.len() != 0 && (limit is .Some(_) || offset != 0) => {
+                let sorted = Plan.Sort { input: input.clone(), keys: keys.clone(), limit: .None, offset: 0 }
+                .Sort { input: tap_tree(s, mut r, sorted, "${path}0", pool)?, keys: [], limit, offset }
+            }
+            .Sort { input, .. } => p.over([tap_tree(s, mut r, input, "${path}0", pool)?]),
+            // Pushed predicates also have an explicit edge above GET.
+            .Scan { table, ids, fields, filter, extra } if filter.len() != 0 && extra.len() == 0 => {
+                let scan = Plan.Scan { table, ids: ids.clone(), fields: fields.clone(), filter: [], extra: [] }
+                .Filter { input: tap_tree(s, mut r, scan, "${path}0", pool)?, all: filter.clone() }
+            }
+            _ => fail wrong("unsupported extension physical operator edge"),
+        }
+    }
+    tap_result(s, mut r, move node, path, pool)?
+}
+
+priv fn tap_result(s: Statement, mut r: Runner, move node: Plan, path: str, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !s.physical.any(|edge: PhysicalEdges| -> bool { edge.paths.contains(path) }) { return move node }
+    if node is .One { return tap_one(s.physical, mut r, path, pool)? }
+    let ids = node.outputs()
+    // A fully pruned projection or VALUES carries just its batch cardinality.
+    let pipe = lower(mut r, node, [], pool)?
+    let t = store(mut r, pipe, ids, pool)?
+    if r.ctx.on_disk(t) { fail wrong("physical tap input exceeds the in-memory execution budget") }
+    let start: u64 = 0
+    while start < r.ctx.rows(t) {
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        let count = std.num.min(r.ctx.rows(t) - start, std.num.min(2048, 65536 / std.num.max(1, ids.len())))
+        let data = tap_batch(s, r.ctx, t, ids, start, count)?
+        tap_at(s.physical, path, data)?
+        start += count
+    }
+    tap_at(s.physical, path, "")?
+    .Stored { table: t, ids: move ids }
+}
+
+/// The planner exposes a constant series on the right of a join as a
+/// scan, even though the normal execution path unnests it per left row.
+priv fn tap_series(p: Plan, on: Vec<exec.Ex>) -> Plan fails { exec.Error } {
+    let .Unnest { input, lists, ids, place: false, keep } = p else { fail bad_planning_reply() }
+    let scan = Plan.Unnest { input: .One, lists: lists.clone(), ids: ids.clone(), place: false, keep: false }
+    let join = JoinInfo { kind: if keep { .Left } else { .Inner }, on: on.clone() }
+    .Join { left: input.clone(), right: move scan, join: move join }
+}
+
+/// Rebuild the same left-deep tree as planning_region before lowering.
+/// Its intermediate results are visible to the package, so a join reorder
+/// would give the right query answer but observe the wrong edges.
+priv fn tap_region(reg: Region) -> Plan fails { exec.Error } {
+    if reg.parts.len() == 0 || reg.made.len() != 0 || reg.spelled.len() != 0 { fail bad_planning_reply() }
+    let out = reg.parts[0].clone()
+    let ids = out.outputs()
+    let rest = reg.all.clone()
+    for i in 1..reg.parts.len() {
+        ids.append_copy(reg.parts[i].outputs())
+        let on: Vec<exec.Ex> = []
+        let later: Vec<exec.Ex> = []
+        for e in move rest {
+            if e.within(ids) { on.push(move e) } else { later.push(move e) }
+        }
+        rest = move later
+        out = .Join { left: move out, right: reg.parts[i].clone(), join: JoinInfo { kind: .Inner, on: move on } }
+    }
+    for h in reg.hung {
+        out = .Join { left: move out, right: h.plan.clone(), join: h.join.clone() }
+    }
+    if rest.len() != 0 { out = .Filter { input: move out, all: move rest } }
+    move out
+}
+
+/// A definition's left child produces the stored relation or scalar.
+/// The right child contains the remaining definitions and the main query.
+priv fn tap_statement(s: Statement, mut r: Runner, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if s.physical_definitions.len() != s.shared.len() + s.params.len() { fail bad_planning_reply() }
+    let path: str = "r"
+    for (param, i) in s.physical_definitions {
+        let body: Plan = if param { s.params[i].plan.with_params(r.values)? } else { s.shared[i].with_params(r.values)? }
+        let node = tap_tree(s, mut r, body, "${path}0", pool)?
+        let pipe = lower(mut r, node, [], pool)?
+        let t = store(mut r, pipe, node.outputs(), pool)?
+        if param {
+            if r.values.len() != i { fail bad_planning_reply() }
+            if r.ctx.rows(t) == 1 { r.ctx.load(t)? }
+            let value = value_of(r.ctx, t, s.params[i])?
+            r.values.push(move value)
+        } else {
+            r.made[i] = .Some(t)
+        }
+        path = "${path}1"
+    }
+    let node = tap_tree(s, mut r, s.plan.with_params(r.values)?, path, pool)?
+    while path.len() > 1 {
+        path = path[0..path.len() - 1].clone()
+        node = tap_result(s, mut r, move node, path, pool)?
+    }
+    move node
+}

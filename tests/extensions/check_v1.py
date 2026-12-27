@@ -9,14 +9,27 @@ import duckdb
 from check import build, cli, common, package as unstable_package, reference
 
 
-def package(path, platform, version):
+def package(path, platform, version, release="v1.0.0"):
     # Stable C_STRUCT records the extension API version, independent of the engine.
-    fields = ["4", platform, version, "v1.0.0", "C_STRUCT", "", "", ""]
+    fields = ["4", platform, version, release, "C_STRUCT", "", "", ""]
     with path.open("ab") as f:
         f.write(b"\x00\x93\x04\x10duckdb_signature\x80\x04")
         for value in reversed(fields):
             f.write(value.encode().ljust(32, b"\0"))
         f.write(bytes(256))
+
+
+def database_checks(binary, bridge, folder, platform):
+    # Header-only fixtures distinguish preflight rejection from a dlopen
+    # error without executing any code from the incompatible release.
+    for name, release, reason in (
+        ("duckflight", "v0.2.7", "bundled core crashes during initialization"),
+        ("duckflight", "v0.2.8", "cannot load DuckDB extension"),
+    ):
+        with tempfile.TemporaryDirectory(dir=folder) as root:
+            path = Path(root) / f"{name}.duckdb_extension"
+            package(path, platform, "v1.5.6", release)
+            cli(binary, f"{bridge}={path}")("select 1", error=reason)
 
 
 def checks(run):
@@ -82,13 +95,16 @@ def main():
         wrong.parent.mkdir()
         wrong.write_bytes(fixture.read_bytes())
         package(wrong, platform, "v1.6.0")
-        package(fixture, platform, "v1.5.6")
+        # Same release and API as the rejected initializer, using the
+        # public database handle to register real scalars and aggregates.
+        package(fixture, platform, "v1.5.6", "v0.2.7")
         db.execute("load '" + str(fixture).replace("'", "''") + "'")
         checks(reference(db))
         reference(db)("select legacy_array([1::bigint, 2]::bigint[2])[2]", [(2,)])
         print("ok DuckDB C v1 reference", flush=True)
 
         bridge = args.bridge.resolve()
+        database_checks(args.iceblood, bridge, fixture.parent, platform)
         plugin = f"{bridge}={fixture}"
         run = cli(args.iceblood, plugin, lifecycle=("legacy", "connection"))
         checks(run)

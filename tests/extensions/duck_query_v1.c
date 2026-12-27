@@ -39,6 +39,32 @@ static bool legacy_values(duckdb_connection con) {
     return ok;
 }
 
+static bool geometry_result(duckdb_connection con) {
+    duckdb_result r;
+    if (duckdb_query(con, "select st_setcrs(st_point(10, 20), 'EPSG:4326') as g, "
+                          "st_aswkb(st_point(10, 20)) as wkb", &r) != DuckDBSuccess) {
+        fprintf(stderr, "geometry query failed: %s\n", duckdb_result_error(&r));
+        duckdb_destroy_result(&r);
+        return false;
+    }
+    duckdb_logical_type type = duckdb_column_logical_type(&r, 0);
+    duckdb_data_chunk chunk = duckdb_fetch_chunk(r);
+    duckdb_destroy_result(&r);
+    char *crs = duckdb_geometry_type_get_crs(type);
+    bool ok = CHECK(duckdb_get_type_id(type) == DUCKDB_TYPE_GEOMETRY) &&
+              CHECK(crs && !strcmp(crs, "EPSG:4326")) && CHECK(chunk && duckdb_data_chunk_get_size(chunk) == 1);
+    duckdb_destroy_logical_type(&type);
+    duckdb_free(crs);
+    if (ok) {
+        duckdb_string_t *g = duckdb_vector_get_data(duckdb_data_chunk_get_vector(chunk, 0));
+        duckdb_string_t *wkb = duckdb_vector_get_data(duckdb_data_chunk_get_vector(chunk, 1));
+        ok = CHECK(g && wkb && duckdb_string_t_length(*g) == 21 && duckdb_string_t_length(*wkb) == 21 &&
+                   !memcmp(duckdb_string_t_data(g), duckdb_string_t_data(wkb), 21));
+    }
+    duckdb_destroy_data_chunk(&chunk);
+    return ok;
+}
+
 static bool nested_values(duckdb_connection con) {
     duckdb_result r;
     if (duckdb_query(con, "select ['long string in list', null] as names", &r) != DuckDBSuccess) {
@@ -248,7 +274,7 @@ static bool startup(duckdb_connection con) {
               duckdb_result_return_type(r) == DUCKDB_RESULT_TYPE_INVALID;
     duckdb_destroy_result(&r);
     return CHECK(ok) && CHECK(duckdb_query(con, "select 42", NULL) == DuckDBSuccess) &&
-           CHECK(legacy_values(con)) && CHECK(nested_values(con)) && CHECK(export_list(con)) &&
+           CHECK(geometry_result(con)) && CHECK(legacy_values(con)) && CHECK(nested_values(con)) && CHECK(export_list(con)) &&
            CHECK(prepared(con)) && CHECK(writable(con)) && CHECK(register_sql(con));
 }
 
@@ -267,6 +293,15 @@ static void total(duckdb_function_info info, duckdb_data_chunk input, duckdb_vec
         text[length] = 0;
         duckdb_result r;
         duckdb_connection fresh = NULL;
+        if (!strcmp(text, "copied database")) {
+            struct _duckdb_database copied = *database;
+            duckdb_free(text);
+            if (duckdb_connect(&copied, &fresh) != DuckDBError || fresh) {
+                duckdb_disconnect(&fresh);
+                duckdb_scalar_function_set_error(info, "accepted a copied database handle");
+            }
+            return;
+        }
         if (duckdb_connect(database, &fresh) != DuckDBSuccess) {
             duckdb_free(text);
             duckdb_scalar_function_set_error(info, "could not connect inside callback");
@@ -380,6 +415,9 @@ static bool config_and_overloads(duckdb_connection con) {
     return ok;
 }
 
+static const char *registration;
+static bool copy_database;
+
 DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, struct duckdb_extension_access *access) {
     // Iceblood supplies no private DatabaseWrapper or ClientContext.
     // A package probing the public handle must see that they are absent.
@@ -387,6 +425,19 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, s
     if (!CHECK(database && !database->internal_ptr && con && !con->internal_ptr)) {
         access->set_error(info, "opaque handles expose private adapter pointers");
         return false;
+    }
+    if (copy_database) {
+        struct _duckdb_database copied = *database;
+        duckdb_connection extra = NULL;
+        if (duckdb_connect(&copied, &extra) == DuckDBSuccess) duckdb_disconnect(&extra);
+        return false;
+    }
+    if (registration) {
+        duckdb_result result;
+        bool ok = duckdb_query(con, registration, &result) == DuckDBSuccess;
+        if (!ok) access->set_error(info, duckdb_result_error(&result));
+        duckdb_destroy_result(&result);
+        return ok;
     }
     if (!startup(con) || !config_and_overloads(con)) {
         access->set_error(info, "nested startup result check failed");
@@ -408,4 +459,30 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, s
     duckdb_destroy_logical_type(&number);
     duckdb_destroy_logical_type(&text);
     return ok;
+}
+
+DUCKDB_CAPI_ENTRY_VISIBILITY bool duck_macros_v1_init_c_api(duckdb_extension_info info,
+                                                          struct duckdb_extension_access *access) {
+    registration = "-- two SQL functions; no native callbacks\n"
+                   "create or replace macro v1_filter(xs) as list_filter(xs, lambda v: v is not null);"
+                   "create or replace macro v1_total(xs, delta := 2) as list_sum(v1_filter(xs)) + delta;";
+    return duck_query_v1_init_c_api(info, access);
+}
+
+DUCKDB_CAPI_ENTRY_VISIBILITY bool duck_rollback_v1_init_c_api(duckdb_extension_info info,
+                                                            struct duckdb_extension_access *access) {
+    registration = "begin; create macro v1_discarded() as 17; rollback";
+    return duck_query_v1_init_c_api(info, access);
+}
+
+DUCKDB_CAPI_ENTRY_VISIBILITY bool duck_noop_v1_init_c_api(duckdb_extension_info info,
+                                                        struct duckdb_extension_access *access) {
+    registration = "select 'create macro v1_fake() as 42'";
+    return duck_query_v1_init_c_api(info, access);
+}
+
+DUCKDB_CAPI_ENTRY_VISIBILITY bool duck_copied_v1_init_c_api(duckdb_extension_info info,
+                                                          struct duckdb_extension_access *access) {
+    copy_database = true;
+    return duck_query_v1_init_c_api(info, access);
 }

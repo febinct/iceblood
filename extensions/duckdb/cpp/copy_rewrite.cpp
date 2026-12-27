@@ -1,4 +1,6 @@
 #include "copy_rewrite.hpp"
+#include "copy_lake.hpp"
+#include "copy_gff.hpp"
 #include "aliases.hpp"
 #include "constants.hpp"
 #include "context.hpp"
@@ -216,6 +218,7 @@ const Format &rebind(Module &m, void *client, const Format &source, Info &info) 
     bind_plan(client, source, info);
     for (auto &fn : m.functions) {
         if (fn->desc.kind != IB_COPY || type_key(fn->name) != type_key(info.format)) continue;
+        if (fn->data) unsupported(); // A local rewrite cannot select a provider.
         auto &writer = at<Format>(fn->definition.get(), callbacks);
         if (writer.plan || writer.write_error()) unsupported();
         info.format = fn->name;
@@ -510,6 +513,20 @@ const Format *paired_writer(Module &m, const Format &source, const std::string &
     return companion(m, source, "_miint_" + key);
 }
 
+bool gff_writer(Module &m, const Format &source, const std::string &key) {
+    return key == "gff" && source.plan && !source.bind && !source.sink && !source.select && !source.read &&
+           owner(m, source, "miint") && companion(m, source, "_miint_fasta");
+}
+
+constexpr std::string_view orientation = "{ORIENTATION}";
+
+std::string oriented(std::string path, const char *which) {
+    auto i = path.find(orientation);
+    if (i == path.npos || path.find('/', i) != path.npos || path.find(orientation, i + 1) != path.npos)
+        throw std::runtime_error("split COPY needs exactly one {ORIENTATION} in the filename");
+    return path.replace(i, orientation.size(), which);
+}
+
 bool dataset(Module &m, const Format &source, const std::string &key) {
     if (source.writer_error() || source.select || !same_package(source.plan, reinterpret_cast<void *>(source.bind)))
         return false;
@@ -765,12 +782,45 @@ const Format &document_plan(Module &m, void *client, const Format &source, Info 
 }
 }
 
+// MIINT opens the second file lazily. Require exactly R1 and optionally
+// R2, both private regular files. Link without replacement so neither a
+// collision nor a late symlink can overwrite an unrelated destination.
+// Keep the staging links until both succeed to identify our own first
+// file during rollback. StagedFile removes those links on cursor close.
+void publish_split(const std::string &staged, const std::string &destination) {
+    namespace fs = std::filesystem;
+    fs::path first = oriented(staged, "R1"), second = oriented(staged, "R2");
+    fs::path one = oriented(destination, "R1"), two = oriented(destination, "R2");
+    bool have_first = false, have_second = false;
+    for (auto &entry : fs::directory_iterator(first.parent_path())) {
+        if (!fs::is_regular_file(entry.symlink_status()) || entry.hard_link_count() != 1)
+            throw std::runtime_error("split COPY did not produce a private regular file");
+        if (entry.path() == first) have_first = true;
+        else if (entry.path() == second) have_second = true;
+        else throw std::runtime_error("unexpected split COPY output");
+    }
+    if (!have_first) throw std::runtime_error("missing split COPY R1 output");
+    for (auto &path : {one, two})
+        if (fs::exists(fs::symlink_status(path))) throw std::runtime_error("split COPY destination already exists");
+    fs::create_hard_link(first, one);
+    if (!have_second) return;
+    try {
+        fs::create_hard_link(second, two);
+    } catch (...) {
+        if (fs::is_regular_file(fs::symlink_status(one)) && fs::equivalent(first, one)) fs::remove(one);
+        throw;
+    }
+}
+
 void publish_rewrites(Module &m) {
     Names<const Format *> planners;
     for (auto &fn : m.functions) {
         if (fn->desc.kind != IB_COPY) continue;
+        if (fn->data) continue; // Provider writer already rebound by the adapter.
         auto &format = at<Format>(fn->definition.get(), callbacks);
-        if (format.plan && (imports_bind(m, format) || gord_writer(m, format, type_key(fn->name))))
+        auto key = type_key(fn->name);
+        if (format.plan && (imports_bind(m, format) || gord_writer(m, format, key) || lake_writer(m, format, key) ||
+                            gff_writer(m, format, key) || paired_writer(m, format, key)))
             planners.emplace(fn->name, &format);
     }
     if (planners.empty()) return;
@@ -778,8 +828,19 @@ void publish_rewrites(Module &m) {
                                                             const std::string &payload) -> std::optional<std::string> {
         auto it = planners.find(name);
         if (it == planners.end()) return {};
+        auto key = type_key(name);
+        if (lake_writer(m, *it->second, key))
+            return bind_lake(m, *it->second, name, path, decode_options(m, payload));
         check_destination(path);
-        if (!imports_bind(m, *it->second)) return "@order12";
+        if (!imports_bind(m, *it->second)) {
+            if (gff_writer(m, *it->second, key)) return "@header";
+            if (paired_writer(m, *it->second, key)) {
+                if ((key != "fasta" && key != "fastq") || path.find(orientation) == path.npos) return {};
+                for (auto which : {"R1", "R2"}) check_destination(oriented(path, which));
+                return "@orientation";
+            }
+            return "@order12";
+        }
         Context context(m, Context::Role::bind);
         Info info;
         info.format = it->first;
@@ -796,6 +857,7 @@ const char *rewrite_error(Module &m, const std::string &name) {
     if (!source || !source->plan) return "missing C++ COPY TO plan callback";
     if (imports_bind(m, *source)) return nullptr;
     auto key = type_key(name);
+    if (lake_writer(m, *source, key) || gff_writer(m, *source, key)) return nullptr;
     if (dataset(m, *source, key) || paired_writer(m, *source, key) || gord_writer(m, *source, key)) return nullptr;
     try {
         if (key == "ion") {
@@ -815,9 +877,15 @@ const Format &rewrite(Module &m, Context &context, const Format &source, Info &i
     auto client = context.client();
     if (imports_bind(m, source)) return rebind(m, client, source, info);
     auto key = type_key(info.format);
+    if (gff_writer(m, source, key)) {
+        plan.stream = std::make_unique<Gff>(info, names, types);
+        return source;
+    }
     if (auto writer = paired_writer(m, source, key)) {
-        if (info.path.find("{ORIENTATION}") != std::string::npos)
-            throw std::runtime_error("split C++ COPY TO requires multiple files");
+        if ((key == "fasta" || key == "fastq") && info.path.find(orientation) != info.path.npos) {
+            oriented(info.path, "R1");
+            plan.split = true;
+        }
         info.format = "_miint_" + key;
         validate_options(info, *writer, client);
         return *writer;

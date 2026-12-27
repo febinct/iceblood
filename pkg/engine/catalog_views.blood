@@ -38,6 +38,7 @@ priv struct Relation {
     priv note: str = "",
     priv docs: Vec<str> = [],
     priv rules: Vec<tabular.Rule> = [],
+    priv foreign_keys: Vec<ForeignKey> = [],
     priv lookups: Vec<tabular.Lookup> = [],
     priv fields: Vec<tabular.Field> = [],
     priv generated: Vec<tabular.Generated> = [],
@@ -81,11 +82,11 @@ priv fn catalog_view(name: str) -> Option<(str, Depth)> {
         "duckdb_constraints" => (constraints_view(), .Columns),
         "duckdb_triggers" => ("SELECT db AS database_name, 0::BIGINT AS database_oid, sch AS schema_name, ${id_of("path")} AS schema_oid, name AS table_name, ${id_of(TABLE_PATH)} AS table_oid, trg AS trigger_name, ${id_of("path || '.' || name || '.' || trg")} AS trigger_oid, timing AS action_timing, event AS event_manipulation, CASE WHEN cols = '' THEN []::VARCHAR[] ELSE string_split(cols, chr(31)) END AS columns, each AS for_each, NULL::VARCHAR AS comment, map([]::VARCHAR[], []::VARCHAR[]) AS tags, temp AS temporary, ddl AS sql FROM r", .Triggers),
         "information_schema.table_constraints" => ("SELECT $RULE_PLACE, table_catalog, table_schema, table_name, CASE constraint_type WHEN 'NOT NULL' THEN 'CHECK' ELSE constraint_type END AS constraint_type, 'NO' AS is_deferrable, 'NO' AS initially_deferred, 'YES' AS enforced, 'YES' AS nulls_distinct FROM (${rules_view()})", .Columns),
-        "information_schema.key_column_usage" => ("SELECT $RULE_PLACE, table_catalog, table_schema, table_name, unnest(constraint_column_names) AS column_name, generate_subscripts(constraint_column_names, 1) AS ordinal_position, NULL::BIGINT AS position_in_unique_constraint FROM (${rules_view()}) WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE')", .Columns),
+        "information_schema.key_column_usage" => ("SELECT $RULE_PLACE, table_catalog, table_schema, table_name, column_name, ordinal_position, CASE WHEN constraint_type = 'FOREIGN KEY' THEN ordinal_position END AS position_in_unique_constraint FROM (SELECT *, unnest(constraint_column_names) AS column_name, generate_subscripts(constraint_column_names, 1) AS ordinal_position FROM (${rules_view()}) WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY'))", .Columns),
         "information_schema.constraint_column_usage" => ("SELECT table_catalog, table_schema, table_name, unnest(constraint_column_names) AS column_name, $RULE_PLACE, constraint_type, constraint_text FROM (${rules_view()}) WHERE constraint_type <> 'NOT NULL'", .Columns),
         "information_schema.constraint_table_usage" => ("SELECT table_catalog, table_schema, table_name, $RULE_PLACE, constraint_type FROM (${rules_view()}) WHERE constraint_type <> 'NOT NULL'", .Columns),
         "information_schema.check_constraints" => ("SELECT $RULE_PLACE, CASE constraint_type WHEN 'NOT NULL' THEN constraint_column_names[1] || ' IS NOT NULL' ELSE constraint_text END AS check_clause FROM (${rules_view()}) WHERE constraint_type IN ('CHECK', 'NOT NULL')", .Columns),
-        "information_schema.referential_constraints" => ("SELECT NULL::VARCHAR AS constraint_catalog, NULL::VARCHAR AS constraint_schema, NULL::VARCHAR AS constraint_name, NULL::VARCHAR AS unique_constraint_catalog, NULL::VARCHAR AS unique_constraint_schema, NULL::VARCHAR AS unique_constraint_name, NULL::VARCHAR AS match_option, NULL::VARCHAR AS update_rule, NULL::VARCHAR AS delete_rule LIMIT 0", .Nothing),
+        "information_schema.referential_constraints" => ("SELECT db AS constraint_catalog, sch AS constraint_schema, w[2] AS constraint_name, db AS unique_constraint_catalog, sch AS unique_constraint_schema, w[7] AS unique_constraint_name, 'NONE' AS match_option, 'NO ACTION' AS update_rule, 'NO ACTION' AS delete_rule FROM (SELECT db, sch, string_split(unnest(rules), chr(31)) AS w FROM r) WHERE w[1] = 'FOREIGN KEY'", .Columns),
         "duckdb_types" => ("SELECT 'system' AS database_name, 0::BIGINT AS database_oid, 'main' AS schema_name, 0::BIGINT AS schema_oid, CASE WHEN generate_subscripts(string_split(names, ' '), 1) = 1 THEN CASE logical $TYPE_IDS END END::BIGINT AS type_oid, unnest(string_split(names, ' ')) AS type_name, size::BIGINT AS type_size, logical AS logical_type, category AS type_category, NULL::VARCHAR AS comment, map([]::VARCHAR[], []::VARCHAR[]) AS tags, true AS internal, NULL::VARCHAR AS extension_name, NULL::VARCHAR[] AS labels FROM (VALUES $TYPE_ROWS) t(logical, size, category, names)", .Nothing),
         "duckdb_keywords" => ("SELECT unnest(string_split(words, ' ')) AS keyword_name, category AS keyword_category FROM (VALUES ('$RESERVED_WORDS', 'reserved'), ('${exec.COLUMN_NAME_WORDS}', 'column_name'), ('$TYPE_FUNCTION_WORDS', 'type_function')) t(words, category) UNION ALL SELECT w, 'unreserved' FROM (SELECT unnest(string_split('${exec.KEYWORDS}', ' ')) AS w) WHERE w NOT IN (SELECT unnest(string_split('$RESERVED_WORDS ${exec.COLUMN_NAME_WORDS} $TYPE_FUNCTION_WORDS', ' ')))", .Nothing),
         "pragma_collations" => ("SELECT unnest(string_split('${std.text.join(collation_names(), " ")}', ' ')) AS collname", .Nothing),
@@ -236,9 +237,9 @@ priv fn space_row(db: str, s: Vec<str>) -> Vec<sql.Expr> {
 
 /// Every constraint, those of a table before its columns that are NOT NULL. A constraint comes as [[Relation.rule_words]].
 priv fn constraints_view() -> str {
-    let all: str = "SELECT db, sch, path, name, cols, w[1] AS kind, w[2] AS called, w[3] AS written, nullif(w[4], '') AS cond, w[5:] AS own, k FROM (SELECT db, sch, path, name, cols, string_split(unnest(rules), chr(31)) AS w, generate_subscripts(rules, 1) AS k FROM r WHERE kind <> 'VIEW')"
-    let nulls: str = "SELECT db, sch, path, name, cols, 'NOT NULL', name || '_' || c || '_not_null', 'NOT NULL', NULL, [c], 1000000 + i FROM (SELECT db, sch, path, name, cols, unnest(cols) AS c, unnest(nuls) AS n, generate_subscripts(cols, 1) AS i FROM r WHERE kind <> 'VIEW') WHERE n = 'NO'"
-    "SELECT db AS database_name, 0::BIGINT AS database_oid, sch AS schema_name, ${id_of("path")} AS schema_oid, name AS table_name, ${id_of(TABLE_PATH)} AS table_oid, row_number() OVER (PARTITION BY db, path, name ORDER BY k) - 1 AS constraint_index, kind AS constraint_type, written AS constraint_text, cond AS expression, [list_position(cols, x) - 1 for x in own] AS constraint_column_indexes, own AS constraint_column_names, called AS constraint_name, NULL::VARCHAR AS referenced_table, []::VARCHAR[] AS referenced_column_names FROM ($all UNION ALL $nulls)"
+    let all: str = "SELECT db, sch, path, name, cols, w[1] AS kind, w[2] AS called, w[3] AS written, nullif(w[4], '') AS cond, w[8:] AS own, k, nullif(w[5], '') AS target_name, w[6] AS target_cols FROM (SELECT db, sch, path, name, cols, string_split(unnest(rules), chr(31)) AS w, generate_subscripts(rules, 1) AS k FROM r WHERE kind <> 'VIEW')"
+    let nulls: str = "SELECT db, sch, path, name, cols, 'NOT NULL', name || '_' || c || '_not_null', 'NOT NULL', NULL, [c], 1000000 + i, NULL::VARCHAR, '' FROM (SELECT db, sch, path, name, cols, unnest(cols) AS c, unnest(nuls) AS n, generate_subscripts(cols, 1) AS i FROM r WHERE kind <> 'VIEW') WHERE n = 'NO'"
+    "SELECT db AS database_name, 0::BIGINT AS database_oid, sch AS schema_name, ${id_of("path")} AS schema_oid, name AS table_name, ${id_of(TABLE_PATH)} AS table_oid, row_number() OVER (PARTITION BY db, path, name ORDER BY k) - 1 AS constraint_index, kind AS constraint_type, written AS constraint_text, cond AS expression, [list_position(cols, x) - 1 for x in own] AS constraint_column_indexes, own AS constraint_column_names, called AS constraint_name, target_name AS referenced_table, CASE WHEN target_name IS NULL THEN []::VARCHAR[] ELSE string_split(target_cols, chr(30)) END AS referenced_column_names FROM ($all UNION ALL $nulls)"
 }
 
 /// The same for `information_schema`.
@@ -264,15 +265,32 @@ priv fn Relation.row(r: Relation) -> Vec<sql.Expr> {
         word(r.db), word(shown_space(r.space)), word(r.name), word(r.kind), if r.size is .Some(n) { sql.Expr.Number { text: "$n" } } else { sql.Expr.Null }, word(r.ddl()),
         word_list(r.columns, 0), word_list(r.columns, 1), word_list(r.columns, 2), word_list(r.columns, 4), sql.Expr.Bool(temp),
         note_word(r.note), .Call { call: sql.Call { name: "list_value", args: [note_word(if i < r.docs.len() { r.docs[i] } else { "" }) for i in 0..r.columns.len()], at: 0 } }, word(if r.space.len() == 0 { "main" } else { r.space.clone() }),
-        .Call { call: sql.Call { name: "list_value", args: [word(std.text.join(r.rule_words(x), "\u{1f}")) for x in r.rules], at: 0 } },
+        .Call { call: sql.Call { name: "list_value", args: r.all_rules(), at: 0 } },
         .Call { call: sql.Call { name: "list_value", args: [if generated_called(r.generated, shown_word(c[0])) is .Some(g) { word(generated_cast(g, r.fields)) } else { sql.Expr.Null } for c in r.columns], at: 0 } },
         .Call { call: sql.Call { name: "list_value", args: [word(std.text.join([x.name.clone(), "${x.unique}", "[${std.text.join(r.columns_of(x), ", ")}]", r.index_ddl(x)], "\u{1f}")) for x in r.lookups], at: 0 } },
     ]
 }
 
-/// Constraint `x` for `duckdb_constraints()`: its kind, its name, how it is written, its condition, and its columns.
+priv fn Relation.foreign_text(r: Relation, f: ForeignKey) -> str {
+    let prefix = if r.space.len() > 0 { "${std.text.join([exec.shown_name(p) for p in r.space.split(".")], ".")}." } else { "" }
+    let own = std.text.join([exec.shown_name(n) for n in f.columns], ", ")
+    let cols = std.text.join([exec.shown_name(n) for n in f.referenced], ", ")
+    "FOREIGN KEY ($own) REFERENCES $prefix${exec.shown_name(f.parent_name)}($cols)"
+}
+
+priv fn Relation.all_rules(r: Relation) -> Vec<sql.Expr> {
+    let out: Vec<sql.Expr> = [word(std.text.join(r.rule_words(x), "\u{1f}")) for x in r.rules]
+    for f in r.foreign_keys {
+        let words: Vec<str> = ["FOREIGN KEY", f.name.clone(), r.foreign_text(f), "", f.parent_name.clone(), std.text.join(f.referenced, "\u{1e}"), f.unique_name.clone()]
+        words.append_cloned(f.columns)
+        out.push(word(std.text.join(words, "\u{1f}")))
+    }
+    out
+}
+
+/// Kind, name, SQL, condition, referenced table, columns and key, then the local columns.
 priv fn Relation.rule_words(r: Relation, x: tabular.Rule) -> Vec<str> {
-    let out: Vec<str> = [std.text.upper(x.kind.text()), x.name.clone(), rule_text(x, r.fields), if x.kind == .Check { "(${rule_condition(x, r.fields)})" } else { "" }]
+    let out: Vec<str> = [std.text.upper(x.kind.text()), x.name.clone(), rule_text(x, r.fields), if x.kind == .Check { "(${rule_condition(x, r.fields)})" } else { "" }, "", "", ""]
     out.append_cloned(names_now(x, r.fields))
     out
 }
@@ -300,6 +318,7 @@ priv fn Relation.ddl(r: Relation) -> str {
         columns.push("${exec.shown_name(shown_word(c[0]))} ${shown_word(c[1])}$more")
     }
     columns.append_cloned(rules_made(r.rules, r.name, r.fields))
+    for f in r.foreign_keys { columns.push("CONSTRAINT ${exec.shown_name(f.name)} ${r.foreign_text(f)}") }
     "CREATE ${if r.db == "temp" { "TEMP " } else { "" }}TABLE ${r.whole_name()}(${std.text.join(columns, ", ")});"
 }
 
@@ -411,6 +430,7 @@ priv fn described_all(move out: Vec<Relation>, names: Vec<Vec<str>>, mut lake: L
             continue
         }
         out[i].lookups = opened[next].table.lookups.clone()
+        out[i].foreign_keys = [f.clone() for f in lake.temps.foreign_keys if f.child == opened[next].table.location]
         // A key that `CREATE UNIQUE INDEX` made is shown as an index.
         out[i].rules = [x.clone() for x in opened[next].table.rules if !out[i].lookups.any(|k: tabular.Lookup| -> bool { k.unique && k.name == x.name })]
         out[i].fields = [f.clone() for f in opened[next].table.fields if !f.inside]

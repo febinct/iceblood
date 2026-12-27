@@ -269,14 +269,14 @@ static scan *bind_table(ib_call *call, const ib_copy *copy) {
 }
 
 static int32_t describe_table(ib_call *call) {
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, ((ib_duck_function *)call->user)->config);
     call->owner = bind_table(call, NULL);
     call->release = release_scan;
     return ib_duck_leave(previous);
 }
 
 static int32_t start_table(ib_call *call, const ib_copy *copy) {
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, ((ib_duck_function *)call->user)->config);
     scan *s = bind_table(call, copy);
     if (s) {
         initialization init = {s, &s->global};
@@ -302,8 +302,8 @@ int32_t ib_duck_copy_from(ib_call *call, ib_duck_function *fn) {
 }
 
 static int32_t next_table(ib_call *call) {
-    char *previous = ib_duck_enter(call->error);
     scan *s = *(scan **)call->state;
+    ib_duck_scope previous = ib_duck_enter(call->error, s->fn->config);
     if (!s->chunk || s->offset == ib_duck_chunk_size(s->chunk)) {
         ib_duck_free_chunk(s->chunk);
         s->chunk = ib_duck_table_chunk(s->types, s->count);
@@ -326,8 +326,9 @@ static int32_t next_table(ib_call *call) {
 }
 
 static int32_t close_table(ib_call *call) {
-    char *previous = ib_duck_enter(call->error);
-    release_scan(*(scan **)call->state);
+    scan *s = *(scan **)call->state;
+    ib_duck_scope previous = ib_duck_enter(call->error, s->fn->config);
+    release_scan(s);
     return ib_duck_leave(previous);
 }
 

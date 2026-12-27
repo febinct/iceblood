@@ -68,6 +68,13 @@ def checks(binary, bridge, library):
     assert result.stderr.count("storage detached") == 2, result.stderr
 
 
+def delegated_checks(binary, bridge, library):
+    run = cli(binary, f"{bridge}={library}")
+    run("attach 'delegate' as d (type shelf); select id from d.items order by id", [(117,), (118,), (119,)])
+    run("attach 'delegate_missing' as d (type shelf); from d.items", error="native delegation marker unresolved")
+    run("attach 'delegate_wrong' as d (type shelf); from d.items", error="native delegation changed the storage schema")
+
+
 if __name__ == "__main__":
     binary, bridge = sys.argv[1:]
     with tempfile.TemporaryDirectory() as directory:
@@ -77,3 +84,6 @@ if __name__ == "__main__":
             build(library, "cpp_ustorage.cpp", [f"-DIB_DUCKDB_PATCH={patch}"])
             package(library, version=f"v2.0.{patch}")
             checks(binary, Path(bridge).resolve(), library)
+            delegated = library.with_name("delegated.duckdb_extension")
+            delegated.write_bytes(library.read_bytes())
+            delegated_checks(binary, Path(bridge).resolve(), delegated)

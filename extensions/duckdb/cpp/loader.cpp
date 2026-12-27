@@ -1,4 +1,7 @@
 #include "catalog.hpp"
+#include "context.hpp"
+#include "factory_services.h"
+#include "secrets.hpp"
 #include "settings.hpp"
 #include "wire.hpp"
 #include <array>
@@ -56,6 +59,7 @@ void Module::skip(const std::string &function, const std::string &reason) {
 namespace {
 struct Package {
     std::string name, path, version, package_version, adapter;
+    bool c_v1 = false;
 };
 
 Package metadata(std::string path) {
@@ -88,7 +92,9 @@ Package metadata(std::string path) {
         while (!value.empty() && !value.back()) value.pop_back();
         return value;
     };
-    if (!m.adapter.empty() && field(3) != "C_STRUCT_UNSTABLE")
+    m.c_v1 = !m.adapter.empty() &&
+             (field(3) == "C_STRUCT" || (field(3) == "C_STRUCT_UNSTABLE" && field(5).compare(0, 3, "v1.") == 0));
+    if (!m.adapter.empty() && !m.c_v1 && field(3) != "C_STRUCT_UNSTABLE")
         throw std::runtime_error("expected a DuckDB C_STRUCT_UNSTABLE dependency");
     if (field(7) != "4" || (m.adapter.empty() && !field(3).empty() && field(3) != "CPP"))
         throw std::runtime_error("not a DuckDB C++ extension");
@@ -96,7 +102,7 @@ Package metadata(std::string path) {
     m.path = path;
     m.package_version = field(4);
     m.version = field(5);
-    if (m.version != "v2.0.1" && m.version != "v2.0.0")
+    if (!m.c_v1 && m.version != "v2.0.1" && m.version != "v2.0.0")
         throw std::runtime_error("unsupported DuckDB C++ version");
     return m;
 }
@@ -111,6 +117,8 @@ std::vector<Package> packages(std::string_view paths) {
         auto end = paths.find(separator);
         auto path = paths.substr(0, end == paths.npos ? end : end + separator.size() - 1);
         auto package = metadata(std::string(path));
+        if (package.c_v1 && (!result.empty() || end != paths.npos))
+            throw std::runtime_error("C v1 worker requires a standalone package");
         if (!result.empty() && result.front().version != package.version)
             throw std::runtime_error("DuckDB C++ dependency version mismatch: " + package.path);
         if (!names.insert(Extensions::key(package.name)).second)
@@ -119,7 +127,7 @@ std::vector<Package> packages(std::string_view paths) {
         if (end == paths.npos) break;
         paths.remove_prefix(path.size() + 1);
     }
-    if (!result.back().adapter.empty()) throw std::runtime_error("expected a C++ parent extension");
+    if (result.size() > 1 && !result.back().adapter.empty()) throw std::runtime_error("expected a C++ parent extension");
     return result;
 }
 
@@ -134,8 +142,27 @@ void load_c_adapter(Module &m, Libraries::Library &library) {
     if (!init && !with_host) throw std::runtime_error("missing Iceblood C adapter entry point");
     char error[IB_ERROR_SIZE]{};
     auto host = with_host ? ipc::query_host() : nullptr;
-    auto adapter = with_host ? with_host(IB_ABI_V1, m.path.c_str(), error, host)
-                             : init(IB_ABI_V1, m.path.c_str(), error);
+    const ib_extension *adapter;
+    if (!m.loading_dependency) {
+        // A sole capi: package explicitly selects this worker's C++ ABI.
+        // Ordinary C dependencies never acquire the parent database.
+        using Start = const ib_extension *(*)(uint64_t, const char *, char *, const ib_host *,
+                                               const ib_factory_services_v1 *, const ib_extension **);
+        auto start = reinterpret_cast<Start>(dlsym(library.handle, "iceblood_duckdb_capi_init_v1"));
+        if (!start) throw std::runtime_error("C v2 adapter lacks worker factory services");
+        ib_factory_services_v1 services{
+            &m, m.db,
+            [](void *module, void (*visit)(void *, const void *), const void *data) {
+                Context context(*static_cast<Module *>(module), Context::Role::bind);
+                visit(context.client(), data);
+            },
+            [](void *module) { return has_secret_provider(*static_cast<Module *>(module)); }
+        };
+        adapter = start(IB_ABI_V1, m.path.c_str(), error, host, &services, &library.adapter);
+    } else {
+        adapter = with_host ? with_host(IB_ABI_V1, m.path.c_str(), error, host)
+                            : init(IB_ABI_V1, m.path.c_str(), error);
+    }
     if (!adapter) {
         error[sizeof(error) - 1] = 0;
         throw std::runtime_error(*error ? error : "C adapter initialization failed");
@@ -144,11 +171,12 @@ void load_c_adapter(Module &m, Libraries::Library &library) {
     if (ext.abi != IB_ABI_V1 || (ext.size != sizeof(ib_extension) && ext.size != sizeof(ib_extension_with_types)))
         throw std::runtime_error("incompatible C dependency descriptor");
     library.adapter = adapter;
-    // As in the native loader, a host-aware adapter may publish only SQL
-    // macros. An empty native function table must then be absent entirely.
-    bool sql_only = host && !ext.count && !ext.functions;
+    // A host-aware adapter may publish just SQL macros or worker-owned
+    // secret providers, in which case there is no native function table.
+    bool worker_only = !ext.count && !ext.functions &&
+                       (host || (!m.loading_dependency && has_secret_provider(m)));
     if (!ext.name || ext.name != m.name ||
-        (!sql_only && (!ext.count || !ext.functions || ext.count > 65535 - m.descriptors.size())))
+        (!worker_only && (!ext.count || !ext.functions || ext.count > 65535 - m.descriptors.size())))
         throw std::runtime_error("invalid C dependency descriptor");
 
     // C callbacks retain their own type indices. Preserve that prefix in
@@ -192,7 +220,7 @@ void load_c_adapter(Module &m, Libraries::Library &library) {
         m.descriptors.push_back(descriptor);
         m.dependency_types.push_back(count);
     }
-    if (!sql_only && start == m.descriptors.size())
+    if (!worker_only && start == m.descriptors.size())
         throw std::runtime_error("C dependency registered no supported functions: " + m.name);
 }
 
@@ -204,12 +232,47 @@ void load_entry(void *loader) {
     // Statically linked packages must keep using their own Connection methods.
     auto &file = library.adapter_path.empty() ? m.path : library.adapter_path;
     library.handle = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
-    if (!library.handle) throw std::runtime_error(dlerror());
+    if (!library.handle) {
+        // Resolve GPU dependencies through the worker's normal ELF search
+        // path. Keep the missing SONAME and loader reason in the diagnostic.
+        std::string message = dlerror();
+        if (message.rfind("libnvidia-ml.so", 0) == 0 || message.rfind("libcuda.so", 0) == 0)
+            message = m.name + " needs the NVIDIA driver and NVML in the worker environment: " + message;
+        else if (message.rfind("libcudart.so", 0) == 0 || message.rfind("libcublas", 0) == 0 ||
+                 message.rfind("libcusolver", 0) == 0 || message.rfind("libcusparse", 0) == 0 ||
+                 message.rfind("libnvrtc", 0) == 0)
+            message = m.name + " needs matching CUDA runtime libraries in the worker search path: " + message;
+        throw std::runtime_error(message);
+    }
     if (!library.adapter_path.empty()) return load_c_adapter(m, library);
     auto symbol = m.name + "_duckdb_cpp_init";
     auto entry = reinterpret_cast<void (*)(void *)>(dlsym(library.handle, symbol.c_str()));
     if (!entry) throw std::runtime_error("missing C++ extension entry point " + symbol);
     entry(loader);
+}
+
+// Use the worker transport alone for an isolated C v1 package. The v1
+// adapter checks its own ABI and owns the complete descriptor and type
+// tables. No C++ catalog objects or layouts are involved.
+void load_v1(Module &m, Libraries::Library &library) {
+    library.handle = dlopen(library.adapter_path.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+    if (!library.handle) throw std::runtime_error(dlerror());
+    auto start = reinterpret_cast<decltype(&iceblood_extension_init_host_v1)>(
+        dlsym(library.handle, "iceblood_duckdb_v1_worker_init"));
+    if (!start) throw std::runtime_error("C v1 adapter lacks worker entry point");
+    char error[IB_ERROR_SIZE]{};
+    auto ext = start(IB_ABI_V1, m.path.c_str(), error, ipc::query_host());
+    if (!ext) {
+        error[sizeof(error) - 1] = 0;
+        throw std::runtime_error(*error ? error : "C v1 adapter initialization failed");
+    }
+    if (ext->abi != IB_ABI_V1 || (ext->size != sizeof(*ext) && ext->size != sizeof(m.api)))
+        throw std::runtime_error("incompatible C v1 adapter descriptor");
+    library.adapter = ext;
+    if (!ext->name || ext->name != m.name || !ext->count || !ext->functions || ext->count > 65535)
+        throw std::runtime_error("invalid C v1 adapter descriptor");
+    if (ext->size == sizeof(m.api)) m.api = *reinterpret_cast<const ib_extension_with_types *>(ext);
+    else m.api.base = *ext;
 }
 
 // A package-static Connection can hold the shared graph until its library
@@ -236,6 +299,12 @@ const ib_extension *load(std::unique_ptr<Module> &m, const char *path) {
         m->package_version = std::move(package.package_version);
         loaded.push_back({std::move(package.adapter)});
         m->loading_dependency = loaded.size() < group.size();
+        if (package.c_v1) {
+            load_v1(*m, loaded.back());
+            m->api.base.user = m.get();
+            m->api.base.close = close_module;
+            return &m.release()->api.base;
+        }
         load_catalog(*m, load_entry);
     }
     publish_settings(*m);

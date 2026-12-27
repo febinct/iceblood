@@ -33,6 +33,20 @@ static_assert(sizeof(Header) == 56);
 
 static void wildcards(Module &m) {
     Header list{0, 101, 23}, map{0, 102, 23}, record{0, 100, 24}, literal{0, 37, 255};
+    Header choice{0, union_id, 24}, tuple{0, tuple_id, 24};
+    auto number = make_type(m, m.shape(IB_UNION, {{"", IB_UTINYINT}, {"n", IB_INTEGER}}));
+    assert(parameter_type(m, choice.type(), false) == IB_ANY_UNION);
+    assert(bind_any(choice.type(), number) == number);
+    assert(has_any(tuple.type()));
+    rejects([&] { bind_any(choice.type(), make_type(m, IB_INTEGER)); });
+    auto decimal = unbound_decimal_type();
+    assert(parameter_type(m, decimal, false) == IB_ANY_DECIMAL);
+    for (auto type : {IB_DECIMAL(3, 2), IB_DECIMAL(38, 13)}) {
+        auto actual = make_type(m, type);
+        assert(bind_any(decimal, actual) == actual);
+    }
+    rejects([&] { bind_any(decimal, make_type(m, IB_DOUBLE)); });
+    rejects([&] { read_type(m, &decimal); });
     auto fields = make_type(m, m.shape(IB_STRUCT, {{"a", IB_BIGINT}}));
     auto pairs = make_type(m, m.shape(IB_MAP, {{"", IB_INTEGER}, {"", IB_VARCHAR}}));
     assert(parameter_type(m, record.type(), false) == IB_ANY_STRUCT);
@@ -102,7 +116,8 @@ static void type_values(Module &m) {
     assert(type_name(integer.bytes()) == "INTEGER");
     rejects([&] { type_name(integer.bytes() + "junk"); });
     rejects([&] { type_name(integer.bytes().substr(0, 4)); });
-    for (std::string name : {"DECIMAL(38,0)", "DECIMAL(19,5)[]", "JSON", "DOUBLE[][]"}) {
+    for (std::string name : {"DECIMAL(38,0)", "DECIMAL(19,5)[]", "JSON", "DOUBLE[][]",
+                             "TIME WITH TIME ZONE", "TIME_NS", "BIGNUM", "BIT[]"}) {
         s = {name.data(), name.size()};
         std::vector<LogicalType> logical{type};
         Chunk chunk(m, &input, 1, 1, 0, 1, &logical);

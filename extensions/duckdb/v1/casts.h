@@ -83,7 +83,7 @@ static void cast_function_set_row_error(duckdb_function_info info, const char *m
 
 static int32_t invoke_cast(ib_call *call, duckdb_cast_mode mode) {
     ib_duck_function *fn = call->user;
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, fn->config);
     for (idx_t offset = 0; offset < call->count && !ib_duck_failed();) {
         idx_t n = call->count - offset;
         if (n > IB_DUCK_VECTOR_SIZE) n = IB_DUCK_VECTOR_SIZE;

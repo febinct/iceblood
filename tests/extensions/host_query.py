@@ -46,6 +46,14 @@ def released(result):
 
 def checks(binary, library):
     callbacks(binary, library)
+    # The initializer may bind previously registered scalars. A query from the scalar
+    # itself must never wait on its own worker, even with just one dispatch thread.
+    dependency = f"{library}=probe"
+    init = f"{library}=select 42 + host_probe('') as id, 'OK' as label"
+    cli(binary, dependency, init, workers=1, lifecycle=("host_query",))(
+        "select host_probe('select 42::bigint as id, ''OK'' as label')", [(1,)])
+    recursive = f"{library}=select host_probe('select 42::bigint as id, ''OK'' as label') as id, 'OK' as label"
+    cli(binary, dependency, recursive, workers=1)("select 1", error="recursive extension registration query")
     guarded = script(binary, f"{library}=scopes", [
         "create temp table guarded(n bigint)", "insert into guarded values (7)",
         "create secret scoped (type demonstration)", "select 3::bigint as id",

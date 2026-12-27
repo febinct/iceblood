@@ -1,5 +1,8 @@
 """Iceblood queries and writes through the stable DuckDB C API."""
 
+from pathlib import Path
+import tempfile
+
 from check import build, cli
 from host_query import script
 
@@ -8,6 +11,7 @@ def queries(binary, bridge, path):
     plugin = f"{bridge}={path}"
     run = cli(binary, plugin, lifecycle=("v1 SQL",))
     run("select registered_twice(21)", [(42,)])
+    run("select stable_query_total('copied database')", error="original opaque get_database handle")
     for control in ("begin", "commit", "rollback"):
         run(f"select stable_query_total('{control}')", error="nested SQL cannot control the transaction")
     script(binary, plugin, [
@@ -52,6 +56,18 @@ def queries(binary, bridge, path):
         "select current_setting('stable.csv_limit') as id, len(aliases) as alias_count "
         "from duckdb_settings() where name='stable.csv_limit'",
     ], [(14, 7), (31,), (7, 0)])
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        macros = Path(tmp) / "duck_macros_v1.duckdb_extension"
+        macros.hardlink_to(path)
+        macro_plugin = f"{bridge}={macros}"
+        cli(binary, macro_plugin)("select v1_total([10, null, 30]) as n, v1_total([4, 5], 1) as m", [(42, 10)])
+        copied = Path(tmp) / "duck_copied_v1.duckdb_extension"
+        copied.hardlink_to(path)
+        cli(binary, f"{bridge}={copied}")("select 1", error="original opaque get_database handle")
+        for name in ("duck_noop_v1", "duck_rollback_v1"):
+            rejected = Path(tmp) / (name + ".duckdb_extension")
+            rejected.hardlink_to(path)
+            cli(binary, macro_plugin, f"{bridge}={rejected}")("select 1", error="registered no supported functions")
     print("ok DuckDB C v1 nested SQL", flush=True)
 
 

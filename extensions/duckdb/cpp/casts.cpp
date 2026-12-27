@@ -22,6 +22,8 @@ constexpr TypeName types[] = {
     {"uinteger", IB_UINTEGER}, {"ubigint", IB_UBIGINT}, {"uhugeint", IB_UHUGEINT}, {"float", IB_FLOAT},
     {"double", IB_DOUBLE}, {"varchar", IB_VARCHAR}, {"blob", IB_BLOB}, {"uuid", IB_UUID},
     {"date", IB_DATE}, {"time", IB_TIME}, {"timestamp", IB_TIMESTAMP}, {"timestamp_ns", IB_TIMESTAMP_NS},
+    {"time_ns", IB_TIME_NS}, {"timetz", IB_TIME_TZ}, {"time with time zone", IB_TIME_TZ},
+    {"bit", IB_BIT}, {"bitstring", IB_BIT}, {"bignum", IB_BIGNUM},
     {"timestamp_s", IB_TIMESTAMP_S}, {"timestamp_ms", IB_TIMESTAMP_MS},
     {"timestamptz", IB_TIMESTAMPTZ}, {"timestamptz_ns", IB_TIMESTAMPTZ_NS}, {"interval", IB_INTERVAL},
     {"json", IB_JSON}, {"bool", IB_BOOL}, {"int", IB_INTEGER}, {"signed", IB_INTEGER}, {"int1", IB_TINYINT},

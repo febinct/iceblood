@@ -1,10 +1,13 @@
 #include "context.hpp"
+#include "opaque.hpp"
 #include "registration.hpp"
 #include "scalar.hpp"
+#include "table_callbacks.hpp"
 #include "types.hpp"
 #include "vectors.hpp"
 #include <cassert>
 #include <functional>
+#include <optional>
 
 namespace duckdb {
 class DataChunk;
@@ -154,6 +157,122 @@ void check_options(Module &m) {
     args[0] = args[130];
     present = 1;
     assert(!last.desc.scalar(&call) && std::strstr(error, "duplicate C++ table argument step"));
+}
+
+// A function can return a pre-bound source that has no direct SQL entry
+// point. Its public names need not be the source column names.
+struct ScanBind {
+    static inline size_t live = 0;
+    bool read = false, projects = true;
+    ScanBind() { ++live; }
+    virtual ~ScanBind() { --live; }
+};
+struct ScanNode {
+    virtual ~ScanNode() = default;
+    uint8_t kind = 25;
+    std::vector<Owned> children, expressions;
+    Types types;
+    uint64_t estimate = 0, estimated = 0, table = 0;
+    tables::Behavior callbacks{};
+    std::byte signature[168]{};
+    std::unique_ptr<ScanBind> bind = std::make_unique<ScanBind>();
+    std::shared_ptr<void> info;
+    Types returned;
+    Names names{"ignored", "value"};
+    std::byte virtual_columns[56]{};
+    std::vector<uint64_t> projection{1};
+    std::map<uint64_t, Owned> filters;
+    std::vector<Owned> multi_filters;
+    std::byte parameters[104]{};
+    uint8_t ordinality = 0;
+    Types inputs;
+    Names input_names;
+    std::vector<uint64_t> projected;
+    std::string file_filters;
+    std::optional<std::vector<Owned>> file_expressions;
+    std::optional<uint64_t> total, filtered;
+    Owned sample;
+    bool pushed = false;
+    Owned at_clause;
+    std::shared_ptr<void> dynamic;
+    std::optional<uint64_t> ordinal;
+    Owned row_groups;
+    std::vector<uint64_t> partitions;
+    std::vector<tables::ColumnIndex> columns;
+};
+static_assert(sizeof(ScanNode) == 1216);
+
+void check_planned_scan(Module &m) {
+    auto source = std::make_shared<Table>();
+    at<tables::BindOperator>(source.get(), 192) =
+        [](void *, tables::BindInput &input, uint64_t table, Names &names) {
+            auto node = std::make_unique<ScanNode>();
+            node->table = table;
+            node->returned = {make_type(Module{}, IB_INTEGER), make_type(Module{}, IB_BIGINT)};
+            node->columns.emplace_back(0);
+            node->columns.emplace_back(1);
+            names = {"output"};
+            auto &info = input.function.callbacks.info;
+            node->pushed = info && *static_cast<int *>(info.get()) == 1;
+            node->bind->projects = !info;
+            if (info) {
+                node->columns.erase(node->columns.begin());
+                node->projection.clear();
+            }
+            at<uint8_t>(&node->callbacks, 273) = node->bind->projects;
+            node->callbacks.global = [](void *, tables::InitInput &in) {
+                assert(ScanBind::live == 1 && in.bind && in.indexes.back().index == 1);
+                if (at<ScanBind>(in.bind).projects) {
+                    assert((in.ids == std::vector<uint64_t>{0, 1}));
+                    assert(in.projection == std::vector<uint64_t>{1});
+                } else assert(in.ids == std::vector<uint64_t>{1} && in.projection.empty());
+                return tables::Owned{};
+            };
+            node->callbacks.scan = [](void *, tables::ScanInput &in, void *out) {
+                assert(ScanBind::live == 1);
+                auto &state = at<ScanBind>(in.bind);
+                if (std::exchange(state.read, true)) return;
+                Value answer{make_type(Module{}, IB_BIGINT), false, {73, 0}};
+                std::vector<Value> values;
+                if (!state.projects) values.push_back(Value{make_type(Module{}, IB_INTEGER), false, {51, 0}});
+                values.push_back(answer);
+                Chunk(values).move_to(out);
+            };
+            return tables::Owned(reinterpret_cast<tables::State *>(node.release()));
+        };
+    publish(m, layout::table, "planned_scan", {source});
+    auto &fn = *m.functions.back();
+    assert(fn.name == "planned_scan");
+    ib_table_schema schema{};
+    ib_call call{};
+    uint64_t mask = 0;
+    void *state = nullptr;
+    char error[IB_ERROR_SIZE]{};
+    call.user = fn.table.base.user;
+    call.error = error;
+    call.other = &mask;
+    call.state = &state;
+    call.out = reinterpret_cast<ib_vector *>(&schema);
+    assert(fn.desc.scalar(&call) && ScanBind::live == 1);
+    assert(schema.count == 1 && schema.columns[0].type == IB_BIGINT && !std::strcmp(schema.columns[0].name, "output"));
+    call.release(call.owner);
+    call.owner = nullptr;
+    call.release = nullptr;
+    for (bool projects : {true, false}) {
+        if (!projects) source->info = std::make_shared<int>(0);
+        call.out = reinterpret_cast<ib_vector *>(&schema);
+        assert(!ScanBind::live && fn.desc.init(&call) && ScanBind::live == 1);
+        int64_t value = 0;
+        uint8_t valid = 0;
+        ib_vector out{IB_BIGINT, &value, &valid};
+        call.out = &out;
+        call.count = 1;
+        assert(fn.desc.update(&call) && call.count == 1 && valid && value == 73);
+        assert(fn.desc.destroy(&call) && !state && !ScanBind::live);
+    }
+    source->info = std::make_shared<int>(1);
+    call.out = reinterpret_cast<ib_vector *>(&schema);
+    assert(!fn.desc.init(&call) && !state && !ScanBind::live && std::strstr(error, "unsupported C++ scan modifiers"));
 }
 
 struct Scalar {
@@ -396,6 +515,52 @@ void check_table_binding(Module &m) {
     assert(!plan.desc.init(&call) && std::strstr(error, "directly - it has no bind function"));
 }
 
+void check_opaque(Module &m) {
+    auto t = options(pointer_type());
+    t->signature.options.reset();
+    t->signature.params = {{"handle", pointer_type(), {}, layout::standard}};
+    t->bind = [](void *, void *, Types &, Names &) -> Owned { assert(false); return {}; };
+    publish(m, layout::table, "opaque", {t});
+    auto &fn = *m.functions.back();
+    assert(fn.name == "opaque" && fn.args.at(0) == IB_BLOB && (fn.desc.flags & IB_TYPE_ALIASES));
+    uint8_t valid = 1;
+    uint64_t present = 1;
+    ib_string bytes{"0x1234", 6};
+    ib_vector arg{IB_BLOB, &bytes, &valid};
+    ib_table_schema schema{};
+    char error[IB_ERROR_SIZE]{};
+    ib_call call{};
+    call.error = error;
+    call.user = fn.table.base.user;
+    call.other = &present;
+    call.out = reinterpret_cast<ib_vector *>(&schema);
+    call.args = &arg;
+    call.argc = call.count = 1;
+    for (auto v : {0, 1}) {
+        valid = v;
+        assert(!fn.desc.scalar(&call) && std::strstr(error, "POINTER requires"));
+    }
+
+    OpaqueScans scans, other;
+    auto owner = std::make_shared<OpaqueCall>();
+    std::weak_ptr<OpaqueCall> alive(owner);
+    auto sql = scans.issue(std::move(owner));
+    auto key = sql.substr(sql.find('\'') + 1, 32);
+    bytes = {key.data(), key.size()};
+    arg.type = IB_VARCHAR;
+    assert(scans.resolve(call, false) == alive.lock());
+    auto expired = [&](OpaqueScans &registry) {
+        try { registry.resolve(call, true); }
+        catch (const std::runtime_error &e) { return std::strstr(e.what(), "expired") != nullptr; }
+        return false;
+    };
+    assert(expired(other));
+    auto cursor = scans.resolve(call, true);
+    assert(cursor && !alive.expired() && expired(scans));
+    cursor.reset();
+    assert(alive.expired());
+}
+
 void check_scalar_options(Module &m) {
     auto type = make_type(m, IB_BIGINT);
     auto fn = add(type, type);
@@ -518,6 +683,8 @@ int main() {
         check_table_binding(m);
         check_scalar_options(m);
         check_variadic(m);
+        check_opaque(m);
         check_temporal(m);
+        check_planned_scan(m);
     }
 }

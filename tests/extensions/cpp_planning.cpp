@@ -320,9 +320,9 @@ void check_input(PlanningInput &in, const Plan &plan) {
     if (!in.owner || !in.client || !in.info || !plan) throw std::runtime_error("invalid planning context");
     size_t arity;
     switch (plan->kind) {
-    case 25: case 29: arity = 0; break;
-    case 1: case 2: case 3: case 6: case 7: case 28: arity = 1; break;
-    case 52: case 54: arity = 2; break;
+    case 25: case 29: case 31: arity = 0; break;
+    case 1: case 2: case 3: case 4: case 6: case 7: case 28: arity = 1; break;
+    case 52: case 54: case 56: case 75: case 76: case 77: case 79: arity = 2; break;
     default: throw std::runtime_error("unexpected logical operator");
     }
     using Bindings = std::vector<std::pair<Index, Index>> (*)(LogicalOperator *);
@@ -407,6 +407,19 @@ LogicalOperator *find_node(LogicalOperator &plan, uint8_t kind) {
     for (auto &child : plan.children) if (auto match = find_node(*child, kind)) return match;
     return nullptr;
 }
+// A UNION aligns the branch types with another projection. ORDER BY
+// can also project away its hidden sort column above the expression.
+Expr &projected(LogicalOperator &plan, uint8_t type) {
+    auto *node = &plan;
+    while (node) {
+        if (node->kind == 1 && !node->expressions.empty() && node->expressions.front()->type == type)
+            return node->expressions.front();
+        if (node->children.size() != 1) break;
+        node = node->children[0].get();
+    }
+    throw std::runtime_error("missing projected expression");
+}
+
 struct JoinCondition {
     Expr left, right;
     uint8_t comparison;
@@ -421,6 +434,68 @@ static_assert(sizeof(JoinCondition) == 40 && sizeof(OrderKey) == 24);
 
 bool rewrite_tree(Statement &s) {
     auto &name = s.names.at(0);
+    if (name == "change_window" || name == "bad_window") {
+        auto *window = find_node(*s.plan, 4);
+        if (!window || window->expressions.size() != 1) throw std::runtime_error("expected one window");
+        auto &expr = window->expressions.at(0);
+        if (expr->kind != 38 || expr->type != 125 || !pointer(expr.get(), 80) ||
+            field<Names>(pointer(expr.get(), 80), 136).back() != "row_number")
+            throw std::runtime_error("expected row_number");
+        auto copy = checked_copy(expr);
+        auto &key = field<std::vector<OrderKey>>(copy.get(), 168).at(0);
+        if (!key.expression || key.direction != 2) throw std::runtime_error("expected ascending window order");
+        if (name == "bad_window") field<bool>(copy.get(), 201) = true; // DISTINCT
+        else key.direction = 3;
+        expr = std::move(copy);
+        return true;
+    }
+    if (name == "change_filtered") {
+        auto *aggregate = find_node(*s.plan, 3);
+        if (!aggregate) throw std::runtime_error("expected a filtered aggregate");
+        auto &expr = aggregate->expressions.at(0);
+        auto copy = checked_copy(expr);
+        auto &filter = field<Expr>(copy.get(), 528);
+        if (!filter) throw std::runtime_error("missing aggregate filter");
+        change_right(filter, 27, "<", 3);
+        expr = std::move(copy);
+        return true;
+    }
+    if (name == "change_set" || name == "change_cte" || name == "bad_cte" || name == "change_subquery") {
+        auto *root = find_node(*s.plan, name == "change_set" ? 75 : 79);
+        if (!root || root->children.size() != 2) throw std::runtime_error("expected two branches");
+        if (name == "change_cte" || name == "bad_cte") {
+            auto *ref = find_node(*root->children[1], 31);
+            if (!ref || field<Index>(ref, 136) != field<Index>(root, 136))
+                throw std::runtime_error("expected a materialized CTE reference");
+            if (name == "bad_cte") ++field<Index>(ref, 136);
+        }
+        if (name == "change_subquery") {
+            auto *consumer = find_node(*root->children[1], 1);
+            if (!consumer || consumer->expressions.at(0)->kind != 35)
+                throw std::runtime_error("expected a scalar subquery parameter");
+            consumer->expressions[0] = checked_copy(consumer->expressions[0]);
+        }
+        change_right(projected(*root->children[0], 141), 141, "+", 10);
+        return true;
+    }
+    if (name == "change_case" || name == "change_cast" || name == "change_coalesce") {
+        auto &expr = projected(*s.plan, name == "change_case" ? 150 : name == "change_cast" ? 12 : 152);
+        auto copy = checked_copy(expr);
+        if (name == "change_case") {
+            if (copy->type != 150 || copy->kind != 26) throw std::runtime_error("expected CASE");
+            auto &pair = field<std::vector<std::pair<Expr, Expr>>>(copy.get(), 72).at(0);
+            change_right(pair.first, 27, "<", 2);
+        } else if (name == "change_cast") {
+            if (copy->type != 12 || copy->kind != 33) throw std::runtime_error("expected a cast");
+            change_right(static_cast<BinaryCall &>(*copy).children.at(0), 141, "+", 10);
+        } else {
+            if (copy->type != 152 || copy->kind != 34 || propagates_nulls(copy))
+                throw std::runtime_error("expected COALESCE");
+            static_cast<BooleanPair &>(*copy).children.at(1) = std::make_unique<Constant>(42);
+        }
+        expr = std::move(copy);
+        return true;
+    }
     if (name == "change_join" || name == "bad_join") {
         auto *join = find_node(*s.plan, 52);
         if (!join || join->children.size() != 2 || field<uint8_t>(join, 97) != 3)

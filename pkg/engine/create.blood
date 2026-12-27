@@ -20,6 +20,7 @@ priv fn create_table(j: Job, c: sql.CreateTable, mut lake: Lake, pool: objstore.
     }
     let columns: Vec<ledger.NewColumn> = if c.query.len() > 0 { columns_from(j, c.query[0], c.names, false, mut lake, pool)? } else { [new_column_of(j, d)? for d in c.columns if d.made.len() == 0] }
     let t: ledger.NewTable = new_table(j, c, columns, mut lake, pool)?
+    let links = bind_foreign_keys(c, t, mut lake, pool)?
     // After a DROP in the same transaction it takes that one's place, as CREATE OR REPLACE does.
     if there is .None { there = lake.take_dropped(c.name) }
     if there is .None { lake.note_made(c.name) }
@@ -29,9 +30,17 @@ priv fn create_table(j: Job, c: sql.CreateTable, mut lake: Lake, pool: objstore.
             ledger.wait_turn() catch { e => fail ledger_error(e) }
             there = found_table(c.name, mut lake, pool)?
         }
+        if there is .Some(old) {
+            require_unreferenced(old.table.location, lake)?
+            if links.len() > 0 && !session_owned(old, t.location) { fail said("FOREIGN KEY requires a session-owned table") }
+        }
         let done: Result<Option<u64>, Error> = try make_table(j, c, t, there, mut lake, pool)
         match done {
-            .Ok(n) => return n,
+            .Ok(n) => {
+                if there is .Some(old) { forget_foreign_keys(old.table.location, mut lake) }
+                lake.temps.foreign_keys.append_move(move links)
+                return n
+            }
             .Err(.Ledger { error: .Exists { .. } }) if c.absent => return .None,
             .Err(.Ledger { error: .Conflict { name, why } }) if c.replace => { last = .Ledger { error: .Conflict { name: name.clone(), why: why.clone() } } }
             .Err(.Ledger { error: .Exists { .. } | .NoTable { .. } }) if c.replace => {}

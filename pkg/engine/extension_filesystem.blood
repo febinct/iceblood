@@ -11,7 +11,7 @@ priv struct StreamProvider {
 
 priv fn filesystem_hooks(lake: Lake) -> Vec<extension.Function> {
     if lake.nested_read { return [] }
-    [f.clone() for f in lake.extensions if f.hook && f.name == "filesystem"]
+    [f.clone() for f in lake.extensions if f.hook && (f.name is "filesystem" | "file_codec")]
 }
 
 /// Both the path's usual filesystem and the selected provider must be
@@ -21,6 +21,7 @@ priv fn stream_provider(hooks: Vec<extension.Function>, path: str, ld: Lockdown)
     if path.contains("\0") { fail wrong("NUL in file path") }
     let selected: Option<StreamProvider> = .None
     for f in hooks {
+        if f.name != "filesystem" { continue }
         let .Some(name) = call_extension_hook(f, "find", path, "")? else { continue }
         if !ld.external_access { fail wrong("extension filesystems require external access") }
         if contains_ci(ld.disabled_filesystems, name) || contains_ci(ld.disabled_filesystems, f.extension_name) {
@@ -35,7 +36,7 @@ priv fn stream_provider(hooks: Vec<extension.Function>, path: str, ld: Lockdown)
 /// Resolve the entire list before opening any stream. Preserve the position
 /// of ordinary patterns, including globs that expand to several files.
 priv fn stream_inputs(hooks: Vec<extension.Function>, paths: Vec<str>, ld: Lockdown, metadata: bool = false) -> (Vec<Option<Vec<u8>>>, Vec<(u64, i64)>) fails { exec.Error } {
-    if hooks.len() == 0 { return ([], []) }
+    if !has_extension_hook(hooks, "filesystem") { return ([], []) }
     let providers = [stream_provider(hooks, p, ld)? for p in paths]
     let results: Vec<Option<Vec<u8>>> = []
     let stats: Vec<(u64, i64)> = []
@@ -66,4 +67,88 @@ priv fn write_stream(provider: StreamProvider, path: str, bytes: Vec<u8>) fails 
     if bytes.len() > STREAM_LIMIT { fail said("extension filesystem output exceeds 32 MiB") }
     let reply = call_extension_hook(provider.hook, "write/${provider.name}", path, objstore.hex(bytes)) catch { e => fail located("", e) }
     if reply != .Some("") { fail said("extension filesystem did not complete the write") }
+}
+
+/// Compression providers wrap bytes from the usual filesystem. They never
+/// open the caller's path themselves, including for writes and remote URLs.
+priv struct FileCodec {
+    priv hook: extension.Function,
+    priv name: str,
+    priv scheme: str,
+}
+
+priv fn file_codec(hooks: Vec<extension.Function>, path: str, requested: str, ld: Lockdown, writing: bool) -> Option<FileCodec> fails { exec.Error } {
+    if requested == "auto_detect" && hooks.len() == 0 { return .None }
+    let selected: Option<FileCodec> = .None
+    let action = if writing { "probe_write" } else { "probe_read" }
+    // Only send the final component. In particular the extension needs
+    // neither a URL's credentials nor the text of a shell command.
+    let file: str = ""
+    if requested == "auto_detect" {
+        if path.contains("|") { return .None }
+        let base = path.split("?")[0].split("#")[0].replace("\\", "/")
+        let scheme = base.find("://") ?? base.len()
+        if scheme < base.len() && !base[scheme + 3..].contains("/") { return .None }
+        let parts = base.split("/")
+        if parts.len() > 0 { file = parts[parts.len() - 1].clone() }
+        if file.len() == 0 { return .None }
+    }
+    for f in hooks {
+        if f.name != "file_codec" { continue }
+        let .Some(reply) = call_extension_hook(f, action, file, requested)? else { continue }
+        let cut = reply.find("/") ?? fail wrong("invalid extension codec registration")
+        if cut == 0 || cut + 1 == reply.len() { fail wrong("invalid extension codec registration") }
+        let scheme: str = reply[..cut].clone()
+        let name: str = reply[cut + 1..].clone()
+        if requested != "auto_detect" && scheme != requested { fail wrong("extension returned the wrong codec") }
+        // Built-in codecs stream directly through the scanner or writer.
+        if scheme is "gzip" | "zstd" { continue }
+        if !ld.external_access { fail wrong("extension codecs require external access") }
+        if contains_ci(ld.disabled_filesystems, name) || contains_ci(ld.disabled_filesystems, scheme) || contains_ci(ld.disabled_filesystems, f.extension_name) {
+            fail wrong("File system '$name' has been disabled by configuration")
+        }
+        if selected is .Some(_) { fail wrong("more than one extension provides compression '$scheme'") }
+        selected = .Some(FileCodec { hook: f.clone(), name: move name, scheme: move scheme })
+    }
+    if requested != "auto_detect" && selected is .None { fail wrong("unavailable file compression: $requested") }
+    move selected
+}
+
+priv fn run_file_codec(codec: FileCodec, action: str, bytes: Vec<u8>, room: u64) -> Vec<u8> fails { exec.Error } {
+    if bytes.len() > STREAM_LIMIT { fail wrong("extension codec input exceeds 32 MiB") }
+    let .Some(hex) = call_extension_hook(codec.hook, "$action/${codec.name}", codec.scheme, objstore.hex(bytes))? else { fail wrong("extension codec is no longer registered") }
+    if hex.len() > room * 2 { fail wrong("extension codec output exceeds 32 MiB") }
+    std.text.from_hex(hex) catch { _ => fail wrong("invalid bytes from extension codec") }
+}
+
+priv fn read_packing(value: str, hooks: Vec<extension.Function>, name: str, at: u64, mut codec: str) -> Option<scan.Packing> fails { exec.Error } {
+    codec = "auto_detect"
+    match std.text.lower(value) {
+        "auto" | "auto_detect" | "infer" => .None,
+        "none" | "uncompressed" => .Some(.None),
+        "gzip" => .Some(.Gzip),
+        "zstd" => .Some(.Zstd),
+        other if has_extension_hook(hooks, "file_codec") => { codec = other.clone(); .None }
+        other => fail at_error(at, "$name can't unpack $other. compression is none, gzip, zstd or auto"),
+    }
+}
+
+/// Select after glob expansion, before inference. Retain decoded bytes with
+/// the original filename and version so a second scan sees the same input.
+priv fn decode_files(mut files: Vec<scan.PlainFile>, hooks: Vec<extension.Function>, packing: Option<scan.Packing>, requested: str, ld: Lockdown, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if packing is .Some(_) || !has_extension_hook(hooks, "file_codec") { return }
+    let room: u64 = STREAM_LIMIT
+    for f in mut files {
+        let .Some(codec) = file_codec(hooks, f.name, requested, ld, false)? else { continue }
+        if f.size > STREAM_LIMIT { fail wrong("extension codec input exceeds 32 MiB") }
+        let input = scan.read_head(0, f, f.size, pool) catch { e => fail file_error(e) }
+        if input.len() != f.size { fail wrong("short read of compressed file") }
+        f.end = run_file_codec(codec, "decode", input, room)?
+        f.size = f.end.len()
+        f.stream = true
+        f.decoded = true
+        room -= f.size
+    }
 }

@@ -1,6 +1,8 @@
 """Exercise the C++ package's scalar and table rewrites through the SQL engine."""
 
 import json
+import os
+from unittest.mock import patch
 
 from check import cli
 
@@ -90,6 +92,43 @@ def checks(binary, bridge, library):
     run("select i is null as change_null_test from (values (null::bigint), (3::bigint)) t(i)",
         [(False,), (True,)])
     run("select upper(v) as change_upper from (values ('AbC')) t(v)", [("abc",)])
+
+    run("select row_number() over (order by i) as change_window, i from range(3) t(i) order by i",
+        [(3, 0), (2, 1), (1, 2)])
+    run("select row_number() over (order by i) as bad_window from range(3) t(i)",
+        error="unsupported C++ logical plan rewrite")
+    run("select max(i) filter (where i < 1::bigint) as change_filtered from range(4) t(i)", [(2,)])
+    run("select i + 1::bigint as change_set from range(2) t(i) union all select 12::bigint order by 1",
+        [(10,), (11,), (12,)])
+    cte = "with c as materialized (select i + 1::bigint as v from range(2) t(i)) "
+    run(cte + "select v as change_cte from c order by v", [(10,), (11,)])
+    run(cte + "select v as bad_cte from c", error="unsupported C++ logical plan rewrite")
+    run("select (select i + 1::bigint from range(1) t(i)) as change_subquery", [(10,)])
+    run("select case when i < 1::bigint then abs(i) else 99::bigint end as change_case "
+        "from range(3) t(i) order by i", [(0,), (1,), (99,)])
+    run("select cast(i + 1::bigint as varchar) as change_cast from range(2) t(i) order by i",
+        [("10",), ("11",)])
+    run("select coalesce(v, 1::bigint) as change_coalesce from (values (null::bigint), (7::bigint)) t(v)",
+        [(42,), (7,)])
+
+    with patch.dict(os.environ, ICEBLOOD_TRACE_PLANNING="1"):
+        # The optimized VALUES retains rows after the last column is pruned.
+        # A window over a dummy scan has a zero-column projection below it.
+        for sql, rows in (
+            ("select i from range(2) t(i)", [(0,), (1,)]),
+            ("select 42 as x from (values (1),(2)) t(i)", [(42,), (42,)]),
+            ("select count(*) as n from (values (1),(2)) t(i)", [(2,)]),
+            ("select row_number() over () as k", [(1,)]),
+            ("select count(*) as n from (select i from range(3) t(i) union all "
+             "select i from range(2) t(i)) t", [(5,)]),
+        ):
+            observed = run(sql, rows)
+            for phase in ("post_bind", "pre_optimize", "optimize"):
+                assert f" {phase} callback 0" in observed.stderr, observed.stderr
+                assert f" {phase} unsupported " not in observed.stderr, observed.stderr
+        skipped = run("select cpp_identity(i) from range(1) t(i)", [(0,)])
+        assert " post_bind unsupported " in skipped.stderr, skipped.stderr
+        assert " post_bind callback " not in skipped.stderr, skipped.stderr
 
     # SQL value fallback runs only after binding real columns. An extension
     # can decline, return one expression, or veto a built-in value.

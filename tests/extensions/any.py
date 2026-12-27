@@ -15,7 +15,8 @@ def checks(binary, path):
     run("select any_tag(null) as n, any_tag(1) as i, any_tag(1::bigint) as b, any_tag([1, null]) as l, "
         "any_tag('true'::json), any_tag('x' collate nocase)", [(-5, 5, 2, 0x20000, 28, 4)])
     run("select any_tag([1::bigint]), any_tag({'a b':[1::bigint]})", [(0x20001, 0x20002)])
-    run("select any_tag(1::bignum)", error="no overload")
+    run("select any_tag(1::bignum), any_tag('010'::bit), any_tag(time_ns '01:02:03'), "
+        "any_tag(timetz '12:00:00+01')", [(42, 41, 40, 39)])
     run("select sum(any_tag([i])), any_total([i]) from range(1025) t(i)",
         [(0x20001 * 1025, 1025000000 + 0x20001)])
     run("select any_total(null::bigint[]) from range(0)", [(0x20001,)])
@@ -36,7 +37,10 @@ def checks(binary, path):
     run("select * from any_bind({'a b':[1::bigint]}, extra := [2::bigint])", [(0x20002, 0x20001, 3)])
     run("select * from any_opts(1::bigint, extra := 2::bigint)", [(2, 2, 3)])
     run("select * from any_opts('x', extra := 1::integer)", [(4, 2, 103)])
-    run("select * from any_opts('x', extra := 'y')", error="no overload")
+    # The positional argument chooses the overload. Its typed keyword
+    # option is converted afterwards, including for VARCHAR literals.
+    run("select * from any_opts('x', extra := '42')", [(4, 2, 103)])
+    run("select * from any_opts('x', extra := 'y')", error="'y' isn't an BIGINT")
     run("select * from any_bind('x')", [(4, -5, 1)])
     run("select * from any_bind(1, extra := null)", [(5, -5, 3)])
     run("select * from any_bind(extra := null::double, item := [1, 2])", [(0x20000, -3, 3)])
@@ -55,8 +59,8 @@ def checks(binary, path):
     run("select any_choose(1, 7)", error="scalar resolver must return one column")
     for invalid in ("no_resolve", "fixed_resolve"):
         cli(binary, f"{path}={invalid}")("select 1", error="invalid scalar resolver")
-    for invalid in ("agg_resolve", "table_resolve"):
-        cli(binary, f"{path}={invalid}")("select 1", error="unsupported extension flags")
+    cli(binary, f"{path}=agg_resolve")("select 1", error="invalid aggregate resolver")
+    cli(binary, f"{path}=table_resolve")("select 1", error="unsupported extension flags")
     for invalid in ("result", "column", "child"):
         cli(binary, f"{path}={invalid}")("select 1", error="unsupported extension type")
     cli(binary, f"{path}=duplicate")("select 1", error="duplicate")

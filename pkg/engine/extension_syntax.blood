@@ -107,13 +107,13 @@ priv fn syntax_before(lake: Lake, text: str) -> Option<str> fails { Error } {
     .None
 }
 
-priv fn syntax_reply(text: str, move reply: str) -> (sql.Statement, u64, Option<str>) fails { Error } {
+priv fn syntax_reply(text: str, move reply: str, tick: bool = false) -> (sql.Statement, u64, Option<str>) fails { Error } {
     if reply.starts_with("!") {
         let sep = reply.find(":") ?? fail said("invalid parser extension error")
         let at = std.text.parse_u64(reply[1..sep]) catch { _ => fail said("invalid parser extension location") }
         fail syntax_error(text, at, reply[sep + 1..].clone())
     }
-    let (s, wanted) = sql.parse_statement(reply) catch { sql.SyntaxError { at, what } => fail syntax_error(reply, at, what) }
+    let (s, wanted) = sql.parse_statement(reply, tick) catch { sql.SyntaxError { at, what } => fail syntax_error(reply, at, what) }
     // Only a read-only query can replace a statement. In particular a
     // package cannot turn a query into an unannounced catalog change.
     if !(s is .Query { .. }) { fail said("parser extensions must return a single query") }
@@ -133,14 +133,23 @@ priv fn parse_syntax(text: str, lake: Lake) -> (sql.Statement, u64, Option<str>)
     }
     // A grammar may change an already valid host expression, such as
     // timestamp IN 'pattern'. Let the selected rules see it before binding.
-    if enabled && lake.syntax.token_edits && lake.syntax.dialect.len() == 0 && lake.syntax.grammars != "-" {
+    let tick = false
+    let dialect = lake.syntax.dialect.len() > 0
+    if enabled && lake.syntax.token_edits && (dialect || lake.syntax.grammars != "-") {
         if (try sql.statement_tokens(text)) is .Ok(tokens) {
             let encoded = std.text.join(["$kind${word.len()}:$word" for (kind, word) in tokens], "")
-            let reply = extension_hook(lake.extensions, .Syntax, "lower", lake.syntax.grammars, encoded) catch { e => fail located(text, e) }
-            if move reply is .Some(r) { return syntax_reply(text, move r)? }
+            let reply = if dialect {
+                extension_hook(lake.extensions, .Syntax, "lower_dialect", lake.syntax.dialect, encoded) catch { e => fail located(text, e) }
+            } else {
+                extension_hook(lake.extensions, .Syntax, "lower", lake.syntax.grammars, encoded) catch { e => fail located(text, e) }
+            }
+            if move reply is .Some(r) {
+                if r == "@tick" { tick = true }
+                else { return syntax_reply(text, move r)? }
+            }
         }
     }
-    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => {
+    let (s, wanted) = sql.parse_statement(text, tick) catch { sql.SyntaxError { at, what } => {
         if !enabled { fail syntax_error(text, at, what) }
         // Lexical errors have no valid token stream to offer a callback.
         let tokens = sql.statement_tokens(text) catch { _ => fail syntax_error(text, at, what) }
@@ -148,18 +157,17 @@ priv fn parse_syntax(text: str, lake: Lake) -> (sql.Statement, u64, Option<str>)
         // whitespace and comments which aren't in the token stream.
         let encoded = std.text.join(["$kind${word.len()}:$word" for (kind, word) in tokens], "")
         let payload = "${text.len()}:$text$encoded"
-        let dialect = lake.syntax.dialect.len() > 0
         let action: str = if dialect { "dialect_fallback" } else { "fallback" }
         let selection: str = if dialect { lake.syntax.dialect.clone() } else { lake.syntax.grammars.clone() }
         let reply = extension_hook(lake.extensions, .Syntax, action, selection, payload) catch { e => fail located(text, e) }
         if move reply is .Some(r) {
-            if r.starts_with("@copy:") {
-                let (query, count, _) = syntax_reply(text, r[6..].clone())?
-                let .Query { query: q } = move query else { fail said("a pipeline must supply a query") }
-                let copy = sql.pipeline_copy(text, move q, count) catch { sql.SyntaxError { at: pos, what: reason } => fail syntax_error(text, pos, reason) }
-                return (move copy, count, .None)
+            if r.starts_with("@copy:") || r.starts_with("@prepare:") {
+                let ending: sql.PipelineEnd = if r.starts_with("@copy:") { .Copy } else { .Prepare }
+                let start: u64 = if ending is .Copy { 6 } else { 9 }
+                let (statement, count) = sql.pipeline_statement(text, r[start..].clone(), ending, tick) catch { sql.SyntaxError { at: pos, what: reason } => fail syntax_error(text, pos, reason) }
+                return (move statement, count, .None)
             }
-            return syntax_reply(text, move r)?
+            return syntax_reply(text, move r, tick)?
         }
         fail syntax_error(text, at, what)
     } }

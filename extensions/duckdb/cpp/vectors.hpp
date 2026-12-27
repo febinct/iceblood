@@ -28,7 +28,8 @@ public:
     void truncate(size_t columns);
     void cast(size_t column, const LogicalType &target, Value (*convert)(const Value &, const LogicalType &));
     void project(ib_call &, size_t column, uint64_t offset, const LogicalType &result) const;
-    void copy(ib_call &, uint64_t count, uint64_t out_offset = 0, uint64_t src_offset = 0) const;
+    void copy(ib_call &, uint64_t count, uint64_t out_offset = 0, uint64_t src_offset = 0,
+              const std::vector<uint64_t> *projection = nullptr) const;
 
 private:
     struct Impl;

@@ -251,18 +251,21 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops) -> u
         a.start.nested = nested
         let modules: Vec<extension.Module> = []
         defer close_extensions(a, modules)
-        provide { NestedCallbacks } {
-            register_extensions(mut a, mut modules, queue, workers)?
-        }
-        engine.finish_nested_start(nested, pool)?
-        let n: u64 = if a.start.extensions.any(|f: extension.Function| -> bool { f.flags & 8 != 0 }) { workers } else { 1 }
         let serial: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         defer { let _ = serial.into_inner() }
         scope {
             let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 0..n { crew.push_linear(fork { extension.serve(queue, serial, || { engine.abort_nested(nested) }) }) }
+            // A later module can query a scalar from an earlier one during registration.
+            crew.push_linear(fork { extension.serve(queue, serial, || { engine.abort_nested(nested) }) })
             defer { crew.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { t.join_ok() }) }
             defer queue.close()
+            provide { NestedCallbacks } {
+                register_extensions(mut a, mut modules, queue, workers)?
+            }
+            engine.finish_nested_start(nested, pool)?
+            if a.start.extensions.any(|f: extension.Function| -> bool { f.flags & 8 != 0 }) {
+                for _ in 1..workers { crew.push_linear(fork { extension.serve(queue, serial, || { engine.abort_nested(nested) }) }) }
+            }
             for why in engine.register_extension_macros(mut a.start)? { std.sys.Stdio.eprintln("DuckDB partial: $why") }
             execute_local(a, first, words, out, stops)?
         }

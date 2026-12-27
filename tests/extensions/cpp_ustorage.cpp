@@ -71,11 +71,13 @@ struct Vector { const Type *type; std::shared_ptr<Buffer> buffer; };
 struct Chunk { std::vector<Vector> columns; std::optional<uint64_t> count; };
 struct Bind : Object {
     Manager &manager;
+    std::string mode;
     int64_t next, end;
     Bind(Manager &manager, int64_t start) : manager(manager), next(start), end(start + 3) {}
 };
 struct Function : Object {
-    char reserved[208]{};
+    std::string name, extra;
+    char reserved[144]{};
     void (*scan)(void *, Bind **, Chunk &) = [](void *client, Bind **input, Chunk &chunk) {
         assert((*input)->manager.reader == client && (*input)->manager.active);
         auto &i = (*input)->next;
@@ -172,8 +174,15 @@ struct Catalog {
             auto &c = *static_cast<Catalog *>(entry->set);
             assert(c.manager->reader == client);
             auto first = c.path == "changing" ? 10 * c.manager->generation : 17;
-            bind = std::make_unique<Bind>(*c.manager, first);
-            return Function{};
+            auto data = std::make_unique<Bind>(*c.manager, first);
+            data->mode = c.path;
+            bind = std::move(data);
+            Function fn;
+            if (c.path.find("delegate") == 0) {
+                fn.name = "vgi_native_delegation_marker";
+                fn.scan = [](void *, Bind **, Chunk &) { throw std::runtime_error("executed unresolved marker"); };
+            }
+            return fn;
         });
         if (this->path != "lazy") return;
         slots.set(48 + IB_DUCKDB_PATCH, +[](Catalog *c, TransactionRef tx, const Lookup &request) {
@@ -276,4 +285,51 @@ extern "C" __attribute__((visibility("default"))) void cppstorage_duckdb_cpp_ini
     native->manager = nullptr;
     duckdb::StorageExtension::Register(config, "LocalState", {native});
     assert(duckdb::StorageExtension::Find(config, "localstate")->info == native->info);
+}
+
+// The storage entry returns a marker which is never executable. Only the
+// optimizer can swap in the physical scan for the current transaction.
+namespace {
+struct BoundGet : Object {
+    uint8_t kind;
+    char node[95];
+    uint64_t table;
+    char callbacks[40];
+    void (*scan)(void *, Bind **, Chunk &);
+    char rest[272];
+    std::vector<std::string> path;
+    char signature[128];
+    std::shared_ptr<void> definition;
+    State data;
+    std::shared_ptr<void> info;
+    std::vector<const Type *> types;
+    std::vector<std::string> names;
+};
+static_assert(sizeof(BoundGet) == 672);
+
+void delegate(void **input, State &plan) {
+    auto &node = *reinterpret_cast<BoundGet *>(plan.get());
+    if (node.kind != 25 || node.path.empty() || node.path.back() != "vgi_native_delegation_marker") return;
+    auto &data = dynamic_cast<Bind &>(*node.data);
+    assert(input[0] == data.manager.reader && data.manager.active && node.definition && node.table == 0);
+    if (data.mode == "delegate_missing") return;
+    if (data.mode == "delegate_wrong") node.names.at(0) = "changed";
+    node.path.back() = "shelf_scan";
+    node.data = std::make_unique<Bind>(data.manager, data.next + 100);
+    node.scan = Function{}.scan;
+}
+}
+namespace duckdb {
+struct OptimizerExtension {
+    void (*after)(void **, State &) = delegate;
+    void (*before)() = nullptr;
+    std::shared_ptr<void> state;
+    static void Register(DBConfig &, OptimizerExtension);
+};
+}
+
+extern "C" __attribute__((visibility("default"))) void delegated_duckdb_cpp_init(void *loader) {
+    cppstorage_duckdb_cpp_init(loader);
+    auto &config = duckdb::DBConfig::GetConfig(**static_cast<duckdb::DatabaseInstance **>(loader));
+    duckdb::OptimizerExtension::Register(config, {});
 }

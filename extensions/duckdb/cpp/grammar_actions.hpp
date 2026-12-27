@@ -16,6 +16,7 @@ using Tokens = std::vector<Token>;
 
 enum Feature : unsigned {
     interval = 1, predicates = 2, relations = 4, decision = 8, semantic_case = 16, estimate = 32,
+    forecast_call = 4096, similarity = 8192, yardstick = 16384,
     scenario = 64, semantic = 128, dax = 256, amox = 512, onnx = 1024, decide_sql = 2048,
 };
 
@@ -32,6 +33,10 @@ template<class Changes> unsigned recognize(const Changes &changes, const Text &n
         if (rule == "RvbbitSemanticCase <- 'SEMANTIC' 'CASE' 'ON' Expression RvbbitWhen+ RvbbitElse? 'END'")
             features |= semantic_case;
         if (rule == "RvbbitEstimate <- 'ESTIMATE' Statement") features |= estimate;
+        if (rule == "ForecastCallBody <- Expression ForecastOrderBy ForecastOption*") features |= forecast_call;
+        if (rule == "SimilarityScoreExpr <- 'SIMILARITY' 'SCORE' PrefixExpression 'AGAINST' PrefixExpression 'USING' SimilarityScoreMetric")
+            features |= similarity;
+        if (rule == "YardstickMeasureAlias <- Expression 'AS' 'MEASURE' ColIdOrString") features |= yardstick;
         if (rule == "ShowScenarios <- 'SHOW' 'SCENARIOS'") features |= scenario;
         if (rule == "ShowSemanticStmt <- 'SHOW' 'SEMANTIC' SemanticShowTarget") features |= semantic;
         if (rule == "DaxSqlShowStmt <- 'SHOW' 'SEMANTIC' DaxSqlShowTarget") features |= dax;
@@ -95,12 +100,59 @@ struct Input {
         }
         return literal(value);
     }
+    bool word(size_t pos) const { return type(pos) == 1 || type(pos) == 5; }
+    size_t path(size_t pos) const {
+        if (!word(pos)) return pos;
+        ++pos;
+        while (key(pos) == "." && word(pos + 1)) pos += 2;
+        return pos;
+    }
+    Text qualified(size_t pos, size_t stop) const {
+        Text name;
+        for (; pos < stop; ++pos) name += tokens[pos].text;
+        return name;
+    }
+    Text identifier(size_t pos, Text suffix = "") const {
+        if (!word(pos) && type(pos) != 2) return {};
+        auto &name = tokens[pos].text;
+        if (name.empty()) return {};
+        auto mark = name[0];
+        auto quoted = mark == '"' || mark == 39 || mark == '`';
+        if (type(pos) == 2 && mark != 39) return {};
+        Text result = "\"";
+        for (size_t i = quoted; i < name.size() - quoted; ++i) {
+            if (quoted && name[i] == mark && name[i + 1] != mark) return {};
+            if (quoted && name[i] == mark) ++i;
+            if (name[i] == '"') result += '"';
+            result += name[i];
+        }
+        return result + suffix + "\"";
+    }
+    bool query(size_t pos) const {
+        auto first = key(pos);
+        return first == "select" || first == "from" || first == "with" || first == "values" || first == "table";
+    }
+    size_t until(size_t pos, size_t stop, std::initializer_list<std::string_view> words) const {
+        unsigned cases = 0;
+        for (; pos < stop; ++pos) {
+            auto k = key(pos);
+            if (!cases && std::find(words.begin(), words.end(), k) != words.end()) break;
+            if (k == "case") ++cases;
+            if (k == "end" && cases) --cases;
+            if (mate[pos] > pos && mate[pos] < stop) pos = mate[pos];
+        }
+        return pos;
+    }
     size_t atom(size_t i) const {
         if (i >= end) return i;
         if (key(i) == "(" || key(i) == "{" || key(i) == "[") return mate[i] + 1;
         if (type(i) == 2 || type(i) == 3) return i + 1;
         if (type(i) != 1 && type(i) != 5) return i;
         auto word = key(i++);
+        if (word == "case") {
+            auto close = until(i, end, {"end"});
+            return close < end ? close + 1 : i - 1;
+        }
         if ((word == "timestamp" || word == "timestamptz" || word == "timestamp_ns" ||
              word == "date" || word == "interval") && type(i) == 2) return i + 1;
         while (key(i) == "." && (type(i + 1) == 5 || type(i + 1) == 1)) i += 2;
@@ -116,11 +168,34 @@ struct Input {
     }
 };
 
+#include "grammar_tick.hpp"
+#include "grammar_models.hpp"
+#include "grammar_yardstick.hpp"
+#include "grammar_similarity.hpp"
+
 inline Reply scenarios(const Input &in) {
     auto n = in.end;
     if (n == 2 && in.key(0) == "show" && in.key(1) == "scenarios") return "SELECT * FROM scenario_list()";
     if (n == 4 && in.key(0) == "preview" && in.key(1) == "merge" && in.key(2) == "scenario" && !in.label(3).empty())
         return "SELECT * FROM scenario_merge_preview(" + in.label(3) + ")";
+    if (in.key(0) == "compare" && in.key(1) == "scenarios" && in.key(2) == "(") {
+        Text names;
+        auto close = in.mate[2];
+        for (size_t pos = 3; pos < close; pos += 2) {
+            if (in.label(pos).empty() || (pos + 1 != close && in.key(pos + 1) != ",")) return {};
+            if (!names.empty()) names += ", ";
+            names += in.label(pos);
+        }
+        if (names.empty() || in.key(close - 1) == "," || in.key(close + 1) != "as" ||
+            in.key(close + 2) != "(" || in.mate[close + 2] != n - 1 || !in.query(close + 3)) return {};
+        return "SELECT * FROM scenario_compare([" + names + "], " + literal(in.join(close + 3, n - 1)) + ")";
+    }
+    if (in.key(0) == "in" && in.key(1) == "scenario" && !in.label(2).empty()) {
+        size_t pos = 3;
+        if (in.key(pos) == "(" && in.mate[pos] == n - 1) { ++pos; --n; }
+        if (in.query(pos)) return "SELECT * FROM scenario_eval(" + in.label(2) + ", " + literal(in.join(pos, n)) + ")";
+        return {};
+    }
     if (in.key(0) != "diff" || in.key(1) != "scenario" || in.label(2).empty()) return {};
     auto args = in.label(2);
     if (n == 3) return "SELECT * FROM scenario_diff_summary(" + args + ")";
@@ -131,8 +206,8 @@ inline Reply scenarios(const Input &in) {
         pos = 5;
     }
     if (pos + 1 == n && in.key(pos) == "macros") return "SELECT * FROM scenario_diff_macros(" + args + ")";
-    if (pos + 2 == n && in.key(pos) == "on" && !in.label(pos + 1).empty())
-        return "SELECT * FROM scenario_diff(" + args + ", " + in.label(pos + 1) + ")";
+    if (in.key(pos) == "on" && pos + 1 < n && in.path(pos + 1) == n && n - pos <= 4)
+        return "SELECT * FROM scenario_diff(" + args + ", " + literal(in.qualified(pos + 1, n)) + ")";
     return {};
 }
 
@@ -150,34 +225,59 @@ inline Reply dax_statement(const Tokens &tokens) {
 inline Reply metadata(const Input &in) {
     auto action = in.key(0), what = in.key(2);
     if (in.key(1) != "semantic" || (action != "show" && action != "describe" && action != "desc")) return {};
-    Text db = "''", schema = "''", name = "''";
+    size_t pos = 3;
+    Text db = "''", schema = "''", name = "''", filter;
+    if (action == "show" && in.key(pos) == "like" && in.type(pos + 1) == 2) {
+        filter = " WHERE \"name\" ILIKE " + in.tokens[pos + 1].text;
+        pos += 2;
+    }
     if (action == "show" && what == "views") {
-        if (in.end == 6 && in.key(3) == "in" && !in.label(5).empty()) {
-            if (in.key(4) == "schema") schema = in.label(5);
-            else if (in.key(4) == "database") db = in.label(5);
-            else return {};
-        } else if (in.end != 3) return {};
-        return "SELECT * FROM __semantic_view_show_views(" + db + ", " + schema + ")";
+        if (pos != in.end) {
+            if (in.key(pos++) != "in") return {};
+            auto kind = in.key(pos++);
+            if (!in.word(pos)) return {};
+            if (kind == "database") db = in.label(pos++);
+            else if (kind == "schema") {
+                schema = in.label(pos++);
+                if (in.key(pos) == "." && in.word(pos + 1)) {
+                    db = schema;
+                    schema = in.label(pos + 1);
+                    pos += 2;
+                }
+            } else return {};
+            if (pos != in.end) return {};
+        }
+        return "SELECT * FROM __semantic_view_show_views(" + db + ", " + schema + ")" + filter;
     }
     if (action != "show" && what != "view") return {};
-    size_t pos = 3;
-    if (action == "show" && in.end != 3) {
-        if (in.key(pos++) != "in") return {};
-        if (in.key(pos) == "semantic" && in.key(pos + 1) == "view") pos += 2;
-    }
-    if (pos != in.end || action != "show" || pos != 3) {
-        if (in.label(pos).empty()) return {};
+    if (action != "show" || pos != in.end) {
+        if (action == "show") {
+            if (in.key(pos++) != "in") return {};
+            if (in.key(pos) == "semantic" && in.key(pos + 1) == "view") pos += 2;
+        }
+        if (!in.word(pos)) return {};
         name = in.label(pos++);
         for (unsigned depth = 0; depth < 2 && in.key(pos) == "."; ++depth) {
-            if (in.label(pos + 1).empty()) return {};
+            if (!in.word(pos + 1)) return {};
             db = schema;
             schema = name;
             name = in.label(pos + 1);
             pos += 2;
         }
-        if (pos != in.end) return {};
     }
-    auto args = db + ", " + schema + ", " + name + ")";
+    auto args = db + ", " + schema + ", " + name;
+    if (action == "show" && what == "dimensions" && in.key(pos) == "for" && in.key(pos + 1) == "metric") {
+        pos += 2;
+        if (pos == in.end || in.path(pos) != in.end) return {};
+        Text members;
+        for (; pos < in.end; pos += 2) {
+            if (!members.empty()) members += ", ";
+            members += in.label(pos);
+        }
+        return "SELECT * FROM __semantic_view_show_dimensions_for_metric(" + args + ", [" + members + "])" + filter;
+    }
+    if (pos != in.end) return {};
+    args += ")" + filter;
     if (action != "show") return "SELECT * FROM __semantic_view_describe(" + args;
     if (what == "materializations") return "SELECT * FROM __semantic_view_show_materializations(" + args;
     if (what != "metrics" && what != "facts" && what != "dimensions") return {};
@@ -190,25 +290,15 @@ inline bool expression_start(const Input &in, size_t i) {
     auto prev = in.key(i - 1);
     return prev == "select" || prev == "where" || prev == "and" || prev == "or" || prev == "not" ||
            prev == "on" || prev == "when" || prev == "then" || prev == "else" || prev == "having" ||
-           prev == "qualify" || prev == "by" || prev == "distinct" || prev == "(" || prev == "[" || prev == ",";
+           prev == "qualify" || prev == "by" || prev == "=" || prev == "||" || prev == "+" || prev == "-" ||
+           prev == ">" || prev == "<" || prev == ">=" || prev == "<=" || prev == "<>" || prev == "!=" || prev == "distinct" || prev == "(" || prev == "[" || prev == ",";
 }
 
 inline Reply predicate(const Input &in, unsigned features, size_t start, size_t &next) {
     auto pos = in.atom(start);
     if (pos == start) return {};
     auto left_end = pos;
-    bool negate = in.key(pos) == "not";
-    if (negate) ++pos;
     auto op = in.key(pos++);
-    if (op == "in" && (features & interval) && in.type(pos) == 2) {
-        auto after = in.key(pos + 1);
-        if (in.type(pos + 1) == 4 && after != ")" && after != "," && after != "]") return {};
-        // POSITION(needle IN haystack) is a function argument separator.
-        if (start >= 2 && in.key(start - 1) == "(" && in.key(start - 2) == "position") return {};
-        next = pos + 1;
-        return Text(negate ? "(NOT " : "(") + "tick_in(" + in.join(start, left_end) + ", " + in.join(pos, next) + "))";
-    }
-    if (negate) return {};
     bool relation = op == "contradicts" || op == "implies" || op == "supports";
     if (relation) {
         if (!(features & relations)) return {};
@@ -232,7 +322,7 @@ inline Reply predicate(const Input &in, unsigned features, size_t start, size_t 
 
 inline Reply classify(const Input &in, size_t start, size_t &next) {
     if (in.key(start + 1) != "case" || in.key(start + 2) != "on") return {};
-    auto pos = in.atom(start + 3);
+    auto pos = in.until(start + 3, in.end, {"when"});
     if (pos == start + 3) return {};
     auto state = in.join(start + 3, pos);
     struct Branch { Text test, result, threshold; };
@@ -246,7 +336,7 @@ inline Reply classify(const Input &in, size_t start, size_t &next) {
             threshold = in.tokens[pos++].text;
         }
         if (in.key(pos++) != "then") return {};
-        auto end = in.atom(pos);
+        auto end = in.until(pos, in.end, {"when", "else", "end"});
         if (end == pos) return {};
         branches.push_back({std::move(test), in.join(pos, end), std::move(threshold)});
         pos = end;
@@ -254,7 +344,7 @@ inline Reply classify(const Input &in, size_t start, size_t &next) {
     if (branches.empty()) return {};
     Text otherwise = "'unmatched'";
     if (in.key(pos) == "else") {
-        auto end = in.atom(++pos);
+        auto end = in.until(++pos, in.end, {"end"});
         if (end == pos) return {};
         otherwise = in.join(pos, end);
         pos = end;
@@ -267,116 +357,97 @@ inline Reply classify(const Input &in, size_t start, size_t &next) {
     return "struct_extract(rvbbit.decision_tree(" + state + ", " + tree + "), 'label')";
 }
 
-inline Reply decide_call(const Input &in, size_t start, size_t &next, bool use_amox, bool choose) {
-    if (in.key(start + 1) != "(") return {};
-    auto pos = start + 2, end = in.mate[start + 1];
-    auto cut = in.boundary(pos, end, choose ? "among" : "given");
-    if (cut == end || cut == pos) return {};
-    auto question = in.join(pos, cut);
-    Text options;
-    pos = cut;
-    if (choose) {
-        if (in.key(++pos) != "(") return {};
-        auto close = in.mate[pos++];
-        Text keys, values;
-        while (pos < close) {
-            auto key = in.label(pos++);
-            if (key.empty()) return {};
-            auto comma = in.boundary(pos, close, ",");
-            if (!keys.empty()) { keys += ", "; values += ", "; }
-            keys += key;
-            values += comma == pos ? "NULL::VARCHAR" : in.join(pos, comma);
-            pos = comma + 1;
-        }
-        if (keys.empty()) return {};
-        options = ", map([" + keys + "], [" + values + "])";
-        pos = close + 1;
-    }
-    if (in.key(pos++) != "given" || pos >= end) return {};
-    auto first = pos;
-    Text state;
-    while (pos < end) {
-        auto comma = in.boundary(pos, end, ",");
-        if (comma == pos) return {};
-        auto as = in.boundary(pos, comma, "as");
-        if (as == pos || (as != comma && (as + 2 != comma || in.label(as + 1).empty()))) return {};
-        if (pos == first && comma == end) state = in.join(pos, as);
-        else {
-            if (as == comma || in.type(as + 1) == 2) return {};
-            if (!state.empty()) state += ", ";
-            state += in.tokens[as + 1].text + " := " + in.join(pos, as);
-        }
-        if (comma == end) break;
-        pos = comma + 1;
-        if (pos == end) return {};
-    }
-    if (pos != first) state = "struct_pack(" + state + ")";
-    if (use_amox) state = "amox_state(" + state + ")";
-    next = end + 1;
-    return in.key(start) + "(" + state + ", " + question + options + ")";
-}
+#include "grammar_decide.hpp"
 
-// DECIDE SQL asks the package for SQL text. Execution of DECIDE templates
-// and the dialect's DDL still require the private compiler.
-inline Reply compile_template(const Input &in) {
-    if (in.key(0) != "decide" || in.key(1) != "sql") return {};
-    if (in.key(2) == "(" && in.mate[2] + 1 == in.end && (in.key(3) == "select" || in.key(3) == "from"))
-        return "SELECT * FROM anofox_decide_compile_sql(" + literal(in.join(3, in.end - 1)) + ")";
-    if (in.type(2) != 2) return {};
-    Text args = in.tokens[2].text;
-    size_t pos = 3;
-    if (in.key(pos) == "with" && in.key(pos + 1) == "(") {
-        auto end = in.mate[pos + 1];
-        pos += 2;
-        if (pos == end) return {};
-        while (pos < end) {
-            if ((in.type(pos) != 1 && in.type(pos) != 5) ||
-                (in.key(pos + 1) != "=" && in.key(pos + 1) != ":=")) return {};
-            auto comma = in.boundary(pos + 2, end, ",");
-            if (comma <= pos + 2) return {};
-            args += ", " + in.tokens[pos].text + " := " + in.join(pos + 2, comma);
-            pos = comma + 1;
-        }
-    }
-    if (pos < in.end && (in.key(pos) == "select" || in.key(pos) == "from"))
-        args += ", template := " + literal(in.join(pos, in.end));
-    else if (pos != in.end) return {};
-    return "SELECT * FROM anofox_decide_sql(" + args + ")";
-}
-
-inline Reply lower(unsigned features, const Tokens &tokens) {
-    if (!features) return {};
-    Input in(tokens);
-    if (!in.end) return {};
-    if (features & decide_sql) return compile_template(in);
+// A grammar can accept a query as a SELECT atom. Only replace a whole
+// parenthesized atom, never an arbitrary prefix of a longer statement.
+inline Reply statement(unsigned features, const Input &in) {
+    if (features & decide_sql) return Decide{in}.statement();
     if (features & scenario) {
         if (auto sql = scenarios(in)) return sql;
     }
     if (features & semantic) {
         if (auto sql = metadata(in)) return sql;
     }
+    if (features & similarity) {
+        if (auto sql = Similarity{in, 0}.statement()) return sql;
+    }
     if (features & estimate) {
         size_t skip = in.key(0) == "estimate" ? 1 : in.key(0) == "explain" && in.key(1) == "rvbbit" ? 2 : 0;
-        if (skip && (in.key(skip) == "select" || in.key(skip) == "with" || in.key(skip) == "from"))
-            return "SELECT * FROM rvbbit.explain_cost(" + literal(in.join(skip, in.end)) + ")";
+        if (skip && in.query(skip)) return "SELECT * FROM rvbbit.explain_cost(" + literal(in.join(skip, in.end)) + ")";
     }
+    return {};
+}
+
+inline Reply table_clause(const Input &in, unsigned features, size_t start, size_t &next) {
+    auto source = in.atom(start);
+    if (source == start) return {};
+    auto pos = source;
+    auto clause = [](const Text &key) { return key == "decide" || key == "timestral_forecast" || key == "at"; };
+    if (in.key(pos) == "as") {
+        if (!in.word(pos + 1)) return {};
+        pos += 2;
+    } else if (in.word(pos) && !clause(in.key(pos))) ++pos;
+    if (in.key(pos) == "(" && pos != source) pos = in.mate[pos] + 1;
+    auto op = in.key(pos);
+    if (!clause(op) || in.key(pos + 1) != "(") return {};
+    auto end = in.mate[pos + 1];
+    next = end + 1;
+    if (op == "decide" && (features & (amox | onnx))) return decide_table(in, start, pos + 2, end, features & amox);
+    if (op == "timestral_forecast" && (features & forecast_call)) return forecast(in, start, pos + 2, end, true);
+    if (op != "at" || !(features & scenario) || in.key(pos + 2) != "scenario" ||
+        in.key(pos + 3) != "=>" || pos + 4 >= end || in.path(start) != source) return {};
+    auto sql = "scenario_table(" + literal(in.qualified(start, source)) + ", " + in.join(pos + 4, end) + ")";
+    if (source != pos) return sql + " " + in.join(source, pos);
+    if (in.key(next) == "as" || in.type(next) == 5) return sql;
+    return sql + " AS " + in.tokens[source - 1].text;
+}
+
+inline Reply lower(unsigned features, const Tokens &tokens) {
+    if (!features) return {};
+    Input in(tokens);
+    if (!in.end) return {};
+    if (features & interval) {
+        if (auto sql = tick(in)) return sql;
+    }
+    if (auto sql = statement(features, in)) return sql;
     Text out;
     size_t copied = 0;
-    for (size_t i = 0; i < in.end; ++i) {
-        if (!expression_start(in, i)) continue;
+    for (size_t i = 1; i < in.end; ++i) {
         auto word = in.key(i);
         size_t next = i;
         Reply replacement;
-        if (word == "semantic" && (features & semantic_case)) replacement = classify(in, i, next);
-        else if (word == "decide" && (features & decision) && in.type(i + 1) == 5 && in.key(i + 2) == "for") {
-            next = in.atom(i + 3);
-            if (next > i + 3)
-                replacement = "rvbbit.run_tree(" + in.label(i + 1) + ", " + in.join(i + 3, next) + ")";
-        } else if ((features & amox) && (word == "amox_yes_no" || word == "amox_choose"))
-            replacement = decide_call(in, i, next, true, word == "amox_choose");
-        else if ((features & onnx) && (word == "decision_yes_no" || word == "decision_choose"))
-            replacement = decide_call(in, i, next, false, word == "decision_choose");
-        else if (features & (predicates | relations | interval)) replacement = predicate(in, features, i, next);
+        if (word == "(" && (in.key(i + 1) == "show" || in.key(i + 1) == "describe" || in.key(i + 1) == "desc" ||
+                            in.key(i + 1) == "compare" || in.key(i + 1) == "in" || in.key(i + 1) == "diff" ||
+                            in.key(i + 1) == "preview" || in.key(i + 1) == "decide" || in.key(i + 1) == "similarity")) {
+            Tokens inner(tokens.begin() + i + 1, tokens.begin() + in.mate[i]);
+            if (auto sql = statement(features, Input(inner))) {
+                replacement = "(" + *sql + ")";
+                next = in.mate[i] + 1;
+            }
+        }
+        if (!replacement && (features & (amox | onnx | forecast_call | scenario)) &&
+            (in.key(i - 1) == "from" || in.key(i - 1) == "join"))
+            replacement = table_clause(in, features, i, next);
+        if (!replacement && expression_start(in, i)) {
+            if ((features & similarity) && word == "similarity") {
+                Similarity parser{in, i + 1};
+                replacement = parser.scalar();
+                next = parser.pos;
+            } else if ((features & forecast_call) && word == "timestral_forecast" && in.key(i + 1) == "(") {
+                next = in.mate[i + 1] + 1;
+                replacement = forecast(in, i, i + 2, next - 1, false);
+            } else if (word == "semantic" && (features & semantic_case)) replacement = classify(in, i, next);
+            else if (word == "decide" && (features & decision) && in.type(i + 1) == 5 && in.key(i + 2) == "for") {
+                next = in.until(i + 3, in.end, {",", ")", "]", "as", "from", "where", "group", "order", "having",
+                                                    "qualify", "limit", "union", "except", "intersect", "then", "else", "end"});
+                if (next > i + 3) replacement = "rvbbit.run_tree(" + in.label(i + 1) + ", " + in.join(i + 3, next) + ")";
+            } else if ((features & amox) && (word == "amox_yes_no" || word == "amox_choose"))
+                replacement = decide_call(in, i, next, true, word == "amox_choose");
+            else if ((features & onnx) && (word == "decision_yes_no" || word == "decision_choose"))
+                replacement = decide_call(in, i, next, false, word == "decision_choose");
+            else if (features & (predicates | relations)) replacement = predicate(in, features, i, next);
+        }
         if (!replacement) continue;
         out += in.join(copied, i) + " " + *replacement + " ";
         copied = next;

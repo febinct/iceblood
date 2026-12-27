@@ -4,6 +4,7 @@
 
 typedef struct {
     struct replacement *first, *last;
+    ib_duck_config *config;
     char name[32 + 2 * 256];
 } ib_duck_replacements;
 

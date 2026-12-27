@@ -56,7 +56,7 @@ priv const CALL_ERROR_BYTES: u64 = 512
 priv const FRAME_BYTES: u64 = CALL_BYTES + CALL_ERROR_BYTES + 8 // Keep state 16-byte aligned.
 priv const MAX_VALUE_BYTES: u64 = 512 * 1024 * 1024
 
-pub fn string_slot(kind: u64) -> bool { kind is 4 | 7 | 20 || kind == JSON || kind >= NESTED }
+pub fn string_slot(kind: u64) -> bool { kind is 4 | 7 | 20 | BIT | BIGNUM | JSON || kind >= NESTED }
 
 pub fn wide_slot(kind: u64) -> bool { kind is 21 | 22 | 23 || kind >> 16 == 1 }
 
@@ -148,6 +148,12 @@ pub fn result_word(kind: u64, bits: i64) -> i64 fails { Error } {
     }
     if kind == 14 && (bits < -2_147_483_647 || bits > 2_147_483_647) { fail .Message { what: "extension returned an out-of-range DATE" } }
     if kind == 15 && (bits < 0 || bits > 86_400_000_000) { fail .Message { what: "extension returned an out-of-range TIME" } }
+    if kind == TIME_NS && (bits < 0 || bits > 86_400_000_000_000) { fail .Message { what: "extension returned an out-of-range TIME_NS" } }
+    if kind == TIME_TZ {
+        let offset: i64 = 57_599 - bits % 131_072
+        let local: i64 = bits / 131_072 - 100_000_000_000 + offset * 1_000_000
+        if bits < 0 || offset < -57_599 || local < 0 || local > 86_400_000_000 { fail .Message { what: "extension returned an invalid TIME WITH TIME ZONE" } }
+    }
     if kind is TIMESTAMP_S | TIMESTAMP_MS && bits != std.i64.MAX && bits != 0 - std.i64.MAX {
         let unit: i64 = if kind == TIMESTAMP_S { 1_000_000 } else { 1_000 }
         if bits % unit != 0 { fail .Message { what: "extension returned a timestamp with excess precision" } }
@@ -213,6 +219,7 @@ priv fn read_result(v: NativeVector, count: u64) -> Column needs { CallApi, std.
             if s.size > MAX_VALUE_BYTES { fail .Message { what: "extension result string exceeds 512 MiB" } }
             let bytes: Vec<u8> = get_bytes(s.data, s.size)
             if v.kind == 4 && !std.bytes.is_valid_utf8(bytes) { fail .Message { what: "extension returned invalid UTF-8 for VARCHAR" } }
+            if v.kind is BIT | BIGNUM && !valid_digits(v.kind, bytes) { fail .Message { what: "extension returned an invalid BIT or BIGNUM" } }
             if v.kind == JSON && !valid_json(bytes) { fail .Message { what: "extension returned invalid JSON" } }
             out.texts.push(move bytes)
         } else if wide {
@@ -222,7 +229,7 @@ priv fn read_result(v: NativeVector, count: u64) -> Column needs { CallApi, std.
             out.high.push(w.hi)
         } else {
             let bits: i64 = if valid == 0 { 0 } else { at<i64>(v.data + i * 8).read() }
-            out.bits.push(result_word(v.kind, bits)?)
+            out.bits.push(if valid == 0 { 0 } else { result_word(v.kind, bits)? })
         }
     }
     out

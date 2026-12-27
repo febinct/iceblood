@@ -147,7 +147,11 @@ static void buffers(Module &m) {
     list.child = LogicalType(reinterpret_cast<TypeInfo *>(&entry));
     LogicalType type(reinterpret_cast<TypeInfo *>(&list));
     rejects([&] { read_type(m, &type); });
-    rejects([&] { table_parameter_type(m, entry.fields[0].second); });
+    // POINTER has a descriptor slot for package-owned calls, never a
+    // SQL value. Only the complete list of byte spans accepts input.
+    auto &ptr = entry.fields[0].second;
+    assert(table_parameter_type(m, ptr) == IB_BLOB && sql_alias(ptr) == "POINTER");
+    rejects([&] { read_type(m, &ptr); });
     auto tag = table_parameter_type(m, type);
     assert(tag == m.shape(IB_LIST, {{"", IB_BLOB}}));
     std::string packed;
@@ -160,6 +164,9 @@ static void buffers(Module &m) {
     uint8_t valid = 1;
     ib_string s{packed.data(), packed.size()};
     std::deque<std::string> owned;
+    rejects([&] { make_table_value(ptr, {IB_BLOB, &s, &valid}, owned); });
+    uint64_t number = 42;
+    rejects([&] { make_table_value(ptr, {IB_UBIGINT, &number, &valid}, owned); });
     auto value = make_table_value(type, {tag, &s, &valid}, owned);
     assert(value.type == type && value.children().size() == 2);
     auto &first = value.children().front().children();
@@ -245,6 +252,83 @@ static void structures(Module &m) {
     rejects([&] { m.shape(IB_UNION, {{"tag", IB_UTINYINT}, {"n", IB_INTEGER}}); });
 }
 
+static void templates(Module &m) {
+    struct Pattern {
+        Header header{12, template_id, 255};
+        std::string name;
+    } key, value;
+    key.name = "K";
+    value.name = "V";
+    LogicalType k(reinterpret_cast<TypeInfo *>(&key)), v(reinterpret_cast<TypeInfo *>(&value));
+    assert(!(k == v) && has_template(k) && parameter_type(m, k, false) == IB_ANY);
+    auto map = make_type(m, m.shape(IB_MAP, {{"", IB_INTEGER}, {"", IB_VARCHAR}}));
+    auto pattern = make_type(m, m.shape(IB_MAP, {{"", IB_INTEGER}, {"", IB_VARCHAR}}));
+    auto &entry = at<std::vector<std::pair<std::string, LogicalType>>>(pattern.child().info, 56);
+    entry.at(0).second = k;
+    entry.at(1).second = v;
+    assert(parameter_type(m, pattern, false) == IB_ANY_MAP);
+    auto args = bind_any(pattern, map);
+    assert(args == map);
+    TemplateTypes types;
+    bind_templates(types, pattern, args);
+    bind_templates(types, k, make_type(m, IB_INTEGER));
+    rejects([&] { bind_templates(types, k, make_type(m, IB_BIGINT)); });
+    auto result = make_type(m, m.shape(IB_LIST, {{"", IB_INTEGER}}));
+    at<LogicalType>(result.info, 56) = v;
+    assert(apply_templates(types, result).child().id() == 25);
+    assert(apply_templates(types, pattern) == map);
+    rejects([&] { apply_templates({}, result); });
+    rejects([&] { read_type(m, &result); });
+    key.name.clear();
+    rejects([&] { parameter_type(m, k, false); });
+}
+
+static void core_types(Module &m) {
+    auto bit = make_type(m, IB_BIT), big = make_type(m, IB_BIGNUM);
+    assert(bit.id() == bit_id && big.id() == bignum_id);
+    uint8_t valid[] = {1, 0};
+    ib_string digits{"00101", 5};
+    assert(make_value(bit, {IB_BIT, &digits, valid}).bytes() == std::string("\x03\xe5", 2));
+    assert(render_literal(make_value(bit, {IB_BIT, &digits, valid})) == "'00101'::BIT");
+    rejects([&] { bit_text("\x03\x05", 2); });
+    for (std::string value : {"0", "00000001", "100000001", "10000001111010101011101011011"})
+        assert(round_trip(m, bit, value) == value);
+    rejects([&] { round_trip(m, bit, "013"); });
+    std::string negative("\x7f\xff\xfd\xfe\xff", 5);
+    assert(round_trip(m, big, negative) == negative);
+    rejects([&] { round_trip(m, big, std::string("\x7f\xff\xfe\xff", 4)); });
+    auto nested = make_type(m, m.shape(IB_STRUCT, {{"b", IB_BIT}, {"t", IB_TIME_TZ}, {"n", IB_BIGNUM}}));
+    std::string packed;
+    put<uint8_t>(packed, 1);
+    put<uint32_t>(packed, 5);
+    packed += "00101";
+    put<uint8_t>(packed, 1);
+    auto noon = (43200000000LL - 3600000000LL + 100000000000LL) * 131072 + 53999;
+    put<int64_t>(packed, noon);
+    put<uint8_t>(packed, 1);
+    put<uint32_t>(packed, negative.size());
+    packed += negative;
+    assert(round_trip(m, nested, packed) == packed);
+    for (uint64_t tag : {IB_TIME_TZ, IB_TIME_NS}) {
+        int64_t values[]{tag == IB_TIME_TZ ? noon : 43200000000001LL, 0};
+        int64_t out[2]{};
+        uint8_t written[2]{};
+        ib_vector source{tag, values, valid}, target{tag, out, written};
+        Chunk input(m, &source, 1, 2);
+        if (tag == IB_TIME_TZ)
+            assert(chunk_value(input.chunk(), 0, 0).data.lo == ((43200000000ULL << 24) | 53999));
+        assert(render_scalar(chunk_value(input.chunk(), 0, 0)) ==
+               (tag == IB_TIME_TZ ? "12:00:00+01" : "12:00:00.000000001"));
+        ib_call call{};
+        call.count = 2;
+        call.out = &target;
+        input.copy(call, 2);
+        assert(written[0] && !written[1] && out[0] == values[0]);
+        values[0] = -1;
+        rejects([&] { make_value(m, source); });
+    }
+}
+
 int main() {
     Module m;
     auto null_type = sqlnull_type();
@@ -264,6 +348,8 @@ int main() {
     call.out = &output;
     rejects([&] { state.copy(call, 1); });
     assert(!valid[0]);
+    templates(m);
+    core_types(m);
     arrays(m);
     enums(m);
     variants(m);

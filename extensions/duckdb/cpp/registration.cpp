@@ -100,7 +100,7 @@ bool identifier(const std::string &name) {
 bool function_name(const std::string &name, bool scalar) {
     if (name.empty() || name.size() > 4095) return false;
     auto valid = [scalar](const std::string &part) {
-        return identifier(part) || (scalar && !part.empty() &&
+        return identifier(part) || (scalar && part == "!__postfix") || (scalar && !part.empty() &&
             part.find_first_not_of("+-*/<>=~!@#%^&|?") == std::string::npos &&
             part.find("--") == std::string::npos && part.find("/*") == std::string::npos &&
             part.find("*/") == std::string::npos);
@@ -451,7 +451,14 @@ Arguments::Arguments(Function &source, const ib_call &call) {
     if (!(source.desc.flags & IB_PARAMETERS)) {
         if (source.desc.kind == IB_SCALAR && call.argc != source.args.size())
             throw std::runtime_error("wrong C++ scalar argument count");
-        for (size_t i = 0; i < source.declared.size(); ++i) names.push_back(resolved_name(source, i));
+        for (size_t i = 0; i < source.declared.size(); ++i) {
+            names.push_back(resolved_name(source, i));
+            if (ib_any_parameter(source.args.at(i))) {
+                auto pattern = copy_type(source.declared[i]);
+                if (has_template(pattern))
+                    bind_templates(templates, pattern, argument_type(*source.module, source, i, call));
+            }
+        }
         return;
     }
     present = reinterpret_cast<const ib_call_with_types &>(call).present;
@@ -504,6 +511,7 @@ Arguments::Arguments(Function &source, const ib_call &call) {
             }
         } else {
             auto declaration = copy_type(fn.declared[i]);
+            if (ib_any_parameter(fn.args[i])) bind_templates(templates, declaration, type);
             if (declaration.id() == any_id && at<uint8_t>(declaration.info, 8))
                 constraints.emplace_back(names.size(), declaration);
             add(std::move(name), type, literal);

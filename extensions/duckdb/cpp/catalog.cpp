@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "aggregates.hpp"
 #include "profiling.hpp"
 #include "copy.hpp"
 #include "logging.hpp"
@@ -703,7 +704,11 @@ struct Schema {
         });
         if (current != entries.end()) {
             if (conflict == Conflict::ignore) return nullptr;
-            if (conflict == Conflict::error) throw std::runtime_error("C++ function already exists: " + name);
+            // Engine aggregates are lookup defaults. An extension may
+            // still register its own qualified aggregate (e.g. pkg.max).
+            // Keep detecting duplicate registrations between packages.
+            if (conflict == Conflict::error && !(kind == layout::aggregate && builtins.count(current->get())))
+                throw std::runtime_error("C++ function already exists: " + name);
             if ((*current)->entry.kind != kind)
                 throw std::runtime_error("conflicting C++ function kinds: " + name);
             if (conflict == Conflict::alter) {
@@ -1121,11 +1126,27 @@ void Schema::load_relations() {
     listed = true;
 }
 
+// Package binders ask for a collation even for a binary-comparable key.
+// Iceblood passes ordinary VARCHARs with binary comparison. For non-binary
+// physical representations report the key function to the package binder,
+// which may need to rewrite the argument or reject the call.
+using Collation = std::vector<std::string> (*)(void *, const LogicalType &, int);
+std::vector<std::string> collation_keys(void *, const LogicalType &type, int) {
+    switch (type.id()) {
+    case timetz_id: return {"timetz_byte_comparable"};
+    case bit_id: return {"bitstring_byte_comparable"};
+    case 27: return {"normalized_interval"};
+    case variant_id: return {"variant_comparator"};
+    default: return {};
+    }
+}
+
 template<size_t ConfigSize> struct Graph {
     Module *owner;
     Database<ConfigSize> database;
     // Function and hook destructors can still ask which packages are loaded.
     Extensions extensions;
+    std::vector<Collation> collations{collation_keys};
     Metrics metrics;
     ArrowRegistry arrow;
     Scheduler scheduler{&database};
@@ -1145,6 +1166,9 @@ template<size_t ConfigSize> struct Graph {
     explicit Graph(Module &module) : owner(&module), extensions(&database, module) {
         auto buffers = std::make_shared<Buffers>(&database);
         buffers->self = buffers;
+        // DatabaseInstance::GetBufferPool reads the configuration directly.
+        // It must observe the same charges as BufferManager::GetBufferPool.
+        database.buffer_pool = buffers->pool;
         database.buffer_manager = std::move(buffers);
         file_cache.buffers = database.buffer_manager.get();
         database.file_cache = &file_cache;
@@ -1153,6 +1177,7 @@ template<size_t ConfigSize> struct Graph {
         database.parser = parser.get();
         database.scheduler = &scheduler;
         database.types = &types;
+        database.collations = &collations;
         types.casts = &casts;
         casts.config = &database.replacement_lock;
         casts.fallback.bind = default_cast_binder(ConfigSize == 1680);
@@ -1236,6 +1261,8 @@ template<size_t ConfigSize> struct Graph {
         schema.builtin(layout::table, "read_csv", csv_functions());
         schema.builtin(layout::scalar, "/", {division_definition(false)});
         schema.builtin(layout::scalar, "//", {division_definition(true)});
+        for (const auto *name : {"max", "min", "any_value"})
+            schema.builtin(layout::aggregate, name, aggregate_definitions(name));
     }
 
     // Service constructors and their package callbacks borrow the database.
@@ -1259,8 +1286,14 @@ template<size_t ConfigSize> struct Graph {
 // the next entry point is allowed to mutate the same overload sets.
 void record_owners(Module &module, Catalog &catalog) {
     auto record = [&](Schema &schema) {
-        for (auto &fn : schema.entries)
-            for (auto &def : fn->overloads) schema.owners[&fn->entry].try_emplace(def, module.name);
+        for (auto &fn : schema.entries) {
+            auto host = schema.builtins.find(fn.get());
+            for (auto &def : fn->overloads) {
+                if (host != schema.builtins.end() &&
+                    std::find(host->second.begin(), host->second.end(), def) != host->second.end()) continue;
+                schema.owners[&fn->entry].try_emplace(def, module.name);
+            }
+        }
         for (auto kind : {layout::table, layout::scalar}) {
             for (auto &item : schema.direct_set(kind)->entries) {
                 auto &entry = *item.second;
@@ -1427,6 +1460,19 @@ std::shared_ptr<System> attachment(Module &module, const std::string &name, bool
 Module &connection_module(void *db) {
     if (!db) throw std::runtime_error("missing C++ database");
     return *at<Module *>(static_cast<unsigned char *>(db) - sizeof(Module *));
+}
+
+const LogicalType *registered_type(Module &module, const std::string &name) {
+    if (!module.db || !module.catalog) return nullptr;
+    auto &catalog = *static_cast<Catalog *>(databases(module).system->catalog);
+    if (auto *type = catalog.schema.types.lookup_type(name)) return type;
+    for (auto &schema : extension_schemas(module)) {
+        auto *entry = catalog.find(schema);
+        if (entry) {
+            if (auto *type = entry->types.lookup_type(name)) return type;
+        }
+    }
+    return nullptr;
 }
 
 std::shared_ptr<void> make_storage_database(Module &module, const std::string &name,

@@ -1,0 +1,122 @@
+namespace engine
+
+test "session foreign keys hold on both sides and roll back with the table" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        let _ = answered("attach ':memory:' as db", mut lake, pool)?
+        assert set_up("use db", mut lake)?
+        for s in [
+            "create table parent (i int primary key, j int, k varchar, unique(j,k))",
+            "create table child (id int primary key, x int constraint ref_p references parent, y int, z varchar, constraint ref_pair foreign key(y,z) references parent(j,k))",
+            "insert into parent values (1,2,'a'),(2,3,'b')",
+            "insert into child values (1,1,2,'a'),(2,null,99,null)",
+        ] { let _ = answered(s, mut lake, pool)? }
+        assert answered("select constraint_name, referenced_table, referenced_column_names from duckdb_constraints() where constraint_type='FOREIGN KEY' order by constraint_name", mut lake, pool)? == "ref_p,parent,[i];ref_pair,parent,[j, k]"
+        for s in [
+            "insert into child values (3,2,null,null),(4,9,null,null)", "update child set z='b' where id=1",
+            "insert into child values (1,9,null,null) on conflict (id) do update set x=excluded.x",
+            "merge into child using (values (3,9)) v(i,j) on id=i when not matched then insert (id,x) values (i,j)",
+            "delete from parent where i=1", "truncate parent", "update parent set j=7 where i=1",
+            "delete from parent", "update parent set i=4 where i=1",
+        ] {
+            let .Err(.Query { what, .. }) = try answered(s, mut lake, pool) else { assert false; continue }
+            assert what.contains("foreign key")
+        }
+        assert answered("select id,x,y,z from child order by id", mut lake, pool)? == "1,1,2,a;2,NULL,99,NULL"
+        assert answered("select i,j,k from parent order by i", mut lake, pool)? == "1,2,a;2,3,b"
+        for s in [
+            "create table bad(i int references parent(j))", "create table bad(i varchar references parent(i))",
+            "create table bad(i int references parent(j,k))", "drop table parent", "create or replace table parent(i int)",
+            "alter table parent drop constraint parent_i_pkey", "alter table child rename x to xx",
+        ] { assert (try answered(s, mut lake, pool)) is .Err(_) }
+        for s in ["begin", "alter table child drop constraint ref_p", "update child set x=90", "rollback"] {
+            let _ = answered(s, mut lake, pool)?
+        }
+        assert (try answered("update child set x=90", mut lake, pool)) is .Err(_)
+        let _ = answered("begin", mut lake, pool)?
+        let _ = answered("drop table child", mut lake, pool)?
+        let _ = answered("rollback", mut lake, pool)?
+        assert (try answered("drop table parent", mut lake, pool)) is .Err(_)
+        assert answered("delete from parent where i=2", mut lake, pool)? == "1"
+        let _ = answered("drop table child", mut lake, pool)?
+        let _ = answered("drop table parent", mut lake, pool)?
+    }
+}
+
+test "nested registration checks staged keys and publishes foreign keys and lookup indexes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        defer close_nested(key, pool)
+        start_nested(key, Lake.empty(), pool)?
+        assert nested_rows(key, "create schema if not exists s; create table if not exists s.models(id integer primary key); create table if not exists s.deployments(id integer primary key, model_id integer not null, created_at timestamp default current_timestamp, foreign key(model_id) references s.models(id)); create index if not exists by_model on s.deployments(model_id, created_at desc)", pool)? == ""
+        assert (try nested_rows(key, "create index search_idx on s.deployments using text(model_id)", pool)) is .Err(_)
+        assert nested_rows(key, "insert into s.models values (1); insert into s.deployments(id,model_id) values (1,1)", pool)? == "1"
+        assert (try nested_rows(key, "delete from s.models", pool)) is .Err(_)
+        assert (try nested_rows(key, "insert into s.models values (2); insert into s.deployments(id,model_id) values (2,9)", pool)) is .Err(_)
+        finish_nested_start(key, pool)?
+        let lake = Lake.start(Start { bare: true, nested: key })?
+        defer lake.close()
+        assert answered("select id from s.models", mut lake, pool)? == "1"
+        assert answered("select index_name from duckdb_indexes() where schema_name='s'", mut lake, pool)? == "by_model"
+        assert answered("select unique_constraint_name from information_schema.referential_constraints", mut lake, pool)? == "models_id_pkey"
+        assert (try answered("delete from s.models", mut lake, pool)) is .Err(_)
+        assert answered("delete from s.deployments", mut lake, pool)? == "1"
+        assert answered("delete from s.models", mut lake, pool)? == "1"
+    }
+}
+
+test "foreign keys prevent moving the main snapshot of either table" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        let _ = moved_with([
+            "attach ':memory:' as db", "use db", "create table p (i int primary key)", "insert into p values (1)",
+            "create table c (x int references p)", "insert into c values (1)",
+        ], mut lake, pool)?
+        let first = answered("select snapshot_id from p.snapshots", mut lake, pool)?
+        let old = answered("select snapshot_id from c.snapshots", mut lake, pool)?
+        assert answered("insert into p values (2)", mut lake, pool)? == "1"
+        assert answered("update c set x=2", mut lake, pool)? == "1"
+        assert failure("alter table p replace branch main as of version $first", mut lake, pool).contains("foreign key")
+        assert answered("delete from p where i=1", mut lake, pool)? == "1"
+        assert failure("alter table c create or replace branch main as of version $old", mut lake, pool).contains("foreign key")
+        assert answered("select i,x from p,c", mut lake, pool)? == "2,2"
+    }
+}
+
+test "copy, export and cascade order linked tables by dependency" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let dir = files_dir()
+        std.sys.Fs.make_dir_all("$dir/shared")?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        let lake = Lake.folder("$dir/shared")
+        defer lake.close()
+        let _ = moved_with([
+            "attach ':memory:' as src", "attach ':memory:' as dest", "attach ':memory:' as restored", "use src",
+            "create schema s", "create table s.a(i int)", "create table s.z(i int primary key)",
+            "create table s.b(i int primary key references s.z(i))", "create table s.c(i int references s.b(i))",
+            "insert into s.z values(7)", "insert into s.b values(7)", "insert into s.c values(7)",
+            "copy from database src to dest (schema)", "copy from database src to dest (data)",
+            "export database '$dir/out'", "use restored", "import database '$dir/out'",
+        ], mut lake, pool)?
+        for db in ["src","dest","restored"] {
+            assert moved_with(["use $db", "select i from s.c"], mut lake, pool)? == "7"
+            assert failure("delete from s.z", mut lake, pool).contains("foreign key")
+        }
+        assert failure("copy from database src to iceberg", mut lake, pool).contains("nothing was copied")
+        assert set_up("use iceberg", mut lake)?
+        assert failure("import database '$dir/out'", mut lake, pool).contains("nothing was imported")
+        assert !std.sys.Fs.exists("$dir/shared/s")?
+        assert moved_with(["use src", "drop schema s cascade", "select count(*) from duckdb_tables() where database_name='src'"], mut lake, pool)? == "0"
+        assert answered("select i from dest.s.c", mut lake, pool)? == "7"
+    }
+}

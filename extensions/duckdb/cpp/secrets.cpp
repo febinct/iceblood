@@ -66,7 +66,7 @@ struct SecretType {
 };
 struct SecretConfig {
     uint8_t persistence = 1; // temporary
-    String path, default_path, storage;
+    String path, default_path, storage = "local_file";
     bool persistent = false;
 };
 struct Secrets {
@@ -84,12 +84,25 @@ struct Secrets {
         throw std::runtime_error("persistent secrets are unavailable in Iceblood");
     }
     virtual ~Secrets() = default;
-    virtual void enable(bool on) { if (on) unavailable(); }
-    virtual void reset_enabled() {}
-    virtual bool enabled() { return false; }
-    virtual void set_storage(const String &) { unavailable(); }
-    virtual void reset_storage() {}
-    virtual String storage() { return {}; }
+    virtual void enable(bool on) = 0;
+    virtual void reset_enabled() = 0;
+    virtual bool enabled() {
+        std::lock_guard<std::mutex> guard(lock);
+        return config.persistent;
+    }
+    // Choosing a default backend does not install or authorize it. In
+    // particular, local_file names no built-in on-disk catalog here.
+    virtual void set_storage(const String &name) {
+        if (name.empty() || name.find('\0') != String::npos)
+            throw std::runtime_error("invalid default secret storage");
+        std::lock_guard<std::mutex> guard(lock);
+        config.storage = name;
+    }
+    virtual void reset_storage() { set_storage("local_file"); }
+    virtual String storage() {
+        std::lock_guard<std::mutex> guard(lock);
+        return config.storage;
+    }
     virtual void set_path(const String &) { unavailable(); }
     virtual void reset_path() {}
     virtual String path() { return {}; }
@@ -99,6 +112,19 @@ static_assert(sizeof(SecretConfig) == 112 && sizeof(Secrets) == 352);
 struct SessionSecrets : Secrets {
     using Secrets::Secrets;
     bool published = false;
+    bool authorized = false;
+    bool disabled = false;
+    void enable(bool on) override {
+        std::lock_guard<std::mutex> guard(lock);
+        if (on && !authorized) unavailable();
+        disabled = !on;
+        config.persistent = on;
+    }
+    void reset_enabled() override {
+        std::lock_guard<std::mutex> guard(lock);
+        disabled = false;
+        config.persistent = authorized;
+    }
 };
 
 }
@@ -451,6 +477,7 @@ String create(Module &m, Secrets &manager, const String &name, std::string_view 
     }
     auto &target = backend(manager, custom ? input.storage : "memory");
     if (target.durable() != (input.lifetime == 2)) invalid();
+    if (input.lifetime == 2 && !manager.enabled()) Secrets::unavailable();
     input.provider = fn->provider;
     check_metadata(name);
     check_metadata(input.type);
@@ -495,6 +522,10 @@ void make_secrets(Module &m) {
     m.secret_state = std::move(manager);
 }
 
+bool has_secret_provider(const Module &m) {
+    return m.secret_state && !std::static_pointer_cast<SessionSecrets>(m.secret_state)->functions.empty();
+}
+
 void publish_secrets(Module &m) {
     auto manager = std::static_pointer_cast<SessionSecrets>(m.secret_state);
     manager->published = true;
@@ -509,11 +540,13 @@ void publish_secrets(Module &m) {
             std::fprintf(stderr, "DuckDB disabled: %.200s: custom secret storage %.200s requires host permission\n",
                          m.name.c_str(), name.c_str());
         } else {
+            if (at<Backend>(it->second.get()).durable()) manager->authorized = true;
             ++it;
             continue;
         }
         it = manager->stores.erase(it);
     }
+    manager->config.persistent = manager->authorized && !manager->disabled;
     bool active = manager->stores.size() > 1;
     for (auto &type : manager->functions) {
         auto &providers = type.second.providers;
@@ -613,6 +646,15 @@ struct SecretManager {
     EXPORT static SecretManager &Get(DatabaseInstance &);
     EXPORT static SecretManager &Get(ClientContext &);
     EXPORT void LoadSecretStorage(unique_ptr<SecretStorage>);
+    EXPORT void SetEnablePersistentSecrets(bool);
+    EXPORT void ResetEnablePersistentSecrets();
+    EXPORT bool PersistentSecretsEnabled();
+    EXPORT void SetDefaultStorage(const std::string &);
+    EXPORT void ResetDefaultStorage();
+    EXPORT std::string DefaultStorage();
+    EXPORT void SetPersistentSecretPath(const std::string &);
+    EXPORT void ResetPersistentSecretPath();
+    EXPORT std::string PersistentSecretPath();
     EXPORT ibcpp::Result GetSecretByName(CatalogTransaction, const std::string &, const std::string &);
     EXPORT ibcpp::Match LookupSecret(CatalogTransaction, const std::string &, const std::string &);
     EXPORT std::vector<ibcpp::Entry> AllSecrets(CatalogTransaction);
@@ -655,6 +697,16 @@ ibcpp::Match SecretStorage::SelectBestMatch(SecretEntry &entry, const std::strin
 
 SecretManager &SecretManager::Get(DatabaseInstance &db) { return *ibcpp::at<SecretManager *>(&db, 96); }
 SecretManager &SecretManager::Get(ClientContext &client) { return Get(DatabaseInstance::GetDatabase(client)); }
+
+void SecretManager::SetEnablePersistentSecrets(bool on) { state().enable(on); }
+void SecretManager::ResetEnablePersistentSecrets() { state().reset_enabled(); }
+bool SecretManager::PersistentSecretsEnabled() { return state().enabled(); }
+void SecretManager::SetDefaultStorage(const std::string &name) { state().set_storage(name); }
+void SecretManager::ResetDefaultStorage() { state().reset_storage(); }
+std::string SecretManager::DefaultStorage() { return state().storage(); }
+void SecretManager::SetPersistentSecretPath(const std::string &path) { state().set_path(path); }
+void SecretManager::ResetPersistentSecretPath() { state().reset_path(); }
+std::string SecretManager::PersistentSecretPath() { return state().path(); }
 
 void SecretManager::LoadSecretStorage(unique_ptr<SecretStorage> storage) {
     ibcpp::Owned owned(storage.value.release());

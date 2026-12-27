@@ -4,6 +4,11 @@
 #include "constants.hpp"
 #include "context.hpp"
 #include "hooks.hpp"
+#include "engine_services.hpp"
+#include "logging.hpp"
+#include "vectors.hpp"
+#include <charconv>
+#include <unordered_set>
 #include "planning.hpp"
 #include "statements.hpp"
 #include "syntax.hpp"
@@ -239,5 +244,385 @@ std::optional<Text> bind_operator(Module &m, void *client, const ParserHook &hoo
     if (m.operators.empty()) return {};
     duckdb::ExtensionStatement statement(hook, sql);
     return bind_statement(m, client, statement);
+}
+}
+
+// A package can put a unary extension operator on a logical edge. Keep
+// CreatePlan, the physical operator and its local/global states together
+// in the worker. No pointers cross the wire, only edge paths and values.
+namespace ibcpp {
+namespace {
+[[noreturn]] void invalid_physical() {
+    throw std::runtime_error("unsupported C++ physical operator: expected a schema-preserving unary tap");
+}
+
+template<class F> F dispatch(void *object, size_t slot) {
+    return at<F>(at<void *>(object), slot * sizeof(void *));
+}
+
+struct ArenaBlock {
+    Allocator *heap;
+    uint8_t *data;
+    uint64_t bytes, used, size;
+    ArenaBlock *next, *previous;
+};
+struct Arena {
+    Allocator *heap = allocator();
+    uint64_t capacity = 2048;
+    ArenaBlock *head = nullptr, *tail = nullptr;
+    Allocator wrapper = *heap;
+    uint64_t bytes = 0;
+    ~Arena() {
+        while (head) {
+            auto *block = head;
+            head = block->next;
+            block->heap->free(block->heap->private_data, block->data, block->bytes);
+            ::operator delete(block);
+        }
+    }
+};
+static_assert(sizeof(Arena) == 72 && sizeof(ArenaBlock) == 56);
+
+struct PhysicalPlan {
+    Arena arena;
+    std::vector<void *> operators;
+    void *root = nullptr;
+
+    // Arena storage remains alive through every non-deleting destructor.
+    ~PhysicalPlan() {
+        for (auto *op : operators) dispatch<void (*)(void *)>(op, 0)(op);
+    }
+};
+struct ReferenceHash {
+    size_t operator()(void *p) const { return std::hash<void *>{}(p); }
+};
+struct Generator {
+    // No catalog dependencies, recursive or materialized CTEs are
+    // generated here. The only child is an already planned host edge.
+    std::unordered_map<uint64_t, void *> empty[7];
+    uint64_t delim = 0, depth = 0;
+    void *client;
+    PhysicalPlan *plan;
+    std::unordered_set<void *, ReferenceHash> non_repeatable;
+    Generator(void *client, PhysicalPlan &plan) : client(client), plan(&plan) {}
+};
+static_assert(sizeof(Generator) == 480 && sizeof(PhysicalPlan) == 104);
+
+struct InputEdge {
+    virtual ~InputEdge() = default;
+    virtual Text name() const { return "ICEBLOOD_INPUT"; }
+    Arena *arena;
+    void *head = nullptr, *tail = nullptr;
+    uint64_t children = 0;
+    uint8_t kind = 25; // CHUNK_SCAN
+    Types types;
+    uint64_t estimate;
+    void *sink = nullptr, *op = nullptr;
+    std::mutex lock;
+    explicit InputEdge(const Node &node)
+        : arena(nullptr), types(node.types), estimate(node.cardinality) {}
+};
+static_assert(sizeof(InputEdge) == 144);
+
+// A package carrying its own PhysicalPlanGenerator dispatches its
+// child through LogicalExtensionOperator::CreatePlan. Return the input
+// metadata and feed the corresponding batches from the host at Execute.
+struct LogicalInput {
+    uint8_t kind = 255;
+    std::vector<Owned> children, expressions;
+    Types types;
+    uint64_t cardinality;
+    bool estimated;
+    InputEdge &edge;
+    using Bindings = std::vector<std::pair<uint64_t, uint64_t>>;
+    Bindings columns;
+    LogicalInput(InputEdge &edge, const Node &child, Bindings columns)
+        : types(child.types), cardinality(child.cardinality), estimated(child.estimated),
+          edge(edge), columns(std::move(columns)) {}
+    virtual ~LogicalInput() = default;
+    virtual Text sql(void *, void *) { invalid_physical(); }
+    virtual Bindings bindings() { return columns; }
+    virtual uint64_t root_index() { invalid_physical(); }
+    virtual Text name() const { return edge.name(); }
+    virtual void params() const { invalid_physical(); }
+    virtual Text render(void *, void *) const { return name(); }
+    virtual void verify(void *) {}
+    virtual uint64_t estimate(void *) { return cardinality; }
+    virtual void serialize(void *) const { invalid_physical(); }
+    virtual Owned copy(void *) const { invalid_physical(); }
+    virtual bool require_optimizer() const { return false; }
+    virtual bool serializable() const { return false; }
+    virtual bool has_projection_map() const { return false; }
+    virtual std::vector<uint64_t> tables() const { return {}; }
+    virtual void resolve() { types = edge.types; }
+    virtual void *create(void *, Generator &) { return &edge; }
+};
+
+struct Execution {
+    struct Thread {
+        alignas(8) uint8_t profiler[104]{};
+        Shared logger;
+    };
+    void *client;
+    Thread *thread;
+    void *pipeline = nullptr;
+};
+
+struct Tap {
+    Owned logical;
+    InputEdge input;
+    PhysicalPlan plan;
+    void *op = nullptr;
+    Owned global, local;
+    bool done = false;
+
+    Tap(Owned wrapper, void *client, Node &child, LogicalInput::Bindings bindings)
+        : logical(std::move(wrapper)), input(child) {
+        input.arena = &plan.arena;
+        auto &op_node = at<Node>(logical.get());
+        auto *source = new LogicalInput(input, child, std::move(bindings));
+        op_node.children.front().reset(source);
+        Generator gen(client, plan);
+        using Create = void *(*)(void *, void *, Generator &);
+        op = dispatch<Create>(logical.get(), 17)(logical.get(), client, gen);
+        if (!op || plan.operators.size() != 1 || plan.operators.front() != op ||
+            op_node.children.size() != 1 || op_node.children.front().get() != source || at<Types>(op, 48) != input.types ||
+            at<uint64_t>(op, 32) != 1 || !at<void *>(op, 16) || at<void *>(at<void *>(op, 16), 8) != &input)
+            invalid_physical();
+        // Reject operators requiring a second pipeline, buffering,
+        // reordering, or a source/sink lifecycle.
+        for (auto slot : {19, 20, 27, 44})
+            if (dispatch<bool (*)(void *)>(op, slot)(op)) invalid_physical();
+        if (dispatch<uint8_t (*)(void *)>(op, 21)(op) != 1) invalid_physical();
+    }
+
+    void open(Execution &exec) {
+        if (local || done) invalid_physical();
+        global = dispatch<Owned (*)(void *, void *)>(op, 10)(op, exec.client);
+        local = dispatch<Owned (*)(void *, Execution &)>(op, 9)(op, exec);
+        if (!global || !local) invalid_physical();
+    }
+
+    void finish(Execution &exec) {
+        if (!local || done) invalid_physical();
+        dispatch<void (*)(void *, void *, Execution &)>(local.get(), 2)(local.get(), op, exec);
+        done = true;
+        local.reset();
+        global.reset();
+    }
+
+    void execute(Module &, Execution &, std::string_view);
+};
+
+uint64_t integer(std::string_view token) {
+    uint64_t value;
+    auto parsed = std::from_chars(token.data(), token.data() + token.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != token.data() + token.size()) invalid_physical();
+    return value;
+}
+
+void Tap::execute(Module &m, Execution &exec, std::string_view data) {
+    if (!local || done) invalid_physical();
+    auto field = [&] {
+        auto newline = data.find('\n');
+        if (newline == data.npos) invalid_physical();
+        auto token = data.substr(0, newline);
+        data.remove_prefix(newline + 1);
+        return token;
+    };
+    auto rows = integer(field());
+    if (!rows || rows > 2048 || input.types.size() > 4096) invalid_physical();
+    std::vector<uint64_t> tags(input.types.size());
+    Chunk in(m, tags, rows, &input.types), out(m, tags, 0, &input.types);
+    auto original = data;
+    for (size_t i = 0; i < input.types.size(); ++i) {
+        auto tag = integer(field());
+        if (!(make_type(m, tag) == input.types[i])) invalid_physical();
+        for (size_t j = 0; j < rows; ++j)
+            set_vector_value(in.vector(i), j, physical_literal(m, tag, field()));
+    }
+    if (!data.empty()) invalid_physical();
+    using Execute = uint8_t (*)(void *, Execution &, void *, void *, void *, void *);
+    auto status = dispatch<Execute>(op, 12)(op, exec, in.chunk(), out.chunk(), global.get(), local.get());
+    if (status || out.size() != rows)
+        throw std::runtime_error("C++ tap changed cardinality or requested another batch");
+    // Comparing to the original wire values also catches an in-place
+    // modification if the package returned a reference to its input.
+    data = original;
+    for (size_t i = 0; i < input.types.size(); ++i) {
+        auto tag = integer(field());
+        for (size_t j = 0; j < rows; ++j) {
+            auto value = chunk_value(out.chunk(), i, j);
+            if (!(value.type == input.types[i]) || !same_literal(value, physical_literal(m, tag, field())))
+                throw std::runtime_error("C++ tap changed a column value");
+        }
+    }
+}
+
+struct OperatorQuery {
+    Shared client;
+    // QueryBegin reads the same active statement prefix used by renderers.
+    struct Active {
+        Text sql;
+        Shared prepared;
+        void *executor = nullptr, *progress = nullptr;
+        bool collected = false;
+        Shared format;
+        uint8_t lifetime = 0;
+        bool started = true;
+        void *handle = nullptr;
+        bool submitting = false, outside = false;
+        void *result = nullptr;
+        std::vector<void *> statements;
+        uint64_t next = 0;
+    } active;
+    void *&slot;
+    Shared scope;
+    OperatorQuery(Module &m, void *p, Text sql)
+        : client(at<std::weak_ptr<void>>(p).lock()), slot(at<void *>(p, m.version == "v2.0.0" ? 760 : 784)) {
+        if (!client || slot) invalid_physical();
+        active.sql = std::move(sql);
+        slot = &active;
+        try {
+            scope = begin_callback_query(m, p);
+        } catch (...) {
+            slot = nullptr;
+            throw;
+        }
+    }
+    ~OperatorQuery() {
+        scope.reset();
+        slot = nullptr;
+    }
+};
+
+struct OperatorRun {
+    Shared client;
+    std::shared_ptr<OperatorQuery> query;
+    Execution::Thread thread;
+    Execution exec;
+    std::map<Text, std::unique_ptr<Tap>> taps;
+    bool started = false;
+    explicit OperatorRun(void *p) : client(at<std::weak_ptr<void>>(p).lock()), exec{p, &thread} {}
+    ~OperatorRun() {
+        if (query && query->scope) fail_callback_query(query->scope, "extension operator execution abandoned");
+    }
+
+    void collect(Owned &ptr, const Text &path) {
+        if (!ptr) return;
+        if (path.size() > 129) invalid_physical();
+        auto &node = at<Node>(ptr.get());
+        if (node.kind == 255) {
+            if (node.children.size() != 1 || !node.children[0] || !node.expressions.empty() ||
+                taps.size() >= 4096) invalid_physical();
+            auto &child = at<Node>(node.children[0].get());
+            if (child.kind == 255) invalid_physical();
+            // This explicit opt-in permits standard traversal and binding
+            // checks. An opaque logical operator may own a separate tree.
+            auto *id = dispatch<const Text *(*)(void *)>(ptr.get(), 18)(ptr.get());
+            if (!id || id->empty()) invalid_physical();
+            if (node.types.empty()) dispatch<void (*)(void *)>(ptr.get(), 16)(ptr.get());
+            using Get = LogicalInput::Bindings (*)(void *);
+            auto bindings = dispatch<Get>(&child, 3)(&child);
+            if (node.types != child.types || bindings.size() != child.types.size() ||
+                dispatch<Get>(ptr.get(), 3)(ptr.get()) != bindings) invalid_physical();
+            Owned wrapper = std::move(ptr);
+            ptr = std::move(node.children.front());
+            taps.emplace(path, std::make_unique<Tap>(std::move(wrapper), exec.client, child, std::move(bindings)));
+        }
+        auto &children = at<Node>(ptr.get()).children;
+        for (size_t i = 0; i < children.size(); ++i) collect(children[i], path + std::to_string(i));
+    }
+};
+
+struct PhysicalService {
+    Text sql, action;
+    uint64_t generation = 0;
+    std::weak_ptr<OperatorQuery> planning;
+    std::unique_ptr<OperatorRun> active;
+};
+
+PhysicalService &physical(Module &m) {
+    if (!m.physical_state) m.physical_state = std::make_shared<PhysicalService>();
+    return at<PhysicalService>(m.physical_state.get());
+}
+}
+
+void remember_operator_query(Module &m, const Text &sql) {
+    auto &state = physical(m);
+    // A prepared plan may have been abandoned without executing. Keep
+    // at most one pending physical pipeline per worker.
+    state.active.reset();
+    state.sql = sql;
+}
+
+Shared operator_query_scope(Module &m, void *client, const Text &action) {
+    auto &state = physical(m);
+    state.action = action;
+    state.planning.reset();
+    if (action != "optimize" || !m.files || state.sql.empty()) return {};
+    Value mode;
+    if (lookup_setting(m, "query_flow_mode", mode, client) == 3 || mode.is_null ||
+        mode.type.id() != 25 || mode.bytes() == "off") return {};
+    // A profile renderer already owns the active query and its events.
+    if (at<void *>(client, m.version == "v2.0.0" ? 760 : 784)) return {};
+    auto owner = std::make_shared<OperatorQuery>(m, client, state.sql);
+    state.planning = owner;
+    return owner;
+}
+
+void reject_nested_operator(void *p) {
+    if (p && at<Node>(p).kind == 255) invalid_physical();
+}
+
+const Owned &physical_root(Module &m, void *client, Text &result, Owned &plan, const void *expected) {
+    auto &state = physical(m);
+    auto run = std::make_unique<OperatorRun>(client);
+    run->collect(plan, "r");
+    if (run->taps.empty()) return plan;
+    if (state.action != "optimize" || !run->client || plan.get() != expected) invalid_physical();
+    run->query = state.planning.lock();
+    run->thread.logger = make_logger(m, true, run->client);
+    state.active = std::move(run);
+    Text header = "^" + std::to_string(++state.generation);
+    for (auto &item : state.active->taps) header += ":" + item.first;
+    result.insert(0, header + "\n");
+    return plan;
+}
+
+std::optional<Text> run_physical(Module &m, const Text &key, const Text &payload) {
+    auto &state = physical(m);
+    auto colon = key.find(':');
+    if (!state.active || colon == key.npos || integer(std::string_view(key).substr(0, colon)) != state.generation)
+        throw std::runtime_error("expired C++ physical operator plan");
+    auto &run = *state.active;
+    auto cmd = key.substr(colon + 1);
+    try {
+        if (cmd == "abort") {
+            state.active.reset();
+        } else if (cmd == "begin") {
+            if (run.started) invalid_physical();
+            run.started = true;
+            for (auto &entry : run.taps) entry.second->open(run.exec);
+        } else if (cmd == "finish") {
+            if (!run.started) invalid_physical();
+            for (auto &entry : run.taps) if (!entry.second->done) invalid_physical();
+            run.taps.clear();
+            if (run.query) {
+                end_callback_query(run.query->scope, nullptr);
+                run.query->scope.reset();
+            }
+            state.active.reset();
+        } else {
+            auto it = run.taps.find(cmd);
+            if (!run.started || it == run.taps.end()) invalid_physical();
+            if (payload.empty()) it->second->finish(run.exec);
+            else it->second->execute(m, run.exec, payload);
+        }
+        return "ok";
+    } catch (...) {
+        state.active.reset();
+        throw;
+    }
 }
 }

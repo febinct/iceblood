@@ -1,5 +1,6 @@
 // Exercise registration through the public entry point with the package ABI.
 #include "catalog.hpp"
+#include "aliases.hpp"
 #include "context.hpp"
 #include "types.hpp"
 #include "vectors.hpp"
@@ -25,6 +26,7 @@ struct CreateType {
     std::string padding;
     LogicalType type;
     void *query = nullptr;
+    TypeConstructors constructors;
 };
 static_assert(offsetof(CreateType, path) == 264);
 
@@ -308,6 +310,101 @@ template<bool patch> void shared_catalog() {
     fails([&] { load_catalog(m, declarations<patch>); }, "read-only");
 }
 
+template<bool patch> void copy_aggregates(void *loader) {
+    auto *db = at<void *>(loader);
+    auto &module = connection_module(db);
+    auto *manager = at<void *>(db, patch ? 1712 : 1656);
+    auto *catalog = at<void *>(at<void *>(manager, 8), 392);
+    using Find = void *(*)(void *, Transaction, const Lookup &, uint8_t);
+    auto *schema = method<Find>(catalog, 9)(catalog, {}, {2, {"main"}}, 0);
+    using Create = void *(*)(void *, Transaction, Registration &);
+    using Get = void *(*)(void *, Transaction, const Lookup &);
+    auto create = method<Create>(schema, patch ? 22 : 21);
+    auto get = method<Get>(schema, patch ? 32 : 31);
+    for (std::string name : {"max", "min", "any_value"}) {
+        auto source = module.loading_dependency ? name : "dep_" + name;
+        auto *entry = get(schema, {}, {26, {source}});
+        assert(entry && at<uint8_t>(entry, 16) == 27 && entry == get(schema, {}, {27, {source}}));
+        assert(!get(schema, {}, {25, {source}}));
+        assert(at<std::string>(entry, 72) == (module.loading_dependency ? "" : "dep"));
+        Registration info;
+        info.kind = 27;
+        info.path.back() = module.name + "_" + name;
+        info.defs = at<Definitions>(entry, 416);
+        assert(info.defs.size() == 2 && create(schema, {}, info));
+        if (!module.loading_dependency && name == "max") {
+            // A separate qualified overload must not collide with the
+            // engine fallback. Only the first package may register it.
+            info.path.back() = "max";
+            auto *owned = create(schema, {}, info);
+            assert(owned && at<std::string>(owned, 72) == "parent");
+            fails([&] { create(schema, {}, info); }, "already exists");
+        }
+    }
+}
+
+template<bool patch> void aggregate_catalog() {
+    Module m;
+    m.version = patch ? "v2.0.1" : "v2.0.0";
+    m.name = "dep";
+    m.loading_dependency = true;
+    load_catalog(m, copy_aggregates<patch>);
+    assert(m.functions.empty());
+    m.name = "parent";
+    m.loading_dependency = false;
+    load_catalog(m, copy_aggregates<patch>);
+    assert(m.functions.size() == 14);
+    int executed = 0;
+    for (const auto &fn : m.functions) {
+        const auto &f = fn->desc;
+        const bool dependency = fn->name.find("dep_") == 0;
+        assert(f.kind == IB_AGGREGATE && f.flags & IB_RESOLVE_SCALAR);
+        assert(bool(f.flags & IB_REGISTRATION_OWNER) == dependency);
+        assert(f.name == (dependency ? "dep:" : "") + fn->name);
+        if (fn->name == "max") {
+            assert(f.flags & IB_QUALIFY_ON_CONFLICT);
+            continue;
+        }
+        if (f.argc != 1 || f.args[0] != IB_ANY) continue;
+        // Keep both groups alive through combine. Ignore NULLs and compare
+        // signed INTEGERs at their real width, including negative values.
+        ib_call_with_types frame{};
+        auto &call = frame.base;
+        char error[IB_ERROR_SIZE]{};
+        int64_t data[]{17, 2, -7}, answer = 0;
+        uint8_t valid[]{0, 1, 1}, present = 0;
+        ib_vector arg{IB_INTEGER, data, valid}, out{IB_INTEGER, &answer, &present};
+        call.error = error;
+        call.user = fn.get();
+        call.argc = frame.present = 1;
+        call.args = &arg;
+        std::vector<std::max_align_t> left(1 + f.state_size / sizeof(std::max_align_t)), right(left.size());
+        call.state = left.data();
+        assert(f.init(&call));
+        call.count = 3;
+        assert(f.update(&call));
+        call.state = right.data();
+        assert(f.init(&call));
+        valid[0] = 1;
+        assert(f.update(&call));
+        call.state = left.data();
+        call.other = right.data();
+        assert(f.combine(&call));
+        call.other = nullptr;
+        call.count = 1;
+        call.out = &out;
+        assert(f.finalize(&call) && present);
+        assert(answer == (fn->name.find("_max") != std::string::npos ? 17 :
+                          fn->name.find("_min") != std::string::npos ? -7 : 2));
+        if (call.release) call.release(call.owner);
+        assert(f.destroy(&call));
+        call.state = right.data();
+        assert(f.destroy(&call));
+        ++executed;
+    }
+    assert(executed == 6);
+}
+
 int live_coordinates;
 struct Coordinate {
     virtual ~Coordinate() { --live_coordinates; }
@@ -395,6 +492,23 @@ template<bool patch> void install(void *loader) {
     using Create = void *(*)(void *, Transaction, CreateType &);
     auto create_type = method<Create>(schema, patch ? 31 : 30);
     assert(!create_type(schema, {}, type));
+    auto &module = connection_module(db);
+    assert(!registered_type(module, "custom"));
+    using Collation = std::vector<std::string> (*)(void *, const LogicalType &, int);
+    auto *collations = at<std::vector<Collation> *>(db, patch ? 1640 : 1584);
+    assert(collations && collations->size() == 1);
+    assert(collations->front()(nullptr, make_type(module, IB_INTEGER), 0).empty());
+    assert(collations->front()(nullptr, make_type(module, IB_VARCHAR), 0).empty());
+    assert(collations->front()(nullptr, make_type(module, IB_INTERVAL), 0) ==
+           std::vector<std::string>{"normalized_interval"});
+    type.type = make_type(module, IB_INTEGER);
+    assert(create_type(schema, {}, type));
+    auto *original = registered_type(module, "CUSTOM");
+    assert(original && *original == type.type);
+    type.type = make_type(module, IB_BIGINT);
+    at<uint8_t>(&type, 10) = 2; // REPLACE
+    assert(create_type(schema, {}, type));
+    assert(*registered_type(module, "custom") == type.type && original->id() == 13);
 
     struct Setting { bool changed; Value value; };
     auto &settings = at<std::vector<Setting>>(db, patch ? 1336 : 1280);
@@ -746,6 +860,8 @@ int main() {
     check(true);
     shared_catalog<false>();
     shared_catalog<true>();
+    aggregate_catalog<false>();
+    aggregate_catalog<true>();
     cast_values<OldCast>(false);
     cast_values<NewCast>(true);
     user_catalog(false);

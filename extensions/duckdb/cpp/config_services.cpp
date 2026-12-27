@@ -1,6 +1,7 @@
 #include "config_services.hpp"
 #include "profiling.hpp"
 #include "catalog.hpp"
+#include "hooks.hpp"
 #include "http.hpp"
 #include "planning.hpp"
 #include "operator.hpp"
@@ -28,10 +29,70 @@ struct IndexType {
     Method plan, create;
 };
 struct Indexes {
+    // The package can insert nodes through its own IndexTypeSet methods.
+    // Identifier's tree order folds to upper case, including around '_'.
+    struct Less {
+        bool operator()(const String &a, const String &b) const {
+            auto upper = [](unsigned char c) { return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c; };
+            return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
+                [&](char x, char y) { return upper(x) < upper(y); });
+        }
+    };
     std::mutex lock;
-    std::map<String, IndexType> types;
+    std::map<String, IndexType, Less> types;
+    std::map<String, String, Less> owners;
+
+    IndexType *find(const String &name) {
+        std::lock_guard<std::mutex> guard(lock);
+        auto it = types.find(name);
+        return it == types.end() ? nullptr : &it->second;
+    }
+    void add(const IndexType &type) {
+        if (type.name.empty() || type.name.size() >= 4096 || type.name.find('\0') != String::npos)
+            throw std::runtime_error("invalid index type name");
+        std::lock_guard<std::mutex> guard(lock);
+        if (!types.emplace(type.name, type).second)
+            throw std::runtime_error("duplicate index type " + type.name);
+    }
+    void record(const String &owner) {
+        std::lock_guard<std::mutex> guard(lock);
+        for (auto &type : types) owners.try_emplace(type.first, owner);
+    }
 };
 static_assert(sizeof(IndexType) == 120 && offsetof(IndexType, info) == 88);
+
+Indexes &indexes(Module &m) {
+    return *at<Indexes *>(m.db, m.version == "v2.0.0" ? 1592 : 1648);
+}
+
+// Both native creation paths require a DuckTableEntry, including when
+// create_plan replaces the default physical builder. Catalog table entries
+// supplied by Iceblood have no DataTable, TableIOManager or row-group ids.
+String index_requirement(const IndexType &type) {
+    if (type.plan) return "the physical index plan requires native DuckDB table storage";
+    if (type.build[0] && type.build[2] && type.build[3] && type.build[4] && type.build[5] && type.build[6])
+        return "the index builder requires native DuckDB table storage";
+    if (type.create) return "the index can be restored only from native DuckDB table storage";
+    return "incomplete index build callbacks";
+}
+
+void publish_indexes(Module &m, Indexes &registry) {
+    {
+        std::lock_guard<std::mutex> guard(registry.lock);
+        if (registry.types.empty()) return;
+        for (auto &[key, type] : registry.types) {
+            auto it = registry.owners.find(key);
+            RegistrationOwner owner(m, it == registry.owners.end() ? m.name : it->second);
+            m.skip(key, index_requirement(type));
+        }
+    }
+    add_hook(m, "index", [&registry](const auto &action, const auto &key, const auto &) -> std::optional<String> {
+        if (action != "create") throw std::runtime_error("unknown index operation");
+        auto *type = registry.find(key);
+        if (!type) return std::nullopt;
+        return index_requirement(*type);
+    });
+}
 
 // Packages run the transport manager's nonvirtual code. They insert pool
 // buckets directly into this map, and may leave reusable clients here until
@@ -275,8 +336,7 @@ void check_config_services(Module &m, void *services) {
         publish_profiling(m, hooks.profilers);
     });
     publish_secrets(m);
-    if (!s.indexes.types.empty())
-        m.skip(m.name, "custom index types are unavailable in Iceblood SQL");
+    publish_indexes(m, s.indexes);
 }
 
 uint64_t private_query_attempts() {
@@ -313,6 +373,7 @@ void run_load_hooks(Module &m, const std::function<void()> &load) {
         notify(4);
         load();
         notify(5); // Includes callbacks registered by this entry point.
+        indexes(m).record(m.owner());
     } catch (...) {
         // Finish publishes metadata before calling loaded observers. A
         // rejecting observer must leave only earlier dependencies loaded.
@@ -546,12 +607,18 @@ struct ExtensionOption : ibcpp::Option {};
 enum class SetScope : uint8_t;
 using Setter = void (*)(ClientContext &, SetScope, Value &);
 struct ExtensionCallbackManager;
+struct IndexType;
+struct IndexTypeSet {
+    EXPORT IndexType *FindByName(const std::string &);
+    EXPORT void RegisterIndexType(const IndexType &);
+};
 
 struct DBConfig {
     EXPORT static DBConfig &GetConfig(DatabaseInstance &);
     EXPORT static DBConfig &GetConfig(ClientContext &);
     EXPORT static const DBConfig &GetConfig(const DatabaseInstance &);
     EXPORT static const DBConfig &GetConfig(const ClientContext &);
+    EXPORT IndexTypeSet &GetIndexTypes();
     EXPORT ExtensionCallbackManager &GetCallbackManager();
     EXPORT const ExtensionCallbackManager &GetCallbackManager() const;
     EXPORT void AddExtensionOption(const Identifier &, ExtensionOption);
@@ -572,6 +639,16 @@ DBConfig &DBConfig::GetConfig(ClientContext &client) {
 }
 const DBConfig &DBConfig::GetConfig(const DatabaseInstance &db) { return GetConfig(const_cast<DatabaseInstance &>(db)); }
 const DBConfig &DBConfig::GetConfig(const ClientContext &client) { return GetConfig(const_cast<ClientContext &>(client)); }
+
+IndexTypeSet &DBConfig::GetIndexTypes() {
+    return ibcpp::at<IndexTypeSet>(&ibcpp::indexes(module()));
+}
+IndexType *IndexTypeSet::FindByName(const std::string &name) {
+    return reinterpret_cast<IndexType *>(ibcpp::at<ibcpp::Indexes>(this).find(name));
+}
+void IndexTypeSet::RegisterIndexType(const IndexType &type) {
+    ibcpp::at<ibcpp::Indexes>(this).add(ibcpp::at<ibcpp::IndexType>(&type));
+}
 
 void DBConfig::AddExtensionOption(const Identifier &key, ExtensionOption option) {
     ibcpp::add_setting(module(), ibcpp::at<std::string>(&key), std::move(option));

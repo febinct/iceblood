@@ -15,7 +15,7 @@ pub fn extension_conflict(name: str, table: Option<bool> = .None) -> bool {
     // These have a separate typed dispatch path that keeps built-in
     // operators available alongside extension overloads.
     if n is "<->" | "<=>" | "&&" | "^@" | "**" | "^" | "&" | "|" | "<<" | ">>" { return false }
-    if n == COLLATE_NAME || n == "bignum_of_all" { return true }
+    if n == COLLATE_NAME || n == "bignum_of_all" || n == "!__postfix" { return true }
     for item in functions() { if same_name(n, item) { return true } }
     if shape_called(n, 0, .Null) is .Some(_) || macro_named(n) is .Some(_) || list_statistic(n) is .Some(_) || metric_named(n) is .Some(_) { return true }
     if is_aggregate(sql.Call { name: n.clone(), at: 0, args: [] }) || is_user(n) || sql.takes_lambda(n) { return true }
@@ -154,13 +154,15 @@ priv fn wildcard_cost(b: Binder, t: exec.Type, kind: u64, wildcard: u64) -> Opti
         return .Some(wildcard)
     }
     if t == .Null { return .Some(1u64 << 32) }
+    if kind == extension.ANY_DECIMAL { return if t is .Decimal { .. } { .Some(wildcard / 2) } else { .None } }
     let .Nested(k) = t else { return .None }
     let parts: [tabular.Part] = b.shapes[k.to_u64()][..]
     if parts.len() == 0 { return .None }
     let matches = match parts[0].form {
         .List => kind == extension.ANY_LIST,
         .Map => kind == extension.ANY_MAP,
-        .Struct => kind == extension.ANY_STRUCT && !tabular.is_union(parts, 0) && !tabular.is_tuple(parts, 0),
+        .Struct if tabular.is_union(parts, 0) => kind == extension.ANY_UNION,
+        .Struct => kind == extension.ANY_STRUCT && !tabular.is_tuple(parts, 0),
         _ => false,
     }
     if matches { .Some(wildcard / 2) } else { .None }
@@ -170,14 +172,23 @@ priv fn wildcard_cost(b: Binder, t: exec.Type, kind: u64, wildcard: u64) -> Opti
 priv fn wildcard_null(mut b: Binder, kind: u64) -> exec.Type fails { exec.Error } {
     if kind == extension.ANY || extension.scored_any(kind) { return .Whole(.I32) }
     if kind == extension.STRING_LITERAL { return .Text }
+    if kind == extension.ANY_DECIMAL { return .Decimal { precision: 18, scale: 3 } }
     if kind == extension.ANY_LIST { return list_type(mut b, .Whole(.I32))? }
     let child = parts_for(b, .Whole(.I32))?
+    if kind == extension.ANY_UNION {
+        let tag = parts_for(b, .Int)?
+        return whole_type(mut b, struct_parts(["", "value"], [move tag, move child]))
+    }
     if kind == extension.ANY_MAP {
         let parts = struct_parts(["key", "value"], [child.clone(), move child])
         parts[0].form = .Map
         return whole_type(mut b, parts)
     }
     whole_type(mut b, struct_parts(["value"], [move child]))
+}
+
+priv fn table_pointer_argument(f: extension.Function, slot: u64) -> bool {
+    f.is_table() && f.args[slot] == 7 && f.arg_alias(slot) == "POINTER"
 }
 
 priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, names: Vec<str>) -> Option<u64> {
@@ -189,6 +200,9 @@ priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, nam
     for i in 0..args.len() {
         let j = extension_declaration(f, slots.width, slots.slots[i])
         let kind: u64 = f.args[j]
+        // POINTER is a descriptor for a package-owned argument. Never
+        // let SQL literals (including NULL) compete for that overload.
+        if table_pointer_argument(f, j) { return .None }
         // Keyword options are not positional overload discriminators.
         // The selected descriptor casts their values explicitly below.
         if f.is_option(j) && !extension.any_parameter(kind) {

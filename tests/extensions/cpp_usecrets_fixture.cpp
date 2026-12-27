@@ -122,6 +122,16 @@ struct CatalogTransaction {
 template<class T, class D = std::default_delete<T>, bool = true> struct unique_ptr { std::unique_ptr<T, D> value; };
 
 struct SecretManager {
+    virtual ~SecretManager() = default;
+    virtual void SetEnablePersistentSecrets(bool) = 0;
+    virtual void ResetEnablePersistentSecrets() = 0;
+    virtual bool PersistentSecretsEnabled() = 0;
+    virtual void SetDefaultStorage(const Text &) = 0;
+    virtual void ResetDefaultStorage() = 0;
+    virtual Text DefaultStorage() = 0;
+    virtual void SetPersistentSecretPath(const Text &) = 0;
+    virtual void ResetPersistentSecretPath() = 0;
+    virtual Text PersistentSecretPath() = 0;
     static SecretManager &Get(DatabaseInstance &);
     static SecretManager &Get(ClientContext &);
     void LoadSecretStorage(unique_ptr<struct SecretStorage>);
@@ -220,6 +230,11 @@ std::unique_ptr<Object> discover(void *, Input &input) {
 }
 
 std::unique_ptr<Object> stored(void *client, Input &input) {
+    auto &settings = SecretManager::Get(*static_cast<ClientContext *>(client));
+    if (settings.DefaultStorage() != "durable" || !settings.PersistentSecretPath().empty())
+        throw std::runtime_error("unexpected secret storage settings");
+    if (input.lifetime == 2 && !settings.PersistentSecretsEnabled())
+        throw std::runtime_error("approved durable store was disabled");
     if (input.name == "inspect") {
         auto &manager = SecretManager::Get(*static_cast<ClientContext *>(client));
         auto tx = CatalogTransaction::GetSystemCatalogTransaction(*static_cast<ClientContext *>(client));
@@ -315,6 +330,22 @@ extern "C" __attribute__((visibility("default"))) void cppsecrets_duckdb_cpp_ini
     loader.RegisterFunction({"gcs", "credential_chain", discover, {{"chain", &text}}});
     loader.RegisterFunction({"demo", "stored", stored, {}});
     auto &manager = SecretManager::Get(*static_cast<DatabaseInstance *>(loader.db));
+    // A package can select its backend during registration without
+    // granting itself permission to persist secrets or select a directory.
+    manager.SetDefaultStorage("durable");
+    if (manager.DefaultStorage() != "durable" || manager.PersistentSecretsEnabled())
+        throw std::runtime_error("registration enabled persistence");
+    bool denied = false;
+    try { manager.SetEnablePersistentSecrets(true); } catch (...) { denied = true; }
+    if (!denied) throw std::runtime_error("unexpected persistence grant");
+    denied = false;
+    try { manager.SetPersistentSecretPath("fixture-only"); } catch (...) { denied = true; }
+    if (!denied) throw std::runtime_error("unexpected directory grant");
+    manager.ResetEnablePersistentSecrets();
+    manager.ResetDefaultStorage();
+    if (manager.DefaultStorage() != "local_file" || manager.PersistentSecretsEnabled())
+        throw std::runtime_error("reset enabled persistence");
+    manager.SetDefaultStorage("durable");
     manager.LoadSecretStorage({std::make_unique<SecretStorage>("vault", 5, false)});
     manager.LoadSecretStorage({std::make_unique<SecretStorage>("hidden", 15, false)});
     manager.LoadSecretStorage({std::make_unique<SecretStorage>("durable", 20, true)});

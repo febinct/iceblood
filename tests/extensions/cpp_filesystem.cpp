@@ -375,6 +375,30 @@ void routing(void *root, void *files, void *client_files, void *client, Path pat
     assert(installed->opens == 3 && !installed->client);
 }
 
+void codec_only(bool patch) {
+    Module module;
+    module.name = "codec_test";
+    module.version = patch ? "v2.0.1" : "v2.0.0";
+    load_catalog(module, [](void *) {});
+    auto root = std::static_pointer_cast<FileSystem>(module.files);
+    root->RegisterCompressionFilesystem(std::make_unique<Codec>());
+    assert(root->ListSubSystems().empty());
+    publish_filesystem(module);
+    auto &fn = module.functions.back();
+    assert(fn->desc.kind == IB_HOOK && fn->name == "file_codec");
+    auto &hook = *static_cast<Hook *>(fn->data.get());
+    assert(hook("probe_read", "route://HOST/Data.FIXTURE.tmp", "auto_detect") == "fixture/FixtureCodec");
+    assert(hook("probe_write", "unrelated", "fixture") == "fixture/FixtureCodec");
+    assert(!hook("probe_read", "data.bz2", "auto_detect"));
+    assert(!hook("probe_write", "data.gz", "gzip"));
+    assert(!hook("probe_read", "route://host/data.fixture", "uncompressed"));
+    fails([&] { hook("decode/other", "fixture", "00"); });
+    fails([&] { hook("decode/FixtureCodec", "fixture", "gg"); });
+    root->SetDisabledFileSystems({"FixtureCodec"});
+    fails([&] { hook("probe_read", "data", "fixture"); });
+    fails([&] { hook("encode/FixtureCodec", "fixture", "00"); });
+}
+
 struct ShortIO final : Route {
     using Route::Route;
     int64_t Read(FileHandle &file, void *data, int64_t size) override {
@@ -497,6 +521,8 @@ int main() {
     fs::create_symlink("../absent", dir + "/sub/link");
     check(false, dir);
     check(true, dir);
+    codec_only(false);
+    codec_only(true);
     streams(false, dir);
     streams(true, dir);
     fs::remove(dir + "/sub/link");

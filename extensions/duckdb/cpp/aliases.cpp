@@ -31,6 +31,7 @@ bool has_alias(const LogicalType &type) {
 // A named list and a list of named elements can have identical storage.
 // Preserve the nearest alias, including its depth for unnamed outer lists.
 std::string sql_alias(const LogicalType &type) {
+    if (type.id() == 51) return "POINTER";
     auto current = type;
     std::string suffix;
     while (current.id() == 101 && current.child_count() && current.alias().empty()) {

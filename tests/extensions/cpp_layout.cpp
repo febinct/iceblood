@@ -26,6 +26,7 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/execution/index/index_type_set.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/main/http/http_transport_manager.hpp"
 #include "duckdb/main/http/http_retry_budget.hpp"
@@ -68,6 +69,8 @@
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -144,6 +147,11 @@ FIELD(FunctionBindExpressionInput, bind_data, 16);
 FIELD(FunctionBindExpressionInput, children, 24);
 FIELD(TableFunction, bind_replace, 184);
 FIELD(TableFunction, bind_operator, 192);
+FIELD(BaseTableFunction, projection_pushdown, 273);
+SIZE(IndexType, 120);
+FIELD(IndexType, index_info, 88);
+FIELD(IndexTypeSet, functions, 48);
+FIELD(DBConfig, index_types, patch ? 1632 : 1576);
 FIELD(LogicalOperator, type, 8);
 FIELD(LogicalOperator, children, 16);
 FIELD(LogicalOperator, expressions, 40);
@@ -167,8 +175,10 @@ SIZE(LogicalFilter, 128);
 FIELD(LogicalFilter, projection_map, 104);
 SIZE(LogicalGet, 1216);
 FIELD(LogicalGet, function, 112);
+FIELD(LogicalGet, bind_data, 600);
 FIELD(LogicalGet, returned_types, 624);
 FIELD(LogicalGet, names, 648);
+FIELD(LogicalGet, projection_ids, 728);
 FIELD(LogicalGet, table_filters, 752);
 FIELD(LogicalGet, extra_info, 1008);
 FIELD(LogicalGet, column_ids, 1192);
@@ -414,6 +424,7 @@ FIELD(DBConfig, file_system, 72);
 FIELD(DBConfig, secret_manager, 80);
 FIELD(DBConfig, options, 104);
 FIELD(DBConfig, error_manager, patch ? 1168 : 1112);
+FIELD(DBConfig, buffer_pool, patch ? 1192 : 1136);
 FIELD(DBConfig, user_settings, patch ? 1272 : 1216);
 FIELD(GlobalUserSettings, extension_parameters, 72);
 FIELD(ExtensionOption, setting_index, 104);
@@ -653,6 +664,22 @@ FIELD(TableFunctionRef, function, 104);
 FIELD(TableFunctionRef, bind_info, 112);
 FIELD(TableFunctionRef, subquery, 128);
 FIELD(TableFunctionRef, with_ordinality, 136);
+SIZE(FunctionExpression, 176);
+FIELD(FunctionExpression, qualified_name, 56);
+FIELD(FunctionExpression, is_operator, 112);
+FIELD(FunctionExpression, arguments, 120);
+FIELD(FunctionExpression, distinct, 144);
+FIELD(FunctionExpression, filter, 152);
+FIELD(FunctionExpression, order_bys, 160);
+FIELD(FunctionExpression, export_state, 168);
+FIELD(OrderModifier, orders, 16);
+SIZE(FunctionArgument, 40);
+FIELD(FunctionArgument, expression, 32);
+SIZE(ConstantExpression, 96);
+FIELD(ConstantExpression, literal, 56);
+FIELD(Literal, text, 8);
+static_assert(uint8_t(ExpressionClass::CONSTANT) == 7 && uint8_t(LiteralKind::POINTER) == 8);
+static_assert(uint8_t(LogicalTypeId::POINTER) == 51);
 SIZE(ColumnIndex, 88);
 
 // The GNU member pointer stores the vtable offset in bytes. The virtual

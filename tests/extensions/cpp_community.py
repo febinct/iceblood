@@ -126,7 +126,24 @@ CASES = {
     "nanoarrow": [
         ("select nanoarrow_version()", [["0.10.0-SNAPSHOT"]]),
     ],
+    "psql": [
+        ("set active_grammar_extensions=['psql']; with q(n) as (select 21) from q "
+         "|> as s join q on s.n=q.n select s.n+q.n as x |> as t(y) |> extend t.y+1 as z |> select t.z", [[43]]),
+        ("set active_grammar_extensions=['psql']; from range(6) t(i) |> select i where i>=0 tablesample 2 rows "
+         "|> select count(*)", [[2]]),
+        ("set active_grammar_extensions=['psql']; prepare save_result as select ? as n |> set n=2*n "
+         "|> to ? (format csv, header true); execute save_result(21, '@output.csv'); "
+         "select n from read_csv('@output.csv')", [[42]]),
+    ],
     "tick": [
+        ("set active_grammar_extensions=['tick']; select i, lower(s) in 'abc' as hit "
+         "from (values (1, 'A'), (2, 'X'), (3, null)) v(i,s) order by i", [[1, True], [2, False], [3, None]]),
+        ("set active_grammar_extensions=['tick']; select (timestamp '2019-12-31' + interval '1 day' in '2020') as a, "
+         "case when true then '2020-01-01' else null end::timestamp not in '2021' as b, "
+         "position('a' in 'cat') as pos", [[True, True, 2]]),
+        ("set active_grammar_extensions=['tick']; select i, true = ts + interval '1 day' in '2020' as hit "
+         "from (values (1, timestamp '2019-12-31'), (2, timestamp '2020-12-31'), (3, null)) v(i,ts) order by i",
+         [[1, True], [2, False], [3, None]]),
         ("set active_grammar_extensions=['tick']; select timestamp '2020-01-01' in '2020' as a, "
          "timestamp '2021-01-01' not in '2020' as b", [[True, True]]),
         ("set active_grammar_extensions=['tick']; select id, ts in '2020-01-01;1h;1d;2' as hit "
@@ -138,13 +155,42 @@ CASES = {
     "rvbbit": [
         ("set rvbbit_transport='mock'; set rvbbit_ignore_env=true; set active_grammar_extensions=['rvbbit']; "
          "select 'hello' means 'ok' as m, 'a' contradicts 'b' as c", [[False, False]]),
+        ("set rvbbit_transport='mock'; set rvbbit_ignore_env=true; set active_grammar_extensions=['rvbbit']; "
+         "select semantic case on 'ab'||'cd' when 'x' above 0.5 then 'yes' else 'n'||'o' end as answer", [["no"]]),
     ],
     "anofox_scenario": [
         ("set active_grammar_extensions=['scenario']; show scenarios", []),
+        ("set active_grammar_extensions=['scenario']; select count(*) from (show scenarios)", [[0]]),
+        ("set current_dialect='scenario'; show scenarios", []),
     ],
     "semantic_layer": [
         ("set active_grammar_extensions=['semantic_layer']; show semantic views", []),
+        ("set active_grammar_extensions=['semantic_layer']; "
+         "select count(*) from (show semantic views like 'x%' in schema main)", [[0]]),
+        ("set active_grammar_extensions=['semantic_layer']; show semantic metrics like 'sales%'", []),
     ],
+    "anofox_similarity": [
+        ("set active_grammar_extensions=['similarity']; "
+         "select similarity score [1,2] against [2,3] using containment as hit, "
+         "similarity aas b64url 'abc' as encoded", [[0.5, "YWJj"]]),
+        ("set active_grammar_extensions=['similarity']; select count(*) > 0 from (show similarity units)", [[True]]),
+        ("set current_dialect='similarity'; "
+         "select similarity score ['a','b'] against ['a','b'] using jaccard as score", [[1.0]]),
+    ],
+    "yardstick": [
+        ("set active_grammar_extensions=['yardstick']; select aggregate(x) from (values (1),(2)) src(x)", [[3]]),
+    ],
+    # Exercise the real scalar binders and result types without opening
+    # a model, remote service or cache.
+    **{
+        name: [
+            (f"set active_grammar_extensions=['{name}']; select {prefix}_yes_no('q' given x, y) "
+             "from (select 'x' as x, 'y' as y where false) t", []),
+            (f"set active_grammar_extensions=['{name}']; select ans from "
+             "(select 'x' as x where false) t decide (ask 'q' as ans given x)", []),
+        ]
+        for name, prefix in (("decision_tune", "decision"), ("decide_onnx", "decision"), ("decide_amox", "amox"))
+    },
     "dax_sql": [
         ("set active_grammar_extensions=['dax_sql']; show semantic views", []),
         ("set active_grammar_extensions=['dax_sql']; select count(*) as n from (show semantic views)", [[0]]),
@@ -372,6 +418,13 @@ def file_cases(name, reader):
 
 
 C_CASES = {
+    "eviltransform": [
+        ("select round(st_x(g))::bigint as x, round(st_y(g))::bigint as y from "
+         "(select st_eviltransform(st_point(10,20), 'WGS84', 'EPSG:3857') as g)", [[1113195, 2273031]]),
+        ("select round(st_x(g)*1000000)::bigint as x, round(st_y(g)*1000000)::bigint as y from "
+         "(select st_eviltransform(st_point(116.4,39.9), 'WGS84', 'GCJ02') as g)", [[116406243, 39901404]]),
+        ("select st_eviltransform(null::geometry, 'GCJ02', 'WGS84') is null", [[True]]),
+    ],
     "ducknng": [
         ("select count(*) from ducknng_list_sockets()", [[0]]),
         ("set global ducknng.csv_max_columns = 23; select current_setting('ducknng.csv_max_columns')", [[23]]),
@@ -383,6 +436,20 @@ C_CASES = {
          "current_setting('tantivy_default_top_k') as top_k", [["tantivy v0.24.2, index_format v7", "english", 10]]),
         ("set tantivy_default_top_k = 17; select current_setting('tantivy_default_top_k')", [[17]]),
         ("select count(*) from tantivy_list()", [[0]]),
+    ],
+    "ml": [
+        ("select ml_metrics('[1,2,3]','[1,3,4]')",
+         [['{"mae":0.6666666666666666,"mse":0.6666666666666666,"r2":0.0,"rmse":0.816496580927726,"task":"regression"}']]),
+        ("select (select count(*) from ml_list_models()) as models, "
+         "(select count(*) from duckdb_constraints() where schema_name='duckdb_ml' and constraint_type='FOREIGN KEY') as fks, "
+         "(select count(*) from duckdb_indexes() where schema_name='duckdb_ml' and index_name='idx_deployments_model_name') as idx",
+         [[0, 5, 1]]),
+        ("insert into duckdb_ml.experiments(id,name) values (3,'test'); "
+         "insert into duckdb_ml.runs(id,experiment_id,run_name) values (4,3,'baseline'); "
+         "insert into duckdb_ml.metrics(id,run_id,key,value) values (6,4,'err',1.25); "
+         "select e.name, r.run_name, r.model_id, m.value from duckdb_ml.experiments e "
+         "join duckdb_ml.runs r on r.experiment_id=e.id join duckdb_ml.metrics m on m.run_id=r.id",
+         [["test", "baseline", None, 1.25]]),
     ],
     "duckdb_geoip_rs": [
         ("select i, geoip_asn_num(ip) as asn, geoip_asn_org(ip) as org from "
@@ -428,6 +495,30 @@ C_CASES = {
 
 # Keep these separate so we can compare the original probe set across adapter changes.
 EXTRA_CASES = {
+    "quack_tunnel": [
+        ("select count(*) from tunnels()", [[0]]),
+    ],
+    "quackapi": [
+        ("select (select count(*) from quackapi_groups()) as groups_n, "
+         "(select count(*) from quackapi_middlewares()) as middleware_n, "
+         "current_setting('quackapi_max_pending_requests')>0 as enabled", [[0, 0, True]]),
+    ],
+    "genzql": [
+        # Engine min/max and any_value, then core_functions' avg and arg_min/max.
+        ("select goat(i) as high, flop(i) as low, hot_take(i) as picked, mid(i)::bigint as mean, "
+         "goated(s,i) as winner, flopped(s,i) as loser, w(i>1)::bigint as wins "
+         "from (values (NULL,'x'),(2,'b'),(-1,'a'),(5,'c')) t(i,s)", [[5, -1, 2, 2, "c", "a", 2]]),
+        ("select goat(i,2)[1] as a, goat(i,2)[2] as b, flop(i,2)[1] as c, flop(i,2)[2] as d "
+         "from (values ('bbb'),('a'),('ccc'),(NULL)) t(i)", [["ccc", "bbb", "a", "bbb"]]),
+        ("select goat(i) as high, flop(i) as low, goat(i,1)[1] as top_one, hot_take(i) as picked "
+         "from (values (NULL::int)) t(i)", [[None, None, None, None]]),
+        # Collated bindings use arg_max under either copied name in DuckDB 2.0.
+        ("select goat(i)::varchar as a, flop(i)::varchar as b, flop(i,2)[2]::varchar as c "
+         "from (values ('01'::bit),('1'::bit),('10'::bit),('0'::bit)) t(i)", [["10", "10", "1"]]),
+        ("select goat(i) as high, min(i) as low, (select count(*) from duckdb_functions() "
+         "where function_name in ('goat','flop') and function_type='aggregate' and extension_name='genzql') as owned "
+         "from range(5000) t(i)", [[4999, 0, 4]]),
+    ],
     "nanoarrow": [
         (f"copy (select i, case when i=2301 then null else 'a long label for arrow' end as label "
          f"from range(5001) t(i) order by i) to '@output.{fmt}' (format {fmt}); "
@@ -672,7 +763,7 @@ def queries(name, folder):
         if name == "duckdb_geoip_rs":
             asn_fixture(folder)
         return cases
-    if name in ("nanoarrow", "zim"):
+    if name in ("nanoarrow", "zim", "psql"):
         output = str(Path(folder, "output").resolve()).replace("'", "''")
         cases = [(sql.replace("@output", output), rows) for sql, rows in cases]
     if name == "zipfs":
@@ -718,6 +809,9 @@ def reference(path, directory, *dependencies):
             installed_packages = ()
         else:
             repo = path.parent.name if path.parent.name in ("query.farm", "query_farm") else "community"
+            for package in dependencies:
+                if package.stem == "spatial":
+                    db.execute("load spatial")
             db.execute(f'load "{path.stem}" from {repo}')
             installed_packages = (path, *dependencies)
         for package in installed_packages:
@@ -744,7 +838,7 @@ def run(args, path, folder):
 
     def isolated_cases(subdir):
         # A missing COPY output must not be masked by a file from another process.
-        if name not in FORMATS and name not in ("nanoarrow", "zim"):
+        if name not in FORMATS and name not in ("nanoarrow", "zim", "psql"):
             return cases
         directory = Path(folder, subdir)
         directory.mkdir()
@@ -761,8 +855,16 @@ def run(args, path, folder):
         if not args.cpp or not args.nanoarrow or args.nanoarrow.stem != "nanoarrow":
             raise ValueError("arrow needs --cpp and --nanoarrow pointing to the nanoarrow package")
         dependencies = [args.nanoarrow.absolute()]
-    if name == "duckdb_delta_sharing" and (not args.parquet or args.parquet.stem != "parquet"):
-        raise ValueError("duckdb_delta_sharing needs --parquet pointing to the matching core package")
+    core = {"duckdb_delta_sharing": "parquet", "genzql": "core_functions", "eviltransform": "spatial"}.get(name)
+    if core:
+        package = getattr(args, core)
+        if not package or package.stem != core:
+            raise ValueError(f"{name} needs --{core.replace('_', '-')} pointing to the matching core package")
+        # DuckDB links parquet and core_functions. Spatial has a signed install path.
+        if core == "spatial":
+            if not args.cpp:
+                raise ValueError(f"{name} needs --cpp for spatial")
+            dependencies = [package.absolute()]
     if args.reference:
         data = subprocess.check_output([args.reference, "-B", __file__, "--oracle", str(path),
                                         str(args.extension_directory), *dependencies], text=True, timeout=30,
@@ -773,16 +875,19 @@ def run(args, path, folder):
     cli = [args.iceblood, "--no-init", "--workers", "2", "--mode", "json"]
     command = [*cli, "--extension", f"{args.bridge.resolve()}={path}"]
     control_commands = {"without extension": cli}
-    if name == "duckdb_delta_sharing":
-        # DuckDB links Parquet. Iceblood must load it explicitly, and the dependency
-        # alone must not satisfy any of the parent extension's probes.
-        control_cli = [*cli, "--extension", f"{args.bridge.resolve()}={args.parquet.absolute()}"]
+    if core:
+        # The dependency alone must not satisfy the parent extension's probes.
+        bridge = args.cpp if name in C_CASES else args.bridge
+        control_cli = [*cli, "--extension", f"{bridge.resolve()}={package.absolute()}"]
         dependency = subprocess.run([*control_cli, "select 1"], capture_output=True, text=True, timeout=30, env=env)
         if dependency.returncode:
-            results["errors"].append(["parquet load", dependency.returncode, dependency.stderr[-1024:]])
+            results["errors"].append([f"{core} load", dependency.returncode, dependency.stderr[-1024:]])
             return results
-        control_commands["with parquet only"] = control_cli
-        command[-1] = f"{control_cli[-1]};{path}"
+        control_commands[f"with {core} only"] = control_cli
+        if name in C_CASES:
+            command = [*control_cli, "--extension", command[-1]]
+        else:
+            command[-1] = f"{control_cli[-1]};{path}"
     if name == "arrow":
         plain = subprocess.run([*command, "select 1"], capture_output=True, text=True, timeout=30, env=env)
         if plain.returncode <= 0 or "extension initialization failed" not in plain.stderr:
@@ -824,9 +929,11 @@ def main():
     parser.add_argument("extensions", type=Path, nargs="+")
     parser.add_argument("--reference", help="Python with matching DuckDB installed")
     parser.add_argument("--extension-directory", type=Path, help="DuckDB community installation root")
-    parser.add_argument("--cpp", type=Path, help="C++ adapter for arrow's dependency")
+    parser.add_argument("--cpp", type=Path, help="C++ adapter for C packages' dependencies")
     parser.add_argument("--nanoarrow", type=Path, help="trusted nanoarrow package for arrow")
     parser.add_argument("--parquet", type=Path, help="trusted core parquet package for duckdb_delta_sharing")
+    parser.add_argument("--spatial", type=Path, help="trusted core spatial package for eviltransform")
+    parser.add_argument("--core-functions", type=Path, help="trusted core_functions package for genzql")
     args = parser.parse_args()
     if bool(args.reference) != bool(args.extension_directory):
         parser.error("supply --reference and --extension-directory together")

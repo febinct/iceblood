@@ -20,7 +20,7 @@ using Types = std::vector<LogicalType>;
 using Options = Names<std::vector<Value>>;
 int live, combines, finishes, locals;
 bool reject, reject_finish, patch;
-enum class Failure { none, init, local, cancel, prepare, flush, pipeline, query, publish };
+enum class Failure { none, init, local, cancel, prepare, flush, pipeline, combine_query, query, publish };
 int dual_mode;
 Failure failure;
 std::vector<uint64_t> batches;
@@ -109,10 +109,6 @@ void write_rows(void *, State &, State &, State &local, void *chunk) {
         local.pending.push_back(value.is_null ? "<NULL>" : value.bytes());
     }
 }
-void combine(void *, State &, State &global, State &local) {
-    ++combines;
-    for (auto &s : local.pending) global.file << s << '\n';
-}
 void swallowed_query(void *client) {
     using Shared = std::shared_ptr<void>;
     using Event = void (*)(void *, void *);
@@ -132,6 +128,16 @@ void swallowed_query(void *client) {
         assert(std::strstr(e.what(), "private DuckDB query"));
     }
     at<Event>(at<void *>(guard), 24)(guard, nested);
+}
+
+void combine(void *execution, State &, State &global, State &local) {
+    ++combines;
+    for (auto &s : local.pending) global.file << s << '\n';
+    if (failure == Failure::combine_query) swallowed_query(at<void *>(execution));
+}
+std::optional<uint64_t> regular_target(void *, State &) {
+    if (failure == Failure::combine_query) return 3;
+    return {};
 }
 
 void finish(void *client, State &, State &global) {
@@ -317,6 +323,7 @@ void entry(void *loader) {
     set(8, combine);
     set(9, finish);
     set(11, check_operator);
+    set(16, regular_target);
     set(19, read_rows);
     create(schema, {}, r);
     auto builtin = r;
@@ -380,7 +387,8 @@ void check(const char *version) {
     const auto &f = (*found)->desc;
     assert(f.state_size == sizeof(void *) && f.flags == IB_REGISTRATION_OWNER && !f.result && !f.argc);
     assert(!std::strcmp(f.name, "copy_fixture:records"));
-    char root[] = "/tmp/cpp-copy-XXXXXX";
+    // Unrelated providers must treat a MIINT placeholder literally.
+    char root[] = "/tmp/cpp-copy-{ORIENTATION}-XXXXXX";
     assert(mkdtemp(root));
     auto destination = fs::path(root) / "my file.part.rec";
     auto path = destination.c_str();
@@ -437,6 +445,27 @@ void check(const char *version) {
         assert(!f.finalize(&call) && std::strstr(error, "already failed"));
         assert(f.destroy(&call) && !live && !state && contents(path) == "original");
         assert(!fs::exists(fs::path(opened).parent_path()));
+    }
+    // Leave one row pending so combine runs during finalize, after the
+    // ordinary update guard. The writer must never reach its finalizer.
+    failure = Failure::combine_query;
+    locals = combines = finishes = 0;
+    {
+        assert(f.init(&call));
+        call.other = nullptr;
+        uint64_t id = 1;
+        ib_vector args[] = {{IB_BIGINT, &id, &yes}, arg};
+        call.args = args;
+        call.argc = 2;
+        call.count = 1;
+        assert(f.update(&call) && locals == 1 && !combines);
+        assert(!f.finalize(&call) && std::strstr(error, "private DuckDB query"));
+        assert(combines == 1 && !finishes);
+        assert(f.destroy(&call) && !live && !state && contents(path) == "original");
+        assert(!fs::exists(fs::path(opened).parent_path()));
+        call.other = &spec;
+        call.args = nullptr;
+        call.argc = call.count = 0;
     }
     failure = Failure::none;
     locals = combines = finishes = 0;

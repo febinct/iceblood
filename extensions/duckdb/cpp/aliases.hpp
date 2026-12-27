@@ -43,6 +43,10 @@ public:
         auto it = current.find(type_key(name));
         return it == current.end() ? nullptr : &it->second->entry;
     }
+    const LogicalType *lookup_type(const std::string &name) const {
+        auto it = current.find(type_key(name));
+        return it == current.end() ? nullptr : &it->second->type;
+    }
 
     template<class Visitor> void scan(const Visitor &visit) const {
         auto n = owned.size();

@@ -30,6 +30,7 @@ static void check(bool ok) {
 
 static bool strings(uint64_t type) {
     return type == IB_VARCHAR || type == IB_JSON || type == IB_BLOB || type == IB_UUID ||
+           type == IB_BIT || type == IB_BIGNUM ||
            (type >= IB_NESTED(0) && type <= IB_NESTED(1023));
 }
 
@@ -38,7 +39,8 @@ size_t width(uint64_t type) {
     if (type == IB_HUGEINT || type == IB_UHUGEINT ||
         (type && type == IB_DECIMAL((type >> 8) & 255, type & 255))) return sizeof(ib_wide);
     if (type == IB_INTERVAL) return sizeof(ib_interval);
-    check((type >= IB_BOOL && type <= IB_TIMESTAMPTZ_NS) || type == IB_TIMESTAMP_S || type == IB_TIMESTAMP_MS);
+    check((type >= IB_BOOL && type <= IB_TIMESTAMPTZ_NS) || type == IB_TIMESTAMP_S || type == IB_TIMESTAMP_MS ||
+          type == IB_TIME_TZ || type == IB_TIME_NS);
     return sizeof(uint64_t);
 }
 

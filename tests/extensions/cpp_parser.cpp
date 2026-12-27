@@ -26,10 +26,44 @@ void read_only() {
     assert(copy->ToString() == statement.ToString());
     select.reset();
     assert(copy->ToString() == R"(SELECT "t"."a" AS "a", 42, NULL, 'q''uote' FROM "main"."t" AS "t")");
-    assert(!simple_select("select 1 where false"));
+    auto copied = [](const std::string &sql) {
+        auto original = simple_select(sql);
+        assert(original);
+        auto copy = at<duckdb::SelectStatement>(original.get()).Copy();
+        auto rendered = at<duckdb::SelectStatement>(original.get()).ToString();
+        original.reset();
+        assert(copy->ToString() == rendered);
+        return rendered;
+    };
+    assert(copied("select 1 where false") == "SELECT 1 WHERE false");
+    assert(copied("select distinct a from t") == R"(SELECT DISTINCT "a" FROM "t")");
+    assert(copied("select t.* from db.s.t t where x > 1 and y is not null order by t.x desc nulls first limit 3 offset 1")
+           == R"sql(SELECT "t".* FROM "db"."s"."t" AS "t" WHERE (("x" > 1) AND ("y" IS NOT NULL)) ORDER BY "t"."x" DESC NULLS FIRST LIMIT 3 OFFSET 1)sql");
+    assert(copied("select a + b * 2 as n, f(g(1), v := 'x') from t")
+           == R"sql(SELECT ("a" + ("b" * 2)) AS "n", "f"("g"(1), "v" := 'x') FROM "t")sql");
+    assert(copied("select 1 + 2 /* a /* nested */ block */ * 3; -- end") == "SELECT (1 + (2 * 3))");
+    assert(copied("select count(*) from mesh_links()")
+           == R"sql(SELECT "count_star"() FROM "mesh_links"())sql");
+    copied("with x(i) as materialized (select 1) select * from x union all select 2 order by 1");
+    copied("select * from (values (1), (2)) t(i) left join (select 2 as i) s using (i) where t.i in (1, 2)");
+    copied("from t join r on t.id = r.id select t.a, sum(distinct x) filter (where ok) group by t.a having sum(x) > 0");
+    copied("select case when i between 2 and 4 then coalesce(x, -2.1e3) else try_cast(y as decimal(8,2)) end from t");
+    copied("select (select max(j) from y) from x where exists (select 1 from y where x.i = y.j)");
+    copied("select [1, 2, 3][1]::bigint, date '2024-01-01' where 1 not in (select n from q)");
+    copied("select distinct on (i) i from range(10) t(i) order by i");
+    copied("select * from mesh_status() where 1 = 1");
+    copied("select quack_mesh_version(), mesh_active_tx_count()");
+    assert(!simple_select("select 1 where"));
+    assert(!simple_select("select f(1, ) from t"));
+    assert(!simple_select("select row_number() over () from t"));
+    assert(!simple_select("select 1, 'open"));
+    assert(!simple_select("select (select 1; select 2)"));
+    assert(!simple_select("select * from (select ? as x) s"));
+    assert(!simple_select("select * from t join u"));
+    assert(!simple_select("select 1 /* open"));
+    assert(!simple_select("select " + std::string(120, '(') + "1" + std::string(120, ')')));
     assert(!simple_select("select 1; select 2"));
     assert(!simple_select("select 1, ?"));
-    assert(!simple_select("select distinct a from t"));
 
     using namespace grammar;
     assert(lower(scenario, {{"show", 1}, {"scenarios", 5}}) == "SELECT * FROM scenario_list()");
@@ -46,7 +80,7 @@ void read_only() {
            == "select struct_extract(rvbbit.decision_tree(x, rvbbit.branch('a', rvbbit.leaf('b'), "
               "rvbbit.leaf('unmatched'), 0.5)), 'label') ");
     assert(lower(interval, {{"select", 1}, {"timestamp", 1}, {"'2020-02-29'", 2}, {"not", 1}, {"in", 1}, {"'2020'", 2}})
-           == "select (NOT tick_in(timestamp '2020-02-29', '2020')) ");
+           == "@tick");
     assert(lower(amox, {{"select", 1}, {"amox_yes_no", 5}, {"(", 4}, {"'q'", 2}, {"given", 5}, {"x", 5}, {")", 4}})
            == "select amox_yes_no(amox_state(x), 'q') ");
     assert(lower(onnx, {{"select", 1}, {"decision_choose", 5}, {"(", 4}, {"'q'", 2}, {"among", 5}, {"(", 4},
@@ -118,8 +152,13 @@ void check(bool legacy) {
 }
 }
 
+void check_grammar_actions();
+
 int main() {
+    check_grammar_actions();
     read_only();
     check(true);
     check(false);
 }
+
+#include "cpp_grammar_actions.hpp"

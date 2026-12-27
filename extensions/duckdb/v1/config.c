@@ -228,7 +228,7 @@ static void invoke(ib_call *call) {
 }
 
 static int32_t setting(ib_call *call) {
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, ((option *)call->user)->config);
     invoke(call);
     return ib_duck_leave(previous);
 }

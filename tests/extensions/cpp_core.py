@@ -88,6 +88,24 @@ HTTPFS_NESTED = ("select len(current_setting('s3_url_scheme_aliases')) as aliase
                  "current_setting('s3_url_scheme_aliases')[2] as second_alias, "
                  "current_setting('extra_http_headers')['a'] as header_value")
 MORE_SQL = {
+    "spatial": (
+        "select round(st_x(xy))::bigint as easting, round(st_y(xy))::bigint as northing, "
+        "round(st_x(yx))::bigint as axis_x, round(st_y(yx))::bigint as axis_y from "
+        "(select st_transform(st_point(10,20), 'EPSG:4326', 'EPSG:3857', always_xy := true) as xy, "
+        "st_transform(st_point(10,20), 'EPSG:4326', 'EPSG:3857', always_xy := false) as yx)",
+    ),
+    "core_functions": (
+        "select core_functions.bit_count('101'::bit) as bits, "
+        "core_functions.bitstring('00010'::bit, 9::integer)::varchar as padded, "
+        "core_functions.abs('-4.67'::decimal(10,2))::varchar as decimal_abs, "
+        "core_functions.map_extract_value(map(['a'], [12]), 'a') as map_kv, "
+        "core_functions.hour(timetz '12:30:45+01') as hr, "
+        "core_functions.minute(time_ns '12:30:45.987654321') as minute_value",
+        "select core_functions.bin('12345678901234567890'::bignum) as positive_bits, "
+        "core_functions.to_hex('-255'::bignum) as neg_hex",
+        "select core_functions.sum(x)::varchar as total "
+        "from (values ('-2'::bignum), ('1000000000000000000000000000'::bignum)) t(x)",
+    ),
     "sqlite_scanner": (
         "attach '@dir/one.sqlite' as store (type sqlite, read_only); "
         "select a.n from store.inventory a join store.inventory b on a.n = b.n",
@@ -254,7 +272,10 @@ def reference(path, dependencies):
                         # Serialize once so both engines receive the same AST.
                         ast, = db.execute("select json_serialize_sql('select 7')").fetchone()
                         sql = sql.replace("@statement", quote(ast))
-                    result["expected"][original] = [sql, db.execute(sql).fetchall()]
+                    # DuckDB links these functions into main. Require their
+                    # qualified package names on Iceblood to exclude builtins.
+                    oracle = sql.replace("core_functions.", "") if path.stem == "core_functions" else sql
+                    result["expected"][original] = [sql, db.execute(oracle).fetchall()]
                     if path.stem == "excel" and original in MORE_SQL[path.stem]:
                         # The adapter must create its own file before reading it.
                         (root / "out.xlsx").unlink()

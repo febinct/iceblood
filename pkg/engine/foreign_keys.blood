@@ -1,0 +1,216 @@
+/// Immediate MATCH SIMPLE foreign keys inside a session's private database.
+/// Neither a catalog nor a shared directory can exclude another writer between
+/// checking the other table and publishing this one.
+namespace engine
+
+priv struct ForeignKey {
+    priv name: str,
+    /// Stable transaction keys, independent of USE, search_path and temporary names.
+    priv child: str,
+    priv parent: str,
+    priv columns: Vec<str>,
+    priv referenced: Vec<str>,
+    priv parent_name: str,
+    priv unique_name: str,
+}
+
+priv fn session_database_table(l: Lake, name: Vec<str>) -> bool {
+    if !l.open || !l.follows || !stays_inside(name) || in_catalog(name, l) || l.mounted(name) is .Some(_) { return false }
+    let key = l.key(name)
+    private_table(l, key) && l.folders.any(|f: Folder| -> bool { f.temp && key.starts_with("${f.dir}/") })
+}
+
+/// A table registered from another location, or with redirected data or
+/// metadata, isn't private just because it has a name in this database.
+priv fn session_owned(o: ledger.Open, key: str) -> bool {
+    o.table.location == key && o.home is .Folder { dir, .. } && dir == key &&
+        !PLACE_KEYS.any(|k: str| -> bool { o.prop(k, "").len() > 0 }) && !same_name(o.prop("gc.enabled", "true"), "false")
+}
+
+priv fn has_foreign_key(l: Lake, key: str) -> bool {
+    l.temps.foreign_keys.any(|f: ForeignKey| -> bool { f.child == key || f.parent == key })
+}
+
+priv fn require_unreferenced(key: str, l: Lake) fails { Error } {
+    for f in l.temps.foreign_keys {
+        if f.parent == key { fail said("foreign key ${f.name} still references ${f.parent_name}") }
+    }
+}
+
+priv fn forget_foreign_keys(key: str, mut l: Lake) {
+    l.temps.foreign_keys.retain(|f: ForeignKey| -> bool { f.child != key })
+}
+
+priv fn drop_foreign_key(key: str, name: str, mut l: Lake) -> bool fails { Error } {
+    for f in l.temps.foreign_keys {
+        if f.parent == key && same_name(f.unique_name, name) { fail said("foreign key ${f.name} requires $name") }
+    }
+    let before = l.temps.foreign_keys.len()
+    l.temps.foreign_keys.retain(|f: ForeignKey| -> bool { f.child != key || !same_name(f.name, name) })
+    before != l.temps.foreign_keys.len()
+}
+
+/// The referenced columns must be one complete key, in order. An omitted
+/// list selects the primary key only.
+priv fn referred_key(parent: tabular.Table, wanted: Vec<str>) -> (str, Vec<str>) fails { Error } {
+    for r in parent.rules {
+        if !is_key(r) { continue }
+        let ns = names_now(r, parent.fields)
+        if wanted.len() == 0 {
+            if r.kind == .Primary { return (r.name.clone(), move ns) }
+            continue
+        }
+        if ns.len() != wanted.len() { continue }
+        let matches = true
+        for i in 0..ns.len() { if !same_name(ns[i], wanted[i]) { matches = false } }
+        if matches { return (r.name.clone(), move ns) }
+    }
+    fail said("FOREIGN KEY requires a matching PRIMARY KEY or UNIQUE constraint")
+}
+
+priv fn bind_foreign_keys(c: sql.CreateTable, t: ledger.NewTable, mut lake: Lake, pool: objstore.Pool) -> Vec<ForeignKey>
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !c.constraints.any(|x: sql.Constraint| -> bool { x.kind == .Foreign }) { return [] }
+    if !session_database_table(lake, c.name) || t.location != lake.key(c.name) || c.options.any(|x: (str, str)| -> bool { is_one_of(PLACE_KEYS, std.text.lower(x.0)) }) {
+        fail said("FOREIGN KEY isn't supported outside session-owned :memory: tables")
+    }
+    let child = fields_to_be(t)?
+    let out: Vec<ForeignKey> = []
+    let taken: Vec<str> = [r.name.clone() for r in t.rules]
+    for x in c.constraints {
+        if x.kind != .Foreign { continue }
+        if !stays_inside(x.parent) { fail said("FOREIGN KEY requires a table in the same schema") }
+        let name = x.parent[x.parent.len() - 1].clone()
+        let path = t.name[0..t.name.len() - 1].to_vec()
+        path.push(name.clone())
+        let key = lake.key(path)
+        if !session_database_table(lake, path) || x.parent.len() > 1 && lake.key(x.parent) != key {
+            fail said("FOREIGN KEY requires a table in the same schema")
+        }
+        if same_name(key, t.location) { fail said("FOREIGN KEY to the same table isn't supported") }
+        let p = open_target(path, mut lake, pool)?
+        if !session_owned(p, key) {
+            fail said("FOREIGN KEY requires a session-owned parent")
+        }
+        let (unique_name, cols) = referred_key(p.table, x.referenced)?
+        if cols.len() != x.columns.len() { fail said("FOREIGN KEY column counts differ") }
+        let own: Vec<str> = []
+        for i in 0..cols.len() {
+            let .Some(at) = place_named(child, x.columns[i]) else { fail said("there is no column ${x.columns[i]}") }
+            let .Some(other) = place_named(p.table.fields, cols[i]) else { fail said("there is no column ${cols[i]}") }
+            let f: view tabular.Field = child[at]
+            let g: view tabular.Field = p.table.fields[other]
+            if f.nested.len() > 0 || f.typ != g.typ || f.declared != g.declared { fail said("FOREIGN KEY columns ${f.name} and ${g.name} must have the same scalar type") }
+            own.push(f.name.clone())
+        }
+        let base = "${plain_name(c.name)}_${std.text.join(own, "_")}_${std.text.join(cols, "_")}_fkey"
+        let called = if x.name.len() > 0 { x.name.clone() } else { base.clone() }
+        let n: u64 = 1
+        while taken.any(|s: str| -> bool { same_name(s, called) }) {
+            if x.name.len() > 0 { fail said("there is a constraint $called already") }
+            called = "$base$n"
+            n += 1
+        }
+        taken.push(called.clone())
+        out.push(ForeignKey { name: move called, child: t.location.clone(), parent: key, columns: move own, referenced: move cols, parent_name: name, unique_name })
+    }
+    out
+}
+
+/// A trigger or native callback can stage several private tables. Their
+/// metadata commits one table at a time, so an I/O failure between existing
+/// endpoints could leave an orphan. Initial registration has no prior keys
+/// and discards its entire session on failure.
+priv fn check_linked_commit(t: Turn) fails { Error } {
+    let .Some(before) = t.before else { return }
+    for f in before.foreign_keys {
+        let child = false
+        let parent = false
+        for (_, o) in t.changed {
+            if o.table.location == f.child { child = true }
+            if o.table.location == f.parent { parent = true }
+        }
+        if child && parent { fail said("a transaction can't publish both tables of foreign key ${f.name} in one step") }
+    }
+}
+
+/// Both snapshots come from the writing transaction, before anything is
+/// published. A parent insert cannot invalidate a reference to it.
+priv fn check_foreign_keys(j: Job, o: ledger.Open, insert: bool, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if lake.temps.foreign_keys.len() == 0 { return }
+    let key = o.table.location.clone()
+    let links: Vec<ForeignKey> = [f.clone() for f in lake.temps.foreign_keys if f.child == key || !insert && f.parent == key]
+    for f in links {
+        let other = if f.child == key { f.parent.clone() } else { f.child.clone() }
+        let peer = open_target([other], mut lake, pool)?
+        if f.child == key { check_reference(j, f, o.table, peer.table, mut lake, pool)? }
+        else { check_reference(j, f, peer.table, o.table, mut lake, pool)? }
+    }
+}
+
+/// As for UNIQUE, compare texts by bytes. A NULL in any child column
+/// exempts the row. The anti join tests every surviving row, including
+/// earlier writes in the transaction, against the resulting parent keys.
+priv fn check_reference(j: Job, f: ForeignKey, child: tabular.Table, parent: tabular.Table, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if child.snapshot is .None { return }
+    let on: Vec<str> = ["c.${quoted_name(f.columns[i])} = p.${quoted_name(f.referenced[i])}" for i in 0..f.columns.len()]
+    let required: Vec<str> = ["c.${quoted_name(n)} IS NOT NULL" for n in f.columns]
+    let text = "SELECT 1 FROM c ANTI JOIN p ON ${std.text.join(on, " AND ")} WHERE ${std.text.join(required, " AND ")} LIMIT 1"
+    let q = sql.parse(text) catch { sql.SyntaxError { what, .. } => fail said("FOREIGN KEY ${f.name}: $what") }
+    let ts: Vec<TableInfo> = [TableInfo { path: ["c"], table: child.clone() }, TableInfo { path: ["p"], table: parent.clone() }]
+    for t in mut ts { t.table.collations = [] }
+    let s = optimize(bind(q, ts, []) catch { e => fail located(text, e) })
+    lake.list_sources(s, ts, pool) catch { e => fail located(text, e) }
+    let a = j.run(Prepared { statement: move s, tables: move ts }, pool)?
+    defer a.close()
+    if a.rows() > 0 { fail said("violates foreign key constraint ${f.name}: missing key in ${f.parent_name}") }
+}
+
+/// Parent-first for creation and loading, child-first for CASCADE. Compute
+/// the complete order before publishing or dropping the first table.
+priv fn foreign_order(keys: Vec<str>, l: Lake, dropping: bool) -> Vec<u64> fails { Error } {
+    let before: Vec<Vec<u64>> = [[] for _ in keys]
+    for f in l.temps.foreign_keys {
+        let parent: Option<u64> = .None
+        let child: Option<u64> = .None
+        for i in 0..keys.len() {
+            if keys[i] == f.parent { parent = .Some(i) }
+            if keys[i] == f.child { child = .Some(i) }
+        }
+        if dropping && parent is .Some(_) && child is .None { fail said("foreign key ${f.name} still references ${f.parent_name}") }
+        if parent is .Some(p) && child is .Some(c) {
+            if dropping { before[p].push(c) } else { before[c].push(p) }
+        }
+    }
+    let done: Vec<bool> = [false for _ in keys]
+    let order: Vec<u64> = []
+    while order.len() < keys.len() {
+        let n = order.len()
+        for i in 0..keys.len() {
+            if done[i] || before[i].any(|k: u64| -> bool { !done[k] }) { continue }
+            done[i] = true
+            order.push(i)
+        }
+        if n == order.len() { fail said("foreign keys form a cycle") }
+    }
+    order
+}
+
+/// The relevant database is the source when copying schema, the existing
+/// destination when copying only rows. Neither need be the current schema.
+priv fn parents_first(move tables: Vec<Relation>, l: Lake) -> Vec<Relation> fails { Error } {
+    if l.temps.foreign_keys.len() == 0 { return tables }
+    let keys: Vec<str> = []
+    for r in tables {
+        let path: Vec<str> = [l.database()]
+        if r.space.len() > 0 { path.append_cloned(r.space.split(".")) }
+        path.push(r.name.clone())
+        keys.push(l.key(path))
+    }
+    [tables[i].clone() for i in foreign_order(keys, l, false)?]
+}

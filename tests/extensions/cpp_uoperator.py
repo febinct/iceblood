@@ -44,6 +44,18 @@ def standalone_checks(run):
     run("select operator_write", error="unsupported C++ operator extension plan")
 
 
+def physical_checks(run):
+    run("select 42::bigint as tap_ok", [(42,)])
+    run("select null::bigint as tap_null", [(None,)])
+    run("select 'a' as tap_text", [("a",)])
+    run("select i + 1 as tap_many from range(3001) r(i)", [(i + 1,) for i in range(3001)])
+    run("select 17 as tap_child", error="tap saw child of 1 rows")
+    run("select i + 1 as tap_finalize from range(9) r(i)", error="tap finalized 9 rows")
+    run("select 42::bigint as tap_change", error="tap changed a column value")
+    run("select 42 as tap_drop", error="tap changed cardinality")
+    run("select 42 as tap_opaque", error="unsupported C++ physical operator")
+
+
 def prepare_checks(binary, bridge, operator, planning):
     run = cli(binary, f"{bridge}={operator}", f"{bridge}={planning}", options=("--explain",))
     run("select 1 as reject_before", error="statement rejected before binding")
@@ -62,6 +74,9 @@ if __name__ == "__main__":
             standalone = binary.with_name("standalone.duckdb_extension")
             standalone.write_bytes(fixture.read_bytes())
             standalone_checks(cli(sys.argv[1], f"{Path(sys.argv[2]).resolve()}={standalone}"))
+            physical = binary.with_name("physical.duckdb_extension")
+            physical.write_bytes(fixture.read_bytes())
+            physical_checks(cli(sys.argv[1], f"{Path(sys.argv[2]).resolve()}={physical}", workers=1))
         cli(sys.argv[1], f"{Path(sys.argv[2]).resolve()}={standalone}", options=("--explain",))(
             "select operator_veto", error="operator veto")
         planning = binary.with_name("cppplanning.duckdb_extension")

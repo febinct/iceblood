@@ -222,6 +222,14 @@ void check(const std::string &version) {
         assert(std::strstr(error, reason));
     }
     mode = Mode::write;
+    // A local rewrite cannot select a provider-backed writer by name.
+    auto writer = std::find_if(m.functions.begin(), m.functions.end(),
+                               [](auto &f) { return f->desc.kind == IB_COPY && f->name == "records"; });
+    assert(writer != m.functions.end() && !(*writer)->data);
+    (*writer)->data = std::make_shared<int>(1);
+    assert(!fn.init(&call) && !state && !binds && std::filesystem::is_empty(root));
+    assert(std::strstr(error, "unsupported C++ COPY TO plan rewrite"));
+    (*writer)->data.reset();
     assert(fn.init(&call) && binds == 1);
     uint64_t ids[] = {7, 0};
     ib_vector column{IB_BIGINT, ids, valid};

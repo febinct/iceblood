@@ -635,6 +635,11 @@ priv fn Prepared.run_heeding(p: Prepared, pool: objstore.Pool, opt: scan.ScanOpt
     let sizes: u64 = pool.trace.begin("read statistics")
     let stats: Vec<TableStats> = read_stats(p.statement, p.tables, pool, opt.takes(.Counts)) catch { e => fail located("", e) }
     pool.trace.end(sizes)
+    // Late statistics rewrites would change the edge paths registered by a
+    // physical observer. Keep its optimized tree intact until execution.
+    if p.statement.physical.len() != 0 {
+        return run_bound(p.statement, p.tables, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?
+    }
     let applying: u64 = pool.trace.begin("apply statistics")
     let counted: Option<Statement> = with_listed_counts(p.statement, stats) catch { e => fail located("", e) }
     let asked: Statement = counted ?? p.statement.clone()
@@ -725,22 +730,39 @@ priv fn new_runner(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSt
 /// Leaves the answer's table, in memory if it is to be `whole`, and returns it with its columns. Otherwise it may be on disk,
 /// still to be sorted by `order`.
 priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, outlet: Option<view exec.Outlet>, mut order: Option<Order>) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if s.physical.len() == 0 { return run_statement_tree(s, mut r, pool, whole, outlet, mut order)? }
+    let result: Result<(u64, Vec<u64>), exec.Error> = try {
+        for edge in s.physical { send_edge(edge, "begin", "")? }
+        let out = run_statement_tree(s, mut r, pool, whole, outlet, mut order)?
+        for edge in s.physical { send_edge(edge, "finish", "")? }
+        move out
+    }
+    if result is .Err(_) {
+        // Keep the execution error even if the worker already discarded its state.
+        for edge in s.physical { let _ = (try send_edge(edge, "abort", "")).ok() }
+    }
+    result?
+}
+
+priv fn run_statement_tree(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, outlet: Option<view exec.Outlet>, mut order: Option<Order>) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     if s.stable_scalar { r.ctx.begin_stable_scalars()? }
     defer r.ctx.end_stable_scalars()
-    // A query used as a value only reads values and shared queries bound before it.
-    let every: Vec<u64> = [i for i in 0..r.shared.len()]
-    let (_, vis_params) = visible_outside_secure(s.plan, r.shared, s.params)
-    let main: Plan = if s.params.len() > 0 && r.opt.takes(.Together) { values_together(mut r, s.plan, vis_params, pool)? } else { s.plan.clone() }
-    for k in 0..s.params.len() {
-        if s.params[k].inner {
-            r.values.push(exec.Ex { op: .Param, typ: s.params[k].typ, v: k.to_i64() })
-            continue
+    let plan: Plan = if s.physical.len() != 0 { tap_statement(s, mut r, pool)? } else {
+        // A query used as a value only reads values and shared queries bound before it.
+        let every: Vec<u64> = [i for i in 0..r.shared.len()]
+        let (_, vis_params) = visible_outside_secure(s.plan, r.shared, s.params)
+        let main: Plan = if s.params.len() > 0 && r.opt.takes(.Together) { values_together(mut r, s.plan, vis_params, pool)? } else { s.plan.clone() }
+        for k in 0..s.params.len() {
+            if s.params[k].inner {
+                r.values.push(exec.Ex { op: .Param, typ: s.params[k].typ, v: k.to_i64() })
+                continue
+            }
+            let v: exec.Ex = if vis_params[k] { param_value(mut r, k, r.values.clone(), every, pool)? } else { param_value_hidden(mut r, k, r.values.clone(), every, pool)? }
+            r.values.push(move v)
         }
-        let v: exec.Ex = if vis_params[k] { param_value(mut r, k, r.values.clone(), every, pool)? } else { param_value_hidden(mut r, k, r.values.clone(), every, pool)? }
-        r.values.push(move v)
+        fill_shared(mut r, every, r.values.clone())?
+        main.with_params(r.values)?
     }
-    fill_shared(mut r, every, r.values.clone())?
-    let plan: Plan = main.with_params(r.values)?
     if r.opt.takes(.Fuse) { plan = groups_fused(mut r, plan) }
     if r.opt.takes(.Split) { plan = readers_first(mut r, plan, pool)? }
     if r.opt.takes(.Share) { plan = built_once(mut r, plan) }

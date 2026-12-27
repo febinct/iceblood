@@ -50,13 +50,21 @@ extern "C" {
 #define IB_ANY_STRUCT 36
 /* Constant VARCHAR input. The callback receives IB_VARCHAR. */
 #define IB_STRING_LITERAL 37
+/* DECIMAL with precision and scale supplied by the concrete input. */
+#define IB_ANY_DECIMAL 38
+#define IB_TIME_TZ 39
+#define IB_TIME_NS 40
+#define IB_BIT 41
+#define IB_BIGNUM 42
+#define IB_ANY_UNION 43
 /* An ANY overload with a custom implicit cast cost. Cost 5 is IB_ANY.
    These are declaration tags only. Vectors always use concrete tags. */
 #define IB_ANY_COST_BASE UINT64_C(0x4000)
 #define IB_ANY_COST_MAX UINT64_C(0x3fff)
 static inline bool ib_any_parameter(uint64_t tag) {
     if (tag >= IB_ANY_COST_BASE && tag <= IB_ANY_COST_BASE + IB_ANY_COST_MAX) return true;
-    return tag == IB_ANY || tag == IB_ANY_LIST || tag == IB_ANY_MAP || tag == IB_ANY_STRUCT || tag == IB_STRING_LITERAL;
+    return tag == IB_ANY || tag == IB_ANY_LIST || tag == IB_ANY_MAP || tag == IB_ANY_STRUCT ||
+           tag == IB_STRING_LITERAL || tag == IB_ANY_DECIMAL || tag == IB_ANY_UNION;
 }
 /* Descriptor initializers require a constant expression. For a computed
    index, use ib_nested_type_id so the expression is evaluated once. */
@@ -177,7 +185,13 @@ typedef struct { const ib_field *columns; void *user; } ib_table;
    microseconds from midnight. Timestamps count microseconds from the epoch
    or nanoseconds for _NS. _S and _MS are whole seconds and milliseconds
    stored in microseconds. Infinities are +/-INT64_MAX. TIMESTAMPTZ uses UTC.
-   VARCHAR, BLOB and UUID use ib_string (UUID is 16 bytes in RFC order).
+   TIME_NS counts nanoseconds since midnight. For TIME_TZ use local
+   microseconds u and seconds east of UTC z (-57599..57599), encoded as
+   (u - z * 1000000 + 100000000000) * 131072 + (57599 - z).
+   VARCHAR, BLOB, UUID, BIT and BIGNUM use ib_string. UUID is 16 bytes in
+   RFC order. BIT is a nonempty string of ASCII 0 and 1. BIGNUM is the
+   minimal big-endian magnitude with a three-byte big-endian length whose
+   high bit is set. Negative values invert all bytes, including the length.
    HUGEINT, UHUGEINT and unscaled DECIMAL use ib_wide, signed values in
    two's complement. INTERVAL uses ib_interval. */
 typedef struct { uint64_t type; void *data; uint8_t *valid; } ib_vector;

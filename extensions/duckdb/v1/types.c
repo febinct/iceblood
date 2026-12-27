@@ -67,7 +67,7 @@ typedef struct {
 typedef struct {
     struct _duckdb_logical_type handle;
     duckdb_type id;
-    char *alias;
+    char *alias, *crs;
     idx_t size, count;
     size_t refs;
     uint16_t nodes;
@@ -128,6 +128,7 @@ void ib_duck_destroy_type(duckdb_logical_type *handle) {
         free(type->members[i].name);
     }
     free(type->alias);
+    free(type->crs);
     free(type);
 }
 
@@ -138,6 +139,11 @@ const char *ib_duck_type_name(duckdb_logical_type handle) {
 char *ib_duck_alias(duckdb_logical_type handle) {
     const char *alias = ib_duck_type_name(handle);
     return alias ? copy_bytes(alias, strlen(alias)) : NULL;
+}
+
+static char *geometry_crs(duckdb_logical_type handle) {
+    const char *crs = info(handle) ? info(handle)->crs : NULL;
+    return crs ? copy_bytes(crs, strlen(crs)) : NULL;
 }
 
 void ib_duck_set_alias(duckdb_logical_type handle, const char *alias) {
@@ -161,6 +167,8 @@ duckdb_logical_type ib_duck_clone_type(duckdb_logical_type handle) {
     dst->scale = src->scale;
     dst->alias = ib_duck_alias(handle);
     if (src->alias && !dst->alias) goto fail;
+    dst->crs = geometry_crs(handle);
+    if (src->crs && !dst->crs) goto fail;
     for (idx_t i = 0; i < src->count; i++) {
         member m = src->members[i];
         if (m.name && !(dst->members[i].name = copy_bytes(m.name, strlen(m.name)))) goto fail;
@@ -260,7 +268,8 @@ bool ib_duck_equal(duckdb_logical_type a, duckdb_logical_type b) {
     if (a == b) return true;
     logical *x = info(a), *y = info(b);
     if (!x || !y || x->id != y->id || x->count != y->count || x->size != y->size ||
-        x->width != y->width || x->scale != y->scale || !same_text(x->alias, y->alias)) return false;
+        x->width != y->width || x->scale != y->scale || !same_text(x->alias, y->alias) ||
+        !same_text(x->crs, y->crs)) return false;
     for (idx_t i = 0; i < x->count; i++) {
         const char *left = x->members[i].name, *right = y->members[i].name;
         if (x->id == DUCKDB_TYPE_STRUCT ? strcasecmp(left, right) : !same_text(left, right)) return false;
@@ -318,6 +327,18 @@ static duckdb_logical_type logical_from(const ib_nested_type *types, idx_t count
     idx_t index = tag - IB_NESTED(0);
     if (!types || index >= count || depth >= 32) return NULL;
     const ib_nested_type *shape = &types[index];
+    // The CRS is part of the type. Each row contains a single WKB value.
+    if (shape->kind == IB_GEOMETRY) {
+        if (shape->count != 1 || !shape->fields || shape->fields[0].type != IB_BLOB) return NULL;
+        logical *t = new_type(DUCKDB_TYPE_GEOMETRY, 0);
+        if (!t) return NULL;
+        const char *crs = shape->fields[0].name;
+        if (crs && *crs && !(t->crs = copy_bytes(crs, strlen(crs)))) {
+            free(t);
+            return NULL;
+        }
+        return &t->handle;
+    }
     if (!shape->fields || !shape->count || shape->count >= 4096 ||
         !(shape->kind == IB_STRUCT || (shape->kind == IB_LIST && shape->count == 1) ||
           (shape->kind == IB_MAP && shape->count == 2))) return NULL;
@@ -1535,6 +1556,7 @@ static char *sql_string(duckdb_value handle) {
 void ib_duck_types_api(duckdb_ext_api_v1 *api) {
     api->duckdb_create_logical_type = ib_duck_type;
     api->duckdb_get_type_id = ib_duck_type_id;
+    api->duckdb_geometry_type_get_crs = geometry_crs;
     api->duckdb_destroy_logical_type = ib_duck_destroy_type;
     api->duckdb_logical_type_get_alias = ib_duck_alias;
     api->duckdb_logical_type_set_alias = ib_duck_set_alias;

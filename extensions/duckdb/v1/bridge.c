@@ -2,6 +2,7 @@
 #include "bridge.h"
 #include "copy.h"
 #include "replacements.h"
+#include "runtime.h"
 
 #include <dlfcn.h>
 #include <stddef.h>
@@ -14,28 +15,31 @@
 
 /* A v1 setter or callback often has no error return. Remember failures even
    when an extension ignores an API result or overwrites its own error. */
-static _Thread_local char *current_error;
+static _Thread_local ib_duck_scope active;
 
-char *ib_duck_enter(char *error) {
-    char *previous = current_error;
-    current_error = error;
+ib_duck_scope ib_duck_enter(char *error, const ib_duck_config *config) {
+    ib_duck_scope previous = active;
+    active.error = error;
+    /* Nested query result conversions have their own error buffer but
+       keep the connection authority of the enclosing callback. */
+    if (config) active.owner = config->owner;
     if (error) *error = 0;
     return previous;
 }
 
 bool ib_duck_failed(void) {
-    return current_error && current_error[0];
+    return active.error && active.error[0];
 }
 
-int32_t ib_duck_leave(char *previous) {
+int32_t ib_duck_leave(ib_duck_scope previous) {
     bool success = !ib_duck_failed();
-    current_error = previous;
+    active = previous;
     return success;
 }
 
 void ib_duck_error(const char *message) {
-    if (current_error && !*current_error)
-        snprintf(current_error, IB_ERROR_SIZE, "%s", message && *message ? message : "DuckDB extension error");
+    if (active.error && !*active.error)
+        snprintf(active.error, IB_ERROR_SIZE, "%s", message && *message ? message : "DuckDB extension error");
 }
 
 static duckdb_state fail(const char *message) {
@@ -82,7 +86,7 @@ static int32_t scalar(ib_call *call) {
     ib_duck_function *fn = call->user;
     scalar_call state = {.fn = fn, .call = call};
     struct _duckdb_function_info info = {&state};
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, fn->config);
     if (fn->scalar_bind) {
         struct _duckdb_bind_info bind = {&state};
         fn->scalar_bind(&bind);
@@ -184,14 +188,6 @@ typedef struct handle {
     struct handle *next, **prev;
 } handle;
 
-/* Opaque database and connection handles have no DuckDB C++ object.
-   Leave the public word null. A library using private C++ registration
-   must not interpret the adapter module as a DatabaseWrapper. */
-typedef struct {
-    struct _duckdb_database handle;
-    struct module *owner;
-} database_handle;
-
 typedef struct {
     uint16_t first, end;
 } slot_range;
@@ -213,7 +209,6 @@ typedef struct module {
     const ib_extension *dependency;
     bool alias_loaded, skipped;
     duckdb_ext_api_v1 api;
-    database_handle database;
     duckdb_database db;
     handle *handles;
     idx_t last_connection;
@@ -225,13 +220,15 @@ typedef struct module {
     size_t alias_count;
     duckdb_logical_type aliases[1024];
     ib_function *functions;
-    bool requested;
+    bool requested, executed_sql;
+    /* Never expose a module pointer as a private DatabaseWrapper. */
+    struct _duckdb_database database;
 } module;
 
 static _Thread_local module *loading;
 
 ib_duck_replacements *ib_duck_loading_replacements(duckdb_database db) {
-    return loading && db == &loading->database.handle ? &loading->replacements : NULL;
+    return loading && db == &loading->database ? &loading->replacements : NULL;
 }
 
 ib_duck_copies *ib_duck_loading_copies(duckdb_connection con) {
@@ -290,14 +287,13 @@ static void destroy_handle(handle *h) {
 
 static duckdb_state connect_db(duckdb_database db, duckdb_connection *out) {
     if (out) *out = NULL;
-    /* A serialized callback may open another connection to the database
-       retained at startup. Keep registration gated on loading. */
-    // A package may pass a private copy of the public handle. During
-    // registration compare identity before reading the adapter suffix.
-    module *m = loading;
-    if (!m && current_error && db) m = ((database_handle *)db)->owner;
-    if (!m || db != &m->database.handle || !out)
-        return fail("invalid DuckDB database");
+    /* A package may supply a private copy of the borrowed handle. Only
+       the exact opaque handle issued to this module is usable. Never read
+       through the caller's pointer, including after initialization. */
+    module *m = active.owner;
+    if (!m || !out || !db) return fail("invalid DuckDB database");
+    if (db != &m->database)
+        return fail("invalid DuckDB database: this extension must pass its original opaque get_database handle");
     handle *h = module_handle(m);
     if (!h) return DuckDBError;
     h->owner = m;
@@ -308,7 +304,11 @@ static duckdb_state connect_db(duckdb_database db, duckdb_connection *out) {
 
 const ib_host *ib_duck_host(duckdb_connection con) {
     module *m = con ? ((handle *)con)->owner : NULL;
-    return m && (loading == m || current_error) ? &m->host : NULL;
+    return m && m == active.owner ? &m->host : NULL;
+}
+
+void ib_duck_executed(const ib_host *host) {
+    if (loading && host == &loading->host) loading->executed_sql = true;
 }
 
 static const char *skip_space(const char *s) {
@@ -1264,6 +1264,15 @@ static bool metadata(module *m, const char *path, char *error) {
         snprintf(error, IB_ERROR_SIZE, "expected DuckDB platform " PLATFORM ", got %.32s", fields[6]);
         return false;
     }
+    /* This release's bundled core faults while retaining the host database.
+       Reject it before dlopen. A C_STRUCT footer alone cannot guarantee that
+       an initializer treats the public database handle as opaque. */
+    if (!m->unstable && !strcmp(m->name, "duckflight") && matches(fields[4], "v0.2.7") &&
+        matches(fields[5], "v1.5.6")) {
+        snprintf(error, IB_ERROR_SIZE,
+                 "duckflight v0.2.7: bundled core crashes during initialization with an opaque DuckDB database handle");
+        return false;
+    }
     memcpy(m->version, fields[4][0] ? fields[4] : fields[5], 32);
     return true;
 }
@@ -1320,7 +1329,7 @@ invalid:
     return false;
 }
 
-static bool load(module *m, const char *path, const ib_host *host, char *error) {
+static bool load(module *m, const char *path, const ib_host *host, char *error, bool worker) {
     const char *dependency = NULL;
     if (path && !strncmp(path, "adapter:", 8)) {
         dependency = path + 8;
@@ -1364,6 +1373,14 @@ static bool load(module *m, const char *path, const ib_host *host, char *error) 
         free(spec);
         if (!ok) return false;
     }
+    if (!strcmp(m->name, "quackformers") && !quackformers_runtime(worker, error)) return false;
+    if (!strcmp(m->name, "python_udf")) {
+        if (!python_runtime(error)) return false;
+#ifdef RTLD_NODELETE
+        // The interpreter can still refer to the package after dlclose.
+        mode |= RTLD_NODELETE;
+#endif
+    }
     m->library = dlopen(path, mode);
     if (!m->library) {
         snprintf(error, IB_ERROR_SIZE, "cannot load DuckDB extension: %s", dlerror());
@@ -1382,13 +1399,14 @@ static bool load(module *m, const char *path, const ib_host *host, char *error) 
     if (!legacy_table(m, error)) return false;
     m->config.api = &m->api;
     m->tail = &m->registered;
-    m->database.owner = m;
-    m->db = &m->database.handle;
+    m->config.owner = m;
+    m->replacements.config = &m->config;
+    m->db = &m->database;
     struct _duckdb_extension_info info = {m};
     struct duckdb_extension_access access = {extension_error, get_database, get_api};
     module *previous_module = loading;
     loading = m;
-    char *previous_error = ib_duck_enter(error);
+    ib_duck_scope previous_error = ib_duck_enter(error, &m->config);
     bool ok = entry(&info, &access);
     if (!ok) ib_duck_error("DuckDB extension initialization failed");
     if (m->replacements.first) ++m->desc.base.count;
@@ -1396,7 +1414,7 @@ static bool load(module *m, const char *path, const ib_host *host, char *error) 
     if (m->desc.base.count > 65535) ib_duck_error("too many DuckDB functions");
     if (m->dependency && (!m->alias_loaded || m->desc.base.count || m->skipped))
         ib_duck_error("expected a DuckDB alias that loads only the supplied dependency");
-    if (!m->requested || (!m->desc.base.count && !m->alias_loaded))
+    if (!m->requested || (!m->desc.base.count && !m->alias_loaded && !m->executed_sql))
         ib_duck_error("DuckDB extension registered no supported functions");
     loading = previous_module;
     if (!ib_duck_leave(previous_error)) return false;
@@ -1414,6 +1432,9 @@ static bool load(module *m, const char *path, const ib_host *host, char *error) 
         return true;
     }
 
+    /* A SQL-only package has a null function table. The host checks the
+       final macro catalog after all registration transactions have ended. */
+    if (!m->desc.base.count) return true;
     m->functions = calloc(m->desc.base.count, sizeof(*m->functions));
     if (!m->functions) {
         snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB extension descriptors");
@@ -1445,8 +1466,8 @@ static bool load(module *m, const char *path, const ib_host *host, char *error) 
     return true;
 }
 
-DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(
-    uint64_t abi, const char *config, char error[IB_ERROR_SIZE], const ib_host *host) {
+static const ib_extension *initialize(
+    uint64_t abi, const char *config, char error[IB_ERROR_SIZE], const ib_host *host, bool worker) {
     if (abi != IB_ABI_V1) {
         snprintf(error, IB_ERROR_SIZE, "unsupported Iceblood extension ABI");
         return NULL;
@@ -1460,11 +1481,21 @@ DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(
         memcpy(&m->host, host, host->size >= sizeof(ib_host) ? sizeof(ib_host) : offsetof(ib_host, extract));
     m->desc.base = (ib_extension){.abi = abi, .size = sizeof(ib_extension), .name = m->name,
                              .version = m->version, .user = m, .close = close_module};
-    if (!load(m, config, host, error)) {
+    if (!load(m, config, host, error, worker)) {
         close_module(m);
         return NULL;
     }
     return &m->desc.base;
+}
+
+DUCKDB_EXTENSION_API const ib_extension *iceblood_duckdb_v1_worker_init(
+    uint64_t abi, const char *config, char error[IB_ERROR_SIZE], const ib_host *host) {
+    return initialize(abi, config, error, host, true);
+}
+
+DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(
+    uint64_t abi, const char *config, char error[IB_ERROR_SIZE], const ib_host *host) {
+    return initialize(abi, config, error, host, false);
 }
 
 DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,

@@ -112,6 +112,8 @@ priv fn rewrite_copy_plan(j: Job, mut c: sql.CopyTo, mut p: CopyPlan, mut lake: 
 {
     allow_native_copy(lake)?
     if c.to.contains("\0") { fail said("COPY needs a file's name without zero bytes") }
+    // Resource IDs are opaque to the local file and rewrite machinery.
+    if p.native is .Some(remote) && remote_copy_owner(lake.extensions, remote).len() > 0 { return }
     let seen: Vec<u64> = []
     while p.native is .Some(address) {
         let .Some((i, format)) = copy_planner(lake.extensions, address) else { return }
@@ -125,14 +127,96 @@ priv fn rewrite_copy_plan(j: Job, mut c: sql.CopyTo, mut p: CopyPlan, mut lake: 
         let reply = call_extension_hook(lake.extensions[i], format, c.to, payload) catch { e => fail located(j.text, e) }
         let .Some(text) = move reply else { return }
         if !objstore.is_local(c.to) { fail said("extension COPY TO rewrite requires a local file") }
+        if text == "@orientation" {
+            if !c.to.contains("{ORIENTATION}") { fail bad_copy_rewrite() }
+            for side in ["R1", "R2"] {
+                let path = c.to.replace("{ORIENTATION}", side)
+                check_external_path(lake, path)?
+                lake.check_target(whole_path(objstore.slashed(path))?, false, pool)?
+            }
+            return
+        }
+        if text == "@header" { p.native_header = true; return }
+        if text == "@hudi" && same_name(format, "hudi") {
+            if lake.turn is .Some(_) { fail said("Hudi COPY requires autocommit") }
+            lake.check_frozen(whole_path(objstore.slashed(c.to))?, true, pool)?
+            return
+        }
+        if text == "@iceberg" && same_name(format, "duckport_iceberg") && seen.len() == 1 {
+            p.duckport = true
+            return
+        }
         if text == "@order12" {
             order_copy_keys(mut c.query)
             return
         }
         c.options = rewritten_copy_options(text, j.limits.memory)?
         p = copy_plan(c, j.text, lake.extensions)?
+        if p.native is .Some(next) && remote_copy_owner(lake.extensions, next).len() > 0 { fail said("extension COPY TO cannot redirect to a remote writer") }
         if makes_many(p) || !p.empty || p.files_back || p.types_back || p.stats_back || p.conflict != .Refuse {
             fail said("extension COPY TO must keep one destination and return only Count")
         }
     }
+}
+
+/// DuckPort's ordinary writer creates the catalog entry before receiving
+/// any rows. Keep the bound options but use Iceberg staged creation so a
+/// failed query never leaves a visible empty table.
+priv fn duckport_target(c: sql.CopyTo, lake: Lake) -> (Vec<str>, str) needs { std.sys.Fs } fails { Error } {
+    let uri: str = ""
+    let warehouse: str = ""
+    let root: str = ""
+    for o in c.options {
+        if o.name == "format" { continue }
+        if o.form != .Text || o.values.len() != 1 || o.values[0].contains("\0") { fail said("DuckPort Iceberg COPY needs text options") }
+        match o.name {
+            "catalog_uri" => { uri = o.values[0].clone() }
+            "storage_root" => { root = o.values[0].clone() }
+            "warehouse" => { warehouse = o.values[0].clone() }
+            _ => fail said("unsupported DuckPort Iceberg COPY option ${o.name}"),
+        }
+    }
+    if uri.len() == 0 || root.len() == 0 { fail said("DuckPort: Iceberg COPY requires CATALOG_URI and STORAGE_ROOT") }
+    if !uri.starts_with("http://") && !uri.starts_with("https://") { fail said("DuckPort: CATALOG_URI must use http:// or https://") }
+    if objstore.climbs(root) { fail said("invalid DuckPort STORAGE_ROOT") }
+    check_external_path(lake, uri)?
+    check_external_path(lake, root)?
+    let parts = c.to.split(".")
+    if parts.len() < 2 || parts.any(|s: str| -> bool { !extension.identifier(s) }) { fail said("DuckPort Iceberg COPY needs namespace.table") }
+    let missing = said("DuckPort Iceberg COPY requires one attached REST catalog matching CATALOG_URI and WAREHOUSE")
+    if lake.rest.len() == 0 { fail missing }
+    let alias = lake.rest[0].for_copy(uri, warehouse) ?? fail missing
+    let name: Vec<str> = [move alias]
+    name.append_cloned(parts)
+    if !in_catalog(name, lake) { fail said("DuckPort Iceberg COPY destination is not a catalog table") }
+    lake.guard_table(name)?
+    if !lake.rest[0].stages(name) { fail said("DuckPort Iceberg COPY requires STAGE_CREATE") }
+    (move name, whole_path(root)?)
+}
+
+priv fn duckport_copy(j: Job, c: sql.CopyTo, mut lake: Lake, pool: objstore.Pool) -> (str, Vec<str>, Vec<(str, scan.ScanStats)>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let (name, root) = duckport_target(c, lake)?
+    if lake.turn is .Some(t) && t.dropped.len() > 0 { fail said("DuckPort Iceberg COPY cannot follow a pending DROP TABLE") }
+    if found_table(name, mut lake, pool)? is .Some(_) { fail .Ledger { error: .Exists { name } } }
+    let make = sql.CreateTable { name: name.clone(), replace: false, absent: false, columns: [], names: [], parts: [], options: [], query: [c.query.clone()] }
+    let columns = columns_from(j, c.query, [], false, mut lake, pool)?
+    let table = new_table(j, make, columns, mut lake, pool)?
+    if table.name != name { fail said("ambiguous DuckPort Iceberg table name") }
+    let o = coming_table(table, true, mut lake, pool)?
+    if !o.is_coming() { fail said("DuckPort Iceberg COPY requires a staged table") }
+    // The catalog chooses the location. Enforce the root on both the data
+    // and the metadata paths, including property overrides, before writing.
+    let data = o.new_data() catch { e => fail ledger_error(e) }
+    let metadata = o.new_metadata() catch { e => fail ledger_error(e) }
+    for path in [o.table.location.clone(), move data, move metadata] {
+        if !objstore.lies_in([root.clone()], path) { fail said("DuckPort Iceberg table lies outside STORAGE_ROOT") }
+        check_external_path(lake, path)?
+        lake.check_frozen(path, true, pool)?
+    }
+    lake.note_made(name)
+    let n = fill(j, mut o, name, [], false, make.query, mut lake, pool)?.count
+    lake.made_here(name[name.len() - 1])
+    (copy_answer(n, [], false, .None), [], [])
 }

@@ -1,0 +1,108 @@
+/// Serialize statement-local relations and scalar values before their users.
+/// Definitions are nested, so all references still use the statement's own
+/// indices, even when a value reads a CTE and the next CTE reads the value.
+namespace engine
+
+priv fn planning_param(s: Statement, i: u64) -> Option<exec.Type> {
+    if i >= s.params.len() || s.params[i].inner { return .None }
+    if s.params[i].id is .Some(id) {
+        let t = planning_column(s, id)?
+        if t.kept() != s.params[i].typ { return .None }
+        return .Some(t)
+    }
+    if s.params[i].typ != .Bool { return .None }
+    .Some(.Bool)
+}
+
+priv fn planning_definitions(s: Statement, mut w: PlanningText) -> Option<u64> {
+    let count = s.shared.len() + s.params.len()
+    if count >= 64 { return .None }
+    if count == 0 { return .Some(0) }
+    let shared: Vec<u64> = [i for i in 0..s.shared.len()]
+    let params: Vec<u64> = [i for i in 0..s.params.len()]
+    let depth: u64 = 0
+    while depth < count {
+        let before = depth
+        for k in 0..shared.len() {
+            let i = shared[k]
+            if depends(s.shared[i], shared, params) { continue }
+            let name = objstore.hex(std.bytes.of_str("cte$i"))
+            if !planning_fixed(mut w, "C$i:$name") { return .None }
+            depth += 1
+            let body = planning_tree(s, s.shared[i], mut w, depth)?
+            if body.outputs() != s.shared[i].outputs() || depends(body, shared, params) { return .None }
+            if w.reply { w.definitions.push((false, i, move body)) }
+            shared = [j for j in shared if j != i]
+            break
+        }
+        // The executor evaluates parameters in binding order. No rewrite
+        // may make a parameter depend on one after it.
+        if params.len() > 0 && !depends(s.params[params[0]].plan, shared, params) {
+            let i = params[0]
+            let p: view Param = s.params[i]
+            let tag = planning_tag(planning_param(s, i)?)?
+            if !planning_fixed(mut w, "B$i:$tag:${planning_flag(p.id is .None)}") { return .None }
+            depth += 1
+            let body = planning_tree(s, p.plan, mut w, depth)?
+            if p.id is .Some(id) && body.outputs() != [id] { return .None }
+            if depends(body, shared, params) { return .None }
+            if w.reply { w.definitions.push((true, i, move body)) }
+            params = [j for j in params if j != i]
+        }
+        if before == depth { return .None }
+    }
+    .Some(depth)
+}
+
+/// Each reader may keep a different subset of the materialized columns.
+/// The projection over its reference uses the producer's original order.
+priv fn planning_shared(s: Statement, p: Plan, mut w: PlanningText, depth: u64) -> Option<Plan> {
+    let .Shared { query, ids, from } = p else { return .None }
+    if query >= s.shared.len() || ids.len() != from.len() || ids.len() > 4096 { return .None }
+    let source = s.shared[query].outputs()
+    let subset = source != from
+    if subset && (depth + 1 >= 64 || !planning_fixed(mut w, "P${ids.len()}")) { return .None }
+    if !planning_fixed(mut w, "R$query") { return .None }
+    let fields: Vec<u64> = []
+    for i in 0..ids.len() {
+        let t = planning_column(s, ids[i])?
+        if t != planning_column(s, from[i])? { return .None }
+        if !subset { continue }
+        let name = objstore.hex(std.bytes.of_str(s.columns[ids[i]].name))
+        let tag = planning_tag(t)?
+        let x = planning_field(s, source, exec.Ex.col(from[i], t.kept()), t, "$tag:$name:", mut w)?
+        if x.op != .Col { return .None }
+        fields.push(x.v.to_u64())
+    }
+    if !subset { return .Some(p.clone()) }
+    .Some(.Shared { query, ids: ids.clone(), from: move fields })
+}
+
+priv fn planning_set(s: Statement, p: Plan, mut w: PlanningText, depth: u64) -> Option<Plan> {
+    let .Set { kind, left, right, ids, left_ids, right_ids } = p else { return .None }
+    if ids.len() == 0 && kind != .UnionAll || ids.len() > 4096 || ids.len() != left_ids.len() || ids.len() != right_ids.len() { return .None }
+    for i in 0..ids.len() {
+        let t = planning_column(s, ids[i])?
+        if planning_column(s, left_ids[i])? != t || planning_column(s, right_ids[i])? != t { return .None }
+    }
+    let code: u64 = match kind {
+        .UnionAll => 0, .Intersect => 2, .Except => 3, .IntersectAll => 4, .ExceptAll => 5,
+    }
+    if !planning_fixed(mut w, "U$code") { return .None }
+    let l = planning_branch(s, left, left_ids, mut w, depth + 1)?
+    let r = planning_branch(s, right, right_ids, mut w, depth + 1)?
+    if l.outputs() != left_ids || r.outputs() != right_ids { return .None }
+    .Some(p.over([move l, move r]))
+}
+
+/// An UNNEST still produces the series column even when a UNION ALL
+/// reader needs only the number of rows. Show the same empty projection
+/// that the set operator otherwise performs implicitly.
+priv fn planning_branch(s: Statement, child: Plan, ids: Vec<u64>, mut w: PlanningText, depth: u64) -> Option<Plan> {
+    if ids.len() == 0 && child.outputs().len() != 0 {
+        if !planning_fixed(mut w, "P0") { return .None }
+        let input = planning_tree(s, child, mut w, depth + 1)?
+        return .Some(.Project { input: move input, items: [] })
+    }
+    planning_tree(s, child, mut w, depth)
+}

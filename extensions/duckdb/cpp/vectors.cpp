@@ -638,7 +638,12 @@ ib_wide widen(const Vector &v, uint64_t i) {
         std::memcpy(&x, static_cast<uint8_t *>(data) + i * width, width);
     }
     }
-    if (v.type.id() == 17 || v.type.id() == 18) {
+    if (v.type.id() == timetz_id) {
+        const auto zone = x.lo & 0xffffff;
+        const auto us = x.lo >> 24;
+        require(zone <= 115198 && us <= 86400000000ULL, "invalid C++ TIME WITH TIME ZONE");
+        x.lo = (us + 100000000000ULL - (57599 - int64_t(zone)) * 1000000) * 131072 + zone;
+    } else if (v.type.id() == 17 || v.type.id() == 18) {
         int64_t micros;
         auto tag = v.type.id() == 17 ? IB_TIMESTAMP_S : IB_TIMESTAMP_MS;
         require(ib_timestamp_micros(tag, int64_t(x.lo), &micros), "C++ timestamp out of range");
@@ -725,6 +730,11 @@ void pack(const Vector &src, uint64_t i, std::string &out, bool tagged, bool nes
         emit(out, uint32_t(e.length));
         for (uint64_t j = 0; j < e.length; ++j)
             pack(b.child(), e.offset + j, out, v.type.id() != 102, true);
+    } else if (v.type.id() == bit_id) {
+        auto &s = static_cast<Text *>(b.data())[i];
+        auto text = bit_text(s.bytes(), s.size);
+        if (nested) emit(out, uint32_t(text.size()));
+        append(out, text.data(), text.size());
     } else if (b.kind == strings) {
         auto &s = static_cast<Text *>(b.data())[i];
         if (nested) emit(out, s.size);
@@ -754,7 +764,7 @@ void store(ib_call &call, ib_vector &out, uint64_t j, const Vector &src, uint64_
     if (!out.valid[j]) return;
     require(v.type.id() != sqlnull_id, "non-NULL C++ SQLNULL result");
     if (out.type == IB_VARCHAR || out.type == IB_JSON || out.type == IB_BLOB || out.type == IB_UUID ||
-        out.type >= IB_NESTED(0)) {
+        out.type == IB_BIT || out.type == IB_BIGNUM || out.type >= IB_NESTED(0)) {
         auto &r = Result::owner(call);
         auto &s = r.strings.emplace_back();
         pack(v, i, s, false, false);
@@ -822,7 +832,8 @@ Chunk::Chunk(const Module &m, const ib_vector *inputs, uint64_t argc, uint64_t n
         const bool literal = i < 64 ? (constants >> i) & 1 : extra && (extra->at(i - 64) & IB_LITERAL);
         if (literal) v.buffer->set_type(constant);
         for (uint64_t j = 0; j < (literal && n ? 1 : n); ++j) {
-            if (v.buffer->kind == strings && v.type.id() != type_id && a.valid[offset + j]) {
+            if (v.buffer->kind == strings && v.type.id() != type_id && v.type.id() != bit_id &&
+                v.type.id() != bignum_id && a.valid[offset + j]) {
                 auto s = static_cast<const ib_string *>(a.data)[offset + j];
                 static_cast<Lanes &>(*v.buffer).put_text(j, s.data, s.size);
             } else {
@@ -953,13 +964,16 @@ void Chunk::project(ib_call &call, size_t column, uint64_t offset, const Logical
     for (uint64_t i = 0; i < size(); ++i) store(call, *call.out, offset + i, v, i);
 }
 
-void Chunk::copy(ib_call &call, uint64_t n, uint64_t to, uint64_t from) const {
+void Chunk::copy(ib_call &call, uint64_t n, uint64_t to, uint64_t from, const std::vector<uint64_t> *projection) const {
     require(from <= size() && n <= size() - from && to <= call.count && n <= call.count - to,
             "invalid C++ extension output range");
     auto &cols = impl->data.columns;
     require(cols.size() == impl->tags.size(), "C++ extension changed output column count");
-    for (size_t k = 0; k < cols.size(); ++k) {
-        auto out = call.out[k];
+    const auto width = projection ? projection->size() : cols.size();
+    for (size_t i = 0; i < width; ++i) {
+        size_t k = projection ? (*projection)[i] : i;
+        require(k < cols.size(), "C++ extension projection out of range");
+        auto out = call.out[i];
         require(impl->tags[k] && out.type == impl->tags[k], "C++ extension output type mismatch");
         check_output(impl->schema[k], cols[k]);
         for (uint64_t j = 0; j < n; ++j) store(call, out, to + j, cols[k], from + j);

@@ -4,6 +4,7 @@
 
 namespace ibcpp {
 inline constexpr uint8_t any_id = 3, type_id = 6;
+inline constexpr uint8_t template_id = 5, timetz_id = 34, time_ns_id = 35, bit_id = 36, bignum_id = 39;
 inline constexpr uint8_t sqlnull_id = 1, enum_id = 104, union_id = 107, array_id = 108,
                          variant_id = 109, tuple_id = 110;
 // One intrusive reference. Ownership can pass in either direction across
@@ -50,6 +51,10 @@ static_assert(offsetof(Value, data) == 16 && offsetof(Value, info) == 32);
 uint8_t logical_id(const void *logical);
 bool is_any(const LogicalType &);
 bool has_any(const LogicalType &);
+bool has_template(const LogicalType &);
+using TemplateTypes = std::map<std::string, LogicalType>;
+void bind_templates(TemplateTypes &, const LogicalType &pattern, const LogicalType &actual);
+LogicalType apply_templates(const TemplateTypes &, const LogicalType &);
 LogicalType bind_any(const LogicalType &declared, const LogicalType &concrete);
 LogicalType parameter_target(const LogicalType &);
 uint64_t parameter_type(Module &, const LogicalType &, bool table);
@@ -61,9 +66,11 @@ void describe_result(ib_call &, const LogicalType &, const char *field = "result
 void verify_result(const Module &, const ib_call &, const LogicalType &);
 uint8_t physical_type(uint64_t ib);
 LogicalType pointer_type();
+LogicalType unbound_decimal_type();
 LogicalType unknown_type();
 LogicalType sqlnull_type();
 LogicalType type_type();
+std::string bit_text(const char *, size_t);
 std::string type_name(const std::string &encoded);
 LogicalType make_type(const Module &, uint64_t ib);
 LogicalType copy_type(const void *logical);

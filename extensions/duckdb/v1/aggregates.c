@@ -3,7 +3,7 @@
 static int32_t aggregate_init(ib_call *call) {
     ib_duck_function *fn = call->user;
     struct _duckdb_function_info info = {fn};
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, fn->config);
     fn->init(&info, call->state);
     return ib_duck_leave(previous);
 }
@@ -11,7 +11,7 @@ static int32_t aggregate_init(ib_call *call) {
 static int32_t aggregate_update(ib_call *call) {
     ib_duck_function *fn = call->user;
     struct _duckdb_function_info info = {fn};
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, fn->config);
     // Iceblood sends one group per call. DuckDB expects one state pointer per row.
     duckdb_aggregate_state states[IB_DUCK_VECTOR_SIZE];
     for (idx_t offset = 0; offset < call->count;) {
@@ -36,7 +36,7 @@ static int32_t aggregate_combine(ib_call *call) {
     struct _duckdb_function_info info = {fn};
     duckdb_aggregate_state source = (duckdb_aggregate_state)call->other;
     duckdb_aggregate_state target = call->state;
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, fn->config);
     fn->combine(&info, &source, &target, 1);
     return ib_duck_leave(previous);
 }
@@ -46,7 +46,7 @@ static int32_t aggregate_finalize(ib_call *call) {
     struct _duckdb_function_info info = {fn};
     duckdb_aggregate_state state = call->state;
     duckdb_vector out;
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, fn->config);
     int32_t ok = ib_duck_output(call, 1, &out);
     if (ok) {
         fn->finalize(&info, &state, out, 1, 0);
@@ -59,7 +59,7 @@ static int32_t aggregate_finalize(ib_call *call) {
 static int32_t aggregate_destroy(ib_call *call) {
     ib_duck_function *fn = call->user;
     duckdb_aggregate_state state = call->state;
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, fn->config);
     fn->destroy(&state, 1);
     return ib_duck_leave(previous);
 }

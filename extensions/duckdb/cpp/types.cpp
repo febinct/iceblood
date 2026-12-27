@@ -25,12 +25,13 @@ constexpr Leaf leaves[] = {
     {IB_FLOAT,22,11}, {IB_DOUBLE,23,12}, {IB_VARCHAR,25,200}, {IB_BLOB,26,200},
     {IB_INTERVAL,27,21}, {IB_UTINYINT,28,2}, {IB_USMALLINT,29,4}, {IB_UINTEGER,30,6},
     {IB_UBIGINT,31,8}, {IB_TIMESTAMPTZ,32,9}, {IB_TIMESTAMPTZ_NS,33,9},
+    {IB_TIME_TZ,timetz_id,9}, {IB_TIME_NS,time_ns_id,9}, {IB_BIT,bit_id,200}, {IB_BIGNUM,bignum_id,200},
     {IB_UHUGEINT,49,203}, {IB_HUGEINT,50,204}, {IB_UUID,54,204}
 };
 constexpr uint8_t decimal_id = 21, string_literal_id = 37, geometry_id = 60;
 constexpr uint8_t struct_id = 100, list_id = 101, map_id = 102;
 constexpr uint8_t decimal_info = 2, list_info = 4, struct_info = 5, any_info = 10, geo_info = 13;
-constexpr uint8_t enum_info = 6, array_info = 9;
+constexpr uint8_t enum_info = 6, array_info = 9, template_info = 12;
 struct ArrayParameters {
     LogicalType child;
     uint32_t size;
@@ -126,6 +127,7 @@ bool TypeInfo::equal(const TypeInfo *other) const {
     if (this == other) return true;
     if (id != other->id || alias != other->alias || extension != other->extension) return false;
     if (kind != other->kind) return false;
+    if (kind == template_info) return param<std::string>(this) == param<std::string>(other);
     if (kind == any_info) {
         const auto &a = param<AnyParameters>(this), &b = param<AnyParameters>(other);
         return a.score == b.score && a.target == b.target;
@@ -230,10 +232,15 @@ LogicalType parameter_target(const LogicalType &type) {
 
 namespace {
 bool bare(const LogicalType &type) {
-    if (type.info->kind || !type.alias().empty() || type.has_extension()) return false;
+    if (!type.alias().empty() || type.has_extension()) return false;
+    if ((type.id() == struct_id || type.id() == tuple_id || type.id() == union_id) &&
+        type.physical() == 24 && type.info->kind == struct_info)
+        return type.child_count() == 0;
+    if (type.info->kind) return false;
     switch (type.id()) {
     case list_id: case map_id: return type.physical() == 23;
-    case struct_id: return type.physical() == 24;
+    case struct_id: case union_id: case tuple_id: return type.physical() == 24;
+    case decimal_id: return type.physical() == 255;
     case array_id: return type.physical() == 29;
     default: return false;
     }
@@ -268,6 +275,7 @@ LogicalType LogicalType::child(size_t index) const {
 }
 
 LogicalType pointer_type() { return LogicalType(new TypeInfo(0, 51, 8)); }
+LogicalType unbound_decimal_type() { return LogicalType(new TypeInfo(0, decimal_id, 255)); }
 LogicalType unknown_type() { return LogicalType(new TypeInfo(0, 2, 255)); }
 LogicalType sqlnull_type() { return LogicalType(new TypeInfo(0, sqlnull_id, 7)); }
 LogicalType type_type() { return LogicalType(new TypeInfo(0, type_id, 200)); }
@@ -396,6 +404,9 @@ LogicalType variant_type() {
 }
 
 uint64_t table_parameter_type(Module &m, const LogicalType &type) {
+    // A descriptor slot only. The alias tells the SQL binder that the
+    // argument is reserved for a package call. No BLOB becomes a pointer.
+    if (type.id() == 51 && type.physical() == 8 && type == pointer_type()) return IB_BLOB;
     if (buffer_list(type)) return m.shape(IB_LIST, {{"", IB_BLOB}});
     return read_type(m, &type);
 }
@@ -481,30 +492,47 @@ size_t LogicalType::child_count() const {
 }
 
 namespace {
-bool contains_any(const LogicalType &type, size_t depth, size_t &nodes) {
+const std::string &template_name(const LogicalType &type) {
+    if (type.info->kind != template_info || type.physical() != 255 || type.has_extension() ||
+        !type.alias().empty()) throw std::runtime_error("invalid C++ template parameter");
+    const auto &name = param<std::string>(type.info);
+    if (name.empty() || name.size() > 4095 || name.find('\0') != std::string::npos)
+        throw std::runtime_error("invalid C++ template name");
+    return name;
+}
+
+bool contains_any(const LogicalType &type, size_t depth, size_t &nodes, bool only_templates = false) {
     if (!type.info || depth > 64 || ++nodes > 8192) throw std::runtime_error("invalid C++ parameter type");
-    if (type.id() == any_id) {
-        parameter_target(type);
+    if (type.id() == template_id) {
+        template_name(type);
         return true;
     }
-    if (bare(type) || variable_array(type)) return true;
+    if (type.id() == any_id) {
+        auto target = parameter_target(type);
+        return !only_templates || (target.id() != any_id && contains_any(target, depth + 1, nodes, true));
+    }
+    if (!only_templates && (bare(type) || variable_array(type))) return true;
     if (type.info->kind == list_info || type.info->kind == array_info)
-        return contains_any(type.child(), depth + 1, nodes);
+        return contains_any(type.child(), depth + 1, nodes, only_templates);
     bool found = false;
     for (size_t i = 0; i < type.child_count(); ++i)
-        found |= contains_any(type.child(i), depth + 1, nodes);
+        found |= contains_any(type.child(i), depth + 1, nodes, only_templates);
     return found;
 }
 
 // Preserve declared aliases, fixed lengths and concrete siblings. Validate
 // the resolved host storage graph before any physical lane can be read.
 LogicalType specialize(const LogicalType &pattern, const LogicalType &actual) {
+    if (pattern.id() == template_id) {
+        template_name(pattern);
+        return actual;
+    }
     if (pattern.id() == any_id) {
         auto target = parameter_target(pattern);
         return target.id() == any_id ? actual : specialize(target, actual);
     }
     if (bare(pattern)) {
-        if (pattern.id() != actual.id()) throw std::runtime_error("C++ nested parameter kind mismatch");
+        if (pattern.id() != actual.id()) throw std::runtime_error("C++ parameter kind mismatch");
         return actual;
     }
     if (!has_any(pattern)) return pattern;
@@ -540,6 +568,58 @@ bool has_any(const LogicalType &type) {
     return contains_any(type, 0, nodes);
 }
 
+bool has_template(const LogicalType &type) {
+    size_t nodes = 0;
+    return contains_any(type, 0, nodes, true);
+}
+
+// One environment per call, shared across arguments including repeated
+// slots. The host has already chosen the concrete lane widths. Reject
+// inconsistent instantiations before invoking any package callback.
+void bind_templates(TemplateTypes &types, const LogicalType &pattern, const LogicalType &actual) {
+    if (!has_template(pattern)) return;
+    if (pattern.id() == template_id) {
+        const auto &name = template_name(pattern);
+        if (has_any(actual)) throw std::runtime_error("unresolved C++ template argument " + name);
+        auto [it, added] = types.emplace(name, actual);
+        if (!added && !(it->second == actual))
+            throw std::runtime_error("conflicting C++ template types for " + name);
+        return;
+    }
+    if (pattern.id() == any_id) return bind_templates(types, parameter_target(pattern), actual);
+    if (pattern.id() != actual.id() || pattern.child_count() != actual.child_count())
+        throw std::runtime_error("C++ template argument shape mismatch");
+    if (pattern.info->kind == list_info || pattern.info->kind == array_info)
+        return bind_templates(types, pattern.child(), actual.child());
+    for (size_t i = 0; i < pattern.child_count(); ++i)
+        bind_templates(types, pattern.child(i), actual.child(i));
+}
+
+LogicalType apply_templates(const TemplateTypes &types, const LogicalType &type) {
+    if (!has_template(type)) return type;
+    if (type.id() == template_id) {
+        const auto &name = template_name(type);
+        auto it = types.find(name);
+        if (it == types.end()) throw std::runtime_error("unbound C++ result template " + name);
+        return it->second;
+    }
+    if (type.id() == any_id) return apply_templates(types, parameter_target(type));
+    if (type.has_extension()) throw std::runtime_error("unsupported C++ extension type metadata");
+    LogicalType result;
+    if (type.info->kind == list_info)
+        result = LogicalType(new Parameterized<LogicalType>(list_info, type.id(), 23, apply_templates(types, type.child())));
+    else if (type.info->kind == array_info) {
+        ArrayParameters p{apply_templates(types, type.child()), type.array_size()};
+        result = LogicalType(new Parameterized<ArrayParameters>(array_info, array_id, 29, std::move(p)));
+    } else {
+        auto fields = param<Fields>(type.info);
+        for (auto &field : fields) field.second = apply_templates(types, field.second);
+        result = LogicalType(new Parameterized<Fields>(struct_info, type.id(), 24, std::move(fields)));
+    }
+    result.info->alias = type.alias();
+    return result;
+}
+
 LogicalType bind_any(const LogicalType &declared, const LogicalType &concrete) {
     auto result = specialize(declared, concrete);
     Module schema;
@@ -569,6 +649,9 @@ uint64_t parameter_type(Module &m, const LogicalType &declared, bool table) {
         case list_id: case array_id: return IB_ANY_LIST;
         case map_id: return IB_ANY_MAP;
         case struct_id: return IB_ANY_STRUCT;
+        case union_id: return IB_ANY_UNION;
+        case tuple_id: throw std::runtime_error("C++ tuple input requires concrete fields");
+        case decimal_id: return IB_ANY_DECIMAL;
         default: return IB_ANY;
         }
     }
@@ -796,6 +879,18 @@ void serialize_type(std::string &out, const LogicalType &t) {
 }
 }
 
+std::string bit_text(const char *bytes, size_t size) {
+    if (!bytes || size < 2 || size > 12500001) throw std::runtime_error("invalid C++ BIT length");
+    const auto *data = reinterpret_cast<const uint8_t *>(bytes);
+    const auto pad = data[0];
+    if (pad > 7 || (data[1] >> (8 - pad)) != (1 << pad) - 1)
+        throw std::runtime_error("invalid C++ BIT padding");
+    std::string result((size - 1) * 8 - pad, '0');
+    for (size_t j = pad; j < result.size() + pad; ++j)
+        if (data[1 + j / 8] & (128 >> (j % 8))) result[j - pad] = '1';
+    return result;
+}
+
 std::string type_name(const std::string &encoded) {
     TypeReader reader{{reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size(), 0}};
     auto type = reader.read();
@@ -813,6 +908,24 @@ void bytes(Value &v, ib_string s) {
         std::string encoded;
         serialize_type(encoded, parse_type(std::string(s.data, s.size), nullptr));
         v.set_bytes(std::move(encoded));
+    } else if (v.type.id() == bit_id) {
+        require(s.size && s.size <= 100000000);
+        const size_t pad = (8 - s.size % 8) % 8;
+        std::string bits(1 + (pad + s.size) / 8, 0);
+        bits[0] = char(pad);
+        bits[1] = char(0xffu << (8 - pad));
+        for (size_t i = 0; i < s.size; ++i) {
+            require(s.data[i] == '0' || s.data[i] == '1');
+            if (s.data[i] == '1') bits[1 + (i + pad) / 8] |= char(128 >> ((i + pad) % 8));
+        }
+        v.set_bytes(std::move(bits));
+    } else if (v.type.id() == bignum_id) {
+        require(s.size >= 4);
+        const auto *b = reinterpret_cast<const uint8_t *>(s.data);
+        const unsigned mask = b[0] < 128 ? 255 : 0;
+        const unsigned n = (((b[0] ^ mask) & 127) << 16) | ((b[1] ^ mask) << 8) | (b[2] ^ mask);
+        require(n == s.size - 3 && (b[3] != mask || (!mask && n == 1)));
+        v.set_bytes(std::string(s.data, s.size));
     } else if (v.type.id() == variant_id) {
         require(s.size <= variant_json_limit);
         v = decode_variant(v.type, std::string(s.data ? s.data : "", s.size));
@@ -843,8 +956,16 @@ void bytes(Value &v, ib_string s) {
 // Numeric slots are already sign- or zero-extended, so every narrow
 // integer occupies its physical lane at the start of the union.
 void fixed(Value &v, ib_wide data, bool packed) {
+    // A packed keyword STRUCT must never contain address lanes.
+    require(v.type.id() != 51);
     require(v.type.id() != sqlnull_id);
-    if (v.type.id() == 17 || v.type.id() == 18) {
+    if (v.type.id() == time_ns_id) require(data.lo <= 86400000000000ULL);
+    if (v.type.id() == timetz_id) {
+        const auto zone = data.lo % 131072;
+        const auto us = int64_t(data.lo / 131072) - 100000000000LL + (57599 - int64_t(zone)) * 1000000;
+        require(zone <= 115198 && us >= 0 && us <= 86400000000LL);
+        v.data.lo = (uint64_t(us) << 24) | zone;
+    } else if (v.type.id() == 17 || v.type.id() == 18) {
         auto tag = v.type.id() == 17 ? IB_TIMESTAMP_S : IB_TIMESTAMP_MS;
         v.data.lo = ib_timestamp_ticks(tag, int64_t(data.lo));
     } else if (v.type.physical() == 11) {
@@ -947,6 +1068,7 @@ Value make_value(const LogicalType &type, const ib_vector &arg, uint64_t row) {
 }
 
 Value make_table_value(const LogicalType &type, const ib_vector &arg, std::deque<std::string> &buffers) {
+    if (type.id() == 51) throw std::runtime_error("POINTER requires an extension-owned table argument");
     if (!buffer_list(type)) return make_value(type, arg);
     require(arg.type >= IB_NESTED(0) && arg.valid && arg.valid[0] == 1 && arg.data);
     const auto &s = at<ib_string>(arg.data);

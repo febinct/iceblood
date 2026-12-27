@@ -27,14 +27,14 @@ priv fn export_database(j: Job, of: str, to: str, options: Vec<sql.CopyOption>, 
 priv fn export_all(j: Job, to: str, given: Vec<sql.CopyOption>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
     let options: Vec<sql.CopyOption> = given.clone()
     if !options.any(|o: sql.CopyOption| -> bool { o.name == "format" }) { options.push(sql.CopyOption { name: "format", values: ["csv"], keys: [], at: 0 }) }
-    let plan: CopyPlan = copy_plan(sql.CopyTo { query: sql.table_query(["t"]), to: "t", options: options.clone() }, j.text)?
+    let plan: CopyPlan = copy_plan(sql.CopyTo { query: sql.table_query(["t"]), to: "t", options: options.clone() }, j.text, lake.extensions)?
     if makes_many(plan) || plan.files_back { fail said("$ONE_FILE${std.text.join([std.text.upper(o.name) for o in options if !(o.name is "format") && !is_one_of(READ_TOO, o.name)], ", ")}") }
     let dir: str = to.clone()
     while dir.len() > 1 && dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
 
     let all: Vec<Relation> = [r.clone() for r in relations(true, mut lake, pool)? if r.db == lake.database()]
     for r in all { if r.columns.len() == 0 { fail said("${relation_name(r)} can't be read, so the database can't be exported") } }
-    let tables: Vec<Relation> = [r.clone() for r in all if r.kind != "VIEW"]
+    let tables: Vec<Relation> = parents_first([r.clone() for r in all if r.kind != "VIEW"], lake)?
     let views: Vec<Relation> = views_ordered([r.clone() for r in all if r.kind == "VIEW"])?
     let make: Vec<str> = []
     for s in all_spaces([], mut lake, pool)? { make.push("CREATE SCHEMA IF NOT EXISTS ${std.text.join([quoted_name(p) for p in s], ".")};") }
@@ -180,6 +180,14 @@ priv fn import_database(j: Job, from: str, mut lake: Lake, pool: objstore.Pool) 
     let load: str = read_statements("$root/load.sql", pool)?
     let made: Vec<(u64, str)> = sql.split(schema) catch { sql.SyntaxError { at, what } => fail in_file("$dir/schema.sql", schema, 0, syntax_error(schema, at, what)) }
     let filled: Vec<str> = sql.load_statements(load, dir) catch { sql.SyntaxError { at, what } => fail in_file("$dir/load.sql", load, 0, syntax_error(load, at, what)) }
+    // Reject an unsupported destination before creating even an unrelated table.
+    for (_, s) in made {
+        if !std.text.lower(s).contains("references") { continue }
+        let (stmt, _) = sql.parse_statement(s) catch { sql.SyntaxError { at, what } => fail in_step("$dir/schema.sql", s, syntax_error(s, at, what)) }
+        if stmt is .CreateTable { make } && make.constraints.any(|c: sql.Constraint| -> bool { c.kind == .Foreign }) && !session_database_table(lake, make.name) {
+            fail said("FOREIGN KEY requires a session database, so nothing was imported")
+        }
+    }
     for (_, s) in made { import_one(j, s, mut lake, pool) catch { e => fail in_step("$dir/schema.sql", s, e) } }
     for s in filled { import_one(j, s, mut lake, pool) catch { e => fail in_step("$dir/load.sql", s, e) } }
 }

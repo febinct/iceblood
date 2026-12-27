@@ -231,7 +231,7 @@ typedef struct {
 static int32_t start(ib_call *call) {
     copy_function *f = call->user;
     const ib_copy *spec = call->other;
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, ((copy_function *)call->user)->config);
     if (!spec || !spec->path || !spec->schema.count || spec->schema.count > 1024 ||
         (spec->from ? !f->reader : !f->sink)) {
         ib_duck_error(spec && spec->from ? "unsupported DuckDB COPY FROM" : "unsupported DuckDB COPY TO");
@@ -284,7 +284,7 @@ static int32_t send(ib_call *call) {
         call->owner = read.owner;
         return ok;
     }
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, ((copy_function *)call->user)->config);
     writer *w = t->out;
     if (call->argc != w->count) ib_duck_error("DuckDB COPY TO column count changed");
     ib_query_result rows = {.count = call->count, .schema.count = w->count, .columns = call->args};
@@ -302,7 +302,7 @@ static int32_t send(ib_call *call) {
 }
 
 static int32_t finish(ib_call *call) {
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, ((copy_function *)call->user)->config);
     writer *w = (*(transfer **)call->state)->out;
     if (w && w->fn->finalize) {
         struct _duckdb_copy_function_finalize_info info = {w};
@@ -321,7 +321,7 @@ static int32_t destroy(ib_call *call) {
         free(t);
         return ok;
     }
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, ((copy_function *)call->user)->config);
     release_writer(t->out);
     free(t);
     return ib_duck_leave(previous);

@@ -178,6 +178,10 @@ std::string sql_type(const LogicalType &t) {
     case 31: return "UBIGINT";
     case 32: return "TIMESTAMP WITH TIME ZONE";
     case 33: return "TIMESTAMPTZ_NS";
+    case timetz_id: return "TIME WITH TIME ZONE";
+    case time_ns_id: return "TIME_NS";
+    case bit_id: return "BIT";
+    case bignum_id: return "BIGNUM";
     case 49: return "UHUGEINT";
     case 50: return "HUGEINT";
     case 54: return "UUID";
@@ -282,7 +286,17 @@ std::string clock_text(uint64_t ticks, bool nanos = false) {
 
 std::string temporal(const Value &v) {
     auto id = v.type.id();
-    if (id == 16) return clock_text(v.data.lo);
+    if (id == 16 || id == time_ns_id) return clock_text(v.data.lo, id == time_ns_id);
+    if (id == timetz_id) {
+        const int zone = 57599 - int(v.data.lo & 0xffffff);
+        if (std::abs(zone) > 57599 || (v.data.lo >> 24) > 86400000000ULL)
+            throw std::runtime_error("invalid C++ TIME WITH TIME ZONE literal");
+        const int distance = std::abs(zone);
+        auto text = clock_text(v.data.lo >> 24) + (zone < 0 ? "-" : "+") + pad(distance / 3600);
+        if (distance % 3600) text += ":" + pad(distance / 60 % 60);
+        if (distance % 60) text += ":" + pad(distance % 60);
+        return text;
+    }
     int64_t ticks = id == 15 ? at<int32_t>(&v.data) : int64_t(v.data.lo);
     int64_t infinity = id == 15 ? INT32_MAX : INT64_MAX;
     if (ticks == infinity) return "infinity";
@@ -367,6 +381,8 @@ std::string render_scalar(const Value &v) {
     case 25: return v.bytes();
     case 26: return blob(v.bytes());
     case 54: return uuid(v.data);
+    case bit_id: return bit_text(v.bytes().data(), v.bytes().size());
+    case timetz_id: case time_ns_id:
     case 15: case 16: case 17: case 18: case 19: case 20: case 32: case 33: return temporal(v);
     case 27: return interval(v);
     case union_id: {
@@ -392,6 +408,8 @@ std::string render_literal(const Value &v, bool exact_decimals) {
     case 23: return floating(at<double>(&v.data), true);
     case type_id: return quote(type_name(v.bytes())) + "::TYPE";
     case 25: return quote(v.bytes());
+    case bignum_id: return quote(blob(v.bytes())) + "::BLOB::BIGNUM";
+    case bit_id: case timetz_id: case time_ns_id:
     case 26: case 54: case 15: case 16: case 17: case 18: case 19: case 20: case 32: case 33: case 27:
         return quote(render_scalar(v)) + "::" + sql_type(v.type);
     // Both supported versions store normalized little-endian WKB. The

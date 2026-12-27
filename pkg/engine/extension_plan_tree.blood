@@ -7,17 +7,19 @@ priv struct PlanningText {
     priv lines: Vec<str> = [],
     priv reply: bool = false,
     priv at: u64 = 0,
+    priv issue: str = "result schema",
+    priv definitions: Vec<(bool, u64, Plan)> = [],
 }
 
-priv fn PlanningText.take(mut w: PlanningText) -> Option<str> {
+priv fn planning_line(mut w: PlanningText) -> Option<str> {
     if w.at >= w.lines.len() { return .None }
     let i = w.at
     w.at += 1
     .Some(std.mem.replace<str>(mut w.lines[i], ""))
 }
 
-priv fn PlanningText.fixed(mut w: PlanningText, move line: str) -> bool {
-    if w.reply { return w.take() == .Some(line) }
+priv fn planning_fixed(mut w: PlanningText, move line: str) -> bool {
+    if w.reply { return planning_line(mut w) == .Some(line) }
     w.lines.push(move line)
     true
 }
@@ -31,11 +33,14 @@ priv fn planning_column(s: Statement, id: u64) -> Option<exec.Type> {
 
 priv fn planning_field(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type, prefix: str, mut w: PlanningText) -> Option<exec.Ex> {
     if !w.reply {
-        let slot = planning_expr(s, ids, x, t, 0)?
+        let .Some(slot) = planning_expr(s, ids, x, t, 0) else {
+            w.issue = if x.op is .Call(.Extension { .. }) { "extension function" } else { "expression ${x.outline().split("(")[0]}" }
+            return .None
+        }
         w.lines.push("$prefix$slot")
         return .Some(x.clone())
     }
-    let line = w.take()?
+    let line = planning_line(mut w)?
     if !line.starts_with(prefix) { return .None }
     (try planning_value(s, ids, t, line[prefix.len()..])).ok()
 }
@@ -48,8 +53,9 @@ priv fn planning_predicates(s: Statement, ids: Vec<u64>, all: Vec<exec.Ex>, mut 
 }
 
 priv fn planning_values(s: Statement, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>, mut w: PlanningText) -> Option<Plan> {
-    if ids.len() == 0 || ids.len() > 4096 || rows.len() == 0 || rows.len() > 65536 / ids.len() { return .None }
-    if !w.fixed("@${rows.len()}:${ids.len()}") { return .None }
+    // A COUNT may have pruned every field but still needs one row per tuple.
+    if ids.len() > 4096 || rows.len() == 0 || rows.len() > 65536 / std.num.max(ids.len(), 1) { return .None }
+    if !planning_fixed(mut w, "@${rows.len()}:${ids.len()}") { return .None }
     let data: Vec<Vec<exec.Ex>> = []
     for row in rows {
         if row.len() != ids.len() { return .None }
@@ -59,7 +65,7 @@ priv fn planning_values(s: Statement, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>, mu
             let t = planning_column(s, ids[i])?
             let tag = planning_tag(t)?
             if w.reply {
-                let line = w.take()?
+                let line = planning_line(mut w)?
                 let prefix = "$tag:"
                 if !line.starts_with(prefix) { return .None }
                 out.push((try planning_constant(tag, t, line[prefix.len()..])).ok()?)
@@ -89,10 +95,10 @@ priv fn planning_table(s: Statement, p: Plan, mut w: PlanningText) -> Option<Vec
     let ids = p.outputs()
     if p is .Scan { extra, .. } { for (id, _) in extra { ids.push(id) } }
     if name.len() == 0 || ids.len() > 4096 { return .None }
-    if !w.fixed("#${ids.len()}:${objstore.hex(std.bytes.of_str(name))}") { return .None }
+    if !planning_fixed(mut w, "#${ids.len()}:${objstore.hex(std.bytes.of_str(name))}") { return .None }
     for id in ids {
         let kind = planning_tag(planning_column(s, id)?)?
-        if !w.fixed("$kind:${objstore.hex(std.bytes.of_str(s.columns[id].name))}") { return .None }
+        if !planning_fixed(mut w, "$kind:${objstore.hex(std.bytes.of_str(s.columns[id].name))}") { return .None }
     }
     .Some(move ids)
 }
@@ -101,7 +107,7 @@ priv fn planning_table(s: Statement, p: Plan, mut w: PlanningText) -> Option<Vec
 /// join above it can read those columns after a rewrite.
 priv fn planning_scan(s: Statement, p: Plan, mut w: PlanningText, depth: u64) -> Option<Plan> {
     if p is .Scan { filter, .. } && filter.len() != 0 {
-        if depth + 1 >= 64 || !w.fixed("?${filter.len()}") { return .None }
+        if depth + 1 >= 64 || !planning_fixed(mut w, "?${filter.len()}") { return .None }
     }
     let ids = planning_table(s, p, mut w)?
     if p is .Scan { table, fields, filter, extra, .. } {
@@ -125,11 +131,15 @@ priv fn planning_items(s: Statement, ids: Vec<u64>, items: Vec<(u64, exec.Ex)>, 
 }
 
 priv fn planning_join_header(join: JoinInfo, mut w: PlanningText) -> bool {
-    if join.nearest || join.lone || join.depend || join.single || join.null_aware || join.latest is .Some(_) || join.on.len() > 4096 { return false }
+    w.issue = "join"
+    if join.lone || join.depend || join.latest is .Some(_) || join.on.len() > 4096 { return false }
+    if join.null_aware && join.kind != .Mark || join.single && (join.kind != .Left || join.nearest) { return false }
     let code: u64 = match join.kind {
-        .Inner => 0, .Left => 1, .Full => 2, .Semi => 3, .Anti => 4, .Mark => return false,
+        .Inner if join.nearest => 7, .Left if join.nearest => 8,
+        .Left if join.single => 6, .Mark => if join.null_aware { 5 } else { 9 },
+        .Inner => 0, .Left => 1, .Full => 2, .Semi => 3, .Anti => 4,
     }
-    w.fixed("J$code:${join.on.len()}")
+    planning_fixed(mut w, "J$code:${join.on.len()}")
 }
 
 priv fn planning_join(s: Statement, left: Vec<u64>, right: Vec<u64>, join: JoinInfo, mut w: PlanningText) -> Option<JoinInfo> {
@@ -137,7 +147,17 @@ priv fn planning_join(s: Statement, left: Vec<u64>, right: Vec<u64>, join: JoinI
     ids.append_copy(right)
     if ids.len() > 4096 { return .None }
     let on = planning_predicates(s, ids, join.on, mut w)?
-    .Some(JoinInfo { kind: join.kind, on: move on })
+    if join.kind == .Mark && (left.len() >= 4096 || planning_column(s, join.mark)? != .Bool) { return .None }
+    if join.null_aware && (on.len() != 1 || on[0].op != .Eq || !compares_sides(on[0], left, right)) { return .None }
+    if join.nearest {
+        if (try check_nearest(on, left, right)) is .Err(_) { return .None }
+        for e in on {
+            if !(e.op is .Eq | .Same | .Less | .LessEq) || !compares_sides(e, left, right) { return .None }
+            if e.op == .Same && !splits_same(e.args[0].typ) { return .None }
+            if e.op is .Less | .LessEq && !is_word(e.args[0].typ) { return .None }
+        }
+    }
+    .Some(JoinInfo { on: move on, ..join.clone() })
 }
 
 priv fn planning_flag(value: bool) -> str { if value { "1" } else { "0" } }
@@ -151,23 +171,27 @@ priv fn planning_aggregate(s: Statement, ids: Vec<u64>, agg: AggInfo, mut w: Pla
         out.keys.push((id, planning_field(s, ids, x, t, "$kind:", mut w)?))
     }
     for a in agg.aggs {
-        if a.filter.len() != 0 || a.arg.len() > 1 || a.second is .Some(_) || a.rest.len() != 0 { return .None }
+        w.issue = "aggregate"
+        if a.arg.len() > 1 || a.second is .Some(_) || a.rest.len() != 0 { return .None }
         if a.keep is .Some(_) || a.rival is .Some(_) || a.among is .Some(_) { return .None }
         let kind = planning_tag(planning_column(s, a.id)?)?
+        let flag = if a.filter.len() == 0 { "" } else { "+" }
+        let made = a.clone()
         if a.arg.len() == 0 {
-            if a.kind != .Count || a.distinct || !w.fixed("$kind:count_star:0:0:") { return .None }
-            out.aggs.push(a.clone())
-            continue
+            if a.kind != .Count || a.distinct || !planning_fixed(mut w, "$kind:${flag}count_star:0:0:") { return .None }
+        } else {
+            let name = planning_aggregate_name(a.kind)?
+            let t = planning_operand(s, a.arg[0])?
+            let tag = planning_tag(t)?
+            let prefix = "$kind:$flag$name:${planning_flag(a.distinct)}:$tag:"
+            made.arg[0] = planning_field(s, ids, a.arg[0], t, prefix, mut w)?
         }
-        let name: str = match a.kind {
-            .Count => "count", .Sum => "sum", .Min => "min", .Max => "max", .Avg => "avg",
-            _ => return .None,
+        if a.filter.len() != 0 {
+            let filter = planning_field(s, ids, exec.Ex.all(a.filter.clone()), .Bool, "1:", mut w)?
+            made.filter = []
+            filter.conjuncts(mut made.filter)
         }
-        let t = planning_operand(s, a.arg[0])?
-        let tag = planning_tag(t)?
-        let prefix = "$kind:$name:${planning_flag(a.distinct)}:$tag:"
-        let arg = planning_field(s, ids, a.arg[0], t, prefix, mut w)?
-        out.aggs.push(exec.Agg { id: a.id, kind: a.kind, distinct: a.distinct, arg: [move arg] })
+        out.aggs.push(move made)
     }
     .Some(move out)
 }
@@ -181,7 +205,7 @@ priv fn planning_cut(keys: u64, limit: Option<u64>, offset: u64, mut w: Planning
         w.lines.push("S$keys:$n:$offset")
         return .Some((limit, offset))
     }
-    let fields = w.take()?.split(":")
+    let fields = planning_line(mut w)?.split(":")
     if fields.len() != 3 || fields[0] != "S$keys" { return .None }
     let most: Option<u64> = .None
     if limit is .Some(_) {
@@ -205,7 +229,7 @@ priv fn planning_keys(s: Statement, ids: Vec<u64>, keys: Vec<exec.SortKey>, mut 
             out.push(key.clone())
             continue
         }
-        let fields = w.take()?.split(":")
+        let fields = planning_line(mut w)?.split(":")
         if fields.len() != 4 || !(fields[0] is "0" | "1") || !(fields[1] is "0" | "1") || fields[2] != "$tag" { return .None }
         let value = (try planning_value(s, ids, t, fields[3])).ok()?
         if value.op != .Col { return .None }
@@ -235,7 +259,7 @@ priv fn planning_region(s: Statement, r: Region, mut w: PlanningText, depth: u64
     }
     let level = depth
     if remaining.len() != 0 {
-        if !w.fixed("?${remaining.len()}") { return .None }
+        if !planning_fixed(mut w, "?${remaining.len()}") { return .None }
         level += 1
     }
     for k in 0..r.hung.len() {
@@ -243,7 +267,7 @@ priv fn planning_region(s: Statement, r: Region, mut w: PlanningText, depth: u64
         level += 1
     }
     for k in 1..n {
-        if !w.fixed("J0:${on[n - k].len()}") { return .None }
+        if !planning_fixed(mut w, "J0:${on[n - k].len()}") { return .None }
         level += 1
     }
     let out = Region { parts: [], hung: [], all: [], ids: [] }
@@ -262,6 +286,7 @@ priv fn planning_region(s: Statement, r: Region, mut w: PlanningText, depth: u64
         let right = child.outputs()
         let join = planning_join(s, out.ids, right, h.join, mut w)?
         if join.kind == .Left { out.ids.append_copy(right) }
+        if join.kind == .Mark { out.ids.push(join.mark) }
         out.hung.push(Hung { plan: move child, join: move join })
         level -= 1
     }
@@ -287,12 +312,31 @@ priv fn planning_series(s: Statement, p: Plan, all: Vec<exec.Ex>, mut w: Plannin
 }
 
 priv fn planning_tree(s: Statement, p: Plan, mut w: PlanningText, depth: u64) -> Option<Plan> {
-    if depth >= 64 { return .None }
+    if depth >= 64 { w.issue = "plan depth"; return .None }
+    w.issue = match p {
+        .Window { .. } => "window", .Set { .. } => "set operation", .Shared { .. } => "shared query",
+        .Recurse { .. } => "recursive query", .Secure { .. } => "secure view", .Rows { .. } => "values",
+        .Match { .. } => "match", .Cut { .. } => "dynamic limit", .Sort { .. } => "order",
+        .Apply { .. } => "lateral function", .Unnest { .. } => "unnest", .Region { .. } => "join region",
+        .Project { .. } => "projection", .Aggregate { .. } => "grouping", .Filter { .. } => "filter",
+        .Join { .. } => "join", _ => "scan",
+    }
     match p {
-        .One => if w.fixed(".") { .Some(.One) } else { .None },
+        .One => if planning_fixed(mut w, ".") { .Some(.One) } else { .None },
         .Rows { ids, rows } => planning_values(s, ids, rows, mut w),
+        .Set { .. } => planning_set(s, p, mut w, depth),
+        .Shared { .. } => planning_shared(s, p, mut w, depth),
+        .Window { input, calls } => {
+            if calls.len() == 0 || calls.len() > 4096 || !planning_fixed(mut w, "W${calls.len()}") { return .None }
+            let child = planning_tree(s, input, mut w, depth + 1)?
+            let ids = child.outputs()
+            if calls.len() + ids.len() > 4096 { return .None }
+            let made: Vec<exec.WindowCall> = []
+            for c in calls { made.push(planning_window(s, ids, c, mut w)?) }
+            .Some(.Window { input: move child, calls: move made })
+        }
         .Project { input, items } => {
-            if items.len() == 0 || items.len() > 4096 || !w.fixed("P${items.len()}") { return .None }
+            if items.len() > 4096 || !planning_fixed(mut w, "P${items.len()}") { return .None }
             let child = planning_tree(s, input, mut w, depth + 1)?
             let made = planning_items(s, child.outputs(), items, mut w)?
             .Some(.Project { input: move child, items: move made })
@@ -302,7 +346,7 @@ priv fn planning_tree(s: Statement, p: Plan, mut w: PlanningText, depth: u64) ->
             if input is .Unnest { input: prior, keep: false, .. } && !(prior is .One) {
                 return planning_series(s, input, all, mut w, depth)
             }
-            if all.len() == 0 || !w.fixed("?${all.len()}") { return .None }
+            if all.len() == 0 || !planning_fixed(mut w, "?${all.len()}") { return .None }
             let child = planning_tree(s, input, mut w, depth + 1)?
             let predicates = planning_predicates(s, child.outputs(), all, mut w)?
             .Some(.Filter { input: move child, all: move predicates })
@@ -317,7 +361,7 @@ priv fn planning_tree(s: Statement, p: Plan, mut w: PlanningText, depth: u64) ->
         .Region { inner } => planning_region(s, inner, mut w, depth),
         .Aggregate { input, agg } => {
             let width = agg.keys.len() + agg.aggs.len()
-            if width == 0 || width > 4096 || !w.fixed("G${agg.keys.len()}:${agg.aggs.len()}") { return .None }
+            if width == 0 || width > 4096 || !planning_fixed(mut w, "G${agg.keys.len()}:${agg.aggs.len()}") { return .None }
             let child = planning_tree(s, input, mut w, depth + 1)?
             let info = planning_aggregate(s, child.outputs(), agg, mut w)?
             .Some(.Aggregate { input: move child, agg: move info })
@@ -335,26 +379,33 @@ priv fn planning_tree(s: Statement, p: Plan, mut w: PlanningText, depth: u64) ->
 /// A standalone VALUES has no projection of its own. Its projected names
 /// can change independently of the scan and expressions can read any field.
 priv fn planning_root(s: Statement, mut w: PlanningText) -> Option<Plan> {
+    w.issue = "definition order"
+    let depth = planning_definitions(s, mut w)?
     if s.plan is .Rows { ids, rows } {
-        if !w.fixed("P${ids.len()}") { return .None }
+        if !planning_fixed(mut w, "P${ids.len()}") { return .None }
         let child = planning_values(s, ids, rows, mut w)?
         let items = [(id, exec.Ex.col(id, s.columns[id].typ)) for id in ids]
         let made = planning_items(s, ids, items, mut w)?
         return .Some(.Project { input: move child, items: move made })
     }
-    planning_tree(s, s.plan, mut w, 0)
+    planning_tree(s, s.plan, mut w, depth)
 }
 
 priv fn planning_projection(s: Statement) -> Option<str> {
-    if s.shared.len() != 0 || s.params.len() != 0 || s.output.len() == 0 || s.output.len() > 4096 { return .None }
-    let w = PlanningText { lines: ["!${s.output.len()}"] }
+    let w = PlanningText {}
+    planning_payload(s, mut w)
+}
+
+priv fn planning_payload(s: Statement, mut w: PlanningText) -> Option<str> {
+    if s.output.len() == 0 || s.output.len() > 4096 { return .None }
+    w.lines.push("!${s.output.len()}")
     for i in 0..s.output.len() {
         if planning_column(s, s.output[i])? != s.kinds[i] { return .None }
         let kind = planning_tag(s.kinds[i])?
         w.lines.push("$kind:${objstore.hex(std.bytes.of_str(s.names[i]))}")
     }
     let root = planning_root(s, mut w)?
-    if root.outputs() != s.output { return .None }
+    if root.outputs() != s.output { w.issue = "output order"; return .None }
     w.lines.push("")
     .Some(std.text.join(w.lines, "\n"))
 }
@@ -364,10 +415,10 @@ priv fn planning_projection(s: Statement) -> Option<str> {
 priv fn apply_projection(mut s: Statement, reply: str, rename: bool) fails { exec.Error } {
     if !reply.ends_with("\n") { fail bad_planning_reply() }
     let w = PlanningText { lines: reply[0..reply.len() - 1].clone().split("\n"), reply: true }
-    if !w.fixed("!${s.output.len()}") { fail bad_planning_reply() }
+    if !planning_fixed(mut w, "!${s.output.len()}") { fail bad_planning_reply() }
     let names: Vec<str> = []
     for i in 0..s.output.len() {
-        let line = w.take() ?? fail bad_planning_reply()
+        let line = planning_line(mut w) ?? fail bad_planning_reply()
         let kind = planning_tag(s.kinds[i]) ?? fail bad_planning_reply()
         let prefix = "$kind:"
         if !line.starts_with(prefix) { fail bad_planning_reply() }
@@ -395,6 +446,10 @@ priv fn apply_projection(mut s: Statement, reply: str, rename: bool) fails { exe
         s.plan = .Project { input: move input, items: [(id, x.replace(ids, refs)) for (id, x) in items] }
     } else {
         s.plan = move root
+    }
+    if s.physical.len() != 0 { s.physical_definitions = [(param, i) for (param, i, _) in w.definitions] }
+    for (param, i, body) in move w.definitions {
+        if param { s.params[i].plan = move body } else { s.shared[i] = move body }
     }
     for i in 0..names.len() {
         if s.names[i] != names[i] { s.columns[s.output[i]].name = names[i].clone() }

@@ -1,15 +1,44 @@
 namespace sql
 
 test "only an explicit final top-level pipeline stage supplies a COPY destination" {
-    let statement = pipeline_copy("| select 'ignored' |> copy to 'out.csv' (format csv) |;", parse("select 42")?, 0)?
+    let (statement, count) = pipeline_statement("| select 'ignored' |> copy to 'out.csv' (format csv) |;", "select 42", .Copy)?
     let .Copy { copy } = statement else { assert false; return }
-    assert copy.to == "out.csv"
+    assert copy.to == "out.csv" && count == 0
     for invalid in [
         "select 1", "select '|> to out.csv'", "select 1 /* |> to 'out.csv' */",
         "select (select 1 |> to 'out.csv')", "select 1 |> to 'out.csv' |> select 2",
         "select 1 |> to 'out.csv'; select 2", "select 1; select 2 |> to 'out.csv'",
-        "select 1 |> to ?", "select 1 |> to ('out.csv')",
+        "select 1 |> to 'first.csv' |> to 'second.csv'", "select 1 |> to select",
+        "| select 1 |> copy to 'no closing bar'", "select 1 |> to 'out.csv' trailing",
+        "delete from t |> to 'out.csv'", "select 1 |> select 2",
     ] {
-        assert (try pipeline_copy(invalid, parse("select 42")?, 0)) is .Err(_)
+        assert (try pipeline_statement(invalid, "select 42", .Copy)) is .Err(_)
     }
+    for invalid in ["copy t to 'injected.csv'", "select 1; select 2", "delete from t", "select ?"] {
+        assert (try pipeline_statement("select 1 |> to 'out.csv'", invalid, .Copy)) is .Err(_)
+    }
+    assert (try pipeline_statement("select 1 |> select 2", "select 42", .Prepare)) is .Err(_)
+}
+
+test "pipeline COPY keeps file name spelling, expressions and bare options" {
+    for file in ["My.File.csv", "\"My.File.csv\"", "('My.' || 'File.csv')", "'My.File.csv'"] {
+        let (s, count) = pipeline_statement("| select 1 |> to $file csv header |;", "select 1", .Copy)?
+        let .Copy { copy } = s else { assert false; return }
+        assert count == 0 && copy.to == "My.File.csv" && copy.options[1].name == "header"
+    }
+}
+
+test "a prepared pipeline numbers its query, destination and options together" {
+    let original = "prepare p as select ? as n |> to ? (format csv, header ?)"
+    let (s, count) = pipeline_statement(original, "select ? as n", .Copy)?
+    let .Keep { keep: .Prepare { ready } } = s else { assert false; return }
+    assert count == 0 && ready.values == 3 && ready.name == "p"
+    let .Copy { copy } = ready.of else { assert false; return }
+    assert copy.open is .Some(.Parameter { index: 1, .. })
+    assert copy.options[1].open is .Some(.Parameter { index: 2, .. })
+    assert (try pipeline_statement(original, "select 1 as n", .Copy)) is .Err(_)
+    assert (try pipeline_statement("prepare p as select $$a, $$b |> to $$dest", "select $$b, $$a", .Copy)) is .Err(_)
+    let named = pipeline_statement("prepare p as select $$n |> to $$dest", "select $$n", .Copy)?.0
+    let .Keep { keep: .Prepare { ready: by_name } } = named else { assert false; return }
+    assert by_name.names == ["n", "dest"]
 }

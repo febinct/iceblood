@@ -79,14 +79,17 @@ priv fn bind_copy_input(mut b: Binder, move scan: exec.ExtensionScan) -> (Plan, 
 /// Finish reading before opening the writer: the destination may itself be an input.
 /// A spilled answer is read back in order. Find any widened numbers before init
 /// because the writer must use the same schema for every batch.
-priv fn copy_to_extension(j: Job, c: sql.CopyTo, address: u64, mut lake: Lake, pool: objstore.Pool) -> (str, Vec<str>, Vec<(str, scan.ScanStats)>)
+priv fn copy_to_extension(j: Job, c: sql.CopyTo, address: u64, mut lake: Lake, pool: objstore.Pool, native_header: bool) -> (str, Vec<str>, Vec<(str, scan.ScanStats)>)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
+    check_remote_copy(lake, address, c.to)?
     let options = sql.copy_arguments(c.options) catch { sql.SyntaxError { at, what } => fail syntax_error(j.text, at, what) }
     let input = copy_input(j, c.to, move options)?
     let q = prepare_query(c.query, j.text, j.known, mut lake, pool, scan.ScanOptions {}, false, true)?
-    let to = if objstore.is_local(c.to) { objstore.slashed(c.to) } else { objstore.target(c.to) }
-    lake.check_target(whole_path(to)?, false, pool)?
+    if remote_copy_owner(lake.extensions, address).len() == 0 {
+        let to = if objstore.is_local(c.to) { objstore.slashed(c.to) } else { objstore.target(c.to) }
+        lake.check_target(whole_path(to)?, false, pool)?
+    }
     let most: u64 = j.limits.memory
     let a = q.run_keeping(pool, j.limits.scan, most, j.limits.dir, false)?
     defer a.close()
@@ -119,7 +122,8 @@ priv fn copy_to_extension(j: Job, c: sql.CopyTo, address: u64, mut lake: Lake, p
     }
     check_stopped(pool)?
     extension.finish_copy(address, state) catch { extension.Error.Message { what } => fail said(what) }
-    (copy_answer(rows, [], false, .None), a.trace(), a.scans())
+    // Some rewrites project a version line as the first output row.
+    (copy_answer(if native_header { rows + 1 } else { rows }, [], false, .None), a.trace(), a.scans())
 }
 
 /// Charge expanded dictionary entries before allocating the vectors.

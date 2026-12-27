@@ -135,6 +135,22 @@ static int32_t scoped(ib_call *c) {
     return 1;
 }
 
+static int32_t probe(ib_call *c) {
+    for (uint64_t i = 0; i < c->count; ++i) {
+        ib_string sql = ((const ib_string *)c->args[0].data)[i];
+        if (sql.size) {
+            ib_query_result r = {0};
+            if (!query(sql, &r, c->error)) return 0;
+            ((int64_t *)c->out->data)[i] = r.count;
+            release(&r);
+        } else {
+            ((int64_t *)c->out->data)[i] = 0;
+        }
+        c->out->valid[i] = 1;
+    }
+    return 1;
+}
+
 static void shutdown_fixture(void *user) {
     (void)user;
     fprintf(stderr, "host_query close: %d live\n", atomic_load(&live));
@@ -158,6 +174,15 @@ const ib_extension *iceblood_extension_init_host_v1(uint64_t abi, const char *co
         return NULL;
     }
     host = *api;
+    if (!strcmp(config, "probe")) {
+        static const ib_function function = {
+            .name = "host_probe", .kind = IB_SCALAR, .argc = 1, .args = args, .result = IB_BIGINT, .scalar = probe,
+        };
+        static const ib_extension dependency = {
+            IB_ABI_V1, sizeof(ib_extension), "host_probe", "1", 1, &function, NULL, NULL
+        };
+        return &dependency;
+    }
     if (!strcmp(config, "scopes")) {
         static const uint64_t triple[] = {IB_VARCHAR, IB_VARCHAR, IB_VARCHAR};
         static const ib_function hooks[] = {

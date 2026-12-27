@@ -1,0 +1,160 @@
+/// Typed expressions shared by the projection, predicate and aggregate bridges.
+namespace engine
+
+/// Rebuild casts with the ordinary binder. A placeholder prevents constant
+/// folding, so failures stay in their branch of a CASE or inside TRY_CAST.
+/// For the latter, evaluate the source once, outside the error handler.
+priv fn planning_conversion(x: exec.Ex, source: exec.Type, target: exec.Type, trying: bool) -> exec.Ex fails { exec.Error } {
+    if trying {
+        let arg = exec.Ex { op: .Arg, typ: source, v: std.num.max(exec.ONCE, free_from(x)) }
+        let converted = cast(arg.clone(), target)?
+        let body = erased_ex(tried(converted, arg))
+        return exec.Ex { op: .Let, typ: target.kept(), args: [move body, erased_ex(arg), x.clone()] }
+    }
+    let converted = cast(exec.Ex.col(0, source), target)?
+    erased_ex(converted).replace([0], [x.clone()])
+}
+
+priv fn planning_cast(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type, depth: u64) -> Option<str> {
+    let trying = x.op == .Let
+    if x.args.len() == 0 || trying && x.args.len() != 3 { return .None }
+    let arg: view exec.Ex = x.args[if trying { 2u64 } else { 0 }]
+    let source = planning_operand(s, arg)?
+    let made = (try planning_conversion(arg, source, t, trying)).ok()?
+    if made != x { return .None }
+    planning_unary(s, ids, if trying { "t1" } else { "t0" }, arg, depth)
+}
+
+priv fn planning_choice(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type, depth: u64) -> Option<str> {
+    let n = x.args.len()
+    let branched = x.op == .Case
+    if n < 2 || n > 4096 || branched && n % 2 == 0 { return .None }
+    let parts: Vec<str> = [if branched { "k${n / 2}" } else { "z$n" }]
+    for i in 0..n {
+        let arg = if branched && i % 2 == 0 && i + 1 < n { exec.Type.Bool } else { t }
+        parts.push(planning_expr(s, ids, x.args[i], arg, depth + 1)?)
+    }
+    .Some(std.text.join(parts, ","))
+}
+
+/// SQL names for scalar calls that carry no private bind data. Check their
+/// arities and types against the binder's table in both directions.
+priv fn planning_function_name(op: exec.Op) -> Option<str> {
+    .Some(match op {
+        .Div => "/", .Mod => "%", .IntDiv => "//", .Neg => "-", .Concat => "||",
+        .Call(.StartsWith) => "starts_with", .Call(.EndsWith) => "ends_with",
+        .Call(.LeftTrim) => "ltrim", .Call(.RightTrim) => "rtrim",
+        .Call(.Word(.TrimOf)) => "trim", .Call(.Word(.LeftTrimOf)) => "ltrim", .Call(.Word(.RightTrimOf)) => "rtrim",
+        .Call(.Word(.PadLeft)) => "lpad", .Call(.Word(.PadRight)) => "rpad",
+        .Call(.Word(.PlaceOf)) => "strpos", .Call(.Word(.SplitPart)) => "split_part",
+        .Call(.Word(.ByteCount)) => "strlen", .Call(.Word(.BitCount)) => "bit_length",
+        .Call(.Word(.FromHex)) => "unhex", .Call(.Word(.ToBase64)) => "base64",
+        .Call(.Word(.FromBase64)) => "from_base64", .Call(.Word(.UrlEncode)) => "url_encode",
+        .Call(.Word(.UrlDecode)) => "url_decode", .Call(.Word(.Compose)) => "nfc_normalize",
+        .Call(.Word(.StripAccents)) => "strip_accents", .Call(.Word(.EscapeRegex)) => "regexp_escape",
+        .Call(.Maths(.LogGamma)) => "lgamma", .Call(.Maths(.LogOf)) => "log",
+        .Call(.Maths(.FloorRest)) => "fmod", .Call(.Maths(.IsNegative)) => "signbit",
+        .Call(.Maths(.BitAnd)) => "&", .Call(.Maths(.BitOr)) => "|", .Call(.Maths(.BitXor)) => "xor",
+        .Call(.Maths(.BitNot)) => "~", .Call(.Maths(.ShiftLeft)) => "<<", .Call(.Maths(.ShiftRight)) => ">>",
+        .Call(.Maths(.OneBits)) => "bit_count",
+        .Call(.Maths(m)) => short("$m"),
+        .Call(.Word(word)) => short("$word"),
+        .Call(.Extension { .. }) => return .None,
+        .Call(f) => short("$f"),
+        _ => return .None,
+    })
+}
+
+priv fn planning_signature(name: str, types: Vec<exec.Type>, t: exec.Type) -> Option<exec.Op> {
+    let n = types.len()
+    if n == 0 { return .None }
+    let first = types[0]
+    match name {
+        "||" if types == [exec.Type.Text, .Text] && t == .Text => return .Some(.Concat),
+        "~~" | "~~*" if types == [exec.Type.Text, .Text] && t == .Bool => return .Some(.Like),
+        "/" if types == [exec.Type.Double, .Double] && t == .Double => return .Some(.Div),
+        "%" | "//" if types == [t, t] && planning_numeric(t) => return .Some(if name == "%" { .Mod } else { .IntDiv }),
+        "-" if types == [t] && planning_numeric(t) => return .Some(.Neg),
+        "abs" if types == [t] && planning_numeric(t) => return .Some(.Call(.Abs)),
+        "floor" if types == [exec.Type.Double] && t == .Double => return .Some(.Call(.Floor)),
+        "ceil" if types == [exec.Type.Double] && t == .Double => return .Some(.Call(.Ceil)),
+        "round" if types == [exec.Type.Double, .Int] && t == .Double => return .Some(.Call(.Round)),
+        _ => {}
+    }
+    let shape = shape_called(name, n, first)?
+    let takes = shape.takes.replace("|", "")
+    if n < shape.takes.split("|")[0].len() || n > takes.len() { return .None }
+    if !(shape.gives == .Type(t) || shape.gives == .First && t == first) { return .None }
+    for i in 0..n {
+        let valid = match takes[i..i + 1] {
+            "t" => types[i] == .Text, "b" => types[i] == .Blob, "s" => types[i] is .Text | .Blob,
+            "i" => types[i] == .Int, "r" => types[i] == .Double, "u" => types[i] == .Uuid,
+            _ => false,
+        }
+        if !valid { return .None }
+    }
+    .Some(.Call(shape.func))
+}
+
+priv fn planning_function(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type, depth: u64) -> Option<str> {
+    let like = x.op == .Like
+    if x.v != 0 || !like && (x.s.len() != 0 || x.w != 0) { return .None }
+    let name: str = if like { if x.w == 0 { "~~" } else { "~~*" } } else { planning_function_name(x.op)? }
+    let parts: Vec<str> = ["f${objstore.hex(std.bytes.of_str(name))}", if like { "2" } else { "${x.args.len()}" }]
+    let types: Vec<exec.Type> = []
+    for arg in x.args {
+        let typ = planning_operand(s, arg)?
+        types.push(typ)
+        parts.push("${planning_tag(typ)?}")
+        parts.push(planning_expr(s, ids, arg, typ, depth + 1)?)
+    }
+    if like {
+        types.push(.Text)
+        parts.push("4")
+        parts.push("x${objstore.hex(std.bytes.of_str(x.s))}")
+    }
+    if planning_signature(name, types, t) != .Some(x.op) { return .None }
+    if x.op == .Call(.Round) && !planning_places(x.args[1]) { return .None }
+    .Some(std.text.join(parts, ","))
+}
+
+priv fn planning_places(x: exec.Ex) -> bool { x.op == .Const && x.v >= -18 && x.v <= 18 }
+
+priv fn planning_unsigned(raw: str) -> u64 fails { exec.Error } {
+    std.text.parse_u64(raw) catch { _ => fail bad_planning_reply() }
+}
+
+priv fn planning_type(parts: Vec<str>, mut at: u64) -> exec.Type fails { exec.Error } {
+    if at >= parts.len() { fail bad_planning_reply() }
+    let tag = planning_unsigned(parts[at])?
+    at += 1
+    let t = exec.extension_type(tag)
+    if planning_tag(t) != .Some(tag) { fail bad_planning_reply() }
+    t
+}
+
+priv fn planning_call(s: Statement, ids: Vec<u64>, token: str, t: exec.Type, parts: Vec<str>, mut at: u64, depth: u64) -> exec.Ex fails { exec.Error } {
+    if at >= parts.len() || token.len() > 128 { fail bad_planning_reply() }
+    let name = std.bytes.to_str(planning_bytes(token[1..])?) catch { _ => fail bad_planning_reply() }
+    let n = planning_unsigned(parts[at])?
+    at += 1
+    if n == 0 || n > 16 { fail bad_planning_reply() }
+    let args: Vec<exec.Ex> = []
+    let types: Vec<exec.Type> = []
+    for _ in 0..n {
+        let arg = planning_type(parts, mut at)?
+        types.push(arg)
+        args.push(planning_node(s, ids, arg, parts, mut at, depth + 1)?)
+    }
+    let op = planning_signature(name, types, t) ?? fail bad_planning_reply()
+    if op == .Like {
+        if args[1].op != .Const { fail bad_planning_reply() }
+        return exec.Ex { op, typ: .Bool, args: [args[0].clone()], s: args[1].s.clone(), w: if name == "~~*" { 1 } else { 0 } }
+    }
+    if op == .Call(.Round) && !planning_places(args[1]) { fail bad_planning_reply() }
+    let x = exec.Ex { op, typ: t.kept(), args: move args }
+    if t.is_whole() && op is .IntDiv | .Neg | .Call(.Abs) {
+        return exec.Ex.call2(.Call(.Maths(.Within)), t.kept(), move x, exec.Ex.int(t.code()))
+    }
+    move x
+}

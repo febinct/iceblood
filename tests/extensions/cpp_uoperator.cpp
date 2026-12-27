@@ -241,3 +241,129 @@ extern "C" EXPORT void standalone_duckdb_cpp_init(duckdb::DatabaseInstance **loa
     Op::Register(config, {std::make_shared<Op>(decline, info)});
     Op::Register(config, {std::make_shared<Op>(standalone, info)});
 }
+
+// Physical extension fixture. The optimizer inserts an actual operator
+// either above the projection or on its input. Its state survives chunks.
+namespace {
+using Bindings = std::vector<std::pair<uint64_t, uint64_t>>;
+struct TapState {
+    virtual ~TapState() = default;
+    virtual void finalize(void *, void *) {
+        if (mode == "tap_finalize") throw std::runtime_error("tap finalized " + std::to_string(rows) + " rows");
+        if (mode == "tap_many" && (rows != 3001 || chunks != 2))
+            throw std::runtime_error("tap lost rows");
+    }
+    uint64_t rows = 0, chunks = 0;
+    std::string mode;
+};
+
+struct TapOperator {
+    using Method = void (*)();
+    Method *methods;
+    void *arena = nullptr;
+    struct Link { void *next = nullptr, *input = nullptr; } *first, *last;
+    uint64_t count = 1;
+    uint8_t type = 0;
+    Types types;
+    Link link;
+    std::string mode;
+    Method vtable[45]{};
+
+    explicit TapOperator(const std::string &mode) : methods(vtable), first(&link), last(&link), mode(mode) {
+        vtable[0] = reinterpret_cast<Method>(+[](TapOperator *) {});
+        vtable[9] = reinterpret_cast<Method>(+[](TapOperator *self, void *) {
+            auto state = std::make_unique<TapState>();
+            state->mode = self->mode;
+            return state;
+        });
+        vtable[10] = reinterpret_cast<Method>(+[](TapOperator *, void *) { return std::make_unique<TapState>(); });
+        vtable[12] = reinterpret_cast<Method>(execute);
+        for (auto slot : {19, 20, 27, 44})
+            vtable[slot] = reinterpret_cast<Method>(+[](TapOperator *) { return false; });
+        vtable[21] = reinterpret_cast<Method>(+[](TapOperator *) -> uint8_t { return 1; });
+    }
+
+    static uint8_t execute(TapOperator *self, void **context, Chunk &in, Chunk &out, TapState &, TapState &state) {
+        if (!context[0] || !context[1] || in.columns.size() != 1 || !in.count || !*in.count)
+            throw std::runtime_error("tap received invalid input");
+        if (self->mode == "tap_child") throw std::runtime_error("tap saw child of " + std::to_string(*in.count) + " rows");
+        if (self->mode == "tap_many") {
+            auto data = static_cast<int64_t *>(in.columns.front().buffer->data());
+            for (uint64_t i = 0; i < *in.count; ++i) {
+                if (data[i] != static_cast<int64_t>(state.rows + i + 1)) throw std::runtime_error("tap read wrong value");
+            }
+        }
+        state.rows += *in.count;
+        ++state.chunks;
+        out = in;
+        if (self->mode == "tap_drop") out.count = 0;
+        if (self->mode == "tap_change") ++*static_cast<int64_t *>(out.columns.front().buffer->data());
+        return 0;
+    }
+};
+
+struct LogicalTap : Node {
+    TapOperator op;
+    LogicalTap(std::unique_ptr<Node> input, const std::string &mode) : Node(255), op(mode) {
+        types = input->types;
+        children.push_back(std::move(input));
+    }
+    virtual void sql() {}
+    virtual Bindings bindings() {
+        auto *p = children.at(0).get();
+        auto fn = reinterpret_cast<Bindings (*)(void *)>((*reinterpret_cast<void ***>(p))[3]);
+        return fn(p);
+    }
+    virtual void root_index() {}
+    virtual void name() {}
+    virtual void parameters() {}
+    virtual void render() {}
+    virtual void verify() {}
+    virtual void estimate() {}
+    virtual void serialize() {}
+    virtual void copy() {}
+    virtual void optimize() {}
+    virtual void serializable() {}
+    virtual void projection_map() {}
+    virtual void indexes() {}
+    virtual void resolve() {}
+    virtual void *create(void *client, void *generator) {
+        auto *p = children.at(0).get();
+        auto fn = reinterpret_cast<void *(*)(void *, void *, void *)>((*reinterpret_cast<void ***>(p))[17]);
+        op.link.input = fn(p, client, generator);
+        op.types = types;
+        auto *plan = *reinterpret_cast<char **>(static_cast<char *>(generator) + 416);
+        reinterpret_cast<std::vector<void *> *>(plan + 72)->push_back(&op);
+        return &op;
+    }
+    virtual const std::string *identity() const noexcept { return op.mode == "tap_opaque" ? nullptr : &op.mode; }
+};
+
+void tap(void *, std::unique_ptr<Node> &plan) {
+    if (plan->kind != 1 || plan->expressions.empty()) return;
+    auto name = plan->expressions.front()->alias;
+    if (name.find("tap_") != 0) return;
+    if (name == "tap_many") {
+        auto *scan = plan->children.at(0).get();
+        if (scan->kind != 25) throw std::runtime_error("expected a logical range scan");
+        auto &owner = *reinterpret_cast<std::shared_ptr<const void> *>(reinterpret_cast<char *>(scan) + 584);
+        if (!owner || *reinterpret_cast<const std::string *>(static_cast<const char *>(owner.get()) + 8) != "range")
+            throw std::runtime_error("missing bound range definition");
+    }
+    auto &slot = name == "tap_child" ? plan->children.at(0) : plan;
+    slot = std::make_unique<LogicalTap>(std::move(slot), name);
+}
+}
+
+namespace duckdb {
+struct OptimizerExtension {
+    void (*after)(void *, std::unique_ptr<Node> &) = tap;
+    void (*before)() = nullptr;
+    std::shared_ptr<void> state;
+    EXPORT static void Register(DBConfig &, OptimizerExtension);
+};
+}
+
+extern "C" EXPORT void physical_duckdb_cpp_init(duckdb::DatabaseInstance **loader) {
+    duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(**loader), {});
+}

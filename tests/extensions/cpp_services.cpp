@@ -2,6 +2,7 @@
 #include "catalog.hpp"
 #include "config_services.hpp"
 #include "context.hpp"
+#include "hooks.hpp"
 #include "types.hpp"
 #include "tables.hpp"
 #include <atomic>
@@ -14,8 +15,19 @@ struct DatabaseInstance;
 struct ExtensionCallbackManager;
 struct Identifier { std::string name; };
 struct ExtensionOption : ibcpp::Option {};
+struct IndexType {
+    std::string name;
+    void (*callbacks[7])(){};
+    std::shared_ptr<void> info;
+    void (*plan)() = nullptr, (*create)() = nullptr;
+};
+struct IndexTypeSet {
+    IndexType *FindByName(const std::string &);
+    void RegisterIndexType(const IndexType &);
+};
 struct DBConfig {
     static DBConfig &GetConfig(DatabaseInstance &);
+    IndexTypeSet &GetIndexTypes();
     ExtensionCallbackManager &GetCallbackManager();
     void AddExtensionOption(const Identifier &, ExtensionOption);
     bool TryGetExtensionOption(const Identifier &, ExtensionOption &) const;
@@ -45,12 +57,7 @@ template<class T> T method(void *object, size_t slot) {
 
 // The package implements AddExtensionOption and RegisterSecretFunction itself.
 // Its map nodes must stay alive after the loader returns.
-struct IndexType {
-    std::string name;
-    void (*callbacks[7])(){};
-    Shared info;
-    void (*plan)() = nullptr, (*create)() = nullptr;
-};
+using IndexType = duckdb::IndexType;
 using IndexTypes = std::map<std::string, IndexType>;
 struct SecretType {
     std::string name;
@@ -111,6 +118,25 @@ template<bool patch> void install(void *loader) {
     auto &index = at<IndexTypes>(indexes, 48)["demo"];
     index.name = "demo";
     index.info = std::make_shared<int>(2);
+    auto &registry = duckdb::DBConfig::GetConfig(at<duckdb::DatabaseInstance>(db)).GetIndexTypes();
+    assert(registry.FindByName("DEMO") == &index);
+    assert(!registry.FindByName("Other"));
+    IndexType custom;
+    custom.name = "Other";
+    custom.info = std::make_shared<int>(3);
+    custom.plan = [] {};
+    registry.RegisterIndexType(custom);
+    auto *found = registry.FindByName("OTHER");
+    assert(found && found->info == custom.info && found->plan == custom.plan);
+    custom.name = "other";
+    custom.info.reset();
+    try {
+        registry.RegisterIndexType(custom);
+        assert(false);
+    } catch (const std::runtime_error &err) {
+        assert(std::strstr(err.what(), "duplicate index type"));
+    }
+    assert(registry.FindByName("other") == found && *std::static_pointer_cast<int>(found->info) == 3);
 
     auto *secrets = at<void *>(db, 96);
     assert(secrets && at<void *>(secrets, 344) == db);
@@ -523,8 +549,8 @@ template<bool patch> void check(bool fail) {
             assert(fail && !std::strcmp(e.what(), "fixture error"));
         }
         option = at<Names<Option>>(m.db, patch ? 1360 : 1304).at("service_limit").info;
-        auto *indexes = at<void *>(m.db, patch ? 1648 : 1592);
-        index = at<IndexTypes>(indexes, 48).at("demo").info;
+        auto &registry = duckdb::DBConfig::GetConfig(at<duckdb::DatabaseInstance>(m.db)).GetIndexTypes();
+        index = registry.FindByName("Demo")->info;
         auto *cache = at<void *>(m.db, patch ? 1744 : 1688);
         cached = at<Map<Shared>>(cache, 144).at("service_cache");
         auto *logs = at<void *>(m.db, patch ? 1880 : 1824);
@@ -536,6 +562,14 @@ template<bool patch> void check(bool fail) {
         transport = at<Publications>(http, 48).at(1)->transport;
         assert(!transport.expired());
         if (!fail) {
+            auto descriptor = std::find_if(m.functions.begin(), m.functions.end(), [](auto &f) {
+                return f->desc.kind == IB_HOOK && f->name == "index";
+            });
+            assert(descriptor != m.functions.end());
+            auto &request = *static_cast<Hook *>((*descriptor)->data.get());
+            assert(!request("create", "absent", ""));
+            assert(request("create", "DEMO", "") == "incomplete index build callbacks");
+            assert(request("create", "other", "") == "the physical index plan requires native DuckDB table storage");
             check_transport(http, 1, "fixture");
             assert(http_provider(m) == transport.lock().get());
             check_secrets(m.db);

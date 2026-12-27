@@ -326,7 +326,8 @@ void variadic_parameters() {
 }
 
 static bool variable(uint64_t type) {
-    return type == IB_VARCHAR || type == IB_JSON || type == IB_UUID || type == IB_BLOB || type == IB_NESTED(1023);
+    return type == IB_VARCHAR || type == IB_JSON || type == IB_UUID || type == IB_BLOB ||
+           type == IB_BIT || type == IB_BIGNUM || type == IB_NESTED(1023);
 }
 
 void vectors() {
@@ -334,6 +335,7 @@ void vectors() {
     std::vector<ib_field> fields;
     for (uint64_t type = IB_BOOL; type <= IB_INTERVAL; ++type) fields.push_back({nullptr, type});
     fields.push_back({nullptr, IB_JSON});
+    for (auto tag : {IB_BIT, IB_BIGNUM, IB_TIME_TZ, IB_TIME_NS}) fields.push_back({nullptr, uint64_t(tag)});
     fields.push_back({nullptr, IB_NESTED(1023)});
     fields.push_back({nullptr, IB_DECIMAL(38, 9)});
     Storage source;
@@ -349,7 +351,7 @@ void vectors() {
             s[1] = {nullptr, UINT64_MAX}; // ignored NULL slot
             s[2] = type == IB_UUID ? s[0] : ib_string{nullptr, 0};
         } else {
-            size_t bytes = type < IB_HUGEINT ? 8 : 16;
+            size_t bytes = type < IB_HUGEINT || type == IB_TIME_TZ || type == IB_TIME_NS ? 8 : 16;
             assert(width(type) == bytes);
             std::memset(v[i].data, 0xa5, bytes * 3);
         }

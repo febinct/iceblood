@@ -1471,6 +1471,8 @@ static const void *get_api(module_handle m, const char *version) {
 
 static void close_module(void *user) {
     module *m = user;
+    // The worker releases its catalog before unloading C callbacks.
+    ib_factory_detach(m->factory);
     // Destructors can own other function builders. Keep all handles live
     // until the last extension callback and library finalizer have returned.
     for (definition *d = m->definitions; d; d = d->next) {
@@ -1566,7 +1568,7 @@ static bool metadata(module *m, const char *path, char *error) {
     return false;
 }
 
-static bool load(module *m, const char *path, char *error) {
+static bool load(module *m, const char *path, char *error, const ib_factory_services_v1 *services) {
     const char *base = path ? strrchr(path, '/') : NULL;
     if (!base || path[0] == '@' || !strncmp(path, "//", 2) || strstr(path, "://")) {
         snprintf(error, IB_ERROR_SIZE, "expected an explicit DuckDB extension path such as ./example.duckdb_extension");
@@ -1590,6 +1592,10 @@ static bool load(module *m, const char *path, char *error) {
 #ifdef RTLD_FIRST
     mode |= RTLD_FIRST;
 #endif
+#ifdef RTLD_DEEPBIND
+    // Embedded C++ methods take precedence over worker ABI exports.
+    if (services) mode |= RTLD_DEEPBIND;
+#endif
     m->library = dlopen(path, mode);
     if (!m->library) {
         snprintf(error, IB_ERROR_SIZE, "cannot load DuckDB extension: %s", dlerror());
@@ -1605,7 +1611,7 @@ static bool load(module *m, const char *path, char *error) {
 
     fill_api(&m->api);
     m->context.internal_ptr = m;
-    m->factory = ib_factory_create(m);
+    m->factory = ib_factory_create(m, services);
     if (!m->factory) {
         snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB factory");
         return false;
@@ -1625,15 +1631,16 @@ static bool load(module *m, const char *path, char *error) {
     if (!ib_duck_finish(&(ib_call){.error = error}, &err)) return false;
     size_t copies = ib_duck_copy_functions(m->copies, &m->context, NULL);
     m->desc.base.count += copies + (m->first_scan != NULL) + m->pragmas;
+    bool worker_functions = services && services->registered(services->module);
     for (definition *d = m->definitions; d; d = d->next) {
         if (!d->registered || !d->skipped) continue;
-        if (!m->desc.base.count && !m->macros) {
+        if (!m->desc.base.count && !m->macros && !worker_functions) {
             snprintf(error, IB_ERROR_SIZE, "unsupported DuckDB signature %.200s: %s", d->name, d->skipped);
             return false;
         }
         fprintf(stderr, "DuckDB partial: %s: %s: unsupported %s\n", m->name, d->name, d->skipped);
     }
-    if (m->requested && !m->desc.base.count && m->macros) return true;
+    if (m->requested && !m->desc.base.count && (m->macros || worker_functions)) return true;
     if (!m->requested || !m->desc.base.count) {
         snprintf(error, IB_ERROR_SIZE, "DuckDB extension registered no functions");
         return false;
@@ -1668,8 +1675,11 @@ static bool load(module *m, const char *path, char *error) {
     return true;
 }
 
-DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(uint64_t abi, const char *config,
-                                                                        char error[IB_ERROR_SIZE], const ib_host *host) {
+// On failure the worker must release objects registered by the package
+// before unloading it. Return the partially initialized owner separately.
+DUCKDB_EXTENSION_API const ib_extension *iceblood_duckdb_capi_init_v1(
+    uint64_t abi, const char *config, char error[IB_ERROR_SIZE], const ib_host *host,
+    const ib_factory_services_v1 *services, const ib_extension **failed) {
     if (abi != IB_ABI_V1) {
         snprintf(error, IB_ERROR_SIZE, "unsupported Iceblood extension ABI");
         return NULL;
@@ -1682,8 +1692,9 @@ DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(uint64_
     m->desc.base = (ib_extension){.abi = abi, .size = sizeof(ib_extension), .name = m->name,
                                   .version = m->version, .user = m, .close = close_module};
     m->host = host;
-    if (!load(m, config, error)) {
-        close_module(m);
+    if (!load(m, config, error, services)) {
+        if (failed) *failed = &m->desc.base;
+        else close_module(m);
         return NULL;
     }
     m->host = NULL;
@@ -1693,6 +1704,11 @@ DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(uint64_
         m->desc.types = m->registry.types;
     }
     return &m->desc.base;
+}
+
+DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_host_v1(uint64_t abi, const char *config,
+                                                                        char error[IB_ERROR_SIZE], const ib_host *host) {
+    return iceblood_duckdb_capi_init_v1(abi, config, error, host, NULL, NULL);
 }
 
 DUCKDB_EXTENSION_API const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,

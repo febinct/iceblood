@@ -87,7 +87,7 @@ static allocation *allocate_bytes(allocation *head, size_t n) {
 }
 
 static bool variable(duckdb_type type) {
-    return type == DUCKDB_TYPE_VARCHAR || type == DUCKDB_TYPE_BLOB;
+    return type == DUCKDB_TYPE_VARCHAR || type == DUCKDB_TYPE_BLOB || type == DUCKDB_TYPE_GEOMETRY;
 }
 
 static bool list_type(duckdb_type type) {
@@ -108,7 +108,7 @@ static size_t width(duckdb_type type) {
     case DUCKDB_TYPE_TIMESTAMP_NS: case DUCKDB_TYPE_TIMESTAMP_TZ_NS: return 8;
     case DUCKDB_TYPE_STRUCT: return 0;
     case DUCKDB_TYPE_LIST: case DUCKDB_TYPE_MAP: return sizeof(duckdb_list_entry);
-    case DUCKDB_TYPE_VARCHAR: case DUCKDB_TYPE_BLOB: return sizeof(duckdb_string_t);
+    case DUCKDB_TYPE_VARCHAR: case DUCKDB_TYPE_BLOB: case DUCKDB_TYPE_GEOMETRY: return sizeof(duckdb_string_t);
     default: return 0;
     }
 }

@@ -380,6 +380,7 @@ void invoke(ib_call &call, bool describe) {
         new (expr.bound_function()) BoundScalar{source, BoundSignature(fn, binding)}, destroy);
     auto &scalar = bound->scalar;
     auto &signature = bound->signature;
+    signature.specialize(arguments);
     auto &simple = signature.simple;
     const auto declared = simple.result;
     // A callback can replace the entire bound function. Preserve an
@@ -609,7 +610,8 @@ void register_scalar(Module &module, Function &fn, const void *raw) {
     if (!scalar.execute && !scalar.bind && !scalar.resolve && !scalar.bind_expression)
         throw std::runtime_error("missing scalar execution callback");
     const auto declared = result_type(module, fn);
-    if ((scalar.resolve || scalar.bind || scalar.bind_expression) && (declared.id() < any_id || has_any(declared))) {
+    if (has_template(declared) ||
+        ((scalar.resolve || scalar.bind || scalar.bind_expression) && (declared.id() < any_id || has_any(declared)))) {
         fn.desc.result = IB_ANY;
         fn.desc.flags |= IB_RESOLVE_SCALAR;
         if (scalar.bind_expression) fn.desc.flags |= IB_REWRITE_SCALAR;

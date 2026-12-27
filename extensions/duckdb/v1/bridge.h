@@ -7,6 +7,7 @@
 #include <duckdb_extension.h>
 
 typedef struct {
+    struct module *owner;
     struct config_option *first;
     duckdb_ext_api_v1 *api;
     size_t count;
@@ -36,8 +37,13 @@ typedef struct {
 /* The first failure wins. Enter/leave bracket every call into the extension.
    Scalar function_info points to the active invocation, aggregate to
    the definition, and table to the active scan. */
-char *ib_duck_enter(char *error);
-int32_t ib_duck_leave(char *previous);
+typedef struct {
+    char *error;
+    struct module *owner;
+} ib_duck_scope;
+
+ib_duck_scope ib_duck_enter(char *error, const ib_duck_config *config);
+int32_t ib_duck_leave(ib_duck_scope previous);
 void ib_duck_error(const char *message);
 bool ib_duck_failed(void);
 
@@ -55,6 +61,7 @@ void ib_duck_config_functions(ib_duck_config *config, ib_function *out);
 ib_duck_function *ib_duck_copy_table(duckdb_table_function table);
 void ib_duck_release_table(ib_duck_function *fn);
 const ib_host *ib_duck_host(duckdb_connection con);
+void ib_duck_executed(const ib_host *host);
 bool ib_duck_alias_command(duckdb_connection con, const char *sql);
 duckdb_error_data ib_duck_error_data(duckdb_error_type type, const char *message);
 void ib_duck_arrow_api(duckdb_ext_api_v1 *api);

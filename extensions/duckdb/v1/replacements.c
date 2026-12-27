@@ -181,7 +181,7 @@ static void emit(ib_call *call, request *q) {
 }
 
 static int32_t dispatch(ib_call *call) {
-    char *previous = ib_duck_enter(call->error);
+    ib_duck_scope previous = ib_duck_enter(call->error, ((ib_duck_replacements *)call->user)->config);
     ib_duck_replacements *list = call->user;
     *call->out->valid = 0;
     ib_string name = *(const ib_string *)call->args->data;

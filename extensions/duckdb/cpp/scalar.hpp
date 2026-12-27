@@ -14,6 +14,7 @@ struct Arguments {
     std::vector<LogicalType> types, input_types;
     std::vector<Value> literals;
     std::vector<std::pair<size_t, LogicalType>> constraints;
+    TemplateTypes templates;
     std::vector<const Value *> defaults;
     std::vector<ib_vector> vectors;
     uint64_t constants = 0, present = 0;
@@ -56,6 +57,12 @@ struct BoundSignature {
             simple.args.push_back(argument_type(*fn.module, fn, i, call));
         simple.result = result_type(*fn.module, fn);
         logical_args = simple.args;
+        logical_result = simple.result;
+    }
+
+    void specialize(const Arguments &arguments) {
+        if (!has_template(simple.result)) return;
+        simple.result = apply_templates(arguments.templates, simple.result);
         logical_result = simple.result;
     }
 

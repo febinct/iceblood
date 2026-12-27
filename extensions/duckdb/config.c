@@ -95,6 +95,7 @@ bool ib_duck_config_init(ib_duck_config *config, duckdb_v2_context_handle contex
         {"allow_community_extensions", "Explicit community libraries are allowed", true},
         {"autoinstall_known_extensions", "Automatically install extensions", false},
         {"autoload_known_extensions", "Automatically load extensions", false},
+        {"allow_persistent_secrets", "Use the local persistent secret directory", false},
         {"allow_unredacted_secrets", "Allow displaying unredacted secrets", false},
     };
     for (size_t i = 0; i < sizeof(policies) / sizeof(*policies); ++i) {

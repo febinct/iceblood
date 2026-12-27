@@ -9,6 +9,21 @@ struct Input {
     const std::string &catalog, &schema, &table;
 };
 
+struct Literal {
+    virtual ~Literal() = default;
+    uint8_t type = 75, kind = 7;
+    std::string alias;
+    Index location = 0;
+    uint8_t tag;
+    std::string text;
+    Literal(uint8_t tag, std::string text) : tag(tag), text(std::move(text)) {}
+};
+struct Argument {
+    std::string name;
+    std::unique_ptr<Literal> expression;
+};
+static_assert(sizeof(Literal) == 96 && sizeof(Argument) == 40);
+
 // The result owns an expression whose SQL does not include the table alias.
 struct Expression {
     virtual ~Expression() = default;
@@ -18,12 +33,26 @@ struct Expression {
     virtual bool scalar() const { return false; }
     virtual bool parameter() const { return false; }
     virtual std::string name() const { return {}; }
-    virtual std::string render() const { return sql; }
+    virtual std::string render() const {
+        if (!arguments.empty()) throw std::runtime_error("rendered a process-local argument");
+        return sql;
+    }
     uint8_t type = 140, kind = 9;
+    std::string alias;
+    Index location = 0;
+    Names path;
+    std::string empty;
+    bool op = false;
+    std::vector<Argument> arguments;
+    bool distinct = false;
+    void *filter = nullptr, *order = nullptr;
+    bool export_state = false, legacy_call = false;
     std::string sql;
 };
+static_assert(sizeof(Expression) == 208);
 struct TableRef {
     virtual ~TableRef() { --counts.live; }
+    virtual std::string render() const { return expression->render(); }
     uint8_t kind = 5;
     std::string alias = "default_name";
     void *sample = nullptr;
@@ -40,6 +69,68 @@ struct TableRef {
     }
 };
 static_assert(sizeof(TableRef) == 144 && sizeof(Input) == 80);
+
+struct Payload {
+    State first{13}, second{29};
+};
+const TypeInfo ptr(51, 8);
+
+std::unique_ptr<TableRef> local_call(bool broken = false) {
+    auto ref = std::make_unique<TableRef>("");
+    auto data = std::make_shared<Payload>();
+    ref->info = data;
+    auto &expr = *ref->expression;
+    expr.path = {"cpp_local"};
+    for (auto *state : {&data->first, &data->second}) {
+        char text[40];
+        std::snprintf(text, sizeof(text), "%p", static_cast<void *>(state));
+        expr.arguments.push_back({"", std::make_unique<Literal>(broken ? 5 : 8, text)});
+    }
+    expr.arguments.push_back({"scale", std::make_unique<Literal>(3, "2")});
+    return ref;
+}
+
+struct Borrow : State {
+    std::weak_ptr<Payload> data;
+    const State *first, *second;
+    Borrow(const std::shared_ptr<Payload> &payload, const State *a, const State *b, Number n)
+        : State(n), data(payload), first(a), second(b) {}
+    ~Borrow() override {
+        if (data.expired()) ++counts.live;
+    }
+};
+void opaque_tables(Schema &schema) {
+    auto fn = std::make_shared<Table>();
+    fn->signature.result = &table;
+    fn->signature.parameters = {{"first", &ptr, {}, 1}, {"second", &ptr, {}, 1}, {"scale", &bigint, {}, 3}};
+    fn->bind = [](void *, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
+        auto &ref = *static_cast<TableRef *>(pointer(&in, 56));
+        auto data = std::static_pointer_cast<Payload>(ref.info);
+        auto &args = *in.arguments;
+        if (!data || args.size() != 2 || in.named->size() != 1 || in.named->at(0).first != "scale" ||
+            args[0].type->id != 51 || args[1].type->id != 51 || args[0].is_null || args[1].is_null)
+            throw std::runtime_error("missing local arguments");
+        auto a = reinterpret_cast<const State *>(args[0].number);
+        auto b = reinterpret_cast<const State *>(args[1].number);
+        if (a != &data->first || b != &data->second) throw std::runtime_error("wrong local arguments");
+        types = {&bigint};
+        names = {"n"};
+        return std::make_unique<Borrow>(data, a, b, in.named->at(0).second.number);
+    };
+    fn->scan = [](void *, ScanInput &in, Chunk &out) {
+        auto &bind = static_cast<Borrow &>(*in.bind);
+        if (bind.data.expired()) throw std::runtime_error("expired local argument");
+        out.count = bind.n > 0;
+        if (out.count) out.columns.at(0).get<Number>(0) = (bind.first->n + bind.second->n) * bind.n--;
+        out.columns.at(0).buffer->set_size(out.count);
+    };
+    schema.add(25, "cpp_local", std::move(fn));
+    auto wrap = std::make_shared<Table>();
+    wrap->signature.result = &table;
+    wrap->signature.parameters.clear();
+    wrap->replace = [](void *, BindInput &) { return local_call(); };
+    schema.add(25, "cpp_local_wrapper", std::move(wrap));
+}
 
 std::unique_ptr<TableRef> replace(void *client, Input &in, State *data) {
     if (!client || !data || in.path.empty() || &in.table != &in.path.back() ||
@@ -63,9 +154,18 @@ std::unique_ptr<TableRef> replace(void *client, Input &in, State *data) {
     if (in.table == "computed_scan") return std::make_unique<TableRef>("cpp_rows((select 2))");
     if (in.table == "internal_scan") return std::make_unique<TableRef>("range(1)");
     if (in.table == "oversized_scan") return std::make_unique<TableRef>(std::string(1 << 20, 'a'));
-    if (in.table == "opaque_scan") {
-        auto ref = std::make_unique<TableRef>("cpp_rows(1)");
+    if (in.table == "opaque_scan") return local_call();
+    if (in.table == "opaque_text") return local_call(true);
+    if (in.table == "opaque_malformed") {
+        auto ref = local_call();
+        ref->expression->arguments[0].expression->text = "0xgh";
+        return ref;
+    }
+    if (in.table == "opaque_info") {
+        auto ref = std::make_unique<TableRef>("");
         ref->info = std::make_shared<State>(9);
+        ref->expression->path = {"cpp_rows"};
+        ref->expression->arguments.push_back({"", std::make_unique<Literal>(3, "1")});
         return ref;
     }
     return {};
@@ -103,6 +203,7 @@ struct ExtensionCallback {
 extern "C" __attribute__((visibility("default"))) void cppureplace_duckdb_cpp_init(void *loader) {
     Schema schema(loader, legacy);
     rows(schema);
+    opaque_tables(schema);
     auto *db = static_cast<char *>(pointer(loader, 0));
     auto &config = *reinterpret_cast<duckdb::DBConfig *>(db + 16);
     config.scans.push_back(std::make_shared<Registration>(1));

@@ -1,0 +1,73 @@
+/// The window executor reads columns, including for computed arguments.
+/// Replacements must still be columns of the same bound SQL types.
+namespace engine
+
+priv fn planning_aggregate_name(k: exec.AggKind) -> Option<str> {
+    .Some(match k {
+        .Count => "count", .Sum => "sum", .Min => "min", .Max => "max", .Avg => "avg",
+        .StddevSamp => "stddev_samp", .VarSamp => "var_samp", .Any => "any_value", .First => "first",
+        .StddevPop => "stddev_pop", .VarPop => "var_pop", .BitAnd => "bit_and", .BitOr => "bit_or",
+        .BitXor => "bit_xor", .Product => "product", .CloseSum => "fsum", .CloseAvg => "favg",
+        .Skewness => "skewness", .Kurtosis => "kurtosis", .KurtosisPop => "kurtosis_pop",
+        .AboutDistinct => "approx_count_distinct",
+        _ => return .None,
+    })
+}
+
+priv fn planning_window_name(c: exec.WindowCall) -> Option<str> {
+    .Some(match c.kind {
+        .RowNumber => "row_number", .Rank => "rank", .DenseRank => "dense_rank",
+        .PercentRank => "percent_rank", .CumeDist => "cume_dist", .Ntile => "ntile",
+        .Lag => "lag", .Lead => "lead", .FirstValue => "first_value", .LastValue => "last_value",
+        .Aggregate(.Count) if c.args.len() == 0 => "count_star",
+        .Aggregate(k) => return planning_aggregate_name(k),
+        _ => return .None,
+    })
+}
+
+priv fn planning_edge(edge: exec.FrameEdge) -> Option<str> {
+    match edge {
+        .Start => .Some("s"), .End => .Some("e"), .Peers => .Some("p"), .Row(n) => .Some("r$n"),
+        _ => .None,
+    }
+}
+
+priv fn planning_window(s: Statement, ids: Vec<u64>, c: exec.WindowCall, mut w: PlanningText) -> Option<exec.WindowCall> {
+    w.issue = "window ${planning_window_name(c) ?? "function"}"
+    if c.args.len() > 1 || c.partition.len() > 4096 || c.order.len() > 4096 || c.hole != .Nothing { return .None }
+    if c.fallback.len() != 0 || c.varies || c.offsets.len() != 0 || c.distinct || c.once || c.counted { return .None }
+    if c.keep.len() != 0 || c.rank.len() != 0 || c.loose || c.long { return .None }
+    let tag = planning_tag(planning_column(s, c.id)?)?
+    let name = planning_window_name(c)?
+    let from = planning_edge(c.from)?
+    let to = planning_edge(c.to)?
+    let tail = ":${c.partition.len()}:${c.order.len()}:$from:$to:${planning_flag(c.skip)}:${c.n}"
+    let out = c.clone()
+    if c.args.len() == 0 {
+        if !planning_fixed(mut w, "$tag:$name:0:$tail") { return .None }
+    } else {
+        let t = planning_column(s, c.args[0])?
+        let kind = planning_tag(t)?
+        let prefix = "$tag:$name:$kind:"
+        if w.reply {
+            let line = planning_line(mut w)?
+            if !line.starts_with(prefix) || !line.ends_with(tail) || line.len() <= prefix.len() + tail.len() { return .None }
+            let x = (try planning_value(s, ids, t, line[prefix.len()..line.len() - tail.len()])).ok()?
+            if x.op != .Col { return .None }
+            out.args[0] = x.v.to_u64()
+        } else {
+            let k = (try ids.index_of(c.args[0])).ok()?
+            w.lines.push("${prefix}r$k$tail")
+        }
+    }
+    for i in 0..c.partition.len() {
+        let id = c.partition[i]
+        let t = planning_column(s, id)?
+        let kind = planning_tag(t)?
+        let x = planning_field(s, ids, exec.Ex.col(id, t.kept()), t, "$kind:", mut w)?
+        if x.op != .Col { return .None }
+        out.partition[i] = x.v.to_u64()
+    }
+    out.order = planning_keys(s, ids, c.order, mut w)?
+    .Some(move out)
+}

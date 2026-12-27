@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -106,6 +107,7 @@ std::string inferred_codec(std::string_view path, bool writing) {
 struct Registration {
     std::string name;
     System fs;
+    std::string compression;
     bool opened = false;
 };
 using Entry = std::shared_ptr<Registration>;
@@ -131,7 +133,7 @@ struct FileRegistry {
         if (!fs) throw std::runtime_error("null filesystem");
         auto name = fs->GetName();
         if (name.empty()) throw std::runtime_error("empty filesystem name");
-        auto entry = std::make_shared<Registration>(Registration{name, std::move(fs)});
+        auto entry = std::make_shared<Registration>(Registration{name, std::move(fs), compression});
         std::lock_guard<std::mutex> lock(mutex);
         if (!compression.empty()) {
             auto &current = codecs[compression];
@@ -150,7 +152,11 @@ struct FileRegistry {
         for (auto &entry : active)
             if (entry->fs.get() == fs || entry->fs.get() == owner) entry->opened = true;
     }
-    Entry codec(std::string type, Name path, bool writing, bool local) {
+    bool has_codecs() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return !codecs.empty();
+    }
+    Entry codec(std::string type, Name path, bool writing, bool local, bool probe = false) {
         if (type == "uncompressed") return {};
         if (type == "auto_detect") {
             auto key = path;
@@ -168,7 +174,10 @@ struct FileRegistry {
         }
         std::lock_guard<std::mutex> lock(mutex);
         auto it = codecs.find(type);
-        if (it == codecs.end()) throw std::runtime_error("unavailable file compression: " + type);
+        if (it == codecs.end()) {
+            if (probe) return {};
+            throw std::runtime_error("unavailable file compression: " + type);
+        }
         return it->second;
     }
     System remove(Name name, bool extract) {
@@ -312,20 +321,24 @@ namespace {
 // Hook arguments and results are UTF-8. Preserve binary data and split
 // multibyte characters without making any assumptions about the encoding.
 constexpr size_t stream_limit = 32u << 20;
-std::string read_stream(FileSystem &root, FileHandle &file) {
+void append_hex(std::string &out, const unsigned char *buffer, size_t count) {
     const char *hex = "0123456789abcdef";
+    if (count > stream_limit - out.size() / 2)
+        throw std::runtime_error("extension filesystem stream exceeds 32 MiB");
+    for (size_t i = 0; i < count; ++i) {
+        out.push_back(hex[buffer[i] >> 4]);
+        out.push_back(hex[buffer[i] & 15]);
+    }
+}
+
+std::string read_stream(FileSystem &root, FileHandle &file) {
     unsigned char buffer[65536];
     std::string out;
     for (;;) {
         auto n = root.Read(file, buffer, sizeof(buffer));
         if (!n) break;
         if (n < 0 || size_t(n) > sizeof(buffer)) throw std::runtime_error("invalid extension filesystem read");
-        if (out.size() + size_t(n) * 2 > stream_limit * 2)
-            throw std::runtime_error("extension filesystem stream exceeds 32 MiB");
-        for (int64_t i = 0; i < n; ++i) {
-            out.push_back(hex[buffer[i] >> 4]);
-            out.push_back(hex[buffer[i] & 15]);
-        }
+        append_hex(out, buffer, size_t(n));
     }
     return out;
 }
@@ -342,6 +355,76 @@ std::string decode_stream(Name payload) {
         bytes[i] = char((digit(payload[i * 2]) << 4) | digit(payload[i * 2 + 1]));
     return bytes;
 }
+void write_stream(FileSystem &root, FileHandle &file, std::string &bytes) {
+    for (size_t at = 0; at < bytes.size();) {
+        auto n = root.Write(file, bytes.data() + at, bytes.size() - at);
+        if (n <= 0 || size_t(n) > bytes.size() - at)
+            throw std::runtime_error("invalid extension filesystem write");
+        at += size_t(n);
+    }
+}
+
+// A codec wraps a file handle, not a pathname. Keep file policy, globbing,
+// version pinning and final publication with the host's ordinary I/O paths.
+// The package can read or write only the in-memory child through this handle.
+class CodecBuffer final : public FileSystem {
+    struct Child final : FileHandle {
+        using FileHandle::FileHandle;
+        uint64_t GetProgress() override { return static_cast<CodecBuffer *>(fs)->position; }
+        std::string GetFileCompressionType() override { return "uncompressed"; }
+        bool CanSeek() override { return false; }
+        void Close() override { flags.flags = 0; }
+    };
+    size_t position = 0;
+    std::string bytes;
+public:
+    bool CanSeek() override { return false; }
+    bool OnDiskFile(FileHandle &) override { return false; }
+    int64_t GetFileSize(FileHandle &) override { return int64_t(bytes.size()); }
+    uint64_t SeekPosition(FileHandle &) override { return position; }
+    uint8_t GetWriteMode(FileHandle &) override { return 0; } // sequential
+    void FileSync(FileHandle &) override {}
+    void AbortFileWrite(FileHandle &file) override { bytes.clear(); file.Close(); }
+
+    int64_t Read(FileHandle &file, void *out, int64_t count) override {
+        if (!(file.flags.flags & 1) || count < 0 || (count && !out))
+            throw std::runtime_error("invalid codec input read");
+        auto n = std::min(size_t(count), bytes.size() - position);
+        if (n) std::memcpy(out, bytes.data() + position, n);
+        position += n;
+        return int64_t(n);
+    }
+    int64_t Write(FileHandle &file, void *in, int64_t count) override {
+        if (!(file.flags.flags & 2) || count < 0 || (count && !in))
+            throw std::runtime_error("invalid codec output write");
+        if (size_t(count) > stream_limit - bytes.size())
+            throw std::runtime_error("extension codec output exceeds 32 MiB");
+        if (count) bytes.append(static_cast<char *>(in), size_t(count));
+        position = bytes.size();
+        return count;
+    }
+
+    std::string transform(FileSystem &root, FileSystem &codec, bool writing, std::string input) {
+        FileFlags flags;
+        flags.flags = writing ? 2 : 1;
+        if (!writing) bytes = std::move(input);
+        auto child = std::make_unique<Child>(this, "stream", flags);
+        auto file = codec.OpenCompressedFile(nullptr, std::move(child), writing);
+        if (!file) throw std::runtime_error("extension codec did not open stream");
+        file->track_io = false;
+        std::string out;
+        if (writing) {
+            write_stream(root, *file, input);
+            // A frame may not be complete until the wrapper flushes on close.
+            file->Close();
+            append_hex(out, reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size());
+        } else {
+            out = read_stream(root, *file);
+            file->Close();
+        }
+        return out;
+    }
+};
 }
 
 // Resolve again after the host's policy checks. Open the selected provider
@@ -349,7 +432,24 @@ std::string decode_stream(Name payload) {
 // filename. Only read_text and read_blob ask for metadata on the open handle.
 void publish_filesystem(Module &m) {
     auto root = std::static_pointer_cast<FileSystem>(m.files);
-    if (!root || root->ListSubSystems().empty()) return;
+    if (!root) return;
+    if (root->registry->has_codecs()) {
+        add_hook(m, "file_codec", [root](Name action, Name key, Name payload) -> std::optional<std::string> {
+            // Probe by lower-case filename or explicit type. On execution,
+            // resolve the selected type again and check the provider's name.
+            bool probe = action == "probe_read" || action == "probe_write";
+            bool writing = action == "probe_write" || action.rfind("encode/", 0) == 0;
+            auto codec = root->registry->codec(probe ? payload : key, probe ? key : "", writing, false, true);
+            if (!codec) return std::nullopt;
+            if (root->SubSystemIsDisabled(codec->name))
+                throw std::runtime_error("disabled compression filesystem: " + codec->name);
+            if (probe) return codec->compression + "/" + codec->name;
+            if (action != (writing ? "encode/" : "decode/") + codec->name)
+                throw std::runtime_error("extension codec changed");
+            return CodecBuffer().transform(*root, *codec->fs, writing, decode_stream(payload));
+        });
+    }
+    if (root->ListSubSystems().empty()) return;
     add_hook(m, "filesystem", [root, &m](Name action, Name path, Name payload) -> std::optional<std::string> {
         if (remote_path(path)) return std::nullopt;
         auto fs = root->route(path);
@@ -372,12 +472,7 @@ void publish_filesystem(Module &m) {
         root->registry->pin(fs.get(), file->fs);
         file->track_io = false;
         if (writing) {
-            for (size_t at = 0; at < bytes.size();) {
-                auto n = root->Write(*file, bytes.data() + at, bytes.size() - at);
-                if (n <= 0 || size_t(n) > bytes.size() - at)
-                    throw std::runtime_error("invalid extension filesystem write");
-                at += size_t(n);
-            }
+            write_stream(*root, *file, bytes);
             bytes.clear();
         } else {
             if (metadata) {

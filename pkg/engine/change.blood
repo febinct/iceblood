@@ -332,6 +332,7 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
             change_rows(j, sql.Statement.Delete { name: name.clone(), alias: "", using: [], filter: [] }, mut lake, pool)?
         }
         .CreateIndex { make } => {
+            if lake.nested_read && !session_database_table(lake, make.table) { fail said("nested CREATE INDEX requires a session database") }
             create_index(j, make, mut lake, pool)?
             nothing(j, pool)?
         }
@@ -384,11 +385,18 @@ priv fn change_rows(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Poo
 priv fn change_rows_bare(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool, capture: Capture = Capture {}, opened: Option<ledger.Open> = .None) -> Done needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if s is .Insert { name, columns, by_name, query, .. } {
         let o: ledger.Open = if opened is .Some(have) { have.clone() } else { open_rows(name, mut lake, pool)? }
-        if lake.turn is .None && changes_keys(s, o.table) {
+        if lake.turn is .None && (changes_keys(s, o.table) || has_foreign_key(lake, o.table.location)) {
             let a: Answer = change_keyed(j, s, o, mut lake, pool)?
             return Done { count: 0, rows: [move a] }
         }
-        return fill(j, mut o, name, columns, by_name, query, mut lake, pool, capture.new)?
+        let d = fill(j, mut o, name, columns, by_name, query, mut lake, pool, capture.new)?
+        if d.count > 0 {
+            check_foreign_keys(j, o, true, mut lake, pool) catch { e => {
+                for a in mut d.rows { a.close() }
+                fail e
+            } }
+        }
+        return d
     }
     let keyed: Option<ledger.Open> = .None
     let done: Done = amend(j, s, mut keyed, mut lake, pool, capture, opened)?

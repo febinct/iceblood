@@ -6,6 +6,8 @@ namespace ibcpp {
 template<class T> using Names = std::unordered_map<std::string, T, IdentifierHash, IdentifierEqual>;
 
 Module &connection_module(void *db);
+struct LogicalType;
+const LogicalType *registered_type(Module &, const std::string &name);
 const std::shared_ptr<const void> &division_definition(bool integral);
 // Called once when a client starts. Metadata is fetched lazily on lookup.
 std::string refresh_catalog(Module &);

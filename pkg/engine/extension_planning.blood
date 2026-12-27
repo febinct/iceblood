@@ -61,10 +61,15 @@ priv fn planning_tag(t: exec.Type) -> Option<u64> {
 /// The comparison tag belongs to both operands. Prefer the column's SQL
 /// width over the register width of a constant beside it.
 priv fn planning_operand(s: Statement, x: exec.Ex) -> Option<exec.Type> {
-    if x.op != .Col { return .Some(x.typ) }
-    let id = x.v.to_u64()
-    if id >= s.planning_types.len() { return .None }
-    .Some(s.planning_types[id])
+    if x.op == .Col { return planning_column(s, x.v.to_u64()) }
+    if x.op == .Param { return planning_param(s, x.v.to_u64()) }
+    if x.op is .Call(.Maths(.Within)) | .Call(.Word(.ReadWhole)) && x.args.len() == 2 && x.args[1].op == .Const {
+        for tag in [2u64, 5, 6, 8, 9, 10, 11, 12, 21] {
+            let t = exec.extension_type(tag)
+            if t.code() == x.args[1].v && t.kept() == x.typ { return .Some(t) }
+        }
+    }
+    .Some(x.typ)
 }
 
 priv fn planning_numeric(t: exec.Type) -> bool {
@@ -75,12 +80,38 @@ priv fn planning_numeric(t: exec.Type) -> bool {
 /// cannot contain a delimiter. Flattened conjunctions go out as binary trees.
 priv fn planning_expr(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type, depth: u64) -> Option<str> {
     if depth >= 64 || x.typ != t.kept() { return .None }
-    if x.op == .Col {
-        let k = (try ids.index_of(x.v.to_u64())).ok()?
-        if s.planning_types[ids[k]] != t { return .None }
-        return .Some("r$k")
+    if x.op is .Col | .Param {
+        let source = planning_operand(s, x)?
+        let k = x.v.to_u64()
+        let slot: str = if x.op == .Param { "b$k" } else {
+            let j = (try ids.index_of(k)).ok()?
+            "r$j"
+        }
+        if source == t { return .Some(slot) }
+        if !is_free(source, t) || depth + 1 >= 64 { return .None }
+        return .Some("t0,${planning_tag(source)?},$slot")
     }
     if x.is_const() { return planning_slot(x, planning_tag(t)?) }
+    if x.op is .Case | .Coalesce { return planning_choice(s, ids, x, t, depth) }
+    if x.op == .In {
+        if t != .Bool || x.args.len() < 2 || x.args.len() > 4096 { return .None }
+        let element = planning_operand(s, x.args[0])?
+        let parts: Vec<str> = ["i${x.args.len()}", "${planning_tag(element)?}"]
+        for i in 0..x.args.len() {
+            if i != 0 && x.args[i].op != .Const { return .None }
+            parts.push(planning_expr(s, ids, x.args[i], element, depth + 1)?)
+        }
+        return .Some(std.text.join(parts, ","))
+    }
+    if x.op == .Call(.Maths(.Within)) && t.is_whole() && x.args.len() == 2 && x.args[1] == exec.Ex.int(t.code()) && x.args[0].op is .Add | .Sub | .Mul | .IntDiv | .Neg | .Call(.Abs) {
+        return planning_expr(s, ids, x.args[0], t, depth)
+    }
+    if x.op is .Let | .Cast | .Call(.Maths(.Within)) | .Call(.Word(.ReadWhole)) | .Call(.Word(.ReadSingle)) | .Call(.Word(.ReadVast)) | .Call(.Word(.ShowVast)) | .Call(.Word(.ShowSingle)) | .Call(.Maths(.ToSingle)) | .Call(.Maths(.SingleOf)) {
+        return planning_cast(s, ids, x, t, depth)
+    }
+    if x.op is .Div | .IntDiv | .Mod | .Neg | .Concat | .Like | .Call(_) && !(x.op is .Call(.Lower) | .Call(.Upper)) {
+        return planning_function(s, ids, x, t, depth)
+    }
     if x.op is .And | .Or {
         if t != .Bool || x.args.len() < 2 || depth + x.args.len() > 64 { return .None }
         let parts: Vec<str> = []
@@ -102,9 +133,6 @@ priv fn planning_expr(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type, dep
         return planning_unary(s, ids, code, x.args[0], depth)
     }
     if x.args.len() != 2 { return .None }
-    if x.op == .Call(.Maths(.Within)) && t.is_whole() && x.args[1] == exec.Ex.int(t.code()) && x.args[0].op is .Add | .Sub | .Mul {
-        return planning_expr(s, ids, x.args[0], t, depth)
-    }
     if x.op is .Add | .Sub | .Mul {
         if !planning_numeric(t) { return .None }
         let code: str = if x.op == .Add { "m0" } else if x.op == .Sub { "m1" } else { "m2" }
@@ -182,9 +210,37 @@ priv fn planning_node(s: Statement, ids: Vec<u64>, t: exec.Type, parts: Vec<str>
     if depth >= 64 || at >= parts.len() { fail bad_planning_reply() }
     let token: view str = parts[at]
     at += 1
+    if token.starts_with("b") {
+        let i = planning_unsigned(token[1..])?
+        if planning_param(s, i) != .Some(t) { fail bad_planning_reply() }
+        return exec.Ex { op: .Param, v: i.to_i64(), typ: t.kept() }
+    }
+    if token is "t0" | "t1" {
+        let source = planning_type(parts, mut at)?
+        let arg = planning_node(s, ids, source, parts, mut at, depth + 1)?
+        return planning_conversion(arg, source, t, token == "t1") catch { _ => fail bad_planning_reply() }
+    }
+    if token.starts_with("f") { return planning_call(s, ids, token, t, parts, mut at, depth)? }
+    if token.starts_with("k") || token.starts_with("z") || token.starts_with("i") {
+        let n = planning_unsigned(token[1..])?
+        if n == 0 || n > 4096 { fail bad_planning_reply() }
+        let branched = token.starts_with("k")
+        let list = token.starts_with("i")
+        let total = if branched { 2 * n + 1 } else { n }
+        if total < 2 || total > 4096 || list && t != .Bool { fail bad_planning_reply() }
+        let typ = if list { planning_type(parts, mut at)? } else { t }
+        let args: Vec<exec.Ex> = []
+        for i in 0..total {
+            let arg = if branched && i % 2 == 0 && i + 1 < total { exec.Type.Bool } else { typ }
+            let value = planning_node(s, ids, arg, parts, mut at, depth + 1)?
+            if list && i != 0 && value.op != .Const { fail bad_planning_reply() }
+            args.push(move value)
+        }
+        return exec.Ex { op: if branched { .Case } else if list { .In } else { .Coalesce }, typ: t.kept(), args: move args }
+    }
     if token.starts_with("r") {
         let k = std.text.parse_u64(token[1..]) catch { _ => fail bad_planning_reply() }
-        if k >= ids.len() || s.planning_types[ids[k]] != t { fail bad_planning_reply() }
+        if k >= ids.len() || planning_column(s, ids[k]) != .Some(t) { fail bad_planning_reply() }
         return exec.Ex.col(ids[k], t.kept())
     }
     if token is "a" | "o" {
@@ -250,11 +306,19 @@ priv fn planning_value(s: Statement, ids: Vec<u64>, t: exec.Type, raw: str) -> e
 /// A plan that cannot be translated remains on the ordinary optimizer path.
 priv fn plan_extensions(mut s: Statement, extensions: Vec<extension.Function>, action: str) fails { exec.Error } {
     if !has_extension_hook(extensions, "planning") { return }
-    let .Some(payload) = planning_projection(s) else { return }
+    let w = PlanningText {}
+    let .Some(payload) = planning_payload(s, mut w) else {
+        for f in extensions {
+            if !f.hook || f.name != "planning" { continue }
+            if call_extension_hook(f, action, "unsupported", w.issue)? is .Some(_) { fail bad_planning_reply() }
+        }
+        return
+    }
     for f in extensions {
         if !f.hook || f.name != "planning" { continue }
         if call_extension_hook(f, action, "projection", payload)? is .Some(reply) {
-            apply_projection(mut s, reply, action == "post_bind")?
+            let body = take_physical_operator(mut s, f, reply)?
+            apply_projection(mut s, body, action == "post_bind")?
             payload = planning_projection(s) ?? fail bad_planning_reply()
         }
     }

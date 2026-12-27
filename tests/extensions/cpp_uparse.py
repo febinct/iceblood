@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 
 from check import cli
 from check_cpp import build, package
+from cpp_preobserve import check_observer
 from host_query import script
 
 
@@ -54,17 +55,29 @@ def pipeline_checks(run, directory, grammar="extended"):
         "|> where rn=2 |> select i", [(1,)])
     run(prefix + "from range(3) t(i) |> using sample 1 rows |> select count(*)", [(1,)])
     run(prefix + "from range(3) t(i) |> tablesample reservoir(2 rows) |> select count(*)", [(2,)])
+    run(prefix + "from range(6) t(i) |> select i where i>=0 tablesample 2 rows |> select count(*)", [(2,)])
+    run(prefix + "select 40 as n |> as q(k) |> extend q.k + 2 as m |> select q.m", [(42,)])
+    run(prefix + "select 40 as n |> as a |> as b select b.n + 2", [(42,)])
+    run(prefix + "with q(n) as (select 21), r as (from q) from r |> as s join q on s.n=q.n select s.n+q.n", [(42,)])
+    run(prefix + "select 40 as n |> , (select 2 as m) r select n+m", [(42,)])
+    run(prefix + "prepare piped as select ? as n |> select n*?; execute piped(21,2)", [(42,)])
     run(prefix + "select 1 as a |> set a =", error="invalid set pipeline stage")
     run(prefix + "select 1 as a |> rename a as", error="invalid rename pipeline stage")
     run(prefix + "select 1 as a |> drop b", error="EXCLUDE names b")
     target = directory / "pipeline.csv"
     run(prefix + f"select 1 |> to '{target}' |> select 2", error="final stage")
     run(prefix + f"select (select 1 |> copy to '{target}')", error="top-level pipeline")
-    run(prefix + f"select 1 |> to ('{target}')", error="literal file name")
+    run(prefix + f"select 1 |> to ('{target}') trailing", error="end of the pipeline")
+    run(prefix + f"select 1 |> copy to '{target}' |> to '{target}'", error="final stage")
     if target.exists():
         raise AssertionError("invalid pipeline wrote a file")
-    for stage in ("to", "copy to"):
-        run(prefix + f"select 21 as n |> set n = 2*n |> {stage} '{target}' (format csv, header true)", [(1,)])
+    for sql in (
+        f"select 21 as n |> set n = 2*n |> to '{target}' (format csv, header true)",
+        f'| select 42 as n |> copy to "{target}" csv header |',
+        f"select 42 as n |> to ('{target.parent}/' || 'pipeline.csv') with (format csv, header true)",
+        f"prepare piped as select ? as n |> set n=2*n |> to ? (format csv, header ?); execute piped(21,'{target}',true)",
+    ):
+        run(prefix + sql, [(1,)])
         if target.read_text().splitlines() != ["n", "42"]:
             raise AssertionError(target.read_text())
         target.unlink()
@@ -130,12 +143,4 @@ if __name__ == "__main__":
             second = binary.with_name("syntaxsecond.duckdb_extension")
             second.write_bytes(fixture.read_bytes())
             multiple(sys.argv[1], bridge, fixture, second)
-        observer = binary.with_name("preobserve.duckdb_extension")
-        observer.write_bytes(grammar.read_bytes())
-        package(observer, version="v2.0.1")
-        run = cli(sys.argv[1], f"{bridge}={observer}")
-        run("""select /* projection */ t."unbound" as observe, 'a''b' from main."unknown" as t""",
-            error="observed unbound column")
-        run("select 42 as mutate", error="unsupported C++ pre-bind statement rewrite")
-        run("select 42 as observe where true", [(42,)])
-        run("select 7, true, null, -2.5", [(7, True, None, -2.5)])
+        check_observer(sys.argv[1], bridge, grammar)

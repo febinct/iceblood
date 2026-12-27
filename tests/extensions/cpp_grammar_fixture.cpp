@@ -95,13 +95,40 @@ template<class T> T &field(void *p, size_t offset) {
 void observe(void *, void *stmt) {
     if (field<uint8_t>(stmt, 8) != 1) throw std::runtime_error("expected SELECT");
     auto node = field<void *>(stmt, 120);
+    if (field<uint8_t>(node, 8) == 2) {
+        if (field<std::vector<void *>>(node, 128).size() != 2)
+            throw std::runtime_error("invalid pre-bind UNION");
+        return;
+    }
     auto &list = field<std::vector<void *>>(node, 120);
     if (list.empty()) throw std::runtime_error("missing projection");
     auto &alias = field<std::string>(list.front(), 16);
     if (alias == "mutate") alias = "hidden";
-    if (alias != "observe") return;
     using Path = std::vector<std::string>;
     auto from = field<void *>(node, 144);
+    if (alias == "nested" || alias == "alter_arg") {
+        struct Arg { std::string name; void *expression; };
+        auto arguments = [](void *call, const char *name, size_t count) -> std::vector<Arg> & {
+            if (!call || field<uint8_t>(call, 9) != 9 || field<Path>(call, 56) != Path{name} ||
+                field<std::vector<Arg>>(call, 120).size() != count)
+                throw std::runtime_error("invalid pre-bind function");
+            return field<std::vector<Arg>>(call, 120);
+        };
+        auto sum = arguments(list[0], "abs", 1)[0].expression;
+        auto &args = arguments(sum, "+", 2);
+        auto where = field<void *>(node, 152);
+        if (!field<bool>(sum, 112) || field<uint8_t>(args[0].expression, 9) != 4 ||
+            field<Path>(args[0].expression, 56) != Path{"t", "i"} || field<uint8_t>(args[1].expression, 9) != 7 ||
+            field<std::string>(args[1].expression, 64) != "1" || field<uint8_t>(from, 8) != 5 ||
+            field<Path>(from, 80) != Path{"i"} || !where || field<uint8_t>(where, 8) != 28 ||
+            field<std::vector<void *>>(node, 16).size() != 2)
+            throw std::runtime_error("invalid nested tree");
+        arguments(field<void *>(from, 104), "range", 1);
+        if (alias == "nested") throw std::runtime_error("observed nested query");
+        field<std::string>(args[1].expression, 64) = "3";
+        return;
+    }
+    if (alias != "observe") return;
     if (list.size() != 2 || field<uint8_t>(list[0], 9) != 4 ||
         field<Path>(list[0], 56) != Path{"t", "unbound"} ||
         field<uint8_t>(list[1], 9) != 7 || field<uint8_t>(list[1], 56) != 5 ||

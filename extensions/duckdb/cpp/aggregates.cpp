@@ -1,12 +1,15 @@
 // The extension receives one state pointer per input row, even though
 // Iceblood dispatches a single group at a time. Every group owns its arena.
 #include "aggregates.hpp"
+#include "aliases.hpp"
 #include "context.hpp"
 #include "scalar.hpp"
 #include "vectors.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <new>
+#include <type_traits>
 
 namespace ibcpp {
 namespace {
@@ -138,6 +141,204 @@ struct Bound {
 };
 static_assert(sizeof(Bound) == 416);
 
+// Packages can copy an engine aggregate, change its name and register
+// that copy as their own. Keep the operation in the callback, independent
+// of both the owner and the name the new definition receives.
+struct Declaration {
+    struct Parameter {
+        std::string name;
+        LogicalType type;
+        std::shared_ptr<const void> default_value;
+        uint8_t kind = layout::standard;
+        bool named = true;
+    };
+    virtual ~Declaration() = default;
+    std::string name, extra;
+    std::vector<std::string> path;
+    std::string empty;
+    std::vector<Parameter> parameters;
+    std::shared_ptr<void> options;
+    LogicalType result;
+    Properties properties{};
+    Callbacks callbacks{};
+    std::shared_ptr<void> info;
+};
+static_assert(sizeof(Declaration) == 392 && sizeof(Declaration::Parameter) == layout::parameter_size);
+
+template<class T> T lane(const Value &v) {
+    T x;
+    static_assert(sizeof(x) <= sizeof(v.data));
+    std::memcpy(&x, &v.data, sizeof(x));
+    return x;
+}
+template<class T> int compare(T a, T b) {
+    if constexpr (std::is_floating_point_v<T>) {
+        // NaNs compare equal to one another and after all numbers.
+        if (std::isnan(a) || std::isnan(b)) return int(std::isnan(a)) - int(std::isnan(b));
+    }
+    return int(a > b) - int(a < b);
+}
+__int128 duration(const Value &v) {
+    struct Interval { int32_t months, days; int64_t micros; };
+    auto x = lane<Interval>(v);
+    return (__int128(x.months) * 30 + x.days) * 86400000000LL + x.micros;
+}
+// The packed TIMETZ offset is biased and reversed. Compare UTC micros
+// first and retain the encoded offset as a tiebreaker.
+auto time_key(uint64_t bits) {
+    auto zone = bits & 0xffffff;
+    return std::make_pair((bits >> 24) + zone * 1000000, zone);
+}
+int bit_order(const std::string &a, const std::string &b) {
+    auto padding = [](const std::string &bits) -> size_t {
+        if (bits.size() < 2 || uint8_t(bits[0]) > 7) throw std::runtime_error("invalid BIT value");
+        return uint8_t(bits[0]);
+    };
+    auto x = padding(a), y = padding(b);
+    auto n = 8 * (a.size() - 1) - x, m = 8 * (b.size() - 1) - y;
+    for (size_t i = 0; i < std::min(n, m); ++i, ++x, ++y) {
+        bool l = a[1 + x / 8] & (128 >> (x % 8));
+        bool r = b[1 + y / 8] & (128 >> (y % 8));
+        if (l != r) return l ? 1 : -1;
+    }
+    return compare(n, m);
+}
+bool collated(const LogicalType &type) {
+    if (type.id() == timetz_id || type.id() == bit_id) return true;
+    if (type.physical() == 23 || type.physical() == 29) return collated(type.child());
+    for (size_t i = 0; i < type.child_count(); ++i)
+        if (collated(type.child(i))) return true;
+    return false;
+}
+int compare_values(const Value &a, const Value &b) {
+    // Top-level NULLs are ignored. A NULL child sorts last within a key.
+    if (a.is_null || b.is_null) return int(a.is_null) - int(b.is_null);
+    if (a.type.id() == timetz_id) return compare(time_key(a.data.lo), time_key(b.data.lo));
+    if (a.type.id() == bit_id) return bit_order(a.bytes(), b.bytes());
+    switch (a.type.physical()) {
+    case 1: case 2: case 4: case 6: case 8: return compare(a.data.lo, b.data.lo);
+    case 3: return compare(lane<int8_t>(a), lane<int8_t>(b));
+    case 5: return compare(lane<int16_t>(a), lane<int16_t>(b));
+    case 7: return compare(lane<int32_t>(a), lane<int32_t>(b));
+    case 9: return compare(lane<int64_t>(a), lane<int64_t>(b));
+    case 11: return compare(lane<float>(a), lane<float>(b));
+    case 12: return compare(lane<double>(a), lane<double>(b));
+    case 21: return compare(duration(a), duration(b));
+    case 23: case 24: case 29: {
+        const auto &l = a.children(), &r = b.children();
+        for (size_t i = 0; i < std::min(l.size(), r.size()); ++i)
+            if (int order = compare_values(l[i], r[i])) return order;
+        return compare(l.size(), r.size());
+    }
+    case 200: return a.bytes().compare(b.bytes());
+    case 203: return compare(lane<unsigned __int128>(a), lane<unsigned __int128>(b));
+    case 204: return compare(lane<__int128>(a), lane<__int128>(b));
+    default: throw std::runtime_error("unsupported C++ min/max comparison");
+    }
+}
+
+enum class Selection { minimum, maximum, any_value };
+template<Selection mode> struct Selected {
+    // Heap root is the least preferred retained value. Ordinary min/max
+    // and any_value use a single slot.
+    std::vector<Value> values;
+    size_t limit = 1;
+
+    static bool better(const Value &a, const Value &b) {
+        if (mode == Selection::any_value) return false;
+        auto order = compare_values(a, b);
+        return mode == Selection::minimum ? order < 0 : order > 0;
+    }
+    void insert(Value v) {
+        if (values.size() == limit) {
+            if (!better(v, values.front())) return;
+            std::pop_heap(values.begin(), values.end(), better);
+            values.pop_back();
+        }
+        values.push_back(std::move(v));
+        std::push_heap(values.begin(), values.end(), better);
+    }
+    static Owned bind(BindInput *in) {
+        auto &sig = *in->simple;
+        // DuckDB 2.0 resolves collated extrema by the bound name, using
+        // arg_min for "min" and arg_max for every other name, even aliases.
+        if (mode != Selection::any_value && collated(sig.args.at(0))) {
+            if (type_key(sig.path.back()) == "min") Selected<Selection::minimum>::install(in->bound->callbacks);
+            else Selected<Selection::maximum>::install(in->bound->callbacks);
+        }
+        if (sig.args.size() == 1) sig.result = sig.args[0];
+        else {
+            Module schema;
+            auto child = read_type(schema, &sig.args.at(0));
+            sig.result = make_type(schema, schema.shape(IB_LIST, {{"", child}}));
+        }
+        return {};
+    }
+    static Selected &group(void *states, uint64_t i) {
+        // Only Chunk(Module &, void *, count) supplies these internal
+        // pointers. POINTER is never a SQL argument or result.
+        auto state = vector_value(states, i);
+        if (state.type.id() != 51 || state.is_null || !state.data.lo)
+            throw std::runtime_error("invalid C++ aggregate state vector");
+        return *lane<Selected *>(state);
+    }
+    static void update(void *args, Input *, uint64_t argc, void *states, uint64_t n) {
+        for (uint64_t i = 0; i < n; ++i) {
+            auto &g = group(states, i);
+            if (mode == Selection::any_value && !g.values.empty()) continue;
+            auto v = vector_value(args, i);
+            if (v.is_null) continue;
+            // The first non-NULL input determines N for this group.
+            if (g.values.empty() && argc == 2) {
+                auto count = vector_value(static_cast<char *>(args) + 24, i);
+                if (count.is_null) throw std::runtime_error("Invalid input for MIN/MAX: n value cannot be NULL");
+                auto k = lane<int64_t>(count);
+                if (k <= 0) throw std::runtime_error("Invalid input for MIN/MAX: n value must be > 0");
+                if (k >= 1000000) throw std::runtime_error("Invalid input for MIN/MAX: n value must be < 1000000");
+                g.limit = size_t(k);
+            }
+            g.insert(std::move(v));
+        }
+    }
+    static void combine(void *src, void *dst, Input *, uint64_t n) {
+        for (uint64_t i = 0; i < n; ++i) {
+            auto &a = group(dst, i);
+            const auto &b = group(src, i);
+            if (a.values.empty()) a.limit = b.limit;
+            for (const auto &v : b.values) a.insert(v);
+        }
+    }
+    static void finalize(void *states, FinalizeInput *in, void *out, uint64_t n, uint64_t offset) {
+        const auto &sig = in->input.state.function->signature.simple;
+        for (uint64_t i = 0; i < n; ++i) {
+            const auto &values = group(states, i).values;
+            Value result{sig.result};
+            if (!values.empty()) {
+                if (sig.args.size() == 1) result = values.front();
+                else {
+                    auto sorted = values;
+                    std::sort_heap(sorted.begin(), sorted.end(), better);
+                    result.set_children(std::move(sorted));
+                }
+            }
+            set_vector_value(out, offset + i, result);
+        }
+    }
+    static void install(Callbacks &cb) {
+        cb.size = [](StateInput *) -> uint64_t { return sizeof(Selected); };
+        cb.init = [](StateInput *, void **states, uint64_t n) {
+            for (uint64_t i = 0; i < n; ++i) new (states[i]) Selected();
+        };
+        cb.bind = bind;
+        cb.update = update;
+        cb.combine = combine;
+        cb.finalize = finalize;
+        cb.destroy = [](void *states, Input *, uint64_t n) {
+            for (uint64_t i = 0; i < n; ++i) group(states, i).~Selected();
+        };
+    }
+};
+
 struct Aggregate {
     Arguments arguments;
     Bound bound;
@@ -156,6 +357,7 @@ struct Aggregate {
         } else if (!arguments.mapped) tags = source.args;
         // An aggregate retains its expression, never the host's input buffers.
         arguments.vectors.clear();
+        bound.signature.specialize(arguments);
         auto &cb = bound.callbacks;
         if (cb.bind) {
             // A fixed bind can survive until unload. An ANY bind can survive
@@ -322,9 +524,36 @@ int32_t destroy(ib_call *call) {
 }
 } // namespace
 
+std::vector<std::shared_ptr<const void>> aggregate_definitions(const std::string &name) {
+    Module schema;
+    std::vector<std::shared_ptr<const void>> result;
+    auto any = make_type(schema, IB_ANY);
+    for (bool second : {false, true}) {
+        auto fn = std::make_shared<Declaration>();
+        fn->name = name;
+        fn->path = {"system", "main", name};
+        auto arg = name == "any_value" && !second ? unbound_decimal_type() : any;
+        fn->parameters.push_back({"arg", arg, {}});
+        fn->result = arg;
+        if (name == "any_value") {
+            Selected<Selection::any_value>::install(fn->callbacks);
+        } else {
+            if (name == "min") Selected<Selection::minimum>::install(fn->callbacks);
+            else if (name == "max") Selected<Selection::maximum>::install(fn->callbacks);
+            else throw std::runtime_error("unknown C++ engine aggregate");
+            if (second) {
+                fn->parameters.push_back({"n", make_type(schema, IB_BIGINT), {}});
+                fn->result = make_type(schema, schema.shape(IB_LIST, {{"", IB_ANY}}));
+            }
+        }
+        result.push_back(std::move(fn));
+    }
+    return result;
+}
+
 void register_aggregate(Module &m, Function &fn, const void *raw) {
     const auto declared = result_type(m, fn);
-    if (at<Callbacks>(raw, 192).bind && (declared.id() < any_id || has_any(declared))) {
+    if (has_template(declared) || (at<Callbacks>(raw, 192).bind && (declared.id() < any_id || has_any(declared)))) {
         fn.desc.result = IB_ANY;
         fn.desc.flags |= IB_RESOLVE_SCALAR;
         fn.desc.scalar = describe;

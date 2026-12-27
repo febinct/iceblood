@@ -11,6 +11,9 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
         .DropColumn { name: c, .. } | .RenameColumn { from: c, .. } | .ColumnType { name: c, .. } | .Required { name: c, .. } | .Default { name: c, .. } | .Describe { name: c, .. } => tells_one(o, c)?,
         _ => {}
     }
+    if has_foreign_key(lake, o.table.location) && !(a is .DropConstraint { .. } | .Describe { .. } | .Default { .. } | .Required { .. }) {
+        fail said("drop the foreign keys involving this table before altering it")
+    }
     if alter_generated(o, a, mut lake, pool)? { return }
     match a {
         .AddColumn { column, absent: unless } => {
@@ -373,7 +376,12 @@ priv fn drop_item(kind: sql.DropKind, name: Vec<str>, absent: bool, cascade: boo
 /// Drops a table and says whether there was one. A catalog only forgets it, and keeps or removes the files as
 /// it sees fit. Without one the files are the table, so they go.
 priv fn drop_table(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
-    if lake.turn is .Some(_) { return lake.drop_in_turn(name, pool)? }
+    if lake.turn is .Some(_) {
+        let key = lake.key(name)
+        let dropped = lake.drop_in_turn(name, pool)?
+        if dropped { forget_foreign_keys(key, mut lake) }
+        return dropped
+    }
     if in_catalog(name, lake) {
         if lake.rest[0].purges(full_name(name, lake)) { if found_table(name, mut lake, pool)? is .Some(o) {
             check_shared(o)?
@@ -386,9 +394,11 @@ priv fn drop_table(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> bool 
     let dir: str = folder_of(name, lake)?
     let .Some(o) = found_table(name, mut lake, pool)? else { return false }
     check_shared(o)?
+    require_unreferenced(o.table.location, lake)?
     check_unlinked("$dir/metadata", lake)?
     lake.check_frozen(dir, true, pool)?
     ledger.drop_folder(o, pool) catch { e => fail ledger_error(e) }
+    forget_foreign_keys(o.table.location, mut lake)
     true
 }
 
@@ -456,6 +466,10 @@ priv fn drop_space(name: Vec<str>, cascade: bool, mut lake: Lake, pool: objstore
     let spaces: Vec<Vec<str>> = lake.namespaces(name, pool)?
     let views: Vec<Vec<str>> = lake.views(name, pool)?
     if !cascade && tables.len() + spaces.len() + views.len() > 0 { fail said("schema ${std.text.join(name, ".")} isn't empty; CASCADE drops what is in it, too") }
+    if cascade && lake.temps.foreign_keys.len() > 0 {
+        let order = foreign_order([lake.key(t) for t in tables], lake, true)?
+        tables = [tables[i].clone() for i in order]
+    }
     for t in tables { let _ = drop_table(t, mut lake, pool)? }
     for v in views { let _ = drop_view(v, mut lake, pool)? }
     for s in spaces { let _ = drop_space(s, true, mut lake, pool)? }

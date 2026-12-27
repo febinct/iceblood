@@ -14,6 +14,9 @@ priv linear struct NestedQueries {
 priv struct NestedFrame {
     priv lake: Lake,
     priv startup: bool = false,
+    priv registered_macros: Vec<(str, str)> = [],
+    priv scalars: Vec<extension.Function> = [],
+    priv dispatching: bool = false,
     /// The registration's BEGIN snapshot. COMMIT keeps the new state
     /// staged until every extension has loaded successfully.
     priv registration: Option<Lake> = .None,
@@ -59,13 +62,31 @@ pub fn start_nested(key: u64, move lake: Lake, pool: objstore.Pool) needs { std.
     let _ = enter_nested(mut lake, pool, limits, true, true)?
 }
 
-/// An extension cannot leave a transaction for the next one to finish.
-pub fn check_registration(key: u64) fails { Error } {
+/// Include the signature and all overloads. A replacement can publish
+/// a different function without changing the number of macros.
+priv fn registration_macros(lake: Lake) -> Vec<(str, str)> {
+    [(m.name.clone(), m.text.clone()) for m in lake.kept.macros]
+}
+
+/// Compare the live catalog at module boundaries. A rolled-back or dropped
+/// macro does not count, nor does one from init.sql or a previous module.
+pub fn check_registration(key: u64, sql_only: bool = false) fails { Error } {
     let (lease, queries) = hold_nested(key)?
     let n = queries.frames.len()
     let pending = n > 0 && queries.frames[n - 1].registration is .Some(_)
+    let missing = sql_only
+    if !pending && n > 0 && queries.frames[n - 1].startup {
+        let current = registration_macros(queries.frames[n - 1].lake)
+        if sql_only {
+            for m in current {
+                if !queries.frames[n - 1].registered_macros.contains(m) { missing = false; break }
+            }
+        }
+        queries.frames[n - 1].registered_macros = move current
+    }
     std.hot.box_restore(move lease, move queries)
     if pending { fail said("extension registration left a transaction open") }
+    if missing { fail said("extension registered no supported functions") }
 }
 
 pub fn finish_nested_start(key: u64, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
@@ -132,7 +153,9 @@ priv fn enter_nested(mut lake: Lake, pool: objstore.Pool, limits: Limits, writab
     let cap = limits.clone()
     if cap.memory == std.u64.MAX { cap.memory = queries.memory }
     if cap.dir.len() == 0 { cap.dir = queries.dir.clone() }
-    queries.frames.push(NestedFrame { lake: move copy, writable, startup, limits: move cap, config: pool.cfg.clone(), grants: move grants })
+    let macros = if startup { registration_macros(copy) } else { [] }
+    queries.frames.push(NestedFrame { lake: move copy, writable, startup, registered_macros: move macros,
+        limits: move cap, config: pool.cfg.clone(), grants: move grants })
     std.hot.box_restore(move lease, move queries)
     key
 }
@@ -196,11 +219,51 @@ priv fn nested_grants(key: u64, pool: objstore.Pool, publish: bool) needs { std.
     if !publish { pool.use_grants(grants) }
 }
 
+/// Only fully registered modules can satisfy a later initializer's SQL.
+pub fn registration_scalars(key: u64, functions: Vec<extension.Function>) fails { Error } {
+    let available = [f.clone() for f in functions if f.sql_function() && !f.aggregate && !f.is_table()]
+    let (lease, queries) = hold_nested(key)?
+    let ready = queries.frames.len() == 1 && queries.frames[0].startup && !queries.frames[0].dispatching
+    if ready { queries.frames[0].scalars = move available }
+    std.hot.box_restore(move lease, move queries)
+    if !ready { fail said("no idle nested SQL startup session") }
+}
+
+/// A read-only registration query can reach the dispatch queue once. Keep
+/// callbacks from that queue out of the registration transaction and reject
+/// recursion before waiting on the worker or a statement lock.
+priv fn start_registration_read(key: u64, mut own: Lake) -> bool fails { Error } {
+    if key == 0 { return false }
+    let (lease, queries) = hold_nested(key)?
+    let start = queries.frames.len() == 1 && queries.frames[0].startup && queries.frames[0].scalars.len() > 0
+    let busy = start && queries.frames[0].dispatching
+    if start && !busy {
+        queries.frames[0].dispatching = true
+        own.extensions = queries.frames[0].scalars.clone()
+    }
+    std.hot.box_restore(move lease, move queries)
+    if busy { fail said("recursive extension registration query") }
+    start
+}
+
+priv fn finish_registration_read(key: u64) {
+    let held: Result<(std.hot.BoxLease<NestedQueries>, NestedQueries), Error> = try hold_nested(key)
+    // A closed session has no dispatch guard left to release.
+    let .Ok(pair) = move held else { return }
+    let (lease, queries) = move pair
+    if queries.frames.len() == 1 { queries.frames[0].dispatching = false }
+    std.hot.box_restore(move lease, move queries)
+}
+
 /// The last successful write in this statement is visible to later calls.
 /// Outside startup and a statement, a callback has no write authority.
 pub fn nested_snapshot(key: u64) -> (Lake, Limits, Option<objstore.StoreConfig>) fails { Error } {
     let (lease, queries) = hold_nested(key)?
     let n: u64 = queries.frames.len()
+    if n > 0 && queries.frames[n - 1].dispatching {
+        std.hot.box_restore(move lease, move queries)
+        fail said("recursive extension registration query")
+    }
     let current: (Lake, Limits, Option<objstore.StoreConfig>) = if n == 0 {
         (Lake.empty(), Limits { memory: queries.memory, dir: queries.dir.clone() }, .None)
     } else {
@@ -244,6 +307,8 @@ priv fn nested_changes(s: sql.Statement, active: bool, source: str = "") -> bool
         }
         .Delete { .. } | .Update { .. } | .Merge { .. } | .Truncate { .. } | .CreateTable { .. } |
         .Alter { .. } | .Drop { .. } | .CreateSchema { .. } | .CreateView { .. } | .RenameView { .. } | .AttachMemory { .. } => true,
+        // Lookup indexes are held table properties. Search indexes write side files.
+        .CreateIndex { make } if make.method == "lookup" => true,
         .Change { of, .. } => nested_changes(of, active)?,
         .Stepped { steps, of } => {
             for step in steps { let _ = nested_changes(step.of, active)? }
@@ -331,6 +396,8 @@ pub fn nested_query(text: str, move lake: Lake, pool: objstore.Pool, limits: Lim
     let most = Limits { whole: true, ..limits.clone() }
     if steps.all(|s: RegistrationStep| -> bool { s is .Read }) {
         let own = nested_reader(move lake, pool)
+        let dispatching = start_registration_read(key, mut own)?
+        defer { if dispatching { finish_registration_read(key) } }
         return nested_batch(text, parts, mut own, pool, most, values)?
     }
     let writer = nested_writer(key)?
@@ -454,7 +521,8 @@ pub fn set_up_local(text: str, mut lake: Lake, pool: objstore.Pool) -> bool
         }
     }
     if lake.nested != 0 && lake.kept.registered.len() > 0 {
-        let k = sql.parse_keeping(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+        let k = setup_keeping(text, lake)?
+        if k is .Some(keep) && keep is .Prepare { .. } { return lake.take_step(keep)? }
         if k is .Some(step) && step is .Option { .. } | .ResetOption { .. } {
             let limits = lake.limits(Limits {})
             let key = enter_nested(mut lake, pool, limits)?

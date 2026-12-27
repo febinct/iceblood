@@ -84,7 +84,9 @@ shows how to retain a result while a table cursor is open.
   A query can create tables, temporary views, session variables
   and in-memory databases, and insert, update or delete rows. With no database configured,
   creating a table uses session-private storage. A read-only session or transaction refuses writes.
-- Callbacks cannot invoke other native functions, control transactions, attach external catalogs,
+- During initialization, a module can query scalars registered by earlier modules. Recursive
+  registration queries are rejected. Statement callbacks cannot invoke other native functions,
+  control transactions, attach external catalogs,
   change sequences, run COPY or write while the outer statement is itself writing. Planning,
   metadata and setup callbacks see a read-only session snapshot. Ordinary
   file reads follow session permissions. SQL rollback cannot undo a native library's own I/O.
@@ -95,7 +97,10 @@ shows how to retain a result while a table cursor is open.
 
 During module initialization, BEGIN, COMMIT and ROLLBACK delimit changes to the startup session.
 A module must close its transaction before returning. Committed changes stay staged until all
-registrations succeed. Statement callbacks cannot control the caller's transaction.
+registrations succeed. A private in-memory database supports immediate foreign keys between
+distinct tables in the same schema. Reference a primary key or a complete UNIQUE key in column
+order. A NULL in any referencing column exempts that row. Both endpoints are checked on writes.
+Cascading actions and changes that require publishing both existing tables together are unsupported.
 
 ## Registered settings
 
@@ -149,6 +154,8 @@ through nested SQL.
 | FLOAT, DOUBLE | `double`, rounded to single precision for FLOAT |
 | HUGEINT, UHUGEINT, DECIMAL(p,s) | `ib_wide` in low, high word order. Signed values use two's complement. DECIMAL holds the integer scaled by 10 to the power s |
 | DATE, TIME | Signed 64-bit days from 1970-01-01 or microseconds from midnight, respectively |
+| TIME_NS, TIME WITH TIME ZONE | Nanoseconds since midnight or a packed local time and UTC offset as specified in the C header |
+| BIT, BIGNUM | `ib_string` with ASCII binary digits or a length-prefixed big-endian integer as specified in the C header |
 | TIMESTAMP_S, TIMESTAMP_MS | Signed 64-bit microseconds since the Unix epoch, at second or millisecond precision |
 | TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS, TIMESTAMPTZ_NS | Signed 64-bit microseconds or nanoseconds from the Unix epoch. Zoned timestamps use UTC |
 | INTERVAL | `ib_interval` with independent microseconds, days and months |
@@ -161,8 +168,8 @@ The original seven type codes and v1 descriptor sizes are unchanged. The DuckDB 
 
 ### Polymorphic inputs
 
-Use `IB_ANY` for a whole argument. `IB_ANY_LIST`, `IB_ANY_MAP` and `IB_ANY_STRUCT` restrict the
-outer shape. `IB_STRING_LITERAL` accepts a text constant. For a scalar with an `IB_ANY` result, set `IB_RESOLVE_SCALAR`.
+Use `IB_ANY` for a whole argument. `IB_ANY_LIST`, `IB_ANY_MAP`, `IB_ANY_STRUCT` and `IB_ANY_UNION` restrict the
+outer shape. `IB_ANY_DECIMAL` accepts a concrete DECIMAL precision and scale. `IB_STRING_LITERAL` accepts a text constant. For a scalar with an `IB_ANY` result, set `IB_RESOLVE_SCALAR`.
 Its `init` callback receives one row with constants and typed NULLs for other expressions.
 The mask in `call.other` distinguishes literal NULLs. Write a single concrete field to the
 `ib_table_schema` at `call.out`. Nested fields always require concrete types.
@@ -344,6 +351,10 @@ Iceblood applies all filters even when the package provides a filter pushdown ca
 Registered casts can participate in CAST and TRY_CAST. PRAGMA accepts scalar literals.
 Unsupported signatures produce partial registration warnings. The C++17 guard
 rejects initializers that request a private database through the opaque C factory.
+For a package that registers a secret provider through the factory, use a standalone worker,
+for example `--extension './target/duckcpp.so=capi:/path/to/duckdb.so=/path/to/quack_weave.duckdb_extension'`.
+The worker supplies the supported factory services. Credential discovery and persistent storage
+still require separate permission.
 
 C v2 settings belong to the module. Session values shadow global values. SQL macros
 can declare typed parameters and scalar defaults. A package can register only macros.
@@ -400,9 +411,16 @@ a narrow integer overload for an INTEGER argument. Aggregate state size must be 
 Aggregate updates receive nullable rows after FILTER. Default scalars receive mixed batches and propagate NULLs.
 
 Table arguments and nested children retain their declared widths. The adapter skips unsupported
-signatures, including unsupported argument or result types. At least one
-function must register. To check a list result with the same H3 library, run
+signatures, including unsupported argument or result types. A module must register a function
+or leave a new or changed SQL macro in the startup session. To check a list result with the same H3 library, run
 `select len(h3_get_res0_cells())` and expect 122 cells.
+
+For an isolated v1 package use
+`--extension './target/duckcpp.so=capi:/path/to/duckv1.so=/path/to/python_udf.duckdb_extension'`.
+Set `PYUD_PYTHON_LIB` to the absolute path of a trusted CPython shared library. For
+`quackformers`, use the worker and set both `BERT_MODEL_FOLDER` and `JINA_MODEL_FOLDER`
+to absolute directories containing `tokenizer.json` and `model.safetensors`. The adapter
+checks the files before loading the package. It does not download models.
 
 ## DuckDB C++ extensions
 
@@ -464,7 +482,9 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   arbitrary expression trees, argument rewrites and writes to foreign databases are unsupported.
 - Dynamic tables accept constants, named arguments, typed defaults and supported typed keyword
   options and their aliases. A name and its alias cannot both supply the same argument.
-  A table function may select its scan during binding. Plan-only scans appear in the
+  A table function may select its scan during binding, including a projected logical GET.
+  A replacement can pass opaque objects to a table function inside the same worker. SQL cannot
+  supply a pointer as a number or BLOB. Plan-only scans appear in the
   function catalog and reject direct calls when they have no bind callback. For Arrow IPC buffer inputs, pass a
   list of BLOBs. The worker owns the bytes until the cursor closes.
   Option values are cast after overload selection. Scans request all columns on one worker.
@@ -501,21 +521,25 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   selection use the session settings offered by the loaded packages. Grammar selection
   must stay within one worker. Some grammars need an exported package parser. The adapter
   handles nested query pipelines and literal keyword alternatives for CAST and TRY_CAST.
-  A pipeline can end in COPY TO when the original SQL specifies a literal destination in the
-  final top-level stage. An extension cannot supply a different destination.
+  A pipeline can end in COPY TO. Iceblood binds the destination expression, options and
+  parameters from the original final top-level stage. An extension cannot substitute a destination.
   Parser failures can pass to registered operator binders that return constant projections,
   literal VALUES or a retained PRQL SELECT. A standalone operator can handle a failed SELECT
   bind. DDL and arbitrary physical operators remain unsupported.
-- Pre-bind observers can inspect simple SELECTs even when the package does not export its parser.
-  Post-bind and optimizer callbacks can rewrite expressions in scans, filters, projections,
-  joins, grouped aggregates, sorts and limits. Iceblood checks operator structure, bindings,
-  types and output columns before applying the reply. Grouping sets, filtered aggregates,
-  ASOF joins and arbitrary private plans remain outside this interface.
+- Pre-bind observers can inspect SELECTs with joins, subqueries, nonrecursive CTEs and UNION.
+  Post-bind and optimizer callbacks can rewrite supported expressions in scans, filters,
+  projections, joins, filtered aggregates, windows, sets, scalar subqueries and materialized
+  CTEs. Iceblood checks operator structure, bindings, types and output columns before applying
+  the reply. Recursive CTEs, dependent joins and dynamic window offsets remain unsupported.
+  Set `ICEBLOOD_TRACE_PLANNING=1` to log callback invocations, unsupported shapes and rewrite
+  decisions to stderr. Unary physical taps receive in-memory batches on the selected edges.
+  The worker checks that the tap preserves the input rows.
   SQL value callbacks run after column lookup and before built-in fallback.
 - Catalog lookups include window metadata and coordinate systems.
   Buffer services provide bounded in-memory file reads without persistent caching or spilling.
-  Worker resource registries and codecs do not provision cloud resources or add encodings to
-  Iceblood's CSV reader.
+  CSV and JSON scans and COPY can use registered compression codecs by name or suffix.
+  The 32 MiB stream limit applies. `read_blob` and `read_text` still read the original bytes.
+  Index type registration and lookup do not provide DuckDB table storage for index creation.
 - Each worker tracks its loaded package, connections, function catalog and object cache.
   Each client gets its own settings, random generator and read-only catalog transaction.
   Extensions can look up schemas, tables, views and column types in the current Iceblood
@@ -539,7 +563,9 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   `host->query_plan` for a single read-only query and release the returned result after use.
   Existing packages with private query code need to adopt this interface.
   A writable callback can register a macro in the default catalog using the session transaction.
-- ANY parameters can receive primitive and nested types. The adapter also accepts LIST(ANY)
+- The worker resolves unbound DECIMAL and named template parameters from concrete input types.
+  Supported signatures include BIT, BIGNUM, TIME_NS and TIME WITH TIME ZONE.
+  ANY parameters can receive primitive and nested types. The adapter also accepts LIST(ANY)
   and checks the outer list type before calling the package. GEOMETRY preserves its CRS and JSON
   retains its SQL type. Text assigned to a geometry column goes through Iceblood's WKT parser.
   Top-level aliases participate in overload resolution and registered casts. For example, the
@@ -564,8 +590,15 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   The adapter also recognizes a matching document formatter and row writer in one package.
   A rewrite can also redirect to a built-in format. The host checks the destination, input,
   scalar options and result schema and rejects cycles. Local files publish after successful
-  finalization. Supported dataset writers require a fresh destination directory. Arbitrary
-  physical plans, remote writes and updates to existing datasets are unsupported.
+  finalization. A paired MIINT writer requires new destinations with one `{ORIENTATION}`
+  in the filename. GFF3 output includes the version line.
+- A local Hudi append requires autocommit, an unpartitioned append-only table and a clean
+  timeline. Iceblood stages the new files and publishes the completed commit last. Use one
+  writer at a time. DuckPort Iceberg COPY requires a unique matching attached REST catalog
+  with staged creation and a matching storage root.
+- Google Sheets, SharePoint and Feishu Bitable writers receive provider resource identifiers.
+  External access and the provider's filesystem must be enabled. The provider owns publication.
+  A failure can leave a partial write. Check the destination before retrying.
 - Extension secret providers can create, match and drop temporary secrets from explicit
   scalar, list and map options. Built-in authentication takes precedence. Request a specific
   worker with a qualified provider such as `PROVIDER 'httpfs.config'`. The extension path

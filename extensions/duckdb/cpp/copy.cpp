@@ -1,5 +1,7 @@
 #include "copy.hpp"
 #include "copy_rewrite.hpp"
+#include "copy_remote.hpp"
+#include "copy_lake.hpp"
 #include "casts.hpp"
 #include "config_services.hpp"
 #include "connection.hpp"
@@ -57,7 +59,7 @@ Owned clone(const void *info) {
     return result;
 }
 
-void bind_options(Info &info, const Format &format, const ib_copy &spec, void *client) {
+void bind_options(Info &info, const Format &format, const ib_copy &spec, void *client, const Remote *remote) {
     Module types;
     for (size_t i = 0; i < spec.option_count; ++i) {
         const auto &field = spec.options[i];
@@ -66,7 +68,8 @@ void bind_options(Info &info, const Format &format, const ib_copy &spec, void *c
         if (value.is_null || !info.options.emplace(name, std::vector<Value>{value}).second)
             throw std::runtime_error("null or duplicate C++ COPY option: " + name);
     }
-    validate_options(info, format, client);
+    if (remote) remote->bind(types, info, client);
+    else validate_options(info, format, client);
 }
 
 // A writer may require exclusive creation or derive metadata from the
@@ -452,6 +455,7 @@ struct Cursor {
     Context context;
     const Format &source;
     const Format *writer = nullptr;
+    const Remote *remote = nullptr;
     Info info;
     std::vector<uint64_t> tags;
     Types types;
@@ -485,7 +489,8 @@ struct Cursor {
         if (info.from) {
             if (!source.read) throw std::runtime_error("missing C++ COPY FROM callback");
         } else if (auto error = source.write_error()) throw std::runtime_error(error);
-        bind_options(info, source, spec, context.client());
+        if (!info.from) remote = static_cast<const Remote *>(fn.data.get());
+        bind_options(info, source, spec, context.client(), remote);
 
         // Nested IDs refer only to this COPY schema. Materialize each
         // logical type while the borrowed descriptor array is still live.
@@ -519,8 +524,16 @@ struct Cursor {
             }
             return;
         }
-        info.path = file.prepare(info.path);
-        const auto &format = source.plan ? copy::rewrite(module, context, source, info, names, types, transform, plan) : source;
+        if (!remote && !copy::open_lake(module, source, info, plan)) info.path = file.prepare(info.path);
+        const auto &format = remote ? *remote->writer
+                           : source.plan && !plan.lake ? copy::rewrite(module, context, source, info, names, types, transform, plan)
+                           : source;
+        // Direct MIINT writer calls bypass the paired-format planner, but
+        // still expand orientation in their paths before opening files.
+        if (file.destination.parent_path().string().find("{ORIENTATION}") != std::string::npos &&
+            (plan.split || ((type_key(fn.name) == "_miint_fasta" || type_key(fn.name) == "_miint_fastq") &&
+                            type_key(module.owner(module.copy_owners, fn.definition)) == "miint")))
+            throw std::runtime_error("COPY TO requires {ORIENTATION} in the filename only");
         if (plan.exclusive && fs::exists(StagedFile::check(file.destination)))
             throw std::runtime_error("C++ COPY TO dataset destination must not exist");
         if (plan.stream) return;
@@ -532,6 +545,7 @@ struct Cursor {
         for (auto &name : names) {
             auto &suffix = seen[name];
             if (suffix) {
+                if (remote) throw std::runtime_error("duplicate remote COPY column " + name);
                 auto base = name;
                 do { name = base + "_" + std::to_string(suffix++); } while (seen.count(name));
             }
@@ -605,6 +619,7 @@ struct Cursor {
         if (call.argc != tags.size()) throw std::runtime_error("C++ COPY TO column count changed");
         for (size_t i = 0; i < tags.size(); ++i)
             if (call.args[i].type != tags[i]) throw std::runtime_error("C++ COPY TO column type changed");
+        if (plan.lake) plan.lake->rows += call.count;
         if (plan.stream) return plan.stream->write(call);
         std::vector<ib_vector> columns;
         for (auto i : projection) columns.push_back(call.args[i]);
@@ -686,6 +701,11 @@ struct Cursor {
                 if (prepared) std::visit([&](auto &batch) { flush(batch); }, pending);
                 else combine();
                 local.reset();
+                // A provider can publish during finalize itself. Stop after
+                // a blocked query in the last combine or flush, even when
+                // the callback caught the exception.
+                if (private_query_attempts() != before)
+                    throw std::runtime_error("private DuckDB query execution is unsupported");
                 writer->finalize(context.client(), bind.get(), global.get());
                 global.reset();
                 bind.reset();
@@ -695,7 +715,9 @@ struct Cursor {
             // prevent publication if a callback swallowed the exception.
             if (private_query_attempts() != before)
                 throw std::runtime_error("private DuckDB query execution is unsupported");
-            file.publish(plan.exclusive);
+            if (plan.lake) plan.lake->commit();
+            else if (plan.split) copy::publish_split(file.staged.string(), file.destination.string());
+            else if (!remote) file.publish(plan.exclusive);
         }
         finished = true;
     }
@@ -767,7 +789,8 @@ void publish_copies(Module &m) {
     for (auto &[name, definition] : *static_cast<Registry *>(m.copy_state.get())) {
         RegistrationOwner registration(m, m.owner(m.copy_owners, definition));
         const auto &format = at<Format>(definition.get(), callbacks);
-        if (auto error = format.plan ? copy::rewrite_error(m, name) : format.write_error()) {
+        auto remote = copy::remote_writer(m, name);
+        if (auto error = remote ? remote->error() : format.plan ? copy::rewrite_error(m, name) : format.write_error()) {
             if (!format.read || format.plan || format.bind || format.sink || format.prepare) m.skip(name, error);
             if (!format.read) continue;
         }
@@ -775,6 +798,7 @@ void publish_copies(Module &m) {
         fn->module = &m;
         fn->name = name;
         fn->definition = definition;
+        fn->data = std::move(remote);
         fn->desc.kind = IB_COPY;
         fn->desc.state_size = sizeof(Cursor *);
         fn->desc.init = start;

@@ -1,4 +1,5 @@
 #include "casts.hpp"
+#include "catalog.hpp"
 #include "aliases.hpp"
 #include "custom_cast.hpp"
 #include "context.hpp"
@@ -26,7 +27,10 @@ template<class Visit> void entries(const void *map, Visit visit) {
 }
 
 struct Registration {
+    // The registry keys may be alias-only declarations. Its provider
+    // requires those exact keys, while the vectors require physical fields.
     LogicalType source, target;
+    LogicalType input, output;
     void *set, *map;
     CastBinder bind;
     bool patch;
@@ -45,7 +49,7 @@ template<class Result> void execute(ib_call &call, Function &fn, const Registrat
     Owned local;
     if (bound.init) local = bound.init(init);
 
-    const std::vector<LogicalType> source{cast.source}, target{cast.target};
+    const std::vector<LogicalType> source{cast.input}, target{cast.output};
     for (uint64_t offset = 0; offset < call.count;) {
         auto n = std::min<uint64_t>(2048, call.count - offset);
         Chunk input(module, call.args, 1, n, offset, 0, &source);
@@ -74,21 +78,40 @@ int32_t invoke(ib_call *call) {
     });
 }
 
-void publish_pair(Module &m, const Registration &cast, const void *node) {
+LogicalType schema(Module &m, const LogicalType &type, const char *side) {
+    if (type.id() != 100 || type.child_count()) return type;
+    // Bare STRUCT is not the relaxed STRUCT(any ANY) matcher. Resolve
+    // only the declared name, never infer fields from a different alias.
+    if (!type.alias().empty() && !type.has_extension() && type.physical() == 24) {
+        auto *known = registered_type(m, type.alias());
+        if (known && known->id() == 100 && known->child_count() &&
+            (known->alias().empty() || type_key(known->alias()) == type_key(type.alias()))) {
+            auto result = *known;
+            result.set_alias(type.alias());
+            return result;
+        }
+    }
+    auto name = type.alias().empty() ? "" : " " + type.alias();
+    throw std::runtime_error(std::string("C++ cast ") + side + name + " has no STRUCT fields");
+}
+
+void publish_pair(Module &m, Registration cast, const void *node) {
     const size_t size = cast.patch ? sizeof(Current) : sizeof(Bound);
     const auto binder = at<CastBinder>(node, size);
     const auto cost = at<int64_t>(node, size + 8);
     if (!binder && !at<Cast>(node)) throw std::runtime_error("missing C++ cast callback");
-    // A bare STRUCT has no physical fields. It is distinct from the
-    // explicit STRUCT(any ANY) wildcard used for relaxed cast matching.
-    auto check = [](const LogicalType &type, const char *side) {
-        if (type.id() == 100 && !type.child_count())
-            throw std::runtime_error(std::string("C++ cast ") + side + " has no STRUCT fields");
-    };
-    check(cast.source, "source");
-    check(cast.target, "target");
-    auto from = read_type(m, &cast.source);
-    auto to = read_type(m, &cast.target);
+    cast.input = schema(m, cast.source, "source");
+    // A conversion from a named STRUCT to bare STRUCT removes the
+    // alias and retains the exact field layout. Do not claim arbitrary
+    // STRUCT-to-STRUCT conversions or guess a shape for another alias.
+    if (cast.target.id() == 100 && cast.target.physical() == 24 && !cast.target.child_count() &&
+        cast.target.alias().empty() && !cast.target.has_extension() &&
+        cast.input.id() == 100 && !cast.input.alias().empty()) {
+        cast.output = cast.input;
+        cast.output.set_alias("");
+    } else cast.output = schema(m, cast.target, "target");
+    auto from = read_type(m, &cast.input);
+    auto to = read_type(m, &cast.output);
     const auto source = encoded_alias(cast.source), target = encoded_alias(cast.target);
     // An erased child alias (or an unnamed logical type represented by
     // another storage tag) must never override casts on the storage type.
@@ -134,7 +157,7 @@ void publish_casts(Module &m, void *map, void *set, bool patch) {
                     if (target.id() != at<uint8_t>(tid)) throw std::runtime_error("invalid C++ cast target");
                     auto functions = m.functions.size(), shapes = m.shapes.size(), fields = m.fields.size();
                     try {
-                        publish_pair(m, {source, target, set, map, provider, patch}, node);
+                        publish_pair(m, {source, target, {}, {}, set, map, provider, patch}, node);
                     } catch (const std::runtime_error &e) {
                         m.functions.resize(functions);
                         m.shapes.resize(shapes);

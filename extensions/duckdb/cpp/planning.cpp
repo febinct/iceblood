@@ -1,3 +1,6 @@
+#include "custom_cast.hpp"
+#include "operator.hpp"
+#include <cstdlib>
 #include "planning.hpp"
 #include "profiling.hpp"
 #include "catalog.hpp"
@@ -5,11 +8,13 @@
 #include "hooks.hpp"
 #include "expression_node.hpp"
 #include "scalar.hpp"
+#include "storage.hpp"
 #include "table_callbacks.hpp"
 #include "syntax.hpp"
 #include "types.hpp"
 #include "vectors.hpp"
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <functional>
 #include <map>
@@ -25,8 +30,10 @@ using Types = std::vector<LogicalType>;
 using Text = std::string;
 using View = std::string_view;
 using Binding = std::pair<uint64_t, uint64_t>;
-constexpr uint8_t projection = 1, filter = 2, group_by = 3, limit = 6, order_by = 7,
-                  logical_get = 25, expression_get = 28, dummy_scan = 29, comparison_join = 52, cross_product = 54;
+constexpr uint8_t projection = 1, filter = 2, group_by = 3, window = 4, limit = 6, order_by = 7,
+                  logical_get = 25, expression_get = 28, dummy_scan = 29, cte_ref = 31,
+                  comparison_join = 52, cross_product = 54, asof_join = 56,
+                  set_union = 75, set_except = 76, set_intersect = 77, materialized_cte = 79;
 
 [[noreturn]] void invalid() { throw std::runtime_error("invalid C++ planning request"); }
 [[noreturn]] void unsupported() { throw std::runtime_error("unsupported C++ logical plan rewrite"); }
@@ -79,12 +86,13 @@ struct Operator {
         return result;
     }
     virtual void verify(void *) {
-        if (kind == dummy_scan || kind == logical_get) {
+        if (kind == dummy_scan || kind == logical_get || kind == cte_ref) {
             if (!children.empty() || !expressions.empty()) unsupported();
-        } else if (kind == comparison_join || kind == cross_product) {
+        } else if (kind == comparison_join || kind == cross_product || kind == asof_join ||
+                   (kind >= set_union && kind <= set_intersect) || kind == materialized_cte) {
             if (children.size() != 2 || !children[0] || !children[1]) unsupported();
         } else if (children.size() != 1 || !children[0]) unsupported();
-        if (kind == projection && expressions.empty()) unsupported();
+        if (kind == projection && expressions.size() != types.size()) unsupported();
     }
     virtual uint64_t estimate(void *) { return cardinality; }
     virtual void serialize(void *) const { unsupported(); }
@@ -117,6 +125,63 @@ struct Indexed : Operator {
     }
 };
 static_assert(sizeof(Indexed) == 112);
+
+struct Window : Indexed {
+    explicit Window(uint64_t table) : Indexed(window, table) {}
+    Text name() const override { return "WINDOW"; }
+    std::vector<Binding> bindings() override {
+        auto columns = at<Operator>(children.at(0).get()).bindings();
+        for (size_t i = 0; i < expressions.size(); ++i) columns.emplace_back(table, i);
+        return columns;
+    }
+    void resolve() override {
+        types = at<Operator>(children.at(0).get()).types;
+        Operator::resolve();
+    }
+};
+
+struct SetOperation : Indexed {
+    uint64_t count;
+    bool all, unordered = false;
+    SetOperation(uint8_t kind, uint64_t table, uint64_t count, bool all)
+        : Indexed(kind, table), count(count), all(all) {}
+    Text name() const override { return kind == set_union ? "UNION" : kind == set_except ? "EXCEPT" : "INTERSECT"; }
+    void resolve() override { types = at<Operator>(children.at(0).get()).types; }
+};
+
+struct Correlated { Binding binding; LogicalType type; Text name; uint64_t depth; };
+struct Materialized : Operator {
+    Text label;
+    uint64_t table, count;
+    std::vector<Correlated> correlated;
+    uint64_t delim = UINT64_C(1) << 63;
+    uint8_t materialize = 2;
+    std::unique_ptr<std::pair<uint64_t, uint64_t>> dependency;
+    Materialized() : Operator(materialized_cte) {}
+    Text name() const override { return "CTE"; }
+    std::vector<uint64_t> table_indexes() const override { return {table}; }
+    std::vector<Binding> bindings() override { return at<Operator>(children.at(1).get()).bindings(); }
+    void resolve() override { types = at<Operator>(children.at(1).get()).types; }
+};
+
+struct CTERef : Operator {
+    std::vector<Text> names;
+    uint64_t table, source;
+    Types schema;
+    uint64_t correlated = 0;
+    bool recurring = false;
+    CTERef() : Operator(cte_ref) {}
+    Text name() const override { return "CTE_SCAN"; }
+    std::vector<uint64_t> table_indexes() const override { return {table}; }
+    std::vector<Binding> bindings() override {
+        std::vector<Binding> columns;
+        for (size_t i = 0; i < types.size(); ++i) columns.emplace_back(table, i);
+        return columns;
+    }
+    void resolve() override { types = schema; }
+};
+static_assert(sizeof(Window) == 112 && sizeof(SetOperation) == 128 &&
+              sizeof(Materialized) == 200 && sizeof(CTERef) == 184);
 
 struct PassThrough : Operator {
     PassThrough(uint8_t kind, Owned child) : Operator(kind) {
@@ -157,8 +222,22 @@ struct Values : Indexed {
 };
 static_assert(sizeof(Values) == 160);
 
-// Host scans expose their schema and column bindings. The host retains
-// execution: no borrowed package catalog, bind data, or scan callbacks.
+// BoundTableFunction::GetSignature reads the declaration through its
+// shared owner even when no arguments were passed. A host scan exposes
+// its name and an empty signature, without native catalog or scan hooks.
+struct HostScanDefinition {
+    virtual ~HostScanDefinition() = default;
+    Text name, extra;
+    std::vector<Text> path;
+    Text empty;
+    std::vector<std::array<uint8_t, 64>> parameters;
+    Shared kwargs;
+    LogicalType result;
+    tables::Behavior callbacks{};
+    explicit HostScanDefinition(const Text &fn) : name(fn), path{"system", "main", fn} {}
+};
+static_assert(sizeof(HostScanDefinition) == 496);
+
 struct Scan : Indexed {
     tables::Behavior callbacks{};
     BoundSimple signature{};
@@ -203,13 +282,17 @@ struct Scan : Indexed {
         return result;
     }
     void resolve() override { types = returned; }
-    void check(uint64_t index, const Text &fn, const Types &schema, const std::vector<Text> &labels) const {
+    void check(uint64_t index, const Text &fn, const Types &schema, const std::vector<Text> &labels,
+               const std::shared_ptr<const HostScanDefinition> &declared) const {
         // Check every pushdown field before retaining the original scan.
         if (table != index || !children.empty() || !expressions.empty() || types != schema || returned != schema ||
             names != labels || estimated || cardinality || columns.size() != schema.size() ||
             signature.path != std::vector<Text>{"system", "main", fn} || !signature.empty.empty() ||
             !signature.extra.empty() || !signature.args.empty() || signature.positional || !signature.named.empty() ||
-            signature.result.id() || definition || bind || info || !virtual_columns.empty() || !projections.empty() ||
+            signature.result.id() || definition != declared || !declared || declared->name != fn ||
+            declared->path != signature.path || !declared->empty.empty() || !declared->extra.empty() ||
+            !declared->parameters.empty() || declared->kwargs || declared->result.id() ||
+            bind || info || !virtual_columns.empty() || !projections.empty() ||
             !filters.empty() || !multi_filters.empty() || !parameters.empty() || !named.values.empty() ||
             !named.index.empty() || ordinality || !input_types.empty() || !input_names.empty() ||
             !projected_input.empty() || !file_filters.empty() || file_expressions || total_files || filtered_files ||
@@ -309,7 +392,8 @@ struct Condition {
     uint8_t comparison = 0;
     Owned left_stats, right_stats;
 };
-constexpr uint8_t join_types[] = {3, 1, 4, 5, 6}; // INNER, LEFT, OUTER, SEMI, ANTI
+// INNER, LEFT, OUTER, SEMI, ANTI, MARK (IN), SINGLE, ASOF INNER/LEFT, MARK (EXISTS).
+constexpr uint8_t join_types[] = {3, 1, 4, 5, 6, 7, 8, 3, 1, 7};
 struct Join : Product {
     uint8_t type; // Reuses the tail padding after Operator::estimated.
     uint64_t mark = UINT64_MAX;
@@ -320,8 +404,22 @@ struct Join : Product {
     bool flipped = false, convert_mark = true;
     Owned pushdown;
 
-    explicit Join(uint8_t type) : Product(comparison_join), type(type) {}
-    bool both_sides() const override { return type < 5; }
+    Join(uint8_t type, bool asof) : Product(asof ? asof_join : comparison_join), type(type) {}
+    Text name() const override { return kind == asof_join ? "ASOF_JOIN" : Product::name(); }
+    std::vector<uint64_t> table_indexes() const override {
+        if (type == 7) return {mark};
+        return {};
+    }
+    bool both_sides() const override { return type < 5 || type == 8; }
+    std::vector<Binding> bindings() override {
+        auto columns = Product::bindings();
+        if (type == 7) columns.emplace_back(mark, 0);
+        return columns;
+    }
+    void resolve() override {
+        Product::resolve();
+        if (type == 7) types.push_back(make_type(Module{}, IB_BOOL));
+    }
     bool has_projection_map() const override { return !left_map.empty() || !right_map.empty(); }
 };
 
@@ -375,7 +473,6 @@ struct Binder : std::enable_shared_from_this<Binder> {
     std::vector<Owned> bindings;
     Names<Shared> using_columns;
     std::vector<Owned> ctes;
-    struct Correlated { Binding binding; LogicalType type; Text name; uint64_t depth; };
     std::vector<Correlated> correlated;
     uint64_t delimiter = uint64_t{1} << 63;
     Text alias;
@@ -406,19 +503,32 @@ Planning &planning(Module &m) {
     return at<Planning>(m.planning_state.get());
 }
 
-// Use only the package's own parser to supply a pre-bind AST. An
+// Opt in per process. Record invocation before entering a package, so an
+// exception or a veto cannot look like an unsupported plan. No SQL or values.
+void trace(const Module &m, const Text &phase, const char *event, const Text &detail) {
+    const auto *enabled = std::getenv("ICEBLOOD_TRACE_PLANNING");
+    if (!enabled || View(enabled) != "1") return;
+    std::fprintf(stderr, "DuckDB planning: %.200s %s %s %.128s\n", m.name.c_str(), phase.c_str(), event, detail.c_str());
+}
+
+// Use the package parser or the host SELECT adapter for a pre-bind AST. An
 // extension can reject a statement or prepare catalog state. A changed
 // AST cannot be replaced with a query string after parameter extraction.
 void pre_bind(Module &m, const Planning &hooks, const Text &sql) {
     if (hooks.pre_bind.empty()) return;
     Context context(m, Context::Role::bind);
     auto stmt = parse_statement(m, context.client(), sql);
-    if (!stmt || at<uint8_t>(stmt.get(), 8) != 1) return; // SELECT
+    if (!stmt || at<uint8_t>(stmt.get(), 8) != 1) {
+        trace(m, "pre_bind", "unsupported", "statement");
+        return;
+    }
     using Render = Text (*)(void *);
     auto render = at<Render>(at<void *>(stmt.get()), 16);
     auto original = render(stmt.get());
     auto binder = std::make_shared<Binder>(context.client());
+    size_t index = 0;
     for (auto &callback : hooks.pre_bind) {
+        trace(m, "pre_bind", "callback", std::to_string(index++));
         Input input{context.client(), binder.get(), callback.info.get()};
         reinterpret_cast<void (*)(Input &, void *)>(callback.call)(input, stmt.get());
     }
@@ -433,7 +543,9 @@ std::optional<Text> sql_value(Module &m, const Planning &hooks, const Text &name
     if (hooks.sql_value.empty()) return {};
     Context context(m, Context::Role::bind);
     auto binder = std::make_shared<Binder>(context.client());
+    size_t index = 0;
     for (auto &callback : hooks.sql_value) {
+        trace(m, "sql_value", "callback", std::to_string(index++));
         Input input{context.client(), binder.get(), callback.info.get()};
         Owned expr;
         auto status = reinterpret_cast<int (*)(Input &, const Text &, Owned &)>(callback.call)(input, name, expr);
@@ -556,6 +668,33 @@ constexpr const char *unary_names[] = {"IS NULL", "IS NOT NULL", "NOT", "upper",
 struct LogicalArgs {
     std::vector<Owned> children;
 };
+// Logical cast expressions carry binding information for planner inspection.
+// Actual conversion is performed by Iceblood after validating the rewrite.
+template<class Bound> struct CastData {
+    LogicalType source, target;
+    Bound bound{};
+    bool trying, default_cast = true;
+    CastData(LogicalType source, LogicalType target, bool trying)
+        : source(source), target(target), trying(trying) {}
+    virtual ~CastData() = default;
+    virtual Owned copy() const { return Owned(new CastData(source, target, trying)); }
+    virtual bool equals(const CastData &other) const {
+        return trying == other.trying && source == other.source && target == other.target;
+    }
+    virtual bool cacheable() const { return true; }
+};
+
+template<class Bound> bool cast_mode(const Owned &ptr, LogicalType from, LogicalType to) {
+    CastData<Bound> sample(from, to, false);
+    if (!ptr || at<void *>(ptr.get()) != at<void *>(&sample)) unsupported();
+    auto &data = at<CastData<Bound>>(ptr.get());
+    auto &b = data.bound;
+    if (!data.default_cast || !(data.source == from) || !(data.target == to) ||
+        b.function || b.init || b.data || b.statistics) unsupported();
+    if constexpr (std::is_same_v<Bound, cast_abi::Current>) if (b.stability) unsupported();
+    return data.trying;
+}
+
 struct ScalarCall {
     uint8_t flags[8]{};
     std::function<void()> execute;
@@ -571,28 +710,33 @@ struct ScalarCall {
     bool is_operator = true;
 
     ScalarCall(const Text &op, const LogicalType &operand, const LogicalType &type, bool distinct, size_t arity = 2)
-        : arguments(arity, operand), result(type), is_operator(arity == 2) {
+        : ScalarCall(op, Types(arity, operand), type, distinct, arity == 2) {}
+    ScalarCall(const Text &op, Types args, const LogicalType &type, bool distinct, bool infix)
+        : arguments(std::move(args)), result(type), is_operator(infix) {
         flags[1] = distinct;
         signature.path = {"system", "main", op};
         signature.args = arguments;
-        signature.positional = arity;
+        signature.positional = arguments.size();
         signature.result = type;
     }
     void check(const Text &op, const LogicalType &operand, const LogicalType &type, bool distinct, size_t arity = 2) const {
+        check(op, Types(arity, operand), type, distinct, arity == 2, false);
+    }
+    void check(const Text &op, const Types &inputs, const LogicalType &type, bool distinct, bool infix, bool cast) const {
         for (size_t i = 0; i < sizeof(flags); ++i) if (flags[i] != (i == 1 && distinct)) unsupported();
         for (auto callback : callbacks) if (callback) unsupported();
-        if (bind || definition || is_operator != (arity == 2) || execute || info || !properties.empty() ||
+        if (bool(bind) != cast || definition || is_operator != infix || execute || info || !properties.empty() ||
             signature.path != std::vector<Text>{"system", "main", op} || !signature.extra.empty() ||
-            !signature.empty.empty() || signature.positional != arity || !signature.named.empty() ||
+            !signature.empty.empty() || signature.positional != inputs.size() || !signature.named.empty() ||
             signature.args != arguments || !(signature.result == type) || !(result == type) ||
-            arguments != Types(arity, operand)) unsupported();
+            arguments != inputs || children.size() != inputs.size()) unsupported();
     }
 };
 static_assert(sizeof(ScalarCall) == 440);
 
 // BoundAggregateFunction occupies the first 416 bytes. Keep the callback
 // table empty: execution and any aggregate-specific state stay with the host.
-struct AggregateCall {
+struct AggregateFunction {
     uint8_t properties[16]{};
     uint8_t callbacks[184]{};
     Shared info;
@@ -600,48 +744,73 @@ struct AggregateCall {
     std::shared_ptr<const void> definition;
     Types arguments;
     LogicalType result;
+    static bool special(const Text &name) {
+        return name == "count" || name == "count_star" || name == "first" || name == "approx_count_distinct";
+    }
+    AggregateFunction(const Text &name, Types args, const LogicalType &type)
+        : arguments(std::move(args)), result(type) {
+        properties[1] = special(name);
+        signature.path = {"system", "main", name};
+        signature.args = arguments;
+        signature.positional = arguments.size();
+        signature.result = type;
+    }
+    void check(const Text &name, const Types &args, const LogicalType &type) const {
+        for (size_t i = 0; i < sizeof(properties); ++i)
+            if (properties[i] != (i == 1 && special(name))) unsupported();
+        for (auto b : callbacks) if (b) unsupported();
+        if (info || definition ||
+            signature.path != std::vector<Text>{"system", "main", name} || !signature.extra.empty() ||
+            !signature.empty.empty() || signature.positional != args.size() || !signature.named.empty() ||
+            signature.args != args || !(signature.result == type) || !(result == type) || arguments != args) unsupported();
+    }
+};
+struct AggregateCall : AggregateFunction {
     std::vector<Owned> children;
     Owned bind;
     uint8_t mode, state_export = 1;
     Owned filter, orders;
 
     AggregateCall(const Text &name, Types args, const LogicalType &type, bool distinct)
-        : arguments(std::move(args)), result(type), mode(distinct ? 2 : 1) {
-        properties[1] = name == "count" || name == "count_star";
-        signature.path = {"system", "main", name};
-        signature.args = arguments;
-        signature.positional = arguments.size();
-        signature.result = type;
-    }
-    void check(const Text &name, const Types &args, const LogicalType &type, bool distinct) const {
-        for (size_t i = 0; i < sizeof(properties); ++i)
-            if (properties[i] != (i == 1 && (name == "count" || name == "count_star"))) unsupported();
-        for (auto b : callbacks) if (b) unsupported();
-        if (info || definition || bind || filter || orders || state_export != 1 || mode != (distinct ? 2 : 1) ||
-            signature.path != std::vector<Text>{"system", "main", name} || !signature.extra.empty() ||
-            !signature.empty.empty() || signature.positional != args.size() || !signature.named.empty() ||
-            signature.args != args || !(signature.result == type) || !(result == type) || arguments != args ||
+        : AggregateFunction(name, std::move(args), type), mode(distinct ? 2 : 1) {}
+    void check(const Text &name, const Types &args, const LogicalType &type, bool distinct, bool filtered) const {
+        AggregateFunction::check(name, args, type);
+        if (bind || bool(filter) != filtered || orders || state_export != 1 || mode != (distinct ? 2 : 1) ||
             children.size() != args.size()) unsupported();
     }
 };
-static_assert(sizeof(AggregateCall) == 472 && offsetof(AggregateCall, children) == 416);
+static_assert(sizeof(AggregateCall) == 472 && sizeof(AggregateFunction) == 416);
 
 template<class Base, class Data> struct Compound final : Copyable<Base> {
     Data data;
     Compound(uint8_t op, LogicalType type, Data args)
-        : Copyable<Base>(op, std::is_same_v<Data, LogicalArgs> ? (op >= 50 ? 30 : 34) :
+        : Copyable<Base>(op, std::is_same_v<Data, LogicalArgs> ? (op == 50 || op == 51 ? 30 : 34) :
                              std::is_same_v<Data, AggregateCall> ? 25 : 33, type), data(std::move(args)) {}
     Text render() const override {
         Text op;
         if constexpr (std::is_same_v<Data, LogicalArgs>) {
-            if (this->type >= 50) op = this->type == 50 ? "AND" : "OR";
+            if (this->type == 35) op = "IN";
+            else if (this->type == 152) op = "COALESCE";
+            else if (this->type >= 50) op = this->type == 50 ? "AND" : "OR";
             else op = this->type == 13 ? "NOT" : this->type == 14 ? "IS NULL" : "IS NOT NULL";
         } else if constexpr (std::is_same_v<Data, AggregateCall>) {
             op = data.signature.path.back();
-            if (data.children.empty()) return op + "()";
-            if (data.children.size() != 1 || !data.children[0]) unsupported();
-            return op + (data.mode == 2 ? "(DISTINCT " : "(") + at<Node>(data.children[0].get()).render() + ")";
+            Text result = op + (data.mode == 2 ? "(DISTINCT " : "(");
+            if (!data.children.empty()) result += at<Node>(data.children.at(0).get()).render();
+            if (data.filter) result += ") FILTER (WHERE " + at<Node>(data.filter.get()).render();
+            return result + ")";
         } else op = data.signature.path.back();
+        bool function = this->type == 152 || this->type == 35;
+        if constexpr (std::is_same_v<Data, ScalarCall>) function = !data.is_operator;
+        if (function) {
+            Text result = op + "(";
+            for (size_t i = 0; i < data.children.size(); ++i) {
+                if (!data.children[i]) unsupported();
+                if (i) result += ", ";
+                result += at<Node>(data.children[i].get()).render();
+            }
+            return result + ")";
+        }
         if (data.children.size() == 1 && data.children[0])
             return op + "(" + at<Node>(data.children[0].get()).render() + ")";
         if (data.children.size() != 2 || !data.children[0] || !data.children[1]) unsupported();
@@ -668,7 +837,15 @@ template<class Base, class Data> struct Compound final : Copyable<Base> {
             if (data.signature.path != rhs.signature.path || data.signature.args != rhs.signature.args) return false;
         }
         if constexpr (std::is_same_v<Data, AggregateCall>) {
-            if (data.mode != rhs.mode) return false;
+            if (data.mode != rhs.mode || bool(data.filter) != bool(rhs.filter)) return false;
+            if (data.filter && !at<Node>(data.filter.get()).equals(at<Node>(rhs.filter.get()))) return false;
+        }
+        if constexpr (std::is_same_v<Data, ScalarCall>) {
+            if (bool(data.bind) != bool(rhs.bind)) return false;
+            if (data.bind) {
+                using Cast = CastData<std::conditional_t<std::is_same_v<Base, Node>, cast_abi::Bound, cast_abi::Current>>;
+                if (!at<Cast>(data.bind.get()).equals(at<Cast>(rhs.bind.get()))) return false;
+            }
         }
         if (data.children.size() != rhs.children.size()) return false;
         for (size_t i = 0; i < data.children.size(); ++i) {
@@ -689,15 +866,22 @@ template<class Base, class Data> struct Compound final : Copyable<Base> {
         for (auto &child : data.children) if (!child || !at<Node>(child.get()).scalar()) return false;
         return true;
     }
+    bool parameter() const override {
+        if constexpr (std::is_same_v<Data, AggregateCall>)
+            if (data.filter && at<Node>(data.filter.get()).parameter()) return true;
+        for (auto &child : data.children) if (child && at<Node>(child.get()).parameter()) return true;
+        return false;
+    }
+    bool foldable() const override { return scalar() && !parameter() && !this->unstable(); }
     bool propagates_nulls() const override {
-        if (this->kind == 30 || this->type == 37 || this->type == 40 || this->type == 14 || this->type == 15)
+        if (this->kind == 30 || this->type == 152 || this->type == 37 || this->type == 40 || this->type == 14 || this->type == 15)
             return false;
         if constexpr (std::is_same_v<Data, AggregateCall>) if (data.properties[1]) return false;
         for (auto &child : data.children) if (!child || !at<Node>(child.get()).propagates_nulls()) return false;
         return true;
     }
     bool can_throw() const override {
-        if (this->type == 141) return true;
+        if (this->type == 141 || this->type == 12) return true;
         for (auto &child : data.children) if (!child || at<Node>(child.get()).can_throw()) return true;
         return false;
     }
@@ -706,9 +890,15 @@ template<class Base, class Data> struct Compound final : Copyable<Base> {
             if constexpr (std::is_same_v<Data, LogicalArgs>) return {};
             else if constexpr (std::is_same_v<Data, AggregateCall>)
                 return AggregateCall(data.signature.path.back(), data.arguments, this->result, data.mode == 2);
-            else return ScalarCall(data.signature.path.back(), data.arguments.at(0), this->result,
-                                   data.flags[1], data.arguments.size());
+            else return ScalarCall(data.signature.path.back(), data.arguments, this->result,
+                                   data.flags[1], data.is_operator);
         }();
+        if constexpr (std::is_same_v<Data, AggregateCall>)
+            if (data.filter) copied.filter.reset(at<Copyable<Base>>(data.filter.get()).copy().release());
+        if constexpr (std::is_same_v<Data, ScalarCall>) {
+            using Cast = CastData<std::conditional_t<std::is_same_v<Base, Node>, cast_abi::Bound, cast_abi::Current>>;
+            if (data.bind) copied.bind = at<Cast>(data.bind.get()).copy();
+        }
         for (auto &child : data.children) {
             if (!child) unsupported();
             copied.children.emplace_back(at<Copyable<Base>>(child.get()).copy().release());
@@ -727,6 +917,273 @@ template<class Data> Owned compound(const Module &m, uint8_t op, LogicalType typ
     at<Node>(expr.get()).alias = name;
     return expr;
 }
+
+template<class Base> Owned clone_expr(const Owned &expr) {
+    if (!expr) unsupported();
+    return Owned(at<Copyable<Base>>(expr.get()).copy().release());
+}
+bool same_expr(const Owned &left, const Owned &right) {
+    if (!left || !right) return !left && !right;
+    return at<Node>(left.get()).equals(at<Node>(right.get()));
+}
+
+struct Cases {
+    std::vector<std::pair<Owned, Owned>> alternatives;
+    Owned fallback;
+};
+template<class Base> struct CaseExpression final : Copyable<Base> {
+    Cases data;
+    CaseExpression(LogicalType type, Cases data) : Copyable<Base>(150, 26, type), data(std::move(data)) {}
+    Text render() const override {
+        Text result = "CASE";
+        for (auto &test : data.alternatives) {
+            if (!test.first || !test.second) unsupported();
+            result += " WHEN " + at<Node>(test.first.get()).render() + " THEN " + at<Node>(test.second.get()).render();
+        }
+        if (!data.fallback) unsupported();
+        return result + " ELSE " + at<Node>(data.fallback.get()).render() + " END";
+    }
+    bool equals(const Node &other) const override {
+        if (other.kind != 26 || other.type != 150 || !(other.result == this->result)) return false;
+        auto &rhs = at<Cases>(&other, sizeof(Node));
+        if (data.alternatives.size() != rhs.alternatives.size() || !same_expr(data.fallback, rhs.fallback)) return false;
+        for (size_t i = 0; i < data.alternatives.size(); ++i)
+            if (!same_expr(data.alternatives[i].first, rhs.alternatives[i].first) ||
+                !same_expr(data.alternatives[i].second, rhs.alternatives[i].second)) return false;
+        return true;
+    }
+    bool any(bool (Node::*method)() const, bool value = true) const {
+        auto test = [&](const Owned &p) { return p && (at<Node>(p.get()).*method)() == value; };
+        for (auto &pair : data.alternatives) if (test(pair.first) || test(pair.second)) return true;
+        return test(data.fallback);
+    }
+    bool parameter() const override { return any(&Node::parameter); }
+    bool scalar() const override { return !any(&Node::scalar, false); }
+    bool foldable() const override { return !any(&Node::foldable, false); }
+    bool can_throw() const override { return any(&Node::can_throw); }
+    bool propagates_nulls() const override { return false; }
+    std::unique_ptr<Node> copy() const override {
+        Cases copied;
+        for (auto &test : data.alternatives)
+            copied.alternatives.emplace_back(clone_expr<Base>(test.first), clone_expr<Base>(test.second));
+        copied.fallback = clone_expr<Base>(data.fallback);
+        auto result = std::make_unique<CaseExpression>(this->result, std::move(copied));
+        result->alias = this->alias;
+        return result;
+    }
+};
+
+// Scalar subqueries run once and supply a parameter to their consumers.
+// Preserve the shared, typed binding across expression copies without
+// exposing a foldable value before the subquery has run.
+struct Parameter {
+    Value value;
+    LogicalType type;
+};
+struct ParameterRef {
+    Text name;
+    std::shared_ptr<Parameter> data;
+};
+template<class Base> struct ParameterExpression final : Copyable<Base> {
+    ParameterRef ref;
+    ParameterExpression(LogicalType type, ParameterRef ref) : Copyable<Base>(76, 35, type), ref(std::move(ref)) {}
+    Text render() const override { return "$" + ref.name; }
+    bool scalar() const override { return true; }
+    bool parameter() const override { return true; }
+    bool foldable() const override { return false; }
+    bool equals(const Node &other) const override {
+        return other.kind == 35 && other.type == 76 && other.result == this->result &&
+               at<ParameterRef>(&other, sizeof(Node)).name == ref.name;
+    }
+    std::unique_ptr<Node> copy() const override {
+        auto result = std::make_unique<ParameterExpression>(this->result, ref);
+        result->alias = this->alias;
+        return result;
+    }
+};
+
+template<template<class> class Expr, class Data>
+Owned make_expr(const Module &m, const LogicalType &type, Data data, const Text &name) {
+    Owned result;
+    if (m.version == "v2.0.0") result.reset(new Expr<Node>(type, std::move(data)));
+    else result.reset(new Expr<CurrentNode>(type, std::move(data)));
+    at<Node>(result.get()).alias = name;
+    return result;
+}
+
+// The first 416 bytes of an aggregate call hold the bound function.
+// Window expressions keep this descriptor separately from their inputs.
+struct WindowFunction {
+    uint8_t properties[16]{};
+    void *callbacks[13]{};
+    Shared info;
+    BoundSimple signature{};
+    uint8_t op;
+    std::shared_ptr<const void> definition;
+    Types arguments;
+    LogicalType result;
+
+    WindowFunction(uint8_t op, const Text &name, Types args, LogicalType type)
+        : op(op), arguments(std::move(args)), result(type) {
+        properties[9] = properties[11] = 1; // ORDER BY arguments, IGNORE NULLS
+        signature.path = {"system", "main", name};
+        signature.positional = arguments.size();
+        signature.args = arguments;
+        signature.result = type;
+    }
+    void check(const Text &name, uint8_t kind, const Types &args, LogicalType type) const {
+        for (size_t i = 0; i < sizeof(properties); ++i)
+            if (properties[i] != (i == 9 || i == 11)) unsupported();
+        for (auto callback : callbacks) if (callback) unsupported();
+        if (op != kind || info || definition || arguments != args || !(result == type) ||
+            signature.path != std::vector<Text>{"system", "main", name} || !signature.extra.empty() ||
+            !signature.empty.empty() || signature.positional != args.size() || !signature.named.empty() ||
+            signature.args != args || !(signature.result == type)) unsupported();
+    }
+};
+static_assert(sizeof(WindowFunction) == 344 && offsetof(WindowFunction, signature) == 136);
+
+struct WindowData {
+    std::unique_ptr<AggregateFunction> aggregate;
+    std::unique_ptr<WindowFunction> function;
+    Owned bind;
+    std::vector<Owned> children, partitions, partition_stats;
+    std::vector<OrderKey> order;
+    Owned filter;
+    bool skip = false, distinct = false;
+    uint8_t start = 0, end = 0, exclude = 0;
+    Owned from, to, range_start, range_end;
+    LogicalType range_type;
+    struct RangeCast { LogicalType source, target; bool trying, default_cast; };
+    struct Boundary {
+        uint8_t boundary, direction;
+        std::vector<Text> path;
+        Text empty;
+        Types arguments;
+        LogicalType result, order, offset;
+        std::vector<RangeCast> order_casts, result_casts;
+    };
+    std::unique_ptr<Boundary> start_boundary, end_boundary;
+    std::vector<RangeCast> casts;
+    std::vector<OrderKey> argument_order;
+    std::vector<Owned> stats;
+
+    const Text &name() const {
+        if (bool(aggregate) == bool(function)) unsupported();
+        auto &path = aggregate ? aggregate->signature.path : function->signature.path;
+        if (path.empty()) unsupported();
+        return path.back();
+    }
+    void check_metadata() const {
+        if (bind || !partition_stats.empty() || filter || distinct || exclude || range_start || range_end ||
+            range_type.id() || start_boundary || end_boundary || !casts.empty() ||
+            !argument_order.empty() || !stats.empty()) unsupported();
+    }
+};
+static_assert(sizeof(WindowData) == 264 && offsetof(WindowData, order) == 96);
+
+template<class Base> struct WindowExpression final : Copyable<Base> {
+    WindowData data;
+    WindowExpression(LogicalType type, WindowData input)
+        : Copyable<Base>(input.function ? input.function->op : 110, 38, type), data(std::move(input)) {}
+    bool window() const override { return true; }
+    bool propagates_nulls() const override { return false; }
+    Text render() const override {
+        Text text = data.name() + "(";
+        auto append = [&](const Owned &expr) {
+            if (!expr) unsupported();
+            text += at<Node>(expr.get()).render();
+        };
+        for (size_t i = 0; i < data.children.size(); ++i) {
+            if (i) text += ", ";
+            append(data.children[i]);
+        }
+        text += ") OVER (";
+        for (size_t i = 0; i < data.partitions.size(); ++i) {
+            text += i ? ", " : "PARTITION BY ";
+            append(data.partitions[i]);
+        }
+        if (!data.partitions.empty() && !data.order.empty()) text += " ";
+        for (size_t i = 0; i < data.order.size(); ++i) {
+            text += i ? ", " : "ORDER BY ";
+            append(data.order[i].expression);
+            text += data.order[i].direction == 3 ? " DESC" : " ASC";
+            text += data.order[i].nulls == 2 ? " NULLS FIRST" : " NULLS LAST";
+        }
+        return text + ")";
+    }
+    bool equals(const Node &other) const override {
+        if (other.kind != 38 || other.type != this->type || !(other.result == this->result)) return false;
+        auto &rhs = at<WindowData>(&other, sizeof(Node));
+        if (rhs.name() != data.name() || data.skip != rhs.skip || data.distinct != rhs.distinct ||
+            data.start != rhs.start || data.end != rhs.end || data.exclude != rhs.exclude ||
+            !same_expr(data.from, rhs.from) || !same_expr(data.to, rhs.to) || !same_expr(data.filter, rhs.filter) ||
+            data.order.size() != rhs.order.size() || data.children.size() != rhs.children.size() ||
+            data.partitions.size() != rhs.partitions.size()) return false;
+        for (size_t i = 0; i < data.children.size(); ++i)
+            if (!same_expr(data.children[i], rhs.children[i])) return false;
+        for (size_t i = 0; i < data.partitions.size(); ++i)
+            if (!same_expr(data.partitions[i], rhs.partitions[i])) return false;
+        for (size_t i = 0; i < data.order.size(); ++i) {
+            auto &a = data.order[i];
+            auto &b = rhs.order[i];
+            if (a.direction != b.direction || a.nulls != b.nulls || !same_expr(a.expression, b.expression)) return false;
+        }
+        return true;
+    }
+    std::unique_ptr<Node> copy() const override {
+        data.check_metadata();
+        WindowData out;
+        if (data.function) out.function = std::make_unique<WindowFunction>(*data.function);
+        else if (data.aggregate) {
+            out.aggregate = std::make_unique<AggregateFunction>(*data.aggregate);
+        } else unsupported();
+        for (auto &expr : data.children) out.children.push_back(clone_expr<Base>(expr));
+        for (auto &expr : data.partitions) out.partitions.push_back(clone_expr<Base>(expr));
+        for (auto &key : data.order) {
+            if (key.stats) unsupported();
+            out.order.push_back({key.direction, key.nulls, clone_expr<Base>(key.expression), {}});
+        }
+        out.skip = data.skip;
+        out.start = data.start;
+        out.end = data.end;
+        if (data.from) out.from = clone_expr<Base>(data.from);
+        if (data.to) out.to = clone_expr<Base>(data.to);
+        auto result = std::make_unique<WindowExpression>(this->result, std::move(out));
+        result->alias = this->alias;
+        return result;
+    }
+};
+
+struct Frame {
+    Text name, tail;
+    uint8_t op, start, end;
+    bool skip;
+    uint64_t result, arg;
+    int64_t n;
+    std::optional<int64_t> from, to;
+    std::vector<uint64_t> partitions, order;
+    Types arguments;
+
+    static uint8_t function(View name) {
+        constexpr View names[] = {"rank", "dense_rank", "ntile", "percent_rank", "cume_dist", "row_number",
+                                  "first_value", "last_value", "lead", "lag"};
+        for (size_t i = 0; i < std::size(names); ++i) if (name == names[i]) return i < 6 ? i + 120 : i + 124;
+        return 110;
+    }
+    static uint8_t edge(View token, std::optional<int64_t> &offset) {
+        if (token == "s") return 1;
+        if (token == "e") return 2;
+        if (token == "p") return 3;
+        if (token.empty() || token.front() != 'r') invalid();
+        auto value = number(token.substr(1));
+        if (!value) return 4;
+        if (value == INT64_MIN) invalid();
+        offset = value < 0 ? -value : value;
+        return value < 0 ? 5 : 6;
+    }
+    bool has_offset() const { return op == 122 || op == 132 || op == 133; }
+};
 
 // Column ordinals on the wire are local to one operator. The package
 // addresses a column by the table that produced it, even across joins.
@@ -756,7 +1213,7 @@ bool flag(View value) {
 
 struct Measure {
     Text name;
-    bool distinct;
+    bool distinct, filtered;
     uint64_t arg;
     Types arguments;
 };
@@ -768,8 +1225,8 @@ struct Shape {
     Text header;
     const void *address = nullptr, *dummy = nullptr, *order = nullptr;
     uint8_t kind = 0, join = 0;
-    uint64_t table = 0, cardinality = 0, rows = 0;
-    bool estimated = false, has_limit = false, has_offset = false;
+    uint64_t table = 0, source = 0, cardinality = 0, rows = 0;
+    bool estimated = false, has_limit = false, has_offset = false, all = false;
     std::vector<Shape> children;
     Columns output, join_input;
     // A package dummy scan has a placeholder INTEGER. It is absent from
@@ -777,7 +1234,9 @@ struct Shape {
     Types with_placeholders;
     std::vector<uint64_t> tags;
     Text function;
+    std::shared_ptr<const HostScanDefinition> declaration;
     std::vector<Text> names;
+    std::vector<Frame> windows;
     std::vector<Measure> measures;
     size_t predicates = 0;
 };
@@ -788,6 +1247,9 @@ struct Plan {
     std::vector<uint64_t> tags;
     uint64_t next_table = 0;
     LogicalType dummy, boolean;
+    std::map<int64_t, const Shape *> definitions;
+    std::map<Text, std::shared_ptr<Parameter>> parameters;
+    bool legacy;
 
     Owned one() {
         auto result = std::make_unique<Indexed>(dummy_scan, next_table++);
@@ -797,8 +1259,10 @@ struct Plan {
 
     Owned read_values(Module &m, Shape &spec, View header, View &payload) {
         spec.rows = number(take(header, ':'));
-        size_t n = width(header);
-        if (!spec.rows || spec.rows > 65536 / n) invalid();
+        // Pruning the last column retains every row, including duplicate
+        // empty tuples. Charge each row at least one slot against the cap.
+        size_t n = width(header, true);
+        if (!spec.rows || spec.rows > 65536 / std::max<size_t>(n, 1)) invalid();
         auto scan = std::make_unique<Values>();
         scan->table = spec.table = next_table++;
         scan->cardinality = spec.rows;
@@ -834,6 +1298,8 @@ struct Plan {
             spec.output.add(plan_type(m, tag), spec.table, i);
         }
         auto scan = std::make_unique<Scan>(spec.function, spec.output.types, spec.names);
+        spec.declaration = std::make_shared<const HostScanDefinition>(spec.function);
+        scan->definition = spec.declaration;
         scan->table = spec.table;
         return Owned(scan.release());
     }
@@ -843,6 +1309,52 @@ struct Plan {
         auto type = plan_type(m, tag);
         auto token = take(row, ',');
         auto op = token.empty() ? '\0' : token.front();
+        if (op == 'b') {
+            auto it = parameters.find(Text(token.substr(1)));
+            if (it == parameters.end() || !(it->second->type == type)) invalid();
+            return make_expr<ParameterExpression>(m, type, ParameterRef{it->first, it->second}, name);
+        }
+        if (op == 'k') {
+            auto n = width(token.substr(1));
+            Cases cases;
+            for (size_t i = 0; i < n; ++i) {
+                auto condition = read_expression(m, inputs, row, IB_BOOL, {}, depth + 1);
+                auto value = read_expression(m, inputs, row, tag, {}, depth + 1);
+                cases.alternatives.emplace_back(std::move(condition), std::move(value));
+            }
+            cases.fallback = read_expression(m, inputs, row, tag, {}, depth + 1);
+            return make_expr<CaseExpression>(m, type, std::move(cases), name);
+        }
+        if (op == 'z' || op == 'i') {
+            auto n = width(token.substr(1));
+            if (op == 'i' && (tag != IB_BOOL || n < 2)) invalid();
+            uint64_t child_tag = op == 'i' ? number(take(row, ',')) : tag;
+            LogicalArgs args;
+            for (size_t i = 0; i < n; ++i)
+                args.children.push_back(read_expression(m, inputs, row, child_tag, {}, depth + 1));
+            return compound(m, op == 'i' ? 35 : 152, type, std::move(args), name);
+        }
+        if (op == 't' || op == 'f') {
+            bool cast = op == 't';
+            Text fn = cast ? "__cast" : decode(token.substr(1));
+            if (fn.empty() || fn.find('\0') != Text::npos) invalid();
+            size_t n = cast ? 1 : width(take(row, ','), true);
+            Types types;
+            std::vector<Owned> children;
+            for (size_t i = 0; i < n; ++i) {
+                uint64_t t = number(take(row, ','));
+                types.push_back(plan_type(m, t));
+                children.push_back(read_expression(m, inputs, row, t, {}, depth + 1));
+            }
+            ScalarCall args(fn, types, type, false, cast);
+            args.children = std::move(children);
+            if (cast) {
+                bool trying = flag(token.substr(1));
+                if (legacy) args.bind.reset(new CastData<cast_abi::Bound>(types.front(), type, trying));
+                else args.bind.reset(new CastData<cast_abi::Current>(types.front(), type, trying));
+            }
+            return compound(m, cast ? 12 : 141, type, std::move(args), name);
+        }
         if (op == 'r') {
             size_t index = number(token.substr(1));
             if (index >= inputs.types.size() || !(inputs.types[index] == type)) invalid();
@@ -927,17 +1439,21 @@ struct Plan {
         auto &rhs = spec.children[1].output;
         spec.join_input = lhs;
         spec.join_input.append(rhs);
-        spec.output = kind < 3 ? spec.join_input : lhs;
+        spec.output = kind < 3 || (kind >= 6 && kind <= 8) ? spec.join_input : lhs;
         std::unique_ptr<Product> product;
         if (!kind && !spec.predicates) {
             product = std::make_unique<Product>();
         } else {
-            auto join = std::make_unique<Join>(spec.join);
+            auto join = std::make_unique<Join>(spec.join, kind == 7 || kind == 8);
+            if (spec.join == 7) {
+                join->mark = spec.table = next_table++;
+                spec.output.add(boolean, spec.table, 0);
+            }
             for (size_t i = 0; i < spec.predicates; ++i) {
                 auto expr = read_predicate(m, spec.join_input, payload);
                 auto &condition = join->conditions.emplace_back();
                 auto &node = at<Node>(expr.get());
-                if (node.kind == 33 && node.type != 141) {
+                if (node.kind == 33 && node.type >= 25 && node.type <= 40) {
                     auto &args = at<ScalarCall>(expr.get(), 72).children;
                     if (within(args[0].get(), lhs) && within(args[1].get(), rhs)) {
                         condition.left = std::move(args[0]);
@@ -982,21 +1498,91 @@ struct Plan {
             Text name(take(field, ':'));
             bool distinct = flag(take(field, ':'));
             uint64_t arg = number(take(field, ':'));
-            if (name != "min" && name != "max" && name != "sum" && name != "avg" &&
-                name != "count" && name != "count_star") invalid();
+            bool filtered = !name.empty() && name.front() == '+';
+            if (filtered) name.erase(0, 1);
+            if (name.empty() || name.find('\0') != Text::npos) invalid();
             if ((name == "count_star") != (arg == 0) || (!arg && (!field.empty() || distinct))) invalid();
             auto type = plan_type(m, tag);
             Types args;
             if (arg) args.push_back(plan_type(m, arg));
             AggregateCall call(name, args, type, distinct);
             if (arg) call.children.push_back(read_slot(m, inputs, field, arg, {}));
+            if (filtered) call.filter = read_predicate(m, inputs, payload);
             group->expressions.push_back(compound(m, 101, type, std::move(call), {}));
-            spec.measures.push_back({name, distinct, arg, args});
+            spec.measures.push_back({name, distinct, filtered, arg, args});
             spec.tags.push_back(tag);
             spec.output.add(type, group->aggregate, i);
         }
         group->types = spec.output.types;
         return Owned(group.release());
+    }
+
+    static Owned offset_expr(Module &m, int64_t n) {
+        return make_constant_expression(m, literal(m, IB_BIGINT, std::to_string(n)), {});
+    }
+
+    Owned read_window(Module &m, Shape &spec, View header, View &payload, Owned child) {
+        auto count = width(header);
+        const auto &inputs = spec.children[0].output;
+        spec.table = next_table++;
+        spec.output = inputs;
+        auto op = std::make_unique<Window>(spec.table);
+        op->estimated = spec.children[0].estimated;
+        op->cardinality = spec.children[0].cardinality;
+        op->children.push_back(std::move(child));
+        for (size_t i = 0; i < count; ++i) {
+            Frame &frame = spec.windows.emplace_back();
+            auto row = take(payload, '\n');
+            frame.result = number(take(row, ':'));
+            auto type = plan_type(m, frame.result);
+            frame.name = Text(take(row, ':'));
+            frame.op = Frame::function(frame.name);
+            frame.arg = number(take(row, ':'));
+            auto slot = take(row, ':');
+            frame.tail = Text(row);
+            size_t partitions = width(take(row, ':'), true);
+            size_t keys = width(take(row, ':'), true);
+            frame.start = Frame::edge(take(row, ':'), frame.from);
+            frame.end = Frame::edge(take(row, ':'), frame.to);
+            frame.skip = flag(take(row, ':'));
+            frame.n = number(row);
+            WindowData data;
+            if (frame.arg) {
+                frame.arguments.push_back(plan_type(m, frame.arg));
+                data.children.push_back(read_slot(m, inputs, slot, frame.arg, {}));
+            } else if (!slot.empty()) invalid();
+            if (frame.has_offset()) {
+                frame.arguments.push_back(plan_type(m, IB_BIGINT));
+                data.children.push_back(offset_expr(m, frame.n));
+            }
+            if (frame.op == 110)
+                data.aggregate = std::make_unique<AggregateFunction>(frame.name, frame.arguments, type);
+            else data.function = std::make_unique<WindowFunction>(frame.op, frame.name, frame.arguments, type);
+            data.start = frame.start;
+            data.end = frame.end;
+            data.skip = frame.skip;
+            if (frame.from) data.from = offset_expr(m, *frame.from);
+            if (frame.to) data.to = offset_expr(m, *frame.to);
+            for (size_t k = 0; k < partitions; ++k) {
+                auto field = take(payload, '\n');
+                uint64_t tag = number(take(field, ':'));
+                frame.partitions.push_back(tag);
+                data.partitions.push_back(read_slot(m, inputs, field, tag, {}));
+            }
+            for (size_t k = 0; k < keys; ++k) {
+                auto field = take(payload, '\n');
+                auto &key = data.order.emplace_back();
+                key.direction = flag(take(field, ':')) ? 3 : 2;
+                key.nulls = flag(take(field, ':')) ? 2 : 3;
+                uint64_t tag = number(take(field, ':'));
+                frame.order.push_back(tag);
+                key.expression = read_slot(m, inputs, field, tag, {});
+            }
+            op->expressions.push_back(make_expr<WindowExpression>(m, type, std::move(data), {}));
+            spec.output.add(type, spec.table, i);
+        }
+        op->resolve();
+        return Owned(op.release());
     }
 
     Owned read_sort(Module &m, Shape &spec, View header, View &payload, Owned child) {
@@ -1037,9 +1623,10 @@ struct Plan {
         spec.children.resize(1);
         auto child = read_node(m, spec.children[0], payload, depth + 1);
         const auto &inputs = spec.children[0].output;
+        if (spec.header[0] == 'W') return read_window(m, spec, header, payload, std::move(child));
         if (spec.header[0] == 'S') return read_sort(m, spec, header, payload, std::move(child));
         if (spec.header[0] == 'G') return read_group(m, spec, header, payload, std::move(child));
-        auto n = width(header);
+        auto n = width(header, spec.header[0] == 'P');
         if (spec.header[0] == '?') {
             auto where = std::make_unique<Filter>(std::move(child));
             spec.output = inputs;
@@ -1066,6 +1653,74 @@ struct Plan {
         return Owned(project.release());
     }
 
+    Owned read_set(Module &m, Shape &spec, View header, View &payload, unsigned depth) {
+        constexpr uint8_t kinds[] = {set_union, set_union, set_intersect, set_except, set_intersect, set_except};
+        size_t code = number(header);
+        if (code >= std::size(kinds)) invalid();
+        spec.children.resize(2);
+        auto left = read_node(m, spec.children[0], payload, depth + 1);
+        auto right = read_node(m, spec.children[1], payload, depth + 1);
+        auto &schema = spec.children[0].output.types;
+        if ((schema.empty() && code != 0) || schema != spec.children[1].output.types) invalid();
+        spec.table = next_table++;
+        spec.all = code == 0 || code >= 4;
+        auto result = std::make_unique<SetOperation>(kinds[code], spec.table, schema.size(), spec.all);
+        result->estimated = false;
+        result->cardinality = 0;
+        result->children.push_back(std::move(left));
+        result->children.push_back(std::move(right));
+        result->types = schema;
+        for (size_t i = 0; i < schema.size(); ++i) spec.output.add(schema[i], spec.table, i);
+        return Owned(result.release());
+    }
+
+    Owned read_definition(Module &m, Shape &spec, View header, View &payload, unsigned depth) {
+        auto index = number(take(header, ':'));
+        if (index < 0) invalid();
+        auto result = std::make_unique<Materialized>();
+        spec.children.resize(2);
+        result->table = spec.table = next_table++;
+        result->children.push_back(read_node(m, spec.children[0], payload, depth + 1));
+        auto &columns = spec.children[0].output.types;
+        result->count = columns.size();
+        if (spec.header.front() == 'B') {
+            auto type = plan_type(m, number(take(header, ':')));
+            bool exists = flag(header);
+            if (exists ? !(type == boolean) : (columns.size() != 1 || !(columns[0] == type))) invalid();
+            auto binding = std::make_shared<Parameter>();
+            binding->value.type = binding->type = type;
+            if (!parameters.emplace(std::to_string(index), binding).second) invalid();
+            result->label = (exists ? "exists" : "scalar") + std::to_string(index);
+        } else {
+            result->label = decode(header);
+            if (result->label.empty() || !definitions.emplace(index, &spec).second) invalid();
+        }
+        spec.function = result->label;
+        result->children.push_back(read_node(m, spec.children[1], payload, depth + 1));
+        result->cardinality = spec.children[1].cardinality;
+        result->estimated = spec.children[1].estimated;
+        spec.output = spec.children[1].output;
+        result->resolve();
+        return Owned(result.release());
+    }
+
+    Owned read_reference(Shape &spec, View header) {
+        auto it = definitions.find(number(header));
+        if (it == definitions.end()) invalid();
+        auto &producer = it->second->children[0];
+        auto ref = std::make_unique<CTERef>();
+        ref->table = spec.table = next_table++;
+        ref->source = spec.source = it->second->table;
+        ref->schema = ref->types = producer.output.types;
+        ref->estimated = producer.estimated;
+        ref->cardinality = producer.cardinality;
+        spec.names = producer.names;
+        spec.names.resize(ref->schema.size());
+        ref->names = spec.names;
+        for (size_t i = 0; i < ref->schema.size(); ++i) spec.output.add(ref->schema[i], spec.table, i);
+        return Owned(ref.release());
+    }
+
     Owned read_node(Module &m, Shape &spec, View &payload, unsigned depth) {
         if (depth >= 64) invalid();
         auto header = take(payload, '\n');
@@ -1081,6 +1736,9 @@ struct Plan {
             break;
         case '@': node = read_values(m, spec, header, payload); break;
         case '#': node = read_scan(m, spec, header, payload); break;
+        case 'U': node = read_set(m, spec, header, payload, depth); break;
+        case 'B': case 'C': node = read_definition(m, spec, header, payload, depth); break;
+        case 'R': node = read_reference(spec, header); break;
         case 'J': node = read_join(m, spec, header, payload, depth); break;
         default: node = read_unary(m, spec, header, payload, depth); break;
         }
@@ -1094,7 +1752,7 @@ struct Plan {
         return node;
     }
 
-    Plan(Module &m, View payload) : dummy(make_type(m, IB_INTEGER)), boolean(make_type(m, IB_BOOL)) {
+    Plan(Module &m, View payload) : dummy(make_type(m, IB_INTEGER)), boolean(make_type(m, IB_BOOL)), legacy(m.version == "v2.0.0") {
         if (payload.empty() || payload.front() != '!') invalid();
         payload.remove_prefix(1);
         auto n = width(take(payload, '\n'));
@@ -1112,14 +1770,49 @@ struct Plan {
         statement.types = shape.output.types;
     }
 
-    static void write_expression(Text &out, const void *expr, const LogicalType &type, uint64_t tag,
-                                 const Columns &inputs, unsigned depth = 0) {
+    void write_expression(Text &out, const void *expr, const LogicalType &type, uint64_t tag,
+                                 const Columns &inputs, unsigned depth = 0) const {
         if (depth >= 64 || !expr || !(expression_type(expr) == type) || at<void *>(expr, 64)) unsupported();
         auto op = at<uint8_t>(expr, 8);
         auto kind = at<uint8_t>(expr, 9);
         if (auto *value = constant_value(expr)) {
             if (op != 75 || !(value->type == type)) unsupported();
             write_literal(out, tag, *value);
+        } else if (kind == 35) {
+            auto &ref = at<ParameterRef>(expr, sizeof(Node));
+            auto it = parameters.find(ref.name);
+            if (op != 76 || it == parameters.end() || it->second != ref.data || !(ref.data->type == type) ||
+                !(ref.data->value.type == type) || !ref.data->value.is_null) unsupported();
+            out += "b" + ref.name;
+        } else if (kind == 26) {
+            auto &cases = at<Cases>(expr, sizeof(Node));
+            if (op != 150 || cases.alternatives.empty() || cases.alternatives.size() > 4096) unsupported();
+            out += "k" + std::to_string(cases.alternatives.size());
+            for (auto &test : cases.alternatives) {
+                out += ',';
+                write_expression(out, test.first.get(), boolean, IB_BOOL, inputs, depth + 1);
+                out += ',';
+                write_expression(out, test.second.get(), type, tag, inputs, depth + 1);
+            }
+            out += ',';
+            write_expression(out, cases.fallback.get(), type, tag, inputs, depth + 1);
+        } else if (kind == 34 && (op == 152 || op == 35)) {
+            auto &children = at<LogicalArgs>(expr, sizeof(Node)).children;
+            if (children.empty() || children.size() > 4096 || !children[0]) unsupported();
+            auto operand = type;
+            auto child_tag = tag;
+            if (op == 35) {
+                if (tag != IB_BOOL || children.size() < 2) unsupported();
+                Module schema;
+                operand = expression_type(children[0].get());
+                child_tag = read_type(schema, &operand);
+                if (!(plan_type(schema, child_tag) == operand)) unsupported();
+                out += "i" + std::to_string(children.size()) + "," + std::to_string(child_tag);
+            } else out += "z" + std::to_string(children.size());
+            for (auto &child : children) {
+                out += ',';
+                write_expression(out, child.get(), operand, child_tag, inputs, depth + 1);
+            }
         } else if (kind == 28) {
             if (op != 228 || at<uint64_t>(expr, 88)) unsupported();
             Binding binding{at<uint64_t>(expr, 72), at<uint64_t>(expr, 80)};
@@ -1127,23 +1820,45 @@ struct Plan {
             size_t index = it - inputs.bindings.begin();
             if (index >= inputs.types.size() || !(inputs.types[index] == type)) unsupported();
             out += "r" + std::to_string(index);
-        } else if (kind == 34 || (kind == 33 && at<ScalarCall>(expr, 72).children.size() == 1)) {
-            auto &children = kind == 34 ? at<LogicalArgs>(expr, 72).children : at<ScalarCall>(expr, 72).children;
+        } else if (kind == 33 && (op == 12 || (op == 141 && !at<ScalarCall>(expr, 72).is_operator))) {
+            auto &fn = at<ScalarCall>(expr, 72);
+            if (fn.signature.path.empty() || fn.arguments.size() > 4096) unsupported();
+            auto &name = fn.signature.path.back();
+            if (name.empty() || name.find('\0') != Text::npos) unsupported();
+            fn.check(name, fn.arguments, type, false, op == 12, op == 12);
+            bool unary = (name == "upper" || name == "lower") && fn.arguments.size() == 1;
+            if (op == 12) {
+                if (name != "__cast" || fn.arguments.size() != 1) unsupported();
+                auto from = fn.arguments.front();
+                bool trying = legacy ? cast_mode<cast_abi::Bound>(fn.bind, from, type)
+                                     : cast_mode<cast_abi::Current>(fn.bind, from, type);
+                out += trying ? "t1" : "t0";
+            } else if (unary) {
+                if (tag != IB_VARCHAR || !(fn.arguments.front() == type)) unsupported();
+                out += name == "upper" ? "u3" : "u4";
+            } else {
+                out += 'f';
+                encode(out, name);
+                out += "," + std::to_string(fn.arguments.size());
+            }
+            for (size_t i = 0; i < fn.arguments.size(); ++i) {
+                Module schema;
+                auto &operand = fn.arguments[i];
+                auto child_tag = read_type(schema, &operand);
+                if (!(plan_type(schema, child_tag) == operand)) unsupported();
+                out += "," + std::to_string(child_tag) + ",";
+                write_expression(out, fn.children[i].get(), operand, child_tag, inputs, depth + 1);
+            }
+        } else if (kind == 34) {
+            auto &children = at<LogicalArgs>(expr, 72).children;
             if (children.size() != 1 || !children.front()) unsupported();
             auto operand = expression_type(children.front().get());
             Module schema;
             uint64_t child_tag = read_type(schema, &operand);
             if (!(plan_type(schema, child_tag) == operand)) unsupported();
             size_t i = 0;
-            if (kind == 34) {
-                while (i < 3 && unary_types[i] != op) ++i;
-                if (i == 3 || tag != IB_BOOL || (i == 2 && child_tag != IB_BOOL)) unsupported();
-            } else {
-                auto &fn = at<ScalarCall>(expr, 72);
-                if (op != 141 || tag != IB_VARCHAR || child_tag != tag || fn.signature.path.empty()) unsupported();
-                i = fn.signature.path.back() == "upper" ? 3 : 4;
-                fn.check(unary_names[i], type, type, false, 1);
-            }
+            while (i < 3 && unary_types[i] != op) ++i;
+            if (i == 3 || tag != IB_BOOL || (i == 2 && child_tag != IB_BOOL)) unsupported();
             out += "u" + std::to_string(i) + "," + std::to_string(child_tag) + ",";
             write_expression(out, children[0].get(), operand, child_tag, inputs, depth + 1);
         } else if (kind == 30 || kind == 33) {
@@ -1206,7 +1921,7 @@ struct Plan {
     }
 
     void write_join(Text &out, const Shape &spec, const Join &join) const {
-        if (join.type != spec.join || join.mark != UINT64_MAX || !join.left_map.empty() || !join.right_map.empty() ||
+        if (join.type != spec.join || join.mark != (spec.join == 7 ? spec.table : UINT64_MAX) || !join.left_map.empty() || !join.right_map.empty() ||
             join.conditions.size() != spec.predicates || !join.marks.empty() || !join.duplicates.empty() ||
             join.flipped || !join.convert_mark || join.pushdown) unsupported();
         for (auto &cond : join.conditions) {
@@ -1252,12 +1967,71 @@ struct Plan {
             if (!expr || at<Node>(expr).type != 101 || at<Node>(expr).kind != 25 || at<Node>(expr).stats ||
                 !(expression_type(expr) == type)) unsupported();
             auto &call = at<AggregateCall>(expr, 72);
-            call.check(measure.name, measure.arguments, type, measure.distinct);
-            out += std::to_string(spec.tags[k]) + ":" + measure.name + (measure.distinct ? ":1:" : ":0:") +
+            call.check(measure.name, measure.arguments, type, measure.distinct, measure.filtered);
+            out += std::to_string(spec.tags[k]) + (measure.filtered ? ":+" : ":") + measure.name + (measure.distinct ? ":1:" : ":0:") +
                    std::to_string(measure.arg) + ":";
             if (measure.arg)
                 write_expression(out, call.children[0].get(), measure.arguments[0], measure.arg, inputs);
+            if (measure.filtered) {
+                out += "\n1:";
+                write_expression(out, call.filter.get(), boolean, IB_BOOL, inputs);
+            }
             out += '\n';
+        }
+    }
+
+    void check_offset(const Owned &expr, std::optional<int64_t> value) const {
+        if (bool(expr) != bool(value)) unsupported();
+        if (!value) return;
+        Text result;
+        Module schema;
+        write_expression(result, expr.get(), plan_type(schema, IB_BIGINT), IB_BIGINT, {});
+        if (result != std::to_string(*value)) unsupported();
+    }
+
+    void write_order(Text &out, const OrderKey &key, uint64_t tag, const Columns &inputs) const {
+        if ((key.direction != 2 && key.direction != 3) || (key.nulls != 2 && key.nulls != 3) || key.stats)
+            unsupported();
+        out += key.direction == 3 ? "1:" : "0:";
+        out += key.nulls == 2 ? "1:" : "0:";
+        out += std::to_string(tag) + ":";
+        Module schema;
+        write_expression(out, key.expression.get(), plan_type(schema, tag), tag, inputs);
+        out += '\n';
+    }
+
+    void write_window(Text &out, const Shape &spec, const Window &op) const {
+        if (op.table != spec.table || op.expressions.size() != spec.windows.size()) unsupported();
+        auto &inputs = spec.children[0].output;
+        Module schema;
+        for (size_t i = 0; i < spec.windows.size(); ++i) {
+            auto &frame = spec.windows[i];
+            auto *expr = op.expressions[i].get();
+            auto type = plan_type(schema, frame.result);
+            if (!expr || at<Node>(expr).kind != 38 || at<Node>(expr).type != frame.op ||
+                !(expression_type(expr) == type) || at<Node>(expr).stats) unsupported();
+            auto &data = at<WindowData>(expr, sizeof(Node));
+            data.check_metadata();
+            if (data.start != frame.start || data.end != frame.end || data.skip != frame.skip ||
+                data.children.size() != frame.arguments.size() || data.partitions.size() != frame.partitions.size() ||
+                data.order.size() != frame.order.size() || bool(data.aggregate) != (frame.op == 110) ||
+                bool(data.function) == bool(data.aggregate)) unsupported();
+            if (data.aggregate) data.aggregate->check(frame.name, frame.arguments, type);
+            else data.function->check(frame.name, frame.op, frame.arguments, type);
+            check_offset(data.from, frame.from);
+            check_offset(data.to, frame.to);
+            if (frame.has_offset()) check_offset(data.children.back(), frame.n);
+            out += std::to_string(frame.result) + ":" + frame.name + ":" + std::to_string(frame.arg) + ":";
+            if (frame.arg) write_expression(out, data.children[0].get(), frame.arguments[0], frame.arg, inputs);
+            out += ":" + frame.tail + "\n";
+            for (size_t k = 0; k < frame.partitions.size(); ++k) {
+                auto tag = frame.partitions[k];
+                out += std::to_string(tag) + ":";
+                write_expression(out, data.partitions[k].get(), plan_type(schema, tag), tag, inputs);
+                out += '\n';
+            }
+            for (size_t k = 0; k < frame.order.size(); ++k)
+                write_order(out, data.order[k], frame.order[k], inputs);
         }
     }
 
@@ -1284,20 +2058,12 @@ struct Plan {
         if (!spec.order) return;
         auto &order = static_cast<const Order &>(*parent);
         if (order.keys.size() != spec.tags.size() || !order.projection_map.empty()) unsupported();
-        for (size_t i = 0; i < spec.tags.size(); ++i) {
-            auto &key = order.keys[i];
-            if ((key.direction != 2 && key.direction != 3) || (key.nulls != 2 && key.nulls != 3) || key.stats)
-                unsupported();
-            out += key.direction == 3 ? "1:" : "0:";
-            out += key.nulls == 2 ? "1:" : "0:";
-            out += std::to_string(spec.tags[i]) + ":";
-            Module schema;
-            write_expression(out, key.expression.get(), plan_type(schema, spec.tags[i]), spec.tags[i], spec.output);
-            out += '\n';
-        }
+        for (size_t i = 0; i < spec.tags.size(); ++i)
+            write_order(out, order.keys[i], spec.tags[i], spec.output);
     }
 
     void write_node(Text &out, const Shape &spec, const Owned &ptr) const {
+        if (ptr && ptr.get() != spec.address) reject_nested_operator(ptr.get());
         if (!ptr || ptr.get() != spec.address) unsupported();
         auto &op = at<Operator>(ptr.get());
         if (op.kind != spec.kind || op.estimated != spec.estimated || op.cardinality != spec.cardinality) unsupported();
@@ -1308,7 +2074,7 @@ struct Plan {
         }
         if (op.types != (spec.with_placeholders.empty() ? spec.output.types : spec.with_placeholders)) unsupported();
         if (op.kind != expression_get && op.children.size() != spec.children.size()) unsupported();
-        if (op.kind != projection && op.kind != filter && op.kind != group_by && !op.expressions.empty()) unsupported();
+        if (op.kind != projection && op.kind != filter && op.kind != group_by && op.kind != window && !op.expressions.empty()) unsupported();
         if (op.kind == limit || op.kind == order_by) {
             write_sort(out, spec, op);
             return;
@@ -1316,8 +2082,27 @@ struct Plan {
         out += spec.header;
         for (size_t i = 0; i < spec.children.size(); ++i) write_node(out, spec.children[i], op.children[i]);
         switch (op.kind) {
+        case set_union: case set_except: case set_intersect: {
+            auto &set = static_cast<const SetOperation &>(op);
+            if (set.table != spec.table || set.count != spec.output.types.size() || set.all != spec.all ||
+                set.unordered) unsupported();
+            return;
+        }
+        case materialized_cte: {
+            auto &cte = static_cast<const Materialized &>(op);
+            if (cte.label != spec.function || cte.table != spec.table || cte.count != spec.children[0].output.types.size() ||
+                !cte.correlated.empty() || cte.delim != (UINT64_C(1) << 63) || cte.materialize != 2 ||
+                cte.dependency) unsupported();
+            return;
+        }
+        case cte_ref: {
+            auto &ref = static_cast<const CTERef &>(op);
+            if (ref.table != spec.table || ref.source != spec.source || ref.names != spec.names ||
+                ref.schema != spec.output.types || ref.correlated || ref.recurring) unsupported();
+            return;
+        }
         case logical_get:
-            static_cast<const Scan &>(op).check(spec.table, spec.function, spec.output.types, spec.names);
+            static_cast<const Scan &>(op).check(spec.table, spec.function, spec.output.types, spec.names, spec.declaration);
             for (size_t i = 0; i < spec.tags.size(); ++i) {
                 out += std::to_string(spec.tags[i]) + ":";
                 encode(out, spec.names[i]);
@@ -1325,8 +2110,9 @@ struct Plan {
             }
             return;
         case expression_get: write_values(out, spec, static_cast<const Values &>(op)); return;
-        case comparison_join: write_join(out, spec, static_cast<const Join &>(op)); return;
+        case asof_join: case comparison_join: write_join(out, spec, static_cast<const Join &>(op)); return;
         case cross_product: return;
+        case window: write_window(out, spec, static_cast<const Window &>(op)); return;
         case group_by: write_group(out, spec, static_cast<const Group &>(op)); return;
         case filter:
             if (!static_cast<const Filter &>(op).projection_map.empty() || op.expressions.size() != spec.predicates)
@@ -1357,7 +2143,7 @@ struct Plan {
         }
     }
 
-    Text result() const {
+    Text result(Module &m, void *client) {
         auto &s = statement;
         if (!s.plan || s.set_operation || !s.binders.empty() || !s.children.empty() || !s.originals.empty() ||
             s.types != shape.output.types || s.names.size() != tags.size()) unsupported();
@@ -1367,10 +2153,51 @@ struct Plan {
             encode(result, s.names[i]);
             result += '\n';
         }
-        write_node(result, shape, s.plan);
+        write_node(result, shape, physical_root(m, client, result, s.plan, shape.address));
         return result;
     }
 };
+}
+
+// A VGI storage entry supplies the bound native-delegation marker. Only
+// this cursor has the attachment snapshot and bind object. A name-only
+// scan in an ordinary planning request must never stand in for them.
+Owned optimize_storage_marker(Module &m, void *client, StorageScan &storage) {
+    const auto &name = at<Text>(storage.function, 8);
+    if (name != "vgi_native_delegation_marker") return {};
+    if (!storage.bind || !m.planning_state) throw std::runtime_error("unbound native delegation marker");
+    auto &callbacks = planning(m);
+    auto binder = std::make_shared<Binder>(client);
+    binder->global->next_table = 1;
+    Optimizer optimizer{client, binder.get()};
+    auto marker = std::make_unique<Scan>(name, storage.types, storage.names);
+    marker->signature.extra = at<Text>(storage.function, 40);
+    marker->callbacks = at<tables::Behavior>(storage.function, tables::behavior_offset);
+    auto original = marker->callbacks.scan;
+    marker->bind = std::move(storage.bind);
+    marker->definition = {storage.owner, storage.function};
+    Owned plan(marker.release());
+    for (auto *pass : {&callbacks.before, &callbacks.after}) {
+        for (auto &callback : *pass) {
+            Input input{client, &optimizer, callback.info.get()};
+            trace(m, "storage", "callback", name);
+            reinterpret_cast<void (*)(Input &, Owned &)>(callback.call)(input, plan);
+            if (!plan) unsupported();
+        }
+    }
+    binder->global->properties.check();
+    auto &node = at<Operator>(plan.get());
+    if (node.kind != logical_get) throw std::runtime_error("native delegation requires a single table scan");
+    auto &scan = at<Scan>(plan.get());
+    if (scan.callbacks.scan == original)
+        throw std::runtime_error("optimizer left a native delegation marker unresolved");
+    if (scan.names != storage.names || scan.returned != storage.types)
+        throw std::runtime_error("native delegation changed the storage schema");
+    return plan;
+}
+
+Value physical_literal(Module &m, uint64_t tag, std::string_view raw) {
+    return literal(m, tag, raw);
 }
 
 std::shared_ptr<void> make_operator_binder(void *client) {
@@ -1401,19 +2228,25 @@ void publish_planning(Module &m) {
     if (!state->pre_bind.empty() && !has_statement_parser(m))
         m.skip(m.name, "pre-bind observers require supported SELECT expressions");
     if (!state->bound.empty() || !state->before.empty() || !state->after.empty())
-        m.skip(m.name, "planner and optimizer hooks support projections, filters, joins, aggregates and "
-                       "ordering over scans, VALUES or dummy inputs with supported expressions");
+        m.skip(m.name, "planner and optimizer hooks require supported expressions and plans over scans, VALUES, "
+                       "joins, aggregates, windows, set operations, materialized CTEs or scalar subqueries");
     add_hook(m, "planning", [&m, state](const Text &action, const Text &key, const Text &payload) -> std::optional<Text> {
         if (action == "pre_bind" && key == "query") {
+            remember_operator_query(m, payload);
             pre_bind(m, *state, payload);
             return {};
         }
         if (action == "sql_value" && payload.empty()) return sql_value(m, *state, key);
-        if (key != "projection") return {};
+        if (action == "physical") return run_physical(m, key, payload);
         bool post = action == "post_bind";
         if (!post && action != "pre_optimize" && action != "optimize") return {};
         auto &callbacks = post ? state->bound : action == "pre_optimize" ? state->before : state->after;
         if (callbacks.empty()) return {};
+        if (key == "unsupported") {
+            trace(m, action, "unsupported", payload);
+            return {};
+        }
+        if (key != "projection") return {};
         std::optional<Context> local;
         auto observer = profile_context(m);
         auto &context = observer ? *observer : local.emplace(m, Context::Role::bind);
@@ -1421,18 +2254,27 @@ void publish_planning(Module &m) {
         Optimizer optimizer{context.client(), binder.get()};
         // Destructors of replacement expressions may still borrow the client
         // and binder, including when a later callback rejects the statement.
+        auto scope = operator_query_scope(m, context.client(), action);
         Plan plan(m, payload);
         binder->global->next_table = plan.next_table;
+        size_t index = 0;
         for (auto &callback : callbacks) {
+            trace(m, action, "callback", std::to_string(index++));
             Input input{context.client(), post ? static_cast<void *>(binder.get()) : &optimizer, callback.info.get()};
             if (post) reinterpret_cast<void (*)(Input &, Bound &)>(callback.call)(input, plan.statement);
             else reinterpret_cast<void (*)(Input &, Owned &)>(callback.call)(input, plan.statement.plan);
             if (!plan.statement.plan) unsupported();
         }
         binder->global->properties.check();
-        auto result = plan.result();
-        if (result == payload) return {};
-        return result;
+        try {
+            auto result = plan.result(m, context.client());
+            if (result == payload) return {};
+            trace(m, action, "rewrite", "accepted");
+            return result;
+        } catch (...) {
+            trace(m, action, "rewrite", "rejected");
+            throw;
+        }
     });
 }
 }

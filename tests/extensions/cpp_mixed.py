@@ -14,6 +14,10 @@ def checks(binary, bridge, parent, adapter, fixtures):
         path = fixtures / (name + ".duckdb_extension")
         return f"{bridge}=capi:{adapter}={path};{parent}"
 
+    factory = fixtures / "duck_factory.duckdb_extension"
+    cli(binary, f"{bridge}=capi:{adapter}={factory}")("select factory_checked()", [(True,)])
+    cli(binary, package("duck_factory"))("select 1", error="private DuckDB factory operations are unavailable")
+
     # A C dependency can register only SQL macros. Its initializer needs
     # the same host as the C++ parent, including extraction during load.
     with patch.dict(os.environ, ICEBLOOD_TEST_MACRO_ONLY="1"):

@@ -109,6 +109,7 @@ template<bool patch> void file_reads() {
         auto used = method<Bytes>(db, 13);
         auto limit = method<Bytes>(db, 14)(db);
         auto pool = method<void *(*)(void *)>(db, 36)(db);
+        assert(at<std::shared_ptr<void>>(module.db, patch ? 1208 : 1152).get() == pool);
         assert(pool && method<Bytes>(pool, 2)(pool) == limit);
         assert(at<std::atomic<uint64_t>>(pool, 80) == limit);
         auto &file_charge = at<std::atomic<int64_t>>(pool, 256 + 13 * 8);

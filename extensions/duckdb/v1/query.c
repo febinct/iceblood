@@ -155,13 +155,14 @@ duckdb_state ib_duck_sql(const ib_host *host, const char *sql, ib_duck_kind kind
     r.internal_data = d;
     /* A failed query is recoverable by the caller. Keep its diagnostic
        separate from the active scalar, aggregate, bind or init callback. */
-    char *previous = ib_duck_enter(d->error);
+    ib_duck_scope previous = ib_duck_enter(d->error, NULL);
     d->kind = kind;
     if (failure) ib_duck_error(failure);
     else execute(d, host, sql, count, params, describe);
     bool ok = ib_duck_leave(previous);
     if (!ok) r.deprecated_error_message = d->error;
     else {
+        if (!describe) ib_duck_executed(host);
         r.deprecated_column_count = column_count(&r);
         r.deprecated_row_count = row_count(&r);
         r.deprecated_rows_changed = rows_changed(&r);
@@ -183,7 +184,7 @@ static duckdb_data_chunk result_get_chunk(duckdb_result r, idx_t index) {
     idx_t start = index * IB_DUCK_VECTOR_SIZE;
     idx_t count = d->data.count - start;
     if (count > IB_DUCK_VECTOR_SIZE) count = IB_DUCK_VECTOR_SIZE;
-    char *previous = ib_duck_enter(d->error);
+    ib_duck_scope previous = ib_duck_enter(d->error, NULL);
     duckdb_data_chunk chunk = ib_duck_query_chunk(&d->data, d->types, start, count);
     if (!chunk) ib_duck_error("could not convert Iceblood query chunk");
     if (!ib_duck_leave(previous)) {
