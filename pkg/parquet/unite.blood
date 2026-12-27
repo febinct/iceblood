@@ -33,25 +33,25 @@ priv struct Found {
 /// One table with the strings of `given`, and what the numbers in each of those became, in which an empty
 /// list says that they are as they were. The strings are in the order of the tables and of those within, unless `any_order`
 /// allows [[unite_by_share]], which is faster for many strings.
-pub fn StrTable.unite(move given: Vec<StrTable>, any_order: bool = false) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } { unite_all(move given, any_order, false) }
+pub fn StrTable.unite(move given: Vec<StrTable>, any_order: bool = false, maps: Option<[std.ReadMap]> = .None) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } { unite_all(move given, any_order, false, maps) }
 
 /// [[StrTable.unite]] in any order and for many strings without slots, which [[StrTable.index]] adds if somebody looks for strings.
-pub fn StrTable.unite_bare(move given: Vec<StrTable>) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } { unite_all(move given, true, true) }
+pub fn StrTable.unite_bare(move given: Vec<StrTable>, maps: Option<[std.ReadMap]> = .None) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } { unite_all(move given, true, true, maps) }
 
-priv fn unite_all(move given: Vec<StrTable>, any_order: bool, bare: bool) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } {
+priv fn unite_all(move given: Vec<StrTable>, any_order: bool, bare: bool, maps: Option<[std.ReadMap]>) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } {
     let ts: Vec<StrTable> = move given
     if ts.len() == 0 { return (StrTable.new(), []) }
     // String `i` of table `k` is number `from[k] + i` of them all.
     let from: Vec<u64> = starts_of(ts)
     let n: u64 = from[ts.len()]
-    if !ts[0].repeats && !ts[0].bare && ts[0].places.len() == 0 && n - ts[0].len() < std.num.max(UNITE_ALONE, ts[0].len() / ALONE_A_PART) { return unite_alone(move ts) }
+    if !ts[0].repeats && !ts[0].bare && ts[0].places.len() == 0 && n - ts[0].len() < std.num.max(UNITE_ALONE, ts[0].len() / ALONE_A_PART) { return unite_alone(move ts, maps) }
     if any_order && by_share_pays(ts, n) && (has_splits(ts) || ts[0].len() < n - n / GROWN_BY) { return unite_by_share(move ts, n, bare) }
-    flatten_all(mut ts)
+    flatten_all(mut ts, maps)
     let l = layout_of(n)
     let (size, stretch): (u64, u64) = (l.size, l.stretch)
     let every: Vec<u64> = [k for k in 0..ts.len()]
     let hashed: Vec<Hashed> = std.tasks.par_map<u64, Hashed>(every, |k: u64| -> Hashed { hashed_of(ts[k], size, stretch) })
-    let found: Vec<Found> = find_all(ts, hashed, from, l)
+    let found: Vec<Found> = find_all(ts, hashed, from, l, maps)
     let some: bool = found.any(|f: Found| -> bool { f.again.len() > 0 })
     // For a string that repeats another, which. Then the number that each got.
     let now: Vec<u64> = if some { firsts_of(found, n) } else { [] }
@@ -64,7 +64,7 @@ priv fn unite_all(move given: Vec<StrTable>, any_order: bool, bare: bool) -> (St
         out = new_ones(ts, from, now)
     } else { out = joined(ts) }
     if some { number_all(mut now) }
-    let maps: Vec<Vec<i64>> = std.tasks.par_map<u64, Vec<i64>>(every, |k: u64| -> Vec<i64> {
+    let remaps: Vec<Vec<i64>> = std.tasks.par_map<u64, Vec<i64>>(every, |k: u64| -> Vec<i64> {
         if k == 0 && first_stays { [] } else if some { [x.to_i64() for x in now[from[k]..from[k + 1]]] } else { [i.to_i64() for i in from[k]..from[k + 1]] }
     })
     out.kept = out.ends.len()
@@ -79,7 +79,7 @@ priv fn unite_all(move given: Vec<StrTable>, any_order: bool, bare: bool) -> (St
     out.slots = Vec.filled<u64>(size, 0)
     std.tasks.par_for_chunks_mut<u64>(mut out.slots.slice_mut(0, size), stretch, |p: u64, mut to: [u64]| { put_share(found[p].slots, now, mut to) })
     for f in found { for i in f.over { put_over(mut out, if some { now[i] } else { i }) } }
-    (move out, move maps)
+    (move out, move remaps)
 }
 
 /// From how many strings on [[unite_by_share]] pays, and up to what mean length.
@@ -97,8 +97,8 @@ priv fn from_bytes(ts: Vec<StrTable>) -> u64 {
 
 priv fn has_splits(ts: Vec<StrTable>) -> bool { ts.any(|t: StrTable| -> bool { !t.is_flat() }) }
 
-priv fn flatten_all(mut ts: Vec<StrTable>) needs { std.tasks.Tasks } {
-    if has_splits(ts) { std.tasks.par_for_chunks_mut<StrTable>(mut ts.slice_mut(0, ts.len()), 1, |_k: u64, mut some: [StrTable]| { some[0].flatten() }) }
+priv fn flatten_all(mut ts: Vec<StrTable>, maps: Option<[std.ReadMap]> = .None) needs { std.tasks.Tasks } {
+    if has_splits(ts) { std.tasks.par_for_chunks_mut<StrTable>(mut ts.slice_mut(0, ts.len()), 1, |_k: u64, mut some: [StrTable]| { some[0].flatten(maps) }) }
 }
 
 /// The strings of one table partitioned by share, so that a share's are next to each other.
@@ -153,6 +153,7 @@ priv fn take_splits(mut ts: Vec<StrTable>, shares: u64) -> Vec<Lot> {
         }
         ts[k].open = []
         ts[k].splits = []
+        ts[k].mapped_spans = []
     }
     out
 }
@@ -543,7 +544,7 @@ priv fn Shared.text(f: Shared, id: u64) -> [u8] from { f } { f.bytes[if id == 0 
 /// Maps the string ids of each table in `ts` to ids that are equal exactly for equal strings. The ids aren't dense and there is no
 /// table for them, which is enough to count distinct values, and spares copying the strings. An id is the place of a string among those
 /// of all tables.
-pub fn StrTable.identify(ts: Vec<StrTable>) -> Vec<Vec<i64>> needs { std.tasks.Tasks } {
+pub fn StrTable.identify(ts: Vec<StrTable>, maps: Option<[std.ReadMap]> = .None) -> Vec<Vec<i64>> needs { std.tasks.Tasks } {
     if ts.len() == 0 { return [] }
     let from: Vec<u64> = starts_of(ts)
     let n: u64 = from[ts.len()]
@@ -551,13 +552,13 @@ pub fn StrTable.identify(ts: Vec<StrTable>) -> Vec<Vec<i64>> needs { std.tasks.T
     if has_splits(ts) && by_share_pays(ts, n) { return ids_by_share(ts, from, n) }
     if ts.any(|t: StrTable| -> bool { !t.is_flat() && !t.holds }) {
         let flat: Vec<StrTable> = ts.clone()
-        flatten_all(mut flat)
-        return StrTable.identify(flat)
+        flatten_all(mut flat, maps)
+        return StrTable.identify(flat, maps)
     }
     let l = layout_of(n)
     let every: Vec<u64> = [k for k in 0..ts.len()]
     let hashed: Vec<Hashed> = std.tasks.par_map<u64, Hashed>(every, |k: u64| -> Hashed { hashed_of(ts[k], l.size, l.stretch) })
-    let found: Vec<Found> = find_all(ts, hashed, from, l)
+    let found: Vec<Found> = find_all(ts, hashed, from, l, maps)
     std.tasks.par_map<u64, Vec<i64>>(every, |k: u64| -> Vec<i64> {
         let ids: Vec<i64> = [i.to_i64() for i in from[k]..from[k + 1]]
         for f in found { put_ids(f.again, from[k], mut ids) }
@@ -567,11 +568,11 @@ pub fn StrTable.identify(ts: Vec<StrTable>) -> Vec<Vec<i64>> needs { std.tasks.T
 
 /// [[StrTable.identify]] for tables that nobody reads any more, with any ids, which are found faster for many strings. The strings are freed on the
 /// way.
-pub fn StrTable.tell_apart(move given: Vec<StrTable>) -> Vec<Vec<i64>> needs { std.tasks.Tasks } {
+pub fn StrTable.tell_apart(move given: Vec<StrTable>, maps: Option<[std.ReadMap]> = .None) -> Vec<Vec<i64>> needs { std.tasks.Tasks } {
     let ts: Vec<StrTable> = move given
     let n: u64 = 0
     for t in ts { n += t.len() }
-    if ts.len() == 0 || !by_share_pays(ts, n) { return StrTable.identify(ts) }
+    if ts.len() == 0 || !by_share_pays(ts, n) { return StrTable.identify(ts, maps) }
     let l = layout_for(ts, n)
     let sizes: Vec<u64> = [t.len() for t in ts]
     let every: Vec<u64> = [k for k in 0..ts.len()]
@@ -613,17 +614,17 @@ priv fn layout_for(ts: Vec<StrTable>, n: u64) -> Layout {
     Layout { size: size, shares: SPLITS, stretch: size / SPLITS }
 }
 
-priv fn find_all(ts: Vec<StrTable>, hashed: Vec<Hashed>, from: Vec<u64>, l: Layout) -> Vec<Found> needs { std.tasks.Tasks } {
+priv fn find_all(ts: Vec<StrTable>, hashed: Vec<Hashed>, from: Vec<u64>, l: Layout, maps: Option<[std.ReadMap]>) -> Vec<Found> needs { std.tasks.Tasks } {
     let parts: Vec<u64> = [p for p in 0..l.shares]
-    std.tasks.par_map<u64, Found>(parts, |p: u64| -> Found { find_share(ts, hashed, from, l.size, l.stretch, p) })
+    std.tasks.par_map<u64, Found>(parts, |p: u64| -> Found { find_share(ts, hashed, from, l.size, l.stretch, p, maps) })
 }
 
 /// [[StrTable.unite]], but equal strings of different tables may keep different numbers if nearly all are new anyway.
 /// The result is only to read strings from.
-pub fn StrTable.line_up(move given: Vec<StrTable>) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } {
+pub fn StrTable.line_up(move given: Vec<StrTable>, maps: Option<[std.ReadMap]> = .None) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } {
     let ts: Vec<StrTable> = move given
-    if ts.len() == 0 || ts.any(|t: StrTable| -> bool { !t.repeats && t.len() > UNITE_ALONE }) || !ts.any(|t: StrTable| -> bool { t.repeats }) { return StrTable.unite(move ts) }
-    StrTable.put_in_line(move ts)
+    if ts.len() == 0 || ts.any(|t: StrTable| -> bool { !t.repeats && t.len() > UNITE_ALONE }) || !ts.any(|t: StrTable| -> bool { t.repeats }) { return StrTable.unite(move ts, false, maps) }
+    StrTable.put_in_line(move ts, maps)
 }
 
 /// The strings of all tables in one, without a look for repeated ones.
@@ -653,14 +654,14 @@ priv fn joined(ts: Vec<StrTable>) -> StrTable needs { std.tasks.Tasks } {
 }
 
 /// [[StrTable.line_up]] without a look at how many strings are new.
-pub fn StrTable.put_in_line(move given: Vec<StrTable>) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } {
+pub fn StrTable.put_in_line(move given: Vec<StrTable>, maps: Option<[std.ReadMap]> = .None) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } {
     let ts: Vec<StrTable> = move given
-    flatten_all(mut ts)
+    flatten_all(mut ts, maps)
     let from: Vec<u64> = starts_of(ts)
     let out: StrTable = joined(ts)
     let every: Vec<u64> = [k for k in 0..ts.len()]
-    let maps: Vec<Vec<i64>> = std.tasks.par_map<u64, Vec<i64>>(every, |k: u64| -> Vec<i64> { if k == 0 { [] } else { [i.to_i64() for i in from[k]..from[k + 1]] } })
-    (move out, move maps)
+    let remaps: Vec<Vec<i64>> = std.tasks.par_map<u64, Vec<i64>>(every, |k: u64| -> Vec<i64> { if k == 0 { [] } else { [i.to_i64() for i in from[k]..from[k + 1]] } })
+    (move out, move remaps)
 }
 
 /// The strings of a table that [[StrTable.put_in_line]] made, once each, and what every number became.
@@ -704,17 +705,17 @@ priv fn copy_to(mut to: [u8], at: u64, xs: [u8]) requires at + xs.len() <= to.le
 @overflow(wrap)
 priv fn copy_shifted(mut to: [u64], at: u64, xs: [u64], more: u64) requires at + xs.len() <= to.len() { for i in 0..xs.len() { to[at + i] = xs[i] + more } }
 
-priv fn unite_alone(move given: Vec<StrTable>) -> (StrTable, Vec<Vec<i64>>) {
+priv fn unite_alone(move given: Vec<StrTable>, maps: Option<[std.ReadMap]>) -> (StrTable, Vec<Vec<i64>>) {
     let ts: Vec<StrTable> = move given
     let out: StrTable = std.mem.replace<StrTable>(mut ts[0], StrTable.gone())
-    let maps: Vec<Vec<i64>> = [[]]
+    let maps_out: Vec<Vec<i64>> = [[]]
     for k in 1..ts.len() {
         let m: Vec<i64> = []
         let every: Vec<u64> = [i for i in 0..ts[k].len()]
-        out.intern_from(ts[k], every, mut m)
-        maps.push(move m)
+        out.intern_from(ts[k], every, mut m, maps)
+        maps_out.push(move m)
     }
-    (move out, move maps)
+    (move out, move maps_out)
 }
 
 /// The share that hash `h` is in: which stretch of the slots it starts looking in.
@@ -798,9 +799,9 @@ priv fn table_with(from: Vec<u64>, i: u64) -> u64 {
     base
 }
 
-priv fn string_at(ts: Vec<StrTable>, from: Vec<u64>, i: u64) -> [u8] from { ts } {
+priv fn string_at(ts: Vec<StrTable>, from: Vec<u64>, i: u64, maps: Option<[std.ReadMap]>) -> [u8] from { ts, maps } {
     let k: u64 = table_with(from, i)
-    ts[k].at(i - from[k])
+    ts[k].at_mapped(maps, i - from[k])
 }
 
 /// What is known of the next strings of a share, of which there are [[AHEAD]]: an array's type takes no constant.
@@ -859,7 +860,7 @@ priv fn Ahead.look(mut a: Ahead, ts: Vec<StrTable>, from: Vec<u64>, slots: Vec<u
 
 /// [[Ahead.look]] where strings are in pages too, with their lengths before them.
 @overflow(wrap)
-priv fn Ahead.look_in_pages(mut a: Ahead, ts: Vec<StrTable>, from: Vec<u64>, slots: Vec<u64>, shift: u64, t: StrTable, next: [u64]) {
+priv fn Ahead.look_in_pages(mut a: Ahead, ts: Vec<StrTable>, from: Vec<u64>, slots: Vec<u64>, shift: u64, t: StrTable, next: [u64], maps: Option<[std.ReadMap]>) {
     let mask: u64 = slots.len() - 1
     let n: u64 = 0
     for i in 0..next.len() {
@@ -879,13 +880,13 @@ priv fn Ahead.look_in_pages(mut a: Ahead, ts: Vec<StrTable>, from: Vec<u64>, slo
     }
     for j in 0..n {
         a.here[j] = here[j] & PLACE_MASK
-        a.here_end[j] = a.here[j] + t.length_at(next[a.at[j]] & 0xffff_ffff, here[j])
+        a.here_end[j] = a.here[j] + t.length_at(next[a.at[j]] & 0xffff_ffff, here[j], maps)
         a.there[j] = there[j] & PLACE_MASK
-        a.there_end[j] = a.there[j] + ts[a.tab[j]].length_at(a.other[j] - from[a.tab[j]], there[j])
+        a.there_end[j] = a.there[j] + ts[a.tab[j]].length_at(a.other[j] - from[a.tab[j]], there[j], maps)
     }
     for j in 0..n {
         if a.here_end[j] - a.here[j] != a.there_end[j] - a.there[j] { continue }
-        if std.slice.eq<u8>(ts[a.tab[j]].buffer(there[j] >> PLACE_BITS)[a.there[j]..a.there_end[j]], t.buffer(here[j] >> PLACE_BITS)[a.here[j]..a.here_end[j]]) { a.same[a.at[j]] = a.other[j] }
+        if std.slice.eq<u8>(ts[a.tab[j]].buffer(there[j] >> PLACE_BITS, maps)[a.there[j]..a.there_end[j]], t.buffer(here[j] >> PLACE_BITS, maps)[a.here[j]..a.here_end[j]]) { a.same[a.at[j]] = a.other[j] }
     }
 }
 
@@ -899,13 +900,13 @@ priv fn StrTable.spot(t: StrTable, i: u64) -> u64 {
 /// The length of string `i`, which is at `spot`.
 @inline
 @overflow(wrap)
-priv fn StrTable.length_at(t: StrTable, i: u64, spot: u64) -> u64 {
-    if i < t.ends.len() { t.ends[i] - spot } else { std.bytes.load_u32_le(t.buffer(spot >> PLACE_BITS), (spot & PLACE_MASK) - 4).to_u64() }
+priv fn StrTable.length_at(t: StrTable, i: u64, spot: u64, maps: Option<[std.ReadMap]>) -> u64 {
+    if i < t.ends.len() { t.ends[i] - spot } else { std.bytes.load_u32_le(t.buffer(spot >> PLACE_BITS, maps), (spot & PLACE_MASK) - 4).to_u64() }
 }
 
 /// Looks for each string of share `p` among those before it.
 @overflow(wrap)
-priv fn find_share(ts: Vec<StrTable>, hashed: Vec<Hashed>, from: Vec<u64>, size: u64, stretch: u64, p: u64) -> Found {
+priv fn find_share(ts: Vec<StrTable>, hashed: Vec<Hashed>, from: Vec<u64>, size: u64, stretch: u64, p: u64, maps: Option<[std.ReadMap]>) -> Found {
     let f = Found { slots: Vec.filled<u64>(stretch, FREE), over: [], again: [] }
     let shift: u64 = shift_for(size)
     let held: bool = has_splits(ts)
@@ -914,14 +915,14 @@ priv fn find_share(ts: Vec<StrTable>, hashed: Vec<Hashed>, from: Vec<u64>, size:
         let x: view Hashed = hashed[k]
         for o in x.starts[p]..x.starts[p + 1] {
             let place: u64 = (o - x.starts[p]) % AHEAD
-            if place == 0 { if held { next.look_in_pages(ts, from, f.slots, shift, ts[k], x.order[o..std.num.min(o + AHEAD, x.starts[p + 1])]) } else { next.look(ts, from, f.slots, shift, ts[k], x.order[o..std.num.min(o + AHEAD, x.starts[p + 1])]) } }
+            if place == 0 { if held { next.look_in_pages(ts, from, f.slots, shift, ts[k], x.order[o..std.num.min(o + AHEAD, x.starts[p + 1])], maps) } else { next.look(ts, from, f.slots, shift, ts[k], x.order[o..std.num.min(o + AHEAD, x.starts[p + 1])]) } }
             let h: u64 = x.order[o]
             let i: u64 = h & 0xffff_ffff
             let at: u64 = (h >> shift) & (stretch - 1)
             let first: Option<u64> = .None
             while at < stretch && f.slots[at] != FREE {
                 let e: u64 = f.slots[at]
-                if (e ^ h) >> 32 == 0 && ((e & 0xffff_ffff) == next.same[place] || std.slice.eq<u8>(string_at(ts, from, e & 0xffff_ffff), ts[k].at(i))) {
+                if (e ^ h) >> 32 == 0 && ((e & 0xffff_ffff) == next.same[place] || std.slice.eq<u8>(string_at(ts, from, e & 0xffff_ffff, maps), ts[k].at_mapped(maps, i))) {
                     first = .Some(e & 0xffff_ffff)
                     break
                 }
@@ -931,7 +932,7 @@ priv fn find_share(ts: Vec<StrTable>, hashed: Vec<Hashed>, from: Vec<u64>, size:
                 f.slots[at] = (h & 0xffff_ffff_0000_0000) | (from[k] + i)
                 continue
             }
-            if first is .None { for e in f.over { if std.slice.eq<u8>(string_at(ts, from, e), ts[k].at(i)) { first = .Some(e) } } }
+            if first is .None { for e in f.over { if std.slice.eq<u8>(string_at(ts, from, e, maps), ts[k].at_mapped(maps, i)) { first = .Some(e) } } }
             if first is .Some(e) { f.again.push((from[k] + i, e)) } else { f.over.push(from[k] + i) }
         }
     }
