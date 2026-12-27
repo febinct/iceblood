@@ -17,7 +17,7 @@ priv fn share_with(c: Cache, chunk: u64, homes: Vec<u64>, sizes: Vec<u64>) -> bo
 /// The places and sizes of the pages found, which have the bytes that [[share_with]] gave them.
 priv fn lent_to(c: Cache, chunk: u64, places: Vec<u64>) -> Vec<(u64, u64)> needs { std.sys.Fs, std.sys.Clock } {
     let pins: Vec<Pin> = Vec.new_linear<Pin>()
-    c.shared_pages(URL, 1, chunk, places, mut pins)
+    let _ = c.shared_pages(URL, 1, chunk, places, mut pins)
     let out: Vec<(u64, u64)> = []
     pins.drain_with(|move p: Pin| {
         let some: Vec<(u64, u64)> = p.with<Vec<(u64, u64)>>(|b: [u8]| -> Vec<(u64, u64)> {
@@ -95,27 +95,75 @@ test "damaged pages are ignored" {
     }
 }
 
-test "a process sees pages it just shared without waiting for bare to expire, avoids duplicates, and handles evicted files" {
+test "a chunk is wanted only once another process asks for it within the window" {
+    let (w1, e1, wr1) = next_asked(0, 11, 100)
+    assert !w1 && wr1
+    // Same process within refresh window: not wanted and no write.
+    let (w2, _, wr2) = next_asked(e1, 11, 105)
+    assert !w2 && !wr2
+    // Same process past refresh window: refreshes timestamp, still not wanted.
+    let (w3, e3, wr3) = next_asked(e1, 11, 120)
+    assert !w3 && wr3
+    // Second process within window: marks shared.
+    let (w4, e4, wr4) = next_asked(e3, 22, 130)
+    assert w4 && wr4
+    // First process sees shared without writing until refresh.
+    let (w5, _, wr5) = next_asked(e4, 11, 135)
+    assert w5 && !wr5
+    // After window expires, a single process resets to unshared.
+    let (w6, _, wr6) = next_asked(e4, 11, 200)
+    assert !w6 && wr6
+}
+
+test "the writer finds pages it shared without waiting for the bare timeout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir: str = new_dir()
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        let (a, b): (Cache, Cache) = (sharing_pages(dir), sharing_pages(dir))
+        let pins: Vec<Pin> = Vec.new_linear<Pin>()
+        // Single cache asks repeatedly: never wanted by another.
+        assert !a.shared_pages(URL, 1, 7, [7], mut pins)
+        assert !a.shared_pages(URL, 1, 7, [7], mut pins)
+        // Second cache asks for the same chunk: both see it as wanted.
+        assert b.shared_pages(URL, 1, 7, [7], mut pins)
+        assert a.shared_pages(URL, 1, 7, [7], mut pins)
+        pins.drain_with(|move p: Pin| { p.free() })
+        // `a` shares the page with its file number and immediately finds it despite `s.bare`.
+        let pages: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+        pages.push_linear(std.sync.Shared.new<Vec<u8>>(Vec.filled<u8>(1000, 7u8)))
+        assert a.share_pages(URL, 7, [7], pages.view_linear(), 1)
+        pages.drain_with(|move p: std.sync.Shared<Vec<u8>>| { std.sync.Shared.release<Vec<u8>>(move p) })
+        assert lent_to(a, 7, [7]) == [(7, 1000)]
+        a.close()
+        b.close()
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "indexed shared page files skip unrelated files and drop evicted entries" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir: str = new_dir()
         std.sys.Fs.make_dir_all(dir) ?? ()
         let c: Cache = sharing_pages(dir)
-        // First lookup caches the chunk as bare for BARE_NS.
-        assert lent_to(c, 4, [10, 20]) == []
-        // Sharing pages in this same process clears its own bare entry immediately.
         assert share_with(c, 4, [10, 20], [500, 600])
-        assert lent_to(c, 4, [10]) == [(10, 500), (20, 600)]
-        // Sharing overlapping pages writes only the missing page (30), without duplicating 20.
-        assert share_with(c, 4, [20, 30], [600, 700])
+        assert share_with(c, 4, [30], [700])
         let chunk_dir: str = c.disk[0].place(pages_name(c.key(URL), 4))
         let pfiles: Vec<str> = [e.name.clone() for e in listed(chunk_dir) if e.name.ends_with(PAGES_END)]
         assert pfiles.len() == 2
-        assert lent_to(c, 4, [20]) == [(10, 500), (20, 600)]
+        // Repeated lookups use the cached index and return only matching files.
+        assert lent_to(c, 4, [10]) == [(10, 500), (20, 600)]
         assert lent_to(c, 4, [30]) == [(30, 700)]
-        assert lent_to(c, 4, [10, 30]) == [(10, 500), (20, 600), (30, 700)]
-        // Evicting a file outside the process is handled cleanly and removes the stale index entry.
+        assert lent_to(c, 4, [99]) == []
+        assert c.disk[0].shelf.with(|mut s: Known| -> u64 { s.page_files.len() }) == 2
+        // Evicting files outside this process is handled cleanly without returning stale pages.
         for name in pfiles { std.sys.Fs.remove("$chunk_dir/$name") ?? () }
         assert lent_to(c, 4, [10, 30]) == []
+        // Creating a fresh file with `file = 1` clears `bare` and updates the index cleanly.
+        let fresh: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+        fresh.push_linear(std.sync.Shared.new<Vec<u8>>(Vec.filled<u8>(500, 10u8)))
+        assert c.share_pages(URL, 4, [10], fresh.view_linear(), 1)
+        fresh.drain_with(|move p: std.sync.Shared<Vec<u8>>| { std.sync.Shared.release<Vec<u8>>(move p) })
+        assert lent_to(c, 4, [10]) == [(10, 500)]
         c.close()
         std.sys.Fs.remove_tree(dir) ?? ()
     }

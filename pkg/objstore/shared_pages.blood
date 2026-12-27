@@ -42,6 +42,86 @@ priv struct PageFile {
     priv touched: u64,
 }
 
+/// Shared table in `/dev/shm` recording which engine last asked for a chunk, and whether another did within [[ASKED_WINDOW_S]].
+priv const ASKED_FILE: str = "asked"
+priv const ASKED_SLOTS: u64 = 16_384
+priv const ASKED_SHARED: u64 = 1u64 << 63
+priv const ASKED_WINDOW_S: u64 = 60
+priv const ASKED_REFRESH_S: u64 = 15
+/// How often to re-read `count` and `more` once shared memory is known to have no room for pages.
+priv const FULL_HEAR_NS: u64 = 500_000_000
+
+priv struct Asked {
+    priv id: u32,
+    priv files: Vec<Shared<std.os.Fd>>,
+    priv heard: u64,
+}
+
+priv fn new_asked() -> Asked { Asked { id: 0, files: Vec.new_linear<Shared<std.os.Fd>>(), heard: 0 } }
+
+priv fn close_asked(move a: Asked) needs { std.sys.Fs } {
+    let Asked { files, .. } = move a
+    files.drain_with(|move f: Shared<std.os.Fd>| { release_file(move f) })
+}
+
+/// Computes the next `asked` slot for engine `id` at wall second `now_s`: `(wanted_by_others, next_entry, should_write)`.
+priv fn next_asked(entry: u64, id: u32, now_s: u64) -> (bool, u64, bool) {
+    let old_id: u32 = (entry & 0xffff_ffff).to_u32()
+    let old_s: u64 = (entry >> 32) & 0x7fff_ffff
+    let was_shared: bool = (entry & ASKED_SHARED) != 0
+    let age: u64 = if now_s >= old_s { now_s - old_s } else { 0 }
+    let fresh: bool = old_id != 0 && age <= ASKED_WINDOW_S
+    let stamp: u64 = ((now_s & 0x7fff_ffff) << 32) | id.to_u64()
+    if !fresh { return (false, stamp, true) }
+    if was_shared { return (true, ASKED_SHARED | stamp, age >= ASKED_REFRESH_S) }
+    if old_id != id { return (true, ASKED_SHARED | stamp, true) }
+    (false, stamp, age >= ASKED_REFRESH_S)
+}
+
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() & 0x7fff_ffff }
+}
+
+priv fn chunk_slot(salt: str, keyed: str, chunk: u64) -> u64 {
+    std.hash.xxh64(std.bytes.of_str("$salt\n$keyed\0$chunk"), 0) % ASKED_SLOTS
+}
+
+/// Opens `$dir/asked` lazily and returns `(id, fd)` for this cache.
+priv fn Cache.asked_file(c: Cache) -> Option<(u32, Shared<std.os.Fd>)> needs { std.sys.Fs } {
+    let dir: str = c.disk[0].dir
+    c.asked.with(|mut a: Asked| -> Option<(u32, Shared<std.os.Fd>)> {
+        if a.id == 0 {
+            let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+            let h: u64 = std.hash.xxh64(std.bytes.of_str("$pid $nonce"), 0)
+            a.id = (h & 0xffff_ffff).to_u32() | 1
+        }
+        if a.files.len_linear() == 0 {
+            let fd: std.os.Fd = std.sys.Fs.open("$dir/$ASKED_FILE", .ReadWriteCreate) catch { std.sys.IoError { .. } => return .None }
+            a.files.push_linear(Shared.new<std.os.Fd>(move fd))
+        }
+        .Some((a.id, a.files[0].share()))
+    })
+}
+
+/// Records that this process asked for `(keyed, chunk)` and returns whether another process has also asked for it lately.
+priv fn Cache.note_chunk(c: Cache, keyed: str, chunk: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((id, file)) = c.asked_file() else { return false }
+    let slot: u64 = chunk_slot(c.disk[0].salt, keyed, chunk)
+    let off: u64 = slot * 8
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: u64 = file.with(|fd: std.os.Fd| -> u64 { std.sys.Fs.read_at(fd, off, 8, mut b) catch { std.sys.IoError { .. } => 0 } })
+    let entry: u64 = if got == 8 { std.bytes.load_u64_le(b.view_of(), 0) } else { 0 }
+    let (wanted, next, write): (bool, u64, bool) = next_asked(entry, id, wall_seconds())
+    if write {
+        let out: Vec<u8> = []
+        push_u64(mut out, next)
+        let _ = file.with(|fd: std.os.Fd| -> u64 { std.sys.Fs.write_at(fd, off, out) catch { std.sys.IoError { .. } => 0 } })
+    }
+    release_file(move file)
+    wanted
+}
+
 /// A column chunk, by the number of its file in this process and its place in it.
 @derive(Copy, Eq, Hash)
 priv struct ChunkPlace {
@@ -52,67 +132,87 @@ priv struct ChunkPlace {
 /// Whether pages can be shared at all.
 pub fn Cache.shares_pages(c: Cache) -> bool { c.disk.len() > 0 && c.disk[0].shared }
 
+/// Whether shared memory may still have room for pages, or enough time has passed to check again.
+pub fn Cache.has_shared_room(c: Cache) -> bool needs { std.sys.Clock } {
+    if !c.shares_pages() { return false }
+    let d: view Disk = c.disk[0]
+    if d.shelf.with(|mut s: Known| -> bool { s.full > 0 }) { return false }
+    if d.held_bytes() + room_of(SHARED_PAGE, true) <= most_with_pages(d.most()) { return true }
+    let now: u64 = std.sys.Clock.now()
+    c.asked.with(|mut a: Asked| -> bool { now >= a.heard + FULL_HEAR_NS })
+}
+
 /// The name of what holds the pages of the column chunk at `chunk` of `url`.
 priv fn pages_name(url: str, chunk: u64) -> str { "$url\0pages $chunk" }
 
+/// Plans how [[Cache.shared_pages]] handles each `-p` file under one lock: 0 = uncached, 1 = skip, 2 = map, 3 = map and refresh mtime.
+priv fn plan_page_files(d: Disk, paths: Vec<str>, places: Vec<u64>, now: u64) -> Vec<u8> {
+    d.shelf.with(|mut s: Known| -> Vec<u8> {
+        let plan: Vec<u8> = []
+        for path in paths {
+            let (code, refresh): (u8, Option<Vec<u64>>) = match s.page_files.get_view(path) {
+                .None => (0u8, .None)
+                .Some(pf) => {
+                    if !pf.homes.any(|h: u64| -> bool { places.contains(h) }) { (1u8, .None) } else if now >= pf.touched + TOUCH_NS { (3u8, .Some(pf.homes.clone())) } else { (2u8, .None) }
+                }
+            }
+            if move refresh is .Some(homes) { s.page_files.insert(path.clone(), PageFile { homes: move homes, touched: now }) }
+            plan.push(code)
+        }
+        plan
+    })
+}
+
 /// Maps the shared pages of the column chunk at `chunk` of `url`, those files that have one of `places`. [[pages_in]] says what a map holds.
-/// `file` is the number of `url` in this process.
-pub fn Cache.shared_pages(c: Cache, url: str, file: u64, chunk: u64, places: Vec<u64>, mut out: Vec<Pin>) needs { std.sys.Fs, std.sys.Clock } {
-    if !c.shares_pages() || places.len() == 0 { return }
+/// `file` is the number of `url` in this process. Returns whether another process has also asked for this chunk lately.
+pub fn Cache.shared_pages(c: Cache, url: str, file: u64, chunk: u64, places: Vec<u64>, mut out: Vec<Pin>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !c.shares_pages() || places.len() == 0 { return false }
+    let keyed: str = c.key(url)
+    let wanted: bool = c.note_chunk(keyed, chunk)
     let key = ChunkPlace { file: file, at: chunk }
     let now: u64 = std.sys.Clock.now()
-    if c.disk[0].shelf.with(|mut s: Known| -> bool { (s.bare.lookup(key) ?? 0) > now }) { return }
-    let dir: str = c.disk[0].place(pages_name(c.key(url), chunk))
+    if c.disk[0].shelf.with(|mut s: Known| -> bool { (s.bare.lookup(key) ?? 0) > now }) { return wanted }
+    let dir: str = c.disk[0].place(pages_name(keyed, chunk))
     let files: Vec<std.sys.DirEntry> = listed(dir)
     if files.len() == 0 {
         c.disk[0].shelf.with(|mut s: Known| {
-            if s.bare.len() >= MOST_BARE {
-                s.bare.clear()
-                s.bare_dirs.clear()
-            }
+            if s.bare.len() >= MOST_BARE { s.bare.clear() }
             s.bare.insert(key, now + BARE_NS)
-            s.bare_dirs.insert(dir.clone(), key)
         })
-        return
+        return wanted
     }
-    for e in files {
-        if !e.name.ends_with(PAGES_END) { continue }
-        let path: str = "$dir/${e.name}"
-        let cached: Option<(bool, bool)> = c.disk[0].shelf.with(|mut s: Known| -> Option<(bool, bool)> {
-            let .Some(pf) = s.page_files.lookup(path) else { return .None }
-            let want: bool = pf.homes.any(|h: u64| -> bool { places.contains(h) })
-            let due: bool = want && now >= pf.touched + TOUCH_NS
-            if due { s.page_files.insert(path.clone(), PageFile { homes: pf.homes.clone(), touched: now }) }
-            .Some((want, due))
-        })
-        if cached is .Some((false, _)) { continue }
+    let paths: Vec<str> = ["$dir/${e.name}" for e in files if e.name.ends_with(PAGES_END)]
+    if paths.len() == 0 { return wanted }
+    let plan: Vec<u8> = plan_page_files(c.disk[0], paths, places, now)
+    for i in 0..paths.len() {
+        let code: u8 = plan[i]
+        if code == 1 { continue }
+        let path: str = paths[i]
         let m: std.ReadMap = match (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))) {
             .Ok(m) => move m
             .Err(_) => {
-                if cached is .Some(_) { c.disk[0].shelf.with(|mut s: Known| { let _ = s.page_files.remove(path) }) }
+                if code >= 2 { c.disk[0].shelf.with(|mut s: Known| { let _ = s.page_files.remove(path) }) }
                 continue
             }
         }
         let pin: Pin = .Mapped(move m)
-        match cached {
-            .Some((_, due)) => {
-                if due { std.sys.Fs.set_times(path, .Omit, .Now) ?? () }
-                out.push_linear(move pin)
-            }
-            .None => {
-                let homes: Vec<u64> = pin.with<Vec<u64>>(|b: [u8]| -> Vec<u64> { [p.home for p in pages_in(b)] })
-                let want: bool = homes.any(|h: u64| -> bool { places.contains(h) })
-                c.disk[0].shelf.with(|mut s: Known| {
-                    if s.page_files.len() >= MOST_BARE { s.page_files.clear() }
-                    s.page_files.insert(path.clone(), PageFile { homes: homes.clone(), touched: if want { now } else { 0 } })
-                })
-                if want {
-                    std.sys.Fs.set_times(path, .Omit, .Now) ?? ()
-                    out.push_linear(move pin)
-                } else { pin.free() }
-            }
+        if code >= 2 {
+            if code == 3 { std.sys.Fs.set_times(path, .Omit, .Now) ?? () }
+            out.push_linear(move pin)
+            continue
         }
+        let homes: Vec<u64> = pin.with<Vec<u64>>(|b: [u8]| -> Vec<u64> { [p.home for p in pages_in(b)] })
+        let want: bool = homes.any(|h: u64| -> bool { places.contains(h) })
+        c.disk[0].shelf.with(|mut s: Known| {
+            if s.page_files.len() >= MOST_BARE { s.page_files.clear() }
+            s.page_files.insert(path.clone(), PageFile { homes: move homes, touched: if want { now } else { 0 } })
+        })
+        if want {
+            std.sys.Fs.set_times(path, .Omit, .Now) ?? ()
+            out.push_linear(move pin)
+        } else { pin.free() }
     }
+    wanted
 }
 
 /// The page at `home` in its file: `size` bytes from `at` on here.
@@ -140,89 +240,55 @@ pub fn pages_in(b: [u8]) -> Vec<PagePlace> {
     if at == table { out } else { [] }
 }
 
-/// The page offsets already stored in `-p` files in `dir`.
-priv fn stored_homes(d: Disk, dir: str) -> Set<u64> needs { std.sys.Fs } {
-    let have: Set<u64> = Set.new()
-    for e in listed(dir) {
-        if !e.name.ends_with(PAGES_END) { continue }
-        let path: str = "$dir/${e.name}"
-        let found: Option<Vec<u64>> = d.shelf.with(|mut s: Known| -> Option<Vec<u64>> {
-            if s.page_files.lookup(path) is .Some(pf) { .Some(pf.homes.clone()) } else { .None }
-        })
-        let hs: Vec<u64> = match found {
-            .Some(xs) => move xs
-            .None => {
-                match (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))) {
-                    .Ok(rm) => {
-                        let pin: Pin = .Mapped(move rm)
-                        let xs: Vec<u64> = pin.with<Vec<u64>>(|b: [u8]| -> Vec<u64> { [p.home for p in pages_in(b)] })
-                        pin.free()
-                        d.shelf.with(|mut s: Known| {
-                            if s.page_files.len() >= MOST_BARE { s.page_files.clear() }
-                            s.page_files.insert(path.clone(), PageFile { homes: xs.clone(), touched: 0 })
-                        })
-                        move xs
-                    }
-                    .Err(_) => [],
-                }
-            }
-        }
-        for h in hs { let _ = have.insert(h) }
-    }
-    have
-}
-
 /// Shares `pages`, which are at `homes` in the column chunk at `chunk` of `url`. False if there is no room.
-pub fn Cache.share_pages(c: Cache, url: str, chunk: u64, homes: Vec<u64>, pages: [std.sync.Shared<Vec<u8>>]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+/// When `file` is non-zero, clears its cached empty-directory entry so this process sees the shared pages at once.
+pub fn Cache.share_pages(c: Cache, url: str, chunk: u64, homes: Vec<u64>, pages: [std.sync.Shared<Vec<u8>>], file: u64 = 0) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !c.shares_pages() || homes.len() == 0 || homes.len() != pages.len() { return false }
     let d: view Disk = c.disk[0]
-    let dir: str = d.place(pages_name(c.key(url), chunk))
-    // Workers with overlapping parts of one row group may share some of the same pages; write only those missing.
-    let have: Set<u64> = stored_homes(d, dir)
-    let keep: Vec<u64> = []
-    for i in 0..homes.len() {
-        if !have.contains(homes[i]) {
-            let _ = have.insert(homes[i])
-            keep.push(i)
-        }
-    }
-    if keep.len() == 0 {
-        d.shelf.with(|mut s: Known| { if s.bare_dirs.remove(dir) is .Some(k) { let _ = s.bare.remove(k) } })
-        return true
-    }
     let total: u64 = 0
-    for i in keep { total += pages[i].with(|b: Vec<u8>| -> u64 { b.len() }) }
+    for p in pages { total += p.with(|b: Vec<u8>| -> u64 { b.len() }) }
     if total > d.limit / 16 || d.shelf.with(|mut s: Known| -> bool { s.full > 0 }) { return false }
+    let need: u64 = room_of(total, true)
+    let now: u64 = std.sys.Clock.now()
+    if d.held_bytes() + need > most_with_pages(d.most()) {
+        let check: bool = c.asked.with(|mut a: Asked| -> bool {
+            if now < a.heard + FULL_HEAR_NS { return false }
+            a.heard = now
+            true
+        })
+        if !check { return false }
+    }
     d.hear()
-    if d.held_bytes() + room_of(total, true) > most_with_pages(d.most()) {
-        let now: u64 = std.sys.Clock.now()
+    if d.held_bytes() + need > most_with_pages(d.most()) {
         let due: bool = d.shelf.with(|mut s: Known| -> bool {
             let due: bool = now >= s.tidied + TIDY_NS
             if due { s.tidied = now }
             due
         })
         if due { d.say(0, true) }
-        if d.held_bytes() + room_of(total, true) > most_with_pages(d.most()) { return false }
+        if d.held_bytes() + need > most_with_pages(d.most()) {
+            c.asked.with(|mut a: Asked| { a.heard = now })
+            return false
+        }
     }
-    let name: str = "${homes[keep[0]]}-$total$PAGES_END"
-    // Another worker may have written the same file concurrently.
+    let dir: str = d.place(pages_name(c.key(url), chunk))
+    let name: str = "${homes[0]}-$total$PAGES_END"
+    // Workers with parts of one row group may have the same page.
     if (try std.sys.Fs.stat("$dir/$name")) is .Ok(_) {
-        d.shelf.with(|mut s: Known| { if s.bare_dirs.remove(dir) is .Some(k) { let _ = s.bare.remove(k) } })
+        if file > 0 { d.shelf.with(|mut s: Known| { let _ = s.bare.remove(ChunkPlace { file: file, at: chunk }) }) }
         return true
     }
     let all: Vec<u8> = Vec.with_capacity<u8>(total)
     let end: Vec<u8> = []
-    let kept_homes: Vec<u64> = []
-    for i in keep {
+    for i in 0..pages.len() {
         let n: u64 = pages[i].with(|b: Vec<u8>| -> u64 {
             all.push_bytes(b)
             b.len()
         })
         push_u64(mut end, homes[i])
         push_u64(mut end, n)
-        kept_homes.push(homes[i])
     }
-    push_u64(mut end, keep.len())
+    push_u64(mut end, homes.len())
     let wrote: Result<(), std.sys.IoError> = try write_new(d, dir, name, all, end)
     let bad: bool = wrote is .Err(_)
     let count: u64 = d.shelf.with(|mut x: Known| -> u64 {
@@ -230,9 +296,9 @@ pub fn Cache.share_pages(c: Cache, url: str, chunk: u64, homes: Vec<u64>, pages:
             x.full = TELLING * REST
             return 0
         }
-        if x.bare_dirs.remove(dir) is .Some(k) { let _ = x.bare.remove(k) }
+        if file > 0 { let _ = x.bare.remove(ChunkPlace { file: file, at: chunk }) }
         if x.page_files.len() >= MOST_BARE { x.page_files.clear() }
-        x.page_files.insert("$dir/$name", PageFile { homes: kept_homes.clone(), touched: 0 })
+        x.page_files.insert("$dir/$name", PageFile { homes: homes.clone(), touched: 0 })
         x.wrote += total
         x.unsaid += room_of(total + end.len(), true)
         if x.unsaid < d.limit / 256 { return 0 }

@@ -1,0 +1,88 @@
+/// Tests for repeated execution of simple recursive CTE steps.
+namespace engine
+
+test "repeated recursive step matches semantics across counters, limits, texts, wide numbers, joins, and nesting" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        // Deep counter and exact turn count / row order.
+        assert told_in(d, "with recursive r as (select 1 n union all select n + 1 from r where n < 2000) select count(*), sum(n) from r")? == ["2000|2001000"]
+        // Endless recursion stopped by LIMIT and by WHERE + LIMIT (Cycle.reader).
+        assert told_in(d, "with recursive r as (select 1 n union all select n + 1 from r) select n from r limit 5")? == ["1", "2", "3", "4", "5"]
+        assert told_in(d, "with recursive r as (select 1 n union all select n + 1 from r) select n from r where n % 3 = 0 limit 4")? == ["3", "6", "9", "12"]
+        // Empty base terminates cleanly (starts_empty).
+        assert told_in(d, "with recursive r(n) as (select 1 where false union all select n + 1 from r where n < 10) select count(*) from r")? == ["0"]
+        // Texts growing, nulls, decimals, hugeint crossing 64 bits.
+        assert told_in(d, "with recursive r(i, s, d, h) as (select 0, 'a'::varchar, 1.25::decimal(24,2), 5000000000000000000::hugeint union all select i + 1, case when i % 2 = 0 then s || 'x' else null end, d + 1000000000000000000.50, h * 2 from r where i < 4) select i, coalesce(s, 'N'), d, h from r")? == [
+            "0|a|1.25|5000000000000000000",
+            "1|ax|1000000000000000001.75|10000000000000000000",
+            "2|N|2000000000000000002.25|20000000000000000000",
+            "3|N|3000000000000000002.75|40000000000000000000",
+            "4|N|4000000000000000003.25|80000000000000000000",
+        ]
+        // CASE guards hide division by zero; unguarded late error still raises.
+        assert told_in(d, "with recursive r(n) as (select 1 union all select case when n < 5 then n + 1 else 1 / 0 end from r where n < 5) select count(*) from r")? == ["5"]
+        let late_err: Option<Vec<str>> = try told_in(d, "with recursive r(n) as (select 1 union all select case when n < 5 then n + 1 else 1 / 0 end from r where n <= 5) select count(*) from r")
+        assert late_err is .None
+        // Grow past BATCH (4096) and shrink back below BATCH.
+        assert told_in(d, "with recursive r(step, x) as (select 0, i from range(5000) t(i) union all select step + 1, x from r where (step = 0 and x < 6000) or (step = 1 and x < 10) or (step > 1 and step < 5)) select step, count(*) from r group by 1 order by 1")? == [
+            "0|5000", "1|5000", "2|10", "3|10", "4|10", "5|10",
+        ]
+        // Inner join with settled table.
+        let _ = told_in(d, "create table edges (src bigint, dst bigint, tag varchar)")?
+        let _ = told_in(d, "insert into edges select i, (i + 1) % 20, 'e' || i from range(20) t(i)")?
+        assert told_in(d, "with recursive r(step, node, p) as (select 0, 0::bigint, '0'::varchar union all select r.step + 1, e.dst, r.p || '/' || e.tag from r join edges e on e.src = r.node where r.step < 3) select step, node, p from r")? == [
+            "0|0|0",
+            "1|1|0/e0",
+            "2|2|0/e0/e1",
+            "3|3|0/e0/e1/e2",
+        ]
+        // Correlated subquery and nested recursion reuse no state across runs.
+        assert told_in(d, "select k, (with recursive r(n) as (select k union all select n + 1 from r where n < k + 2) select sum(n) from r) from (values (1), (10), (100)) t(k) order by k")? == [
+            "1|6", "10|33", "100|303",
+        ]
+        assert told_in(d, "with recursive a(k) as (select 1 union all select k + (with recursive b(m) as (select 1 union all select m + 1 from b where m < a.k) select count(*) from b) from a where k < 5) select k from a")? == [
+            "1", "2", "4", "8",
+        ]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "repeated recursive step spills integers and texts under a small memory limit" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, memory: 262_144, dir: "$d/temp" }
+
+        // Multi-row integer recursion crossing the memory limit across many turns.
+        let int_fast: str = "with recursive r as (select i::bigint n, 0::bigint k from range(250) t(i) union all select n + 1, k + 1 from r where k < 199) select count(*), sum(n) from r"
+        let int_general: str = "with recursive r as (select i::bigint n, 0::bigint k from range(250) t(i) union all select n + 1, k + 1 from r where k < 199 and random() >= 0.0) select count(*), sum(n) from r"
+        let a_int: Answer = execute(int_fast, [], mut lake, pool, lim)?
+        let g_int: Answer = execute(int_general, [], mut lake, pool, lim)?
+        assert a_int.spilled() > 0
+        assert "${a_int.show(0, 0)}|${a_int.show(0, 1)}" == "${g_int.show(0, 0)}|${g_int.show(0, 1)}"
+
+        // Single-row integer recursion staying on the fast path across spills.
+        let one_fast: str = "with recursive r as (select 1::bigint n union all select n + 1 from r where n < 30000) select count(*), sum(n) from r"
+        let a_one: Answer = execute(one_fast, [], mut lake, pool, lim)?
+        assert a_one.spilled() > 0
+        assert "${a_one.show(0, 0)}|${a_one.show(0, 1)}" == "30000|450015000"
+
+        // Growing-text recursion whose bytes live mostly in the shared dictionary.
+        let txt_fast: str = "with recursive r(i, s) as (select 0::bigint, 'a'::varchar union all select i + 1, s || 'x' from r where i < 1200) select count(*), sum(length(s)) from r"
+        let txt_general: str = "with recursive r(i, s) as (select 0::bigint, 'a'::varchar union all select i + 1, s || 'x' from r where i < 1200 and random() >= 0.0) select count(*), sum(length(s)) from r"
+        let a_txt: Answer = execute(txt_fast, [], mut lake, pool, lim)?
+        let g_txt: Answer = execute(txt_general, [], mut lake, pool, lim)?
+        assert a_txt.spilled() > 0
+        assert "${a_txt.show(0, 0)}|${a_txt.show(0, 1)}" == "${g_txt.show(0, 0)}|${g_txt.show(0, 1)}"
+
+        // Turn-by-turn row order is preserved across spilled parts.
+        let ord_fast: str = "with recursive r(i, s) as (select 0::bigint, 'a'::varchar union all select i + 1, s || 'x' from r where i < 1000) select count(*), sum(case when i = rnum then 1 else 0 end) from (select i, row_number() over () - 1 rnum from r)"
+        let a_ord: Answer = execute(ord_fast, [], mut lake, pool, lim)?
+        assert a_ord.spilled() > 0
+        assert "${a_ord.show(0, 0)}|${a_ord.show(0, 1)}" == "1001|1001"
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}

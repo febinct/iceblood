@@ -119,6 +119,8 @@ pub struct Worker {
     priv layout: Layout,
     /// The results of [[Worker.call_shorts]] for one batch.
     priv results: parquet.StrTable = parquet.StrTable.new(),
+    /// Reusable scratch buffers and direct-mapped result cache for [[Worker.replace_rows]].
+    priv replace_scratch: ReplaceScratch = ReplaceScratch {},
     /// Bytes that its dictionaries may take when something large is put in, and whether they would have taken more.
     priv most: u64 = std.u64.MAX,
     priv full: bool = false,
@@ -500,11 +502,21 @@ pub fn Worker.exec_only(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
 pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64) -> u64 {
     let n: u64 = rows
     let p: view Prog = cx.progs[w.branch]
+    let has_skips: bool = p.skips.len() > 0 && b.tested.len() > 0
     let i: u64 = pc
     while i < stop {
         if n == 0 || w.error is .Some(_) {
             if w.ticks.len() > 0 { w.tick_from(p, i) }
             return 0
+        }
+        if has_skips {
+            let skipped: bool = for (from, to, col) in p.skips {
+                if i == from && to <= stop && col < b.tested.len() && b.tested[col] {
+                    i = to
+                    break true
+                }
+            } else { false }
+            if skipped { continue }
         }
         let x: view Ins = p.ins[i]
         i += 1
@@ -2788,14 +2800,27 @@ impl scan.Sink<Work> for Worker {
     fn screen(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>) {
         if s.error is .Some(_) { return }
         if !s.ready { s = Worker.new(shared.cx, s.branch) }
-        let pairs: view Vec<ColumnPair> = shared.cx.progs[s.branch].pairs
-        if pairs.len() > 0 && s.ticks.len() == 0 && pairs.all(|p: ColumnPair| -> bool { p.fits(b) }) {
+        let p: view Prog = shared.cx.progs[s.branch]
+        let stop: u64 = if b.first_look { p.look } else { p.screen }
+        if all_skipped(p, b, stop) {
+            s.next_texts(shared.cx)
+            if s.ticks.len() > 0 {
+                let n: u64 = count_selected(b.sel, b.n)
+                s.tick(0, if s.looked { 0 } else { n })
+                s.tick(1, 0)
+            }
+            s.looked = b.first_look
+            s.recounted = false
+            return
+        }
+        let pairs: view Vec<ColumnPair> = p.pairs
+        if pairs.len() > 0 && s.ticks.len() == 0 && pairs.all(|pair: ColumnPair| -> bool { pair.fits(b) }) {
             s.next_texts(shared.cx)
             s.recounted = false
             for i in 0..pairs.len() { pairs[i].keep(b, mut sel.slice_mut(0, parquet.BATCH_WORDS)) }
             return
         }
-        let at: u64 = shared.cx.progs[s.branch].rows.to_u64()
+        let at: u64 = p.rows.to_u64()
         s.regs[at].reset()
         let n: u64 = picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH))
         s.next_texts(shared.cx)
@@ -2803,7 +2828,7 @@ impl scan.Sink<Work> for Worker {
         if s.ticks.len() > 0 { s.tick(0, if s.looked { 0 } else { n }) }
         s.looked = b.first_look
         s.recounted = false
-        let k: u64 = s.exec_only(shared.cx, shared.halt, b, names, 0, if b.first_look { shared.cx.progs[s.branch].look } else { shared.cx.progs[s.branch].screen }, n)
+        let k: u64 = s.exec_only(shared.cx, shared.halt, b, names, 0, stop, n)
         if s.ticks.len() > 0 { s.tick(1, 0) }
         if k == 0 { s.looked = false }
         if k == n { return }
@@ -2859,6 +2884,33 @@ impl scan.Sink<Work> for Worker {
     fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) { s.others.push(move other) }
     // It sets itself up at its first batch, when it sees the program.
     fn fork(s: Self) -> Self { Worker.blank(s.branch) }
+}
+
+/// Whether every instruction in `0..stop` is covered by a scan-tested skip whose column passed in `b`.
+priv fn all_skipped(p: Prog, b: scan.Batch, stop: u64) -> bool {
+    if stop == 0 || p.skips.len() == 0 || b.tested.len() == 0 { return false }
+    let i: u64 = 0
+    while i < stop {
+        let moved: bool = for (from, to, col) in p.skips {
+            if i == from && to <= stop && col < b.tested.len() && b.tested[col] {
+                i = to
+                break true
+            }
+        } else { false }
+        if !moved { return false }
+    }
+    true
+}
+
+/// How many of the first `n` rows have their bit set in `sel`.
+@overflow(wrap)
+priv fn count_selected(sel: [u64], n: u64) -> u64 {
+    let out: u64 = 0
+    let whole: u64 = n / 64
+    for w in 0..whole { out += std.u64.popcount(sel[w]) }
+    let rem: u64 = n & 63
+    if rem > 0 { out += std.u64.popcount(sel[whole] & ((1u64 << rem) - 1)) }
+    out
 }
 
 /// Whether what a batch does to the groups is known from how it changed their counts the last time.
