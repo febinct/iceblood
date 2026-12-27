@@ -4,6 +4,18 @@ from check import build, cli, package, reference
 
 
 def queries(run):
+    run("select callback_shift(i, delta := 5::bigint) from range(2) t(i) order by i", [(6,), (7,)])
+    run("select callback_total(i, factor := 5::bigint) from range(4) t(i)", [(30,)])
+    run("select callback_variadic(x := 2::bigint)", [(8,)])
+    run("select callback_variadic(i, 4::bigint, 6::bigint, delta := 7::bigint, bonus := 8::bigint) "
+        "from range(2) t(i) order by i", [(94,), (95,)])
+    run("select callback_pair([i, null::bigint])[1] as x, callback_pair([i, null::bigint])[2] as y "
+        "from range(3) t(i) order by i", [(0, None), (1, None), (2, None)])
+    run("pragma callback_answer(42)", [(42,)])
+    run("pragma callback_answer(-1)", error="negative pragma")
+    run("select 4::bigint::callback_offset as a, try_cast((-1)::bigint as callback_offset) is null as rejected",
+        [(12, True)])
+    run("select (-1)::bigint::callback_offset", error="negative callback offset")
     run("select callback_uncollated('A' collate nocase, 'café' collate noaccent) as a, "
         "callback_uncollated('A' collate nocase, 'x') = 'a' as folded", [("A", False)])
     run("select typeof(callback_missing()) as t, callback_missing() is null as missing", [("BIGINT[]", True)])
@@ -30,4 +42,6 @@ def checks(binary, bridge, include, folder):
         package(fixture, db.execute("pragma platform").fetchone()[0], "v" + duckdb.__version__)
         db.execute("load '" + str(fixture).replace("'", "''") + "'")
         queries(reference(db))
-    queries(cli(binary, f"{bridge}={fixture}", lifecycle=("callbacks",)))
+    run = cli(binary, f"{bridge}={fixture}", lifecycle=("callbacks",))
+    queries(run)
+    run("select callback_pair([1::bigint])", error="cannot materialize DuckDB input vector")

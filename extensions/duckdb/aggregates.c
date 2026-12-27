@@ -70,14 +70,14 @@ static DUCKDB_V2_ERROR update_get_arg_count(duckdb_v2_aggregate_function_update_
     if (fixed) *fixed = ctx->fn->positional;
     if (variadic) *variadic = ctx->fn->variadic;
     if (named) *named = ctx->fn->desc.argc - ctx->fn->positional - ctx->fn->variadic;
-    if (kwargs) *kwargs = 0;
+    if (kwargs) *kwargs = ctx->fn->keywords.count;
     return DUCKDB_V2_ERROR_NONE;
 }
 
 static DUCKDB_V2_ERROR update_get_arg(duckdb_v2_aggregate_function_update_info_handle info, idx_t index,
                                       duckdb_v2_vector_handle *out, duckdb_v2_error_info_handle *err) {
     aggregate_call *ctx = info ? info->internal_ptr : NULL;
-    if (!ctx || !out || index >= ctx->fn->desc.argc) return ib_duck_error(err, "invalid aggregate argument index");
+    if (!ctx || !out || index >= ctx->fn->desc.argc + ctx->fn->keywords.count) return ib_duck_error(err, "invalid aggregate argument index");
     *out = ib_duck_arg(ctx->args, index);
     return DUCKDB_V2_ERROR_NONE;
 }
@@ -103,9 +103,9 @@ static int32_t bind_group(ib_call *call, aggregate_call *ctx) {
     ib_duck_function *fn = ctx->fn;
     bound_group *group = call->state;
     ib_registry view;
-    // The host gives aggregates input types, not constant expressions.
     // Omitted defaults are available even for an empty group.
-    ib_duck_bind_input input = {fn, call->args, 0, ib_input_types(fn, call, &view),
+    ib_duck_bind_input input = {fn, call->args, call->other ? *(const uint64_t *)call->other : 0,
+                                ib_input_types(fn, call, &view),
                                 fn->positional, fn->defaults, &group->bind};
     if (!input.types) return 0;
     struct _duckdb_v2_function_bind_info args = {&input};
@@ -138,6 +138,8 @@ static void free_group(bound_group *group) {
 
 static int32_t aggregate_init(ib_call *call) {
     aggregate_call ctx = {.fn = call->user, .state = call->state};
+    ib_duck_invocation inv;
+    if (ctx.fn->aggregate_bind && !(ctx.fn = ib_duck_signature(&inv, ctx.fn, call))) return 0;
     if (ctx.fn->aggregate_bind && !bind_group(call, &ctx)) {
         free_group(call->state);
         return 0;
@@ -164,6 +166,9 @@ static aggregate_call get_group(ib_call *call) {
 static int32_t aggregate_update(ib_call *call) {
     if (!call->count) return 1;
     aggregate_call ctx = get_group(call);
+    ib_duck_invocation inv;
+    ctx.fn = ib_duck_signature(&inv, ctx.fn, call);
+    if (!ctx.fn) return 0;
     if (ib_duck_null_default(ctx.fn)) return 1;
     if (!ib_duck_input(call, ctx.fn, &ctx.args)) return 0;
 
@@ -235,6 +240,7 @@ DUCKDB_V2_ERROR ib_duck_aggregate_prepare(ib_duck_function *fn, duckdb_v2_error_
         return ib_duck_error(err, "missing required aggregate callback");
 
     if (fn->aggregate_bind) {
+        fn->desc.flags |= IB_CONSTANT_ARGUMENTS;
         fn->desc.state_size = sizeof(bound_group);
     } else {
         aggregate_call ctx = {.fn = fn};

@@ -133,6 +133,13 @@ static DUCKDB_V2_ERROR logical_type_get_param(type_handle h, idx_t i, duckdb_v2_
     if (!h || !name || !out) return invalid(err);
     logical *t = ib_logical(h);
     *name = (duckdb_v2_str){0};
+    if (t->stride && i == 1) {
+        value *v = create(ib_leaf(IB_BIGINT));
+        if (!v) return oom(err);
+        v->slot.i = (int64_t)t->stride;
+        *out = &v->handle;
+        return OK;
+    }
     if (ib_decimal(t->kind) && i < 2) {
         value *v = create(ib_leaf(IB_UTINYINT));
         if (!v) return oom(err);
@@ -155,6 +162,13 @@ static DUCKDB_V2_ERROR logical_type_get_param(type_handle h, idx_t i, duckdb_v2_
 static bool integer_kind(uint64_t k) {
     return k == IB_BOOL || k == IB_BIGINT || k == IB_INTEGER || k == IB_UBIGINT ||
            (k >= IB_TINYINT && k <= IB_UINTEGER);
+}
+
+bool ib_array_param(value_handle h, idx_t *out) {
+    value *v = info(h);
+    if (!v || !v->valid || !integer_kind(v->type->kind) || !v->slot.u || v->slot.u > 100000) return false;
+    *out = v->slot.u;
+    return true;
 }
 
 bool ib_decimal_param(value_handle h, uint8_t *out) {
@@ -361,7 +375,7 @@ static bool walk(ib_reader *r, logical *t, value *root, walk_mode mode) {
         idx_t count = t->count;
         if (t->kind != IB_STRUCT) {
             uint32_t n;
-            if (!ib_read_u32(r, &n)) return false;
+            if (!ib_read_u32(r, &n) || (t->stride && n != t->stride)) return false;
             count = (idx_t)n * t->count;
         }
         if (count > r->size - r->at) return false;
@@ -655,6 +669,17 @@ static DUCKDB_V2_ERROR value_create_list(factory_handle f, type_handle type, con
     return composite(ib_composite(IB_LIST, 1, NULL, &child), a, NULL, n, out, err);
 }
 
+static DUCKDB_V2_ERROR value_create_array(factory_handle f, type_handle type, const value_handle *a,
+                                           idx_t n, value_handle *out, error_handle *err) {
+    if (!f || !n || n > 100000) return invalid(err);
+    logical *child;
+    DUCKDB_V2_ERROR status = element(type, a, n, &child, err);
+    if (status) return status;
+    logical *array = ib_composite(IB_LIST, 1, NULL, &child);
+    if (array) array->stride = n;
+    return composite(array, a, NULL, n, out, err);
+}
+
 static DUCKDB_V2_ERROR value_create_map(factory_handle f, type_handle keys, type_handle values,
                                          const value_handle *a, const value_handle *b, idx_t n,
                                          value_handle *out, error_handle *err) {
@@ -695,6 +720,7 @@ void ib_duck_values_api(duckdb_ext_api_v2 *api) {
     INSTALL(value_get_child_count);
     INSTALL(value_get_child);
     INSTALL(value_create_list);
+    INSTALL(value_create_array);
     INSTALL(value_create_map);
     INSTALL(value_create_struct);
     INSTALL(value_create_null);

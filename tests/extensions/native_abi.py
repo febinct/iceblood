@@ -6,20 +6,22 @@ import sys
 import tempfile
 
 from check import build, cli, native_checks
+from native_arguments import check_arguments
 
 
 def checks(binary, path):
     def configured(config):
         return cli(binary, f"{path}={config}", lifecycle=("native",))
 
+    check_arguments(configured("arguments"))
     run = configured("")
     run("select native_shift(5::bigint)", [(7,)])
     configured("label=café = ok")("select native_shift(5::bigint)", [(12,)])
 
     # Argument positions and validity must survive compaction of a partially NULL batch.
-    args = ", ".join("nullif(i, 3)" if j == 0 else f"i + {j}" for j in range(16))
+    args = ", ".join("nullif(i, 3)" if j == 0 else f"i + {j}" for j in range(64))
     run(f"select native_many({args}) from range(9) t(i) order by i",
-        [(None if i == 3 else sum((i + j) * (j + 1) for j in range(16)),) for i in range(9)])
+        [(None if i == 3 else sum((i + j) * (j + 1) for j in range(64)),) for i in range(9)])
     run("select native_bool(i = 1) as b, native_int((i * 4294967295 - 2147483648)::integer) as n, "
         "native_double(i::double - 0.25) as d, "
         "native_unsigned((18446744073709551615 - i)::ubigint) as u from range(2) t(i) order by i",
@@ -36,6 +38,11 @@ def checks(binary, path):
     text_total("select i % 2 as k, native_total(i) as s from range(9001) t(i) group by i % 2 order by k",
                [(k, str(sum(range(k, 9001, 2)))) for k in range(2)])
     text_total("select native_total(i) from range(0) t(i)", [(None,)])
+
+    # Private callbacks do not shadow builtins or SQL aggregates with the same name.
+    hooks = configured("hooks")
+    hooks("select abs(-2), native_total(i) from range(3) t(i)", [(2, 3)])
+    hooks("select private_hook('action', 'key', 'payload')", error="there is no function private_hook")
 
     # Every failure below must still release returned buffers and destroy initialized states.
     for phase in ("init", "combine", "finalize"):
@@ -54,7 +61,10 @@ def checks(binary, path):
         ("flags", "unsupported extension flags"), ("volatile-agg", "unsupported extension flags"),
         ("state", "invalid aggregate state size"), ("init", "missing init callback"),
         ("update", "missing update callback"), ("finalize", "missing finalize callback"),
-        ("argc", "more than 16 arguments"), ("args", "invalid argument types"),
+        ("argc", "more than 64 arguments"), ("args", "invalid argument types"),
+        ("hook-duplicate", "duplicate extension hook private_hook"),
+        ("hook-state", "invalid hook descriptor"), ("hook-type", "invalid hook descriptor"),
+        ("hook-flags", "invalid hook descriptor"),
         ("mixed", "duplicate extension function native_sub"),
     ]:
         configured(config)("select 1", error=error)

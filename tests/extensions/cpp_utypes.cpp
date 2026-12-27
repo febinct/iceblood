@@ -1,0 +1,198 @@
+// C++ package declarations and real adapter vectors, without a DuckDB runtime.
+#include "aliases.hpp"
+#include "constants.hpp"
+#include "variant.hpp"
+#include "vectors.hpp"
+#include <cassert>
+
+using namespace ibcpp;
+
+template<class F> static void rejects(F run) {
+    try { run(); } catch (const std::runtime_error &) { return; }
+    throw std::runtime_error("invalid C++ type or value was accepted");
+}
+
+template<class T> static void put(std::string &s, T x) {
+    s.append(reinterpret_cast<const char *>(&x), sizeof(x));
+}
+
+static std::string round_trip(Module &m, const LogicalType &type, const std::string &packed, bool literal = false) {
+    uint8_t valid[] = {1, 0}, written[] = {0, 1};
+    ib_string input[] = {{packed.data(), packed.size()}, {}}, output[2]{};
+    auto tag = read_type(m, &type);
+    ib_vector src{tag, input, valid}, dst{tag, output, written};
+    std::vector<LogicalType> declared{type};
+    ib_call call{};
+    call.count = 2;
+    call.out = &dst;
+    {
+        Chunk chunk(m, &src, 1, 2, 0, literal, &declared);
+        auto value = chunk_value(chunk.chunk(), 0, 0);
+        assert(value.type == type);
+        assert(same_literal(value, make_value(type, src)));
+        chunk.copy(call, 2);
+    }
+    assert(written[0] && written[1] == literal && call.release);
+    std::string result(output[0].data, output[0].size);
+    if (literal) assert(result == std::string(output[1].data, output[1].size));
+    call.release(call.owner);
+    return result;
+}
+
+struct Header {
+    void *vptr = nullptr;
+    uint8_t kind, id, physical, immortal = 1;
+    uint32_t refs = 0;
+    std::string alias;
+    void *extension = nullptr;
+    Header(uint8_t kind, uint8_t id, uint8_t physical) : kind(kind), id(id), physical(physical) {}
+};
+static_assert(sizeof(Header) == 56);
+
+static void arrays(Module &m) {
+    struct Fixed {
+        Header header{9, array_id, 29};
+        LogicalType child;
+        uint32_t width = 2;
+    } fixed;
+    fixed.child = make_type(m, IB_INTEGER);
+    LogicalType type(reinterpret_cast<TypeInfo *>(&fixed));
+    assert(has_alias(type));
+    auto tag = m.shape(IB_LIST, {{"", IB_INTEGER}});
+    assert(read_type(m, &type) == tag);
+    std::string packed;
+    put<uint32_t>(packed, 2);
+    put<uint8_t>(packed, 1);
+    put<int64_t>(packed, -15);
+    put<uint8_t>(packed, 0);
+    assert(round_trip(m, type, packed) == packed);
+    assert(round_trip(m, type, packed, true) == packed);
+    uint8_t valid = 1;
+    ib_string s{packed.data(), packed.size()};
+    auto v = make_value(type, {tag, &s, &valid});
+    assert(v.children().size() == 2 && v.children()[1].is_null);
+    assert(render_literal(v) == "[-15, NULL::INTEGER]::INTEGER[2]");
+    fixed.width = 1;
+    rejects([&] { make_value(type, {tag, &s, &valid}); });
+    fixed.width = 0;
+    rejects([&] { read_type(m, &type); });
+    fixed.width = 2;
+    fixed.child = make_type(m, IB_ANY);
+    assert(has_any(type));
+    auto resolved = bind_any(type, make_type(m, tag));
+    assert(resolved.array_size() == 2 && resolved.child().id() == 13 && !has_any(resolved));
+    assert(round_trip(m, resolved, packed) == packed);
+}
+
+static void enums(Module &m) {
+    struct Dictionary {
+        Header header{6, enum_id, 2};
+        LogicalType type;
+        std::shared_ptr<void> buffer;
+        uint8_t kind = 1;
+        uint64_t count = 2;
+    } dictionary;
+    static_assert(offsetof(Dictionary, count) == 88);
+    uint8_t valid[]{1, 1};
+    ib_string labels[] = {{"Cold", 4}, {"room temperature", 16}};
+    ib_vector src{IB_VARCHAR, labels, valid};
+    Chunk values(m, &src, 1, 2);
+    dictionary.type = at<LogicalType>(values.vector());
+    dictionary.buffer = at<std::shared_ptr<void>>(values.vector(), 8);
+    LogicalType type(reinterpret_cast<TypeInfo *>(&dictionary));
+    assert(read_type(m, &type) == IB_VARCHAR && type.enum_size() == 2);
+    assert(make_value(type, src, 1).data.lo == 1);
+    assert(round_trip(m, type, "room temperature") == "room temperature");
+    rejects([&] { round_trip(m, type, "cold"); });
+    rejects([&] { type.enum_label(2); });
+    dictionary.count = 256;
+    rejects([&] { read_type(m, &type); });
+}
+
+static void variants(Module &m) {
+    auto type = variant_type();
+    assert(read_type(m, &type) == IB_JSON);
+    std::string json = R"({"z":4,"a":[true,false,null,-17,3.5,{"k":"u\u0000v"}],"z":18446744073709551615})";
+    auto expected = R"({"a":[true,false,null,-17,3.5,{"k":"u\u0000v"}],"z":18446744073709551615})";
+    assert(round_trip(m, type, json, true) == expected);
+    assert(round_trip(m, type, "[{},[]]") == "[{},[]]");
+    assert(decode_variant(type, "null").is_null);
+    auto v = decode_variant(type, "[1]");
+    auto fields = v.children();
+    assert(fields[0].children().empty() && fields[1].children().size() == 1);
+    assert(fields[2].children().at(0).children().at(0).data.lo == 30);
+    assert(fields[2].children().at(1).children().at(0).data.lo == 11);
+    assert(fields[3].bytes() == std::string("\1\0\1\0\0\0\0\0\0\0", 10));
+    fields[3].set_bytes("\x80");
+    v.set_children(fields);
+    rejects([&] { encode_variant(v); });
+    rejects([&] { decode_variant(type, "{"); });
+    rejects([&] { decode_variant(type, "1e1000"); });
+    rejects([&] { decode_variant(type, std::string(66, '[') + std::string(66, ']')); });
+}
+
+static void structures(Module &m) {
+    auto nested = m.shape(IB_STRUCT, {{"id", IB_INTEGER}, {"items", m.shape(IB_LIST, {{"", IB_ANY}})}});
+    auto concrete = m.shape(IB_STRUCT, {{"ID", IB_INTEGER}, {"items", m.shape(IB_LIST, {{"", IB_VARCHAR}})}});
+    auto pattern = make_type(m, nested);
+    assert(has_any(pattern));
+    auto bound = bind_any(pattern, make_type(m, concrete));
+    assert(!has_any(bound) && bound.child(1).child().id() == 25);
+    auto wrong = m.shape(IB_STRUCT, {{"id", IB_BOOL}, {"items", m.shape(IB_LIST, {{"", IB_VARCHAR}})}});
+    rejects([&] { bind_any(pattern, make_type(m, wrong)); });
+    rejects([&] { bind_any(pattern, make_type(m, IB_INTEGER)); });
+
+    struct Record {
+        Header header{5, tuple_id, 24};
+        std::vector<std::pair<std::string, LogicalType>> fields;
+    } record;
+    record.fields = {{"", make_type(m, IB_UTINYINT)}, {"", make_type(m, IB_INTEGER)}};
+    LogicalType type(reinterpret_cast<TypeInfo *>(&record));
+    std::string packed;
+    put<uint8_t>(packed, 1);
+    put<uint64_t>(packed, 0);
+    put<uint8_t>(packed, 1);
+    put<uint64_t>(packed, 12);
+    assert(round_trip(m, type, packed) == packed);
+    record.header.id = union_id;
+    record.fields[1].first = "number";
+    assert(round_trip(m, type, packed) == packed);
+    packed[1] = 2;
+    rejects([&] { round_trip(m, type, packed); });
+    packed[1] = 0;
+    uint8_t valid = 1;
+    ib_string s{packed.data(), packed.size()};
+    ib_vector args[] = {{}, {read_type(m, &type), &s, &valid}};
+    Value missing{sqlnull_type()};
+    std::vector<const Value *> defaults{&missing, nullptr};
+    Chunk keywords(m, args, 2, 3, 0, 2, nullptr, &defaults);
+    keywords.expand_last_struct();
+    assert(chunk_value(keywords.chunk(), 0, 2).is_null);
+    assert(chunk_value(keywords.chunk(), 1, 2).data.lo == 0);
+    assert(chunk_value(keywords.chunk(), 2, 2).data.lo == 12);
+}
+
+int main() {
+    Module m;
+    auto null_type = sqlnull_type();
+    assert(read_type(m, &null_type) == IB_INTEGER);
+    uint8_t valid[] = {0, 1};
+    int64_t data[] = {0, 42};
+    ib_vector input{IB_INTEGER, data, valid};
+    assert(make_value(null_type, input).is_null);
+    rejects([&] { make_value(null_type, input, 1); });
+    assert(bind_any(make_type(m, IB_ANY), null_type) == null_type);
+    auto pointer = pointer_type();
+    rejects([&] { bind_any(make_type(m, IB_ANY), pointer); });
+    Chunk state(m, static_cast<void *>(&m), 1);
+    ib_vector output{IB_UBIGINT, data, valid};
+    ib_call call{};
+    call.count = 1;
+    call.out = &output;
+    rejects([&] { state.copy(call, 1); });
+    assert(!valid[0]);
+    arrays(m);
+    enums(m);
+    variants(m);
+    structures(m);
+}

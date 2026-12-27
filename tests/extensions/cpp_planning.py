@@ -1,5 +1,7 @@
 """Exercise the C++ package's scalar and table rewrites through the SQL engine."""
 
+import json
+
 from check import cli
 
 
@@ -47,3 +49,23 @@ def checks(binary, bridge, library):
     run("select id from cpp_operator(0)", [])
     run("select fallback from cpp_operator(null::bigint)", [(29,)])
     run("select * from cpp_operator(-1)", error="unsupported C++ logical operator")
+
+    # post-bind replaces a literal and renames it. Pre- and post-optimization
+    # see that change and apply noncommuting updates to the new value.
+    result = run("select 2::bigint as rewrite_me, 'a:b' as txt, null::integer as n, "
+                 "1.25::decimal(4,2) as d, false as b", [(36, "a:b", None, 1.25, False)])
+    assert list(json.loads(result.stdout)[0])[0] == "rewritten"
+    run("select 2::bigint as rewrite_me from range(2)", [(2,), (2,)])
+    run("select 1 as change_return_type", error="unsupported C++ statement property rewrite")
+    run("select 1 as reject_bind", error="statement rejected by post-bind")
+    run("select 1 as reject_optimize", error="optimizer rejected the plan")
+    for alias in ("lost_column", "change_type", "consume"):
+        run(f"select 1 as {alias}", error="unsupported C++ logical plan rewrite")
+
+    # A post-bind rewrite changes the second input row. The optimizer then
+    # redirects the first projected column to read that second input column.
+    run("select a as rewrite_values, b from (values (5::bigint, 6::bigint), "
+        "(7::bigint, 8::bigint)) t(a,b)", [(6, 6), (42, 42)])
+    if library.parent.name == "1":
+        run("select missing_column as reject_before", error="statement rejected before binding")
+        run("select 1 as rewrite_before", error="unsupported C++ pre-bind statement rewrite")

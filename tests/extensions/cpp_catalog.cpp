@@ -139,8 +139,8 @@ template<bool patch> void conflicts(void *schema) {
     usable->callbacks[0] = callback;
     usable->callbacks[5] = callback;
 
-    // Both kinds have usable signatures. Roll back the whole group,
-    // including any interned shapes from the conflicting definitions.
+    // Expressions and FROM can resolve the same name independently.
+    // Keep the nested result signature of the scalar overload.
     Module types;
     d->result = make_type(types, types.shape(IB_LIST, {{"", IB_INTEGER}}));
     d->callbacks[7] = callback; // Scalar bind
@@ -701,12 +701,14 @@ void check(bool patch) {
             fails([&] { method<Add>(schema, 22)(schema, {}, late); }, "read-only");
         }
         else fails([&] { load_catalog(m, install<false>); }, "entry point failed");
-        assert(m.db && destroyed == before && m.shapes.empty() && m.fields.empty());
+        assert(m.db && destroyed == before);
         if (patch) {
-            assert(m.functions.size() == 2);
-            assert(m.functions[0]->name == "ONLY_TABLE" && m.functions[0]->desc.kind == IB_TABLE);
-            assert(m.functions[1]->name == "only_scalar" && m.functions[1]->desc.kind == IB_SCALAR);
-        } else assert(m.functions.empty());
+            assert(m.functions.size() == 4 && m.shapes.size() == 1 && m.fields.size() == 1);
+            assert(m.functions[0]->desc.kind == IB_SCALAR && m.functions[0]->desc.result == IB_NESTED(0));
+            assert(m.functions[1]->desc.kind == IB_TABLE && m.functions[0]->name == m.functions[1]->name);
+            assert(m.functions[2]->name == "ONLY_TABLE" && m.functions[2]->desc.kind == IB_TABLE);
+            assert(m.functions[3]->name == "only_scalar" && m.functions[3]->desc.kind == IB_SCALAR);
+        } else assert(m.functions.empty() && m.shapes.empty() && m.fields.empty());
         assert(m.files && at<void *>(m.db, 88) == m.files.get());
         assert(at<Keys>(cache(m.db, patch), 24).at("file") == 1);
         files = m.files;

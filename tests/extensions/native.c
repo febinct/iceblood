@@ -177,11 +177,14 @@ static void finish(void *user) {
     fprintf(stderr, "native close: %d live\n", user == &live ? atomic_load(&live) : -1);
 }
 
+#include "native_arguments.h"
+
 static const uint64_t args[] = {IB_BIGINT, IB_BIGINT};
 static const uint64_t small[] = {IB_INTEGER, IB_INTEGER};
-static const uint64_t sixteen[] = {
-    IB_BIGINT, IB_BIGINT, IB_BIGINT, IB_BIGINT, IB_BIGINT, IB_BIGINT, IB_BIGINT, IB_BIGINT,
-    IB_BIGINT, IB_BIGINT, IB_BIGINT, IB_BIGINT, IB_BIGINT, IB_BIGINT, IB_BIGINT, IB_BIGINT,
+static uint64_t many_args[IB_MAX_ARGS];
+static const uint64_t hook_args[] = {IB_VARCHAR, IB_VARCHAR, IB_VARCHAR};
+static const ib_function hook = {
+    .name = "private_hook", .kind = IB_HOOK, .argc = 3, .args = hook_args, .result = IB_VARCHAR, .scalar = reject,
 };
 #define IDENTITY(name_, type_) { .name = name_, .kind = IB_SCALAR, .argc = 1, \
     .args = (const uint64_t[]){type_}, .result = type_, .scalar = identity }
@@ -199,7 +202,7 @@ static ib_function functions[] = {
     IDENTITY("native_int", IB_INTEGER),
     IDENTITY("native_unsigned", IB_UBIGINT),
     IDENTITY("native_double", IB_DOUBLE),
-    {.name = "native_many", .kind = IB_SCALAR, .argc = IB_MAX_ARGS, .args = sixteen,
+    {.name = "native_many", .kind = IB_SCALAR, .argc = IB_MAX_ARGS, .args = many_args,
      .result = IB_BIGINT, .scalar = many},
 };
 
@@ -210,7 +213,9 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
     };
     if (abi != IB_ABI_V1 || !config) return NULL;
     fputs("native init\n", stderr);
+    for (size_t i = 0; i < IB_MAX_ARGS; ++i) many_args[i] = IB_BIGINT;
     if (!*config) return &ext;
+    if (!strcmp(config, "arguments")) return argument_fixture();
     if (!strcmp(config, "abi")) ext.abi++;
     else if (!strcmp(config, "size")) ext.size--;
     else if (!strcmp(config, "name")) ext.name = "";
@@ -227,7 +232,26 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
     else if (!strcmp(config, "finalize")) functions[1].finalize = NULL;
     else if (!strcmp(config, "argc")) functions[0].argc = IB_MAX_ARGS + 1;
     else if (!strcmp(config, "args")) functions[0].args = NULL;
-    else if (!strcmp(config, "mixed")) functions[1].name = "NATIVE_SUB";
+    else if (!strcmp(config, "hooks")) {
+        functions[0] = hook;
+        functions[2] = hook;
+        functions[2].name = "native_total";
+        functions[3] = hook;
+        functions[3].name = "abs";
+    } else if (!strcmp(config, "hook-duplicate")) {
+        functions[0] = functions[1] = hook;
+        functions[1].name = "Private_Hook";
+    } else if (!strcmp(config, "hook-state")) {
+        functions[0] = hook;
+        functions[0].state_size = 1;
+    } else if (!strcmp(config, "hook-type")) {
+        static const uint64_t bad[] = {IB_VARCHAR, IB_VARCHAR, IB_ANY};
+        functions[0] = hook;
+        functions[0].args = bad;
+    } else if (!strcmp(config, "hook-flags")) {
+        functions[0] = hook;
+        functions[0].flags = IB_PARALLEL;
+    } else if (!strcmp(config, "mixed")) functions[1].name = "NATIVE_SUB";
     else if (!strcmp(config, "fail-init")) functions[1].init = reject;
     else if (!strcmp(config, "fail-combine")) functions[1].combine = reject;
     else if (!strcmp(config, "fail-finalize")) functions[1].finalize = reject;

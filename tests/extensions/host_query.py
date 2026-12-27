@@ -46,6 +46,13 @@ def released(result):
 
 def checks(binary, library):
     callbacks(binary, library)
+    guarded = script(binary, f"{library}=scopes", [
+        "create temp table guarded(n bigint)", "insert into guarded values (7)",
+        "create secret scoped (type demonstration)", "select 3::bigint as id",
+        "select n as id from guarded",
+    ], [(3,), (7,)])
+    assert "post_bind read-only" in guarded.stderr, guarded.stderr
+    released(guarded)
     with tempfile.TemporaryDirectory() as tmp:
         options = ("--temp", tmp)
         startup = "create temp table boot as select 42::bigint as id, 'OK' as label; "

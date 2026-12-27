@@ -57,11 +57,22 @@ def check_table(adapter_path, fixture_path):
 
 def exercise(adapter_path, fixture_path, trace):
     adapter = c.CDLL(str(adapter_path))
-    load = adapter.iceblood_extension_init_v1
-    load.argtypes = [U64, c.c_char_p, c.c_char_p]
+    catalog = c.CFUNCTYPE(c.c_int32, Ptr, Ptr, U64)
+    unavailable = False
+
+    @catalog
+    def names(user, out, capacity):
+        return -1 if unavailable else 0
+
+    class Host(c.Structure):
+        _fields_ = [("size", U64), ("user", Ptr), ("query", Ptr), ("catalog", catalog)]
+
+    host = Host(c.sizeof(Host), None, None, names)
+    load = adapter.iceblood_extension_init_host_v1
+    load.argtypes = [U64, c.c_char_p, c.c_char_p, c.POINTER(Host)]
     load.restype = c.POINTER(Extension)
     error = c.create_string_buffer(512)
-    ptr = load(1, os.fsencode(fixture_path), error)
+    ptr = load(1, os.fsencode(fixture_path), error, c.byref(host))
     assert ptr, error.value
     ext = ptr.contents
     try:
@@ -145,7 +156,10 @@ def exercise(adapter_path, fixture_path, trace):
                         release(batch)
                 assert (seen, counters()[1] - before) == ((10, 1) if early else (57, 5))
             finally:
+                # Closing cannot depend on another successful catalog read.
+                unavailable = True
                 release(invoke(fn.destroy, 0, None))
+                unavailable = False
             assert counters()[0] == 0
     finally:
         ext.close(ext.user)

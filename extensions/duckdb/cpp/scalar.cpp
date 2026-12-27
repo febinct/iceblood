@@ -213,14 +213,16 @@ void verify_result(const Module &module, const ib_call &call, const LogicalType 
 
 void invoke(ib_call &call, bool describe) {
     auto &overload = *static_cast<Function *>(call.user);
-    auto &fn = overload.data ? *static_cast<Function *>(overload.data.get()) : overload;
+    Arguments arguments(overload, call);
+    auto &fn = arguments.mapped ? *arguments.mapped : overload;
+    const auto &binding = arguments.binding(call);
     auto &module = *fn.module;
     const auto &source = at<Scalar>(fn.definition.get(), layout::properties);
     const bool dynamic = fn.desc.flags & IB_RESOLVE_SCALAR;
-    Expression expr(module, fn, call);
+    Expression expr(module, fn, binding);
     auto destroy = [](BoundScalar *p) { p->~BoundScalar(); };
     std::unique_ptr<BoundScalar, decltype(destroy)> bound(
-        new (expr.bound_function()) BoundScalar{source, BoundSignature(fn, call)}, destroy);
+        new (expr.bound_function()) BoundScalar{source, BoundSignature(fn, binding)}, destroy);
     auto &scalar = bound->scalar;
     auto &signature = bound->signature;
     auto &simple = signature.simple;
@@ -228,24 +230,12 @@ void invoke(ib_call &call, bool describe) {
     // A callback can replace the entire bound function. Preserve an
     // independent record of the host vector types across specialization.
     auto incoming = signature.logical_args;
-    std::vector<Value> defaults;
-    for (size_t i = call.argc; i < incoming.size(); ++i) {
-        auto *literal = constant_value(expr.children().at(i));
-        if (!literal) throw std::runtime_error("missing C++ scalar default");
-        defaults.push_back(*literal);
-    }
-    duckdb::Names names;
-    if (scalar.resolve || scalar.bind) {
-        for (auto *type : fn.declared) {
-            auto *param = static_cast<const char *>(type) - layout::parameter_type;
-            if (at<uint8_t>(param, layout::parameter_kind) == layout::varargs) names.emplace_back();
-            else names.push_back(at<std::string>(param));
-        }
-    }
-    duckdb::BindFunctionInput args{expr.client(), &simple, &expr.children(), &names};
+    const auto positional = simple.positional;
+    const auto named = simple.named;
+    duckdb::BindFunctionInput args{expr.client(), &simple, &expr.children(), &arguments.names};
     auto valid = [&] {
         scalar.check();
-        return simple.positional == incoming.size() && simple.named.empty() && simple.args.size() == incoming.size() &&
+        return simple.positional == positional && simple.named == named && simple.args.size() == incoming.size() &&
                signature.logical_args == incoming && (dynamic || simple.result == declared) && scalar.nulls == source.nulls &&
                scalar.stability == source.stability;
     };
@@ -329,48 +319,33 @@ void invoke(ib_call &call, bool describe) {
         expr.set_local_state(local.get());
     }
 
-    // Only the supplied prefix has host vectors. A strict function also
-    // propagates a NULL default, unless bind replaced the expression.
-    incoming.resize(call.argc);
-    if (!replacement && !source.nulls &&
-        std::any_of(defaults.begin(), defaults.end(), [](const Value &v) { return v.is_null; })) {
-        std::fill_n(call.out->valid, call.count, 0);
-        return;
-    }
-    const uint64_t constants = call.other ? at<uint64_t>(call.other) : 0;
     const std::vector<uint64_t> results{call.out->type};
     const std::vector<LogicalType> logical_results{result};
     // A replacement can discard nullable children. If the callback leaves
     // the original strict function in place, skip NULL rows before dispatch.
     const bool strict = !replacement && !source.nulls && (fn.desc.flags & IB_CALLED_ON_NULL);
-    auto valid_row = [&](uint64_t row) {
-        for (size_t i = 0; i < call.argc; ++i)
-            if (!call.args[i].valid[row]) return false;
-        return true;
-    };
     for (uint64_t offset = 0; offset < call.count;) {
         auto count = std::min<uint64_t>(call.count - offset, 2048);
         if (strict) {
-            if (!valid_row(offset)) {
+            if (!arguments.valid(call, offset)) {
                 call.out->valid[offset++] = 0;
                 continue;
             }
             uint64_t n = 1;
-            while (n < count && valid_row(offset + n)) ++n;
+            while (n < count && arguments.valid(call, offset + n)) ++n;
             count = n;
         }
         if (constant) {
             Chunk(std::vector<Value>{*constant}, &results, count).copy(call, count, offset);
         } else {
-            Chunk input(module, call.args, call.argc, count, offset, constants, &incoming);
-            for (auto &value : defaults) input.append_constant(value);
+            auto input = arguments.chunk(module, call, incoming, count, offset);
             for (auto i : casts)
-                if (!replacement || i == reference) input.cast(i, simple.args[i], cast_argument);
+                if (!replacement || i == reference) input->cast(i, simple.args[i], cast_argument);
             if (replacement) {
-                input.project(call, reference, offset, result);
+                input->project(call, reference, offset, result);
             } else {
                 Chunk output(module, results, count, &logical_results);
-                scalar.execute(at<duckdb::DataChunk>(input.chunk()), at<duckdb::ExpressionState>(expr.state()),
+                scalar.execute(at<duckdb::DataChunk>(input->chunk()), at<duckdb::ExpressionState>(expr.state()),
                                at<duckdb::Vector>(output.vector()));
                 output.copy(call, count, offset);
             }
@@ -386,8 +361,7 @@ void register_scalar(Module &module, Function &fn, const void *raw) {
     if (!scalar.execute && !scalar.bind && !scalar.resolve && !scalar.bind_expression)
         throw std::runtime_error("missing scalar execution callback");
     const auto declared = result_type(module, fn);
-    if ((scalar.resolve || scalar.bind) && (declared.id() < any_id || is_any(declared) ||
-                                           (declared.id() == 101 && is_any(declared.child())))) {
+    if ((scalar.resolve || scalar.bind) && (declared.id() < any_id || has_any(declared))) {
         fn.desc.result = IB_ANY;
         fn.desc.flags |= IB_RESOLVE_SCALAR;
         fn.desc.init = [](ib_call *call) { return guarded(call, [&] { invoke(*call, true); }); };
@@ -395,7 +369,7 @@ void register_scalar(Module &module, Function &fn, const void *raw) {
         fn.desc.result = read_type(module, &declared);
     }
     fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
-    if (scalar.bind_expression) fn.desc.flags |= IB_CALLED_ON_NULL;
+    if (scalar.bind_expression || fn.table.base.optional) fn.desc.flags |= IB_CALLED_ON_NULL;
     fn.desc.scalar = [](ib_call *call) { return guarded(call, [&] { invoke(*call, false); }); };
 }
 }

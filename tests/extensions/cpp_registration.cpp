@@ -174,7 +174,7 @@ void check_defaults(Module &m) {
     auto special = std::make_shared<Scalar>(*strict);
     special->special = 1;
     publish(m, layout::scalar, "special_defaults", {special});
-    // Identical prefixes are ambiguous even though the full calls differ.
+    // The host resolves omitted arguments across both overloads.
     publish(m, layout::scalar, "conflicting_defaults", {add(type, type), add(type, any)});
 
     constexpr size_t count = 2049;
@@ -186,30 +186,74 @@ void check_defaults(Module &m) {
     for (auto &fn : m.functions) {
         auto &desc = fn->desc;
         if (desc.kind != IB_SCALAR) continue;
-        if (fn->name == "conflicting_defaults") assert(desc.argc == 2);
-        assert(desc.argc <= 2);
-        ib_call_with_types frame{};
-        auto &call = frame.base;
-        char error[IB_ERROR_SIZE]{};
-        call.error = error;
-        call.user = desc.user;
-        call.count = count;
-        call.args = desc.argc ? args : nullptr;
-        call.argc = desc.argc;
-        call.out = &out;
-        auto before = executions;
-        assert(desc.scalar(&call));
-        ++calls;
-        if (fn->name == "strict_defaults" && desc.argc < 2) {
-            assert(before == executions && !output.front() && !output.back());
-        } else {
-            auto second = desc.argc == 2 ? 19 : fn->name == "special_defaults" ? 100 : 7;
-            uint64_t expected = (desc.argc ? 13 : 5) + second;
-            assert(executions == before + 2);
-            assert(output.front() && output.back() && result.front() == expected && result.back() == expected);
+        assert(desc.argc == 2 && (desc.flags & IB_PARAMETERS));
+        auto &params = *static_cast<ib_table_with_options *>(desc.user);
+        assert(params.base.optional == 3 && params.base.positional == 2);
+        assert(!params.base.names[0] && !std::strcmp(params.base.names[1], "y"));
+        for (uint64_t present = 0; present < 4; ++present) {
+            ib_call_with_types frame{};
+            frame.present = present;
+            auto &call = frame.base;
+            char error[IB_ERROR_SIZE]{};
+            call.error = error;
+            call.user = params.base.user;
+            call.count = count;
+            call.args = args;
+            call.argc = desc.argc;
+            call.out = &out;
+            auto before = executions;
+            assert(desc.scalar(&call));
+            ++calls;
+            if (fn->name == "strict_defaults" && !(present & 2)) {
+                assert(before == executions && !output.front() && !output.back());
+            } else {
+                auto second = (present & 2) ? 19 : fn->name == "special_defaults" ? 100 : 7;
+                uint64_t expected = ((present & 1) ? 13 : 5) + second;
+                assert(executions == before + 2);
+                assert(output.front() && output.back() && result.front() == expected && result.back() == expected);
+            }
         }
     }
-    assert(calls == 11);
+    assert(calls == 20);
+}
+
+void check_scalar_options(Module &m) {
+    auto type = make_type(m, IB_BIGINT);
+    auto fn = add(type, type);
+    auto &sig = fn->signature;
+    sig.params[1] = {"options", make_type(m, IB_ANY), {}, layout::kwargs};
+    sig.options = options(type)->signature.options;
+    fn->bind = [](void *input) {
+        auto &names = *at<Names *>(input, 24);
+        auto &args = *at<std::vector<void *> *>(input, 16);
+        assert((names == Names{"x", "step"}));
+        assert(constant_value(args[0])->data.lo == 5 && constant_value(args[1])->data.lo == 42);
+        return Owned{};
+    };
+    publish(m, layout::scalar, "scalar_options", {fn});
+    auto &desc = m.functions.back()->desc;
+    auto &params = *static_cast<ib_table_with_options *>(desc.user);
+    assert(desc.argc == 4 && params.options == 14 && params.base.optional == 15);
+    uint64_t step = 42, result = 0, constants = 8;
+    uint8_t absent = 0, valid = 1, written = 0;
+    ib_vector empty{IB_BIGINT, nullptr, &absent};
+    ib_vector args[] = {empty, empty, empty, {IB_BIGINT, &step, &valid}};
+    ib_vector out{IB_BIGINT, &result, &written};
+    ib_call_with_types frame{};
+    auto &call = frame.base;
+    char error[IB_ERROR_SIZE]{};
+    call.error = error;
+    call.user = params.base.user;
+    call.argc = desc.argc;
+    call.count = 1;
+    call.args = args;
+    call.out = &out;
+    call.other = &constants;
+    frame.present = 8;
+    assert(desc.scalar(&call) && written && result == 47);
+    args[1] = args[3];
+    frame.present = 10;
+    assert(!desc.scalar(&call) && std::strstr(error, "duplicate C++ argument step"));
 }
 
 void check_variadic(Module &m) {
@@ -231,28 +275,33 @@ void check_variadic(Module &m) {
     };
     auto before = m.functions.size();
     publish(m, layout::scalar, "variadic", {fn});
-    assert(m.functions.size() == before + IB_MAX_ARGS + 1);
-    for (size_t i = 0; i <= IB_MAX_ARGS; ++i) {
-        auto &desc = m.functions[before + i]->desc;
-        assert(desc.argc == i);
-        for (size_t j = 0; j < i; ++j) assert(desc.args[j] == IB_ANY);
-    }
-    auto &desc = m.functions[before + 2]->desc;
+    assert(m.functions.size() == before + 1);
+    auto &desc = m.functions[before]->desc;
+    assert(desc.argc == 2 && (desc.flags & IB_VARIADIC) && (desc.flags & IB_PARAMETERS));
+    auto &params = *static_cast<ib_table_with_options *>(desc.user);
+    assert(params.base.positional == 1 && params.options == 2);
+    assert(!std::strcmp(params.base.names[1], "**kwargs"));
     ib_string s{"Hello", 5};
     uint64_t x = 29, y = 0;
     uint8_t valid = 1, written = 0;
-    ib_vector args[] = {{IB_BIGINT, &x, &valid}, {IB_VARCHAR, &s, &valid}};
+    uint8_t absent = 0;
+    ib_vector args[] = {{IB_BIGINT, &x, &valid}, {IB_VARCHAR, &s, &valid}, {IB_INTEGER, nullptr, &absent}};
     ib_vector out{IB_BIGINT, &y, &written};
     ib_call_with_types frame{};
     auto &call = frame.base;
     char error[IB_ERROR_SIZE]{};
     call.error = error;
-    call.user = desc.user;
+    call.user = params.base.user;
     call.count = 1;
-    call.argc = 2;
+    call.argc = 3;
+    frame.present = 3;
     call.args = args;
     call.out = &out;
     assert(desc.scalar(&call) && written && y == x);
+    frame.present = 2;
+    assert(!desc.scalar(&call) && std::strstr(error, "missing required"));
+    frame.present = 8;
+    assert(!desc.scalar(&call) && std::strstr(error, "presence mask"));
 }
 }
 
@@ -263,6 +312,7 @@ int main() {
         m.version = version;
         check_options(m);
         check_defaults(m);
+        check_scalar_options(m);
         check_variadic(m);
     }
 }

@@ -26,6 +26,7 @@ priv struct NativeCall {
     priv owner: u64 = 0,
     priv type_count: u64 = 0,
     priv types: u64 = 0,
+    priv present: u64 = 0,
 }
 
 @repr(C) @derive(Copy)
@@ -47,7 +48,7 @@ priv struct NativeWide {
     priv hi: i64,
 }
 
-priv const CALL_BYTES: u64 = 96
+priv const CALL_BYTES: u64 = 112 // Pad the 104-byte call to keep state 16-byte aligned.
 priv const VECTOR_BYTES: u64 = 24
 priv const CALL_ERROR_BYTES: u64 = 512
 priv const FRAME_BYTES: u64 = CALL_BYTES + CALL_ERROR_BYTES
@@ -129,7 +130,7 @@ priv fn fits_decimal(v: NativeWide, limit: std.u64.Wide) -> bool {
 }
 
 /// DATE includes both infinity sentinels. TIME includes 24:00:00.
-priv fn result_word(kind: u64, bits: i64) -> i64 fails { Error } {
+pub fn result_word(kind: u64, bits: i64) -> i64 fails { Error } {
     if kind == 1 && bits != 0 && bits != 1 { fail .Message { what: "extension returned an invalid BOOLEAN" } }
     if kind == 5 && bits.to_i32().to_i64() != bits { fail .Message { what: "extension returned an out-of-range INTEGER" } }
     if kind == 8 && (bits < -128 || bits > 127) { fail .Message { what: "extension returned an out-of-range TINYINT" } }
@@ -221,17 +222,6 @@ priv fn read_result(v: NativeVector, count: u64) -> Column needs { CallApi, std.
     out
 }
 
-priv fn check_arguments(f: NativeFunction, args: Vec<Column>, count: u64) needs { std.Unsafe } fails { Error } {
-    if args.len() != f.argc { fail .Message { what: "extension argument count mismatch" } }
-    for i in 0..args.len() {
-        let declared: u64 = at<u64>(f.args + 8 * i).read()
-        // Dispatch has checked packed values against this module's registry.
-        // Wildcards themselves are never vector types.
-        let kind: u64 = if declared == ANY { checked_type(args[i].kind, "ANY argument", 1024)? } else { declared }
-        check_argument(args[i], kind, count)?
-    }
-}
-
 priv fn check_argument(arg: Column, kind: u64, count: u64) fails { Error } {
     let n: u64 = if string_slot(kind) { arg.texts.len() } else { arg.bits.len() }
     if arg.kind != kind || arg.valid.len() != count || n != count || wide_slot(kind) && arg.high.len() != count {
@@ -299,9 +289,9 @@ priv fn put_types(types: Vec<Shape>, start: u64) needs { CallApi, std.Unsafe } {
 }
 
 /// Only scalar and finalize have an output. The others return an empty column.
-priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>, extra: Vec<Shape> = []) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>, extra: Vec<Shape> = [], present: u64 = 0, initializing: bool = false) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let output: bool = room is .Some(_)
-    let constants: bool = f.flags & CONSTANT_ARGUMENTS != 0
+    let constants: bool = f.flags & CONSTANT_ARGUMENTS != 0 && (f.kind == 1 || initializing)
     let start: u64 = if constants { FRAME_BYTES + 8 } else { FRAME_BYTES }
     let types: view Vec<Shape> = if args.len() == 0 { extra } else { args[0].supplemental }
     let head: u64 = start + extra_size(types)?
@@ -314,7 +304,7 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
     if output { at<NativeVector>(result).write(out) }
     let frame = NativeCall {
         count, argc: args.len(), args: if args.len() == 0 { 0 } else { vectors },
-        out: result, state, other: if constants { p + FRAME_BYTES } else { other }, user: f.user, error: p + CALL_BYTES,
+        out: result, state, other: if constants { p + FRAME_BYTES } else { other }, present, user: callback_user(f), error: p + CALL_BYTES,
     }
     extra_types(types, p + start, mut frame)
     at<NativeCall>(p).write(frame)
@@ -334,25 +324,25 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
     read_result(out, count)?
 }
 
-priv fn raw_scalar(address: u64, args: Vec<Column>, count: u64, room: BatchRoom, constants: u64, result: u64, extra: Vec<Shape>) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_scalar(address: u64, args: Vec<Column>, count: u64, room: BatchRoom, constants: u64, result: u64, extra: Vec<Shape>, present: u64) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
-    check_arguments(f, args, count)?
+    check_arguments(f, args, count, present)?
     let mask: u64 = if f.flags & CONSTANT_ARGUMENTS == 0 { 0 } else { constants }
-    if mask >> args.len() != 0 { fail .Message { what: "invalid constant argument mask" } }
+    if args.len() < 64 && mask >> args.len() != 0 { fail .Message { what: "invalid constant argument mask" } }
     // Modify only our stack copy. Concurrent bindings of this overload may differ.
     if f.flags & RESOLVE_SCALAR != 0 { f.result = checked_type(result, "scalar result", 1024)? }
     else if result != 0 { fail .Message { what: "unexpected scalar result type" } }
-    invoke(f, f.scalar, 0, mask, args, count, .Some(room), extra)?
+    invoke(f, f.scalar, 0, mask, args, count, .Some(room), extra, present)?
 }
 
 /// A failed batch can leave no memory for cleanup. Reserve the destroy frame
 /// with the state. Its size is a multiple of 16, preserving state alignment.
-priv fn start_state(f: NativeFunction, args: Vec<Column>, count: u64, other: u64 = 0) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+priv fn start_state(f: NativeFunction, args: Vec<Column>, count: u64, other: u64 = 0, present: u64 = 0) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
     let prefix: u64 = if f.destroy == 0 { 0 } else { FRAME_BYTES }
     let p: u64 = new_block(prefix + f.state_size)?
     errdefer CallApi.free(at<u8>(p))
     let state: u64 = p + prefix
-    let _ = invoke(f, f.init, state, other, args, count, .None)?
+    let _ = invoke(f, f.init, state, other, args, count, .None, [], present, true)?
     state
 }
 
@@ -361,7 +351,7 @@ priv fn destroy_state(f: NativeFunction, state: u64) needs { CallApi, std.Unsafe
     let p: u64 = state - FRAME_BYTES
     defer CallApi.free(at<u8>(p))
     at<NativeCall>(p).write(NativeCall {
-        count: 0, argc: 0, args: 0, out: 0, state, other: 0, user: f.user, error: p + CALL_BYTES,
+        count: 0, argc: 0, args: 0, out: 0, state, other: 0, user: callback_user(f), error: p + CALL_BYTES,
     })
     // Destruction cannot report a second error, but may still return an owner.
     let _ = CallApi.invoke(f.destroy, p)
@@ -370,24 +360,35 @@ priv fn destroy_state(f: NativeFunction, state: u64) needs { CallApi, std.Unsafe
 }
 
 /// Bind a polymorphic aggregate even when its group is empty. A partial
-/// receives a batch for update but init sees only the concrete types.
-priv fn raw_start(address: u64, args: Vec<Column>) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+/// gets the same literal row, using only slots marked constant at bind.
+priv fn raw_start(address: u64, args: Vec<Column>, present: u64, mask: u64, partial: bool = false) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
     let f = at<NativeFunction>(address).read()
-    for i in 0..f.argc {
-        if at<u64>(f.args + 8 * i).read() == ANY {
-            let empty: Vec<Column> = [Column { kind: c.kind } for c in args]
-            check_arguments(f, empty, 0)?
-            supply(mut empty, args[0].supplemental)
-            return start_state(f, empty, 0)?
+    if f.flags & CONSTANT_ARGUMENTS != 0 {
+        if args.len() > 64 || args.len() < 64 && mask >> args.len() != 0 { fail .Message { what: "invalid constant argument mask" } }
+        if partial {
+            let row: Vec<Column> = [portion(c, 0, 1) for c in args]
+            for i in 0..row.len() { if (mask >> i) & 1 == 0 { row[i].valid[0] = 0 } }
+            check_arguments(f, row, 1, present)?
+            return start_state(f, row, 1, mask, present)?
         }
+        check_arguments(f, args, 1, present)?
+        return start_state(f, args, 1, mask, present)?
     }
-    start_state(f, [], 0)?
+    let typed: bool = f.flags & (PARAMETERS | VARIADIC) != 0
+    for i in 0..f.argc {
+        if at<u64>(f.args + 8 * i).read() == ANY { typed = true; break }
+    }
+    if !typed { return start_state(f, [], 0)? }
+    let empty: Vec<Column> = [Column { kind: c.kind } for c in args]
+    check_arguments(f, empty, 0, present)?
+    if args.len() > 0 { supply(mut empty, args[0].supplemental) }
+    start_state(f, empty, 0, 0, present)?
 }
 
-priv fn raw_update(address: u64, state: u64, args: Vec<Column>, count: u64) needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_update(address: u64, state: u64, args: Vec<Column>, count: u64, present: u64) needs { CallApi, std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
-    check_arguments(f, args, count)?
-    let _ = invoke(f, f.update, state, 0, args, count, .None)?
+    check_arguments(f, args, count, present)?
+    let _ = invoke(f, f.update, state, 0, args, count, .None, [], present)?
 }
 
 priv fn raw_combine(address: u64, state: u64, other: u64) needs { CallApi, std.Unsafe } fails { Error } {

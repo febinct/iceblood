@@ -28,6 +28,16 @@ struct Libraries {
     }
 };
 
+void *package_symbol(Module &m, const char *symbol) {
+    if (!m.libraries) return nullptr;
+    auto &loaded = m.libraries->loaded;
+    for (auto it = loaded.rbegin(); it != loaded.rend(); ++it) {
+        if (!it->handle || !it->adapter_path.empty()) continue;
+        if (void *address = dlsym(it->handle, symbol)) return address;
+    }
+    return nullptr;
+}
+
 void Module::skip(const std::string &function, const std::string &reason) {
     // A final overload set can contain definitions from several packages.
     bool grouped = !loading_dependency && libraries && libraries->loaded.size() > 1;
@@ -147,12 +157,10 @@ void load_c_adapter(Module &m, Libraries::Library &library) {
     const auto start = m.descriptors.size();
     for (size_t i = 0; i < ext.count; ++i) {
         const auto &fn = ext.functions[i];
-        // COPY needs a different frame and a variable number of input or
-        // output columns. Only publish callbacks the worker can marshal.
-        if (fn.kind != IB_SCALAR && fn.kind != IB_AGGREGATE && fn.kind != IB_TABLE) {
-            auto reason = fn.kind == IB_COPY ? "COPY unavailable via C++ dependencies"
-                                             : "unsupported C dependency callback kind";
-            m.skip(fn.name ? fn.name : "", reason);
+        if (fn.kind != IB_SCALAR && fn.kind != IB_AGGREGATE && fn.kind != IB_TABLE &&
+            fn.kind != IB_COPY && fn.kind != IB_REPLACEMENT && fn.kind != IB_HOOK &&
+            fn.kind != IB_SETTING && fn.kind != IB_CAST && fn.kind != IB_TRY_CAST) {
+            m.skip(fn.name ? fn.name : "", "unsupported C dependency callback kind");
             continue;
         }
         m.descriptors.push_back(fn);

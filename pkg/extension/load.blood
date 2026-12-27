@@ -45,7 +45,6 @@ priv struct NativeField { priv name: u64, priv kind: u64 }
 @repr(C) @derive(Copy)
 priv struct NativeTable { priv columns: u64, priv user: u64 }
 
-priv const CONSTANT_ARGUMENTS: u64 = 32
 priv const TYPED_OPTIONS: u64 = 64
 priv const FIELD_BYTES: u64 = 16
 priv const MODULE_BYTES: u64 = 64
@@ -55,6 +54,9 @@ priv const REPLACEMENT: u64 = 4
 priv const COPY: u64 = 5
 priv const SETTING: u64 = 6
 priv const SETTING_GLOBAL: u64 = 512
+priv const HOOK: u64 = 7
+priv const CAST: u64 = 8
+priv const TRY_CAST: u64 = 9
 
 priv fn at<T>(addr: u64) -> std.ffi.MutPtr<T> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(addr) }
 
@@ -156,7 +158,7 @@ priv fn checked_type(kind: u64, name: str, types: u64) -> u64 fails { Error } {
     fail .Message { what: "$name: unsupported extension type $kind" }
 }
 
-priv fn identifier(name: str) -> bool {
+pub fn identifier(name: str) -> bool {
     if name.len() == 0 || std.text.is_ascii_digit(name.byte(0)) { return false }
     for b in std.bytes.of_str(name) { if b != '_' && !std.text.is_ascii_alnum(b) { return false } }
     true
@@ -187,14 +189,34 @@ priv fn read_fields(columns: u64, count: u64, name: str, types: u64, quoted: boo
     move fields
 }
 
-priv fn registration(f: NativeFunction, move name: str, address: u64) -> Function needs { std.Unsafe } fails { Error } {
+priv fn only_scalar(f: NativeFunction) -> bool {
+    f.scalar != 0 && f.state_size == 0 && f.init == 0 && f.update == 0 && f.combine == 0 && f.finalize == 0 && f.destroy == 0
+}
+
+priv fn registration(f: NativeFunction, move name: str, address: u64, types: u64) -> Function needs { std.Unsafe } fails { Error } {
+    if f.kind == CAST || f.kind == TRY_CAST {
+        if f.argc != 1 || !valid_array(f.args, 8) || (f.flags != 0 && f.flags != 2) || !only_scalar(f) {
+            fail .Message { what: "$name: invalid cast descriptor" }
+        }
+        let arg = checked_type(at<u64>(f.args).read(), name, types)?
+        let result = checked_type(f.result, name, types)?
+        let metadata = cast_metadata(name)?
+        return Function { name: move name, args: [arg], positional: 1, result, aggregate: false,
+            cast_kind: f.kind, cast: .Some(move metadata), flags: f.flags, address }
+    }
+    if f.kind == HOOK {
+        if f.argc != 3 || !valid_array(f.args, 24) || at<u64>(f.args).read() != 4 || at<u64>(f.args + 8).read() != 4
+            || at<u64>(f.args + 16).read() != 4 || f.result != 4 || f.flags != 0 || !only_scalar(f) {
+            fail .Message { what: "$name: invalid hook descriptor" }
+        }
+        return Function { name: move name, args: [4, 4, 4], positional: 3, result: 4, aggregate: false, hook: true, flags: 0, address }
+    }
     if f.kind == REPLACEMENT {
         if f.argc != 1 || !valid_array(f.args, 8) || at<u64>(f.args).read() != 4 || f.result != 4
-            || f.flags != 0 || f.scalar == 0 || f.state_size != 0 || f.init != 0 || f.update != 0
-            || f.combine != 0 || f.finalize != 0 || f.destroy != 0 {
+            || (f.flags != 0 && f.flags != REPLACEMENT_PATH) || !only_scalar(f) {
             fail .Message { what: "$name: invalid replacement scan descriptor" }
         }
-        return Function { name: move name, args: [4], positional: 1, result: 4, aggregate: false, replacement: true, flags: 0, address }
+        return Function { name: move name, args: [4], positional: 1, result: 4, aggregate: false, replacement: true, flags: f.flags, address }
     }
     if f.argc != 0 || f.args != 0 || f.result != 0 || f.flags != 0 || f.scalar != 0 || f.combine != 0 {
         fail .Message { what: "$name: invalid COPY descriptor" }
@@ -207,17 +229,45 @@ priv fn registration(f: NativeFunction, move name: str, address: u64) -> Functio
     Function { name: move name, args: [], result: 0, aggregate: false, copy: true, flags: 0, address }
 }
 
+priv fn read_parameters(f: NativeFunction, name: str, args: Vec<u64>) -> (u64, u64, Vec<str>, u64)
+    needs { std.Unsafe } fails { Error }
+{
+    if f.flags & DYNAMIC_SCHEMA != 0 && f.result != 0 { fail .Message { what: "$name: invalid dynamic table descriptor" } }
+    let typed = f.flags & (TYPED_OPTIONS | PARAMETERS) != 0
+    if typed && !valid_array(f.user, 40) { fail .Message { what: "$name: invalid typed options" } }
+    let (positional, optional, names): (u64, u64, Vec<str>) = if f.flags & (DYNAMIC_SCHEMA | PARAMETERS) != 0 {
+        parameters(f, name)?
+    } else { (f.argc, 0, []) }
+    let options: u64 = 0
+    if typed {
+        options = at<u64>(f.user + 32).read()
+        if (options & optional) != options || (positional == 64 && options != 0) || (positional < 64 && options & ((1u64 << positional) - 1) != 0) {
+            fail .Message { what: "$name: invalid typed option mask" }
+        }
+    }
+    if f.flags & VARIADIC != 0 {
+        if positional == 0 || optional & (1u64 << (positional - 1)) != 0 || names.len() > 0 && names[positional - 1].len() != 0 {
+            fail .Message { what: "$name: invalid variadic parameter" }
+        }
+    }
+    let input = (f.flags & TABLE_INPUT_MASK) >> TABLE_INPUT_SHIFT
+    if input != 0 && (input > positional || args[input - 1] != 4 || optional & (1u64 << (input - 1)) != 0
+        || input == positional && f.flags & VARIADIC != 0) {
+        fail .Message { what: "$name: invalid table input parameter" }
+    }
+    (positional, optional, move names, options)
+}
+
 priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
     let name: str = std.text.ascii_lower_str(descriptor_text(f.name, "function name")?)
     if !identifier(name) { fail .Message { what: "invalid function name $name" } }
-    if f.kind == REPLACEMENT || f.kind == COPY { return registration(f, move name, address)? }
+    if f.kind is REPLACEMENT | COPY | HOOK | CAST | TRY_CAST { return registration(f, move name, address, types)? }
     if f.kind == SETTING {
         let kind = checked_type(f.flags >> 16, name, types)?
         if !setting_leaf(kind) && kind < NESTED || f.argc != 2 || !valid_array(f.args, 16)
             || at<u64>(f.args).read() != 2 || at<u64>(f.args + 8).read() != 4 || f.result != 4
-            || f.flags & 65535 != (f.flags & SETTING_GLOBAL) || f.scalar == 0 || f.state_size != 0
-            || f.init != 0 || f.update != 0 || f.combine != 0 || f.finalize != 0 || f.destroy != 0 {
+            || f.flags & 65535 != (f.flags & SETTING_GLOBAL) || !only_scalar(f) {
             fail .Message { what: "$name: invalid setting descriptor" }
         }
         return Function { name: move name, args: [2, 4], result: kind, aggregate: false, setting: true,
@@ -227,7 +277,10 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
     let aggregate: bool = f.kind == 2
     let table: bool = f.kind == 3
     let dynamic: bool = f.flags & DYNAMIC_SCHEMA != 0
-    let allowed: u64 = if table && dynamic { 8 | DYNAMIC_SCHEMA | TYPED_OPTIONS } else if table { 8 } else if aggregate { 9 | IGNORE_COLLATION } else { 11 | CONSTANT_ARGUMENTS | RESOLVE_SCALAR | IGNORE_COLLATION }
+    let allowed: u64 = if table && dynamic { 8 | DYNAMIC_SCHEMA | TYPED_OPTIONS | VARIADIC | TABLE_INPUT_MASK }
+        else if table { 8 }
+        else if aggregate { 9 | CONSTANT_ARGUMENTS | IGNORE_COLLATION | PARAMETERS | VARIADIC }
+        else { 11 | CONSTANT_ARGUMENTS | RESOLVE_SCALAR | IGNORE_COLLATION | PARAMETERS | VARIADIC }
     if (f.flags & allowed) != f.flags { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
     if aggregate || table {
         if f.state_size == 0 || f.state_size > std.i64.MAX.to_u64() {
@@ -249,22 +302,14 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
         fail .Message { what: "$name: invalid scalar resolver" }
     }
     if dynamic && f.argc > 64 { fail .Message { what: "$name: more than 64 table arguments" } }
-    if !dynamic && f.argc > 16 { fail .Message { what: "$name: more than 16 arguments" } }
+    if !dynamic && f.argc > 64 { fail .Message { what: "$name: more than 64 arguments" } }
     if f.argc > 0 && !valid_array(f.args, f.argc * 8) { fail .Message { what: "$name: invalid argument types" } }
     let args: Vec<u64> = []
     for i in 0..f.argc {
         let kind: u64 = at<u64>(f.args + i * 8).read()
         args.push(if kind == ANY { ANY } else { checked_type(kind, name, types)? })
     }
-    let (positional, optional, names): (u64, u64, Vec<str>) = if dynamic { parameters(f, name)? } else { (f.argc, 0, []) }
-    let options: u64 = 0
-    if f.flags & TYPED_OPTIONS != 0 {
-        if !valid_array(f.user, 40) { fail .Message { what: "$name: invalid typed options" } }
-        options = at<u64>(f.user + 32).read()
-        if (options & optional) != options || (positional == 64 && options != 0) || (positional < 64 && options & ((1u64 << positional) - 1) != 0) {
-            fail .Message { what: "$name: invalid typed option mask" }
-        }
-    }
+    let (positional, optional, names, options) = read_parameters(f, name, args)?
     let fields: Vec<Field> = if table && !dynamic { table_fields(f, name, types)? } else { [] }
     let result: u64 = if table || resolve { f.result } else { checked_type(f.result, name, types)? }
     Function { name: move name, args: move args, result, aggregate, fields: move fields, positional, optional, options, names: move names, flags: f.flags, address }
@@ -285,8 +330,15 @@ priv fn read_module(handle: u64, descriptor: u64, host: bool) -> Module needs { 
     let shapes = read_shapes(descriptor, m.size, mut left, mut expanded)?
     let schema_bytes: u64 = MAX_SCHEMA_BYTES - left
     let functions: Vec<Function> = []
+    let hooks: Map<str, bool> = Map.new()
     for i in 0..m.count {
         let f = read_function(m.functions + i * FUNCTION_BYTES, shapes.len())?
+        // Mixed dependencies may each own PRAGMAs. The first provider
+        // that recognizes the requested statement handles it.
+        if f.hook && f.name != "pragma" {
+            if hooks.contains(f.name) { fail .Message { what: "duplicate extension hook ${f.name}" } }
+            hooks.insert(f.name.clone(), true)
+        }
         if signature_room(f, expanded, schema_bytes, mut left)? { f.shapes = shapes.clone() }
         functions.push(move f)
     }

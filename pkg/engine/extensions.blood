@@ -32,13 +32,13 @@ priv enum ExtensionKind {
 }
 
 priv fn extension_kind(extensions: Vec<extension.Function>, name: str) -> ExtensionKind {
-    for f in extensions { if !f.copy && !f.replacement && !f.setting && !f.is_table() && same_name(f.name, name) { return if f.aggregate { .Aggregate } else { .Scalar } } }
+    for f in extensions { if f.sql_function() && !f.is_table() && same_name(f.name, name) { return if f.aggregate { .Aggregate } else { .Scalar } } }
     .Absent
 }
 
 priv fn check_extension_call(c: sql.Call, kind: ExtensionKind) fails { exec.Error } {
     if c.over.len() > 0 || c.bare { fail at_error(c.at, "${c.name} isn't a window function") }
-    if c.named.len() > 0 || c.star { fail at_error(c.at, "${c.name} takes positional arguments only") }
+    if c.star { fail at_error(c.at, "${c.name} does not take *") }
     if c.distinct || c.order.len() > 0 || c.ignore is .Some(_) { fail at_error(c.at, "${c.name} takes no DISTINCT, ORDER BY, IGNORE NULLS or RESPECT NULLS") }
     if kind == .Scalar && c.filter.len() > 0 { fail at_error(c.at, "FILTER needs an aggregate and ${c.name} isn't one") }
 }
@@ -68,22 +68,13 @@ priv fn extension_cast_cost(x: exec.Ex, t: exec.Type) -> Option<u64> {
     .None
 }
 
-/// Even at 16 arguments of 4096 parts each, all their decimal precisions together
+/// Even at 64 arguments of 4096 parts each, all their decimal precisions together
 /// break ties between widenings without counting for a single cast.
 priv fn extension_value_cost(x: exec.Ex, kind: u64) -> Option<u64> {
     let t: exec.Type = exec.extension_type(kind)
     let step: u64 = extension_cast_cost(x, t)?
     let precision: u64 = if step > 0 && t is .Decimal { precision: p, .. } { p.to_u64() } else { 0 }
     .Some((step << 32) + precision)
-}
-
-/// SQL supplies positional arguments followed by named ones in any order.
-priv fn extension_slot(f: extension.Function, i: u64, positional: u64, names: Vec<str>) -> Option<u64> {
-    if i < positional { return .Some(i) }
-    for j in 0..f.names.len() {
-        if f.names[j].len() > 0 && same_name(f.names[j], names[i - positional]) { return .Some(j) }
-    }
-    .None
 }
 
 /// Prefer an existing tag. Each call has its own additional shapes, whose
@@ -113,10 +104,11 @@ priv fn extension_any(b: Binder, f: extension.Function, t: exec.Type, mut shapes
 
 /// Save concrete argument tags before lowering INTEGER and BIGINT to the same
 /// register type. The empty vector uses the unmodified registration.
-priv fn extension_inputs(b: Binder, k: u64, args: Vec<exec.Ex>) -> extension.Inputs fails { exec.Error } {
+priv fn extension_inputs(b: Binder, k: u64, args: Vec<exec.Ex>, present: u64 = 0) -> extension.Inputs fails { exec.Error } {
     let f: view extension.Function = b.extensions[k]
-    if !f.args.contains(extension.ANY) { return extension.Inputs {} }
-    let inputs = extension.Inputs { kinds: f.args.clone() }
+    let inputs = extension.Inputs { present }
+    if !f.args.contains(extension.ANY) && f.flags & extension.VARIADIC == 0 { return move inputs }
+    inputs.kinds = [f.args[extension_declaration(f, args.len(), i)] for i in 0..args.len()]
     let left: u64 = 64 * 1024 * 1024
     for i in 0..inputs.kinds.len() {
         if inputs.kinds[i] == extension.ANY {
@@ -127,18 +119,11 @@ priv fn extension_inputs(b: Binder, k: u64, args: Vec<exec.Ex>) -> extension.Inp
 }
 
 priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, names: Vec<str>) -> Option<u64> {
-    let positional: u64 = args.len() - names.len()
-    if f.dynamic() {
-        if positional > f.positional || args.len() > f.args.len() { return .None }
-    } else if names.len() != 0 || args.len() != f.args.len() { return .None }
+    let slots = extension_arguments(f, args.len(), names)?
     let cost: u64 = 0
-    let present: u64 = 0
     for i in 0..args.len() {
-        let j: u64 = extension_slot(f, i, positional, names)?
-        // A standard argument can be given by position or by name, once.
+        let j = extension_declaration(f, slots.width, slots.slots[i])
         let bit: u64 = 1u64 << j
-        if present & bit != 0 { return .None }
-        present |= bit
         let kind: u64 = f.args[j]
         // Keyword options are not positional overload discriminators.
         // The selected descriptor casts their values explicitly below.
@@ -153,7 +138,7 @@ priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, nam
         } else if args[i].typ == .Null {
             // An untyped NULL prefers ANY, retaining ties among concrete overloads.
             1u64 << 32
-        } else if kind < extension.NESTED { extension_value_cost(args[i], kind)? }
+        } else if kind < extension.NESTED { extension_argument_cost(b, args[i], kind)? }
         else {
             let .Nested(k) = args[i].typ else { return .None }
             extension_part_cost(b.shapes[k.to_u64()], 0, f.shapes, kind)?
@@ -161,21 +146,21 @@ priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, nam
         // All 64 wildcard slots together cost less than a widening.
         cost += step
     }
-    if f.dynamic() {
-        let required: u64 = if f.args.len() == 64 { std.u64.MAX } else { (1u64 << f.args.len()) - 1 }
-        if (present | f.optional) & required != required { return .None }
-    }
+    // For otherwise identical matches prefer an explicit name and a fixed arity.
+    if slots.keywords { cost += 2 }
+    if f.flags & extension.VARIADIC != 0 { cost += 1 }
     .Some(cost)
 }
 
 /// The descriptor and supplied-argument mask. Convert only once the overload is known.
-priv fn resolve_extension(mut b: Binder, name: str, at: u64, table: bool, mut args: Vec<exec.Ex>, names: Vec<str> = []) -> (u64, u64) fails { exec.Error } {
+priv fn resolve_extension(mut b: Binder, name: str, at: u64, table: bool, mut args: Vec<exec.Ex>, names: Vec<str> = [], relation: u64 = 0) -> (u64, u64) fails { exec.Error } {
     let best: Option<u64> = .None
     let least: u64 = std.u64.MAX
     let tied: bool = false
     for i in 0..b.extensions.len() {
         let f: view extension.Function = b.extensions[i]
-        if f.copy || f.replacement || f.setting || table != f.is_table() || !same_name(name, f.name) { continue }
+        if !f.sql_function() || table != f.is_table() || !same_name(name, f.name) { continue }
+        if table && (f.flags & extension.TABLE_INPUT_MASK) >> extension.TABLE_INPUT_SHIFT != relation { continue }
         let .Some(cost) = extension_cost(b, args, f, names) else { continue }
         if cost == least { tied = true }
         if cost < least { best = .Some(i); least = cost; tied = false }
@@ -186,26 +171,19 @@ priv fn resolve_extension(mut b: Binder, name: str, at: u64, table: bool, mut ar
     }
     if tied { fail at_error(at, "ambiguous call to $name, cast its arguments to select an overload") }
     let present: u64 = 0
-    if b.extensions[k].dynamic() {
-        let f: view extension.Function = b.extensions[k]
-        let positional: u64 = args.len() - names.len()
-        let supplied = std.mem.take(mut args)
-        for _ in f.args { args.push(exec.Ex.null(.Null)) }
-        let i: u64 = 0
-        for a in move supplied {
-            let .Some(j) = extension_slot(f, i, positional, names) else { fail at_error(at, "unknown argument to $name") }
-            args[j] = move a
-            present |= 1u64 << j
-            i += 1
-        }
+    if b.extensions[k].dynamic() || b.extensions[k].flags & extension.PARAMETERS != 0 {
+        let .Some(slots) = extension_arguments(b.extensions[k], args.len(), names) else { fail at_error(at, "invalid arguments to $name") }
+        present = slots.present
+        extension_reorder(mut b, slots, mut args, names)?
     }
     for i in 0..args.len() {
-        let kind: u64 = b.extensions[k].args[i]
+        let j = extension_declaration(b.extensions[k], args.len(), i)
+        let kind: u64 = b.extensions[k].args[j]
         if kind == extension.ANY {
             // SQL NULL has no physical type. Omitted slots also need a valid
-            // vector, and remain distinguishable by the table's presence mask.
+            // vector, and remain distinguishable by the presence mask.
             if args[i].typ == .Null { args[i] = exec.Ex.null(.Whole(.I32)) }
-        } else if kind < extension.NESTED { args[i] = cast(args[i].clone(), exec.extension_type(kind))? }
+        } else if kind < extension.NESTED { args[i] = extension_argument_cast(mut b, args[i], kind)? }
         else {
             let parts: Vec<tabular.Part> = extension_parts(b.extensions[k].shapes, kind)?
             args[i] = become(mut b, args[i], parts)?
@@ -228,13 +206,13 @@ priv fn resolve_scalar_type(mut b: Binder, k: u64, args: Vec<exec.Ex>, mut input
 }
 
 priv fn extension_scalar(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
-    let args: Vec<exec.Ex> = bind_all(mut b, c.args)?
+    let (args, names) = bind_extension_args(mut b, c, false)?
     // Resolution can cast away the argument collations. Check them on the
     // original expressions and apply that result only to propagating overloads.
     let original: Result<Option<exec.Type>, exec.Error> = try collation_of(args)
-    let (k, _) = resolve_extension(mut b, c.name, c.at, false, mut args)?
+    let (k, present) = resolve_extension(mut b, c.name, c.at, false, mut args, names)?
     let collation: Option<exec.Type> = if b.extensions[k].flags & extension.IGNORE_COLLATION != 0 { .None } else { (move original)? }
-    let inputs = extension_inputs(b, k, args)?
+    let inputs = extension_inputs(b, k, args, present)?
     let seed: i64 = if b.extensions[k].flags & 2 != 0 { seed_at(mut b, c.at) } else { 0 }
     let t: exec.Type = resolve_scalar_type(mut b, k, args, mut inputs, collation)?
     let f: view extension.Function = b.extensions[k]
@@ -247,16 +225,16 @@ priv fn extension_scalar(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Err
 priv fn extension_group(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
     let top: u64 = b.calls.len() - 1
     if b.calls[top].refuse.len() > 0 { fail at_error(c.at, "${c.name} can't be used in ${b.calls[top].refuse}") }
-    let args: Vec<exec.Ex> = bind_inner(mut b, c.args)?
+    let (args, names) = bind_extension_args(mut b, c, true)?
     // Resolution can cast away the argument collations. Check them on the
     // original expressions and apply that result only to propagating overloads.
     let original: Result<Option<exec.Type>, exec.Error> = try collation_of(args)
-    let (k, _) = resolve_extension(mut b, c.name, c.at, false, mut args)?
+    let (k, present) = resolve_extension(mut b, c.name, c.at, false, mut args, names)?
     let collation: Option<exec.Type> = if b.extensions[k].flags & extension.IGNORE_COLLATION != 0 { .None } else { (move original)? }
     let filter: Vec<exec.Ex> = []
     for e in bind_inner(mut b, c.filter)? { truth(mut b, e)?.conjuncts(mut filter) }
     let t: exec.Type = extension_result(mut b, k, collation)?
-    let inputs = extension_inputs(b, k, args)?
+    let inputs = extension_inputs(b, k, args, present)?
     let kind: exec.AggKind = .Extension((b.extensions[k].address, t))
     if b.extensions[k].flags & 2 == 0 {
         for a in b.calls[top].aggs { if a.kind == kind && a.native_args == inputs && a.arg == args && a.filter == filter { return exec.Ex.col(a.id, t) } }

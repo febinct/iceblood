@@ -54,11 +54,13 @@ pub fn execute(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Poo
     if lake.nested_read { most.scan.workers = 1; most.memory = std.num.min(most.memory, limits.memory) }
     let scope_key = enter_nested(mut lake, pool, most)?
     defer leave_nested(mut lake, scope_key, pool)
+    let storage = begin_storage(lake)?
     most.memory = pool.limit_memory(most.memory)
     if most.trial > 0 && (most.time == 0 || most.time > most.trial) { most.time = most.trial }
     let got: Result<Answer, Error> = if most.time == 0 { try execute_within(text, values, mut lake, pool, most, flow) } else { try execute_in_time(text, values, mut lake, pool, most, flow) }
     match move got {
         .Ok(a) => {
+            end_storage(lake, storage) catch { e => { a.close(); fail e } }
             // Stopped for memory after the last operator that looks, it has an answer that nobody could read.
             if pool.finish() is .Some(what) {
                 if !may_change(text) {
@@ -70,7 +72,11 @@ pub fn execute(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Poo
             if scope_key != 0 { publish_nested(mut lake, scope_key, pool) catch { e => { a.close(); fail e } } }
             move a
         }
-        .Err(e) => { fail if pool.out_of_memory() is .Some(what) { over_limit(what, most) } else { e } }
+        .Err(e) => {
+            // The statement error takes precedence over a rollback failure.
+            end_storage(lake, storage, true) catch { _ => fail e.clone() }
+            fail if pool.out_of_memory() is .Some(what) { over_limit(what, most) } else { e }
+        }
     }
 }
 
@@ -116,13 +122,13 @@ priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objs
     let want_trace: bool = !lake.nested_read && !pool.trace.is_on() && lake.follows && (!(lake.profiling.format is .Off | .NoOutput) || should_record_log(lake, "HTTP", .Debug))
     if want_trace { pool.record() }
     let reading: u64 = pool.trace.begin("parse")
-    let parsed: Result<(sql.Statement, u64), sql.SyntaxError> = try sql.parse_statement(text)
+    let parsed: Result<(sql.Statement, u64, Option<str>), Error> = try parse_syntax(text, lake)
     pool.trace.end(reading)
-    let (s, wanted) = match move parsed {
+    let (s, wanted, rewritten) = match move parsed {
         .Ok(x) => move x,
-        .Err(sql.SyntaxError { at, what }) => {
+        .Err(e) => {
             if want_trace { let _ = pool.recorded() }
-            fail syntax_error(text, at, what)
+            fail e
         }
     }
     if most.trial > 0 && !(s is .Query { .. }) {
@@ -135,7 +141,9 @@ priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objs
         if want_trace { let _ = pool.recorded() }
         fail e
     } } }
-    let got: Result<Answer, Error> = try run_filled(s, wanted, text, values, mut lake, pool, most, flow)
+    let got: Result<Answer, Error> = if rewritten is .Some(source) {
+        try run_filled(s, wanted, source, values, mut lake, pool, most, flow)
+    } else { try run_filled(s, wanted, text, values, mut lake, pool, most, flow) }
     let total_ns: u64 = std.perf.now_ns() - t0
     let rec: Option<trace.Recording> = if want_trace {
         .Some(pool.recorded())
@@ -157,6 +165,7 @@ priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objs
 
 /// Runs statement `s` of `text`, which needs `wanted` values, with what the session keeps filled in.
 priv fn run_filled(s: sql.Statement, wanted: u64, text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, most: Limits, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if s is .Query { .. } { pre_bind_extensions(lake.extensions, text)? }
     let filled: sql.Statement = lake.fill_in(s, text, [], most)?
     let known: Vec<exec.Ex> = constants_of(values, wanted)?
     if lake.kept.sequences.len() == 0 { return shown_there(run_parsed(filled, text, known, mut lake, pool, most, flow)?, lake) }
@@ -180,7 +189,6 @@ priv fn run_parsed(s: sql.Statement, text: str, known: Vec<exec.Ex>, mut lake: L
         let (of, own) = lake.executed(call, text, limits)?
         return run_parsed(of, own, known, mut lake, pool, limits, flow)?
     }
-    if lake.nested != 0 && lake.nested_pins != 0 && s is .Query { .. } { allow_nested(lake.nested_pins)? }
     let j = Job { text: text.clone(), known: known.clone(), limits: limits.clone(), zone: lake.kept.zone.clone(), arrows: lake.kept.arrows, collation: lake.kept.collation.clone() }
     if s is .Begin { .. } | .Commit | .Rollback {
         take_turn(s, mut lake, pool)?
@@ -234,7 +242,10 @@ priv fn run_keeping_rejects(j: Job, s: sql.Statement, mut lake: Lake, pool: objs
 
 /// Carries out any statement but those that start and end transactions.
 priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    if s is .Query { query } { return run_query(j, query, mut lake, pool, flow)? }
+    if s is .Query { query } {
+        let key: u64 = if lake.nested != 0 { lake.nested_pins } else { 0 }
+        return run_query(j, query, mut lake, pool, flow, key)?
+    }
     if rows_shown(j, s, mut lake, pool)? is .Some(t) { return list_out(j, t, pool)? }
     if s is .Explain { analyze, json, of } { return explain(j, analyze, json, of, mut lake, pool)? }
     if s is .Maintain { task: .Call { call } } && is_session_procedure(call.name) {
@@ -243,6 +254,12 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
     if s is .Keep { keep } {
         if !lake.follows { fail said("a server's variables, options, macros, types, sequences and prepared statements are set up in its own init.sql, not by its clients") }
         if !lake.take_step(keep)? {
+            if keep is .Option { name, values, pragma: .Some(args), .. } {
+                if extension_pragma(j, lake, name, values, args)? is .Some((sql_text, query)) {
+                    let rewritten = Job { text: move sql_text, ..j.clone() }
+                    return run_query(rewritten, query, mut lake, pool, flow)?
+                }
+            }
             if keep is .Variable { name, value } { keep_value(j, name, value, mut lake, pool)? }
             if keep is .CreateType { make, replace, absent, .. } {
                 let words: Vec<str> = names_from(j, make.query[0], mut lake, pool)?
@@ -380,9 +397,10 @@ priv fn change_rows_bare(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
 /// The names and types of the columns that a statement answers with, without running it, and what nested types
 /// are made of.
 pub fn columns_of(given: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool) -> (Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let text: str = given.clone()
-    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let (s, wanted, rewritten) = parse_syntax(given, lake)?
+    let text: str = rewritten ?? given.clone()
     let known: Vec<exec.Ex> = constants_of(values, wanted)?
+    if s is .Query { .. } { pre_bind_extensions(lake.extensions, text)? }
     s = lake.fill_in(s, text, [], Limits {})?
     if s is .Execute { call } {
         let (of, own) = lake.executed(call, text, Limits {})?
@@ -392,6 +410,8 @@ pub fn columns_of(given: str, values: Vec<Value>, mut lake: Lake, pool: objstore
     if s is .Stepped { steps, of } { s = without_steps(steps, of, text, known, mut lake, pool)? }
     match s {
         .Query { query } => prepare_query(query, text, known, mut lake, pool)?.columns(),
+        .Keep { keep: .Option { name, pragma: .Some(_), .. } } if extension_pragma_candidate(lake, name) =>
+            fail said("cannot describe extension PRAGMA $name without executing its callback"),
         .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases | .ShowIndexes { .. } => shape_shown(s),
         .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } | .Truncate { .. } => (["Count"], [.Int], []),
         .Change { with, returning, of } => {

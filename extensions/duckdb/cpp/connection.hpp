@@ -23,3 +23,15 @@ public:
     void *chunk(uint64_t offset, uint64_t count) const;
 };
 }
+
+namespace duckdb {
+struct DatabaseInstance;
+struct SecretType;
+struct CreateSecretFunction;
+struct ExtensionLoader {
+    DatabaseInstance *db;
+    __attribute__((visibility("default"))) DatabaseInstance &GetDatabaseInstance() const;
+    __attribute__((visibility("default"))) void RegisterSecretType(SecretType);
+    __attribute__((visibility("default"))) void RegisterFunction(CreateSecretFunction);
+};
+}

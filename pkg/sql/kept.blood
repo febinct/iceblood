@@ -58,7 +58,7 @@ pub enum Keeping {
     Variable { name: str, value: Expr }
     /// `wide` and `session` record explicit GLOBAL and SESSION. Extensions choose
     /// their own scope when neither is specified. Keep SQL NULL distinct from 'null'.
-    Option { name: str, values: Vec<str>, at: u64, wide: bool, session: bool = false, listed: bool = false, bare: bool = false, literal: OptionLiteral = .Text }
+    Option { name: str, values: Vec<str>, at: u64, wide: bool, session: bool = false, listed: bool = false, bare: bool = false, literal: OptionLiteral = .Text, pragma: Option<Vec<(str, OptionLiteral)>> = .None }
     ResetVariable { name: str }
     ResetOption { name: str, at: u64, wide: bool, session: bool = false }
     CreateMacro { make: Macro, replace: bool, absent: bool, at: u64 }
@@ -136,13 +136,7 @@ fn Parser.keeping(mut p: Parser) -> Option<Keeping> fails { SyntaxError } {
             let (values, listed, literal) = p.option_values()?
             return .Some(.Option { name: name, values: move values, at: at, wide: false, listed, literal: move literal })
         }
-        if p.take_symbol("(") {
-            if p.take_symbol(")") { return .Some(.Option { name: name, values: [], at: at, wide: false, bare: true }) }
-            let (values, listed, literal) = p.option_values()?
-            p.expect_symbol(")")?
-            return .Some(.Option { name: name, values: move values, at: at, wide: false, listed, literal: move literal })
-        }
-        return .Some(.Option { name: name, values: [], at: at, wide: false, bare: true })
+        return .Some(p.pragma_call(name, at)?)
     }
     if p.take_word("prepare") {
         let name: str = p.quoted_name("a name")?
@@ -233,7 +227,40 @@ priv fn Parser.option_map(mut p: Parser) -> str fails { SyntaxError } {
     "{${std.text.join(items, ", ")}}"
 }
 
-priv fn Parser.option_values(mut p: Parser) -> (Vec<str>, bool, OptionLiteral) fails { SyntaxError } {
+/// Bare and parenthesized pragmas can be extension calls. Retain each
+/// argument's name and literal kind until we know if this is a setting.
+priv fn Parser.pragma_call(mut p: Parser, name: str, at: u64) -> Keeping fails { SyntaxError } {
+    if !p.take_symbol("(") || p.take_symbol(")") {
+        return .Option { name: name.clone(), values: [], at, wide: false, bare: true, pragma: .Some([]) }
+    }
+    if p.is_symbol("[") || p.is_word("map") && p.symbol_at(1, "{") {
+        let (values, listed, literal) = p.option_values()?
+        p.expect_symbol(")")?
+        return .Option { name: name.clone(), values: move values, at, wide: false, listed, literal: move literal }
+    }
+    let values: Vec<str> = []
+    let args: Vec<(str, OptionLiteral)> = []
+    let named: bool = false
+    loop {
+        let key: str = ""
+        if p.symbol_at(1, "=") || p.symbol_at(1, ":") && p.symbol_at(2, "=") {
+            key = std.text.lower(p.any_name("an argument name")?)
+            let _ = p.take_symbol(":")
+            p.expect_symbol("=")?
+            named = true
+        } else if named { fail p.unexpected("a named PRAGMA argument") }
+        let (one, listed, literal) = p.option_values(true)?
+        if listed || literal is .Nested(_) { fail p.unexpected("a scalar PRAGMA argument") }
+        values.push(one[0].clone())
+        args.push((move key, move literal))
+        if !p.take_symbol(",") { break }
+    }
+    p.expect_symbol(")")?
+    let literal = args[args.len() - 1].1.clone()
+    .Option { name: name.clone(), values: move values, at, wide: false, literal: move literal, pragma: .Some(move args) }
+}
+
+priv fn Parser.option_values(mut p: Parser, single: bool = false) -> (Vec<str>, bool, OptionLiteral) fails { SyntaxError } {
     if p.is_word("map") && p.symbol_at(1, "{") {
         p.i += 1
         return ([], false, .Nested(p.option_map()?))
@@ -258,7 +285,7 @@ priv fn Parser.option_values(mut p: Parser) -> (Vec<str>, bool, OptionLiteral) f
         else if t.kind == .Word && v is "true" | "false" { literal = .Bool(v == "true") }
         else if t.said.len() > 0 { literal = .Word(t.said) }
         out.push(move v)
-        if !p.take_symbol(",") || listed && p.is_symbol("]") { break }
+        if single && !listed || !p.take_symbol(",") || listed && p.is_symbol("]") { break }
     }
     if listed {
         p.expect_symbol("]")?

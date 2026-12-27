@@ -4,7 +4,7 @@
 #include "bridge.h"
 
 typedef struct {
-    ib_dynamic_table desc;
+    ib_table_with_options signature;
     ib_duck_function *fn;
     idx_t positional_only;
     const char *names[IB_MAX_DYNAMIC_ARGS];
@@ -25,6 +25,6 @@ typedef struct {
 
 void ib_duck_tables_api(duckdb_ext_api_v2 *api);
 DUCKDB_V2_ERROR ib_duck_table_prepare(ib_duck_table *table, ib_duck_function *fn,
-                                       const duckdb_v2_identifier_t *parameters, duckdb_v2_error_info_handle *err);
+                                       duckdb_v2_error_info_handle *err);
 
 #endif

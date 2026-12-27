@@ -35,6 +35,9 @@ struct Module {
     std::shared_ptr<void> files;
     std::shared_ptr<void> catalog;
     void *db = nullptr;
+    // Destroy callback state before the catalog and package mappings.
+    std::shared_ptr<void> macro_state, pragma_state, copy_state, secret_state;
+    std::shared_ptr<void> planning_state, storage_state, syntax_state, cast_state;
     std::vector<std::shared_ptr<void>> fields;
     std::shared_ptr<SessionSettings> session_settings;
     std::vector<ib_nested_type> shapes;

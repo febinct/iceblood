@@ -35,7 +35,7 @@ struct logical {
     struct _duckdb_v2_logical_type handle;
     atomic_size_t refs;
     uint64_t kind; // native primitive, IB_DECIMAL(p,s), IB_LIST, IB_STRUCT or IB_MAP
-    idx_t count, nodes, depth;
+    idx_t count, nodes, depth, stride; // nonzero only for ARRAY over an IB_LIST carrier
     member *fields;
     char *alias, *crs;
 };
@@ -55,6 +55,7 @@ logical *ib_lookup_alias(factory_handle factory, const duckdb_v2_str *name);
 const ib_registry *ib_input_types(ib_duck_function *fn, const ib_call *call, ib_registry *view);
 logical *ib_argument(ib_duck_function *fn, const ib_registry *types, idx_t index, const ib_vector *arg);
 bool ib_varchar_param(value_handle v, duckdb_v2_str *out);
+bool ib_array_param(value_handle v, idx_t *out);
 bool ib_decimal_param(value_handle v, uint8_t *out);
 void ib_duck_values_api(duckdb_ext_api_v2 *api);
 

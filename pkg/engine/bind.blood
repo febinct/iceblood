@@ -21,6 +21,8 @@ pub struct TableInfo {
     pub only: Option<Vec<tabular.Entry>> = .None,
     /// Which table of another format it is.
     pub source: Option<SourceRef> = .None,
+    /// A catalog table scanned through an extension transaction.
+    priv storage: Option<StorageRef> = .None,
     /// None or one: what it stands for, if it is a view. `table` is empty then.
     pub view: Vec<ViewInfo> = [],
     /// None or one: its rows, if they are here already.
@@ -43,6 +45,8 @@ pub struct ViewInfo {
     pub catalog: Vec<str> = [],
     /// The attached directories, which names in it can start with.
     priv others: Vec<str> = [],
+    /// A replacement scan may supply a default alias, such as the basename of a file.
+    priv replacement_alias: str = "",
     /// Whether this view is a `CREATE SECURE VIEW` security barrier.
     pub secure: bool = false,
 }
@@ -188,6 +192,8 @@ priv struct Calls {
 
 priv struct Binder {
     priv extensions: Vec<extension.Function>,
+    /// Opaque aliases from extension casts must survive ordinary projections.
+    priv cast_aliases: Map<u64, str> = Map.new(),
     priv tables: Vec<TableInfo>,
     priv columns: Vec<ColumnInfo>,
     /// Innermost last.
@@ -262,6 +268,7 @@ priv fn base_of(b: Binder, id: u64) -> Option<(u64, u64)> { b.bases.lookup(id) }
 
 /// Notes that column `to` has the values of column `from`, unchanged.
 priv fn passed_on(mut b: Binder, from: u64, to: u64) {
+    if b.cast_aliases.lookup(from) is .Some(alias) { b.cast_aliases.insert(to, alias.clone()) }
     if base_of(b, from) is .Some(at) { b.bases.insert(to, at) }
     if b.gaps.contains(from) { let _ = b.gaps.insert(to) }
 }
@@ -309,6 +316,9 @@ priv fn finished(mut b: Binder, move plan: Plan, output: Vec<Output>) -> Stateme
     let types: Vec<exec.Type> = [if ids[i] == output[i].id { kinds[i] } else { columns[ids[i]].typ } for i in 0..ids.len()]
     for c in mut columns { c.typ = c.typ.kept() }
     let s = Statement { plan: erased(top), output: move ids, names: move names, columns: move columns, shared: move shared, params: move params, shapes: b.shapes.clone(), types: move types, kinds: move kinds, collations: [collations_in(b.columns[o.id].typ, b.shapes) for o in output], declared: [declared_in(b, b.columns[o.id].typ) for o in output], said: move said, luck: b.luck, sown: b.sown }
+    if has_extension_hook(b.extensions, "planning") && (s.plan is .Rows { .. } | .Project { input: .Rows { .. }, .. }) {
+        s.planning_types = [c.typ for c in b.columns]
+    }
     check_deep(s)?
     s
 }
@@ -1045,10 +1055,17 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
         b.scopes[top].columns.append_cloned(columns)
         return plan.clone()
     }
+    if t is .Table { path, alias, columns, at } && find_cte(b, path) is .None && find_table(b, path) is .Some(k) && b.tables[k].storage is .Some(s) {
+        let args: Vec<sql.Expr> = [.Text { value: s.handle.clone() }, .Text { value: s.schema.clone() }, .Text { value: s.table.clone() }]
+        let scan = sql.TableRef.Function { name: s.scanner.clone(), args: move args, named: [], alias: called(path, alias), columns: columns.clone(), at }
+        return bind_extension_table(mut b, scan)?
+    }
     if t is .Table { path, alias, columns, at } && find_cte(b, path) is .None && find_table(b, path) is .Some(k) && b.tables[k].view.len() > 0 {
         let v: ViewInfo = b.tables[k].view[0].clone()
         let (plan, out) = bind_view(mut b, b.tables[k].path.clone(), v, at)?
-        add_columns(mut b, if alias.len() > 0 { alias } else { path[path.len() - 1] }, out, if columns.len() > 0 { columns } else { v.columns })?
+        let named: str = if alias.len() > 0 { alias.clone() } else if v.replacement_alias.len() > 0 { v.replacement_alias.clone() } else { path[path.len() - 1].clone() }
+        add_columns(mut b, named,
+            out, if columns.len() > 0 { columns } else { v.columns })?
         let made: Plan = numbered_or_not(mut b, plan, alone)
         return if v.secure { Plan.Secure { name: path_text(b.tables[k].path), input: move made } } else { made }
     }
@@ -1059,6 +1076,7 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
             let p: Plan = bind_table_ref(mut b, source)?
             sampled(mut b, p, sample, [source.clone()], first)?
         }
+        .Function { name, at, .. } if std.text.ascii_lower_str(name).starts_with(STORAGE_PREFIX) => fail at_error(at, "storage scans require an attached table"),
         .Function { name, .. } if extension_table(b.extensions, name) => bind_extension_table(mut b, t)?,
         .Function { name, alias, columns, at, .. } => bind_table_ref(mut b, .Table { path: call_path(at, innermost(b)), alias: if alias.len() > 0 { alias.clone() } else { name.clone() }, columns: columns.clone(), at: at })?,
         .Past { path, alias, columns, at, .. } => bind_table_ref(mut b, .Table { path: past_path(at, innermost(b)), alias: called(path, alias), columns: columns.clone(), at: at })?,
@@ -2413,6 +2431,7 @@ priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.S
         if items[i].alias.len() == 0 && exprs[i].op == .Col && same_name(b.columns[exprs[i].v.to_u64()].name, name) { name = b.columns[exprs[i].v.to_u64()].name.clone() }
         let id: u64 = new_column(mut b, name, exprs[i].typ)
         if exprs[i].op == .Col { passed_on(mut b, exprs[i].v.to_u64(), id) } else if exprs[i].typ == .Interval && is_gap(b, exprs[i]) { let _ = b.gaps.insert(id) }
+        if exprs[i].op != .Col && extension_cast_alias(b, exprs[i]) is .Some(alias) { b.cast_aliases.insert(id, alias.clone()) }
         made.push((id, exprs[i].clone()))
         out.push(Output { id: id, name: move name, known: read[i].clone() })
     }

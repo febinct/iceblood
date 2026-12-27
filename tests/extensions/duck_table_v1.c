@@ -68,6 +68,13 @@ static void bind_rows(duckdb_bind_info info) {
         duckdb_bind_set_error(info, "rejected in bind");
         return;
     }
+    duckdb_value pair = duckdb_bind_get_named_parameter(info, "pair");
+    if (pair) {
+        duckdb_logical_type type = duckdb_get_value_type(pair);
+        if (duckdb_get_type_id(type) != DUCKDB_TYPE_ARRAY || duckdb_array_type_array_size(type) != 2)
+            duckdb_bind_set_error(info, "wrong array type");
+        duckdb_destroy_value(&pair);
+    }
     duckdb_value heading = duckdb_bind_get_named_parameter(info, "heading");
     char *name = heading && !duckdb_is_null_value(heading) ? duckdb_get_varchar(heading) : NULL;
     duckdb_logical_type id = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);

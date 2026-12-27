@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,6 +23,7 @@ static_assert(sizeof(Definition) == 72 && offsetof(Definition, definition) == 8)
 // identify the CRS and keep nested datum/axis IDs separate from the CRS ID.
 class Reader {
     struct Invalid {};
+public:
     struct Node {
         enum Kind { String, Number, Keyword, Object, Array, Literal } kind;
         std::string value, key;
@@ -34,8 +36,10 @@ class Reader {
         }
     };
 
+private:
     const std::string &definition;
     std::string_view input;
+    size_t remaining = 262144;
     bool json;
     static bool digit(char c) { return c >= '0' && c <= '9'; }
     static bool alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
@@ -114,7 +118,8 @@ class Reader {
         return std::string(before.substr(0, before.size() - input.size()));
     }
     Node node(unsigned depth) {
-        if (depth > 64) throw Invalid{};
+        if (depth > 64 || !remaining) throw Invalid{};
+        --remaining;
         space();
         Node result{};
         char end;
@@ -215,6 +220,15 @@ class Reader {
     }
 public:
     explicit Reader(const std::string &text) : definition(text), input(text), json(false) {}
+    Node read_json() {
+        json = true;
+        try {
+            auto result = node(0);
+            space();
+            if (input.empty()) return result;
+        } catch (const Invalid &) {}
+        throw std::runtime_error("invalid or oversized C++ VARIANT JSON");
+    }
     Definition read() {
         space();
         auto text = input.substr(0, input.find_last_not_of(" \t\r\n") + 1);

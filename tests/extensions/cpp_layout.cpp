@@ -2,10 +2,18 @@
 // Compile with -fno-access-control -Wno-invalid-offsetof and IB_DUCKDB_PATCH=0 or 1.
 #include "../../extensions/duckdb/cpp/registration.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/parser/parsed_data/create_copy_function_info.hpp"
+#include "duckdb/parser/parsed_data/create_pragma_function_info.hpp"
+#include "duckdb/parser/parsed_data/create_macro_info.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/function/pragma_function.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/function/table_macro_function.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/main/http/http_transport_manager.hpp"
 #include "duckdb/main/http/http_retry_budget.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
+#include "duckdb/function/replacement_scan.hpp"
 #include "duckdb/common/types/type_manager.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parallel/task_scheduler_pool.hpp"
@@ -23,6 +31,7 @@
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/logical_type_info.hpp"
+#include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
@@ -60,6 +69,7 @@
 #include "duckdb/execution/operator/csv_scanner/encode/csv_encoder.hpp"
 #include "duckdb/parser/peg/compiled_grammar.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/storage/buffer/block_handle.hpp"
 #include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
 #include "duckdb/storage/buffer/buffer_pool.hpp"
@@ -76,6 +86,15 @@ constexpr bool patch = IB_DUCKDB_PATCH == 1;
 
 static_assert(uint8_t(LogicalTypeId::GEOMETRY) == 60 && uint8_t(LogicalTypeId::ANY) == 3);
 static_assert(uint8_t(LogicalTypeInfoType::GEO_TYPE_INFO) == 13);
+static_assert(uint8_t(PhysicalType::ARRAY) == 29 && uint8_t(VectorBufferType::ARRAY_BUFFER) == 4);
+FIELD(VectorArrayBuffer, child, 88);
+FIELD(VectorArrayBuffer, array_size, 96);
+FIELD(VectorArrayBuffer, capacity, 104);
+FIELD(ArrayTypeInfo, child_type, 56);
+FIELD(ArrayTypeInfo, size, 64);
+FIELD(EnumTypeInfo, values_insert_order, 56);
+FIELD(EnumTypeInfo, dict_type, 80);
+FIELD(EnumTypeInfo, dict_size, 88);
 SIZE(GeoTypeInfo, 128);
 FIELD(GeoTypeInfo, crs, 56);
 SIZE(CoordinateReferenceSystem, 72);
@@ -97,6 +116,9 @@ SIZE(ResolveScalarFunctionTypesInput, 48);
 SIZE(StatementProperties, 136);
 SIZE(StatementProperties::ModificationInfo, 32);
 FIELD(StatementProperties, modified_databases, 56);
+FIELD(StatementProperties, return_type, 114);
+FIELD(GlobalBinderState, prop, 8);
+FIELD(Binder, global_binder_state, 296);
 SIZE(FunctionModifiedDatabasesInput, 16);
 FIELD(ScalarFunctionCallbacks, get_modified_databases, 88);
 SIZE(FunctionBindExpressionInput, 32);
@@ -149,6 +171,29 @@ SIZE(vector<Identifier>, 24);
 SIZE(shared_ptr<const ScalarFunction>, 16);
 FIELD(shared_ptr<const ScalarFunction>, internal, 0);
 FIELD(CreateInfo, type, abi_layout::catalog_type);
+static_assert(uint8_t(CatalogType::PRAGMA_FUNCTION_ENTRY) == 28 && uint8_t(CatalogType::COPY_FUNCTION_ENTRY) == 29);
+static_assert(uint8_t(CatalogType::MACRO_ENTRY) == 30 && uint8_t(CatalogType::TABLE_MACRO_ENTRY) == 31);
+FIELD(CreatePragmaFunctionInfo, functions, abi_layout::function_set);
+FIELD(PragmaFunction, type, 176);
+FIELD(PragmaFunction, query, 184);
+FIELD(PragmaFunction, function, 192);
+FIELD(PragmaFunction, function_info, 200);
+FIELD(FunctionParameters, named_parameters, 24);
+FIELD(FunctionParameters, function, 104);
+FIELD(CreateMacroInfo, macros, 376);
+FIELD(MacroFunction, types, 120);
+FIELD(ScalarMacroFunction, expression, 144);
+FIELD(TableMacroFunction, query_node, 144);
+FIELD(ColumnRefExpression, column_names, 56);
+FIELD(CreateCopyFunctionInfo, function, 320);
+FIELD(CopyFunction, plan, 128);
+FIELD(CopyFunction, copy_from_bind, 280);
+FIELD(CopyFunction, copy_from_function, 288);
+FIELD(CopyFunction, extension, 784);
+FIELD(CopyFunction, function_info, 816);
+FIELD(CopyInfo, file_path, 96);
+FIELD(CopyInfo, options, 184);
+SIZE(CopyInfo, 304);
 FIELD(CreateInfo, qualified_name, abi_layout::name_path);
 FIELD(QualifiedName, path, 0);
 FIELD(CreateScalarFunctionInfo, functions, abi_layout::function_set);
@@ -294,6 +339,16 @@ FIELD(SecretManagerConfig, allow_persistent_secrets, 104);
 FIELD(CreateSecretFunctionSet, functions, 32);
 FIELD(CreateSecretFunction, named_parameters, 72);
 FIELD(SecretType, extension, 72);
+FIELD(CreateSecretInput, options, 152);
+FIELD(CreateSecretInput, on_conflict, 208);
+FIELD(CreateSecretInput, persist_type, 209);
+FIELD(BaseSecret, name, 96);
+FIELD(BaseSecret, serializable, 128);
+FIELD(SecretEntry, secret, 40);
+SIZE(SecretEntry, 48);
+SIZE(SecretMatch, 16);
+FIELD(SecretStorage, tie_break_offset, 40);
+FIELD(SecretStorage, persistent, 48);
 FIELD(LogManager, global_logger, 200);
 FIELD(LogManager, db_instance, 232);
 FIELD(LogManager, registered_log_types, 304);
@@ -485,7 +540,19 @@ FIELD(TableFunctionInitInput, column_indexes, 32);
 SIZE(TableFunctionInput, 80);
 FIELD(TableFunctionInput, async_result, 24);
 FIELD(TableFunctionInput, results_execution_mode, 64);
+SIZE(ReplacementScan, 16);
+FIELD(ReplacementScan, data, 8);
+SIZE(ReplacementScanInput, 80);
+FIELD(ReplacementScanInput, catalog_name, 56);
+FIELD(ClientConfig, replacement_scans, 176);
 SIZE(TableFunctionRef, 144);
+FIELD(TableRef, alias, 16);
+FIELD(TableRef, sample, 48);
+FIELD(TableRef, external_dependency, 64);
+FIELD(TableFunctionRef, function, 104);
+FIELD(TableFunctionRef, bind_info, 112);
+FIELD(TableFunctionRef, subquery, 128);
+FIELD(TableFunctionRef, with_ordinality, 136);
 SIZE(ColumnIndex, 88);
 
 // The GNU member pointer stores the vtable offset in bytes. The virtual
@@ -565,10 +632,17 @@ int main() {
              SLOT(BufferManager::DeleteTemporaryFile, 44) &&
              SLOT(SecretManager::SetEnablePersistentSecrets, 2) &&
              SLOT(SecretManager::PersistentSecretsEnabled, 4) &&
+             SLOT(BaseSecret::MatchScore, 2) &&
+             SLOT(BaseSecret::Clone, 5) &&
+             SLOT(SecretStorage::StoreSecret, 3) &&
+             SLOT(SecretStorage::LookupSecret, 6) &&
+             SLOT(SecretStorage::GetSecretByName, 7) &&
              SLOT(Logger::ShouldLog, 2) &&
+             SLOT(CreateInfo::Copy, 3) &&
              SLOT(Catalog::LookupSchema, 9) &&
              SLOT(FileOpener::GetHTTPUtil, 6) &&
              SLOT(TableRef::ToString, 2) &&
+             SLOT(BaseExpression::ToString, 8) &&
              SLOT(BufferManager::GetMaxMemory, 14) &&
              SLOT(Expression::Copy, patch ? 19 : 18) &&
              SLOT(Catalog::TryLookupEntryInternal, patch ? 49 : 48) &&

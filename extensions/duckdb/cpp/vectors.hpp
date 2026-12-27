@@ -9,7 +9,8 @@ public:
     explicit Chunk(const std::vector<Value> &values, const std::vector<uint64_t> *tags = nullptr,
                    uint64_t count = 1);
     Chunk(const Module &, const ib_vector *inputs, uint64_t argc, uint64_t count, uint64_t offset = 0,
-          uint64_t constants = 0, const std::vector<LogicalType> *logical = nullptr);
+          uint64_t constants = 0, const std::vector<LogicalType> *logical = nullptr,
+          const std::vector<const Value *> *defaults = nullptr);
     Chunk(const Module &, const std::vector<uint64_t> &output_types, uint64_t count,
           const std::vector<LogicalType> *logical = nullptr);
     Chunk(const Module &, void *state, uint64_t count);
@@ -22,6 +23,7 @@ public:
     void *data(uint64_t i = 0);
     uint64_t size() const;
     void append_constant(const Value &);
+    void expand_last_struct();
     void cast(size_t column, const LogicalType &target, Value (*convert)(const Value &, const LogicalType &));
     void project(ib_call &, size_t column, uint64_t offset, const LogicalType &result) const;
     void copy(ib_call &, uint64_t count, uint64_t out_offset = 0, uint64_t src_offset = 0) const;

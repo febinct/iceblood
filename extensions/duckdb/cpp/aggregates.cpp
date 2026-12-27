@@ -139,23 +139,30 @@ struct Bound {
 static_assert(sizeof(Bound) == 416);
 
 struct Aggregate {
+    Arguments arguments;
     Bound bound;
     std::unique_ptr<Expression> expression;
     Owned data;
     std::vector<uint64_t> tags;
 
-    Aggregate(Module &m, Function &fn, const void *raw, const ib_call &call = {}) : bound(fn, raw, call) {
-        for (size_t i = 0; i < fn.args.size(); ++i)
-            tags.push_back(call.args ? call.args[i].type : fn.args[i]);
+    Aggregate(Module &m, Function &source, const void *raw, const ib_call &call = {})
+        : arguments(source, call),
+          bound(arguments.mapped ? *arguments.mapped : source, raw, arguments.binding(call)) {
+        auto &fn = arguments.mapped ? *arguments.mapped : source;
+        if (call.args) {
+            for (size_t i = 0; i < call.argc; ++i) tags.push_back(call.args[i].type);
+        } else if (!arguments.mapped) tags = source.args;
+        // An aggregate retains its expression, never the host's input buffers.
+        arguments.vectors.clear();
         auto &cb = bound.callbacks;
         if (cb.bind) {
             // A fixed bind can survive until unload. An ANY bind can survive
             // several guarded updates. Neither owns the executing query.
-            expression = std::make_unique<Expression>(m, fn, call, Context::Role::bind);
+            expression = std::make_unique<Expression>(m, fn, arguments.binding(call), Context::Role::bind);
             auto &children = expression->children();
-            BindInput input{expression->client(), &bound.signature.simple, &children, nullptr, &bound};
+            BindInput input{expression->client(), &bound.signature.simple, &children, &arguments.names, &bound};
             data = cb.bind(&input);
-            if (!expression->arguments_unchanged() || !bound.signature.unchanged())
+            if (!expression->arguments_unchanged() || !bound.signature.unchanged(fn))
                 throw std::runtime_error("aggregate bind changed its signature or arguments");
         }
         if (bound.properties.aliases || bound.properties.names || bound.properties.ordered)
@@ -195,7 +202,7 @@ struct alignas(16) Group {
 int32_t init(ib_call *call) {
     return guarded(call, [&] {
         auto &fn = at<Function>(call->user);
-        if (!fn.data && (call->argc != fn.args.size() || !call->args))
+        if (!fn.data && !(fn.desc.flags & IB_VARIADIC) && call->argc != fn.args.size())
             throw std::runtime_error("missing C++ aggregate input types");
         auto *group = new (call->state) Group(fn, *call);
         auto &agg = *group->agg;
@@ -217,18 +224,23 @@ int32_t update(ib_call *call) {
         auto &fn = at<Function>(call->user);
         auto &m = *fn.module;
         if (call->argc != agg.tags.size()) throw std::runtime_error("C++ aggregate argument count changed");
+        Arguments arguments(fn, *call);
+        if (arguments.present != agg.arguments.present || arguments.names != agg.arguments.names ||
+            arguments.types != agg.arguments.types)
+            throw std::runtime_error("C++ aggregate parameters changed");
         for (size_t i = 0; i < call->argc; ++i) {
             if (call->args[i].type != agg.tags[i] ||
-                (fn.args[i] == IB_ANY && agg.tags[i] >= IB_NESTED(0) &&
+                (!arguments.mapped && fn.args[i] == IB_ANY && agg.tags[i] >= IB_NESTED(0) &&
                  !(argument_type(m, fn, i, *call) == agg.bound.signature.logical_args[i])))
                 throw std::runtime_error("C++ aggregate input type changed");
         }
         Input input{agg.state(), &group.arena};
         for (uint64_t offset = 0; offset < call->count;) {
             auto count = std::min<uint64_t>(2048, call->count - offset);
-            Chunk args(m, call->args, call->argc, count, offset, 0, &agg.bound.signature.logical_args);
+            auto &types = agg.bound.signature.logical_args;
+            auto args = arguments.chunk(m, *call, types, count, offset);
             Chunk states(m, group.payload(), count);
-            agg.bound.callbacks.update(args.vectors(), &input, call->argc, states.vector(), count);
+            agg.bound.callbacks.update(args->vectors(), &input, types.size(), states.vector(), count);
             offset += count;
         }
     });
@@ -239,7 +251,9 @@ int32_t combine(ib_call *call) {
         auto &group = at<Group>(call->state);
         auto &agg = *group.agg;
         auto &other = *const_cast<Group *>(static_cast<const Group *>(call->other));
-        if (other.agg->tags != agg.tags || other.agg->bound.signature.logical_args != agg.bound.signature.logical_args)
+        if (other.agg->tags != agg.tags || other.agg->arguments.present != agg.arguments.present ||
+            other.agg->arguments.names != agg.arguments.names ||
+            other.agg->bound.signature.logical_args != agg.bound.signature.logical_args)
             throw std::runtime_error("C++ aggregate input type changed");
         Input input{agg.state(), &group.arena};
         agg.bound.callbacks.combine(other.single.vector(), group.single.vector(), &input, 1);
@@ -279,7 +293,9 @@ int32_t destroy(ib_call *call) {
 
 void register_aggregate(Module &m, Function &fn, const void *raw) {
     fn.desc.state_size = sizeof(Group);
-    if (std::find(fn.args.begin(), fn.args.end(), IB_ANY) == fn.args.end()) {
+    if (!fn.args.empty() && at<Callbacks>(raw, 192).bind) fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
+    if (!(fn.desc.flags & (IB_PARAMETERS | IB_CONSTANT_ARGUMENTS)) &&
+        std::find(fn.args.begin(), fn.args.end(), IB_ANY) == fn.args.end()) {
         auto agg = std::make_shared<Aggregate>(m, fn, raw);
         auto size = agg->size();
         if (size > PTRDIFF_MAX - sizeof(Group)) throw std::runtime_error("invalid aggregate state size");
@@ -287,7 +303,7 @@ void register_aggregate(Module &m, Function &fn, const void *raw) {
         fn.data = std::move(agg);
     }
     // The aggregate executor decides which NULL rows to skip after FILTER.
-    fn.desc.flags = IB_CALLED_ON_NULL;
+    fn.desc.flags |= IB_CALLED_ON_NULL;
     fn.desc.init = init;
     fn.desc.update = update;
     fn.desc.combine = combine;

@@ -4,6 +4,7 @@
 namespace ibcpp {
 struct LogicalType;
 struct Value;
+std::unique_ptr<void, Destroy> make_constant_expression(const Module &m, const Value &value, const std::string &name);
 const LogicalType &expression_type(const void *);
 const Value *constant_value(const void *);
 uint64_t reference_index(const void *);
@@ -19,6 +20,7 @@ struct Allocator {
     void *private_data;
 };
 Allocator *allocator();
+std::unique_ptr<void, Destroy> make_column_ref(const Module &, LogicalType, uint64_t, const std::string &name);
 
 // A connection, the manager and shared_from_this() must all refer to the
 // same control block. The optional parent is borrowed during creation.

@@ -67,11 +67,11 @@ def main():
         plugin = f"{bridge}={fixture}"
         run = cli(args.iceblood, plugin, lifecycle=("legacy", "connection"))
         checks(run)
-        # Fixed-size arrays still have no native type. Only this sibling is skipped.
-        p = run("select legacy_array([1::bigint, 2])", error="there is no function legacy_array")
-        skipped = [line for line in p.stderr.splitlines() if "DuckDB partial:" in line]
-        if len(skipped) != 1 or "legacy_array" not in skipped[0]:
-            raise AssertionError(f"expected only legacy_array to be skipped\n{p.stderr}")
+        run("select legacy_array([1::bigint, 2])[2]", [(2,)])
+        run("select legacy_array([i, null::bigint])[1], legacy_array([i, null::bigint])[2] "
+            "from range(3) t(i) order by i", [(0, None), (1, None), (2, None)])
+        for arg in ("[1::bigint]", "[1::bigint, 2, 3]"):
+            run(f"select legacy_array({arg})", error="ARRAY length mismatch")
         # Iceblood starts a second partial state at row 4096.
         run("select legacy_total(case when i = 4096 then -124 else i end) from range(8193) t(i)",
             error="combine rejected -124")

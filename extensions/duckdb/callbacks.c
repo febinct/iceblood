@@ -1,6 +1,7 @@
 // DuckDB v2 shares one bind input API across scalar, aggregate and table functions.
 #include "callbacks.h"
 #include "vectors.h"
+#include "config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,71 @@ static DUCKDB_V2_ERROR function_bind_get_user_data(bind_handle info, void **data
     return OK;
 }
 
+ib_duck_function *ib_duck_signature(ib_duck_invocation *inv, ib_duck_function *decl, ib_call *call) {
+    bool variadic = decl->desc.flags & IB_VARIADIC;
+    if (!(decl->desc.flags & (IB_VARIADIC | IB_PARAMETERS | IB_DYNAMIC_SCHEMA))) return decl;
+    idx_t fixed = decl->desc.argc - variadic;
+    if (call->argc < fixed || (!variadic && call->argc != fixed) || call->argc > IB_MAX_ARGS) {
+        snprintf(call->error, IB_ERROR_SIZE, "invalid DuckDB argument count");
+        return NULL;
+    }
+    ib_duck_function *fn = &inv->fn;
+    *fn = *decl;
+    fn->present = (decl->desc.flags & IB_PARAMETERS) ? ((const ib_call_with_types *)call)->present :
+                  decl->desc.kind == IB_TABLE ? *(const uint64_t *)call->other : UINT64_MAX;
+    fn->desc.argc = call->argc - !!decl->kwargs;
+    fn->variadic = call->argc - fixed;
+    fn->desc.args = inv->tags;
+    fn->parameters = inv->names;
+    fn->defaults = inv->defaults;
+    fn->null_defaults = 0;
+    for (idx_t i = 0; i < call->argc; ++i) {
+        idx_t slot = i;
+        if (variadic && i >= decl->positional)
+            slot = i < decl->positional + fn->variadic ? decl->positional : i - fn->variadic + 1;
+        inv->tags[i] = decl->desc.args[slot];
+        inv->names[i] = decl->parameters[slot];
+        inv->defaults[i] = decl->defaults[slot];
+        fn->arguments[i] = decl->arguments[slot];
+        fn->default_tags[i] = decl->default_tags[slot];
+        if ((decl->null_defaults >> slot) & 1) fn->null_defaults |= UINT64_C(1) << i;
+        if (i < fn->desc.argc && !((fn->present >> i) & 1) && !inv->defaults[i]) {
+            snprintf(call->error, IB_ERROR_SIZE, "missing required DuckDB argument %.200s", inv->names[i].ptr);
+            return NULL;
+        }
+    }
+    if (decl->kwargs && ((fn->present >> fn->desc.argc) & 1)) {
+        ib_registry view;
+        const ib_registry *types = ib_input_types(fn, call, &view);
+        if (!types) return NULL;
+        const ib_nested_type *keywords = ib_registry_get(types, call->args[fn->desc.argc].type);
+        if (!keywords || keywords->kind != IB_STRUCT) {
+            snprintf(call->error, IB_ERROR_SIZE, "expected a struct of DuckDB keyword arguments");
+            return NULL;
+        }
+        fn->keywords = *keywords;
+        if (fn->kwargs->kind != IB_ANY) {
+            for (idx_t i = 0; i < keywords->count; ++i) {
+                logical *t = ib_logical(ib_duck_type(types, keywords->fields[i].type));
+                bool match = ib_same_type(t, fn->kwargs);
+                ib_release(t);
+                if (!match) {
+                    snprintf(call->error, IB_ERROR_SIZE, "DuckDB keyword argument %.200s has the wrong type",
+                             keywords->fields[i].name);
+                    return NULL;
+                }
+            }
+        }
+    }
+    return fn;
+}
+
+static duckdb_v2_identifier_t argument_name(ib_duck_function *fn, idx_t i) {
+    if (fn->desc.kind == PRAGMA_KIND || i < fn->desc.argc) return fn->parameters[i];
+    const char *name = fn->keywords.fields[i - fn->desc.argc].name;
+    return (duckdb_v2_identifier_t){name, strlen(name)};
+}
+
 static DUCKDB_V2_ERROR function_bind_get_arg_count(bind_handle info, idx_t *fixed, idx_t *variadic,
                                                    idx_t *named, idx_t *kwargs, error_handle *err) {
     ib_duck_bind_input *in = info ? info->internal_ptr : NULL;
@@ -41,7 +107,7 @@ static DUCKDB_V2_ERROR function_bind_get_arg_count(bind_handle info, idx_t *fixe
     if (fixed) *fixed = in->positional;
     if (named) *named = in->fn->desc.argc - in->positional - in->fn->variadic;
     if (variadic) *variadic = in->fn->variadic;
-    if (kwargs) *kwargs = 0;
+    if (kwargs) *kwargs = in->fn->keywords.count;
     return OK;
 }
 
@@ -51,8 +117,8 @@ static DUCKDB_V2_ERROR function_bind_get_arg_index(bind_handle info, const duckd
     if (!in || !name || !index || !found || !ib_duck_utf8(name->ptr, name->len))
         return ib_duck_error(err, "invalid DuckDB parameter lookup");
     *found = false;
-    for (idx_t i = in->fn->positional_only; i < in->fn->desc.argc; ++i) {
-        if (name->len && ib_duck_same_identifier(in->fn->parameters[i], *name)) {
+    for (idx_t i = in->fn->positional_only; i < in->fn->desc.argc + in->fn->keywords.count; ++i) {
+        if (name->len && ib_duck_same_identifier(argument_name(in->fn, i), *name)) {
             *index = i;
             *found = true;
             break;
@@ -64,27 +130,30 @@ static DUCKDB_V2_ERROR function_bind_get_arg_index(bind_handle info, const duckd
 static DUCKDB_V2_ERROR function_bind_get_arg_name(bind_handle info, idx_t index,
                                                   duckdb_v2_identifier_t *name, error_handle *err) {
     ib_duck_bind_input *in = info ? info->internal_ptr : NULL;
-    if (!in || !name || index >= in->fn->desc.argc)
+    if (!in || !name || index >= in->fn->desc.argc + in->fn->keywords.count)
         return ib_duck_error(err, "invalid DuckDB argument index or name output");
-    *name = in->fn->parameters[index];
+    *name = argument_name(in->fn, index);
     return OK;
 }
 
 static bool omitted(const ib_duck_bind_input *in, idx_t index) {
     if (in->fn->desc.kind == IB_TABLE) return !(in->constants & (UINT64_C(1) << index));
-    return index >= in->fn->supplied;
+    return (in->fn->desc.flags & IB_PARAMETERS) && !((in->fn->present >> index) & 1);
 }
 
 static DUCKDB_V2_ERROR function_bind_get_arg_type(bind_handle info, idx_t index,
                                                   duckdb_v2_logical_type_handle *type, error_handle *err) {
     ib_duck_bind_input *in = info ? info->internal_ptr : NULL;
-    if (!in || !type || index >= in->fn->desc.argc)
+    if (!in || !type || index >= in->fn->desc.argc + in->fn->keywords.count)
         return ib_duck_error(err, "invalid DuckDB argument index or type output");
     ib_duck_function *fn = in->fn;
     // A fixed aggregate's init frame carries no vectors. Its parameter
     // types live in the signature. ANY always has a typed input vector.
     logical *t;
-    if (fn->desc.args[index] != IB_ANY) t = ib_retain(fn->arguments[index]);
+    if (fn->desc.kind == PRAGMA_KIND) return ib_value_type(in->defaults[index], type, err);
+    if (index >= fn->desc.argc)
+        t = ib_logical(ib_duck_type(in->types, fn->keywords.fields[index - fn->desc.argc].type));
+    else if (fn->desc.args[index] != IB_ANY) t = ib_retain(fn->arguments[index]);
     else if (omitted(in, index))
         return ib_value_type(in->defaults[index], type, err);
     else t = ib_argument(fn, in->types, index, &in->args[index]);
@@ -95,14 +164,26 @@ static DUCKDB_V2_ERROR function_bind_get_arg_type(bind_handle info, idx_t index,
 static DUCKDB_V2_ERROR function_bind_get_arg_value(bind_handle info, idx_t index,
                                                    duckdb_v2_value_handle *value, error_handle *err) {
     ib_duck_bind_input *in = info ? info->internal_ptr : NULL;
-    if (!in || !value || index >= in->fn->desc.argc)
+    if (!in || !value || index >= in->fn->desc.argc + in->fn->keywords.count)
         return ib_duck_error(err, "invalid DuckDB argument index or value output");
-    if (in->constants & (UINT64_C(1) << index)) {
-        logical *t = ib_argument(in->fn, in->types, index, &in->args[index]);
-        *value = ib_duck_value(t, &in->args[index]);
-        ib_release(t);
-    } else if (omitted(in, index)) {
+    if (in->fn->desc.kind == PRAGMA_KIND) {
         *value = ib_duck_value_copy(in->defaults[index]);
+        return OK;
+    }
+    idx_t slot = index < in->fn->desc.argc ? index : in->fn->desc.argc;
+    if (omitted(in, slot)) {
+        *value = ib_duck_value_copy(in->defaults[slot]);
+    } else if ((in->constants >> slot) & 1) {
+        logical *t = ib_argument(in->fn, in->types, slot, &in->args[slot]);
+        *value = ib_duck_value(t, &in->args[slot]);
+        ib_release(t);
+        if (*value && index >= in->fn->desc.argc) {
+            value_handle packed = *value;
+            const duckdb_ext_api_v2 *api = ib_duck_settings(in->fn->context->internal_ptr)->api;
+            DUCKDB_V2_ERROR status = api->duckdb_v2_value_get_child(packed, index - slot, value, err);
+            ib_duck_value_destroy(&packed);
+            if (status) return status;
+        }
     } else {
         return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "DuckDB argument is not constant");
     }
@@ -135,8 +216,7 @@ static DUCKDB_V2_ERROR scalar_function_init_set_init_data(init_handle info, duck
     return ib_duck_take_data(state ? &state->local : NULL, data, err);
 }
 
-static ib_duck_bind_input scalar_input(ib_call *call, ib_registry *view) {
-    ib_duck_function *fn = call->user;
+static ib_duck_bind_input scalar_input(ib_duck_function *fn, ib_call *call, ib_registry *view) {
     return (ib_duck_bind_input){fn, call->args, *(const uint64_t *)call->other, ib_input_types(fn, call, view),
                                 fn->positional, fn->defaults, NULL};
 }
@@ -145,7 +225,7 @@ int32_t ib_duck_scalar_start(ib_call *call, ib_duck_scalar_state *state) {
     ib_duck_function *fn = state->fn;
     if (fn->scalar_bind) {
         ib_registry view;
-        ib_duck_bind_input input = scalar_input(call, &view);
+        ib_duck_bind_input input = scalar_input(fn, call, &view);
         if (!input.types) return 0;
         struct _duckdb_v2_function_bind_info info = {&input};
         struct _duckdb_v2_scalar_function_bind_info result = {&state->bind};
@@ -188,8 +268,11 @@ static DUCKDB_V2_ERROR scalar_function_resolve_types_set_return_type(
 }
 
 static int32_t resolve_scalar(ib_call *call) {
+    ib_duck_invocation inv;
+    ib_duck_function *fn = ib_duck_signature(&inv, call->user, call);
+    if (!fn) return 0;
     ib_registry view;
-    ib_duck_bind_input input = scalar_input(call, &view);
+    ib_duck_bind_input input = scalar_input(fn, call, &view);
     if (!input.types) return 0;
     scalar_schema *schema = calloc(1, sizeof(*schema));
     if (!schema) {

@@ -16,11 +16,12 @@ typedef struct {
     ib_function desc;
     ib_duck_config *config;
     ib_registry *registry;
-    duckdb_type args[IB_MAX_DYNAMIC_ARGS], result;
+    duckdb_logical_type args[IB_MAX_DYNAMIC_ARGS], result;
     void *extra;
     duckdb_scalar_function_bind_t scalar_bind;
     duckdb_scalar_function_init_t scalar_init;
     duckdb_scalar_function_t scalar;
+    duckdb_cast_function_t cast;
     duckdb_aggregate_state_size size;
     duckdb_aggregate_init_t init;
     duckdb_aggregate_update_t update;

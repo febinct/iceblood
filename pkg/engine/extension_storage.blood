@@ -1,0 +1,123 @@
+/// Read-only storage extensions use the usual ATTACH name resolution,
+/// catalog listings and write guards. Only table binding needs a cursor.
+namespace engine
+
+priv enum MountKind {
+    Files(SourceKind)
+    Storage { handle: str, scanner: str }
+}
+
+priv struct StorageRef {
+    priv scanner: str,
+    priv handle: str,
+    priv schema: str,
+    priv table: str,
+}
+
+priv const STORAGE_PREFIX: str = "__ib_storage_"
+
+priv fn storage_request(l: Lake, action: str, key: str, payload: str = "") -> str fails { Error } {
+    let reply = extension_hook(l.extensions, .Storage, action, key, payload) catch { e => fail located("", e) }
+    reply ?? fail said("the storage catalog is no longer attached")
+}
+
+/// Reserve each attachment for this statement. The worker opens its
+/// transaction lazily at the first catalog listing or table bind.
+priv fn begin_storage(l: Lake) -> Vec<str> fails { Error } {
+    let handles: Vec<str> = []
+    if l.nested_read { return handles }
+    for m in l.mounts {
+        let .Storage { handle, .. } = m.kind else { continue }
+        let _ = storage_request(l, "begin", handle) catch { e => {
+            // Release the others while preserving the failing attachment's error.
+            end_storage(l, handles, true) catch { _ => fail e.clone() }
+            fail e
+        } }
+        handles.push(handle.clone())
+    }
+    move handles
+}
+
+priv fn end_storage(l: Lake, handles: Vec<str>, failed: bool = false) fails { Error } {
+    let problem: Option<Error> = .None
+    for handle in handles {
+        let result: Result<str, Error> = try storage_request(l, "end", handle, if failed { "failed" } else { "" })
+        if move result is .Err(e) && problem is .None { problem = .Some(move e) }
+    }
+    if move problem is .Some(e) { fail e }
+}
+
+priv fn attach_storage(mut l: Lake, text: str, place: str, name: str, settings: Vec<sql.Setting>, replace: bool, absent: bool) -> bool
+    needs { std.sys.Fs, std.sys.Env } fails { Error }
+{
+    if !has_extension_hook(l.extensions, "storage") { return false }
+    let typ: str = ""
+    for s in settings {
+        if s.name == "type" { typ = std.text.lower(text_of(s) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }) }
+    }
+    if typ is "" | "iceberg" { return false }
+    let found = extension_hook(l.extensions, .Storage, "find", typ, "") catch { e => fail located("", e) }
+    let .Some(scanner) = move found else { return false }
+    if !scanner.starts_with(STORAGE_PREFIX) || !extension_table(l.extensions, scanner) { fail said("invalid storage scanner for TYPE $typ") }
+    may_open(l)?
+    check_external_path(l, place)?
+    let alias = if name.len() > 0 { name.clone() } else if place == ":memory:" { "memory" } else { place_name(place) }
+    if alias.len() == 0 { fail said("give the storage catalog a name with AS") }
+    if std.text.lower(alias) is "system" | "temp" { fail said("$alias is a reserved database name") }
+    let taken = l.folder_called(alias) is .Some(_) || l.rest.len() > 0 && l.rest[0].names().any(|n: str| -> bool { std.text.eq_ignore_ascii_case(n, alias) })
+    if taken || !replace && l.mount_called(alias) is .Some(_) {
+        if absent && !replace { return true }
+        fail said("there is a catalog called $alias already")
+    }
+    let fields: Vec<str> = [alias.clone(), place.clone(), if replace { "2" } else if absent { "1" } else { "0" }]
+    let space: str = ""
+    for s in settings {
+        if s.name == "type" { continue }
+        if s.pairs.len() > 0 { fail said("storage options require plain values") }
+        let value = text_of(s) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+        match s.name {
+            "read_only" | "readonly" | "read_write" | "readwrite" => {
+                let enabled = is_true(value, s.at) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+                if enabled != (s.name is "read_only" | "readonly") { fail said("tables of TYPE $typ can only be read") }
+            }
+            "default_schema" => { space = move value }
+            _ => { fields.push(s.name.clone()); fields.push(move value) }
+        }
+    }
+    if fields.any(|v: str| -> bool { v.contains("\0") }) || space.contains("\0") { fail said("invalid storage option") }
+    let result = storage_request(l, "attach", typ, std.text.join(fields, "\0"))?.split("\0")
+    if result.len() != 2 || result[0].len() == 0 || result[1].len() == 0 { fail said("invalid storage ATTACH response") }
+    let m = Mount { name: alias, typ, kind: .Storage { handle: result[0].clone(), scanner }, call: scan.SourceCall { url: place.clone() }, space: [if space.len() == 0 { result[1].clone() } else { move space }] }
+    // If DETACH of the previous catalog fails, release the new attachment.
+    errdefer { let _ = try storage_request(l, "discard", result[0]) }
+    if !l.mount(m, replace)? { fail said("there is a catalog called ${m.name} already") }
+    true
+}
+
+priv fn detach_storage(l: Lake, k: u64) fails { Error } {
+    if l.mounts[k].kind is .Storage { handle, .. } { let _ = storage_request(l, "detach", handle)? }
+}
+
+priv fn storage_contents(l: Lake, k: u64, schemas: Vec<Vec<str>>) -> Vec<scan.Contents> fails { Error } {
+    let .Storage { handle, .. } = l.mounts[k].kind else { fail said("expected a storage catalog") }
+    check_disabled_fs(l, l.mounts[k].call.url)?
+    let out: Vec<scan.Contents> = []
+    for schema in schemas {
+        if schema.len() > 1 { fail said("nested storage schemas are unsupported") }
+        let value = storage_request(l, "list", handle, std.text.join(schema, "."))?
+        let names: Vec<str> = if value.len() == 0 { [] } else { value.split("\0") }
+        out.push(if schema.len() == 0 { scan.Contents { schemas: move names } } else { scan.Contents { tables: move names } })
+    }
+    move out
+}
+
+priv fn storage_table(l: Lake, a: Wanted, path: Vec<str>) -> TableInfo fails { Error } {
+    let .Storage { handle, scanner } = l.mounts[a.of].kind else { fail said("expected a storage catalog") }
+    if path.len() != 2 { fail .Catalog { error: .NoTable { name: a.name.clone() } } }
+    if a.version.len() > 0 { fail l.only_iceberg(a.of, a.name) }
+    if l.turn is .Some(_) { fail said("storage scans cannot share an explicit transaction") }
+    if !extension_table(l.extensions, scanner) { fail said("storage scans are unavailable in nested SQL") }
+    check_disabled_fs(l, l.mounts[a.of].call.url)?
+    let scan = StorageRef { scanner: scanner.clone(), handle: handle.clone(), schema: path[0].clone(), table: path[1].clone() }
+    TableInfo { path: a.path.clone(), table: tabular.Table { location: "", version: 2, fields: [], past: [], specs: [], snapshot: .None, aliases: [] }, storage: .Some(move scan) }
+}

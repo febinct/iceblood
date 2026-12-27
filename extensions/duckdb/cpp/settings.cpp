@@ -283,6 +283,12 @@ int32_t invoke(ib_call *call) {
 }
 }
 
+Value literal_value(const LogicalType &type, const std::string &text) {
+    ib_string input{text.data(), text.size()};
+    uint8_t valid = 1;
+    return convert(type, {IB_VARCHAR, &input, &valid});
+}
+
 void apply_session_settings(Module &m, void *client) {
     if (m.session_settings) local_slots(m, client) = m.session_settings->slots;
 }

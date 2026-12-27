@@ -52,7 +52,7 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 #define IB_TABLE 3
 /* One dispatcher per module. The scalar callback receives one VARCHAR
    table name and writes a nullable VARCHAR table function call. Try the
-   registered scans in order. No flags or state. */
+   registered scans in order. No state. Optional IB_REPLACEMENT_PATH. */
 #define IB_REPLACEMENT 4
 #define IB_COPY 5
 /* IB_SETTING is a one-row scalar callback with BIGINT operation and nullable
@@ -64,13 +64,36 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
    as UTF-8. Op 12 returns just the description or NULL for a hidden option. */
 #define IB_SETTING 6
 #define IB_SETTING_GLOBAL 512
+/* Private host callbacks, never exposed by name in scalar SQL. A hook
+   takes one row of three non-null VARCHARs (action, key, payload) and
+   returns a nullable VARCHAR. NULL declines the request. Casts take
+   a single vector and return the registered result type. Name them
+   cast_<source alias hex>_<target alias hex>_<implicit cost plus one>.
+   Omit alias bytes for unaliased types and JSON. A zero cost field
+   permits only explicit conversions. */
+#define IB_HOOK 7
+#define IB_CAST 8
+#define IB_TRY_CAST 9
+/* Scalar or aggregate. user points to ib_table_with_options and the
+   extended call carries a presence mask after its shape table. */
+#define IB_PARAMETERS 1024
+/* Repeat the final positional slot zero or more times, before
+   named-only arguments. Also accepted on dynamic tables. */
+#define IB_VARIADIC 2048
+/* IB_REPLACEMENT only. NUL-separated identifiers in, optionally
+   an alias followed by NUL before the returned table function call. */
+#define IB_REPLACEMENT_PATH 4096
+/* Index plus one of the dynamic table's query parameter. The host
+   supplies the SQL of a single read-only query in its VARCHAR slot. */
+#define IB_TABLE_INPUT_SHIFT 24
+#define IB_TABLE_INPUT_MASK (UINT64_C(127) << IB_TABLE_INPUT_SHIFT)
 #define IB_CALLED_ON_NULL 1
 #define IB_VOLATILE 2
 /* Independent invocations may overlap. Synchronize any shared data. */
 #define IB_PARALLEL 8
 /* IB_TABLE only. The result schema depends on constant arguments. */
 #define IB_DYNAMIC_SCHEMA 16
-/* IB_SCALAR only. call.other points to a const uint64_t mask for this
+/* IB_SCALAR and aggregate init. call.other points to a const uint64_t mask for this
    invocation. Bit i means argument i is a bound constant (possibly NULL).
    A clear bit makes no promise, even if the vector contains one row. */
 #define IB_CONSTANT_ARGUMENTS 32
@@ -83,7 +106,7 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 /* Scalar or aggregate. Accept independently collated text arguments
    and return uncollated text. Bytes are passed unchanged. */
 #define IB_IGNORE_COLLATION 256
-#define IB_MAX_ARGS 16
+#define IB_MAX_ARGS 64
 /* One presence bit per slot, only for tables with IB_DYNAMIC_SCHEMA. */
 #define IB_MAX_DYNAMIC_ARGS 64
 #define IB_ERROR_SIZE 512
@@ -167,6 +190,8 @@ typedef struct {
     ib_call base;
     uint64_t type_count;
     const ib_nested_type *types;
+    /* IB_PARAMETERS only. Bit i means the caller supplied slot i. */
+    uint64_t present;
 } ib_call_with_types;
 
 /* Nested slots are ib_string. The outer validity byte stays in the vector.

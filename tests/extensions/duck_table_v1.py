@@ -40,11 +40,8 @@ def checks(binary, bridge, include, folder):
 
     run = cli(binary, f"{bridge}={path}", lifecycle=("v1 table", "v1 array"))
     queries(run)
-    # A named fixed-size array parameter skips only the table that declares it.
-    p = run("select seq from stable_rows(1)", [(0,)])
-    skipped = [line for line in p.stderr.splitlines() if "DuckDB partial:" in line]
-    if len(skipped) != 1 or "stable_array_rows" not in skipped[0]:
-        raise AssertionError(f"expected only stable_array_rows to be skipped\n{p.stderr}")
+    run("select seq from stable_array_rows(1, pair=[3::bigint,4])", [(0,)])
+    run("select seq from stable_array_rows(1, pair=[3::bigint])", error="out-of-range DuckDB function argument")
     # The host rebinds before scanning. Reject a change inside the struct
     # and destroy the newly initialized cursor without calling scan.
     p = run("select payload.score from stable_rows(-5, offsets=[1::bigint])",

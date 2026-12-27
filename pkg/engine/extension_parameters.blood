@@ -100,3 +100,87 @@ pub fn extract_sql(text: str) -> (extension.TableSchema, Vec<extension.Column>) 
     }
     (move schema, [move statements, move counts, move kinds])
 }
+
+/// SQL positions address the expanded signature, whose keyword-only
+/// suffix follows any number of repetitions of the last positional type.
+priv struct ExtensionArguments {
+    priv width: u64,
+    priv slots: Vec<u64> = [],
+    priv present: u64 = 0,
+    priv keywords: bool = false,
+}
+
+priv fn extension_declaration(f: extension.Function, width: u64, i: u64) -> u64 {
+    let positional = if f.dynamic() || f.flags & extension.PARAMETERS != 0 { f.positional } else { f.args.len() }
+    extension.declaration_slot(f.args.len(), positional, width, i)
+}
+
+/// A final optional **kwargs option receives a single STRUCT. Keeping
+/// its keys in the shape also preserves their spelling and concrete types.
+priv fn extension_keywords(f: extension.Function) -> bool {
+    if f.names.len() == 0 { return false }
+    let last = f.names.len() - 1
+    f.names[last] == "**kwargs" && f.args[last] == extension.ANY && (f.options >> last) & 1 != 0
+}
+
+priv fn extension_named_slot(f: extension.Function, width: u64, key: str, keywords: bool) -> Option<u64> {
+    for j in 0..f.names.len() {
+        if f.names[j].len() > 0 && same_name(f.names[j], key) {
+            return .Some(if j < f.positional { j } else { width - (f.args.len() - j) })
+        }
+    }
+    if keywords { .Some(width - 1) } else { .None }
+}
+
+priv fn extension_arguments(f: extension.Function, given: u64, names: Vec<str>) -> Option<ExtensionArguments> {
+    if given > 64 || names.len() > given { return .None }
+    let named: bool = f.dynamic() || f.flags & extension.PARAMETERS != 0
+    let variadic: bool = f.flags & extension.VARIADIC != 0
+    let positional = if named { f.positional } else { f.args.len() }
+    let n = given - names.len()
+    if !named && names.len() > 0 || !variadic && n > positional || variadic && positional == 0 { return .None }
+    let width = if variadic { std.num.max(n, positional - 1) + (f.args.len() - positional) } else { f.args.len() }
+    if width > 64 { return .None }
+    let out = ExtensionArguments { width, keywords: extension_keywords(f) }
+    for i in 0..given {
+        let j = if i < n { i } else { extension_named_slot(f, width, names[i - n], out.keywords)? }
+        let bit: u64 = 1u64 << j
+        if out.present & bit != 0 && !(out.keywords && j + 1 == width) { return .None }
+        out.present |= bit
+        out.slots.push(j)
+    }
+    for i in 0..width {
+        if (out.present >> i) & 1 == 0 && (f.optional >> extension_declaration(f, width, i)) & 1 == 0 { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn extension_reorder(mut b: Binder, slots: ExtensionArguments, mut args: Vec<exec.Ex>, names: Vec<str>) fails { exec.Error } {
+    let positional = args.len() - names.len()
+    let supplied = std.mem.take(mut args)
+    for _ in 0..slots.width { args.push(exec.Ex.null(.Null)) }
+    let keys: Vec<str> = []
+    let values: Vec<exec.Ex> = []
+    let i: u64 = 0
+    for a in move supplied {
+        let j = slots.slots[i]
+        if slots.keywords && j + 1 == slots.width {
+            keys.push(names[i - positional].clone())
+            values.push(move a)
+        } else { args[j] = move a }
+        i += 1
+    }
+    if keys.len() > 0 { args[slots.width - 1] = struct_from(mut b, keys, values)? }
+}
+
+priv fn bind_extension_args(mut b: Binder, c: sql.Call, aggregate: bool) -> (Vec<exec.Ex>, Vec<str>) fails { exec.Error } {
+    let args = if aggregate { bind_inner(mut b, c.args)? } else { bind_all(mut b, c.args)? }
+    let names: Vec<str> = []
+    for (key, e) in c.named {
+        if names.any(|name: str| -> bool { same_name(name, key) }) { fail at_error(c.at, "duplicate argument $key to ${c.name}") }
+        names.push(key.clone())
+        if aggregate { args.append_move(bind_inner(mut b, [e.clone()])?) }
+        else { args.push(bind_expr(mut b, e)?) }
+    }
+    (move args, move names)
+}

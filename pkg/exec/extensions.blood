@@ -49,7 +49,7 @@ pub fn extension_leaf(t: Type) -> Option<u64> {
 /// the expression key so identical registers at different SQL widths cannot
 /// share one scalar result. Calls with ANY inputs or a resolved result need the suffix.
 pub fn extension_signature(name: str, inputs: extension.Inputs) -> str {
-    if inputs.kinds.len() == 0 && inputs.result == 0 { name.clone() } else { "$name ${std.json.encode(inputs)}" }
+    if inputs.kinds.len() == 0 && inputs.result == 0 && inputs.present == 0 { name.clone() } else { "$name ${std.json.encode(inputs)}" }
 }
 
 priv fn scalar_inputs(signature: str) -> extension.Inputs fails { Error } {
@@ -129,21 +129,30 @@ priv fn scalar_constant(e: Ex) -> bool {
     match e.op {
         .Const | .Null => true,
         .Cast | .Neg => e.args.len() == 1 && scalar_constant(e.args[0]),
+        .Pack => {
+            for field in e.args { if !scalar_constant(field) { return false } }
+            true
+        }
         _ => false,
     }
 }
 
 /// Plan on the same concrete tags and literal values that execution will see.
 /// Never evaluate a column or a nested scalar callback during resolution.
-pub fn resolve_scalar(mut scan: ExtensionScan, shapes: Vec<Vec<tabular.Part>>) -> extension.TableSchema fails { Error } {
+priv fn literal_arguments(mut scan: ExtensionScan, shapes: Vec<Vec<tabular.Part>>, most: u64) -> (Vec<extension.Column>, u64) fails { Error } {
+    if scan.args.len() > 64 { fail wrong("invalid extension signature") }
     let mask: u64 = 0
     for i in 0..scan.args.len() {
         if scalar_constant(scan.args[i]) { mask |= 1u64 << i }
         else { scan.args[i] = Ex.null(scan.args[i].typ) }
     }
     scan.inputs.constants = mask
-    let (args, room) = source_arguments(scan, shapes, 1 << 30)?
-    extension.resolve_scalar(scan.address, args, mask, room) catch { e => fail aggregate_error(e) }
+    source_arguments(scan, shapes, most)?
+}
+
+pub fn resolve_scalar(mut scan: ExtensionScan, shapes: Vec<Vec<tabular.Part>>) -> extension.TableSchema fails { Error } {
+    let (args, room) = literal_arguments(mut scan, shapes, 1 << 30)?
+    extension.resolve_scalar(scan.address, args, scan.inputs.constants, room, scan.inputs.present) catch { e => fail aggregate_error(e) }
 }
 
 /// Even a constant has a register. The last one drives the call, including one with no SQL arguments.
@@ -152,7 +161,7 @@ priv fn compile_scalar(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     let args: Vec<TextArg> = []
     let last: u64 = e.args.len() - 1
     let inputs = scalar_inputs(e.s)?
-    if inputs.kinds.len() != 0 && inputs.kinds.len() != last { fail wrong("invalid extension signature") }
+    if last > 64 || inputs.kinds.len() != 0 && inputs.kinds.len() != last { fail wrong("invalid extension signature") }
     for a in e.args[0..last] {
         let r: u32 = c.expr(a)?
         let m: Meta = c.p.meta[r.to_u64()]
@@ -167,10 +176,13 @@ priv fn compile_scalar(mut c: Compiler, e: Ex) -> u32 fails { Error } {
 }
 
 priv fn eval_scalar(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, call: TextCall, address: u64, flags: u64, mut d: Reg, n: u64) {
-    for r in x.args {
-        let arg: view Reg = w.regs[r.to_u64()]
+    for i in 0..x.args.len() {
+        let arg: view Reg = w.regs[x.args[i].to_u64()]
         d.blame(arg)
-        if flags & 1 == 0 { d.share_nulls(arg, n) }
+        // NULL placeholders for omitted arguments do not make a strict call NULL.
+        if flags & 1 == 0 && (flags & extension.PARAMETERS == 0 || i == call.args.len() || (call.native_args.present >> i) & 1 != 0) {
+            d.share_nulls(arg, n)
+        }
     }
     let active: view Reg = w.regs[x.args[call.args.len()].to_u64()]
     let rows: Vec<u64> = []
@@ -234,7 +246,7 @@ priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: I
         args.push(move col)
     }
     extension.supply(mut args, call.native_args.shapes)
-    let out: extension.Column = extension.scalar(address, args, rows.len(), most, constants, call.native_args.result, call.native_args.shapes) catch {
+    let out: extension.Column = extension.scalar(address, args, rows.len(), most, constants, call.native_args.result, call.native_args.shapes, call.native_args.present) catch {
         extension.Error.Message { what } => {
             w.why = what.clone()
             for i in rows { d.fail_for(i, Why.Said.bit() | w.note_why(site_of(x.dst.to_u64()), i)) }

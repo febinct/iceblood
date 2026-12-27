@@ -1,0 +1,200 @@
+/// Statement hooks for the C++ adapter. A row contains the native type tag,
+/// hex-encoded result name and a NULL, byte string or one or two slot words.
+/// Column references are scan ordinals. The reply never contains executable SQL.
+namespace engine
+
+/// Only direct query text can be parsed again by a package. Internal
+/// queries may have the source of their enclosing statement instead.
+priv fn pre_bind_extensions(extensions: Vec<extension.Function>, text: str) fails { Error } {
+    for f in extensions {
+        if !f.hook || f.name != "planning" { continue }
+        let reply = call_extension_hook(f, "pre_bind", "query", text) catch { e => fail located(text, e) }
+        if reply is .Some(_) { fail said("unsupported extension pre-bind statement rewrite") }
+    }
+}
+
+priv fn planning_slot(x: exec.Ex, kind: u64) -> str {
+    if x.op == .Null { return "n" }
+    if extension.string_slot(kind) { return "x${objstore.hex(exec.bytes_of(x.typ, x.s))}" }
+    let c = extension.Column { kind }
+    exec.extension_push(mut c, true, x.value(), [])
+    if c.high.len() == 0 { "${c.bits[0]}" } else { "${c.bits[0]}/${c.high[0]}" }
+}
+
+priv fn planning_tag(t: exec.Type) -> Option<u64> {
+    let tag = exec.extension_leaf(t)?
+    if tag > 23 && tag < 0x10000 || exec.extension_type(tag) != t { return .None }
+    .Some(tag)
+}
+
+/// A VALUES scan has a separate expression vector per row. Column
+/// references in the projection use the scan's ordinal, never a host ID.
+priv fn planning_rows(s: Statement, input: Plan, mut lines: Vec<str>) -> Option<Vec<u64>> {
+    if input is .One { return .Some([]) }
+    let .Rows { ids, rows } = input else { return .None }
+    if ids.len() == 0 || ids.len() > 4096 || rows.len() == 0 || rows.len() > 65536 / ids.len() { return .None }
+    lines.push("@${rows.len()}:${ids.len()}\n")
+    for row in rows {
+        if row.len() != ids.len() { return .None }
+        for i in 0..ids.len() {
+            if ids[i] >= s.planning_types.len() || !(row[i].op is .Const | .Null) { return .None }
+            let kind = planning_tag(s.planning_types[ids[i]])?
+            lines.push("$kind:${planning_slot(row[i], kind)}\n")
+        }
+    }
+    .Some(ids.clone())
+}
+
+priv fn planning_projection(s: Statement) -> Option<str> {
+    if s.shared.len() != 0 || s.params.len() != 0 || s.output.len() == 0 || s.output.len() > 4096 { return .None }
+    let lines: Vec<str> = []
+    let (inputs, items): (Vec<u64>, Vec<(u64, exec.Ex)>) = match s.plan {
+        .Project { input, items } => {
+            if items.len() != s.output.len() || !items.all(|x: (u64, exec.Ex)| -> bool { x.1.op is .Col | .Const | .Null }) { return .None }
+            (planning_rows(s, input, mut lines)?, items.clone())
+        }
+        .Rows { ids, .. } => (planning_rows(s, s.plan, mut lines)?, [(id, exec.Ex.col(id, s.columns[id].typ)) for id in ids]),
+        _ => return .None,
+    }
+    if items.len() != s.output.len() { return .None }
+    for i in 0..items.len() {
+        let (id, x) = items[i]
+        if id != s.output[i] || x.typ != s.kinds[i].kept() { return .None }
+        let kind = planning_tag(s.kinds[i])?
+        let name = objstore.hex(std.bytes.of_str(s.names[i]))
+        let slot: str = match x.op {
+            .Col => {
+                let k = (try inputs.index_of(x.v.to_u64())).ok()?
+                if s.planning_types[inputs[k]] != s.kinds[i] { return .None }
+                "r$k"
+            }
+            .Const | .Null => planning_slot(x, kind),
+            _ => return .None,
+        }
+        lines.push("$kind:$name:$slot\n")
+    }
+    .Some(std.text.join(lines, ""))
+}
+
+priv fn bad_planning_reply() -> exec.Error { wrong("invalid extension projection rewrite") }
+
+priv fn planning_bytes(hex: str) -> Vec<u8> fails { exec.Error } {
+    let bytes: Vec<u8> = []
+    bytes.push_hex_decoded(hex) catch { _ => fail bad_planning_reply() }
+    move bytes
+}
+
+priv fn planning_number(text: str) -> i64 fails { exec.Error } {
+    std.text.parse_i64(text) catch { _ => fail bad_planning_reply() }
+}
+
+priv fn planning_constant(kind: u64, t: exec.Type, raw: str) -> exec.Ex fails { exec.Error } {
+    if raw == "n" { return exec.Ex.null(t.kept()) }
+    if extension.string_slot(kind) {
+        if !raw.starts_with("x") { fail bad_planning_reply() }
+        let bytes = planning_bytes(raw[1..])?
+        if kind == 20 && bytes.len() != 16 || kind == 4 && !std.bytes.is_valid_utf8(bytes) { fail bad_planning_reply() }
+        return exec.Ex { op: .Const, typ: t.kept(), s: exec.show_bytes(t, bytes) }
+    }
+    let c = extension.Column { kind }
+    if extension.wide_slot(kind) {
+        let words = raw.split("/")
+        if words.len() != 2 { fail bad_planning_reply() }
+        c.bits.push(planning_number(words[0])?)
+        c.high.push(planning_number(words[1])?)
+    } else {
+        let bits = planning_number(raw)?
+        c.bits.push(extension.result_word(kind, bits) catch { extension.Error.Message { what } => fail wrong(what) })
+    }
+    let value = exec.extension_number(c, 0)
+    if t is .Decimal { precision, .. } {
+        let limit = exec.Wide.pow10(precision) ?? fail bad_planning_reply()
+        let magnitude = value.abs() ?? fail bad_planning_reply()
+        if magnitude.cmp(limit) != .Less { fail bad_planning_reply() }
+    }
+    exec.Ex.number(t.kept(), value)
+}
+
+priv fn planning_input(mut s: Statement, lines: Vec<str>) -> (Plan, Vec<u64>, u64) fails { exec.Error } {
+    let (ids, count, direct): (Vec<u64>, u64, bool) = match s.plan {
+        .Project { input: .One, .. } => return (.One, [], 0),
+        .Project { input: .Rows { ids, rows }, .. } => (ids.clone(), rows.len(), false),
+        .Rows { ids, rows } => (ids.clone(), rows.len(), true),
+        _ => fail bad_planning_reply(),
+    }
+    let start = 1 + count * ids.len()
+    if lines.len() < start || lines[0] != "@$count:${ids.len()}" { fail bad_planning_reply() }
+    let rows: Vec<Vec<exec.Ex>> = []
+    for r in 0..count {
+        let row: Vec<exec.Ex> = []
+        for i in 0..ids.len() {
+            let fields = lines[1 + r * ids.len() + i].split(":")
+            let typ = s.planning_types[ids[i]]
+            let kind = planning_tag(typ) ?? fail bad_planning_reply()
+            if fields.len() != 2 || fields[0] != "$kind" { fail bad_planning_reply() }
+            row.push(planning_constant(kind, typ, fields[1])?)
+        }
+        rows.push(move row)
+    }
+    // Standalone VALUES is a scan in Iceblood and a projection over a scan
+    // in the package. Allocate distinct input IDs only if it was rewritten.
+    if direct {
+        for id in mut ids {
+            let column = s.columns[id].clone()
+            let typ = s.planning_types[id]
+            id = s.columns.len()
+            s.columns.push(move column)
+            s.planning_types.push(typ)
+        }
+    }
+    (Plan.Rows { ids: ids.clone(), rows: move rows }, move ids, start)
+}
+
+priv fn apply_projection(mut s: Statement, reply: str, rename: bool) fails { exec.Error } {
+    if !reply.ends_with("\n") { fail bad_planning_reply() }
+    let rows = reply[0..reply.len() - 1].clone().split("\n")
+    let (input, ids, start) = planning_input(mut s, rows)?
+    if rows.len() != start + s.output.len() { fail bad_planning_reply() }
+    let items: Vec<(u64, exec.Ex)> = []
+    for i in 0..s.output.len() {
+        let fields = rows[start + i].split(":")
+        let kind = planning_tag(s.kinds[i]) ?? fail bad_planning_reply()
+        if fields.len() != 3 || fields[0] != "$kind" { fail bad_planning_reply() }
+        let name = std.bytes.to_str(planning_bytes(fields[1])?) catch { _ => fail bad_planning_reply() }
+        if name != s.names[i] {
+            if !rename || name.len() == 0 || name.contains("\0") { fail bad_planning_reply() }
+            s.names[i] = name.clone()
+            s.columns[s.output[i]].name = move name
+        }
+        let value = if fields[2].starts_with("r") {
+            let k = std.text.parse_u64(fields[2][1..]) catch { _ => fail bad_planning_reply() }
+            if k >= ids.len() || s.planning_types[ids[k]] != s.kinds[i] { fail bad_planning_reply() }
+            exec.Ex.col(ids[k], s.kinds[i].kept())
+        } else {
+            planning_constant(kind, s.kinds[i], fields[2])?
+        }
+        items.push((s.output[i], move value))
+    }
+    s.plan = .Project { input: move input, items: move items }
+}
+
+/// Every module sees the preceding module's result in registration order.
+/// A plan that cannot be translated remains on the ordinary optimizer path.
+priv fn plan_extensions(mut s: Statement, extensions: Vec<extension.Function>, action: str) fails { exec.Error } {
+    if !has_extension_hook(extensions, "planning") { return }
+    let .Some(payload) = planning_projection(s) else { return }
+    for f in extensions {
+        if !f.hook || f.name != "planning" { continue }
+        if call_extension_hook(f, action, "projection", payload)? is .Some(reply) {
+            apply_projection(mut s, reply, action == "post_bind")?
+            payload = reply.clone()
+        }
+    }
+}
+
+priv fn optimize_extensions(mut s: Statement, opt: scan.ScanOptions, extensions: Vec<extension.Function>) -> Statement fails { exec.Error } {
+    plan_extensions(mut s, extensions, "pre_optimize")?
+    let optimized = optimize(s, opt)
+    plan_extensions(mut optimized, extensions, "optimize")?
+    move optimized
+}

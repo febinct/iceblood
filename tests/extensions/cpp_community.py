@@ -280,6 +280,7 @@ CASES = {
         ("select a[1] as x, a[2] as y from (select pinyin_initials_batch(['北京', '武汉']) as a)", [["b j", "w h"]]),
     ],
     "duck_hunt": [
+        ("select format, priority from duck_hunt_match_command_patterns('gcc -c main.c')", [["gcc_text", 80]]),
         ("select status_badge('ERROR') as a, status_badge(1::bigint, 2::bigint) as b", [["[FAIL]", "[FAIL]"]]),
         ("select count(*) from duck_hunt_formats()", [[110]]),
         ("select ref_file, ref_line, ref_column, severity, message from read_duck_hunt_log('@fixture', 'gcc')",

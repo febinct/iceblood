@@ -20,7 +20,7 @@ constexpr uint64_t max_sql = 1ULL << 20;
 constexpr uint64_t max_params = 65535;
 constexpr size_t max_catalog = 65536; // includes the host's double NUL
 enum class Tag : uint64_t {
-    Load = 0x49424350500200, Request, Reply, Query, Result, Geometry, QueryPlan, DescribePlan,
+    Load = 0x49424350500300, Request, Reply, Query, Result, Geometry, QueryPlan, DescribePlan,
     Extract, Describe, QueryParams, DescribeParams
 };
 
@@ -47,7 +47,27 @@ bool has_any(const ib_function &fn) {
     return false;
 }
 
-static void validate_setting(const ib_function &fn, uint64_t callbacks) {
+static void validate_descriptor(const ib_function &fn, uint64_t callbacks) {
+    if (fn.kind == IB_COPY) {
+        check(!fn.argc && !fn.args && !fn.result && !fn.flags && fn.state_size && fn.state_size <= INT64_MAX);
+        check(callbacks == (bit(Op::Init) | bit(Op::Update) | bit(Op::Finalize) | bit(Op::Destroy)));
+        return;
+    }
+    if (fn.kind == IB_CAST || fn.kind == IB_TRY_CAST) {
+        check(fn.argc == 1 && fn.args && !(fn.flags & ~uint64_t(IB_VOLATILE)));
+        check(!fn.state_size && callbacks == bit(Op::Scalar));
+        width(*fn.args);
+        width(fn.result);
+        return;
+    }
+    if (fn.kind == IB_REPLACEMENT || fn.kind == IB_HOOK) {
+        check(fn.argc == (fn.kind == IB_HOOK ? 3u : 1u) && fn.args);
+        for (size_t i = 0; i < fn.argc; ++i) check(fn.args[i] == IB_VARCHAR);
+        check(!fn.flags || (fn.kind == IB_REPLACEMENT && fn.flags == IB_REPLACEMENT_PATH));
+        check(fn.result == IB_VARCHAR && !fn.state_size && callbacks == bit(Op::Scalar));
+        return;
+    }
+    if (fn.kind != IB_SETTING) return;
     check(fn.argc == 2 && fn.args && fn.args[0] == IB_BIGINT && fn.args[1] == IB_VARCHAR);
     check(fn.result == IB_VARCHAR && !fn.state_size && callbacks == bit(Op::Scalar));
     // The host resolves the declared type against the module's registry.
@@ -92,11 +112,81 @@ struct ArgumentTypes {
     }
 };
 
+// COPY types are local to the open cursor, independent of the package's
+// registered shapes. Options are one-row vectors with flat types only.
+static void validate_copy(const ib_copy &c) {
+    check(c.path && *c.path && c.from <= 1);
+    const auto &s = c.schema;
+    check(s.count && s.count <= max_columns && s.columns);
+    check(s.type_count <= 1024 && (!s.type_count || s.types));
+    Request empty;
+    ArgumentTypes shapes{s.type_count, s.types, empty, {}};
+    shapes.costs.resize(s.type_count);
+    for (size_t i = 0; i < s.type_count; ++i) shapes.expand(i);
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < s.count; ++i) {
+        auto &col = s.columns[i];
+        check(col.name);
+        width(col.type);
+        if (col.type >= IB_NESTED(0)) {
+            bytes += shapes.expand(col.type - IB_NESTED(0)).bytes;
+            check(bytes <= max_schema);
+        }
+    }
+    check(c.option_count <= max_params && (!c.option_count || (c.options && c.values)));
+    for (size_t i = 0; i < c.option_count; ++i) {
+        auto &option = c.options[i];
+        check(option.name && *option.name && std::strcmp(option.name, "format"));
+        check(!i || std::strcmp(c.options[i - 1].name, option.name) < 0);
+        check(option.type < IB_NESTED(0) && option.type == c.values[i].type);
+        width(option.type);
+    }
+}
+
+// The variadic slot is the last positional argument. Named-only slots
+// follow the repeats, even when the caller supplies no variadic arguments.
+static size_t declared_slot(const ib_function &fn, size_t argc, size_t slot) {
+    if (!(fn.flags & IB_VARIADIC)) return slot;
+    auto n = parameters(fn) ? static_cast<const ib_dynamic_table *>(fn.user)->positional : fn.argc;
+    check(n && n <= fn.argc);
+    if (slot < n - 1) return slot;
+    if (slot < argc - (fn.argc - n)) return n - 1;
+    return fn.argc - (argc - slot);
+}
+
 void validate_arguments(const Request &r, const ib_function &fn, const ib_extension &module) {
+    check((r.copy != nullptr) == (fn.kind == IB_COPY && r.op == Op::Init));
+    if (fn.kind == IB_COPY) {
+        check(!r.type_count && !r.result && !r.present && !r.other);
+        if (r.op == Op::Init) {
+            check(!r.handle && !r.count && !r.argc);
+            validate_copy(*r.copy);
+        } else if (r.op == Op::Update) {
+            // Direction, width and input types are checked against the live cursor.
+            check(r.handle && r.count && r.count <= 2048 && r.argc <= max_columns);
+        } else {
+            check((r.op == Op::Finalize || r.op == Op::Destroy) && r.handle && !r.count && !r.argc);
+        }
+        return;
+    }
+    if (fn.kind == IB_HOOK || fn.kind == IB_REPLACEMENT) {
+        check(r.op == Op::Scalar && !r.handle && !r.other && r.count == 1 && r.argc == fn.argc && r.args);
+        for (size_t i = 0; i < r.argc; ++i) check(r.args[i].valid && *r.args[i].valid == 1);
+    }
     if (fn.kind == IB_SETTING) {
         check(r.op == Op::Scalar && !r.handle && !r.other && r.count == 1 && r.argc == 2);
         check(r.args && r.args[0].valid && *r.args[0].valid == 1);
     }
+    const bool variadic = fn.flags & IB_VARIADIC;
+    const bool bind = r.op == Op::Init && (fn.kind == IB_TABLE || variadic ||
+        (fn.flags & (IB_RESOLVE_SCALAR | IB_PARAMETERS | IB_CONSTANT_ARGUMENTS)) || has_any(fn));
+    const bool inputs = bind || r.op == Op::Scalar || (r.op == Op::Update && fn.kind == IB_AGGREGATE);
+    check(r.argc <= IB_MAX_DYNAMIC_ARGS && (!r.argc || r.args));
+    if (inputs && variadic) check(fn.argc && r.argc >= fn.argc - 1);
+    else if (r.argc != (inputs ? fn.argc : 0)) throw std::runtime_error("extension argument count mismatch");
+    if (!inputs || !(fn.flags & IB_PARAMETERS)) check(!r.present);
+    const auto present = (fn.flags & IB_DYNAMIC_SCHEMA) ? r.other : r.present;
+    if (inputs && parameters(fn)) check(fn.user && (r.argc == 64 || !(present >> r.argc)));
     auto registry = module.size == sizeof(ib_extension_with_types)
                         ? reinterpret_cast<const ib_extension_with_types *>(&module) : nullptr;
     uint64_t n = registry ? registry->type_count : 0;
@@ -115,12 +205,17 @@ void validate_arguments(const Request &r, const ib_function &fn, const ib_extens
     uint64_t bytes = r.result >= IB_NESTED(0) + n ? shapes.costs[r.result - IB_NESTED(0)].bytes : 0;
     for (size_t i = 0; i < r.argc; ++i) {
         // The decoder has already validated concrete types, including typed NULLs.
+        const auto slot = declared_slot(fn, r.argc, i);
+        if (parameters(fn) && !((present >> i) & 1)) {
+            check((static_cast<const ib_dynamic_table *>(fn.user)->optional >> slot) & 1);
+            check(!r.count || (r.args[i].valid && !std::memchr(r.args[i].valid, 1, r.count)));
+        }
         auto type = r.args[i].type;
-        if (fn.args[i] != IB_ANY && type != fn.args[i])
+        if (fn.args[slot] != IB_ANY && type != fn.args[slot])
             throw std::runtime_error("extension argument type mismatch");
         if (type < IB_NESTED(0)) continue;
         auto index = type - IB_NESTED(0);
-        if (index >= n + (fn.args[i] == IB_ANY ? r.type_count : 0))
+        if (index >= n + (fn.args[slot] == IB_ANY ? r.type_count : 0))
             throw std::runtime_error("unknown extension argument shape");
         if (index >= n) {
             bytes += shapes.costs[index].bytes;
@@ -209,15 +304,15 @@ struct Writer {
 
     // Include the terminator to distinguish a missing positional name
     // from an empty name and let the descriptor borrow the bytes directly.
-    void name(const char *s) {
-        size_t n = s ? strnlen(s, 4096) + 1 : 0;
-        check(n <= 4096);
+    void name(const char *s, size_t max = 4096) {
+        size_t n = s ? strnlen(s, max) + 1 : 0;
+        check(n <= max);
         word(n);
         bytes(s, n);
     }
 
-    void fields(const ib_field *f, size_t n) {
-        check(n <= 4095 && (!n || f));
+    void fields(const ib_field *f, size_t n, size_t max = 4095) {
+        check(n <= max && (!n || f));
         for (size_t i = 0; i < n; ++i) {
             name(f[i].name);
             word(f[i].type);
@@ -239,7 +334,7 @@ struct Writer {
         auto callbacks = (f.scalar ? bit(Op::Scalar) : 0) | (f.init ? bit(Op::Init) : 0) |
                          (f.update ? bit(Op::Update) : 0) | (f.combine ? bit(Op::Combine) : 0) |
                          (f.finalize ? bit(Op::Finalize) : 0) | (f.destroy ? bit(Op::Destroy) : 0);
-        if (f.kind == IB_SETTING) validate_setting(f, callbacks);
+        validate_descriptor(f, callbacks);
         name(f.name);
         word(f.kind);
         word(f.argc);
@@ -248,13 +343,13 @@ struct Writer {
         word(f.flags);
         word(f.state_size);
         word(callbacks);
-        if (f.kind != IB_TABLE) return;
+        if (f.kind != IB_TABLE && !(f.flags & IB_PARAMETERS)) return;
         check(f.user);
-        if (f.flags & IB_DYNAMIC_SCHEMA) {
+        if (parameters(f)) {
             auto &t = *static_cast<const ib_dynamic_table *>(f.user);
             word(t.positional);
             word(t.optional);
-            if (f.flags & IB_TYPED_OPTIONS) word(reinterpret_cast<const ib_table_with_options &>(t).options);
+            if (f.flags & (IB_TYPED_OPTIONS | IB_PARAMETERS)) word(reinterpret_cast<const ib_table_with_options &>(t).options);
             word(t.names != nullptr);
             if (t.names) for (size_t i = 0; i < f.argc; ++i) name(t.names[i]);
         } else {
@@ -440,8 +535,8 @@ struct Reader {
         return x;
     }
 
-    const char *name() {
-        size_t n = word(4096);
+    const char *name(size_t max = 4096) {
+        size_t n = word(max);
         if (!n) return nullptr;
         auto s = reinterpret_cast<const char *>(bytes(n));
         check(s[n - 1] == 0 && !std::memchr(s, 0, n - 1));
@@ -451,8 +546,8 @@ struct Reader {
     template<class T>
     T *make(size_t n = 1) { return array<T>(storage.arena, n); }
 
-    ib_field *fields(size_t n) {
-        check(n <= 4095);
+    ib_field *fields(size_t n, size_t max = 4095) {
+        check(n <= max);
         auto f = make<ib_field>(n);
         for (size_t i = 0; i < n; ++i) f[i] = {name(), word()};
         return f;
@@ -484,16 +579,20 @@ struct Reader {
         // The proxy installs the callback user pointer before host validation.
         check(f.kind == IB_TABLE || !(f.flags & IB_DYNAMIC_SCHEMA));
         check((f.flags & IB_DYNAMIC_SCHEMA) || !(f.flags & IB_TYPED_OPTIONS));
+        check(!(f.flags & IB_PARAMETERS) || f.kind == IB_SCALAR || f.kind == IB_AGGREGATE);
+        check(!(f.flags & IB_VARIADIC) || (f.argc && (f.kind == IB_SCALAR || f.kind == IB_AGGREGATE ||
+                                                      (f.flags & IB_DYNAMIC_SCHEMA))));
         f.state_size = word();
         callbacks = word(bit(Op::Close) - 1);
-        if (f.kind == IB_SETTING) validate_setting(f, callbacks);
-        if (f.kind != IB_TABLE) return;
-        if (f.flags & IB_DYNAMIC_SCHEMA) {
+        validate_descriptor(f, callbacks);
+        if (f.kind != IB_TABLE && !(f.flags & IB_PARAMETERS)) return;
+        if (parameters(f)) {
             auto table = make<ib_table_with_options>();
             auto t = &table->base;
-            t->positional = word();
+            t->positional = word(f.argc);
+            check(t->positional || !(f.flags & IB_VARIADIC));
             t->optional = word();
-            if (f.flags & IB_TYPED_OPTIONS) table->options = word();
+            if (f.flags & (IB_TYPED_OPTIONS | IB_PARAMETERS)) table->options = word();
             if (word(1)) {
                 auto names = make<const char *>(f.argc);
                 for (size_t i = 0; i < f.argc; ++i) names[i] = name();
@@ -729,12 +828,13 @@ void receive_load(int fd, std::string &error, ib_extension_with_types &ext,
 
 Message encode(const Request &req) {
     Writer w(Tag::Request);
-    check(req.argc <= IB_MAX_DYNAMIC_ARGS);
+    check(req.argc <= (req.op == Op::Update ? max_columns : IB_MAX_DYNAMIC_ARGS));
     w.word(static_cast<uint64_t>(req.op));
     w.word(req.index);
     w.word(req.handle);
     w.word(req.other);
     w.word(req.result);
+    w.word(req.present);
     w.word(req.count);
     w.word(req.argc);
     validate_catalog(req.catalog);
@@ -742,6 +842,21 @@ Message encode(const Request &req) {
     w.bytes(req.catalog.data(), req.catalog.size());
     w.limit = max_schema;
     w.types(req.types, req.type_count);
+    w.word(req.copy != nullptr);
+    if (req.copy) {
+        check(req.op == Op::Init && !req.argc && !req.count && !req.type_count);
+        const auto &c = *req.copy;
+        validate_copy(c);
+        w.name(c.path, max_schema);
+        w.word(c.from);
+        w.word(c.schema.count);
+        w.fields(c.schema.columns, c.schema.count);
+        w.types(c.schema.types, c.schema.type_count);
+        w.word(c.option_count);
+        w.fields(c.options, c.option_count, max_params);
+        w.limit = max_frame;
+        w.vectors(c.values, c.option_count, 1);
+    }
     w.limit = max_frame;
     w.vectors(req.args, req.argc, req.count);
     return w.finish();
@@ -755,13 +870,29 @@ bool receive_request(int fd, Request &req, Storage &storage) {
     req.handle = r.word();
     req.other = r.word();
     req.result = r.word();
+    req.present = r.word();
     req.count = r.word(max_frame);
-    req.argc = r.word(IB_MAX_DYNAMIC_ARGS);
+    req.argc = r.word(req.op == Op::Update ? max_columns : IB_MAX_DYNAMIC_ARGS);
     auto length = r.word(max_catalog - 2);
     req.catalog.assign(reinterpret_cast<const char *>(r.bytes(length)), length);
     validate_catalog(req.catalog);
     req.types = r.types(req.type_count);
     check(r.pos <= max_schema);
+    req.copy = nullptr;
+    if (r.word(1)) {
+        check(req.op == Op::Init && !req.argc && !req.count && !req.type_count);
+        auto &c = *r.make<ib_copy>();
+        c.path = r.name(max_schema);
+        c.from = r.word(1);
+        c.schema.count = r.word(max_columns);
+        c.schema.columns = r.fields(c.schema.count);
+        c.schema.types = r.types(c.schema.type_count);
+        c.option_count = r.word(max_params);
+        c.options = r.fields(c.option_count, max_params);
+        check(r.pos <= max_schema);
+        c.values = r.vectors(c.option_count, 1);
+        req.copy = &c;
+    }
     req.args = r.vectors(req.argc, req.count);
     r.done();
     return true;

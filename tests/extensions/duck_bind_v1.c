@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 DUCKDB_EXTENSION_EXTERN
 
@@ -120,6 +121,77 @@ static void apply_offset(duckdb_function_info info, duckdb_data_chunk args, duck
         out[i] = (valid && !duckdb_validity_row_is_valid(valid, i) ? 0 : in[i]) + b->offset;
 }
 
+static void arity(duckdb_function_info info, duckdb_data_chunk args, duckdb_vector output) {
+    idx_t n = duckdb_data_chunk_get_column_count(args);
+    if (n == 3) {
+        duckdb_logical_type t = duckdb_vector_get_column_type(duckdb_data_chunk_get_vector(args, 2));
+        if (duckdb_get_type_id(t) != DUCKDB_TYPE_LIST) duckdb_scalar_function_set_error(info, "missing ANY list");
+        duckdb_destroy_logical_type(&t);
+    }
+    int64_t *out = duckdb_vector_get_data(output);
+    for (idx_t i = 0; i < duckdb_data_chunk_get_size(args); ++i) out[i] = (int64_t)n;
+}
+
+static void json_copy(duckdb_function_info info, duckdb_data_chunk args, duckdb_vector output) {
+    duckdb_vector src = duckdb_data_chunk_get_vector(args, 0);
+    duckdb_logical_type t = duckdb_vector_get_column_type(src);
+    char *name = duckdb_logical_type_get_alias(t);
+    if (!name || strcmp(name, "JSON")) duckdb_scalar_function_set_error(info, "missing JSON alias");
+    duckdb_free(name);
+    duckdb_destroy_logical_type(&t);
+    duckdb_vector_reference_vector(output, src);
+}
+
+static bool cast_offset(duckdb_function_info info, idx_t n, duckdb_vector input, duckdb_vector output) {
+    int64_t *in = duckdb_vector_get_data(input), *out = duckdb_vector_get_data(output);
+    bool ok = true;
+    for (idx_t i = 0; i < n; ++i) {
+        if (in[i] < 0) {
+            duckdb_cast_function_set_row_error(info, "negative offset", i, output);
+            ok = false;
+        } else out[i] = in[i] + (duckdb_cast_function_get_cast_mode(info) == DUCKDB_CAST_TRY ? 2 : 1);
+    }
+    return ok;
+}
+
+static bool signatures(duckdb_connection con) {
+    duckdb_logical_type any = duckdb_create_logical_type(DUCKDB_TYPE_ANY);
+    duckdb_logical_type number = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
+    duckdb_scalar_function fn = duckdb_create_scalar_function();
+    duckdb_scalar_function_set_name(fn, "stable_arity");
+    duckdb_scalar_function_add_parameter(fn, any);
+    duckdb_scalar_function_set_varargs(fn, any);
+    duckdb_scalar_function_set_return_type(fn, number);
+    duckdb_scalar_function_set_function(fn, arity);
+    bool ok = duckdb_register_scalar_function(con, fn) == DuckDBSuccess;
+    duckdb_destroy_scalar_function(&fn);
+    duckdb_destroy_logical_type(&any);
+
+    duckdb_logical_type json = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
+    duckdb_logical_type_set_alias(json, "JSON");
+    fn = duckdb_create_scalar_function();
+    duckdb_scalar_function_set_name(fn, "stable_json");
+    duckdb_scalar_function_add_parameter(fn, json);
+    duckdb_scalar_function_set_return_type(fn, json);
+    duckdb_scalar_function_set_function(fn, json_copy);
+    ok &= duckdb_register_scalar_function(con, fn) == DuckDBSuccess;
+    duckdb_destroy_scalar_function(&fn);
+    duckdb_destroy_logical_type(&json);
+
+    duckdb_logical_type offset = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
+    duckdb_logical_type_set_alias(offset, "stable_offset");
+    ok &= duckdb_register_logical_type(con, offset, NULL) == DuckDBSuccess;
+    duckdb_cast_function cast = duckdb_create_cast_function();
+    duckdb_cast_function_set_source_type(cast, number);
+    duckdb_cast_function_set_target_type(cast, offset);
+    duckdb_cast_function_set_function(cast, cast_offset);
+    ok &= duckdb_register_cast_function(con, cast) == DuckDBSuccess;
+    duckdb_destroy_cast_function(&cast);
+    duckdb_destroy_logical_type(&offset);
+    duckdb_destroy_logical_type(&number);
+    return ok;
+}
+
 DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, struct duckdb_extension_access *access) {
     duckdb_scalar_function fn = duckdb_create_scalar_function();
     duckdb_scalar_function_set_name(fn, "stable_bound");
@@ -139,6 +211,7 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, s
     duckdb_destroy_scalar_function(&fn);
     if (ok) ok = duckdb_register_scalar_function_set(con, set) == DuckDBSuccess;
     duckdb_destroy_scalar_function_set(&set);
+    if (ok) ok = signatures(con);
     if (!ok) access->set_error(info, "stable_bound registration failed");
     return ok;
 }

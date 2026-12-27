@@ -156,7 +156,7 @@ static void bind_aggregate(bind_info info, duckdb_v2_aggregate_function_bind_inf
 #define CHECK_BIND(phase) \
     void *bind; \
     CALL(aggregate_function_##phase##_get_bind_data, info, &bind); \
-    if (!bind || *(int64_t *)bind != 3) return fail(err, "wrong aggregate " #phase " data")
+    if (!bind || (*(int64_t *)bind != 3 && *(int64_t *)bind != 5)) return fail(err, "wrong aggregate " #phase " data")
 
 static void size(duckdb_v2_aggregate_function_size_info_handle info, error_slot err) {
     CHECK_BIND(size);
@@ -222,7 +222,126 @@ static void finalize(duckdb_v2_aggregate_function_finalize_info_handle info, err
 static void destroy(duckdb_v2_aggregate_function_destroy_info_handle info, error_slot err) {
     void *bind;
     CALL(aggregate_function_destroy_get_bind_data, info, &bind);
-    if (!bind || *(int64_t *)bind != 3) ++live;
+    if (!bind || (*(int64_t *)bind != 3 && *(int64_t *)bind != 5)) ++live;
+}
+
+static void variadic(duckdb_v2_scalar_function_exec_info_handle info, context ctx, error_slot err) {
+    (void)ctx;
+    idx_t fixed, rest, named, extra, n;
+    CALL(scalar_function_exec_get_arg_count, info, &fixed, &rest, &named, &extra);
+    if (fixed != 1 || named != 1) return fail(err, "wrong variadic counts");
+    CALL(scalar_function_exec_get_row_count, info, &n);
+    duckdb_v2_vector_handle result, arg;
+    CALL(scalar_function_exec_get_result, info, &result);
+    CALL(vector_set_size, result, n);
+    void *out;
+    CALL(vector_get_data_mutable, result, &out);
+    int64_t *values = out;
+    for (idx_t i = 0; i < n; ++i) values[i] = 0;
+    for (idx_t k = 0; k < fixed + rest + named + extra; ++k) {
+        duckdb_v2_vector_view view;
+        CALL(scalar_function_exec_get_arg, info, k, &arg);
+        CALL(vector_flatten, arg);
+        CALL(vector_get_view, arg, &view);
+        for (idx_t i = 0; i < n; ++i)
+            values[i] += (int64_t)(k + 1) * ((const int64_t *)view.data)[view.sel ? view.sel[i] : i];
+    }
+}
+
+static void pragma_query(bind_info info, duckdb_v2_pragma_function_query_info_handle result,
+                         context ctx, error_slot err) {
+    (void)ctx;
+    duckdb_v2_value_handle value;
+    int64_t x;
+    CALL(function_bind_get_arg_value, info, 0, &value);
+    CALL(value_get_bigint, value, &x);
+    duckdb_v2_value_destroy(&value);
+    if (x < 0) return fail(err, "negative pragma");
+    char sql[80];
+    int n = snprintf(sql, sizeof(sql), "select %lld as answer", (long long)x);
+    duckdb_v2_str query = {sql, (idx_t)n};
+    CALL(pragma_function_query_set_query, result, &query);
+}
+
+static void offset_cast(duckdb_v2_cast_function_exec_info_handle info, context ctx, error_slot err) {
+    (void)ctx;
+    duckdb_v2_vector_handle input, output;
+    duckdb_v2_vector_view view;
+    idx_t n;
+    DUCKDB_V2_CAST_MODE mode;
+    CALL(cast_function_exec_get_row_count, info, &n);
+    CALL(cast_function_exec_get_mode, info, &mode);
+    CALL(cast_function_exec_get_input, info, &input);
+    CALL(cast_function_exec_get_output, info, &output);
+    CALL(vector_flatten, input);
+    CALL(vector_get_view, input, &view);
+    CALL(vector_set_size, output, n);
+    void *out;
+    CALL(vector_get_data_mutable, output, &out);
+    for (idx_t i = 0; i < n; ++i) {
+        int64_t x = ((const int64_t *)view.data)[view.sel ? view.sel[i] : i];
+        if (x < 0 && mode == DUCKDB_V2_CAST_MODE_NORMAL) return fail(err, "negative callback offset");
+        if (x < 0) CALL(vector_set_null, output, i);
+        else ((int64_t *)out)[i] = x + 8;
+    }
+}
+
+static void extra_signatures(duckdb_v2_extension_handle extension, duckdb_v2_factory_handle factory,
+                             duckdb_v2_logical_type_handle bigint, duckdb_v2_logical_type_handle any, error_slot err) {
+    duckdb_v2_scalar_function_handle f;
+    duckdb_v2_function_signature_handle sig;
+    duckdb_v2_value_handle three;
+    CALL(value_create_bigint, factory, 3, &three);
+    CALL(scalar_function_create, factory, &f);
+    CALL(scalar_function_set_name, f, &TEXT("callback_variadic"));
+    CALL(scalar_function_get_signature, f, &sig);
+    CALL(function_signature_add_parameter, sig, &TEXT("x"), bigint, NULL, DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD);
+    CALL(function_signature_add_parameter, sig, &TEXT("rest"), bigint, NULL, DUCKDB_V2_FUNCTION_PARAMETER_KIND_POSITIONAL_VARIADIC);
+    CALL(function_signature_add_parameter, sig, &TEXT("delta"), bigint, three, DUCKDB_V2_FUNCTION_PARAMETER_KIND_NAMED_ONLY);
+    CALL(function_signature_add_parameter, sig, &TEXT("keys"), any, NULL, DUCKDB_V2_FUNCTION_PARAMETER_KIND_NAMED_VARIADIC);
+    CALL(function_signature_set_return_type, sig, bigint);
+    CALL(scalar_function_set_exec_callback, f, variadic);
+    CALL(extension_register_scalar_function, extension, f);
+    duckdb_v2_scalar_function_destroy(&f);
+    duckdb_v2_value_destroy(&three);
+
+    duckdb_v2_logical_type_handle pair;
+    CALL(factory_create_type_from_text, factory, &TEXT("BIGINT[2]"), &pair);
+    CALL(scalar_function_create, factory, &f);
+    CALL(scalar_function_set_name, f, &TEXT("callback_pair"));
+    CALL(scalar_function_get_signature, f, &sig);
+    CALL(function_signature_add_parameter, sig, &TEXT("pair"), pair, NULL, DUCKDB_V2_FUNCTION_PARAMETER_KIND_POSITIONAL_ONLY);
+    CALL(function_signature_set_return_type, sig, pair);
+    CALL(scalar_function_set_exec_callback, f, identity);
+    CALL(extension_register_scalar_function, extension, f);
+    duckdb_v2_scalar_function_destroy(&f);
+    duckdb_v2_logical_type_destroy(&pair);
+
+    duckdb_v2_pragma_function_handle pragma;
+    CALL(pragma_function_create, factory, &pragma);
+    CALL(pragma_function_set_name, pragma, &TEXT("callback_answer"));
+    CALL(pragma_function_get_signature, pragma, &sig);
+    CALL(function_signature_add_parameter, sig, &TEXT("n"), bigint, NULL, DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD);
+    CALL(pragma_function_set_query_callback, pragma, pragma_query);
+    CALL(extension_register_pragma_function, extension, pragma);
+    duckdb_v2_pragma_function_destroy(&pragma);
+
+    duckdb_v2_custom_type_handle type;
+    CALL(custom_type_create, factory, &type);
+    CALL(custom_type_set_name, type, &TEXT("callback_offset"));
+    CALL(custom_type_set_base_type, type, bigint);
+    CALL(extension_register_custom_type, extension, type);
+    duckdb_v2_custom_type_destroy(&type);
+    duckdb_v2_logical_type_handle offset;
+    CALL(factory_create_type_with_alias, factory, bigint, &TEXT("callback_offset"), &offset);
+    duckdb_v2_cast_function_handle cast;
+    CALL(cast_function_create, factory, &cast);
+    CALL(cast_function_set_source_type, cast, bigint);
+    CALL(cast_function_set_target_type, cast, offset);
+    CALL(cast_function_set_exec_callback, cast, offset_cast);
+    CALL(extension_register_cast_function, extension, cast);
+    duckdb_v2_cast_function_destroy(&cast);
+    duckdb_v2_logical_type_destroy(&offset);
 }
 
 DUCKDB_EXTENSION_ENTRYPOINT(duckdb_v2_extension_handle extension, context ctx, error_slot err) {
@@ -251,6 +370,7 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_v2_extension_handle extension, context ctx, e
     CALL(scalar_function_set_exec_callback, f, missing);
     CALL(extension_register_scalar_function, extension, f);
     duckdb_v2_scalar_function_destroy(&f);
+    extra_signatures(extension, factory, bigint, any, err);
     duckdb_v2_logical_type_destroy(&any);
 
     duckdb_v2_logical_type_handle text;

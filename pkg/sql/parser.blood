@@ -1024,7 +1024,24 @@ fn Parser.table_function(mut p: Parser, name: str, move args: Vec<Expr>, at: u64
                 named.push((std.text.lower(key), p.expr()?))
             } else {
                 if named.len() > 0 { fail SyntaxError { at: p.tokens[p.i].at, what: "a value without a name can't follow one with a name" } }
-                args.push(p.expr()?)
+                let from = p.i
+                let arg = p.expr()?
+                match move arg {
+                    .Scalar { query } => {
+                        // Only retain a direct, self-contained query. The
+                        // nested reader cannot inherit an outer WITH scope.
+                        if p.ctes.len() == 0 && p.tokens[from].text == "(" && p.tokens[p.i - 1].text == ")" {
+                            let start = p.tokens[from + 1].at
+                            let end = p.tokens[p.i - 1].at
+                            if start < end && end <= p.text.len() {
+                                p.repeat((end - start) / 64)?
+                                query.table_input = p.text[start..end].clone()
+                            }
+                        }
+                        args.push(.Scalar { query: move query })
+                    }
+                    e => args.push(move e),
+                }
             }
             if !p.take_symbol(",") { break }
         }
@@ -1913,11 +1930,11 @@ fn Parser.param_names(mut p: Parser) -> Vec<str> fails { SyntaxError } {
 }
 
 /// Whether `LAMBDA x, y:` comes next.
-fn Parser.at_lambda(p: Parser) -> bool {
-    if !p.is_word("lambda") { return false }
-    let i: u64 = 2
+fn Parser.at_lambda(p: Parser, ahead: u64 = 0) -> bool {
+    if !p.word_at(ahead, "lambda") { return false }
+    let i: u64 = ahead + 2
     while p.symbol_at(i, ",") { i += 2 }
-    !p.symbol_at(1, ":") && p.symbol_at(i, ":")
+    !p.symbol_at(ahead + 1, ":") && p.symbol_at(i, ":")
 }
 
 /// Whether the second argument of the function called `name` is a lambda.
@@ -1950,11 +1967,16 @@ fn Parser.arrow_lambda(p: Parser, e: Expr) -> Option<Expr> fails { SyntaxError }
 
 /// What a call takes: an expression, a lambda, or a value with a name, which goes to `named`.
 fn Parser.argument(mut p: Parser, mut c: Call) fails { SyntaxError } {
-    if p.at_lambda() {
+    // DuckDB prints a macro's lambda arguments in parentheses.
+    let wrappers: u64 = 0
+    while wrappers < MAX_DEPTH && p.symbol_at(wrappers, "(") { wrappers += 1 }
+    if p.at_lambda(wrappers) {
+        for _ in 0..wrappers { p.enter()?; p.i += 1 }
         p.i += 1
         let params: Vec<str> = p.param_names()?
         p.expect_symbol(":")?
         c.args.push(Expr.Lambda { params: move params, body: p.expr()?, arrow: .None })
+        for _ in 0..wrappers { p.expect_symbol(")")?; p.depth -= 1 }
         return
     }
     if p.symbol_at(1, ":") && p.symbol_at(2, "=") || p.symbol_at(1, "=") && p.symbol_at(2, ">") {

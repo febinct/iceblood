@@ -19,6 +19,8 @@ struct Request {
     uint64_t type_count = 0;
     const ib_nested_type *types = nullptr;
     uint64_t result = 0; // resolved scalar result tag, zero for fixed signatures
+    uint64_t present = 0; // IB_PARAMETERS, independent of the constant mask
+    const ib_copy *copy = nullptr; // COPY init only
 };
 
 struct Reply {
@@ -30,6 +32,12 @@ struct Reply {
 
 size_t width(uint64_t type);
 bool has_any(const ib_function &fn);
+inline bool parameters(const ib_function &fn) {
+    return (fn.flags & (IB_PARAMETERS | IB_DYNAMIC_SCHEMA)) != 0;
+}
+inline bool stateful(const ib_function &fn) {
+    return fn.kind == IB_TABLE || fn.kind == IB_AGGREGATE || fn.kind == IB_COPY;
+}
 void validate_arguments(const Request &request, const ib_function &fn, const ib_extension &module);
 
 // One owner per decoded descriptor or call. Variable-width values in copied

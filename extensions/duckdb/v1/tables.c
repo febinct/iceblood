@@ -21,6 +21,7 @@ typedef struct scan {
     ib_duck_function *fn;
     ib_registry registry;
     ib_field columns[1024];
+    duckdb_logical_type types[1024];
     idx_t count;
     payload bind, global, local;
     duckdb_data_chunk chunk;
@@ -34,14 +35,17 @@ static void release_scan(void *owner) {
     replace(&s->local, NULL, NULL);
     replace(&s->global, NULL, NULL);
     replace(&s->bind, NULL, NULL);
-    for (idx_t i = 0; i < s->count; ++i) free((void *)s->columns[i].name);
+    for (idx_t i = 0; i < s->count; ++i) {
+        ib_duck_destroy_type(&s->types[i]);
+        free((void *)s->columns[i].name);
+    }
     ib_registry_clear(&s->registry);
     free(s);
 }
 
 typedef struct {
     scan *s;
-    const ib_vector *args;
+    const ib_call *call;
     uint64_t present;
     const ib_copy *copy;
 } binding;
@@ -77,6 +81,7 @@ static void bind_add_result_column(duckdb_bind_info info, const char *name, duck
     }
     char *copy = strdup(name);
     if (!copy) ib_duck_error("out of memory copying DuckDB table result column name");
+    else if (!(s->types[s->count] = ib_duck_clone_type(type))) free(copy);
     else s->columns[s->count++] = (ib_field){copy, tag};
 }
 
@@ -91,7 +96,7 @@ static const char *table_function_bind_get_result_column_name(duckdb_bind_info i
 
 static duckdb_logical_type table_function_bind_get_result_column_type(duckdb_bind_info info, idx_t i) {
     scan *s = bound(info);
-    return i < s->count ? ib_duck_logical(&s->registry, s->columns[i].type) : NULL;
+    return i < s->count ? ib_duck_clone_type(s->types[i]) : NULL;
 }
 
 static idx_t bind_get_parameter_count(duckdb_bind_info info) {
@@ -101,8 +106,7 @@ static idx_t bind_get_parameter_count(duckdb_bind_info info) {
 }
 
 static duckdb_value parameter(binding *b, idx_t i) {
-    ib_duck_function *fn = b->s->fn;
-    duckdb_value value = ib_duck_value(fn->registry, &b->args[i], fn->args[i]);
+    duckdb_value value = ib_duck_bound_value(b->call, i, true);
     if (!value) ib_duck_error("could not convert DuckDB table argument");
     return value;
 }
@@ -248,7 +252,7 @@ static scan *bind_table(ib_call *call, const ib_copy *copy) {
         return NULL;
     }
     s->fn = call->user;
-    binding args = {s, call->args, copy ? 0 : *(const uint64_t *)call->other, copy};
+    binding args = {s, call, copy ? 0 : *(const uint64_t *)call->other, copy};
     struct _duckdb_bind_info info = {&args};
     if (copy) copy_target(&info, copy);
     if (!ib_duck_failed()) s->fn->table_bind(&info);
@@ -302,7 +306,7 @@ static int32_t next_table(ib_call *call) {
     scan *s = *(scan **)call->state;
     if (!s->chunk || s->offset == ib_duck_chunk_size(s->chunk)) {
         ib_duck_free_chunk(s->chunk);
-        s->chunk = ib_duck_table_chunk(&s->registry, s->columns, s->count);
+        s->chunk = ib_duck_table_chunk(s->types, s->count);
         s->offset = 0;
         if (!s->chunk) ib_duck_error("could not create DuckDB table chunk");
         else if (!ib_duck_failed()) {

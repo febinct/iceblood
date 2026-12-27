@@ -1,0 +1,40 @@
+/// An extension exports syntax trees as SQL. Parse one CREATE MACRO per
+/// name and kind, with all its overloads. Never run the registration text.
+namespace engine
+
+priv fn add_extension_macro(mut s: Start, text: str) -> Option<str> {
+    let parsed = sql.parse_keeping(text) catch {
+        sql.SyntaxError { at, what } => return .Some("invalid macro at byte $at: $what")
+    }
+    let .Some(.CreateMacro { make, replace: false, absent: false, .. }) = move parsed else {
+        return .Some("expected one CREATE MACRO definition")
+    }
+    if !extension.identifier(make.name) { return .Some("invalid extension macro name") }
+    if extension_conflict(make.name) { return .Some("macro ${make.name} conflicts with a built-in") }
+    if extension_kind(s.extensions, make.name) != .Absent || extension_table(s.extensions, make.name) {
+        return .Some("macro ${make.name} conflicts with an extension function")
+    }
+    for old in s.extension_macros {
+        if old.name == make.name && old.makes_table() == make.makes_table() {
+            return .Some("duplicate extension macro ${make.name}")
+        }
+    }
+    s.extension_macros.push(make.clone())
+    .None
+}
+
+/// Called once the dispatch workers are serving. Each module contributes
+/// independently, and NUL separates definitions even with malformed SQL.
+pub fn register_extension_macros(mut s: Start) -> Vec<str> fails { Error } {
+    let warnings: Vec<str> = []
+    for i in 0..s.extensions.len() {
+        if !s.extensions[i].hook || s.extensions[i].name != "macro" { continue }
+        let listed = call_extension_hook(s.extensions[i], "list", "", "") catch { e => fail located("", e) }
+        if move listed is .Some(text) {
+            for group in text.split("\0") {
+                if add_extension_macro(mut s, group) is .Some(why) { warnings.push(move why) }
+            }
+        }
+    }
+    move warnings
+}

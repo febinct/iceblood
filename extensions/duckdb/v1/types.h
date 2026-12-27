@@ -4,6 +4,7 @@
 void ib_duck_types_api(duckdb_ext_api_v1 *api);
 duckdb_type ib_duck_type_id(duckdb_logical_type type);
 duckdb_logical_type ib_duck_type(duckdb_type type);
+const char *ib_duck_type_name(duckdb_logical_type type);
 char *ib_duck_alias(duckdb_logical_type type);
 void ib_duck_set_alias(duckdb_logical_type type, const char *alias);
 uint64_t ib_duck_exact_leaf(duckdb_type type);
@@ -28,12 +29,15 @@ duckdb_type ib_duck_decimal_storage(duckdb_logical_type type);
 duckdb_logical_type ib_duck_entry(duckdb_logical_type map);
 duckdb_value ib_duck_value(const ib_registry *registry, const ib_vector *arg, duckdb_type expected);
 
+duckdb_logical_type ib_duck_argument(const ib_call *call, idx_t index);
+duckdb_value ib_duck_bound_value(const ib_call *call, idx_t index, bool constant);
 duckdb_value ib_duck_cast_value(duckdb_value src, duckdb_logical_type type);
 duckdb_value ib_duck_clone_value(duckdb_value src);
 void ib_duck_destroy_value(duckdb_value *handle);
 
 /* Borrowed handles. A map has two members and twice as many children as
    entries, alternating keys and values. */
+idx_t ib_duck_array_size(duckdb_logical_type type);
 idx_t ib_duck_members(duckdb_logical_type type);
 duckdb_logical_type ib_duck_member(duckdb_logical_type type, idx_t i);
 duckdb_logical_type ib_duck_value_type(duckdb_value value);

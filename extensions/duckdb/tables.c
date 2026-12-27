@@ -360,12 +360,9 @@ static bool bind_reader(cursor *scan, ib_duck_bind_input *input, ib_call *call) 
 static cursor *bind_table(ib_call *call) {
     ib_duck_table *table = call->user;
     uint64_t present = *(const uint64_t *)call->other;
-    for (idx_t i = table->desc.positional; i < table->fn->desc.argc; ++i) {
-        if (!(present & (UINT64_C(1) << i)) && !table->defaults[i]) {
-            snprintf(call->error, IB_ERROR_SIZE, "missing required DuckDB table argument %.200s", table->names[i]);
-            return NULL;
-        }
-    }
+    ib_duck_invocation invocation;
+    ib_duck_function *fn = ib_duck_signature(&invocation, table->fn, call);
+    if (!fn) return NULL;
     cursor *scan = calloc(1, sizeof(*scan));
     if (!scan) {
         snprintf(call->error, IB_ERROR_SIZE, "cannot allocate DuckDB table cursor");
@@ -373,8 +370,8 @@ static cursor *bind_table(ib_call *call) {
     }
     scan->table = table;
     ib_registry view;
-    ib_duck_bind_input input = {table->fn, call->args, present, ib_input_types(table->fn, call, &view),
-                                table->desc.positional, table->defaults, &scan->bind};
+    ib_duck_bind_input input = {fn, call->args, present, ib_input_types(fn, call, &view),
+                                fn->positional, fn->defaults, &scan->bind};
     if (!input.types || !bind_reader(scan, &input, call)) {
         close_cursor(scan);
         return NULL;
@@ -525,29 +522,16 @@ static int32_t destroy(ib_call *call) {
 }
 
 DUCKDB_V2_ERROR ib_duck_table_prepare(ib_duck_table *table, ib_duck_function *fn,
-                                       const duckdb_v2_identifier_t *parameters, error_handle *err) {
+                                       error_handle *err) {
     if (!table->bind || !table->exec || fn->desc.result)
         return ib_duck_error(err, "DuckDB table requires bind and exec callbacks and no declared return type");
     if (table->partitioning && !table->partition_data)
         return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "partitioning requires a partition data callback");
     table->fn = fn;
-    table->desc.user = table;
-    bool standard_default = false;
-    for (idx_t i = 0; i < fn->desc.argc; ++i) {
-        if (i >= table->positional_only) {
-            table->desc.names = table->names;
-            table->names[i] = parameters[i].ptr;
-        }
-        if (table->defaults[i]) table->desc.optional |= UINT64_C(1) << i;
-        if (i >= table->desc.positional) continue;
-        if (table->defaults[i]) {
-            if (i >= table->positional_only) standard_default = true;
-        } else if (standard_default) {
-            return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "required DuckDB parameter follows a default");
-        }
-    }
-    fn->desc.flags = IB_DYNAMIC_SCHEMA;
-    fn->desc.user = &table->desc;
+    table->signature.base.user = table;
+    fn->desc.flags |= IB_DYNAMIC_SCHEMA;
+    if (fn->kwargs) fn->desc.flags |= IB_TYPED_OPTIONS;
+    fn->desc.user = &table->signature;
     fn->desc.scalar = describe;
     fn->desc.state_size = sizeof(cursor *);
     fn->desc.init = init;

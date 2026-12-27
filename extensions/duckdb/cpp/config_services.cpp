@@ -1,11 +1,15 @@
 #include "config_services.hpp"
 #include "catalog.hpp"
 #include "http.hpp"
+#include "planning.hpp"
+#include "storage.hpp"
+#include "syntax.hpp"
+#include "logging.hpp"
+#include "secrets.hpp"
 #include <algorithm>
 #include <type_traits>
 #include <deque>
 #include <map>
-#include <unordered_set>
 
 namespace ibcpp {
 namespace {
@@ -14,56 +18,6 @@ using Shared = std::shared_ptr<void>;
 using Owned = std::unique_ptr<void, Destroy>;
 using String = std::string;
 template<class T> using Registry = std::unordered_map<String, T>;
-
-// The package implements registration, duplicate checks and lookup. Keep
-// provider metadata and the nested parameter types alive until unload.
-struct SecretProvider {
-    String type, provider;
-    Method create;
-    Registry<LogicalType> parameters;
-};
-struct ProviderSet {
-    String type;
-    Registry<SecretProvider> providers;
-};
-struct SecretType {
-    String name;
-    Method deserialize;
-    String provider, extension;
-};
-struct SecretConfig {
-    uint8_t persistence = 1; // temporary
-    String path, default_path, storage;
-    bool persistent = false;
-};
-struct Secrets {
-    std::mutex lock;
-    Registry<ProviderSet> functions;
-    Registry<SecretType> types;
-    Registry<Owned> stores;
-    // The registry starts with no stores. Do not run the package's lazy
-    // initializer, which would open local files and construct a catalog.
-    std::atomic<bool> initialized{true};
-    SecretConfig config;
-    void *db;
-
-    explicit Secrets(void *db) : db(db) {}
-    [[noreturn]] static void unavailable() {
-        throw std::runtime_error("persistent secrets are unavailable in Iceblood");
-    }
-    virtual ~Secrets() = default;
-    virtual void enable(bool on) { if (on) unavailable(); }
-    virtual void reset_enabled() {}
-    virtual bool enabled() { return false; }
-    virtual void set_storage(const String &) { unavailable(); }
-    virtual void reset_storage() {}
-    virtual String storage() { return {}; }
-    virtual void set_path(const String &) { unavailable(); }
-    virtual void reset_path() {}
-    virtual String path() { return {}; }
-};
-static_assert(sizeof(SecretProvider) == 128 && sizeof(ProviderSet) == 88 && sizeof(SecretType) == 104);
-static_assert(sizeof(SecretConfig) == 112 && sizeof(Secrets) == 352);
 
 struct IndexType {
     String name;
@@ -76,46 +30,6 @@ struct Indexes {
     std::map<String, IndexType> types;
 };
 static_assert(sizeof(IndexType) == 120 && offsetof(IndexType, info) == 88);
-
-struct DisabledSink {
-    [[noreturn]] static void unavailable() { throw std::runtime_error("extension logging is disabled"); }
-    virtual ~DisabledSink() = default;
-    virtual String name() { return "none"; }
-    virtual void write(int64_t, uint8_t, const String &, const String &, void *) { unavailable(); }
-    virtual void write_chunk(void *, void *) { unavailable(); }
-    virtual void flush_all() {}
-    virtual void flush(uint8_t) {}
-    virtual void truncate() { unavailable(); }
-    virtual bool enabled(uint8_t) { return false; }
-    virtual bool can_scan(uint8_t) { return false; }
-    virtual Owned make_scan(uint8_t) const { unavailable(); }
-    virtual bool scan(void *, void *) const { unavailable(); }
-    virtual void start(void *) const { unavailable(); }
-    virtual std::optional<uint64_t> count(uint8_t) const { return {}; }
-    virtual Owned replace(void *, void *, uint8_t) { unavailable(); }
-    virtual void configure(void *, void *) { unavailable(); }
-};
-struct LogType {
-    String name;
-    uint8_t level;
-    bool structured;
-    LogicalType type;
-};
-struct Logs {
-    std::mutex lock;
-    bool enabled = false;
-    uint8_t mode = 0, level = 30;
-    String storage = "none";
-    std::unordered_set<String> include, exclude;
-    Shared logger = std::make_shared<DisabledLogger>(this);
-    Shared sink = std::make_shared<DisabledSink>();
-    void *db;
-    uint64_t next = 0;
-    Registry<Shared> sinks;
-    Registry<std::unique_ptr<LogType>> types;
-};
-static_assert(sizeof(LogType) == 48 && sizeof(Logs) == 360);
-static_assert(offsetof(Logs, logger) == 200 && offsetof(Logs, sinks) == 248);
 
 // Packages run the transport manager's nonvirtual code. They insert pool
 // buckets directly into this map, and may leave reusable clients here until
@@ -300,14 +214,13 @@ Callbacks &callbacks(Module &m) {
 }
 
 struct Services {
-    Secrets secrets;
     std::map<uint16_t, String> errors;
     Indexes indexes;
-    Logs logs;
+    Shared logs;
     Transport http;
     Callbacks hooks;
 
-    explicit Services(Module &m) : secrets(m.db), http(m), hooks(m) { logs.db = m.db; }
+    explicit Services(Module &m) : logs(make_logging(m)), http(m), hooks(m) {}
 };
 
 Settings &global(Module &m) {
@@ -339,31 +252,29 @@ void Settings::disable_loading(Module &module) {
 std::shared_ptr<void> make_config_services(Module &m) {
     auto services = std::make_shared<Services>(m);
     const size_t patch = m.version == "v2.0.0" ? 0 : 56;
-    at<void *>(m.db, 96) = &services->secrets;
+    make_secrets(m);
     at<void *>(m.db, 1128 + patch) = &services->errors;
     at<void *>(m.db, 1592 + patch) = &services->indexes;
     at<void *>(m.db, 1600 + patch) = &services->hooks;
     at<void *>(m.db, 1616 + patch) = &services->http;
-    at<void *>(m.db, 1824 + patch) = &services->logs;
+    at<void *>(m.db, 1824 + patch) = services->logs.get();
     return services;
 }
 
 void check_config_services(Module &m, void *services) {
     auto &s = *static_cast<Services *>(services);
     s.hooks.visit(m, [&](const auto &hooks) {
-        if (!hooks.parsers.empty() || !hooks.dialects.empty() || !hooks.grammars.empty())
-            m.skip(m.name, "parser extensions cannot change Iceblood SQL syntax");
-        if (!hooks.planners.empty() || !hooks.optimizers.empty() || !hooks.operators.empty())
-            m.skip(m.name, "planning hooks are unavailable in Iceblood SQL");
-        if (!hooks.storage.empty()) m.skip(m.name, "storage hooks are unavailable in Iceblood SQL");
+        publish_syntax(m, hooks.parsers, hooks.dialects, hooks.grammars);
+        for (auto &p : hooks.planners) capture_planner(m, p.methods, std::size(p.methods), p.info);
+        for (auto &o : hooks.optimizers) capture_optimizer(m, o.optimize, o.pre, o.info);
+        if (!hooks.operators.empty()) m.skip(m.name, "operator extension binding is unavailable");
+        publish_planning(m);
+        publish_storage(m, hooks.storage);
         if (!hooks.profilers.empty()) m.skip(m.name, "extension profiling is disabled");
     });
-    if (!s.secrets.functions.empty() || !s.secrets.types.empty() || !s.secrets.stores.empty())
-        m.skip(m.name, "secret providers are unavailable in Iceblood SQL");
+    publish_secrets(m);
     if (!s.indexes.types.empty())
         m.skip(m.name, "custom index types are unavailable in Iceblood SQL");
-    if (!s.logs.sinks.empty() || !s.logs.types.empty())
-        m.skip(m.name, "extension logging is disabled");
 }
 
 uint64_t private_query_attempts() {
@@ -425,6 +336,21 @@ void add_callback(Module &m, Shared callback) {
 void add_parser(Module &m, ParserHook parser) {
     if (!parser.parse && !parser.override_parser) throw std::runtime_error("missing parser callback");
     callbacks(m).add(m, [&](auto &hooks) { hooks.parsers.push_back(std::move(parser)); });
+}
+
+void add_storage(Module &m, const String &name, Shared extension) {
+    callbacks(m).add(m, [&](auto &next) { next.storage[name] = std::move(extension); });
+}
+
+void add_dialect(Module &m, Shared dialect) {
+    callbacks(m).add(m, [&](auto &next) { next.dialects.push_back(std::move(dialect)); });
+}
+
+void add_grammar(Module &m, const String &name, Shared grammar) {
+    callbacks(m).add(m, [&](auto &next) {
+        if (!next.grammars.emplace(name, std::move(grammar)).second)
+            throw std::runtime_error("duplicate grammar extension");
+    });
 }
 
 void add_setting(Module &m, const String &name, Option option) {
@@ -522,12 +448,6 @@ void *http_provider(Module &m) {
     std::lock_guard<std::mutex> lock(manager->lock);
     if (manager->closed) throw std::runtime_error("HTTP transport manager is closed");
     return manager->providers.at(manager->current)->provider.get();
-}
-
-void *database_logger(Module &m) {
-    if (!m.db) return nullptr;
-    auto *logs = at<Logs *>(m.db, m.version == "v2.0.0" ? 1824 : 1880);
-    return logs ? logs->logger.get() : nullptr;
 }
 
 uint8_t lookup_setting(Module &m, const String &name, Value &out, void *client) {

@@ -10,7 +10,7 @@ priv struct Mount {
     priv name: str,
     /// The format, as TYPE has it.
     priv typ: str,
-    priv kind: SourceKind,
+    priv kind: MountKind,
     /// The place, and the options for every table in it.
     priv call: scan.SourceCall,
     /// The schema of names without one.
@@ -34,7 +34,7 @@ priv fn mount_of(place: str, name: str, settings: Vec<sql.Setting>, at: u64) -> 
         if source_called("read_$typ") is .Some(k) { found = .Some((typ, k)) }
     }
     let .Some((typ, kind)) = found else { return .None }
-    let m = Mount { name: if name.len() > 0 { name.clone() } else { place_name(place) }, typ: typ, kind: kind, call: scan.SourceCall { url: place.clone() }, space: [scan.ROOT_SCHEMA.clone()] }
+    let m = Mount { name: if name.len() > 0 { name.clone() } else { place_name(place) }, typ: typ, kind: .Files(kind), call: scan.SourceCall { url: place.clone() }, space: [scan.ROOT_SCHEMA.clone()] }
     if m.name.len() == 0 { fail sql.SyntaxError { at: at, what: "give it a name: ATTACH '...' AS name" } }
     if place.len() == 0 { fail sql.SyntaxError { at: at, what: "give the place of a table, or of a directory of tables" } }
     for s in settings {
@@ -68,6 +68,7 @@ fn Lake.mount(mut l: Lake, m: Mount, replace: bool) -> bool fails { Error } {
     if !replace && (old is .Some(_) || taken) { return false }
     if taken { fail said("${m.name} is a database or an Iceberg catalog: DETACH it first") }
     if old is .Some(k) {
+        detach_storage(l, k)?
         l.mounts[k] = m.clone()
         if std.text.eq_ignore_ascii_case(l.chosen, m.name) { l.space = m.space.clone() }
     } else { l.mounts.push(m.clone()) }
@@ -78,6 +79,7 @@ fn Lake.mount(mut l: Lake, m: Mount, replace: bool) -> bool fails { Error } {
 fn Lake.unmount(mut l: Lake, name: str) -> bool fails { Error } {
     let .Some(k) = l.mount_called(name) else { return false }
     if std.text.eq_ignore_ascii_case(l.chosen, name) { fail said("$name is the current catalog: USE another one first") }
+    detach_storage(l, k)?
     l.mounts = [l.mounts[i].clone() for i in 0..l.mounts.len() if i != k]
     true
 }
@@ -177,23 +179,29 @@ priv fn open_wanted(asks: Vec<Wanted>, mut lake: Lake, pool: objstore.Pool, mut 
     for k in 0..lake.mounts.len() {
         let mine: Vec<u64> = [i for i in 0..asks.len() if asks[i].of == k]
         if mine.len() == 0 { continue }
-        let found: Vec<Option<scan.SourceCall>> = locate_in(lake.mounts[k].kind, lake.mounts[k].call, [paths[i].clone() for i in mine])
+        let .Files(kind) = lake.mounts[k].kind else { continue }
+        let found: Vec<Option<scan.SourceCall>> = locate_in(kind, lake.mounts[k].call, [paths[i].clone() for i in mine])
         for j in 0..mine.len() { calls[mine[j]] = found[j].clone() }
     }
     let new: Vec<SourceTable> = []
+    let from: Vec<u64> = []
     for i in 0..asks.len() {
         let a: view Wanted = asks[i]
+        let .Files(kind) = lake.mounts[a.of].kind else {
+            out.push(storage_table(lake, a, paths[i])?)
+            continue
+        }
         let .Some(call) = calls[i].clone() else { fail lake.lacks(a) }
         check_disabled_fs(lake, call.url)?
         if a.version.len() > 0 {
             call.options = [o.clone() for o in call.options if !is_one_of(VERSIONS, o.0)]
             call.options.append_cloned(a.version)
         }
-        let kind: SourceKind = lake.mounts[a.of].kind
+        from.push(i)
         new.push(SourceTable { kind: kind, path: a.path.clone(), call: move call })
     }
     open_sources(new, mut lake, pool, mut out) catch { e => {
-        for i in 0..new.len() { if is_lacking(e, new[i].call.url) { fail lake.lacks(asks[i]) } }
+        for i in 0..new.len() { if is_lacking(e, new[i].call.url) { fail lake.lacks(asks[from[i]]) } }
         fail located("", e)
     } }
 }
@@ -246,7 +254,8 @@ priv fn version_options(m: ledger.Moment) -> Vec<(str, str)> {
 
 priv fn Lake.is_alone(l: Lake, k: u64, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
     let none: Vec<str> = []
-    let c: Vec<scan.Contents> = browse_in(l.mounts[k].kind, l.mounts[k].call, [none], pool) catch { e => fail .Scan { error: e.clone() } }
+    let .Files(kind) = l.mounts[k].kind else { return false }
+    let c: Vec<scan.Contents> = browse_in(kind, l.mounts[k].call, [none], pool) catch { e => fail .Scan { error: e.clone() } }
     c[0].alone
 }
 
@@ -255,11 +264,12 @@ priv fn Lake.is_alone(l: Lake, k: u64, pool: objstore.Pool) -> bool needs { std.
 fn Lake.contents(l: Lake, k: u64, schemas: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<scan.Contents> needs { std.sys.Fs, objstore.Host } fails { Error } {
     for s in schemas { if !stays_inside(s) { fail said("there is no namespace ${std.text.join(s, ".")}") } }
     let m: view Mount = l.mounts[k]
+    let .Files(kind) = m.kind else { return storage_contents(l, k, schemas)? }
     // Only the place itself can say that it is a table.
     let asked: Vec<Vec<str>> = schemas.clone()
     let extra: bool = schemas.any(|s: Vec<str>| -> bool { s == m.space }) && !schemas.any(|s: Vec<str>| -> bool { s.len() == 0 })
     if extra { asked.push([]) }
-    let out: Vec<scan.Contents> = browse_in(m.kind, m.call, asked, pool) catch { e => fail .Scan { error: e.clone() } }
+    let out: Vec<scan.Contents> = browse_in(kind, m.call, asked, pool) catch { e => fail .Scan { error: e.clone() } }
     let alone: bool = out.any(|c: scan.Contents| -> bool { c.alone })
     if extra { out.truncate(schemas.len()) }
     if !alone { return out }

@@ -85,10 +85,6 @@ using std::unique_ptr;
 
 struct DatabaseInstance;
 struct DuckDB { std::shared_ptr<DatabaseInstance> instance; };
-struct ExtensionLoader {
-    DatabaseInstance *db;
-    EXPORT DatabaseInstance &GetDatabaseInstance() const;
-};
 DatabaseInstance &ExtensionLoader::GetDatabaseInstance() const { return *db; }
 
 // Inline unique_ptr, vector and optional_idx accessors use these reporters.

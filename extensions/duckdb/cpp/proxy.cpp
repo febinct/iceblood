@@ -59,8 +59,8 @@ struct Proxy {
     Storage descriptors;
     ib_extension_with_types api{};
     std::vector<Function> functions;
-    // The host supplies no width in a table fetch. Validate against the
-    // cursor's actual open schema before writing into the vector array.
+    // The host supplies no width in a fetch. Validate against the cursor's
+    // open schema before writing into the vector array. COPY TO has width 0.
     std::unordered_map<uint64_t, uint64_t> widths;
 
     void start(const char *config) {
@@ -136,15 +136,20 @@ uint64_t word(const void *p) {
 int32_t Function::invoke(Op op, ib_call &call) {
     const auto &fn = proxy->api.base.functions[index];
     const bool dynamic = fn.kind == IB_TABLE && (fn.flags & IB_DYNAMIC_SCHEMA);
+    const bool copy = fn.kind == IB_COPY;
     const bool resolved = fn.kind == IB_SCALAR && (fn.flags & IB_RESOLVE_SCALAR);
     const bool bind = (dynamic && (op == Op::Scalar || op == Op::Init)) || (resolved && op == Op::Init);
     Request req{op, index};
     if (call.state && op != Op::Init) req.handle = word(call.state);
-    if (bind || op == Op::Combine || (op == Op::Scalar && (fn.flags & IB_CONSTANT_ARGUMENTS) && call.other))
+    if (bind || op == Op::Combine ||
+        ((op == Op::Scalar || op == Op::Init) && (fn.flags & IB_CONSTANT_ARGUMENTS) && call.other))
         req.other = word(call.other);
     req.count = call.count;
     req.argc = call.argc;
     req.args = call.args;
+    if (copy && op == Op::Init) req.copy = static_cast<const ib_copy *>(call.other);
+    if ((fn.flags & IB_PARAMETERS) && (op == Op::Scalar || op == Op::Init || op == Op::Update))
+        req.present = reinterpret_cast<const ib_call_with_types &>(call).present;
     if (resolved && op == Op::Scalar) req.result = call.out->type;
     if (resolved || (req.argc && has_any(fn))) {
         auto &extended = reinterpret_cast<const ib_call_with_types &>(call);
@@ -156,7 +161,9 @@ int32_t Function::invoke(Op op, ib_call &call) {
     Message message;
     try {
         storage = std::make_unique<Storage>();
-        req.catalog = read_catalog(proxy->host);
+        // Destroy must still release the last handle if the host no
+        // longer has a catalog, or its catalog no longer fits the frame.
+        if (op != Op::Destroy) req.catalog = read_catalog(proxy->host);
         message = encode(req);
     } catch (const std::exception &e) {
         // Nothing was sent. The module and its live cursors remain usable.
@@ -166,27 +173,35 @@ int32_t Function::invoke(Op op, ib_call &call) {
     Reply reply;
     transmit(proxy->fd, message);
     receive_reply(proxy->fd, reply, *storage, &proxy->host);
-    if (dynamic && op == Op::Destroy) proxy->widths.erase(req.handle);
+    if ((dynamic || copy) && op == Op::Destroy) proxy->widths.erase(req.handle);
     if (!reply.error.empty()) {
         std::snprintf(call.error, IB_ERROR_SIZE, "%s", reply.error.c_str());
         return 0;
     }
-    if (op == Op::Init && !resolved) {
-        if (!reply.handle) throw std::runtime_error("missing state handle");
-        if (dynamic && !proxy->widths.emplace(reply.handle, reply.schema.count).second)
+    bool opened = op == Op::Init && !resolved;
+    if (opened != (reply.handle != 0) || (!bind && (reply.schema.count || reply.schema.type_count)))
+        throw std::runtime_error("unexpected extension state or schema");
+    if (opened) {
+        uint64_t width = req.copy && req.copy->from ? req.copy->schema.count : reply.schema.count;
+        if ((dynamic || copy) && !proxy->widths.emplace(reply.handle, width).second)
             throw std::runtime_error("duplicate table cursor");
         std::memcpy(call.state, &reply.handle, sizeof(reply.handle));
     }
     if (bind) {
         std::memcpy(call.out, &reply.schema, sizeof(reply.schema));
-    } else if (op == Op::Scalar || op == Op::Finalize) {
+    } else if (op == Op::Scalar || (op == Op::Finalize && fn.kind == IB_AGGREGATE)) {
         copy_output(reply, call.out, 1, call.count);
-    } else if (op == Op::Update && fn.kind == IB_TABLE) {
+    } else if (op == Op::Update && (fn.kind == IB_TABLE || copy)) {
         if (reply.count > call.count) throw std::runtime_error("table exceeded batch capacity");
-        uint64_t columns = dynamic ? proxy->widths.at(req.handle) : fn.result;
+        uint64_t columns = (dynamic || copy) ? proxy->widths.at(req.handle) : fn.result;
+        if (copy && !columns) {
+            copy_output(reply, nullptr, 0, 0);
+            return 1;
+        }
         copy_output(reply, call.out, columns, reply.count);
         call.count = reply.count;
     } else {
+        copy_output(reply, nullptr, 0, 0);
         return 1;
     }
     call.release = [](void *p) { delete static_cast<Storage *>(p); };
@@ -238,14 +253,14 @@ void Proxy::install(const std::vector<uint64_t> &callbacks) {
         auto &fn = const_cast<ib_function &>(api.base.functions[i]);
         const auto mask = callbacks.at(i);
         fn.flags &= ~uint64_t(IB_PARALLEL);
-        if (fn.kind != IB_TABLE)
-            fn.user = &functions[i];
-        else if (fn.flags & IB_DYNAMIC_SCHEMA)
+        if (parameters(fn))
             static_cast<ib_dynamic_table *>(fn.user)->user = &functions[i];
+        else if (fn.kind != IB_TABLE)
+            fn.user = &functions[i];
         else
             static_cast<ib_table *>(fn.user)->user = &functions[i];
         if (mask & bit(Op::Scalar)) fn.scalar = callback<Op::Scalar>;
-        if (fn.kind != IB_SCALAR && fn.kind != IB_SETTING) fn.state_size = sizeof(uint64_t);
+        if (stateful(fn)) fn.state_size = sizeof(uint64_t);
         if (mask & bit(Op::Init)) fn.init = callback<Op::Init>;
         if (mask & bit(Op::Update)) fn.update = callback<Op::Update>;
         if (mask & bit(Op::Combine)) fn.combine = callback<Op::Combine>;

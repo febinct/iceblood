@@ -101,6 +101,40 @@ static int32_t batch(ib_call *c) {
     return 1;
 }
 
+/* Only post_bind attempts a write. Secret creation must be able to read
+   the same session without acquiring permission to change it. */
+static int32_t scoped(ib_call *c) {
+    const ib_string action = *(const ib_string *)c->args[0].data;
+    ib_query_result r = {0};
+    const char *reply = NULL;
+    if (action.size == 9 && !memcmp(action.data, "post_bind", 9)) {
+        const char *sql = "insert into guarded values (8)";
+        char msg[IB_ERROR_SIZE] = {0};
+        int32_t ok = host.query(host.user, sql, strlen(sql), &r, msg);
+        if (r.release) r.release(r.owner);
+        if (ok || !strstr(msg, "writes require an executing query")) {
+            strcpy(c->error, "planning callback did not run read-only");
+            return 0;
+        }
+        fprintf(stderr, "post_bind read-only\n");
+    } else if (action.size == 8 && !memcmp(action.data, "provider", 8)) {
+        reply = "demo";
+    } else if (action.size == 6 && !memcmp(action.data, "create", 6)) {
+        const char *sql = "select n::bigint as id, 'OK' as label from guarded";
+        if (!query((ib_string){sql, strlen(sql)}, &r, c->error)) return 0;
+        int ok = r.count == 1 && r.columns[0].valid[0] && *(int64_t *)r.columns[0].data == 7;
+        release(&r);
+        if (!ok) {
+            strcpy(c->error, "missing setup snapshot");
+            return 0;
+        }
+        reply = "false";
+    }
+    *c->out->valid = reply != NULL;
+    if (reply) *(ib_string *)c->out->data = (ib_string){reply, strlen(reply)};
+    return 1;
+}
+
 static void shutdown_fixture(void *user) {
     (void)user;
     fprintf(stderr, "host_query close: %d live\n", atomic_load(&live));
@@ -124,6 +158,17 @@ const ib_extension *iceblood_extension_init_host_v1(uint64_t abi, const char *co
         return NULL;
     }
     host = *api;
+    if (!strcmp(config, "scopes")) {
+        static const uint64_t triple[] = {IB_VARCHAR, IB_VARCHAR, IB_VARCHAR};
+        static const ib_function hooks[] = {
+            {.name = "secret", .kind = IB_HOOK, .argc = 3, .args = triple, .result = IB_VARCHAR, .scalar = scoped},
+            {.name = "planning", .kind = IB_HOOK, .argc = 3, .args = triple, .result = IB_VARCHAR, .scalar = scoped},
+        };
+        static const ib_extension scoped_ext = {
+            IB_ABI_V1, sizeof(ib_extension), "host_query", "1", 2, hooks, NULL, shutdown_fixture
+        };
+        return &scoped_ext;
+    }
     /* The byte count, not a NUL, terminates this statement. */
     static const char sql[] = "select 42::bigint as id, upper('ok') as label!";
     ib_string startup = *config ? (ib_string){config, strlen(config)} : (ib_string){sql, sizeof(sql) - 2};

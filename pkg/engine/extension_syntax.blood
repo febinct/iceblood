@@ -1,0 +1,142 @@
+/// Synthetic controls belong to the session. Multiple workers can offer
+/// the same parser interface, but SET and current_setting see one value.
+namespace engine
+
+priv struct ParserSettings {
+    priv available: Vec<str> = [],
+    priv global_mode: str = "DEFAULT",
+    priv mode: str = "DEFAULT",
+    priv dialect: str = "",
+    /// Empty lets the package's connection-open callback choose. A dash
+    /// explicitly selects no grammar. Names are separated by newlines.
+    priv grammars: str = "",
+}
+
+priv fn register_syntax(mut lake: Lake) fails { Error } {
+    if !has_extension_hook(lake.extensions, "syntax") { return }
+    for name in ["allow_parser_override_extension", "current_dialect", "active_grammar_extensions"] {
+        let reply = extension_hook(lake.extensions, .Syntax, "setting", name, "") catch { e => fail located("", e) }
+        if reply is .None { continue }
+        if lake.kept.registered.any(|o: sql.RegisteredOption| -> bool { o.name == name }) { fail said("duplicate extension setting $name") }
+        let value: Option<str> = if name == "allow_parser_override_extension" { .Some("DEFAULT") } else { .None }
+        let kind: str = if name == "active_grammar_extensions" { "VARCHAR[]" } else { "VARCHAR" }
+        let typ = type_of_text(kind) catch { e => fail located("", e) }
+        lake.kept.registered.push(sql.RegisteredOption {
+            name: name.clone(), input_type: move kind, description: move reply, typ: .Some(move typ), value: move value, local: false,
+        })
+        lake.syntax.available.push(name.clone())
+    }
+}
+
+priv fn select_grammar(lake: Lake, dialect: bool, key: str) fails { Error } {
+    let action: str = if dialect { "dialect" } else { "grammars" }
+    let reply = extension_hook(lake.extensions, .Syntax, action, key, "") catch { e => fail located("", e) }
+    if reply is .Some(_) { return }
+    if dialect { fail said("SQL dialect is not installed: $key") }
+    fail said("unknown grammar extension or selection spanning multiple workers: $key")
+}
+
+priv fn apply_syntax(mut lake: Lake, name: str, k: sql.Keeping, i: u64) fails { Error } {
+    let (wide, reset, value): (bool, bool, Option<str>) = match k {
+        .ResetOption { wide, .. } => (wide, true, .None),
+        .Option { wide, values, listed, literal, .. } => {
+            if literal is .Null { (wide, false, .None) }
+            else if name == "active_grammar_extensions" {
+                if !listed { fail said("active_grammar_extensions takes a list of grammar names") }
+                for v in values {
+                    if v.len() == 0 || v == "-" || v.contains("\n") { fail said("invalid grammar extension name") }
+                }
+                let .Nested(text) = literal else { fail said("expected a grammar list") }
+                let key = std.text.join(values, "\n")
+                if wide { fail said("grammar selection is local to a session") }
+                if key.len() > 0 { select_grammar(lake, false, key)? }
+                lake.syntax.grammars = if key.len() > 0 { move key } else { "-" }
+                (false, false, .Some(text.clone()))
+            } else {
+                if listed || values.len() != 1 { fail said("the option $name takes one value") }
+                (wide, false, .Some(values[0].clone()))
+            }
+        }
+        _ => fail said("invalid parser setting"),
+    }
+    if name == "allow_parser_override_extension" {
+        let mode: str = if reset { if wide { "DEFAULT" } else { lake.syntax.global_mode.clone() } } else { std.text.upper(value ?? "") }
+        if !(mode is "DEFAULT" | "FALLBACK" | "STRICT") { fail said("allow_parser_override_extension takes DEFAULT, FALLBACK or STRICT") }
+        if wide {
+            lake.syntax.global_mode = mode.clone()
+            if lake.kept.registered[i].local { return }
+        }
+        lake.syntax.mode = mode.clone()
+        value = .Some(move mode)
+    } else {
+        if wide { fail said("grammar selection is local to a session") }
+        if name == "current_dialect" {
+            if value is .Some(v) { select_grammar(lake, true, v)? }
+            lake.syntax.dialect = (value ?? "").clone()
+        } else if value is .None { lake.syntax.grammars = if reset { "" } else { "-" } }
+    }
+    lake.kept.registered[i].value = move value
+    lake.kept.registered[i].local = !wide && !reset
+}
+
+/// A strict error from an earlier parser does not preempt a later
+/// parser's success. The last override decides whether to raise it.
+priv fn syntax_before(lake: Lake, text: str) -> Option<str> fails { Error } {
+    if lake.syntax.mode != "DEFAULT" {
+        let last: Option<str> = .None
+        for f in lake.extensions {
+            if !f.hook || f.name != "syntax" { continue }
+            let reply = call_extension_hook(f, "before", lake.syntax.mode, text) catch { e => fail located(text, e) }
+            if move reply is .Some(r) {
+                if r == "?" { last = .None }
+                else if r.starts_with("!") { last = .Some(move r) }
+                else { return .Some(move r) }
+            }
+        }
+        if last is .Some(_) { return move last }
+    }
+    if lake.syntax.dialect.len() > 0 {
+        return extension_hook(lake.extensions, .Syntax, "dialect", lake.syntax.dialect, text) catch { e => fail located(text, e) }
+    }
+    if lake.syntax.grammars.len() > 0 && lake.syntax.grammars != "-" {
+        return extension_hook(lake.extensions, .Syntax, "grammars", lake.syntax.grammars, text) catch { e => fail located(text, e) }
+    }
+    .None
+}
+
+priv fn syntax_reply(text: str, move reply: str) -> (sql.Statement, u64, Option<str>) fails { Error } {
+    if reply.starts_with("!") {
+        let sep = reply.find(":") ?? fail said("invalid parser extension error")
+        let at = std.text.parse_u64(reply[1..sep]) catch { _ => fail said("invalid parser extension location") }
+        fail syntax_error(text, at, reply[sep + 1..].clone())
+    }
+    let (s, wanted) = sql.parse_statement(reply) catch { sql.SyntaxError { at, what } => fail syntax_error(reply, at, what) }
+    // Only a read-only query can replace a statement. In particular a
+    // package cannot turn a query into an unannounced catalog change.
+    if !(s is .Query { .. }) { fail said("parser extensions must return a single query") }
+    (move s, wanted, .Some(move reply))
+}
+
+priv fn parse_syntax(text: str, lake: Lake) -> (sql.Statement, u64, Option<str>) fails { Error } {
+    let enabled = !lake.nested_read && has_extension_hook(lake.extensions, "syntax")
+    if enabled && (lake.syntax.mode != "DEFAULT" || lake.syntax.dialect.len() > 0 || lake.syntax.grammars.len() > 0) {
+        // Keep the session controls available even when a dialect cannot
+        // read the statement used to reset it.
+        if (try sql.parse_keeping(text)) is .Ok(.Some(k)) {
+            if k is .Option { .. } | .ResetOption { .. } { return (.Keep { keep: move k }, 0, .None) }
+        }
+        let reply = syntax_before(lake, text)?
+        if move reply is .Some(r) { return syntax_reply(text, move r)? }
+    }
+    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => {
+        if !enabled { fail syntax_error(text, at, what) }
+        // Lexical errors have no valid token stream to offer a callback.
+        let tokens = sql.statement_tokens(text) catch { _ => fail syntax_error(text, at, what) }
+        let payload = std.text.join(["$kind${word.len()}:$word" for (kind, word) in tokens], "")
+        let selection: str = if lake.syntax.dialect.len() > 0 { "-" } else { lake.syntax.grammars.clone() }
+        let reply = extension_hook(lake.extensions, .Syntax, "fallback", selection, payload) catch { e => fail located(text, e) }
+        if move reply is .Some(r) { return syntax_reply(text, move r)? }
+        fail syntax_error(text, at, what)
+    } }
+    (move s, wanted, .None)
+}

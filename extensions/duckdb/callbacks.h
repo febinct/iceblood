@@ -3,6 +3,19 @@
 
 #include "types.h"
 
+#define PRAGMA_KIND UINT64_MAX
+
+// The catalog signature stays immutable even across recursive callbacks.
+// Only slot metadata is rearranged. Values are borrowed from the call.
+typedef struct {
+    ib_duck_function fn;
+    uint64_t tags[IB_MAX_ARGS];
+    duckdb_v2_identifier_t names[IB_MAX_ARGS];
+    value_handle defaults[IB_MAX_ARGS];
+} ib_duck_invocation;
+
+ib_duck_function *ib_duck_signature(ib_duck_invocation *inv, ib_duck_function *decl, ib_call *call);
+
 // Omitted table arguments use defaults. Scalar and aggregate arguments without
 // a constant bit have a type but cannot be read through get_arg_value.
 typedef struct {

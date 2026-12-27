@@ -13,6 +13,7 @@ public:
     const Value *get(size_t i) const { return i < values.size() && ((mask >> i) & 1) ? &values[i] : nullptr; }
 };
 
+bool parser_keyword(const std::string &lower);
 bool equal_literal(const Value &, const Value &);
 bool same_literal(const Value &, const Value &);
 std::string render_literal(const Value &);

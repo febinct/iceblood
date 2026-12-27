@@ -20,9 +20,10 @@ typedef struct {
     const duckdb_v2_identifier_t *parameters;
     const duckdb_v2_value_handle *defaults;
     idx_t positional, positional_only, variadic;
-    // Native arity can be shorter than the fixed prefix seen by callbacks.
-    idx_t supplied;
-    uint64_t null_defaults, default_tags[IB_MAX_ARGS];
+    // A trailing STRUCT transports arbitrary named arguments.
+    struct logical *kwargs;
+    ib_nested_type keywords;
+    uint64_t present, null_defaults, default_tags[IB_MAX_ARGS];
     duckdb_v2_opaque user;
     duckdb_v2_scalar_function_bind_callback_fn scalar_bind;
     duckdb_v2_scalar_function_init_callback_fn scalar_init;
@@ -38,7 +39,7 @@ typedef struct {
 } ib_duck_function;
 
 static inline bool ib_duck_null_default(const ib_duck_function *fn) {
-    return !(fn->desc.flags & IB_CALLED_ON_NULL) && (fn->null_defaults >> fn->supplied);
+    return !(fn->desc.flags & IB_CALLED_ON_NULL) && (fn->null_defaults & ~fn->present);
 }
 
 /* A callback receives a live handle, even on success. Calls through the API

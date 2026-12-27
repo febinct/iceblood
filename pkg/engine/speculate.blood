@@ -35,11 +35,12 @@ priv fn waits_for_validation(s: Statement) -> bool {
     draws_in(s.plan) || s.shared.any(draws_in) || s.params.any(|p: Param| -> bool { draws_in(p.plan) })
 }
 
-priv fn run_query(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn run_query(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None, nested_key: u64 = 0) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     // Transactions pin their snapshots already. Re-execution would advance sequences twice.
     // A native callback can read a table in the middle of planning. Never
     // publish a speculative snapshot to the statement's nested readers.
-    if lake.turn is .None && lake.nested_pins == 0 && lake.backoff == 0 && lake.kept.sequences.len() == 0 {
+    // Planning callbacks may have effects even before execution starts.
+    if lake.turn is .None && lake.nested_pins == 0 && lake.backoff == 0 && lake.kept.sequences.len() == 0 && !has_extension_hook(lake.extensions, "planning") {
         let (any, same, told, got): (bool, bool, Vec<(str, objstore.Reply)>, TrialRun) = run_speculative(q, j, mut lake, pool, flow)
         if !any || same {
             if any { lake.misses = 0 }
@@ -65,7 +66,17 @@ priv fn run_query(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool, flo
     }
     if lake.backoff > 0 { lake.backoff -= 1 }
     let_out(flow)
-    j.run_asked(prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan)?, pool, flow)?
+    let prepared = prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan)?
+    // Metadata, binding and optimizer callbacks see the session snapshot
+    // but cannot write into the transaction before execution starts.
+    if nested_key == 0 { return j.run_asked(prepared, pool, flow)? }
+    nested_execution(nested_key, true)?
+    let ran: Result<Answer, Error> = try j.run_asked(prepared, pool, flow)
+    nested_execution(nested_key, false) catch { e => {
+        if move ran is .Ok(a) { a.close() }
+        fail e
+    } }
+    (move ran)?
 }
 
 /// Plans and executes the query on cached metadata, and validates that concurrently: see [[objstore.Pool.settle_doubts]]. Also returns

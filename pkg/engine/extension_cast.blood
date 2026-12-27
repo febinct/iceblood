@@ -1,0 +1,100 @@
+/// Custom conversions use the same masked vector execution as an extension
+/// scalar. Their private descriptors are chosen by both SQL types, never by
+/// function lookup or the erased register widths.
+namespace engine
+
+priv fn extension_cast_alias(b: Binder, x: exec.Ex) -> Option<str> {
+    if x.op == .Col { return b.cast_aliases.lookup(x.v.to_u64()) }
+    let .Call(.Extension { address, .. }) = x.op else { return .None }
+    for f in b.extensions {
+        if f.address == address && f.cast is .Some(m) && m.target.len() > 0 { return .Some(m.target.clone()) }
+    }
+    .None
+}
+
+priv fn cast_call(mut b: Binder, x: exec.Ex, k: u64) -> exec.Ex fails { exec.Error } {
+    let result: exec.Type = extension_result(mut b, k, .None)?
+    let flags: u64 = b.extensions[k].flags
+    let seed: i64 = if flags & 2 != 0 { seed_at(mut b, 0) } else { 0 }
+    let f: view extension.Function = b.extensions[k]
+    exec.Ex { op: .Call(.Extension { address: f.address, flags }), typ: result, args: [x.clone(), exec.Ex.truth(true)], v: seed, s: f.name.clone() }
+}
+
+priv fn cast_type_matches(b: Binder, f: extension.Function, kind: u64, t: exec.Type) -> bool {
+    if kind < extension.NESTED { return exec.extension_leaf(t) == .Some(kind) }
+    let .Nested(k) = t else { return false }
+    let parts: view Vec<tabular.Part> = b.shapes[k.to_u64()]
+    if parts.any(|p: tabular.Part| -> bool { p.form == .Value && p.typ is .Other | .Unknown }) { return false }
+    extension_part_cost(parts[0..parts.len()], 0, f.shapes, kind) == .Some(0)
+}
+
+/// A package may define two aliases with identical physical storage. Only a
+/// cast to the named type may construct that alias. Built-in names still mean
+/// their original types, including JSON, which has its own storage tag.
+priv fn extension_cast(mut b: Binder, x: exec.Ex, to: sql.TypeName, trying: bool) -> Option<exec.Ex> fails { exec.Error } {
+    let mode: u64 = if trying { 9 } else { 8 }
+    if !b.extensions.any(|f: extension.Function| -> bool { f.cast_kind == mode }) { return .None }
+    if to.length is .Some(_) || to.inner.len() > 0 || names_enum(to) { return .None }
+    let source: str = extension_cast_alias(b, x) ?? ""
+    let target: Option<exec.Type> = match (try type_with_lists(mut b, to)) {
+        .Ok(t) => .Some(t),
+        .Err(.Unsupported { .. }) if to.lists == 0 && to.params.len() == 0 && to.words.len() == 0 && to.inside.len() == 0 => .None,
+        .Err(e) => fail e.clone(),
+    }
+    if target == .Some(x.typ) && source.len() == 0 { return .None }
+    if target is .None && same_name(source, to.name) { return .Some(x.clone()) }
+    let found: Option<u64> = .None
+    for k in 0..b.extensions.len() {
+        let f: view extension.Function = b.extensions[k]
+        if f.cast_kind != mode { continue }
+        let .Some(m) = f.cast else { continue }
+        if target is .Some(t) {
+            if m.target.len() != 0 || !cast_type_matches(b, f, f.result, t) { continue }
+        } else if !same_name(m.target, to.name) { continue }
+        if x.typ == .Null {
+            if target is .Some(_) { return .None }
+            if found is .Some(previous) {
+                if extension_result(mut b, previous, .None)? != extension_result(mut b, k, .None)? { fail wrong("ambiguous extension type ${to.name}") }
+                continue
+            }
+        } else if m.source != source || !cast_type_matches(b, f, f.args[0], x.typ) { continue }
+        if found is .Some(_) { fail wrong("ambiguous extension cast to ${to.name}") }
+        found = .Some(k)
+    }
+    let .Some(k) = found else { return .None }
+    if x.typ == .Null { return .Some(exec.Ex.null(extension_result(mut b, k, .None)?)) }
+    .Some(cast_call(mut b, x, k)?)
+}
+
+/// Extension overloads may request an implicit conversion. A negative cost
+/// prohibits it even when Iceblood normally widens the same pair of types.
+priv fn argument_conversion(b: Binder, x: exec.Ex, kind: u64) -> Option<u64> {
+    if x.typ == .Null || exec.extension_leaf(x.typ) == .Some(kind) { return .None }
+    let source = extension_cast_alias(b, x) ?? ""
+    for k in 0..b.extensions.len() {
+        let f: view extension.Function = b.extensions[k]
+        if f.cast_kind != 8 || f.result != kind { continue }
+        if f.cast is .Some(m) && m.source == source && m.target.len() == 0 && cast_type_matches(b, f, f.args[0], x.typ) { return .Some(k) }
+    }
+    .None
+}
+
+priv fn extension_argument_cost(b: Binder, x: exec.Ex, kind: u64) -> Option<u64> {
+    let .Some(k) = argument_conversion(b, x, kind) else { return extension_value_cost(x, kind) }
+    let .Some(m) = b.extensions[k].cast else { return .None }
+    // Leave room for the precision tie breaker and summing 64 argument costs.
+    let .Some(cost) = m.cost else { return .None }
+    .Some(std.num.min(cost, 0xffffffu64) << 32)
+}
+
+priv fn extension_argument_cast(mut b: Binder, x: exec.Ex, kind: u64) -> exec.Ex fails { exec.Error } {
+    if argument_conversion(b, x, kind) is .Some(k) && b.extensions[k].cast is .Some(m) && m.cost is .Some(_) {
+        for i in k + 1..b.extensions.len() {
+            let f: view extension.Function = b.extensions[i]
+            if f.cast_kind == 8 && f.result == kind && f.cast is .Some(other) && other.target.len() == 0 &&
+                other.source == m.source && cast_type_matches(b, f, f.args[0], x.typ) { fail wrong("ambiguous implicit extension cast") }
+        }
+        return cast_call(mut b, x, k)?
+    }
+    cast(x.clone(), exec.extension_type(kind))?
+}

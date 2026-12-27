@@ -28,7 +28,27 @@ def package(path, platform="linux_arm64", version="v2.0.1", abi="CPP"):
 
 def queries(run):
     common(run, "cpp")
+    run("pragma cpp_start; pragma CPP_QUERY(39)", [(42,)])
+    run("pragma cpp_query(n = 44, bias = -2)", [(42,)])
+    run("set variable probe = 42; pragma cpp_label('café:42')", [(42,)])
+    run("pragma cpp_query(NULL)", error="PRAGMA rejects NULL")
+    run("pragma cpp_query(1, n = 2)", error="no matching PRAGMA overload")
+    run("pragma cpp_query(-1)", error="single query")
+    run("pragma cpp_query(-2)", error="end of the statement")
+    run("pragma cpp_query(-3)", error="single query")
+    run("pragma cpp_query = 42", error="the option cpp_query")
+    run("set lock_configuration=true; pragma cpp_start", error="configuration is locked")
+    run("pragma no_such_call", error="there is no PRAGMA")
     run("select cpp_shift()", [(37,)])
+    run("select cpp_weighted(3)", [(6,)])
+    run("select cpp_weighted(factor := 5, x := 3)", [(15,)])
+    run("select cpp_weighted(3, 7, 9, factor := 4)", [(76,)])
+    run("select cpp_weighted(3, factor := null::bigint)", [(None,)])
+    run("select cpp_weighted(" + ", ".join(["1"] * 63) + ")", [(126,)])
+    run("select cpp_keywords(left_value := i, right_value := 2::bigint) from range(3) t(i) order by i",
+        [(-2,), (-1,), (0,)])
+    run("select cpp_weighted_sum(i) from range(17) t(i)", [(272,)])
+    run("select cpp_weighted_sum(i, i + 1, factor := 3) from range(4097) t(i)", [(4097 ** 2 * 3,)])
     run("select cpp_lists(['one', 'two']) as a, cpp_lists([1,2]) as b", [(101, 101)])
     run("select cpp_lists(1::bigint)", error="expected a LIST argument")
     run("select sum(cpp_literal(-2::bigint, i)) from range(8193) t(i)", [(sum(range(8193)) - 2 * 8193,)])
@@ -82,6 +102,21 @@ def queries(run):
     run("select * from cpp_echo(-13)", error="invalid C++ table input result")
     run("select * from cpp_echo(-14)", error="echo rejected second call")
     run("select * from cpp_echo(-14) limit 1", [(-14,)])
+    run("select * from cpp_input(2, (select 3::bigint as k, 7::bigint as delta))", [(12,), (-1,), (-1,)])
+    run("select * from cpp_input(2, (select null::bigint as k, 7::bigint as delta))", [(None,), (-1,), (-1,)])
+    # A filtered first batch, a full second batch, a tail and two flushes.
+    batches = "cpp_input(2, (select i - 2048 as k, 5::bigint as delta from range(4100) t(i) order by i))"
+    run(f"select count(*) as c, sum(n) as s from {batches}", [(2054, sum(range(7, 2059)) - 4101)])
+    run(f"select n from {batches} limit 2", [(7,), (8,)])
+    run("select * from cpp_input(2, (select i as k, i as delta from range(0) t(i)))", [(0,), (-1,)])
+    run("select * from cpp_input(2, (select 3::bigint as k))", error="bad relation schema")
+    run("select * from cpp_input(2, 'select 1')", error="no overload")
+    run("select * from cpp_input(2, (select 1), (select 2))", error="only one TABLE argument")
+    run("select * from cpp_tally(3)", [(0,), (3,)])
+    run("select * from cpp_tally(3, 4, 5, extra := 10::bigint, subtract := 7::bigint)", [(0,), (15,)])
+    run(f"select * from cpp_tally({','.join(map(str, range(1, 64)))}, subtract := 1::bigint)",
+        [(0,), (sum(range(1, 64)) - 1,)])
+    run("select * from cpp_tally(3, mystery := 'text')", error="expected a BIGINT option")
     run("select * from cpp_options(2)", [(0,), (5,)])
     run("select * from cpp_options(2, stride := 7)", [(0,), (7,)])
     run("select * from cpp_options(2, stride := '42')", [(0,), (42,)])
@@ -136,6 +171,7 @@ def main():
         from cpp_dependencies import checks as dependency_checks, fixtures as dependency_fixtures
         from cpp_planning import checks as planning_checks
         from cpp_query import checks as query_checks
+        from cpp_ureplace import checks as replacement_checks
         graph = fixture.parent / "package graph; mode = test"
         graph.mkdir()
         for patch in (0, 1):
@@ -147,6 +183,10 @@ def main():
             build(planning, "cpp_planning.cpp", flags)
             package(planning, version=f"v2.0.{patch}")
             planning_checks(args.iceblood, bridge, planning)
+            replacement = connection.with_name("cppureplace.duckdb_extension")
+            build(replacement, "cpp_ureplace.cpp", flags)
+            package(replacement, version=f"v2.0.{patch}")
+            replacement_checks(args.iceblood, bridge, replacement)
             build(connection, "cpp_query.cpp", flags)
             package(connection, version=f"v2.0.{patch}")
             query_checks(args.iceblood, bridge, connection)

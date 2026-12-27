@@ -18,6 +18,9 @@ uint64_t alias_type(Module &, const LogicalType &type, uint64_t storage) {
 
 bool has_alias(const LogicalType &type) {
     if (!type.alias().empty()) return type.alias() != "JSON";
+    // A storage overload must also win over a type that requires conversion.
+    if (type.id() == enum_id || type.id() == variant_id || type.id() == array_id ||
+        type.id() == sqlnull_id || type.id() == tuple_id || type.id() == union_id) return true;
     if (type.physical() == 23) return has_alias(type.child());
     for (size_t i = 0; i < type.child_count(); ++i)
         if (has_alias(type.child(i))) return true;

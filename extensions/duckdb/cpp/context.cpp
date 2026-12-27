@@ -2,10 +2,12 @@
 #include "catalog.hpp"
 #include "client_services.hpp"
 #include "config_services.hpp"
+#include "logging.hpp"
 #include "constants.hpp"
 #include "transactions.hpp"
 #include "engine_services.hpp"
 #include "filesystem.hpp"
+#include "replacement.hpp"
 #include "settings.hpp"
 #include "types.hpp"
 #include <atomic>
@@ -142,7 +144,7 @@ struct ClientConfig {
     const char *progress_disabled = nullptr;
     bool progress = false, print = true;
     int wait_ms = 2000;
-    bool verify = false, replacements = false;
+    bool verify = false, replacements = true;
     std::vector<Shared> scans;
     uint64_t buffer_size = 10 << 20;
     Index memory_limit;
@@ -217,8 +219,7 @@ template<class Prefix> Shared make_client(Module &module, Context::Role role, bo
     using Profiler = DisabledProfiler<std::is_same_v<Prefix, InternalClient>>;
     client->data->profiler = std::make_shared<Profiler>(client.get());
     client->database = Shared(module.catalog, module.db);
-    auto *log = module.files ? database_logger(module) : nullptr;
-    client->logger = std::make_shared<DisabledLogger>(log ? at<void *>(log, 8) : nullptr);
+    client->logger = make_logger(module, false, client);
     if (module.files) {
         using Entry = std::conditional_t<std::is_same_v<Prefix, ClientPrefix>, Schema, NestedSchema>;
         auto database = refresh_catalog(module);
@@ -250,7 +251,7 @@ template<class Prefix> Shared make_client(Module &module, Context::Role role, bo
 
 struct Thread {
     alignas(8) unsigned char profiler[104]{};
-    std::unique_ptr<DisabledLogger> logger = std::make_unique<DisabledLogger>();
+    Shared logger;
 };
 struct Execution {
     void *client;
@@ -427,6 +428,14 @@ struct FunctionState : State {
 };
 }
 
+std::unique_ptr<void, Destroy> make_column_ref(const Module &m, LogicalType type, uint64_t i, const std::string &name) {
+    std::unique_ptr<Node> ref;
+    if (m.version == "v2.0.0") ref = std::make_unique<ColumnRef<Node>>(type, i);
+    else ref = std::make_unique<ColumnRef<CurrentNode>>(type, i);
+    ref->alias = name;
+    return std::unique_ptr<void, Destroy>(ref.release());
+}
+
 Allocator *allocator() {
     static Allocator heap{allocate, release, resize, nullptr};
     return &heap;
@@ -470,6 +479,12 @@ void close_connection_client(void *client) noexcept {
     else at<Client<InternalClient>>(client).registration.reset();
 }
 
+const ReplacementScans *client_replacements(const Module &m, void *client) {
+    auto &config = m.version == "v2.0.0" ? at<Client<ClientPrefix>>(client).config
+                                         : at<Client<InternalClient>>(client).config;
+    return config.replacements ? &config.scans : nullptr;
+}
+
 struct Context::Impl {
     Shared client;
     Thread thread;
@@ -478,6 +493,7 @@ struct Context::Impl {
     Impl(Module &m, Role role)
         : client(m.version == "v2.0.0" ? make_client<ClientPrefix>(m, role) : make_client<InternalClient>(m, role)),
           execution{client.get(), &thread, nullptr} {
+        thread.logger = make_logger(m, true, client);
         if (m.files && role == Role::query) query_scope = begin_callback_query(m, client.get());
     }
 };
@@ -550,6 +566,14 @@ void Expression::cast_argument(size_t i, const LogicalType &target,
     }
     node->result = target;
     impl->state.types[i] = target;
+}
+
+std::unique_ptr<void, Destroy> make_constant_expression(const Module &m, const Value &value, const std::string &name) {
+    std::unique_ptr<Node> expr;
+    if (m.version == "v2.0.0") expr = std::make_unique<Constant<Node>>(value);
+    else expr = std::make_unique<Constant<CurrentNode>>(value);
+    expr->alias = name;
+    return std::unique_ptr<void, Destroy>(expr.release());
 }
 
 const LogicalType &expression_type(const void *expr) {

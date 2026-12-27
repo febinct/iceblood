@@ -65,6 +65,7 @@ priv fn located(text: str, e: exec.Error) -> Error {
 pub struct Lake {
     priv extensions: Vec<extension.Function> = [],
     priv pending_settings: Vec<PendingSetting> = [],
+    priv syntax: ParserSettings = ParserSettings {},
     priv nested: u64 = 0,
     priv nested_read: bool = false,
     priv nested_pins: u64 = 0,
@@ -92,6 +93,8 @@ pub struct Lake {
     priv secrets: Vec<Secret> = [],
     /// Variables, macros and options, and prepared statements.
     priv kept: sql.Kept = sql.Kept {},
+    /// Outside the session's mutable and exportable catalog.
+    priv extension_macros: Vec<sql.Macro> = [],
     /// What `SET GLOBAL` said, which counts where the session says nothing itself.
     priv wide: Vec<(str, str)> = [],
     priv ready: Vec<sql.Ready> = [],
@@ -355,7 +358,14 @@ pub fn prepare_with(text: str, values: Vec<Value>, mut lake: Lake, pool: objstor
     let scope_key = enter_nested(mut lake, pool, limits)?
     defer leave_nested(mut lake, scope_key, pool)
     lake.sources.next_statement()
+    if has_extension_hook(lake.extensions, "syntax") {
+        let (s, wanted, rewritten) = parse_syntax(text, lake)?
+        let source = rewritten ?? text.clone()
+        let .Query { query: q } = lake.fill_in(s, source, [], Limits { scan: opt })? else { fail said("this isn't a query") }
+        return prepare_query(q, source, constants_of(values, wanted)?, mut lake, pool, opt)?
+    }
     let (q, wanted) = sql.parse_counting(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    pre_bind_extensions(lake.extensions, text)?
     let .Query { query: q } = lake.fill_in(.Query { query: move q }, text, [], Limits { scan: opt })? else { fail said("this isn't a query") }
     prepare_query(q, text, constants_of(values, wanted)?, mut lake, pool, opt)?
 }
@@ -395,12 +405,14 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     defer pool.trace.end(binding)
     let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, lake, pool, opt)?
     let s: Statement = bind_result(q, tables, known, pivots, lake.now(), lake.lucky(), clocks, lake.extensions, native_result || lake.nested_read) catch { e => fail located(text, e) }
+    plan_extensions(mut s, lake.extensions, "post_bind") catch { e => fail located(text, e) }
     lake.sow(s)
     pool.trace.end(binding)
     check_stopped(pool)?
     let better: u64 = pool.trace.begin("optimize")
     defer pool.trace.end(better)
-    let p = Prepared { statement: optimize(s, opt), tables: move tables }
+    let optimized = optimize_extensions(mut s, opt, lake.extensions) catch { e => fail located(text, e) }
+    let p = Prepared { statement: move optimized, tables: move tables }
     pool.trace.end(better)
     check_stopped(pool)?
     lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) }

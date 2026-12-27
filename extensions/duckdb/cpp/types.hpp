@@ -3,6 +3,8 @@
 
 namespace ibcpp {
 inline constexpr uint8_t any_id = 3;
+inline constexpr uint8_t sqlnull_id = 1, enum_id = 104, union_id = 107, array_id = 108,
+                         variant_id = 109, tuple_id = 110;
 // One intrusive reference. Ownership can pass in either direction across
 // the ABI, including when a callback replaces a vector's logical type.
 struct TypeInfo;
@@ -22,8 +24,11 @@ struct LogicalType {
     void set_alias(std::string);
     const std::string &crs() const;
     size_t child_count() const;
-    LogicalType child() const; // list element or map entry
+    LogicalType child() const; // list/array element or map entry
     LogicalType child(size_t index) const; // struct field
+    uint32_t array_size() const;
+    uint32_t enum_size() const;
+    std::string enum_label(uint32_t index) const;
 };
 
 struct Value {
@@ -42,8 +47,13 @@ static_assert(offsetof(Value, data) == 16 && offsetof(Value, info) == 32);
 
 uint8_t logical_id(const void *logical);
 bool is_any(const LogicalType &);
+bool has_any(const LogicalType &);
+LogicalType bind_any(const LogicalType &declared, const LogicalType &concrete);
+void validate_union(const std::vector<Value> &);
 uint8_t physical_type(uint64_t ib);
 LogicalType pointer_type();
+LogicalType unknown_type();
+LogicalType sqlnull_type();
 LogicalType type_type();
 LogicalType make_type(const Module &, uint64_t ib);
 LogicalType copy_type(const void *logical);

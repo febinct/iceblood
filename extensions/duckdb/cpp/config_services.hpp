@@ -32,19 +32,6 @@ struct Settings {
 static_assert(sizeof(Option) == 144 && offsetof(Option, index) == 104 && offsetof(Option, info) == 128);
 static_assert(sizeof(Settings) == 152 && offsetof(Settings, parameters) == 72);
 
-struct DisabledLogger {
-    explicit DisabledLogger(void *manager = nullptr) : manager(manager) {}
-    virtual ~DisabledLogger() = default;
-    virtual bool enabled(const char *, uint8_t) { return false; }
-    virtual void flush() {}
-    virtual bool thread_safe() { return true; }
-    virtual bool configurable() { return false; }
-    virtual void configure(void *) { throw std::runtime_error("cannot configure extension logging"); }
-    virtual const void *config() const { throw std::runtime_error("extension logging is disabled"); }
-    virtual void write(const char *, uint8_t, const char *) {}
-    void *manager;
-};
-
 struct HookError {
     bool set = true;
     uint8_t type = 32; // INVALID_INPUT

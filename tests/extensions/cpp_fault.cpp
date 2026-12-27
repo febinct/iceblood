@@ -59,3 +59,35 @@ extern "C" __attribute__((visibility("default"))) void fault_duckdb_cpp_init(voi
     rows->scan = [](void *, ScanInput &, Chunk &) {};
     schema.add(25, "cpp_fault_release", std::move(rows));
 }
+
+// A dependency can lend its output schema to the worker until release.
+// Fail encoding *after* init, when the cursor already owns that schema.
+#include "../../include/iceblood_extension.h"
+extern "C" __attribute__((visibility("default"))) const ib_extension *
+iceblood_extension_init_v1(uint64_t, const char *, char *) {
+    static ib_dynamic_table options{};
+    static ib_function fn{};
+    fn.name = "fault_open";
+    fn.kind = IB_TABLE;
+    fn.flags = IB_DYNAMIC_SCHEMA;
+    fn.user = &options;
+    fn.state_size = 8;
+    fn.scalar = fn.init = [](ib_call *c) -> int32_t {
+        static std::string oversized(4096, 'z');
+        static ib_field name[] = {{"id", IB_BIGINT}, {oversized.c_str(), IB_BIGINT}};
+        *reinterpret_cast<ib_table_schema *>(c->out) = {1, &name[c->state != nullptr], 0, nullptr};
+        if (c->state) {
+            c->owner = c->state;
+            c->release = [](void *p) { *static_cast<uint64_t *>(p) = 42; };
+        }
+        return 1;
+    };
+    fn.update = [](ib_call *) -> int32_t { return 0; };
+    fn.destroy = [](ib_call *c) -> int32_t {
+        if (*static_cast<uint64_t *>(c->state) != 42) crash("destroy before release");
+        std::fputs("released before destroy\n", stderr);
+        return 1;
+    };
+    static const ib_extension ext{IB_ABI_V1, sizeof(ib_extension), "borrowed", "1", 1, &fn, nullptr, nullptr};
+    return &ext;
+}

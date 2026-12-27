@@ -154,8 +154,8 @@ typedef struct definition {
     uint64_t tags[IB_MAX_DYNAMIC_ARGS];
     ib_dynamic_table table;
     const char *names[IB_MAX_DYNAMIC_ARGS];
-    duckdb_type varargs;
-    bool aliased_argument, aliased_result;
+    duckdb_logical_type varargs;
+    int64_t cost;
     extra_info *extra;
     struct definition *next;
 } definition;
@@ -170,6 +170,7 @@ typedef struct {
 typedef struct handle {
     union {
         struct _duckdb_scalar_function scalar;
+        struct _duckdb_cast_function cast;
         struct _duckdb_aggregate_function aggregate;
         struct _duckdb_scalar_function_set scalar_set;
         struct _duckdb_aggregate_function_set aggregate_set;
@@ -210,6 +211,8 @@ typedef struct module {
     ib_duck_config config;
     definition *registered, **tail;
     definition *skipped_tables;
+    size_t alias_count;
+    duckdb_logical_type aliases[1024];
     ib_function *functions;
     bool requested;
 } module;
@@ -236,7 +239,12 @@ static void free_definitions(definition *d) {
         definition *next = d->next;
         release_extra(d->extra);
         free((void *)d->fn.desc.name);
-        for (idx_t i = 0; i < IB_MAX_DYNAMIC_ARGS; ++i) free((void *)d->names[i]);
+        ib_duck_destroy_type(&d->varargs);
+        ib_duck_destroy_type(&d->fn.result);
+        for (idx_t i = 0; i < IB_MAX_DYNAMIC_ARGS; ++i) {
+            ib_duck_destroy_type(&d->fn.args[i]);
+            free((void *)d->names[i]);
+        }
         free(d);
         d = next;
     }
@@ -417,6 +425,9 @@ static definition *snapshot(definition *src, const char *name) {
         return NULL;
     }
     if (copy->extra) ++copy->extra->refs;
+    ib_duck_retain_type(copy->varargs);
+    ib_duck_retain_type(copy->fn.result);
+    for (idx_t i = 0; i < IB_MAX_DYNAMIC_ARGS; ++i) ib_duck_retain_type(copy->fn.args[i]);
     copy->fn.desc.user = &copy->fn;
     copy->fn.desc.args = copy->tags;
     if (copy->fn.desc.kind == IB_TABLE) {
@@ -475,11 +486,23 @@ static void set_extra(definition *d, void *data, duckdb_delete_callback_t destro
     d->fn.extra = data;
 }
 
-static bool aliased(duckdb_logical_type type) {
-    char *alias = ib_duck_alias(type);
-    bool result = alias && *alias;
-    free(alias);
-    return result;
+/* Keep the registered logical type independent of mutable builder
+   handles. Casts and function signatures carry the same alias name. */
+static duckdb_state register_logical_type(duckdb_connection con, duckdb_logical_type type,
+                                          duckdb_create_type_info info) {
+    if (!loading || !con || ((handle *)con)->owner != loading || info || !type ||
+        !ib_duck_exact_tag(&loading->registry, type) || loading->alias_count == 1024)
+        return fail("invalid DuckDB custom type registration");
+    const char *alias = ib_duck_type_name(type);
+    if (!alias || !*alias || strlen(alias) >= 4096 || !ib_duck_utf8(alias, strlen(alias)))
+        return fail("invalid DuckDB custom type name");
+    for (size_t i = 0; i < loading->alias_count; ++i)
+        if (!strcasecmp(alias, ib_duck_type_name(loading->aliases[i])))
+            return fail("duplicate DuckDB custom type");
+    duckdb_logical_type copy = ib_duck_clone_type(type);
+    if (!copy) return DuckDBError;
+    loading->aliases[loading->alias_count++] = copy;
+    return DuckDBSuccess;
 }
 
 /* DuckDB accepts positional and named setters in either order. The host
@@ -490,7 +513,6 @@ static void add_parameter(definition *d, duckdb_logical_type type, const char *n
         ib_duck_error("invalid DuckDB argument type");
         return;
     }
-    d->aliased_argument |= aliased(type);
     idx_t i = d->fn.desc.argc++;
     if (i >= IB_MAX_DYNAMIC_ARGS) return;
     if (name) {
@@ -510,9 +532,10 @@ static void add_parameter(definition *d, duckdb_logical_type type, const char *n
         d->names[i] = NULL;
         ++d->table.positional;
     }
-    d->fn.args[i] = id;
-    d->tags[i] = d->fn.desc.kind == IB_TABLE ? ib_duck_exact_tag(d->fn.registry, type)
-                                            : ib_duck_tag(d->fn.registry, type);
+    d->fn.args[i] = ib_duck_clone_type(type);
+    if (id == DUCKDB_TYPE_ANY) d->tags[i] = IB_ANY;
+    else if (d->fn.desc.kind == IB_TABLE) d->tags[i] = ib_duck_exact_tag(d->fn.registry, type);
+    else d->tags[i] = ib_duck_tag(d->fn.registry, type);
 }
 
 static duckdb_state add_to_set(handle *set, handle *fn) {
@@ -533,37 +556,48 @@ static duckdb_state skip(const char *name, const char *reason, unsigned detail) 
 static duckdb_state register_one(definition *d) {
     ib_duck_function *fn = &d->fn;
     const char *name = fn->desc.name;
-    if (!name || !*name || fn->result == DUCKDB_TYPE_INVALID)
+    if (!name || !*name || ib_duck_type_id(fn->result) == DUCKDB_TYPE_INVALID)
         return fail("incomplete DuckDB function signature");
     if (fn->desc.kind == IB_SCALAR ? !fn->scalar : (!fn->size || !fn->init || !fn->update ||
                                                     !fn->combine || !fn->finalize))
         return fail("missing DuckDB function callback");
-    if (d->aliased_argument || d->aliased_result) return skip(name, "aliased signature", 0);
-    if (d->varargs) return skip(name, "variadic signature", d->varargs);
-    if (fn->desc.argc > IB_MAX_ARGS) return skip(name, "argument count", (unsigned)fn->desc.argc);
-    if (!fn->desc.result) return skip(name, "return type", fn->result);
+    if (fn->desc.argc + !!d->varargs > IB_MAX_ARGS)
+        return skip(name, "argument count", (unsigned)fn->desc.argc);
+    if (!fn->desc.result) return skip(name, "return type", ib_duck_type_id(fn->result));
     for (idx_t i = 0; i < fn->desc.argc; ++i) {
         if (!fn->args[i]) return fail("invalid DuckDB argument type");
-        if (!d->tags[i]) return skip(name, "argument type", fn->args[i]);
-    }
-    for (definition *other = loading->registered; other; other = other->next) {
-        if (strcasecmp(name, other->fn.desc.name)) continue;
-        if (fn->desc.kind != other->fn.desc.kind) return fail("conflicting DuckDB function kinds");
-        if (fn->desc.argc != other->fn.desc.argc) continue;
-        // Preserve legacy widening for single signatures, but resolve
-        // overloads on the declared widths (e.g. FLOAT versus DOUBLE).
-        for (idx_t i = 0; i < fn->desc.argc; ++i) {
-            uint64_t tag = ib_duck_exact_leaf(fn->args[i]);
-            if (tag) d->tags[i] = tag;
-            tag = ib_duck_exact_leaf(other->fn.args[i]);
-            if (tag) other->tags[i] = tag;
-        }
-        if (!memcmp(d->tags, other->tags, fn->desc.argc * sizeof(*d->tags)))
-            return fail("duplicate or indistinguishable DuckDB overload");
+        if (!d->tags[i]) return skip(name, "argument type", ib_duck_type_id(fn->args[i]));
     }
     if (loading->desc.base.count == 65535) return fail("too many DuckDB functions");
     definition *copy = snapshot(d, name);
     if (!copy) return DuckDBError;
+    if (d->varargs) {
+        add_parameter(copy, d->varargs, NULL);
+        if (ib_duck_failed() || !copy->tags[fn->desc.argc]) {
+            free_definitions(copy);
+            return skip(name, "variadic type", ib_duck_type_id(d->varargs));
+        }
+        copy->fn.desc.flags |= IB_VARIADIC;
+    }
+    for (definition *other = loading->registered; other; other = other->next) {
+        if (strcasecmp(name, other->fn.desc.name)) continue;
+        if (fn->desc.kind != other->fn.desc.kind) {
+            free_definitions(copy);
+            return fail("conflicting DuckDB function kinds");
+        }
+        if (copy->fn.desc.argc != other->fn.desc.argc && !copy->varargs && !other->varargs) continue;
+        // Resolve overloaded numeric parameters on exact widths without
+        // erasing JSON aliases or the physical layout for narrow vectors.
+        for (idx_t i = 0; i < copy->fn.desc.argc; ++i)
+            if (copy->tags[i] != IB_ANY) copy->tags[i] = ib_duck_exact_tag(fn->registry, copy->fn.args[i]);
+        for (idx_t i = 0; i < other->fn.desc.argc; ++i)
+            if (other->tags[i] != IB_ANY) other->tags[i] = ib_duck_exact_tag(fn->registry, other->fn.args[i]);
+        if (copy->fn.desc.argc == other->fn.desc.argc && !!copy->varargs == !!other->varargs &&
+            !memcmp(copy->tags, other->tags, copy->fn.desc.argc * sizeof(*copy->tags))) {
+            free_definitions(copy);
+            return fail("duplicate or indistinguishable DuckDB overload");
+        }
+    }
     if (fn->desc.kind == IB_SCALAR) {
         copy->fn.desc.scalar = scalar;
         if (fn->scalar_bind) copy->fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
@@ -654,10 +688,7 @@ static duckdb_expression scalar_function_bind_get_argument(duckdb_bind_info info
     expression *expr = allocate(sizeof(*expr));
     if (!expr) return NULL;
     expr->constant = call->count && call->other && (*(const uint64_t *)call->other & (UINT64_C(1) << index));
-    uint8_t absent = 0;
-    ib_vector arg = call->args[index];
-    if (!expr->constant) arg.valid = &absent;
-    expr->value = ib_duck_value(state->fn->registry, &arg, state->fn->args[index]);
+    expr->value = ib_duck_bound_value(call, index, expr->constant);
     if (!expr->value) {
         free(expr);
         ib_duck_error("could not bind DuckDB scalar argument");
@@ -720,8 +751,8 @@ static void set_error(duckdb_function_info info, const char *message) {
     } \
     static void kind##_function_set_return_type(duckdb_##kind##_function fn, duckdb_logical_type type) { \
         BUILDER(fn); \
-        d->aliased_result = aliased(type); \
-        d->fn.result = ib_duck_type_id(type); \
+        ib_duck_destroy_type(&d->fn.result); \
+        d->fn.result = ib_duck_clone_type(type); \
         d->fn.desc.result = ib_duck_tag(d->fn.registry, type); \
     } \
     static void kind##_function_set_extra_info(duckdb_##kind##_function fn, void *data, duckdb_delete_callback_t cb) { \
@@ -827,15 +858,14 @@ static duckdb_state register_table_function(duckdb_connection con, duckdb_table_
     if (!copy) return DuckDBError;
     const char *reason = NULL;
     unsigned detail = 0;
-    if (copy->aliased_argument) reason = "aliased signature";
-    else if (f->desc.argc > IB_MAX_DYNAMIC_ARGS) {
+    if (f->desc.argc > IB_MAX_DYNAMIC_ARGS) {
         reason = "argument count";
         detail = (unsigned)f->desc.argc;
     } else {
         for (idx_t i = 0; i < f->desc.argc; ++i) {
             if (copy->tags[i]) continue;
             reason = "table argument type";
-            detail = f->args[i];
+            detail = ib_duck_type_id(f->args[i]);
             break;
         }
     }
@@ -863,7 +893,8 @@ static void scalar_function_set_init(duckdb_scalar_function fn, duckdb_scalar_fu
 
 static void scalar_function_set_varargs(duckdb_scalar_function fn, duckdb_logical_type type) {
     BUILDER(fn);
-    d->varargs = ib_duck_type_id(type);
+    ib_duck_destroy_type(&d->varargs);
+    d->varargs = ib_duck_clone_type(type);
 }
 
 static void scalar_function_set_volatile(duckdb_scalar_function fn) {
@@ -931,6 +962,8 @@ static duckdb_error_data valid_utf8_check(const char *str, idx_t len) {
     return ib_duck_error_data(DUCKDB_ERROR_INVALID_INPUT, "invalid UTF-8");
 }
 
+#include "casts.h"
+
 static void fill_api(duckdb_ext_api_v1 *api) {
     *api = defaults;
     api->duckdb_connect = connect_db;
@@ -987,6 +1020,19 @@ static void fill_api(duckdb_ext_api_v1 *api) {
     INSTALL(expression_is_foldable);
     INSTALL(expression_fold);
     INSTALL(scalar_function_set_varargs);
+    INSTALL(register_logical_type);
+    INSTALL(create_cast_function);
+    INSTALL(destroy_cast_function);
+    INSTALL(cast_function_set_source_type);
+    INSTALL(cast_function_set_target_type);
+    INSTALL(cast_function_set_function);
+    INSTALL(cast_function_set_implicit_cast_cost);
+    INSTALL(cast_function_set_extra_info);
+    INSTALL(cast_function_get_extra_info);
+    INSTALL(cast_function_get_cast_mode);
+    INSTALL(cast_function_set_error);
+    INSTALL(cast_function_set_row_error);
+    INSTALL(register_cast_function);
     INSTALL(scalar_function_set_volatile);
     INSTALL(scalar_function_set_function);
     INSTALL(aggregate_function_set_functions);
@@ -1034,6 +1080,7 @@ static void close_module(void *user) {
     }
     free_definitions(m->registered);
     free_definitions(m->skipped_tables);
+    for (size_t i = 0; i < m->alias_count; ++i) ib_duck_destroy_type(&m->aliases[i]);
     ib_duck_replacements_close(&m->replacements);
     ib_duck_copies_close(&m->copies);
     /* A library finalizer can also disconnect a retained handle. */
@@ -1292,7 +1339,11 @@ static bool load(module *m, const char *path, const ib_host *host, char *error) 
     for (definition *d = m->registered; d; d = d->next) {
         // Preserve scalar null propagation on the original definition.
         m->functions[i] = d->fn.desc;
-        if (d->fn.desc.kind != IB_TABLE) m->functions[i].flags |= IB_CALLED_ON_NULL;
+        if (d->fn.desc.kind == IB_CAST) {
+            m->functions[++i] = d->fn.desc;
+            m->functions[i].kind = IB_TRY_CAST;
+            m->functions[i].scalar = try_cast;
+        } else if (d->fn.desc.kind != IB_TABLE) m->functions[i].flags |= IB_CALLED_ON_NULL;
         ++i;
     }
     if (m->replacements.first) m->functions[i++] = ib_duck_replacements_function(&m->replacements, m->name);

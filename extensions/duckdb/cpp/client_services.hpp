@@ -18,8 +18,10 @@ struct ClientContext;
 struct DatabaseManager;
 struct ExtensionManager;
 struct ConnectionManager;
+struct LogManager;
 struct DatabaseInstance {
     EXPORT ExtensionManager &GetExtensionManager();
+    EXPORT LogManager &GetLogManager() const;
     EXPORT bool ExtensionIsLoaded(const std::string &name);
     EXPORT static DatabaseInstance &GetDatabase(ClientContext &);
     EXPORT static const DatabaseInstance &GetDatabase(const ClientContext &);

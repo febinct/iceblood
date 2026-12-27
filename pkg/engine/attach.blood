@@ -10,6 +10,8 @@ priv struct Secret {
     /// What it lets in, if it is for stores.
     priv grants: Vec<objstore.Grant> = [],
     priv store: bool = false,
+    /// Dispatch handle of the worker owning an extension secret.
+    priv owner: Option<u64> = .None,
     /// Whether it names a profile, so that nothing else will do.
     priv profile: bool = false,
     /// What `duckdb_secrets()` shows: the TYPE, the PROVIDER, the start of the URLs that it is for, and all that it says, without keys.
@@ -40,6 +42,8 @@ priv fn told_settings(name: str, kind: str, provider: str, scope: Vec<str>, sett
 pub struct Start {
     /// Native functions explicitly enabled by the local host.
     pub extensions: Vec<extension.Function> = [],
+    /// Parsed definitions supplied by the local host alongside extension functions.
+    pub extension_macros: Vec<sql.Macro> = [],
     /// The local host will load its extensions between startup and the first command.
     pub defer_settings: bool = false,
     /// The local command's nested SQL handle, or zero without one.
@@ -64,12 +68,14 @@ pub fn Lake.empty() -> Lake { Lake { root: "", space: [], rest: [], open: true }
 pub fn Lake.start(s: Start) -> Lake needs { std.sys.Fs, std.sys.Env } fails { Error } {
     if s.nested != 0 && take_nested_start(s.nested)? is .Some(start) {
         errdefer start.close()
+        start.extension_macros = s.extension_macros.clone()
         load_registered(mut start, s.extensions)?
         start.nested = s.nested
         if s.safe { start.disable_external_access() }
         return move start
     }
     let l: Lake = Lake.empty()
+    l.extension_macros = s.extension_macros.clone()
     load_registered(mut l, s.extensions)?
     l.nested = s.nested
     if !s.bare { read_init(mut l, s.init, s.defer_settings)? }
@@ -140,6 +146,7 @@ priv fn set_up_at(text: str, mut lake: Lake, origin: str) -> bool needs { std.sy
                 if !lake.mount(m, replace)? && !absent { fail said("there is a catalog called ${m.name} already") }
                 return true
             }
+            if attach_storage(mut lake, text, place, name, settings, replace, absent)? { return true }
             if settings.len() == 0 { check_external_path(lake, place)? }
             let cfg: catalog.Config = config_of(lake, place, name, settings) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
             check_attach_catalog(lake, place, cfg)?
@@ -163,17 +170,27 @@ priv fn set_up_at(text: str, mut lake: Lake, origin: str) -> bool needs { std.sy
         .CreateSecret { name, replace, absent, settings, .. } => {
             let kind: str = "iceberg"
             for s in settings { if s.name == "type" { kind = std.text.lower(s.value) } }
-            let store: bool = objstore.is_store_secret(kind)
-            if !store && kind != "iceberg" { fail .Unsupported { what: "secrets of that TYPE: there are iceberg, s3, r2, gcs and azure" } }
+            let custom = secret_provider(lake, kind, settings)?
+            let store: bool = custom is .None && objstore.is_store_secret(kind)
             let grants: Vec<objstore.Grant> = if store { store_grants(kind, settings) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) } } else { [] }
             check_grants(lake, grants)?
-            let own: str = if store && name.len() == 0 { "__default_${if kind == "aws" { "s3" } else { kind.clone() }}" } else { name.clone() }
+            let own: str = if (store || custom is .Some(_)) && name.len() == 0 { "__default_${if kind == "aws" { "s3" } else { kind.clone() }}" } else { name.clone() }
             let at: Option<u64> = lake.secret_called(own)
             if at is .Some(_) && !replace {
                 if absent { return true }
                 fail said("there is a secret called ${secret_name(own)} already")
             }
-            if at is .Some(i) { lake.forget_secret(i) }
+            if move custom is .Some((owner, provider)) {
+                let old: Option<u64> = match at { .Some(i) => lake.secrets[i].owner, .None => .None }
+                let s = create_extension_secret(lake, own, kind, settings, old, owner, provider)?
+                if at is .Some(i) { lake.forget_secret(i) }
+                lake.secrets.push(move s)
+                return true
+            }
+            if at is .Some(i) {
+                drop_extension_secret(lake, lake.secrets[i])?
+                lake.forget_secret(i)
+            }
             let provider: str = "config"
             for s in settings { if s.name == "provider" { provider = std.text.lower((try text_of(s)).ok() ?? provider) } }
             let scope: Vec<str> = [g.prefix.clone() for g in grants]
@@ -181,7 +198,10 @@ priv fn set_up_at(text: str, mut lake: Lake, origin: str) -> bool needs { std.sy
             lake.secrets.push(Secret { name: secret_name(own), settings: if store { [] } else { settings.clone() }, grants: grants, store: store, profile: settings.any(|s: sql.Setting| -> bool { s.name == "profile" }), kind: kind, provider: provider, scope: scope, shown: shown })
         }
         .DropSecret { name, absent } => {
-            if lake.secret_called(name) is .Some(i) { lake.forget_secret(i) } else if !absent { fail said("there is no secret called $name") }
+            if lake.secret_called(name) is .Some(i) {
+                drop_extension_secret(lake, lake.secrets[i])?
+                lake.forget_secret(i)
+            } else if !absent { fail said("there is no secret called $name") }
         }
         // What these do is built in.
         .Extension { name } => if !is_one_of(BUILT_IN, name) { fail .Unsupported { what: "the extension $name: iceblood has none" } },
@@ -371,12 +391,14 @@ priv fn config_of(l: Lake, place: str, name: str, settings: Vec<sql.Setting>) ->
     for s in settings {
         if s.name != "secret" { continue }
         chosen = l.secret_called(s.value)
+        if chosen is .Some(i) && l.secrets[i].owner is .Some(_) { fail sql.SyntaxError { at: s.at, what: "an extension secret cannot sign in to this catalog" } }
         if chosen is .None { fail sql.SyntaxError { at: s.at, what: "there is no secret with the name that SECRET gives" } }
     }
     if !settings.any(|s: sql.Setting| -> bool { is_one_of(SIGN_IN, s.name) }) { 
         // The one without a name, or the only one.
         chosen = l.secret_called("")
-        let own: Vec<u64> = [i for i in 0..l.secrets.len() if !l.secrets[i].store]
+        if chosen is .Some(i) && l.secrets[i].owner is .Some(_) { chosen = .None }
+        let own: Vec<u64> = [i for i in 0..l.secrets.len() if !l.secrets[i].store && l.secrets[i].owner is .None]
         if chosen is .None && own.len() == 1 { chosen = .Some(own[0]) }
     }
     // Keys to S3 are what signs requests to other services of AWS.

@@ -1,5 +1,6 @@
 // The unstable DuckDB 2.0 C API, hosted by an ordinary Iceblood extension.
 #include "bridge.h"
+#include "cast_name.h"
 #include "arrow.h"
 #include "callbacks.h"
 #include "config.h"
@@ -209,6 +210,7 @@ typedef struct definition {
     struct _duckdb_v2_pragma_function pragma;
     struct _duckdb_v2_cast_function cast;
     duckdb_v2_cast_function_exec_callback_fn cast_exec;
+    int64_t cast_cost;
     duckdb_v2_pragma_function_exec_callback_fn pragma_exec;
     duckdb_v2_pragma_function_query_callback_fn pragma_query;
     struct _duckdb_v2_multi_file_function multi_file;
@@ -220,10 +222,8 @@ typedef struct definition {
     struct _duckdb_v2_function_signature signature;
     struct _duckdb_v2_function_docs docs;
     char *name;
-    bool registered, borrowed, kwargs, omit_full;
-    logical *varargs;
-    ib_duck_function *arities;
-    idx_t arity_count, required;
+    bool registered, borrowed;
+    logical *varargs, *kwargs;
     const char *skipped;
 } definition;
 
@@ -255,7 +255,7 @@ struct _duckdb_extension_info {
     ib_duck_copy *copies;
     struct _duckdb_v2_file_system file_system;
     const ib_host *host;
-    bool requested, loading, macros;
+    bool requested, loading, macros, pragmas;
     replacement *scans, *first_scan, *last_scan;
     definition *definitions;
     ib_function *functions;
@@ -460,7 +460,6 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
                                                         DUCKDB_V2_FUNCTION_PARAMETER_KIND kind, error_handle *err) {
     definition *d = sig ? sig->internal_ptr : NULL;
     if (!d || d->registered || !type) return ib_duck_error(err, "invalid DuckDB function parameter");
-    bool table = d->fn.desc.kind == IB_TABLE;
     bool named = kind == DUCKDB_V2_FUNCTION_PARAMETER_KIND_NAMED_ONLY;
     bool positional = kind == DUCKDB_V2_FUNCTION_PARAMETER_KIND_POSITIONAL_ONLY;
     if (!d->fn.desc.kind && (kind != DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD || !name || !name->len))
@@ -471,45 +470,47 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
             return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "invalid variadic parameter");
         if (kind == DUCKDB_V2_FUNCTION_PARAMETER_KIND_NAMED_VARIADIC) {
             if (d->kwargs) return ib_duck_error(err, "duplicate named variadic parameter");
-            d->kwargs = true;
+            d->kwargs = ib_retain(ib_logical(type));
         } else {
             if (d->varargs) return ib_duck_error(err, "duplicate positional variadic parameter");
             d->varargs = ib_retain(ib_logical(type));
-            if (table) d->skipped = "variadic table parameters";
         }
         return OK;
     }
     if (!named && !positional && kind != DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD)
         return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "invalid parameter kind");
-    // The native scalar and aggregate descriptors accept positional inputs.
-    if (!table && named && !value) d->skipped = "required named-only parameter";
     size_t count = d->fn.desc.argc;
-    if (count == (d->fn.desc.kind == IB_TABLE ? IB_MAX_DYNAMIC_ARGS : IB_MAX_ARGS)) return unsupported(err, "too many DuckDB function parameters");
+    if (count == IB_MAX_DYNAMIC_ARGS) return unsupported(err, "too many DuckDB function parameters");
     module *m = d->fn.context->internal_ptr;
-    if (!name || name->len >= 4096 || (table && !positional && !name->len) ||
+    if (!name || name->len >= 4096 || (named && !name->len) ||
         (name->len && (!name->ptr || memchr(name->ptr, 0, name->len))))
         return unsupported(err, "invalid DuckDB parameter name");
     DUCKDB_V2_ERROR status = m->api.duckdb_v2_validate_utf8(name, err);
     if (status) return status;
     uint64_t tag = ib_logical(type)->kind == IB_ANY ? IB_ANY : ib_duck_type_id(d->fn.registry, type);
     if (!tag) return unsupported(err, "unsupported DuckDB parameter type");
-    // A typed SQL macro casts its default when expanded. Native vectors
-    // require matching storage here, before any callback can see them.
-    if (value && d->fn.desc.kind) {
+    // A SQL macro casts its default during expansion. Native callbacks
+    // must see the declared storage, including for a typed NULL.
+    bool convert = false;
+    if (value && d->fn.desc.kind && tag != IB_ANY) {
         type_handle actual = NULL;
-        bool same = false;
-        status = m->api.duckdb_v2_value_get_logical_type(value, &actual, err);
+        status = ib_value_type(value, &actual, err);
         if (status) return status;
-        status = m->api.duckdb_v2_logical_type_is_equal(type, actual, &same, err);
-        m->api.duckdb_v2_logical_type_destroy(&actual);
-        if (status) return status;
-        if (!same && tag != IB_ANY) return unsupported(err, "DuckDB parameter defaults must have the declared type");
+        convert = !ib_same_type(ib_logical(type), ib_logical(actual));
+        ib_release(ib_logical(actual));
     }
     char *copy = malloc(name->len + 1);
     if (!copy) return ib_duck_fail(err, DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, "cannot copy parameter name");
     if (name->len) memcpy(copy, name->ptr, name->len);
     copy[name->len] = 0;
-    duckdb_v2_value_handle saved = value ? ib_duck_value_copy(value) : NULL;
+    duckdb_v2_value_handle saved = NULL;
+    if (convert) {
+        status = m->api.duckdb_v2_value_cast(m->factory, value, type, &saved, err);
+        if (status) {
+            free(copy);
+            return status;
+        }
+    } else if (value) saved = ib_duck_value_copy(value);
     if (value && !saved) {
         free(copy);
         return ib_duck_fail(err, DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, "cannot copy parameter default");
@@ -517,8 +518,8 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
 
     // DuckDB groups parameters by kind, preserving declaration order within each group.
     ib_duck_table *scan = &d->scan;
-    size_t at = named ? count : positional ? scan->positional_only++ : scan->desc.positional;
-    if (!named) ++scan->desc.positional;
+    size_t at = named ? count : positional ? scan->positional_only++ : scan->signature.base.positional;
+    if (!named) ++scan->signature.base.positional;
     if (at < count) {
         memmove(d->fn.arguments + at + 1, d->fn.arguments + at, (count - at) * sizeof(d->fn.arguments[0]));
         memmove(d->args + at + 1, d->args + at, (count - at) * sizeof(d->args[0]));
@@ -568,8 +569,8 @@ bool ib_duck_same_identifier(duckdb_v2_identifier_t a, duckdb_v2_identifier_t b)
     return true;
 }
 
-// PRAGMAs have a normal signature but no representation in the host ABI.
-#define PRAGMA_KIND UINT64_MAX
+#include "pragma.h"
+
 static DUCKDB_V2_ERROR add_function(module *m, definition *d, error_handle *err) {
     bool pragma = d->fn.desc.kind == PRAGMA_KIND;
     if (!m || !m->loading || d->fn.context != &m->context || !d->name ||
@@ -577,56 +578,86 @@ static DUCKDB_V2_ERROR add_function(module *m, definition *d, error_handle *err)
         return ib_duck_error(err, "incomplete DuckDB function registration");
     for (size_t i = 0; i < d->fn.desc.argc; ++i) {
         for (size_t j = 0; j < i; ++j) {
-            if (ib_duck_same_identifier(d->parameters[i], d->parameters[j]))
+            if (d->parameters[i].len && ib_duck_same_identifier(d->parameters[i], d->parameters[j]))
                 return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "duplicate DuckDB parameter name");
         }
     }
     if (pragma) {
         if (d->fn.result || (!d->pragma_exec == !d->pragma_query))
             return ib_duck_error(err, "a DuckDB pragma requires one callback and no result type");
-        d->skipped = "PRAGMA callback";
+        for (idx_t i = 0; i < d->fn.desc.argc; ++i)
+            if (!pragma_type(d->args[i])) d->skipped = "PRAGMA parameter type";
+        if ((d->varargs && !pragma_type(d->varargs->kind)) || (d->kwargs && !pragma_type(d->kwargs->kind)))
+            d->skipped = "variadic PRAGMA type";
     }
-    d->fn.positional = d->scan.desc.positional;
+    d->fn.positional = d->scan.signature.base.positional;
     d->fn.positional_only = d->scan.positional_only;
-    d->fn.supplied = d->fn.positional;
-    if (d->fn.desc.kind != IB_TABLE) {
-        for (idx_t i = 0; i < d->fn.desc.argc; ++i) {
-            value_handle value = d->scan.defaults[i];
-            if (!value) {
-                if (i < d->fn.positional) {
-                    if (i > d->fn.positional_only && d->scan.defaults[i - 1])
-                        return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID,
-                                            "required DuckDB parameter follows a default");
-                    d->required = i + 1;
-                }
-                continue;
-            }
-            bool null;
-            DUCKDB_V2_ERROR status = m->api.duckdb_v2_value_is_null(value, &null, err);
+    // Publish one signature. The host expands the final positional slot
+    // before named-only arguments. DuckDB's callback counts exclude it.
+    if (d->varargs) {
+        DUCKDB_V2_ERROR status = function_signature_add_parameter(&d->signature, &(duckdb_v2_str){"", 0},
+            &d->varargs->handle, NULL, DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD, err);
+        if (status) return status;
+        d->fn.desc.flags |= IB_VARIADIC;
+    }
+    if (d->kwargs) {
+        logical *any = ib_leaf(IB_ANY);
+        if (!any) return ib_duck_error(err, "cannot allocate DuckDB keyword type");
+        DUCKDB_V2_ERROR status = function_signature_add_parameter(&d->signature, &(duckdb_v2_str){"**kwargs", 8},
+            &any->handle, NULL, DUCKDB_V2_FUNCTION_PARAMETER_KIND_NAMED_ONLY, err);
+        ib_release(any);
+        if (status) return status;
+        d->fn.kwargs = d->kwargs;
+        d->scan.signature.options = UINT64_C(1) << (d->fn.desc.argc - 1);
+        d->scan.signature.base.optional = d->scan.signature.options;
+        if (!pragma && d->kwargs->kind != IB_ANY)
+            fprintf(stderr, "DuckDB partial: %s: %s: keyword values must match their declared type\n", m->name, d->name);
+    }
+    ib_dynamic_table *params = &d->scan.signature.base;
+    params->user = &d->fn;
+    for (idx_t i = 0; i < d->fn.desc.argc; ++i) {
+        if (i >= d->fn.positional_only && d->parameters[i].len) {
+            d->scan.names[i] = d->parameters[i].ptr;
+            params->names = d->scan.names;
+        }
+        value_handle value = d->scan.defaults[i];
+        if (!value) {
+            if (i < d->fn.positional && i > d->fn.positional_only && d->scan.defaults[i - 1])
+                return ib_duck_fail(err, DUCKDB_V2_ERROR_INPUT_INVALID, "required DuckDB parameter follows a default");
+            continue;
+        }
+        params->optional |= UINT64_C(1) << i;
+        bool null;
+        DUCKDB_V2_ERROR status = m->api.duckdb_v2_value_is_null(value, &null, err);
+        if (status) return status;
+        if (null) d->fn.null_defaults |= UINT64_C(1) << i;
+        d->fn.default_tags[i] = d->args[i];
+        if (d->args[i] == IB_ANY) {
+            type_handle actual = NULL;
+            status = ib_value_type(value, &actual, err);
             if (status) return status;
-            if (null) d->fn.null_defaults |= UINT64_C(1) << i;
-            d->fn.default_tags[i] = d->args[i];
-            if (d->args[i] == IB_ANY) {
-                type_handle actual = NULL;
-                status = ib_value_type(value, &actual, err);
-                if (status) return status;
-                d->fn.default_tags[i] = ib_duck_type_id(d->fn.registry, actual);
-                ib_release(ib_logical(actual));
-                if (!d->fn.default_tags[i]) return unsupported(err, "unsupported DuckDB default type");
-            }
+            d->fn.default_tags[i] = ib_duck_type_id(d->fn.registry, actual);
+            ib_release(ib_logical(actual));
+            if (!d->fn.default_tags[i]) return unsupported(err, "unsupported DuckDB default type");
         }
     }
-    if (d->varargs && d->fn.desc.argc != d->fn.positional)
-        d->skipped = "variadic parameters with named defaults";
+    if (d->fn.desc.kind != IB_TABLE && (params->names || params->optional)) {
+        d->fn.desc.flags |= IB_PARAMETERS;
+        d->fn.desc.user = &d->scan.signature;
+    }
     if (d->skipped) {
         d->registered = true;
+        return OK;
+    }
+    if (pragma) {
+        d->registered = m->pragmas = true;
         return OK;
     }
     if (d->fn.desc.kind == IB_SCALAR) {
         DUCKDB_V2_ERROR status = ib_duck_scalar_prepare(&d->fn, err);
         if (status) return status;
     } else if (d->fn.desc.kind == IB_TABLE) {
-        DUCKDB_V2_ERROR status = ib_duck_table_prepare(&d->scan, &d->fn, d->parameters, err);
+        DUCKDB_V2_ERROR status = ib_duck_table_prepare(&d->scan, &d->fn, err);
         if (status) return status;
     } else {
         DUCKDB_V2_ERROR status = ib_duck_aggregate_prepare(&d->fn, err);
@@ -717,6 +748,7 @@ static DUCKDB_V2_ERROR cast_function_create(factory_handle factory, cast_handle 
     definition *d = create(factory, 0, err);
     if (!d) return DUCKDB_V2_ERROR_API;
     d->fn.desc.argc = 1;
+    d->cast_cost = -1;
     *out = &d->cast;
     return OK;
 }
@@ -744,7 +776,7 @@ static DUCKDB_V2_ERROR cast_function_set_user_data(cast_handle h, duckdb_v2_opaq
 
 static DUCKDB_V2_ERROR cast_function_set_implicit_cast_cost(cast_handle h, int64_t cost, error_handle *err) {
     MUTABLE(h);
-    (void)cost;
+    d->cast_cost = cost;
     return OK;
 }
 
@@ -762,21 +794,70 @@ static bool concrete_type(logical *t) {
     return true;
 }
 
+typedef struct {
+    definition *cast;
+    idx_t count;
+    DUCKDB_V2_CAST_MODE mode;
+    duckdb_v2_vector_handle input, output;
+} cast_call;
+
+#define CAST_GETTER(name, type, field) \
+    static DUCKDB_V2_ERROR cast_function_exec_get_##name(duckdb_v2_cast_function_exec_info_handle info, \
+                                                        type *out, error_handle *err) { \
+        cast_call *ctx = info ? info->internal_ptr : NULL; \
+        if (!ctx || !out) return ib_duck_error(err, "invalid DuckDB cast " #name " argument"); \
+        *out = ctx->field; \
+        return OK; \
+    }
+CAST_GETTER(user_data, void *, cast->fn.user.ptr)
+CAST_GETTER(mode, DUCKDB_V2_CAST_MODE, mode)
+CAST_GETTER(row_count, idx_t, count)
+CAST_GETTER(input, duckdb_v2_vector_handle, input)
+CAST_GETTER(output, duckdb_v2_vector_handle, output)
+#undef CAST_GETTER
+
+static int32_t invoke_cast(ib_call *call, DUCKDB_V2_CAST_MODE mode) {
+    definition *d = call->user;
+    cast_call ctx = {.cast = d, .count = call->count, .mode = mode};
+    duckdb_v2_data_chunk_handle args = NULL;
+    int32_t ok = 0;
+    if (!ib_duck_input(call, &d->fn, &args) || !ib_duck_output(call, &d->fn, &ctx.output)) goto done;
+    ctx.input = ib_duck_arg(args, 0);
+    struct _duckdb_v2_cast_function_exec_info info = {&ctx};
+    ib_duck_error_slot slot = {0};
+    error_handle err = ib_duck_begin(&slot);
+    d->cast_exec(&info, d->fn.context, &err);
+    ok = ib_duck_finish(call, &err) && ib_duck_store(call, ctx.output);
+done:
+    ib_duck_free_vector(ctx.output);
+    ib_duck_free_chunk(args);
+    return ok;
+}
+
+static int32_t normal_cast(ib_call *call) { return invoke_cast(call, DUCKDB_V2_CAST_MODE_NORMAL); }
+static int32_t try_cast(ib_call *call) { return invoke_cast(call, DUCKDB_V2_CAST_MODE_TRY); }
+
 static DUCKDB_V2_ERROR extension_register_cast_function(module_handle m, cast_handle h, error_handle *err) {
     MUTABLE(h);
     if (!m || !m->loading || d->fn.context != &m->context || !d->cast_exec ||
         !concrete_type(d->fn.arguments[0]) || !concrete_type(d->fn.result))
         return ib_duck_error(err, "incomplete DuckDB cast registration");
-    char from[128], to[128], label[280];
-    idx_t n;
-    if (m->api.duckdb_v2_logical_type_to_text(&d->fn.arguments[0]->handle, from, sizeof(from), &n, NULL))
-        strcpy(from, "source");
-    if (m->api.duckdb_v2_logical_type_to_text(&d->fn.result->handle, to, sizeof(to), &n, NULL))
-        strcpy(to, "target");
-    snprintf(label, sizeof(label), "%s to %s", from, to);
-    DUCKDB_V2_ERROR status = set_name(d, &(duckdb_v2_str){label, strlen(label)}, err);
+    logical *from = d->fn.arguments[0], *to = d->fn.result;
+    d->args[0] = ib_duck_type_id(&m->registry, &from->handle);
+    d->fn.desc.result = ib_duck_type_id(&m->registry, &to->handle);
+    char name[4096];
+    if (!ib_cast_name(name, d->args[0] == IB_JSON ? NULL : from->alias,
+                      d->fn.desc.result == IB_JSON ? NULL : to->alias, d->cast_cost))
+        return ib_duck_error(err, "DuckDB cast aliases exceed the descriptor limit");
+    DUCKDB_V2_ERROR status = set_name(d, &(duckdb_v2_str){name, strlen(name)}, err);
     if (status) return status;
-    d->skipped = "custom cast";
+    if (!d->args[0] || !d->fn.desc.result) d->skipped = "custom cast type";
+    else {
+        d->fn.desc.kind = IB_CAST;
+        d->fn.desc.scalar = normal_cast;
+        d->fn.desc.user = d;
+        m->desc.base.count += 2;
+    }
     d->registered = true;
     return OK;
 }
@@ -916,7 +997,7 @@ static DUCKDB_V2_ERROR extension_register_multi_file_function(module_handle m, m
     for (definition *single = m->definitions; single; single = single->next) {
         if (!single->registered || single->skipped || single->fn.desc.kind != IB_TABLE || single->scan.multi_file ||
             !ib_duck_same_identifier(name, (duckdb_v2_str){single->name, strlen(single->name)})) continue;
-        if (single->fn.positional != 1 || (single->args[0] != IB_VARCHAR && single->args[0] != IB_ANY)) continue;
+        if (single->varargs || single->kwargs || single->fn.positional != 1 || (single->args[0] != IB_VARCHAR && single->args[0] != IB_ANY)) continue;
         // Share the frozen reader, including the callback owner, until shutdown.
         // Only the outer signature also accepts a list of path patterns.
         d->borrowed = d->registered = true;
@@ -926,8 +1007,8 @@ static DUCKDB_V2_ERROR extension_register_multi_file_function(module_handle m, m
         d->args[0] = IB_ANY;
         d->fn.desc.args = d->args;
         d->fn.desc.name = d->name;
-        d->fn.desc.user = &d->scan.desc;
-        d->scan.desc.user = &d->scan;
+        d->fn.desc.user = &d->scan.signature.base;
+        d->scan.signature.base.user = &d->scan;
         d->scan.fn = &d->fn;
         d->scan.multi_file = true;
         d->scan.extension = d->extension;
@@ -1346,8 +1427,14 @@ static void fill_api(duckdb_ext_api_v2 *api) {
     INSTALL_BUILDERS(table);
     INSTALL_BUILDERS(pragma);
     INSTALL(pragma_function_set_query_callback);
+    INSTALL(pragma_function_query_set_query);
     INSTALL(pragma_function_set_exec_callback);
     INSTALL(cast_function_create);
+    INSTALL(cast_function_exec_get_mode);
+    INSTALL(cast_function_exec_get_user_data);
+    INSTALL(cast_function_exec_get_row_count);
+    INSTALL(cast_function_exec_get_input);
+    INSTALL(cast_function_exec_get_output);
     INSTALL(cast_function_destroy);
     INSTALL(cast_function_set_source_type);
     INSTALL(cast_function_set_target_type);
@@ -1408,7 +1495,7 @@ static void close_module(void *user) {
         free(d->reader_type);
         free(d->extension);
         ib_release(d->varargs);
-        free(d->arities);
+        ib_release(d->kwargs);
         free(d->body);
         free(d->name);
         free(d);
@@ -1474,93 +1561,6 @@ static bool metadata(module *m, const char *path, char *error) {
     return false;
 }
 
-// The host compares STRUCT names case-insensitively even though the shape
-// registry preserves field spelling for results. CRS text remains exact.
-static bool same_argument(const ib_registry *types, uint64_t a, uint64_t b) {
-    if (a == b) return true;
-    const ib_nested_type *left = ib_registry_get(types, a), *right = ib_registry_get(types, b);
-    if (!left || !right || left->kind != right->kind || left->count != right->count) return false;
-    for (idx_t i = 0; i < left->count; ++i) {
-        const ib_field *x = &left->fields[i], *y = &right->fields[i];
-        if (left->kind == IB_STRUCT) {
-            if (!ib_duck_same_identifier((duckdb_v2_str){x->name, strlen(x->name)},
-                                         (duckdb_v2_str){y->name, strlen(y->name)})) return false;
-        } else if (x->name && strcmp(x->name, y->name)) return false;
-        if (!same_argument(types, x->type, y->type)) return false;
-    }
-    return true;
-}
-
-// The host resolves fixed arities. Keep each complete callback signature
-// immutable, even when SQL omits trailing defaults. Reject ambiguous prefixes
-// rather than picking a default according to registration order.
-static bool expand_arities(module *m, definition *d, char *error) {
-    idx_t fixed = d->fn.positional;
-    idx_t last = d->varargs ? IB_MAX_ARGS : fixed;
-    if (d->required == last) return true;
-    duckdb_v2_str name = {d->name, strlen(d->name)};
-    uint64_t conflicts = 0;
-    for (definition *other = m->definitions; other; other = other->next) {
-        if (other == d || !other->registered || other->fn.desc.kind != d->fn.desc.kind ||
-            !ib_duck_same_identifier(name, (duckdb_v2_str){other->name, strlen(other->name)})) continue;
-        if (d->varargs) {
-            d->skipped = "overloaded variadic functions";
-            --m->desc.base.count;
-            return true;
-        }
-        // Even an unpublishable variadic signature competes for its
-        // fixed prefix, regardless of the order definitions were visited.
-        if (other->skipped && !other->varargs) continue;
-        for (idx_t n = 0; n < fixed && n <= other->fn.positional; ++n) {
-            if (n >= d->required && n >= other->required) {
-                conflicts |= UINT64_C(1) << n;
-                // An explicit shorter signature ties the generated one.
-                // Suppress both, retaining unambiguous longer arities.
-                if (n == other->fn.positional && !other->varargs && !other->omit_full) {
-                    other->omit_full = true;
-                    --m->desc.base.count;
-                }
-            }
-            if (n == other->fn.positional || !same_argument(&m->registry, d->args[n], other->args[n])) break;
-        }
-    }
-    uint64_t tag = 0;
-    if (d->varargs) {
-        tag = d->varargs->kind == IB_ANY ? IB_ANY : ib_duck_type_id(&m->registry, &d->varargs->handle);
-        if (!tag) {
-            snprintf(error, IB_ERROR_SIZE, "unsupported DuckDB variadic type");
-            return false;
-        }
-    }
-    d->arities = calloc(last - d->required, sizeof(*d->arities));
-    if (!d->arities) {
-        snprintf(error, IB_ERROR_SIZE, "cannot allocate DuckDB overloads");
-        return false;
-    }
-    for (idx_t n = d->required; n <= last; ++n) {
-        if (n == fixed) continue;
-        if (conflicts & (UINT64_C(1) << n)) {
-            fprintf(stderr, "DuckDB partial: %s: %s: conflicting default arity %u\n", m->name, d->name, (unsigned)n);
-            continue;
-        }
-        if (n > fixed) {
-            d->args[n - 1] = tag;
-            d->fn.arguments[n - 1] = d->varargs;
-            d->parameters[n - 1] = (duckdb_v2_str){"", 0};
-        }
-        ib_duck_function *fn = &d->arities[d->arity_count++];
-        *fn = d->fn;
-        fn->supplied = n;
-        if (n > fixed) {
-            fn->variadic = n - fixed;
-            fn->desc.argc = n;
-        }
-        fn->desc.user = fn;
-        ++m->desc.base.count;
-    }
-    return true;
-}
-
 static bool load(module *m, const char *path, char *error) {
     const char *base = path ? strrchr(path, '/') : NULL;
     if (!base || path[0] == '@' || !strncmp(path, "//", 2) || strstr(path, "://")) {
@@ -1619,14 +1619,7 @@ static bool load(module *m, const char *path, char *error) {
     m->loading = m->settings.loading = false;
     if (!ib_duck_finish(&(ib_call){.error = error}, &err)) return false;
     size_t copies = ib_duck_copy_functions(m->copies, &m->context, NULL);
-    m->desc.base.count += copies + (m->first_scan != NULL);
-    for (definition *d = m->definitions; d; d = d->next) {
-        if (!d->registered || d->skipped) continue;
-        if ((d->fn.desc.kind == IB_SCALAR || d->fn.desc.kind == IB_AGGREGATE) &&
-            !expand_arities(m, d, error)) return false;
-        if (d->kwargs && !d->skipped)
-            fprintf(stderr, "DuckDB partial: %s: %s: extra named arguments unavailable\n", m->name, d->name);
-    }
+    m->desc.base.count += copies + (m->first_scan != NULL) + m->pragmas;
     for (definition *d = m->definitions; d; d = d->next) {
         if (!d->registered || !d->skipped) continue;
         if (!m->desc.base.count && !m->macros) {
@@ -1647,22 +1640,24 @@ static bool load(module *m, const char *path, char *error) {
     }
     size_t i = m->desc.base.count - copies;
     if (copies) ib_duck_copy_functions(m->copies, &m->context, m->functions + i);
+    if (m->pragmas) {
+        static const uint64_t args[] = {IB_VARCHAR, IB_VARCHAR, IB_VARCHAR};
+        m->functions[--i] = (ib_function){.name = "pragma", .kind = IB_HOOK, .argc = 3, .args = args,
+                                          .result = IB_VARCHAR, .user = m, .scalar = invoke_pragma};
+    }
     if (m->first_scan) {
         static const uint64_t arg = IB_VARCHAR;
         m->functions[--i] = (ib_function){.name = m->name, .kind = IB_REPLACEMENT, .argc = 1, .args = &arg,
                                           .result = IB_VARCHAR, .user = m, .scalar = replace_table};
     }
     for (definition *d = m->definitions; d; d = d->next) {
-        if (!d->registered || d->skipped || !d->fn.desc.kind) continue;
-        for (idx_t n = d->arity_count; n; --n) {
-            m->functions[--i] = d->arities[n - 1].desc;
-            m->functions[i].argc = d->arities[n - 1].supplied;
+        if (!d->registered || d->skipped || !d->fn.desc.kind || d->fn.desc.kind == PRAGMA_KIND) continue;
+        if (d->fn.desc.kind == IB_CAST) {
+            m->functions[--i] = d->fn.desc;
+            m->functions[i].kind = IB_TRY_CAST;
+            m->functions[i].scalar = try_cast;
         }
-        if (d->omit_full) continue;
         m->functions[--i] = d->fn.desc;
-        // The native SQL signature exposes only positional arguments for
-        // scalars and aggregates. Their bind callbacks see all defaults.
-        if (d->fn.desc.kind != IB_TABLE) m->functions[i].argc = d->fn.positional;
     }
     m->desc.base.functions = m->functions;
     return true;

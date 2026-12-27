@@ -190,7 +190,8 @@ struct Table {
     Owner (*local)(void *, InitInput &, State *);
     void (*scan)(void *, ScanInput &, Chunk &);
     uint8_t (*in_out)(void *, ScanInput &, Chunk &, Chunk &);
-    char reserved_after_scan[232]{};
+    uint8_t (*in_out_final)(void *, ScanInput &, Chunk &) = nullptr;
+    char reserved_after_scan[224]{};
     std::shared_ptr<void> info;
     char tail[16]{};
 };
@@ -299,6 +300,90 @@ Type argument(void *input) {
             throw std::runtime_error("incorrect literal type");
     }
     return type;
+}
+
+struct Pragma;
+struct PragmaArgs {
+    std::vector<Value> values;
+    std::vector<std::pair<std::string, Value>> named;
+    char index[56];
+    const Pragma *function;
+};
+struct Pragma {
+    Signature signature;
+    uint8_t type = 1;
+    std::string (*query)(void *, const PragmaArgs &) = nullptr;
+    void (*execute)(void *, const PragmaArgs &) = nullptr;
+    std::shared_ptr<Number> info;
+};
+static_assert(sizeof(Pragma) == 216 && sizeof(PragmaArgs) == 112);
+
+void pragmas(Schema &schema) {
+    auto start = std::make_shared<Pragma>();
+    start->signature.parameters.clear();
+    start->type = 0;
+    start->info = std::make_shared<Number>(0);
+    start->execute = [](void *ctx, const PragmaArgs &args) {
+        if (!ctx || !args.values.empty() || !args.named.empty()) throw std::runtime_error("bad PRAGMA statement");
+        ++*args.function->info;
+    };
+    auto query = std::make_shared<Pragma>();
+    query->info = start->info;
+    query->signature.parameters = {{"n", &bigint, {}, 1, 1}, {"bias", &bigint,
+        std::make_shared<Value>(Value{&bigint, false, 2, {}}), 3, 1}};
+    query->query = [](void *ctx, const PragmaArgs &args) -> std::string {
+        auto &n = args.values.at(0);
+        auto &bias = args.named.at(0);
+        if (!ctx || n.type->id != 14 || bias.first != "bias" || args.function->signature.name != "cpp_query")
+            throw std::runtime_error("bad PRAGMA call");
+        if (n.is_null) throw std::runtime_error("PRAGMA rejects NULL");
+        if (n.number == -1) return "set threads = 1";
+        if (n.number == -2) return "select 1; select 2";
+        if (n.number == -3) return "select ?";
+        return "select " + std::to_string(*args.function->info) + " + " + std::to_string(n.number) +
+               " + " + std::to_string(bias.second.number);
+    };
+    auto text = std::make_shared<Pragma>();
+    text->signature.parameters[0].type = &varchar;
+    text->query = [](void *, const PragmaArgs &args) -> std::string {
+        auto &v = args.values.at(0);
+        if (v.type->id != 25 || v.is_null) throw std::runtime_error("bad PRAGMA text");
+        auto *info = static_cast<const char *>(pointer(&v, 32));
+        if (*reinterpret_cast<const std::string *>(info + 16) != "café:42") throw std::runtime_error("changed PRAGMA text");
+        return "select getvariable('probe')";
+    };
+    schema.add(28, "cpp_start", std::move(start));
+    schema.add(28, "cpp_query", std::move(query));
+    schema.add(28, "cpp_label", std::move(text));
+}
+
+// A positional prefix, repeated tail and keyword-only multiplier.
+// Inspect both bind-time names and the actual vector order at execution.
+void weighted_arguments(Signature &sig) {
+    auto fallback = std::make_shared<Value>(Value{&bigint, false, 2, {}});
+    sig.parameters = {{"x", &bigint, {}, 1, 1}, {"args", &bigint, {}, 2, 1},
+                      {"factor", &bigint, fallback, 3, 1}};
+}
+
+Owner check_weighted(void *input) {
+    auto &names = *static_cast<Names *>(pointer(input, 24));
+    auto *simple = static_cast<const char *>(pointer(input, 8));
+    auto &named = *reinterpret_cast<const Names *>(simple + 120);
+    if (names.size() < 2 || names.front() != "x" || names.back() != "factor" ||
+        *reinterpret_cast<const Index *>(simple + 112) != names.size() - 1 || named != Names{"factor"})
+        throw std::runtime_error("incorrect bound keyword names");
+    for (Index i = 1; i + 1 < names.size(); ++i)
+        if (!names[i].empty()) throw std::runtime_error("expected unnamed variadic input");
+    auto &args = *static_cast<std::vector<void *> *>(pointer(input, 16));
+    if (args.size() != names.size() || static_cast<const uint8_t *>(args.back())[9] != 31)
+        throw std::runtime_error("expected constant multiplier");
+    return {};
+}
+
+Number weighted(Vector *args, Index argc, Index row) {
+    Number value = 0;
+    for (Index i = 0; i + 1 < argc; ++i) value += args[i].get<Number>(row);
+    return value * args[argc - 1].get<Number>(row);
 }
 
 void scalars(Schema &schema) {
@@ -412,6 +497,28 @@ void scalars(Schema &schema) {
     };
     schema.add(26, "cpp_nested_choice", std::move(aliased), std::move(nested));
 
+    auto scaled = std::make_shared<Scalar>();
+    weighted_arguments(scaled->signature);
+    scaled->bind = check_weighted;
+    scaled->execute = [](Chunk &input, ExpressionState &, Vector &out) {
+        for (Index i = 0; i < input.count; ++i)
+            out.get<Number>(i) = weighted(input.columns.data(), input.columns.size(), i);
+    };
+    schema.add(26, "cpp_weighted", std::move(scaled));
+
+    auto keywords = std::make_shared<Scalar>();
+    keywords->signature.parameters = {{"options", &any, {}, 4, 1}};
+    keywords->bind = [](void *input) -> Owner {
+        auto &names = *static_cast<Names *>(pointer(input, 24));
+        if (names != Names{"left_value", "right_value"}) throw std::runtime_error("missing keyword names");
+        return {};
+    };
+    keywords->execute = [](Chunk &input, ExpressionState &, Vector &out) {
+        for (Index i = 0; i < input.count; ++i)
+            out.get<Number>(i) = input.columns.at(0).get<Number>(i) - input.columns.at(1).get<Number>(i);
+    };
+    schema.add(26, "cpp_keywords", std::move(keywords));
+
     auto bad_bind = std::make_shared<Scalar>();
     bad_bind->bind = [](void *input) {
         auto *bound = static_cast<char *>(pointer(input, 32));
@@ -478,6 +585,19 @@ void aggregate(Schema &schema) {
         for (Index i = 0; i < n; ++i) states.get<Total *>(i)->~Total();
     };
     schema.add(27, "cpp_total", std::make_shared<Aggregate>(*total));
+
+    auto scaled = std::make_shared<Aggregate>(*total);
+    weighted_arguments(scaled->signature);
+    scaled->bind = check_weighted;
+    scaled->update = [](Vector *args, AggregateInput &input, Index argc, Vector &states, Index n) {
+        input.check();
+        for (Index i = 0; i < n; ++i) {
+            auto *state = states.get<Total *>(i);
+            state->sum += weighted(args, argc, i);
+            state->seen = true;
+        }
+    };
+    schema.add(27, "cpp_weighted_sum", std::move(scaled));
 
     // Default C++ aggregates can inspect every input row, including NULLs.
     total->update = [](Vector *args, AggregateInput &input, Index, Vector &states, Index n) {
@@ -607,6 +727,70 @@ void rows(Schema &schema) {
     };
     schema.add(25, "cpp_echo", std::move(echo));
 
+    auto input = std::make_shared<Table>(*fn);
+    input->signature.parameters.push_back({"rows", &table, {}, 0, 0});
+    input->scan = nullptr;
+    input->bind = [](void *, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
+        const auto &arg = in.arguments->at(1);
+        if (!arg.is_null || arg.type->id != table.id || in.arguments->size() != 2 ||
+            *in.input_names != Names{"k", "delta"} || in.input_types->size() != 2 ||
+            in.input_types->at(0)->id != bigint.id || in.input_types->at(1)->id != bigint.id)
+            throw std::runtime_error("bad relation schema");
+        names = {"n"};
+        types = {&bigint};
+        return std::make_unique<TableState>(in.arguments->at(0).number);
+    };
+    input->local = [](void *, InitInput &, State *) -> Owner { return std::make_unique<TableState>(0); };
+    input->in_out = [](void *, ScanInput &in, Chunk &args, Chunk &out) -> uint8_t {
+        if (!args.count || args.count > 2048 || args.columns.size() != 2)
+            throw std::runtime_error("bad relation batch");
+        // Request a second turn on the same input without emitting rows.
+        if (!in.local->n) {
+            in.local->n = args.count;
+            return 1;
+        }
+        if (Index(in.local->n) != args.count) throw std::runtime_error("lost relation batch");
+        in.local->n = 0;
+        in.global->n += args.count;
+        auto &result = out.columns.at(0);
+        auto &k = args.columns[0];
+        auto &delta = args.columns[1];
+        out.count = 0;
+        for (Index i = 0; i < args.count; ++i) {
+            if (k.valid(i) && k.get<Number>(i) < 0) continue;
+            if (!k.valid(i) || !delta.valid(i)) result.buffer->mask().invalidate(out.count);
+            else result.get<Number>(out.count) = in.bind->n + k.get<Number>(i) + delta.get<Number>(i);
+            ++out.count;
+        }
+        result.buffer->set_size(out.count);
+        return 0;
+    };
+    input->in_out_final = [](void *, ScanInput &in, Chunk &out) -> uint8_t {
+        auto &result = out.columns.at(0);
+        out.count = 1;
+        result.buffer->set_size(1);
+        result.get<Number>(0) = in.local->n ? -1 : -in.global->n;
+        return in.local->n++ ? 1 : 0;
+    };
+    schema.add(25, "cpp_input", std::move(input));
+
+    auto tally = std::make_shared<Table>(*fn);
+    tally->signature.parameters.push_back({"tail", &bigint, {}, 2, 0});
+    tally->signature.parameters.push_back({"options", &any, {}, 4, 1});
+    tally->bind = [](void *, BindInput &in, std::vector<Type> &types, Names &names) -> Owner {
+        Number step = 0;
+        for (const auto &arg : *in.arguments) step += arg.number;
+        for (const auto &arg : *in.named) {
+            if (arg.second.type->id != bigint.id || arg.second.is_null)
+                throw std::runtime_error("expected a BIGINT option");
+            step += arg.first == "subtract" ? -arg.second.number : arg.second.number;
+        }
+        names = {"n"};
+        types = {&bigint};
+        return std::make_unique<TableState>(2, step);
+    };
+    schema.add(25, "cpp_tally", std::move(tally));
+
     struct Option { std::string name; Names aliases; Type type; };
     using Options = std::vector<Option>;
     auto kwargs = std::make_shared<Table>(*fn);
@@ -665,6 +849,7 @@ void rows(Schema &schema) {
 
 extern "C" __attribute__((visibility("default"))) void cppfixture_duckdb_cpp_init(void *loader) {
     Schema schema(loader);
+    pragmas(schema);
     scalars(schema);
     aggregate(schema);
     rows(schema);

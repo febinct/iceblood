@@ -257,8 +257,144 @@ void table_plans(Schema &schema) {
 }
 }
 
+namespace {
+struct PlanningInput {
+    void *client;
+    void *owner;
+    State *info;
+};
+
+struct InputRows : LogicalOperator {
+    std::vector<Type> input_types;
+    std::vector<std::vector<Expr>> rows;
+};
+
+using Plan = std::unique_ptr<LogicalOperator>;
+struct Statement {
+    Plan plan;
+    std::vector<Type> types;
+    Names names;
+};
+
+void check_input(PlanningInput &in, const Plan &plan) {
+    if (!in.owner || !in.client || !in.info || !plan || plan->kind != 1 || plan->children.size() != 1 ||
+        !plan->children[0] || (plan->children[0]->kind != 29 && plan->children[0]->kind != 28) ||
+        plan->types.size() != plan->expressions.size())
+        throw std::runtime_error("invalid planning context");
+}
+
+void post_bind(PlanningInput &in, Statement &s) {
+    check_input(in, s.plan);
+    if (s.types != s.plan->types || s.types.size() != s.names.size() || pointer(in.owner, 16) != in.client)
+        throw std::runtime_error("invalid bound statement");
+    // A statically linked package obtains the properties through its own
+    // Binder implementation, saves the return type and writes it back.
+    auto global = static_cast<uint8_t *>(pointer(in.owner, 296));
+    if (!global || !global[8 + 112] || !global[8 + 113] || global[8 + 114])
+        throw std::runtime_error("invalid binder statement properties");
+    global[8 + 114] = s.names[0] == "change_return_type" ? 1 : 0;
+    if (s.names[0] == "reject_bind") throw std::runtime_error("statement rejected by post-bind");
+    if (s.names[0] == "change_type") {
+        duckdb::LogicalType old{std::exchange(s.types[0], &varchar)};
+        return;
+    }
+    if (s.names[0] == "rewrite_values") {
+        auto &child = *s.plan->children.front();
+        if (child.kind != 28 || child.children.size() != 1 || child.children.front()->kind != 29 ||
+            s.plan->expressions.at(0)->kind != 28) throw std::runtime_error("expected a VALUES scan");
+        auto &scan = static_cast<InputRows &>(child);
+        if (scan.input_types.size() != 2 || scan.rows.size() != 2 ||
+            scan.input_types[0]->id != 14 || scan.input_types[1]->id != 14)
+            throw std::runtime_error("bad VALUES types or cardinality");
+        scan.rows.at(1).at(1) = std::make_unique<Constant>(42);
+        return;
+    }
+    if (s.names[0] == "lost_column") { s.plan->expressions.clear(); return; }
+    if (s.names[0] != "rewrite_me") return;
+    auto &x = s.plan->expressions.at(0);
+    if (x->kind != 31 || x->result->id != bigint.id || x->alias != s.names[0] || in.info->n != 11)
+        throw std::runtime_error("incorrect projected expression");
+    auto &v = static_cast<Constant &>(*x).value;
+    x = std::make_unique<Constant>(v.number + in.info->n);
+    s.names[0] = "rewritten";
+}
+
+void optimize(PlanningInput &in, Plan &p, bool before) {
+    check_input(in, p);
+    if (pointer(in.owner, 0) != in.client || !pointer(in.owner, 8))
+        throw std::runtime_error("invalid optimizer input");
+    auto &x = p->expressions.at(0);
+    if (x->alias == "rewrite_values" && !before) {
+        auto &column = *reinterpret_cast<Index *>(reinterpret_cast<char *>(x.get()) + 80);
+        if (x->kind != 28 || column) throw std::runtime_error("wrong VALUES projection");
+        column = 1;
+        return;
+    }
+    if (x->alias == "reject_optimize" && !before) throw std::runtime_error("optimizer rejected the plan");
+    if (x->alias == "consume" && before) { p.reset(); return; }
+    if (x->alias != "rewritten") return;
+    auto &v = static_cast<Constant &>(*x).value;
+    if (before) v.number *= in.info->n;
+    else v.number -= in.info->n;
+}
+}
+
+namespace duckdb {
+struct DBConfig;
+#if IB_DUCKDB_PATCH != 0
+// Package-owned syntax tree and parser, retrieved through the loader.
+struct ParsedQuery {
+    uint8_t kind = 1;
+    std::string text;
+    explicit ParsedQuery(std::string sql) : text(std::move(sql)) { ++counts.live; }
+    virtual ~ParsedQuery() { --counts.live; }
+    virtual std::string render() const { return text; }
+};
+struct Parser {
+    std::vector<std::unique_ptr<ParsedQuery>> statements;
+    __attribute__((visibility("default"))) void ParseQuery(const std::string &sql);
+};
+void Parser::ParseQuery(const std::string &sql) {
+    statements.push_back(std::make_unique<ParsedQuery>(sql));
+}
+struct CompiledGrammar {
+    __attribute__((visibility("default"))) static std::shared_ptr<void> DefaultGrammar();
+};
+std::shared_ptr<void> CompiledGrammar::DefaultGrammar() { return std::make_shared<State>(1); }
+#endif
+struct PlannerExtension {
+#if IB_DUCKDB_PATCH != 0
+    void (*before)(PlanningInput &, ParsedQuery &) = [](PlanningInput &input, ParsedQuery &query) {
+        if (!input.info || !input.client || input.info->n != 11) throw std::runtime_error("invalid pre-bind input");
+        if (query.text.find("reject_before") != std::string::npos)
+            throw std::runtime_error("statement rejected before binding");
+        if (query.text.find("rewrite_before") != std::string::npos) query.text = "select 3";
+    };
+#endif
+    void (*post)(PlanningInput &, Statement &) = post_bind;
+    void (*sql_value)() = nullptr;
+    std::shared_ptr<State> info = std::make_shared<State>(11);
+    static void Register(DBConfig &, PlannerExtension);
+};
+struct OptimizerExtension {
+    void (*after)(PlanningInput &, Plan &) = [](PlanningInput &in, Plan &p) { optimize(in, p, false); };
+    void (*before)(PlanningInput &, Plan &) = [](PlanningInput &in, Plan &p) { optimize(in, p, true); };
+    std::shared_ptr<State> info = std::make_shared<State>(3);
+    static void Register(DBConfig &, OptimizerExtension);
+};
+}
+
+namespace {
+void statement_plans(void *loader) {
+    auto &config = *reinterpret_cast<duckdb::DBConfig *>(static_cast<char *>(pointer(loader, 0)) + 16);
+    duckdb::PlannerExtension::Register(config, {});
+    duckdb::OptimizerExtension::Register(config, {});
+}
+}
+
 extern "C" __attribute__((visibility("default"))) void cppplanning_duckdb_cpp_init(void *loader) {
     Schema schema(loader, legacy);
     scalar_plans(schema);
     table_plans(schema);
+    statement_plans(loader);
 }

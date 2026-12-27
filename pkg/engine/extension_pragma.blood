@@ -1,0 +1,61 @@
+/// Dispatch PRAGMA only after the setup path has given the statement to
+/// execute(). This keeps callbacks inside the statement's transaction.
+namespace engine
+
+priv fn extension_pragma_candidate(lake: Lake, name: str) -> bool {
+    if !has_extension_hook(lake.extensions, "pragma") || choice_called(name) is .Some(_) { return false }
+    if is_one_of(NO_PRAGMAS, name) || name is "enable_progress_bar" | "disable_progress_bar" | "enable_profiling" | "enable_profile" | "disable_profiling" | "disable_profile" { return false }
+    !lake.kept.registered.any(|o: sql.RegisteredOption| -> bool { o.name == name })
+}
+
+/// Each field is a byte count followed by a colon and exactly that many
+/// bytes. A type tag distinguishes quoted strings from numbers and NULLs.
+priv fn pragma_payload(values: Vec<str>, args: Vec<(str, sql.OptionLiteral)>) -> str fails { Error } {
+    if args.len() != values.len() || args.len() > 4096 { fail said("invalid PRAGMA arguments") }
+    let parts: Vec<str> = []
+    for i in 0..args.len() {
+        let key: view str = args[i].0
+        let (tag, text): (str, str) = match args[i].1 {
+            .Number => (if values[i].contains(".") || values[i].contains("e") || values[i].contains("E") { "d" } else { "i" }, values[i].clone()),
+            .Word(word) => ("s", word.clone()),
+            .Text => ("s", values[i].clone()),
+            .Bool(on) => ("b", "$on"),
+            .Null => ("n", ""),
+            .Nested(_) => fail said("a PRAGMA needs scalar arguments"),
+        }
+        if key.contains("\0") || text.contains("\0") { fail said("invalid zero byte in PRAGMA argument") }
+        parts.push("${key.len()}:$key${tag}${text.len()}:$text")
+    }
+    std.text.join(parts, "")
+}
+
+/// An exec callback acknowledges completion. A query callback supplies a
+/// single parameterless query, subject to the caller's normal SQL binding.
+priv fn extension_pragma(j: Job, lake: Lake, name: str, values: Vec<str>, args: Vec<(str, sql.OptionLiteral)>) -> Option<(str, sql.Query)> fails { Error } {
+    check_config_change(lake, name, "")?
+    let payload = pragma_payload(values, args)?
+    let reply = extension_hook(lake.extensions, .Pragma, "execute", name, payload) catch { e => fail located(j.text, e) }
+    let .Some(result) = move reply else { fail said("there is no PRAGMA called $name") }
+    if result == "E" { return .None }
+    if !result.starts_with("Q") || result.contains("\0") { fail said("invalid PRAGMA response for $name") }
+    let text = result[1..].clone()
+    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    if wanted != 0 || !(s is .Query { .. }) { fail said("PRAGMA $name must return a single query without parameters") }
+    let filled = lake.fill_in(s, text, [], j.limits)?
+    let .Query { query } = move filled else { fail said("invalid PRAGMA query for $name") }
+    .Some((move text, move query))
+}
+
+test "describing an extension pragma does not invoke the execution callback or invent a result schema" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let lake = Lake.empty()
+        defer lake.close()
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        lake.extensions.push(extension.Function {
+            name: "pragma", args: [4, 4, 4], result: 4, aggregate: false, hook: true, address: 0, flags: 0,
+        })
+        let result = try columns_of("pragma cpp_query(39)", [], mut lake, pool)
+        assert result is .Err(.Query { what: "cannot describe extension PRAGMA cpp_query without executing its callback", .. })
+    }
+}

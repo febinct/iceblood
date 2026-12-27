@@ -1,0 +1,40 @@
+/// Private one-row dispatch through the same worker as the module's SQL
+/// functions. A NULL reply declines a request. Empty strings are replies.
+namespace engine
+
+priv fn has_extension_hook(extensions: Vec<extension.Function>, domain: str) -> bool {
+    extensions.any(|f: extension.Function| -> bool { f.hook && f.name == domain })
+}
+
+priv fn hook_text(value: str) -> extension.Column {
+    extension.Column { kind: 4, valid: [1], texts: [std.bytes.of_str(value)] }
+}
+
+priv fn call_extension_hook(f: extension.Function, action: str, key: str, payload: str) -> Option<str> fails { exec.Error } {
+    if !f.hook { fail wrong("expected an extension hook") }
+    let args: Vec<extension.Column> = [hook_text(action), hook_text(key), hook_text(payload)]
+    // Use the extension schema budget for the worker's metadata reply.
+    let result = extension.scalar(f.address, args, 1, 64 * 1024 * 1024) catch {
+        extension.Error.Message { what } => fail wrong(what)
+    }
+    if result.valid[0] == 0 { return .None }
+    let text = std.text.from_utf8(result.texts[0]) catch { _ => fail wrong("extension hook returned invalid UTF-8") }
+    .Some(move text)
+}
+
+@derive(Copy)
+priv enum HookDomain {
+    Storage
+    Syntax
+    Pragma
+}
+
+priv fn extension_hook(extensions: Vec<extension.Function>, service: HookDomain, action: str, key: str, payload: str) -> Option<str> fails { exec.Error } {
+    let domain: str = match service { .Storage => "storage", .Syntax => "syntax", .Pragma => "pragma" }
+    for f in extensions {
+        if !f.hook || f.name != domain { continue }
+        let reply = call_extension_hook(f, action, key, payload)?
+        if reply is .Some(_) { return move reply }
+    }
+    .None
+}

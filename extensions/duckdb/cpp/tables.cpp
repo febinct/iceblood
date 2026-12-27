@@ -1,181 +1,36 @@
 #include "tables.hpp"
 #include "context.hpp"
 #include "registration.hpp"
+#include "storage.hpp"
+#include "table_callbacks.hpp"
 #include "types.hpp"
 #include "vectors.hpp"
 #include "wire.hpp"
 
-#include <algorithm>
-#include <unordered_map>
-
 namespace ibcpp {
 namespace {
-// The table ABI passes a unique_ptr to each state by value. Its first
-// virtual entries are the complete and deleting destructors.
-struct State;
-using Owned = std::unique_ptr<State, Destroy>;
-static_assert(sizeof(Owned) == sizeof(void *));
-using Types = std::vector<LogicalType>;
-using Names = std::vector<std::string>;
-struct BindInput;
-struct InitInput;
-struct ScanInput;
-using Bind = Owned (*)(void *, BindInput &, Types &, Names &);
-using Replace = Owned (*)(void *, BindInput &);
-using BindOperator = Owned (*)(void *, BindInput &, uint64_t, Names &);
-using Global = Owned (*)(void *, InitInput &);
-using Local = Owned (*)(void *, InitInput &, State *);
-using Scan = void (*)(void *, ScanInput &, void *);
-using InOut = uint8_t (*)(void *, ScanInput &, void *, void *);
+using tables::Behavior;
+using tables::BindInput;
+using tables::Bound;
+using tables::InitInput;
+using tables::Named;
+using tables::Names;
+using tables::Owned;
+using tables::ScanInput;
+using tables::State;
+using tables::TableRef;
+using tables::Types;
+using tables::behavior_offset;
 
-// The polymorphic SimpleFunction base precedes the callbacks in the
-// declaration. The non-polymorphic bound object starts at the callbacks.
-constexpr size_t behavior_offset = 176;
-struct Behavior {
-    Bind bind;
-    Replace replace;
-    BindOperator bind_operator;
-    Global global;
-    Local local;
-    Scan scan;
-    InOut in_out;
-    void *in_out_final;
-    unsigned char optional_callbacks_and_flags[224];
-    std::shared_ptr<void> info;
-    unsigned char scheduling[16];
+struct QueryRows {
+    ib_query_result rows{};
+    ~QueryRows() { if (rows.release) rows.release(rows.owner); }
 };
-static_assert(sizeof(Behavior) == 320 && offsetof(Behavior, info) == 288);
-
-void check_scan(const Behavior &b) {
-    if (b.in_out_final)
-        throw std::runtime_error("C++ table input finalization is unsupported");
-    if (!b.bind || (!b.scan && !b.in_out))
-        throw std::runtime_error("missing C++ table bind or scan callback");
-}
-
-struct Bound {
-    Behavior callbacks;
-    Names path;
-    std::string empty, extra;
-    Types arguments;
-    uint64_t positional;
-    Names keywords;
-    LogicalType result;
-    std::shared_ptr<const void> definition;
-
-    explicit Bound(const Function &fn)
-        : callbacks(at<Behavior>(fn.definition.get(), behavior_offset)),
-          path{"system", "main", fn.name}, extra(at<std::string>(fn.definition.get(), 40)),
-          positional(fn.table.base.positional), definition(fn.definition) {}
-};
-static_assert(sizeof(Bound) == 488 && offsetof(Bound, definition) == 472);
-
-// An extension can use find(), contains() or at(), as well as iterating
-// the named arguments. Its libstdc++ index uses the cached, case-folded
-// Jenkins one-at-a-time hash, so the functor must not be noexcept.
-unsigned char fold(unsigned char c) {
-    return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
-}
-
-struct Hash {
-    size_t operator()(const std::string &name) const {
-        uint32_t h = 0;
-        for (unsigned char c : name) {
-            h = (h + fold(c)) * 1025u;
-            h ^= h >> 6;
-        }
-        h *= 9u;
-        return (h ^ (h >> 11)) * 32769u;
-    }
-};
-struct Equal {
-    bool operator()(const std::string &a, const std::string &b) const {
-        return std::equal(a.begin(), a.end(), b.begin(), b.end(),
-                          [](char x, char y) { return fold(x) == fold(y); });
-    }
-};
-struct Named {
-    std::vector<std::pair<std::string, Value>> values;
-    std::unordered_map<std::string, uint64_t, Hash, Equal> index;
-};
-static_assert(sizeof(Named) == 80);
-
-// A plain table call has no input plan, sample, alias or ordinality.
-struct TableRef {
-    virtual ~TableRef() = default;
-    virtual std::string render() const { throw std::runtime_error("unsupported table SQL rendering"); }
-    virtual bool equals(const TableRef &) const { throw std::runtime_error("unsupported table reference comparison"); }
-    virtual Owned copy() { throw std::runtime_error("unsupported table reference copy"); }
-    virtual void serialize(void *) const { throw std::runtime_error("unsupported table serialization"); }
-
-    uint8_t kind = 5;
-    std::string alias;
-    void *sample = nullptr;
-    uint32_t offset = UINT32_MAX, length = 0;
-    std::shared_ptr<void> dependency;
-    Names aliases;
-    void *expression = nullptr;
-    std::shared_ptr<void> info;
-    void *subquery = nullptr;
-    uint8_t ordinality = 0;
-};
-struct BindInput {
-    std::vector<Value> &args;
-    Named &named;
-    Types &input_types;
-    Names &input_names;
-    void *info;
-    void *binder;
-    Bound &function;
-    TableRef &ref;
-    void *plan = nullptr, *multi_file = nullptr;
-};
-static_assert(sizeof(BindInput) == 80 && sizeof(TableRef) == 144);
-
-struct ColumnIndex {
-    bool has_index = true;
-    uint64_t index;
-    std::string field;
-    LogicalType type;
-    uint8_t full_read = 1;
-    std::vector<ColumnIndex> children;
-    explicit ColumnIndex(uint64_t i) : index(i) {}
-};
-struct InitInput {
-    State *bind;
-    std::vector<uint64_t> ids;
-    std::vector<ColumnIndex> indexes;
-    std::vector<uint64_t> projection;
-    void *filters = nullptr, *sample = nullptr, *op = nullptr, *multi_file = nullptr;
-    InitInput(State *state, size_t count) : bind(state) {
-        for (size_t i = 0; i < count; ++i) {
-            ids.push_back(i);
-            indexes.emplace_back(i);
-        }
-    }
-};
-static_assert(sizeof(ColumnIndex) == 88 && sizeof(InitInput) == 112);
-
-struct AsyncResult {
-    uint8_t status = 1; // implicit: an empty chunk ends the scan
-    std::vector<Owned> tasks;
-    uint8_t pool = 0;
-};
-struct ScanInput {
-    State *bind, *local, *global;
-    AsyncResult result{};
-    uint8_t mode = 0; // synchronous
-    void *interrupt = nullptr;
-};
-static_assert(sizeof(ScanInput) == 80 && offsetof(ScanInput, mode) == 64);
 
 // TableRef::ToString includes the replacement's own aliases. The outer
 // table and column aliases still belong to the Iceblood binder. Keep the
 // returned vectors in host format, including their original shape indexes.
-struct Replacement {
-    ib_query_result rows{};
-    ~Replacement() { if (rows.release) rows.release(rows.owner); }
-
+struct Replacement : QueryRows {
     void bind(const State *ref, bool execute) {
         switch (at<uint8_t>(ref, 8)) {
         case 1: case 2: case 3: case 5: case 6: case 9: // table, subquery, join, function, values, pivot
@@ -229,8 +84,39 @@ std::vector<Value> constant_projection(const State *op, size_t count) {
     return values;
 }
 
+// The host binds this query against the statement snapshot and executes it
+// only when opening the cursor. Shape ids are local to its result frame.
+struct Relation : QueryRows {
+    Module schema;
+    uint64_t next = 0;
+
+    void open(const ib_vector &column, bool execute, Types &types, Names &names) {
+        if (column.type != IB_VARCHAR || !column.valid[0])
+            throw std::runtime_error("expected a C++ TABLE subquery");
+        const auto &sql = *static_cast<const ib_string *>(column.data);
+        if (!sql.size || sql.size > (1u << 20)) throw std::runtime_error("C++ TABLE subquery must be 1 byte to 1 MiB");
+        ipc::table_plan(std::string(sql.data, sql.size), execute, rows);
+        const auto &s = rows.schema;
+        if (s.type_count) schema.shapes.assign(s.types, s.types + s.type_count);
+        for (size_t i = 0; i < s.count; ++i) {
+            types.push_back(make_type(schema, s.columns[i].type));
+            names.emplace_back(s.columns[i].name);
+        }
+    }
+
+    std::unique_ptr<Chunk> read() {
+        if (next == rows.count) return {};
+        auto count = std::min<uint64_t>(2048, rows.count - next);
+        auto batch = std::make_unique<Chunk>(schema, rows.columns, rows.schema.count, count, next);
+        next += count;
+        return batch;
+    }
+};
+
 struct Cursor {
-    Context context;
+    std::shared_ptr<Context> context_owner;
+    Context &context;
+    std::shared_ptr<void> storage;
     Bound bound;
     // Output shape indexes belong to this bind, never to the catalog.
     Module output;
@@ -239,16 +125,59 @@ struct Cursor {
     std::vector<uint64_t> types;
     std::vector<ib_field> columns;
     std::vector<Value> arguments;
+    std::unique_ptr<Relation> relation;
     Owned bind, global;
     std::unique_ptr<Chunk> input;
     Owned local;
     std::unique_ptr<Chunk> chunk;
     Replacement replacement;
     uint64_t offset = 0;
-    bool done = false;
+    bool done = false, consumed = false;
 
-    Cursor(const Function &fn, ib_call &call, bool execute) : context(*fn.module), bound(fn) {
+    Cursor(const Function &fn, ib_call &call, bool execute)
+        : context_owner(is_storage_scan(fn) ? storage_context(fn, call) : std::make_shared<Context>(*fn.module)),
+          context(*context_owner), bound(fn) {
+        std::vector<Value> projection;
+        if (is_storage_scan(fn)) {
+            auto s = bind_storage_scan(fn, call, context.client());
+            storage = std::move(s.owner);
+            bound.callbacks = at<Behavior>(s.function, behavior_offset);
+            bind.reset(static_cast<State *>(s.bind.release()));
+            names = std::move(s.names);
+            results = std::move(s.types);
+            if (!bound.callbacks.scan || bound.callbacks.in_out || bound.callbacks.in_out_final)
+                throw std::runtime_error("unsupported storage table scan");
+        } else {
+            bind_function(fn, call, execute, projection);
+            if (replacement.rows.schema.count) return;
+        }
+        if (results.empty() || results.size() > 1024 || names.size() != results.size())
+            throw std::runtime_error("invalid C++ table column count");
+        for (size_t i = 0; i < results.size(); ++i) {
+            if (names[i].empty() || names[i].size() >= 4096 || names[i].find('\0') != std::string::npos)
+                throw std::runtime_error("invalid C++ table column name");
+            types.push_back(read_type(output, &results[i]));
+            columns.push_back({names[i].c_str(), types.back()});
+        }
+        if (execute && !projection.empty()) {
+            chunk = std::make_unique<Chunk>(projection, &types);
+            done = true;
+        }
+    }
+
+    void keyword(Named &named, const std::string &name, Value value) {
+        if (!named.index.emplace(name, named.values.size()).second)
+            throw std::runtime_error("duplicate C++ table argument " + name);
+        bound.arguments.push_back(value.type);
+        bound.keywords.push_back(name);
+        named.values.emplace_back(name, std::move(value));
+    }
+
+    void bind_function(const Function &fn, ib_call &call, bool execute, std::vector<Value> &projection) {
         Named named;
+        Types inputs;
+        Names input_names;
+        const auto position = (fn.desc.flags & IB_TABLE_INPUT_MASK) >> IB_TABLE_INPUT_SHIFT;
         const auto present = *static_cast<const uint64_t *>(call.other);
         for (size_t i = 0; i < fn.args.size(); ++i) {
             const bool supplied = (present >> i) & 1;
@@ -258,36 +187,47 @@ struct Cursor {
                 if ((fn.table.options >> i) & 1) continue;
                 throw std::runtime_error("missing required C++ table argument");
             }
+            if (position == i + 1) {
+                relation = std::make_unique<Relation>();
+                relation->open(call.args[i], execute, inputs, input_names);
+                // Only a typed NULL placeholder enters the argument list.
+                // The extension receives the input as chunks, never as SQL.
+                auto &value = arguments.emplace_back();
+                value.type = copy_type(fn.declared[i]);
+                bound.arguments.push_back(value.type);
+                continue;
+            }
             auto value = supplied ? make_value(argument_type(*fn.module, fn, i, call), call.args[i])
                                   : copy_value(fn.defaults[i]);
             if (!supplied && value.is_null && fn.args[i] != IB_ANY)
                 value.type = argument_type(*fn.module, fn, i);
-            bound.arguments.push_back(value.type);
             if (i < bound.positional) {
+                bound.arguments.push_back(value.type);
                 arguments.push_back(std::move(value));
+            } else if (i + 1 == fn.args.size() && ((fn.table.options >> i) & 1) &&
+                       std::strcmp(fn.table.base.names[i], "**kwargs") == 0) {
+                if (value.is_null) throw std::runtime_error("invalid C++ table keyword arguments");
+                const auto &fields = keyword_fields(value.type);
+                const auto &values = value.children();
+                if (fields.size() != values.size()) throw std::runtime_error("invalid C++ table keyword count");
+                for (size_t j = 0; j < fields.size(); ++j) keyword(named, fields[j].first, values[j]);
             } else {
                 // Every spelling of a typed option refers to the same
                 // declaration. The package sees its canonical name once.
                 const auto name = (fn.table.options >> i) & 1
                     ? at<std::string>(static_cast<const char *>(fn.declared[i]) - layout::option_type).c_str()
                     : fn.table.base.names[i];
-                if (!named.index.emplace(name, named.values.size()).second)
-                    throw std::runtime_error(std::string("duplicate C++ table argument ") + name);
-                bound.keywords.emplace_back(name);
-                named.values.emplace_back(name, std::move(value));
+                keyword(named, name, std::move(value));
             }
         }
 
-        Types inputs;
-        Names input_names;
-        if (bound.callbacks.in_out) {
+        if (!relation && bound.callbacks.in_out) {
             for (const auto &value : arguments) inputs.push_back(value.type);
             input_names.resize(inputs.size());
         }
         TableRef ref;
         BindInput in{arguments, named, inputs, input_names, bound.callbacks.info.get(), nullptr, bound, ref};
         auto &callbacks = bound.callbacks;
-        std::vector<Value> projection;
         if (callbacks.bind_operator) {
             auto op = callbacks.bind_operator(context.client(), in, root_index, names);
             if (op) {
@@ -307,18 +247,8 @@ struct Cursor {
             bind = callbacks.bind(context.client(), in, results, names);
             check_scan(callbacks); // bind can replace the scan or its initializers
         }
-        if (results.empty() || results.size() > 1024 || names.size() != results.size())
-            throw std::runtime_error("invalid C++ table column count");
-        for (size_t i = 0; i < results.size(); ++i) {
-            if (names[i].empty() || names[i].size() >= 4096 || names[i].find('\0') != std::string::npos)
-                throw std::runtime_error("invalid C++ table column name");
-            types.push_back(read_type(output, &results[i]));
-            columns.push_back({names[i].c_str(), types.back()});
-        }
-        if (execute && !projection.empty()) {
-            chunk = std::make_unique<Chunk>(projection, &types);
-            done = true;
-        }
+        if (relation && !callbacks.in_out)
+            throw std::runtime_error("C++ TABLE parameter requires an input function");
     }
 
     ib_table_schema schema() const {
@@ -334,12 +264,33 @@ struct Cursor {
         }
         // In-out functions called with constants receive the same one-row
         // input on every fetch. Copy values before releasing the init call.
-        if (bound.callbacks.in_out) input = std::make_unique<Chunk>(arguments);
+        if (!relation && bound.callbacks.in_out) input = std::make_unique<Chunk>(arguments);
         arguments.clear();
         if (bound.callbacks.local) {
             InitInput in(bind.get(), columns.size());
             local = bound.callbacks.local(context.execution(), in, global.get());
         }
+    }
+
+    void transform(ScanInput &in) {
+        // Keep the old input alive until all slices of its output have
+        // drained. HAVE_MORE_OUTPUT must see that exact same input again.
+        if (consumed) input.reset();
+        if (!input && relation) input = relation->read();
+        if (input) {
+            auto result = bound.callbacks.in_out(context.execution(), in, input->chunk(), chunk->chunk());
+            if (result == 3) throw std::runtime_error("blocked C++ table inputs are unsupported");
+            if (result > 3) throw std::runtime_error("invalid C++ table input result");
+            consumed = result != 1;
+            if (result == 2 && relation) relation->next = relation->rows.count;
+            if (consumed && (!relation || relation->next == relation->rows.count))
+                done = !bound.callbacks.in_out_final;
+        } else if (auto flush = bound.callbacks.in_out_final) {
+            // OperatorFinalizeResultType has its own ordering.
+            const auto result = flush(context.execution(), in, chunk->chunk());
+            if (result > 1) throw std::runtime_error("invalid C++ table finalization result");
+            done = result == 1;
+        } else done = true;
     }
 
     void fetch(ib_call &call) {
@@ -348,7 +299,8 @@ struct Cursor {
             offset += call.count;
             return;
         }
-        if (!chunk || offset == chunk->size()) {
+        size_t retries = 0;
+        while (!chunk || offset == chunk->size()) {
             if (done) {
                 call.count = 0;
                 return;
@@ -357,23 +309,20 @@ struct Cursor {
             chunk = std::make_unique<Chunk>(output, types, 0, &results);
             offset = 0;
             ScanInput in{bind.get(), local.get(), global.get()};
-            if (bound.callbacks.scan) {
-                bound.callbacks.scan(context.client(), in, chunk->chunk());
-            } else {
-                const auto result = bound.callbacks.in_out(context.execution(), in, input->chunk(), chunk->chunk());
-                if (result == 3) throw std::runtime_error("blocked C++ table inputs are unsupported");
-                if (result > 3) throw std::runtime_error("invalid C++ table input result");
-                // NEED_MORE_INPUT and FINISHED can accompany a last batch.
-                // Drain it, but never replay the only row after it was consumed.
-                done = result != 1;
-            }
+            if (bound.callbacks.in_out) transform(in);
+            else bound.callbacks.scan(context.client(), in, chunk->chunk());
             const auto status = in.result.status;
             if (status == 4 || !in.result.tasks.empty() || in.mode)
                 throw std::runtime_error("asynchronous C++ table scans are unsupported");
             const auto count = chunk->size();
             if (count > 2048 || !status || status > 3 || (status == 2 && !count) || (status == 3 && count))
                 throw std::runtime_error("invalid C++ table scan result");
-            if (!count) done = true;
+            if (!count && !bound.callbacks.in_out) done = true;
+            // An operator can filter a whole input batch. Bound only empty
+            // retries that don't consume input, never the number of batches.
+            if (consumed && input) retries = 0;
+            else if (!count && !done && ++retries > 2048)
+                throw std::runtime_error("C++ table input made no progress");
         }
         // A LIMIT can reduce capacity below a single extension chunk.
         call.count = std::min(call.count, chunk->size() - offset);
@@ -384,7 +333,10 @@ struct Cursor {
 
 template<bool open> int32_t start(ib_call *call) {
     return guarded(call, [&] {
-        auto cursor = std::make_unique<Cursor>(*static_cast<Function *>(call->user), *call, open);
+        const auto &fn = *static_cast<Function *>(call->user);
+        auto cursor = (fn.desc.flags & IB_VARIADIC)
+            ? std::make_unique<Cursor>(expand_variadic(fn, call->argc), *call, open)
+            : std::make_unique<Cursor>(fn, *call, open);
         if (open) cursor->open();
         *reinterpret_cast<ib_table_schema *>(call->out) = cursor->schema();
         if (open) {
@@ -413,9 +365,17 @@ int32_t close_cursor(ib_call *call) {
 
 void register_table(Module &, Function &fn, const void *raw) {
     const auto &callbacks = at<Behavior>(raw, behavior_offset);
-    if (!callbacks.replace && !callbacks.bind_operator) check_scan(callbacks);
+    if (!is_storage_scan(fn) && !callbacks.replace && !callbacks.bind_operator) check_scan(callbacks);
     fn.desc.kind = IB_TABLE;
-    fn.desc.flags = IB_DYNAMIC_SCHEMA | (fn.table.options ? IB_TYPED_OPTIONS : 0);
+    fn.desc.flags |= IB_DYNAMIC_SCHEMA | (fn.table.options ? IB_TYPED_OPTIONS : 0);
+    for (size_t i = 0; i < fn.declared.size(); ++i) {
+        if (logical_id(fn.declared[i]) != 103) continue;
+        if ((fn.desc.flags & IB_TABLE_INPUT_MASK) || i >= fn.table.base.positional ||
+            ((fn.table.base.optional >> i) & 1) || ((fn.desc.flags & IB_VARIADIC) && i + 1 == fn.table.base.positional))
+            throw std::runtime_error("expected one required positional C++ TABLE parameter");
+        if (!callbacks.in_out) throw std::runtime_error("C++ TABLE parameter requires an input function");
+        fn.desc.flags |= (i + 1) << IB_TABLE_INPUT_SHIFT;
+    }
     fn.desc.result = 0;
     fn.desc.state_size = sizeof(Cursor *);
     fn.desc.scalar = start<false>;

@@ -184,6 +184,7 @@ def main():
     from any import checks as any_checks
     from host_query import checks as host_checks
     from native_copy import checks as native_copy_checks
+    from native_macros import checks as native_macro_checks
     from tables import checks as table_checks, lifecycle
     from nested import checks as nested_checks
     from lateral import checks as lateral_checks
@@ -215,7 +216,7 @@ def main():
         for name, checks in [("types", type_checks), ("tables", table_checks),
                              ("nested", nested_checks), ("parallel", parallel_checks),
                              ("geo", geo_checks), ("any", any_checks), ("host_query", host_checks),
-                             ("native_copy", native_copy_checks)]:
+                             ("native_copy", native_copy_checks), ("native_macros", native_macro_checks)]:
             library = folder / (name + native.suffix)
             build(name + ".c", HERE.parents[1] / "include", library)
             checks(binary, library)

@@ -1,8 +1,11 @@
 #include "casts.hpp"
+#include "custom_cast.hpp"
 #include "aliases.hpp"
 #include "connection.hpp"
+#include "constants.hpp"
 #include "vectors.hpp"
 #include <charconv>
+#include <cmath>
 #include <string_view>
 #include <type_traits>
 
@@ -67,6 +70,8 @@ uint64_t parse_tag(Module &m, std::string_view text, size_t depth) {
     throw std::runtime_error("unsupported C++ logical type name");
 }
 
+}
+
 std::string sql_name(const Module &m, uint64_t tag) {
     if (tag >= IB_NESTED(0)) {
         auto &shape = m.shapes.at(tag - IB_NESTED(0));
@@ -80,27 +85,8 @@ std::string sql_name(const Module &m, uint64_t tag) {
     throw std::runtime_error("unsupported C++ cast target");
 }
 
-struct Parameters {
-    void *data;
-    bool strict;
-    std::string *error;
-    void *source, *target, *local;
-    uint64_t location;
-    bool nullify_parent;
-};
-static_assert(sizeof(Parameters) == 64 && offsetof(Parameters, error) == 16);
-
-using Cast = bool (*)(const void *, void *, uint64_t, Parameters &);
-struct Bound {
-    Cast function = nullptr;
-    void *init = nullptr;
-    std::unique_ptr<void, Destroy> data;
-    void *statistics = nullptr;
-};
-struct Current : Bound {
-    uint8_t stability = 0;
-};
-static_assert(sizeof(Bound) == 32 && sizeof(Current) == 40);
+namespace {
+using namespace cast_abi;
 
 // The package supplies the destination vector. Use its buffer's SetValue
 // even for lists, so its child vectors grow with their own allocator.
@@ -187,10 +173,44 @@ bool convert(const void *source, void *output, uint64_t count, Parameters &param
     return ok;
 }
 
+// Numeric literals already have the correct scale and precision. Nonfinite
+// numbers and signed zero use plain text rather than SQL literal syntax.
+std::string numeric_text(const Value &v) {
+    if (v.type.id() == 22 || v.type.id() == 23) {
+        double n = v.type.id() == 22 ? at<float>(&v.data) : at<double>(&v.data);
+        if (std::isnan(n)) return "nan";
+        if (std::isinf(n)) return n < 0 ? "-inf" : "inf";
+        if (n == 0 && std::signbit(n)) return "-0.0";
+    }
+    return render_literal(v);
+}
+
+bool numeric_to_text(const void *source, void *output, uint64_t count, Parameters &) {
+    auto target = copy_type(output);
+    for (uint64_t i = 0; i < count; ++i) {
+        auto v = vector_value(source, i);
+        Value out{target};
+        if (!v.is_null) out.set_bytes(numeric_text(v));
+        set_vector_value(output, i, out);
+    }
+    return true;
+}
+
 template<class Result> Result bind(void *, const LogicalType &source, const LogicalType &target) {
     Result result;
     // Declining lets the package select its standard NULL-only fallback.
-    if (source.id() != 25 || source.has_extension() || !source.alias().empty() || target.has_extension()) return result;
+    if (source.has_extension() || !source.alias().empty() || target.has_extension()) return result;
+    if (target.id() == 25 && target.alias().empty()) {
+        switch (source.id()) {
+        case 10: case 11: case 12: case 13: case 14: // BOOLEAN and signed integers
+        case 21: case 22: case 23: // DECIMAL, FLOAT, DOUBLE
+        case 28: case 29: case 30: case 31: // unsigned integers
+        case 49: case 50: // UHUGEINT, HUGEINT
+            result.function = numeric_to_text;
+            return result;
+        }
+    }
+    if (source.id() != 25) return result;
     auto child = target;
     for (size_t depth = 0; child.id() == 101; ++depth) {
         if (depth >= 32 || !child.alias().empty() || child.has_extension()) return result;

@@ -65,7 +65,9 @@ void Module::add(std::unique_ptr<Function> fn) {
     desc.args = fn->args.data();
     desc.argc = fn->args.size();
     desc.user = fn.get();
-    if (desc.kind == IB_TABLE) {
+    if (desc.kind == IB_TABLE || ((desc.kind == IB_SCALAR || desc.kind == IB_AGGREGATE) &&
+                                  (desc.flags & IB_PARAMETERS))) {
+        if (!fn->names.empty()) fn->table.base.names = fn->names.data();
         fn->table.base.user = fn.get();
         desc.user = &fn->table.base;
     }

@@ -1,4 +1,10 @@
 #include "catalog.hpp"
+#include "copy.hpp"
+#include "logging.hpp"
+#include "macros.hpp"
+#include "pragma.hpp"
+#include "replacement.hpp"
+#include "storage.hpp"
 #include "aliases.hpp"
 #include "casts.hpp"
 #include "connection.hpp"
@@ -6,6 +12,7 @@
 #include "client_services.hpp"
 #include "config_services.hpp"
 #include "context.hpp"
+#include "arrow_registry.hpp"
 #include "csv.hpp"
 #include "engine_services.hpp"
 #include "filesystem.hpp"
@@ -197,19 +204,7 @@ struct NoExtensions {
 
 // The extension owns the code that registers cast providers. Keep its map
 // alive through the owning BindCastInfo, including the extension's deleter.
-struct Casts {
-    struct Provider {
-        Method bind;
-        std::unique_ptr<void, Destroy> info;
-    };
-    void *config;
-    Provider fallback{nullptr, nullptr};
-    std::vector<Provider> providers;
-    std::vector<std::pair<Method, Method>> combine_rules;
-    void *map = nullptr;
-    void *probe = nullptr;
-    bool found = false;
-};
+using Casts = CastRegistry;
 struct TypeManager {
     decltype(&parse_type) parse = parse_type;
     Casts *casts;
@@ -636,7 +631,15 @@ struct Schema {
         auto oid = entries.size() + replaced.size() + types.count() + 3;
         if (kind == 8) return types.create(m, info, catalog, this, functions.methods.data(), oid);
         if (kind != layout::table && !same_set(kind, layout::scalar)) {
-            m.skip(path.empty() ? "" : path.back(), "unsupported catalog entry");
+            const std::string name = path.empty() ? "" : path.back();
+            bool handled = false;
+            switch (kind) {
+            case 28: handled = capture_pragma(m, kind, name, info); break;
+            case 29: handled = capture_copy(m, kind, name, info); break;
+            case 30:
+            case 31: handled = capture_macro(m, kind, name, info); break;
+            }
+            if (!handled) m.skip(name, "unsupported catalog entry " + std::to_string(kind));
             return nullptr;
         }
         const auto &name = path.empty() ? at<std::string>(info, layout::function_set) : path.back();
@@ -947,6 +950,7 @@ template<size_t ConfigSize> struct Graph {
     Database<ConfigSize> database;
     // Function and hook destructors can still ask which packages are loaded.
     Extensions extensions;
+    ArrowRegistry arrow;
     Scheduler scheduler{&database};
     ExternalFileCache file_cache;
     std::shared_ptr<void> parser = make_parser_cache();
@@ -967,6 +971,7 @@ template<size_t ConfigSize> struct Graph {
         database.buffer_manager = std::move(buffers);
         file_cache.buffers = database.buffer_manager.get();
         database.file_cache = &file_cache;
+        database.arrow = &arrow;
         database.manager = &manager;
         database.parser = parser.get();
         database.scheduler = &scheduler;
@@ -1096,7 +1101,6 @@ template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
     // Publish only signatures that the Iceblood binder can distinguish.
     const auto &schema = graph->catalog.schema;
     const auto &entries = schema.entries;
-    std::unordered_set<std::string> published;
     for (auto &fn : entries) {
         auto host = schema.builtins.find(fn.get());
         if (host != schema.builtins.end()) {
@@ -1107,31 +1111,18 @@ template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
             module.skip(fn->name, "window callbacks are unavailable in Iceblood SQL");
             continue;
         }
-        if (!published.insert(type_key(fn->name)).second) continue;
-
-        // Scalar/aggregate and table entries can share a name. Filter
-        // unusable overloads first. Only two callable kinds conflict.
-        auto functions = module.functions.size(), shapes = module.shapes.size(), fields = module.fields.size();
+        // Table names are resolved in FROM. Scalars and aggregates
+        // already share a distinct overload set in Schema::add.
         publish(module, fn->entry.kind, fn->name, fn->overloads);
-        for (auto &other : entries) {
-            if (other->entry.kind == fn->entry.kind || other->entry.kind == window_function ||
-                schema.builtins.count(other.get()) ||
-                !same_name(fn->name, other->name)) continue;
-            auto after_first = module.functions.size();
-            publish(module, other->entry.kind, other->name, other->overloads);
-            if (after_first != functions && module.functions.size() != after_first) {
-                module.functions.resize(functions);
-                module.shapes.resize(shapes);
-                module.fields.resize(fields);
-                module.skip(fn->name, "multiple function kinds share a name");
-            }
-            break;
-        }
     }
-    if (!graph->casts.providers.empty() || !graph->casts.combine_rules.empty())
-        module.skip(module.name, "custom cast rules are unavailable in Iceblood SQL");
-    if (!graph->database.replacement_scans.empty())
-        module.skip(module.name, "replacement scans are unavailable in Iceblood SQL");
+    publish_macros(module);
+    publish_pragmas(module);
+    publish_copies(module);
+    publish_logging(module);
+    if (graph->casts.map) publish_casts(module, graph->casts.map, &graph->casts, ConfigSize == 1680);
+    else if (!graph->casts.providers.empty()) module.skip(module.name, "unsupported custom cast provider");
+    if (!graph->casts.combine_rules.empty()) module.skip(module.name, "custom type combination rules are unavailable");
+    publish_replacements(module, graph->database.replacement_scans, graph->database.replacement_lock);
 }
 
 #pragma GCC diagnostic push
@@ -1183,6 +1174,23 @@ Module &connection_module(void *db) {
     return *at<Module *>(static_cast<unsigned char *>(db) - sizeof(Module *));
 }
 
+std::shared_ptr<void> make_storage_database(Module &module, const std::string &name,
+                                            const std::string &path, void *extension) {
+    auto db = std::make_shared<System>();
+    auto &manager = databases(module);
+    db->self = db;
+    db->db = db->validity.db = module.db;
+    db->entry.vptr = manager.system->entry.vptr;
+    db->entry.name = name;
+    db->entry.oid = manager.next_oid++;
+    db->entry.internal = false;
+    db->type = 1; // READ_ONLY_DATABASE
+    db->parent_catalog = manager.system->catalog;
+    db->storage_extension = extension;
+    db->path = path;
+    return db;
+}
+
 std::shared_ptr<void> make_temporary_catalog(Module &module) {
     return attachment(module, "temp", true);
 }
@@ -1192,7 +1200,9 @@ std::vector<std::shared_ptr<void>> attached_catalogs(Module &module) {
     std::lock_guard<std::mutex> guard(manager.lock);
     std::vector<std::shared_ptr<void>> result;
     result.reserve(manager.attachments.size());
-    for (auto &item : manager.attachments) result.push_back(item.second);
+    // The storage provider owns the transaction of an attached database.
+    for (auto &item : manager.attachments)
+        if (!item.second->storage_extension) result.push_back(item.second);
     return result;
 }
 
@@ -1215,6 +1225,10 @@ std::string refresh_catalog(Module &module) {
         start = end + 1;
     }
     std::lock_guard<std::mutex> guard(manager.lock);
+    // Preserve the native attachment while the name remains visible. A
+    // second client may open during a statement that already uses it.
+    for (auto &item : manager.attachments)
+        if (item.second->storage_extension && attachments.count(item.first)) attachments[item.first] = item.second;
     manager.attachments.swap(attachments);
     manager.default_database = current;
     return current.empty() ? "system" : current;

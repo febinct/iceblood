@@ -20,8 +20,8 @@ namespace {
 constexpr int channel = 3;
 
 void *callback_user(const ib_function &fn) {
+    if (parameters(fn)) return static_cast<const ib_dynamic_table *>(fn.user)->user;
     if (fn.kind != IB_TABLE) return fn.user;
-    if (fn.flags & IB_DYNAMIC_SCHEMA) return static_cast<const ib_dynamic_table *>(fn.user)->user;
     return static_cast<const ib_table *>(fn.user)->user;
 }
 
@@ -50,6 +50,7 @@ struct State {
     std::unique_ptr<void, decltype(&std::free)> data;
     std::vector<ib_field> columns;
     bool initialized = false;
+    bool copy_from = false;
 
     explicit State(const ib_function &fn) : fn(fn), data(std::calloc(1, fn.state_size), std::free) {
         static_assert(alignof(std::max_align_t) >= 16);
@@ -99,15 +100,15 @@ class Worker {
         if (r.index >= module.count) throw std::runtime_error("invalid extension function index");
         const auto &fn = module.functions[r.index];
         const bool table = fn.kind == IB_TABLE;
+        const bool constants = (fn.flags & IB_CONSTANT_ARGUMENTS) &&
+                               ((fn.kind == IB_SCALAR && r.op == Op::Scalar) ||
+                                (fn.kind == IB_AGGREGATE && r.op == Op::Init));
         const bool resolve = fn.kind == IB_SCALAR && (fn.flags & IB_RESOLVE_SCALAR) && r.op == Op::Init;
         const bool bind = resolve || (table && (fn.flags & IB_DYNAMIC_SCHEMA) && (r.op == Op::Scalar || r.op == Op::Init));
-        // Aggregate bind sees concrete types even when there are no rows.
-        const bool bind_args = fn.kind == IB_AGGREGATE && r.op == Op::Init && has_any(fn);
-        const bool inputs = resolve || bind_args || r.op == Op::Scalar || (table ? r.op == Op::Init : r.op == Op::Update);
-        if (r.argc != (inputs ? fn.argc : 0)) throw std::runtime_error("extension argument count mismatch");
         validate_arguments(r, fn, module);
         frame.extended.type_count = r.type_count;
         frame.extended.types = r.types;
+        frame.extended.present = r.present;
         // C dependencies have their own registered prefix. Present any
         // extra group types as supplemental types before the call's own,
         // preserving indices in ANY arguments and resolved scalar results.
@@ -124,7 +125,9 @@ class Worker {
             }
         }
 
-        const bool one = resolve || (table && inputs) || r.op == Op::Finalize;
+        const bool one = resolve || (constants && r.op == Op::Init) ||
+                         (table && (r.op == Op::Init || r.op == Op::Scalar)) ||
+                         (fn.kind == IB_AGGREGATE && r.op == Op::Finalize);
         const bool batch = (r.op == Op::Scalar && !table) || r.op == Op::Update;
         if ((!batch && r.count != (one ? 1U : 0U)) || (table && batch && !r.count))
             throw std::runtime_error("invalid extension row count");
@@ -134,38 +137,44 @@ class Worker {
         call.argc = r.argc;
         call.args = r.args;
         call.count = r.count;
-        if (bind) {
-            call.other = &r.other;
-            call.out = reinterpret_cast<ib_vector *>(&reply.schema);
-        }
+        if ((constants || resolve) && r.argc < 64 && (r.other >> r.argc))
+            throw std::runtime_error("invalid constant argument mask");
+        if (constants || bind) call.other = &r.other;
+        if (bind) call.out = reinterpret_cast<ib_vector *>(&reply.schema);
 
         ib_callback callback = nullptr;
         switch (r.op) {
         case Op::Scalar:
-            if (!bind && fn.kind != IB_SCALAR && fn.kind != IB_SETTING) throw std::runtime_error("invalid scalar request");
-            if (fn.kind == IB_SCALAR && (fn.flags & IB_CONSTANT_ARGUMENTS)) {
-                if (r.other >> fn.argc) throw std::runtime_error("invalid constant argument mask");
-                call.other = &r.other;
-            }
+            if (!bind && stateful(fn)) throw std::runtime_error("invalid scalar request");
             callback = fn.scalar;
             break;
         case Op::Init:
             if (resolve) {
-                if (r.handle || r.other >> fn.argc) throw std::runtime_error("invalid scalar resolve request");
+                if (r.handle) throw std::runtime_error("invalid scalar resolve request");
                 callback = fn.init;
                 break;
             }
-            if (fn.kind == IB_SCALAR || fn.kind == IB_SETTING || !next) throw std::runtime_error("invalid extension state initialization");
+            if (!stateful(fn) || r.handle || !next) throw std::runtime_error("invalid extension state initialization");
             created = std::make_unique<State>(fn);
             call.state = created->data.get();
+            if (r.copy) {
+                created->remember(r.copy->schema.columns, r.copy->schema.count);
+                created->copy_from = r.copy->from;
+                call.other = r.copy;
+            }
             callback = fn.init;
             break;
         case Op::Update: {
             auto &state = lookup(fn, r.handle);
             call.state = state.data.get();
-            if (table) {
+            if (table || state.copy_from) {
+                if (r.argc) throw std::runtime_error("unexpected input columns for scan");
                 reply.columns = state.columns.size();
                 call.out = storage.allocate(state.columns.data(), reply.columns, r.count);
+            } else if (fn.kind == IB_COPY) {
+                if (r.argc != state.columns.size()) throw std::runtime_error("COPY column count mismatch");
+                for (size_t i = 0; i < r.argc; ++i)
+                    if (state.columns[i].type != r.args[i].type) throw std::runtime_error("COPY column type mismatch");
             }
             callback = fn.update;
             break;
@@ -186,7 +195,7 @@ class Worker {
         default:
             throw std::runtime_error("invalid extension operation");
         }
-        if ((fn.kind == IB_SCALAR && !resolve) || fn.kind == IB_SETTING || r.op == Op::Finalize) {
+        if ((r.op == Op::Scalar && !bind) || (fn.kind == IB_AGGREGATE && r.op == Op::Finalize)) {
             reply.columns = 1;
             call.out = storage.allocate(r.result ? r.result : fn.result, r.count);
         }
@@ -196,7 +205,7 @@ class Worker {
         frame.run(callback);
         if (created) created->initialized = true;
         if (call.out != out) throw std::runtime_error("extension replaced its output");
-        if (table && r.op == Op::Update) {
+        if (r.op == Op::Update && reply.columns) {
             if (call.count > r.count) throw std::runtime_error("extension table returned more rows than capacity");
         } else if (call.count != r.count) {
             throw std::runtime_error("extension changed its row count");
@@ -212,8 +221,7 @@ class Worker {
         if (created) {
             if (bind) created->remember(reply.schema.columns, reply.schema.count);
             else if (table) created->remember(static_cast<const ib_table *>(fn.user)->columns, fn.result);
-            states.try_emplace(next).first->second = std::move(created);
-            reply.handle = next++;
+            reply.handle = next;
         }
     }
 
@@ -234,8 +242,13 @@ public:
                     if (private_query_attempts() != before)
                         throw std::runtime_error("private DuckDB query execution is unsupported");
                     message = encode(call.reply);
+                    // Keep a failed open inside Invocation. A release hook
+                    // can borrow the state even if the reply cannot be sent.
+                    if (call.created) {
+                        states.try_emplace(next).first->second = std::move(call.created);
+                        ++next;
+                    }
                 } catch (const std::exception &e) {
-                    if (call.reply.handle) states.erase(call.reply.handle);
                     Reply failure;
                     failure.error = *e.what() ? e.what() : "extension callback failed";
                     if (failure.error.size() >= IB_ERROR_SIZE) failure.error.resize(IB_ERROR_SIZE - 1);

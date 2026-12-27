@@ -1,6 +1,7 @@
 #include "vectors.hpp"
 #include "context.hpp"
 #include "types.hpp"
+#include "variant.hpp"
 #include "wire.hpp"
 #include <algorithm>
 #include <deque>
@@ -13,7 +14,7 @@ constexpr uint64_t cell_limit = 512ULL << 20;
 constexpr uint64_t batch_limit = 1ULL << 30;
 constexpr uint64_t sign_bit = 1ULL << 63;
 enum Encoding : uint8_t { flat = 0, constant = 2, dictionary = 3 };
-enum Kind : uint8_t { standard, strings, structure, list, dictionary_buffer = 5 };
+enum Kind : uint8_t { standard, strings, structure, list, array_buffer, dictionary_buffer };
 
 void require(bool condition, const char *error) {
     if (!condition) throw std::runtime_error(error);
@@ -130,7 +131,7 @@ uint64_t lane_width(uint8_t physical) {
     case 6: case 7: case 11: return 4;
     case 8: case 9: case 12: return 8;
     case 21: case 23: case 200: case 203: case 204: return 16;
-    case 24: return 0;
+    case 24: case 29: return 0;
     default: throw std::runtime_error("unsupported C++ extension storage type");
     }
 }
@@ -188,6 +189,11 @@ struct Buffer : std::enable_shared_from_this<Buffer> {
         return index;
     }
     Vector &child() const {
+        if (kind == array_buffer) {
+            auto *c = at<Vector *>(this, 88);
+            require(c && c->buffer, "invalid C++ extension array buffer");
+            return *c;
+        }
         require(kind == list && at<Vector *>(this, 136), "invalid C++ extension list buffer");
         return *at<Vector *>(this, 136);
     }
@@ -196,6 +202,12 @@ struct Buffer : std::enable_shared_from_this<Buffer> {
         return at<std::vector<Vector>>(this, 88);
     }
     Entry entry(uint64_t i) const {
+        if (kind == array_buffer) {
+            auto stride = at<uint64_t>(this, 96);
+            require(stride && stride <= 100000 && i < child().buffer->capacity() / stride,
+                    "invalid C++ extension array bounds");
+            return {i * stride, stride};
+        }
         auto e = static_cast<Entry *>(raw())[i];
         const auto &v = child();
         require(v.buffer && e.offset <= v.buffer->count && e.length <= v.buffer->count - e.offset &&
@@ -338,8 +350,50 @@ struct Fields : Masked {
     }
 };
 
+// ARRAY has one flat child at offset 88. Unlike LIST there are no offset
+// lanes. A constant references exactly one stride, not a constant child.
+struct Array : Masked {
+    std::unique_ptr<Vector> elements;
+    uint64_t stride, limit = 0;
+    std::shared_ptr<Budget> memory;
+    Array(uint64_t stride, std::shared_ptr<Budget> memory)
+        : Masked(array_buffer), stride(stride), memory(std::move(memory)) {}
+    const std::shared_ptr<Budget> &budget() const override { return memory; }
+    void *data() override { return nullptr; }
+    uint64_t capacity() const override { return limit; }
+    uint64_t allocation_size() const override { return elements->buffer->allocation_size(); }
+    void reset_capacity(uint64_t n) override {
+        reserve(n);
+        limit = n;
+        mask = {nullptr, {}, n};
+        elements->buffer->reset_capacity(n * stride);
+    }
+    void reserve(uint64_t n) override {
+        if (n <= limit) return;
+        require(n <= batch_limit / stride, "C++ extension array capacity too large");
+        elements->buffer->reserve(n * stride);
+        mask.resize(n);
+        limit = n;
+    }
+    void set_size(uint64_t n) override {
+        Buffer::set_size(n);
+        elements->buffer->set_size(encoding == constant ? stride : n * stride);
+    }
+    void set_type(Encoding next) override {
+        Buffer::set_type(next);
+        set_size(count);
+    }
+};
+
 Vector make_vector(const LogicalType &type, const std::shared_ptr<Budget> &budget, uint64_t capacity) {
     auto physical = type.physical();
+    if (physical == 29) {
+        auto b = std::make_shared<Array>(type.array_size(), budget);
+        require(capacity <= batch_limit / b->stride, "C++ extension array capacity too large");
+        b->elements = std::make_unique<Vector>(make_vector(type.child(), budget, capacity * b->stride));
+        b->reserve(capacity);
+        return {type, std::move(b)};
+    }
     if (physical == 24) {
         auto b = std::make_shared<Fields>(budget);
         for (size_t i = 0; i < type.child_count(); ++i)
@@ -393,9 +447,9 @@ Value Buffer::get(const LogicalType &type, uint64_t index) const {
     if (kind == strings) {
         auto &text = static_cast<Text *>(raw())[i];
         v.set_bytes(std::string(text.bytes(), text.size));
-    } else if (kind == list || kind == structure) {
+    } else if (kind == list || kind == array_buffer || kind == structure) {
         std::vector<Value> values;
-        if (kind == list) {
+        if (kind != structure) {
             auto e = entry(i);
             auto &c = child();
             require(e.length <= cell_limit / sizeof(Value), "C++ extension list value too large");
@@ -421,8 +475,14 @@ void Buffer::set(const LogicalType &type, uint64_t index, const Value &v) {
         validity().set(i, false);
         if (kind == structure)
             for (auto &f : fields()) f.buffer->set(f.type, i, v);
+        if (kind == array_buffer) {
+            auto e = entry(i);
+            auto &c = child();
+            for (uint64_t j = 0; j < e.length; ++j) c.buffer->set(c.type, e.offset + j, v);
+        }
         return;
     }
+    require(type.id() != sqlnull_id, "non-NULL value in C++ SQLNULL vector");
     if (!(type == v.type)) {
         // Value(bool) is explicit. Passing a bool directly to SetValue can
         // therefore select Value(int32_t), even for a BOOLEAN column.
@@ -457,6 +517,12 @@ void Buffer::set(const LogicalType &type, uint64_t index, const Value &v) {
         require(values.size() == children.size(), "invalid C++ extension struct value");
         for (size_t j = 0; j < children.size(); ++j)
             children[j].buffer->set(children[j].type, i, values[j]);
+    } else if (kind == array_buffer) {
+        auto e = entry(i);
+        auto &c = child();
+        auto &values = v.children();
+        require(values.size() == e.length, "incorrect C++ extension array length");
+        for (size_t j = 0; j < values.size(); ++j) c.buffer->set(c.type, e.offset + j, values[j]);
     } else if (kind == list) {
         auto &c = child();
         auto &values = v.children();
@@ -518,7 +584,7 @@ uint64_t Buffer::data_size(const LogicalType &type, uint64_t n) const {
             auto i = row(j);
             if (validity().valid(i)) bytes += static_cast<Text *>(raw())[i].size;
         }
-    } else if (kind == list) {
+    } else if (kind == list || kind == array_buffer) {
         auto &c = child();
         bytes += c.buffer->data_size(c.type, c.buffer->count);
     } else if (kind == structure) {
@@ -597,6 +663,7 @@ const Vector &resolve(const Vector &v, uint64_t &i) {
 
 void check_output(const LogicalType &expected, const Vector &v, unsigned depth = 0) {
     require(depth < 96 && v.buffer && expected == v.type, "C++ extension output type mismatch");
+    require(expected.id() != 51, "C++ state pointers cannot be returned as values");
     auto &b = *v.buffer;
     if (b.encoding == dictionary && b.kind == dictionary_buffer) {
         auto child = at<Vector *>(&b, 88);
@@ -609,6 +676,10 @@ void check_output(const LogicalType &expected, const Vector &v, unsigned depth =
         auto &fields = b.fields();
         require(fields.size() == expected.child_count(), "C++ extension struct arity changed");
         for (size_t j = 0; j < fields.size(); ++j) check_output(expected.child(j), fields[j], depth + 1);
+    } else if (physical == 29) {
+        require(b.kind == array_buffer && at<uint64_t>(&b, 96) == expected.array_size(),
+                "C++ extension array stride changed");
+        check_output(expected.child(), b.child(), depth + 1);
     } else {
         Kind kind = physical == 23 ? list : physical == 200 ? strings : standard;
         require(b.kind == kind && at<uint64_t>(&b, 96) == lane_width(physical),
@@ -624,9 +695,16 @@ void pack(const Vector &src, uint64_t i, std::string &out, bool tagged, bool nes
     if (tagged) emit(out, uint8_t(valid));
     else require(valid, "unexpected NULL C++ extension map entry");
     if (!valid) return;
-    if (b.kind == structure) {
+    require(v.type.id() != sqlnull_id, "non-NULL C++ SQLNULL result");
+    if (v.type.id() == enum_id || v.type.id() == variant_id) {
+        auto text = v.type.id() == enum_id ? v.type.enum_label(uint32_t(widen(v, i).lo))
+                                           : encode_variant(b.get(v.type, i));
+        if (nested) emit(out, uint32_t(text.size()));
+        append(out, text.data(), text.size());
+    } else if (b.kind == structure) {
+        if (v.type.id() == union_id) validate_union(b.get(v.type, i).children());
         for (auto &f : b.fields()) pack(f, i, out, true, true);
-    } else if (b.kind == list) {
+    } else if (b.kind == list || b.kind == array_buffer) {
         auto e = b.entry(i);
         emit(out, uint32_t(e.length));
         for (uint64_t j = 0; j < e.length; ++j)
@@ -658,6 +736,7 @@ void store(ib_call &call, ib_vector &out, uint64_t j, const Vector &src, uint64_
     auto &b = *v.buffer;
     out.valid[j] = b.validity().valid(i);
     if (!out.valid[j]) return;
+    require(v.type.id() != sqlnull_id, "non-NULL C++ SQLNULL result");
     if (out.type == IB_VARCHAR || out.type == IB_JSON || out.type == IB_BLOB || out.type == IB_UUID ||
         out.type >= IB_NESTED(0)) {
         auto &r = Result::owner(call);
@@ -707,15 +786,21 @@ Chunk::Chunk(const std::vector<Value> &values, const std::vector<uint64_t> *tags
 }
 
 Chunk::Chunk(const Module &m, const ib_vector *inputs, uint64_t argc, uint64_t n, uint64_t offset, uint64_t constants,
-             const std::vector<LogicalType> *logical)
+             const std::vector<LogicalType> *logical, const std::vector<const Value *> *defaults)
     : impl(std::make_unique<Impl>(n)) {
     require(!logical || logical->size() == argc, "C++ extension input schema mismatch");
     impl->data.count = n;
     for (uint64_t i = 0; i < argc; ++i) {
+        if (defaults && defaults->at(i)) {
+            append_constant(*defaults->at(i));
+            continue;
+        }
         auto &a = inputs[i];
         // Preserve the package's aliases and type parameters. ANY is bound
         // to the concrete input type for each callback.
-        auto &v = impl->add(logical && !is_any((*logical)[i]) ? (*logical)[i] : make_type(m, a.type), a.type);
+        auto declared = logical ? (*logical)[i] : make_type(m, a.type);
+        if (logical && has_any(declared)) declared = bind_any(declared, make_type(m, a.type));
+        auto &v = impl->add(declared, a.type);
         // Constant vectors have logical cardinality n and one physical lane.
         const bool literal = i < 64 && (constants & (uint64_t{1} << i));
         if (literal) v.buffer->set_type(constant);
@@ -787,6 +872,24 @@ void Chunk::append_constant(const Value &value) {
     auto &v = impl->add(value.type, 0);
     v.buffer->set_type(constant);
     v.buffer->set(v.type, 0, value);
+}
+
+void Chunk::expand_last_struct() {
+    auto &columns = impl->data.columns;
+    require(!columns.empty() && columns.back().type.id() == 100, "expected C++ keyword struct");
+    auto n = size();
+    auto parent = columns.back().buffer;
+    auto &fields = parent->fields();
+    for (uint64_t i = 0; i < n; ++i)
+        require(parent->validity().valid(parent->row(i)), "NULL C++ keyword struct");
+    columns.pop_back();
+    impl->schema.pop_back();
+    impl->tags.pop_back();
+    for (auto &field : fields) {
+        columns.push_back(field);
+        impl->schema.push_back(field.type);
+        impl->tags.push_back(0);
+    }
 }
 
 void Chunk::cast(size_t column, const LogicalType &target, Value (*convert)(const Value &, const LogicalType &)) {

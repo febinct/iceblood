@@ -21,8 +21,15 @@ def checks(binary, bridge, root):
     folder.mkdir()
     fixture = folder / "fault.duckdb_extension"
     badinit = folder / "badinit.duckdb_extension"
+    dependency = folder / "borrowed.duckdb_extension"
+    adapter = folder / "borrowed.so"
     build(fixture, "cpp_fault.cpp")
     package(fixture)
+    os.link(fixture, adapter)
+    package(dependency, abi="C_STRUCT_UNSTABLE")
+    result = cli(binary, f"{bridge}=capi:{adapter}={dependency};{fixture}")(
+        "select * from fault_open()", error="invalid C++ extension worker message")
+    assert "released before destroy" in result.stderr, result.stderr
     os.link(fixture, badinit)
     throwing = folder / "throws.duckdb_extension"
     os.link(fixture, throwing)
@@ -47,7 +54,7 @@ def checks(binary, bridge, root):
         raise AssertionError(f"fault host exited with {host.returncode}\n{host.stderr}")
 
 
-def pid(ext, arg=0, expected=None, count=1):
+def pid(ext, arg=0, expected=None, count=1, argc=1):
     fn = ext.functions[0]
     assert fn.name == b"cpp_worker_pid" and not fn.flags & 8
     value, result = c.c_int64(arg), c.c_int64()
@@ -55,7 +62,7 @@ def pid(ext, arg=0, expected=None, count=1):
     src = Vector(2, c.addressof(value), c.pointer(valid))
     out = Vector(2, c.addressof(result), c.pointer(present))
     error = c.create_string_buffer(512)
-    call = Call(count, 1, c.pointer(src), c.addressof(out), None, None, fn.user, c.cast(error, c.c_char_p))
+    call = Call(count, argc, c.pointer(src), c.addressof(out), None, None, fn.user, c.cast(error, c.c_char_p))
     try:
         ok = fn.scalar(c.byref(call))
         if expected:
@@ -122,6 +129,9 @@ def exercise(bridge, fixture, badinit, alone):
                 assert first != second and first > 1 and second > 1
                 # The size check precedes any read from the one-row input.
                 pid(survivor, expected="cannot encode", count=1 << 30)
+                assert pid(survivor) == first
+                # The worker declines a well-framed call with a missing argument.
+                pid(survivor, expected="extension argument count mismatch", argc=0)
                 assert pid(survivor) == first
                 pid(survivor, -2, "fault fixture declined request")
                 assert pid(survivor) == first

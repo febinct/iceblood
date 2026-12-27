@@ -88,6 +88,19 @@ HTTPFS_NESTED = ("select len(current_setting('s3_url_scheme_aliases')) as aliase
                  "current_setting('s3_url_scheme_aliases')[2] as second_alias, "
                  "current_setting('extra_http_headers')['a'] as header_value")
 MORE_SQL = {
+    "sqlite_scanner": (
+        "attach '@dir/one.sqlite' as store (type sqlite, read_only); "
+        "select a.n from store.inventory a join store.inventory b on a.n = b.n",
+    ),
+    "excel": (
+        "copy (select i as n, 'abc' as title from range(2051) t(i)) to '@dir/out.xlsx' "
+        "(format xlsx, header true, sheet 'Sheet1'); "
+        "select count(*) as rows_written, sum(n) as total from read_xlsx('@dir/out.xlsx', header=true)",
+    ),
+    "tpch": (
+        "create temp table lineitem as select 100::double as l_extendedprice, 0.06 as l_discount, "
+        "date '1994-01-02' as l_shipdate, 5 as l_quantity; pragma tpch(6)",
+    ),
     "azure": (
         "set azure_context_caching = false; set azure_read_transfer_concurrency = '1.5'; "
         "select current_setting('azure_context_caching') as caching, current_setting('azure_read_buffer_size') as bytes, "
@@ -242,6 +255,9 @@ def reference(path, dependencies):
                         ast, = db.execute("select json_serialize_sql('select 7')").fetchone()
                         sql = sql.replace("@statement", quote(ast))
                     result["expected"][original] = [sql, db.execute(sql).fetchall()]
+                    if path.stem == "excel" and original in MORE_SQL[path.stem]:
+                        # The adapter must create its own file before reading it.
+                        (root / "out.xlsx").unlink()
                 except duckdb.Error as error:
                     result["errors"].append(["reference", sql, str(error)])
             for original, message in REJECTIONS.get(path.stem, ()):
@@ -354,7 +370,9 @@ def check(args, source, root, result):
             if p.returncode:
                 result["errors"].append([sql, p.returncode, p.stderr[-1024:]])
                 continue
-            rows = [list(row.values()) for row in json.loads(p.stdout)]
+            # A setup statement can produce its own count before the query.
+            from cpp_community import last_result
+            rows = last_result(p.stdout)
             if json.dumps(rows) != json.dumps(wanted):
                 result["errors"].append([sql, {"expected": wanted, "actual": rows}])
                 continue

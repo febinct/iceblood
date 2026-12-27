@@ -1,4 +1,5 @@
 #include "transactions.hpp"
+#include "storage.hpp"
 #include "catalog.hpp"
 #include "client_services.hpp"
 #include <atomic>
@@ -114,6 +115,97 @@ struct Session {
         meta.used.emplace(at<std::string>(attachment.get(), 32), attachment.get());
     }
 };
+}
+
+// The catalog owns its TransactionManager. One read-only snapshot covers
+// all catalog access, describes and cursors of a statement on this database.
+namespace {
+// Prefix of DatabaseManager, shared with catalog.cpp. Some connectors
+// enumerate the manager's databases instead of consulting the client map.
+struct Databases {
+    void *db;
+    Shared system;
+    std::mutex lock;
+    Names<Shared> attachments;
+};
+static_assert(offsetof(Databases, lock) == 24 && offsetof(Databases, attachments) == 72);
+
+struct Read {
+    Shared db;
+    MetaTransaction &meta;
+    void *manager;
+    Transaction *tx = nullptr;
+    std::string name;
+    Names<void *>::node_type previous;
+    References<Shared>::node_type owner;
+    Databases &databases;
+    Shared shadow;
+
+    Read(const Shared &db, MetaTransaction &meta, Databases &databases)
+        : db(db), meta(meta), manager(at<void *>(db.get(), 400)), name(at<std::string>(db.get(), 32)),
+          databases(databases) {}
+    void expose() {
+        // DatabaseManager::GetDatabase(client, name) checks the transaction
+        // first. Resolve both borrowed and owning lookups to the provider,
+        // retaining the generic host catalog until its client is restored.
+        std::scoped_lock guard(meta.reference_lock, databases.lock);
+        previous = meta.used.extract(name);
+        if (previous) owner = meta.referenced.extract(previous.mapped());
+        meta.referenced.emplace(db.get(), db);
+        meta.used.emplace(name, db.get());
+        auto inserted = databases.attachments.emplace(name, db);
+        if (!inserted.second) shadow = std::exchange(inserted.first->second, db);
+    }
+    void finish() {
+        if (!tx) return;
+        auto *current = std::exchange(tx, nullptr);
+        meta.transactions.erase(db.get());
+        if (!meta.opened.empty() && meta.opened.back() == db.get()) meta.opened.pop_back();
+        try {
+            at<void (*)(void *, Transaction *)>(at<void *>(manager), 32)(manager, current);
+        } catch (...) {
+            at<Validity>(db.get(), 280).invalid.store(true);
+            throw;
+        }
+    }
+    ~Read() {
+        // Preserve the original exception if rollback itself fails on unwind.
+        try { finish(); } catch (...) {}
+        std::scoped_lock guard(meta.reference_lock, databases.lock);
+        // A later client may already have replaced the catalog snapshot.
+        // Restore only our own binding, including if StartTransaction threw.
+        auto current = databases.attachments.find(name);
+        if (current != databases.attachments.end() && current->second == db) {
+            if (shadow) current->second = std::move(shadow);
+            else databases.attachments.erase(current);
+        }
+        meta.used.erase(name);
+        meta.referenced.erase(db.get());
+        if (owner) meta.referenced.insert(std::move(owner));
+        if (previous) meta.used.insert(std::move(previous));
+    }
+};
+}
+
+void finish_storage_transaction(const Shared &read) {
+    if (read) at<Read>(read.get()).finish();
+}
+
+std::shared_ptr<void> storage_transaction(Module &m, void *client, const Shared &db) {
+    auto *meta = at<MetaTransaction *>(client, m.version == "v2.0.0" ? 576 : 600);
+    if (!meta || meta->transactions.count(db.get()) || at<Validity>(db.get(), 280).invalid)
+        throw std::runtime_error("invalid C++ storage transaction");
+    auto *databases = at<Databases *>(m.db, m.version == "v2.0.0" ? 1656 : 1712);
+    auto read = std::make_shared<Read>(db, *meta, *databases);
+    read->expose();
+    using Start = Transaction *(*)(void *, void *);
+    read->tx = at<Start>(at<void *>(read->manager), 16)(read->manager, client);
+    if (!read->tx || !read->tx->read_only_flag)
+        throw std::runtime_error("storage extension requires a read-only transaction");
+    read->tx->query = meta->query.load();
+    meta->transactions.emplace(db.get(), Reference{0, read->tx});
+    meta->opened.push_back(db.get());
+    return read;
 }
 
 std::shared_ptr<void> make_transaction_manager(void *system) {

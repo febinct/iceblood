@@ -1,0 +1,68 @@
+"""Drive parser registration, planning, overrides and grammar callbacks through the worker."""
+
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from check import cli
+from check_cpp import build, package
+from host_query import script
+
+
+def checks(run):
+    run("SELECT 7", [(7,)])
+    run("YieldNum /* ignore */ As \"a\" 'B''c' 40", [(42,)])
+    run("YieldNum As \"a\" 'B''c' 0", error="NOTHING results are unsupported")
+    run("YieldNum As \"a\" 'B''c' 1", error="CHANGED_ROWS results are unsupported")
+    run("claim_all", error="consumed too many tokens")
+    run("claim_one trailing", error="unconsumed tokens")
+    run("fail_here x", error="bad extension argument")
+    run("select * from __ib_statement_syntaxfixture(1::bigint)", error="expired parser extension")
+    run("set allow_parser_override_extension='fallback'; magic", [(43,)])
+    run("set allow_parser_override_extension='fallback'; SELECT 7", [(7,)])
+    run("set allow_parser_override_extension='strict'; SELECT 7", error="rejected by override")
+    run("set allow_parser_override_extension='invalid'", error="DEFAULT, FALLBACK or STRICT")
+    run("set current_dialect='alternate'; dialect_magic", [(43,)])
+    run("set current_dialect='other'", error="SQL dialect is not installed")
+    prefix = "set active_grammar_extensions=['stages']; "
+    run(prefix + "select 21 as x |> where x > 1 |> select x*2 as answer", [(42,)])
+    run(prefix + "select '|>' as x |> select x", [("|>",)])
+    run(prefix + "select 1 |>", error="missing query pipeline stage")
+    run("set active_grammar_extensions=['missing']", error="unknown grammar extension")
+
+
+def multiple(binary, bridge, fixture, second):
+    first_plugin = f"{bridge}={fixture}"
+    next_plugin = f"{bridge}={second}"
+    run = cli(binary, first_plugin, next_plugin)
+    run("select count(*) from duckdb_settings() where name in "
+        "('allow_parser_override_extension', 'current_dialect', 'active_grammar_extensions')", [(3,)])
+    run("set allow_parser_override_extension='strict'; SELECT 7", [(43,)])
+    run("set allow_parser_override_extension='strict'; SELECT 8", error="rejected by override")
+    run("set current_dialect='second_dialect'; dialect_magic", [(43,)])
+    run("set active_grammar_extensions=['second_stages']; select 4 as x |> select x+5", [(9,)])
+    run("set active_grammar_extensions=['stages','second_stages']", error="spanning multiple workers")
+    for plugin, options in [(next_plugin, ("--extension", first_plugin)), (f"{first_plugin};{second}", ())]:
+        script(binary, plugin, [
+            "next_num", "YieldNum As \"a\" 'B''c' 40", "next_num",
+            "set global allow_parser_override_extension='strict'",
+            "set session allow_parser_override_extension='fallback'", "SELECT 8 AS id",
+            "reset session allow_parser_override_extension", "second_magic",
+            "reset global allow_parser_override_extension",
+            "select current_setting('allow_parser_override_extension') as id",
+        ], [(51,), (42,), (52,), (8,), (43,), ("DEFAULT",)], options=options)
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as tmp:
+        binary = Path(tmp).resolve() / "syntaxfixture.so"
+        build(binary, "cpp_syntax_fixture.cpp")
+        for patch in (0, 1):
+            fixture = binary.with_name("syntaxfixture.duckdb_extension")
+            fixture.write_bytes(binary.read_bytes())
+            package(fixture, version=f"v2.0.{patch}")
+            bridge = Path(sys.argv[2]).resolve()
+            checks(cli(sys.argv[1], f"{bridge}={fixture}"))
+            second = binary.with_name("syntaxsecond.duckdb_extension")
+            second.write_bytes(fixture.read_bytes())
+            multiple(sys.argv[1], bridge, fixture, second)

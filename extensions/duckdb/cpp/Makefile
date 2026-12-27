@@ -7,7 +7,8 @@ CXXFLAGS ?= -O2 -Wall -Wextra
 FLAGS = $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fPIC -fvisibility=hidden -fno-strict-aliasing -I$(ROOT)/include -I.. -I. -I$(OBJ)
 BACKEND = $(addprefix $(OBJ)/,module.o loader.o catalog.o registration.o context.o types.o \
     vectors.o scalar.o aggregates.o tables.o constants.o engine_services.o config_services.o client_services.o \
-    filesystem.o file_io.o paths.o glob.o transactions.o loaded.o aliases.o connection.o casts.o http.o parser.o resources.o settings.o csv.o)
+    filesystem.o file_io.o paths.o glob.o transactions.o loaded.o aliases.o connection.o casts.o http.o parser.o resources.o settings.o csv.o \
+    hooks.o logging.o secrets.o macros.o storage.o planning.o syntax.o variant.o copy.o pragma.o replacement.o custom_cast.o)
 TESTS = $(ROOT)/tests/extensions
 ENGINE = $(ROOT)/pkg/engine
 .PHONY: all check layout
@@ -37,11 +38,14 @@ $(OBJ)/builtins.inc: builtins.awk $(addprefix $(ENGINE)/,function_names.blood su
 $(OBJ)/test-%: $(TESTS)/cpp_%.cpp $(BACKEND) $(OBJ)/wire.o
 	$(CXX) $(FLAGS) $^ $(LDFLAGS) -ldl -pthread -o "$@"
 
-UNITS = settings registration parser resources types context wire aggregates vectors catalog constants filesystem services glob transactions loaded aliases
+UNITS = ucast ucopy ulogs umacro utypes settings registration parser resources types context wire aggregates vectors catalog constants filesystem services glob transactions loaded aliases
 check: all $(OBJ)/test-http $(addprefix $(OBJ)/test-,$(UNITS))
 	@set -e; for test in $(UNITS); do "$(OBJ)/test-$$test"; done
 	python3 -B $(TESTS)/cpp_http.py "$(OBJ)/test-http"
 	python3 -B $(TESTS)/check_cpp.py "$(ICEBLOOD)" "$(OUT)/duckcpp.so"
+	python3 -B $(TESTS)/cpp_usecrets.py "$(ICEBLOOD)" "$(OUT)/duckcpp.so"
+	python3 -B $(TESTS)/cpp_ustorage.py "$(ICEBLOOD)" "$(OUT)/duckcpp.so"
+	python3 -B $(TESTS)/cpp_uparse.py "$(ICEBLOOD)" "$(OUT)/duckcpp.so"
 
 layout:
 	mkdir -p "$(OBJ)"

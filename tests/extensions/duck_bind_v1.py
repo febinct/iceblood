@@ -7,6 +7,12 @@ from check_v1 import package
 
 
 def queries(run):
+    many = ", ".join(str(i) for i in range(40))
+    run(f"select stable_arity('x') as a, stable_arity(1, 'x', [1,2]) as b, stable_arity({many}) as c", [(1, 3, 40)])
+    run("select stable_json('[1,2]'::json)::varchar", [("[1,2]",)])
+    run("select 4::bigint::stable_offset as a, try_cast(4::bigint as stable_offset) as b, "
+        "try_cast((-1)::bigint as stable_offset) is null as rejected", [(5, 6, True)])
+    run("select (-1)::bigint::stable_offset", error="negative offset")
     run("select stable_bound(i, 10::bigint) as plus_ten, stable_bound(i, -2::bigint) as minus_two from range(3) t(i) order by i",
         [(10, -2), (11, -1), (12, 0)])
     run("select stable_bound(null::bigint, null::bigint)", [(42,)])

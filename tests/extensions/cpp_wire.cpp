@@ -138,6 +138,155 @@ void settings() {
     rejects([&] { validate_arguments(request, fn, decoded.base); });
 }
 
+void private_callbacks() {
+    Pair p;
+    const uint64_t strings[]{IB_VARCHAR, IB_VARCHAR, IB_VARCHAR};
+    auto callback = [](ib_call *) -> int32_t { return 1; };
+    ib_function functions[]{
+        {"syntax", IB_HOOK, 3, strings, IB_VARCHAR, 0, &p, callback, 0, nullptr, nullptr, nullptr, nullptr, nullptr},
+        {"paths", IB_REPLACEMENT, 1, strings, IB_VARCHAR, IB_REPLACEMENT_PATH, &p, callback, 0,
+         nullptr, nullptr, nullptr, nullptr, nullptr},
+        {"cast___0", IB_CAST, 1, strings, IB_INTEGER, IB_VOLATILE, &p, callback, 0,
+         nullptr, nullptr, nullptr, nullptr, nullptr},
+        {"fmt", IB_COPY, 0, nullptr, 0, 0, &p, nullptr, 8, callback, callback, nullptr, callback, callback}
+    };
+    ib_extension module{IB_ABI_V1, sizeof(module), "test", "1", 4, functions, nullptr, nullptr};
+    auto load = [&] { send_load(p.fd[0], {}, &module); };
+    functions[0].argc = 2;
+    rejects(load);
+    functions[0].argc = 3;
+    functions[1].state_size = 8;
+    rejects(load);
+    functions[1].state_size = 0;
+    functions[2].result = IB_ANY;
+    rejects(load);
+    functions[2].result = IB_INTEGER;
+    functions[3].destroy = nullptr;
+    rejects(load);
+    functions[3].destroy = callback;
+    load();
+    Storage storage;
+    ib_extension_with_types decoded{};
+    std::vector<uint64_t> callbacks;
+    std::string error;
+    receive_load(p.fd[1], error, decoded, callbacks, storage);
+    assert(error.empty() && decoded.base.count == 4);
+    assert(callbacks[3] == (bit(Op::Init) | bit(Op::Update) | bit(Op::Finalize) | bit(Op::Destroy)));
+    uint8_t valid = 1;
+    ib_string text{"x\0y", 3};
+    ib_vector arg{IB_VARCHAR, &text, &valid};
+    ib_vector args[]{arg, arg, arg};
+    for (size_t i = 0; i < 3; ++i) {
+        const auto &fn = decoded.base.functions[i];
+        assert(!fn.user && !fn.state_size && callbacks[i] == bit(Op::Scalar));
+        assert(fn.kind == functions[i].kind && fn.flags == functions[i].flags);
+        send_request(p.fd[0], Request{Op::Scalar, i, 0, 0, 1, fn.argc, args});
+        Storage frame;
+        Request r;
+        if (!receive_request(p.fd[1], r, frame)) throw std::runtime_error("unexpected EOF");
+        validate_arguments(r, fn, decoded.base);
+        auto &value = *static_cast<const ib_string *>(r.args[0].data);
+        assert(value.size == 3 && !std::memcmp(value.data, text.data, 3));
+        if (fn.kind == IB_CAST) continue;
+        *r.args[fn.argc - 1].valid = 0;
+        rejects([&] { validate_arguments(r, fn, decoded.base); });
+    }
+}
+
+void copy_frames() {
+    Pair p;
+    ib_function fn{};
+    fn.kind = IB_COPY;
+    ib_extension module{};
+    {
+        ib_field child{nullptr, IB_BIGINT}, col{"items", IB_NESTED(0)};
+        ib_nested_type list{IB_LIST, 1, &child};
+        ib_field options[]{{"bias", IB_INTEGER}, {"marker", IB_VARCHAR}};
+        int64_t n = 7;
+        ib_string text{"yes", 3};
+        uint8_t valid = 1;
+        ib_vector values[]{{IB_INTEGER, &n, &valid}, {IB_VARCHAR, &text, &valid}};
+        ib_copy copy{"path with spaces", 1, {1, &col, 1, &list}, 2, options, values};
+        Request open{Op::Init};
+        open.copy = &copy;
+        send_request(p.fd[0], open);
+        auto encode_open = [&] { encode(open); };
+        options[0].name = "marker";
+        rejects(encode_open);
+        options[0].name = "bias";
+        values[0].type = IB_DOUBLE;
+        rejects(encode_open);
+        values[0].type = IB_INTEGER;
+        child.type = IB_NESTED(0);
+        rejects(encode_open);
+        child.type = IB_BIGINT;
+        copy.from = 2;
+        rejects(encode_open);
+    }
+    Request r;
+    Storage frame;
+    if (!receive_request(p.fd[1], r, frame)) throw std::runtime_error("unexpected EOF");
+    validate_arguments(r, fn, module);
+    const auto &c = *r.copy;
+    assert(c.from == 1 && !std::strcmp(c.path, "path with spaces") && c.schema.count == 1);
+    assert(c.schema.columns->type == IB_NESTED(0) && c.schema.types->fields->type == IB_BIGINT);
+    assert(c.option_count == 2 && *static_cast<const int64_t *>(c.values[0].data) == 7);
+    assert(!std::strcmp(c.options[1].name, "marker"));
+    const auto &value = *static_cast<const ib_string *>(c.values[1].data);
+    assert(value.size == 3 && !std::memcmp(value.data, "yes", 3));
+    r.op = Op::Update;
+    rejects([&] { validate_arguments(r, fn, module); });
+    std::vector<ib_field> fields(1024, {"i", IB_INTEGER});
+    auto args = frame.allocate(fields.data(), fields.size(), 1);
+    send_request(p.fd[0], Request{Op::Update, 0, 8, 0, 1, fields.size(), args});
+    Storage batch;
+    if (!receive_request(p.fd[1], r, batch)) throw std::runtime_error("unexpected EOF");
+    validate_arguments(r, fn, module);
+    assert(!r.copy && r.argc == 1024 && !*r.args[1023].valid);
+    r.count = 2049;
+    rejects([&] { validate_arguments(r, fn, module); });
+    r.argc = 1025;
+    rejects([&] { encode(r); });
+}
+
+void variadic_parameters() {
+    Pair p;
+    const uint64_t types[]{IB_INTEGER, IB_DOUBLE, IB_VARCHAR};
+    const char *names[]{"first", nullptr, "label"};
+    ib_table_with_options params{{2, names, &p, 4}, 4};
+    ib_function fn{"test", IB_SCALAR, 3, types, IB_INTEGER, IB_PARAMETERS | IB_VARIADIC | IB_CONSTANT_ARGUMENTS,
+                   &params, [](ib_call *) -> int32_t { return 1; }, 0, nullptr, nullptr, nullptr, nullptr, nullptr};
+    ib_extension module{IB_ABI_V1, sizeof(module), "test", "1", 1, &fn, nullptr, nullptr};
+    send_load(p.fd[0], {}, &module);
+    Storage storage;
+    std::vector<uint64_t> callbacks;
+    ib_extension_with_types decoded{};
+    std::string error;
+    receive_load(p.fd[1], error, decoded, callbacks, storage);
+    const auto &f = decoded.base.functions[0];
+    auto &params_out = *static_cast<const ib_table_with_options *>(f.user);
+    assert(params_out.options == 4 && !params_out.base.user && !std::strcmp(params_out.base.names[2], "label"));
+    for (size_t n : {2, 4, 64}) {
+        std::vector<ib_field> columns(n, {nullptr, IB_DOUBLE});
+        columns.front().type = IB_INTEGER;
+        columns.back().type = IB_VARCHAR;
+        auto args = storage.allocate(columns.data(), n, 1);
+        Request call{Op::Scalar, 0, 0, 1, 1, n, args};
+        call.present = (uint64_t{1} << (n - 1)) - 1;
+        send_request(p.fd[0], call);
+        Request r;
+        Storage frame;
+        if (!receive_request(p.fd[1], r, frame)) throw std::runtime_error("unexpected EOF");
+        validate_arguments(r, f, decoded.base);
+        assert(r.other == 1 && r.present == call.present);
+        r.present &= ~uint64_t{1};
+        rejects([&] { validate_arguments(r, f, decoded.base); });
+        r.present = call.present;
+        args[n - 1].type = IB_DOUBLE;
+        rejects([&] { validate_arguments(call, f, decoded.base); });
+    }
+}
+
 static bool variable(uint64_t type) {
     return type == IB_VARCHAR || type == IB_JSON || type == IB_UUID || type == IB_BLOB || type == IB_NESTED(1023);
 }
@@ -672,6 +821,9 @@ void failures() {
 int main() {
     descriptor();
     settings();
+    private_callbacks();
+    copy_frames();
+    variadic_parameters();
     vectors();
     supplemental();
     catalogs();

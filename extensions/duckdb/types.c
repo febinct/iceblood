@@ -113,6 +113,7 @@ logical *ib_alias(logical *base, const duckdb_v2_str *name) {
     logical *t = ib_leaf(0);
     if (!t) return NULL;
     t->kind = base->kind;
+    t->stride = base->stride;
     t->nodes = base->nodes;
     t->depth = base->depth;
     t->alias = copy_name(name);
@@ -151,7 +152,7 @@ static DUCKDB_V2_ERROR factory_create_type_with_alias(factory_handle factory, ty
 
 bool ib_same_storage(const logical *a, const logical *b) {
     if (a == b) return true;
-    if (!a || !b || a->kind != b->kind || a->count != b->count) return false;
+    if (!a || !b || a->kind != b->kind || a->count != b->count || a->stride != b->stride) return false;
     if (strcmp(a->crs ? a->crs : "", b->crs ? b->crs : "")) return false;
     for (idx_t i = 0; i < a->count; ++i) {
         if (a->kind == IB_STRUCT && strcasecmp(a->fields[i].name, b->fields[i].name)) return false;
@@ -288,12 +289,13 @@ static DUCKDB_V2_ERROR logical_type_is_equal(type_handle a, type_handle b, bool 
 static DUCKDB_V2_ERROR logical_type_get_id(type_handle type, DUCKDB_V2_LOGICAL_TYPE_ID *id, error_handle *err) {
     if (!type || !id) return ib_duck_error(err, "invalid type or type id");
     uint64_t k = ib_logical(type)->kind;
-    *id = ib_decimal(k) ? ID(DECIMAL) : kinds[k].id;
+    *id = ib_logical(type)->stride ? ID(ARRAY) : ib_decimal(k) ? ID(DECIMAL) : kinds[k].id;
     return OK;
 }
 
 static const char *type_name(const logical *t) {
     if (t->alias) return t->alias;
+    if (t->stride) return "ARRAY";
     return ib_decimal(t->kind) ? "DECIMAL" : kinds[t->kind].name;
 }
 
@@ -307,7 +309,7 @@ static DUCKDB_V2_ERROR logical_type_get_name(type_handle type, duckdb_v2_identif
 static DUCKDB_V2_ERROR logical_type_get_param_count(type_handle type, idx_t *count, error_handle *err) {
     if (!type || !count) return ib_duck_error(err, "invalid type or parameter count");
     logical *t = ib_logical(type);
-    *count = ib_decimal(t->kind) ? 2 : t->crs ? 1 : t->count;
+    *count = (t->stride || ib_decimal(t->kind)) ? 2 : t->crs ? 1 : t->count;
     return OK;
 }
 
@@ -332,6 +334,13 @@ static DUCKDB_V2_ERROR factory_create_type_from_id(factory_handle factory, DUCKD
         uint8_t width, scale;
         if (ib_decimal_param(values[0], &width) && ib_decimal_param(values[1], &scale) && IB_DECIMAL(width, scale))
             t = ib_leaf(IB_DECIMAL(width, scale));
+    } else if (id == ID(ARRAY) && count == 2 && (!names || (!names[0].len && !names[1].len))) {
+        logical *child = ib_type_payload(values[0]);
+        idx_t stride;
+        if (ib_array_param(values[1], &stride)) {
+            t = ib_composite(IB_LIST, 1, NULL, &child);
+            if (t) t->stride = stride;
+        }
     } else if (kind >= IB_LIST && count && count < 4096) {
         logical **children = calloc(count, sizeof(*children));
         if (!children) return ib_duck_fail(err, DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, "cannot allocate type");
@@ -506,7 +515,14 @@ static logical *parse_type(parser *p, unsigned depth) {
         }
     }
     while (t && take(p, '[')) {
-        logical *list = take(p, ']') ? ib_composite(IB_LIST, 1, NULL, &t) : NULL;
+        spaces(p);
+        unsigned stride = 0;
+        bool fixed = p->p < p->end && isdigit((unsigned char)*p->p);
+        while (p->p < p->end && isdigit((unsigned char)*p->p) && stride <= 100000)
+            stride = 10 * stride + (*p->p++ - '0');
+        bool valid = !fixed || (stride && stride <= 100000);
+        logical *list = valid && take(p, ']') ? ib_composite(IB_LIST, 1, NULL, &t) : NULL;
+        if (list) list->stride = stride;
         ib_release(t);
         t = list;
     }
@@ -610,6 +626,8 @@ static DUCKDB_V2_ERROR factory_create_type_from_name(factory_handle factory, qna
     if (!strcasecmp(text->ptr, "geometry"))
         return factory_create_type_from_id(factory, ID(GEOMETRY), names, values, count, out, err);
     const char *part = text->ptr;
+    if (!strcasecmp(part, "array"))
+        return factory_create_type_from_id(factory, ID(ARRAY), names, values, count, out, err);
     if (!strcasecmp(part, "decimal") || !strcasecmp(part, "numeric"))
         return factory_create_type_from_id(factory, ID(DECIMAL), names, values, count, out, err);
     for (size_t i = IB_LIST; i <= IB_MAP; ++i) {
@@ -631,7 +649,11 @@ static void render(text_buffer *b, const logical *t) {
     if (t->alias) { append(b, t->alias); return; }
     if (t->kind == IB_LIST) {
         render(b, t->fields[0].child);
-        append(b, "[]");
+        if (t->stride) {
+            char size[24];
+            snprintf(size, sizeof(size), "[%u]", (unsigned)t->stride);
+            append(b, size);
+        } else append(b, "[]");
         return;
     }
     append(b, type_name(t));

@@ -129,8 +129,12 @@ void ib_duck_destroy_type(duckdb_logical_type *handle) {
     free(type);
 }
 
+const char *ib_duck_type_name(duckdb_logical_type handle) {
+    return info(handle) ? info(handle)->alias : NULL;
+}
+
 char *ib_duck_alias(duckdb_logical_type handle) {
-    const char *alias = info(handle) ? info(handle)->alias : NULL;
+    const char *alias = ib_duck_type_name(handle);
     return alias ? copy_bytes(alias, strlen(alias)) : NULL;
 }
 
@@ -208,7 +212,7 @@ static duckdb_logical_type list_type(duckdb_logical_type child) {
 }
 
 static duckdb_logical_type array_type(duckdb_logical_type child, idx_t size) {
-    return size ? nested(DUCKDB_TYPE_ARRAY, &child, NULL, 1, size) : NULL;
+    return size && size <= 100000 ? nested(DUCKDB_TYPE_ARRAY, &child, NULL, 1, size) : NULL;
 }
 
 static duckdb_logical_type map_type(duckdb_logical_type key, duckdb_logical_type value) {
@@ -265,11 +269,12 @@ bool ib_duck_equal(duckdb_logical_type a, duckdb_logical_type b) {
 
 uint64_t ib_duck_exact_tag(ib_registry *registry, duckdb_logical_type handle) {
     logical *type = info(handle);
-    if (!type || type->alias) return 0;
+    if (!type) return 0;
+    if (type->id == DUCKDB_TYPE_VARCHAR && type->alias && !strcasecmp(type->alias, "JSON")) return IB_JSON;
     uint64_t kind;
     switch (type->id) {
     case DUCKDB_TYPE_DECIMAL: return IB_DECIMAL(type->width, type->scale);
-    case DUCKDB_TYPE_LIST: kind = IB_LIST; break;
+    case DUCKDB_TYPE_ARRAY: case DUCKDB_TYPE_LIST: kind = IB_LIST; break;
     case DUCKDB_TYPE_STRUCT: kind = IB_STRUCT; break;
     case DUCKDB_TYPE_MAP: kind = IB_MAP; break;
     default: return ib_duck_exact_leaf(type->id);
@@ -289,7 +294,7 @@ done:
 }
 
 uint64_t ib_duck_tag(ib_registry *registry, duckdb_logical_type type) {
-    if (!info(type) || info(type)->alias) return 0;
+    if (!info(type) || info(type)->alias) return ib_duck_exact_tag(registry, type);
     uint64_t tag = ib_duck_map(info(type)->id);
     return tag ? tag : ib_duck_exact_tag(registry, type);
 }
@@ -365,7 +370,7 @@ static duckdb_logical_type list_child(duckdb_logical_type t) { return child_type
 static duckdb_logical_type array_child(duckdb_logical_type t) { return child_type(t, DUCKDB_TYPE_ARRAY, 0); }
 static duckdb_logical_type map_key(duckdb_logical_type t) { return child_type(t, DUCKDB_TYPE_MAP, 0); }
 static duckdb_logical_type map_value(duckdb_logical_type t) { return child_type(t, DUCKDB_TYPE_MAP, 1); }
-static idx_t array_size(duckdb_logical_type t) { return ib_duck_type_id(t) == DUCKDB_TYPE_ARRAY ? info(t)->size : 0; }
+idx_t ib_duck_array_size(duckdb_logical_type t) { return ib_duck_type_id(t) == DUCKDB_TYPE_ARRAY ? info(t)->size : 0; }
 static idx_t struct_count(duckdb_logical_type t) { return member_count(t, DUCKDB_TYPE_STRUCT); }
 static idx_t union_count(duckdb_logical_type t) { return member_count(t, DUCKDB_TYPE_UNION); }
 static uint32_t enum_count(duckdb_logical_type t) { return (uint32_t)member_count(t, DUCKDB_TYPE_ENUM); }
@@ -587,7 +592,7 @@ static int compare_key(const value *a, const value *b) {
     if (a->null || b->null) return a->null - b->null;
 #define CMP(x, y) (((x) > (y)) - ((x) < (y)))
     switch (ib_duck_type_id(a->type)) {
-    case DUCKDB_TYPE_STRUCT: case DUCKDB_TYPE_LIST: case DUCKDB_TYPE_MAP:
+    case DUCKDB_TYPE_STRUCT: case DUCKDB_TYPE_ARRAY: case DUCKDB_TYPE_LIST: case DUCKDB_TYPE_MAP:
         for (idx_t i = 0; i < a->count && i < b->count; ++i) {
             int cmp = compare_key(&a->children[i], &b->children[i]);
             if (cmp) return cmp;
@@ -657,6 +662,10 @@ fail:
 
 static duckdb_value create_list_value(duckdb_logical_type child, duckdb_value *values, idx_t count) {
     return nested_value(list_type(child), values, NULL, count);
+}
+
+static duckdb_value create_array_value(duckdb_logical_type child, duckdb_value *values, idx_t count) {
+    return nested_value(array_type(child, count), values, NULL, count);
 }
 
 static duckdb_value create_struct_value(duckdb_logical_type type, duckdb_value *values) {
@@ -1147,9 +1156,10 @@ static bool bind_bytes(value *v, const char *data, size_t size) {
 
 static bool bind_packed(value *v, ib_reader *r, size_t *left) {
     duckdb_type id = ib_duck_type_id(v->type);
-    if (id == DUCKDB_TYPE_LIST || id == DUCKDB_TYPE_MAP || id == DUCKDB_TYPE_STRUCT) {
+    if (id == DUCKDB_TYPE_LIST || id == DUCKDB_TYPE_ARRAY || id == DUCKDB_TYPE_MAP || id == DUCKDB_TYPE_STRUCT) {
         uint32_t count = 1;
         if (id != DUCKDB_TYPE_STRUCT && !ib_read_u32(r, &count)) return false;
+        if (id == DUCKDB_TYPE_ARRAY && count != ib_duck_array_size(v->type)) return false;
         idx_t n = count * ib_duck_members(v->type);
         if (n > r->size - r->at || n > *left / sizeof(value) || !add_children(v, n)) return false;
         *left -= n * sizeof(value);
@@ -1202,7 +1212,7 @@ static bool bind_slot(value *v, const ib_vector *arg) {
         ib_reader r = {(const uint8_t *)bytes.data, bytes.size, 0};
         return bind_packed(v, &r, &left) && r.at == r.size;
     }
-    if (arg->type == IB_VARCHAR || arg->type == IB_BLOB || arg->type == IB_UUID) {
+    if (arg->type == IB_VARCHAR || arg->type == IB_JSON || arg->type == IB_BLOB || arg->type == IB_UUID) {
         ib_string bytes = *(const ib_string *)arg->data;
         return bind_bytes(v, bytes.data, bytes.size);
     }
@@ -1217,6 +1227,17 @@ static bool bind_slot(value *v, const ib_vector *arg) {
     return bind_number(v, x.lo, x.hi);
 }
 
+static duckdb_value read_slot(duckdb_logical_type type, const ib_vector *arg) {
+    value *v = new_value(type);
+    if (!v) return NULL;
+    duckdb_value result = &v->handle;
+    if (!bind_slot(v, arg)) {
+        ib_duck_error("invalid or out-of-range DuckDB function argument");
+        ib_duck_destroy_value(&result);
+    }
+    return result;
+}
+
 duckdb_value ib_duck_value(const ib_registry *registry, const ib_vector *arg, duckdb_type expected) {
     if (!arg || !arg->valid) return NULL;
     uint64_t carrier = ib_duck_exact_leaf(expected);
@@ -1226,14 +1247,36 @@ duckdb_value ib_duck_value(const ib_registry *registry, const ib_vector *arg, du
         ib_duck_destroy_type(&type);
         return NULL;
     }
-    value *v = new_value(type);
-    if (!v) return NULL;
-    duckdb_value result = &v->handle;
-    if (!bind_slot(v, arg)) {
-        ib_duck_error("invalid or out-of-range DuckDB function argument");
-        ib_duck_destroy_value(&result);
-    }
-    return result;
+    return read_slot(type, arg);
+}
+
+/* The frozen signature carries aliases and physical widths. ANY instead
+   takes its concrete logical type from the host's per-call shape table. */
+duckdb_logical_type ib_duck_argument(const ib_call *call, idx_t index) {
+    ib_duck_function *fn = call->user;
+    idx_t slot = index;
+    if (slot >= fn->desc.argc && (fn->desc.flags & IB_VARIADIC)) slot = fn->desc.argc - 1;
+    if (slot >= fn->desc.argc || index >= call->argc) return NULL;
+    uint64_t tag = call->args[index].type;
+    if (fn->desc.args[slot] != IB_ANY)
+        return fn->desc.args[slot] == tag ? ib_duck_retain_type(fn->args[slot]) : NULL;
+    const ib_registry *r = fn->registry;
+    if (tag < IB_NESTED(0) + r->count) return ib_duck_logical(r, tag);
+    const ib_call_with_types *frame = (const ib_call_with_types *)call;
+    if (!frame->types || frame->type_count > 1024 - r->count) return NULL;
+    ib_nested_type types[1024];
+    memcpy(types, r->types, r->count * sizeof(*types));
+    memcpy(types + r->count, frame->types, frame->type_count * sizeof(*types));
+    return logical_from(types, r->count + frame->type_count, tag, 0);
+}
+
+duckdb_value ib_duck_bound_value(const ib_call *call, idx_t index, bool constant) {
+    duckdb_logical_type type = ib_duck_argument(call, index);
+    if (!type) return NULL;
+    ib_vector arg = call->args[index];
+    uint8_t absent = 0;
+    if (!constant) arg.valid = &absent;
+    return read_slot(type, &arg);
 }
 
 static char *format_integer(u128 magnitude, bool negative, unsigned scale) {
@@ -1488,7 +1531,7 @@ void ib_duck_types_api(duckdb_ext_api_v1 *api) {
     api->duckdb_create_decimal_type = decimal_type;
     api->duckdb_list_type_child_type = list_child;
     api->duckdb_array_type_child_type = array_child;
-    api->duckdb_array_type_array_size = array_size;
+    api->duckdb_array_type_array_size = ib_duck_array_size;
     api->duckdb_map_type_key_type = map_key;
     api->duckdb_map_type_value_type = map_value;
     api->duckdb_struct_type_child_count = struct_count;
@@ -1519,6 +1562,7 @@ void ib_duck_types_api(duckdb_ext_api_v1 *api) {
     api->duckdb_get_time_tz = get_time_tz;
     api->duckdb_create_null_value = null_value;
     api->duckdb_create_list_value = create_list_value;
+    api->duckdb_create_array_value = create_array_value;
     api->duckdb_create_struct_value = create_struct_value;
     api->duckdb_create_map_value = create_map_value;
     api->duckdb_get_list_size = get_list_size;

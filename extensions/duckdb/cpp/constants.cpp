@@ -1,5 +1,6 @@
 #include "constants.hpp"
 #include "context.hpp"
+#include "variant.hpp"
 #include <charconv>
 #include <cmath>
 #include <ctime>
@@ -8,21 +9,27 @@
 
 namespace ibcpp {
 Literals::Literals(const Module &module, const Function &fn, const ib_call &call) {
-    if (call.other) mask = at<uint64_t>(call.other);
     auto n = fn.args.size();
-    if (!mask && (fn.desc.kind != IB_SCALAR || call.argc >= n || fn.defaults.empty())) return;
-    if (!call.count || (call.argc && !call.args) || call.argc > n || n > IB_MAX_ARGS || (mask >> call.argc))
+    if (n > IB_MAX_ARGS) throw std::runtime_error("too many C++ arguments");
+    if (fn.desc.flags & IB_PARAMETERS) {
+        // The call has already been reordered, and any catch-all STRUCT
+        // split into named fields. Only constants have a retained value.
+        values.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (!fn.defaults.at(i)) continue;
+            mask |= UINT64_C(1) << i;
+            values[i] = copy_value(fn.defaults[i]);
+        }
+        return;
+    }
+    if (call.other) mask = at<uint64_t>(call.other);
+    if (!mask) return;
+    if (!call.count || !call.args || call.argc != n || (n < 64 && (mask >> n)))
         throw std::runtime_error("invalid C++ scalar literal mask");
     values.resize(n);
-    for (size_t i = 0; i < call.argc; ++i) {
+    for (size_t i = 0; i < n; ++i) {
         if (!get(i)) continue;
         values[i] = make_value(argument_type(module, fn, i, call), call.args[i]);
-    }
-    for (size_t i = call.argc; i < n; ++i) {
-        if (i >= fn.defaults.size() || !fn.defaults[i]) throw std::runtime_error("missing C++ scalar argument");
-        mask |= UINT64_C(1) << i;
-        values[i] = copy_value(fn.defaults[i]);
-        if (values[i].is_null) values[i].type = argument_type(module, fn, i, call);
     }
 }
 
@@ -38,7 +45,7 @@ bool compare(const Value &a, const Value &b, bool exact) {
     if (!(a.type == b.type) || a.is_null != b.is_null) return false;
     if (a.is_null) return true;
     if (a.type.physical() == 200) return a.info == b.info || a.bytes() == b.bytes();
-    if (a.type.physical() == 23 || a.type.physical() == 24) {
+    if (a.type.physical() == 23 || a.type.physical() == 24 || a.type.physical() == 29) {
         if (a.info == b.info) return true;
         const auto &left = a.children(), &right = b.children();
         if (left.size() != right.size()) return false;
@@ -72,7 +79,9 @@ std::string quote(const std::string &text, char delim = '\'') {
     return out + delim;
 }
 
-std::string identifier(const std::string &name) {
+}
+
+bool parser_keyword(const std::string &lower) {
     // Both versions quote every keyword in a STRUCT type, including the
     // unreserved ones. Distinct spellings from the duckdb_keywords() oracle.
     constexpr std::string_view keywords =
@@ -115,6 +124,11 @@ std::string identifier(const std::string &name) {
         "view views virtual volatile week weeks when where whitespace window with within without work wrapper "
         "write xml xmlattributes xmlconcat xmlelement xmlexists xmlforest xmlnamespaces xmlparse xmlpi xmlroot "
         "xmlserialize xmltable year years yes zone ";
+    return keywords.find(" " + lower + " ") != std::string_view::npos;
+}
+
+namespace {
+std::string identifier(const std::string &name) {
     std::string lower;
     for (char c : name) {
         if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -122,7 +136,7 @@ std::string identifier(const std::string &name) {
             return quote(name, '"');
         lower += c;
     }
-    return keywords.find(" " + lower + " ") == std::string_view::npos ? name : quote(name, '"');
+    return parser_keyword(lower) ? quote(name, '"') : name;
 }
 
 using Fields = std::vector<std::pair<std::string, LogicalType>>;
@@ -131,6 +145,9 @@ const Fields &fields(const LogicalType &type) { return at<Fields>(type.info, 56)
 std::string sql_type(const LogicalType &t) {
     if (!t.alias().empty()) return t.alias();
     switch (t.id()) {
+    case sqlnull_id: return "\"NULL\"";
+    case array_id: return sql_type(t.child()) + "[" + std::to_string(t.array_size()) + "]";
+    case variant_id: return "VARIANT";
     case 10: return "BOOLEAN";
     case 11: return "TINYINT";
     case 12: return "SMALLINT";
@@ -313,7 +330,7 @@ bool equal_literal(const Value &a, const Value &b) { return compare(a, b, false)
 bool same_literal(const Value &a, const Value &b) { return compare(a, b, true); }
 
 std::string render_literal(const Value &v) {
-    if (v.is_null) return "NULL::" + sql_type(v.type);
+    if (v.is_null) return v.type.id() == sqlnull_id ? "NULL" : "NULL::" + sql_type(v.type);
     switch (v.type.id()) {
     case 10: return at<uint8_t>(&v.data) ? "true" : "false";
     case 11: return std::to_string(at<int8_t>(&v.data));
@@ -336,7 +353,13 @@ std::string render_literal(const Value &v) {
     case 15: case 16: case 19: case 20: case 32: case 33:
         return quote(temporal(v)) + "::" + sql_type(v.type);
     case 27: return quote(interval(v)) + "::" + sql_type(v.type);
-    case 100: case 101: case 102: {
+    case enum_id: {
+        auto p = v.type.physical();
+        auto index = p == 2 ? at<uint8_t>(&v.data) : p == 4 ? at<uint16_t>(&v.data) : at<uint32_t>(&v.data);
+        return quote(v.type.enum_label(index));
+    }
+    case variant_id: return quote(encode_variant(v)) + "::JSON::VARIANT";
+    case 100: case 101: case 102: case array_id: {
         bool object = v.type.id() == 100, map = v.type.id() == 102;
         std::string text = object ? "{" : map ? "MAP {" : "[";
         const auto &children = v.children();
@@ -350,6 +373,7 @@ std::string render_literal(const Value &v) {
             } else text += render_literal(child);
         }
         if (map) return text + "}::" + sql_type(v.type);
+        if (v.type.id() == array_id) return text + "]::" + sql_type(v.type);
         return text + (object ? "}" : "]");
     }
     default: throw std::runtime_error("unsupported C++ literal rendering");

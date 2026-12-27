@@ -67,7 +67,7 @@ priv const TYPE_FUNCTION_WORDS: str = "anti asof at authorization binary by coll
 /// The query over `r` of the catalog view `name`, in small letters, and what `r` has to hold.
 priv fn catalog_view(name: str) -> Option<(str, Depth)> {
     .Some(match name {
-        "information_schema.tables" => ("SELECT db AS table_catalog, sch AS table_schema, name AS table_name, kind AS table_type, NULL::VARCHAR AS self_referencing_column_name, NULL::VARCHAR AS reference_generation, NULL::VARCHAR AS user_defined_type_catalog, NULL::VARCHAR AS user_defined_type_schema, NULL::VARCHAR AS user_defined_type_name, CASE kind WHEN 'VIEW' THEN 'NO' ELSE 'YES' END AS is_insertable_into, 'NO' AS is_typed, CASE WHEN kind = 'LOCAL TEMPORARY' THEN 'PRESERVE' END AS commit_action, NULL::VARCHAR AS \"TABLE_COMMENT\" FROM r", .Names),
+        "information_schema.tables" => ("SELECT db AS table_catalog, sch AS table_schema, name AS table_name, kind AS table_type, NULL::VARCHAR AS self_referencing_column_name, NULL::VARCHAR AS reference_generation, NULL::VARCHAR AS user_defined_type_catalog, NULL::VARCHAR AS user_defined_type_schema, NULL::VARCHAR AS user_defined_type_name, CASE WHEN writable THEN 'YES' ELSE 'NO' END AS is_insertable_into, 'NO' AS is_typed, CASE WHEN kind = 'LOCAL TEMPORARY' THEN 'PRESERVE' END AS commit_action, NULL::VARCHAR AS \"TABLE_COMMENT\" FROM r", .Names),
         "information_schema.columns" => (INFO_COLUMNS, .Columns),
         "information_schema.schemata" => ("SELECT db AS catalog_name, name AS schema_name, NULL::VARCHAR AS schema_owner, NULL::VARCHAR AS default_character_set_catalog, NULL::VARCHAR AS default_character_set_schema, NULL::VARCHAR AS default_character_set_name, NULL::VARCHAR AS sql_path FROM r", .Schemas),
         "duckdb_tables" => ("SELECT db AS database_name, 0::BIGINT AS database_oid, sch AS schema_name, ${id_of("path")} AS schema_oid, name AS table_name, ${id_of(TABLE_PATH)} AS table_oid, note AS comment, map([]::VARCHAR[], []::VARCHAR[]) AS tags, false AS internal, tmp AS temporary, len(list_filter(rules, lambda x: x LIKE 'PRIMARY%')) > 0 AS has_primary_key, size AS estimated_size, len(cols) AS column_count, (len(list_filter(rules, lambda x: x NOT LIKE 'CHECK%')) + len(idxs))::BIGINT AS index_count, len(list_filter(rules, lambda x: x LIKE 'CHECK%'))::BIGINT AS check_constraint_count, ddl AS sql FROM r WHERE kind <> 'VIEW'", .Columns),
@@ -160,16 +160,9 @@ priv fn catalog_query(name: str, of: Vec<str>, mut lake: Lake, pool: objstore.Po
         }
         .Schemas => schema_rows(mut lake, pool)?,
         .Secrets => {
-            let picked: Vec<u64> = [i for i in 0..lake.secrets.len()]
-            if of.len() == 2 {
-                picked = []
-                let longest: u64 = 0
-                for i in 0..lake.secrets.len() {
-                    let s: Secret = lake.secrets[i].clone()
-                    if s.kind != std.text.lower(of[1]) { continue }
-                    for p in s.scope { if of[0].starts_with(p) && p.len() > longest { longest = p.len(); picked = [i] } }
-                }
-            }
+            let picked: Vec<u64> = if of.len() == 2 {
+                matching_secret(lake, of[0], std.text.lower(of[1]))?
+            } else { [i for i in 0..lake.secrets.len()] }
             let rows: Vec<Vec<sql.Expr>> = []
             for i in picked {
                 let s: Secret = lake.secrets[i].clone()
@@ -188,8 +181,13 @@ priv fn catalog_query(name: str, of: Vec<str>, mut lake: Lake, pool: objstore.Po
             Listing { names: ["name", "typ", "nul", "def", "i", "k"], types: [.Text, .Text, .Text, .Text, .Int, .Text], rows: [[rows[i][0].clone(), rows[i][1].clone(), rows[i][2].clone(), rows[i][4].clone(), sql.Expr.Number { text: "$i" }, rows[i][3].clone()] for i in 0..rows.len()] }
         }
         .Triggers => trigger_rows(mut lake, pool)?,
-        .Names | .Columns => {
-            let rows: Vec<Vec<sql.Expr>> = [r.row() for r in relations(depth == .Columns, mut lake, pool)?]
+        .Names => {
+            let (tables, _) = relation_list(mut lake, pool)?
+            let rows: Vec<Vec<sql.Expr>> = [[word(r.db), word(shown_space(r.space)), word(r.name), word(r.kind), sql.Expr.Bool(r.kind != "VIEW" && !lake.reads_only(r.db))] for r in tables]
+            Listing { names: ["db", "sch", "name", "kind", "writable"], types: [.Text, .Text, .Text, .Text, .Bool], rows: move rows }
+        }
+        .Columns => {
+            let rows: Vec<Vec<sql.Expr>> = [r.row() for r in relations(true, mut lake, pool)?]
             Listing { names: [n.clone() for n in RELATION_COLUMNS], types: [.Text, .Text, .Text, .Text, .Int, .Text, .Nested(0), .Nested(0), .Nested(0), .Nested(0), .Bool, .Text, .Nested(0), .Text, .Nested(0), .Nested(0), .Nested(0)], rows: move rows }
         }
     }
@@ -404,7 +402,7 @@ priv fn described_all(move out: Vec<Relation>, names: Vec<Vec<str>>, mut lake: L
     for i in 0..out.len() {
         let tried: u64 = 0
         while tried < opened.len() && opened[next].path != names[i] { next = (next + 1) % opened.len(); tried += 1 }
-        if tried == opened.len() {
+        if tried == opened.len() || opened[next].storage is .Some(_) {
             out[i].columns = described(j, temp_or_whole(names[i], lake)?, mut lake, pool) ?? []
             if docs[i].len() > 0 { out[i].docs = docs_on(docs[i], [shown_word(c[0]) for c in out[i].columns]) }
             continue
