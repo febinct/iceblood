@@ -1,5 +1,9 @@
 #include "filesystem.hpp"
 #include "glob.hpp"
+#include "client_services.hpp"
+#include "context.hpp"
+#include "hooks.hpp"
+#include <cstdlib>
 #include <algorithm>
 #include <cerrno>
 #include <filesystem>
@@ -34,15 +38,36 @@ bool create_directory_local(const fs::path &path) {
 
 // Reject network transports before asking a package about the path. Registered
 // local protocols (e.g. archives) can use a scheme of their own.
-void check_path(Name path) {
-    if (path.find('\0') != std::string::npos) throw std::runtime_error("NUL in file path");
+bool remote_path(Name path) {
     auto end = path.find("://");
-    if (end == std::string::npos) return;
+    if (end == std::string::npos) return false;
     auto scheme = path.substr(0, end);
     for (auto &c : scheme) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     for (auto remote : {"http", "https", "ftp", "ftps", "sftp", "s3", "s3a", "s3n", "gs", "gcs",
                         "r2", "hf", "az", "azure", "abfs", "abfss", "wasb", "wasbs", "hdfs", "smb"})
-        if (scheme == remote) unsupported("remote file access");
+        if (scheme == remote) return true;
+    return false;
+}
+
+void check_path(Name path) {
+    if (path.find('\0') != std::string::npos) throw std::runtime_error("NUL in file path");
+    if (remote_path(path)) unsupported("remote file access");
+}
+
+// A command may itself contain spaces, quotes, glob characters and pipes.
+// Only a complete line supplied by the process owner authorizes a stream.
+void check_stream(Name path) {
+    auto allowed = std::getenv("ICEBLOOD_EXTENSION_FILESYSTEM_PATHS");
+    if (allowed && !path.empty() && path.find_first_of("\r\n") == path.npos) {
+        std::string_view rest(allowed);
+        while (!rest.empty()) {
+            auto end = rest.find('\n');
+            if (rest.substr(0, end) == path) return;
+            if (end == rest.npos) break;
+            rest.remove_prefix(end + 1);
+        }
+    }
+    throw std::runtime_error("extension filesystem path not enabled by ICEBLOOD_EXTENSION_FILESYSTEM_PATHS");
 }
 
 // A ClientData/DatabaseInstance wrapper has two additional methods. Keep
@@ -246,6 +271,7 @@ Handle FileSystem::OpenFile(Name path, FileFlags flags, void *given) {
 Handle FileSystem::OpenFileExtended(const OpenFileInfo &info, FileFlags flags, void *given) {
     if (flags.flags & (1u << 13)) unsupported("extension installation");
     auto fs = route(info.path);
+    if (fs && info.path.find('|') != info.path.npos) check_stream(info.path);
     auto source = effective(given);
     const bool writing = flags.flags & 2;
     const bool multi_client = flags.flags & (1u << 11);
@@ -281,6 +307,93 @@ Handle FileSystem::OpenFileExtended(const OpenFileInfo &info, FileFlags flags, v
     return file;
 }
 bool FileSystem::SupportsOpenFileExtended() const { return true; }
+
+namespace {
+// Hook arguments and results are UTF-8. Preserve binary data and split
+// multibyte characters without making any assumptions about the encoding.
+constexpr size_t stream_limit = 32u << 20;
+std::string read_stream(FileSystem &root, FileHandle &file) {
+    const char *hex = "0123456789abcdef";
+    unsigned char buffer[65536];
+    std::string out;
+    for (;;) {
+        auto n = root.Read(file, buffer, sizeof(buffer));
+        if (!n) break;
+        if (n < 0 || size_t(n) > sizeof(buffer)) throw std::runtime_error("invalid extension filesystem read");
+        if (out.size() + size_t(n) * 2 > stream_limit * 2)
+            throw std::runtime_error("extension filesystem stream exceeds 32 MiB");
+        for (int64_t i = 0; i < n; ++i) {
+            out.push_back(hex[buffer[i] >> 4]);
+            out.push_back(hex[buffer[i] & 15]);
+        }
+    }
+    return out;
+}
+unsigned digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    throw std::runtime_error("invalid extension filesystem bytes");
+}
+std::string decode_stream(Name payload) {
+    if (payload.size() % 2 || payload.size() > stream_limit * 2)
+        throw std::runtime_error("invalid extension filesystem stream length");
+    std::string bytes(payload.size() / 2, '\0');
+    for (size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = char((digit(payload[i * 2]) << 4) | digit(payload[i * 2 + 1]));
+    return bytes;
+}
+}
+
+// Resolve again after the host's policy checks. Open the selected provider
+// directly, so a provider disappearing cannot turn a command into a local
+// filename. Only read_text and read_blob ask for metadata on the open handle.
+void publish_filesystem(Module &m) {
+    auto root = std::static_pointer_cast<FileSystem>(m.files);
+    if (!root || root->ListSubSystems().empty()) return;
+    add_hook(m, "filesystem", [root, &m](Name action, Name path, Name payload) -> std::optional<std::string> {
+        if (remote_path(path)) return std::nullopt;
+        auto fs = root->route(path);
+        if (!fs) return std::nullopt;
+        check_stream(path);
+        auto name = fs->GetName();
+        if (action == "find") return name;
+        const bool writing = action == "write/" + name;
+        const bool metadata = action == "info/" + name;
+        if (!writing && !metadata && action != "read/" + name) throw std::runtime_error("extension filesystem changed");
+        std::string bytes = writing ? decode_stream(payload) : std::string{};
+        Context context(m);
+        auto opener = make_file_opener(m, context.client());
+        FileFlags flags;
+        flags.flags = writing ? 2 | 16 : 1; // WRITE | FILE_CREATE_NEW or READ
+        auto file = fs->SupportsOpenFileExtended()
+            ? fs->OpenFileExtended({path, {}}, flags, opener.get())
+            : fs->OpenFile(path, flags, opener.get());
+        if (!file) throw std::runtime_error("extension filesystem did not open stream");
+        root->registry->pin(fs.get(), file->fs);
+        file->track_io = false;
+        if (writing) {
+            for (size_t at = 0; at < bytes.size();) {
+                auto n = root->Write(*file, bytes.data() + at, bytes.size() - at);
+                if (n <= 0 || size_t(n) > bytes.size() - at)
+                    throw std::runtime_error("invalid extension filesystem write");
+                at += size_t(n);
+            }
+            bytes.clear();
+        } else {
+            if (metadata) {
+                auto size = root->GetFileSize(*file);
+                auto modified = root->GetLastModifiedTime(*file);
+                if (size < 0 || (root->legacy && (modified < INT64_MIN / 1000 || modified > INT64_MAX / 1000)))
+                    throw std::runtime_error("invalid extension filesystem metadata");
+                auto millis = root->legacy ? modified * 1000 : modified / 1000;
+                bytes = std::to_string(size) + ":" + std::to_string(millis) + ":";
+            }
+            bytes += read_stream(*root, *file);
+        }
+        file->Close();
+        return bytes;
+    });
+}
 bool FileSystem::DirectoryExists(Name path, void *given) {
     auto fs = route(path);
     return fs ? fs->DirectoryExists(path, effective(given)) : paths::directory_exists(path, effective(given));

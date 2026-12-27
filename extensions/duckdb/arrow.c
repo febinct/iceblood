@@ -41,6 +41,8 @@ static layout arrow_layout(uint64_t kind) {
     case IB_DOUBLE: return (layout){"g", 8};
     case IB_DATE: return (layout){"tdD", 4};
     case IB_TIME: return (layout){"ttu", 8};
+    case IB_TIMESTAMP_S: return (layout){"tss:", 8};
+    case IB_TIMESTAMP_MS: return (layout){"tsm:", 8};
     case IB_TIMESTAMP: return (layout){"tsu:", 8};
     case IB_TIMESTAMP_NS: return (layout){"tsn:", 8};
     case IB_TIMESTAMPTZ: return (layout){"tsu:UTC", 8};
@@ -425,6 +427,8 @@ static DUCKDB_V2_ERROR importer_destroy(import_handle *handle) {
 
 static uint64_t import_kind(const char *format) {
     if (!format) return 0;
+    if (!strcmp(format, "tss:")) return IB_TIMESTAMP_S;
+    if (!strcmp(format, "tsm:")) return IB_TIMESTAMP_MS;
     if (!strcmp(format, "U") || !strcmp(format, "vu")) return IB_VARCHAR;
     if (!strcmp(format, "Z") || !strcmp(format, "vz")) return IB_BLOB;
     for (uint64_t k = IB_BOOL; k <= IB_INTERVAL; ++k) {

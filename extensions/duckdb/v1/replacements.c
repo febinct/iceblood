@@ -101,6 +101,13 @@ static char *literal(duckdb_value value) {
         break;
     case IB_DATE: snprintf(text, sizeof(text), "make_date(%" PRId64 ")", p.slot.number); break;
     case IB_TIME: snprintf(text, sizeof(text), "time '00:00:00'+to_microseconds(%" PRId64 ")", p.slot.number); break;
+    case IB_TIMESTAMP_S: case IB_TIMESTAMP_MS: {
+        const char *type = p.tag == IB_TIMESTAMP_S ? "timestamp_s" : "timestamp_ms";
+        if (p.slot.number == INT64_MAX || p.slot.number == -INT64_MAX)
+            snprintf(text, sizeof(text), "'%sinfinity'::%s", p.slot.number < 0 ? "-" : "", type);
+        else snprintf(text, sizeof(text), "make_timestamp(%" PRId64 ")::%s", p.slot.number, type);
+        break;
+    }
     case IB_TIMESTAMP: case IB_TIMESTAMP_NS: case IB_TIMESTAMPTZ:
         snprintf(text, sizeof(text), "%s(%" PRId64 ")", p.tag == IB_TIMESTAMP ? "make_timestamp" :
                  p.tag == IB_TIMESTAMP_NS ? "make_timestamp_ns" : "make_timestamptz", p.slot.number);

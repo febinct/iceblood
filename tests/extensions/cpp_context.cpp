@@ -134,6 +134,7 @@ void check_services(bool legacy) {
     check_opener(files, module, client, at<Shared>(client, legacy ? 64 : 88).get());
     auto *buffers = at<void *>(data, 152);
     assert(buffers && buffers == at<Shared>(module.db, legacy ? 1640 : 1696).get());
+    assert(method<uint64_t (*)(void *)>(buffers, 15)(buffers) == 0);
     auto *heap = method<Allocator *(*)(void *)>(buffers, 23)(buffers);
     assert(heap == allocator());
     auto *block = heap->allocate(heap->private_data, 16);

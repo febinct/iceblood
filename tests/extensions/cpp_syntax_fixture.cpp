@@ -39,6 +39,20 @@ struct Change {
 struct GrammarExtension {
     virtual ~GrammarExtension() = default;
     virtual std::vector<Change> changes() const {
+        if (name == "extended") return {
+                {0, "Wrapped", "Wrapped <- '|' Chain '|'"},
+                {0, "Source", "Source <- WithClause? SelectSetOpChain ResultModifiers?"},
+                {0, "Stage", "Stage <- '|>' Operation"},
+                {0, "Operation", "Operation <- Save / Append / Assign / Remove / Relabel / Query"},
+                {0, "Save", "Save <- 'COPY'? 'TO' CopyFileName CopyOptions?"},
+                {0, "Append", "Append <- 'EXTEND' TargetList WindowClause?"},
+                {0, "Assign", "Assign <- 'SET' List(Assignment)"},
+                {0, "Assignment", "Assignment <- ColId '=' Expression"},
+                {0, "Remove", "Remove <- 'DROP' List(ColId)"},
+                {0, "Relabel", "Relabel <- 'RENAME' List(NewLabel)"},
+                {0, "NewLabel", "NewLabel <- ColId 'AS'? ColId"},
+                {0, "Query", "Query <- SelectSetOpChain ResultModifiers?"},
+                {0, "Chain", "Chain <- Source Stage*"}};
         return {{0, "Source", "Source <- WithClause? SelectSetOpChain ResultModifiers?"},
                 {0, "Stage", "Stage <- '|>' Operation"},
                 {0, "Operation", "Operation <- SelectClause / WhereClause"},
@@ -203,6 +217,9 @@ extern "C" EXPORT void syntaxfixture_duckdb_cpp_init(duckdb::DatabaseInstance **
         reinterpret_cast<void (*)()>(plan), reinterpret_cast<void (*)()>(replace), std::make_shared<int>(2)});
     duckdb::DialectExtension::Register(config, {std::make_shared<duckdb::DialectExtension>()});
     duckdb::GrammarExtension::Register(**loader, {std::make_shared<duckdb::GrammarExtension>()});
+    auto extended = std::make_shared<duckdb::GrammarExtension>();
+    extended->name = "extended";
+    duckdb::GrammarExtension::Register(**loader, {std::move(extended)});
 }
 
 namespace {

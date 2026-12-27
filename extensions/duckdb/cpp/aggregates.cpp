@@ -144,11 +144,13 @@ struct Aggregate {
     std::unique_ptr<Expression> expression;
     Owned data;
     std::vector<uint64_t> tags;
+    uint64_t literals = 0;
 
     Aggregate(Module &m, Function &source, const void *raw, const ib_call &call = {})
         : arguments(source, call),
           bound(arguments.mapped ? *arguments.mapped : source, raw, arguments.binding(call)) {
         auto &fn = arguments.mapped ? *arguments.mapped : source;
+        if (call.other) literals = at<uint64_t>(call.other);
         if (call.args) {
             for (size_t i = 0; i < call.argc; ++i) tags.push_back(call.args[i].type);
         } else if (!arguments.mapped) tags = source.args;
@@ -240,13 +242,22 @@ int32_t update(ib_call *call) {
         auto &fn = at<Function>(call->user);
         auto &m = *fn.module;
         if (call->argc != agg.tags.size()) throw std::runtime_error("C++ aggregate argument count changed");
-        Arguments arguments(fn, *call);
-        if (arguments.present != agg.arguments.present || arguments.names != agg.arguments.names ||
+        // Update has no constant mask in other. Reuse the validated
+        // bind mask when specializing a STRING_LITERAL parameter.
+        ib_call_with_arguments frame{};
+        if ((fn.desc.flags & IB_PARAMETERS) && std::find(fn.args.begin(), fn.args.end(), IB_STRING_LITERAL) != fn.args.end()) {
+            frame.base.base = reinterpret_cast<const ib_call_with_types &>(*call);
+            if (call->argc > 64) frame.tail = reinterpret_cast<const ib_call_with_arguments &>(*call).tail;
+            frame.base.base.base.other = &agg.literals;
+        }
+        Arguments arguments(fn, frame.base.base.base.other ? frame.base.base.base : *call);
+        if (arguments.present != agg.arguments.present || arguments.present_tail != agg.arguments.present_tail ||
+            arguments.names != agg.arguments.names ||
             arguments.types != agg.arguments.types)
             throw std::runtime_error("C++ aggregate parameters changed");
         for (size_t i = 0; i < call->argc; ++i) {
             if (call->args[i].type != agg.tags[i] ||
-                (!arguments.mapped && fn.args[i] == IB_ANY && agg.tags[i] >= IB_NESTED(0) &&
+                (!arguments.mapped && ib_any_parameter(fn.args[i]) && agg.tags[i] >= IB_NESTED(0) &&
                  !(argument_type(m, fn, i, *call) == agg.bound.signature.logical_args[i])))
                 throw std::runtime_error("C++ aggregate input type changed");
         }
@@ -268,6 +279,7 @@ int32_t combine(ib_call *call) {
         auto &agg = *group.agg;
         auto &other = *const_cast<Group *>(static_cast<const Group *>(call->other));
         if (other.agg->tags != agg.tags || other.agg->arguments.present != agg.arguments.present ||
+            other.agg->arguments.present_tail != agg.arguments.present_tail ||
             other.agg->arguments.names != agg.arguments.names ||
             other.agg->bound.signature.logical_args != agg.bound.signature.logical_args ||
             !(other.agg->bound.signature.logical_result == agg.bound.signature.logical_result))
@@ -320,11 +332,11 @@ void register_aggregate(Module &m, Function &fn, const void *raw) {
         fn.desc.result = read_type(m, &declared);
     }
     fn.desc.state_size = sizeof(Group);
-    if ((fn.desc.flags & IB_EXPRESSION_NAMES) ||
+    if ((fn.desc.flags & IB_EXPRESSION_NAMES) || std::find(fn.args.begin(), fn.args.end(), IB_STRING_LITERAL) != fn.args.end() ||
         ((!fn.args.empty() || (fn.desc.flags & (IB_VOLATILE | IB_STATEMENT_STABLE))) && at<Callbacks>(raw, 192).bind))
         fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
     if (!(fn.desc.flags & (IB_PARAMETERS | IB_CONSTANT_ARGUMENTS | IB_RESOLVE_SCALAR)) &&
-        std::find(fn.args.begin(), fn.args.end(), IB_ANY) == fn.args.end()) {
+        std::none_of(fn.args.begin(), fn.args.end(), ib_any_parameter)) {
         auto agg = std::make_shared<Aggregate>(m, fn, raw);
         auto size = agg->size();
         if (size > PTRDIFF_MAX - sizeof(Group)) throw std::runtime_error("invalid aggregate state size");

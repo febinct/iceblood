@@ -317,11 +317,20 @@ struct Statement {
 };
 
 void check_input(PlanningInput &in, const Plan &plan) {
-    if (!in.owner || !in.client || !in.info || !plan || plan->kind != 1 || plan->children.size() != 1 ||
-        !plan->children[0] || (plan->children[0]->kind != 29 && plan->children[0]->kind != 28 &&
-                               plan->children[0]->kind != 25 && plan->children[0]->kind != 2) ||
-        plan->types.size() != plan->expressions.size())
-        throw std::runtime_error("invalid planning context");
+    if (!in.owner || !in.client || !in.info || !plan) throw std::runtime_error("invalid planning context");
+    size_t arity;
+    switch (plan->kind) {
+    case 25: case 29: arity = 0; break;
+    case 1: case 2: case 3: case 6: case 7: case 28: arity = 1; break;
+    case 52: case 54: arity = 2; break;
+    default: throw std::runtime_error("unexpected logical operator");
+    }
+    using Bindings = std::vector<std::pair<Index, Index>> (*)(LogicalOperator *);
+    auto get = reinterpret_cast<Bindings>(pointer(pointer(plan.get(), 0), 3 * sizeof(void *)));
+    if (plan->children.size() != arity || get(plan.get()).size() != plan->types.size() ||
+        (plan->kind == 1 && plan->types.size() != plan->expressions.size()))
+        throw std::runtime_error("incorrect logical operator arity");
+    for (auto &child : plan->children) check_input(in, child);
 }
 
 struct Scan : LogicalOperator {
@@ -390,6 +399,87 @@ Expr checked_copy(const Expr &expr) {
     return copy;
 }
 
+template<class T> T &field(void *object, size_t offset) {
+    return *reinterpret_cast<T *>(static_cast<char *>(object) + offset);
+}
+LogicalOperator *find_node(LogicalOperator &plan, uint8_t kind) {
+    if (plan.kind == kind) return &plan;
+    for (auto &child : plan.children) if (auto match = find_node(*child, kind)) return match;
+    return nullptr;
+}
+struct JoinCondition {
+    Expr left, right;
+    uint8_t comparison;
+    void *left_stats, *right_stats;
+};
+struct OrderKey {
+    uint8_t direction, nulls;
+    Expr expression;
+    void *stats;
+};
+static_assert(sizeof(JoinCondition) == 40 && sizeof(OrderKey) == 24);
+
+bool rewrite_tree(Statement &s) {
+    auto &name = s.names.at(0);
+    if (name == "change_join" || name == "bad_join") {
+        auto *join = find_node(*s.plan, 52);
+        if (!join || join->children.size() != 2 || field<uint8_t>(join, 97) != 3)
+            throw std::runtime_error("expected an inner comparison join");
+        auto &conditions = field<std::vector<JoinCondition>>(join, 160);
+        auto &eq = conditions.at(0);
+        if (conditions.size() != 1 || eq.comparison != 25 || !eq.left || !eq.right ||
+            eq.left->kind != 28 || eq.right->kind != 28 ||
+            field<Index>(eq.left.get(), 72) == field<Index>(eq.right.get(), 72))
+            throw std::runtime_error("expected different join bindings");
+        if (name == "bad_join") field<Index>(eq.left.get(), 72) = field<Index>(eq.right.get(), 72);
+        else eq.comparison = 27;
+        return true;
+    }
+    if (name == "change_aggregate" || name == "bad_aggregate") {
+        auto *aggregate = find_node(*s.plan, 3);
+        if (!aggregate || aggregate->expressions.size() != 1)
+            throw std::runtime_error("expected one aggregate");
+        auto &expr = aggregate->expressions.at(0);
+        if (expr->type != 101 || expr->kind != 25 || field<Names>(expr.get(), 288).back() != "max")
+            throw std::runtime_error("expected bound max");
+        auto copy = checked_copy(expr);
+        if (name == "bad_aggregate") field<uint8_t>(copy.get(), 520) = 2;
+        else change_right(field<std::vector<Expr>>(copy.get(), 488).at(0), 141, "+", 10);
+        expr = std::move(copy);
+        return true;
+    }
+    if (name == "change_sort" || name == "bad_sort") {
+        auto *order = find_node(*s.plan, 7);
+        auto *limit = find_node(*s.plan, 6);
+        if (!order || !limit || field<Index>(limit, 112) != 2 || field<Index>(limit, 144) != 1)
+            throw std::runtime_error("expected LIMIT 2 OFFSET 1");
+        auto &key = field<std::vector<OrderKey>>(order, 104).at(0);
+        if (!key.expression || key.direction != 2) throw std::runtime_error("expected ascending sort");
+        key.direction = name == "bad_sort" ? 0 : 3;
+        field<Index>(limit, 112) = 3;
+        field<Index>(limit, 144) = 2;
+        return true;
+    }
+    if (name == "change_null_test" || name == "change_upper") {
+        auto *projection = find_node(*s.plan, 1);
+        if (!projection) throw std::runtime_error("missing unary projection");
+        auto &expr = projection->expressions.at(0);
+        auto copy = checked_copy(expr);
+        if (name == "change_null_test") {
+            if (copy->kind != 34 || copy->type != 14 || propagates_nulls(copy))
+                throw std::runtime_error("expected IS NULL");
+            copy->type = 15;
+        } else {
+            if (copy->kind != 33 || static_cast<BinaryCall &>(*copy).path.back() != "upper")
+                throw std::runtime_error("expected upper");
+            static_cast<BinaryCall &>(*copy).path.back() = "lower";
+        }
+        expr = std::move(copy);
+        return true;
+    }
+    return false;
+}
+
 void post_bind(PlanningInput &in, Statement &s) {
     check_input(in, s.plan);
     if (s.types != s.plan->types || s.types.size() != s.names.size() || pointer(in.owner, 16) != in.client)
@@ -405,6 +495,7 @@ void post_bind(PlanningInput &in, Statement &s) {
         duckdb::LogicalType old{std::exchange(s.types[0], &varchar)};
         return;
     }
+    if (rewrite_tree(s) || s.plan->kind != 1) return;
     auto &input = *s.plan->children.front();
     auto &expr = s.plan->expressions.front();
     if (s.names[0] == "borrow_client" || s.names[0] == "reject_borrow") {
@@ -480,6 +571,7 @@ void optimize(PlanningInput &in, Plan &p, bool before) {
     check_input(in, p);
     if (pointer(in.owner, 0) != in.client || !pointer(in.owner, 8))
         throw std::runtime_error("invalid optimizer input");
+    if (p->kind != 1) return;
     auto &x = p->expressions.at(0);
     if (x->alias == "rewrite_values" && !before) {
         auto &column = *reinterpret_cast<Index *>(reinterpret_cast<char *>(x.get()) + 80);

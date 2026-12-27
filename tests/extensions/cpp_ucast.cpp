@@ -101,6 +101,52 @@ template<class Result> void numeric_cast(bool patch) {
     assert(!bind(nullptr, make_type(m, IB_INTEGER), make_type(m, IB_JSON)).function);
 }
 
+template<class Result> void integer_cast(bool patch) {
+    Module m;
+    auto bind = reinterpret_cast<Result (*)(void *, const LogicalType &, const LogicalType &)>(default_cast_binder(patch));
+    auto check = [&](uint64_t from, uint64_t to, ib_wide value, bool fits, ib_wide expected = {}) {
+        auto bound = bind(nullptr, make_type(m, from), make_type(m, to));
+        assert(bound.function);
+        Chunk in(m, std::vector<uint64_t>{from}, 3), out(m, std::vector<uint64_t>{to}, 3);
+        auto type = make_type(m, from);
+        set_vector_value(in.vector(), 0, Value{type, false, value});
+        set_vector_value(in.vector(), 1, Value{type});
+        set_vector_value(in.vector(), 2, Value{type, false, {7, 0}});
+        std::string error;
+        Parameters params{};
+        params.error = &error;
+        assert(bound.function(in.vector(), out.vector(), 3, params) == fits);
+        assert(error.empty() == fits);
+        auto first = vector_value(out.vector(), 0);
+        assert(first.is_null != fits);
+        if (fits) assert(first.data.lo == expected.lo && first.data.hi == expected.hi);
+        assert(vector_value(out.vector(), 1).is_null);
+        assert(vector_value(out.vector(), 2).data.lo == 7);
+        if (!fits) {
+            params.error = nullptr;
+            try {
+                bound.function(in.vector(), out.vector(), 1, params);
+                assert(false);
+            } catch (const std::runtime_error &e) {
+                assert(std::strstr(e.what(), "out of range"));
+            }
+        }
+    };
+    check(IB_INTEGER, IB_BIGINT, {uint64_t(INT32_MIN), 0}, true, {uint64_t(INT32_MIN), 0});
+    check(IB_UINTEGER, IB_BIGINT, {UINT32_MAX, 0}, true, {UINT32_MAX, 0});
+    check(IB_SMALLINT, IB_HUGEINT, {UINT64_MAX, 0}, true, {UINT64_MAX, UINT64_MAX});
+    check(IB_UBIGINT, IB_HUGEINT, {UINT64_MAX, 0}, true, {UINT64_MAX, 0});
+    check(IB_UBIGINT, IB_BIGINT, {UINT64_MAX, 0}, false);
+    check(IB_INTEGER, IB_UTINYINT, {UINT64_MAX, 0}, false);
+    check(IB_BIGINT, IB_TINYINT, {128, 0}, false);
+    check(IB_BIGINT, IB_TINYINT, {uint64_t(-129), 0}, false);
+    check(IB_UHUGEINT, IB_HUGEINT, {0, uint64_t(1) << 63}, false);
+    check(IB_HUGEINT, IB_UBIGINT, {0, 1}, false);
+    auto alias = make_type(m, IB_BIGINT);
+    alias.set_alias("opaque");
+    assert(!bind(nullptr, make_type(m, IB_INTEGER), alias).function);
+}
+
 template<class Result> void check(bool patch) {
     CastRegistry casts;
     Module m;
@@ -147,6 +193,8 @@ template<class Result> void check(bool patch) {
 int main() {
     numeric_cast<Bound>(false);
     numeric_cast<Current>(true);
+    integer_cast<Bound>(false);
+    integer_cast<Current>(true);
     check<Bound>(false);
     check<Current>(true);
 }

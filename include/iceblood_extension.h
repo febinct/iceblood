@@ -1,5 +1,6 @@
 #ifndef ICEBLOOD_EXTENSION_H
 #define ICEBLOOD_EXTENSION_H
+#include <stdbool.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -39,6 +40,24 @@ extern "C" {
    Flat values are ISO WKB in ib_string, nested values are length-prefixed. */
 #define IB_GEOMETRY 29
 #define IB_GEOGRAPHY 30
+#define IB_UNION 31
+#define IB_TIMESTAMP_S 32
+#define IB_TIMESTAMP_MS 33
+/* Input wildcards constrained to a particular outer shape. Each occurrence
+   (including each variadic argument) receives its own concrete nested tag. */
+#define IB_ANY_LIST 34
+#define IB_ANY_MAP 35
+#define IB_ANY_STRUCT 36
+/* Constant VARCHAR input. The callback receives IB_VARCHAR. */
+#define IB_STRING_LITERAL 37
+/* An ANY overload with a custom implicit cast cost. Cost 5 is IB_ANY.
+   These are declaration tags only. Vectors always use concrete tags. */
+#define IB_ANY_COST_BASE UINT64_C(0x4000)
+#define IB_ANY_COST_MAX UINT64_C(0x3fff)
+static inline bool ib_any_parameter(uint64_t tag) {
+    if (tag >= IB_ANY_COST_BASE && tag <= IB_ANY_COST_BASE + IB_ANY_COST_MAX) return true;
+    return tag == IB_ANY || tag == IB_ANY_LIST || tag == IB_ANY_MAP || tag == IB_ANY_STRUCT || tag == IB_STRING_LITERAL;
+}
 /* Descriptor initializers require a constant expression. For a computed
    index, use ib_nested_type_id so the expression is evaluated once. */
 #define IB_NESTED(index) ((uint64_t)(index) < 1024 ? UINT64_C(0x20000) + (uint64_t)(index) : UINT64_C(0))
@@ -89,7 +108,7 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 /* Index plus one of the dynamic table's query parameter. The host
    supplies the SQL of a single read-only query in its VARCHAR slot. */
 #define IB_TABLE_INPUT_SHIFT 24
-#define IB_TABLE_INPUT_MASK (UINT64_C(127) << IB_TABLE_INPUT_SHIFT)
+#define IB_TABLE_INPUT_MASK (UINT64_C(8191) << IB_TABLE_INPUT_SHIFT)
 /* Type aliases on a function signature. Append :<result>:<arg0>:... to
    the name, with UTF-8 names encoded in hex. An empty field denotes no
    alias. Lists of aliases use the SQL [] suffix. Vector tags keep their
@@ -106,6 +125,11 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 #define IB_STATEMENT_STABLE 32768
 /* Allow positional expressions to supply implicit keyword names. */
 #define IB_CAPTURE_ALIASES 131072
+/* SQL, COPY and setting descriptors in a group can identify the
+   registering package with an owner: prefix before the function name
+   and any type aliases. Keep built-in COPY and setting names unqualified
+   and expose conflicting opted-in registrations as owner.name. */
+#define IB_REGISTRATION_OWNER 4
 /* Independent invocations may overlap. Synchronize any shared data. */
 #define IB_PARALLEL 8
 /* IB_TABLE only. The result schema depends on constant arguments. */
@@ -130,8 +154,16 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
    and return uncollated text. Bytes are passed unchanged. */
 #define IB_IGNORE_COLLATION 256
 #define IB_MAX_ARGS 64
-/* One presence bit per slot, only for tables with IB_DYNAMIC_SCHEMA. */
 #define IB_MAX_DYNAMIC_ARGS 64
+/* Opt into ib_wide_parameters and ib_call_with_arguments. Slots 0..63
+   keep their original masks. Both tails begin at slot 64 and contain
+   exactly argc - 64 bytes for wider signatures, otherwise NULL. */
+#define IB_WIDE_ARGS (UINT64_C(1) << 21)
+#define IB_MAX_WIDE_ARGS 4096
+#define IB_OPTIONAL 1
+#define IB_OPTION 2
+#define IB_SUPPLIED 1
+#define IB_LITERAL 2
 #define IB_ERROR_SIZE 512
 
 typedef struct { const char *data; uint64_t size; } ib_string;
@@ -143,7 +175,8 @@ typedef struct { const ib_field *columns; void *user; } ib_table;
    unless listed below. Sign-extend signed integers and zero-extend unsigned.
    FLOAT and DOUBLE use double slots. DATE is days from 1970-01-01. TIME is
    microseconds from midnight. Timestamps count microseconds from the epoch
-   or nanoseconds for _NS. TIMESTAMPTZ uses UTC.
+   or nanoseconds for _NS. _S and _MS are whole seconds and milliseconds
+   stored in microseconds. Infinities are +/-INT64_MAX. TIMESTAMPTZ uses UTC.
    VARCHAR, BLOB and UUID use ib_string (UUID is 16 bytes in RFC order).
    HUGEINT, UHUGEINT and unscaled DECIMAL use ib_wide, signed values in
    two's complement. INTERVAL uses ib_interval. */
@@ -195,7 +228,8 @@ typedef struct {
    and return &base. Scalar, aggregate and table signatures refer to entries
    in types by IB_NESTED(zero_based_index). IB_LIST has one element field,
    IB_MAP has key and value fields, IB_STRUCT has named fields in order.
-   Only struct field names are significant. References must be acyclic. */
+   IB_UNION starts with {"", IB_UTINYINT} followed by 1..255 named members.
+   Struct and union names are significant. References must be acyclic. */
 typedef struct {
     uint64_t kind, count;
     const ib_field *fields;
@@ -206,7 +240,7 @@ typedef struct {
     const ib_nested_type *types;
 } ib_extension_with_types;
 
-/* For IB_RESOLVE_SCALAR, or IB_ANY input with nonzero argc, the frame
+/* For IB_RESOLVE_SCALAR, or any polymorphic input with nonzero argc, the frame
    carries additional argument and result shapes after the module's shape table.
    IB_NESTED(module_type_count + i) refers to types[i] for this call. */
 typedef struct {
@@ -225,9 +259,17 @@ typedef struct {
     const char *const *expressions;
 } ib_call_with_names;
 
+typedef struct {
+    ib_call_with_names base;
+    /* IB_SUPPLIED and IB_LITERAL in expanded call order. */
+    const uint8_t *tail;
+} ib_call_with_arguments;
+
 /* Nested slots are ib_string. The outer validity byte stays in the vector.
    List and map start with a little-endian uint32_t element or pair count.
-   Struct fields follow declaration order with no count. Each child starts
+   Struct and union fields follow declaration order with no count. A union
+   tag is non-NULL and indexes members from zero. All members except the
+   selected one must be NULL. The selected one may be NULL. Each child starts
    with byte 0 for NULL, or 1 followed by its packed value. No padding.
    Keys must be non-NULL and unique. See docs/extensions.md for leaf formats. */
 
@@ -256,6 +298,15 @@ typedef struct {
 /* Named options accepted by a catch-all parameter. The binder scores
    them as ANY and converts supplied values to their declared types. */
 typedef struct { ib_dynamic_table base; uint64_t options; } ib_table_with_options;
+
+typedef struct {
+    ib_table_with_options base;
+    /* IB_OPTIONAL and IB_OPTION in declaration order. */
+    const uint8_t *tail;
+    /* Nonzero casts each value of a final IB_ANY **kwargs option to
+       this type before packing the supplied keys into a STRUCT. */
+    uint64_t keyword_type;
+} ib_wide_parameters;
 
 typedef struct {
     uint64_t count;

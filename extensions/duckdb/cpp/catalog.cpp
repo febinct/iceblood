@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "profiling.hpp"
 #include "copy.hpp"
 #include "logging.hpp"
 #include "macros.hpp"
@@ -91,6 +92,9 @@ struct Buffers {
         table.set(12, unpin_file_buffer);
         table.set(13, +[](Buffers *b) { return b->usage.load(); });
         table.set(14, +[](Buffers *) { return buffer_limit; }); // GetMaxMemory
+        // GetUsedSwap counts only this buffer manager's spill files. File
+        // buffers are never evicted to disk and the host owns its spills.
+        table.set(15, +[](Buffers *) -> uint64_t { return 0; });
         table.set(23, +[](Buffers *) { return allocator(); });
         table.set(31, +[](Buffers *) -> const std::string & {
             static const std::string empty;
@@ -564,6 +568,8 @@ struct Schema {
     // Host declarations can acquire package overloads. Preserve the
     // original set to distinguish a lookup from an attempted replacement.
     std::unordered_map<FunctionEntry *, Definitions> builtins;
+    // Reusing a definition under a new name is a new registration.
+    std::unordered_map<const Entry *, DefinitionOwners> owners;
 
     FunctionEntry *builtin(uint8_t kind, const std::string &name, Definitions defs) {
         auto oid = entries.size() + replaced.size() + types.count() + 3;
@@ -644,7 +650,19 @@ struct Schema {
 
     static void *parent_catalog(Schema *self) { return self->catalog; }
     static void *parent_schema(Schema *self) { return self->parent; }
-    static void *create(Schema *self, Transaction, void *info) { return self->add(info, true); }
+    void create_macro(Transaction tx, void *info);
+    static void *create(Schema *self, Transaction tx, void *info) {
+        if (self->published && info) {
+            auto kind = at<uint8_t>(info, layout::catalog_type);
+            if (kind == 30 || kind == 31) {
+                self->create_macro(tx, info);
+                // Session macros are owned by the host, like the macros
+                // captured during registration. No worker entry is retained.
+                return nullptr;
+            }
+        }
+        return self->add(info, true);
+    }
     // The dedicated CreateTableFunction slot inserts directly. Only
     // CreateFunction dispatches ALTER to an existing overload set.
     static void *create_table(Schema *self, Transaction, void *info) { return self->add(info, false); }
@@ -652,6 +670,10 @@ struct Schema {
         if (published) throw std::runtime_error("C++ system catalog is read-only after registration");
         if (!info) throw std::runtime_error("missing C++ function registration");
         auto &m = *module;
+        // A statically linked library can run additional ExtensionLoaders
+        // before its own entry point returns. The outer filename alone does
+        // not identify the package that supplied a CreateInfo.
+        RegistrationOwner registration(m, at<std::string>(info, layout::extension_name));
         const auto &path = at<std::vector<std::string>>(info, layout::name_path);
         uint8_t kind = at<uint8_t>(info, layout::catalog_type);
         auto oid = entries.size() + replaced.size() + types.count() + 3;
@@ -685,7 +707,10 @@ struct Schema {
             if ((*current)->entry.kind != kind)
                 throw std::runtime_error("conflicting C++ function kinds: " + name);
             if (conflict == Conflict::alter) {
-                if (allow_alter) (*current)->alter(defs);
+                if (allow_alter) {
+                    (*current)->alter(defs);
+                    for (auto &def : defs) owners[&(*current)->entry].try_emplace(def, m.owner());
+                }
                 return nullptr;
             }
         }
@@ -694,7 +719,8 @@ struct Schema {
         auto owned = std::make_unique<FunctionEntry>(oid, kind, name, catalog, this);
         auto *fn = owned.get();
         fn->entry.vptr = functions.methods.data();
-        fn->entry.extension = m.name;
+        fn->entry.extension = m.owner();
+        for (auto &def : defs) owners[&fn->entry].try_emplace(def, m.owner());
         fn->alias = at<std::string>(info, 320);
         fn->descriptions = at<std::vector<Description>>(info, 352);
         fn->overloads = defs;
@@ -850,18 +876,40 @@ struct Catalog {
         return match;
     }
 
+    // RegisterDBModify asks for a catalog identity before checking the
+    // attachment and transaction flags. Fetch permissions lazily so normal
+    // scalar callbacks need no additional host round trip. Iceblood has no
+    // MVCC catalog version to supply to the package.
+    static std::optional<uint64_t> version(Catalog *self, void *client) {
+        // sql.kept_name folds db.main.f to db.f, which can denote a schema
+        // in the session. Only the host's default macro namespace has an
+        // unambiguous mapping. Never let USE redirect a replacement.
+        auto *db = self->attached;
+        if (self->live && client && ipc::has_query_host() && same_name(db->entry.name, "iceberg")) {
+            Query current("select database_name from duckdb_databases() "
+                          "where database_name = current_database() and current_schema() = 'main' and not readonly", true);
+            if (current.count() == 1 && same_name(current.value(0, 0).bytes(), db->entry.name) &&
+                allow_catalog_creation(*self->schema.module, client, db))
+                db->type = 0; // READ_WRITE_DATABASE
+        }
+        return std::nullopt;
+    }
+
     static bool no(Catalog *) { return false; }
     static uint8_t lookup_rule(Catalog *, uint8_t) { return 0; } // STANDARD
     static Schema *lookup(Catalog *self, Transaction, const void *lookup_info, uint8_t on_missing) {
         if (!lookup_info || at<uint8_t>(lookup_info) != 2)
             throw std::runtime_error("invalid C++ schema lookup");
         const auto &path = at<std::vector<std::string>>(lookup_info, 8);
-        // Bound schema lookups carry a leading catalog identifier.
-        if (path.size() == 1 || path.size() == 2) {
+        // GetSchema(context, catalog, schema) uses [catalog, "", schema].
+        // A nonempty middle component would denote a nested namespace.
+        bool qualified = path.size() == 2 || (path.size() == 3 && path[1].empty());
+        if (path.size() == 1 || (qualified && (path[0].empty() || same_name(path[0], self->attached->entry.name)))) {
             if (auto *s = self->find(path.back())) return s;
         }
         if (on_missing == 1) return nullptr;
-        throw std::runtime_error("C++ extension requested an unknown schema");
+        throw std::runtime_error("C++ extension requested an unknown schema: " + self->attached->entry.name +
+                                 "." + (path.empty() ? "" : path.back()));
     }
     static LookupResult lookup_entry(Catalog *self, Transaction tx, const LookupInfo &info) {
         if (info.at_clause) throw std::runtime_error("C++ catalog time travel is unsupported");
@@ -1025,6 +1073,32 @@ struct View {
     }
 };
 
+// Packages can bind CREATE MACRO before passing it to CreateFunction.
+// Preserve the host transaction, including rollback and read-only checks.
+void Schema::create_macro(Transaction tx, void *info) {
+    auto &owner = *static_cast<Catalog *>(catalog);
+    if (!owner.live || !ipc::has_query_host() || !creating_catalog_entry(tx.transaction, owner.attached))
+        throw std::runtime_error("C++ catalog transaction is read-only");
+    const auto &path = at<std::vector<std::string>>(info, layout::name_path);
+    if (path.size() != 3 || !same_name(path[0], owner.attached->entry.name) || !same_name(path[1], entry.name) ||
+        !same_name(entry.name, "main") || path[2].find('.') != std::string::npos || at<bool>(info, 11) || at<bool>(info, 12))
+        throw std::runtime_error("invalid bound session macro");
+    auto conflict = at<Conflict>(info, 10);
+    if (conflict > Conflict::replace) throw std::runtime_error("unsupported session macro conflict mode");
+    auto sql = macro_statement(at<uint8_t>(info, layout::catalog_type), path[2], info);
+    std::string prefix = conflict == Conflict::replace ? "create or replace macro " : "create macro ";
+    if (conflict == Conflict::ignore) prefix += "if not exists ";
+    sql.replace(0, sizeof("create macro ") - 1, prefix);
+
+    // MacroFunction::ToSQL belongs to the package. Ask the same parser
+    // that will execute its output to reject appended statements first.
+    ib_query_result parsed{};
+    if (!ipc::extract(sql, parsed)) throw std::runtime_error("host SQL extraction unavailable");
+    std::unique_ptr<void, decltype(parsed.release)> release(parsed.owner, parsed.release);
+    if (parsed.count != 1) throw std::runtime_error("expected exactly one CREATE MACRO");
+    Query staged(sql);
+}
+
 void Schema::load_relations() {
     auto &owner = *static_cast<Catalog *>(catalog);
     if (listed || !owner.live) return;
@@ -1046,15 +1120,6 @@ void Schema::load_relations() {
     relations.swap(result);
     listed = true;
 }
-
-// Packages register descriptors through their own MetricsManager methods
-// even when profiling is disabled on the connection.
-struct Metrics {
-    struct Descriptor { std::string name, type, description, unit; };
-    std::mutex lock;
-    std::vector<Descriptor> registered;
-};
-static_assert(sizeof(Metrics) == 72 && sizeof(Metrics::Descriptor) == 128);
 
 template<size_t ConfigSize> struct Graph {
     Module *owner;
@@ -1107,6 +1172,7 @@ template<size_t ConfigSize> struct Graph {
         catalog.fields.data().dependencies = std::make_unique<Dependencies>(&catalog);
         catalog.vptr = catalog_table.methods.data();
         catalog_table.set(2, Catalog::no); // IsDuckCatalog
+        catalog_table.set(6, Catalog::version);
         catalog_table.set(7, +[](Catalog *) -> std::string { return "iceblood"; });
         catalog_table.set(8, Catalog::create_schema);
         catalog_table.set(9, Catalog::lookup);
@@ -1188,6 +1254,30 @@ template<size_t ConfigSize> struct Graph {
     }
 };
 
+// AddFunctionOverload and private catalog writes need not go through
+// Schema::add. Record new definitions after each package finishes, before
+// the next entry point is allowed to mutate the same overload sets.
+void record_owners(Module &module, Catalog &catalog) {
+    auto record = [&](Schema &schema) {
+        for (auto &fn : schema.entries)
+            for (auto &def : fn->overloads) schema.owners[&fn->entry].try_emplace(def, module.name);
+        for (auto kind : {layout::table, layout::scalar}) {
+            for (auto &item : schema.direct_set(kind)->entries) {
+                auto &entry = *item.second;
+                if (entry.deleted || !same_set(entry.kind, kind) || !entry.internal) continue;
+                RegistrationOwner registration(module, entry.extension);
+                for (auto &def : at<Definitions>(&entry, offsetof(FunctionEntry, overloads)))
+                    schema.owners[&entry].try_emplace(def, module.owner());
+            }
+        }
+    };
+    record(catalog.schema);
+    for (auto &schema : catalog.schemas) record(*schema);
+    if (module.loading_dependency)
+        for (auto &item : registered_settings(module))
+            module.setting_owners.try_emplace(item.first, module.name);
+}
+
 void publish_functions(Module &module, Catalog &catalog) {
     // The first matching schema wins for an unqualified reference. A table
     // lookup is independent of the scalar, aggregate and window namespace.
@@ -1199,20 +1289,21 @@ void publish_functions(Module &module, Catalog &catalog) {
     }
     auto visit = [&](Schema &schema) {
         auto emit = [&](const Entry &entry, const Definitions &overloads) {
+            RegistrationOwner registration(module, entry.extension);
             const auto &name = entry.name;
             if (name.find('.') != std::string::npos)
                 return module.skip(name, "unsupported function name");
             if (entry.kind == window_function)
                 return module.skip(name, "window callbacks are unavailable in Iceblood SQL");
             if (&schema != &catalog.schema) {
-                publish(module, entry.kind, schema.entry.name + "." + name, overloads);
+                publish(module, entry.kind, schema.entry.name + "." + name, overloads, schema.owners[&entry]);
                 for (auto *candidate : path) {
-                    if (candidate == &schema) return publish(module, entry.kind, name, overloads);
+                    if (candidate == &schema) return publish(module, entry.kind, name, overloads, schema.owners[&entry]);
                     if (candidate->find(entry.kind, name)) return;
                 }
                 return;
             }
-            publish(module, entry.kind, name, overloads);
+            publish(module, entry.kind, name, overloads, schema.owners[&entry]);
         };
         for (auto &fn : schema.entries) {
             auto host = schema.builtins.find(fn.get());
@@ -1268,6 +1359,7 @@ template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
             graph->extensions.finish(module, loader.description);
         });
     }
+    record_owners(module, graph->catalog);
     // The parent can still extend or replace a dependency's registrations.
     if (module.loading_dependency) return;
     check_config_services(module, graph->config.get());
@@ -1276,10 +1368,10 @@ template<size_t ConfigSize> void attach(Module &module, void (*entry)(void *)) {
     // or add overloads. Keep its complete catalog until registration finishes.
     // Publish only signatures that the Iceblood binder can distinguish.
     publish_functions(module, graph->catalog);
-    if (!graph->metrics.registered.empty()) module.skip(module.name, "extension profiling is disabled");
     publish_macros(module);
     publish_pragmas(module);
     publish_copies(module);
+    publish_filesystem(module);
     publish_logging(module);
     if (graph->casts.map) publish_casts(module, graph->casts.map, &graph->casts, ConfigSize == 1680);
     else if (!graph->casts.providers.empty()) module.skip(module.name, "unsupported custom cast provider");

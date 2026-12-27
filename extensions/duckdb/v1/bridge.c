@@ -545,6 +545,11 @@ static void add_parameter(definition *d, duckdb_logical_type type, const char *n
     }
     d->fn.args[i] = ib_duck_clone_type(type);
     if (id == DUCKDB_TYPE_ANY) d->tags[i] = IB_ANY;
+    else if (id == DUCKDB_TYPE_LIST && ib_duck_type_id(ib_duck_member(type, 0)) == DUCKDB_TYPE_ANY)
+        d->tags[i] = IB_ANY_LIST;
+    else if (id == DUCKDB_TYPE_MAP && ib_duck_type_id(ib_duck_member(type, 0)) == DUCKDB_TYPE_ANY &&
+             ib_duck_type_id(ib_duck_member(type, 1)) == DUCKDB_TYPE_ANY)
+        d->tags[i] = IB_ANY_MAP;
     else if (d->fn.desc.kind == IB_TABLE) d->tags[i] = ib_duck_exact_tag(d->fn.registry, type);
     else d->tags[i] = ib_duck_tag(d->fn.registry, type);
 }
@@ -600,9 +605,9 @@ static duckdb_state register_one(definition *d) {
         // Resolve overloaded numeric parameters on exact widths without
         // erasing JSON aliases or the physical layout for narrow vectors.
         for (idx_t i = 0; i < copy->fn.desc.argc; ++i)
-            if (copy->tags[i] != IB_ANY) copy->tags[i] = ib_duck_exact_tag(fn->registry, copy->fn.args[i]);
+            if (!ib_any_parameter(copy->tags[i])) copy->tags[i] = ib_duck_exact_tag(fn->registry, copy->fn.args[i]);
         for (idx_t i = 0; i < other->fn.desc.argc; ++i)
-            if (other->tags[i] != IB_ANY) other->tags[i] = ib_duck_exact_tag(fn->registry, other->fn.args[i]);
+            if (!ib_any_parameter(other->tags[i])) other->tags[i] = ib_duck_exact_tag(fn->registry, other->fn.args[i]);
         if (copy->fn.desc.argc == other->fn.desc.argc && !!copy->varargs == !!other->varargs &&
             !memcmp(copy->tags, other->tags, copy->fn.desc.argc * sizeof(*copy->tags))) {
             free_definitions(copy);

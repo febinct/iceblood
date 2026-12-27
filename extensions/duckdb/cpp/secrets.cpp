@@ -1,14 +1,41 @@
 #include "secrets.hpp"
 #include "aliases.hpp"
 #include "catalog.hpp"
+#include "client_services.hpp"
 #include "connection.hpp"
 #include "context.hpp"
 #include "hooks.hpp"
 #include "options.hpp"
 #include <charconv>
+#include <cstdlib>
 #include <limits>
 #include <string_view>
 #include <unordered_set>
+
+namespace duckdb {
+struct CatalogTransaction {
+    DatabaseInstance *db;
+    ClientContext *client;
+    Transaction *transaction;
+    uint64_t id, bound;
+    __attribute__((visibility("default"))) ClientContext &GetContext();
+    __attribute__((visibility("default"))) static CatalogTransaction GetSystemCatalogTransaction(ClientContext &);
+};
+static_assert(sizeof(CatalogTransaction) == 40);
+
+ClientContext &CatalogTransaction::GetContext() {
+    if (!client) throw std::runtime_error("catalog transaction has no client");
+    return *client;
+}
+
+CatalogTransaction CatalogTransaction::GetSystemCatalogTransaction(ClientContext &client) {
+    auto &db = DatabaseInstance::GetDatabase(client);
+    auto *system = ibcpp::at<AttachedDatabase *>(&db.GetDatabaseManager(), 8);
+    auto &tx = Transaction::Get(client, *system);
+    // The worker's immutable system catalog has one snapshot at timestamp zero.
+    return {&db, &client, &tx, 0, 1};
+}
+}
 
 namespace ibcpp {
 namespace {
@@ -69,7 +96,16 @@ struct Secrets {
 };
 static_assert(sizeof(SecretProvider) == 128 && sizeof(ProviderSet) == 88 && sizeof(SecretType) == 104);
 static_assert(sizeof(SecretConfig) == 112 && sizeof(Secrets) == 352);
+struct SessionSecrets : Secrets {
+    using Secrets::Secrets;
+    bool published = false;
+};
 
+}
+
+// These result types need external linkage or GCC makes their exported
+// SecretManager and SecretStorage methods local to the worker.
+namespace secret_abi {
 // Owned by the provider. Use its virtual MatchScore and Clone, including
 // for custom subclasses. Do not ask a provider to render key material.
 struct Secret {
@@ -101,7 +137,14 @@ struct Match {
     int64_t score = no_match;
 };
 static_assert(sizeof(Entry) == 48 && sizeof(Match) == 16);
+}
+using secret_abi::Entry;
+using secret_abi::Match;
+using secret_abi::Result;
+using secret_abi::Secret;
+using secret_abi::no_match;
 
+namespace {
 // SecretStorage vtable and leading fields for both Linux ABIs. There is
 // one worker per session. A package's own GetSecretByName/LookupSecret
 // reaches this same storage through its SecretManager, even for a client
@@ -163,6 +206,51 @@ struct Memory {
     virtual bool visible() { return true; }
     virtual bool durable() const { return false; }
 };
+
+// Use the same storage objects and lookup ordering as the package's
+// private manager. The backend owns the object transferred to store().
+struct Backend {
+    void *methods;
+    String name;
+    int64_t offset;
+    template<class F> F method(size_t slot) { return at<F>(methods, slot * sizeof(void *)); }
+    String &storage_name() { return method<String &(*)(Backend *)>(2)(this); }
+    Result store(Owned object, uint8_t conflict, void *tx) {
+        return method<Result (*)(Backend *, Owned, uint8_t, void *)>(3)(this, std::move(object), conflict, tx);
+    }
+    std::vector<Entry> list(void *tx) {
+        return method<std::vector<Entry> (*)(Backend *, void *)>(4)(this, tx);
+    }
+    void drop(const String &key, void *tx) {
+        method<void (*)(Backend *, const String &, uint8_t, void *)>(5)(this, key, 0, tx);
+    }
+    Match lookup(const String &path, const String &type, void *tx) {
+        return method<Match (*)(Backend *, const String &, const String &, void *)>(6)(this, path, type, tx);
+    }
+    Result find(const String &key, void *tx) {
+        return method<Result (*)(Backend *, const String &, void *)>(7)(this, key, tx);
+    }
+    bool visible() { return method<bool (*)(Backend *)>(8)(this); }
+    bool durable() { return method<bool (*)(Backend *)>(9)(this); }
+};
+static_assert(offsetof(Backend, offset) == 40);
+
+duckdb::CatalogTransaction snapshot(Context &context) {
+    return duckdb::CatalogTransaction::GetSystemCatalogTransaction(at<duckdb::ClientContext>(context.client()));
+}
+
+bool permitted(const Module &m, const char *variable, const String &name) {
+    auto *env = std::getenv(variable);
+    if (!env) return false;
+    auto expected = type_key(m.name + "." + name);
+    std::string_view remaining(env);
+    for (;;) {
+        auto end = remaining.find(',');
+        if (type_key(String(remaining.substr(0, end))) == expected) return true;
+        if (end == remaining.npos) return false;
+        remaining.remove_prefix(end + 1);
+    }
+}
 
 [[noreturn]] void invalid() { throw std::runtime_error("invalid extension secret option"); }
 
@@ -306,14 +394,63 @@ String metadata(const Secret &s) {
     return reply;
 }
 
-String create(Module &m, Secrets &manager, Memory &memory, const String &name, std::string_view fields) {
+Backend &backend(Secrets &manager, const String &storage) {
+    return at<Backend>(manager.stores.at(storage).get());
+}
+
+// Only structural metadata crosses the worker boundary. In particular,
+// never ask the storage's objects for a textual representation. Newline
+// delimits rows and NUL delimits columns, both rejected by check_metadata.
+String inventory(Module &m, Backend &store) {
+    Context context(m, Context::Role::bind);
+    auto tx = snapshot(context);
+    String reply;
+    const uint8_t lifetime = store.durable() ? 2 : 1;
+    size_t left = (64u << 20) - 4096;
+    for (auto &entry : store.list(&tx)) {
+        if (!entry.secret || entry.lifetime != lifetime || !IdentifierEqual{}(entry.storage, store.storage_name()))
+            invalid();
+        const auto &s = at<Secret>(entry.secret.get());
+        // Bound the split fields as well as their bytes, including the
+        // three-word string descriptors for a row and its variable scopes.
+        if (left < 160 || s.scope.size() > (left - 160) / 24) invalid();
+        left -= 160 + s.scope.size() * 24;
+        if (!reply.empty()) reply += '\n';
+        reply += lifetime == 2 ? "persistent" : "temporary";
+        for (auto field : {&s.name, &s.type, &s.provider}) {
+            if (field->empty() || field->size() > left) invalid();
+            check_metadata(*field);
+            left -= field->size();
+            reply += '\0';
+            reply += *field;
+        }
+        auto detail = metadata(s);
+        if (detail.size() > left) invalid();
+        left -= detail.size();
+        reply += '\0';
+        reply += detail;
+    }
+    return reply;
+}
+
+String create(Module &m, Secrets &manager, const String &name, std::string_view fields, bool custom) {
     Input input;
     input.type = take(fields);
     input.provider = take(fields);
     input.name = name;
     input.conflict = take(fields) == "replace" ? 2 : 0;
     auto fn = resolve(m, manager, input.type, input.provider);
-    if (!fn || name.empty() || discovers_credentials(*fn)) invalid();
+    if (!fn || name.empty()) invalid();
+    if ((custom || discovers_credentials(*fn)) && input.provider.find('.') == String::npos) invalid();
+    if (custom) {
+        input.storage = take(fields);
+        auto lifetime = take(fields);
+        if (input.storage.empty() || type_key(input.storage) == "memory") invalid();
+        if (lifetime == "persistent") input.lifetime = 2;
+        else if (lifetime != "temporary") invalid();
+    }
+    auto &target = backend(manager, custom ? input.storage : "memory");
+    if (target.durable() != (input.lifetime == 2)) invalid();
     input.provider = fn->provider;
     check_metadata(name);
     check_metadata(input.type);
@@ -338,41 +475,63 @@ String create(Module &m, Secrets &manager, Memory &memory, const String &name, s
             throw std::runtime_error("duplicate extension secret option");
     }
     Context context(m, Context::Role::bind);
+    const auto conflict = input.conflict;
     auto result = fn->create(context.client(), input);
     if (!result) throw std::runtime_error("extension secret provider returned no object");
     const auto &s = at<Secret>(result.get());
     if (!IdentifierEqual{}(s.name, name) || !IdentifierEqual{}(s.type, fn->type) ||
         !IdentifierEqual{}(s.provider, fn->provider)) invalid();
     auto reply = metadata(s);
-    memory.store(std::move(result), input.conflict, nullptr);
+    auto tx = snapshot(context);
+    if (!target.store(std::move(result), conflict, &tx)) invalid();
     return reply;
 }
 }
 
 void make_secrets(Module &m) {
-    auto manager = std::make_shared<Secrets>(m.db);
+    auto manager = std::make_shared<SessionSecrets>(m.db);
     manager->stores.emplace("memory", Owned(new Memory));
     at<void *>(m.db, 96) = manager.get();
     m.secret_state = std::move(manager);
 }
 
 void publish_secrets(Module &m) {
-    auto manager = std::static_pointer_cast<Secrets>(m.secret_state);
-    if (manager->stores.size() > 1) m.skip(m.name, "custom secret storage is unavailable");
-    bool active = false;
+    auto manager = std::static_pointer_cast<SessionSecrets>(m.secret_state);
+    manager->published = true;
+    // A private SecretManager enumerates these maps as well. Exclude
+    // unapproved backends even from its implicit path lookups.
+    for (auto it = manager->stores.begin(); it != manager->stores.end();) {
+        auto &name = it->first;
+        if (type_key(name) == "memory") { ++it; continue; }
+        if (!it->second || name.empty() || type_key(name) == "transaction") {
+            m.skip(m.name, "invalid extension secret storage");
+        } else if (!permitted(m, "ICEBLOOD_EXTENSION_SECRET_STORES", name)) {
+            std::fprintf(stderr, "DuckDB disabled: %.200s: custom secret storage %.200s requires host permission\n",
+                         m.name.c_str(), name.c_str());
+        } else {
+            ++it;
+            continue;
+        }
+        it = manager->stores.erase(it);
+    }
+    bool active = manager->stores.size() > 1;
     for (auto &type : manager->functions) {
-        for (auto &item : type.second.providers) {
-            auto &fn = item.second;
+        auto &providers = type.second.providers;
+        for (auto it = providers.begin(); it != providers.end();) {
+            auto &fn = it->second;
             if (!fn.create) m.skip(type.first, "missing secret provider callback");
-            else if (discovers_credentials(fn))
-                m.skip(type.first, "credential discovery by secret provider " + fn.provider + " is unavailable");
-            else {
-                active = true;
-                for (auto &param : fn.parameters) {
-                    if (supported_option(param.second, true)) continue;
-                    m.skip(type.first, "unsupported secret option type for " + param.first);
-                }
+            for (auto &param : fn.parameters) {
+                if (supported_option(param.second, true)) continue;
+                m.skip(type.first, "unsupported secret option type for " + param.first);
             }
+            if (discovers_credentials(fn) && !permitted(m, "ICEBLOOD_EXTENSION_CREDENTIAL_PROVIDERS", fn.provider)) {
+                std::fprintf(stderr, "DuckDB disabled: %.200s: %.200s secret provider %.200s requires host permission\n",
+                             m.name.c_str(), type.first.c_str(), fn.provider.c_str());
+                it = providers.erase(it);
+                continue;
+            }
+            if (fn.create) active = true;
+            ++it;
         }
     }
     for (auto &type : manager->types)
@@ -387,7 +546,32 @@ void publish_secrets(Module &m) {
             return payload.find('.') == String::npos ? fn->provider : m.name + "." + fn->provider;
         }
         try {
-            if (action == "create") return create(m, *manager, memory, key, payload);
+            if (action == "inventory") {
+                if (type_key(key) == "memory" || !manager->stores.count(key)) return {};
+                return inventory(m, backend(*manager, key));
+            }
+            if (action == "create" || action == "create_in")
+                return create(m, *manager, key, payload, action == "create_in");
+            if (action == "drop_from") {
+                Context context(m, Context::Role::bind);
+                auto tx = snapshot(context);
+                backend(*manager, payload).drop(key, &tx);
+                return "ok";
+            }
+            if (action == "match_in") {
+                std::string_view fields(payload);
+                auto &target = backend(*manager, key);
+                auto type = take(fields);
+                if (!target.visible()) return {};
+                Context context(m, Context::Role::bind);
+                auto tx = snapshot(context);
+                auto result = target.lookup(String(fields), type, &tx);
+                if (!result.entry || !result.entry->secret || result.score == no_match) return {};
+                auto &s = at<Secret>(result.entry->secret.get());
+                if (!IdentifierEqual{}(s.type, type)) invalid();
+                check_metadata(s.name);
+                return std::to_string(result.score) + '\0' + s.name;
+            }
             if (action == "drop") {
                 memory.drop(key, 0, nullptr);
                 return "ok";
@@ -413,6 +597,112 @@ void publish_secrets(Module &m) {
 // Imported registration entry points use the same maps as packages
 // containing their own copies of the loader methods.
 namespace duckdb {
+#define EXPORT __attribute__((visibility("default")))
+struct SecretEntry;
+struct BaseSecret;
+struct SecretMatch {
+    EXPORT const BaseSecret &GetSecret() const;
+};
+struct SecretStorage {
+    virtual ~SecretStorage() = default;
+    EXPORT static ibcpp::Match SelectBestMatch(SecretEntry &, const std::string &, int64_t, SecretMatch &);
+};
+template<class T, class D = std::default_delete<T>, bool = true> struct unique_ptr { std::unique_ptr<T, D> value; };
+
+struct SecretManager {
+    EXPORT static SecretManager &Get(DatabaseInstance &);
+    EXPORT static SecretManager &Get(ClientContext &);
+    EXPORT void LoadSecretStorage(unique_ptr<SecretStorage>);
+    EXPORT ibcpp::Result GetSecretByName(CatalogTransaction, const std::string &, const std::string &);
+    EXPORT ibcpp::Match LookupSecret(CatalogTransaction, const std::string &, const std::string &);
+    EXPORT std::vector<ibcpp::Entry> AllSecrets(CatalogTransaction);
+    ibcpp::SessionSecrets &state() { return ibcpp::at<ibcpp::SessionSecrets>(this); }
+};
+#undef EXPORT
+
+const BaseSecret &SecretMatch::GetSecret() const {
+    auto &match = ibcpp::at<ibcpp::Match>(this);
+    if (!match.entry || !match.entry->secret) throw std::runtime_error("no matching extension secret");
+    return ibcpp::at<BaseSecret>(match.entry->secret.get());
+}
+
+ibcpp::Match SecretStorage::SelectBestMatch(SecretEntry &entry, const std::string &path, int64_t offset,
+                                            SecretMatch &current) {
+    auto &candidate = ibcpp::at<ibcpp::Entry>(&entry);
+    if (!candidate.secret) ibcpp::invalid();
+    auto &secret = ibcpp::at<ibcpp::Secret>(candidate.secret.get());
+    auto score = secret.score(path);
+    auto &prior = ibcpp::at<ibcpp::Match>(&current);
+    const auto *winner = prior.entry.get();
+    auto best = prior.score;
+    if (score != ibcpp::no_match) {
+        if (score < 0 || __builtin_mul_overflow(score, int64_t{100}, &score) ||
+            __builtin_sub_overflow(score, offset, &score) || score == ibcpp::no_match)
+            throw std::runtime_error("invalid extension secret match score");
+        if (!winner || score > best ||
+            (score == best && secret.name < ibcpp::at<ibcpp::Secret>(winner->secret.get()).name)) {
+            winner = &candidate;
+            best = score;
+        }
+    }
+    if (!winner) return {};
+    // The callback can dispose of both candidates immediately after the call.
+    auto copy = std::make_unique<ibcpp::Entry>(ibcpp::at<ibcpp::Secret>(winner->secret.get()));
+    copy->lifetime = winner->lifetime;
+    copy->storage = winner->storage;
+    return {std::move(copy), best};
+}
+
+SecretManager &SecretManager::Get(DatabaseInstance &db) { return *ibcpp::at<SecretManager *>(&db, 96); }
+SecretManager &SecretManager::Get(ClientContext &client) { return Get(DatabaseInstance::GetDatabase(client)); }
+
+void SecretManager::LoadSecretStorage(unique_ptr<SecretStorage> storage) {
+    ibcpp::Owned owned(storage.value.release());
+    if (!owned) throw std::runtime_error("empty extension secret storage");
+    auto &target = ibcpp::at<ibcpp::Backend>(owned.get());
+    auto name = target.storage_name();
+    ibcpp::check_metadata(name);
+    auto &manager = state();
+    std::lock_guard<std::mutex> guard(manager.lock);
+    if (manager.published || name.empty() || ibcpp::type_key(name) == "transaction" || manager.stores.count(name))
+        throw std::runtime_error("invalid extension secret storage registration");
+    for (auto &item : manager.stores)
+        if (ibcpp::at<ibcpp::Backend>(item.second.get()).offset == target.offset)
+            throw std::runtime_error("duplicate extension secret storage tie-break offset");
+    manager.stores.emplace(std::move(name), std::move(owned));
+}
+
+ibcpp::Result SecretManager::GetSecretByName(CatalogTransaction tx, const std::string &name, const std::string &storage) {
+    if (!storage.empty()) return ibcpp::backend(state(), storage).find(name, &tx);
+    ibcpp::Result result;
+    for (auto &item : state().stores) {
+        auto found = ibcpp::at<ibcpp::Backend>(item.second.get()).find(name, &tx);
+        if (!found) continue;
+        if (result) throw std::runtime_error("ambiguous extension secret name");
+        result = std::move(found);
+    }
+    return result;
+}
+
+ibcpp::Match SecretManager::LookupSecret(CatalogTransaction tx, const std::string &path, const std::string &type) {
+    ibcpp::Match best;
+    for (auto &item : state().stores) {
+        auto &store = ibcpp::at<ibcpp::Backend>(item.second.get());
+        if (!store.visible()) continue;
+        auto match = store.lookup(path, ibcpp::type_key(type), &tx);
+        if (match.entry && match.score > best.score) best = std::move(match);
+    }
+    return best;
+}
+
+std::vector<ibcpp::Entry> SecretManager::AllSecrets(CatalogTransaction tx) {
+    std::vector<ibcpp::Entry> result;
+    for (auto &item : state().stores)
+        for (auto &entry : ibcpp::at<ibcpp::Backend>(item.second.get()).list(&tx))
+            result.push_back(std::move(entry));
+    return result;
+}
+
 struct SecretType : ibcpp::SecretType {};
 struct CreateSecretFunction : ibcpp::SecretProvider {};
 

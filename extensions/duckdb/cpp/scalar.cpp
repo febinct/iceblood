@@ -2,6 +2,9 @@
 #include "aliases.hpp"
 #include "catalog.hpp"
 #include "constants.hpp"
+#include "connection.hpp"
+#include "options.hpp"
+#include "settings.hpp"
 #include "vectors.hpp"
 #include <algorithm>
 #include <functional>
@@ -158,6 +161,35 @@ template<class T> void put_number(Value &out, __int128 n) {
 Value cast_argument(const Value &v, const LogicalType &target) {
     Value out{target};
     if (v.is_null) return out;
+    if (v.type == target) return v;
+    if (v.type.id() == 101 && target.id() == 101) {
+        std::vector<Value> children;
+        for (auto &child : v.children()) children.push_back(cast_argument(child, target.child()));
+        out.set_children(std::move(children));
+        return out;
+    }
+    if (target.id() == 15) {
+        if (v.type.id() == 32 || v.type.id() == 33) {
+            // Converting an instant to a calendar date needs the host time zone.
+            Query q("select cast(? as date)", std::vector<Value>{v}, false);
+            if (q.count() != 1 || q.types.size() != 1 || !(q.types[0] == target))
+                throw std::runtime_error("invalid DATE cast response");
+            return q.value(0, 0);
+        }
+        int64_t day;
+        switch (v.type.id()) {
+        case 17: day = 86400; break;
+        case 18: day = 86400000; break;
+        case 19: day = 86400000000LL; break;
+        case 20: day = 86400000000000LL; break;
+        default: throw std::runtime_error("unsupported C++ scalar DATE cast");
+        }
+        auto ticks = int64_t(v.data.lo);
+        auto days = ticks == INT64_MAX ? INT32_MAX : ticks == -INT64_MAX ? -INT32_MAX :
+                    ticks / day - (ticks % day < 0);
+        put_number<int32_t>(out, days);
+        return out;
+    }
     __int128 n;
     switch (v.type.id()) {
     case 10: case 28: n = at<uint8_t>(&v.data); break;
@@ -171,6 +203,7 @@ Value cast_argument(const Value &v, const LogicalType &target) {
     default: throw std::runtime_error("unsupported C++ scalar argument cast");
     }
     switch (target.id()) {
+    case 10: put_number<uint8_t>(out, n != 0); break;
     case 11: put_number<int8_t>(out, n); break;
     case 12: put_number<int16_t>(out, n); break;
     case 13: put_number<int32_t>(out, n); break;
@@ -253,6 +286,85 @@ const char *division_rewrite(const void *node, const Expression &expr) {
     return integral ? "//" : "/";
 }
 
+// A temporal predicate can expose its bounding interval for pushdown and
+// keep a residual function for holes inside it. The callback owns that
+// function's bound data. Verify every operand before executing it, including
+// copies the package made for the two comparisons.
+struct TemporalPredicate {
+    const void *residual = nullptr;
+    std::optional<int64_t> low, high;
+    const std::vector<LogicalType> &types;
+    const Literals &literals;
+    const Function &fn;
+
+    bool argument(const void *node, size_t i) const {
+        if (!node || !(expression_type(node) == types[i])) return false;
+        if (auto expected = literals.get(i)) {
+            auto actual = constant_value(node);
+            return actual && same_literal(*expected, *actual);
+        }
+        return at<uint8_t>(node, 8) == 227 && at<uint8_t>(node, 9) == 36 && reference_index(node) == i;
+    }
+
+    bool accept(const void *node, unsigned depth = 0) {
+        if (!node || depth > 2 || expression_type(node).id() != 10) return false;
+        auto kind = at<uint8_t>(node, 9), op = at<uint8_t>(node, 8);
+        if (kind == 30 && op == 50) { // AND
+            auto &children = at<std::vector<void *>>(node, 72);
+            if (children.size() < 2 || children.size() > 3) return false;
+            for (auto child : children) if (!accept(child, depth + 1)) return false;
+            return true;
+        }
+        if (kind != 33) return false;
+        auto &children = at<std::vector<void *>>(node, 472);
+        if (children.size() != 2 || !argument(children[0], 0))
+            throw std::runtime_error("temporal predicate changed its first operand");
+        if (op == 27 || op == 30) { // < or >=
+            auto &limit = op == 27 ? high : low;
+            auto *value = constant_value(children[1]);
+            if (limit || !value || value->is_null || !(value->type == types[0])) return false;
+            limit = at<int64_t>(&value->data);
+            return true;
+        }
+        auto &bound = at<BoundScalar>(node, 72);
+        if (op != 141 || residual || !argument(children[1], 1) ||
+            bound.signature.definition != fn.definition || bound.signature.simple.args != types ||
+            !bound.scalar.execute || bound.scalar.init || bound.scalar.modified_databases)
+            throw std::runtime_error("unsupported temporal predicate residual");
+        residual = node;
+        return true;
+    }
+
+    void run(ib_call &call, Expression &expr, Chunk &input, Chunk &output, uint64_t offset, uint64_t count) const {
+        // ExpressionState::expr must refer to the residual, whose BindInfo
+        // can differ from the original function's. The tree lives through
+        // this invocation and the state remains owned by Expression.
+        auto &execute = at<BoundScalar>(residual, 72).scalar.execute;
+        auto &current = at<const void *>(expr.state(), 8);
+        struct Restore {
+            const void *&slot;
+            const void *original;
+            ~Restore() { slot = original; }
+        } restore{current, current};
+        current = residual;
+        execute(at<duckdb::DataChunk>(input.chunk()), at<duckdb::ExpressionState>(expr.state()),
+                at<duckdb::Vector>(output.vector()));
+        output.copy(call, count, offset);
+        auto &arg = call.args[0];
+        for (uint64_t i = offset; i < offset + count; ++i) {
+            if (!arg.valid[i]) {
+                call.out->valid[i] = 0;
+                continue;
+            }
+            auto time = static_cast<const int64_t *>(arg.data)[i];
+            if (time < *low || time >= *high) {
+                call.out->valid[i] = 1;
+                static_cast<uint64_t *>(call.out->data)[i] = 0;
+            }
+        }
+    }
+};
+
 void invoke(ib_call &call, bool describe) {
     auto &overload = *static_cast<Function *>(call.user);
     Arguments arguments(overload, call);
@@ -276,22 +388,34 @@ void invoke(ib_call &call, bool describe) {
     const auto positional = simple.positional;
     const auto named = simple.named;
     duckdb::BindFunctionInput args{expr.client(), &simple, &expr.children(), &arguments.names};
+    size_t bound_count = incoming.size();
     auto valid = [&] {
         scalar.check();
-        return simple.positional == positional && simple.named == named && simple.args.size() == incoming.size() &&
+        return simple.positional == positional && simple.named == named && simple.args.size() == bound_count &&
                signature.logical_args == incoming && (dynamic || simple.result == declared) && scalar.nulls == source.nulls &&
                scalar.stability == source.stability && scalar.capture_aliases == source.capture_aliases &&
                scalar.expression_names == source.expression_names && scalar.ordered == source.ordered;
     };
     std::vector<size_t> casts;
     if (scalar.resolve) {
+        // A constrained ANY's score is part of the declaration. The
+        // resolver sees it alongside the actual input expression type.
+        if (arguments.mapped) {
+            for (auto &[index, type] : arguments.constraints) simple.args.at(index) = type;
+        } else {
+            for (size_t i = 0; i < fn.declared.size(); ++i) {
+                auto type = copy_type(fn.declared[i]);
+                if (type.id() == any_id && at<uint8_t>(type.info, 8)) simple.args.at(i) = type;
+            }
+        }
         ResolveInput input{args, bound.get(), &expr.children()};
         scalar.resolve(input);
         if (!valid() || !expr.arguments_unchanged())
             throw std::runtime_error("scalar resolve changed its arguments, result type or properties");
         for (size_t i = 0; i < incoming.size(); ++i) {
             auto &target = simple.args[i];
-            if (is_any(target)) target = incoming[i];
+            target = parameter_target(target);
+            if (has_any(target)) target = bind_any(target, incoming[i]);
             if (target == incoming[i]) continue;
             Module schema;
             read_type(schema, &target);
@@ -307,7 +431,10 @@ void invoke(ib_call &call, bool describe) {
         const auto resolved = simple.args;
         BindInput input{args, bound.get(), nullptr};
         bind_data = scalar.bind(input);
-        if (!valid() || simple.args != resolved || !expr.arguments_unchanged())
+        bound_count = simple.args.size();
+        if (!valid() || bound_count > resolved.size() ||
+            !std::equal(simple.args.begin(), simple.args.end(), resolved.begin()) ||
+            !expr.accept_removed_constants(bound_count))
             throw std::runtime_error("scalar bind changed its arguments, result type or properties");
         expr.set_bind_info(bind_data.get());
     }
@@ -325,6 +452,8 @@ void invoke(ib_call &call, bool describe) {
     at<LogicalType>(expr.expr(), 56) = simple.result;
     auto &result = signature.logical_result;
     Owned replacement;
+    std::optional<Literals> original;
+    std::optional<TemporalPredicate> range;
     const Value *constant = nullptr;
     uint64_t reference = UINT64_MAX;
     if (scalar.bind_expression) {
@@ -349,6 +478,14 @@ void invoke(ib_call &call, bool describe) {
             constant = constant_value(replacement.get());
             if (constant) {
                 if (!(constant->type == result)) throw std::runtime_error("scalar replacement type mismatch");
+            } else if (at<uint8_t>(replacement.get(), 9) == 30 && result.id() == 10 &&
+                       call.argc == 2 && resolved.size() == 2 && casts.empty() && !arguments.packed &&
+                       (!arguments.mapped || arguments.present == 3) && resolved[1].id() == 25 && (resolved[0].id() == 19 || resolved[0].id() == 20 ||
+                       resolved[0].id() == 32 || resolved[0].id() == 33)) {
+                original.emplace(module, fn, binding);
+                range.emplace(TemporalPredicate{nullptr, {}, {}, simple.args, *original, fn});
+                if (!range->accept(replacement.get()) || !range->low || !range->high || !range->residual)
+                    throw std::runtime_error("unsupported C++ temporal predicate replacement");
             } else {
                 reference = reference_index(replacement.get());
                 if (reference >= resolved.size() || !(resolved[reference] == result))
@@ -369,7 +506,7 @@ void invoke(ib_call &call, bool describe) {
     const std::vector<LogicalType> logical_results{result};
     // A replacement can discard nullable children. If the callback leaves
     // the original strict function in place, skip NULL rows before dispatch.
-    const bool strict = !replacement && !source.nulls && (fn.desc.flags & IB_CALLED_ON_NULL);
+    const bool strict = (!replacement || range) && !source.nulls && (fn.desc.flags & IB_CALLED_ON_NULL);
     for (uint64_t offset = 0; offset < call.count;) {
         auto count = std::min<uint64_t>(call.count - offset, 2048);
         if (strict) {
@@ -385,9 +522,13 @@ void invoke(ib_call &call, bool describe) {
             Chunk(std::vector<Value>{*constant}, &results, count).copy(call, count, offset);
         } else {
             auto input = arguments.chunk(module, call, incoming, count, offset);
+            if (bound_count < incoming.size()) input->truncate(bound_count);
             for (auto i : casts)
-                if (!replacement || i == reference) input->cast(i, simple.args[i], cast_argument);
-            if (replacement) {
+                if (i < bound_count && (!replacement || i == reference)) input->cast(i, simple.args[i], cast_argument);
+            if (range) {
+                Chunk output(module, results, count, &logical_results);
+                range->run(call, expr, *input, output, offset, count);
+            } else if (replacement) {
                 input->project(call, reference, offset, result);
             } else {
                 Chunk output(module, results, count, &logical_results);
@@ -412,7 +553,7 @@ void Arguments::label(Expression &expr, const Function &fn, const ib_call &call)
     auto &children = expr.children();
     size_t child = 0;
     for (size_t i = 0; i < call.argc; ++i) {
-        if (mapped && !((present >> i) & 1) && ((mapped->table.options >> i) & 1)) continue;
+        if (mapped && !supplied(call, present, i) && mapped->option(i)) continue;
         if (packed && i + 1 == call.argc) {
             while (child < children.size()) {
                 at<std::string>(children[child], 16) = names.at(child);
@@ -431,6 +572,37 @@ const std::shared_ptr<const void> &division_definition(bool integral) {
     return integral ? whole : real;
 }
 
+// Cast once into storage shared by the registered and expanded signatures.
+// The package owns the original default and can reuse it in other overloads.
+const void *cast_default(Function &fn, const Value &source, const LogicalType &target) {
+    auto from = source.type.id(), to = target.id();
+    auto integral = [](uint8_t id) { return (id >= 10 && id <= 14) || (id >= 28 && id <= 31); };
+    Value result;
+    if (source.type.has_extension() || target.has_extension() ||
+        !source.type.alias().empty() || !target.alias().empty())
+        throw std::runtime_error("unsupported C++ parameter default alias cast");
+    if (integral(from) && (integral(to) || to == 22 || to == 23 || to == 25)) {
+        result = cast_argument(source, target);
+    } else if (from == 25) {
+        result = literal_value(target, source.bytes());
+    } else if (from == enum_id && to == 25) {
+        result = literal_value(target, render_scalar(source));
+    } else {
+        // Delegate fractional rounding, DECIMAL scale and temporal casts to
+        // Iceblood. Never concatenate a package value or type alias into SQL.
+        if (!option_leaf(source.type, false) && from != 21)
+            throw std::runtime_error("unsupported C++ parameter default source");
+        if (!supported_option(target) && to != 21)
+            throw std::runtime_error("unsupported C++ parameter default target");
+        Query query("select cast(? as " + render_literal_type(target) + ")", {source}, false);
+        if (query.count() != 1 || query.types.size() != 1 || !(query.types.front() == target))
+            throw std::runtime_error("invalid C++ parameter default cast result");
+        result = query.value(0, 0);
+    }
+    if (result.is_null) throw std::runtime_error("invalid NULL from C++ parameter default cast");
+    return fn.converted_defaults.emplace_back(std::make_shared<Value>(std::move(result))).get();
+}
+
 void register_scalar(Module &module, Function &fn, const void *raw) {
     const auto &scalar = at<Scalar>(raw, layout::properties);
     scalar.check();
@@ -446,7 +618,7 @@ void register_scalar(Module &module, Function &fn, const void *raw) {
         fn.desc.result = read_type(module, &declared);
     }
     fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
-    if (scalar.bind_expression || fn.table.base.optional) fn.desc.flags |= IB_CALLED_ON_NULL;
+    if (scalar.bind_expression || fn.has_optional()) fn.desc.flags |= IB_CALLED_ON_NULL;
     fn.desc.scalar = [](ib_call *call) { return guarded(call, [&] { invoke(*call, false); }); };
 }
 }

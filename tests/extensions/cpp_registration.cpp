@@ -1,5 +1,6 @@
 #include "context.hpp"
 #include "registration.hpp"
+#include "scalar.hpp"
 #include "types.hpp"
 #include "vectors.hpp"
 #include <cassert>
@@ -116,22 +117,51 @@ void check_options(Module &m) {
         }
     }
 
-    // At capacity aliases must not displace a later canonical option.
+    // Aliases stay available even when the canonical names span several words.
     auto full = options(type);
-    for (int i = 1; i < IB_MAX_DYNAMIC_ARGS; ++i)
+    for (int i = 1; i < 129; ++i)
         full->signature.options->push_back({"opt" + std::to_string(i), {}, type});
     publish(m, layout::table, "full_options", {full});
     assert(m.functions.size() == 2);
     auto &last = *m.functions.back();
-    assert(last.desc.argc == IB_MAX_DYNAMIC_ARGS && last.table.options == UINT64_MAX);
-    assert(!std::strcmp(last.table.base.names[63], "opt63"));
+    assert(last.desc.argc == 131 && last.table.options == UINT64_MAX && (last.desc.flags & IB_WIDE_ARGS));
+    const auto &wide = *static_cast<const ib_wide_parameters *>(last.desc.user);
+    assert(!std::strcmp(wide.base.base.names[128], "opt128"));
+    assert(!std::strcmp(wide.base.base.names[130], "delta"));
+    assert(wide.tail[66] == (IB_OPTIONAL | IB_OPTION));
+    uint8_t valid = 1;
+    uint64_t present = 0;
+    std::vector<ib_vector> args(131);
+    std::vector<uint8_t> tail(67);
+    tail[66] = IB_SUPPLIED;
+    args[130] = {IB_BIGINT, &value, &valid};
+    ib_table_schema schema{};
+    ib_call_with_arguments frame{};
+    frame.tail = tail.data();
+    auto &call = frame.base.base.base;
+    char error[IB_ERROR_SIZE]{};
+    call.error = error;
+    call.user = wide.base.base.user;
+    call.other = &present;
+    call.out = reinterpret_cast<ib_vector *>(&schema);
+    call.args = args.data();
+    call.argc = args.size();
+    call.count = 1;
+    assert(last.desc.scalar(&call));
+    assert(!std::strcmp(schema.columns[0].name, "step"));
+    call.release(call.owner);
+    call.release = nullptr;
+    args[0] = args[130];
+    present = 1;
+    assert(!last.desc.scalar(&call) && std::strstr(error, "duplicate C++ table argument step"));
 }
 
 struct Scalar {
     Signature signature;
     uint8_t stability = 0, special = 0, flags[6]{};
     std::function<void(duckdb::DataChunk &, duckdb::ExpressionState &, duckdb::Vector &)> execute;
-    void *select = nullptr, *resolve = nullptr;
+    void *select = nullptr;
+    void (*resolve)(void *) = nullptr;
     Owned (*bind)(void *);
     void *other[12]{};
     std::shared_ptr<void> info;
@@ -166,10 +196,80 @@ std::shared_ptr<Scalar> add(const LogicalType &type, const LogicalType &second) 
     return scalar;
 }
 
+void check_temporal(Module &m) {
+    struct Pattern {
+        void *vptr = nullptr;
+        uint8_t kind = 10, id = any_id, physical = 255, immortal = 1;
+        uint32_t refs = 0;
+        std::string alias;
+        void *extension = nullptr;
+        LogicalType target;
+        uint64_t score = 200;
+    } pattern;
+    pattern.target = make_type(m, IB_ANY);
+    auto type = make_type(m, IB_DATE);
+    auto fn = std::make_shared<Scalar>();
+    fn->signature.params = {{"x", LogicalType(reinterpret_cast<TypeInfo *>(&pattern)), {}, layout::positional},
+                            {"mode", type, std::make_shared<Value>(Value{type, false, {1, 0}}), layout::standard}};
+    fn->signature.result = type;
+    fn->resolve = [](void *input) {
+        auto &types = at<BoundSimple *>(input, 8)->args;
+        auto &args = *at<std::vector<void *> *>(input, 16);
+        assert(types.size() == 2 && is_any(types[0]) && at<uint64_t>(types[0].info, 64) == 200);
+        if (expression_type(args[0]).id() != 19) throw std::runtime_error("expected timestamp");
+        types[0] = make_type(Module{}, IB_DATE);
+    };
+    fn->bind = [](void *input) {
+        auto &types = at<BoundSimple *>(input, 8)->args;
+        auto &args = *at<std::vector<void *> *>(input, 16);
+        assert(expression_type(args.front()).id() == 15);
+        Destroy{}(args.back());
+        args.pop_back();
+        types.pop_back();
+        return Owned{};
+    };
+    fn->execute = [](duckdb::DataChunk &chunk, duckdb::ExpressionState &, duckdb::Vector &out) {
+        assert(at<uintptr_t>(&chunk, 8) - at<uintptr_t>(&chunk) == 24);
+        set_vector_value(&out, 0, chunk_value(&chunk, 0, 0));
+    };
+    auto before = m.functions.size();
+    publish(m, layout::scalar, "temporal", {fn});
+    assert(m.functions.size() == before + 1);
+    auto &f = *m.functions.back();
+    assert(f.args[0] == IB_ANY_COST_BASE + 200);
+    int64_t ticks = -1, result = 0;
+    uint8_t absent = 0, valid = 1, written = 0;
+    ib_vector args[] = {{IB_TIMESTAMP, &ticks, &valid}, {IB_DATE, &ticks, &absent}};
+    ib_vector out{IB_DATE, &result, &written};
+    ib_call_with_types frame{};
+    auto &call = frame.base;
+    char error[IB_ERROR_SIZE]{};
+    call.error = error;
+    call.user = &f;
+    call.argc = 2;
+    call.count = 1;
+    call.args = args;
+    call.out = &out;
+    frame.present = 1;
+    assert(f.desc.scalar(&call) && written && result == -1);
+    args[0].type = IB_INTEGER;
+    assert(!f.desc.scalar(&call) && std::strstr(error, "expected timestamp"));
+    args[0].type = IB_TIMESTAMP;
+    args[1].valid = &valid;
+    frame.present = 3;
+    assert(!f.desc.scalar(&call) && std::strstr(error, "scalar bind changed"));
+    // The fixture's immortal declaration is borrowed from this frame.
+    m.functions.pop_back();
+}
+
 void check_defaults(Module &m) {
     auto type = make_type(m, IB_BIGINT);
     auto any = make_type(m, IB_ANY);
     publish(m, layout::scalar, "add_defaults", {add(type, any)});
+    auto converted = add(type, type);
+    converted->signature.params[1].value->type = make_type(m, IB_INTEGER);
+    publish(m, layout::scalar, "converted_defaults", {converted});
+    assert(converted->signature.params[1].value->type.id() == 13);
     auto strict = add(type, type);
     strict->signature.params[1].value = std::make_shared<Value>();
     publish(m, layout::scalar, "strict_defaults", {strict});
@@ -216,7 +316,84 @@ void check_defaults(Module &m) {
             }
         }
     }
-    assert(calls == 20);
+    assert(calls == 24);
+}
+
+void check_table_binding(Module &m) {
+    auto type = make_type(m, IB_UINTEGER);
+    auto integer = make_type(m, IB_INTEGER);
+    auto make_table = [&](int32_t value) {
+        auto table = options(type);
+        auto &sig = table->signature;
+        sig.options.reset();
+        auto step = std::make_shared<Value>(Value{integer, false, {uint32_t(value), 0}});
+        sig.params = {{"step", type, step, layout::keyword}};
+        table->bind = [](void *, void *input, Types &types, Names &names) {
+            using Named = std::vector<std::pair<std::string, Value>>;
+            auto &args = *at<Named *>(input, 8);
+            assert(args.size() == 1 && args[0].first == "step");
+            assert(args[0].second.type.id() == 30 && args[0].second.data.lo == 42);
+            types.push_back(args[0].second.type);
+            names.push_back("step");
+            return Owned{};
+        };
+        return table;
+    };
+    auto before = m.functions.size();
+    publish(m, layout::table, "invalid_default", {make_table(-1)});
+    assert(m.functions.size() == before);
+    publish(m, layout::table, "unsigned_default", {make_table(42)});
+    assert(m.functions.size() == before + 1);
+    ib_table_schema schema{};
+    char error[IB_ERROR_SIZE]{};
+    uint64_t present = 0;
+    uint8_t valid = 0;
+    ib_vector arg{IB_UINTEGER, nullptr, &valid};
+    ib_call call{};
+    call.error = error;
+    call.user = m.functions.back()->table.base.user;
+    call.other = &present;
+    call.out = reinterpret_cast<ib_vector *>(&schema);
+    call.args = &arg;
+    call.argc = call.count = 1;
+    assert(m.functions.back()->desc.scalar(&call));
+    assert(schema.count == 1 && schema.columns[0].type == IB_UINTEGER);
+    call.release(call.owner);
+
+    auto kwargs = options(type);
+    kwargs->signature.options.reset();
+    kwargs->signature.params.front().type = type;
+    kwargs->bind = make_table(42)->bind;
+    publish(m, layout::table, "open_options", {kwargs});
+    assert(m.functions.size() == before + 2);
+    auto &fn = *m.functions.back();
+    assert(fn.keyword_type == IB_UINTEGER && fn.args.front() == IB_ANY);
+    std::string payload(1, '\1');
+    uint64_t step = 42;
+    payload.append(reinterpret_cast<const char *>(&step), sizeof(step));
+    ib_string data{payload.data(), payload.size()};
+    valid = present = 1;
+    arg = {m.shape(IB_STRUCT, {{"step", IB_UINTEGER}}), &data, &valid};
+    call.user = fn.table.base.user;
+    assert(fn.desc.scalar(&call));
+    assert(schema.count == 1 && schema.columns[0].type == IB_UINTEGER);
+    call.release(call.owner);
+    arg.type = m.shape(IB_STRUCT, {{"step", IB_INTEGER}});
+    assert(!fn.desc.scalar(&call) && std::strstr(error, "C++ keyword argument type mismatch"));
+
+    auto scan = make_table(42);
+    scan->bind = nullptr;
+    scan->scan = [](void *, void *, void *) { assert(false); };
+    publish(m, layout::table, "plan_scan", {scan});
+    assert(m.functions.size() == before + 3);
+    auto &plan = *m.functions.back();
+    assert(plan.desc.kind == IB_TABLE && !std::strcmp(plan.desc.name, "plan_scan"));
+    assert(plan.desc.argc == 1 && plan.desc.args[0] == IB_UINTEGER);
+    call.user = plan.table.base.user;
+    present = valid = 0;
+    arg = {IB_UINTEGER, nullptr, &valid};
+    assert(!plan.desc.scalar(&call) && std::strstr(error, "directly - it has no bind function"));
+    assert(!plan.desc.init(&call) && std::strstr(error, "directly - it has no bind function"));
 }
 
 void check_scalar_options(Module &m) {
@@ -256,6 +433,30 @@ void check_scalar_options(Module &m) {
     args[1] = args[3];
     frame.present = 10;
     assert(!desc.scalar(&call) && std::strstr(error, "duplicate C++ argument step"));
+
+    // An alias above slot 127 compacts to argument 1. The bind callback
+    // checks the concrete value and canonical name before execution.
+    auto wide = std::make_shared<Scalar>(*fn);
+    auto options = std::make_shared<std::vector<Option>>(*sig.options);
+    wide->signature.options = options;
+    for (int i = 0; i < 128; ++i) options->push_back({"extra" + std::to_string(i), {}, type});
+    publish(m, layout::scalar, "wide_scalar_options", {wide});
+    auto &last = *m.functions.back();
+    assert(last.desc.argc == 132 && !std::strcmp(last.names.back(), "delta"));
+    ib_call_with_arguments extended{};
+    std::vector<uint8_t> tail(68);
+    tail.back() = IB_LITERAL | IB_SUPPLIED;
+    extended.tail = tail.data();
+    auto &high = extended.base.base.base;
+    high = call;
+    high.user = last.table.base.user;
+    high.argc = last.desc.argc;
+    constants = 0;
+    std::vector<ib_vector> inputs(high.argc, empty);
+    inputs.back() = args[3];
+    high.args = inputs.data();
+    written = 0;
+    assert(last.desc.scalar(&high) && written && result == 47);
 }
 
 void check_variadic(Module &m) {
@@ -314,7 +515,9 @@ int main() {
         m.version = version;
         check_options(m);
         check_defaults(m);
+        check_table_binding(m);
         check_scalar_options(m);
         check_variadic(m);
+        check_temporal(m);
     }
 }

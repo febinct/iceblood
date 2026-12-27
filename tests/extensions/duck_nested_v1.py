@@ -7,6 +7,17 @@ from check_v1 import package
 
 
 def queries(run):
+    run("select v1_ticks(x::timestamp_s) as s, v1_ticks(x::timestamp_ms) as ms, v1_ticks(x) as us "
+        "from (values (timestamp '1969-12-31 23:59:58.750')) t(x)", [(-1, -1250, -1250000)])
+    run("select typeof(v1_sec(i)) as s, typeof(v1_ms(i)) as ms, epoch_us(v1_sec(i)) as s_us, "
+        "epoch_us(v1_ms(i)) as ms_us from (values (-3::bigint), (12)) t(i) order by i",
+        [("TIMESTAMP_S", "TIMESTAMP_MS", -3000000, -3000), ("TIMESTAMP_S", "TIMESTAMP_MS", 12000000, 12000)])
+    run("select v1_sec(null::bigint) is null as s, v1_ms(null::bigint) is null as ms", [(True, True)])
+    run("select v1_ticks('-infinity'::timestamp_s) as low, v1_ticks('infinity'::timestamp_ms) as high, "
+        "isinf(v1_sec(9223372036854775807::bigint)) as pos, isinf(v1_ms((-9223372036854775807)::bigint)) as neg",
+        [(-(2**63 - 1), 2**63 - 1, True, True)])
+    run("select v1_list_lengths(5::bigint) as base, "
+        "v1_list_lengths(3::bigint, [1, null], ['a'], [map(['x'], [1])]) as total", [(5, 7)])
     run("select v1_casts(1::bigint)", [(1,)])
     run("select x['a'][1].label as s, x['a'][1].items[3] as n, x['a'][1].items[2] is null as missing, "
         "x['a'][2] is null as no_row, length(x['b']) as empty, x['c'] is null as no_list "
@@ -52,6 +63,13 @@ def checks(binary, bridge, include, folder):
         queries(reference(db))
     run = cli(binary, f"{bridge}={fixture}", lifecycle=("nested_v1",))
     queries(run)
+    # The host elides NULL rows before dispatching a strict callback, even
+    # when that callback copies only the input data and no validity mask.
+    run("select epoch_us(v1_sec(i)) as s, epoch_us(v1_ms(i)) as ms "
+        "from (values (-3::bigint), (null)) t(i) order by i nulls last", [(-3000000, -3000), (None, None)])
+    run("select v1_list_lengths(0::bigint, 43)", error="no overload")
+    run("select v1_sec(9223372036855::bigint)", error="timestamp out of range")
+    run("select v1_ms((-9223372036854776)::bigint)", error="timestamp out of range")
     run("select v1_broken(1::bigint)", error="DuckDB list entry out of bounds")
     run("select v1_broken(2::bigint)", error="DuckDB vector memory limit")
     run("select v1_nodes(1::bigint)", [(4095,)])

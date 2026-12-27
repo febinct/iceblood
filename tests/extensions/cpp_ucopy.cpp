@@ -319,6 +319,9 @@ void entry(void *loader) {
     set(11, check_operator);
     set(19, read_rows);
     create(schema, {}, r);
+    auto builtin = r;
+    builtin.path.back() = "parquet";
+    create(schema, {}, builtin);
     // A write-only declaration must not open a file without both
     // callbacks to flush local and global state.
     for (auto slot : {8, 9}) {
@@ -369,9 +372,14 @@ void check(const char *version) {
     });
     assert(found != m.functions.end());
     assert(std::count_if(m.functions.begin(), m.functions.end(),
-                         [](auto &fn) { return fn->desc.kind == IB_COPY; }) == 3);
+                         [](auto &fn) { return fn->desc.kind == IB_COPY; }) == 4);
+    assert(std::any_of(m.functions.begin(), m.functions.end(), [](auto &fn) {
+        return fn->desc.kind == IB_COPY && fn->name == "parquet" &&
+               !std::strcmp(fn->desc.name, "copy_fixture:parquet") && fn->desc.flags == IB_REGISTRATION_OWNER;
+    }));
     const auto &f = (*found)->desc;
-    assert(f.state_size == sizeof(void *) && !f.flags && !f.result && !f.argc);
+    assert(f.state_size == sizeof(void *) && f.flags == IB_REGISTRATION_OWNER && !f.result && !f.argc);
+    assert(!std::strcmp(f.name, "copy_fixture:records"));
     char root[] = "/tmp/cpp-copy-XXXXXX";
     assert(mkdtemp(root));
     auto destination = fs::path(root) / "my file.part.rec";

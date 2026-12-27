@@ -1,5 +1,6 @@
 #include "constants.hpp"
 #include "context.hpp"
+#include "timestamp.h"
 #include "variant.hpp"
 #include <charconv>
 #include <cmath>
@@ -10,25 +11,29 @@
 namespace ibcpp {
 Literals::Literals(const Module &module, const Function &fn, const ib_call &call) {
     auto n = fn.args.size();
-    if (n > IB_MAX_ARGS) throw std::runtime_error("too many C++ arguments");
+    if (n > IB_MAX_WIDE_ARGS) throw std::runtime_error("too many C++ arguments");
     if (fn.desc.flags & IB_PARAMETERS) {
         // The call has already been reordered, and any catch-all STRUCT
         // split into named fields. Only constants have a retained value.
         values.resize(n);
+        literal.resize(n);
         for (size_t i = 0; i < n; ++i) {
             if (!fn.defaults.at(i)) continue;
-            mask |= UINT64_C(1) << i;
+            literal[i] = true;
             values[i] = copy_value(fn.defaults[i]);
         }
         return;
     }
-    if (call.other) mask = at<uint64_t>(call.other);
+    const auto mask = call.other ? at<uint64_t>(call.other) : 0;
     if (!mask) return;
     if (!call.count || !call.args || call.argc != n || (n < 64 && (mask >> n)))
         throw std::runtime_error("invalid C++ scalar literal mask");
+    if (n > 64) throw std::runtime_error("missing C++ parameter descriptor");
     values.resize(n);
+    literal.resize(n);
     for (size_t i = 0; i < n; ++i) {
-        if (!get(i)) continue;
+        literal[i] = (mask >> i) & 1;
+        if (!literal[i]) continue;
         values[i] = make_value(argument_type(module, fn, i, call), call.args[i]);
     }
 }
@@ -145,6 +150,7 @@ const Fields &fields(const LogicalType &type) { return at<Fields>(type.info, 56)
 std::string sql_type(const LogicalType &t) {
     if (!t.alias().empty()) return t.alias();
     switch (t.id()) {
+    case type_id: return "TYPE";
     case sqlnull_id: return "\"NULL\"";
     case array_id: return sql_type(t.child()) + "[" + std::to_string(t.array_size()) + "]";
     case variant_id: return "VARIANT";
@@ -155,6 +161,8 @@ std::string sql_type(const LogicalType &t) {
     case 14: return "BIGINT";
     case 15: return "DATE";
     case 16: return "TIME";
+    case 17: return "TIMESTAMP_S";
+    case 18: return "TIMESTAMP_MS";
     case 19: return "TIMESTAMP";
     case 20: return "TIMESTAMP_NS";
     case 21: return "DECIMAL(" + std::to_string(at<uint8_t>(t.info, 56)) + "," +
@@ -174,10 +182,12 @@ std::string sql_type(const LogicalType &t) {
     case 50: return "HUGEINT";
     case 54: return "UUID";
     case 60: return t.crs().empty() ? "GEOMETRY" : "GEOMETRY(" + quote(t.crs()) + ")";
-    case 100: {
-        std::string out = "STRUCT(";
-        for (const auto &[name, child] : fields(t)) {
-            if (out.size() > 7) out += ", ";
+    case 100: case union_id: {
+        const size_t first = t.id() == union_id ? 1 : 0;
+        std::string out = first ? "UNION(" : "STRUCT(";
+        for (size_t i = first; i < fields(t).size(); ++i) {
+            const auto &[name, child] = fields(t)[i];
+            if (i != first) out += ", ";
             out += identifier(name) + " " + sql_type(child);
         }
         return out + ")";
@@ -278,6 +288,8 @@ std::string temporal(const Value &v) {
     if (ticks == infinity) return "infinity";
     if (ticks == -infinity) return "-infinity";
     if (id == 15) return date(ticks);
+    if ((id == 17 || id == 18) && !ib_timestamp_micros(id == 17 ? IB_TIMESTAMP_S : IB_TIMESTAMP_MS, ticks, &ticks))
+        throw std::runtime_error("C++ timestamp out of range");
     bool nanos = id == 20 || id == 33;
     int64_t unit = nanos ? 86400000000000LL : 86400000000LL;
     auto days = ticks / unit, time = ticks % unit;
@@ -351,11 +363,17 @@ std::string render_scalar(const Value &v) {
     case 21: case 49: case 50: return wide_number(v);
     case 22: return floating(at<float>(&v.data), false);
     case 23: return floating(at<double>(&v.data), false);
+    case type_id: return type_name(v.bytes());
     case 25: return v.bytes();
     case 26: return blob(v.bytes());
     case 54: return uuid(v.data);
-    case 15: case 16: case 19: case 20: case 32: case 33: return temporal(v);
+    case 15: case 16: case 17: case 18: case 19: case 20: case 32: case 33: return temporal(v);
     case 27: return interval(v);
+    case union_id: {
+        const auto &children = v.children();
+        validate_union(children);
+        return render_scalar(children.at(1 + at<uint8_t>(&children.front().data)));
+    }
     case enum_id: {
         auto p = v.type.physical();
         auto index = p == 2 ? at<uint8_t>(&v.data) : p == 4 ? at<uint16_t>(&v.data) : at<uint32_t>(&v.data);
@@ -372,14 +390,22 @@ std::string render_literal(const Value &v, bool exact_decimals) {
     case 21: return exact_decimals ? quote(wide_number(v)) + "::" + sql_type(v.type) : render_scalar(v);
     case 22: return floating(at<float>(&v.data), true);
     case 23: return floating(at<double>(&v.data), true);
+    case type_id: return quote(type_name(v.bytes())) + "::TYPE";
     case 25: return quote(v.bytes());
-    case 26: case 54: case 15: case 16: case 19: case 20: case 32: case 33: case 27:
+    case 26: case 54: case 15: case 16: case 17: case 18: case 19: case 20: case 32: case 33: case 27:
         return quote(render_scalar(v)) + "::" + sql_type(v.type);
     // Both supported versions store normalized little-endian WKB. The
     // BLOB cast preserves every ordinate without a WKT formatting pass.
     case 60: return quote(blob(v.bytes())) + "::BLOB::" + sql_type(v.type);
     case enum_id: return quote(render_scalar(v));
     case variant_id: return quote(encode_variant(v)) + "::JSON::VARIANT";
+    case union_id: {
+        const auto &children = v.children();
+        validate_union(children);
+        size_t i = 1 + at<uint8_t>(&children.front().data);
+        return "union_value(" + identifier(fields(v.type).at(i).first) + " := " +
+               render_literal(children.at(i), exact_decimals) + ")::" + sql_type(v.type);
+    }
     case 100: case 101: case 102: case array_id: {
         bool object = v.type.id() == 100, map = v.type.id() == 102;
         std::string text = object ? "{" : map ? "MAP {" : "[";

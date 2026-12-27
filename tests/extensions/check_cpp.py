@@ -65,7 +65,7 @@ def queries(run):
     run("select cpp_weighted_sum(i) from range(17) t(i)", [(272,)])
     run("select cpp_weighted_sum(i, i + 1, factor := 3) from range(4097) t(i)", [(4097 ** 2 * 3,)])
     run("select cpp_lists(['one', 'two']) as a, cpp_lists([1,2]) as b", [(101, 101)])
-    run("select cpp_lists(1::bigint)", error="expected a LIST argument")
+    run("select cpp_lists(1::bigint)", error="no overload of cpp_lists takes (BIGINT)")
     run("select sum(cpp_literal(-2::bigint, i)) from range(8193) t(i)", [(sum(range(8193)) - 2 * 8193,)])
     run("select cpp_literal(7::bigint, i) from range(1) t(i)", [(7,)])
     run("select cpp_literal(i, i) from range(1) t(i)", error="expected a bound constant")
@@ -98,6 +98,12 @@ def queries(run):
     run("select cpp_any(s) from (values (1, 'x'), (2, null)) t(i, s) order by i", [(25,), (-25,)])
     run("select cpp_optional_any() as a, cpp_optional_any(7::integer) as b", [(-1, 13)])
     run("select cpp_any([1, 2]) as a, cpp_any({'x': ['text', null]}) as b", [(101, 100)])
+    run('select अनुवाद(41) as a, "अनुवाद"(41) as b, "++"(अनुवाद(42), 1) as c', [(42, 42, 42)])
+    for op in ("->>", "<=>", "/", "<@", "**", "operator(->>)"):
+        run(f"select x {op} 2 from (select अनुवाद(i) as x from range(3) t(i)) order by x",
+            [(-1,), (0,), (1,)])
+    run("""select '{"n":42}'->>'n' as a, [1,0] <=> [0,1] as b, 84 / 2 as c,
+           [1] <@ [1,2] as d, 2 ** 3 as e""", [("42", 1.0, 42.0, True, 8.0)])
     run("select cpp_alias(3::bigint) as a, cpp_alias(i) as b from range(2) t(i) order by i", [(4, 1), (4, 2)])
     run("select cpp_any(x) as a, cpp_any(x::bigint) as b, cpp_ambiguous(x) as c "
         "from (select cpp_alias(3::bigint) x) t", [(5, 777, 5)])
@@ -160,6 +166,15 @@ def queries(run):
     run(f"select * from cpp_tally({','.join(map(str, range(1, 64)))}, subtract := 1::bigint)",
         [(0,), (sum(range(1, 64)) - 1,)])
     run("select * from cpp_tally(3, mystery := 'text')", error="expected a BIGINT option")
+    run(f"select * from cpp_tally({','.join(map(str, range(1, 130)))}, subtract := 1::bigint)",
+        [(0,), (sum(range(1, 130)) - 1,)])
+    run("select * from cpp_typed_tally(3, extra := '11', subtract := 2)", [(0,), (12,)])
+    run("select * from cpp_typed_tally(3, extra := 'bad')", error="BIGINT")
+    run("select * from cpp_wide_options(2)", [(0,), (5,)])
+    run("select * from cpp_wide_options(2, STRIDE := '13')", [(0,), (13,)])
+    run("select * from cpp_wide_options(2, increment := 7)", [(0,), (7,)])
+    run("select * from cpp_wide_options(2, step := null)", [])
+    run("select * from cpp_wide_options(2, step := 1, increment := 2)", error="duplicate C++ table argument stride")
     run("select * from cpp_options(2)", [(0,), (5,)])
     run("select * from cpp_options(2, stride := 7)", [(0,), (7,)])
     run("select * from cpp_options(2, stride := '42')", [(0,), (42,)])

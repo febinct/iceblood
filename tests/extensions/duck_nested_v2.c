@@ -135,8 +135,10 @@ static void leaves(scalar_info info, context_handle context, error_slot err) {
     LEAF(5, duckdb_v2_hugeint_t, uuid);
     LEAF(6, duckdb_v2_interval_t, interval);
     LEAF(7, duckdb_v2_uhugeint_t, wide);
+    LEAF(13, int64_t, seconds);
+    LEAF(14, int64_t, millis);
 #undef LEAF
-    if (tiny != -128 || d4 != -1234 || d9 != 123456789 || d18 != -123456789012345678LL ||
+    if (seconds != -2 || millis != 1250 || tiny != -128 || d4 != -1234 || d9 != 123456789 || d18 != -123456789012345678LL ||
         d38.upper != 1 || d38.lower != 1 || (uint64_t)uuid.upper != UINT64_C(0x8011223344556677) ||
         uuid.lower != UINT64_C(0x8899aabbccddeeff) || interval.months != 3 || interval.days != -2 ||
         interval.micros != -10 || wide.upper != UINT64_MAX || wide.lower != UINT64_MAX)
@@ -144,8 +146,42 @@ static void leaves(scalar_info info, context_handle context, error_slot err) {
     for (idx_t i = 0; i < count; ++i) {
         value row;
         CALL(vector_get_value, arg, i, &row);
+        value sec, ms;
+        int64_t s, m;
+        CALL(value_get_child, row, 13, &sec);
+        CALL(value_get_child, row, 14, &ms);
+        CALL(value_get_timestamp_sec, sec, &s);
+        CALL(value_get_timestamp_ms, ms, &m);
+        duckdb_v2_value_destroy(&sec);
+        duckdb_v2_value_destroy(&ms);
+        if (s != seconds || m != millis) return fail(err, "timestamp child unit mismatch");
         CALL(vector_set_value, result, i, row);
         duckdb_v2_value_destroy(&row);
+    }
+}
+
+static void plus_millis(scalar_info info, context_handle context, error_slot err) {
+    duckdb_v2_factory_handle factory;
+    vector arg, result;
+    idx_t count;
+    CALL(context_get_factory, context, &factory);
+    CALL(scalar_function_exec_get_arg, info, 0, &arg);
+    CALL(scalar_function_exec_get_result, info, &result);
+    CALL(scalar_function_exec_get_row_count, info, &count);
+    CALL(vector_set_size, result, count);
+    for (idx_t i = 0; i < count; ++i) {
+        value v;
+        bool missing;
+        CALL(vector_get_value, arg, i, &v);
+        CALL(value_is_null, v, &missing);
+        int64_t seconds = 0;
+        if (!missing) { CALL(value_get_timestamp_sec, v, &seconds); }
+        duckdb_v2_value_destroy(&v);
+        if (missing) { CALL(vector_set_null, result, i); continue; }
+        if (seconds < -1000000 || seconds > 1000000) return fail(err, "unexpected seconds");
+        CALL(value_create_timestamp_ms, factory, seconds * 1000 + 123, &v);
+        CALL(vector_set_value, result, i, v);
+        duckdb_v2_value_destroy(&v);
     }
 }
 
@@ -410,7 +446,8 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_v2_extension_handle extension, context_handle
     duckdb_v2_value_destroy(&params[1]);
     CALL(factory_create_type_from_text, factory,
          &TEXT("STRUCT(t TINYINT, d4 DECIMAL(4,1), d9 DECIMAL(9,2), d18 DECIMAL(18,3), d38 DECIMAL(38,0), "
-               "u UUID, iv INTERVAL, w UHUGEINT, h HUGEINT, b BLOB, ts TIMESTAMP_NS, f FLOAT, x UBIGINT)"), &rich);
+               "u UUID, iv INTERVAL, w UHUGEINT, h HUGEINT, b BLOB, ts TIMESTAMP_NS, f FLOAT, x UBIGINT, "
+               "seconds TIMESTAMP_S, millis TIMESTAMP_MS)"), &rich);
     char buffer[512];
     idx_t length;
     CALL(logical_type_to_text, rich, buffer, sizeof buffer, &length);
@@ -419,11 +456,15 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_v2_extension_handle extension, context_handle
     CALL(logical_type_is_equal, parsed, rich, &equal);
     duckdb_v2_logical_type_destroy(&parsed);
     if (!equal) return fail(err, "nested type did not round-trip");
+    type sec, ms;
+    CALL(factory_create_type_from_id, factory, DUCKDB_V2_LOGICAL_TYPE_ID_TIMESTAMP_SEC, NULL, NULL, 0, &sec);
+    CALL(factory_create_type_from_id, factory, DUCKDB_V2_LOGICAL_TYPE_ID_TIMESTAMP_MS, NULL, NULL, 0, &ms);
     struct {
         duckdb_v2_identifier_t name;
         type arg, result;
         duckdb_v2_scalar_function_exec_callback_fn callback;
     } functions[] = {
+        {TEXT("duck_plus_millis"), sec, ms, plus_millis},
         {TEXT("duck_nested_leaves"), rich, rich, leaves},
         {TEXT("duck_nested_echo"), map, map, echo},
         {TEXT("duck_nested_wrap"), numbers, map, wrap},
@@ -443,6 +484,8 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_v2_extension_handle extension, context_handle
         CALL(extension_register_scalar_function, extension, f);
         duckdb_v2_scalar_function_destroy(&f);
     }
+    duckdb_v2_logical_type_destroy(&sec);
+    duckdb_v2_logical_type_destroy(&ms);
     duckdb_v2_logical_type_destroy(&rich);
     duckdb_v2_logical_type_destroy(&map);
     duckdb_v2_logical_type_destroy(&bigint);

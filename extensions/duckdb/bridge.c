@@ -489,12 +489,15 @@ static DUCKDB_V2_ERROR function_signature_add_parameter(signature_handle sig, co
         return unsupported(err, "invalid DuckDB parameter name");
     DUCKDB_V2_ERROR status = m->api.duckdb_v2_validate_utf8(name, err);
     if (status) return status;
-    uint64_t tag = ib_logical(type)->kind == IB_ANY ? IB_ANY : ib_duck_type_id(d->fn.registry, type);
+    logical *param = ib_logical(type);
+    uint64_t tag = param->kind == IB_ANY ? IB_ANY :
+                   param->kind == IB_LIST && !param->stride && param->fields[0].child->kind == IB_ANY
+                       ? IB_ANY_LIST : ib_duck_type_id(d->fn.registry, type);
     if (!tag) return unsupported(err, "unsupported DuckDB parameter type");
     // A SQL macro casts its default during expansion. Native callbacks
     // must see the declared storage, including for a typed NULL.
     bool convert = false;
-    if (value && d->fn.desc.kind && tag != IB_ANY) {
+    if (value && d->fn.desc.kind && !ib_any_parameter(tag)) {
         type_handle actual = NULL;
         status = ib_value_type(value, &actual, err);
         if (status) return status;
@@ -634,7 +637,7 @@ static DUCKDB_V2_ERROR add_function(module *m, definition *d, error_handle *err)
         if (status) return status;
         if (null) d->fn.null_defaults |= UINT64_C(1) << i;
         d->fn.default_tags[i] = d->args[i];
-        if (d->args[i] == IB_ANY) {
+        if (ib_any_parameter(d->args[i])) {
             type_handle actual = NULL;
             status = ib_value_type(value, &actual, err);
             if (status) return status;

@@ -1,6 +1,5 @@
 #include "copy.hpp"
 #include "copy_rewrite.hpp"
-#include "aliases.hpp"
 #include "casts.hpp"
 #include "config_services.hpp"
 #include "connection.hpp"
@@ -9,6 +8,7 @@
 #include "vectors.hpp"
 #include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <system_error>
 #include <unordered_set>
@@ -71,7 +71,8 @@ void bind_options(Info &info, const Format &format, const ib_copy &spec, void *c
 
 // A writer may require exclusive creation or derive metadata from the
 // basename. Give it the exact filename inside a private sibling directory.
-// Only single-file formats can publish their result with one atomic rename.
+// A dataset must produce one new file or directory under the staging root.
+// Never replace an existing dataset, even if it appeared during the write.
 namespace fs = std::filesystem;
 struct StagedFile {
     fs::path destination, staged;
@@ -89,14 +90,19 @@ struct StagedFile {
         return status;
     }
 
-    std::string prepare(const std::string &path) {
+    static fs::path target(const std::string &path) {
         auto local = paths::local(path);
         if (local.empty() || local == "-" || local.find(':') < local.find('/') ||
             local.compare(0, 2, "//") == 0 || local.compare(0, 4, "/vsi") == 0)
             throw std::runtime_error("C++ COPY TO requires a local file");
-        destination = fs::absolute(local);
+        auto destination = fs::absolute(local);
         if (!destination.has_filename()) throw std::runtime_error("missing C++ COPY TO filename");
         check(destination);
+        return destination;
+    }
+
+    std::string prepare(const std::string &path) {
+        destination = target(path);
         auto pattern = (destination.parent_path() / ".iceblood-copy-XXXXXX").string();
         if (!::mkdtemp(pattern.data()))
             throw std::system_error(errno, std::generic_category(), "cannot stage C++ COPY TO");
@@ -105,12 +111,25 @@ struct StagedFile {
         return staged.string();
     }
 
-    void publish() {
-        auto output = fs::symlink_status(staged);
-        if (!fs::is_regular_file(output) || fs::hard_link_count(staged) != 1)
+    static void check_file(const fs::path &path) {
+        if (!fs::is_regular_file(fs::symlink_status(path)) || fs::hard_link_count(path) != 1)
             throw std::runtime_error("C++ COPY TO did not produce a private regular file");
+    }
+
+    void publish(bool exclusive) {
+        auto output = fs::symlink_status(staged);
+        if (exclusive && fs::is_directory(output)) {
+            if (fs::is_empty(staged)) throw std::runtime_error("empty C++ COPY TO dataset");
+            for (auto &entry : fs::recursive_directory_iterator(staged))
+                if (!fs::is_directory(entry.symlink_status())) check_file(entry.path());
+        } else check_file(staged);
         for (auto &entry : fs::directory_iterator(directory))
             if (entry.path() != staged) throw std::runtime_error("multi-file C++ COPY TO is unsupported");
+        if (exclusive) {
+            if (::renameat2(AT_FDCWD, staged.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE))
+                throw std::system_error(errno, std::generic_category(), "cannot publish C++ COPY TO dataset");
+            return;
+        }
         auto old = check(destination);
         // Replacing a private file must not broaden its access permissions.
         if (fs::exists(old)) fs::permissions(staged, output.permissions() & old.permissions());
@@ -440,6 +459,7 @@ struct Cursor {
     std::vector<size_t> projection;
     StagedFile file; // Outlives every callback that can hold an open handle.
     copy::Projection transform;
+    copy::Plan plan;
     bool prepared = false;
     Index target;
     Pending pending;
@@ -499,9 +519,12 @@ struct Cursor {
             }
             return;
         }
-        const auto &format = source.plan ? copy::rewrite(module, context.client(), source, info, names, types, transform) : source;
-        if (format.plan) throw std::runtime_error("unresolved C++ COPY TO rewrite");
-        if (auto error = format.write_error()) throw std::runtime_error(error);
+        info.path = file.prepare(info.path);
+        const auto &format = source.plan ? copy::rewrite(module, context, source, info, names, types, transform, plan) : source;
+        if (plan.exclusive && fs::exists(StagedFile::check(file.destination)))
+            throw std::runtime_error("C++ COPY TO dataset destination must not exist");
+        if (plan.stream) return;
+        if (auto error = format.writer_error()) throw std::runtime_error(error);
         writer = &format;
         if (format.select && transform) throw std::runtime_error("unsupported chained C++ COPY TO projection");
         if (format.select) project(*fn.module);
@@ -514,7 +537,6 @@ struct Cursor {
             }
             seen[name] = 1;
         }
-        info.path = file.prepare(info.path);
         WriteInput input{info, format.data, format.extension};
         bind = format.bind(context.client(), input, names, types);
         if (!bind) throw std::runtime_error("null C++ COPY TO bind data");
@@ -583,6 +605,7 @@ struct Cursor {
         if (call.argc != tags.size()) throw std::runtime_error("C++ COPY TO column count changed");
         for (size_t i = 0; i < tags.size(); ++i)
             if (call.args[i].type != tags[i]) throw std::runtime_error("C++ COPY TO column type changed");
+        if (plan.stream) return plan.stream->write(call);
         std::vector<ib_vector> columns;
         for (auto i : projection) columns.push_back(call.args[i]);
         auto chunk = transform ? transform(call)
@@ -656,18 +679,23 @@ struct Cursor {
     void finish() {
         if (!info.from) {
             const auto before = private_query_attempts();
-            if (prepared) std::visit([&](auto &batch) { flush(batch); }, pending);
-            else combine();
-            local.reset();
-            writer->finalize(context.client(), bind.get(), global.get());
-            global.reset();
-            bind.reset();
-            transform = {};
+            if (plan.stream) {
+                plan.stream->finish();
+                plan.stream.reset();
+            } else {
+                if (prepared) std::visit([&](auto &batch) { flush(batch); }, pending);
+                else combine();
+                local.reset();
+                writer->finalize(context.client(), bind.get(), global.get());
+                global.reset();
+                bind.reset();
+                transform = {};
+            }
             // The worker's normal post-dispatch check comes too late to
             // prevent publication if a callback swallowed the exception.
             if (private_query_attempts() != before)
                 throw std::runtime_error("private DuckDB query execution is unsupported");
-            file.publish();
+            file.publish(plan.exclusive);
         }
         finished = true;
     }
@@ -714,6 +742,8 @@ int32_t close_cursor(ib_call *call) {
 using Registry = Names<std::shared_ptr<const void>>;
 }
 
+void copy::check_destination(const std::string &path) { StagedFile::target(path); }
+
 bool capture_copy(Module &m, uint8_t kind, const std::string &name, void *info) {
     if (kind != 29) return false;
     if (name.empty() || name.size() > 4095 || (name[0] >= '0' && name[0] <= '9') ||
@@ -726,18 +756,16 @@ bool capture_copy(Module &m, uint8_t kind, const std::string &name, void *info) 
         if (conflict == 1) return true;
         if (conflict != 2) throw std::runtime_error("duplicate C++ COPY format: " + name);
     }
-    formats[name] = clone(info);
+    std::shared_ptr<const void> definition = clone(info);
+    m.copy_owners.try_emplace(definition, m.owner());
+    formats[name] = std::move(definition);
     return true;
 }
 
 void publish_copies(Module &m) {
     if (!m.copy_state) return;
     for (auto &[name, definition] : *static_cast<Registry *>(m.copy_state.get())) {
-        auto key = type_key(name);
-        if (key == "parquet" || key == "csv" || key == "json" || key == "geojson" || key == "geojsonl" || key == "blob") {
-            m.skip(name, "COPY format belongs to Iceblood");
-            continue;
-        }
+        RegistrationOwner registration(m, m.owner(m.copy_owners, definition));
         const auto &format = at<Format>(definition.get(), callbacks);
         if (auto error = format.plan ? copy::rewrite_error(m, name) : format.write_error()) {
             if (!format.read || format.plan || format.bind || format.sink || format.prepare) m.skip(name, error);
@@ -755,5 +783,6 @@ void publish_copies(Module &m) {
         fn->desc.destroy = close_cursor;
         m.add(std::move(fn));
     }
+    copy::publish_rewrites(m);
 }
 }

@@ -5,6 +5,7 @@ namespace engine
 @derive(Copy, Eq, Show)
 priv enum ProfileFormat {
     Off
+    Extension
     QueryTree
     Json
     QueryTreeOptimizer
@@ -28,6 +29,8 @@ priv enum ProfileCoverage {
 /// Session-scoped DuckDB profiling configuration and last rendered output, kept on [[Lake]].
 priv struct DuckProfiling {
     priv format: ProfileFormat = .Off,
+    priv renderer: str = "",
+    priv owner: Option<u64> = .None,
     priv output: str = "",
     priv mode: ProfileMode = .Standard,
     priv coverage: ProfileCoverage = .Select,
@@ -46,6 +49,7 @@ priv struct ProfileNode {
     priv scanned: Option<Scanned>,
     priv notes: Vec<(str, str)>,
     priv children: Vec<ProfileNode>,
+    priv received_metrics: bool = false,
 }
 
 @derive(Copy)
@@ -112,8 +116,12 @@ priv fn parse_tracked_metrics(value: str) -> Vec<str> {
 priv fn apply_profile_option(mut lake: Lake, name: str, value: str) -> str fails { Error } {
     match name {
         "enable_profiling" => {
-            let (fmt, shown) = parse_profile_format(value)?
+            let format = std.text.lower(value.trim())
+            let owner: Option<u64> = if format.len() == 0 { .None } else { profile_renderer(lake, format)? }
+            let (fmt, shown): (ProfileFormat, str) = if owner is .Some(_) { (.Extension, format.clone()) } else { parse_profile_format(value)? }
             lake.profiling.format = fmt
+            lake.profiling.owner = owner
+            lake.profiling.renderer = if fmt == .Extension { move format } else { "" }
             shown
         }
         "profiling_output" => {
@@ -203,7 +211,7 @@ priv fn is_profiling_config_stmt(s: sql.Statement) -> bool {
 /// Whether profiling should be recorded and emitted for statement `s`.
 priv fn should_profile_stmt(lake: Lake, s: sql.Statement) -> bool {
     let p: view DuckProfiling = lake.profiling
-    if p.format is .Off | .NoOutput || !lake.follows || is_profiling_config_stmt(s) || s is .Explain { .. } { return false }
+    if p.format == .Off || p.format == .NoOutput && !has_extension_hook(lake.extensions, "profile") || !lake.follows || is_profiling_config_stmt(s) || s is .Explain { .. } { return false }
     match p.coverage {
         .Select => s is .Query { .. },
         .All => true,
@@ -337,9 +345,12 @@ priv fn build_query_profile(text: str, a: Answer, total_ns: u64, rec: trace.Reco
 }
 
 /// Writes the profile of a statement that is over, or keeps it for [[Lake.take_profile_output]].
-priv fn emit_duckdb_profile(mut lake: Lake, text: str, a: Answer, total_ns: u64, rec: trace.Recording, peak: (u64, u64)) needs { std.sys.Fs } fails { Error } {
+priv fn emit_duckdb_profile(mut lake: Lake, mut run: ExtensionProfile, text: str, a: Answer, total_ns: u64, rec: trace.Recording, peak: (u64, u64)) needs { std.sys.Fs } fails { Error } {
     let qp: QueryProfile = build_query_profile(text, a, total_ns, rec, peak)
+    let custom = finish_extension_profile(mut run, mut qp, total_ns, a.runner.hidden_profile)?
+    if lake.profiling.format == .NoOutput { return }
     let rendered: str = match lake.profiling.format {
+        .Extension => custom ?? fail said("extension profiler no longer available"),
         .Json => render_profile_json(qp, lake.profiling.tracked_metrics),
         .QueryTreeOptimizer => render_profile_query_tree(qp, true),
         .Graphviz => render_profile_graphviz(qp),
@@ -361,7 +372,7 @@ priv fn json_f64(x: f64) -> str { if std.f64.is_finite(x) { json.real_text(x) } 
 
 priv fn metrics_json(fields: Vec<(str, str)>) -> str {
     let out: Vec<str> = []
-    for (k, v) in fields { out.push("\"$k\": $v") }
+    for (k, v) in fields { out.push("${json_text(k)}: $v") }
     "{${std.text.join(out, ", ")}}"
 }
 
@@ -382,13 +393,19 @@ priv fn node_json(n: ProfileNode, patterns: Vec<str>) -> str {
 /// DuckDB's JSON of version 2: metrics by group, the operators among them.
 priv fn render_profile_json(p: QueryProfile, patterns: Vec<str>) -> str {
     let out: Vec<(str, str)> = []
-    for group in ["io", "operator", "optimizer", "physical_planner", "planner", "query", "system"] {
+    let groups: Vec<str> = ["io", "operator", "optimizer", "physical_planner", "planner", "query", "system"]
+    for (group, key, value) in p.metrics {
+        if group.len() == 0 {
+            if patterns.contains("*") || patterns.contains(key) { out.push((key.clone(), value.clone())) }
+        } else if !groups.contains(group) { groups.push(group.clone()) }
+    }
+    for group in groups {
         if group == "operator" {
             if patterns.any(|x: str| -> bool { x == "*" || x.starts_with("operator.") }) { out.push((group.clone(), "[${std.text.join([node_json(c, patterns) for c in p.children], ", ")}]")) }
             continue
         }
         let fields: Vec<(str, str)> = [(m.1.clone(), m.2.clone()) for m in p.metrics if m.0 == group && tracks_metric(patterns, group, m.1)]
-        if fields.len() > 0 { out.push((group.clone(), metrics_json(fields))) }
+        if fields.len() > 0 { out.push((group.clone(), extension_metric_tree(fields))) }
     }
     "${metrics_json(out)}\n"
 }

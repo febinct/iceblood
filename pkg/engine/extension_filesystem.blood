@@ -1,0 +1,69 @@
+/// A worker may own a stream that cannot be listed, statted or rewound.
+/// Retain one bounded snapshot for both schema inference and execution.
+namespace engine
+
+priv const STREAM_LIMIT: u64 = 32 * 1024 * 1024
+
+priv struct StreamProvider {
+    priv hook: extension.Function,
+    priv name: str,
+}
+
+priv fn filesystem_hooks(lake: Lake) -> Vec<extension.Function> {
+    if lake.nested_read { return [] }
+    [f.clone() for f in lake.extensions if f.hook && f.name == "filesystem"]
+}
+
+/// Both the path's usual filesystem and the selected provider must be
+/// enabled. A local directory grant never authorizes running a command.
+priv fn stream_provider(hooks: Vec<extension.Function>, path: str, ld: Lockdown) -> Option<StreamProvider> fails { exec.Error } {
+    if hooks.len() == 0 { return .None }
+    if path.contains("\0") { fail wrong("NUL in file path") }
+    let selected: Option<StreamProvider> = .None
+    for f in hooks {
+        let .Some(name) = call_extension_hook(f, "find", path, "")? else { continue }
+        if !ld.external_access { fail wrong("extension filesystems require external access") }
+        if contains_ci(ld.disabled_filesystems, name) || contains_ci(ld.disabled_filesystems, f.extension_name) {
+            fail wrong("File system '$name' has been disabled by configuration")
+        }
+        if selected is .Some(_) { fail wrong("more than one extension filesystem handles this path") }
+        selected = .Some(StreamProvider { hook: f.clone(), name })
+    }
+    move selected
+}
+
+/// Resolve the entire list before opening any stream. Preserve the position
+/// of ordinary patterns, including globs that expand to several files.
+priv fn stream_inputs(hooks: Vec<extension.Function>, paths: Vec<str>, ld: Lockdown, metadata: bool = false) -> (Vec<Option<Vec<u8>>>, Vec<(u64, i64)>) fails { exec.Error } {
+    if hooks.len() == 0 { return ([], []) }
+    let providers = [stream_provider(hooks, p, ld)? for p in paths]
+    let results: Vec<Option<Vec<u8>>> = []
+    let stats: Vec<(u64, i64)> = []
+    let action = if metadata { "info" } else { "read" }
+    let room: u64 = STREAM_LIMIT
+    for i in 0..paths.len() {
+        if metadata { stats.push((0, 0)) }
+        let .Some(provider) = providers[i] else { results.push(.None); continue }
+        let .Some(hex) = call_extension_hook(provider.hook, "$action/${provider.name}", paths[i], "")? else { fail wrong("extension filesystem is no longer registered") }
+        if metadata {
+            let fields = hex.split(":")
+            if fields.len() != 3 { fail wrong("invalid extension filesystem metadata") }
+            let size = std.text.parse_u64(fields[0]) catch { _ => fail wrong("invalid extension file size") }
+            let changed = std.text.parse_i64(fields[1]) catch { _ => fail wrong("invalid extension modification time") }
+            if size > std.i64.MAX.to_u64() { fail wrong("invalid extension file size") }
+            stats[i] = (size, changed)
+            hex = std.mem.take(mut fields[2])
+        }
+        if hex.len() > room * 2 { fail wrong("extension filesystem input exceeds 32 MiB") }
+        let bytes = std.text.from_hex(hex) catch { _ => fail wrong("invalid bytes from extension filesystem") }
+        room -= bytes.len()
+        results.push(.Some(move bytes))
+    }
+    (move results, move stats)
+}
+
+priv fn write_stream(provider: StreamProvider, path: str, bytes: Vec<u8>) fails { Error } {
+    if bytes.len() > STREAM_LIMIT { fail said("extension filesystem output exceeds 32 MiB") }
+    let reply = call_extension_hook(provider.hook, "write/${provider.name}", path, objstore.hex(bytes)) catch { e => fail located("", e) }
+    if reply != .Some("") { fail said("extension filesystem did not complete the write") }
+}

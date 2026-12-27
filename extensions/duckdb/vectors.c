@@ -1,4 +1,5 @@
 #include "vectors.h"
+#include "timestamp.h"
 #include "callbacks.h"
 #include "packed.h"
 #include "geometry.h"
@@ -74,6 +75,7 @@ static size_t width(uint64_t type) {
     case IB_SMALLINT: case IB_USMALLINT: return 2;
     case IB_INTEGER: case IB_UINTEGER: case IB_FLOAT: case IB_DATE: return 4;
     case IB_BIGINT: case IB_DOUBLE: case IB_UBIGINT: case IB_TIME:
+    case IB_TIMESTAMP_S: case IB_TIMESTAMP_MS:
     case IB_TIMESTAMP: case IB_TIMESTAMPTZ: case IB_TIMESTAMP_NS: case IB_TIMESTAMPTZ_NS: return 8;
     case IB_HUGEINT: case IB_UHUGEINT: case IB_UUID: return sizeof(duckdb_v2_hugeint_t);
     case IB_INTERVAL: return sizeof(duckdb_v2_interval_t);
@@ -408,6 +410,9 @@ static void put_word(buffer *b, idx_t i, ib_wide x) {
         ((float *)b->data)[i] = (float)d;
         break;
     }
+    case IB_TIMESTAMP_S: case IB_TIMESTAMP_MS:
+        ((int64_t *)b->data)[i] = ib_timestamp_ticks(b->type, (int64_t)x.lo);
+        break;
     case IB_INTERVAL: {
         ib_interval t = unpack_interval(x);
         ((duckdb_v2_interval_t *)b->data)[i] = (duckdb_v2_interval_t){t.months, t.days, t.micros};
@@ -556,6 +561,10 @@ static bool pack(const vector *v, idx_t row, ib_writer *w, bool tagged) {
                ib_write_u32(w, (uint32_t)s.size) && ib_write(w, s.data, s.size);
     }
     ib_wide x = get_word(b, row);
+    if (ib_coarse_timestamp(b->type)) {
+        int64_t micros;
+        return ib_timestamp_micros(b->type, (int64_t)x.lo, &micros) && ib_write_u64(w, micros);
+    }
     if (b->type == IB_UHUGEINT) x.hi ^= UINT64_C(1) << 63;
     return ib_write_u64(w, x.lo) && (!wide_word(b->type) || ib_write_u64(w, x.hi));
 }
@@ -581,7 +590,7 @@ static bool import_cell(vector *v, idx_t row, const ib_vector *in, idx_t i) {
 
 static bool import_column(vector *v, const ib_vector *in, idx_t n) {
     buffer *b = storage(v);
-    if (width(b->type) == 8 && !ib_decimal(b->type)) {
+    if (width(b->type) == 8 && !ib_decimal(b->type) && !ib_coarse_timestamp(b->type)) {
         if (n) memcpy(b->data, in->data, n * 8);
         for (idx_t i = 0; i < n; i++) if (!in->valid[i]) invalidate(b, i);
         return true;
@@ -718,7 +727,7 @@ static int32_t export_column(ib_call *call, ib_vector *out, const vector *v, idx
     if (offset > b->capacity || call->count > b->capacity - offset || out->type != v->tag)
         return fail(call, "DuckDB function returned wrong vector size or type");
     if (variable(b->type) || b->type == IB_UUID) return export_strings(call, out, b, offset);
-    if (width(b->type) == 8 && !ib_decimal(b->type)) {
+    if (width(b->type) == 8 && !ib_decimal(b->type) && !ib_coarse_timestamp(b->type)) {
         if (call->count) memcpy(out->data, (const uint8_t *)b->data + offset * 8, call->count * 8);
         for (idx_t i = 0; i < call->count; i++) out->valid[i] = present(b, offset + i);
         return 1;
@@ -736,7 +745,10 @@ static int32_t export_column(ib_call *call, ib_vector *out, const vector *v, idx
             ((ib_string *)out->data)[i] = (ib_string){(const char *)w.data, w.size};
         } else {
             ib_wide x = get_word(b, offset + i);
-            if (b->type == IB_INTERVAL) ((ib_interval *)out->data)[i] = unpack_interval(x);
+            if (ib_coarse_timestamp(b->type)) {
+                if (!ib_timestamp_micros(b->type, (int64_t)x.lo, (int64_t *)out->data + i))
+                    return fail(call, "DuckDB timestamp out of range");
+            } else if (b->type == IB_INTERVAL) ((ib_interval *)out->data)[i] = unpack_interval(x);
             else if (ib_decimal(b->type) || b->type == IB_HUGEINT || b->type == IB_UHUGEINT)
                 ((ib_wide *)out->data)[i] = x;
             else ((uint64_t *)out->data)[i] = x.lo;

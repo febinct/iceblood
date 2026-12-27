@@ -1,4 +1,5 @@
 #include "config_services.hpp"
+#include "profiling.hpp"
 #include "catalog.hpp"
 #include "http.hpp"
 #include "planning.hpp"
@@ -271,7 +272,7 @@ void check_config_services(Module &m, void *services) {
         capture_operators(m, hooks.operators);
         publish_planning(m);
         publish_storage(m, hooks.storage);
-        if (!hooks.profilers.empty()) m.skip(m.name, "extension profiling is disabled");
+        publish_profiling(m, hooks.profilers);
     });
     publish_secrets(m);
     if (!s.indexes.types.empty())
@@ -427,7 +428,10 @@ void set_option(Module &m, void *client, const Option &option, uint8_t scope, co
         using Set = void (*)(void *, void *, uint8_t, Value &, bool);
         at<Set>(at<void *>(option.info.get()), 2 * sizeof(void *))(option.info.get(), client, resolved, target, !value);
     }
-    if (value && !target.is_null && !(target.type == option.type))
+    // An ENUM setter can expose its effective value as the selected
+    // VARCHAR label. Retain the callback's actual type for later lookups.
+    if (value && !target.is_null && !(target.type == option.type) &&
+        !(option.type.id() == enum_id && target.type == make_type(m, IB_VARCHAR)))
         throw std::runtime_error("extension setting callback changed the declared type");
     // In 2.0.0 a session reset writes the adjusted default even when
     // NULL, and a global reset stores only non-NULL defaults. In 2.0.1
@@ -608,6 +612,27 @@ void PhysicalSet::SetExtensionVariable(ClientContext &client, ExtensionOption &o
 }
 
 template<class T, bool = true> struct shared_ptr { std::shared_ptr<T> value; };
+struct ProfilerExtension {
+    EXPORT static void Register(DBConfig &, const std::string &, shared_ptr<ProfilerExtension>);
+    EXPORT static ProfilerExtension *Find(const ClientContext &, const std::string &);
+};
+void ProfilerExtension::Register(DBConfig &config, const std::string &name, shared_ptr<ProfilerExtension> extension) {
+    auto &m = config.module();
+    ibcpp::callbacks(m).add(m, [&](auto &hooks) {
+        if (name.empty() || !extension.value || !hooks.profilers.emplace(name, std::move(extension.value)).second)
+            throw std::runtime_error("invalid or duplicate extension profiler");
+    });
+}
+ProfilerExtension *ProfilerExtension::Find(const ClientContext &client, const std::string &name) {
+    auto &m = DBConfig::GetConfig(client).module();
+    ProfilerExtension *found = nullptr;
+    ibcpp::callbacks(m).visit(m, [&](const auto &hooks) {
+        auto it = hooks.profilers.find(name);
+        if (it != hooks.profilers.end()) found = static_cast<ProfilerExtension *>(it->second.get());
+    });
+    return found;
+}
+
 struct ExtensionCallback {
     EXPORT static void Register(DBConfig &, shared_ptr<ExtensionCallback>);
 };

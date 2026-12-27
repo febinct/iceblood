@@ -64,15 +64,22 @@ template<bool patch> void install(void *loader) {
     one.defaults.emplace_back("Y", &b);
     Create info;
     info.forms = {&zero, &one};
+    info.conflict = 3; // ALTER_ON_CONFLICT still creates a new name
     create(schema, {}, info);
     assert(one.types.empty()); // filling in UNKNOWN did not mutate the registration
     info.path.back() = "M\"IX";
-    info.conflict = 1;
     info.forms = {&zero};
+    try {
+        create(schema, {}, info);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::string(e.what()) == "cannot alter existing C++ macro: M\"IX");
+    }
+    info.conflict = 1;
     create(schema, {}, info); // ignored
 
     info.kind = 31;
-    info.conflict = 0;
+    info.conflict = 3;
     one.type = 1;
     one.defaults.clear();
     one.parameters.pop_back();

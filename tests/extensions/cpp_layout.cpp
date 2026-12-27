@@ -6,6 +6,7 @@
 #include "duckdb/catalog/dependency_manager.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/main/profiler/metrics_manager.hpp"
+#include "duckdb/common/tree_renderer.hpp"
 #include "duckdb/parser/parsed_data/create_copy_function_info.hpp"
 #include "duckdb/common/types/column/column_data_collection_segment.hpp"
 #include "duckdb/execution/operator/persistent/physical_batch_copy_to_file.hpp"
@@ -17,6 +18,12 @@
 #include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/function/table_macro_function.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -110,6 +117,7 @@ FIELD(GeoTypeInfo, crs, 56);
 SIZE(CoordinateReferenceSystem, 72);
 FIELD(CoordinateReferenceSystem, definition, 8);
 FIELD(CoordinateReferenceSystem, identifier, 40);
+FIELD(CreateInfo, extension_name, abi_layout::extension_name);
 FIELD(CreateTypeInfo, type, 320);
 FIELD(CreateTypeInfo, query, 328);
 FIELD(CreateTypeInfo, constructors, 336);
@@ -140,6 +148,21 @@ FIELD(LogicalOperator, type, 8);
 FIELD(LogicalOperator, children, 16);
 FIELD(LogicalOperator, expressions, 40);
 FIELD(LogicalProjection, table_index, 104);
+SIZE(LogicalAggregate, 232);
+FIELD(LogicalAggregate, groups, 128);
+SIZE(LogicalComparisonJoin, 248);
+FIELD(LogicalJoin, join_type, 97);
+FIELD(LogicalComparisonJoin, conditions, 160);
+SIZE(JoinCondition, 40);
+FIELD(JoinCondition, comparison, 16);
+SIZE(LogicalOrder, 152);
+SIZE(BoundOrderByNode, 24);
+SIZE(LogicalLimit, 184);
+FIELD(LogicalLimit, offset_val, 136);
+SIZE(BoundAggregateExpression, 544);
+FIELD(BoundAggregateExpression, children, 488);
+FIELD(BoundAggregateExpression, aggr_type, 520);
+SIZE(BoundOperatorExpression, 96);
 SIZE(LogicalFilter, 128);
 FIELD(LogicalFilter, projection_map, 104);
 SIZE(LogicalGet, 1216);
@@ -441,6 +464,16 @@ FIELD(ClientConfig, enable_profiler, 0);
 SIZE(QueryProfiler, patch ? 528 : 368);
 FIELD(QueryProfiler, context, 0);
 FIELD(QueryProfiler, running, 8);
+FIELD(QueryProfiler, root, 72);
+FIELD(QueryProfiler, metrics, 80);
+SIZE(GatheredMetrics, 192);
+FIELD(GatheredMetrics, metrics, 136);
+SIZE(ProfilingNode, patch ? 240 : 224);
+FIELD(ProfilingNode, children, patch ? 216 : 200);
+FIELD(OperatorMetrics, extra_info, patch ? 120 : 104);
+static_assert(uint8_t(PhysicalOperatorType::RESULT_COLLECTOR) == 78);
+FIELD(BoundTableFunction, get_metrics, 96);
+SIZE(TableFunctionGetMetricsInput, 40);
 FIELD(QueryProfiler, query_metrics, patch ? 96 : 88);
 FIELD(QueryMetrics, bytes_read, 64);
 FIELD(QueryProfiler, is_explain_analyze, patch ? 520 : 360);
@@ -706,14 +739,20 @@ int main() {
              SLOT(SecretStorage::LookupSecret, 6) &&
              SLOT(SecretStorage::GetSecretByName, 7) &&
              SLOT(Logger::ShouldLog, 2) &&
+             SLOT(LogicalOperator::ParamsToString, 6) &&
+             SLOT(TreeRenderer::Finish, 3) &&
+             SLOT(TreeRenderer::RenderProfiler, 9) &&
+             SLOT(BaseTreeRenderer::Render, 2) &&
              SLOT(CreateInfo::Copy, 3) &&
              slot(CreateSchema(&Catalog::CreateSchema), 8, "CreateSchema") &&
              SLOT(Catalog::GetDependencyManager, patch ? 45 : 44) &&
+             SLOT(Catalog::GetCatalogVersion, 6) &&
              SLOT(Catalog::LookupSchema, 9) &&
              SLOT(FileOpener::GetHTTPUtil, 6) &&
              SLOT(TableRef::ToString, 2) &&
              SLOT(BaseExpression::ToString, 8) &&
              SLOT(BufferManager::GetMaxMemory, 14) &&
+             SLOT(BufferManager::GetUsedSwap, 15) &&
              SLOT(Expression::Copy, patch ? 19 : 18) &&
              SLOT(Catalog::TryLookupEntryInternal, patch ? 49 : 48) &&
              SLOT(TableCatalogEntry::GetColumns, 21) &&

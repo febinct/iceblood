@@ -8,9 +8,9 @@ pub fn query_parameters(p: u64, n: u64, most: u64) -> Vec<Column>
     if n == 0 { return [] }
     if n > 65535 || !valid_array(p, n * VECTOR_BYTES) { fail .Message { what: "invalid nested SQL parameter array" } }
     let left: u64 = std.num.min(most, MAX_BATCH_BYTES)
-    // Column has five vectors and a type tag, in addition to the slots
-    // and payloads charged by vector_room.
-    output_room(mut left, n * 128, false)?
+    // Column has five vectors, a type tag and argument flags, in addition
+    // to the slots and payloads charged by vector_room.
+    output_room(mut left, n * 136, false)?
     for i in 0..n {
         let v = at<NativeVector>(p + i * VECTOR_BYTES).read()
         let _ = checked_type(v.kind, "nested SQL parameter", 0)?
@@ -42,20 +42,28 @@ priv fn callback_user(f: NativeFunction) -> u64 needs { std.Unsafe } {
 /// Convert the descriptor's optional mask to the width of this call.
 priv fn check_arguments(f: NativeFunction, args: Vec<Column>, count: u64, present: u64 = 0) needs { std.Unsafe } fails { Error } {
     let variadic: bool = f.flags & VARIADIC != 0
-    if args.len() > 64 || (if variadic { args.len() + 1 < f.argc } else { args.len() != f.argc }) {
+    if args.len() > argument_limit(f.flags) || (if variadic { args.len() + 1 < f.argc } else { args.len() != f.argc }) {
         fail .Message { what: "extension argument count mismatch" }
     }
     let named: bool = f.flags & (PARAMETERS | DYNAMIC_SCHEMA) != 0
     let params = if named { at<NativeDynamic>(f.user).read() } else { NativeDynamic { positional: f.argc, names: 0, user: f.user, optional: 0 } }
+    let tail = if f.argc > 64 { at<u64>(f.user + 40).read() } else { 0 }
     let optional: u64 = 0
+    let extra: Vec<u8> = []
     for i in 0..args.len() {
         let j = declaration_slot(f.argc, params.positional, args.len(), i)
-        if (params.optional >> j) & 1 != 0 { optional |= 1u64 << i }
+        let omit = if j < 64 { (params.optional >> j) & 1 != 0 } else { at<u8>(tail + (j - 64)).read() & OPTIONAL != 0 }
+        if i < 64 {
+            if omit { optional |= 1u64 << i }
+        } else {
+            if args[i].argument > 3 { fail .Message { what: "invalid extension argument flags" } }
+            extra.push(if omit { OPTIONAL } else { 0 })
+        }
         let declared: u64 = at<u64>(f.args + 8 * j).read()
         // Dispatch has checked packed values against this module's registry.
         // Wildcards themselves are never vector types.
-        let kind: u64 = if declared == ANY { checked_type(args[i].kind, "ANY argument", 1024)? } else { declared }
+        let kind: u64 = if any_parameter(declared) { checked_type(args[i].kind, "ANY argument", 1024)? } else { declared }
         check_argument(args[i], kind, count)?
     }
-    if named { check_presence(args, optional, present)? }
+    if named { check_presence(args, optional, present, extra)? }
 }

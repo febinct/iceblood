@@ -1,5 +1,6 @@
 #include "query.h"
 #include "../packed.h"
+#include "../timestamp.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -16,6 +17,7 @@
     X(FLOAT, FLOAT) X(DOUBLE, DOUBLE) X(VARCHAR, VARCHAR) X(BLOB, BLOB) X(DATE, DATE) X(TIME, TIME) \
     X(TIMESTAMP, TIMESTAMP) X(TIMESTAMP_TZ, TIMESTAMPTZ) \
     X(HUGEINT, HUGEINT) X(UHUGEINT, UHUGEINT) X(INTERVAL, INTERVAL) X(UUID, UUID) \
+    X(TIMESTAMP_S, TIMESTAMP_S) X(TIMESTAMP_MS, TIMESTAMP_MS) \
     X(TIMESTAMP_NS, TIMESTAMP_NS) X(TIMESTAMP_TZ_NS, TIMESTAMPTZ_NS)
 
 uint64_t ib_duck_exact_leaf(duckdb_type type) {
@@ -1042,6 +1044,8 @@ bool ib_duck_read_value(duckdb_value v, duckdb_type expected, void *out) {
     STORE(time, TIME, duckdb_time, 0, 0)
     STORE(timestamp, TIMESTAMP, duckdb_timestamp, 0, 0)
     STORE(timestamp_tz, TIMESTAMP_TZ, duckdb_timestamp, 0, 0)
+    STORE(timestamp_s, TIMESTAMP_S, duckdb_timestamp_s, 0, 0)
+    STORE(timestamp_ms, TIMESTAMP_MS, duckdb_timestamp_ms, 0, 0)
     STORE(timestamp_ns, TIMESTAMP_NS, duckdb_timestamp_ns, 0, 0)
     STORE(timestamp_tz_ns, TIMESTAMP_TZ_NS, duckdb_timestamp_ns, 0, 0)
     STORE(hugeint, HUGEINT, duckdb_hugeint, 0, 0)
@@ -1086,6 +1090,11 @@ ib_parameter ib_duck_parameter(duckdb_value handle) {
     case DUCKDB_TYPE_FLOAT: case DUCKDB_TYPE_DOUBLE: p.slot.real = v->real; break;
     case DUCKDB_TYPE_DATE: p.slot.number = v->date.days; break;
     case DUCKDB_TYPE_TIME: p.slot.number = v->time.micros; break;
+    case DUCKDB_TYPE_TIMESTAMP_S: case DUCKDB_TYPE_TIMESTAMP_MS: {
+        int64_t ticks = id == DUCKDB_TYPE_TIMESTAMP_S ? v->timestamp_s.seconds : v->timestamp_ms.millis;
+        if (!ib_timestamp_micros(p.tag, ticks, &p.slot.number)) p.tag = 0;
+        break;
+    }
     case DUCKDB_TYPE_TIMESTAMP: case DUCKDB_TYPE_TIMESTAMP_TZ: p.slot.number = v->timestamp.micros; break;
     case DUCKDB_TYPE_TIMESTAMP_NS: case DUCKDB_TYPE_TIMESTAMP_TZ_NS: p.slot.number = v->timestamp_ns.nanos; break;
     case DUCKDB_TYPE_INTERVAL:
@@ -1129,6 +1138,10 @@ static bool bind_number(value *v, uint64_t lo, uint64_t hi) {
         return true;
     case DUCKDB_TYPE_DATE: v->date = (duckdb_date){(int32_t)x}; return x >= INT32_MIN && x <= INT32_MAX;
     case DUCKDB_TYPE_TIME: v->time = (duckdb_time){x}; return true;
+    case DUCKDB_TYPE_TIMESTAMP_S:
+        v->timestamp_s = (duckdb_timestamp_s){ib_timestamp_ticks(IB_TIMESTAMP_S, x)}; return true;
+    case DUCKDB_TYPE_TIMESTAMP_MS:
+        v->timestamp_ms = (duckdb_timestamp_ms){ib_timestamp_ticks(IB_TIMESTAMP_MS, x)}; return true;
     case DUCKDB_TYPE_TIMESTAMP: case DUCKDB_TYPE_TIMESTAMP_TZ:
         v->timestamp = (duckdb_timestamp){x}; return true;
     case DUCKDB_TYPE_TIMESTAMP_NS: case DUCKDB_TYPE_TIMESTAMP_TZ_NS:
@@ -1258,7 +1271,7 @@ duckdb_logical_type ib_duck_argument(const ib_call *call, idx_t index) {
     if (slot >= fn->desc.argc && (fn->desc.flags & IB_VARIADIC)) slot = fn->desc.argc - 1;
     if (slot >= fn->desc.argc || index >= call->argc) return NULL;
     uint64_t tag = call->args[index].type;
-    if (fn->desc.args[slot] != IB_ANY)
+    if (!ib_any_parameter(fn->desc.args[slot]))
         return fn->desc.args[slot] == tag ? ib_duck_retain_type(fn->args[slot]) : NULL;
     const ib_registry *r = fn->registry;
     if (tag < IB_NESTED(0) + r->count) return ib_duck_logical(r, tag);
@@ -1451,11 +1464,14 @@ bool ib_duck_query_value(duckdb_logical_type type, const ib_vector *column, idx_
             src.bytes.data = NULL;
             ok = true;
         }
+    } else if (to == DUCKDB_TYPE_TIMESTAMP && ib_coarse_timestamp(column->type)) {
+        *(duckdb_timestamp *)out = (duckdb_timestamp){((const int64_t *)column->data)[row]};
+        ok = true;
     } else if (to == DUCKDB_TYPE_TIMESTAMP &&
                (from == DUCKDB_TYPE_TIMESTAMP_TZ || from == DUCKDB_TYPE_TIMESTAMP_NS ||
                 from == DUCKDB_TYPE_TIMESTAMP_TZ_NS)) {
         int64_t micros = from == DUCKDB_TYPE_TIMESTAMP_TZ ? src.timestamp.micros : src.timestamp_ns.nanos;
-        if (from != DUCKDB_TYPE_TIMESTAMP_TZ && micros != INT64_MIN && micros != INT64_MAX) micros /= 1000;
+        if (from != DUCKDB_TYPE_TIMESTAMP_TZ && micros != -INT64_MAX && micros != INT64_MAX) micros /= 1000;
         *(duckdb_timestamp *)out = (duckdb_timestamp){micros};
         ok = true;
     } else if (from == to) {

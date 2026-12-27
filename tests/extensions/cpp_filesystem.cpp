@@ -2,6 +2,7 @@
 #include "catalog.hpp"
 #include "context.hpp"
 #include "filesystem.hpp"
+#include "hooks.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
@@ -374,6 +375,56 @@ void routing(void *root, void *files, void *client_files, void *client, Path pat
     assert(installed->opens == 3 && !installed->client);
 }
 
+struct ShortIO final : Route {
+    using Route::Route;
+    int64_t Read(FileHandle &file, void *data, int64_t size) override {
+        return file_io::read(file, data, std::min<int64_t>(size, 2));
+    }
+    int64_t Write(FileHandle &file, void *data, int64_t size) override {
+        return file_io::write(file, data, std::min<int64_t>(size, 2));
+    }
+};
+
+void streams(bool patch, Path dir) {
+    Module module;
+    module.name = "stream_test";
+    module.version = patch ? "v2.0.1" : "v2.0.0";
+    load_catalog(module, [](void *) {});
+    auto root = std::static_pointer_cast<FileSystem>(module.files);
+    auto path = dir + "/stream";
+    auto provider = std::make_unique<ShortIO>("stream", path, true);
+    auto installed = provider.get();
+    root->RegisterSubSystem(std::move(provider));
+    publish_filesystem(module);
+    auto &fn = module.functions.back();
+    assert(fn->desc.kind == IB_HOOK && fn->name == "filesystem");
+    auto &hook = *static_cast<Hook *>(fn->data.get());
+    const char *access = "ICEBLOOD_EXTENSION_FILESYSTEM_PATHS";
+    unsetenv(access);
+    assert(!hook("find", path, "") && !hook("find", "s3://bucket/path", ""));
+    fails([&] { hook("find", "route://test", ""); });
+    fails([&] { hook("write/stream", "route://test", "00"); });
+    assert(!installed->opens && !fs::exists(path));
+    setenv(access, "route://test\nroute://test2", 1);
+    assert(hook("find", "route://test", "") == "stream");
+    fails([&] { hook("find", "route://tes", ""); });
+    fails([&] { hook("find", "route://test\nroute://test2", ""); });
+    fails([&] { hook("write/other", "route://test", "00"); });
+    fails([&] { hook("write/stream", "route://test", "gg"); });
+    assert(!installed->opens && !fs::exists(path));
+    assert(hook("write/stream", "route://test2", "6100ff0102") == "");
+    assert(installed->opens == 1 && !has_descriptor(path));
+    assert(hook("read/stream", "route://test", "") == "6100ff0102");
+    assert(installed->opens == 2 && !has_descriptor(path));
+    auto info = hook("info/stream", "route://test", "");
+    assert(info && info->find("5:") == 0 && info->substr(info->rfind(':')) == ":6100ff0102");
+    root->SetDisabledFileSystems({"stream"});
+    fails([&] { hook("read/stream", "route://test", ""); });
+    assert(installed->opens == 3);
+    unsetenv(access);
+    fs::remove(path);
+}
+
 void check(bool patch, Path dir) {
     int destroyed = 0;
     {
@@ -446,6 +497,8 @@ int main() {
     fs::create_symlink("../absent", dir + "/sub/link");
     check(false, dir);
     check(true, dir);
+    streams(false, dir);
+    streams(true, dir);
     fs::remove(dir + "/sub/link");
     fs::remove(dir + "/sub/ü.csv");
     fs::remove(dir + "/sub/b.txt");

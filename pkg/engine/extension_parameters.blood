@@ -107,6 +107,7 @@ priv struct ExtensionArguments {
     priv width: u64,
     priv slots: Vec<u64> = [],
     priv present: u64 = 0,
+    priv tail: Vec<u8> = [],
     priv keywords: bool = false,
 }
 
@@ -120,7 +121,7 @@ priv fn extension_declaration(f: extension.Function, width: u64, i: u64) -> u64 
 priv fn extension_keywords(f: extension.Function) -> bool {
     if f.names.len() == 0 { return false }
     let last = f.names.len() - 1
-    f.names[last] == "**kwargs" && f.args[last] == extension.ANY && (f.options >> last) & 1 != 0
+    f.names[last] == "**kwargs" && f.args[last] == extension.ANY && f.is_option(last)
 }
 
 priv fn extension_named_slot(f: extension.Function, width: u64, key: str, keywords: bool) -> Option<u64> {
@@ -133,29 +134,30 @@ priv fn extension_named_slot(f: extension.Function, width: u64, key: str, keywor
 }
 
 priv fn extension_arguments(f: extension.Function, given: u64, names: Vec<str>) -> Option<ExtensionArguments> {
-    if given > 64 || names.len() > given { return .None }
+    if given > extension.argument_limit(f.flags) || names.len() > given { return .None }
     let named: bool = f.dynamic() || f.flags & extension.PARAMETERS != 0
     let variadic: bool = f.flags & extension.VARIADIC != 0
     let positional = if named { f.positional } else { f.args.len() }
     let n = given - names.len()
     if !named && names.len() > 0 || !variadic && n > positional || variadic && positional == 0 { return .None }
     let width = if variadic { std.num.max(n, positional - 1) + (f.args.len() - positional) } else { f.args.len() }
-    if width > 64 { return .None }
+    if width > extension.argument_limit(f.flags) { return .None }
     let out = ExtensionArguments { width, keywords: extension_keywords(f) }
+    if width > 64 { out.tail = Vec.filled<u8>(width - 64, 0) }
     for i in 0..given {
         let j = if i < n { i } else { extension_named_slot(f, width, names[i - n], out.keywords)? }
-        let bit: u64 = 1u64 << j
-        if out.present & bit != 0 && !(out.keywords && j + 1 == width) { return .None }
-        out.present |= bit
+        if extension.argument_bit(out.present, out.tail, j, extension.SUPPLIED) && !(out.keywords && j + 1 == width) { return .None }
+        if j < 64 { out.present |= 1u64 << j } else { out.tail[j - 64] = extension.SUPPLIED }
         out.slots.push(j)
     }
     for i in 0..width {
-        if (out.present >> i) & 1 == 0 && (f.optional >> extension_declaration(f, width, i)) & 1 == 0 { return .None }
+        if !extension.argument_bit(out.present, out.tail, i, extension.SUPPLIED) &&
+            !extension.argument_bit(f.optional, f.parameter_tail, extension_declaration(f, width, i), extension.OPTIONAL) { return .None }
     }
     .Some(move out)
 }
 
-priv fn extension_reorder(mut b: Binder, slots: ExtensionArguments, mut args: Vec<exec.Ex>, names: Vec<str>) fails { exec.Error } {
+priv fn extension_reorder(mut b: Binder, k: u64, slots: ExtensionArguments, mut args: Vec<exec.Ex>, names: Vec<str>) fails { exec.Error } {
     let positional = args.len() - names.len()
     let supplied = std.mem.take(mut args)
     for _ in 0..slots.width { args.push(exec.Ex.null(.Null)) }
@@ -166,7 +168,13 @@ priv fn extension_reorder(mut b: Binder, slots: ExtensionArguments, mut args: Ve
         let j = slots.slots[i]
         if slots.keywords && j + 1 == slots.width {
             keys.push(names[i - positional].clone())
-            values.push(move a)
+            let target = b.extensions[k].keyword_type
+            if target == 0 { values.push(move a) }
+            else if target < extension.NESTED { values.push(cast(move a, exec.extension_type(target))?) }
+            else {
+                let parts = extension_parts(b.extensions[k].shapes, target)?
+                values.push(become(mut b, a, parts)?)
+            }
         } else { args[j] = move a }
         i += 1
     }
@@ -191,6 +199,16 @@ priv fn bind_extension_args(mut b: Binder, c: sql.Call, aggregate: bool) -> (Vec
         names.push(key.clone())
         if aggregate { args.append_move(bind_inner(mut b, [e.clone()])?) }
         else { args.push(bind_expr(mut b, e)?) }
+    }
+    // A folded VARCHAR expression and a string literal have the same
+    // storage. Mark only SQL literals until overload selection, as for
+    // integer literals. An explicit ::varchar must exclude STRING_LITERAL.
+    for i in 0..c.args.len() {
+        if c.args[i] is .Text { .. } && is_text_const(args[i]) { args[i].w = 1 }
+    }
+    for i in 0..c.named.len() {
+        let j = c.args.len() + i
+        if c.named[i].1 is .Text { .. } && is_text_const(args[j]) { args[j].w = 1 }
     }
     (move args, move names)
 }

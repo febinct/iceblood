@@ -73,7 +73,12 @@ CASES = {
     "mongo": [
         ("select count(*) from mongo_clear_cache()", [[1]]),
     ],
+    "bharatdb": [
+        ("select अनुवाद('चुनो 42')", [["SELECT 42"]]),
+    ],
     "duckir": [
+        ("select (duckir_vss_encode_query('[1,0]') <=> [0,1]::float[2])::int as a, "
+         "([1,0]::float[2] <-> duckir_vss_encode_query('[1,0]'))::int as b", [[1, 0]]),
         ("select hex(duckir_vss_encode_query('[1,2]'))", [["0000803F00000040"]]),
         ("select i, hex(duckir_vss_encode_query('[' || v || ']')) as encoded "
          "from (values (1,'1.25,-2.5'), (2,null), (3,'0.0,10')) t(i,v) order by i",
@@ -110,6 +115,8 @@ CASES = {
     ],
     "raster": [
         ("select count(*) from RT_Drivers()", [[132]]),
+        ("select (RT_Cube2ArrayDouble((((RT_Array2Cube([8,4], 'RAW', 1, 2, 1, -1) / 2) ^ 2) + 1) * 3 - 2, "
+         'false))."values"[1]::int', [[49]]),
     ],
     "pdf": [
         ("select poppler_version()", [["25.07.0"]]),
@@ -118,6 +125,29 @@ CASES = {
     ],
     "nanoarrow": [
         ("select nanoarrow_version()", [["0.10.0-SNAPSHOT"]]),
+    ],
+    "tick": [
+        ("set active_grammar_extensions=['tick']; select timestamp '2020-01-01' in '2020' as a, "
+         "timestamp '2021-01-01' not in '2020' as b", [[True, True]]),
+        ("set active_grammar_extensions=['tick']; select id, ts in '2020-01-01;1h;1d;2' as hit "
+         "from (values (1, timestamp '2019-12-31 23:59:59'), (2, timestamp '2020-01-01'), "
+         "(3, timestamp '2020-01-01 01:00:00'), (4, timestamp '2020-01-02 00:59:59'), "
+         "(5, timestamp '2020-01-02 01:00:00'), (6, null)) v(id,ts) order by id",
+         [[1, False], [2, True], [3, False], [4, True], [5, False], [6, None]]),
+    ],
+    "rvbbit": [
+        ("set rvbbit_transport='mock'; set rvbbit_ignore_env=true; set active_grammar_extensions=['rvbbit']; "
+         "select 'hello' means 'ok' as m, 'a' contradicts 'b' as c", [[False, False]]),
+    ],
+    "anofox_scenario": [
+        ("set active_grammar_extensions=['scenario']; show scenarios", []),
+    ],
+    "semantic_layer": [
+        ("set active_grammar_extensions=['semantic_layer']; show semantic views", []),
+    ],
+    "dax_sql": [
+        ("set active_grammar_extensions=['dax_sql']; show semantic views", []),
+        ("set active_grammar_extensions=['dax_sql']; select count(*) as n from (show semantic views)", [[0]]),
     ],
     "duckpgq": [
         ("select create_csr_vertex(7::integer, 3::bigint, 0::bigint, 1::bigint)", [[1]]),
@@ -298,8 +328,11 @@ CASES = {
     "duck_block_utils": [
         ("select duck_block_content(duck_block_text('hello there, extension!')[1])", [["hello there, extension!"]]),
         ("select duck_blocks_to_text(duck_block_heading(3::integer, 'Probe'))", [["Probe"]]),
+        ("select duck_blocks_to_match_text(duck_block_heading(3::integer, 'Probe'))", [["Probe"]]),
+        ("select title from duck_blocks_toc_rows(duck_block_heading(3::integer, 'Probe'))", [["Probe"]]),
     ],
     "yaml": [
+        ("""select to_yaml({'answer':42}) ->> '$.answer' as a, '{"answer":7}' ->> '$.answer' as b""", [["42", "7"]]),
         ("select yaml_valid('key: 1'::varchar) as plain, yaml_valid(to_yaml({'a':1})) as typed", [[True, True]]),
         ("select yaml_exists('answer: 42'::varchar, '$.answer'::varchar)", [[True]]),
         ("select yaml_value('title: abc'::varchar, '$.title'::varchar)", [["abc"]]),
@@ -424,7 +457,20 @@ EXTRA_CASES = {
         ("create secret zip_list (type zip, passwords ['first','second'], scope 'archive://@fixture'); "
          "select name from which_secret('archive://@fixture', 'zip')", [["zip_list"]]),
     ],
+    "h5db": [
+        ("select (h5_attr('key', 42)).default_value", [[42]]),
+        ("select (h5_alias('a', 'b')).definition", [["b"]]),
+    ],
+    "finance": [
+        ("select fin_yearfrac(date '2025-01-01', date '2026-01-01', 'ACT/365')", [[1.0]]),
+        ("select fin_business_days_between(date '2025-11-03', date '2025-11-07', 'NYSE')", [[4]]),
+        ("select fin_yearfrac('2025-01-01', '2026-01-01', 'ACT/365')", [[1.0]]),
+        ("select fin_yearfrac(timestamp '1969-12-31 23:59:59', timestamp '1970-12-31', 'ACT/365')", [[1.0]]),
+        ("select fin_xirr([-100.0,110.0], [date '2025-01-01', date '2026-01-01'], 0.1)", [[0.1]]),
+    ],
     "webbed": [
+        ("select xml_extract_text('<a>x</a>'::varchar, '//a')[1]", [["x"]]),
+        ("select xml_extract_elements('<a>x</a>'::varchar, '//a')[1]::varchar", [["<a>x</a>"]]),
         ("select len(xml_extract_attributes('<hello id=\"1\"/>'::varchar,'//hello'::varchar))", [[1]]),
     ],
     "gcs": [
@@ -482,6 +528,15 @@ EXTRA_CASES = {
          "insert into ducklake_schema values (1, 'inventory', 'schema', null, true, null); "
          "insert into ducklake_table values (1, 2, 'stock', 'table', null, true, null); "
          "select table_name, status, data_snapshot from delta_export()", [["inventory.stock", "no_data_files", None]]),
+    ],
+    "evalexpr_rhai": [
+        ("select union_tag(r)::varchar as tag, union_extract(r, 'ok')::varchar as value "
+         "from (select evalexpr_rhai('6 * 7') r)", [["ok", "42"]]),
+    ],
+    "lindel": [
+        ("select morton_encode([1,2]::integer[2])::varchar as pair, "
+         "morton_encode(1::integer, 2::integer)::varchar as separate",
+         [["13835058055282163718", "13835058055282163718"]]),
     ],
     # The alias forwards to nanoarrow. This is a dependency check only.
     "arrow": CASES["nanoarrow"],
@@ -662,7 +717,8 @@ def reference(path, directory, *dependencies):
                 db.execute("load '" + str(package.resolve()).replace("'", "''") + "'")
             installed_packages = ()
         else:
-            db.execute(f'load "{path.stem}" from community')
+            repo = path.parent.name if path.parent.name in ("query.farm", "query_farm") else "community"
+            db.execute(f'load "{path.stem}" from {repo}')
             installed_packages = (path, *dependencies)
         for package in installed_packages:
             installed, = db.execute("select install_path from duckdb_extensions() "

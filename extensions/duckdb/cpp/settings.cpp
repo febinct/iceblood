@@ -113,6 +113,10 @@ Value convert(const LogicalType &type, const ib_vector &arg) {
     case 22: number<float>(value, text, "float"); break;
     case 23: number<double>(value, text, "double"); break;
     case 25: value.set_bytes(std::string(text)); break;
+    case enum_id:
+        // The wire carries the label. Decode through the package dictionary
+        // before its setter sees the value, including the dictionary width.
+        return make_value(type, arg);
     case 28: number<uint8_t>(value, text, "utinyint"); break;
     case 29: number<uint16_t>(value, text, "usmallint"); break;
     case 30: number<uint32_t>(value, text, "uinteger"); break;
@@ -127,7 +131,7 @@ Value convert(const LogicalType &type, const ib_vector &arg) {
 }
 
 uint64_t setting_type(Module &m, const LogicalType &type) {
-    if (supported_option(type)) return read_type(m, &type);
+    if (type.info && (type.id() == enum_id || supported_option(type))) return read_type(m, &type);
     throw std::runtime_error("unsupported extension setting type");
 }
 
@@ -295,6 +299,8 @@ void publish_settings(Module &m) {
     if (options.empty()) return;
     m.session_settings = std::make_shared<SessionSettings>();
     for (auto &[name, option] : options) {
+        auto owner = m.setting_owners.find(name);
+        RegistrationOwner registration(m, owner == m.setting_owners.end() ? m.name : owner->second);
         if (name.empty() || name.size() > 4095 || name.find('\0') != name.npos || !option.index ||
             (option.scope && option.scope != 2 && option.scope != 3)) {
             m.skip(name, "invalid extension setting");

@@ -54,6 +54,7 @@ priv const REPLACEMENT: u64 = 4
 priv const COPY: u64 = 5
 priv const SETTING: u64 = 6
 priv const SETTING_GLOBAL: u64 = 512
+priv const REGISTRATION_OWNER: u64 = 4
 priv const HOOK: u64 = 7
 priv const CAST: u64 = 8
 priv const TRY_CAST: u64 = 9
@@ -152,22 +153,40 @@ priv fn checked_type(kind: u64, name: str, types: u64) -> u64 fails { Error } {
         if kind - NESTED >= types { fail .Message { what: "$name: invalid nested extension type $kind" } }
         return kind
     }
-    if kind >= 1 && kind <= 23 || kind == JSON { return kind }
+    if kind >= 1 && kind <= 23 || kind is JSON | TIMESTAMP_S | TIMESTAMP_MS { return kind }
     let precision: u64 = (kind >> 8) & 255
     if kind >> 16 == 1 && precision >= 1 && precision <= 38 && (kind & 255) <= precision { return kind }
     fail .Message { what: "$name: unsupported extension type $kind" }
 }
 
-pub fn identifier(name: str) -> bool {
+pub fn identifier(name: str) -> bool { word_name(name, false) }
+
+/// SQL function and macro names can include non-ASCII characters. Only
+/// ASCII letters fold case, as in the SQL lexer.
+pub fn function_identifier(name: str) -> bool { word_name(name, true) }
+
+priv fn word_name(name: str, unicode: bool) -> bool {
     if name.len() == 0 || std.text.is_ascii_digit(name.byte(0)) { return false }
-    for b in std.bytes.of_str(name) { if b != '_' && !std.text.is_ascii_alnum(b) { return false } }
+    for b in std.bytes.of_str(name) {
+        if b != '_' && !std.text.is_ascii_alnum(b) && !(unicode && b >= 128) { return false }
+    }
+    true
+}
+
+priv fn function_name(name: str, kind: u64) -> bool {
+    if kind < 1 || kind > 3 { return identifier(name) }
+    if function_identifier(name) { return true }
+    if kind != 1 || name.len() == 0 || name.contains("--") || name.contains("/*") || name.contains("*/") { return false }
+    for b in std.bytes.of_str(name) {
+        if !(b is '+' | '-' | '*' | '/' | '<' | '>' | '=' | '~' | '!' | '@' | '#' | '%' | '^' | '&' | '|' | '?') { return false }
+    }
     true
 }
 
 /// SQL name resolution strips the system schemas. Keep extension lookups
 /// distinct from those aliases as well as the catalog's information_schema.
 pub fn function_schema(name: str) -> bool {
-    identifier(name) && !(name is "main" | "pg_catalog" | "memory" | "system" | "temp" | "information_schema")
+    function_identifier(name) && !(name is "main" | "pg_catalog" | "memory" | "system" | "temp" | "information_schema")
 }
 
 priv fn table_fields(f: NativeFunction, name: str, types: u64) -> Vec<Field> needs { std.Unsafe } fails { Error } {
@@ -245,7 +264,28 @@ priv fn registration(f: NativeFunction, move name: str, address: u64, types: u64
     Function { name: move name, args: [], result: 0, aggregate: false, copy: true, flags: 0, address }
 }
 
-priv fn read_parameters(f: NativeFunction, name: str, args: Vec<u64>) -> (u64, u64, Vec<str>, u64)
+priv fn wide_parameters(f: NativeFunction, name: str, positional: u64, typed: bool) -> Vec<u8>
+    needs { std.Unsafe } fails { Error }
+{
+    if f.flags & WIDE_ARGS == 0 { return [] }
+    if f.flags & (DYNAMIC_SCHEMA | PARAMETERS) == 0 || !valid_array(f.user, 56) {
+        fail .Message { what: "$name: invalid wide parameter descriptor" }
+    }
+    let p = at<u64>(f.user + 40).read()
+    if f.argc <= 64 { return [] }
+    if p == 0 || p > std.u64.MAX - (f.argc - 64) { fail .Message { what: "$name: invalid parameter flags" } }
+    let tail: Vec<u8> = []
+    for i in 64..f.argc {
+        let flags = at<u8>(p + (i - 64)).read()
+        if flags > 3 || flags & OPTION != 0 && (!typed || flags & OPTIONAL == 0 || i < positional) {
+            fail .Message { what: "$name: invalid parameter flags" }
+        }
+        tail.push(flags)
+    }
+    move tail
+}
+
+priv fn read_parameters(f: NativeFunction, name: str, args: Vec<u64>, types: u64) -> (u64, u64, Vec<str>, u64, Vec<u8>, u64)
     needs { std.Unsafe } fails { Error }
 {
     if f.flags & DYNAMIC_SCHEMA != 0 && f.result != 0 { fail .Message { what: "$name: invalid dynamic table descriptor" } }
@@ -257,26 +297,50 @@ priv fn read_parameters(f: NativeFunction, name: str, args: Vec<u64>) -> (u64, u
     let options: u64 = 0
     if typed {
         options = at<u64>(f.user + 32).read()
-        if (options & optional) != options || (positional == 64 && options != 0) || (positional < 64 && options & ((1u64 << positional) - 1) != 0) {
+        if (options & optional) != options || (positional >= 64 && options != 0) || (positional < 64 && options & ((1u64 << positional) - 1) != 0) {
             fail .Message { what: "$name: invalid typed option mask" }
         }
     }
+    let tail = wide_parameters(f, name, positional, typed)?
+    let keyword_type: u64 = if f.flags & WIDE_ARGS != 0 { at<u64>(f.user + 48).read() } else { 0 }
+    if keyword_type != 0 {
+        if f.argc == 0 || args[f.argc - 1] != ANY || names[f.argc - 1] != "**kwargs" ||
+            !argument_bit(options, tail, f.argc - 1, OPTION) {
+            fail .Message { what: "$name: invalid keyword type" }
+        }
+        let _ = checked_type(keyword_type, name, types)?
+    }
     if f.flags & VARIADIC != 0 {
-        if positional == 0 || optional & (1u64 << (positional - 1)) != 0 || names.len() > 0 && names[positional - 1].len() != 0 {
+        if positional == 0 || argument_bit(optional, tail, positional - 1, OPTIONAL) || names.len() > 0 && names[positional - 1].len() != 0 {
             fail .Message { what: "$name: invalid variadic parameter" }
         }
     }
     let input = (f.flags & TABLE_INPUT_MASK) >> TABLE_INPUT_SHIFT
-    if input != 0 && (input > positional || args[input - 1] != 4 || optional & (1u64 << (input - 1)) != 0
+    if input != 0 && (input > positional || args[input - 1] != 4 || argument_bit(optional, tail, input - 1, OPTIONAL)
         || input == positional && f.flags & VARIADIC != 0) {
         fail .Message { what: "$name: invalid table input parameter" }
     }
-    (positional, optional, move names, options)
+    (positional, optional, move names, options, move tail, keyword_type)
 }
 
 priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe } fails { Error } {
     let f: NativeFunction = at<NativeFunction>(address).read()
     let raw = std.text.ascii_lower_str(descriptor_text(f.name, "function name")?)
+    if f.flags & REGISTRATION_OWNER == 0 { return checked_registration(f, move raw, address, types)? }
+    // A group still has one lifetime and one dispatch table. Resolve its
+    // registrations against the package that supplied each definition.
+    let cut = raw.find(":") ?? fail .Message { what: "$raw: unsupported extension flags ${f.flags}" }
+    if !(f.kind is 1 | 2 | 3 | COPY | SETTING) || !identifier(raw[0..cut]) {
+        fail .Message { what: "invalid registration owner in $raw" }
+    }
+    f.flags -= REGISTRATION_OWNER
+    let result = checked_registration(f, raw[cut + 1..].clone(), address, types)?
+    result.extension_name = raw[0..cut].clone()
+    move result
+}
+
+priv fn checked_registration(descriptor: NativeFunction, move raw: str, address: u64, types: u64) -> Function needs { std.Unsafe } fails { Error } {
+    let f = descriptor
     let (name, result_alias, arg_aliases): (str, str, Vec<str>) = if f.kind >= 1 && f.kind <= 3 && f.flags & TYPE_ALIASES != 0 {
         f.flags -= TYPE_ALIASES
         read_aliases(raw, f)?
@@ -285,9 +349,9 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
           if name.len() == 0 || name.split(".").any(|part: str| -> bool { !identifier(part) }) {
               fail .Message { what: "invalid setting name $name" }
           }
-      } else if !identifier(name) {
+      } else if !function_name(name, f.kind) {
         let parts = name.split(".")
-        if f.kind < 1 || f.kind > 3 || f.flags & QUALIFY_ON_CONFLICT == 0 || parts.len() != 2 || !function_schema(parts[0]) || !identifier(parts[1]) {
+        if f.kind < 1 || f.kind > 3 || f.flags & QUALIFY_ON_CONFLICT == 0 || parts.len() != 2 || !function_schema(parts[0]) || !function_name(parts[1], f.kind) {
             fail .Message { what: "invalid function name $name" }
         }
     }
@@ -315,7 +379,7 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
         aggregate && f.flags & EXPRESSION_NAMES != 0 && f.flags & CONSTANT_ARGUMENTS == 0 {
         fail .Message { what: "$name: unsupported extension flags ${f.flags}" }
     }
-    if (f.flags & (allowed | QUALIFY_ON_CONFLICT)) != f.flags { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
+    if (f.flags & (allowed | QUALIFY_ON_CONFLICT | WIDE_ARGS)) != f.flags { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
     if aggregate || table {
         if f.state_size == 0 || f.state_size > std.i64.MAX.to_u64() {
             let kind: str = if table { "table" } else { "aggregate" }
@@ -341,20 +405,21 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
     if resolve && !aggregate && (f.result != ANY || f.init == 0 || f.state_size != 0 || f.update != 0 || f.combine != 0 || f.finalize != 0 || f.destroy != 0) {
         fail .Message { what: "$name: invalid scalar resolver" }
     }
-    if dynamic && f.argc > 64 { fail .Message { what: "$name: more than 64 table arguments" } }
-    if !dynamic && f.argc > 64 { fail .Message { what: "$name: more than 64 arguments" } }
+    if f.argc > MAX_WIDE_ARGS { fail .Message { what: "$name: too many extension arguments" } }
+    if dynamic && f.argc > argument_limit(f.flags) { fail .Message { what: "$name: more than 64 table arguments" } }
+    if !dynamic && f.argc > argument_limit(f.flags) { fail .Message { what: "$name: more than 64 arguments" } }
     if f.argc > 0 && !valid_array(f.args, f.argc * 8) { fail .Message { what: "$name: invalid argument types" } }
     let args: Vec<u64> = []
     for i in 0..f.argc {
         let kind: u64 = at<u64>(f.args + i * 8).read()
-        args.push(if kind == ANY { ANY } else { checked_type(kind, name, types)? })
+        args.push(if any_parameter(kind) { kind } else { checked_type(kind, name, types)? })
     }
-    let (positional, optional, names, options) = read_parameters(f, name, args)?
+    let (positional, optional, names, options, tail, keyword_type) = read_parameters(f, name, args, types)?
     let fields: Vec<Field> = if table && !dynamic { table_fields(f, name, types)? } else { [] }
     let result: u64 = if table || resolve { f.result } else { checked_type(f.result, name, types)? }
     Function { name: move name, args: move args, result, aggregate, fields: move fields,
         arg_aliases: move arg_aliases, result_alias: move result_alias,
-        positional, optional, options, names: move names, flags: f.flags, address }
+        positional, optional, options, parameter_tail: move tail, keyword_type, names: move names, flags: f.flags, address }
 }
 
 priv fn read_module(handle: u64, descriptor: u64, host: bool) -> Module needs { std.Unsafe } fails { Error } {

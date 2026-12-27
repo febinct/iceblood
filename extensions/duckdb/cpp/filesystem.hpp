@@ -91,6 +91,7 @@ protected:
     std::shared_ptr<FileSystem> parent;
     void *opener;
 private:
+    friend void publish_filesystem(Module &);
     friend std::shared_ptr<void> make_local_filesystem(Module &, void *);
     const bool local, legacy;
     std::shared_ptr<FileSystem> native;
@@ -105,6 +106,7 @@ public:
     virtual std::string GetCompressionType() = 0;
 };
 
+void publish_filesystem(Module &);
 std::shared_ptr<void> make_filesystem(Module &, void *opener = nullptr);
 std::shared_ptr<void> make_local_filesystem(Module &, void *opener);
 }

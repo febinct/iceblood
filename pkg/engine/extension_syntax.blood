@@ -4,6 +4,7 @@ namespace engine
 
 priv struct ParserSettings {
     priv available: Vec<str> = [],
+    priv token_edits: bool = false,
     priv global_mode: str = "DEFAULT",
     priv mode: str = "DEFAULT",
     priv dialect: str = "",
@@ -14,6 +15,8 @@ priv struct ParserSettings {
 
 priv fn register_syntax(mut lake: Lake) fails { Error } {
     if !has_extension_hook(lake.extensions, "syntax") { return }
+    let edits = extension_hook(lake.extensions, .Syntax, "token_edits", "", "") catch { e => fail located("", e) }
+    lake.syntax.token_edits = edits is .Some(_)
     for name in ["allow_parser_override_extension", "current_dialect", "active_grammar_extensions"] {
         let reply = extension_hook(lake.extensions, .Syntax, "setting", name, "") catch { e => fail located("", e) }
         if reply is .None { continue }
@@ -128,6 +131,15 @@ priv fn parse_syntax(text: str, lake: Lake) -> (sql.Statement, u64, Option<str>)
         let reply = syntax_before(lake, text)?
         if move reply is .Some(r) { return syntax_reply(text, move r)? }
     }
+    // A grammar may change an already valid host expression, such as
+    // timestamp IN 'pattern'. Let the selected rules see it before binding.
+    if enabled && lake.syntax.token_edits && lake.syntax.dialect.len() == 0 && lake.syntax.grammars != "-" {
+        if (try sql.statement_tokens(text)) is .Ok(tokens) {
+            let encoded = std.text.join(["$kind${word.len()}:$word" for (kind, word) in tokens], "")
+            let reply = extension_hook(lake.extensions, .Syntax, "lower", lake.syntax.grammars, encoded) catch { e => fail located(text, e) }
+            if move reply is .Some(r) { return syntax_reply(text, move r)? }
+        }
+    }
     let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => {
         if !enabled { fail syntax_error(text, at, what) }
         // Lexical errors have no valid token stream to offer a callback.
@@ -140,7 +152,15 @@ priv fn parse_syntax(text: str, lake: Lake) -> (sql.Statement, u64, Option<str>)
         let action: str = if dialect { "dialect_fallback" } else { "fallback" }
         let selection: str = if dialect { lake.syntax.dialect.clone() } else { lake.syntax.grammars.clone() }
         let reply = extension_hook(lake.extensions, .Syntax, action, selection, payload) catch { e => fail located(text, e) }
-        if move reply is .Some(r) { return syntax_reply(text, move r)? }
+        if move reply is .Some(r) {
+            if r.starts_with("@copy:") {
+                let (query, count, _) = syntax_reply(text, r[6..].clone())?
+                let .Query { query: q } = move query else { fail said("a pipeline must supply a query") }
+                let copy = sql.pipeline_copy(text, move q, count) catch { sql.SyntaxError { at: pos, what: reason } => fail syntax_error(text, pos, reason) }
+                return (move copy, count, .None)
+            }
+            return syntax_reply(text, move r)?
+        }
         fail syntax_error(text, at, what)
     } }
     (move s, wanted, .None)

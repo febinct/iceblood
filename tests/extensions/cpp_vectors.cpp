@@ -60,15 +60,83 @@ static void boolean_cast(Module &m) {
     assert(chunk_value(flags.chunk(), 0, 0).data.lo == 0);
 }
 
+static void integer_set(Module &m) {
+    Chunk output(m, std::vector<uint64_t>{IB_BIGINT, IB_UINTEGER}, 2);
+    auto integer = make_type(m, IB_INTEGER);
+    auto *count = output.vector(0);
+    auto *key = output.vector(1);
+    set_vector_value(count, 0, Value{integer});
+    assert(vector_value(count, 0).is_null);
+    set_vector_value(count, 0, Value{integer, false, {UINT64_C(0xabc0000000000007), 0}});
+    set_vector_value(count, 1, Value{integer, false, {UINT32_MAX, 0}});
+    assert(!vector_value(count, 0).is_null && vector_value(count, 0).data.lo == 7);
+    assert(vector_value(count, 1).data.lo == UINT64_MAX);
+    auto big = make_type(m, IB_BIGINT);
+    set_vector_value(key, 0, Value{big, false, {UINT32_MAX, 0}});
+    auto reject = [](void *vector, const Value &input, const char *reason) {
+        try {
+            set_vector_value(vector, 0, input);
+            assert(false);
+        } catch (const std::runtime_error &e) {
+            assert(std::strstr(e.what(), reason));
+        }
+    };
+    reject(key, Value{integer, false, {UINT32_MAX, 0}}, "out of range");
+    reject(key, Value{big, false, {UINT64_C(1) << 32, 0}}, "out of range");
+    assert(vector_value(key, 0).data.lo == UINT32_MAX);
+    reject(count, Value{make_type(m, IB_DATE), false, {42, 0}}, "needs a cast");
+    integer.set_alias("status");
+    reject(count, Value{integer, false, {42, 0}}, "needs a cast");
+    assert(vector_value(count, 0).data.lo == 7);
+    big.set_alias("quantity");
+    std::vector<LogicalType> declared{big};
+    Chunk alias(m, std::vector<uint64_t>{IB_BIGINT}, 1, &declared);
+    reject(alias.vector(), Value{make_type(m, IB_INTEGER), false, {42, 0}}, "needs a cast");
+}
+
 int main() {
     Module m;
     boolean_cast(m);
+    integer_set(m);
     round_trip(m, IB_DOUBLE, -5.5);
     round_trip(m, IB_FLOAT, 2.125);
     round_trip(m, IB_TINYINT, int64_t(-2));
     round_trip(m, IB_UINTEGER, uint64_t(UINT32_MAX));
     round_trip(m, IB_DATE, int64_t(-400));
     round_trip(m, IB_INTERVAL, ib_interval{-1, -2, -3});
+    for (auto tag : {IB_TIMESTAMP_S, IB_TIMESTAMP_MS}) {
+        int64_t micros = -23000000;
+        uint8_t valid = 1;
+        ib_vector src{uint64_t(tag), &micros, &valid};
+        auto v = make_value(m, src);
+        assert(int64_t(v.data.lo) == (tag == IB_TIMESTAMP_S ? -23 : -23000));
+        round_trip(m, tag, micros);
+        round_trip(m, tag, INT64_MAX);
+        std::string packed;
+        put<uint32_t>(packed, 1);
+        put<uint8_t>(packed, 1);
+        put(packed, micros);
+        round_trip(m, m.shape(IB_LIST, {{"", uint64_t(tag)}}), ib_string{packed.data(), packed.size()});
+        v.data.lo = INT64_MAX - 1;
+        std::vector<uint64_t> tags{uint64_t(tag)};
+        Chunk overflow(std::vector<Value>{v}, &tags);
+        ib_call call{};
+        call.count = 1;
+        call.out = &src;
+        try {
+            overflow.copy(call, 1);
+            assert(false);
+        } catch (const std::runtime_error &) {}
+    }
+    {
+        uint8_t valid[] = {1, 1};
+        int64_t values[] = {11, 99};
+        std::vector<ib_vector> args(65, ib_vector{IB_BIGINT, values, valid});
+        std::vector<uint8_t> tail{IB_LITERAL};
+        Chunk many(m, args.data(), args.size(), 2, 0, 0, nullptr, nullptr, &tail);
+        assert(chunk_value(many.chunk(), 63, 1).data.lo == 99);
+        assert(chunk_value(many.chunk(), 64, 1).data.lo == 11);
+    }
     for (unsigned width : {4, 8, 18, 31})
         round_trip(m, IB_DECIMAL(width, 2), ib_wide{uint64_t(-31), UINT64_MAX});
     round_trip(m, IB_UHUGEINT, ib_wide{5, UINT64_MAX});

@@ -4,6 +4,7 @@
 #include "config_services.hpp"
 #include "context.hpp"
 #include "settings.hpp"
+#include "vectors.hpp"
 #include <cassert>
 
 using namespace ibcpp;
@@ -102,11 +103,66 @@ std::string expected(uint64_t tag, bool local, const char *text) {
     return result;
 }
 
+void check_enum(bool legacy) {
+    // Foreign ENUM metadata includes a VARCHAR vector in dictionary order.
+    struct Dictionary {
+        void *vptr = nullptr;
+        uint8_t kind = 6, id = enum_id, physical = 2, immortal = 1;
+        uint32_t refs = 0;
+        std::string alias;
+        void *extension = nullptr;
+        LogicalType strings;
+        std::shared_ptr<void> buffer;
+        uint8_t dictionary = 1;
+        uint64_t count = 2;
+    } dict;
+    static_assert(offsetof(Dictionary, strings) == 56 && offsetof(Dictionary, count) == 88);
+    Module m;
+    m.name = "enum_settings";
+    m.version = legacy ? "v2.0.0" : "v2.0.1";
+    load_catalog(m, [](void *) {});
+    ib_string labels[] = {{"magrittr", 8}, {"native", 6}};
+    uint8_t valid[] = {1, 1};
+    ib_vector input{IB_VARCHAR, labels, valid};
+    Chunk values(m, &input, 1, 2);
+    dict.strings = copy_type(values.vector());
+    dict.buffer = at<std::shared_ptr<void>>(values.vector(), 8);
+    Option option;
+    option.type = LogicalType(reinterpret_cast<TypeInfo *>(&dict));
+    option.scope = 3;
+    option.set = reinterpret_cast<void (*)()>(+[](void *, uint8_t, Value &v) {
+        if (v.is_null) return;
+        assert(v.type.id() == enum_id && v.data.lo < 2);
+        if (v.data.lo == 1) {
+            // A setter can replace the enum with its public spelling.
+            v.type = make_type(Module{}, IB_VARCHAR);
+            v.set_bytes("native");
+        }
+    });
+    add_setting(m, "syntax", option);
+    publish_settings(m);
+    assert(m.functions.size() == 1);
+    auto &fn = m.functions.front()->desc;
+    assert((fn.flags >> 16) == IB_VARCHAR);
+    assert(run(fn) == expected(0, false, nullptr));
+    assert(run(fn, 6, "magrittr") == expected(IB_VARCHAR, false, "magrittr"));
+    run(fn, 6, "Native", "unknown C++ enum label");
+    assert(run(fn) == expected(IB_VARCHAR, false, "magrittr"));
+    assert(run(fn, 6, "native") == expected(IB_VARCHAR, false, "native"));
+    Value actual;
+    assert(lookup_setting(m, "syntax", actual) == 0 && actual.type.id() == 25 && actual.bytes() == "native");
+    assert(run(fn, 10) == expected(0, false, nullptr));
+}
+
 void check(bool legacy) {
     Module m;
     m.name = "options";
     m.version = legacy ? "v2.0.0" : "v2.0.1";
+    m.loading_dependency = true;
     load_catalog(m, install);
+    m.name = "consumer";
+    m.loading_dependency = false;
+    load_catalog(m, [](void *) {});
     publish_settings(m);
     assert(m.functions.size() == 7);
     for (const auto &fn : m.functions) {
@@ -116,7 +172,8 @@ void check(bool legacy) {
         assert(desc.user == fn.get() && desc.scalar && !desc.state_size);
     }
     auto &flag = m.functions[0]->desc;
-    assert(!std::strcmp(flag.name, "flag") && flag.flags == ((IB_BOOL << 16) | IB_SETTING_GLOBAL));
+    assert(!std::strcmp(flag.name, "options:flag") &&
+           flag.flags == ((IB_BOOL << 16) | IB_SETTING_GLOBAL | IB_REGISTRATION_OWNER));
     run(flag, 12, nullptr, nullptr, true);
     assert(run(flag) == expected(IB_INTEGER, false, "1"));
     assert(run(flag, 4, "FaLse") == expected(IB_BOOL, false, "false"));
@@ -157,8 +214,8 @@ void check(bool legacy) {
         Context bind(m, Context::Role::bind), query(m), other(m, Context::Role::connection);
         Value v;
         for (auto *client : {query.client(), bind.client()})
-            assert(lookup_setting(m, limit.name, v, client) == 1 && v.data.lo == 8);
-        assert(lookup_setting(m, limit.name, v, other.client()) == 0 && v.data.lo == 21);
+            assert(lookup_setting(m, "limit_rows", v, client) == 1 && v.data.lo == 8);
+        assert(lookup_setting(m, "limit_rows", v, other.client()) == 0 && v.data.lo == 21);
     }
     assert(run(limit, 9) == expected(IB_UTINYINT, legacy, legacy ? "6" : "21"));
     assert(run(limit, 10) == expected(IB_UTINYINT, legacy, legacy ? "6" : "5"));
@@ -171,6 +228,8 @@ void check(bool legacy) {
 }
 
 int main() {
+    check_enum(true);
+    check_enum(false);
     check(true);
     check(false);
 }

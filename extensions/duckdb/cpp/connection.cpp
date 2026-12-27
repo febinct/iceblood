@@ -72,6 +72,12 @@ void *Query::chunk(uint64_t offset, uint64_t n) const {
 }
 }
 
+// A strong export in the worker and a weak import in iceblood_duckdb.h
+// let the same package load in Iceblood and in an upstream host.
+extern "C" __attribute__((visibility("default"))) const ib_host *iceblood_duckdb_host_v1() {
+    return ibcpp::ipc::query_host();
+}
+
 // The worker exports these methods for packages importing the C++ API.
 // Packages linked with their own database code resolve their own symbols
 // first. Their nonvirtual Connection::Query cannot call us.

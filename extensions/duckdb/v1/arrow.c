@@ -73,6 +73,8 @@ static layout arrow_layout(duckdb_type type) {
     case DUCKDB_TYPE_DOUBLE: return (layout){"g", 8};
     case DUCKDB_TYPE_DATE: return (layout){"tdD", 4};
     case DUCKDB_TYPE_TIME: return (layout){"ttu", 8};
+    case DUCKDB_TYPE_TIMESTAMP_S: return (layout){"tss:", 8};
+    case DUCKDB_TYPE_TIMESTAMP_MS: return (layout){"tsm:", 8};
     case DUCKDB_TYPE_TIMESTAMP: return (layout){"tsu:", 8};
     case DUCKDB_TYPE_TIMESTAMP_TZ: return (layout){"tsu:UTC", 8};
     case DUCKDB_TYPE_TIMESTAMP_NS: return (layout){"tsn:", 8};

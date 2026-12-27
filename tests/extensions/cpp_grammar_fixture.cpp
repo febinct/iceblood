@@ -76,3 +76,43 @@ extern "C" EXPORT void grammarfixture_duckdb_cpp_init(duckdb::DatabaseInstance *
         duckdb::DialectExtension::Register(config, {std::move(dialect)});
     }
 }
+
+// 2.0.1 pre-bind callback sees unbound names even for statements that
+// will never get a logical plan. This fixture exports no Parser methods.
+namespace duckdb {
+struct PlannerExtension {
+    void (*before)(void *, void *);
+    void (*after)(), (*sql_value)();
+    std::shared_ptr<void> info;
+    EXPORT static void Register(DBConfig &, PlannerExtension);
+};
+}
+
+namespace {
+template<class T> T &field(void *p, size_t offset) {
+    return *reinterpret_cast<T *>(static_cast<char *>(p) + offset);
+}
+void observe(void *, void *stmt) {
+    if (field<uint8_t>(stmt, 8) != 1) throw std::runtime_error("expected SELECT");
+    auto node = field<void *>(stmt, 120);
+    auto &list = field<std::vector<void *>>(node, 120);
+    if (list.empty()) throw std::runtime_error("missing projection");
+    auto &alias = field<std::string>(list.front(), 16);
+    if (alias == "mutate") alias = "hidden";
+    if (alias != "observe") return;
+    using Path = std::vector<std::string>;
+    auto from = field<void *>(node, 144);
+    if (list.size() != 2 || field<uint8_t>(list[0], 9) != 4 ||
+        field<Path>(list[0], 56) != Path{"t", "unbound"} ||
+        field<uint8_t>(list[1], 9) != 7 || field<uint8_t>(list[1], 56) != 5 ||
+        field<std::string>(list[1], 64) != "a'b" || field<uint8_t>(from, 8) != 1 ||
+        field<std::string>(from, 16) != "t" || field<Path>(from, 112) != Path{"main", "unknown"})
+        throw std::runtime_error("invalid pre-bind tree");
+    throw std::runtime_error("observed unbound column");
+}
+}
+
+extern "C" EXPORT void preobserve_duckdb_cpp_init(duckdb::DatabaseInstance **loader) {
+    auto &config = duckdb::DBConfig::GetConfig(**loader);
+    duckdb::PlannerExtension::Register(config, {observe, nullptr, nullptr, {}});
+}

@@ -1,7 +1,10 @@
 #include "types.hpp"
 #include "aliases.hpp"
+#include "casts.hpp"
+#include "constants.hpp"
 #include "crs.hpp"
 #include "packed.h"
+#include "timestamp.h"
 #include "variant.hpp"
 #include "vectors.hpp"
 #include <atomic>
@@ -17,13 +20,15 @@ struct Leaf {
 };
 constexpr Leaf leaves[] = {
     {IB_BOOL,10,1}, {IB_TINYINT,11,3}, {IB_SMALLINT,12,5}, {IB_INTEGER,13,7}, {IB_BIGINT,14,9},
-    {IB_DATE,15,7}, {IB_TIME,16,9}, {IB_TIMESTAMP,19,9}, {IB_TIMESTAMP_NS,20,9},
+    {IB_DATE,15,7}, {IB_TIME,16,9}, {IB_TIMESTAMP_S,17,9}, {IB_TIMESTAMP_MS,18,9},
+    {IB_TIMESTAMP,19,9}, {IB_TIMESTAMP_NS,20,9},
     {IB_FLOAT,22,11}, {IB_DOUBLE,23,12}, {IB_VARCHAR,25,200}, {IB_BLOB,26,200},
     {IB_INTERVAL,27,21}, {IB_UTINYINT,28,2}, {IB_USMALLINT,29,4}, {IB_UINTEGER,30,6},
     {IB_UBIGINT,31,8}, {IB_TIMESTAMPTZ,32,9}, {IB_TIMESTAMPTZ_NS,33,9},
     {IB_UHUGEINT,49,203}, {IB_HUGEINT,50,204}, {IB_UUID,54,204}
 };
-constexpr uint8_t decimal_id = 21, geometry_id = 60, struct_id = 100, list_id = 101, map_id = 102;
+constexpr uint8_t decimal_id = 21, string_literal_id = 37, geometry_id = 60;
+constexpr uint8_t struct_id = 100, list_id = 101, map_id = 102;
 constexpr uint8_t decimal_info = 2, list_info = 4, struct_info = 5, any_info = 10, geo_info = 13;
 constexpr uint8_t enum_info = 6, array_info = 9;
 struct ArrayParameters {
@@ -205,16 +210,43 @@ const std::string &LogicalType::crs() const {
     if (c.kind > 4 || (c.kind == 0) != c.definition.empty()) throw std::runtime_error("invalid C++ geometry CRS");
     return c.definition;
 }
-bool is_any(const LogicalType &type) {
-    if (type.id() != any_id) return false;
+
+// ANY_PARAMS separates the overload cost from the type used for casting.
+// Only the latter determines the vector layout. Never treat a constrained
+// argument as an untyped catch-all when checking option schemas.
+LogicalType parameter_target(const LogicalType &type) {
+    if (type.id() != any_id) return type;
     if (type.physical() == 255 && type.alias().empty() && !type.has_extension()) {
-        if (!type.info->kind) return true;
+        if (!type.info->kind) return type;
         if (type.info->kind == any_info) {
             const auto &p = param<AnyParameters>(type.info);
-            if (p.target.info && p.target.id() == any_id && !p.target.info->kind && p.score == 5) return true;
+            if (p.target.info && p.score <= INT64_MAX &&
+                (p.target.id() != any_id || (!p.target.info->kind && p.target.physical() == 255 &&
+                    p.target.alias().empty() && !p.target.has_extension()))) return p.target;
         }
     }
-    throw std::runtime_error("unsupported constrained C++ ANY parameter");
+    throw std::runtime_error("invalid C++ ANY parameter");
+}
+
+namespace {
+bool bare(const LogicalType &type) {
+    if (type.info->kind || !type.alias().empty() || type.has_extension()) return false;
+    switch (type.id()) {
+    case list_id: case map_id: return type.physical() == 23;
+    case struct_id: return type.physical() == 24;
+    case array_id: return type.physical() == 29;
+    default: return false;
+    }
+}
+
+bool variable_array(const LogicalType &type) {
+    return type.id() == array_id && type.physical() == 29 &&
+           (bare(type) || (type.info->kind == array_info && !param<ArrayParameters>(type.info).size));
+}
+}
+
+bool is_any(const LogicalType &type) {
+    return type.id() == any_id && parameter_target(type).id() == any_id;
 }
 LogicalType LogicalType::child() const {
     if (info->kind == array_info) return param<ArrayParameters>(info).child;
@@ -238,7 +270,7 @@ LogicalType LogicalType::child(size_t index) const {
 LogicalType pointer_type() { return LogicalType(new TypeInfo(0, 51, 8)); }
 LogicalType unknown_type() { return LogicalType(new TypeInfo(0, 2, 255)); }
 LogicalType sqlnull_type() { return LogicalType(new TypeInfo(0, sqlnull_id, 7)); }
-LogicalType type_type() { return LogicalType(new TypeInfo(0, 6, 200)); }
+LogicalType type_type() { return LogicalType(new TypeInfo(0, type_id, 200)); }
 LogicalType copy_type(const void *logical) {
     if (!logical || !at<TypeInfo *>(logical)) throw std::runtime_error("missing C++ logical type");
     return at<LogicalType>(logical);
@@ -270,6 +302,7 @@ uint64_t decode(Module &, const LogicalType &, size_t, size_t &);
 
 uint64_t storage_type(Module &m, const LogicalType &logical, size_t depth, size_t &nodes) {
     auto *t = logical.info;
+    if (t->id == type_id && t->physical == 200 && t->kind == 0) return IB_VARCHAR;
     if (t->id == sqlnull_id && t->physical == 7 && t->kind <= 1) return IB_INTEGER;
     if (t->id == enum_id) {
         logical.enum_size();
@@ -328,13 +361,13 @@ uint64_t storage_type(Module &m, const LogicalType &logical, size_t depth, size_
                 if (!field.empty()) throw std::runtime_error("unexpected C++ tuple field name");
                 name = std::to_string(children.size() + 1);
             }
-            if (t->id == union_id && children.empty()) name = "tag";
-            if (name.empty() || name.size() > 4095 || name.find('\0') != std::string::npos ||
+            const bool tag = t->id == union_id && children.empty();
+            if ((!tag && name.empty()) || name.size() > 4095 || name.find('\0') != std::string::npos ||
                 !names.insert(type_key(name)).second)
                 throw std::runtime_error("invalid C++ struct field name");
             children.emplace_back(name, decode(m, type, depth + 1, nodes));
         }
-        return m.shape(IB_STRUCT, children);
+        return m.shape(t->id == union_id ? IB_UNION : IB_STRUCT, children);
     }
     throw std::runtime_error("unsupported C++ logical type " + std::to_string(t->id));
 }
@@ -435,6 +468,8 @@ LogicalType make_type(const Module &m, uint64_t ib) {
         auto name = s.kind == IB_MAP ? (i ? "value" : "key") : s.fields[i].name;
         fields.emplace_back(name, make_type(m, s.fields[i].type));
     }
+    if (s.kind == IB_UNION)
+        return LogicalType(new Parameterized<Fields>(struct_info, union_id, 24, std::move(fields)));
     auto entry = structure(std::move(fields));
     if (s.kind == IB_STRUCT) return entry;
     return LogicalType(new Parameterized<LogicalType>(list_info, map_id, 23, entry));
@@ -448,7 +483,11 @@ size_t LogicalType::child_count() const {
 namespace {
 bool contains_any(const LogicalType &type, size_t depth, size_t &nodes) {
     if (!type.info || depth > 64 || ++nodes > 8192) throw std::runtime_error("invalid C++ parameter type");
-    if (is_any(type)) return true;
+    if (type.id() == any_id) {
+        parameter_target(type);
+        return true;
+    }
+    if (bare(type) || variable_array(type)) return true;
     if (type.info->kind == list_info || type.info->kind == array_info)
         return contains_any(type.child(), depth + 1, nodes);
     bool found = false;
@@ -460,7 +499,14 @@ bool contains_any(const LogicalType &type, size_t depth, size_t &nodes) {
 // Preserve declared aliases, fixed lengths and concrete siblings. Validate
 // the resolved host storage graph before any physical lane can be read.
 LogicalType specialize(const LogicalType &pattern, const LogicalType &actual) {
-    if (is_any(pattern)) return actual;
+    if (pattern.id() == any_id) {
+        auto target = parameter_target(pattern);
+        return target.id() == any_id ? actual : specialize(target, actual);
+    }
+    if (bare(pattern)) {
+        if (pattern.id() != actual.id()) throw std::runtime_error("C++ nested parameter kind mismatch");
+        return actual;
+    }
     if (!has_any(pattern)) return pattern;
     if (pattern.has_extension()) throw std::runtime_error("unsupported C++ extension type metadata");
     LogicalType result;
@@ -471,7 +517,10 @@ LogicalType specialize(const LogicalType &pattern, const LogicalType &actual) {
                                                             specialize(pattern.child(), actual.child())));
     } else if (pattern.info->kind == array_info) {
         if (actual.id() != list_id && actual.id() != array_id) throw std::runtime_error("expected a LIST argument");
-        ArrayParameters p{specialize(pattern.child(), actual.child()), pattern.array_size()};
+        auto width = variable_array(pattern) ? actual.array_size() : pattern.array_size();
+        if (actual.id() == array_id && actual.array_size() != width)
+            throw std::runtime_error("C++ array length mismatch");
+        ArrayParameters p{specialize(pattern.child(), actual.child()), width};
         result = LogicalType(new Parameterized<ArrayParameters>(array_info, array_id, 29, std::move(p)));
     } else {
         if (actual.info->kind != struct_info || actual.child_count() != pattern.child_count())
@@ -498,6 +547,67 @@ LogicalType bind_any(const LogicalType &declared, const LogicalType &concrete) {
     auto actual = make_type(schema, read_type(schema, &concrete));
     if (!(expected == actual)) throw std::runtime_error("C++ nested ANY argument type mismatch");
     return result;
+}
+
+uint64_t parameter_type(Module &m, const LogicalType &declared, bool table) {
+    auto target = parameter_target(declared);
+    if (target.id() == any_id && declared.info->kind == any_info) {
+        auto score = param<AnyParameters>(declared.info).score;
+        if (score > IB_ANY_COST_MAX) throw std::runtime_error("C++ ANY cost exceeds signature range");
+        return score == 5 ? IB_ANY : IB_ANY_COST_BASE + score;
+    }
+    if (target.id() == string_literal_id && target.physical() == 255 && !target.info->kind &&
+        target.alias().empty() && !target.has_extension()) return IB_STRING_LITERAL;
+    if (variable_array(target) && !bare(target) && !has_any(target.child())) {
+        // Retain the element type in overload selection, even when the
+        // package takes arrays of any length.
+        auto element = target.child();
+        return alias_type(m, target, m.shape(IB_LIST, {{"", read_type(m, &element)}}));
+    }
+    if (has_any(target)) {
+        switch (target.id()) {
+        case list_id: case array_id: return IB_ANY_LIST;
+        case map_id: return IB_ANY_MAP;
+        case struct_id: return IB_ANY_STRUCT;
+        default: return IB_ANY;
+        }
+    }
+    return table ? table_parameter_type(m, target) : read_type(m, &target);
+}
+
+LogicalType specialize_parameter(const Module &m, const LogicalType &declared, const ib_call &call, size_t i) {
+    auto target = parameter_target(declared);
+    if (target.id() == string_literal_id) {
+        if (!call.args || i >= call.argc || call.args[i].type != IB_VARCHAR ||
+            !(i < 64 ? call.other && ((at<uint64_t>(call.other) >> i) & 1) : argument_flags(call, i) & IB_LITERAL))
+            throw std::runtime_error("expected a C++ string literal");
+        return make_type(m, IB_VARCHAR);
+    }
+    if (!call.args || !has_any(target)) return target;
+    if (i >= call.argc) throw std::runtime_error("missing C++ parameter");
+    auto &arg = call.args[i];
+    auto actual = make_type(m, arg.type);
+    if (target.id() == any_id) return actual;
+    if (variable_array(target)) {
+        // The native ABI transports arrays as packed LISTs. The first
+        // non-null value establishes the stride. Unpack checks every row
+        // against it before the callback sees any contiguous child lanes.
+        if (actual.id() != list_id || !arg.valid || !arg.data)
+            throw std::runtime_error("expected a non-null LIST for C++ array resolution");
+        for (size_t j = 0; j < call.count; ++j) {
+            if (!arg.valid[j]) continue;
+            auto s = at<ib_string>(arg.data, j * sizeof(ib_string));
+            ib_reader reader{reinterpret_cast<const uint8_t *>(s.data), s.size, 0};
+            uint32_t width;
+            if (!s.data || !ib_read_u32(&reader, &width) || !width || width > 100000 || width > s.size - reader.at)
+                throw std::runtime_error("invalid C++ array width");
+            auto fixed = LogicalType(new Parameterized<ArrayParameters>(array_info, array_id, 29,
+                                                                        {actual.child(), width}));
+            return bind_any(target, fixed);
+        }
+        throw std::runtime_error("cannot determine C++ array size from NULL");
+    }
+    return bind_any(target, actual);
 }
 
 void validate_union(const std::vector<Value> &children) {
@@ -553,9 +663,157 @@ void require(bool ok) {
     if (!ok) throw std::runtime_error("invalid C++ extension input value");
 }
 
+// TYPE values carry a serialized LogicalType, never a pointer. Expose a
+// canonical SQL type name to the host, including in nested result schemas.
+// Field ids are little-endian uint16. Lengths are unsigned LEB128.
+struct TypeReader {
+    ib_reader in;
+    unsigned nodes = 0;
+
+    uint8_t byte() {
+        uint8_t n = 0;
+        require(ib_read_u8(&in, &n));
+        return n;
+    }
+    uint16_t field() {
+        auto lo = byte();
+        return lo | uint16_t(byte()) << 8;
+    }
+    uint32_t length() {
+        uint32_t n = 0;
+        for (unsigned i = 0; i <= 28; i += 7) {
+            auto b = byte();
+            if (i == 28) require(b < 16);
+            n |= uint32_t(b & 127) << i;
+            if (!(b & 128)) return n;
+        }
+        throw std::runtime_error("invalid C++ TYPE length");
+    }
+    std::string text() {
+        auto n = length();
+        require(n <= 4095 && n <= in.size - in.at);
+        std::string result(reinterpret_cast<const char *>(in.data + in.at), n);
+        in.at += n;
+        require(result.find('\0') == std::string::npos);
+        return result;
+    }
+    LogicalType read(unsigned depth = 0) {
+        require(depth <= 64 && ++nodes <= 8192 && field() == 100);
+        auto id = byte();
+        auto next = field();
+        if (next == UINT16_MAX) {
+            if (id == sqlnull_id) return sqlnull_type();
+            if (id == type_id) return type_type();
+            if (id == geometry_id) return geometry("");
+            for (auto &leaf : leaves)
+                if (leaf.id == id) return make_type(Module{}, leaf.ib);
+            throw std::runtime_error("unsupported C++ TYPE leaf");
+        }
+        require(next == 101 && byte() == 1 && field() == 100);
+        auto kind = byte();
+        std::string alias;
+        next = field();
+        if (next == 101) {
+            alias = text();
+            next = field();
+        }
+        LogicalType t;
+        if (kind == 1) {
+            for (auto &leaf : leaves)
+                if (leaf.id == id) t = make_type(Module{}, leaf.ib);
+            require(t.id() && next == UINT16_MAX);
+        } else {
+            require(next == 200);
+            if (kind == decimal_info && id == decimal_id) {
+                auto width = byte();
+                next = field();
+                auto scale = next == 201 ? byte() : 0;
+                if (next == 201) next = field();
+                require(next == UINT16_MAX);
+                t = make_type(Module{}, IB_DECIMAL(width, scale));
+            } else if (kind == list_info && (id == list_id || id == map_id)) {
+                auto child = read(depth + 1);
+                require(field() == UINT16_MAX && (id != map_id || (child.id() == struct_id && child.child_count() == 2)));
+                t = LogicalType(new Parameterized<LogicalType>(kind, id, 23, std::move(child)));
+            } else if (kind == array_info && id == array_id) {
+                auto child = read(depth + 1);
+                require(field() == 201);
+                auto width = length();
+                require(width && width <= 100000 && field() == UINT16_MAX);
+                t = LogicalType(new Parameterized<ArrayParameters>(kind, id, 29, {std::move(child), width}));
+            } else if (kind == struct_info && (id == struct_id || id == variant_id || id == union_id)) {
+                auto n = length();
+                require(n && n <= 4096);
+                Fields fields;
+                for (uint32_t i = 0; i < n; ++i) {
+                    require(field() == 0);
+                    auto name = text();
+                    require(field() == 1);
+                    fields.emplace_back(std::move(name), read(depth + 1));
+                    require(field() == UINT16_MAX);
+                }
+                require(field() == UINT16_MAX);
+                t = LogicalType(new Parameterized<Fields>(kind, id, 24, std::move(fields)));
+            } else throw std::runtime_error("unsupported C++ TYPE parameters");
+        }
+        require(field() == UINT16_MAX);
+        if (!alias.empty()) t.set_alias(std::move(alias));
+        return t;
+    }
+};
+
+void serialize_type(std::string &out, const LogicalType &t) {
+    auto field = [&](uint16_t id) {
+        out += char(id);
+        out += char(id >> 8);
+    };
+    field(100);
+    out += char(t.id());
+    if (t.info->kind) {
+        field(101);
+        out += char(1);
+        field(100);
+        out += char(t.info->kind);
+        if (t.alias() == "JSON") {
+            field(101);
+            out += char(4);
+            out += "JSON";
+        } else if (t.info->kind == list_info) {
+            field(200);
+            serialize_type(out, t.child());
+        } else if (t.info->kind == decimal_info) {
+            auto d = param<Decimal>(t.info);
+            field(200);
+            out += char(d.width);
+            if (d.scale) {
+                field(201);
+                out += char(d.scale);
+            }
+        } else throw std::runtime_error("unsupported C++ TYPE argument");
+        field(UINT16_MAX);
+    }
+    field(UINT16_MAX);
+}
+}
+
+std::string type_name(const std::string &encoded) {
+    TypeReader reader{{reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size(), 0}};
+    auto type = reader.read();
+    require(reader.in.at == reader.in.size);
+    Module schema;
+    read_type(schema, &type);
+    return render_literal_type(type);
+}
+
+namespace {
 void bytes(Value &v, ib_string s) {
     require(s.size <= limit && (s.size == 0 || s.data));
-    if (v.type.id() == variant_id) {
+    if (v.type.id() == type_id) {
+        require(s.size && s.size <= 4095);
+        std::string encoded;
+        serialize_type(encoded, parse_type(std::string(s.data, s.size), nullptr));
+        v.set_bytes(std::move(encoded));
+    } else if (v.type.id() == variant_id) {
         require(s.size <= variant_json_limit);
         v = decode_variant(v.type, std::string(s.data ? s.data : "", s.size));
     } else if (v.type.id() == enum_id) {
@@ -586,7 +844,10 @@ void bytes(Value &v, ib_string s) {
 // integer occupies its physical lane at the start of the union.
 void fixed(Value &v, ib_wide data, bool packed) {
     require(v.type.id() != sqlnull_id);
-    if (v.type.physical() == 11) {
+    if (v.type.id() == 17 || v.type.id() == 18) {
+        auto tag = v.type.id() == 17 ? IB_TIMESTAMP_S : IB_TIMESTAMP_MS;
+        v.data.lo = ib_timestamp_ticks(tag, int64_t(data.lo));
+    } else if (v.type.physical() == 11) {
         double d;
         std::memcpy(&d, &data.lo, sizeof d);
         float f = static_cast<float>(d);

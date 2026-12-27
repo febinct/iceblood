@@ -36,6 +36,14 @@ def checks(run):
     run("emit_op unsafe", error="parser extensions must return a single query")
 
 
+def standalone_checks(run):
+    run("select 17", [(17,)])
+    run("select operator_value", [(42,), (47,)])
+    run("select operator_unused", error="there is no column operator_unused")
+    run("select operator_veto", error="operator veto")
+    run("select operator_write", error="unsupported C++ operator extension plan")
+
+
 def prepare_checks(binary, bridge, operator, planning):
     run = cli(binary, f"{bridge}={operator}", f"{bridge}={planning}", options=("--explain",))
     run("select 1 as reject_before", error="statement rejected before binding")
@@ -51,6 +59,11 @@ if __name__ == "__main__":
             fixture.write_bytes(binary.read_bytes())
             package(fixture, version=f"v2.0.{patch}")
             checks(cli(sys.argv[1], f"{Path(sys.argv[2]).resolve()}={fixture}"))
+            standalone = binary.with_name("standalone.duckdb_extension")
+            standalone.write_bytes(fixture.read_bytes())
+            standalone_checks(cli(sys.argv[1], f"{Path(sys.argv[2]).resolve()}={standalone}"))
+        cli(sys.argv[1], f"{Path(sys.argv[2]).resolve()}={standalone}", options=("--explain",))(
+            "select operator_veto", error="operator veto")
         planning = binary.with_name("cppplanning.duckdb_extension")
         build(planning, "cpp_planning.cpp", ["-DIB_DUCKDB_PATCH=1"])
         package(planning)

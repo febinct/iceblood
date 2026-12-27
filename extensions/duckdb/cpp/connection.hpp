@@ -28,9 +28,11 @@ namespace duckdb {
 struct DatabaseInstance;
 struct SecretType;
 struct CreateSecretFunction;
+struct MetricInfo;
 struct ExtensionLoader {
     DatabaseInstance *db;
     __attribute__((visibility("default"))) DatabaseInstance &GetDatabaseInstance() const;
+    __attribute__((visibility("default"))) void RegisterMetric(MetricInfo);
     __attribute__((visibility("default"))) void RegisterSecretType(SecretType);
     __attribute__((visibility("default"))) void RegisterFunction(CreateSecretFunction);
 };

@@ -88,7 +88,7 @@ struct Proxy {
     void start(const char *config) {
         auto path = worker_path();
         char queries[] = "--host-queries";
-        bool nested = host.query || host.describe || host.geometry || host.extract ||
+        bool nested = host.query || host.catalog || host.describe || host.geometry || host.extract ||
                       host.query_params || host.describe_params || host.query_plan;
         char *argv[] = {path.data(), const_cast<char *>(config), nested ? queries : nullptr, nullptr};
         WorkerEnvironment env;
@@ -172,6 +172,8 @@ int32_t Function::invoke(Op op, ib_call &call) {
     req.count = call.count;
     req.argc = call.argc;
     req.args = call.args;
+    if (req.argc > 64 && (fn.flags & IB_WIDE_ARGS))
+        req.tail = reinterpret_cast<const ib_call_with_arguments &>(call).tail;
     if ((fn.kind == IB_SCALAR || fn.kind == IB_AGGREGATE) && (fn.flags & IB_EXPRESSION_NAMES) &&
         (op == Op::Scalar || op == Op::Init))
         req.expressions = reinterpret_cast<const ib_call_with_names &>(call).expressions;

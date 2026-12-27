@@ -1,8 +1,10 @@
 #include "vectors.hpp"
 #include "context.hpp"
 #include "types.hpp"
+#include "timestamp.h"
 #include "variant.hpp"
 #include "wire.hpp"
+#include "casts.hpp"
 #include <algorithm>
 #include <deque>
 #include <optional>
@@ -484,6 +486,11 @@ void Buffer::set(const LogicalType &type, uint64_t index, const Value &v) {
     }
     require(type.id() != sqlnull_id, "non-NULL value in C++ SQLNULL vector");
     if (!type.accepts_storage(v.type)) {
+        // Vector::Append can pass an INTEGER Value to a BIGINT output.
+        // Use the same checked conversion as the vector cast provider.
+        ib_wide converted{};
+        if (kind == standard && cast_integer_value(v, type, converted))
+            return set(type, index, Value{type, false, converted});
         // Value(bool) is explicit. Passing a bool directly to SetValue can
         // therefore select Value(int32_t), even for a BOOLEAN column.
         if (kind == standard && type.id() == 10 && v.type.id() == 13 &&
@@ -631,6 +638,12 @@ ib_wide widen(const Vector &v, uint64_t i) {
         std::memcpy(&x, static_cast<uint8_t *>(data) + i * width, width);
     }
     }
+    if (v.type.id() == 17 || v.type.id() == 18) {
+        int64_t micros;
+        auto tag = v.type.id() == 17 ? IB_TIMESTAMP_S : IB_TIMESTAMP_MS;
+        require(ib_timestamp_micros(tag, int64_t(x.lo), &micros), "C++ timestamp out of range");
+        x.lo = micros;
+    }
     if ((physical == 5 || physical == 7 || physical == 9) && (x.lo & sign_bit)) x.hi = UINT64_MAX;
     return x;
 }
@@ -698,6 +711,10 @@ void pack(const Vector &src, uint64_t i, std::string &out, bool tagged, bool nes
     if (v.type.id() == enum_id || v.type.id() == variant_id) {
         auto text = v.type.id() == enum_id ? v.type.enum_label(uint32_t(widen(v, i).lo))
                                            : encode_variant(b.get(v.type, i));
+        if (nested) emit(out, uint32_t(text.size()));
+        append(out, text.data(), text.size());
+    } else if (v.type.id() == type_id) {
+        auto text = type_name(b.get(v.type, i).bytes());
         if (nested) emit(out, uint32_t(text.size()));
         append(out, text.data(), text.size());
     } else if (b.kind == structure) {
@@ -785,7 +802,8 @@ Chunk::Chunk(const std::vector<Value> &values, const std::vector<uint64_t> *tags
 }
 
 Chunk::Chunk(const Module &m, const ib_vector *inputs, uint64_t argc, uint64_t n, uint64_t offset, uint64_t constants,
-             const std::vector<LogicalType> *logical, const std::vector<const Value *> *defaults)
+             const std::vector<LogicalType> *logical, const std::vector<const Value *> *defaults,
+             const std::vector<uint8_t> *extra)
     : impl(std::make_unique<Impl>(n)) {
     require(!logical || logical->size() == argc, "C++ extension input schema mismatch");
     impl->data.count = n;
@@ -801,10 +819,10 @@ Chunk::Chunk(const Module &m, const ib_vector *inputs, uint64_t argc, uint64_t n
         if (logical && has_any(declared)) declared = bind_any(declared, make_type(m, a.type));
         auto &v = impl->add(declared, a.type);
         // Constant vectors have logical cardinality n and one physical lane.
-        const bool literal = i < 64 && (constants & (uint64_t{1} << i));
+        const bool literal = i < 64 ? (constants >> i) & 1 : extra && (extra->at(i - 64) & IB_LITERAL);
         if (literal) v.buffer->set_type(constant);
         for (uint64_t j = 0; j < (literal && n ? 1 : n); ++j) {
-            if (v.buffer->kind == strings && a.valid[offset + j]) {
+            if (v.buffer->kind == strings && v.type.id() != type_id && a.valid[offset + j]) {
                 auto s = static_cast<const ib_string *>(a.data)[offset + j];
                 static_cast<Lanes &>(*v.buffer).put_text(j, s.data, s.size);
             } else {
@@ -902,6 +920,13 @@ void Chunk::expand_last_struct() {
         impl->schema.push_back(field.type);
         impl->tags.push_back(0);
     }
+}
+
+void Chunk::truncate(size_t columns) {
+    require(columns <= impl->data.columns.size(), "invalid C++ bound argument count");
+    impl->data.columns.resize(columns);
+    impl->schema.resize(columns);
+    impl->tags.resize(columns);
 }
 
 void Chunk::cast(size_t column, const LogicalType &target, Value (*convert)(const Value &, const LogicalType &)) {

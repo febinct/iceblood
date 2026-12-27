@@ -1,6 +1,7 @@
 // DuckDB values own an Iceblood slot. Keep nested values packed, with a
 // sparse index for random child access even on very long lists.
 #include "types.h"
+#include "timestamp.h"
 #include "vectors.h"
 #include "packed.h"
 #include "geometry.h"
@@ -184,6 +185,7 @@ bool ib_decimal_param(value_handle h, uint8_t *out) {
     X(usmallint, USMALLINT, uint16_t, u) X(uint, UINTEGER, uint32_t, u) X(ubigint, UBIGINT, uint64_t, u) \
     X(float, FLOAT, float, d) X(double, DOUBLE, double, d) X(date, DATE, int32_t, i) X(time, TIME, int64_t, i) \
     X(timestamp, TIMESTAMP, int64_t, i) X(timestamp_tz, TIMESTAMPTZ, int64_t, i) \
+    X(timestamp_sec, TIMESTAMP_S, int64_t, i) X(timestamp_ms, TIMESTAMP_MS, int64_t, i) \
     X(timestamp_ns, TIMESTAMP_NS, int64_t, i) X(timestamp_tz_ns, TIMESTAMPTZ_NS, int64_t, i)
 
 // Preserve all bits on the exact-type path. For a getter of a different
@@ -451,7 +453,10 @@ value_handle ib_duck_value(logical *type, const ib_vector *arg) {
                 release(v);
                 return NULL;
             }
-        } else memcpy(&v->slot, arg->data, slot_size(v->type));
+        } else {
+            memcpy(&v->slot, arg->data, slot_size(v->type));
+            if (ib_coarse_timestamp(type->kind)) v->slot.i = ib_timestamp_ticks(type->kind, v->slot.i);
+        }
     }
     return &v->handle;
 }
@@ -473,6 +478,15 @@ static DUCKDB_V2_ERROR value_cast(factory_handle factory, value_handle h, type_h
             return ib_duck_fail(err, DUCKDB_V2_ERROR_TYPE_CONVERSION, "integer cast out of range");
         cell.data = &word;
     }
+    if (valid && ib_coarse_timestamp(type->kind)) {
+        // Same storage, possibly with a different alias. The source already
+        // counts ticks and may exceed the range of a host timestamp.
+        value *v = create(ib_retain(type));
+        if (!v) return oom(err);
+        v->slot.i = src->slot.i;
+        *out = &v->handle;
+        return OK;
+    }
     value_handle copy = ib_duck_value(type, &cell);
     if (!copy) return oom(err);
     if (to_geo && valid) {
@@ -493,7 +507,11 @@ bool ib_duck_value_get(value_handle h, logical *type, ib_vector *out) {
     if (!v || !out || !out->valid || !out->data) return false;
     if (!type || (v->valid && !ib_same_storage(v->type, type))) return false;
     *out->valid = v->valid;
-    if (v->valid) memcpy(out->data, &v->slot, slot_size(v->type));
+    if (v->valid && ib_coarse_timestamp(type->kind)) {
+        int64_t micros;
+        if (!ib_timestamp_micros(type->kind, v->slot.i, &micros)) return false;
+        memcpy(out->data, &micros, sizeof(micros));
+    } else if (v->valid) memcpy(out->data, &v->slot, slot_size(v->type));
     return true;
 }
 
@@ -519,6 +537,7 @@ static bool unpack(value *v, ib_reader *r) {
     if (wide(t->kind) && !ib_read_u64(r, &hi)) return false;
     if (t->kind == IB_UHUGEINT) hi ^= UINT64_C(1) << 63;
     if (t->kind == IB_INTERVAL) v->slot.interval = interval(lo, hi);
+    else if (ib_coarse_timestamp(t->kind)) v->slot.i = ib_timestamp_ticks(t->kind, (int64_t)lo);
     else v->slot.wide = (ib_wide){lo, hi};
     return true;
 }
@@ -568,6 +587,10 @@ static bool pack(ib_writer *w, logical *t, const value *v) {
         ib_string s = v->slot.str;
         if (!t->count && (s.size > UINT32_MAX || !ib_write_u32(w, (uint32_t)s.size))) return false;
         return ib_write(w, s.data, s.size);
+    }
+    if (ib_coarse_timestamp(t->kind)) {
+        int64_t micros;
+        return ib_timestamp_micros(t->kind, v->slot.i, &micros) && ib_write_u64(w, micros);
     }
     uint64_t lo = v->slot.u, hi = 0;
     if (t->kind == IB_INTERVAL) {

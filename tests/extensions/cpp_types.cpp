@@ -1,5 +1,6 @@
 // Link against the C++ adapter objects. No extension runtime is needed.
 #include "types.hpp"
+#include "vectors.hpp"
 #include <cassert>
 #include <cstring>
 using namespace ibcpp;
@@ -17,8 +18,112 @@ template<class T> static void append(std::string &bytes, T val) {
     bytes.append(reinterpret_cast<const char *>(&val), sizeof(val));
 }
 
+// Declaration-only logical types retain their native class and storage id
+// but leave their parameters to the binder.
+struct Header {
+    void *vptr = nullptr;
+    uint8_t kind, id, physical, immortal = 1;
+    uint32_t refs = 0;
+    std::string alias;
+    void *extension = nullptr;
+    Header(uint8_t kind, uint8_t id, uint8_t physical) : kind(kind), id(id), physical(physical) {}
+    LogicalType type() { return LogicalType(reinterpret_cast<TypeInfo *>(this)); }
+};
+static_assert(sizeof(Header) == 56);
+
+static void wildcards(Module &m) {
+    Header list{0, 101, 23}, map{0, 102, 23}, record{0, 100, 24}, literal{0, 37, 255};
+    auto fields = make_type(m, m.shape(IB_STRUCT, {{"a", IB_BIGINT}}));
+    auto pairs = make_type(m, m.shape(IB_MAP, {{"", IB_INTEGER}, {"", IB_VARCHAR}}));
+    assert(parameter_type(m, record.type(), false) == IB_ANY_STRUCT);
+    assert(parameter_type(m, map.type(), true) == IB_ANY_MAP);
+    assert(parameter_type(m, list.type(), false) == IB_ANY_LIST);
+    assert(has_any(record.type()) && has_any(map.type()));
+    assert(bind_any(record.type(), fields) == fields);
+    assert(bind_any(map.type(), pairs) == pairs);
+    rejects([&] { bind_any(map.type(), fields); });
+    rejects([&] { bind_any(list.type(), pairs); });
+    rejects([&] { read_type(m, &record); }); // an unresolved result cannot be materialized
+    uint64_t mask = 1;
+    uint8_t valid[] = {0, 1};
+    ib_string strings[] = {{}, {"//a", 3}};
+    ib_vector arg{IB_VARCHAR, strings, valid};
+    ib_call call{};
+    call.argc = 1;
+    call.args = &arg;
+    call.count = 2;
+    call.other = &mask;
+    assert(parameter_type(m, literal.type(), false) == IB_STRING_LITERAL);
+    assert(specialize_parameter(m, literal.type(), call, 0).id() == 25);
+    mask = 0;
+    rejects([&] { specialize_parameter(m, literal.type(), call, 0); });
+
+    struct Array {
+        Header header{9, array_id, 29};
+        LogicalType child;
+        uint32_t size = 0;
+    } array;
+    array.child = make_type(m, IB_ANY);
+    auto pattern = array.header.type();
+    auto tag = m.shape(IB_LIST, {{"", IB_INTEGER}});
+    assert(parameter_type(m, pattern, false) == IB_ANY_LIST);
+    std::string packed;
+    append<uint32_t>(packed, 2);
+    for (int64_t n : {1, 2}) {
+        append<uint8_t>(packed, 1);
+        append(packed, n);
+    }
+    strings[1] = {packed.data(), packed.size()};
+    arg.type = tag;
+    auto fixed = specialize_parameter(m, pattern, call, 0);
+    assert(fixed.array_size() == 2 && fixed.child().id() == 13);
+    auto value = make_value(fixed, arg, 1);
+    assert(value.children()[1].data.lo == 2);
+    array.child = make_type(m, IB_INTEGER);
+    assert(parameter_type(m, pattern, false) == tag);
+    assert(specialize_parameter(m, pattern, call, 0) == fixed);
+    packed[0] = 1;
+    rejects([&] { make_value(fixed, arg, 1); });
+    packed[0] = 0;
+    rejects([&] { specialize_parameter(m, pattern, call, 0); });
+    valid[1] = 0;
+    rejects([&] { specialize_parameter(m, pattern, call, 0); });
+}
+
+static void type_values(Module &m) {
+    auto type = type_type();
+    auto tag = read_type(m, &type);
+    assert(tag == IB_VARCHAR);
+    uint8_t valid = 1;
+    ib_string s{"integer", 7};
+    ib_vector input{tag, &s, &valid};
+    auto integer = make_value(type, input);
+    assert(integer.bytes() == std::string("d\0\r\xff\xff", 5));
+    assert(type_name(integer.bytes()) == "INTEGER");
+    rejects([&] { type_name(integer.bytes() + "junk"); });
+    rejects([&] { type_name(integer.bytes().substr(0, 4)); });
+    for (std::string name : {"DECIMAL(38,0)", "DECIMAL(19,5)[]", "JSON", "DOUBLE[][]"}) {
+        s = {name.data(), name.size()};
+        std::vector<LogicalType> logical{type};
+        Chunk chunk(m, &input, 1, 1, 0, 1, &logical);
+        auto v = chunk_value(chunk.chunk(), 0, 0);
+        assert(v.type == type && type_name(v.bytes()) == name);
+        ib_string rendered{};
+        uint8_t written = 0;
+        ib_vector output{tag, &rendered, &written};
+        ib_call call{};
+        call.count = 1;
+        call.out = &output;
+        chunk.copy(call, 1);
+        assert(written && std::string(rendered.data, rendered.size) == name);
+        call.release(call.owner);
+    }
+}
+
 int main() {
     Module m;
+    wildcards(m);
+    type_values(m);
     for (uint64_t k = IB_BOOL; k <= IB_INTERVAL; ++k) {
         auto t = make_type(m, k);
         auto copy = copy_type(&t);
@@ -60,11 +165,15 @@ int main() {
     assert(first == second && is_any(first));
     x2.score = 7;
     assert(!(first == second));
+    assert(is_any(second) && parameter_type(m, second, false) == IB_ANY_COST_BASE + 7);
+    x2.score = UINT64_MAX;
     rejects([&] { is_any(second); });
     x2.score = 5;
     x2.target = make_type(m, IB_INTEGER);
     assert(!(first == second));
-    rejects([&] { is_any(second); });
+    assert(!is_any(second) && parameter_type(m, second, false) == IB_INTEGER);
+    assert(bind_any(second, x2.target) == x2.target);
+    rejects([&] { bind_any(second, make_type(m, IB_DOUBLE)); });
     rejects([&] { make_type(m, 0x10304); }); // decimal(3,4)
     auto decimal = make_type(m, IB_DECIMAL(7, 2));
     at<uint8_t>(decimal.info, 57) = 8;

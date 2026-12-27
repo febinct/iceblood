@@ -150,6 +150,38 @@ static int32_t destroy(ib_call *c) {
     return own(c, 1) != NULL;
 }
 
+static int same(ib_vector arg, const char *text) {
+    ib_string s = *(ib_string *)arg.data;
+    return *arg.valid && s.size == strlen(text) && (!s.size || !memcmp(s.data, text, s.size));
+}
+
+/* One public format delegates to either our records writer or a built-in.
+   A regular writer in this same module must still get its original options. */
+static int32_t rewrite(ib_call *c) {
+    if (c->count != 1 || c->argc != 3 || !c->out || !own(c, 1)) return fail(c, "bad copy rewrite");
+    if (same(c->args[0], "native_records")) {
+        *c->out->valid = 0;
+        return 1;
+    }
+    if (!same(c->args[0], "rewrite_records") || !*c->args[1].valid || !((ib_string *)c->args[1].data)->size)
+        return fail(c, "bad copy rewrite input");
+    ib_vector args = c->args[2];
+    const char *result;
+    if (same(args, "\nlabel:s:636166c3a9\ndelta:n:-4\nactive:b:false\nflag:b:true"))
+        result = "native_records\ntag:s:636166c3a9\nactive:b:false\nflag:b:true\nskip:s:38\nbias:n:7\nbuffer_size:n:4294967296";
+    else if (same(args, "\ntag:s:636166c3a9\nflag:b:true\nskip:s:38\nbuffer_size:n:4294967296\nbias:n:7\nactive:b:false"))
+        result = "@order12";
+    else if (same(args, "\ntext_file:b:true")) result = "CSV\nheader:b:false\ndelim:s:7c";
+    else if (same(args, "\ncycle:b:true")) result = "rewrite_records";
+    else if (same(args, "\nduplicate:b:true")) result = "csv\nHEADER:b:true\nheader:b:false";
+    else if (same(args, "\nseveral:b:true")) result = "parquet\nfile_size_bytes:n:1048576";
+    else if (same(args, "\nshape:b:true")) result = "csv\nreturn_files:b:true";
+    else return fail(c, "rejected copy rewrite");
+    *c->out->valid = 1;
+    *(ib_string *)c->out->data = (ib_string){result, strlen(result)};
+    return 1;
+}
+
 static void close_copy(void *user) {
     fprintf(stderr, "copy close: %d live, %d open, %d update, %d finalize, %d destroy\n",
             user == &live ? live : -1, opened, updated, finalized, destroyed);
@@ -163,7 +195,17 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
     static ib_extension ext = {IB_ABI_V1, sizeof(ib_extension), "native_copy", "1", 1, &f, &live, close_copy};
     if (abi != IB_ABI_V1 || !config) return NULL;
     if (!*config) return &ext;
-    if (!strcmp(config, "options")) mode = OPTIONS;
+    if (!strcmp(config, "rewrite")) {
+        static const uint64_t args[] = {IB_VARCHAR, IB_VARCHAR, IB_VARCHAR};
+        static ib_function entries[3];
+        entries[0] = entries[1] = f;
+        entries[1].name = "rewrite_records";
+        entries[2] = (ib_function){.name = "copy", .kind = IB_HOOK, .argc = 3, .args = args,
+                                   .result = IB_VARCHAR, .scalar = rewrite};
+        ext.functions = entries;
+        ext.count = 3;
+        mode = OPTIONS;
+    } else if (!strcmp(config, "options")) mode = OPTIONS;
     else if (!strcmp(config, "open")) mode = OPEN;
     else if (!strcmp(config, "update")) mode = UPDATE;
     else if (!strcmp(config, "finish")) mode = FINISH;
@@ -171,6 +213,11 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
     else if (!strcmp(config, "invalid")) mode = INVALID;
     else if (!strcmp(config, "slow")) mode = SLOW;
     else if (!strcmp(config, "flags")) f.flags = IB_VOLATILE;
+    else if (!strcmp(config, "builtin")) f.name = "parquet";
+    else if (!strcmp(config, "qualified")) {
+        f.flags = IB_REGISTRATION_OWNER;
+        f.name = "codec:parquet";
+    }
     else if (!strcmp(config, "missing")) f.finalize = NULL;
     else { strcpy(error, "unknown copy config"); return NULL; }
     return &ext;

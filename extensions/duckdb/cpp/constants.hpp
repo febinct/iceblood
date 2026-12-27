@@ -5,12 +5,12 @@ namespace ibcpp {
 // The host marks literals at compilation. Equal values in a callback batch
 // (including a singleton) say nothing about whether an expression is constant.
 class Literals {
-    uint64_t mask = 0;
+    std::vector<bool> literal;
     std::vector<Value> values;
 public:
     Literals(const Module &, const Function &, const ib_call &);
     void replace(size_t i, Value v) { values.at(i) = std::move(v); }
-    const Value *get(size_t i) const { return i < values.size() && ((mask >> i) & 1) ? &values[i] : nullptr; }
+    const Value *get(size_t i) const { return i < values.size() && literal[i] ? &values[i] : nullptr; }
 };
 
 bool parser_keyword(const std::string &lower);

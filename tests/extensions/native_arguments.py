@@ -8,6 +8,12 @@ def check_arguments(run):
     args = ", ".join("1" for _ in range(63))
     run(f"select arg_sum({args}, factor := 4)", [(252,)])
     run(f"select arg_sum({args}, 1)", error="no overload")
+    for count in (64, 129):
+        wide = ", ".join("1" for _ in range(count))
+        run(f"select arg_wide({wide}) as a, arg_wide({wide}, factor := 3) as b, "
+            f"arg_wide({wide}, factor := null) as c", [(count * 2, count * 3, None)])
+    run(f"select sum(arg_wide({wide}, i, factor := 3)) from range(8193) t(i)",
+        [(3 * (129 * 8193 + sum(range(8193))),)])
     for call in ["arg_sum()", "arg_sum(1, x := 2)", "arg_sum(1, unknown := 1)", "arg_total(factor := 2)"]:
         run(f"select {call}", error="no overload")
     run("select arg_sum(1, factor := 2, FACTOR := 3)", error="duplicate argument")

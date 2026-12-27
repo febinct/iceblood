@@ -1,4 +1,5 @@
 #include "context.hpp"
+#include "profiling.hpp"
 #include "expression_node.hpp"
 #include "catalog.hpp"
 #include "client_services.hpp"
@@ -96,43 +97,6 @@ struct CurrentRandomEngine : RandomEngine {
 };
 static_assert(sizeof(RandomEngine) == 56 && sizeof(CurrentRandomEngine) == 64);
 
-// Packages constructing a ThreadContext consult QueryProfiler::IsEnabled
-// through ClientData. Even with profiling off, file I/O updates live counters.
-// 2.0.1 added a tracked-pattern pointer, six counters and synchronized metrics.
-struct Timing {
-    uint64_t duration;
-    int64_t start, end;
-    bool bounded;
-};
-struct MetricMaps {
-    std::unordered_map<std::string, Timing> timings;
-    std::unordered_map<std::string, uint64_t> counters;
-};
-struct CurrentMetricMaps {
-    std::mutex lock;
-    MetricMaps maps;
-    std::unordered_map<std::string, Value> values;
-};
-template<bool current> struct DisabledProfiler {
-    void *client;
-    std::atomic<bool> running{false};
-    bool started = false;
-    std::mutex lock;
-    bool required = false;
-    void *tree_and_metrics[current ? 3 : 2]{};
-    uint64_t peak_memory = 0, peak_stream = 0, peak_temp = 0;
-    double blocked = 0;
-    std::string query;
-    std::atomic<uint64_t> live[current ? 9 : 3]{};
-    std::conditional_t<current, CurrentMetricMaps, MetricMaps> metrics;
-    void *timer = nullptr, *result = nullptr;
-    std::unordered_map<void *, void *> tree;
-    bool explain_analyze = false, finalized = false;
-
-    explicit DisabledProfiler(void *client) : client(client) {}
-};
-static_assert(sizeof(DisabledProfiler<false>) == 368 && sizeof(DisabledProfiler<true>) == 528);
-
 template<class Engine> struct ClientData {
     Shared profiler, temporary;
     Names<Shared> prepared;
@@ -222,8 +186,10 @@ template<class Prefix> Shared make_client(Module &module, Context::Role role, bo
     auto client = std::make_shared<Client<Prefix>>();
     client->self = client;
     client->kind = internal;
-    using Profiler = DisabledProfiler<std::is_same_v<Prefix, InternalClient>>;
-    client->data->profiler = std::make_shared<Profiler>(client.get());
+    auto &config = client->config;
+    client->data->profiler = make_profiler(module, client.get(), role == Context::Role::connection,
+                                           role == Context::Role::profile, config.profiler, config.format,
+                                           config.metrics, client->query);
     client->database = Shared(module.catalog, module.db);
     client->logger = make_logger(module, false, client);
     if (module.files) {
@@ -462,7 +428,7 @@ struct Context::Impl {
         : client(m.version == "v2.0.0" ? make_client<ClientPrefix>(m, role) : make_client<InternalClient>(m, role)),
           execution{client.get(), &thread, nullptr} {
         thread.logger = make_logger(m, true, client);
-        if (m.files && role == Role::query) query_scope = begin_callback_query(m, client.get());
+        if (m.files && (role == Role::query || role == Role::profile)) query_scope = begin_callback_query(m, client.get());
     }
 };
 Context::Context(Module &m, Role role) : impl(std::make_unique<Impl>(m, role)) {}
@@ -507,6 +473,19 @@ void *Expression::bound_function() { return impl->call->function; }
 std::vector<void *> &Expression::children() { return impl->call->arguments; }
 bool Expression::arguments_unchanged() const {
     return arguments_unchanged(impl->call->arguments);
+}
+// A binder may consume trailing constants (for example, options that
+// equal a function's defaults). It has already destroyed their expression
+// nodes. Never dereference them while pruning the parallel state arrays.
+bool Expression::accept_removed_constants(size_t remaining) {
+    auto &state = impl->state;
+    if (children().size() != remaining || remaining > state.children.size()) return false;
+    for (size_t i = remaining; i < state.children.size(); ++i)
+        if (!impl->literals.get(i)) return false;
+    state.children.resize(remaining);
+    state.types.resize(remaining);
+    state.initialize.resize(remaining);
+    return arguments_unchanged();
 }
 bool Expression::arguments_unchanged(const std::vector<void *> &args) const {
     // Checking just the vector would miss edits made through IndexMutable

@@ -112,16 +112,17 @@ priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>,
     let out: Vec<TableInfo> = []
     let sets: Vec<FileSet> = []
     let sources: Vec<SourceTable> = []
+    let hooks = filesystem_hooks(lake)
     for p in names.paths {
         if !is_file(p) { continue }
         may_open(lake)?
         check_external_pattern(lake, p[0])?
         if is_json_file(p[0]) {
-            let _ = open_json(p, [p[0].clone()], JsonOptions {}, pool, mut out, lake.lockdown) catch { e => fail located(text, e) }
+            let _ = open_json(p, [p[0].clone()], JsonOptions { hooks: hooks.clone() }, pool, mut out, lake.lockdown) catch { e => fail located(text, e) }
             continue
         }
         if is_csv_file(p[0]) {
-            open_csv(p, [p[0].clone()], CsvOptions {}, pool, mut out, lake.lockdown) catch { e => fail located(text, e) }
+            open_csv(p, [p[0].clone()], CsvOptions { hooks: hooks.clone() }, pool, mut out, lake.lockdown) catch { e => fail located(text, e) }
             continue
         }
         open_set(p, [p[0].clone()], FileOptions {}, RowsAsked { number: names.numbered, group: names.grouped, bytes: lake.reads_bytes() }, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown) catch { e => fail located(text, e) }
@@ -137,7 +138,7 @@ priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>,
             continue
         }
         let given: Vec<sql.Expr> = with_built_paths(name, args, text, known, mut lake, pool)?
-        open_call(name, given, named, at, view, RowsAsked { number: names.numbered, group: names.grouped, bytes: lake.reads_bytes() }, known, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown) catch { e => fail located(text, e) }
+        open_call(name, given, named, at, view, RowsAsked { number: names.numbered, group: names.grouped, bytes: lake.reads_bytes() }, known, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown, hooks) catch { e => fail located(text, e) }
     }
     lake.note_rejects(mut out)?
     if sources.len() > 0 { open_sources(sources, mut lake, pool, mut out) catch { e => fail located(text, e) } }
@@ -160,13 +161,13 @@ priv fn may_open(lake: Lake) fails { Error } { if !lake.open { fail .Query { lin
 
 priv fn file_error(e: scan.ScanError) -> exec.Error { .Scan { error: e.clone() } }
 
-priv fn open_call(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, view: Vec<str>, asked: RowsAsked, known: Vec<exec.Ex>, seen: scan.Sighted, mentioned: Option<Vec<str>>, pool: objstore.Pool, mut sets: Vec<FileSet>, mut out: Vec<TableInfo>, ld: Lockdown)
+priv fn open_call(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, view: Vec<str>, asked: RowsAsked, known: Vec<exec.Ex>, seen: scan.Sighted, mentioned: Option<Vec<str>>, pool: objstore.Pool, mut sets: Vec<FileSet>, mut out: Vec<TableInfo>, ld: Lockdown, hooks: Vec<extension.Function>)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let b: Binder = new_binder([], known)
     if reader_of_one(name) is .Some(reader) {
         let path: str = single_path(mut b, name, args, at)?
-        return open_call(reader, [.Text { value: move path }], named, at, view, asked, known, seen, mentioned, pool, mut sets, mut out, ld)?
+        return open_call(reader, [.Text { value: move path }], named, at, view, asked, known, seen, mentioned, pool, mut sets, mut out, ld, hooks)?
     }
     if name == "glob" {
         if args.len() != 1 || named.len() > 0 { fail at_error(at, "glob takes a pattern, or a list of them") }
@@ -184,7 +185,7 @@ priv fn open_call(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, a
         if args.len() != 1 || named.len() > 0 { fail at_error(at, "$name takes a path, or a list of them") }
         let patterns: Vec<str> = paths_of(mut b, args[0], name, at)?
         check_patterns_exec(ld, patterns)?
-        return out.push(TableInfo { path: call_path(at, view), table: scan.plain_table(name, [], [], [], false), instead: [file_view(name, patterns, pool, ld)?] })
+        return out.push(TableInfo { path: call_path(at, view), table: scan.plain_table(name, [], [], [], false), instead: [file_view(name, patterns, pool, ld, hooks)?] })
     }
     if name == "parquet_bloom_probe" {
         if args.len() != 3 || named.len() > 0 { fail at_error(at, "parquet_bloom_probe takes a path or a list of them, the name of a column and a value") }
@@ -198,10 +199,10 @@ priv fn open_call(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, a
         let paths: Vec<str> = paths_of(mut b, args[0], "a list of files", at)?
         check_patterns_exec(ld, paths)?
         let reader: str = if paths.all(is_json_file) { "read_json" } else if paths.all(is_csv_file) { "read_csv" } else { "read_parquet" }
-        return open_call(reader, args, named, at, view, asked, known, seen, mentioned, pool, mut sets, mut out, ld)?
+        return open_call(reader, args, named, at, view, asked, known, seen, mentioned, pool, mut sets, mut out, ld, hooks)?
     }
-    if sql.is_csv_reader(name) { return open_csv_call(mut b, name, args, named, at, call_path(at, view), pool, mut out, ld)? }
-    if sql.is_json_reader(name) { return open_json_call(mut b, name, args, named, at, call_path(at, view), pool, mut out, ld)? }
+    if sql.is_csv_reader(name) { return open_csv_call(mut b, name, args, named, at, call_path(at, view), pool, mut out, ld, hooks)? }
+    if sql.is_json_reader(name) { return open_json_call(mut b, name, args, named, at, call_path(at, view), pool, mut out, ld, hooks)? }
     if !(name == "read_parquet" || name == "parquet_scan") { fail at_error(at, "there is no table function $name") }
     if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
     let o = FileOptions {}
@@ -238,6 +239,7 @@ priv fn paths_of(mut b: Binder, e: sql.Expr, name: str, at: u64) -> Vec<str> fai
             continue
         }
         let x: exec.Ex = option_value(mut b, i)?
+        if name == "query_table" { x = refold(x)? }
         if x.typ != .Text || x.op != .Const { fail at_error(at, "$name takes a path as text, or a list of them") }
         out.push(x.s.clone())
     }

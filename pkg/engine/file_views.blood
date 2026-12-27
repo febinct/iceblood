@@ -5,8 +5,8 @@ namespace engine
 priv fn is_file_view(name: str) -> bool { name is "read_text" | "read_blob" | "parquet_metadata" | "parquet_schema" | "parquet_file_metadata" | "parquet_kv_metadata" | "parquet_page_index" | "parquet_full_metadata" }
 
 /// The query for function `name` of the files that `patterns` stand for.
-priv fn file_view(name: str, patterns: Vec<str>, pool: objstore.Pool, ld: Lockdown) -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
-    if name is "read_text" | "read_blob" { return whole_files(name, patterns, pool, ld)? }
+priv fn file_view(name: str, patterns: Vec<str>, pool: objstore.Pool, ld: Lockdown, hooks: Vec<extension.Function> = []) -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if name is "read_text" | "read_blob" { return whole_files(name, patterns, pool, ld, hooks)? }
     if name == "parquet_full_metadata" { return full_view(patterns, pool, ld)? }
     let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".parquet", false, pool) catch { e => fail file_error(e) }
     check_plain_files_exec(ld, files)?
@@ -61,20 +61,36 @@ priv fn offset(n: i64) -> sql.Expr { if n == 0 { .Null } else { figure(n) } }
 
 // ---- read_text and read_blob ----
 
-priv fn whole_files(name: str, patterns: Vec<str>, pool: objstore.Pool, ld: Lockdown) -> sql.Query needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+priv fn whole_files(name: str, patterns: Vec<str>, pool: objstore.Pool, ld: Lockdown, hooks: Vec<extension.Function>) -> sql.Query needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+    let (streams, stats) = stream_inputs(hooks, patterns, ld, true)?
     let files: Vec<objstore.Found> = []
-    for p in patterns {
-        let some: Vec<objstore.Found> = pool.glob(objstore.typed(p)) catch { e => fail store_error(e) }
+    let urls: Vec<str> = []
+    let positions: Map<u64, u64> = Map.new()
+    for i in 0..patterns.len() {
+        if streams.len() > 0 && streams[i] is .Some(_) {
+            positions.insert(files.len(), i)
+            files.push(objstore.Found { url: patterns[i].clone(), size: stats[i].0, changed: .Some(stats[i].1) })
+            continue
+        }
+        let some: Vec<objstore.Found> = pool.glob(objstore.typed(patterns[i])) catch { e => fail store_error(e) }
         check_found_files_exec(ld, some)?
+        for f in some { urls.push(f.url.clone()) }
         files.append_cloned(some)
     }
-    let urls: Vec<str> = [f.url.clone() for f in files]
-    let bytes: Vec<Vec<u8>> = pool.read_all(urls) catch { e => fail store_error(e) }
+    let bytes: Vec<Vec<u8>> = if urls.len() > 0 { pool.read_all(urls) catch { e => fail store_error(e) } } else { [] }
     let rows: Vec<Vec<sql.Expr>> = []
+    let next: u64 = 0
     for i in 0..files.len() {
-        let shown: str = objstore.plain_url(urls[i])
-        let content: str = if name == "read_blob" { objstore.hex(bytes[i]) } else { std.text.from_utf8(bytes[i]) catch { _ => fail wrong("$shown isn't UTF-8. read_blob reads any file") } }
-        rows.push([word(shown), word(content), figure(bytes[i].len().to_i64()), maybe_figure(files[i].changed)])
+        let shown: str = objstore.plain_url(files[i].url)
+        let data: Vec<u8> = if positions.lookup(i) is .Some(k) {
+            std.mem.take(mut streams[k]) ?? fail wrong("missing extension filesystem bytes")
+        } else {
+            next += 1
+            std.mem.take(mut bytes[next - 1])
+        }
+        let content: str = if name == "read_blob" { objstore.hex(data) } else { std.text.from_utf8(data) catch { _ => fail wrong("$shown isn't UTF-8. read_blob reads any file") } }
+        let size = if positions.contains(i) { files[i].size } else { data.len() }
+        rows.push([word(shown), word(content), figure(size.to_i64()), maybe_figure(files[i].changed)])
     }
     let content: str = if name == "read_blob" { "from_hex(content)" } else { "content" }
     over_rows(["f", "content", "size", "changed"], "ttii", move rows, "SELECT f AS filename, $content AS content, size, make_timestamptz(changed * 1000) AS last_modified FROM r")?

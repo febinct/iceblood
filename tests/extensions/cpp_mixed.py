@@ -1,7 +1,9 @@
-"""Exercise cppfixture, duck_callbacks and duck_copy in one C++ worker."""
+"""Exercise a C++ package with C v2 dependencies in one worker."""
 
+import os
 from pathlib import Path
 import tempfile
+from unittest.mock import patch
 
 from check import cli
 from duck_copy import queries as copy_queries
@@ -12,8 +14,16 @@ def checks(binary, bridge, parent, adapter, fixtures):
         path = fixtures / (name + ".duckdb_extension")
         return f"{bridge}=capi:{adapter}={path};{parent}"
 
+    # A C dependency can register only SQL macros. Its initializer needs
+    # the same host as the C++ parent, including extraction during load.
+    with patch.dict(os.environ, ICEBLOOD_TEST_MACRO_ONLY="1"):
+        cli(binary, package("duck_config"), lifecycle=("cpp",))(
+            "select duck_answer(), cpp_shift(40)", [(42, 42)])
+
     run = cli(binary, package("duck_callbacks"), lifecycle=("callbacks", "cpp"))
     run("pragma callback_answer(42)", [(42,)])
+    run("select distinct extension_name from duckdb_functions() where function_name='callback_total'",
+        [("duck_callbacks",)])
     run("pragma cpp_start; pragma cpp_query(39)", [(42,)])
     # The parent registers nested shapes. Both C resolvers must see the
     # correct prefix, even when no ANY argument supplies a concrete type.

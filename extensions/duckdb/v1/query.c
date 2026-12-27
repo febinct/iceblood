@@ -259,6 +259,7 @@ static duckdb_column *dense_column(duckdb_result *r, idx_t i) {
 #define WIDTH(name, type, ctype) case DUCKDB_TYPE_##type: stride = sizeof(ctype); break;
     VALUES(WIDTH)
 #undef WIDTH
+    case DUCKDB_TYPE_TIMESTAMP_S: case DUCKDB_TYPE_TIMESTAMP_MS:
     case DUCKDB_TYPE_TIMESTAMP_TZ: case DUCKDB_TYPE_TIMESTAMP_NS: case DUCKDB_TYPE_TIMESTAMP_TZ_NS:
         id = DUCKDB_TYPE_TIMESTAMP;
         stride = sizeof(duckdb_timestamp);

@@ -35,6 +35,41 @@ def checks(run):
     run("set active_grammar_extensions=['missing']", error="unknown grammar extension")
 
 
+def pipeline_checks(run, directory, grammar="extended"):
+    prefix = f"set active_grammar_extensions=['{grammar}']; "
+    run(prefix + "select 2 as a, 3 as b |> set a=b, b=greatest(a, 1) |> select a,b", [(3, 2)])
+    run(prefix + 'select 6 as "a,b", 7 as b |> extend "a,b" * b as answer, 0 as unused '
+        '|> drop "a,b", unused |> rename answer as "result!", b factor |> select "result!", factor', [(42, 7)])
+    run(prefix + "select * from (| select 7 as n |> extend n*6 as y |) q |> select y", [(42,)])
+    run(prefix + "| select 40 as n |> as l join (select 2 as n) r on l.n > r.n select l.n+r.n |", [(42,)])
+    run(prefix + "select 1 as n |> cross join (select 42 as x) r |> select x", [(42,)])
+    run(prefix + "select 1 as n |> union all select 1 |> distinct", [(1,)])
+    run(prefix + "from range(4) t(i) |> order by i desc offset 1 |> fetch first 1 row only", [(2,)])
+    run(prefix + "from range(4) t(i) |> select i % 2 as k, sum(i) as n group by i % 2 having sum(i) > 2", [(1, 4)])
+    run(prefix + "from range(4) t(i) |> qualify row_number() over (order by i) = 2", [(1,)])
+    run(prefix + "select 'k' as label, 42 as n |> pivot (sum(n) for label in ('k'))", [(42,)])
+    run(prefix + "select 2 as a, 40 as b |> unpivot (v for n in (a, b)) |> select sum(v)", [(42,)])
+    run(prefix + "select 1 as n |> intersect select 1 |> except select 2", [(1,)])
+    run(prefix + "from range(3) t(i) |> extend row_number() over w as rn window w as (order by i) "
+        "|> where rn=2 |> select i", [(1,)])
+    run(prefix + "from range(3) t(i) |> using sample 1 rows |> select count(*)", [(1,)])
+    run(prefix + "from range(3) t(i) |> tablesample reservoir(2 rows) |> select count(*)", [(2,)])
+    run(prefix + "select 1 as a |> set a =", error="invalid set pipeline stage")
+    run(prefix + "select 1 as a |> rename a as", error="invalid rename pipeline stage")
+    run(prefix + "select 1 as a |> drop b", error="EXCLUDE names b")
+    target = directory / "pipeline.csv"
+    run(prefix + f"select 1 |> to '{target}' |> select 2", error="final stage")
+    run(prefix + f"select (select 1 |> copy to '{target}')", error="top-level pipeline")
+    run(prefix + f"select 1 |> to ('{target}')", error="literal file name")
+    if target.exists():
+        raise AssertionError("invalid pipeline wrote a file")
+    for stage in ("to", "copy to"):
+        run(prefix + f"select 21 as n |> set n = 2*n |> {stage} '{target}' (format csv, header true)", [(1,)])
+        if target.read_text().splitlines() != ["n", "42"]:
+            raise AssertionError(target.read_text())
+        target.unlink()
+
+
 def grammar_checks(run):
     both = "set active_grammar_extensions=['strict_casts','try_casts']; "
     run(both + "select CONVERT_TO('42' as integer) as n, maybe_cast('bad' as integer) as m", [(42, None)])
@@ -87,6 +122,7 @@ if __name__ == "__main__":
             package(fixture, version=f"v2.0.{patch}")
             bridge = Path(sys.argv[2]).resolve()
             checks(cli(sys.argv[1], f"{bridge}={fixture}"))
+            pipeline_checks(cli(sys.argv[1], f"{bridge}={fixture}"), Path(tmp))
             imported = binary.with_name("grammarfixture.duckdb_extension")
             imported.write_bytes(grammar.read_bytes())
             package(imported, version=f"v2.0.{patch}")
@@ -94,3 +130,12 @@ if __name__ == "__main__":
             second = binary.with_name("syntaxsecond.duckdb_extension")
             second.write_bytes(fixture.read_bytes())
             multiple(sys.argv[1], bridge, fixture, second)
+        observer = binary.with_name("preobserve.duckdb_extension")
+        observer.write_bytes(grammar.read_bytes())
+        package(observer, version="v2.0.1")
+        run = cli(sys.argv[1], f"{bridge}={observer}")
+        run("""select /* projection */ t."unbound" as observe, 'a''b' from main."unknown" as t""",
+            error="observed unbound column")
+        run("select 42 as mutate", error="unsupported C++ pre-bind statement rewrite")
+        run("select 42 as observe where true", [(42,)])
+        run("select 7, true, null, -2.5", [(7, True, None, -2.5)])

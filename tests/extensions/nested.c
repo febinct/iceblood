@@ -6,8 +6,9 @@
 
 #define COUNT(a) (sizeof(a) / sizeof *(a))
 #define T(i) IB_NESTED(i)
-enum { NUMBERS, RECORDS, RECORD, WORDS, LOOKUP, LEAVES, FLOAT_KEYS, TREE };
+enum { NUMBERS, RECORDS, RECORD, WORDS, LOOKUP, LEAVES, FLOAT_KEYS, TREE, CHOICE, CHOICES };
 
+static ib_field choice[] = {{"", IB_UTINYINT}, {"ok", IB_BIGINT}, {"tag", IB_VARCHAR}};
 static ib_field record[] = {{"label", IB_VARCHAR}, {"items", T(NUMBERS)}};
 static ib_field leaves[] = {
     {"b", IB_BOOL}, {"i", IB_BIGINT}, {"d", IB_DOUBLE}, {"s", IB_VARCHAR},
@@ -27,6 +28,8 @@ static ib_nested_type types[] = {
     [LOOKUP] = {IB_MAP, 2, (ib_field[]){{NULL, IB_VARCHAR}, {NULL, T(NUMBERS)}}},
     [LEAVES] = {IB_STRUCT, COUNT(leaves), leaves},
     [FLOAT_KEYS] = {IB_MAP, 2, (ib_field[]){{NULL, IB_DOUBLE}, {NULL, IB_BIGINT}}},
+    [CHOICE] = {IB_UNION, COUNT(choice), choice},
+    [CHOICES] = {IB_LIST, 1, (ib_field[]){{NULL, T(CHOICE)}}},
     [TREE] = {IB_MAP, 2, (ib_field[]){{NULL, IB_VARCHAR}, {NULL, T(RECORDS)}}},
 };
 
@@ -180,6 +183,7 @@ static void close_nested(void *user) {
 #define ECHO(i) COPY("nest_echo", T(i), T(i))
 static ib_function functions[] = {
     ECHO(NUMBERS), ECHO(RECORDS), ECHO(RECORD), ECHO(WORDS), ECHO(LOOKUP), ECHO(TREE),
+    ECHO(CHOICE), ECHO(CHOICES), COPY("nest_union", IB_BLOB, T(CHOICE)),
     COPY("nest_pack", T(LEAVES), IB_BLOB),
     COPY("nest_unpack", IB_BLOB, T(LEAVES)),
     COPY("nest_list", IB_BLOB, T(NUMBERS)),
@@ -242,6 +246,11 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
     else if (!strcmp(config, "list")) types[NUMBERS].count = 0;
     else if (!strcmp(config, "map")) types[LOOKUP].count = 1;
     else if (!strcmp(config, "struct")) types[RECORD].count = 0;
+    else if (!strcmp(config, "union-empty")) types[CHOICE].count = 1;
+    else if (!strcmp(config, "union-many")) types[CHOICE].count = 257;
+    else if (!strcmp(config, "union-tag")) choice[0].type = IB_BIGINT;
+    else if (!strcmp(config, "union-named")) choice[0].name = "t";
+    else if (!strcmp(config, "union-repeat")) choice[2].name = "OK";
     else if (!strcmp(config, "unnamed")) record[0].name = NULL;
     else if (!strcmp(config, "blank")) record[0].name = "";
     else if (!strcmp(config, "repeated")) record[0].name = "ITEMS";

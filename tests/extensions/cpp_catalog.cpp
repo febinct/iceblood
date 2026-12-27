@@ -55,7 +55,9 @@ using Definitions = std::vector<std::shared_ptr<const void>>;
 struct Registration {
     char prefix[9]{};
     uint8_t kind = 26, conflict = 0;
-    char other[253]{};
+    char padding[5]{};
+    std::string extension;
+    char other[216]{};
     std::vector<std::string> path{"main", "test_conflict"};
     std::string blank, alias;
     std::vector<std::string> descriptions;
@@ -249,11 +251,18 @@ template<bool patch> void declarations(void *loader) {
     assert(!create(schema, {}, info));
     assert(at<Definitions>(get(schema, {}, {26, info.path}), 416) == info.defs);
 
+    // A library can invoke another loader with its own registered name.
+    info.path.back() = "linked_value";
+    info.extension = "linked";
+    // Reuse the same definition under a different name and owner.
+    auto *linked = create(schema, {}, info);
+    assert(linked && at<std::string>(linked, 72) == "linked");
+
     auto *minus = get(schema, {}, {26, {"-"}});
     assert(minus && !get(schema, {}, {25, {"-"}}));
     assert(!get(schema, {}, {26, {"unknown_operator"}}));
     at<Definitions>(minus, 416).push_back(def);
-    assert(at<Definitions>(get(schema, {}, {26, {"-"}}), 416) == info.defs);
+    assert(at<Definitions>(get(schema, {}, {26, {"-"}}), 416) == Definitions{def});
     auto text = make_type(module, IB_VARCHAR);
     for (auto name : {"STRPTIME", "Try_Strptime"}) {
         auto *parse = get(schema, {}, {26, {name}});
@@ -285,11 +294,17 @@ template<bool patch> void shared_catalog() {
     m.name = "parent";
     m.loading_dependency = false;
     load_catalog(m, declarations<patch>);
-    assert(m.db == db && m.functions.size() == 4 && m.shapes.empty());
+    assert(m.db == db && m.functions.size() == 6 && m.shapes.empty());
     assert(m.functions[0]->name == "parent_replaces" && m.functions[0]->desc.result == IB_INTEGER);
     assert(m.functions[1]->name == "window_and_table" && m.functions[1]->desc.kind == IB_TABLE);
-    assert(m.functions[2]->name == "strptime" && m.functions[2]->desc.result == IB_INTEGER);
-    assert(m.functions[3]->name == "try_strptime" && m.functions[3]->desc.result == IB_INTEGER);
+    assert(!(m.functions[0]->desc.flags & IB_REGISTRATION_OWNER));
+    assert(m.functions[2]->name == "linked_value" && (m.functions[2]->desc.flags & IB_REGISTRATION_OWNER));
+    assert(!std::strcmp(m.functions[2]->desc.name, "linked:linked_value"));
+    // The parent appended this symbolic overload to a host declaration.
+    assert(m.functions[3]->name == "-" && m.functions[3]->desc.result == IB_INTEGER);
+    assert(!(m.functions[3]->desc.flags & IB_REGISTRATION_OWNER));
+    assert(m.functions[4]->name == "strptime" && m.functions[4]->desc.result == IB_INTEGER);
+    assert(m.functions[5]->name == "try_strptime" && m.functions[5]->desc.result == IB_INTEGER);
     fails([&] { load_catalog(m, declarations<patch>); }, "read-only");
 }
 

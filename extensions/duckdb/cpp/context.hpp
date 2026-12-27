@@ -33,7 +33,7 @@ class Context {
     struct Impl;
     std::unique_ptr<Impl> impl;
 public:
-    enum class Role { query, connection, bind };
+    enum class Role { query, connection, bind, profile };
     explicit Context(Module &, Role = Role::query);
     void fail(const char *message) noexcept;
     ~Context();
@@ -55,6 +55,7 @@ public:
     void *bound_function();
     std::vector<void *> &children();
     bool arguments_unchanged() const;
+    bool accept_removed_constants(size_t remaining);
     bool arguments_unchanged(const std::vector<void *> &) const;
     void cast_argument(size_t, const LogicalType &, Value (*convert)(const Value &, const LogicalType &));
     void set_bind_info(void *);

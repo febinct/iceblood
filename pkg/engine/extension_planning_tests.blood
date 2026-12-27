@@ -13,8 +13,8 @@ priv fn planning_bound(text: str) -> Statement fails { sql.SyntaxError, exec.Err
 test "a planning rewrite can expose a filter-only column by its pruned scan ordinal" {
     let s = optimize(planning_bound("select n_nationkey as k from nation where n_regionkey = 5")?)
     let .Some(payload) = planning_projection(s) else { assert false; return }
-    assert payload.starts_with("#2:7365715f7363616e\n")
-    assert payload.ends_with("?1\n1:c0,2,r1,5\n2:6b:r0\n")
+    assert payload.starts_with("!1\n2:6b\nP1\n?1\n#2:7365715f7363616e\n")
+    assert payload.ends_with("1:c0,2,r1,5\n2:6b:r0\n")
     apply_projection(mut s, payload.replace("r1,5", "r1,7").replace("6b:r0", "6b:r1"), false)?
     let .Project { input: .Scan { table, ids, fields, filter, extra }, items } = s.plan else { assert false; return }
     assert table == 1 && fields == [0, 2] && extra.len() == 0
@@ -39,7 +39,7 @@ test "a planning reply cannot change scan identity or send untyped or incomplete
     let s = planning_bound("select i < 2 or i = 3 as b from range(5) t(i)")?
     let .Some(payload) = planning_projection(s) else { assert false; return }
     let slot = "o,c2,2,r0,2,c0,2,r0,3"
-    assert payload.contains(slot) && payload.starts_with("#1:72616e6765\n")
+    assert payload.contains(slot) && payload.contains("#1:72616e6765\n")
     for invalid in ["c0,2,r1,3", "c0,5,r0,3", "c0,2,r0", "a,1,0,1", "m0,0,1", "c9,2,r0,2", "c0,24,n,n"] {
         assert (try apply_projection(mut s, payload.replace(slot, invalid), false)) is .Err(_)
     }
@@ -52,7 +52,7 @@ test "a planning reply cannot change scan identity or send untyped or incomplete
 }
 
 test "the planning bridge never drops an unsupported expression or secure view" {
-    let s = planning_bound("select upper(r_name) from region")?
+    let s = planning_bound("select length(r_name) from region")?
     assert planning_projection(s) is .None
     let p = planning_bound("select r_name from region")?
     let source = std.mem.replace<Plan>(mut p.plan, .One)
@@ -74,4 +74,86 @@ test "planning skips lossy comparisons after widening a FLOAT column to DOUBLE" 
     apply_projection(mut exact, payload, false)?
     let .Project { input: .Rows { ids: cols, rows: data }, items: exprs } = exact.plan else { assert false; return }
     assert exec.constant(exprs[0].1.replace(cols, data[0]))?.is_true()
+}
+
+test "planner joins, grouping and ordering use the inputs of each operator" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let s = planning_bound("select i, sum(j) as total, count(*) as n from range(3) a(i) join range(4) b(j) on i = j group by i order by i limit 1 offset 1")?
+        let .Some(payload) = planning_projection(s) else { assert false; return }
+        assert payload.contains("S1:1:1\nP3\nG1:2\nJ0:1\n")
+        assert payload.contains("21:sum:0:2:r1\n") && payload.contains("2:count_star:0:0:\n")
+        for invalid in [
+            payload.replace("J0:1", "J1:1"),
+            payload.replace("c0,2,r0,r1", "c0,2,r0,r2"),
+            payload.replace("sum:0:2:r1", "sum:0:2:r2"),
+            payload.replace("sum:0:2:r1", "sum:0:5:r1"),
+            payload.replace("S1:1:1", "S1:18446744073709551615:1"),
+            payload.replace("0:0:2:r0", "0:0:2:r1"),
+            payload.replace("0:0:2:r0", "2:0:2:r0"),
+        ] {
+            assert (try apply_projection(mut s, invalid, false)) is .Err(_)
+        }
+        assert planning_projection(s) == .Some(payload.clone())
+        let changed = payload.replace("c0,2,r0,r1", "c2,2,r0,r1").replace("sum:0:2:r1", "sum:0:2:r0")
+        apply_projection(mut s, changed.replace("S1:1:1", "S1:2:1").replace("0:0:2:r0", "1:0:2:r0"), false)?
+        let prepared = Prepared { statement: optimize(s), tables: [] }
+        let a = prepared.run(pool, scan.ScanOptions {})?
+        assert a.rows() == 2
+        assert a.show(0, 0) == "1" && a.show(0, 1) == "2" && a.show(0, 2) == "2"
+        assert a.show(1, 0) == "0" && a.show(1, 1) == "0" && a.show(1, 2) == "3"
+    }
+}
+
+test "an optimized join region preserves its outer side across a predicate rewrite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let s = optimize(planning_bound("select i, j from range(3) a(i) left join range(2) b(j) on i = j order by i, j")?)
+        let .Some(payload) = planning_projection(s) else { assert false; return }
+        assert payload.contains("J1:1\n") && payload.contains("c0,2,r0,r1")
+        apply_projection(mut s, payload.replace("c0,2,r0,r1", "c2,2,r0,r1"), false)?
+        let prepared = Prepared { statement: move s, tables: [] }
+        let a = prepared.run(pool, scan.ScanOptions {})?
+        assert a.rows() == 3
+        assert a.show(0, 0) == "0" && a.show(0, 1) == "1"
+        assert a.show(1, 0) == "1" && a.is_null(1, 1)
+        assert a.show(2, 0) == "2" && a.is_null(2, 1)
+    }
+}
+
+test "a planner rewrite can change unary expressions but cannot change their operand types" {
+    let s = planning_bound("select upper(x), x is null from (values ('Mixed')) t(x)")?
+    let .Some(payload) = planning_projection(s) else { assert false; return }
+    assert payload.contains("u3,4,r0") && payload.contains("u0,4,r0")
+    for bad in ["u3,1,1", "u3,4,r1", "u2,4,r0", "u4,4"] {
+        assert (try apply_projection(mut s, payload.replace("u3,4,r0", bad), false)) is .Err(_)
+    }
+    apply_projection(mut s, payload.replace("u3,4,r0", "u4,4,r0").replace("u0,4,r0", "u1,4,r0"), false)?
+    let .Project { input: .Rows { ids, rows }, items } = s.plan else { assert false; return }
+    assert exec.constant(items[0].1.replace(ids, rows[0]))?.s == "mixed"
+    assert exec.constant(items[1].1.replace(ids, rows[0]))?.is_true()
+}
+
+test "standalone VALUES projection rewrites allocate fresh input columns only after validation" {
+    let s = planning_bound("values (1::bigint, 2::bigint)")?
+    let .Some(payload) = planning_projection(s) else { assert false; return }
+    let n = s.columns.len()
+    assert (try apply_projection(mut s, "$payload.\n", false)) is .Err(_)
+    assert s.columns.len() == n
+    apply_projection(mut s, payload.replace(":r0\n", ":r1\n"), false)?
+    let .Project { input: .Rows { ids, rows }, items } = s.plan else { assert false; return }
+    assert ids == [n, n + 1]
+    assert exec.constant(items[0].1.replace(ids, rows[0]))?.v == 2
+}
+
+test "only independent series form a separate join input for planner hooks" {
+    let s = planning_bound("select i, j from range(3) a(i) cross join range(2) b(j)")?
+    let .Some(payload) = planning_projection(s) else { assert false; return }
+    assert payload.contains("J0:0\n#1:72616e6765\n")
+    apply_projection(mut s, payload, false)?
+    assert s.plan is .Project { input: .Unnest { input: .Unnest { input: .One, .. }, .. }, .. }
+    let dependent = planning_bound("select i, j from range(3) a(i) cross join range(i) b(j)")?
+    assert planning_projection(dependent) is .None
 }

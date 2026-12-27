@@ -7,18 +7,25 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #ifdef IB_DUCKDB_HEADERS
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/transaction/transaction.hpp"
 static_assert(sizeof(duckdb::Connection) == 24);
 static_assert(sizeof(duckdb::BaseQueryResult) == 336);
 static_assert(sizeof(duckdb::PreparedStatement) == 528);
 #else
 namespace duckdb {
 struct DatabaseInstance;
+struct AttachedDatabase;
+struct ClientContext;
+struct Transaction {
+    static Transaction &Get(ClientContext &, AttachedDatabase &);
+};
 struct ExtensionLoader { DatabaseInstance &GetDatabaseInstance() const; };
 struct Value {
     void *type;
@@ -184,6 +191,72 @@ void check_items(void *client) {
     std::string id = "ID", label = "label";
     if (index(table, id, false) != 0 || index(table, label, false) != 1)
         throw std::runtime_error("wrong temp.items columns");
+}
+
+// A parsed CREATE MACRO can reach the catalog directly, without calling
+// Connection::Query. Its definition is borrowed only for CreateFunction.
+struct ParsedMacro {
+    uint8_t type = 2;
+    std::vector<void *> parameters;
+    std::vector<std::pair<std::string, void *>> defaults;
+    std::unordered_map<std::string, size_t> indexes;
+    std::vector<void *> types;
+    const std::string *body = nullptr;
+
+    virtual ~ParsedMacro() = default;
+    virtual std::unique_ptr<ParsedMacro> copy() const { return std::make_unique<ParsedMacro>(*this); }
+    virtual std::string sql() const { return *body; }
+};
+struct CreateMacro {
+    char prefix[9]{};
+    uint8_t kind = 30, conflict = 2;
+    bool temporary = false, internal = false;
+    char reserved[251]{};
+    std::vector<std::string> path{"", "main", "loaded_macro"};
+    std::string empty, alias;
+    std::vector<void *> descriptions;
+    std::vector<ParsedMacro *> forms;
+};
+static_assert(offsetof(CreateMacro, forms) == 376);
+
+int64_t install_macro(void *state, const std::string &sql, uint8_t conflict) {
+    auto *client = at<void *>(at<void *>(at<void *>(state, 16), 8), 32);
+    auto *meta = at<void *>(client, legacy ? 576 : 600);
+    auto *data = at<void *>(client, legacy ? 552 : 576);
+    const auto &name = at<std::string>(data, 104);
+    void *db = nullptr;
+    for (auto *opened : at<std::vector<void *>>(meta, 232))
+        if (at<std::string>(opened, 32) == name) db = opened;
+    if (!db) throw std::runtime_error("missing current database");
+    auto *catalog = at<void *>(db, 392);
+    using Find = void *(*)(void *, Transaction, const Name &, uint8_t);
+    auto find = at<Find>(at<void *>(catalog), 9 * 8);
+    auto *schema = find(catalog, {}, {2, {name, "", "main"}}, 0);
+    if (find(catalog, {}, {2, {name, "other", "main"}}, 1) ||
+        find(catalog, {}, {2, {"missing", "", "main"}}, 1))
+        throw std::runtime_error("unexpected schema match");
+    using Version = std::optional<uint64_t> (*)(void *, void *);
+    at<Version>(at<void *>(catalog), 6 * 8)(catalog, client);
+    if (at<int>(db, 408) == 1 || at<bool>(meta, 264)) throw std::runtime_error("catalog is read-only");
+    auto *tx = &duckdb::Transaction::Get(at<duckdb::ClientContext>(client), at<duckdb::AttachedDatabase>(db));
+    at<void (*)(void *)>(at<void *>(tx), 2 * 8)(tx);
+    auto mark = at<void (*)(void *, uint64_t)>(at<void *>(tx), 3 * 8);
+    bool blocked = false;
+    try { mark(tx, 1); } // INSERT_DATA
+    catch (const std::runtime_error &) { blocked = true; }
+    if (!blocked) throw std::runtime_error("unexpected permission to insert data");
+    mark(tx, 16); // CREATE_CATALOG_ENTRY
+    ParsedMacro macro;
+    macro.body = &sql;
+    CreateMacro info;
+    info.path[0] = name;
+    info.conflict = conflict;
+    info.forms = {&macro};
+    Transaction transaction{};
+    transaction.fields[2] = reinterpret_cast<uint64_t>(tx);
+    using Add = void *(*)(void *, Transaction, CreateMacro &);
+    at<Add>(at<void *>(schema), (legacy ? 21 : 22) * 8)(schema, transaction, info);
+    return 1;
 }
 
 int64_t prepared(duckdb::DatabaseInstance &db, const std::string &sql) {
@@ -404,12 +477,16 @@ void cppquery_duckdb_cpp_init(duckdb::ExtensionLoader &loader) {
         auto function = std::make_shared<Scalar>();
         function->name = name;
         function->qualified = {name};
-        function->call = [&db, run](Input &in, ExpressionState &, Vector &out) {
+        function->call = [&db, run](Input &in, ExpressionState &state, Vector &out) {
             auto &buffer = *in.columns.at(0).buffer;
             auto input = static_cast<Text *>(buffer.data());
             auto output = static_cast<int64_t *>(out.buffer->data());
-            for (uint64_t i = 0; i < in.count; ++i)
-                output[i] = run(db, input[buffer.encoding == 2 ? 0 : i].get());
+            for (uint64_t i = 0; i < in.count; ++i) {
+                auto sql = input[buffer.encoding == 2 ? 0 : i].get();
+                if constexpr (std::is_invocable_v<decltype(run), void *, const std::string &>)
+                    output[i] = run(&state, sql);
+                else output[i] = run(db, sql);
+            }
         };
         Create create;
         create.name = name;
@@ -418,6 +495,8 @@ void cppquery_duckdb_cpp_init(duckdb::ExtensionLoader &loader) {
         at<Register>(at<void *>(schema), (legacy ? 21 : 22) * 8)(schema, {}, create);
     };
     publish("cpp_query", execute);
+    publish("cpp_macro", [](void *state, const std::string &sql) { return install_macro(state, sql, 2); });
+    publish("cpp_macro_if_absent", [](void *state, const std::string &sql) { return install_macro(state, sql, 1); });
     publish("cpp_prepared", prepared);
     publish("cpp_collect", collect);
 }

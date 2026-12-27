@@ -22,6 +22,7 @@ struct Request {
     uint64_t present = 0; // IB_PARAMETERS, independent of the constant mask
     const ib_copy *copy = nullptr; // COPY init only
     const char *const *expressions = nullptr;
+    const uint8_t *tail = nullptr;
 };
 
 struct Reply {
@@ -62,6 +63,7 @@ struct QueryScope {
     QueryScope &operator=(const QueryScope &) = delete;
 };
 bool has_query_host();
+const ib_host *query_host();
 // Current database first, then other visible names, separated by NUL.
 // No trailing terminator. An empty string means no catalog is available.
 std::string read_catalog(const ib_host &host);

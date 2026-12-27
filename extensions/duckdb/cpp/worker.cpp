@@ -28,7 +28,8 @@ void *callback_user(const ib_function &fn) {
 struct Frame {
     char error[IB_ERROR_SIZE]{};
     std::vector<ib_nested_type> input_types;
-    ib_call_with_names named{};
+    ib_call_with_arguments wide{};
+    ib_call_with_names &named = wide.base;
     ib_call_with_types &extended = named.base;
     ib_call &call = extended.base;
 
@@ -113,6 +114,7 @@ class Worker {
         frame.extended.types = r.types;
         frame.extended.present = r.present;
         frame.named.expressions = r.expressions;
+        frame.wide.tail = r.tail;
         // C dependencies have their own registered prefix. Present any
         // extra group types as supplemental types before the call's own,
         // preserving indices in ANY arguments and resolved scalar results.

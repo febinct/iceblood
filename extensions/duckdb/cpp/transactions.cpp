@@ -12,10 +12,10 @@ namespace {
 using Shared = std::shared_ptr<void>;
 using Counter = std::atomic<uint64_t>;
 
-// A callback can read the package's registered entries. It cannot control
-// the lifetime of the snapshot, start a nested transaction or write to it.
+// The host controls transaction boundaries. A callback can declare a
+// catalog creation only after its host session has granted write access.
 [[noreturn]] void read_only() {
-    throw std::runtime_error("only read-only C++ catalog transactions are supported");
+    throw std::runtime_error("C++ catalog transaction is read-only for this operation");
 }
 
 struct Manager {
@@ -37,13 +37,21 @@ struct Transaction {
     Manager *manager;
     std::weak_ptr<void> client;
     Counter query;
-    bool read_only_flag = true;
+    bool read_only_flag = true, allow_create = false, creating = false;
 
     Transaction(Manager *manager, const Shared &client, uint64_t query)
         : manager(manager), client(client), query(query) {}
     virtual ~Transaction() = default;
-    virtual void set_read_write() { read_only(); }
-    virtual void set_modifications(uint64_t) { read_only(); }
+    virtual void set_read_write() {
+        if (!allow_create) read_only();
+        read_only_flag = false;
+    }
+    virtual void set_modifications(uint64_t modifications) {
+        constexpr uint64_t create_catalog_entry = 1u << 4;
+        creating = false;
+        if (read_only_flag || !allow_create || modifications != create_catalog_entry) read_only();
+        creating = true;
+    }
     virtual bool is_duck_transaction() const { return false; }
     virtual Snapshot snapshot() const {
         // The published catalog contains only immutable entries at timestamp
@@ -206,6 +214,25 @@ std::shared_ptr<void> storage_transaction(Module &m, void *client, const Shared 
     meta->transactions.emplace(db.get(), Reference{0, read->tx});
     meta->opened.push_back(db.get());
     return read;
+}
+
+bool allow_catalog_creation(Module &m, void *client, void *attachment) {
+    auto *meta = at<MetaTransaction *>(client, m.version == "v2.0.0" ? 576 : 600);
+    if (!meta) return false;
+    std::lock_guard<std::mutex> guard(meta->lock);
+    auto found = meta->transactions.find(attachment);
+    if (found == meta->transactions.end()) return false;
+    auto *tx = found->second.transaction;
+    if (tx->manager->system != attachment || tx->client.lock().get() != client) return false;
+    tx->allow_create = true;
+    meta->read_only_flag = false;
+    return true;
+}
+
+bool creating_catalog_entry(void *transaction, void *attachment) {
+    if (!transaction) return false;
+    auto &tx = at<Transaction>(transaction);
+    return tx.manager->system == attachment && tx.creating;
 }
 
 std::shared_ptr<void> make_transaction_manager(void *system) {

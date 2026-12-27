@@ -18,7 +18,8 @@ def checks(binary, path):
                             "parameter_types[2] as t, varargs from duckdb_functions() "
                             "where extension_name='native' order by function_name",
                             [("arg_sum", "scalar", "x", "factor", "BIGINT", "BIGINT"),
-                             ("arg_total", "aggregate", "x", "factor", "BIGINT", None)])
+                             ("arg_total", "aggregate", "x", "factor", "BIGINT", None),
+                             ("arg_wide", "scalar", "x", "factor", "BIGINT", "BIGINT")])
     run = configured("")
     configured("volatile-agg")("select native_total(i) from range(4) t(i)", [(6,)])
     run("select native_shift(5::bigint)", [(7,)])

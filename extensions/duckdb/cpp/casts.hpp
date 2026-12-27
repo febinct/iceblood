@@ -6,6 +6,8 @@ namespace ibcpp {
 // run in the package before it consults the default binder.
 LogicalType parse_type(const std::string &, void *client);
 std::string sql_name(const Module &, uint64_t tag);
+// Non-null SetValue input. Decline unrelated or aliased types and throw on overflow.
+bool cast_integer_value(const Value &, const LogicalType &target, ib_wide &result);
 void publish_casts(Module &, void *map, void *cast_set, bool patch);
 using CastBinder = void (*)();
 CastBinder default_cast_binder(bool patch);

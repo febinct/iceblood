@@ -210,6 +210,66 @@ static bool scalar(duckdb_connection con, const char *name, duckdb_logical_type 
     return status == DuckDBSuccess;
 }
 
+// Expose the actual vector unit, so inverse scaling errors cannot cancel.
+static void ticks(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
+    (void)info;
+    void *src = duckdb_vector_get_data(duckdb_data_chunk_get_vector(input, 0));
+    memcpy(duckdb_vector_get_data(output), src, sizeof(int64_t) * duckdb_data_chunk_get_size(input));
+}
+
+static void list_lengths(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
+    idx_t n = duckdb_data_chunk_get_size(input);
+    int64_t *out = duckdb_vector_get_data(output);
+    memcpy(out, duckdb_vector_get_data(duckdb_data_chunk_get_vector(input, 0)), n * sizeof(*out));
+    for (idx_t j = 1; j < duckdb_data_chunk_get_column_count(input); ++j) {
+        duckdb_vector vector = duckdb_data_chunk_get_vector(input, j);
+        duckdb_logical_type type = duckdb_vector_get_column_type(vector);
+        duckdb_logical_type child = duckdb_list_type_child_type(type);
+        bool concrete = child && duckdb_get_type_id(child) != DUCKDB_TYPE_ANY;
+        duckdb_destroy_logical_type(&child);
+        duckdb_destroy_logical_type(&type);
+        if (!concrete) {
+            duckdb_scalar_function_set_error(info, "missing concrete list type");
+            return;
+        }
+        duckdb_list_entry *entries = duckdb_vector_get_data(vector);
+        for (idx_t i = 0; i < n; ++i) out[i] += entries[i].length;
+    }
+}
+
+static bool signatures(duckdb_connection con, duckdb_logical_type number) {
+    duckdb_type units[] = {DUCKDB_TYPE_TIMESTAMP_S, DUCKDB_TYPE_TIMESTAMP_MS, DUCKDB_TYPE_TIMESTAMP};
+    duckdb_scalar_function_set set = duckdb_create_scalar_function_set("v1_ticks");
+    bool ok = true;
+    for (idx_t i = 0; i < 3; ++i) {
+        duckdb_logical_type type = duckdb_create_logical_type(units[i]);
+        duckdb_scalar_function f = duckdb_create_scalar_function();
+        duckdb_scalar_function_set_name(f, "v1_ticks");
+        duckdb_scalar_function_add_parameter(f, type);
+        duckdb_scalar_function_set_return_type(f, number);
+        duckdb_scalar_function_set_function(f, ticks);
+        ok = ok && duckdb_add_scalar_function_to_set(set, f) == DuckDBSuccess;
+        duckdb_destroy_scalar_function(&f);
+        if (i < 2) ok = ok && scalar(con, i ? "v1_ms" : "v1_sec", number, type, ticks);
+        duckdb_destroy_logical_type(&type);
+    }
+    ok = ok && duckdb_register_scalar_function_set(con, set) == DuckDBSuccess;
+    duckdb_destroy_scalar_function_set(&set);
+    duckdb_logical_type any = duckdb_create_logical_type(DUCKDB_TYPE_ANY);
+    duckdb_logical_type lists = duckdb_create_list_type(any);
+    duckdb_scalar_function f = duckdb_create_scalar_function();
+    duckdb_scalar_function_set_name(f, "v1_list_lengths");
+    duckdb_scalar_function_add_parameter(f, number);
+    duckdb_scalar_function_set_varargs(f, lists);
+    duckdb_scalar_function_set_return_type(f, number);
+    duckdb_scalar_function_set_function(f, list_lengths);
+    ok = ok && duckdb_register_scalar_function(con, f) == DuckDBSuccess;
+    duckdb_destroy_scalar_function(&f);
+    duckdb_destroy_logical_type(&lists);
+    duckdb_destroy_logical_type(&any);
+    return ok;
+}
+
 typedef struct { int64_t total, n; } stats;
 static atomic_int live;
 
@@ -384,7 +444,7 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, s
               scalar(con, "v1_row", number, row, make_row) && scalar(con, "v1_broken", number, items, broken) &&
               scalar(con, "v1_copy", row, row, copy_rows) && scalar(con, "v1_nodes", number, number, nodes) &&
               scalar(con, "v1_casts", number, number, casts) && aggregate(con, items, number) &&
-              leaves(con) && rich_result(con, number);
+              leaves(con) && rich_result(con, number) && signatures(con, number);
     duckdb_destroy_logical_type(&map);
     duckdb_destroy_logical_type(&rows);
     duckdb_destroy_logical_type(&row);

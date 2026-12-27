@@ -13,9 +13,11 @@ struct Arguments {
     std::vector<std::string> names;
     std::vector<LogicalType> types, input_types;
     std::vector<Value> literals;
+    std::vector<std::pair<size_t, LogicalType>> constraints;
     std::vector<const Value *> defaults;
     std::vector<ib_vector> vectors;
     uint64_t constants = 0, present = 0;
+    std::vector<uint8_t> present_tail, extra;
     bool packed = false;
     ib_call empty{};
 

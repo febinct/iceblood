@@ -28,6 +28,7 @@ priv struct NativeCall {
     priv types: u64 = 0,
     priv present: u64 = 0,
     priv expressions: u64 = 0,
+    priv tail: u64 = 0,
 }
 
 @repr(C) @derive(Copy)
@@ -49,10 +50,10 @@ priv struct NativeWide {
     priv hi: i64,
 }
 
-priv const CALL_BYTES: u64 = 112 // The optional names pointer occupies the last word.
+priv const CALL_BYTES: u64 = 120
 priv const VECTOR_BYTES: u64 = 24
 priv const CALL_ERROR_BYTES: u64 = 512
-priv const FRAME_BYTES: u64 = CALL_BYTES + CALL_ERROR_BYTES
+priv const FRAME_BYTES: u64 = CALL_BYTES + CALL_ERROR_BYTES + 8 // Keep state 16-byte aligned.
 priv const MAX_VALUE_BYTES: u64 = 512 * 1024 * 1024
 
 pub fn string_slot(kind: u64) -> bool { kind is 4 | 7 | 20 || kind == JSON || kind >= NESTED }
@@ -147,6 +148,10 @@ pub fn result_word(kind: u64, bits: i64) -> i64 fails { Error } {
     }
     if kind == 14 && (bits < -2_147_483_647 || bits > 2_147_483_647) { fail .Message { what: "extension returned an out-of-range DATE" } }
     if kind == 15 && (bits < 0 || bits > 86_400_000_000) { fail .Message { what: "extension returned an out-of-range TIME" } }
+    if kind is TIMESTAMP_S | TIMESTAMP_MS && bits != std.i64.MAX && bits != 0 - std.i64.MAX {
+        let unit: i64 = if kind == TIMESTAMP_S { 1_000_000 } else { 1_000 }
+        if bits % unit != 0 { fail .Message { what: "extension returned a timestamp with excess precision" } }
+    }
     bits
 }
 
@@ -312,6 +317,14 @@ priv fn put_labels(expressions: Vec<str>, start: u64, mut frame: NativeCall) nee
     }
 }
 
+priv fn tail_bytes(n: u64) -> u64 { if n > 64 { (n - 64 + 7) / 8 * 8 } else { 0 } }
+
+priv fn put_tail(args: Vec<Column>, start: u64, mut frame: NativeCall) needs { std.Unsafe } {
+    if args.len() <= 64 { return }
+    frame.tail = start
+    for i in 64..args.len() { at<u8>(start + (i - 64)).write(args[i].argument) }
+}
+
 /// Only scalar and finalize have an output. The others return an empty column.
 priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>, extra: Vec<Shape> = [], present: u64 = 0, initializing: bool = false, expressions: Vec<str> = []) -> Column needs { CallApi, std.Unsafe } fails { Error } {
     let output: bool = room is .Some(_)
@@ -319,7 +332,8 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
     let start: u64 = if constants { FRAME_BYTES + 8 } else { FRAME_BYTES }
     let types: view Vec<Shape> = if args.len() == 0 { extra } else { args[0].supplemental }
     let labels: u64 = start + extra_size(types)?
-    let head: u64 = labels + label_bytes(expressions, args.len(), f.flags & EXPRESSION_NAMES != 0 && (f.kind == 1 || initializing))?
+    let end: u64 = labels + label_bytes(expressions, args.len(), f.flags & EXPRESSION_NAMES != 0 && (f.kind == 1 || initializing))?
+    let head: u64 = end + tail_bytes(args.len())
     let (p, cursor) = arguments(args, count, head, if output { f.result } else { 0 })?
     defer CallApi.free(at<u8>(p))
     if constants { at<u64>(p + FRAME_BYTES).write(other) }
@@ -333,6 +347,7 @@ priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: V
     }
     extra_types(types, p + start, mut frame)
     put_labels(expressions, p + labels, mut frame)
+    put_tail(args, p + end, mut frame)
     at<NativeCall>(p).write(frame)
     let status: i32 = CallApi.invoke(callback, p)
     let done: NativeCall = at<NativeCall>(p).read()
@@ -390,10 +405,13 @@ priv fn destroy_state(f: NativeFunction, state: u64) needs { CallApi, std.Unsafe
 priv fn raw_start(address: u64, args: Vec<Column>, present: u64, mask: u64, partial: bool = false, expressions: Vec<str> = []) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
     let f = at<NativeFunction>(address).read()
     if f.flags & CONSTANT_ARGUMENTS != 0 {
-        if args.len() > 64 || args.len() < 64 && mask >> args.len() != 0 { fail .Message { what: "invalid constant argument mask" } }
+        if args.len() > argument_limit(f.flags) || args.len() < 64 && mask >> args.len() != 0 { fail .Message { what: "invalid constant argument mask" } }
         if partial {
             let row: Vec<Column> = [portion(c, 0, 1) for c in args]
-            for i in 0..row.len() { if (mask >> i) & 1 == 0 { row[i].valid[0] = 0 } }
+            for i in 0..row.len() {
+                let literal = if i < 64 { (mask >> i) & 1 != 0 } else { row[i].argument & LITERAL != 0 }
+                if !literal { row[i].valid[0] = 0 }
+            }
             check_arguments(f, row, 1, present)?
             return start_state(f, row, 1, mask, present)?
         }
@@ -402,10 +420,10 @@ priv fn raw_start(address: u64, args: Vec<Column>, present: u64, mask: u64, part
     }
     let typed: bool = f.flags & (PARAMETERS | VARIADIC) != 0
     for i in 0..f.argc {
-        if at<u64>(f.args + 8 * i).read() == ANY { typed = true; break }
+        if any_parameter(at<u64>(f.args + 8 * i).read()) { typed = true; break }
     }
     if !typed { return start_state(f, [], 0)? }
-    let empty: Vec<Column> = [Column { kind: c.kind } for c in args]
+    let empty: Vec<Column> = [Column { kind: c.kind, argument: c.argument } for c in args]
     check_arguments(f, empty, 0, present)?
     if args.len() > 0 { supply(mut empty, args[0].supplemental) }
     start_state(f, empty, 0, 0, present)?

@@ -201,21 +201,48 @@ static void structures(Module &m) {
     put<uint64_t>(packed, 12);
     assert(round_trip(m, type, packed) == packed);
     record.header.id = union_id;
-    record.fields[1].first = "number";
+    record.fields[1].first = "n";
+    auto choice = read_type(m, &type);
+    assert(choice == m.shape(IB_UNION, {{"", IB_UTINYINT}, {"n", IB_INTEGER}}));
+    assert(make_type(m, choice) == type && !has_alias(type));
     assert(round_trip(m, type, packed) == packed);
     packed[1] = 2;
     rejects([&] { round_trip(m, type, packed); });
     packed[1] = 0;
     uint8_t valid = 1;
     ib_string s{packed.data(), packed.size()};
-    ib_vector args[] = {{}, {read_type(m, &type), &s, &valid}};
+    auto number = make_value(m, {choice, &s, &valid});
+    assert(render_literal(number) == "union_value(n := 12)::UNION(n INTEGER)");
+    assert(render_scalar(number) == "12");
+    ib_vector args[] = {{}, {choice, &s, &valid}};
     Value missing{sqlnull_type()};
     std::vector<const Value *> defaults{&missing, nullptr};
+    Chunk union_arg(m, args, 2, 3, 0, 2, nullptr, &defaults);
+    rejects([&] { union_arg.expand_last_struct(); });
+    args[1].type = m.shape(IB_STRUCT, {{"tag", IB_UTINYINT}, {"n", IB_INTEGER}});
     Chunk keywords(m, args, 2, 3, 0, 2, nullptr, &defaults);
     keywords.expand_last_struct();
     assert(chunk_value(keywords.chunk(), 0, 2).is_null);
     assert(chunk_value(keywords.chunk(), 1, 2).data.lo == 0);
     assert(chunk_value(keywords.chunk(), 2, 2).data.lo == 12);
+
+    auto two = m.shape(IB_UNION, {{"", IB_UTINYINT}, {"n", IB_INTEGER}, {"tag", IB_VARCHAR}});
+    auto resolved = make_type(m, two);
+    std::string text;
+    put<uint8_t>(text, 1);
+    put<uint64_t>(text, 1);
+    put<uint8_t>(text, 0);
+    put<uint8_t>(text, 1);
+    put<uint32_t>(text, 3);
+    text += "tea";
+    assert(round_trip(m, resolved, text, true) == text);
+    text[1] = 0;
+    rejects([&] { round_trip(m, resolved, text); });
+    text.resize(11);
+    text[10] = 0;
+    assert(round_trip(m, resolved, text) == text);
+    rejects([&] { m.shape(IB_UNION, {{"", IB_UTINYINT}}); });
+    rejects([&] { m.shape(IB_UNION, {{"tag", IB_UTINYINT}, {"n", IB_INTEGER}}); });
 }
 
 int main() {

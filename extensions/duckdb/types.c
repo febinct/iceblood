@@ -1,5 +1,6 @@
 // The unstable DuckDB 2.0 C API: logical types and their parameters.
 #include "types.h"
+#include "timestamp.h"
 #include "vectors.h"
 
 #include <ctype.h>
@@ -18,6 +19,7 @@ static const struct { DUCKDB_V2_LOGICAL_TYPE_ID id; const char *name; } kinds[] 
     KIND(BIGINT, BIGINT), KIND(UTINYINT, UTINYINT), KIND(USMALLINT, USMALLINT), KIND(UINTEGER, UINTEGER),
     KIND(UBIGINT, UBIGINT), KIND(FLOAT, FLOAT), KIND(DOUBLE, DOUBLE), KIND(VARCHAR, VARCHAR), KIND(BLOB, BLOB),
     KIND(DATE, DATE), KIND(TIME, TIME), KIND(TIMESTAMP, TIMESTAMP), KIND(TIMESTAMP_NS, TIMESTAMP_NS),
+    [IB_TIMESTAMP_S] = {ID(TIMESTAMP_SEC), "TIMESTAMP_S"}, KIND(TIMESTAMP_MS, TIMESTAMP_MS),
     [IB_TIMESTAMPTZ] = {ID(TIMESTAMP_TZ), "TIMESTAMP WITH TIME ZONE"},
     [IB_TIMESTAMPTZ_NS] = {ID(TIMESTAMP_TZ_NS), "TIMESTAMPTZ_NS"},
     KIND(UUID, UUID), KIND(HUGEINT, HUGEINT), KIND(UHUGEINT, UHUGEINT), KIND(INTERVAL, INTERVAL),
@@ -26,7 +28,7 @@ static const struct { DUCKDB_V2_LOGICAL_TYPE_ID id; const char *name; } kinds[] 
 #undef KIND
 
 logical *ib_leaf(uint64_t kind) {
-    if (kind >= IB_LIST && kind != IB_ANY && kind != IB_GEOMETRY &&
+    if (kind >= IB_LIST && !ib_coarse_timestamp(kind) && kind != IB_ANY && kind != IB_GEOMETRY &&
         (!ib_decimal(kind) || IB_DECIMAL((kind >> 8) & 255, kind & 255) != kind)) return NULL;
     logical *t = calloc(1, sizeof(*t));
     if (!t) return NULL;
@@ -70,7 +72,8 @@ logical *ib_composite(uint64_t kind, idx_t count, const duckdb_v2_identifier_t *
     t->count = count;
     for (idx_t i = 0; i < count; ++i) {
         logical *child = children[i];
-        if (!child || !child->kind || child->kind == IB_ANY || child->depth >= 32 || t->nodes + child->nodes > 4096) goto bad;
+        if (!child || !child->kind || (child->kind == IB_ANY && kind != IB_LIST) ||
+            child->depth >= 32 || t->nodes + child->nodes > 4096) goto bad;
         t->nodes += child->nodes;
         if (t->depth <= child->depth) t->depth = child->depth + 1;
         t->fields[i].child = ib_retain(child);
@@ -212,7 +215,7 @@ const ib_registry *ib_input_types(ib_duck_function *fn, const ib_call *call, ib_
     // scalar. The resolver's planning frame can have no extra shapes yet.
     bool dynamic = fn->resolve_types != NULL;
     for (idx_t i = 0; !dynamic && i < call->argc; ++i)
-        dynamic = fn->desc.args[i] == IB_ANY && call->args[i].type >= IB_NESTED(0) + r->count;
+        dynamic = ib_any_parameter(fn->desc.args[i]) && call->args[i].type >= IB_NESTED(0) + r->count;
     if (!dynamic) return r;
     const ib_call_with_types *args = (const ib_call_with_types *)call;
     if (!args->type_count && fn->resolve_types) return r;
@@ -224,7 +227,7 @@ const ib_registry *ib_input_types(ib_duck_function *fn, const ib_call *call, ib_
     memcpy(view->types, r->types, r->count * sizeof(*view->types));
     memcpy(view->types + r->count, args->types, args->type_count * sizeof(*view->types));
     for (idx_t i = 0; i < call->argc; ++i) {
-        if (fn->desc.args[i] == IB_ANY && has_geography(view, call->args[i].type)) {
+        if (ib_any_parameter(fn->desc.args[i]) && has_geography(view, call->args[i].type)) {
             snprintf(call->error, IB_ERROR_SIZE, "DuckDB C v2 has no native GEOGRAPHY type for ANY");
             return NULL;
         }
@@ -233,14 +236,14 @@ const ib_registry *ib_input_types(ib_duck_function *fn, const ib_call *call, ib_
 }
 
 logical *ib_argument(ib_duck_function *fn, const ib_registry *types, idx_t index, const ib_vector *arg) {
-    return fn->desc.args[index] == IB_ANY ? ib_logical(ib_duck_type(types, arg->type))
-                                         : ib_retain(fn->arguments[index]);
+    if (ib_any_parameter(fn->desc.args[index])) return ib_logical(ib_duck_type(types, arg->type));
+    return ib_retain(fn->arguments[index]);
 }
 
 type_handle ib_duck_type(const ib_registry *r, uint64_t tag) {
     logical *t = NULL;
     if (tag == IB_JSON) t = json();
-    else if ((tag && tag < IB_LIST) || ib_decimal(tag)) t = ib_leaf(tag);
+    else if ((tag && tag < IB_LIST) || ib_coarse_timestamp(tag) || ib_decimal(tag)) t = ib_leaf(tag);
     else if (tag >= IB_NESTED(0)) {
         const ib_nested_type *s = ib_registry_get(r, tag);
         if (s && s->kind == IB_GEOMETRY) {
@@ -319,7 +322,8 @@ static DUCKDB_V2_ERROR factory_create_type_from_id(factory_handle factory, DUCKD
                                                    type_handle *out, error_handle *err) {
     if (!factory || !out || (count && !values)) return ib_duck_error(err, "invalid type factory or parameters");
     uint64_t kind = 0;
-    for (size_t i = 1; i <= IB_MAP; ++i) if (kinds[i].id == id) kind = i;
+    for (size_t i = 1; i < sizeof(kinds) / sizeof(*kinds); ++i)
+        if (kinds[i].name && kinds[i].id == id) kind = i;
     logical *t = NULL;
     if (!count && id == ID(ANY)) {
         t = ib_leaf(IB_ANY);
@@ -328,7 +332,7 @@ static DUCKDB_V2_ERROR factory_create_type_from_id(factory_handle factory, DUCKD
         if (count == 1 && ib_varchar_param(values[0], &crs) &&
             (!names || !names->len || (names->ptr && ib_duck_same_identifier(*names, (duckdb_v2_str){"crs", 3}))))
             t = geometry(&crs);
-    } else if (!count && kind && kind < IB_LIST) {
+    } else if (!count && kind && (kind < IB_LIST || ib_coarse_timestamp(kind))) {
         t = ib_leaf(kind);
     } else if (id == ID(DECIMAL) && count == 2 && (!names || (!names[0].len && !names[1].len))) {
         uint8_t width, scale;
@@ -425,6 +429,8 @@ static logical *primitive(parser *p) {
     };
     for (size_t i = 0; i < sizeof(aliases) / sizeof(aliases[0]); ++i)
         if (word(p, aliases[i].name)) return ib_leaf(aliases[i].id);
+    if (word(p, "timestamp_s")) return ib_leaf(IB_TIMESTAMP_S);
+    if (word(p, "timestamp_ms")) return ib_leaf(IB_TIMESTAMP_MS);
     if (word(p, "timestamp with time zone")) return ib_leaf(IB_TIMESTAMPTZ);
     for (size_t i = 1; i < IB_LIST; ++i) if (word(p, kinds[i].name)) return ib_leaf(i);
     if (word(p, "decimal") || word(p, "numeric")) {

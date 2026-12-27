@@ -75,6 +75,22 @@ def checks(binary, bridge, library):
     run("select i as bad_scan from range(1) t(i)", error="unsupported C++ logical plan rewrite")
     run("select i as bad_filter from range(3) t(i) where i < 2::bigint", error="unsupported C++ logical plan rewrite")
 
+    # Bindings on the two sides share a column ordinal but have distinct
+    # table indexes. Changing the comparison changes the actual join.
+    run("select l.i as change_join from range(4) l(i) join range(4) r(j) on l.i = r.j order by l.i",
+        [(0,), (0,), (0,), (1,), (1,), (2,)])
+    run("select l.i as bad_join from range(4) l(i) join range(4) r(j) on l.i = r.j",
+        error="unsupported C++ logical plan rewrite")
+    run("select max(i + 1::bigint) as change_aggregate from range(4) t(i)", [(13,)])
+    run("select max(i + 1::bigint) as bad_aggregate from range(4) t(i)",
+        error="unsupported C++ logical plan rewrite")
+    run("select i as change_sort from range(6) t(i) order by i limit 2 offset 1", [(3,), (2,), (1,)])
+    run("select i as bad_sort from range(6) t(i) order by i limit 2 offset 1",
+        error="unsupported C++ logical plan rewrite")
+    run("select i is null as change_null_test from (values (null::bigint), (3::bigint)) t(i)",
+        [(False,), (True,)])
+    run("select upper(v) as change_upper from (values ('AbC')) t(v)", [("abc",)])
+
     # SQL value fallback runs only after binding real columns. An extension
     # can decline, return one expression, or veto a built-in value.
     run("select cpp_answer", [(42,)])

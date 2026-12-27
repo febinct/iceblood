@@ -1,5 +1,6 @@
 #include "bridge.h"
 #include "../packed.h"
+#include "../timestamp.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,6 +104,7 @@ static size_t width(duckdb_type type) {
     case DUCKDB_TYPE_UUID: case DUCKDB_TYPE_INTERVAL: return 16;
     case DUCKDB_TYPE_DATE: return 4;
     case DUCKDB_TYPE_TIME: case DUCKDB_TYPE_TIMESTAMP: case DUCKDB_TYPE_TIMESTAMP_TZ:
+    case DUCKDB_TYPE_TIMESTAMP_S: case DUCKDB_TYPE_TIMESTAMP_MS:
     case DUCKDB_TYPE_TIMESTAMP_NS: case DUCKDB_TYPE_TIMESTAMP_TZ_NS: return 8;
     case DUCKDB_TYPE_STRUCT: return 0;
     case DUCKDB_TYPE_LIST: case DUCKDB_TYPE_MAP: return sizeof(duckdb_list_entry);
@@ -762,7 +764,12 @@ static void get_uuid(buffer *b, idx_t i, uint8_t out[16]) {
     }
 }
 
+static bool coarse(duckdb_type type) {
+    return type == DUCKDB_TYPE_TIMESTAMP_S || type == DUCKDB_TYPE_TIMESTAMP_MS;
+}
+
 static bool put_word(buffer *b, idx_t i, uint64_t x) {
+    if (coarse(b->type)) x = ib_timestamp_ticks(ib_duck_exact_leaf(b->type), (int64_t)x);
     if (width(b->type) != 8) return put_number(b, i, (int64_t)x);
     memcpy((char *)b->data + 8 * i, &x, 8);
     return true;
@@ -827,7 +834,7 @@ static bool import_column(buffer *b, const ib_vector *in, idx_t offset, idx_t co
     const ib_string *strings = in->data;
     const int64_t *slots = in->data;
     bool decimal = ib_duck_type_id(b->logical) == DUCKDB_TYPE_DECIMAL;
-    bool direct = width(b->type) == 8 && !decimal;
+    bool direct = width(b->type) == 8 && !decimal && !coarse(b->type);
     if (direct && count) memcpy(b->data, slots + offset, count * sizeof(int64_t));
     for (idx_t i = 0; i < count; ++i) {
         idx_t row = offset + i;
@@ -849,7 +856,7 @@ static bool import_column(buffer *b, const ib_vector *in, idx_t offset, idx_t co
             memcpy((char *)b->data + 16 * i, (const char *)in->data + 16 * row, 16);
         } else if (decimal) {
             if (!put_word(b, i, ((const ib_wide *)in->data)[row].lo)) return false;
-        } else if (!put_number(b, i, slots[row])) return false;
+        } else if (!put_word(b, i, slots[row])) return false;
     }
     return true;
 }
@@ -934,6 +941,11 @@ static uint64_t get_word(buffer *b, idx_t i) {
     return x;
 }
 
+static bool timestamp_result(buffer *b, idx_t i, int64_t *micros) {
+    return ib_timestamp_micros(ib_duck_exact_leaf(b->type), (int64_t)get_word(b, i), micros) ||
+           fail("DuckDB timestamp out of range");
+}
+
 static bool pack(ib_writer *w, buffer *b, idx_t i, bool tagged) {
     if (i >= b->capacity) return fail("DuckDB child vector out of bounds");
     bool valid = is_valid(b->valid, i);
@@ -977,6 +989,10 @@ static bool pack(ib_writer *w, buffer *b, idx_t i, bool tagged) {
         memcpy(&pair, (char *)b->data + i * sizeof(pair), sizeof(pair));
         if (b->type == DUCKDB_TYPE_UHUGEINT) pair.hi ^= UINT64_C(1) << 63;
         return ib_write_u64(w, pair.lo) && ib_write_u64(w, pair.hi);
+    }
+    if (coarse(b->type)) {
+        int64_t micros;
+        return timestamp_result(b, i, &micros) && ib_write_u64(w, micros);
     }
     return ib_write_u64(w, get_word(b, i)) && (b->type != DUCKDB_TYPE_UBIGINT || ib_write_u64(w, 0));
 }
@@ -1051,7 +1067,7 @@ static bool store_column(ib_call *call, buffer *b, ib_vector *out, idx_t start, 
     if (b->children) return store_nested(call, b, out, start, offset, count);
     if (variable(b->type)) return store_strings(call, b, (ib_string *)out->data + offset, start, count);
     bool decimal = ib_duck_type_id(b->logical) == DUCKDB_TYPE_DECIMAL;
-    if (width(b->type) == 8 && !decimal) {
+    if (width(b->type) == 8 && !decimal && !coarse(b->type)) {
         if (count) memcpy((int64_t *)out->data + offset, (int64_t *)b->data + start, count * 8);
         return true;
     }
@@ -1071,6 +1087,8 @@ static bool store_column(ib_call *call, buffer *b, ib_vector *out, idx_t start, 
         } else if (decimal) {
             uint64_t x = get_word(b, src);
             ((ib_wide *)out->data)[row] = (ib_wide){x, (int64_t)x < 0 ? UINT64_MAX : 0};
+        } else if (coarse(b->type)) {
+            if (!timestamp_result(b, src, (int64_t *)out->data + row)) return false;
         } else ((int64_t *)out->data)[row] = get_number(b, src);
     }
     return !ib_duck_failed();

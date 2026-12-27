@@ -30,12 +30,16 @@ def scalars(run):
 
 
 def leaves(run):
+    run("select typeof(duck_plus_millis(x)) as t, epoch_us(duck_plus_millis(x)) as us "
+        "from (values ('1969-12-31 23:59:58'::timestamp_s), (null), ('1970-01-01 00:00:04'::timestamp_s)) t(x) "
+        "order by x nulls last", [("TIMESTAMP_MS", -1877000), ("TIMESTAMP_MS", 4123000), ("TIMESTAMP_MS", None)])
     fields = {
         "t": "(-128)::tinyint", "d4": "'-123.4'::decimal(4,1)", "d9": "'1234567.89'::decimal(9,2)",
         "d18": "'-123456789012345.678'::decimal(18,3)", "d38": "'18446744073709551617'::decimal(38,0)",
         "u": "'00112233-4455-6677-8899-aabbccddeeff'::uuid", "iv": "interval '3 months -2 days -10 microseconds'",
         "w": f"'{2**128 - 1}'::uhugeint", "h": f"'{-2**100}'::hugeint", "b": "unhex('00ff00112233445566778899abcdef')",
         "ts": "'1969-12-31 23:59:59.999999999'::timestamp_ns", "f": "2.5::float", "x": f"'{2**64 - 1}'::ubigint",
+        "seconds": "'1969-12-31 23:59:58'::timestamp_s", "millis": "'1970-01-01 00:00:01.250'::timestamp_ms",
     }
     row = "{" + ", ".join(f"'{k}': {v}" for k, v in fields.items()) + "}"
     same = ", ".join(f'r."{k}" = {v} as same_{k}' for k, v in fields.items())

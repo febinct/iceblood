@@ -88,7 +88,7 @@ def checks(binary, bridge, root):
                          "private_functions.cpp_hidden(i) as e, cpp_direct(i) as f "
                          "from range(2) t(i) order by i",
                          [(1, 2, 3, 3, 4, 5), (2, 3, 4, 4, 5, 6)])
-        assert "extension profiling is disabled" in result.stderr, result.stderr
+        assert "DuckDB partial:" not in result.stderr, result.stderr
         assert result.stderr.count("released direct function") == 1, result.stderr
         schemas("select cpp_hidden(1::bigint)", error="there is no function cpp_hidden")
         schemas("select cpp_create_late(1::bigint)", error="read-only outside system registration")
@@ -122,6 +122,15 @@ def checks(binary, bridge, root):
             "select cpp_producer(i) as a, cpp_consumer(i) as b from range(3) t(i) order by i",
             [(7, 21), (8, 24), (9, 27)])
         lifecycle(loaded, "cppconsumer")
+        assert "DuckDB partial: cpphooks (dependency of cppconsumer): cpp_missing_window:" in loaded.stderr, loaded.stderr
+        grouped = run(hooks, consumer)
+        grouped("select abs(-8) as builtin, cpphooks.abs(-8) as supplied, cpp_producer() as added",
+                [(8, -1, 42)])
+        grouped("select function_name, extension_name, len(parameters) as n from duckdb_functions() "
+                "where extension_name in ('cppconsumer', 'cpphooks') and "
+                "function_name in ('abs', 'cpp_consumer', 'cpp_producer') order by function_name, n",
+                [("abs", "cpphooks", 1), ("cpp_consumer", "cppconsumer", 1),
+                 ("cpp_producer", "cppconsumer", 0), ("cpp_producer", "cpphooks", 1)])
         # The package ignores the private query failure and returns a value.
         # The worker must reject that result, then serve the next statement.
         recovered = script(binary, f"{bridge}={hooks};{consumer}", [
@@ -129,5 +138,16 @@ def checks(binary, bridge, root):
             "select cpp_consumer(i) as id from range(1) t(i)",
         ], [(21,)], error="private DuckDB query execution is unsupported")
         lifecycle(recovered, "cppconsumer", recovery=True)
+        direct = script(binary, f"{bridge}={hooks};{consumer}", [
+            "create temp table private_items as select 7::bigint as n",
+            "select cpp_consumer(i - 44) as id from range(1) t(i)",
+            "update private_items set n = 9",
+            "select cpp_consumer(i - 44) as id from range(1) t(i)",
+            "attach ':memory:' as private_aux",
+            "select cpp_consumer(i - 45) as id from range(1) t(i)",
+            "select current_database() as id",
+        ], [(42,), (48,), (3,), ("private_aux",)])
+        assert "private DuckDB query execution" not in direct.stderr, direct.stderr
+        lifecycle(direct, "cppconsumer")
         retained = run(hooks, consumer)("select cpp_producer(-42::bigint)", [(-35,)])
         lifecycle(retained, "cppconsumer", retained=True)

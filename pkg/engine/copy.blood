@@ -372,7 +372,10 @@ priv fn copy_files(j: Job, given: sql.CopyTo, mut lake: Lake, pool: objstore.Poo
     let c: sql.CopyTo = with_target(given, j.text, j.known, mut lake, pool)?
     check_external_path(lake, c.to)?
     let p: CopyPlan = copy_plan(c, j.text, lake.extensions)?
+    if p.native is .Some(_) { rewrite_copy_plan(j, mut c, mut p, mut lake, pool)? }
     if p.native is .Some(address) { return copy_to_extension(j, c, address, mut lake, pool)? }
+    let provider = stream_provider(filesystem_hooks(lake), c.to, lake.lockdown) catch { e => fail located(j.text, e) }
+    if provider is .Some(_) && p.many() { fail said("an extension filesystem stream accepts only a single output file") }
     let q: Prepared = prepare_query(c.query, j.text, j.known, mut lake, pool, scan.ScanOptions {}, p.text is .None)?
     // As the query has them, not as texts of a given format.
     let columns: Option<str> = if p.types_back { .Some(columns_told(q.statement)) } else { .None }
@@ -385,7 +388,7 @@ priv fn copy_files(j: Job, given: sql.CopyTo, mut lake: Lake, pool: objstore.Poo
     if width == 0 { fail said("every column is in PARTITION_BY, so that none is left to write. WRITE_PARTITION_COLUMNS writes those too") }
     p.check_shredded(q.statement, width)?
     q.statement.by_number = .Some([q.statement.output[i] for i in parts])
-    let to: str = if objstore.is_local(c.to) { objstore.slashed(c.to) } else { objstore.target(c.to) }
+    let to: str = if provider is .Some(_) { c.to.clone() } else if objstore.is_local(c.to) { objstore.slashed(c.to) } else { objstore.target(c.to) }
     let there: Vec<str> = []
     if p.many() {
         while to.len() > 1 && to.ends_with("/") { to = to[0..to.len() - 1].clone() }
@@ -394,7 +397,7 @@ priv fn copy_files(j: Job, given: sql.CopyTo, mut lake: Lake, pool: objstore.Poo
     let at: str = whole_path(to)?
     if there.any(|u: str| -> bool { u.contains(".metadata.json") }) { lake.check_frozen(at, true, pool)? } else { lake.check_target(at, p.many(), pool)? }
     let source: Map<u64, tabular.Field> = origins(q)
-    let w = Copying { plan: p, to: move to, parts: move parts, workers: std.num.max(j.limits.scan.workers, 1), pieces: false, memory: j.limits.memory, there: there.clone() }
+    let w = Copying { plan: p, stream: provider is .Some(_), to: move to, parts: move parts, workers: std.num.max(j.limits.scan.workers, 1), pieces: false, memory: j.limits.memory, there: there.clone() }
     w.sorted = filed_order(q.statement, width, true)
     let n: u64 = 0
     // Files that the query may be reading are only replaced once it is done.
@@ -405,6 +408,14 @@ priv fn copy_files(j: Job, given: sql.CopyTo, mut lake: Lake, pool: objstore.Poo
         // A file that was there before may still be whole.
         if w.plan.many() { pool.remove_all([u.clone() for u in w.sent if !there.contains(u)]) ?? () }
         fail e.clone()
+    }
+    // The writer can restart after a failed type estimate. Only send a
+    // non-rewindable output once the final attempt and its query succeeded.
+    if move provider is .Some(fs) && w.ready.len() > 0 {
+        go_on(pool)?
+        if w.ready.len() != 1 { fail said("an extension filesystem stream accepts only a single output file") }
+        write_stream(fs, c.to, w.ready[0].1)?
+        w.sent.push(c.to.clone())
     }
     pool.keep_finished() catch { e => fail store_failed(e) }
     if w.plan.conflict == .Replace {
@@ -1099,6 +1110,7 @@ priv struct OpenFile {
 /// Files being written from rows that come in pieces.
 priv struct Copying {
     priv plan: CopyPlan,
+    priv stream: bool = false,
     priv to: str,
     /// Columns with a directory for each of their values.
     priv parts: Vec<u64>,
@@ -1276,6 +1288,10 @@ priv fn Copying.file_for(mut w: Copying, dir: str, s: Vec<pqwrite.Schema>, pool:
 priv fn Copying.trim(mut w: Copying, s: Vec<pqwrite.Schema>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
     let held: u64 = 0
     for o in w.open { held += o.held() }
+    if w.stream {
+        if held > STREAM_LIMIT { fail said("extension filesystem output exceeds 32 MiB") }
+        return
+    }
     let most_held: u64 = std.num.min(SEND_BYTES, w.memory / 8)
     if held <= most_held { return }
     let local: bool = objstore.is_local(w.to)
@@ -1366,7 +1382,7 @@ priv fn Copying.note_sent(mut w: Copying, url: str, pool: objstore.Pool) {
 priv fn go_on(pool: objstore.Pool) fails { Error } { if pool.stopped() { fail .Scan { error: .Cancelled } } }
 
 priv fn Copying.send(mut w: Copying, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
-    if w.ready.len() == 0 { return }
+    if w.stream || w.ready.len() == 0 { return }
     go_on(pool)?
     for k in 0..w.ready.len() { w.note_sent(w.ready[k].0.clone(), pool) }
     w.waiting = 0

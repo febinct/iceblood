@@ -90,8 +90,8 @@ struct Format {
 
     bool ordinary() const { return local && sink && combine; }
 
-    const char *write_error() const {
-        if (plan) return nullptr;
+    const char *write_error() const { return plan ? nullptr : writer_error(); }
+    const char *writer_error() const {
         if (bool(prepare) != bool(flush)) return "incomplete C++ COPY TO prepare/flush pair";
         if (bind && global && finalize && (prepare || ordinary())) return nullptr;
         return "missing C++ COPY TO callbacks";

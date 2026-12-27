@@ -276,8 +276,8 @@ void variadic_parameters() {
     Pair p;
     const uint64_t types[]{IB_INTEGER, IB_DOUBLE, IB_VARCHAR};
     const char *names[]{"first", nullptr, "label"};
-    ib_table_with_options params{{2, names, &p, 4}, 4};
-    ib_function fn{"test", IB_SCALAR, 3, types, IB_INTEGER, IB_PARAMETERS | IB_VARIADIC | IB_CONSTANT_ARGUMENTS,
+    ib_wide_parameters params{{{2, names, &p, 4}, 4}, nullptr, 0};
+    ib_function fn{"test", IB_SCALAR, 3, types, IB_INTEGER, IB_PARAMETERS | IB_VARIADIC | IB_CONSTANT_ARGUMENTS | IB_WIDE_ARGS,
                    &params, [](ib_call *) -> int32_t { return 1; }, 0, nullptr, nullptr, nullptr, nullptr, nullptr};
     ib_extension module{IB_ABI_V1, sizeof(module), "test", "1", 1, &fn, nullptr, nullptr};
     send_load(p.fd[0], {}, &module);
@@ -289,19 +289,34 @@ void variadic_parameters() {
     const auto &f = decoded.base.functions[0];
     auto &params_out = *static_cast<const ib_table_with_options *>(f.user);
     assert(params_out.options == 4 && !params_out.base.user && !std::strcmp(params_out.base.names[2], "label"));
-    for (size_t n : {2, 4, 64}) {
+    for (size_t n : {2, 4, 64, 65, 130}) {
         std::vector<ib_field> columns(n, {nullptr, IB_DOUBLE});
         columns.front().type = IB_INTEGER;
         columns.back().type = IB_VARCHAR;
         auto args = storage.allocate(columns.data(), n, 1);
         Request call{Op::Scalar, 0, 0, 1, 1, n, args};
-        call.present = (uint64_t{1} << (n - 1)) - 1;
+        call.present = n > 64 ? UINT64_MAX : (uint64_t{1} << (n - 1)) - 1;
+        std::vector<uint8_t> tail;
+        if (n > 64) {
+            tail.resize(n - 64, IB_SUPPLIED);
+            tail.back() = IB_LITERAL;
+            call.tail = tail.data();
+        }
         send_request(p.fd[0], call);
         Request r;
         Storage frame;
         if (!receive_request(p.fd[1], r, frame)) throw std::runtime_error("unexpected EOF");
         validate_arguments(r, f, decoded.base);
         assert(r.other == 1 && r.present == call.present);
+        if (n > 64) {
+            assert(!std::memcmp(r.tail, tail.data(), tail.size()));
+            tail.back() = 4;
+            rejects([&] { validate_arguments(call, f, decoded.base); });
+            tail.back() = IB_LITERAL;
+            r.tail = nullptr;
+            rejects([&] { validate_arguments(r, f, decoded.base); });
+            r.tail = tail.data();
+        }
         r.present &= ~uint64_t{1};
         rejects([&] { validate_arguments(r, f, decoded.base); });
         r.present = call.present;
@@ -415,6 +430,16 @@ void supplemental() {
     shape.kind = IB_GEOMETRY;
     child.type = IB_BLOB;
     rejects([&] { validate_arguments(r, fn, module.base); }); // missing CRS field name
+    ib_field members[]{{"", IB_UTINYINT}, {"tag", IB_INTEGER}};
+    shape = {IB_UNION, 2, members};
+    validate_arguments(r, fn, module.base);
+    members[0].name = "tag";
+    rejects([&] { validate_arguments(r, fn, module.base); });
+    members[0] = {"", IB_BIGINT};
+    rejects([&] { validate_arguments(r, fn, module.base); });
+    members[0].type = IB_UTINYINT;
+    members[1].name = "";
+    rejects([&] { validate_arguments(r, fn, module.base); });
     std::vector<ib_field> links(32);
     std::vector<ib_nested_type> lists(32);
     for (size_t i = 0; i < lists.size(); ++i) {
@@ -477,6 +502,39 @@ void catalogs() {
     rejects([&] { encode(request); });
     request.catalog.assign("live\0", 5);
     rejects([&] { encode(request); });
+
+    // The host descriptor can predate catalog(), and an oversized
+    // response must leave the channel usable for the next request.
+    std::thread worker([&] {
+        QueryScope scope(p.fd[1]);
+        auto &api = *query_host();
+        char names[6]{};
+        for (auto expected : {0, -1, 1}) {
+            if (api.catalog(api.user, names, sizeof(names)) != expected)
+                throw std::logic_error("wrong catalog status");
+            send_reply(p.fd[1], {});
+        }
+        assert(!std::memcmp(names, "live\0", sizeof(names)));
+    });
+    host.size = offsetof(ib_host, catalog);
+    Reply reply;
+    Storage first, second, third;
+    receive_reply(p.fd[0], reply, first, &host);
+    host.size = sizeof(host);
+    receive_reply(p.fd[0], reply, second, &host);
+    list.assign("live\0\0", 6);
+    receive_reply(p.fd[0], reply, third, &host);
+    worker.join();
+}
+
+void check_inactive_host(const ib_host &copy) {
+    ib_query_result result{};
+    char error[IB_ERROR_SIZE]{};
+    char names[16]{};
+    if (query_host() || copy.catalog(copy.user, names, sizeof(names)) ||
+        copy.query(copy.user, "empty", 5, &result, error) || result.release ||
+        std::strcmp(error, "host SQL unavailable"))
+        throw std::logic_error("host callback escaped its worker request");
 }
 
 void queries() {
@@ -485,6 +543,15 @@ void queries() {
     ib_host host{};
     host.size = sizeof(host);
     host.user = &releases;
+    host.catalog = [](void *user, char *out, uint64_t capacity) -> int32_t {
+        const char startup[] = "initial\0";
+        const char live[] = "live\0warehouse\0";
+        bool loaded = *static_cast<int *>(user) > 0;
+        size_t size = loaded ? sizeof(live) : sizeof(startup);
+        if (size > capacity) return -1;
+        std::memcpy(out, loaded ? live : startup, size);
+        return 1;
+    };
     host.query = [](void *user, const char *sql, uint64_t length, ib_query_result *out, char *error) -> int32_t {
         assert(!out->owner && !out->release && !out->columns);
         out->owner = user;
@@ -517,7 +584,9 @@ void queries() {
         {
             QueryScope scope(fd);
             assert(has_query_host() && catalog().empty());
+            assert(read_catalog(*query_host()) == "initial");
             query("empty", result);
+            assert(read_catalog(*query_host()) == std::string("live\0warehouse", 14));
             assert(result.schema.count == 2 && !result.count && result.columns[0].type == IB_BIGINT);
             result.release(result.owner);
             ib_function fn{};
@@ -529,9 +598,26 @@ void queries() {
         if (!receive_request(fd, request, storage)) throw std::runtime_error("unexpected EOF");
         assert(request.op == Op::Init && request.argc == 2 && !request.count);
         assert(request.args[0].type == IB_INTEGER && request.args[1].type == IB_JSON);
+        ib_host copy{};
         {
             QueryScope scope(fd, request.catalog);
             assert(catalog() == std::string("live\0warehouse", 14));
+            copy = *query_host();
+            assert(copy.size == sizeof(copy) && read_catalog(copy) == catalog());
+            char short_names[15]{};
+            assert(copy.catalog(copy.user, short_names, sizeof(short_names)) == -1);
+            std::thread background([&] { check_inactive_host(copy); });
+            background.join();
+            ib_query_result borrowed{};
+            char error[IB_ERROR_SIZE]{};
+            if (copy.query(copy.user, "x", UINT64_MAX, &borrowed, error) || !std::strstr(error, "1 MiB") ||
+                copy.query(copy.user, "x\0y", 3, &borrowed, error) || !std::strstr(error, "NUL") ||
+                copy.query(copy.user, "bad", 3, &borrowed, error) || std::strcmp(error, "host SQL error") ||
+                !copy.query(copy.user, "empty!", 5, &borrowed, error) || *error || !borrowed.release)
+                throw std::logic_error("bad native host response");
+            if (copy.query(copy.user, "empty", 5, &borrowed, error) || !borrowed.release)
+                throw std::logic_error("overwrote an owned host response");
+            borrowed.release(borrowed.owner);
             ib_query_result failed{};
             rejects([&] { query(std::string(1048577, 'x'), failed); });
             rejects([&] { query(std::string("bad\0sql", 7), failed); });
@@ -554,6 +640,7 @@ void queries() {
             rows.release(rows.owner);
         }
         assert(!has_query_host() && catalog().empty());
+        check_inactive_host(copy);
         send_reply(fd, Reply{{}, 123});
     });
     Storage load;
@@ -568,7 +655,7 @@ void queries() {
     Reply reply;
     receive_reply(p.fd[0], reply, storage, &host);
     worker.join();
-    assert(releases == 4 && reply.error.empty() && reply.handle == 123);
+    assert(releases == 6 && reply.error.empty() && reply.handle == 123);
 }
 
 void prepared() {
@@ -625,6 +712,11 @@ void prepared() {
         int64_t number = 0;
         ib_string blob{"a\0b", 3};
         ib_vector args[]{{IB_BLOB, &blob, &valid}, {IB_INTEGER, &number, &null}};
+        auto api = query_host();
+        char error[IB_ERROR_SIZE]{};
+        if (api->extract(api->user, "select ?", 8, &out, error) ||
+            std::strcmp(error, "host SQL extraction unavailable"))
+            throw std::logic_error("missing extraction did not propagate");
         if (extract("select ?, ?", out)) throw std::logic_error("short host advertised SQL extraction");
         rejects([&] { query_params("select ?, ?", 2, args, true, out); });
         send_reply(p.fd[1], {});
@@ -638,6 +730,10 @@ void prepared() {
         assert(out.count == 1 && out.schema.count == 3 && *static_cast<uint64_t *>(out.columns[1].data) == 2);
         out.release(out.owner);
         out = {};
+        valid = 2;
+        if (api->query_params(api->user, "select ?, ?", 11, 2, args, &out, error) || !*error || out.release)
+            throw std::logic_error("invalid host parameter accepted");
+        valid = 0;
         rejects([&] { query_params("select ?", 65536, args, false, out); });
         rejects([&] { query_params("select ?", 1, nullptr, true, out); });
         rejects([&] { query_params(std::string("x\0y", 3), 2, args, false, out); });

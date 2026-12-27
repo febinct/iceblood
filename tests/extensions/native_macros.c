@@ -5,6 +5,16 @@ static int32_t list(ib_call *call) {
     static const char definitions[] =
         "CREATE MACRO \"M_Add\"(\"n\", \"extra\" := 5) AS (\"n\" + \"extra\")\0"
         "CREATE MACRO m_multi() AS ('a;b'), (a BIGINT, b BIGINT) AS (a * b)\0"
+        "CREATE MACRO 選択(wanted) AS TABLE (SELECT COLUMNS(list_filter(*, (lambda c: c = wanted))) "
+        "FROM (VALUES (41,42)) t(x,y))\0"
+        "CREATE MACRO m_read(path) AS TABLE (SELECT v, filename FROM read_json(path, "
+        "filename := true, (maximum_object_size = 1000000000)))\0"
+        "CREATE MACRO m_add_system(n) AS (\"system\".main.m_add(n))\0"
+        "CREATE MACRO m_select_names(src, keep, other := NULL) AS TABLE (SELECT "
+        "COLUMNS(list_filter(*, (lambda c: list_contains(keep, c)))) "
+        "FROM query_table(CAST(coalesce(other, src) AS VARCHAR)))\0"
+        "CREATE MACRO m_quoted(n) AS TABLE (SELECT * FROM query('SELECT 42 AS \"' || "
+        "replace(n, '\"', '\"\"') || '\"'))\0"
         "CREATE MACRO m_cycle() AS m_cycle()\0"
         "CREATE MACRO m_add(n) AS TABLE (SELECT m_add(i) AS v FROM range(n) t(i))";
     static const char conflicts[] =

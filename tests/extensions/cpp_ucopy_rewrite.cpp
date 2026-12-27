@@ -34,7 +34,7 @@ struct Declaration {
     std::string extension = "rec";
     std::shared_ptr<void> data;
 };
-enum class Mode { write, redirect, expression, nested, other_query, wrong_option, wrong_result, empty, clone };
+enum class Mode { write, builtin, bad_key, redirect, expression, nested, other_query, wrong_option, wrong_result, empty, clone };
 unsigned expressions_destroyed;
 struct Path {
     virtual ~Path() { ++expressions_destroyed; }
@@ -58,6 +58,16 @@ Bound plan(void *binder, void *stmt) {
     if (mode == Mode::other_query) at<uint8_t>(at<void *>(info, 240), 8) = 1;
     if (mode != Mode::nested) at<std::string>(info, 48) = "RECORDS";
     auto &opts = at<Options>(info, 184);
+    if (mode == Mode::builtin || mode == Mode::bad_key) {
+        at<std::string>(info, 48) = "CSV";
+        assert(opts.at("flag").front().type.id() == 10);
+        assert(opts.at("label").front().bytes() == std::string("a:\n\0", 4));
+        assert(opts.at("big").front().type.id() == 14);
+        assert(opts.at("fraction").front().type.id() == 21);
+        assert(opts.at("exponent").front().type.id() == 23);
+        if (mode == Mode::bad_key) opts["evil\nheader"] = {opts.at("flag").front()};
+        return bind_statement(binder, copied.get());
+    }
     auto value = opts.at("label").front();
     opts.clear();
     opts[mode == Mode::wrong_option ? "unknown" : "tag"] = {value};
@@ -127,6 +137,55 @@ void entry(void *loader) {
     assert(capture_copy(module, 29, "dispatch", &source));
     assert(capture_copy(module, 29, "records", &writer));
 }
+void hook(Module &m, const std::string &path) {
+    auto found = std::find_if(m.functions.begin(), m.functions.end(),
+                              [](auto &f) { return f->desc.kind == IB_HOOK && f->name == "copy"; });
+    assert(found != m.functions.end());
+    auto &fn = (*found)->desc;
+    auto invoke = [&](std::string name, std::string destination, std::string options,
+                      bool success) -> std::optional<std::string> {
+        uint8_t present = 1, valid = 0;
+        ib_string strings[] = {{name.data(), name.size()}, {destination.data(), destination.size()},
+                               {options.data(), options.size()}};
+        ib_vector args[] = {{IB_VARCHAR, strings, &present}, {IB_VARCHAR, strings + 1, &present},
+                            {IB_VARCHAR, strings + 2, &present}};
+        ib_string out{};
+        ib_vector output{IB_VARCHAR, &out, &valid};
+        char error[IB_ERROR_SIZE]{};
+        ib_call call{};
+        call.user = fn.user;
+        call.error = error;
+        call.count = 1;
+        call.argc = 3;
+        call.args = args;
+        call.out = &output;
+        assert(bool(fn.scalar(&call)) == success);
+        if (!success) assert(*error);
+        if (!valid) return {};
+        std::string result(out.data, out.size);
+        call.release(call.owner);
+        return result;
+    };
+    const char *options = "\nlabel:s:613a0a00\nflag:b:false\nbig:n:5000000000\nfraction:n:-1234567890123456.001\nexponent:n:4e-2";
+    mode = Mode::builtin;
+    assert(!invoke("records", path, "", true));
+    assert(invoke("DISPATCH", path, options, true) ==
+           "csv\nbig:n:5000000000\nexponent:n:0.04\nflag:b:false\nfraction:n:-1234567890123456.001\nlabel:s:613a0a00");
+    assert(!invoke("dispatch", "s3://bucket/target", options, false));
+    assert(!invoke("dispatch", "-", options, false));
+    assert(symlink("missing", path.c_str()) == 0);
+    assert(!invoke("dispatch", path, options, false));
+    assert(unlink(path.c_str()) == 0);
+    for (auto input : {"\na:s:f", "\nx:s:gt", "\nflag:b:yes", "\nx:n:1e", "\nx:n:1;select 1", "\nx:n:1\nX:n:2",
+                       "\nformat:s:00", "\na:q:1", "invalid", "\na:n:."})
+        assert(!invoke("dispatch", path, input, false));
+    mode = Mode::bad_key;
+    assert(!invoke("dispatch", path, options, false));
+    mode = Mode::redirect;
+    assert(!invoke("dispatch", path, "\nlabel:s:", false));
+    assert(!binds && !std::filesystem::exists(path));
+}
+
 void check(const std::string &version) {
     Module m;
     m.name = "copy_rewrite";
@@ -153,6 +212,7 @@ void check(const std::string &version) {
     call.error = error;
     binds = 0;
     expressions_destroyed = 0;
+    hook(m, file);
     for (auto fail : {Mode::redirect, Mode::expression, Mode::nested, Mode::other_query, Mode::wrong_option,
                       Mode::wrong_result, Mode::empty, Mode::clone}) {
         mode = fail;

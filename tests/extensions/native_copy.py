@@ -86,6 +86,22 @@ def run_checks(binary, path, root):
         lifecycle(configured(mode)("select 1", error=error), 0, 0, 0, updates=0)
     lifecycle(run("select native_records()", error="no function native_records"), 0, 0, 0, updates=0)
 
+    # The extension still receives its own bytes in both directions. Bare
+    # FORMAT parquet keeps the built-in writer and never enters the callback.
+    configured("builtin")("select 1", error="COPY format parquet conflicts with a built-in")
+    qualified = configured("qualified")
+    fixture = target("owned.bin")
+    bare = target("builtin.parquet")
+    row = "select 7::bigint as id, 'abc' as label"
+    lifecycle(qualified(f"copy ({row}) to {bare} (format parquet)", [(1,)]), 0, 0, 0)
+    assert (root / "builtin.parquet").read_bytes()[:4] == b"PAR1"
+    lifecycle(qualified(f"copy ({row}) to {fixture} (format 'codec.parquet')", [(1,)]))
+    assert (root / "owned.bin").read_bytes() == struct.pack("=qB", 7, 3) + b"abc"
+    lifecycle(script(binary, f"{path}=qualified", [
+        "create temp table owned(id bigint, label varchar)",
+        f"copy owned from {fixture} (format 'codec.parquet')", "select * from owned",
+    ], [(7, "abc")]))
+
     n = 8193
     source = ("select i as id, case i % 4 when 0 then null when 1 then '' when 2 then 'café' "
               f"else 'a' || chr(0) || 'b' end as label from range({n}) t(i) order by i")
@@ -106,6 +122,38 @@ def run_checks(binary, path, root):
         expected.extend(label or b"")
     if lifecycle(written) < 2 or (root / "rows 'n labels.bin").read_bytes() != expected:
         raise AssertionError(f"wrong COPY output or no batch split\n{written.stderr}")
+
+    rewrite = configured("rewrite")
+    args = "(format rewrite_records, label 'café', delta -4, active false, flag)"
+    rebound = rewrite(f"{export} {target('rebound')} {args}", [(n,)])
+    if lifecycle(rebound) < 2 or (root / "rebound").read_bytes() != expected:
+        raise AssertionError(f"wrong rebound COPY output or no batch split\n{rebound.stderr}")
+    ordered = ("select (i % 2051)::bigint as id, case when i < 2051 then 'a' else 'b' end as label "
+               "from range(4102) t(i) order by i desc limit 4101")
+    order_options = options.replace("'NaTiVe_ReCoRdS'", "rewrite_records")
+    sorted_rows = rewrite(f"copy ({ordered}) to {target('ordered')} {order_options}", [(4101,)])
+    wanted = b"".join(struct.pack("=qBc", i, 1, label) for i in range(2051)
+                      for label in (b"a", b"b") if i or label == b"b")
+    if lifecycle(sorted_rows) < 2 or (root / "ordered").read_bytes() != wanted:
+        raise AssertionError(f"rewritten COPY lost the original LIMIT or global key order\n{sorted_rows.stderr}")
+
+    simple = "copy (select 7 as i, 'café' as label) to"
+    text = f"{simple} {target('text')} (format rewrite_records, text_file)"
+    lifecycle(rewrite(text, [(1,)]), 0, 0, 0, updates=0)
+    if (root / "text").read_bytes() != "7|café\n".encode():
+        raise AssertionError("rewritten CSV changed the query, destination or options")
+
+    for flag, error in [("cycle", "recursive extension COPY TO rewrite"),
+                        ("duplicate", "invalid extension COPY TO rewrite"),
+                        ("several", "must keep one destination"),
+                        ("shape", "must keep one destination"),
+                        ("reject", "rejected copy rewrite")]:
+        stmt = f"{simple} {target('rejected')} (format rewrite_records, {flag})"
+        lifecycle(rewrite(stmt, error=error), 0, 0, 0, updates=0)
+        if (root / "rejected").exists():
+            raise AssertionError(f"rejected COPY rewrite published output: {flag}")
+    # Even a rewrite to a built-in writer must obey the native COPY gate.
+    lifecycle(rewrite(f"begin transaction read only; {text}", error="read-only"), 0, 0, 0, updates=0)
 
     # Request the fields in file order against a differently ordered table.
     columns = "create temp table items(label varchar, extra bigint, id bigint)"

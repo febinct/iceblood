@@ -1,0 +1,138 @@
+/// COPY TO binders can rebind the same query to another file writer.
+/// Exchange only format and typed scalar options. The destination and
+/// source stay in the original statement, including its bound parameters.
+namespace engine
+
+priv fn copy_rewrite_payload(j: Job, options: Vec<sql.CopyOption>) -> str fails { Error } {
+    let args = sql.copy_arguments(options) catch { sql.SyntaxError { at, what } => fail syntax_error(j.text, at, what) }
+    if args.len() > 4096 { fail said("too many COPY rewrite options") }
+    let left = std.num.min(j.limits.memory / 5, 64 * 1024 * 1024)
+    let parts: Vec<str> = []
+    for (name, arg) in args {
+        if name.len() > 4095 || !extension.identifier(name) { fail said("invalid COPY rewrite option name") }
+        result_room(mut left, 128 + name.len())?
+        let value: str = match arg {
+            .Bool(b) => "b:$b",
+            .Number { text } => { result_room(mut left, text.len())?; "n:$text" }
+            .Negate(.Number { text }) => { result_room(mut left, text.len())?; "n:-$text" }
+            .Text { value } => {
+                result_room(mut left, 2 * value.len())?
+                "s:${objstore.hex(std.bytes.of_str(value))}"
+            }
+            _ => fail said("COPY option $name needs a scalar value"),
+        }
+        parts.push("\n$name:$value")
+    }
+    std.text.join(parts, "")
+}
+
+priv fn bad_copy_rewrite() -> Error { said("invalid extension COPY TO rewrite") }
+
+priv fn rewritten_copy_option(line: str) -> sql.CopyOption fails { Error } {
+    let i: u64 = line.find(":") ?? fail bad_copy_rewrite()
+    if i > 4095 || i + 3 > line.len() || line.byte(i + 2) != ':' || !extension.identifier(line[0..i]) { fail bad_copy_rewrite() }
+    let name: str = std.text.ascii_lower_str(line[0..i].clone())
+    let raw: str = line[i + 3..].clone()
+    let (form, value): (sql.CopyForm, str) = match line.byte(i + 1) {
+        's' => {
+            let bytes: Vec<u8> = []
+            if raw.len() % 2 != 0 { fail bad_copy_rewrite() }
+            bytes.push_hex_decoded(raw) catch { _ => fail bad_copy_rewrite() }
+            let text = std.text.from_utf8(bytes) catch { _ => fail bad_copy_rewrite() }
+            (.Text, move text)
+        }
+        'b' if raw is "true" | "false" => (.Flag, move raw),
+        'n' => {
+            // Require exactly one numeric literal, preserving decimal scale
+            // and integer width through the destination's normal binder.
+            if raw.len() > 4096 { fail bad_copy_rewrite() }
+            let start: u64 = if raw.starts_with("-") { 1 } else { 0 }
+            let magnitude: view str = raw[start..]
+            let tokens = sql.statement_tokens(magnitude) catch { _ => fail bad_copy_rewrite() }
+            if tokens.len() != 1 || tokens[0].0 != 3 || tokens[0].1 != magnitude { fail bad_copy_rewrite() }
+            (.Number, raw.replace("_", ""))
+        }
+        _ => fail bad_copy_rewrite(),
+    }
+    sql.CopyOption { name: move name, values: [move value], form, keys: [], at: 0 }
+}
+
+priv fn rewritten_copy_options(reply: str, memory: u64) -> Vec<sql.CopyOption> fails { Error } {
+    let left = std.num.min(memory / 5, 64 * 1024 * 1024)
+    result_room(mut left, reply.len())?
+    let end = reply.find("\n") ?? reply.len()
+    if end > 4095 || !extension.identifier(reply[0..end]) { fail bad_copy_rewrite() }
+    let options: Vec<sql.CopyOption> = [sql.CopyOption { name: "format", values: [reply[0..end].clone()], keys: [], at: 0 }]
+    while end < reply.len() {
+        if options.len() > 4096 { fail bad_copy_rewrite() }
+        result_room(mut left, 128)?
+        let start = end + 1
+        end = start + (reply[start..].find("\n") ?? (reply.len() - start))
+        let o = rewritten_copy_option(reply[start..end])?
+        for prev in options { if prev.name == o.name { fail bad_copy_rewrite() } }
+        options.push(move o)
+    }
+    move options
+}
+
+/// Keep the dispatch local to the module that registered this format.
+/// A NULL reply leaves the ordinary cursor protocol in charge.
+priv fn copy_planner(fs: Vec<extension.Function>, address: u64) -> Option<(u64, str)> {
+    for f in fs {
+        if !f.copy || f.address != address { continue }
+        for i in 0..fs.len() {
+            if fs[i].hook && fs[i].name == "copy" && fs[i].extension_name == f.extension_name { return .Some((i, f.name.clone())) }
+        }
+        break
+    }
+    .None
+}
+
+/// Sort the selected rows once, across all writer batches. Keep LIMIT and
+/// OFFSET inside the derived table so the sort cannot change membership.
+priv fn order_copy_keys(mut query: sql.Query) {
+    let inner = std.mem.replace(mut query, one_row())
+    let with = std.mem.take(mut inner.with)
+    let zone = inner.zone.clone()
+    let collation = inner.collation.clone()
+    let arrows = inner.arrows
+    let star = sql.SelectItem { expr: sql.every_column(), alias: "", text: "*" }
+    query = sql.select_from([move star], [.Derived { query: move inner, alias: "copied", columns: [] }], [])
+    query.with = move with
+    query.zone = move zone
+    query.collation = move collation
+    query.arrows = arrows
+    for key in ["1", "2"] {
+        query.order.push(sql.OrderItem { expr: .Number { text: key.clone() }, descending: false, nulls_first: .Some(false) })
+    }
+}
+
+priv fn rewrite_copy_plan(j: Job, mut c: sql.CopyTo, mut p: CopyPlan, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    allow_native_copy(lake)?
+    if c.to.contains("\0") { fail said("COPY needs a file's name without zero bytes") }
+    let seen: Vec<u64> = []
+    while p.native is .Some(address) {
+        let .Some((i, format)) = copy_planner(lake.extensions, address) else { return }
+        if seen.contains(address) || seen.len() >= 16 { fail said("recursive extension COPY TO rewrite") }
+        if seen.len() == 0 {
+            let to = if objstore.is_local(c.to) { objstore.slashed(c.to) } else { objstore.target(c.to) }
+            lake.check_target(whole_path(to)?, false, pool)?
+        }
+        seen.push(address)
+        let payload = copy_rewrite_payload(j, c.options)?
+        let reply = call_extension_hook(lake.extensions[i], format, c.to, payload) catch { e => fail located(j.text, e) }
+        let .Some(text) = move reply else { return }
+        if !objstore.is_local(c.to) { fail said("extension COPY TO rewrite requires a local file") }
+        if text == "@order12" {
+            order_copy_keys(mut c.query)
+            return
+        }
+        c.options = rewritten_copy_options(text, j.limits.memory)?
+        p = copy_plan(c, j.text, lake.extensions)?
+        if makes_many(p) || !p.empty || p.files_back || p.types_back || p.stats_back || p.conflict != .Refuse {
+            fail said("extension COPY TO must keep one destination and return only Count")
+        }
+    }
+}

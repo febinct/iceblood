@@ -22,6 +22,7 @@ constexpr TypeName types[] = {
     {"uinteger", IB_UINTEGER}, {"ubigint", IB_UBIGINT}, {"uhugeint", IB_UHUGEINT}, {"float", IB_FLOAT},
     {"double", IB_DOUBLE}, {"varchar", IB_VARCHAR}, {"blob", IB_BLOB}, {"uuid", IB_UUID},
     {"date", IB_DATE}, {"time", IB_TIME}, {"timestamp", IB_TIMESTAMP}, {"timestamp_ns", IB_TIMESTAMP_NS},
+    {"timestamp_s", IB_TIMESTAMP_S}, {"timestamp_ms", IB_TIMESTAMP_MS},
     {"timestamptz", IB_TIMESTAMPTZ}, {"timestamptz_ns", IB_TIMESTAMPTZ_NS}, {"interval", IB_INTERVAL},
     {"json", IB_JSON}, {"bool", IB_BOOL}, {"int", IB_INTEGER}, {"signed", IB_INTEGER}, {"int1", IB_TINYINT},
     {"int2", IB_SMALLINT}, {"int4", IB_INTEGER}, {"int8", IB_BIGINT}, {"long", IB_BIGINT},
@@ -196,10 +197,66 @@ bool numeric_to_text(const void *source, void *output, uint64_t count, Parameter
     return true;
 }
 
+// Package writers can request BIGINT positions from a narrower integer
+// vector. Sign-extend at the source width, then check the full value before
+// writing the destination lane. This also covers UHUGEINT above INT128_MAX.
+using Wide = unsigned __int128;
+struct Integer {
+    Wide mask, sign;
+};
+Integer integer(uint8_t id) {
+    unsigned bits;
+    bool negative;
+    if (id >= 11 && id <= 14) {
+        bits = 8u << (id - 11);
+        negative = true;
+    } else if (id >= 28 && id <= 31) {
+        bits = 8u << (id - 28);
+        negative = false;
+    } else if (id == 49 || id == 50) {
+        bits = 128;
+        negative = id == 50;
+    } else return {};
+    return {~Wide(0) >> (128 - bits), negative ? Wide(1) << (bits - 1) : 0};
+}
+
+bool convert_integer(Integer from, Integer to, ib_wide input, ib_wide &result) {
+    Wide n = ((Wide(input.hi) << 64) | input.lo) & from.mask;
+    bool negative = (n & from.sign) != 0;
+    if (negative) n |= ~from.mask;
+    if (negative ? -n > to.sign : n > (to.mask ^ to.sign)) return false;
+    result = {uint64_t(n), uint64_t(n >> 64)};
+    return true;
+}
+
+bool integer_cast(const void *source, void *output, uint64_t count, Parameters &params) {
+    auto target = copy_type(output);
+    auto from = integer(copy_type(source).id()), to = integer(target.id());
+    bool ok = true;
+    for (uint64_t row = 0; row < count; ++row) {
+        auto input = vector_value(source, row);
+        Value result{target};
+        if (!input.is_null) {
+            if (!convert_integer(from, to, input.data, result.data)) {
+                constexpr auto message = "C++ integer cast out of range";
+                if (!params.error) throw std::runtime_error(message);
+                if (params.error->empty()) *params.error = message;
+                ok = false;
+            } else result.is_null = false;
+        }
+        set_vector_value(output, row, result);
+    }
+    return ok;
+}
+
 template<class Result> Result bind(void *, const LogicalType &source, const LogicalType &target) {
     Result result;
     // Declining lets the package select its standard NULL-only fallback.
     if (source.has_extension() || !source.alias().empty() || target.has_extension()) return result;
+    if (target.alias().empty() && integer(source.id()).mask && integer(target.id()).mask) {
+        result.function = integer_cast;
+        return result;
+    }
     if (target.id() == 25 && target.alias().empty()) {
         switch (source.id()) {
         case 10: case 11: case 12: case 13: case 14: // BOOLEAN and signed integers
@@ -233,6 +290,16 @@ template<class Result> Result bind(void *, const LogicalType &source, const Logi
     }
     return result;
 }
+}
+
+bool cast_integer_value(const Value &input, const LogicalType &target, ib_wide &result) {
+    if (input.is_null || input.type.has_extension() || target.has_extension() ||
+        !input.type.alias().empty() || !target.alias().empty()) return false;
+    auto from = integer(input.type.id()), to = integer(target.id());
+    if (!from.mask || !to.mask) return false;
+    if (!convert_integer(from, to, input.data, result))
+        throw std::runtime_error("C++ integer cast out of range");
+    return true;
 }
 
 LogicalType parse_type(const std::string &text, void *) {

@@ -1,4 +1,5 @@
 #include "tables.hpp"
+#include "profiling.hpp"
 #include "aliases.hpp"
 #include "context.hpp"
 #include "registration.hpp"
@@ -119,6 +120,9 @@ struct Cursor {
     Context &context;
     std::shared_ptr<void> storage;
     Bound bound;
+    // A dispatcher can replace or clear the bound path. The host's scan
+    // retains the registered name, including for expanded variadic calls.
+    const std::string scan_name;
     // Output shape indexes belong to this bind, never to the catalog.
     Module output;
     Names names;
@@ -138,7 +142,7 @@ struct Cursor {
 
     Cursor(const Function &fn, ib_call &call, bool execute)
         : context_owner(is_storage_scan(fn) ? storage_context(fn, call) : std::make_shared<Context>(*fn.module)),
-          context(*context_owner), bound(fn) {
+          context(*context_owner), bound(fn), scan_name(fn.name) {
         std::vector<Value> projection;
         if (is_storage_scan(fn)) {
             auto s = bind_storage_scan(fn, call, context.client());
@@ -182,11 +186,11 @@ struct Cursor {
         const auto position = (fn.desc.flags & IB_TABLE_INPUT_MASK) >> IB_TABLE_INPUT_SHIFT;
         const auto present = *static_cast<const uint64_t *>(call.other);
         for (size_t i = 0; i < fn.args.size(); ++i) {
-            const bool supplied = (present >> i) & 1;
+            const bool supplied = ibcpp::supplied(call, present, i);
             if (!supplied && !fn.defaults.at(i)) {
                 // Typed **kwargs reserve optional slots, but omitted options
                 // do not appear in the call's named argument map.
-                if ((fn.table.options >> i) & 1) continue;
+                if (fn.option(i)) continue;
                 throw std::runtime_error("missing required C++ table argument");
             }
             if (position == i + 1) {
@@ -201,7 +205,7 @@ struct Cursor {
             }
             auto value = supplied ? make_table_value(argument_type(*fn.module, fn, i, call), call.args[i], buffers)
                                   : copy_value(fn.defaults[i]);
-            if (!supplied && value.is_null && fn.args[i] != IB_ANY)
+            if (!supplied && value.is_null && !ib_any_parameter(fn.args[i]))
                 value.type = argument_type(*fn.module, fn, i);
             if (i < bound.positional) {
                 // Fixed parameters retain the declaration (including ANY)
@@ -213,7 +217,7 @@ struct Cursor {
                     declared = value.type;
                 bound.arguments.push_back(std::move(declared));
                 arguments.push_back(std::move(value));
-            } else if (i + 1 == fn.args.size() && ((fn.table.options >> i) & 1) &&
+            } else if (i + 1 == fn.args.size() && fn.option(i) &&
                        std::strcmp(fn.table.base.names[i], "**kwargs") == 0) {
                 if (value.is_null) throw std::runtime_error("invalid C++ table keyword arguments");
                 const auto &fields = keyword_fields(value.type);
@@ -223,7 +227,7 @@ struct Cursor {
             } else {
                 // Every spelling of a typed option refers to the same
                 // declaration. The package sees its canonical name once.
-                const bool option = (fn.table.options >> i) & 1;
+                const bool option = fn.option(i);
                 const auto name = option
                     ? at<std::string>(static_cast<const char *>(fn.declared[i]) - layout::option_type).c_str()
                     : fn.table.base.names[i];
@@ -303,6 +307,12 @@ struct Cursor {
         } else done = true;
     }
 
+    void finish_scan() {
+        if (done || bound.callbacks.in_out || replacement.rows.schema.count) return;
+        done = true;
+        profile_scan(context.client(), &bound.callbacks, bind.get(), local.get(), global.get(), scan_name);
+    }
+
     void fetch(ib_call &call) {
         if (replacement.rows.schema.count) {
             replacement.fetch(call, offset);
@@ -327,7 +337,7 @@ struct Cursor {
             const auto count = chunk->size();
             if (count > 2048 || !status || status > 3 || (status == 2 && !count) || (status == 3 && count))
                 throw std::runtime_error("invalid C++ table scan result");
-            if (!count && !bound.callbacks.in_out) done = true;
+            if (!count && !bound.callbacks.in_out) finish_scan();
             // An operator can filter a whole input batch. Bound only empty
             // retries that don't consume input, never the number of batches.
             if (consumed && input) retries = 0;
@@ -344,6 +354,13 @@ struct Cursor {
 template<bool open> int32_t start(ib_call *call) {
     return guarded(call, [&] {
         const auto &fn = *static_cast<Function *>(call->user);
+        // Plan-only scans carry their bind data in a plan or a storage
+        // catalog. They are visible in the function catalog, but cannot
+        // infer an output schema or accept user-supplied bind data in SQL.
+        if (plan_only(fn)) {
+            auto name = fn.module->version == "v2.0.0" ? "\"" + fn.name + "\"" : fn.name;
+            throw std::runtime_error("Cannot call function " + name + " directly - it has no bind function");
+        }
         auto cursor = (fn.desc.flags & IB_VARIADIC)
             ? std::make_unique<Cursor>(expand_variadic(fn, call->argc), *call, open)
             : std::make_unique<Cursor>(fn, *call, open);
@@ -363,28 +380,36 @@ int32_t fetch(ib_call *call) {
     auto status = guarded(call, [&] { cursor->fetch(*call); });
     // The cursor outlives this call and the error buffer. Preserve the
     // failure for the state callbacks run after the scan objects are gone.
-    if (!status) cursor->context.fail(call->error);
+    if (!status) { cursor->done = true; cursor->context.fail(call->error); }
     return status;
 }
 
 int32_t close_cursor(ib_call *call) {
-    delete std::exchange(*static_cast<Cursor **>(call->state), nullptr);
+    std::unique_ptr<Cursor> cursor(std::exchange(*static_cast<Cursor **>(call->state), nullptr));
+    // A LIMIT may close a cursor without requesting the terminal empty batch.
+    if (cursor) return guarded(call, [&] { cursor->finish_scan(); });
     return 1;
 }
+}
+
+bool plan_only(const Function &fn) {
+    if (is_storage_scan(fn)) return false;
+    const auto &callbacks = at<Behavior>(fn.definition.get(), behavior_offset);
+    return !callbacks.bind && !callbacks.replace && !callbacks.bind_operator;
 }
 
 void register_table(Module &, Function &fn, const void *raw) {
     const auto &callbacks = at<Behavior>(raw, behavior_offset);
     // A dispatcher can select the entire bound function, including its
     // scan and initializers, from the arguments. Check those after bind.
-    if (!is_storage_scan(fn) && !callbacks.bind && !callbacks.replace && !callbacks.bind_operator)
-        throw std::runtime_error("missing C++ table bind callback");
+    if (plan_only(fn)) check_scan(callbacks);
     fn.desc.kind = IB_TABLE;
-    fn.desc.flags |= IB_DYNAMIC_SCHEMA | (fn.table.options ? IB_TYPED_OPTIONS : 0);
+    fn.desc.flags |= IB_DYNAMIC_SCHEMA | (fn.has_options() ? IB_TYPED_OPTIONS : 0);
     for (size_t i = 0; i < fn.declared.size(); ++i) {
         if (logical_id(fn.declared[i]) != 103) continue;
         if ((fn.desc.flags & IB_TABLE_INPUT_MASK) || i >= fn.table.base.positional ||
-            ((fn.table.base.optional >> i) & 1) || ((fn.desc.flags & IB_VARIADIC) && i + 1 == fn.table.base.positional))
+            i >= (IB_TABLE_INPUT_MASK >> IB_TABLE_INPUT_SHIFT) || fn.optional(i) ||
+            ((fn.desc.flags & IB_VARIADIC) && i + 1 == fn.table.base.positional))
             throw std::runtime_error("expected one required positional C++ TABLE parameter");
         fn.desc.flags |= (i + 1) << IB_TABLE_INPUT_SHIFT;
     }

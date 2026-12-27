@@ -3,7 +3,9 @@
 #include "constants.hpp"
 #include "context.hpp"
 #include "hooks.hpp"
+#include "grammar_actions.hpp"
 #include "operator.hpp"
+#include "parser.hpp"
 #include "tables.hpp"
 
 #include <algorithm>
@@ -57,7 +59,7 @@ namespace {
 using Shared = std::shared_ptr<void>;
 using Owned = std::unique_ptr<void, Destroy>;
 using Reply = std::optional<std::string>;
-struct Token { std::string text; int type; };
+using Token = grammar::Token;
 struct Parsed {
     uint8_t status;
     Owned data;
@@ -137,14 +139,15 @@ std::string render(const std::vector<Owned> &statements) {
 }
 
 struct Syntax;
-Reply lower(Syntax &, bool, const std::string &, const std::vector<Token> &);
+Reply lower(Syntax &, bool, const std::string &, const std::vector<Token> &, bool before = false);
 struct ImportedDialect {
     Shared owner;
     void operator()(void *) { owner.reset(); }
 };
 using Changes = std::vector<duckdb::GrammarChange>;
 struct Edits {
-    bool pipeline = false;
+    uint8_t pipeline = 0;
+    unsigned actions = 0;
     Names<std::string> casts;
 };
 
@@ -380,6 +383,9 @@ bool cast_choices(const Changes &changes, Edits &out) {
 }
 
 void append(Edits &out, const Edits &next) {
+    if ((out.actions | next.actions) & grammar::semantic && (out.actions | next.actions) & grammar::dax)
+        throw std::runtime_error("conflicting SHOW SEMANTIC grammars");
+    out.actions |= next.actions;
     out.pipeline |= next.pipeline;
     for (auto &[word, canonical] : next.casts) {
         auto it = out.casts.emplace(word, canonical);
@@ -450,7 +456,11 @@ Reply Syntax::selected(bool dialect, const std::string &key, const std::string &
 // Recognize a chain of query stages by its declared productions. An
 // arbitrary PEG edit cannot be treated as a pipeline just because its
 // delimiter occurs in the input.
-bool query_pipeline(const Changes &changes) {
+enum StageFlag : uint8_t {
+    basic = 1, query_stage = 2, extend_stage = 4, set_stage = 8, drop_stage = 16,
+    rename_stage = 32, delimited = 64, copy_stage = 128
+};
+uint8_t query_pipeline(const Changes &changes) {
     std::unordered_map<std::string, std::string> rules;
     for (auto &change : changes) {
         if (change.kind != 0 && change.kind != 5) continue;
@@ -462,15 +472,65 @@ bool query_pipeline(const Changes &changes) {
         if (body != "WithClause? SelectSetOpChain ResultModifiers?") continue;
         for (auto &[stage, operation] : rules) {
             if (operation.compare(0, 5, "'|>' ") != 0 || !rules.count(operation.substr(5))) continue;
-            for (auto &[pipeline, recipe] : rules)
-                if (recipe == name + " " + stage + "*") return true;
+            auto choices = " / " + rules.at(operation.substr(5)) + " / ";
+            for (auto &[pipeline, recipe] : rules) {
+                if (recipe != name + " " + stage + "*") continue;
+                uint8_t supported = basic;
+                for (auto &[rule, definition] : rules) {
+                    if (definition == "'|' " + pipeline + " '|'") supported |= delimited;
+                    if (choices.find(" / " + rule + " / ") == choices.npos) continue;
+                    if (definition == "'EXTEND' TargetList WindowClause?") supported |= extend_stage;
+                    if (definition.rfind("'SET' List(", 0) == 0) supported |= set_stage;
+                    if (definition.rfind("'DROP' List(", 0) == 0) supported |= drop_stage;
+                    if (definition.rfind("'RENAME' List(", 0) == 0) supported |= rename_stage;
+                    if (definition == "'COPY'? 'TO' CopyFileName CopyOptions?") supported |= copy_stage;
+                    if (definition.find(" ResultModifiers?") != definition.npos) supported |= query_stage;
+                }
+                return supported;
+            }
         }
     }
-    return false;
+    return 0;
 }
 
-using Stages = std::vector<std::vector<std::string>>;
-Reply pipeline(const Stages &stages) {
+using Stage = std::vector<std::string>;
+using Stages = std::vector<Stage>;
+
+// Subexpressions and quoted names are already atomic. A stage changes
+// all its columns at once, so SET a=b, b=a sees both original columns.
+std::string star_edits(const Stage &stage, const std::string &op) {
+    std::string text = op == "set" ? "REPLACE (" : op == "rename" ? "RENAME (" : "EXCLUDE (";
+    auto invalid = [&] { throw std::runtime_error("invalid " + op + " pipeline stage"); };
+    if (stage.size() < 2) invalid();
+    for (size_t i = 1; i < stage.size();) {
+        if (i > 1) text += ", ";
+        auto &name = stage[i++];
+        if (name == ",") invalid();
+        if (op == "set") {
+            if (i == stage.size() || stage[i++] != "=" || i == stage.size() || stage[i] == ",") invalid();
+            while (i < stage.size() && stage[i] != ",") text += " " + stage[i++];
+            text += " AS " + name;
+        } else {
+            text += name;
+            if (op == "rename") {
+                if (i < stage.size() && type_key(stage[i]) == "as") ++i;
+                if (i == stage.size() || stage[i] == ",") invalid();
+                text += " AS " + stage[i++];
+            }
+        }
+        if (i < stage.size() && stage[i++] != ",") invalid();
+    }
+    return text + ")";
+}
+
+Reply pipeline(Stages &stages, uint8_t supported, bool &changed, bool top = false) {
+    if ((supported & delimited) && !stages.front().empty() && stages.front().front() == "|") {
+        if (stages.back().empty() || stages.back().back() != "|" ||
+            (stages.size() == 1 && stages.front().size() < 3)) return {};
+        stages.back().pop_back();
+        stages.front().erase(stages.front().begin());
+        changed = true;
+    }
     if (stages.size() > 1 && stages.front().empty()) return {};
     std::string sql;
     for (size_t i = 0; i < stages.size(); ++i) {
@@ -481,13 +541,41 @@ Reply pipeline(const Stages &stages) {
         }
         auto op = type_key(stage.front());
         if (i) {
+            if ((op == "to" || op == "copy") && (supported & copy_stage)) {
+                if (!top || i + 1 != stages.size())
+                    throw std::runtime_error("COPY TO requires the final stage of a top-level pipeline");
+                // Return only a query. The host reparses the original TO
+                // clause, so a worker cannot supply an output destination.
+                return "@copy:" + sql;
+            }
+            // FROM first preserves the source order of positional parameters.
+            sql = "FROM (" + sql + ")";
             if (op == "distinct" && stage.size() == 1) {
-                sql = "SELECT DISTINCT * FROM (" + sql + ")";
+                sql += " SELECT DISTINCT *";
+                continue;
+            }
+            if (op == "extend" && (supported & extend_stage)) {
+                if (stage.size() == 1) throw std::runtime_error("invalid extend pipeline stage");
+                sql += " SELECT *,";
+                for (size_t j = 1; j < stage.size(); ++j) sql += " " + stage[j];
+                continue;
+            }
+            if ((op == "set" && (supported & set_stage)) || (op == "drop" && (supported & drop_stage)) ||
+                (op == "rename" && (supported & rename_stage))) {
+                sql += " SELECT * " + star_edits(stage, op);
                 continue;
             }
             if (op != "select" && op != "where" && op != "group" && op != "having" &&
-                op != "qualify" && op != "order" && op != "limit" && op != "offset") return {};
-            sql = "FROM (" + sql + ")";
+                op != "qualify" && op != "order" && op != "limit" && op != "offset") {
+                if (!(supported & query_stage)) return {};
+                // The host parser consumes the whole FROM tail, including
+                // joins, their predicates and any set-operation modifiers.
+                if (op != "as" && op != "join" && op != "inner" && op != "left" && op != "right" &&
+                    op != "full" && op != "outer" && op != "cross" && op != "semi" && op != "anti" &&
+                    op != "natural" && op != "asof" && op != "positional" && op != "," && op != "pivot" &&
+                    op != "unpivot" && op != "using" && op != "tablesample" && op != "window" &&
+                    op != "union" && op != "intersect" && op != "except" && op != "fetch") return {};
+            }
         }
         for (auto &word : stage) sql += " " + word;
     }
@@ -520,7 +608,7 @@ Reply rewrite(const Edits &edits, const std::vector<Token> &tokens) {
             stack.back().close = word == "(" ? ')' : word == "[" ? ']' : '}';
         } else if (word == ")" || word == "]" || word == "}") {
             if (group.close != word[0]) return {};
-            auto sql = pipeline(group.stages);
+            auto sql = pipeline(group.stages, edits.pipeline, changed);
             if (!sql) return {};
             auto &outer = stack[stack.size() - 2].stages.back();
             if (word == ")" && group.has_as && !outer.empty() &&
@@ -544,20 +632,58 @@ Reply rewrite(const Edits &edits, const std::vector<Token> &tokens) {
             group.stages.back().push_back(word);
         }
     }
-    if (!changed || stack.size() != 1) return {};
-    return pipeline(stack.front().stages);
+    if (stack.size() != 1) return {};
+    auto sql = pipeline(stack.front().stages, edits.pipeline, changed, true);
+    if (!changed) return {};
+    return sql;
 }
 
-Reply lower(Syntax &state, bool dialect, const std::string &selection, const std::vector<Token> &tokens) {
+// The DAX grammar offers both a self-executing SHOW table and a public
+// SQL rewrite function. Use the latter so the host validates and binds the
+// generated query. The table would start a private connection in the worker.
+Reply lower_actions(Module &module, unsigned actions, const std::vector<Token> &tokens) {
+    if (!(actions & grammar::dax)) return grammar::lower(actions, tokens);
+    auto sql = grammar::dax_statement(tokens);
+    if (!sql) return grammar::lower(actions, tokens);
+    for (auto &fn : module.functions) {
+        if (fn->name != "dax_sql_rewrite" || fn->desc.kind != IB_SCALAR || fn->desc.result != IB_VARCHAR ||
+            fn->args.size() != 1 || fn->args.front() != IB_VARCHAR || !fn->desc.scalar ||
+            (fn->desc.flags & (IB_VARIADIC | IB_EXPRESSION_NAMES))) continue;
+        ib_string input{sql->data(), sql->size()}, result{};
+        uint8_t given = 1, valid = 0;
+        ib_vector arg{IB_VARCHAR, &input, &given}, out{IB_VARCHAR, &result, &valid};
+        uint64_t literal = 1;
+        char error[IB_ERROR_SIZE]{};
+        struct Frame {
+            ib_call_with_types data{};
+            ~Frame() { if (data.base.release) data.base.release(data.base.owner); }
+        } frame;
+        frame.data.present = 1;
+        auto &call = frame.data.base;
+        call = {1, 1, &arg, &out, nullptr, &literal, fn.get(), error, nullptr, nullptr};
+        if (!fn->desc.scalar(&call)) throw std::runtime_error(error);
+        if (call.count != 1 || !valid || !result.data || !result.size || result.size > (1u << 29) ||
+            std::memchr(result.data, 0, result.size))
+            throw std::runtime_error("invalid DAX grammar rewrite");
+        return std::string(result.data, result.size);
+    }
+    throw std::runtime_error("missing DAX SQL rewriter");
+}
+
+Reply lower(Syntax &state, bool dialect, const std::string &selection, const std::vector<Token> &tokens,
+            bool before) {
     if (dialect) {
         auto it = state.dialect_edits.find(selection);
-        return it == state.dialect_edits.end() ? Reply{} : rewrite(it->second, tokens);
+        if (it == state.dialect_edits.end()) return {};
+        if (it->second.actions) return grammar::lower(it->second.actions, tokens);
+        return rewrite(it->second, tokens);
     }
     if (state.grammar_edits.empty() || selection == "-") return {};
     if (!selection.empty()) {
         auto rules = selected_rules(state, selection);
         if (rules.empty()) return {};
-        return rewrite(selected_edits(state, rules), tokens);
+        auto edits = selected_edits(state, rules);
+        return before ? lower_actions(state.module, edits.actions, tokens) : rewrite(edits, tokens);
     }
     // A connection-open callback may have selected its own grammar.
     Context context(state.module, Context::Role::bind);
@@ -570,14 +696,18 @@ Reply lower(Syntax &state, bool dialect, const std::string &selection, const std
         if (it == state.grammar_edits.end()) return {};
         append(edits, it->second);
     }
-    return rewrite(edits, tokens);
+    return before ? lower_actions(state.module, edits.actions, tokens) : rewrite(edits, tokens);
 }
+}
+
+bool has_statement_parser(Module &m) {
+    return query_parser(m) && package_symbol(m, "_ZN6duckdb15CompiledGrammar14DefaultGrammarEv");
 }
 
 Owned parse_statement(Module &m, void *client, const std::string &sql) {
     auto parse = query_parser(m);
     auto grammar = symbol<Shared (*)()>(m, "_ZN6duckdb15CompiledGrammar14DefaultGrammarEv");
-    if (!parse || !grammar) return {};
+    if (!parse || !grammar) return simple_select(sql);
     Parser parser{};
     parser.options.client = client;
     parser.options.grammar = grammar();
@@ -597,7 +727,7 @@ void publish_syntax(Module &m, const std::vector<ParserHook> &parsers, const std
     if (parsers.empty() && dialects.empty() && grammars.empty()) return;
     auto state = std::make_shared<Syntax>(m);
     state->parsers = parsers;
-    bool overrides = false, plans = false;
+    bool overrides = false, plans = false, token_edits = false;
     for (auto &entry : parsers) {
         if (entry.parse && !entry.plan) m.skip(m.name, "parser extension has no plan callback");
         if (entry.parse && entry.plan) plans = true;
@@ -612,7 +742,14 @@ void publish_syntax(Module &m, const std::vector<ParserHook> &parsers, const std
             Edits edits;
             edits.pipeline = query_pipeline(changes);
             if (edits.pipeline) {
-                m.skip(name, "only SELECT, filter, ordering, grouping and DISTINCT pipeline stages");
+                if (edits.pipeline & copy_stage) m.skip(name, "pipeline COPY TO requires a literal destination and a final top-level stage");
+            } else if ((edits.actions = grammar::recognize(changes, name))) {
+                token_edits = true;
+                if (edits.actions & grammar::interval) m.skip(name, "IN patterns require a simple operand and string literal");
+                else if (edits.actions & (grammar::semantic | grammar::dax)) m.skip(name, "only read-only SHOW and DESCRIBE SEMANTIC");
+                else if (edits.actions & grammar::scenario) m.skip(name, "only SHOW, DIFF and PREVIEW MERGE SCENARIO");
+                else if (edits.actions & (grammar::amox | grammar::onnx)) m.skip(name, "only scalar GIVEN and AMONG expressions");
+                else m.skip(name, "semantic predicates, cases, decisions and cost estimates on simple operands");
             } else if (!cast_choices(changes, edits)) {
                 m.skip(name, "grammar changes require a package-exported PEG parser");
                 continue;
@@ -626,12 +763,20 @@ void publish_syntax(Module &m, const std::vector<ParserHook> &parsers, const std
         else if (std::get_deleter<ImportedDialect>(dialect)) {
             m.skip(at<std::string>(dialect.get(), 8), "only CAST and TRY_CAST keyword alternatives in imported dialects");
             state->dialects.push_back(dialect);
+        } else if (m.name == "anofox_decide" && type_key(at<std::string>(dialect.get(), 8)) == "decide") {
+            // Its ApplyGrammarChanges expects its own private ParsedGrammar.
+            // Use the public SQL compiler functions for the read-only forms.
+            state->dialect_edits["decide"].actions = grammar::decide_sql;
+            state->dialects.push_back(dialect);
+            m.skip("decide", "only DECIDE SQL prompts and query templates");
         } else m.skip(m.name, "dialect changes require a package-exported PEG parser");
     }
     if (parsers.empty() && state->grammars.empty() && state->dialects.empty()) return;
     m.syntax_state = state;
     if (plans) add_scan(m, state);
-    add_hook(m, "syntax", [state, overrides](const std::string &action, const std::string &key, const std::string &payload) -> Reply {
+    add_hook(m, "syntax", [state, overrides, token_edits](const std::string &action, const std::string &key, const std::string &payload) -> Reply {
+        if (action == "token_edits" && token_edits) return "available";
+        if (action == "lower" && token_edits) return lower(*state, false, key, unpack(payload), true);
         if (action == "setting") {
             if (overrides && key == "allow_parser_override_extension") return "Allow extensions to override the current parser.";
             if (!state->dialects.empty() && key == "current_dialect") return "SQL dialect for this connection.";

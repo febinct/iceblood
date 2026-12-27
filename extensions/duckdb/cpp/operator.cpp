@@ -3,7 +3,10 @@
 #include "catalog.hpp"
 #include "constants.hpp"
 #include "context.hpp"
+#include "hooks.hpp"
 #include "planning.hpp"
+#include "statements.hpp"
+#include "syntax.hpp"
 #include <typeinfo>
 
 namespace ibcpp {
@@ -29,16 +32,6 @@ static_assert(sizeof(Bound) == 136);
 // The package can dynamic_cast SQLStatement to ExtensionStatement. Both
 // patches move parse_data into the plan callback before operator binding.
 namespace duckdb {
-struct SQLStatement {
-    virtual ~SQLStatement() = default;
-    virtual std::string ToString() const { return query; }
-    virtual std::unique_ptr<SQLStatement> Copy() const = 0;
-    uint8_t kind = 23;
-    uint32_t offset = 0, length = 0;
-    ibcpp::Names<uint64_t> parameters;
-    bool anonymous = false;
-    std::string query;
-};
 struct ExtensionStatement : SQLStatement {
     ibcpp::ParserHook extension;
     ibcpp::Owned data;
@@ -72,7 +65,6 @@ void OperatorExtension::Register(DBConfig &config, shared_ptr<OperatorExtension>
 struct PrqlOperatorExtension : OperatorExtension {};
 struct ClientContextState { virtual ~ClientContextState() = default; };
 struct PrqlState : ClientContextState { std::unique_ptr<SQLStatement> statement; };
-struct SelectStatement : SQLStatement {};
 }
 
 namespace ibcpp {
@@ -200,23 +192,8 @@ Text compiled_query(const Shared &state, const Shared &previous) {
     if (sql.empty() || sql.find('\0') != sql.npos) unsupported();
     return sql;
 }
-}
 
-void capture_operators(Module &m, const std::vector<Shared> &operators) {
-    for (auto &op : operators) {
-        if (!op || !at<duckdb::OperatorExtension>(op.get()).bind) {
-            m.skip(m.name, "operator extension has no bind callback");
-            continue;
-        }
-        m.operators.push_back(op);
-    }
-    if (!m.operators.empty() && !m.syntax_state)
-        m.skip(m.name, "operator extension requires a parser extension in the same worker");
-}
-
-std::optional<Text> bind_operator(Module &m, void *client, const ParserHook &hook, const Text &sql) {
-    if (m.operators.empty()) return {};
-    duckdb::ExtensionStatement statement(hook, sql);
+std::optional<Text> bind_statement(Module &m, void *client, duckdb::SQLStatement &statement) {
     auto binder = make_operator_binder(client);
     for (auto &op : m.operators) {
         auto &entry = at<duckdb::OperatorExtension>(op.get());
@@ -233,5 +210,34 @@ std::optional<Text> bind_operator(Module &m, void *client, const ParserHook &hoo
         }
     }
     return {};
+}
+}
+
+void capture_operators(Module &m, const std::vector<Shared> &operators) {
+    for (auto &op : operators) {
+        if (!op || !at<duckdb::OperatorExtension>(op.get()).bind) {
+            m.skip(m.name, "operator extension has no bind callback");
+            continue;
+        }
+        m.operators.push_back(op);
+    }
+    if (m.operators.empty()) return;
+    if (!m.syntax_state)
+        m.skip(m.name, "operator binding handles SELECT failures returning projections or VALUES. DDL and physical operators are unsupported");
+    add_hook(m, "operator", [&m](const Text &action, const Text &key, const Text &sql) -> std::optional<Text> {
+        if (action != "bind" || key != "query") return {};
+        Context context(m, Context::Role::bind);
+        auto stmt = parse_statement(m, context.client(), sql);
+        // Use a real AST from this worker. In particular an operator may
+        // inspect or copy the query node after checking the statement kind.
+        if (!stmt || at<uint8_t>(stmt.get(), 8) != 1) return {};
+        return bind_statement(m, context.client(), at<duckdb::SQLStatement>(stmt.get()));
+    });
+}
+
+std::optional<Text> bind_operator(Module &m, void *client, const ParserHook &hook, const Text &sql) {
+    if (m.operators.empty()) return {};
+    duckdb::ExtensionStatement statement(hook, sql);
+    return bind_statement(m, client, statement);
 }
 }

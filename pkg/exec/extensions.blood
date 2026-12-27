@@ -28,6 +28,8 @@ pub fn extension_type(kind: u64) -> Type {
         22 => .Vast,
         23 => .Interval,
         extension.JSON => .Json,
+        extension.TIMESTAMP_S => .TimestampS,
+        extension.TIMESTAMP_MS => .TimestampMs,
         _ if kind >> 16 == 1 => .Decimal { precision: (kind >> 8 & 255).to_u32(), scale: (kind & 255).to_u32() },
         _ => .Null,
     }
@@ -41,6 +43,8 @@ pub fn extension_leaf(t: Type) -> Option<u64> {
     }
     if t is .Collated(_) { return .Some(4) }
     if t == .Json { return .Some(extension.JSON) }
+    if t == .TimestampS { return .Some(extension.TIMESTAMP_S) }
+    if t == .TimestampMs { return .Some(extension.TIMESTAMP_MS) }
     for kind in 1..24 { if extension_type(kind) == t { return .Some(kind) } }
     .None
 }
@@ -49,7 +53,7 @@ pub fn extension_leaf(t: Type) -> Option<u64> {
 /// the expression key so identical registers at different SQL widths cannot
 /// share one scalar result. Calls with ANY inputs or a resolved result need the suffix.
 pub fn extension_signature(name: str, inputs: extension.Inputs) -> str {
-    if inputs.kinds.len() == 0 && inputs.result == 0 && inputs.present == 0 && inputs.expressions.len() == 0 { name.clone() } else { "$name ${std.json.encode(inputs)}" }
+    if inputs.kinds.len() == 0 && inputs.result == 0 && inputs.present == 0 && inputs.tail.len() == 0 && inputs.expressions.len() == 0 { name.clone() } else { "$name ${std.json.encode(inputs)}" }
 }
 
 pub fn scalar_inputs(signature: str) -> extension.Inputs fails { Error } {
@@ -140,11 +144,14 @@ priv fn scalar_constant(e: Ex) -> bool {
 /// Plan on the same concrete tags and literal values that execution will see.
 /// Never evaluate a column or a nested scalar callback during resolution.
 priv fn literal_arguments(mut scan: ExtensionScan, shapes: Vec<Vec<tabular.Part>>, most: u64) -> (Vec<extension.Column>, u64) fails { Error } {
-    if scan.args.len() > 64 { fail wrong("invalid extension signature") }
+    if scan.args.len() > extension.MAX_WIDE_ARGS || scan.inputs.tail.len() != std.u64.saturating_sub(scan.args.len(), 64) {
+        fail wrong("invalid extension signature")
+    }
     let mask: u64 = 0
     for i in 0..scan.args.len() {
-        if scalar_constant(scan.args[i]) { mask |= 1u64 << i }
-        else { scan.args[i] = Ex.null(scan.args[i].typ) }
+        if scalar_constant(scan.args[i]) {
+            if i < 64 { mask |= 1u64 << i } else { scan.inputs.tail[i - 64] |= extension.LITERAL }
+        } else { scan.args[i] = Ex.null(scan.args[i].typ) }
     }
     scan.inputs.constants = mask
     source_arguments(scan, shapes, most)?
@@ -161,12 +168,12 @@ priv fn compile_scalar(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     let args: Vec<TextArg> = []
     let last: u64 = e.args.len() - 1
     let inputs = scalar_inputs(e.s)?
-    if last > 64 || inputs.kinds.len() != 0 && inputs.kinds.len() != last { fail wrong("invalid extension signature") }
+    if last > extension.MAX_WIDE_ARGS || inputs.tail.len() != std.u64.saturating_sub(last, 64) || inputs.kinds.len() != 0 && inputs.kinds.len() != last { fail wrong("invalid extension signature") }
     for a in e.args[0..last] {
         let r: u32 = c.expr(a)?
         let m: Meta = c.p.meta[r.to_u64()]
         // The register supplies the value. Keep its constant marker in v.
-        let literal: bool = if inputs.result != 0 { ((inputs.constants >> args.len()) & 1) != 0 } else { scalar_constant(a) }
+        let literal: bool = if inputs.result != 0 { extension.argument_bit(inputs.constants, inputs.tail, args.len(), extension.LITERAL) } else { scalar_constant(a) }
         args.push(TextArg { reg: .Some(r), s: [], v: if literal { 1 } else { 0 }, typ: m.typ, names: m.names })
         rs.push(r)
     }
@@ -180,7 +187,7 @@ priv fn eval_scalar(mut w: Worker, cx: Context, names: [parquet.StrTable], x: In
         let arg: view Reg = w.regs[x.args[i].to_u64()]
         d.blame(arg)
         // NULL placeholders for omitted arguments do not make a strict call NULL.
-        if flags & 1 == 0 && (flags & extension.PARAMETERS == 0 || i == call.args.len() || (call.native_args.present >> i) & 1 != 0) {
+        if flags & 1 == 0 && (flags & extension.PARAMETERS == 0 || i == call.args.len() || extension.argument_bit(call.native_args.present, call.native_args.tail, i, extension.SUPPLIED)) {
             d.share_nulls(arg, n)
         }
     }
@@ -238,7 +245,10 @@ priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: I
         let g: view TextArg = call.args[k]
         let kind: u64 = if call.native_args.kinds.len() == 0 { extension.arg_kind(address, k) } else { call.native_args.kinds[k] }
         let col = extension.Column { kind: kind }
-        if g.v != 0 { constants |= 1u64 << k }
+        if k >= 64 { col.argument = call.native_args.tail[k - 64] & extension.SUPPLIED }
+        if g.v != 0 {
+            if k < 64 { constants |= 1u64 << k } else { col.argument |= extension.LITERAL }
+        }
         let r: view Reg = w.regs[x.args[k].to_u64()]
         for i in rows[0..count] {
             let valid: bool = !r.nulls || bit(r.valid, i)

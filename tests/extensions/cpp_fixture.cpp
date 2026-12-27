@@ -208,10 +208,12 @@ struct BoundTable {
     decltype(Table::scan) scan;
     decltype(Table::in_out) in_out;
     decltype(Table::in_out_final) in_out_final;
-    char reserved[344];
+    char reserved[256];
+    Names path;
+    char suffix[64];
     std::vector<Type> arguments;
 };
-static_assert(offsetof(BoundTable, arguments) == 408);
+static_assert(offsetof(BoundTable, path) == 320 && offsetof(BoundTable, arguments) == 408);
 
 struct Create {
     char prefix[9]{};
@@ -280,6 +282,7 @@ struct Schema {
         info.kind = kind;
         info.path = {"main", name};
         info.name = name;
+        if (info.name == "/" || info.name == "<=>") info.reserved[0] = 3; // ALTER an existing overload set.
         (info.functions.emplace_back(std::move(function)), ...);
         using Register = void *(*)(void *, Transaction, Create &);
         auto slot = (kind == 25 ? 26 : 22) - legacy;
@@ -528,6 +531,17 @@ void scalars(Schema &schema) {
     };
     auto other = std::make_shared<Scalar>(*alias);
     other->signature.parameters[0].type = &duration;
+    schema.add(26, "अनुवाद", std::make_shared<Scalar>(*alias));
+    auto op = std::make_shared<Scalar>();
+    op->signature.parameters[0].type = &distance;
+    op->signature.parameters.emplace_back().name = "col1";
+    op->execute = [](Chunk &in, ExpressionState &, Vector &out) {
+        if (in.columns.at(0).type->alias != distance.alias) throw std::runtime_error("lost operator alias");
+        for (Index i = 0; i < in.count; ++i)
+            out.get<Number>(i) = in.columns[0].get<Number>(i) - in.columns[1].get<Number>(i);
+    };
+    for (auto name : {"->>", "<=>", "/", "<@", "**", "++"})
+        schema.add(26, name, std::make_shared<Scalar>(*op));
     schema.add(26, "cpp_alias", std::make_shared<Scalar>(*alias));
     schema.add(26, "cpp_ambiguous", std::make_shared<Scalar>(*alias), std::move(other));
     auto lists = std::make_shared<Scalar>(*polymorphic);
@@ -780,6 +794,9 @@ std::shared_ptr<Table> dispatcher(const std::shared_ptr<Table> &selected) {
                 if (bound.arguments.at(i)->id != in.arguments->at(i).type->id)
                     throw std::runtime_error("expected a concrete vararg type");
         }
+        // A replacement can have an unqualified name. Closing the
+        // original scan must not index a three-part path after dispatch.
+        bound.path = {"dispatched_rows"};
         bound.bind = nullptr;
         bound.global = fn.global;
         bound.local = fn.local;
@@ -943,6 +960,9 @@ void rows(Schema &schema) {
         types = {&bigint};
         return std::make_unique<TableState>(2, step);
     };
+    auto typed_tally = std::make_shared<Table>(*tally);
+    typed_tally->signature.parameters.back().type = &bigint;
+    schema.add(25, "cpp_typed_tally", std::move(typed_tally));
     schema.add(25, "cpp_tally", std::move(tally));
 
     struct Option { std::string name; Names aliases; Type type; };
@@ -974,6 +994,12 @@ void rows(Schema &schema) {
         throw std::runtime_error("option type overrode the positional overload");
     };
     schema.add(25, "cpp_option_choice", std::move(broad), std::make_shared<Table>(*kwargs));
+    auto wide = std::make_shared<Table>(*kwargs);
+    auto options = std::make_shared<Options>();
+    for (int i = 0; i < 128; ++i) options->push_back({"opt" + std::to_string(i), {}, &bigint});
+    options->push_back({"stride", {"increment", "step"}, &bigint});
+    wide->signature.kwargs = options;
+    schema.add(25, "cpp_wide_options", std::move(wide));
     schema.add(25, "cpp_options", std::move(kwargs));
 
     auto value = [](Number n) { return std::make_shared<Value>(Value{&bigint, false, n, {}}); };

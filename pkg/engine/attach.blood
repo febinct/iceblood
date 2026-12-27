@@ -12,6 +12,8 @@ priv struct Secret {
     priv store: bool = false,
     /// Dispatch handle of the worker owning an extension secret.
     priv owner: Option<u64> = .None,
+    priv storage: str = "memory",
+    priv persistent: bool = false,
     /// Whether it names a profile, so that nothing else will do.
     priv profile: bool = false,
     /// What `duckdb_secrets()` shows: the TYPE, the PROVIDER, the start of the URLs that it is for, and all that it says, without keys.
@@ -70,6 +72,7 @@ pub fn Lake.start(s: Start) -> Lake needs { std.sys.Fs, std.sys.Env } fails { Er
         errdefer start.close()
         start.extension_macros = s.extension_macros.clone()
         load_registered(mut start, s.extensions)?
+        register_secret_stores(mut start)
         start.nested = s.nested
         if s.safe { start.disable_external_access() }
         return move start
@@ -77,6 +80,7 @@ pub fn Lake.start(s: Start) -> Lake needs { std.sys.Fs, std.sys.Env } fails { Er
     let l: Lake = Lake.empty()
     l.extension_macros = s.extension_macros.clone()
     load_registered(mut l, s.extensions)?
+    register_secret_stores(mut l)
     l.nested = s.nested
     if !s.bare { read_init(mut l, s.init, s.defer_settings)? }
     if catalog.Config.from_env() is .Some(cfg) { let _ = l.know(cfg, true, true) }
@@ -167,10 +171,12 @@ priv fn set_up_at(text: str, mut lake: Lake, origin: str) -> bool needs { std.sy
             if !absent { fail said("there is no catalog called $name") }
         }
         .Use { path } => lake.use_path(path)?,
-        .CreateSecret { name, replace, absent, settings, .. } => {
+        .CreateSecret { name, replace, absent, storage, persistent, settings, .. } => {
+            let backend: str = if storage.len() > 0 { storage.clone() } else { "memory" }
             let kind: str = "iceberg"
             for s in settings { if s.name == "type" { kind = std.text.lower(s.value) } }
             let custom = secret_provider(lake, kind, settings)?
+            if custom is .None && backend != "memory" { fail said("custom secret storage requires an extension provider") }
             if custom is .None && settings.any(|s: sql.Setting| -> bool { s.items is .Some(_) }) {
                 fail said("this secret provider does not take list options")
             }
@@ -178,14 +184,18 @@ priv fn set_up_at(text: str, mut lake: Lake, origin: str) -> bool needs { std.sy
             let grants: Vec<objstore.Grant> = if store { store_grants(kind, settings) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) } } else { [] }
             check_grants(lake, grants)?
             let own: str = if (store || custom is .Some(_)) && name.len() == 0 { "__default_${if kind == "aws" { "s3" } else { kind.clone() }}" } else { name.clone() }
-            let at: Option<u64> = lake.secret_called(own)
+            refresh_extension_secrets(mut lake)?
+            let at = secret_target(lake, own, backend, true)?
             if at is .Some(_) && !replace {
                 if absent { return true }
                 fail said("there is a secret called ${secret_name(own)} already")
             }
+            if at is .Some(i) && (lake.secrets[i].storage != backend || lake.secrets[i].persistent != persistent) {
+                fail said("DROP the existing secret before changing storage")
+            }
             if move custom is .Some((owner, provider)) {
                 let old: Option<u64> = match at { .Some(i) => lake.secrets[i].owner, .None => .None }
-                let s = create_extension_secret(lake, own, kind, settings, old, owner, provider)?
+                let s = create_extension_secret(lake, own, kind, settings, old, owner, provider, backend, persistent)?
                 if at is .Some(i) { lake.forget_secret(i) }
                 lake.secrets.push(move s)
                 return true
@@ -200,8 +210,9 @@ priv fn set_up_at(text: str, mut lake: Lake, origin: str) -> bool needs { std.sy
             let shown: str = told_settings(secret_name(own), kind, provider, scope, settings)
             lake.secrets.push(Secret { name: secret_name(own), settings: if store { [] } else { settings.clone() }, grants: grants, store: store, profile: settings.any(|s: sql.Setting| -> bool { s.name == "profile" }), kind: kind, provider: provider, scope: scope, shown: shown })
         }
-        .DropSecret { name, absent } => {
-            if lake.secret_called(name) is .Some(i) {
+        .DropSecret { name, absent, storage } => {
+            refresh_extension_secrets(mut lake)?
+            if secret_target(lake, name, storage, false)? is .Some(i) {
                 drop_extension_secret(lake, lake.secrets[i])?
                 lake.forget_secret(i)
             } else if !absent { fail said("there is no secret called $name") }

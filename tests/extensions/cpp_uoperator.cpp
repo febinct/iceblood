@@ -17,6 +17,7 @@ struct ExtensionStatement : SQLStatement {
     std::unique_ptr<Item> data;
 };
 struct SelectStatement : SQLStatement {
+    void *node = nullptr;
     std::unique_ptr<SQLStatement> Copy() const override { return std::make_unique<SelectStatement>(*this); }
 };
 struct ClientContextState { virtual ~ClientContextState() = default; };
@@ -203,6 +204,20 @@ Bound compile(void *client, void *binder, int *, duckdb::SQLStatement &stmt) {
     std::shared_ptr<void> child(*static_cast<std::weak_ptr<void> *>(binder));
     throw std::runtime_error("borrowed binder escaped");
 }
+Bound standalone(void *client, void *binder, int *info, duckdb::SQLStatement &stmt) {
+    auto &select = dynamic_cast<duckdb::SelectStatement &>(stmt);
+    if (!client || !binder || *info != 42 || select.type != 1 || !select.node)
+        throw std::runtime_error("incorrect SELECT operator inputs");
+    if (select.query == "select 17") throw std::runtime_error("already bound");
+    if (select.query == "select operator_veto") throw std::runtime_error("operator veto");
+    Bound result;
+    if (select.query == "select operator_value") result.plan = std::make_unique<Values>(*info);
+    else if (select.query == "select operator_write") result.plan = std::make_unique<Node>(100);
+    else return {};
+    result.types.push_back(&bigint);
+    result.names.push_back("id");
+    return result;
+}
 void install(duckdb::DatabaseInstance **loader, size_t offset) {
     registry_offset = offset;
     auto &config = duckdb::DBConfig::GetConfig(**loader);
@@ -218,3 +233,11 @@ void install(duckdb::DatabaseInstance **loader, size_t offset) {
 
 extern "C" EXPORT void operator0_duckdb_cpp_init(duckdb::DatabaseInstance **loader) { install(loader, 56); }
 extern "C" EXPORT void operator1_duckdb_cpp_init(duckdb::DatabaseInstance **loader) { install(loader, 80); }
+
+extern "C" EXPORT void standalone_duckdb_cpp_init(duckdb::DatabaseInstance **loader) {
+    auto &config = duckdb::DBConfig::GetConfig(**loader);
+    auto info = std::make_shared<int>(41);
+    using Op = duckdb::OperatorExtension;
+    Op::Register(config, {std::make_shared<Op>(decline, info)});
+    Op::Register(config, {std::make_shared<Op>(standalone, info)});
+}

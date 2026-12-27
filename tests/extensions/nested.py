@@ -1,4 +1,4 @@
-"""Native packed lists, structs and maps, from the public C header through SQL."""
+"""Native packed lists, structs, maps and unions, from the public C header through SQL."""
 
 from struct import pack
 
@@ -15,6 +15,8 @@ def descriptors(binary, path):
         ("null-fields", "nested extension type descriptor"), ("kind", "nested extension type descriptor"),
         ("list", "nested extension type descriptor"), ("map", "nested extension type descriptor"),
         ("struct", "nested extension type descriptor"), ("unnamed", "struct field name"),
+        ("union-empty", "nested extension type descriptor"), ("union-many", "nested extension type descriptor"),
+        ("union-tag", "union tag"), ("union-named", "union tag"), ("union-repeat", "duplicate union member"),
         ("blank", "struct field name"), ("repeated", "duplicate struct field"),
         ("cycle", "cycle"), ("self", "cycle"), ("deep", "depth 32"), ("expanded", "4096 nodes"),
         ("missing", "invalid nested extension type"), ("unused", "invalid nested extension type"),
@@ -66,6 +68,24 @@ def wide(n):
 
 def counted(data):
     return pack("<I", len(data)) + data
+
+
+def unions(run):
+    kind = "union(ok bigint, tag varchar)"
+    run("select union_tag(u), union_extract(u, 'OK'), u.tag, u::varchar, u is null "
+        f"from (select i, nest_echo(v) as u from (values (1, 42::bigint::{kind}), (2, 'tea'::{kind}), "
+        f"(3, union_value(tag := null::varchar)::{kind}), (4, null::{kind})) t(i,v)) order by i",
+        [("ok", 42, None, "42", False), ("tag", None, "tea", "tea", False),
+         ("tag", None, None, "NULL", False), (None, None, None, None, True)])
+    run(f"select union_extract(nest_echo([null, 'tea'::{kind}])[2], 'tag')", [("tea",)])
+    run("select nest_echo({'t': 0::utinyint, 'ok': 42::bigint, 'tag': null::varchar})",
+        error="no overload of nest_echo")
+    raw = b"\1" + word(0) + b"\1" + word(42) + b"\0"
+    run("select union_tag(u), union_extract(u, 'ok'), u::varchar from "
+        f"(select nest_union(unhex('{raw.hex()}')) as u)", [("ok", 42, "42")])
+    for bad in [b"\0\0\0", b"\1" + word(2) + b"\0\0", b"\1" + word(256) + b"\0\0",
+                b"\1" + word(1) + raw[9:], raw[:-1] + b"\1" + counted(b"x")]:
+        run(f"select nest_union(unhex('{bad.hex()}'))", error="invalid nested extension result")
 
 
 def leaves(run):
@@ -178,6 +198,7 @@ def checks(binary, path):
     descriptors(binary, path)
     run = configured("")
     scalars(run)
+    unions(run)
     leaves(run)
     malformed(run)
     aggregates(run, configured)

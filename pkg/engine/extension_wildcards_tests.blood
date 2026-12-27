@@ -1,0 +1,43 @@
+namespace engine
+
+priv fn wildcard_query(text: str) -> Statement fails { exec.Error, sql.SyntaxError } {
+    let fs: Vec<extension.Function> = []
+    for (arg, result) in [(extension.ANY, 2u64), (extension.ANY_LIST, 1), (extension.ANY_MAP, 14),
+                          (extension.ANY_STRUCT, 3), (extension.STRING_LITERAL, 4), (4, 15)] {
+        fs.push(extension.Function { name: "ext_kind", args: [arg], result, aggregate: false, flags: 0, address: result })
+    }
+    fs.push(extension.Function { name: "ext_kind", args: [extension.NESTED], result: 5, aggregate: false, flags: 0, address: 5,
+        shapes: [extension.Shape { kind: extension.LIST, fields: [extension.Field { name: "", kind: 5 }] }] })
+    bind(sql.parse(text)?, [], [], [], 0, exec.Luck.seeded(0), false, fs)?
+}
+
+test "extension wildcards distinguish container shapes and literals before register lowering" {
+    let s = wildcard_query("select ext_kind([1]), ext_kind([true]), ext_kind(map(['k'], [1])), ext_kind({'a': 1}), ext_kind('x'), ext_kind(x), ext_kind(42) from (values ('x')) t(x)")?
+    assert s.kinds == [exec.Type.Whole(.I32), .Bool, .Date, .Double, .Text, .Time, .Int]
+}
+
+test "extension seconds and milliseconds remain distinct for exact matches and widening" {
+    let fs: Vec<extension.Function> = []
+    for tag in [extension.TIMESTAMP_S, extension.TIMESTAMP_MS] {
+        fs.push(extension.Function { name: "ext_time", args: [tag], result: tag, aggregate: false, flags: 0, address: tag })
+    }
+    let q = sql.parse("select ext_time(x::timestamp_s), ext_time(x::timestamp_ms), ext_time(x) from (values (date '2025-01-01')) t(x)")?
+    let s = bind(q, [], [], [], 0, exec.Luck.seeded(0), false, fs)?
+    assert s.kinds == [exec.Type.TimestampS, .TimestampMs, .TimestampMs]
+    for arg in ["null", "timestamp '2025-01-01'"] {
+        let bad = sql.parse("select ext_time($arg)")?
+        assert (try bind(bad, [], [], [], 0, exec.Luck.seeded(0), false, fs)) is .Err(.Query { .. })
+    }
+}
+
+test "extension DATE overloads beat costly ANY only for dates and string literals" {
+    let fs: Vec<extension.Function> = []
+    for (name, arg, result) in [("ext_day", 14u64, 14u64), ("ext_day", extension.ANY_COST_BASE + 200, 2),
+                                ("ext_any", 14, 14), ("ext_any", extension.ANY, 2)] {
+        fs.push(extension.Function { name: name.clone(), args: [arg], result, aggregate: false, flags: 0, address: result })
+    }
+    let q = sql.parse("select ext_day('2026-01-01'), ext_day('2026-01-01'::varchar), ext_day(x), ext_any('2026-01-01') from (values ('2026-01-01')) t(x)")?
+    let s = bind(q, [], [], [], 0, exec.Luck.seeded(0), false, fs)?
+    assert s.kinds == [exec.Type.Date, .Int, .Int, .Int]
+    assert wildcard_query("select ext_kind('x'::varchar)")?.kinds == [exec.Type.Time]
+}

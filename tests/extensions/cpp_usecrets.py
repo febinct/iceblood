@@ -1,9 +1,11 @@
-"""Verify extension-owned temporary secrets through SQL and package callbacks."""
+"""Verify extension-owned secrets through SQL and package callbacks."""
 
+import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 
 from check import cli
 from check_cpp import build, package
@@ -55,7 +57,94 @@ def explicit_providers(binary, bridge, fixture):
         error="credential discovery by extensions is unavailable")
 
 
+PROVIDERS = "ICEBLOOD_EXTENSION_CREDENTIAL_PROVIDERS"
+STORES = "ICEBLOOD_EXTENSION_SECRET_STORES"
+
+
+def permissions(run):
+    chain = "create secret c (type gcs, provider 'cppsecrets.credential_chain', chain 'synthetic'); "
+    identity = "create secret m (type azure, provider 'cppsecrets.managed_identity'); "
+    catalog = "select name, provider, secret_string from duckdb_secrets() order by name"
+    custom = "create secret custom in vault (type demo, provider 'cppsecrets.stored', scope 'demo://a'); "
+    query = "select name, persistent, storage from which_secret('demo://a/x', 'demo')"
+    run(custom, error="host permission")
+    with patch.dict(os.environ, {PROVIDERS: "other.credential_chain", STORES: "other.vault"}):
+        run(chain, error="credential discovery")
+        run(custom, error="host permission")
+    with patch.dict(os.environ, {PROVIDERS: "cppsecrets.credential_chain"}):
+        run(identity, error="credential discovery")
+        run(custom, error="host permission")
+        run("set enable_external_access=false; " + chain, error="enable_external_access is false")
+        rejected = run(chain.replace("synthetic", "invalid"), error="secret operation failed")
+        if "chain-sensitive-sentinel" in rejected.stdout + rejected.stderr:
+            raise AssertionError("credential provider error escaped")
+    with patch.dict(os.environ, {PROVIDERS: "CPPSecrets.credential_chain,cppsecrets.managed_identity"}):
+        run(chain + identity + catalog, [
+            ("c", "cppsecrets.credential_chain", "name=c;type=gcs;provider=cppsecrets.credential_chain;"
+             "serializable=false;scope=synthetic://;chain=redacted"),
+            ("m", "cppsecrets.managed_identity", "name=m;type=azure;provider=cppsecrets.managed_identity;"
+             "serializable=false;scope=synthetic://"),
+        ])
+    with patch.dict(os.environ, {STORES: "cppsecrets.vault,cppsecrets.hidden,cppsecrets.durable"}):
+        run(chain, error="credential discovery")
+        run(custom.replace("cppsecrets.", ""), error="qualified provider")
+        run(custom.replace("in vault", "in missing"), error="host permission")
+        run(custom.replace("in vault", "in hidden") + query, [])
+        run(custom + query.replace("demo://a/x", "custom-match"), [("custom", "TEMPORARY", "vault")])
+        memory = "create secret base (type demo, token 'synthetic', port 4111, scope 'demo://a'); "
+        inspect = "create secret inspect (type demo, provider 'cppsecrets.stored', scope 'elsewhere'); "
+        run(memory + custom + inspect + query, [("custom", "TEMPORARY", "vault")])
+        run(custom + custom.replace("create", "create or replace").replace("demo://a", "demo://b") + query, [])
+        run(custom + custom.replace("create", "create or replace").replace("in vault", "in hidden"),
+            error="before changing storage")
+        run(custom + "drop secret custom from hidden", error="no secret")
+        run(custom + "set enable_external_access=false; drop secret custom", error="enable_external_access is false")
+        run(custom + "drop secret custom from vault; " + custom + query, [("custom", "TEMPORARY", "vault")])
+        rejected = run(custom.replace("secret custom", "secret reject"), error="secret operation failed")
+        if "storage-sensitive-sentinel" in rejected.stdout + rejected.stderr:
+            raise AssertionError("storage error escaped")
+        durable = custom.replace("in vault", "in durable")
+        run(durable, error="secret operation failed")
+        run(custom.replace("create secret", "create persistent secret"), error="secret operation failed")
+        durable = durable.replace("create secret", "create persistent secret")
+        run(durable + "select name, persistent, storage from duckdb_secrets()", [("custom", True, "durable")])
+        run(durable + query, [("custom", "PERSISTENT", "durable")])
+        run(durable + "drop secret custom; " + query, [])
+
+
+def reopened_store(run):
+    catalog = "select name, persistent, storage, secret_string from duckdb_secrets() order by name"
+    query = "select name, persistent, storage from which_secret('existing://once', 'demo')"
+    create = "create persistent secret seed in archive (type demo, provider 'cppsecrets.stored', scope 'fresh://'); "
+    run(catalog, [])
+    with patch.dict(os.environ, {STORES: "unrelated.archive,cppsecrets.vault"}):
+        run(catalog, [])
+    with patch.dict(os.environ, {STORES: "cppsecrets.archive"}):
+        run(catalog, [
+            ("old", True, "archive", "name=old;type=demo;provider=cppsecrets.stored;serializable=false;scope=old://"),
+            ("seed", True, "archive", "name=seed;type=demo;provider=cppsecrets.stored;serializable=false;scope=existing://"),
+        ])
+        run(query, [("seed", "PERSISTENT", "archive")])
+        run(query.replace("once", "tie"), [("old", "PERSISTENT", "archive")])
+        run(create, error="already")
+        run(create.replace("secret seed", "secret if not exists seed") + query, [("seed", "PERSISTENT", "archive")])
+        replace = create.replace("create", "create or replace")
+        run(replace + query, [])
+        run(replace + query.replace("existing://", "fresh://"), [("seed", "PERSISTENT", "archive")])
+        run("drop secret SEED from archive; " + query, [])
+        run("drop secret seed; select name from duckdb_secrets()", [("rotated",)])
+        run("drop secret seed; drop secret rotated; select name from duckdb_secrets()", [])
+        run("set enable_external_access=false; " + catalog, error="enable_external_access is false")
+
+
 def checks(binary, bridge, fixture):
+    with patch.dict(os.environ, {PROVIDERS: "", STORES: ""}):
+        permissions(cli(binary, f"{bridge}={fixture}"))
+        reopened_store(cli(binary, f"{bridge}={fixture}"))
+        default_checks(binary, bridge, fixture)
+
+
+def default_checks(binary, bridge, fixture):
     explicit_providers(binary, bridge, fixture)
     run = cli(binary, f"{bridge}={fixture}")
     base = "create secret (type demo, token 'synthetic', port 4111); "
@@ -113,12 +202,25 @@ def checks(binary, bridge, fixture):
             raise AssertionError("collection diagnostic exposed secret contents")
 
 
+def fixtures(directory):
+    directory = Path(directory)
+    raw = directory / "cppsecrets.so"
+    build(raw, "cpp_usecrets_fixture.cpp")
+    paths = []
+    for patch_level in (0, 1):
+        fixture = directory / str(patch_level) / "cppsecrets.duckdb_extension"
+        fixture.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(raw, fixture)
+        package(fixture, version=f"v2.0.{patch_level}")
+        paths.append(fixture)
+    return paths
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 4:
-        checks(*sys.argv[1:])
+    if len(sys.argv) > 3:
+        for path in sys.argv[3:]:
+            checks(*sys.argv[1:3], path)
     else:
         with tempfile.TemporaryDirectory() as tmp:
-            fixture = Path(tmp) / "cppsecrets.duckdb_extension"
-            build(fixture, "cpp_usecrets_fixture.cpp")
-            package(fixture)
-            checks(*sys.argv[1:], fixture)
+            for path in fixtures(tmp):
+                checks(*sys.argv[1:], path)

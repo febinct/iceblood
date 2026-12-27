@@ -1,0 +1,183 @@
+/// Each profiled statement has a separate lifetime in every participating
+/// worker. Only the explicitly selected renderer receives SQL or plan text.
+namespace engine
+
+priv struct ExtensionProfile {
+    priv format: str = "",
+    priv hooks: Vec<extension.Function> = [],
+}
+
+priv fn profile_request(f: extension.Function, action: str, format: str, payload: str) -> Option<str> fails { Error } {
+    call_extension_hook(f, action, format, payload) catch { e => fail located("", e) }
+}
+
+priv fn profile_renderer(l: Lake, format: str) -> Option<u64> fails { Error } {
+    let owner: Option<u64> = .None
+    for f in l.extensions {
+        if !f.hook || f.name != "profile" { continue }
+        if profile_request(f, "find", format, "")? is .Some(_) {
+            if owner is .Some(_) { fail said("more than one extension provides the $format profiler") }
+            owner = .Some(f.address)
+        }
+    }
+    owner
+}
+
+priv fn start_extension_profile(l: Lake, text: str, mut run: ExtensionProfile) fails { Error } {
+    if !has_extension_hook(l.extensions, "profile") { return }
+    let p: view DuckProfiling = l.profiling
+    run.format = p.renderer.clone()
+    let fields: Vec<str> = [if p.format == .Extension { text.clone() } else { "" }]
+    fields.append_cloned(p.tracked_metrics)
+    if fields.any(|x: str| -> bool { x.contains("\0") }) { fail said("invalid zero byte in extension profile") }
+    let payload = std.text.join(fields, "\0")
+    for f in l.extensions {
+        if !f.hook || f.name != "profile" || p.format == .Extension && p.owner != .Some(f.address) { continue }
+        if profile_request(f, "begin", run.format, payload)? != .Some("ok") { fail said("extension declined profiling") }
+        run.hooks.push(f.clone())
+    }
+    if p.format == .Extension && run.hooks.len() == 0 { fail said("extension profiler no longer available") }
+}
+
+priv fn abort_extension_profile(mut run: ExtensionProfile) {
+    // Keep the statement or output error and attempt cleanup on every worker,
+    // even if an earlier worker has already exited.
+    while run.hooks.try_pop() is .Some(f) {
+        let _ = (try profile_request(f, "abort", run.format, "")).ok()
+    }
+}
+
+priv fn profile_fields(n: ProfileNode, mut fields: Vec<str>) {
+    fields.push(n.name.clone())
+    fields.push("${n.rows}")
+    fields.push(json_f64(n.seconds))
+    if n.scanned is .Some(s) {
+        fields.push("1")
+        fields.push("${s.rows}")
+        fields.push("${s.groups}")
+        fields.push("${s.groups_there}")
+        fields.push("${s.bytes}")
+    } else { fields.push("0") }
+    fields.push("${n.notes.len()}")
+    for (key, value) in n.notes {
+        fields.push(key.clone())
+        fields.push(value.replace("\0", "\\0"))
+    }
+    fields.push("${n.children.len()}")
+    for child in n.children { profile_fields(child, mut fields) }
+}
+
+priv fn extension_metric(raw: str) -> str fails { Error } {
+    if raw == "-" { return "null" }
+    if raw.starts_with("s") { return json_text(raw[1..]) }
+    if raw.starts_with("u") || raw.starts_with("n") {
+        let n = std.text.parse_u64(raw[1..]) catch { _ => fail said("invalid extension metric") }
+        return if raw.starts_with("n") { json_f64(ns_to_sec(n)) } else { "$n" }
+    }
+    if raw.starts_with("d") {
+        let x = std.num.parse_f64(raw[1..]) catch { _ => fail said("invalid extension metric") }
+        if std.f64.is_finite(x) { return json_f64(x) }
+    }
+    fail said("invalid extension metric")
+}
+
+/// Operators hidden by a secure view have no node. Only an existing
+/// table function step can receive a scan's extra_info fields.
+priv fn scan_profile_notes(mut nodes: Vec<ProfileNode>, name: str, notes: Vec<(str, str)>) -> bool {
+    for node in mut nodes {
+        if !node.received_metrics && node.notes.len() > 0 && node.notes[0].0 == "Step" {
+            let step = std.text.lower(node.notes[0].1)
+            if step == "table function $name" || step.starts_with("table function ") && step.ends_with(".$name") {
+                node.received_metrics = true
+                node.notes.append_cloned(notes)
+                return true
+            }
+        }
+        if scan_profile_notes(mut node.children, name, notes) { return true }
+    }
+    false
+}
+
+priv fn scan_profile_fields(mut nodes: Vec<ProfileNode>, name: str, fields: Vec<str>, pos: u64) -> u64 fails { Error } {
+    let count = std.text.parse_u64(fields[pos + 1][1..]) catch { _ => fail said("invalid extension scan profile") }
+    let start = pos + 2
+    if count > (fields.len() - start) / 2 { fail said("incomplete extension scan profile") }
+    let notes: Vec<(str, str)> = []
+    for i in 0..count {
+        let k = start + i * 2
+        if !fields[k + 1].starts_with("s") || fields[k] == "Step" { fail said("invalid extension scan profile") }
+        notes.push((fields[k].clone(), fields[k + 1][1..].clone()))
+    }
+    let _ = scan_profile_notes(mut nodes, name, notes)
+    start + 2 * count
+}
+
+/// A descriptor without a dot names a top-level field. Dotted names
+/// introduce objects just as query.sql and io.total_bytes_read do.
+priv fn add_extension_metrics(mut metrics: Vec<(str, str, str)>, mut nodes: Vec<ProfileNode>, payload: str) fails { Error } {
+    if payload.len() == 0 { return }
+    let fields = payload.split("\0")
+    if fields.len() % 2 != 0 { fail said("incomplete extension metrics") }
+    let i: u64 = 0
+    while i < fields.len() {
+        let key = std.text.lower(fields[i])
+        if fields[i + 1].starts_with("@") {
+            i = scan_profile_fields(mut nodes, key, fields, i)?
+            continue
+        }
+        let parts = key.split(".")
+        if parts.len() > 32 || parts.any(|k: str| -> bool { k.len() == 0 }) { fail said("invalid extension metric name") }
+        let group: str = if parts.len() > 1 { parts[0].clone() } else { "" }
+        let name: str = if parts.len() > 1 { key[group.len() + 1..].clone() } else { key.clone() }
+        if group == "operator" || (key is "io" | "query" | "operator" | "optimizer" | "physical_planner" | "planner" | "system") {
+            fail said("reserved profile metric $key")
+        }
+        for (section, field, _) in metrics {
+            if section == group && (field == name || field.starts_with("$name.") || name.starts_with("$field.")) ||
+                section == name && group.len() == 0 || section.len() == 0 && field == group {
+                fail said("duplicate profile metric $key")
+            }
+        }
+        metrics.push((move group, move name, extension_metric(fields[i + 1])?))
+        i += 2
+    }
+}
+
+priv fn finish_extension_profile(mut run: ExtensionProfile, mut qp: QueryProfile, total_ns: u64, hidden: bool) -> Option<str> fails { Error } {
+    while run.hooks.try_pop() is .Some(f) {
+        if run.format.len() > 0 {
+            // SQL was sent at begin. All other host metrics are numeric.
+            let fields: Vec<str> = ["$total_ns", "${qp.metrics.len() - 1}"]
+            for (group, name, value) in qp.metrics {
+                if group == "query" && name == "sql" { continue }
+                fields.push("$group.$name")
+                fields.push(value.clone())
+            }
+            profile_fields(qp.children[0], mut fields)
+            let result = profile_request(f, "finish", run.format, std.text.join(fields, "\0"))? ?? fail said("extension declined profile rendering")
+            return .Some(move result)
+        }
+        let reply = profile_request(f, "finish", "", "")? ?? fail said("extension declined metrics")
+        // All scans in the worker share counters. Even a visible scan of
+        // the same function must never receive a secure view's metrics.
+        if !hidden { add_extension_metrics(mut qp.metrics, mut qp.children, reply)? }
+    }
+    .None
+}
+
+priv fn extension_metric_tree(fields: Vec<(str, str)>) -> str {
+    let out: Vec<(str, str)> = []
+    let groups: Vec<str> = []
+    for (key, value) in fields {
+        if (try key.find(".")) is .Ok(dot) {
+            let prefix = key[0..dot].clone()
+            if !groups.contains(prefix) { groups.push(move prefix) }
+        } else { out.push((key.clone(), value.clone())) }
+    }
+    if groups.len() == 0 { return metrics_json(fields) }
+    for group in groups {
+        let children: Vec<(str, str)> = [(key[group.len() + 1..].clone(), value.clone()) for (key, value) in fields if key.starts_with("$group.")]
+        out.push((group.clone(), extension_metric_tree(children)))
+    }
+    metrics_json(out)
+}

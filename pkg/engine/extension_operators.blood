@@ -1,0 +1,57 @@
+/// Scalar operators can add signatures to an existing built-in. Bind
+/// operands only once: a second bind could register an aggregate twice.
+namespace engine
+
+/// An alias is part of the signature here. An overload accepting YAML on
+/// VARCHAR storage must not capture ordinary JSON text, or a raster on
+/// BLOB storage capture a byte concatenation.
+priv fn takes_operator(b: Binder, name: str, args: Vec<exec.Ex>) -> bool {
+    for f in b.extensions {
+        if !f.sql_function() || f.aggregate || f.is_table() || f.name != name { continue }
+        if extension_cost(b, args, f, []) is .None { continue }
+        let .Some(slots) = extension_arguments(f, args.len(), []) else { continue }
+        for i in 0..args.len() {
+            let alias = f.arg_alias(extension_declaration(f, slots.width, i))
+            if alias.len() > 0 && extension_cast_alias(b, args[i]) is .Some(actual) && same_name(alias, actual) {
+                return true
+            }
+        }
+        // Vector metrics normally take lists. A package may supply a
+        // different representation, e.g. an encoded BLOB and a FLOAT array.
+        if name is "<=>" | "<->" && args.any(|a: exec.Ex| -> bool { a.typ != .Null && !is_list(b, a.typ) }) { return true }
+    }
+    false
+}
+
+priv fn bind_infix(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    if !(c.infix is "->" | "->>" | "@>" | "<@" | "<->" | "<=>" | "&&" | "^@" | "**" | "^" | "&" | "|" | "<<" | ">>") {
+        return extension_scalar(mut b, c)?
+    }
+    let args = bind_all(mut b, c.args)?
+    // The SQL parser lowered a <@ b to list_has_all(b, a).
+    if c.infix == "<@" { args.swap(0, 1) }
+    if takes_operator(b, c.infix, args) {
+        let call = sql.Call { name: c.infix.clone(), args: c.args.clone(), at: c.at }
+        if c.infix == "<@" { call.args.swap(0, 1) }
+        return extension_scalar_bound(mut b, call, move args, [])?
+    }
+    if c.infix == "<@" { args.swap(0, 1) }
+    bind_called(mut b, c, args)?
+}
+
+priv fn bind_operator(mut b: Binder, op: sql.BinaryOp, left: sql.Expr, right: sql.Expr, move x: exec.Ex, move y: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if b.extensions.len() > 0 && op is .Add | .Sub | .Mul | .Div | .IntDiv | .Mod | .Concat {
+        let name = operator_text(op)
+        if (extension_cast_alias(b, x) is .Some(_) || extension_cast_alias(b, y) is .Some(_)) && extension_kind(b.extensions, name) == .Scalar {
+            let args: Vec<exec.Ex> = [move x, move y]
+            if takes_operator(b, name, args) {
+                let call = sql.Call { name: move name, args: [left.clone(), right.clone()], at: 0 }
+                return extension_scalar_bound(mut b, call, move args, [])?
+            }
+            let rhs = args.try_pop() ?? fail wrong("missing right operand")
+            let lhs = args.try_pop() ?? fail wrong("missing left operand")
+            return bind_two(mut b, op, move lhs, move rhs)?
+        }
+    }
+    bind_two(mut b, op, move x, move y)?
+}

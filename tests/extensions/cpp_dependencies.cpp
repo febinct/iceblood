@@ -2,6 +2,7 @@
 // static objects, registration captures and exception handling code.
 #include "cpp_fixture.cpp"
 #include "cpp_hooks.hpp"
+#include "../../include/iceblood_duckdb.h"
 #include <array>
 #include <map>
 #include <mutex>
@@ -41,12 +42,16 @@ duckdb::DatabaseInstance &start(void *loader, const char *name) {
 // A package with its own ConnectionManager sees the guard in the registry.
 // Dispatch that callback on a real client, then use the imported query API
 // to exercise its registered transaction state without linking DuckDB.
-std::string guarded_query(duckdb::DatabaseInstance &db, duckdb::Connection &connection) {
+auto connection_guard(duckdb::DatabaseInstance &db) {
     using Shared = std::shared_ptr<void>;
     auto manager = static_cast<char *>(pointer(&db, legacy ? 1600 : 1656));
     auto owner = std::atomic_load(reinterpret_cast<Shared *>(manager + 48));
     auto &hooks = *reinterpret_cast<std::vector<Shared> *>(static_cast<char *>(owner.get()) + 232);
-    auto guard = std::static_pointer_cast<duckdb::ExtensionCallback>(hooks.at(0));
+    return std::static_pointer_cast<duckdb::ExtensionCallback>(hooks.at(0));
+}
+
+std::string guarded_query(duckdb::DatabaseInstance &db, duckdb::Connection &connection) {
+    auto guard = connection_guard(db);
     auto &client = *connection.context;
     guard->OnConnectionOpened(client);
     auto result = connection.Query("select 1");
@@ -55,6 +60,75 @@ std::string guarded_query(duckdb::DatabaseInstance &db, duckdb::Connection &conn
         throw std::runtime_error("expected a failed private query result");
     std::fprintf(stderr, "graph guarded %p\n", static_cast<void *>(&client));
     return result->GetError();
+}
+
+const ib_host &query_host() {
+    auto host = iceblood_duckdb_host_v1 ? iceblood_duckdb_host_v1() : nullptr;
+    if (!host || host->size < sizeof(ib_host)) throw std::runtime_error("missing query host");
+    return *host;
+}
+
+std::string current_database() {
+    auto &host = query_host();
+    std::string names(65536, '\1');
+    if (host.catalog(host.user, names.data(), names.size()) != 1 || !names.front() ||
+        names.find("\0\0", 0, 2) == std::string::npos)
+        throw std::runtime_error("missing current database");
+    return names.substr(0, names.find('\0'));
+}
+
+Number switch_database() {
+    if (current_database() == "private_aux") throw std::runtime_error("wrong initial catalog");
+    auto &host = query_host();
+    constexpr char sql[] = "use private_aux";
+    char error[IB_ERROR_SIZE]{};
+    ib_query_result result{};
+    auto ok = host.query(host.user, sql, sizeof(sql) - 1, &result, error);
+    if (result.release) result.release(result.owner);
+    if (!ok) throw std::runtime_error(error);
+    if (current_database() != "private_aux") throw std::runtime_error("stale catalog after USE");
+    return 1;
+}
+
+// Packages with their own QueryResult implementation can ask the host
+// directly for native rows, without starting their private transaction.
+Number private_rows(duckdb::DatabaseInstance &db) {
+    auto host = &query_host();
+    struct Result : ib_query_result {
+        Result() : ib_query_result{} {}
+        ~Result() { if (release) release(owner); }
+    } rows;
+    char error[IB_ERROR_SIZE]{};
+    {
+        duckdb::Connection connection(db);
+        auto guard = connection_guard(db);
+        guard->OnConnectionOpened(*connection.context);
+        constexpr char sql[] = "select n + ?::bigint from private_items!";
+        Number increment = 7;
+        uint8_t valid = 1;
+        ib_vector arg{IB_BIGINT, &increment, &valid};
+        if (!host->query_params(host->user, sql, sizeof(sql) - 2, 1, &arg, &rows, error))
+            throw std::runtime_error(error);
+        guard->OnConnectionClosed(*connection.context);
+    }
+    // Verify the restricted path rejects a write. A failed or subsequent
+    // successful request must not release the first response's buffers.
+    constexpr char write[] = "delete from private_items";
+    Result denied;
+    if (host->query_plan(host->user, write, sizeof(write) - 1, &denied, error) ||
+        !std::strstr(error, "read-only query"))
+        throw std::runtime_error("missing read-only plan check");
+    constexpr char read[] = "select n from private_items";
+    Result check;
+    if (!host->query_plan(host->user, read, sizeof(read) - 1, &check, error))
+        throw std::runtime_error(error);
+    auto value = [](const Result &result) {
+        if (result.count != 1 || result.schema.count != 1 || result.columns->type != IB_BIGINT ||
+            !*result.columns->valid) throw std::runtime_error("invalid private query result");
+        return *static_cast<Number *>(result.columns->data);
+    };
+    if (value(check) + 7 != value(rows)) throw std::runtime_error("lost private query parameter");
+    return value(rows);
 }
 
 void check_recovery(duckdb::DatabaseInstance &db) {
@@ -82,6 +156,15 @@ void consume(void *loader, const char *name) {
     using Overloads = std::vector<std::shared_ptr<const void>>;
     auto producer = std::static_pointer_cast<const Scalar>(reinterpret_cast<Overloads *>(entry + 416)->at(0));
 
+    // A parent can append an overload directly to a dependency's set.
+    auto appended = std::make_shared<Scalar>();
+    appended->signature.name = "cpp_producer";
+    appended->signature.parameters.clear();
+    appended->execute = [](Chunk &in, ExpressionState &, Vector &out) {
+        for (Index i = 0; i < in.count; ++i) out.get<Number>(i) = 42;
+    };
+    reinterpret_cast<Overloads *>(entry + 416)->push_back(std::move(appended));
+
     // The parent retains and calls the dependency's actual registration.
     auto fn = std::make_shared<Scalar>();
     fn->info = std::make_shared<Capture>();
@@ -99,12 +182,21 @@ void consume(void *loader, const char *name) {
 
 extern "C" __attribute__((visibility("default"))) void cpphooks_duckdb_cpp_init(void *loader) {
     auto &db = start(loader, "cpphooks");
+    current_database(); // The host has a catalog before the first worker request.
     duckdb::ExtensionCallback::Register(duckdb::DBConfig::GetConfig(db), {std::make_shared<Hook>(db)});
     auto fn = std::make_shared<Scalar>();
     fn->info = std::make_shared<Capture>();
     fn->execute = [&db](Chunk &in, ExpressionState &, Vector &out) {
         for (Index i = 0; i < in.count; ++i) {
             auto n = in.columns.at(0).get<Number>(i);
+            if (n == -45) {
+                out.get<Number>(i) = switch_database();
+                continue;
+            }
+            if (n == -44) {
+                out.get<Number>(i) = private_rows(db);
+                continue;
+            }
             if (n == -43) check_recovery(db);
             if (n == -42 && !retained) {
                 retained = std::make_unique<duckdb::Connection>(db);
@@ -113,7 +205,11 @@ extern "C" __attribute__((visibility("default"))) void cpphooks_duckdb_cpp_init(
             out.get<Number>(i) = n + 7;
         }
     };
-    Schema(loader, legacy).add(26, "cpp_producer", std::move(fn));
+    Schema schema(loader, legacy);
+    schema.add(26, "abs", std::make_shared<Scalar>(*fn));
+    schema.add(26, "cpp_producer", std::move(fn));
+    // The group must report a real missing callback against the dependency.
+    schema.add(32, "cpp_missing_window", std::make_shared<Scalar>());
 }
 
 extern "C" __attribute__((visibility("default"))) void cppconsumer_duckdb_cpp_init(void *loader) {

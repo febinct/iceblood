@@ -1,6 +1,8 @@
 #include "catalog.hpp"
 #include "settings.hpp"
+#include "wire.hpp"
 #include <array>
+#include <deque>
 #include <dlfcn.h>
 #include <fstream>
 #include <string_view>
@@ -20,6 +22,7 @@ struct Libraries {
         const ib_extension *adapter = nullptr;
     };
     std::vector<Library> loaded;
+    std::deque<std::string> dependency_names; // Descriptors borrow the prefixed names.
     ~Libraries() {
         for (auto it = loaded.rbegin(); it != loaded.rend(); ++it) {
             if (it->adapter && it->adapter->close) it->adapter->close(it->adapter->user);
@@ -39,6 +42,11 @@ void *package_symbol(Module &m, const char *symbol) {
 }
 
 void Module::skip(const std::string &function, const std::string &reason) {
+    if (owner() != name) {
+        std::fprintf(stderr, "DuckDB partial: %s (dependency of %s): %.200s: %.500s\n",
+                     owner().c_str(), name.c_str(), function.c_str(), reason.c_str());
+        return;
+    }
     // A final overload set can contain definitions from several packages.
     bool grouped = !loading_dependency && libraries && libraries->loaded.size() > 1;
     std::fprintf(stderr, "DuckDB partial: %s%s: %.200s: %.500s\n", name.c_str(),
@@ -121,9 +129,13 @@ std::vector<Package> packages(std::string_view paths) {
 void load_c_adapter(Module &m, Libraries::Library &library) {
     auto init = reinterpret_cast<decltype(&iceblood_extension_init_v1)>(
         dlsym(library.handle, "iceblood_extension_init_v1"));
-    if (!init) throw std::runtime_error("missing Iceblood C adapter entry point");
+    auto with_host = reinterpret_cast<decltype(&iceblood_extension_init_host_v1)>(
+        dlsym(library.handle, "iceblood_extension_init_host_v1"));
+    if (!init && !with_host) throw std::runtime_error("missing Iceblood C adapter entry point");
     char error[IB_ERROR_SIZE]{};
-    auto adapter = init(IB_ABI_V1, m.path.c_str(), error);
+    auto host = with_host ? ipc::query_host() : nullptr;
+    auto adapter = with_host ? with_host(IB_ABI_V1, m.path.c_str(), error, host)
+                             : init(IB_ABI_V1, m.path.c_str(), error);
     if (!adapter) {
         error[sizeof(error) - 1] = 0;
         throw std::runtime_error(*error ? error : "C adapter initialization failed");
@@ -132,7 +144,11 @@ void load_c_adapter(Module &m, Libraries::Library &library) {
     if (ext.abi != IB_ABI_V1 || (ext.size != sizeof(ib_extension) && ext.size != sizeof(ib_extension_with_types)))
         throw std::runtime_error("incompatible C dependency descriptor");
     library.adapter = adapter;
-    if (!ext.name || ext.name != m.name || !ext.count || !ext.functions || ext.count > 65535 - m.descriptors.size())
+    // As in the native loader, a host-aware adapter may publish only SQL
+    // macros. An empty native function table must then be absent entirely.
+    bool sql_only = host && !ext.count && !ext.functions;
+    if (!ext.name || ext.name != m.name ||
+        (!sql_only && (!ext.count || !ext.functions || ext.count > 65535 - m.descriptors.size())))
         throw std::runtime_error("invalid C dependency descriptor");
 
     // C callbacks retain their own type indices. Preserve that prefix in
@@ -163,10 +179,20 @@ void load_c_adapter(Module &m, Libraries::Library &library) {
             m.skip(fn.name ? fn.name : "", "unsupported C dependency callback kind");
             continue;
         }
-        m.descriptors.push_back(fn);
+        auto descriptor = fn;
+        if (fn.kind <= IB_TABLE || fn.kind == IB_COPY || fn.kind == IB_SETTING) {
+            if (!fn.name || fn.flags & IB_REGISTRATION_OWNER)
+                throw std::runtime_error("invalid C dependency registration owner");
+            if (m.name.size() + 1 + strnlen(fn.name, 4096) > 4095)
+                throw std::runtime_error("C dependency name exceeds descriptor limit");
+            auto &name = m.libraries->dependency_names.emplace_back(m.name + ":" + fn.name);
+            descriptor.name = name.c_str();
+            descriptor.flags |= IB_REGISTRATION_OWNER;
+        }
+        m.descriptors.push_back(descriptor);
         m.dependency_types.push_back(count);
     }
-    if (start == m.descriptors.size())
+    if (!sql_only && start == m.descriptors.size())
         throw std::runtime_error("C dependency registered no supported functions: " + m.name);
 }
 

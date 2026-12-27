@@ -7,6 +7,7 @@
 
 namespace ibcpp {
 namespace {
+enum class Conflict : uint8_t { error, ignore, replace, alter };
 constexpr uint8_t scalar_macro = 30, table_macro = 31;
 constexpr size_t max_sql = 16u << 20;
 
@@ -67,7 +68,15 @@ std::string definition(const Macro &macro, bool table) {
     return sql;
 }
 
-std::string statement(const std::string &name, bool table, const std::vector<const Macro *> &forms) {
+bool valid_macro(uint8_t kind, const std::string &name, void *info) {
+    return (kind == scalar_macro || kind == table_macro) && info && !name.empty() &&
+           name.size() <= 4095 && name.find('\0') == std::string::npos;
+}
+}
+
+std::string macro_statement(uint8_t kind, const std::string &name, void *info) {
+    if (!valid_macro(kind, name, info)) throw std::runtime_error("invalid C++ macro registration");
+    const auto &forms = at<std::vector<const Macro *>>(info, layout::function_set);
     if (forms.empty() || forms.size() > 65535) throw std::runtime_error("invalid C++ macro overload count");
     std::string sql = "create macro \"";
     for (char ch : name) {
@@ -82,32 +91,32 @@ std::string statement(const std::string &name, bool table, const std::vector<con
         if (!arities.insert(form->parameters.size()).second)
             throw std::runtime_error("cannot resolve C++ macro overloads of the same arity");
         if (arities.size() > 1) sql += ", ";
-        sql += definition(*form, table);
+        sql += definition(*form, kind == table_macro);
         if (sql.size() > max_sql) throw std::runtime_error("C++ macro SQL too large");
     }
     return sql;
 }
-}
 
 bool capture_macro(Module &m, uint8_t kind, const std::string &name, void *info) {
-    if ((kind != scalar_macro && kind != table_macro) || !info || name.empty() ||
-        name.size() > 4095 || name.find('\0') != std::string::npos) return false;
+    if (!valid_macro(kind, name, info)) return false;
     if (!m.macro_state) m.macro_state = std::make_shared<Macros>();
     auto &macros = *static_cast<Macros *>(m.macro_state.get());
     auto key = std::make_pair(kind, type_key(name));
-    auto conflict = at<uint8_t>(info, 10);
-    if (conflict > 2) return false;
+    auto conflict = at<Conflict>(info, 10);
+    if (conflict > Conflict::alter) return false;
     if (macros.entries.count(key)) {
-        if (!conflict) throw std::runtime_error("C++ macro already exists: " + name);
-        if (conflict == 1) return true;
+        if (conflict == Conflict::error) throw std::runtime_error("C++ macro already exists: " + name);
+        if (conflict == Conflict::ignore) return true;
+        // ALTER_ON_CONFLICT creates the first declaration. CreateMacroInfo
+        // has no GetAlterInfo to merge a subsequent one into it.
+        if (conflict == Conflict::alter) throw std::runtime_error("cannot alter existing C++ macro: " + name);
     }
     // CreateMacroInfo and its expression trees are borrowed only during
     // registration. Retain the text, never an extension-owned pointer.
     auto &sql = macros.entries[key];
     if (!sql.empty()) macros.bytes -= sql.size() + 1;
     try {
-        sql = statement(name, kind == table_macro,
-                        at<std::vector<const Macro *>>(info, layout::function_set));
+        sql = macro_statement(kind, name, info);
         if (sql.size() + 1 > max_sql - macros.bytes) throw std::runtime_error("C++ macro catalog too large");
         macros.bytes += sql.size() + 1;
     } catch (const std::exception &e) {

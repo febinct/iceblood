@@ -1023,9 +1023,16 @@ fn Parser.table_function(mut p: Parser, name: str, move args: Vec<Expr>, at: u64
                 p.i += assigned - 1
                 named.push((std.text.lower(key), p.expr()?))
             } else {
-                if named.len() > 0 { fail SyntaxError { at: p.tokens[p.i].at, what: "a value without a name can't follow one with a name" } }
                 let from = p.i
                 let arg = p.expr()?
+                // An extension's rendered table macro can use both name := value
+                // and (name = value). Only an unqualified name is an option.
+                if arg is .Binary { op, left, right } && op == .Eq && left is .Column { path, .. } && path.len() == 1 {
+                    named.push((std.text.lower(path[0]), right.clone()))
+                    if !p.take_symbol(",") { break }
+                    continue
+                }
+                if named.len() > 0 { fail SyntaxError { at: p.tokens[from].at, what: "a value without a name can't follow one with a name" } }
                 match move arg {
                     .Scalar { query } => {
                         // Only retain a direct, self-contained query. The
@@ -1383,11 +1390,7 @@ fn Parser.others(mut p: Parser) -> Expr fails { SyntaxError } {
         let right: Expr = if t.text == "->" { p.arrow_end()? } else { p.bitwise()? }
         left = match t.text {
             "||" => Expr.Binary { op: .Concat, left: move left, right: move right },
-            "->" => Expr.Call { call: Call { name: "json_extract", args: [move left, move right], at: t.at } },
-            "@>" => Expr.Call { call: Call { name: "list_has_all", args: [move left, move right], at: t.at } },
-            "<@" => Expr.Call { call: Call { name: "list_has_all", args: [move right, move left], at: t.at } },
-            "->>" => Expr.Call { call: Call { name: "json_extract_string", args: [move left, move right], at: t.at } },
-            name => Expr.Call { call: Call { name: name.clone(), args: [move left, move right], at: t.at } },
+            _ => infix_call(t, move left, move right),
         }
         p.grow(under, if t.text == "||" { 1 } else { HEAVY })?
     }
@@ -1398,8 +1401,9 @@ fn Parser.others(mut p: Parser) -> Expr fails { SyntaxError } {
 @cold
 fn Parser.named_operator(mut p: Parser, move left: Expr) -> Expr fails { SyntaxError } {
     p.i += 2
+    let path: Vec<str> = []
     while p.symbol_at(1, ".") {
-        let _ = p.any_name("a schema")?
+        path.push(p.any_name("a schema")?)
         p.i += 1
     }
     let t: Token = p.tokens[p.i].clone()
@@ -1407,6 +1411,11 @@ fn Parser.named_operator(mut p: Parser, move left: Expr) -> Expr fails { SyntaxE
     p.i += 1
     p.expect_symbol(")")?
     let right: Expr = p.bitwise()?
+    if path.len() > 0 {
+        path.push(t.text.clone())
+        let name = kept_name(path)
+        if name != t.text { return Expr.Call { call: Call { name: move name, args: [move left, move right], at: t.at } } }
+    }
     let op: Option<BinaryOp> = match t.text {
         "+" => .Some(.Add), "-" => .Some(.Sub), "*" => .Some(.Mul), "/" => .Some(.Div), "//" => .Some(.IntDiv), "%" => .Some(.Mod), "||" => .Some(.Concat),
         "=" | "==" => .Some(.Eq), "<>" | "!=" => .Some(.NotEq), "<" => .Some(.Less), "<=" => .Some(.LessEq), ">" => .Some(.Greater), ">=" => .Some(.GreaterEq),
@@ -1415,8 +1424,13 @@ fn Parser.named_operator(mut p: Parser, move left: Expr) -> Expr fails { SyntaxE
     if op is .Some(o) { return Expr.Binary { op: o, left: move left, right: move right } }
     if t.text is "~~" | "~~*" | "!~~" | "!~~*" { return Expr.Like { arg: move left, pattern: move right, escape: "", fold: t.text.ends_with("*"), negated: t.text.starts_with("!") } }
     if t.text is "~" | "~*" | "!~" | "!~*" { return matched_by(t, move left, move right) }
+    infix_call(t, move left, move right)
+}
+
+priv fn infix_call(t: Token, move left: Expr, move right: Expr) -> Expr {
     let name: str = match t.text { "->" => "json_extract", "->>" => "json_extract_string", "@>" | "<@" => "list_has_all", w => w.clone() }
-    Expr.Call { call: Call { name: move name, args: if t.text == "<@" { [move right, move left] } else { [move left, move right] }, at: t.at } }
+    let args: Vec<Expr> = if t.text == "<@" { [move right, move left] } else { [move left, move right] }
+    Expr.Call { call: Call { name: move name, args: move args, at: t.at, infix: t.text.clone() } }
 }
 
 /// `left ~ right` and the like, by the operator `t`.
@@ -1441,7 +1455,7 @@ fn Parser.arrow_end(mut p: Parser) -> Expr fails { SyntaxError } {
 }
 
 /// `left` and `right` as the arguments of a function that is written between them.
-priv fn between(t: Token, left: Expr, right: Expr) -> Expr { Expr.Call { call: Call { name: t.text.clone(), args: [left.clone(), right.clone()], at: t.at } } }
+priv fn between(t: Token, left: Expr, right: Expr) -> Expr { infix_call(t, left.clone(), right.clone()) }
 
 fn Parser.bitwise(mut p: Parser) -> Expr fails { SyntaxError } {
     let left: Expr = p.inverted()?
@@ -1847,13 +1861,16 @@ fn Parser.named_value(mut p: Parser, t: Token) -> Expr fails { SyntaxError } {
         if p.symbol_at(1, "(") {
             // The arguments are twice as deep in the stack as those of a plain call.
             p.enter()?
-            if t.kind == .Word && (path.len() == 1 && path[0] is "main" | "pg_catalog" || path.len() == 2 && path[0] == "system" && path[1] is "main" | "pg_catalog") {
+            // Extension macros render the system catalog as "system".main.
+            let system = path.len() == 2 && std.text.eq_ignore_ascii_case(path[0], "system")
+            if t.kind == .Word && path.len() == 1 && path[0] is "main" | "pg_catalog" || system && std.text.lower(path[1]) is "main" | "pg_catalog" {
                 // The schemas that functions are in.
                 let f: Token = p.tokens[p.i].clone()
                 let _ = p.any_name("a function")?
                 let c: Call = p.call(f)?
                 p.depth -= 1
                 c.built_in = path[0] != "main"
+                c.system_main = system && std.text.eq_ignore_ascii_case(path[1], "main")
                 return Expr.Call { call: move c }
             }
             if path.len() == 2 && path[1] == "main" { path = [path[0].clone()] }
@@ -2188,7 +2205,9 @@ priv fn Parser.text_call(mut p: Parser, w: str) -> Option<(str, Vec<Expr>)> fail
 fn Parser.call(mut p: Parser, t: Token, before: u64 = 0) -> Call fails { SyntaxError } {
     p.expect_symbol("(")?
     let c = Call { name: std.text.lower(t.text), args: [], at: t.at }
-    if p.is_symbol("*") && !p.word_at(1, "columns") {
+    // COUNT(*) takes no expression. In COLUMNS(list_filter(*, lambda ...))
+    // the star is the list of input column names.
+    if p.is_symbol("*") && p.symbol_at(1, ")") {
         p.i += 1
         c.star = true
     } else if !p.is_symbol(")") {

@@ -153,7 +153,7 @@ static DUCKDB_V2_ERROR function_bind_get_arg_type(bind_handle info, idx_t index,
     if (fn->desc.kind == PRAGMA_KIND) return ib_value_type(in->defaults[index], type, err);
     if (index >= fn->desc.argc)
         t = ib_logical(ib_duck_type(in->types, fn->keywords.fields[index - fn->desc.argc].type));
-    else if (fn->desc.args[index] != IB_ANY) t = ib_retain(fn->arguments[index]);
+    else if (!ib_any_parameter(fn->desc.args[index])) t = ib_retain(fn->arguments[index]);
     else if (omitted(in, index))
         return ib_value_type(in->defaults[index], type, err);
     else t = ib_argument(fn, in->types, index, &in->args[index]);

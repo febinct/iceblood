@@ -50,3 +50,37 @@ test "a native COPY source needs a non-null text path" {
         assert (try copy_path(.Number { text: "1" }, "", [], mut lake, pool, true)) is .Err(.Query { what: "COPY FROM needs a file name as text", .. })
     }
 }
+
+test "COPY rewrites preserve scalar kinds, decimal scale and embedded delimiters" {
+    let j = Job { text: "", known: [], limits: Limits {} }
+    let payload = "\nmessage:s:3a0a00c3a9\nblank:s:\nskip:s:38\nflag:b:false\ndelta:n:-1.20"
+    let options = rewritten_copy_options("records$payload", j.limits.memory)?
+    assert copy_rewrite_payload(j, options)? == payload
+    let input = copy_input(j, "out", sql.copy_arguments(options)?)?
+    assert input.names == ["blank", "delta", "flag", "message", "skip"]
+    assert input.values[0].texts == [std.bytes.of_str("")]
+    assert input.values[1].bits == [-120i64]
+    assert input.values[2].bits == [0i64]
+    assert input.values[3].texts == [std.bytes.of_str(":\n\0é")]
+    assert input.values[4].texts == [std.bytes.of_str("8")]
+}
+
+test "COPY rewrites accept only one format and well formed scalar options" {
+    for invalid in ["", "csv\n", "csv; select 1", "csv\nformat:s:78", "csv\na:b:1", "csv\na:n:1 + 2",
+                    "csv\na:n:NaN", "csv\na:n:-", "csv\na:s:ff", "csv\na:s:0", "csv\na:x:1",
+                    "csv\na:s:41\nA:b:true", "csv\n:xx", "csv\na:é:1", "csv\nx:n:1;"] {
+        assert (try rewritten_copy_options(invalid, 1 << 20)) is .Err(_)
+    }
+    assert (try rewritten_copy_options("csv\nheader:b:true", 12)) is .Err(.Memory { .. })
+}
+
+test "only the module registering a COPY format can rewrite it" {
+    let fs: Vec<extension.Function> = [
+        extension.Function { name: "records", copy: true, args: [], result: 0, aggregate: false, flags: 0, address: 6, extension_name: "first" },
+        extension.Function { name: "copy", hook: true, args: [4, 4, 4], result: 4, aggregate: false, flags: 0, address: 7, extension_name: "second" },
+    ]
+    assert copy_planner(fs, 6) is .None
+    fs[1].extension_name = "first"
+    let .Some((index, format)) = copy_planner(fs, 6) else { assert false; return }
+    assert index == 1 && format == "records"
+}

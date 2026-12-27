@@ -11,9 +11,11 @@ struct Shape {
 
 uint64_t Module::shape(uint64_t kind, const std::vector<std::pair<std::string, uint64_t>> &children) {
     const bool spatial = kind == IB_GEOMETRY || kind == IB_GEOGRAPHY;
-    const bool named = spatial || kind == IB_STRUCT;
+    const bool named = spatial || kind == IB_STRUCT || kind == IB_UNION;
     if (children.empty() || children.size() >= 4096 ||
         !(kind == IB_STRUCT || (kind == IB_LIST && children.size() == 1) ||
+          (kind == IB_UNION && children.size() >= 2 && children.size() <= 256 &&
+           children.front().first.empty() && children.front().second == IB_UTINYINT) ||
           (spatial && children.size() == 1 && children[0].second == IB_BLOB) ||
           (kind == IB_MAP && children.size() == 2)))
         throw std::runtime_error("invalid C++ extension type shape");
@@ -44,7 +46,8 @@ uint64_t Module::shape(uint64_t kind, const std::vector<std::pair<std::string, u
         if (s->nodes > 4096 || s->depth > 32) throw std::runtime_error("C++ extension type too large");
         const char *label = nullptr;
         if (named) {
-            if ((!spatial && name.empty()) || name.size() >= 4096 || name.find('\0') != std::string::npos)
+            const bool tag = kind == IB_UNION && s->columns.empty();
+            if ((!spatial && !tag && name.empty()) || name.size() >= 4096 || name.find('\0') != std::string::npos)
                 throw std::runtime_error(spatial ? "invalid C++ CRS" : "invalid C++ struct field name");
             s->bytes += name.size() + 1;
             s->names.push_back(name);
@@ -61,6 +64,15 @@ uint64_t Module::shape(uint64_t kind, const std::vector<std::pair<std::string, u
 void Module::add(std::unique_ptr<Function> fn) {
     if (functions.size() >= 65535) throw std::runtime_error("too many C++ extension functions");
     auto &desc = fn->desc;
+    // The worker still binds settings and formats by their original names.
+    // Only the host sees the owner prefix, before any type alias metadata.
+    if (publishing && ((desc.kind <= IB_TABLE && owner() != name) ||
+                       desc.kind == IB_SETTING || desc.kind == IB_COPY)) {
+        auto &raw = fn->descriptor_name.empty() ? fn->name : fn->descriptor_name;
+        if (owner().size() + 1 + raw.size() > 4095) return skip(fn->name, "owner exceeds descriptor limit");
+        fn->descriptor_name = owner() + ":" + raw;
+        desc.flags |= IB_REGISTRATION_OWNER;
+    }
     desc.name = fn->descriptor_name.empty() ? fn->name.c_str() : fn->descriptor_name.c_str();
     desc.args = fn->args.data();
     desc.argc = fn->args.size();
@@ -70,6 +82,11 @@ void Module::add(std::unique_ptr<Function> fn) {
         if (!fn->names.empty()) fn->table.base.names = fn->names.data();
         fn->table.base.user = fn.get();
         desc.user = &fn->table.base;
+        if (desc.flags & IB_WIDE_ARGS) {
+            fn->wide = std::make_shared<ib_wide_parameters>(ib_wide_parameters{
+                fn->table, fn->tail.empty() ? nullptr : fn->tail.data(), fn->keyword_type});
+            desc.user = fn->wide.get();
+        }
     }
     functions.push_back(std::move(fn));
 }

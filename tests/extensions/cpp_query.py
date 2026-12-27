@@ -12,6 +12,31 @@ def checks(binary, bridge, library):
         expr = "cpp_query('" + sql.replace("'", "''") + "')"
         return f"select try({expr}) as id" if catch else f"select {expr} as id"
 
+    # A macro installed through the catalog lives in the enclosing session.
+    # The package owns its rendering, which must contain only one definition.
+    script(binary, plugin, [
+        "select cpp_macro('() AS (42)') as id", "select loaded_macro() as id",
+        "select cpp_macro_if_absent('() AS (99)') as id", "select loaded_macro() as id",
+        "begin", "select cpp_macro('() AS (7)') as id", "select loaded_macro() as id",
+        "rollback", "select loaded_macro() as id",
+    ], [(1,), (42,), (1,), (42,), (1,), (7,), (42,)])
+    # A qualified attached macro and a session macro must stay distinct.
+    script(binary, plugin, [
+        "create macro loaded_macro() as 3", "attach ':memory:' as aux",
+        "create macro aux.main.loaded_macro() as 4", "use aux",
+        "select cpp_macro('() AS (5)') as id",
+        "select main.loaded_macro() as id, aux.main.loaded_macro() as other",
+    ], [(3, 4)], error="catalog is read-only")
+    script(binary, plugin, [
+        "create macro loaded_macro() as 3",
+        "select cpp_macro('() AS (5); create macro extra() AS (8)') as id",
+        "select loaded_macro() as id",
+    ], [(3,)], error="expected exactly one CREATE MACRO")
+    script(binary, plugin, [
+        "create macro loaded_macro() as 3", "begin transaction read only",
+        "select cpp_macro('() AS (5)') as id", "rollback", "select loaded_macro() as id",
+    ], [(3,)], error="catalog is read-only")
+
     # The fixture prepares once and executes twice. Binding (including NULL
     # and embedded NUL bytes) must work for reads and for writes, and neither
     # describe nor the rejected calls may execute the insert.

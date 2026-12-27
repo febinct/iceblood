@@ -3,7 +3,7 @@
 #include <deque>
 
 namespace ibcpp {
-inline constexpr uint8_t any_id = 3;
+inline constexpr uint8_t any_id = 3, type_id = 6;
 inline constexpr uint8_t sqlnull_id = 1, enum_id = 104, union_id = 107, array_id = 108,
                          variant_id = 109, tuple_id = 110;
 // One intrusive reference. Ownership can pass in either direction across
@@ -51,6 +51,9 @@ uint8_t logical_id(const void *logical);
 bool is_any(const LogicalType &);
 bool has_any(const LogicalType &);
 LogicalType bind_any(const LogicalType &declared, const LogicalType &concrete);
+LogicalType parameter_target(const LogicalType &);
+uint64_t parameter_type(Module &, const LogicalType &, bool table);
+LogicalType specialize_parameter(const Module &, const LogicalType &, const ib_call &, size_t index);
 uint64_t table_parameter_type(Module &, const LogicalType &);
 Value make_table_value(const LogicalType &, const ib_vector &, std::deque<std::string> &buffers);
 void validate_union(const std::vector<Value> &);
@@ -61,6 +64,7 @@ LogicalType pointer_type();
 LogicalType unknown_type();
 LogicalType sqlnull_type();
 LogicalType type_type();
+std::string type_name(const std::string &encoded);
 LogicalType make_type(const Module &, uint64_t ib);
 LogicalType copy_type(const void *logical);
 Value make_value(const LogicalType &, const ib_vector &, uint64_t row = 0);

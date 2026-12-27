@@ -741,6 +741,11 @@ priv fn step<C, S: Sink<C>>(
                 if plan.files[u.file].format == .Positions {
                     if u.avro is .Some(p) { run_positions(mut w, shared, plan, u.file, p)? }
                     close_unit(lock, pool, closing(mut w, rank), 0, 0)
+                } else if plan.files[u.file].stream.len() > 0 {
+                    let .Some(part) = u.avro else { fail unsupported(from.at, "missing stream partition") }
+                    let data: [u8] = plan.files[u.file].stream[..]
+                    run_text_bytes(mut w, shared, plan, u.file, u.seq_rank, part, data)?
+                    close_unit(lock, pool, closing(mut w, rank), 0, 0)
                 } else if from.local {
                     run_local(mut w, shared, mut net, from.at, plan, pool, lock, move u)?
                 } else {
@@ -2387,17 +2392,21 @@ priv fn map_file(mut net: Local, path: str, pool: objstore.Pool) -> bool needs {
     true
 }
 
+priv fn run_text_bytes<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, file: u64, rank: u64, given: AvroPart, data: [u8]) needs { std.sys.Fs } fails { ScanError } {
+    let at = objstore.ReadPlan.identity(data.len())
+    let p: AvroPart = given.clone()
+    w.part = rank
+    w.part_rows = 0
+    while !run_rows(mut w, shared, plan, file, mut p, data, at)? {}
+}
+
 priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut r: Unit) needs { std.sys.Fs, std.sys.Clock } fails { ScanError } {
     let opened: bool = map_file(mut net, path, pool)?
     let data: [u8] = net.map[0].view_of()
     let at: objstore.ReadPlan = objstore.ReadPlan.identity(data.len())
     if r.avro is .Some(given) {
         pool.note_fs("READ", path, std.u64.saturating_sub(given.to, given.from), given.from)
-        let p: AvroPart = given.clone()
-        w.part = r.seq_rank
-        w.part_rows = 0
-        while !run_rows(mut w, shared, plan, r.file, mut p, data, at)? {}
-        return
+        return run_text_bytes(mut w, shared, plan, r.file, r.seq_rank, given, data)?
     }
     let before_bytes: u64 = w.stats.cursors.bytes_read
     let paged: u64 = pool.paged(plan.files[r.file].url, plan.files[r.file].frozen)

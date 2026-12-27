@@ -79,6 +79,14 @@ void publish_pair(Module &m, const Registration &cast, const void *node) {
     const auto binder = at<CastBinder>(node, size);
     const auto cost = at<int64_t>(node, size + 8);
     if (!binder && !at<Cast>(node)) throw std::runtime_error("missing C++ cast callback");
+    // A bare STRUCT has no physical fields. It is distinct from the
+    // explicit STRUCT(any ANY) wildcard used for relaxed cast matching.
+    auto check = [](const LogicalType &type, const char *side) {
+        if (type.id() == 100 && !type.child_count())
+            throw std::runtime_error(std::string("C++ cast ") + side + " has no STRUCT fields");
+    };
+    check(cast.source, "source");
+    check(cast.target, "target");
     auto from = read_type(m, &cast.source);
     auto to = read_type(m, &cast.target);
     const auto source = encoded_alias(cast.source), target = encoded_alias(cast.target);
