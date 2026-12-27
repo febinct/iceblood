@@ -1,0 +1,409 @@
+/// Re-executing a compiled pipeline over a table whose rows are swapped each turn, for recursive CTEs.
+namespace exec
+
+/// Working and growing tables prepared for repeated execution of a recursive step.
+pub struct Prepared {
+    pub work: u64,
+    pub out: u64,
+    pub dicts: Vec<u64>,
+    pub types: Vec<Type>,
+}
+
+/// A compiled pipeline and its single worker kept alive across turns of a `UNION ALL` recursion.
+pub struct Rerun {
+    priv prog: Prog,
+    priv worker: Worker,
+    priv none: scan.Batch,
+    priv work_table: u64,
+    priv work_store: u64,
+    priv out_table: u64,
+    priv out_store: u64,
+    priv col_dicts: Vec<u64>,
+    priv col_types: Vec<Type>,
+    priv wide_keys: bool,
+    priv pipe: Pipeline,
+}
+
+/// Reset worker-local string tables once they pass these thresholds so long string-building recursions stay bounded.
+priv const OWN_RESET_BYTES: u64 = 1_048_576
+priv const OWN_RESET_STRINGS: u64 = 8_192
+
+/// Whether column values of `have` can be stored and read under bound column type `want`.
+priv fn compatible_type(have: Type, want: Type) -> bool {
+    if have == want || have == .Null { return true }
+    if have is .Text | .Json && want is .Text | .Json { return true }
+    !have.is_bytes() && !want.is_bytes() && have.is_number() && want.is_number() && have.scale() == want.scale()
+}
+
+/// Interns non-null string ids of `vals` from `src` into `dst`.
+@overflow(wrap)
+priv fn renumber_strings(mut vals: [i64], nulls: bool, valid: [u64], n: u64, src: parquet.StrTable, mut dst: parquet.StrTable)
+    requires n <= vals.len()
+{
+    let src_len: u64 = src.len()
+    if src_len > 0 && n > 64 && src_len <= n * 2 {
+        let map: Vec<i64> = Vec.filled<i64>(src_len, -1)
+        for i in 0..n {
+            if nulls && !bit(valid, i) { continue }
+            let id: u64 = vals[i].to_u64()
+            if map[id] < 0 { map[id] = dst.intern(src.at(id)).to_i64() }
+            vals[i] = map[id]
+        }
+        return
+    }
+    for i in 0..n {
+        if nulls && !bit(valid, i) { continue }
+        vals[i] = dst.intern(src.at(vals[i].to_u64())).to_i64()
+    }
+}
+
+/// Allocates dedicated working and growing output tables from `base_table` with unified dictionaries per byte column.
+pub fn Context.prepare_rerun(mut cx: Context, base_table: u64, ids: Vec<u64>, types: Vec<Type>) -> Option<Prepared>
+    needs { std.tasks.Tasks }
+{
+    if ids.len() != types.len() || cx.on_disk(base_table) || cx.has_pieces(base_table) { return .None }
+    if cx.tables[base_table].ids != ids { return .None }
+    let base_store: u64 = cx.tables[base_table].store
+    let width: u64 = ids.len()
+    if cx.stores[base_store].cols.len() != width { return .None }
+    for k in 0..width {
+        let c: view Col = cx.stores[base_store].cols[k]
+        if cx.nest_of(c) is .Some(_) || !compatible_type(c.typ, types[k]) { return .None }
+    }
+    cx.unify_texts(base_table)
+    let n: u64 = cx.stores[base_store].n
+    let col_dicts: Vec<u64> = []
+    let work_cols: Vec<Col> = []
+    let out_cols: Vec<Col> = []
+    for k in 0..width {
+        let want: Type = types[k]
+        let dict_id: u64 = 0
+        let vals: Vec<i64> = cx.stores[base_store].cols[k].vals.clone()
+        let high: Vec<i64> = cx.stores[base_store].cols[k].high.clone()
+        let nulls: bool = cx.stores[base_store].cols[k].nulls
+        let valid: Vec<u64> = cx.stores[base_store].cols[k].valid.clone()
+        if want.is_bytes() {
+            let fresh: parquet.StrTable = parquet.StrTable.new()
+            let src_typ: Type = cx.stores[base_store].cols[k].typ
+            let src_dict: u64 = cx.stores[base_store].cols[k].dict
+            if src_typ.is_bytes() && n > 0 {
+                renumber_strings(mut vals.slice_mut(0, n), nulls, valid, n, cx.dicts[src_dict], mut fresh)
+            }
+            dict_id = cx.add_dict(move fresh)
+        }
+        col_dicts.push(dict_id)
+        let wcol = Col { typ: want, vals: vals.clone(), high: high.clone(), nulls: nulls, valid: valid.clone(), dict: dict_id }
+        let ocol = Col { typ: want, vals: move vals, high: move high, nulls: nulls, valid: move valid, dict: dict_id }
+        work_cols.push(move wcol)
+        out_cols.push(move ocol)
+    }
+    let work: u64 = cx.add(Rows.of(n, move work_cols), ids)
+    let out: u64 = cx.add(Rows.of(n, move out_cols), ids)
+    .Some(Prepared { work: work, out: out, dicts: move col_dicts, types: types.clone() })
+}
+
+/// Checks that `p` is an in-memory collect pipeline over `work_store` with only filters, computes, and inner joins.
+priv fn check_pipeline(cx: Context, p: Pipeline, work_store: u64, expected_outs: Option<u64>) -> bool {
+    let .Table { table } = p.source else { return false }
+    if cx.tables[table].store != work_store { return false }
+    let .Collect { ids } = p.finish else { return false }
+    if expected_outs is .Some(w) && ids.len() != w { return false }
+    for s in p.steps {
+        match s {
+            .Filter { .. } | .Compute { .. } => {}
+            .Join { join } => {
+                if join.kind != .Inner || ends_in_touch(s) || join.notes is .Some(_) { return false }
+                if cx.on_disk(join.build) || cx.has_pieces(join.build) || cx.too_large(join.build) { return false }
+            }
+            .Unnest { .. } => { return false }
+        }
+    }
+    true
+}
+
+/// Compiles `p` once for repeated execution, retrying with wide keys if a build column exceeds 64 bits.
+priv fn compile_once(mut cx: Context, p: Pipeline, wide: bool, halt: std.sync.Atomic<bool>) -> (Prog, bool)
+    needs { std.tasks.Tasks } fails { Error }
+{
+    let prev: bool = cx.words
+    let use_wide: bool = prev || wide || cx.has_large_key(p)
+    cx.words = use_wide
+    let tried: Result<Prog, Error> = try {
+        cx.index_wide(p, 0, p.steps.len(), halt)?
+        compile(mut cx, p, 0, p.steps.len())?
+    }
+    if !use_wide && met_large_key(tried) {
+        use_wide = true
+        cx.words = true
+        tried = try {
+            cx.index_wide(p, 0, p.steps.len(), halt)?
+            compile(mut cx, p, 0, p.steps.len())?
+        }
+    }
+    cx.words = prev
+    let made: Prog = move tried?
+    made.number_rows(cx)
+    // Working dictionaries grow every turn; do not cache full-dictionary lookups across them.
+    made.few = 0
+    (move made, use_wide)
+}
+
+/// Validates that a compiled `Prog` is compatible with repeated single-worker execution.
+priv fn prog_ok(made: Prog, col_types: Vec<Type>, count_only: bool) -> bool {
+    if !(made.sink is .Collect) || made.keeps.len() > 0 || made.trees.len() > 0 || made.spreads.len() > 0 { return false }
+    if made.ordered is .Some(_) || made.ranked is .Some(_) || made.notes is .Some(_) { return false }
+    if count_only { return true }
+    if made.outs.len() != col_types.len() { return false }
+    for k in 0..col_types.len() {
+        let m: Meta = made.meta[made.outs[k].to_u64()]
+        if !compatible_type(m.typ, col_types[k]) { return false }
+        if col_types[k].is_bytes() && m.names is .Scan(_) | .Slot { .. } { return false }
+    }
+    true
+}
+
+/// Creates a worker bound to `prog`, keeping `cx.progs[0]` unchanged on return.
+priv fn make_worker(mut cx: Context, move prog: Prog) -> (Prog, Worker) {
+    let saved: Prog = std.mem.replace<Prog>(mut cx.progs[0], move prog)
+    let w: Worker = Worker.new(cx, 0)
+    let kept: Prog = std.mem.replace<Prog>(mut cx.progs[0], move saved)
+    (move kept, move w)
+}
+
+/// Compiles a recursive step once for repeated execution over `prep.work`, appending to `prep.out`.
+pub fn Rerun.new(mut cx: Context, move prep: Prepared, move p: Pipeline, halt: std.sync.Atomic<bool>) -> Option<Rerun>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
+{
+    let work_store: u64 = cx.tables[prep.work].store
+    let out_store: u64 = cx.tables[prep.out].store
+    if !check_pipeline(cx, p, work_store, .Some(prep.types.len())) { return .None }
+    cx.load_builds(p)?
+    cx.unify_for(p)
+    let (made, wide) = compile_once(mut cx, p, false, halt)?
+    if !prog_ok(made, prep.types, false) { return .None }
+    let (kept, w) = make_worker(mut cx, move made)
+    .Some(Rerun {
+        prog: move kept, worker: move w, none: scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] }),
+        work_table: prep.work, work_store: work_store, out_table: prep.out, out_store: out_store,
+        col_dicts: move prep.dicts, col_types: move prep.types, wide_keys: wide, pipe: move p,
+    })
+}
+
+/// Compiles a `Cycle.reader` filter/projection once to count surviving rows per turn.
+pub fn Rerun.for_count(mut cx: Context, work_table: u64, move p: Pipeline, halt: std.sync.Atomic<bool>) -> Option<Rerun>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
+{
+    let work_store: u64 = cx.tables[work_table].store
+    if !check_pipeline(cx, p, work_store, .None) { return .None }
+    cx.load_builds(p)?
+    cx.unify_for(p)
+    let (made, wide) = compile_once(mut cx, p, false, halt)?
+    if !prog_ok(made, [], true) { return .None }
+    let (kept, w) = make_worker(mut cx, move made)
+    .Some(Rerun {
+        prog: move kept, worker: move w, none: scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] }),
+        work_table: work_table, work_store: work_store, out_table: work_table, out_store: work_store,
+        col_dicts: [], col_types: [], wide_keys: wide, pipe: move p,
+    })
+}
+
+pub fn Rerun.out_table(r: Rerun) -> u64 { r.out_table }
+
+pub fn Rerun.work_table(r: Rerun) -> u64 { r.work_table }
+
+/// Clears per-turn worker state and runs the compiled program currently in `cx.progs[0]` over `n` rows.
+@overflow(wrap)
+priv fn Rerun.exec_batch(mut r: Rerun, cx: Context, halt: std.sync.Atomic<bool>, n: u64) -> u64
+    fails { Error }
+{
+    let at: u64 = cx.progs[0].rows.to_u64()
+    r.worker.regs[at].reset()
+    let row_ids: [i64] = r.worker.regs[at].vals.slice_mut(0, n)
+    for i in 0..n { row_ids[i] = i.to_i64() }
+    r.worker.fed = 0
+    r.worker.error = .None
+    r.worker.full = false
+    r.worker.why = ""
+    r.worker.unread.clear()
+    r.worker.turn = .None
+    r.worker.share = .None
+    r.worker.all_rows = false
+    r.worker.passing = 0
+    r.worker.heavy = 0
+    for c in mut r.worker.cols {
+        c.vals.clear()
+        c.high.clear()
+        c.valid.clear()
+        c.nulls = false
+    }
+    if r.worker.own.len() > 0 { r.worker.next_texts(cx) }
+    let _ = r.worker.exec(cx, halt, r.none, [], 0, cx.progs[0].ins.len(), n)
+    if r.worker.error is .Some(e) {
+        let err: Error = e.clone()
+        r.worker.error = .None
+        fail err
+    }
+    r.worker.fed
+}
+
+/// Drops worker-local dictionaries and text-call caches once they grow past the bound, keeping fixed constants.
+priv fn Rerun.trim_own(mut r: Rerun, cx: Context) {
+    let (bytes, strings): (u64, u64) = (0, 0)
+    for o in r.worker.own {
+        bytes += o.size()
+        strings += o.len()
+    }
+    if bytes <= OWN_RESET_BYTES && strings <= OWN_RESET_STRINGS { return }
+    for d in 0..r.worker.own.len() { r.worker.own[d] = parquet.StrTable.new() }
+    for f in cx.progs[0].fixed {
+        if f.s is .Some(s) && cx.progs[0].meta[f.reg.to_u64()].names is .Own(d) {
+            let _ = r.worker.own[d].intern(bytes_of(f.typ, s))
+        }
+    }
+    for c in mut r.worker.caches {
+        if c.state.len() == 0 { continue }
+        if c.state.len() <= 8192 {
+            std.slice.fill<u8>(mut c.state.slice_mut(0, c.state.len()), 0)
+            c.known = 0
+            c.filled = 0
+            if c.vals.len() > 0 { c.vals[c.vals.len() - 1] = 0 }
+        } else { c = Cache { state: [], vals: [] } }
+    }
+    r.worker.forget_compared()
+}
+
+/// Empties `work_store` in place while preserving allocated column capacities.
+priv fn clear_store(mut cx: Context, store: u64) {
+    cx.stores[store].n = 0
+    for c in mut cx.stores[store].cols {
+        c.vals.clear()
+        c.high.clear()
+        c.valid.clear()
+        c.nulls = false
+    }
+}
+
+/// Interns column `k` of `r.worker.cols` into `cx.dicts[dst_dict]` when its strings live elsewhere.
+priv fn Rerun.unify_out_col(mut r: Rerun, mut cx: Context, k: u64, out_n: u64) {
+    if !r.col_types[k].is_bytes() { return }
+    let dst_dict: u64 = r.col_dicts[k]
+    let names: Names = cx.progs[0].meta[cx.progs[0].outs[k].to_u64()].names
+    match names {
+        .Shared(d) if d == dst_dict => {}
+        .Shared(src_dict) => {
+            let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut cx.dicts[dst_dict], parquet.StrTable.gone())
+            let vals: Vec<i64> = std.mem.take<Vec<i64>>(mut r.worker.cols[k].vals)
+            let nulls: bool = r.worker.cols[k].nulls
+            let valid: Vec<u64> = std.mem.take<Vec<u64>>(mut r.worker.cols[k].valid)
+            renumber_strings(mut vals.slice_mut(0, out_n), nulls, valid, out_n, cx.dicts[src_dict], mut into)
+            r.worker.cols[k].vals = move vals
+            r.worker.cols[k].valid = move valid
+            cx.dicts[dst_dict] = move into
+        }
+        .Own(d) => {
+            let vals: Vec<i64> = std.mem.take<Vec<i64>>(mut r.worker.cols[k].vals)
+            let nulls: bool = r.worker.cols[k].nulls
+            let valid: Vec<u64> = std.mem.take<Vec<u64>>(mut r.worker.cols[k].valid)
+            renumber_strings(mut vals.slice_mut(0, out_n), nulls, valid, out_n, r.worker.own[d], mut cx.dicts[dst_dict])
+            r.worker.cols[k].vals = move vals
+            r.worker.cols[k].valid = move valid
+        }
+        _ => {}
+    }
+    r.worker.cols[k].dict = dst_dict
+}
+
+/// Runs one turn over `work_store` (which must have at most `BATCH` rows), appends to `out_store`, and swaps into `work_store`.
+priv fn Rerun.step_once(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>, n: u64) -> u64
+    fails { Error }
+{
+    let out_n: u64 = r.exec_batch(cx, halt, n)?
+    if out_n == 0 {
+        clear_store(mut cx, r.work_store)
+        if r.worker.own.len() > 0 { r.trim_own(cx) }
+        return 0
+    }
+    for k in 0..r.col_types.len() {
+        r.unify_out_col(mut cx, k, out_n)
+        r.worker.cols[k].typ = r.col_types[k]
+        cx.stores[r.out_store].cols[k].append(r.worker.cols[k].vals, r.worker.cols[k].nulls, r.worker.cols[k].valid, out_n)
+        cx.stores[r.out_store].cols[k].append_high(r.worker.cols[k].high, out_n)
+        std.mem.swap<Col>(mut cx.stores[r.work_store].cols[k], mut r.worker.cols[k])
+    }
+    cx.stores[r.out_store].n += out_n
+    cx.stores[r.work_store].n = out_n
+    if r.worker.own.len() > 0 { r.trim_own(cx) }
+    out_n
+}
+
+/// Executes one fast turn. Recompiles once with wide join keys if a probe key first overflows 64 bits.
+pub fn Rerun.step(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>) -> u64
+    needs { std.tasks.Tasks } fails { Error }
+{
+    if halt.load(.Relaxed) { fail .Scan { error: .Cancelled } }
+    let n: u64 = cx.stores[r.work_store].n
+    if n == 0 { return 0 }
+    let saved: Prog = std.mem.replace<Prog>(mut cx.progs[0], std.mem.replace<Prog>(mut r.prog, Prog.empty()))
+    let tried: Result<u64, Error> = try r.step_once(mut cx, halt, n)
+    r.prog = std.mem.replace<Prog>(mut cx.progs[0], move saved)
+    if !r.wide_keys && met_large_key(tried) {
+        let (made, wide) = compile_once(mut cx, r.pipe, true, halt)?
+        let (kept, w) = make_worker(mut cx, move made)
+        r.prog = move kept
+        r.worker = move w
+        r.wide_keys = wide
+        return r.step(mut cx, halt)?
+    }
+    tried?
+}
+
+/// Counts rows of `work_store` surviving a compiled `Cycle.reader` without modifying `work_store` or `out_store`.
+pub fn Rerun.count(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>) -> u64
+    fails { Error }
+{
+    if halt.load(.Relaxed) { fail .Scan { error: .Cancelled } }
+    let n: u64 = cx.stores[r.work_store].n
+    if n == 0 { return 0 }
+    let saved: Prog = std.mem.replace<Prog>(mut cx.progs[0], std.mem.replace<Prog>(mut r.prog, Prog.empty()))
+    let tried: Result<u64, Error> = try {
+        let out_n: u64 = r.exec_batch(cx, halt, n)?
+        if r.worker.own.len() > 0 { r.trim_own(cx) }
+        out_n
+    }
+    r.prog = std.mem.replace<Prog>(mut cx.progs[0], move saved)
+    tried?
+}
+
+/// Appends an in-memory fallback turn's `table` into `out_store` and loads it into `work_store`.
+pub fn Rerun.take_table(mut r: Rerun, mut cx: Context, table: u64) needs { std.tasks.Tasks } {
+    let next_n: u64 = cx.rows(table)
+    if next_n == 0 {
+        clear_store(mut cx, r.work_store)
+        return
+    }
+    cx.unify_texts(table)
+    let src_store: u64 = cx.tables[table].store
+    let out_ids: Vec<u64> = cx.tables[r.out_table].ids.clone()
+    for k in 0..r.col_types.len() {
+        let src_col: u64 = cx.place(table, out_ids[k]) ?? k
+        let vals: Vec<i64> = cx.stores[src_store].cols[src_col].vals.clone()
+        let high: Vec<i64> = cx.stores[src_store].cols[src_col].high.clone()
+        let nulls: bool = cx.stores[src_store].cols[src_col].nulls
+        let valid: Vec<u64> = cx.stores[src_store].cols[src_col].valid.clone()
+        let dict_id: u64 = r.col_dicts[k]
+        if r.col_types[k].is_bytes() {
+            let src_typ: Type = cx.stores[src_store].cols[src_col].typ
+            let src_dict: u64 = cx.stores[src_store].cols[src_col].dict
+            if src_typ.is_bytes() && src_dict != dict_id {
+                let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut cx.dicts[dict_id], parquet.StrTable.gone())
+                renumber_strings(mut vals.slice_mut(0, next_n), nulls, valid, next_n, cx.dicts[src_dict], mut into)
+                cx.dicts[dict_id] = move into
+            }
+        }
+        cx.stores[r.out_store].cols[k].append(vals, nulls, valid, next_n)
+        cx.stores[r.out_store].cols[k].append_high(high, next_n)
+        cx.stores[r.work_store].cols[k] = Col { typ: r.col_types[k], vals: move vals, high: move high, nulls: nulls, valid: move valid, dict: dict_id }
+    }
+    cx.stores[r.out_store].n += next_n
+    cx.stores[r.work_store].n = next_n
+}
