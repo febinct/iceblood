@@ -137,6 +137,96 @@ function inside(said) {
   return said.startsWith('UNION') ? ['UTINYINT', ...types] : types
 }
 
+/**
+ * What reads row `i` of a VARIANT column, in the encoding of Parquet's VariantEncoding.md. A value gets the JavaScript type that its
+ * SQL type has outside of a variant, and an integer that of BIGINT: a cast to VARIANT makes all of them 8 bytes wide, and files have
+ * narrower ones. The engine only sends variants that it has checked.
+ */
+function variants(metadata, held, bigint) {
+  const bytes = held.values
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+  const text = texts(bytes)
+  const name = texts(metadata.values)
+  /** The unsigned number in the `width` bytes at `at`, 4 at most. */
+  const word = (from, at, width) => {
+    let n = 0
+    for (let k = width - 1; k >= 0; k--) n = n * 256 + from[at + k]
+    return n
+  }
+  /** Field `id` of the names that start at `names`. */
+  const named = (names, id) => {
+    const width = (metadata.values[names] >> 6) + 1
+    const ends = names + 1 + width
+    const start = ends + (word(metadata.values, names + 1, width) + 1) * width
+    return name(start + word(metadata.values, ends + id * width, width), start + word(metadata.values, ends + (id + 1) * width, width))
+  }
+  const integer = (n) => (bigint ? BigInt(n) : safe(n))
+  const decimal = (n, at) => decimalText(n, bytes[at])
+  const read = (at, names) => {
+    const kind = bytes[at] & 3
+    const head = bytes[at] >> 2
+    const p = at + 1
+    if (kind === 1) return text(p, p + head)
+    if (kind === 0) {
+      switch (head) {
+        case 1:
+        case 2:
+          return head === 1
+        case 3:
+          return integer(view.getInt8(p))
+        case 4:
+          return integer(view.getInt16(p, true))
+        case 5:
+          return integer(view.getInt32(p, true))
+        case 6:
+          return integer(view.getBigInt64(p, true))
+        case 7:
+          return view.getFloat64(p, true)
+        case 8:
+          return decimal(view.getInt32(p + 1, true), p)
+        case 9:
+          return decimal(view.getBigInt64(p + 1, true), p)
+        case 10:
+          return decimal((view.getBigInt64(p + 9, true) << 64n) | view.getBigUint64(p + 1, true), p)
+        case 11:
+          return new Date(view.getInt32(p, true) * DAY_MS)
+        case 12:
+        case 13:
+          return date(view.getBigInt64(p, true), arrow.TimeUnit.MICROSECOND)
+        case 14:
+          return view.getFloat32(p, true)
+        case 15:
+          return bytes.slice(p + 4, p + 4 + word(bytes, p, 4))
+        case 16:
+          return text(p + 4, p + 4 + word(bytes, p, 4))
+        case 17:
+          return timeText(view.getBigInt64(p, true), arrow.TimeUnit.MICROSECOND)
+        case 18:
+        case 19:
+          return date(view.getBigInt64(p, true), arrow.TimeUnit.NANOSECOND)
+        case 20:
+          return uuid(bytes, p)
+      }
+      return null
+    }
+    // An object has the numbers of its names before the offsets of its values, and an array only these.
+    const object = kind === 2
+    const count = head & (object ? 16 : 4) ? 4 : 1
+    const n = word(bytes, p, count)
+    const width = (head & 3) + 1
+    const idWidth = object ? ((head >> 2) & 3) + 1 : 0
+    const ids = p + count
+    const ends = ids + n * idWidth
+    const start = ends + (n + 1) * width
+    const entry = (k) => read(start + word(bytes, ends + k * width, width), names)
+    if (!object) return Array.from({ length: n }, (_, k) => entry(k))
+    const made = {}
+    for (let k = 0; k < n; k++) put(made, named(names, word(bytes, ids + k * idWidth, idWidth)), entry(k))
+    return made
+  }
+  return (i) => read(held.valueOffsets[i], metadata.valueOffsets[i])
+}
+
 /** What reads value `i` of `data`, if it isn't null. `said` is its SQL type. */
 function reader(data, bigint, said) {
   const { type, values, valueOffsets: offsets } = data
@@ -191,6 +281,7 @@ function reader(data, bigint, said) {
       }
     }
     case Type.Struct: {
+      if (said === 'VARIANT') return variants(...data.children, bigint)
       const types = inside(said)
       const fields = data.children.map((c, k) => [type.children[k].name, cells(c, bigint, types[k])])
       return (i) => {

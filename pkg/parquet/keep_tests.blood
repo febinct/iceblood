@@ -2,14 +2,175 @@ namespace parquet
 
 test "codes are tested alike in bulk and one by one" (seed: u64) {
     let r: std.rand.Rng = std.rand.seeded(seed + 11)
-    for size in [1u64, 7, 32, 33, 64, 65, 3000] {
+    for size in [1u64, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 3000] {
         let passes: Vec<u8> = [r.below(2).to_u8() for _ in 0..size]
-        for n in [0u64, 1, 63, 64, 65, 1000, BATCH] {
+        for n in [0u64, 1, 63, 64, 65, 2047, 2048] {
             let codes: Vec<u32> = [r.below(size).to_u32() for _ in 0..n]
             let got: Vec<u64> = Vec.filled<u64>(BATCH_WORDS + 1, 0)
             passing_bits(codes, passes, mut got)
             for i in 0..n { assert ((got[i >> 6] >> (i & 63)) & 1) == passes[codes[i].to_u64()].to_u64() }
             for i in n..(BATCH_WORDS + 1) * 64 { assert (got[i >> 6] >> (i & 63)) & 1 == 0 }
+        }
+    }
+}
+
+/// Generates an RLE/bit-packed stream of `w`-bit codes in `0..dict_len` with mixed short/long runs and groups.
+priv fn random_dict_runs(seed: u64, n: u64, w: u64, dict_len: u64, most: u64) -> (Vec<u8>, Vec<u32>) {
+    if w == 0 {
+        return ([], Vec.filled<u32>(n, 0))
+    }
+    let cap: u64 = 1u64 << w
+    let lim: u64 = if dict_len < cap { dict_len } else { cap }
+    let r: std.rand.Rng = std.rand.seeded(seed + 1)
+    let src: Vec<u8> = []
+    let want: Vec<u32> = []
+    while want.len() < n {
+        let k: u64 = 1 + r.below(most)
+        let packed: u64 = r.below(2)
+        let hdr: u64 = k * 2 + packed
+        while hdr >= 128 {
+            src.push((hdr & 127 | 128).to_u8())
+            hdr = hdr >> 7
+        }
+        src.push(hdr.to_u8())
+        if packed == 0 {
+            let v: u64 = r.below(lim)
+            src.push(v.to_u8())
+            for _ in 0..k { want.push(v.to_u32()) }
+            continue
+        }
+        let bits: u64 = 0
+        let held: u64 = 0
+        for _ in 0..k * 8 {
+            let v: u64 = r.below(lim)
+            want.push(v.to_u32())
+            bits |= v << held
+            held += w
+            while held >= 8 {
+                src.push((bits & 255).to_u8())
+                bits = bits >> 8
+                held -= 8
+            }
+        }
+    }
+    (src, want)
+}
+
+test "packed codes up to 6 bits are tested directly across widths, runs and mid-run resumes" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed + 97)
+    for (w, sizes) in [
+        (0u64, [1u64, 2, 16, 64]),
+        (1, [1, 2, 16, 64]),
+        (2, [3, 4, 15, 32]),
+        (3, [5, 8, 16, 64]),
+        (4, [11, 15, 16, 17]),
+        (5, [17, 31, 32, 33]),
+        (6, [33, 50, 63, 64]),
+    ] {
+        for size in sizes {
+            for most in [3u64, 90] {
+                let total: u64 = 2400
+                let (src, want) = random_dict_runs(seed + w * 100 + size * 7 + most, total, w, size, most)
+                let passes: Vec<u8> = [r.below(2).to_u8() for _ in 0..size]
+                // Step sizes include odd lengths, mid-run splits, and full 2,048-row batches.
+                for steps in [[1u64, 63, 64, 65, 2047, 160], [7, 13, 129, 777, 1474, 0], [2048, 352, 0, 0, 0, 0], [0, 1, 2, 2397, 0, 0]] {
+                    let st_dir = RleState { pos: 0, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+                    let st_ref = st_dir
+                    let at: u64 = 0
+                    for n in steps {
+                        let got: Vec<u64> = Vec.filled<u64>(BATCH_WORDS + 1, 0)
+                        rle_passing_bits(src, mut st_dir, n, passes, mut got)?
+                        let codes: Vec<u32> = Vec.filled<u32>(n, 0)
+                        rle_fill(src, mut st_ref, n, mut codes)?
+                        assert st_dir.pos == st_ref.pos && st_dir.run_left == st_ref.run_left && st_dir.lit_left == st_ref.lit_left && (st_dir.lit_left == 0 || st_dir.lit_idx == st_ref.lit_idx)
+                        for i in 0..n {
+                            assert codes[i] == want[at + i]
+                            assert ((got[i >> 6] >> (i & 63)) & 1) == passes[want[at + i].to_u64()].to_u64()
+                        }
+                        for i in n..(BATCH_WORDS + 1) * 64 {
+                            assert ((got[i >> 6] >> (i & 63)) & 1) == 0
+                        }
+                        at += n
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "packed passing rejects out-of-range codes and truncated streams" {
+    // Empty dictionary rejects any non-empty stream.
+    let empty: Vec<u8> = []
+    let out: Vec<u64> = Vec.filled<u64>(BATCH_WORDS + 1, 0)
+    let st0 = RleState { pos: 0, bw: rle_width(0)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+    assert (try rle_passing_bits([], mut st0, 1, empty, mut out)) is .Err(.InvalidDictionary)
+    // Width 1 with 1-entry dictionary rejects a 1-bit in packed data.
+    let one: Vec<u8> = [1]
+    let st1 = RleState { pos: 0, bw: rle_width(1)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+    // 8 groups (header = 8*2+1 = 17), 8 bytes where byte 5 has bit 3 set.
+    let bad_w1: Vec<u8> = [17, 0, 0, 0, 0, 0, 8, 0, 0]
+    assert (try rle_passing_bits(bad_w1, mut st1, 64, one, mut out)) is .Err(.InvalidDictionary)
+    // Width 6 with 50-entry dictionary rejects code 50 in 64-code chunk, 16-code chunk, 8-code tail, scalar tail, and RLE run.
+    let p50: Vec<u8> = [1u8; 50].to_vec()
+    for (groups, bad_idx) in [(10u64, 17u64), (10, 70), (9, 67), (1, 5)] {
+        let src: Vec<u8> = [(groups * 2 + 1).to_u8()]
+        let bits: u64 = 0
+        let held: u64 = 0
+        for i in 0..groups * 8 {
+            let v: u64 = if i == bad_idx { 50 } else { i % 50 }
+            bits |= v << held
+            held += 6
+            while held >= 8 {
+                src.push((bits & 255).to_u8())
+                bits = bits >> 8
+                held -= 8
+            }
+        }
+        // Pad enough for SIMD path and also test unpadded (near EOF).
+        let unpadded: Vec<u8> = src.clone()
+        for _ in 0..20 { src.push(0) }
+        for buf in [src, unpadded] {
+            let st = RleState { pos: 0, bw: rle_width(6)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+            let got: Vec<u64> = Vec.filled<u64>(BATCH_WORDS + 1, 0)
+            assert (try rle_passing_bits(buf, mut st, groups * 8, p50, mut got)) is .Err(.InvalidDictionary)
+        }
+    }
+    // Out-of-range RLE repeat value.
+    let bad_rle: Vec<u8> = [20, 50]
+    let st_rle = RleState { pos: 0, bw: rle_width(6)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+    assert (try rle_passing_bits(bad_rle, mut st_rle, 10, p50, mut out)) is .Err(.InvalidDictionary)
+    // Truncated bit-packed stream fails InvalidRle.
+    let trunc: Vec<u8> = [17, 0, 0]
+    let st_tr = RleState { pos: 0, bw: rle_width(6)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+    assert (try rle_passing_bits(trunc, mut st_tr, 64, p50, mut out)) is .Err(.InvalidRle)
+}
+
+test "cursor_keep_passing without wanting values matches wanting values across nulls and pages" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    let (file, from) = coded_file()
+    let spec = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: true, rows: 1280 }
+    let page: Vec<PageRef> = [PageRef { rows: 1280, at: from, len: file.len() - from, fetched: true }]
+    let all: Vec<i64> = Vec.filled<i64>(1280, 0)
+    let valid: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    let c: ColumnCursor = cursor_open_pages(file, spec, (1, from - 1), page.clone())?
+    let _ = cursor_read_i64(mut c, Source { bytes: file, kept: none }, 1280, mut all, mut valid)?
+    for limit in [0i64, 1, 60, 300] {
+        let k: ColumnCursor = cursor_open_pages(file, spec, (1, from - 1), page.clone())?
+        assert cursor_dictionary(mut k, Source { bytes: file, kept: none })? == .Some(32)
+        cursor_set_passing(mut k, [if cursor_dictionary_int(k, i) <= limit { 1u8 } else { 0u8 } for i in 0..32u64])
+        let base: u64 = 0
+        for n in [100u64, 513, 667] {
+            let sel: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+            sel_all(n, mut sel)
+            let got: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+            let spare: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+            cursor_keep_passing(mut k, Source { bytes: file, kept: none }, n, false, mut got, mut spare, mut sel)?
+            for i in 0..n {
+                let keep: bool = bitset_test(valid, base + i) && all[base + i] <= limit
+                assert bitset_test(sel, i) == keep
+            }
+            base += n
         }
     }
 }
