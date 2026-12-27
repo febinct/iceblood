@@ -224,6 +224,7 @@ stateDiagram-v2
 - **Request shaping**: A request is at most 8 MiB and is sized from the measured latency and bandwidth. Gaps between ranges are read through only if connections are scarce, up to 1 MiB and about a tenth of the request. Small neighboring units share a request.
 - **Admission control**: Fetched but undecoded bytes are bounded by a memory budget. Units whose filters are done have priority for their payload, so that units in progress can always finish.
 - **Work splitting**: Large row groups are split at page boundaries, so that the last row group of a scan occupies all workers.
+- **Worker wake-ups**: Idle callers and helpers park on separate semaphores in [crew.blood](../pkg/objstore/crew.blood), with wake-up permits bounded to the number of waiting workers so neither polls nor builds surplus wake-ups across scans. Both roles and permit bounds are model-checked in [crew_model_tests.blood](../pkg/objstore/crew_model_tests.blood).
 - **Verification**: The scheduler is checked by a state-exploring model test for deadlocks and lost units ([sched_model_tests.blood](../pkg/scan/sched_model_tests.blood)).
 
 ### Late materialization

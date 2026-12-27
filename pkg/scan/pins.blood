@@ -20,19 +20,20 @@ priv struct ChunkPages {
 }
 
 /// The places in the file of the pages with live rows that `u` reads, dictionaries included. `bytes` are laid out by `at`. Data pages of the
-/// column `held` are left out if the unit has all of their rows: its worker takes them out of the cache.
-priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u64>) -> Vec<ChunkPages> {
+/// columns `held` are left out if the unit has all of their rows: its worker takes them out of the cache.
+priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Vec<u64>) -> Vec<ChunkPages> {
     let all: Vec<ChunkPages> = []
     for n in 0..u.columns.len() {
         let c: view UnitColumn = u.columns[n]
         // Uncompressed pages aren't kept, and those with levels of lists or encryption are read by other code.
         if c.missing || !c.used || c.spec.codec == .Uncompressed || c.spec.leveled || c.spec.crypto is .Some(_) { continue }
+        let is_held: bool = held.contains(n)
         let out: Vec<u64> = []
         if c.pages.len() > 0 {
             if c.dict.len > 0 { out.push(c.dict.off) }
             for i in 0..c.pages.len() {
                 let (from, to) = page_rows(c, i, u.rows)
-                if any_live(u.live, from, to) && !(held == .Some(n) && all_live(u.live, from, to)) { out.push(c.pages[i].offset) }
+                if any_live(u.live, from, to) && !(is_held && all_live(u.live, from, to)) { out.push(c.pages[i].offset) }
             }
             all.push(ChunkPages { start: c.start, len: c.len, places: move out })
             continue
@@ -42,7 +43,7 @@ priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u6
         if before > 0 { out.push(c.start) }
         for i in 0..pages.len() {
             let to: u64 = if i + 1 < pages.len() { pages[i + 1].first_row } else { u.rows }
-            if held != .Some(n) || !all_live(u.live, pages[i].first_row, to) { out.push(c.start + (pages[i].offset - start)) }
+            if !is_held || !all_live(u.live, pages[i].first_row, to) { out.push(c.start + (pages[i].offset - start)) }
         }
         all.push(ChunkPages { start: c.start, len: c.len, places: move out })
     }
@@ -64,12 +65,12 @@ pub linear struct Lending {
 }
 
 /// The pages of `u` that are decompressed already. `file` is their file's number in this process's cache, or 0.
-priv fn lend_pages(pool: objstore.Pool, url: str, file: u64, u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u64> = .None) -> Lending needs { std.sys.Fs, std.sys.Clock } {
+priv fn lend_pages(pool: objstore.Pool, url: str, file: u64, u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Vec<u64> = []) -> Lending needs { std.sys.Fs, std.sys.Clock } {
     let shared: bool = pool.data.shares_pages()
     let l = Lending { file: file, let_in: pool.pages[0].pages_let_in(), chunks: [], homes: [], pins: Vec.new_linear<objstore.Pin>() }
     if file == 0 || u.orc.len() > 0 || !shared && pool.pages[0].held() == 0 { return l }
     // Pages that processes share can't be taken out.
-    l.chunks = page_places(u, bytes, at, if shared { .None } else { held })
+    l.chunks = page_places(u, bytes, at, if shared { [] } else { held })
     if shared {
         for c in mut l.chunks {
             if c.len < SHORT_CHUNK || l.pins.len() >= MOST_PINNED { continue }
