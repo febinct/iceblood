@@ -516,6 +516,387 @@ priv fn clear_bits(mut bits: [u64], at: u64, gone: u64) {
     if s != 0 && gone >> (64 - s) != 0 { bits[w + 1] = bits[w + 1] & ((gone >> (64 - s)) ^ std.u64.MAX) }
 }
 
+/// Sets the bits from `at` on that `set` has.
+@inline(always)
+@overflow(wrap)
+priv fn or_bits(mut bits: [u64], at: u64, set: u64) {
+    let w: u64 = at >> 6
+    let s: u64 = at & 63
+    bits[w] = bits[w] | (set << s)
+    if s != 0 && (set >> (64 - s)) != 0 { bits[w + 1] = bits[w + 1] | (set >> (64 - s)) }
+}
+
+/// Sets `count` consecutive bits from `at` on.
+@inline(always)
+@overflow(wrap)
+priv fn set_run(mut bits: [u64], at: u64, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        let take: u64 = if count - i < 64 { count - i } else { 64 }
+        let mask: u64 = if take == 64 { std.u64.MAX } else { (1u64 << take) - 1 }
+        or_bits(mut bits, at + i, mask)
+        i += take
+    }
+}
+
+/// Unpacks 16 bit-packed codes of width `1..=6` directly into `simd<u8, 16>`.
+priv struct ByteUnpack16 {
+    priv shuf_lo: simd<u8, 16>,
+    priv shift_lo: simd<u8, 16>,
+    priv shuf_hi: simd<u8, 16>,
+    priv shift_hi: simd<u8, 16>,
+    priv mask: simd<u8, 16>,
+}
+
+@overflow(wrap)
+priv fn ByteUnpack16.of(w: u64) -> ByteUnpack16 requires w >= 1 && w <= 6 {
+    let slo: [u8; 16] = [0u8; 16]
+    let flo: [u8; 16] = [0u8; 16]
+    let shi: [u8; 16] = [16u8; 16]
+    let fhi: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        let bit: u64 = i * w
+        let s: u64 = bit & 7
+        slo[i] = (bit >> 3).to_u8()
+        flo[i] = s.to_u8()
+        if s + w > 8 {
+            shi[i] = ((bit >> 3) + 1).to_u8()
+            fhi[i] = (8 - s).to_u8()
+        }
+    }
+    ByteUnpack16 {
+        shuf_lo: std.simd.u8x16.from_array(slo),
+        shift_lo: std.simd.u8x16.from_array(flo),
+        shuf_hi: std.simd.u8x16.from_array(shi),
+        shift_hi: std.simd.u8x16.from_array(fhi),
+        mask: std.simd.u8x16.splat(((1u64 << w) - 1).to_u8()),
+    }
+}
+
+/// Widths 2 and 4 never cross a byte boundary, so one swizzle unpacks 16 codes.
+@inline(always)
+@overflow(wrap)
+priv fn ByteUnpack16.unpack_one(u: ByteUnpack16, src: [u8], p: u64) -> simd<u8, 16> requires p + 16 <= src.len() {
+    (std.simd.u8x16.swizzle(std.simd.u8x16.load(src, p), u.shuf_lo) >> u.shift_lo) & u.mask
+}
+
+/// Widths 3, 5 and 6 can span two consecutive bytes; lane `i` reads zero from `shuf_hi` when it fits in one.
+@inline(always)
+@overflow(wrap)
+priv fn ByteUnpack16.unpack_two(u: ByteUnpack16, src: [u8], p: u64) -> simd<u8, 16> requires p + 16 <= src.len() {
+    let raw: simd<u8, 16> = std.simd.u8x16.load(src, p)
+    let lo: simd<u8, 16> = std.simd.u8x16.swizzle(raw, u.shuf_lo) >> u.shift_lo
+    let hi: simd<u8, 16> = std.simd.u8x16.swizzle(raw, u.shuf_hi) << u.shift_hi
+    (lo | hi) & u.mask
+}
+
+/// Packs `passes[0..<=64]` into an 8-byte bitmap in the low half of a `simd<u8, 16>`, zero-padded.
+@inline(always)
+@overflow(wrap)
+priv fn passing_bitmap_u8x16(passes: [u8]) -> simd<u8, 16> requires passes.len() <= 64 {
+    let b: u64 = (std.simd.u8x64.load_tail(passes, 0, 0) != std.simd.u8x64.splat(0)).bitmask()
+    std.simd.u8x16.from_array([
+        b.to_u8(), (b >> 8).to_u8(), (b >> 16).to_u8(), (b >> 24).to_u8(),
+        (b >> 32).to_u8(), (b >> 40).to_u8(), (b >> 48).to_u8(), (b >> 56).to_u8(),
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+}
+
+/// Repeats a 16-byte lookup table into all four 16-byte blocks of `simd<u8, 64>`.
+@inline(always)
+@overflow(wrap)
+priv fn repeat_u8x16_to_64(t: simd<u8, 16>) -> simd<u8, 64> {
+    let b: [u8; 64] = [0u8; 64]
+    std.simd.u8x16.store(t, mut b[0..64], 0)
+    std.simd.u8x16.store(t, mut b[0..64], 16)
+    std.simd.u8x16.store(t, mut b[0..64], 32)
+    std.simd.u8x16.store(t, mut b[0..64], 48)
+    std.simd.u8x64.load(b[0..64], 0)
+}
+
+/// Lookup tables for testing byte codes against a dictionary of at most 64 values.
+priv struct SmallPass {
+    priv small: bool,
+    priv lim: u8,
+    priv t16: simd<u8, 16>,
+    priv t64: simd<u8, 64>,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn small_pass_of(passes: [u8]) -> SmallPass requires passes.len() <= 64 {
+    let small: bool = passes.len() <= 16
+    let t16: simd<u8, 16> = if small { std.simd.u8x16.load_tail(passes, 0, 0) } else { passing_bitmap_u8x16(passes) }
+    SmallPass { small: small, lim: passes.len().to_u8(), t16: t16, t64: repeat_u8x16_to_64(t16) }
+}
+
+/// Tests 64 byte codes in `c` against `tp` and returns their 64-bit passing mask.
+@inline(always)
+@overflow(wrap)
+priv fn small_pass_test64(tp: SmallPass, c: simd<u8, 64>) -> u64 {
+    let zero = std.simd.u8x64.splat(0)
+    if tp.small {
+        return (std.simd.u8x64.swizzle(tp.t64, c) != zero).bitmask()
+    }
+    let bit = std.simd.u8x64.from_array([
+        1u8, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+        1u8, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+        1u8, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+        1u8, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    let byte_val: simd<u8, 64> = std.simd.u8x64.swizzle(tp.t64, c >> std.simd.u8x64.splat(3))
+    let bit_mask: simd<u8, 64> = std.simd.u8x64.swizzle(bit, c & std.simd.u8x64.splat(7))
+    ((byte_val & bit_mask) != zero).bitmask()
+}
+
+/// Tests 16 byte codes in `c` against `tp` and returns their 16-bit passing mask in the low bits.
+@inline(always)
+@overflow(wrap)
+priv fn small_pass_test16(tp: SmallPass, c: simd<u8, 16>) -> u64 {
+    let zero = std.simd.u8x16.splat(0)
+    if tp.small {
+        return (std.simd.u8x16.swizzle(tp.t16, c) != zero).bitmask().to_u64()
+    }
+    let bit = std.simd.u8x16.from_array([1u8, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0])
+    let byte_val: simd<u8, 16> = std.simd.u8x16.swizzle(tp.t16, c >> std.simd.u8x16.splat(3))
+    let bit_mask: simd<u8, 16> = std.simd.u8x16.swizzle(bit, c & std.simd.u8x16.splat(7))
+    ((byte_val & bit_mask) != zero).bitmask().to_u64()
+}
+
+/// Specialization tags for [[packed_groups_passing]]: 1-swizzle (w in 2, 4) vs 2-swizzle (w in 3, 5, 6).
+priv trait UnpackKind { fn single() -> bool; }
+@derive(Copy)
+priv struct SingleByte {}
+@derive(Copy)
+priv struct PairByte {}
+impl UnpackKind for SingleByte { @inline fn single() -> bool { true } }
+impl UnpackKind for PairByte { @inline fn single() -> bool { false } }
+
+/// Tests `groups` bit-packed groups of 1-bit codes directly from `src[at..]`. Returns false if a code >= `passes.len()`.
+@overflow(wrap)
+priv fn packed_groups_w1(src: [u8], at: u64, groups: u64, passes: [u8], mut out: [u64], out_at: u64) -> bool
+    requires passes.len() >= 1 && at + groups <= src.len() && (out_at + groups * 8 + 63) / 64 <= out.len()
+{
+    let p0: bool = passes[0] != 0
+    if passes.len() == 1 {
+        let g: u64 = 0
+        while g + 8 <= groups {
+            if std.bytes.load_u64_le(src, at + g) != 0 { return false }
+            g += 8
+        }
+        while g < groups {
+            if src[at + g] != 0 { return false }
+            g += 1
+        }
+        if p0 { set_run(mut out, out_at, groups * 8) }
+        return true
+    }
+    let p1: bool = passes[1] != 0
+    if p0 == p1 {
+        if p0 { set_run(mut out, out_at, groups * 8) }
+        return true
+    }
+    let flip: u64 = if p0 { std.u64.MAX } else { 0 }
+    let g: u64 = 0
+    if (out_at & 63) == 0 {
+        let base_w: u64 = out_at >> 6
+        while g + 8 <= groups {
+            out[base_w + (g >> 3)] = std.bytes.load_u64_le(src, at + g) ^ flip
+            g += 8
+        }
+    } else {
+        while g + 8 <= groups {
+            or_bits(mut out, out_at + g * 8, std.bytes.load_u64_le(src, at + g) ^ flip)
+            g += 8
+        }
+    }
+    let flip8: u64 = flip & 0xff
+    while g < groups {
+        or_bits(mut out, out_at + g * 8, src[at + g].to_u64() ^ flip8)
+        g += 1
+    }
+    true
+}
+
+/// Unpacks and tests `groups` groups of `w`-bit codes (`2..=6`) without intermediate 32-bit codes.
+/// Returns false if any unpacked code is `>= tp.lim`.
+@overflow(wrap)
+priv fn packed_groups_passing<K: UnpackKind>(u: ByteUnpack16, tp: SmallPass, src: [u8], at: u64, w: u64, groups: u64, mut out: [u64], out_at: u64) -> bool
+    requires w >= 2 && w <= 6 && tp.lim >= 1 && at + groups * w + 16 <= src.len() && (out_at + groups * 8 + 63) / 64 <= out.len()
+{
+    let vmax64 = std.simd.u8x64.splat(0)
+    let vmax16 = std.simd.u8x16.splat(0)
+    let step: u64 = 2 * w
+    let buf: [u8; 64] = [0u8; 64]
+    let g: u64 = 0
+    let chunks: u64 = groups / 8
+    if (out_at & 63) == 0 {
+        let base_w: u64 = out_at >> 6
+        for c in 0..chunks {
+            let p: u64 = at + c * 8 * w
+            if K.single() {
+                std.simd.u8x16.store(u.unpack_one(src, p), mut buf[0..64], 0)
+                std.simd.u8x16.store(u.unpack_one(src, p + step), mut buf[0..64], 16)
+                std.simd.u8x16.store(u.unpack_one(src, p + step * 2), mut buf[0..64], 32)
+                std.simd.u8x16.store(u.unpack_one(src, p + step * 3), mut buf[0..64], 48)
+            } else {
+                std.simd.u8x16.store(u.unpack_two(src, p), mut buf[0..64], 0)
+                std.simd.u8x16.store(u.unpack_two(src, p + step), mut buf[0..64], 16)
+                std.simd.u8x16.store(u.unpack_two(src, p + step * 2), mut buf[0..64], 32)
+                std.simd.u8x16.store(u.unpack_two(src, p + step * 3), mut buf[0..64], 48)
+            }
+            let codes: simd<u8, 64> = std.simd.u8x64.load(buf[0..64], 0)
+            vmax64 = std.simd.u8x64.max(vmax64, codes)
+            out[base_w + c] = small_pass_test64(tp, codes)
+        }
+    } else {
+        for c in 0..chunks {
+            let p: u64 = at + c * 8 * w
+            if K.single() {
+                std.simd.u8x16.store(u.unpack_one(src, p), mut buf[0..64], 0)
+                std.simd.u8x16.store(u.unpack_one(src, p + step), mut buf[0..64], 16)
+                std.simd.u8x16.store(u.unpack_one(src, p + step * 2), mut buf[0..64], 32)
+                std.simd.u8x16.store(u.unpack_one(src, p + step * 3), mut buf[0..64], 48)
+            } else {
+                std.simd.u8x16.store(u.unpack_two(src, p), mut buf[0..64], 0)
+                std.simd.u8x16.store(u.unpack_two(src, p + step), mut buf[0..64], 16)
+                std.simd.u8x16.store(u.unpack_two(src, p + step * 2), mut buf[0..64], 32)
+                std.simd.u8x16.store(u.unpack_two(src, p + step * 3), mut buf[0..64], 48)
+            }
+            let codes: simd<u8, 64> = std.simd.u8x64.load(buf[0..64], 0)
+            vmax64 = std.simd.u8x64.max(vmax64, codes)
+            or_bits(mut out, out_at + c * 64, small_pass_test64(tp, codes))
+        }
+    }
+    g = chunks * 8
+    while g + 2 <= groups {
+        let p: u64 = at + g * w
+        let codes: simd<u8, 16> = if K.single() { u.unpack_one(src, p) } else { u.unpack_two(src, p) }
+        vmax16 = std.simd.u8x16.max(vmax16, codes)
+        or_bits(mut out, out_at + g * 8, small_pass_test16(tp, codes))
+        g += 2
+    }
+    if g < groups {
+        let p: u64 = at + g * w
+        let lo8 = std.simd.u8x16.from_array([255u8, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        let codes: simd<u8, 16> = (if K.single() { u.unpack_one(src, p) } else { u.unpack_two(src, p) }) & lo8
+        vmax16 = std.simd.u8x16.max(vmax16, codes)
+        or_bits(mut out, out_at + g * 8, small_pass_test16(tp, codes) & 0xff)
+    }
+    !(vmax64 >= std.simd.u8x64.splat(tp.lim)).any() && !(vmax16 >= std.simd.u8x16.splat(tp.lim)).any()
+}
+
+/// Dispatches [[packed_groups_passing]] by bit width.
+@inline(always)
+@overflow(wrap)
+priv fn packed_groups_pass(u: ByteUnpack16, tp: SmallPass, src: [u8], at: u64, w: u64, groups: u64, passes: [u8], mut out: [u64], out_at: u64) -> bool
+    requires w >= 1 && w <= 6 && passes.len() >= 1 && passes.len() <= 64 && tp.lim == passes.len().to_u8() && (out_at + groups * 8 + 63) / 64 <= out.len()
+{
+    if w == 1 {
+        if at + groups > src.len() { return false }
+        return packed_groups_w1(src, at, groups, passes, mut out, out_at)
+    }
+    if at + groups * w + 16 > src.len() { return false }
+    if w == 2 || w == 4 {
+        packed_groups_passing<SingleByte>(u, tp, src, at, w, groups, mut out, out_at)
+    } else {
+        packed_groups_passing<PairByte>(u, tp, src, at, w, groups, mut out, out_at)
+    }
+}
+
+/// Tests whole runs with 1-byte headers directly into `out`, stopping before a longer header or near an end.
+@overflow(wrap)
+priv fn short_passing_runs(u: ByteUnpack16, tp: SmallPass, src: [u8], mut st: RleState, n: u64, from: u64, passes: [u8], mut out: [u64]) -> u64 fails { Error }
+    requires st.bw >= 1 && st.bw <= 6 && passes.len() >= 1 && passes.len() <= 64 && tp.lim == passes.len().to_u8() && (n + 63) / 64 <= out.len()
+{
+    let w: u64 = st.bw
+    let pad: u64 = if w == 1 { 0 } else { 16 }
+    let pos: u64 = st.pos
+    let done: u64 = from
+    while pos + 2 <= src.len() {
+        let hdr: u64 = src[pos].to_u64()
+        let k: u64 = hdr >> 1
+        if hdr >= 128 || k == 0 { break }
+        if hdr & 1 == 0 {
+            if done + k > n { break }
+            let v: u64 = src[pos + 1].to_u64()
+            if v >= passes.len() { fail .InvalidDictionary }
+            if passes[v] != 0 { set_run(mut out, done, k) }
+            pos += 2
+            done += k
+        } else {
+            if pos + 1 + k * w + pad > src.len() || done + k * 8 > n { break }
+            if !packed_groups_pass(u, tp, src, pos + 1, w, k, passes, mut out, done) { fail .InvalidDictionary }
+            pos += 1 + k * w
+            done += k * 8
+        }
+    }
+    st.pos = pos
+    done
+}
+
+/// Tests the next `n` codes of an RLE/bit-packed stream (`bw <= 6`, `passes.len() <= 64`) directly into `out`,
+/// which must start as zeros, without materializing 32-bit codes.
+@overflow(wrap)
+priv fn rle_passing_bits(src: [u8], mut st: RleState, n: u64, passes: [u8], mut out: [u64]) fails { Error }
+    requires st.bw <= 6 && passes.len() <= 64 && (n + 63) / 64 <= out.len()
+{
+    if n == 0 { return }
+    if passes.len() == 0 { fail .InvalidDictionary }
+    if st.bw == 0 {
+        if passes[0] != 0 { set_run(mut out, 0, n) }
+        return
+    }
+    let w: u64 = st.bw
+    let u: ByteUnpack16 = ByteUnpack16.of(w)
+    let tp: SmallPass = small_pass_of(passes)
+    let pad: u64 = if w == 1 { 0 } else { 16 }
+    let done: u64 = 0
+    while done < n {
+        if st.run_left > 0 {
+            let take: u64 = if n - done < st.run_left { n - done } else { st.run_left }
+            if st.run_val.to_u64() >= passes.len() { fail .InvalidDictionary }
+            if passes[st.run_val.to_u64()] != 0 { set_run(mut out, done, take) }
+            st.run_left -= take
+            done += take
+            continue
+        }
+        if st.lit_left == 0 {
+            if st.pos < src.len() && src[st.pos] < 128 {
+                done = short_passing_runs(u, tp, src, mut st, n, done, passes, mut out)?
+            }
+            if done < n { rle_next_run(src, mut st)? }
+            continue
+        }
+        let take: u64 = if n - done < st.lit_left { n - done } else { st.lit_left }
+        let base: u64 = st.pos
+        let idx: u64 = st.lit_idx
+        let k: u64 = 0
+        while k < take && ((idx + k) & 7) != 0 {
+            let code: u64 = unpack1(src, base, (idx + k) * w, w).to_u64()
+            if code >= passes.len() { fail .InvalidDictionary }
+            if passes[code] != 0 { bitset_set(mut out, done + k) }
+            k += 1
+        }
+        let at: u64 = base + (idx + k) / 8 * w
+        let room: u64 = if src.len() - at >= pad { (src.len() - at - pad) / w } else { 0 }
+        let want: u64 = (take - k) / 8
+        let g: u64 = if want < room { want } else { room }
+        if g > 0 {
+            if !packed_groups_pass(u, tp, src, at, w, g, passes, mut out, done + k) { fail .InvalidDictionary }
+            k += g * 8
+        }
+        while k < take {
+            let code: u64 = unpack1(src, base, (idx + k) * w, w).to_u64()
+            if code >= passes.len() { fail .InvalidDictionary }
+            if passes[code] != 0 { bitset_set(mut out, done + k) }
+            k += 1
+        }
+        rle_use_literals(mut st, take)
+        done += take
+    }
+}
+
 /// Copies values from `xs[from..]` to 64 rows from `at` on, with 0 in the rows of `holes`. Copies go 4 at a
 /// time, past where they need to, and what comes next is written over that.
 @overflow(wrap)
