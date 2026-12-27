@@ -243,6 +243,7 @@ sql-compare/nearly_sorted.py 4 8
 sql-compare/fixed_keys.py 6 30
 sql-compare/filtered_joins.py 1 200
 sql-compare/fixed_keys.py 61 150 --fused
+sql-compare/type_ends.py 1 200
 writes/constraints_random.py 2
 writes/generated_random.py 1
 writes/generated_random.py 2

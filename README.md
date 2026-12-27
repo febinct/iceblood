@@ -1,140 +1,56 @@
 # <img src="assets/icon-128.png" alt="" width="44" align="top"> iceblood
 
-An analytical SQL query engine for Apache Iceberg tables on object storage, written in pure [Blood](https://blood-lang.org).
+A fast, Iceberg-native analytical SQL engine, written in pure [Blood](https://blood-lang.org).
 
-The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, object storage clients, and TLS stack are all written in Blood with zero C, C++, or Rust dependencies.
+iceblood queries Apache Iceberg tables where they are, in S3, R2, GCS or Azure, with DuckDB's SQL dialect. On TPC-DS over the same Iceberg tables in R2, it is 3.2x faster than DuckDB cold and 13x warm. It has the lowest overall time in [all four benchmarks below](#benchmarks), ahead of DuckDB, ClickHouse, Polars and DataFusion.
 
-## Benchmarks
+The whole stack is Blood: SQL parser, optimizer, vectorized execution, Parquet, ORC and Avro readers, Iceberg, object storage clients and TLS, in one binary with zero C, C++ or Rust dependencies.
 
-### Local Parquet: TPC-H SF100
+## Quick start
 
-Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 6bc7bb15, 2026-12-27; lower is better):
+```sh
+brew install nicosuave/tap/iceblood
+pip install iceblood
+npm install iceblood
+```
 
-Versions: iceblood 6bc7bb15, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Homebrew covers macOS on Apple Silicon and Linux. The [Python](docs/python.md) and [Node.js](docs/node.md) packages contain the engine; `pip` also installs the `iceblood` command, and `npx iceblood` runs it.
 
-<!-- chart: bars of Total -->
+[Releases](https://github.com/nicosuave/iceblood/releases/latest) have `.deb` and `.rpm` packages and `.tar.gz` archives for Linux (x86-64, ARM64; glibc 2.34+), an archive for macOS 15+ (Apple Silicon), and a `.zip` for Windows (x86-64). x86-64 requires AVX2. See [Install](docs/getting-started.md#install) or [build from source](#build-from-source).
 
-| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
-|---|---:|---:|---:|
-| **iceblood 6bc7bb15** | **7.85 s** | | |
-| **iceblood 6bc7bb15, no data cache** | **11.97 s** | | |
-| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.89 s | 1.98x | 1.33x |
-| Quixote 0.5.1 (aed2abd9), SQL | 18.25 s | 2.28x | 1.53x |
-| blood_sql 0.1.0 (adf9c346) | 21.56 s | 2.57x | 1.72x |
-| Polars 2.2.0, hand-written plans | 23.39 s | 2.73x | 1.83x |
-| DuckDB 2.0.1, metadata cache | 25.64 s | 3.14x | 2.11x |
-| DuckDB 2.0.1 | 27.88 s | 3.41x | 2.29x |
-| Lakeserve 0.2.1, no data cache | 34.22 s | 4.02x | 2.70x |
-| Lakeserve 0.2.1 | 34.95 s | 4.08x | 2.74x |
-| DataFusion 56.0.0, filter pushdown | 39.64 s | 4.52x | 3.04x |
-| DataFusion 56.0.0 | 49.73 s | 4.94x | 3.32x |
+### Connect to an Iceberg REST catalog
 
-- **iceblood is the fastest on all 22 queries**, with its data cache and without. On a [first run](docs/benchmarks/local-parquet.md#first-runs), its build 0ea162d1 is slower than Quixote on Q4 and Q22, and than blood_sql on Q22.
-- **Data cache**: iceblood keeps decompressed data in memory between queries by default, which uses more memory; the other engines, except Lakeserve, read the files again from the OS page cache. The rows without it are the like-for-like comparison.
-- **Hand-written plans** skip SQL parsing and optimization. The other rows start from SQL text.
-- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 2.9% between rounds. Speedups are geometric means over the queries. Lakeserve runs without its reuse of results. See [per-query times and setup](docs/benchmarks/local-parquet.md).
+Configure one or more catalogs in `~/.iceblood/init.sql` (loaded automatically on startup):
 
-### Local Parquet: ClickBench
+```sql
+CREATE SECRET (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET 'secret');
+ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog');
+USE prod.shop;
+```
 
-Total time of the 43 queries over 100M rows, warm, on the same laptop (iceblood 86904820, 2026-12-27; lower is better):
+Then run queries or start the HTTP server:
 
-Versions: iceblood 86904820, Pivot 0.1.1 (9262fd69), ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+```sh
+iceblood                                     # interactive SQL shell
+iceblood tables                              # list namespaces in the current catalog
+iceblood tables shop                         # list tables in a namespace
+iceblood "SELECT count(*) FROM orders"       # queries prod.shop.orders
+iceblood serve                               # serve attached catalogs over HTTP (Arrow IPC)
+```
 
-<!-- chart: bars of Total -->
+You can also configure a single catalog with environment variables (`ICEBERG_CATALOG_URI`, `ICEBERG_CATALOG_WAREHOUSE`, `ICEBERG_CATALOG_CREDENTIAL` or `ICEBERG_CATALOG_TOKEN`). See [Storage and catalogs](docs/storage.md) for AWS Glue, S3 Tables, and cloud credentials.
 
-| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
-|---|---:|---:|---:|
-| **iceblood 86904820** | **2.64 s** | | |
-| **iceblood 86904820, no data cache** | **4.37 s** | | |
-| Pivot 0.1.1, our macOS build | 3.00 s | 1.08x | 0.72x |
-| Pivot 0.1.1, our macOS build, no decompressed pages | 5.00 s | 1.85x | 1.24x |
-| ClickHouse 26.12.2.9, server | 5.07 s | 2.24x | 1.50x |
-| ClickHouse 26.12.2.9, `clickhouse-local` | 5.40 s | 2.76x | 1.85x |
-| Quixote 0.5.1 (aed2abd9), SQL | 6.95 s | 2.59x | 1.74x |
-| Lakeserve 0.2.1 | 7.08 s | 3.39x | 2.27x |
-| Lakeserve 0.2.1, no data cache | 7.12 s | 3.40x | 2.28x |
-| blood_sql 0.1.0 (adf9c346) | 8.92 s | 3.21x | 2.15x |
-| DataFusion 56.0.0, filter pushdown | 9.49 s | 3.25x | 2.18x |
-| DuckDB 2.0.1, metadata cache | 10.72 s | 3.74x | 2.51x |
-| DuckDB 2.0.1 | 10.84 s | 4.17x | 2.80x |
-| DataFusion 56.0.0 | 11.51 s | 3.46x | 2.32x |
+### Query standalone Parquet, CSV, and JSON files
 
-- **Against Pivot**, iceblood's total is 12% lower, and per query the two are about level: iceblood is faster on 22 of 43. Without decompressed pages in either engine, it is 1.24x faster and slower on 11. Pivot's authors release it for Linux only; we built it for macOS.
-- **Against a ClickHouse server**, iceblood is slower on one query, and without its data cache on 8, mostly aggregations with many groups. On the 24 queries for which the server takes at least 30 ms, the speedup is 1.99x, and 1.19x without the data cache.
-- **Against the others**, it is slower than DataFusion on 2 of the shortest queries, and faster than Quixote, Lakeserve, DuckDB and blood_sql on all 43.
-- **`clickhouse-local`** starts a process for each query, as in Quixote's suite, and takes about 20 ms for the shortest ones. The server runs all queries in one process, as iceblood does.
-- **Method**: as above. The files are the suite's Zstandard version, not ClickHouse's originals; totals differ by at most 2.4% between rounds. iceblood and Pivot ran together on 2026-12-27, the other engines in earlier sessions from the 25th on. Quixote has no hand-written plans for ClickBench. Lakeserve runs without its reuse of results. See [per-query times and setup](docs/benchmarks/clickbench.md) and [TPC-H SF10 with the same engines](docs/benchmarks/tpch-sf10-local.md).
+Parquet, CSV, and JSON paths, URLs, and globs work without any catalog:
 
-### Iceberg in R2: TPC-H SF10
+```sh
+iceblood "SELECT * FROM 's3://bucket/logs/*.parquet' LIMIT 10"
+iceblood "SELECT * FROM 's3://bucket/events/*.ndjson.gz' LIMIT 10"
+iceblood "COPY (FROM 'orders.csv') TO 'orders.parquet'"
+```
 
-Geometric mean time per query over Iceberg tables in Cloudflare R2, on 64-core ARM with 16 cores and 32 GB per engine (iceblood 0.1.2, 2026-12-25; lower is better):
-
-Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
-
-<!-- chart: bars of Cold, Warm -->
-
-| Engine | Cold | Warm |
-|---|---:|---:|
-| **iceblood 0.1.2** | **953 ms** | **78 ms** |
-| **iceblood 0.1.2, no data cache** | **1,014 ms** | **661 ms** |
-| DuckDB 2.0.1, Parquet files | 1,151 ms | 391 ms |
-| DataFusion 56.0.0, Parquet files | 1,369 ms | 1,317 ms |
-| Polars 2.2.0, hand-written plans | 1,796 ms | 1,203 ms |
-| ClickHouse 26.12.7.8 | 1,944 ms | 399 ms |
-| DuckDB 2.0.1 | 2,023 ms | 764 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2,269 ms | 2,228 ms |
-
-Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
-
-| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
-|---|---:|---:|---:|---:|
-| DuckDB 2.0.1, Parquet files | 1.21x | 4.99x | 1.14x | 0.59x |
-| DataFusion 56.0.0, Parquet files | 1.44x | 16.77x | 1.35x | 1.99x |
-| Polars 2.2.0, hand-written plans | 1.88x | 15.33x | 1.77x | 1.82x |
-| ClickHouse 26.12.7.8 | 2.04x | 5.08x | 1.92x | 0.60x |
-| DuckDB 2.0.1 | 2.12x | 9.74x | 2.00x | 1.16x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2.38x | 28.39x | 2.24x | 3.37x |
-
-- **Cold** is a new process. iceblood is the fastest on 21 of 22 queries; DataFusion is faster on Q13 (760 ms vs. 935 ms).
-- **Warm**, iceblood's data cache keeps decompressed pages. Without it, iceblood downloads the data again, as Polars and DataFusion always do, and is faster than both on all 22 queries. DuckDB and ClickHouse keep their own caches and are then faster than iceblood: DuckDB on the Parquet files on 21 queries, ClickHouse on 20.
-- **Parquet files** rows read the tables' files directly, without Iceberg metadata. **Hand-written plans** skip SQL parsing and optimization.
-- **Memory**: Polars and DataFusion ran without a limit. **Quixote and blood_sql** are missing because the versions tested only read local files.
-- **Link**: 25 to 28 Gbit/s over 64 connections, 61 to 67 ms to the first byte. See [per-query times and setup](docs/benchmarks/tpch-sf10.md).
-
-### Iceberg in R2: TPC-DS SF10
-
-Geometric mean time per query on the same machine and link, over the 93 queries that every engine runs (iceblood 0.1.2, 2026-12-25; lower is better):
-
-Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
-
-<!-- chart: bars of Cold, Warm -->
-
-| Engine | Cold | Warm |
-|---|---:|---:|
-| **iceblood 0.1.2** | **752 ms** | **83 ms** |
-| **iceblood 0.1.2, no data cache** | **976 ms** | **604 ms** |
-| DataFusion 56.0.0, Parquet files | 1,014 ms | 960 ms |
-| DuckDB 2.0.1, Parquet files | 1,162 ms | 504 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 1,737 ms | 1,681 ms |
-| Polars 2.2.0 | 1,814 ms | 995 ms |
-| ClickHouse 26.12.7.8 | 2,383 ms | 614 ms |
-| DuckDB 2.0.1 | 2,436 ms | 1,114 ms |
-
-Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
-
-| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
-|---|---:|---:|---:|---:|
-| DataFusion 56.0.0, Parquet files | 1.35x | 11.50x | 1.04x | 1.59x |
-| DuckDB 2.0.1, Parquet files | 1.54x | 6.04x | 1.19x | 0.84x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2.31x | 20.13x | 1.78x | 2.78x |
-| Polars 2.2.0 | 2.41x | 11.92x | 1.86x | 1.65x |
-| ClickHouse 26.12.7.8 | 3.17x | 7.36x | 2.44x | 1.02x |
-| DuckDB 2.0.1 | 3.24x | 13.34x | 2.50x | 1.84x |
-
-- **Cold**, iceblood is the fastest on 68 of 99 queries, DataFusion on 31. Without the data cache, the two are about equally fast on average.
-- **Warm**, iceblood is the fastest on all 99 with its data cache. Without it, iceblood downloads the data again on every run, as Polars and DataFusion do, and is faster than both on average. DuckDB and ClickHouse keep their caches in memory: DuckDB on the Parquet files is then faster on 73 of 99, ClickHouse on 54 of 93.
-- **All 99**: iceblood takes 758 ms cold and 84 ms warm. ClickHouse fails 6 queries (Q36, Q47, Q49, Q57, Q66, Q75).
-- **SQL**: every engine starts from SQL text here, Polars included. See [per-query times and setup](docs/benchmarks/tpcds-sf10.md).
+See [Getting started](docs/getting-started.md) for a walkthrough covering catalogs, standalone files, and local/object-store table folders (`--folder`).
 
 ## Features
 
@@ -157,65 +73,119 @@ Cold times leave out opening the tables. iceblood's still include it, because it
 - **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server, as the `iceblood-wasm` npm package with the API of the Node.js one (see [WebAssembly](docs/webassembly.md)).
 - **Tested against DuckDB**: Every code change runs a fixed set of thousands of random queries on both engines and compares the results. All answers to TPC-H and TPC-DS at SF10 are the same. Spark, Trino, and PyIceberg read the Iceberg tables that iceblood writes, and iceblood reads theirs and Flink's (see [tests](tests/README.md)).
 
-## Quick start
+## Benchmarks
 
-```sh
-brew install nicosuave/tap/iceblood
-pip install iceblood
-npm install iceblood
-```
+### Local Parquet: TPC-H SF100
 
-Homebrew covers macOS on Apple Silicon and Linux. The [Python](docs/python.md) and [Node.js](docs/node.md) packages contain the engine; `pip` also installs the `iceblood` command, and `npx iceblood` runs it.
+Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 6bc7bb15, 2026-12-27; lower is better):
 
-[Releases](https://github.com/nicosuave/iceblood/releases/latest) have `.deb` and `.rpm` packages and `.tar.gz` archives for Linux (x86-64, ARM64; glibc 2.34+), an archive for macOS 15+ (Apple Silicon), and a `.zip` for Windows (x86-64). x86-64 requires AVX2. See [Install](docs/getting-started.md#install).
+Versions: iceblood 6bc7bb15, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
-### Build from source
+<!-- chart: bars of Total -->
 
-Install [Blood](https://blood-lang.org) 0.0.24 (Linux requires Clang 16+), then build:
+| Engine | Total | Speedup | Speedup, no data cache |
+|---|---:|---:|---:|
+| **iceblood 6bc7bb15** | **7.85&nbsp;s** | | |
+| **iceblood 6bc7bb15, no data cache** | **11.97&nbsp;s** | | |
+| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.89&nbsp;s | 1.98x | 1.33x |
+| Quixote 0.5.1 (aed2abd9), SQL | 18.25&nbsp;s | 2.28x | 1.53x |
+| blood_sql 0.1.0 (adf9c346) | 21.56&nbsp;s | 2.57x | 1.72x |
+| Polars 2.2.0, hand-written plans | 23.39&nbsp;s | 2.73x | 1.83x |
+| DuckDB 2.0.1, metadata cache | 25.64&nbsp;s | 3.14x | 2.11x |
+| DuckDB 2.0.1 | 27.88&nbsp;s | 3.41x | 2.29x |
+| Lakeserve 0.2.1, no data cache | 34.22&nbsp;s | 4.02x | 2.70x |
+| Lakeserve 0.2.1 | 34.95&nbsp;s | 4.08x | 2.74x |
+| DataFusion 56.0.0, filter pushdown | 39.64&nbsp;s | 4.52x | 3.04x |
+| DataFusion 56.0.0 | 49.73&nbsp;s | 4.94x | 3.32x |
 
-```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
-sh install.sh --version 0.0.24
-export PATH="$HOME/.blood/bin:$PATH"
+Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/local-parquet.md)
 
-git clone https://github.com/nicosuave/iceblood && cd iceblood
-blood pkg fetch
-pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
-```
+### Local Parquet: ClickBench
 
-### Connect to an Iceberg REST catalog
+Total time of the 43 queries over 100M rows, warm, on the same laptop (iceblood 86904820, 2026-12-27; lower is better):
 
-Configure one or more catalogs in `~/.iceblood/init.sql` (loaded automatically on startup):
+Versions: iceblood 86904820, Pivot 0.1.1 (9262fd69), ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
-```sql
-CREATE SECRET (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET 'secret');
-ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog');
-USE prod.shop;
-```
+<!-- chart: bars of Total -->
 
-Then run queries or start the HTTP server:
+| Engine | Total | Speedup | Speedup, no data cache |
+|---|---:|---:|---:|
+| **iceblood 86904820** | **2.64&nbsp;s** | | |
+| **iceblood 86904820, no data cache** | **4.37&nbsp;s** | | |
+| Pivot 0.1.1, our macOS build | 3.00&nbsp;s | 1.08x | 0.72x |
+| Pivot 0.1.1, our macOS build, no decompressed pages | 5.00&nbsp;s | 1.85x | 1.24x |
+| ClickHouse 26.12.2.9, server | 5.07&nbsp;s | 2.24x | 1.50x |
+| ClickHouse 26.12.2.9, `clickhouse-local` | 5.40&nbsp;s | 2.76x | 1.85x |
+| Quixote 0.5.1 (aed2abd9), SQL | 6.95&nbsp;s | 2.59x | 1.74x |
+| Lakeserve 0.2.1 | 7.08&nbsp;s | 3.39x | 2.27x |
+| Lakeserve 0.2.1, no data cache | 7.12&nbsp;s | 3.40x | 2.28x |
+| blood_sql 0.1.0 (adf9c346) | 8.92&nbsp;s | 3.21x | 2.15x |
+| DataFusion 56.0.0, filter pushdown | 9.49&nbsp;s | 3.25x | 2.18x |
+| DuckDB 2.0.1, metadata cache | 10.72&nbsp;s | 3.74x | 2.51x |
+| DuckDB 2.0.1 | 10.84&nbsp;s | 4.17x | 2.80x |
+| DataFusion 56.0.0 | 11.51&nbsp;s | 3.46x | 2.32x |
 
-```sh
-./iceblood                                     # interactive SQL shell
-./iceblood tables                              # list namespaces in the current catalog
-./iceblood tables shop                         # list tables in a namespace
-./iceblood "SELECT count(*) FROM orders"       # queries prod.shop.orders
-./iceblood serve                               # serve attached catalogs over HTTP (Arrow IPC)
-```
+Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/clickbench.md) · [TPC-H SF10 with the same engines](docs/benchmarks/tpch-sf10-local.md)
 
-You can also configure a single catalog with environment variables (`ICEBERG_CATALOG_URI`, `ICEBERG_CATALOG_WAREHOUSE`, `ICEBERG_CATALOG_CREDENTIAL` or `ICEBERG_CATALOG_TOKEN`). See [Storage and catalogs](docs/storage.md) for AWS Glue, S3 Tables, and cloud credentials.
+### Iceberg in R2: TPC-H SF10
 
-### Query standalone Parquet, CSV, and JSON files
+Geometric mean time per query over Iceberg tables in Cloudflare R2, on 16 of 64 ARM cores, with 32 GB for every engine that has a memory limit (iceblood 0.1.2, 2026-12-25; cold: first query of a new process; lower is better):
 
-Parquet, CSV, and JSON paths, URLs, and globs work without any catalog:
+Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
 
-```sh
-./iceblood "SELECT * FROM 's3://bucket/logs/*.parquet' LIMIT 10"
-./iceblood "SELECT * FROM 's3://bucket/events/*.ndjson.gz' LIMIT 10"
-./iceblood "COPY (FROM 'orders.csv') TO 'orders.parquet'"
-```
+<!-- chart: bars of Cold, Warm -->
 
-See [Getting started](docs/getting-started.md) for a walkthrough covering catalogs, standalone files, and local/object-store table folders (`--folder`).
+| Engine | Cold | Warm |
+|---|---:|---:|
+| **iceblood 0.1.2** | **953&nbsp;ms** | **78&nbsp;ms** |
+| **iceblood 0.1.2, no data cache** | **1,014&nbsp;ms** | **661&nbsp;ms** |
+| DuckDB 2.0.1, Parquet files | 1,151&nbsp;ms | 391&nbsp;ms |
+| DataFusion 56.0.0, Parquet files | 1,369&nbsp;ms | 1,317&nbsp;ms |
+| Polars 2.2.0, hand-written plans | 1,796&nbsp;ms | 1,203&nbsp;ms |
+| ClickHouse 26.12.7.8 | 1,944&nbsp;ms | 399&nbsp;ms |
+| DuckDB 2.0.1 | 2,023&nbsp;ms | 764&nbsp;ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 2,269&nbsp;ms | 2,228&nbsp;ms |
+
+| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
+|---|---:|---:|---:|---:|
+| DuckDB 2.0.1, Parquet files | 1.21x | 4.99x | 1.14x | 0.59x |
+| DataFusion 56.0.0, Parquet files | 1.44x | 16.77x | 1.35x | 1.99x |
+| Polars 2.2.0, hand-written plans | 1.88x | 15.33x | 1.77x | 1.82x |
+| ClickHouse 26.12.7.8 | 2.04x | 5.08x | 1.92x | 0.60x |
+| DuckDB 2.0.1 | 2.12x | 9.74x | 2.00x | 1.16x |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 2.38x | 28.39x | 2.24x | 3.37x |
+
+Cold times leave out opening the tables, except iceblood's. [Per-query times and setup](docs/benchmarks/tpch-sf10.md)
+
+### Iceberg in R2: TPC-DS SF10
+
+Geometric mean time per query on the same machine and link, over the 93 queries that every engine runs (iceblood 0.1.2, 2026-12-25; cold: first query of a new process; lower is better):
+
+Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
+
+<!-- chart: bars of Cold, Warm -->
+
+| Engine | Cold | Warm |
+|---|---:|---:|
+| **iceblood 0.1.2** | **752&nbsp;ms** | **83&nbsp;ms** |
+| **iceblood 0.1.2, no data cache** | **976&nbsp;ms** | **604&nbsp;ms** |
+| DataFusion 56.0.0, Parquet files | 1,014&nbsp;ms | 960&nbsp;ms |
+| DuckDB 2.0.1, Parquet files | 1,162&nbsp;ms | 504&nbsp;ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 1,737&nbsp;ms | 1,681&nbsp;ms |
+| Polars 2.2.0 | 1,814&nbsp;ms | 995&nbsp;ms |
+| ClickHouse 26.12.7.8 | 2,383&nbsp;ms | 614&nbsp;ms |
+| DuckDB 2.0.1 | 2,436&nbsp;ms | 1,114&nbsp;ms |
+
+| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
+|---|---:|---:|---:|---:|
+| DataFusion 56.0.0, Parquet files | 1.35x | 11.50x | 1.04x | 1.59x |
+| DuckDB 2.0.1, Parquet files | 1.54x | 6.04x | 1.19x | 0.84x |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 2.31x | 20.13x | 1.78x | 2.78x |
+| Polars 2.2.0 | 2.41x | 11.92x | 1.86x | 1.65x |
+| ClickHouse 26.12.7.8 | 3.17x | 7.36x | 2.44x | 1.02x |
+| DuckDB 2.0.1 | 3.24x | 13.34x | 2.50x | 1.84x |
+
+Cold times leave out opening the tables, except iceblood's. [Per-query times and setup](docs/benchmarks/tpcds-sf10.md) · [All reports](docs/benchmarks/README.md)
 
 ## Table maintenance
 
@@ -240,11 +210,6 @@ CALL system.remove_orphan_files(table => 'shop.orders', dry_run => true);    -- 
 | Import, move, repair | `add_files`, `register_table`, `rewrite_table_path`, `repair_table` |
 
 Nothing runs in the background: schedule the calls with cron or an orchestrator. See [Table maintenance](docs/maintenance.md) for a schedule, all options, and safety guards.
-
-## Benchmark details
-
-- **Local Parquet** (iceblood d0fc1b74): against [Quixote 0.5.1](docs/benchmarks/quixote.md) at SF10 on 4 x86 cores, first-run speedup is 1.14x on TPC-H (slower on 6 of 22) and 2.92x on TPC-DS (slower on 3 of 94). Warm, it is 2.43x and 4.58x; most of the TPC-H lead comes from iceblood's data cache: without it, 1.13x. In Quixote's own suite on an Apple M5 Pro (18 threads), iceblood 2bb1fd09 is slower on the first run of TPC-H SF10 (0.82x vs. Quixote 0.5.1, 0.77x vs. its main branch at aed2abd9) and slower warm without its data cache. At SF100 on that laptop, see [warm runs of a newer build](docs/benchmarks/local-parquet.md).
-- **Methodology**: [versions, machines, settings and commands](docs/benchmarks/methodology.md) of every benchmark, and what favors which engine.
 
 ## Current limitations
 
@@ -282,6 +247,22 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [Architecture](docs/architecture.md) — engine design from planning to commits, with source links and the package map
 
 ## Development
+
+### Build from source
+
+Install [Blood](https://blood-lang.org) 0.0.24 (Linux requires Clang 16+), then build:
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
+sh install.sh --version 0.0.24
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/nicosuave/iceblood && cd iceblood
+blood pkg fetch
+pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
+```
+
+### Tests
 
 Run the full unit test suite:
 

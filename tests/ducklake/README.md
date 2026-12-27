@@ -25,8 +25,8 @@ python3 writes.py ./iceblood 1 30 --mixed
 python3 writes.py ./iceblood 1 30 --postgres 'host=127.0.0.1 port=5432 user=postgres dbname=lake'
 ```
 
-`writers.py ICEBLOOD SEED SECONDS` has six processes change one catalog at once and counts what has to be there, with `--duckdb` beside two of
-DuckDB's. It takes the same servers.
+`writers.py ICEBLOOD SEED SECONDS` has six processes create one catalog and then change it at once, and counts what has to be there,
+with `--duckdb` beside two of DuckDB's. It takes the same servers.
 
 ```sh
 python3 writers.py ./iceblood 1 20 --mysql 'host=127.0.0.1 port=3306 user=root password=..'
