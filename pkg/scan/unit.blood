@@ -407,6 +407,34 @@ priv fn check_kinds(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: S
     }
 }
 
+/// Whether all columns missing from `l` have readable absent values in `df`.
+priv fn absent_readable(l: Layout, df: DataFile) -> bool {
+    if !l.has_missing { return true }
+    for c in 0..l.cols.len() {
+        if l.cols[c] is .None && absent_value(df, c) == .Unread { return false }
+    }
+    true
+}
+
+/// Whether [[check_kinds]] for `l` depends only on `meta.schema`, `df.same`, `df.fars`, and `meta.geo_fault`
+/// (plus [[absent_readable]] for any missing column), never on per-file row-group bounds.
+priv fn kinds_schema_only(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec) -> bool {
+    let leaves: Vec<u64> = []
+    for c in 0..l.cols.len() {
+        let want: view Column = spec.columns[c]
+        let .Some(k) = l.cols[c] else { continue }
+        if want.of is .Some(_) && !(c < df.same.len() && df.same[c]) && want.nested.len() == 0 && !is_borrowed(l.nests, spec, c) && want.limits is .Some(ends) {
+            if leaves.len() == 0 {
+                for i in 0..meta.schema.len() { if meta.schema[i].phys_type is .Some(_) { leaves.push(i) } }
+            }
+            let e: view parquet.SchemaElement = meta.schema[leaves[k]]
+            let fits: bool = limits_of(number_name(e) ?? type_name(plain_type(e, false))) is .Some((lo, hi)) && lo >= ends.0 && hi <= ends.1
+            if !fits { return false }
+        }
+    }
+    true
+}
+
 /// That the GeoParquet metadata of `file` can't be used.
 pub fn geo_error(meta: parquet.FileMetaData, file: str) -> ScanError { .Parquet { url: file.clone(), error: .UnsupportedSchema { msg: "its GeoParquet metadata ${meta.geo_fault}" } } }
 
@@ -450,13 +478,15 @@ priv fn check_kind(meta: parquet.FileMetaData, leaf: u64, want: Column) fails { 
 /// The part of `lo..=hi` that values in `min..=max` can reach, in millionths of `min..=max`,
 /// taking values as spread evenly. Bounds the wrong way round say nothing.
 @overflow(wrap)
-priv fn overlap_ppm(min: i64, max: i64, lo: i64, hi: i64) -> u64 {
+priv fn overlap_ppm(min: i64, max: i64, lo: i64, hi: i64, but: Option<i64> = .None) -> u64 {
     if max < min { return 1000000 }
     if max < lo || min > hi { return 0 }
     let a: i64 = if lo > min { lo } else { min }
     let b: i64 = if hi < max { hi } else { max }
     let all: f64 = (max - min).to_u64().to_f64() + 1.0
-    let part: f64 = (b - a).to_u64().to_f64() + 1.0
+    let drop: f64 = if but is .Some(v) && v >= a && v <= b { 1.0 } else { 0.0 }
+    let part: f64 = (b - a).to_u64().to_f64() + 1.0 - drop
+    if part <= 0.0 { return 0 }
     std.num.clamp((part / all * 1000000.0).to_u64(), 1, 1000000)
 }
 
@@ -937,7 +967,39 @@ priv fn group_range_ppm(meta: parquet.FileMetaData, g: u64, k: u64, df: DataFile
     if st.null_count is .Some(n) && all_null(meta, g, cm, n) { return .Some(0) }
     if !st.has_min_value || !st.has_max_value || !bounds_usable(meta.leaves[k], spec.columns[r.col]) { return .None }
     let .Some((min, max)) = ends_of(st.min_value, st.max_value, meta.leaves[k], r.hi == tabular.NAN_KEY && may_have_nans(df, r.col, st.nan_count)) else { return .None }
-    .Some(if members_meet(spec, r.col, min, max) { overlap_ppm(min, max, r.lo, r.hi) } else { 0 })
+    if !members_meet(spec, r.col, min, max) { return .Some(0) }
+    let ppm: u64 = overlap_ppm(min, max, r.lo, r.hi, r.but)
+    .Some(if ppm == 0 && r.or_null && may_have_nulls(meta, k, st) { 1 } else { ppm })
+}
+
+/// Skew-safe selectivity estimate (in millionths) for worker sizing on a surviving row group.
+/// Unlike uniform [[group_pass_ppm]], boundary/low-cardinality equality predicates on clustered columns
+/// are floored to 50% (and wide interior equalities to 10%) so skewed keys never starve parallelism.
+priv fn group_work_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> u64 {
+    if spec.blind { return 1_000_000 }
+    let pass: u64 = 1_000_000
+    for r in spec.ranges {
+        let .Some(k) = cols[r.col] else { continue }
+        if group_proves_col(meta, g, k, df, spec, r.col) { continue }
+        let floor: u64 = 500_000
+        let raw: u64 = 1_000_000
+        if meta.row_groups[g].columns[k].meta_data is .Some(cm) {
+            if cm.statistics is .Some(st) && st.has_min_value && st.has_max_value && bounds_usable(meta.leaves[k], spec.columns[r.col]) {
+                if ends_of(st.min_value, st.max_value, meta.leaves[k], r.hi == tabular.NAN_KEY && may_have_nans(df, r.col, st.nan_count)) is .Some((min, max)) {
+                    raw = overlap_ppm(min, max, r.lo, r.hi, r.but)
+                    if r.lo > min && r.hi < max && max.wrapping_sub(min).to_u64() >= 10_000 { floor = 100_000 }
+                }
+            }
+        }
+        pass = pass * std.num.max(raw, floor) / 1_000_000
+    }
+    for c in 0..cols.len() {
+        if spec.columns[c].one_of.len() == 0 && spec.columns[c].within.len() == 0 && !spec.columns[c].only_null { continue }
+        let .Some(k) = cols[c] else { continue }
+        if !group_proves_col(meta, g, k, df, spec, c) { pass = pass * 500_000 / 1_000_000 }
+    }
+    for _ in spec.either { pass = pass * 500_000 / 1_000_000 }
+    std.num.max(pass, 20_000)
 }
 
 /// Whether bounds show that all values are the same one of `names`. Truncating can only pull bounds

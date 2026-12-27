@@ -94,3 +94,100 @@ test "parts of files of text are read from the first file on where their order c
     while s.ready.try_pop() is .Some(u) { got.push(u.seq_rank) }
     assert got == [(n / 2) << 32 | n % 2 for n in 0u64..8]
 }
+
+priv fn meta_with_rg(base: parquet.FileMetaData, rows: i64, comp: i64, uncomp: i64, min_x: i64, max_x: i64) -> parquet.FileMetaData {
+    let m: parquet.FileMetaData = base.clone()
+    m.row_groups.truncate(1)
+    m.row_groups[0].num_rows = rows
+    for c in 0..m.row_groups[0].columns.len() {
+        let .Some(had) = m.row_groups[0].columns[c].meta_data else { continue }
+        let cm: parquet.ColumnMetaData = had.clone()
+        cm.total_compressed_size = comp
+        cm.total_uncompressed_size = uncomp
+        if c == 1 {
+            let .Some(old) = cm.statistics else { continue }
+            let st: parquet.Statistics = old.clone()
+            let (lo, hi): (Vec<u8>, Vec<u8>) = ([], [])
+            for b in 0..8i64 {
+                lo.push(((min_x >> (b * 8)) & 255).to_u8())
+                hi.push(((max_x >> (b * 8)) & 255).to_u8())
+            }
+            st.min_value = move lo
+            st.max_value = move hi
+            st.has_min_value = true
+            st.has_max_value = true
+            cm.statistics = .Some(move st)
+        }
+        m.row_groups[0].columns[c].meta_data = .Some(move cm)
+    }
+    m
+}
+
+priv fn keep_meta(pool: objstore.Pool, url: str, move m: parquet.FileMetaData) {
+    let sh: std.sync.Shared<parquet.FileMetaData> = std.sync.Shared.new<parquet.FileMetaData>(move m)
+    pool.keep_footer(url, sh)
+    std.sync.Shared.release<parquet.FileMetaData>(move sh)
+}
+
+test "worker sizing follows surviving local work, pre-prunes dead files, and scales up for skewed pieces" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, objstore.Host } {
+        let bytes: Vec<u8> = page_index_proof_file()?
+        let .Ok(base) = parquet.read_metadata_for(bytes, bytes.len(), .None)? else { assert false }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 18)?
+        defer pool.close()
+        let spec = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "id", kind: .Int, output: true, of: .Some(.Long) },
+                Column { field_id: 2, name: "x", kind: .Int, output: false, of: .Some(.Long) },
+            ],
+            ranges: [IntRange { col: 1, lo: 500, hi: 1000 }],
+        }
+        let files: Vec<DataFile> = [DataFile { url: "/skew_$i.parquet", size: 10_000_000, frozen: true, absent: [.Null, .Null] } for i in 0u64..100]
+        // Case 1: 99 pruned files + 1 huge skewed row group (2M rows, 40 MB) -> full 18 workers and 99 pre-pruned.
+        for i in 0u64..100 {
+            let m: parquet.FileMetaData = if i == 73 { meta_with_rg(base, 2_000_000, 20_000_000, 40_000_000, 400, 1200) } else { meta_with_rg(base, 1_000_000, 10_000_000, 20_000_000, 0, 100) }
+            keep_meta(pool, files[i].url, move m)
+        }
+        let p1: Plan = Plan.new(files.clone(), spec.clone(), ScanOptions { workers: 18 })
+        let s1: Vec<State> = [start_state(p1)?]
+        let nw1: u64 = size_workers([p1], mut s1, pool)
+        assert nw1 == 18 && s1[0].pruned_files == 99 && s1[0].open == 1 && s1[0].next_file == 73
+        // Case 2: 97 pruned files + 3 small selective row groups -> few workers, not 18.
+        for i in 0u64..100 {
+            let m: parquet.FileMetaData = if i < 3 { meta_with_rg(base, 100_000, 300_000, 600_000, 0, 100_000) } else { meta_with_rg(base, 1_000_000, 10_000_000, 20_000_000, 0, 100) }
+            keep_meta(pool, files[i].url, move m)
+        }
+        let p2: Plan = Plan.new(files.clone(), spec.clone(), ScanOptions { workers: 18 })
+        let s2: Vec<State> = [start_state(p2)?]
+        let nw2: u64 = size_workers([p2], mut s2, pool)
+        assert nw2 <= 4 && nw2 >= 1 && s2[0].pruned_files == 97 && s2[0].open == 3
+        // Case 3: all 100 files pruned -> 1 worker and open == 0.
+        for i in 0u64..100 { keep_meta(pool, files[i].url, meta_with_rg(base, 1_000_000, 10_000_000, 20_000_000, 0, 100)) }
+        let p3: Plan = Plan.new(files.clone(), spec.clone(), ScanOptions { workers: 18 })
+        let s3: Vec<State> = [start_state(p3)?]
+        let nw3: u64 = size_workers([p3], mut s3, pool)
+        assert nw3 == 1 && s3[0].pruned_files == 100 && s3[0].open == 0 && s3[0].pruned_groups == 100
+        // Case 4: wide scan (all 100 files survive) -> early exit with all 18 workers and 0 pruned.
+        for i in 0u64..100 { keep_meta(pool, files[i].url, meta_with_rg(base, 1_000_000, 500_000, 1_000_000, 500, 1000)) }
+        let p4: Plan = Plan.new(files.clone(), spec.clone(), ScanOptions { workers: 18 })
+        let s4: Vec<State> = [start_state(p4)?]
+        let nw4: u64 = size_workers([p4], mut s4, pool)
+        assert nw4 == 18 && s4[0].pruned_files == 0 && s4[0].open == 100
+        // Case 5: a dead file whose values violate `limits` must not be pre-pruned, so `plan_file` surfaces the error.
+        let lim_spec = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "id", kind: .Int, output: true, of: .Some(.Long) },
+                Column { field_id: 2, name: "x", kind: .Int, output: false, of: .Some(.Long), limits: .Some((-32_768, 32_767)) },
+            ],
+            ranges: [IntRange { col: 1, lo: 500, hi: 1000 }],
+        }
+        for i in 0u64..100 {
+            let m: parquet.FileMetaData = if i == 50 { meta_with_rg(base, 1_000_000, 10_000_000, 20_000_000, 40_000, 50_000) } else { meta_with_rg(base, 1_000_000, 10_000_000, 20_000_000, 0, 100) }
+            keep_meta(pool, files[i].url, move m)
+        }
+        let p5: Plan = Plan.new(files.clone(), lim_spec, ScanOptions { workers: 18 })
+        let s5: Vec<State> = [start_state(p5)?]
+        let _ = size_workers([p5], mut s5, pool)
+        assert s5[0].pruned_files == 99 && s5[0].open == 1 && s5[0].next_file == 50
+    }
+}
