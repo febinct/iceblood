@@ -451,6 +451,7 @@ priv fn snappy_decompress_into(
     expected: u64,
     has_expected: bool,
     mut out: Vec<u8>,
+    tight: bool = false,
 ) -> u64 fails { Error } {
     errdefer out.clear()
     let src_len: u64 = src.len()
@@ -496,7 +497,7 @@ priv fn snappy_decompress_into(
     // Allocate via `std.buf.filled` (`calloc`) when growing so newly mapped pages are not memset before Snappy overwrites them.
     let need: u64 = target_len + SNAPPY_SLACK
     if out.cap() < need {
-        let room: u64 = if out.cap() == 0 { need } else { need + need / 16 }
+        let room: u64 = if tight && out.cap() <= need / 2 { need } else { need + need / 16 }
         out = Vec<u8> { items: std.buf.filled<u8>(room, 0u8) }
     } else if out.len() < need {
         out.resize_u8(need, 0u8)
@@ -555,6 +556,7 @@ priv fn decompress_page_into(
     expected_len: u64,
     mut room: zstd.Room,
     mut out: Vec<u8>,
+    tight: bool = false,
 ) fails { Error } {
     errdefer out.clear()
     if expected_len > MAX_PAGE_BYTES { fail .SizeLimit { what: "bytes in a page", size: expected_len, most: MAX_PAGE_BYTES } }
@@ -569,10 +571,10 @@ priv fn decompress_page_into(
             out.push_bytes(src)
         },
         .Snappy => {
-            let _ = snappy_decompress_into(src, MAX_PAGE_BYTES, expected_len, true, mut out)?
+            let _ = snappy_decompress_into(src, MAX_PAGE_BYTES, expected_len, true, mut out, tight)?
         },
         .Zstd => {
-            size_buffer(mut out, expected_len)
+            size_buffer(mut out, expected_len, tight)
             let got: u64 = zstd.decompress(src, mut room, mut out.slice_mut(0, expected_len)) catch { _ => fail .InvalidZstd }
             if got != expected_len { fail .InvalidZstd }
         },
@@ -595,12 +597,12 @@ priv fn decompress_page_into(
         .Lz4Raw => {
             // Whole at once: the size is within what `src` can stand for, see [[most_unpacked]]. `lz4.decompress_block` grows
             // its output instead, by a loop without the fast path.
-            size_buffer(mut out, expected_len)
+            size_buffer(mut out, expected_len, tight)
             let got: u64 = lz4.decompress_block_slice(src, mut out.slice_mut(0, expected_len)) catch { _ => fail .InvalidPage }
             if got != expected_len { fail .InvalidPage }
         },
         .Lz4 => {
-            size_buffer(mut out, expected_len)
+            size_buffer(mut out, expected_len, tight)
             if !unpack_old_lz4(src, mut out.slice_mut(0, expected_len)) { fail .InvalidPage }
         },
         other => fail .UnsupportedCodec { code: codec_code(other) },
@@ -639,17 +641,22 @@ priv fn unpack_hadoop_lz4(src: [u8], mut out: [u8]) -> bool {
 }
 
 /// Makes `out` `n` bytes long, to be overwritten: what it holds is left there.
-priv fn size_buffer(mut out: Vec<u8>, n: u64) {
+priv fn size_buffer(mut out: Vec<u8>, n: u64, tight: bool = false) {
     // Pages of texts differ in size by a few percent, and each new largest one would take new memory.
-    if n > out.cap() { out = Vec<u8> { items: std.buf.filled<u8>(n + n / 16, 0) } }
+    if n > out.cap() {
+        let room: u64 = if tight && out.cap() <= n / 2 { n } else { n + n / 16 }
+        out = Vec<u8> { items: std.buf.filled<u8>(room, 0) }
+    }
     out.resize_u8(n, 0)
 }
 
 /// Decompresses a page into its buffer: that of dictionaries or that of data pages.
 priv fn unpack(codec: CompressionCodec, src: [u8], size: u64, dict: bool, mut sc: QueryScratch) fails { Error } {
+    let tight: bool = sc.tight
+    sc.tight = false
     if sc.unpacked {
         sc.unpacked = false
         if (if dict { sc.dict_buf.len() } else { sc.page_buf.len() }) == size { return }
     }
-    if dict { decompress_page_into(codec, src, size, mut sc.zstd, mut sc.dict_buf)? } else { decompress_page_into(codec, src, size, mut sc.zstd, mut sc.page_buf)? }
+    if dict { decompress_page_into(codec, src, size, mut sc.zstd, mut sc.dict_buf, tight)? } else { decompress_page_into(codec, src, size, mut sc.zstd, mut sc.page_buf, tight)? }
 }

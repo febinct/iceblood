@@ -1,0 +1,562 @@
+/// Rewrites over positional joins (full joins marked by [[side_by_side]] whose only condition equates two 1-based gap-free row numbers).
+///
+/// 1. `LIMIT n OFFSET m` without a user `ORDER BY` (only projections in between, either unordered or ordered ascending by the join's
+///    coalesced position) pushes `LIMIT n + m` into both sides in place order. Scans with place ordering stop early via `by_line` and
+///    `LimitOrder`.
+/// 2. When neither side's data columns are read, plain `count(*)` becomes `max(count(left), count(right))` (which `with_listed_counts`
+///    and `with_file_totals` answer from metadata for unfiltered scans); other consumers receive `max(count(left), count(right))` rows
+///    generated from the counts. When only one side's data columns are read, the join becomes that side `UNION ALL`
+///    `max(0, count(other) - count(kept))` rows of nulls.
+namespace engine
+
+/// Sentinel limits inserted by [[behind]] and [[stop_all]] are never pushed into positional sides.
+priv const SENTINEL_LIMIT: u64 = 0x3fff_ffff_ffff_ffff
+
+/// Applies positional join rewrites across every query in `s`.
+priv fn positional_reads(mut s: Statement, opt: scan.ScanOptions) {
+    let limits: bool = opt.takes(.KeptSides)
+    let unread: bool = opt.takes(.Counts)
+    if !limits && !unread { return }
+    if !has_positional(s.plan) && !s.params.any(|q: Param| -> bool { has_positional(q.plan) }) && !s.shared.any(|p: Plan| -> bool { has_positional(p) }) { return }
+    if limits {
+        s.plan = push_positional_limits(s.plan, mut s.columns)
+        for i in 0..s.params.len() { s.params[i].plan = push_positional_limits(s.params[i].plan, mut s.columns) }
+        for i in 0..s.shared.len() { s.shared[i] = push_positional_limits(s.shared[i], mut s.columns) }
+    }
+    if unread {
+        for i in 0..s.shared.len() {
+            let need: Vec<u64> = s.shared[i].outputs()
+            let p: Plan = s.shared[i].clone()
+            s.shared[i] = eliminate_unread(p, need, false, mut s)
+        }
+        for i in 0..s.params.len() {
+            let need: Vec<u64> = []
+            if s.params[i].id is .Some(id) { need.push(id) }
+            let can_share: bool = !s.params[i].inner
+            let p: Plan = s.params[i].plan.clone()
+            s.params[i].plan = eliminate_unread(p, need, can_share, mut s)
+        }
+        let root: Plan = s.plan.clone()
+        let out_need: Vec<u64> = s.output.clone()
+        s.plan = eliminate_unread(root, out_need, true, mut s)
+    }
+}
+
+priv fn has_positional(p: Plan) -> bool {
+    if p is .Join { join, .. } && join.positional && join.kind == .Full { return true }
+    p.inputs().any(|q: Plan| -> bool { has_positional(q) })
+}
+
+/// The `(left_key, right_key)` row-number columns of a marked positional full join.
+priv fn positional_keys(left: Plan, right: Plan, join: JoinInfo) -> Option<(u64, u64)> {
+    if !join.positional || join.kind != .Full || join.on.len() != 1 { return .None }
+    let .Some((a, b)) = column_pair(join.on[0]) else { return .None }
+    let (lo, ro): (Vec<u64>, Vec<u64>) = (left.outputs(), right.outputs())
+    if lo.contains(a) && ro.contains(b) && !lo.contains(b) && !ro.contains(a) { .Some((a, b)) }
+    else if lo.contains(b) && ro.contains(a) && !lo.contains(a) && !ro.contains(b) { .Some((b, a)) }
+    else { .None }
+}
+
+/// Whether `e` is `COALESCE(x, y)` or `CASE WHEN x IS NOT NULL THEN x ELSE y END` for `(x, y)` in either order.
+priv fn is_positional_place(e: exec.Ex, x: u64, y: u64) -> bool {
+    first_of_two(e) is .Some((a, b)) && ((a, b) == (x, y) || (a, b) == (y, x))
+}
+
+// ---- Rule 2: limit pushdown ----
+
+/// Pushes `LIMIT n OFFSET m` without a user `ORDER BY` into positional join sides in place order.
+priv fn push_positional_limits(p: Plan, mut columns: Vec<ColumnInfo>) -> Plan {
+    let out: Plan = p.over([push_positional_limits(q, mut columns) for q in p.inputs()])
+    let .Sort { input, keys, limit: .Some(n), offset } = out else { return out }
+    if n == 0 { return out }
+    let want: u64 = std.u64.saturating_add(n, offset)
+    if want >= SENTINEL_LIMIT { return out }
+    let target: Option<exec.Ex> = if keys.len() == 0 { .None }
+        else if keys.len() == 1 && !keys[0].descending { .Some(exec.Ex.col(keys[0].id, columns[keys[0].id].typ)) }
+        else { return out }
+    if limit_through_projects(input, target, want, mut columns) is .Some(limited) {
+        return Plan.Sort { input: move limited, keys: keys.clone(), limit: .Some(n), offset: offset }
+    }
+    out
+}
+
+/// Walks through pure projections above a positional join and limits both sides to `want` rows.
+priv fn limit_through_projects(p: Plan, target: Option<exec.Ex>, want: u64, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    match p {
+        .Project { input, items } => {
+            if items.any(|x: (u64, exec.Ex)| -> bool { x.1.counts() }) { return .None }
+            let next: Option<exec.Ex> = match target {
+                .Some(t) => .Some(t.replace([id for (id, _) in items], [e.clone() for (_, e) in items])),
+                .None => .None,
+            }
+            let below: Plan = limit_through_projects(input, next, want, mut columns)?
+            .Some(Plan.Project { input: move below, items: items.clone() })
+        }
+        .Join { left, right, join } => {
+            let (x, y): (u64, u64) = positional_keys(left, right, join)?
+            if target is .Some(t) && !is_positional_place(t, x, y) { return .None }
+            let l: Plan = limit_positional_side(left, x, want, mut columns)
+            let r: Plan = limit_positional_side(right, y, want, mut columns)
+            .Some(Plan.Join { left: move l, right: move r, join: join.clone() })
+        }
+        _ => .None,
+    }
+}
+
+/// Limits one side of a positional join (whose 1-based row number is `key_col`) to its first `want` rows in position order.
+priv fn limit_positional_side(p: Plan, key_col: u64, want: u64, mut columns: Vec<ColumnInfo>) -> Plan {
+    // A chained positional join limits both of its own sides recursively.
+    if limit_through_projects(p, .Some(exec.Ex.col(key_col, .Int)), want, mut columns) is .Some(chained) { return chained }
+    limit_side_window(p, key_col, want, mut columns) ?? filter_shared_side(p, key_col, want)
+}
+
+/// Pushes `LIMIT want` below the `row_number()` window that defines `key_col`, through pass-through projections.
+priv fn limit_side_window(p: Plan, key_col: u64, want: u64, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    match p {
+        .Project { input, items } => {
+            if items.any(|x: (u64, exec.Ex)| -> bool { x.1.counts() }) { return .None }
+            let below_key: u64 = for (id, e) in items { if id == key_col && e.op == .Col { break e.v.to_u64() } } else { return .None }
+            let below: Plan = limit_side_window(input, below_key, want, mut columns)?
+            .Some(Plan.Project { input: move below, items: items.clone() })
+        }
+        .Window { input, calls } => {
+            if calls.len() != 1 || calls[0].id != key_col || calls[0].kind != .RowNumber || calls[0].partition.len() > 0 || calls[0].keep.len() > 0 || calls[0].distinct { return .None }
+            if draws_in(input) { return .None }
+            let order: Vec<exec.SortKey> = calls[0].order.clone()
+            let limited: Plan = limit_window_input(input, order, want, mut columns)
+            .Some(Plan.Window { input: move limited, calls: calls.clone() })
+        }
+        _ => .None,
+    }
+}
+
+/// Applies `LIMIT want` in `order` to `input`, tightening an existing `Sort` or enabling `by_line` early stop on scans.
+priv fn limit_window_input(input: Plan, order: Vec<exec.SortKey>, want: u64, mut columns: Vec<ColumnInfo>) -> Plan {
+    if input is .Sort { input: below, keys, limit, offset } {
+        if keys == order || order.len() == 0 {
+            let tighter: u64 = match limit { .Some(old) => std.num.min(old, want), .None => want }
+            return Plan.Sort { input: below.clone(), keys: keys.clone(), limit: .Some(tighter), offset: offset }
+        }
+    }
+    let prepared: Plan = if order.len() == 1 && !order[0].descending { use_line_order(input, order[0].id, mut columns) } else { input.clone() }
+    Plan.Sort { input: move prepared, keys: order.clone(), limit: .Some(want), offset: 0 }
+}
+
+/// For a scan whose `at` column was added solely by [[with_number]], switches it to `PLACE` named [[LINE_NAME]] so
+/// `lower_scan` sets `aged = true, loose_place = true` and `by_line` / `LimitOrder` stop early in insertion/file order.
+priv fn use_line_order(p: Plan, at: u64, mut columns: Vec<ColumnInfo>) -> Plan {
+    let name: str = columns[at].name.clone()
+    if name != POSITIONAL_PLACE && name != POSITIONAL_ROWID { return p.clone() }
+    let is_rowid: bool = name == POSITIONAL_ROWID
+    if !only_passes_place(p, at, is_rowid) { return p.clone() }
+    columns[at].name = LINE_NAME
+    if !is_rowid { return p.clone() }
+    let .Some(.Scan { table, ids, fields, filter, extra }) = lone_scan(p) else { return p.clone() }
+    let next_fields: Vec<u64> = [if ids[k] == at { PLACE } else { fields[k] } for k in 0..ids.len()]
+    over_leaf(p, Plan.Scan { table: table, ids: ids.clone(), fields: move next_fields, filter: filter.clone(), extra: extra.clone() })
+}
+
+/// Whether `p` is a lone scan (with filters/projections) that only passes `at` through without reading its numeric value,
+/// and has no conflicting `PLACE` column.
+priv fn only_passes_place(p: Plan, at: u64, is_rowid: bool) -> bool {
+    match p {
+        .Scan { ids, fields, filter, extra, .. } => {
+            if !ids.contains(at) || filter.any(|e: exec.Ex| -> bool { e.touches([at]) }) { return false }
+            if extra.any(|x: (u64, u64)| -> bool { x.0 == at || x.1 == PLACE }) { return false }
+            let places: u64 = 0
+            for k in 0..ids.len() { if fields[k] == PLACE { places += 1 } }
+            if is_rowid { places == 0 } else { places == 1 }
+        }
+        .Filter { input, all } => !all.any(|e: exec.Ex| -> bool { e.touches([at]) }) && only_passes_place(input, at, is_rowid),
+        .Project { input, items } => items.all(|x: (u64, exec.Ex)| -> bool {
+            if x.0 == at { x.1.op == .Col && x.1.v.to_u64() == at } else { !x.1.touches([at]) }
+        }) && only_passes_place(input, at, is_rowid),
+        _ => false,
+    }
+}
+
+/// For a shared ordered CTE whose rows are already numbered by `key_col`, filters to `key_col <= want` before the join.
+priv fn filter_shared_side(p: Plan, key_col: u64, want: u64) -> Plan {
+    if p is .Shared { .. } && want <= std.i64.MAX.to_u64() {
+        return Plan.Filter { input: p.clone(), all: [exec.Ex.call2(.LessEq, .Bool, exec.Ex.col(key_col, .Int), exec.Ex.int(want.to_i64()))] }
+    }
+    p.clone()
+}
+
+// ---- Rule 1: unread sides and plain count(*) ----
+
+/// Rewrites positional joins whose sides have unread columns, tracking the columns `need` read by parents.
+priv fn eliminate_unread(p: Plan, need: Vec<u64>, can_share: bool, mut s: Statement) -> Plan {
+    // Fast path: plain `count(*)` directly over a positional join (or pure projections above one).
+    if p is .Aggregate { input, agg } {
+        if count_over_positional(input, agg, mut s) is .Some(counted) { return counted }
+    }
+    // `Project` directly over a positional join may carry `choose_present(x, y)` as the positional row number.
+    if p is .Project { input: .Join { left, right, join }, items } {
+        if positional_keys(left, right, join) is .Some((x, y)) {
+            if rewrite_projected_join(left, right, x, y, items, need, can_share, mut s) is .Some(rewritten) { return rewritten }
+        }
+    }
+    // Bare positional join where neither `x` nor `y` is read above.
+    if p is .Join { left, right, join } {
+        if positional_keys(left, right, join) is .Some((x, y)) && !need.contains(x) && !need.contains(y) {
+            if rewrite_bare_join(left, right, x, y, need, can_share, mut s) is .Some(rewritten) { return rewritten }
+        }
+    }
+    descend_unread(p, need, can_share, mut s)
+}
+
+/// Recurses into children of `p` with the exact columns each child needs.
+priv fn descend_unread(p: Plan, need: Vec<u64>, can_share: bool, mut s: Statement) -> Plan {
+    match p {
+        .One | .Rows { .. } | .Held { .. } | .Scan { .. } | .Shared { .. } | .Stored { .. } => p.clone(),
+        .Filter { input, all } => {
+            let n: Vec<u64> = need.clone()
+            for e in all { want(mut n, e) }
+            Plan.Filter { input: eliminate_unread(input, n, can_share, mut s), all: all.clone() }
+        }
+        .Project { input, items } => {
+            let n: Vec<u64> = []
+            for (id, e) in items { if need.contains(id) { want(mut n, e) } }
+            Plan.Project { input: eliminate_unread(input, n, can_share, mut s), items: items.clone() }
+        }
+        .Aggregate { input, agg } => {
+            let n: Vec<u64> = []
+            for (_, e) in agg.keys { want(mut n, e) }
+            for a in agg.aggs {
+                if !need.contains(a.id) { continue }
+                for e in a.arg { want(mut n, e) }
+                for e in a.filter { want(mut n, e) }
+            }
+            Plan.Aggregate { input: eliminate_unread(input, n, can_share, mut s), agg: agg.clone() }
+        }
+        .Sort { input, keys, limit, offset } => {
+            let n: Vec<u64> = need.clone()
+            want_ids(mut n, [k.id for k in keys])
+            Plan.Sort { input: eliminate_unread(input, n, can_share, mut s), keys: keys.clone(), limit: limit, offset: offset }
+        }
+        .Cut { input, keys, .. } => {
+            let n: Vec<u64> = need.clone()
+            want_ids(mut n, [k.id for k in keys])
+            p.over([eliminate_unread(input, n, can_share, mut s)])
+        }
+        .Window { input, calls } => {
+            let n: Vec<u64> = need.clone()
+            for c in calls { if need.contains(c.id) { want_ids(mut n, c.reads()) } }
+            Plan.Window { input: eliminate_unread(input, n, can_share, mut s), calls: calls.clone() }
+        }
+        .Join { left, right, join } => {
+            let n: Vec<u64> = need.clone()
+            for e in join.on { want(mut n, e) }
+            let l: Plan = eliminate_unread(left, n, can_share, mut s)
+            let r: Plan = eliminate_unread(right, n, can_share, mut s)
+            Plan.Join { left: move l, right: move r, join: join.clone() }
+        }
+        .Region { inner } => {
+            let n: Vec<u64> = need.clone()
+            for e in inner.all { want(mut n, e) }
+            for h in inner.hung { for e in h.join.on { want(mut n, e) } }
+            let below: Vec<Plan> = [eliminate_unread(q, n, can_share, mut s) for q in p.inputs()]
+            p.over(move below)
+        }
+        .Set { kind, left, right, ids, left_ids, right_ids } => {
+            let (ln, rn): (Vec<u64>, Vec<u64>) = if kind == .UnionAll {
+                ([left_ids[i] for i in 0..ids.len() if need.contains(ids[i])], [right_ids[i] for i in 0..ids.len() if need.contains(ids[i])])
+            } else { (left_ids.clone(), right_ids.clone()) }
+            let l: Plan = eliminate_unread(left, ln, can_share, mut s)
+            let r: Plan = eliminate_unread(right, rn, can_share, mut s)
+            Plan.Set { kind: kind, left: move l, right: move r, ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone() }
+        }
+        .Unnest { input, lists, ids, .. } => {
+            let n: Vec<u64> = [i for i in need if !ids.contains(i)]
+            for e in lists { want(mut n, e) }
+            p.over([eliminate_unread(input, n, can_share, mut s)])
+        }
+        .Match { input, spec } => p.over([eliminate_unread(input, spec.reads(), can_share, mut s)]),
+        .Recurse { .. } => p.over([eliminate_unread(q, q.outputs(), false, mut s) for q in p.inputs()]),
+        .Secure { name, input } => Plan.Secure { name: name.clone(), input: eliminate_unread(input, need, false, mut s) },
+    }
+}
+
+/// Whether `a` is an unfiltered, non-distinct `count(*)` (or `count(non_null_const)`).
+priv fn is_plain_count(a: exec.Agg) -> bool {
+    a.kind == .Count && !a.distinct && a.filter.len() == 0 && (a.arg.len() == 0 || (a.arg.len() == 1 && a.arg[0].op == .Const))
+}
+
+/// Rewrites `Aggregate(count(*))` directly over a positional join into `max(count(left), count(right))`.
+priv fn count_over_positional(input: Plan, agg: AggInfo, mut s: Statement) -> Option<Plan> {
+    if agg.keys.len() > 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() == 0 { return .None }
+    if !agg.aggs.all(is_plain_count) { return .None }
+    let .Some((left, right, x, y)) = unwrap_positional_join(input) else { return .None }
+    let (max_plan, max_id): (Plan, u64) = max_row_count(left, x, right, y, mut s)
+    let big: exec.Ex = exec.Ex.col(max_id, .Int)
+    let items: Vec<(u64, exec.Ex)> = []
+    for a in agg.aggs {
+        let typ: exec.Type = s.columns[a.id].typ
+        let val: exec.Ex = if typ == .Int { big.clone() } else { exec.Ex.call1(.Cast, typ, big.clone()) }
+        items.push((a.id, move val))
+    }
+    .Some(Plan.Project { input: move max_plan, items: move items })
+}
+
+/// Strips pure, non-failing, deterministic projections above a positional full join.
+priv fn unwrap_positional_join(p: Plan) -> Option<(Plan, Plan, u64, u64)> {
+    match p {
+        .Project { input, items } => {
+            if items.any(|x: (u64, exec.Ex)| -> bool { can_fail(x.1) || x.1.draws() }) { return .None }
+            unwrap_positional_join(input)
+        }
+        .Join { left, right, join } => {
+            let (x, y): (u64, u64) = positional_keys(left, right, join)?
+            .Some((left.clone(), right.clone(), x, y))
+        }
+        _ => .None,
+    }
+}
+
+/// Rewrites a `Project` over a positional join when at least one side's data columns are unread.
+priv fn rewrite_projected_join(
+    left: Plan, right: Plan, x: u64, y: u64,
+    items: Vec<(u64, exec.Ex)>, need: Vec<u64>, can_share: bool, mut s: Statement,
+) -> Option<Plan> {
+    let pos_ids: Vec<u64> = []
+    let expr_cols: Vec<u64> = []
+    for (id, e) in items {
+        if !need.contains(id) { continue }
+        if is_positional_place(e, x, y) { pos_ids.push(id) } else { want(mut expr_cols, e) }
+    }
+    if expr_cols.contains(x) || expr_cols.contains(y) { return .None }
+    let left_data: Vec<u64> = [id for id in left.outputs() if id != x && expr_cols.contains(id)]
+    let right_data: Vec<u64> = [id for id in right.outputs() if id != y && expr_cols.contains(id)]
+    if left_data.len() > 0 && right_data.len() > 0 { return .None }
+    let needs_pos: bool = pos_ids.len() > 0
+    if left_data.len() == 0 && right_data.len() == 0 {
+        let (rows_plan, pos_col): (Plan, Option<u64>) = generate_max_rows(left, x, right, y, needs_pos, mut s)
+        let new_items: Vec<(u64, exec.Ex)> = []
+        for (id, e) in items {
+            if !need.contains(id) { continue }
+            if pos_ids.contains(id) {
+                if pos_col is .Some(pc) { new_items.push((id, exec.Ex.col(pc, .Int))) }
+            } else { new_items.push((id, e.clone())) }
+        }
+        return .Some(Plan.Project { input: move rows_plan, items: move new_items })
+    }
+    let (kept, kept_key, kept_data, other, other_key): (Plan, u64, Vec<u64>, Plan, u64) =
+        if left_data.len() > 0 { (left.clone(), x, left_data, right.clone(), y) }
+        else { (right.clone(), y, right_data, left.clone(), x) }
+    let (u_plan, pos_col): (Plan, Option<u64>) = one_sided_union(kept, kept_key, kept_data, other, other_key, needs_pos, can_share, mut s)?
+    let new_items: Vec<(u64, exec.Ex)> = []
+    for (id, e) in items {
+        if !need.contains(id) { continue }
+        if pos_ids.contains(id) {
+            if pos_col is .Some(pc) { new_items.push((id, exec.Ex.col(pc, .Int))) }
+        } else { new_items.push((id, e.clone())) }
+    }
+    .Some(Plan.Project { input: move u_plan, items: move new_items })
+}
+
+/// Rewrites a bare positional join (neither `x` nor `y` read above) when at least one side is unread.
+priv fn rewrite_bare_join(left: Plan, right: Plan, x: u64, y: u64, need: Vec<u64>, can_share: bool, mut s: Statement) -> Option<Plan> {
+    let left_data: Vec<u64> = [id for id in left.outputs() if id != x && need.contains(id)]
+    let right_data: Vec<u64> = [id for id in right.outputs() if id != y && need.contains(id)]
+    if left_data.len() > 0 && right_data.len() > 0 { return .None }
+    if left_data.len() == 0 && right_data.len() == 0 {
+        let (rows_plan, _): (Plan, Option<u64>) = generate_max_rows(left, x, right, y, false, mut s)
+        return .Some(Plan.Project { input: move rows_plan, items: [] })
+    }
+    let (kept, kept_key, kept_data, other, other_key): (Plan, u64, Vec<u64>, Plan, u64) =
+        if left_data.len() > 0 { (left.clone(), x, left_data, right.clone(), y) }
+        else { (right.clone(), y, right_data, left.clone(), x) }
+    let (u_plan, _): (Plan, Option<u64>) = one_sided_union(kept, kept_key, kept_data, other, other_key, false, can_share, mut s)?
+    .Some(move u_plan)
+}
+
+/// Builds `kept UNION ALL max(0, count(other) - count(kept)) null rows`, returning the union plan and optional 1-based position column.
+priv fn one_sided_union(
+    kept: Plan, kept_key: u64, kept_data: Vec<u64>,
+    other: Plan, other_key: u64, needs_pos: bool, can_share: bool, mut s: Statement,
+) -> Option<(Plan, Option<u64>)> {
+    // Strip the row-number window when position order isn't read above.
+    let kept_need: Vec<u64> = kept_data.clone()
+    if needs_pos { kept_need.push(kept_key) }
+    let branch1_src: Plan = if needs_pos { kept.clone() } else { strip_side_number(kept, kept_key, kept_data, mut s) }
+    let (branch1, ck_plan, ck_id, left_ids): (Plan, Plan, u64, Vec<u64>) = if is_cheap_count(kept) {
+        let (ck_p, ck_c): (Plan, u64) = row_count_plan(kept, kept_key, mut s)
+        let b1: Plan = eliminate_unread(branch1_src, kept_need, can_share, mut s)
+        (move b1, move ck_p, ck_c, kept_need.clone())
+    } else {
+        if !can_share || branch1_src.outer_columns().len() > 0 || depends_on_inner(branch1_src, s.params) { return .None }
+        let opt_src: Plan = eliminate_unread(branch1_src, kept_need, false, mut s)
+        let q: u64 = s.shared.len()
+        s.shared.push(move opt_src)
+        let b1_ids: Vec<u64> = [add_column(mut s.columns, s.columns[id].typ) for id in kept_need]
+        let b1: Plan = Plan.Shared { query: q, ids: b1_ids.clone(), from: kept_need.clone() }
+        let ck_c: u64 = add_column(mut s.columns, .Int)
+        let ck_p: Plan = Plan.Aggregate { input: Plan.Shared { query: q, ids: [], from: [] }, agg: AggInfo { keys: [], aggs: [exec.Agg { id: ck_c, kind: .Count, arg: [] }] } }
+        (move b1, move ck_p, ck_c, move b1_ids)
+    }
+    let (co_plan, co_id): (Plan, u64) = row_count_plan(other, other_key, mut s)
+    let both_counts: Plan = Plan.Region { inner: Region { parts: [move ck_plan, move co_plan], hung: [], all: [], ids: [ck_id, co_id] } }
+    let diff_id: u64 = add_column(mut s.columns, .Int)
+    let with_diff: Plan = Plan.Project {
+        input: move both_counts,
+        items: [(ck_id, exec.Ex.col(ck_id, .Int)), (diff_id, exec.Ex.call2(.Sub, .Int, exec.Ex.col(co_id, .Int), exec.Ex.col(ck_id, .Int)))],
+    }
+    let (pad_base, k_id): (Plan, u64) = repeat_n_rows(with_diff, diff_id, mut s)
+    let right_ids: Vec<u64> = []
+    let pad_items: Vec<(u64, exec.Ex)> = []
+    for id in kept_data {
+        let typ: exec.Type = s.columns[id].typ
+        let pid: u64 = add_column(mut s.columns, typ)
+        right_ids.push(pid)
+        pad_items.push((pid, exec.Ex.null(typ)))
+    }
+    let out_ids: Vec<u64> = kept_data.clone()
+    let pos_col: Option<u64> = .None
+    if needs_pos {
+        let u_pos: u64 = add_column(mut s.columns, .Int)
+        let pad_pos: u64 = add_column(mut s.columns, .Int)
+        let pos_expr: exec.Ex = exec.Ex.call2(.Add, .Int, exec.Ex.call2(.Add, .Int, exec.Ex.col(ck_id, .Int), exec.Ex.int(1)), exec.Ex.col(k_id, .Int))
+        pad_items.push((pad_pos, move pos_expr))
+        right_ids.push(pad_pos)
+        out_ids.push(u_pos)
+        pos_col = .Some(u_pos)
+    }
+    let branch2: Plan = Plan.Project { input: move pad_base, items: move pad_items }
+    let union_plan: Plan = Plan.Set { kind: .UnionAll, left: move branch1, right: move branch2, ids: move out_ids, left_ids: move left_ids, right_ids: move right_ids }
+    .Some((move union_plan, pos_col))
+}
+
+/// Generates `max(count(left), count(right))` rows, with an optional 1-based position column `1..max`.
+priv fn generate_max_rows(left: Plan, x: u64, right: Plan, y: u64, needs_pos: bool, mut s: Statement) -> (Plan, Option<u64>) {
+    let (max_plan, max_id): (Plan, u64) = max_row_count(left, x, right, y, mut s)
+    let (rows_plan, k_id): (Plan, u64) = repeat_n_rows(max_plan, max_id, mut s)
+    if !needs_pos { return (move rows_plan, .None) }
+    let pos_id: u64 = add_column(mut s.columns, .Int)
+    let numbered: Plan = Plan.Project { input: move rows_plan, items: [(pos_id, exec.Ex.call2(.Add, .Int, exec.Ex.col(k_id, .Int), exec.Ex.int(1)))] }
+    (move numbered, .Some(pos_id))
+}
+
+/// A 1-row plan whose output column holds `max(count(left), count(right))`.
+priv fn max_row_count(left: Plan, x: u64, right: Plan, y: u64, mut s: Statement) -> (Plan, u64) {
+    let (cl_plan, cl_id): (Plan, u64) = row_count_plan(left, x, mut s)
+    let (cr_plan, cr_id): (Plan, u64) = row_count_plan(right, y, mut s)
+    let both: Plan = Plan.Region { inner: Region { parts: [move cl_plan, move cr_plan], hung: [], all: [], ids: [cl_id, cr_id] } }
+    let max_id: u64 = add_column(mut s.columns, .Int)
+    let cl: exec.Ex = exec.Ex.col(cl_id, .Int)
+    let cr: exec.Ex = exec.Ex.col(cr_id, .Int)
+    let big: exec.Ex = exec.Ex { op: .Case, typ: .Int, args: [exec.Ex.call2(.LessEq, .Bool, cl.clone(), cr.clone()), cr, cl] }
+    (Plan.Project { input: move both, items: [(max_id, move big)] }, max_id)
+}
+
+/// A 1-row plan whose single `Int` column holds the exact row count of positional side `p` (without numbering its rows).
+priv fn row_count_plan(p: Plan, key_col: u64, mut s: Statement) -> (Plan, u64) {
+    if unwrap_positional_join(p) is .Some((l, r, lx, ry)) { return max_row_count(l, lx, r, ry, mut s) }
+    let bare: Plan = strip_for_count(p, key_col)
+    let shared_need: Vec<Vec<u64>> = [[] for _ in s.shared]
+    let pruned: Plan = prune_for_count(bare, mut shared_need)
+    let cid: u64 = add_column(mut s.columns, .Int)
+    let agg = AggInfo { keys: [], aggs: [exec.Agg { id: cid, kind: .Count, arg: [] }] }
+    (past_names(pruned, agg), cid)
+}
+
+/// Strips the `row_number()` window (and outer pure projections / un-limited sort) from a side being counted.
+priv fn strip_for_count(p: Plan, key_col: u64) -> Plan {
+    match p {
+        .Project { input, items } => {
+            if items.any(|x: (u64, exec.Ex)| -> bool { can_fail(x.1) || x.1.draws() }) { return p.clone() }
+            for (id, e) in items { if id == key_col && e.op == .Col { return strip_for_count(input, e.v.to_u64()) } }
+            strip_for_count(input, key_col)
+        }
+        .Window { input, calls } if calls.len() == 1 && calls[0].id == key_col && calls[0].kind == .RowNumber => {
+            if !drops_risky_order(input, calls[0].order) {
+                if input is .Sort { input: below, limit: .None, offset: 0, .. } { return below.clone() }
+                return input.clone()
+            }
+            p.clone()
+        }
+        _ => p.clone(),
+    }
+}
+
+/// Strips the `row_number()` window from a kept side when `key_col` is not read above, preserving all columns in `keep`.
+priv fn strip_side_number(p: Plan, key_col: u64, keep: Vec<u64>, mut s: Statement) -> Plan {
+    match p {
+        .Window { input, calls } if calls.len() == 1 && calls[0].id == key_col && calls[0].kind == .RowNumber => {
+            if drops_risky_order(input, calls[0].order) { return p.clone() }
+            let shared_need: Vec<Vec<u64>> = [[] for _ in s.shared]
+            prune(input, keep, mut shared_need)
+        }
+        .Project { input: .Window { input: below, calls }, items } => {
+            if calls.len() != 1 || calls[0].kind != .RowNumber || !items.any(|x: (u64, exec.Ex)| -> bool { x.0 == key_col && x.1.op == .Col && x.1.v.to_u64() == calls[0].id }) { return p.clone() }
+            if items.any(|x: (u64, exec.Ex)| -> bool { !keep.contains(x.0) && (can_fail(x.1) || x.1.draws()) }) { return p.clone() }
+            if drops_risky_order(below, calls[0].order) { return p.clone() }
+            let kept_items: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in items if keep.contains(id)]
+            let below_need: Vec<u64> = []
+            for (_, e) in kept_items { want(mut below_need, e) }
+            let shared_need: Vec<Vec<u64>> = [[] for _ in s.shared]
+            Plan.Project { input: prune(below, below_need, mut shared_need), items: move kept_items }
+        }
+        _ => p.clone(),
+    }
+}
+
+/// Whether dropping `order` from `input` would drop a risky or volatile computed projection expression.
+priv fn drops_risky_order(input: Plan, order: Vec<exec.SortKey>) -> bool {
+    if order.len() == 0 { return false }
+    let .Project { items, .. } = input else { return false }
+    let keys: Vec<u64> = [k.id for k in order]
+    items.any(|x: (u64, exec.Ex)| -> bool { keys.contains(x.0) && (can_fail(x.1) || x.1.draws()) })
+}
+
+/// Prunes `p` for `count(*)` without dropping risky or volatile `Project` expressions.
+priv fn prune_for_count(p: Plan, mut shared: Vec<Vec<u64>>) -> Plan {
+    if p is .Project { items, .. } && items.any(|x: (u64, exec.Ex)| -> bool { can_fail(x.1) || x.1.draws() }) { return p.clone() }
+    prune(p, [], mut shared)
+}
+
+/// Whether counting `p` is cheap and deterministic without materializing `p` (unfiltered scans, literals, or positional joins of them).
+priv fn is_cheap_count(p: Plan) -> bool {
+    if draws_in(p) { return false }
+    match p {
+        .One | .Rows { .. } => true,
+        .Scan { filter, .. } => filter.len() == 0,
+        .Project { input, items } => !items.any(|x: (u64, exec.Ex)| -> bool { can_fail(x.1) }) && is_cheap_count(input),
+        .Window { input, calls } => calls.len() == 1 && calls[0].kind == .RowNumber && is_cheap_count(input),
+        .Join { left, right, join } => positional_keys(left, right, join) is .Some(_) && is_cheap_count(left) && is_cheap_count(right),
+        _ => false,
+    }
+}
+
+priv fn depends_on_inner(p: Plan, params: Vec<Param>) -> bool {
+    let inner: Vec<u64> = [i for i in 0..params.len() if params[i].inner]
+    inner.len() > 0 && depends(p, [], inner)
+}
+
+/// Expands a 1-row plan `counts` (having `Int` column `n_col`) into `max(0, n_col)` rows using two-level chunked `Unnest`,
+/// returning the expanded plan and the 0-based index column `0 .. n_col - 1`.
+priv fn repeat_n_rows(counts: Plan, n_col: u64, mut s: Statement) -> (Plan, u64) {
+    let list_typ: exec.Type = list_of_ints(mut s)
+    let n_ex: exec.Ex = exec.Ex.col(n_col, .Int)
+    let positive: Plan = Plan.Filter { input: counts.clone(), all: [exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), n_ex.clone())] }
+    let piece_id: u64 = add_column(mut s.columns, .Int)
+    let place_id: u64 = add_column(mut s.columns, .Int)
+    let num_pieces: exec.Ex = exec.Ex.call2(
+        .Add, .Int,
+        exec.Ex.call2(.IntDiv, .Int, exec.Ex.call2(.Sub, .Int, n_ex.clone(), exec.Ex.int(1)), exec.Ex.int(PIECE)),
+        exec.Ex.int(1),
+    )
+    let outer_list: exec.Ex = call_of(.Word(.Series), list_typ, [exec.Ex.int(0), move num_pieces, exec.Ex.int(1), exec.Ex.int(0)])
+    let pieces: Plan = Plan.Unnest { input: move positive, lists: [move outer_list], ids: [piece_id], place: false, keep: false }
+    let rem: exec.Ex = exec.Ex.call2(.Sub, .Int, n_ex, exec.Ex.call2(.Mul, .Int, exec.Ex.col(piece_id, .Int), exec.Ex.int(PIECE)))
+    let piece_len: exec.Ex = exec.Ex {
+        op: .Case, typ: .Int,
+        args: [exec.Ex.call2(.LessEq, .Bool, exec.Ex.int(PIECE), rem.clone()), exec.Ex.int(PIECE), rem],
+    }
+    let inner_list: exec.Ex = call_of(.Word(.Series), list_typ, [exec.Ex.int(0), move piece_len, exec.Ex.int(1), exec.Ex.int(0)])
+    let expanded: Plan = Plan.Unnest { input: move pieces, lists: [move inner_list], ids: [place_id], place: false, keep: false }
+    let k_id: u64 = add_column(mut s.columns, .Int)
+    let items: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, s.columns[id].typ)) for id in counts.outputs()]
+    items.push((k_id, place_in_series(piece_id, place_id)))
+    (Plan.Project { input: move expanded, items: move items }, k_id)
+}

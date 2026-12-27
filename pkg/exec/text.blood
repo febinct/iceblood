@@ -422,27 +422,65 @@ priv const COUNTED: u64 = 64
 /// The characters of the strings `ids` of `names`, of which many are neighbours: where all are ASCII, where each ends says it.
 @overflow(wrap)
 priv fn count_all(names: parquet.StrTable, ids: [i64], mut out: [i64]) requires ids.len() <= out.len() {
+    if names.len() == 0 { return }
     if !names.is_flat() {
         for i in 0..ids.len() { if ids[i].to_u64() < names.len() { out[i] = parquet.char_count(names.at(ids[i].to_u64())) } }
         return
     }
     let text: [u8] = names.text()
+    let stops: [u64] = names.stops()
     let at: u64 = 0
+    // Once consecutive blocks contain non-ASCII bytes, skip the redundant `has_high` pre-scan for a stretch.
+    let wide_blocks: u64 = 0
+    let skip_probe: u64 = 0
     while at < ids.len() {
         let to: u64 = std.num.min(at + COUNTED, ids.len())
+        if skip_probe > 0 {
+            skip_probe -= 1
+            let any_wide: bool = false
+            for i in at..to {
+                let k: u64 = ids[i].to_u64()
+                let f: u64 = if k == 0 { 0 } else { stops[k - 1] }
+                let t: u64 = stops[k]
+                let cc: i64 = parquet.char_count(text[f..t])
+                out[i] = cc
+                if cc.to_u64() != t - f { any_wide = true }
+            }
+            if !any_wide {
+                wide_blocks = 0
+                skip_probe = 0
+            }
+            at = to
+            continue
+        }
         let wide: bool = false
         let bytes: u64 = 0
         for i in at..to {
             let k: u64 = ids[i].to_u64()
-            out[i] = (names.start(k + 1) - names.start(k)).to_i64()
+            let f: u64 = if k == 0 { 0 } else { stops[k - 1] }
+            out[i] = (stops[k] - f).to_i64()
             bytes += out[i].to_u64()
         }
-        let (from, end): (u64, u64) = (names.start(ids[at].to_u64()), names.start(ids[to - 1].to_u64() + 1))
+        let first_id: u64 = ids[at].to_u64()
+        let from: u64 = if first_id == 0 { 0 } else { stops[first_id - 1] }
+        let end: u64 = stops[ids[to - 1].to_u64()]
         // In order and nearly end to end, so that one look at all of it is less than one at each.
         let near: bool = from <= end && end - from <= bytes * 2
         if near { for i in at + 1..to { if ids[i] < ids[i - 1] { near = false } } }
         if near { wide = has_high(text[from..end]) }
-        if !near || wide { for i in at..to { out[i] = parquet.char_count(names.at(ids[i].to_u64())) } }
+        if !near || wide {
+            for i in at..to {
+                let k: u64 = ids[i].to_u64()
+                let f: u64 = if k == 0 { 0 } else { stops[k - 1] }
+                out[i] = parquet.char_count(text[f..stops[k]])
+            }
+            if wide {
+                wide_blocks += 1
+                if wide_blocks >= 2 { skip_probe = 16 }
+            }
+        } else {
+            wide_blocks = 0
+        }
         at = to
     }
 }

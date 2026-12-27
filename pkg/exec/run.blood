@@ -375,34 +375,76 @@ priv fn asks_presence(e: Ex, id: u64) -> bool {
     tests_presence(e, id) || e.args.all(|a: Ex| -> bool { asks_presence(a, id) })
 }
 
-/// Whether `e` is a test of the text column `id` for null or the empty text.
+/// Whether `e` is a test of the text or blob column `id` for null or the empty string.
 priv fn tests_presence(e: Ex, id: u64) -> bool {
-    e.args.len() > 0 && e.args[0].op == .Col && e.args[0].v.to_u64() == id && e.args[0].typ is .Text
-        && (e.op == .IsNull || (e.op is .Eq | .NotEq && e.args[1].op == .Const && e.args[1].typ is .Text && e.args[1].s.len() == 0))
+    if e.args.len() == 0 { return false }
+    if e.op == .IsNull { return e.args[0].op == .Col && e.args[0].v.to_u64() == id && e.args[0].typ is .Text | .Blob }
+    if !(e.op is .Eq | .NotEq | .Same) || e.args.len() != 2 { return false }
+    let (a, b): (view Ex, view Ex) = (e.args[0], e.args[1])
+    (a.op == .Col && a.v.to_u64() == id && a.typ is .Text | .Blob && b.op == .Const && b.typ is .Text | .Blob && b.s.len() == 0)
+        || (b.op == .Col && b.v.to_u64() == id && b.typ is .Text | .Blob && a.op == .Const && a.typ is .Text | .Blob && a.s.len() == 0)
 }
 
-/// What `p` asks of the text column `id`, `.Length` or `.Word(.ByteCount)`, if that is all but for whether it is null or empty.
-priv fn only_measured(p: Pipeline, id: u64) -> Option<Func> {
-    let .Aggregate { keys, aggs, .. } = p.finish else { return .None }
-    if keys.contains(id) { return .None }
+/// How much of a text column's strings a pipeline reads, when it doesn't read the texts themselves.
+@derive(Copy, Eq)
+priv enum TextNeed {
+    /// Only whether each string is null or empty.
+    Unread
+    /// Its character count, and at most presence.
+    Chars
+    /// Its byte count, and at most presence.
+    Bytes
+}
+
+/// What `p` asks of the text column `id`, if it reads no characters of it: at most null/empty, character count, or byte count.
+/// When `skip_col` is `.Some(col)`, conjuncts of `p.steps[0]` covered by `Batch.tested[col]` are ignored.
+priv fn only_measured(p: Pipeline, id: u64, skip_col: Option<u64> = .None) -> Option<TextNeed> {
+    if p.leading is .Some(l) && l.key.id == id { return .None }
+    if p.ordered is .Some(ord) && ord.keys.any(|k: SortKey| -> bool { k.id == id }) { return .None }
     let asked: Option<Func> = .None
-    for s in p.steps {
-        let fine: bool = match s {
-            .Filter { all } => all.all(|e: Ex| -> bool { reads_length(e, id, mut asked) }),
+    for si in 0..p.steps.len() {
+        let fine: bool = match p.steps[si] {
+            .Filter { all } => all.all(|e: Ex| -> bool {
+                (si == 0 && skip_col is .Some(col) && scan_tested_column(p, e) == .Some(col)) || reads_length(e, id, mut asked)
+            }),
             .Compute { items } => items.all(|x: (u64, Ex)| -> bool { reads_length(x.1, id, mut asked) }),
-            // A join may keep or compare anything.
-            _ => false,
+            .Unnest { lists, .. } => lists.all(|e: Ex| -> bool { reads_length(e, id, mut asked) }),
+            .Join { join } => join.forks is .None
+                && join.keys.probe.all(|e: Ex| -> bool { reads_length(e, id, mut asked) })
+                && join.residual.all(|e: Ex| -> bool { reads_length(e, id, mut asked) })
+                && (if join.nearest is .Some(x) { reads_length(x.probe, id, mut asked) } else { true }),
         }
         if !fine { return .None }
     }
-    for a in aggs { for e in a.arg { if !reads_length(e, id, mut asked) { return .None } }; for e in a.filter { if !reads_length(e, id, mut asked) { return .None } } }
-    asked
+    match p.finish {
+        .Aggregate { keys, aggs, .. } => {
+            if keys.contains(id) { return .None }
+            for a in aggs {
+                for e in a.arg {
+                    if a.kind == .Count && !a.distinct && e.op == .Col && e.v.to_u64() == id { continue }
+                    if !reads_length(e, id, mut asked) { return .None }
+                }
+                for e in a.filter { if !reads_length(e, id, mut asked) { return .None } }
+            }
+        }
+        .Collect { ids } => { if ids.contains(id) { return .None } }
+        .Top { ids, keys, .. } => { if ids.contains(id) || keys.any(|k: SortKey| -> bool { k.id == id }) { return .None } }
+        .Heap { ids, keys, by, first, .. } => {
+            if ids.contains(id) || keys.contains(id) || by.contains(id) || (if first is .Some(k) { k.id == id } else { false }) { return .None }
+        }
+    }
+    match asked {
+        .Some(.Length) => .Some(.Chars),
+        .Some(.Word(.ByteCount)) => .Some(.Bytes),
+        .None => .Some(.Unread),
+        _ => .None,
+    }
 }
 
 /// Whether `e` asks for no more. It sets `asked`, which must stay the same: a string can't stand in by both numbers.
 priv fn reads_length(e: Ex, id: u64, mut asked: Option<Func>) -> bool {
     if e.op == .Col { return e.v.to_u64() != id }
-    let own: bool = e.args.len() > 0 && e.args[0].op == .Col && e.args[0].v.to_u64() == id && e.args[0].typ is .Text
+    let own: bool = e.args.len() > 0 && e.args[0].op == .Col && e.args[0].v.to_u64() == id && e.args[0].typ is .Text | .Blob
     if own && e.op is .Call(f) && f is .Length | .Word(.ByteCount) {
         if asked is .Some(was) { return was == f }
         asked = .Some(f)
@@ -557,7 +599,7 @@ pub fn Source.swap_members(mut s: Source, move sets: Vec<scan.Members>) -> Vec<s
 /// keys of `p`, which take up to 16 MiB each, and [[Context.read_all]] gives them back.
 priv fn Context.read_of(cx: Context, mut p: Pipeline, branch: u64, lone: bool, opt: scan.ScanOptions) -> Read fails { Error } {
     let sets: Vec<scan.Members> = p.source.swap_members([])
-    let .Scan { rel, spec, ids, .. } = p.source else { fail wrong("a scan was expected") }
+    let .Scan { rel, spec, ids, types } = p.source else { fail wrong("a scan was expected") }
     let prog: view Prog = cx.progs[branch]
     let read: scan.ScanSpec = spec.clone()
     for c in 0..read.columns.len() {
@@ -566,10 +608,12 @@ priv fn Context.read_of(cx: Context, mut p: Pipeline, branch: u64, lone: bool, o
             read.columns[c].counted = only_counted(p, id)
             read.columns[c].once = if read.columns[c].kind == .Str { only_distinct(p, id) } else { only_values(p, id) }
             read.columns[c].copied = read.columns[c].kind == .Str && only_copied(p, id)
-            if read.columns[c].kind == .Str && opt.takes(.TextSearch) {
-                let what: Option<Func> = only_measured(p, id)
-                read.columns[c].measured = what is .Some(_)
-                read.columns[c].in_bytes = what is .Some(.Word(.ByteCount))
+            if read.columns[c].kind == .Str && types[c] is .Text | .Blob && read.columns[c].nested.len() == 0 && read.columns[c].paths.len() == 0 && read.columns[c].part is .None && !read.columns[c].sought && read.columns[c].tally.len() == 0 && opt.takes(.TextSearch) {
+                let what: Option<TextNeed> = only_measured(p, id)
+                read.columns[c].measured = what is .Some(.Chars | .Bytes)
+                read.columns[c].in_bytes = what is .Some(.Bytes)
+                read.columns[c].unread = what is .Some(.Unread)
+                read.columns[c].unread_tested = what is .Some(.Unread) || (what is .None && only_measured(p, id, .Some(c)) is .Some(.Unread))
             }
         }
     }
