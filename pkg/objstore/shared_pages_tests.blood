@@ -94,3 +94,29 @@ test "damaged pages are ignored" {
         for p in pages_in(x) { assert p.at + p.size <= b.len() }
     }
 }
+
+test "a process sees pages it just shared without waiting for bare to expire, avoids duplicates, and handles evicted files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir: str = new_dir()
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        let c: Cache = sharing_pages(dir)
+        // First lookup caches the chunk as bare for BARE_NS.
+        assert lent_to(c, 4, [10, 20]) == []
+        // Sharing pages in this same process clears its own bare entry immediately.
+        assert share_with(c, 4, [10, 20], [500, 600])
+        assert lent_to(c, 4, [10]) == [(10, 500), (20, 600)]
+        // Sharing overlapping pages writes only the missing page (30), without duplicating 20.
+        assert share_with(c, 4, [20, 30], [600, 700])
+        let chunk_dir: str = c.disk[0].place(pages_name(c.key(URL), 4))
+        let pfiles: Vec<str> = [e.name.clone() for e in listed(chunk_dir) if e.name.ends_with(PAGES_END)]
+        assert pfiles.len() == 2
+        assert lent_to(c, 4, [20]) == [(10, 500), (20, 600)]
+        assert lent_to(c, 4, [30]) == [(30, 700)]
+        assert lent_to(c, 4, [10, 30]) == [(10, 500), (20, 600), (30, 700)]
+        // Evicting a file outside the process is handled cleanly and removes the stale index entry.
+        for name in pfiles { std.sys.Fs.remove("$chunk_dir/$name") ?? () }
+        assert lent_to(c, 4, [10, 30]) == []
+        c.close()
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
