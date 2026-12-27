@@ -10,6 +10,16 @@ pub struct HeldPage {
     pub bytes: Vec<u8>,
 }
 
+/// A decompressed page in a shared mapping held by the query: its file and offset there, and its slice of `maps[map]`.
+@derive(Copy, Eq)
+pub struct MappedPage {
+    pub file: u64,
+    pub home: u64,
+    pub map: u64,
+    pub at: u64,
+    pub len: u64,
+}
+
 /// A page that new strings are in while the cursor still reads it.
 @derive(Copy)
 priv struct Awaited {
@@ -75,16 +85,16 @@ fn StrTable.is_awaited(t: StrTable, id: u64) -> bool { id >= t.ends.len() && t.a
 /// String `id`, which may be in a page of `other`, if one of the two has it.
 @inline
 @overflow(wrap)
-fn StrTable.at_or(t: StrTable, other: StrTable, id: u64) -> Option<[u8]> from { t, other } {
+fn StrTable.at_or(t: StrTable, other: StrTable, id: u64, maps: Option<[std.ReadMap]> = .None) -> Option<[u8]> from { t, other, maps } {
     if id < t.ends.len() { return .Some(t.at(id)) }
     let x: u64 = t.places[id - t.ends.len()]
     let (k, p): (u64, u64) = (x >> PLACE_BITS, x & PLACE_MASK)
     for a in t.awaits {
         if a.split != k { continue }
-        for j in 0..other.lent_pages.len() { if other.lent_pages[j] == (a.file, a.home) { return .Some(text_at(other.splits[j].bytes, p)) } }
+        for j in 0..other.lent_pages.len() { if other.lent_pages[j] == (a.file, a.home) { return .Some(text_at(other.buffer(j + 1, maps), p)) } }
         return .None
     }
-    .Some(text_at(t.splits[k].bytes, p))
+    .Some(text_at(t.buffer(k + 1, maps), p))
 }
 
 /// The string at `p` of `page`, whose length is in the four bytes before it.
@@ -153,11 +163,48 @@ fn check_out(mut c: ColumnCursor, file: Source, hdr: PageHeader) -> bool {
     true
 }
 
-/// Ends the use of a page that was taken out.
+/// Keeps a reference to the mapped page `page` if enough of it is strings of the table; otherwise copies those strings out.
+/// Returns whether the table kept a reference to `page.map`.
+pub fn StrTable.take_mapped(mut t: StrTable, page: MappedPage, maps: [std.ReadMap]) -> bool {
+    for i in 0..t.awaits.len() {
+        let a: Awaited = t.awaits[i]
+        if a.file != page.file || a.home != page.home { continue }
+        if a.used < page.len / USED_OF {
+            assert page.map < maps.len()
+            t.copy_out(page.file, page.home, maps[page.map].view_of()[page.at..page.at + page.len])
+            return false
+        }
+        t.awaits[i] = t.awaits[t.awaits.len() - 1]
+        let _ = t.awaits.try_pop()
+        t.splits[a.split].map_slot = t.mapped_spans.len().to_u32()
+        t.mapped_spans.push((page.map, page.at, page.len))
+        return true
+    }
+    false
+}
+
+/// Marks the pinned shared page at hand as held in place, with no copy, when it is one of plain texts.
+fn hold_mapped_pin(mut c: ColumnCursor, file: Source, hdr: PageHeader) -> bool {
+    if !c.holds || c.pin == NO_PIN || c.file == 0 || c.codec == .Uncompressed || c.pt != .ByteArray || c.crypto is .Some(_) || hdr.data_v1 is .None || page_encoding(hdr) != .Some(.Plain) { return false }
+    let size: u64 = unpacked_size(hdr)
+    if size < LEAST_HELD { return false }
+    let .Some(p) = file.pinned else { return false }
+    let h: Home = p.homes[c.pin]
+    if h.map == NO_MAP || h.size != size { return false }
+    c.out_mapped = .Some(MappedPage { file: c.file, home: c.home, map: h.map, at: h.at, len: h.size })
+    true
+}
+
+/// Ends the use of a page that was taken out or held in a shared mapping.
 fn end_page(mut c: ColumnCursor) {
-    let .Some(h) = c.out else { return }
-    c.done.push(HeldPage { file: c.file, home: h, bytes: std.mem.take(mut c.sc.page_buf) })
-    c.out = .None
+    if c.out is .Some(h) {
+        c.done.push(HeldPage { file: c.file, home: h, bytes: std.mem.take(mut c.sc.page_buf) })
+        c.out = .None
+    }
+    if c.out_mapped is .Some(mp) {
+        c.done_mapped.push(mp)
+        c.out_mapped = .None
+    }
 }
 
 /// The pages taken out of the cache that the cursor is done with, all of them if it reads no more.
@@ -167,11 +214,27 @@ pub fn cursor_done_pages(mut c: ColumnCursor, ends: bool) -> Vec<HeldPage> {
     std.mem.take(mut c.done)
 }
 
+/// The mapped shared pages that the cursor is done with, all of them if it reads no more.
+pub fn cursor_done_mapped(mut c: ColumnCursor, ends: bool) -> Vec<MappedPage> {
+    if ends { end_page(mut c) }
+    if c.done_mapped.len() == 0 { return [] }
+    std.mem.take(mut c.done_mapped)
+}
+
 /// The page at hand, if it was taken out.
 pub fn cursor_held_page(c: ColumnCursor) -> Option<(u64, u64, [u8])> from { c } { if c.out is .Some(h) { .Some((c.file, h, c.sc.page_buf)) } else { .None } }
+
+/// The mapped shared page at hand, if it is held in place.
+pub fn cursor_held_mapped(c: ColumnCursor) -> Option<MappedPage> { c.out_mapped }
 
 /// Takes back the page at `home` that the cursor is done with.
 fn take_done(mut c: ColumnCursor, home: u64) -> Option<HeldPage> {
     for i in 0..c.done.len() { if c.done[i].home == home { return (try c.done.swap_remove(i)).ok() } }
+    .None
+}
+
+/// Takes back the mapped page at `home` that the cursor is done with.
+fn take_done_mapped(mut c: ColumnCursor, home: u64) -> Option<MappedPage> {
+    for i in 0..c.done_mapped.len() { if c.done_mapped[i].home == home { return (try c.done_mapped.swap_remove(i)).ok() } }
     .None
 }

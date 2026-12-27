@@ -55,19 +55,23 @@ pub struct Pinned { pub bytes: [u8] }
 @derive(Copy)
 pub struct PinRow { pub pins: [Pinned] }
 
-/// The page at `home` in the file: `size` bytes from `at` on in the memory numbered `pin`.
+pub const NO_MAP: u64 = 0xffff_ffff_ffff_ffff
+
+/// The page at `home` in the file: `size` bytes from `at` on in the memory numbered `pin`, or in [[Lent.maps]] at `map`.
 @derive(Copy, Eq, Show)
 pub struct Home {
     pub home: u64,
     pub pin: u64,
     pub at: u64,
     pub size: u64,
+    pub map: u64 = NO_MAP,
 }
 
 @derive(Copy)
 pub struct Lent {
     pub rows: [PinRow],
     pub homes: [Home],
+    pub maps: Option<[std.ReadMap]> = .None,
 }
 
 priv const NO_PIN: u64 = 0xffff_ffff_ffff_ffff
@@ -87,6 +91,11 @@ priv fn page_bytes(own: bool, buf: [u8], file: Source, pin: u64) -> [u8] from { 
     if own { return buf }
     if pin != NO_PIN && file.pinned is .Some(p) {
         let h: Home = p.homes[pin]
+        if h.map != NO_MAP {
+            let .Some(ms) = p.maps else { assert false; return file.bytes }
+            assert h.map < ms.len()
+            return ms[h.map].view_of()[h.at..h.at + h.size]
+        }
         return p.rows[h.pin / 16].pins[h.pin % 16].bytes[h.at..h.at + h.size]
     }
     file.bytes
@@ -267,6 +276,9 @@ pub struct ColumnCursor {
     /// Where the page in the buffer is in the file, if it was taken out.
     priv out: Option<u64> = .None,
     priv done: Vec<HeldPage> = [],
+    /// The mapped shared page held in place, and finished ones waiting for [[cursor_done_mapped]].
+    priv out_mapped: Option<MappedPage> = .None,
+    priv done_mapped: Vec<MappedPage> = [],
     pub stats: CursorStats,
 }
 
@@ -717,7 +729,10 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     // The levels of other pages are elsewhere, or read by other code.
     c.pin = if c.rowed || c.leveled || hdr.data_v1 is .None { NO_PIN } else { pin_of(file, c.codec, c.home, unpacked_size(hdr)) }
     let own: bool = c.pin == NO_PIN && !c.rowed && !c.leveled && check_out(mut c, file, hdr)
-    if c.pin != NO_PIN { c.stats.bytes_kept += unpacked_size(hdr) }
+    if c.pin != NO_PIN {
+        if !c.rowed && !c.leveled { let _ = hold_mapped_pin(mut c, file, hdr) }
+        c.stats.bytes_kept += unpacked_size(hdr)
+    }
     let wanted: bool = c.pin == NO_PIN && !own && ask_kept(file, c.codec, c.file, c.home, packed_size(hdr), unpacked_size(hdr), false, mut c.sc, mut c.stats)
     // One that is kept unpacked was checked before.
     if c.pin == NO_PIN && !c.sc.unpacked && file.verify != .Never { verify_page(file.kept, file.verify, c.file, c.home, hdr, body)? }

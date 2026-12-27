@@ -480,8 +480,8 @@ priv fn is_large_key(e: Error) -> bool { e is .Retry(.WideKey) }
 
 /// Runs the instructions from `pc` up to `stop` over `n` rows, and the end of the pipeline when `stop`
 /// is past the last. Returns how many rows are left.
-pub fn Worker.exec(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64) -> u64 {
-    let n: u64 = w.exec_only(cx, halt, b, names, pc, stop, rows)
+pub fn Worker.exec(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64, maps: Option<[std.ReadMap]> = .None) -> u64 {
+    let n: u64 = w.exec_only(cx, halt, b, names, pc, stop, rows, maps)
     if stop == cx.progs[w.branch].ins.len() && n > 0 && w.error is .None {
         w.take(cx, b, names, n)
         if w.ticks.len() > 0 { w.tick(w.ticks.len() - 1, 0) }
@@ -491,13 +491,13 @@ pub fn Worker.exec(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: s
 
 /// Runs those instructions alone. A join's conditions may be the last ones there are, and the rows they
 /// look at aren't the pipeline's.
-pub fn Worker.exec_only(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64) -> u64 {
+pub fn Worker.exec_only(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64, maps: Option<[std.ReadMap]> = .None) -> u64 {
     w.era += 1
-    w.exec_same(cx, halt, b, names, pc, stop, rows)
+    w.exec_same(cx, halt, b, names, pc, stop, rows, maps)
 }
 
 /// [[Worker.exec_only]] on the rows that the instructions before it ran on.
-pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64) -> u64 {
+pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64, maps: Option<[std.ReadMap]> = .None) -> u64 {
     let n: u64 = rows
     let p: view Prog = cx.progs[w.branch]
     let i: u64 = pc
@@ -556,7 +556,7 @@ pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
             .Stage(k) => { w.tick(k, if w.recounted && i <= p.screen { 0 } else if w.passing > 0 { w.passing } else { n }) }
             .Text(t) if p.calls[t].op is .Plain(.Call(.Word(.Levenshtein | .DamerauLevenshtein))) && w.is_long(cx, names, p.calls[t], n) => { w.eval_distances(cx, halt, names, x, p.calls[t], n) }
             _ => {
-                w.eval(cx, b, names, x, n)
+                w.eval(cx, b, names, x, n, maps)
                 if CHECKS_NULLS { w.check_nulls(cx, x, n) }
             }
         }
@@ -951,8 +951,8 @@ pub fn Reg.pick(mut r: Reg, from: Reg, at: Reg, n: u64) {
 
 // ---- Values ----
 
-pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], x: Ins, n: u64) {
-    if x.op is .Text(t) { return w.eval_text(cx, names, x, t, n) }
+pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], x: Ins, n: u64, maps: Option<[std.ReadMap]> = .None) {
+    if x.op is .Text(t) { return w.eval_text(cx, names, x, t, n, maps) }
     if x.op is .Recall(k) { return w.with_memo(cx, x, k, false, n) }
     if x.op is .Remember(k) { return w.with_memo(cx, x, k, true, n) }
     let at: u64 = x.dst.to_u64()
@@ -1068,9 +1068,9 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             let ids: [i64] = regs[a].vals[0..n]
             let out: [i64] = d.vals.slice_mut(0, n)
             match cx.progs[w.branch].meta[a].names {
-                .Scan(c) => { names[c].heads(ids, most, mut out) }
+                .Scan(c) => { names[c].heads(ids, most, mut out, maps) }
                 .Shared(k) => { cx.dicts[k].heads(ids, most, mut out) }
-                .Own(k) => { w.own[k].heads(ids, most, mut out) }
+                .Own(k) => { w.own[k].heads(ids, most, mut out, maps) }
                 .None | .Slot { .. } => { std.slice.fill<i64>(mut out, 0) }
             }
             d.clean(n)
@@ -1451,7 +1451,7 @@ priv fn known_strings(own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>,
     }
 }
 
-pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, t: u64, n: u64) {
+pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, t: u64, n: u64, maps: Option<[std.ReadMap]> = .None) {
     let call: view TextCall = cx.progs[w.branch].calls[t]
     let at: u64 = x.dst.to_u64()
     let d: Reg = std.mem.replace<Reg>(mut w.regs[at], Reg.empty())
@@ -1498,7 +1498,7 @@ pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x
                 w.regs[at] = move d
                 return
             }
-            w.eval_cached(cx, names, call, only, x.args[0].to_u64(), t, x.look, mut d, n)
+            w.eval_cached(cx, names, call, only, x.args[0].to_u64(), t, x.look, mut d, n, maps)
             w.regs[at] = move d
             return
         }
@@ -1913,7 +1913,7 @@ priv fn fill_all(mut cache: Cache, t: parquet.StrTable, n: u64, call: TextCall, 
 }
 
 /// Runs a call that depends on one string only, once per string.
-pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, only: u64, r: u64, t: u64, look: Option<Look>, mut d: Reg, n: u64) {
+pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, only: u64, r: u64, t: u64, look: Option<Look>, mut d: Reg, n: u64, maps: Option<[std.ReadMap]> = .None) {
     let from: Names = call.args[only].names
     // Numbers of texts are sooner made for each row than kept for each string, let alone a cache for them grown and cleared.
     if call.op is .Plain(.Call(.Word(word))) && word is .WordsOfId | .KeyOfId(_) | .WordOfText | .WordsOfText {
@@ -1937,7 +1937,7 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
             return
         }
         // No row asks for a copy again, so where each one is needn't be known.
-        copy_strings(mut w, cx, names, from, r, call.out, mut cache, 0, mut d, n)
+        copy_strings(mut w, cx, names, from, r, call.out, mut cache, 0, mut d, n, maps)
         w.caches[t] = move cache
         return
     }
@@ -2034,7 +2034,7 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
         return
     }
     if call.op is .Copy && !d.wide {
-        copy_strings(mut w, cx, names, from, r, call.out, mut cache, lasting, mut d, n)
+        copy_strings(mut w, cx, names, from, r, call.out, mut cache, lasting, mut d, n, maps)
         w.caches[t] = move cache
         return
     }
@@ -2075,7 +2075,7 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
         }
         if once || cache.state[id] == 0 {
             let v: Outcome = match call.op {
-                .Copy => .Num(copy_string(mut w, cx, names, from, id, call.out)),
+                .Copy => .Num(copy_string(mut w, cx, names, from, id, call.out, maps)),
                 .Find(k) => .Num(if cx.dicts[k].find(string_of(w.own, cx.dicts, names, from, id.to_i64())) is .Some(y) { y.to_i64() } else { -1 }),
                 .Plain(_) => {
                     if look is .Some(l) { w.looked(cx, names, call, l, from, id, i, mut sight) }
@@ -2197,13 +2197,13 @@ priv fn all_from(xs: [i64], least: u64) -> bool {
 }
 
 /// Copies the strings of the first `n` rows of register `r` to dictionary `out`.
-priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from: Names, r: u64, out: u64, mut cache: Cache, lasting: u64, mut d: Reg, n: u64) {
+priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from: Names, r: u64, out: u64, mut cache: Cache, lasting: u64, mut d: Reg, n: u64, maps: Option<[std.ReadMap]> = .None) {
     if from is .Scan(c) && !d.nulls && !d.bad && all_from(w.regs[r].vals[0..n], lasting) {
         // Strings of this batch alone, of which only empty ones come again.
         let all: Vec<u64> = [w.regs[r].vals[i].to_u64() for i in 0..n]
         let new: Vec<i64> = Vec.with_capacity<i64>(n)
         let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[out], parquet.StrTable.gone())
-        store_all(w.storing[out], mut into, names[c], all, lasting, mut new)
+        store_all(w.storing[out], mut into, names[c], all, lasting, mut new, maps)
         w.own[out] = move into
         let _ = std.slice.copy_from<i64>(mut d.vals.slice_mut(0, n), new[0..n])
         return
@@ -2245,10 +2245,10 @@ priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from
     let new: Vec<i64> = Vec.with_capacity<i64>(ids.len())
     let how: Storing = w.storing[out]
     match from {
-        .Scan(c) => store_all(how, mut into, names[c], ids, lasting, mut new),
-        .Shared(k) => store_all(how, mut into, cx.dicts[k], ids, lasting, mut new),
-        .Own(k) => store_all(how, mut into, w.own[k], ids, lasting, mut new),
-        .None | .Slot { .. } => into.intern_from(names[0], Vec.filled<u64>(ids.len(), 0), mut new),
+        .Scan(c) => store_all(how, mut into, names[c], ids, lasting, mut new, maps),
+        .Shared(k) => store_all(how, mut into, cx.dicts[k], ids, lasting, mut new, maps),
+        .Own(k) => store_all(how, mut into, w.own[k], ids, lasting, mut new, maps),
+        .None | .Slot { .. } => into.intern_from(names[0], Vec.filled<u64>(ids.len(), 0), mut new, maps),
     }
     w.own[out] = move into
     if passing.len() > 0 {
@@ -2270,9 +2270,15 @@ priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from
     if d.nulls { d.clean(n) }
 }
 
-priv fn copy_string(mut w: Worker, cx: Context, names: [parquet.StrTable], from: Names, id: u64, out: u64) -> i64 {
+priv fn copy_string(mut w: Worker, cx: Context, names: [parquet.StrTable], from: Names, id: u64, out: u64, maps: Option<[std.ReadMap]> = .None) -> i64 {
     let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[out], parquet.StrTable.gone())
-    let r: i64 = into.intern(string_of(w.own, cx.dicts, names, from, id.to_i64())).to_i64()
+    let s: [u8] = match from {
+        .Scan(c) => names[c].at_mapped(maps, id),
+        .Shared(d) => cx.dicts[d].at(id),
+        .Own(d) => w.own[d].at_mapped(maps, id),
+        .None | .Slot { .. } => names[0].at(0),
+    }
+    let r: i64 = into.intern(s).to_i64()
     w.own[out] = move into
     r
 }
@@ -2664,6 +2670,112 @@ pub fn Worker.finish_part(mut w: Worker, cx: Context, last: bool = false) {
 /// Bytes of the scan's strings that a worker keeps however little memory there is.
 priv const SCANNED_TEXTS: u64 = 8_388_608
 
+/// Whether this worker or any merged sibling still references zero-copy mapped shared pages.
+pub fn Worker.has_mapped(w: Worker) -> bool {
+    w.own.any(|t: parquet.StrTable| -> bool { t.has_mapped() }) || w.others.any(|o: Worker| -> bool { o.has_mapped() })
+}
+
+/// Shifts all zero-copy mapped page indices by `by` when combining per-worker mapping lists.
+pub fn Worker.shift_maps(mut w: Worker, by: u64) {
+    for t in mut w.own { t.shift_maps(by) }
+    for o in mut w.others { o.shift_maps(by) }
+}
+
+priv fn Worker.run_batch(mut s: Worker, shared: Work, b: scan.Batch, names: [parquet.StrTable], maps: Option<[std.ReadMap]>) {
+    if s.error is .Some(_) { return }
+    if !s.ready { s = Worker.new(shared.cx, s.branch) }
+    let at: u64 = shared.cx.progs[s.branch].rows.to_u64()
+    s.regs[at].reset()
+    let whole: bool = all_picked(b.sel, b.n)
+    s.passing = if whole { 0 } else { s.nearly(shared.cx, b) }
+    s.all_rows = whole || s.passing > 0
+    if s.all_rows { fill_run(mut s.regs[at].vals.slice_mut(0, b.n), 0) }
+    let n: u64 = if s.all_rows { b.n } else { picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH)) }
+    // The screen counted the rows that were read.
+    let again: view Vec<bool> = shared.cx.progs[s.branch].again
+    let done: bool = b.screened && again.len() > 0
+    if !done { s.next_texts(shared.cx, maps) }
+    if s.ticks.len() > 0 { s.tick(0, if b.screened { 0 } else if s.passing > 0 { s.passing } else { n }) }
+    s.era += 1
+    if done { for i in 0..again.len() { if again[i] { let _ = s.exec_same(shared.cx, shared.halt, b, names, i, i + 1, n, maps) } } }
+    let before: u64 = s.fed
+    s.recounted = b.screened && shared.cx.progs[s.branch].rerun
+    s.sharing = shared.yard.has_room()
+    if shared.outlet is .Some(o) { if o.lines_up(shared.cx.progs[s.branch]) {
+        s.in_run = true
+        // Another worker doesn't know where its rows belong.
+        s.sharing = false
+        if s.fed == 0 { s.from = place_of_batch(s.branch, b) }
+        s.left = b.left
+    } }
+    let _ = s.exec(shared.cx, shared.halt, b, names, if done { again.len() } else { 0 }, shared.cx.progs[s.branch].ins.len(), n, maps)
+    if s.in_run {
+        s.seen_run += n
+        s.fed_run += s.fed - before
+    }
+    s.all_rows = false
+    s.lifted = false
+    if shared.cx.progs[s.branch].sink is .Top || shared.cx.progs[s.branch].sink is .Collect && shared.cx.progs[s.branch].order.len() > 0 {
+        s.share_cutoff(shared.cx, shared.goals[shared.goal(s.branch)])
+        s.share_goal(shared.cx.progs[s.branch], shared.goals[shared.goal(s.branch)].rows, shared.goals[shared.goal(s.branch)].bar, s.fed - before)
+    } else if shared.cx.progs[s.branch].leading is .Some(_) {
+        share_leading(mut s, shared.cx, shared.goals[shared.goal(s.branch)])
+    } else if shared.cx.progs[s.branch].one_extreme() { s.share_extreme(shared.goals[shared.goal(s.branch)].bar) }
+    if shared.outlet is .Some(o) { s.hand_over(shared.cx, o, is_set(shared.tight)) } else {
+        let tight: bool = is_set(shared.tight)
+        s.share_pairs(shared.cx, shared.sets, tight)
+        s.hand_in_groups(shared.cx, shared.sets.ledger_of(s.branch))
+        s.relieve(shared.cx, tight, maps)
+    }
+    if s.ticks.len() > 0 { s.tick(s.ticks.len() - 1, 0) }
+    if s.aside.len() > 0 { shared.yard.store(std.mem.replace<Vec<Parcel>>(mut s.aside, [])) }
+}
+
+priv fn Worker.run_screen(mut s: Worker, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>, maps: Option<[std.ReadMap]>) {
+    if s.error is .Some(_) { return }
+    if !s.ready { s = Worker.new(shared.cx, s.branch) }
+    let pairs: view Vec<ColumnPair> = shared.cx.progs[s.branch].pairs
+    if pairs.len() > 0 && s.ticks.len() == 0 && pairs.all(|p: ColumnPair| -> bool { p.fits(b) }) {
+        s.next_texts(shared.cx, maps)
+        s.recounted = false
+        for i in 0..pairs.len() { pairs[i].keep(b, mut sel.slice_mut(0, parquet.BATCH_WORDS)) }
+        return
+    }
+    let at: u64 = shared.cx.progs[s.branch].rows.to_u64()
+    s.regs[at].reset()
+    let n: u64 = picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH))
+    s.next_texts(shared.cx, maps)
+    // A second look at a batch doesn't count its rows again.
+    if s.ticks.len() > 0 { s.tick(0, if s.looked { 0 } else { n }) }
+    s.looked = b.first_look
+    s.recounted = false
+    let k: u64 = s.exec_only(shared.cx, shared.halt, b, names, 0, if b.first_look { shared.cx.progs[s.branch].look } else { shared.cx.progs[s.branch].screen }, n, maps)
+    if s.ticks.len() > 0 { s.tick(1, 0) }
+    if k == 0 { s.looked = false }
+    if k == n { return }
+    std.slice.fill<u64>(mut sel.slice_mut(0, sel.len()), 0)
+    for i in 0..k {
+        let r: u64 = s.regs[at].vals[i].to_u64()
+        sel[r >> 6] |= 1u64 << (r & 63)
+    }
+}
+
+priv fn Worker.run_again(mut s: Worker, shared: Work, b: scan.Batch, names: [parquet.StrTable], times: u64, maps: Option<[std.ReadMap]>) -> bool {
+    if times < 3 || !shared.cx.progs[s.branch].repeats() { return false }
+    s.run_batch(shared, b, names, maps)
+    if s.error is .Some(_) { return true }
+    let (groups, fed): (u64, u64) = (s.groups.n, s.fed)
+    // Where the first row went, if all went there.
+    let g: u64 = if s.groups.runs > 0 { s.groups.head_ids[0].to_u64() } else { s.gid[0].to_u64() }
+    let before: Vec<i64> = s.counts_of(g)
+    s.run_batch(shared, b, names, maps)
+    let rows: u64 = std.u64.saturating_sub(s.fed, fed)
+    // Rows of several groups, or a table that was just put away, are taken one batch at a time.
+    let one: bool = s.passing == 0 && s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.groups.sole(s.gid, rows) == .Some(g)
+    if s.error is .None && one && rows > 0 { s.repeat(g, before, times - 2) } else if !one { for _ in 2..times { s.run_batch(shared, b, names, maps) } }
+    true
+}
+
 impl scan.Sink<Work> for Worker {
     fn outgrown(mut s: Self, shared: Work, size: u64) -> bool {
         // Strings that come back in the next row group are looked up and worked on once, so they stay while there is room.
@@ -2683,6 +2795,10 @@ impl scan.Sink<Work> for Worker {
         if !s.ready { return }
         if shared.cx.progs[s.branch].held is .Some((_, d)) { s.own[d].take_page(mut p) }
     }
+    fn hold_mapped(mut s: Self, shared: Work, p: parquet.MappedPage, maps: [std.ReadMap]) -> bool {
+        if !s.ready { return false }
+        if shared.cx.progs[s.branch].held is .Some((_, d)) { s.own[d].take_mapped(p, maps) } else { false }
+    }
     fn needs_texts(s: Self, shared: Work) -> bool {
         s.ready && (s.stalled || s.looks) && s.awaits_pages(shared.cx.progs[s.branch])
     }
@@ -2693,12 +2809,21 @@ impl scan.Sink<Work> for Worker {
         }
         if std.mem.replace(mut s.stalled, false) { s.relieve(shared.cx, is_set(shared.tight)) }
     }
+    fn settle_mapped(mut s: Self, shared: Work, file: u64, home: u64, page: [u8], maps: [std.ReadMap]) {
+        if shared.cx.progs[s.branch].held is .Some((_, d)) {
+            s.own[d].copy_out(file, home, page)
+            if std.mem.replace(mut s.looks, false) { s.look_for_all(d, .Some(maps)) }
+        }
+        if std.mem.replace(mut s.stalled, false) { s.relieve(shared.cx, is_set(shared.tight), .Some(maps)) }
+    }
     fn leave_pages(mut s: Self) -> Vec<parquet.HeldPage> {
         if !s.ready { return [] }
         let out: Vec<parquet.HeldPage> = std.mem.take(mut s.spent)
         for t in mut s.own { t.leave_unused(mut out) }
         out
     }
+    fn has_mapped(s: Self) -> bool { s.has_mapped() }
+    fn shift_maps(mut s: Self, by: u64) { s.shift_maps(by) }
     fn odd_texts(_s: Self, shared: Work) -> Option<[parquet.OddIds]> { .Some(shared.cx.odd) }
     fn take_texts(mut s: Self, shared: Work, mut t: parquet.StrTable, when: scan.Taking) {
         if s.error is .Some(_) || !s.ready { return }
@@ -2717,55 +2842,8 @@ impl scan.Sink<Work> for Worker {
         }
         s.lifted = true
     }
-    fn batch(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable]) {
-        if s.error is .Some(_) { return }
-        if !s.ready { s = Worker.new(shared.cx, s.branch) }
-        let at: u64 = shared.cx.progs[s.branch].rows.to_u64()
-        s.regs[at].reset()
-        let whole: bool = all_picked(b.sel, b.n)
-        s.passing = if whole { 0 } else { s.nearly(shared.cx, b) }
-        s.all_rows = whole || s.passing > 0
-        if s.all_rows { fill_run(mut s.regs[at].vals.slice_mut(0, b.n), 0) }
-        let n: u64 = if s.all_rows { b.n } else { picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH)) }
-        // The screen counted the rows that were read.
-        let again: view Vec<bool> = shared.cx.progs[s.branch].again
-        let done: bool = b.screened && again.len() > 0
-        if !done { s.next_texts(shared.cx) }
-        if s.ticks.len() > 0 { s.tick(0, if b.screened { 0 } else if s.passing > 0 { s.passing } else { n }) }
-        s.era += 1
-        if done { for i in 0..again.len() { if again[i] { let _ = s.exec_same(shared.cx, shared.halt, b, names, i, i + 1, n) } } }
-        let before: u64 = s.fed
-        s.recounted = b.screened && shared.cx.progs[s.branch].rerun
-        s.sharing = shared.yard.has_room()
-        if shared.outlet is .Some(o) { if o.lines_up(shared.cx.progs[s.branch]) {
-            s.in_run = true
-            // Another worker doesn't know where its rows belong.
-            s.sharing = false
-            if s.fed == 0 { s.from = place_of_batch(s.branch, b) }
-            s.left = b.left
-        } }
-        let _ = s.exec(shared.cx, shared.halt, b, names, if done { again.len() } else { 0 }, shared.cx.progs[s.branch].ins.len(), n)
-        if s.in_run {
-            s.seen_run += n
-            s.fed_run += s.fed - before
-        }
-        s.all_rows = false
-        s.lifted = false
-        if shared.cx.progs[s.branch].sink is .Top || shared.cx.progs[s.branch].sink is .Collect && shared.cx.progs[s.branch].order.len() > 0 {
-            s.share_cutoff(shared.cx, shared.goals[shared.goal(s.branch)])
-            s.share_goal(shared.cx.progs[s.branch], shared.goals[shared.goal(s.branch)].rows, shared.goals[shared.goal(s.branch)].bar, s.fed - before)
-        } else if shared.cx.progs[s.branch].leading is .Some(_) {
-            share_leading(mut s, shared.cx, shared.goals[shared.goal(s.branch)])
-        } else if shared.cx.progs[s.branch].one_extreme() { s.share_extreme(shared.goals[shared.goal(s.branch)].bar) }
-        if shared.outlet is .Some(o) { s.hand_over(shared.cx, o, is_set(shared.tight)) } else {
-            let tight: bool = is_set(shared.tight)
-            s.share_pairs(shared.cx, shared.sets, tight)
-            s.hand_in_groups(shared.cx, shared.sets.ledger_of(s.branch))
-            s.relieve(shared.cx, tight)
-        }
-        if s.ticks.len() > 0 { s.tick(s.ticks.len() - 1, 0) }
-        if s.aside.len() > 0 { shared.yard.store(std.mem.replace<Vec<Parcel>>(mut s.aside, [])) }
-    }
+    fn batch(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable]) { s.run_batch(shared, b, names, .None) }
+    fn batch_mapped(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], maps: [std.ReadMap]) { s.run_batch(shared, b, names, .Some(maps)) }
     fn begin_part(mut s: Self, shared: Work) {
         if s.error is .Some(_) { return }
         if !s.ready { s = Worker.new(shared.cx, s.branch) }
@@ -2785,49 +2863,10 @@ impl scan.Sink<Work> for Worker {
     fn settled(mut s: Self, shared: Work, rank: u64, ends: bool, behind: Vec<(u64, u64)>) { if shared.outlet is .Some(o) { if !o.settle(s.branch, rank, shared.cx.workers, ends, behind) { s.stop(.Disk { what: "the rows can't be written" }) } } }
     fn assist(mut s: Self, shared: Work) -> bool { s.help_out(shared) }
     fn waits(_s: Self, shared: Work) -> bool { shared.yard.waits() }
-    fn screen(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>) {
-        if s.error is .Some(_) { return }
-        if !s.ready { s = Worker.new(shared.cx, s.branch) }
-        let pairs: view Vec<ColumnPair> = shared.cx.progs[s.branch].pairs
-        if pairs.len() > 0 && s.ticks.len() == 0 && pairs.all(|p: ColumnPair| -> bool { p.fits(b) }) {
-            s.next_texts(shared.cx)
-            s.recounted = false
-            for i in 0..pairs.len() { pairs[i].keep(b, mut sel.slice_mut(0, parquet.BATCH_WORDS)) }
-            return
-        }
-        let at: u64 = shared.cx.progs[s.branch].rows.to_u64()
-        s.regs[at].reset()
-        let n: u64 = picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH))
-        s.next_texts(shared.cx)
-        // A second look at a batch doesn't count its rows again.
-        if s.ticks.len() > 0 { s.tick(0, if s.looked { 0 } else { n }) }
-        s.looked = b.first_look
-        s.recounted = false
-        let k: u64 = s.exec_only(shared.cx, shared.halt, b, names, 0, if b.first_look { shared.cx.progs[s.branch].look } else { shared.cx.progs[s.branch].screen }, n)
-        if s.ticks.len() > 0 { s.tick(1, 0) }
-        if k == 0 { s.looked = false }
-        if k == n { return }
-        std.slice.fill<u64>(mut sel.slice_mut(0, sel.len()), 0)
-        for i in 0..k {
-            let r: u64 = s.regs[at].vals[i].to_u64()
-            sel[r >> 6] |= 1u64 << (r & 63)
-        }
-    }
-    fn again(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], times: u64) -> bool {
-        if times < 3 || !shared.cx.progs[s.branch].repeats() { return false }
-        s.batch(shared, b, names)
-        if s.error is .Some(_) { return true }
-        let (groups, fed): (u64, u64) = (s.groups.n, s.fed)
-        // Where the first row went, if all went there.
-        let g: u64 = if s.groups.runs > 0 { s.groups.head_ids[0].to_u64() } else { s.gid[0].to_u64() }
-        let before: Vec<i64> = s.counts_of(g)
-        s.batch(shared, b, names)
-        let rows: u64 = std.u64.saturating_sub(s.fed, fed)
-        // Rows of several groups, or a table that was just put away, are taken one batch at a time.
-        let one: bool = s.passing == 0 && s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.groups.sole(s.gid, rows) == .Some(g)
-        if s.error is .None && one && rows > 0 { s.repeat(g, before, times - 2) } else if !one { for _ in 2..times { s.batch(shared, b, names) } }
-        true
-    }
+    fn screen(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>) { s.run_screen(shared, b, names, mut sel, .None) }
+    fn screen_mapped(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>, maps: [std.ReadMap]) { s.run_screen(shared, b, names, mut sel, .Some(maps)) }
+    fn again(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], times: u64) -> bool { s.run_again(shared, b, names, times, .None) }
+    fn again_mapped(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], times: u64, maps: [std.ReadMap]) -> bool { s.run_again(shared, b, names, times, .Some(maps)) }
     fn totals(mut s: Self, shared: Work, rows: u64, group: scan.RowGroupTotals) -> bool {
         if s.error is .Some(_) || shared.outlet is .Some(_) || shared.cx.progs[s.branch].summed.len() == 0 { return false }
         let .Values(of) = group else { return true }

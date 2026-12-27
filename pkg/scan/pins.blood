@@ -6,11 +6,16 @@ namespace scan
 /// decompressed. Each is a borrow of its own, and borrows nest.
 priv const MOST_PINNED: u64 = 128
 
+/// The most shared mappings kept open by one scan, well below Linux's default `vm.max_map_count` (65,530) even with concurrent queries.
+pub const MOST_HELD_MAPS: u64 = 2_048
+
 /// Shorter column chunks, compressed, have no page worth sharing.
 priv const SHORT_CHUNK: u64 = 32_768
 
 /// The pages of one column chunk that a unit reads.
 priv struct ChunkPages {
+    /// Column number in `Unit.columns`.
+    priv col: u64 = 0,
     /// Where the chunk starts, and how long it is.
     priv start: u64,
     priv len: u64,
@@ -32,7 +37,7 @@ priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u6
                 let (from, to) = page_rows(c, i, u.rows)
                 if any_live(u.live, from, to) && !(held == .Some(n) && all_live(u.live, from, to)) { out.push(c.pages[i].offset) }
             }
-            all.push(ChunkPages { start: c.start, len: c.len, places: move out })
+            all.push(ChunkPages { col: n, start: c.start, len: c.len, places: move out })
             continue
         }
         let .Some(start) = at.locate(c.start, c.len) else { continue }
@@ -42,9 +47,41 @@ priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u6
             let to: u64 = if i + 1 < pages.len() { pages[i + 1].first_row } else { u.rows }
             if held != .Some(n) || !all_live(u.live, pages[i].first_row, to) { out.push(c.start + (pages[i].offset - start)) }
         }
-        all.push(ChunkPages { start: c.start, len: c.len, places: move out })
+        all.push(ChunkPages { col: n, start: c.start, len: c.len, places: move out })
     }
     all
+}
+
+/// Claims one slot below [[MOST_HELD_MAPS]] in `held_count`, returning false once the cap is reached.
+priv fn claim_map_slot(held_count: std.sync.Atomic<u64>) -> bool {
+    let cur: u64 = held_count.load(.Relaxed)
+    loop {
+        if cur >= MOST_HELD_MAPS { return false }
+        let (was, ok) = held_count.compare_exchange(cur, cur + 1, .AcqRel, .Relaxed)
+        if ok { return true }
+        cur = was
+    }
+}
+
+/// Closes any newly appended mappings at the tail of `maps` from `from` on that no table kept, returning their slots to `held_count`.
+priv fn release_unused_maps(mut maps: Vec<std.ReadMap>, from: u64, kept: Vec<u64>, held_count: std.sync.Atomic<u64>) {
+    while maps.len() > from {
+        let last: u64 = maps.len() - 1
+        if kept.contains(last) { break }
+        if maps.try_pop() is .Some(m) {
+            close_map(move m)
+            let _ = held_count.fetch_sub(1u64, .Relaxed)
+        }
+    }
+}
+
+/// Closes all mappings in `maps`, returning their slots to `held_count`.
+priv fn release_all_maps(mut maps: Vec<std.ReadMap>, held_count: std.sync.Atomic<u64>) {
+    let n: u64 = maps.len()
+    if n == 0 { return }
+    let old: Vec<std.ReadMap> = std.mem.replace(mut maps, Vec.new_linear<std.ReadMap>())
+    old.drain_with(|move m: std.ReadMap| { close_map(move m) })
+    let _ = held_count.fetch_sub(n, .Relaxed)
 }
 
 /// What is lent to a unit. [[Lending.end]] gives it back.
@@ -52,30 +89,68 @@ pub linear struct Lending {
     priv file: u64,
     /// [[pages.Cache.pages_let_in]] before the unit ran.
     priv let_in: u64,
+    /// Whether any page came from this process's own cache, so [[Lending.end]] should try sharing them.
+    priv had_own: bool = false,
     priv chunks: Vec<ChunkPages>,
     homes: Vec<parquet.Home>,
     priv pins: Vec<objstore.Pin>,
 }
 
 /// The pages of `u` that are decompressed already. `file` is their file's number in this process's cache, or 0.
-priv fn lend_pages(pool: objstore.Pool, url: str, file: u64, u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u64> = .None) -> Lending needs { std.sys.Fs, std.sys.Clock } {
+/// Shared mappings for the `held` column are appended to `held_maps` (up to [[MOST_HELD_MAPS]] across the scan) so groups can refer to them
+/// without copying.
+priv fn lend_pages(
+    pool: objstore.Pool, url: str, file: u64, u: Unit, bytes: [u8], at: objstore.ReadPlan, held: Option<u64>,
+    mut held_maps: Vec<std.ReadMap>, held_count: std.sync.Atomic<u64>,
+) -> Lending needs { std.sys.Fs, std.sys.Clock } {
     let shared: bool = pool.data.shares_pages()
     let l = Lending { file: file, let_in: pool.pages[0].pages_let_in(), chunks: [], homes: [], pins: Vec.new_linear<objstore.Pin>() }
     if file == 0 || u.orc.len() > 0 || !shared && pool.pages[0].held() == 0 { return l }
-    // Pages that processes share can't be taken out.
+    // Pages that processes share stay in `places` so they are pinned and shared across engines.
     l.chunks = page_places(u, bytes, at, if shared { .None } else { held })
     if shared {
         for c in l.chunks {
-            if c.len < SHORT_CHUNK || l.pins.len() >= MOST_PINNED { continue }
-            pool.data.shared_pages(url, file, c.start, c.places, mut l.pins)
+            if c.len < SHORT_CHUNK { continue }
+            if held == .Some(c.col) {
+                let got: Vec<objstore.Pin> = Vec.new_linear<objstore.Pin>()
+                pool.data.shared_pages(url, file, c.start, c.places, mut got)
+                got.drain_with(|move p: objstore.Pin| {
+                    if p.is_mapped() && claim_map_slot(held_count) {
+                        if p.into_map() is .Some(m) {
+                            let idx: u64 = held_maps.len()
+                            let places: Vec<objstore.PagePlace> = objstore.pages_in(m.view_of())
+                            held_maps.push_linear(move m)
+                            for pp in places {
+                                if !l.homes.any(|h: parquet.Home| -> bool { h.home == pp.home }) {
+                                    l.homes.push(parquet.Home { home: pp.home, pin: 0, at: pp.at, size: pp.size, map: idx })
+                                }
+                            }
+                        } else {
+                            let _ = held_count.fetch_sub(1u64, .Relaxed)
+                        }
+                    } else if l.pins.len() < MOST_PINNED {
+                        l.pins.push_linear(move p)
+                    } else {
+                        p.free()
+                    }
+                })
+            } else if l.pins.len() < MOST_PINNED {
+                pool.data.shared_pages(url, file, c.start, c.places, mut l.pins)
+            }
         }
         for i in 0..std.num.min(l.pins.len(), MOST_PINNED) {
-            for p in l.pins[i].with<Vec<objstore.PagePlace>>(objstore.pages_in) { l.homes.push(parquet.Home { home: p.home, pin: i, at: p.at, size: p.size }) }
+            for p in l.pins[i].with<Vec<objstore.PagePlace>>(objstore.pages_in) {
+                if !l.homes.any(|h: parquet.Home| -> bool { h.home == p.home }) {
+                    l.homes.push(parquet.Home { home: p.home, pin: i, at: p.at, size: p.size })
+                }
+            }
         }
+        if l.homes.len() > 0 && pool.pages[0].held() > 0 { pool.pages[0].forget(file, [h.home for h in l.homes]) }
     }
     let rest: Vec<u64> = []
     for c in l.chunks { for p in c.places { if !l.homes.any(|h: parquet.Home| -> bool { h.home == p }) { rest.push(p) } } }
     let (own, buffers) = pool.pages[0].pin(file, rest, std.u64.saturating_sub(MOST_PINNED, l.pins.len()))
+    l.had_own = own.len() > 0
     let k: u64 = 0
     buffers.drain_with(|move b: std.sync.Shared<Vec<u8>>| {
         l.homes.push(parquet.Home { home: own[k], pin: l.pins.len(), at: 0, size: b.with(|x: Vec<u8>| -> u64 { x.len() }) })
@@ -87,11 +162,11 @@ priv fn lend_pages(pool: objstore.Pool, url: str, file: u64, u: Unit, bytes: [u8
 
 /// Gives back what was lent, and shares the large pages that this process has kept of the unit since.
 pub fn Lending.end(move l: Lending, pool: objstore.Pool, url: str) needs { std.sys.Fs, std.sys.Clock } {
-    let Lending { file, let_in, chunks, homes: _, pins } = move l
+    let Lending { file, let_in, had_own, chunks, homes: _, pins } = move l
     // What didn't fit wouldn't next time either, so it stays in this process's cache.
     let full: bool = pins.len() >= MOST_PINNED
     pins.drain_with(|move p: objstore.Pin| { p.free() })
-    if full || !pool.data.shares_pages() || pool.pages[0].pages_let_in() == let_in { return }
+    if full || !pool.data.shares_pages() || (!had_own && pool.pages[0].pages_let_in() == let_in) { return }
     for c in chunks {
         if c.len < SHORT_CHUNK { continue }
         let (at, own) = pool.pages[0].large(file, c.places, objstore.SHARED_PAGE)
@@ -100,14 +175,14 @@ pub fn Lending.end(move l: Lending, pool: objstore.Pool, url: str) needs { std.s
     }
 }
 
-/// Runs `body` with all that is lent.
-pub fn Lending.with<R>(l: Lending, body: |Option<parquet.Lent>| -> R from {}) -> R from {} {
-    if l.pins.len() == 0 { return body(.None) }
+/// Runs `body` with all that is lent, plus any kept shared mappings `maps`.
+pub fn Lending.with<R>(l: Lending, maps: Option<[std.ReadMap]>, body: |Option<parquet.Lent>| -> R from {}) -> R from {} {
+    if l.pins.len() == 0 && l.homes.len() == 0 { return body(.None) }
     let pins: [objstore.Pin] = l.pins.view_linear()
     lend_rows<R>(pins, 0, |a: [parquet.PinRow]| -> R {
         lend_rows<R>(pins, 64, |b: [parquet.PinRow]| -> R {
             let all: [parquet.PinRow; 8] = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
-            body(.Some(parquet.Lent { rows: all[0..8], homes: l.homes.view_of() }))
+            body(.Some(parquet.Lent { rows: all[0..8], homes: l.homes.view_of(), maps: maps }))
         })
     })
 }

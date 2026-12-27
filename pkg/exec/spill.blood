@@ -1478,11 +1478,11 @@ pub fn Worker.has_strays(w: Worker, p: Prog, d: u64) -> bool { p.sink is .Collec
 /// Drops the strings that top rows and least or greatest values no longer refer to, and those that
 /// only a batch or rows that were dropped needed. Between batches, because registers refer to strings too. DuckDB's `TopNHeap`
 /// rebuilds its strings when it reduces, for the same reason.
-pub fn Worker.drop_strings(mut w: Worker, cx: Context) { w.drop_made(cx, 0) }
+pub fn Worker.drop_strings(mut w: Worker, cx: Context, maps: Option<[std.ReadMap]> = .None) { w.drop_made(cx, 0, maps) }
 
 /// [[Worker.drop_strings]] within a batch, after some of the rows that the join or list before instruction `from` makes of it.
 /// A batch can make millions of those. The registers from before it still stand for strings, so their dictionaries stay.
-pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64) {
+pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64, maps: Option<[std.ReadMap]> = .None) {
     let size: u64 = 0
     for t in w.own { size += t.size() }
     if size < w.strings { return }
@@ -1526,7 +1526,7 @@ pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64) {
             continue
         }
         let old: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.new())
-        for i in 0..live.len() { if live[i] == 0 { live[i] = (if w.storing[d] == .Later { w.own[d].gather(old.at(i)) } else { w.own[d].intern(old.at(i)) }).to_i64() } }
+        for i in 0..live.len() { if live[i] == 0 { live[i] = (if w.storing[d] == .Later { w.own[d].gather(old.at_mapped(maps, i)) } else { w.own[d].intern(old.at_mapped(maps, i)) }).to_i64() } }
         if by_row { for k in 0..p.outs.len() { if p.meta[p.outs[k].to_u64()].names == .Own(d) { move_ids(mut w.cols[k].vals.slice_mut(0, w.cols[k].vals.len()), live) } } }
         for s in 0..p.states.len() {
             if p.states[s].names != .Own(d) { continue }
@@ -1690,9 +1690,9 @@ priv fn Worker.outgrows_pages(mut w: Worker, cx: Context, p: Prog) -> bool {
 }
 
 /// Makes room between batches when the workers have gathered what they may, or memory is `tight`.
-pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool) {
+pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std.ReadMap]> = .None) {
     let p: view Prog = cx.progs[w.branch]
-    if w.own.len() > 0 { w.drop_strings(cx) }
+    if w.own.len() > 0 { w.drop_strings(cx, maps) }
     if p.room == std.u64.MAX || w.error is .Some(_) { return }
     let able: bool = match p.sink {
         .Collect => p.outs.len() > 0,
@@ -1703,10 +1703,10 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool) {
     // What it kept goes to files too then, see [[Worker.put_out]].
     w.pressed = tight
     // Pages take more than the strings in them, so those are copied before anything goes to disk.
-    if w.holds_pages(p) && (tight || w.outgrows_pages(cx, p)) {
+    if w.holds_pages(p) && (tight || cx.spilling.load(.Relaxed) || w.outgrows_pages(cx, p)) {
         w.stalled = w.awaits_pages(p)
         if w.stalled { return }
-        w.end_holding()
+        w.end_holding(maps)
     }
     if !able || !w.over_budget(cx, p, tight) { return }
     // Whoever runs the pipeline has another way, which sorts the rows and goes to disk with them.
@@ -1716,6 +1716,12 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool) {
         w.sift(cx)
         // That may be room enough for a while.
         if w.fed < had / 2 { return }
+    }
+    // Never spill while mapped pages are still referenced.
+    if w.own.any(|t: parquet.StrTable| -> bool { t.has_mapped() }) {
+        w.stalled = w.awaits_pages(p)
+        if w.stalled { return }
+        w.end_holding(maps)
     }
     w.flush(cx)
 }
