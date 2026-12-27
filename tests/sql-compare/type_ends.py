@@ -42,7 +42,7 @@ def difference():
     kind = C(['whole'] * 4 + ['decimal'] * 3 + ['date', 'ts', 'tz', 'real', 'real', 'apart', 'mixed', 'cast'])
     a, b = C([('a', 'b'), ('b', 'a')]); sign = C(['-', '-', '-', '+'])
     if kind == 'whole':
-        t = C(list(WHOLE)); return C([f'{a}.{t} {sign} {b}.{t}', f'{a}.{t} - {b}.{t} {C("+-")} {R.randint(0, 9)}', f'({a}.{t} - {b}.{t})', f'{a}.{t}::BIGINT - {b}.{t}', f'{R.randint(0, 30)} - {a}.{t} {sign} {b}.{t}', f'{a}.{t} - {b}.g - {a}.g']), str(R.randint(-9, 30))
+        t = C(list(WHOLE)); return C([f'{a}.{t} {sign} {b}.{t}', f'{a}.{t} - {b}.{t} {C("+-") if t[0] == "i" else "-"} {R.randint(0, 9)}', f'({a}.{t} - {b}.{t})', f'{a}.{t}::BIGINT - {b}.{t}', f'{R.randint(0, 30)} - {a}.{t} {sign} {b}.{t}', f'{a}.{t} - {b}.g - {a}.g']), str(R.randint(-9, 30))
     if kind == 'mixed': return f'{a}.{C(list(WHOLE))} {sign} {b}.{C(list(WHOLE))}', C([str(R.randint(-9, 30)), f'{C("ab")}.g', f'{C("ab")}.i8'])
     if kind == 'cast': return f'({a}.{C(["i64", "i128", "i32"])} - {b}.{C(["i64", "i32"])})::{C(["INTEGER", "SMALLINT", "BIGINT"])}', str(R.randint(-9, 30))
     if kind == 'decimal':
@@ -114,7 +114,8 @@ def ours(q, *more):
 
 
 bad = refused = more = 0
-queries = [f'SELECT COLUMNS(*)::VARCHAR FROM ({f(C([0, 0, 1]))}) z' for f in [C([join] * 5 + [cases] * 4 + [pivot]) for _ in range(N)]]
+# Parquet has no HUGEINT, DuckDB writes it as DOUBLE.
+queries = [f'SELECT COLUMNS(*)::VARCHAR FROM ({f(C([0, 0, 1]))}) z'.replace('i128', 'i128::HUGEINT') for f in [C([join] * 5 + [cases] * 4 + [pivot]) for _ in range(N)]]
 with ThreadPoolExecutor(3) as pool:
     for q, (code, got, err) in zip(queries, pool.map(lambda q: ours(q, *C([[], [], ['--workers', '1'], ['--workers', '7']])), queries)):
         try: want = sorted(['NULL' if v is None else norm(v) for v in r] for r in db.execute(q).fetchall())
