@@ -382,8 +382,11 @@ priv fn open_write_tx(at: scan.SourceCall, auto_init: bool, pool: objstore.Pool,
         .Mysql { config } => {
             let conn: mysqlclient.Conn = mysqlclient.Conn.open(config, || pool.stopped()) catch { e => fail mysql_refused(e) }
             let t = WriteTx { place: move place, schema: move schema, mysql: .Some(move conn) }
+            // Each CREATE TABLE commits, so the first writer would show the others a catalog that is half made. Closing the connection unlocks.
+            let of: str = if t.schema.len() > 0 { mysqlclient.quote_str(t.schema) } else { "DATABASE()" }
+            let lock: str = if auto_init { "SELECT GET_LOCK(CONCAT('iceblood.', MD5($of)), 30); " } else { "" }
             let init_res: Result<(), Bad> = try {
-                let _ = tx_exec_mysql(mut t, "SET SESSION time_zone = '+00:00'; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION", pool)?
+                let _ = tx_exec_mysql(mut t, "${lock}SET SESSION time_zone = '+00:00'; SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION", pool)?
                 if auto_init && !tx_table_exists(mut t, "ducklake_metadata", pool)? {
                     let dp: str = default_data_path(t.place, opt_data_path)
                     if dp.len() == 0 { fail unsupported("initializing a new MySQL DuckLake catalog requires DATA_PATH") }
@@ -478,6 +481,26 @@ priv fn parent_dir(path: str) -> str {
         if b[i] == '/' { return path[0..i].clone() }
     }
     ""
+}
+
+/// Runs `step` in a transaction on the catalog of `at`, and commits if `step` returns that it changed something. Snapshot ids are
+/// `max + 1`, so of concurrent commits to a server only one succeeds: the others start again from the new snapshot.
+priv fn change(at: scan.SourceCall, auto_init: bool, pool: objstore.Pool, step: |mut WriteTx| -> Result<bool, Bad>) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { Bad }
+{
+    let until: u64 = std.sys.Clock.now() + LOCK_NS
+    loop {
+        let done: Result<bool, Bad> = try {
+            let tx: WriteTx = open_write_tx(at, auto_init, pool)?
+            let res: Result<bool, Bad> = step(mut tx)
+            if res is .Ok(true) { tx_commit(move tx, pool)? } else { tx_rollback(move tx) }
+            res?
+        }
+        match move done {
+            .Ok(is_changed) => { return is_changed }
+            .Err(e) => { if !(e is .Raced { .. }) || std.sys.Clock.now() >= until || pool.stopped() { fail e } }
+        }
+    }
 }
 
 // ---- Low-level SQL execution over WriteTx ----
@@ -1138,14 +1161,8 @@ priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, pool: objstore.Poo
 
 /// Creates a schema in the DuckLake catalog.
 pub fn create_schema(at: scan.SourceCall, path: Vec<str>, if_not_exists: bool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
-    let place: Place = place_of_url(at.url)?
-    let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, true, pool) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<bool, Bad> = try tx_create_schema(mut tx, path, if_not_exists, pool)
-    match move res {
-        .Ok(changed) => if changed { tx_commit(move tx, pool) catch { e => fail told_at(shown, .None, move e) } } else { tx_rollback(move tx) }
-        .Err(e) => { tx_rollback(move tx); fail told_at(shown, .None, move e) }
-    }
+    let shown: str = shown_place(place_of_url(at.url)?)
+    let _ = change(at, true, pool, |mut tx: WriteTx| -> Result<bool, Bad> { try tx_create_schema(mut tx, path, if_not_exists, pool) }) catch { e => fail told_at(shown, .None, move e) }
 }
 
 priv fn tx_create_schema(mut tx: WriteTx, path: Vec<str>, if_not_exists: bool, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
@@ -1174,14 +1191,8 @@ priv fn tx_create_schema(mut tx: WriteTx, path: Vec<str>, if_not_exists: bool, p
 
 /// Drops a schema from the DuckLake catalog.
 pub fn drop_schema(at: scan.SourceCall, path: Vec<str>, mode: DropMode, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
-    let place: Place = place_of_url(at.url)?
-    let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, false, pool) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<bool, Bad> = try tx_drop_schema(mut tx, path, mode.if_exists, mode.cascade, pool)
-    match move res {
-        .Ok(changed) => if changed { tx_commit(move tx, pool) catch { e => fail told_at(shown, .None, move e) } } else { tx_rollback(move tx) }
-        .Err(e) => { tx_rollback(move tx); fail told_at(shown, .None, move e) }
-    }
+    let shown: str = shown_place(place_of_url(at.url)?)
+    let _ = change(at, false, pool, |mut tx: WriteTx| -> Result<bool, Bad> { try tx_drop_schema(mut tx, path, mode.if_exists, mode.cascade, pool) }) catch { e => fail told_at(shown, .None, move e) }
 }
 
 priv fn tx_drop_schema(mut tx: WriteTx, path: Vec<str>, if_exists: bool, cascade: bool, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
@@ -1221,23 +1232,14 @@ pub fn create_table(
     initial_files: Vec<NewDataFile>,
     written: Vec<str>,
     pool: objstore.Pool,
-) -> i64 needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
-    let place: Place = place_of_url(at.url)?
-    let shown: str = shown_place(place)
-    let done: Result<i64, Bad> = try {
-        let tx: WriteTx = open_write_tx(at, true, pool)?
-        let res: Result<(bool, i64), Bad> = try tx_create_table(mut tx, path, fields, defaults, mode.replace, mode.if_not_exists, initial_files, pool)
-        if res is .Ok((true, _)) {
-            tx_commit(move tx, pool)?
-        } else {
-            tx_rollback(move tx)
-            // The table was there already.
-            if res is .Ok(_) && written.len() > 0 { pool.remove_all(written) ?? () }
-        }
-        res?.1
-    }
+) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let shown: str = shown_place(place_of_url(at.url)?)
+    let done: Result<bool, Bad> = try change(at, true, pool, |mut tx: WriteTx| -> Result<bool, Bad> {
+        try tx_create_table(mut tx, path, fields, defaults, mode.replace, mode.if_not_exists, initial_files, pool)
+    })
     match move done {
-        .Ok(id) => id
+        // Without a change the table was there already.
+        .Ok(is_made) => if !is_made && written.len() > 0 { pool.remove_all(written) ?? () }
         .Err(e) => {
             forget_files(e, written, pool)
             fail told_at(shown, .None, move e)
@@ -1254,7 +1256,7 @@ priv fn tx_create_table(
     if_not_exists: bool,
     initial_files: Vec<NewDataFile>,
     pool: objstore.Pool,
-) -> (bool, i64) needs { objstore.Host } fails { Bad } {
+) -> bool needs { objstore.Host } fails { Bad } {
     if path.len() < 2 { fail corrupt("table path needs schema and table name") }
     let schemas: Vec<Named> = tx_live_schemas(mut tx, pool)?
     let .Some(sc) = schema_at(schemas, path[0..path.len() - 1]) else {
@@ -1263,7 +1265,7 @@ priv fn tx_create_table(
     let tname: str = path[path.len() - 1].clone()
     let existing: Option<Named> = child_of(tx_live_tables(mut tx, sc.id, pool)?, .Some(sc.id), tname)
     if existing is .Some(old) {
-        if if_not_exists && !replace { return (false, old.id) }
+        if if_not_exists && !replace { return false }
         if !replace { fail .Refused { what: "table ${std.text.join(path, ".")} already exists" } }
     }
     let flat: Vec<FlatCol> = []
@@ -1295,19 +1297,13 @@ priv fn tx_create_table(
         tx_recompute_table_stats(mut tx, tid, pool)?
         tx_merge_column_stats(mut tx, tid, initial_files, false, pool)?
     }
-    (true, tid)
+    true
 }
 
 /// Drops a table from the DuckLake catalog.
 pub fn drop_table(at: scan.SourceCall, path: Vec<str>, if_exists: bool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
-    let place: Place = place_of_url(at.url)?
-    let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, false, pool) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<bool, Bad> = try tx_drop_table(mut tx, path, if_exists, pool)
-    match move res {
-        .Ok(changed) => if changed { tx_commit(move tx, pool) catch { e => fail told_at(shown, .None, move e) } } else { tx_rollback(move tx) }
-        .Err(e) => { tx_rollback(move tx); fail told_at(shown, .None, move e) }
-    }
+    let shown: str = shown_place(place_of_url(at.url)?)
+    let _ = change(at, false, pool, |mut tx: WriteTx| -> Result<bool, Bad> { try tx_drop_table(mut tx, path, if_exists, pool) }) catch { e => fail told_at(shown, .None, move e) }
 }
 
 priv fn tx_drop_table(mut tx: WriteTx, path: Vec<str>, if_exists: bool, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
@@ -1334,14 +1330,8 @@ priv fn tx_drop_table(mut tx: WriteTx, path: Vec<str>, if_exists: bool, pool: ob
 
 /// Applies one or more `ALTER TABLE` operations atomically in one DuckLake snapshot.
 pub fn alter_table(at: scan.SourceCall, path: Vec<str>, ops: Vec<AlterOp>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
-    let place: Place = place_of_url(at.url)?
-    let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, false, pool) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<(), Bad> = try tx_alter_table(mut tx, path, ops, pool)
-    match move res {
-        .Ok(_) => tx_commit(move tx, pool) catch { e => fail told_at(shown, .None, move e) }
-        .Err(e) => { tx_rollback(move tx); fail told_at(shown, .None, move e) }
-    }
+    let shown: str = shown_place(place_of_url(at.url)?)
+    let _ = change(at, false, pool, |mut tx: WriteTx| -> Result<bool, Bad> { try { tx_alter_table(mut tx, path, ops, pool)?; true } }) catch { e => fail told_at(shown, .None, move e) }
 }
 
 priv fn tx_alter_table(mut tx: WriteTx, path: Vec<str>, ops: Vec<AlterOp>, pool: objstore.Pool) needs { objstore.Host } fails { Bad } {
@@ -1491,14 +1481,8 @@ priv fn collect_descendants(live: Vec<DlColumn>, root_id: i32) -> Vec<i64> {
 
 /// Creates (or replaces) a view in the DuckLake catalog.
 pub fn create_view(at: scan.SourceCall, path: Vec<str>, sql_text: str, aliases: Vec<str>, mode: CreateMode, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
-    let place: Place = place_of_url(at.url)?
-    let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, true, pool) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<bool, Bad> = try tx_create_view(mut tx, path, sql_text, aliases, mode.replace, mode.if_not_exists, pool)
-    match move res {
-        .Ok(changed) => if changed { tx_commit(move tx, pool) catch { e => fail told_at(shown, .None, move e) } } else { tx_rollback(move tx) }
-        .Err(e) => { tx_rollback(move tx); fail told_at(shown, .None, move e) }
-    }
+    let shown: str = shown_place(place_of_url(at.url)?)
+    let _ = change(at, true, pool, |mut tx: WriteTx| -> Result<bool, Bad> { try tx_create_view(mut tx, path, sql_text, aliases, mode.replace, mode.if_not_exists, pool) }) catch { e => fail told_at(shown, .None, move e) }
 }
 
 priv fn tx_create_view(mut tx: WriteTx, path: Vec<str>, sql_text: str, aliases: Vec<str>, replace: bool, if_not_exists: bool, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
@@ -1532,14 +1516,8 @@ priv fn tx_create_view(mut tx: WriteTx, path: Vec<str>, sql_text: str, aliases: 
 
 /// Drops a view from the DuckLake catalog.
 pub fn drop_view(at: scan.SourceCall, path: Vec<str>, if_exists: bool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
-    let place: Place = place_of_url(at.url)?
-    let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, false, pool) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<bool, Bad> = try tx_drop_view(mut tx, path, if_exists, pool)
-    match move res {
-        .Ok(changed) => if changed { tx_commit(move tx, pool) catch { e => fail told_at(shown, .None, move e) } } else { tx_rollback(move tx) }
-        .Err(e) => { tx_rollback(move tx); fail told_at(shown, .None, move e) }
-    }
+    let shown: str = shown_place(place_of_url(at.url)?)
+    let _ = change(at, false, pool, |mut tx: WriteTx| -> Result<bool, Bad> { try tx_drop_view(mut tx, path, if_exists, pool) }) catch { e => fail told_at(shown, .None, move e) }
 }
 
 priv fn tx_drop_view(mut tx: WriteTx, path: Vec<str>, if_exists: bool, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
@@ -1570,14 +1548,8 @@ priv fn tx_drop_view(mut tx: WriteTx, path: Vec<str>, if_exists: bool, pool: obj
 
 /// Renames a view in the DuckLake catalog.
 pub fn rename_view(at: scan.SourceCall, path: Vec<str>, to: str, if_exists: bool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
-    let place: Place = place_of_url(at.url)?
-    let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, false, pool) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<bool, Bad> = try tx_rename_view(mut tx, path, to, if_exists, pool)
-    match move res {
-        .Ok(changed) => if changed { tx_commit(move tx, pool) catch { e => fail told_at(shown, .None, move e) } } else { tx_rollback(move tx) }
-        .Err(e) => { tx_rollback(move tx); fail told_at(shown, .None, move e) }
-    }
+    let shown: str = shown_place(place_of_url(at.url)?)
+    let _ = change(at, false, pool, |mut tx: WriteTx| -> Result<bool, Bad> { try tx_rename_view(mut tx, path, to, if_exists, pool) }) catch { e => fail told_at(shown, .None, move e) }
 }
 
 priv fn tx_rename_view(mut tx: WriteTx, path: Vec<str>, to: str, if_exists: bool, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
@@ -1617,17 +1589,8 @@ priv fn tx_rename_view(mut tx: WriteTx, path: Vec<str>, to: str, if_exists: bool
 
 /// Sets or clears a comment on a DuckLake view (returns false if no such view exists).
 pub fn comment_view(at: scan.SourceCall, path: Vec<str>, comment: Option<str>, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
-    let place: Place = place_of_url(at.url)?
-    let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, false, pool) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<bool, Bad> = try tx_comment_view(mut tx, path, comment, pool)
-    match move res {
-        .Ok(found) => {
-            if found { tx_commit(move tx, pool) catch { e => fail told_at(shown, .None, move e) } } else { tx_rollback(move tx) }
-            found
-        }
-        .Err(e) => { tx_rollback(move tx); fail told_at(shown, .None, move e) }
-    }
+    let shown: str = shown_place(place_of_url(at.url)?)
+    change(at, false, pool, |mut tx: WriteTx| -> Result<bool, Bad> { try tx_comment_view(mut tx, path, comment, pool) }) catch { e => fail told_at(shown, .None, move e) }
 }
 
 priv fn tx_comment_view(mut tx: WriteTx, path: Vec<str>, comment: Option<str>, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
@@ -1663,33 +1626,23 @@ priv fn forget_files(e: Bad, written: Vec<str>, pool: objstore.Pool) needs { std
 /// changed since, or if the commit takes rows away, any of its files or rows: the statement has to run again.
 pub fn commit_dml(at: scan.SourceCall, path: Vec<str>, seen: WriteTarget, commit: DmlCommit, written: Vec<str>, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
     let shown: str = shown_place(place_of_url(at.url)?)
-    let until: u64 = std.sys.Clock.now() + LOCK_NS
-    loop {
-        let done: Result<bool, Bad> = try commit_once(at, path, seen, commit, pool)
-        match move done {
-            .Ok(is_done) => {
-                if !is_done && written.len() > 0 { pool.remove_all(written) ?? () }
-                return is_done
-            }
-            .Err(e) => {
-                // The files are as good for the next snapshot.
-                if e is .Raced { .. } && std.sys.Clock.now() < until && !pool.stopped() { continue }
-                forget_files(e, written, pool)
-                fail told_at(shown, .None, move e)
-            }
+    let done: Result<bool, Bad> = try change(at, false, pool, |mut tx: WriteTx| -> Result<bool, Bad> {
+        try {
+            let same: bool = is_unchanged(mut tx, path, seen, commit, pool)?
+            if same { tx_commit_dml(mut tx, commit, pool)? }
+            same
+        }
+    })
+    match move done {
+        .Ok(is_done) => {
+            if !is_done && written.len() > 0 { pool.remove_all(written) ?? () }
+            is_done
+        }
+        .Err(e) => {
+            forget_files(e, written, pool)
+            fail told_at(shown, .None, move e)
         }
     }
-}
-
-priv fn commit_once(at: scan.SourceCall, path: Vec<str>, seen: WriteTarget, commit: DmlCommit, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Bad } {
-    let tx: WriteTx = open_write_tx(at, false, pool)?
-    let res: Result<bool, Bad> = try {
-        let same: bool = is_unchanged(mut tx, path, seen, commit, pool)?
-        if same { tx_commit_dml(mut tx, commit, pool)? }
-        same
-    }
-    if res is .Ok(true) { tx_commit(move tx, pool)? } else { tx_rollback(move tx) }
-    res?
 }
 
 priv fn is_unchanged(mut tx: WriteTx, path: Vec<str>, seen: WriteTarget, c: DmlCommit, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
