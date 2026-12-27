@@ -196,6 +196,7 @@ sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/new_texts.py 1 100
 sql-compare/held_texts.py 1 60
+sql-compare/unread_texts.py 1 120
 sql-compare/carried_texts.py 1 1
 sql-compare/groups_of_groups.py 1 6
 sql-compare/near_unique.py 1 30
