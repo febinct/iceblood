@@ -1,0 +1,72 @@
+/// Tests for unread text columns and shared-scan joining in `serve_too`.
+namespace exec
+
+priv fn text_col(measured: bool, in_bytes: bool, unread: bool) -> scan.ScanSpec {
+    scan.ScanSpec { columns: [scan.Column { field_id: 1, name: "s", kind: .Str, measured: measured, in_bytes: in_bytes, unread: unread }], ranges: [] }
+}
+
+test "serve_too joins unread text columns with measured and full-text readers" {
+    // (first_reads, (m1, b1, u1), (m2, b2, u2)) -> expected (m, b, u)
+    let cases: Vec<(bool, (bool, bool, bool), (bool, bool, bool), (bool, bool, bool))> = [
+        (true, (false, false, true), (false, false, true), (false, false, true)),
+        (true, (false, false, true), (true, false, false), (true, false, false)),
+        (true, (true, false, false), (false, false, true), (true, false, false)),
+        (true, (false, false, true), (true, true, false), (true, true, false)),
+        (true, (true, true, false), (false, false, true), (true, true, false)),
+        (true, (false, false, true), (false, false, false), (false, false, false)),
+        (true, (false, false, false), (false, false, true), (false, false, false)),
+        (false, (false, false, false), (false, false, true), (false, false, true)),
+    ]
+    for (reads, first, second, want) in cases {
+        let into: scan.ScanSpec = text_col(first.0, first.1, first.2)
+        let seen: Vec<bool> = [reads]
+        serve_too(mut into, mut seen, text_col(second.0, second.1, second.2), [.Some(1)])
+        assert (into.columns[0].measured, into.columns[0].in_bytes, into.columns[0].unread) == want
+    }
+}
+
+test "only_measured classifies presence-only, length, byte-length, and full-text pipelines" {
+    let col = Ex.col(1, .Text)
+    let empty = Ex.word(.Text, "")
+    let neq_empty = Ex { op: .NotEq, typ: .Bool, args: [col.clone(), empty.clone()] }
+    let eq_empty_rev = Ex { op: .Eq, typ: .Bool, args: [empty.clone(), col.clone()] }
+    let is_null = Ex { op: .IsNull, typ: .Bool, args: [col.clone()] }
+    let len_chars = Ex { op: .Call(.Length), typ: .Int, args: [col.clone()] }
+    let len_bytes = Ex { op: .Call(.Word(.ByteCount)), typ: .Int, args: [col.clone()] }
+    let agg_count_star = Finish.Aggregate { keys: [2], aggs: [Agg { id: 3, kind: .Count, arg: [], distinct: false, filter: [] }], sets: [], grouping: [] }
+    let agg_count_col = Finish.Aggregate { keys: [2], aggs: [Agg { id: 3, kind: .Count, arg: [col.clone()], distinct: false, filter: [] }], sets: [], grouping: [] }
+    let agg_count_dist = Finish.Aggregate { keys: [2], aggs: [Agg { id: 3, kind: .Count, arg: [col.clone()], distinct: true, filter: [] }], sets: [], grouping: [] }
+    let agg_group_col = Finish.Aggregate { keys: [1], aggs: [Agg { id: 3, kind: .Count, arg: [], distinct: false, filter: [] }], sets: [], grouping: [] }
+
+    let p_neq = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }], finish: agg_count_star.clone() }
+    assert only_measured(p_neq, 1) == .Some(.Unread)
+
+    let p_rev = Pipeline { source: .One, steps: [.Filter { all: [eq_empty_rev] }], finish: .Collect { ids: [2] } }
+    assert only_measured(p_rev, 1) == .Some(.Unread)
+
+    let p_or_null = Pipeline { source: .One, steps: [.Filter { all: [Ex { op: .Or, typ: .Bool, args: [is_null, neq_empty.clone()] }] }], finish: agg_count_col }
+    assert only_measured(p_or_null, 1) == .Some(.Unread)
+
+    let p_dist = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }], finish: agg_count_dist }
+    assert only_measured(p_dist, 1) == .None
+
+    let p_group = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }], finish: agg_group_col }
+    assert only_measured(p_group, 1) == .None
+
+    let p_collect_col = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }], finish: .Collect { ids: [1, 2] } }
+    assert only_measured(p_collect_col, 1) == .None
+
+    let p_len = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }, .Compute { items: [(4, len_chars.clone())] }], finish: agg_count_star.clone() }
+    assert only_measured(p_len, 1) == .Some(.Chars)
+
+    let p_bytes = Pipeline { source: .One, steps: [.Filter { all: [neq_empty.clone()] }, .Compute { items: [(4, len_bytes.clone())] }], finish: agg_count_star.clone() }
+    assert only_measured(p_bytes, 1) == .Some(.Bytes)
+
+    let p_both = Pipeline { source: .One, steps: [.Compute { items: [(4, len_chars), (5, len_bytes)] }], finish: agg_count_star.clone() }
+    assert only_measured(p_both, 1) == .None
+
+    let blob_col = Ex.col(1, .Blob)
+    let blob_empty = Ex.word(.Blob, "")
+    let p_blob = Pipeline { source: .One, steps: [.Filter { all: [Ex { op: .NotEq, typ: .Bool, args: [blob_col, blob_empty] }] }], finish: agg_count_star }
+    assert only_measured(p_blob, 1) == .Some(.Unread)
+}

@@ -1,0 +1,159 @@
+/// Tests for reading text columns without storing their strings.
+namespace parquet
+
+priv fn push_len_str(mut buf: Vec<u8>, s: [u8]) {
+    buf.push_u32_le(s.len().to_u32())
+    buf.push_bytes(s)
+}
+
+priv fn make_plain_chunk(rows: [Option<Vec<u8>>]) -> Vec<u8> fails { Error } {
+    let p = PageMaker.new(1, 0)
+    p.rows = rows.len()
+    for r in rows {
+        if r is .Some(b) {
+            p.defs.push(1)
+            p.there += 1
+            push_len_str(mut p.plain, b)
+        } else {
+            p.defs.push(0)
+        }
+    }
+    let out: Vec<u8> = []
+    p.write(mut out)?
+    out
+}
+
+priv fn make_mixed_chunk(dict: [Vec<u8>], dict_rows: [Option<u32>], plain_rows: [Option<Vec<u8>>]) -> Vec<u8> fails { Error } {
+    let dplain: Vec<u8> = []
+    for d in dict { push_len_str(mut dplain, d) }
+    let out: Vec<u8> = []
+    push_dictionary(dict.len(), dplain, mut out)?
+    let p1 = PageMaker.new(1, 0)
+    p1.rows = dict_rows.len()
+    p1.dictionary = .Some(dict.len())
+    for r in dict_rows {
+        if r is .Some(code) {
+            p1.defs.push(1)
+            p1.there += 1
+            p1.codes.push(code)
+        } else {
+            p1.defs.push(0)
+        }
+    }
+    p1.write(mut out)?
+    let p2 = PageMaker.new(1, 0)
+    p2.rows = plain_rows.len()
+    for r in plain_rows {
+        if r is .Some(b) {
+            p2.defs.push(1)
+            p2.there += 1
+            push_len_str(mut p2.plain, b)
+        } else {
+            p2.defs.push(0)
+        }
+    }
+    p2.write(mut out)?
+    out
+}
+
+test "cursor_read_unread maps passing strings to stand-ins without copying texts" {
+    let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    let long_text: Vec<u8> = Vec.filled<u8>(5000, 'z')
+    let empty_bytes: Vec<u8> = []
+    let rows: Vec<Option<Vec<u8>>> = [
+        .Some(empty_bytes.clone()),
+        .None,
+        .Some(b"hello".to_vec()),
+        .Some(b"ab_hit".to_vec()),
+        .Some(long_text.clone()),
+        .Some(empty_bytes.clone()),
+        .Some(b"ab".to_vec()),
+        .None,
+    ]
+    let chunk: Vec<u8> = make_plain_chunk(rows)?
+    let cs = ChunkSpec { codec: .Uncompressed, phys_type: .ByteArray, optional: true, rows: rows.len() }
+    let src = Source { bytes: chunk, kept: kept }
+    let sel: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    sel_all(rows.len(), mut sel)
+
+    // 1. Presence only (filled = false): "" -> empty stand-in, non-empty -> one stand-in, null -> NULL_ID.
+    {
+        let cur = cursor_open(chunk, cs, 0, chunk.len())?
+        let names = StrTable.new()
+        names.loose = true
+        let out: Vec<u32> = Vec.filled<u32>(rows.len(), 0)
+        cursor_read_unread(mut cur, src, rows.len(), mut names, mut out, sel, [], .None, false, .None)?
+        assert names.len() == 2
+        for i in 0..rows.len() {
+            match rows[i] {
+                .None => { assert out[i] == NULL_ID }
+                .Some(b) if b.len() == 0 => { assert out[i] < NULL_ID && names.at(out[i].to_u64()).len() == 0 }
+                .Some(_) => { assert out[i] < NULL_ID && names.at(out[i].to_u64()).len() > 0 }
+            }
+        }
+    }
+
+    // 2. Non-empty filter (TextTest for x <> ''): only non-empty non-null rows pass, 1 entry in StrTable.
+    {
+        let cur = cursor_open(chunk, cs, 0, chunk.len())?
+        cursor_set_test(mut cur, TextTest.within([TextSpan { lo: [0u8], end: .None }]))
+        let names = StrTable.new()
+        names.loose = true
+        let out: Vec<u32> = Vec.filled<u32>(rows.len(), 0)
+        cursor_read_unread(mut cur, src, rows.len(), mut names, mut out, sel, [], .None, true, .None)?
+        assert names.len() == 1
+        for i in 0..rows.len() {
+            match rows[i] {
+                .None => { assert out[i] == NULL_ID }
+                .Some(b) if b.len() == 0 => { assert out[i] == NO_ID }
+                .Some(_) => { assert out[i] < NULL_ID && names.at(out[i].to_u64()).len() > 0 }
+            }
+        }
+    }
+
+    // 3. Prefix filter (LIKE 'ab%'): only "ab_hit" and "ab" pass, still 1 entry in StrTable.
+    {
+        let cur = cursor_open(chunk, cs, 0, chunk.len())?
+        cursor_set_test(mut cur, TextTest.within([TextSpan { lo: b"ab".to_vec(), end: .Some(b"ac".to_vec()) }]))
+        let names = StrTable.new()
+        names.loose = true
+        let out: Vec<u32> = Vec.filled<u32>(rows.len(), 0)
+        cursor_read_unread(mut cur, src, rows.len(), mut names, mut out, sel, [], .None, false, .None)?
+        assert names.len() == 1
+        for i in 0..rows.len() {
+            let ok: bool = i == 3 || i == 6
+            if rows[i] is .None { assert out[i] == NULL_ID } else if ok { assert out[i] < NULL_ID } else { assert out[i] == NO_ID }
+        }
+    }
+}
+
+test "cursor_read_unread handles mixed dictionary and plain pages" {
+    let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    let empty_bytes: Vec<u8> = []
+    let dict: Vec<Vec<u8>> = [empty_bytes.clone(), b"alpha".to_vec(), b"beta".to_vec()]
+    let dict_rows: Vec<Option<u32>> = [.Some(0), .Some(1), .None, .Some(2), .Some(0)]
+    let plain_rows: Vec<Option<Vec<u8>>> = [.Some(empty_bytes.clone()), .Some(b"gamma".to_vec()), .None, .Some(b"alpha".to_vec())]
+    let total: u64 = dict_rows.len() + plain_rows.len()
+    let chunk: Vec<u8> = make_mixed_chunk(dict, dict_rows, plain_rows)?
+    let cs = ChunkSpec { codec: .Uncompressed, phys_type: .ByteArray, optional: true, rows: total }
+    let src = Source { bytes: chunk, kept: kept }
+    let sel: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    sel_all(total, mut sel)
+
+    let cur = cursor_open(chunk, cs, 0, chunk.len())?
+    cursor_set_test(mut cur, TextTest.within([TextSpan { lo: [0u8], end: .None }]))
+    let names = StrTable.new()
+    names.loose = true
+    let out: Vec<u32> = Vec.filled<u32>(total, 0)
+    cursor_read_unread(mut cur, src, total, mut names, mut out, sel, [], .None, true, .None)?
+    assert names.len() == 1
+    let expected_pass: Vec<bool> = [false, true, false, true, false, false, true, false, true]
+    let expected_null: Vec<bool> = [false, false, true, false, false, false, false, true, false]
+    for i in 0..total {
+        if expected_null[i] { assert out[i] == NULL_ID } else if expected_pass[i] { assert out[i] < NULL_ID } else { assert out[i] == NO_ID }
+    }
+}
