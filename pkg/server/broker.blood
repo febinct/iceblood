@@ -84,13 +84,22 @@ priv struct Eater {
 /// What a query may hold for a while without coming near `aim`, from which on it spills: see [[objstore.Pool.aim_at]].
 priv fn room_in(aim: u64) -> u64 { aim / 10 * 7 }
 
+/// Lowest private memory aim that [[broke_up]] tells a running engine when the machine is short of memory.
+priv const MIN_AIM: u64 = 64_000_000
+
+/// What `x` currently counts for in `used`: its kept part during startup never exceeds its current aim.
+priv fn eater_used(x: Eater, now: u64) -> u64 {
+    std.num.max(std.num.min(x.held, x.aim), if now < x.began + KEPT_NS { std.num.min(x.part, x.aim) } else { 0 })
+}
+
 /// Changes what queries may hold at `now`. `all` are those that run, the oldest first, and `budget` is what they may hold together, `kept` of it by
-/// engines that rest. Returns whether there is too little.
-priv fn broke_up(mut all: Vec<Eater>, budget: u64, kept: u64, now: u64) -> bool {
+/// engines that rest. When `budget` itself falls below what queries started with (shared cache growth, other processes, or PSI stalls), aims are
+/// lowered below `part` down to `floor` so queries spill before the machine runs out of memory. Returns whether there is too little.
+priv fn broke_up(mut all: Vec<Eater>, budget: u64, kept: u64, now: u64, floor: u64 = 0) -> bool {
     let spare: u64 = budget / SPARE_PART
     // What there will be once all have come down to what they may hold.
     let used: u64 = kept
-    for x in all { used += std.num.max(std.num.min(x.held, x.aim), if now < x.began + KEPT_NS { x.part } else { 0 }) }
+    for x in all { used += eater_used(x, now) }
     let over: u64 = std.u64.saturating_sub(used + spare, budget)
     if over > 0 {
         for i in 0..all.len() {
@@ -100,6 +109,20 @@ priv fn broke_up(mut all: Vec<Eater>, budget: u64, kept: u64, now: u64) -> bool 
             all[k].aim = x.part
             all[k].rests_until = now + REST_AFTER_NS
             over = std.u64.saturating_sub(over, std.u64.saturating_sub(now_has, x.part))
+        }
+        if over > 0 {
+            for i in 0..all.len() {
+                let k: u64 = all.len() - 1 - i
+                let x: Eater = all[k]
+                if over == 0 || x.aim <= floor { continue }
+                let now_used: u64 = eater_used(x, now)
+                let cut: u64 = std.num.max(over, x.aim / 16)
+                let target: u64 = std.num.max(std.u64.saturating_sub(std.num.min(now_used, x.aim), cut), floor)
+                if target >= x.aim { continue }
+                all[k].aim = target
+                all[k].rests_until = now + REST_AFTER_NS
+                over = std.u64.saturating_sub(over, std.u64.saturating_sub(now_used, target))
+            }
         }
         return true
     }
@@ -117,57 +140,81 @@ priv fn broke_up(mut all: Vec<Eater>, budget: u64, kept: u64, now: u64) -> bool 
     false
 }
 
+/// Caps `configured` by what the machine actually has left for engines' resident memory while keeping `all / SHORT` available.
+/// When free swap is at least `all / SHORT`, other processes' cold anonymous pages can move to swap, so the cap never drops
+/// below half of physical memory (`all / 2`); without free swap, the cap tracks available memory directly to avoid OOM kills.
+priv fn machine_budget(configured: u64, resident: u64, strain: objstore.Strain, swap: u64 = 0) -> u64 {
+    match strain {
+        .Left { bytes, all } => {
+            let keep: u64 = all / SHORT
+            let avail: u64 = std.u64.saturating_sub(std.u64.saturating_add(bytes, resident), keep)
+            let cap: u64 = if swap >= keep { std.num.max(avail, all / 2) } else { avail }
+            std.num.min(configured, cap)
+        }
+        _ => configured,
+    }
+}
+
 /// Does that until `stop` is closed.
-priv fn broke(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+priv fn broke(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, objstore.Memory } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
     let d: Desk = open_desk(move poller)
     let shared: objstore.Disk = objstore.Disk.shared_memory(s.cfg.shared, s.cfg.shared_bytes, "")
+    let group: Option<objstore.MemoryGroup> = objstore.memory_group()
+    let has_shared: bool = s.cfg.shared.len() > 0
     let (busy, top): (bool, Ceiling) = (false, Ceiling {})
     while std.sync.Channel.recv_timeout(stop, if busy { BROKE_NS } else { DOZE_NS }) is .Err(.Timeout) {
         busy = s.fleet.with(|mut f: Fleet| -> bool { f.is_busy() })
         if !busy { continue }
-        let in_cache: u64 = if s.cfg.shared.len() > 0 { shared.look() } else { 0 }
-        let budget: u64 = std.u64.saturating_sub(s.cfg.divided + (s.cfg.cache ?? 0), in_cache)
-        let (now, held, out): (u64, u64, u64) = (std.sys.Clock.now(), s.fleet.with(|mut f: Fleet| -> u64 { f.held() }), objstore.stalled_us())
+        let in_cache: u64 = if has_shared { shared.look() } else { 0 }
+        let configured: u64 = std.u64.saturating_sub(s.cfg.divided + (s.cfg.cache ?? 0), in_cache)
+        let (held, resident): (u64, u64) = s.fleet.with(|mut f: Fleet| -> (u64, u64) { f.held_and_resident() })
+        let budget: u64 = machine_budget(configured, resident, objstore.Memory.strain(group), free_swap())
+        let (now, out): (u64, u64) = (std.sys.Clock.now(), objstore.stalled_us())
         top = top.next(budget, held, out, now)
-        for (at, bytes) in s.fleet.with(|mut f: Fleet| -> Vec<(Seat, u64)> { f.divide_again(top.bytes, now) }) { tell(mut d, s, at, bytes) }
+        for (at, bytes) in s.fleet.with(|mut f: Fleet| -> Vec<(Seat, u64)> { f.divide_again(top.bytes, now, has_shared) }) { tell(mut d, s, at, bytes) }
     }
     shared.close()
     close_desk(move d)
 }
 
-/// Private memory of all engines.
-priv fn Fleet.held(f: Fleet) -> u64 needs { std.sys.Fs } {
-    let n: u64 = 0
-    for k in 0..f.engines.len_linear() { if f.engines[k].child is .Some(c) { n += objstore.owned_memory(c.pid()) } }
-    n
+/// Private memory of all engines, including swap (`owned_memory`) and resident only (`own_memory`).
+priv fn Fleet.held_and_resident(f: Fleet) -> (u64, u64) needs { std.sys.Fs } {
+    let (owned, resident): (u64, u64) = (0, 0)
+    for k in 0..f.engines.len_linear() {
+        if f.engines[k].child is .Some(c) {
+            let pid: u32 = c.pid()
+            owned += objstore.owned_memory(pid)
+            resident += objstore.own_memory(pid)
+        }
+    }
+    (owned, resident)
 }
 
-/// Looks at what all engines hold. Returns what to tell which: how much its query may hold beside its cache, or 0 to give back what it doesn't
-/// use.
-fn Fleet.divide_again(mut f: Fleet, budget: u64, now: u64) -> Vec<(Seat, u64)> needs { std.sys.Fs } {
+/// Looks at what all engines hold. Returns what to tell which: the total private memory its query may hold, or 0 to give back what an idle engine
+/// doesn't use.
+fn Fleet.divide_again(mut f: Fleet, budget: u64, now: u64, shared: bool = false) -> Vec<(Seat, u64)> needs { std.sys.Fs } {
     let (all, idle, kept): (Vec<Eater>, Vec<Seat>, u64) = ([], [], 0)
     for k in 0..f.engines.len_linear() {
         let .Some(c) = f.engines[k].child else { continue }
         let (b, y, at, held): (Berth, Scope, Seat, u64) = (f.berths[k], f.scopes[k], Seat { engine: k, life: f.berths[k].life }, objstore.owned_memory(c.pid()))
-        if b.busy && y.most > 0 { all.push(Eater { at: at, held: held, part: b.cache + b.memory, aim: b.cache + y.aim, most: b.cache + y.most, began: b.began_ns, rests_until: y.rests_until }) } else {
+        if b.busy && y.most > 0 { all.push(Eater { at: at, held: held, part: own_cache(b.cache, shared) + b.memory, aim: y.aim, most: y.most, began: b.began_ns, rests_until: y.rests_until }) } else {
             kept += held
             if !b.busy && b.phase is .Up && !y.asked && held > 2 * IDLE_KEEPS { idle.push(at) }
         }
     }
     all.sort_by_key { x => x.began }
     let was: Vec<Eater> = all.clone()
-    let short: bool = broke_up(mut all, budget, kept, now)
+    let short: bool = broke_up(mut all, budget, kept, now, MIN_AIM)
     let out: Vec<(Seat, u64)> = []
     let used: u64 = kept
     for i in 0..all.len() {
         let x: Eater = all[i]
         used += x.held
         if x.aim == was[i].aim { continue }
-        let aim: u64 = x.aim - f.berths[x.at.engine].cache
-        f.scopes[x.at.engine].aim = aim
+        f.scopes[x.at.engine].aim = x.aim
         f.scopes[x.at.engine].rests_until = x.rests_until
-        out.push((x.at, aim))
+        out.push((x.at, x.aim))
     }
     f.room = std.u64.saturating_sub(budget, used)
     if short || f.room < budget / 4 { for at in idle {
@@ -244,4 +291,22 @@ test "what is held never settles above the budget, whatever queries want" {
         worst = std.num.max(worst, sum)
     }
     assert worst < budget && worst > budget / 2
+}
+
+test "when the machine leaves less than queries started with, aims drop below part down to the floor" {
+    let s: u64 = 1_000_000_000
+    let all: Vec<Eater> = [of(0, 800, 1500)]
+    // Budget 600 (spare 37) is below part 1000: aim drops below part so the query spills.
+    assert broke_up(mut all, 600, 0, 9 * s, 64)
+    assert all[0].aim < 600 && all[0].aim >= 64
+    // Once lowered to fit, the next sample is stable while the engine spills.
+    let target: u64 = all[0].aim
+    assert !broke_up(mut all, 600, 0, 9 * s, 64) && all[0].aim == target
+    // Machine headroom caps the configured budget when other processes take RAM, not on large machines.
+    assert machine_budget(3200, 1000, .Left { bytes: 600, all: 4000 }, 0) == 1200
+    // With free swap >= all / SHORT, the cap does not starve engines below half of RAM.
+    assert machine_budget(3200, 300, .Left { bytes: 300, all: 4000 }, 0) == 200
+    assert machine_budget(3200, 300, .Left { bytes: 300, all: 4000 }, 2000) == 2000
+    assert machine_budget(1500, 300, .Left { bytes: 300, all: 4000 }, 2000) == 1500
+    assert machine_budget(25_600, 4000, .Left { bytes: 27_000, all: 32_000 }, 0) == 25_600
 }
