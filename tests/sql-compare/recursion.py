@@ -1,6 +1,7 @@
 """recursion.py BIN SEED N: random recursive queries whose steps make 1 to 10,000 rows, grow and shrink across 4,096 rows,
 build growing texts, nulls, decimals and hugeints, raise late errors, stop at LIMIT/WHERE, nest inside subqueries or outer
-recursions, join small tables, and run up to 3,000 turns, compared against DuckDB."""
+recursions, join small tables, run up to 3,000 turns, and run a third with a small --memory limit that forces spilling,
+compared against DuckDB."""
 import random,subprocess,sys,csv,io,duckdb,tempfile
 from concurrent.futures import ThreadPoolExecutor
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect(); D=tempfile.TemporaryDirectory(); F=f'{D.name}/g.parquet'
@@ -11,6 +12,38 @@ T=["t","left(t||i,8)","t||'x'","if(i%4=1,null,t)","coalesce(t,'none')","upper(t)
 M=['m','m+1.25','round(m,1)','if(x>3,m,null)','coalesce(m,0.5)','abs(m-i)']
 Y=['y*1.5','y+x','sqrt(abs(y))','if(i%5=0,null,y)','coalesce(y,1)','y/2']
 def num(e): return f'({e})::bigint'
+def gen_spill():
+    kind=R.randrange(5)
+    if kind==0:
+        # Multi-row integer recursion exceeding 1-2 MB across turns.
+        rows=R.choice([500,1000,2000,3500]); turns=R.choice([120,200,350])
+        return (f"with recursive r(i,n,k) as (select 0::bigint, i::bigint, (i*3%97)::bigint from range({rows}) q(i) "
+                f"union all select i+1, n+1, (k+i)%997 from r where i<{turns}) "
+                f"select count(*), sum(n), sum(k), min(n), max(n) from r")
+    if kind==1:
+        # Single-row growing text recursion whose shared dictionary crosses 1-2 MB.
+        turns=R.choice([1500,2000,2500]); step=R.choice(["s||'x'","s||chr((97+(i%26))::int)","case when i%50=0 then null else coalesce(s,'a')||'ab' end"])
+        return (f"with recursive r(i,s) as (select 0::bigint, 'a'::varchar union all select i+1, {step} from r where i<{turns}) "
+                f"select count(*), sum(length(s)), max(length(s)) from r")
+    if kind==2:
+        # Multi-row text + hugeint recursion with nulls crossing 1-2 MB.
+        rows=R.choice([200,500,1200]); turns=R.choice([80,140,220])
+        return (f"with recursive r(i,h,s) as (select 0::bigint, (5000000000000000000+i)::hugeint, 't'||(i%19) from range({rows}) q(i) "
+                f"union all select i+1, case when i%7=0 then null else coalesce(h,1::hugeint)+1000000000000000000::hugeint end, "
+                f"case when i%11=0 then null else left(coalesce(s,'')||'z', 40) end from r where i<{turns}) "
+                f"select count(*), count(h), max(h), sum(length(s)) from r")
+    if kind==3:
+        # Grow past BATCH (4096) and shrink back while spilling under small --memory.
+        start=R.choice([5000,6000]); turns=R.choice([60,100])
+        return (f"with recursive r(i,x,s) as (select 0::bigint, i::bigint, 'p'||(i%31) from range({start}) q(i) "
+                f"union all select i+1, x+1, case when i<20 then s||'a' else left(s,16) end from r where (i=0 and x<5000) or (i=1 and x<1500) or (i>1 and i<{turns})) "
+                f"select count(*), sum(x), sum(length(s)) from r")
+    # Inner join with settled table crossing 1-2 MB.
+    seed_n=R.choice([400,800,1500]); turns=R.choice([80,140])
+    return (f"with recursive r(i,x,t,m) as (select 0::bigint, (i*5%400)::bigint, 'r'||i, 1.0::decimal(18,2) from range({seed_n}) q(i) "
+            f"union all select r.i+1, g.id::bigint, coalesce(g.s,r.t), (r.m+coalesce(g.d,0))::decimal(18,2) "
+            f"from r join '{F}' g on g.id=(r.x*7+r.i)%400 where r.i<{turns}) "
+            f"select count(*), sum(x), min(t), max(t), sum(m) from r")
 def gen():
     mode=R.randrange(12)
     if mode==5:
@@ -75,16 +108,24 @@ def norm(v):
     if v is None or v in ('NULL',''): return 'NULL'
     try: x='%.7g'%float(v); return '0' if x=='-0' else x
     except (ValueError,TypeError): return str(v)
-def run(q): return subprocess.run([B,'--no-init','--workers',str(1+len(q)%3),q],capture_output=True,text=True,timeout=60)
+def run(item):
+    q,mem=item
+    cmd=[B,'--no-init','--workers',str(1+len(q)%3)]
+    if mem is not None: cmd+=['--memory',str(mem)]
+    cmd.append(q)
+    return subprocess.run(cmd,capture_output=True,text=True,timeout=60)
 Q=[]; both=0
-for _ in range(N):
-    q=gen()
-    try: Q.append((q,sorted([norm(v) for v in x] for x in c.execute(q).fetchall())))
-    except duckdb.Error as e: Q.append((q,None))
+for idx in range(N):
+    if idx%3==0:
+        q=gen_spill(); mem=R.choice([1,2])
+    else:
+        q=gen(); mem=None
+    try: Q.append((q,mem,sorted([norm(v) for v in x] for x in c.execute(q).fetchall())))
+    except duckdb.Error as e: Q.append((q,mem,None))
 bad=0
-with ThreadPoolExecutor(3) as pool: ran=list(pool.map(lambda x: run(x[0]),Q))
-for (q,want),r in zip(Q,ran):
+with ThreadPoolExecutor(3) as pool: ran=list(pool.map(lambda x: run((x[0],x[1])),Q))
+for (q,mem,want),r in zip(Q,ran):
     got=None if r.returncode else sorted([norm(v) for v in x or ['']] for x in list(csv.reader(io.StringIO(r.stdout)))[1:] if not (x and x[0].startswith('time_us')))
     both+=got is None and want is None
-    if got!=want: bad+=1; print('BAD',q,r.stderr[-200:],[x for x in got or [] if x not in (want or [])][:2],[x for x in want or [] if x not in (got or [])][:2],flush=True)
+    if got!=want: bad+=1; print('BAD',f'mem={mem}',q,r.stderr[-200:],[x for x in got or [] if x not in (want or [])][:2],[x for x in want or [] if x not in (got or [])][:2],flush=True)
 print(f'{N} queries, {bad} bad, {both} refused by both'); sys.exit(bad>0)

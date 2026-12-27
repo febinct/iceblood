@@ -46,3 +46,43 @@ test "repeated recursive step matches semantics across counters, limits, texts, 
         std.sys.Fs.remove_tree(d)?
     }
 }
+
+test "repeated recursive step spills integers and texts under a small memory limit" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, memory: 262_144, dir: "$d/temp" }
+
+        // Multi-row integer recursion crossing the memory limit across many turns.
+        let int_fast: str = "with recursive r as (select i::bigint n, 0::bigint k from range(250) t(i) union all select n + 1, k + 1 from r where k < 199) select count(*), sum(n) from r"
+        let int_general: str = "with recursive r as (select i::bigint n, 0::bigint k from range(250) t(i) union all select n + 1, k + 1 from r where k < 199 and random() >= 0.0) select count(*), sum(n) from r"
+        let a_int: Answer = execute(int_fast, [], mut lake, pool, lim)?
+        let g_int: Answer = execute(int_general, [], mut lake, pool, lim)?
+        assert a_int.spilled() > 0
+        assert "${a_int.show(0, 0)}|${a_int.show(0, 1)}" == "${g_int.show(0, 0)}|${g_int.show(0, 1)}"
+
+        // Single-row integer recursion staying on the fast path across spills.
+        let one_fast: str = "with recursive r as (select 1::bigint n union all select n + 1 from r where n < 30000) select count(*), sum(n) from r"
+        let a_one: Answer = execute(one_fast, [], mut lake, pool, lim)?
+        assert a_one.spilled() > 0
+        assert "${a_one.show(0, 0)}|${a_one.show(0, 1)}" == "30000|450015000"
+
+        // Growing-text recursion whose bytes live mostly in the shared dictionary.
+        let txt_fast: str = "with recursive r(i, s) as (select 0::bigint, 'a'::varchar union all select i + 1, s || 'x' from r where i < 1200) select count(*), sum(length(s)) from r"
+        let txt_general: str = "with recursive r(i, s) as (select 0::bigint, 'a'::varchar union all select i + 1, s || 'x' from r where i < 1200 and random() >= 0.0) select count(*), sum(length(s)) from r"
+        let a_txt: Answer = execute(txt_fast, [], mut lake, pool, lim)?
+        let g_txt: Answer = execute(txt_general, [], mut lake, pool, lim)?
+        assert a_txt.spilled() > 0
+        assert "${a_txt.show(0, 0)}|${a_txt.show(0, 1)}" == "${g_txt.show(0, 0)}|${g_txt.show(0, 1)}"
+
+        // Turn-by-turn row order is preserved across spilled parts.
+        let ord_fast: str = "with recursive r(i, s) as (select 0::bigint, 'a'::varchar union all select i + 1, s || 'x' from r where i < 1000) select count(*), sum(case when i = rnum then 1 else 0 end) from (select i, row_number() over () - 1 rnum from r)"
+        let a_ord: Answer = execute(ord_fast, [], mut lake, pool, lim)?
+        assert a_ord.spilled() > 0
+        assert "${a_ord.show(0, 0)}|${a_ord.show(0, 1)}" == "1001|1001"
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}

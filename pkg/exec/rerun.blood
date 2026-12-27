@@ -22,6 +22,13 @@ pub struct Rerun {
     priv col_types: Vec<Type>,
     priv wide_keys: bool,
     priv pipe: Pipeline,
+    priv budget: u64 = std.u64.MAX,
+    priv spilled: bool = false,
+}
+
+/// Total byte budget a single-worker repeated collect may hold before spilling, from `p.room`.
+priv fn budget_of(cx: Context, p: Prog) -> u64 {
+    if p.room == std.u64.MAX { std.u64.MAX } else { std.u64.saturating_mul(p.room, cx.workers) }
 }
 
 /// Reset worker-local string tables once they pass these thresholds so long string-building recursions stay bounded.
@@ -61,7 +68,7 @@ priv fn renumber_strings(mut vals: [i64], nulls: bool, valid: [u64], n: u64, src
 pub fn Context.prepare_rerun(mut cx: Context, base_table: u64, ids: Vec<u64>, types: Vec<Type>) -> Option<Prepared>
     needs { std.tasks.Tasks }
 {
-    if ids.len() != types.len() || cx.on_disk(base_table) || cx.has_pieces(base_table) { return .None }
+    if ids.len() != types.len() || cx.on_disk(base_table) || cx.has_pieces(base_table) || cx.too_large(base_table) { return .None }
     if cx.tables[base_table].ids != ids { return .None }
     let base_store: u64 = cx.tables[base_table].store
     let width: u64 = ids.len()
@@ -182,10 +189,12 @@ pub fn Rerun.new(mut cx: Context, move prep: Prepared, move p: Pipeline, halt: s
     let (made, wide) = compile_once(mut cx, p, false, halt)?
     if !prog_ok(made, prep.types, false) { return .None }
     let (kept, w) = make_worker(mut cx, move made)
+    let budget: u64 = budget_of(cx, kept)
     .Some(Rerun {
         prog: move kept, worker: move w, none: scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] }),
         work_table: prep.work, work_store: work_store, out_table: prep.out, out_store: out_store,
         col_dicts: move prep.dicts, col_types: move prep.types, wide_keys: wide, pipe: move p,
+        budget: budget, spilled: false,
     })
 }
 
@@ -246,6 +255,20 @@ priv fn Rerun.exec_batch(mut r: Rerun, cx: Context, halt: std.sync.Atomic<bool>,
     r.worker.fed
 }
 
+/// Clears text-call and string-comparison caches after worker or shared dictionaries are reset.
+pub fn Rerun.reset_caches(mut r: Rerun) {
+    for c in mut r.worker.caches {
+        if c.state.len() == 0 { continue }
+        if c.state.len() <= 8192 {
+            std.slice.fill<u8>(mut c.state.slice_mut(0, c.state.len()), 0)
+            c.known = 0
+            c.filled = 0
+            if c.vals.len() > 0 { c.vals[c.vals.len() - 1] = 0 }
+        } else { c = Cache { state: [], vals: [] } }
+    }
+    r.worker.forget_compared()
+}
+
 /// Drops worker-local dictionaries and text-call caches once they grow past the bound, keeping fixed constants.
 priv fn Rerun.trim_own(mut r: Rerun, cx: Context) {
     let (bytes, strings): (u64, u64) = (0, 0)
@@ -260,16 +283,85 @@ priv fn Rerun.trim_own(mut r: Rerun, cx: Context) {
             let _ = r.worker.own[d].intern(bytes_of(f.typ, s))
         }
     }
-    for c in mut r.worker.caches {
-        if c.state.len() == 0 { continue }
-        if c.state.len() <= 8192 {
-            std.slice.fill<u8>(mut c.state.slice_mut(0, c.state.len()), 0)
-            c.known = 0
-            c.filled = 0
-            if c.vals.len() > 0 { c.vals[c.vals.len() - 1] = 0 }
-        } else { c = Cache { state: [], vals: [] } }
+    r.reset_caches()
+}
+
+/// Rebuilds each byte column's dictionary in place around only the strings still in `work_store`,
+/// keeping the same dictionary index so the compiled program stays valid.
+priv fn Rerun.compact_dicts(mut r: Rerun, mut cx: Context) {
+    let work_n: u64 = cx.stores[r.work_store].n
+    let compacted: bool = false
+    for k in 0..r.col_types.len() {
+        if !r.col_types[k].is_bytes() { continue }
+        let dict_id: u64 = r.col_dicts[k]
+        if cx.dicts[dict_id].len() == 0 { continue }
+        let shared_elsewhere: bool = false
+        for s in 0..cx.stores.len() {
+            if s == r.work_store { continue }
+            let st: view Rows = cx.stores[s]
+            for c in st.cols {
+                if c.typ.is_bytes() && c.dict == dict_id && (c.vals.len() > 0 || st.pieces.len() > 0) {
+                    shared_elsewhere = true
+                    break
+                }
+            }
+            if shared_elsewhere { break }
+        }
+        if shared_elsewhere || cx.nests.any(|x: Nest| -> bool { x.names.contains(.Shared(dict_id)) }) { continue }
+        let old: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut cx.dicts[dict_id], parquet.StrTable.new())
+        if work_n > 0 {
+            let vals: Vec<i64> = std.mem.take<Vec<i64>>(mut cx.stores[r.work_store].cols[k].vals)
+            let nulls: bool = cx.stores[r.work_store].cols[k].nulls
+            let valid: Vec<u64> = std.mem.take<Vec<u64>>(mut cx.stores[r.work_store].cols[k].valid)
+            renumber_strings(mut vals.slice_mut(0, work_n), nulls, valid, work_n, old, mut cx.dicts[dict_id])
+            cx.stores[r.work_store].cols[k].vals = move vals
+            cx.stores[r.work_store].cols[k].valid = move valid
+        }
+        compacted = true
     }
-    r.worker.forget_compared()
+    if compacted { r.reset_caches() }
+}
+
+/// Hands the filled output rows over as a finished on-disk part, starts an empty output store,
+/// and compacts working dictionaries so dead strings are freed.
+priv fn Rerun.spill_out(mut r: Rerun, mut cx: Context) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
+{
+    let fresh_cols: Vec<Col> = [Col.new(r.col_types[k], r.col_dicts[k]) for k in 0..r.col_types.len()]
+    let filled: Rows = std.mem.replace<Rows>(mut cx.stores[r.out_store], Rows { n: 0, cols: move fresh_cols })
+    let part: u64 = cx.add(move filled, cx.tables[r.out_table].ids.clone())
+    cx.make_room(r.pipe)?
+    if !cx.on_disk(part) { cx.put_away(part)? }
+    r.compact_dicts(mut cx)
+    r.spilled = true
+    r.prog.room = cx.room()
+    r.budget = budget_of(cx, r.prog)
+    part
+}
+
+/// Spills `out_table` as a finished on-disk part once its size exceeds the `Collect` budget,
+/// keeping the compiled step and working table live on the fast path.
+pub fn Rerun.maybe_spill(mut r: Rerun, mut cx: Context, tight: std.sync.Atomic<bool>) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
+{
+    if r.budget == std.u64.MAX || cx.stores[r.out_store].n == 0 { return .None }
+    let limit: u64 = if is_set(tight) { r.budget / 4 } else if r.spilled { r.budget / 2 } else { r.budget }
+    if cx.size(r.out_table) <= limit { return .None }
+    .Some(r.spill_out(mut cx)?)
+}
+
+/// Hands off `out_table` as a finished part if an external `make_room` evicted it to disk,
+/// restoring an empty in-memory `out_store` and compacting working dictionaries.
+pub fn Rerun.absorb_evicted(mut r: Rerun, mut cx: Context) -> Option<u64> {
+    if !cx.on_disk(r.out_table) { return .None }
+    let fresh_cols: Vec<Col> = [Col.new(r.col_types[k], r.col_dicts[k]) for k in 0..r.col_types.len()]
+    let evicted: Rows = std.mem.replace<Rows>(mut cx.stores[r.out_store], Rows { n: 0, cols: move fresh_cols })
+    let part: u64 = cx.add(move evicted, cx.tables[r.out_table].ids.clone())
+    r.compact_dicts(mut cx)
+    r.spilled = true
+    r.prog.room = cx.room()
+    r.budget = budget_of(cx, r.prog)
+    .Some(part)
 }
 
 /// Empties `work_store` in place while preserving allocated column capacities.
@@ -352,6 +444,7 @@ pub fn Rerun.step(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>) ->
         r.prog = move kept
         r.worker = move w
         r.wide_keys = wide
+        r.budget = budget_of(cx, r.prog)
         return r.step(mut cx, halt)?
     }
     tried?
