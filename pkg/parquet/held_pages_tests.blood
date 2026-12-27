@@ -182,3 +182,115 @@ test "a fallback batch without lent_pages handles awaited slot collisions safely
 }
 
 priv fn some_text(k: u64) -> Vec<u8> { Vec.filled<u8>(1 + k % 23, (k % 251).to_u8()) }
+
+/// Writes `bytes` to a temporary file, maps it read-only, and removes the directory entry so only the mapping holds it.
+priv fn map_temp(bytes: [u8], tag: str) -> std.ReadMap needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir: str = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    let path: str = "$dir/iceblood-held-test-$pid-$nonce-$tag"
+    std.sys.Fs.write(path, bytes.to_vec())?
+    let m: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let _ = try std.sys.Fs.remove(path)
+    move m
+}
+
+priv fn close_test_maps(move maps: Vec<std.ReadMap>) {
+    maps.drain_with(|move rm: std.ReadMap| {
+        let _: bool = try { std.ReadMap.close(move rm)?; true } catch { std.os.Errno { .. } => false }
+    })
+}
+
+test "mapped pages stay zero-copy through lookup, shift, unite, and flatten" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 71)
+        let maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+        let (ts, all): (Vec<StrTable>, Vec<Vec<Vec<u8>>>) = ([], [])
+        let kept_maps: u64 = 0
+        for tab in 0..2 {
+            let t: StrTable = StrTable.new()
+            t.hold_pages()
+            let _ = t.intern([0u8])
+            t.freeze()
+            let mine: Vec<Vec<u8>> = [[0u8]]
+            let local_maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+            for home in 0..3 {
+                let texts: Vec<Vec<u8>> = [some_text(1 + r.below(80)) for _ in 0..80]
+                let (bytes, at) = plain_page(texts)
+                let pad: Vec<u8> = [99u8, 88, 77, 66]
+                pad.push_bytes(bytes)
+                let .Ok(m) = try map_temp(pad, "$seed-$tab-$home") else { assert false; break }
+                let midx: u64 = local_maps.len()
+                local_maps.push_linear(move m)
+                let names: StrTable = StrTable.new()
+                names.copied = true
+                names.places = at
+                names.mapped_spans = [(midx, 4, bytes.len())]
+                names.splits = [Split { map_slot: 0 }]
+                names.lent_pages = [(5, home)]
+                let ids: Vec<i64> = []
+                t.intern_from(names, [i for i in 0..texts.len()], mut ids, .Some(local_maps.view_linear()))
+                for i in 0..ids.len() {
+                    let id: u64 = ids[i].to_u64()
+                    while mine.len() <= id { mine.push([]) }
+                    assert mine[id].len() == 0 || mine[id] == texts[i]
+                    mine[id] = texts[i].clone()
+                }
+                let mp = MappedPage { file: 5, home: home, map: midx, at: 4, len: bytes.len() }
+                if t.take_mapped(mp, local_maps.view_linear()) { kept_maps += 1 }
+                assert !t.awaits_pages()
+            }
+            let base: u64 = maps.len()
+            t.shift_maps(base)
+            local_maps.drain_with(|move rm: std.ReadMap| { maps.push_linear(move rm) })
+            assert t.len() == mine.len()
+            for i in 0..mine.len() { assert t.at_mapped(.Some(maps.view_linear()), i).to_vec() == mine[i] }
+            ts.push(move t)
+            all.push(move mine)
+        }
+        assert kept_maps > 0 && ts.any(|t: StrTable| -> bool { t.has_mapped() })
+        // Account for mapped page bytes in size/used/spread_size.
+        for t in ts { if t.has_mapped() { assert t.size() >= t.used() && t.used() > 0 && t.spread_size() > 0 } }
+        let ids: Vec<Vec<i64>> = StrTable.identify(ts, .Some(maps.view_linear()))
+        let seen: Map<i64, Vec<u8>> = Map.new()
+        let back: Map<Vec<u8>, i64> = Map.new()
+        for k in 0..2 { for i in 0..all[k].len() {
+            let id: i64 = ids[k][i]
+            if seen.lookup(id) is .Some(s) { assert s == all[k][i] } else { seen.insert(id, all[k][i].clone()) }
+            if back.lookup(all[k][i]) is .Some(x) { assert x == id } else { back.insert(all[k][i].clone(), id) }
+        } }
+        for k in 0..2 {
+            ts[k].flatten(.Some(maps.view_linear()))
+            assert ts[k].is_flat() && !ts[k].has_mapped()
+            for i in 0..all[k].len() { assert ts[k].at(i).to_vec() == all[k][i] }
+        }
+        close_test_maps(move maps)
+    }
+}
+
+test "a mapped page of which few strings stay is copied out and not kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let (bytes, at) = plain_page([Vec.filled<u8>(9_000, 1), [2, 3], [4]])
+        let maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+        let .Ok(m) = try map_temp(bytes, "sparse") else { assert false; close_test_maps(move maps); return }
+        maps.push_linear(move m)
+        let names: StrTable = StrTable.new()
+        names.copied = true
+        names.places = [at[1], at[2]]
+        names.mapped_spans = [(0, 0, bytes.len())]
+        names.splits = [Split { map_slot: 0 }]
+        names.lent_pages = [(1, 40)]
+        let t: StrTable = StrTable.new()
+        t.hold_pages()
+        let _ = t.intern([7])
+        t.freeze()
+        let ids: Vec<i64> = []
+        t.intern_from(names, [0, 1, 0], mut ids, .Some(maps.view_linear()))
+        assert ids == [1, 2, 1] && t.awaits_pages()
+        let mp = MappedPage { file: 1, home: 40, map: 0, at: 0, len: bytes.len() }
+        assert !t.take_mapped(mp, maps.view_linear())
+        assert !t.awaits_pages() && !t.has_mapped()
+        close_test_maps(move maps)
+        // Copies outlive the closed mapping and are readable without `maps`.
+        assert t.at(0) == [7] && t.at(1) == [2, 3] && t.at(2) == [4]
+    }
+}

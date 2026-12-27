@@ -11,6 +11,16 @@ pub struct HeldPage {
     pub head: Vec<u8> = [],
 }
 
+/// A decompressed page in a shared mapping held by the query: its file and offset there, and its slice of `maps[map]`.
+@derive(Copy, Eq)
+pub struct MappedPage {
+    pub file: u64,
+    pub home: u64,
+    pub map: u64,
+    pub at: u64,
+    pub len: u64,
+}
+
 /// A page that new strings are in while the cursor still reads it.
 @derive(Copy)
 priv struct Awaited {
@@ -73,9 +83,9 @@ pub fn StrTable.had_loose_held(t: StrTable) -> bool { t.loose_held }
 
 /// [[StrTable.intern_from]] for a table that holds pages from the first page on.
 @overflow(wrap)
-fn StrTable.intern_held(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>) {
+fn StrTable.intern_held(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]> = .None) {
     if t.frozen {
-        t.intern_held_frozen(other, ids, mut out)
+        t.intern_held_frozen(other, ids, mut out, maps)
         return
     }
     let hashes: [u64; 32] = [0u64; 32]
@@ -88,8 +98,8 @@ fn StrTable.intern_held(mut t: StrTable, other: StrTable, ids: [u64], mut out: V
     let at: u64 = 0
     out.reserve(ids.len())
     while at < ids.len() {
-        let (k, buffer): (u64, u64) = other.spans(ids[at..ids.len()], mut from, mut to)
-        let bytes: [u8] = other.buffer(buffer)
+        let (k, buffer): (u64, u64) = other.spans(ids[at..ids.len()], mut from, mut to, maps)
+        let bytes: [u8] = other.buffer(buffer, maps)
         let page: u64 = t.awaited(other, buffer)
         for i in 0..k { hashes[i] = hash_string(bytes[from[i]..to[i]]) }
         for i in 0..k { found[i] = t.slots[hashes[i] >> shift] }
@@ -97,13 +107,13 @@ fn StrTable.intern_held(mut t: StrTable, other: StrTable, ids: [u64], mut out: V
         for i in 0..k {
             let (h, id): (u64, u64) = (hashes[i], ids[at + i])
             let s: [u8] = bytes[from[i]..to[i]]
-            if h != last_hash || last_id == NO_ID || id != last && !same_bytes(other.at(last), s) {
+            if h != last_hash || last_id == NO_ID || id != last && !same_bytes(other.at_mapped(maps, last), s) {
                 t.asked += 1
                 let hit: u32 = NO_ID
                 let j: u64 = h >> shift
                 let e: u64 = found[i]
                 if e != FREE && (e ^ h) >> 32 == 0 {
-                    if t.at_or(other, e & 0xffff_ffff) is .Some(old) { if same_bytes(old, s) { hit = (e & 0xffff_ffff).to_u32() } }
+                    if t.at_or(other, e & 0xffff_ffff, maps) is .Some(old) { if same_bytes(old, s) { hit = (e & 0xffff_ffff).to_u32() } }
                 }
                 if hit == NO_ID {
                     let missed: bool = false
@@ -111,7 +121,7 @@ fn StrTable.intern_held(mut t: StrTable, other: StrTable, ids: [u64], mut out: V
                         e = t.slots[j]
                         while e != FREE {
                             if (e ^ h) >> 32 == 0 {
-                                if t.at_or(other, e & 0xffff_ffff) is .Some(old) {
+                                if t.at_or(other, e & 0xffff_ffff, maps) is .Some(old) {
                                     if same_bytes(old, s) {
                                         hit = (e & 0xffff_ffff).to_u32()
                                         break
@@ -156,7 +166,7 @@ fn StrTable.intern_held(mut t: StrTable, other: StrTable, ids: [u64], mut out: V
 
 /// [[StrTable.intern_held]] once the slots are frozen, where awaited strings from before [[StrTable.freeze]] are read via [[StrTable.at_or]].
 @overflow(wrap)
-priv fn StrTable.intern_held_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>) {
+priv fn StrTable.intern_held_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]>) {
     let hashes: [u64; 32] = [0u64; 32]
     let found: [u64; 32] = [0u64; 32]
     let from: [u64; 32] = [0u64; 32]
@@ -169,8 +179,8 @@ priv fn StrTable.intern_held_frozen(mut t: StrTable, other: StrTable, ids: [u64]
     let at: u64 = 0
     out.reserve(ids.len())
     while at < ids.len() {
-        let (k, buffer): (u64, u64) = other.spans(ids[at..ids.len()], mut from, mut to)
-        let bytes: [u8] = other.buffer(buffer)
+        let (k, buffer): (u64, u64) = other.spans(ids[at..ids.len()], mut from, mut to, maps)
+        let bytes: [u8] = other.buffer(buffer, maps)
         let page: u64 = t.awaited(other, buffer)
         for i in 0..k { hashes[i] = hash_string(bytes[from[i]..to[i]]) }
         for i in 0..k {
@@ -181,14 +191,14 @@ priv fn StrTable.intern_held_frozen(mut t: StrTable, other: StrTable, ids: [u64]
         for i in 0..k {
             let (h, id): (u64, u64) = (hashes[i], ids[at + i])
             let s: [u8] = bytes[from[i]..to[i]]
-            if h != last_hash || last_id == NO_ID || id != last && !same_bytes(other.at(last), s) {
+            if h != last_hash || last_id == NO_ID || id != last && !same_bytes(other.at_mapped(maps, last), s) {
                 t.asked += 1
                 let e: u64 = found[i]
                 let j: u64 = h >> shift
                 let hit: u32 = NO_ID
                 while e != FREE {
                     if (e ^ h) >> 32 == 0 {
-                        if t.at_or(other, e & 0xffff_ffff) is .Some(old) {
+                        if t.at_or(other, e & 0xffff_ffff, maps) is .Some(old) {
                             if same_bytes(old, s) {
                                 hit = (e & 0xffff_ffff).to_u32()
                                 break
@@ -198,7 +208,7 @@ priv fn StrTable.intern_held_frozen(mut t: StrTable, other: StrTable, ids: [u64]
                     j = (j + 1) & mask
                     e = t.slots[j]
                 }
-                last_id = if hit != NO_ID { hit } else if page == NO_PAGE { t.add_recent(s, h) } else { t.place_recent(other, from[i], s, h, page) }
+                last_id = if hit != NO_ID { hit } else if page == NO_PAGE { t.add_recent(s, h, maps) } else { t.place_recent(other, from[i], s, h, page, maps) }
                 last_hash = h
                 last = id
             }
@@ -217,15 +227,14 @@ fn StrTable.is_awaited(t: StrTable, id: u64) -> bool { id >= t.ends.len() && t.a
 /// String `id`, which may be in a page of `other`, if one of the two has it.
 @inline
 @overflow(wrap)
-fn StrTable.at_or(t: StrTable, other: StrTable, id: u64) -> Option<[u8]> from { t, other } {
+fn StrTable.at_or(t: StrTable, other: StrTable, id: u64, maps: Option<[std.ReadMap]> = .None) -> Option<[u8]> from { t, other, maps } {
     if id < t.ends.len() { return .Some(t.at(id)) }
     let x: u64 = t.places[id - t.ends.len()]
     let (k, p): (u64, u64) = (x >> PLACE_BITS, x & PLACE_MASK)
-    let bytes: [u8] = t.splits[k].bytes
-    if bytes.len() > 0 { return .Some(text_at(bytes, p)) }
+    if t.splits[k].map_slot != NO_SPLIT || t.splits[k].bytes.len() > 0 { return .Some(text_at(t.split_bytes(k, maps), p)) }
     for a in t.awaits {
         if a.split != k { continue }
-        for j in 0..other.lent_pages.len() { if other.lent_pages[j] == (a.file, a.home) { return .Some(text_at(other.splits[j].bytes, p)) } }
+        for j in 0..other.lent_pages.len() { if other.lent_pages[j] == (a.file, a.home) { return .Some(text_at(other.buffer(j + 1, maps), p)) } }
         return .None
     }
     .None
@@ -298,11 +307,48 @@ fn check_out(mut c: ColumnCursor, file: Source, hdr: PageHeader) -> bool {
     true
 }
 
-/// Ends the use of a page that was taken out.
+/// Keeps a reference to the mapped page `page` if enough of it is strings of the table; otherwise copies those strings out.
+/// Returns whether the table kept a reference to `page.map`.
+pub fn StrTable.take_mapped(mut t: StrTable, page: MappedPage, maps: [std.ReadMap]) -> bool {
+    for i in 0..t.awaits.len() {
+        let a: Awaited = t.awaits[i]
+        if a.file != page.file || a.home != page.home { continue }
+        if a.used < page.len / USED_OF {
+            assert page.map < maps.len()
+            t.copy_out(page.file, page.home, maps[page.map].view_of()[page.at..page.at + page.len])
+            return false
+        }
+        t.awaits[i] = t.awaits[t.awaits.len() - 1]
+        let _ = t.awaits.try_pop()
+        t.splits[a.split].map_slot = t.mapped_spans.len().to_u32()
+        t.mapped_spans.push((page.map, page.at, page.len))
+        return true
+    }
+    false
+}
+
+/// Marks the pinned shared page at hand as held in place, with no copy, when it is one of plain texts.
+fn hold_mapped_pin(mut c: ColumnCursor, file: Source, hdr: PageHeader) -> bool {
+    if !c.holds || c.pin == NO_PIN || c.file == 0 || c.codec == .Uncompressed || c.pt != .ByteArray || c.crypto is .Some(_) || hdr.data_v1 is .None || page_encoding(hdr) != .Some(.Plain) { return false }
+    let size: u64 = unpacked_size(hdr)
+    if size < LEAST_HELD { return false }
+    let .Some(p) = file.pinned else { return false }
+    let h: Home = p.homes[c.pin]
+    if h.map == NO_MAP || h.size != size { return false }
+    c.out_mapped = .Some(MappedPage { file: c.file, home: c.home, map: h.map, at: h.at, len: h.size })
+    true
+}
+
+/// Ends the use of a page that was taken out or held in a shared mapping.
 fn end_page(mut c: ColumnCursor) {
-    let .Some(h) = c.out else { return }
-    c.done.push(HeldPage { file: c.file, home: h, bytes: std.mem.take(mut c.sc.page_buf), head: std.mem.take(mut c.out_head) })
-    c.out = .None
+    if c.out is .Some(h) {
+        c.done.push(HeldPage { file: c.file, home: h, bytes: std.mem.take(mut c.sc.page_buf), head: std.mem.take(mut c.out_head) })
+        c.out = .None
+    }
+    if c.out_mapped is .Some(mp) {
+        c.done_mapped.push(mp)
+        c.out_mapped = .None
+    }
 }
 
 /// The pages taken out of the cache that the cursor is done with, all of them if it reads no more.
@@ -312,11 +358,27 @@ pub fn cursor_done_pages(mut c: ColumnCursor, ends: bool) -> Vec<HeldPage> {
     std.mem.take(mut c.done)
 }
 
+/// The mapped shared pages that the cursor is done with, all of them if it reads no more.
+pub fn cursor_done_mapped(mut c: ColumnCursor, ends: bool) -> Vec<MappedPage> {
+    if ends { end_page(mut c) }
+    if c.done_mapped.len() == 0 { return [] }
+    std.mem.take(mut c.done_mapped)
+}
+
 /// The page at hand, if it was taken out.
 pub fn cursor_held_page(c: ColumnCursor) -> Option<(u64, u64, [u8])> from { c } { if c.out is .Some(h) { .Some((c.file, h, c.sc.page_buf)) } else { .None } }
+
+/// The mapped shared page at hand, if it is held in place.
+pub fn cursor_held_mapped(c: ColumnCursor) -> Option<MappedPage> { c.out_mapped }
 
 /// Takes back the page at `home` that the cursor is done with.
 fn take_done(mut c: ColumnCursor, home: u64) -> Option<HeldPage> {
     for i in 0..c.done.len() { if c.done[i].home == home { return (try c.done.swap_remove(i)).ok() } }
+    .None
+}
+
+/// Takes back the mapped page at `home` that the cursor is done with.
+fn take_done_mapped(mut c: ColumnCursor, home: u64) -> Option<MappedPage> {
+    for i in 0..c.done_mapped.len() { if c.done_mapped[i].home == home { return (try c.done_mapped.swap_remove(i)).ok() } }
     .None
 }
