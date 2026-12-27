@@ -964,42 +964,13 @@ priv fn all_null(meta: parquet.FileMetaData, g: u64, cm: parquet.ColumnMetaData,
 priv fn group_range_ppm(meta: parquet.FileMetaData, g: u64, k: u64, df: DataFile, spec: ScanSpec, r: IntRange) -> Option<u64> {
     let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return .None }
     let .Some(st) = cm.statistics else { return .None }
-    if st.null_count is .Some(n) && all_null(meta, g, cm, n) { return .Some(0) }
+    if st.null_count is .Some(n) && all_null(meta, g, cm, n) { return .Some(if r.or_null { 1000000 } else { 0 }) }
     if !st.has_min_value || !st.has_max_value || !bounds_usable(meta.leaves[k], spec.columns[r.col]) { return .None }
-    let .Some((min, max)) = ends_of(st.min_value, st.max_value, meta.leaves[k], r.hi == tabular.NAN_KEY && may_have_nans(df, r.col, st.nan_count)) else { return .None }
+    let but: Option<i64> = if st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false) { .None } else { r.but }
+    let .Some((min, max)) = ends_of(st.min_value, st.max_value, meta.leaves[k], (r.hi == tabular.NAN_KEY || but is .Some(_)) && may_have_nans(df, r.col, st.nan_count)) else { return .None }
     if !members_meet(spec, r.col, min, max) { return .Some(0) }
-    let ppm: u64 = overlap_ppm(min, max, r.lo, r.hi, r.but)
+    let ppm: u64 = overlap_ppm(min, max, r.lo, r.hi, but)
     .Some(if ppm == 0 && r.or_null && may_have_nulls(meta, k, st) { 1 } else { ppm })
-}
-
-/// Skew-safe selectivity estimate (in millionths) for worker sizing on a surviving row group.
-/// Unlike uniform [[group_pass_ppm]], boundary/low-cardinality equality predicates on clustered columns
-/// are floored to 50% (and wide interior equalities to 10%) so skewed keys never starve parallelism.
-priv fn group_work_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> u64 {
-    if spec.blind { return 1_000_000 }
-    let pass: u64 = 1_000_000
-    for r in spec.ranges {
-        let .Some(k) = cols[r.col] else { continue }
-        if group_proves_col(meta, g, k, df, spec, r.col) { continue }
-        let floor: u64 = 500_000
-        let raw: u64 = 1_000_000
-        if meta.row_groups[g].columns[k].meta_data is .Some(cm) {
-            if cm.statistics is .Some(st) && st.has_min_value && st.has_max_value && bounds_usable(meta.leaves[k], spec.columns[r.col]) {
-                if ends_of(st.min_value, st.max_value, meta.leaves[k], r.hi == tabular.NAN_KEY && may_have_nans(df, r.col, st.nan_count)) is .Some((min, max)) {
-                    raw = overlap_ppm(min, max, r.lo, r.hi, r.but)
-                    if r.lo > min && r.hi < max && max.wrapping_sub(min).to_u64() >= 10_000 { floor = 100_000 }
-                }
-            }
-        }
-        pass = pass * std.num.max(raw, floor) / 1_000_000
-    }
-    for c in 0..cols.len() {
-        if spec.columns[c].one_of.len() == 0 && spec.columns[c].within.len() == 0 && !spec.columns[c].only_null { continue }
-        let .Some(k) = cols[c] else { continue }
-        if !group_proves_col(meta, g, k, df, spec, c) { pass = pass * 500_000 / 1_000_000 }
-    }
-    for _ in spec.either { pass = pass * 500_000 / 1_000_000 }
-    std.num.max(pass, 20_000)
 }
 
 /// Whether bounds show that all values are the same one of `names`. Truncating can only pull bounds
@@ -1518,21 +1489,38 @@ priv fn open_column(u: Unit, c: u64, file: u64, bytes: parquet.Source, at: objst
     let refs: Vec<parquet.PageRef> = Vec.with_capacity(col.pages.len())
     for i in 0..col.pages.len() {
         let (from, to) = page_rows(col, i, u.rows)
-        let where_at: Option<u64> = at.locate(col.pages[i].offset, col.pages[i].len)
+        let plen: u64 = col.pages[i].len
+        let head_only: bool = false
+        let where_at: Option<u64> = at.locate(col.pages[i].offset, plen)
+        if where_at is .None && bytes.has_pin(col.pages[i].offset) {
+            plen = std.num.min(plen, PAGE_HEAD)
+            where_at = at.locate(col.pages[i].offset, plen)
+            head_only = where_at is .Some(_)
+        }
         let wanted: bool = where_at is .Some(_) && any_live(u.live, from, to)
-        refs.push(parquet.PageRef { rows: to - from, at: where_at ?? 0, len: col.pages[i].len, fetched: wanted, home: col.pages[i].offset })
+        refs.push(parquet.PageRef { rows: to - from, at: where_at ?? 0, len: plen, fetched: wanted, home: col.pages[i].offset, head_only: head_only })
     }
     // A column with no live page has no dictionary to read either.
+    let dict_head_only: bool = false
     let dict: (u64, u64) = match at.locate(col.dict.off, col.dict.len) {
         .Some(p) => (p, col.dict.len),
-        .None => (0, 0),
+        .None => if col.dict.len > 0 && bytes.has_pin(col.dict.off) {
+            let dlen: u64 = std.num.min(col.dict.len, PAGE_HEAD)
+            match at.locate(col.dict.off, dlen) {
+                .Some(p) => {
+                    dict_head_only = true
+                    (p, dlen)
+                }
+                .None => (0, 0),
+            }
+        } else { (0, 0) },
     }
     if dict.1 == 0 && col.dict.len > 0 {
         // The footer gives counts, not places, so the pages have the last word.
-        for i in 0..refs.len() { if refs[i].fetched && parquet.page_uses_dictionary_in(bytes.bytes, refs[i].at, refs[i].len, spec.crypto, i)? { fail .DictionaryNotFetched } }
+        for i in 0..refs.len() { if refs[i].fetched && parquet.page_uses_dictionary_in(bytes.bytes, refs[i].at, refs[i].len, spec.crypto, i, refs[i].head_only)? { fail .DictionaryNotFetched } }
     }
     spec.home = col.dict.off
-    parquet.cursor_open_pages(bytes.bytes, spec, dict, move refs)?
+    parquet.cursor_open_pages(bytes.bytes, spec, dict, move refs, dict_head_only)?
 }
 
 /// Has `u` fetch dictionaries whatever the footer says of its pages.

@@ -224,7 +224,7 @@ stateDiagram-v2
 - **Request shaping**: A request is at most 8 MiB and is sized from the measured latency and bandwidth. Gaps between ranges are read through only if connections are scarce, up to 1 MiB and about a tenth of the request. Small neighboring units share a request.
 - **Admission control**: Fetched but undecoded bytes are bounded by a memory budget. Units whose filters are done have priority for their payload, so that units in progress can always finish.
 - **Work splitting**: Large row groups are split at page boundaries, so that the last row group of a scan occupies all workers.
-- **Local worker sizing and pre-pruning**: For local scans with cached footers (up to 1,024 files), [sched.blood](../pkg/scan/sched.blood) inspects cached footers under one lock before starting workers, pre-pruning files whose row groups are all ruled out and sizing workers from surviving rows, column bytes, and cold vs. warm page decompression; wide scans exit early once all workers are justified. Non-early-stop local units up to 4 MiB are read into a reusable buffer rather than mapped and unmapped per unit.
+- **Local worker sizing and pre-pruning**: For local scans with cached footers (up to 1,024 files), [sched.blood](../pkg/scan/sched.blood) inspects cached footers outside the footer cache lock before starting workers, pre-pruning files whose row groups are all ruled out and sizing workers from surviving rows, column bytes, above-scan pipeline work, and cold vs. warm page decompression; wide scans exit early once all workers are justified.
 - **Worker wake-ups**: Idle callers and helpers park on separate semaphores in [crew.blood](../pkg/objstore/crew.blood), with wake-up permits bounded to the number of waiting workers so neither polls nor builds surplus wake-ups across scans. Both roles and permit bounds are model-checked in [crew_model_tests.blood](../pkg/objstore/crew_model_tests.blood).
 - **Verification**: The scheduler is checked by a state-exploring model test for deadlocks and lost units ([sched_model_tests.blood](../pkg/scan/sched_model_tests.blood)).
 
@@ -285,7 +285,7 @@ Every worker that issues requests owns a non-blocking event loop with its own so
 |---|---|---|---|
 | Block cache ([cache.blood](../pkg/objstore/cache.blood)) | Byte ranges as fetched | Segmented LRU: ranges read once are evicted first | 25% of RAM, shared with pages |
 | Page cache ([pages.blood](../pkg/pages/pages.blood)) | Decompressed Parquet pages, admitted on the second decompression | By the bytes asked for between two requests of a page (after LIRS) | Within the block cache's budget |
-| Shared pages ([shared_pages.blood](../pkg/objstore/shared_pages.blood)) | Pages of 64 KiB and more that the page cache of a server's engine admitted, in shared memory | No replacement while in use; evicted before byte ranges and after 60 s without a read | Within the block cache's budget |
+| Shared pages ([shared_pages.blood](../pkg/objstore/shared_pages.blood)) | Pages of 64 KiB and more that the page cache of a server's engine admitted and that another engine also asked for within 60 s, in shared memory | No replacement while in use; evicted before byte ranges and after 60 s without a read | Within the block cache's budget |
 | Metadata | Table metadata, manifests, footers, equality-delete sets | See [Table metadata](#table-metadata) | On |
 | Disk cache ([disk.blood](../pkg/objstore/disk.blood)) | Byte ranges, checksummed | Ranges read once are evicted first; bypassed while the store is faster | Off |
 

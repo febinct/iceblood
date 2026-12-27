@@ -141,9 +141,11 @@ test "worker sizing follows surviving local work, pre-prunes dead files, and sca
                 Column { field_id: 2, name: "x", kind: .Int, output: false, of: .Some(.Long) },
             ],
             ranges: [IntRange { col: 1, lo: 500, hi: 1000 }],
+            light_above: true,
         }
         let files: Vec<DataFile> = [DataFile { url: "/skew_$i.parquet", size: 10_000_000, frozen: true, absent: [.Null, .Null] } for i in 0u64..100]
-        // Case 1: 99 pruned files + 1 huge skewed row group (2M rows, 40 MB) -> full 18 workers and 99 pre-pruned.
+        // Case 1: 99 pruned files + 1 huge skewed row group (2M rows, 40 MB) at file 73 -> full 18 workers,
+        // 73 files before it pre-pruned, and early exit once work fills all 18 workers (leaving 74..99 to workers).
         for i in 0u64..100 {
             let m: parquet.FileMetaData = if i == 73 { meta_with_rg(base, 2_000_000, 20_000_000, 40_000_000, 400, 1200) } else { meta_with_rg(base, 1_000_000, 10_000_000, 20_000_000, 0, 100) }
             keep_meta(pool, files[i].url, move m)
@@ -151,7 +153,7 @@ test "worker sizing follows surviving local work, pre-prunes dead files, and sca
         let p1: Plan = Plan.new(files.clone(), spec.clone(), ScanOptions { workers: 18 })
         let s1: Vec<State> = [start_state(p1)?]
         let nw1: u64 = size_workers([p1], mut s1, pool)
-        assert nw1 == 18 && s1[0].pruned_files == 99 && s1[0].open == 1 && s1[0].next_file == 73
+        assert nw1 == 18 && s1[0].pruned_files == 73 && s1[0].open == 27 && s1[0].next_file == 73
         // Case 2: 97 pruned files + 3 small selective row groups -> few workers, not 18.
         for i in 0u64..100 {
             let m: parquet.FileMetaData = if i < 3 { meta_with_rg(base, 100_000, 300_000, 600_000, 0, 100_000) } else { meta_with_rg(base, 1_000_000, 10_000_000, 20_000_000, 0, 100) }
@@ -189,5 +191,96 @@ test "worker sizing follows surviving local work, pre-prunes dead files, and sca
         let s5: Vec<State> = [start_state(p5)?]
         let _ = size_workers([p5], mut s5, pool)
         assert s5[0].pruned_files == 99 && s5[0].open == 1 && s5[0].next_file == 50
+        // Case 6: heavy or unknown work above the scan (default `light_above: false`) keeps `WORKER_ROWS`
+        // even for a tiny-byte dictionary-coded column of 2M rows.
+        let heavy_spec = ScanSpec {
+            columns: [Column { field_id: 1, name: "id", kind: .Int, output: true, of: .Some(.Long) }],
+            ranges: [],
+        }
+        let one_file: Vec<DataFile> = [DataFile { url: "/tiny_dict.parquet", size: 200_000, frozen: true, absent: [.Null] }]
+        keep_meta(pool, one_file[0].url, meta_with_rg(base, 2_000_000, 100_000, 200_000, 0, 10))
+        let p6: Plan = Plan.new(one_file, heavy_spec, ScanOptions { workers: 18 })
+        let s6: Vec<State> = [start_state(p6)?]
+        let nw6: u64 = size_workers([p6], mut s6, pool)
+        assert nw6 == 18
     }
+}
+
+test "group_range_ppm with but respects inexact stats, nulls, and unit conversions" {
+    let bytes: Vec<u8> = page_index_proof_file()?
+    let .Ok(base) = parquet.read_metadata_for(bytes, bytes.len(), .None)? else { assert false }
+    let df = DataFile { url: "/t.parquet", size: 1000, frozen: true, absent: [.Null, .Null] }
+    let spec = ScanSpec {
+        columns: [
+            Column { field_id: 1, name: "id", kind: .Int, output: true, of: .Some(.Long) },
+            Column { field_id: 2, name: "x", kind: .Int, output: false, of: .Some(.Long) },
+        ],
+        ranges: [],
+    }
+    let ne5 = IntRange { col: 1, lo: std.i64.MIN, hi: std.i64.MAX, but: .Some(5) }
+    let ne5_or_null = IntRange { col: 1, lo: std.i64.MIN, hi: std.i64.MAX, but: .Some(5), or_null: true }
+    // Exact min=max=5 with zero nulls -> pruned for `x <> 5` and for `x <> 5 OR x IS NULL`.
+    let m_exact: parquet.FileMetaData = meta_with_rg(base, 100, 100, 100, 5, 5)
+    assert group_range_ppm(m_exact, 0, 1, df, spec, ne5) == .Some(0)
+    // Inexact min=max=5 (coarser bounds) -> must NOT prune on `but`.
+    let m_inexact: parquet.FileMetaData = m_exact.clone()
+    if m_inexact.row_groups[0].columns[1].meta_data is .Some(had) {
+        let cm: parquet.ColumnMetaData = had.clone()
+        if cm.statistics is .Some(old) {
+            let st: parquet.Statistics = old.clone()
+            st.is_min_value_exact = .Some(false)
+            cm.statistics = .Some(move st)
+        }
+        m_inexact.row_groups[0].columns[1].meta_data = .Some(move cm)
+    }
+    assert group_range_ppm(m_inexact, 0, 1, df, spec, ne5) != .Some(0)
+    // Mixed nulls with min=max=5 -> pruned for `x <> 5`, NOT pruned for `x <> 5 OR x IS NULL`.
+    let m_mixed: parquet.FileMetaData = m_exact.clone()
+    if m_mixed.row_groups[0].columns[1].meta_data is .Some(had) {
+        let cm: parquet.ColumnMetaData = had.clone()
+        if cm.statistics is .Some(old) {
+            let st: parquet.Statistics = old.clone()
+            st.null_count = .Some(10)
+            cm.statistics = .Some(move st)
+        }
+        m_mixed.row_groups[0].columns[1].meta_data = .Some(move cm)
+    }
+    assert group_range_ppm(m_mixed, 0, 1, df, spec, ne5) == .Some(0)
+    assert group_range_ppm(m_mixed, 0, 1, df, spec, ne5_or_null) == .Some(1)
+    // All-null RG -> pruned for `x <> 5`, NOT pruned for `x <> 5 OR x IS NULL`.
+    let m_nulls: parquet.FileMetaData = m_exact.clone()
+    if m_nulls.row_groups[0].columns[1].meta_data is .Some(had) {
+        let cm: parquet.ColumnMetaData = had.clone()
+        cm.num_values = 100
+        if cm.statistics is .Some(old) {
+            let st: parquet.Statistics = old.clone()
+            st.null_count = .Some(100)
+            cm.statistics = .Some(move st)
+        }
+        m_nulls.row_groups[0].columns[1].meta_data = .Some(move cm)
+    }
+    assert group_range_ppm(m_nulls, 0, 1, df, spec, ne5) == .Some(0)
+    assert group_range_ppm(m_nulls, 0, 1, df, spec, ne5_or_null) == .Some(1_000_000)
+    // Coarser timestamp unit (Millis stored, Micros queried) -> bounds unusable, must NOT prune.
+    let m_ms: parquet.FileMetaData = m_exact.clone()
+    m_ms.leaves[1].unit = .Millis
+    let ts_spec = ScanSpec {
+        columns: [
+            Column { field_id: 1, name: "id", kind: .Int, output: true, of: .Some(.Long) },
+            Column { field_id: 2, name: "x", kind: .Int, output: false, of: .Some(.Timestamp), unit: .Micros },
+        ],
+        ranges: [],
+    }
+    assert group_range_ppm(m_ms, 0, 1, df, ts_spec, ne5) is .None
+    // Coarser decimal scale (Digits(2) stored, Digits(4) queried) -> bounds unusable, must NOT prune.
+    let m_dec: parquet.FileMetaData = m_exact.clone()
+    m_dec.leaves[1].unit = .Digits(2)
+    let dec_spec = ScanSpec {
+        columns: [
+            Column { field_id: 1, name: "id", kind: .Int, output: true, of: .Some(.Long) },
+            Column { field_id: 2, name: "x", kind: .Int, output: false, of: .Some(.Decimal { precision: 18, scale: 4 }), unit: .Digits(4) },
+        ],
+        ranges: [],
+    }
+    assert group_range_ppm(m_dec, 0, 1, df, dec_spec, ne5) is .None
 }

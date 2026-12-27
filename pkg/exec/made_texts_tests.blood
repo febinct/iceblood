@@ -1,0 +1,109 @@
+/// Batch `regexp_replace` (`Worker.replace_rows`, `RecentSlot`, `RUN_NO_MATCH`) and `count_all` checked against plain evaluation.
+namespace exec
+
+/// Plain reference evaluation of `regexp_replace(s, pattern, by, flags)` row-by-row via `replace_matches`.
+priv fn plain_replace(s: [u8], pattern: str, by: str, flags: i64) -> Vec<u8> fails { regex.BadPattern } {
+    let re: regex.Regex = regex.compile(pattern, regex_options(flags))?
+    let (rw, err) = parse_rewrite(std.bytes.of_str(by), re.groups)
+    assert err.len() == 0
+    let at: Vec<i64> = []
+    let out: Vec<u8> = []
+    let _ = replace_matches(mut re, s, rw, flags & REGEX_EVERY != 0, mut at, mut out)
+    out
+}
+
+test "batch regexp_replace matches plain regex evaluation across edge cases, batches, and grouping" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let samples: Vec<Vec<u8>> = [
+            std.bytes.of_str(""),
+            std.bytes.of_str("http://yandex.ru/"),
+            std.bytes.of_str("https://www.yandex.ru/search?text=test"),
+            std.bytes.of_str("http://www./x"),
+            std.bytes.of_str("http://www."),
+            std.bytes.of_str("http://mail.ru/a\nb"),
+            std.bytes.of_str("http://vk.com/a\r\nb"),
+            std.bytes.of_str("ftp://no-match.org/path"),
+            std.bytes.of_str("http://no-slash-at-all"),
+            std.bytes.of_str("http:///empty-capture"),
+            std.bytes.of_str("http://пример.рф/путь/日本語/😀"),
+            std.bytes.of_str("https://www.very-long-domain-name-exceeding-sixteen-bytes.example.org/p/q"),
+            std.bytes.of_str("http://a/"),
+            std.bytes.of_str("http://ab.cd/x"),
+            std.bytes.of_str("http://12345678/x"),
+            std.bytes.of_str("http://123456789abcdef0/x"),
+            // Invalid UTF-8 in capture and in tail.
+            [104u8, 116, 116, 112, 58, 47, 47, 0x80, 97, 47, 120],
+            [104u8, 116, 116, 112, 58, 47, 47, 97, 47, 120, 0xff, 121],
+        ]
+        // Add a > LARGE (65536) string so the odd/oversized fallback path runs too.
+        let huge: Vec<u8> = std.bytes.of_str("http://huge.example/")
+        for _ in 0..70_000 { huge.push('z') }
+        samples.push(move huge)
+
+        for (pat, by, flags) in [
+            ("^https?://(?:www\\.)?([^/]+)/.*$", "\\1", 0i64),
+            ("^https?://(?:www\\.)?([^/]*)/.*$", "\\1", 0i64),
+            ("[a-z]+", "X", REGEX_EVERY),
+        ] {
+            let cx: Context = Context.new(2)
+            let t: parquet.StrTable = parquet.StrTable.new()
+            let rcol: Col = Col.new(.Int, 0)
+            let scol: Col = Col.new(.Text, 0)
+            // 5,000 rows (> BATCH = 4096) with runs of twins and cross-batch repeats to exercise `recent` hits and misses.
+            let n: u64 = 5_000
+            let expected: Vec<Vec<u8>> = []
+            for s in samples { expected.push(plain_replace(s, pat, by, flags)?) }
+            for i in 0..n {
+                // Repeat some consecutive rows to hit `twins`, plus stride across samples.
+                let idx: u64 = if i < samples.len() { i } else if i % 3 == 0 { (i - 1) % (samples.len() - 1) } else { (i * 7) % (samples.len() - 1) }
+                rcol.vals.push(idx.to_i64())
+                scol.vals.push(t.keep(samples[idx]).to_i64())
+            }
+            let (lined, _) = parquet.StrTable.put_in_line([parquet.StrTable.new(), move t])
+            scol.dict = cx.add_dict(move lined)
+            let src: u64 = cx.add(Rows { n: n, cols: [move rcol, move scol] }, [1, 2])
+            let call: Ex = Ex {
+                op: .Call(.Word(.Regex(.Replace))),
+                typ: .Text,
+                args: [Ex.col(2, .Text), Ex.text(pat), Ex.text(by), Ex.int(flags)],
+            }
+            // Group by computed text (`Storing.Keys`) to exercise `replace_together_cached` + `RecentSlot`.
+            let out: u64 = run_tables(mut cx, Pipeline {
+                source: .Table { table: src },
+                steps: [.Compute { items: [(3, move call)] }],
+                finish: .Aggregate {
+                    keys: [1, 3],
+                    aggs: [Agg { id: 4, kind: .Count, arg: [] }],
+                    sets: [],
+                    grouping: [],
+                },
+            })?
+            assert cx.rows(out) == samples.len()
+            let idcol: view Col = cx.stored(out, 1)
+            let kcol: view Col = cx.stored(out, 3)
+            for row in 0..cx.rows(out) {
+                let idx: u64 = idcol.vals[row].to_u64()
+                assert cx.dicts[kcol.dict].at(kcol.vals[row].to_u64()) == expected[idx]
+            }
+        }
+    }
+}
+
+test "count_all adaptive UTF-8 scan matches char_count across ASCII and multi-byte stretches" {
+    let t: parquet.StrTable = parquet.StrTable.new()
+    let ids: Vec<i64> = []
+    // 30 blocks of 64 strings: ASCII, then mixed Cyrillic/CJK/emoji (> 16 blocks to exercise skip_probe), then ASCII again.
+    for blk in 0u64..30 {
+        for j in 0u64..64 {
+            let s: Vec<u8> = if blk >= 2 && blk < 22 && j % 4 == 0 {
+                std.bytes.of_str("http://пример.рф/путь/${blk}/${j}/日本語😀")
+            } else {
+                std.bytes.of_str("http://example.com/path/${blk}/${j}")
+            }
+            ids.push(t.keep(s).to_i64())
+        }
+    }
+    let out: Vec<i64> = Vec.filled<i64>(ids.len(), -1)
+    count_all(t, ids, mut out)
+    for i in 0..ids.len() { assert out[i] == parquet.char_count(t.at(ids[i].to_u64())) }
+}
