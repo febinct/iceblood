@@ -50,6 +50,7 @@ ducklake/writers.py 1 10
 mcp/pipe.py 1 8 2
 server/streamed.py 1 15
 server/numbered.py
+server/wakeups.py 400
 python/check.py
 security/files.py
 plain-parquet/large_pages.py
