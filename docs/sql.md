@@ -10,7 +10,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 |---|---|
 | [Queries](queries.md) | `SELECT`, `FROM`, `WITH`, `VALUES`, `TABLE`, `PIVOT`, `UNPIVOT` |
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
-| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] TEMP SEQUENCE`, `PREPARE`, `EXECUTE`, `EXECUTE IMMEDIATE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP [SECURE] VIEW` |
+| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] TEMP SEQUENCE`, `PREPARE`, `EXECUTE`, `EXECUTE IMMEDIATE`, `DO`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP [SECURE] VIEW` |
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] [SECURE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE [OR REPLACE] TRIGGER`, `DROP TRIGGER`, `CREATE [OR REPLACE] SEQUENCE`, `ALTER SEQUENCE .. OWNED BY`, `DROP SEQUENCE`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
@@ -110,6 +110,31 @@ EXECUTE IMMEDIATE 'SELECT * FROM sales.orders WHERE id = $id' USING 2 AS id;
 
 - **`IDENTIFIER(expr)`**: accepted where a statement names a target table, view, or schema (`INSERT INTO`, `UPDATE`, `DELETE FROM`, `MERGE INTO`, `TRUNCATE`, `CREATE TABLE`/`VIEW`/`SCHEMA`, `DROP TABLE`/`VIEW`/`SCHEMA`, `ALTER TABLE`/`VIEW`, `COMMENT ON TABLE`/`VIEW`). In `FROM`, `JOIN`, and `USING`, it is rewritten to `query_table(expr)`. `expr` must be a constant non-null, non-empty text expression (literals, variables, scalar functions, or `PREPARE` parameters filled at `EXECUTE`; no columns, subqueries, random functions, or bare protocol `?` parameters). The string is parsed strictly as a dotted identifier, each part optionally double-quoted; trailing tokens or SQL are errors. `identifier` stays usable as an ordinary table, column, or function name (`INSERT INTO identifier (a, b) ...` and `CREATE TABLE identifier (a INT)` keep their meaning unless the parenthesized expression is unambiguously non-name). Not allowed as a target in stored bodies (triggers).
 - **`EXECUTE IMMEDIATE expr [USING value [AS name], ...]`**: evaluates `expr` (constant text as above) and runs the single statement it holds, binding constant `USING` values to `?`, `$1`, or (with `AS name`) `$name`. `INTO` is not supported. `BEGIN`, `COMMIT`, `ROLLBACK`, nested `EXECUTE IMMEDIATE`, and server-refused catalog statements (`ATTACH`, `USE`, `CREATE SECRET`) are refused inside. Prepared statements named `immediate` (`EXECUTE immediate`, `EXECUTE immediate(1)`) keep working. Servers treat `EXECUTE IMMEDIATE` as a mutating statement regardless of its inner text, so it requires a writable server and the `query:mutate` scope.
+
+## DO blocks
+
+PostgreSQL-style `DO [LANGUAGE plpgsql] $$ ... $$ [LANGUAGE plpgsql]` blocks provide procedural control flow over statements (any dollar-quoted or single-quoted body; only `plpgsql` is supported).
+
+```sql
+DO $$
+DECLARE t TEXT;
+BEGIN
+    FOR t IN SELECT name FROM todo LOOP
+        EXECUTE format('INSERT INTO %I VALUES (1)', t);
+    END LOOP;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'failed: %', SQLERRM;
+END $$;
+```
+
+- **Supported**: nested `[<<label>>] [DECLARE ...] BEGIN ... [EXCEPTION WHEN OTHERS THEN ...] END [label]`; `DECLARE name [CONSTANT] type [NOT NULL] [:= | = | DEFAULT expr]` and `name RECORD`; `IF`/`ELSIF`/`ELSEIF`/`ELSE`/`END IF`; `LOOP`, `WHILE`, `FOR i IN [REVERSE] a..b [BY n]`, `FOR x[, y] IN query`, `FOR r IN query` (`r.col` for declared or undeclared `RECORD`), `FOR ... IN EXECUTE expr [USING ...]`; `EXIT`/`CONTINUE [label] [WHEN cond]`; `RETURN;`; `NULL;`; `x := expr` / `x = expr`; `SELECT ... INTO [STRICT] x[, y]`; `PERFORM ...`; `EXECUTE expr [INTO [STRICT] x] [USING ...]`; `RAISE [DEBUG|LOG|INFO|WARNING|NOTICE|EXCEPTION] 'msg %' [, args]` and bare `RAISE;` in a handler; `SQLERRM` in a handler; `GET DIAGNOSTICS n = ROW_COUNT`; `FOUND`; plus `quote_ident`, `quote_literal`, `quote_nullable` and PostgreSQL `format()` (`%s`, `%I`, `%L`, `%%`, `%n$s`) in PL expressions (SQL statements keep DuckDB's `format`).
+- **Refused**: plain `SELECT` without `INTO` (use `PERFORM`), unsupported PL/pgSQL constructs (cursors, `CASE` statement, `ASSERT`, `RETURN NEXT`/`QUERY`, `FOREACH`, `WHEN` conditions other than `OTHERS`), transactions (`BEGIN`/`COMMIT`/`ROLLBACK`), nested `DO`, `EXECUTE IMMEDIATE`, `ATTACH`/`DETACH`/`USE`/`CREATE SECRET`, and `DO` inside `PREPARE`, `EXPLAIN`, triggers, or `IMPORT DATABASE`.
+- **Differences from PostgreSQL**:
+  - Outside an explicit transaction, each statement inside a `DO` block commits on its own; work committed before an error stays.
+  - Inside `BEGIN ... COMMIT`, a `DO` block participates in the transaction, and any `EXCEPTION` clause anywhere in the block is refused before execution (no savepoints).
+  - In SQL statements inside a block, a table column wins over a variable of the same name (PostgreSQL reports ambiguity).
+  - `WHEN OTHERS` does not catch cancellation, execution timeouts, or memory limits.
+  - `RAISE NOTICE`/`INFO`/`WARNING`/`DEBUG`/`LOG` send `NoticeResponse` over PostgreSQL wire, print to stderr in the CLI/shell, and are dropped on HTTP/Flight/MCP. `RAISE EXCEPTION` returns SQLSTATE `P0001`.
 
 ## Names
 

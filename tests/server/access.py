@@ -780,7 +780,7 @@ def run():
         _, fl_err = flight_query(flight_port, alice_ro_key, sql)
         check(f"Flight denied without write scope: {label}", fl_err is not None, fl_err)
 
-    # Read-only server (no --allow-writes) refuses IDENTIFIER writes and EXECUTE IMMEDIATE (even SELECT) across all protocols.
+    # Read-only server (no --allow-writes) refuses IDENTIFIER writes, EXECUTE IMMEDIATE, and DO (even no-op) across all protocols.
     ro_http = free_port()
     ro_pg = free_port()
     ro_flight = free_port()
@@ -805,6 +805,8 @@ def run():
         ("INSERT IDENTIFIER('a')", "INSERT INTO IDENTIFIER('a') VALUES (99, 'ro')"),
         ("EXECUTE IMMEDIATE SELECT a", "EXECUTE IMMEDIATE 'SELECT * FROM a'"),
         ("EXECUTE IMMEDIATE INSERT a", "EXECUTE IMMEDIATE 'INSERT INTO a VALUES (99, ''ro'')'"),
+        ("DO NULL", "DO $$ BEGIN NULL; END $$"),
+        ("DO PERFORM a", "DO $$ BEGIN PERFORM * FROM a; END $$"),
     ]:
         st, _, _, err = http_query(ro_http, alice_key, sql)
         check(f"RO server HTTP denied: {label}", st in (400, 403) and (err or {}).get("sqlstate") == "25006", (st, err))
@@ -814,6 +816,107 @@ def run():
         check(f"RO server PG extended denied: {label}", ext_err is not None and ext_err["sqlstate"] == "25006", ext_err)
         _, fl_err = flight_query(ro_flight, alice_key, sql)
         check(f"RO server Flight denied: {label}", fl_err is not None, fl_err)
+
+    # 9b. DO blocks across HTTP, PG simple, PG extended, Flight, and MCP (allowed, hidden table b, and write scope)
+    do_denied_on_b = [
+        ("DO IF b", "DO $$ BEGIN IF (SELECT count(*) FROM b) > 0 THEN NULL; END IF; END $$"),
+        ("DO FOR b", "DO $$ BEGIN FOR r IN SELECT id FROM b LOOP NULL; END LOOP; END $$"),
+        ("DO PERFORM b", "DO $$ BEGIN PERFORM * FROM b; END $$"),
+        ("DO SELECT INTO b", "DO $$ DECLARE x BIGINT; BEGIN SELECT id INTO x FROM b; END $$"),
+        ("DO EXECUTE b", "DO $$ BEGIN EXECUTE 'SELECT * FROM b'; END $$"),
+        ("DO INSERT b", "DO $$ BEGIN INSERT INTO b VALUES (9, 'x'); END $$"),
+    ]
+    for label, sql in do_denied_on_b:
+        st, _, _, err = http_query(http_port, alice_key, sql)
+        check(f"HTTP DO denied on b for alice: {label}", st == 404 and (err or {}).get("sqlstate") == "42P01", (st, err))
+        _, pg_err = pg_alice.query(sql)
+        check(f"PG simple DO denied on b for alice: {label}", pg_err is not None and pg_err["sqlstate"] == "42P01", pg_err)
+        _, _, ext_err = pg_alice.exec_extended(sql)
+        check(f"PG extended DO denied on b for alice: {label}", ext_err is not None and ext_err["sqlstate"] == "42P01", ext_err)
+        _, fl_err = flight_query(flight_port, alice_key, sql)
+        check(f"Flight DO denied on b for alice: {label}", fl_err is not None, fl_err)
+
+    # Alice CAN run DO on `a` across HTTP, PG simple, PG extended, Flight, and MCP execute tool.
+    do_ok_sql = "DO $$ BEGIN IF (SELECT count(*) FROM a) >= 0 THEN RAISE NOTICE 'ok_a'; END IF; END $$"
+    st, _, _, err = http_query(http_port, alice_key, do_ok_sql)
+    check("HTTP DO on a allowed for alice", st == 200, (st, err))
+    _, err_pg = pg_alice.query(do_ok_sql)
+    check("PG simple DO on a allowed for alice", err_pg is None, err_pg)
+    _, tag_do, err_ext = pg_alice.exec_extended(do_ok_sql)
+    check("PG extended DO on a returns DO tag", err_ext is None and tag_do == "DO", (tag_do, err_ext))
+    _, err_fl = flight_query(flight_port, alice_key, do_ok_sql)
+    check("Flight DO on a allowed for alice", err_fl is None, err_fl)
+
+    # PG Parse/Describe on DO must NOT execute the block.
+    _, p_do_err = pg_alice.parse_describe("DO $$ BEGIN INSERT INTO a VALUES (8888, 'no_run'); END $$")
+    check("PG Parse/Describe DO succeeds without executing", p_do_err is None, p_do_err)
+    r_chk, e_chk = pg_alice.query("SELECT count(*) FROM a WHERE id = 8888")
+    check("PG Parse/Describe DO did not insert", e_chk is None and r_chk == [["0"]], (r_chk, e_chk))
+
+    # MCP: `query` tool refuses DO; `execute` tool runs DO on `a`, hides `b`, and is denied without query:mutate.
+    _, is_err_q, txt_q = mcp_call(http_port, alice_key, "query", {"sql": do_ok_sql})
+    check("MCP query tool refuses DO", is_err_q is True, txt_q)
+    _, is_err_e, txt_e = mcp_call(http_port, alice_key, "execute", {"sql": do_ok_sql})
+    check("MCP execute tool runs DO on a", is_err_e is False, txt_e)
+    _, is_err_b1, txt_b1 = mcp_call(http_port, alice_key, "execute", {"sql": "DO $$ BEGIN PERFORM * FROM b; END $$"})
+    _, is_err_b2, txt_b2 = mcp_call(http_port, alice_key, "execute", {"sql": "DO $$ BEGIN PERFORM * FROM no_such_tbl; END $$"})
+    check("MCP execute tool hides b inside DO", is_err_b1 and is_err_b2 and norm_missing(txt_b1, "b", "<T>") == norm_missing(txt_b2, "no_such_tbl", "<T>"), (txt_b1, txt_b2))
+    st_ro_m, is_err_ro, txt_ro_m = mcp_call(http_port, alice_ro_key, "execute", {"sql": do_ok_sql})
+    check("MCP execute tool denied without query:mutate", st_ro_m == 403 or is_err_ro is True, (st_ro_m, is_err_ro, txt_ro_m))
+
+    # Caller without write scope (alice_ro) cannot run DO across any protocol (and learns nothing about b).
+    for label, sql in [
+        ("DO NULL", "DO $$ BEGIN NULL; END $$"),
+        ("DO PERFORM b", "DO $$ BEGIN PERFORM * FROM b; END $$"),
+    ]:
+        st, _, _, err = http_query(http_port, alice_ro_key, sql)
+        check(f"HTTP DO denied without write scope: {label}", st == 403 and (err or {}).get("sqlstate") == "42501", (st, err))
+        _, pg_err = pg_ro.query(sql)
+        check(f"PG simple DO denied without write scope: {label}", pg_err is not None and pg_err["sqlstate"] == "42501", pg_err)
+        _, _, ext_err = pg_ro.exec_extended(sql)
+        check(f"PG extended DO denied without write scope: {label}", ext_err is not None and ext_err["sqlstate"] == "42501", ext_err)
+        _, fl_err = flight_query(flight_port, alice_ro_key, sql)
+        check(f"Flight DO denied without write scope: {label}", fl_err is not None, fl_err)
+
+    # Read-only server (no --allow-writes) refuses DO across HTTP, PG simple, PG extended, Flight, and MCP,
+    # even for admin boss and without revealing anything about hidden table b.
+    ro_http_port = free_port()
+    ro_pg_port = free_port()
+    ro_flight_port = free_port()
+    srv_ro = subprocess.Popen(
+        [
+            BIN, "serve", "--no-init",
+            "--folder", data_dir, "--auth-config", cfg_path,
+            "--listen", f"127.0.0.1:{ro_http_port}",
+            "--pg-listen", f"127.0.0.1:{ro_pg_port}",
+            "--flight-listen", f"127.0.0.1:{ro_flight_port}",
+            "--queries", "2", "--workers", "1",
+        ],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    atexit.register(lambda: (srv_ro.terminate(), srv_ro.wait(timeout=5)) if srv_ro.poll() is None else None)
+    wait_ready(ro_http_port, static_tok)
+    pg_ro_srv = PgConn(ro_pg_port, "alice", "alice-pass-123")
+    atexit.register(pg_ro_srv.close)
+    for label, sql in [
+        ("DO NULL", "DO $$ BEGIN NULL; END $$"),
+        ("DO PERFORM b", "DO $$ BEGIN PERFORM * FROM b; END $$"),
+    ]:
+        st, _, _, err = http_query(ro_http_port, alice_key, sql)
+        check(f"RO server HTTP DO refused ({label})", st == 403 and (err or {}).get("sqlstate") == "25006", (st, err))
+        st_b, _, _, err_b = http_query(ro_http_port, boss_key, sql)
+        check(f"RO server HTTP DO refused for boss ({label})", st_b == 403 and (err_b or {}).get("sqlstate") == "25006", (st_b, err_b))
+        _, pg_err = pg_ro_srv.query(sql)
+        check(f"RO server PG simple DO refused ({label})", pg_err is not None and pg_err["sqlstate"] == "25006", pg_err)
+        _, _, ext_err = pg_ro_srv.exec_extended(sql)
+        check(f"RO server PG extended DO refused ({label})", ext_err is not None and ext_err["sqlstate"] == "25006", ext_err)
+        _, fl_err = flight_query(ro_flight_port, alice_key, sql)
+        check(f"RO server Flight DO refused ({label})", fl_err is not None, fl_err)
+        st_m, is_err_m, txt_m = mcp_call(ro_http_port, alice_key, "execute", {"sql": sql})
+        check(f"RO server MCP execute DO refused ({label})", st_m in (403, 200) and (st_m == 403 or is_err_m), (st_m, is_err_m, txt_m))
+    pg_ro_srv.close()
+    srv_ro.terminate()
+    srv_ro.wait(timeout=5)
 
     # 10. Confirm hr.payroll and b are completely unchanged after all denied write attempts
     rows_after, err_after = pg_boss.query("SELECT id, salary FROM hr.payroll ORDER BY id")

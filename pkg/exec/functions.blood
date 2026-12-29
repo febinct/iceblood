@@ -101,6 +101,10 @@ pub enum Word {
     Format
     Print
     JoinPaths
+    /// PostgreSQL `quote_ident`, `quote_literal`, and PL/pgSQL `format`.
+    QuoteIdent
+    QuoteLiteral
+    PgFormat
     /// Letters with their accents as one character, and without them.
     Compose
     StripAccents
@@ -167,11 +171,14 @@ pub fn Word.reads_wide(w: Word) -> bool { w is .HexNumber | .BitsNumber | .Bit(.
 pub fn Word.appends(w: Word) -> bool {
     w is .Hex | .HexNumber | .Bits | .BitsNumber | .ToBase64 | .FromHex | .FromBits | .FromBase64 | .Chr | .ToBase | .FormatBytes | .FormatDecimalBytes
         | .StripAccents | .Reverse | .Translate | .TrimOf | .LeftTrimOf | .RightTrimOf | .Left | .Right | .SplitPart | .PartAt | .PadLeft | .PadRight
-        | .Repeat | .UrlEncode | .FileName | .DirName | .DirPath | .Overlay
+        | .Repeat | .UrlEncode | .FileName | .DirName | .DirPath | .Overlay | .QuoteIdent | .QuoteLiteral
 }
 
 /// Whether `w` takes any number of arguments of any type, which only [[Worker.call_row]] can hand it.
-pub fn Word.gathers(w: Word) -> bool { w is .Format | .Print | .JoinPaths }
+pub fn Word.gathers(w: Word) -> bool { w is .Format | .Print | .JoinPaths | .PgFormat }
+
+/// Whether `w` handles NULL arguments itself (NULL only when its first argument is NULL).
+pub fn Word.takes_nulls(w: Word) -> bool { w == .PgFormat }
 
 /// What it takes to run a function, for whoever turns expressions into code.
 @derive(Copy, Eq, Show)
@@ -205,7 +212,7 @@ pub fn Func.traits(f: Func) -> Traits {
         .Statistic(.Mean | .Bins | .ExactBins | .Widths) => (true, true, .Call),
         .Statistic(.Between | .OneOf | .Around | .Before | .Mode | .Mad | .Entropy | .Histogram | .Top | .Differing) => (true, false, .Call),
         .Draw(_) => (true, false, .Call),
-        .Word(w) => (true, refusal(w).len() > 0, .Call),
+        .Word(w) => (!w.takes_nulls(), refusal(w).len() > 0, .Call),
         .Json(j) => (!j.takes_nulls(), j.fails(), .Call),
         .Moment(m) => (true, m.fails(), .Plain),
         .Spans(m) => (true, m.fails(), .Plain),
@@ -243,6 +250,7 @@ priv fn refusal(w: Word) -> str {
         .UrlDecode => "URL_DECODE found bytes that aren't UTF-8",
         .Bar => "BAR takes a width from 1 to 1000 and finite numbers",
         .Format | .Print => "FORMAT and PRINTF found a pattern that they can't read, or a value that doesn't go with it",
+        .PgFormat => "format() found an invalid format specifier or argument",
         .JoinPaths => "PATH_JOIN takes paths that start in the first one",
         .ReadSize => "PARSE_FORMATTED_BYTES takes a number with a unit: B, KB, MB, GB or TB for powers of 1000, KiB, MiB, GiB or TiB for those of 1024",
         .ReadWhole | .ReadVast | .ReadSingle | .ReadNanos | .ReadZoned | .NumberOf => "a value can't become the type it is cast to",
@@ -257,7 +265,7 @@ priv fn refusal(w: Word) -> str {
         | .DirName | .DirPath | .PathParts | .EscapeRegex | .Like | .Glob | .LeftSeen | .RightSeen | .SubstringSeen | .LengthSeen
         | .Md5 | .Sha1 | .Sha256 | .DayName | .MonthName | .WriteMoment | .SortKey | .Compose | .StripAccents | .HashText | .HashUuid
         | .UuidOfNumber | .NumberOfUuid | .WordsOfId | .WordOfText | .WordsOfText | .KeyOfId(_) | .IdOfKey(_) | .TextOfWords(_)
-        | .ShowVast | .ShowSingle | .ShowNanos | .ShowZoned | .NameAt | .Md5Lower | .Md5Upper | .XxHash | .XxHashNumber | .UuidVersion => "",
+        | .ShowVast | .ShowSingle | .ShowNanos | .ShowZoned | .NameAt | .Md5Lower | .Md5Upper | .XxHash | .XxHashNumber | .UuidVersion | .QuoteIdent | .QuoteLiteral => "",
     }
 }
 
@@ -439,8 +447,10 @@ priv fn word_call(w: Word, a: [u8], b: [u8], c: [u8], x: [i64; 4], n: u64, mut o
         .UuidMoment => { return uuid_moment(a) }
         .Bit(f) => { return bits_call(f, a, b, x, mut out) }
         .Bignum(f) => { return bignum_call(f, a, b, x, mut out) }
+        .QuoteIdent => pg_quote_ident(a, mut out),
+        .QuoteLiteral => pg_quote_literal(a, mut out),
         // [[Worker.call_row]] runs these.
-        .Regex(_) | .Zone(_) | .SortKey | .TagKey | .Raise | .RaiseOverflow | .Format | .Print | .JoinPaths => { return .Fail }
+        .Regex(_) | .Zone(_) | .SortKey | .TagKey | .Raise | .RaiseOverflow | .Format | .Print | .JoinPaths | .PgFormat => { return .Fail }
     }
     .Text
 }
@@ -449,6 +459,14 @@ priv fn word_call(w: Word, a: [u8], b: [u8], c: [u8], x: [i64; 4], n: u64, mut o
 pub fn fold_word(e: Ex) -> Option<Ex> {
     let .Call(.Word(w)) = e.op else { return .None }
     if w.gathers() {
+        if w.takes_nulls() {
+            if e.args.len() == 0 { return .None }
+            if e.args[0].op == .Null { return .Some(Ex.null(e.typ)) }
+            for a in e.args {
+                if a.op != .Const && a.op != .Null { return .None }
+            }
+            return gathered_constants(w, e)
+        }
         for a in e.args {
             if a.op == .Null { return .Some(Ex.null(e.typ)) }
             if a.op != .Const { return .None }

@@ -104,6 +104,17 @@ priv fn pg_engine_describe(mut c: Conn, mut d: Desk, s: Site, r: Request, id: st
     true
 }
 
+priv fn pg_notice_info(n: engine.Notice) -> pgwire.ErrorInfo {
+    let sev: pgwire.Severity = match n.level {
+        "DEBUG" => .Debug,
+        "LOG" => .Log,
+        "INFO" => .Info,
+        "WARNING" => .Warning,
+        _ => .Notice,
+    }
+    pgwire.ErrorInfo.new(sev, "00000", n.message)
+}
+
 priv fn pg_engine_run(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, body: [u8]) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Failed }
 {
@@ -111,10 +122,32 @@ priv fn pg_engine_run(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, bo
     let mine: Request = r.clone()
     mine.zone = ask.format.timezone.clone()
     let k: u64 = take_slot(s, r, id) catch { f => fail .Bad(f) }
-    let got: Result<engine.PgExecAnswer, pgwire.ErrorInfo> = pg_carry_out(d.place, s, k, mine, id, ask)
+    let (got, err_notices): (Result<engine.PgExecAnswer, pgwire.ErrorInfo>, Vec<engine.Notice>) = pg_carry_out(d.place, s, k, mine, id, ask)
     // Whoever reads slowly must not hold the engine.
     let_go(s, id, k)
-    let ans: engine.PgExecAnswer = match move got { .Ok(x) => move x, .Err(ei) => fail .Bad(fault(400, ei.code, ei.message)) }
+    let ans: engine.PgExecAnswer = match move got {
+        .Ok(x) => move x,
+        .Err(ei) => {
+            if err_notices.len() == 0 { fail .Bad(fault(400, ei.code, ei.message)) }
+            let at: u64 = std.sys.Clock.now()
+            let _ = s.queries.with(|mut q: Registry| -> bool { q.open(id, 1, at) })
+            let whole: Result<(), Lost> = try {
+                c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n${closing(r.close)}\r\n", "")?
+                let nbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+                for nt in err_notices { pgwire.encode_notice_response(pg_notice_info(nt), mut nbuf) }
+                pg_send_record(mut c, mut d, PG_REC_ROWS, nbuf.view_of())?
+                let eout: std.bytes.Bytes = std.bytes.Bytes.new()
+                push_len_str(ei.code, mut eout)
+                push_len_str(ei.message, mut eout)
+                pg_send_record(mut c, mut d, PG_REC_ERROR, eout.view_of())?
+                c.send(mut d.poller, "0\r\n\r\n", "")?
+            }
+            let end: u64 = std.sys.Clock.now()
+            s.queries.with(|mut q: Registry| { q.finish(id, whole is .Ok(_), end) })
+            if whole is .Err(_) { fail .Gone }
+            return true
+        }
+    }
     let at: u64 = std.sys.Clock.now()
     // What a change did is told even if it was cancelled meanwhile.
     if !s.queries.with(|mut q: Registry| -> bool { q.open(id, 1, at) }) && !engine.may_change(ask.sql) {
@@ -160,18 +193,18 @@ priv fn pg_send_record(mut c: Conn, mut d: Desk, kind: u8, payload: [u8]) needs 
 // ---- On a slot ----
 
 /// Carries out a statement on slot `k`, within the memory and the workers that any other query would get there.
-priv fn pg_carry_out(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, ask: PgAsk) -> Result<engine.PgExecAnswer, pgwire.ErrorInfo>
+priv fn pg_carry_out(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, ask: PgAsk) -> (Result<engine.PgExecAnswer, pgwire.ErrorInfo>, Vec<engine.Notice>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory }
 {
-    if (try check_affinity(s, k, r)) is .Err(f) { return .Err(pg_error_from(f)) }
+    if (try check_affinity(s, k, r)) is .Err(f) { return (.Err(pg_error_from(f)), []) }
     let values: Vec<engine.Value> = []
     for i in 0..ask.params.len() {
-        let v: engine.Value = pg_decode_param(ask.params[i].clone(), if i < ask.oids.len() { ask.oids[i] } else { pgwire.OID_TEXT }, ask.formats.code_at(i)) catch { we => return .Err(we.to_error_info()) }
+        let v: engine.Value = pg_decode_param(ask.params[i].clone(), if i < ask.oids.len() { ask.oids[i] } else { pgwire.OID_TEXT }, ask.formats.code_at(i)) catch { we => return (.Err(we.to_error_info()), []) }
         values.push(v)
     }
-    let (kind, _) = engine.classify_statement(ask.sql) catch { e => return .Err(pg_error_of(e)) }
+    let (kind, _) = engine.classify_statement(ask.sql) catch { e => return (.Err(pg_error_of(e)), []) }
     // The session knows about transactions, so they begin and end there.
-    if kind is .Begin { .. } | .Commit | .Rollback { return .Err(pgwire.ErrorInfo.error("0A000", "a transaction begins and ends with a statement of its own")) }
+    if kind is .Begin { .. } | .Commit | .Rollback { return (.Err(pgwire.ErrorInfo.error("0A000", "a transaction begins and ends with a statement of its own")), []) }
     let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let got: Result<engine.Answer, engine.Error> = if ask.timeout_ms == 0 { pg_through(within, s, k, r, id, ask.sql, values) } else {
         let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
@@ -189,9 +222,12 @@ priv fn pg_carry_out(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id
         }
     }
     match move got {
-        .Ok(a) => .Ok(engine.pg_answer(kind, move a)),
+        .Ok(a) => (.Ok(engine.pg_answer(kind, move a)), []),
         // A statement that was done before it heard of the end of its time is done.
-        .Err(e) => .Err(if over.load(.Acquire) { pgwire.ErrorInfo.error("57014", "canceling statement due to statement timeout") } else { pg_error_of(e) }),
+        .Err(e) => {
+            let notices: Vec<engine.Notice> = s.slots[k].lake.with(|mut l: engine.Lake| -> Vec<engine.Notice> { l.take_notices() })
+            (.Err(if over.load(.Acquire) { pgwire.ErrorInfo.error("57014", "canceling statement due to statement timeout") } else { pg_error_of(e) }), move notices)
+        }
     }
 }
 
@@ -208,8 +244,16 @@ priv fn pg_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: 
 priv fn pg_pour(mut c: Conn, mut d: Desk, s: Site, to: PgSink, move ans: engine.PgExecAnswer, ask: PgAsk) -> Result<PgDone, pgwire.ErrorInfo>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, objstore.Host } fails { Lost }
 {
-    let engine.PgExecAnswer { tag, include_count, rows } = move ans
+    let engine.PgExecAnswer { tag, include_count, rows, notices } = move ans
     let kept: std.bytes.Bytes = std.bytes.Bytes.new()
+    if notices.len() > 0 {
+        let nbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for nt in notices { pgwire.encode_notice_response(pg_notice_info(nt), mut nbuf) }
+        if !pg_pass_on(mut c, mut d, s, to, mut nbuf, mut kept)? {
+            if move rows is .Some(a) { a.close() }
+            return .Err(too_much_kept())
+        }
+    }
     let .Some(a) = move rows else {
         if ask.copy is .Some(_) { return .Err(pgwire.ErrorInfo.error("42601", "COPY needs a query that returns rows")) }
         return .Ok(PgDone { tag: tag, counted: false, rows: 0, kept: move kept })
@@ -367,10 +411,13 @@ priv fn pg_run(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, ask: PgAsk, ke
         if pg.tx_slot is .Some(_) { r.transaction = "here" }
         r.zone = ask.format.timezone.clone()
         let k: u64 = pg_step_in(pg, s) catch { f => return .Err(pg_error_from(f)) }
-        let got: Result<engine.PgExecAnswer, pgwire.ErrorInfo> = pg_carry_out(d.place, s, k, r, "", ask)
+        let (got, err_notices): (Result<engine.PgExecAnswer, pgwire.ErrorInfo>, Vec<engine.Notice>) = pg_carry_out(d.place, s, k, r, "", ask)
         pg_step_out(pg, s, k)
         match move got {
-            .Err(ei) => return .Err(ei),
+            .Err(ei) => {
+                for nt in err_notices { pgwire.encode_notice_response(pg_notice_info(nt), mut pg.tx_buf) }
+                return .Err(ei)
+            }
             .Ok(ans) => {
                 if !keep { if (try pg_flush_out(mut c, mut pg, mut d)) is .Err(_) {
                     if move ans.rows is .Some(a) { a.close() }

@@ -382,6 +382,21 @@ execute immediate 'drop view hr.hidvie'
 execute immediate 'describe hr.hidden'
 execute immediate 'select * from hr.hidden where id = ?' using 1
 execute immediate 'insert into identifier(?) values (9, 9, ''x'')' using 'hr.hidden'
+do $$ begin if (select count(*) from hr.hidden) > 0 then null; end if; end $$
+do $$ begin if exists (select 1 from hr.hidden) then null; end if; end $$
+do $$ begin for r in select id from hr.hidden loop null; end loop; end $$
+do $$ begin perform * from hr.hidden; end $$
+do $$ declare x bigint; begin select id into x from hr.hidden; end $$
+do $$ declare x bigint; begin select id into strict x from hr.hidden; end $$
+do $$ begin execute 'select * from hr.hidden'; end $$
+do $$ begin execute 'insert into hr.hidden values (9, 9, ''x'')'; end $$
+do $$ begin insert into hr.hidden values (9, 9, 'x'); end $$
+do $$ begin begin if (select count(*) from hr.hidden) > 0 then null; end if; exception when others then raise exception '%', sqlerrm; end; end $$
+do $$ begin begin for r in select id from hr.hidden loop null; end loop; exception when others then raise exception '%', sqlerrm; end; end $$
+do $$ begin begin perform * from hr.hidden; exception when others then raise exception '%', sqlerrm; end; end $$
+do $$ declare x bigint; begin begin select id into x from hr.hidden; exception when others then raise exception '%', sqlerrm; end; end $$
+do $$ begin begin execute 'select * from hr.hidden'; exception when others then raise exception '%', sqlerrm; end; end $$
+do $$ begin begin insert into hr.hidden values (9, 9, 'x'); exception when others then raise exception '%', sqlerrm; end; end $$
 """.strip().split("\n")
 
 

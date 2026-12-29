@@ -1,0 +1,117 @@
+/// Unit tests for `DO` block parsing, error locations, redaction, and statement splitters.
+namespace sql
+
+test "DO block accepts dollar-quoted and single-quoted bodies and LANGUAGE plpgsql" {
+    for good in [
+        "DO $$$$ BEGIN NULL; END $$$$",
+        "DO $$$$ BEGIN NULL; END; $$$$;",
+        "DO LANGUAGE plpgsql $$$$ BEGIN NULL; END $$$$",
+        "DO $$$$ BEGIN NULL; END $$$$ LANGUAGE plpgsql",
+        "DO LANGUAGE 'PLPGSQL' $$tag$$ BEGIN NULL; END $$tag$$",
+        "DO 'BEGIN NULL; END;'",
+        "DO $$body$$ <<outer_blk>> DECLARE x INT := 1; c CONSTANT TEXT = 'hi'; r RECORD; BEGIN IF x = 1 THEN NULL; ELSIF x = 2 THEN NULL; ELSEIF x = 3 THEN NULL; ELSE NULL; END IF; END outer_blk; $$body$$",
+        "DO $$$$ DECLARE a INT := 0; BEGIN <<lp>> LOOP a := a + 1; CONTINUE lp WHEN a < 2; EXIT lp WHEN a >= 3; END LOOP lp; END $$$$",
+        "DO $$$$ BEGIN WHILE false LOOP NULL; END LOOP; FOR i IN 1..5 BY 2 LOOP NULL; END LOOP; FOR j IN REVERSE 5..1 LOOP NULL; END LOOP; END $$$$",
+        "DO $$$$ DECLARE t TEXT; BEGIN FOR t IN SELECT name FROM todo LOOP EXECUTE format('INSERT INTO %I VALUES (1)', t); END LOOP; END $$$$",
+        "DO $$$$ DECLARE x INT; y TEXT; BEGIN FOR x, y IN EXECUTE 'SELECT $$1, $$2' USING 1, 'a' LOOP NULL; END LOOP; END $$$$",
+        "DO $$$$ DECLARE n INT; BEGIN SELECT 1 INTO STRICT n; PERFORM 1 FROM a; GET DIAGNOSTICS n = ROW_COUNT; RAISE NOTICE 'n=%', n; RETURN; END $$$$",
+        "DO $$$$ BEGIN INSERT INTO a VALUES (1); EXCEPTION WHEN OTHERS THEN RAISE NOTICE '%', SQLERRM; RAISE; END $$$$",
+    ] {
+        let (s, n) = parse_statement(good)?
+        assert s is .DoBlock { .. }
+        assert n == 0
+    }
+
+    // Nested exception flag propagates to outer DoBlock.
+    let (s, _) = parse_statement("DO $$$$ BEGIN BEGIN NULL; EXCEPTION WHEN OTHERS THEN NULL; END; END $$$$")?
+    if s is .DoBlock { block } { assert block.has_exception } else { assert false }
+    let (s2, _) = parse_statement("DO $$$$ BEGIN BEGIN NULL; END; END $$$$")?
+    if s2 is .DoBlock { block } { assert !block.has_exception } else { assert false }
+}
+
+test "DO block rejects unsupported syntax, forbidden statements, and bad labels while parsing" {
+    for (bad, expect) in [
+        ("DO LANGUAGE sql $$$$ BEGIN NULL; END $$$$", "only plpgsql"),
+        ("DO LANGUAGE plpgsql $$$$ BEGIN NULL; END $$$$ LANGUAGE plpgsql", "more than once"),
+        ("DO $$$$ BEGIN SELECT 1; END $$$$", "PERFORM"),
+        ("DO $$$$ BEGIN CASE WHEN true THEN NULL; END CASE; END $$$$", "CASE"),
+        ("DO $$$$ BEGIN ASSERT true; END $$$$", "ASSERT"),
+        ("DO $$$$ BEGIN RETURN 1; END $$$$", "RETURN"),
+        ("DO $$$$ BEGIN RETURN NEXT 1; END $$$$", "RETURN NEXT"),
+        ("DO $$$$ BEGIN RETURN QUERY SELECT 1; END $$$$", "RETURN QUERY"),
+        ("DO $$$$ DECLARE c CURSOR FOR SELECT 1; BEGIN NULL; END $$$$", "cursors"),
+        ("DO $$$$ BEGIN OPEN c; END $$$$", "cursors"),
+        ("DO $$$$ BEGIN FOREACH x IN ARRAY a LOOP NULL; END LOOP; END $$$$", "FOREACH"),
+        ("DO $$$$ DECLARE x a.b%TYPE; BEGIN NULL; END $$$$", "%TYPE"),
+        ("DO $$$$ DECLARE x CONSTANT INT; BEGIN NULL; END $$$$", "CONSTANT"),
+        ("DO $$$$ DECLARE r RECORD := 1; BEGIN NULL; END $$$$", "RECORD"),
+        ("DO $$$$ DECLARE x INT; x TEXT; BEGIN NULL; END $$$$", "duplicate"),
+        ("DO $$$$ BEGIN NULL; EXCEPTION WHEN division_by_zero THEN NULL; END $$$$", "WHEN OTHERS"),
+        ("DO $$$$ BEGIN RAISE; END $$$$", "exception handler"),
+        ("DO $$$$ BEGIN EXIT; END $$$$", "outside a loop"),
+        ("DO $$$$ BEGIN CONTINUE; END $$$$", "outside a loop"),
+        ("DO $$$$ BEGIN EXIT nope; END $$$$", "no label"),
+        ("DO $$$$ <<b1>> BEGIN CONTINUE b1; END b1; $$$$", "no loop"),
+        ("DO $$$$ <<b1>> BEGIN NULL; END b2; $$$$", "does not match"),
+        ("DO $$$$ BEGIN BEGIN; END $$$$", "transactions"),
+        ("DO $$$$ BEGIN COMMIT; END $$$$", "transactions"),
+        ("DO $$$$ BEGIN ROLLBACK; END $$$$", "transactions"),
+        ("DO $$$$ BEGIN DO $$in$$ BEGIN NULL; END $$in$$; END $$$$", "nested DO"),
+        ("DO $$$$ BEGIN EXECUTE IMMEDIATE 'SELECT 1'; END $$$$", "EXECUTE IMMEDIATE"),
+        ("DO $$$$ BEGIN ATTACH ':memory:' AS m; END $$$$", "ATTACH"),
+        ("DO $$$$ BEGIN USE other; END $$$$", "ATTACH"),
+        ("DO $$$$ BEGIN CREATE SECRET s (TYPE s3); END $$$$", "SECRET"),
+        ("DO $$$$ DECLARE n INT; BEGIN GET DIAGNOSTICS n = PG_CONTEXT; END $$$$", "ROW_COUNT"),
+        ("PREPARE p AS DO $$$$ BEGIN NULL; END $$$$", "prepared"),
+        ("EXPLAIN DO $$$$ BEGIN NULL; END $$$$", "explained"),
+    ] {
+        let r: Result<(Statement, u64), SyntaxError> = try parse_statement(bad)
+        match r {
+            .Ok(_) => assert false,
+            .Err(SyntaxError { what, .. }) => assert std.text.lower(what).contains(std.text.lower(expect)),
+        }
+    }
+}
+
+test "DO block errors report position inside sent text and deep nesting does not overflow" {
+    let sent: str = "DO $$$$\nBEGIN\n    SELECT 1;\nEND $$$$"
+    let r: Result<(Statement, u64), SyntaxError> = try parse_statement(sent)
+    if r is .Err(SyntaxError { at, .. }) {
+        let (line, col) = position(sent, at)
+        assert line == 3 && col == 5
+    } else { assert false }
+
+    // Single-quoted body also maps positions accurately.
+    let sq: str = "DO '\nBEGIN\n  SELECT 1;\nEND;'"
+    let r2: Result<(Statement, u64), SyntaxError> = try parse_statement(sq)
+    if r2 is .Err(SyntaxError { at, .. }) {
+        let (line, col) = position(sq, at)
+        assert line == 3 && col == 3
+    } else { assert false }
+
+    // Deeply nested blocks hit MAX_DEPTH cleanly without stack overflow.
+    let deep: str = "DO $$$$ ${std.text.repeat("BEGIN ", 250)}NULL; ${std.text.repeat("END; ", 250)}$$$$"
+    assert (try parse_statement(deep)) is .Err(SyntaxError { .. })
+}
+
+test "redact hides DO block body, operation says DO, and splitters keep dollar-quoted bodies whole" {
+    let txt: str = "DO LANGUAGE plpgsql $$$$ BEGIN INSERT INTO a VALUES ('TOP_SECRET_999'); END $$$$"
+    let red: str = redact(txt)
+    assert red == "DO LANGUAGE plpgsql ?"
+    assert !red.contains("TOP_SECRET_999")
+    assert operation(txt) == "DO"
+    assert operation("DO $$$$ BEGIN NULL; END $$$$") == "DO"
+
+    // Dollar-quoted body containing `;`, `$1`, `'`, `--`, and another dollar tag stays one statement in all splitters.
+    let script: str = "DO $$outer$$ BEGIN EXECUTE $$in$$ SELECT $$1; -- comment; 'a;b' $$in$$ USING 1; END $$outer$$; SELECT 2;"
+    let parts: Vec<(u64, str)> = split(script)?
+    assert parts.len() == 2
+    assert parts[0].1.starts_with("DO $$outer$$")
+    assert parts[1].1 == "SELECT 2"
+
+    // Shell / notebook spans splitter (`statement_end`, `is_complete`).
+    let end0: u64 = statement_end(script, 0)
+    assert script[0..end0].ends_with("$$outer$$;")
+    assert is_complete(script)
+    assert !is_complete("DO $$$$ BEGIN NULL; END")
+}
