@@ -40,6 +40,8 @@ test "a row group is cut if the files that are open tell that there are few" {
         s.next_file = files
         s.footers = opening
         s.begun = 1
+        s.rows_total = found * 256_000
+        s.rows_queued = (found - 1) * 256_000
         for _ in 1..found { s.ready.push(long_unit(256_000)) }
         let lock: std.sync.Mutex<State> = std.sync.Mutex.new<State>(move s)
         let (long, short): (u64, u64) = (cuts_of_few(lock, plan, long_unit(256_000)), cuts_of_few(lock, plan, long_unit(64_000)))
@@ -200,4 +202,382 @@ test "group_range_ppm with but respects inexact stats, nulls, and unit conversio
         ranges: [],
     }
     assert group_range_ppm(m_dec, 0, 1, df, dec_spec, ne5) is .None
+}
+
+/// A unit of `live` live rows out of `rows` total rows, counted in [[State.rows_left]].
+priv fn sized_unit(rows: u64, live: u64) -> Unit {
+    let u: Unit = paged([1, 2, 3, 4], 9)
+    let words: u64 = (rows + 63) / 64
+    u.rows = rows
+    u.live = Vec.filled<u64>(words, std.u64.MAX)
+    if live < words * 64 { clear_rows(mut u.live, live, words * 64) }
+    u.counted_rows = live
+    u
+}
+
+test "proportional shares cover skewed, dense, and tail scans" {
+    let plan: Plan = many_local(100)
+    // 1. 4 of 400 surviving with skewed post-narrow sizes (like ClickBench Q36/Q39): pieces must never double-count.
+    {
+        let s: State = start_state(plan)?
+        s.next_file = 100
+        s.footers = 0
+        s.open = 4
+        s.rows_total = 62_734 + 124_682 + 136_931 + 413_825
+        // When all 4 are taken by workers, no unbegun rows remain waiting; each gets its share up to live/LEAST_OF_FEW.
+        s.rows_queued = 0
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new<State>(move s)
+        assert cuts_of_few(lock, plan, sized_unit(1_000_000, 413_825)) == 12
+        assert cuts_of_few(lock, plan, sized_unit(1_000_000, 136_931)) == 4
+        assert cuts_of_few(lock, plan, sized_unit(1_000_000, 124_682)) == 3
+        assert cuts_of_few(lock, plan, sized_unit(1_000_000, 62_734)) == 1
+        // Pushing 12 cut pieces of the big RG (total 413,825 rows) into `s.ready` must count their live rows, not 12 units.
+        lock.with(|mut st: State| {
+            st.rows_queued = 413_825
+            for _ in 0..12 { st.ready.push(sized_unit(1_000_000, 34_485)) }
+        })
+        assert cuts_of_few(lock, plan, sized_unit(1_000_000, 136_931)) == 4
+        assert cuts_of_few(lock, plan, sized_unit(1_000_000, 124_682)) == 3
+        let _ = lock.into_inner()
+    }
+    // 2. 30 surviving row groups with 18 workers: 2 pieces when 29 wait, 3 pieces when 4 wait.
+    {
+        let s: State = start_state(plan)?
+        s.next_file = 100
+        s.footers = 0
+        s.rows_total = 30 * 100_000
+        s.rows_queued = 29 * 100_000
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new<State>(move s)
+        assert cuts_of_few(lock, plan, sized_unit(100_000, 100_000)) == 2
+        lock.with(|mut st: State| { st.rows_queued = 4 * 100_000 })
+        assert cuts_of_few(lock, plan, sized_unit(100_000, 100_000)) == 3
+        let _ = lock.into_inner()
+    }
+    // 3. One huge row group (1,000,000 rows) among 40 small ones (10,000 rows each): small ones stay whole, huge one gets 26 pieces.
+    {
+        let s: State = start_state(plan)?
+        s.next_file = 100
+        s.footers = 0
+        s.rows_total = 1_000_000 + 40 * 10_000
+        s.rows_queued = 40 * 10_000
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new<State>(move s)
+        assert cuts_of_few(lock, plan, sized_unit(10_000, 10_000)) == 1
+        assert cuts_of_few(lock, plan, sized_unit(1_000_000, 1_000_000)) == 26
+        let _ = lock.into_inner()
+    }
+    // 4. Scan where most row groups are done when the last few arrive:
+    //    - while 50 files are still unopened, extrapolate from `rows_total` so we don't over-cut;
+    //    - once all files are opened and 95 of 100 row groups are done, cut the last 5.
+    {
+        let s: State = start_state(plan)?
+        s.next_file = 50
+        s.footers = 0
+        s.rows_total = 50 * 256_000
+        s.rows_queued = 9 * 256_000
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new<State>(move s)
+        assert cuts_of_few(lock, plan, sized_unit(256_000, 256_000)) == 1
+        lock.with(|mut st: State| {
+            st.next_file = 100
+            st.rows_total = 100 * 256_000
+            st.rows_queued = 4 * 256_000
+        })
+        assert cuts_of_few(lock, plan, sized_unit(256_000, 256_000)) == 7
+        let _ = lock.into_inner()
+    }
+    // 5. Remote `cuts_for` uses unbegun live rows (waiting + current) and ignores queued piece counts.
+    {
+        let rplan: Plan = Plan.new([DataFile { url: "http://example.invalid/f$f.parquet", size: 1 } for f in 0..3], ScanSpec { columns: [], ranges: [] }, ScanOptions { workers: 18 })
+        let s: State = start_state(rplan)?
+        s.next_file = 3
+        s.footers = 0
+        s.rows_total = 700_000
+        s.rows_queued = 100_000
+        for _ in 0..20 { s.ready.push(sized_unit(100_000, 5_000)) }
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new<State>(move s)
+        assert cuts_for(lock, rplan, sized_unit(600_000, 600_000)) == 9
+        let _ = lock.into_inner()
+    }
+    // 6. Remote `cuts_for` with 5 equal units and 4 workers: when the last unit is taken while 3 run,
+    //    no rows remain waiting so the last unit is cut into 4 pieces.
+    {
+        let rplan: Plan = Plan.new([DataFile { url: "http://example.invalid/f0.parquet", size: 1 }], ScanSpec { columns: [], ranges: [] }, ScanOptions { workers: 4 })
+        let s: State = start_state(rplan)?
+        s.next_file = 1
+        s.footers = 0
+        s.begun = 5
+        s.past = 1
+        s.open = 4
+        s.rows_total = 5 * 2_000_000
+        s.rows_queued = 0
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new<State>(move s)
+        assert cuts_for(lock, rplan, sized_unit(2_000_000, 2_000_000)) == 4
+        let _ = lock.into_inner()
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RowKind {
+    Footer
+    Raw(u8)
+    Narrowed(u8)
+    Piece(u8)
+}
+
+@derive(Eq, Hash)
+priv struct RowsState {
+    priv next_file: u8,
+    priv footers: u8,
+    priv open: u8,
+    priv ready: Vec<RowKind>,
+    priv held: Vec<Option<RowKind>>,
+    priv rows_total: u64,
+    priv rows_queued: u64,
+    priv enough: bool,
+    priv failed: bool,
+    priv cancelled: bool,
+    priv gone: Vec<bool>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum RowsStep {
+    Take { w: u8 }
+    OpenUnits { w: u8, raw: u8 }
+    OpenEmpty { w: u8 }
+    OpenFail { w: u8 }
+    Narrow { w: u8, after: u8 }
+    Split { w: u8, parts: u8 }
+    Finish { w: u8, stop_early: bool }
+    Cancel
+    Rest
+}
+
+@derive(Copy)
+priv struct RowsModel {
+    priv files: u8,
+    priv workers: u8,
+    priv allow_fail: bool,
+    priv allow_early: bool,
+    priv allow_cancel: bool,
+}
+
+priv fn unit_rows_of(k: RowKind) -> u64 {
+    match k { .Footer => 0, .Raw(r) | .Narrowed(r) | .Piece(r) => r.to_u64() * 32_768 }
+}
+
+priv fn rows_plan(m: RowsModel) -> Plan {
+    Plan.new([DataFile { url: "/f$f.parquet", size: 1 } for f in 0..m.files.to_u64()], ScanSpec { columns: [], ranges: [] }, ScanOptions { workers: m.workers.to_u64() })
+}
+
+priv fn rows_real(m: RowsModel, s: RowsState) -> State {
+    let plan: Plan = rows_plan(m)
+    let st: State = State {
+        next_file: s.next_file.to_u64(), next_ahead: 0, begun: 0, past: 0,
+        rows_total: s.rows_total, rows_queued: s.rows_queued,
+        edge: std.i64.MAX, bar: .None, firsts: [], bar_text: [], words: [], barred: 0,
+        ready: [sized_unit(std.num.max(unit_rows_of(k), 64), unit_rows_of(k)) for k in s.ready],
+        landed: [], put_off: [], waiting: [], warm: true,
+        in_flight: 0, footers: s.footers.to_u64(), open: s.open.to_u64(), memory: 0,
+        enough: s.enough, error: if s.failed { .Some(.Store { error: .Local { path: "/f0.parquet" } }) } else if s.cancelled { .Some(.Cancelled) } else { .None },
+        workers: m.workers.to_u64(),
+    }
+    let _ = plan
+    st
+}
+
+priv fn rows_step(m: RowsModel, s: RowsState, a: RowsStep) -> Option<RowsState> {
+    let plan: Plan = rows_plan(m)
+    match a {
+        .Rest => if s.gone.all(|g: bool| -> bool { g }) { .Some(s.clone()) } else { .None },
+        .Cancel => {
+            if !m.allow_cancel || s.cancelled || s.failed || s.enough || s.gone.all(|g: bool| -> bool { g }) { return .None }
+            let n: RowsState = s.clone()
+            n.cancelled = true
+            .Some(move n)
+        }
+        .Take { w } => {
+            let wi: u64 = w.to_u64()
+            if s.gone[wi] || s.held[wi] is .Some(_) { return .None }
+            let st: State = rows_real(m, s)
+            let j: Job = next_job(mut st, plan, 1 << 30, true, .None, "", false, std.u64.MAX, false, false)
+            let n: RowsState = s.clone()
+            match j {
+                .Done => { n.gone[wi] = true; .Some(move n) }
+                .File(_) => {
+                    n.next_file = st.next_file.to_u8()
+                    n.footers = st.footers.to_u8()
+                    n.held[wi] = .Some(.Footer)
+                    .Some(move n)
+                }
+                .Unit(_) => {
+                    let item: RowKind = n.ready.try_pop()?
+                    n.rows_queued = st.rows_queued
+                    n.held[wi] = .Some(item)
+                    .Some(move n)
+                }
+                _ => .None,
+            }
+        }
+        .OpenUnits { w, raw } => {
+            let wi: u64 = w.to_u64()
+            if s.held[wi] != .Some(.Footer) { return .None }
+            let n: RowsState = s.clone()
+            n.held[wi] = .None
+            n.footers -= 1
+            // Replace the file's open slot with one surviving unit.
+            let rows: u64 = raw.to_u64() * 32_768
+            n.rows_total += rows
+            n.rows_queued += rows
+            n.ready.push(.Raw(raw))
+            .Some(move n)
+        }
+        .OpenEmpty { w } => {
+            let wi: u64 = w.to_u64()
+            if s.held[wi] != .Some(.Footer) { return .None }
+            let n: RowsState = s.clone()
+            n.held[wi] = .None
+            n.footers -= 1
+            n.open -= 1
+            .Some(move n)
+        }
+        .OpenFail { w } => {
+            let wi: u64 = w.to_u64()
+            if !m.allow_fail || s.held[wi] != .Some(.Footer) { return .None }
+            let n: RowsState = s.clone()
+            n.held[wi] = .None
+            n.footers -= 1
+            n.failed = true
+            .Some(move n)
+        }
+        .Narrow { w, after } => {
+            let wi: u64 = w.to_u64()
+            let .Some(.Raw(raw)) = s.held[wi] else { return .None }
+            if after > raw { return .None }
+            let n: RowsState = s.clone()
+            let before_rows: u64 = raw.to_u64() * 32_768
+            let after_rows: u64 = after.to_u64() * 32_768
+            n.rows_total = std.u64.saturating_sub(n.rows_total, before_rows) + after_rows
+            n.held[wi] = .Some(.Narrowed(after))
+            .Some(move n)
+        }
+        .Split { w, parts } => {
+            let wi: u64 = w.to_u64()
+            let .Some(.Narrowed(r)) = s.held[wi] else { return .None }
+            if parts < 2 || parts > r { return .None }
+            let st: State = rows_real(m, s)
+            let lock: std.sync.Mutex<State> = std.sync.Mutex.new<State>(move st)
+            let share: u64 = share_of_rows(lock, plan, r.to_u64() * 32_768, m.workers.to_u64() * 2, LEAST_OF_FEW)
+            let _ = lock.into_inner()
+            if share < 2 { return .None }
+            let n: RowsState = s.clone()
+            n.held[wi] = .None
+            n.open += parts - 1
+            let each: u8 = r / parts
+            let rem: u8 = r % parts
+            let child_rows: u64 = 0
+            for k in 0..parts {
+                let p: u8 = each + (if k < rem { 1 } else { 0 })
+                n.ready.push(.Piece(p))
+                child_rows += p.to_u64() * 32_768
+            }
+            n.rows_queued += child_rows
+            .Some(move n)
+        }
+        .Finish { w, stop_early } => {
+            let wi: u64 = w.to_u64()
+            if stop_early && !m.allow_early { return .None }
+            let .Some(item) = s.held[wi] else { return .None }
+            if item == .Footer { return .None }
+            let st: State = rows_real(m, s)
+            finish_state(mut st, 0, 0, false)
+            let n: RowsState = s.clone()
+            n.held[wi] = .None
+            n.open = st.open.to_u8()
+            if stop_early { n.enough = true }
+            .Some(move n)
+        }
+    }
+}
+
+impl verify.Model<RowsState, RowsStep> for RowsModel {
+    fn init(m: Self, mut out: Vec<RowsState>) {
+        out.push(RowsState {
+            next_file: 0, footers: 0, open: m.files, ready: [],
+            held: [.None for _ in 0..m.workers.to_u64()],
+            rows_total: 0, rows_queued: 0, enough: false, failed: false, cancelled: false,
+            gone: [false for _ in 0..m.workers.to_u64()],
+        })
+    }
+    fn actions(m: Self, s: RowsState, mut out: Vec<RowsStep>) {
+        if s.gone.all(|g: bool| -> bool { g }) {
+            out.push(.Rest)
+            return
+        }
+        if m.allow_cancel && !s.cancelled && !s.failed && !s.enough { out.push(.Cancel) }
+        for wi in 0..m.workers {
+            let w: u64 = wi.to_u64()
+            if s.gone[w] { continue }
+            match s.held[w] {
+                .None => if rows_step(m, s, .Take { w: wi }) is .Some(_) { out.push(.Take { w: wi }) },
+                .Some(.Footer) => {
+                    out.push(.OpenUnits { w: wi, raw: 4 })
+                    out.push(.OpenEmpty { w: wi })
+                    if m.allow_fail { out.push(.OpenFail { w: wi }) }
+                }
+                .Some(.Raw(_)) => {
+                    out.push(.Narrow { w: wi, after: 1 })
+                    out.push(.Narrow { w: wi, after: 3 })
+                    out.push(.Finish { w: wi, stop_early: false })
+                    if m.allow_early { out.push(.Finish { w: wi, stop_early: true }) }
+                }
+                .Some(.Narrowed(_)) => {
+                    if rows_step(m, s, .Split { w: wi, parts: 2 }) is .Some(_) { out.push(.Split { w: wi, parts: 2 }) }
+                    out.push(.Finish { w: wi, stop_early: false })
+                    if m.allow_early { out.push(.Finish { w: wi, stop_early: true }) }
+                }
+                .Some(.Piece(_)) => {
+                    out.push(.Finish { w: wi, stop_early: false })
+                    if m.allow_early { out.push(.Finish { w: wi, stop_early: true }) }
+                }
+            }
+        }
+    }
+    fn step(m: Self, s: RowsState, a: RowsStep) -> Option<RowsState> { rows_step(m, s, a) }
+    fn check(m: Self, s: RowsState, mut broken: Vec<verify.FailureId>) {
+        if s.rows_queued > s.rows_total { broken.push(verify.FailureId.invariant("rows_queued", .Custom("exceeds_total"))) }
+        let stopped: bool = s.failed || s.enough || s.cancelled
+        if !stopped {
+            let queued: u64 = 0
+            for k in s.ready { queued += unit_rows_of(k) }
+            if s.rows_queued != queued { broken.push(verify.FailureId.invariant("rows_queued", .Custom("mismatch"))) }
+            if s.gone.all(|g: bool| -> bool { g }) && (s.open != 0 || s.rows_queued != 0) {
+                broken.push(verify.FailureId.invariant("units", .Custom("lost")))
+            }
+        }
+        let st: State = rows_real(m, s)
+        let rem: u64 = remaining_rows(st, rows_plan(m), 32_768)
+        if !stopped && s.next_file == m.files && s.footers == 0 && rem != s.rows_queued + 32_768 {
+            broken.push(verify.FailureId.invariant("remaining_rows", .Custom("wrong")))
+        }
+    }
+}
+
+impl verify.Named<RowsStep> for RowsModel {
+    fn action_name(_m: Self, a: RowsStep) -> str {
+        match a {
+            .Take { .. } => "take", .OpenUnits { .. } => "open", .OpenEmpty { .. } => "empty",
+            .OpenFail { .. } => "fail", .Narrow { .. } => "narrow", .Split { .. } => "split",
+            .Finish { .. } => "finish", .Cancel => "cancel", .Rest => "rest",
+        }
+    }
+}
+
+test "row accounting stays exact across narrow, split, file errors, early end, and cancellation" {
+    // 1. Narrowing and splitting in any order with empty files: exact rows_left and zero lost units.
+    let _ = verify.spec<RowsModel, RowsState, RowsStep>(RowsModel { files: 2, workers: 2, allow_fail: false, allow_early: false, allow_cancel: false }).explore(.{ name: "rows-narrow-split", deadlock: true })
+    // 2. Files failing to open.
+    let _ = verify.spec<RowsModel, RowsState, RowsStep>(RowsModel { files: 2, workers: 2, allow_fail: true, allow_early: false, allow_cancel: false }).explore(.{ name: "rows-file-fail", deadlock: true })
+    // 3. Early end (`enough`) while units are narrowed/split.
+    let _ = verify.spec<RowsModel, RowsState, RowsStep>(RowsModel { files: 2, workers: 2, allow_fail: false, allow_early: true, allow_cancel: false }).explore(.{ name: "rows-early-end", deadlock: true })
+    // 4. Cancelled scan at any point.
+    let _ = verify.spec<RowsModel, RowsState, RowsStep>(RowsModel { files: 2, workers: 2, allow_fail: false, allow_early: false, allow_cancel: true }).explore(.{ name: "rows-cancel", deadlock: true })
 }
