@@ -751,24 +751,9 @@ priv fn Context.read_all(cx: Context, move reads: Vec<Read>, mut lent: Vec<Vec<s
     for t in of { while goals.len() <= t { goals.push(new_goal()) } }
     let shared_limit: u64 = pool.data.shared_page_limit()
     let start_evicts: u64 = pool.data.shared_page_evicts()
-    let wants_spill: bool = cx.disk.memory != std.u64.MAX && cx.progs.any(|p: Prog| -> bool { p.spreads.len() > 0 })
-    let spill_err: Option<str> = .None
-    let got: Result<Vec<scan.ScanResult<Crew>>, scan.ScanError> = if wants_spill {
-        let writers: u64 = std.num.clamp(cx.workers / 2, 1, 4)
-        let spill: SpillOut = SpillOut.new(writers)
-        let res: Result<Vec<scan.ScanResult<Crew>>, scan.ScanError> = scope {
-            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 0..writers { tasks.push_linear(fork { spill.run() }) }
-            let ran: Result<Vec<scan.ScanResult<Crew>>, scan.ScanError> = try scan.run_all_mapped<Work, Crew>(move rels, mut specs, pool, opt, Work { cx: cx, halt: pool.halted(), tight: pool.tight(), goals: goals, of: of, outlet: outlet, sets: sets, yard: yard, shared_limit: shared_limit, start_evicts: start_evicts, shared_held: pool.data.shared_held_atomic(), shared_evicts: pool.data.shared_evicts_atomic(), spill: .Some(spill) }, sinks, mut held_maps)
-            std.sync.Channel.close(spill.ch)
-            tasks.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { std.tasks.Task.join_ok(move t) })
-            move ran
-        }
-        spill_err = SpillOut.finish(move spill)
-        move res
-    } else {
-        try scan.run_all_mapped<Work, Crew>(move rels, mut specs, pool, opt, Work { cx: cx, halt: pool.halted(), tight: pool.tight(), goals: goals, of: of, outlet: outlet, sets: sets, yard: yard, shared_limit: shared_limit, start_evicts: start_evicts, shared_held: pool.data.shared_held_atomic(), shared_evicts: pool.data.shared_evicts_atomic() }, sinks, mut held_maps)
-    }
+    let (got, spill_err) = cx.with_spill(|spill: Option<view SpillOut>| -> Result<Vec<scan.ScanResult<Crew>>, scan.ScanError> {
+        try scan.run_all_mapped<Work, Crew>(std.mem.take(mut rels), mut specs, pool, opt, Work { cx: cx, halt: pool.halted(), tight: pool.tight(), goals: goals, of: of, outlet: outlet, sets: sets, yard: yard, shared_limit: shared_limit, start_evicts: start_evicts, shared_held: pool.data.shared_held_atomic(), shared_evicts: pool.data.shared_evicts_atomic(), spill: spill }, std.mem.take(mut sinks), mut held_maps)
+    })
     for g in move goals {
         let Goal { cutoff, top_keys, .. } = move g
         let _ = cutoff.into_inner()
@@ -873,21 +858,8 @@ priv fn Context.listed_in(cx: Context, branch: u64) -> u64 {
 
 /// Runs program `branch` over the first `n` rows of an in-memory source, but those that one of `but` marks.
 pub fn Context.run_table(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8>>, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet> = .None, move spare: Spare = Spare {}) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
-    if cx.disk.memory == std.u64.MAX || !cx.progs.any(|p: Prog| -> bool { p.spreads.len() > 0 }) {
-        return cx.run_table_with(n, branch, but, flags, sets, outlet, move spare, .None)
-    }
-    let writers: u64 = std.num.clamp(cx.workers / 2, 1, 4)
-    let spill: SpillOut = SpillOut.new(writers)
-    let ws: Vec<Worker> = scope {
-        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..writers { tasks.push_linear(fork { spill.run() }) }
-        let out: Vec<Worker> = cx.run_table_with(n, branch, but, flags, sets, outlet, move spare, .Some(spill))
-        std.sync.Channel.close(spill.ch)
-        tasks.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { std.tasks.Task.join_ok(move t) })
-        move out
-    }
-    if SpillOut.finish(move spill) is .Some(why) && ws.len() > 0 { ws[0].stop(.Disk { what: why }) }
-    ws
+    let held: Spare = move spare
+    cx.with_spill_workers(|spill: Option<view SpillOut>| -> Vec<Worker> { cx.run_table_with(n, branch, but, flags, sets, outlet, std.mem.replace<Spare>(mut held, Spare {}), spill) })
 }
 
 priv fn Context.run_table_with(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8>>, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet>, move spare: Spare, spill: Option<view SpillOut>) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
@@ -955,21 +927,7 @@ priv fn Context.run_heavy(cx: Context, move done: Vec<Worker>, branch: u64, but:
 
 /// Runs current program `branch` over a table on disk.
 pub fn Context.run_disk(cx: Context, table: u64, branch: u64, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet> = .None) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
-    if cx.disk.memory == std.u64.MAX || !cx.progs.any(|p: Prog| -> bool { p.spreads.len() > 0 }) {
-        return cx.run_disk_with(table, branch, flags, sets, outlet, .None)
-    }
-    let writers: u64 = std.num.clamp(cx.workers / 2, 1, 4)
-    let spill: SpillOut = SpillOut.new(writers)
-    let ws: Vec<Worker> = scope {
-        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..writers { tasks.push_linear(fork { spill.run() }) }
-        let out: Vec<Worker> = cx.run_disk_with(table, branch, flags, sets, outlet, .Some(spill))
-        std.sync.Channel.close(spill.ch)
-        tasks.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { std.tasks.Task.join_ok(move t) })
-        move out
-    }
-    if SpillOut.finish(move spill) is .Some(why) && ws.len() > 0 { ws[0].stop(.Disk { what: why }) }
-    ws
+    cx.with_spill_workers(|spill: Option<view SpillOut>| -> Vec<Worker> { cx.run_disk_with(table, branch, flags, sets, outlet, spill) })
 }
 
 priv fn Context.run_disk_with(cx: Context, table: u64, branch: u64, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet>, spill: Option<view SpillOut>) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
