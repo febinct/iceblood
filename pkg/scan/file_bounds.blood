@@ -88,11 +88,15 @@ priv fn compute_leaf_bound(meta: parquet.FileMetaData, k: u64, c: Column, f: tab
     let nans_known: bool = f.typ is .Float | .Double
     let scale: i64 = if leaf.unit == .Millis && c.unit is .Micros | .Clock && leaf.phys_type is .Int32 | .Int64 && !leaf.is_unsigned { 1000 } else { 1 }
     let bounded: bool = scale > 1 || bounds_usable(leaf, c)
+    let lo_ok: bool = bounded && c.kind == .Str && leaf.phys_type is .ByteArray
+    let hi_ok: bool = lo_ok
     let ends: Option<(i64, i64)> = .None
-    let texts: Option<(Vec<u8>, Vec<u8>)> = .None
+    let text_lo: Option<(Vec<u8>, bool)> = .None
+    let text_hi: Option<(Vec<u8>, bool)> = .None
     for g in 0..meta.row_groups.len() {
         let rg: view parquet.RowGroup = meta.row_groups[g]
         let .Some(cm) = rg.columns[k].meta_data else { return .None }
+        if rg.num_rows <= 0 { continue }
         let .Some(st) = cm.statistics else { return .Some(move out) }
         if leaf.levels > 0 {
             if st.null_count is .Some(n) && n >= 0 { nulls += n } else { counted = false }
@@ -100,31 +104,40 @@ priv fn compute_leaf_bound(meta: parquet.FileMetaData, k: u64, c: Column, f: tab
         if nans_known {
             if st.nan_count is .Some(nc) && nc >= 0 { nans += nc } else { nans_known = false }
         }
-        if rg.num_rows <= 0 || (st.null_count is .Some(n) && meta.counts_nulls && all_null(meta, g, cm, n)) { continue }
-        if !bounded || !st.has_min_value || !st.has_max_value { bounded = false; continue }
-        if c.kind != .Str && (st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false)) { bounded = false; continue }
+        if st.null_count is .Some(n) && meta.counts_nulls && all_null(meta, g, cm, n) { continue }
         if c.kind == .Str {
-            if !(leaf.phys_type is .ByteArray) || std.slice.cmp(st.min_value, st.max_value) == .Greater { bounded = false; continue }
-            let (lo, hi): (Vec<u8>, Vec<u8>) = (st.min_value.clone(), st.max_value.clone())
-            if texts is .Some((a, z)) {
-                if std.slice.cmp(a, lo) == .Less { lo = a.clone() }
-                if std.slice.cmp(z, hi) == .Greater { hi = z.clone() }
+            if !lo_ok && !hi_ok { continue }
+            if st.has_min_value && st.has_max_value && std.slice.cmp(st.min_value, st.max_value) == .Greater {
+                lo_ok = false
+                hi_ok = false
+                continue
             }
-            texts = .Some((move lo, move hi))
+            if lo_ok {
+                if !st.has_min_value { lo_ok = false } else {
+                    text_lo = tabular.merge_min_text(move text_lo, st.min_value, f.typ == .Text && st.is_min_value_exact == .Some(true))
+                }
+            }
+            if hi_ok {
+                if !st.has_max_value { hi_ok = false } else {
+                    text_hi = tabular.merge_max_text(move text_hi, st.max_value, f.typ == .Text && st.is_max_value_exact == .Some(true))
+                }
+            }
             continue
         }
+        if !bounded || !st.has_min_value || !st.has_max_value { bounded = false; continue }
+        if st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false) { bounded = false; continue }
         let .Some((lo, hi)) = ends_of(st.min_value, st.max_value, leaf, false) else { bounded = false; continue }
         if lo > hi { bounded = false; continue }
         ends = if ends is .Some((a, z)) { .Some((std.num.min(a, lo), std.num.max(z, hi))) } else { .Some((lo, hi)) }
     }
     if counted { out.nulls = nulls }
     if nans_known { out.nans = nans }
-    if !bounded { return .Some(move out) }
-    if texts is .Some((a, z)) {
-        out.lo = .Some(a.clone())
-        out.hi = .Some(z.clone())
+    if c.kind == .Str {
+        if lo_ok { if move text_lo is .Some((a, ex)) { out.lo = .Some(move a); out.lo_exact = ex } }
+        if hi_ok { if move text_hi is .Some((z, ex)) { out.hi = .Some(move z); out.hi_exact = ex } }
         return .Some(move out)
     }
+    if !bounded { return .Some(move out) }
     let .Some((a, z)) = ends else { return .Some(move out) }
     if !leaf.takes(c.unit, a) || !leaf.takes(c.unit, z) { return .Some(move out) }
     if a < std.i64.MIN / scale || z > std.i64.MAX / scale { return .Some(move out) }
@@ -239,7 +252,7 @@ priv fn needed_bound_fields(t: tabular.Table, specs: Vec<ScanSpec>, order_ids: V
 
 /// Attaches `cb` for `field_id` onto `e.bounds`, replacing any existing entry for `field_id`.
 priv fn put_bound(mut e: tabular.Entry, field_id: i32, cb: parquet.ColumnBound) {
-    let b = tabular.Bounds { field_id: field_id, lo: cb.lo.clone(), hi: cb.hi.clone(), values: cb.values, nulls: cb.nulls, nans: cb.nans }
+    let b = tabular.Bounds { field_id: field_id, lo: cb.lo.clone(), hi: cb.hi.clone(), values: cb.values, nulls: cb.nulls, nans: cb.nans, lo_exact: cb.lo_exact, hi_exact: cb.hi_exact }
     for i in 0..e.bounds.len() {
         if e.bounds[i].field_id == field_id { e.bounds[i] = move b; return }
     }
