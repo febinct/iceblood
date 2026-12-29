@@ -10,6 +10,8 @@ import sys
 import tempfile
 
 import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 SCALARS = [
     "-0.0", "0.0", "-0.0", "0.0", "-0.0",
@@ -310,7 +312,147 @@ def fixed_matrix_queries(dir_a, dir_b):
         (f"SELECT count(*) FROM {pa} WHERE list_contains(arr, 0.0::DOUBLE)", ()),
         (f"SELECT id, list_sort(arr), list_sort(list_distinct(arr)) FROM {pa} WHERE grp IN ('only_neg', 'mix_a') ORDER BY id LIMIT 20", (2,)),
         (f"SELECT count(*) FROM {pa} WHERE arr = [-0.0::DOUBLE, -0.0::DOUBLE]", ()),
+        # Ordered/windowed LIST(DISTINCT double) deduplicates -0.0 and +0.0 while keeping first-seen sign
+        ("SELECT k, list(DISTINCT d) OVER (ORDER BY k) FROM (VALUES (1, -0.0::DOUBLE), (2, 0.0::DOUBLE), (3, 1.0::DOUBLE), (4, -0.0::DOUBLE)) t(k, d) ORDER BY k", ()),
     ]
+
+
+def check_multi_distinct(program, root, db, rng, rounds):
+    """Randomized multi-DISTINCT queries mixing bitmap-eligible and float/double/struct states."""
+    errors = []
+    asked = 0
+    md_dir = os.path.join(root, "multi_distinct")
+    os.makedirs(md_dir, exist_ok=True)
+
+    # Create 4 Parquet files spanning row group sizes from 200 to 20,000 rows.
+    # Even row groups contain only -0.0 (no +0.0) and odd row groups only +0.0 (no -0.0)
+    # so parallel workers reliably hold opposite zero signs before merging in DistinctSets.
+    rg_sizes = [200, 1000, 5000, 20000]
+    paths = []
+    for idx, rgs in enumerate(rg_sizes):
+        p = os.path.join(md_dir, f"rg_{rgs}_{idx}.parquet")
+        paths.append(p)
+        n = 16000 if rgs <= 1000 else 40000
+        ks = list(range(n))
+        g1s = [i % 4 for i in ks]
+        g2s = [f"g{i % 3}" for i in ks]
+        small_is = [rng.randrange(5) for _ in ks]
+        short_ss = [chr(97 + rng.randrange(5)) for _ in ks]
+        ds = []
+        fs = []
+        sts = []
+        for i in ks:
+            zero = -0.0 if (i // rgs) % 2 == 0 else 0.0
+            r_d = rng.random()
+            if r_d < 0.25:
+                dv = zero
+            elif r_d < 0.27:
+                dv = None
+            elif r_d < 0.28:
+                dv = float("nan")
+            else:
+                v = rng.randrange(1, 200) * 0.5
+                dv = -v if rng.random() < 0.5 else v
+            ds.append(dv)
+
+            r_f = rng.random()
+            if r_f < 0.25:
+                fv = zero
+            elif r_f < 0.27:
+                fv = None
+            else:
+                v = rng.randrange(1, 100) * 0.5
+                fv = -v if rng.random() < 0.5 else v
+            fs.append(fv)
+
+            sv = zero if rng.random() < 0.25 else (rng.randrange(1, 40) * 0.5)
+            sts.append({"tag": chr(120 + rng.randrange(3)), "val": sv})
+
+        tbl = pa.table({
+            "k": pa.array(ks, type=pa.int64()),
+            "g1": pa.array(g1s, type=pa.int64()),
+            "g2": pa.array(g2s, type=pa.string()),
+            "small_i": pa.array(small_is, type=pa.int64()),
+            "short_s": pa.array(short_ss, type=pa.string()),
+            "d": pa.array(ds, type=pa.float64()),
+            "f": pa.array(fs, type=pa.float32()),
+            "st": pa.array(sts, type=pa.struct([("tag", pa.string()), ("val", pa.float64())])),
+        })
+        pq.write_table(tbl, p, row_group_size=rgs)
+
+    bitmap_aggs = [
+        ("count(DISTINCT small_i)", False),
+        ("count(DISTINCT short_s)", False),
+    ]
+    real_aggs = [
+        ("count(DISTINCT d)", False),
+        ("sum(DISTINCT d)", False),
+        ("count(DISTINCT f)", False),
+        ("sum(DISTINCT f)", False),
+        ("count(DISTINCT st)", False),
+        ("count(DISTINCT {'x': small_i % 2, 'y': d})", False),
+        ("list_sort(list(DISTINCT d))", True),
+    ]
+    all_aggs = bitmap_aggs + real_aggs
+    n_queries = max(rounds // 2, 24)
+
+    for qi in range(n_queries):
+        src = f"read_parquet('{md_dir}/*.parquet')" if qi % 6 == 5 else f"read_parquet('{paths[qi % len(paths)]}')"
+        k_aggs = rng.choice([2, 3, 4])
+        if qi < 8 or rng.random() < 0.75:
+            chosen = [rng.choice(bitmap_aggs), rng.choice(real_aggs)]
+            pool = [a for a in all_aggs if a not in chosen]
+            while len(chosen) < k_aggs and pool:
+                pick = rng.choice(pool)
+                pool.remove(pick)
+                chosen.append(pick)
+            if qi >= 4:
+                rng.shuffle(chosen)
+        else:
+            chosen = rng.sample(all_aggs, k_aggs)
+
+        where_clause = rng.choice(["", " WHERE sign(d) = 0", " WHERE d IS NOT NULL", " WHERE k % 2 = 0"])
+        if qi in (0, 1, 2, 3):
+            # Explicitly exercise bitmap-first + real/float/struct + sign(d)=0 across 1/2/4/8 workers.
+            chosen = [bitmap_aggs[qi % 2], real_aggs[qi % 5]]
+            where_clause = " WHERE sign(d) = 0"
+
+        agg_sql = ", ".join(e for e, _ in chosen)
+        mode = [1, 1, 2, 3, 0, 1, 2, 3][qi] if qi < 8 else rng.randrange(4)
+        if mode == 0:
+            q = f"SELECT {agg_sql} FROM {src}{where_clause}"
+            tie_cols = tuple(i for i, (_, t) in enumerate(chosen) if t)
+        elif mode == 1:
+            q = f"SELECT g1, {agg_sql} FROM {src}{where_clause} GROUP BY g1 ORDER BY g1"
+            tie_cols = tuple(i + 1 for i, (_, t) in enumerate(chosen) if t)
+        elif mode == 2:
+            q = f"SELECT g1, g2, {agg_sql} FROM {src}{where_clause} GROUP BY g1, g2 ORDER BY g1, g2"
+            tie_cols = tuple(i + 2 for i, (_, t) in enumerate(chosen) if t)
+        else:
+            gs_chosen = [c for c in chosen if not c[0].startswith("list_sort")]
+            if len(gs_chosen) < 2:
+                gs_chosen = [bitmap_aggs[0], real_aggs[0]]
+            gs_sql = ", ".join(e for e, _ in gs_chosen)
+            q = (
+                f"SELECT grouping(g1, g2) AS gs, g1, g2, {gs_sql} FROM {src}{where_clause} "
+                f"GROUP BY GROUPING SETS ((g1, g2), (g1), ()) ORDER BY gs, g1 NULLS LAST, g2 NULLS LAST"
+            )
+            tie_cols = tuple(i + 3 for i, (_, t) in enumerate(gs_chosen) if t)
+
+        workers = ["4", "8", "2", "1"][qi % 4] if qi < 8 else rng.choice(["1", "2", "4", "8"])
+        extra = ["--workers", workers]
+        if qi % 3 == 2:
+            extra.extend(["--memory", "60"])
+
+        theirs = [[fmt_duck(v) for v in r] for r in db.sql(q).fetchall()]
+        asked += 1
+        st, ours = run_iceblood(program, root, q, tuple(extra))
+        if st != "OK":
+            errors.append(f"multi_distinct {' '.join(extra)} failed: {ours}\n  {q}")
+        elif (diff := compare_rows(ours, theirs, tie_cols=tie_cols)):
+            errors.append(f"multi_distinct {' '.join(extra)} mismatch: {diff}\n  {q}")
+
+    return asked, errors
 
 
 def random_query(rng, dir_a, dir_b):
@@ -388,7 +530,12 @@ def main():
         errors.extend(check_spilled(program, root, db))
         asked += 5
 
-        # 4. Randomized differential rounds
+        # 4. Multi-DISTINCT aggregates across integer/text/double/float/struct, row groups 200..20000, workers 1/2/4/8, --memory 60
+        md_asked, md_errors = check_multi_distinct(program, root, db, rng, rounds)
+        asked += md_asked
+        errors.extend(md_errors)
+
+        # 5. Randomized differential rounds
         for _ in range(rounds):
             q, tie_cols = random_query(rng, dir_a, dir_b)
             theirs = [[fmt_duck(v) for v in r] for r in db.sql(q).fetchall()]
