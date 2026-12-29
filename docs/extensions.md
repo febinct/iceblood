@@ -592,18 +592,41 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
 - With `delta_export`, run `CALL delta_export()` or
   `SELECT table_name, status FROM delta_export(tables := ['inventory.stock'])`.
   Put the DuckLake metadata tables in the default database or attach one
-  metadata catalog named `__ducklake_metadata_<name>`. Select tables before
+  metadata catalog named `__ducklake_metadata_<name>`. Include the inline data
+  registry, its tables and any `ducklake_inlined_delete_<table_id>` tables
+  when copying a metadata snapshot. Select tables before
   export with `tables` and `schemas`. Use a direct call outside a transaction.
   Only summaries that need no writes can be joined or filtered with `WHERE`.
   The package reports `needs_export` for a successful export.
   Iceblood writes Delta JSON commits, Parquet checkpoints and deletion vectors
-  beside local Parquet data. It uses the existing files in place. Flush inlined
-  inserts in DuckLake first and keep the files and metadata stable during export.
-  Inline and Parquet deletes are included. Use absolute local table roots and
-  stable table UUIDs. Remote targets and dropped-table log removal are unsupported.
-  Publication is atomic per table. Keep the complete JSON history. A retry
-  can finish a missing checkpoint or pointer without duplicating a commit.
-  Unchanged exports reuse their version and deletion vectors.
+  beside the data. Use absolute local paths or prefixes in S3-compatible storage,
+  Google Cloud Storage or Azure Blob Storage. Configure credentials and endpoints
+  as for other Iceblood reads and writes. Keep the DuckLake metadata and data files
+  stable during export and retain the complete JSON history. Use stable table and
+  schema UUIDs. A commit is atomic for one table. A retry can repair an interrupted
+  checkpoint or pointer update. Unchanged tables reuse the same version.
+
+  DuckLake 1.0 and 1.1 inline inserts become content-addressed Parquet files.
+  Iceblood keeps the original catalog intact, reads live row versions by column ID
+  and applies inline and Parquet deletes. Generated files and row IDs share a
+  quarter of the session memory limit across the export. A table with mapped
+  physical fields or older files requiring an initial default may need a rewrite.
+  Incompatible nested changes and lossy timestamp conversions fail the export.
+
+  An unfiltered call or a schema selection also cleans up dropped tables. A
+  table-only selection skips cleanup. Iceblood requires a dropped catalog row,
+  no live table sharing the identity or location, and a verifiable Delta history.
+  It removes the owned log files and matching Iceblood deletion vectors, leaving
+  data files, unrelated objects and the local lock directory intact. Expired
+  catalog entries and unverified sidecars are insufficient evidence for deletion.
+  A failed cleanup can be retried while the remaining history proves ownership.
+
+  Remote writers use conditional writes and deletes and a renewable 15-minute
+  lease. Allow object listing, reads, conditional creation, replacement and
+  deletion. Keep clocks synchronized and allow each mutation to finish
+  within the lease’s two-minute safety margin. An uncertain write can leave a lease until it expires.
+  Coordinate other writers separately, including local processes that do not
+  honor the log lock. Always export from a current metadata snapshot.
 - With standalone DuckDB 2.0.1 `duckpgq` at `7e300af593`, run
   `SET active_grammar_extensions = ['duckpgq']` in each session before
   `CREATE PROPERTY GRAPH`, `DESCRIBE PROPERTY GRAPH`, `DROP PROPERTY GRAPH`
@@ -622,8 +645,15 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
                    where a.id = 1 columns(b.name, path_length(p) as hops));
   ```
 
-  Repeated steps traverse one vertex table. Use unambiguous labels and
-  unique endpoint keys. Recursive traversal can visit every reachable pair.
+  Repeated steps can cross vertex tables. In Iceblood an anonymous quantified
+  edge such as `(a:author)-[]->{2}(p:press)` can follow two different edge
+  tables through an intermediate book. A named or labeled edge must resolve
+  unambiguously. As in DuckPGQ, `{0,1}` selects a single edge. Use `?` for an
+  optional edge. A zero-hop path stays on the same vertex in the same table.
+  Path functions return table-local row IDs, so numbers can repeat.
+  Provide unique, valid keys on every candidate edge table within the upper
+  bound, even on shorter routes excluded by the lower bound. Recursive
+  traversal can visit every reachable pair.
   `PRAGMA show_property_graphs` lists definitions. The catalog follows the
   database's transaction limits, including single-table commits in local folders.
 - The same package exposes session-local compressed sparse row arrays via

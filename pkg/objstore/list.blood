@@ -80,7 +80,8 @@ priv fn with_lists(move got: Vec<Result<Vec<u8>, StoreError>>, n: u64, dirs: Vec
 /// The names of the files right in directory `dir`, a local path or a store's URL without a slash at its
 /// end. An `http(s)://` address can't be listed. In a store, a directory that isn't there is an empty one. With `after`, only
 /// names that sort after it, which S3 and Google don't list the others for.
-pub fn Pool.list(p: Pool, dir: str, after: str = "") -> Vec<str> needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+/// Use strict for destructive operations requiring complete pagination.
+pub fn Pool.list(p: Pool, dir: str, after: str = "", strict: bool = false) -> Vec<str> needs { objstore.Host, std.sys.Fs } fails { StoreError } {
     if is_local(dir) {
         let path: str = local_path(dir).clone()
         let all: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) catch { _ => fail .Local { path: path.clone() } }
@@ -94,7 +95,7 @@ pub fn Pool.list(p: Pool, dir: str, after: str = "") -> Vec<str> needs { objstor
             // Azure names directories in the same way, with a slash at the end.
             if k.len() > prefix.len() && k.starts_with(prefix) && !k.ends_with("/") { out.push(k[prefix.len()..k.len()].clone()) }
         }
-    }, after)?
+    }, after, strict)?
     if after.len() > 0 { out.retain(|n: str| -> bool { n > after }) }
     out
 }
@@ -256,23 +257,41 @@ pub fn Shelf.rest(s: Shelf, page: str) -> str {
 
 /// Asks a store for the names in `dir`, and gives each page to `take` together with the part of the names
 /// that is the directory. `flat` leaves out what is in directories inside it.
-priv fn Pool.list_pages(p: Pool, dir: str, flat: bool, take: |str, str| -> (), after: str = "") needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+priv fn Pool.list_pages(p: Pool, dir: str, flat: bool, take: |str, str| -> (), after: str = "", strict: bool = false) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
     let name: str = "${store_name(dir)}/"
     let .Some(place) = parts_of("${name}x") else { fail .BadUrl { url: dir.clone() } }
     if place.key.len() < 3 { fail .BadUrl { url: dir.clone() } }
     let prefix: str = place.key[0..place.key.len() - 1].clone()
     let shelf: Shelf = p.shelf("${mark_of(dir)}$name")?
     let from: str = ""
+    let visited: Set<str> = Set.new()
     // A part of the names would look like all of them, so there is no limit.
     while true {
         let r: Request = if from.len() == 0 { shelf.page_after(prefix, flat, after) } else { shelf.page(prefix, flat, from) }
         let a: Vec<Reply> = p.call([r.clone()])?
         if a[0].status != 200 { fail turned_away(p, dir, a[0].status) }
         let page: str = std.text.from_utf8_lossy(a[0].body)
-        take(prefix, page)
         from = shelf.rest(page)
+        if strict && (!complete_page(page.trim(), shelf.azure, from) || from.len() > 0 && !visited.insert(from.clone())) {
+            fail .Pattern { what: "incomplete object listing at ${shown_url(dir)}" }
+        }
+        take(prefix, page)
         if from.len() == 0 { return }
     }
+}
+
+/// A 200 response can contain a truncated XML listing or an error.
+priv fn complete_page(page: str, azure: bool, next: str) -> bool {
+    if azure {
+        if !page.contains("<EnumerationResults") || !page.ends_with("</EnumerationResults>") { return false }
+        if page.contains("<NextMarker />") || page.contains("<NextMarker/>") { return next.len() == 0 }
+        return page.contains("<NextMarker>") && page.contains("</NextMarker>")
+    }
+    if !page.contains("<ListBucketResult") || !page.ends_with("</ListBucketResult>") { return false }
+    let flags = between(page, "<IsTruncated>", "</IsTruncated>")
+    if flags.len() != 1 || !page.contains("</IsTruncated>") { return false }
+    if next.len() == 0 { return flags[0] == "false" }
+    flags[0] == "true" && page.contains("</NextContinuationToken>")
 }
 
 /// Every text in `s` between an `open` and the `close` after it.

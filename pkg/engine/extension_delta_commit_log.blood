@@ -20,6 +20,8 @@ priv struct DeltaTombstone {
 priv struct DeltaHistory {
     priv version: i64 = -1,
     priv hint: i64 = -1,
+    priv tip_digest: str = "",
+    priv hint_tag: str = "",
     priv hint_rows: i64 = 0,
     priv native_checkpoint: bool = false,
     priv checkpoint: i64 = -1,
@@ -128,14 +130,28 @@ priv fn delta_prior_features(mut h: DeltaHistory, value: ledger.Doc) fails { Err
     }
 }
 
-priv fn delta_log_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
-    let bytes = std.sys.Fs.read(path) catch { e => fail .Disk { what: "cannot read $path: $e" } }
+priv fn delta_log_bytes(path: str, pool: objstore.Pool) -> Vec<u8> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if objstore.is_local(path) { return std.sys.Fs.read(path) catch { e => fail .Disk { what: "cannot read $path: $e" } } }
+    let r = delta_remote_read(path, pool)?
+    if r.status != 200 { fail delta_bad_log("missing file at $path") }
+    move r.body
+}
+
+priv fn delta_log_text(path: str, pool: objstore.Pool) -> str needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let bytes = delta_log_bytes(path, pool)?
     let text = std.text.from_utf8(bytes) catch { _ => fail delta_bad_log("invalid UTF-8 in $path") }
     text.clone()
 }
 
-priv fn delta_prior_commit(mut h: DeltaHistory, plan: DeltaPlan, path: str) needs { std.sys.Fs } fails { Error } {
-    let body = delta_log_text(path)?
+priv fn delta_prior_commit(mut h: DeltaHistory, plan: DeltaPlan, path: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let body = delta_log_text(path, pool)?
+    delta_replay_commit(mut h, plan, body)?
+    h.tip_digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(body)))
+}
+
+priv fn delta_replay_commit(mut h: DeltaHistory, plan: DeltaPlan, body: str) fails { Error } {
     let n = 0u64
     for line in body.split("\n") {
         if line.trim().len() == 0 { continue }
@@ -184,22 +200,50 @@ priv fn delta_log_dir(dir: str, lake: Lake) -> bool needs { std.sys.Fs } fails {
     true
 }
 
-priv fn delta_log_versions(dir: str, lake: Lake, mut h: DeltaHistory) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+priv fn delta_log_members(dir: str, lake: Lake, pool: objstore.Pool) -> Vec<str> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if objstore.is_local(dir) {
+        if !delta_log_dir(dir, lake)? { return [] }
+        let entries = std.sys.Fs.list(dir) catch { e => fail .Disk { what: "$dir: $e" } }
+        return [e.name.clone() for e in entries]
+    }
+    may_open(lake)?
+    check_external_path(lake, dir)?
+    let names = pool.list(dir, "", true) catch { e => fail store_failed(e) }
+    for name in names {
+        if name.contains("/") || name.contains("\0") { fail delta_bad_log("invalid Delta log member") }
+    }
+    move names
+}
+
+priv fn delta_log_hint(path: str, pool: objstore.Pool, mut h: DeltaHistory) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let raw = if objstore.is_local(path) { delta_log_text(path, pool)? } else {
+        let r = delta_remote_read(path, pool)?
+        if r.status != 200 || r.tag.len() == 0 { fail delta_bad_log("missing checkpoint pointer version") }
+        h.hint_tag = move r.tag
+        let text = std.text.from_utf8(r.body) catch { _ => fail delta_bad_log("invalid checkpoint pointer") }
+        text.clone()
+    }
+    let hint = delta_log_doc(raw.trim())?
+    h.hint = hint.long("version") ?? -1
+    h.hint_rows = hint.long("size") ?? 0
+    if h.hint < 0 || h.hint_rows <= 0 || hint.items.len() != 2 { fail delta_bad_log("unsupported checkpoint pointer") }
+}
+
+priv fn delta_log_versions(dir: str, lake: Lake, pool: objstore.Pool, mut h: DeltaHistory) -> Vec<i64>
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
     let versions: Vec<i64> = []
-    let entries = std.sys.Fs.list(dir) catch { e => fail .Disk { what: "$dir: $e" } }
-    for entry in entries {
-        let name = entry.name
+    let entries = delta_log_members(dir, lake, pool)?
+    for name in entries {
         if name != "_last_checkpoint" && !name.ends_with(".json") && !name.contains(".checkpoint.") { continue }
         let path = "$dir/$name"
         check_external_path(lake, path)?
-        let st = std.sys.Fs.lstat(path) catch { e => fail .Disk { what: "$path: $e" } }
-        if !(st.kind is .File) { fail delta_bad_log("expected a regular file at $path") }
+        if objstore.is_local(path) {
+            let st = std.sys.Fs.lstat(path) catch { e => fail .Disk { what: "$path: $e" } }
+            if !(st.kind is .File) { fail delta_bad_log("expected a regular file at $path") }
+        }
         if name == "_last_checkpoint" {
-            let raw = delta_log_text(path)?
-            let hint = delta_log_doc(raw.trim())?
-            h.hint = hint.long("version") ?? -1
-            h.hint_rows = hint.long("size") ?? 0
-            if h.hint < 0 || h.hint_rows <= 0 || hint.items.len() != 2 { fail delta_bad_log("unsupported checkpoint pointer") }
+            delta_log_hint(path, pool, mut h)?
             continue
         }
         if name.len() < 21 { fail delta_bad_log("unexpected file $name") }
@@ -215,14 +259,15 @@ priv fn delta_log_versions(dir: str, lake: Lake, mut h: DeltaHistory) -> Vec<i64
     move versions
 }
 
-priv fn delta_history(plan: DeltaPlan, lake: Lake) -> DeltaHistory needs { std.sys.Fs } fails { Error } {
+priv fn delta_history(plan: DeltaPlan, lake: Lake, pool: objstore.Pool, lease: str = "") -> DeltaHistory needs { std.sys.Fs, objstore.Host } fails { Error } {
     let h = DeltaHistory {}
     let dir = "${plan.root}/_delta_log"
-    if !delta_log_dir(dir, lake)? { return move h }
-    let versions = delta_log_versions(dir, lake, mut h)?
+    let versions = delta_log_versions(dir, lake, pool, mut h)?
+    let next = objstore.wall_ms() + DELTA_LEASE_MS / 3
     for v in versions {
+        delta_remote_renew(dir, lease, mut next, pool)?
         if v != h.version + 1 { fail delta_bad_log("missing commit before version $v") }
-        delta_prior_commit(mut h, plan, "$dir/${delta_version_name(v)}.json")?
+        delta_prior_commit(mut h, plan, "$dir/${delta_version_name(v)}.json", pool)?
         h.version = v
         if h.hint == v {
             // The stock exporter includes active adds only. Its next native

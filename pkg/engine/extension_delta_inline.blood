@@ -1,0 +1,168 @@
+/// DuckLake stores small inserts in a physical metadata table per schema
+/// version. Export the live rows without flushing or altering that catalog.
+namespace engine
+
+priv fn delta_inline(t: DeltaRelation, registry: Vec<(str, str)>, db: str, mut plan: DeltaPlan, schema: DeltaSchema, mut lake: Lake, pool: objstore.Pool, budget: u64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if !registry.any(|entry: (str, str)| -> bool { entry.0 == t.id }) { return }
+    let snap = delta_metadata_query(db, "select max(snapshot_id)::bigint from ducklake_snapshot", ["ducklake_snapshot"], mut lake, pool)?
+    defer snap.close()
+    if snap.is_null(0, 0) { fail said("missing DuckLake snapshot for inlined data") }
+    let current = snap.column(0).vals[0]
+    let seen: Map<i64, bool> = Map.new()
+    let remaining = budget
+    for (id, name) in registry {
+        if id != t.id { continue }
+        check_stopped(pool)?
+        let layout = delta_metadata_query(db, "select * from ${quoted(name)} limit 0", [name.clone()], mut lake, pool)?
+        defer layout.close()
+        let prefix = delta_inline_prefix(layout, name)?
+        let filter = "from ${quoted(name)} where ${prefix}end_snapshot is null"
+        // A future end is still visible. In a current catalog that is a
+        // corrupt interval, which must not silently remove the row.
+        let begin = "${prefix}begin_snapshot"
+        let end = "${prefix}end_snapshot"
+        let q = "select min($begin), max($begin), count($begin), count(*), count($end) $filter or $end>$current or $end<$begin or $begin is null or $begin<0"
+        let bounds = delta_metadata_query(db, q, [name.clone()], mut lake, pool)?
+        defer bounds.close()
+        if bounds.column(4).vals[0] != 0 { fail said("invalid DuckLake inlined snapshot interval in $name") }
+        let rows = bounds.column(3).vals[0]
+        if rows == 0 { continue }
+        // Charge the live id index before materializing any user columns,
+        // allowing space for the keys, hash slots and table growth.
+        if rows < 0 || rows.to_u64() > remaining / 64 { fail said("DuckLake inlined row ids exceed Delta export memory limit") }
+        remaining -= rows.to_u64() * 64
+        if bounds.column(2).vals[0] != rows || bounds.is_null(0, 0) || bounds.is_null(0, 1) {
+            fail said("invalid DuckLake inlined begin snapshot in $name")
+        }
+        let first = bounds.column(0).vals[0]
+        let last = bounds.column(1).vals[0]
+        if first < 0 || last > current || last > plan.snapshot {
+            fail said("invalid DuckLake inlined begin snapshot in $name")
+        }
+        let since = delta_inline_since(db, plan.id, name, first, mut lake, pool)?
+        let cols = delta_inline_projection(db, plan.id, layout, since, last, schema, mut lake, pool)?
+        let text = "select ${prefix}row_id, ${std.text.join(cols, ", ")} $filter order by 1"
+        let a = delta_metadata_query(db, text, [name.clone()], mut lake, pool)?
+        defer a.close()
+        if a.rows() != rows.to_u64() { fail said("DuckLake inlined row count changed during export") }
+        for r in 0..a.rows() {
+            let key = if a.is_null(r, 0) { -1i64 } else { a.column(0).vals[r] }
+            if key < 0 || seen.lookup(key) is .Some(_) { fail said("invalid or duplicate DuckLake inlined row id") }
+            seen.insert(key, true)
+        }
+        let stats = delta_inline_stats(a, schema)?
+        let bytes = delta_inline_bytes(a, schema, remaining, pool)?
+        remaining -= bytes.len()
+        // The schema version distinguishes two identical batches of user
+        // values. The digest keeps older snapshots readable across deletes.
+        let path = "${name}_${std.enc.hex_str(std.crypto.sha256(bytes))}.parquet"
+        if plan.files.any(|f: DeltaFile| -> bool { f.path == path }) { fail said("duplicate DuckLake inlined file path $path") }
+        plan.files.push(DeltaFile { id: -1 - plan.inline.len().to_i64(), path: path.clone(), size: bytes.len().to_i64(), records: rows, stats: move stats })
+        plan.inline.push(DeltaInline { path: move path, bytes: move bytes })
+    }
+}
+
+/// In 1.1 the old system names can all occur as user columns.
+priv fn delta_inline_prefix(a: Answer, name: str) -> str fails { Error } {
+    for p in ["_ducklake_", ""] {
+        if a.names.len() > 3 && a.names[0] == "${p}row_id" && a.names[1] == "${p}begin_snapshot" && a.names[2] == "${p}end_snapshot" &&
+            a.types[0] == .Int && a.types[1] == .Int && a.types[2] == .Int {
+            return p.clone()
+        }
+    }
+    fail said("invalid DuckLake inlined system columns in $name")
+}
+
+/// Some 1.0 catalogs lack the original schema-version row. DuckLake
+/// resolves it at table creation. A reduced catalog without creation
+/// snapshots can only identify the schema by the first live insert.
+priv fn delta_inline_creation(db: str, id: i64, first: i64, mut lake: Lake, pool: objstore.Pool) -> i64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let layout = delta_metadata_query(db, "select * from ducklake_table limit 0", ["ducklake_table"], mut lake, pool)?
+    defer layout.close()
+    if !contains_ci(layout.names, "begin_snapshot") { return first }
+    let q = "select min(begin_snapshot)::bigint from ducklake_table where table_id=$id"
+    let a = delta_metadata_query(db, q, ["ducklake_table"], mut lake, pool)?
+    defer a.close()
+    if a.is_null(0, 0) || a.column(0).vals[0] < 0 || a.column(0).vals[0] > first {
+        fail said("invalid DuckLake inlined table creation snapshot")
+    }
+    a.column(0).vals[0]
+}
+
+priv fn delta_inline_since(db: str, id: i64, name: str, first: i64, mut lake: Lake, pool: objstore.Pool) -> i64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let versions = "ducklake_schema_versions"
+    let path: Vec<str> = [db.clone(), "main", versions.clone()]
+    if lake.mounted(path) is .Some(_) { fail said("delta_export requires a local DuckLake metadata catalog") }
+    check_trigger_source(path, lake)?
+    let _ = open_extension_relation(path, mut lake, pool) catch { e => {
+        if says_missing(e) || e == no_catalog() { return delta_inline_creation(db, id, first, mut lake, pool)? }
+        fail e
+    } }
+    let q = "select s.begin_snapshot::bigint from ducklake_schema_versions s join ducklake_inlined_data_tables i on i.table_id=s.table_id and i.schema_version=s.schema_version where i.table_id=$id and i.table_name=${sql_text(name)}"
+    let a = delta_metadata_query(db, q, [versions.clone(), "ducklake_inlined_data_tables"], mut lake, pool)?
+    defer a.close()
+    if a.rows() == 0 { return delta_inline_creation(db, id, first, mut lake, pool)? }
+    if a.rows() != 1 || a.is_null(0, 0) || a.column(0).vals[0] < 0 || a.column(0).vals[0] > first {
+        fail said("invalid DuckLake inlined schema version for $name")
+    }
+    a.column(0).vals[0]
+}
+
+priv fn delta_inline_stats(a: Answer, schema: DeltaSchema) -> str fails { Error } {
+    let counts = ledger.Doc {}
+    for i in 0..schema.roots.len() {
+        let c = schema.columns[schema.roots[i]]
+        let n = 0u64
+        for row in 0..a.rows() { if a.is_null(row, i+1) { n += 1 } }
+        if n > 0 && !c.nullable { fail said("null in required DuckLake inlined field ${c.name}") }
+        if c.children.len() == 0 { counts.set(c.name, "$n") }
+    }
+    let stats = ledger.Doc {}
+    stats.set("numRecords", "${a.rows()}")
+    stats.set("nullCount", counts.encode())
+    stats.encode()
+}
+
+priv fn delta_inline_bytes(a: Answer, schema: DeltaSchema, remaining: u64, pool: objstore.Pool) -> Vec<u8> fails { Error } {
+    let fields: Vec<tabular.Field> = []
+    for i in 0..schema.roots.len() {
+        let c = schema.columns[schema.roots[i]]
+        let t = a.types[i+1]
+        let nested = a.shape(i+1)
+        if c.children.len() > 0 || nested.len() > 0 { delta_inline_shape(schema, schema.roots[i], nested, 0)? }
+        for p in mut nested {
+            p.id = -1
+            if p.form == .Value && kind_named(p.detail) is .Some(k) { p.typ = file_type(k) ?? p.typ }
+        }
+        let typ: tabular.Type = if t is .Nested(_) { .Other } else if file_type(t) is .Some(x) { x } else {
+            stored_type(t) catch { e => fail located("", e) }
+        }
+        fields.push(tabular.Field { id: -1, name: c.name.clone(), typ, label: t.name(), required: !c.nullable, initial: .Null, nested: move nested })
+    }
+    let s = pqwrite.Schema.new(fields) catch { e => fail write_error(e) }
+    let file = pqwrite.File.new(s)
+    let opt = pqwrite.Options { codec: .Snappy, deltas: false }
+    let start = 0u64
+    while start < a.rows() {
+        check_stopped(pool)?
+        let end = std.num.min(start + 2048, a.rows())
+        let batch = Batch { part: 0, from: start, to: end }
+        let chunks = encode_batch(a, Picked { base: 1 }, s, [], batch, opt) catch { e => fail write_error(e) }
+        file.append_group(s, end - start, move chunks)
+        if file.held() > remaining { fail said("DuckLake inlined data exceeds Delta export memory limit") }
+        start = end
+    }
+    file.finish(s, opt)
+    if file.held() > remaining { fail said("DuckLake inlined data exceeds Delta export memory limit") }
+    let bytes = file.take()
+    let meta = parquet.read_metadata_slice(bytes) catch { e => fail said("invalid inlined Parquet file: $e") }
+    let ends = delta_parquet_ends(meta.schema)?
+    delta_parquet_struct(schema.columns, schema.roots, meta.schema, ends, 0)?
+    move bytes
+}

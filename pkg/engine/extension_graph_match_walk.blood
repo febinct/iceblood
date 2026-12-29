@@ -1,0 +1,150 @@
+/// Rowids are local to their snapshot table. Each walk has a fixed start
+/// table, but the frontier can contain vertices of several tables at once.
+namespace engine
+
+priv fn graph_vertex_id(g: PropertyGraph, path: Vec<str>) -> u64 fails { Error } {
+    for i in 0..g.vertices.len() {
+        if graph_same_path(g.vertices[i].path, path) { return i }
+    }
+    fail said("unknown vertex table in property graph ${g.name}")
+}
+
+/// An explicitly labeled edge must match at every hop. An anonymous
+/// quantified [] has no properties to expose and can change tables. Keep
+/// the usual unambiguous binding rule for a named, unlabeled edge.
+priv fn graph_walk_wildcard(step: MatchStep) -> bool {
+    step.edge.label.len() == 0 && step.edge.variable.starts_with("__pgq_anon_")
+}
+
+priv fn graph_walk_edges(g: PropertyGraph, step: MatchStep, left: PropertyTable, right: PropertyTable) -> Vec<PropertyTable> fails { Error } {
+    if graph_walk_wildcard(step) { return g.edges.clone() }
+    if step.edge.label.len() > 0 && graph_same_path(left.path, right.path) && (step.direction == 0 || step.low == 0) {
+        // An undirected walk can come back across the same bipartite
+        // edge. A zero-hop walk can stay put without taking that edge.
+        let e = graph_table_for(g.edges, step.edge)?
+        if graph_same_path(e.source, left.path) || graph_same_path(e.destination, left.path) { return [move e] }
+    }
+    [graph_matching_edge(g, step, left, right)?]
+}
+
+/// Prune edge tables outside any possible route before binding their
+/// predicates or checking keys. Distances here count table transitions,
+/// independent of the contents of the tables.
+priv fn graph_table_distances(g: PropertyGraph, pairs: Vec<(u64, u64)>, start: u64, direction: i32) -> Vec<Option<u64>> {
+    let hops: Vec<Option<u64>> = [.None for _ in g.vertices]
+    let queue: Vec<u64> = [start]
+    hops[start] = .Some(0)
+    let i: u64 = 0
+    while i < queue.len() {
+        let v = queue[i]
+        i += 1
+        let depth = hops[v] ?? continue
+        for (src, dst) in pairs {
+            if v == src && direction >= 0 && hops[dst] is .None {
+                hops[dst] = .Some(depth + 1)
+                queue.push(dst)
+            }
+            if v == dst && direction <= 0 && hops[src] is .None {
+                hops[src] = .Some(depth + 1)
+                queue.push(src)
+            }
+        }
+    }
+    move hops
+}
+
+priv fn graph_possible_hop(before: Option<u64>, after: Option<u64>, high: Option<u64>) -> bool {
+    let a = before ?? return false
+    let b = after ?? return false
+    if high is .Some(n) { return a + b < n }
+    true
+}
+
+priv fn graph_walk_leg(mut p: GraphMatchPlan, edge: PropertyTable, step: MatchStep, src: PropertyTable, dst: PropertyTable, i: u64) -> str fails { Error } {
+    let raw = graph_plan_raw(mut p, edge)
+    let l = graph_plan_raw(mut p, src)
+    let r = graph_plan_raw(mut p, dst)
+    let by_src = graph_endpoint("v", edge.source_pk, edge.source_fk)?
+    let by_dst = graph_endpoint("w", edge.destination_pk, edge.destination_fk)?
+    let mask = graph_discriminator(edge, step.edge.label)?
+    let filter = ""
+    if step.edge.predicate.len() > 0 {
+        let props = graph_properties(edge)?
+        props.push("__pgq_id")
+        let view = "(select ${std.text.join(props, ", ")} from $raw$mask) as ${quoted_name(step.edge.variable)}"
+        // Bind independently so a misspelled variable cannot correlate
+        // with the raw endpoint/key joins.
+        let allowed = "__pgq_allowed${p.serial}_$i"
+        p.ctes.push("$allowed as materialized (select __pgq_id from $view where ${step.edge.predicate})")
+        filter = " where e.__pgq_id in (select __pgq_id from $allowed)"
+    } else if mask.len() > 0 {
+        filter = " where e.__pgq_id in (select __pgq_id from $raw$mask)"
+    }
+    // Each selected edge must resolve to exactly one pair in the query
+    // snapshot. Group by rowid separately for every physical edge table.
+    let base = "from $raw e left join $l v on $by_src left join $r w on $by_dst$filter group by e.__pgq_id"
+    let valid = "count(*) = 1 and count(v.__pgq_id) = 1 and count(w.__pgq_id) = 1"
+    let bad = "error('Non-existent/non-unique vertices detected')"
+    let v = "if($valid, min(v.__pgq_id), $bad)"
+    let w = "if($valid, min(w.__pgq_id), $bad)"
+    let name = "__pgq_leg${p.serial}_$i"
+    p.ctes.push("$name(__pgq_s, __pgq_d, __pgq_e) as materialized (select $v, $w, e.__pgq_id $base)")
+    move name
+}
+
+priv fn graph_walk_arcs(mut p: GraphMatchPlan, g: PropertyGraph, step: MatchStep, edges: Vec<PropertyTable>, start: u64, end: u64) -> str fails { Error } {
+    let pairs: Vec<(u64, u64)> = []
+    for e in edges {
+        pairs.push((graph_vertex_id(g, e.source)?, graph_vertex_id(g, e.destination)?))
+    }
+    let before = graph_table_distances(g, pairs, start, step.direction)
+    let after = graph_table_distances(g, pairs, end, -step.direction)
+    let terms: Vec<str> = []
+    let wildcard = graph_walk_wildcard(step)
+    for i in 0..edges.len() {
+        let (s, d) = pairs[i]
+        let forward = step.direction >= 0 && (!wildcard || graph_possible_hop(before[s], after[d], step.high))
+        let reverse = step.direction <= 0 && (!wildcard || graph_possible_hop(before[d], after[s], step.high))
+        if !forward && !reverse { continue }
+        let leg = graph_walk_leg(mut p, edges[i], step, g.vertices[s], g.vertices[d], i)?
+        if forward { terms.push("select __pgq_s, __pgq_d, __pgq_e, $s, $d from $leg") }
+        if reverse {
+            let once = if s == d && forward { " where __pgq_s <> __pgq_d" } else { "" }
+            terms.push("select __pgq_d, __pgq_s, __pgq_e, $d, $s from $leg$once")
+        }
+    }
+    if terms.len() == 0 {
+        if step.edge.predicate.len() > 0 { fail said("no matching graph table for edge predicate") }
+        // A zero-hop solution can exist even with no usable edges.
+        let raw = graph_plan_raw(mut p, g.vertices[start])
+        terms.push("select __pgq_id, __pgq_id, __pgq_id, 0, 0 from $raw where false")
+    }
+    let name = "__pgq_arc${p.serial}"
+    p.ctes.push("$name(__pgq_s, __pgq_d, __pgq_e, __pgq_from, __pgq_to) as materialized (${std.text.join(terms, " union all ")})")
+    move name
+}
+
+/// Until the lower bound depth is part of the visited key, so a walk
+/// can revisit its start. Thereafter the first visit wins and cycles
+/// terminate even without an upper bound. Project table-local rowids only.
+priv fn graph_walk(mut p: GraphMatchPlan, g: PropertyGraph, step: MatchStep, edges: Vec<PropertyTable>, left: PropertyTable, right: PropertyTable, record: bool) -> str fails { Error } {
+    let start = graph_vertex_id(g, left.path)?
+    let end = graph_vertex_id(g, right.path)?
+    let raw = graph_plan_raw(mut p, left)
+    let arcs = graph_walk_arcs(mut p, g, step, edges, start, end)?
+    let name = "__pgq_walk${p.serial}"
+    let extra = if record { ", __pgq_ids" } else { "" }
+    let first = if record { ", [__pgq_id]" } else { "" }
+    let next = if record { ", list_concat(t.__pgq_ids, [a.__pgq_e, a.__pgq_d])" } else { "" }
+    let choose = if record { ", min(__pgq_ids)" } else { "" }
+    let cap = if step.high is .Some(n) { " and t.__pgq_n < $n" } else { "" }
+    let stage = "least(t.__pgq_n + 1, ${step.low})"
+    let join = "a.__pgq_from = t.__pgq_table and a.__pgq_s = t.__pgq_d"
+    let visited = "r.__pgq_s = t.__pgq_s and r.__pgq_table = a.__pgq_to and r.__pgq_d = a.__pgq_d and r.__pgq_stage = $stage"
+    let seed = "select __pgq_id, $start, __pgq_id, 0::bigint, 0::bigint$first from $raw"
+    let expand = "select t.__pgq_s, a.__pgq_to, a.__pgq_d, $stage, t.__pgq_n + 1$next from $name t join $arcs a on $join left join recurring.$name r on $visited where r.__pgq_s is null$cap"
+    let keys = "__pgq_s, __pgq_table, __pgq_d, __pgq_stage"
+    p.ctes.push("$name($keys, __pgq_n$extra) using key ($keys$choose) as ($seed union $expand)")
+    p.terms.push("$name.__pgq_table = $end and $name.__pgq_n >= ${step.low}")
+    move name
+}

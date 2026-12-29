@@ -61,7 +61,7 @@ GUARDS = [
      "existing delta log"),
     (CATALOG + "update ducklake_table set path='@root', path_is_relative=false, end_snapshot=12; "
      "from delta_export()", "dropped table"),
-    (CATALOG + "update ducklake_table set path='s3://example/stock', path_is_relative=false; "
+    (CATALOG + "update ducklake_table set path='https://example.invalid/stock', path_is_relative=false; "
      "from delta_export()", "local data path"),
 ]
 

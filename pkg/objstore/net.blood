@@ -36,6 +36,7 @@ pub const FAULT_FILES: i64 = -9
 pub const FAULT_LOST: i64 = -10
 /// [[Pool.stop]] was called.
 pub const FAULT_STOPPED: i64 = -11
+priv const FAULT_OVERSIZED: i64 = -12
 /// Less the HTTP status, 0 if none came, with which a catalog refused to sign a request.
 pub const FAULT_UNSIGNED: i64 = -1000
 /// The same for a cloud that refused a token for its store.
@@ -56,6 +57,7 @@ pub fn fault_text(status: i64) -> str {
         FAULT_DNS => "the host isn't known, or no file descriptor was left to ask for it",
         FAULT_CHANGED => "it was changed while it was read",
         FAULT_STOPPED => "interrupted",
+        FAULT_OVERSIZED => "object exceeds read limit",
         FAULT_LOST => "the request was lost, which is a mistake in iceblood",
         FAULT_RESERVED => "the address is link-local or a cloud's own for its machines, where no table or file is read. A store there has to be named in AWS_ENDPOINT_URL or a secret",
         FAULT_FILES => "this process has as many files and connections open as it may. Raise the limit (ulimit -n) or use fewer --workers",
@@ -530,6 +532,9 @@ pub fn Loop.submit_call(mut l: Loop, id: u64, r: Request) needs { std.sys.Dns } 
 /// [[Loop.submit_call]], returning the call's group.
 priv fn submit_group(mut l: Loop, id: u64, r: Request) -> u64 needs { std.sys.Dns } fails { StoreError } {
     if r.act == .Call && !r.url.starts_with("http://") && !r.url.starts_with("https://") { fail .BadUrl { url: r.url.clone() } }
+    if r.act is .Replace | .RemoveVersion && !valid_compare(store_of(store_name(r.url)), r.compare) {
+        fail .BadUrl { url: r.url.clone() }
+    }
     for (name, value) in r.headers {
         for b in std.bytes.of_str("$name$value") { if b < ' ' || b == 127 { fail .BadUrl { url: r.url.clone() } } }
     }
@@ -1511,7 +1516,7 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
     let mine: Plain = Plain { verb: "", host: host.clone(), path: path.clone(), query: query.clone(), heads: [], payload: EMPTY_SHA, length: 0 }
     if g.call is .Some(r) && r.act != .Call {
         mine.verb = r.act.verb(r.url)
-        mine.heads = act_heads(r.act, store_of(store_name(r.url)))
+        mine.heads = act_heads(r.act, store_of(store_name(r.url)), r.compare)
         mine.length = r.body.len()
         if r.body.len() > 0 { mine.payload = hex(std.crypto.sha256(r.body)) }
         let (to, proof): (str, str) = match signed { .Some(t) => (t.target.clone(), t.headers.clone()), .None => signed_by(mut l, g, mine) }
@@ -1840,8 +1845,13 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host, 
                 let _: bool = leave_to_twin(mut l, c)
                 return false
             }
-            let said: str = header_value(l.conns[c].rx.view_of()[0..head.size], "etag") ?? ""
-            l.tags[p.group] = if object { strong_tag(said) } else { any_tag(said) }
+            let headers: [u8] = l.conns[c].rx.view_of()[0..head.size]
+            if l.groups[p.group] is .Some(g) && g.call is .Some(r) && r.act == .ReadVersion {
+                l.tags[p.group] = version_tag(store_of(store_name(r.url)), headers)
+            } else {
+                let said = header_value(headers, "etag") ?? ""
+                l.tags[p.group] = if object { strong_tag(said) } else { any_tag(said) }
+            }
             l.conns[c].rx.consume(head.size)
             if (head.status == 500 && object) || head.status == 408 || head.status == 429 || (head.status >= 502 && head.status <= 504) {
                 try_again(mut l, c, head.status.to_i64(), pause)
@@ -1974,6 +1984,13 @@ priv fn calling(l: Loop, c: u64) -> bool {
 /// Waits for a call's whole body. Returns whether to keep reading.
 priv fn digest_call(mut l: Loop, c: u64, head: Head) -> bool needs { objstore.Host } {
     let rx: [u8] = l.conns[c].rx.view_of()
+    if l.conns[c].job is .Some(p) && l.groups[p.group] is .Some(g) && g.call is .Some(r) && r.act == .ReadVersion {
+        let limit = std.num.min(r.read_limit, MAX_BODY)
+        if rx.len() > limit || head.length != NO_LENGTH && head.length > limit {
+            hopeless(mut l, c, FAULT_OVERSIZED)
+            return false
+        }
+    }
     let body: Option<Vec<u8>> = if head.chunked {
         join_chunks(rx) catch { _ => {
             broken(mut l, c, FAULT_PROTOCOL)
@@ -2002,7 +2019,7 @@ priv fn answer_call(mut l: Loop, c: u64, head: Head, move body: Vec<u8>) needs {
     if (head.status == 401 || head.status == 419 || (store && (head.status == 400 || head.status == 403))) && with_new_key(mut l, c, head.status) { return }
     let wire: u64 = body.len()
     let out: Vec<u8> = move body
-    if head.gzip {
+    if head.gzip && !(l.groups[p.group] is .Some(g) && g.call is .Some(r) && r.act == .ReadVersion) {
         let .Some(plain) = gunzipped(out, MAX_BODY) else { return broken(mut l, c, FAULT_PROTOCOL) }
         out = plain
     }

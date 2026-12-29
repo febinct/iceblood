@@ -76,7 +76,7 @@ priv fn delta_parquet_deletes(path: str, file: DeltaFile, mut bits: bitmap.Roari
     let own = nested_reader(lake.clone(), pool)
     own.kept.macros = []
     own.extension_macros = []
-    let limits = own.limits(Limits {})
+    let limits = delta_limits(lake)
     limits.scan.workers = 1
     let q = "select pos from read_parquet(${sql_text(path)}, hive_partitioning := false)"
     let p = prepare_with(q, [], mut own, pool, limits.scan)?
@@ -98,13 +98,21 @@ priv fn delta_inlined_deletes(db: str, plan: DeltaPlan, index: Map<u64, u64>, mu
         if says_missing(e) || e == no_catalog() { return }
         fail e
     } }
-    let q = "select file_id::bigint, row_id from $name"
+    let layout = delta_metadata_query(db, "select * from $name limit 0", [name.clone()], mut lake, pool)?
+    defer layout.close()
+    let begin = if contains_ci(layout.names, "begin_snapshot") { "begin_snapshot::bigint" } else { "0::bigint" }
+    let q = "select file_id::bigint, row_id, $begin from $name"
     let a = delta_metadata_query(db, q, [name.clone()], mut lake, pool)?
     defer a.close()
     for r in 0..a.rows() {
         if a.is_null(r, 0) { fail said("delta_export found a null delete file id") }
         let id = a.column(0).vals[r]
-        if id >= 0 && index.lookup(id.to_u64()) is .Some(i) { delta_position(a, r, 1, plan.files[i], mut sets[i])? }
+        if id >= 0 && index.lookup(id.to_u64()) is .Some(i) {
+            if a.is_null(r, 2) || a.column(2).vals[r] < 0 || a.column(2).vals[r] > plan.current_snapshot {
+                fail said("invalid DuckLake inlined delete snapshot")
+            }
+            delta_position(a, r, 1, plan.files[i], mut sets[i])?
+        }
     }
 }
 
@@ -132,5 +140,5 @@ priv fn delta_deletes(db: str, mut plan: DeltaPlan, mut lake: Lake, pool: objsto
         delta_parquet_deletes("${plan.root}/$path", plan.files[i], mut sets[i], lake, pool)?
     }
     delta_inlined_deletes(db, plan, index, mut sets, mut lake, pool)?
-    delta_sidecar(mut plan, mut sets, lake.limits(Limits {}).memory)?
+    delta_sidecar(mut plan, mut sets, delta_limits(lake).memory)?
 }

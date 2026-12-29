@@ -136,6 +136,19 @@ priv fn delta_column_tree(mut columns: Vec<DeltaColumn>) -> Vec<u64> fails { Err
 priv fn delta_schema_history(db: str, mut plan: DeltaPlan, mut columns: Vec<DeltaColumn>, mut lake: Lake, pool: objstore.Pool)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
+    // A missing field reads as NULL in Delta. An older physical file
+    // cannot supply an initial DuckLake default the way an inline row can.
+    let layout = delta_metadata_query(db, "select * from ducklake_column limit 0", ["ducklake_column"], mut lake, pool)?
+    defer layout.close()
+    if contains_ci(layout.names, "initial_default") {
+        let check = "select c.column_name from ducklake_column c join ducklake_data_file d on d.table_id=c.table_id where c.table_id=${plan.id} and c.end_snapshot is null and d.end_snapshot is null and c.initial_default is not null and c.begin_snapshot>d.begin_snapshot limit 1"
+        let missing = delta_metadata_query(db, check, ["ducklake_column", "ducklake_data_file"], mut lake, pool)?
+        defer missing.close()
+        if missing.rows() > 0 {
+            plan.held = .Some(("needs_rewrite", "older data files require the initial default of ${missing.show(0, 0)}"))
+            return
+        }
+    }
     let q = "select distinct c.column_id::bigint, c.column_name, c.column_type, c.parent_column::bigint, c.begin_snapshot from ducklake_column c join ducklake_data_file f on f.table_id=c.table_id where c.table_id=${plan.id} and f.end_snapshot is null and c.end_snapshot is not null and c.begin_snapshot<=f.begin_snapshot and c.end_snapshot>f.begin_snapshot order by c.begin_snapshot"
     let a = delta_metadata_query(db, q, ["ducklake_column", "ducklake_data_file"], mut lake, pool)?
     defer a.close()

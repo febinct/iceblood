@@ -41,13 +41,34 @@ priv fn authorize(store: Store, cfg: StoreConfig, rg: str, r: Plain, now: std.ti
 }
 
 /// The headers that say how an object is written or removed, in each store's own words. They have to be signed.
-priv fn act_heads(a: Act, store: Store) -> Vec<(str, str)> {
+priv fn act_heads(a: Act, store: Store, compare: str = "") -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    if store == .Azure && a is .Put | .PutNew { out.push(("x-ms-blob-type", "BlockBlob")) }
-    // A blob that has snapshots can't be removed without them.
+    if store == .Azure && a is .Put | .PutNew | .Replace { out.push(("x-ms-blob-type", "BlockBlob")) }
+    // Only an unqualified removal may also delete a blob's snapshots.
     if store == .Azure && a == .Remove { out.push(("x-ms-delete-snapshots", "include")) }
     if a == .PutNew { out.push(if store == .Google { ("x-goog-if-generation-match", "0") } else { ("If-None-Match", "*") }) }
+    if a is .Replace | .RemoveVersion {
+        out.push((if store == .Google { "x-goog-if-generation-match" } else { "If-Match" }, compare.clone()))
+    }
     out
+}
+
+/// Select the response header used to condition a subsequent mutation.
+priv fn version_tag(store: Store, head: [u8]) -> str {
+    let value = if store == .Google { header_value(head, "x-goog-generation") } else { header_value(head, "etag") }
+    if move value is .Some(tag) && valid_compare(store, tag) { return move tag }
+    ""
+}
+
+/// Only one strong, quoted ETag, never a wildcard or list. Google's XML
+/// API compares generations, with zero reserved for create-if-absent.
+priv fn valid_compare(store: Store, tag: str) -> bool {
+    if store == .Google {
+        if tag.len() == 0 || tag.byte(0) == '0' { return false }
+        for b in std.bytes.of_str(tag) { if b < '0' || b > '9' { return false } }
+        return (std.text.parse_u64(tag) ?? 0) > 0
+    }
+    store != .Web && strong_tag(tag).len() > 0 && !tag[1..tag.len() - 1].contains("\"")
 }
 
 /// `g`, with a note if its credentials would break a request's head.

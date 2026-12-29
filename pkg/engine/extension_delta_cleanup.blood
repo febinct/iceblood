@@ -1,0 +1,266 @@
+/// Cleanup is planned from explicit DuckLake drops only. A directory
+/// discovered below a schema root is not evidence that its table was dropped.
+namespace engine
+
+priv struct DeltaCleanup {
+    priv schema: str,
+    priv name: str,
+    priv message: str,
+    priv snapshot: Option<i64> = .None,
+    priv root: str,
+    priv members: Vec<str>,
+    /// Strong ETags in a store, content digests for regular local files.
+    priv targets: Vec<(str, str)> = [],
+}
+
+/// Use a conservative key only for comparison against live roots. Azure
+/// can resolve an account from credentials, so a short URL may name the
+/// same object as one with the account in its authority.
+priv fn delta_live_key(path: str) -> str {
+    if objstore.is_local(path) { return std.text.lower(path) }
+    let bucket = objstore.bucket_of(path)
+    let scheme = path.find("://") ?? return path.clone()
+    if bucket.len() <= scheme + 3 || bucket.len() > path.len() { return path.clone() }
+    let end = bucket.find("@") ?? (bucket.len() - 1)
+    let prefix = if path.starts_with("abfss://") { "az" } else { path[0..scheme].clone() }
+    let name = std.text.lower(bucket[scheme + 3..end])
+    "$prefix://$name/${path[bucket.len()..]}"
+}
+
+/// A renamed or moved table can have an end_snapshot on all but its
+/// current row. Protect all live identities and roots, even outside the
+/// requested schemas. Of several drops at one root use only the last.
+priv fn delta_drop_candidates(d: DeltaCatalog, pick: DeltaSelection) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
+    let ids: Set<str> = Set.new()
+    let uuids: Set<str> = Set.new()
+    let roots: Set<str> = Set.new()
+    let dropped: Map<str, u64> = Map.new()
+    let ambiguous: Set<str> = Set.new()
+    for i in 0..d.tables.len() {
+        let t: view DeltaRelation = d.tables[i]
+        if t.live {
+            let _ = ids.insert(t.id.clone())
+            if t.table_uuid.len() > 0 { let _ = uuids.insert(t.table_uuid.clone()) }
+        }
+        let .Some(raw) = t.root.clone() else { continue }
+        // Resolve links on the live side. Dropped roots must be real
+        // directories, and an unselected drop need not be opened at all.
+        let key = if t.live && !objstore.is_local(raw) { delta_location(raw)? } else { objstore.store_name(raw) }
+        if objstore.is_local(raw) {
+            key = if t.live { objstore.plain_place(raw) } else { objstore.local_path(raw).clone() }
+        }
+        if t.live { let _ = roots.insert(delta_live_key(key)); continue }
+        if dropped.lookup(key) is .Some(j) {
+            let other: view DeltaRelation = d.tables[j]
+            let end = t.end_snapshot ?? -1
+            let previous = other.end_snapshot ?? -1
+            if end < previous { continue }
+            if end > previous { let _ = ambiguous.remove(key) }
+            if end == previous && (t.id != other.id || t.table_uuid != other.table_uuid || t.schema_uuid != other.schema_uuid) {
+                let _ = ambiguous.insert(key.clone())
+            }
+        }
+        dropped.insert(move key, i)
+    }
+    let keys = dropped.keys()
+    keys.sort()
+    let result: Vec<u64> = []
+    for key in keys {
+        if roots.contains(delta_live_key(key)) { continue }
+        let i = dropped.lookup(key) ?? fail said("missing dropped table")
+        let t: view DeltaRelation = d.tables[i]
+        if ids.contains(t.id) || uuids.contains(t.table_uuid) { continue }
+        if pick.schemas.len() > 0 && !contains_ci(pick.schemas, t.schema) { continue }
+        if ambiguous.contains(key) { fail said("ambiguous dropped table at $key") }
+        result.push(i)
+    }
+    move result
+}
+
+/// Refuse symlinked ancestors as well as a link at _delta_log itself.
+/// No recursive directory removal, including for an apparently empty log.
+priv fn delta_drop_directory(root: str, lake: Lake) -> bool needs { std.sys.Fs } fails { Error } {
+    if !objstore.is_local(root) { return true }
+    let prefix = ""
+    for part in root[1..root.len()].clone().split("/") {
+        prefix = "$prefix/$part"
+        let st = std.sys.Fs.lstat(prefix) catch { e => {
+            if e.kind is .NotFound { return false }
+            fail .Disk { what: "$prefix: $e" }
+        } }
+        if !(st.kind is .Dir) { fail said("expected a directory without links at $prefix") }
+    }
+    delta_log_dir("$root/_delta_log", lake)?
+}
+
+/// Keep unrelated objects, even non-versioned JSON files in _delta_log.
+/// Refuse an unfamiliar checkpoint layout or any unrecognized version.
+priv fn delta_drop_members(dir: str, lake: Lake, pool: objstore.Pool) -> Vec<str>
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let names: Vec<str> = []
+    for name in move delta_log_members(dir, lake, pool)? {
+        if name == "_last_checkpoint" { names.push(move name); continue }
+        if name.len() < 21 || name.byte(20) != '.' { continue }
+        let digits = for i in 0..20 {
+            if name.byte(i) < '0' || name.byte(i) > '9' { break false }
+        } else { true }
+        if !digits { continue }
+        if !(name[20..name.len()] is ".json" | ".checkpoint.parquet") { fail delta_bad_log("unexpected Delta file $name") }
+        names.push(move name)
+    }
+    names.sort()
+    move names
+}
+
+priv fn delta_drop_read(path: str, lake: Lake, pool: objstore.Pool) -> (Vec<u8>, str)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    check_external_path(lake, path)?
+    if !objstore.is_local(path) {
+        let r = delta_remote_read(path, pool)?
+        if r.status != 200 || r.tag.len() == 0 || r.tag.starts_with("W/") { fail said("cannot verify Delta object at $path") }
+        return (move r.body, move r.tag)
+    }
+    let st = std.sys.Fs.lstat(path) catch { e => fail .Disk { what: "$path: $e" } }
+    if !(st.kind is .File) || st.len > delta_limits(lake).memory { fail said("expected a regular Delta file within memory limit at $path") }
+    let bytes = std.sys.Fs.read(path) catch { e => fail .Disk { what: "$path: $e" } }
+    let tag = std.enc.hex_str(std.crypto.sha256(bytes))
+    (move bytes, move tag)
+}
+
+priv fn delta_drop_text(bytes: Vec<u8>) -> str fails { Error } {
+    let text = std.text.from_utf8(bytes) catch { _ => fail delta_bad_log("invalid UTF-8") }
+    text.clone()
+}
+
+/// Replay oldest first to prove every version. Delete the pointer first,
+/// then checkpoints, then commits newest first. A failed delete leaves a
+/// contiguous prefix, so a retry still has all the proof it needs.
+priv fn delta_drop_history(mut c: DeltaCleanup, plan: DeltaPlan, lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let dir = "${plan.root}/_delta_log"
+    let h = DeltaHistory {}
+    let checkpoints: Set<str> = Set.new()
+    let commits: Vec<(str, str)> = []
+    for name in c.members {
+        let path = "$dir/$name"
+        if name == "_last_checkpoint" {
+            let (bytes, tag) = delta_drop_read(path, lake, pool)?
+            let text = delta_drop_text(bytes)?
+            let hint = delta_log_doc(text.trim())?
+            h.hint = hint.long("version") ?? -1
+            h.hint_rows = hint.long("size") ?? 0
+            if h.hint < 0 || h.hint_rows <= 0 || hint.items.len() != 2 { fail delta_bad_log("unsupported checkpoint pointer") }
+            c.targets.push((move path, move tag))
+        } else if name.ends_with(".checkpoint.parquet") {
+            let _ = checkpoints.insert(name.clone())
+        }
+    }
+    for name in c.members {
+        if !name.ends_with(".json") { continue }
+        h.version += 1
+        let base = delta_version_name(h.version)
+        if name != "$base.json" { fail delta_bad_log("missing commit before $name") }
+        let path = "$dir/$name"
+        let (bytes, tag) = delta_drop_read(path, lake, pool)?
+        delta_replay_commit(mut h, plan, delta_drop_text(bytes)?)?
+        commits.push((move path, move tag))
+        let rows = 2 + h.files.len() + (if h.native_checkpoint { h.removed.len() } else { 0u64 })
+        if h.hint == h.version && h.hint_rows.to_u64() != rows { fail delta_bad_log("checkpoint row count mismatch") }
+        let file = "$base.checkpoint.parquet"
+        if !checkpoints.remove(file) { continue }
+        let cp = "$dir/$file"
+        let (body, token) = delta_drop_read(cp, lake, pool)?
+        delta_drop_checkpoint(body, plan, h, rows, lake, pool)?
+        c.targets.push((move cp, move token))
+    }
+    if h.hint > h.version || checkpoints.len() > 0 { fail delta_bad_log("checkpoint without a commit") }
+    while commits.len() > 0 { c.targets.push(commits.pop() ?? fail said("missing Delta commit")) }
+    // Never invalidate an older, still readable version if a delete fails.
+    // Losing the last JSON can orphan a sidecar, which must then stay.
+    delta_drop_sidecars(mut c, h, lake, pool)?
+}
+
+priv fn delta_drop_plan(t: DeltaRelation, snapshot: Option<i64>, lake: Lake, pool: objstore.Pool) -> Option<DeltaCleanup>
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let root = delta_local_root(t, lake)?
+    if objstore.climbs(root) { fail said("invalid dropped table path") }
+    if !delta_drop_directory(root, lake)? { return .None }
+    let dir = "$root/_delta_log"
+    let members = delta_drop_members(dir, lake, pool)?
+    if members.len() == 0 { return .None }
+    let end = t.end_snapshot ?? fail said("missing end snapshot")
+    if end > (snapshot ?? -1) { fail said("drop is beyond the current DuckLake snapshot") }
+    let id = std.text.parse_i64(t.id) catch { _ => fail said("invalid table id") }
+    if id < 0 || end <= 0 || t.schema_uuid.trim().len() == 0 || t.table_uuid.trim().len() == 0 {
+        fail said("missing stable table or schema identity")
+    }
+    let plan = DeltaPlan { id, name: t.name.clone(), schema: t.schema.clone(), root: root.clone(),
+        table_uuid: t.table_uuid.clone(), schema_uuid: t.schema_uuid.clone(), snapshot: end - 1 }
+    let c = DeltaCleanup { schema: t.schema.clone(), name: t.name.clone(), message: "Removed $dir", root: move root, members: move members }
+    delta_drop_history(mut c, plan, lake, pool)?
+    .Some(move c)
+}
+
+priv fn delta_cleanup_plans(d: DeltaCatalog, pick: DeltaSelection, lake: Lake, pool: objstore.Pool) -> Vec<DeltaCleanup>
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if pick.tables.len() > 0 && pick.schemas.len() == 0 { return [] }
+    if !d.tables.any(|t: DeltaRelation| -> bool { !t.live && t.root is .Some(_) && (pick.schemas.len() == 0 || contains_ci(pick.schemas, t.schema)) }) { return [] }
+    may_open(lake)?
+    let plans: Vec<DeltaCleanup> = []
+    for i in delta_drop_candidates(d, pick)? {
+        let t: view DeltaRelation = d.tables[i]
+        let result = delta_drop_plan(t, d.snapshot, lake, pool) catch { e => fail said("cannot clean up dropped table ${t.schema}.${t.name}: $e") }
+        if move result is .Some(c) { plans.push(move c) }
+    }
+    move plans
+}
+
+priv fn delta_drop_locked(c: DeltaCleanup, dir: str, lease: str, lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !delta_drop_directory(c.root, lake)? || delta_drop_members(dir, lake, pool)? != c.members {
+        fail said("Delta log changed before dropped table cleanup")
+    }
+    let local = objstore.is_local(dir)
+    let next = objstore.wall_ms() + 300_000
+    for (path, tag) in c.targets {
+        if !local { delta_remote_renew(dir, lease, mut next, pool)? }
+        let actual = if local { delta_drop_read(path, lake, pool)?.1 } else { delta_remote_tag(path, pool)? }
+        if actual != tag { fail said("Delta object changed before dropped table cleanup at $path") }
+    }
+    for (path, tag) in c.targets {
+        check_stopped(pool)?
+        if local {
+            if !delta_drop_directory(c.root, lake)? || delta_drop_read(path, lake, pool)?.1 != tag {
+                fail said("Delta object changed during dropped table cleanup at $path")
+            }
+            std.sys.Fs.remove(path) catch { e => fail .Disk { what: "cannot remove $path: $e" } }
+        } else {
+            delta_remote_renew(dir, lease, mut next, pool)?
+            delta_remote_fence(dir, lease, pool)?
+            delta_remote_remove(path, tag, pool)?
+        }
+    }
+}
+
+priv fn delta_cleanup(move c: DeltaCleanup, lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let dir = "${c.root}/_delta_log"
+    if objstore.is_local(dir) {
+        if !delta_drop_directory(c.root, lake)? { fail said("dropped table log disappeared at $dir") }
+        let fd = std.sys.Fs.open(dir, .Read) catch { e => fail .Disk { what: "$dir: $e" } }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { e => fail .Disk { what: "cannot lock Delta log $dir: $e" } }
+        delta_drop_locked(c, dir, "", lake, pool)?
+        return
+    }
+    let lease = delta_remote_lock(dir, lake, pool)?
+    let result: Result<(), Error> = try delta_drop_locked(c, dir, lease, lake, pool)
+    delta_remote_finish(dir, lease, pool, move result)?
+}

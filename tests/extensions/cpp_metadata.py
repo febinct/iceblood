@@ -107,6 +107,10 @@ def main():
         root = Path(folder)
         base = setup(root, args.iceblood)
         for change, status in [
+            ("alter table ducklake_data_file add column mapping_id bigint; "
+             "update ducklake_data_file set mapping_id=5; ", "needs_rewrite"),
+            (advance + "alter table ducklake_column add column initial_default varchar; "
+             "insert into ducklake_column values (3,true,2,3,'added','int64',null,2,null,'7'); ", "needs_rewrite"),
             ("update ducklake_column set column_name='bad name' where column_id=1; ", "unsupported_column_name"),
             (advance + "update ducklake_column set column_name='newid', begin_snapshot=2 where column_id=1; "
              "insert into ducklake_column values (0,true,2,1,'id','int64',null,1,2); ", "needs_rewrite"),
@@ -146,6 +150,15 @@ def main():
         assert actions(root / "_delta_log", 1)[1]["metaData"]["name"] == "fresh"
         assert run(cmd, renamed + "from delta_export(tables := ['fresh'])")[0][0] == "inventory.fresh"
         assert len(list((root / "_delta_log").glob("*.json"))) == 2
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        base = setup(root, args.iceblood)
+        diff = ("insert into ducklake_schema values (1,'old','schema','/unused',false,1); "
+                "update ducklake_column set column_type='json' where column_id=2; "
+                "insert into ducklake_file_column_stats values (1,1,0,null,null,0), (1,2,2,'a','z',0); ")
+        assert run(cmd, base + diff + export)[0][0] == "inventory.stock"
+        stats = json.loads(first_commit(root)["add"]["stats"])
+        assert stats["minValues"] == stats["maxValues"] == stats["nullCount"] == {}
     print("Delta nested schema, widening, file paths, bounds and invalid metadata matched")
 
 

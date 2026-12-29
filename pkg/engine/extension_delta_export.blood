@@ -48,7 +48,7 @@ priv fn delta_selection(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u6
         let .Nested(k) = arg.typ else { fail at_error(at, "$key requires a list of names") }
         let parts: [tabular.Part] = b.shapes[k.to_u64()][..]
         if parts.len() != 2 || parts[0].form != .List { fail at_error(at, "$key requires a list of names") }
-        let list = exec.constant_with_shapes(arg, b.shapes, std.num.min(1u64 << 30, lake.limits(Limits {}).memory))?
+        let list = exec.constant_with_shapes(arg, b.shapes, std.num.min(1u64 << 30, delta_limits(lake).memory))?
         if list.op == .Null { fail at_error(at, empty) }
         let names: Vec<str> = []
         for value in exec.list_items(parts, part_kind(parts[1]) ?? .Null, list) {
@@ -112,7 +112,7 @@ priv fn delta_metadata_query(db: str, text: str, names: Vec<str>, mut lake: Lake
     }
     let q = sql.parse(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
     let s = bind(q, tables, []) catch { e => fail located(text, e) }
-    let limits = lake.limits(Limits {})
+    let limits = delta_limits(lake)
     limits.scan.workers = 1
     let p = Prepared { statement: optimize(s, limits.scan), tables: move tables }
     p.run_within(pool, limits.scan, limits.memory, limits.dir)?
@@ -151,14 +151,28 @@ priv struct DeltaRelation {
     priv name: str,
     priv id: str,
     priv root: Option<str>,
+    priv table_uuid: str,
+    priv schema_uuid: str,
+    priv end_snapshot: Option<i64>,
     priv files: bool,
     priv live: bool,
 }
 
 priv struct DeltaCatalog {
+    priv snapshot: Option<i64> = .None,
     priv schemas: Vec<str> = [],
     priv tables: Vec<DeltaRelation> = [],
-    priv roots: Vec<(str, str)> = [],
+}
+
+priv fn delta_limits(lake: Lake) -> Limits {
+    if lake.exporting is .Some(b) { return b.limits.clone() }
+    lake.limits(Limits {})
+}
+
+priv struct DeltaBatch {
+    priv limits: Limits,
+    priv plans: Vec<DeltaPlan> = [],
+    priv cleanup: Vec<DeltaCleanup> = [],
 }
 
 priv fn delta_root(parent: Option<str>, part: Option<str>, relative: bool, schema: bool) -> Option<str> {
@@ -186,21 +200,47 @@ priv fn delta_relations(db: str, mut lake: Lake, pool: objstore.Pool) -> DeltaCa
     // snapshot, column and delete tables are required even for no files.
     let names: Vec<str> = ["ducklake_schema", "ducklake_metadata", "ducklake_table", "ducklake_data_file",
         "ducklake_snapshot", "ducklake_column", "ducklake_file_column_stats", "ducklake_delete_file"]
-    let q = "select s.schema_name, s.end_snapshot is null, s.path, coalesce(s.path_is_relative, true), t.table_name, t.table_id::bigint, t.end_snapshot is null, t.path, coalesce(t.path_is_relative, true), f.table_id is not null, (select value from ducklake_metadata where key = 'data_path') from ducklake_schema s left join ducklake_table t on s.schema_id=t.schema_id left join (select distinct table_id from ducklake_data_file where end_snapshot is null) f on f.table_id=t.table_id order by s.schema_name, t.table_name"
+    let definition = delta_metadata_query(db, "select * from ducklake_schema limit 0", ["ducklake_schema"], mut lake, pool)?
+    defer definition.close()
+    let start = if contains_ci(definition.names, "begin_snapshot") { "s.begin_snapshot::bigint" } else { "null::bigint" }
+    let q = "select s.schema_name, s.end_snapshot is null, s.path, coalesce(s.path_is_relative, true), t.table_name, t.table_id::bigint, t.end_snapshot is null, t.path, coalesce(t.path_is_relative, true), f.table_id is not null, (select value from ducklake_metadata where key = 'data_path'), t.table_uuid::varchar, s.schema_uuid::varchar, t.end_snapshot::bigint, s.end_snapshot::bigint, $start, s.schema_id::bigint from ducklake_schema s left join ducklake_table t on s.schema_id=t.schema_id left join (select distinct table_id from ducklake_data_file where end_snapshot is null) f on f.table_id=t.table_id order by s.schema_name, t.table_name, s.end_snapshot nulls last"
     let a = delta_metadata_query(db, q, names, mut lake, pool)?
     defer a.close()
+    let snap = delta_metadata_query(db, "select max(snapshot_id)::bigint from ducklake_snapshot", ["ducklake_snapshot"], mut lake, pool)?
+    defer snap.close()
     let found = DeltaCatalog {}
+    if !snap.is_null(0, 0) { found.snapshot = .Some(snap.column(0).vals[0]) }
     for i in 0..a.rows() {
         if a.is_null(i, 0) { fail said("null DuckLake schema name") }
         let schema = a.show(i, 0)
         if a.column(1).vals[i] != 0 && !found.schemas.contains(schema) { found.schemas.push(schema.clone()) }
         let base = delta_root(.None, delta_path(a, i, 10), false, false)
         let root = delta_root(base, delta_path(a, i, 2), a.column(3).vals[i] != 0, true)
-        if root is .Some(r) && !found.roots.any(|p: (str, str)| -> bool { p.0 == schema && p.1 == r }) { found.roots.push((schema.clone(), r.clone())) }
         if a.is_null(i, 4) && a.is_null(i, 5) { continue }
         if a.is_null(i, 4) || a.is_null(i, 5) { fail said("invalid DuckLake table identity") }
+        // A schema rename retains its old catalog row. Never route data
+        // or cleanup through the wrong version of that schema.
+        let live = a.is_null(i, 13)
+        if live && !a.is_null(i, 14) && (root is .Some(_) || !a.is_null(i, 7) || a.column(9).vals[i] != 0) { continue }
+        if !live {
+            let end = a.column(13).vals[i]
+            if !a.is_null(i, 14) && a.column(14).vals[i] < end { continue }
+            if !a.is_null(i, 15) && a.column(15).vals[i] >= end { continue }
+            // Without an explicit begin snapshot, only the earliest
+            // schema interval ending at or after the drop can own it.
+            if a.is_null(i, 15) {
+                let earlier = for j in 0..a.rows() {
+                    if a.column(16).vals[i] != a.column(16).vals[j] || a.is_null(j, 14) { continue }
+                    let until = a.column(14).vals[j]
+                    if until >= end && (a.is_null(i, 14) || until < a.column(14).vals[i]) { break true }
+                } else { false }
+                if earlier { continue }
+            }
+        }
         found.tables.push(DeltaRelation { schema: move schema, name: a.show(i, 4), id: a.show(i, 5),
             root: delta_root(root, delta_path(a, i, 7), a.column(8).vals[i] != 0, false),
+            table_uuid: delta_path(a, i, 11) ?? "", schema_uuid: delta_path(a, i, 12) ?? "",
+            end_snapshot: if a.is_null(i, 13) { .None } else { .Some(a.column(13).vals[i]) },
             files: a.column(9).vals[i] != 0, live: a.column(6).vals[i] != 0 })
     }
     move found
@@ -229,62 +269,28 @@ priv fn delta_selected(d: DeltaCatalog, pick: DeltaSelection) -> Vec<str> fails 
     move selected
 }
 
-/// A previously exported table that has since been emptied needs a new
-/// commit, and dropped tables can require log cleanup. Do not classify
-/// either as a successful no-op. Never follow a remote data path at bind.
-priv fn delta_path_exists(lake: Lake, path: str) -> bool needs { std.sys.Fs } fails { Error } {
-    may_open(lake)?
-    if !objstore.is_local(path) || path.contains("\0") || objstore.climbs(path) {
-        fail said("delta_export requires a local data path without parent references")
-    }
-    check_external_path(lake, path)?
-    std.sys.Fs.exists(objstore.local_path(path)) catch { e => fail .Disk { what: "$e" } }
-}
-
-/// A live table needs an update only if the directory holds a version.
-/// Dropped-table cleanup looks for versioned JSON commits specifically.
-priv fn delta_has_version(lake: Lake, root: str, dropped: bool) -> bool needs { std.sys.Fs } fails { Error } {
-    let log = "$root/_delta_log"
-    if !delta_path_exists(lake, log)? { return false }
-    let dir = objstore.local_path(log).clone()
-    let entries = std.sys.Fs.list(dir) catch { e => fail .Disk { what: "$e" } }
-    for e in entries {
-        if e.kind is .Dir || e.name.len() < 21 || e.name.byte(20) != '.' || dropped && !e.name.ends_with(".json") { continue }
+/// An empty table still needs a remove-only version when it has a log.
+/// Store listings distinguish a missing prefix from a failed request.
+priv fn delta_exported(t: DeltaRelation, lake: Lake, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if t.root is .None { return false }
+    let root = delta_local_root(t, lake)?
+    let dir = "$root/_delta_log"
+    if !objstore.is_local(dir) && lake.exporting is .None { fail said("remote delta_export requires a standalone invocation") }
+    let names = delta_log_members(dir, lake, pool)?
+    for n in names {
+        if n == "_last_checkpoint" { return true }
+        if n.len() < 21 || n.byte(20) != '.' { continue }
         let i: u64 = 0
-        while i < 20 && e.name.byte(i) >= '0' && e.name.byte(i) <= '9' { i += 1 }
+        while i < 20 && n.byte(i) >= '0' && n.byte(i) <= '9' { i += 1 }
         if i == 20 { return true }
     }
     false
 }
 
-priv fn delta_check_logs(d: DeltaCatalog, pick: DeltaSelection, lake: Lake) needs { std.sys.Fs } fails { Error } {
-    if pick.tables.len() > 0 && pick.schemas.len() == 0 { return }
-    for t in d.tables {
-        if t.live || pick.schemas.len() > 0 && !contains_ci(pick.schemas, t.schema) { continue }
-        if t.root is .Some(root) && !d.tables.any(|x: DeltaRelation| -> bool { x.live && x.root is .Some(r) && r == root }) &&
-           delta_has_version(lake, root, true)? {
-            fail said("delta_export cannot remove the dropped table's Delta log")
-        }
-    }
-    // The last catalog row for a dropped table may have expired.
-    for (schema, root) in d.roots {
-        if pick.schemas.len() > 0 && !contains_ci(pick.schemas, schema) { continue }
-        if !delta_path_exists(lake, root)? { continue }
-        let dir = objstore.local_path(root).clone()
-        let entries = std.sys.Fs.list(dir) catch { e => fail .Disk { what: "$e" } }
-        for entry in entries {
-            if !(entry.kind is .Dir) { continue }
-            let child = "$root/${entry.name}"
-            if d.tables.any(|t: DeltaRelation| -> bool { t.live && t.root is .Some(r) && r == child }) { continue }
-            if delta_path_exists(lake, "$child/_delta_log/_last_checkpoint")? && delta_has_version(lake, child, true)? {
-                fail said("delta_export cannot reconcile existing Delta checkpoints")
-            }
-        }
-    }
-}
-
-/// A directly attached catalog has no DuckLake connection to flush rows
-/// still in metadata. Never publish a partial table or report it as empty.
+/// Read the optional registry once. Only the generated physical table names
+/// for the declared table id and schema version are valid.
 priv fn delta_inlined_tables(db: str, mut lake: Lake, pool: objstore.Pool) -> Vec<(str, str)>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
@@ -295,28 +301,26 @@ priv fn delta_inlined_tables(db: str, mut lake: Lake, pool: objstore.Pool) -> Ve
         if says_missing(e) || e == no_catalog() { return [] }
         fail e
     } }
-    let a = delta_metadata_query(db, "select table_id::bigint, table_name from ducklake_inlined_data_tables", [registry.clone()], mut lake, pool)?
+    let q = "select table_id::bigint, table_name, schema_version::bigint from ducklake_inlined_data_tables order by table_id, schema_version"
+    let a = delta_metadata_query(db, q, [registry.clone()], mut lake, pool)?
     defer a.close()
-    [(a.show(i, 0), a.show(i, 1)) for i in 0..a.rows()]
+    let out: Vec<(str, str)> = []
+    for i in 0..a.rows() {
+        if a.is_null(i, 0) || a.is_null(i, 1) || a.is_null(i, 2) || a.column(0).vals[i] < 0 || a.column(2).vals[i] < 0 {
+            fail said("invalid DuckLake inlined table identity")
+        }
+        let id = a.show(i, 0)
+        let name = a.show(i, 1)
+        if name != "ducklake_inlined_data_${id}_${a.show(i, 2)}" { fail said("invalid DuckLake inlined data table name") }
+        if i > 0 && out[i-1].1 == name { fail said("duplicate DuckLake inlined data table") }
+        out.push((move id, move name))
+    }
+    move out
 }
 
-priv fn delta_check_inserts(db: str, t: DeltaRelation, registry: Vec<(str, str)>, mut lake: Lake, pool: objstore.Pool)
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
-{
-    for (id, name) in registry {
-        if t.id != id { continue }
-        let prefix = "ducklake_inlined_data_${id}_"
-        if !name.starts_with(prefix) { fail said("invalid DuckLake inlined data table name") }
-        let _ = std.text.parse_u64(name[prefix.len()..]) catch { _ => fail said("invalid DuckLake inline schema version") }
-        let path: Vec<str> = [db.clone(), "main", name.clone()]
-        check_trigger_source(path, lake)?
-        let opened = open_extension_relation(path, mut lake, pool)?
-        let .Some(data) = opened.try_pop() else { fail said("missing DuckLake inlined data table") }
-        let end = if data.table.field("_ducklake_end_snapshot") is .Some(_) { "_ducklake_end_snapshot" } else { "end_snapshot" }
-        let a = delta_metadata_query(db, "select 1 from ${quoted(name)} where $end is null limit 1", [name.clone()], mut lake, pool)?
-        defer a.close()
-        if a.rows() > 0 { fail said("flush inlined DuckLake rows before exporting ${t.schema}.${t.name}") }
-    }
+priv fn delta_empty_row(name: str, snapshot: Option<i64>) -> Vec<sql.Expr> {
+    let id: sql.Expr = if snapshot is .Some(n) { .Number { text: "$n" } } else { .Null }
+    [word(name), word("no_data_files"), move id, word("Table has 0 parquet files (empty)"), word("Table has no data files (empty table)")]
 }
 
 priv fn delta_export_catalog(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool) -> sql.Query
@@ -328,21 +332,28 @@ priv fn delta_export_catalog(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, a
     let selected = delta_selected(d, pick)?
     let changes = delta_changes(db, mut lake, pool)?
     let inline_tables = delta_inlined_tables(db, mut lake, pool)?
-    let groups: Vec<Vec<Vec<sql.Expr>>> = [[], [], [], []]
+    let groups: Vec<Vec<Vec<sql.Expr>>> = [[], [], [], [], []]
     let plans: Vec<DeltaPlan> = []
+    let limits = delta_limits(lake)
+    let budget = limits.memory / 4
     let filtered = pick.schemas.len() + pick.tables.len() > 0
     for t in d.tables {
         if !t.live || filtered && !selected.contains(t.id) && !contains_ci(pick.schemas, t.schema) { continue }
         let name = "${t.schema}.${t.name}"
-        delta_check_inserts(db, t, inline_tables, mut lake, pool)?
-        if !t.files && !(t.root is .Some(root) && delta_has_version(lake, root, false)?) {
-            let snapshot: sql.Expr = if changes.lookup(t.id) is .Some(id) { .Number { text: "$id" } } else { .Null }
-            groups[3].push([word(name), word("no_data_files"), move snapshot, word("Table has 0 parquet files (empty)"), word("Table has no data files (empty table)")])
+        if d.snapshot is .Some(now) {
+            let stale = "select 1 from ducklake_data_file where table_id=${t.id} and (begin_snapshot is null or begin_snapshot<0 or begin_snapshot>$now or end_snapshot<begin_snapshot or end_snapshot>$now) limit 1"
+            let invalid = delta_metadata_query(db, stale, ["ducklake_data_file"], mut lake, pool)?
+            defer invalid.close()
+            if invalid.rows() > 0 { fail said("invalid snapshot for active data files of $name") }
+        }
+        let inlined = inline_tables.any(|x: (str, str)| -> bool { x.0 == t.id })
+        if !t.files && !inlined && !delta_exported(t, lake, pool)? {
+            groups[3].push(delta_empty_row(name, changes.lookup(t.id)))
             continue
         }
         if lake.exporting is .None { fail said("delta_export with active data files or an existing Delta log requires a standalone invocation") }
-        let plan = delta_plan(db, t, mut lake, pool) catch { e => {
-            if !t.files { fail said("delta_export cannot update the existing Delta log of $name: $e") }
+        let plan = delta_plan(db, t, inline_tables, budget, mut lake, pool) catch { e => {
+            if !t.files && !inlined { fail said("delta_export cannot update the existing Delta log of $name: $e") }
             fail e
         } }
         let snapshot: sql.Expr = .Number { text: "${plan.snapshot}" }
@@ -352,13 +363,27 @@ priv fn delta_export_catalog(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, a
             groups[if rewrite { 1u64 } else { 2u64 }].push([word(name), word(status), move snapshot, word(why), word(message)])
             continue
         }
+        if inlined && plan.files.len() == 0 && !delta_exported(t, lake, pool)? {
+            groups[3].push(delta_empty_row(name, changes.lookup(t.id)))
+            continue
+        }
         if plans.any(|p: DeltaPlan| -> bool { p.root == plan.root || p.id == plan.id }) { fail said("ambiguous Delta export target $name") }
-        let message = if t.files { "Ready for export" } else { "Table has no data files; exported as an empty Delta table" }
+        let message = if plan.files.len() > 0 { "Ready for export" } else { "Table has no data files; exported as an empty Delta table" }
         groups[0].push([word(name), word("needs_export"), move snapshot, word("Data snapshot ${plan.snapshot} exported to Delta"), word(message)])
+        for file in plan.inline {
+            if file.bytes.len() > budget { fail said("inlined Delta export exceeds memory limit") }
+            budget -= file.bytes.len()
+        }
         plans.push(move plan)
     }
-    delta_check_logs(d, pick, lake)?
-    if plans.len() > 0 { lake.exporting = .Some(move plans) }
+    let cleanup = delta_cleanup_plans(d, pick, lake, pool)?
+    if cleanup.len() > 0 && lake.exporting is .None { fail said("Delta cleanup requires a standalone invocation") }
+    for c in cleanup {
+        let snapshot: sql.Expr = if c.snapshot is .Some(n) { .Number { text: "$n" } } else { .Null }
+        groups[4].push([word("${c.schema}.${c.name}"), word("removed_dropped"), move snapshot,
+            word("Table was dropped in DuckLake; its Delta log was removed"), word(c.message)])
+    }
+    if plans.len() + cleanup.len() > 0 { lake.exporting = .Some(DeltaBatch { limits: move limits, plans: move plans, cleanup: move cleanup }) }
     let rows: Vec<Vec<sql.Expr>> = []
     for group in move groups { for row in move group { rows.push(move row) } }
     typed_values_query([("table_name", "varchar"), ("status", "varchar"), ("data_snapshot", "bigint"), ("explanation", "varchar"), ("message", "varchar")], move rows)
@@ -382,23 +407,28 @@ priv fn delta_statement(q: sql.Query, fs: Vec<extension.Function>) -> bool {
 priv fn run_delta_export(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    lake.exporting = .Some([])
+    lake.exporting = .Some(DeltaBatch { limits: j.limits.clone() })
     let prepared: Result<Prepared, Error> = try prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan, false, false, true)
-    let staged = std.mem.replace<Option<Vec<DeltaPlan>>>(mut lake.exporting, .None)
+    let staged = std.mem.replace<Option<DeltaBatch>>(mut lake.exporting, .None)
     let p = (move prepared)?
-    let .Some(plans) = move staged else { fail said("missing Delta export context") }
-    if plans.len() > 0 {
+    let .Some(batch) = move staged else { fail said("missing Delta export context") }
+    if batch.plans.len() + batch.cleanup.len() > 0 {
         if j.limits.trial > 0 { fail .Trial }
         if nested_session_read_only(lake) { fail .ReadOnly }
         if lake.in_turn() { fail said("cannot publish a Delta log in a transaction") }
-        for plan in plans { delta_verify_log(plan, lake)? }
+        for plan in mut batch.plans { delta_verify_log(mut plan, lake, pool)? }
     }
     // Materialize the summary before any publication. Never stream success
     // rows to a caller while a log update could still fail.
     let answer = j.run(p, pool)?
-    for plan in move plans {
+    for plan in move batch.plans {
         check_stopped(pool) catch { e => { answer.close(); fail e } }
         delta_publish(move plan, lake, pool) catch { e => { answer.close(); fail e } }
+        answer.published = true
+    }
+    for c in move batch.cleanup {
+        check_stopped(pool) catch { e => { answer.close(); fail e } }
+        delta_cleanup(move c, lake, pool) catch { e => { answer.close(); fail e } }
         answer.published = true
     }
     move answer

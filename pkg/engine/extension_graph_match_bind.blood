@@ -28,10 +28,18 @@ priv fn graph_label(t: PropertyTable, label: str) -> bool {
     label.len() == 0 || same_name(label, t.label) || contains_ci(t.sub_labels, label)
 }
 
+/// (label) and [label] are shorthand for (label:label) and [label:label].
+/// Resolve them before applying sub-label discriminators.
+priv fn graph_implicit_label(mut e: MatchElement, tables: Vec<PropertyTable>) {
+    if e.label.len() > 0 { return }
+    for t in tables {
+        if graph_label(t, e.variable) { e.label = e.variable.clone(); return }
+    }
+}
+
 priv fn graph_table_for(tables: Vec<PropertyTable>, e: MatchElement) -> PropertyTable fails { Error } {
     let matches: Vec<u64> = []
     for i in 0..tables.len() {
-        if e.label.len() == 0 && same_name(tables[i].label, e.variable) { return tables[i].clone() }
         if graph_label(tables[i], e.label) { matches.push(i) }
     }
     if matches.len() == 0 { fail said("no matching graph table for ${e.variable} with label ${e.label}") }
@@ -110,58 +118,13 @@ priv fn graph_arcs(mut p: GraphMatchPlan, edge: PropertyTable, step: MatchStep, 
     let raw = graph_plan_raw(mut p, edge)
     let by_src = graph_endpoint("v", edge.source_pk, edge.source_fk)?
     let by_dst = graph_endpoint("w", edge.destination_pk, edge.destination_fk)?
-    let filter = ""
-    if step.repeated {
-        let mask = graph_discriminator(edge, step.edge.label)?
-        if step.edge.predicate.len() > 0 {
-            let props = graph_properties(edge)?
-            props.push("__pgq_id")
-            let view = "(select ${std.text.join(props, ", ")} from $raw$mask) as ${quoted_name(step.edge.variable)}"
-            // Bind the predicate independently. Otherwise a misspelled
-            // variable could correlate with the raw endpoint/key joins.
-            let allowed = "__pgq_allowed${p.serial}"
-            p.ctes.push("$allowed as materialized (select __pgq_id from $view where ${step.edge.predicate})")
-            filter = " where e.__pgq_id in (select __pgq_id from $allowed)"
-        } else if mask.len() > 0 {
-            filter = " where e.__pgq_id in (select __pgq_id from $raw$mask)"
-        }
-    }
-    let base = "from $raw e join $src v on $by_src join $dst w on $by_dst$filter"
+    let base = "from $raw e join $src v on $by_src join $dst w on $by_dst"
     let v = "v.__pgq_id"
     let w = "w.__pgq_id"
-    if step.repeated {
-        // An edge in a traversal must identify exactly one vertex at each
-        // end. Check after applying edge filters, in the query snapshot.
-        base = "from $raw e left join $src v on $by_src left join $dst w on $by_dst$filter group by e.__pgq_id"
-        let valid = "count(*) = 1 and count(v.__pgq_id) = 1 and count(w.__pgq_id) = 1"
-        let bad = "error('Non-existent/non-unique vertices detected')"
-        v = "if($valid, min(v.__pgq_id), $bad)"
-        w = "if($valid, min(w.__pgq_id), $bad)"
-    }
     let terms: Vec<str> = []
     if forward { terms.push("select $v, $w, e.__pgq_id $base") }
     if reverse { terms.push("select $w, $v, e.__pgq_id $base") }
     let name = "__pgq_arc${p.serial}"
     p.ctes.push("$name(__pgq_s, __pgq_d, __pgq_e) as materialized (${std.text.join(terms, " union ")})")
-    move name
-}
-
-/// Until the lower bound depth is part of the visited key, so a walk
-/// can revisit its start. Thereafter the first visit wins and cycles
-/// terminate even without an upper bound.
-priv fn graph_walk(mut p: GraphMatchPlan, step: MatchStep, vertex: PropertyTable, arcs: str, record: bool) -> str {
-    let raw = graph_plan_raw(mut p, vertex)
-    let name = "__pgq_walk${p.serial}"
-    let extra = if record { ", __pgq_ids" } else { "" }
-    let first = if record { ", [__pgq_id]" } else { "" }
-    let next = if record { ", list_concat(t.__pgq_ids, [a.__pgq_e, a.__pgq_d])" } else { "" }
-    let choose = if record { ", min(__pgq_ids)" } else { "" }
-    let cap = if step.high is .Some(n) { " and t.__pgq_n < $n" } else { "" }
-    let stage = "least(t.__pgq_n + 1, ${step.low})"
-    let visited = "r.__pgq_s = t.__pgq_s and r.__pgq_d = a.__pgq_d and r.__pgq_stage = $stage"
-    let seed = "select __pgq_id, __pgq_id, 0::bigint, 0::bigint$first from $raw"
-    let expand = "select t.__pgq_s, a.__pgq_d, $stage, t.__pgq_n + 1$next from $name t join $arcs a on a.__pgq_s = t.__pgq_d left join recurring.$name r on $visited where r.__pgq_s is null$cap"
-    p.ctes.push("$name(__pgq_s, __pgq_d, __pgq_stage, __pgq_n$extra) using key (__pgq_s, __pgq_d, __pgq_stage$choose) as ($seed union $expand)")
-    p.terms.push("$name.__pgq_n >= ${step.low}")
     move name
 }

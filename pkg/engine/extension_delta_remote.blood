@@ -1,0 +1,114 @@
+/// The store compares ETags (Google generations) for a single key. An
+/// expiring lease also excludes cleanup while a writer appends several keys.
+namespace engine
+
+priv const DELTA_LEASE_MS: u64 = 900_000
+priv const DELTA_REQUEST_MS: u64 = 60_000
+
+priv fn delta_remote_call(move request: objstore.Request, pool: objstore.Pool) -> objstore.Reply
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let replies = pool.call([move request]) catch { e => fail store_failed(e) }
+    replies.try_pop() ?? fail said("missing response from Delta object store")
+}
+
+priv fn delta_remote_read(path: str, pool: objstore.Pool) -> objstore.Reply
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let reply = pool.read_version(path) catch { e => fail store_failed(e) }
+    if reply.status != 200 && reply.status != 404 { fail store_failed(.Http { url: path.clone(), status: reply.status }) }
+    move reply
+}
+
+priv fn delta_remote_tag(path: str, pool: objstore.Pool) -> str needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let reply = delta_remote_read(path, pool)?
+    if reply.status != 200 || reply.tag.len() == 0 { fail delta_bad_log("missing object version at $path") }
+    move reply.tag
+}
+
+/// Do not resubmit a delayed request under an expired lease. On an
+/// ambiguous failure the next export replays the JSON before doing more.
+priv fn delta_remote_change(path: str, act: objstore.Act, tag: str, bytes: Vec<u8>, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let r = delta_remote_call(objstore.Request { url: path.clone(), act, compare: tag.clone(), body: bytes.clone(),
+        once: true, wait_ms: DELTA_REQUEST_MS }, pool)?
+    if r.status == 409 || r.status == 412 { fail said("concurrent Delta change at $path") }
+    if r.status < 200 || r.status >= 300 { fail store_failed(.Http { url: path.clone(), status: r.status }) }
+}
+
+priv fn delta_remote_remove(path: str, tag: str, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    delta_remote_change(path, .RemoveVersion, tag, [], pool)?
+}
+
+priv fn delta_lease(bytes: Vec<u8>) -> (str, u64) fails { Error } {
+    let raw = std.text.from_utf8(bytes) catch { _ => fail delta_bad_log("unknown Delta lock") }
+    let fields = raw.split(" ")
+    if fields.len() != 3 || fields[0] != "iceblood-delta-1" || fields[1].len() != 36 {
+        fail delta_bad_log("unknown Delta lock")
+    }
+    let end = std.text.parse_u64(fields[2]) catch { _ => fail delta_bad_log("invalid Delta lock expiration") }
+    (fields[1].clone(), end)
+}
+
+priv fn delta_remote_lock(dir: str, lake: Lake, pool: objstore.Pool) -> str needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let path = "$dir/.iceblood.lock"
+    check_external_path(lake, path)?
+    let prior = delta_remote_read(path, pool)?
+    let now = objstore.wall_ms()
+    if prior.status == 200 && (prior.tag.len() == 0 || delta_lease(prior.body)?.1 > now) {
+        fail said("concurrent Delta export or cleanup at $dir")
+    }
+    let txn = ledger.fresh_name() catch { e => fail ledger_error(e) }
+    let body = "iceblood-delta-1 $txn ${now + DELTA_LEASE_MS}"
+    let bytes = std.bytes.of_str(body).clone()
+    delta_remote_change(path, if prior.status == 404 { .PutNew } else { .Replace }, prior.tag, bytes, pool)?
+    let current = delta_remote_read(path, pool)?
+    if current.status != 200 || current.tag.len() == 0 || current.body != bytes { fail said("cannot verify Delta lock at $dir") }
+    move txn
+}
+
+priv fn delta_current_lease(dir: str, lease: str, pool: objstore.Pool) -> (str, u64)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let current = delta_remote_read("$dir/.iceblood.lock", pool)?
+    let (owner, end) = delta_lease(current.body)?
+    if current.status != 200 || current.tag.len() == 0 || owner != lease { fail said("lost Delta lock at $dir") }
+    (move current.tag, end)
+}
+
+/// Allow time for a whole request plus clock skew between cooperating
+/// clients. An old client can neither replace nor release its successor.
+priv fn delta_remote_fence(dir: str, lease: str, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let (tag, end) = delta_current_lease(dir, lease, pool)?
+    let now = objstore.wall_ms()
+    if end <= now + 2 * DELTA_REQUEST_MS { fail said("expiring Delta lock at $dir") }
+    if end <= now + DELTA_LEASE_MS / 2 {
+        let body = "iceblood-delta-1 $lease ${now + DELTA_LEASE_MS}"
+        delta_remote_change("$dir/.iceblood.lock", .Replace, tag, std.bytes.of_str(body).clone(), pool)?
+    }
+}
+
+/// A long history can take longer than a lease just to read.
+priv fn delta_remote_renew(dir: str, lease: str, mut next: u64, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if lease.len() == 0 || objstore.wall_ms() < next { return }
+    delta_remote_fence(dir, lease, pool)?
+    next = objstore.wall_ms() + DELTA_LEASE_MS / 3
+}
+
+/// A timed-out mutation may still land. Hold the lease through its
+/// remaining term so that cleanup cannot start on an ambiguous result.
+priv fn delta_remote_finish(dir: str, lease: str, pool: objstore.Pool, move result: Result<(), Error>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if result is .Err(.Ledger { error: .Store { error: .Http { status, .. } } }) &&
+        (status < 0 || status == 408 || status >= 500) {
+        (move result)?
+        return
+    }
+    let (tag, _) = delta_current_lease(dir, lease, pool)?
+    delta_remote_remove("$dir/.iceblood.lock", tag, pool)?
+    (move result)?
+}

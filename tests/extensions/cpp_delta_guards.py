@@ -24,10 +24,14 @@ def main():
             "insert into ducklake_inlined_data_tables values(2,'ducklake_inlined_data_2_1',1); "
         )
         for statement, error in [
+            (registry + "update ducklake_inlined_data_tables set schema_version=null; " + export, "inlined table identity"),
+            (registry + "update ducklake_inlined_data_tables set schema_version=2; " + export, "inlined data table name"),
+            (registry + "insert into ducklake_inlined_data_tables select * from ducklake_inlined_data_tables; "
+             + export, "duplicate DuckLake inlined data table"),
             (registry + "create table ducklake_inlined_data_2_1 as select null::bigint as _ducklake_end_snapshot; "
-             + export, "flush inlined"),
+             + export, "invalid DuckLake inlined system columns"),
             (registry + "create table ducklake_inlined_data_2_1 as select null::bigint as end_snapshot; "
-             "delete from ducklake_data_file; " + export, "flush inlined"),
+             "delete from ducklake_data_file; " + export, "invalid DuckLake inlined system columns"),
             ("explain select * " + export, "standalone"),
             ("select missing_column " + export, "missing_column"),
             ("select * " + export + " where false", "standalone"),

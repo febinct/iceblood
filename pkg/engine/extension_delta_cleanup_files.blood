@@ -1,0 +1,123 @@
+/// Ownership of files accompanying an exported JSON commit. Never remove
+/// a checkpoint by version alone or a deletion vector by its filename.
+namespace engine
+
+/// Stock orders protocol, metadata, then active adds. Verify the action
+/// layout and the table id, name, schema and timestamp of that commit.
+priv fn delta_stock_checkpoint(bytes: Vec<u8>, table: str, h: DeltaHistory, rows: u64, pool: objstore.Pool) -> bool fails { parquet.Error } {
+    let meta = parquet.read_metadata_slice(bytes)?
+    if meta.num_rows != rows.to_i64() { return false }
+    let .Ok(ends) = (try delta_parquet_ends(meta.schema)) else { return false }
+    let top: Vec<str> = []
+    let idx = 1u64
+    while idx < ends.len() {
+        top.push(meta.schema[idx].name.clone())
+        idx = ends[idx]
+    }
+    if top != ["protocol", "metaData", "add", "remove", "commitInfo"] { return false }
+    let source = parquet.Source { bytes, kept: pool.pages[0..0], verify: .Always }
+    let start = 0u64
+    for rg in 0..meta.row_groups.len() {
+        let group: view parquet.RowGroup = meta.row_groups[rg]
+        let matched: Set<str> = Set.new()
+        for col in 0..group.columns.len() {
+            let .Some(chunk) = group.columns[col].meta_data else { return false }
+            let path: view Vec<str> = chunk.path_in_schema
+            if path.len() != 2 || path[0] != "metaData" || !(path[1] is "id" | "name" | "schemaString" | "createdTime") { continue }
+            if !matched.insert(path[1].clone()) || col >= meta.leaves.len() || meta.leaves[col].repeats != 0 { return false }
+            let stamp = path[1] == "createdTime"
+            if stamp && chunk.phys_type != .Int64 || !stamp && chunk.phys_type != .ByteArray { return false }
+            let (offset, length) = parquet.chunk_span(meta, rg, col, bytes.len())?
+            let cursor = parquet.cursor_open(bytes, parquet.leveled_spec(meta, rg, col)?, offset, length)?
+            let count = group.num_rows.to_u64()
+            let values = parquet.RowCursor.new(move cursor, count, if stamp { .Numbers } else { .Strings })
+            let names = parquet.StrTable.new()
+            let pos = 0u64
+            while pos < count {
+                let n = std.num.min(count - pos, parquet.BATCH)
+                values.read(source, n, mut names)?
+                for i in values.at..values.end {
+                    let present = values.defs[i] == meta.leaves[col].levels
+                    if present != (start + pos == 1) { return false }
+                    pos += 1
+                    if !present { continue }
+                    let word = values.words[i]
+                    if stamp {
+                        if word != h.time_ms { return false }
+                    } else {
+                        if word.to_u64() >= names.len() { return false }
+                        let value = names.at(word.to_u64())
+                        let same = match path[1] {
+                            "id" => std.bytes.eq(value, std.bytes.of_str(table)),
+                            "name" => std.bytes.eq(value, std.bytes.of_str(h.name)),
+                            _ => std.bytes.eq(value, std.bytes.of_str(h.schema_json)),
+                        }
+                        if !same { return false }
+                    }
+                }
+            }
+        }
+        if matched.len() != 4 { return false }
+        start += group.num_rows.to_u64()
+    }
+    start == rows
+}
+
+/// Iceblood writes deterministic checkpoints. Rebuild the version from
+/// replayed adds and tombstones, including the ordering used by publication.
+priv fn delta_drop_checkpoint(bytes: Vec<u8>, plan: DeltaPlan, h: DeltaHistory, rows: u64, lake: Lake, pool: objstore.Pool) fails { Error } {
+    if !h.native_checkpoint {
+        let owned = delta_stock_checkpoint(bytes, plan.table_uuid, h, rows, pool) catch { e => fail delta_bad_log("invalid checkpoint: $e") }
+        if !owned { fail delta_bad_log("foreign checkpoint") }
+        return
+    }
+    let state = DeltaPlan { id: plan.id, name: h.name.clone(), schema: plan.schema.clone(), root: plan.root.clone(),
+        table_uuid: plan.table_uuid.clone(), schema_uuid: plan.schema_uuid.clone(), schema_json: h.schema_json.clone(),
+        snapshot: plan.snapshot, retain_dv: h.dv, widening: h.widening }
+    let paths = h.files.keys()
+    paths.sort()
+    for path in move paths {
+        let .Some(f) = h.files.get_view(path) else { fail delta_bad_log("missing file") }
+        state.files.push(DeltaFile { id: 0, path: move path, size: f.size, records: 0, modified_ms: f.modified_ms,
+            data_change: f.data_change, stats: f.stats.clone(), dv: delta_log_vector(f.dv)? })
+    }
+    let keys = h.removed.keys()
+    keys.sort()
+    for key in keys {
+        let .Some(r) = h.removed.get_view(key) else { fail delta_bad_log("missing removal") }
+        state.removes.push(DeltaTombstone { path: r.path.clone(), deleted_ms: r.deleted_ms, size: r.size, dv: r.dv.clone() })
+    }
+    if delta_checkpoint_bytes(state, h.time_ms, lake, pool)? != bytes { fail delta_bad_log("checkpoint contents differ from the log") }
+}
+
+/// Native deletion vectors are content addressed, unlike older random
+/// UUIDs. Keep any sidecar that is not both referenced and verifiable.
+priv fn delta_drop_sidecars(mut c: DeltaCleanup, h: DeltaHistory, lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !h.dv { return }
+    let refs: Set<str> = Set.new()
+    for key in h.files.keys() {
+        if h.files.get_view(key) is .Some(f) && delta_log_vector(f.dv)? is .Some(v) { let _ = refs.insert(move v.path) }
+    }
+    for key in h.removed.keys() {
+        if h.removed.get_view(key) is .Some(f) && f.dv is .Some(v) { let _ = refs.insert(v.path.clone()) }
+    }
+    if refs.len() == 0 { return }
+    let names = pool.list(c.root, "", true) catch { e => fail store_failed(e) }
+    for name in names {
+        if name.len() != 56 || !name.starts_with("deletion_vector_") || !name.ends_with(".bin") { continue }
+        let raw = name[16..52].clone().replace("-", "")
+        let .Ok(uuid) = (try std.text.from_hex(raw)) else { continue }
+        if uuid.len() != 16 || uuid[6] >> 4 != 8 || !refs.contains(delta_z85(uuid)) { continue }
+        let hex = std.enc.hex_str(uuid)
+        if name != "deletion_vector_${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}.bin" { continue }
+        let path = "${c.root}/$name"
+        let (bytes, tag) = delta_drop_read(path, lake, pool)?
+        let digest = std.crypto.sha256(bytes)
+        let expected = digest[0..16].to_vec()
+        expected[6] = (expected[6] & 15) | 128
+        expected[8] = (expected[8] & 63) | 128
+        if expected == uuid { c.targets.push((move path, move tag)) }
+    }
+}

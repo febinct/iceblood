@@ -115,6 +115,7 @@ def checks(binary, bridge, package):
         ], [(8,), (11,), (13,)])
         run(["from graph_table(multiple match ()-[s:attends]->(b:school) columns(b.k as id))"],
             [], error="ambiguous graph label")
+        cross_table(run)
         run(["insert into person values (12,'B2')",
              "from graph_table(pg match (a:person)-[e:knows]->(b:person) "
              "where e.cost=4 columns(b.name as id)) order by id"], [("B",), ("B2",)])
@@ -122,6 +123,86 @@ def checks(binary, bridge, package):
         run(["prepare graph_stmt as from graph_table(pg match (a:person) columns(a.k as id))",
              "drop property graph pg", "execute graph_stmt"], [], error="does not exist")
     print("ok DuckPGQ graph patterns, directed and undirected walks, shortest paths and reopen", flush=True)
+
+
+def cross_table(run):
+    # All three tables reuse rowids 0, 1 and 2. Author and book keys
+    # overlap too. Only book 10 is reachable from an author.
+    run([
+        "create table author(k int)", "insert into author values(20),(10),(30)",
+        "create table book(k int, mask int)", "insert into book values(20,1),(10,2),(30,1)",
+        "create table press(k int)", "insert into press values (8),(7),(9)",
+        "create table wrote(src int, dst int, cost int, flags int)",
+        "insert into wrote values (10,10,3,2),(20,10,2,2),(10,10,1,1)",
+        "create table prints(src int, dst int, cost int)", "insert into prints values (10,8,1),(20,7,1)",
+        "create table pays(src int, dst int, cost int)", "insert into pays values (8,20,1),(7,10,1)",
+        "create property graph books vertex tables(author,book label book in mask(fiction,history),press) "
+        "edge tables(wrote source key(src) references author(k) destination key(dst) references book(k) "
+        "properties(cost) label wrote in flags(curated,other), "
+        "prints source key(src) references book(k) destination key(dst) references press(k) properties(cost), "
+        "pays source key(src) references press(k) destination key(dst) references author(k) properties(cost))",
+    ], [])
+
+    def path(pattern, projection="element_id(p) as ids"):
+        return (f"from graph_table(books match p = any shortest {pattern} "
+                f"columns(a.k as id, b.k as dst, path_length(p) as hops, {projection})) order by id, dst")
+
+    # Parallel fixed edges are distinct. A shortest walk retains one
+    # representative and appends each successive vertex only once.
+    one = [(10, 10, 1, "[1, 0, 1]"), (20, 10, 1, "[0, 1, 1]")]
+    two = [(10, 8, 2, "[1, 0, 1, 0, 0]"), (20, 8, 2, "[0, 1, 1, 0, 0]")]
+    run([
+        path("(a:author where a.k=10)-[w:wrote]->(b:book)", "w.cost as cost, element_id(p) as ids")
+        + ", cost",
+        path("(a:author)-[w:wrote]->{1,2}(b:book)"),
+        path("(a:author)-[w:wrote]->{1,2}(m:book)-[u:prints]->(b:press)"),
+    ], [(10, 10, 1, 1, "[1, 2, 1]"), (10, 10, 1, 3, "[1, 0, 1]"), *one, *two])
+
+    # Matching rowids in different tables are neither zero-hop paths
+    # nor valid joins between successive hops of the same directed edge.
+    run([
+        path("(a:author)-[w:wrote]->{0}(b:book)"),
+        path("(a:author)-[w:wrote]->{2}(b:book)"),
+        path("(a:author)-[w:wrote]->*(b:book)"),
+        path("(a:author)-[w:wrote]->+(m:history)-[u:prints]->+(b:press)"),
+        path("(a:author)-[w:wrote]->+(m:fiction)-[u:prints]->+(b:press)"),
+    ], [*one, *two])
+    run([
+        path("(a:book)<-[w:wrote]-+(b:author)"),
+        path("(a:author where a.k=10)-[w:wrote]-{2}(b:author)"),
+        path("(a:author)-[w:curated]->+(b:book)"),
+        path("(a:author)-[curated]->+(history)-[u:prints]->+(b:press)"),
+        path("(a:author)-[curated]->+(fiction)-[u:prints]->+(b:press)"),
+        path("(a:author)-[w:wrote where w.cost=1]->+(b:book)"),
+    ], [(10, 10, 1, "[1, 0, 1]"), (10, 20, 1, "[1, 1, 0]"),
+        (10, 10, 2, "[1, 0, 1, 0, 1]"), (10, 20, 2, "[1, 0, 1, 1, 0]"),
+        (10, 10, 1, "[1, 2, 1]"), (10, 8, 2, "[1, 2, 1, 0, 0]"), (10, 10, 1, "[1, 2, 1]")])
+
+    # Anonymous quantified edges may traverse multiple relations.
+    # Reachability, path recording and the lower-bound stages must all
+    # distinguish the frontier's vertex table, even after a cycle.
+    run([
+        path("(a:author)-[]->{2}(b:press)"),
+        path("(a:press)<-[]-{2}(b:author)"),
+        path("(a:author where a.k=10)-[]->+(b:press)", "vertices(p) as v, edges(p) as e"),
+        path("(a:author where a.k=20)-[]->{4,6}(b:author)"),
+    ], [*two, (8, 10, 2, "[0, 0, 1, 0, 1]"), (8, 20, 2, "[0, 0, 1, 1, 0]"),
+        (10, 8, 2, "[1, 1, 0]", "[0, 0]"), (20, 20, 6, "[0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0]")])
+    run([
+        "from graph_table(books match any shortest (a:author)-[]->*(b:author) "
+        "columns(a.k as id, b.k as dst)) order by id, dst",
+        "from graph_table(books match (a:author)-[]->{2,3}(a) columns(a.k as id))",
+        "from graph_table(books match (a:author)-[]->{2}(b:author) columns(a.k as id))",
+    ], [(10, 10), (10, 20), (20, 20), (30, 30), (20,)])
+
+    run([path("(a:author)-[w:missing]->+(b:press)")], [], error="no matching graph table")
+    run([path("(a:author)-[w:wrote where w.src=10]->+(b:book)")], [], error="src")
+    run([path("(a:author)-[w:wrote where w.src=10]->+(b:press)")], [], error="no matching graph table")
+    run([path("(a:author)-[w:wrote where w.src=10]->*(b:author)")], [], error="src")
+    run(["insert into prints values (10,99,4)",
+         path("(a:author)-[]->{2}(b:press)")], [], error="Non-existent/non-unique vertices")
+    run([path("(a:author)-[w:wrote]->+(m:book)-[u:prints where u.cost<2]->+(b:press)"),
+         path("(a:author)-[]->{1,2}(b:book)")], [*two, *one])
 
 
 if __name__ == "__main__":
