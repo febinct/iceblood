@@ -33,7 +33,7 @@ SELECT array_value(1, 2);  -- [1, 2]
 `range([start BIGINT,] stop BIGINT [, step BIGINT]) → BIGINT[]`<br>
 `range(start TIMESTAMP, stop TIMESTAMP, step INTERVAL) → TIMESTAMP[]`
 
-List of numbers or times from `start` (0 by default) up to but not including `stop`. In `FROM`, it is a table with one column, `range`.
+List of numbers or times from `start` (0 by default) up to but not including `stop`. In `FROM`, it is a table with one column, `range`, where a step of 0 is an error unless a bound or step is `NULL`; as a scalar expression (and inside `FROM unnest(range(..))`), step 0 returns an empty list.
 
 ```sql
 SELECT range(5);          -- [0, 1, 2, 3, 4]

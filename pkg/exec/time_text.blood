@@ -12,6 +12,9 @@ pub fn plain_format(format: str, reading: bool) -> Result<str, str> { format_par
 /// `format` for reading, where it may have the name of a zone.
 pub fn zoned_format(format: str) -> Result<str, str> { format_parts(format, true, true) }
 
+/// `format` for writing, keeping `%z` and `%Z` so each value can use a session's zone.
+pub fn zoned_write_format(format: str) -> Result<str, str> { format_parts(format, false, true) }
+
 priv fn format_parts(format: str, reading: bool, with_zones: bool) -> Result<str, str> {
     let b: [u8] = std.bytes.of_str(format)
     if b.len() == 0 { return .Err("the format is empty") }
@@ -39,8 +42,8 @@ priv fn format_parts(format: str, reading: bool, with_zones: bool) -> Result<str
             'x' => "%Y-%m-%d",
             'X' | 'T' => "%H:%M:%S",
             'h' => "%b",
-            'z' if !reading => "+00",
-            'Z' if !reading => "",
+            'z' if !reading && !with_zones => "+00",
+            'Z' if !reading && !with_zones => "",
             'Z' if with_zones => "%Z",
             'Z' => return .Err("names of time zones can't be read yet"),
             '%' | 'a' | 'A' | 'w' | 'u' | 'd' | 'b' | 'B' | 'm' | 'y' | 'Y' | 'G' | 'H' | 'I' | 'p' | 'M' | 'S' | 'n' | 'f' | 'g' | 'z' | 'j' | 'U' | 'W' | 'V' => {
@@ -83,9 +86,26 @@ pub fn write_moment(v: i64, nanos: bool, format: [u8], mut out: Vec<u8>) {
     write_day(day, (v - day * per) * (if nanos { 1 } else { 1000 }), format, mut out)
 }
 
-/// [[write_moment]] of the moment `ns` nanoseconds after midnight of `day`, which may be one that a timestamp doesn't reach.
+/// Writes the moment `v` as `format` from [[zoned_write_format]] says, in `z` (or UTC if `.None`) when `zoned`.
 @overflow(wrap)
+priv fn write_moment_in(z: Option<zone.Zone>, v: i64, nanos: bool, zoned: bool, format: [u8], mut out: Vec<u8>) {
+    if is_far(v, FAR) { return out.push_bytes(std.bytes.of_str(show_value(.Timestamp, v))) }
+    let unit: i64 = if nanos { 1_000_000_000 } else { 1_000_000 }
+    let ahead: i64 = if zoned { if z is .Some(tz) { tz.ahead_at(std.i64.div_floor(v, unit)) } else { 0 } } else { 0 }
+    let shown: i64 = v + ahead * unit
+    let per: i64 = if nanos { DAY_MICROS * 1000 } else { DAY_MICROS }
+    let day: i64 = std.i64.div_floor(shown, per)
+    let zone_name: str = if !zoned { "" } else if z is .Some(tz) { tz.name } else { "UTC" }
+    write_day_zoned(day, (shown - day * per) * (if nanos { 1 } else { 1000 }), format, ahead, zone_name, mut out)
+}
+
+/// [[write_moment]] of the moment `ns` nanoseconds after midnight of `day`, which may be one that a timestamp doesn't reach.
 pub fn write_day(day: i64, ns: i64, format: [u8], mut out: Vec<u8>) {
+    write_day_zoned(day, ns, format, 0, "", mut out)
+}
+
+@overflow(wrap)
+priv fn write_day_zoned(day: i64, ns: i64, format: [u8], ahead: i64, zone_name: str, mut out: Vec<u8>) {
     if is_far(day, FAR_DAY) { return out.push_bytes(std.bytes.of_str(show_value(.Date, day))) }
     let (y, m, d) = civil_from_days(day)
     let hour: i64 = ns / 3_600_000_000_000
@@ -131,6 +151,8 @@ pub fn write_day(day: i64, ns: i64, format: [u8], mut out: Vec<u8>) {
                 let since: i64 = if k == 'U' { part_of(.WeekDay, day, 0) } else { part_of(.IsoDay, day, 0) - 1 }
                 put_digits(mut out, (at + 7 - since) / 7, 2)
             }
+            'z' => out.push_bytes(std.bytes.of_str(ahead_text(ahead))),
+            'Z' => out.push_bytes(std.bytes.of_str(zone_name)),
             _ => out.push(k),
         }
     }
@@ -367,8 +389,18 @@ priv fn read_form(s: [u8], f: [u8]) -> Option<Reading> {
 
 /// Reads the moment in `s` by the first of `forms` that fits, one after the other with a zero byte between. With `soft`,
 /// what can't be read is null.
-@overflow(wrap)
 priv fn read_moment(s: [u8], forms: [u8], nanos: bool, soft: bool) -> Outcome {
+    read_moment_zoned(s, forms, "", nanos, soft)
+}
+
+/// [[read_moment]] with `default_zone` interpreting formats that specify neither `%z` nor `%Z`.
+priv fn read_moment_zoned(s: [u8], forms: [u8], default_zone: [u8], nanos: bool, soft: bool) -> Outcome {
+    let k: KeptZones = KeptZones {}
+    read_moment_in(mut k, s, forms, default_zone, nanos, soft)
+}
+
+@overflow(wrap)
+priv fn read_moment_in(mut k: KeptZones, s: [u8], forms: [u8], default_zone: [u8], nanos: bool, soft: bool) -> Outcome {
     // The words that stand for a moment in any form.
     let far: i64 = if s.len() < 8 { 0 } else { far_text(std.text.from_utf8_lossy(s)) }
     if far != 0 { return .Num(far * FAR) }
@@ -382,15 +414,16 @@ priv fn read_moment(s: [u8], forms: [u8], nanos: bool, soft: bool) -> Outcome {
             if r.d <= days_in_month(r.y, r.m) {
                 let shown: i64 = days_from_civil(r.y, r.m, r.d) * 86_400 + r.h * 3600 + r.min * 60 + r.s
                 if r.zone_end > 0 {
-                    let named: str = std.text.from_utf8_lossy(s[r.zone_from..r.zone_end])
-                    let .Some(z) = zone.find(named) else { return if soft { .Null } else { .Fail } }
+                    if !seek_zone(mut k, s[r.zone_from..r.zone_end]) { return if soft { .Null } else { .Fail } }
                     // What the text says itself counts more than its zone.
-                    if !r.ahead { r.off = z.ahead_when(shown) }
+                    if !r.ahead { r.off = k.list[k.last].ahead_when(shown) }
+                } else if !r.ahead && default_zone.len() > 0 {
+                    if !seek_zone(mut k, default_zone) { return if soft { .Null } else { .Fail } }
+                    r.off = k.list[k.last].ahead_when(shown)
                 }
                 let secs: i64 = shown - r.off
                 if !nanos { return .Num(secs * 1_000_000 + r.ns / 1000) }
-                let whole: Option<i64> = (try std.i64.checked_mul(secs, 1_000_000_000)).ok()
-                if whole is .Some(w) && (try std.i64.checked_add(w, r.ns)).ok() is .Some(v) && !is_far(v, FAR) { return .Num(v) }
+                if Wide.of(secs).mul(Wide.of(1_000_000_000)) is .Some(w) && w.add(Wide.of(r.ns)) is .Some(s_ns) && s_ns.narrow() is .Some(v) && !is_far(v, FAR) { return .Num(v) }
             }
             if !soft { return .Fail }
         }

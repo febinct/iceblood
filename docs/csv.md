@@ -87,7 +87,7 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 | `new_line`, `prefix`, `suffix` | CSV | Line ending, and text before and after the rows |
 | `array` | JSON | Write one JSON array instead of one object per line. With `geojson`, a `FeatureCollection` |
 | `geometry_column`, `id_column`, `bbox` | GeoJSON | See [GeoJSON](json.md#geojson) |
-| `dateformat`, `timestampformat` | Both | `strftime` format strings |
+| `dateformat`, `timestampformat` | Both | `strftime` format strings (`TIMESTAMPTZ` uses the session time zone; in CSV applies to `TIMESTAMP` and `TIMESTAMPTZ`, in JSON also to nanosecond timestamps and nested values) |
 | `compression` | Both | `auto` (by file name), `none`, `gzip`, or `zstd` |
 | `partition_by`, `partition_path`, `order_by`, `file_size_bytes`, `per_thread_output`, `overwrite`, `append`, `filename_pattern`, `return_files`, … | Both | Same semantics as [Parquet](parquet.md#copy--to-options) |
 
