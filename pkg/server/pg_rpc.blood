@@ -330,7 +330,10 @@ priv fn pg_request(pg: PgConn, op: str, length: u64) -> Request fails { Fault } 
 priv fn pg_step_in(pg: PgConn, s: Site) -> u64 needs { std.sys.Clock } fails { Fault } {
     let k: u64 = match pg.tx_slot { .Some(held) => held, .None => enter(s)? }
     s.slots[k].pool.resume()
-    s.pg.cancels.with(|mut reg: PgCancels| { reg.set_active_query(pg.conn_id, "", .Some(k)) })
+    if !s.pg.cancels.with(|mut reg: PgCancels| -> bool { reg.set_active_query(pg.conn_id, "", .Some(k)) }) {
+        pg_step_out(pg, s, k)
+        fail cancelled()
+    }
     k
 }
 
@@ -407,9 +410,10 @@ priv fn pg_front_call(mut c: Conn, mut d: Desk, s: Site, pg: PgConn, op: str, bo
         let now: u64 = std.sys.Clock.now()
         if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now, caller_binding(r))).err() }) is .Some(f) { return .Err(pg_error_from(f)) }
     }
-    s.pg.cancels.with(|mut reg: PgCancels| { reg.set_active_query(pg.conn_id, id, .None) })
+    let wanted: bool = s.pg.cancels.with(|mut reg: PgCancels| -> bool { reg.set_active_query(pg.conn_id, id, .None) })
     c.asked_ns = std.perf.now_ns()
     let started: Result<(Seat, Reply), Fault> = try {
+        if !wanted { fail cancelled() }
         if pg.tx_id.len() == 0 {
             let who: u64 = party_of(Caller { owner: caller_binding(r), address: c.client.address })
             c.share = turn_for(mut c, s, id, who, s.cfg.max_waiting, |mut x: Conn| -> bool { x.rx.len() < 65_536 && (try x.receive()).is_err() })?

@@ -49,7 +49,9 @@ mcp/check.py
 mcp/oauth.py
 server/auth.py
 server/flight.py
+server/three_ways.py 1 2
 server/access.py
+server/same_without_rights.py 1 15
 server/hidden_tables.py
 mcp/hostile.py 1 12 6
 ducklake/compare.py --rounds 6
@@ -191,6 +193,7 @@ sql-compare/outer.py 1 200
 syntax/queries.py 1 400
 syntax/samples.py
 syntax/session.py
+syntax/dynamic.py 1 20
 syntax/lambda_syntax.py
 syntax/macro_names.py 1 40
 syntax/expressions.py

@@ -5,22 +5,20 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Setup | Reports | Data | Machine |
 |---|---|---|---|
 | [Local Parquet, laptop](#local-parquet-laptop) | [TPC-H SF100](local-parquet.md), [TPC-H SF10](tpch-sf10-local.md), [ClickBench](clickbench.md) | Local Parquet files | Apple M5 Pro, 18 threads, 64 GB |
-| [Iceberg on R2](#iceberg-on-r2) | [TPC-H SF10](tpch-sf10.md), [TPC-DS SF10](tpcds-sf10.md) | Iceberg tables in Cloudflare R2 over HTTPS | 64-core ARM, 16 cores and 32 GB per engine |
 
 ## Engine versions
 
 | Engine | Version | Reports |
 |---|---|---|
-| iceblood | 0.4.0 (fed70725), a public release | TPC-H SF100, TPC-H SF10 (local), ClickBench |
-| | 0.1.2 (051bf2c6), a public release | TPC-H SF10 (R2), TPC-DS SF10 |
-| DuckDB | 2.0.1 (8d78114e90), extensions `iceberg` f979b5b28a and `httpfs` f71cfdb4bf | All |
-| ClickHouse | `clickhouse-local` 26.12.7.8 | TPC-H SF10, TPC-DS SF10 |
-| Quixote | 0.6.0, from source (61c1107c) and from PyPI | TPC-H SF100, TPC-H SF10 (local), ClickBench |
-| Polars | 2.2.0 | TPC-H SF10, TPC-DS SF10 |
-| DataFusion | 56.0.0, Python package | ClickBench, TPC-H SF10, TPC-DS SF10 |
-| blood_sql | 0.1.0 at [adf9c346](https://github.com/pauldix/blood_sql) | TPC-H SF100, TPC-H SF10 (local), ClickBench |
-| Pivot | [0.1.2](https://github.com/pivotlake/pivot) (5ea1eb68), built from source for macOS without profile-guided optimization, as its authors have no macOS release | TPC-H SF100, TPC-H SF10 (local), ClickBench |
-| Lakeserve | [0.2.1](https://github.com/contrastdata/lakeserve), its macOS release | TPC-H SF100, TPC-H SF10 (local), ClickBench |
+| iceblood | 0.4.0 (fed70725), a public release | TPC-H SF100, TPC-H SF10, ClickBench |
+| DuckDB | 2.0.1 (8d78114e90) | All |
+| ClickHouse | 26.12.11.7, server and `clickhouse-local` | ClickBench |
+| Quixote | 0.6.0, from source (61c1107c) and from PyPI | TPC-H SF100, TPC-H SF10, ClickBench |
+| Polars | 2.2.0 | TPC-H SF100, TPC-H SF10 |
+| DataFusion | 56.0.0, Python package | TPC-H SF100, TPC-H SF10, ClickBench |
+| blood_sql | 0.1.0 at [adf9c346](https://github.com/pauldix/blood_sql) | TPC-H SF100, TPC-H SF10, ClickBench |
+| Pivot | [0.1.2](https://github.com/pivotlake/pivot) (5ea1eb68), built from source for macOS without profile-guided optimization, as its authors have no macOS release | TPC-H SF100, TPC-H SF10, ClickBench |
+| Lakeserve | [0.2.1](https://github.com/contrastdata/lakeserve), its macOS release | TPC-H SF100, TPC-H SF10, ClickBench |
 
 iceblood's versions are releases or commits of this repository.
 
@@ -30,7 +28,7 @@ iceblood's versions are releases or commits of this repository.
 - **Same data**: all engines of a table read the same files, unless the report is about different sources.
 - **Speedup** is the geometric mean over the queries of the other engine's time divided by iceblood's. Below 1x iceblood is slower.
 - **Cold, first run**: a new process. Files are in the operating system's page cache, or in the object store.
-- **Warm**: the query is repeated in the same process, except for blood_sql in the laptop reports.
+- **Warm**: the query is repeated in the same process, except for `clickhouse-local` and blood_sql in the laptop reports.
 - **Queries that an engine can't run** are listed. A geometric mean covers the queries that all engines of its table run.
 
 ## What favors iceblood
@@ -38,19 +36,17 @@ iceblood's versions are releases or commits of this repository.
 - **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, and uses more memory for it. DuckDB and ClickHouse, as configured here, cache file contents as stored; on local files, the other engines except Pivot and Lakeserve, which also keep decompressed pages, read them again from the page cache. The local reports have a row without the data cache.
 - **Tuning**: iceblood was developed against an S3 simulator and these query sets. The other engines run with their defaults and the settings listed below.
 - **Output**: on local files, iceblood prints CSV from a native process, while Quixote, Polars and DuckDB build Arrow tables in Python.
-- **A process per query**: in the laptop reports, blood_sql starts a new process for each query, the others run all queries in one.
+- **A process per query**: in the laptop reports, `clickhouse-local` and blood_sql start a new process for each query, the others run all queries in one.
 
 ## What favors the other engines
 
-- **Opening tables**: on local files, `CREATE VIEW` isn't part of the other engines' times. On R2 it isn't either, although it already reads metadata there; the per-query tables also list the cold times with it. iceblood opens its tables inside the query, so its times always include it.
-- **Threads**: on R2, DuckDB and ClickHouse get four threads per core, because they are mostly faster with them.
-- **Memory**: on R2, Polars and DataFusion run without a memory limit.
+- **Opening tables**: on local files, `CREATE VIEW` isn't part of the other engines' times. iceblood opens its tables inside the query, so its times always include it.
 - **Opened scans**: Quixote's SQL row in the laptop reports reads the files' footers before the timer starts.
 - **Hand-written plans** of Quixote and Polars skip SQL parsing and optimization.
 
 ## Local Parquet, laptop
 
-[Quixote](https://quixote.sh)'s own benchmark suite with iceblood, Pivot, Lakeserve, blood_sql and settings for DataFusion added. The suite is that of version 0.6.0. The other engines' settings and queries, and Quixote itself, are unchanged.
+[Quixote](https://quixote.sh)'s own benchmark suite with iceblood, Pivot, Lakeserve, blood_sql, a ClickHouse server and settings for DataFusion added. The suite is that of version 0.6.0. The other engines' settings and queries, and Quixote itself, are unchanged.
 
 | Parameter | Value |
 |---|---|
@@ -59,8 +55,8 @@ iceblood's versions are releases or commits of this repository.
 | TPC-H SF10 | 60 million lineitem rows, from the same generator |
 | ClickBench | 99,997,497 rows; ClickHouse's official 100-file Parquet set, converted once by the suite with PyArrow 26.0.0 (text as UTF-8, real dates and timestamps): 10.9 GB, Zstandard, 250,000 rows per row group, no page index |
 | Runs, warm | Per round, each query once untimed and three times timed. Reported: the median of the three rounds' medians |
-| Processes, warm | One per engine and round for all queries. **blood_sql gets a new process for each query**, which also makes the untimed run |
-| Rounds | 3. Round 2 has the engine order of round 1 backwards; round 3 starts a third of the way into it |
+| Processes, warm | One per engine and round for all queries. **`clickhouse-local` and blood_sql get a new process for each query**, which also makes the untimed run |
+| Rounds | 3, on TPC-H SF100 a fourth for the rows whose totals differed by more than 5%. Round 2 has the engine order of round 1 backwards; round 3 starts a third of the way into it |
 | Cooldown | Before every engine: at least 60 seconds without load, then until the GPU sensor reads 45 °C or less, for at most 20 minutes, and five minutes without keyboard or trackpad input. In an earlier series, engines that started on a warm laptop were about 20% slower |
 | Caches | Before every engine in every round, a script drops the Parquet files from memory (`msync` with `MS_INVALIDATE`), reads them again in order, and waits 15 seconds. Where macOS keeps the pages of a file changes scan times: in the worst state seen, single iceblood queries were up to 24% slower. In the series before, without the reload, the other engines' totals on TPC-H were within 1.5% of these. The reload changes totals on ClickBench by 2% or less |
 | Time | iceblood: planning, execution and writing CSV to `/dev/null`, as it reports them itself. blood_sql: up to the complete result, by its own `--timing`, without printing it. Python packages: the call, up to a finished Arrow table, timed by the suite. Pivot and Lakeserve are servers on the same machine, asked over PostgreSQL's protocol and Spark Connect: the client's time up to the complete result |
@@ -79,12 +75,14 @@ iceblood's versions are releases or commits of this repository.
 | Pivot | Rust release build of 0.1.2 for macOS ARM64, without profile-guided optimization, which its authors' Linux releases have, so it may be slower than one of those. It reads with blocking calls there, on Linux through io_uring | `workers: 18`, `compact: false`, so that it reads the same files; otherwise defaults, with a buffer pool of 80% of the memory. `_RJEM_MALLOC_CONF=background_thread:false`, as jemalloc's background thread doesn't start on macOS | Compressed and decompressed pages, and query plans. With `PIVOT_DECOMPRESSED_CACHE=false` compressed pages and plans |
 | Lakeserve | Official release | `execution.default_parallelism=18`, `memory.fraction=0.85`, `memory.query_fraction=1`, `lakeserve.reuse.enabled=false`, `parquet.condition_cache_size_limit=0`. The row that keeps join tables has `lakeserve.reuse.rows=false` instead of `lakeserve.reuse.enabled=false` | Decompressed pages, except in the row without the data cache |
 | DataFusion | PyPI | Defaults, with `target_partitions` and `TOKIO_WORKER_THREADS` at 18. Filter pushdown, a row of the suite, sets `pushdown_filters` and a metadata cache of 4 GB. Filter pushdown and reordering, our addition, sets `pushdown_filters` and `reorder_filters` | Not examined |
+| ClickHouse, server | Official release | As `clickhouse-local`, otherwise default. One process for all queries of a round, started with an empty state folder. Its times are from `system.query_log` | Footers, schemas, row counts, sizes of earlier hash tables and compiled expressions, but no file data and no results |
+| ClickHouse, `clickhouse-local` | The same | `max_threads = 18, use_query_condition_cache = 0`, default memory limit. Its times are in whole milliseconds | Footers, schemas, row counts and join sizes, between the runs of one query |
 
 blood_sql reads the files instead of mapping them. Mapping is its default and takes the same time on Linux, by its author's measurements. On macOS it is much slower: 41.5 s instead of 21.8 s on 9.53 s instead of 8.90 s on ClickBench.
 
-All rows of a table are from one session, in which the engines took turns.
+All rows of a table are from one session, in which the engines took turns, except ClickHouse's: they were measured later the same day, 15:41 to 16:01 UTC; the others 06:53 to 09:37.
 
-Lakeserve's condition cache remembers which blocks of 8,192 rows a filter matched nowhere, so that a repeated query skips them. That is part of a result, which the suite doesn't allow to be kept.  Pivot has no such cache. DataFusion's filter pushdown and reordering are the settings of `clickbench_pushdown` in its own `benchmarks/bench.sh`, which has no such row for TPC-H.
+Lakeserve's condition cache remembers which blocks of 8,192 rows a filter matched nowhere, so that a repeated query skips them. That is part of a result, which the suite doesn't allow to be kept. ClickHouse's query condition cache does the same and is off as well.  Pivot has no such cache. DataFusion's filter pushdown and reordering are the settings of `clickbench_pushdown` in its own `benchmarks/bench.sh`, which has no such row for TPC-H.
 
 TPC-H uses the suite's SQL text for iceblood and Quixote, and DuckDB's built-in text for DuckDB and DataFusion. ClickBench uses the suite's SQL for all, with ClickHouse's names for a few functions. Quixote has no hand-written plans for ClickBench.
 
@@ -105,48 +103,3 @@ uv run --no-sync python benchmarks/clickbench/suite.py --condition warm-session 
 ```sh
 iceblood --no-init --mode csv --workers 18 --without join-cache --temp DIR [--cache-memory 0]
 ```
-
-
-## Iceberg on R2
-
-| Parameter | Value |
-|---|---|
-| Machine | 64 ARM cores. Every engine is pinned to the same 16 with `taskset`. The machine was shared: the load of everything else on it was recorded for each run, and was close to nothing |
-| Store | A private Cloudflare R2 bucket over HTTPS |
-| Tables | Iceberg, the same for every engine: one snapshot per table, no deletes, no partitions, 5.1 GB of Parquet for both suites |
-| Cold | The first query of a new process |
-| Warm | The next runs in the same process: three for engines that cache data, one for iceblood without its data cache, Polars and DataFusion, which download the data again |
-| Rounds | 3. The engines take turns within each query, and the one that starts changes with the query and the round |
-| Reported | Medians over the 3 cold runs and over all warm runs |
-| Opening | The time for creating views or tables, not part of the cold time; the per-query tables list the cold time with it too. iceblood opens its tables inside the query, so its cold time includes it |
-| Received data | What the network interface received during the process |
-| Results | Compared with DuckDB on native tables: all rows, in any order, within a relative difference of 1e-9 or the rounding of the digits shown |
-
-The link, measured before each round:
-
-| Before | 1 connection | 8 | 64 | 256 | First byte of 4 kB, median |
-|---|---:|---:|---:|---:|---:|
-| TPC-H 1 | 0.55 Gbit/s | 3.7 Gbit/s | 28.0 Gbit/s | 25.7 Gbit/s | 61 ms |
-| TPC-H 2 | 0.56 Gbit/s | 3.9 Gbit/s | 26.1 Gbit/s | 24.3 Gbit/s | 67 ms |
-| TPC-H 3 | 0.55 Gbit/s | 3.5 Gbit/s | 25.3 Gbit/s | 24.7 Gbit/s | 63 ms |
-| TPC-DS 1 | 0.12 Gbit/s | 0.9 Gbit/s | 7.0 Gbit/s | 27.1 Gbit/s | 75 ms |
-| TPC-DS 2 | 0.54 Gbit/s | 2.9 Gbit/s | 14.5 Gbit/s | 18.7 Gbit/s | 61 ms |
-| TPC-DS 3 | 0.54 Gbit/s | 3.0 Gbit/s | 20.9 Gbit/s | 18.4 Gbit/s | 64 ms |
-
-| Engine | Reads | Threads | Memory |
-|---|---|---:|---|
-| iceblood | Iceberg | 16 | 32 GB, of which 8 GB data cache |
-| iceblood, no data cache | Iceberg | 16 | 32 GB |
-| DuckDB | Iceberg (`iceberg_scan`) | 64 | 32 GB, its cache included |
-| DuckDB, Parquet files | The tables' Parquet files, with `enable_http_metadata_cache` and `parquet_metadata_cache` | 64 | 32 GB, its cache included |
-| ClickHouse | Iceberg (`IcebergS3`) | 64 | 32 GB, and an 8 GB page cache |
-| Polars | Iceberg (`scan_iceberg`, native reader); hand-written plans for TPC-H, the SQL text for TPC-DS | 16 | No limit |
-| DataFusion | The tables' Parquet files | 16 | No limit |
-| DataFusion, filter pushdown | The same, with `pushdown_filters` and `reorder_filters` | 16 | No limit |
-
-- **ClickHouse** runs without the query condition cache, with NULL settings that follow the SQL standard, and with `--memory_worker_use_cgroup=0`. Without that it counts the memory of everything else on the machine as its own and refuses the queries.
-- **IPv6**: iceblood 0.1.2 also tries the store's IPv6 addresses, which this machine can't reach. Those connections fail at once and the requests are sent again, about 100 to 200 in a cold TPC-H Q3. Its times include that.
-- **ClickHouse fails 6 of the 99 TPC-DS queries** (Q36, Q47, Q49, Q57, Q66, Q75) with errors about names, nested aggregates or types. Averages that include it cover the other 93.
-- No run was repeated.
-- **Quixote and blood_sql** aren't included, because the versions tested only read local files.
-- The tables are made by [remote.py](../../tests/benchmark/remote.py) from the record of every run.
