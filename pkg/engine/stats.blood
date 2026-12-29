@@ -46,10 +46,31 @@ priv fn store_error(e: objstore.StoreError) -> exec.Error { .Scan { error: .Stor
 
 priv fn table_error(url: str, e: tabular.Error) -> exec.Error { .Scan { error: .Table { url: url.clone(), error: e.clone() } } }
 
-/// What the scans of one table read: the filters of each, and every column.
+/// What the scans of one table read: the filters of each, every column, and any primary sort-key columns above them.
 priv struct Wants {
     priv specs: Vec<scan.ScanSpec>,
     priv ids: Vec<i32>,
+    priv order_ids: Vec<i32> = [],
+}
+
+/// Traces sort-key column `col` down through projections and filters to a base `Scan`, returning `(table, field_id)`.
+priv fn ordered_scan_field(p: Plan, col: u64, tables: Vec<TableInfo>) -> Option<(u64, i32)> {
+    match p {
+        .Scan { table, ids, fields, .. } => {
+            for i in 0..ids.len() {
+                if ids[i] == col && fields[i] != PLACE { return .Some((table, tables[table].table.fields[fields[i]].id)) }
+            }
+            .None
+        }
+        .Filter { input, .. } => ordered_scan_field(input, col, tables),
+        .Project { input, items } => {
+            for (id, e) in items {
+                if id == col { return if e.op == .Col { ordered_scan_field(input, e.v.to_u64(), tables) } else { .None } }
+            }
+            .None
+        }
+        _ => .None,
+    }
 }
 
 priv struct ObservedScans {
@@ -60,6 +81,11 @@ priv struct ObservedScans {
 
 impl PlanVisitor for ObservedScans {
     fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Sort { input, keys, .. } && keys.len() > 0 {
+            if ordered_scan_field(input, keys[0].id, v.tables) is .Some((table, id)) {
+                if !v.out[table].order_ids.contains(id) { v.out[table].order_ids.push(id) }
+            }
+        }
         if p is .Scan { table, ids, fields, filter, extra } {
             let rest: Vec<exec.Ex> = []
             let t: view tabular.Table = v.tables[table].table
@@ -401,16 +427,19 @@ priv fn spares_scan_work(o: OverFiles, info: TableInfo) -> bool {
 priv fn file_stats(t: tabular.Table, move files: Vec<tabular.Entry>, w: Wants, told: Telling, pool: objstore.Pool) -> TableStats needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     // Row offsets take the row counts of every file.
     let all: bool = told == .All || told == .Part && files.all(|f: tabular.Entry| -> bool { objstore.is_local(f.url) }) || w.specs.any(|s: scan.ScanSpec| -> bool { s.counts() })
-    let filters: Vec<scan.FileFilter> = [scan.FileFilter.new(t, s, [], files.len()) for s in w.specs]
+    let bad: Vec<u64> = scan.fill_cached_bounds(t, mut files, w.specs, w.order_ids, if all { w.ids } else { [] }, all, pool)
     let open: Vec<u64> = []
-    for i in 0..files.len() {
-        if !files[i].counted && files[i].encryption_key.bytes.len() == 0 && scan.rows_guessed(files[i]) is .None && filters.any(|f: scan.FileFilter| -> bool { f.takes(t, files[i]) }) {
-            open.push(i)
-            if !all && open.len() > FOOTERS_FIRST { break }
+    if files.any(|f: tabular.Entry| -> bool { !f.counted }) {
+        let filters: Vec<scan.FileFilter> = [scan.FileFilter.new(t, s, [], files.len()) for s in w.specs]
+        for i in 0..files.len() {
+            if !files[i].counted && !bad.contains(i) && files[i].encryption_key.bytes.len() == 0 && scan.rows_guessed(files[i]) is .None && filters.any(|f: scan.FileFilter| -> bool { f.takes(t, files[i]) }) {
+                open.push(i)
+                if !all && open.len() > FOOTERS_FIRST { break }
+            }
         }
+        // Of many files, one says about how many rows a byte holds, unless it is known of others.
+        if !all && open.len() > FOOTERS_FIRST { open.truncate(if files.any(|f: tabular.Entry| -> bool { f.rows > 0 && f.content == .Data }) { 0 } else { 1 }) }
     }
-    // Of many files, one says about how many rows a byte holds, unless it is known of others.
-    if !all && open.len() > FOOTERS_FIRST { open.truncate(if files.any(|f: tabular.Entry| -> bool { f.rows > 0 && f.content == .Data }) { 0 } else { 1 }) }
     let out = TableStats { rows: 0.0, files: move files }
     if open.len() > 0 { scan.measure_all(t, mut out.files, open, w.ids, pool) catch { e => fail .Scan { error: e.clone() } } }
     let (rows, bytes): (f64, f64) = (0.0, 0.0)
