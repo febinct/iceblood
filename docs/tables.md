@@ -160,7 +160,7 @@ PARTITIONED BY (dt)
 WITH (format = 'csv', location = 's3://bucket/events', header = 'true');
 ```
 
-The files are listed at each query. `PARTITIONED BY` names the columns that come from `key=value` directories, and filters on them skip files. CSV columns are read by position, those of Parquet and JSON by name. The other options are those of [`read_csv`](csv.md), `read_json` and `read_parquet`, except those that declare columns, partitions or rejected rows.
+The files are listed at each query. `PARTITIONED BY` names the columns that come from `key=value` directories, and filters on them skip files. A column that isn't named there but is a key of every file's directories is read from the path as well, as in the readers. CSV columns are read by position, those of Parquet and JSON by name. The other options are those of [`read_csv`](csv.md), `read_json` and `read_parquet`, except those that declare columns, partitions or rejected rows.
 
 Such a table is read-only: only `DROP TABLE`, which leaves the files alone, `RENAME TO` and `COMMENT ON COLUMN` change it. Constraints aren't checked against the files. It has no snapshots, so there is no time travel. It can be in a folder, an attached `:memory:` database or a session's temporary tables, not in an Iceberg catalog.
 
