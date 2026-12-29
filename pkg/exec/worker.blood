@@ -42,6 +42,8 @@ pub struct Part {
     priv safe: bool = false,
     /// For each key column, values that none is below and none above, if a worker looked while the keys were in the cache.
     priv ends: Vec<Option<(i64, i64)>> = [],
+    /// Bitmask of double key columns in this part that contain -0.0.
+    priv active: u64 = 0,
 }
 
 /// Room for one join that repeats rows.
@@ -353,9 +355,14 @@ priv const LEAST_ROOM: u64 = 1 << 28
 pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Worker {
     let p: view Prog = cx.progs[branch]
     let spare: Spare = move from
+    let group_reals: u64 = 0
+    if p.sink is .Group {
+        let by: view Vec<u32> = p.grouped_by()
+        for k in 0..by.len() { if p.meta[by[k].to_u64()].typ == .Double { group_reals |= 1u64 << k } }
+    }
     let w = Worker {
         branch: branch, regs: [], own: [], caches: [], regexes: Regexes.new(), rooms: [], spreads: [], idx: spare.rows(), codes: spare.long.try_pop() ?? Vec.filled<u64>(BATCH, 0), gid: spare.rows(),
-        buf: [], layout: Layout { given: [], held: [] }, touched: [], cols: [], groups: Groups.new(if p.sink is .Group { p.grouped_by().len() } else { 0 }, LOCAL_BITS), states: [], rows: [], parts: [],
+        buf: [], layout: Layout { given: [], held: [] }, touched: [], cols: [], groups: Groups.new(if p.sink is .Group { p.grouped_by().len() } else { 0 }, LOCAL_BITS, group_reals), states: [], rows: [], parts: [],
         parted: 0, handed: 0, floor: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, strings: STRING_ROOM, bar: .None, text_bar: .None, room: BAR_ROOM, error: .None, others: [], ready: true,
     }
     if cx.measure {
@@ -417,7 +424,7 @@ pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Work
         let grids: bool = p.sets_of.len() == 0 && p.outs.len() > 0 && p.room >= GRID_ROOM && p.complete_by() is .None
         for s in 0..p.states.len() {
             w.states.push(State.new(p.states[s]))
-            if grids && p.states[s].kind == .Count && !p.states[s].two && p.shares(s) { w.states[s].open_grid() }
+            if grids && p.states[s].kind == .Count && !p.states[s].two && !p.states[s].real && p.shares(s) { w.states[s].open_grid() }
         }
     } else {
         for r in p.outs { w.cols.push(Col.new(p.meta[r.to_u64()].typ, 0)) }
@@ -1147,7 +1154,7 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
         .Real(op) => { d.real_op(op, regs[a], regs[z], n) }
         .IntDiv(rest) => { d.int_div(rest, regs[a], regs[z], n) }
         .Cmp { op, reals } => { d.compare(op, reals, regs[a], regs[z], n) }
-        .Same => { d.same(regs[a], regs[z], n) }
+        .Same(reals) => { d.same(regs[a], regs[z], reals, n) }
         .And | .Or => {
             d.take_all(regs[a], n)
             for k in 1..x.args.len() { d.also(regs[x.args[k].to_u64()], x.op == .Or, n) }
@@ -1312,6 +1319,25 @@ pub fn Reg.fill_nulls(mut r: Reg, a: Reg, n: u64) {
 }
 
 @overflow(wrap)
+priv fn in_set_real(vals: [i64], xs: [i64], n: u64, mut out: [i64]) requires n <= vals.len() && n <= out.len() {
+    if xs.len() <= 8 {
+        std.slice.fill<i64>(mut out, 0)
+        for v in xs { for i in 0..n { out[i] = out[i] | (if norm_zero(vals[i]) == v { 1i64 } else { 0i64 }) } }
+        return
+    }
+    for i in 0..n {
+        let v: i64 = norm_zero(vals[i])
+        let lo: u64 = 0
+        let hi: u64 = xs.len()
+        while lo < hi {
+            let m: u64 = (lo + hi) / 2
+            if xs[m] < v { lo = m + 1 } else { hi = m }
+        }
+        out[i] = if lo < xs.len() && xs[lo] == v { 1 } else { 0 }
+    }
+}
+
+@overflow(wrap)
 pub fn Reg.in_set(mut r: Reg, a: Reg, s: IntSet, n: u64) {
     r.reset()
     r.nulls = and_valid(mut r.valid.slice_mut(0, WORDS), a, a)
@@ -1319,6 +1345,8 @@ pub fn Reg.in_set(mut r: Reg, a: Reg, s: IntSet, n: u64) {
     let xs: [i64] = s.vals
     if s.bitmap_span > 0 {
         in_bitmap(a.vals, s.bitmap, s.bitmap_min, s.bitmap_span, n, mut r.vals.slice_mut(0, n))
+    } else if s.reals {
+        in_set_real(a.vals, xs, n, mut r.vals.slice_mut(0, n))
     } else if xs.len() <= 8 {
         let out: [i64] = r.vals.slice_mut(0, n)
         std.slice.fill<i64>(mut out, 0)
@@ -1404,7 +1432,7 @@ pub fn Reg.convert(mut r: Reg, how: Conv, a: Reg, n: u64) {
             }
         }
         .ToTruth => { for i in 0..n { r.vals[i] = if xs[i] != 0 { 1i64 } else { 0i64 } } }
-        .RealToTruth => { for i in 0..n { r.vals[i] = if xs[i] != 0 { 1i64 } else { 0i64 } } }
+        .RealToTruth => { for i in 0..n { r.vals[i] = if (xs[i] << 1) != 0 { 1i64 } else { 0i64 } } }
         .AddMonths { months, micros, time } => {
             for i in 0..n {
                 let day: i64 = if time { day_of(xs[i]) } else { xs[i] }
@@ -1432,7 +1460,7 @@ pub fn Reg.convert(mut r: Reg, how: Conv, a: Reg, n: u64) {
             for i in 0..n { r.vals[i] = 0 - xs[i] }
             r.put_least(xs[0..n])
         }
-        .NegReal => { for i in 0..n { r.vals[i] = unreal(0.0 - real(xs[i])) } }
+        .NegReal => { for i in 0..n { r.vals[i] = if xs[i] == CANON_NAN { CANON_NAN } else { xs[i] ^ std.i64.MIN } } }
         .AbsInt => {
             for i in 0..n { r.vals[i] = if xs[i] < 0 { 0 - xs[i] } else { xs[i] } }
             r.put_least(xs[0..n])
@@ -2840,7 +2868,7 @@ pub fn Worker.finish_part_with(mut w: Worker, p: Prog, cx: Context, then: PartEn
     // where keys that were numbered as they came no longer are, because a filter dropped the row that a text was new in.
     let loose_held: bool = w.own.any(|t: parquet.StrTable| -> bool { t.had_loose_held() })
     let loose: bool = w.loose > 0 || blind || w.groups.frozen > 0 || w.froze_keys() || loose_held
-    let part = Part { n: n, keys: [], marks: [], rows: [], states: [], loose: loose, alone: if blind || loose_held { 0 } else { w.groups.frozen }, sorted: if loose { .None } else { w.groups.sorted_key() } }
+    let part = Part { n: n, keys: [], marks: [], rows: [], states: [], loose: loose, alone: if blind || loose_held { 0 } else { w.groups.frozen }, sorted: if loose { .None } else { w.groups.sorted_key() }, active: w.groups.active }
     part.keys = std.mem.replace<Vec<Vec<i64>>>(mut w.groups.keys, [])
     let rooms: Vec<Vec<i64>> = if last { [] } else { std.mem.take(mut w.emptied) }
     for _ in 0..w.groups.nk { w.groups.keys.push(rooms.try_pop() ?? []) }
@@ -2926,6 +2954,7 @@ priv fn Worker.run_batch(mut s: Worker, shared: Work, b: scan.Batch, names: [par
         let mid = MidBatch {
             tight: shared.tight, sets: .Some(shared.sets), outlet: shared.outlet, goal: .Some(shared.goals[shared.goal(s.branch)]), spill: shared.spill, maps: maps,
             shared_limit: shared.shared_limit, start_evicts: shared.start_evicts, shared_held: shared.shared_held, shared_evicts: shared.shared_evicts,
+            yard: .Some(shared.yard), crew: .Some(shared.crew),
         }
         let _ = s.exec(shared.cx, shared.halt, b, names, if done { again.len() } else { 0 }, shared.cx.progs[s.branch].ins.len(), n, maps, .Some(mid))
     } else {

@@ -559,7 +559,7 @@ pub fn sort_word(c: Col, i: u64, t: Option<view parquet.StrTable>, down: bool, s
     } else {
         let v: Wide = c.at(i)
         let y: i64 = v.narrow() ?? (if v.hi < 0 { std.i64.MIN } else { std.i64.MAX })
-        if c.typ == .Double { order_bits(y) } else { y }
+        if c.typ == .Double { ordered_zero(y) } else { y }
     }
     if down { -1 ^ x } else { x }
 }
@@ -592,7 +592,7 @@ priv fn key_hashes(cols: Vec<u64>, r: Rows, names: Vec<Names>, own: Vec<parquet.
     for k in cols {
         let col: view Col = r.cols[k]
         let t: Option<view parquet.StrTable> = table_of(own, shared, names[k])
-        if t is .None && !col.nulls && col.high.len() == 0 {
+        if t is .None && !col.nulls && col.high.len() == 0 && col.typ != .Double {
             mix_whole(col.vals[lo..hi], mut h)
             continue
         }
@@ -600,7 +600,7 @@ priv fn key_hashes(cols: Vec<u64>, r: Rows, names: Vec<Names>, own: Vec<parquet.
         let seen: u64 = 0
         for i in lo..hi {
             if apart && i % TOUCHED == 0 && t is .Some(d) { seen = seen ^ d.touch(col.vals[i..std.num.min(i + TOUCHED, hi)]) }
-            let v: i64 = if !col.has(i) { 0 } else if t is .Some(d) { parquet.hash_string(d.at(col.vals[i].to_u64())).to_i64() } else { col.vals[i] }
+            let v: i64 = if !col.has(i) { 0 } else if t is .Some(d) { parquet.hash_string(d.at(col.vals[i].to_u64())).to_i64() } else if col.typ == .Double { norm_zero(col.vals[i]) } else { col.vals[i] }
             h[i - lo] = mix(h[i - lo], v)
         }
         let _ = std.u64.black_box(seen)
@@ -729,6 +729,8 @@ pub struct Saved {
     /// For each state, if any is distinct, its pairs of a group's place in the piece and a value, with the class
     /// of values that a stretch has.
     priv seen: Vec<Vec<Classed>>,
+    /// Bitmask of double key columns in the source part that contain -0.0.
+    priv active: u64 = 0,
 }
 
 /// What the pieces of one part have in common when it is written out. Each on its own, with a segment for every column that a state may
@@ -848,7 +850,7 @@ priv fn Unfolding.go_on(mut l: Unfolding, cx: Context, p: Prog) -> bool {
     if i < l.sets.len() {
         let set: view Vec<u64> = p.sets_of[l.sets[i]]
         // Two calls, as choosing the parts would copy them.
-        if l.within[i] { made.push(merge_parts(l.before, 0, p.states, p.outs.len(), -1, .Some(set), l.own, cx.dicts, true, 0, 1, true)) } else { made.push(merge_parts(l.parts, 0, p.states, p.outs.len(), -1, .Some(set), l.own, cx.dicts, true, 0, 1, true)) }
+        if l.within[i] { made.push(merge_parts(l.before, 0, p.states, p.outs.len(), -1, .Some(set), l.own, cx.dicts, true, 0, 1, true, .None, .None, parts_active(l.before))) } else { made.push(merge_parts(l.parts, 0, p.states, p.outs.len(), -1, .Some(set), l.own, cx.dicts, true, 0, 1, true, .None, .None, parts_active(l.parts))) }
     }
     if l.before.try_pop() is .Some(x) { l.due.push((move x, l.sets[i - 1] * GROUP_PIECES)) }
     // Once the rest is made of what this set has, the parts can go.
@@ -946,6 +948,46 @@ pub fn SpillOut.finish(move s: SpillOut) -> Option<str> {
     err.into_inner()
 }
 
+priv fn SpillOut.run_many(s: SpillOut, writers: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    if writers <= 1 { return s.run() }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..writers { tasks.push_linear(fork { s.run() }) }
+        tasks.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { std.tasks.Task.join_ok(move t) })
+    }
+}
+
+/// Whether this execution may spill mid-batch during a [[Spread]].
+pub fn Context.wants_spill(cx: Context) -> bool {
+    cx.disk.memory != std.u64.MAX && cx.progs.any(|p: Prog| -> bool { p.spreads.len() > 0 })
+}
+
+/// Runs `body` with background [[SpillOut]] writers when [[Context.wants_spill]] holds, returning its result and any write error.
+pub fn Context.with_spill<R>(cx: Context, body: |Option<view SpillOut>| -> R from {}) -> (R, Option<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if !cx.wants_spill() { return (body(.None), .None) }
+    cx.with_spill_on(body)
+}
+
+priv fn Context.with_spill_on<R>(cx: Context, body: |Option<view SpillOut>| -> R from {}) -> (R, Option<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let writers: u64 = std.num.clamp(cx.workers / 2, 1, 4)
+    let spill: SpillOut = SpillOut.new(writers)
+    let out: R = scope {
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { spill.run_many(writers) }
+        let res: R = body(.Some(spill))
+        std.sync.Channel.close(spill.ch)
+        beside.join_ok()
+        move res
+    }
+    (move out, SpillOut.finish(move spill))
+}
+
+/// [[Context.with_spill]] for a driver returning workers, attaching any spill write error to the first worker.
+pub fn Context.with_spill_workers(cx: Context, body: |Option<view SpillOut>| -> Vec<Worker> from {}) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (ws, err) = cx.with_spill(body)
+    if err is .Some(why) && ws.len() > 0 { ws[0].stop(.Disk { what: why }) }
+    ws
+}
+
 /// Whether a pipeline with spreads may need mid-batch budget, cutoff, distinct, or outlet relief.
 pub fn Prog.needs_mid_batch(p: Prog, memory: u64, has_outlet: bool) -> bool {
     p.spreads.len() > 0 && (memory != std.u64.MAX || has_outlet || p.sink is .Top || (p.sink is .Collect && p.order.len() > 0) || p.states.any(|s: StateSpec| -> bool { s.distinct }))
@@ -963,6 +1005,8 @@ pub struct MidBatch {
     priv start_evicts: u64 = 0,
     priv shared_held: Option<view std.sync.Atomic<u64>> = .None,
     priv shared_evicts: Option<view std.sync.Atomic<u64>> = .None,
+    priv yard: Option<view Yard> = .None,
+    priv crew: Option<view objstore.Crew> = .None,
 }
 
 pub fn MidBatch.shared_page_room(m: MidBatch) -> u64 {
@@ -1491,7 +1535,7 @@ pub fn Worker.save_part(mut w: Worker, cx: Context, mut x: Part, first: u64, pat
         if p.states[s].distinct {
             // Most of the memory, so its columns become those to write instead of being copied.
             let g: Groups = std.mem.replace<Groups>(mut x.states[s].seen[0], Groups.blank())
-            let typ: Type = if p.states[s].names == .None { .Int } else { .Text }
+            let typ: Type = if p.states[s].names != .None { .Text } else if p.states[s].real { .Double } else { .Int }
             let pairs = Rows { n: g.n, cols: [Col.new(.Int, 0), Col.new(typ, 0)] }
             if p.states[s].two { pairs.cols.push(Col.new(.Int, 0)) }
             // Those that went to the shared tables left none.
@@ -1556,7 +1600,7 @@ pub fn Worker.save_part(mut w: Worker, cx: Context, mut x: Part, first: u64, pat
     for k in 0..parts {
         if starts[k] == starts[k + 1] { continue }
         let c = Chunk { path: "", n: starts[k + 1] - starts[k], segs: Segs.of(segs[k]) }
-        let out = Saved { piece: first + k / classes, class: k % classes, of: classes, path: path.clone(), n: c.n, segs: c.segs.clone(), bytes: chunk_size(c), shape: w.shapes.len(), seen: [] }
+        let out = Saved { piece: first + k / classes, class: k % classes, of: classes, path: path.clone(), n: c.n, segs: c.segs.clone(), bytes: chunk_size(c), shape: w.shapes.len(), seen: [], active: x.active }
         if distinct { for s in 0..x.states.len() { out.seen.push(seen[s][k].clone()) } }
         w.saved.push(move out)
     }
@@ -1599,7 +1643,7 @@ priv fn read_saved(disk: Disk, f: Shape, v: Saved, nk: u64, j: MergeJob, mut own
         adopt(mut r.cols[c], names[c], mut t)
         own[d] = move t
     }
-    let x = Part { n: r.n, keys: [], marks: [], rows: [], states: [] }
+    let x = Part { n: r.n, keys: [], marks: [], rows: [], states: [], active: v.active }
     for k in 0..nk { x.keys.push(std.mem.replace<Vec<i64>>(mut r.cols[k].vals, [])) }
     if f.marked { for m in r.cols[nk].vals { x.marks.push(m.to_u64()) } }
     x.rows = std.mem.replace<Vec<i64>>(mut r.cols[nk + 1].vals, [])
@@ -1655,6 +1699,11 @@ priv fn read_saved(disk: Disk, f: Shape, v: Saved, nk: u64, j: MergeJob, mut own
             }
             files.close()
             if err is .Some(e) { fail e.clone() }
+            if o.spec.real && g.n > 0 && has_neg_zero(g.keys[1], g.n) {
+                st.neg_zero = true
+                g.reals = 2
+                g.active = 2
+            }
             st.seen.push(move g)
         } else if o.spec.adds_up() {
             // One of distinct values has no columns until those are found, see [[DistinctSets.settle]].

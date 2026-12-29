@@ -262,7 +262,35 @@ priv fn open_spelled(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> led
 priv fn fire_trigger(j: Job, tr: tabular.Trigger, move trans: Vec<(str, TableInfo)>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let each: Option<str> = if tr.for_each != "ROW" { .None } else if tr.event == "DELETE" { .Some("old") } else { .Some("new") }
     let home: str = lake.trigger_home.clone()
-    in_trigger(j, tr.name, tr.action_sql, each, home, move trans, false, mut lake, pool)?
+    in_trigger(j, tr.name, tr.action_sql, each, home, move trans, false, mut lake, pool) catch { e => fail trigger_error(e, tr, home, lake, pool) }
+}
+
+/// What the caller hears of `e`, which stopped trigger `tr`. The caller didn't write the trigger's statement.
+@inline(never)
+priv fn trigger_error(e: Error, tr: tabular.Trigger, home: str, lake: Lake, pool: objstore.Pool) -> Error needs { std.sys.Fs } {
+    if home == "temp" || is_uncatchable(e, pool) || sees_statement(lake, tr, .None) { return e.clone() }
+    .Forbidden { what: "a trigger that this statement fires needs a right that the caller doesn't have" }
+}
+
+/// Whether the caller has a right on every relation that the statement of `tr` names. `of` is the database and the schema of the trigger's
+/// table, if names without a schema are to be looked for there too. What can't be told counts as no.
+priv fn sees_statement(lake: Lake, tr: tabular.Trigger, of: Option<(str, str)>) -> bool needs { std.sys.Fs } {
+    if lake.is_access_admin() { return true }
+    // Functions that take the name of a relation as a text.
+    let small: str = std.text.lower(tr.action_sql)
+    for word in ["nextval", "currval", "setval", "regclass", "_privilege"] { if small.contains(word) { return false } }
+    let (s, _) = sql.parse_statement(tr.action_sql) catch { sql.SyntaxError { .. } => return false }
+    let known: Vec<str> = [std.text.lower(n) for n in [tr.old_table.clone(), tr.new_table.clone()] if n.len() > 0]
+    let .Some(names) = names_in_change(s, known) else { return false }
+    if names.calls.any(|c: sql.TableRef| -> bool { !(c is .Function { name: "range" | "generate_series", .. }) }) { return false }
+    let paths: Vec<Vec<str>> = names.paths.clone()
+    for t in names.past { if t is .Past { path, .. } { paths.push(path.clone()) } }
+    for path in paths {
+        if lake.temp_table(path) is .Some(_) || lake.temp_view(path) is .Some(_) { continue }
+        if !can_see_table(lake, path) { return false }
+        if path.len() == 1 && of is .Some((db, space)) && !can_see_relation(lake, db, space, path[0]) { return false }
+    }
+    true
 }
 
 /// Runs `text`, the statement of trigger `name`, or only looks if it could with `dry`. It sees `trans`, and `each` is what it calls the
@@ -404,7 +432,8 @@ priv fn trigger_rows(mut lake: Lake, pool: objstore.Pool) -> Listing needs { std
             }
             continue
         }
-        if lake.mounted(names[i]) is .Some(_) { continue }
+        // One table that the caller may not read would leave the list empty.
+        if lake.mounted(names[i]) is .Some(_) || !has_table_right(lake, names[i], .Select) { continue }
         open_paths.push(names[i].clone())
         rel_idx.push(i)
     }
@@ -416,6 +445,7 @@ priv fn trigger_rows(mut lake: Lake, pool: objstore.Pool) -> Listing needs { std
         for m in 0..opened.len() { if opened[m].path == open_paths[k] { found = .Some(m); break } }
         let .Some(m) = found else { continue }
         let space_path: str = if r.space.len() == 0 { "main" } else { r.space.clone() }
+        let temp: bool = r.kind == "LOCAL TEMPORARY"
         for tr in opened[m].table.triggers {
             rows.push([
                 word(r.db),
@@ -427,8 +457,8 @@ priv fn trigger_rows(mut lake: Lake, pool: objstore.Pool) -> Listing needs { std
                 word(tr.event),
                 word(std.text.join(tr.columns, "\u{1f}")),
                 word(tr.for_each),
-                .Bool(r.kind == "LOCAL TEMPORARY"),
-                word(trigger_text(tr, r.name)),
+                .Bool(temp),
+                if temp || sees_statement(lake, tr, .Some((r.db.clone(), r.space.clone()))) { word(trigger_text(tr, r.name)) } else { sql.Expr.Null },
             ])
         }
     }

@@ -92,6 +92,73 @@ priv fn names_cte(paths: Vec<Vec<str>>, name: str) -> bool {
     false
 }
 
+/// What `s`, a statement that changes rows, names, its own table too, or none for other statements. `known` are names in lower case that
+/// stand for something else. `WITH` queries that nothing reads count as well.
+priv fn names_in_change(s: sql.Statement, known: Vec<str>) -> Option<Names> {
+    let out = Names { paths: [], calls: [], numbered: false, all: true }
+    if in_change(s, [], known, mut out) { .Some(move out) } else { .None }
+}
+
+priv fn in_change(s: sql.Statement, with: Vec<sql.Cte>, known: Vec<str>, mut out: Names) -> bool {
+    let from: Vec<sql.TableRef> = []
+    let exprs: Vec<sql.Expr> = []
+    let queries: Vec<sql.Query> = []
+    let (name, sets): (Vec<str>, Vec<sql.Assign>) = match s {
+        .Change { with: more, returning, of } => {
+            let all: Vec<sql.Cte> = with.clone()
+            all.append_cloned(more)
+            for r in returning { in_expr(r.expr, known, mut out) }
+            return in_change(of, all, known, mut out)
+        }
+        .Insert { name, query, conflict, .. } => {
+            queries = query.clone()
+            let sets: Vec<sql.Assign> = []
+            for c in conflict {
+                exprs.append_cloned(c.filter)
+                if c.act is .Update { sets: some } { sets.append_cloned(some) }
+            }
+            (name.clone(), move sets)
+        }
+        .Delete { name, using, filter, .. } => {
+            from = using.clone()
+            exprs = filter.clone()
+            (name.clone(), [])
+        }
+        .Update { name, sets, from: some, filter, .. } => {
+            from = some.clone()
+            exprs = filter.clone()
+            (name.clone(), sets.clone())
+        }
+        .Merge { merge } => {
+            from = [merge.source.clone()]
+            exprs = merge.on.clone()
+            let sets: Vec<sql.Assign> = []
+            for w in merge.whens {
+                exprs.append_cloned(w.also)
+                match w.act {
+                    .Update { sets: some, .. } => sets.append_cloned(some),
+                    .Insert { values, .. } => sets.append_cloned(values),
+                    .Error { message } => exprs.append_cloned(message),
+                    .Nothing | .Delete => {}
+                }
+            }
+            (merge.name.clone(), move sets)
+        }
+        .Truncate { name } => (name.clone(), []),
+        _ => return false,
+    }
+    out.paths.push(move name)
+    for a in sets { exprs.append_cloned(a.value) }
+    queries.push(sql.select_from([], move from, move exprs))
+    for q in queries {
+        let whole: sql.Query = q.clone()
+        whole.with = with.clone()
+        whole.with.append_cloned(q.with)
+        in_query(whole, known, mut out)
+    }
+    true
+}
+
 /// `q` without the parentheses around all of it.
 priv fn plain_query(q: sql.Query) -> sql.Query {
     if q.with.len() > 0 || q.order.len() > 0 || q.limit.len() > 0 || q.offset.len() > 0 { return q.clone() }
