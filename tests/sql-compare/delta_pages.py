@@ -75,6 +75,45 @@ def verify_has_delta(path, label):
         sys.exit(f"FAIL: {label} ({path}) has no DELTA_BINARY_PACKED pages")
 
 
+def zstd_block_kinds(frame):
+    """Parse RFC 8878 single-frame header and return [(kind, size, hdr_off)] for all blocks."""
+    if len(frame) < 8 or frame[:4] != b"\x28\xb5\x2f\xfd":
+        return []
+    fhd = frame[4]
+    single = (fhd >> 5) & 1
+    did_flag = fhd & 3
+    fcs_flag = fhd >> 6
+    p = 5 + (0 if single else 1) + (0, 1, 2, 4)[did_flag]
+    fcs_len = (1 if single else 0) if fcs_flag == 0 else (2, 4, 8)[fcs_flag - 1]
+    p += fcs_len
+    blocks = []
+    while p + 3 <= len(frame):
+        hdr_off = p
+        w = frame[p] | (frame[p + 1] << 8) | (frame[p + 2] << 16)
+        p += 3
+        last = w & 1
+        kind = (w >> 1) & 3
+        size = w >> 3
+        wire = 1 if kind == 1 else size
+        if p + wire > len(frame):
+            return []
+        blocks.append((kind, size, hdr_off))
+        p += wire
+        if last:
+            break
+    return blocks
+
+
+def find_zstd_page_payload(raw, col):
+    """Locate the first zstd data page payload offset in `raw` for Parquet column chunk `col`."""
+    start = col.data_page_offset
+    end = start + col.total_compressed_size
+    at = raw.find(b"\x28\xb5\x2f\xfd", start, end)
+    if at < 0:
+        return -1, []
+    return at, zstd_block_kinds(raw[at:end])
+
+
 def read_uvarint(buf, pos):
     v = 0
     shift = 0
@@ -297,6 +336,46 @@ with tempfile.TemporaryDirectory(prefix="iceblood-delta-") as tmp:
             if r.returncode != 0:
                 sys.exit(f"FAIL: {label} failed unexpectedly: {r.stderr[-300:]}")
 
+    # 8. Incompressible >128 KB multi-raw-block zstd pages (DELTA_BINARY_PACKED and RLE_DICTIONARY).
+    raw_v2_path = f"{tmp}/raw_v2.parquet"
+    db.execute(f"""COPY (
+        SELECT
+            i::BIGINT AS id,
+            (hash(i * 17 + 1) % 100)::INT AS f,
+            (hash(i * 31 + 7) % 1000)::INT AS k,
+            ((hash(i * 13 + 3) % 4096))::INT AS r_dict,
+            (CASE WHEN i % 7 = 0 THEN NULL ELSE (hash(i * 19 + 5) % 4096)::INT END) AS r_dict_n,
+            (hash(i * 23 + 11) >> 2)::BIGINT AS r_delta,
+            (CASE WHEN i % 9 = 0 THEN NULL ELSE (hash(i * 29 + 13) >> 2)::BIGINT END) AS r_delta_n,
+            ('s_' || (hash(i * 37 + 17) % 2048)::VARCHAR) AS r_str
+        FROM range(260000) t(i)
+    ) TO '{raw_v2_path}' (FORMAT parquet, CODEC zstd, PARQUET_VERSION v2, ROW_GROUP_SIZE 1048576)""")
+    raw_bytes = open(raw_v2_path, "rb").read()
+    pf_raw = pq.ParquetFile(raw_v2_path)
+    raw_cols = {pf_raw.metadata.row_group(0).column(c).path_in_schema: pf_raw.metadata.row_group(0).column(c) for c in range(pf_raw.metadata.num_columns)}
+    for col_name, want_enc in [("r_delta", "DELTA_BINARY_PACKED"), ("r_delta_n", "DELTA_BINARY_PACKED"), ("r_dict", "RLE_DICTIONARY"), ("r_dict_n", "RLE_DICTIONARY")]:
+        col = raw_cols[col_name]
+        if want_enc not in col.encodings:
+            sys.exit(f"FAIL: raw_v2.{col_name} expected {want_enc}, got {col.encodings}")
+        at, blks = find_zstd_page_payload(raw_bytes, col)
+        raw_blks = [b for b in blks if b[0] == 0]
+        if at < 0 or len(raw_blks) < 2 or sum(b[1] for b in blks) <= 131_072:
+            sys.exit(f"FAIL: raw_v2.{col_name} did not produce >128 KB multi-raw-block zstd frame: {blks[:6]}")
+        # Corrupt the 2nd raw block's 3-byte header to reserved block kind 3: full scan must fail,
+        # while LIMIT 10 (1 worker, no cache) stops in block 0 and returns the exact first 10 rows.
+        bad_late_path = f"{tmp}/bad_late_{col_name}.parquet"
+        mut = bytearray(raw_bytes)
+        hdr_pos = at + raw_blks[1][2]
+        mut[hdr_pos] = (mut[hdr_pos] & ~0x06) | 0x06
+        open(bad_late_path, "wb").write(mut)
+        r_full = run_iceblood(tmp, ["--workers", "1", "--cache-memory", "0"], f"SELECT sum({col_name}) FROM '{bad_late_path}'")
+        if r_full.returncode == 0:
+            sys.exit(f"FAIL: full scan on late-block-corrupt raw_v2.{col_name} unexpectedly succeeded")
+        r_lim = run_iceblood(tmp, ["--workers", "1", "--cache-memory", "0"], f"SELECT {col_name} FROM '{bad_late_path}' LIMIT 10")
+        want_lim = [[norm(v) for v in row] for row in db.execute(f"SELECT {col_name} FROM read_parquet('{raw_v2_path}') LIMIT 10").fetchall()]
+        if r_lim.returncode != 0 or parse_csv(r_lim.stdout) != want_lim:
+            sys.exit(f"FAIL: LIMIT 10 before late-block damage on raw_v2.{col_name} failed: rc={r_lim.returncode} err={r_lim.stderr[-200:]}")
+
     # Register views in DuckDB and substitute file paths for iceblood (avoiding CREATE VIEW stdout lines).
     tables = {
         "pa_v2": pa_v2_path,
@@ -304,6 +383,7 @@ with tempfile.TemporaryDirectory(prefix="iceblood-delta-") as tmp:
         "duck_v2": duck_v2_path,
         "dim_v2": dim_v2_path,
         "one_row": one_path,
+        "raw_v2": raw_v2_path,
     }
     for k, v in tables.items():
         db.execute(f"CREATE TEMP VIEW {k} AS SELECT * FROM read_parquet('{v}')")
@@ -331,7 +411,51 @@ with tempfile.TemporaryDirectory(prefix="iceblood-delta-") as tmp:
             f"{p}id % {C([3, 17, 97, 503])} = 0",
         ])
 
+    def make_raw_query():
+        kind = C(["agg", "filter_dict", "filter_delta", "limit_early", "group"])
+        w_dict = C([
+            f"r_dict < {C([50, 250, 1000, 3500])}",
+            f"r_dict IN ({R.randrange(4096)}, {R.randrange(4096)}, {R.randrange(4096)})",
+            f"r_dict_n IS NULL",
+            f"r_dict_n BETWEEN {R.randrange(0, 2000)} AND {R.randrange(2000, 4096)}",
+            f"r_str = 's_{R.randrange(2048)}'",
+            f"f < {C([1, 2, 10, 50])}",
+        ])
+        w_delta = C([
+            f"r_delta > {R.randrange(0, 1 << 60)}",
+            f"r_delta_n IS NOT NULL AND f < {C([2, 15, 60])}",
+            f"r_delta_n IS NULL",
+            f"id < {C([100, 4096, 50000, 179000])}",
+        ])
+        if kind == "agg":
+            wh = f" WHERE {w_dict}" if R.random() < 0.7 else f" WHERE {w_delta}"
+            sel = "SELECT count(*), sum(r_dict), count(r_dict_n), sum(r_delta % 100000), count(r_delta_n), min(r_str), max(r_str)"
+            return f"{sel} FROM raw_v2{wh}", f"{sel} FROM {tpath('raw_v2')}{wh}"
+        if kind == "filter_dict":
+            lim = C([5, 50, 200])
+            tail = f" WHERE {w_dict} AND {w_delta} ORDER BY id LIMIT {lim}"
+            return f"SELECT id, r_dict, r_dict_n, r_delta, r_str FROM raw_v2{tail}", f"SELECT id, r_dict, r_dict_n, r_delta, r_str FROM {tpath('raw_v2')}{tail}"
+        if kind == "filter_delta":
+            lim = C([1, 10, 100, 500])
+            off = C([0, 0, 17, 4096])
+            tail = f" WHERE {w_delta} ORDER BY id LIMIT {lim} OFFSET {off}"
+            return f"SELECT id, r_delta, r_delta_n, r_dict FROM raw_v2{tail}", f"SELECT id, r_delta, r_delta_n, r_dict FROM {tpath('raw_v2')}{tail}"
+        if kind == "limit_early":
+            lim = C([1, 5, 32, 250, 4100])
+            wh = f" WHERE {C([w_dict, w_delta])}" if R.random() < 0.7 else ""
+            # Match early-stop row count with LIMIT (and exact ordered rows when ORDER BY id).
+            if R.random() < 0.5:
+                q_t = f"SELECT count(*) FROM (SELECT r_delta, r_dict, r_dict_n, r_str FROM {{src}}{wh} LIMIT {lim}) t"
+                return q_t.format(src="raw_v2"), q_t.format(src=tpath("raw_v2"))
+            tail = f"{wh} ORDER BY id LIMIT {lim}"
+            return f"SELECT id, r_delta, r_dict, r_str FROM raw_v2{tail}", f"SELECT id, r_delta, r_dict, r_str FROM {tpath('raw_v2')}{tail}"
+        wh = f" WHERE {w_dict}" if R.random() < 0.6 else ""
+        tail = f"{wh} GROUP BY 1 ORDER BY 1 LIMIT 30"
+        return f"SELECT f, count(*), sum(r_dict), sum(r_delta % 10000) FROM raw_v2{tail}", f"SELECT f, count(*), sum(r_dict), sum(r_delta % 10000) FROM {tpath('raw_v2')}{tail}"
+
     def make_query():
+        if R.random() < 0.30:
+            return make_raw_query()
         kind = C(["agg", "agg", "group", "filter_proj", "join", "limit_offset"])
         t = C(["pa_v2", "pa_v1", "duck_v2", "duck_v2", "one_row"])
         if kind == "agg":

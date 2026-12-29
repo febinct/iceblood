@@ -7,7 +7,12 @@ sound file: a digit in a CSV file, or a value in a page without a checksum. iceb
 
 ```sh
 python3 tests/damaged/damaged.py ./iceblood parquet parquet-testing/data/*.parquet --rounds 20 --seed 1
+python3 tests/damaged/raw_zstd_pages.py ./iceblood 1 40
 ```
+
+`raw_zstd_pages.py` generates Parquet V1 and V2 Zstandard files with multi-raw-block (>128 KB) delta and dictionary pages, applies
+truncations and bit-flips across frame headers, block headers, and payloads (both with `--verify-files` and without it, and after a
+sound scan reuses the same buffers), and requires an error, exact sound rows, or agreement with DuckDB/Arrow.
 
 Each round changes every file once, by a bit, a byte, zeros, bytes left out, or bytes copied to another place; half of the changes are near
 an end, where headers and footers are. The same seed makes the same changes. It needs `duckdb` on the path, pyarrow and fastavro.
