@@ -19,3 +19,196 @@ test "a unit isn't cut for the time that opening a large page took" {
     // Rows that take long are still worth it.
     assert pieces_worth(p, wide_unit(1), 81_920, false, 250_000_000) >= 4
 }
+
+test "split_rest and hand_on keep rows_left exact without double subtraction" {
+    let plan: Plan = Plan.new([DataFile { url: "/a.parquet", size: 1 }, DataFile { url: "/b.parquet", size: 1 }], ScanSpec { columns: [], ranges: [] }, ScanOptions { workers: 4 })
+    let u: Unit = wide_unit(4)
+    clear_rows(mut u.live, u.rows, u.live.len() * 64)
+    u.counted_rows = 250_000
+    // `split_rest` zeroes `counted_rows` on children so `leave_filters` never double-subtracts.
+    let parts: Vec<Unit> = split_rest(u, 65_536, 3)
+    assert parts.len() >= 2
+    for p in parts { assert p.counted_rows == 0 }
+    // Simulating `leave_filters`: parent closes once with `u.counted_rows`, children close with `0`.
+    let s1: State = start_state(plan)?
+    s1.next_file = 2
+    s1.footers = 0
+    s1.open = 1 + parts.len()
+    s1.rows_total = 250_000
+    s1.rows_left = 250_000
+    finish_state(mut s1, 0, 0, false, u.counted_rows)
+    for p in parts { finish_state(mut s1, 0, 0, false, p.counted_rows) }
+    assert s1.open == 0 && s1.rows_left == 0 && s1.rows_total == 250_000
+
+    // Simulating `release_rows` + `hand_on` (`share_out`): parent releases its rows, pieces count only remaining live rows.
+    let s2: State = start_state(plan)?
+    s2.next_file = 2
+    s2.footers = 0
+    s2.open = 1
+    s2.begun = 1
+    s2.rows_total = 250_000
+    s2.rows_left = 250_000
+    let rem_parts: Vec<Unit> = split_rest(u, 65_536, 3)
+    let rem_sum: u64 = 0
+    for p in rem_parts { rem_sum += live_count(p) }
+    assert rem_sum == 250_000 - 65_536
+    let after: State = provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, SimHost } {
+        let pool: objstore.Pool = objstore.Pool.open(sim_config(91), 1)?
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new<State>(move s2)
+        release_rows(lock, u.counted_rows)
+        share_out(lock, pool, move rem_parts)
+        pool.close()
+        lock.into_inner()
+    }
+    assert after.rows_left == rem_sum && after.rows_total == 250_000
+    while after.ready.try_pop() is .Some(p) { finish_state(mut after, 0, 0, false, p.counted_rows) }
+    assert after.open == 0 && after.rows_left == 0
+}
+
+@derive(Eq, Hash)
+priv struct RelayState {
+    priv open: u8,
+    priv ready: Vec<u8>,
+    priv held: Vec<Option<u8>>,
+    priv rows_total: u64,
+    priv rows_left: u64,
+    priv enough: bool,
+    priv failed: bool,
+    priv gone: Vec<bool>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum RelayStep {
+    Take { w: u8 }
+    HandOn { w: u8, done: u8, parts: u8 }
+    Finish { w: u8, early: bool, err: bool }
+    Rest
+}
+
+@derive(Copy)
+priv struct RelayModel {
+    priv workers: u8,
+    priv allow_early: bool,
+    priv allow_err: bool,
+}
+
+priv fn relay_plan(m: RelayModel) -> Plan {
+    Plan.new([DataFile { url: "/r0.parquet", size: 1 }, DataFile { url: "/r1.parquet", size: 1 }], ScanSpec { columns: [], ranges: [] }, ScanOptions { workers: m.workers.to_u64() })
+}
+
+priv fn relay_step(m: RelayModel, s: RelayState, a: RelayStep) -> Option<RelayState> {
+    let plan: Plan = relay_plan(m)
+    match a {
+        .Rest => if s.gone.all(|g: bool| -> bool { g }) { .Some(s.clone()) } else { .None },
+        .Take { w } => {
+            let wi: u64 = w.to_u64()
+            if s.gone[wi] || s.held[wi] is .Some(_) { return .None }
+            let st: State = State {
+                next_file: 2, next_ahead: 0, begun: 0, past: 0,
+                rows_total: s.rows_total, rows_left: s.rows_left,
+                edge: std.i64.MAX, bar: .None, firsts: [], bar_text: [], words: [], barred: 0,
+                ready: [sized_unit(std.num.max(r.to_u64() * 32_768, 64), r.to_u64() * 32_768) for r in s.ready],
+                landed: [], put_off: [], waiting: [], warm: true,
+                in_flight: 0, footers: 0, open: s.open.to_u64(), memory: 0,
+                enough: s.enough, error: if s.failed { .Some(.Cancelled) } else { .None },
+                workers: m.workers.to_u64(),
+            }
+            let j: Job = next_job(mut st, plan, 1 << 30, true, .None, "", false, std.u64.MAX, false, false)
+            let n: RelayState = s.clone()
+            match j {
+                .Done => { n.gone[wi] = true; .Some(move n) }
+                .Unit(_) => {
+                    let r: u8 = n.ready.try_pop()?
+                    n.held[wi] = .Some(r)
+                    .Some(move n)
+                }
+                _ => .None,
+            }
+        }
+        .HandOn { w, done, parts } => {
+            let wi: u64 = w.to_u64()
+            let .Some(r) = s.held[wi] else { return .None }
+            if done >= r || parts < 2 || r - done < parts { return .None }
+            let n: RelayState = s.clone()
+            n.held[wi] = .None
+            n.open += parts - 1
+            let left: u8 = r - done
+            let each: u8 = left / parts
+            let rem: u8 = left % parts
+            let child_rows: u64 = 0
+            for k in 0..parts {
+                let p: u8 = each + (if k < rem { 1 } else { 0 })
+                n.ready.push(p)
+                child_rows += p.to_u64() * 32_768
+            }
+            n.rows_left = std.u64.saturating_sub(n.rows_left, r.to_u64() * 32_768) + child_rows
+            .Some(move n)
+        }
+        .Finish { w, early, err } => {
+            let wi: u64 = w.to_u64()
+            if (early && !m.allow_early) || (err && !m.allow_err) { return .None }
+            let .Some(r) = s.held[wi] else { return .None }
+            let n: RelayState = s.clone()
+            n.held[wi] = .None
+            n.open -= 1
+            n.rows_left = std.u64.saturating_sub(n.rows_left, r.to_u64() * 32_768)
+            if early { n.enough = true }
+            if err { n.failed = true }
+            .Some(move n)
+        }
+    }
+}
+
+impl verify.Model<RelayState, RelayStep> for RelayModel {
+    fn init(m: Self, mut out: Vec<RelayState>) {
+        out.push(RelayState {
+            open: 2, ready: [4, 3], held: [.None for _ in 0..m.workers.to_u64()],
+            rows_total: 7 * 32_768, rows_left: 7 * 32_768, enough: false, failed: false,
+            gone: [false for _ in 0..m.workers.to_u64()],
+        })
+    }
+    fn actions(m: Self, s: RelayState, mut out: Vec<RelayStep>) {
+        if s.gone.all(|g: bool| -> bool { g }) {
+            out.push(.Rest)
+            return
+        }
+        for wi in 0..m.workers {
+            let w: u64 = wi.to_u64()
+            if s.gone[w] { continue }
+            match s.held[w] {
+                .None => if relay_step(m, s, .Take { w: wi }) is .Some(_) { out.push(.Take { w: wi }) },
+                .Some(r) => {
+                    if r >= 3 { out.push(.HandOn { w: wi, done: 1, parts: 2 }) }
+                    out.push(.Finish { w: wi, early: false, err: false })
+                    if m.allow_early { out.push(.Finish { w: wi, early: true, err: false }) }
+                    if m.allow_err { out.push(.Finish { w: wi, early: false, err: true }) }
+                }
+            }
+        }
+    }
+    fn step(m: Self, s: RelayState, a: RelayStep) -> Option<RelayState> { relay_step(m, s, a) }
+    fn check(_m: Self, s: RelayState, mut broken: Vec<verify.FailureId>) {
+        if s.rows_left > s.rows_total { broken.push(verify.FailureId.invariant("rows_left", .Custom("exceeds_total"))) }
+        if !s.enough && !s.failed {
+            let expect: u64 = 0
+            for r in s.ready { expect += r.to_u64() * 32_768 }
+            for h in s.held { if h is .Some(r) { expect += r.to_u64() * 32_768 } }
+            if s.rows_left != expect { broken.push(verify.FailureId.invariant("rows_left", .Custom("mismatch"))) }
+            if s.gone.all(|g: bool| -> bool { g }) && (s.open != 0 || s.rows_left != 0) {
+                broken.push(verify.FailureId.invariant("units", .Custom("lost")))
+            }
+        }
+    }
+}
+
+impl verify.Named<RelayStep> for RelayModel {
+    fn action_name(_m: Self, a: RelayStep) -> str {
+        match a { .Take { .. } => "take", .HandOn { .. } => "hand_on", .Finish { .. } => "finish", .Rest => "rest" }
+    }
+}
+
+test "relay hand_on finishes with exact rows_left across early end and cancellation" {
+    let _ = verify.spec<RelayModel, RelayState, RelayStep>(RelayModel { workers: 2, allow_early: false, allow_err: false }).explore(.{ name: "relay-normal", deadlock: true })
+    let _ = verify.spec<RelayModel, RelayState, RelayStep>(RelayModel { workers: 2, allow_early: true, allow_err: false }).explore(.{ name: "relay-early", deadlock: true })
+    let _ = verify.spec<RelayModel, RelayState, RelayStep>(RelayModel { workers: 2, allow_early: false, allow_err: true }).explore(.{ name: "relay-cancel", deadlock: true })
+}
