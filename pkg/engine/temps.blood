@@ -7,6 +7,9 @@ priv struct TempView {
     priv columns: Vec<str>,
     priv query: sql.Query,
     priv text: str = "",
+    priv space: Vec<str> = [],
+    priv catalog: Vec<str> = [],
+    priv root: str = "",
     priv secure: bool = false,
     /// Its comment, and those of its columns by their names.
     priv note: str = "",
@@ -150,13 +153,49 @@ priv fn create_temp_view(j: Job, v: ViewText, q: sql.Query, mut lake: Lake, pool
     let .Query { query } = lake.fill_in(.Query { query: q.clone() }, j.text, [], j.limits)? else { return }
     // It is run later, and draws the same random numbers then.
     let luck: Option<exec.Luck> = lake.luck
-    let (names, _, _) = prepare_query(query, j.text, [], mut lake, pool)?.columns()
+    let (names, _, _) = prepare_query(query, j.text, [], mut lake, pool, j.limits.scan, false, j.limits)?.columns()
     lake.luck = luck
     if v.columns.len() > names.len() { fail said("view $name has ${names.len()} columns, not ${v.columns.len()}") }
     // It is looked up by its name, so it can't read what it hides.
     if names_in(query).paths.any(|p: Vec<str>| -> bool { p.len() == 1 && std.text.eq_ignore_ascii_case(p[0], name) }) { fail said("view $name would read itself") }
+    let stored_q: sql.Query = q.clone()
+    let stored_text: str = v.text.clone()
+    if stored_text.len() > 0 {
+        if (try sql.parse_counting(stored_text)) is .Ok((parsed, _)) {
+            let afar: Vec<(str, u64, str)> = []
+            for (n, at) in names_in(parsed).bare { if lake.found_elsewhere([n.clone()]) is .Some(real) {
+                let whole: Vec<str> = if real.len() == 1 { [MAIN.clone(), real[0].clone()] } else { real.clone() }
+                afar.push((n.clone(), at, std.text.join([quoted_word(p) for p in whole], ".")))
+            } }
+            if afar.len() > 0 {
+                let rewritten: str = renamed_at(stored_text, afar)
+                let again: sql.Query = sql.parse(rewritten) catch { sql.SyntaxError { what, .. } => fail said(what) }
+                stored_q = sql.Query { arrows: q.arrows, ..move again }
+                stored_text = move rewritten
+            }
+        }
+    }
+    let catalog: Vec<str> = []
+    let space: Vec<str> = []
+    let root: str = ""
+    if lake.current_mount() is .Some(k) {
+        catalog = [lake.mounts[k].name.clone()]
+        space = catalog.clone()
+        space.append_cloned(lake.here())
+    } else if lake.root.len() > 0 {
+        root = lake.root.clone()
+        if lake.current_folder() is .Some(k) { catalog = [lake.folders[k].name.clone()] }
+        space = catalog.clone()
+        space.append_cloned(lake.inside)
+    } else if lake.rest.len() > 0 {
+        catalog = [lake.rest[0].current()]
+        if lake.space.len() > 0 {
+            space = catalog.clone()
+            space.append_cloned(lake.space)
+        }
+    }
     if old is .Some(i) { lake.forget_temp_view(i) }
-    lake.temps.views.push(TempView { name: name, columns: v.columns.clone(), query: q.clone(), text: v.text.clone(), secure: v.secure })
+    lake.temps.views.push(TempView { name: name, columns: v.columns.clone(), query: move stored_q, text: move stored_text, space: move space, catalog: move catalog, root: move root, secure: v.secure })
 }
 
 priv fn Lake.forget_temp_view(mut l: Lake, i: u64) { l.temps.views = [l.temps.views[k].clone() for k in 0..l.temps.views.len() if k != i] }
@@ -213,8 +252,12 @@ pub fn Lake.inside_temp_views(l: Lake, names: Names) -> Vec<Names> {
 }
 
 /// Takes the temporary views out of `todo`, puts them into `out`, and puts what they read into `todo`.
-priv fn open_temp_views(mut todo: Vec<Vec<str>>, seen: scan.Sighted, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn open_temp_views(mut todo: Vec<Vec<str>>, text: str, limits: Limits, seen: scan.Sighted, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if lake.temps.views.len() == 0 { return }
+    let others: Vec<str> = [f.name.clone() for f in lake.folders]
+    for m in lake.mounts { if !others.contains(m.name) { others.push(m.name.clone()) } }
+    if lake.rest.len() > 0 { for n in lake.rest[0].names() { if !others.contains(n) { others.push(n.clone()) } } }
+    let temps: Vec<str> = [tv.name.clone() for tv in lake.temps.views]
     let k: u64 = 0
     while k < todo.len() {
         let .Some(i) = lake.temp_view(todo[k]) else {
@@ -224,8 +267,21 @@ priv fn open_temp_views(mut todo: Vec<Vec<str>>, seen: scan.Sighted, mut lake: L
         let name: Vec<str> = todo[k].clone()
         todo = [todo[x].clone() for x in 0..todo.len() if x != k]
         let v: TempView = lake.temps.views[i].clone()
-        let .Query { query } = lake.fill_in(.Query { query: v.query.clone() }, "getvariable current_setting nextval", [], Limits {})? else { continue }
-        let t: TableInfo = view_info(name, ViewInfo { query: move query, columns: v.columns.clone(), space: [], secure: v.secure })
+        let query: sql.Query = fill_in_view(lake, v.query, text, limits)?
+        let catalog: Vec<str> = v.catalog.clone()
+        let space: Vec<str> = v.space.clone()
+        if catalog.len() == 0 && v.root.len() > 0 {
+            for f in lake.folders {
+                if f.dir == v.root {
+                    catalog = [f.name.clone()]
+                    let full: Vec<str> = [f.name.clone()]
+                    full.append_cloned(space)
+                    space = move full
+                    break
+                }
+            }
+        }
+        let t: TableInfo = view_info(name, ViewInfo { query: move query, columns: v.columns.clone(), space: move space, catalog: move catalog, others: others.clone(), temps: temps.clone(), secure: v.secure })
         out.push(t.clone())
         for n in open_inside(t, seen, mut lake, pool, mut out)? { if !todo.contains(n) && !out.any(|o: TableInfo| -> bool { o.path == n }) { todo.push(n.clone()) } }
     }
