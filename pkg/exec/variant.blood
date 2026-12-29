@@ -441,7 +441,7 @@ priv fn value_as(b: [u8], names: variant.Names, at: u64, t: Type, mut out: Vec<u
     if v.kind == .Null { return .Null }
     if t == .Text && v.kind != .Text {
         let s: str = ""
-        show_at(b, names, at, false, mut s)
+        show_at(.None, b, names, at, false, mut s)
         out.push_bytes(std.bytes.of_str(s))
         return .Text
     }
@@ -450,14 +450,17 @@ priv fn value_as(b: [u8], names: variant.Names, at: u64, t: Type, mut out: Vec<u
 }
 
 /// How a variant prints: as a nested value does in DuckDB.
-pub fn show_variant(b: [u8]) -> str {
+pub fn show_variant(b: [u8]) -> str { show_variant_in(.None, b) }
+
+/// [[show_variant]] with `TIMESTAMPTZ` values shown in `clocks`.
+priv fn show_variant_in(clocks: Option<zone.Zone>, b: [u8]) -> str {
     let out: str = ""
     let names: variant.Names = variant.names_of(b)
-    show_at(b, names, names.end, false, mut out)
+    show_at(clocks, b, names, names.end, false, mut out)
     out
 }
 
-priv fn show_at(b: [u8], names: variant.Names, at: u64, inside: bool, mut out: str) {
+priv fn show_at(clocks: Option<zone.Zone>, b: [u8], names: variant.Names, at: u64, inside: bool, mut out: str) {
     let v: variant.Value = variant.value_at(b, at)
     match v.kind {
         .Null => { out.push("NULL") }
@@ -470,12 +473,12 @@ priv fn show_at(b: [u8], names: variant.Names, at: u64, inside: bool, mut out: s
                     out.push(quoted(std.text.from_utf8_lossy(v.name(b, names, i))))
                     out.push(": ")
                 }
-                show_at(b, names, v.entry(b, i), true, mut out)
+                show_at(clocks, b, names, v.entry(b, i), true, mut out)
             }
             out.push(if object { "}" } else { "]" })
         }
         _ => {
-            let s: str = single_text(b, v)
+            let s: str = single_text_in(clocks, b, v)
             out.push(if inside && needs_quotes(std.bytes.of_str(s)) { quoted(s) } else { s })
         }
     }
@@ -487,9 +490,12 @@ priv fn quoted(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-priv fn single_text(b: [u8], v: variant.Value) -> str {
+priv fn single_text(b: [u8], v: variant.Value) -> str { single_text_in(.None, b, v) }
+
+priv fn single_text_in(clocks: Option<zone.Zone>, b: [u8], v: variant.Value) -> str {
     if v.kind == .Float { return json.show_real_as("${std.f32.from_bits(std.bytes.load_u32_le(b, v.from))}") }
     let .Some((t, w)) = single_of(v) else { return "" }
+    if clocks is .Some(z) && t is .TimestampTz | .TimestampTzNs { return show_moment_in(z, t, w.lo.to_i64()) }
     if t.is_bytes() { show_bytes(t, b[v.from..v.to]) } else { show_wide(t, w) }
 }
 
@@ -538,6 +544,81 @@ priv fn push_json_text(mut out: str, s: str) {
     }
     made.push('"')
     out.push(std.text.from_utf8_lossy(made))
+}
+
+/// The JSON representation of the variant `b`.
+pub fn variant_json(b: [u8]) -> str {
+    let names: variant.Names = variant.names_of(b)
+    let out: str = ""
+    write_variant_json(b, names, names.end, mut out)
+    out
+}
+
+/// Whether every value in variant `b` round-trips losslessly through `parse_json`.
+pub fn variant_is_json(b: [u8]) -> bool {
+    let names: variant.Names = variant.names_of(b)
+    is_json_variant(b, names, names.end)
+}
+
+priv fn is_json_variant(b: [u8], names: variant.Names, at: u64) -> bool {
+    let v: variant.Value = variant.value_at(b, at)
+    match v.kind {
+        .Null | .Bool | .Text => true,
+        .Int => v.to - v.from == 8,
+        .Double => {
+            let d: f64 = std.f64.from_bits(v.num.to_u64())
+            d == d && d - d == 0.0
+        }
+        .Object | .Array => {
+            for i in 0..v.num.to_u64() { if !is_json_variant(b, names, v.entry(b, i)) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// For a non-null scalar variant `b`, its unquoted text and SQL type name.
+pub fn variant_scalar(b: [u8]) -> Option<(str, str)> {
+    let names: variant.Names = variant.names_of(b)
+    let v: variant.Value = variant.value_at(b, names.end)
+    let typ: str = match v.kind {
+        .Bool => "BOOLEAN",
+        .Int => match v.to - v.from { 1 => "TINYINT", 2 => "SMALLINT", 4 => "INTEGER", _ => "BIGINT" },
+        // Of a HUGEINT, which has up to 39 digits.
+        .Decimal if v.scale == 0 && v.to - v.from == 16 && single_text(b, v).len() > 38 => "HUGEINT",
+        .Decimal => "DECIMAL(${if v.to - v.from == 4 { "9" } else if v.to - v.from == 8 { "18" } else { "38" }},${v.scale})",
+        .Float => "FLOAT",
+        .Double => "DOUBLE",
+        .Date => "DATE",
+        .Time => "TIME",
+        .Micros => "TIMESTAMP",
+        .MicrosTz => "TIMESTAMP WITH TIME ZONE",
+        .Nanos => "TIMESTAMP_NS",
+        .NanosTz => "TIMESTAMPTZ_NS",
+        .Bytes => "BLOB",
+        .Text => "VARCHAR",
+        .Uuid => "UUID",
+        _ => return .None,
+    }
+    .Some((single_text(b, v), move typ))
+}
+
+/// For an object or array variant `b`, returns `(is_object, entries)` where each entry has its key (empty for arrays)
+/// and encoded sub-variant bytes (empty for `VARIANT_NULL`).
+pub fn variant_entries(b: [u8]) -> Option<(bool, Vec<(str, Vec<u8>)>)> {
+    let names: variant.Names = variant.names_of(b)
+    let v: variant.Value = variant.value_at(b, names.end)
+    if !(v.kind is .Object | .Array) { return .None }
+    let object: bool = v.kind == .Object
+    let out: Vec<(str, Vec<u8>)> = []
+    for i in 0..v.num.to_u64() {
+        let key: str = if object { std.text.from_utf8_lossy(v.name(b, names, i)) } else { "" }
+        let at: u64 = v.entry(b, i)
+        let sub: Vec<u8> = []
+        if variant.value_at(b, at).kind != .Null { variant.part(b, names, at, mut sub) }
+        out.push((move key, move sub))
+    }
+    .Some((object, move out))
 }
 
 /// What the value at `at` is, by DuckDB's names. With `full`, also how large or of what.
@@ -704,6 +785,10 @@ priv fn plain_body(mut tongues: collation.Collators, parts: [tabular.Part], i: u
             let w: Wide = plain_span(Span.of(stored_at(.Interval, b, from)))
             push_word(mut out, w.lo.to_i64())
             push_word(mut out, w.hi)
+            return
+        }
+        if parts[i].typ is .Float | .Double {
+            push_word(mut out, norm_zero(tidy_bits(std.bytes.load_i64_le(b, from))))
             return
         }
         let told: Option<u32> = collation_told(parts[i].detail)

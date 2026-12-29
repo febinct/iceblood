@@ -2,11 +2,14 @@
 namespace engine
 
 priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // DuckDB takes ALTER TABLE for views too.
+    if a is .RenameTable { to } { if (find_view(name, mut lake, pool) catch { x => fail stopped_or(x, pool) }) is .Some(_) { return rename_view(name, absent, to, mut lake, pool)? } }
     let there: Option<ledger.Open> = found_table(name, mut lake, pool)?
     let .Some(o) = there else {
         if absent { return }
         fail .Catalog { error: .NoTable { name: name.clone() } }
     }
+    if !(a is .RenameTable { .. } | .Describe { .. }) { refuse_external(o, name)? }
     match a {
         .DropColumn { name: c, .. } | .RenameColumn { from: c, .. } | .ColumnType { name: c, .. } | .Required { name: c, .. } | .Default { name: c, .. } | .Describe { name: c, .. } => tells_one(o, c)?,
         _ => {}
@@ -19,7 +22,9 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
         .AddColumn { column, absent: unless } => {
             if unless && (column_called(o, column.name) is .Some(_) || inner_field(o, column.name) is .Some(_)) { return }
             keep_members(o, column.name)?
-            let c: ledger.NewColumn = new_column_of(j, column)?
+            if column.constraints.len() > 0 { return with_rules(j, name, column, mut lake, pool)? }
+            let own: str = if column.initial.len() > 0 { lake.settled_preset(column.written, name, pool)? } else { "" }
+            let c: ledger.NewColumn = new_column_of(j, sql.ColumnDef { written: own, ..column.clone() })?
             if needs_third(c.typ) && o.table.version < 3 { fail said("nanoseconds, variants and geometries need a table of format version 3, which ALTER TABLE .. SET ('format-version' = '3') makes of this one") }
             // The rows that are there have it too.
             let deep: bool = column.name.contains(".")
@@ -51,6 +56,8 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
             evolved(o, .Rename { name: from.clone(), to: to.clone(), props: triggers_renamed(o, from, to) }, false, mut lake, pool)?
         }
         .RenameTable { to } => {
+            check_commit_own(lake, name)?
+            check_commit_own(lake, renamed_target(name, to))?
             if !in_catalog(name, lake) { return rename_folder(j, name, to, mut lake, pool)? }
             let full: Vec<str> = full_name(name, lake)
             let new: Vec<str> = full[0..full.len() - 1].to_vec()
@@ -61,8 +68,14 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
                 .Unknown => fail .Ledger { error: .Unsure { name: name.clone() } },
             }
         }
+        .ColumnType { name: c, typ: .One { name: said }, collation, by } if said.name.len() == 0 && by.len() > 0 => {
+            // It has the type of what USING says.
+            let p: Prepared = prepare_query(sql.select_from([named_item(by[0], c)], [sql.TableRef.Table { path: name.clone(), alias: "", columns: [], at: 0 }], []), j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)?
+            let typ: sql.TypeDef = sql.parse_type(if p.statement.said[0] == "\"NULL\"" { "INTEGER" } else { p.statement.said[0] }) catch { sql.SyntaxError { .. } => fail .Unsupported { what: "making columns of type ${p.statement.said[0]}" } }
+            alter(j, name, absent, .ColumnType { name: c.clone(), typ: move typ, collation: collation.clone(), by: by.clone() }, mut lake, pool)?
+        }
         .ColumnType { name: c, typ, collation, by } => {
-            let to: ledger.Shape = shape_for(any_length(typ)) catch { e => fail located(j.text, e) }
+            let to: ledger.Shape = shape_for(any_length(typ, 0)) catch { e => fail located(j.text, e) }
             let text: Vec<str> = if collation.len() > 0 { column_collation(collation, to) catch { e => fail located(j.text, e) } } else { [] }
             let inner: Option<(tabular.Field, tabular.Field)> = if column_called(o, c) is .None { inside_lists(o, c) } else { .None }
             let whole: Option<tabular.Field> = if inner is .Some((_, p)) { .Some(p.clone()) } else { column_called(o, c) }
@@ -79,8 +92,9 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
                         if f.label != t || f.declared != own || before != after {
                             let of: tabular.Field = if inner is .Some((top, _)) { top.clone() } else { f.clone() }
                             for r in o.table.rules {
-                                if r.kind == .Check && r.columns.any(|x: (i32, str)| -> bool { x.0 == of.id }) { fail kept_by(of, r) }
+                                if r.kind is .Check | .Computed && r.columns.any(|x: (i32, str)| -> bool { x.0 == of.id }) { fail kept_by(of, r) }
                             }
+                            for x in o.table.lookups { if x.read.any(|r: (i32, str)| -> bool { r.0 == of.id }) { unindexed(o, of)? } }
                         }
                     }
                     evolved(o, .Retype { name: c.clone(), typ: t.clone() }, false, mut lake, pool)?
@@ -107,7 +121,7 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
         .Default { name: c, value, written } => {
             let .Some(f) = column_called(o, c) else { fail said("there is no column $c") }
             let s: ledger.Shape = if f.nested.len() > 0 { shape_of_part(f.nested, 0, true)? } else { .One { name: f.label.clone() } }
-            let (v, text): (str, str) = if value.len() == 0 { ("", "") } else { preset_of(j, value[0], written, s, f.declared)? }
+            let (v, text): (str, str) = if value.len() == 0 { ("", "") } else { preset_of(j, value[0], lake.settled_preset(written, name, pool)?, s, f.declared)? }
             if v.len() > 0 { if f.nested.len() == 0 && o.table.version < 3 { v = "" } else { text = "" } }
             if text.len() > 0 && c.contains(".") { fail .Unsupported { what: "such a default for a field inside a struct, but the whole column can have one" } }
             if v.len() > 0 || o.write_defaults().any(|d: (i64, str, str)| -> bool { d.0 == f.id.to_i64() }) {
@@ -169,6 +183,21 @@ priv fn rewritten(j: Job, name: Vec<str>, f: tabular.Field, typ: sql.TypeDef, co
         evolved(o, .Replace { name: f.name.clone(), by: MADE.clone() }, false, mut lake, pool)?
         if f.preset.len() > 0 && made is .Some(m) { evolved(open_target(name, mut lake, pool)?, .SetProps { items: [ledger.preset_prop(m.id, f.preset)] }, false, mut lake, pool)? }
         pin_rows(name, mut lake, pool)?
+    }
+    if done is .Err(e) {
+        if !inside { lake.break_turn(); lake.end(false, pool)? }
+        fail e.clone()
+    }
+    if !inside { lake.end(true, pool)? }
+}
+
+/// Adds column `c` and then its constraints, which the rows that are there have to meet, in one transaction.
+priv fn with_rules(j: Job, name: Vec<str>, c: sql.ColumnDef, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let inside: bool = lake.in_turn()
+    if !inside { lake.begin(false)? }
+    let done: Result<(), Error> = try {
+        alter(j, name, false, .AddColumn { column: sql.ColumnDef { constraints: [], ..c.clone() }, absent: false }, mut lake, pool)?
+        for r in c.constraints { add_constraint(j, name, r, mut lake, pool)? }
     }
     if done is .Err(e) {
         if !inside { lake.break_turn(); lake.end(false, pool)? }
@@ -339,6 +368,7 @@ priv fn column_called(o: ledger.Open, name: str) -> Option<tabular.Field> {
 }
 
 priv fn evolved(o: ledger.Open, e: ledger.Edit, pinned: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_commit_own(lake, o.name)?
     let t: ledger.Open = o.clone()
     ledger.evolve(mut t, e, pinned, mut lake.rest, pool) catch { x => fail ledger_error(x) }
     lake.keep(t)
@@ -353,7 +383,7 @@ priv fn all_have(j: Job, name: Vec<str>, column: str, shown: str, o: ledger.Open
         [sql.Expr.IsNull { arg: sql.Expr.Column { path: [f.name.clone()], at: 0 }, negated: false }],
     )
     q.limit = [sql.Expr.Number { text: "1" }]
-    let ts: Vec<TableInfo> = open_all(just(name), j.text, j.known, mut lake, pool)?
+    let ts: Vec<TableInfo> = open_all(just(name), j.text, j.known, mut lake, pool, j.limits)?
     ts[0].table = o.table.clone()
     let s: Statement = optimize(bind(q, ts, j.known) catch { e => fail located(j.text, e) })
     if j.run(Prepared { statement: move s, tables: move ts }, pool)?.rows() > 0 { fail said("column ${if shown.len() > 0 { shown } else { f.name }} has nulls") }
@@ -363,11 +393,16 @@ priv fn all_have(j: Job, name: Vec<str>, column: str, shown: str, o: ledger.Open
 
 priv fn drop_item(kind: sql.DropKind, name: Vec<str>, absent: bool, cascade: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
     match kind {
-        .Table => if !drop_table(name, mut lake, pool)? && !(lake.look_up([name.clone()], pool) && drop_table(name, mut lake, pool)?) && !absent { fail .Catalog { error: .NoTable { name: name.clone() } } },
+        .Table => {
+            if drop_with_numbers(name, mut lake, pool)? || lake.look_up([name.clone()], pool) && drop_with_numbers(name, mut lake, pool)? || absent { return }
+            fail .Catalog { error: .NoTable { name: name.clone() } }
+        }
         .View => if !drop_view(name, mut lake, pool)? && !(lake.look_up([name.clone()], pool) && drop_view(name, mut lake, pool)?) && !absent { fail said("there is no view ${std.text.join(name, ".")}") },
         .Schema => {
             if !drop_space(name, cascade, mut lake, pool)? && !absent { fail .Catalog { error: .NoSpace { name: name.clone() } } }
+            let (db, space): (str, Vec<str>) = if name.len() > 1 && lake.folder_called(name[0]) is .Some(k) { (lake.folders[k].name.clone(), name[1..].to_vec()) } else if name.len() > 1 && std.text.eq_ignore_ascii_case(name[0], lake.database()) { (lake.database(), name[1..].to_vec()) } else { (lake.database(), name.clone()) }
             lake.kept.drop_schema(name)
+            lake.kept.drop_macros_in(db, space)
             lake.leave_space(name)
         }
     }
@@ -376,6 +411,7 @@ priv fn drop_item(kind: sql.DropKind, name: Vec<str>, absent: bool, cascade: boo
 /// Drops a table and says whether there was one. A catalog only forgets it, and keeps or removes the files as
 /// it sees fit. Without one the files are the table, so they go.
 priv fn drop_table(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_commit_own(lake, name)?
     if lake.turn is .Some(_) {
         let key = lake.key(name)
         let dropped = lake.drop_in_turn(name, pool)?
@@ -428,9 +464,10 @@ priv fn space_dir(name: Vec<str>, lake: Lake) -> str fails { Error } {
 }
 
 priv fn create_space(name: Vec<str>, absent: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_schema_right(lake, name, .Own)?
     let new: bool = if space_in_catalog(name, lake) { lake.rest[0].create_space(name, pool) catch { e => fail .Catalog { error: e.clone() } } } else {
         let dir: str = space_dir(name, lake)?
-        if name.len() > (if lake.space_in_folder(name) is .Some(_) { 2 } else { 1 }) && !(std.sys.Fs.exists(space_dir(name[0..name.len() - 1].to_vec(), lake)?) ?? false) { fail .Catalog { error: .NoSpace { name: name[0..name.len() - 1].to_vec() } } }
+        if name.len() > (if lake.space_in_folder(name) is .Some(_) { 2 } else { 1 }) && !is_schema_dir(space_dir(name[0..name.len() - 1].to_vec(), lake)?) { fail .Catalog { error: .NoSpace { name: name[0..name.len() - 1].to_vec() } } }
         let free: bool = !(std.sys.Fs.exists(dir) ?? false)
         if free {
             std.sys.Fs.make_dir_all(dir) catch { _ => fail .Disk { what: "can't make $dir" } }
@@ -444,9 +481,9 @@ priv fn create_space(name: Vec<str>, absent: bool, mut lake: Lake, pool: objstor
     if !new && !absent { fail said("there is a schema ${std.text.join(name, ".")} already") }
 }
 
-/// Whether there is more at `path` than empty directories, which a table that was rolled back leaves behind.
+/// Whether there is more at `path` than empty directories, which a table that was rolled back leaves behind, and [[objstore.LOCK_FILE]].
 priv fn holds_files(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } fails { Error } {
-    if !(kind is .Dir) { return true }
+    if !(kind is .Dir) { return !path.ends_with("/${objstore.LOCK_FILE}") }
     let inside: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) catch { _ => fail .Disk { what: "can't list $path" } }
     for e in inside { if holds_files("$path/${e.name}", e.kind)? { return true } }
     false
@@ -454,12 +491,13 @@ priv fn holds_files(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.F
 
 /// Drops a schema, with everything in it if `cascade` says so. Returns whether there was one.
 priv fn drop_space(name: Vec<str>, cascade: bool, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_schema_right(lake, name, .Own)?
     if !space_in_catalog(name, lake) {
         let dir: str = space_dir(name, lake)?
-        if !(std.sys.Fs.exists(dir) ?? false) || (std.sys.Fs.exists("$dir/metadata") ?? false) { return false }
+        if !is_schema_dir(dir) { return false }
     }
     if !space_in_catalog(name, lake) { check_unlinked(space_dir(name, lake)?, lake)? }
-    let tables: Vec<Vec<str>> = lake.tables(name, pool) catch {
+    let tables: Vec<Vec<str>> = lake.tables_too(name, pool) catch {
         Error.Catalog { error: .NoSpace { .. } } => return false
         e => fail e
     }

@@ -12,6 +12,8 @@
 - `ddl_random.py ICEBLOOD SEED STEPS [--catalog]`: random `CREATE TABLE AS`, `CREATE OR REPLACE`, `ALTER`, `DROP` and
   changes of rows, compared with DuckDB after every statement, and read by PyIceberg and DuckDB's Iceberg extension at
   the end. With `--catalog` the catalog needs a namespace `default`.
+- `partition_paths.py ICEBLOOD [--seed N] [--rounds N]`: `COPY` with random expressions in `PARTITION_PATH`, up to 3,000 partitions. Every
+  directory has to hold the rows that it does in DuckDB, or both have to refuse the statement.
 - `whole_files.py ICEBLOOD SEED TABLES`: random `DELETE`s that take out whole files, compared with DuckDB. Each is tried
   with the data files moved away first, as metadata alone decides on most such files.
 - `listed_twice.py ICEBLOOD SEED ROUNDS`: tables whose snapshots list a data file more than once, and files that another
@@ -52,8 +54,12 @@
   DuckDB on tables that both wrote, over a fast and a slow link. `--sizes` counts the GETs by length, from the simulator's log (`GET /_sim/log`).
   Start `speed_catalog.sh` first.
 - `row_order.py ICEBLOOD [N]`: whether `UPDATE` and `MERGE` of small tables with several files write new versions of rows in one order, whichever worker is first.
+- `compacted_deletes.py ICEBLOOD SEED TABLES`: random partitioned tables with many delete files, compacted between inserts, deletes and updates, against DuckDB.
 - `insertion_order.py ICEBLOOD [ROUNDS]`: whether `COPY` to Parquet, CSV and JSON, `CREATE TABLE AS` and `INSERT .. SELECT` keep the order of their source: random filters,
   joins and unions over 1 to 60 files, target file sizes from 100 kB, 1 to 32 workers. DuckDB checks order and rows.
+- `union_order.py ICEBLOOD SEED N`: the same for `UNION ALL` of up to 6 branches that mix files, `range()`, joins and rankings, against DuckDB.
+- `small_copies.py ICEBLOOD SEED N`: `COPY`, `CREATE TABLE AS` and `INSERT` of random queries with 60 to 400 MB of memory, over files of very different sizes: the rows, their order where the query or the files give one, and that files are sorted and whole.
+- `text_order.py ICEBLOOD SEED N [first]`: the same for sources of 1 to 150 CSV, JSON, Avro (as Iceberg tables) and Parquet files, compressed or not, with a `UNION ALL` of several, 1 to 16 workers and little `--memory`. 0.2.0 fails about one in five. With `first` the first file or branch has most of the rows and all others wait for it.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
   written with the encodings chosen, with zstd throughout and without a codec.
@@ -89,7 +95,7 @@
 - `by_type.py ICEBLOOD`: keys, `ON CONFLICT`, `UPDATE`, `MERGE`, `DELETE`, partitions, and defaults with the smallest and largest value of each type, against DuckDB. Takes 25 s.
 - `constraints_random.py ICEBLOOD SEED [TABLES [STATEMENTS]]`: random changes of tables with PRIMARY KEY, UNIQUE and CHECK. Each also runs in DuckDB on a table without constraints: if that one then breaks one, iceblood must have refused the change, and otherwise not.
   At the end three sessions insert the same keys at once.
-- `merge_sources.py ICEBLOOD [SEED [N]]`: `MERGE`, `INSERT .. ON CONFLICT`, `UPDATE .. FROM`, `DELETE .. USING`, `CREATE TABLE AS` and `COPY` from random sources: windows in the order of a file,
+- `merge_sources.py ICEBLOOD [SEED [N]]`: `MERGE`, `INSERT .. ON CONFLICT`, `INSERT OVERWRITE` (static and dynamic, on partitioned tables too), `UPDATE .. FROM`, `DELETE .. USING`, `CREATE TABLE AS` and `COPY` from random sources: windows in the order of a file,
   groupings that share a scan, every kind of join, set operations, `LIMIT`, recursive queries, `PIVOT`, `UNPIVOT`, range joins, `ENUM`s, stacked windows, one below another. The tables and files must hold what DuckDB's do. `python3 merge_sources.py ./iceblood 1 150`
 - `trigger_chains.py ICEBLOOD SEED [ROUNDS [STATEMENTS]] [--catalog]`: random triggers over a chain of tables with keys, CHECK constraints and generated columns, and the statements and
   transactions that fire them, against DuckDB. With `--catalog` transactions change several tables of the catalog that `ICEBERG_CATALOG_URI` names.
@@ -97,11 +103,17 @@
   snapshot isolation in Python says what each query must see and what the table has after each `COMMIT`.
 - `triggers_random.py ICEBLOOD SEED [ROUNDS] [-v]`: random triggers, before and after, for each statement and each row, with transition tables, that
   fire each other or fail, and random writes that fire them, alone or in transactions. All tables are compared with DuckDB's after each. Needs PyIceberg
-- `renames.py ICEBLOOD [SEED [ROUNDS]]`: `ALTER TABLE .. RENAME TO` in a folder. Random changes and renames against a model with all snapshots, a rename stopped between its two steps, renames killed at any moment, and renames beside another process that inserts.
+- `renames.py ICEBLOOD [SEED [ROUNDS]]`: `ALTER TABLE .. RENAME TO` in a folder. Random changes and renames against a model with all snapshots, a rename stopped between its two steps, renames killed at any moment, renames beside another process that inserts, and two processes that rename, some killed, beside two that insert.
+- `sequences_race.py ICEBLOOD [--seed N] [--writers N] [--steps N] [--rounds N]`: stored sequences, in a folder and in a catalog. Random ones used from one session at a
+  time against DuckDB, then many sessions that take numbers at once in queries, inserts, transactions, and statements that fail, where no number may come twice. Takes 5 s.
 - `view_names.py ICEBLOOD SEED [VIEWS]`: which tables views read, made at random in several schemas whose tables have the same names, against DuckDB, in a folder and
   in a catalog. Takes 3 s.
 - `writes_within.py ICEBLOOD SEED [STEPS]`: statements with `INSERT`, `UPDATE` and `DELETE` inside `WITH`, made up at random over two
   tables, against DuckDB, alone, in transactions and with errors. Starts `rest_catalog.py`, if PyIceberg is there.
+- `overwrites.py ICEBLOOD SEED ROUNDS`: random `INSERT OVERWRITE` (static and dynamic) over unpartitioned and partitioned tables
+  (identity, day, bucket, truncate; nulls in partitions; format v2 and v3; position and equality deletes), through `rest_catalog.py`
+  and in `--folder`, compared with a Python model and PyIceberg (including time travel to the snapshot before), plus self-reads,
+  concurrent writer races, rollback, empty queries, and refusals.
 - `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py` and `ddl_random.py`.
 
 Two deliberate differences from DuckDB: a row that several source rows match counts once, and a `MERGE` that would

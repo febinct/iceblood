@@ -73,10 +73,18 @@ priv fn rank_bounds(c: Col, xs: [i64], from: u64) -> (i64, i64) {
     let lo: i64 = std.i64.MAX
     let hi: i64 = std.i64.MIN
     let reals: bool = c.typ == .Double
-    if !c.nulls && !reals { return slice_bounds(xs) }
+    if !c.nulls {
+        if !reals { return slice_bounds(xs) }
+        for i in 0..xs.len() {
+            let x: i64 = ordered_zero(xs[i])
+            lo = if x < lo { x } else { lo }
+            hi = if x > hi { x } else { hi }
+        }
+        return (lo, hi)
+    }
     for i in 0..xs.len() {
         if !c.has(from + i) { continue }
-        let x: i64 = if reals { order_bits(xs[i]) } else { xs[i] }
+        let x: i64 = if reals { ordered_zero(xs[i]) } else { xs[i] }
         lo = std.num.min(lo, x)
         hi = std.num.max(hi, x)
     }
@@ -94,12 +102,19 @@ priv fn add_ranks(c: Col, xs: [i64], from: u64, r: Ranking, shift: u64, mut out:
         for i in 0..out.len() { out[i] = (out[i] << shift) | (if c.has(from + i) { r.first } else { r.null }) }
         return
     }
-    if !c.nulls && !r.reals {
-        if r.descending { for i in 0..out.len() { out[i] = (out[i] << shift) | (r.hi - xs[i]).to_u64() } } else { for i in 0..out.len() { out[i] = (out[i] << shift) | (xs[i] - r.lo).to_u64() } }
+    if !c.nulls {
+        if r.reals {
+            if r.descending { for i in 0..out.len() { out[i] = (out[i] << shift) | (r.hi - ordered_zero(xs[i])).to_u64() } }
+            else { for i in 0..out.len() { out[i] = (out[i] << shift) | (ordered_zero(xs[i]) - r.lo).to_u64() } }
+        } else if r.descending {
+            for i in 0..out.len() { out[i] = (out[i] << shift) | (r.hi - xs[i]).to_u64() }
+        } else {
+            for i in 0..out.len() { out[i] = (out[i] << shift) | (xs[i] - r.lo).to_u64() }
+        }
         return
     }
     for i in 0..out.len() {
-        let x: i64 = if r.reals { order_bits(xs[i]) } else { xs[i] }
+        let x: i64 = if r.reals { ordered_zero(xs[i]) } else { xs[i] }
         let v: u64 = if r.descending { (r.hi - x).to_u64() } else { (x - r.lo).to_u64() }
         out[i] = (out[i] << shift) | (if c.has(from + i) { v + r.first } else { r.null })
     }
@@ -125,6 +140,9 @@ priv fn rank_column(mut words: Vec<Ranked>, c: Col, k: SortKey, own: Vec<parquet
     }
 }
 
+/// With fewer rows than this, looking for [[text_codes_wide]] costs more than sorting the texts.
+priv const FEW_CODED: u64 = 1024
+
 /// Values that a worker ranks at a time.
 priv const RANKED: u64 = 65_536
 
@@ -147,7 +165,10 @@ priv fn rank_wide(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet
             if cuts[i].len() > 0 { continue }
             made[i].clear()
         }
-        if names[i] is .Shared(d) { bare[i] = text_ranks_wide(c, shared[d], workers) } else if c.high.len() > 0 {
+        if names[i] is .Shared(d) {
+            if r.n > 0 && r.n >= FEW_CODED { bare[i] = text_codes_wide(c, shared[d], workers) }
+            if bare[i].len() == 0 { bare[i] = text_ranks_wide(c, shared[d], workers) }
+        } else if c.high.len() > 0 {
             cuts[i] = wide_cut_shared(c, keys[i])
             if cuts[i].len() == 0 { bare[i] = wide_ranks_shared(c, workers) }
         }
@@ -487,7 +508,7 @@ priv fn sort_ranked(words: Vec<Ranked>, tail: u64, n: u64, workers: u64, halt: O
     out
 }
 
-fn given_up(halt: Option<view std.sync.Atomic<bool>>) -> bool { if halt is .Some(h) { is_set(h) } else { false } }
+priv fn given_up(halt: Option<view std.sync.Atomic<bool>>) -> bool { if halt is .Some(h) { is_set(h) } else { false } }
 
 /// Copies what `xs`, which starts at place `start` of a whole, has for places from `from` on.
 @overflow(wrap)
@@ -523,8 +544,19 @@ pub fn Worker.prune_top(mut w: Worker, cx: Context, force: bool) {
     let want: u64 = std.u64.saturating_add(p.limit, p.offset)
     // A bar is worth raising often: it is what lets rows be turned away, and files left unread.
     let first: view Col = w.cols[p.order_at[0]]
-    let room: u64 = if (first.typ.is_bytes() && first.typ != .Text) || first.high.len() > 0 { TOP_ROOM } else { w.room }
-    if !force && n < std.num.max(std.u64.saturating_mul(want, 2), room) { return }
+    // With one text key, rows past `text_bar` are dropped before `cols`, so each arriving row tightens the bar.
+    let tight_text: bool = first.typ == .Text && p.order.len() == 1 && want > 0 && want <= FEW_WANTED
+    if !force && tight_text && w.text_bar is .None && n == want {
+        let names: Names = p.meta[p.outs[p.order_at[0]].to_u64()].names
+        return w.set_text_bar(p.order[0], p.order_at[0], cx.dicts, names)
+    }
+    let need: u64 = if tight_text {
+        if w.text_bar is .None { want + 1 } else { std.u64.saturating_mul(want, 2) }
+    } else {
+        let room: u64 = if first.typ.is_bytes() && first.typ != .Text { TOP_ROOM } else { w.room }
+        std.num.max(std.u64.saturating_mul(want, 2), room)
+    }
+    if !force && n < need { return }
     if n <= want { return }
     let r = Rows { n: n, cols: std.mem.replace<Vec<Col>>(mut w.cols, []) }
     let names: Vec<Names> = []
@@ -536,10 +568,53 @@ pub fn Worker.prune_top(mut w: Worker, cx: Context, force: bool) {
     w.told = w.cols[0].vals.len()
     w.sifted = w.told
     if w.cols[p.order_at[0]].typ == .Text { return w.set_text_bar(p.order[0], p.order_at[0], cx.dicts, names[0]) }
+    if w.cols[p.order_at[0]].high.len() > 0 && !w.cols[p.order_at[0]].typ.is_bytes() { return w.set_wide_bar(p.order[0], p.order_at[0]) }
     // With one key, a row level with the last one kept can't replace it. With more, it might.
     let last: i64 = bar_of(w.cols[p.order_at[0]], p.order[0]) ?? std.i64.MAX
     let bar: i64 = if p.order.len() == 1 && last != std.i64.MAX { std.i64.saturating_sub(last, 1) } else { last }
+    if w.wide_bar is .Some(_) && last != std.i64.MAX { w.wide_bar = .Some(Wide.of(bar)) }
     if bar < (w.bar ?? std.i64.MAX) { w.bar = .Some(bar) } else { w.room = std.num.min(w.room * 2, TOP_ROOM) }
+}
+
+/// [[place_of]] a number of 128 bits.
+@inline
+priv fn wide_place(v: Wide, descending: bool) -> Wide { if descending { words(-1 ^ v.hi, -1 ^ v.lo.to_i64()) } else { v } }
+
+/// [[bar_of]] for numbers past 64 bits, as `UBIGINT` hashes, `HUGEINT`, `UUID` and long decimals have them.
+@overflow(wrap)
+priv fn Worker.set_wide_bar(mut w: Worker, k: SortKey, col: u64) {
+    let c: view Col = w.cols[col]
+    let last: Wide = words(std.i64.MIN, 0)
+    for i in 0..c.vals.len() {
+        if !c.has(i) {
+            if k.nulls_first { continue }
+            w.room = std.num.min(w.room * 2, TOP_ROOM)
+            return
+        }
+        let at: Wide = wide_place(words(c.high[i], c.vals[i]), k.descending)
+        if at.cmp(last) == .Greater { last = at }
+    }
+    let lower: bool = if w.wide_bar is .Some(b) { last.cmp(b) == .Less } else { true }
+    if lower { w.wide_bar = .Some(last) } else { w.room = std.num.min(w.room * 2, TOP_ROOM) }
+}
+
+/// [[Worker.pass_bar]] for such numbers.
+@overflow(wrap)
+fn Worker.pass_wide_bar(mut w: Worker, p: Prog, bar: Wide, n: u64) -> u64 {
+    let k: view SortKey = p.order[0]
+    // With one key, a row level with the last one kept can't replace it.
+    let level: bool = p.order.len() > 1
+    let r: view Reg = w.regs[p.outs[p.order_at[0]].to_u64()]
+    let m: u64 = 0
+    for i in 0..n {
+        let ok: bool = if r.nulls && !bit(r.valid, i) { k.nulls_first } else {
+            let at: Wide = wide_place(r.at(i), k.descending)
+            at.hi < bar.hi || at.hi == bar.hi && (at.lo < bar.lo || level && at.lo == bar.lo)
+        }
+        w.idx[m] = i.to_u32()
+        m += if ok { 1u64 } else { 0u64 }
+    }
+    m
 }
 
 /// Turns away the texts past the last one among the rows kept from now on, like DuckDB's
@@ -605,8 +680,9 @@ pub fn Worker.pass_text_bar(mut w: Worker, cx: Context, n: u64) -> u64 {
 
 /// A value's place in the order of a key that isn't text: less comes first.
 @inline
+@overflow(wrap)
 priv fn place_of(v: i64, reals: bool, descending: bool) -> i64 {
-    let x: i64 = if reals { order_bits(v) } else { v }
+    let x: i64 = if reals { ordered_zero(v) } else { v }
     if descending { -1 ^ x } else { x }
 }
 
@@ -633,6 +709,44 @@ pub fn Worker.pass_bar(mut w: Worker, p: Prog, bar: i64, n: u64) -> u64 {
     let r: view Reg = w.regs[at]
     // A bar in 64 bits can't judge larger numbers, so they all pass for now.
     if r.wide { return n }
+    if reals && !r.nulls {
+        let xs: [i64] = r.vals
+        if !k.descending {
+            if bar >= CANON_NAN { return n }
+            if bar < -POS_INF_BITS { return 0 }
+            let m: u64 = 0
+            if bar >= POS_INF_BITS {
+                for i in 0..n {
+                    w.idx[m] = i.to_u32()
+                    m += if xs[i] != CANON_NAN { 1u64 } else { 0u64 }
+                }
+            } else {
+                let limit: f64 = real(unorder_zero(bar))
+                for i in 0..n {
+                    w.idx[m] = i.to_u32()
+                    m += if real(xs[i]) <= limit { 1u64 } else { 0u64 }
+                }
+            }
+            return m
+        }
+        let raw: i64 = -1 ^ bar
+        if raw > CANON_NAN { return 0 }
+        if raw <= -POS_INF_BITS { return n }
+        let m: u64 = 0
+        if raw > POS_INF_BITS {
+            for i in 0..n {
+                w.idx[m] = i.to_u32()
+                m += if xs[i] == CANON_NAN { 1u64 } else { 0u64 }
+            }
+        } else {
+            let limit: f64 = real(unorder_zero(raw))
+            for i in 0..n {
+                w.idx[m] = i.to_u32()
+                m += if !(real(xs[i]) < limit) { 1u64 } else { 0u64 }
+            }
+        }
+        return m
+    }
     let m: u64 = 0
     for i in 0..n {
         let null: bool = r.nulls && !bit(r.valid, i)

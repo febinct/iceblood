@@ -46,6 +46,7 @@ def released(result):
 
 def checks(binary, library):
     callbacks(binary, library)
+    statement_frames(binary, library)
     # The initializer may bind previously registered scalars. A query from the scalar
     # itself must never wait on its own worker, even with just one dispatch thread.
     dependency = f"{library}=probe"
@@ -181,3 +182,30 @@ def writes(binary, library, options):
         "select sum(host_batch()) as id from range(4096)",
         "select sum(n) as id, count(*) > 1 as concurrent from batches",
     ], [(4096,), (4096, True)], workers=2, options=options))
+
+
+def statement_frames(binary, library):
+    with tempfile.TemporaryDirectory() as folder:
+        options = ("--folder", folder)
+        changed = table("update items set id = id + 1 returning id, label")
+        rows = "select id, label from items order by id"
+        released(script(binary, library, [
+            "create temp table items(id bigint, label varchar)",
+            "do $$ begin insert into items values (1, 'first'); "
+            f"perform * from {changed}; insert into items values (3, 'last'); end $$",
+            rows,
+        ], [(2, "first"), (3, "last")], options=options))
+
+        released(script(binary, library, [
+            "create temp table items as select 1::bigint as id, 'before' as label",
+            "with gone as (delete from items returning id) select * from " + changed,
+            rows,
+        ], [(1, "before")], options=options, error="nested SQL writes require an executing query"))
+
+        for source in ["values (nextval('ids'), 'direct')", "(label) values ('default')"]:
+            released(script(binary, library, [
+                "create or replace sequence ids",
+                "create temp table items(id bigint default nextval('ids'), label varchar)",
+                read("insert into items " + source + " returning id, label"),
+                rows, "select nextval('ids') as id",
+            ], [(1,)], options=options, error="no sequence called"))

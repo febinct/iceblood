@@ -1,0 +1,65 @@
+/// Unit tests for the pure-Blood SQLite 3 writer (`sqlite_write.blood`).
+namespace ducklake
+
+test "SQLite varint write/read round-trips edge values" {
+    let cases: Vec<i64> = [0, 1, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152, 1_000_000_000_000, std.i64.MAX, -1, -128, std.i64.MIN]
+    for v in cases {
+        let buf: Vec<u8> = []
+        push_sqlite_varint(mut buf, v)
+        let (got, end) = read_varint(buf, 0)?
+        assert got == v && end == buf.len()
+    }
+}
+
+test "init_ducklake_sqlite writes a valid DuckLake 1.1 catalog readable by open_db" {
+    let img: SqliteImage = init_ducklake_sqlite("/tmp/lake_data", true, "2026-01-01 00:00:00+00", "01940000-0000-7000-8000-000000000001")?
+    let bytes: Vec<u8> = write_sqlite_image(img)?
+    assert bytes.len() % WRITE_PAGE_SIZE == 0
+    // Page 1 must be an interior page because 29 tables + 5 indexes exceed 3988 bytes.
+    assert bytes[100] == 0x05
+    let db: SqliteDb = open_db(move bytes, [])?
+    assert has_table(db, "ducklake_metadata")
+    assert has_table(db, "ducklake_snapshot")
+    assert has_table(db, "ducklake_view_column_tag")
+    let meta: Rows = rows_of(db, "ducklake_metadata", .None)?
+    assert meta.rows.len() == 4
+    let (data_path, ver) = settings_in(meta)?
+    assert data_path == "/tmp/lake_data/" && ver == "1.1"
+    let snaps: Rows = rows_of(db, "ducklake_snapshot", .None)?
+    assert snaps.rows.len() == 1
+    assert snaps.rows[0][0] == .Int(0)
+    let schemas: Rows = rows_of(db, "ducklake_schema", .None)?
+    assert schemas.rows.len() == 1
+    assert schemas.rows[0][4] == .Text("main")
+}
+
+test "write_sqlite_image handles multi-page tables, multi-page autoindexes, and overflow rows" {
+    let img: SqliteImage = init_ducklake_sqlite("/tmp/big_data", false, "2026-01-01 00:00:00+00", "01940000-0000-7000-8000-000000000002")?
+    // Insert 400 snapshots (forces multi-page 0x05 table B-tree AND multi-page 0x02 autoindex B-tree).
+    for i in 1..401i64 {
+        sqlite_insert_row(mut img, "ducklake_snapshot", [.Int(i), .Text("2026-01-01 00:00:00+00"), .Int(i), .Int(i + 1), .Int(i * 2)])?
+    }
+    // Insert a row with an oversized 10 KB SQL text to exercise overflow page chains.
+    let big_sql: str = ""
+    for _ in 0..1000 { big_sql.push("0123456789") }
+    sqlite_insert_row(mut img, "ducklake_view", [
+        .Int(10), .Text("01940000-0000-7000-8000-000000000099"), .Int(1), .Null, .Int(0),
+        .Text("huge_view"), .Text("duckdb"), .Text(big_sql.clone()), .Text(""),
+    ])?
+    let bytes: Vec<u8> = write_sqlite_image(img)?
+    let db: SqliteDb = open_db(move bytes, [])?
+    let snaps: Rows = rows_of(db, "ducklake_snapshot", .None)?
+    assert snaps.rows.len() == 401
+    assert snaps.rows[0][0] == .Int(0)
+    assert snaps.rows[400][0] == .Int(400)
+    let views: Rows = rows_of(db, "ducklake_view", .None)?
+    assert views.rows.len() == 1
+    assert views.rows[0][7] == .Text(big_sql)
+    // Reloading through load_sqlite_image and rewriting preserves every row and increments change_counter.
+    let img2: SqliteImage = load_sqlite_image(db)?
+    assert img2.change_counter == 1
+    let bytes2: Vec<u8> = write_sqlite_image(img2)?
+    let db2: SqliteDb = open_db(move bytes2, [])?
+    assert db2.change_counter == 2
+    assert rows_of(db2, "ducklake_snapshot", .None)?.rows.len() == 401
+}

@@ -69,7 +69,7 @@ Compared with the Node.js package, there are no transactions, no `interrupt()`, 
 
 ## Build from source
 
-The module needs Blood 0.0.22: the wasm32 target of 0.0.19, which the rest of the repository is pinned to, can't compile the engine. The script builds a copy of the working tree, since `package.lock` differs between the two versions.
+The module uses Blood 0.0.24 and the same workspace and lock file as the native engine.
 
 ```sh
 tests/wasm/all.sh --no-check   # writes apps/web/js/iceblood.wasm; without --no-check, also tests it in Chromium
@@ -122,7 +122,7 @@ The package is tested in Chromium 159 and Firefox 162, not in Safari.
 [The notebook](notebook.md) runs in the browser as two modules: the window, drawn on a canvas, and the engine in a worker. `apps/notebook/web/build.sh` writes it as static files, for any web server and any path, with a sample notebook over a public Iceberg table of 1.29 billion taxi rides:
 
 ```sh
-apps/notebook/web/build.sh dist/demo   # needs Blood 0.0.22 too, as above
+apps/notebook/web/build.sh dist/demo
 ```
 
 - **Response headers**: None are required beyond the usual content types; the modules have one thread each, so the page needs no cross-origin isolation.
@@ -133,30 +133,11 @@ apps/notebook/web/build.sh dist/demo   # needs Blood 0.0.22 too, as above
 - **Links**: *Copy link* in a cell's menu copies an address with the cell and what it reads, as `#sql=` and percent-encoded text, which servers don't see. `?sql=` works too. The page then opens with these cells instead of the sample notebook, after the statements of `sample.json`, and runs them.
 - **Not available**: Notebook files, version history, export, and changes to a catalog. Edits are lost when the page closes.
 
-## Performance
-
-TPC-H and TPC-DS at SF1 in headless Chromium (iceblood 5660047) against DuckDB-Wasm 1.33.1-dev57.0 (`eh` bundle), 2026-12-24, on a 4-core machine with a local HTTP server. iceblood reads Iceberg tables and DuckDB-Wasm one Parquet file per table; answers match native DuckDB 2.0.1. Totals over all queries, without loading either module:
-
-| Suite | iceblood | DuckDB-Wasm | Speedup (geometric mean) | Data read (iceblood / DuckDB-Wasm) |
-|---|---:|---:|---:|---:|
-| TPC-H cold | 14.3 s | 35.2 s | 2.5x | 0.94 GB / 3.22 GB |
-| TPC-H warm | 3.2 s | 10.5 s | 3.4x | |
-| TPC-DS cold | 51.6 s | 170.6 s | 3.2x | 1.94 GB / 12.38 GB |
-| TPC-DS warm | 10.2 s | 34.4 s | 3.0x | |
-
-iceblood is faster on all queries except TPC-DS Q41 and Q66 warm. A later build (#467) takes 89 ms for Q66, DuckDB-Wasm 187 ms; Q41 takes 28 ms and 22 ms.
-
-- **Cold**: a new session per query and 30 ms per request, without a bandwidth limit, which favors DuckDB-Wasm: by default it downloads whole files. Its range requests go out one after another, which takes TPC-H Q1 from about 2 s to 14.9 s. `LOAD parquet`, which it fetches over the network, is not counted.
-- **Warm**: best of two runs in one session.
-- **Against native**: warm TPC-H takes about twice as long as the native binary with `--workers 1`.
-
-See [tests/wasm](../tests/wasm/README.md) to reproduce.
-
 ## Current limitations
 
 - **Read-only**: Statements that write tables or files fail with SQLSTATE `25006`.
 - **Single-threaded**: One session uses one core; [Blood can't build threaded modules yet](research/wasm-threads.md). Open several clients for concurrent queries; they don't share a cache.
 - **Memory**: A module can address 4 GB, which has to hold query state, the cache, and spilled data: spill files are kept in memory. Queries whose state exceeds that fail.
-- **Results**: A result is returned whole rather than streamed.
-- **Profiles**: `EXPLAIN ANALYZE` shows rows, bytes, requests, and network waits, but 0 ms for steps: Blood's `std.perf.now_ns()` returns 0 in WebAssembly.
+- **Results**: The npm package fetches one Arrow batch at a time after execution. Consume the result or call `cancel()` to free unread rows. The low-level `Client.query` returns a complete IPC stream.
+- **Profiles**: `EXPLAIN ANALYZE` uses the browser clock for planning and pipeline elapsed times. Individual steps that need the native runtime clock show `n/a` (`null` in JSON).
 - **Environment**: There is no local file system, environment variables, or `init.sql`. The session time zone is UTC.

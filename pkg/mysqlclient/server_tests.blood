@@ -1,0 +1,183 @@
+/// End-to-end TCP tests for `mysqlclient` against an in-process mock MySQL server.
+namespace mysqlclient
+
+priv fn srv_send_all(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let n: u64 = std.sys.Net.send_from(fd, tx, sent)?
+        if n == 0 { break }
+        sent += n
+    }
+}
+
+priv fn srv_read_packet(fd: std.os.Fd) -> (u8, Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    while rx.len() < 4 {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut rx, 4 - rx.len())?
+        if n == 0 { return (0, []) }
+    }
+    let hdr: [u8] = rx.view_of()
+    let len: u64 = hdr[0].to_u64() | (hdr[1].to_u64() << 8) | (hdr[2].to_u64() << 16)
+    let seq: u8 = hdr[3]
+    while rx.len() < 4 + len {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut rx, 4 + len - rx.len())?
+        if n == 0 { break }
+    }
+    (seq, rx.view_range(4, std.num.min(4 + len, rx.len())).to_vec())
+}
+
+priv fn mock_greeting(plugin: str, scramble: [u8], caps: u32) -> Vec<u8> {
+    let hs: Vec<u8> = [10]
+    push_nul_str(mut hs, "8.0.46-mock")
+    push_u32_le(mut hs, 42)
+    hs.push_bytes(scramble[0..8])
+    hs.push(0)
+    push_u16_le(mut hs, (caps & 0xffff).to_u16())
+    hs.push(CHARSET_UTF8MB4)
+    push_u16_le(mut hs, 0x0002)
+    push_u16_le(mut hs, (caps >> 16).to_u16())
+    hs.push(21)
+    for _ in 0..10 { hs.push(0) }
+    hs.push_bytes(scramble[8..20])
+    hs.push(0)
+    push_nul_str(mut hs, plugin)
+    hs
+}
+
+priv fn mock_ok(affected: u8, status: u16, tag: u8 = 0x00) -> Vec<u8> {
+    let out: Vec<u8> = [tag, affected, 0]
+    push_u16_le(mut out, status)
+    push_u16_le(mut out, 0)
+    out
+}
+
+priv fn mock_col_def(name: str, charset: u16, col_type: u8) -> Vec<u8> {
+    let out: Vec<u8> = [3, 'd', 'e', 'f', 0, 0, 0]
+    out.push(name.len().to_u8())
+    out.push_bytes(name)
+    out.push(0)
+    out.push(0x0c)
+    push_u16_le(mut out, charset)
+    push_u32_le(mut out, 255)
+    out.push(col_type)
+    push_u16_le(mut out, 0)
+    out.push(0)
+    push_u16_le(mut out, 0)
+    out
+}
+
+test "Conn handles caching_sha2_password fast auth, AuthSwitchRequest, multi-results, binary cells, and ERR recovery" {
+    provide { mysqlclient.Host, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let scramble1: Vec<u8> = [i.to_u8() + 1 for i in 0..20u64]
+        let scramble2: Vec<u8> = [i.to_u8() + 31 for i in 0..20u64]
+        let caps: u32 = CAP_LONG_PASSWORD | CAP_PROTOCOL_41 | CAP_TRANSACTIONS | CAP_SECURE_CONNECTION | CAP_MULTI_STATEMENTS | CAP_MULTI_RESULTS | CAP_PLUGIN_AUTH | CAP_DEPRECATE_EOF | CAP_CONNECT_WITH_DB
+        scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let s: Result<(), std.sys.IoError> = try {
+                    let fd: std.os.Fd = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    let seq: u8 = 0
+                    // 1. Send HandshakeV10 advertising caching_sha2_password.
+                    srv_send_all(fd, frame_packet(mock_greeting("caching_sha2_password", scramble1, caps), mut seq))?
+                    let (_, _) = srv_read_packet(fd)?
+                    seq = 2
+                    // 2. Request AuthSwitchRequest to mysql_native_password.
+                    let sw: Vec<u8> = [0xfe]
+                    push_nul_str(mut sw, "mysql_native_password")
+                    sw.push_bytes(scramble2)
+                    sw.push(0)
+                    srv_send_all(fd, frame_packet(sw, mut seq))?
+                    let (_, auth_pkt) = srv_read_packet(fd)?
+                    seq = 4
+                    if auth_pkt == native_password_auth("pw123", scramble2) {
+                        srv_send_all(fd, frame_packet(mock_ok(0, 0x0002), mut seq))?
+                        // 3. First query: multi-statement (OK with MORE_RESULTS + 2-col resultset with binary + embedded NUL + NULL).
+                        let (_, q1) = srv_read_packet(fd)?
+                        if q1.len() > 0 && q1[0] == COM_QUERY {
+                            let qseq: u8 = 1
+                            srv_send_all(fd, frame_packet(mock_ok(0, SERVER_IN_TRANS | SERVER_MORE_RESULTS_EXISTS), mut qseq))?
+                            srv_send_all(fd, frame_packet([2], mut qseq))?
+                            srv_send_all(fd, frame_packet(mock_col_def("txt", 45, 0xfc), mut qseq))?
+                            srv_send_all(fd, frame_packet(mock_col_def("bin", 63, 0xfc), mut qseq))?
+                            srv_send_all(fd, frame_packet([3, 'a', 0, 'b', 2, 0x00, 0xff], mut qseq))?
+                            srv_send_all(fd, frame_packet([0xfb, 0xfb], mut qseq))?
+                            srv_send_all(fd, frame_packet(mock_ok(0, SERVER_IN_TRANS, 0xfe), mut qseq))?
+                        }
+                        // 4. Second query: ERR packet, followed by a third query proving connection stays usable.
+                        let (_, _) = srv_read_packet(fd)?
+                        let eseq: u8 = 1
+                        srv_send_all(fd, frame_packet([0xff, 0x7a, 0x04, '#', '4', '2', 'S', '0', '2', 'n', 'o', ' ', 't', 'a', 'b', 'l', 'e'], mut eseq))?
+                        let (_, _) = srv_read_packet(fd)?
+                        let okseq: u8 = 1
+                        srv_send_all(fd, frame_packet(mock_ok(3, 0x0002), mut okseq))?
+                        // 5. Expect COM_QUIT.
+                        let (_, _) = srv_read_packet(fd)?
+                    } else {
+                        srv_send_all(fd, frame_packet([0xff, 0x15, 0x04, '#', '2', '8', '0', '0', '0', 'b', 'a', 'd'], mut seq))?
+                    }
+                }
+                let _ = s is .Ok(_)
+            }
+            defer srv.join_ok()
+            let cfg: Config = Config.parse("host=127.0.0.1 port=$port user=alice password=pw123 db=lake ssl_mode=disabled")?
+            let conn: Conn = Conn.connect(cfg)?
+            defer conn.close()
+            let res: Vec<Answer> = conn.query_multi("START TRANSACTION; SELECT txt, bin FROM t")?
+            assert res.len() == 2 && conn.in_transaction()
+            assert res[0].affected == .Some(0)
+            assert res[1].columns == ["txt", "bin"] && res[1].binary == [false, true]
+            assert res[1].rows == [[.Some(['a', 0, 'b']), .Some([0x00, 0xff])], [.None, .None]]
+            // Server error keeps connection open and usable for the next statement.
+            assert (try conn.query("SELECT * FROM missing")) is .Err(.Server { code: "42S02", .. })
+            assert conn.is_open()
+            assert conn.query("SET @x = 1")?.affected == .Some(3)
+        }
+    }
+}
+
+test "Conn handles caching_sha2_password fast auth (0x01 0x03) and rejects a bad sequence and an impossible column count" {
+    provide { mysqlclient.Host, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let scramble: Vec<u8> = [i.to_u8() + 5 for i in 0..20u64]
+        let caps: u32 = CAP_LONG_PASSWORD | CAP_PROTOCOL_41 | CAP_TRANSACTIONS | CAP_SECURE_CONNECTION | CAP_MULTI_STATEMENTS | CAP_MULTI_RESULTS | CAP_PLUGIN_AUTH | CAP_DEPRECATE_EOF | CAP_CONNECT_WITH_DB
+        scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                for impossible in [false, true] {
+                    let s: Result<(), std.sys.IoError> = try {
+                        let fd: std.os.Fd = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move fd)
+                        let seq: u8 = 0
+                        srv_send_all(fd, frame_packet(mock_greeting("caching_sha2_password", scramble, caps), mut seq))?
+                        let (_, _) = srv_read_packet(fd)?
+                        seq = 2
+                        // Fast auth success: AuthMoreData (0x01 0x03) followed by OK.
+                        srv_send_all(fd, frame_packet([0x01, 0x03], mut seq))?
+                        srv_send_all(fd, frame_packet(mock_ok(0, 0x0002), mut seq))?
+                        // Query 1: reply with wrong sequence number (5 instead of 1).
+                        let (_, _) = srv_read_packet(fd)?
+                        let next: u8 = if impossible { 1 } else { 5 }
+                        let columns: Vec<u8> = [0xfe, 0, 0, 0, 0, 0, 1, 0, 0]
+                        srv_send_all(fd, frame_packet(if impossible { columns } else { mock_ok(0, 0x0002) }, mut next))?
+                    }
+                    let _ = s is .Ok(_)
+                }
+            }
+            defer srv.join_ok()
+            let cfg: Config = Config.parse("host=127.0.0.1 port=$port user=alice password=pw123 db=lake ssl_mode=disabled")?
+            for _ in 0..2 {
+                let conn: Conn = Conn.connect(cfg)?
+                defer conn.close()
+                assert (try conn.query("SELECT 1")) is .Err(.Lost { .. })
+                assert !conn.is_open()
+            }
+        }
+    }
+}
+

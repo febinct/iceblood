@@ -2,8 +2,39 @@
 
 How we write Blood in this repository, and the ways around what the compiler doesn't do yet. For everyone who changes the
 engine, people and agents alike. Blood's own guides come first: `blood guide list` names them, `blood guide traps` has the
-refusals, and its [style guide](https://github.com/anomalyco/blood/blob/v0.0.19/docs/blood-style.md) has the reasons.
-Checked against Blood v0.0.19.
+refusals, and its [style guide](https://github.com/anomalyco/blood/blob/v0.0.24/docs/guide/style.md) has the reasons.
+Use the version in `workspace.blood`. See the [Blood skill](https://github.com/anomalyco/blood/blob/v0.0.24/skills/blood/SKILL.md)
+for its command reference and common signatures.
+
+## Finding callers and tests
+
+From the root, ask the compiler about a symbol before changing it. For example, `engine.Plan` is a logical plan,
+while `scan.Plan` schedules reads. Use the qualified name to distinguish them.
+
+```sh
+blood map --sig --deps pkg/engine              # public signatures and dependencies
+blood show --docs engine.Plan scan.Plan        # declarations and member documentation
+blood show --callers --kind types engine.Plan  # direct uses of the type
+blood show --callers engine.Plan.outputs       # add --all for transitive callers
+blood show --expanded engine.ColumnInfo        # what @derive generated
+blood map --hotspots --smells pkg/engine       # static dependencies, not run times
+blood lint --dead --entry iceblood.main        # reachability from the CLI
+```
+
+The caller list can include more than one candidate for a method. Code unreachable from the CLI can still be used by
+ADBC, the browser or tests. Check all relevant entry points before removing a declaration.
+
+For a small edit, list the tests Blood selected and run the ones covering the change. For example:
+
+```sh
+blood check pkg/engine/plan.blood
+blood test --list pkg/engine/plan.blood    # over 500 tests are refused without --all-reaching
+blood test -k ASOF pkg/engine/asof_tests.blood
+```
+
+A non-test file selects sibling tests and direct callers first. Use `--all-reaching` when a change affects indirect
+callers. A filter that selects no tests exits 2. A test run checks only the code it reaches. Keep the joined
+`blood check` before merging, especially when changing enums or effects.
 
 ## Habits
 
@@ -25,8 +56,6 @@ Checked against Blood v0.0.19.
 ## Mistakes that compile
 
 - **Integer conversions never trap.** `(-1i64).to_u64()` is a huge number. Check the sign before converting anything read from a file.
-- **A pattern can bind a copy.** `if c.items is .Some(list) { list.push(x) }` changes the copy and loses the change. Later
-  versions of Blood refuse it. Take the value out, change it and put it back.
 - **`f(p, g(mut p))`** may show `f` the changed `p`. Compute `g` first.
 - **`"$a.b"`** prints `a` and then `.b`. Write `"${a.b}"`.
 - **`@inline` is a hint.** Whether LLVM follows it, or inlines a function of `std` such as `std.i64.div_floor`, depends on the rest
@@ -39,17 +68,16 @@ Checked against Blood v0.0.19.
 
 | What you see | What to do |
 |---|---|
+| `cannot_mutate_immutable_borrow` in `if c.items is .Some(list) { list.push(x) }` | The pattern binds a copy. Take the value out, change it and put it back. |
 | "unverified BIR proof (index bounds)", in a release build only | A function indexes the same vector again and again across early returns, or several vectors in one loop. Read the element once into a local, or move the indexing to a small function. |
 | A private method isn't found from another file, or a `std` method of that name is | `priv fn Type.method` works with a dot only in its own file. Write a free `priv fn`, which the whole package sees. |
 | `service_wiring` in a helper | A helper can't `provide` a machine's service. Declare it in `needs`, and let `main` or the test provide it. |
-| `linear_not_consumed` at an `assert` | Outside tests, a linear value can't be open across an `assert`. Open and close it in the test, and lend it to the helper with `mut`. |
-| "host effects require native execution" for a test with a seed | A test with `(seed: u64)` can't use the real machine. Loop over seeds inside a plain test: `std.tape.fresh(seed)`. |
+| "host effects require native execution" for a test with a tape | A test with `(seed: u64, mut t: std.Tape)` runs in the VM and can't use the real machine. One with `(seed: u64)` alone can: make the tape there, `std.tape.fresh(seed)`. |
 | A trait method can't have `needs` | Pass what it needs as a value, or use a plain function. |
-| A trap inside a function that C calls returns 0 | See `pkg/adbc`: each call goes through a second function whose answer is never 0. |
-| C functions in a library | See `pkg/objstore/machine.blood`: `ffi` in both packages, `allow_ffi` on the dependency, and `main` provides it. |
+| A trap inside a function that C calls returns 0 | See `pkg/adbc`: each call goes through a second function whose answer is never 0. C code of our own can ask `blood_last_trap_code()` right after the call. |
+| C functions in a library | See `pkg/objstore/machine.blood`: `ffi` in the library, `allow_ffi` on the dependency, and `main` provides it. |
 | No 128-bit integers | `exec.Wide`, and `std.u64.mul_wide`. |
-| `view_escapes` for a view of an enum's payload | A function can return one for a small enum, not for a large one such as `Plan`. Match where the payload is used, or clone it. |
-| "unsupported link: bad_callback", in a release build only | A function that takes a callback was called recursively from a callback. `Vec.any` and the like may be, our own may not: write the recursion out. |
+| "unsupported link: bad_callback" in a build, not in `blood check` | A function that takes a callback was called recursively from a callback. `Vec.any` and the like may be, our own may not: write the recursion out. |
 
 ## Tests
 
@@ -71,10 +99,19 @@ the [function index](functions-list.md), in the same pull request as code. A lis
 
 ```sh
 blood test pkg/NAME              # the packages you changed
-python3 tests/lint/run.py        # fails on findings of Blood's linter that weren't there before
+python3 tests/lint/run.py        # compares with the counts per declaration in tests/lint/known.txt
 ```
 
 ## Worth knowing about builds
 
 `--release` is already the highest level of optimization. Link-time optimization gained nothing on TPC-H. Builds trained on
 TPC-H were about 7% faster on TPC-H and no faster on TPC-DS (SF3 and SF2, local, 4 cores), so we don't use them.
+
+The binary's size is mostly generic code, compiled again for every type argument and every set of layers that is provided:
+
+- Commands and servers provide `std.tasks.Tasks` through the same layer in `apps/iceblood/main.blood`. A second one compiled the
+  whole engine twice, over 3 MB.
+- A type of `scan.Sink` costs about 190 KB. A scan that isn't a query's gets its sink in `pkg/scan/side.blood`, where they share one.
+- `nm -S --size-sort` on a build with `--symbols` shows both: the same name several times with different hashes.
+- `--opt s` makes the binary about 20% smaller, and TPC-H and ClickBench 4 to 6% slower in geometric mean, single queries up to 31%.
+  `--lto thin` makes it about 11% larger.

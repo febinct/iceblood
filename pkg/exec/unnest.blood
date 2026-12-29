@@ -117,7 +117,7 @@ pub fn Col.add_one(mut c: Col, v: Option<i64>) {
 }
 
 /// Adds the last `n` rows once more.
-fn Col.repeat_end(mut c: Col, n: u64) {
+priv fn Col.repeat_end(mut c: Col, n: u64) {
     let from: u64 = c.vals.len() - n
     let wide: bool = c.high.len() > 0
     for i in from..from + n {
@@ -132,7 +132,21 @@ pub fn Col.settle_high(mut c: Col) {
     c.high.clear()
 }
 
-pub fn Worker.spread(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, k: u64, n: u64, end: u64) {
+/// Rows passed on by spreads before the worker checks its memory budget within a batch.
+priv const SPREAD_CHECK: u64 = 65_536
+
+/// Worker-owned list or text bytes up to which we copy into a reusable buffer instead of moving the whole `StrTable` out of `w.own`.
+pub const SHORT_SPREAD_BYTES: u64 = 4_096
+
+/// Checks halt and memory budget at a spread boundary.
+pub fn Worker.maybe_relieve_spread(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, from: u64, end: u64, mid: Option<view MidBatch>) {
+    if mid is .Some(m) && w.spread_rows >= SPREAD_CHECK && end == cx.progs[w.branch].ins.len() {
+        w.spread_rows = 0
+        w.relieve_spread(cx, halt, from, m)
+    }
+}
+
+pub fn Worker.spread(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, k: u64, n: u64, end: u64, mid: Option<view MidBatch> = .None) {
     let s: view Spread = cx.progs[w.branch].spreads[k]
     let at: u64 = cx.progs[w.branch].joins.len() + k
     let room: PairRoom = std.mem.replace<PairRoom>(mut w.rooms[at], PairRoom { pair: [], row: [], saved: [], hit: [] })
@@ -143,17 +157,17 @@ pub fn Worker.spread(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b:
     }
     for (r, _, _) in s.lists { w.check(r, n) }
     if s.bits {
-        w.spread_bits(cx, halt, b, names, x, s, mut room, n, end)
+        w.spread_bits(cx, halt, b, names, x, s, mut room, n, end, mid)
         w.rooms[at] = move room
         return
     }
     if s.slot is .Some((t, part)) {
-        w.spread_slots(cx, halt, b, names, x, s, cx.progs[w.branch].trees[t], t, part, mut room, n, end)
+        w.spread_slots(cx, halt, b, names, x, s, cx.progs[w.branch].trees[t], t, part, mut room, n, end, mid)
         w.rooms[at] = move room
         return
     }
     if keeps_elements(s) {
-        w.spread_known(cx, halt, b, names, x, s, k, mut room, n, end)
+        w.spread_known(cx, halt, b, names, x, s, k, mut room, n, end, mid)
         w.rooms[at] = move room
         return
     }
@@ -180,14 +194,32 @@ pub fn Worker.spread(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b:
             for (r, from_names, _) in s.lists {
                 if w.has_list(r, from_names, i) { most = std.num.max(most, count_at(string_of(w.own, cx.dicts, names, from_names, w.regs[r.to_u64()].vals[i]), 0)) }
             }
+            if most > MAX_PAIRS {
+                if room.pair.len() > 0 {
+                    if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
+                    for c in 0..w.spreads[k].len() { w.spreads[k][c].settle_high() }
+                    w.pass_pairs(cx, halt, b, names, x, mut room, s.pair.to_u64(), s.row.to_u64(), end, mid)
+                    w.clear_spread(s, k)
+                    if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+                }
+                w.spread_long_row(cx, halt, b, names, x, s, k, mut room, i, most, end, mid)
+                last = .None
+                continue
+            }
             for l in 0..s.lists.len() {
                 let (r, from_names): (u32, Names) = (s.lists[l].0, s.lists[l].1)
                 let have: u64 = 0
                 if w.has_list(r, from_names, i) {
-                    whole.clear()
-                    whole.push_bytes(string_of(w.own, cx.dicts, names, from_names, w.regs[r.to_u64()].vals[i]))
-                    have = count_at(whole, 0)
-                    w.spread_list(s, k, l, s.lists[l].2, whole, have)
+                    let raw: [u8] = string_of(w.own, cx.dicts, names, from_names, w.regs[r.to_u64()].vals[i])
+                    have = count_at(raw, 0)
+                    let off: u64 = 4
+                    if from_names is .Own(_) && raw.len() <= SHORT_SPREAD_BYTES {
+                        whole.clear()
+                        whole.push_bytes(raw)
+                        w.spread_list_part(s, k, l, s.lists[l].2, whole, mut off, have)
+                    } else {
+                        w.spread_list_slice(cx, names, s, k, l, i, mut off, have)
+                    }
                 }
                 for _ in have..most { w.add_element(s, k, l, .Null) }
             }
@@ -208,19 +240,69 @@ pub fn Worker.spread(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b:
         if room.pair.len() >= MAX_PAIRS || i + 1 == n {
             if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
             for c in 0..w.spreads[k].len() { w.spreads[k][c].settle_high() }
-            w.pass_pairs(cx, halt, b, names, x, mut room, s.pair.to_u64(), s.row.to_u64(), end)
+            w.pass_pairs(cx, halt, b, names, x, mut room, s.pair.to_u64(), s.row.to_u64(), end, mid)
             w.clear_spread(s, k)
             last = .None
+            if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
         }
     }
     w.rooms[at] = move room
 }
 
+/// Streams a single row `i` whose longest list has `most > MAX_PAIRS` elements in pieces of `MAX_PAIRS`.
+priv fn Worker.spread_long_row(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, k: u64, mut room: PairRoom, i: u64, most: u64, end: u64, mid: Option<view MidBatch>) {
+    let haves: Vec<u64> = []
+    for (r, from_names, _) in s.lists {
+        haves.push(if w.has_list(r, from_names, i) { count_at(string_of(w.own, cx.dicts, names, from_names, w.regs[r.to_u64()].vals[i]), 0) } else { 0 })
+    }
+    let offs: Vec<u64> = Vec.filled<u64>(s.lists.len(), 4)
+    let done: u64 = 0
+    while done < most && w.error is .None {
+        if halt.load(.Relaxed) { return w.stop(.Scan { error: .Cancelled }) }
+        let take: u64 = std.num.min(MAX_PAIRS, most - done)
+        for l in 0..s.lists.len() {
+            let give: u64 = if done < haves[l] { std.num.min(take, haves[l] - done) } else { 0 }
+            if give > 0 {
+                let off: u64 = offs[l]
+                w.spread_list_slice(cx, names, s, k, l, i, mut off, give)
+                offs[l] = off
+            }
+            for _ in give..take { w.add_element(s, k, l, .Null) }
+        }
+        for e in 0..take {
+            if s.place { w.spreads[k][s.lists.len()].add_one(.Some((done + e).to_i64() + 1)) }
+            room.pair.push(i.to_i64())
+            room.row.push(e.to_i64())
+        }
+        for c in 0..w.spreads[k].len() { w.spreads[k][c].settle_high() }
+        w.pass_pairs(cx, halt, b, names, x, mut room, s.pair.to_u64(), s.row.to_u64(), end, mid)
+        w.clear_spread(s, k)
+        if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+        done += take
+    }
+}
+
+/// Decodes `give` elements of list `l` of row `i` starting at byte offset `at`, without copying the whole list.
+pub fn Worker.spread_list_slice(mut w: Worker, cx: Context, names: [parquet.StrTable], s: Spread, k: u64, l: u64, i: u64, mut at: u64, give: u64) {
+    let (r, from_names): (u32, Names) = (s.lists[l].0, s.lists[l].1)
+    let id: u64 = w.regs[r.to_u64()].vals[i].to_u64()
+    match from_names {
+        .Own(d) => {
+            let src: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.gone())
+            w.spread_list_part(s, k, l, s.lists[l].2, src.at(id), mut at, give)
+            w.own[d] = move src
+        }
+        .Shared(d) => { w.spread_list_part(s, k, l, s.lists[l].2, cx.dicts[d].at(id), mut at, give) }
+        .Scan(c) => { w.spread_list_part(s, k, l, s.lists[l].2, names[c].at(id), mut at, give) }
+        _ => {}
+    }
+}
+
 /// The same for lists that are there by their parts, whose elements stay where they are.
-priv fn Worker.spread_slots(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, t: Tree, tree: u64, part: u64, mut room: PairRoom, n: u64, end: u64) {
+priv fn Worker.spread_slots(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, t: Tree, tree: u64, part: u64, mut room: PairRoom, n: u64, end: u64, mid: Option<view MidBatch>) {
     while room.beside.len() < s.beside.len() { room.beside.push([]) }
     let plain: bool = s.beside.len() == 0 && s.turn is .None
-    if plain { return w.spread_alone(cx, halt, b, names, x, s, t, tree, part, mut room, n, end) }
+    if plain { return w.spread_alone(cx, halt, b, names, x, s, t, tree, part, mut room, n, end, mid) }
     let spans: Vec<(i64, i64)> = Vec.filled<(i64, i64)>(s.beside.len(), (0, 0))
     for i in 0..n {
         if w.error is .Some(_) { return }
@@ -232,23 +314,35 @@ priv fn Worker.spread_slots(mut w: Worker, cx: Context, halt: std.sync.Atomic<bo
             spans[k] = w.list_at(cx, b, cx.progs[w.branch].trees[of], of, list, w.regs[s.lists[k + 1].0.to_u64()].vals[i])
             most = std.num.max(most, spans[k].1)
         }
-        for _ in 0..most { room.pair.push(i.to_i64()) }
-        push_span(from, have, most, mut room.row)
-        for k in 0..spans.len() { push_span(spans[k].0, spans[k].1, most, mut room.beside[k]) }
-        if s.turn is .Some(_) { push_span(1, most, most, mut room.turn) }
         if most == 0 && s.keep {
             room.pair.push(i.to_i64())
             room.row.push(-1)
             for more in mut room.beside { more.push(-1) }
+        } else {
+            let done: i64 = 0
+            while done < most && w.error is .None {
+                let take: i64 = std.num.min(most - done, std.num.max(MAX_PAIRS - room.pair.len(), 1).to_i64())
+                for _ in 0..take { room.pair.push(i.to_i64()) }
+                push_span_part(from, have, done, take, mut room.row)
+                for k in 0..spans.len() { push_span_part(spans[k].0, spans[k].1, done, take, mut room.beside[k]) }
+                if s.turn is .Some(_) { push_span_part(1, most, done, take, mut room.turn) }
+                done += take
+                if room.pair.len() >= MAX_PAIRS {
+                    if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
+                    w.pass_pairs(cx, halt, b, names, x, mut room, s.pair.to_u64(), s.row.to_u64(), end, mid)
+                    if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+                }
+            }
         }
-        if room.pair.len() < MAX_PAIRS && i + 1 < n { continue }
+        if room.pair.len() == 0 || (room.pair.len() < MAX_PAIRS && i + 1 < n) { continue }
         if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
-        w.pass_pairs(cx, halt, b, names, x, mut room, s.pair.to_u64(), s.row.to_u64(), end)
+        w.pass_pairs(cx, halt, b, names, x, mut room, s.pair.to_u64(), s.row.to_u64(), end, mid)
+        if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
     }
 }
 
 /// The same for the lists of one column alone, whose rows are written where the instructions after it read them.
-priv fn Worker.spread_alone(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, t: Tree, tree: u64, part: u64, mut room: PairRoom, n: u64, end: u64) {
+priv fn Worker.spread_alone(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, t: Tree, tree: u64, part: u64, mut room: PairRoom, n: u64, end: u64, mid: Option<view MidBatch>) {
     let (pr, rr): (u64, u64) = (s.pair.to_u64(), s.row.to_u64())
     let at: Vec<i64> = w.regs[s.lists[0].0.to_u64()].vals[0..n].to_vec()
     let live: view Vec<u32> = x.live
@@ -268,7 +362,8 @@ priv fn Worker.spread_alone(mut w: Worker, cx: Context, halt: std.sync.Atomic<bo
         w.regs[rr].vals = move row
         next = then
         if k == 0 { break }
-        w.pass_rows(cx, halt, b, names, x, room.saved, pr, end, k)
+        w.pass_rows(cx, halt, b, names, x, room.saved, pr, end, k, mid)
+        if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
     }
     for i in 0..live.len() { std.mem.swap<Reg>(mut room.saved[i], mut w.regs[live[i].to_u64()]) }
 }
@@ -313,7 +408,7 @@ priv fn lay_elements(lists: scan.Slots, at: [i64], next: (u64, u64), keep: bool,
 
 /// The same for the bits of numbers.
 @overflow(wrap)
-priv fn Worker.spread_bits(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, mut room: PairRoom, n: u64, end: u64) {
+priv fn Worker.spread_bits(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, mut room: PairRoom, n: u64, end: u64, mid: Option<view MidBatch>) {
     let r: u64 = s.lists[0].0.to_u64()
     for i in 0..n {
         if w.error is .Some(_) { return }
@@ -325,15 +420,17 @@ priv fn Worker.spread_bits(mut w: Worker, cx: Context, halt: std.sync.Atomic<boo
         }
         if room.pair.len() < MAX_PAIRS && i + 1 < n { continue }
         if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
-        w.pass_pairs(cx, halt, b, names, x, mut room, s.pair.to_u64(), s.row.to_u64(), end)
+        w.pass_pairs(cx, halt, b, names, x, mut room, s.pair.to_u64(), s.row.to_u64(), end, mid)
+        if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
     }
 }
 
-/// Adds the numbers of `have` elements from `from` on, and -1 for each missing from `most`.
+/// Adds `take` element numbers starting at offset `done` of a list with `have` elements from `from` on, and -1 past `have`.
 @overflow(wrap)
-priv fn push_span(from: i64, have: i64, most: i64, mut out: Vec<i64>) {
-    for e in 0..have { out.push(from + e) }
-    for _ in have..most { out.push(-1) }
+priv fn push_span_part(from: i64, have: i64, done: i64, take: i64, mut out: Vec<i64>) {
+    let kept: i64 = std.num.clamp(have - done, 0, take)
+    for e in 0..kept { out.push(from + done + e) }
+    for _ in kept..take { out.push(-1) }
 }
 
 /// Whether a value of type `t` takes two words in a list or struct.
@@ -361,6 +458,11 @@ pub fn Worker.has_list(w: Worker, r: u32, from: Names, i: u64) -> bool {
 /// Adds the `n` elements of `b`, a list of the type `shape`, to column `c`.
 pub fn Worker.spread_list(mut w: Worker, s: Spread, k: u64, c: u64, shape: [tabular.Part], b: [u8], n: u64) {
     let at: u64 = 4
+    w.spread_list_part(s, k, c, shape, b, mut at, n)
+}
+
+/// Adds `n` elements of `b`, a list of the type `shape`, starting at byte offset `at`, to column `c`.
+pub fn Worker.spread_list_part(mut w: Worker, s: Spread, k: u64, c: u64, shape: [tabular.Part], b: [u8], mut at: u64, n: u64) {
     for _ in 0..n {
         let out: Vec<u8> = std.mem.replace<Vec<u8>>(mut w.buf, [])
         out.clear()

@@ -80,8 +80,8 @@ priv fn damage(mut s: u64, mut f: Vec<u8>) {
 }
 
 test "frames of std decode to what was compressed" {
-    let room = Room.new()
     verify.property(.{ name: "zstd.round_trip", seed: 41, trials: 400 }) { mut t =>
+        let room = Room.new()
         let plain: Vec<u8> = draw_bytes(mut t)
         let frame: Vec<u8> = std.compress.zstd.compress(plain)
         let out: Vec<u8> = Vec.filled<u8>(plain.len(), 7)
@@ -90,9 +90,10 @@ test "frames of std decode to what was compressed" {
 }
 
 test "both decoders agree on damaged frames, several frames and too little room" {
-    let room = Room.new()
-    let good: u64 = 0
     verify.property(.{ name: "zstd.damaged", seed: 43, trials: 400 }) { mut t =>
+        // Replay includes the whole sequence that shares the decoder tables.
+        let room = Room.new()
+        let good: u64 = 0
         let plain: Vec<u8> = draw_bytes(mut t)
         let frame: Vec<u8> = std.compress.zstd.compress(plain)
         let s: u64 = t.draw<u64>() | 1
@@ -100,12 +101,14 @@ test "both decoders agree on damaged frames, several frames and too little room"
         for k in 0..4u64 {
             let bad: Vec<u8> = frame.clone()
             if k > 0 { damage(mut s, mut bad) } else { bad.append_copy(frame) }
-            let most: u64 = if t.pick(3) == 0 { t.pick(plain.len() * 2 + 1) } else { plain.len() * 2 }
+            let most: u64 = if k > 0 && t.pick(3) == 0 { t.pick(plain.len() * 2 + 1) } else { plain.len() * 2 }
             if !agree(bad, most, mut room, mut good) { same = false }
+            if k == 0 && good == 0 { return false }
         }
-        same
+        // Even after a failure, reusing the same room for an intact frame must still give the original bytes.
+        let out: Vec<u8> = Vec.filled<u8>(plain.len(), 7)
+        same && (try decompress(frame, mut room, mut out.slice_mut(0, plain.len()))) is .Ok(n) && n == plain.len() && out == plain
     }
-    assert good > 100
 }
 
 test "both decoders agree on frames of libzstd" {
@@ -123,6 +126,116 @@ test "both decoders agree on frames of libzstd" {
         }
     }
     assert good > 200
+}
+
+test "long-sequence blocks with overlapping, far and repeat matches agree with std" {
+    // URL-like records with long literals (>32 B), long matches (32..200 B), short overlapping
+    // matches (distances 1..15 and 16..63), and repeat offsets, exercising `run_fast_long` plus
+    // damaged variants and tight output buffers.
+    let room = Room.new()
+    let plain: Vec<u8> = []
+    let hosts: [str; 4] = [
+        "https://news.example.com/articles/2026/12/27/performance-analysis-on-arm64/",
+        "https://shop.example.org/catalog/electronics/storage/nvme-ssd-2tb-gen5?ref=",
+        "https://docs.example.net/reference/database/parquet/zstandard-sequences#s=",
+        "https://static.example.io/assets/bundles/v20261227/app-chunk-0123456789ab/",
+    ]
+    let s: u64 = 0x1234_5678_9abc_def1
+    for i in 0..900u64 {
+        let r: u64 = step_of(mut s)
+        plain.push_bytes(std.bytes.of_str(hosts[r % 4]))
+        // Mix long literals (>32 B) with periodic short-distance runs (1..31 B) and long matches.
+        if i % 7 == 0 {
+            let period: u64 = 1 + (r >> 8) % 35
+            let pat: Vec<u8> = []
+            for k in 0..period { pat.push((65 + (step_of(mut s) % 26)).to_u8()) }
+            for k in 0..(40 + (r >> 16) % 140) { plain.push(pat[k % period]) }
+        } else {
+            let extra: u64 = 10 + (r >> 12) % 48
+            for _ in 0..extra { plain.push((97 + (step_of(mut s) % 26)).to_u8()) }
+        }
+        plain.push(10u8)
+    }
+    let frame: Vec<u8> = std.compress.zstd.compress(plain)
+    let good: u64 = 0
+    assert agree(frame, plain.len(), mut room, mut good)
+    assert agree(frame, plain.len() + 256, mut room, mut good)
+    assert agree(frame, plain.len() - 1, mut room, mut good)
+    for _ in 0..400 {
+        let bad: Vec<u8> = frame.clone()
+        damage(mut s, mut bad)
+        assert agree(bad, plain.len(), mut room, mut good)
+    }
+    assert good > 0
+}
+
+test "streaming Frame.open/step/finish matches decompress on multi-block, multi-frame, and damaged inputs" {
+    let room = Room.new()
+    // Build a >300 KiB multi-block payload (3+ ZSTD blocks of 128 KiB).
+    let plain: Vec<u8> = []
+    let s: u64 = 0xfeed_face_1234_5679
+    for i in 0..4_800u64 {
+        let r: u64 = step_of(mut s)
+        plain.push_bytes(std.bytes.of_str("https://example.org/p/${i % 37}/item/"))
+        for _ in 0..(20 + (r % 40)) { plain.push((97 + (step_of(mut s) % 26)).to_u8()) }
+        plain.push(10u8)
+    }
+    assert plain.len() > 300_000
+    let frame: Vec<u8> = std.compress.zstd.compress(plain)
+    // Stream in 40 KiB increments and verify exact output + canary guards.
+    let out: Vec<u8> = Vec.filled<u8>(plain.len() + 64, 0x5a)
+    let f: Frame = Frame.open(frame, plain.len(), mut room)?
+    assert !f.is_done()
+    let want: u64 = 40_000
+    let dec: u64 = 0
+    while want < plain.len() {
+        dec = f.step(frame, mut room, mut out.slice_mut(32, 32 + plain.len()), want)?
+        assert dec >= want || f.is_done()
+        want += 40_000
+    }
+    dec = f.finish(frame, mut room, mut out.slice_mut(32, 32 + plain.len()))?
+    assert dec == plain.len() && f.is_done()
+    assert out[32..32 + plain.len()] == plain
+    for i in 0..32u64 { assert out[i] == 0x5a && out[32 + plain.len() + i] == 0x5a }
+
+    // Libzstd frames (with checksums and multi-block runs) + concatenated two-frame input.
+    for text in FRAMES {
+        let raw: Vec<u8> = from_hex(text)
+        let ref_bytes: Vec<u8> = std.compress.zstd.decompress(raw, 1 << 20)?
+        let buf: Vec<u8> = Vec.filled<u8>(ref_bytes.len(), 0)
+        let sf: Frame = Frame.open(raw, ref_bytes.len(), mut room)?
+        let _ = sf.step(raw, mut room, mut buf.slice_mut(0, ref_bytes.len()), ref_bytes.len() / 2)?
+        let got: u64 = sf.finish(raw, mut room, mut buf.slice_mut(0, ref_bytes.len()))?
+        assert got == ref_bytes.len() && sf.is_done() && buf == ref_bytes
+    }
+    let two: Vec<u8> = frame.clone()
+    two.append_copy(frame)
+    let out2: Vec<u8> = Vec.filled<u8>(plain.len() * 2, 0)
+    let f2: Frame = Frame.open(two, plain.len() * 2, mut room)?
+    let n2: u64 = f2.finish(two, mut room, mut out2.slice_mut(0, plain.len() * 2))?
+    assert n2 == plain.len() * 2 && out2[0..plain.len()] == plain && out2[plain.len()..plain.len() * 2] == plain
+
+    // Truncated and damaged frames must fail cleanly in open/step/finish.
+    assert (try Frame.open([], 64, mut room)) is .Err(_)
+    for cut in [1u64, 4, 8, frame.len() / 2, frame.len() - 1] {
+        let trunc: Vec<u8> = frame[0..cut].to_vec()
+        let tbuf: Vec<u8> = Vec.filled<u8>(plain.len(), 0)
+        let res: Result<u64, Error> = try {
+            let tf: Frame = Frame.open(trunc, plain.len(), mut room)?
+            tf.finish(trunc, mut room, mut tbuf.slice_mut(0, plain.len()))?
+        }
+        assert res is .Err(_)
+    }
+    // Checksum mismatch on libzstd frame[1] (which carries a 4-byte content checksum).
+    let ck_bad: Vec<u8> = from_hex(FRAMES[1])
+    let last_idx: u64 = ck_bad.len() - 1
+    ck_bad[last_idx] = ck_bad[last_idx] ^ 1u8
+    let ck_buf: Vec<u8> = Vec.filled<u8>(65_536, 0)
+    let ck_res: Result<u64, Error> = try {
+        let cf: Frame = Frame.open(ck_bad, ck_buf.len(), mut room)?
+        cf.finish(ck_bad, mut room, mut ck_buf.slice_mut(0, ck_buf.len()))?
+    }
+    assert ck_res is .Err(.ChecksumMismatch)
 }
 
 /// Frames of libzstd 1.5, which takes liberties that `std.compress.zstd` doesn't.

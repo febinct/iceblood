@@ -1,7 +1,8 @@
-"""local_parquet.py SUITE DATA_DIR REFERENCE_DB NAME=ENGINE:PATH..: latency of iceblood, Quixote, blood_sql and DuckDB over the same local Parquet files.
+"""local_parquet.py SUITE DATA_DIR REFERENCE_DB NAME=ENGINE:PATH..: latency of iceblood, Quixote, blood_sql, ZeroDuck, Lakeserve, Pivot and DuckDB over the same local Parquet files.
 
 For engines without object store or Iceberg support. DATA_DIR has one directory of Parquet files per table, REFERENCE_DB is a DuckDB database with
-the same tables, whose results are the reference. ENGINE is `iceblood` (PATH is the binary, with extra arguments after spaces), `blood_sql` (PATH is its shell), or `quixote` or
+the same tables, whose results are the reference. ENGINE is `iceblood` (PATH is the binary, with extra arguments after spaces), `blood_sql` (PATH is its shell), `zeroduck` (PATH is its packed SQL reader, on Linux ARM64), `lakeserve` (PATH is the
+binary, followed by settings such as LAKESERVE_PARQUET__DECOMPRESSED_PAGES__ENABLED=false), `pivot` (PATH is the binary, for Linux, followed by settings), or `quixote` or
 `duckdb` (PATH is a Python interpreter that has the package). This script's own interpreter needs duckdb.
 
 The queries are DuckDB's texts of SUITE, or with --sql the files DIR/q*.sql. A file of the same name in DIR/ENGINE replaces one for an engine
@@ -11,9 +12,26 @@ Every measurement is a new process that creates views over the tables a query re
 run, Warm the fastest of the rest, both without process startup and view creation in every engine. Files stay in the OS page cache. Engine order
 is random. Modules are imported before the clock starts, and a run that imports one fails. Results are fetched as Arrow (Quixote, DuckDB) or printed as CSV (iceblood). blood_sql's clock stops when the
 result is complete in memory, before it is printed, and it prints only the first run. It gets no
-memory limit, as in its author's benchmarks: with one it keeps less freed memory between runs. Writes every sample to --out as JSON lines."""
+memory limit, as in its author's benchmarks: with one it keeps less freed memory between runs.
+
+ZeroDuck runs one statement per process, so its time is that of the whole process, startup and output included, and every run is a new one. It always
+uses eight workers and has no memory setting. Its only table is `t`, bound to files on the command line, and it compares dates with day numbers:
+`zeroduck_text` changes both in the query text and nothing else. Queries it rejects are shown as failed.
+
+Lakeserve is a server: `lakeserve start` in an empty directory, queried over Spark Connect as in its authors' benchmarks, which needs
+`pyspark[connect]` in this script's interpreter. Its times include the request and the result as an Arrow table. It keeps decompressed pages between
+runs, unless PATH is followed by LAKESERVE_PARQUET__DECOMPRESSED_PAGES__ENABLED=false. It may not reuse results or the hash tables of joins
+(`lakeserve.reuse.enabled = false`), nor remember which rows a filter kept in an earlier run (`parquet.condition_cache_size_limit = 0`), and one query may use all of the memory. Spark SQL takes names in backticks: `spark_text` changes that and
+nothing else. A query with other differences needs its own text in DIR/lakeserve.
+
+Pivot is a server too: `pivot server` with the configuration of its authors' ClickBench entry, asked over one connection of psql, whose \\timing
+is the time, as there. Its tables are declared with the files' own types and adopt them in place (with_pre_existing_parquets), without a load. It
+writes a log beside the files it adopts, so it gets hard links to them. It needs io_uring, which Docker's default seccomp
+profile blocks. It keeps compressed and
+decompressed pages between runs within --memory; PIVOT_DECOMPRESSED_CACHE=false after PATH turns off the latter. Writes every sample to --out as JSON lines."""
 import argparse
 import csv
+import datetime
 import glob
 import io
 import json
@@ -22,12 +40,16 @@ import multiprocessing
 import os
 import random
 import re
+import shutil
 import signal
 import statistics
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.append(sys.path.pop(0))  # concurrent.py in this directory would hide the standard library's from pandas and PySpark.
 
 import duckdb
 
@@ -60,11 +82,22 @@ print(json.dumps({'times': times, 'rows': [[None if v is None else str(v) for v 
 """
 
 
-KINDS = ("iceblood", "quixote", "duckdb", "blood_sql")
+KINDS = ("iceblood", "quixote", "duckdb", "blood_sql", "zeroduck", "lakeserve", "pivot")
+
+
+def zeroduck_text(query, table):
+    """The query over ZeroDuck's table `t`, with days since 1970 for date literals."""
+    days = lambda m: str((datetime.date.fromisoformat(m[1]) - datetime.date(1970, 1, 1)).days)
+    return re.sub(r"(?:\bDATE\s*)?'(\d{4}-\d\d-\d\d)'", days, re.sub(rf"\bFROM\s+{table}\b", "FROM t", query, flags=re.I), flags=re.I)
+
+
+def spark_text(query):
+    """The query with names in backticks instead of double quotes, which are strings in Spark SQL."""
+    return "".join(part if k % 2 else part.replace('"', "`") for k, part in enumerate(re.split(r"('(?:[^']|'')*')", query)))
 
 
 def same(a, b):
-    a, b = (re.sub(r"^(\d{4}-\d\d-\d\d)T", r"\1 ", v or "") for v in (a, b))
+    a, b = (re.sub(r"^(\d{4}-\d\d-\d\d)T", r"\1 ", re.sub(r"(\d\d:\d\d:\d\d)(\+00:00|Z)$", r"\1", v or "")) for v in (a, b))
     if a == b:
         return True
     try:
@@ -96,7 +129,7 @@ ap.add_argument("data")
 ap.add_argument("reference")
 ap.add_argument("engines", nargs="+", metavar="NAME=ENGINE:PATH")
 ap.add_argument("--extension", help="path of the suite's DuckDB extension, for the query texts")
-ap.add_argument("--commit", action="append", default=[], metavar="NAME=COMMIT", help="the source of a program whose --version doesn't say it, such as blood_sql")
+ap.add_argument("--commit", action="append", default=[], metavar="NAME=COMMIT", help="the source of a program whose --version doesn't say it, such as blood_sql or ZeroDuck")
 ap.add_argument("--sql", metavar="DIR", help="query texts, instead of the extension's")
 ap.add_argument("--threads", type=int, default=4)
 ap.add_argument("--memory", type=int, default=8, help="GiB")
@@ -177,6 +210,152 @@ for f in glob.glob(f"{a.data}/*/*.parquet"):  # Into the page cache.
             pass
 
 
+if any(kind == "pivot" for kind, _ in engines.values()):
+    # Pivot's hard links, on the file system of the data. Made once: a link changes a file's ctime, and iceblood doesn't cache files that
+    # changed in the last two seconds.
+    links = tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(a.data)))
+    for t in tables:
+        os.mkdir(f"{links.name}/{t}")
+        for f in glob.glob(f"{a.data}/{t}/*.parquet"):
+            os.link(f, f"{links.name}/{t}/{os.path.basename(f)}")
+    time.sleep(3)
+
+
+def process(command, env, given=""):
+    """Runs a command to its end: its time and memory, or its error, and what it printed."""
+    with tempfile.TemporaryFile("w+") as stdin, tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+        stdin.write(given)
+        stdin.seek(0)
+        t = time.perf_counter()
+        p = subprocess.Popen(command, stdin=stdin, stdout=out, stderr=err, start_new_session=True, env=env)
+        signal.signal(signal.SIGALRM, lambda *_: os.killpg(p.pid, signal.SIGKILL))
+        signal.alarm(a.timeout)
+        _, status, use = os.wait4(p.pid, 0)
+        wall = time.perf_counter() - t
+        signal.alarm(0)
+        p.returncode = os.waitstatus_to_exitcode(status)
+        out.seek(0), err.seek(0)
+        text, bad = out.read(), err.read()
+    r = {"wall": wall, "cpu": use.ru_utime + use.ru_stime, "rss": use.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1024)}
+    if p.returncode:
+        r["error"] = f"timeout after {a.timeout} s" if p.returncode == -9 and wall >= a.timeout - 1 else f"exit {p.returncode}: {(bad.strip() or text.strip())[-300:]}"
+    return r, text, bad
+
+
+def stop(p):
+    """Ends a server: its time and memory, which are unknown if it had ended by itself and `poll` has waited for it."""
+    if p.poll() is not None:
+        return {"cpu": 0, "rss": 0}
+    p.terminate()
+    _, status, use = os.wait4(p.pid, 0)
+    p.returncode = os.waitstatus_to_exitcode(status)
+    return {"cpu": use.ru_utime + use.ru_stime, "rss": use.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1024)}
+
+
+def ask_spark(address, views, query):
+    """The times of --repeat runs of the query, and its rows."""
+    from pyspark.sql import SparkSession
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import SQL
+
+    spark = SparkSession.builder.remote(f"sc://{address}").create()
+    run = lambda sql: DataFrame(SQL(sql), spark).toArrow()  # spark.sql() would send a statement twice.
+    try:
+        run("SELECT 1 AS one")  # Python and gRPC load what they need for a first result.
+        for v in ["SET spark.sql.session.timeZone = UTC", *views]:
+            spark.sql(v).collect()
+        times = []
+        for _ in range(a.repeat):
+            t = time.perf_counter()
+            got = run(query)
+            times.append(time.perf_counter() - t)
+    except Exception as e:  # PySpark has a class for each kind of error, which may not pickle.
+        raise RuntimeError(str(e)[-300:]) from None
+    return times, [[None if v is None else str(v) for v in row.values()] for row in got.rename_columns([str(i) for i in range(got.num_columns)]).to_pylist()]
+
+
+def lakeserve(path, views, query, env):
+    """Starts a server and asks it the query, from a process of its own: PySpark leaves threads behind that a later fork would wait for."""
+    program, *settings = path.split()
+    with socket.socket() as one, socket.socket() as two, socket.socket() as three:
+        for s in (one, two, three):
+            s.bind(("127.0.0.1", 0))
+        address, http, postgres = (f"127.0.0.1:{s.getsockname()[1]}" for s in (one, two, three))
+    env |= {"LAKESERVE_MEMORY__LIMIT": str(a.memory << 30), "LAKESERVE_MEMORY__FRACTION": "1", "LAKESERVE_MEMORY__QUERY_FRACTION": "1",
+            "LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_PARQUET__CONDITION_CACHE_SIZE_LIMIT": "0",
+            "LAKESERVE_EXECUTION__DEFAULT_PARALLELISM": str(a.threads)}
+    env |= dict(x.split("=", 1) for x in settings)
+    start = time.perf_counter()
+    with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile("w+") as log:
+        p = subprocess.Popen([program, "start", "--data-dir", home, "--address", address, "--http-address", http, "--pg-address", postgres],
+                             stdout=log, stderr=log, start_new_session=True, env=env)
+        times, rows, error = [], None, None
+        try:
+            while True:
+                with socket.socket() as probe:
+                    if probe.connect_ex(("127.0.0.1", int(address.split(":")[1]))) == 0:
+                        break
+                if p.poll() is not None or time.perf_counter() - start > 30:
+                    log.seek(0)
+                    raise RuntimeError("the server didn't start: " + log.read()[-300:])
+                time.sleep(0.02)
+            with multiprocessing.get_context("fork").Pool(1) as pool:
+                times, rows = pool.apply_async(ask_spark, (address, views, query)).get(a.timeout)
+        except multiprocessing.TimeoutError:
+            error = f"timeout after {a.timeout} s"
+        except RuntimeError as e:
+            error = str(e)
+        used = stop(p)
+    r = {"wall": time.perf_counter() - start} | used
+    return r | ({"error": error} if error else {"times": times, "rows": rows})
+
+
+def pivot_tables(names, links):
+    """The statements that declare tables over the files in `links`, with the types DuckDB finds in them."""
+    columns = lambda t: duckdb.execute(f"DESCRIBE SELECT * FROM read_parquet('{os.path.abspath(a.data)}/{t}/*.parquet')").fetchall()
+    return [f"CREATE TABLE {t} ({', '.join(f'{c[0]} {c[1]}' for c in columns(t))}) WITH (with_pre_existing_parquets = '{links}/{t}')" for t in names]
+
+
+def pivot(path, names, query, env):
+    """Starts a server, declares the tables and asks the query --repeat times over one connection."""
+    program, *settings = path.split()
+    env |= dict(x.split("=", 1) for x in settings)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    start = time.perf_counter()
+    with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile("w+") as log:
+        for t in names:  # The log of the server before.
+            for x in os.listdir(f"{links.name}/{t}"):
+                if not x.endswith(".parquet"):
+                    shutil.rmtree(f"{links.name}/{t}/{x}")
+        with open(f"{home}/config.yaml", "w") as f:
+            f.write(f"memory: {a.memory}g\nworkers: {a.threads}\nserver:\n  bind: 127.0.0.1:{port}\n"
+                    f"datastores:\n  default:\n    kind: pivot\n    location: {home}/catalog\n    default: true\n    compact: false\n")
+        os.mkdir(f"{home}/catalog")
+        p = subprocess.Popen([program, "server", "--config", f"{home}/config.yaml"], stdout=log, stderr=log, start_new_session=True, env=env)
+        psql = ["psql", "-X", "-q", "-h", "127.0.0.1", "-p", str(port), "-U", "pivot", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "--csv", "-P", "null=NULL"]
+        result = {}
+        try:
+            while subprocess.run([*psql, "-c", "SELECT 1"], capture_output=True).returncode:
+                if p.poll() is not None or time.perf_counter() - start > 60:
+                    log.seek(0)
+                    raise RuntimeError("the server didn't start: " + log.read()[-300:])
+                time.sleep(0.02)
+            made, text, bad = process([*psql, *(x for v in apart(pivot_tables, names, links.name) for x in ("-c", v))], env)
+            if "error" not in made:
+                made, text, bad = process([*psql, "-c", "\\timing", *["-c", query] * a.repeat], env)
+            if "error" in made:
+                raise RuntimeError(made["error"])
+            runs = re.split(r"^Time: ([\d.]+) ms.*\n", text, flags=re.M)
+            result = {"times": [float(x) / 1e3 for x in runs[1::2]],
+                      "rows": [[None if v == "NULL" else v for v in row] for row in csv.reader(io.StringIO(runs[0]))][1:]}
+        except RuntimeError as e:
+            result = {"error": str(e)}
+        used = stop(p)
+    return {"wall": time.perf_counter() - start} | used | result
+
+
 def measure(name, query):
     kind, path = engines[name]
     query = query[kind]
@@ -186,7 +365,24 @@ def measure(name, query):
     if kind == "blood_sql":
         views = [f"CREATE EXTERNAL TABLE {t} STORED AS PARQUET LOCATION '{os.path.abspath(a.data)}/{t}/'" for t in used]
         env["BLOOD_THREADS"] = str(a.threads)
-    with tempfile.NamedTemporaryFile("w", suffix=".sql") as f, tempfile.TemporaryFile("w+") as given, tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+    if kind == "lakeserve":
+        return lakeserve(path, [f"CREATE TEMPORARY VIEW {t} AS SELECT * FROM read_parquet('{os.path.abspath(a.data)}/{t}/*.parquet')" for t in used], spark_text(query), env)
+    if kind == "pivot":
+        return pivot(path, used, query, env)
+    if kind == "zeroduck":
+        if len(used) != 1:
+            return {"wall": 0, "cpu": 0, "rss": 0, "error": f"reads one table, the query has {len(used)}"}
+        files = sorted(glob.glob(f"{os.path.abspath(a.data)}/{used[0]}/*.parquet"))
+        runs = []
+        for _ in range(a.repeat):
+            r, text, bad = process(path.split() + ["--sql", zeroduck_text(query, used[0]), "", ""] + files, env)
+            runs.append(r)
+            if "error" in r:
+                return r
+        rows = [[None if v == "NULL" else v for v in row] for row in csv.reader(io.StringIO(text))]
+        return {"wall": sum(r["wall"] for r in runs), "cpu": sum(r["cpu"] for r in runs), "rss": max(r["rss"] for r in runs), "times": [r["wall"] for r in runs], "rows": rows}
+    with tempfile.NamedTemporaryFile("w", suffix=".sql") as f:
+        given = ""
         if kind in ("iceblood", "blood_sql"):
             f.write(";\n".join(views + [query]) + ";\n")
             f.flush()
@@ -196,21 +392,10 @@ def measure(name, query):
             command = path.split() + ["--no-init", "--workers", str(a.threads), "--memory", str(a.memory * 1024), "--repeat", str(a.repeat), "--file", f.name]
         else:
             command = [path, "-c", HOST]
-            json.dump({"engine": kind, "threads": a.threads, "memory": a.memory, "repeat": a.repeat, "views": views, "query": query}, given)
-            given.seek(0)
-        t = time.perf_counter()
-        p = subprocess.Popen(command, stdin=given, stdout=out, stderr=err, start_new_session=True, env=env)
-        signal.signal(signal.SIGALRM, lambda *_: os.killpg(p.pid, signal.SIGKILL))
-        signal.alarm(a.timeout)
-        _, status, use = os.wait4(p.pid, 0)
-        signal.alarm(0)
-        wall = time.perf_counter() - t
-        p.returncode = os.waitstatus_to_exitcode(status)
-        out.seek(0), err.seek(0)
-        text, bad = out.read(), err.read()
-    r = {"wall": wall, "cpu": use.ru_utime + use.ru_stime, "rss": use.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1024)}
-    if p.returncode:
-        return r | {"error": f"timeout after {a.timeout} s" if p.returncode == -9 and wall >= a.timeout - 1 else f"exit {p.returncode}: {(bad.strip() or text.strip())[-300:]}"}
+            given = json.dumps({"engine": kind, "threads": a.threads, "memory": a.memory, "repeat": a.repeat, "views": views, "query": query})
+        r, text, bad = process(command, env, given)
+    if "error" in r:
+        return r
     if kind == "iceblood":
         times = [int(x) / 1e6 for x in re.findall(r"^time_us=(\d+)$", text + "\n" + bad, re.M)][-a.repeat:]
         body = re.sub(r"^time_us=\d+\n", "", text, flags=re.M).split("Success\n")[-1]
@@ -224,10 +409,10 @@ def measure(name, query):
     return r | {"times": times, "rows": rows}
 
 
-used = {n: versions.program(path) if kind in ("iceblood", "blood_sql") else versions.package(path, {"quixote": "quixote-engine"}.get(kind, kind)) for n, (kind, path) in engines.items()}
+used = {n: "ZeroDuck" if kind == "zeroduck" else versions.program(path) if kind in ("iceblood", "blood_sql", "lakeserve", "pivot") else versions.package(path, {"quixote": "quixote-engine"}.get(kind, kind)) for n, (kind, path) in engines.items()}
 for name, commit in (x.split("=", 1) for x in a.commit):
     used[name] += f" ({commit})"
-if missing := [n for n, (kind, _) in engines.items() if kind == "blood_sql" and "(" not in used[n]]:
+if missing := [n for n, (kind, _) in engines.items() if kind in ("blood_sql", "zeroduck") and "(" not in used[n]]:
     raise SystemExit(f"--commit is missing for {', '.join(missing)}")
 print(versions.line(used) + "\n")
 samples = {}

@@ -1,0 +1,501 @@
+/// Tests for chunked lowering, register reuse, and constant-on-demand filling in wide OR, AND, and CASE expressions.
+namespace exec
+
+/// Counts allocated (non-empty) registers in `w`.
+priv fn allocated_regs(w: Worker) -> u64 {
+    let n: u64 = 0
+    for r in w.regs { if r.vals.len() > 0 { n += 1 } }
+    n
+}
+
+/// Builds a table with columns `(1: id, 2: k, 3: i, 4: x, 5: s, 6: d)` where `k` and `i` have periodic nulls.
+priv fn wide_table(mut cx: Context, n_rows: u64) -> u64 {
+    let ids: Vec<i64> = []
+    let ks: Vec<i64> = []
+    let is_: Vec<i64> = []
+    let xs: Vec<i64> = []
+    let ss: Vec<i64> = []
+    let ds: Vec<i64> = []
+    let k_valid: Vec<u64> = Vec.filled<u64>(n_rows / 64 + 1, 0)
+    let i_valid: Vec<u64> = Vec.filled<u64>(n_rows / 64 + 1, 0)
+    let dict: parquet.StrTable = parquet.StrTable.new()
+    for r in 0..n_rows {
+        let ri: i64 = r.to_i64()
+        ids.push(ri)
+        let k_null: bool = r % 11 == 0
+        let i_null: bool = r % 13 == 0
+        if !k_null { k_valid[r >> 6] = k_valid[r >> 6] | (1u64 << (r & 63)) }
+        if !i_null { i_valid[r >> 6] = i_valid[r >> 6] | (1u64 << (r & 63)) }
+        ks.push(if k_null { 0 } else { ri % 1200 })
+        is_.push(if i_null { 0 } else { ri % 100 })
+        xs.push(if r % 7 == 0 { 0 } else { (ri % 9) + 1 })
+        let label: str = if r % 7 == 0 { "bad" } else { "${(ri % 9) + 1}" }
+        ss.push(dict.intern(std.bytes.of_str(label)).to_i64())
+        ds.push(unreal(ri.to_f64() * 0.5))
+    }
+    let d_id: u64 = cx.add_dict(move dict)
+    let cols: Vec<Col> = [
+        Col { typ: .Int, vals: move ids, high: [], nulls: false, valid: [], dict: 0 },
+        Col { typ: .Int, vals: move ks, high: [], nulls: true, valid: move k_valid, dict: 0 },
+        Col { typ: .Int, vals: move is_, high: [], nulls: true, valid: move i_valid, dict: 0 },
+        Col { typ: .Int, vals: move xs, high: [], nulls: false, valid: [], dict: 0 },
+        Col { typ: .Text, vals: move ss, high: [], nulls: false, valid: [], dict: d_id },
+        Col { typ: .Double, vals: move ds, high: [], nulls: false, valid: [], dict: 0 },
+    ]
+    cx.add(Rows { n: n_rows, cols: move cols }, [1, 2, 3, 4, 5, 6])
+}
+
+/// Evaluates `operands` joined by `op` in groups of 50 computed first and combined in a second step.
+priv fn run_grouped_50(mut cx: Context, tbl: u64, op: Op, operands: Vec<Ex>, as_filter: bool) -> Vec<str>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
+{
+    let items: Vec<(u64, Ex)> = []
+    let group_cols: Vec<Ex> = []
+    let lo: u64 = 0
+    let gid: u64 = 100
+    while lo < operands.len() {
+        let hi: u64 = std.num.min(lo + 50, operands.len())
+        let piece: Vec<Ex> = operands[lo..hi].to_vec()
+        let e: Ex = if piece.len() == 1 { piece[0].clone() } else { Ex { op: op, typ: .Bool, args: move piece } }
+        items.push((gid, move e))
+        group_cols.push(Ex.col(gid, .Bool))
+        gid += 1
+        lo = hi
+    }
+    let combined: Ex = if group_cols.len() == 1 { group_cols[0].clone() } else { Ex { op: op, typ: .Bool, args: move group_cols } }
+    let steps: Vec<Step> = [.Compute { items: move items }]
+    let finish_ids: Vec<u64> = if as_filter {
+        steps.push(.Filter { all: [move combined] })
+        [1]
+    } else {
+        steps.push(.Compute { items: [(999, move combined)] })
+        [1, 999]
+    }
+    let out: u64 = run_tables(mut cx, Pipeline { source: .Table { table: tbl }, steps: move steps, finish: .Collect { ids: finish_ids.clone() } })?
+    lines(cx, out, finish_ids)
+}
+
+test "wide OR and AND match conditions grouped in 50s with nulls" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(2)
+        let tbl: u64 = wide_table(mut cx, 600)
+        let col_k: Ex = Ex.col(2, .Int)
+        let col_i: Ex = Ex.col(3, .Int)
+        for n in [70u64, 200, 1000] {
+            let or_ops: Vec<Ex> = []
+            let and_ops: Vec<Ex> = []
+            for j in 0..n {
+                let c: i64 = j.to_i64()
+                if j % 29 == 5 {
+                    or_ops.push(Ex.eq(col_k.clone(), Ex.null(.Int)))
+                    and_ops.push(Ex.call2(.NotEq, .Bool, col_k.clone(), Ex.null(.Int)))
+                } else if j % 37 == 11 {
+                    or_ops.push(Ex.null(.Bool))
+                    and_ops.push(Ex.null(.Bool))
+                } else {
+                    let eq_k: Ex = Ex.eq(col_k.clone(), Ex.int(c))
+                    let gt_i: Ex = Ex.call2(.Less, .Bool, Ex.int(c % 90), col_i.clone())
+                    or_ops.push(Ex.call2(.And, .Bool, eq_k, gt_i))
+                    let ne_k: Ex = Ex.call2(.NotEq, .Bool, col_k.clone(), Ex.int(c * 2 + 1))
+                    let lt_i: Ex = Ex.call2(.Less, .Bool, col_i.clone(), Ex.int(95))
+                    and_ops.push(Ex.call2(.Or, .Bool, ne_k, lt_i))
+                }
+            }
+            let pairs: Vec<(Op, Vec<Ex>)> = [(Op.Or, move or_ops), (Op.And, move and_ops)]
+            for (op, ops) in move pairs {
+                let wide_ex: Ex = Ex { op: op, typ: .Bool, args: move ops }
+                for as_filter in [false, true] {
+                    let want: Vec<str> = run_grouped_50(mut cx, tbl, op, wide_ex.args, as_filter)?
+                    let steps: Vec<Step> = if as_filter {
+                        [.Filter { all: [wide_ex.clone()] }]
+                    } else {
+                        [.Compute { items: [(999, wide_ex.clone())] }]
+                    }
+                    let ids: Vec<u64> = if as_filter { [1] } else { [1, 999] }
+                    let out: u64 = run_tables(mut cx, Pipeline { source: .Table { table: tbl }, steps: move steps, finish: .Collect { ids: ids.clone() } })?
+                    assert lines(cx, out, ids) == want
+                }
+            }
+        }
+    }
+}
+
+/// Builds a one-row table `(1: k, 2: x, 3: s)` for error-hiding checks.
+priv fn one_row(mut cx: Context, k: Option<i64>, x: i64, s: str) -> u64 {
+    let dict: parquet.StrTable = parquet.StrTable.new()
+    let sid: i64 = dict.intern(std.bytes.of_str(s)).to_i64()
+    let d_id: u64 = cx.add_dict(move dict)
+    let k_col: Col = if k is .Some(v) {
+        Col { typ: .Int, vals: [v], high: [], nulls: false, valid: [], dict: 0 }
+    } else {
+        Col { typ: .Int, vals: [0], high: [], nulls: true, valid: [0u64], dict: 0 }
+    }
+    let cols: Vec<Col> = [
+        move k_col,
+        Col { typ: .Int, vals: [x], high: [], nulls: false, valid: [], dict: 0 },
+        Col { typ: .Text, vals: [sid], high: [], nulls: false, valid: [], dict: d_id },
+    ]
+    cx.add(Rows { n: 1, cols: move cols }, [1, 2, 3])
+}
+
+test "wide OR, AND, and CASE hide failures when another piece decides and report them otherwise" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(1)
+        let t_ok: u64 = one_row(mut cx, .Some(0), 0, "bad")
+        let t_miss: u64 = one_row(mut cx, .Some(-5), 0, "bad")
+        let t_null: u64 = one_row(mut cx, .None, 0, "bad")
+        let col_k: Ex = Ex.col(1, .Int)
+        let col_x: Ex = Ex.col(2, .Int)
+        let col_s: Ex = Ex.col(3, .Text)
+        let bad_div: Ex = Ex.call2(.Less, .Bool, Ex.int(0), Ex.call2(.IntDiv, .Int, Ex.int(1), col_x.clone()))
+        let bad_cast: Ex = Ex.call2(.Less, .Bool, Ex.int(0), Ex.call1(.Cast, .Int, col_s.clone()))
+
+        for n in [70u64, 200, 1000] {
+            for bad_op in [bad_div.clone(), bad_cast.clone()] {
+                // OR: deciding `k = 0` in first piece hides failure in last piece, and vice versa.
+                for fail_first in [false, true] {
+                    let args: Vec<Ex> = []
+                    for j in 0..n {
+                        if (!fail_first && j == n - 1) || (fail_first && j == 0) {
+                            args.push(bad_op.clone())
+                        } else if fail_first && j == n - 1 {
+                            args.push(Ex.eq(col_k.clone(), Ex.int(0)))
+                        } else {
+                            args.push(Ex.eq(col_k.clone(), Ex.int(j.to_i64())))
+                        }
+                    }
+                    let or_ex: Ex = Ex { op: .Or, typ: .Bool, args: move args }
+                    let kept: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t_ok }, steps: [.Filter { all: [or_ex.clone()] }], finish: .Collect { ids: [1] } })?
+                    assert cx.rows(kept) == 1
+                    assert (try run_tables(mut cx, Pipeline { source: .Table { table: t_miss }, steps: [.Filter { all: [or_ex.clone()] }], finish: .Collect { ids: [1] } })) is .Err(_)
+                    assert (try run_tables(mut cx, Pipeline { source: .Table { table: t_null }, steps: [.Filter { all: [or_ex.clone()] }], finish: .Collect { ids: [1] } })) is .Err(_)
+                }
+                // AND: false `k = 0` hides failure across pieces; NULL in piece 0 must NOT hide failure in last piece.
+                let and_args: Vec<Ex> = [Ex.eq(col_k.clone(), Ex.int(0))]
+                for j in 1..n - 1 { and_args.push(Ex.call2(.NotEq, .Bool, col_k.clone(), Ex.int(j.to_i64() + 10000))) }
+                and_args.push(bad_op.clone())
+                let and_ex: Ex = Ex { op: .And, typ: .Bool, args: move and_args }
+                // t_miss has k = -5, so `k = 0` is FALSE -> hides failure and drops the row.
+                let dropped: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t_miss }, steps: [.Filter { all: [and_ex.clone()] }], finish: .Collect { ids: [1] } })?
+                assert cx.rows(dropped) == 0
+                // t_ok has k = 0 -> all earlier arms are TRUE -> bad_op decides -> fails.
+                assert (try run_tables(mut cx, Pipeline { source: .Table { table: t_ok }, steps: [.Filter { all: [and_ex.clone()] }], finish: .Collect { ids: [1] } })) is .Err(_)
+                // t_null has k = NULL -> earlier arms are NULL (not FALSE) -> must still fail.
+                assert (try run_tables(mut cx, Pipeline { source: .Table { table: t_null }, steps: [.Filter { all: [and_ex.clone()] }], finish: .Collect { ids: [1] } })) is .Err(_)
+
+                // CASE: arm 0 (`x = 0`) in first piece hides failing condition in a later piece across a 32-arm border.
+                let case_args: Vec<Ex> = [Ex.eq(col_x.clone(), Ex.int(0)), Ex.int(77)]
+                for j in 1..n - 1 {
+                    case_args.push(Ex.eq(col_k.clone(), Ex.int(j.to_i64())))
+                    case_args.push(Ex.int(j.to_i64()))
+                }
+                case_args.push(bad_op.clone())
+                case_args.push(Ex.int(88))
+                case_args.push(Ex.int(99))
+                let case_ex: Ex = Ex { op: .Case, typ: .Int, args: move case_args }
+                let got_case: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t_ok }, steps: [.Compute { items: [(10, case_ex.clone())] }], finish: .Collect { ids: [10] } })?
+                assert lines(cx, got_case, [10]) == ["77"]
+
+                // CASE where no earlier arm matches row with x = 0 -> failing condition in later piece reports error.
+                let case_fail_args: Vec<Ex> = []
+                for j in 0..n - 1 {
+                    case_fail_args.push(Ex.eq(col_k.clone(), Ex.int(j.to_i64() + 10)))
+                    case_fail_args.push(Ex.int(j.to_i64()))
+                }
+                case_fail_args.push(bad_op.clone())
+                case_fail_args.push(Ex.int(88))
+                let case_fail: Ex = Ex { op: .Case, typ: .Int, args: move case_fail_args }
+                assert (try run_tables(mut cx, Pipeline { source: .Table { table: t_ok }, steps: [.Compute { items: [(10, case_fail)] }], finish: .Collect { ids: [10] } })) is .Err(_)
+            }
+        }
+    }
+}
+
+test "wide CASE handles ELSE, folding true in the middle, columns, wide decimals, doubles, and texts" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(1)
+        let tbl: u64 = wide_table(mut cx, 250)
+        let col_k: Ex = Ex.col(2, .Int)
+        let col_i: Ex = Ex.col(3, .Int)
+        let col_d: Ex = Ex.col(6, .Double)
+        let d2: Type = .Decimal { precision: 38, scale: 2 }
+        let huge_base: Wide = big("10000000000000000000000000")
+        let bad_val: Ex = Ex.call2(.IntDiv, .Int, Ex.int(1), Ex.int(0))
+
+        for n in [70u64, 200, 1000] {
+            // 1. Without ELSE and with ELSE.
+            let no_else: Vec<Ex> = []
+            let with_else: Vec<Ex> = []
+            for j in 0..n {
+                let c: Ex = Ex.eq(col_k.clone(), Ex.int(j.to_i64()))
+                let v: Ex = Ex.int(j.to_i64() * 3)
+                no_else.push(c.clone())
+                no_else.push(v.clone())
+                with_else.push(move c)
+                with_else.push(move v)
+            }
+            with_else.push(Ex.int(-1))
+            let t1: u64 = run_tables(mut cx, Pipeline {
+                source: .Table { table: tbl },
+                steps: [.Compute { items: [
+                    (10, Ex { op: .Case, typ: .Int, args: move no_else }),
+                    (11, Ex { op: .Case, typ: .Int, args: move with_else }),
+                ] }],
+                finish: .Collect { ids: [1, 2, 10, 11] },
+            })?
+            for r in 0..cx.rows(t1) {
+                let kv: Option<i64> = cx.value(t1, r, 2)
+                let matched: bool = if kv is .Some(v) { v >= 0 && v < n.to_i64() } else { false }
+                let want_no: str = if matched { "${(kv ?? 0) * 3}" } else { "NULL" }
+                let want_with: str = if matched { "${(kv ?? 0) * 3}" } else { "-1" }
+                assert cx.show(t1, r, 10) == want_no
+                assert cx.show(t1, r, 11) == want_with
+            }
+
+            // 2. Condition folding to true in the middle (syntactic and via OR true) drops later failing arm.
+            let mid: u64 = n / 2
+            for dynamic_true in [false, true] {
+                let args: Vec<Ex> = []
+                for j in 0..n {
+                    if j == mid {
+                        let cond_true: Ex = if dynamic_true { Ex.call2(.Or, .Bool, Ex.eq(col_k.clone(), Ex.int(0)), Ex.truth(true)) } else { Ex.truth(true) }
+                        args.push(move cond_true)
+                        args.push(Ex.int(9999))
+                    } else if j == n - 1 {
+                        args.push(Ex.eq(col_k.clone(), Ex.int(j.to_i64())))
+                        args.push(bad_val.clone())
+                    } else {
+                        args.push(Ex.eq(col_k.clone(), Ex.int(j.to_i64())))
+                        args.push(Ex.int(j.to_i64()))
+                    }
+                }
+                let tm: u64 = run_tables(mut cx, Pipeline {
+                    source: .Table { table: tbl },
+                    steps: [.Compute { items: [(12, Ex { op: .Case, typ: .Int, args: move args })] }],
+                    finish: .Collect { ids: [2, 12] },
+                })?
+                for r in 0..cx.rows(tm) {
+                    let kv: Option<i64> = cx.value(tm, r, 2)
+                    let want: str = if kv is .Some(v) && v >= 0 && v < mid.to_i64() { "$v" } else { "9999" }
+                    assert cx.show(tm, r, 12) == want
+                }
+            }
+
+            // 3. Column values, >18-digit decimals, doubles, and texts.
+            let col_args: Vec<Ex> = []
+            let dec_args: Vec<Ex> = []
+            let dbl_args: Vec<Ex> = []
+            let txt_args: Vec<Ex> = []
+            for j in 0..n {
+                let c: Ex = Ex.eq(col_k.clone(), Ex.int(j.to_i64()))
+                col_args.push(c.clone())
+                col_args.push(if j % 2 == 0 { col_i.clone() } else { col_k.clone() })
+                dec_args.push(c.clone())
+                dec_args.push(Ex.number(d2, huge_base.add(Wide.of(j.to_i64())) ?? huge_base))
+                dbl_args.push(c.clone())
+                dbl_args.push(if j % 5 == 0 { col_d.clone() } else { Ex { op: .Const, typ: .Double, v: unreal(j.to_f64() + 0.25) } })
+                txt_args.push(move c)
+                txt_args.push(Ex.text("t$j"))
+            }
+            col_args.push(Ex.int(-9))
+            dec_args.push(Ex.number(d2, huge_base))
+            dbl_args.push(Ex { op: .Const, typ: .Double, v: unreal(-1.5) })
+            txt_args.push(Ex.text("other"))
+            let t2: u64 = run_tables(mut cx, Pipeline {
+                source: .Table { table: tbl },
+                steps: [.Compute { items: [
+                    (20, Ex { op: .Case, typ: .Int, args: move col_args }),
+                    (21, Ex { op: .Case, typ: d2, args: move dec_args }),
+                    (22, Ex { op: .Case, typ: .Double, args: move dbl_args }),
+                    (23, Ex { op: .Case, typ: .Text, args: move txt_args }),
+                ] }],
+                finish: .Collect { ids: [2, 3, 6, 20, 21, 22, 23] },
+            })?
+            for r in 0..cx.rows(t2) {
+                let kv: Option<i64> = cx.value(t2, r, 2)
+                if kv is .Some(v) && v >= 0 && v < n.to_i64() {
+                    let want_col: str = if v % 2 == 0 { cx.show(t2, r, 3) } else { "$v" }
+                    let want_dec: str = (huge_base.add(Wide.of(v)) ?? huge_base).show(2)
+                    let want_dbl: str = if v % 5 == 0 { cx.show(t2, r, 6) } else { show_value(.Double, unreal(v.to_f64() + 0.25)) }
+                    assert cx.show(t2, r, 20) == want_col
+                    assert cx.show(t2, r, 21) == want_dec
+                    assert cx.show(t2, r, 22) == want_dbl
+                    assert cx.show(t2, r, 23) == "t$v"
+                } else {
+                    assert cx.show(t2, r, 20) == "-9"
+                    assert cx.show(t2, r, 21) == huge_base.show(2)
+                    assert cx.show(t2, r, 22) == show_value(.Double, unreal(-1.5))
+                    assert cx.show(t2, r, 23) == "other"
+                }
+            }
+        }
+    }
+}
+
+test "a range or wide CASE takes sequence values only for the chosen arm" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        for n in [1u64, 70] {
+            let cx = Context.new(1)
+            cx.lend([sequence.Sequence.new("s", sequence.Wanted {})?])
+            let tbl = cx.add(Rows.of(3, [Col { typ: .Int, vals: [0, 1, 2] }]), [1])
+            let args: Vec<Ex> = []
+            for j in 0..n {
+                args.push(Ex.eq(Ex.col(1, .Int), Ex.int(j.to_i64())))
+                args.push(if j == 0 { Ex { op: .Call(.Draw(.Next)), typ: .Int, args: [Ex.int(0), Ex.int(1), Ex.truth(true)] } } else { Ex.int(0) })
+            }
+            args.push(Ex.int(0))
+            let out = run_tables(mut cx, Pipeline {
+                source: .Table { table: tbl }, steps: [.Compute { items: [(2, Ex { op: .Case, typ: .Int, args: move args })] }],
+                finish: .Collect { ids: [2] },
+            })?
+            assert cx.value(out, 0, 2) == .Some(1)
+            assert cx.value(out, 1, 2) == .Some(0)
+            assert cx.lent()[0].taken == 1
+        }
+    }
+}
+
+test "worker holds fewer than 200 registers for 1000 wide operands" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(1)
+        let tbl: u64 = wide_table(mut cx, 10)
+        let col_k: Ex = Ex.col(2, .Int)
+        let col_i: Ex = Ex.col(3, .Int)
+
+        let or_ops: Vec<Ex> = [Ex.call2(.And, .Bool, Ex.eq(col_k.clone(), Ex.int(j.to_i64())), Ex.call2(.Less, .Bool, Ex.int((j % 90).to_i64()), col_i.clone())) for j in 0..1000u64]
+        let and_ops: Vec<Ex> = [Ex.call2(.NotEq, .Bool, col_k.clone(), Ex.int(j.to_i64())) for j in 0..1000u64]
+        let case_args: Vec<Ex> = []
+        for j in 0..1000u64 {
+            case_args.push(Ex.eq(col_k.clone(), Ex.int(j.to_i64())))
+            case_args.push(Ex.int(j.to_i64()))
+        }
+        let pipes: Vec<Pipeline> = [
+            Pipeline { source: .Table { table: tbl }, steps: [.Filter { all: [Ex { op: .Or, typ: .Bool, args: move or_ops }] }], finish: .Aggregate { keys: [], aggs: [Agg { id: 10, kind: .Count, arg: [] }], sets: [], grouping: [] } },
+            Pipeline { source: .Table { table: tbl }, steps: [.Filter { all: [Ex { op: .And, typ: .Bool, args: move and_ops }] }], finish: .Aggregate { keys: [], aggs: [Agg { id: 10, kind: .Count, arg: [] }], sets: [], grouping: [] } },
+            Pipeline { source: .Table { table: tbl }, steps: [], finish: .Aggregate { keys: [], aggs: [Agg { id: 10, kind: .Sum, arg: [Ex { op: .Case, typ: .Int, args: move case_args }] }], sets: [], grouping: [] } },
+        ]
+        for pipe in move pipes {
+            let prog: Prog = compile(mut cx, pipe, 0, pipe.steps.len())?
+            cx.progs = [move prog]
+            let w: Worker = Worker.new(cx, 0)
+            let count: u64 = allocated_regs(w)
+            assert count < 200
+        }
+    }
+}
+
+test "wide conditions work in filter, select, join, group by, and after a row-dropping filter across batches" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(2)
+        // Over two batches so multi-batch refilling and row-dropping stretches are exercised.
+        let n_rows: u64 = BATCH * 2 + 137
+        let tbl: u64 = wide_table(mut cx, n_rows)
+        let build_tbl: u64 = cx.add(Rows { n: 20, cols: [
+            Col { typ: .Int, vals: [j.to_i64() for j in 0..20u64], high: [], nulls: false, valid: [], dict: 0 },
+            Col { typ: .Int, vals: [j.to_i64() * 10 for j in 0..20u64], high: [], nulls: false, valid: [], dict: 0 },
+        ] }, [101, 102])
+        let col_k: Ex = Ex.col(2, .Int)
+        let col_i: Ex = Ex.col(3, .Int)
+        let col_bk: Ex = Ex.col(101, .Int)
+
+        for n in [70u64, 200, 1000] {
+            let wide_or: Ex = Ex { op: .Or, typ: .Bool, args: [Ex.eq(col_k.clone(), Ex.int(j.to_i64())) for j in 0..n] }
+            let expected_match: u64 = 0
+            let expected_after: u64 = 0
+            for r in 0..n_rows {
+                let k_null: bool = r % 11 == 0
+                let i_null: bool = r % 13 == 0
+                let k: u64 = r % 1200
+                let iv: u64 = r % 100
+                if !k_null && k < n {
+                    expected_match += 1
+                    if !i_null && iv >= 50 { expected_after += 1 }
+                }
+            }
+
+            // 1. Filter.
+            let t_filt: u64 = run_tables(mut cx, Pipeline { source: .Table { table: tbl }, steps: [.Filter { all: [wide_or.clone()] }], finish: .Collect { ids: [1] } })?
+            assert cx.rows(t_filt) == expected_match
+
+            // 2. Select list (Compute).
+            let t_sel: u64 = run_tables(mut cx, Pipeline { source: .Table { table: tbl }, steps: [.Compute { items: [(50, wide_or.clone())] }], finish: .Collect { ids: [1, 50] } })?
+            assert cx.rows(t_sel) == n_rows
+            let sel_true: u64 = 0
+            for r in 0..n_rows { if cx.value(t_sel, r, 50) == .Some(1) { sel_true += 1 } }
+            assert sel_true == expected_match
+
+            // 3. Join condition (residual of Inner join).
+            let join_or: Ex = Ex { op: .Or, typ: .Bool, args: [Ex.eq(col_k.clone(), Ex.call2(.Add, .Int, col_bk.clone(), Ex.int(j.to_i64()))) for j in 0..n] }
+            let j_spec = Join { kind: .Inner, build: build_tbl, keys: JoinKeys.new([col_i.clone()], [101])?, residual: [move join_or], mark: 0 }
+            let t_join: u64 = run_tables(mut cx, Pipeline { source: .Table { table: tbl }, steps: [.Join { join: move j_spec }], finish: .Collect { ids: [1, 102] } })?
+            let want_join: u64 = 0
+            for r in 0..n_rows {
+                let k_null: bool = r % 11 == 0
+                let i_null: bool = r % 13 == 0
+                let iv: u64 = r % 100
+                let k: u64 = r % 1200
+                if !i_null && iv < 20 && !k_null && k >= iv && k < iv + n { want_join += 1 }
+            }
+            assert cx.rows(t_join) == want_join
+
+            // 4. Under GROUP BY.
+            let case_args: Vec<Ex> = []
+            for j in 0..n {
+                case_args.push(Ex.eq(col_k.clone(), Ex.int(j.to_i64())))
+                case_args.push(Ex.int(1))
+            }
+            case_args.push(Ex.int(0))
+            let t_grp: u64 = run_tables(mut cx, Pipeline {
+                source: .Table { table: tbl },
+                steps: [],
+                finish: .Aggregate { keys: [3], aggs: [Agg { id: 60, kind: .Sum, arg: [Ex { op: .Case, typ: .Int, args: move case_args }] }], sets: [], grouping: [] },
+            })?
+            let total: i64 = 0
+            for r in 0..cx.rows(t_grp) { total += cx.value(t_grp, r, 60) ?? 0 }
+            assert total == expected_match.to_i64()
+
+            // 5. After a filter that drops rows.
+            let drop_half: Ex = Ex.call2(.LessEq, .Bool, Ex.int(50), col_i.clone())
+            let t_after: u64 = run_tables(mut cx, Pipeline {
+                source: .Table { table: tbl },
+                steps: [.Filter { all: [move drop_half] }, .Filter { all: [wide_or.clone()] }],
+                finish: .Collect { ids: [1] },
+            })?
+            assert cx.rows(t_after) == expected_after
+        }
+    }
+}
+
+test "programs with up to 64 operands do not change" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(1)
+        let tbl: u64 = wide_table(mut cx, 10)
+        let col_k: Ex = Ex.col(2, .Int)
+        for n in [2u64, 32, 64] {
+            let or_ex: Ex = Ex { op: .Or, typ: .Bool, args: [Ex.eq(col_k.clone(), Ex.int(j.to_i64())) for j in 0..n] }
+            let and_ex: Ex = Ex { op: .And, typ: .Bool, args: [Ex.call2(.NotEq, .Bool, col_k.clone(), Ex.int(j.to_i64())) for j in 0..n] }
+            let case_args: Vec<Ex> = []
+            for j in 0..n {
+                case_args.push(Ex.eq(col_k.clone(), Ex.int(j.to_i64())))
+                case_args.push(Ex.int(j.to_i64()))
+            }
+            let case_ex: Ex = Ex { op: .Case, typ: .Int, args: move case_args }
+
+            let p_or: Prog = compile(mut cx, Pipeline { source: .Table { table: tbl }, steps: [.Filter { all: [move or_ex] }], finish: .Collect { ids: [1] } }, 0, 1)?
+            let p_and: Prog = compile(mut cx, Pipeline { source: .Table { table: tbl }, steps: [.Filter { all: [move and_ex] }], finish: .Collect { ids: [1] } }, 0, 1)?
+            let p_case: Prog = compile(mut cx, Pipeline { source: .Table { table: tbl }, steps: [.Compute { items: [(10, move case_ex)] }], finish: .Collect { ids: [10] } }, 0, 1)?
+
+            assert p_or.used.len() == 0 && p_or.ins.count(|x: Ins| -> bool { x.op is .Or | .Any }) == 1
+            assert p_and.used.len() == 0 && p_and.ins.count(|x: Ins| -> bool { x.op is .And | .All }) == 1
+            assert p_case.used.len() == 0 && p_case.ins.count(|x: Ins| -> bool { x.op == .Case }) == 1
+            let progs: Vec<Prog> = [move p_or, move p_and, move p_case]
+            for p in move progs {
+                for ins in p.ins { assert ins.fill.len() == 0 }
+                let total: u64 = p.meta.len()
+                cx.progs = [move p]
+                let w: Worker = Worker.new(cx, 0)
+                assert allocated_regs(w) == total
+            }
+        }
+    }
+}

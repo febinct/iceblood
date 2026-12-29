@@ -29,6 +29,9 @@ pub struct Turn {
     priv broken: bool = false,
     /// Whether triggers wrote to tables in this turn, allowing sequential local-folder commits.
     priv has_triggers: bool = false,
+    /// The tables of the sequences that it made, which are there already, and of those that COMMIT drops.
+    priv made_numbers: Vec<Vec<str>> = [],
+    priv dropped_numbers: Vec<Vec<str>> = [],
 }
 
 priv struct Dropped {
@@ -65,17 +68,15 @@ priv fn take_turn(s: sql.Statement, mut lake: Lake, pool: objstore.Pool, j: Job)
 
 /// Fixes the snapshots of all tables in the current schema, as `immediate_transaction_mode` asks.
 priv fn see_all(mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    // The first CREATE TABLE makes the folder. Asking whether it exists would be simpler, but with Fs.exists here Blood 0.0.19
-    // compiles interleave_tests.blood for many minutes.
-    let names: Vec<Vec<str>> = lake.tables([], pool) catch { e => if lake.root.len() > 0 && objstore.is_local(lake.root) { [] } else { fail e.clone() } }
+    let names: Vec<Vec<str>> = lake.tables([], pool)?
     let _ = open_in_turn(names, mut lake, pool)?
 }
 
 /// What `now()` gives in a statement that starts here: as in DuckDB, when its transaction started.
-fn Lake.now(l: Lake) -> i64 needs { objstore.Host } { if l.turn is .Some(t) { t.began } else { std.sys.Clock.wall().ns / 1000 } }
+pub fn Lake.now(l: Lake) -> i64 needs { std.sys.Clock } { if l.turn is .Some(t) { t.began } else { std.sys.Clock.wall().ns / 1000 } }
 
 /// Starts a transaction.
-pub fn Lake.begin(mut l: Lake, reads: bool) needs { objstore.Host } fails { Error } {
+pub fn Lake.begin(mut l: Lake, reads: bool) needs { std.sys.Clock } fails { Error } {
     if l.turn is .Some(_) { fail said("cannot start a transaction within a transaction") }
     l.sources.unpin()
     l.turn = .Some(Turn { reads: reads, began: std.sys.Clock.wall().ns / 1000, before: .Some(l.own()) })
@@ -99,8 +100,32 @@ priv fn undo_schemas(t: Turn, saved: u64) needs { std.sys.Fs } {
     }
 }
 
+/// Whether an open transaction is in the aborted ('E') state.
+pub fn Lake.is_broken(l: Lake) -> bool {
+    if l.turn is .Some(t) { t.broken } else { false }
+}
+
+/// PostgreSQL-compatible transaction end: `COMMIT` on an aborted ('E') transaction
+/// rolls back cleanly and returns `"ROLLBACK"` instead of failing.
+pub fn Lake.end_pg(mut l: Lake, commit: bool, pool: objstore.Pool) -> str needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let broken: bool = l.is_broken()
+    if commit && broken {
+        l.end(false, pool)?
+        return "ROLLBACK"
+    }
+    l.end(commit, pool)?
+    if commit { "COMMIT" } else { "ROLLBACK" }
+}
+
 /// Commits or rolls back. No transaction is open afterwards, also after an error.
 pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let (made, dropped): (Vec<Vec<str>>, Vec<Vec<str>>) = if l.turn is .Some(t) { (t.made_numbers.clone(), t.dropped_numbers.clone()) } else { ([], []) }
+    let done: Result<(), Error> = try l.end_tables(commit, pool)
+    if made.len() + dropped.len() > 0 { l.end_numbers(made, dropped, commit && done is .Ok(_), pool)? }
+    done?
+}
+
+priv fn Lake.end_tables(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
     let word: str = if commit { "commit" } else { "rollback" }
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { fail said("cannot $word - no transaction is active") }
     let os: Vec<ledger.Open> = [o.clone() for (_, o) in t.changed]
@@ -112,6 +137,7 @@ pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.
         os = [o.clone() for (k, o) in t.changed if !(l.is_temp_place(o.name) || t.nested_private.contains(k) || (t.has_triggers && !in_catalog(o.name, l)))]
         let done: Result<(), Error> = try {
             check_linked_commit(t)?
+            for o in non_temp { check_commit_write(l, o.name)? }
             l.check_commit(non_temp)?
             ledger.commit_held(mut os, mut l.rest, pool) catch { e => fail ledger_error(e) }
             for d in t.dropped { l.drop_seen(d, t.seen, pool)? }
@@ -179,7 +205,7 @@ priv fn Lake.drop_seen(mut l: Lake, d: Dropped, seen: Vec<(str, tabular.Table)>,
 
 /// Drops table `name` for the open transaction and says whether there was one. One that the transaction made is forgotten, and any other is
 /// dropped by `COMMIT`. No catalog can do that in one step with changes of other tables, so they are refused.
-fn Lake.drop_in_turn(mut l: Lake, name: Vec<str>, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
+pub fn Lake.drop_in_turn(mut l: Lake, name: Vec<str>, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
     let .Some(o) = found_table(name, mut l, pool)? else {
         if find_view(name, mut l, pool)? is .Some(_) { fail said("${std.text.join(name, ".")} is a view, not a table") }
         return false
@@ -214,7 +240,7 @@ fn Lake.drop_in_turn(mut l: Lake, name: Vec<str>, pool: objstore.Pool) -> bool n
 priv fn Lake.is_dropped(l: Lake, key: str) -> bool { l.turn is .Some(t) && t.dropped.any(|d: Dropped| -> bool { d.key == key }) }
 
 /// The table called `name` that the open transaction dropped, which a new one of that name replaces. It isn't dropped any more.
-fn Lake.take_dropped(mut l: Lake, name: Vec<str>) -> Option<ledger.Open> {
+pub fn Lake.take_dropped(mut l: Lake, name: Vec<str>) -> Option<ledger.Open> {
     if l.turn is .None { return .None }
     let key: str = l.key(name)
     if !l.is_dropped(key) { return .None }
@@ -226,7 +252,7 @@ fn Lake.take_dropped(mut l: Lake, name: Vec<str>) -> Option<ledger.Open> {
 }
 
 /// Remembers that the open transaction, if there is one, makes table `name`.
-fn Lake.note_made(mut l: Lake, name: Vec<str>) {
+pub fn Lake.note_made(mut l: Lake, name: Vec<str>) {
     if l.turn is .None { return }
     let key: str = l.key(name)
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return }
@@ -250,6 +276,7 @@ pub fn Lake.leave(mut l: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, 
     ledger.forget_held([o.clone() for (_, o) in t.changed], pool)
     ledger.forget_held([d.open.clone() for d in t.dropped], pool)
     undo_schemas(t, 0)
+    l.end_numbers(t.made_numbers, [], false, pool) ?? ()
     true
 }
 
@@ -259,14 +286,14 @@ pub fn Lake.alone(move l: Lake) -> Lake {
     l
 }
 
-fn Lake.break_turn(mut l: Lake) {
+pub fn Lake.break_turn(mut l: Lake) {
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return }
     t.broken = true
     l.turn = .Some(move t)
 }
 
 /// What a table is called here, however a statement names it.
-fn Lake.key(l: Lake, name: Vec<str>) -> str {
+pub fn Lake.key(l: Lake, name: Vec<str>) -> str {
     if in_catalog(name, l) { return std.text.join(l.rest[0].whole_name(full_name(name, l)), "\u{1f}") }
     if is_place(name) { return if name[0].ends_with("/") { name[0][0..name[0].len() - 1].clone() } else { name[0].clone() } }
     l.dir_of(name)
@@ -279,10 +306,10 @@ priv fn Lake.changed_one(l: Lake, key: str) -> Option<ledger.Open> {
     .None
 }
 
-fn Lake.has_changed(l: Lake, name: Vec<str>) -> bool { l.turn is .Some(_) && l.changed_one(l.key(name)) is .Some(_) }
+pub fn Lake.has_changed(l: Lake, name: Vec<str>) -> bool { l.turn is .Some(_) && l.changed_one(l.key(name)) is .Some(_) }
 
 /// The tables `found` in namespace `space` as the open transaction has them: with those that it made, and without the one that it dropped.
-fn Lake.with_made(l: Lake, space: Vec<str>, move found: Vec<Vec<str>>) -> Vec<Vec<str>> {
+pub fn Lake.with_made(l: Lake, space: Vec<str>, move found: Vec<Vec<str>>) -> Vec<Vec<str>> {
     let .Some(t) = l.turn else { return found }
     if t.dropped.len() > 0 { found.retain(|n: Vec<str>| -> bool { !l.is_dropped(l.key(n)) }) }
     for (key, o) in t.changed {
@@ -318,10 +345,10 @@ priv fn see_table(mut l: Lake, key: str, seen: tabular.Table) {
 }
 
 /// `o` for the transaction, if there is one.
-fn Lake.held(l: Lake, o: ledger.Open) -> ledger.Open { if l.turn is .Some(_) { o.hold() } else { o.clone() } }
+pub fn Lake.held(l: Lake, o: ledger.Open) -> ledger.Open { if l.turn is .Some(_) { o.hold() } else { o.clone() } }
 
 /// Keeps `o` as the transaction changed it. Outside of one there is nothing to keep.
-fn Lake.keep(mut l: Lake, o: ledger.Open) {
+pub fn Lake.keep(mut l: Lake, o: ledger.Open) {
     if !o.has_changed() { return }
     let key: str = l.key(o.name)
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return }
@@ -373,7 +400,7 @@ priv fn open_in_turn(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) 
         if lake.is_dropped(key) { fail .Catalog { error: .NoTable { name: n.clone() } } }
         let known: Option<tabular.Table> = if lake.changed_one(key) is .Some(o) { .Some(o.table.clone()) } else { lake.seen_one(key) }
         if known is .None { known = nested_pin(lake.nested_pins, key)? }
-        if known is .Some(t) { out.push(TableInfo { path: n.clone(), table: t.clone() }) } else { new.push(n.clone()) }
+        if known is .Some(t) { out.push(TableInfo { path: n.clone(), table: t.clone(), origin: origin_for_path(n, lake) }) } else { new.push(n.clone()) }
     }
     let rest: bool = lake.nested_pins != 0 && lake.rest.len() > 0
     if rest && out.len() > 0 { nested_grants(lake.nested_pins, pool, false)? }
@@ -415,7 +442,7 @@ priv fn changed_by(s: sql.Statement) -> Vec<str> fails { Error } {
 priv fn not_in_turn(what: str) -> Error { said("$what can't be rolled back, so it can't be part of a transaction: COMMIT or ROLLBACK first") }
 
 /// Marks the active transaction as having trigger writes.
-fn Lake.mark_triggers(mut l: Lake) {
+pub fn Lake.mark_triggers(mut l: Lake) {
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return }
     t.has_triggers = true
     l.turn = .Some(move t)
@@ -433,7 +460,7 @@ priv fn Lake.has_space(mut l: Lake, space: Vec<str>, pool: objstore.Pool) -> boo
 }
 
 /// Fails if `s` can't be part of the transaction that is open.
-fn Lake.check_turn(mut l: Lake, s: sql.Statement, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+pub fn Lake.check_turn(mut l: Lake, s: sql.Statement, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
     let .Some(t) = l.turn.clone() else { return }
     if t.broken { fail said("Current transaction is aborted (please ROLLBACK)") }
     if session_only(s, l) { return }

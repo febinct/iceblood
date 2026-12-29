@@ -1,0 +1,273 @@
+/// Mid-batch spilling during `UNNEST` of long lists.
+namespace exec
+
+/// Shape of `BIGINT[]`.
+priv fn list_int_shape() -> Vec<tabular.Part> {
+    [tabular.Part { id: 1, name: "l", form: .List, typ: .Other, size: 2 }, tabular.Part { id: 2, name: "element", form: .Value, typ: .Long, size: 1 }]
+}
+
+/// Shape of `VARCHAR[]`.
+priv fn list_text_shape() -> Vec<tabular.Part> {
+    [tabular.Part { id: 1, name: "l", form: .List, typ: .Other, size: 2 }, tabular.Part { id: 2, name: "element", form: .Value, typ: .Text, size: 1 }]
+}
+
+test "kept_before preserves outer dictionaries, constants, and spread inputs while dropping spread outputs" {
+    let cx: Context = Context.new(1)
+    cx.shapes.push(list_text_shape())
+    let t: u64 = cx.add(Rows { n: 2, cols: [Col { typ: .Int, vals: [0, 1] }, Col { typ: .Text, vals: [0, 1] }] }, [1, 2])
+    let outer: Ex = Ex.call2(.Concat, .Text, Ex.text("outer_"), Ex.call1(.Cast, .Text, Ex.col(1, .Int)))
+    let split: Ex = Ex.call2(.Call(.Word(.SplitAll)), .Nested(0), Ex.call2(.Concat, .Text, Ex.text("a,b,"), Ex.call1(.Cast, .Text, Ex.col(1, .Int))), Ex.text(","))
+    let inner: Ex = Ex.call2(.Concat, .Text, Ex.col(3, .Text), Ex.text("_tail"))
+    let p: Prog = compile(mut cx, Pipeline {
+        source: .Table { table: t },
+        steps: [
+            .Compute { items: [(3, outer)] },
+            .Unnest { lists: [split], ids: [4], types: [.Text], place: false, keep: false },
+            .Compute { items: [(5, inner)] },
+        ],
+        finish: .Collect { ids: [1, 3, 4, 5] },
+    }, 0, 3)?
+    let at: u64 = 0
+    while at < p.ins.len() && !(p.ins[at].op is .Spread(_)) { at += 1 }
+    assert at < p.ins.len()
+    let .Spread(k) = p.ins[at].op else { assert false; return }
+    cx.progs = [move p]
+    let w: Worker = Worker.new(cx, 0)
+    // With w.spreads[k] empty (after clear_spread), kept_before(p, at + 1) drops spread's `into` output dict while keeping constants, outer texts, and spread inputs.
+    let (kept_cleared, spread_cleared) = w.kept_before(cx.progs[0], at + 1)
+    for f in cx.progs[0].fixed { if cx.progs[0].meta[f.reg.to_u64()].names is .Own(d) { assert kept_cleared[d] } }
+    for (_, names, _) in cx.progs[0].spreads[k].lists { if names is .Own(d) { assert kept_cleared[d] } }
+    assert !spread_cleared[k]
+    assert !kept_cleared[cx.progs[0].spreads[k].into[0]]
+    // With w.spreads[k] populated, kept_before(p, at + 1) keeps spread's `into` dict and `spread[k]` too.
+    w.clear_spread(cx.progs[0].spreads[k], k)
+    w.spreads[k][0].add_one(.Some(0))
+    let (kept_live, spread_live) = w.kept_before(cx.progs[0], at + 1)
+    assert spread_live[k] && kept_live[cx.progs[0].spreads[k].into[0]]
+    // Outer computed text before the spread is kept in both; inner computed text after is kept in neither.
+    let outer_d: u64 = match cx.progs[0].meta[cx.progs[0].outs[1].to_u64()].names { .Own(d) => d, _ => std.u64.MAX }
+    let inner_d: u64 = match cx.progs[0].meta[cx.progs[0].outs[3].to_u64()].names { .Own(d) => d, _ => std.u64.MAX }
+    assert outer_d != std.u64.MAX && kept_cleared[outer_d] && kept_live[outer_d]
+    assert inner_d != std.u64.MAX && !kept_cleared[inner_d] && !kept_live[inner_d]
+}
+
+test "SpillOut writes files asynchronously and surfaces disk errors" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/spill-test")?
+        let s: SpillOut = SpillOut.new(2)
+        let ok: bool = scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { s.run() }
+            let a: bool = s.send(scan.Write { path: "/spill-test/a.bin", bytes: std.bytes.of_str("alpha") })
+            let b: bool = s.send(scan.Write { path: "/spill-test/b.bin", bytes: std.bytes.of_str("beta") })
+            std.sync.Channel.close(s.ch)
+            std.tasks.Task.join_ok(move t)
+            a && b
+        }
+        let err: Option<str> = SpillOut.finish(move s)
+        assert ok && err is .None
+        assert std.sys.Fs.read("/spill-test/a.bin")? == std.bytes.of_str("alpha")
+        assert std.sys.Fs.read("/spill-test/b.bin")? == std.bytes.of_str("beta")
+
+        // Writing into a nonexistent directory surfaces an error without hanging.
+        let bad: SpillOut = SpillOut.new(1)
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { bad.run() }
+            let _ = bad.send(scan.Write { path: "/no-such-dir/fail.bin", bytes: [1, 2, 3] })
+            std.sync.Channel.close(bad.ch)
+            std.tasks.Task.join_ok(move t)
+        }
+        assert SpillOut.finish(move bad) is .Some(_)
+    }
+}
+
+test "mid-batch spill of GROUP BY over UNNEST(string_split) keeps outer texts and aggregates exact" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let cx: Context = Context.new(2)
+        cx.shapes.push(list_text_shape())
+        let rows: u64 = 18
+        let each: u64 = 6_000
+        let parts: Vec<str> = ["$e" for e in 0..each]
+        let joined: str = std.text.join(parts, ",")
+        let csv_tbl: parquet.StrTable = parquet.StrTable.new()
+        let csv_id: i64 = csv_tbl.intern(std.bytes.of_str(joined)).to_i64()
+        let csv_dict: u64 = cx.dicts.len()
+        cx.dicts.push(move csv_tbl)
+        let id_col = Col { typ: .Int, vals: [i.to_i64() for i in 0..rows] }
+        let csv_col = Col { typ: .Text, vals: Vec.filled<i64>(rows, csv_id), dict: csv_dict }
+        let t: u64 = cx.add(Rows { n: rows, cols: [move id_col, move csv_col] }, [1, 2])
+        cx.limit_memory(8_000_000, "/spill")
+
+        // Outer computed text (with NULLs on every 5th row) + UNNEST(string_split) -> 108,000 rows in one batch.
+        let outer_txt: Ex = Ex {
+            op: .Case, typ: .Text,
+            args: [
+                Ex.call2(.Eq, .Bool, Ex.call2(.Mod, .Int, Ex.col(1, .Int), Ex.int(5)), Ex.int(0)),
+                Ex { op: .Null, typ: .Text },
+                Ex.call2(.Concat, .Text, Ex.text("outer_row_"), Ex.call1(.Cast, .Text, Ex.col(1, .Int))),
+            ],
+        }
+        let split: Ex = Ex.call2(.Call(.Word(.SplitAll)), .Nested(0), Ex.col(2, .Text), Ex.text(","))
+        let key: Ex = Ex.call2(.Concat, .Text, Ex.call1(.Cast, .Text, Ex.col(1, .Int)), Ex.call2(.Concat, .Text, Ex.text(":"), Ex.col(4, .Text)))
+        let p = Pipeline {
+            source: .Table { table: t },
+            steps: [
+                .Compute { items: [(3, outer_txt)] },
+                .Unnest { lists: [split], ids: [4], types: [.Text], place: false, keep: false },
+                .Compute { items: [(5, key)] },
+            ],
+            finish: .Aggregate {
+                keys: [1, 3, 5],
+                aggs: [
+                    Agg { id: 6, kind: .Count, arg: [] },
+                    Agg { id: 7, kind: .Min, arg: [Ex.col(3, .Text)] },
+                    Agg { id: 8, kind: .Max, arg: [Ex.col(4, .Text)] },
+                ],
+                sets: [],
+                grouping: [],
+            },
+        }
+        let out: u64 = run_tables(mut cx, p)?
+        assert cx.spilled().0 > 0
+        assert cx.rows(out) == rows * each
+        cx.load(out)?
+        let ok_nulls: u64 = 0
+        for r in 0..cx.rows(out) {
+            let id: i64 = cx.stored(out, 1).vals[r]
+            let got_outer: str = cx.show(out, r, 3)
+            let got_min: str = cx.show(out, r, 7)
+            let want: str = if id % 5 == 0 { "NULL" } else { "outer_row_$id" }
+            assert got_outer == want && got_min == want
+            assert cx.stored(out, 6).vals[r] == 1
+            if id % 5 == 0 { ok_nulls += 1 }
+        }
+        assert ok_nulls == 4 * each
+        cx.close()
+    }
+}
+
+test "mid-batch spill of Collect and Top over UNNEST(range) keeps outer texts and order" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let cx: Context = Context.new(2)
+        cx.shapes.push(list_int_shape())
+        let t: u64 = cx.add(Rows { n: 2, cols: [Col { typ: .Int, vals: [10, 20] }] }, [1])
+        cx.limit_memory(6_000_000, "/spill")
+
+        let outer_txt: Ex = Ex.call2(.Concat, .Text, Ex.text("tag_"), Ex.call1(.Cast, .Text, Ex.col(1, .Int)))
+        let rng: Ex = Ex {
+            op: .Call(.Word(.Series)), typ: .Nested(0),
+            args: [Ex.int(0), Ex.int(80_000), Ex.int(1), Ex.int(0)],
+        }
+        let made: Ex = Ex.call2(.Concat, .Text, Ex.col(2, .Text), Ex.call2(.Concat, .Text, Ex.text("_"), Ex.call1(.Cast, .Text, Ex.col(3, .Int))))
+        let out: u64 = run_tables(mut cx, Pipeline {
+            source: .Table { table: t },
+            steps: [
+                .Compute { items: [(2, outer_txt.clone())] },
+                .Unnest { lists: [rng.clone()], ids: [3], types: [.Int], place: false, keep: false },
+                .Compute { items: [(4, made.clone())] },
+            ],
+            finish: .Collect { ids: [1, 2, 3, 4] },
+        })?
+        assert cx.spilled().0 > 0
+        assert cx.rows(out) == 160_000
+        cx.load(out)?
+        for r in [0u64, 1, 79_999, 80_000, 159_999] {
+            let id: i64 = cx.stored(out, 1).vals[r]
+            let j: i64 = cx.stored(out, 3).vals[r]
+            assert cx.show(out, r, 2) == "tag_$id"
+            assert cx.show(out, r, 4) == "tag_${id}_$j"
+        }
+
+        // Top-N over the same long UNNEST preserves outer texts and exact top rows.
+        let top: u64 = run_tables(mut cx, Pipeline {
+            source: .Table { table: t },
+            steps: [
+                .Compute { items: [(2, outer_txt.clone())] },
+                .Unnest { lists: [rng.clone()], ids: [3], types: [.Int], place: false, keep: false },
+                .Compute { items: [(4, made.clone())] },
+            ],
+            finish: .Top { ids: [1, 2, 3, 4], keys: [SortKey { id: 3, descending: true, nulls_first: false }, SortKey { id: 1, descending: false, nulls_first: false }], limit: 5, offset: 0 },
+        })?
+        assert cx.rows(top) == 5
+        cx.load(top)?
+        assert cx.stored(top, 3).vals[0] == 79_999 && cx.stored(top, 1).vals[0] == 10 && cx.show(top, 0, 2) == "tag_10" && cx.show(top, 0, 4) == "tag_10_79999"
+        assert cx.stored(top, 3).vals[1] == 79_999 && cx.stored(top, 1).vals[1] == 20 && cx.show(top, 1, 2) == "tag_20" && cx.show(top, 1, 4) == "tag_20_79999"
+        cx.close()
+    }
+}
+
+test "mid-batch spill of ROLLUP and multiple UNNEST lists with ordinality and keep" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let cx: Context = Context.new(2)
+        cx.shapes.push(list_int_shape())
+        let t: u64 = cx.add(Rows { n: 4, cols: [Col { typ: .Int, vals: [0, 1, 2, 3] }] }, [1])
+        cx.limit_memory(6_000_000, "/spill")
+
+        let outer_txt: Ex = Ex.call2(.Concat, .Text, Ex.text("grp_"), Ex.call1(.Cast, .Text, Ex.col(1, .Int)))
+        // Row 0 gets empty list (keep=true emits 1 NULL row); rows 1..3 get 30,000 elements -> 90,001 rows in one batch.
+        let len_a: Ex = Ex { op: .Case, typ: .Int, args: [Ex.call2(.Eq, .Bool, Ex.col(1, .Int), Ex.int(0)), Ex.int(0), Ex.int(30_000)] }
+        let len_b: Ex = Ex { op: .Case, typ: .Int, args: [Ex.call2(.Eq, .Bool, Ex.col(1, .Int), Ex.int(0)), Ex.int(0), Ex.int(29_999)] }
+        let la: Ex = Ex { op: .Call(.Word(.Series)), typ: .Nested(0), args: [Ex.int(0), len_a, Ex.int(1), Ex.int(0)] }
+        let lb: Ex = Ex { op: .Call(.Word(.Series)), typ: .Nested(0), args: [Ex.int(100), Ex.call2(.Add, .Int, Ex.int(100), len_b), Ex.int(1), Ex.int(0)] }
+        let out: u64 = run_tables(mut cx, Pipeline {
+            source: .Table { table: t },
+            steps: [
+                .Compute { items: [(2, outer_txt)] },
+                .Unnest { lists: [la, lb], ids: [3, 4, 5], types: [.Int, .Int, .Int], place: true, keep: true },
+            ],
+            finish: .Aggregate {
+                keys: [2, 3],
+                aggs: [
+                    Agg { id: 6, kind: .Count, arg: [] },
+                    Agg { id: 7, kind: .Count, arg: [Ex.col(4, .Int)] },
+                    Agg { id: 8, kind: .Max, arg: [Ex.col(5, .Int)] },
+                ],
+                sets: [[0, 1], [0], []],
+                grouping: [(9, 0), (10, 1)],
+            },
+        })?
+        assert cx.spilled().0 > 0
+        cx.load(out)?
+        let total_rows: i64 = 0
+        let grand_seen: bool = false
+        for r in 0..cx.rows(out) {
+            let g0: i64 = cx.stored(out, 9).vals[r]
+            let g1: i64 = cx.stored(out, 10).vals[r]
+            if g0 == 1 && g1 == 1 {
+                grand_seen = true
+                assert cx.stored(out, 6).vals[r] == 90_001
+                assert cx.stored(out, 7).vals[r] == 89_997
+                assert cx.stored(out, 8).vals[r] == 30_000
+            } else if g0 == 0 && g1 == 1 {
+                let tag: str = cx.show(out, r, 2)
+                if tag == "grp_0" {
+                    assert cx.stored(out, 6).vals[r] == 1 && cx.stored(out, 7).vals[r] == 0
+                } else {
+                    assert tag == "grp_1" || tag == "grp_2" || tag == "grp_3"
+                    assert cx.stored(out, 6).vals[r] == 30_000 && cx.stored(out, 7).vals[r] == 29_999 && cx.stored(out, 8).vals[r] == 30_000
+                }
+                total_rows += cx.stored(out, 6).vals[r]
+            }
+        }
+        assert grand_seen && total_rows == 90_001
+        cx.close()
+    }
+}
+
+test "halt stops a long UNNEST mid-batch" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let cx: Context = Context.new(1)
+        cx.shapes.push(list_int_shape())
+        let t: u64 = cx.add(Rows { n: 1, cols: [Col { typ: .Int, vals: [1] }] }, [1])
+        cx.limit_memory(6_000_000, "/spill")
+        let rng: Ex = Ex { op: .Call(.Word(.Series)), typ: .Nested(0), args: [Ex.int(0), Ex.int(200_000), Ex.int(1), Ex.int(0)] }
+        let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(true)
+        let tight: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let got: Result<u64, Error> = try run_until(mut cx, Pipeline {
+            source: .Table { table: t },
+            steps: [.Unnest { lists: [rng], ids: [2], types: [.Int], place: false, keep: false }],
+            finish: .Collect { ids: [1, 2] },
+        }, Flags { halt: halt, tight: tight })
+        assert got is .Err(.Scan { error: .Cancelled })
+        cx.close()
+    }
+}

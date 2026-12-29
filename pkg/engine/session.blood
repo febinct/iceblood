@@ -25,6 +25,12 @@ pub enum Error {
     Ledger { error: ledger.LedgerError }
     /// The lake was opened for reading only.
     ReadOnly
+    /// Other sessions took numbers from the sequence `name` while a statement did, which took `used`.
+    Numbers { name: str, used: u64 }
+    /// Who the statement runs for may not do it.
+    Forbidden { what: str }
+    /// Raised by `RAISE EXCEPTION` (`P0001`) or PL/pgSQL runtime conditions (`P0002`, `P0003`, `22004`).
+    Raised { code: str, what: str }
 }
 
 /// What such an error says.
@@ -39,7 +45,7 @@ priv const FIRST_FILE: str = "/metadata/version-hint.text"
 /// Where a query looked for a table that isn't there, if that is what `e` comes from.
 pub fn missing_table(e: objstore.StoreError) -> Option<str> {
     let file: str = match e {
-        .Local { path } => path.clone(),
+        .Local { path, kind: .Some(.NotFound) } => path.clone(),
         .Http { url, status } if status == 404 => url.clone(),
         _ => return .None,
     }
@@ -48,6 +54,9 @@ pub fn missing_table(e: objstore.StoreError) -> Option<str> {
 
 priv fn located(text: str, e: exec.Error) -> Error {
     match e {
+        .Retry(.WideKey) => .Unsupported { what: exec.LARGE_KEY },
+        .Retry(.Quantile) => .Query { line: 0, column: 0, what: exec.NO_ROOM },
+        .Retry(.TextId) => .Value { what: exec.NO_ID },
         .Query { at: .Some(at), what } => {
             let (l, c) = sql.position(text, at)
             .Query { line: l, column: c, what: what.clone() }
@@ -118,6 +127,12 @@ pub struct Lake {
     priv trusting: bool = false,
     /// What the files of the views that a script creates next were found to be: see [[foresee]].
     priv foreseen: Option<scan.Sighted> = .None,
+    /// Whether the statement is one whose query is prepared twice, and what its readers of CSV and JSON files found the first time.
+    priv twice: bool = false,
+    priv found_once: Vec<ReaderFound> = [],
+    /// Whether to keep what the next query reads, and what the last one did: see [[Lake.alike]].
+    priv recalls: bool = false,
+    priv recall: Option<Recall> = .None,
     /// Queries left before the next speculation, and consecutive failed validations.
     priv backoff: u64 = 0,
     priv misses: u64 = 0,
@@ -133,6 +148,12 @@ pub struct Lake {
     priv sources: KeptSources = KeptSources {},
     /// Whole names as statements wrote them, and as the tables are called: see [[Lake.look_up]].
     priv spelled: Vec<(Vec<str>, Vec<str>)> = [],
+    /// The stored sequences that the statement uses: see numbered.blood.
+    priv numbers: Vec<Numbered> = [],
+    /// A stored sequence conflict must not replay extension callbacks.
+    priv numbered_callbacks: bool = false,
+    priv write_callbacks: bool = false,
+    priv writing_steps: bool = false,
     /// Where the seeds of random calls come from since a `SETSEED`.
     priv luck: Option<exec.Luck> = .None,
     /// Transition tables (`OLD TABLE`, `NEW TABLE`) visible while a trigger runs.
@@ -145,28 +166,62 @@ pub struct Lake {
     priv logs: DuckLogs = DuckLogs {},
     /// DuckDB-compatible SQL profiling configuration and output (`PRAGMA enable_profiling`, `profiling_output`, etc.).
     priv profiling: DuckProfiling = DuckProfiling {},
+    /// Who the statement runs for, and whether there has to be somebody: see caller.blood.
+    priv caller: Option<auth.SecurityContext> = .None,
+    priv requires_caller: bool = false,
+    /// Table-level access rules from `--auth-config` (`access`): see access.blood.
+    priv access: auth.AccessPolicy = auth.AccessPolicy {},
+    /// Whether `writes` is off only for this caller.
+    priv lent_writes: bool = false,
+    /// Reusable immutable hash join builds across queries: see join_cache.blood.
+    priv join_cache: Option<Box<JoinCache>> = .None,
+    /// Active PL/pgSQL block variable frames while a DO block runs (innermost last).
+    priv pl_vars: Vec<PlFrame> = [],
+    /// Typed parameter values bound for PL/pgSQL `EXECUTE ... USING` or cast helpers.
+    priv pl_params: Vec<PlValue> = [],
+    /// Notices emitted by `RAISE NOTICE|INFO|WARNING|DEBUG|LOG` during the current statement.
+    priv notices: Vec<Notice> = [],
+    /// Parsed SQL queries of views, keyed by view identity and validated against the view's SQL text.
+    priv parsed_views: Map<str, (str, sql.Query, u64)> = Map.new(),
+    /// Whether this session serves the PostgreSQL wire protocol (`format_type()` returns PostgreSQL names).
+    pub pg_wire: bool = false,
 }
 
 pub fn Lake.folder(root: str) -> Lake { Lake { root: root.clone(), space: [], rest: [], open: true } }
 
 /// Forgets what the catalogs answered, for a pool that is new.
-pub fn Lake.restart(mut l: Lake) { if l.rest.len() > 0 { l.rest[0].restart() } }
+pub fn Lake.restart(mut l: Lake) {
+    if l.rest.len() > 0 { l.rest[0].restart() }
+    l.parsed_views = Map.new()
+}
+
+/// Parses `text` for view `key`, reusing the cached query when `text` is unchanged.
+priv fn parse_view(mut l: Lake, key: str, text: str) -> (sql.Query, u64) fails { sql.SyntaxError } {
+    if l.parsed_views.lookup(key) is .Some((was, q, wanted)) && was == text { return (move q, wanted) }
+    let (q, wanted) = sql.parse_counting(text)?
+    if l.parsed_views.len() >= 256 { l.parsed_views = Map.new() }
+    l.parsed_views.insert(key.clone(), (text.clone(), q.clone(), wanted))
+    (move q, wanted)
+}
+
+/// Drops any cached parsed query for view `key`.
+priv fn forget_parsed_view(mut l: Lake, key: str) { let _ = l.parsed_views.remove(key) }
 
 /// The directory of tables that names are looked up in.
-fn Lake.top(l: Lake) -> str fails { Error } { if l.root.len() > 0 { l.root.clone() } else { fail no_catalog() } }
+pub fn Lake.top(l: Lake) -> str fails { Error } { if l.root.len() > 0 { l.root.clone() } else { fail no_catalog() } }
 
 /// Where the seeds of a statement's random calls come from, unless `SETSEED` in it says so.
-priv fn chance() -> exec.Luck needs { objstore.Host } {
+priv fn chance() -> exec.Luck needs { std.sys.Clock, std.sys.Random } {
     // Without the system's random bytes the time is a good enough seed: nothing here is a secret.
     let b: Vec<u8> = std.sys.Random.bytes(8) catch { _ => return exec.Luck.seeded(std.sys.Clock.wall().ns.to_u64() ^ std.sys.Clock.now()) }
     exec.Luck.seeded(std.bytes.load_u64_le(b, 0))
 }
 
 /// Where the seeds of the next statement's random calls come from.
-fn Lake.lucky(l: Lake) -> exec.Luck needs { objstore.Host } { l.luck ?? chance() }
+pub fn Lake.lucky(l: Lake) -> exec.Luck needs { std.sys.Clock, std.sys.Random } { l.luck ?? chance() }
 
 /// Goes on after `s` with the sequence that `SETSEED` in it or before it chose. Clients that share `l` don't choose for each other.
-fn Lake.sow(mut l: Lake, s: Statement) { if l.follows && (s.sown || l.luck is .Some(_)) { l.luck = .Some(s.luck) } }
+pub fn Lake.sow(mut l: Lake, s: Statement) { if l.follows && (s.sown || l.luck is .Some(_)) { l.luck = .Some(s.luck) } }
 
 /// Whether a name is itself a path or a URL, which stands for the table there.
 priv fn is_place(path: Vec<str>) -> bool { path.len() == 1 && (path[0].contains("/") || path[0].ends_with(".json")) }
@@ -176,7 +231,7 @@ priv fn open_places(urls: Vec<str>, pool: objstore.Pool) -> Vec<tabular.Table> n
 }
 
 /// Opens the tables, files and views that `names` has, and what the views read.
-priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     // What the views of this session read is known already, so it is looked for with the rest.
     let queries: Vec<Names> = lake.inside_temp_views(names)
     lake.mentioned = .Some(names.columns.clone())
@@ -184,24 +239,24 @@ priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, p
     let seen: scan.Sighted = sight(queries, known, mut lake, pool)
     let out: Vec<TableInfo> = open_files(names, [], text, known, seen, mut lake, pool)?
     let todo: Vec<Vec<str>> = [n.clone() for n in names.paths if !is_file(n)]
-    open_pasts(names.past, [], [], text, known, mut lake, pool, mut out)?
+    for full in open_pasts(names.past, [], [], text, known, mut lake, pool, mut out)? { if !todo.contains(full) && !out.any(|t: TableInfo| -> bool { t.path == full }) { todo.push(full.clone()) } }
     open_changes(names.calls, [], [], text, known, mut lake, pool, mut out)?
     open_shown(names.calls, [], text, known, mut lake, pool, mut out, mut todo)?
     open_catalog_calls(names.calls, [], text, known, mut lake, pool, mut out)?
     open_transitions(mut todo, lake, mut out)
     open_log_calls(names.calls, [], text, known, lake, mut out)?
-    open_temp_views(mut todo, seen, mut lake, pool, mut out)?
+    open_temp_views(mut todo, text, limits, seen, mut lake, pool, mut out)?
     for x in names.past { if x is .Past { path, .. } { check_trigger_source(path, lake)? } }
     while todo.len() > 0 {
         for n in todo { check_trigger_source(n, lake)? }
         open_catalog_views(mut todo, mut lake, pool, mut out)?
-        open_mounted(mut todo, mut lake, pool, mut out)?
+        if open_mounted(mut todo, mut lake, pool, mut out)? { continue }
         if todo.len() == 0 { break }
         open_suffixed(mut todo, mut lake, pool, mut out)?
         let found: Result<Vec<TableInfo>, Error> = try open_tables(todo, mut lake, pool)
         match found {
             .Ok(ts) => {
-                for t in ts { out.push(t.clone()) }
+                for t in ts { push_opened_table(t, mut lake, pool, mut out)? }
                 todo = []
             }
             .Err(e) => {
@@ -210,7 +265,7 @@ priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, p
                 let views: Vec<TableInfo> = if hooks && e == no_catalog() { [] } else { open_views(todo, mut lake, pool)? }
                 if views.len() == 0 {
                     if says_missing(e) && lake.look_up(todo, pool) { continue }
-                    if says_missing(e) { views = named_views(todo, lake)? }
+                    if says_missing(e) { views = named_views(todo, mut lake)? }
                     if views.len() == 0 && hooks && (says_missing(e) || e == no_catalog()) {
                         views = replacement_views(todo, e == no_catalog(), mut lake, pool)?
                     }
@@ -227,10 +282,18 @@ priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, p
             }
         }
     }
-    if names.counted || out.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).counted }) { count_tables(mut out) }
+    let counted: bool = names.counted
     let asked: Vec<str> = names.columns.clone()
-    for t in out { if t.view.len() > 0 { asked.append_cloned(names_in(t.view[0].query).columns) } }
+    for t in out {
+        if t.view.len() > 0 {
+            let vn: Names = names_in(t.view[0].query)
+            if vn.counted { counted = true }
+            asked.append_cloned(vn.columns)
+        }
+    }
+    if counted { count_tables(mut out) }
     add_virtuals(mut out, asked)
+    check_opened_access(lake, out)?
     out
 }
 
@@ -242,19 +305,27 @@ priv fn open_inside(v: TableInfo, seen: scan.Sighted, mut lake: Lake, pool: objs
         all.append_cloned(inner.columns)
         lake.mentioned = .Some(move all)
     }
-    for f in open_files(inner, v.path, "", [], seen, mut lake, pool)? {
+    for f in move open_files(inner, v.path, "", [], seen, mut lake, pool)? {
         // Rows are numbered only where a query asks for it, so the later one may have more.
         let at: Option<u64> = .None
         for i in 0..out.len() { if out[i].path == f.path { at = .Some(i) } }
-        let .Some(i) = at else { out.push(f.clone()); continue }
+        let .Some(i) = at else { out.push(move f); continue }
         let also: Vec<Vec<str>> = out[i].also.clone()
         for p in f.also { if !also.contains(p) { also.push(p.clone()) } }
-        if inner.numbered { out[i] = f.clone() }
+        if inner.numbered { out[i] = move f }
         out[i].also = move also
     }
-    open_pasts(inner.past, v.path, v.view[0].space, "", [], mut lake, pool, mut out)?
+    // `AT` in the view wins over the version that the view itself is read at.
+    let past: Vec<sql.TableRef> = []
+    for t in inner.past {
+        let .Past { path, moment, alias, columns, at } = t else { continue }
+        let full: Vec<str> = v.view[0].front(path)
+        full.append_cloned(path)
+        if full.len() > 2 && full[0] == VIEW_VERSION_MARK { full = full[2..full.len()].to_vec() }
+        past.push(sql.TableRef.Past { path: move full, moment: moment.clone(), alias: alias.clone(), columns: columns.clone(), at: at })
+    }
+    let next: Vec<Vec<str>> = open_pasts(past, v.path, [], "", [], mut lake, pool, mut out)?
     open_changes(inner.calls, v.path, v.view[0].space, "", [], mut lake, pool, mut out)?
-    let next: Vec<Vec<str>> = []
     for n in inner.paths {
         if is_file(n) { continue }
         let full: Vec<str> = v.view[0].front(n)
@@ -268,17 +339,19 @@ priv fn open_inside(v: TableInfo, seen: scan.Sighted, mut lake: Lake, pool: objs
 }
 
 /// [[open_all]], as a step of its own in a profile.
-priv fn open_noted(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn open_noted(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let id: u64 = pool.trace.begin("open tables")
     defer pool.trace.end(id)
     if id > 0 { for n in names.paths { pool.trace.table(std.text.join(n, ".")) } }
     pool.heed()
     defer pool.unheed()
-    open_all(names, text, known, mut lake, pool) catch { e => fail stopped_or(e, pool) }
+    open_all(names, text, known, mut lake, pool, limits) catch { e => fail stopped_or(e, pool) }
 }
 
 /// Opens the tables called `names`, side by side.
 priv fn open_tables(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // Before any of them is looked for, so that the first name in an error says nothing about which of them exist.
+    for n in names { check_table_right(lake, n, .Select)? }
     if lake.turn is .Some(_) || lake.nested_pins != 0 { open_in_turn(names, mut lake, pool)? } else { open_now(names, mut lake, pool)? }
 }
 
@@ -311,7 +384,10 @@ priv fn open_now(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> V
 /// Whether a statement may read a table by the name `n`.
 priv fn may_name(n: Vec<str>, lake: Lake) needs { std.sys.Fs } fails { Error } {
     if !lake.open && !stays_inside(n) && !lake.is_step_table(n) { fail .Catalog { error: .NoTable { name: n.clone() } } }
-    if (is_place(n) || !stays_inside(n)) && !lake.is_temp_place(n) && !lake.is_step_table(n) { check_external_path(lake, n[0])? }
+    if (is_place(n) || !stays_inside(n)) && !lake.is_temp_place(n) && !lake.is_step_table(n) {
+        check_admin_only(lake, "reading a table by path or URL")?
+        check_external_path(lake, n[0])?
+    }
 }
 
 /// [[open_now]] for names of different tables.
@@ -334,17 +410,29 @@ priv fn open_each(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> 
         if cached_tables(full, urls, lake, pool) is .Some((cs, ds)) {
             pool.doubt(ds)
             lake.note_places(full, [cs[i].location.clone() for i in 0..full.len()])
-            for i in 0..cs.len() { out.push(TableInfo { path: if i < named.len() { named[i].clone() } else { placed[i - named.len()].clone() }, table: cs[i].clone() }) }
+            for i in 0..cs.len() {
+                let p: Vec<str> = if i < named.len() { named[i].clone() } else { placed[i - named.len()].clone() }
+                let orig: TableOrigin = origin_for_path(p, lake)
+                out.push(TableInfo { path: move p, table: cs[i].clone(), origin: move orig })
+            }
             return out
         }
     }
     if full.len() > 0 {
         let found: Vec<tabular.Table> = lake.rest[0].load_tables(full, pool) catch { e => fail .Catalog { error: e.clone() } }
         lake.note_places(full, [t.location.clone() for t in found])
-        for i in 0..named.len() { out.push(TableInfo { path: named[i].clone(), table: found[i].clone() }) }
+        for i in 0..named.len() { out.push(TableInfo { path: named[i].clone(), table: found[i].clone(), origin: origin_for_path(named[i], lake) }) }
     }
-    let found: Vec<tabular.Table> = open_places(urls, pool)?
-    for i in 0..placed.len() { out.push(TableInfo { path: placed[i].clone(), table: found[i].clone() }) }
+    let found: Vec<tabular.Table> = open_places(urls, pool) catch { e => {
+        if lake.access.enabled && e is .Scan { error: .Store { error: se } } && missing_table(se) is .Some(place) {
+            for i in 0..placed.len() {
+                if !is_place(placed[i]) && urls[i] == place { fail .Catalog { error: .NoTable { name: placed[i].clone() } } }
+            }
+            if placed.len() == 1 && !is_place(placed[0]) { fail .Catalog { error: .NoTable { name: placed[0].clone() } } }
+        }
+        fail e
+    } }
+    for i in 0..placed.len() { out.push(TableInfo { path: placed[i].clone(), table: found[i].clone(), origin: origin_for_path(placed[i], lake) }) }
     out
 }
 
@@ -352,6 +440,8 @@ priv fn open_each(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> 
 pub struct Prepared {
     pub statement: Statement,
     pub tables: Vec<TableInfo>,
+    /// Join build caching metadata when the query is deterministic and reads cacheable tables.
+    priv join_meta: Option<Box<JoinMeta>> = .None,
 }
 
 /// Parses `text`, opens its tables in `lake`, and plans it.
@@ -363,17 +453,19 @@ pub fn prepare_with(text: str, values: Vec<Value>, mut lake: Lake, pool: objstor
     let scope_key = enter_nested(mut lake, pool, limits)?
     defer leave_nested(mut lake, scope_key, pool)
     lake.sources.next_statement()
+    lake.forget_numbers()
+    let lim: Limits = Limits { scan: opt }
     if graph_syntax(lake) || has_extension_hook(lake.extensions, "syntax") {
         let (s, wanted, rewritten) = parse_in_catalog(text, mut lake, pool)?
         let source = rewritten ?? text.clone()
         if s is .Query { .. } { pre_bind_extensions(lake.extensions, source)? }
-        let .Query { query: q } = lake.fill_in(s, source, [], Limits { scan: opt })? else { fail said("this isn't a query") }
-        return prepare_query(q, source, constants_of(values, wanted)?, mut lake, pool, opt, false, false, true)?
+        let .Query { query: q } = lake.filled(s, source, [], lim, pool)? else { fail said("this isn't a query") }
+        return prepare_query(q, source, constants_of(values, wanted)?, mut lake, pool, opt, false, lim, false, true)?
     }
     let (q, wanted) = sql.parse_counting(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
     pre_bind_extensions(lake.extensions, text)?
-    let .Query { query: q } = lake.fill_in(.Query { query: move q }, text, [], Limits { scan: opt })? else { fail said("this isn't a query") }
-    prepare_query(q, text, constants_of(values, wanted)?, mut lake, pool, opt, false, false, true)?
+    let .Query { query: q } = lake.filled(.Query { query: move q }, text, [], lim, pool)? else { fail said("this isn't a query") }
+    prepare_query(q, text, constants_of(values, wanted)?, mut lake, pool, opt, false, lim, false, true)?
 }
 
 priv fn syntax_error(text: str, at: u64, what: str) -> Error {
@@ -394,23 +486,25 @@ priv fn constants_of(values: Vec<Value>, wanted: u64) -> Vec<exec.Ex> fails { Er
 priv fn check_stopped(pool: objstore.Pool) fails { Error } { if pool.stopped() { fail .Scan { error: .Cancelled } } }
 
 /// Why a step that reads failed: whatever a stop made fail, the stop is the reason.
-fn stopped_or(e: Error, pool: objstore.Pool) -> Error { if pool.stopped() { .Scan { error: .Cancelled } } else { e.clone() } }
+priv fn stopped_or(e: Error, pool: objstore.Pool) -> Error { if pool.stopped() { .Scan { error: .Cancelled } } else { e.clone() } }
 
 /// Plans `q`, which was read from `text`. TIMETZ and TIME_NS are given out as text unless whoever reads the answer knows `clocks`.
-priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions = scan.ScanOptions {}, clocks: bool = false, native_result: bool = false, direct: bool = false) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions = scan.ScanOptions {}, clocks: bool = false, limits: Limits = Limits {}, native_result: bool = false, direct: bool = false) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     pool.heed()
     defer pool.unheed()
-    plan_query(q, text, known, mut lake, pool, opt, clocks, native_result, direct) catch { e => fail stopped_or(e, pool) }
+    plan_query(q, text, known, mut lake, pool, opt, clocks, limits, native_result, direct) catch { e => fail stopped_or(e, pool) }
 }
 
-priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions, clocks: bool, native_result: bool, direct: bool) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions, clocks: bool, limits: Limits, native_result: bool, direct: bool) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     check_stopped(pool)?
     let names: Names = names_in(q)
-    let tables: Vec<TableInfo> = open_noted(names, text, known, mut lake, pool)?
+    let tables: Vec<TableInfo> = open_noted(names, text, known, mut lake, pool, limits)?
     let binding: u64 = pool.trace.begin("bind")
     defer pool.trace.end(binding)
-    let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, lake, pool, opt)?
-    let s: Statement = bind_result(q, tables, known, pivots, lake.now(), lake.lucky(), clocks, lake.extensions, native_result || lake.nested_read) catch { e => {
+    let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, mut lake, pool, opt)?
+    let regclasses: Option<str> = maybe_regclasses(query_uses_regclass(q, tables, known, lake), mut lake, pool)?
+    let luck: exec.Luck = lake.lucky()
+    let s: Statement = bind_with_tables(q, mut tables, known, pivots, lake.now(), luck, clocks, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire, lake.extensions, native_result || lake.nested_read) catch { e => {
         // Only a direct query has the corresponding source text. No
         // retries on execution errors, observer vetoes or generated SQL.
         if !direct || lake.nested_read || known.len() > 0 || !(e is .Query { .. } | .Unsupported { .. }) {
@@ -419,16 +513,31 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
         check_stopped(pool)?
         let .Some((replacement, source)) = operator_query(lake, text, opt)? else { fail located(text, e) }
         pool.trace.end(binding)
-        return plan_query(replacement, source, [], mut lake, pool, opt, clocks, native_result, false)?
+        return plan_query(replacement, source, [], mut lake, pool, opt, clocks, limits, native_result, false)?
     } }
     plan_extensions(mut s, lake.extensions, "post_bind") catch { e => fail located(text, e) }
+    let drew: bool = s.sown || s.luck != luck
+    if (lake.recalls || lake.numbers.len() > 0) && lake.extensions.len() > 0 && query_callbacks(s, lake.extensions) {
+        lake.numbered_callbacks = true
+    }
+    if lake.recalls { lake.recall_query(names, text, known, tables, drew || lake.numbered_callbacks) }
+    let views_timed: bool = tables.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).timed })
+    let volatile: bool = names.timed || views_timed || drew || lake.numbers.len() > 0 || names.pivots.len() > 0 || lake.pl_vars.len() > 0 || lake.pl_params.len() > 0 || regclasses is .Some(_)
+    let cacheable: Vec<bool> = if volatile { [] } else { [is_cacheable_table(t, lake) for t in tables] }
+    let join_meta: Option<Box<JoinMeta>> = if !volatile && cacheable.any(|b: bool| -> bool { b }) {
+        .Some(Box.new(JoinMeta {
+            cacheable: move cacheable,
+            session: SessionKey { zone: lake.kept.zone.clone(), collation: lake.kept.collation.clone(), dividing: lake.kept.dividing, numbers_keys: opt.takes(.IdKeys), caller: lake.caller_cache_key(), pg_wire: lake.pg_wire },
+        }))
+    } else { .None }
     lake.sow(s)
+    s.numbers = lake.numbering()
     pool.trace.end(binding)
     check_stopped(pool)?
     let better: u64 = pool.trace.begin("optimize")
     defer pool.trace.end(better)
     let optimized = optimize_extensions(mut s, opt, lake.extensions) catch { e => fail located(text, e) }
-    let p = Prepared { statement: move optimized, tables: move tables }
+    let p = Prepared { statement: move optimized, tables: move tables, join_meta: move join_meta }
     pool.trace.end(better)
     check_stopped(pool)?
     lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) }
@@ -474,6 +583,12 @@ pub struct Answer {
     priv order: Option<Order> = .None,
     /// How long that has taken, in nanoseconds.
     pub sorting: u64 = 0,
+    /// PostgreSQL command kind of a statement resolved from `EXECUTE`, `EXECUTE IMMEDIATE`, or `DO`.
+    pub pg_kind: Option<PgCommandKind> = .None,
+    /// Notices raised during execution (e.g., `RAISE NOTICE` in a `DO` block).
+    pub notices: Vec<Notice> = [],
+    /// Serialized visible-relations table for formatting `regclass` columns.
+    pub regclasses: str = "",
 }
 
 /// An ORDER BY that is left to whoever reads the rows, so that sorted ones aren't written to disk once more.
@@ -484,6 +599,9 @@ pub struct Order {
 }
 
 pub fn Answer.rows(a: Answer) -> u64 { a.runner.ctx.rows(a.table) }
+
+/// Bytes that the statement wrote to temporary files.
+pub fn Answer.spilled(a: Answer) -> u64 { a.runner.ctx.spilled().0 }
 
 /// Whether a value is null.
 pub fn Answer.is_null(a: Answer, row: u64, column: u64) -> bool requires column < a.ids.len() { !a.column(column).has(row) }
@@ -588,7 +706,16 @@ pub fn Piece.of(rows: u64, loosely: bool = false) -> Piece { Piece { rows: rows,
 /// A value as text, with `NULL` for null.
 pub fn Answer.show(a: Answer, row: u64, column: u64) -> str requires column < a.ids.len() {
     if a.clocks is .Some(z) && is_zoned(a.types[column]) && !a.is_null(row, column) { return exec.show_moment_in(z, a.types[column], a.column(column).vals[row]) }
+    if a.clocks is .Some(_) && a.types[column] is .Nested(k) && !a.is_null(row, column) {
+        let buf: Vec<u8> = []
+        exec.push_nested_in(a.clocks, a.runner.ctx.shapes[k.to_u64()], a.words(column).at(a.column(column).vals[row].to_u64()), mut buf)
+        return std.text.from_utf8_lossy(buf)
+    }
     if a.types[column] is .TimeNs | .TimeTz && !a.is_null(row, column) { return exec.show_kind(a.types[column], exec.Wide.of(a.column(column).vals[row])) }
+    if !a.is_null(row, column) {
+        if a.types[column] == .RegType || (column < a.said.len() && a.said[column] == "REGTYPE") { return exec.show_regtype(a.column(column).vals[row]) }
+        if a.types[column] == .RegClass || (column < a.said.len() && a.said[column] == "REGCLASS") { return exec.show_regclass(a.column(column).vals[row], a.regclasses) }
+    }
     let out: str = a.runner.ctx.show(a.table, row, a.ids[column])
     if a.types[column] != .Single || out == "NULL" { return out }
     // Its registers are doubles, which have more digits.
@@ -611,7 +738,8 @@ pub fn Prepared.run(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions) -> 
 pub fn Prepared.run_within(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, measure: bool = false) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    p.run_as(pool, opt, memory, dir, true, measure)?
+    let none: Option<Box<JoinCache>> = .None
+    p.run_as(mut none, pool, opt, memory, dir, true, measure)?
 }
 
 /// The same, but unless it is to be `whole` the answer may stay on disk, for [[Answer.open_piece]]. Then
@@ -619,46 +747,57 @@ pub fn Prepared.run_within(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptio
 pub fn Prepared.run_keeping(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    p.run_as(pool, opt, memory, dir, whole, false, outlet, flow)?
+    let none: Option<Box<JoinCache>> = .None
+    p.run_as(mut none, pool, opt, memory, dir, whole, false, outlet, flow)?
 }
 
-priv fn Prepared.run_as(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
+/// Like [[Prepared.run_keeping]], borrowing and updating `cache` for cross-query hash join build reuse.
+priv fn run_prepared_with_cache(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool = false, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    p.run_as(mut cache, pool, opt, memory, dir, whole, measure, outlet, flow)?
+}
+
+priv fn Prepared.run_as(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     pool.heed()
     defer pool.unheed()
-    p.run_heeding(pool, opt, memory, dir, whole, measure, outlet, flow) catch { e => fail stopped_or(e, pool) }
+    p.run_heeding(mut cache, pool, opt, memory, dir, whole, measure, outlet, flow) catch { e => fail stopped_or(e, pool) }
 }
 
-priv fn Prepared.run_heeding(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet>, flow: Option<view std.sync.Shared<exec.Flow>>) -> Answer
+priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet>, flow: Option<view std.sync.Shared<exec.Flow>>) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     // What a recording asks for costs a look at the clock for each batch and step.
     let run: u64 = pool.trace.begin("run")
     defer pool.trace.end(run)
-    let from: Since = if measure || run > 0 { Since { ns: std.perf.now_ns(), net: pool.stats() } } else { Since {} }
+    let from: Since = if measure || run > 0 { Since { ns: profile_now(), net: pool.stats() } } else { Since {} }
     let sizes: u64 = pool.trace.begin("read statistics")
     let stats: Vec<TableStats> = read_stats(p.statement, p.tables, pool, opt.takes(.Counts)) catch { e => fail located("", e) }
     pool.trace.end(sizes)
     // Late statistics rewrites would change the edge paths registered by a
     // physical observer. Keep its optimized tree intact until execution.
     if p.statement.physical.len() != 0 {
-        return run_bound(p.statement, p.tables, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?
+        return run_bound(p.statement, p.tables, .None, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?
     }
     let applying: u64 = pool.trace.begin("apply statistics")
-    let counted: Option<Statement> = with_listed_counts(p.statement, stats) catch { e => fail located("", e) }
-    let asked: Statement = counted ?? p.statement.clone()
-    let settled: Option<Statement> = if opt.takes(.Counts) { without_nulls(asked, p.tables, stats) catch { e => fail located("", e) } } else { .None }
-    if opt.takes(.Counts) { if with_full_counts(settled ?? asked, p.tables, stats) is .Some(x) { settled = .Some(move x) } }
-    let told: Option<Statement> = if opt.takes(.Counts) { with_file_totals(settled ?? asked, p.tables, stats) catch { e => fail located("", e) } } else { .None }
-    if told is .Some(_) { settled = move told }
-    if with_told_numbers(settled ?? asked, p.tables, stats) is .Some(x) { settled = .Some(move x) }
-    if !opt.table_order { settled = .Some(without_places(settled ?? asked)) }
-    else if with_small_order(settled ?? asked, stats) is .Some(x) { settled = .Some(move x) }
+    let settled: Option<Statement> = with_listed_counts(p.statement, stats) catch { e => fail located("", e) }
+    if opt.takes(.Counts) {
+        let wn: Option<Statement> = without_nulls(settled ?? p.statement, p.tables, stats) catch { e => fail located("", e) }
+        if wn is .Some(x) { settled = .Some(move x) }
+        if with_full_counts(settled ?? p.statement, p.tables, stats) is .Some(x) { settled = .Some(move x) }
+        let ft: Option<Statement> = with_file_totals(settled ?? p.statement, p.tables, stats) catch { e => fail located("", e) }
+        if ft is .Some(x) { settled = .Some(move x) }
+    }
+    if with_told_numbers(settled ?? p.statement, p.tables, stats) is .Some(x) { settled = .Some(move x) }
+    if opt.takes(.LateExtremes) { if with_last_rows(settled ?? p.statement, stats) is .Some(x) { settled = .Some(move x) } }
+    if !opt.table_order { settled = .Some(without_places(settled ?? p.statement)) }
+    else if with_small_order(settled ?? p.statement, stats) is .Some(x) { settled = .Some(move x) }
     pool.trace.end(applying)
     match settled {
-        .Some(s) => run_bound(s, p.tables, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?,
-        .None => run_bound(asked, p.tables, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?,
+        .Some(s) => run_bound(s, p.tables, p.join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?,
+        .None => run_bound(p.statement, p.tables, p.join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?,
     }
 }
 
@@ -668,7 +807,7 @@ priv const LEAST_FETCHED: u64 = 67_108_864
 /// About what two encoded row groups take, which is how many may wait for each worker.
 priv const ENCODED_BYTES: u64 = 16_777_216
 
-priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
+priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<JoinMeta>>, mut cache: Option<Box<JoinCache>>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let setting: u64 = pool.trace.begin("set up")
@@ -684,9 +823,11 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSta
     if memory != std.u64.MAX {
         // Encoded row groups that wait for whoever writes them take their share of the limit.
         ctx.limit_memory(if outlet is .Some(_) { memory - std.num.min(memory / 8, opt.workers * ENCODED_BYTES) } else { memory }, dir)
+        ctx.limit_files(opt.spilled)
         pool.spills_to(ctx.temporary())
     }
     let r: Runner = new_runner(s, tables, move stats, move ctx, within)
+    init_join_run(mut r, join_meta, mut cache, opt)
     if watched {
         r.ctx.measure = true
         r.opt.measure = true
@@ -699,18 +840,30 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSta
     let heading: Option<exec.Heading> = if flow is .Some(_) && outlet is .None { heading_of(s, tables) } else { .None }
     let done: Result<(u64, Vec<u64>), exec.Error> = if flow is .Some(f) && heading is .Some(h) { try run_flowing(s, mut r, pool, whole, f, h, mut order) } else { try run_statement(s, mut r, pool, whole, outlet, mut order) }
     pool.trace.end(running)
+    finish_join_run(mut r, mut cache)
     // Numbers that were taken stay so, whatever became of the statement.
     if numbered { pool.sequences.with(|mut s: Vec<sequence.Sequence>| { s = r.ctx.lent() }) }
+    // Numbers that a statement took before it failed are gone too, as in Postgres.
+    if s.numbers is .Some(n) { if (try n.settle(pool)) is .Err(e) { if done is .Ok(_) {
+        r.ctx.close_quickly()
+        fail e.clone()
+    } } }
     if watched { emit(r, from, run, done is .Err(_), pool) }
     hand_back(mut r.stats, pool)
     if whole || done is .Err(_) { r.ctx.close_quickly() }
     match move done {
         .Ok(x) => {
             let (t, ids) = move x
-            Answer { names: s.names.clone(), types: s.types.clone(), said: s.said.clone(), runner: move r, table: t, ids: move ids, order: move order }
+            Answer { names: s.names.clone(), types: s.types.clone(), said: s.said.clone(), runner: move r, table: t, ids: move ids, order: move order, regclasses: s.regclasses.clone() }
         }
         .Err(e) => { fail located("", e) }
     }
+}
+
+/// Settles cached join builds before `keep_only` drops intermediate tables and indexes.
+priv fn finish_statement(mut r: Runner, t: u64) {
+    settle_join_cache(mut r, t)
+    r.ctx.keep_only(t)
 }
 
 /// [[run_statement]] with rows that may leave through `f` meanwhile.
@@ -724,9 +877,11 @@ priv fn run_flowing(s: Statement, mut r: Runner, pool: objstore.Pool, whole: boo
 
 /// What runs `s` in `ctx`.
 priv fn new_runner(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableStats>, move ctx: exec.Context, opt: scan.ScanOptions) -> Runner {
+    let uses: Vec<u64> = uses_of(s)
+    let once: Vec<bool> = read_once(s.plan, uses)
     Runner {
         ctx: move ctx, opt: opt, tables: tables.clone(), scans: [], trace: [], stats: move stats,
-        columns: s.columns.clone(), shared: s.shared.clone(), made: [.None for _ in s.shared], uses: uses_of(s), scanned: tables_scanned(s, tables.len()), once: read_once(s.plan, uses_of(s)), params: s.params.clone(),
+        columns: s.columns.clone(), shared: s.shared.clone(), made: [.None for _ in s.shared], uses: move uses, scanned: tables_scanned(s, tables.len()), once: move once, params: s.params.clone(),
         values: [], known: Map.new(), wholes: Map.new(), kept: [], ahead: [], sure: [], begun: false, twins: [], profile: [],
         unseen: if opt.table_order { lone_places(s) } else { [] },
     }
@@ -757,16 +912,24 @@ priv fn run_statement_tree(s: Statement, mut r: Runner, pool: objstore.Pool, who
         let every: Vec<u64> = [i for i in 0..r.shared.len()]
         let (_, vis_params) = visible_outside_secure(s.plan, r.shared, s.params)
         let main: Plan = if s.params.len() > 0 && r.opt.takes(.Together) { values_together(mut r, s.plan, vis_params, pool)? } else { s.plan.clone() }
+        if s.params.len() > 0 && r.opt.takes(.Share) {
+            main = values_scanned_once(mut r, main, vis_params)
+            every = [i for i in 0..r.shared.len()]
+        }
+        let changed: Option<u64> = .None
         for k in 0..s.params.len() {
             if s.params[k].inner {
                 r.values.push(exec.Ex { op: .Param, typ: s.params[k].typ, v: k.to_i64() })
                 continue
             }
-            let v: exec.Ex = if vis_params[k] { param_value(mut r, k, r.values.clone(), every, pool)? } else { param_value_hidden(mut r, k, r.values.clone(), every, pool)? }
+            let query: Plan = r.params[k].plan.with_params(r.values)?
+            fill_shared(mut r.shared, r.made, every, r.values, changed)?
+            let v: exec.Ex = if vis_params[k] { param_value(mut r, k, query, pool)? } else { param_value_hidden(mut r, k, query, pool)? }
             r.values.push(move v)
+            changed = .Some(k)
         }
-        fill_shared(mut r, every, r.values.clone())?
-        main.with_params(r.values)?
+        fill_shared(mut r.shared, r.made, every, r.values, changed)?
+        substitute(move main, r.values)?
     }
     if r.opt.takes(.Fuse) { plan = groups_fused(mut r, plan) }
     if r.opt.takes(.Split) { plan = readers_first(mut r, plan, pool)? }
@@ -781,14 +944,14 @@ priv fn run_statement_tree(s: Statement, mut r: Runner, pool: objstore.Pool, who
     }
     if plan is .Sort { input, keys, limit: .None, offset: 0 } && keys.len() > 0 && !has_twice(ids) && r.opt.takes(.SortElim) {
         if sort_elim(mut r, input, keys, .None, 0, pool)? is .Some(t) {
-            r.ctx.keep_only(t)
+            finish_statement(mut r, t)
             return (t, move ids)
         }
     }
     if outlet is .Some(o) && plan is .Sort { input, keys, limit: .None, offset: 0 } && !has_twice(ids) {
         let from: Pipe = lower(mut r, input, [], pool)?
         if in_file_order(mut r, from, input.outputs(), keys, .None, 0, pool)? is .Some(t) {
-            r.ctx.keep_only(t)
+            finish_statement(mut r, t)
             return (t, move ids)
         }
         let t: u64 = store(mut r, from, input.outputs(), pool, .None, .Some([k.id for k in keys]), if keys.len() > 0 { .Some(keys[0].clone()) } else { .None })?
@@ -797,13 +960,13 @@ priv fn run_statement_tree(s: Statement, mut r: Runner, pool: objstore.Pool, who
             noted(mut r, "sort and write", begin, r.ctx.rows(t), [], pool)
             t = literal_rows(mut r, ids, [], pool)?
         } else { t = exec.sort(mut r.ctx, t, keys, .None, 0, .Some(pool.halted()))? }
-        r.ctx.keep_only(t)
+        finish_statement(mut r, t)
         return (t, move ids)
     }
     if !whole && outlet is .None && plan is .Sort { input, keys, limit: .None, offset: 0 } && keys.len() > 0 && !has_twice(ids) {
         let from: Pipe = lower(mut r, input, [], pool)?
         if in_file_order(mut r, from, input.outputs(), keys, .None, 0, pool)? is .Some(t) {
-            r.ctx.keep_only(t)
+            finish_statement(mut r, t)
             return (t, move ids)
         }
         let t: u64 = store(mut r, from, input.outputs(), pool, .None, .None, .Some(keys[0].clone()))?
@@ -813,7 +976,7 @@ priv fn run_statement_tree(s: Statement, mut r: Runner, pool: objstore.Pool, who
             t = exec.sort(mut r.ctx, t, keys, .None, 0, .Some(pool.halted()))?
             noted(mut r, "sort", begin, r.ctx.rows(t), [], pool)
         }
-        r.ctx.keep_only(t)
+        finish_statement(mut r, t)
         return (t, move ids)
     }
     if plan is .Project { input, items } && input is .Cut { .. } && all_columns(items) {
@@ -832,7 +995,7 @@ priv fn run_statement_tree(s: Statement, mut r: Runner, pool: objstore.Pool, who
         let w: Pipe = lower(mut r, plan, [], pool)?
         store(mut r, w, ids, pool, to, s.by_number)?
     }
-    r.ctx.keep_only(t)
+    finish_statement(mut r, t)
     if whole { r.ctx.load(t)? }
     (t, move ids)
 }
@@ -843,21 +1006,23 @@ priv fn all_columns(items: Vec<(u64, exec.Ex)>) -> bool {
 }
 
 /// Puts `values` into those of the shared queries `which` that haven't run.
-priv fn fill_shared(mut r: Runner, which: Vec<u64>, values: Vec<exec.Ex>) fails { exec.Error } {
-    for i in which { if r.made[i] is .None { r.shared[i] = r.shared[i].with_params(values)? } }
+priv fn fill_shared(mut plans: Vec<Plan>, made: Vec<Option<u64>>, which: Vec<u64>, values: Vec<exec.Ex>, changed: Option<u64> = .None) fails { exec.Error } {
+    for i in which {
+        if made[i] is .Some(_) { continue }
+        // Always settle constants on the first pass. Later passes add just one scalar value.
+        if changed is .Some(k) && !depends(plans[i], [], [k]) { continue }
+        substitute_in(mut plans[i], values)?
+    }
 }
 
-/// Runs value `k`, given the values it may read. `shared` are the shared queries that may need them.
-priv fn param_value(mut r: Runner, k: u64, values: Vec<exec.Ex>, shared: Vec<u64>, pool: objstore.Pool) -> exec.Ex
+/// Runs the query for scalar value `k` after its inputs have been filled.
+priv fn param_value(mut r: Runner, k: u64, plan: Plan, pool: objstore.Pool) -> exec.Ex
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    let q: Param = r.params[k].clone()
-    let plan: Plan = q.plan.with_params(values)?
-    fill_shared(mut r, shared, values)?
     let w: Pipe = lower(mut r, plan, [], pool)?
     let t: u64 = store(mut r, w, plan.outputs(), pool)?
     if r.ctx.rows(t) == 1 { r.ctx.load(t)? }
-    let v: exec.Ex = value_of(r.ctx, t, q)?
+    let v: exec.Ex = value_of(r.ctx, t, r.params[k])?
     r.trace.push("value $k is ${v.describe()}")
     v
 }

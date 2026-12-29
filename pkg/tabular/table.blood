@@ -25,6 +25,8 @@ pub struct Field {
     /// What the table says its type is where Iceberg has no such type, in the order of `nested`, or first for a single value. Empty
     /// for what is just what it is stored as.
     pub declared: Vec<str> = [],
+    /// Fixed lengths of lists in `nested` (parallel to `nested`, 0 where variable), or empty when none has a fixed length.
+    pub lengths: Vec<i64> = [],
     /// What rows get that don't say, in SQL, if the table's own metadata can't say it. Worked out for each row that is written.
     pub preset: str = "",
     /// What fields of the structs inside its lists and maps read as in rows from before they existed, each with its id and type.
@@ -33,6 +35,9 @@ pub struct Field {
 
 /// From this id down, a field is one of files that no table knows. They match it by name, whatever its case.
 pub const PLAIN_ID: i32 = -1001
+
+/// Whether the table promises a value in every row. Files that no table knows promise nothing for each other: `required` is what the first says.
+pub fn Field.never_null(f: Field) -> bool { f.required && f.id > PLAIN_ID }
 
 /// Reserved field id of the synthesized rowid column: file row offset + position, deleted positions included.
 pub const COUNT_ID: i32 = -8
@@ -180,6 +185,16 @@ pub struct Table {
     /// Whether metadata gives the types of columns with ids from [[PLAIN_ID]] down. Otherwise they are those of the first file,
     /// and other files have to agree.
     pub typed: bool = false,
+    /// External file source metadata (`CREATE TABLE ... WITH (format = '...', location = '...')`), or `.None` for Iceberg tables.
+    pub external: Option<External> = .None,
+}
+
+/// External file source backing a metadata-only table.
+@derive(Eq, Show)
+pub struct External {
+    pub format: str,
+    pub location: str,
+    pub options: Vec<(str, str)> = [],
 }
 
 /// A constraint that iceblood checks whenever it writes rows. Other writers don't know of it, so nothing may be concluded from it.
@@ -191,6 +206,8 @@ pub struct Rule {
     pub columns: Vec<(i32, str)> = [],
     /// The condition of a check, with those names.
     pub sql: str = "",
+    /// What the rows of a computed key differ in, with those names.
+    pub keys: Vec<str> = [],
 }
 
 /// An index as `CREATE INDEX` makes it without another kind: data files written while it is there have Bloom filters for its columns.
@@ -201,6 +218,10 @@ pub struct Lookup {
     pub columns: Vec<i32>,
     /// Whether a constraint of the same name keeps the values unique.
     pub unique: bool = false,
+    /// What an index over expressions is of, columns included. Empty for one over columns alone.
+    pub keys: Vec<str> = [],
+    /// The columns that those read, and what they were called when it was made.
+    pub read: Vec<(i32, str)> = [],
 }
 
 /// A column that is worked out from others of its row whenever it is read. Only iceblood knows of it.
@@ -242,11 +263,13 @@ pub enum RuleKind {
     Primary
     Unique
     Check
+    /// A key of expressions, as `CREATE UNIQUE INDEX` makes it. Versions that don't know it refuse to write to the table.
+    Computed
     /// One of another version of iceblood, or one that can't be read.
     Unknown
 }
 
-pub fn RuleKind.text(k: RuleKind) -> str { match k { .Primary => "primary key", .Unique => "unique", .Check => "check", .Unknown => "" } }
+pub fn RuleKind.text(k: RuleKind) -> str { match k { .Primary => "primary key", .Unique => "unique", .Check => "check", .Computed => "unique expressions", .Unknown => "" } }
 
 /// A Puffin file. Of its blobs only those that this engine writes are listed.
 @derive(Eq, Show)
@@ -271,6 +294,32 @@ pub fn Table.declare(mut t: Table, types: Vec<(i32, str)>) {
             said.push(move one)
         }
         if said.any(|s: str| -> bool { s.len() > 0 }) { t.fields[i].declared = move said }
+    }
+}
+
+/// Notes the fixed lengths of list fields with the ids in `lengths`.
+pub fn Table.list_lengths(mut t: Table, lengths: Vec<(i32, str)>) {
+    if lengths.len() == 0 { return }
+    for i in 0..t.fields.len() {
+        let f: view Field = t.fields[i]
+        if f.nested.len() == 0 { continue }
+        let out: Vec<i64> = []
+        let any: bool = false
+        for j in 0..f.nested.len() {
+            let n: i64 = 0
+            if f.nested[j].form == .List {
+                let id: i32 = if j == 0 { f.id } else { f.nested[j].id }
+                for (k, raw) in lengths {
+                    if k == id {
+                        let parsed: i64 = (try std.text.parse_i64(raw)).ok() ?? 0
+                        if parsed > 0 { n = parsed }
+                    }
+                }
+            }
+            if n > 0 { any = true }
+            out.push(n)
+        }
+        if any { t.fields[i].lengths = move out }
     }
 }
 
@@ -308,7 +357,7 @@ pub fn Table.field_by_id(t: Table, id: i32) -> Option<Field> {
 }
 
 /// The type of [[Table.field_by_id]], for what is asked of every file.
-fn Table.type_by_id(t: Table, id: i32) -> Option<Type> {
+pub fn Table.type_by_id(t: Table, id: i32) -> Option<Type> {
     for f in t.fields { if f.id == id { return .Some(f.typ) } }
     for i in 0..t.past.len() {
         let f: view Field = t.past[t.past.len() - 1 - i]
@@ -339,6 +388,13 @@ priv fn parse_type(c: std.json.Cursor) -> Type fails { std.json.Bad } {
     type_from(c.as_str()?)
 }
 
+/// Precision of a declared SQL or Iceberg decimal. Execution can use wider intermediates.
+pub type DecimalPrecision = u64 where self >= 1 && self <= 38
+
+pub fn decimal_precision(digits: u64, scale: u64) -> Option<DecimalPrecision> {
+    if scale > digits { .None } else { DecimalPrecision.check(digits) }
+}
+
 /// The type of single values that metadata calls `s`.
 pub fn type_from(s: str) -> Type {
     if s == "int" { return .Int }
@@ -364,7 +420,7 @@ pub fn type_from(s: str) -> Type {
         let comma: u64 = inner.find(",") catch { _ => return .Other }
         let digits: u64 = std.text.parse_u64(inner[0..comma].trim()) catch { _ => return .Other }
         let scale: u64 = std.text.parse_u64(inner[comma + 1..inner.len()].trim()) catch { _ => return .Other }
-        if digits >= 1 && digits <= 38 && scale <= digits { return .Decimal { precision: digits.to_u32(), scale: scale.to_u32() } }
+        if decimal_precision(digits, scale) is .Some(p) { return .Decimal { precision: p.to_u32(), scale: scale.to_u32() } }
     }
     .Other
 }
@@ -384,7 +440,7 @@ pub fn parse_fields(schema: std.json.Cursor) -> Vec<Field> fails { std.json.Bad 
 }
 
 /// Structs may be this deep in one another. What is deeper is left out.
-const MAX_STRUCTS: u64 = 32
+priv const MAX_STRUCTS: u64 = 32
 
 /// The fields of `schema` and of the structs in it. `within` starts their names, and `required` says
 /// whether what they are in always has a value.

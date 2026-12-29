@@ -99,6 +99,7 @@ Rows are read once. If a statement runs before an earlier result is read to the 
 | `INTERVAL` | `{ months, days, nanoseconds }`, with `nanoseconds` as `bigint` |
 | `BLOB`, `GEOMETRY` | `Uint8Array` |
 | Lists, `STRUCT`, `MAP` | `Array`, object, `Map` |
+| `VARIANT` | By the type of each value, with all integers as `BIGINT`. `arrow()` keeps the [encoded bytes](sql.md#storage-shredding-and-arrow) |
 
 `JSON.stringify` refuses `bigint`. With `connect({ bigint: false })` these types are numbers, and reading a value beyond `Number.MAX_SAFE_INTEGER` rejects with a `RangeError`.
 

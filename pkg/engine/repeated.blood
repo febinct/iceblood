@@ -12,10 +12,29 @@ priv struct Alias {
     priv from: Vec<u64> = [],
 }
 
+/// Counts groupings outside recursive and secured queries, up to two.
+@derive(Copy)
+priv struct AggCounter { priv n: u64 = 0 }
+
+impl PlanVisitor for AggCounter {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Recurse { .. } | .Secure { .. } { return false }
+        if p is .Aggregate { .. } {
+            v.n += 1
+            if v.n >= 2 { return true }
+        }
+        visit_inputs(p, mut v)
+    }
+}
+
 /// Shares the groupings that come twice in what `s` runs itself. Queries that are shared already come
 /// before these, so what they read stays with them.
 priv fn share_repeated(mut s: Statement) {
     share_values(mut s)
+    let aggs = AggCounter {}
+    let _ = aggs.node(s.plan)
+    if aggs.n < 2 { for p in s.params { if !p.inner { if aggs.node(p.plan) { break } } } }
+    if aggs.n < 2 { return }
     let all: Vec<WrittenGrouping> = []
     groupings(s.plan, .None, mut all)
     for p in s.params { if !p.inner { groupings(p.plan, .None, mut all) } }
@@ -64,11 +83,21 @@ priv fn written_twice(all: Vec<WrittenGrouping>, columns: Vec<ColumnInfo>) -> Ve
     found
 }
 
+@derive(Copy)
+priv struct NodeCount { priv n: u64 = 0 }
+
+impl PlanVisitor for NodeCount {
+    fn node(mut v: Self, p: Plan) -> bool {
+        v.n += 1
+        visit_inputs(p, mut v)
+    }
+}
+
 /// How many nodes `p` has.
 priv fn node_count(p: Plan) -> u64 {
-    let n: u64 = 1
-    for i in p.inputs() { n += node_count(i) }
-    n
+    let v = NodeCount {}
+    let _ = v.node(p)
+    v.n
 }
 
 /// Lets subqueries used as values that are the same be one, so that what reads them is the same too.
@@ -155,9 +184,14 @@ priv fn Alias.of(a: Alias, id: u64) -> Option<u64> {
 /// What `a` calls columns `ids`.
 priv fn names_before(a: Alias, ids: Vec<u64>) -> Vec<u64> { [a.of(id) ?? id for id in ids] }
 
-/// Notes that column `y` is `x`, unless they are read differently.
+/// Notes that column `y` is `x`, unless they are read differently. A projection can pass a column on under its own number
+/// (`#4 = #4`) where the other plan's gives it a new one: from there on `y` is the new one, the only one that is still read.
 priv fn Alias.add(mut a: Alias, x: u64, y: u64, columns: Vec<ColumnInfo>) -> bool {
     if columns[x].typ != columns[y].typ || columns[x].tally != columns[y].tally || columns[x].paths != columns[y].paths { return false }
+    if place_in(a.ids, y) is .Some(k) {
+        a.from[k] = x
+        return true
+    }
     a.ids.push(y)
     a.from.push(x)
     true
@@ -253,12 +287,13 @@ priv fn has_same_rows(p: Plan, q: Plan, columns: Vec<ColumnInfo>, mut a: Alias) 
         (.Filter { input: i, all: x }, .Filter { input: k, all: y }) => has_same_rows(i, k, columns, mut a) && a.same(x, y),
         (.Project { input: i, items: x }, .Project { input: k, items: y }) => {
             if !has_same_rows(i, k, columns, mut a) { return false }
-            for (id, e) in y {
+            let from: Vec<u64> = []
+            for (_, e) in y {
                 let at: Option<u64> = for i in 0..x.len() { if a.same([x[i].1.clone()], [e.clone()]) { break .Some(x[i].0) } } else { .None }
-                let .Some(from) = at else { return false }
-                if !a.add(from, id, columns) { return false }
+                let .Some(id) = at else { return false }
+                from.push(id)
             }
-            true
+            a.add_all(from, [id for (id, _) in y], columns)
         }
         (.Region { inner: x }, .Region { inner: y }) => {
             if x.parts.len() != y.parts.len() || x.hung.len() != y.hung.len() { return false }

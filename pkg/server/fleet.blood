@@ -22,14 +22,17 @@ pub struct Berth {
     priv life: u64 = 0,
     /// Whether it runs a query now.
     priv busy: bool = false,
+    /// Since when, or when it last did.
+    priv began_ns: u64 = 0,
     /// Pinned to a transaction: runs only its statements.
     priv kept: bool = false,
     /// When it last ended a query.
     priv used_ns: u64 = 0,
     /// What it may keep of data files: see [[Fleet.grant]].
     priv cache: u64 = 0,
-    /// What its query may hold beside that.
+    /// What its last query may hold beside that.
     priv memory: u64 = 0,
+    priv priority: Priority = .Usual,
 }
 
 pub struct Engine {
@@ -41,15 +44,40 @@ pub struct Engine {
     priv links: Vec<Conn>,
 }
 
+/// How the memory of an engine's query may change: see [[broke]].
+@derive(Copy, Eq, Show)
+pub struct Scope {
+    /// The most of [[Berth.memory]] that the query may come to have, or 0 if it stays what it is, and what its engine was told last.
+    priv most: u64 = 0,
+    priv aim: u64 = 0,
+    /// Until when it gets no more, as it just had to give some back.
+    priv rests_until: u64 = 0,
+    /// Whether the engine was asked to give back what it doesn't use since its last query.
+    priv asked: bool = false,
+}
+
 pub struct Fleet {
     priv engines: Vec<Engine>,
     /// One for each of them.
     priv berths: Vec<Berth>,
+    priv scopes: Vec<Scope>,
     /// The directory for temporary files, which others may use too. Empty when engines don't have any.
     priv temp: str,
     /// The server's own directory there, with one for each engine in it.
     priv home: str,
+    /// Engines that ended themselves for want of memory, the last ones.
+    priv starved: Vec<Seat>,
+    /// What nobody held of the queries' memory when [[broke]] last looked.
+    priv room: u64 = 0,
+    /// How much of `--total-memory` other processes and `/dev/shm` leave missing: see [[guard]].
+    priv lack: u64 = 0,
+    /// How much of `--cache-memory` `/dev/shm` didn't hold when [[broke]] last looked, in parts of a million.
+    priv spare_ppm: u64 = 1_000_000,
 }
+
+/// How much of `cache`, its part of the budget for data files, an engine may hold in private memory, for pages or for its query. What `/dev/shm`
+/// holds isn't there, so that is what is left of the budget, and at least an eighth, as in [[objstore.Pool.divide]].
+priv fn own_cache(cache: u64, shared: bool, spare_ppm: u64) -> u64 { if shared { std.num.max(cache / 1000 * spare_ppm / 1000, cache / 8) } else { cache } }
 
 /// What to do for an engine.
 @derive(Copy, Eq, Show)
@@ -70,26 +98,29 @@ pub fn Fleet.new(n: u64, temp: str) -> Fleet {
     for _ in 0..n {
         all.push_linear(Engine { port: 0, secret: "", child: .None, links: Vec.new_linear<Conn>() })
     }
-    Fleet { engines: move all, berths: [Berth {} for _ in 0..n], temp: temp.clone(), home: "" }
+    Fleet { engines: move all, berths: [Berth {} for _ in 0..n], scopes: [Scope {} for _ in 0..n], temp: temp.clone(), home: "", starved: [] }
 }
 
 /// How many engines there may be for `queries` at once. The spare ones keep a query away from results
 /// that still wait for their readers, which a crash would take along. Transactions have
-/// their own, so that idle ones can't starve queries, and so do trials.
-pub fn fleet_size(queries: u64, trials: u64, transactions: u64) -> u64 { queries * 2 + 2 + trials + transactions }
+/// their own, so that idle ones can't starve queries, and so do the `early` turns, for trials and quick queries.
+pub fn fleet_size(queries: u64, early: u64, transactions: u64) -> u64 { queries * 2 + 2 + early + transactions }
 
 /// Picks an engine for a query: one that has nothing else, or a new one, or else one with the results in
-/// `held` still to send.
-pub fn Fleet.pick(mut f: Fleet, held: Vec<Seat>) -> Pick needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+/// `held` still to send. `long` says that the query is known to be long.
+pub fn Fleet.pick(mut f: Fleet, held: Vec<Seat>, long: bool = false, now: u64 = 0) -> Pick needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
     for k in 0..f.berths.len() { if f.berths[k].phase is .Up && !f.berths[k].busy && !f.berths[k].kept && !f.alive(k) { f.bury(k) } }
-    choose(mut f.berths, held)
+    choose(mut f.berths, held, long, now)
 }
 
 /// The same for engines of which none has ended by itself.
-priv fn choose(mut all: Vec<Berth>, held: Vec<Seat>) -> Pick {
+priv fn choose(mut all: Vec<Berth>, held: Vec<Seat>, long: bool = false, now: u64 = 0) -> Pick {
     let best: Option<u64> = .None
     let off: Option<u64> = .None
     let shared: Option<u64> = .None
+    // One whose threads have a low priority ([[make_way]]), for a query that isn't known to be long. That matters only beside others.
+    let low: Option<u64> = .None
+    let beside: bool = all.any(|b: Berth| -> bool { b.busy })
     for k in 0..all.len() {
         if all[k].busy || all[k].kept { continue }
         if all[k].phase is .Off {
@@ -101,13 +132,18 @@ priv fn choose(mut all: Vec<Berth>, held: Vec<Seat>) -> Pick {
         if held.contains(Seat { engine: k, life: all[k].life }) {
             if shared is .Some(j) && all[j].used_ns >= used { continue }
             shared = .Some(k)
-        } else {
-            if best is .Some(j) && (all[j].cache > all[k].cache || all[j].cache == all[k].cache && all[j].used_ns >= used) { continue }
+        } else if all[k].priority != .Usual && !long && beside { low = .Some(k) } else {
+            if best is .Some(j) {
+                // Long queries go where the priority is low anyway.
+                let (its, own): (bool, bool) = (all[j].priority != .Usual, all[k].priority != .Usual)
+                if long && its && !own || (!long || its == own) && (all[j].cache > all[k].cache || all[j].cache == all[k].cache && all[j].used_ns >= used) { continue }
+            }
             best = .Some(k)
         }
     }
-    let .Some(k) = if best is .Some(_) { best } else if off is .Some(_) { off } else { shared } else { return .Full }
+    let .Some(k) = if best is .Some(_) { best } else if off is .Some(_) { off } else if low is .Some(_) { low } else { shared } else { return .Full }
     all[k].busy = true
+    all[k].began_ns = now
     let seat = Seat { engine: k, life: all[k].life }
     if all[k].phase is .Up { return .Use(seat) }
     all[k].phase = .Starting
@@ -127,38 +163,37 @@ pub struct Grant {
     pub since: u64 = std.u64.MAX,
     /// How many milliseconds the query has if this is its trial, or 0: see [[Line]].
     pub trial: u64 = 0,
+    /// The most that `memory` may become while the query runs, or 0 if it stays.
+    pub most: u64 = 0,
+    /// How much of `cache` may be in the engine's own memory, on top of `memory` and `most`: see [[own_cache]].
+    pub own: u64 = 0,
 }
 
 /// Divides `budget`, the cache of all engines, among those that run something. What idle engines still keep counts, since they give
 /// nothing back before their next query. No engine gets less than an equal part for each there may be, so until idle ones run
 /// again or end, all of them can hold up to twice the budget.
 ///
-/// Of `memory`, which queries divide unless it is 0, each gets a part when it starts, with `turns` queries at once: see [[share_memory]].
-/// One on trial for `trial` milliseconds gets the least, so that it takes nothing from those that start meanwhile and go on for longer.
-pub fn Fleet.grant(mut f: Fleet, at: Seat, budget: u64, memory: u64, turns: u64, trial: u64) -> Grant {
+/// `memory` is what the query may hold beside it at first, which came with its turn: see [[Line.book]]. `pooled` is what all queries may hold, if
+/// [[broke]] gives it more later, and otherwise 0. `trial` is for how many milliseconds it is on trial.
+pub fn Fleet.grant(mut f: Fleet, at: Seat, budget: u64, memory: u64, trial: u64, pooled: u64 = 0, shared: bool = false) -> Grant {
+    let alone: bool = !f.scopes.any(|x: Scope| -> bool { x.most > 0 })
     let g: Grant = divide(mut f.berths, at, budget)
-    if memory > 0 { g.memory = if trial > 0 { memory / turns / 4 } else { lend_memory(mut f.berths, at, memory, turns) } }
+    g.memory = memory
+    if pooled > 0 {
+        g.most = most_for(memory, pooled, f.room, alone)
+        if alone {
+            let cap: u64 = std.num.max(std.u64.saturating_sub(pooled, f.lack), memory)
+            g.memory = most_for(memory, cap, f.room, alone)
+        }
+    }
+    g.own = own_cache(g.cache, shared, f.spare_ppm)
+    if f.is(at) {
+        let own: u64 = g.own
+        f.berths[at.engine].memory = memory
+        f.scopes[at.engine] = if g.most > 0 { Scope { most: std.u64.saturating_add(g.most, own), aim: std.u64.saturating_add(g.memory, own) } } else { Scope {} }
+    }
     g.trial = trial
     g
-}
-
-/// What a query may hold that starts while others hold `lent`, of `all` bytes for up to `turns` queries: a quarter of an equal part,
-/// which is always left, and half of the rest that nobody has. One alone has about two fifths of everything. Of `n` that come and go,
-/// each has about one part in `n + 1` of those three quarters. A query keeps what it got, as its operators have planned with that,
-/// and all together never have more than `all`.
-priv fn share_memory(all: u64, turns: u64, lent: u64) -> u64 {
-    let least: u64 = all / turns / 4
-    let spare: u64 = all - least * turns
-    least + std.u64.saturating_sub(spare, lent) / 2
-}
-
-priv fn lend_memory(mut all: Vec<Berth>, at: Seat, memory: u64, turns: u64) -> u64 {
-    let least: u64 = memory / turns / 4
-    let lent: u64 = 0
-    for k in 0..all.len() { if k != at.engine { lent += std.u64.saturating_sub(all[k].memory, least) } }
-    let mine: u64 = share_memory(memory, turns, lent)
-    if is_there(all, at) { all[at.engine].memory = mine }
-    mine
 }
 
 priv fn divide(mut all: Vec<Berth>, at: Seat, budget: u64) -> Grant {
@@ -181,7 +216,6 @@ priv fn is_there(all: Vec<Berth>, at: Seat) -> bool { all[at.engine].life == at.
 priv fn set_free(mut all: Vec<Berth>, at: Seat, now: u64) {
     if !is_there(all, at) { return }
     all[at.engine].busy = false
-    all[at.engine].memory = 0
     all[at.engine].used_ns = now
 }
 
@@ -191,10 +225,22 @@ priv fn pin(mut all: Vec<Berth>, at: Seat, kept: bool) { if is_there(all, at) { 
 pub fn Fleet.alive(mut f: Fleet, k: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
     let .Some(c) = std.mem.replace(mut f.engines[k].child, .None) else { return false }
     let child: std.sys.IoChild = move c
-    let runs: bool = (try child.try_wait()) is .Ok(.None)
+    let end = try child.try_wait()
+    let runs: bool = end is .Ok(.None)
+    if end is .Ok(.Some(.Code(n))) && n == objstore.GAVE_UP { f.note_starved(Seat { engine: k, life: f.berths[k].life }) }
     if std.mem.replace(mut f.engines[k].child, .Some(move child)) is .Some(old) { old.abort() }
     runs
 }
+
+/// Remembers that an engine ended itself for want of memory. Others may ask after it is gone.
+fn Fleet.note_starved(mut f: Fleet, at: Seat) {
+    if f.starved.contains(at) { return }
+    if f.starved.len() >= 64 { let _ = f.starved.try_remove(0) }
+    f.starved.push(at)
+}
+
+/// Why an engine is gone.
+fn Fleet.fate(f: Fleet, at: Seat) -> Fault { if f.starved.contains(at) { starved() } else { crashed() } }
 
 /// The processes of the engines, and whether any runs a query.
 pub fn Fleet.processes(f: Fleet) -> (Vec<u32>, bool) {
@@ -208,6 +254,7 @@ pub fn Fleet.bury(mut f: Fleet, k: u64) needs { std.sys.Fs, std.sys.Net, std.sys
     let left: str = f.temp_of(Seat { engine: k, life: f.berths[k].life })
     let ran: bool = !(f.berths[k].phase is .Off)
     vacate(mut f.berths, k)
+    f.scopes[k] = Scope {}
     if std.mem.replace(mut f.engines[k].child, .None) is .Some(c) { c.abort() }
     while f.engines[k].links.try_pop() is .Some(l) { l.close() }
     if ran && left.len() > 0 { sweep_out(left) }
@@ -253,7 +300,10 @@ priv fn sweep_out(dir: str) needs { std.sys.Fs } {
 pub fn Fleet.is(f: Fleet, at: Seat) -> bool { is_there(f.berths, at) }
 
 /// Frees an engine for the next query.
-pub fn Fleet.leave(mut f: Fleet, at: Seat, now: u64) { set_free(mut f.berths, at, now) }
+pub fn Fleet.leave(mut f: Fleet, at: Seat, now: u64) {
+    set_free(mut f.berths, at, now)
+    if f.is(at) { f.scopes[at.engine] = Scope {} }
+}
 
 /// Pins an engine to a transaction, or unpins it.
 pub fn Fleet.keep(mut f: Fleet, at: Seat, kept: bool) { pin(mut f.berths, at, kept) }
@@ -296,6 +346,9 @@ priv fn silent() -> Fault { fault(500, "XX000", "the engine that has the query h
 
 priv fn crashed() -> Fault { fault(500, "XX000", "the engine that ran the query crashed, or needed more memory than --engine-memory allows") }
 
+/// An engine that ended itself.
+priv fn starved() -> Fault { fault(500, "53200", "the query needed more memory than there was and couldn't spill enough of it, so its engine was ended") }
+
 /// Starts an engine and waits until it listens.
 priv fn launch(s: Site, temp: str) -> (std.sys.IoChild, u16, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault } {
     let secret: str = std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => fail no_engine("no random numbers") })
@@ -309,7 +362,7 @@ priv fn launch(s: Site, temp: str) -> (std.sys.IoChild, u16, str) needs { std.sy
     let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch {
         e => fail no_engine(std.sys.IoKind.message(e.kind))
     }
-    let got: Result<u16, Fault> = try hello(mut child, secret)
+    let got: Result<u16, Fault> = try hello(mut child, secret, s.cfg.auth.access)
     match got {
         .Ok(port) => (move child, port, secret),
         .Err(f) => {
@@ -319,9 +372,10 @@ priv fn launch(s: Site, temp: str) -> (std.sys.IoChild, u16, str) needs { std.sy
     }
 }
 
-/// Tells a new engine the secret, and hears its port.
-priv fn hello(mut child: std.sys.IoChild, secret: str) -> u16 needs { std.sys.Clock } fails { Fault } {
-    child.write_all(std.bytes.of_str("$secret\n")) catch { _ => fail no_engine("it doesn't listen") }
+/// Tells a new engine the secret (and encoded table access rules, when enabled), and hears its port.
+priv fn hello(mut child: std.sys.IoChild, secret: str, policy: auth.AccessPolicy) -> u16 needs { std.sys.Clock } fails { Fault } {
+    let line: str = if policy.enabled { "$secret ${policy.encode_wire()}\n" } else { "$secret\n" }
+    child.write_all(std.bytes.of_str(line)) catch { _ => fail no_engine("it doesn't listen") }
     let heard: std.bytes.Bytes = std.bytes.Bytes.new()
     let until: u64 = std.sys.Clock.now() + START_NS
     while !std.bytes.ends_with(heard.view_of(), "\n") {
@@ -335,10 +389,12 @@ priv fn hello(mut child: std.sys.IoChild, secret: str) -> u16 needs { std.sys.Cl
 }
 
 /// Gives an engine to run a query on to a caller that has a turn, which is given back if that fails.
-priv fn board(s: Site, spare: bool = false) -> Seat needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault } {
+priv fn board(s: Site, share: Share, text: u64 = 0) -> Seat needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault } {
+    let long: bool = share.kind == .Usual && text > 0 && s.line.with(|mut l: Line| -> bool { l.is_long(text) })
+    let now: u64 = std.sys.Clock.now()
     let got: Result<Seat, Fault> = try {
         // Asked under the fleet's lock, so that no engine takes on a result in between.
-        match s.fleet.with(|mut f: Fleet| -> Pick { f.pick(s.queries.with(|mut q: Registry| -> Vec<Seat> { q.held() })) }) {
+        match s.fleet.with(|mut f: Fleet| -> Pick { f.pick(s.queries.with(|mut q: Registry| -> Vec<Seat> { q.held() }), long, now) }) {
             .Use(at) => at,
             .Full => fail fault(503, "53300", "too many queries at once"),
             .Start(at) => {
@@ -347,7 +403,7 @@ priv fn board(s: Site, spare: bool = false) -> Seat needs { std.sys.Fs, std.sys.
             }
         }
     }
-    if got is .Err(_) { s.end_turn(spare) }
+    if got is .Err(_) { s.end_turn(share) }
     got?
 }
 
@@ -371,6 +427,7 @@ priv fn raise(s: Site, at: Seat) needs { std.sys.Fs, std.sys.Net, std.sys.Clock,
 
 priv fn settle(mut f: Fleet, at: Seat, mut box: Vec<std.sys.IoChild>, port: u16, secret: str) needs { std.sys.Fs, std.sys.Process } {
     let .Some(c) = box.try_pop() else { return }
+    objstore.offer_first(c.pid())
     if std.mem.replace(mut f.engines[at.engine].child, .Some(move c)) is .Some(old) { old.abort() }
     f.engines[at.engine].port = port
     f.engines[at.engine].secret = secret.clone()
@@ -378,17 +435,24 @@ priv fn settle(mut f: Fleet, at: Seat, mut box: Vec<std.sys.IoChild>, port: u16,
 }
 
 /// Frees the engine for the next query, once its own has stopped running.
-priv fn alight(s: Site, at: Seat, spare: bool = false) needs { std.sys.Clock } {
+priv fn alight(s: Site, at: Seat, share: Share) needs { std.sys.Clock } {
     let now: u64 = std.sys.Clock.now()
     s.fleet.with(|mut f: Fleet| { f.leave(at, now) })
-    s.end_turn(spare)
+    s.end_turn(share)
 }
 
 /// Ends an engine that no longer answers, and with it whatever it still held.
 priv fn lose(s: Site, at: Seat) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
-    s.fleet.with(|mut f: Fleet| { if f.is(at) { f.bury(at.engine) } })
+    let why: Fault = s.fleet.with(|mut f: Fleet| -> Fault {
+        if f.is(at) {
+            // Notes how it ended, if it did.
+            let _ = f.alive(at.engine)
+            f.bury(at.engine)
+        }
+        f.fate(at)
+    })
     let now: u64 = std.sys.Clock.now()
-    s.queries.with(|mut q: Registry| { q.crash(at, now) })
+    s.queries.with(|mut q: Registry| { q.crash(at, now, why) })
 }
 
 /// A connection to an engine, and the engine's secret.
@@ -396,13 +460,13 @@ priv fn link_to(s: Site, at: Seat) -> (Conn, str) needs { std.sys.Fs, std.sys.Ne
     let now: u64 = std.sys.Clock.now()
     let (port, secret, ready) = s.fleet.with(|mut f: Fleet| -> (u16, str, Option<Conn>) { take_link(mut f, at, now) })
     if move ready is .Some(l) { return (move l, secret) }
-    if port == 0 { fail crashed() }
+    if port == 0 { fail s.fleet.with(|mut f: Fleet| -> Fault { f.fate(at) }) }
     let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => {
         // Out of descriptors, say, the engine is as well as ever, and may hold results for others.
         let refused: bool = if e.kind is .Other { code } { code == std.os.ECONNREFUSED } else { false }
         if !refused && s.fleet.with(|mut f: Fleet| -> bool { f.is(at) && f.alive(at.engine) }) { fail fault(503, "53300", "can't connect to the query engine: ${std.sys.IoKind.message(e.kind)}") }
         lose(s, at)
-        fail crashed()
+        fail s.fleet.with(|mut f: Fleet| -> Fault { f.fate(at) })
     } }
     let _ = try std.sys.Net.set_nonblocking(fd, true)
     (Conn.new(.Plain(move fd)), secret)
@@ -454,29 +518,18 @@ test "the cache goes to the engines that run something, and never past twice its
     assert kept == 1100
 }
 
+test "a query may hold what shared memory leaves of the cache, and at least an eighth" {
+    let gb: u64 = 1_000_000_000
+    assert own_cache(4 * gb, true, 1_000_000) == 4 * gb
+    assert own_cache(4 * gb, true, 500_000) == 2 * gb
+    assert own_cache(4 * gb, true, 0) == gb / 2
+    // Without shared memory all of it is private.
+    assert own_cache(4 * gb, false, 0) == 4 * gb
+}
+
 test "a query goes to the idle engine that may keep the most" {
     let all: Vec<Berth> = [Berth { phase: .Up, cache: 100, used_ns: 9 }, Berth { phase: .Up, cache: 500, used_ns: 1 }, Berth { phase: .Up, cache: 500, used_ns: 2 }]
     assert choose(mut all, []) is .Use(at) && at.engine == 2
     assert choose(mut all, []) is .Use(at) && at.engine == 1
     assert choose(mut all, []) is .Use(at) && at.engine == 0
-}
-
-test "queries that start divide what is left of the memory, and never have more than there is" {
-    let all: Vec<Berth> = [Berth {} for _ in 0..8]
-    let most: u64 = 32_000
-    assert [lend_memory(mut all, Seat { engine: k, life: 0 }, most, 8) for k in 0..3u64] == [13_000, 7_000, 4_000]
-    // Whoever ends gives back all of it.
-    set_free(mut all, Seat { engine: 0, life: 0 }, 1)
-    assert lend_memory(mut all, Seat { engine: 3, life: 0 }, most, 8) == 1_000 + (24_000 - 6_000 - 3_000) / 2
-    // Of queries that come and go each has about the same.
-    let x: u64 = 7
-    for i in 0..2000u64 {
-        let k: u64 = if i < 8 { i } else { x % 8 }
-        x = (x * 69_069 + 5) % 1_000_003
-        set_free(mut all, Seat { engine: k, life: 0 }, i)
-        assert lend_memory(mut all, Seat { engine: k, life: 0 }, most, 8) >= 1_000
-        let sum: u64 = 0
-        for b in all { sum += b.memory }
-        assert sum <= most
-    }
 }

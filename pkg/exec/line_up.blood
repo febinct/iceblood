@@ -26,17 +26,20 @@ pub fn Place.branch(p: Place) -> u64 { p.group >> RANK_BITS }
 pub const UNPLACED: u64 = 0xffff_ffff_ffff_ffff
 
 /// The bits of a rank, which come after those of the branch.
-const RANK_BITS: u64 = 52
-const BATCH_BITS: u64 = 24
+priv const RANK_BITS: u64 = 52
+priv const BATCH_BITS: u64 = 24
 
 /// The place of the `k`th row group that rows from `at` on make.
-fn nth_place(at: Place, k: u64) -> Place { Place { group: at.group, row: at.row + k } }
+priv fn nth_place(at: Place, k: u64) -> Place { Place { group: at.group, row: at.row + k } }
 
 /// How many remainders and gaps wait at most before the line is looked through.
 priv const LONGEST_LINE: u64 = 1024
 
 /// The most runs that wait for a worker that encodes them.
 priv const RUNS_LEFT: u64 = 16
+
+/// Bytes for each worker that rows may take which wait, those of such runs too. A row group of a wide table takes over 100 MB before it is encoded.
+priv const WAITING_BYTES: u64 = 67_108_864
 
 /// Rows that wait for the ones after them, or where rows were that didn't.
 priv struct Remainder {
@@ -50,6 +53,8 @@ priv struct Remainder {
 priv struct LineUp {
     priv waiting: Vec<Remainder> = [],
     priv settled: Vec<u64> = [],
+    /// Stretches behind those of which all rows are here, by where they begin and end. Rows of one stretch can be joined before those that come first are here.
+    priv behind: Vec<(u64, u64)> = [],
     /// Runs that nothing can join any more and that nobody has begun to encode.
     priv runs: Vec<Vec<Remainder>> = [],
     /// Where the rows of those are from, and of those that are being encoded.
@@ -59,16 +64,35 @@ priv struct LineUp {
     priv told: Place = Place { group: 0 },
 }
 
-fn place_of_batch(branch: u64, b: scan.Batch) -> Place { Place { group: branch << RANK_BITS | b.unit_rank, row: b.unit_row << BATCH_BITS } }
+priv fn place_of_batch(branch: u64, b: scan.Batch) -> Place { Place { group: branch << RANK_BITS | b.unit_rank, row: b.unit_row << BATCH_BITS } }
 
 /// Whether the rows of program `p` go into files in the order in which they are read.
-fn Outlet.lines_up(o: Outlet, p: Prog) -> bool { o.in_order && p.sink is .Collect && p.order.len() == 0 }
+pub fn Outlet.lines_up(o: Outlet, p: Prog) -> bool { o.in_order && p.sink is .Collect && p.order.len() == 0 }
 
 /// Notes that rows from `at` on make row groups of their own.
-fn Outlet.note_sent(o: Outlet, at: Place) { o.leave(Remainder { at: at, pile: .None }) }
+pub fn Outlet.note_sent(o: Outlet, at: Place) { o.leave(Remainder { at: at, pile: .None }) }
+
+/// Encodes rows that wait while they take over half the room, though others may come between them and their neighbors: the largest first, each
+/// as a row group of its own. One file that is slow or far larger than those after it holds up all their rows otherwise. Says whether it could.
+pub fn Outlet.relieve(o: Outlet) -> bool {
+    while o.take_largest() is .Some(run) { if !o.send_run(move run) { return false } }
+    true
+}
+
+/// The remainder that takes most, if all together take too much. Where it was, a gap stays.
+priv fn Outlet.take_largest(o: Outlet) -> Option<Vec<Remainder>> {
+    o.line_up.with(|mut l: LineUp| -> Option<Vec<Remainder>> {
+        if l.size().1 < o.room / 2 { return .None }
+        let k: u64 = 0
+        for i in 1..l.waiting.len() { if l.waiting[i].bytes >= l.waiting[k].bytes { k = i } }
+        let at: Place = l.waiting[k].at
+        l.leaving.push(at)
+        .Some([std.mem.replace<Remainder>(mut l.waiting[k], Remainder { at: at, pile: .None })])
+    })
+}
 
 /// Leaves rows from `at` on for the ones after them.
-fn Outlet.leave_rows(o: Outlet, at: Place, move p: Pile) {
+pub fn Outlet.leave_rows(o: Outlet, at: Place, move p: Pile) {
     let (rows, bytes): (u64, u64) = (p.n, p.size())
     o.leave(Remainder { at: at, pile: .Some(move p), rows: rows, bytes: bytes })
 }
@@ -95,6 +119,13 @@ priv fn LineUp.note_settled(mut l: LineUp, branch: u64, rank: u64) {
     l.settled[branch] = std.num.max(l.settled[branch], if rank == std.u64.MAX { UNPLACED } else { branch << RANK_BITS | rank })
 }
 
+/// Notes the stretches of branch `branch` behind its settled ones of which all rows are here.
+priv fn LineUp.note_behind(mut l: LineUp, branch: u64, behind: Vec<(u64, u64)>) {
+    l.behind = [x for x in l.behind if x.0 >> RANK_BITS != branch]
+    for (from, to) in behind { l.behind.push((branch << RANK_BITS | from, branch << RANK_BITS | to)) }
+    l.behind.sort()
+}
+
 /// How many rows wait, and their bytes.
 priv fn LineUp.size(l: LineUp) -> (u64, u64) { l.waiting.fold((0, 0), |n: (u64, u64), r: Remainder| -> (u64, u64) { (n.0 + r.rows, n.1 + r.bytes) }) }
 
@@ -110,14 +141,17 @@ priv fn Outlet.find_runs(o: Outlet, branch: u64, rank: Option<u64>, most: u64) {
         // How many branches are done, before the first one that isn't.
         let ended: u64 = 0
         while ended < l.settled.len() && l.settled[ended] == UNPLACED { ended += 1 }
-        // The branch of the last rows.
+        // The branch of the last rows, and the stretch, counted from 1. Those before the settled place are in stretch 0.
         let last: u64 = 0
+        let (stretch, k): (u64, u64) = (0, 0)
+        // Whether rows can still come between the last ones that are left and this stretch.
+        let fresh: bool = false
         let all: Vec<Remainder> = std.mem.take(mut l.waiting)
         for given in move all {
             let s: Remainder = move given
             let b: u64 = s.at.group >> RANK_BITS
-            // Between the rows of two branches others can come until the first one is done.
-            if rank is .Some(_) && b != last && last >= ended {
+            // Between the rows of two branches others can come until the first one is done, and those between them of which nothing waits.
+            if rank is .Some(_) && b != last && b > ended {
                 left.append_move(std.mem.take(mut run))
                 rows = 0
                 bytes = 0
@@ -125,39 +159,60 @@ priv fn Outlet.find_runs(o: Outlet, branch: u64, rank: Option<u64>, most: u64) {
             last = b
             // The last run may still grow, with rows of the next branch too. So where rows of a branch before this one can still come or wait, it stays
             // known that something was sent here.
-            let behind: bool = rank is .Some(_) && (b > ended || left.len() > 0)
-            if rank is .Some(_) && s.at.group >= (if b < l.settled.len() { l.settled[b] } else { 0 }) {
-                left.append_move(std.mem.take(mut run))
+            let late: bool = rank is .Some(_) && s.at.group >= (if b < l.settled.len() { l.settled[b] } else { 0 })
+            let behind: bool = late || rank is .Some(_) && (b > ended || left.len() > 0)
+            while late && k < l.behind.len() && l.behind[k].1 <= s.at.group { k += 1 }
+            let known: bool = !late || (k < l.behind.len() && l.behind[k].0 <= s.at.group)
+            let of: u64 = if late { k + 1 } else { 0 }
+            if !known || of != stretch {
+                put_by(mut left, mut out, std.mem.take(mut run), stretch > 0 && rows >= most / 4 * 3, fresh)
+                fresh = true
                 rows = 0
                 bytes = 0
+            }
+            stretch = if known { of } else { std.u64.MAX }
+            if !known {
                 left.push(move s)
                 continue
             }
             let n: u64 = s.rows
             if (n == 0 || rows + n > most || bytes + s.bytes > o.most) && run.len() > 0 {
-                if behind { keep_gap(mut left, run[0].at) }
+                if behind { keep_gap(mut left, run[0].at, fresh) }
+                fresh = false
                 out.push(std.mem.take(mut run))
                 rows = 0
                 bytes = 0
-            } else if n == 0 && behind { keep_gap(mut left, s.at) }
+            } else if n == 0 && behind {
+                keep_gap(mut left, s.at, fresh)
+                fresh = false
+            }
             if n == 0 { continue }
             rows += n
             bytes += s.bytes
             run.push(move s)
         }
         if rank is .None && run.len() > 0 { out.push(std.mem.take(mut run)) }
-        for s in move run { left.push(move s) }
+        put_by(mut left, mut out, move run, stretch > 0 && rows >= most / 4 * 3, fresh)
         l.waiting = move left
         for r in out { l.leaving.push(r[0].at) }
         l.runs.append_move(move out)
     })
 }
 
-/// Notes at the end that rows from `at` on were sent. Rows can still come behind the last ones of another branch.
-priv fn keep_gap(mut l: Vec<Remainder>, at: Place) { if l.len() == 0 || l[l.len() - 1].pile is .Some(_) || l[l.len() - 1].at.branch() != at.branch() { l.push(Remainder { at: at, pile: .None }) } }
+/// Ends the last run of a stretch. More can still follow it, so it waits for that unless it is about `full`.
+priv fn put_by(mut left: Vec<Remainder>, mut out: Vec<Vec<Remainder>>, move run: Vec<Remainder>, full: bool, fresh: bool) {
+    let all: Vec<Remainder> = move run
+    if all.len() == 0 { return }
+    if !full { return left.append_move(move all) }
+    keep_gap(mut left, all[0].at, fresh)
+    out.push(move all)
+}
+
+/// Notes at the end that rows from `at` on were sent. Rows can still come behind the last ones of another branch, and before a `fresh` stretch.
+priv fn keep_gap(mut l: Vec<Remainder>, at: Place, fresh: bool) { if fresh || l.len() == 0 || l[l.len() - 1].pile is .Some(_) || l[l.len() - 1].at.branch() != at.branch() { l.push(Remainder { at: at, pile: .None }) } }
 
 /// Encodes a run as one row group. Says whether it could.
-fn Outlet.send_run(o: Outlet, move run: Vec<Remainder>) -> bool {
+priv fn Outlet.send_run(o: Outlet, move run: Vec<Remainder>) -> bool {
     let at: Place = run[0].at
     let whole: Vec<Pile> = []
     for s in move run {
@@ -196,44 +251,47 @@ priv fn Outlet.tell_upto(o: Outlet) {
 
 /// Says that nothing more comes for branch `branch` from row groups ranked below `rank`. Rows wait until there is a row group of them for each of `workers`, so
 /// that at the end of the query all have some to encode, in [[Outlet.send_waiting]]. If the scan `ends`, with no more row groups than workers, that is soon.
-fn Outlet.settle(o: Outlet, branch: u64, rank: u64, workers: u64, ends: bool) -> bool {
+/// The same goes for the stretches `behind` that, see [[scan.Sink.settled]]: one row group that comes late doesn't hold up all others.
+pub fn Outlet.settle(o: Outlet, branch: u64, rank: u64, workers: u64, ends: bool, behind: Vec<(u64, u64)> = []) -> bool {
     if !o.line_up.with(|mut l: LineUp| -> bool {
         l.note_settled(branch, rank)
+        l.note_behind(branch, behind)
         let (rows, bytes): (u64, u64) = l.size()
-        l.asked || !ends && (l.runs.len() > 0 || rows >= o.opt.group_rows * workers) || bytes >= o.room / 2 || l.waiting.len() >= LONGEST_LINE
+        l.asked || !ends && (l.runs.len() > 0 || rows >= o.opt.group_rows * workers) || bytes >= std.num.min(o.room / 2, WAITING_BYTES * workers) || l.waiting.len() >= LONGEST_LINE
     }) { return true }
     o.find_runs(branch, .Some(rank), o.opt.group_rows)
     // One row group that was late can settle many runs. Each worker that comes by takes one of them, so that not one has to encode them all.
-    while o.next_run() is .Some((run, left)) {
+    while o.next_run() is .Some((run, left, bytes)) {
         if !o.send_run(move run) { return false }
-        if left < RUNS_LEFT { break }
+        // No worker comes by at the end, but then all get some.
+        if ends || (left < RUNS_LEFT && bytes < WAITING_BYTES * workers) { break }
     }
     o.tell_upto()
     true
 }
 
-/// Takes a run to encode, and says how many are left.
-priv fn Outlet.next_run(o: Outlet) -> Option<(Vec<Remainder>, u64)> {
-    o.line_up.with(|mut l: LineUp| -> Option<(Vec<Remainder>, u64)> {
+/// Takes a run to encode, and says how many are left, and how many bytes.
+priv fn Outlet.next_run(o: Outlet) -> Option<(Vec<Remainder>, u64, u64)> {
+    o.line_up.with(|mut l: LineUp| -> Option<(Vec<Remainder>, u64, u64)> {
         // A writer may wait for the first one.
         let .Some(r) = l.runs.try_remove(0) else { return .None }
         let left: u64 = l.runs.len()
-        .Some((move r, left))
+        .Some((move r, left, l.runs.fold(0, |n: u64, x: Vec<Remainder>| -> u64 { x.fold(n, |m: u64, y: Remainder| -> u64 { m + y.bytes }) })))
     })
 }
 
 /// Sends all that still waits, once the query has ended.
-fn Outlet.send_waiting(o: Outlet, workers: u64) needs { std.tasks.Tasks } {
+pub fn Outlet.send_waiting(o: Outlet, workers: u64) needs { std.tasks.Tasks } {
     // With little left, all workers get some of it, in row groups of at least a quarter of the size, see [[Worker.is_worth_sending]].
     let (rows, _) = o.line_up.with(|mut l: LineUp| -> (u64, u64) { l.size() })
     o.find_runs(0, .None, std.num.clamp(rows / std.num.max(workers, 1), o.opt.group_rows / 4, o.opt.group_rows))
     let ks: Vec<u64> = o.line_up.with(|mut l: LineUp| -> Vec<u64> { [k for k in 0..l.runs.len()] })
-    let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(ks, 1, |_: u64| -> bool { if o.next_run() is .Some((run, _)) { o.send_run(move run) } else { true } })
+    let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(ks, 1, |_: u64| -> bool { if o.next_run() is .Some((run, _, _)) { o.send_run(move run) } else { true } })
 }
 
 /// Whether worker `w` should send what it gathered of a run of rows, of which up to `w.left` are still to come. If what will be left is less than half a row group,
 /// it comes along: all of it is then cut in two.
-fn Worker.is_group(w: Worker, o: Outlet) -> bool {
+pub fn Worker.is_group(w: Worker, o: Outlet) -> bool {
     let most: u64 = o.opt.group_rows
     if w.fed + BATCH <= most { return false }
     if w.fed + BATCH > most + most / 2 { return true }
@@ -243,14 +301,14 @@ fn Worker.is_group(w: Worker, o: Outlet) -> bool {
 }
 
 /// Which of a table's stretches of rows are done, for [[Outlet.settle]]. A scan knows that of its row groups.
-struct Passed {
+pub struct Passed {
     priv now: std.sync.Mutex<(Vec<bool>, u64)>,
     /// How many stretches a worker takes at once.
     pub step: u64,
 }
 
 /// For `n` stretches of about `rows` rows, of which program `p` gets some at once if they go to `outlet` in order: a row group of the file has more.
-fn Passed.new(n: u64, rows: u64, outlet: Option<view Outlet>, p: Prog) -> Passed {
+pub fn Passed.new(n: u64, rows: u64, outlet: Option<view Outlet>, p: Prog) -> Passed {
     let step: u64 = 1
     if outlet is .Some(o) { if o.lines_up(p) { step = std.num.max((o.opt.group_rows + rows - 1) / std.num.max(rows, 1), 1) } }
     Passed { now: std.sync.Mutex.new<(Vec<bool>, u64)>((Vec.filled<bool>(n, false), 0)), step: step }
@@ -265,34 +323,43 @@ priv fn Passed.note(d: Passed, from: u64, to: u64) -> u64 {
     })
 }
 
-fn Passed.close(move d: Passed) {
+pub fn Passed.close(move d: Passed) {
     let Passed { now, .. } = move d
     let _ = now.into_inner()
 }
 
 /// Ends the worker's run over a table's stretches from `from` up to `to`, as a scan ends one over row groups.
-fn Worker.end_stretches(mut w: Worker, cx: Context, outlet: Option<view Outlet>, d: Passed, from: u64, to: u64) {
+pub fn Worker.end_stretches(mut w: Worker, cx: Context, outlet: Option<view Outlet>, d: Passed, from: u64, to: u64) {
     let .Some(o) = outlet else { return }
     if !o.lines_up(cx.progs[w.branch]) { return }
     w.leave_run(cx, o)
-    if !o.settle(w.branch, d.note(from, to), cx.workers, false) { w.stop(.Disk { what: "the rows can't be written" }) }
+    // What can be joined goes first, so that only the rest is sent as it is.
+    if !o.settle(w.branch, d.note(from, to), cx.workers, false) || !o.relieve() { w.stop(.Disk { what: "the rows can't be written" }) }
 }
 
 /// Says that no more rows come from program `branch`.
-fn Context.end_line(cx: Context, outlet: Option<view Outlet>, branch: u64, mut ws: Vec<Worker>) {
+pub fn Context.end_line(cx: Context, outlet: Option<view Outlet>, branch: u64, mut ws: Vec<Worker>) {
     let .Some(o) = outlet else { return }
     if !o.lines_up(cx.progs[branch]) { return }
     if !o.settle(branch, std.u64.MAX, cx.workers, true) && ws.len() > 0 { ws[0].stop(.Disk { what: "the rows can't be written" }) }
 }
 
 /// How many row groups of the source fill one of the file, after `units` of them.
-fn Worker.units_worth(w: Worker, cx: Context, o: Outlet, units: u64) -> u64 {
+pub fn Worker.units_worth(w: Worker, cx: Context, o: Outlet, units: u64) -> u64 {
     if w.error is .Some(_) || w.gathered(cx.progs[w.branch]) >= o.most / 2 { return units }
     std.num.max(o.opt.group_rows * units / std.num.max(w.fed_run, 1), 1)
 }
 
+/// Drops the room that the values of `x` have to grow, which can be as much as they take: nothing is added while they wait.
+priv fn fit_values(mut x: Col) {
+    if x.vals.cap() - x.vals.len() <= x.vals.len() / 8 { return }
+    let tight: Vec<i64> = Vec.with_capacity<i64>(x.vals.len())
+    tight.append_copy(x.vals)
+    x.vals = move tight
+}
+
 /// Sends the rest of a run of rows, or leaves it for what follows it if it is less than half a row group.
-fn Worker.leave_run(mut w: Worker, cx: Context, o: Outlet) {
+pub fn Worker.leave_run(mut w: Worker, cx: Context, o: Outlet) {
     w.fed_run = 0
     w.seen_run = 0
     if w.error is .Some(_) || w.fed == 0 {
@@ -325,6 +392,7 @@ fn Worker.leave_run(mut w: Worker, cx: Context, o: Outlet) {
         if copied[c] || nested.contains(c) { continue }
         if names[c] is .Own(d) { out.words[c] = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.new()) }
         out.cols[c] = std.mem.replace<Col>(mut w.cols[c], Col.new(types[c], 0))
+        fit_values(mut out.cols[c])
     }
     w.cols = [Col.new(t, 0) for t in types]
     out.n = w.fed

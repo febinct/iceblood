@@ -1,15 +1,15 @@
 /// Pages made in memory, read back by the cursors that read files.
 namespace parquet
 
-fn made_chunk(pt: PhysicalType, rows: u64) -> ChunkSpec { ChunkSpec { codec: .Uncompressed, phys_type: pt, optional: true, rows: rows } }
+priv fn made_chunk(pt: PhysicalType, rows: u64) -> ChunkSpec { ChunkSpec { codec: .Uncompressed, phys_type: pt, optional: true, rows: rows } }
 
-fn words_le(xs: Vec<i64>) -> Vec<u8> {
+priv fn words_le(xs: Vec<i64>) -> Vec<u8> {
     let out: Vec<u8> = []
     for x in xs { for i in 0..8 { out.push(((x.to_u64() >> (i * 8)) & 255).to_u8()) } }
     out
 }
 
-fn read_made(file: Vec<u8>, dict: u64, rows: u64) -> (Vec<i64>, Vec<u64>) fails { Error } {
+priv fn read_made(file: Vec<u8>, dict: u64, rows: u64) -> (Vec<i64>, Vec<u64>) fails { Error } {
     let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
     defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
     let c: ColumnCursor = cursor_open_pages(file, made_chunk(.Int64, rows), (0, dict), [PageRef { rows: rows, at: dict, len: file.len() - dict, fetched: true }])?
@@ -27,7 +27,7 @@ test "a made page reads back, with and without nulls" {
     assert r is .Ok(_)
 }
 
-fn made_page_reads() fails { Error } {
+priv fn made_page_reads() fails { Error } {
     let p: PageMaker = PageMaker.new(1, 0)
     p.rows = 3
     p.there = 3
@@ -51,7 +51,7 @@ test "codes of every width find their value" {
     assert r is .Ok(_)
 }
 
-fn made_codes_read() fails { Error } {
+priv fn made_codes_read() fails { Error } {
     for size in [3u64, 300, 70000] {
         let values: Vec<i64> = [i.to_i64() * 10 for i in 0..size]
         let file: Vec<u8> = []
@@ -72,9 +72,268 @@ test "made indexes read back" {
     assert r is .Ok(_)
 }
 
-fn made_indexes_read() fails { Error } {
+priv fn made_indexes_read() fails { Error } {
     let pages: Vec<PageLocation> = [PageLocation { offset: i * 100 + 5, len: 100, first_row: i * 10 } for i in 0..20]
     assert parse_offset_index(make_offset_index(pages), 200, 1 << 40)? == pages
     let c = ColumnIndex { null_pages: [false, true], mins: [[1, 2], []], maxs: [[3], []], nulls: [0, 9], nans: [] }
     assert parse_column_index(make_column_index(c), 2)? == c
+}
+
+test "head-only pinned V1, V2, and dictionary pages read without compressed bodies and reject missing pins" {
+    let r: Result<(), Error> = try head_only_pinned_reads()
+    assert r is .Ok(_)
+}
+
+priv struct HeadMaker {
+    priv out: Vec<u8> = [],
+    priv stack: Vec<i64> = [],
+    priv prev: i64 = 0,
+}
+
+priv fn HeadMaker.field(mut w: HeadMaker, id: i64, kind: u8) {
+    let d: i64 = id - w.prev
+    if d > 0 && d < 16 { w.out.push(((d << 4).to_u8()) | kind) } else { w.out.push(kind); put_uvarint(mut w.out, ((id << 1) ^ (id >> 63)).to_u64()) }
+    w.prev = id
+}
+
+priv fn HeadMaker.i32(mut w: HeadMaker, id: i64, v: i64) {
+    w.field(id, CT_I32)
+    put_uvarint(mut w.out, ((v << 1) ^ (v >> 63)).to_u64())
+}
+
+priv fn HeadMaker.flag(mut w: HeadMaker, id: i64, v: bool) { w.field(id, if v { CT_BOOL_TRUE } else { CT_BOOL_FALSE }) }
+
+priv fn HeadMaker.open(mut w: HeadMaker, id: i64) {
+    w.field(id, CT_STRUCT)
+    w.stack.push(w.prev)
+    w.prev = 0
+}
+
+priv fn HeadMaker.close(mut w: HeadMaker) {
+    w.out.push(CT_STOP)
+    w.prev = w.stack.try_pop() ?? 0
+}
+
+priv fn head_only_pinned_reads() fails { Error } {
+    let vals: Vec<i64> = [11, 22, 33, 44]
+    let dict_plain: Vec<u8> = words_le(vals)
+    // Dictionary header declaring compressed_page_size much larger than the header-only buffer.
+    let dw = HeadMaker {}
+    dw.i32(1, 2)
+    dw.i32(2, dict_plain.len().to_i64())
+    dw.i32(3, 50_000)
+    dw.open(7)
+    dw.i32(1, vals.len().to_i64())
+    dw.i32(2, 0)
+    dw.close()
+    dw.out.push(CT_STOP)
+    let dict_head: Vec<u8> = dw.out
+    // V1 data page header (RLE_DICTIONARY) with compressed payload omitted.
+    let codes: Vec<u8> = []
+    push_codes([3, 1, 0, 2], vals.len(), mut codes)
+    let v1w = HeadMaker {}
+    v1w.i32(1, 0)
+    v1w.i32(2, codes.len().to_i64())
+    v1w.i32(3, 50_000)
+    v1w.open(5)
+    v1w.i32(1, 4)
+    v1w.i32(2, 8)
+    v1w.i32(3, 3)
+    v1w.i32(4, 3)
+    v1w.close()
+    v1w.out.push(CT_STOP)
+    let v1_head: Vec<u8> = v1w.out
+    // V2 data page header (PLAIN, compressed) with 1 null, uncompressed def levels in header slice.
+    let v2_levels: Vec<u8> = []
+    push_levels([1, 0, 1, 1], 1, mut v2_levels)
+    let v2_plain: Vec<u8> = words_le([100, 200, 300])
+    let v2w = HeadMaker {}
+    v2w.i32(1, 3)
+    v2w.i32(2, (v2_levels.len() + v2_plain.len()).to_i64())
+    v2w.i32(3, (v2_levels.len() + 50_000).to_i64())
+    v2w.open(8)
+    v2w.i32(1, 4)
+    v2w.i32(2, 1)
+    v2w.i32(3, 4)
+    v2w.i32(4, 0)
+    v2w.i32(5, v2_levels.len().to_i64())
+    v2w.i32(6, 0)
+    v2w.flag(7, true)
+    v2w.close()
+    v2w.out.push(CT_STOP)
+    let v2_head: Vec<u8> = v2w.out
+    v2_head.push_bytes(v2_levels)
+
+    let buf: Vec<u8> = []
+    let d_at: u64 = 0
+    buf.push_bytes(dict_head)
+    let v1_at: u64 = buf.len()
+    buf.push_bytes(v1_head)
+    let v2_at: u64 = buf.len()
+    buf.push_bytes(v2_head)
+    // Pad buffer past 50_000 to prove head_only rejects missing pins even when trailing bytes exist.
+    let pad: Vec<u8> = Vec.filled<u8>(60_000, 0)
+    let padded: Vec<u8> = buf.clone()
+    padded.push_bytes(pad)
+
+    assert page_is_told(dict_head, dict_plain.len())
+    assert page_is_told(v1_head, codes.len())
+    assert page_is_told(v2_head, v2_plain.len())
+    assert !page_is_told(v1_head, 0)
+
+    let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    kept.push_linear(pages.Cache.new(1 << 20))
+    defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+    let pins: [Pinned; 3] = [Pinned { bytes: dict_plain }, Pinned { bytes: codes }, Pinned { bytes: v2_plain }]
+    let rows: [PinRow; 1] = [PinRow { pins: pins[0..3] }]
+    let homes: [Home; 3] = [
+        Home { home: 1000, pin: 0, at: 0, size: dict_plain.len() },
+        Home { home: 2000, pin: 1, at: 0, size: codes.len() },
+        Home { home: 3000, pin: 2, at: 0, size: v2_plain.len() },
+    ]
+    let lent = Lent { rows: rows[0..1], homes: homes[0..3] }
+    let spec = ChunkSpec { codec: .Snappy, phys_type: .Int64, optional: false, rows: 4, file: 1, home: 1000 }
+    let refs: Vec<PageRef> = [PageRef { rows: 4, at: v1_at, len: v1_head.len(), fetched: true, home: 2000, head_only: true }]
+    let c1: ColumnCursor = cursor_open_pages(buf, spec, (d_at, dict_head.len()), move refs, true)?
+    let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    let valid: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    let all: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, std.u64.MAX)
+    let _ = cursor_read_some_i64(mut c1, Source { bytes: buf, kept: kept, pinned: .Some(lent) }, 4, mut out.slice_mut(0, 4), mut valid.slice_mut(0, BATCH_WORDS), all)?
+    assert out[0..4] == [44, 22, 11, 33]
+
+    // V2 page with def levels in header slice and compressed values lent in pin.
+    let spec2 = ChunkSpec { codec: .Snappy, phys_type: .Int64, optional: true, levels: 1, rows: 4, file: 1, home: 3000 }
+    let refs2: Vec<PageRef> = [PageRef { rows: 4, at: v2_at, len: v2_head.len(), fetched: true, home: 3000, head_only: true }]
+    let c2: ColumnCursor = cursor_open_pages(buf, spec2, (0, 0), move refs2, false)?
+    let _ = cursor_read_some_i64(mut c2, Source { bytes: buf, kept: kept, pinned: .Some(lent) }, 4, mut out.slice_mut(0, 4), mut valid.slice_mut(0, BATCH_WORDS), all)?
+    assert (valid[0] & 15) == 0b1101 && out[0] == 100 && out[2] == 200 && out[3] == 300
+    // Read where they are lent.
+    assert c2.pin != NO_PIN && !c2.in_buf && c2.sc.page_buf.len() == 0
+
+    // Missing pin on head_only must fail Truncated even when padded bytes follow.
+    let spec3 = ChunkSpec { codec: .Snappy, phys_type: .Int64, optional: false, rows: 4, file: 1, home: 1000 }
+    let refs3: Vec<PageRef> = [PageRef { rows: 4, at: v1_at, len: v1_head.len(), fetched: true, home: 2000, head_only: true }]
+    let c3: ColumnCursor = cursor_open_pages(padded, spec3, (d_at, dict_head.len()), move refs3, true)?
+    let bad: Result<bool, Error> = try cursor_read_some_i64(mut c3, Source { bytes: padded, kept: kept }, 4, mut out.slice_mut(0, 4), mut valid.slice_mut(0, BATCH_WORDS), all)
+    assert bad == .Err(.Truncated)
+}
+
+test "cached V1, V2, and dictionary headers round-trip through pages.Cache without reading file bytes" {
+    let r: Result<(), Error> = try cached_headers_round_trip()
+    assert r is .Ok(_)
+}
+
+priv fn cached_headers_round_trip() fails { Error } {
+    let vals: Vec<i64> = [11, 22, 33, 44]
+    let dict_plain: Vec<u8> = words_le(vals)
+    let dict_comp: Vec<u8> = std.compress.zstd.compress(dict_plain)
+    let dw = HeadMaker {}
+    dw.i32(1, 2)
+    dw.i32(2, dict_plain.len().to_i64())
+    dw.i32(3, dict_comp.len().to_i64())
+    dw.open(7)
+    dw.i32(1, vals.len().to_i64())
+    dw.i32(2, 0)
+    dw.close()
+    dw.out.push(CT_STOP)
+    let dict_head: Vec<u8> = dw.out
+
+    let codes: Vec<u8> = []
+    push_codes([3, 1, 0, 2], vals.len(), mut codes)
+    let v1_comp: Vec<u8> = std.compress.zstd.compress(codes)
+    let v1w = HeadMaker {}
+    v1w.i32(1, 0)
+    v1w.i32(2, codes.len().to_i64())
+    v1w.i32(3, v1_comp.len().to_i64())
+    v1w.open(5)
+    v1w.i32(1, 4)
+    v1w.i32(2, 8)
+    v1w.i32(3, 3)
+    v1w.i32(4, 3)
+    v1w.close()
+    v1w.out.push(CT_STOP)
+    let v1_head: Vec<u8> = v1w.out
+
+    let v2_levels: Vec<u8> = []
+    push_levels([1, 0, 1, 1], 1, mut v2_levels)
+    let v2_plain: Vec<u8> = words_le([100, 200, 300])
+    let v2_comp: Vec<u8> = std.compress.zstd.compress(v2_plain)
+    let v2w = HeadMaker {}
+    v2w.i32(1, 3)
+    v2w.i32(2, (v2_levels.len() + v2_plain.len()).to_i64())
+    v2w.i32(3, (v2_levels.len() + v2_comp.len()).to_i64())
+    v2w.open(8)
+    v2w.i32(1, 4)
+    v2w.i32(2, 1)
+    v2w.i32(3, 4)
+    v2w.i32(4, 0)
+    v2w.i32(5, v2_levels.len().to_i64())
+    v2w.i32(6, 0)
+    v2w.flag(7, true)
+    v2w.close()
+    v2w.out.push(CT_STOP)
+    let v2_head: Vec<u8> = v2w.out
+    v2_head.push_bytes(v2_levels)
+
+    let file: Vec<u8> = []
+    let d_off: u64 = 0
+    file.push_bytes(dict_head)
+    file.push_bytes(dict_comp)
+    let d_len: u64 = file.len() - d_off
+    let v1_off: u64 = file.len()
+    file.push_bytes(v1_head)
+    file.push_bytes(v1_comp)
+    let v1_len: u64 = file.len() - v1_off
+    let v2_off: u64 = file.len()
+    file.push_bytes(v2_head)
+    file.push_bytes(v2_comp)
+    let v2_len: u64 = file.len() - v2_off
+
+    let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    kept.push_linear(pages.Cache.new(1 << 20))
+    defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+    let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    let valid: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    let all: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, std.u64.MAX)
+    let spec1 = ChunkSpec { codec: .Zstd, phys_type: .Int64, optional: false, rows: 4, file: 1, home: d_off }
+    let spec2 = ChunkSpec { codec: .Zstd, phys_type: .Int64, optional: true, levels: 1, rows: 4, file: 1, home: v2_off }
+
+    // Two reads populate pages.Cache with bodies and raw headers (including V2 def levels).
+    for _ in 0..2 {
+        let c1: ColumnCursor = cursor_open_pages(file, spec1, (d_off, d_len), [PageRef { rows: 4, at: v1_off, len: v1_len, fetched: true, home: v1_off }], false)?
+        let _ = cursor_read_some_i64(mut c1, Source { bytes: file, kept: kept }, 4, mut out.slice_mut(0, 4), mut valid.slice_mut(0, BATCH_WORDS), all)?
+        assert out[0..4] == [44, 22, 11, 33]
+        let c2: ColumnCursor = cursor_open_pages(file, spec2, (0, 0), [PageRef { rows: 4, at: v2_off, len: v2_len, fetched: true, home: v2_off }], false)?
+        let _ = cursor_read_some_i64(mut c2, Source { bytes: file, kept: kept }, 4, mut out.slice_mut(0, 4), mut valid.slice_mut(0, BATCH_WORDS), all)?
+        assert (valid[0] & 15) == 0b1101 && out[0] == 100 && out[2] == 200 && out[3] == 300
+    }
+    assert kept[0].held() == dict_plain.len() + dict_head.len() + codes.len() + v1_head.len() + v2_plain.len() + v2_head.len()
+
+    // Pin from cache and read back using only cached headers + pinned bodies (no file bytes).
+    let hbuf: Vec<u8> = []
+    let (at, pinned, hspans) = kept[0].pin_with_heads(1, [d_off, v1_off, v2_off], 8, mut hbuf)
+    let ok: bool = at == [d_off, v1_off, v2_off]
+        && hspans.len() == 3
+        && hspans[0].1 == dict_head.len() && hspans[1].1 == v1_head.len() && hspans[2].1 == v2_head.len()
+    let b0: Vec<u8> = if ok { pinned[0].with(|x: Vec<u8>| -> Vec<u8> { x.clone() }) } else { [] }
+    let b1: Vec<u8> = if ok { pinned[1].with(|x: Vec<u8>| -> Vec<u8> { x.clone() }) } else { [] }
+    let b2: Vec<u8> = if ok { pinned[2].with(|x: Vec<u8>| -> Vec<u8> { x.clone() }) } else { [] }
+    kept[0].unpin(move pinned)
+    assert ok
+    let pins: [Pinned; 3] = [Pinned { bytes: b0 }, Pinned { bytes: b1 }, Pinned { bytes: b2 }]
+    let rows: [PinRow; 1] = [PinRow { pins: pins[0..3] }]
+    let homes: [Home; 3] = [
+        Home { home: d_off, pin: 0, at: 0, size: b0.len() },
+        Home { home: v1_off, pin: 1, at: 0, size: b1.len() },
+        Home { home: v2_off, pin: 2, at: 0, size: b2.len() },
+    ]
+    let lent = Lent { rows: rows[0..1], homes: homes[0..3] }
+    let c1: ColumnCursor = cursor_open_pages(hbuf, spec1, hspans[0], [PageRef { rows: 4, at: hspans[1].0, len: hspans[1].1, fetched: true, home: v1_off, head_only: true }], true)?
+    let _ = cursor_read_some_i64(mut c1, Source { bytes: hbuf, kept: kept, pinned: .Some(lent) }, 4, mut out.slice_mut(0, 4), mut valid.slice_mut(0, BATCH_WORDS), all)?
+    assert out[0..4] == [44, 22, 11, 33]
+    let c2: ColumnCursor = cursor_open_pages(hbuf, spec2, (0, 0), [PageRef { rows: 4, at: hspans[2].0, len: hspans[2].1, fetched: true, home: v2_off, head_only: true }], false)?
+    let _ = cursor_read_some_i64(mut c2, Source { bytes: hbuf, kept: kept, pinned: .Some(lent) }, 4, mut out.slice_mut(0, 4), mut valid.slice_mut(0, BATCH_WORDS), all)?
+    assert (valid[0] & 15) == 0b1101 && out[0] == 100 && out[2] == 200 && out[3] == 300
+    // Read where they are lent.
+    assert c2.pin != NO_PIN && !c2.in_buf && c2.sc.page_buf.len() == 0
 }

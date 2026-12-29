@@ -1,0 +1,241 @@
+/// Reuses registers across short-lived operations and fills constants on demand in wide programs.
+namespace exec
+
+/// Minimum qualifying registers (or constants) before register reuse runs.
+priv const REUSE_THRESHOLD: u64 = 64
+
+/// Operations whose results and arguments may share registers in [[reuse_regs]].
+/// Keep this list closed:
+/// - `Worker.said` tells casts apart by the register they read, so casts on a reused register would mix their messages.
+/// - `Remember` reads what `Recall` made much later.
+priv fn can_reuse_op(op: Do) -> bool {
+    op is .Arith(_) | .Cmp { .. } | .Same(_) | .And | .Or | .All | .Any | .Not | .Truth | .IsNull | .Case | .Within { .. } | .InSet(_) | .Mask | .Coalesce
+}
+
+priv fn writes_dst(op: Do) -> bool { !(op is .Filter | .Found | .Touch(_) | .Note(_) | .Stage(_)) }
+
+priv fn same_meta(a: Meta, b: Meta) -> bool { a.typ == b.typ && a.names == b.names }
+
+/// Marks every register that must keep its own slot because something outside [[can_reuse_op]] reads or writes it.
+priv fn pin_external(p: Prog, mut pinned: Vec<bool>) {
+    for r in 0..p.meta.len() { if p.meta[r].names != .None { pinned[r] = true } }
+    pinned[p.rows.to_u64()] = true
+    for r in p.outs { pinned[r.to_u64()] = true }
+    for r in p.by { pinned[r.to_u64()] = true }
+    for k in p.keeps { pinned[k.reg.to_u64()] = true }
+    for s in p.states {
+        pinned[s.arg.to_u64()] = true
+        if s.other is .Some(r) { pinned[r.to_u64()] = true }
+        if s.only is .Some(r) { pinned[r.to_u64()] = true }
+        if s.second is .Some(two) { pinned[two.reg.to_u64()] = true }
+        for d in s.rest { pinned[d.reg.to_u64()] = true }
+    }
+    for j in p.joins {
+        for r in j.keys { pinned[r.to_u64()] = true }
+        pinned[j.pair.to_u64()] = true
+        pinned[j.row.to_u64()] = true
+        for r in j.gates { pinned[r.to_u64()] = true }
+        if j.nearest is .Some(n) { pinned[n.to.to_u64()] = true }
+        if j.spans is .Some(sp) {
+            if sp.least is .Some(l) { pinned[l.reg.to_u64()] = true }
+            if sp.most is .Some(l) { pinned[l.reg.to_u64()] = true }
+            if sp.other is .Some(l) { pinned[l.reg.to_u64()] = true }
+        }
+        for f in j.forks { pinned[f.key.to_u64()] = true }
+        if j.residual.value is .Some(r) { pinned[r.to_u64()] = true }
+    }
+    for load in p.loads {
+        if load is .Some(l) { for r in l.regs { pinned[r.to_u64()] = true } }
+    }
+    for call in p.calls {
+        for a in call.args { if a.reg is .Some(r) { pinned[r.to_u64()] = true } }
+    }
+    for x in p.ins {
+        for r in x.live { pinned[r.to_u64()] = true }
+        if x.cond is .Some(r) { pinned[r.to_u64()] = true }
+        if x.op is .Fetch { from: .Reg(r), .. } { pinned[r.to_u64()] = true }
+        if !can_reuse_op(x.op) {
+            for a in x.args { pinned[a.to_u64()] = true }
+            if writes_dst(x.op) { pinned[x.dst.to_u64()] = true }
+        }
+    }
+}
+
+/// Assigns each instruction a stretch number separated by row-dropping ops, `Prog.screen`, and block ends.
+priv fn compute_stretches(p: Prog) -> Vec<u64> {
+    let n: u64 = p.ins.len()
+    let cut: Vec<bool> = Vec.filled<bool>(n, false)
+    if p.screen > 0 && p.screen < n { cut[p.screen] = true }
+    for x in p.ins {
+        if x.op is .Pairs(_) | .Spread(_) | .Each(_) && x.end < n { cut[x.end] = true }
+    }
+    let out: Vec<u64> = Vec.filled<u64>(n, 0)
+    let s: u64 = 0
+    for i in 0..n {
+        if cut[i] { s += 1 }
+        if drops_rows(p.ins[i].op) {
+            s += 1
+            out[i] = s
+            s += 1
+        } else {
+            out[i] = s
+        }
+    }
+    out
+}
+
+/// Pops the most recently freed register in `pool` whose `Meta` matches `want`.
+priv fn pop_meta(mut pool: Vec<u32>, meta: [Meta], want: Meta) -> Option<u32> {
+    let k: u64 = pool.len()
+    while k > 0 {
+        k -= 1
+        if same_meta(meta[pool[k].to_u64()], want) { return (try pool.remove(k)).ok() }
+    }
+    .None
+}
+
+/// Reuses registers across dead values and optionally fills constants on demand for wide programs.
+/// Called at the end of [[Compiler.liveness]], which `MATCH_RECOGNIZE` (`Single.new`) does not call.
+pub fn reuse_regs(mut p: Prog) {
+    if p.lambdas.len() > 0 || p.spreads.len() > 0 || p.trees.len() > 0 { return }
+    let regs: u64 = p.meta.len()
+    if regs <= REUSE_THRESHOLD { return }
+    let pinned: Vec<bool> = Vec.filled<bool>(regs, false)
+    pin_external(p, mut pinned)
+    let stretch: Vec<u64> = compute_stretches(p)
+    let defs: Vec<u64> = Vec.filled<u64>(regs, 0)
+    let def_at: Vec<u64> = Vec.filled<u64>(regs, 0)
+    let has_read: Vec<bool> = Vec.filled<bool>(regs, false)
+    let last_read: Vec<u64> = Vec.filled<u64>(regs, 0)
+    let cross: Vec<bool> = Vec.filled<bool>(regs, false)
+    for i in 0..p.ins.len() {
+        let x: view Ins = p.ins[i]
+        for a in x.args {
+            let r: u64 = a.to_u64()
+            if defs[r] == 0 || (defs[r] == 1 && (stretch[i] != stretch[def_at[r]] || i <= def_at[r])) { cross[r] = true }
+            has_read[r] = true
+            last_read[r] = i
+        }
+        if writes_dst(x.op) {
+            let r: u64 = x.dst.to_u64()
+            defs[r] += 1
+            def_at[r] = i
+        }
+    }
+    let qual_dst: Vec<bool> = Vec.filled<bool>(regs, false)
+    let qual_regs: u64 = 0
+    for r in 0..regs {
+        if !pinned[r] && defs[r] == 1 && !cross[r] {
+            qual_dst[r] = true
+            qual_regs += 1
+        }
+    }
+    if qual_regs <= REUSE_THRESHOLD { return }
+    let qual_const: Vec<bool> = Vec.filled<bool>(regs, false)
+    let const_v: Vec<Option<i64>> = [.None for _ in 0..regs]
+    let qual_consts: u64 = 0
+    for f in p.fixed {
+        let r: u64 = f.reg.to_u64()
+        if !pinned[r] && defs[r] == 0 && !f.typ.is_bytes() && f.s is .None {
+            qual_const[r] = true
+            const_v[r] = f.v
+            qual_consts += 1
+        }
+    }
+    let do_consts: bool = qual_consts > REUSE_THRESHOLD
+    let untouched: Vec<u32> = []
+    if do_consts {
+        for f in p.fixed { if qual_const[f.reg.to_u64()] { untouched.push(f.reg) } }
+        p.fixed.retain(|f: Fixed| -> bool { !qual_const[f.reg.to_u64()] })
+    }
+    rewrite_program(mut p, qual_dst, do_consts, qual_const, const_v, has_read, last_read, mut untouched)
+}
+
+/// Rewrites `dst` and `args` in order, reusing freed registers of equal `Meta` and attaching `fill` lists.
+priv fn rewrite_program(
+    mut p: Prog,
+    qual_dst: Vec<bool>,
+    do_consts: bool,
+    qual_const: Vec<bool>,
+    const_v: Vec<Option<i64>>,
+    has_read: Vec<bool>,
+    last_read: Vec<u64>,
+    mut untouched: Vec<u32>,
+) {
+    let regs: u64 = p.meta.len()
+    let map: Vec<u32> = [r.to_u32() for r in 0..regs]
+    let freed: Vec<bool> = Vec.filled<bool>(regs, false)
+    let free: Vec<u32> = []
+    for i in 0..p.ins.len() {
+        let orig_args: Vec<u32> = p.ins[i].args.clone()
+        let fill: Vec<(u32, Option<i64>)> = []
+        let filled_map: Vec<(u32, u32)> = []
+        let filled_regs: Vec<u32> = []
+        for j in 0..orig_args.len() {
+            let a: u32 = orig_args[j]
+            let au: u64 = a.to_u64()
+            if do_consts && qual_const[au] {
+                let existing: Option<u32> = for (orig, tmp) in filled_map { if orig == a { break .Some(tmp) } } else { .None }
+                let tmp: u32 = if existing is .Some(t) { t } else {
+                    let picked: u32 = pop_meta(mut free, p.meta, p.meta[au]) ?? pop_meta(mut untouched, p.meta, p.meta[au]) ?? a
+                    filled_map.push((a, picked))
+                    filled_regs.push(picked)
+                    fill.push((picked, const_v[au]))
+                    picked
+                }
+                p.ins[i].args[j] = tmp
+            } else if qual_dst[au] {
+                p.ins[i].args[j] = map[au]
+            }
+        }
+        if fill.len() > 0 { p.ins[i].fill = move fill }
+        let orig_dst: u32 = p.ins[i].dst
+        let du: u64 = orig_dst.to_u64()
+        let has_qual_dst: bool = writes_dst(p.ins[i].op) && qual_dst[du]
+        if has_qual_dst {
+            if pop_meta(mut free, p.meta, p.meta[du]) is .Some(reused) {
+                map[du] = reused
+                p.ins[i].dst = reused
+                if reused != orig_dst { untouched.push(orig_dst) }
+            } else {
+                map[du] = orig_dst
+            }
+        }
+        for r in filled_regs { free.push(r) }
+        for a in orig_args {
+            let au: u64 = a.to_u64()
+            if qual_dst[au] && last_read[au] == i && !freed[au] {
+                freed[au] = true
+                free.push(map[au])
+            }
+        }
+        if has_qual_dst && !has_read[du] && !freed[du] {
+            freed[du] = true
+            free.push(map[du])
+        }
+    }
+    let used: Vec<bool> = [!(qual_dst[r] || (do_consts && qual_const[r])) for r in 0..regs]
+    for x in p.ins {
+        if writes_dst(x.op) { used[x.dst.to_u64()] = true }
+        for a in x.args { used[a.to_u64()] = true }
+        for (r, _) in x.fill { used[r.to_u64()] = true }
+    }
+    p.used = move used
+}
+
+/// Fills constant-on-demand registers for the first `n` rows before an instruction runs.
+priv fn fill_consts(mut regs: Vec<Reg>, fill: [(u32, Option<i64>)], n: u64) {
+    for (r, v) in fill { fill_one(mut regs[r.to_u64()], v, n) }
+}
+
+priv fn fill_one(mut r: Reg, v: Option<i64>, n: u64) {
+    r.reset()
+    if v is .Some(x) {
+        std.slice.fill<i64>(mut r.vals.slice_mut(0, n), x)
+    } else {
+        r.nulls = true
+        std.slice.fill<i64>(mut r.vals.slice_mut(0, n), 0)
+        let w: u64 = r.valid.len()
+        std.slice.fill<u64>(mut r.valid.slice_mut(0, w), 0)
+    }
+}

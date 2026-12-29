@@ -7,7 +7,7 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 | Page | Description |
 |---|---|
 | [Getting started](getting-started.md) | Packages, build instructions, catalog setup (`init.sql` and env vars), standalone Parquet, and `--folder` mode |
-| [Storage and catalogs](storage.md) | `init.sql`, `ATTACH`, examples for Polaris, Lakekeeper, Glue, S3 Tables, R2, Unity Catalog, and BigLake, connection checks, and cloud credentials |
+| [Storage and catalogs](storage.md) | `init.sql`, `ATTACH`, SQL catalogs in PostgreSQL, examples for Polaris, Lakekeeper, Glue, S3 Tables, R2, Unity Catalog, and BigLake, connection checks, and cloud credentials |
 
 ## Interfaces
 
@@ -20,8 +20,11 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 | [dbt](dbt.md) | The `dbt-iceblood` adapter: profiles, table settings, incremental strategies, and limitations |
 | [Node.js](node.md) | The `iceblood` npm package: rows as objects, Arrow, streaming, parameters, transactions, and TypeScript types |
 | [Server and ADBC](server.md) | `iceblood serve`: Python and JavaScript clients, the ADBC driver, systemd and container deployment, sizing, and security |
+| [Authentication and access control](authentication.md) | Users, API keys, identity providers and browser logins for `iceblood serve`, scopes, and rights on tables by user, group or role |
+| [PostgreSQL clients](postgresql.md) | `iceblood serve --pg-listen`: psql, drivers and `COPY` over PostgreSQL's wire protocol |
+| [Arrow Flight SQL](flight.md) | `iceblood serve --flight-listen`: Flight SQL and ADBC drivers, `pyarrow.flight`, supported calls and limits |
 | [MCP server](mcp.md) | `iceblood mcp`: tables and notebooks as tools for AI models, tasks, skills, and security |
-| [WebAssembly](webassembly.md) | The `iceblood-wasm` npm package: the engine in web pages, bundlers, CORS, browser support, and benchmarks against DuckDB-Wasm |
+| [WebAssembly](webassembly.md) | The `iceblood-wasm` npm package: the engine in web pages, bundlers, CORS, and browser support |
 
 ## SQL
 
@@ -46,7 +49,7 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 | [Lists](functions/list.md) | Construction, slicing, search, sorting, lambdas, aggregation over elements, and vector distances |
 | [Structs, maps, unions and enums](functions/struct-map.md) | Construction, access, and conversion |
 | [JSON and VARIANT](functions/json.md) | Extraction, inspection, construction, and modification |
-| [Geometry](functions/geometry.md) | WKB, WKT, bounding boxes, and coordinate systems |
+| [Geometry](functions/geometry.md) | WKB, WKT, bounding boxes, spatial predicates, and coordinate systems |
 | [Conditional and utility](functions/utility.md) | `NULL` handling, errors, types, UUIDs, and session state |
 | [Differences from DuckDB](functions.md) | Functions that intentionally behave differently, missing functions, and `version()` |
 

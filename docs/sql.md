@@ -10,9 +10,9 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 |---|---|
 | [Queries](queries.md) | `SELECT`, `FROM`, `WITH`, `VALUES`, `TABLE`, `PIVOT`, `UNPIVOT` |
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
-| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] SEQUENCE`, `DROP SEQUENCE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP [SECURE] VIEW` |
-| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] [SECURE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE [OR REPLACE] TRIGGER`, `DROP TRIGGER`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
-| DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
+| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] TEMP SEQUENCE`, `PREPARE`, `EXECUTE`, `EXECUTE IMMEDIATE`, `DO`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP [SECURE] VIEW` |
+| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] [SECURE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE [OR REPLACE] TRIGGER`, `DROP TRIGGER`, `CREATE [OR REPLACE] SEQUENCE`, `ALTER SEQUENCE .. OWNED BY`, `DROP SEQUENCE`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
+| DML | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries, DML, `CREATE TABLE AS`, and `COPY`), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version`, `PRAGMA enable_profiling`, `PRAGMA disable_profiling` |
 | Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_triggers()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_secrets()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, `duckdb_extensions()`, `duckdb_logs()`, `duckdb_log_contexts()`, and `duckdb_logs_parsed()`; `current_schema()`, `current_database()` |
@@ -43,16 +43,16 @@ EXECUTE recent(region := 'eu');
 ```
 
 - **Lifetime**: Everything lasts until the session ends. Put statements into [`init.sql`](storage.md#configuring-catalogs-with-initsql-and-attach) to have them in every session. `SET VARIABLE` there takes a constant, not a query.
-- **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views. Sequences are not available there, since every request starts from the same session.
+- **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views. Sequences that are [stored](tables.md#sequences) work there. Temporary ones don't, since every request starts from the same session.
 - **Macros**: Overloading by arity (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. Column references in arguments always resolve in the calling query. A macro with one aggregate can be called with `OVER (...)`. A scalar and a table macro may share a name: `DROP MACRO` drops the scalar one first, `DROP MACRO TABLE` the table one. `CREATE MACRO` rejects columns that are not parameters, but unlike DuckDB does not check tables, functions, and the subqueries in it.
-- **Schemas**: Macros, types, and sequences can be created in one (`CREATE MACRO s.f(x) AS ...`) and are then only found by that name or after `USE s`. `DROP SCHEMA s` drops them. The schema does not have to exist.
+- **Schemas**: Macros, types, and sequences can be created in one (`CREATE MACRO s.f(x) AS ...`) and are then only found by that name or after `USE s`. `DROP SCHEMA s` drops them. The schema does not have to exist for macros, types, and temporary sequences.
 - **Variables**: `$name` outside `PREPARE` reads the variable `name` and fails if it isn't set, where `getvariable('name')` gives `NULL`. `EXECUTE` takes named parameters without a value from the variables of the same names.
 - **Temporary tables**: Support everything that Iceberg tables do, including `UPDATE`, `MERGE`, `ALTER TABLE`, and indexes. Their files are kept in `temp_directory`, uncompressed unless `write.parquet.compression-codec` is set, and removed when the session ends.
 - **Temporary names**: `big`, `temp.big`, and `temp.main.big` are the same table. A temporary table or view hides a table of the same name in the current schema. No catalog is needed.
 - **Databases in memory**: `ATTACH ':memory:' AS x` makes an empty database that lasts until `DETACH x` or the end of the session. `x.t`, `x.main.t`, and `x.s.t` name its tables, and `USE x` or `USE x.s` makes it current. Its tables are Iceberg tables in `temp_directory`, uncompressed like temporary tables, and support everything that tables in `--folder` do; `--folder` itself is the database `iceberg`. A name that a schema or table of the current database has can't be attached. A view reads the database that it is in, so `CREATE VIEW x.v` needs `USE x` or whole names in its query. DuckDB's `.db` files can't be attached.
 - **Types**: `CREATE TYPE name AS` any type, or `AS ENUM (SELECT ...)` for the distinct values of a query. A name works in casts, columns, macro parameters, and other types. The columns of a table with a schema in its name look for a type in that schema first, then in the current one. It is resolved at statement execution, so dropping it does not affect dependent objects.
-- **Sequences**: `NEXTVAL`, `CURRVAL`, and `SETVAL`, with `START`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, and `CYCLE`. Numbers follow the row order of an ordered subquery. A table scan has no guaranteed order. `ROLLBACK` does not return numbers.
-- **Transactions**: `ROLLBACK` reverts changes to temporary tables, temporary views, macros, types, and sequences, but not to variables. A transaction can change any number of temporary tables besides the tables that [its catalog allows](tables.md#transactions).
+- **Sequences**: `NEXTVAL`, `CURRVAL`, and `SETVAL`, with `START`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, and `CYCLE`. `CREATE SEQUENCE` [stores](tables.md#sequences) it beside the tables; `CREATE TEMP SEQUENCE`, and one in `init.sql` or without a catalog or folder, lasts for the session. Numbers follow the row order of an ordered subquery. A table scan has no guaranteed order. `ROLLBACK` does not return numbers.
+- **Transactions**: `ROLLBACK` reverts changes to temporary tables, temporary views, macros, types, and temporary sequences, but not to variables. A transaction can change any number of temporary tables besides the tables that [its catalog allows](tables.md#transactions).
 - **Temporary views** can use macros, variables, and temporary tables, whose values are read each time that the view is.
 - **Views** can't use macros, types, sequences, variables, or temporary tables, since other sessions and engines read them.
 - **Secure views** (`CREATE [OR REPLACE] [TEMP] SECURE VIEW`) act as a security barrier: outer predicates, expressions, and join keys are not pushed below the view's query, underlying column statistics do not cross the barrier, and `EXPLAIN` / `EXPLAIN ANALYZE` show a single `Secure View` node hiding the view's internal plan. Persistent secure views store `iceblood.secure = 'true'` in Iceberg view metadata properties.
@@ -62,6 +62,7 @@ EXECUTE recent(region := 'eu');
 | `threads` | `--workers` | Threads for each query |
 | `memory_limit` | `--memory` | Memory for each query before it spills to disk, such as `'4GB'` |
 | `temp_directory` | `--temp` | Directory for spilled data and temporary tables |
+| `max_temp_directory_size` | `16383.9 PiB` | Bytes that the spilled data of one query may take (`'10GB'`, `0B` for none, `-1` for no limit), beyond which the query fails. Temporary tables and databases in memory don't count. DuckDB's default is 90% of the free space |
 | `default_order` | `ASC` | `ASC` or `DESC`, for `ORDER BY` keys that name no direction |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
 | `immediate_transaction_mode` | `false` | With `true`, `BEGIN` fixes the snapshots of all tables in the current schema. Otherwise a transaction fixes each table's when it first reads it |
@@ -71,6 +72,7 @@ EXECUTE recent(region := 'eu');
 | `default_collation` | | The [collation](queries.md#text-time-zones-and-collations) of text that has none of its own: `NOCASE`, `NOACCENT`, `NFC`, a language such as `de`, or several with dots between |
 | `schema`, `search_path` | | The current schema, as with `USE`. `search_path` can list more schemas of the same catalog: a name without a schema that the first lacks is looked up in the next, and new tables go into the first. `RESET` goes back to `--folder` |
 | `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
+| `iceberg_partition_overwrite_mode` | `static` | `static` replaces the whole table on `INSERT OVERWRITE`; `dynamic` replaces only partitions of the current default spec that receive rows |
 | `scalar_subquery_error_on_multiple_rows` | `true` | `false` takes the first row of a scalar subquery that returns several |
 | `error_on_division_by_zero` | `true` | `false` makes `//`, `%`, `mod()`, and `INTERVAL / 0` return `NULL` for a zero divisor instead of raising an error |
 | `ieee_floating_point_ops` | `true` | `false` treats `DOUBLE` and `FLOAT` divisions by zero like those of integers, and refuses arguments such as `sqrt(-1)` and `ln(0)` |
@@ -79,6 +81,7 @@ EXECUTE recent(region := 'eu');
 | `verify_files` | `false` | `true` [verifies](parquet.md#verifying-files) page checksums, UTF-8 text and decimals of data files, as `--verify-files` does |
 | `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
+| `home_directory` | `$HOME` | What a leading `~` stands for in the paths of files, `COPY`, `EXPORT`/`IMPORT DATABASE`, `ATTACH` and `allowed_directories`. The place of an Iceberg table is written in full |
 | `enable_external_access` | `true` | `false` blocks external file, URL, `COPY`, `EXPORT`/`IMPORT DATABASE`, and external `ATTACH` access (`ATTACH ':memory:'` stays allowed), except paths permitted by `allowed_directories` or `allowed_paths`. Every file that a table's metadata names is held to the same places. `temp_directory`, secrets and catalogs with an `ENDPOINT` or `OAUTH2_SERVER_URI` elsewhere, `register_table` in a catalog, and log and profile files, and the shell's `.read`, `.output` and `.once` of other files are refused, too. Tables of `--folder` and of catalogs attached before stay available. Monotonic: cannot be re-enabled or reset once `false` (`--safe-mode`) |
 | `allowed_directories` | `[]` | Directory prefixes still permitted when `enable_external_access` is `false`, after canonicalization and symlink/traversal checks. Immutable once `enable_external_access` is `false` |
 | `allowed_paths` | `[]` | Exact file paths still permitted when `enable_external_access` is `false`. Immutable once `enable_external_access` is `false` |
@@ -91,6 +94,48 @@ EXECUTE recent(region := 'eu');
 `SET GLOBAL` sets the value that `RESET` goes back to, and `RESET GLOBAL` removes it. `RESET` of `default_order`, `default_null_order`, `default_collation`, and `immediate_transaction_mode` goes back to the default instead, as in DuckDB. Both affect only this session. `threads`, `memory_limit`, `temp_directory`, `schema`, `search_path`, and the lockdown options have one value for both.
 
 Options about DuckDB's progress bar, caches, extensions, file format, and choice of operators are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW` returns one for `timezone`, `memory_limit`, `search_path`, `temp_directory`, `default_null_order`, the six lockdown options, and the logging and profiling options. `SHOW` followed by any other name describes a table. All other options are errors.
+
+## Dynamic SQL
+
+Spark's `IDENTIFIER(expr)` and `EXECUTE IMMEDIATE` are supported; DuckDB lacks both.
+
+<!-- not run: changes tables, which needs a catalog -->
+```sql
+SET VARIABLE tbl = 'sales.orders';
+INSERT INTO IDENTIFIER(getvariable('tbl')) VALUES (1, 100);
+MERGE INTO IDENTIFIER($tbl || '_stage') t USING IDENTIFIER($tbl) s ON t.id = s.id WHEN MATCHED THEN DELETE;
+
+EXECUTE IMMEDIATE 'INSERT INTO sales.orders VALUES (?, ?)' USING 2, 200;
+EXECUTE IMMEDIATE 'SELECT * FROM sales.orders WHERE id = $id' USING 2 AS id;
+```
+
+- **`IDENTIFIER(expr)`**: accepted where a statement names a target table, view, or schema (`INSERT INTO`, `UPDATE`, `DELETE FROM`, `MERGE INTO`, `TRUNCATE`, `CREATE TABLE`/`VIEW`/`SCHEMA`, `DROP TABLE`/`VIEW`/`SCHEMA`, `ALTER TABLE`/`VIEW`, `COMMENT ON TABLE`/`VIEW`). In `FROM`, `JOIN`, and `USING`, it is rewritten to `query_table(expr)`. `expr` must be a constant non-null, non-empty text expression (literals, variables, scalar functions, or `PREPARE` parameters filled at `EXECUTE`; no columns, subqueries, random functions, or bare protocol `?` parameters). The string is parsed strictly as a dotted identifier, each part optionally double-quoted; trailing tokens or SQL are errors. `identifier` stays usable as an ordinary table, column, or function name (`INSERT INTO identifier (a, b) ...` and `CREATE TABLE identifier (a INT)` keep their meaning unless the parenthesized expression is unambiguously non-name). Not allowed as a target in stored bodies (triggers).
+- **`EXECUTE IMMEDIATE expr [USING value [AS name], ...]`**: evaluates `expr` (constant text as above) and runs the single statement it holds, binding constant `USING` values to `?`, `$1`, or (with `AS name`) `$name`. `INTO` is not supported. `BEGIN`, `COMMIT`, `ROLLBACK`, nested `EXECUTE IMMEDIATE`, and server-refused catalog statements (`ATTACH`, `USE`, `CREATE SECRET`) are refused inside. Prepared statements named `immediate` (`EXECUTE immediate`, `EXECUTE immediate(1)`) keep working. Servers treat `EXECUTE IMMEDIATE` as a mutating statement regardless of its inner text, so it requires a writable server and the `query:mutate` scope.
+
+## DO blocks
+
+PostgreSQL-style `DO [LANGUAGE plpgsql] $$ ... $$ [LANGUAGE plpgsql]` blocks provide procedural control flow over statements (any dollar-quoted or single-quoted body; only `plpgsql` is supported).
+
+```sql
+DO $$
+DECLARE t TEXT;
+BEGIN
+    FOR t IN SELECT name FROM todo LOOP
+        EXECUTE format('INSERT INTO %I VALUES (1)', t);
+    END LOOP;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'failed: %', SQLERRM;
+END $$;
+```
+
+- **Supported**: nested `[<<label>>] [DECLARE ...] BEGIN ... [EXCEPTION WHEN OTHERS THEN ...] END [label]`; `DECLARE name [CONSTANT] type [NOT NULL] [:= | = | DEFAULT expr]` and `name RECORD`; `IF`/`ELSIF`/`ELSEIF`/`ELSE`/`END IF`; `LOOP`, `WHILE`, `FOR i IN [REVERSE] a..b [BY n]`, `FOR x[, y] IN query`, `FOR r IN query` (`r.col` for declared or undeclared `RECORD`), `FOR ... IN EXECUTE expr [USING ...]`; `EXIT`/`CONTINUE [label] [WHEN cond]`; `RETURN;`; `NULL;`; `x := expr` / `x = expr`; `SELECT ... INTO [STRICT] x[, y]`; `PERFORM ...`; `EXECUTE expr [INTO [STRICT] x] [USING ...]`; `RAISE [DEBUG|LOG|INFO|WARNING|NOTICE|EXCEPTION] 'msg %' [, args]` and bare `RAISE;` in a handler; `SQLERRM` in a handler; `GET DIAGNOSTICS n = ROW_COUNT`; `FOUND`; plus `quote_ident`, `quote_literal`, `quote_nullable` and PostgreSQL `format()` (`%s`, `%I`, `%L`, `%%`, `%n$s`) in PL expressions (SQL statements keep DuckDB's `format`). Inside a `DO` block, a bare name in `IDENTIFIER(...)` matching a visible block variable resolves to that variable in every `IDENTIFIER` position (including `FROM IDENTIFIER(tbl)` and `INSERT INTO IDENTIFIER(tbl)`); without a matching variable existing rules apply, and plain `query_table(name)` keeps DuckDB's meaning.
+- **Refused**: plain `SELECT` without `INTO` (use `PERFORM`), unsupported PL/pgSQL constructs (cursors, `CASE` statement, `ASSERT`, `RETURN NEXT`/`QUERY`, `FOREACH`, `WHEN` conditions other than `OTHERS`), transactions (`BEGIN`/`COMMIT`/`ROLLBACK`), nested `DO`, `EXECUTE IMMEDIATE`, `ATTACH`/`DETACH`/`USE`/`CREATE SECRET`, and `DO` inside `PREPARE`, `EXPLAIN`, triggers, or `IMPORT DATABASE`.
+- **Differences from PostgreSQL**:
+  - Outside an explicit transaction, each statement inside a `DO` block commits on its own; work committed before an error stays.
+  - Inside `BEGIN ... COMMIT`, a `DO` block participates in the transaction, and any `EXCEPTION` clause anywhere in the block is refused before execution (no savepoints).
+  - In SQL statements inside a block, a table column wins over a variable of the same name (PostgreSQL reports ambiguity).
+  - `WHEN OTHERS` does not catch cancellation, execution timeouts, or memory limits.
+  - `RAISE NOTICE`/`INFO`/`WARNING`/`DEBUG`/`LOG` send `NoticeResponse` over PostgreSQL wire, print to stderr in the CLI/shell, and are dropped on HTTP/Flight/MCP. `RAISE EXCEPTION` returns SQLSTATE `P0001`.
 
 ## Names
 
@@ -112,10 +157,10 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | `DECIMAL(p, s)` (precision up to 38) | Yes | Same type | Same type |
 | `VARCHAR`, `BLOB`, `UUID` | Yes | Same type | Same type |
 | `JSON` | Yes | `VARCHAR`, declared | `VARCHAR` |
-| `ENUM(...)` | Yes | `VARCHAR`, declared; in nested types plain `VARCHAR` | `VARCHAR` |
+| `ENUM(...)` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `BIT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` | Yes | Same type | Same type |
-| `TIMESTAMP_S`, `TIMESTAMP_MS` | Yes | `TIMESTAMP` | `TIMESTAMP` |
+| `TIMESTAMP_S`, `TIMESTAMP_MS` (`TIMESTAMP(0)`, `TIMESTAMP(3)`) | Yes | `TIMESTAMP`, declared | `TIMESTAMP` |
 | `TIME_NS` | Yes | `VARCHAR`, declared | Same type |
 | `TIMETZ` | Yes | `VARCHAR`, declared | Same type, at `+00` |
 | `INTERVAL` | Yes | `VARCHAR`, declared | Error |
@@ -200,6 +245,8 @@ WINDOW w AS (
 | `PREV`, `NEXT` | Reach any row of the partition, as in PostgreSQL's proposed patch. In Trino they stop at the frame |
 | Unsupported | `SEEK`, `MATCH_NUMBER()`, `^`, `$`, `{- a -}`, and aggregates such as `median` and `list` |
 
+A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`.
+
 See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algorithm and benchmarks.
 
 ## Triggers
@@ -233,29 +280,30 @@ SELECT trigger_name, table_name, action_timing, event_manipulation, for_each FRO
 
 ## Differences from DuckDB
 
-- **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
-- **`VARCHAR` operands**: Comparisons, `CASE`, and `COALESCE` cast a constant `VARCHAR` to the type of the other operand, even with an explicit `::VARCHAR`. DuckDB requires a cast.
-- **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error. A product with a scale above 38 is a `DOUBLE`, where DuckDB refuses the multiplication.
-- **Errors in rows that are pruned**: Files, row groups, pages, and rows that a filter's bounds, a top-N query, `MIN`, or `MAX` rule out are not evaluated, so expressions that would fail for them raise no error. `WHERE x::TINYINT + 1 = 6` leaves out an `x` of 1000, `WHERE abs(x) < 10` the least value of an integer type, and `SELECT max(k) ... WHERE 100 // k >= 0` may skip the files where `k` is 0.
-- **`BIGNUM` arithmetic**: `*`, `//`, `%`, `abs`, and `trunc` are exact and return `BIGNUM`, where DuckDB converts to `DOUBLE`, so its `//` returns a fraction. `BIGNUM` with `FLOAT` gives `DOUBLE`, where DuckDB rounds the `FLOAT` to a `BIGNUM`. Casts between `BIGNUM` and `DECIMAL`, `FLOAT`, `BOOLEAN`, and `BLOB` work, and from `JSON` to `BIGNUM`; DuckDB has none.
-- **`DECIMAL` columns of mixed scale**: `CASE`, `COALESCE` and `UNION` keep every decimal place of their inputs and raise an error if a value then needs more than 38 digits. DuckDB lowers the scale and rounds.
-- **`TIMESTAMP` constants outside the range of `TIMESTAMP_NS`**: Compared as they are, where DuckDB raises an error.
-- **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`. Casts to such lists, maps, and structs check the names, casts to a `UNION` and inserts into a table don't.
-- **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
-- **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
-- **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always shown in UTC (`+00`), while text cast to them is read in the session's zone, as in DuckDB. Outside UTC, `generate_series` by days or months, and `date_part` with a list of parts are not supported for `TIMESTAMPTZ`.
-- **`CREATE TYPE` and `CREATE SEQUENCE`**: Both last for the session, while DuckDB stores them in the database file. A column of an `ENUM` type keeps the names itself, not the type's name.
-- **`rowid`**: Computed as file row offset plus position, with data files ordered by sequence number. Values are deterministic within a snapshot and stable under appends and merge-on-read deletes. `UPDATE` assigns new values to modified rows, in the order of the old ones unless they fill row groups, which workers write as they finish; compaction, or dropping a fully deleted data file, renumbers later rows.
-- **`test_all_types()`**: A row with the smallest value of every type, one with the largest, and one of nulls, for testing clients. It takes no arguments.
-- **`duckdb_functions()`**: Lists DuckDB's overloads and types of the functions that iceblood has, and the session's macros, with `macro_definition` as written. Functions that only iceblood has are not listed.
-- **Catalog views**: Cover the current catalog, `--folder` and all databases in memory if one of those is current, and the session's temporary relations. Object ids are hashes of names, so they join but change when something is renamed; the database's is 0. `estimated_size` is `total-records` from the snapshot summary. As in DuckDB, `schema_name` is the last level of a nested namespace, `duckdb_schemas()` has the one above it as `parent_schema`, and tables at the root of `--folder` are in `main`.
-- **`COLLATE`**: `histogram` orders the keys of its map by their bytes, where DuckDB orders them by the collation. `list_contains`, `list_position`, and `list_has_any` follow the collation of a language, as `=` does; in DuckDB they compare bytes.
-- **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. See [`REPEATABLE`](queries.md) for when a seed gives the same rows again.
-- **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
-- **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
-- **`COMMIT` after an error**: Fails and rolls the transaction back. DuckDB rolls back without an error.
+What a DuckDB user may notice. See [Functions](functions.md#intentional-differences-from-duckdb) for single functions.
 
-See [Functions](functions.md#intentional-differences-from-duckdb) for function-level differences.
+### From Iceberg and Parquet
+
+- **`CREATE TYPE`**: Lasts for the session. A column of an `ENUM` type keeps the names itself.
+- **`HUGEINT` in files**: `COPY` writes `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
+- **Errors in pruned rows**: Files, row groups, and rows that a filter, a top-N query, `MIN`, or `MAX` rules out are not evaluated, so an expression that would fail for them raises no error.
+- **`MERGE`**: Raises an error if several source rows match one target row. DuckDB takes one of them.
+
+### Different results
+
+- **Time zone**: The default is UTC, where DuckDB takes the system's zone.
+- **`COMMIT` after an error**: Fails and rolls the transaction back. DuckDB rolls back without an error.
+- **`DECIMAL` of mixed scale**: `CASE`, `COALESCE`, and `UNION` keep every decimal place, and a value that then needs more than 38 digits raises an error. DuckDB lowers the scale and rounds.
+- **`BIGNUM`**: `*`, `//`, `%`, `abs`, and `trunc` are exact and return `BIGNUM`. DuckDB computes them as `DOUBLE`.
+- **`lag` and `lead` with `IGNORE NULLS` and their own `ORDER BY`**: The position and the offset count only rows with a value. DuckDB counts the position among all rows.
+- **`SYSTEM` samples**: Draw single rows, where DuckDB draws blocks of 2,048.
+
+### Accepted here, refused by DuckDB
+
+- `VARCHAR` constants with a cast (`'2'::VARCHAR`) beside other types in comparisons, `CASE`, and `COALESCE`
+- `DECIMAL` sums and products past 38 digits that fit in 128 bits, and products with a scale above 38, as `DOUBLE`
+- Casts between `BIGNUM` and `DECIMAL`, `FLOAT`, `BOOLEAN`, and `BLOB`
+- `TIMESTAMP_NS` compared with a `TIMESTAMP` outside of its range
 
 ## Unsupported SQL features
 
@@ -263,14 +311,13 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 
 - `FOREIGN KEY` and `REFERENCES`. [`PRIMARY KEY`, `UNIQUE`, and `CHECK`](tables.md#constraints) are enforced on iceblood's own writes
 - `STORED` generated columns, and `ADD COLUMN` of a generated one. [Virtual ones](tables.md#generated-columns) work
-- Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
+- Fixed-length lists inside structs and maps, or more than three lists deep, as column types in `CREATE TABLE`
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list.
-- `COMMENT ON` for columns of views and for sequences, types, and macros
 - `SAVEPOINT`
 - Subqueries in the condition of an `ASOF` join
 - Subqueries inside lambdas
 
-### Planner limits
+### Query limits
 
 A query that exceeds one of these fails with an error that names the limit.
 
@@ -285,6 +332,9 @@ A query that exceeds one of these fails with an error that names the limit.
 | Plan depth, with CTEs and views inlined | About 500 operators other than projections |
 | Chained CTEs that each aggregate, sort, or join | About 80 to 120 |
 | Nested list and struct levels | 60 |
+| String or list made by a function or aggregate | 512 MB |
+| Width or precision in `format` and `printf` | 1,000,000 |
+| `range` and `generate_series` | 50 million elements as a list, 200 billion rows in `FROM` |
 
 ## `VARIANT`
 

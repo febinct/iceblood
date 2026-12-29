@@ -301,80 +301,34 @@ priv fn read_as(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fails
     let forms: Vec<exec.Ex> = [args[1].clone()]
     if c.args[1] is .Call { call: l } && l.name == "list_value" { forms = [uncollated(f) for f in bind_all(mut b, l.args)?] }
     let all: str = ""
-    let (nanos, zoned): (bool, bool) = (false, false)
+    let (nanos, zoned, any_plain): (bool, bool, bool) = (false, false, false)
     if forms.len() == 0 { fail at_error(c.at, "${c.name} needs a format") }
-    if forms.any(|f: exec.Ex| -> bool { f.op == .Const && f.typ == .Text && f.s.replace("%%", "").contains("%Z") }) && forms.all(|f: exec.Ex| -> bool { f.op == .Const && f.typ == .Text }) { return read_with_zone(mut b, c, args[0], [f.s.clone() for f in forms])? }
+    if forms.len() == 1 && forms[0].op == .Null { return exec.Ex.null(.Timestamp) }
+    let count: u64 = 0
     for i in 0..forms.len() {
-        if forms[i].op == .Null { return exec.Ex.null(.Timestamp) }
+        if forms[i].op == .Null { continue }
         if forms[i].op != .Const || forms[i].typ != .Text { fail unsupported("a format that isn't constant") }
-        match exec.plain_format(forms[i].s, true) {
+        match exec.zoned_format(forms[i].s) {
             .Err(what) => fail at_error(c.at, what),
             .Ok(f) => {
                 let bare: str = f.replace("%%", "")
+                let has_z: bool = bare.contains("%z") || bare.contains("%Z")
                 if bare.contains("%n") { nanos = true }
-                if bare.contains("%z") { zoned = true }
-                if i > 0 { all.push("\0") }
+                if has_z { zoned = true } else { any_plain = true }
+                if count > 0 { all.push("\0") }
                 all.push(f)
+                count += 1
             }
         }
     }
-    if zoned && b.zone.len() > 0 && all.split("\0").any(|f: str| -> bool { !f.replace("%%", "").contains("%z") }) { fail unsupported("formats with and without %z together in another time zone than UTC") }
+    if count == 0 { return exec.Ex.null(.Timestamp) }
     let t: exec.Type = if nanos { if zoned { .TimestampTzNs } else { .TimestampNs } } else if zoned { .TimestampTz } else { .Timestamp }
     let x: exec.Ex = fitted(b, c, args[0], 't')?
     if x.op == .Null { return exec.Ex.null(t) }
-    let out: exec.Ex = call_of(.Word(.ReadMoment), t, [move x, exec.Ex.text(all), exec.Ex.int(if nanos { 1 } else { 0 }), exec.Ex.int(if c.name == "try_strptime" { 1 } else { 0 })])
+    let call_args: Vec<exec.Ex> = [move x, exec.Ex.text(all), exec.Ex.int(if nanos { 1 } else { 0 }), exec.Ex.int(if c.name == "try_strptime" { 1 } else { 0 })]
+    if zoned && any_plain && b.zone.len() > 0 { call_args.push(exec.Ex.text(b.zone)) }
+    let out: exec.Ex = call_of(.Word(.ReadMoment), t, call_args)
     exec.fold_word(out) ?? out
-}
-
-/// `STRPTIME` where a format starts or ends with `%Z`, the name of a zone: the rest is read as a time in that zone. The first format that fits counts.
-priv fn read_with_zone(mut b: Binder, c: sql.Call, x: exec.Ex, forms: Vec<str>) -> exec.Ex fails { exec.Error } {
-    let lax: bool = c.name == "try_strptime"
-    let read: str = if lax || forms.len() > 1 { "try_strptime" } else { "strptime" }
-    let all: Vec<str> = []
-    // Where the name isn't at one end or an offset comes with it, the format is read as a whole.
-    let whole: bool = forms.any(|f: str| -> bool {
-        let bare: str = f.replace("%%", "")
-        bare.contains("%Z") && (bare.contains("%z") || bare.split("%Z").len() > 2 || !(bare.starts_with("%Z") || bare.ends_with("%Z")))
-    })
-    if whole {
-        for f in forms {
-            match exec.zoned_format(f) {
-                .Err(what) => fail at_error(c.at, what),
-                .Ok(plain) => {
-                    if plain.replace("%%", "").contains("%n") { fail unsupported("a format with both %n and %Z") }
-                    all.push(plain)
-                }
-            }
-        }
-        let given: exec.Ex = fitted(b, c, x, 't')?
-        if given.op == .Null { return exec.Ex.null(.TimestampTz) }
-        let out: exec.Ex = call_of(.Word(.ReadMoment), .TimestampTz, [move given, exec.Ex.text(std.text.join(all, "\0")), exec.Ex.int(0), exec.Ex.int(if lax { 1 } else { 0 })])
-        return exec.fold_word(out) ?? out
-    }
-    for f in forms {
-        let at_end: bool = f.ends_with("%Z") && !f.ends_with("%%Z")
-        let rest: str = if at_end { f[0..f.len() - 2].clone() } else if f.starts_with("%Z") { f[2..].trim().clone() } else { f.clone() }
-        let zoned: bool = rest.replace("%%", "").contains("%z")
-        if rest == f {
-            all.push(if zoned { "$read(x, '${f.replace("'", "''")}')" } else { "timezone('UTC', $read(x, '${f.replace("'", "''")}'))" })
-            continue
-        }
-        let name: str = if at_end { "[A-Za-z][A-Za-z0-9_/+-]*$$" } else { "^[A-Za-z][A-Za-z0-9_/+-]*" }
-        let past: str = if at_end { name } else { "$name *" }
-        let one: str = "timezone(regexp_extract(x, '$name'), $read(regexp_replace(x, '$past', ''), '${rest.replace("'", "''")}'))"
-        all.push(if lax { "try($one)" } else { one })
-    }
-    if all.len() > 1 && !lax { all.push("case when x is not null then error('no format fits ' || x)::timestamptz end") }
-    let given: exec.Ex = fitted(b, c, x, 't')?
-    // No format has these, and they need no zone.
-    let apart: str = "timezone('UTC', $read(x, '%Y'))"
-    let body: str = if all.len() > 1 { "coalesce(${std.text.join(all, ", ")})" } else { all[0].clone() }
-    if given.op == .Const { if std.text.lower(given.s.trim()) is "infinity" | "-infinity" | "inf" | "-inf" | "epoch" { body = move apart } }
-    else { body = "case when lower(trim(x)) in ('infinity', '-infinity', 'inf', '-inf', 'epoch') then $apart else $body end" }
-    in_sql(mut b, ["x"], [given.clone()], body) catch {
-        // The zone of a constant is looked up here.
-        e => if lax && given.op == .Const { exec.Ex.null(.TimestampTz) } else { fail e }
-    }
 }
 
 /// The time when the statement started, under all its names. It is the same everywhere in one.

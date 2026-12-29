@@ -25,10 +25,10 @@ priv fn stop_below(p: Plan, whole: Plan, n: u64, sifted: bool) -> Plan {
             p.over([stop_below(input, whole, n, true)])
         }
         .Region { inner } => if inner.parts.len() == 1 && inner.hung.len() == 0 { p.over([stop_below(inner.parts[0], whole, n, sifted || inner.all.len() > 0)]) } else { p.clone() },
-        .Recurse { base, step, ids, step_ids, cycle } if cycle.keyed.len() == 0 && !(sifted && draws_in(whole)) => {
+        .Recurse { base, step, ids, step_ids, cycle } if cycle.keyed is .None && !(sifted && draws_in(whole)) => {
             let c: Cycle = cycle.clone()
             c.limit = .Some(n)
-            if sifted { c.reader = [over_turn(whole, Plan.Shared { query: c.work, ids: ids.clone(), from: ids.clone() })] }
+            if sifted { c.reader = .Some(Box.new(over_turn(whole, Plan.Shared { query: c.work, ids: ids.clone(), from: ids.clone() }))) }
             Plan.Recurse { base: base.clone(), step: step.clone(), ids: ids.clone(), step_ids: step_ids.clone(), cycle: move c }
         }
         _ => p.clone(),
@@ -71,8 +71,12 @@ priv fn turn_values(mut r: Runner, c: Cycle, shared: Vec<Plan>, known: Vec<exec.
         r.shared[c.shared[i]] = shared[i].clone()
     }
     let values: Vec<exec.Ex> = known.clone()
-    for k in c.params { values[k] = param_value(mut r, k, values, c.shared, pool)? }
-    fill_shared(mut r, c.shared, values)?
+    for k in c.params {
+        let query: Plan = r.params[k].plan.with_params(values)?
+        fill_shared(mut r.shared, r.made, c.shared, values)?
+        values[k] = param_value(mut r, k, query, pool)?
+    }
+    fill_shared(mut r.shared, r.made, c.shared, values)?
     // For recursive queries inside the step.
     if c.within.len() > 0 { r.values = values.clone() }
     values
@@ -104,15 +108,17 @@ priv fn drop_turn(mut r: Runner, c: Cycle, m: exec.Mark, tables: Vec<u64>) -> Ve
 
 /// Whether the step runs even without rows to start from, as an aggregate in it makes one of none. As in DuckDB it doesn't for
 /// `UNION` with `USING KEY`, which goes on with changed keys only.
-fn Cycle.starts_empty(c: Cycle) -> bool { c.all || c.keyed.len() == 0 }
+pub fn Cycle.starts_empty(c: Cycle) -> bool { c.all || c.keyed is .None }
 
 /// How many of the rows of table `work`, which one turn made, get through [[Cycle.reader]].
-priv fn rows_read(mut r: Runner, c: Cycle, work: u64, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+priv fn rows_read(mut r: Runner, c: Cycle, reader: Plan, work: u64, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     if r.ctx.rows(work) == 0 { return 0 }
     r.made[c.work] = .Some(work)
-    let read: Pipe = lower(mut r, c.reader[0], [], pool)?
-    let t: u64 = finish(mut r, read, .Collect { ids: c.reader[0].outputs() }, pool)?
-    r.ctx.rows(t)
+    let read: Pipe = lower(mut r, reader, [], pool)?
+    let t: u64 = finish(mut r, read, .Collect { ids: reader.outputs() }, pool)?
+    let n: u64 = r.ctx.rows(t)
+    r.ctx.empty(t)
+    n
 }
 
 /// The rows that plan `i` of [[Cycle.unseen]] leaves of table `work`, which has the columns `ids`.
@@ -124,23 +130,104 @@ priv fn unseen(mut r: Runner, c: Cycle, i: u64, work: u64, ids: Vec<u64>, pool: 
     r.ctx.alias(t, out, ids)
 }
 
+/// Runs a `UNION` recursion on the general lowering path while keeping one persistent [[exec.Known]] table.
+/// Falls back to `exec.set_op(.Except, ...)` once memory approaches `--memory`.
+priv fn recurse_known(mut r: Runner, raw_base: u64, move seen: exec.Known, move prep: exec.Prepared, fixed: Plan, ids: Vec<u64>, step_ids: Vec<u64>, c: Cycle, shared: Vec<Plan>, move known: Vec<exec.Ex>, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if r.ctx.is_alone(raw_base) { r.ctx.empty(raw_base) }
+    let out_table: u64 = prep.out
+    let base_work: u64 = prep.work
+    let work: u64 = base_work
+    let total: u64 = r.ctx.rows(work)
+    let m: exec.Mark = r.ctx.mark()
+    let kept: u64 = if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { total }
+    let active: Option<exec.Known> = .Some(move seen)
+    let parts: Vec<u64> = []
+    if r.ctx.on_disk(out_table) || (if active is .Some(k) { k.over_limit(r.ctx, pool.tight()) } else { false }) {
+        if std.mem.replace<Option<exec.Known>>(mut active, .None) is .Some(k) { k.release() }
+        r.ctx.detach_dicts(work)
+        if r.ctx.rows(out_table) > 0 && !r.ctx.on_disk(out_table) { r.ctx.put_away(out_table)? }
+        parts.push(out_table)
+    }
+    let turns: u64 = 0
+    while turns == 0 || r.ctx.rows(work) > 0 {
+        if c.limit is .Some(n) && kept >= n { break }
+        turns += 1
+        r.made[c.work] = .Some(work)
+        let values: Vec<exec.Ex> = turn_values(mut r, c, shared, known, pool)?
+        let next: Pipe = lower(mut r, fixed.with_params(values)?, [], pool)?
+        let t: u64 = finish(mut r, next, .Collect { ids: step_ids.clone() }, pool)?
+        let raw: u64 = r.ctx.alias(t, step_ids, ids)
+        if turns == 1 { r.ctx.empty(base_work) }
+        if std.mem.replace<Option<exec.Known>>(mut active, .None) is .Some(k) {
+            let fresh: Option<u64> = if !r.ctx.on_disk(out_table) && !r.ctx.on_disk(raw) {
+                if r.ctx.has_pieces(raw) { r.ctx.join_pieces_up(raw) }
+                k.filter_into(mut r.ctx, raw, ids, out_table, pool.tight())
+            } else { .None }
+            if fresh is .Some(new_work) {
+                work = new_work
+                total += r.ctx.rows(work)
+                kept += if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { r.ctx.rows(work) }
+                if k.over_limit(r.ctx, pool.tight()) || r.ctx.on_disk(out_table) {
+                    k.release()
+                    r.ctx.detach_dicts(work)
+                    if r.ctx.rows(out_table) > 0 && !r.ctx.on_disk(out_table) { r.ctx.put_away(out_table)? }
+                    parts.push(out_table)
+                    let kept_t: Vec<u64> = drop_turn(mut r, c, m, [parts[0], work])
+                    parts[0] = kept_t[0]
+                    work = kept_t[1]
+                } else {
+                    active = .Some(move k)
+                    let kept_t: Vec<u64> = drop_turn(mut r, c, m, [work])
+                    work = kept_t[0]
+                }
+                continue
+            }
+            k.release()
+            r.ctx.detach_dicts(raw)
+            if r.ctx.rows(out_table) > 0 && !r.ctx.on_disk(out_table) { r.ctx.put_away(out_table)? }
+            parts.push(out_table)
+        }
+        work = exec.set_op(mut r.ctx, .Except, raw, parts[0])?
+        total += r.ctx.rows(work)
+        kept += if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { r.ctx.rows(work) }
+        parts[0] = exec.set_op(mut r.ctx, .UnionAll, parts[0], work)?
+        let kept_t: Vec<u64> = drop_turn(mut r, c, m, [parts[0], work])
+        parts[0] = kept_t[0]
+        work = kept_t[1]
+    }
+    if std.mem.replace<Option<exec.Known>>(mut active, .None) is .Some(k) { k.release() }
+    if turns == 0 { r.ctx.empty(base_work) }
+    r.trace.push("recursion: $turns turns, $total rows")
+    restore(mut r, c, shared, move known)
+    if parts.len() > 0 { parts[0] } else { out_table }
+}
+
 priv fn recurse(mut r: Runner, base: Plan, step: Plan, ids: Vec<u64>, step_ids: Vec<u64>, c: Cycle, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let first: Pipe = lower(mut r, base, [], pool)?
     let work: u64 = finish(mut r, first, .Collect { ids: base.outputs() }, pool)?
-    if c.keyed.len() > 0 { return recurse_keyed(mut r, work, step, ids, step_ids, c, c.keyed[0], pool)? }
-    if !c.all { work = if c.unseen.len() > 0 { unseen(mut r, c, 0, work, ids, pool)? } else { exec.set_op(mut r.ctx, .Intersect, work, work)? } }
+    if c.keyed is .Some(k) { return recurse_keyed(mut r, work, step, ids, step_ids, c, k.view(), pool)? }
     let fixed: Plan = settled(mut r, step, c, pool)?
     let shared: Vec<Plan> = [r.shared[q].clone() for q in c.shared]
     let known: Vec<exec.Ex> = r.values.clone()
+    if recurse_repeated(mut r, work, fixed, ids, step_ids, c, shared, known, pool)? is .Some(out) { return out }
+    if !c.all && c.unseen.len() == 0 && c.whole is .None {
+        let col_types: Vec<exec.Type> = [r.columns[id].typ for id in ids]
+        if r.ctx.start_known(work, ids, col_types, pool.tight()) is .Some((seen, prep)) {
+            return recurse_known(mut r, work, move seen, move prep, fixed, ids, step_ids, c, shared, move known, pool)?
+        }
+    }
+    if !c.all { work = if c.unseen.len() > 0 { unseen(mut r, c, 0, work, ids, pool)? } else { exec.set_op(mut r.ctx, .Intersect, work, work)? } }
     // What there is so far. Under `UNION ALL` in parts, each over twice as long as the next, so that
     // many small turns don't copy all of it each time.
     let parts: Vec<u64> = [work]
     let total: u64 = r.ctx.rows(work)
     let m: exec.Mark = r.ctx.mark()
     // How many rows those above it would keep.
-    let kept: u64 = if c.reader.len() > 0 { rows_read(mut r, c, work, pool)? } else { total }
+    let kept: u64 = if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { total }
     let turns: u64 = 0
     // See [[Cycle.starts_empty]].
     while turns == 0 || r.ctx.rows(work) > 0 {
@@ -157,7 +244,7 @@ priv fn recurse(mut r: Runner, base: Plan, step: Plan, ids: Vec<u64>, step_ids: 
             work = unseen(mut r, c, 1, work, ids, pool)?
         } else if !c.all { work = exec.set_op(mut r.ctx, .Except, work, parts[0])? }
         total += r.ctx.rows(work)
-        kept += if c.reader.len() > 0 { rows_read(mut r, c, work, pool)? } else { r.ctx.rows(work) }
+        kept += if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { r.ctx.rows(work) }
         parts.push(work)
         while parts.len() > 1 {
             let z: u64 = parts[parts.len() - 1]

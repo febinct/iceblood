@@ -1,0 +1,46 @@
+/// MySQL connection string parsing and secret redaction tests.
+namespace mysqlclient
+
+test "MySQL URIs are parsed with escapes and defaults" {
+    let c: Config = Config.parse("mysql://al%40ice:p%40ss%3A1@db.example.com:3307/lake%20db?ssl_mode=verify_identity&connect_timeout=5&ssl_ca=/a/b.pem")?
+    assert c.user == "al@ice" && c.password == "p@ss:1" && c.host == "db.example.com" && c.port == 3307 && c.database == "lake db"
+    assert c.mode() == .VerifyFull && c.ssl_ca == "/a/b.pem" && c.connect_timeout_ms == 5000
+    let six: Config = Config.parse("mysql://[::1]:3309/x")?
+    assert six.host == "::1" && six.port == 3309 && six.shown() == "mysql://root@[::1]:3309/x"
+    assert Config.parse("mysql://")?.shown() == "mysql://root@localhost:3306"
+    assert Config.parse("mysql://me@h")?.shown() == "mysql://me@h:3306"
+}
+
+test "key=value connection strings are parsed" {
+    let c: Config = Config.parse("host=127.0.0.1 port=3307 db='my lake' user=admin password='s\\'ec\\\\ret pass' ssl_mode=REQUIRED")?
+    assert c.host == "127.0.0.1" && c.port == 3307 && c.database == "my lake" && c.user == "admin" && c.password == "s'ec\\ret pass" && c.mode() == .Require
+    assert Config.parse("passwd=a\\ b database=d")?.password == "a b"
+    assert Config.parse("password=''")?.password == ""
+}
+
+priv fn refused(text: str) -> str {
+    match (try Config.parse(text)) { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+test "no error or summary leaks password fragments" {
+    for text in [
+        "mysql://u:sec/ret@h/db", "mysql://u:sec?ret@h/db", "mysql://u:sec%zzret@h/db", "mysql://u:sec@ret:secret@h:sec/db",
+        "host=h password=my secret", "host=h password='secret", "password=x secret=1", "mysql://h/db?secret=1", "mysql://h/db?secret", "mysql://u:sec%00ret@h/db",
+        "host=h port=secret", "ssl_mode=secret", "connect_timeout=secret",
+    ] {
+        let said: str = refused(text)
+        assert said.len() > 0
+        assert !said.contains("sec") || said.contains("number of seconds")
+        assert !said.contains("ret@")
+    }
+    let c: Config = Config.parse("mysql://u:topsecret@h/db")?
+    assert !c.shown().contains("topsecret")
+}
+
+test "unsupported MySQL options are rejected" {
+    assert refused("host=/var/run/mysqld/mysqld.sock").contains("Unix socket")
+    assert refused("socket=/tmp/mysql.sock").contains("Unix socket")
+    assert refused("host=a,b").contains("several hosts")
+    assert refused("ssl_cert=x").contains("ssl_cert")
+    assert refused("mysql://h:0/db").len() > 0 && refused("mysql://h:65536/db").len() > 0
+}

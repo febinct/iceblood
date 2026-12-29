@@ -109,8 +109,9 @@ pub fn Outlet.takes_parts(o: Outlet) -> bool { o.parts && o.lead == 0 && o.split
 pub fn Outlet.next(o: Outlet, at: u64 = 0) -> Option<Sent> requires at < o.lanes.len() {
     o.lanes[at].full.acquire(1)
     let first: Option<(u64, Sent)> = o.lanes[at].queue.with(|mut q: Vec<(u64, Sent)>| -> Option<(u64, Sent)> { q.try_remove(0) })
-    o.free.release(1)
     let .Some(x) = move first else { return .None }
+    // The end signal has no queue entry and took no slot.
+    o.free.release(1)
     let (units, s) = move x
     o.space.release(units)
     .Some(move s)
@@ -123,7 +124,7 @@ pub fn Outlet.end(o: Outlet, at: u64 = 0) requires at < o.lanes.len() { o.lanes[
 pub fn Outlet.set_whole(o: Outlet) { o.whole.store(true, .Release) }
 
 /// Whether pipeline `p` should take keys of any size from the start: see [[may_have_large_keys]].
-fn Outlet.starts_wide(o: Outlet, p: Pipeline) -> bool { o.flow is .Some(_) && may_have_large_keys(p) }
+pub fn Outlet.starts_wide(o: Outlet, p: Pipeline) -> bool { o.flow is .Some(_) && may_have_large_keys(p) }
 
 pub fn Outlet.is_whole(o: Outlet) -> bool { o.whole.load(.Acquire) }
 
@@ -164,7 +165,7 @@ priv fn Sent.bytes(s: Sent) -> u64 {
 
 /// The lane for partition `part`. New partitions go around, so that a few of them don't meet in one lane. Rows that belong to none go to the
 /// first.
-fn Outlet.lane_of(o: Outlet, part: Vec<tabular.Datum>) -> u64 {
+pub fn Outlet.lane_of(o: Outlet, part: Vec<tabular.Datum>) -> u64 {
     if o.lanes.len() == 1 || part.len() == 0 { return 0 }
     let name: str = "$part"
     o.homes.with(|mut m: Map<str, u64>| -> u64 {
@@ -176,7 +177,7 @@ fn Outlet.lane_of(o: Outlet, part: Vec<tabular.Datum>) -> u64 {
 }
 
 /// Waits while too many are there. All lanes hear that the query starts over, and the first of a failure.
-fn Outlet.put(o: Outlet, move s: Sent) {
+pub fn Outlet.put(o: Outlet, move s: Sent) {
     if s is .Again { for i in 1..o.lanes.len() { o.put_at(i, .Again) } }
     let at: u64 = if s is .Group { part, .. } { o.lane_of(part) } else { 0 }
     o.put_at(at, move s)
@@ -203,7 +204,7 @@ pub fn Outlet.restart(o: Outlet) {
 }
 
 /// Sends a row group, or why there is none. Says whether there is one.
-fn Outlet.send_made(o: Outlet, move made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>, rows: u64, move lead: Vec<Col>, part: Vec<tabular.Datum>, move text: Vec<u8> = [], at: Place = Place {}) -> bool {
+pub fn Outlet.send_made(o: Outlet, move made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>, rows: u64, move lead: Vec<Col>, part: Vec<tabular.Datum>, move text: Vec<u8> = [], at: Place = Place {}) -> bool {
     match move made {
         .Ok(chunks) => o.put(.Group { rows: rows, chunks: move chunks, lead: move lead, part: part.clone(), text: move text, at: at }),
         .Err(e) => {
@@ -216,20 +217,21 @@ fn Outlet.send_made(o: Outlet, move made: Result<Vec<pqwrite.Chunk>, pqwrite.Wri
 
 /// Sends what the worker gathered, once it is a row group or takes more than its room. While memory is `tight`, rows go to their partitions
 /// earlier, and piles have less room.
-pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet, tight: bool) {
+pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet, tight: bool, from: u64 = 0) {
     let p: view Prog = cx.progs[w.branch]
     let short: bool = tight && o.splits.len() > 0
     // With thousands of partitions it isn't worth the time for a few rows of each.
     // Encoding takes about as much again as the rows, which [[Context.room]] doesn't know of.
     let room: u64 = std.num.max(p.room / 2, std.num.min(p.room, LEAST_GATHERED))
     let most: u64 = std.num.min(room, o.most) / (if short && w.fed >= o.partitions() * WORTH_PILING { TIGHT } else { 1 })
-    if w.error is .Some(_) || w.fed == 0 || (!(if w.in_run { w.is_group(o) } else { w.fed + BATCH > o.opt.group_rows }) && w.gathered(p) <= std.num.max(most, w.floor * 2)) { return }
-    w.hand_all(cx, o, short)
+    let kept_bytes: u64 = if from == 0 { 0 } else { kept_own_size(w, w.kept_before(p, from).0) }
+    if w.error is .Some(_) || w.fed == 0 || (!(if w.in_run { w.is_group(o) } else { w.fed + BATCH > o.opt.group_rows }) && std.u64.saturating_sub(w.gathered(p), kept_bytes) <= std.num.max(most, w.floor * 2)) { return }
+    w.hand_all(cx, o, short, from)
 }
 
 /// Sends what workers still have at the end: with partitions all of it, else what makes a row group worth reading. The rest is the
 /// query's answer, whose rows make common row groups.
-fn Context.hand_last(cx: Context, mut ws: Vec<Worker>, o: Outlet) needs { std.tasks.Tasks } {
+pub fn Context.hand_last(cx: Context, mut ws: Vec<Worker>, o: Outlet) needs { std.tasks.Tasks } {
     if o.has_piles() {
         for w in mut ws {
             w.hand_all(cx, o)
@@ -258,10 +260,11 @@ priv const TIGHT: u64 = 4
 priv const WORTH_PILING: u64 = 32
 
 /// Sends all that the worker gathered.
-pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = false) {
+pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = false, keep_from: u64 = 0) {
     let p: view Prog = cx.progs[w.branch]
     if w.error is .Some(_) || w.fed == 0 { return }
     if o.shut.load(.Acquire) { return w.stop(.Disk { what: "the rows can't be written" }) }
+    let (kept, _) = w.kept_before(p, keep_from)
     let cols: Vec<Col> = [Col.new(p.meta[r.to_u64()].typ, 0) for r in p.outs]
     let r = Rows { n: w.fed, cols: std.mem.replace<Vec<Col>>(mut w.cols, move cols) }
     w.fed = 0
@@ -280,8 +283,8 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
             .Ok(false) => return w.stop(.Scan { error: .Cancelled }),
             .Err(e) => return w.stop(e.clone()),
         }
-        w.forget(cx)
-        w.floor = w.gathered(p)
+        w.forget(cx, keep_from)
+        w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
         return
     }
     if o.last is .Some(c) && n > 0 {
@@ -336,8 +339,9 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
             sent += 1
         }
     }
-    w.forget(cx)
-    w.floor = w.gathered(p)
+    if w.in_run { w.from = nth_place(first, std.num.max(sent, 1)) }
+    w.forget(cx, keep_from)
+    w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
 }
 
 /// Encodes column `c` of `s`, a chunk for each single value of it: that of `x` in the rows `at.0..at.1` of `order`,
@@ -406,14 +410,14 @@ pub fn entries_of_rows(x: Col, order: Vec<u32>, at: (u64, u64)) -> pqwrite.Entri
 }
 
 /// An encoded row group, or its rows as text.
-struct Packed {
+pub struct Packed {
     pub rows: u64,
     pub chunks: Vec<pqwrite.Chunk>,
     pub text: Vec<u8> = [],
 }
 
 /// Row groups that wait for the ones before them, and the number of the next one to go.
-struct Line {
+pub struct Line {
     /// The number of the row group, and that of the stretch that begins with it.
     pub waiting: Vec<(u64, Vec<Packed>, Option<u64>)> = [],
     pub next: u64 = 0,
@@ -421,7 +425,7 @@ struct Line {
 
 /// How sorted row groups go to lanes: `per` of them that follow on each other make a stretch, and the stretches go around.
 @derive(Copy)
-struct Rounds {
+pub struct Rounds {
     priv lanes: u64,
     priv per: u64,
     priv groups: u64,
@@ -430,14 +434,14 @@ struct Rounds {
 }
 
 /// The lane of row group `k`, its place there, and the stretch that begins with it.
-fn Rounds.place(s: Rounds, k: u64) -> (u64, u64, Option<u64>) {
+pub fn Rounds.place(s: Rounds, k: u64) -> (u64, u64, Option<u64>) {
     if s.lanes == 1 { return (0, k, .None) }
     let at: u64 = k / s.per
     (at % s.lanes, at / s.lanes * s.per + k % s.per, if k % s.per == 0 { .Some(s.first + at) } else { .None })
 }
 
 /// The row groups from `from` on in the order they are encoded in: as many stretches as there are lanes grow at once.
-fn Rounds.order(s: Rounds, from: u64) -> Vec<u64> {
+pub fn Rounds.order(s: Rounds, from: u64) -> Vec<u64> {
     let all: Vec<u64> = [k for k in from..s.groups]
     if s.lanes == 1 { return all }
     let round: u64 = s.lanes * s.per
@@ -446,7 +450,7 @@ fn Rounds.order(s: Rounds, from: u64) -> Vec<u64> {
 }
 
 /// Sends to lane `at` all that can go, which is of partition `part`.
-fn Line.send(mut l: Line, o: Outlet, at: u64, part: Vec<tabular.Datum> = []) {
+pub fn Line.send(mut l: Line, o: Outlet, at: u64, part: Vec<tabular.Datum> = []) {
     let i: u64 = 0
     while i < l.waiting.len() {
         if l.waiting[i].0 != l.next {
@@ -557,7 +561,7 @@ priv fn pour_table(mut cx: Context, table: u64, keys: Vec<SortKey>, ids: Vec<u64
 }
 
 /// How `n` row groups of about `bytes` bytes go to lanes. Rows for less than two stretches stay in the first one.
-fn Outlet.rounds(o: Outlet, n: u64, bytes: u64) -> Rounds {
+pub fn Outlet.rounds(o: Outlet, n: u64, bytes: u64) -> Rounds {
     // A tenth less, so that a file that is written from a stretch seldom has to end before it.
     let most: u64 = std.num.max(o.each / 10 * 9 / std.num.max(bytes, 1), 1)
     let count: u64 = (n + most - 1) / most
@@ -586,7 +590,7 @@ priv fn send_groups(k: u64, move made: Result<Vec<Packed>, pqwrite.WriteError>, 
 }
 
 /// Encodes rows `at` as one row group, or as several if that is too large.
-fn encode_sorted(cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, at: (u64, u64), o: Outlet) -> Vec<Packed> fails { pqwrite.WriteError } {
+priv fn encode_sorted(cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, at: (u64, u64), o: Outlet) -> Vec<Packed> fails { pqwrite.WriteError } {
     let none: parquet.StrTable = parquet.StrTable.new()
     let sc: pqwrite.Scratch = pqwrite.Scratch.new()
     let out: Vec<Packed> = []

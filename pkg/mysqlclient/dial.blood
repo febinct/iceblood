@@ -1,0 +1,272 @@
+/// Opening a MySQL connection: TCP dial, HandshakeV10, optional TLS 1.3 upgrade, and authentication.
+namespace mysqlclient
+
+priv fn told(b: Broken) -> str {
+    match b {
+        .Ended { what } => what.clone()
+        .TimedOut => "it took too long"
+        .Stopped => "interrupted"
+    }
+}
+
+priv fn unsent(c: Config, b: Broken) -> Error {
+    if b is .Stopped { return .Stopped }
+    .Connect { what: "${place(c)}: ${told(b)}" }
+}
+
+priv fn place(c: Config) -> str { plain("${c.host}:${c.port}") }
+
+priv struct Trust {
+    priv roots: tls.TrustStore,
+    priv check: tls.ServerCheck,
+}
+
+priv fn trust_of(c: Config) -> Trust needs { std.sys.TlsRoots, std.sys.Fs } fails { Error } {
+    let own: bool = c.ssl_ca.len() > 0 && c.ssl_ca != "system"
+    let check: tls.ServerCheck = match c.mode() {
+        .VerifyFull => .Full
+        .VerifyCa => .Path
+        .Require if own => .Path
+        _ => .None
+    }
+    if check == .None { return Trust { roots: tls.TrustStore.new(), check: check } }
+    if !own { return Trust { roots: tls.TrustStore.system() catch { _ => fail .Tls { what: "the system's certificate authorities can't be read" } }, check: check } }
+    let pem: Vec<u8> = std.sys.Fs.read(c.ssl_ca) catch { _ => fail .Tls { what: "ssl_ca can't be read" } }
+    let roots: tls.TrustStore = tls.TrustStore.from_pem(pem) catch { _ => fail .Tls { what: "ssl_ca isn't a PEM file" } }
+    if roots.len() == 0 { fail .Tls { what: "ssl_ca has no certificate that can be used" } }
+    Trust { roots: move roots, check: check }
+}
+
+/// Connects and authenticates. Fails with `Stopped` soon after `stopped` returns true.
+pub fn Conn.open(config: Config, stopped: || -> bool from {}) -> Conn needs { mysqlclient.Host, std.sys.Fs } fails { Error } {
+    config.check()?
+    let c: Config = config.complete()
+    let until: u64 = std.sys.Clock.now() + c.connect_timeout_ms * 1_000_000
+    let mode: SslMode = c.mode()
+    if mode == .Disable { return open_one(c, .None, until, stopped)? }
+    let t: Trust = trust_of(c)?
+    let first: Result<Conn, Error> = try open_one(c, .Some(t), until, stopped)
+    let retry: bool = if first is .Err(e) { e is .Tls { .. } && mode == .Prefer } else { false }
+    match move first {
+        .Ok(conn) => conn
+        .Err(e) => {
+            if !retry { fail e }
+            open_one(c, .None, until, stopped)?
+        }
+    }
+}
+
+/// [[Conn.open]] without cancellation.
+pub fn Conn.connect(config: Config) -> Conn needs { mysqlclient.Host, std.sys.Fs } fails { Error } { Conn.open(config, || false)? }
+
+priv fn open_one(c: Config, trust: Option<Trust>, until: u64, stopped: || -> bool from {}) -> Conn needs { mysqlclient.Host } fails { Error } {
+    let l: Line = dial(c, until, stopped)?
+    let conn = Conn { line: move l, limit_ms: c.query_timeout_ms, caps: 0, in_trans: false, open: true }
+    let done: Result<(), Error> = try handshake_and_auth(mut conn, c, trust, until, stopped)
+    if done is .Err(e) {
+        hang_up(mut conn)
+        conn.close()
+        fail e
+    }
+    conn
+}
+
+priv fn dial(c: Config, until: u64, stopped: || -> bool from {}) -> Line needs { mysqlclient.Host } fails { Error } {
+    let ips: Vec<str> = std.sys.Dns.resolve(c.host) catch { _ => fail .Connect { what: "can't find the host ${plain(c.host)}" } }
+    let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(ips, c.port) catch { _ => fail .Connect { what: "the host ${plain(c.host)} has no usable address" } }
+    let last: Error = .Connect { what: "can't find the host ${plain(c.host)}" }
+    for i in 0..addrs.len() {
+        let now: u64 = std.sys.Clock.now()
+        let share: u64 = if now >= until { now } else { now + (until - now) / (addrs.len() - i) }
+        let got: Result<Line, Broken> = try dial_one(addrs[i], share, stopped)
+        match move got {
+            .Ok(l) => return move l
+            .Err(b) => {
+                last = unsent(c, b)
+                if b is .Stopped { break }
+            }
+        }
+    }
+    fail last
+}
+
+priv fn dial_one(to: std.sys.SocketAddr, until: u64, stopped: || -> bool from {}) -> Line needs { mysqlclient.Host } fails { Broken } {
+    let refused: Broken = .Ended { what: "the connection was refused" }
+    let begun: std.os.TcpConnectStart = std.sys.Net.connect_start(to) catch { _ => fail refused }
+    let fd: std.os.Fd = match move begun {
+        .Connected { fd } => move fd
+        .InProgress { fd } => move fd
+    }
+    let p: std.sys.Poller = std.sys.Poll.open() catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail .Ended { what: "the system has no room for another poller" }
+    } }
+    let ready: Result<(), Broken> = try {
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable)) catch { _ => fail Broken.Ended { what: "the socket can't be polled" } }
+        await_event(mut p, until, stopped)?
+        std.sys.Net.connect_finish(fd) catch { _ => fail refused }
+    }
+    let l = Line { wire: .Plain { fd: move fd }, poller: move p, rx: std.bytes.Bytes.new(), at: 0 }
+    if ready is .Err(b) {
+        l.close()
+        fail b
+    }
+    l
+}
+
+priv fn handshake_and_auth(mut conn: Conn, c: Config, trust: Option<Trust>, until: u64, stopped: || -> bool from {}) needs { mysqlclient.Host } fails { Error } {
+    let seq: u8 = 0
+    let greeting: Vec<u8> = conn.line.read_packet(mut seq, MOST_BEFORE_LOGIN, until, stopped) catch { b => fail unsent(c, b) }
+    if greeting.len() > 0 && greeting[0] == 0xff {
+        let e: ErrPacket = parse_err(greeting)
+        fail .Login { code: e.code, message: e.message }
+    }
+    let hs: Handshake = parse_handshake(greeting) ?? fail .Connect { what: "${place(c)} doesn't answer like MySQL" }
+    if (hs.capabilities & CAP_PROTOCOL_41) == 0 {
+        fail .Connect { what: "${place(c)} does not support MySQL 4.1 protocol" }
+    }
+    let caps: u32 = CAP_LONG_PASSWORD | CAP_PROTOCOL_41 | CAP_TRANSACTIONS | CAP_SECURE_CONNECTION | CAP_MULTI_STATEMENTS | CAP_MULTI_RESULTS | CAP_PLUGIN_AUTH
+    if c.database.len() > 0 { caps = caps | CAP_CONNECT_WITH_DB }
+    if (hs.capabilities & CAP_DEPRECATE_EOF) != 0 { caps = caps | CAP_DEPRECATE_EOF }
+    caps = caps & (hs.capabilities | CAP_MULTI_STATEMENTS | CAP_MULTI_RESULTS)
+    let encrypted: bool = false
+    if trust is .Some(t) {
+        if (hs.capabilities & CAP_SSL) == 0 {
+            if c.mode() != .Prefer { fail .Tls { what: "the server does not advertise TLS, and ssl_mode requires it" } }
+        } else {
+            caps = caps | CAP_SSL
+            let ssl_req: Vec<u8> = Vec.with_capacity(32)
+            push_u32_le(mut ssl_req, caps)
+            push_u32_le(mut ssl_req, MAX_PACKET.to_u32())
+            ssl_req.push(CHARSET_UTF8MB4)
+            for _ in 0..23 { ssl_req.push(0) }
+            conn.line.send(frame_packet(ssl_req, mut seq), until, stopped) catch { b => fail unsent(c, b) }
+            // Any buffered plaintext bytes after HandshakeV10 before TLS starts would be injected.
+            if conn.line.rx.len() > conn.line.at { fail .Tls { what: "the server sent extra bytes before TLS" } }
+            conn.line.rx.clear()
+            conn.line.at = 0
+            upgrade_tls(mut conn.line, c, t, until, stopped)?
+            encrypted = true
+        }
+    }
+    conn.caps = caps
+
+    let plugin: str = if hs.auth_plugin.len() > 0 { hs.auth_plugin.clone() } else { "mysql_native_password" }
+    let scramble: Vec<u8> = hs.scramble.clone()
+    let auth_bytes: Vec<u8> = auth_response_for(plugin, c.password, scramble, encrypted, c)?
+    let resp: Vec<u8> = Vec.with_capacity(128)
+    push_u32_le(mut resp, caps)
+    push_u32_le(mut resp, MAX_PACKET.to_u32())
+    resp.push(CHARSET_UTF8MB4)
+    for _ in 0..23 { resp.push(0) }
+    push_nul_str(mut resp, c.user)
+    if (caps & CAP_SECURE_CONNECTION) != 0 {
+        if auth_bytes.len() > 255 { fail .Login { code: "", message: "the password is longer than 255 bytes" } }
+        resp.push(auth_bytes.len().to_u8())
+        resp.push_bytes(auth_bytes)
+    } else {
+        resp.push_bytes(auth_bytes)
+        resp.push(0)
+    }
+    if (caps & CAP_CONNECT_WITH_DB) != 0 { push_nul_str(mut resp, c.database) }
+    if (caps & CAP_PLUGIN_AUTH) != 0 { push_nul_str(mut resp, plugin) }
+    conn.line.send(frame_packet(resp, mut seq), until, stopped) catch { b => fail unsent(c, b) }
+
+    // Authentication exchange loop (handles OK, ERR, AuthSwitchRequest, and caching_sha2_password AuthMoreData).
+    for _ in 0..8 {
+        let pkt: Vec<u8> = conn.line.read_packet(mut seq, MOST_BEFORE_LOGIN, until, stopped) catch { b => fail unsent(c, b) }
+        if pkt.len() == 0 { fail .Login { code: "", message: "empty authentication reply" } }
+        match pkt[0] {
+            0x00 => {
+                if parse_ok(pkt) is .Some(ok) { conn.in_trans = (ok.status_flags & SERVER_IN_TRANS) != 0 }
+                return
+            }
+            0xff => {
+                let e: ErrPacket = parse_err(pkt)
+                fail .Login { code: e.code, message: e.message }
+            }
+            0xfe => {
+                // AuthSwitchRequest: [0xfe][plugin_name\0][scramble]
+                let at: u64 = 1
+                let next_plugin: str = read_nul_str(pkt, mut at) ?? fail .Login { code: "", message: "unreadable auth switch request" }
+                let raw_end: u64 = pkt.len()
+                let trim_end: u64 = if raw_end > at && pkt[raw_end - 1] == 0 { raw_end - 1 } else { raw_end }
+                plugin = next_plugin.clone()
+                scramble = pkt[at..trim_end].to_vec()
+                let next_auth: Vec<u8> = auth_response_for(plugin, c.password, scramble, encrypted, c)?
+                conn.line.send(frame_packet(next_auth, mut seq), until, stopped) catch { b => fail unsent(c, b) }
+            }
+            0x01 => {
+                // AuthMoreData for caching_sha2_password.
+                if pkt.len() < 2 { fail .Login { code: "", message: "unreadable auth continuation packet" } }
+                if pkt[1] == 0x03 {
+                    // Fast auth succeeded; next packet is OK.
+                    continue
+                }
+                if pkt[1] == 0x04 {
+                    // Full authentication requested.
+                    if !encrypted {
+                        fail .Login { code: "", message: "caching_sha2_password full authentication requires TLS (enable TLS or use mysql_native_password)" }
+                    }
+                    let pw: Vec<u8> = Vec.with_capacity(c.password.len() + 1)
+                    pw.push_bytes(c.password)
+                    pw.push(0)
+                    conn.line.send(frame_packet(pw, mut seq), until, stopped) catch { b => fail unsent(c, b) }
+                    continue
+                }
+                fail .Login { code: "", message: "unexpected auth continuation code (${pkt[1]})" }
+            }
+            _ => fail .Login { code: "", message: "unexpected packet during login (${pkt[0]})" }
+        }
+    }
+    fail .Login { code: "", message: "too many authentication rounds" }
+}
+
+priv fn upgrade_tls(mut l: Line, c: Config, t: Trust, until: u64, stopped: || -> bool from {}) needs { mysqlclient.Host } fails { Error } {
+    let seed: Vec<u8> = std.sys.Random.bytes(32) ?? []
+    if seed.len() != 32 { fail .Tls { what: "the system has no random numbers" } }
+    let name: tls.ServerName = tls.ServerName.parse(c.host) catch {
+        _ => if t.check == .Full { fail .Tls { what: "the host's name can't be in a certificate" } } else { tls.ServerName.Dns { name: "localhost" } }
+    }
+    let fd: std.os.Fd = match l.take() {
+        .Plain { fd } => move fd
+        other => {
+            drop_wire(move other)
+            fail .Tls { what: "the connection is closed" }
+        }
+    }
+    let cfg = tls.ClientConfig { server_name: move name, roots: t.roots.clone(), alpn: [], check: t.check }
+    let hs: tls.io.Handshake = tls.io.Handshake.client_manual(cfg, move fd, tls.array32(seed), std.sys.Clock.wall())
+    loop (now: tls.io.Handshake = move hs) {
+        let next: tls.io.Drive = now.advance() catch { e => fail .Tls { what: why(e, c.host) } }
+        match move next {
+            .Open { stream } => {
+                l.put(.Tls { s: move stream })
+                break
+            }
+            .Waiting { hs: again } => {
+                std.sys.Poll.modify_fd(mut l.poller, again.borrow_fd(), std.sys.Token { raw: 0 }, wants(again.wants_write())) ?? ()
+                let waited: Result<(), Broken> = try await_event(mut l.poller, until, stopped)
+                if waited is .Err(b) {
+                    again.close()
+                    fail unsent(c, b)
+                }
+                continue(move again)
+            }
+        }
+    }
+}
+
+priv fn why(e: tls.Error, host: str) -> str {
+    match e {
+        .Cert { fault, .. } => match fault {
+            .UnknownIssuer => "the certificate isn't from an authority that is trusted: name one with ssl_ca"
+            .NameMismatch => "the certificate isn't for ${plain(host)}"
+            .Expired => "the certificate has expired"
+            .CaAsLeaf => "the server uses the certificate of an authority as its own"
+            f => "the certificate was refused ($f)"
+        }
+        .Io { .. } | .Truncated { .. } => "the server closed the connection"
+        other => "the handshake failed ($other)"
+    }
+}

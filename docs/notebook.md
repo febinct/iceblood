@@ -32,10 +32,9 @@ apps/notebook/mac/app.sh dist                               # dist/Iceblood Note
 
 On macOS, `build.sh` links against the macOS 26 SDK or newer if an installed Xcode has it; the window still runs on macOS 15. With an older SDK, macOS draws the window buttons and corners in their older style.
 
-On Windows, run the scripts in Git Bash. `build.sh` needs Blood 0.0.22 there: 0.0.19 refuses the UI package, whose hash covers executable bits.
+The window and the engine use Blood 0.0.24 on every platform. On Windows, run the scripts in Git Bash.
 
-> [!WARNING]
-> Blood cannot build the window on Linux: it compiles fetched packages with `-fno-gnu-inline-asm`, and the UI package uses inline assembly there. This applies to 0.0.19 and 0.0.22.
+The Linux window requires [Blood's desktop dependencies](https://github.com/anomalyco/blood/blob/v0.0.24/README.md), including Clang 19+, Vulkan and wgpu-native v29. We ship the desktop window on macOS and Windows.
 
 ## Cells
 

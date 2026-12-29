@@ -16,6 +16,8 @@ priv struct Worker<S> {
     priv firsts: Vec<i64>,
     /// What the last unit's cursors unpacked pages with, by column.
     priv unpackers: Vec<Option<parquet.Unpacker>> = [],
+    /// Pre-checked dictionary state kept from [[pruned_by_dictionary]] for the current surviving unit, by column.
+    priv pre_dicts: Vec<Option<parquet.PreDict>> = [],
     /// Batches to let pass before more values are noted, and how many it was the last time. See [[rest_after]].
     priv resting: u64 = 0,
     priv rest: u64 = 0,
@@ -27,8 +29,12 @@ priv struct Worker<S> {
     priv bar_text: Vec<u8>,
     /// Whether the sink has enough rows up to `bar_text`, so that others level with it aren't wanted either.
     priv shut: bool = false,
-    /// The strings known to be past `bar_text`, by number, a bit each. A lower bar only adds to them.
-    priv out: Vec<u64> = [],
+    /// Last value of [[State.bar_gen]] this worker observed.
+    priv bar_seen: u64 = 0,
+    /// How well the bar does.
+    priv trial: Trial = Trial {},
+    /// What is known of the order column's strings.
+    priv judged: Judged = Judged {},
     priv stats: ScanStats,
     priv rates: FilterRates = FilterRates { seen: [], kept: [] },
     /// Where the rows of parts of CSV files began and ended.
@@ -57,6 +63,8 @@ priv struct Worker<S> {
     /// The row groups of which the sink holds rows, and those of which it no longer does.
     priv held: Vec<u64> = [],
     priv freed: Vec<u64> = [],
+    /// Indices in the worker's kept shared mappings that the sink actually referenced in the current unit.
+    priv kept_maps: Vec<u64> = [],
 }
 
 /// Rows after which the selectivity of a costly screen is judged, and the share it may keep, one in this many.
@@ -92,8 +100,9 @@ priv fn note_places<S>(mut w: Worker<S>, o: ScanOrder) {
         }
     }
     if w.firsts.len() >= std.num.max(o.want * 2, 128) {
+        let before: Option<i64> = w.bar
         settle_bar(mut w, o)
-        if o.distinct { rest_after(mut w, w.firsts.len() >= o.want) }
+        if o.distinct { rest_after(mut w, w.bar != before) }
     }
 }
 
@@ -115,7 +124,7 @@ priv fn note_line<S>(mut w: Worker<S>, o: ScanOrder, first: i64) {
 }
 
 /// The place of the last row that a scan [[ScanSpec.in_order]] still wants, if that is known.
-fn line_end<C, S: Sink<C>>(w: Worker<S>, shared: C, spec: ScanSpec) -> Option<i64> { if spec.in_order { lower_bar(w.bar, w.sink.bar(shared)) } else { .None } }
+priv fn line_end<C, S: Sink<C>>(w: Worker<S>, shared: C, spec: ScanSpec) -> Option<i64> { if spec.in_order { lower_bar(w.bar, w.sink.bar(shared)) } else { .None } }
 
 /// Clears the rows of `u` from number `from` on that are past `bar`.
 priv fn cut_line(mut u: Unit, bar: i64, from: u64) {
@@ -123,40 +132,55 @@ priv fn cut_line(mut u: Unit, bar: i64, from: u64) {
     clear_rows(mut u.live, if bar < u.first { from } else { std.num.max(from, (bar - u.first).to_u64() + 1) }, u.rows)
 }
 
-/// Where values repeat, looking for enough different ones may never end. Each look that finds too few
-/// makes the pause before the next twice as long.
-priv fn rest_after<S>(mut w: Worker<S>, enough: bool) {
-    w.rest = if enough { 0 } else { std.num.clamp(w.rest * 2, 1, MOST_REST) }
+/// Where values repeat, looking for enough different ones may never end, and once the first are known no look finds better ones. Each that
+/// leaves the bar where it was makes the pause before the next twice as long.
+priv fn rest_after<S>(mut w: Worker<S>, lower: bool) {
+    w.rest = if lower { 0 } else { std.num.clamp(w.rest * 2, 1, MOST_REST) }
     w.resting = w.rest
 }
 
 /// The longest such pause, in batches.
 priv const MOST_REST: u64 = 64
 
-/// The same for text: notes the strings of the batch's live rows that come before the bar.
+/// The same for text: notes the strings of the batch's live rows that come before the bar, and of groups each only once.
+/// Returns whether this worker's text bar changed.
 @overflow(wrap)
-priv fn note_words<S>(mut w: Worker<S>, o: ScanOrder) {
+priv fn note_words<S>(mut w: Worker<S>, o: ScanOrder) -> bool {
     let limit: i64 = w.bar ?? std.i64.MAX
+    let lasting: u64 = if o.distinct { w.tables[o.col].stable() } else { 0 }
+    for _ in w.judged.noted.len()..std.num.max(w.judged.noted.len(), lasting / 64 + 1) { w.judged.noted.push(0) }
+    let had: u64 = w.words.len()
     for i in 0..parquet.BATCH_WORDS {
-        let left: u64 = w.batch.sel[i] & if w.batch.has_nulls[o.col] { w.batch.valid[o.col][i] } else { std.u64.MAX }
+        let left: u64 = w.batch.sel[i]
         while left != 0 {
             let row: u64 = i * 64 + std.u64.trailing_zeros(left)
             left = left & (left - 1)
-            let p: i64 = o.place(w.batch.ints[o.col][row])
+            let id: u64 = w.batch.ids[o.col][row].to_u64()
+            if id == parquet.NULL_ID.to_u64() { continue }
+            if id < lasting {
+                let (at, one): (u64, u64) = (id >> 6, 1u64 << (id & 63))
+                if w.judged.noted[at] & one != 0 { continue }
+                w.judged.noted[at] = w.judged.noted[at] | one
+            }
+            let s: [u8] = w.tables[o.col].at(id)
+            let p: i64 = o.place(tabular.text_key(s))
             if p > limit { continue }
-            let s: [u8] = w.tables[o.col].at(w.batch.ids[o.col][row].to_u64())
             if w.bar is .None || p < limit || o.compare(s, w.bar_text) == .Less { w.words.push(s.to_vec()) }
         }
     }
-    if w.words.len() >= std.num.max(o.want * 2, 128) {
-        settle_words(mut w, o)
-        if o.distinct { rest_after(mut w, w.words.len() >= o.want) }
-    }
+    let new: u64 = w.words.len() - had
+    let ripe: bool = if o.distinct { w.words.len() >= o.want && new * 16 >= o.want } else { false }
+    if ripe || w.words.len() >= std.num.max(o.want * 2, 128) {
+        let changed: bool = settle_words(mut w, o)
+        if o.distinct { rest_after(mut w, changed) }
+        return changed
+    } else if o.distinct { rest_after(mut w, new > 0) }
+    false
 }
 
-/// Keeps as many of the first strings as are wanted; the last of them is a bar.
-priv fn settle_words<S>(mut w: Worker<S>, o: ScanOrder) {
-    if last_wanted(mut w.words, o) is .Some(x) { lower_text(mut w.bar, mut w.bar_text, mut w.shut, o, x, false) }
+/// Keeps as many of the first strings as are wanted; the last of them is a bar. Returns whether the bar changed.
+priv fn settle_words<S>(mut w: Worker<S>, o: ScanOrder) -> bool {
+    if last_wanted(mut w.words, o) is .Some(x) { lower_text(mut w.bar, mut w.bar_text, mut w.shut, o, x, false) } else { false }
 }
 
 /// Leaves as many of `words` as are wanted, the first ones, and returns the last if there are enough.
@@ -167,15 +191,16 @@ priv fn last_wanted(mut words: Vec<Vec<u8>>, o: ScanOrder) -> Option<Vec<u8>> {
     if words.len() == o.want { .Some(words[o.want - 1].clone()) } else { .None }
 }
 
-/// Lowers a bar to the string `x`, if it comes before it, or shuts it there with `closed`.
-priv fn lower_text(mut bar: Option<i64>, mut text: Vec<u8>, mut shut: bool, o: ScanOrder, x: [u8], closed: bool) {
+/// Lowers a bar to the string `x`, if it comes before it, or shuts it there with `closed`. Returns whether the bar changed.
+priv fn lower_text(mut bar: Option<i64>, mut text: Vec<u8>, mut shut: bool, o: ScanOrder, x: [u8], closed: bool) -> bool {
     if bar is .Some(_) {
         let at: Ordering = o.compare(x, text)
-        if at == .Greater || (at == .Equal && (shut || !closed)) { return }
+        if at == .Greater || (at == .Equal && (shut || !closed)) { return false }
     }
     bar = .Some(o.place(tabular.text_key(x)))
     text = x.to_vec()
     shut = closed
+    true
 }
 
 /// [[last_wanted]] for places.
@@ -196,10 +221,10 @@ priv fn new_worker<S>(spec: ScanSpec, move sink: S) -> Worker<S> {
     for c in spec.columns {
         tables.push(if c.one_of.len() > 0 { parquet.StrTable.fixed(c.one_of) } else if c.known is .Some(_) { parquet.StrTable.gone() } else { parquet.StrTable.new() })
         tables[tables.len() - 1].loose = c.loose && c.one_of.len() == 0 && c.known is .None
-        tables[tables.len() - 1].copied = c.copied && tables[tables.len() - 1].loose
+        tables[tables.len() - 1].copied = c.copied && tables[tables.len() - 1].loose && !c.measured && !c.unread
         tables[tables.len() - 1].measured = c.measured && tables[tables.len() - 1].loose
         tables[tables.len() - 1].in_bytes = c.in_bytes
-        if tables[tables.len() - 1].loose && !c.measured { tables[tables.len() - 1].dull_without = c.dull_without.clone() }
+        if tables[tables.len() - 1].loose && !c.measured && !c.unread { tables[tables.len() - 1].dull_without = c.dull_without.clone() }
     }
     Worker<S> {
         sink: move sink,
@@ -242,8 +267,6 @@ priv enum Pass {
     Deliver
 }
 
-priv const NO_CURSOR: u64 = 0xffff_ffff_ffff_ffff
-
 /// Bytes in memory and where the file's ranges are in them.
 priv struct Loaded {
     priv bytes: Vec<u8>,
@@ -282,11 +305,58 @@ priv fn drop_outgrown<C, S: Sink<C>>(mut w: Worker<S>, shared: C) {
         t.dull_without = move dull
     }
     // Its bits go by the numbers of the strings that were dropped.
-    w.out = []
+    w.judged.of = []
+    w.judged.noted = []
 }
 
 /// What a table of ceded strings may take before the sink has to copy them.
 priv const CEDED_BYTES: u64 = 16_777_216
+
+/// Offers the sink pages that a cursor finished before the batch runs, so awaited strings from earlier batches are settled before lookup.
+priv fn drain_done_pages<C, S: Sink<C>>(mut w: Worker<S>, shared: C, col: u64, mut c: parquet.ColumnCursor, kept: [pages.Cache], maps: Option<[std.ReadMap]> = .None) {
+    let done: Vec<parquet.HeldPage> = parquet.cursor_done_pages(mut c, false)
+    for p in mut done {
+        if maps is .Some(ms) && ms.len() > 0 { w.sink.hold_page_mapped(shared, col, mut p, ms) } else { w.sink.hold_page(shared, col, mut p) }
+        if p.bytes.len() > 0 { kept[0].hand_back(p.file, p.home, std.mem.take(mut p.bytes), std.mem.take(mut p.head)) }
+    }
+    let done_mapped: Vec<parquet.MappedPage> = parquet.cursor_done_mapped(mut c, false)
+    if maps is .Some(ms) {
+        for mp in done_mapped {
+            if w.sink.hold_mapped(shared, col, mp, ms) && !w.kept_maps.contains(mp.map) { w.kept_maps.push(mp.map) }
+        }
+    }
+}
+
+/// Offers the sink the pages that a cursor took out of the cache or held in a shared mapping and is done with. What it leaves goes back.
+priv fn pass_pages<C, S: Sink<C>>(mut w: Worker<S>, shared: C, col: u64, mut c: parquet.ColumnCursor, kept: [pages.Cache], ends: bool, maps: Option<[std.ReadMap]> = .None) {
+    let done: Vec<parquet.HeldPage> = parquet.cursor_done_pages(mut c, ends)
+    for p in mut done {
+        if maps is .Some(ms) && ms.len() > 0 { w.sink.hold_page_mapped(shared, col, mut p, ms) } else { w.sink.hold_page(shared, col, mut p) }
+        if p.bytes.len() > 0 { kept[0].hand_back(p.file, p.home, std.mem.take(mut p.bytes), std.mem.take(mut p.head)) }
+    }
+    let done_mapped: Vec<parquet.MappedPage> = parquet.cursor_done_mapped(mut c, ends)
+    if maps is .Some(ms) {
+        for mp in done_mapped {
+            if w.sink.hold_mapped(shared, col, mp, ms) && !w.kept_maps.contains(mp.map) { w.kept_maps.push(mp.map) }
+        }
+    }
+    // Before it reads all of its strings, those in the page at hand have to be copied.
+    if w.sink.needs_texts(shared, col) {
+        if parquet.cursor_held_page(c) is .Some((file, home, page)) {
+            if maps is .Some(ms) && ms.len() > 0 { w.sink.settle_mapped(shared, col, file, home, page, ms) } else { w.sink.settle_page(shared, col, file, home, page) }
+        } else if parquet.cursor_held_mapped(c) is .Some(mp) {
+            if maps is .Some(ms) { w.sink.settle_mapped(shared, col, mp.file, mp.home, ms[mp.map].view_of()[mp.at..mp.at + mp.len], ms) }
+        }
+        if parquet.cursor_held_dict_page(c, w.tables[col]) is .Some((file, home, page)) {
+            if maps is .Some(ms) && ms.len() > 0 { w.sink.settle_mapped(shared, col, file, home, page, ms) } else { w.sink.settle_page(shared, col, file, home, page) }
+        } else if parquet.cursor_held_dict_mapped(c) is .Some(mp) {
+            if maps is .Some(ms) { w.sink.settle_mapped(shared, col, mp.file, mp.home, ms[mp.map].view_of()[mp.at..mp.at + mp.len], ms) }
+        }
+    }
+    if !w.sink.wants_pages(shared).contains(col) { c.holds = false }
+    let left: Vec<parquet.HeldPage> = w.sink.leave_pages()
+    for p in mut left { kept[0].hand_back(p.file, p.home, std.mem.take(mut p.bytes), std.mem.take(mut p.head)) }
+}
 
 /// Has the sink take the strings that it borrows.
 priv fn take_ceded<C, S: Sink<C>>(mut w: Worker<S>, shared: C, when: Taking) {
@@ -294,10 +364,44 @@ priv fn take_ceded<C, S: Sink<C>>(mut w: Worker<S>, shared: C, when: Taking) {
     if w.tables[c].len() > 0 { w.sink.take_texts(shared, mut w.tables[c], when) }
 }
 
+/// Pulls the shared text bar into `w` only when `gen` changed since `w.bar_seen`.
+priv fn pull_text_bar<S>(mut w: Worker<S>, lock: std.sync.Mutex<State>, gen: std.sync.Atomic<u64>, o: ScanOrder) {
+    if gen.load(.Relaxed) == w.bar_seen { return }
+    let (bar, text, shut, seen): (Option<i64>, Vec<u8>, bool, u64) = lock.with(|mut s: State| -> (Option<i64>, Vec<u8>, bool, u64) {
+        let now: u64 = gen.load(.Relaxed)
+        if s.bar is .Some(_) { (s.bar, s.bar_text.clone(), s.shut, now) } else { (.None, [], false, now) }
+    })
+    w.bar_seen = seen
+    if bar is .Some(_) { let _ = lower_text(mut w.bar, mut w.bar_text, mut w.shut, o, text, shut) }
+}
+
+/// Publishes `w`'s tighter text bar to shared state, bumping `gen` when `State` tightens, and pulls any tighter bar back.
+priv fn push_text_bar<S>(mut w: Worker<S>, lock: std.sync.Mutex<State>, gen: std.sync.Atomic<u64>, o: ScanOrder) {
+    if w.bar is .None { return }
+    let (bar, text, shut, seen): (Option<i64>, Vec<u8>, bool, u64) = lock.with(|mut s: State| -> (Option<i64>, Vec<u8>, bool, u64) {
+        let changed: bool = lower_text(mut s.bar, mut s.bar_text, mut s.shut, o, w.bar_text, w.shut)
+        let now: u64 = if changed { gen.fetch_add(1, .Relaxed) + 1 } else { gen.load(.Relaxed) }
+        if changed || s.bar is .None { (.None, [], false, now) } else { (s.bar, s.bar_text.clone(), s.shut, now) }
+    })
+    w.bar_seen = seen
+    if bar is .Some(_) { let _ = lower_text(mut w.bar, mut w.bar_text, mut w.shut, o, text, shut) }
+}
+
+/// Whether no remaining row of `u` can beat `bar` (and `w.bar_text` when `u.places.0 == b` on a text order).
+priv fn unit_past_bar<S>(w: Worker<S>, spec: ScanSpec, u: Unit, bar: Option<i64>) -> bool {
+    let .Some(b) = bar else { return false }
+    if u.places.0 > b { return true }
+    if u.places.0 == b {
+        if spec.order is .Some(o) && spec.columns[o.col].kind == .Str && w.bar == .Some(b) {
+            return o.past(u.best_text, w.bar_text, w.shut)
+        }
+    }
+    false
+}
+
 /// Runs `pass` over `u`. `early` holds the filter columns' bytes and `late` the rest; a
 /// single-stage unit passes the same bytes twice. `file` is what [[objstore.Pool.paged]] says. With `others`, it may stop at
 /// [[Unit.left_at]] for them to go on, if `early` holds all that this pass reads.
-@overflow(wrap)
 priv fn run_unit<C, S: Sink<C>>(
     mut w: Worker<S>,
     shared: C,
@@ -312,22 +416,64 @@ priv fn run_unit<C, S: Sink<C>>(
     late_at: objstore.ReadPlan,
     pass: Pass,
     others: Option<view std.sync.Mutex<State>> = .None,
+    maps: Option<[std.ReadMap]> = .None,
+    bar_lock: Option<view std.sync.Mutex<State>> = .None,
+) needs { std.sys.Fs } fails { parquet.Error } {
+    if bar_lock is .Some(lock) && spec.order is .Some(o) && spec.columns[o.col].kind == .Str {
+        let gen: Option<std.sync.Shared<std.sync.Atomic<u64>>> = lock.with(|mut s: State| -> Option<std.sync.Shared<std.sync.Atomic<u64>>> {
+            if s.bar_gen is .Some(g) { .Some(g.share()) } else { .None }
+        })
+        if move gen is .Some(g) {
+            let ran: Result<(), parquet.Error> = g.with(|a: std.sync.Atomic<u64>| -> Result<(), parquet.Error> {
+                try run_unit_body(mut w, shared, spec, sets, tallies, mut u, file, early_bytes, early_at, late_bytes, late_at, pass, others, maps, .Some(lock), .Some(a))
+            })
+            std.sync.Shared.release_atomic<u64>(move g)
+            ran?
+            return
+        }
+    }
+    run_unit_body(mut w, shared, spec, sets, tallies, mut u, file, early_bytes, early_at, late_bytes, late_at, pass, others, maps, .None, .None)?
+}
+
+@overflow(wrap)
+priv fn run_unit_body<C, S: Sink<C>>(
+    mut w: Worker<S>,
+    shared: C,
+    spec: ScanSpec,
+    sets: KeySets,
+    tallies: Vec<Tally>,
+    mut u: Unit,
+    file: u64,
+    early_bytes: parquet.Source,
+    early_at: objstore.ReadPlan,
+    late_bytes: parquet.Source,
+    late_at: objstore.ReadPlan,
+    pass: Pass,
+    others: Option<view std.sync.Mutex<State>>,
+    maps: Option<[std.ReadMap]>,
+    bar_lock: Option<view std.sync.Mutex<State>>,
+    bar_gen: Option<view std.sync.Atomic<u64>>,
 ) needs { std.sys.Fs } fails { parquet.Error } {
     let began: u64 = std.perf.now_ns()
     let room: Vec<parquet.Room> = [parquet.Room.new()]
     defer room[0].close(early_bytes.kept)
     let (early, late) = (early_bytes.counted(room, w.sink.odd_texts(shared)), late_bytes.counted(room, w.sink.odd_texts(shared)))
+    for c in 0..w.batch.tested.len() { w.batch.tested[c] = false }
+    defer { for c in 0..w.batch.tested.len() { w.batch.tested[c] = false } }
     drop_outgrown(mut w, shared)
     if u.orc.len() > 0 { return run_orc(mut w, shared, spec, sets, mut u, early, early_at, late, late_at, pass)? }
     if pass == .Whole && screen_pays(w, spec) { let _ = ask_sink(mut u, spec) }
     let nc: u64 = spec.columns.len()
     // Whether a column's bytes are in `early`.
     let first: Vec<bool> = [u.columns[c].filter || (pass == .Deliver && came_early(u, c, early_at)) for c in 0..nc]
+    let filter_cols: u64 = 0
+    for c in 0..nc { if u.columns[c].filter { filter_cols += 1 } }
     let ceded: Option<u64> = w.sink.borrows(shared)
     if ceded is .Some(c) { w.tables[c].ceded = w.tables[c].loose }
+    let held: Vec<u64> = w.sink.wants_pages(shared)
     let cur: Vec<parquet.ColumnCursor> = []
-    // Each column's cursor in `cur`, or `NO_CURSOR` for one the file lacks or this pass doesn't read.
-    let slot: Vec<u64> = []
+    // Each column's cursor in `cur`, or `.None` for one the file lacks or this pass doesn't read.
+    let slot: Vec<Option<std.NonMaxU64>> = []
     let lag: Vec<u64> = []
     // Whether this pass drops the rows that equality deletes name.
     let drops: bool = drops_keys(u, pass)
@@ -336,13 +482,20 @@ priv fn run_unit<C, S: Sink<C>>(
         let used: bool = pass_reads(u, spec, sets, c, pass, drops)
         // A nested column reads its parts.
         used = used && spec.columns[c].part is .None
-        slot.push(if used { cur.len() } else { NO_CURSOR })
+        slot.push(if used { .Some(std.NonMaxU64(cur.len())) } else { .None })
         if used {
             cur.push(if first[c] { open_column(u, c, file, early, early_at)? } else { open_column(u, c, file, late, late_at)? })
             // Column by column, so that each finds a buffer of the size of its pages.
             if w.unpackers.len() < nc { for _ in w.unpackers.len()..nc { w.unpackers.push(.None) } }
             if std.mem.take(mut w.unpackers[c]) is .Some(by) { parquet.cursor_unpack_with(mut cur[cur.len() - 1], move by) }
-            // Read before the other filters, the row that is kept may not pass them.
+            if c < w.pre_dicts.len() {
+                if std.mem.take(mut w.pre_dicts[c]) is .Some(pd) {
+                    parquet.cursor_give_pre_dict(mut cur[cur.len() - 1], move pd)
+                }
+            }
+            // A sole filtered column can hold cached pages when delivered directly; with other filters beside it, later filters may drop most rows.
+            cur[cur.len() - 1].holds = held.contains(c) && w.tables[c].copied && (!first[c] || filter_cols <= 1) && (pass is .Whole | .Deliver) && !is_ordering(spec, c)
+            cur[cur.len() - 1].lends_dict = w.tables[c].copied && !w.tables[c].ceded && (pass is .Whole | .Deliver) && !is_ordering(spec, c)
             cur[cur.len() - 1].once = spec.columns[c].once && !col.filter
             if spec.order is .Some(o) && o.col != c { cur[cur.len() - 1].by_need = MOST_BY_NEED }
         }
@@ -373,17 +526,28 @@ priv fn run_unit<C, S: Sink<C>>(
             nests.push(open_nest(u, n, spec, file, late, late_at)?)
         }
     }
+    // Whether each column has its own exact text test (`within` or `one_of`) applied to every page of this unit.
+    let exact: Vec<bool> = Vec.filled<bool>(nc, false)
     if pass != .Deliver {
         // The dictionary is needed to read the column anyway, so asking it first is free. The pages are
         // here too, so their own headers say whether it holds every value.
         for c in 0..nc {
-            let k: u64 = slot[c]
-            if k == NO_CURSOR || !u.columns[c].filter || !is_filtered(spec, c) { continue }
+            let .Some(k) = slot[c] else { continue }
+            if !u.columns[c].filter || !is_filtered(spec, c) { continue }
+            if parquet.cursor_consume_checked_dict(mut cur[k], early) {
+                w.stats.dicts += 1
+                if spec.columns[c].kind == .Str && spec.columns[c].one_of.len() > 0 && parquet.cursor_has_passing(cur[k]) { exact[c] = true }
+                continue
+            }
             let .Ok(true) = try parquet.cursor_only_dictionary(cur[k], early) else { continue }
             w.stats.dicts += 1
-            if !misses_dictionary(mut cur[k], early, spec, c, u.rows) { continue }
+            if !misses_dictionary(mut cur[k], early, spec, c, u.rows) {
+                if spec.columns[c].kind == .Str && spec.columns[c].one_of.len() > 0 && parquet.cursor_has_passing(cur[k]) { exact[c] = true }
+                continue
+            }
             w.stats.dict_pruned += 1
             clear_rows(mut u.live, 0, u.rows)
+            for hc in held { if slot[hc] is .Some(hk) { pass_pages(mut w, shared, hc, mut cur[hk], if first[hc] { early.kept } else { late.kept }, true, maps) } }
             close_cursors(mut w, mut cur, slot)
             return
         }
@@ -391,28 +555,32 @@ priv fn run_unit<C, S: Sink<C>>(
     // The same for those that waited for the other filters.
     if pass == .Deliver {
         for c in 0..spec.columns.len() {
-            if !u.columns[c].after || slot[c] == NO_CURSOR { continue }
+            if !u.columns[c].after { continue }
+            let .Some(k) = slot[c] else { continue }
             let from: parquet.Source = if first[c] { early } else { late }
-            if (parquet.cursor_only_dictionary(cur[slot[c]], from) ?? false) && misses_dictionary(mut cur[slot[c]], from, spec, c, u.rows) {
+            if (parquet.cursor_only_dictionary(cur[k], from) ?? false) && misses_dictionary(mut cur[k], from, spec, c, u.rows) {
                 w.stats.dict_pruned += 1
                 clear_rows(mut u.live, 0, u.rows)
                 close_cursors(mut w, mut cur, slot)
                 return
             }
-            let _ = test_texts(mut cur[slot[c]], spec.columns[c])
+            if spec.columns[c].kind == .Str && spec.columns[c].one_of.len() > 0 && parquet.cursor_has_passing(cur[k]) { exact[c] = true }
+            if test_texts(mut cur[k], spec.columns[c]) { exact[c] = true }
         }
     }
     // Whether this pass filters by each column as it reads it.
     let tested: Vec<bool> = [u.columns[c].filter && is_filtered(spec, c) for c in 0..nc]
     if pass != .Deliver {
         for c in 0..nc {
-            if tested[c] || slot[c] == NO_CURSOR || spec.columns[c].within.len() == 0 || w.rates.keeps_most(c) || spec.columns[c].known is .Some(_) { continue }
+            let .Some(k) = slot[c] else { continue }
+            if tested[c] || spec.columns[c].within.len() == 0 || (w.rates.keeps_most(c) && !spec.columns[c].unread_tested) || spec.columns[c].known is .Some(_) { continue }
             if c < tallies.len() && tallies[c].of.len() > 0 { continue }
             // Not where few rows are left by the time that the column would be read.
             if spec.columns[c].second_look || spec.order is .Some(o) && o.col != c || least_share(w.rates, tested) < 250 { continue }
-            tested[c] = keep_within(mut cur[slot[c]], if first[c] { early } else { late }, spec, c, u.rows, text_edge(w, spec, c))
+            tested[c] = keep_within(mut cur[k], if first[c] { early } else { late }, spec, c, u.rows, text_edge(w, spec, c))
+            if tested[c] { exact[c] = true }
             // Its pages needn't even be decompressed.
-            if tested[c] && parquet.cursor_passes_none(cur[slot[c]]) {
+            if tested[c] && parquet.cursor_passes_none(cur[k]) {
                 w.stats.dict_pruned += 1
                 clear_rows(mut u.live, 0, u.rows)
                 close_cursors(mut w, mut cur, slot)
@@ -422,34 +590,43 @@ priv fn run_unit<C, S: Sink<C>>(
     }
     if pass != .Deliver { for c in 0..nc {
         let edge: Option<parquet.Edge> = text_edge(w, spec, c)
-        if slot[c] != NO_CURSOR && !(c < tallies.len() && tallies[c].of.len() > 0) && (edge is .Some(_) || !w.rates.keeps_most(c)) && test_texts(mut cur[slot[c]], spec.columns[c], edge) {
+        if slot[c] is .Some(k) && !(c < tallies.len() && tallies[c].of.len() > 0) && (edge is .Some(_) || spec.columns[c].unread_tested || !w.rates.keeps_most(c)) && test_texts(mut cur[k], spec.columns[c], edge) {
+            exact[c] = true
             if spec.columns[c].one_of.len() == 0 && !spec.columns[c].second_look && (spec.order is .None || is_ordering(spec, c)) && least_share(w.rates, tested) >= 250 { tested[c] = true }
         }
     } }
     // The column whose texts are held against the bar in the page, and the bar that it knows.
-    let barred: Option<u64> = if spec.order is .Some(o) && pass != .Deliver && slot[o.col] != NO_CURSOR && parquet.cursor_has_test(cur[slot[o.col]]) && spec.columns[o.col].one_of.len() == 0 { .Some(o.col) } else { .None }
+    let barred: Option<(u64, std.NonMaxU64)> = if spec.order is .Some(o) && pass != .Deliver && slot[o.col] is .Some(k) && parquet.cursor_has_test(cur[k]) && spec.columns[o.col].one_of.len() == 0 { .Some((o.col, k)) } else { .None }
     let told: (Option<i64>, Vec<u8>, bool) = (w.bar, w.bar_text.clone(), w.shut)
+    let cut_told: (Option<i64>, Vec<u8>, bool) = (w.bar, w.bar_text.clone(), w.shut)
     let skims: Vec<bool> = [is_only_counted(spec, u, sets, c) for c in 0..nc]
     let order: Vec<u64> = [c for c in 0..nc if tested[c]]
-    let prices: Vec<u64> = [if spec.columns[c].holds is .Some(_) && slot[c] != NO_CURSOR && !parquet.cursor_has_passing(cur[slot[c]]) { SEARCH_PRICE } else { row_price(if slot[c] == NO_CURSOR { 0 } else { parquet.cursor_lookup_size(cur[slot[c]]) }) } for c in 0..nc]
+    let prices: Vec<u64> = []
+    for c in 0..nc {
+        let .Some(k) = slot[c] else { prices.push(row_price(0)); continue }
+        prices.push(if spec.columns[c].holds is .Some(_) && !parquet.cursor_has_passing(cur[k]) { SEARCH_PRICE } else { row_price(parquet.cursor_lookup_size(cur[k])) })
+    }
     let turn: u64 = 0
     w.rates.fade(nc)
     w.sifted.fade()
     // The batch, by the row after it, whose values of a key column are in `w.batch`.
-    if pass == .Whole && !drops && sums_up(spec.totals && w.sink.adds_up(shared), spec, u, tallies, slot, skims, cur) {
+    if pass == .Whole && !drops && spec.totals && sums_up(spec, u, tallies, slot, skims, cur) && w.sink.totals(shared, u.rows, .Offer) {
         let of: Vec<parquet.Total> = []
         for c in 0..nc {
             let from: parquet.Source = if u.columns[c].filter { early } else { late }
-            of.push(if skims[c] { parquet.cursor_count(mut cur[slot[c]], from, u.rows)? } else { parquet.cursor_total(mut cur[slot[c]], from, u.rows)? })
+            // counts_whole requires a cursor for every column, in column order.
+            of.push(if skims[c] { parquet.cursor_count(mut cur[c], from, u.rows)? } else { parquet.cursor_total(mut cur[c], from, u.rows)? })
         }
+        let taken: bool = w.sink.totals(shared, u.rows, .Values(move of))
+        close_cursors(mut w, mut cur, slot)
+        // Totalling consumed the cursors. There are no batches to fall back to now.
+        if !taken { fail .InvalidQuery { msg: "a sink accepted row-group totals but did not consume them" } }
         w.stats.rows_in += u.rows
         w.stats.rows_out += u.rows
-        w.sink.totals(shared, u.rows, of)
-        close_cursors(mut w, mut cur, slot)
         return
     }
     if pass == .Whole && !drops && spec.totals && nc == 1 && spec.columns[0].once && spec.columns[0].kind != .Str && counts_whole(spec, u, tallies, slot) && parquet.cursor_has_words(cur[0]) {
-        deliver_once_each(mut w, shared, spec, u, mut cur, if u.columns[0].filter { early } else { late })?
+        deliver_once_each(mut w, shared, spec, u, mut cur, if u.columns[0].filter { early } else { late }, maps)?
         close_cursors(mut w, mut cur, slot)
         return
     }
@@ -465,27 +642,39 @@ priv fn run_unit<C, S: Sink<C>>(
     while base < u.rows {
         let n: u64 = std.num.min(parquet.BATCH, u.rows - base)
         let w0: u64 = base >> 6
+        for c in 0..nc { w.batch.tested[c] = false }
+        if spec.order is .Some(o) && spec.columns[o.col].kind == .Str {
+            if bar_lock is .Some(lock) && bar_gen is .Some(gen) { pull_text_bar(mut w, lock, gen, o) }
+        }
+        let unit_bar: Option<i64> = if spec.order is .None { .None } else { lower_bar(w.bar, w.sink.bar(shared)) }
+        // Others have found better rows than this unit has.
+        if unit_past_bar(w, spec, u, unit_bar) {
+            clear_rows(mut u.live, base, u.rows)
+            break
+        }
+        if pass != .Deliver && u.page_best.len() > 0 && spec.order is .Some(o) && spec.columns[o.col].kind == .Str && w.bar is .Some(b) && (w.bar != cut_told.0 || w.shut != cut_told.2 || w.bar_text != cut_told.1) {
+            cut_told = (w.bar, w.bar_text.clone(), w.shut)
+            cut_past_pages(mut u, o, b, w.bar_text, w.shut, base)
+        }
         if line_end(w, shared, spec) is .Some(b) { cut_line(mut u, b, base) }
         copy_words(u.live, w0, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
-        w.batch.unit_row = u.before + base
+        w.batch.unit_row = u.before + base + first_of(w.batch.sel)
         if in_order { w.batch.left -= count_bits(w.batch.sel) }
         base += n
         let any: bool = parquet.sel_any(w.batch.sel)
-        let bar: Option<i64> = if spec.order is .None || pass == .Deliver { .None } else { lower_bar(w.bar, w.sink.bar(shared)) }
-        // Others have found better rows than this unit has.
-        if bar is .Some(b) && u.places.0 > b {
-            clear_rows(mut u.live, base - n, u.rows)
-            break
-        }
-        if any && barred is .Some(c) && (w.bar != told.0 || w.shut != told.2 || w.bar_text != told.1) {
+        let bar: Option<i64> = if pass == .Deliver { .None } else { unit_bar }
+        let bar_changed: bool = false
+        if any && barred is .Some((c, k)) && (w.bar != told.0 || w.shut != told.2 || w.bar_text != told.1) {
             told = (w.bar, w.bar_text.clone(), w.shut)
-            let _ = test_texts(mut cur[slot[c]], spec.columns[c], text_edge(w, spec, c))
+            let _ = test_texts(mut cur[k], spec.columns[c], text_edge(w, spec, c))
         }
         if any && others is .Some(_) {
             pace.batches += 1
             pace.rows += count_bits(w.batch.sel)
         }
         let idle: bool = !any
+        if bar is .Some(_) && w.trial.rest > 0 { w.trial.rest -= 1 } else { w.trial.off = false }
+        if w.trial.off { bar = .None }
         if any && pass != .Deliver {
             let left: u64 = count_bits(w.batch.sel)
             w.stats.rows_in += left
@@ -496,7 +685,7 @@ priv fn run_unit<C, S: Sink<C>>(
                 if left == 0 { break }
                 // Rows past the bar are found by a number, so not by searching their texts first.
                 if bar is .Some(b) && spec.order is .Some(o) && spec.columns[c].holds is .Some(_) && !tested[o.col] && key_read[o.col] != base && spec.columns[o.col].kind != .Str && !w.rates.keeps_most(o.col) {
-                    read_filled(mut w, spec, o.col, skims[o.col], u.columns[o.col].absent, mut cur, slot[o.col], early, mut lag[o.col], n, false)?
+                    read_filled(mut w, spec, o.col, skims[o.col], u.columns[o.col].absent, mut cur, slot[o.col], early, mut lag[o.col], n, false, exact[o.col])?
                     key_read[o.col] = base
                     keep_places(mut w.batch, o, b, n)
                     let within: u64 = count_bits(w.batch.sel)
@@ -504,7 +693,7 @@ priv fn run_unit<C, S: Sink<C>>(
                     left = within
                     if left == 0 { break }
                 }
-                filter_column(mut w, spec, c, mut cur, slot[c], if first[c] { early } else { late }, mut lag[c], n, pass)?
+                filter_column(mut w, spec, c, mut cur, slot[c], if first[c] { early } else { late }, mut lag[c], n, pass, exact[c])?
                 let kept: u64 = count_bits(w.batch.sel)
                 // A search that is left out is tried again once `fade` has made what was seen of it little.
                 if spec.columns[c].holds is .None || !w.rates.passes_all(c) { w.rates.note(c, left, kept) }
@@ -514,23 +703,23 @@ priv fn run_unit<C, S: Sink<C>>(
             if any { for c in order { settle(mut w.batch, c, spec.columns[c].kind == .Str, mut cur, slot[c]) } }
         }
         if any && pass != .Deliver && spec.order is .Some(o) && (pass == .Whole || bar is .Some(_) || o.want > 0) {
+            let came: u64 = count_bits(w.batch.sel)
             // A filter on the column has read it by now.
             if !tested[o.col] && key_read[o.col] != base {
-                read_filled(mut w, spec, o.col, skims[o.col], u.columns[o.col].absent, mut cur, slot[o.col], early, mut lag[o.col], n, false)?
+                read_filled(mut w, spec, o.col, skims[o.col], u.columns[o.col].absent, mut cur, slot[o.col], early, mut lag[o.col], n, false, exact[o.col])?
                 any = parquet.sel_any(w.batch.sel)
             }
-            if spec.columns[o.col].kind == .Str { key_text(mut w.batch, o.col, w.tables[o.col], n) }
             key_read[o.col] = base
             if bar is .Some(b) {
-                keep_places(mut w.batch, o, b, n)
-                if spec.columns[o.col].kind == .Str { keep_words(mut w.batch, o, b, w.bar_text, w.shut, w.tables[o.col], mut w.out) }
+                if spec.columns[o.col].kind == .Str { keep_texts(mut w.batch, o, b, w.bar_text, w.shut, w.tables[o.col], mut w.judged) } else { keep_places(mut w.batch, o, b, n) }
+                if o.distinct { w.trial.note(came, count_bits(w.batch.sel), if o.costly { COSTLY_SHARE } else { TRIAL_SHARE }) }
                 any = parquet.sel_any(w.batch.sel)
             }
         }
         if any && pass == .Deliver {
             for c in 0..spec.columns.len() {
                 if !any || !u.columns[c].after { continue }
-                filter_column(mut w, spec, c, mut cur, slot[c], if first[c] { early } else { late }, mut lag[c], n, pass)?
+                filter_column(mut w, spec, c, mut cur, slot[c], if first[c] { early } else { late }, mut lag[c], n, pass, exact[c])?
                 key_read[c] = base
                 any = parquet.sel_any(w.batch.sel)
             }
@@ -552,7 +741,7 @@ priv fn run_unit<C, S: Sink<C>>(
                     let from: parquet.Source = if first[c] { early } else { late }
                     if spec.columns[c].known is .Some(t) {
                         if u.newly { read_known(mut w, sets.newer_names[t], sets.newer_among[t], c, u.columns[c].absent, mut cur, slot[c], from, mut lag[c], n)? } else { read_known(mut w, sets.names[t], sets.among[t], c, u.columns[c].absent, mut cur, slot[c], from, mut lag[c], n)? }
-                    } else { read_filled(mut w, spec, c, skims[c], u.columns[c].absent, mut cur, slot[c], from, mut lag[c], n, false)? }
+                    } else { read_filled(mut w, spec, c, skims[c], u.columns[c].absent, mut cur, slot[c], from, mut lag[c], n, false, exact[c])? }
                 }
                 if told { continue }
                 clear_deleted(asked, mut w.batch, spec.columns, u.seq, mut w.room)
@@ -572,12 +761,12 @@ priv fn run_unit<C, S: Sink<C>>(
                     fill_tally(mut w, c, tallies[c], row0 + base - n, n)
                     continue
                 }
-                read_filled(mut w, spec, c, skims[c], u.columns[c].absent, mut cur, slot[c], early, mut lag[c], n, false)?
+                read_filled(mut w, spec, c, skims[c], u.columns[c].absent, mut cur, slot[c], early, mut lag[c], n, false, exact[c])?
             }
             w.batch.n = n
             let left: Vec<u64> = w.batch.sel.clone()
             w.batch.first_look = look == 1
-            w.sink.screen(shared, w.batch, w.tables, mut left)
+            if maps is .Some(ms) && ms.len() > 0 { w.sink.screen_mapped(shared, w.batch, w.tables, mut left, ms) } else { w.sink.screen(shared, w.batch, w.tables, mut left) }
             w.batch.first_look = false
             if look == 1 {
                 w.looked += came
@@ -589,12 +778,21 @@ priv fn run_unit<C, S: Sink<C>>(
             w.batch.sel = move left
             any = parquet.sel_any(w.batch.sel)
             // Nothing else reads this batch's texts.
-            if !any || pass == .Filter && look == 2 { for c in 0..nc { if spec.columns[c].screened { w.tables[c].next_batch() } } }
+            if !any || pass == .Filter && look == 2 {
+                for c in 0..nc {
+                    if spec.columns[c].screened {
+                        if slot[c] is .Some(k) { parquet.cursor_take_back(mut cur[k], mut w.tables[c]) }
+                        w.tables[c].next_batch()
+                    }
+                }
+            }
         } }
         // A row counts once, however often it is looked at.
         if any && (pass == .Whole || pass == .Filter) { if spec.line() is .Some(o) && o.want > 0 { note_line(mut w, o, u.first + (base - n).to_i64()) } }
         if w.resting > 0 { w.resting -= 1 } else if any && spec.order is .Some(o) && o.want > 0 && (pass == .Whole || pass == .Filter) {
-            if spec.columns[o.col].kind == .Str { note_words(mut w, o) } else { note_places(mut w, o) }
+            if spec.columns[o.col].kind == .Str {
+                if note_words(mut w, o) { bar_changed = true }
+            } else { note_places(mut w, o) }
         }
         if pass == .Filter || pass == .Again || (pass == .Whole && u.asks) { note_live(mut u, w.batch.sel, w0) }
         if any && pass is .Whole | .Deliver {
@@ -622,7 +820,7 @@ priv fn run_unit<C, S: Sink<C>>(
                     fill_tally(mut w, c, tallies[c], row0 + base - n, n)
                     continue
                 }
-                read_filled(mut w, spec, c, skims[c], u.columns[c].absent, mut cur, slot[c], if first[c] { early } else { late }, mut lag[c], n, true)?
+                read_filled(mut w, spec, c, skims[c], u.columns[c].absent, mut cur, slot[c], if first[c] { early } else { late }, mut lag[c], n, true, exact[c])?
                 if spec.columns[c].inherits && u.first_row is .Some(x) { number_rows(mut w.batch, c, x + (row0 + base - n).to_i64(), n) }
             }
             for j in 0..nests.len() {
@@ -646,9 +844,15 @@ priv fn run_unit<C, S: Sink<C>>(
             w.batch.screened = u.asks
             w.stats.rows_out += count_bits(w.batch.sel)
             if stray(spec, w.batch) is .Some(c) { fail stray_error(spec, c) }
+            for c in held { if slot[c] is .Some(k) { drain_done_pages(mut w, shared, c, mut cur[k], if first[c] { early.kept } else { late.kept }, maps) } }
             w.sink.lift(shared, mut w.batch)
-            w.sink.batch(shared, w.batch, w.tables)
+            if maps is .Some(ms) && ms.len() > 0 { w.sink.batch_mapped(shared, w.batch, w.tables, ms) } else { w.sink.batch(shared, w.batch, w.tables) }
             write_due<C, S>(mut w.sink, shared)
+            if spec.order is .Some(o) && spec.columns[o.col].kind == .Str {
+                if w.sink.text_bar(shared) is .Some((x, closed)) {
+                    if lower_text(mut w.bar, mut w.bar_text, mut w.shut, o, x, closed) { bar_changed = true }
+                }
+            }
             if ceded is .Some(c) {
                 if w.tables[c].ceded && w.tables[c].used() > CEDED_BYTES {
                     take_ceded(mut w, shared, .Copies)
@@ -658,10 +862,21 @@ priv fn run_unit<C, S: Sink<C>>(
             }
             for c in 0..nc {
                 if spec.columns[c].part is .Some(_) { continue }
-                if slot[c] != NO_CURSOR { parquet.cursor_take_back(mut cur[slot[c]], mut w.tables[c]) }
+                if slot[c] is .Some(k) { parquet.cursor_take_back(mut cur[k], mut w.tables[c]) }
                 w.tables[c].next_batch()
             }
+            for c in held { if slot[c] is .Some(k) { pass_pages(mut w, shared, c, mut cur[k], if first[c] { early.kept } else { late.kept }, false, maps) } }
             if spec.brief && w.sink.full(shared) { break }
+        } else if pass is .Whole | .Deliver {
+            for c in 0..nc {
+                if spec.columns[c].part is .Some(_) { continue }
+                if slot[c] is .Some(k) { parquet.cursor_take_back(mut cur[k], mut w.tables[c]) }
+                w.tables[c].next_batch()
+            }
+            for c in held { if slot[c] is .Some(k) { pass_pages(mut w, shared, c, mut cur[k], if first[c] { early.kept } else { late.kept }, false, maps) } }
+        }
+        if bar_changed {
+            if spec.order is .Some(o) && bar_lock is .Some(lock) && bar_gen is .Some(gen) { push_text_bar(mut w, lock, gen, o) }
         }
         // Its strings were read even if no row is delivered.
         if spec.order is .Some(o) { w.tables[o.col].next_batch() }
@@ -670,7 +885,7 @@ priv fn run_unit<C, S: Sink<C>>(
         for j in 0..nests.len() { nests[j].owed += n }
         for j in 0..nears.len() { nears[j].owed += n }
         if others is .Some(lock) {
-            let pieces: u64 = if !idle && base < u.rows { shares_left(mut pace, lock, mut u, base, pass == .Filter, early.bytes, early_at) } else { 0 }
+            let pieces: u64 = if !idle && base < u.rows { shares_left(mut pace, lock, mut u, base, pass == .Filter, early.bytes, early_at, slot, cur, first, early, late) } else { 0 }
             if pieces > 0 {
                 u.left_at = base
                 u.rivals = .None
@@ -679,6 +894,18 @@ priv fn run_unit<C, S: Sink<C>>(
             }
         }
     }
+    let cleared_dict: bool = false
+    for c in 0..nc {
+        if spec.columns[c].part is .Some(_) { continue }
+        if slot[c] is .Some(k) {
+            if parquet.cursor_take_back_dict(mut cur[k], mut w.tables[c]) {
+                w.tables[c].clear()
+                cleared_dict = true
+            }
+        }
+    }
+    if cleared_dict { let _ = w.sink.outgrown(shared, std.u64.MAX) }
+    for c in held { if slot[c] is .Some(k) { pass_pages(mut w, shared, c, mut cur[k], if first[c] { early.kept } else { late.kept }, true, maps) } }
     if u.rivals is .Some(rs) && (pass is .Whole | .Deliver) { w.sink.end_part(shared, u.id, rs) }
     if in_order { close_stretch(mut w, shared, u.seq_rank, u.left_at == 0) }
     close_cursors(mut w, mut cur, slot)
@@ -696,20 +923,19 @@ priv const MOST_BY_NEED: u64 = 4
 /// A row group of more rows goes by batches, so that other workers can take a part of it.
 priv const MOST_SUMMED: u64 = 1_048_576
 
-/// Whether the sink, if it `asks` for that, gets the totals of a unit's columns instead of its batches: each row counts, and all columns are
-/// whole numbers of the file.
-priv fn sums_up(asks: bool, spec: ScanSpec, u: Unit, tallies: Vec<Tally>, slot: Vec<u64>, skims: Vec<bool>, cur: Vec<parquet.ColumnCursor>) -> bool {
-    if !asks || !counts_whole(spec, u, tallies, slot) { return false }
-    for c in 0..spec.columns.len() { if !skims[c] && (spec.columns[c].kind != .Int || !parquet.cursor_adds_up(cur[slot[c]])) { return false } }
+/// Whether a unit can offer totals instead of batches. Every row counts and the columns summed are whole numbers.
+priv fn sums_up(spec: ScanSpec, u: Unit, tallies: Vec<Tally>, slot: Vec<Option<std.NonMaxU64>>, skims: Vec<bool>, cur: Vec<parquet.ColumnCursor>) -> bool {
+    if !counts_whole(spec, u, tallies, slot) { return false }
+    for c in 0..spec.columns.len() { if !skims[c] && (spec.columns[c].kind != .Int || !parquet.cursor_adds_up(cur[c])) { return false } }
     true
 }
 
 /// Whether each row of the unit counts, whatever its values, and all columns are read from the file as they are.
-priv fn counts_whole(spec: ScanSpec, u: Unit, tallies: Vec<Tally>, slot: Vec<u64>) -> bool {
+priv fn counts_whole(spec: ScanSpec, u: Unit, tallies: Vec<Tally>, slot: Vec<Option<std.NonMaxU64>>) -> bool {
     if spec.columns.len() == 0 || u.rows == 0 || u.rows > MOST_SUMMED || u.nests.len() + u.fars.len() > 0 || u.rivals is .Some(_) || spec.order is .Some(_) || spec.members.len() + spec.sieves.len() + spec.ranges.len() > 0 { return false }
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
-        if slot[c] == NO_CURSOR || col.part is .Some(_) || col.inherits || is_filtered(spec, c) || col.within.len() + col.one_of.len() > 0 || col.filled || col.screened || col.known is .Some(_) || col.holds is .Some(_) || spec.is_made(c) { return false }
+        if slot[c] is .None || col.part is .Some(_) || col.inherits || is_filtered(spec, c) || col.within.len() + col.one_of.len() > 0 || col.filled || col.screened || col.known is .Some(_) || col.holds is .Some(_) || spec.is_made(c) { return false }
         if c < tallies.len() && tallies[c].of.len() > 0 { return false }
     }
     // Rows that are deleted, or whose pages were ruled out.
@@ -725,7 +951,7 @@ priv fn counts_whole(spec: ScanSpec, u: Unit, tallies: Vec<Tally>, slot: Vec<u64
 
 /// Gives the sink the values of the only column, each value of the dictionary once, and those of pages without one as they come.
 @overflow(wrap)
-priv fn deliver_once_each<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, u: Unit, mut cur: Vec<parquet.ColumnCursor>, bytes: parquet.Source) needs { std.sys.Fs } fails { parquet.Error } {
+priv fn deliver_once_each<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, u: Unit, mut cur: Vec<parquet.ColumnCursor>, bytes: parquet.Source, maps: Option<[std.ReadMap]> = .None) needs { std.sys.Fs } fails { parquet.Error } {
     w.batch.file = u.file
     w.batch.unit_rank = u.seq_rank
     w.batch.unit_row = 0
@@ -738,8 +964,8 @@ priv fn deliver_once_each<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: Scan
             rows = std.num.min(parquet.BATCH, left)
             parquet.sel_all(rows, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
             let lag: u64 = 0
-            read_column(mut w, spec.columns[0].kind, 0, false, u.columns[0].absent, mut cur, 0, bytes, mut lag, rows, false)?
-            deliver_values(mut w, shared, spec, rows)?
+            read_column(mut w, spec.columns[0].kind, 0, false, u.columns[0].absent, mut cur, std.NonMaxU64.new(0), bytes, mut lag, rows, false)?
+            deliver_values(mut w, shared, spec, rows, maps)?
         }
         left -= rows
     }
@@ -748,39 +974,45 @@ priv fn deliver_once_each<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: Scan
     while true {
         let n: u64 = parquet.cursor_met_values(mut cur[0], mut met, mut w.batch.ints[0].slice_mut(0, parquet.BATCH))
         if n == 0 { break }
-        deliver_values(mut w, shared, spec, n)?
+        deliver_values(mut w, shared, spec, n, maps)?
     }
     if met.nulls {
         w.batch.has_nulls[0] = true
         w.batch.valid[0][0] = 0
         w.batch.ints[0][0] = 0
-        deliver_values(mut w, shared, spec, 1)?
+        deliver_values(mut w, shared, spec, 1, maps)?
     }
 }
 
 /// Gives the sink the first `n` rows of the batch.
-priv fn deliver_values<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, n: u64) needs { std.sys.Fs } fails { parquet.Error } {
+priv fn deliver_values<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, n: u64, maps: Option<[std.ReadMap]> = .None) needs { std.sys.Fs } fails { parquet.Error } {
     parquet.sel_all(n, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
     w.batch.n = n
     w.batch.screened = false
     w.stats.rows_out += n
     if stray(spec, w.batch) is .Some(c) { fail stray_error(spec, c) }
     w.sink.lift(shared, mut w.batch)
-    w.sink.batch(shared, w.batch, w.tables)
+    if maps is .Some(ms) && ms.len() > 0 { w.sink.batch_mapped(shared, w.batch, w.tables, ms) } else { w.sink.batch(shared, w.batch, w.tables) }
     write_due<C, S>(mut w.sink, shared)
 }
 
 /// Counts what `cur` read and keeps its page buffers for the next unit. `slot` has each column's place in it.
-priv fn close_cursors<S>(mut w: Worker<S>, mut cur: Vec<parquet.ColumnCursor>, slot: Vec<u64>) {
+priv fn close_cursors<S>(mut w: Worker<S>, mut cur: Vec<parquet.ColumnCursor>, slot: Vec<Option<std.NonMaxU64>>) {
     for c in cur { w.stats.cursors.add(c.stats) }
     let left: u64 = KEPT_PAGES
-    for c in 0..slot.len() { if slot[c] != NO_CURSOR && c < MOST_UNPACKERS { w.unpackers[c] = .Some(parquet.cursor_unpacker(mut cur[slot[c]], mut left)) } }
+    for c in 0..slot.len() { if slot[c] is .Some(k) && c < MOST_UNPACKERS { w.unpackers[c] = .Some(parquet.cursor_unpacker(mut cur[k], mut left)) } }
 }
 
 /// Has only the rows of `sel` live in the batch that starts at word `w0`.
 priv fn note_live(mut u: Unit, sel: [u64], w0: u64) {
     let k: u64 = std.num.min(parquet.BATCH_WORDS, u.live.len() - w0)
     copy_words(sel, 0, mut u.live.slice_mut(w0, w0 + k))
+}
+
+/// The first live row in `sel`. Units are cut at pages, so two of them can have rows of one batch: this tells which come first.
+priv fn first_of(sel: [u64]) -> u64 {
+    for i in 0..sel.len() { if sel[i] != 0 { return i * 64 + std.u64.trailing_zeros(sel[i]) } }
+    0
 }
 
 /// Gives the rows whose file has no `_row_id` for them the one they inherit, where `first` is the batch's first.
@@ -834,17 +1066,24 @@ priv fn catch_up(mut c: parquet.ColumnCursor, bytes: parquet.Source, mut lag: u6
 }
 
 /// Reads what [[filter_column]] put off of column `c` until all filters had run.
-priv fn settle(mut b: Batch, c: u64, text: bool, mut cur: Vec<parquet.ColumnCursor>, k: u64) {
-    if k == NO_CURSOR { return }
+priv fn settle(mut b: Batch, c: u64, text: bool, mut cur: Vec<parquet.ColumnCursor>, cursor: Option<std.NonMaxU64>) {
+    let .Some(k) = cursor else { return }
     if text { parquet.cursor_kept_ids(mut cur[k], b.sel, mut b.ids[c].slice_mut(0, b.ids[c].len())) } else { parquet.cursor_kept_ints(mut cur[k], b.sel, mut b.ints[c].slice_mut(0, b.ints[c].len())) }
+}
+
+/// Whether the scan can return stand-in ids for column `c` instead of storing its texts.
+priv fn skips_texts(spec: ScanSpec, c: u64, exact: bool, loose: bool) -> bool {
+    let col: view Column = spec.columns[c]
+    loose && col.kind == .Str && !col.once && !is_ordering(spec, c) && !has_sieve(spec, c)
+        && (col.unread || (exact && col.unread_tested))
 }
 
 /// Leaves some values to [[settle]].
 @overflow(wrap)
 priv fn filter_column<S>(
-    mut w: Worker<S>, spec: ScanSpec, c: u64, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: parquet.Source, mut lag: u64, n: u64, pass: Pass,
+    mut w: Worker<S>, spec: ScanSpec, c: u64, mut cur: Vec<parquet.ColumnCursor>, cursor: Option<std.NonMaxU64>, bytes: parquet.Source, mut lag: u64, n: u64, pass: Pass, exact: bool = false,
 ) fails { parquet.Error } {
-    if k == NO_CURSOR {
+    let .Some(k) = cursor else {
         std.slice.fill(mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS), 0)
         return
     }
@@ -853,8 +1092,15 @@ priv fn filter_column<S>(
         // Texts of the batch before that no row was delivered with.
         w.tables[c].next_batch()
         if parquet.cursor_has_passing(cur[k]) {
-            let want: bool = is_ordering(spec, c) || spec.columns[c].screened || (pass is .Whole | .Deliver && spec.columns[c].output)
+            let non_empty: bool = spec.columns[c].filled || spec.columns[c].holds is .Some(_) || (spec.columns[c].within.len() > 0 && !tabular.in_texts(spec.columns[c].within, []))
+            let skip_dict: bool = skips_texts(spec, c, exact, w.tables[c].loose) && non_empty
+            let want: bool = !skip_dict && (is_ordering(spec, c) || spec.columns[c].screened || (pass is .Whole | .Deliver && spec.columns[c].output))
             parquet.cursor_keep_texts(mut cur[k], bytes, n, want, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), mut w.batch.valid[c].slice_mut(0, parquet.BATCH_WORDS), mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))?
+            if skip_dict {
+                let one: u32 = w.tables[c].stand_in(true)
+                std.slice.fill(mut w.batch.ids[c].slice_mut(0, n), one)
+            }
+            if exact { w.batch.tested[c] = true }
             return
         }
         let none: Vec<u64> = []
@@ -862,8 +1108,15 @@ priv fn filter_column<S>(
         let among: [u64] = if first is .Some(i) { spec.sieves[i].words } else { none }
         let came: u64 = count_bits(w.batch.sel)
         let what: Option<view parquet.Needle> = if spec.columns[c].holds is .Some(x) && !w.rates.passes_all(c) { .Some(x) } else { .None }
-        parquet.cursor_read_holding(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, among, what, spec.columns[c].filled, .None)?
+        if skips_texts(spec, c, exact, w.tables[c].loose) && among.len() == 0 {
+            parquet.cursor_read_unread(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, among, what, spec.columns[c].filled, .None)?
+        } else if (pass is .Whole | .Deliver) && !is_ordering(spec, c) && w.tables[c].copied && !w.tables[c].ceded && among.len() == 0 && what is .None {
+            parquet.cursor_lend_holding(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, spec.columns[c].filled)?
+        } else {
+            parquet.cursor_read_holding(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, among, what, spec.columns[c].filled, .None)?
+        }
         and_ids(w.batch.ids[c], n, mut w.batch.sel)
+        if exact { w.batch.tested[c] = true }
         if first is .Some(i) {
             for s in spec.sieves[i + 1..] { if s.col == c { s.keep_texts(w.tables[c], w.batch.ids[c], n, mut w.batch.sel) } }
             w.sifted.seen += came
@@ -904,24 +1157,6 @@ priv fn filter_column<S>(
     }
 }
 
-/// Puts the [[tabular.text_key]] of each live row's string in column `c` where its number would be.
-@overflow(wrap)
-priv fn key_text(mut b: Batch, c: u64, names: parquet.StrTable, n: u64) {
-    let nulls: bool = false
-    for w in 0..parquet.BATCH_WORDS { b.valid[c][w] = b.sel[w] }
-    for i in 0..n {
-        if (b.sel[i >> 6] >> (i & 63)) & 1 == 0 { continue }
-        let id: u32 = b.ids[c][i]
-        if id == parquet.NULL_ID {
-            nulls = true
-            b.valid[c][i >> 6] = b.valid[c][i >> 6] & ((1u64 << (i & 63)) ^ std.u64.MAX)
-        } else {
-            b.ints[c][i] = tabular.text_key(names.at(id.to_u64()))
-        }
-    }
-    b.has_nulls[c] = nulls
-}
-
 /// Clears the rows whose place in the order is past `bar`, and nulls unless they come first.
 @overflow(wrap)
 priv fn keep_places(mut b: Batch, o: ScanOrder, bar: i64, n: u64) {
@@ -936,28 +1171,100 @@ priv fn keep_places(mut b: Batch, o: ScanOrder, bar: i64, n: u64) {
     }
 }
 
-/// Clears the rows level with `bar` whose whole string is past `text`.
+/// Whether rows are held against the bar. Of groups, which take all their rows, it may leave a large share, and then costs more than it
+/// spares: of 20 groups the first 10 took 43 ms with it and 18 without (10M rows, 4 x86 cores).
+@derive(Copy)
+priv struct Trial {
+    /// How many rows it saw and left since it was last judged.
+    priv seen: u64 = 0,
+    priv kept: u64 = 0,
+    /// Whether it isn't used now, for how many batches more, and for how many the last time.
+    priv off: bool = false,
+    priv rest: u64 = 0,
+    priv last: u64 = 0,
+}
+
+/// How many rows a bar is judged by, and that it has to leave less than one in so many, or in so many where rows are [[ScanOrder.costly]]:
+/// `count(DISTINCT)` by the first 5 of 20 groups took 61 ms with the bar and 92 without, by the first 10 it took 113 and 93.
+priv const TRIAL_ROWS: u64 = 16_384
+priv const TRIAL_SHARE: u64 = 16
+priv const COSTLY_SHARE: u64 = 3
+
+/// The longest that it isn't used before it is tried again, in batches.
+priv const LONGEST_OFF: u64 = 256
+
+priv fn Trial.note(mut t: Trial, seen: u64, kept: u64, share: u64) {
+    t.seen += seen
+    t.kept += kept
+    if t.seen < TRIAL_ROWS { return }
+    t.off = t.kept * share > t.seen
+    t.last = if t.off { std.num.clamp(t.last * 2, 16, LONGEST_OFF) } else { 0 }
+    t.rest = t.last
+    t.seen = 0
+    t.kept = 0
+}
+
+/// Which strings of a table are past a bar, so that each is compared once and not for every row that has it.
+priv struct Judged {
+    /// By the string's number: [[PAST]], or the number of the bar that it was last seen to be within. A lower bar leaves those past it there.
+    priv of: Vec<u32> = [],
+    /// The bar, and how many there were.
+    priv place: i64 = std.i64.MAX,
+    priv text: Vec<u8> = [],
+    priv shut: bool = false,
+    priv bars: u32 = 1,
+    /// Those that [[note_words]] has seen, a bit each.
+    priv noted: Vec<u64> = [],
+}
+
+priv const PAST: u32 = 0xffff_ffff
+
+/// Clears the rows whose string is past `text`, whose place in the order is `bar`, and nulls unless they come first.
 @overflow(wrap)
-priv fn keep_words(mut b: Batch, o: ScanOrder, bar: i64, text: [u8], shut: bool, names: parquet.StrTable, mut out: Vec<u64>) {
+priv fn keep_texts(mut b: Batch, o: ScanOrder, bar: i64, text: [u8], shut: bool, names: parquet.StrTable, mut known: Judged) {
     // Later numbers are of this batch only.
     let lasting: u64 = names.stable()
-    for _ in out.len()..std.num.max(out.len(), lasting / 64 + 1) { out.push(0) }
-    let level: i64 = o.place(bar)
-    for i in 0..parquet.BATCH_WORDS {
-        let left: u64 = b.sel[i] & if b.has_nulls[o.col] { b.valid[o.col][i] } else { std.u64.MAX }
+    for _ in known.of.len()..std.num.max(known.of.len(), lasting) { known.of.push(0) }
+    if known.place != bar || known.shut != shut || known.text != text {
+        known.place = bar
+        known.shut = shut
+        known.text = text.to_vec()
+        known.bars += 1
+    }
+    let ids: [u32] = b.ids[o.col]
+    for w in 0..parquet.BATCH_WORDS {
+        if b.sel[w] == 0 { continue }
+        let (within, past): (u64, u64) = judged_word(ids, w * 64, known.of, known.bars)
+        let left: u64 = b.sel[w] & ~(within | past)
+        b.sel[w] = b.sel[w] & ~past
         while left != 0 {
             let one: u64 = left & ~(left - 1)
-            let row: u64 = i * 64 + std.u64.trailing_zeros(left)
+            let id: u32 = ids[w * 64 + std.u64.trailing_zeros(left)]
             left = left ^ one
-            if b.ints[o.col][row] != level { continue }
-            let id: u64 = b.ids[o.col][row].to_u64()
-            if id >= lasting || (out[id / 64] >> (id % 64)) & 1 == 0 {
-                if !o.past(names.at(id), text, shut) { continue }
-                if id < lasting { out[id / 64] = out[id / 64] | (1u64 << (id % 64)) }
+            let out: bool = if id == parquet.NULL_ID { !o.nulls_first } else {
+                let s: [u8] = names.at(id.to_u64())
+                let place: i64 = o.place(tabular.text_key(s))
+                let far: bool = place > bar || place == bar && o.past(s, text, shut)
+                if id.to_u64() < lasting { known.of[id.to_u64()] = if far { PAST } else { known.bars } }
+                far
             }
-            b.sel[i] = b.sel[i] ^ one
+            if out { b.sel[w] = b.sel[w] ^ one }
         }
     }
+}
+
+/// Of the 64 rows from `at` on, those whose string is known to be within the bar and those whose is known to be past it.
+@inline
+@overflow(wrap)
+priv fn judged_word(ids: [u32], at: u64, of: [u32], bars: u32) -> (u64, u64) {
+    let (within, past): (u64, u64) = (0, 0)
+    for j in 0..64u64 {
+        let id: u64 = ids[at + j].to_u64()
+        let v: u32 = if id < of.len() { of[id] } else { 0 }
+        within = within | ((if v == bars { 1u64 } else { 0u64 }) << j)
+        past = past | ((if v == PAST { 1u64 } else { 0u64 }) << j)
+    }
+    (within, past)
 }
 
 priv fn has_members(spec: ScanSpec, c: u64) -> bool {
@@ -968,19 +1275,33 @@ priv fn has_members(spec: ScanSpec, c: u64) -> bool {
 /// Clears rows whose string isn't one of the filter's.
 @overflow(wrap)
 priv fn and_ids(ids: [u32], n: u64, mut sel: Vec<u64>) requires n <= ids.len() {
-    let i: u64 = 0
-    while i < n {
+    let lim = std.simd.u32x8.splat(parquet.NULL_ID)
+    let w: u64 = 0
+    let full: u64 = n / 64
+    while w < full {
+        let b: u64 = w * 64
+        let m: u64 = (std.simd.u32x8.load_slice(ids, b) < lim).bitmask().to_u64()
+            | ((std.simd.u32x8.load_slice(ids, b + 8) < lim).bitmask().to_u64() << 8)
+            | ((std.simd.u32x8.load_slice(ids, b + 16) < lim).bitmask().to_u64() << 16)
+            | ((std.simd.u32x8.load_slice(ids, b + 24) < lim).bitmask().to_u64() << 24)
+            | ((std.simd.u32x8.load_slice(ids, b + 32) < lim).bitmask().to_u64() << 32)
+            | ((std.simd.u32x8.load_slice(ids, b + 40) < lim).bitmask().to_u64() << 40)
+            | ((std.simd.u32x8.load_slice(ids, b + 48) < lim).bitmask().to_u64() << 48)
+            | ((std.simd.u32x8.load_slice(ids, b + 56) < lim).bitmask().to_u64() << 56)
+        sel[w] = sel[w] & m
+        w += 1
+    }
+    let i: u64 = full * 64
+    if i < n {
         let m: u64 = 0
-        let k: u64 = std.num.min(64, n - i)
-        for j in 0..k { m = m | ((if ids[i + j] < parquet.NULL_ID { 1u64 } else { 0u64 }) << j) }
-        sel[i >> 6] = sel[i >> 6] & m
-        i += k
+        for j in 0..n - i { m = m | ((if ids[i + j] < parquet.NULL_ID { 1u64 } else { 0u64 }) << j) }
+        sel[w] = sel[w] & m
     }
 }
 
 /// Where the strings of column `c` that can still be among the first of the scan's order end, if it is by them and has a bar.
 priv fn text_edge<S>(w: Worker<S>, spec: ScanSpec, c: u64) -> Option<parquet.Edge> {
-    if spec.order is .Some(o) && o.col == c && spec.columns[c].kind == .Str && w.bar is .Some(_) { .Some(parquet.Edge { text: w.bar_text.clone(), shut: w.shut, descending: o.descending }) } else { .None }
+    if spec.order is .Some(o) && o.col == c && spec.columns[c].kind == .Str && w.bar is .Some(_) && !w.trial.off { .Some(parquet.Edge { text: w.bar_text.clone(), shut: w.shut, descending: o.descending }) } else { .None }
 }
 
 /// The most strings or ranges of them that each value of a page is held against.
@@ -1008,16 +1329,25 @@ priv fn is_only_counted(spec: ScanSpec, u: Unit, sets: KeySets, c: u64) -> bool 
 
 /// [[read_column]], after which no row is live where [[Column.filled]] says no, or whose string the scan's order puts past the bar.
 priv fn read_filled<S>(
-    mut w: Worker<S>, spec: ScanSpec, c: u64, skim: bool, absent: Const, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: parquet.Source, mut lag: u64, n: u64, lend: bool,
+    mut w: Worker<S>, spec: ScanSpec, c: u64, skim: bool, absent: Const, mut cur: Vec<parquet.ColumnCursor>, cursor: Option<std.NonMaxU64>, bytes: parquet.Source, mut lag: u64, n: u64, lend: bool, exact: bool = false,
 ) fails { parquet.Error } {
-    if k == NO_CURSOR || !(spec.columns[c].filled || is_ordering(spec, c)) || spec.columns[c].kind != .Str {
-        read_column(mut w, spec.columns[c].kind, c, skim, absent, mut cur, k, bytes, mut lag, n, lend)?
-        return
+    let unread: bool = skips_texts(spec, c, exact, w.tables[c].loose)
+    if cursor is .Some(k) && (spec.columns[c].filled || is_ordering(spec, c)) && spec.columns[c].kind == .Str {
+        catch_up(mut cur[k], bytes, mut lag, n)?
+        let edge: Option<parquet.Edge> = text_edge(w, spec, c)
+        if unread {
+            parquet.cursor_read_unread(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, [], .None, spec.columns[c].filled, .None)?
+        } else if lend && !is_ordering(spec, c) && w.tables[c].copied && !w.tables[c].ceded && edge is .None {
+            parquet.cursor_lend_holding(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, spec.columns[c].filled)?
+        } else {
+            parquet.cursor_read_holding(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, [], .None, spec.columns[c].filled, if edge is .Some(e) { .Some(e) } else { .None })?
+        }
+        if spec.columns[c].filled || parquet.cursor_has_test(cur[k]) { and_ids(w.batch.ids[c], n, mut w.batch.sel) } else { drop_none(w.batch.ids[c], n, mut w.batch.sel) }
+        if exact && parquet.cursor_has_test(cur[k]) { w.batch.tested[c] = true }
+    } else {
+        read_column(mut w, spec.columns[c].kind, c, skim, absent, mut cur, cursor, bytes, mut lag, n, lend, unread)?
+        if exact && !skim && cursor is .Some(k) && spec.columns[c].kind == .Str && parquet.cursor_has_test(cur[k]) { w.batch.tested[c] = true }
     }
-    catch_up(mut cur[k], bytes, mut lag, n)?
-    let edge: Option<parquet.Edge> = text_edge(w, spec, c)
-    parquet.cursor_read_holding(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, [], .None, spec.columns[c].filled, if edge is .Some(e) { .Some(e) } else { .None })?
-    if spec.columns[c].filled || parquet.cursor_has_test(cur[k]) { and_ids(w.batch.ids[c], n, mut w.batch.sel) } else { drop_none(w.batch.ids[c], n, mut w.batch.sel) }
 }
 
 /// Clears the rows whose string was left out, and keeps nulls.
@@ -1035,9 +1365,9 @@ priv fn drop_none(ids: [u32], n: u64, mut sel: Vec<u64>) requires n <= ids.len()
 
 @overflow(wrap)
 priv fn read_column<S>(
-    mut w: Worker<S>, kind: ColKind, c: u64, skim: bool, absent: Const, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: parquet.Source, mut lag: u64, n: u64, lend: bool,
+    mut w: Worker<S>, kind: ColKind, c: u64, skim: bool, absent: Const, mut cur: Vec<parquet.ColumnCursor>, cursor: Option<std.NonMaxU64>, bytes: parquet.Source, mut lag: u64, n: u64, lend: bool, unread: bool = false,
 ) fails { parquet.Error } {
-    if k == NO_CURSOR {
+    let .Some(k) = cursor else {
         // A column added to the table after this file was written, or kept only in the partition.
         fill_known(mut w, kind, c, absent, n, 0)
         return
@@ -1058,7 +1388,9 @@ priv fn read_column<S>(
         return
     }
     if kind == .Str {
-        if lend { parquet.cursor_lend_ids(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel)? } else {
+        if unread {
+            parquet.cursor_read_unread(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, [], .None, false, .None)?
+        } else if lend { parquet.cursor_lend_ids(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel)? } else {
             parquet.cursor_read_some_ids(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, [])?
         }
         if cur[k].once || parquet.cursor_has_test(cur[k]) { and_ids(w.batch.ids[c], n, mut w.batch.sel) }
@@ -1071,9 +1403,9 @@ priv fn read_column<S>(
 /// Reads a `Str` column with the ids of `names`, which all workers share.
 @overflow(wrap)
 priv fn read_known<S>(
-    mut w: Worker<S>, names: parquet.StrTable, among: Vec<u64>, c: u64, absent: Const, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: parquet.Source, mut lag: u64, n: u64,
+    mut w: Worker<S>, names: parquet.StrTable, among: Vec<u64>, c: u64, absent: Const, mut cur: Vec<parquet.ColumnCursor>, cursor: Option<std.NonMaxU64>, bytes: parquet.Source, mut lag: u64, n: u64,
 ) fails { parquet.Error } {
-    if k == NO_CURSOR {
+    let .Some(k) = cursor else {
         let id: u32 = if absent is .Text(t) { names.find(t) ?? parquet.NO_ID } else { parquet.NULL_ID }
         std.slice.fill(mut w.batch.ids[c].slice_mut(0, n), id)
         return
@@ -1132,7 +1464,7 @@ priv fn range_of(spec: ScanSpec, c: u64) -> Option<IntRange> {
 
 /// Hands the sink `rows` rows of file `file`, all of which pass, going only by what `f` says of them. A
 /// counted column's nulls come first: which rows have them matters to no one.
-priv fn deliver_known<C, S: Sink<C>>(mut w: Worker<S>, shared: C, file: u64, f: DataFile, rows: u64, spec: ScanSpec) needs { std.sys.Fs } fails { ScanError } {
+priv fn deliver_known<C, S: Sink<C>>(mut w: Worker<S>, shared: C, file: u64, f: DataFile, rows: u64, spec: ScanSpec, maps: Option<[std.ReadMap]> = .None) needs { std.sys.Fs } fails { ScanError } {
     w.stats.counted += 1 + f.beside
     w.stats.rows_in += rows
     w.stats.rows_out += rows
@@ -1159,7 +1491,9 @@ priv fn deliver_known<C, S: Sink<C>>(mut w: Worker<S>, shared: C, file: u64, f: 
         }
         if stray(spec, w.batch) is .Some(c) { fail parquet_error(f.url, stray_error(spec, c)) }
         let alike: u64 = if spec.brief { 1 } else { alike(f, done, rows, spec) }
-        if alike > 1 && w.sink.again(shared, w.batch, w.tables, alike) { n = alike * parquet.BATCH } else { w.sink.batch(shared, w.batch, w.tables) }
+        if maps is .Some(ms) && ms.len() > 0 {
+            if alike > 1 && w.sink.again_mapped(shared, w.batch, w.tables, alike, ms) { n = alike * parquet.BATCH } else { w.sink.batch_mapped(shared, w.batch, w.tables, ms) }
+        } else if alike > 1 && w.sink.again(shared, w.batch, w.tables, alike) { n = alike * parquet.BATCH } else { w.sink.batch(shared, w.batch, w.tables) }
         write_due<C, S>(mut w.sink, shared)
         if spec.brief && w.sink.full(shared) { return }
         done += n
@@ -1167,11 +1501,12 @@ priv fn deliver_known<C, S: Sink<C>>(mut w: Worker<S>, shared: C, file: u64, f: 
     if spec.emit_ordered { close_stretch(mut w, shared, file << 32, false) }
 }
 
-/// The column of which `b` delivers a number past the ends of its type, which then another engine wrote.
+/// The column of which `b` delivers a number that its type doesn't have, which then another engine wrote.
 @overflow(wrap)
 priv fn stray(spec: ScanSpec, b: Batch) -> Option<u64> {
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
+        if col.step > 0 && col.output && !col.counted && !col.screened_only && between_steps(b, c, col.step) { return .Some(c) }
         let .Some((lo, hi)) = col.limits else { continue }
         if col.of is .Some(_) || !col.output || col.counted || col.screened_only || col.kind != .Int { continue }
         // Of an unsigned number of 64 bits, the other word is zero.
@@ -1188,7 +1523,22 @@ priv fn stray(spec: ScanSpec, b: Batch) -> Option<u64> {
     .None
 }
 
-priv fn stray_error(spec: ScanSpec, c: u64) -> parquet.Error { .Foreign { what: "a stored value of column ${spec.columns[c].name} is past the ends of the type that it was declared as" } }
+/// Whether column `c` of `b` has a number in a row that is delivered which is no multiple of `step`, and no infinity either.
+@overflow(wrap)
+priv fn between_steps(b: Batch, c: u64, step: i64) -> bool {
+    let xs: [i64] = b.ints[c].view_of()
+    let off: i64 = 0
+    // Division by a constant is a multiplication.
+    if step == 1000 { for i in 0..b.n { off |= xs[i] % 1000 } } else { for i in 0..b.n { off |= xs[i] % 1_000_000 } }
+    if off == 0 { return false }
+    for i in 0..b.n {
+        if xs[i] % step == 0 || xs[i] == std.i64.MAX || xs[i] == -std.i64.MAX { continue }
+        if ((b.sel[i >> 6] & (if b.has_nulls[c] { b.valid[c][i >> 6] } else { std.u64.MAX })) >> (i & 63)) & 1 == 1 { return true }
+    }
+    false
+}
+
+priv fn stray_error(spec: ScanSpec, c: u64) -> parquet.Error { .Foreign { what: "a stored value of column ${spec.columns[c].name} is not one of the type that it was declared as" } }
 
 /// How many full batches from row `done` on [[deliver_known]] fills alike.
 priv fn alike(f: DataFile, done: u64, rows: u64, spec: ScanSpec) -> u64 {

@@ -31,7 +31,7 @@ priv fn whole_literal(v: exec.Wide) -> exec.Ex {
 
 /// Whether each value of type `a` is the same register as one of type `b`. Those of an ENUM are the places of its names.
 priv fn is_free(a: exec.Type, b: exec.Type) -> bool {
-    if a == b || a is .Enum(_) && b.is_whole() || (is_collated(a) || is_collated(b)) && a.kept() == b.kept() { return true }
+    if a == b || a is .Enum(_) && b.is_whole() || a is .RegClass | .RegType && b == .Int || (is_collated(a) || is_collated(b)) && a.kept() == b.kept() { return true }
     if a.is_whole() && b.is_whole() { return exec.holds_all(b, a) }
     match b {
         .Decimal { precision, scale } => scale == 0 && (a.is_whole() && (precision > 38 || a.digits() <= precision) || a is .Decimal { scale: 0, .. } && precision > 38),
@@ -71,12 +71,14 @@ priv fn based(move e: exec.Ex) -> exec.Ex {
 }
 
 /// `e` as functions take it that know of no other whole numbers than BIGINT, no other doubles and no names.
-priv fn plain(b: Binder, e: exec.Ex) -> exec.Ex fails { exec.Error } {
+priv fn plain(mut b: Binder, e: exec.Ex) -> exec.Ex fails { exec.Error } {
     match e.typ {
-        .Whole(_) | .Int => named(e.clone(), .Int),
+        .Whole(_) | .Int | .RegClass | .RegType => named(e.clone(), .Int),
         .Single | .TimestampS | .TimestampMs => based(e.clone()),
         .Vast | .Bignum => cast(e.clone(), .Double)?,
         .Enum(_) => enum_text(b, e),
+        .Nested(_) if has_enums(b, e.typ) => drop_list_lengths(mut b, enums_as_text(mut b, e)?),
+        .Nested(_) if has_list_lengths_type(b, e.typ) => drop_list_lengths(mut b, e),
         .Collated(_) => uncollated(e),
         _ => unmarked(e.clone()),
     }
@@ -190,6 +192,10 @@ priv fn loses_zone(a: exec.Type, b: exec.Type) -> bool { a == .TimestampTz && b 
 priv fn column_beside(a: exec.Type, b: exec.Type) -> Option<exec.Type> {
     let zoned: bool = loses_zone(a, b) || a == .Time && b == .TimeTz || a == .TimeTz && b == .Time
     if !zoned && common_type(a, b) is .Some(t) { return .Some(t) }
+    if a != b && a != .Null && b != .Null {
+        if a is .Enum(_) { return column_beside(.Text, b) }
+        if b is .Enum(_) { return column_beside(a, .Text) }
+    }
     if a is .Nested(_) || b is .Nested(_) { return .None }
     .Some(if rank_of(a) < rank_of(b) { b } else { a })
 }
@@ -466,11 +472,25 @@ priv fn kind_minus(e: exec.Ex) -> exec.Ex fails { exec.Error } {
 
 /// Functions of values of any type, which know the types of this file by themselves.
 priv fn takes_kinds(name: str) -> bool {
-    name is "coalesce" | "ifnull" | "nvl" | "nullif" | "if" | "iff" | "greatest" | "least" | "list_value" | "list_pack" | "construct_array" | "array_value" | "struct_pack" | "row" | "map" | "map_from_entries" | "switch" | "typeof" | "pg_typeof" | "hash" | "format" | "printf" | "concat" | "concat_ws" | "json_array" | "json_object"
+    name is "coalesce" | "ifnull" | "nvl" | "nullif" | "if" | "iff" | "greatest" | "least" | "list_value" | "list_pack" | "construct_array" | "array_value" | "struct_pack" | "row" | "map" | "map_from_entries" | "switch" | "typeof" | "pg_typeof" | "hash" | "format" | "printf" | "quote_ident" | "quote_literal" | "quote_nullable" | "concat" | "concat_ws" | "json_array" | "json_object"
         || name is "mod" | "add" | "date_add" | "subtract" | "multiply" | "divide" | "struct_insert" | "struct_update" | "union_value" | "is_histogram_other_bin" | "list_resize" | "array_resize"
         || name is "list_append" | "array_append" | "array_push_back" | "list_prepend" | "array_prepend" | "array_push_front" | "list_contains" | "array_contains" | "list_has" | "array_has" | "contains" | "map_contains"
         || name is "list_position" | "array_position" | "list_indexof" | "array_indexof" | "element_at" | "map_extract" | "map_extract_value" | "list_extract" | "array_extract" | "list_element"
         || name.starts_with("iceblood_")
+}
+
+/// Whether `name` operates on the structure of nested values and keeps ENUMs inside them.
+priv fn keeps_nested_enums(name: str, args: Vec<exec.Ex>) -> bool {
+    name is "list_sort" | "array_sort" | "list_reverse_sort" | "array_reverse_sort" | "list_grade_up" | "array_grade_up" | "grade_up"
+        | "list_distinct" | "array_distinct" | "list_unique" | "array_unique"
+        | "list_has_any" | "array_has_any" | "list_has_all" | "array_has_all" | "&&" | "list_intersect" | "array_intersect"
+        | "list_concat" | "list_cat" | "array_concat" | "array_cat" | "list_slice" | "array_slice" | "list_reverse" | "array_reverse"
+        | "flatten" | "list_zip" | "array_zip" | "unpivot_list" | "list_aggregate" | "list_aggr" | "aggregate" | "array_aggregate" | "array_aggr"
+        | "struct_extract" | "struct_extract_at" | "struct_concat" | "struct_keys" | "struct_values"
+        | "struct_contains" | "struct_has" | "struct_position" | "struct_indexof" | "remap_struct"
+        | "union_tag" | "union_extract" | "map_keys" | "map_values" | "map_entries" | "map_concat"
+        | "array_length" | "list_length" | "cardinality"
+        || (name is "repeat" | "len" | "length" | "char_length" | "character_length") && args.len() > 0 && args[0].typ is .Nested(_)
 }
 
 /// The type of what a function gives, where that isn't the one that computes it. `t` is the type of the first argument.
@@ -630,8 +650,8 @@ priv fn zoned_clock(x: exec.Ex) -> exec.Ex fails { exec.Error } {
 priv fn enum_names(b: Binder, t: exec.Type) -> Vec<str> { if t is .Enum(k) { b.enums[k.to_u64()].clone() } else { [] } }
 
 /// The ENUM of `names`. Those of the same names are one type.
-priv fn enum_type(mut b: Binder, names: Vec<str>) -> exec.Type fails { exec.Error } {
-    if names.len() == 0 { fail wrong("an ENUM has at least one name") }
+priv fn enum_type(mut b: Binder, names: Vec<str>, bare: bool = false) -> exec.Type fails { exec.Error } {
+    if names.len() == 0 && !bare { fail wrong("an ENUM has its names in brackets") }
     let seen: Map<str, bool> = Map.new()
     for n in names {
         if seen.contains(n) { fail wrong("an ENUM has the name '$n' twice") }
@@ -660,6 +680,69 @@ priv fn enum_text(b: Binder, e: exec.Ex) -> exec.Ex {
     call_of(.Word(.NameAt), .Text, [joined_names(enum_names(b, e.typ)), e.clone()])
 }
 
+/// Whether `detail` is the SQL spelling of an ENUM in a [[tabular.Part]].
+priv fn is_enum_detail(detail: str) -> bool { detail.len() >= 6 && detail.starts_with("ENUM(") && detail.ends_with(")") }
+
+/// The member names written in `detail` (`ENUM('b', 'a')`), with doubled quotes unescaped.
+priv fn enum_names_of_detail(detail: str) -> Option<Vec<str>> {
+    if !is_enum_detail(detail) { return .None }
+    let inner: [u8] = std.bytes.of_str(detail[5..detail.len() - 1])
+    if inner.len() == 0 { return .Some([]) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < inner.len() {
+        while i < inner.len() && inner[i] == ' ' { i += 1 }
+        if i >= inner.len() || inner[i] != '\'' { return .None }
+        i += 1
+        let word: Vec<u8> = []
+        let closed: bool = false
+        while i < inner.len() {
+            if inner[i] == '\'' {
+                if i + 1 < inner.len() && inner[i + 1] == '\'' {
+                    word.push('\'')
+                    i += 2
+                    continue
+                }
+                i += 1
+                closed = true
+                break
+            }
+            word.push(inner[i])
+            i += 1
+        }
+        if !closed { return .None }
+        out.push(std.text.from_utf8_lossy(word))
+        while i < inner.len() && inner[i] == ' ' { i += 1 }
+        if i < inner.len() {
+            if inner[i] != ',' { return .None }
+            i += 1
+        }
+    }
+    .Some(move out)
+}
+
+/// Whether `t` is an ENUM or a nested type with an ENUM inside it.
+priv fn has_enums(b: Binder, t: exec.Type) -> bool {
+    if t is .Enum(_) { return true }
+    let .Nested(k) = t else { return false }
+    b.shapes[k.to_u64()].any(|p: tabular.Part| -> bool { p.form == .Value && is_enum_detail(p.detail) })
+}
+
+/// `e` with every ENUM (scalar or inside a nested value) turned into its text names.
+priv fn enums_as_text(mut b: Binder, e: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if e.typ is .Enum(_) { return enum_text(b, e) }
+    let .Nested(k) = e.typ else { return e.clone() }
+    let parts: Vec<tabular.Part> = b.shapes[k.to_u64()].clone()
+    let any: bool = false
+    for i in 0..parts.len() {
+        if parts[i].form != .Value || !is_enum_detail(parts[i].detail) { continue }
+        parts[i].typ = .Text
+        parts[i].detail = ""
+        any = true
+    }
+    if any { become(mut b, e, parts)? } else { e.clone() }
+}
+
 /// The text `e` as the ENUM `t`.
 priv fn enum_of(b: Binder, e: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
     let names: Vec<str> = enum_names(b, t)
@@ -684,71 +767,127 @@ priv fn without_enums(b: Binder, es: Vec<exec.Ex>) -> Vec<exec.Ex> {
 
 // ---- What the plan sees ----
 
+/// Whether `e` or any of its children changes under [[erased_ex]].
+priv fn ex_needs_erasing(e: exec.Ex, shapes: [u32]) -> bool {
+    if e.op == .Cast && is_free_in(e.args[0].typ, e.typ, shapes) { return true }
+    if e.op == .Const && (e.typ == .Bignum || e.w != 0) { return true }
+    if e.typ != erased_type(e.typ, shapes) { return true }
+    for a in e.args { if ex_needs_erasing(a, shapes) { return true } }
+    false
+}
+
 /// `e` with the types that registers have.
-priv fn erased_ex(e: exec.Ex) -> exec.Ex {
-    if e.op == .Cast && is_free(e.args[0].typ, e.typ) {
-        let out: exec.Ex = erased_ex(e.args[0])
+priv fn erased_ex(e: exec.Ex, shapes: [u32] = []) -> exec.Ex {
+    if !ex_needs_erasing(e, shapes) { return e.clone() }
+    if e.op == .Cast && is_free_in(e.args[0].typ, e.typ, shapes) {
+        let out: exec.Ex = erased_ex(e.args[0], shapes)
         // Lists and structs store types past 64 bits in two words, so the type has to say so.
-        if exec.is_wide_type(e.typ) && !exec.is_wide_type(out.typ) { out.typ = e.typ.kept() }
+        if exec.is_wide_type(e.typ) && !exec.is_wide_type(out.typ) { out.typ = erased_type(e.typ, shapes) }
         return out
     }
     let s: str = if e.op == .Const && e.typ == .Bignum { exec.show_bytes(.Blob, exec.bytes_of(.Bignum, e.s)) } else { e.s.clone() }
-    let out = exec.Ex { op: e.op, typ: e.typ.kept(), v: e.v, w: if e.op == .Const { 0 } else { e.w }, s: move s }
-    for a in e.args { out.args.push(erased_ex(a)) }
+    let out = exec.Ex { op: e.op, typ: erased_type(e.typ, shapes), v: e.v, w: if e.op == .Const { 0 } else { e.w }, s: move s }
+    for a in e.args { out.args.push(erased_ex(a, shapes)) }
     out
 }
 
-priv fn erased_all(es: Vec<exec.Ex>) -> Vec<exec.Ex> { [erased_ex(e) for e in es] }
+priv fn erased_all(es: Vec<exec.Ex>, shapes: [u32] = []) -> Vec<exec.Ex> { [erased_ex(e, shapes) for e in es] }
 
-/// `p` and all under it with the types that registers have.
-priv fn erased(p: Plan) -> Plan {
-    let q: Plan = p.over([erased(i) for i in p.inputs()])
-    match q {
-        .One | .Shared { .. } | .Stored { .. } | .Held { .. } | .Extension(_) | .Sort { .. } | .Set { .. } | .Recurse { .. } | .Secure { .. } => q.clone(),
-        .Rows { ids, rows } => Plan.Rows { ids: ids.clone(), rows: [erased_all(r) for r in rows] },
-        .Scan { table, ids, fields, filter, extra } => Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: erased_all(filter), extra: extra.clone() },
-        .Filter { input, all } => Plan.Filter { input: input.clone(), all: erased_all(all) },
-        .Cut { input, keys, limit, offset, percent } => Plan.Cut { input: input.clone(), keys: keys.clone(), limit: erased_ex(limit), offset: erased_ex(offset), percent: percent },
-        .Apply { input, scan, on, keep } => {
-            let x: exec.ExtensionScan = scan.clone()
-            x.args = erased_all(scan.args)
-            Plan.Apply { input: input.clone(), scan: move x, on: erased_all(on), keep: keep }
-        }
-        .Unnest { input, lists, ids, place, keep } => Plan.Unnest { input: input.clone(), lists: erased_all(lists), ids: ids.clone(), place: place, keep: keep },
-        .Project { input, items } => Plan.Project { input: input.clone(), items: [(id, erased_ex(e)) for (id, e) in items] },
-        .Window { input, calls } => {
-            let all: Vec<exec.WindowCall> = calls.clone()
-            // `fill` has to know where the values' own type ends.
-            for i in 0..all.len() { if all[i].kind != .Fill { all[i].typ = calls[i].typ.kept() } }
-            Plan.Window { input: input.clone(), calls: move all }
-        }
-        .Match { input, spec } => {
-            let m: exec.Matching = spec.clone()
-            for i in 0..m.tests.len() { m.tests[i] = erased_all(spec.tests[i]) }
-            for i in 0..m.later.len() { m.later[i] = erased_all(spec.later[i]) }
-            Plan.Match { input: input.clone(), spec: move m }
-        }
-        .Join { left, right, join } => {
-            let j: JoinInfo = join.clone()
-            j.on = erased_all(join.on)
-            Plan.Join { left: left.clone(), right: right.clone(), join: move j }
-        }
-        .Region { inner } => {
-            let r: Region = inner.clone()
-            r.all = erased_all(inner.all)
-            for i in 0..r.hung.len() { r.hung[i].join.on = erased_all(inner.hung[i].join.on) }
-            Plan.Region { inner: move r }
-        }
-        .Aggregate { input, agg } => {
-            let a: AggInfo = agg.clone()
-            for i in 0..a.keys.len() { a.keys[i].1 = erased_ex(agg.keys[i].1) }
-            for i in 0..a.aggs.len() {
-                a.aggs[i].arg = erased_all(agg.aggs[i].arg)
-                a.aggs[i].filter = erased_all(agg.aggs[i].filter)
+priv struct PlanErased {
+    priv shapes: Vec<u32>,
+}
+
+impl PlanTransform for PlanErased {
+    fn node(mut t: Self, p: Plan) -> Option<Plan> {
+        let child: Option<Plan> = transform_inputs(p, mut t)
+        match move child {
+            .Some(q) => {
+                let next: Option<Plan> = erased_node(q, t.shapes)
+                if next is .Some(_) { next } else { .Some(move q) }
             }
-            Plan.Aggregate { input: input.clone(), agg: move a }
+            .None => erased_node(p, t.shapes),
         }
     }
+}
+
+priv fn erased_node(q: Plan, shapes: [u32]) -> Option<Plan> {
+    match q {
+        .One | .Shared { .. } | .Stored { .. } | .Held { .. } | .Extension(_) | .Sort { .. } | .Set { .. } | .Recurse { .. } | .Secure { .. } => .None,
+        .Rows { ids, rows } => {
+            if !rows.any(|r: Vec<exec.Ex>| -> bool { r.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) }) { return .None }
+            .Some(Plan.Rows { ids: ids.clone(), rows: [erased_all(r, shapes) for r in rows] })
+        }
+        .Scan { table, ids, fields, filter, extra } => {
+            if !filter.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) { return .None }
+            .Some(Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: erased_all(filter, shapes), extra: extra.clone() })
+        }
+        .Filter { input, all } => {
+            if !all.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) { return .None }
+            .Some(Plan.Filter { input: input.clone(), all: erased_all(all, shapes) })
+        }
+        .Cut { input, keys, limit, offset, percent } => {
+            if !ex_needs_erasing(limit, shapes) && !ex_needs_erasing(offset, shapes) { return .None }
+            .Some(Plan.Cut { input: input.clone(), keys: keys.clone(), limit: erased_ex(limit, shapes), offset: erased_ex(offset, shapes), percent: percent })
+        }
+        .Apply { input, scan, on, keep } => {
+            if !scan.args.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) && !on.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) { return .None }
+            let x: exec.ExtensionScan = scan.clone()
+            x.args = erased_all(scan.args, shapes)
+            .Some(Plan.Apply { input: input.clone(), scan: move x, on: erased_all(on, shapes), keep: keep })
+        }
+        .Unnest { input, lists, ids, place, keep } => {
+            if !lists.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) { return .None }
+            .Some(Plan.Unnest { input: input.clone(), lists: erased_all(lists, shapes), ids: ids.clone(), place: place, keep: keep })
+        }
+        .Project { input, items } => {
+            if !items.any(|x: (u64, exec.Ex)| -> bool { ex_needs_erasing(x.1, shapes) }) { return .None }
+            .Some(Plan.Project { input: input.clone(), items: [(id, erased_ex(e, shapes)) for (id, e) in items] })
+        }
+        .Window { input, calls } => {
+            if !calls.any(|c: exec.WindowCall| -> bool { c.kind != .Fill && c.typ != erased_type(c.typ, shapes) }) { return .None }
+            let all: Vec<exec.WindowCall> = calls.clone()
+            // `fill` has to know where the values' own type ends.
+            for i in 0..all.len() { if all[i].kind != .Fill { all[i].typ = erased_type(calls[i].typ, shapes) } }
+            .Some(Plan.Window { input: input.clone(), calls: move all })
+        }
+        .Match { input, spec } => {
+            if !spec.tests.any(|r: Vec<exec.Ex>| -> bool { r.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) }) && !spec.later.any(|r: Vec<exec.Ex>| -> bool { r.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) }) { return .None }
+            let m: exec.Matching = spec.clone()
+            for i in 0..m.tests.len() { m.tests[i] = erased_all(spec.tests[i], shapes) }
+            for i in 0..m.later.len() { m.later[i] = erased_all(spec.later[i], shapes) }
+            .Some(Plan.Match { input: input.clone(), spec: move m })
+        }
+        .Join { left, right, join } => {
+            if !join.on.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) { return .None }
+            let j: JoinInfo = join.clone()
+            j.on = erased_all(join.on, shapes)
+            .Some(Plan.Join { left: left.clone(), right: right.clone(), join: move j })
+        }
+        .Region { inner } => {
+            if !inner.all.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) && !inner.hung.any(|h: Hung| -> bool { h.join.on.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) }) { return .None }
+            let r: Region = inner.clone()
+            r.all = erased_all(inner.all, shapes)
+            for i in 0..r.hung.len() { r.hung[i].join.on = erased_all(inner.hung[i].join.on, shapes) }
+            .Some(Plan.Region { inner: move r })
+        }
+        .Aggregate { input, agg } => {
+            let dirty: bool = agg.keys.any(|k: (u64, exec.Ex)| -> bool { ex_needs_erasing(k.1, shapes) }) || agg.aggs.any(|a: exec.Agg| -> bool { a.arg.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) || a.filter.any(|e: exec.Ex| -> bool { ex_needs_erasing(e, shapes) }) })
+            if !dirty { return .None }
+            let a: AggInfo = agg.clone()
+            for i in 0..a.keys.len() { a.keys[i].1 = erased_ex(agg.keys[i].1, shapes) }
+            for i in 0..a.aggs.len() {
+                a.aggs[i].arg = erased_all(agg.aggs[i].arg, shapes)
+                a.aggs[i].filter = erased_all(agg.aggs[i].filter, shapes)
+            }
+            .Some(Plan.Aggregate { input: input.clone(), agg: move a })
+        }
+    }
+}
+
+/// `p` and all under it with the types that registers have.
+priv fn erased(p: Plan, shapes: Vec<u32> = []) -> Plan {
+    let t = PlanErased { shapes: shapes.clone() }
+    t.node(p) ?? p.clone()
 }
 
 /// Whether a value of type `t` is in no form that an answer has, and goes out as text.
@@ -756,7 +895,7 @@ priv fn is_told(b: Binder, t: exec.Type) -> bool { t == .Vast && !b.native_resul
 
 /// `p` with columns that tell those of `ids` as text that no reader would understand, and the columns to give out. They
 /// are made below the last sort, as nothing above it keeps the order.
-priv fn told_apart(mut b: Binder, p: Plan, ids: Vec<u64>, mut columns: Vec<ColumnInfo>) -> (Plan, Vec<u64>) {
+priv fn told_apart(mut b: Binder, move p: Plan, ids: Vec<u64>) -> (Plan, Vec<u64>) {
     let out: Vec<u64> = ids.clone()
     let made: Vec<(u64, exec.Ex)> = []
     for i in 0..ids.len() {
@@ -767,11 +906,11 @@ priv fn told_apart(mut b: Binder, p: Plan, ids: Vec<u64>, mut columns: Vec<Colum
             told_inside(mut b, x, shape)
         } } else if t is .Enum(_) { .Some(enum_text(b, x)) } else if is_told(b, t) { .Some(kind_text(x)) } else { .None }
         let .Some(e) = y else { continue }
-        out[i] = columns.len()
-        columns.push(ColumnInfo { name: b.columns[ids[i]].name.clone(), typ: e.typ })
+        out[i] = b.columns.len()
+        b.columns.push(ColumnInfo { name: b.columns[ids[i]].name.clone(), typ: e.typ })
         made.push((out[i], e))
     }
-    if made.len() == 0 { return (p.clone(), move out) }
+    if made.len() == 0 { return (move p, move out) }
     (with_told(p, made, b.columns), move out)
 }
 
@@ -780,7 +919,7 @@ priv fn told_inside(mut b: Binder, x: exec.Ex, given: Vec<tabular.Part>) -> Opti
     let parts: Vec<tabular.Part> = given.clone()
     let any: bool = false
     for i in 0..parts.len() {
-        if !(part_kind(parts[i]) is .Some(t) && is_told(b, t)) || parts[i].form != .Value { continue }
+        if parts[i].form != .Value || !(part_kind_in(mut b, parts[i]) is .Some(t) && is_told(b, t)) { continue }
         parts[i].typ = .Text
         parts[i].detail = ""
         any = true
@@ -826,21 +965,33 @@ priv fn logical_type(t: tabular.Type) -> Option<exec.Type> {
     }
 }
 
+/// The type of a value that a part of a list, a map or a struct is, including ENUMs.
+priv fn part_kind_in(mut b: Binder, p: tabular.Part) -> Option<exec.Type> {
+    if is_enum_detail(p.detail) {
+        let .Some(names) = enum_names_of_detail(p.detail) else { return .None }
+        return (try enum_type(mut b, names, names.len() == 0)).ok()
+    }
+    part_kind(p)
+}
+
 /// The type of a value that a part of a list, a map or a struct is.
 priv fn part_kind(p: tabular.Part) -> Option<exec.Type> { if p.detail.len() > 0 && kind_named(p.detail) is .Some(t) { .Some(t) } else { logical_type(p.typ) } }
 
 /// The type with the name `name`, if registers have it as another.
 priv fn kind_named(name: str) -> Option<exec.Type> {
     if exec.collation_told(name) is .Some(bits) { return .Some(.Collated(bits)) }
-    for t in [exec.Type.Whole(.I8), .Whole(.I16), .Whole(.I32), .Whole(.I128), .Whole(.U8), .Whole(.U16), .Whole(.U32), .Whole(.U64), .Vast, .Bignum, .Single, .TimestampS, .TimestampMs, .TimeNs, .TimeTz, .Bit] { if t.name() == name { return .Some(t) } }
+    for t in [exec.Type.Whole(.I8), .Whole(.I16), .Whole(.I32), .Whole(.I128), .Whole(.U8), .Whole(.U16), .Whole(.U32), .Whole(.U64), .Vast, .Bignum, .Single, .TimestampS, .TimestampMs, .TimeNs, .TimeTz, .Bit, .RegClass, .RegType] { if t.name() == name { return .Some(t) } }
     .None
 }
 
 /// What the part of a list is called whose values are of type `t`, if not by what it is stored as.
 priv fn part_detail(t: exec.Type) -> str { if t is .Collated(bits) { exec.collated_detail(bits) } else if (is_kind(t) || t == .Bit) && !(t is .Enum(_)) { t.name() } else { "" } }
 
+/// Like [[part_detail]], also naming ENUMs from `b`.
+priv fn part_detail_of(b: Binder, t: exec.Type) -> str { if t is .Enum(_) { type_text(b, t) } else { part_detail(t) } }
+
 /// Whether a value of type `f` has to be worked out to be one of type `t`, both as they are inside a list.
-priv fn needs_care(f: exec.Type, t: exec.Type) -> bool { f != t && f != .Null && (is_kind(f) || is_kind(t) || f == .Bit || t == .Bit || f == .Text && t == .Interval) && !is_free(f, t) }
+priv fn needs_care(f: exec.Type, t: exec.Type) -> bool { f != t && f != .Null && (f is .Enum(_) || t is .Enum(_) || (is_kind(f) || is_kind(t) || f == .Bit || t == .Bit || f == .Text && t == .Interval) && !is_free(f, t)) }
 
 // ---- Text and JSON ----
 
@@ -857,12 +1008,29 @@ priv fn read_first(t: exec.Type) -> exec.Type {
 }
 
 /// The same for what is inside `parts`. JSON is read into whole numbers of up to 32 bits directly (`json`), text into 64 bits first.
-/// What becomes another whole number or an INTERVAL stays JSON, where `true` and `2.5` differ from the texts of them. Keys of maps are texts.
+/// What becomes another whole number, an INTERVAL or an ENUM stays JSON, where `true`, `1` and `2.5` differ from the texts of them. Keys of maps are texts.
 priv fn read_first_parts(parts: Vec<tabular.Part>, json: bool) -> Vec<tabular.Part> {
     let out: Vec<tabular.Part> = parts.clone()
     let keys: Vec<u64> = [i + 1 for i in 0..parts.len() if parts[i].form == .Map]
+    let union_members: Vec<u64> = []
+    if !json {
+        for i in 0..parts.len() {
+            if tabular.is_union(parts, i) { for k in tabular.parts_of(parts, i)[1..] { union_members.push(k) } }
+        }
+    }
     for i in 0..out.len() {
+        if out[i].form == .List { out[i].detail = "" }
         if out[i].form != .Value || out[i].typ.is_rich() { continue }
+        if is_enum_detail(out[i].detail) {
+            if json && !keys.contains(i) {
+                out[i].typ = .Json
+                out[i].detail = ""
+            } else if json || !union_members.contains(i) {
+                out[i].typ = .Text
+                out[i].detail = ""
+            }
+            continue
+        }
         let .Some(t) = part_kind(out[i]) else { continue }
         if json && t is .Whole(_) | .Vast | .Interval && read_first(t) == .Text && !keys.contains(i) {
             out[i].typ = .Json
@@ -917,6 +1085,7 @@ priv fn json_became(mut b: Binder, e: exec.Ex, t: exec.Type, parts: Vec<tabular.
     let made: exec.Ex = if told { exec.Ex.null(t) } else if parts.len() > 0 { become(mut b, taken, parts)? } else { cast_any(mut b, taken, t)? }
     for (holds, value) in marks { made = choose([holds.clone(), value.clone(), move made])? }
     if more.len() == 0 && t == .Interval { made = in_sql(mut b, ["j", "made"], [e.clone(), move made], "case when json_type(j) in ('DOUBLE', 'BIGINT', 'UBIGINT', 'HUGEINT') then error('a number in JSON can''t become an INTERVAL')::interval else made end")? }
+    if more.len() == 0 && t is .Enum(_) { made = in_sql(mut b, ["j", "made"], [e.clone(), move made], "case when j is null or json_type(j) in ('VARCHAR', 'NULL') then made else error('only JSON text can become an ENUM')::${type_text(b, t)} end")? }
     if mild { tried(made, taken) } else { move made }
 }
 
@@ -930,7 +1099,7 @@ priv fn after_aggregate(kind: exec.AggKind, t: exec.Type, e: exec.Ex) -> exec.Ex
 }
 
 /// The type of aggregate `kind` over values of type `t`, and `arg` as the type that it is worked out from.
-priv fn aggregate_kind(b: Binder, kind: exec.AggKind, arg: exec.Ex) -> (exec.Ex, Option<exec.Type>) fails { exec.Error } {
+priv fn aggregate_kind(mut b: Binder, kind: exec.AggKind, arg: exec.Ex) -> (exec.Ex, Option<exec.Type>) fails { exec.Error } {
     let t: exec.Type = arg.typ
     match kind {
         .Count | .AboutDistinct => (enum_text(b, arg), .None),
@@ -941,13 +1110,13 @@ priv fn aggregate_kind(b: Binder, kind: exec.AggKind, arg: exec.Ex) -> (exec.Ex,
         .BitAnd | .BitOr | .BitXor if t == .Vast => (vast_bits(arg), .Some(.Whole(.I128))),
         .BitAnd | .BitOr | .BitXor if t.is_whole() => (unmarked(arg.clone()), .Some(t)),
         .Sum if t == .Bool => (cast(arg.clone(), .Int)?, .Some(.Whole(.I128))),
-        .Sum if t.is_whole() => (plain(b, arg)?, .Some(.Whole(.I128))),
+        .Sum if t.is_whole() => (plain(mut b, arg)?, .Some(.Whole(.I128))),
         // That of the times in UTC.
         .Avg if t == .TimeTz => (made(moment(.ZonedClock, .Time, [made(moment(.ZonedAs, t, [arg.clone(), exec.Ex.int(0)]))])), .None),
         .Avg if t == .TimeNs => (moment(.Same, .Time, [arg.clone()]), .Some(t)),
         // The estimate goes to the nearest value of the argument's type, which for these has more than 64 bits.
         .Near(_) if t is .Whole(.I128 | .U64) => (named(arg.clone(), t.kept()), .Some(.Whole(.I128))),
-        .Near(_) => (plain(b, arg)?, if t.is_whole() || t.is_real() { .Some(t) } else { .None }),
-        _ => (plain(b, arg)?, .None),
+        .Near(_) => (plain(mut b, arg)?, if t.is_whole() || t.is_real() { .Some(t) } else { .None }),
+        _ => (plain(mut b, arg)?, .None),
     }
 }

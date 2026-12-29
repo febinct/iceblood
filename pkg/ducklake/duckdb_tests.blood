@@ -1,0 +1,128 @@
+/// Unit tests for the pure-Blood DuckDB single-file storage and WAL reader.
+namespace ducklake
+
+priv fn refusal(move file: Vec<u8>) -> Option<Bad> {
+    let _ = parse_duck_file(move file) catch { e => return .Some(move e) }
+    .None
+}
+
+test "DuckDB checksum, header magic, and corruption rejection" {
+    assert !is_duckdb_bytes([0, 1, 2, 3])
+    let hdr: Vec<u8> = [0 for _ in 0..16u64]
+    hdr[8] = 'D'; hdr[9] = 'U'; hdr[10] = 'C'; hdr[11] = 'K'
+    assert is_duckdb_bytes(hdr)
+    // Deterministic checksum covering full 8-byte words and 0..7 byte remainders.
+    let s1: u64 = duck_checksum([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    let s2: u64 = duck_checksum([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12])
+    assert s1 != s2
+    // Truncated or corrupted files are rejected cleanly.
+    assert refusal([]) is .Some(.Corrupt { .. })
+    // Encrypted DuckDB database flag (flags0 bit 0) is rejected as unsupported.
+    let enc: Vec<u8> = [0 for _ in 0..DUCK_DATA_START]
+    enc[8] = 'D'; enc[9] = 'U'; enc[10] = 'C'; enc[11] = 'K'
+    enc[20] = 1
+    assert refusal(move enc) is .Some(.Unsupported { .. })
+}
+
+test "DuckDB LEB128, bit-unpacking, RLE, and formatting helpers" {
+    // Unsigned + signed LEB128
+    let d = DuckDeser { data: [0x80, 0x01, 0x7f, 0x80, 0x7f] }
+    assert dd_uleb(mut d)? == 128
+    assert dd_sleb(mut d, 64)? == -1
+    assert dd_sleb(mut d, 64)? == -128
+    // 32-element bit-unpacking at width 3
+    let packed: Vec<u8> = [0 for _ in 0..12u64]
+    // Element 0 = 5 (101b), element 1 = 3 (011b) => low byte = 5 | (3 << 3) = 29
+    packed[0] = 29
+    let vals: Vec<u64> = duck_unpack_u64(packed, 2, 3)?
+    assert vals == [5, 3]
+    // Physical value formatting
+    assert format_i128(0, 0) == "0"
+    assert format_i128(0xffff_ffff_ffff_fffbu64, -1) == "-5"
+    assert format_decimal128(1234, 0, 2) == "12.34"
+    assert format_decimal128(0xffff_ffff_ffff_ff9du64, -1, 2) == "-0.99"
+    assert format_duck_date(0) == "1970-01-01"
+    assert format_duck_date(19_782) == "2024-02-29"
+    assert format_duck_date(2_147_483_647) == "infinity"
+    assert format_duck_ts_us(0, true) == "1970-01-01 00:00:00+00"
+    assert format_duck_interval(2, 3, 4_500_000) == "2 months 3 days 00:00:04.500000"
+    assert format_uuid_u128(0x0123_4567_89ab_cdefu64, 0x0123_4567_89ab_cdefu64) == "01234567-89ab-cdef-0123-456789abcdef"
+}
+
+test "DuckDB nested blob formatting, variant transcoding, and error rejection" {
+    assert format_nested_blob([0, 255]) == "'\\\\x00\\\\xFF'"
+    assert (try open_duckdb([], [], [])) is .Err(.Corrupt { .. })
+    // Variant transcoding: OBJECT { "a": 42, "b": [true, null] }
+    // data layout:
+    //   off 0: OBJECT (cnt=2, cidx=0) -> [2, 0]
+    //   off 2: INT32 (42) -> [42, 0, 0, 0]
+    //   off 6: ARRAY (cnt=2, cidx=2) -> [2, 2]
+    let vdata: Vec<u8> = [2, 0, 42, 0, 0, 0, 2, 2]
+    let cell: Cell = encode_duck_variant_row(
+        ["a", "b"],
+        [0, 1, 0, 0],
+        [1, 2, 3, 4],
+        [29, 5, 30, 1, 0],
+        [0, 2, 6, 0, 0],
+        vdata,
+    )?
+    assert cell is .Blob(_)
+    // Truncated ALP / ALPRD / bitpacking / roaring segments fail cleanly.
+    let sink: Vec<u8> = []
+    assert (try decode_alp([1, 2], 1, false, mut sink)) is .Err(.Corrupt { .. })
+    assert (try decode_alprd([1, 2], 1, false, mut sink)) is .Err(.Corrupt { .. })
+    assert (try decode_bitpacking([1, 2], 1, 8, 2048, mut sink)) is .Err(.Corrupt { .. })
+    let vsink: Vec<bool> = []
+    assert (try decode_roaring_validity([1, 2], 1, mut vsink)) is .Err(.Corrupt { .. })
+}
+
+
+priv fn small_file(block: u64) -> DuckFile {
+    DuckFile { bytes: [], version: 64, iteration: 1, meta_block: DUCK_INVALID_PTR, block_count: 0, block_alloc_size: block, vector_size: 2048, ser_compat: 1, taken: std.sync.Atomic.new(0u64), most: 100 }
+}
+
+test "the parts of a metadata block follow from the block's size" {
+    assert duck_meta_stride(small_file(262_144)) == 4088
+    assert duck_meta_stride(small_file(32_768)) == 504
+    assert duck_meta_stride(small_file(16_384)) == 248
+}
+
+test "counts that a file can't hold are refused before they are decoded" {
+    let f: DuckFile = small_file(262_144)
+    duck_take(f, 60)?
+    duck_take_text(f, 80)?
+    assert (try duck_take(f, 30)) is .Err(.Corrupt { .. })
+    assert (try duck_take(small_file(262_144), std.u64.MAX)) is .Err(.Corrupt { .. })
+    let d: DuckDeser = duck_deser(small_file(262_144), [])
+    dd_take(mut d, 100)?
+    assert (try dd_take(mut d, 1)) is .Err(.Corrupt { .. })
+    for _ in 0..DUCK_MOST_DEPTH { dd_deeper(mut d)? }
+    assert (try dd_deeper(mut d)) is .Err(.Corrupt { .. })
+}
+
+test "a variant's values that hold one another are refused" {
+    // An array of two that are both the array itself, and one of two that are the same number.
+    assert (try encode_duck_variant_row([], [0, 0], [0, 0], [30], [0], [2, 0])) is .Err(.Corrupt { .. })
+    assert (try encode_duck_variant_row([], [0, 0], [1, 1], [30, 1], [0, 2], [2, 0])) is .Err(.Corrupt { .. })
+}
+
+test "timestamps at the ends of their range have a text" {
+    for us in [std.i64.MIN, std.i64.MIN + 2, -1, 1, std.i64.MAX - 1] {
+        assert format_duck_ts_us(us, false).len() > 0
+        assert format_duck_ts_ns(us).len() > 0
+        assert format_duck_interval(0, 0, us).len() > 0
+    }
+    assert format_duck_ts_us(-1, false) == "1969-12-31 23:59:59.999999"
+    assert format_duck_ts_us(-86_400_000_000, false) == "1969-12-31 00:00:00"
+}
+
+test "runs in a roaring container are of nulls" {
+    // One container of 10 values: its type is a run (2) that is inverted (1), with one run of 4 values from the third on.
+    let seg: Vec<u8> = [4, 0, 0, 0, 0, 0, 0, 0, 2, 0, 3, 0]
+    seg.push_bytes([3u8, 0, 0, 0, 0, 0, 0, 0])
+    seg.push_bytes([1u8])
+    for _ in 0..27 { seg.push(0) }
+    let valid: Vec<bool> = []
+    decode_roaring_validity(seg, 10, mut valid)?
+    assert valid == [true, true, false, false, false, false, true, true, true, true]
+}

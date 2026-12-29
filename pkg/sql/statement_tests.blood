@@ -59,7 +59,8 @@ test "indexes" {
     if parse_statement("drop index a.words")?.0 is .DropIndex { name, space, table, .. } { assert name == "words" && space == ["a"] && table.len() == 0 } else { assert false }
     assert (try parse_statement("create or replace index on docs using text (s)")) is .Err(_)
     if parse_statement("create index concurrently if not exists k on t using btree (a, \"B\" desc)")?.0 is .CreateIndex { make } { assert make.name == "k" && make.absent && make.method == "lookup" && make.columns == ["a", "B"] } else { assert false }
-    for bad in ["create index k on t (a + 1)", "create index k on t ((a))", "create index k on t (a) where a > 1", "create index k on t ()"] { assert (try parse_statement(bad)) is .Err(_) }
+    if parse_statement("create index k on t (lower(a) desc, b)")?.0 is .CreateIndex { make } { assert make.columns.len() == 0 && make.items.len() == 2 && make.items[0].written == "lower(a)" && make.items[1].written == "\"b\"" } else { assert false }
+    for bad in ["create index k on t (a + ?)", "create index k on t ((a)", "create index k on t (a) where a > 1", "create index k on t ()"] { assert (try parse_statement(bad)) is .Err(_) }
 }
 
 test "copies to files, and from them as inserts" {
@@ -175,3 +176,43 @@ test "secure views accept all modifier orders and reject non-views" {
     }
 }
 
+test "insert overwrite accepts optional table/into, keeps overwrite unreserved, and refuses forbidden clauses" {
+    let cases: Vec<(str, Vec<str>, Vec<str>, bool)> = [
+        ("insert overwrite t select 1", ["t"], [], false),
+        ("insert overwrite into t select 1", ["t"], [], false),
+        ("insert overwrite table t select 1", ["t"], [], false),
+        ("insert overwrite \"table\" select 1", ["table"], [], false),
+        ("insert overwrite \"into\" select 1", ["into"], [], false),
+        ("insert overwrite table \"table\" (a, b) by name select 1, 2", ["table"], ["a", "b"], true),
+        ("insert overwrite into \"into\" by position select 1", ["into"], [], false),
+        ("insert overwrite overwrite (overwrite) values (1)", ["overwrite"], ["overwrite"], false),
+        ("insert overwrite s.t.branch_dev select 1", ["s", "t", "branch_dev"], [], false),
+    ]
+    for (text, want_name, want_cols, want_by_name) in cases {
+        let .Insert { name, columns, by_name, overwrite, .. } = parse_statement(text)?.0 else { assert false; return }
+        assert overwrite && name == want_name && columns == want_cols && by_name == want_by_name
+    }
+    let .Insert { overwrite, .. } = parse_statement("insert into t select 1")?.0 else { assert false; return }
+    assert !overwrite
+    assert parse_statement("with c as (select 1) insert overwrite t select * from c returning *")?.0 is .Change { of: .Insert { overwrite: true, .. }, .. }
+    assert parse_statement("explain insert overwrite t select 1")?.0 is .Explain { of: .Insert { overwrite: true, .. }, .. }
+    assert parse_statement("prepare p as insert overwrite t values ($1)")?.0 is .Keep { keep: .Prepare { .. } }
+    assert parse_statement("select overwrite from overwrite where overwrite = 1")?.0 is .Query { .. }
+    let f: Filling = Filling.new(Kept {}, [Expr.Number { text: "42" }])
+    let filled: Statement = f.statement(parse_statement("insert overwrite t values ($1)")?.0)?
+    assert filled is .Insert { overwrite: true, .. }
+    for bad in [
+        "insert overwrite t default values",
+        "insert overwrite t values (1) on conflict do nothing",
+        "insert overwrite t values (1) on conflict (a) do update set a = 2",
+        "insert or replace overwrite t values (1)",
+        "insert or ignore overwrite t values (1)",
+        "insert overwrite or replace t values (1)",
+        "insert overwrite or ignore t values (1)",
+        "insert overwrite t partition (d = '2026-01-01') select 1",
+        "insert overwrite table t (a) partition (d = '2026-01-01') select 1",
+        "insert overwrite t by name partition (d = '2026-01-01') select 1",
+    ] {
+        assert (try parse_statement(bad)) is .Err(_)
+    }
+}

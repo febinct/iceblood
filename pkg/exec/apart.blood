@@ -238,11 +238,15 @@ pub fn Context.merge_saved(cx: Context, p: Prog, ws: Vec<Worker>, j: MergeJob, s
     // Distinct values need the number of every group first. Otherwise each part goes once it is merged, and the next one is
     // read into the memory that it had, which the processor's caches still hold.
     let whole: bool = specs.any(|s: StateSpec| -> bool { s.distinct })
-    let out: Merging = Merging.new(specs, nk, set)
+    let reals: u64 = 0
+    for w in ws { for s in w.saved { if s.piece == j.piece && s.meets(j.share, j.shares) { reals |= s.active } } }
+    let out: Merging = Merging.new(specs, nk, set, reals)
     if set is .None {
         let n: u64 = 0
         for w in ws { for s in w.saved { if s.piece == j.piece { n += s.n } } }
         out.groups.presize(n / j.shares / 2)
+        // Most texts are new where so many groups had to be written that each piece has thousands, and the slots take less than the texts did.
+        for k in 0..nk { if p.meta[p.outs[k].to_u64()].typ.is_bytes() { own[k].presize(n / j.shares) } }
     }
     let (parts, numbers): (Vec<Part>, Vec<u32>) = ([], [])
     for w in ws {
@@ -255,7 +259,7 @@ pub fn Context.merge_saved(cx: Context, p: Prog, ws: Vec<Worker>, j: MergeJob, s
         }
     }
     // The values are of this pass alone as they were read.
-    let x: Part = if whole { merge_parts(parts, 0, specs, nk, -1, set, [], own, false, 0, 1, true) } else {
+    let x: Part = if whole { merge_parts(parts, 0, specs, nk, -1, set, [], own, false, 0, 1, true, .None, .None, reals) } else {
         for s in mut out.states { s.grow(out.groups.n) }
         out.finish()
     }
@@ -332,7 +336,7 @@ pub fn Context.join_apart(cx: Context, p: Pipeline) -> Option<u64> {
     for i in 0..p.steps.len() {
         let .Join { join } = p.steps[i] else { continue }
         let need: u64 = cx.size(join.build) + cx.rows(join.build) * INDEX_BYTES
-        if join.probe.len() > 0 && !join.null_aware && cx.disk.pinned != .Some(join.build) && cx.too_large(join.build) {
+        if join.keys.probe.len() > 0 && join.nulls != .In && cx.disk.pinned != .Some(join.build) && cx.too_large(join.build) {
             if taken + need > most { return .Some(i) }
             if largest is .Some((size, _)) { if need > size { largest = .Some((need, i)) } } else { largest = .Some((need, i)) }
         }
@@ -413,7 +417,7 @@ priv fn Context.to_come(cx: Context, p: Pipeline, mut seen: Vec<u64>) -> Option<
         if seen.contains(store) { continue }
         seen.push(store)
         if cx.on_disk(join.build) { out += cx.size(join.build) }
-        if join.probe.len() > 0 && !cx.indexes.any(|x: Index| -> bool { x.store == store }) { out += cx.rows(join.build) * INDEX_BYTES }
+        if join.keys.probe.len() > 0 && !cx.indexes.any(|x: Index| -> bool { x.store == store }) { out += cx.rows(join.build) * INDEX_BYTES }
     }
     .Some(out)
 }
@@ -439,7 +443,7 @@ priv fn read_after(p: Pipeline, from: u64) -> Vec<u64> {
             .Filter { all } => { for e in all { note_columns(e, mut out) } }
             .Compute { items } => { for (_, e) in items { note_columns(e, mut out) } }
             .Join { join } => {
-                for e in join.probe { note_columns(e, mut out) }
+                for e in join.keys.probe { note_columns(e, mut out) }
                 for e in join.residual { note_columns(e, mut out) }
                 if join.nearest is .Some(x) { note_columns(x.probe, mut out) }
             }
@@ -503,11 +507,11 @@ pub fn Context.split_build(mut cx: Context, p: Pipeline, i: u64) -> (Vec<u64>, V
     let store: u64 = cx.tables[join.build].store
     let whole: bool = !cx.on_disk(join.build) && !cx.tables[join.build].ids.contains(NO_NAME) && cx.tables[join.build].ids.len() == cx.stores[store].cols.len()
     let bytes: u64 = cx.size(join.build) + cx.rows(join.build) * INDEX_BYTES
-    if cx.early_pieces(join.build, join.built, bytes) is .Some(x) { return x }
-    let every: Vec<u64> = [k for k in 0..join.built.len()]
+    if cx.early_pieces(join.build, join.keys.built, bytes) is .Some(x) { return x }
+    let every: Vec<u64> = [k for k in 0..join.keys.built.len()]
     // Rows that other tables name differently are written as they are first.
     if !whole { cx.evict(join.build)? }
-    let out: Vec<u64> = cx.split(join.build, join.built, cx.pieces(bytes), 0)?
+    let out: Vec<u64> = cx.split(join.build, join.keys.built, cx.pieces(bytes), 0)?
     if whole {
         // What reads the table later finds it in the pieces' files.
         let chunks: Vec<Chunk> = []
@@ -550,11 +554,11 @@ pub fn Context.before_join(cx: Context, p: Pipeline, i: u64, pieces: u64, by: Ve
     let ids: Vec<u64> = both(read_after(p, i), cx.columns_before(p, i))
     let items: Vec<(u64, Ex)> = []
     let cols: Vec<u64> = []
-    for k in 0..join.probe.len() {
-        let to: Type = cx.type_of(join.build, join.built[k])?
+    for k in 0..join.keys.probe.len() {
+        let to: Type = cx.type_of(join.build, join.keys.built[k])?
         // A key with more digits than the other side has room for matches nothing, and is no error.
         if to is .Decimal { scale, .. } { to = .Decimal { precision: 38, scale: scale } }
-        let e: Ex = join.probe[k].clone()
+        let e: Ex = join.keys.probe[k].clone()
         // As the join would convert it, since equal keys must go to equal pieces.
         let same: bool = to == e.typ || (!to.is_bytes() && !e.typ.is_bytes() && (to == .Double) == (e.typ == .Double) && to.scale() == e.typ.scale())
         items.push((KEY_ID + k, if same { move e } else { Ex.call1(.Cast, to, move e) }))
@@ -568,14 +572,14 @@ pub fn Context.before_join(cx: Context, p: Pipeline, i: u64, pieces: u64, by: Ve
 /// Whether rows of one group always have the same keys of the join, and so come from one piece, whichever of the keys it is
 /// split by. Keys that are no more than a column decide that, or one that is only converted.
 priv fn holds_groups(join: Join, keys: Vec<u64>) -> bool {
-    for i in 0..join.probe.len() {
-        let e: view Ex = join.probe[i]
+    for i in 0..join.keys.probe.len() {
+        let e: view Ex = join.keys.probe[i]
         let of: view Ex = if e.op == .Cast && e.args.len() == 1 { e.args[0] } else { e }
         // Rows without a match have nulls for all of the build side's columns.
-        let built: bool = !(join.kind is .Left) && keys.contains(join.built[i])
+        let built: bool = !(join.kind is .Left) && keys.contains(join.keys.built[i])
         if !(of.op == .Col && keys.contains(of.v.to_u64())) && !built { return false }
     }
-    join.probe.len() > 0
+    join.keys.probe.len() > 0
 }
 
 /// How the end of a pipeline is worked out from pieces of join `i`: the end for each piece, and the one over what those
@@ -646,8 +650,8 @@ pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>
         if mine.len() > 0 { shared = shared || cx.stores[cx.tables[join.build].store].chunks.any(|k: Chunk| -> bool { k.path == mine[0].path && k.held == mine[0].held }) }
     }
     let keys: Vec<u64> = []
-    for q in 0..join.probe.len() { keys.push(KEY_ID + q) }
-    let old: Vec<u64> = cx.refine(mut builds, join.built, mut probes, keys, false, whole)?
+    for q in 0..join.keys.probe.len() { keys.push(KEY_ID + q) }
+    let old: Vec<u64> = cx.refine(mut builds, join.keys.built, mut probes, keys, false, whole)?
     let (steps, finish, last, whole_end) = cx.piece_plan(p, i, outlet is .Some(_))
     // Rows that are only collected are cut at once. Groups never are.
     let at_once: bool = whole_end && last is .None
@@ -663,8 +667,8 @@ pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>
         if made.len() > 0 && cx.rows(probes[k]) == 0 && (cx.rows(builds[k]) == 0 || !swapped) { continue }
         cx.load_loosely(builds[k])?
         let probe: Vec<Ex> = []
-        for q in 0..join.probe.len() { probe.push(Ex.col(KEY_ID + q, cx.type_of(probes[k], KEY_ID + q)?)) }
-        let mine: Vec<Step> = [.Join { join: Join { build: builds[k], probe: move probe, ..join.clone() } }]
+        for q in 0..join.keys.probe.len() { probe.push(Ex.col(KEY_ID + q, cx.type_of(probes[k], KEY_ID + q)?)) }
+        let mine: Vec<Step> = [.Join { join: Join { build: builds[k], keys: JoinKeys.new(move probe, join.keys.built.clone())?, ..join.clone() } }]
         mine.append_cloned(steps)
         cx.disk.pinned = .Some(builds[k])
         made.push(run_cut(mut cx, Pipeline { source: .Table { table: probes[k] }, steps: move mine, finish: finish.clone() }, each, flags)?)
@@ -767,19 +771,29 @@ pub fn Context.key_ranges(mut cx: Context, table: u64, key: SortKey) -> Vec<u64>
     let want: Vec<bool> = Vec.filled<bool>(cx.stores[store].cols.len(), false)
     want[col] = true
     // Some rows of some stretches tell roughly how the key is spread.
-    let words: Vec<i64> = []
+    let some: Vec<(Rows, Vec<parquet.StrTable>)> = []
     let chunks: u64 = cx.stores[store].chunks.len()
     let step: u64 = std.num.max(chunks / 32, 1)
     let i: u64 = 0
     while i < chunks {
         let (r, names) = read_chunk(cx.disk, cx.stores[store].chunks[i], .Some(want))?
-        let t: Option<view parquet.StrTable> = if r.cols[col].typ.is_bytes() { .Some(names[col]) } else { .None }
-        let j: u64 = 0
-        while j < r.n {
-            if r.cols[col].has(j) { words.push(sort_word(r.cols[col], j, t, key.descending)) }
-            j += 61
+        let seen: Col = r.cols[col].take_rows([(j * 61).to_u32() for j in 0..(r.n + 60) / 61])
+        let mine: Vec<parquet.StrTable> = []
+        if seen.typ.is_bytes() {
+            let few: parquet.StrTable = parquet.StrTable.new()
+            for j in 0..seen.vals.len() { if seen.has(j) { seen.vals[j] = few.intern(names[col].at(seen.vals[j].to_u64())).to_i64() } }
+            mine.push(move few)
         }
+        some.push((Rows { n: seen.vals.len(), cols: [move seen] }, move mine))
         i += step
+    }
+    let texts: Vec<Vec<u8>> = []
+    for (r, names) in some { if names.len() > 0 { for j in 0..names[0].len() { texts.push(names[0].at(j).to_vec()) } } }
+    let start: TextStart = TextStart.of(move texts)
+    let words: Vec<i64> = []
+    for (r, names) in some {
+        let t: Option<view parquet.StrTable> = if names.len() > 0 { .Some(names[0]) } else { .None }
+        for j in 0..r.n { if r.cols[0].has(j) { words.push(sort_word(r.cols[0], j, t, key.descending, start)) } }
     }
     words.sort()
     let whole: u64 = cx.size(table)
@@ -792,7 +806,7 @@ pub fn Context.key_ranges(mut cx: Context, table: u64, key: SortKey) -> Vec<u64>
     }
     let at: u64 = 0
     while ids[at] != key.id { at += 1 }
-    run_split(mut cx, Pipeline { source: .Table { table: table }, steps: [], finish: .Collect { ids: move ids } }, .Range { col: at, key: key.clone(), bounds: move bounds })?
+    run_split(mut cx, Pipeline { source: .Table { table: table }, steps: [], finish: .Collect { ids: move ids } }, .Range { col: at, key: key.clone(), bounds: move bounds, start: start })?
 }
 
 /// Sorts a table on disk: its rows are split into ranges by the first key, and each is sorted alone.
@@ -878,7 +892,8 @@ pub fn Context.window_apart(mut cx: Context, table: u64, calls: Vec<WindowCall>)
         if calls[i].partition.len() == 0 {
             // One partition has every row.
             let gone: Vec<u64> = []
-            now = cx.window_piece(now, cx.by_ranges(now, mine)?, mut gone)?
+            let last: Option<Vec<u64>> = if mine.len() == calls.len() { cx.asked.clone() } else { .None }
+            now = cx.window_piece(now, cx.by_ranges(now, mine)?, mut gone, last)?
             for t in gone { cx.discard(t) }
             continue
         }
@@ -892,8 +907,10 @@ pub fn Context.window_apart(mut cx: Context, table: u64, calls: Vec<WindowCall>)
             if cx.rows(t) == 0 && made.len() > 0 { continue }
             // A piece of a single partition may be as large as ever.
             let one: u64 = cx.window_piece(t, lists, mut old)?
+            let same: bool = cx.tables[one].store == cx.tables[t].store
+            if mine.len() == calls.len() && cx.asked is .Some(read) { one = cx.with_only(one, read.clone()) }
             // Rows in another order are a copy. What is still on disk may share a file with pieces to come.
-            if cx.tables[one].store != cx.tables[t].store { if cx.on_disk(t) { old.push(t) } else { cx.discard(t) } }
+            if !same { if cx.on_disk(t) { old.push(t) } else { cx.discard(t) } }
             made.push(one)
             cx.ease(made)?
         }

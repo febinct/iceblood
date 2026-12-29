@@ -33,6 +33,88 @@ priv const BARE_NS: u64 = 1_000_000_000
 /// The most chunks to remember for that.
 priv const MOST_BARE: u64 = 65_536
 
+/// Shared table in `/dev/shm` recording which engine last asked for a chunk, and whether another did within [[ASKED_WINDOW_S]].
+priv const ASKED_FILE: str = "asked"
+priv const ASKED_SLOTS: u64 = 16_384
+priv const ASKED_SHARED: u64 = 1u64 << 63
+priv const ASKED_WINDOW_S: u64 = 60
+priv const ASKED_REFRESH_S: u64 = 15
+/// How often to re-read `count` and `more` once shared memory is known to have no room for pages.
+priv const FULL_HEAR_NS: u64 = 500_000_000
+/// How often a process reading shared pages refreshes `count` to detect evictions by other engines.
+priv const HEAR_EVICTS_NS: u64 = 100_000_000
+
+priv struct Asked {
+    priv id: u32,
+    priv files: Vec<Shared<std.os.Fd>>,
+    priv heard: u64,
+}
+
+priv fn new_asked() -> Asked { Asked { id: 0, files: Vec.new_linear<Shared<std.os.Fd>>(), heard: 0 } }
+
+priv fn close_asked(move a: Asked) needs { std.sys.Fs } {
+    let Asked { files, .. } = move a
+    files.drain_with(|move f: Shared<std.os.Fd>| { release_file(move f) })
+}
+
+/// Computes the next `asked` slot for engine `id` at wall second `now_s`: `(wanted_by_others, next_entry, should_write)`.
+priv fn next_asked(entry: u64, id: u32, now_s: u64) -> (bool, u64, bool) {
+    let old_id: u32 = (entry & 0xffff_ffff).to_u32()
+    let old_s: u64 = (entry >> 32) & 0x7fff_ffff
+    let was_shared: bool = (entry & ASKED_SHARED) != 0
+    let age: u64 = if now_s >= old_s { now_s - old_s } else { 0 }
+    let fresh: bool = old_id != 0 && age <= ASKED_WINDOW_S
+    let stamp: u64 = ((now_s & 0x7fff_ffff) << 32) | id.to_u64()
+    if !fresh { return (false, stamp, true) }
+    if was_shared { return (true, ASKED_SHARED | stamp, age >= ASKED_REFRESH_S) }
+    if old_id != id { return (true, ASKED_SHARED | stamp, true) }
+    (false, stamp, age >= ASKED_REFRESH_S)
+}
+
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() & 0x7fff_ffff }
+}
+
+priv fn chunk_slot(salt: str, keyed: str, chunk: u64) -> u64 {
+    std.hash.xxh64(std.bytes.of_str("$salt\n$keyed\0$chunk"), 0) % ASKED_SLOTS
+}
+
+/// Opens `$dir/asked` lazily and returns `(id, fd)` for this cache.
+priv fn Cache.asked_file(c: Cache) -> Option<(u32, Shared<std.os.Fd>)> needs { std.sys.Fs } {
+    let dir: str = c.disk[0].dir
+    c.asked.with(|mut a: Asked| -> Option<(u32, Shared<std.os.Fd>)> {
+        if a.id == 0 {
+            let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+            let h: u64 = std.hash.xxh64(std.bytes.of_str("$pid $nonce"), 0)
+            a.id = (h & 0xffff_ffff).to_u32() | 1
+        }
+        if a.files.len_linear() == 0 {
+            let fd: std.os.Fd = std.sys.Fs.open("$dir/$ASKED_FILE", .ReadWriteCreate) catch { std.sys.IoError { .. } => return .None }
+            a.files.push_linear(Shared.new<std.os.Fd>(move fd))
+        }
+        .Some((a.id, a.files[0].share()))
+    })
+}
+
+/// Records that this process asked for `(keyed, chunk)` and returns whether another process has also asked for it lately.
+priv fn Cache.note_chunk(c: Cache, keyed: str, chunk: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((id, file)) = c.asked_file() else { return false }
+    let slot: u64 = chunk_slot(c.disk[0].salt, keyed, chunk)
+    let off: u64 = slot * 8
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: u64 = file.with(|fd: std.os.Fd| -> u64 { std.sys.Fs.read_at(fd, off, 8, mut b) catch { std.sys.IoError { .. } => 0 } })
+    let entry: u64 = if got == 8 { std.bytes.load_u64_le(b.view_of(), 0) } else { 0 }
+    let (wanted, next, write): (bool, u64, bool) = next_asked(entry, id, wall_seconds())
+    if write {
+        let out: Vec<u8> = []
+        push_u64(mut out, next)
+        let _ = file.with(|fd: std.os.Fd| -> u64 { std.sys.Fs.write_at(fd, off, out) catch { std.sys.IoError { .. } => 0 } })
+    }
+    release_file(move file)
+    wanted
+}
+
 /// A column chunk, by the number of its file in this process and its place in it.
 @derive(Copy, Eq, Hash)
 priv struct ChunkPlace {
@@ -43,17 +125,42 @@ priv struct ChunkPlace {
 /// Whether pages can be shared at all.
 pub fn Cache.shares_pages(c: Cache) -> bool { c.disk.len() > 0 && c.disk[0].shared }
 
+/// The shared `/dev/shm` budget reserved for pages, or 0 if pages aren't shared.
+pub fn Cache.shared_page_limit(c: Cache) -> u64 { if c.shares_pages() { most_with_pages(c.disk[0].most()) } else { 0 } }
+
+/// Count of shared-cache sweeps that evicted at least one `-p` page file, as of the last look.
+pub fn Cache.shared_page_evicts(c: Cache) -> u64 { if c.shares_pages() { c.disk[0].page_evicts_count() } else { 0 } }
+
+/// Atomic byte count of the shared `/dev/shm` cache, if shared.
+pub fn Cache.shared_held_atomic(c: Cache) -> Option<view std.sync.Atomic<u64>> from { c } { if c.shares_pages() { .Some(c.disk[0].held_atomic()) } else { .None } }
+
+/// Atomic count of shared-cache sweeps that evicted `-p` page files, if shared.
+pub fn Cache.shared_evicts_atomic(c: Cache) -> Option<view std.sync.Atomic<u64>> from { c } { if c.shares_pages() { .Some(c.disk[0].evicts_atomic()) } else { .None } }
+
+/// Whether shared memory may still have room for pages, or enough time has passed to check again.
+pub fn Cache.has_shared_room(c: Cache) -> bool needs { std.sys.Clock } {
+    if !c.shares_pages() { return false }
+    let d: view Disk = c.disk[0]
+    if d.shelf.with(|mut s: Known| -> bool { s.full > 0 }) { return false }
+    if d.held_bytes() + room_of(SHARED_PAGE, true) <= most_with_pages(d.most()) { return true }
+    let now: u64 = std.sys.Clock.now()
+    c.asked.with(|mut a: Asked| -> bool { now >= a.heard + FULL_HEAR_NS })
+}
+
 /// The name of what holds the pages of the column chunk at `chunk` of `url`.
 priv fn pages_name(url: str, chunk: u64) -> str { "$url\0pages $chunk" }
 
 /// Maps the shared pages of the column chunk at `chunk` of `url`, those files that have one of `places`. [[pages_in]] says what a map holds.
-/// `file` is the number of `url` in this process.
-pub fn Cache.shared_pages(c: Cache, url: str, file: u64, chunk: u64, places: Vec<u64>, mut out: Vec<Pin>) needs { std.sys.Fs, std.sys.Clock } {
-    if !c.shares_pages() || places.len() == 0 { return }
-    let key = ChunkPlace { file: file, at: chunk }
+/// `file` is the number of `url` in this process. Returns whether another process has also asked for this chunk lately.
+pub fn Cache.shared_pages(c: Cache, url: str, file: u64, chunk: u64, places: Vec<u64>, mut out: Vec<Pin>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !c.shares_pages() || places.len() == 0 { return false }
     let now: u64 = std.sys.Clock.now()
-    if c.disk[0].shelf.with(|mut s: Known| -> bool { (s.bare.lookup(key) ?? 0) > now }) { return }
-    let dir: str = c.disk[0].place(pages_name(c.key(url), chunk))
+    c.disk[0].maybe_hear(now, HEAR_EVICTS_NS)
+    let keyed: str = c.key(url)
+    let wanted: bool = c.note_chunk(keyed, chunk)
+    let key = ChunkPlace { file: file, at: chunk }
+    if c.disk[0].shelf.with(|mut s: Known| -> bool { (s.bare.lookup(key) ?? 0) > now }) { return wanted }
+    let dir: str = c.disk[0].place(pages_name(keyed, chunk))
     let files: Vec<std.sys.DirEntry> = listed(dir)
     if files.len() == 0 {
         c.disk[0].shelf.with(|mut s: Known| {
@@ -71,6 +178,7 @@ pub fn Cache.shared_pages(c: Cache, url: str, file: u64, chunk: u64, places: Vec
             out.push_linear(move pin)
         } else { pin.free() }
     }
+    wanted
 }
 
 priv fn has_one(have: Vec<PagePlace>, places: Vec<u64>) -> bool { have.any(|p: PagePlace| -> bool { places.contains(p.home) }) }
@@ -101,27 +209,43 @@ pub fn pages_in(b: [u8]) -> Vec<PagePlace> {
 }
 
 /// Shares `pages`, which are at `homes` in the column chunk at `chunk` of `url`. False if there is no room.
-pub fn Cache.share_pages(c: Cache, url: str, chunk: u64, homes: Vec<u64>, pages: [std.sync.Shared<Vec<u8>>]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+/// When `file` is non-zero, clears its cached empty-directory entry so this process sees the shared pages at once.
+pub fn Cache.share_pages(c: Cache, url: str, chunk: u64, homes: Vec<u64>, pages: [std.sync.Shared<Vec<u8>>], file: u64 = 0) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !c.shares_pages() || homes.len() == 0 || homes.len() != pages.len() { return false }
     let d: view Disk = c.disk[0]
     let total: u64 = 0
     for p in pages { total += p.with(|b: Vec<u8>| -> u64 { b.len() }) }
     if total > d.limit / 16 || d.shelf.with(|mut s: Known| -> bool { s.full > 0 }) { return false }
+    let need: u64 = room_of(total, true)
+    let now: u64 = std.sys.Clock.now()
+    if d.held_bytes() + need > most_with_pages(d.most()) {
+        let check: bool = c.asked.with(|mut a: Asked| -> bool {
+            if now < a.heard + FULL_HEAR_NS { return false }
+            a.heard = now
+            true
+        })
+        if !check { return false }
+    }
     d.hear()
-    if d.held_bytes() + room_of(total, true) > most_with_pages(d.most()) {
-        let now: u64 = std.sys.Clock.now()
+    if d.held_bytes() + need > most_with_pages(d.most()) {
         let due: bool = d.shelf.with(|mut s: Known| -> bool {
             let due: bool = now >= s.tidied + TIDY_NS
             if due { s.tidied = now }
             due
         })
         if due { d.say(0, true) }
-        if d.held_bytes() + room_of(total, true) > most_with_pages(d.most()) { return false }
+        if d.held_bytes() + need > most_with_pages(d.most()) {
+            c.asked.with(|mut a: Asked| { a.heard = now })
+            return false
+        }
     }
     let dir: str = d.place(pages_name(c.key(url), chunk))
     let name: str = "${homes[0]}-$total$PAGES_END"
     // Workers with parts of one row group may have the same page.
-    if (try std.sys.Fs.stat("$dir/$name")) is .Ok(_) { return true }
+    if (try std.sys.Fs.stat("$dir/$name")) is .Ok(_) {
+        if file > 0 { d.shelf.with(|mut s: Known| { let _ = s.bare.remove(ChunkPlace { file: file, at: chunk }) }) }
+        return true
+    }
     let all: Vec<u8> = Vec.with_capacity<u8>(total)
     let end: Vec<u8> = []
     for i in 0..pages.len() {
@@ -140,6 +264,7 @@ pub fn Cache.share_pages(c: Cache, url: str, chunk: u64, homes: Vec<u64>, pages:
             x.full = TELLING * REST
             return 0
         }
+        if file > 0 { let _ = x.bare.remove(ChunkPlace { file: file, at: chunk }) }
         x.wrote += total
         x.unsaid += room_of(total + end.len(), true)
         if x.unsaid < d.limit / 256 { return 0 }

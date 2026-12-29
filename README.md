@@ -1,154 +1,10 @@
 # <img src="assets/icon-128.png" alt="" width="44" align="top"> iceblood
 
-An analytical SQL query engine for Apache Iceberg tables on object storage, written in pure [Blood](https://blood-lang.org).
+A fast, Iceberg-native analytical SQL engine, written in pure [Blood](https://blood-lang.org).
 
-The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, object storage clients, and TLS stack are all written in Blood with zero C, C++, or Rust dependencies.
+iceblood queries Apache Iceberg tables where they are, in S3, R2, GCS or Azure, with DuckDB's SQL dialect. It has the lowest overall time in [all benchmarks below](#benchmarks), ahead of DuckDB, ClickHouse, Polars and DataFusion.
 
-## Benchmarks
-
-### Local Parquet: TPC-H SF100
-
-Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood c9bea8d4, 2026-12-25; lower is better):
-
-Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
-
-<!-- chart: bars of Total -->
-
-| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
-|---|---:|---:|---:|
-| **iceblood c9bea8d4** | **9.7 s** | | |
-| **iceblood c9bea8d4, no data cache** | **14.3 s** | | |
-| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.8 s | 1.63x | 1.13x |
-| Quixote 0.5.1 (aed2abd9), SQL | 18.5 s | 1.90x | 1.32x |
-| blood_sql 0.1.0 (adf9c346) | 21.8 s | 2.15x | 1.50x |
-| Polars 2.2.0, hand-written plans | 23.2 s | 2.25x | 1.56x |
-| DuckDB 2.0.1, metadata cache | 25.6 s | 2.60x | 1.81x |
-| DuckDB 2.0.1 | 27.9 s | 2.83x | 1.97x |
-| DataFusion 56.0.0, filter pushdown | 40.9 s | 3.82x | 2.66x |
-| DataFusion 56.0.0 | 50.7 s | 4.15x | 2.89x |
-
-- **Without the data cache**, iceblood is slower than Quixote's hand-written plans on Q21, Q13 and Q16, by the most on Q21 (1,636 ms vs. 1,455 ms), and than blood_sql on Q20 and Q14, by 19 ms and 3 ms. It is faster than the other engines on all 22 queries. With the cache on, it is the fastest on all 22.
-- **Data cache**: iceblood keeps decompressed data in memory between queries by default, which uses more memory; the other engines read the files again from the OS page cache. The rows without it are the like-for-like comparison.
-- **Hand-written plans** skip SQL parsing and optimization. iceblood, DuckDB, DataFusion, blood_sql and Quixote's SQL row start from SQL text.
-- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 3.2% between rounds. Speedups are geometric means over the queries. See [per-query times and setup](docs/benchmarks/local-parquet.md).
-
-### Local Parquet: ClickBench
-
-Total time of the 43 queries over 100M rows, warm, on the same laptop and build (iceblood c9bea8d4, 2026-12-25; lower is better):
-
-Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
-
-<!-- chart: bars of Total -->
-
-| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
-|---|---:|---:|---:|
-| **iceblood c9bea8d4** | **3.50 s** | | |
-| **iceblood c9bea8d4, no data cache** | **4.99 s** | | |
-| ClickHouse 26.12.2.9, server | 5.07 s | 1.58x | 1.15x |
-| ClickHouse 26.12.2.9, `clickhouse-local` | 5.37 s | 1.93x | 1.41x |
-| Quixote 0.5.1 (aed2abd9), SQL | 6.95 s | 1.83x | 1.33x |
-| blood_sql 0.1.0 (adf9c346) | 8.90 s | 2.26x | 1.65x |
-| DataFusion 56.0.0, filter pushdown | 9.53 s | 2.31x | 1.68x |
-| DuckDB 2.0.1, metadata cache | 10.67 s | 2.64x | 1.92x |
-| DuckDB 2.0.1 | 10.76 s | 2.94x | 2.14x |
-| DataFusion 56.0.0 | 11.47 s | 2.44x | 1.78x |
-
-- **Without the data cache**, iceblood is about level with a ClickHouse server: slower on 19 of 43 queries, mostly aggregations with many groups, and 1.00x on the 24 queries for which the server takes at least 30 ms. It is slower than Quixote on 13, seven of them by 2 ms or less, than DataFusion on 6 and than blood_sql on 5.
-- **With the data cache**, it is slower than the ClickHouse server on 7 queries, than Quixote on 6, than DataFusion on 4 of the shortest, and than blood_sql on 3. On the 24 longer queries the speedup over the server is 1.49x.
-- **`clickhouse-local`** starts a process for each query, as in Quixote's suite, and takes about 20 ms for the shortest ones. The server runs all queries in one process, as iceblood does.
-- **Method**: as above. The files are the suite's Zstandard version, not ClickHouse's originals; totals differ by at most 2.5% between rounds. Quixote has no hand-written plans for ClickBench. See [per-query times and setup](docs/benchmarks/clickbench.md).
-
-### Iceberg in R2: TPC-H SF10
-
-Geometric mean time per query over Iceberg tables in Cloudflare R2, on 64-core ARM with 16 cores and 32 GB per engine (iceblood 0.1.2, 2026-12-25; lower is better):
-
-Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
-
-<!-- chart: bars of Cold, Warm -->
-
-| Engine | Cold | Warm |
-|---|---:|---:|
-| **iceblood 0.1.2** | **953 ms** | **78 ms** |
-| **iceblood 0.1.2, no data cache** | **1,014 ms** | **661 ms** |
-| DuckDB 2.0.1, Parquet files | 1,151 ms | 391 ms |
-| DataFusion 56.0.0, Parquet files | 1,369 ms | 1,317 ms |
-| Polars 2.2.0, hand-written plans | 1,796 ms | 1,203 ms |
-| ClickHouse 26.12.7.8 | 1,944 ms | 399 ms |
-| DuckDB 2.0.1 | 2,023 ms | 764 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2,269 ms | 2,228 ms |
-
-Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
-
-| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
-|---|---:|---:|---:|---:|
-| DuckDB 2.0.1, Parquet files | 1.21x | 4.99x | 1.14x | 0.59x |
-| DataFusion 56.0.0, Parquet files | 1.44x | 16.77x | 1.35x | 1.99x |
-| Polars 2.2.0, hand-written plans | 1.88x | 15.33x | 1.77x | 1.82x |
-| ClickHouse 26.12.7.8 | 2.04x | 5.08x | 1.92x | 0.60x |
-| DuckDB 2.0.1 | 2.12x | 9.74x | 2.00x | 1.16x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2.38x | 28.39x | 2.24x | 3.37x |
-
-- **Cold** is a new process. iceblood is the fastest on 21 of 22 queries; DataFusion is faster on Q13 (760 ms vs. 935 ms).
-- **Warm**, iceblood's data cache keeps decompressed pages. Without it, iceblood downloads the data again, as Polars and DataFusion always do, and is faster than both on all 22 queries. DuckDB and ClickHouse keep their own caches and are then faster than iceblood: DuckDB on the Parquet files on 21 queries, ClickHouse on 20.
-- **Parquet files** rows read the tables' files directly, without Iceberg metadata. **Hand-written plans** skip SQL parsing and optimization.
-- **Memory**: Polars and DataFusion ran without a limit. **Quixote and blood_sql** are missing because the versions tested only read local files.
-- **Link**: 25 to 28 Gbit/s over 64 connections, 61 to 67 ms to the first byte. See [per-query times and setup](docs/benchmarks/tpch-sf10.md).
-
-### Iceberg in R2: TPC-DS SF10
-
-Geometric mean time per query on the same machine and link, over the 93 queries that every engine runs (iceblood 0.1.2, 2026-12-25; lower is better):
-
-Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
-
-<!-- chart: bars of Cold, Warm -->
-
-| Engine | Cold | Warm |
-|---|---:|---:|
-| **iceblood 0.1.2** | **752 ms** | **83 ms** |
-| **iceblood 0.1.2, no data cache** | **976 ms** | **604 ms** |
-| DataFusion 56.0.0, Parquet files | 1,014 ms | 960 ms |
-| DuckDB 2.0.1, Parquet files | 1,162 ms | 504 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 1,737 ms | 1,681 ms |
-| Polars 2.2.0 | 1,814 ms | 995 ms |
-| ClickHouse 26.12.7.8 | 2,383 ms | 614 ms |
-| DuckDB 2.0.1 | 2,436 ms | 1,114 ms |
-
-Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
-
-| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
-|---|---:|---:|---:|---:|
-| DataFusion 56.0.0, Parquet files | 1.35x | 11.50x | 1.04x | 1.59x |
-| DuckDB 2.0.1, Parquet files | 1.54x | 6.04x | 1.19x | 0.84x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2.31x | 20.13x | 1.78x | 2.78x |
-| Polars 2.2.0 | 2.41x | 11.92x | 1.86x | 1.65x |
-| ClickHouse 26.12.7.8 | 3.17x | 7.36x | 2.44x | 1.02x |
-| DuckDB 2.0.1 | 3.24x | 13.34x | 2.50x | 1.84x |
-
-- **Cold**, iceblood is the fastest on 68 of 99 queries, DataFusion on 31. Without the data cache, the two are about equally fast on average.
-- **Warm**, iceblood is the fastest on all 99 with its data cache. Without it, iceblood downloads the data again on every run, as Polars and DataFusion do, and is faster than both on average. DuckDB and ClickHouse keep their caches in memory: DuckDB on the Parquet files is then faster on 73 of 99, ClickHouse on 54 of 93.
-- **All 99**: iceblood takes 758 ms cold and 84 ms warm. ClickHouse fails 6 queries (Q36, Q47, Q49, Q57, Q66, Q75).
-- **SQL**: every engine starts from SQL text here, Polars included. See [per-query times and setup](docs/benchmarks/tpcds-sf10.md).
-
-## Features
-
-- **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and all 573 [DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
-- **Object-storage-first execution**: Manifest pruning, Parquet statistics/page-index/dictionary/Bloom-filter skipping, adaptive join ordering, runtime filter pushdown, late materialization, and multi-tier caching (in-memory, shared memory, and optional disk cache).
-- **Iceberg v2 and v3 native**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches/tags, metadata tables, changelogs, and REST catalogs with vended credentials or remote signing.
-- **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, AWS Glue, and S3 Tables.
-- **Full DML and DDL**: `INSERT`, `UPDATE`, `DELETE`, `MERGE` (with `RETURNING`), [transactions](docs/tables.md#transactions), tables, views, schemas, and `ALTER TABLE`.
-- **[Table maintenance](#table-maintenance)**: Compaction (`binpack`, sort, Hilbert, Z-order), delete file rewrites, snapshot expiration, orphan file cleanup, rollback, and a report of what each table needs, with the procedures of Iceberg's Spark extension.
-- **Multi-cloud and standalone files**: S3 (and S3-compatible stores like R2), Google Cloud Storage, Azure Blob/ADLS Gen2, HTTP/HTTPS servers, direct `read_parquet` / `read_csv` / `read_json` queries without a catalog, and `COPY TO` for Parquet, CSV, and JSON.
-- **Built-in search**: Full-text search with BM25 ranking, stemming, prefix/fuzzy terms, and optional Puffin inverted indexes; exact and IVF-indexed approximate vector nearest-neighbor search; and hybrid ranking with `fuse`.
-- **Out-of-core execution**: Automatic spill-to-disk for aggregations, joins, and sorts that exceed the memory limit.
-- **Single binary + server + ADBC**: Run queries in an [interactive shell](docs/shell.md) or from the command line (`iceblood`), serve Arrow IPC streams over HTTP (`iceblood serve`), or connect from Python, Go, Rust, and R via the [ADBC driver](pkg/adbc/README.md).
-- **Notebook**: SQL and Markdown cells, charts, pivot tables, and inputs in a native window, saved as a plain `.sql` file (`iceblood notebook`, see [Notebook](docs/notebook.md)).
-- **MCP server**: Tables and notebooks as tools for AI models, with tasks for long queries and skills (`iceblood mcp`, or `/mcp` of `iceblood serve`, see [MCP server](docs/mcp.md)).
-- **Profiling and tracing**: `EXPLAIN ANALYZE`, per-statement profiles (`--profile`), and [OpenTelemetry traces](docs/tracing.md) over OTLP.
-- **Python package**: `iceblood.sql(...)` with Arrow, pandas, and Polars results, the engine included (`pip install iceblood`, see [Python](docs/python.md)).
-- **dbt adapter**: Tables, views, incremental models, snapshots, and seeds in Iceberg catalogs, with partitioning and sort orders as model configs. Installs with `pip install dbt-iceblood`, see [dbt](docs/dbt.md).
-- **Node.js package**: `await query(...)` with objects, async iteration, and Arrow results, TypeScript types and the engine included (`npm install iceblood`, see [Node.js](docs/node.md)).
-- **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server, as the `iceblood-wasm` npm package with the API of the Node.js one (see [WebAssembly](docs/webassembly.md)).
-- **Tested against DuckDB**: Every code change runs a fixed set of thousands of random queries on both engines and compares the results. All answers to TPC-H and TPC-DS at SF10 are the same. Spark, Trino, and PyIceberg read the Iceberg tables that iceblood writes, and iceblood reads theirs and Flink's (see [tests](tests/README.md)).
+The whole stack is Blood: SQL parser, optimizer, vectorized execution, Parquet, ORC and Avro readers, Iceberg, object storage clients and TLS, in one binary with zero C, C++ or Rust dependencies.
 
 ## Quick start
 
@@ -160,21 +16,7 @@ npm install iceblood
 
 Homebrew covers macOS on Apple Silicon and Linux. The [Python](docs/python.md) and [Node.js](docs/node.md) packages contain the engine; `pip` also installs the `iceblood` command, and `npx iceblood` runs it.
 
-[Releases](https://github.com/nicosuave/iceblood/releases/latest) have `.deb` and `.rpm` packages and `.tar.gz` archives for Linux (x86-64, ARM64; glibc 2.34+), an archive for macOS 15+ (Apple Silicon), and a `.zip` for Windows (x86-64). x86-64 requires AVX2. See [Install](docs/getting-started.md#install).
-
-### Build from source
-
-Install [Blood](https://blood-lang.org) 0.0.19 (Linux requires Clang 16+), then build:
-
-```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.19
-export PATH="$HOME/.blood/bin:$PATH"
-
-git clone https://github.com/nicosuave/iceblood && cd iceblood
-blood pkg fetch
-pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
-```
+[Releases](https://github.com/nicosuave/iceblood/releases/latest) have `.deb` and `.rpm` packages and `.tar.gz` archives for Linux (x86-64, ARM64; glibc 2.34+), an archive for macOS 15+ (Apple Silicon), and a `.zip` for Windows (x86-64). x86-64 requires AVX2. See [Install](docs/getting-started.md#install) or [build from source](#build-from-source).
 
 ### Connect to an Iceberg REST catalog
 
@@ -189,11 +31,11 @@ USE prod.shop;
 Then run queries or start the HTTP server:
 
 ```sh
-./iceblood                                     # interactive SQL shell
-./iceblood tables                              # list namespaces in the current catalog
-./iceblood tables shop                         # list tables in a namespace
-./iceblood "SELECT count(*) FROM orders"       # queries prod.shop.orders
-./iceblood serve                               # serve attached catalogs over HTTP (Arrow IPC)
+iceblood                                     # interactive SQL shell
+iceblood tables                              # list namespaces in the current catalog
+iceblood tables shop                         # list tables in a namespace
+iceblood "SELECT count(*) FROM orders"       # queries prod.shop.orders
+iceblood serve                               # serve attached catalogs over HTTP (Arrow IPC)
 ```
 
 You can also configure a single catalog with environment variables (`ICEBERG_CATALOG_URI`, `ICEBERG_CATALOG_WAREHOUSE`, `ICEBERG_CATALOG_CREDENTIAL` or `ICEBERG_CATALOG_TOKEN`). See [Storage and catalogs](docs/storage.md) for AWS Glue, S3 Tables, and cloud credentials.
@@ -203,12 +45,92 @@ You can also configure a single catalog with environment variables (`ICEBERG_CAT
 Parquet, CSV, and JSON paths, URLs, and globs work without any catalog:
 
 ```sh
-./iceblood "SELECT * FROM 's3://bucket/logs/*.parquet' LIMIT 10"
-./iceblood "SELECT * FROM 's3://bucket/events/*.ndjson.gz' LIMIT 10"
-./iceblood "COPY (FROM 'orders.csv') TO 'orders.parquet'"
+iceblood "SELECT * FROM 's3://bucket/logs/*.parquet' LIMIT 10"
+iceblood "SELECT * FROM 's3://bucket/events/*.ndjson.gz' LIMIT 10"
+iceblood "COPY (FROM 'orders.csv') TO 'orders.parquet'"
 ```
 
 See [Getting started](docs/getting-started.md) for a walkthrough covering catalogs, standalone files, and local/object-store table folders (`--folder`).
+
+## Features
+
+- **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and 573 [DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
+- **Object-storage-first execution**: Manifest pruning, Parquet statistics/page-index/dictionary/Bloom-filter skipping, adaptive join ordering, runtime filter pushdown, late materialization, and multi-tier caching (in-memory, shared memory, and optional disk cache).
+- **Iceberg v2 and v3 native**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches/tags, metadata tables, changelogs, REST catalogs with vended credentials or remote signing, and [SQL catalogs in PostgreSQL](docs/storage.md#iceberg-sql-catalogs-postgresql) shared with PyIceberg and Spark.
+- **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, PostgreSQL, AWS Glue, and S3 Tables.
+- **Full DML and DDL**: `INSERT`, `UPDATE`, `DELETE`, `MERGE` (with `RETURNING`), [transactions](docs/tables.md#transactions), tables, views, schemas, and `ALTER TABLE`.
+- **[Table maintenance](#table-maintenance)**: Compaction (`binpack`, sort, Hilbert, Z-order), delete file rewrites, snapshot expiration, orphan file cleanup, rollback, and a report of what each table needs, with the procedures of Iceberg's Spark extension.
+- **Multi-cloud and standalone files**: S3 (and S3-compatible stores like R2), Google Cloud Storage, Azure Blob/ADLS Gen2, HTTP/HTTPS servers, direct `read_parquet` / `read_csv` / `read_json` queries without a catalog, and `COPY TO` for Parquet, CSV, and JSON.
+- **Built-in search**: Full-text search with BM25 ranking, stemming, prefix/fuzzy terms, and optional Puffin inverted indexes; exact and IVF-indexed approximate vector nearest-neighbor search; and hybrid ranking with `fuse`.
+- **Out-of-core execution**: Automatic spill-to-disk for aggregations, joins, and sorts that exceed the memory limit.
+- **Single binary + server + ADBC**: Run queries in an [interactive shell](docs/shell.md) or from the command line (`iceblood`), serve Arrow IPC streams over HTTP (`iceblood serve`), or connect from Python, Go, Rust, and R via the [ADBC driver](pkg/adbc/README.md).
+- **[PostgreSQL protocol](#postgresql-clients)**: `psql`, psycopg, asyncpg, and SQLAlchemy connect to `iceblood serve` as to a PostgreSQL server, with parameters, transactions, cancellation, `COPY` in both directions, TLS, and SCRAM.
+- **Arrow Flight SQL**: gRPC endpoint for Flight SQL's ADBC driver and `pyarrow.flight` (`--flight-listen`, see [Arrow Flight SQL](docs/flight.md)).
+- **[Authentication and access control](#authentication-and-access-control)**: OIDC identity providers, API keys, and users with passwords; read and write scopes; and per-table rights by user, group, or OIDC role, enforced over HTTP, PostgreSQL, Flight SQL, and MCP.
+- **Notebook**: SQL and Markdown cells, charts, pivot tables, and inputs in a native window, saved as a plain `.sql` file (`iceblood notebook`, see [Notebook](docs/notebook.md)).
+- **MCP server**: Tables and notebooks as tools for AI models, with tasks for long queries and skills (`iceblood mcp`, or `/mcp` of `iceblood serve`, see [MCP server](docs/mcp.md)).
+- **Profiling and tracing**: `EXPLAIN ANALYZE`, per-statement profiles (`--profile`), and [OpenTelemetry traces](docs/tracing.md) over OTLP.
+- **Python package**: `iceblood.sql(...)` with Arrow, pandas, and Polars results, the engine included (`pip install iceblood`, see [Python](docs/python.md)).
+- **dbt adapter**: Tables, views, incremental models, snapshots, and seeds in Iceberg catalogs, with partitioning and sort orders as model configs. Installs with `pip install dbt-iceblood`, see [dbt](docs/dbt.md).
+- **Node.js package**: `await query(...)` with objects, async iteration, and Arrow results, TypeScript types and the engine included (`npm install iceblood`, see [Node.js](docs/node.md)).
+- **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server, as the `iceblood-wasm` npm package with the API of the Node.js one (see [WebAssembly](docs/webassembly.md)).
+- **Tested against DuckDB**: Every code change runs a fixed set of thousands of random queries on both engines and compares the results. All answers to TPC-H and TPC-DS at SF10 are the same. Spark, Trino, and PyIceberg read the Iceberg tables that iceblood writes, and iceblood reads theirs and Flink's (see [tests](tests/README.md)).
+
+## Benchmarks
+
+### Local Parquet: TPC-H SF100
+
+Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 0.4.0, 2026-12-29; lower is better):
+
+Versions: iceblood 0.4.0, Pivot 0.1.2, Quixote 0.6.0, Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+
+<!-- chart: bars of Total -->
+
+| Engine | Total | Speedup | Speedup, no data cache |
+|---|---:|---:|---:|
+| **iceblood 0.4.0** | **5.42&nbsp;s** | | |
+| **iceblood 0.4.0, no data cache** | **11.14&nbsp;s** | | |
+| Quixote 0.6.0, hand-written plans | 15.27&nbsp;s | 3.03x | 1.38x |
+| Quixote 0.6.0, SQL | 17.91&nbsp;s | 3.57x | 1.63x |
+| Pivot 0.1.2, our macOS build | 21.18&nbsp;s | 2.78x | 1.27x |
+| blood_sql 0.1.0 (adf9c346) | 21.73&nbsp;s | 4.08x | 1.86x |
+| Polars 2.2.0, hand-written plans | 23.35&nbsp;s | 4.38x | 2.00x |
+| Pivot 0.1.2, our macOS build, no decompressed pages | 24.56&nbsp;s | 4.45x | 2.04x |
+| DuckDB 2.0.1, metadata cache | 25.47&nbsp;s | 5.00x | 2.28x |
+| DuckDB 2.0.1 | 28.00&nbsp;s | 5.38x | 2.46x |
+| DataFusion 56.0.0, filter pushdown | 37.51&nbsp;s | 6.94x | 3.17x |
+| Lakeserve 0.2.1, no data cache | 37.59&nbsp;s | 6.83x | 3.12x |
+| Lakeserve 0.2.1 | 38.74&nbsp;s | 6.95x | 3.18x |
+| DataFusion 56.0.0 | 54.67&nbsp;s | 8.31x | 3.80x |
+
+Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/local-parquet.md) · [TPC-H SF10](docs/benchmarks/tpch-sf10-local.md)
+
+### Local Parquet: ClickBench
+
+Total time of the 43 queries over 100M rows, warm, on the same laptop (10.9 GB of Parquet; iceblood 0.4.0, 2026-12-29; lower is better):
+
+Versions: iceblood 0.4.0, Pivot 0.1.2, ClickHouse 26.12.11.7, Quixote 0.6.0, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+
+<!-- chart: bars of Total -->
+
+| Engine | Total | Speedup | Speedup, no data cache |
+|---|---:|---:|---:|
+| **iceblood 0.4.0** | **2.43&nbsp;s** | | |
+| **iceblood 0.4.0, no data cache** | **4.11&nbsp;s** | | |
+| Pivot 0.1.2, our macOS build | 2.79&nbsp;s | 1.00x | 0.64x |
+| Pivot 0.1.2, our macOS build, no decompressed pages | 4.57&nbsp;s | 1.55x | 1.00x |
+| ClickHouse 26.12.11.7, server | 5.09&nbsp;s | 2.53x | 1.64x |
+| ClickHouse 26.12.11.7, `clickhouse-local` | 5.38&nbsp;s | 3.08x | 1.99x |
+| Quixote 0.6.0, SQL | 6.31&nbsp;s | 2.63x | 1.70x |
+| Lakeserve 0.2.1, no data cache | 7.19&nbsp;s | 3.87x | 2.51x |
+| Lakeserve 0.2.1 | 7.23&nbsp;s | 3.88x | 2.52x |
+| blood_sql 0.1.0 (adf9c346) | 9.10&nbsp;s | 3.67x | 2.37x |
+| DataFusion 56.0.0, filter pushdown | 9.66&nbsp;s | 3.75x | 2.43x |
+| DuckDB 2.0.1, metadata cache | 10.74&nbsp;s | 4.25x | 2.75x |
+| DuckDB 2.0.1 | 10.86&nbsp;s | 4.72x | 3.06x |
+| DataFusion 56.0.0 | 11.77&nbsp;s | 4.00x | 2.59x |
+
+Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/clickbench.md) · [TPC-H SF10](docs/benchmarks/tpch-sf10-local.md) · [All reports](docs/benchmarks/README.md)
 
 ## Table maintenance
 
@@ -234,10 +156,46 @@ CALL system.remove_orphan_files(table => 'shop.orders', dry_run => true);    -- 
 
 Nothing runs in the background: schedule the calls with cron or an orchestrator. See [Table maintenance](docs/maintenance.md) for a schedule, all options, and safety guards.
 
-## Benchmark details
+## PostgreSQL clients
 
-- **Local Parquet** (iceblood d0fc1b74): against [Quixote 0.5.1](docs/benchmarks/quixote.md) at SF10 on 4 x86 cores, first-run speedup is 1.14x on TPC-H (slower on 6 of 22) and 2.92x on TPC-DS (slower on 3 of 94). Warm, it is 2.43x and 4.58x; most of the TPC-H lead comes from iceblood's data cache: without it, 1.13x. In Quixote's own suite on an Apple M5 Pro (18 threads), iceblood 2bb1fd09 is slower on the first run of TPC-H SF10 (0.82x vs. Quixote 0.5.1, 0.77x vs. its main branch at aed2abd9) and slower warm without its data cache. At SF100 on that laptop, see [warm runs of a newer build](docs/benchmarks/local-parquet.md).
-- **Methodology**: [versions, machines, settings and commands](docs/benchmarks/methodology.md) of every benchmark, and what favors which engine.
+`iceblood serve --pg-listen` answers PostgreSQL's wire protocol (3.0 and 3.2) beside HTTP, with the same tables, limits, and admission queue. The SQL dialect stays iceblood's:
+
+```sh
+ICEBLOOD_TOKEN=secret iceblood serve --allow-writes --pg-listen 127.0.0.1:5432
+
+export PGPASSWORD=secret
+psql -h 127.0.0.1 -U me iceblood -c "SELECT count(*) FROM shop.orders"
+psql -h 127.0.0.1 -U me iceblood -c "\copy shop.orders FROM 'orders.csv' WITH (FORMAT csv, HEADER)"
+```
+
+The port is closed by default. Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy on psycopg 2, psycopg 3 and asyncpg. See [PostgreSQL clients](docs/postgresql.md) for types, settings, and differences from PostgreSQL.
+
+## Authentication and access control
+
+`iceblood serve --auth-config auth.json` identifies callers, and grants each one scopes for the server and rights on tables:
+
+```json
+{
+  "users": {
+    "ana": {"salt": "…", "iterations": 10000, "stored_key": "…", "server_key": "…", "groups": ["analysts"], "scopes": ["query:execute"]}
+  },
+  "api_keys": {
+    "sha256:…": {"subject": "loader", "groups": ["loaders"], "scopes": ["query:execute", "query:mutate"]}
+  },
+  "access": [
+    {"group": "analysts", "tables": ["prod.sales.*"], "rights": ["select"]},
+    {"group": "loaders", "tables": ["prod.sales.*"], "rights": ["select", "insert", "change"]}
+  ]
+}
+```
+
+| Layer | Options |
+|---|---|
+| Sign-in | OIDC tokens, API keys, users with SCRAM-SHA-256 passwords, temporary passwords, browser login (`iceblood login`) |
+| Scopes | `query:execute`, `query:mutate`, `transaction:manage` |
+| Table rights | `select`, `insert`, `change`, `own`, by user, group, OIDC role, tenant, or provider. With `access`, everything else is denied |
+
+A table on which the caller holds no right is left out of listings and answers like one that doesn't exist. See [Authentication and access control](docs/authentication.md).
 
 ## Current limitations
 
@@ -245,9 +203,10 @@ Nothing runs in the background: schedule the calls with cron or an orchestrator.
 - **Cloud services**: AWS S3 Tables has been tested live, read-only. Google Cloud Storage and Azure with credentials have only been tested against emulators and mock servers. See [Object stores](docs/storage.md#object-stores).
 - **SQL**: No subqueries inside lambdas, or `SAVEPOINT`, and no geometric computations such as distance or area. See [Unsupported SQL features](docs/sql.md#unsupported-sql-features).
 - **DuckDB compatibility**: DuckDB's own SQL test suite does not pass in full yet. See [Differences from DuckDB](docs/sql.md#differences-from-duckdb).
+- **Access control**: Rights are set in the `--auth-config` file, which is read at startup. There are no `CREATE ROLE` or `GRANT` statements, row filters, or column masks.
 - **Memory**: Non-equi joins, `list()` without `GROUP BY`, and window partitions for some frames have to fit in memory. See [Memory](docs/performance.md#memory).
-- **File formats**: Parquet pages with Brotli, LZO, or legacy `LZ4` compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
-- **Platforms**: The notebook window runs on macOS and Windows; Blood cannot build it on Linux. The WebAssembly build is read-only and single-threaded.
+- **File formats**: Parquet pages with LZO compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
+- **Platforms**: The notebook window is released for macOS and Windows. On Linux it has to be [built from source](docs/notebook.md#build-from-source). The WebAssembly build is read-only and single-threaded.
 
 ## Documentation
 
@@ -269,12 +228,31 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [dbt](docs/dbt.md) — the `dbt-iceblood` adapter: profiles, table settings, and incremental strategies
 - [Node.js](docs/node.md) — `import { query } from 'iceblood'`: objects, streams, and Arrow
 - [Server and ADBC](docs/server.md) — `iceblood serve`, Python and JavaScript clients, ADBC, deployment, and sizing
+- [PostgreSQL clients](docs/postgresql.md) — `--pg-listen`: psql, drivers, and `COPY` over PostgreSQL's wire protocol
+- [Arrow Flight SQL](docs/flight.md) — `--flight-listen`: Flight SQL and ADBC drivers, and `pyarrow.flight`
+- [Authentication and access control](docs/authentication.md) — users, API keys, OIDC, scopes, and rights per table
 - [WebAssembly](docs/webassembly.md) — `import { connect } from 'iceblood-wasm'`: the engine in a browser, CORS, and limits
 - [Performance and tuning](docs/performance.md) — pruning, `EXPLAIN ANALYZE`, CLI flags, caching, and memory limits
 - [Tracing](docs/tracing.md) — OpenTelemetry spans, trace context, and privacy
 - [Architecture](docs/architecture.md) — engine design from planning to commits, with source links and the package map
 
 ## Development
+
+### Build from source
+
+Install [Blood](https://blood-lang.org) 0.0.24 (Linux requires Clang 16+), then build:
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
+sh install.sh --version 0.0.24
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/nicosuave/iceblood && cd iceblood
+blood pkg fetch
+pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
+```
+
+### Tests
 
 Run the full unit test suite:
 

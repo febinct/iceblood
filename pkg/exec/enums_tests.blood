@@ -1,0 +1,143 @@
+/// Unit tests for prepared ENUM lookup tables, constant folding agreement, and worker memory accounting.
+namespace exec
+
+priv fn join_enum(names: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in names {
+        out.push_bytes(std.bytes.of_str(n))
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn fold_name_at(joined_blob: str, place: i64) -> Option<str> {
+    let call = Ex.call2(.Call(.Word(.NameAt)), .Text, Ex.word(.Blob, joined_blob), Ex.int(place))
+    if fold_word(call) is .Some(folded) { .Some(folded.s) } else { .None }
+}
+
+priv fn fold_number_of(word: str, joined_blob: str) -> Option<i64> {
+    let call = Ex.call2(.Call(.Word(.NumberOf)), .Int, Ex.text(word), Ex.word(.Blob, joined_blob))
+    if fold_word(call) is .Some(folded) { .Some(folded.v) } else { .None }
+}
+
+test "enum table agrees with linear scan and constant folding on edge names" {
+    let names: Vec<str> = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "a'b",
+        "''",
+        "it's",
+        "\"quoted\"",
+        "café",
+        "prefix",
+        "prefix_longer",
+        "p",
+        "lead ",
+        " trail",
+        "x, y",
+        "16th",
+        "last_name",
+    ]
+    let raw: Vec<u8> = join_enum(names)
+    let blob: str = show_bytes(.Blob, raw)
+    assert count_enum_names_capped(raw, ENUM_SCAN_MAX + 1) == ENUM_SCAN_MAX + 1
+
+    let t: EnumTable = EnumTable.build(0, 1, raw)
+    assert t.count() == names.len()
+    let hash_bytes: u64 = t.ensure_hash(raw)
+    assert hash_bytes > 0
+    assert t.ensure_hash(raw) == 0
+
+    for k in 0..names.len() {
+        let ki: i64 = k.to_i64()
+        let expected: [u8] = std.bytes.of_str(names[k])
+        assert same_bytes(t.name_at(raw, ki), expected)
+        assert same_bytes(enum_name(raw, ki), expected)
+        assert fold_name_at(blob, ki) == .Some(names[k].clone())
+        assert t.number_of(raw, expected) == .Some(ki)
+        assert number_of(raw, expected) == .Some(ki)
+        assert fold_number_of(names[k], blob) == .Some(ki)
+    }
+
+    // Missing names, including prefixes, extensions, and quote variants.
+    for missing in ["missing", "abcd", "a''b", "it''s", "last_name_", " ", "prefix_"] {
+        let mb: [u8] = std.bytes.of_str(missing)
+        assert t.number_of(raw, mb) is .None
+        assert number_of(raw, mb) is .None
+        assert fold_number_of(missing, blob) is .None
+    }
+
+    // Out-of-range places return empty bytes across table, linear scan, and constant folding.
+    for bad in [-1i64, -100, names.len().to_i64(), names.len().to_i64() + 1, std.i64.MIN, std.i64.MAX] {
+        assert t.name_at(raw, bad).len() == 0
+        assert enum_name(raw, bad).len() == 0
+        assert fold_name_at(blob, bad) == .Some("")
+    }
+}
+
+test "empty enum and boundary sizes match linear scan" {
+    let empty: Vec<u8> = []
+    let te: EnumTable = EnumTable.build(0, 1, empty)
+    assert te.count() == 0
+    assert te.ensure_hash(empty) == 0
+    assert te.name_at(empty, 0).len() == 0
+    assert te.name_at(empty, -1).len() == 0
+    assert te.number_of(empty, std.bytes.of_str("")) is .None
+    assert te.number_of(empty, std.bytes.of_str("x")) is .None
+
+    for n in [1u64, 2, 16, 17, 300, 5000] {
+        let names: Vec<str> = ["n_$i" for i in 0..n]
+        let raw: Vec<u8> = join_enum(names)
+        let t: EnumTable = EnumTable.build(0, 1, raw)
+        let _ = t.ensure_hash(raw)
+        assert t.count() == n
+        for k in [0u64, n / 2, n - 1] {
+            let b: [u8] = std.bytes.of_str(names[k])
+            assert same_bytes(t.name_at(raw, k.to_i64()), b)
+            assert t.number_of(raw, b) == .Some(k.to_i64())
+        }
+        assert t.name_at(raw, n.to_i64()).len() == 0
+        assert t.number_of(raw, std.bytes.of_str("n_$n")) is .None
+    }
+}
+
+test "kept enums caches by identity, builds hashes lazily, evicts cleanly, and counts against memory" {
+    let kept: KeptEnums = KeptEnums {}
+    assert kept.size() == 0
+
+    let names_a: Vec<str> = ["a_$i" for i in 0..64]
+    let raw_a: Vec<u8> = join_enum(names_a)
+
+    // NameAt builds offsets only; NumberOf lazily adds hash slots and updates bytes.
+    let out: Vec<u8> = []
+    assert enum_name_call(mut kept, 0, 1, raw_a, 63, mut out) is .Text
+    assert std.text.from_utf8_lossy(out) == "a_63"
+    let offsets_only: u64 = kept.size()
+    assert offsets_only > 0
+
+    assert enum_number_call(mut kept, 0, 1, raw_a, std.bytes.of_str("a_63")) is .Num(63)
+    assert enum_number_call(mut kept, 0, 1, raw_a, std.bytes.of_str("missing")) is .Fail
+    let with_hash: u64 = kept.size()
+    assert with_hash > offsets_only
+
+    // Worker.gathered accounts for kept enum tables.
+    let cx: Context = Context.new(1)
+    let w: Worker = Worker.new(cx, 0)
+    let base: u64 = w.gathered(cx.progs[0])
+    w.enums = move kept
+    assert w.gathered(cx.progs[0]) == base + with_hash
+
+    // Eviction past KEPT_ENUMS keeps size exact.
+    let kept2: KeptEnums = KeptEnums {}
+    let small: Vec<str> = ["k_$i" for i in 0..20]
+    let raw_s: Vec<u8> = join_enum(small)
+    for id in 1u64..(KEPT_ENUMS + 6) {
+        let _ = kept2.seek(0, id, raw_s, true)
+    }
+    assert kept2.list.len() == KEPT_ENUMS
+    let sum: u64 = 0
+    for e in kept2.list { sum += e.size() }
+    assert kept2.size() == sum
+}

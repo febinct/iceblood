@@ -1,0 +1,727 @@
+/// DDL and DML execution against writable DuckLake catalogs (`SQLite`, `PostgreSQL`, `MySQL`).
+namespace engine
+
+/// Handles a DDL or DML statement if its target resolves to a writable DuckLake mount.
+/// Returns `.None` if the target is not on a DuckLake mount.
+priv fn try_change_ducklake(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Option<Answer>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    match s {
+        .CreateSchema { name, absent } => {
+            let short: Vec<str> = lake.short_space(name)
+            let .Some((k, inner)) = lake.mounted_space(short) else { return .None }
+            if !(lake.mounts[k].kind is .Files(.DuckLake)) { return .None }
+            if inner.len() == 0 { fail said("give a schema name inside ${lake.mounts[k].name}") }
+            ducklake.create_schema(lake.mounts[k].call, inner, absent, pool) catch { e => fail .Scan { error: move e } }
+            lake.sources.forget_kind(.DuckLake)
+            .Some(nothing(j, pool)?)
+        }
+        .Drop { kind, name, absent, cascade } => {
+            if kind == .Schema {
+                let short: Vec<str> = lake.short_space(name)
+                let .Some((k, inner)) = lake.mounted_space(short) else { return .None }
+                if !(lake.mounts[k].kind is .Files(.DuckLake)) { return .None }
+                if inner.len() == 0 { fail said("cannot drop the attached catalog ${lake.mounts[k].name}") }
+                ducklake.drop_schema(lake.mounts[k].call, inner, ducklake.DropMode { if_exists: absent, cascade: cascade }, pool) catch { e => fail .Scan { error: move e } }
+                lake.sources.forget_kind(.DuckLake)
+                return .Some(nothing(j, pool)?)
+            }
+            let .Some((k, inner)) = lake.mounted(name) else { return .None }
+            if !(lake.mounts[k].kind is .Files(.DuckLake)) { return .None }
+            if kind == .View {
+                ducklake.drop_view(lake.mounts[k].call, inner, absent, pool) catch { e => fail .Scan { error: move e } }
+            } else {
+                ducklake.drop_table(lake.mounts[k].call, inner, absent, pool) catch { e => fail .Scan { error: move e } }
+            }
+            lake.sources.forget_kind(.DuckLake)
+            .Some(nothing(j, pool)?)
+        }
+        .CreateTable { make } => {
+            let .Some((k, inner)) = lake.mounted(make.name) else { return .None }
+            if !(lake.mounts[k].kind is .Files(.DuckLake)) { return .None }
+            let ans: Answer = dl_create_table(j, lake.mounts[k].call, inner, make, mut lake, pool)?
+            lake.sources.forget_kind(.DuckLake)
+            .Some(move ans)
+        }
+        .Alter { name, absent, change } => {
+            let .Some((k, inner)) = lake.mounted(name) else { return .None }
+            if !(lake.mounts[k].kind is .Files(.DuckLake)) { return .None }
+            dl_alter_table(j, lake.mounts[k].call, inner, absent, change, mut lake, pool)?
+            lake.sources.forget_kind(.DuckLake)
+            .Some(nothing(j, pool)?)
+        }
+        .CreateView { name, replace, absent, columns, text: written, .. } => {
+            let .Some((k, inner)) = lake.mounted(name) else { return .None }
+            if !(lake.mounts[k].kind is .Files(.DuckLake)) { return .None }
+            ducklake.create_view(lake.mounts[k].call, inner, written, columns, ducklake.CreateMode { replace: replace, if_not_exists: absent }, pool) catch { e => fail .Scan { error: move e } }
+            lake.sources.forget_kind(.DuckLake)
+            .Some(nothing(j, pool)?)
+        }
+        .RenameView { name, absent, to } => {
+            let .Some((k, inner)) = lake.mounted(name) else { return .None }
+            if !(lake.mounts[k].kind is .Files(.DuckLake)) { return .None }
+            ducklake.rename_view(lake.mounts[k].call, inner, to, absent, pool) catch { e => fail .Scan { error: move e } }
+            lake.sources.forget_kind(.DuckLake)
+            .Some(nothing(j, pool)?)
+        }
+        .CommentView { name, text } => {
+            let .Some((k, inner)) = lake.mounted(name) else { return .None }
+            if !(lake.mounts[k].kind is .Files(.DuckLake)) { return .None }
+            let comment: Option<str> = if text.len() > 0 { .Some(text.clone()) } else { .None }
+            let ok: bool = ducklake.comment_view(lake.mounts[k].call, inner, comment, pool) catch { e => fail .Scan { error: move e } }
+            if !ok { fail said("there is no view ${std.text.join(name, ".")}") }
+            lake.sources.forget_kind(.DuckLake)
+            .Some(nothing(j, pool)?)
+        }
+        .Truncate { name } | .Insert { name, .. } | .Delete { name, .. } | .Update { name, .. } => dl_rows(j, name, s, mut lake, pool)?
+        .Merge { merge } => dl_rows(j, merge.name, s, mut lake, pool)?
+        .Change { with, returning, of } => {
+            let sub = Job {
+                text: j.text.clone(), known: j.known.clone(), limits: j.limits.clone(),
+                with: with.clone(), returning: returning.clone(),
+                zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone(),
+            }
+            try_change_ducklake(sub, of, mut lake, pool)?
+        }
+        .CreateIndex { make } => {
+            if lake.mounted(make.table) is .Some((k, _)) && lake.mounts[k].kind is .Files(.DuckLake) {
+                fail .Unsupported { what: "CREATE INDEX on a DuckLake table" }
+            }
+            .None
+        }
+        .Reindex { name } => {
+            if lake.mounted(name) is .Some((k, _)) && lake.mounts[k].kind is .Files(.DuckLake) {
+                fail .Unsupported { what: "REINDEX on a DuckLake table" }
+            }
+            .None
+        }
+        .CreateTrigger { make } => {
+            if lake.mounted(make.table) is .Some((k, _)) && lake.mounts[k].kind is .Files(.DuckLake) {
+                fail .Unsupported { what: "CREATE TRIGGER on a DuckLake table" }
+            }
+            .None
+        }
+        .DropTrigger { table, .. } => {
+            if lake.mounted(table) is .Some((k, _)) && lake.mounts[k].kind is .Files(.DuckLake) {
+                fail .Unsupported { what: "DROP TRIGGER on a DuckLake table" }
+            }
+            .None
+        }
+        .Maintain { task } => {
+            let tname: Option<Vec<str>> = match task {
+                .MakeRef { make } => .Some(make.name.clone())
+                .DropRef { name, .. } | .Order { name, .. } => .Some(name.clone())
+                .Call { .. } => .None
+            }
+            if tname is .Some(n) && lake.mounted(n) is .Some((k, _)) && lake.mounts[k].kind is .Files(.DuckLake) {
+                fail lake.only_iceberg(k, n)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// ---- DDL helpers ----
+
+/// `c` as a field with the ids that DuckLake would give it from `next_id` on, and its default.
+priv fn dl_field_of_column(c: ledger.NewColumn, mut next_id: i32) -> (tabular.Field, Option<ducklake.NewDefault>) fails { Error } {
+    let declared_label: str = if c.declared.len() > 0 { c.declared[0].clone() } else { "" }
+    for own in c.declared { if own is "BIT" | "BIGNUM" | "UNION" || own.starts_with("ENUM(") { fail .Unsupported { what: "$own in a DuckLake table, which has no such type" } } }
+    if c.length > 0 || c.inner_lengths.len() > 0 { fail .Unsupported { what: "lists of a fixed length in a DuckLake table" } }
+    match c.typ {
+        .One { name } => {
+            let id: i32 = next_id
+            next_id += 1
+            let typ: tabular.Type = dl_parse_iceberg_type(name, declared_label)?
+            let lbl: str = if declared_label.len() > 0 { declared_label } else { name.clone() }
+            (tabular.Field { id: id, name: c.name.clone(), typ: typ, required: c.required, initial: .Null, label: move lbl, nested: [], declared: c.declared.clone() }, dl_default(name, c.write, c.preset))
+        }
+        _ => {
+            if c.write.len() + c.preset.len() > 0 { fail .Unsupported { what: "the default of ${c.name}: DuckLake has none for lists, maps and structs" } }
+            let parts: Vec<tabular.Part> = []
+            let top_id: i32 = next_id
+            dl_build_parts(c.typ, c.name, c.declared, mut next_id, mut parts)?
+            (tabular.Field { id: top_id, name: c.name.clone(), typ: .Other, required: c.required, initial: .Null, label: "", nested: move parts, declared: c.declared.clone() }, .None)
+        }
+    }
+}
+
+/// The default of a column of type `typ` as [[preset_of]] gives it: `value` if it is a constant, and else `written` in SQL.
+priv fn dl_default(typ: str, value: str, written: str) -> Option<ducklake.NewDefault> {
+    if value.len() > 0 && default_text(std.json.encode<str>(typ), value) is .Some(text) {
+        // As a value this word says that there is no default.
+        return .Some(if text == "NULL" { ducklake.NewDefault { text: "'NULL'", sql: true } } else { ducklake.NewDefault { text: move text } })
+    }
+    if written.len() > 0 { .Some(ducklake.NewDefault { text: written.clone(), sql: true }) } else { .None }
+}
+
+priv fn dl_parse_iceberg_type(name: str, declared_label: str) -> tabular.Type fails { Error } {
+    let low_decl: str = std.text.lower(declared_label.trim())
+    match low_decl {
+        "time_ns" => return .TimeNs
+        "timetz" | "time with time zone" => return .TimeTz
+        "interval" => return .Interval
+        "json" => return .Json
+        _ => {}
+    }
+    let low: str = std.text.lower(name.trim())
+    match low {
+        "boolean" => .Bool
+        "int" => .Int
+        "long" => .Long
+        "float" => .Float
+        "double" => .Double
+        "date" => .Date
+        "time" => .Time
+        "timestamp" => .Timestamp
+        "timestamptz" => .TimestampTz
+        "timestamp_ns" => .TimestampNs
+        "timestamptz_ns" => .TimestampTzNs
+        "string" => .Text
+        "binary" => .Binary
+        "uuid" => .Uuid
+        "variant" => .Variant
+        "geometry" => .Geometry
+        _ => {
+            let json_s: str = "{\"fields\":[{\"id\":1,\"name\":\"x\",\"required\":false,\"type\":${std.json.encode<str>(low)}}]}"
+            let fs: Vec<tabular.Field> = tabular.parse_fields(std.json.Cursor.new(std.bytes.of_str(json_s))) catch {
+                std.json.Bad { .. } => fail .Unsupported { what: "DuckLake column type $name" }
+            }
+            if fs.len() == 1 { fs[0].typ } else { fail .Unsupported { what: "DuckLake column type $name" } }
+        }
+    }
+}
+
+priv fn dl_build_parts(s: ledger.Shape, name: str, declared: Vec<str>, mut next_id: i32, mut out: Vec<tabular.Part>) fails { Error } {
+    let start: u64 = out.len()
+    let id: i32 = next_id
+    next_id += 1
+    match s {
+        .One { name: tname } => {
+            let typ: tabular.Type = dl_parse_iceberg_type(tname, if start < declared.len() { declared[start] } else { "" })?
+            out.push(tabular.Part { form: .Value, id: id, name: name.clone(), typ: typ, size: 1 })
+        }
+        .List { item } => {
+            out.push(tabular.Part { form: .List, id: id, name: name.clone(), typ: .Other, size: 1 })
+            dl_build_parts(item, "element", declared, mut next_id, mut out)?
+            out[start].size = out.len() - start
+        }
+        .Map { key, value } => {
+            out.push(tabular.Part { form: .Map, id: id, name: name.clone(), typ: .Other, size: 1 })
+            dl_build_parts(key, "key", declared, mut next_id, mut out)?
+            dl_build_parts(value, "value", declared, mut next_id, mut out)?
+            out[start].size = out.len() - start
+        }
+        .Struct { names, items } => {
+            out.push(tabular.Part { form: .Struct, id: id, name: name.clone(), typ: .Other, size: 1 })
+            for i in 0..items.len() {
+                let fnm: str = if i < names.len() { names[i].clone() } else { "f$i" }
+                dl_build_parts(items[i], fnm, declared, mut next_id, mut out)?
+            }
+            out[start].size = out.len() - start
+        }
+    }
+}
+
+priv fn dl_create_table(j: Job, call: scan.SourceCall, inner: Vec<str>, c: sql.CreateTable, mut lake: Lake, pool: objstore.Pool) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if c.query.len() == 0 {
+        let cols: Vec<ledger.NewColumn> = [new_column_of(j, d)? for d in c.columns if d.made.len() == 0]
+        let fields: Vec<tabular.Field> = []
+        let defaults: Vec<Option<ducklake.NewDefault>> = []
+        let next_id: i32 = 1
+        for col in cols {
+            let (f, d) = dl_field_of_column(col, mut next_id)?
+            fields.push(move f)
+            defaults.push(move d)
+        }
+        ducklake.create_table(call, inner, fields, defaults, ducklake.CreateMode { replace: c.replace, if_not_exists: c.absent }, [], [], pool) catch { e => fail .Scan { error: move e } }
+        return nothing(j, pool)?
+    }
+    // CTAS: derive schema from query, write initial Parquet data file(s), and register table + files atomically.
+    let cols: Vec<ledger.NewColumn> = columns_from(j, c.query[0], c.names, false, mut lake, pool)?
+    let fields: Vec<tabular.Field> = []
+    let defaults: Vec<Option<ducklake.NewDefault>> = []
+    let next_id: i32 = 1
+    for col in cols {
+        let (f, d) = dl_field_of_column(col, mut next_id)?
+        fields.push(move f)
+        defaults.push(move d)
+    }
+    let (dir, encrypted) = ducklake.table_write_config(call, inner, pool) catch { e => fail .Scan { error: move e } }
+    let f = Filling {
+        fields: fields.clone(),
+        others: [.Null for _ in fields],
+        lengths: [.None for _ in fields],
+        named: [],
+        by_name: false,
+    }
+    let p: Prepared = prepare_fill(j, c.name, move f, c.query, mut lake, pool)?
+    let a: Answer = j.run(p, pool)?
+    let n_rows: u64 = a.rows()
+    let written_urls: Vec<str> = []
+    let new_files: Vec<ducklake.NewDataFile> = if n_rows > 0 {
+        dl_write_answer_files(a, Picked {}, fields, dir, encrypted, mut written_urls, pool)?
+    } else { [] }
+    let res: Result<(), scan.ScanError> = try ducklake.create_table(call, inner, fields, defaults, ducklake.CreateMode { replace: c.replace, if_not_exists: c.absent }, new_files, written_urls, pool)
+    if move res is .Err(e) { fail .Scan { error: move e } }
+    counted(j, n_rows, pool)?
+}
+
+priv fn dl_alter_table(j: Job, call: scan.SourceCall, inner: Vec<str>, absent: bool, a: sql.Alteration, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let op: ducklake.AlterOp = match a {
+        .AddColumn { column, .. } => {
+            let col: ledger.NewColumn = new_column_of(j, column)?
+            let next_id: i32 = 1
+            let (field, def_val) = dl_field_of_column(col, mut next_id)?
+            .AddColumn { field: move field, default_val: move def_val }
+        }
+        .DropColumn { name, absent: col_absent, .. } => .DropColumn { name: name.clone(), if_exists: col_absent }
+        .RenameColumn { from, to } => .RenameColumn { from: from.clone(), to: to.clone() }
+        .RenameTable { to } => .RenameTable { to: to.clone() }
+        .ColumnType { name, typ, by, .. } => {
+            if by.len() > 0 { fail .Unsupported { what: "ALTER COLUMN TYPE ... USING on a DuckLake table" } }
+            let shape: ledger.Shape = shape_for(any_length(typ, 0)) catch { e => fail located(j.text, e) }
+            let decl: Vec<str> = declared_as(typ) catch { e => fail located(j.text, e) }
+            let next_id: i32 = 1
+            let (field, _) = dl_field_of_column(ledger.NewColumn { name: name.clone(), typ: move shape, declared: move decl }, mut next_id)?
+            .SetType { name: name.clone(), typ: move field }
+        }
+        .Required { name, required } => .SetNotNull { name: name.clone(), not_null: required }
+        .Default { name, value, written } => {
+            if value.len() == 0 {
+                .DropDefault { name: name.clone() }
+            } else {
+                let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
+                let .Some(f) = target.fields.find(|f: tabular.Field| -> bool { !f.inside && same_name(f.name, name) }) else { fail said("there is no column $name") }
+                if f.nested.len() > 0 { fail .Unsupported { what: "the default of $name: DuckLake has none for lists, maps and structs" } }
+                let (made, text) = preset_of(j, value[0], written, .One { name: f.label.clone() }, f.declared)?
+                if dl_default(f.label, made, text) is .Some(d) { .SetDefault { name: name.clone(), value: move d } } else { .DropDefault { name: name.clone() } }
+            }
+        }
+        .Describe { name, text } => {
+            let comment: Option<str> = if text.len() > 0 { .Some(text.clone()) } else { .None }
+            if name.len() == 0 { .CommentTable { comment: move comment } }
+            else { .CommentColumn { name: name.clone(), comment: move comment } }
+        }
+        _ => fail .Unsupported { what: "this ALTER TABLE action on a DuckLake table" }
+    }
+    let res: Result<(), scan.ScanError> = try ducklake.alter_table(call, inner, [move op], pool)
+    match move res {
+        .Ok(_) => {}
+        .Err(e) => {
+            if absent && is_lacking(.Scan { error: e.clone() }, "") { return }
+            fail .Scan { error: move e }
+        }
+    }
+}
+
+// ---- DML helpers (TRUNCATE, INSERT, DELETE, UPDATE, MERGE) ----
+
+priv fn changed_meanwhile(name: Vec<str>) -> Error { .Ledger { error: .Conflict { name: name.clone() } } }
+
+/// Carries out a statement that changes the rows of table `name`, again from the start whenever another writer has changed it meanwhile.
+/// `.None` if it isn't in a DuckLake catalog.
+priv fn dl_rows(j: Job, name: Vec<str>, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Option<Answer>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let .Some((k, inner)) = lake.mounted(name) else { return .None }
+    if !(lake.mounts[k].kind is .Files(.DuckLake)) { return .None }
+    let call: scan.SourceCall = lake.mounts[k].call.clone()
+    let since: u64 = std.sys.Clock.now()
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let more: bool = tries < AMEND_TRIES || ledger.in_time(since)
+        let done: Result<Answer, Error> = try {
+            match s {
+                .Truncate { .. } => counted(j, dl_truncate(call, inner, pool)?, pool)?
+                .Insert { columns, by_name, query, alias, overwrite, conflict, .. } => {
+                    if conflict.len() > 0 { fail .Unsupported { what: "ON CONFLICT on a DuckLake table" } }
+                    dl_insert(j, call, inner, name, columns, by_name, query, alias, overwrite, mut lake, pool)?
+                }
+                _ => dl_amend(j, call, inner, name, s, mut lake, pool)?
+            }
+        }
+        lake.sources.forget_kind(.DuckLake)
+        match move done {
+            .Ok(a) => { return .Some(move a) }
+            .Err(e) => { if !(more && !lake.write_callbacks && e is .Ledger { error: .Conflict { .. } }) { fail e } }
+        }
+        ledger.wait_turn() catch { e => fail ledger_error(e) }
+    }
+}
+
+priv fn dl_truncate(call: scan.SourceCall, inner: Vec<str>, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
+    let expire_ids: Vec<i64> = [df.data_file_id for df in target.data_files]
+    let total_rows: u64 = 0
+    for df in target.data_files { total_rows += df.record_count }
+    for inl in target.inlined { total_rows += inl.row_ids.len() }
+    if expire_ids.len() == 0 && target.inlined.len() == 0 { return 0 }
+    let commit = ducklake.DmlCommit {
+        table_id: target.table_id,
+        expire_data_files: move expire_ids,
+        expire_all_inlined: target.inlined.len() > 0,
+        change_made: "deleted_from_table:${target.table_id}",
+    }
+    let done: bool = ducklake.commit_dml(call, inner, target, commit, [], pool) catch { e => fail .Scan { error: move e } }
+    if !done { fail changed_meanwhile(inner) }
+    total_rows
+}
+
+/// How a statement's columns go with those of `target`.
+priv fn dl_filling(target: ducklake.WriteTarget, columns: Vec<str>, by_name: bool, lake: Lake) -> Filling fails { Error } {
+    let top: Vec<tabular.Field> = [f.clone() for f in target.fields if !f.inside && f.typ != .Unknown]
+    let others: Vec<sql.Expr> = []
+    for f in top {
+        let own: Option<ducklake.NewDefault> = for (id, d) in target.defaults { if id == f.id { break .Some(d.clone()) } } else { .None }
+        let .Some(d) = own else { others.push(.Null); continue }
+        others.push(if d.sql { preset_in(tabular.Field { preset: d.text.clone(), ..f.clone() }, lake)? } else { .Text { value: d.text.clone() } })
+    }
+    Filling { fields: top.clone(), others: move others, lengths: [.None for _ in top], named: columns.clone(), by_name: by_name }
+}
+
+priv fn dl_insert(
+    j: Job,
+    call: scan.SourceCall,
+    inner: Vec<str>,
+    name: Vec<str>,
+    columns: Vec<str>,
+    by_name: bool,
+    query: Vec<sql.Query>,
+    alias: str,
+    overwrite: bool,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
+    let f: Filling = dl_filling(target, columns, by_name, lake)?
+    let fields: Vec<tabular.Field> = f.fields.clone()
+    let nf: u64 = fields.len()
+    let p: Prepared = prepare_fill(j, name, move f, query, mut lake, pool, .None, alias)?
+    let a: Answer = j.run(p, pool)?
+    let n_rows: u64 = a.rows()
+    let written_urls: Vec<str> = []
+    let new_files: Vec<ducklake.NewDataFile> = if n_rows > 0 {
+        dl_write_answer_files(a, Picked {}, fields, target.dir, target.encrypted, mut written_urls, pool)?
+    } else { [] }
+    let expire_ids: Vec<i64> = if overwrite { [df.data_file_id for df in target.data_files] } else { [] }
+    let expire_inl: bool = overwrite && target.inlined.len() > 0
+    if new_files.len() > 0 || expire_ids.len() > 0 || expire_inl {
+        let change: str = if overwrite && (expire_ids.len() > 0 || expire_inl) {
+            if new_files.len() > 0 { "deleted_from_table:${target.table_id},inserted_into_table:${target.table_id}" }
+            else { "deleted_from_table:${target.table_id}" }
+        } else {
+            "inserted_into_table:${target.table_id}"
+        }
+        let commit = ducklake.DmlCommit {
+            table_id: target.table_id,
+            new_files: move new_files,
+            expire_data_files: move expire_ids,
+            expire_all_inlined: expire_inl,
+            change_made: move change,
+        }
+        let done: bool = ducklake.commit_dml(call, inner, target, commit, written_urls, pool) catch { e => fail .Scan { error: move e } }
+        if !done { fail changed_meanwhile(name) }
+    }
+    if j.returning.len() > 0 { a.from(nf) } else { counted(j, n_rows, pool)? }
+}
+
+priv fn dl_amend(
+    j: Job,
+    call: scan.SourceCall,
+    inner: Vec<str>,
+    name: Vec<str>,
+    s: sql.Statement,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if s is .Update { sets, .. } {
+        for x in sets {
+            for e in x.value {
+                if aggregate_inside(e, lake.extensions) is .Some(agg) {
+                    fail said("the new value of a column can't be an aggregate, as $agg is: take it from a query in parentheses")
+                }
+            }
+        }
+    }
+    let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
+    // The commit compares the table with `target`, so what is read from here on may be newer, but not older.
+    lake.sources.forget_kind(.DuckLake)
+    // Open the target table via the normal mounted reader so the scan sees data files, delete files, and inlined rows.
+    let target_tables: Vec<TableInfo> = []
+    let todo: Vec<Vec<str>> = [name.clone()]
+    let _ = open_mounted(mut todo, mut lake, pool, mut target_tables)?
+    let .Some(ti) = target_tables.find_index(|t: TableInfo| -> bool { t.path == name }) else {
+        fail .Catalog { error: .NoTable { name: name.clone() } }
+    }
+    let target_info: TableInfo = target_tables[ti].clone()
+    let target_table: tabular.Table = target_info.table.clone()
+    // The statement is planned with the columns of both, so they have to be the same ones.
+    for f in target.fields { if !target_table.fields.any(|g: tabular.Field| -> bool { g.id == f.id && g.name == f.name }) { fail changed_meanwhile(name) } }
+
+    let given: Vec<str> = if s is .Merge { merge } { columns_of_source(merge, j, mut lake, pool)? } else { [] }
+    let f: Filling = dl_filling(target, [], false, lake)?
+    let write_fields: Vec<tabular.Field> = f.fields.clone()
+    let m: Amending = amending(s, name, move f, false, given, j.returning) catch { e => fail located(j.text, e) }
+    let q: sql.Query = m.query.clone()
+    q.with = j.with.clone()
+    q.zone = j.zone.clone()
+    q.arrows = j.arrows
+    q.collation = j.collation.clone()
+    if q.body is .Select { select } {
+        let all: sql.Select = select.clone()
+        all.items = m.items.clone()
+        q.body = sql.Body.Select { select: move all }
+    }
+    let others: Names = names_in(q)
+    others.paths = [n.clone() for n in others.paths if n != [TARGET]]
+    let tables: Vec<TableInfo> = open_noted(others, j.text, j.known, mut lake, pool, j.limits)?
+    for i in 0..tables.len() {
+        if tables[i].path == name {
+            tables[i].table = target_table.clone()
+            tables[i].source = target_info.source.clone()
+        }
+    }
+    if others.counted { count_tables(mut tables) }
+    add_virtuals(mut tables, others.columns)
+    let t: tabular.Table = target_table.clone()
+    if others.counted { count_rows(mut t) }
+    add_virtual(mut t, others.columns)
+    tables.push(TableInfo { path: [TARGET], table: move t, source: target_info.source.clone(), placed: true })
+    let pivots: Vec<(u64, Vec<str>)> = find_pivots(others, tables, j.text, j.known, mut lake, pool, j.limits.scan)?
+    let need_reg: bool = query_uses_regclass(q, tables, j.known, lake) || regclass_in_amending(m)
+    let regclasses: Option<str> = maybe_regclasses(need_reg, mut lake, pool)?
+    let b: Statement = optimize(bind_amending(q, tables, j.known, m, lake.now(), lake.lucky(), pivots, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire, lake.extensions) catch { e => fail located(j.text, e) })
+    if lake.extensions.len() > 0 && query_callbacks(b, lake.extensions) { lake.write_callbacks = true }
+    lake.sow(b)
+    b.numbers = lake.numbering()
+    lake.list_sources(b, tables, pool) catch { e => fail located(j.text, e) }
+    let p = Prepared { statement: move b, tables: move tables }
+    let a: Answer = j.run(p, pool)?
+    if m.branches.any(|b_act: Branch| -> bool { b_act.act == .Error }) { check_errors(a, m)? }
+    let struck = Struck { acts: [b_act.act for b_act in m.branches] }
+    let taken: Taken = struck.take(a.column(0), a.column(1), a.rows())
+    if struck.twice && m.once { fail matched_twice() }
+    if struck.count == 0 {
+        return if j.returning.len() > 0 { a.from(m.end()).only([]) } else { counted(j, 0, pool)? }
+    }
+    let written_urls: Vec<str> = []
+    let new_files: Vec<ducklake.NewDataFile> = if taken.kept.len() > 0 {
+        dl_write_answer_files(a, Picked { base: LEAD, rows: taken.kept.clone() }, write_fields, target.dir, target.encrypted, mut written_urls, pool)?
+    } else { [] }
+    // Map each deleted (file_url, positions) to either a data file delete/expiry or an inlined-row expiry.
+    let gone: Vec<Gone> = struck.gone(places_in(a, p))
+    let expire_data_files: Vec<i64> = []
+    let new_deletes: Vec<ducklake.NewDeleteFile> = []
+    let expire_inlined: Vec<(str, Vec<i64>)> = []
+    let build_res: Result<(), Error> = try {
+        for g in gone {
+            let df_idx: Option<u64> = for i in 0..target.data_files.len() {
+                if target.data_files[i].url == g.url { break .Some(i) }
+            } else { .None }
+            if df_idx is .Some(di) {
+                let df: view ducklake.LiveDataFile = target.data_files[di]
+                let all_bits: bitmap.Roaring64 = g.rows.clone()
+                if df.delete_url is .Some(du) {
+                    let prev: Vec<i64> = ducklake.read_delete_positions(du, df.delete_file_size, df.delete_encryption_key, pool) catch { e => fail .Scan { error: move e } }
+                    for pos in prev { if pos >= 0 { let _ = all_bits.insert(pos.to_u64()) } }
+                }
+                if g.whole || all_bits.len() >= df.record_count {
+                    expire_data_files.push(df.data_file_id)
+                } else {
+                    let sorted_pos: Vec<i64> = [pos.to_i64() for pos in all_bits.to_vec()]
+                    let del: ducklake.NewDeleteFile = dl_write_delete_file(df, sorted_pos, target.dir, target.encrypted, mut written_urls, pool)?
+                    new_deletes.push(move del)
+                }
+                continue
+            }
+            // Check inlined tables (synthetic URL: inline://ducklake/<uuid>/<table_name>/<hash>.parquet).
+            let found: bool = for inl in target.inlined {
+                if g.url.starts_with(inl.inline_url_prefix) {
+                    let rids: Vec<i64> = []
+                    for pos in g.rows.to_vec() {
+                        if pos >= inl.row_ids.len() { fail changed_meanwhile(name) }
+                        rids.push(inl.row_ids[pos])
+                    }
+                    if rids.len() > 0 { expire_inlined.push((inl.table_name.clone(), move rids)) }
+                    break true
+                }
+            } else { false }
+            // The table was read after `target`.
+            if !found { fail changed_meanwhile(name) }
+        }
+    }
+    if move build_res is .Err(e) {
+        if written_urls.len() > 0 { pool.remove_all(written_urls) ?? () }
+        fail e
+    }
+    let has_del: bool = expire_data_files.len() > 0 || new_deletes.len() > 0 || expire_inlined.len() > 0
+    let has_ins: bool = new_files.len() > 0
+    if has_del || has_ins {
+        let change: str = if has_del && has_ins {
+            "deleted_from_table:${target.table_id},inserted_into_table:${target.table_id}"
+        } else if has_del {
+            "deleted_from_table:${target.table_id}"
+        } else {
+            "inserted_into_table:${target.table_id}"
+        }
+        let commit = ducklake.DmlCommit {
+            table_id: target.table_id,
+            new_files: move new_files,
+            expire_data_files: move expire_data_files,
+            new_deletes: move new_deletes,
+            expire_inlined: move expire_inlined,
+            change_made: move change,
+        }
+        let done: bool = ducklake.commit_dml(call, inner, target, commit, written_urls, pool) catch { e => fail .Scan { error: move e } }
+        if !done { fail changed_meanwhile(name) }
+    }
+    if j.returning.len() > 0 { a.from(m.end()).only(taken.told) } else { counted(j, struck.count, pool)? }
+}
+
+// ---- Parquet data & position-delete file writers ----
+
+/// Writes rows of `a` (subset `p`) to a DuckLake Parquet data file (plain or `PARE` encrypted) in `dir`.
+priv fn dl_write_answer_files(
+    a: Answer,
+    p: Picked,
+    fields: Vec<tabular.Field>,
+    dir: str,
+    encrypted: bool,
+    mut written_urls: Vec<str>,
+    pool: objstore.Pool,
+) -> Vec<ducklake.NewDataFile> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let n_rows: u64 = if p.rows.len() > 0 { p.rows.len() } else { a.rows() }
+    if n_rows == 0 { return [] }
+    let opt = pqwrite.Options { codec: .Zstd, deltas: false }
+    let shapes: Vec<Option<pqwrite.Shape>> = shapes_of(a, p, fields)
+    let schema: pqwrite.Schema = pqwrite.Schema.shaped(fields, shapes) catch { e => fail write_error(e) }
+    let f: pqwrite.File = pqwrite.File.new(schema)
+    let order: Vec<u32> = p.rows.clone()
+    let from: u64 = 0
+    let rg_count: u64 = 0
+    while from < n_rows {
+        let to: u64 = std.num.min(from + opt.group_rows, n_rows)
+        let chunks: Vec<pqwrite.Chunk> = encode_batch(a, p, schema, order, Batch { part: 0, from: from, to: to }, opt) catch { e => fail write_error(e) }
+        f.add_group(schema, to - from, chunks, opt)
+        rg_count += 1
+        from = to
+    }
+    let enc_b64: str = ""
+    if encrypted {
+        let (key, b64) = ducklake.random_encryption_key() catch { e => fail .Scan { error: move e } }
+        let prefix: [u8; 4] = ducklake.random_nonce_prefix() catch { e => fail .Scan { error: move e } }
+        f.finish_encrypted(schema, key, prefix) catch { e => fail .Scan { error: .Parquet { url: dir.clone(), error: move e } } }
+        enc_b64 = move b64
+    } else {
+        f.finish(schema, opt)
+    }
+    let footer_size: u64 = f.footer
+    // Extract per-column stats for every top-level primitive field.
+    let vast: Vec<i32> = dl_vast(fields)
+    let col_stats: Vec<ducklake.NewColStat> = []
+    for li in 0..schema.leaves.len() {
+        let leaf: view pqwrite.Leaf = schema.leaves[li]
+        let tot: view pqwrite.Total = f.totals[li]
+        if leaf.id <= 0 { continue }
+        let non_null: u64 = if tot.values >= tot.nulls { tot.values - tot.nulls } else { 0 }
+        // The file has the nearest double of these.
+        let told: bool = !vast.contains(leaf.id)
+        let lo_str: Option<str> = if told && tot.lo is .Some(b) { ducklake.ducklake_stat_str(leaf.typ, b) } else { .None }
+        let hi_str: Option<str> = if told && tot.hi is .Some(b) { ducklake.ducklake_stat_str(leaf.typ, b) } else { .None }
+        let is_float: bool = leaf.typ is .Float | .Double
+        col_stats.push(ducklake.NewColStat {
+            column_id: leaf.id,
+            column_size_bytes: tot.bytes,
+            value_count: non_null,
+            null_count: tot.nulls,
+            min_value: move lo_str,
+            max_value: move hi_str,
+            contains_nan: if is_float { .Some(tot.nans > 0) } else { .None },
+            min_is_exact: true,
+            max_is_exact: true,
+        })
+    }
+    let bytes: Vec<u8> = f.take()
+    let file_size: u64 = bytes.len()
+    let uuid: str = ducklake.new_uuid() catch { e => fail .Scan { error: move e } }
+    let rel_name: str = "ducklake-${uuid}.parquet"
+    let full_url: str = if dir.ends_with("/") { "$dir$rel_name" } else { "$dir/$rel_name" }
+    pool.put_owned(full_url, move bytes) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+    written_urls.push(move full_url)
+    [ducklake.NewDataFile {
+        path: move rel_name,
+        path_is_relative: true,
+        record_count: n_rows,
+        file_size_bytes: file_size,
+        footer_size: footer_size,
+        row_group_count: rg_count,
+        encryption_key: move enc_b64,
+        col_stats: move col_stats,
+    }]
+}
+
+/// The ids of the columns, and of what is inside others, that are HUGEINT or UHUGEINT.
+priv fn dl_vast(fields: Vec<tabular.Field>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for f in fields {
+        for i in 0..f.declared.len() {
+            if !(f.declared[i] is "HUGEINT" | "UHUGEINT") { continue }
+            out.push(if i < f.nested.len() && i > 0 { f.nested[i].id } else { f.id })
+        }
+    }
+    out
+}
+
+/// Writes a DuckLake position-delete Parquet file (`file_path`, `pos`) for `df` (plain or `PARE` encrypted).
+priv fn dl_write_delete_file(
+    df: ducklake.LiveDataFile,
+    positions: Vec<i64>,
+    dir: str,
+    encrypted: bool,
+    mut written_urls: Vec<str>,
+    pool: objstore.Pool,
+) -> ducklake.NewDeleteFile needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let path_id: i64 = words.intern(std.bytes.of_str(df.url)).to_i64()
+    let names: Vec<i64> = Vec.filled<i64>(positions.len(), path_id)
+    let opt = pqwrite.Options { codec: .Zstd, deltas: false }
+    let (schema, f) = positions_file(names, words, positions, opt)?
+    let rg_count: u64 = f.splits.len()
+    let enc_b64: str = ""
+    if encrypted {
+        let (key, b64) = ducklake.random_encryption_key() catch { e => fail .Scan { error: move e } }
+        let prefix: [u8; 4] = ducklake.random_nonce_prefix() catch { e => fail .Scan { error: move e } }
+        f.finish_encrypted(schema, key, prefix) catch { e => fail .Scan { error: .Parquet { url: dir.clone(), error: move e } } }
+        enc_b64 = move b64
+    } else {
+        f.finish(schema, opt)
+    }
+    let footer_size: u64 = f.footer
+    let bytes: Vec<u8> = f.take()
+    let file_size: u64 = bytes.len()
+    let uuid: str = ducklake.new_uuid() catch { e => fail .Scan { error: move e } }
+    let rel_name: str = "ducklake-${uuid}-delete.parquet"
+    let full_url: str = if dir.ends_with("/") { "$dir$rel_name" } else { "$dir/$rel_name" }
+    pool.put_owned(full_url, move bytes) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+    written_urls.push(move full_url)
+    ducklake.NewDeleteFile {
+        data_file_id: df.data_file_id,
+        old_delete_file_id: df.delete_file_id,
+        path: move rel_name,
+        path_is_relative: true,
+        delete_count: positions.len(),
+        file_size_bytes: file_size,
+        footer_size: footer_size,
+        row_group_count: rg_count,
+        encryption_key: move enc_b64,
+    }
+}

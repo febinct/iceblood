@@ -30,14 +30,11 @@ priv fn find_views(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) ->
     if placed.len() == 0 { return out }
     let places: Vec<(Vec<str>, str)> = [(names[i].clone(), folder_of(names[i], lake)?) for i in placed]
     let found: Vec<Result<Option<ledger.View>, ledger.LedgerError>> = ledger.view_folders(places, pool) catch {
-        ledger.LedgerError.Store { .. } => return out
         e => fail ledger_error(e)
     }
     for k in 0..placed.len() {
         match found[k] {
             .Ok(v) => { out[placed[k]] = v.clone() }
-            // A web server that lists nothing, for one, has no views.
-            .Err(ledger.LedgerError.Store { .. }) | .Err(ledger.LedgerError.Unsupported { .. }) => {}
             .Err(e) => fail ledger_error(e),
         }
     }
@@ -51,10 +48,12 @@ priv fn open_views(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) ->
     for i in 0..names.len() {
         let .Some(v) = found[i] else { continue }
         let n: view Vec<str> = names[i]
+        check_table_right(lake, n, .Select)?
         let away: Vec<str> = if in_catalog(n, lake) { lake.rest[0].named_in(n, 2) } else { [] }
         // An attached place may be called like the view's own namespace, which the view doesn't mean.
         if away.len() == 0 && v.space.len() > 0 && in_catalog(n, lake) && lake.mount_called(v.space[0]) is .Some(_) { away = [lake.rest[0].current()] }
-        let (q, wanted) = sql.parse_counting(v.text) catch { sql.SyntaxError { what, .. } => fail said("in view ${std.text.join(n, ".")}: $what") }
+        let vkey: str = "view:${lake.key(n)}"
+        let (q, wanted) = parse_view(mut lake, vkey, v.text) catch { sql.SyntaxError { what, .. } => fail said("in view ${std.text.join(n, ".")}: $what") }
         if wanted > 0 { fail said("in view ${std.text.join(n, ".")}: there are parameters without values") }
         if lake.kept.nulls is .Some(_) || lake.kept.descending || !lake.kept.dividing.is_usual() {
             // The reader's order and settings hold, not those of the session which made the view.
@@ -71,12 +70,12 @@ priv fn open_views(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) ->
         }
         let space: Vec<str> = away.clone()
         space.append_cloned(v.space)
-        out.push(view_info(n, ViewInfo { query: move q, columns: v.columns.clone(), space: move space, catalog: move away, others: move others, secure: v.secure }))
+        out.push(view_info(n, ViewInfo { query: move q, columns: v.columns.clone(), space: move space, catalog: move away, others: move others, secure: v.secure }, origin_for_path(n, lake)))
     }
     out
 }
 
-priv fn view_info(path: Vec<str>, move v: ViewInfo) -> TableInfo { TableInfo { path: path.clone(), table: tabular.Table { location: "", version: 2, fields: [], past: [], specs: [], snapshot: .None, aliases: [] }, view: [move v] } }
+priv fn view_info(path: Vec<str>, move v: ViewInfo, origin: TableOrigin = .Unknown) -> TableInfo { TableInfo { path: path.clone(), table: tabular.Table { location: "", version: 2, fields: [], past: [], specs: [], snapshot: .None, aliases: [] }, view: [move v], origin: origin.clone() } }
 
 /// `v` with the schema of the view before each name without one of a table or view that is there. A view looks its names up in its own schema
 /// first, as in DuckDB, while Iceberg's `default-namespace` is only the one that is current now, which holds for the names that this leaves.
@@ -106,6 +105,28 @@ priv fn beside_view(v: ViewText, mut lake: Lake, pool: objstore.Pool) -> Option<
     if places.len() == 0 { .None } else { .Some(renamed_at(v.text, places)) }
 }
 
+/// Where the identifier or quoted name starting at byte `at` in `text` ends.
+priv fn token_end(text: str, at: u64, name: str) -> u64 {
+    let b: [u8] = text
+    if at < b.len() && b[at] is '"' | '`' | '\'' {
+        let quote: u8 = b[at]
+        let i: u64 = at + 1
+        while i < b.len() {
+            let c: u8 = b[i]
+            i += 1
+            if c == quote {
+                if i < b.len() && b[i] == quote {
+                    i += 1
+                    continue
+                }
+                return i
+            }
+        }
+        return i
+    }
+    at + name.len()
+}
+
 /// `text` with other names in the place of some: each with where it is and what goes there.
 priv fn renamed_at(text: str, move places: Vec<(str, u64, str)>) -> str {
     places.sort_by { (a: (str, u64, str), b: (str, u64, str)) -> Ordering => a.1.cmp(b.1) }
@@ -115,7 +136,7 @@ priv fn renamed_at(text: str, move places: Vec<(str, u64, str)>) -> str {
         // What two of its parts read is found twice.
         if at < done { continue }
         out.push("${text[done..at]}$to")
-        done = at + (if text[at..].starts_with("\"") { quoted_name(name).len() } else { name.len() })
+        done = token_end(text, at, name)
     }
     out.push(text[done..])
     out
@@ -132,6 +153,13 @@ priv fn settled_text(text: str, base: Vec<str>, space: Vec<str>, folder: bool) -
 }
 
 priv fn create_view(j: Job, v: ViewText, q: sql.Query, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // A view's text never sees PL/pgSQL block variables or EXECUTE parameters.
+    let prev_vars: Vec<PlFrame> = std.mem.replace<Vec<PlFrame>>(mut lake.pl_vars, [])
+    let prev_params: Vec<PlValue> = std.mem.replace<Vec<PlValue>>(mut lake.pl_params, [])
+    defer {
+        lake.pl_vars = move prev_vars
+        lake.pl_params = move prev_params
+    }
     if is_place(v.name) { fail said("a view can't be named by a place") }
     if v.replace && v.absent { fail said("OR REPLACE and IF NOT EXISTS don't go together") }
     if j.known.len() > 0 { fail said("a view can't have parameters") }
@@ -204,6 +232,8 @@ priv fn is_table_now(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> boo
 
 /// Makes the view of `v`, or gives `old` that text. Returns false if the name is taken.
 priv fn put_view(v: ViewText, text: str, columns: Vec<ledger.NewColumn>, old: Option<ledger.View>, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_commit_own(lake, v.name)?
+    forget_parsed_view(mut lake, "view:${lake.key(v.name)}")
     if in_catalog(v.name, lake) {
         let space: Vec<str> = lake.space.clone()
         return ledger.put_view_named(full_name(v.name, lake), text, space, columns, old, mut lake.rest[0], pool, v.secure) catch { e => fail ledger_error(e) }
@@ -220,6 +250,8 @@ priv fn tables_through(q: sql.Query, mut lake: Lake, pool: objstore.Pool) -> Vec
 
 /// Drops a view and says whether there was one.
 priv fn drop_view(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_commit_own(lake, name)?
+    forget_parsed_view(mut lake, "view:${lake.key(name)}")
     if in_catalog(name, lake) {
         if lake.rest[0].drop_view(full_name(name, lake), pool) catch { e => fail .Catalog { error: e.clone() } } { return true }
     } else if find_view(name, mut lake, pool)? is .Some(_) {
@@ -232,7 +264,13 @@ priv fn drop_view(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> bool n
 }
 
 priv fn rename_view(name: Vec<str>, absent: bool, to: str, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
-    let .Some(v) = find_view(name, mut lake, pool)? else {
+    check_commit_own(lake, name)?
+    check_commit_own(lake, renamed_target(name, to))?
+    forget_parsed_view(mut lake, "view:${lake.key(name)}")
+    forget_parsed_view(mut lake, "view:${lake.key(renamed_target(name, to))}")
+    let found: Option<ledger.View> = find_view(name, mut lake, pool)?
+    if found is .None && lake.look_up([name.clone()], pool) { found = find_view(name, mut lake, pool)? }
+    let .Some(v) = found else {
         if absent { return }
         fail said("there is no view ${std.text.join(name, ".")}")
     }

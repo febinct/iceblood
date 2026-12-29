@@ -297,12 +297,12 @@ SELECT union_extract(union_value(num := 7), 'num');  -- 7
 
 ### union_tag
 
-`union_tag(u UNION) → VARCHAR`
+`union_tag(u UNION) → ENUM`
 
-Name of the member that the union holds.
+Name of the member that the union holds, as an `ENUM` of the union's member names in their order.
 
 ```sql
-SELECT union_tag(union_value(num := 7));  -- 'num'
+SELECT union_tag(union_value(num := 7));  -- num
 ```
 
 ## Enums

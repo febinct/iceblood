@@ -57,44 +57,164 @@ pub fn rare_places(needle: [u8]) -> (u64, u64) requires needle.len() > 0 {
     (std.num.min(best.1, next.1), std.num.max(best.1, next.1))
 }
 
+/// Scans `ha` and `hb` 64 bytes at a time from `from` while 64 bytes remain before `stop`, returning
+/// the first offset where any lane matches both `xa` and `yb`, or the offset where scanning stopped.
+/// Kept call-free so SIMD constants stay in registers without spilling across cold verification calls.
+@inline(never)
+@overflow(wrap)
+priv fn scan_rare_64(ha: [u8], hb: [u8], xa: u8, yb: u8, from: u64, stop: u64) -> u64
+    requires stop <= ha.len() && stop <= hb.len()
+{
+    let x: simd<u8, 16> = std.simd.u8x16.splat(xa)
+    let y: simd<u8, 16> = std.simd.u8x16.splat(yb)
+    let ff: simd<u8, 16> = std.simd.u8x16.splat(255u8)
+    let zero: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+    let sa: [u8] = ha[0..stop]
+    let sb: [u8] = hb[0..stop]
+    let i: u64 = from
+    if stop < 64 { return i }
+    let limit: u64 = stop - 64
+    while i <= limit {
+        let m0 = (std.simd.u8x16.load(sa, i) == x) & (std.simd.u8x16.load(sb, i) == y)
+        let m1 = (std.simd.u8x16.load(sa, i + 16) == x) & (std.simd.u8x16.load(sb, i + 16) == y)
+        let m2 = (std.simd.u8x16.load(sa, i + 32) == x) & (std.simd.u8x16.load(sb, i + 32) == y)
+        let m3 = (std.simd.u8x16.load(sa, i + 48) == x) & (std.simd.u8x16.load(sb, i + 48) == y)
+        if std.simd.u8x16.reduce_add(std.simd.u8x16.select((m0 | m1) | (m2 | m3), ff, zero)) != 0u8 { return i }
+        i += 64
+    }
+    i
+}
+
+/// Same as [[scan_rare_64]] for a single rare byte (`a == b`).
+@inline(never)
+@overflow(wrap)
+priv fn scan_one_64(ha: [u8], xa: u8, from: u64, stop: u64) -> u64
+    requires stop <= ha.len()
+{
+    let x: simd<u8, 16> = std.simd.u8x16.splat(xa)
+    let ff: simd<u8, 16> = std.simd.u8x16.splat(255u8)
+    let zero: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+    let sa: [u8] = ha[0..stop]
+    let i: u64 = from
+    if stop < 64 { return i }
+    let limit: u64 = stop - 64
+    while i <= limit {
+        let m0 = std.simd.u8x16.load(sa, i) == x
+        let m1 = std.simd.u8x16.load(sa, i + 16) == x
+        let m2 = std.simd.u8x16.load(sa, i + 32) == x
+        let m3 = std.simd.u8x16.load(sa, i + 48) == x
+        if std.simd.u8x16.reduce_add(std.simd.u8x16.select((m0 | m1) | (m2 | m3), ff, zero)) != 0u8 { return i }
+        i += 64
+    }
+    i
+}
+
+/// How many bytes to go through 32 at a time after a place where both rare bytes match. In texts made of few words, the next is near.
+priv const DENSE: u64 = 128
+
 /// The next place from `from` on where `needle` is in `hay` and ends by `to`. Looks for the needle's bytes at
-/// places `a` and `b`, 32 places at a time, also past `to` as long as `hay` goes on.
+/// places `a` and `b`, also past `to` as long as `hay` goes on: 32 places at a time at first and after each candidate, then 64, which finds
+/// the next one faster if it is far but has to look at its places again.
 @overflow(wrap)
 pub fn find_rare(hay: [u8], needle: [u8], a: u64, b: u64, from: u64, to: u64) -> Option<u64>
     requires a < needle.len() && b < needle.len() && to <= hay.len()
 {
     let m: u64 = needle.len()
+    if to < m || from > to - m { return .None }
+    let last: u64 = to - m
+    let xa: u8 = needle[a]
+    let yb: u8 = needle[b]
+    let far: u64 = std.num.max(a, b)
+    let avail: u64 = hay.len() - far
+    let ha: [u8] = hay[a..a + avail]
+    let hb: [u8] = hay[b..b + avail]
     let i: u64 = from
-    let x = std.simd.u8x32.splat(needle[a])
-    let y = std.simd.u8x32.splat(needle[b])
-    while i + m <= to && i + 32 + m <= hay.len() {
-        let hit: u32 = ((std.simd.u8x32.load(hay, i + a) == x) & (std.simd.u8x32.load(hay, i + b) == y)).bitmask()
+    let stop32: u64 = std.num.min(avail, std.u64.saturating_add(last, 32))
+    let stop64: u64 = std.num.min(avail, std.u64.saturating_add(last, 64))
+    let x2: simd<u8, 32> = std.simd.u8x32.splat(xa)
+    let y2: simd<u8, 32> = std.simd.u8x32.splat(yb)
+    let dense: u64 = i + DENSE
+    while stop32 >= 32 && i <= stop32 - 32 {
+        if i >= dense && stop64 >= 64 && i <= stop64 - 64 {
+            i = if a == b { scan_one_64(ha, xa, i, stop64) } else { scan_rare_64(ha, hb, xa, yb, i, stop64) }
+            dense = i + DENSE
+            continue
+        }
+        let hit: u32 = ((std.simd.u8x32.load(ha, i) == x2) & (std.simd.u8x32.load(hb, i) == y2)).bitmask()
         while hit != 0 {
             let at: u64 = i + std.u64.trailing_zeros(hit.to_u64())
-            if at + m > to { return .None }
+            if at > last { return .None }
             if std.slice.eq<u8>(hay[at..at + m], needle) { return .Some(at) }
+            dense = i + DENSE
             hit &= hit - 1
         }
         i += 32
     }
-    while i + m <= to {
-        if hay[i + a] == needle[a] && hay[i + b] == needle[b] && std.slice.eq<u8>(hay[i..i + m], needle) { return .Some(i) }
+    if i <= last && avail >= 16 {
+        let x: simd<u8, 16> = std.simd.u8x16.splat(xa)
+        let y: simd<u8, 16> = std.simd.u8x16.splat(yb)
+        let stop16: u64 = std.num.min(avail, std.u64.saturating_add(last, 16))
+        while stop16 >= 16 && i <= stop16 - 16 {
+            let hit: u32 = ((std.simd.u8x16.load(ha, i) == x) & (std.simd.u8x16.load(hb, i) == y)).bitmask()
+            while hit != 0 {
+                let at: u64 = i + std.u64.trailing_zeros(hit.to_u64())
+                if at > last { return .None }
+                if std.slice.eq<u8>(hay[at..at + m], needle) { return .Some(at) }
+                hit &= hit - 1
+            }
+            i += 16
+        }
+    }
+    while i <= last {
+        if ha[i] == xa && hb[i] == yb && std.slice.eq<u8>(hay[i..i + m], needle) { return .Some(i) }
         i += 1
     }
     .None
 }
 
-/// Where a search through strings that lie one after another has got to: one past the place of the next match, 0 before
-/// the first search, and [[NO_MATCH]] when there is none up to the end.
-priv const NO_MATCH: u64 = 0xffff_ffff_ffff_ffff
+/// How far a search through strings that lie one after another runs ahead of them. The lengths of the strings are read after it, each at a
+/// place that only the one before tells, so they should still be in the nearest cache by then.
+priv const STRETCH: u64 = 16_384
 
-/// Whether `src[from..to]` holds `what`, where `next` is kept from one string to the next. A match that runs over the
-/// end of a string, or starts before the first, is none of it.
+/// Whether `src[from..to]` holds `what`, where `next` is kept from one string to the next and is 0 before the first. No match starts between
+/// a string and `next / 2`, and if `next` is odd one does start there. A match that runs over the end of a string, or starts before the first,
+/// is none of it.
 @inline
 @overflow(wrap)
 priv fn holds_next(what: Needle, src: [u8], from: u64, to: u64, mut next: u64) -> bool {
-    if next <= from { next = if find_rare(src, what.bytes, what.a, what.b, from, src.len()) is .Some(at) { at + 1 } else { NO_MATCH } }
-    next != NO_MATCH && next - 1 + what.bytes.len() <= to && (what.all.len() == 0 || what.has_all(src, from, to))
+    let m: u64 = what.bytes.len()
+    // Most strings hold none and end before the next match.
+    if (next >> 1) + m > to { return false }
+    if (next & 1) == 0 || (next >> 1) < from { next = next_match(what, src, std.num.max(next >> 1, from), to) }
+    (next & 1) == 1 && (next >> 1) + m <= to && (what.all.len() == 0 || what.has_all(src, from, to))
+}
+
+/// The place of the first match from `from` on for [[holds_next]], or one that all matches come after and at which none ends by `to`.
+@inline(never)
+@overflow(wrap)
+priv fn next_match(what: Needle, src: [u8], from: u64, to: u64) -> u64 {
+    let m: u64 = what.bytes.len()
+    let at: u64 = from
+    while at + m <= to {
+        let end: u64 = std.num.min(src.len(), std.num.max(at + m, at + STRETCH))
+        if find_rare(src, what.bytes, what.a, what.b, at, end) is .Some(k) { return k * 2 + 1 }
+        at = end - m + 1
+    }
+    at * 2
+}
+
+/// Reads a word of each cache line of `src[from..to]`. A walk over strings waits for each length before it knows where the next is; these
+/// reads don't wait for each other. Returns their sum, which keeps them from being left out.
+@inline(never)
+@overflow(wrap)
+priv fn warm(src: [u8], from: u64, to: u64) -> u64 requires to <= src.len() {
+    let sum: u64 = 0
+    let i: u64 = from
+    while i + 8 <= to {
+        sum += std.bytes.load_u64_le(src, i)
+        i += 64
+    }
+    sum
 }
 
 /// Where the strings that matter end, in ascending or descending order: at `text`, which itself matters unless `shut`.
@@ -109,7 +229,7 @@ pub struct Edge {
 pub fn Edge.is_passed_by(e: Edge, x: [u8]) -> bool {
     // Most differ in the first byte.
     if x.len() > 0 && e.text.len() > 0 && x[0] != e.text[0] { return (x[0] > e.text[0]) != e.descending }
-    let at: Ordering = if e.descending { std.slice.cmp(e.text, x) } else { std.slice.cmp(x, e.text) }
+    let at: Ordering = if e.descending { compare_texts(e.text, x) } else { compare_texts(x, e.text) }
     at == .Greater || (e.shut && at == .Equal)
 }
 
@@ -132,6 +252,8 @@ priv fn number_wanted(mut c: ColumnCursor, given: Option<view StrTable>, mut nam
     // One place serves one search.
     let dull: Option<Needle> = if what is .None && given is .None { names.dull_without.clone() } else { .None }
     let empty: u32 = NO_ID
+    // As in [[number_dictionary]].
+    let looked_up_later: bool = given is .None && names.loose && !names.measured && c.dict_len > LONG_DICT && (names.copied || c.dict_len * 8 > c.rows_left)
     for i in 0..c.dict_len {
         let (from, to): (u64, u64) = (c.sc.dict_str_off[i], c.sc.dict_str_off[i + 1])
         let x: [u8] = src[from..to]
@@ -142,8 +264,9 @@ priv fn number_wanted(mut c: ColumnCursor, given: Option<view StrTable>, mut nam
                 continue
             }
         }
-        c.remap.push(if (filled && from == to) || (if c.wants is .Some(t) { !t.wants(x) } else { false }) || (if what is .Some(w) { !holds_next(w, src, from, to, mut next) } else { false }) || (if edge is .Some(e) { e.is_passed_by(x) } else { false }) || !bloom_has_text(among, x) { NO_ID } else if given is .Some(t) { t.find(x) ?? NO_ID } else { names.number(x) })
+        c.remap.push(if (filled && from == to) || (if c.wants is .Some(t) { !t.wants(x) } else { false }) || (if what is .Some(w) { !holds_next(w, src, from, to, mut next) } else { false }) || (if edge is .Some(e) { e.is_passed_by(x) } else { false }) || !bloom_has_text(among, x) { NO_ID } else if given is .Some(t) { t.find(x) ?? NO_ID } else if looked_up_later { names.add(x) } else { names.number(x) })
     }
+    if looked_up_later { names.keep_all() }
 }
 
 /// Which of the next `rows` rows' values that aren't null belong to rows in `sel`, of which the first is `at`, as bits in
@@ -309,24 +432,63 @@ priv fn place_empty(next: u64, to: u64, mut empty: bool, mut names: StrTable, mu
     to + 1
 }
 
+/// Numbers the next `n` plain strings at `from` in `src` that hold `what`, leaving the rest as [[NO_ID]].
+/// Pre-fills `out` with [[NO_ID]] so the inner loop skips writing non-matching rows and avoids per-row
+/// option checks while walking string lengths ahead of `next`.
+@overflow(wrap)
+priv fn number_holding(src: [u8], from: u64, n: u64, what: Needle, wanted: [u64], mut next: u64, mut names: StrTable, mut out: [u32]) -> u64 fails { Error }
+    requires n <= out.len()
+{
+    std.slice.fill(mut out[0..n], NO_ID)
+    let p: u64 = from
+    let end: u64 = src.len()
+    let m: u64 = what.bytes.len()
+    let cur: u64 = next
+    let safe: u64 = (cur >> 1) + m
+    for i in 0..n {
+        if end - p < 4 { fail .Truncated }
+        let size: u64 = std.bytes.load_u32_le(src, p).to_u64()
+        p += 4
+        if size > end - p { fail .Truncated }
+        let to: u64 = p + size
+        if to >= safe {
+            if holds_next(what, src, p, to, mut cur) && (wanted.len() == 0 || bitset_test(wanted, i)) {
+                out[i] = if names.loose { names.add(src[p..to]) } else { names.intern(src[p..to]) }
+            }
+            safe = (cur >> 1) + m
+        }
+        p = to
+    }
+    next = cur
+    p
+}
+
 /// Numbers the next `n` strings of a page without a dictionary. Those that `wanted` leaves out, unless it is empty, that
 /// can't be in `among`, fail the cursor's test, don't hold `what`, are past `edge` or, with `filled`, are empty read as [[NO_ID]], and none of their bytes are copied.
 @overflow(wrap)
 priv fn number_plain(mut c: ColumnCursor, file: Source, n: u64, mut names: StrTable, among: [u64], what: Option<view Needle>, filled: bool, edge: Option<view Edge>, wanted: [u64], mut out: [u32]) fails { Error }
     requires n <= out.len()
 {
+    cursor_zstd_finish(mut c, file)?
     let first: u64 = c.len_at
     let p: u64 = c.val_at
     let end: u64 = c.val_end
     if c.mode == .Lengths { end = use_lengths(mut c, n)? }
     let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
     let lengths: bool = c.mode == .Lengths
+    // A page that was just decompressed is in the caches, and a search brings it there.
+    if c.pin != NO_PIN && what is .None && names.dull_without is .None && end > p { c.warmth += warm(src, p, p + std.num.min((end - p) / std.num.max(c.page_left, 1) * n, end - p)) }
+    let non_empty_only: bool = if c.wants is .Some(t) { is_non_empty_test(t) } else { false }
+    if names.measured && names.in_bytes && names.dull_without is .None && among.len() == 0 && what is .None && edge is .None && (c.wants is .None || non_empty_only) && wanted.len() == 0 && !lengths && !c.raw {
+        c.val_at = number_measured_bytes(src, p, n, filled || non_empty_only, mut names, mut out)?
+        return
+    }
     if c.once && names.loose && !names.measured && among.len() == 0 && what is .None && !filled && edge is .None && c.wants is .None && wanted.len() == 0 && !lengths && !c.raw {
         room_to_pick(mut c)
         c.val_at = number_filled(src, p, n, mut c.places, mut names, mut out)?
         return
     }
-    if names.loose && !names.measured && names.dull_without is .None && among.len() == 0 && what is .None && !filled && edge is .None && c.wants is .None && wanted.len() == 0 && !lengths && !c.raw && end - p <= c.page_left * SHORT_COPIED {
+    if names.loose && names.is_flat() && !names.measured && names.dull_without is .None && among.len() == 0 && what is .None && !filled && edge is .None && c.wants is .None && wanted.len() == 0 && !lengths && !c.raw && end - p <= c.page_left * SHORT_COPIED {
         c.val_at = number_every(src, p, n, mut names, mut out)?
         return
     }
@@ -342,6 +504,11 @@ priv fn number_plain(mut c: ColumnCursor, file: Source, n: u64, mut names: StrTa
     if wants is .Some(t) { if t is .Spans { heads, .. } && names.loose && !names.measured && among.len() == 0 && what is .None && dull is .None && !(filled && t.wants([])) && edge is .None && !lengths && !c.raw {
         room_to_pick(mut c)
         c.val_at = number_within(src, p, n, t, heads, wanted, mut c.picked, mut c.places, mut names, mut out)?
+        return
+    } }
+    if what is .Some(w) { if !names.measured && among.len() == 0 && edge is .None && wants is .None && !lengths && !c.raw {
+        c.val_at = number_holding(src, p, n, w, wanted, mut next, mut names, mut out)?
+        c.next_match = next
         return
     } }
     // Many columns have empty strings in most rows. All of these rows get the number of the first.
@@ -378,4 +545,218 @@ priv fn number_plain(mut c: ColumnCursor, file: Source, n: u64, mut names: StrTa
     }
     c.next_match = next
     if !lengths { c.val_at = p }
+}
+
+/// Whether `t` accepts every non-empty string and rejects only the empty one (`x <> ''`).
+@inline
+priv fn is_non_empty_test(t: TextTest) -> bool {
+    let .Spans { spans, .. } = t else { return false }
+    spans.len() == 1 && spans[0].lo.len() == 1 && spans[0].lo[0] == 0 && spans[0].end is .None
+}
+
+/// Like [[cursor_read_holding]] for a column whose texts nobody reads: passing non-empty strings all get one stand-in id and passing empty
+/// ones another, without copying, hashing or measuring any string into `names`.
+@overflow(wrap)
+pub fn cursor_read_unread(
+    mut c: ColumnCursor, file: Source, n: u64, mut names: StrTable, mut out: [u32], sel: [u64], among: [u64], what: Option<view Needle>, filled: bool, edge: Option<view Edge>,
+) fails { Error }
+    requires n <= BATCH && n <= out.len()
+{
+    if c.pt != .ByteArray && !c.raw { fail .UnsupportedType { code: physical_type_code(c.pt) } }
+    let one: u32 = names.stand_in(true)
+    let empty: u32 = NO_ID
+    let unused: Vec<u64> = []
+    let at: u64 = 0
+    while at < n {
+        let rows: u64 = cursor_segment(mut c, file, n - at)?
+        if c.mode == .Dict {
+            let long: bool = !c.remap_ready && c.dict_len > LONG_DICT
+            if !long { number_unread_dict(mut c, file, mut names, among, what, filled, edge, one, mut empty) }
+            if cursor_pick(mut c, file, rows, sel, at, mut unused)? is .Some(m) {
+                for i in at..at + rows { out[i] = NULL_ID }
+                if long { number_unread_picked(mut c, file, m, mut names, among, what, filled, edge, one, mut empty) }
+                scatter_u32(c.codes[0..m], c.remap, c.picked, mut out)
+                cursor_advance(mut c, rows)
+                at += rows
+                continue
+            }
+            if long && c.by_need == 0 { number_unread_dict(mut c, file, mut names, among, what, filled, edge, one, mut empty) }
+        }
+        let nn: u64 = cursor_non_null(c, rows)
+        if c.mode == .Dict {
+            cursor_codes(mut c, file, nn)?
+            if !c.remap_ready && c.dict_len > LONG_DICT {
+                number_unread_picked(mut c, file, nn, mut names, among, what, filled, edge, one, mut empty)
+                c.by_need -= 1
+            }
+            gather_u32(c.codes[0..nn], c.remap, mut out[at..at + nn])
+        } else if c.mode == .Absent {
+            for i in 0..nn { out[at + i] = NO_ID }
+        } else {
+            let words: [u64; 64] = [0u64; 64]
+            let some: bool = wanted_values(c, sel, at, rows, mut words)
+            number_unread_plain(mut c, file, nn, mut names, among, what, filled, edge, if some { words[0..64] } else { words[0..0] }, one, mut empty, mut out[at..at + nn])?
+        }
+        if !c.all_valid { spread_ids(c.sc.def_bits, c.page_row, nn, rows, mut out[at..at + rows]) }
+        cursor_advance(mut c, rows)
+        at += rows
+    }
+}
+
+/// Maps each dictionary entry to [[NO_ID]], `empty` or `one` without copying any string.
+@overflow(wrap)
+priv fn number_unread_dict(mut c: ColumnCursor, file: Source, mut names: StrTable, among: [u64], what: Option<view Needle>, filled: bool, edge: Option<view Edge>, one: u32, mut empty: u32) {
+    if c.remap_ready { return }
+    if c.dict_in_buf { materialize_dict_str(mut c, file) }
+    c.remap.clear()
+    c.remap_ready = true
+    let offs: [u64] = c.sc.dict_str_off
+    if among.len() == 0 && what is .None && edge is .None {
+        if c.wants is .None && !filled {
+            if empty == NO_ID { empty = names.stand_in(false) }
+            for i in 0..c.dict_len { c.remap.push(if offs[i] == offs[i + 1] { empty } else { one }) }
+            return
+        }
+        if (c.wants is .None && filled) || (if c.wants is .Some(t) { is_non_empty_test(t) } else { false }) {
+            for i in 0..c.dict_len { c.remap.push(if offs[i] == offs[i + 1] { NO_ID } else { one }) }
+            return
+        }
+    }
+    let src: [u8] = c.sc.dict_str_data[0..offs[c.dict_len]]
+    let next: u64 = 0
+    for i in 0..c.dict_len {
+        let (from, to): (u64, u64) = (offs[i], offs[i + 1])
+        let x: [u8] = src[from..to]
+        let fail_test: bool = (filled && from == to)
+            || (if c.wants is .Some(t) { !t.wants(x) } else { false })
+            || (if what is .Some(w) { !holds_next(w, src, from, to, mut next) } else { false })
+            || (if edge is .Some(e) { e.is_passed_by(x) } else { false })
+            || !bloom_has_text(among, x)
+        if fail_test {
+            c.remap.push(NO_ID)
+        } else if from == to {
+            if empty == NO_ID { empty = names.stand_in(false) }
+            c.remap.push(empty)
+        } else {
+            c.remap.push(one)
+        }
+    }
+}
+
+/// [[number_picked]] for [[cursor_read_unread]].
+@overflow(wrap)
+priv fn number_unread_picked(mut c: ColumnCursor, file: Source, m: u64, mut names: StrTable, among: [u64], what: Option<view Needle>, filled: bool, edge: Option<view Edge>, one: u32, mut empty: u32) {
+    if c.dict_in_buf { materialize_dict_str(mut c, file) }
+    if c.remap.len() == 0 { c.remap = Vec.filled<u32>(c.dict_len, UNASKED) }
+    for k in 0..m {
+        let code: u64 = c.codes[k].to_u64()
+        if c.remap[code] != UNASKED { continue }
+        let x: [u8] = c.sc.dict_str_data[c.sc.dict_str_off[code]..c.sc.dict_str_off[code + 1]]
+        let fail_test: bool = (filled && x.len() == 0)
+            || (if c.wants is .Some(t) { !t.wants(x) } else { false })
+            || !bloom_has_text(among, x)
+            || (if what is .Some(w) { !w.is_in(x) } else { false })
+            || (if edge is .Some(e) { e.is_passed_by(x) } else { false })
+        if fail_test {
+            c.remap[code] = NO_ID
+        } else if x.len() == 0 {
+            if empty == NO_ID { empty = names.stand_in(false) }
+            c.remap[code] = empty
+        } else {
+            c.remap[code] = one
+        }
+    }
+}
+
+/// [[number_plain]] for [[cursor_read_unread]]: tests the page's bytes without copying passing strings.
+@overflow(wrap)
+priv fn number_unread_plain(
+    mut c: ColumnCursor, file: Source, n: u64, mut names: StrTable, among: [u64], what: Option<view Needle>, filled: bool, edge: Option<view Edge>, wanted: [u64], one: u32, mut empty: u32, mut out: [u32],
+) fails { Error }
+    requires n <= out.len()
+{
+    cursor_zstd_finish(mut c, file)?
+    let first: u64 = c.len_at
+    let p: u64 = c.val_at
+    let end: u64 = c.val_end
+    let lengths: bool = c.mode == .Lengths
+    if lengths { end = use_lengths(mut c, n)? }
+    let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+    let wants: Option<TextTest> = std.mem.take(mut c.wants)
+    defer { c.wants = move wants }
+    let plain_len: bool = !c.raw && among.len() == 0 && what is .None && edge is .None
+    let non_empty: bool = plain_len && (if wants is .Some(t) { is_non_empty_test(t) } else { filled })
+    if non_empty {
+        if lengths {
+            for i in 0..n { out[i] = if c.sc.delta_vals[first + i] > 0 { one } else { NO_ID } }
+            return
+        }
+        for i in 0..n {
+            if end - p < 4 { fail .Truncated }
+            let size: u64 = std.bytes.load_u32_le(src, p).to_u64()
+            p += 4
+            if size > end - p { fail .Truncated }
+            out[i] = if size > 0 { one } else { NO_ID }
+            p += size
+        }
+        c.val_at = p
+        return
+    }
+    if plain_len && wants is .None && !filled {
+        if empty == NO_ID { empty = names.stand_in(false) }
+        if lengths {
+            for i in 0..n { out[i] = if c.sc.delta_vals[first + i] == 0 { empty } else { one } }
+            return
+        }
+        for i in 0..n {
+            if end - p < 4 { fail .Truncated }
+            let size: u64 = std.bytes.load_u32_le(src, p).to_u64()
+            p += 4
+            if size > end - p { fail .Truncated }
+            out[i] = if size == 0 { empty } else { one }
+            p += size
+        }
+        c.val_at = p
+        return
+    }
+    if c.pin != NO_PIN && what is .None && end > p { c.warmth += warm(src, p, p + std.num.min((end - p) / std.num.max(c.page_left, 1) * n, end - p)) }
+    let next: u64 = c.next_match
+    for i in 0..n {
+        let size: u64 = c.width
+        if lengths { size = c.sc.delta_vals[first + i].to_u64() } else if !c.raw {
+            if end - p < 4 { fail .Truncated }
+            size = std.bytes.load_u32_le(src, p).to_u64()
+            p += 4
+        }
+        if size > end - p { fail .Truncated }
+        let x: [u8] = src[p..p + size]
+        if wants is .Some(t) { if !t.wants(x) {
+            out[i] = NO_ID
+            p += size
+            continue
+        } }
+        let take: bool = !(filled && size == 0)
+            && (wanted.len() == 0 || bitset_test(wanted, i))
+            && (if what is .Some(w) { holds_next(w, src, p, p + size, mut next) } else { true })
+            && (if edge is .Some(e) { !e.is_passed_by(x) } else { true })
+            && bloom_has_text(among, x)
+        if !take {
+            out[i] = NO_ID
+        } else if size == 0 {
+            if empty == NO_ID { empty = names.stand_in(false) }
+            out[i] = empty
+        } else {
+            out[i] = one
+        }
+        p += size
+    }
+    c.next_match = next
+    if !lengths { c.val_at = p }
+}
+
+/// Storage of the pattern and its ordered subpatterns, excluding the inline value.
+pub fn Needle.storage_bytes(n: Needle) -> u64 {
+    let size: u64 = n.bytes.cap() + n.all.cap() * std.mem.size_of<Needle>()
+    for part in n.all { size += part.storage_bytes() }
+    size
 }

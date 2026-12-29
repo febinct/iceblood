@@ -20,13 +20,17 @@ where they say something.
 | `GET /v1/query/ID/N` | Stream `N` of the result, from 1 |
 | `GET /v1/query/ID` | The query's state, as JSON |
 | `GET /v1/query/ID/profile` | Where the query's time went, as JSON, for a query sent with `Iceblood-Profile`. 404 for others, and once the query is forgotten |
-| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. Cancellation is cooperative: it is checked per batch, and reads from the catalog or the store are abandoned within about 20 ms; a sort, an upload, a commit that has been sent, and the final aggregation phase run to completion first. An engine that hasn't acknowledged the cancel within about 5 s is terminated, or within 60 s if it still buffers unread results of other queries, which are then lost as in a crash. Disconnecting before the response starts also cancels the query |
+| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. Cancellation is cooperative: it is checked per batch, and reads from the catalog or the store are abandoned within about 20 ms; a sort, an upload, a commit that has been sent, and the final aggregation phase run to completion first. An engine that hasn't acknowledged the cancel within about 5 s is terminated, or within 60 s if it still buffers unread results of other queries, which are then lost as in a crash. Disconnecting before the response starts also cancels the query. If [equal queries](server.md#sizing) of other clients share its run, only this client's part ends |
 | `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |
 | `POST /v1/transaction` | Begins a transaction: `{"id":"ID","idle_seconds":60}` |
 | `POST /v1/transaction/commit`, `POST /v1/transaction/rollback` | Ends the transaction named by `Iceblood-Transaction`: `{}` |
 | `POST /mcp` | The [Model Context Protocol](mcp.md), a protocol of its own: errors are JSON-RPC's, except those for the token and the origin |
+| `GET /v1/auth/whoami` | The [caller](authentication.md): `{"principal_id":"local~ana","subject":"ana","provider":"local","scopes":["query:execute"],…}` |
+| `POST /auth/token` | A [short-lived token](authentication.md#short-lived-tokens) for the credential that the request has: `{"access_token":"…","token_type":"Bearer","expires_in":60,"expires_at":1767052800}` |
+| `POST /auth/temporary-password` | A [user and a password](authentication.md#temporary-passwords) for a few minutes: `{"username":"tmp_…","password":"…","expires_in":300,"expires_at":1767053040}` |
+| `POST /auth/browser/start`, `GET /auth/browser/callback`, `POST /auth/browser/token` | What [`iceblood login`](authentication.md#signing-in-with-a-browser) uses |
 | `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","commit":"15bc42b0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true,"transactions":false}` |
 
 Bodies are UTF-8. A namespace of several parts is written with `%1F` between them, as in Iceberg's
@@ -37,7 +41,8 @@ REST catalogs, and each part is percent-encoded. A table's own schema is that of
 
 | Header | Meaning |
 |---|---|
-| `Authorization: Bearer TOKEN` | Required on every request when the server has a token |
+| `Authorization: Bearer TOKEN` | The server's token, or a token or key of [`--auth-config`](authentication.md). Required on every request when the server has either |
+| `Authorization: Basic CREDENTIALS` | A [user and a password](authentication.md#users-and-passwords) |
 | `Accept: application/vnd.apache.arrow.stream; codecs="zstd, lz4"` | The compression the client can read, best first. Without `codecs`, buffers aren't compressed |
 | `Iceblood-Max-Streams: 8` | How many streams the client will read side by side. 1 when absent |
 | `Iceblood-Query-Id: ID` | An id for the query, chosen by the client so that it can cancel before the answer starts. 1 to 64 letters, digits, `-` and `_`, and hard to guess: an id is a key to its result. The server makes one when absent |
@@ -85,8 +90,7 @@ curl -s -H "Iceblood-Transaction: $TX" --data 'DELETE FROM sales.orders WHERE id
 curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
 ```
 
-- **Ownership**: The id has 128 random bits and is the only credential of the transaction besides the server's token. The server
-  never repeats it in errors, logs or traces.
+- **Ownership**: The id has 128 random bits, and the server never repeats it in errors, logs or traces. With [`--auth-config`](authentication.md), it works only for the caller who began the transaction; others get 404.
 - **Concurrency**: One statement at a time per transaction; a second one gets 409 `55006`. Transactions beyond
   `--transactions` wait up to 10 seconds for a slot, then get 503 `53300`.
 - **Idle timeout**: 60 seconds when another client waits for a slot, 10 minutes otherwise. Afterwards requests get 409 `25P03`.
@@ -170,9 +174,11 @@ A failed request answers with a status of 400 or more and JSON:
 | 400 | `22003` | A number doesn't fit. Results hold up to 38 digits |
 | 400 | `22000` | A value isn't what a function or a cast takes, or something is divided by zero |
 | 400 | `25001` | `POST /v1/transaction` with an `Iceblood-Transaction` header |
-| 401 | `28000` | The token is missing or wrong. Tokens of an [identity provider](mcp.md#oauth) count only at `/mcp` |
-| 403 | `28000` | No token is configured, and the request has a non-loopback `Host`, a foreign `Origin`, or a cross-site `Sec-Fetch-Site`. At `/mcp`, a foreign `Origin` with a token too |
+| 401 | `28000` | The credential is missing, wrong, or has expired. Tokens of the [provider of `--oauth-issuer`](mcp.md#oauth) count only at `/mcp` |
+| 403 | `28000` | No credential is configured, and the request has a non-loopback `Host`, a foreign `Origin`, or a cross-site `Sec-Fetch-Site`. A foreign `Origin` with a password. At `/mcp`, a foreign `Origin` with a token too |
+| 403 | `42501` | The caller lacks the [scope](authentication.md#scopes) |
 | 403 | `25006` | The statement changes a table or begins a transaction, and the server was started without `--allow-writes` |
+| 429 | `53300` | Too many wrong passwords or browser logins |
 | 400 | `42P02` | The query has a parameter without a value |
 | 404 | `42P01` | There is no such table |
 | 404 | `02000` | There is no such query or stream, or it was read already |
@@ -192,6 +198,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 502 | `58030` | Storage or the catalog failed |
 | 502 | `08007` | Outcome unknown: the catalog's answer was lost, or the engine process during a commit or a statement that changes tables. Check the tables before running it again |
 | 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one, or too many others wait |
+| 503 | `53100` | The result was read too slowly, `--temp` has no room for more of it, and other queries waited. Seen as the reason of a stream that ended early |
 | 503 | `53300` | More queries wait than `--max-waiting`, the query waited longer than `--wait-timeout`, or too many transactions are open. `Retry-After` says when to try again |
 
 Connections are kept alive after an error, except after a malformed request, a 401, or a 403 for a rejected origin. Those
@@ -205,11 +212,12 @@ responses carry `Connection: close`.
 | Request head | 10 s |
 | Request body | 30 s + 1 s per 64 KB |
 | Keep-alive idle | 2 min |
+| Client's machine doesn't answer (TCP keepalive, not on Windows) | 1 min |
 | Response throughput | At least 17 KB/s, averaged over 1 min |
 | Responses blocked on a slow client | 128. Beyond that, responses blocked for over 2 s per MB are cut off, first those of the client address with the most, longest blocked first. All IPv6 clients count as one address |
 | Waiting for a turn to run | None, unless `--wait-timeout` sets one. A client that disconnects or cancels leaves the line. The state is `running` meanwhile |
 | `GET /v1/query/ID/N` on a running query | 30 s, then 503. At most 64 at once |
-| Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, the oldest connection without an accepted request is evicted |
+| Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, one that has been silent for a second makes room for a new client. If there is none, new clients wait to connect, and connections are closed after each answer (`Connection: close`) so that all have their turn |
 
 **After a stream has started,** a failure can't change the status. A large result starts before its query has ended, so this can be any error of the query. The server then closes the
 connection without the last HTTP chunk and without Arrow's end-of-stream marker. A client must treat a

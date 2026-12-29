@@ -1,6 +1,6 @@
 # Storage and catalogs
 
-A REST catalog maps table names to metadata files, commits writes atomically, and can issue short-lived storage credentials for each table. Use one if other engines write to the tables, or if clients should not hold storage keys. Without a catalog, [`--folder`](#table-name-resolution-and---folder-mode) reads and writes tables directly in a directory or bucket.
+A catalog maps table names to metadata files and commits writes atomically. Use one if other engines write to the tables. A REST catalog can also issue short-lived storage credentials for each table, so that clients don't hold storage keys; an [SQL catalog](#iceberg-sql-catalogs-postgresql) needs only a PostgreSQL database. Without a catalog, [`--folder`](#table-name-resolution-and---folder-mode) reads and writes tables directly in a directory or bucket.
 
 ## Iceberg REST catalogs
 
@@ -34,13 +34,14 @@ USE prod.shop;
 
 - **Override or skip `init.sql`**: Pass `--init PATH` (or set `ICEBLOOD_INIT=PATH`) to load a different file, or `--no-init` to skip startup files. Only `ATTACH`, `DETACH`, `USE`, `CREATE SECRET`, [session state](sql.md#session-state) (`SET`, `CREATE MACRO`, `PREPARE`), and `DROP SECRET` statements are permitted in `init.sql`.
 - **Inline session setup**: In the CLI (not the HTTP server), you can also run `ATTACH`, `CREATE SECRET`, and `USE` inline in a semicolon-separated statement list.
+- **Expressions**: The values in `ATTACH`, `CREATE SECRET`, and `SET` can be expressions over literals and [variables](sql.md#session-state), as in `ATTACH getvariable('warehouse') || '_dev' AS dev (...)`. They are computed without running a query, so subqueries and `random()` fail.
 - **Lazy connections**: Attached catalogs are not contacted until a query references them.
 - **Keep keys out of the file**: Use `getenv('VAR')` for client secrets, tokens, and storage keys. If a key has to be in `init.sql`, restrict its file permissions to your user. Errors, plans, and logs never show the values in a secret.
 - **Inspecting catalogs**: Run `SHOW DATABASES` to list attached catalogs and `SHOW SCHEMAS [FROM catalog]` to list namespaces.
 
 #### `ATTACH` and `CREATE SECRET` options
 
-Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure`, see [Storage secrets](#storage-secrets). Named secrets can be referenced via `SECRET 'name'`; if a single or unnamed `TYPE iceberg` secret exists and `ATTACH` specifies no inline auth options, it is applied automatically.
+Secrets for a REST catalog use `TYPE iceberg`, those for an [SQL catalog](#iceberg-sql-catalogs-postgresql) `TYPE postgres`; for `TYPE s3`, `r2`, `gcs`, `azure`, and `http`, see [Storage secrets](#storage-secrets). Named secrets can be referenced via `SECRET 'name'`; if a single or unnamed `TYPE iceberg` secret exists and `ATTACH` specifies no inline auth options, it is applied automatically.
 
 | Option | Description |
 |---|---|
@@ -216,8 +217,9 @@ iceblood tables
 
 | Environment variable | Description |
 |---|---|
-| `ICEBERG_CATALOG_URI` | Catalog REST endpoint URL (attaches a catalog named `iceberg` and sets it active) |
-| `ICEBERG_CATALOG_WAREHOUSE` | Warehouse identifier passed to the catalog |
+| `ICEBERG_CATALOG_URI` | Catalog REST endpoint URL, or a [PostgreSQL address](#iceberg-sql-catalogs-postgresql) (attaches a catalog named `iceberg` and sets it active) |
+| `ICEBERG_CATALOG_WAREHOUSE` | Warehouse identifier passed to the catalog. For PostgreSQL, where new tables go |
+| `ICEBERG_CATALOG_NAME` | For PostgreSQL, the `catalog_name` in its tables (default: `iceberg`) |
 | `ICEBERG_CATALOG_TOKEN` | Bearer token |
 | `ICEBERG_CATALOG_CREDENTIAL` | OAuth2 credentials (`client_id:client_secret`) |
 | `ICEBERG_CATALOG_OAUTH2_SERVER_URI` | Custom OAuth2 token endpoint |
@@ -235,9 +237,48 @@ iceblood tables
 - **Signer and refresh hosts**: A catalog may delegate request signing, credential refresh, or its API to another host, which then receives the catalog token. For an `https://` catalog, that host must use `https://` too, loopback included.
 - **Compatibility testing**: Tested against **Apache Polaris** and **Lakekeeper** (with and without OAuth, vended credentials, and remote signing), with results verified against DuckDB.
 
+## Iceberg SQL catalogs (PostgreSQL)
+
+An Iceberg SQL catalog is two tables in a database, `iceberg_tables` and `iceberg_namespace_properties`, with a row for each table that holds the location of its current metadata file. iceblood connects to PostgreSQL directly and uses the schema of PyIceberg's `SqlCatalog` and Iceberg Java's `JdbcCatalog` (Spark, Flink, Trino), so all of them can read and write the same tables, without a catalog service.
+
+```sql
+CREATE SECRET lake_db (
+    TYPE postgres,
+    HOST 'db.example.com',
+    DATABASE 'catalog',
+    USER 'lake',
+    PASSWORD getenv('LAKE_DB_PASSWORD'),
+    SSLMODE 'verify-full'
+);
+
+ATTACH 's3://bucket/warehouse' AS lake (TYPE iceberg, SECRET lake_db, CATALOG_NAME 'prod');
+CREATE TABLE lake.shop.orders AS SELECT 1 AS id;
+```
+
+The `ATTACH` path is where new tables go: `<path>/<namespace>/<table>`, or `<location>/<table>` if the namespace has the property `location`. It is a URL or an absolute path, and can be `''` for a catalog that gets no new tables. If the directory belongs to another table, such as one that was renamed, the new name gets a UUID as a suffix. The catalog can't vend storage credentials: use [storage secrets](#storage-secrets) or the environment.
+
+| Option | Description |
+|---|---|
+| `URI` | `postgresql://user:password@host:port/database?sslmode=...`. The forms of other clients work too: `postgres://`, `postgresql+psycopg2://`, and `jdbc:postgresql://` with `user` and `password` as parameters. Special characters in a password are percent-encoded |
+| `CATALOG_NAME` | Value of the column `catalog_name`: the first argument of `SqlCatalog(...)`, or the name in `spark.sql.catalog.<name>` (default: the name after `AS`) |
+| `SECRET` | A secret of `TYPE postgres`. Without this option, the unnamed or only such secret is used if it doesn't contradict the host, port, database, and user of `URI` |
+| `DEFAULT_SCHEMA`, `READ_ONLY`, `ALLOW_LOCAL_FILES` | As for [REST catalogs](#attach-and-create-secret-options) |
+
+`CREATE SECRET (TYPE postgres, ...)` takes `HOST`, `HOSTADDR`, `PORT`, `DATABASE`, `USER`, `PASSWORD`, `SSLMODE`, `SSLROOTCERT`, `CONNECT_TIMEOUT`, and `OPTIONS` (such as `'-c search_path=iceberg'`). What neither `URI` nor the secret says comes from `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, and `PGSSLROOTCERT`. [Environment variables](#configuring-a-catalog-with-environment-variables) work as well: a PostgreSQL address in `ICEBERG_CATALOG_URI`, and `ICEBERG_CATALOG_NAME` for `CATALOG_NAME` (default: `iceberg`).
+
+- **Connection**: SCRAM-SHA-256, MD5, and cleartext password logins, over TLS 1.3. `SSLMODE` defaults to `prefer`, as in libpq, which doesn't verify the server: use `verify-full` outside a trusted network. A session keeps up to 4 idle connections for a minute, and only connects once a query needs the catalog. Statements are simple queries in single transactions, so PgBouncer's transaction mode should work, but is untested.
+- **Commits**: iceblood writes the new metadata file, then runs `UPDATE iceberg_tables SET metadata_location = <new> ... WHERE ... AND metadata_location = <old>`. If another writer was first, no row matches, and the commit is validated against the new state and tried again, with the [conflict rules](tables.md#concurrent-writers) of every other catalog. If the connection breaks during a commit, iceblood looks up whether it was made.
+- **Transactions over several tables** are one database transaction: all rows of `iceberg_tables` change at once, or none. Other clients never see one of the tables without the other in a single `SELECT` from `iceberg_tables`. PyIceberg and Spark look up each table with a query of its own, so a job of theirs that loads two tables during the `COMMIT` can get one from before and one from after it. iceblood looks up all tables of a query at once.
+- **Schema**: Both versions of the tables work. The older one, which `JdbcCatalog` creates unless `jdbc.schema-version` is `V1`, lacks the column `iceberg_type`, without which there are no views; `ALTER TABLE iceberg_tables ADD COLUMN iceberg_type VARCHAR(5)` adds it. If the tables don't exist, the first statement that creates something creates them; queries see an empty catalog.
+- **Dropped tables**: `DROP TABLE` removes the row and leaves the files, so `PURGE_REQUESTED true` is refused.
+- **Rights**: Reading needs `SELECT` on both tables. Everything that commits needs `INSERT`, `UPDATE`, and `DELETE` too. The database doesn't know about rights to single tables, and storage permissions apply separately.
+
+> [!NOTE]
+> Tested with PostgreSQL 16, PyIceberg 0.12.0, and Spark 4.1.4 with Iceberg 1.12.0, writing to the same tables in turn and at the same time ([tests/sql-catalog](../tests/sql-catalog)). Unix sockets, client certificates, and TLS 1.2 aren't supported. SQL catalogs in SQLite or MySQL aren't either.
+
 ## Other table formats
 
-`ATTACH` also takes tables in formats that a [table source](table-sources.md) reads, without a catalog service. `TYPE` is the format's name in its table function: `TYPE listing` for `read_listing`, the only one built in so far. The path is one table, or a directory of tables, local or in any [object store](#object-stores):
+`ATTACH` also takes tables in formats that a [table source](table-sources.md) reads, without an Iceberg REST catalog service. `TYPE` is the format's name in its table function: `TYPE listing` for `read_listing` and `TYPE ducklake` for `read_ducklake`. For `listing`, the path is one table or a directory of tables, local or in any [object store](#object-stores):
 
 ```sql
 ATTACH 's3://bucket/orders.json' AS orders (TYPE listing);
@@ -252,16 +293,53 @@ SELECT * FROM lake.items;             -- s3://bucket/tables/items.json
 - **Statements**: `USE`, `SHOW TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES`, `DESCRIBE`, `SUMMARIZE`, `information_schema`, `duckdb_*()` functions, and joins with Iceberg tables work. `ATTACH` contacts nobody, and directories are listed only by statements that list schemas or tables.
 - **Time travel**: [`AT (VERSION => ...)`](tables.md#time-travel-and-branching) and the other forms work if the format supports them.
 - **Transactions**: A transaction reads each attached table at the version it first opened.
-- **Read-only**: Statements that would change an attached table or schema fail, as do snapshots, metadata tables, and maintenance procedures, which are Iceberg's.
+- **Read-only**: Non-DuckLake attached formats (such as `listing`) are read-only; Iceberg snapshots, metadata tables, and maintenance procedures apply only to Iceberg catalogs.
 
 | Option | Description |
 |---|---|
 | `TYPE` | Name of the format |
 | `DEFAULT_SCHEMA` | Schema of names without one (default: `main`) |
-| `READ_ONLY` | Accepted; always the case |
+| `READ_ONLY` / `READ_WRITE` | Access mode (`ducklake` defaults to `READ_WRITE`; other formats are always read-only) |
 | Others | Passed to the format, which refuses those it doesn't know |
 
 Storage credentials come from the environment or the [storage secret](#storage-secrets) whose `SCOPE` matches the path; `SECRET` isn't accepted.
+
+### DuckLake
+
+[DuckLake](https://ducklake.select) 1.0 and 1.1 catalogs in SQLite, PostgreSQL, and MySQL can be read and written; catalogs stored in DuckDB database files are read-only:
+
+```sql
+ATTACH 'ducklake:sqlite:/data/catalog.sqlite' AS lake (DATA_PATH '/data/files/');
+ATTACH 'ducklake:sqlite:/data/encrypted.sqlite' AS enc (DATA_PATH '/data/enc/', ENCRYPTED true);
+ATTACH 'ducklake:/data/catalog.ducklake' AS local_lake;
+ATTACH 's3://bucket/catalog.sqlite' AS shared (TYPE ducklake, DATA_PATH 's3://bucket/data/', READ_ONLY);
+ATTACH 'ducklake:postgres:host=db.example.com dbname=lake user=writer sslmode=verify-full' AS pg;
+ATTACH 'ducklake:mysql:host=db.example.com db=lake user=writer ssl_mode=verify_identity' AS my;
+
+CREATE SCHEMA lake.sales;
+CREATE TABLE lake.sales.orders (id BIGINT NOT NULL, amount DOUBLE);
+INSERT INTO lake.sales.orders VALUES (1, 10.5), (2, 20.0);
+DELETE FROM lake.sales.orders WHERE id = 1;
+
+SELECT * FROM lake.sales.orders AT (VERSION => 3);
+SELECT * FROM read_ducklake('/data/catalog.sqlite', table => 'sales.orders', timestamp => '2025-06-01 00:00:00+00');
+```
+
+- **Consistency**: A read sees one state of the catalog: one repeatable-read transaction in PostgreSQL or MySQL, one copy of the file and its write-ahead log in SQLite or DuckDB. DuckDB can write to the catalog meanwhile. No lock is taken on reads.
+- **Concurrent writers**: Each statement commits one snapshot. In an SQLite file, a writer takes SQLite's own locks, waits up to 30 seconds for those of other connections, and changes the file in place under a rollback journal, so that a crash leaves the previous state, which the next reader or writer restores. A file in WAL mode can only be written while no other connection has it open. If another writer changed the columns of the table since a statement read it, or for `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE` and `INSERT OVERWRITE` any of its rows, the statement runs again. Inserts beside each other all commit, and so do schema changes: one that loses the next snapshot to another writer starts again from the new catalog, for up to 30 seconds.
+- **Writes**: SQLite (local file, initialized automatically as DuckLake 1.1 if absent), PostgreSQL, and MySQL catalogs support `CREATE`/`DROP SCHEMA`, `CREATE`/`DROP`/`ALTER TABLE` (including CTAS, `CREATE OR REPLACE`, `ADD`/`DROP`/`RENAME COLUMN`, `SET`/`DROP DEFAULT`, `SET`/`DROP NOT NULL`, `SET DATA TYPE`, `RENAME TO`, comments), `CREATE`/`ALTER`/`DROP`/`COMMENT ON VIEW`, `INSERT` (including `INSERT OVERWRITE` and `RETURNING`), `UPDATE`, `DELETE`, `MERGE`, and `TRUNCATE`. Deletes emit merged position-delete Parquet files (or expire whole data files and inlined rows). When `ENCRYPTED true` is set on the catalog (or on `ATTACH`), newly written data and delete Parquet files use AES-GCM-V1 (`PARE`). Attach with `READ_ONLY` to reject mutations.
+- **Transactions**: Each statement commits a snapshot of its own. Changes of a DuckLake catalog between `BEGIN` and `COMMIT` are refused, as `ROLLBACK` couldn't take them back.
+- **Defaults**: Constants, and in DuckLake 1.1 expressions such as `now()`, which are worked out for each row. `ADD COLUMN` takes constants only, and lists, maps, and structs have no defaults, as in DuckDB's extension.
+- **Rows**: Data files (including AES-GCM encrypted Parquet files), rows and deletes that are inlined in the catalog, delete files (including encrypted Parquet delete files), deletion vectors, files merged from several snapshots, and files that were added with `ducklake_add_data_files`.
+- **Pruning**: By column statistics, and by partitions of `identity`, `bucket`, and `year`. `month`, `day`, and `hour` repeat every year, so files are only skipped by their statistics.
+- **Options**: `DATA_PATH` in place of the catalog's own, `META_SCHEMA` for the PostgreSQL schema or MySQL database that holds the catalog, `ENCRYPTED` to enable AES-GCM-V1 Parquet encryption on new catalogs, `READ_ONLY` / `READ_WRITE`, and `VERSION` or `TIMESTAMP` for the snapshot of every table.
+- **Data files**: Those of a local catalog can be anywhere. A catalog that comes from an object store can only name local files if `DATA_PATH` is local.
+- **DuckDB**: `ducklake:duckdb:/path/catalog.ducklake`, or bare `ducklake:/path/catalog.ducklake` / `read_ducklake('/path/catalog.ducklake', ...)` (auto-detected by the `DUCK` header magic). Verifies block and header checksums and replays `.wal` / `.checkpoint.wal` logs without taking a lock. Read-only; encrypted DuckDB database files aren't supported.
+- **PostgreSQL**: A connection string or a `postgres://` URL with [libpq's names](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS). `PGPASSWORD` and the other variables fill in what it leaves out. TLS is 1.3 only. `sslmode` is `prefer` unless set, as in libpq, which checks no certificate: use `verify-full` outside of a trusted network, with `sslrootcert` for a private authority. Messages and `duckdb_databases()` never show the password.
+- **MySQL**: `ducklake:mysql:host=... port=... user=... password=... db=...` or `mysql://user:pass@host:port/db`. Supports `caching_sha2_password` (fast auth and TLS full auth) and `mysql_native_password`, over TLS 1.3 (`ssl_mode` defaults to `prefer`; use `verify_identity` with `ssl_ca` outside of a trusted network). Messages and `duckdb_databases()` never show the password.
+- **Values that DuckLake rounds**: `HUGEINT` and `UHUGEINT` columns are doubles in DuckLake's files, `TIMETZ` is in UTC, and `INTERVAL` in milliseconds. A value that is still in the catalog and would change on the way to a file is refused, until `ducklake_flush_inlined_data` has moved it.
+- **Views**: Views written in DuckDB SQL work, including explicit column aliases, comments, nested views, `SHOW TABLES`, `duckdb_views()`, `COPY FROM DATABASE`, and `AT (VERSION => ...)` / `AT (TIMESTAMP => ...)`.
+- **Not supported**: Writes to DuckDB-backed or remote-object-store SQLite catalogs, branches, and tags.
 
 ## Table name resolution and `--folder` mode
 
@@ -290,10 +368,10 @@ COPY FROM DATABASE staging TO prod (SCHEMA);  -- without rows
 COPY FROM DATABASE staging TO prod (DATA);    -- only rows, into tables that exist
 ```
 
-Each is a REST catalog, the directory of `--folder` (called `iceberg`), a database in memory (`ATTACH ':memory:' AS scratch`), or, as the source, [other table formats](#other-table-formats). Rows are read and written again, one `INSERT` per table.
+Each is an Iceberg catalog, the directory of `--folder` (called `iceberg`), a database in memory (`ATTACH ':memory:' AS scratch`), or, as the source, [other table formats](#other-table-formats). Rows are read and written again, one `INSERT` per table.
 
-- **Copied**: schemas, tables with `NOT NULL`, defaults, generated columns, `PRIMARY KEY`, `UNIQUE`, and `CHECK`, partitioning, sort order, format version, comments, and views.
-- **Not copied**: other table properties, snapshots, branches, tags, search indexes, and temporary tables. Sequences, types, and macros belong to the session, so both databases have them already.
+- **Copied**: schemas, tables with `NOT NULL`, defaults, generated columns, `PRIMARY KEY`, `UNIQUE`, and `CHECK`, partitioning, sort order, format version, comments, views, and sequences at their current position.
+- **Not copied**: other table properties, snapshots, branches, tags, search indexes, and temporary tables. Temporary sequences, types, and macros belong to the session, so both databases have them already.
 - **Conflicts**: if any table or view is in the target already, nothing is copied. With `DATA`, the same goes for a table that isn't there.
 - **Atomicity**: Each statement commits by itself, and none of it can be part of a transaction. An error leaves what was copied before it.
 
@@ -312,6 +390,7 @@ Additional storage settings:
 - **Public buckets**: Anonymous access works when no credentials are configured.
 - **Custom endpoints & emulators**: Use `AWS_ENDPOINT_URL` (R2 or S3-compatible stores), `STORAGE_EMULATOR_HOST` (GCS), and `AZURE_STORAGE_ENDPOINT` (Azure).
 - **Custom CA certificates**: Set `AWS_CA_BUNDLE` to trust a custom PEM CA bundle (applies to all stores). A bundle without certificates is an error.
+- **Directories by name**: `read_csv('abfss://…/dir')` and an external table's `location` read the files in a directory, also in OneLake and accounts with a hierarchical namespace, where directories are objects. Reading an empty object therefore takes one or two more list requests.
 - **Link-local addresses**: `169.254.0.0/16`, `fe80::/10`, and `fd00:ec2::/32` (cloud instance metadata) are refused as table, file, and catalog endpoints, before and after DNS resolution, unless set in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`.
 - **Token refresh**: Expiring credentials are refreshed automatically during long scans.
 - **Testing status**: GCS and Azure were tested against `fake-gcs-server` (reads only, as it lacks XML API uploads), Azurite, and a local signature/token-expiry mock server ([tests/cloud-stores](../tests/cloud-stores)), not live GCS/Azure accounts. Google Workload Identity Federation (`external_account` credential files) is not supported.
@@ -351,12 +430,16 @@ CREATE SECRET (TYPE azure, CONNECTION_STRING getenv('AZURE_CONNECTION'));
 | `r2` | `r2://` | As for `s3`, with `ACCOUNT_ID` instead of `ENDPOINT` |
 | `gcs` | `gs://` | `KEY_ID` and `SECRET` (an HMAC key) or `BEARER_TOKEN`, `USER_PROJECT`, `ENDPOINT`; or `PROVIDER credential_chain` |
 | `azure` | `abfss://`, `az://` | `CONNECTION_STRING`; or `ACCOUNT_NAME`, `ENDPOINT`, and a `PROVIDER`: `credential_chain`, `managed_identity` (`CLIENT_ID`), `service_principal` (`TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`), or `access_token` (`ACCESS_TOKEN`) |
+| `http` | none | `BEARER_TOKEN`, `EXTRA_HTTP_HEADERS` (`MAP {'X-Key': '...'}`), for files read over `https://` and `http://` |
 
-- **Precedence**: Credentials vended by a catalog come first, unless a secret has a longer `SCOPE`, then the secret with the longest matching `SCOPE`, then environment variables and profiles.
+- **Web servers**: A `TYPE http` secret with a token or headers needs a `SCOPE`, such as `'https://huggingface.co/'`; `'https://'` means every server. DuckDB sends them to every server if there is no `SCOPE`. A request that is redirected out of the `SCOPE` goes on without them.
+- **Precedence**: Credentials vended by a catalog come first, unless a secret has a longer `SCOPE`, then the secret with the longest matching `SCOPE` (of two with the same one, the one whose name comes first), then environment variables and profiles.
+- **Several scopes**: `SCOPE` also takes a list, such as `['s3://lake/', 's3://raw/']`.
+- **Lifetime**: Every secret ends with the session, whether made `IN memory` or `IN connection`. `CREATE PERSISTENT SECRET` isn't supported; put the statement into `init.sql`.
 - **Which secret applies**: `FROM duckdb_secrets()` lists the session's secrets with their `SCOPE`s, and `FROM which_secret('s3://bucket/t.parquet', 's3')` names the one with the longest `SCOPE` for a URL. Keys, tokens, and key IDs in `secret_string` are shown as `redacted`. Neither works while `enable_external_access` is false.
 - **R2 tables**: Most tables on R2 refer to their files as `s3://`, so set `SCOPE` to the bucket's `s3://` URL. Other engines can't read a table created under an `r2://` URL.
-- **Not supported**: `ASSUME_ROLE_ARN` (use a profile), `CHAIN` (other than `'config'` with a `PROFILE`), `VERIFY_SSL`, `KMS_KEY_ID`, `SSE_C_KEY`, `REQUESTER_PAYS`, and Azure certificates, proxies, and `OBJECT_ID`. They fail with an error.
-- **Testing status**: Checked against local mock servers that verify signatures ([keys_in_secrets.py](../tests/cloud-stores/keys_in_secrets.py)), not live services.
+- **Not supported**: `ASSUME_ROLE_ARN` (use a profile), `CHAIN` (other than `'config'` with a `PROFILE`), `VERIFY_SSL false`, `HTTP_PROXY`, `KMS_KEY_ID`, `SSE_C_KEY`, `REQUESTER_PAYS`, and Azure certificates, proxies, and `OBJECT_ID`. They fail with an error.
+- **Testing status**: Checked against local mock servers that verify signatures and tokens ([keys_in_secrets.py](../tests/cloud-stores/keys_in_secrets.py), [web_tokens.py](../tests/cloud-stores/web_tokens.py)), not live services.
 
 ### AWS credentials
 
@@ -391,7 +474,8 @@ This credential chain is verified against boto3 across 1,000+ configuration comb
 | `status 403, and no AWS credentials were found: ...` | No credentials were found; the message lists each checked location in order. |
 | `two catalogs have a table at ...` | See [several catalogs](#credential-vending-and-remote-signing). |
 | `the catalog names ... for this table, and your own keys go only to ...` | The catalog's endpoint is non-loopback `http://`. If you trust it, set it in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. |
-| `status 403` | Credentials were rejected or lack permissions for the bucket/prefix. Check for stale `AWS_ACCESS_KEY_ID` env vars shadowing a valid profile. |
+| `status 403` | Credentials were rejected or lack permissions for the bucket/prefix. Check for stale `AWS_ACCESS_KEY_ID` env vars shadowing a valid profile. Without `s3:ListBucket`, S3 also answers 403 for objects that don't exist: tables and views of a `--folder` can be read that way, but one that is missing gives this error instead of "not found". |
+| `iceberg_tables has no tables of a catalog called ...` | Several SQL catalogs can share the tables. Pass one of the names in the message as `CATALOG_NAME`. |
 | `status 400` | Usually a missing/expired session token or a region mismatch with the endpoint. |
 | `can't connect` | Check `AWS_ENDPOINT_URL`, `ICEBERG_CATALOG_URI`, proxy settings, or firewall rules. For self-signed/internal CAs, set `AWS_CA_BUNDLE`. |
 

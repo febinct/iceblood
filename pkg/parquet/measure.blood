@@ -27,13 +27,14 @@ priv const MOST_MEASURED: u64 = 4096
 
 /// The number of a string with as many characters as `s`, or bytes if the table goes by those. It is empty only if `s` is.
 @inline
-fn StrTable.measure(mut t: StrTable, s: [u8]) -> u32 {
+pub fn StrTable.measure(mut t: StrTable, s: [u8]) -> u32 {
     let n: u64 = if t.in_bytes { s.len() } else { char_count(s).to_u64() }
     if n < t.sizes.len() && t.sizes[n] != NO_ID && (n > 0 || s.len() == 0) { return t.sizes[n] }
     t.measure_first(s, n)
 }
 
 /// The same for the first string that has `n` of them, and for those that nothing stands in for.
+@cold
 priv fn StrTable.measure_first(mut t: StrTable, s: [u8], n: u64) -> u32 {
     if n > MOST_MEASURED || (n == 0 && s.len() > 0) { return t.intern(s) }
     if t.sizes.len() == 0 { t.sizes = Vec.filled<u32>(MOST_MEASURED + 1, NO_ID) }
@@ -43,4 +44,83 @@ priv fn StrTable.measure_first(mut t: StrTable, s: [u8], n: u64) -> u32 {
 
 /// The number of `s`, or of what stands in for it.
 @inline
-fn StrTable.number(mut t: StrTable, s: [u8]) -> u32 { if t.measured { t.measure(s) } else { t.intern(s) } }
+pub fn StrTable.number(mut t: StrTable, s: [u8]) -> u32 { if t.measured { t.measure(s) } else { t.intern(s) } }
+
+/// The id of a string that stands in for every empty (`!filled`) or every non-empty (`filled`) string.
+@inline
+pub fn StrTable.stand_in(mut t: StrTable, filled: bool) -> u32 {
+    if filled { t.intern(b"x") } else { t.intern(b"") }
+}
+
+/// Numbers the next `n` plain byte-length-measured strings from `src[at..]`, hoisting `names.sizes` out of the loop and
+/// avoiding per-row slice construction and generic filter checks.
+@overflow(wrap)
+priv fn number_measured_bytes(src: [u8], at: u64, n: u64, filled: bool, mut names: StrTable, mut out: [u32]) -> u64 fails { Error }
+    requires n <= out.len()
+{
+    if names.sizes.len() == 0 { names.sizes = Vec.filled<u32>(MOST_MEASURED + 1, NO_ID) }
+    let p: u64 = at
+    let end: u64 = src.len()
+    let i: u64 = 0
+    while i < n {
+        let sizes: [u32] = names.sizes
+        let limit: u64 = sizes.len()
+        let miss: bool = false
+        while i < n {
+            if end - p < 4 { fail .Truncated }
+            let size: u64 = std.bytes.load_u32_le(src, p).to_u64()
+            p += 4
+            if size > end - p { fail .Truncated }
+            if filled && size == 0 {
+                out[i] = NO_ID
+                i += 1
+                continue
+            }
+            if size < limit {
+                let id: u32 = sizes[size]
+                if id != NO_ID {
+                    out[i] = id
+                    p += size
+                    i += 1
+                    continue
+                }
+            }
+            p -= 4
+            miss = true
+            break
+        }
+        if miss {
+            let size: u64 = std.bytes.load_u32_le(src, p).to_u64()
+            p += 4
+            out[i] = names.measure_first(src[p..p + size], size)
+            p += size
+            i += 1
+        }
+    }
+    p
+}
+
+test "number_measured_bytes matches StrTable.measure for empty, short, repeated, and over-limit strings" {
+    let items: Vec<Vec<u8>> = [[], [97], [97, 98, 99], [100], Vec.filled<u8>(5000, 120u8), [], [0xc3, 0xa9]]
+    let raw: Vec<u8> = []
+    for s in items {
+        raw.push_u32_le(s.len().to_u32())
+        raw.push_bytes(s)
+    }
+    for filled in [false, true] {
+        let fast = StrTable.new()
+        fast.measured = true
+        fast.in_bytes = true
+        let ref_t = StrTable.new()
+        ref_t.measured = true
+        ref_t.in_bytes = true
+        let out: Vec<u32> = Vec.filled<u32>(items.len(), 0)
+        let r: Result<u64, Error> = try number_measured_bytes(raw, 0, items.len(), filled, mut fast, mut out)
+        assert r == .Ok(raw.len())
+        for i in 0..items.len() {
+            let want: u32 = if filled && items[i].len() == 0 { NO_ID } else { ref_t.measure(items[i]) }
+            assert (out[i] == NO_ID) == (want == NO_ID)
+            if want != NO_ID { assert fast.at(out[i].to_u64()).len() == ref_t.at(want.to_u64()).len() }
+        }
+    }
+}

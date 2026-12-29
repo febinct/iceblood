@@ -6,9 +6,10 @@ trap 'git worktree remove --force "$tree"' EXIT
 git worktree add -q --detach "$tree" HEAD
 for f in $(git diff --name-only --diff-filter=d HEAD; git ls-files -o --exclude-standard pkg); do mkdir -p "$tree/$(dirname $f)"; cp $f "$tree/$f"; done
 cd "$tree"
-sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOCAL_TEXTS: u64 = \).*/\132/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/' pkg/exec/worker.blood
+sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOCAL_TEXTS: u64 = \).*/\132/; s/^\(priv const MIN_LOCAL_TEXTS: u64 = \).*/\18/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/' pkg/exec/worker.blood
+sed -i 's/^\(priv const LEAST_COUNTED_ROWS: u64 = \).*/\1100/' pkg/engine/sets_counted.blood
 sed -i 's/^\(priv const LEFT_APART: u64 = \).*/\1200/' pkg/exec/pieces.blood
-sed -i 's/^\(priv const RECENT_KEYS: u64 = \).*/\132/' pkg/exec/groups.blood
+sed -i 's/^\(priv const RECENT_KEYS: u64 = \).*/\132/; s/^\(priv const DENSE_TRIED: u64 = \).*/\164/' pkg/exec/groups.blood
 sed -i 's/^\(priv const SPLIT_GROUPS: u64 = \).*/\164/; s/^\(priv const PIECE_GROUPS: u64 = \).*/\164/; s/^\(priv const COPIED: u64 = \).*/\1128/' pkg/exec/merge.blood
 sed -i 's/^\(priv const SPLIT_PAIRS: u64 = \).*/\164/' pkg/exec/merge.blood
 sed -i 's/^\(priv const WINNER_ROWS: u64 = \).*/\164/' pkg/exec/winners.blood
@@ -19,6 +20,7 @@ sed -i 's/^\(priv const UNIQUE_FROM: u64 = \).*/\164/; s/^\(priv const NEAR_TRIE
 sed -i 's/^\(priv const WIDE_BUILD: u64 = \).*/\1100/; s/^\(priv const HASHED: u64 = \).*/\1256/' pkg/exec/build.blood
 sed -i 's/^\(priv const NEAR_SLOTS: u64 = \).*/\13/; s/^\(priv const LEAST_BUILT: u64 = \).*/\116/' pkg/exec/hash_build.blood
 sed -i 's/^\(priv const RANK_WORDS: u64 = \).*/\12/; s/^\(priv const NEAR_DIRECT: u64 = \).*/\164/' pkg/exec/ranks.blood
+sed -i 's/^\(priv const GRID_WORDS: u64 = \).*/\164/; s/^\(priv const GRID_MOST: u64 = \).*/\1512/; s/^\(priv const GRID_GROUPS: u64 = \).*/\1300/; s/^\(pub const GRID_ROOM: u64 = \).*/\10/; s/^\(priv const GRID_FREE: u64 = \).*/\14/; s/g.rows \* GRID_EARNED/g.rows \/ 128/; s/ \/ GRID_EARNED + 1/ * 128 + 1/' pkg/exec/grids.blood
 sed -i 's/^\(priv const STEADY_ROWS: i64 = \).*/\164/' pkg/exec/steady.blood
 sed -i 's/^\(priv const FEW_KEYS: u64 = \).*/\18/; s/^\(priv const SKETCHED_KEYS: u32 = \).*/\11/' pkg/exec/texts.blood
 sed -i 's/^\(priv const STRING_ROOM: u64 = \).*/\14096/; s/^\(priv const BLOCK_ROWS: u64 = \).*/\164/; s/^\(priv const LEAST_SHARE: u64 = \).*/\14/; s/^\(priv const FLUSH_ROWS: u64 = \).*/\1256/' pkg/exec/spill.blood
@@ -26,7 +28,7 @@ sed -i 's/^\(priv const PACK: u64 = \).*/\1512/; s/^\(priv const PACK_LEAST: u64
 sed -i 's/^\(priv const SPLIT_ROWS: u64 = \).*/\1128/' pkg/exec/sort.blood
 sed -i 's/^\(priv const WIDE_SAMPLED: u64 = \).*/\12/' pkg/exec/wide_order.blood
 sed -i 's/^\(priv const FEW_TEXTS: u64 = \).*/\14/; s/^\(priv const MOST_STEPS: u64 = \).*/\13/' pkg/exec/text_order.blood
-sed -i 's/^\(priv const RANKED: u64 = \).*/\164/' pkg/exec/sort.blood
+sed -i 's/^\(priv const RANKED: u64 = \).*/\164/; s/^\(priv const FEW_CODED: u64 = \).*/\11/' pkg/exec/sort.blood
 sed -i 's/^\(priv const SHARED_KEY: u64 = \).*/\1300/' pkg/exec/ordered_builds.blood
 sed -i 's/^\(priv const CLUSTER_ROWS: u64 = \).*/\164/; s/^\(priv const CLUSTER_FROM: u64 = \).*/\1128/' pkg/exec/cluster.blood
 sed -i 's/^\(priv const LEAST_PAGE: u64 = \).*/\14/; s/^\(priv const LEDGER_PAGES: u64 = \).*/\164/' pkg/exec/ledger.blood
@@ -43,6 +45,7 @@ sed -i 's/^\(priv const PICKED: u64 = \).*/\116/; s/^\(priv const NEAR_ROWS: u64
 sed -i 's/^\(priv const FEW_WORDS: u64 = \).*/\18/; s/^\(priv const DIGIT: u64 = \).*/\14/; s/^\(priv const SHORT_DIGIT: u64 = \).*/\13/' pkg/exec/word_order.blood
 sed -i 's/^\(priv const SHARED_FRAME: i64 = \).*/\1200/' pkg/exec/sliding.blood
 sed -i 's/^\(priv const KEPT_ELEMENTS: u64 = \).*/\1300/' pkg/exec/unnest_seen.blood
+sed -i 's/^\(priv const SPREAD_CHECK: u64 = \).*/\1128/' pkg/exec/unnest.blood
 sed -i 's/^\(priv const APART_ROWS: f64 = \).*/\10.0/' pkg/engine/sets_apart.blood
 sed -i 's/^\(priv const WORTH_MATCHING: f64 = \).*/\10.0/' pkg/engine/matched.blood
 sed -i 's/, 16), 28) }/, 4), 8) }/' pkg/exec/index.blood
@@ -58,11 +61,14 @@ sed -i 's/^\(priv const JUDGED: u64 = \).*/\1500/' pkg/scan/sieve.blood
 sed -i 's/^\(priv const SCREEN_ROWS: u64 = \).*/\11000/' pkg/scan/exec.blood
 sed -i 's/^\(priv const LEAST_RUN_NS: u64 = \).*/\10/' pkg/scan/relay.blood
 sed -i 's/^\(priv const SETUP_PARTS: u64 = \).*/\10/' pkg/scan/relay.blood
+sed -i 's/^\(priv const LEAST_PIECE: u64 = \).*/\12048/; s/^\(priv const LEAST_OF_FEW: u64 = \).*/\12048/' pkg/scan/sched.blood
+sed -i 's/^\(priv const MIN_TIMED_PAGE: u64 = \).*/\10/' pkg/parquet/cursor.blood
+sed -i 's/^\(priv const SLOTS: u64 = \).*/\12048/' pkg/pages/pages.blood
 sed -i 's/^\(priv const SMALL: f64 = \).*/\1100.0/' pkg/engine/lower.blood
 sed -i 's/^\(priv const RESCAN: f64 = \).*/\10.0/; s/^\(priv const PLACES_WORTH: f64 = \).*/\10.0/; s/^\(priv const TIED: f64 = \).*/\11000000.0/; s/ttfb_ns.to_f64() + RESCAN/ttfb_ns.to_f64() * RESCAN/' pkg/engine/joined_winners.blood
 sed -i 's/^\(priv const LEADER_ROWS: f64 = \).*/\11.5/; s/^\(priv const SAMPLED_ROWS: u64 = \).*/\164/; s/^\(priv const WORTH_SAMPLING: f64 = \).*/\10.0/; s/^\(priv const LIGHT_[A-Z]*: f64 = \).*/\10.0/' pkg/engine/leaders.blood
 sed -i 's/^\(priv const LAZY_PART: u64 = \).*/\11/; s/^\(priv const LEAST_NEAR: u64 = \).*/\14/; s/^\(priv const LEAST_THINNED: u64 = \).*/\18/' pkg/exec/best_groups.blood
-sed -i 's/^\(priv const COUNT_BITS: u64 = \).*/\16/; s/^\(priv const FULL: u64 = \).*/\115/; s/^\(priv const STRINGS_LEFT: u64 = \).*/\11/; s/^\(priv const STOCKED_GROUPS: u64 = \).*/\11/' pkg/exec/count_bins.blood
+sed -i 's/^\(priv const COUNT_BITS: u64 = \).*/\16/; s/^\(priv const MIN_COUNT_BITS: u64 = \).*/\16/; s/^\(priv const FULL: u64 = \).*/\115/; s/^\(priv const STRINGS_LEFT: u64 = \).*/\11/; s/^\(priv const STOCKED_GROUPS: u64 = \).*/\11/; s/^\(priv const STRETCH_GROUPS: u64 = \).*/\1100/; s/^\(priv const STOCK_HIST: u64 = \).*/\116/; s/^\(priv const SHARE_LEADERS: u64 = \).*/\14/; s/^\(priv const INT_BOUNDED_GROUPS: u64 = \).*/\164/; s/^\(priv const COLLATERAL_CAP: u64 = \).*/\18/' pkg/exec/count_bins.blood
 sed -i 's/^\(priv const TRIED_ROWS: u64 = \).*/\1256/' pkg/exec/bars.blood
 sed -i 's/^\(priv const THIN_ROWS: u64 = \).*/\164/; s/^\(priv const PART_BITS: u64 = \).*/\12/' pkg/exec/leading.blood
 sed -i 's/^\(priv const PIECE_ROWS: u64 = \).*/\18/; s/^\(priv const COUNTED_ROWS: u64 = \).*/\164/; s/^\(priv const LEAST_COUNTED: u64 = \).*/\12/' pkg/exec/leading_groups.blood
@@ -91,7 +97,7 @@ sed -i 's/^\(priv const MANY_EARLY: f64 = \).*/\164.0/; s/^\(priv const FEW_LATE
 sed -i 's/^\(priv const FITS_FROM: u64 = \).*/\11/' pkg/exec/worker.blood
 sed -i 's/^\(priv const MOST_BESIDE: u64 = \).*/\1256/' pkg/exec/merge.blood
 sed -i 's/^\(priv const LEAST_FIT: u64 = \).*/\14/' pkg/exec/state.blood
-sed -i 's/^\(priv const PIVOT_ROWS: f64 = \).*/\10.0/; s/^\(priv const LEAST_PIVOT_ROWS: f64 = \).*/\10.0/' pkg/engine/pivoted.blood
+sed -i 's/^\(priv const PIVOT_ROWS: f64 = \).*/\10.0/; s/^\(priv const LEAST_\(PIVOT\|NUMBERED\)_ROWS: f64 = \).*/\10.0/' pkg/engine/pivoted.blood
 sed -i 's/^\(priv const WORTH_TURNING: f64 = \).*/\10.0/' pkg/engine/turned.blood
 sed -i 's/(most \* 2.0 < w.inputs/(most * 0.2 < w.inputs/' pkg/engine/region.blood
 sed -i 's/^\(priv const WORTH_SAMPLE: u64 = \).*/\1600/' pkg/exec/statistics.blood
@@ -112,7 +118,7 @@ sed -i -e 's/std.num.clamp(j.limits.memory \/ 8, 2 \* objstore.PART_BYTES, OPEN_
 sed -i 's/o.room \/ 2 \/ std.num.max(bytes/65_536 \/ std.num.max(bytes/' pkg/exec/sorted_piles.blood
 sed -i 's/^\(priv const LEAST_GATHERED: u64 = \).*/\14096/' pkg/exec/outlet.blood
 sed -i 's/^\(priv const PLACES_HELD: u64 = \).*/\1100/; s/^\(priv const LEAST_PLACES_HELD: u64 = \).*/\150/; s/^\(priv const MOST_PIECE: u64 = \).*/\13000/; s/^\(priv const LEAST_GROUP: u64 = \).*/\1500/; s/clamp(j.limits.memory \/ 8 \/ /clamp(1 \/ /' pkg/engine/recast.blood
-sed -i 's/^\(priv const JOINED_GROUPS: u64 = \).*/\1700/' pkg/exec/joined_parts.blood
+sed -i 's/^\(priv const JOINED_GROUPS: u64 = \).*/\1700/; s/^\(priv const LEAST_JOINED_GROUPS: u64 = \).*/\1100/' pkg/exec/joined_parts.blood
 sed -i 's/^\(priv const SHARE_ROWS: u64 = \).*/\11/' pkg/exec/spill.blood
 # Every instruction's result is checked, too: a null's value has to be 0.
 sed -i 's/^\(priv const CHECKS_NULLS: bool = \).*/\1true/' pkg/exec/worker.blood

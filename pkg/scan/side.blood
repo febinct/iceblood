@@ -1,0 +1,91 @@
+/// The scans beside those of queries: of delete files, for statistics and for indexes.
+///
+/// A scan's code is compiled for each type of sink, which takes about 190 KB. The operators of queries are worth that. The sinks here are
+/// one type together, so that they share one copy.
+namespace scan
+
+/// What the workers of a side scan read. Each sink knows its own.
+priv struct SideWants {
+    priv words: Vec<Vec<u8>> = [],
+    priv fields: Vec<tabular.Field> = [],
+    priv model: Option<view vector.Model> = .None,
+    priv deletes: Vec<Reading> = [],
+}
+
+/// One of the sinks: a single list has one element, and the others are empty.
+priv struct SideSink {
+    priv live: Vec<LiveRows> = [],
+    priv counted: Vec<Counted> = [],
+    priv rows: Vec<RowSink> = [],
+    priv lengths: Vec<LengthSink> = [],
+    priv samples: Vec<SampleSink> = [],
+    priv vectors: Vec<VectorSink> = [],
+    priv texts: Vec<TextSink> = [],
+    priv removed: Vec<Removed> = [],
+}
+
+impl Sink<SideWants> for SideSink {
+    fn batch(mut s: Self, w: SideWants, b: Batch, names: [parquet.StrTable]) {
+        for x in mut s.removed { x.batch(w.deletes, b, names) }
+        for x in mut s.live { x.batch((), b, names) }
+        for x in mut s.counted { x.batch(w.words, b, names) }
+        for x in mut s.rows { x.batch(w.fields, b, names) }
+        for x in mut s.lengths { x.batch((), b, names) }
+        for x in mut s.samples { x.batch((), b, names) }
+        for x in mut s.texts { x.batch((), b, names) }
+        if w.model is .Some(m) { for x in mut s.vectors { x.batch(m, b, names) } }
+    }
+    fn due(mut s: Self, w: SideWants) -> Option<Write> {
+        let .Some(m) = w.model else { return .None }
+        if s.vectors.len() == 0 { .None } else { s.vectors[0].due(m) }
+    }
+    fn undone(mut s: Self, why: str) { for x in mut s.vectors { x.undone(why) } }
+    fn close(mut s: Self) {
+        for x in mut s.removed { x.close() }
+        for x in mut s.vectors { x.close() }
+    }
+    fn full(s: Self, _w: SideWants) -> bool { s.lengths.len() > 0 && s.lengths[0].full(()) }
+    fn merge(mut s: Self, move other: Self, mut names: Vec<parquet.StrTable>, move theirs: Vec<parquet.StrTable>) {
+        let o: SideSink = move other
+        if o.removed.try_pop() is .Some(x) { s.removed[0].merge(move x, mut names, move theirs); return }
+        if o.live.try_pop() is .Some(x) { s.live[0].merge(move x, mut names, move theirs); return }
+        if o.counted.try_pop() is .Some(x) { s.counted[0].merge(move x, mut names, move theirs); return }
+        if o.rows.try_pop() is .Some(x) { s.rows[0].merge(move x, mut names, move theirs); return }
+        if o.lengths.try_pop() is .Some(x) { s.lengths[0].merge(move x, mut names, move theirs); return }
+        if o.samples.try_pop() is .Some(x) { s.samples[0].merge(move x, mut names, move theirs); return }
+        if o.texts.try_pop() is .Some(x) { s.texts[0].merge(move x, mut names, move theirs); return }
+        if o.vectors.try_pop() is .Some(x) { s.vectors[0].merge(move x, mut names, move theirs) }
+    }
+    fn fork(s: Self) -> Self {
+        SideSink {
+            live: [x.fork() for x in s.live], counted: [x.fork() for x in s.counted], rows: [x.fork() for x in s.rows], lengths: [x.fork() for x in s.lengths],
+            samples: [x.fork() for x in s.samples], vectors: [x.fork() for x in s.vectors], texts: [x.fork() for x in s.texts], removed: [x.fork() for x in s.removed],
+        }
+    }
+}
+
+/// How many elements the first vector of column `name` has, if there is one.
+pub fn vector_length(rel: Relation, name: str, pool: objstore.Pool, opt: ScanOptions) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let r: ScanResult<SideSink> = run<SideWants, SideSink>(rel, length_spec(name), pool, opt, SideWants {}, SideSink { lengths: [LengthSink { dims: .None }] })?
+    r.sink.lengths[0].dims
+}
+
+/// Vectors of about one row in `every` of column `name`, side by side, in an order that has nothing to do with where they were.
+pub fn sample_vectors(rel: Relation, name: str, dims: u64, every: u64, pool: objstore.Pool, opt: ScanOptions) -> Vec<f32> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let r: ScanResult<SideSink> = run<SideWants, SideSink>(rel, vector_spec(name, dims), pool, opt, SideWants {}, SideSink { samples: [SampleSink { dims: dims, every: every, taken: [] }] })?
+    r.sink.samples[0].finish()
+}
+
+/// Puts the vectors of column `name` in the clusters of `m`. Also returns the files' URLs in the order in which `sink` numbered them.
+pub fn cluster_vectors(rel: Relation, name: str, m: vector.Model, sink: VectorSink, pool: objstore.Pool, opt: ScanOptions) -> (VectorSink, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let r: ScanResult<SideSink> = run<SideWants, SideSink>(rel, vector_spec(name, m.centroids.dims), pool, opt, SideWants { model: .Some(m) }, SideSink { vectors: [sink.fork()] })?
+    let .Some(s) = r.sink.vectors.try_pop() else { fail nothing_ran() }
+    (move s, move r.urls)
+}
+
+/// Adds the texts of column `name` to `b`. Also returns the files' URLs in the order in which it numbered them.
+pub fn index_texts(rel: Relation, name: str, b: fts.Builder, pool: objstore.Pool, opt: ScanOptions) -> (fts.Builder, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let r: ScanResult<SideSink> = run<SideWants, SideSink>(rel, text_spec(name), pool, opt, SideWants {}, SideSink { texts: [TextSink { builder: b.fork() }] })?
+    let .Some(s) = r.sink.texts.try_pop() else { fail nothing_ran() }
+    (move s.builder, move r.urls)
+}

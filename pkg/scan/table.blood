@@ -14,7 +14,6 @@ pub enum Relation {
 pub fn run<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     rel: Relation, spec: ScanSpec, pool: objstore.Pool, opt: ScanOptions, shared: C, sink: S,
 ) -> ScanResult<S> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
-    requires pool.workers() > 0 && opt.part > 0
 {
     let specs: Vec<ScanSpec> = [spec.clone()]
     let sinks: Vec<S> = [sink.fork()]
@@ -28,15 +27,28 @@ pub fn run<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
 pub fn run_all<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     move rels: Vec<Relation>, mut specs: Vec<ScanSpec>, pool: objstore.Pool, opt: ScanOptions, shared: C, sinks: Vec<S>,
 ) -> Vec<ScanResult<S>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
-    requires pool.workers() > 0 && opt.part > 0 && rels.len() == specs.len() && rels.len() == sinks.len()
+    requires rels.len() == specs.len() && rels.len() == sinks.len()
 {
+    let maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+    let out: Result<Vec<ScanResult<S>>, ScanError> = try run_all_mapped<C, S>(move rels, mut specs, pool, opt, shared, sinks, mut maps)
+    close_maps(move maps)
+    out?
+}
+
+/// Like [[run_all]], returning any shared-page mappings that sinks still refer to in `out_maps`.
+pub fn run_all_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
+    move rels: Vec<Relation>, mut specs: Vec<ScanSpec>, pool: objstore.Pool, opt: ScanOptions, shared: C, sinks: Vec<S>, mut out_maps: Vec<std.ReadMap>,
+) -> Vec<ScanResult<S>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+    requires rels.len() == specs.len() && rels.len() == sinks.len()
+{
+    let _ = unit_bytes(opt)?
     let given: Vec<ScanSpec> = []
     for s in mut specs { given.push(std.mem.replace<ScanSpec>(mut s, ScanSpec { columns: [], ranges: [] })) }
     let planning: u64 = pool.trace.begin("plan scan")
     let plans: Vec<Plan> = plan_relations(move rels, move given, pool, opt)?
     fetch_more(mut plans, pool.cache)
     pool.trace.end(planning)
-    let out: Result<Vec<ScanResult<S>>, ScanError> = try run_plans<C, S>(plans, pool, shared, sinks)
+    let out: Result<Vec<ScanResult<S>>, ScanError> = try run_plans_mapped<C, S>(plans, pool, shared, sinks, mut out_maps)
     for p in mut plans { p.sets.give_back(pool.keys) }
     for i in 0..plans.len() { specs[i].members = std.mem.replace<Vec<Members>>(mut plans[i].spec.members, []) }
     out?
@@ -52,19 +64,16 @@ priv fn plan_relations(move rels: Vec<Relation>, move specs: Vec<ScanSpec>, pool
         let spec: ScanSpec = std.mem.replace<ScanSpec>(mut wants[bare.len()], ScanSpec { columns: [], ranges: [] })
         let b: Bare = match move one {
             .Files(f) => Bare.of(Plan.new(move f, move spec, opt)),
-            .Table(t) => plan_bare(t, .None, move spec, pool, opt)?,
+            .Table(t) => plan_bare(move t, .None, move spec, pool, opt)?,
             .Listed { table, files, seen } => {
-                let b: Bare = plan_bare(table, .Some(move files), move spec, pool, opt)?
+                let b: Bare = plan_bare(move table, .Some(move files), move spec, pool, opt)?
                 b.seen = .Some(seen)
                 b
             }
         }
         bare.push(move b)
     }
-    let out: Vec<Plan> = finish_plans(move bare, pool, opt)?
-    // Planning keeps the options it was given.
-    for p in out { if p.opt.part == 0 { fail bad_table(p.spec.columns[0].name, "a unit of no size") } }
-    out
+    finish_plans(move bare, pool, opt)?
 }
 
 priv fn table_error(url: str, e: tabular.Error) -> ScanError { .Table { url: objstore.shown_url(url), error: e.clone() } }
@@ -155,7 +164,7 @@ pub fn read_metadata(urls: Vec<str>, pool: objstore.Pool) -> Vec<(str, Vec<u8>)>
         if seen[next] is .Some(s) {
             if s.url == at[i] {
                 if found[guess] is .Ok(b) { here[i] = .Some(b.clone()) }
-                if found[guess + after - hints.len()] is .Err(e) { if objstore.is_absent(e) { ahead[i] = .None } }
+                if found[guess + after - hints.len()] is .Err(e) { if objstore.is_unseen(e) { ahead[i] = .None } }
             }
             guess += 1
         }
@@ -233,7 +242,7 @@ priv fn newest_from(url: str, first: Result<Vec<u8>, objstore.StoreError>, pool:
     loop {
         match got {
             .Ok(b) => { best = .Some((at.clone(), b.clone())) }
-            .Err(e) => if objstore.is_absent(e) { return best } else { fail .Store { error: e.clone() } },
+            .Err(e) => if objstore.is_unseen(e) { return best } else { fail .Store { error: e.clone() } },
         }
         let .Some(next) = objstore.version_after(at) else { return best }
         got = (pool.read_each([next.clone()]) catch { e => fail .Store { error: e.clone() } })[0].clone()
@@ -266,7 +275,11 @@ priv fn named_file(dir: str, hint: Result<Vec<u8>, objstore.StoreError>, names: 
     let word: str = match hint {
         .Ok(b) => std.text.from_utf8_lossy(b).trim().clone(),
         .Err(e) => {
-            let have: Vec<str> = names ?? (pool.list("$dir/metadata") catch { _ => fail .Store { error: e.clone() } })
+            let have: Vec<str> = names ?? (pool.list("$dir/metadata") catch { listing => {
+                // A plain web server has no listing API. Keep the original hint error there and on a missing directory.
+                if listing is .BadUrl { .. } || objstore.is_absent(listing) { fail .Store { error: e.clone() } }
+                fail .Store { error: listing.clone() }
+            } })
             let .Some(newest) = newest_metadata(dir, have)? else { fail .Store { error: e.clone() } }
             return "$dir/metadata/$newest"
         }
@@ -296,7 +309,7 @@ priv const EARLY_BYTES: u64 = 2_097_152
 /// manifest list, which the metadata file most likely names, and the manifests, if they are few and small. That
 /// is a guess, and only what the metadata turns out to name is ever used. A manifest that no snapshot has any more, or
 /// only an old one, is read for nothing, but beside the others, so it takes no time.
-fn early_reads(lists: Vec<Option<Vec<objstore.Found>>>) -> Vec<str> {
+priv fn early_reads(lists: Vec<Option<Vec<objstore.Found>>>) -> Vec<str> {
     let out: Vec<str> = []
     let more: Vec<Vec<str>> = []
     for l in lists {
@@ -395,7 +408,10 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
             out.columns[c].limits = limits_of(f.label)
             if f.typ is .Geometry | .Geography && f.nested.len() > 0 { out.columns[c].system = f.nested[0].detail.clone() }
             out.columns[c].needed = t.strict
-        } else if f.nested.len() == 0 && f.declared.len() == 1 { out.columns[c].limits = limits_told(f.typ, f.declared[0]) }
+        } else if f.nested.len() == 0 && f.declared.len() == 1 {
+            out.columns[c].limits = limits_told(f.typ, f.declared[0])
+            out.columns[c].step = step_told(f.typ, f.declared[0])
+        }
         out.columns[c].aliases = t.aliases_of(f.id)
         out.columns[c].inside = .Some(f.inside)
         out.columns[c].mapped = t.mapped
@@ -476,33 +492,117 @@ priv fn predicates(spec: ScanSpec, t: tabular.Table, files: u64 = std.u64.MAX) -
     out
 }
 
-/// What the columns that `e` might lack read as there.
-priv fn absent_values(e: tabular.Entry, t: tabular.Table, spec: ScanSpec) -> Vec<Const> fails { ScanError } {
-    let out: Vec<Const> = []
-    let ps: Option<tabular.PartSpec> = t.spec(e.spec_id)
+/// Precomputed per-column table metadata shared across every file of a scan in [[plan_bare]].
+priv struct SpecFields {
+    priv field_idx: Vec<Option<u64>>,
+    priv col_typ: Vec<tabular.Type>,
+    priv base_absent: Vec<Const>,
+    priv has_float: bool,
+    priv has_file_val: bool,
+    priv has_part_specs: bool,
+}
+
+priv fn spec_fields(t: tabular.Table, spec: ScanSpec) -> SpecFields {
+    let field_idx: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(spec.columns.len())
+    let col_typ: Vec<tabular.Type> = Vec.with_capacity<tabular.Type>(spec.columns.len())
+    let base_absent: Vec<Const> = Vec.with_capacity<Const>(spec.columns.len())
+    let has_float: bool = false
+    let has_file_val: bool = false
     for col in spec.columns {
-        if file_value(e, col.field_id) is .Some(v) { out.push(v); continue }
+        if col.kind == .Float { has_float = true }
+        if col.field_id is tabular.FILE_ID | tabular.FIRST_ROW_ID | tabular.FILE_SEQ_ID { has_file_val = true }
+        let idx: Option<u64> = .None
+        for i in 0..t.fields.len() {
+            if t.fields[i].id == col.field_id {
+                idx = .Some(i)
+                break
+            }
+        }
+        field_idx.push(idx)
         let v: tabular.Datum = .Null
         let of: tabular.Type = .Other
-        if t.field_by_id(col.field_id) is .Some(f) {
-            v = f.initial.clone()
-            of = f.typ
+        if idx is .Some(i) {
+            v = t.fields[i].initial.clone()
+            of = t.fields[i].typ
         } else if col.part is .Some(_) {
             for f in t.fields { for (id, typ, initial) in f.within { if id == col.field_id { v = initial.clone(); of = typ } } }
         }
-        if ps is .Some(s) {
-            for i in 0..std.num.min(s.fields.len(), e.partition.len()) {
-                if s.fields[i].source_id == col.field_id && s.fields[i].transform == .Identity && e.partition[i] != .Unsaid { v = e.partition[i].clone() }
-            }
-        }
-        out.push(match v {
+        col_typ.push(of)
+        base_absent.push(match v {
             .Null | .Unsaid => .Null,
             .Int(x) => .Int(x),
             .Text(x) => .Text(x.clone()),
             .Raw(x) => raw_const(of, x),
         })
     }
+    let has_part_specs: bool = t.specs.any(|ps: tabular.PartSpec| -> bool { ps.fields.len() > 0 })
+    SpecFields { field_idx: move field_idx, col_typ: move col_typ, base_absent: move base_absent, has_float: has_float, has_file_val: has_file_val, has_part_specs: has_part_specs }
+}
+
+/// What the columns that `e` might lack read as there.
+priv fn absent_values(e: tabular.Entry, t: tabular.Table, spec: ScanSpec, sf: SpecFields) -> Vec<Const> {
+    if !sf.has_file_val && (!sf.has_part_specs || e.partition.len() == 0) { return sf.base_absent.clone() }
+    let out: Vec<Const> = sf.base_absent.clone()
+    let ps: Option<tabular.PartSpec> = if sf.has_part_specs && e.partition.len() > 0 { t.spec(e.spec_id) } else { .None }
+    for c in 0..spec.columns.len() {
+        let id: i32 = spec.columns[c].field_id
+        if sf.has_file_val {
+            if file_value(e, id) is .Some(v) {
+                out[c] = move v
+                continue
+            }
+        }
+        if ps is .Some(s) {
+            for i in 0..std.num.min(s.fields.len(), e.partition.len()) {
+                if s.fields[i].source_id == id && s.fields[i].transform == .Identity && e.partition[i] != .Unsaid {
+                    out[c] = match e.partition[i] {
+                        .Null | .Unsaid => .Null,
+                        .Int(x) => .Int(x),
+                        .Text(x) => .Text(x.clone()),
+                        .Raw(x) => raw_const(sf.col_typ[c], x),
+                    }
+                }
+            }
+        }
+    }
     out
+}
+
+/// Notes which columns have one value all through `e`, and takes it from the metadata: that of an identity
+/// partition, as Iceberg's own readers do (`PartitionUtil.constantsMap`), or the one both bounds agree on.
+priv fn set_same(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: ScanSpec, sf: SpecFields) {
+    if f.same.len() != spec.columns.len() { f.same = [false for _ in spec.columns] }
+    if !sf.has_file_val && (!sf.has_part_specs || e.partition.len() == 0) && e.bounds.len() == 0 {
+        for c in 0..spec.columns.len() {
+            let col: view Column = spec.columns[c]
+            if col.nested.len() > 0 || col.part is .Some(_) || spec.is_made(c) || col.unit is .Words { .. } { continue }
+            if sf.field_idx[c] is .Some(fi) && t.fields[fi].typ == .Unknown { f.same[c] = f.absent[c] != .Unread }
+        }
+        return
+    }
+    for c in 0..spec.columns.len() {
+        let col: view Column = spec.columns[c]
+        if col.nested.len() > 0 || col.part is .Some(_) || spec.is_made(c) || col.unit is .Words { .. } { continue }
+        let .Some(fi) = sf.field_idx[c] else { continue }
+        let of: view tabular.Field = t.fields[fi]
+        if sf.has_file_val && file_value(e, col.field_id) is .Some(_) { f.same[c] = true; continue }
+        if of.typ == .Unknown || (sf.has_part_specs && e.partition.len() > 0 && tabular.is_partition(t, e, of)) { f.same[c] = f.absent[c] != .Unread; continue }
+        if e.bounds.len() == 0 { continue }
+        let v: Const = match tabular.only_value(of, e) {
+            .Some(.Null) => .Null,
+            .Some(.Int(x)) => .Int(x),
+            .Some(.Text(x)) => .Text(x),
+            _ => continue,
+        }
+        f.absent[c] = move v
+        f.same[c] = true
+    }
+}
+
+/// Which of the scan's columns `e` has no NaN in, going by the manifest.
+priv fn no_nans(e: tabular.Entry, spec: ScanSpec, has_float: bool = true) -> Vec<bool> {
+    if !has_float || e.bounds.len() == 0 { return [false for _ in spec.columns] }
+    [c.kind == .Float && e.bounds.any(|b: tabular.Bounds| -> bool { b.field_id == c.field_id && b.nans == 0 }) for c in spec.columns]
 }
 
 /// What column `id` is for all rows of `e`, if it is one that says something of the file.
@@ -521,8 +621,7 @@ priv fn raw_const(t: tabular.Type, x: Vec<u8>) -> Const {
     match t {
         .Uuid | .Json | .Binary | .Geometry | .Geography => .Text(x.clone()),
         .Float | .Double => match tabular.real_bits(x) {
-            // -0.0 is 0.0.
-            .Some(v) => .Int(if v == std.i64.MIN { 0 } else { v }),
+            .Some(v) => .Int(if tabular.real_key(v) == tabular.NAN_KEY { 0x7ff8_0000_0000_0000 } else { v }),
             .None => .Unread,
         },
         .Decimal { .. } if x.len() > 8 && x.len() <= 16 => {
@@ -549,36 +648,12 @@ pub fn matches_keys(t: tabular.Table) -> bool { match t.snapshot { .Some(s) => !
 
 /// The files of manifests `ms` of `t`: see [[read_listed]].
 priv fn read_manifests(t: tabular.Table, ms: Vec<iceberg.Manifest>, preds: Vec<tabular.Pred>, also: Vec<i32>, pool: objstore.Pool) -> Vec<Listed>
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
 {
     // Equality deletes prune by the bounds of columns only their entries name.
     let keyed: bool = matches_keys(t) && ms.any(|m: iceberg.Manifest| -> bool { m.deletes })
     read_listed([t.clone()], [ToList { table: 0, manifest: m.clone() } for m in ms], preds, [.Some(also.clone())], [[]], true, Map.new(), pool, [keyed])?
 }
-
-/// Notes which columns have one value all through `e`, and takes it from the metadata: that of an identity
-/// partition, as Iceberg's own readers do (`PartitionUtil.constantsMap`), or the one both bounds agree on.
-priv fn set_same(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: ScanSpec) {
-    f.same = [false for _ in spec.columns]
-    for c in 0..spec.columns.len() {
-        let col: view Column = spec.columns[c]
-        if col.nested.len() > 0 || col.part is .Some(_) || spec.is_made(c) || col.unit is .Words { .. } { continue }
-        let .Some(of) = t.field_by_id(col.field_id) else { continue }
-        if file_value(e, col.field_id) is .Some(_) { f.same[c] = true; continue }
-        if of.typ == .Unknown || tabular.is_partition(t, e, of) { f.same[c] = f.absent[c] != .Unread; continue }
-        let v: Const = match tabular.only_value(of, e) {
-            .Some(.Null) => .Null,
-            .Some(.Int(x)) => .Int(x),
-            .Some(.Text(x)) => .Text(x),
-            _ => continue,
-        }
-        f.absent[c] = move v
-        f.same[c] = true
-    }
-}
-
-/// Which of the scan's columns `e` has no NaN in, going by the manifest.
-priv fn no_nans(e: tabular.Entry, spec: ScanSpec) -> Vec<bool> { [c.kind == .Float && e.bounds.any(|b: tabular.Bounds| -> bool { b.field_id == c.field_id && b.nans == 0 }) for c in spec.columns] }
 
 /// The first and last place in the scan's order that a row of `e` can have. A file that doesn't say
 /// comes first, because it has to be read whatever the others hold.
@@ -604,7 +679,7 @@ priv fn delivered_ids(spec: ScanSpec) -> Vec<i32> { [c.field_id for c in spec.co
 pub fn plan_table(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move want: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Plan
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
 {
-    let bare: Bare = plan_bare(t, move known, move want, pool, opt)?
+    let bare: Bare = plan_bare(t.clone(), move known, move want, pool, opt)?
     let some: Vec<Plan> = finish_plans([move bare], pool, opt)?
     let .Some(p) = some.try_pop() else { fail nothing_ran() }
     p
@@ -648,7 +723,7 @@ priv fn finish_plans(move bare: Vec<Bare>, pool: objstore.Pool, opt: ScanOptions
     out
 }
 
-priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move want: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Bare
+priv fn plan_bare(move t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move want: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Bare
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
 {
     check_filters(want)?
@@ -714,7 +789,7 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
     // An index of vectors has to know which rows are deleted: they would take the places of others.
     let gone: Vec<Vec<u64>> = []
     let gone_at: Map<str, u64> = Map.new()
-    if spec.nearest is .Some(_) && spec.only is .None && deletes.len() > 0 && opt.part > 0 && pool.workers() > 0 {
+    if spec.nearest is .Some(_) && spec.only is .None && deletes.len() > 0 && opt.part > 0 {
         let (rows, read) = deleted_rows(data, deletes, pool, opt)?
         gone = move rows
         stats.deletes += read.deletes
@@ -723,7 +798,7 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
     }
     // Those of equality deletes aren't known yet and take places all the same.
     if spec.nearest is .Some(n) && deletes.any(|e: tabular.Entry| -> bool { e.content == .EqualityDeletes }) { spec.nearest = .Some(Nearest { least: std.num.max(n.least, n.aim), ..n }) }
-    let found: Vec<Option<Found>> = if spec.nearest is .Some(_) { nearest_rows(t, data, gone, spec, pool, mut stats, mut fars)? } else if spec.only is .None && opt.takes(.TextIndex) { search_files(t, data, spec, pool, mut stats)? } else { [] }
+    let found: Vec<Option<Found>> = if spec.nearest is .Some(_) { nearest_rows(t, data, gone, spec, pool, mut stats, mut fars)? } else if spec.only is .None && opt.takes(.TextIndex) && spec.search.len() > 0 { search_files(t, data, spec, pool, mut stats)? } else { [] }
     if spec.only is .Some(only) && found.len() > 0 { spec.only = .Some(narrowed(only, data, found)) }
     if found.len() > 0 {
         let some: Vec<tabular.Entry> = []
@@ -736,7 +811,7 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
         }
         data = move some
     }
-    let counts: Map<str, Vec<Tally>> = if opt.takes(.TextIndex) { tally_files(t, data, hits, spec, pool)? } else { Map.new() }
+    let counts: Map<str, Vec<Tally>> = if opt.takes(.TextIndex) && (spec.only is .Some(_) || spec.columns.any(|c: Column| -> bool { c.tally.len() > 0 })) { tally_files(t, data, hits, spec, pool)? } else { Map.new() }
     if spec.order is .Some(o) { data.sort_by { (a: tabular.Entry, b: tabular.Entry) -> Ordering => {
         let by: Ordering = entry_places(t, a, spec, o).0.cmp(entry_places(t, b, spec, o).0)
         if by == .Equal { o.compare(entry_text(t, a, spec, o), entry_text(t, b, spec, o)) } else { by }
@@ -744,9 +819,15 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
     // Files named one by one keep the order in which they were.
     if spec.aged && snap.list.len() > 0 { by_age(mut data) }
     let answered: u64 = 0
+    let sf: SpecFields = spec_fields(t, spec)
+    let want_counts: bool = opt.takes(.Counts)
+    let has_fars: bool = fars.len() > 0
+    let has_counts: bool = counts.len() > 0
+    let has_hits: bool = hits.len() > 0
     for e in data {
         let .Some(format) = format_of(e.format) else { fail unsupported(e.url, "data files in ${e.format}") }
-        let f = DataFile { url: e.url.clone(), size: e.size, format: format, frozen: !objstore.may_change(e.url), absent: absent_values(e, t, spec)?, no_nans: no_nans(e, spec), seq: e.seq, rows: e.rows, foot: foot_of(e), first_row: e.first_row, same: [false for _ in spec.columns] }
+        let is_in: bool = e.inline.len() > 0
+        let f = DataFile { url: e.url.clone(), size: e.size, format: format, frozen: !is_in && !objstore.may_change(e.url), absent: absent_values(e, t, spec, sf), no_nans: no_nans(e, spec, sf.has_float), seq: e.seq, rows: e.rows, foot: foot_of(e), inline: e.inline.clone(), encryption_key: e.encryption_key.bytes.clone(), by_name: e.by_name, first_row: e.first_row, same: [false for _ in spec.columns] }
         if numbers { f.start = starts.lookup(aged_url(e)) ?? 0 }
         if e.stream.len() > 0 {
             if !(format is .Json | .Csv) || e.stream.len() != f.size { fail unsupported(e.url, "invalid text stream") }
@@ -754,15 +835,15 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
             f.frozen = false
         }
         if format == .Json { f.form = json_form(e.format) }
-        if format == .Csv { f.csv = csv_form(e.format) }
-        if opt.takes(.Counts) { set_same(mut f, e, t, spec) }
+        if format == .Csv { f.csv = csv_form(e.format) catch { _ => fail bad_table(e.url, "invalid CSV format description") } }
+        if want_counts { set_same(mut f, e, t, spec, sf) }
         if format == .Positions { set_path(mut f, e, spec) }
-        if hits.get_view(e.url) is .Some(h) {
+        if has_hits { if hits.get_view(e.url) is .Some(h) {
             f.keep = [x.to_u64() for x in h.rows]
             if stand_in(h, mut f, spec) { answered += 1 }
-        }
-        if format == .Parquet && fars.lookup(e.url) is .Some(xs) { f.fars = xs.clone() }
-        if format == .Parquet && take_tallies(mut counts, e.url, mut f) { answered += 1 }
+        } }
+        if has_fars && format == .Parquet { if fars.lookup(e.url) is .Some(xs) { f.fars = xs.clone() } }
+        if has_counts && format == .Parquet && take_tallies(mut counts, e.url, mut f) { answered += 1 }
         if spec.order is .Some(o) {
             let (best, worst) = entry_places(t, e, spec, o)
             f.best = best
@@ -779,7 +860,7 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
     open_positions(mut p, data, pool)?
     for i in 0..data.len() {
         // With few rows of a file wanted, most of a column may not be.
-        if p.files[i].format == .Parquet && p.files[i].live is .None && p.files[i].keep.len() == 0 { p.files[i].likely = likely_reads(t, data[i], p.spec, p.files[i].same) }
+        if data[i].sizes.len() > 0 && p.files[i].format == .Parquet && p.files[i].live is .None && p.files[i].keep.len() == 0 { p.files[i].likely = likely_reads(t, data[i], p.spec, p.files[i].same) }
     }
     if data.len() == 0 { deletes = [] }
     if gone.len() > 0 {
@@ -788,7 +869,7 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
             uncount(mut p.files[i], data[i].rows)
         }
     }
-    Bare { plan: move p, table: .Some(t.clone()), data: move data, deletes: move deletes, preds: move preds, placed: gone.len() > 0 }
+    Bare { plan: move p, table: .Some(move t), data: move data, deletes: move deletes, preds: move preds, placed: gone.len() > 0 }
 }
 
 /// Reads the deletes of all of `bare` in one round and applies them. If a scan of the data files follows, as `scans` says, their
@@ -825,7 +906,7 @@ priv fn reads_of(mut b: Bare, pool: objstore.Pool, opt: ScanOptions, scans: bool
             let (kf, dp) = move one
             if move dp is .Some(x) { some.push((.Keys(move kf), move x)); continue }
             let had: Option<keyset.Kept> = take_kept(mut b.kept, kf)
-            place_keys(mut b.plan, t, b.data, kf, Keys.empty(), [], move had)?
+            place_keys(mut b.plan, t, b.data, kf, Keys.empty(), [], move had)
         }
     }
     some
@@ -892,7 +973,7 @@ priv fn delete_round(mut bare: Vec<Bare>, now: Vec<bool>, pool: objstore.Pool, o
             }
             blobs.push(move mine)
         }
-    } else if opt.part > 0 && pool.workers() > 0 {
+    } else if opt.part > 0 {
         for v in vectors { for c in v.coming(pool) { plans[0].ahead.push(c.clone()) } }
         // Scans that take files in order, or may stop early, open them as they go.
         for c in ahead { plans[0].ahead.push(c.clone()) }
@@ -909,21 +990,22 @@ priv fn delete_round(mut bare: Vec<Bare>, now: Vec<bool>, pool: objstore.Pool, o
             }
             p.ahead = move some
         }
-        let sinks: Vec<Removed> = [Removed { of: i, places: Positions.new(), keys: Keys.empty() } for i in 0..plans.len()]
-        let whats: Vec<Reading> = [x.what.clone() for x in reads]
-        let got: Vec<ScanResult<Removed>> = run_plans<Vec<Reading>, Removed>(plans, pool, whats, sinks)?
+        let sinks: Vec<SideSink> = [SideSink { removed: [Removed { of: i, places: Positions.new(), keys: Keys.empty() }] } for i in 0..plans.len()]
+        let wants = SideWants { deletes: [x.what.clone() for x in reads] }
+        let got: Vec<ScanResult<SideSink>> = run_plans<SideWants, SideSink>(plans, pool, wants, sinks)?
         // The vectors are in memory now.
         for v in vectors { blobs.push(if v.target.len() == 0 { [] } else { pool.read_frozen_ranges(v.urls, v.ranges) catch { e => fail .Store { error: e.clone() } } }) }
         let i: u64 = 0
         for one in move got {
-            let x: ScanResult<Removed> = move one
+            let x: ScanResult<SideSink> = move one
+            let .Some(found) = x.sink.removed.try_pop() else { fail nothing_ran() }
             let k: u64 = reads[i].of
             let b: Bare = std.mem.replace<Bare>(mut bare[k], Bare.of(plan_bound([], ScanSpec { columns: [], ranges: [] }, opt)))
             match reads[i].what {
-                .Places(_) => { place_positions(mut b.plan, b.data, b.deletes, move x.sink.places, pool) }
+                .Places(_) => { place_positions(mut b.plan, b.data, b.deletes, move found.places, pool) }
                 .Keys(kf) => { if b.table is .Some(t) {
                     let had: Option<keyset.Kept> = take_kept(mut b.kept, kf)
-                    place_keys(mut b.plan, t, b.data, kf, move x.sink.keys, move x.tables, move had)?
+                    place_keys(mut b.plan, t, b.data, kf, move found.keys, move x.tables, move had)
                 } }
             }
             bare[k] = move b
@@ -956,7 +1038,7 @@ priv fn ahead_of(bare: Vec<Bare>, cache: objstore.Cache) -> Vec<Coming> needs { 
 
 /// The end of file `c`, as much as is worth reading at first.
 priv fn end_of_file(c: Coming, pool: objstore.Pool, opt: ScanOptions) -> objstore.Range {
-    let n: u64 = pool.with(0, |mut l: objstore.Loop| -> u64 { tail_length(l, c.size, c.beside, opt, c.foot) })
+    let n: u64 = pool.with(0, |mut l: objstore.Loop| -> u64 { tail_length(l, c.size, c.beside, c.foot) })
     objstore.Range { off: c.size - n, len: n }
 }
 
@@ -1018,7 +1100,7 @@ priv fn aged_url(e: tabular.Entry) -> str { "${e.seq} ${e.url}" }
 
 /// Sorts files into the order of a table's rows: by sequence number, then by path. Manifest lists put the newest manifest first; the
 /// sequence number keeps places and row offsets as they are under appends.
-fn by_age(mut data: Vec<tabular.Entry>) {
+priv fn by_age(mut data: Vec<tabular.Entry>) {
     data.sort_by { (a: tabular.Entry, b: tabular.Entry) -> Ordering => {
         let by: Ordering = a.seq.cmp(b.seq)
         if by == .Equal { a.url.cmp(b.url) } else { by }
@@ -1081,10 +1163,11 @@ priv fn narrowed(only: Vec<FileRows>, data: Vec<tabular.Entry>, found: Vec<Optio
 
 /// Of file `e`, what a later scan by `spec` wants, if it reads whole columns of rows that filters tell.
 pub fn want_of(t: tabular.Table, e: tabular.Entry, spec: ScanSpec) -> Vec<Want> {
-    if e.format != "parquet" || spec.brief || spec.order is .Some(_) || spec.only is .Some(_) || spec.nearest is .Some(_) { return [] }
-    let .Ok(absent) = try absent_values(e, t, spec) else { return [] }
-    let f = DataFile { url: e.url.clone(), size: e.size, frozen: !objstore.may_change(e.url), absent: absent.clone(), no_nans: no_nans(e, spec), seq: e.seq, rows: e.rows }
-    set_same(mut f, e, t, spec)
+    if e.format != "parquet" || e.encryption_key.bytes.len() > 0 || spec.brief || spec.order is .Some(_) || spec.only is .Some(_) || spec.nearest is .Some(_) { return [] }
+    let sf: SpecFields = spec_fields(t, spec)
+    let absent: Vec<Const> = absent_values(e, t, spec, sf)
+    let f = DataFile { url: e.url.clone(), size: e.size, frozen: !objstore.may_change(e.url), absent: move absent, no_nans: no_nans(e, spec, sf.has_float), seq: e.seq, rows: e.rows }
+    set_same(mut f, e, t, spec, sf)
     [Want { file: move f, spec: spec.clone() }]
 }
 
@@ -1130,6 +1213,7 @@ priv fn count_files(mut p: Plan, t: tabular.Table, data: Vec<tabular.Entry>, del
     if p.spec.only is .Some(_) { return }
     for i in 0..data.len() {
         let e: view tabular.Entry = data[i]
+        if e.rows == 0 { continue }
         // Which of the kept rows are deleted, or null, isn't known.
         let some: bool = p.files[i].keep.len() > 0
         if some && deletes.len() > 0 { continue }
@@ -1153,9 +1237,10 @@ priv fn blanks_if_counted(f: DataFile, t: tabular.Table, e: tabular.Entry, spec:
 /// Whether metadata is all that a scan by `spec` needs of file `e`, so that its footer isn't worth fetching early.
 pub fn counted_alone(t: tabular.Table, e: tabular.Entry, spec: ScanSpec, deletes: Vec<tabular.Entry>) -> bool {
     if spec.order is .Some(_) || spec.blind || spec.only is .Some(_) || spec.search.len() > 0 || spec.nearest is .Some(_) { return false }
-    let .Ok(absent) = try absent_values(e, t, spec) else { return false }
-    let f = DataFile { url: e.url.clone(), size: e.size, absent: absent.clone(), seq: e.seq }
-    set_same(mut f, e, t, spec)
+    let sf: SpecFields = spec_fields(t, spec)
+    let absent: Vec<Const> = absent_values(e, t, spec, sf)
+    let f = DataFile { url: e.url.clone(), size: e.size, absent: move absent, seq: e.seq }
+    set_same(mut f, e, t, spec, sf)
     blanks_if_counted(f, t, e, spec, deletes, predicates(spec, t), false) is .Some(_)
 }
 
@@ -1200,7 +1285,7 @@ priv fn Vectors.coming(v: Vectors, pool: objstore.Pool) -> Vec<Coming> needs { s
     let parts: Map<str, Vec<objstore.Range>> = Map.new()
     for i in 0..v.urls.len() {
         let l: objstore.Look = pool.cache.look(v.urls[i], [v.ranges[i]])
-        if l.missing.len() > 0 && !objstore.is_local(v.urls[i]) { parts.push_entry(v.urls[i].clone(), v.ranges[i]) }
+        if l.missing.len() > 0 && !objstore.is_local(v.urls[i]) && v.ranges[i].len <= objstore.UNMEASURED { parts.push_entry(v.urls[i].clone(), v.ranges[i]) }
         l.free()
     }
     [Coming { url: parts.keys_view()[i].clone(), size: 0, beside: parts.len(), parts: parts.values_view()[i].clone() } for i in 0..parts.len()]
@@ -1258,7 +1343,7 @@ priv fn ends_beside(p: Plan, pool: objstore.Pool, opt: ScanOptions) -> Vec<(str,
             let f: view DataFile = p.files[i]
             if out.len() >= FOOTERS_AHEAD { break }
             if f.format != .Parquet || !f.frozen || p.src[i].local || f.size == 0 || f.live is .Some(_) || pool.cache.has(f.url) { continue }
-            let n: u64 = tail_length(l, f.size, p.files.len(), opt, f.foot)
+            let n: u64 = tail_length(l, f.size, p.files.len(), f.foot)
             out.push((f.url.clone(), objstore.Range { off: f.size - n, len: n }))
         }
     })
@@ -1271,7 +1356,7 @@ pub fn deletes_ahead(t: tabular.Table, files: Vec<tabular.Entry>, specs: Vec<Sca
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
 {
     let .Some(snap) = t.snapshot else { return [] }
-    if t.version < 2 || files.len() == 0 || snap.list.len() == 0 || pool.workers() == 0 { return [] }
+    if t.version < 2 || files.len() == 0 || snap.list.len() == 0 { return [] }
     let .Some(list) = pool.cache.get(snap.list) else { return [] }
     let .Ok(all) = try iceberg.parse_manifest_list(list) else { return [] }
     let ms: Vec<iceberg.Manifest> = []
@@ -1298,7 +1383,7 @@ pub fn deletes_ahead(t: tabular.Table, files: Vec<tabular.Entry>, specs: Vec<Sca
                 out.push(Coming { url: d.url.clone(), size: d.size, beside: 1, likely: if is_for_one(d) { delete_pieces(d) } else { [] } })
                 continue
             }
-            if d.format != "puffin" || d.blob_len == 0 { continue }
+            if d.format != "puffin" || d.blob_len == 0 || d.blob_len > objstore.UNMEASURED { continue }
             if d.referenced is .Some(u) && wanted.contains(u) { parts.push_entry(d.url.clone(), objstore.Range { off: d.blob_at, len: d.blob_len }) }
         }
     }
@@ -1318,7 +1403,7 @@ priv fn uncount(mut f: DataFile, rows: u64) {
 /// Positions gathered from position delete files. Delete files are sorted by path and position, so what arrives is mostly
 /// long ascending runs of one data file, which become Roaring containers without a sort. The buffer is shared by all data
 /// files: one for each would hold its capacity until the end of the scan, for every worker.
-struct Positions {
+pub struct Positions {
     /// Partial bitmaps per data file.
     parts: Vec<Vec<bitmap.Roaring64>>,
     /// Values yet to be added to them, and where in `next` each run of one data file starts.
@@ -1336,7 +1421,7 @@ priv fn ascends(xs: [u64]) -> bool {
     true
 }
 
-fn Positions.new() -> Positions { Positions { parts: [], next: [], runs: [] } }
+pub fn Positions.new() -> Positions { Positions { parts: [], next: [], runs: [] } }
 
 /// Makes room for data file `k`.
 priv fn Positions.hold(mut s: Positions, k: u64) {
@@ -1347,7 +1432,7 @@ priv fn Positions.hold(mut s: Positions, k: u64) {
 
 /// Adds position `at` of data file `k`.
 @inline
-fn Positions.add(mut s: Positions, k: u64, at: u64) {
+pub fn Positions.add(mut s: Positions, k: u64, at: u64) {
     if s.next.len() >= GATHER_AT_ONCE { s.flush() }
     if s.runs.len() == 0 || s.runs[s.runs.len() - 1].0 != k { s.runs.push((k, s.next.len())) }
     s.next.push(at)
@@ -1371,7 +1456,7 @@ priv fn Positions.add_word(mut s: Positions, k: u32, ids: [u32], at: [i64], i: u
 }
 
 /// Turns the buffer into a partial bitmap for each data file in it.
-fn Positions.flush(mut s: Positions) {
+pub fn Positions.flush(mut s: Positions) {
     let ends: Vec<u64> = [if i + 1 < s.runs.len() { s.runs[i + 1].1 } else { s.next.len() } for i in 0..s.runs.len()]
     // Runs of one data file go together, so that rows in no order of path don't make a bitmap each.
     let order: Vec<u64> = [i for i in 0..s.runs.len()]
@@ -1445,8 +1530,6 @@ priv struct Ages {
     /// The data files of each path, by its number, if a path is in the snapshot more than once. Else those numbers are the same.
     priv twins: Vec<Vec<u64>> = [],
 }
-
-priv const NO_PART: u32 = 0xffff_ffff
 
 /// A name for the partition a file is in, spec included.
 priv fn part_key(e: tabular.Entry) -> str { "${e.spec_id} ${e.partition}" }
@@ -1539,12 +1622,15 @@ priv fn read_positions(mut p: Plan, data: Vec<tabular.Entry>, deletes: Vec<tabul
         if d.content != .PositionDeletes || d.format == "puffin" { continue }
         let .Some(_) = format_of(d.format) else { fail unsupported(d.url, "delete files in ${d.format}") }
         // A delete file covers its own partition only.
-        let part: u32 = parts.lookup(part_key(d)) ?? NO_PART
-        if part == NO_PART || !names_any(d, sorted) {
+        let .Some(part) = parts.lookup(part_key(d)) else {
             p.stats.deletes_pruned += 1
             continue
         }
-        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, likely: if whole || is_for_one(d) { delete_pieces(d) } else { [] } })
+        if !names_any(d, sorted) {
+            p.stats.deletes_pruned += 1
+            continue
+        }
+        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, encryption_key: d.encryption_key.bytes.clone(), likely: if whole || is_for_one(d) { delete_pieces(d) } else { [] } })
         ages.deletes.push(d.seq)
         ages.delete_parts.push(part)
     }
@@ -1563,8 +1649,8 @@ priv fn read_positions(mut p: Plan, data: Vec<tabular.Entry>, deletes: Vec<tabul
 /// Applies the positions that scan found.
 priv fn place_positions(mut p: Plan, data: Vec<tabular.Entry>, deletes: Vec<tabular.Entry>, move got: Positions, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let k: u64 = 0
-    for d in deleted_sets(move got.parts, [e.rows for e in data]) {
-        let one: Deleted = move d
+    let sets: Vec<Deleted> = deleted_sets(move got.parts, [e.rows for e in data])
+    for one in move sets {
         // After a vector's positions, which are all there are for its file.
         if one.all && !p.files[k].vector { remember_dead(data[k], deletes, pool) }
         if one.any { p.files[k].deleted = move one.rows }
@@ -1577,11 +1663,14 @@ priv fn place_positions(mut p: Plan, data: Vec<tabular.Entry>, deletes: Vec<tabu
 /// The length of the pieces that a guess at a delete file's rows comes in.
 priv const DELETE_PIECE: u64 = 262_144
 
+/// No guess brings more pieces than these, whatever length the manifest states.
+priv const DELETE_PIECES: u64 = 1024
+
 /// All of delete file `d`, which has nothing but what a scan reads, to be asked for together with its footer.
 /// In pieces, because a guess is cut off after so many bytes.
 priv fn delete_pieces(d: tabular.Entry) -> Vec<objstore.Range> {
     if d.format != "parquet" { return [] }
-    [objstore.Range { off: k * DELETE_PIECE, len: std.num.min(DELETE_PIECE, d.size - k * DELETE_PIECE) } for k in 0..(d.size + DELETE_PIECE - 1) / DELETE_PIECE]
+    [objstore.Range { off: k * DELETE_PIECE, len: std.num.min(DELETE_PIECE, d.size - k * DELETE_PIECE) } for k in 0..std.num.min(d.size / DELETE_PIECE + if d.size % DELETE_PIECE > 0 { 1 } else { 0 }, DELETE_PIECES)]
 }
 
 /// Whether position delete file `d` names a single data file.
@@ -1821,7 +1910,7 @@ priv fn read_same_columns(mut b: Bare, t: tabular.Table, move all: Vec<tabular.E
         }
         kf.group.push(g)
         kf.seq.push(d.seq)
-        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, likely: if spec.ranges.len() == 0 { delete_pieces(d) } else { [] } })
+        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, encryption_key: d.encryption_key.bytes.clone(), likely: if spec.ranges.len() == 0 { delete_pieces(d) } else { [] } })
     }
     if had is .Some(k) { for part in k.parts {
         let g: u64 = groups.lookup(part) ?? lead.len()
@@ -1849,7 +1938,7 @@ priv fn has_lasting_rows(f: DataFile) -> bool { f.frozen && f.format != .Avro &&
 
 /// Makes sets of the keys that scan found and of those `had` before, and says which data files each applies to. `names` has the
 /// strings of the first worker.
-priv fn place_keys(mut p: Plan, t: tabular.Table, data: Vec<tabular.Entry>, kf: KeyFiles, move found: Keys, move names: Vec<parquet.StrTable>, move had: Option<keyset.Kept>) needs { std.tasks.Tasks } fails { ScanError } {
+priv fn place_keys(mut p: Plan, t: tabular.Table, data: Vec<tabular.Entry>, kf: KeyFiles, move found: Keys, move names: Vec<parquet.StrTable>, move had: Option<keyset.Kept>) needs { std.tasks.Tasks } {
     // Keys by group, and which of `tables` has their strings.
     let given: Vec<(u64, Vec<Vec<i64>>)> = []
     let tables: Vec<Vec<parquet.StrTable>> = []
@@ -1922,8 +2011,9 @@ priv fn place_keys(mut p: Plan, t: tabular.Table, data: Vec<tabular.Entry>, kf: 
         cols.push(p.spec.columns.len())
         p.spec.columns.push(move c)
     }
+    let sf: SpecFields = spec_fields(t, p.spec)
     for i in 0..data.len() {
-        let all: Vec<Const> = absent_values(data[i], t, p.spec)?
+        let all: Vec<Const> = absent_values(data[i], t, p.spec, sf)
         // What is known of the columns that were there before stands.
         for c in p.files[i].absent.len()..all.len() { p.files[i].absent.push(all[c].clone()) }
     }

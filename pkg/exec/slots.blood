@@ -71,6 +71,12 @@ pub enum Ask {
     Pick(bool)
     /// The sum of its elements, which are doubles if true.
     Total(bool)
+    /// The product of its elements as a double, which are doubles if true and else whole numbers of 64 bits.
+    Product(bool)
+    /// The mean of its elements as a double, which have so many digits after the point and 64 bits.
+    Mean(u32)
+    /// Where the element in slot `args[1]` is in the list, counted from 1.
+    Place
     /// The value as bytes, for the worker's dictionary `into`. See [[Prog.lasts]] for `passing`.
     Bytes(u64)
     /// The bytes that sort as the value does, see [[order_body]].
@@ -128,7 +134,7 @@ pub fn Compiler.slots(mut c: Compiler, e: Ex) -> Option<u32> fails { Error } {
         .Call(.JoinLists) => c.join_slots(e)?,
         .Call(.SortList | .DistinctList) => c.arrange_slots(e)?,
         .Call(.Statistic(_)) => c.quantile_slots(e)?,
-        .Call(.Json(.To)) => c.read_slots(e)?,
+        .Call(.Json(.To | .Keys)) => c.read_slots(e)?,
         .MapList => {
             let shape: Vec<tabular.Part> = c.shape(e.typ)
             if holds_plain(shape, 1, e.args[2].typ) || can_grow(e.args[2], shape, 1, false) { .Some(c.lambda(e, true)?) } else { .None }
@@ -276,6 +282,12 @@ priv fn Worker.ask_of(mut w: Worker, cx: Context, all: Vec<scan.Slots>, names: [
         .Write(k) => { w.put_written(cx, all, names, t, part, x.args[0], k, mut d, n) }
         .Pick(most) => { w.pick_in(cx, names, t, part, most, all, at, mut d, n) }
         .Total(real) => { total_in(real, s, all[part + 1], at, mut d, n) }
+        .Product(real) => { product_in(real, s, all[part + 1], at, mut d, n) }
+        .Mean(scale) => { mean_in(scale, s, all[part + 1], at, mut d, n) }
+        .Place => {
+            let slot: view Reg = w.regs[x.args[1].to_u64()]
+            for i in 0..n { if at.vals[i] < 0 || slot.vals[i] < 0 { d.set_null(i) } else { d.vals[i] = slot.vals[i] - s.vals[at.vals[i].to_u64()] + 1 } }
+        }
         .Make | .Zip(_) | .Cut | .Join | .Read(_) | .Quantiles(_) | .Sort(_) | .Distinct => {}
     }
     w.regs[x.dst.to_u64()] = move d
@@ -331,6 +343,7 @@ priv fn Worker.find_elements(w: Worker, cx: Context, all: Vec<scan.Slots>, names
     let of: Names = cx.progs[w.branch].meta[x.args[1].to_u64()].names
     let real: bool = type_of(typ) == .Some(.Double)
     if only && !typ.is_bytes() && !real && !key.wide && e.high.len() == 0 { return hold_numbers(s, e, at.vals, key.vals, mut d, n) }
+    if !only && !typ.is_bytes() && !real && !key.wide && e.high.len() == 0 && !e.nulls { return find_numbers(s, e.vals, at.vals, key.vals, mut d, n) }
     // Twice the number of an element's text, and whether it is that of key `of_key`. They are kept for a key that comes again.
     let told: Vec<i64> = if typ.is_bytes() { Vec.filled<i64>(TOLD, -1) } else { [] }
     let (of_key, last): (i64, i64) = (-1, -1)
@@ -370,6 +383,27 @@ priv fn Worker.find_elements(w: Worker, cx: Context, all: Vec<scan.Slots>, names
             break
         }
         if only { d.vals[i] = if hit < 0 { 0 } else { 1 } } else if hit < 0 { d.lose(i) } else { d.vals[i] = hit }
+    }
+}
+
+/// Sets each of `n` rows of `d` to the slot of the first of the elements `e` of list `at[i]` that is `keys[i]`. Lists are read from
+/// their end without a branch, as in [[hold_numbers]].
+priv fn find_numbers(s: scan.Slots, e: [i64], at: [i64], keys: [i64], mut d: Reg, n: u64) requires at.len() >= n && keys.len() >= n {
+    for i in 0..n {
+        if at[i] < 0 || d.nulls && !bit(d.valid, i) {
+            d.lose(i)
+            continue
+        }
+        let from: u64 = s.vals[at[i].to_u64()].to_u64()
+        let k: i64 = keys[i]
+        let elements: [i64] = e[from..from + s.lens[at[i].to_u64()].to_u64()]
+        let hit: i64 = -1
+        let j: u64 = elements.len()
+        while j > 0 {
+            j -= 1
+            hit = if elements[j] == k { j.to_i64() } else { hit }
+        }
+        if hit < 0 { d.lose(i) } else { d.vals[i] = from.to_i64() + hit }
     }
 }
 
@@ -473,6 +507,7 @@ priv fn push_body(all: Vec<scan.Slots>, t: Tree, own: Vec<parquet.StrTable>, dic
             let from: u64 = s.vals[at].to_u64()
             push_count(mut out, n)
             let key: u64 = i + 1
+            if n > 0 { if fixed_parts(all, t, i) is .Some(k) { if out.len() + n * SLOT_BYTES * t.shape[i].size <= most { return push_numbers_of(all, key, k, key + t.shape[key].size, from, n, mut out) } } }
             if t.shape[i].form == .List { for e in from..from + n { if out.len() <= most { push_slot(all, t, own, dicts, names, key, e, mut out, most) } } } else {
                 let value: u64 = key + t.shape[key].size
                 for e in from..from + n {
@@ -481,6 +516,45 @@ priv fn push_body(all: Vec<scan.Slots>, t: Tree, own: Vec<parquet.StrTable>, dic
                     push_slot(all, t, own, dicts, names, value, e, mut out, most)
                 }
             }
+        }
+    }
+}
+
+/// Bytes of a number with the one before it that says whether it is null.
+priv const SLOT_BYTES: u64 = 9
+priv const NO_BYTES: [u8; 256] = [0u8; 256]
+
+/// The first number of each element of list `i`, if an element is one number of 64 bits or a struct of such, and none is null.
+@inline
+priv fn fixed_parts(all: Vec<scan.Slots>, t: Tree, i: u64) -> Option<u64> {
+    let key: u64 = i + 1
+    if t.shape[i].form != .List || all[key].nulls { return .None }
+    if t.shape[key].form is .List | .Map { return .None }
+    let first: u64 = if t.shape[key].form == .Struct { key + 1 } else { key }
+    for k in first..key + t.shape[key].size { if t.shape[k].form != .Value || all[k].nulls || t.shape[k].typ.is_bytes() || scan.is_long(t.shape[k].typ) { return .None } }
+    .Some(first)
+}
+
+/// What [[push_slot]] adds for elements `from..from + n` of a list of `key`, whose numbers are the parts `first..past`, see
+/// [[fixed_parts]].
+priv fn push_numbers_of(all: Vec<scan.Slots>, key: u64, first: u64, past: u64, from: u64, n: u64, mut out: Vec<u8>) {
+    let base: u64 = out.len()
+    let width: u64 = (first - key) + (past - first) * SLOT_BYTES
+    let left: u64 = n * width
+    out.reserve(left)
+    while left > 0 {
+        let k: u64 = std.num.min(left, NO_BYTES.len())
+        out.push_bytes(NO_BYTES[0..k])
+        left -= k
+    }
+    if first > key { for e in 0..n { out[base + e * width] = 1 } }
+    for p in first..past {
+        let vals: [i64] = all[p].vals[from..from + n]
+        let at: u64 = base + (first - key) + (p - first) * SLOT_BYTES
+        for e in 0..n {
+            out[at] = 1
+            std.bytes.store_u64_le_slice(mut out, at + 1, vals[e].to_u64())
+            at += width
         }
     }
 }
@@ -499,7 +573,7 @@ priv fn push_key(all: Vec<scan.Slots>, t: Tree, own: Vec<parquet.StrTable>, dict
                 if typ == .Interval { w = total_of(Span.of(w)) }
                 push_ordered(mut out, w.hi)
                 push_ordered(mut out, w.lo.to_i64() ^ std.i64.MIN)
-            } else { push_ordered(mut out, if typ is .Float | .Double { ordered_real(unreal(real(v))) } else { v }) }
+            } else { push_ordered(mut out, if typ is .Float | .Double { ordered_real(norm_zero(tidy_bits(v))) } else { v }) }
         }
         .Struct => {
             let k: u64 = i + 1

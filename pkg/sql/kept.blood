@@ -4,6 +4,10 @@ namespace sql
 /// `CREATE MACRO name(params) AS ..`, with a form for each number of parameters.
 pub struct Macro {
     pub name: str,
+    /// Database the macro belongs to (`"temp"` for a temporary macro, or a catalog name).
+    pub database: str = "",
+    /// Schema the macro belongs to (`"main"` by default; dot-joined for nested schemas).
+    pub schema: str = "main",
     pub forms: Vec<MacroForm>,
     /// An extension can also register a function in the other namespace.
     pub extension_name: str = "",
@@ -13,6 +17,11 @@ pub struct Macro {
 
 /// Whether it stands for a table and not for a value.
 pub fn Macro.makes_table(m: Macro) -> bool { m.forms.len() > 0 && m.forms[0].query.len() > 0 }
+
+/// The key under which comments on `m` are stored.
+pub fn Macro.note_key(m: Macro) -> str {
+    if m.database.len() > 0 { "${std.text.lower(m.database)}.${m.schema}.${m.name}" } else if m.schema != "main" { "${m.schema}.${m.name}" } else { m.name.clone() }
+}
 
 pub struct MacroForm {
     pub params: Vec<MacroParam>,
@@ -65,14 +74,17 @@ pub enum Keeping {
     Option { name: str, values: Vec<str>, at: u64, wide: bool, session: bool = false, listed: bool = false, bare: bool = false, literal: OptionLiteral = .Text, pragma: Option<Vec<(str, OptionLiteral)>> = .None }
     ResetVariable { name: str }
     ResetOption { name: str, at: u64, wide: bool, session: bool = false }
-    CreateMacro { make: Macro, replace: bool, absent: bool, at: u64 }
+    CreateMacro { make: Macro, path: Vec<str>, temp: bool, replace: bool, absent: bool, at: u64 }
     /// `table` for `DROP MACRO TABLE`. Without it the one that makes a value goes first.
-    DropMacro { name: str, absent: bool, table: bool }
+    DropMacro { path: Vec<str>, absent: bool, table: bool }
     Comment { note: Note }
     CreateType { make: MadeType, replace: bool, absent: bool, at: u64 }
     DropType { name: str, absent: bool }
-    CreateSequence { make: sequence.Sequence, replace: bool, absent: bool, at: u64 }
-    DropSequence { name: str, absent: bool }
+    /// `path` is its name as it was written, and `temp` whether it goes with the session.
+    CreateSequence { make: sequence.Sequence, path: Vec<str>, temp: bool, replace: bool, absent: bool, at: u64 }
+    DropSequence { path: Vec<str>, absent: bool, cascade: bool }
+    /// `ALTER SEQUENCE .. OWNED BY` table `owner`, or by none if that is empty.
+    OwnSequence { path: Vec<str>, absent: bool, owner: Vec<str> }
     Prepare { ready: Ready }
     /// Without a name all of them.
     Deallocate { name: str }
@@ -82,7 +94,7 @@ pub enum Keeping {
 priv fn Parser.queries_pragma(p: Parser) -> bool { !p.symbol_at(2, ".") && ["show_tables", "show_tables_expanded", "table_info", "database_list", "collations", "version"].any(|w: str| -> bool { p.word_at(1, w) }) }
 
 /// `PRAGMA name` or `PRAGMA name(args)` as the statement that it is short for.
-fn Parser.pragma_query(mut p: Parser) -> Option<Statement> fails { SyntaxError } {
+pub fn Parser.pragma_query(mut p: Parser) -> Option<Statement> fails { SyntaxError } {
     if !p.is_word("pragma") || !p.queries_pragma() { return .None }
     p.i += 1
     let at: u64 = p.tokens[p.i].at
@@ -101,7 +113,7 @@ fn Parser.pragma_query(mut p: Parser) -> Option<Statement> fails { SyntaxError }
 
 /// Reads what `SET`, `RESET`, `PRAGMA`, `PREPARE`, `DEALLOCATE`, `CREATE` and `DROP` of macros, types and sequences say, or nothing if
 /// the statement is another one.
-fn Parser.keeping(mut p: Parser) -> Option<Keeping> fails { SyntaxError } {
+pub fn Parser.keeping(mut p: Parser) -> Option<Keeping> fails { SyntaxError } {
     let at: u64 = p.tokens[p.i].at
     if p.take_word("set") {
         if !p.symbol_at(1, ".") && p.take_word("variable") {
@@ -146,8 +158,12 @@ fn Parser.keeping(mut p: Parser) -> Option<Keeping> fails { SyntaxError } {
         let name: str = p.quoted_name("a name")?
         p.expect_word("as")?
         p.naming = true
+        // DuckDB takes `AS (SUMMARIZE ..)`. Brackets around a query are its own.
+        let around: bool = p.is_symbol("(") && (p.word_at(1, "summarize") || p.word_at(1, "describe") || p.word_at(1, "desc") || p.word_at(1, "show"))
+        if around { p.i += 1 }
         let s: Statement = p.statement()?
-        if !(s is .Query { .. } | .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } | .Change { .. } | .CreateTable { .. } | .Copy { .. } | .Stepped { .. } | .Explain { .. }) { fail SyntaxError { at: at, what: "this statement can't be prepared" } }
+        if around { p.expect_symbol(")")? }
+        if !is_preparable(s) { fail SyntaxError { at: at, what: "this statement can't be prepared" } }
         let r = Ready { name: name, of: move s, text: p.text.clone(), values: p.values, names: p.names.clone() }
         // Its values come when it is executed.
         p.values = 0
@@ -162,11 +178,19 @@ fn Parser.keeping(mut p: Parser) -> Option<Keeping> fails { SyntaxError } {
         p.i += 1
         let replace: bool = p.is_word("or") && p.word_at(1, "replace")
         if replace { p.i += 2 }
-        if p.is_word("temp") || p.is_word("temporary") { p.i += 1 }
+        let temp: bool = p.take_word("temp") || p.take_word("temporary")
         if p.take_word("type") { return .Some(p.create_type(replace, at)?) }
-        if p.take_word("sequence") { return .Some(p.create_sequence(replace, at)?) }
-        if p.is_macro() { return .Some(p.create_macro(replace, at)?) }
+        if p.take_word("sequence") { return .Some(p.create_sequence(Creation { temp: temp, replace: replace }, at)?) }
+        if p.is_macro() { return .Some(p.create_macro(replace, temp, at)?) }
         p.i = from
+    }
+    if p.is_word("alter") && p.word_at(1, "sequence") {
+        p.i += 2
+        let absent: bool = p.if_exists()?
+        let path: Vec<str> = p.path()?
+        p.expect_word("owned")?
+        p.expect_word("by")?
+        return .Some(.OwnSequence { path: path, absent: absent, owner: if p.take_word("none") { [] } else { p.path()? } })
     }
     if p.is_word("drop") && (p.word_at(1, "macro") || p.word_at(1, "function")) {
         p.i += 2
@@ -174,16 +198,17 @@ fn Parser.keeping(mut p: Parser) -> Option<Keeping> fails { SyntaxError } {
         if table { p.i += 1 }
         let absent: bool = p.if_exists()?
         let path: Vec<str> = p.path()?
-        return .Some(.DropMacro { name: kept_name(path), absent: absent, table: table })
+        return .Some(.DropMacro { path: path, absent: absent, table: table })
     }
     if p.is_word("drop") && (p.word_at(1, "type") || p.word_at(1, "sequence")) {
         let numbers: bool = p.word_at(1, "sequence")
         p.i += 2
         let absent: bool = p.if_exists()?
         let path: Vec<str> = p.path()?
-        // What was made of it has kept what it stands for, so nothing depends on it.
-        if !p.take_word("cascade") { let _ = p.take_word("restrict") }
-        if numbers { return .Some(.DropSequence { name: kept_name(path), absent: absent }) }
+        // What was made of a type has kept what it stands for, so nothing depends on it.
+        let cascade: bool = p.take_word("cascade")
+        if !cascade { let _ = p.take_word("restrict") }
+        if numbers { return .Some(.DropSequence { path: path, absent: absent, cascade: cascade }) }
         return .Some(.DropType { name: kept_name(path), absent: absent })
     }
     .None
@@ -191,7 +216,7 @@ fn Parser.keeping(mut p: Parser) -> Option<Keeping> fails { SyntaxError } {
 
 priv fn Parser.is_name_end(p: Parser, ahead: u64) -> bool { p.symbol_at(ahead, ";") || p.i + ahead >= p.tokens.len() || p.tokens[p.i + ahead].kind == .End }
 
-fn Parser.is_macro(p: Parser) -> bool { p.is_word("macro") || p.is_word("function") }
+pub fn Parser.is_macro(p: Parser) -> bool { p.is_word("macro") || p.is_word("function") }
 
 priv fn Parser.equals(mut p: Parser) fails { SyntaxError } { if !p.take_word("to") { p.expect_symbol("=")? } }
 
@@ -306,7 +331,7 @@ priv fn Parser.option_values(mut p: Parser, single: bool = false) -> (Vec<str>, 
     (out, listed, move literal)
 }
 
-priv fn Parser.create_macro(mut p: Parser, replace: bool, at: u64) -> Keeping fails { SyntaxError } {
+priv fn Parser.create_macro(mut p: Parser, replace: bool, temp: bool, at: u64) -> Keeping fails { SyntaxError } {
     p.i += 1
     let absent: bool = p.if_not_exists()
     let path: Vec<str> = p.path()?
@@ -324,7 +349,8 @@ priv fn Parser.create_macro(mut p: Parser, replace: bool, at: u64) -> Keeping fa
         if !p.take_symbol(",") { break }
     }
     if p.values > 0 { fail SyntaxError { at: at, what: "a macro can't have parameters without names" } }
-    .CreateMacro { make: Macro { name: kept_name(path), forms: move forms, text: p.text[start..p.tokens[p.i].at].trim().clone() }, replace: replace, absent: absent, at: at }
+    let name: str = std.text.lower(path[path.len() - 1])
+    .CreateMacro { make: Macro { name: move name, forms: move forms, text: p.text[start..p.tokens[p.i].at].trim().clone() }, path: move path, temp: temp, replace: replace, absent: absent, at: at }
 }
 
 priv fn Parser.macro_form(mut p: Parser) -> MacroForm fails { SyntaxError } {
@@ -353,12 +379,15 @@ priv fn Parser.macro_form(mut p: Parser) -> MacroForm fails { SyntaxError } {
     f
 }
 
-/// `EXECUTE name(values)`, where a value can have a name.
-fn Parser.executed(mut p: Parser) -> Statement fails { SyntaxError } {
+/// `EXECUTE name(values)`, where a value can have a name, or `EXECUTE IMMEDIATE expr [USING ...]`.
+pub fn Parser.executed(mut p: Parser) -> Statement fails { SyntaxError } {
+    if at_execute_immediate(p) { return parse_execute_immediate(mut p)? }
     let at: u64 = p.tokens[p.i].at
+    let unquoted_imm: bool = p.is_word("immediate")
     let name: str = p.quoted_name("a prepared statement")?
     let c = Call { name: name, args: [], at: at }
-    if p.take_symbol("(") && !p.take_symbol(")") {
+    let had_parens: bool = p.take_symbol("(")
+    if had_parens && !p.take_symbol(")") {
         loop {
             let assigned: bool = p.symbol_at(1, ":") && p.symbol_at(2, "=") || p.symbol_at(1, "=") && p.symbol_at(2, ">")
             if assigned && p.tokens[p.i].kind is .Word | .Quoted {
@@ -370,7 +399,17 @@ fn Parser.executed(mut p: Parser) -> Statement fails { SyntaxError } {
         }
         p.expect_symbol(")")?
     }
-    Statement.Execute { call: move c }
+    let fallback: bool = unquoted_imm && had_parens && c.args.len() == 1 && c.named.len() == 0
+    Statement.Execute { call: move c, immediate_fallback: fallback }
+}
+
+/// Whether `s` can be stored by `PREPARE`.
+priv fn is_preparable(s: Statement) -> bool {
+    match s {
+        .DynamicName { of, .. } => is_preparable(of),
+        .Query { .. } | .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } | .Change { .. } | .CreateTable { .. } | .Copy { .. } | .Stepped { .. } | .Explain { .. } | .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases => true,
+        _ => false,
+    }
 }
 
 /// `text` as a statement that a session keeps something of, or `.None` if it is of another kind.

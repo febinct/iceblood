@@ -36,9 +36,11 @@ priv struct Keys {
     priv origin: Option<(u64, u64)> = .None,
 }
 
-struct ScanDraft {
+pub struct ScanDraft {
     /// Whether files, row groups and pages are left out for having none of a join's keys.
     priv cut: bool = false,
+    /// Whether runtime keys from another table were applied to this scan.
+    priv narrowed: bool = false,
     priv table: u64,
     priv spec: scan.ScanSpec,
     /// The number and type of each of the spec's columns.
@@ -86,6 +88,7 @@ priv fn draft_scan(t: tabular.Table, table: u64, ids: Vec<u64>, fields: Vec<u64>
     }
     for e in filter {
         if apply(mut d, e) { continue }
+        if exact_span(e) is .Some(s) { if d.at(s.id) is .Some(c) { narrow(mut d, c, s.lo, s.hi); continue } }
         if split_or(mut d, e, true) { continue }
         limit_numbers(mut d, e)
         rest.push(e.clone())
@@ -230,7 +233,7 @@ priv fn searched_text(e: exec.Ex) -> Option<parquet.Needle> {
 /// of each column. `x <> ''` spares it the empty strings. The filter still runs on the rows that are left.
 priv fn search_texts(mut d: ScanDraft, filter: Vec<exec.Ex>) {
     for e in filter {
-        if e.op == .NotEq && e.args[0].op == .Col && e.args[0].typ is .Text && is_text(e.args[1]) && e.args[1].s.len() == 0 {
+        if e.op == .NotEq && e.args[0].op == .Col && e.args[0].typ is .Text | .Blob && is_text(e.args[1]) && e.args[1].s.len() == 0 {
             if d.at(e.args[0].v.to_u64()) is .Some(c) { if is_plain_text(d.spec.columns[c]) { d.spec.columns[c].filled = true } }
             continue
         }
@@ -638,7 +641,7 @@ priv fn apply_keys(mut d: ScanDraft, k: Keys, sets: Vec<Vec<u64>>) -> bool needs
     // Manifests and files are pruned by the sets of columns that have a range.
     narrow(mut d, c, k.lo, k.hi)
     for m in mut d.spec.members {
-        if m.col != c || m.far.len() > 0 { continue }
+        if m.col != c || m.is_listed() { continue }
         m.meet(base, sets[bits])
         return true
     }
@@ -647,7 +650,7 @@ priv fn apply_keys(mut d: ScanDraft, k: Keys, sets: Vec<Vec<u64>>) -> bool needs
 }
 
 /// The metadata form of the draft's filters.
-fn ScanDraft.predicates(d: ScanDraft) -> Vec<tabular.Pred> {
+pub fn ScanDraft.predicates(d: ScanDraft) -> Vec<tabular.Pred> {
     let out: Vec<tabular.Pred> = []
     for r in d.spec.ranges { out.push(tabular.Pred { field_id: d.spec.columns[r.col].field_id, lo: r.lo, hi: r.hi, names: [] }) }
     for c in d.spec.columns { if c.one_of.len() > 0 { out.push(tabular.Pred { field_id: c.field_id, lo: 0, hi: 0, names: c.one_of.clone() }) } }

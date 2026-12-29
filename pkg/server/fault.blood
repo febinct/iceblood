@@ -20,7 +20,7 @@ priv const TRIAL_OVER: str = "IB001"
 
 /// `f`, which tells of the end of a statement that an engine had begun, unless `body` has one that may have been carried out all the same.
 priv fn begun(cfg: Config, r: Request, body: [u8], f: Fault) -> Fault {
-    if cfg.max_transactions == 0 || !(f == cancelled() || f == crashed() || f == silent()) { return f.clone() }
+    if cfg.max_transactions == 0 || !(f == cancelled() || f == crashed() || f == starved() || f == silent()) { return f.clone() }
     let changes: bool = try { engine.may_change(halves(r, body)?.0) } catch { Fault { .. } => false }
     if !changes { return f.clone() }
     if f == cancelled() { return fault(499, "57014", "the statement was cancelled, but may have made its change before. Check the tables before running it again") }
@@ -41,6 +41,7 @@ pub fn fault_of(e: engine.Error) -> Fault {
         .Catalog { error: .NoSpace { name } } => fault(404, "3F000", "there is no schema ${std.text.join(name, ".")}"),
         .Catalog { error: .Refused { status, message, .. } } => fault(502, "58030", "the catalog answered $status: $message"),
         .Catalog { error: .BadAnswer { what, .. } } => fault(502, "58030", "the catalog sent $what that can't be read"),
+        .Catalog { error: .Database { .. } } => fault(502, "58030", engine.reason(e)),
         .Catalog { error: .ReadOnly { name } } => fault(403, "25006", "the catalog $name is attached READ_ONLY"),
         .Catalog { error: .Store { error } } => store_fault(error),
         .Catalog { error: .Metadata { name, error } } => fault(502, "58030", "${std.text.join(name, ".")}: $error"),
@@ -59,7 +60,10 @@ pub fn fault_of(e: engine.Error) -> Fault {
         .Disk { what } => fault(500, "58030", what),
         .Memory { what } => fault(500, "53200", what),
         .Trial => fault(503, TRIAL_OVER, "the query took longer than its trial"),
+        .Numbers { .. } => fault(409, "40001", engine.reason(e)),
         .ReadOnly => fault(403, "25006", "this server only reads tables: start it with --allow-writes to change them"),
+        .Forbidden { what } => fault(403, "42501", what),
+        .Raised { code, what } => fault(400, code, what),
         .Ledger { error } => match error {
             .Conflict { .. } => fault(409, "40001", error.text()),
             .Exists { .. } => fault(409, "42P07", error.text()),
@@ -76,7 +80,7 @@ pub fn fault_of(e: engine.Error) -> Fault {
 priv fn store_fault(e: objstore.StoreError) -> Fault {
     if engine.missing_table(e) is .Some(place) { return fault(404, "42P01", "there is no table at ${objstore.shown_url(place)}") }
     match e {
-        .Local { path } => fault(502, "58030", "can't read $path"),
+        .Local { .. } => fault(502, "58030", objstore.error_text(e)),
         .Unwritten { .. } => if objstore.is_disk_full(e) { fault(500, "53100", objstore.error_text(e)) } else { fault(502, "58030", objstore.error_text(e)) },
         .Http { url, status } => fault(502, "58030", "${objstore.shown_url(url)}: ${objstore.fault_text(status)}"),
         .Credentials { what } => fault(502, "58030", what),
@@ -86,20 +90,26 @@ priv fn store_fault(e: objstore.StoreError) -> Fault {
     }
 }
 
-/// `{"message":...}`
+priv fn wire_failure(f: Fault) -> sqlwire.Failure {
+    sqlwire.Failure {
+        message: .Some(f.message.clone()), sqlstate: .Some(f.sqlstate.clone()),
+        line: if f.line > 0 { .Some(f.line) } else { .None },
+        column: if f.line > 0 { .Some(f.column) } else { .None },
+    }
+}
+
+priv fn from_failure(status: u64, move f: sqlwire.Failure) -> Fault {
+    Fault { status: status, sqlstate: f.sqlstate ?? "XX000", message: f.message ?? "the engine failed", line: f.line ?? 0, column: f.column ?? 0 }
+}
+
 pub fn push_fault(mut out: std.bytes.Bytes, f: Fault) {
-    out.push_str("{\"message\":")
-    std.json.push_str(mut out, f.message)
-    out.push_str(",\"sqlstate\":")
-    std.json.push_str(mut out, f.sqlstate)
-    if f.line > 0 { out.push_str(",\"line\":${f.line},\"column\":${f.column}") }
-    out.push_str("}")
+    out.push_str(std.json.encode(wire_failure(f)))
 }
 
 priv fn reason(status: u64) -> str {
     match status {
         200 => "OK", 202 => "Accepted", 204 => "No Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 406 => "Not Acceptable",
-        409 => "Conflict", 411 => "Length Required", 413 => "Content Too Large", 431 => "Request Header Fields Too Large",
+        409 => "Conflict", 411 => "Length Required", 413 => "Content Too Large", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large",
         499 => "Client Closed Request", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "Error",
     }
 }

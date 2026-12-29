@@ -31,17 +31,48 @@ test "a page is kept when it is decompressed for the second time" {
     assert c.find(a, 4, 2, mut out) != .Here
 }
 
-test "pages asked for less often make room, and none that are asked for as often" {
-    let c = Cache.new(320)
+/// Reads pages `lo` to `hi` of 64 bytes each in turn. Returns how many were there.
+priv fn go_round(c: Cache, lo: u64, hi: u64) -> u64 {
+    let page: Vec<u8> = Vec.filled<u8>(64, 5)
+    let n: u64 = 0
+    for i in lo..hi { if read(c, 1, i, page) { n += 1 } }
+    n
+}
+
+test "going round more pages than fit leaves those that are there" {
+    let c = Cache.new(1024)
     defer c.close()
-    let page: Vec<u8> = Vec.filled<u8>(20, 5)
-    for i in 0..16u64 { for _ in 0..3 { let _ = read(c, 1, i, page) } }
-    assert c.held() == 320
-    // Going round more than fits leaves what is there.
-    for i in 16..32u64 { for _ in 0..3 { assert !read(c, 1, i, page) } }
-    for i in 0..16u64 { assert read(c, 1, i, page) }
-    for _ in 0..7 { let _ = read(c, 1, 40, page) }
-    assert read(c, 1, 40, page) && c.held() == 320
+    for round in 0..20 {
+        let there: u64 = go_round(c, 0, 24)
+        assert there == (if round < 2 { 0 } else { 16 })
+    }
+    // Pages read once don't come in either.
+    let _ = go_round(c, 100, 105)
+    assert go_round(c, 0, 24) == 16
+}
+
+test "pages that queries come back to replace those that they have turned away from" {
+    let c = Cache.new(1024)
+    defer c.close()
+    for _ in 0..50 { let _ = go_round(c, 0, 16) }
+    assert go_round(c, 0, 16) == 16
+    // The first time costs nothing, the second brings them in.
+    assert go_round(c, 100, 112) == 0 && go_round(c, 0, 0) == 0 && c.held() == 1024
+    assert go_round(c, 100, 112) == 0
+    assert go_round(c, 100, 112) >= 10
+    // What is read all along stays.
+    let d = Cache.new(1024)
+    defer d.close()
+    for from in [0u64, 100, 200, 300] { for _ in 0..3 { let _ = go_round(d, from, from + 6) + go_round(d, 1000, 1004) } }
+    assert go_round(d, 1000, 1004) == 4
+}
+
+test "pages that come back after a pause are there the third time" {
+    let c = Cache.new(1024)
+    defer c.close()
+    for from in [0u64, 100] { for _ in 0..3 { let _ = go_round(c, from, from + 14) } }
+    let _ = go_round(c, 0, 14) + go_round(c, 0, 14)
+    assert go_round(c, 0, 14) >= 12
 }
 
 test "a smaller limit drops pages, and large pages are never kept" {
@@ -65,11 +96,13 @@ test "a scan of many small pages is kept the second time" {
     let page: Vec<u8> = Vec.filled<u8>(100, 5)
     // Far more requests than pages kept, as in a first scan.
     for i in 0..30_000u64 { assert !read(c, 1, i, page) }
-    for i in 0..30_000u64 { assert !read(c, 1, i, page) }
     let there: u64 = 0
     for i in 0..30_000u64 { if read(c, 1, i, page) { there += 1 } }
-    // Two pages can share a count.
-    assert there > 25_000
+    // Tags of 10 bits take a few new pages for ones seen before, and these come in the first time.
+    assert there < 150
+    there = 0
+    for i in 0..30_000u64 { if read(c, 1, i, page) { there += 1 } }
+    assert there > 29_900
 }
 
 test "large pages are lent on their own, and can be dropped" {
@@ -86,7 +119,7 @@ test "large pages are lent on their own, and can be dropped" {
     assert pins[0].with(|b: Vec<u8>| -> u64 { b.len() }) == 50
     c.unpin(move pins)
     assert c.held() == 10
-    // It is known how often it was asked for.
+    // It is known that it was asked for.
     assert !read(c, 1, 4, Vec.filled<u8>(50, 1)) && c.held() == 60
 }
 
@@ -98,4 +131,84 @@ test "a page may take the part of the limit that was set" {
     c.set_parts(4)
     for _ in 0..2 { let _ = read(c, 1, 4, Vec.filled<u8>(200, 1)) }
     assert c.held() == 200
+}
+
+test "a page that is taken out makes room, and comes back unless another took its place" {
+    let c = Cache.new(1000)
+    defer c.close()
+    for _ in 0..2 { let _ = read(c, 1, 4, [1, 2, 3]) }
+    assert c.check_out(1, 4, 2) is .None && c.check_out(1, 5, 3) is .None && c.held() == 3
+    let .Some(mine) = c.check_out(1, 4, 3) else { assert false; return }
+    assert mine == [1, 2, 3] && c.held() == 0 && c.check_out(1, 4, 3) is .None
+    c.hand_back(1, 4, move mine)
+    assert c.held() == 3 && read(c, 1, 4, [1, 2, 3])
+    // One that a unit has pinned stays.
+    let (_, pins) = c.pin(1, [4], 8)
+    assert c.check_out(1, 4, 3) is .None && c.held() == 3
+    pins.drain_with(|move b: std.sync.Shared<Vec<u8>>| { std.sync.Shared.release<Vec<u8>>(move b) })
+    let .Some(again) = c.check_out(1, 4, 3) else { assert false; return }
+    // Somebody decompressed it meanwhile.
+    let _ = read(c, 1, 4, [1, 2, 3])
+    c.hand_back(1, 4, move again)
+    assert c.held() == 3 && read(c, 1, 4, [1, 2, 3])
+}
+
+test "cached page headers count against the limit, travel with pins and check-out, and drop on eviction" {
+    let c = Cache.new(64)
+    defer c.close()
+    c.set_parts(2)
+    let body1: Vec<u8> = Vec.filled<u8>(20, 1)
+    let head1: Vec<u8> = [9, 8, 7, 6]
+    let out: Vec<u8> = []
+    assert c.find(1, 100, 20, mut out) == .Unknown
+    assert c.find(1, 100, 20, mut out) == .Wanted
+    c.keep(1, 100, body1, head1)
+    // Header bytes count against held().
+    assert c.held() == 24
+    // pin_with_heads returns body and header bytes.
+    let hbuf: Vec<u8> = []
+    let (at, pins, hspans) = c.pin_with_heads(1, [100], 8, mut hbuf)
+    assert at == [100] && hspans == [(0, 4)] && hbuf == [9, 8, 7, 6]
+    c.unpin(move pins)
+    // check_out_with_head matches body size, returns header, and frees all 24 bytes.
+    assert c.check_out_with_head(1, 100, 24) is .None
+    let .Some((mine, hmine)) = c.check_out_with_head(1, 100, 20) else { assert false; return }
+    assert mine == body1 && hmine == head1 && c.held() == 0
+    c.hand_back(1, 100, move mine, move hmine)
+    assert c.held() == 24
+    // Oversized body + header is refused by the per-page limit (64 / 2 = 32).
+    let body2: Vec<u8> = Vec.filled<u8>(30, 2)
+    let head2: Vec<u8> = [1, 2, 3]
+    c.keep(1, 200, body2, head2)
+    assert c.held() == 24
+    // Trimming drops both body and header and frees all bytes.
+    c.set_limit(10)
+    assert c.held() == 0
+    let hbuf2: Vec<u8> = []
+    let (at2, pins2, hspans2) = c.pin_with_heads(1, [100], 8, mut hbuf2)
+    assert at2.len() == 0 && pins2.len() == 0 && hspans2.len() == 0 && hbuf2.len() == 0
+    c.unpin(move pins2)
+    // A second file id (replaced file) never hits the first file's header.
+    c.set_limit(64)
+    c.keep(1, 100, body1, head1)
+    let hbuf3: Vec<u8> = []
+    let (at3, pins3, _) = c.pin_with_heads(2, [100], 8, mut hbuf3)
+    assert at3.len() == 0 && hbuf3.len() == 0
+    c.unpin(move pins3)
+}
+
+test "nearly all pages of a scan of a large table are kept the second time" {
+    // Two pages that share a slot push each other out each time a scan comes round, so with one slot a page 4,694 of these never came in.
+    let c = Cache.new(1_073_741_824)
+    let out: Vec<u8> = []
+    let bytes: Vec<u8> = Vec.filled<u8>(64, 7u8)
+    let n: u64 = 36_592
+    for i in 0..n { let _ = c.find(1, i * 170_003, 64, mut out) }
+    let missed: u64 = 0
+    for i in 0..n {
+        if c.find(1, i * 170_003, 64, mut out) == .Wanted { c.keep(1, i * 170_003, bytes) } else { missed += 1 }
+    }
+    assert missed < n / 500
+    assert c.held() == (n - missed) * 64
+    c.close()
 }

@@ -1,0 +1,616 @@
+/// DuckLake catalogs: SQLite's and DuckDB's files and logs, what a PostgreSQL server sends, and what the tables of a catalog say. Also the two other
+/// kinds of text that come with data and say how to read it: GeoParquet's metadata and tags of languages.
+namespace fuzz
+
+// ---- SQLite ----
+
+/// The sums that SQLite's log has of `b`, from those of what comes before it.
+@overflow(wrap)
+priv fn log_sums(b: [u8], from: (u32, u32)) -> (u32, u32) {
+    let (x, y): (u32, u32) = from
+    for i in 0..b.len() / 8 {
+        x = x + y + std.bytes.load_u32_le(b, i * 8)
+        y = y + x + std.bytes.load_u32_le(b, i * 8 + 4)
+    }
+    (x, y)
+}
+
+priv fn put_be32(mut b: Vec<u8>, at: u64, v: u32) { for k in 0..4 { b[at + k] = ((v >> (24 - k.to_u32() * 8)) & 0xff).to_u8() } }
+
+priv const LOG_HEAD: u64 = 32
+priv const FRAME_HEAD: u64 = 24
+
+/// Gives a log for pages of `size` bytes the right sums, or a change of any byte would end it there.
+priv fn sum_up(mut log: Vec<u8>, size: u64) {
+    if log.len() < LOG_HEAD { return }
+    // The kind whose sums are of little-endian numbers.
+    put_be32(mut log, 0, 0x377f_0682)
+    let s: (u32, u32) = log_sums(log[0..24], (0, 0))
+    put_be32(mut log, 24, s.0)
+    put_be32(mut log, 28, s.1)
+    let at: u64 = LOG_HEAD
+    while at + FRAME_HEAD + size <= log.len() {
+        for k in 0..8 { log[at + 8 + k] = log[16 + k] }
+        s = log_sums(log[at + FRAME_HEAD..at + FRAME_HEAD + size], log_sums(log[at..at + 8], s))
+        put_be32(mut log, at + 16, s.0)
+        put_be32(mut log, at + 20, s.1)
+        at += FRAME_HEAD + size
+    }
+}
+
+priv fn lake_reads() -> Vec<str> {
+    [
+        "SELECT * FROM lake.t", "SELECT count(*), min(COLUMNS(*)), max(COLUMNS(*)) FROM lake.t", "SELECT count(*) FROM lake.t WHERE id > 7 AND s <> 'row 9'",
+        "SELECT * FROM lake.t AT (VERSION => 3)", "SELECT * FROM lake.v WHERE k < 9", "SELECT id, count(*) FROM lake.other.u GROUP BY id", "SELECT * FROM lake.t AT (TIMESTAMP => '2200-01-01 00:00:00+00')", "SHOW ALL TABLES",
+    ]
+}
+
+/// The file, and after [[NEXT]] its write-ahead log.
+@export("fuzz_ducklake")
+pub fn fuzz_ducklake(b: [u8]) -> i32 {
+    let halves: Vec<Vec<u8>> = split(b)
+    let Ok(files) = provide { std.sys.SystemFs, std.sys.SystemEnv } { try fixture() } else { return 0 }
+    files.push(Part { path: "/w/c.sqlite", bytes: halves[0].clone() })
+    if halves.len() > 1 && halves[0].len() > 18 {
+        let size: u64 = halves[0][16].to_u64() * 256 + halves[0][17].to_u64()
+        sum_up(mut halves[1], if size < 512 { 65_536 } else { size })
+        files.push(Part { path: "/w/c.sqlite-wal", bytes: halves[1].clone() })
+    }
+    provide { Alone, Tell } { query_attached(files, "ATTACH 'ducklake:sqlite:/w/c.sqlite' AS lake", lake_reads()) }
+    1
+}
+
+// ---- DuckDB's files ----
+
+priv const DUCK_HEAD: u64 = 12_288
+
+/// The sum that DuckDB keeps of a block, whose length is a multiple of 8.
+@overflow(wrap)
+priv fn duck_sum(b: [u8]) -> u64 {
+    let sum: u64 = 5381
+    for i in 0..b.len() / 8 { sum ^= std.bytes.load_u64_le(b, i * 8) * 0xbf58_476d_1ce4_e5b9 }
+    // What is left over has a sum of its own.
+    let tail: [u8] = b[b.len() / 8 * 8..b.len()]
+    if tail.len() == 0 { return sum }
+    let m: u64 = 0xc6a4_a793_5bd1_e995
+    let h: u64 = 0xe17a_1465 ^ (tail.len() * m)
+    for i in 0..tail.len() { h ^= tail[i].to_u64() << (i.to_u32() * 8) }
+    h *= m
+    h ^= h >> 47
+    h *= m
+    sum ^ h ^ (h >> 47)
+}
+
+priv fn push_le64(mut out: Vec<u8>, v: u64) { for k in 0..8u32 { out.push(((v >> (k * 8)) & 0xff).to_u8()) } }
+
+priv fn put_le64(mut b: Vec<u8>, at: u64, v: u64) { for k in 0..8 { b[at + k] = ((v >> (k.to_u32() * 8)) & 0xff).to_u8() } }
+
+/// The bytes of `b` that aren't in long runs of zeros, by their places.
+priv fn telling(b: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let zeros: u64 = 0
+    for i in 0..b.len() {
+        zeros = if b[i] == 0 { zeros + 1 } else { 0 }
+        if zeros < 16 { out.push(i) }
+    }
+    out
+}
+
+/// Changes `file` by `edits` of 5 bytes: what to do, the place in three, and a value. Bytes that move do so up to the next long run of
+/// zeros. Then all sums are made right again.
+priv fn edit_duck(mut file: Vec<u8>, edits: [u8]) {
+    let places: Vec<u64> = telling(file)
+    for k in 0..edits.len() / 5 {
+        let e: [u8] = edits[k * 5..k * 5 + 5]
+        let at: u64 = places[(e[1].to_u64() * 65_536 + e[2].to_u64() * 256 + e[3].to_u64()) % places.len()]
+        if e[0] % 8 < 3 || at < DUCK_HEAD {
+            file[at] = if e[0] % 8 == 1 { file[at] ^ e[4] } else if e[0] % 8 == 2 { ((file[at].to_u64() + e[4].to_u64()) & 0xff).to_u8() } else { e[4] }
+            continue
+        }
+        let end: u64 = at
+        while end + 8 < file.len() && std.bytes.load_u64_le(file, end) != 0 { end += 1 }
+        if e[0] % 2 == 1 {
+            for i in 0..end - at { file[end - i] = file[end - i - 1] }
+            file[at] = e[4]
+        } else {
+            for i in at..end { file[i] = file[i + 1] }
+        }
+    }
+    for at in [4096u64, 8192] { put_le64(mut file, at, duck_sum(file[at + 8..at + 4096])) }
+    let size: u64 = std.bytes.load_u64_le(file, 4096 + 40)
+    if size < 16_384 || size % 8 != 0 || size > file.len() { return }
+    let at: u64 = DUCK_HEAD
+    while at + size <= file.len() {
+        put_le64(mut file, at, duck_sum(file[at + 8..at + size]))
+        at += size
+    }
+}
+
+/// The number of a file of the fixture and edits of it, see [[edit_duck]]. After [[NEXT]] the start of its log, and then each entry, which
+/// gets its length and sum if logs of that version have them.
+@export("fuzz_duckdb")
+pub fn fuzz_duckdb(b: [u8]) -> i32 {
+    let parts: Vec<Vec<u8>> = split(b)
+    if parts[0].len() == 0 { return 1 }
+    let Ok(all) = provide { std.sys.SystemFs, std.sys.SystemEnv } { try fixture() } else { return 0 }
+    let bases: Vec<u64> = [i for i in 0..all.len() if all[i].path.ends_with(".db")]
+    let file: Vec<u8> = all[bases[parts[0][0].to_u64() % bases.len()]].bytes.clone()
+    edit_duck(mut file, parts[0][1..parts[0].len()])
+    let files: Vec<Part> = [Part { path: p.path.clone(), bytes: p.bytes.clone() } for p in all if !p.path.ends_with(".db")]
+    files.push(Part { path: "/w/c.ducklake", bytes: move file })
+    if parts.len() > 1 {
+        let log: Vec<u8> = parts[1].clone()
+        let framed: bool = log.len() > 5 && log[5] != 1
+        for i in 2..parts.len() {
+            if framed {
+                push_le64(mut log, parts[i].len())
+                push_le64(mut log, duck_sum(parts[i]))
+            }
+            log.push_bytes(parts[i])
+        }
+        files.push(Part { path: "/w/c.ducklake.wal", bytes: move log })
+    }
+    provide { Alone, Tell } { query_attached(files, "ATTACH 'ducklake:/w/c.ducklake' AS lake", lake_reads()) }
+    1
+}
+
+// ---- PostgreSQL and MySQL ----
+
+/// What answers as a server of a database.
+pub enum Backend {
+    /// The bytes after each message of the client, and how many of them arrive at once.
+    Said { answers: Vec<Vec<u8>>, piece: u64 }
+    /// Tables, whose rows it finds as far as DuckLake's reader asks for some of them.
+    Holds { tables: Vec<Held> }
+    /// The packets of MySQL: what it says first, and then after each message. They have [[PACKET]] between them if `framed`, and get their lengths and numbers.
+    MysqlSaid { answers: Vec<Vec<u8>>, piece: u64, framed: bool }
+    MysqlHolds { tables: Vec<Held> }
+}
+
+pub struct Held { priv name: str, priv columns: Vec<str>, priv types: Vec<u32>, priv rows: Vec<Vec<Option<str>>> }
+
+/// Tables as text: a line `=name`, one with the columns between tabs, with `:17` after those of bytes, and one for each row, where `\N` is NULL.
+priv fn held_in(text: str) -> Vec<Held> {
+    let out: Vec<Held> = []
+    let named: bool = false
+    for l in text.split("\n") {
+        let n: u64 = out.len()
+        if l.starts_with("=") {
+            out.push(Held { name: l[1..l.len()].clone(), columns: [], types: [], rows: [] })
+            named = true
+        } else if named {
+            for c in l.split("\t") {
+                let bytes: bool = c.ends_with(":17")
+                out[n - 1].columns.push(if bytes { c[0..c.len() - 3].clone() } else { c.clone() })
+                out[n - 1].types.push(if bytes { 17 } else { 25 })
+            }
+            named = false
+        } else if n > 0 && l.len() > 0 {
+            let row: Vec<Option<str>> = [if v == "\\N" { .None } else { .Some(v.clone()) } for v in l.split("\t")]
+            while row.len() < out[n - 1].columns.len() { row.push(.None) }
+            row.truncate(out[n - 1].columns.len())
+            out[n - 1].rows.push(row)
+        }
+    }
+    out
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u32) { for shift in [24u32, 16, 8, 0] { out.push(((v >> shift) & 0xff).to_u8()) } }
+
+priv fn push_message(mut out: Vec<u8>, tag: u8, body: [u8]) {
+    out.push(tag)
+    push_be32(mut out, (body.len() + 4).to_u32())
+    out.push_bytes(body)
+}
+
+priv fn push_table(mut out: Vec<u8>, h: Held, rows: Vec<u64>) {
+    let head: Vec<u8> = [(h.columns.len() / 256).to_u8(), (h.columns.len() % 256).to_u8()]
+    for i in 0..h.columns.len() {
+        head.push_bytes(std.bytes.of_str(h.columns[i].replace("\0", "")))
+        for _ in 0..7 { head.push(0) }
+        push_be32(mut head, h.types[i])
+        for _ in 0..8 { head.push(0) }
+    }
+    push_message(mut out, 'T', head)
+    for r in rows {
+        let body: Vec<u8> = head[0..2].to_vec()
+        for v in h.rows[r] {
+            match v {
+                .None => push_be32(mut body, 0xffff_ffff)
+                .Some(s) => {
+                    push_be32(mut body, s.len().to_u32())
+                    body.push_bytes(s)
+                }
+            }
+        }
+        push_message(mut out, 'D', body)
+    }
+}
+
+/// What stands between `from` and `to` in `s`, or nothing.
+priv fn between(s: str, from: str, to: str) -> str {
+    let .Some(a) = (try s.find(from)).ok() else { return "" }
+    let rest: str = s[a + from.len()..s.len()].clone()
+    rest[0..rest.find(to) ?? rest.len()].clone()
+}
+
+/// Whether row `r` of `h` meets `condition`, as far as that is one of the kinds that matter for the answer.
+priv fn meets(h: Held, r: u64, condition: str) -> bool {
+    let c: str = condition.replace("\"", "").replace("(", "")
+    let words: Vec<str> = c.split(" ")
+    if words.len() < 3 { return true }
+    let k: u64 = 0
+    while k < h.columns.len() && h.columns[k] != words[0] { k += 1 }
+    if k == h.columns.len() { return true }
+    let v: Option<str> = h.rows[r][k].clone()
+    let number: i64 = std.text.parse_i64((v ?? "").clone()) ?? 0
+    match words[1] {
+        "=" => v == .Some(words[2].clone())
+        "<=" => number <= (std.text.parse_i64(words[2]) ?? std.i64.MAX)
+        "IS" => v is .None || number > (std.text.parse_i64(between(c, "> ", ")")) ?? 0)
+        _ => true
+    }
+}
+
+/// One row with a number.
+priv fn number(n: str) -> Held { Held { name: "", columns: ["n"], types: [25], rows: [[.Some(n.clone())]] } }
+
+/// What a statement gives.
+priv enum Given {
+    NoTable
+    Nothing
+    Rows { table: Held, rows: Vec<u64> }
+}
+
+priv fn given(tables: Vec<Held>, sql: str) -> Given {
+    let asked: str = if sql.contains("to_regclass") { between(sql, "'\"", "\"'") } else if sql.contains("information_schema") { between(sql, "lower('", "'") } else { "" }
+    if asked.len() > 0 { return .Rows { table: number(if tables.any(|h: Held| -> bool { h.name == asked }) { "1" } else { "0" }), rows: [0] } }
+    if !sql.starts_with("SELECT") { return .Nothing }
+    let name: str = between(sql, " FROM \"", "\"")
+    let k: u64 = 0
+    while k < tables.len() && tables[k].name != name { k += 1 }
+    if k == tables.len() { return .NoTable }
+    let conditions: Vec<str> = between(sql, " WHERE ", " ORDER BY ").split(" AND ")
+    let rows: Vec<u64> = [r for r in 0..tables[k].rows.len() if !conditions.any(|c: str| -> bool { !meets(tables[k], r, c) })]
+    if sql.ends_with("LIMIT 1") && rows.len() > 1 { rows = [rows[rows.len() - 1]] }
+    if sql.contains("count(*) AS n") { .Rows { table: number("${rows.len()}"), rows: [0] } } else { .Rows { table: tables[k].clone(), rows: rows } }
+}
+
+/// PostgreSQL's answer to one statement.
+priv fn reply_to(tables: Vec<Held>, sql: str, mut out: Vec<u8>) {
+    match given(tables, sql) {
+        .NoTable => {
+            push_message(mut out, 'E', std.bytes.of_str("SERROR\0C42P01\0Mno such table\0\0"))
+            return
+        }
+        .Nothing => {}
+        .Rows { table, rows } => push_table(mut out, table, rows)
+    }
+    push_message(mut out, 'C', std.bytes.of_str("SELECT 1\0"))
+}
+
+// MySQL's packets.
+
+priv const PACKET: str = "<~>"
+
+/// One packet, and its number for the next one.
+priv fn push_packet(mut out: Vec<u8>, mut number: u8, body: [u8]) {
+    let size: u64 = std.num.min(body.len(), 0xff_ffff)
+    for shift in [0u32, 8, 16] { out.push(((size >> shift) & 0xff).to_u8()) }
+    out.push(number)
+    number = if number == 255 { 0 } else { number + 1 }
+    out.push_bytes(body[0..size])
+}
+
+priv fn push_counted(mut out: Vec<u8>, b: [u8]) {
+    let n: u64 = b.len()
+    if n < 251 { out.push(n.to_u8()) } else {
+        out.push(0xfd)
+        for shift in [0u32, 8, 16] { out.push(((n >> shift) & 0xff).to_u8()) }
+    }
+    out.push_bytes(b)
+}
+
+/// The packets of `said`.
+priv fn in_packets(said: [u8], mut number: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at <= said.len() {
+        let end: u64 = std.bytes.find(said, at, said.len(), std.bytes.of_str(PACKET))
+        push_packet(mut out, mut number, said[at..end])
+        at = end + PACKET.len()
+    }
+    out
+}
+
+/// What it says to a client that has just come: a server of version 8 that wants a native password.
+priv fn greeting() -> Vec<u8> {
+    let out: Vec<u8> = [10, '8', 0, 1, 0, 0, 0]
+    for i in 0..8u8 { out.push('a' + i) }
+    out.push_bytes([0u8, 0xff, 0xf7, 45, 2, 0, 0xff, 0x81, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    for i in 0..12u8 { out.push('i' + i) }
+    out.push(0)
+    out.push_bytes(std.bytes.of_str("mysql_native_password\0"))
+    out
+}
+
+/// MySQL's answer to one statement, and whether more follow.
+priv fn mysql_reply_to(tables: Vec<Held>, sql: str, more: bool, mut number: u8, mut out: Vec<u8>) -> bool {
+    let status: u8 = if more { 10 } else { 2 }
+    match given(tables, sql.replace("`", "\"")) {
+        .NoTable => {
+            let e: Vec<u8> = [0xff, 'z', 4]
+            e.push_bytes(std.bytes.of_str("#42S02no such table"))
+            push_packet(mut out, mut number, e)
+            return false
+        }
+        .Nothing => push_packet(mut out, mut number, [0u8, 0, 0, status, 0, 0, 0])
+        .Rows { table, rows } => {
+            let count: Vec<u8> = []
+            let n: u64 = table.columns.len()
+            if n < 251 { count.push(n.to_u8()) } else { count.push_bytes([0xfcu8, (n & 255).to_u8(), (n >> 8 & 255).to_u8()]) }
+            push_packet(mut out, mut number, count)
+            for i in 0..n {
+                let c: Vec<u8> = [3, 'd', 'e', 'f', 0, 0, 0]
+                push_counted(mut c, std.bytes.of_str(table.columns[i]))
+                c.push_bytes([0u8, 12, if table.types[i] == 17 { 63 } else { 45 }, 0, 0, 0, 0, 0, 0xfc, 0, 0, 0, 0, 0])
+                push_packet(mut out, mut number, c)
+            }
+            for r in rows {
+                let body: Vec<u8> = []
+                for v in table.rows[r] {
+                    match v {
+                        .None => body.push(0xfb)
+                        // A catalog's bytes are in hexadecimal digits in the seeds.
+                        .Some(s) => {
+                            let raw: Vec<u8> = if s.starts_with("\\x") { std.text.from_hex(s["\\x".len()..s.len()]) ?? [] } else { std.bytes.of_str(s) }
+                            push_counted(mut body, raw)
+                        }
+                    }
+                }
+                push_packet(mut out, mut number, body)
+            }
+            push_packet(mut out, mut number, [0xfeu8, 0, 0, status, 0, 0, 0])
+        }
+    }
+    true
+}
+
+/// Lets a server that speaks first do so on connection `i`.
+pub fn World.greet(mut w: World, i: u64) {
+    if w.backend.len() == 0 { return }
+    let first: Vec<u8> = []
+    let number: u8 = 0
+    match w.backend[0] {
+        .MysqlSaid { answers, piece, framed } => {
+            w.peers[i].piece = piece
+            first = if framed { in_packets(answers[0], mut number) } else { answers[0].clone() }
+        }
+        .MysqlHolds { .. } => push_packet(mut first, mut number, greeting())
+        _ => {}
+    }
+    w.peers[i].out = first
+}
+
+/// Answers what a client has sent on connection `i`.
+pub fn World.serve(mut w: World, i: u64, b: [u8]) {
+    if b.len() == 0 { return }
+    w.peers[i].got.push_bytes(b)
+    let n: u64 = w.asked
+    w.asked += 1
+    let out: Vec<u8> = []
+    match w.backend[0] {
+        .Said { answers, piece } => {
+            w.peers[i].piece = piece
+            if n < answers.len() { out = answers[n].clone() }
+            w.peers[i].closes = n + 1 >= answers.len()
+        }
+        .Holds { tables } => {
+            if b[0] == 'Q' {
+                for s in std.text.from_utf8_lossy(b[5..b.len() - 1]).split("; ") { reply_to(tables, s, mut out) }
+                push_message(mut out, 'Z', b"I")
+            } else if b[0] == 0 {
+                push_message(mut out, 'R', [0u8, 0, 0, 0])
+                push_message(mut out, 'Z', b"I")
+            }
+        }
+        .MysqlSaid { answers, piece, framed } => {
+            let number: u8 = if b.len() > 3 && b[3] < 255 { b[3] + 1 } else { 0 }
+            if n + 1 < answers.len() { out = if framed { in_packets(answers[n + 1], mut number) } else { answers[n + 1].clone() } }
+            w.peers[i].closes = n + 2 >= answers.len()
+        }
+        .MysqlHolds { tables } => {
+            let number: u8 = if b.len() > 3 { (b[3] & 127) + 1 } else { 0 }
+            if number > 1 { push_packet(mut out, mut number, [0u8, 0, 0, 2, 0, 0, 0]) } else if b.len() > 5 && b[4] == 3 {
+                let all: Vec<str> = std.text.from_utf8_lossy(b[5..b.len()]).split("; ")
+                for k in 0..all.len() { if !mysql_reply_to(tables, all[k], k + 1 < all.len(), mut number, mut out) { break } }
+            }
+        }
+    }
+    w.peers[i].out.push_bytes(out)
+}
+
+/// What the tables of a catalog in PostgreSQL say, as [[held_in]] has them.
+@export("fuzz_ducklake_rows")
+pub fn fuzz_ducklake_rows(b: [u8]) -> i32 {
+    let Ok(files) = provide { std.sys.SystemFs, std.sys.SystemEnv } { try fixture() } else { return 0 }
+    let wire: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World { parts: [], deeds: [], other: [], backend: [.Holds { tables: held_in(std.text.from_utf8_lossy(b)) }] })
+    defer std.sync.Shared.release_mutex<World>(move wire)
+    provide { Tell, std.sys.SystemStdio, std.tasks.PoolTasks, Around, OneAddress, Answers(wire), Waits(wire) } {
+        query_attached(files, "ATTACH 'ducklake:postgres:host=server user=u dbname=d sslmode=disable' AS lake", lake_reads())
+    }
+    1
+}
+
+/// All that a server says, with [[NEXT]] between what it says after each message. The first byte says whether the client has a
+/// password and how many bytes arrive at once. Its random numbers are always the same, so there are seeds that prove to know the password.
+@export("fuzz_postgres")
+pub fn fuzz_postgres(b: [u8]) -> i32 {
+    if b.len() == 0 { return 1 }
+    let piece: u64 = (b[0] & 127).to_u64()
+    let wire: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World { parts: [], deeds: [], other: [], backend: [.Said { answers: split(b[1..b.len()]), piece: if piece == 0 { std.u64.MAX } else { piece } }] })
+    defer std.sync.Shared.release_mutex<World>(move wire)
+    provide { Tell, std.sys.SystemStdio, Around, OneAddress, Answers(wire), Waits(wire) } {
+        let shows: bool = Tell.wanted(c"FUZZ_SHOW") is .Some(_)
+        let done: Result<(), pgclient.Error> = try {
+            let c: pgclient.Config = pgclient.Config.parse("host=server user=u dbname=d sslmode=${if b[0] >= 128 { "disable password=p" } else { "prefer" }}")?
+            let conn: pgclient.Conn = pgclient.Conn.connect(c)?
+            for q in ["SELECT 1", "SELECT 2; SELECT 3", "BEGIN"] {
+                let got: Result<Vec<pgclient.Answer>, pgclient.Error> = try conn.query_multi(q)
+                if shows { std.sys.Stdio.eprintln("$q: ${match got { .Ok(a) => "${a.len()} answers", .Err(e) => e.message() }}") }
+            }
+            conn.close()
+        }
+        if shows {
+            std.sys.Stdio.eprintln(match done { .Ok(_) => "connected", .Err(e) => e.message() })
+            std.sys.Stdio.eprintln("the client said ${std.sync.Shared.with_mutex<World, str>(wire, |mut w: World| -> str { std.text.from_utf8_lossy(w.peers[0].got) }).replace("\0", " ")}")
+        }
+    }
+    1
+}
+
+/// The same tables in MySQL.
+@export("fuzz_mysql_rows")
+pub fn fuzz_mysql_rows(b: [u8]) -> i32 {
+    let Ok(files) = provide { std.sys.SystemFs, std.sys.SystemEnv } { try fixture() } else { return 0 }
+    let wire: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World { parts: [], deeds: [], other: [], backend: [.MysqlHolds { tables: held_in(std.text.from_utf8_lossy(b)) }] })
+    defer std.sync.Shared.release_mutex<World>(move wire)
+    provide { Tell, std.sys.SystemStdio, std.tasks.PoolTasks, Around, OneAddress, Answers(wire), Waits(wire) } {
+        query_attached(files, "ATTACH 'ducklake:mysql:host=server user=u db=d ssl_mode=disabled' AS lake", lake_reads())
+    }
+    1
+}
+
+/// All that a MySQL server says, from its greeting on. The first byte has 128 for a client with a password and without TLS, 64 for packets
+/// that get their lengths and numbers here, see [[PACKET]], and how many bytes arrive at once.
+@export("fuzz_mysql")
+pub fn fuzz_mysql(b: [u8]) -> i32 {
+    if b.len() == 0 { return 1 }
+    let piece: u64 = (b[0] & 63).to_u64()
+    let wire: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World { parts: [], deeds: [], other: [], backend: [.MysqlSaid { answers: split(b[1..b.len()]), piece: if piece == 0 { std.u64.MAX } else { piece }, framed: (b[0] & 64) != 0 }] })
+    defer std.sync.Shared.release_mutex<World>(move wire)
+    provide { Tell, std.sys.SystemStdio, Around, OneAddress, Answers(wire), Waits(wire) } {
+        let shows: bool = Tell.wanted(c"FUZZ_SHOW") is .Some(_)
+        let done: Result<(), mysqlclient.Error> = try {
+            let c: mysqlclient.Config = mysqlclient.Config.parse("host=server user=u db=d ${if b[0] >= 128 { "ssl_mode=disabled password=p" } else { "ssl_mode=preferred" }}")?
+            let conn: mysqlclient.Conn = mysqlclient.Conn.connect(c)?
+            for q in ["SELECT 1", "SELECT 2; SELECT 3", "BEGIN"] {
+                let got: Result<Vec<mysqlclient.Answer>, mysqlclient.Error> = try conn.query_multi(q)
+                if shows { std.sys.Stdio.eprintln("$q: ${match got { .Ok(a) => "$a", .Err(e) => e.message() }}") }
+            }
+            conn.close()
+        }
+        if shows { std.sys.Stdio.eprintln(match done { .Ok(_) => "connected", .Err(e) => e.message() }) }
+    }
+    1
+}
+
+// ---- Encrypted Parquet ----
+
+/// The key of all files that the target `encrypted` makes. seeds.py has the same one in the catalog.
+priv const FILE_KEY: str = "0123456789abcdef"
+
+/// A file of the lake in the parts that are encrypted apart: the first byte says which one it replaces, and each part's says whether it gets
+/// encrypted (`s`) or stays as it is (`r`). The last two are the footer, which gets its length and the magic bytes.
+@export("fuzz_encrypted")
+pub fn fuzz_encrypted(b: [u8]) -> i32 {
+    if b.len() == 0 { return 1 }
+    let Ok(all) = provide { std.sys.SystemFs, std.sys.SystemEnv } { try fixture() } else { return 0 }
+    let parts: Vec<Vec<u8>> = split(b[1..b.len()])
+    let made: Vec<u8> = []
+    let footer: u64 = 0
+    for i in 0..parts.len() {
+        if i + 2 == parts.len() { footer = made.len() }
+        if parts[i].len() == 0 { continue }
+        let part: [u8] = parts[i][1..parts[i].len()]
+        if parts[i][0] == 's' {
+            let nonce: [u8; 12] = [0u8; 12]
+            nonce[0] = (i & 255).to_u8()
+            let Ok(_) = try parquet.encrypt_module_into(std.bytes.of_str(FILE_KEY), nonce, [], part, mut made) else { return 0 }
+        } else { made.push_bytes(part) }
+    }
+    footer = made.len() - footer
+    for shift in [0u32, 8, 16, 24] { made.push(((footer >> shift) & 0xff).to_u8()) }
+    made.push_bytes(std.bytes.of_str("PARE"))
+    // The first file is the catalog's text, which has the sizes of the others by their numbers.
+    let files: Vec<Part> = []
+    let catalog: str = std.text.from_utf8_lossy(all[0].bytes)
+    let which: u64 = 1 + b[0].to_u64() % (all.len() - 1)
+    for i in 1..all.len() {
+        let bytes: Vec<u8> = if i == which { made.clone() } else { all[i].bytes.clone() }
+        catalog = catalog.replace("@size$i@", "${bytes.len()}")
+        let end: u64 = if bytes.len() < 8 { 0 } else { std.bytes.load_u32_le(bytes, bytes.len() - 8).to_u64() }
+        catalog = catalog.replace("@footer$i@", "$end")
+        files.push(Part { path: all[i].path.clone(), bytes: move bytes })
+    }
+    let wire: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World { parts: [], deeds: [], other: [], backend: [.Holds { tables: held_in(catalog) }] })
+    defer std.sync.Shared.release_mutex<World>(move wire)
+    provide { Tell, std.sys.SystemStdio, std.tasks.PoolTasks, Around, OneAddress, Answers(wire), Waits(wire) } {
+        query_attached(files, "ATTACH 'ducklake:postgres:host=server user=u dbname=d sslmode=disable' AS lake", lake_reads())
+    }
+    1
+}
+
+// ---- GeoParquet ----
+
+/// GeoParquet's metadata, in the place of the blanks that the fixture's file has for it.
+@export("fuzz_geo")
+pub fn fuzz_geo(b: [u8]) -> i32 {
+    let Ok(files) = provide { std.sys.SystemFs, std.sys.SystemEnv } { try fixture() } else { return 0 }
+    let blank: Vec<u8> = Vec.filled<u8>(64, ' ')
+    let at: u64 = std.bytes.find(files[0].bytes, 0, files[0].bytes.len(), blank)
+    for k in 0..b.len() {
+        if files[0].bytes[at + k] != ' ' { break }
+        files[0].bytes[at + k] = b[k]
+    }
+    provide { Alone, Tell } {
+        query(files, "/w", [
+            "SELECT * FROM '/w/g.parquet'", "DESCRIBE FROM '/w/g.parquet'", "SELECT count(*), min(i) FROM '/w/g.parquet' WHERE ST_Intersects(g, ST_GeomFromText('POINT (3 3)'))",
+            "SELECT count(*) FROM '/w/g.parquet' WHERE g && 'LINESTRING (1 1, 2 2)'::GEOMETRY", "SELECT count(*), min(xmin) FROM '/w/g.parquet' WHERE h && 'POINT (20 20)'::GEOMETRY",
+        ])
+    }
+    1
+}
+
+// ---- Languages ----
+
+/// A tag, or the number of a collation after `#`, and then texts, a line for each. What was compared before must not change a key.
+@export("fuzz_collation")
+pub fn fuzz_collation(b: [u8]) -> i32 {
+    let lines: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    let text: str = std.text.from_utf8_lossy(b)
+    let all: [u8] = text
+    while from <= all.len() {
+        let end: u64 = std.bytes.find(all, from, all.len(), b"\n")
+        lines.push(all[from..end].to_vec())
+        from = end + 1
+    }
+    let tag: str = std.text.from_utf8_lossy(lines[0])
+    let number: Option<u64> = if tag.starts_with("#") { .Some((std.text.parse_u64(tag[1..tag.len()]) ?? 0) % collation.names().len()) } else { .None }
+    let one: Result<u64, collation.BadTag> = try {
+        let k: collation.Collators = collation.Collators.new()
+        let at: u64 = if number is .Some(n) { k.numbered(n) } else { k.tagged(tag)? }
+        let keys: Vec<Vec<u8>> = []
+        for i in 1..lines.len() {
+            let key: Vec<u8> = []
+            k.push_key(at, lines[i], mut key)
+            keys.push(key)
+        }
+        // The other way around, among keys of another language.
+        let other: u64 = k.numbered(17)
+        for j in 0..keys.len() {
+            let i: u64 = keys.len() - 1 - j
+            let key: Vec<u8> = []
+            k.push_key(other, lines[i + 1], mut key)
+            key.clear()
+            k.push_key(at, lines[i + 1], mut key)
+            if key != keys[i] { return 2 }
+        }
+        keys.len()
+    }
+    provide { Tell, std.sys.SystemStdio } {
+        if Tell.wanted(c"FUZZ_SHOW") is .Some(_) { std.sys.Stdio.eprintln("$tag: ${match one { .Ok(n) => "$n keys", .Err(e) => e.what.clone() }}") }
+    }
+    1
+}

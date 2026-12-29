@@ -1,15 +1,16 @@
 /// Tables in a directory, without a catalog, that are dropped while others commit to them.
 ///
-/// DROP can't exclude a commit: nothing locks a directory. So a commit looks for the version before its own once more after it wrote, and takes its
-/// version back if that is gone. DROP moves the directory away in one step, or, where that can't be, looks for versions that came while it removed
-/// files. One of the two sees the other: a version is either written before DROP's last look, or after the version before it was removed.
+/// DROP doesn't exclude a commit, as a rename does with [[objstore.hold_place]], which not every file system has. So a
+/// commit looks for the version before its own once more after it wrote, and takes its version back if that is gone. DROP moves the directory away in
+/// one step, or, where that can't be, looks for versions that came while it removed files. One of the two sees the other: a version is either written
+/// before DROP's last look, or after the version before it was removed.
 namespace ledger
 
 priv const REMOVE_TRIES: u64 = 10
 
 /// Whether the version that `o` is of is still in its directory. After a DROP there is none, or that of a new table with fewer versions, and the
 /// next version of `o` would be put on top of it.
-fn still_there(o: Open, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+priv fn still_there(o: Open, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let .Some(b) = file_or_none(o.url, pool)? else { return false }
     is_of(b, o.doc.text("table-uuid"))
 }
@@ -24,13 +25,13 @@ priv fn file_or_none(url: str, pool: objstore.Pool) -> Option<Vec<u8>> needs { o
     let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each([url.clone()]) catch { e => fail store_error(e) }
     match got[0] {
         .Ok(b) => .Some(b.clone()),
-        .Err(.Http { status: 404, .. }) | .Err(.Local { .. }) => .None,
+        .Err(e) if objstore.is_absent(e) => .None,
         .Err(e) => fail store_error(e),
     }
 }
 
 /// Whether version `v`, which was just written as `text` on top of `o`, belongs to no table any more. It is removed then.
-fn taken_back(o: Open, dir: str, v: u64, text: str, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+priv fn taken_back(o: Open, dir: str, v: u64, text: str, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     if still_there(o, pool) catch { _ => fail .Unsure { name: o.name.clone() } } { return false }
     let id: Option<str> = o.doc.text("table-uuid")
     let own: str = version_url(dir, v)
@@ -48,7 +49,7 @@ fn taken_back(o: Open, dir: str, v: u64, text: str, pool: objstore.Pool) -> bool
 /// The metadata files in `dir` with their versions. Without the directory there are none.
 priv fn versions_in(dir: str, pool: objstore.Pool) -> Vec<(u64, str)> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let names: Vec<str> = pool.list("$dir/metadata") catch {
-        objstore.StoreError.Local { .. } => return []
+        objstore.StoreError.Local { kind: .Some(.NotFound), .. } => return []
         e => fail store_error(e)
     }
     let out: Vec<(u64, str)> = []
@@ -57,7 +58,7 @@ priv fn versions_in(dir: str, pool: objstore.Pool) -> Vec<(u64, str)> needs { ob
 }
 
 /// The version that the metadata file `name` is, if it is one that is named so.
-fn version_in(name: str) -> Option<u64> {
+priv fn version_in(name: str) -> Option<u64> {
     if !name.starts_with("v") || !(name.contains(".metadata.json") || name.contains(".gz.metadata")) { return .None }
     try std.text.parse_u64(name[1..name.find(".") ?? name.len()])
 }
@@ -91,9 +92,12 @@ pub fn drop_folder(o: Open, pool: objstore.Pool) needs { objstore.Host, std.sys.
 
 priv fn remove_under(dir: str, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     if objstore.is_local(dir) {
-        // A writer may have put a file there since it was emptied, which the last look finds.
         let at: str = objstore.local_path(dir).clone()
-        std.sys.Fs.remove_tree(at) ?? ()
+        // A concurrent writer may have put a file there since it was emptied. The last look handles its versions.
+        std.sys.Fs.remove_tree(at) catch {
+            std.sys.IoError { kind: .NotFound | .NotEmpty, .. } => return
+            e => fail store_error(.Unwritten { path: e.path.clone(), kind: e.kind })
+        }
         return
     }
     let all: Vec<objstore.Found> = pool.list_tree(dir) catch { e => fail store_error(e) }

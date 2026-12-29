@@ -2,11 +2,10 @@
 /// limit. The system says when that is.
 ///
 /// Linux drops cached files first and does nothing worse until they are gone, so `MemAvailable` tells in time, as does what a
-/// container's limit leaves. macOS compresses memory long before it is short of it, while files are still cached, and only then
-/// writes it to swap. Compressed memory costs little: with 20 GiB taken by another process, giving way at the first compression
-/// made TPC-H SF100 54% slower on 64 GB, and keeping the cache 10%. Reading back from swap costs more than reading the file again.
-/// So there the sign is that more swap is in use. Its levels of pressure and its share of available memory are no sign to cut by: they
-/// count private pages in use as available. But a level above normal says that swapping is near, so the cache doesn't grow meanwhile.
+/// container's limit leaves. macOS compresses private pages once they outweigh cached file pages by about 1.4 to 1.7 to one and
+/// little is free, and only later writes to swap. Giving way at the first compression made TPC-H SF100 54% slower on 64 GB, so cuts
+/// still wait for swap growth, while cache growth stops where free memory (less 1 GiB) and file pages up to [[FILE_SHARE_NUM]] /
+/// [[FILE_SHARE_DEN]] leave no room. Its pressure level above normal also stops growth, as swapping is near.
 namespace objstore
 
 /// What the system says about its memory.
@@ -14,10 +13,14 @@ namespace objstore
 pub enum Strain {
     /// So many bytes can still be taken, of so many in all.
     Left { bytes: u64, all: u64 }
-    /// So many bytes of swap are in use, and whether the system calls for memory.
-    Swapped { bytes: u64, pressed: bool }
+    /// So many bytes of swap are in use, whether the system calls for memory, and how many more bytes the cache may grow by
+    /// without making the system compress (`u64.MAX` where the counters couldn't be read).
+    Swapped { bytes: u64, pressed: bool, room: u64 }
     Unknown
 }
+
+/// Whether so little is left that whoever can should write what it holds to files.
+pub fn Strain.is_scarce(s: Strain) -> bool { if s is .Left { bytes, all } { bytes < all / KEPT_FREE } else { false } }
 
 /// The share of memory that should stay available: one of so many parts.
 priv const KEPT_FREE: u64 = 10
@@ -41,10 +44,19 @@ priv const KEPT: u64 = 16
 /// below until then.
 priv const WARY: u64 = 30_000_000_000
 priv const BELOW: u64 = 8
+/// What Linux may read of local files beside what was asked for: one of so many parts of that. A quarter was measured for two columns.
+priv const AHEAD: u64 = 3
+/// Ratio of private pages to cached file pages at which macOS starts compressing: 3 / 2 (1.5).
+priv const FILE_SHARE_NUM: u64 = 3
+priv const FILE_SHARE_DEN: u64 = 2
+/// Free bytes left untouched when growing the cache from free memory alone on macOS.
+priv const FREE_RESERVE: u64 = 1_073_741_824
+/// Page size in bytes for macOS `vm_statistics64` counts.
+priv const MACOS_PAGE: u64 = 16_384
 
 /// How far the cache has given way. Statements share it, as many are over before a window is.
 @derive(Eq, Show)
-struct Yield {
+pub struct Yield {
     /// The most it may hold now.
     cap: u64 = std.u64.MAX,
     /// Bytes of swap in use at the start of the window, and when that was.
@@ -60,7 +72,7 @@ struct Yield {
 }
 
 /// Takes a sample at `now` while the cache holds `cached` bytes of `most`. Returns whether it has to give some back.
-fn Yield.look(mut y: Yield, now: u64, s: Strain, cached: u64, most: u64) -> bool {
+pub fn Yield.look(mut y: Yield, now: u64, s: Strain, cached: u64, most: u64) -> bool {
     y.cap = std.num.min(y.cap, most)
     let calm: u64 = if y.cut is .Some(at) { std.u64.saturating_sub(now, at) } else { std.u64.MAX }
     if calm < SETTLES { return false }
@@ -68,7 +80,7 @@ fn Yield.look(mut y: Yield, now: u64, s: Strain, cached: u64, most: u64) -> bool
     // What the machine is short of, and what the cache may take of it.
     let (short, room): (u64, u64) = match s {
         .Left { bytes, all } => (std.u64.saturating_sub(all / KEPT_FREE, bytes), std.u64.saturating_sub(bytes, all / KEPT_FREE + all / SPARE)),
-        .Swapped { bytes, pressed } => {
+        .Swapped { bytes, pressed, room } => {
             let (was, from): (u64, u64) = y.seen ?? (bytes, now)
             let (more, took): (u64, u64) = (std.u64.saturating_sub(bytes, was), std.u64.saturating_sub(now, from))
             // Between statements nobody looks, so a window may be long.
@@ -78,7 +90,7 @@ fn Yield.look(mut y: Yield, now: u64, s: Strain, cached: u64, most: u64) -> bool
                 y.strained = now
                 y.cap = std.num.min(y.cap, std.num.max(had, most / KEPT))
             }
-            (if much { more } else { 0 }, if pressed { 0 } else { std.u64.MAX })
+            (if much { more } else { 0 }, if pressed { 0 } else { room })
         }
         .Unknown => (0, std.u64.MAX),
     }
@@ -91,6 +103,7 @@ fn Yield.look(mut y: Yield, now: u64, s: Strain, cached: u64, most: u64) -> bool
         y.cap = std.num.min(y.cap, std.num.max(std.u64.saturating_sub(had, std.num.max(short, most / CUT)), most / KEPT))
         return cached > y.cap
     }
+    if s is .Swapped { .. } { y.cap = std.num.min(y.cap, std.num.max(std.u64.saturating_add(cached, room), most / KEPT)) }
     if room == 0 {
         y.grown = std.num.max(y.grown, std.u64.saturating_add(now, CALM))
         return false
@@ -106,6 +119,16 @@ fn Yield.look(mut y: Yield, now: u64, s: Strain, cached: u64, most: u64) -> bool
         y.regrown = true
     }
     false
+}
+
+/// The most that the caches should hold of `most` while a statement reads `files` bytes of local files, with `room` for both. A scan of files that
+/// only fit in memory without the caches reads them again from the disk each time, which costs more than decompressing their pages again. Files
+/// that don't fit either way are read again anyway, so the caches stay.
+priv fn beside_files(room: u64, files: u64, most: u64) -> u64 {
+    // The system reads ahead, beyond what is asked for.
+    let kept: u64 = std.u64.saturating_add(files, files / AHEAD)
+    if files > room || std.u64.saturating_add(kept, most) <= room { return most }
+    std.num.max(std.u64.saturating_sub(room, kept), most / KEPT)
 }
 
 /// What Linux leaves this process: what is available, or what the limit of `g`, of which `used` is taken, has left with the files it could
@@ -126,9 +149,19 @@ priv fn linux_strain(info: str, g: Option<MemoryGroup>, used: str, stat: str) ->
     if rest / (o.limit / 1000 + 1) < left / (all / 1000 + 1) { .Left { bytes: rest, all: o.limit } } else { .Left { bytes: left, all: all } }
 }
 
+/// Bytes the data cache may still grow by on macOS without pushing private pages past `FILE_SHARE` (3 / 2) of cached file pages,
+/// or using more than free memory less 1 GiB. All arguments are in bytes.
+priv fn macos_room(free: u64, files: u64, private: u64) -> u64 {
+    let by_free: u64 = std.u64.saturating_sub(free, FREE_RESERVE)
+    let want: u64 = std.u64.saturating_mul(FILE_SHARE_NUM, std.u64.saturating_add(files, free))
+    let have: u64 = std.u64.saturating_mul(FILE_SHARE_DEN, private)
+    let by_files: u64 = std.u64.saturating_sub(want, have) / (FILE_SHARE_NUM + FILE_SHARE_DEN)
+    std.num.max(by_free, by_files)
+}
+
 priv fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
 
-fn memory_strain(g: Option<MemoryGroup>) -> Strain needs { std.sys.Fs, Machine } {
+priv fn memory_strain(g: Option<MemoryGroup>, host: u32) -> Strain needs { std.sys.Fs, Machine } {
     match std.os.target() {
         .Linux => {
             let (used, stat): (str, str) = if g is .Some(o) { (text_of(o.used), text_of(o.stat)) } else { ("", "") }
@@ -137,10 +170,19 @@ fn memory_strain(g: Option<MemoryGroup>) -> Strain needs { std.sys.Fs, Machine }
         .MacOs => {
             let u = SwapUsage {}
             let len: u64 = 32
+            if Machine.swap(c"vm.swapusage", mut u, mut len, 0, 0) != 0 { return .Unknown }
             // 1 is normal, 2 a warning and 4 critical.
             let (level, size): (u64, u64) = (0, 8)
             let known: bool = Machine.sysctl(c"kern.memorystatus_vm_pressure_level", mut level, mut size, 0, 0) == 0
-            if Machine.swap(c"vm.swapusage", mut u, mut len, 0, 0) == 0 { .Swapped { bytes: u.used, pressed: known && level > 1 } } else { .Unknown }
+            // `HOST_VM_INFO64` (4), 38 words: free is word 0, file pages word 34, private pages word 35.
+            let stats = VmStats { w: [0; 38] }
+            let count: u32 = 38
+            let room: u64 = if Machine.host_counts(host, 4, mut stats, mut count) == 0 && count >= 36 {
+                macos_room(stats.w[0].to_u64() * MACOS_PAGE, stats.w[34].to_u64() * MACOS_PAGE, stats.w[35].to_u64() * MACOS_PAGE)
+            } else {
+                std.u64.MAX
+            }
+            .Swapped { bytes: u.used, pressed: known && level > 1, room: room }
         }
         _ => .Unknown,
     }
@@ -149,46 +191,55 @@ fn memory_strain(g: Option<MemoryGroup>) -> Strain needs { std.sys.Fs, Machine }
 priv const GB: u64 = 1_000_000_000
 priv const MILLI: u64 = 1_000_000
 
+test "the cache gives way to local files that only fit in memory without it" {
+    // Few files, and none, leave it as it is.
+    assert beside_files(4 * GB, 0, GB) == GB && beside_files(5 * GB, 3 * GB, GB) == GB
+    assert beside_files(4 * GB, 3 * GB, GB) == GB / 16
+    assert beside_files(5 * GB, 3 * GB + 300_000_000, GB) == 600_000_000
+    // They are read again in any case.
+    assert beside_files(4 * GB, 5 * GB, GB) == GB
+}
+
 test "the cache gives way while the system swaps, and comes back when it stopped" {
     let y = Yield {}
     // What was swapped before says nothing.
-    assert !y.look(0, .Swapped { bytes: 90 * GB, pressed: false }, 16 * GB, 16 * GB) && y.cap == 16 * GB
-    assert !y.look(10 * MILLI, .Swapped { bytes: 90 * GB + 1_000_000, pressed: false }, 16 * GB, 16 * GB)
-    assert y.look(20 * MILLI, .Swapped { bytes: 93 * GB, pressed: false }, 16 * GB, 16 * GB)
+    assert !y.look(0, .Swapped { bytes: 90 * GB, pressed: false, room: std.u64.MAX }, 16 * GB, 16 * GB) && y.cap == 16 * GB
+    assert !y.look(10 * MILLI, .Swapped { bytes: 90 * GB + 1_000_000, pressed: false, room: std.u64.MAX }, 16 * GB, 16 * GB)
+    assert y.look(20 * MILLI, .Swapped { bytes: 93 * GB, pressed: false, room: std.u64.MAX }, 16 * GB, 16 * GB)
     assert y.cap < 14 * GB && y.cap > 12 * GB
     let after: u64 = y.cap
     // The next cut waits until the first has worked.
-    for k in 3..10u64 { assert !y.look(k * 10 * MILLI, .Swapped { bytes: 94 * GB, pressed: false }, after, 16 * GB) }
-    assert y.look(100 * MILLI, .Swapped { bytes: 94 * GB, pressed: false }, after, 16 * GB)
+    for k in 3..10u64 { assert !y.look(k * 10 * MILLI, .Swapped { bytes: 94 * GB, pressed: false, room: std.u64.MAX }, after, 16 * GB) }
+    assert y.look(100 * MILLI, .Swapped { bytes: 94 * GB, pressed: false, room: std.u64.MAX }, after, 16 * GB)
     let now: u64 = 100 * MILLI
     for k in 0..200u64 {
         now += 10 * MILLI
-        let _ = y.look(now, .Swapped { bytes: (95 + k) * GB, pressed: false }, y.cap, 16 * GB)
+        let _ = y.look(now, .Swapped { bytes: (95 + k) * GB, pressed: false, room: std.u64.MAX }, y.cap, 16 * GB)
     }
     assert y.cap == GB
     for _ in 0..200 {
         now += 10 * MILLI
-        let _ = y.look(now, .Swapped { bytes: 294 * GB, pressed: false }, y.cap, 16 * GB)
+        let _ = y.look(now, .Swapped { bytes: 294 * GB, pressed: false, room: std.u64.MAX }, y.cap, 16 * GB)
     }
     assert y.cap <= 2 * GB
     for _ in 0..STEP * PACE / (10 * MILLI) + 10 {
         now += 10 * MILLI
-        let _ = y.look(now, .Swapped { bytes: 294 * GB, pressed: false }, y.cap, 16 * GB)
+        let _ = y.look(now, .Swapped { bytes: 294 * GB, pressed: false, room: std.u64.MAX }, y.cap, 16 * GB)
     }
     // Not to where it was, until it has been calm for longer.
     assert y.cap == 14 * GB
     now += WARY
     for _ in 0..3 {
         now += CALM
-        let _ = y.look(now, .Swapped { bytes: 294 * GB, pressed: false }, y.cap, 16 * GB)
+        let _ = y.look(now, .Swapped { bytes: 294 * GB, pressed: false, room: std.u64.MAX }, y.cap, 16 * GB)
     }
     assert y.cap == 16 * GB
     // Swap that is given back isn't a shortage, and the next that is taken counts from there.
     now += 10 * MILLI
-    assert !y.look(now, .Swapped { bytes: 2 * GB, pressed: false }, 16 * GB, 16 * GB)
+    assert !y.look(now, .Swapped { bytes: 2 * GB, pressed: false, room: std.u64.MAX }, 16 * GB, 16 * GB)
     now += 500 * MILLI
-    assert !y.look(now, .Swapped { bytes: 2 * GB, pressed: false }, 16 * GB, 16 * GB)
-    assert y.look(now + 10 * MILLI, .Swapped { bytes: 3 * GB, pressed: false }, 16 * GB, 16 * GB)
+    assert !y.look(now, .Swapped { bytes: 2 * GB, pressed: false, room: std.u64.MAX }, 16 * GB, 16 * GB)
+    assert y.look(now + 10 * MILLI, .Swapped { bytes: 3 * GB, pressed: false, room: std.u64.MAX }, 16 * GB, 16 * GB)
 }
 
 test "the cache gives way within two seconds of steady swapping, however short the statements" {
@@ -197,7 +248,7 @@ test "the cache gives way within two seconds of steady swapping, however short t
         let y = Yield {}
         let k: u64 = 0
         while k * 10 < 2000 {
-            if k % every < looks { let _ = y.look(k * 10 * MILLI, .Swapped { bytes: k * 24 * MILLI, pressed: false }, std.num.min(y.cap, 16 * GB), 16 * GB) }
+            if k % every < looks { let _ = y.look(k * 10 * MILLI, .Swapped { bytes: k * 24 * MILLI, pressed: false, room: std.u64.MAX }, std.num.min(y.cap, 16 * GB), 16 * GB) }
             k += 1
         }
         assert y.cap <= 2 * GB
@@ -207,8 +258,8 @@ test "the cache gives way within two seconds of steady swapping, however short t
 test "what others have swapped now and then takes nothing from the cache" {
     let y = Yield {}
     // 20 MB/s, and 5 GB in ten minutes without a statement.
-    for k in 0..1000u64 { assert !y.look(k * 10 * MILLI, .Swapped { bytes: k * 200_000, pressed: false }, 16 * GB, 16 * GB) }
-    assert !y.look(610_000 * MILLI, .Swapped { bytes: 5 * GB, pressed: false }, 16 * GB, 16 * GB) && y.cap == 16 * GB
+    for k in 0..1000u64 { assert !y.look(k * 10 * MILLI, .Swapped { bytes: k * 200_000, pressed: false, room: std.u64.MAX }, 16 * GB, 16 * GB) }
+    assert !y.look(610_000 * MILLI, .Swapped { bytes: 5 * GB, pressed: false, room: std.u64.MAX }, 16 * GB, 16 * GB) && y.cap == 16 * GB
 }
 
 /// A machine of 64 GB on which others need `others(second)` GB for 100 seconds, while queries fill the cache at 2 GB/s. Returns the cuts,
@@ -221,7 +272,7 @@ priv fn trial(mac: bool, others: |u64| -> u64, from: u64, to: u64) -> (u64, u64,
         let used: u64 = others(k / 100) * GB + (if k / 100 % 3 == 0 { 2 * GB } else { 0 }) + cached
         // 10 GB of the rest are compressed before macOS swaps, and it warns 3 GB earlier.
         if used > 64 * GB { swap += (used - 64 * GB) / 8 }
-        let s: Strain = if mac { .Swapped { bytes: swap, pressed: used > 61 * GB } } else { .Left { bytes: std.u64.saturating_sub(70 * GB, used), all: 70 * GB } }
+        let s: Strain = if mac { .Swapped { bytes: swap, pressed: used > 61 * GB, room: std.u64.MAX } } else { .Left { bytes: std.u64.saturating_sub(70 * GB, used), all: 70 * GB } }
         if y.look(k * 10 * MILLI, s, cached, 16 * GB) { cuts += 1 }
         cached = std.num.min(cached + 20 * MILLI, y.cap)
         if k / 100 >= from && k / 100 < to {
@@ -244,12 +295,101 @@ test "the cache doesn't swing while another process keeps the memory, and comes 
 
 test "pressure alone cuts nothing, but the cache stops growing" {
     let y = Yield {}
-    assert !y.look(0, .Swapped { bytes: 0, pressed: true }, 16 * GB, 16 * GB) && y.cap == 16 * GB
-    assert !y.look(10 * MILLI, .Swapped { bytes: 0, pressed: true }, 5 * GB, 16 * GB) && y.cap == 5 * GB
-    for k in 0..1000u64 { assert !y.look((k + 2) * 10 * MILLI, .Swapped { bytes: 0, pressed: true }, 5 * GB, 16 * GB) }
+    assert !y.look(0, .Swapped { bytes: 0, pressed: true, room: std.u64.MAX }, 16 * GB, 16 * GB) && y.cap == 16 * GB
+    assert !y.look(10 * MILLI, .Swapped { bytes: 0, pressed: true, room: std.u64.MAX }, 5 * GB, 16 * GB) && y.cap == 5 * GB
+    for k in 0..1000u64 { assert !y.look((k + 2) * 10 * MILLI, .Swapped { bytes: 0, pressed: true, room: std.u64.MAX }, 5 * GB, 16 * GB) }
     assert y.cap == 5 * GB
-    for k in 1002..2300u64 { assert !y.look(k * 10 * MILLI, .Swapped { bytes: 0, pressed: false }, y.cap, 16 * GB) }
+    for k in 1002..2300u64 { assert !y.look(k * 10 * MILLI, .Swapped { bytes: 0, pressed: false, room: std.u64.MAX }, y.cap, 16 * GB) }
     assert y.cap == 16 * GB
+}
+
+test "macOS room lets the cache fill when files or free memory have room, and holds it when private pages crowd them" {
+    // End-of-run states: files fill memory, rest of memory free, and 20 GiB held from the start.
+    assert macos_room(GB / 10, 33 * GB, 25 * GB) == 9_860_000_000
+    assert macos_room(8 * GB, 25 * GB, 25 * GB) == 9_800_000_000
+    assert macos_room(GB / 10, 20 * GB, 34 * GB) == 0
+    // Free memory beyond 1 GiB is available even when private pages already outweigh file pages.
+    assert macos_room(10 * GB, 0, 30 * GB) == 10 * GB - FREE_RESERVE
+    // From an empty cache, the first two states leave the cap at 16 GB.
+    for (free0, files0, priv0, from_free) in [(GB / 10, 49 * GB, 9 * GB, false), (24 * GB, 25 * GB, 9 * GB, true)] {
+        let y = Yield {}
+        let cached: u64 = 0
+        for k in 0..200u64 {
+            let free: u64 = if from_free { std.u64.saturating_sub(free0, cached) } else { free0 }
+            let files: u64 = if from_free { files0 } else { std.u64.saturating_sub(files0, cached) }
+            let room: u64 = macos_room(free, files, priv0 + cached)
+            assert !y.look(k * 10 * MILLI, .Swapped { bytes: 0, pressed: false, room: room }, cached, 16 * GB)
+            assert y.cap == 16 * GB
+            cached = std.num.min(cached + 200_000_000, y.cap)
+        }
+        assert cached == 16 * GB && y.cap == 16 * GB
+    }
+    // With 20 GiB already held, the cap is held near what the formula gives, without cutting or marking strain.
+    let (free0, files0, priv0): (u64, u64, u64) = (GB / 10, 31 * GB, 27 * GB)
+    let expected: u64 = macos_room(free0, files0, priv0)
+    assert expected == 7_860_000_000
+    let y = Yield {}
+    let cached: u64 = 0
+    for k in 0..200u64 {
+        let room: u64 = macos_room(free0, std.u64.saturating_sub(files0, cached), priv0 + cached)
+        assert !y.look(k * 10 * MILLI, .Swapped { bytes: 0, pressed: false, room: room }, cached, 16 * GB)
+        cached = std.num.min(cached + 200_000_000, y.cap)
+    }
+    assert y.cap == expected && cached == expected
+    assert y.cut is .None && y.high is .None && y.strained == 0
+}
+
+test "a full cache whose macOS room falls to zero keeps its size and returns false" {
+    let y = Yield {}
+    assert !y.look(0, .Swapped { bytes: 0, pressed: false, room: std.u64.MAX }, 16 * GB, 16 * GB) && y.cap == 16 * GB
+    for k in 1..200u64 { assert !y.look(k * 10 * MILLI, .Swapped { bytes: 0, pressed: false, room: 0 }, 16 * GB, 16 * GB) }
+    assert y.cap == 16 * GB && y.cut is .None && y.high is .None && y.strained == 0
+    // A partial cache whose room falls to zero keeps what it holds and doesn't grow further.
+    let p = Yield {}
+    assert !p.look(0, .Swapped { bytes: 0, pressed: false, room: 0 }, 10 * GB, 16 * GB)
+    assert p.cap == 10 * GB && p.cut is .None && p.high is .None && p.strained == 0
+}
+
+test "returning macOS room lets the cache grow at the usual pace" {
+    let y = Yield {}
+    assert !y.look(0, .Swapped { bytes: 0, pressed: false, room: 0 }, 6 * GB, 16 * GB) && y.cap == 6 * GB
+    // Still held through CALM once room returns.
+    for k in 1..200u64 {
+        assert !y.look(k * 10 * MILLI, .Swapped { bytes: 0, pressed: false, room: 20 * GB }, 6 * GB, 16 * GB)
+    }
+    assert y.cap == 6 * GB
+    // Grows by one step per PACE, not all at once.
+    assert !y.look(CALM + PACE, .Swapped { bytes: 0, pressed: false, room: 20 * GB }, 6 * GB, 16 * GB)
+    assert y.cap == 6 * GB + 16 * GB / STEP + 1
+    let now: u64 = CALM + PACE
+    for _ in 0..STEP * PACE / (10 * MILLI) + 10 {
+        now += 10 * MILLI
+        assert !y.look(now, .Swapped { bytes: 0, pressed: false, room: 20 * GB }, y.cap, 16 * GB)
+    }
+    assert y.cap == 16 * GB && y.cut is .None && y.high is .None && y.strained == 0
+}
+
+test "macOS room never lowers the cap below most over KEPT" {
+    let y = Yield {}
+    assert !y.look(0, .Swapped { bytes: 0, pressed: false, room: 0 }, 0, 16 * GB)
+    assert y.cap == 16 * GB / KEPT
+    assert !y.look(10 * MILLI, .Swapped { bytes: 0, pressed: false, room: 300_000_000 }, 200_000_000, 16 * GB)
+    assert y.cap == 16 * GB / KEPT && y.cut is .None && y.high is .None && y.strained == 0
+}
+
+test "unknown macOS counters leave room unbounded and behave as before" {
+    let y = Yield {}
+    assert !y.look(0, .Swapped { bytes: 0, pressed: false, room: std.u64.MAX }, 0, 16 * GB) && y.cap == 16 * GB
+    assert !y.look(10 * MILLI, .Swapped { bytes: 0, pressed: false, room: std.u64.MAX }, 10 * GB, 16 * GB) && y.cap == 16 * GB
+    // After a swap cut, unknown room still respects WARY rather than clearing high early.
+    assert y.look(20 * MILLI, .Swapped { bytes: 3 * GB, pressed: false, room: std.u64.MAX }, 16 * GB, 16 * GB)
+    assert y.high == .Some(16 * GB)
+    let now: u64 = 20 * MILLI
+    for _ in 0..STEP * PACE / (10 * MILLI) + 250 {
+        now += 10 * MILLI
+        let _ = y.look(now, .Swapped { bytes: 3 * GB, pressed: false, room: std.u64.MAX }, y.cap, 16 * GB)
+    }
+    assert y.cap == 14 * GB && y.high == .Some(16 * GB)
 }
 
 test "the cache gives back what the system is short of" {

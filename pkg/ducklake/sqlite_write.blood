@@ -1,0 +1,934 @@
+/// Pure-Blood SQLite 3 database writer for DuckLake catalog mutations and initialization.
+/// Builds valid 4096-byte page B-trees (table `0x0d`/`0x05`, index `0x0a`/`0x02`, overflow pages)
+/// and page 1 `sqlite_schema` + 100-byte database header (https://www.sqlite.org/fileformat.html).
+namespace ducklake
+
+priv const WRITE_PAGE_SIZE: u64 = 4096
+
+/// One row of a SQLite table with its B-tree rowid.
+priv struct SqliteRow {
+    priv rowid: i64,
+    priv cells: Vec<Cell>,
+}
+
+/// Complete contents of one SQLite table for in-memory mutation and serialization.
+priv struct SqliteTableData {
+    priv name: str,
+    priv ddl: str,
+    priv columns: Vec<str>,
+    priv rowid_col: Option<u64>,
+    priv rows: Vec<SqliteRow>,
+}
+
+/// Metadata for a SQLite B-tree index (`sqlite_autoindex_*` or explicit `CREATE INDEX`).
+priv struct SqliteIndexDef {
+    priv name: str,
+    priv tbl_name: str,
+    priv sql: Option<str>,
+    /// Column indices in the target table forming the index key (in key order).
+    priv key_cols: Vec<u64>,
+}
+
+/// An entry in `sqlite_schema` preserving original declaration order.
+priv enum SchemaItem {
+    Table(u64)
+    Index(u64)
+    Other(Vec<Cell>)
+}
+
+/// Complete decoded SQLite database image ready for mutation and atomic rewrite.
+priv struct SqliteImage {
+    priv change_counter: u32,
+    priv schema_cookie: u32,
+    priv tables: Vec<SqliteTableData>,
+    priv indexes: Vec<SqliteIndexDef>,
+    priv items: Vec<SchemaItem>,
+}
+
+/// Decodes every table and index definition from an opened `SqliteDb` into a mutable `SqliteImage`.
+priv fn load_sqlite_image(db: SqliteDb) -> SqliteImage fails { Bad } {
+    let schema_cookie: u32 = if db.data.len() >= 44 { be_u32(db.data, 40) } else { 0 }
+    let schema_rows: Vec<SqliteRow> = scan_btree_with_rowids(db, 1, .None, 5, 0, sqlite_pages(db))?
+    let tables: Vec<SqliteTableData> = []
+    let indexes: Vec<SqliteIndexDef> = []
+    let items: Vec<SchemaItem> = []
+    let tbl_by_name: Map<str, u64> = Map.new()
+    for sr in schema_rows {
+        if sr.cells.len() < 5 { continue }
+        let .Text(typ) = sr.cells[0].clone() else { continue }
+        if std.text.eq_ignore_ascii_case(typ, "table") {
+            let .Text(name) = sr.cells[1].clone() else { continue }
+            let .Int(root_i64) = sr.cells[3].clone() else { continue }
+            let .Text(ddl) = sr.cells[4].clone() else { continue }
+            let (cols, rowid_col) = parse_create_table_columns(ddl)
+            let rows: Vec<SqliteRow> = if root_i64 > 0 && root_i64 <= std.u32.MAX.to_i64() {
+                scan_btree_with_rowids(db, root_i64.to_u32(), rowid_col, cols.len(), 0, sqlite_pages(db))?
+            } else { [] }
+            let idx: u64 = tables.len()
+            tbl_by_name.insert(std.text.lower(name), idx)
+            tables.push(SqliteTableData { name: move name, ddl: move ddl, columns: move cols, rowid_col: rowid_col, rows: move rows })
+            items.push(.Table(idx))
+        } else if std.text.eq_ignore_ascii_case(typ, "index") {
+            let .Text(name) = sr.cells[1].clone() else { continue }
+            let .Text(tbl_name) = sr.cells[2].clone() else { continue }
+            let sql_opt: Option<str> = if sr.cells[4] is .Text(s) { .Some(s.clone()) } else { .None }
+            let key_cols: Vec<u64> = if tbl_by_name.lookup(std.text.lower(tbl_name)) is .Some(ti) {
+                resolve_index_cols(tables[ti], name, sql_opt)?
+            } else { [] }
+            let idx: u64 = indexes.len()
+            indexes.push(SqliteIndexDef { name: move name, tbl_name: move tbl_name, sql: move sql_opt, key_cols: move key_cols })
+            items.push(.Index(idx))
+        } else {
+            items.push(.Other(sr.cells.clone()))
+        }
+    }
+    SqliteImage { change_counter: db.change_counter, schema_cookie: schema_cookie, tables: move tables, indexes: move indexes, items: move items }
+}
+
+/// Resolves the table column indices covered by an index (`sqlite_autoindex_*` or `CREATE INDEX`).
+priv fn resolve_index_cols(tbl: SqliteTableData, idx_name: str, sql_opt: Option<str>) -> Vec<u64> fails { Bad } {
+    if sql_opt is .Some(ddl) {
+        let cols: Vec<str> = parse_index_column_names(ddl)
+        let out: Vec<u64> = []
+        for cn in cols {
+            let .Some(ci) = tbl.columns.find_index(|c: str| -> bool { std.text.eq_ignore_ascii_case(c, cn) }) else {
+                fail corrupt("SQLite index $idx_name references unknown column $cn on ${tbl.name}")
+            }
+            out.push(ci)
+        }
+        return out
+    }
+    // Autoindex from PRIMARY KEY or UNIQUE constraint in CREATE TABLE DDL.
+    let pk_cols: Vec<u64> = parse_primary_key_cols(tbl.ddl, tbl.columns)
+    if pk_cols.len() == 0 {
+        fail corrupt("cannot determine key columns for SQLite autoindex $idx_name on ${tbl.name}")
+    }
+    pk_cols
+}
+
+/// Scans a table B-tree returning `(rowid, cells)` for every row in key order.
+priv fn scan_btree_with_rowids(db: SqliteDb, pgno: u32, rowid_col: Option<u64>, expected_cols: u64, depth: u64, left_in: u64) -> Vec<SqliteRow> fails { Bad } {
+    let left: u64 = left_in
+    let serials: Vec<u64> = []
+    let out: Vec<SqliteRow> = []
+    scan_btree_rows_rec(db, pgno, rowid_col, expected_cols, depth, mut left, mut serials, mut out)?
+    out
+}
+
+priv fn scan_btree_rows_rec(
+    db: SqliteDb,
+    pgno: u32,
+    rowid_col: Option<u64>,
+    expected_cols: u64,
+    depth: u64,
+    mut left: u64,
+    mut serials: Vec<u64>,
+    mut out: Vec<SqliteRow>,
+) fails { Bad } {
+    if left == 0 { fail corrupt("the SQLite file has a page in several places") }
+    left -= 1
+    if depth > MAX_BTREE_DEPTH { fail .Corrupt { what: "SQLite B-tree depth exceeds limit" } }
+    let page: [u8] = sqlite_page_bytes(db, pgno)?
+    let hdr_off: u64 = if pgno == 1 { 100 } else { 0 }
+    if hdr_off + 8 > page.len() { fail .Corrupt { what: "truncated SQLite page $pgno" } }
+    let ptype: u8 = page[hdr_off]
+    let cell_count: u64 = be_u16(page, hdr_off + 3)
+    if ptype == 0x05 {
+        if hdr_off + 12 > page.len() { fail .Corrupt { what: "truncated interior page $pgno" } }
+        let right_ptr: u32 = be_u32(page, hdr_off + 8)
+        let ptr_base: u64 = hdr_off + 12
+        if ptr_base + cell_count * 2 > page.len() { fail .Corrupt { what: "corrupt cell pointers on page $pgno" } }
+        let children: Vec<u32> = Vec.with_capacity(cell_count + 1)
+        for i in 0..cell_count {
+            let cell_off: u64 = be_u16(page, ptr_base + i * 2)
+            if cell_off + 4 > db.usable_size { fail .Corrupt { what: "interior cell offset out of bounds on page $pgno" } }
+            children.push(be_u32(page, cell_off))
+        }
+        children.push(right_ptr)
+        for child in children {
+            scan_btree_rows_rec(db, child, rowid_col, expected_cols, depth + 1, mut left, mut serials, mut out)?
+        }
+        return
+    }
+    if ptype == 0x0d {
+        let ptr_base: u64 = hdr_off + 8
+        if ptr_base + cell_count * 2 > page.len() { fail .Corrupt { what: "corrupt leaf cell pointers on page $pgno" } }
+        let max_local: u64 = db.usable_size - 35
+        let min_local: u64 = ((db.usable_size - 12) * 32 / 255) - 23
+        for i in 0..cell_count {
+            let at: u64 = be_u16(page, ptr_base + i * 2)
+            if at >= db.usable_size { fail .Corrupt { what: "leaf cell offset out of bounds on page $pgno" } }
+            let (payload_len_i, next1) = read_varint(page, at)?
+            if payload_len_i < 0 { fail .Corrupt { what: "negative payload length on page $pgno" } }
+            let payload_len: u64 = payload_len_i.to_u64()
+            let (rowid, pstart) = read_varint(page, next1)?
+            if payload_len <= max_local {
+                if pstart + payload_len > db.usable_size { fail .Corrupt { what: "inline cell payload out of bounds on page $pgno" } }
+                if decode_record(page[pstart..pstart + payload_len], db.encoding, rowid, rowid_col, expected_cols, .None, mut serials)? is .Some(cells) {
+                    out.push(SqliteRow { rowid: rowid, cells: move cells })
+                }
+            } else {
+                let k: u64 = min_local + ((payload_len - min_local) % (db.usable_size - 4))
+                let local_len: u64 = if k <= max_local { k } else { min_local }
+                if pstart + local_len + 4 > db.usable_size { fail .Corrupt { what: "overflow cell header out of bounds on page $pgno" } }
+                let buf: Vec<u8> = Vec.with_capacity(payload_len)
+                buf.push_bytes(page[pstart..pstart + local_len])
+                let next_ov: u32 = be_u32(page, pstart + local_len)
+                sqlite_read_overflow(db, next_ov, payload_len - local_len, mut buf)?
+                if decode_record(buf, db.encoding, rowid, rowid_col, expected_cols, .None, mut serials)? is .Some(cells) {
+                    out.push(SqliteRow { rowid: rowid, cells: move cells })
+                }
+            }
+        }
+        return
+    }
+    if ptype == 0 { return }
+    fail .Corrupt { what: "unexpected SQLite page type $ptype on page $pgno" }
+}
+
+/// Finds the table index in `img.tables` by case-insensitive name.
+priv fn sqlite_table_idx(img: SqliteImage, name: str) -> Option<u64> {
+    for i in 0..img.tables.len() {
+        if std.text.eq_ignore_ascii_case(img.tables[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Appends a row to table `name`, assigning the next rowid (or using `rowid_col`).
+priv fn sqlite_insert_row(mut img: SqliteImage, name: str, cells: Vec<Cell>) fails { Bad } {
+    let .Some(ti) = sqlite_table_idx(img, name) else { fail corrupt("SQLite catalog has no table $name") }
+    let t: view SqliteTableData = img.tables[ti]
+    let next_id: i64 = if t.rowid_col is .Some(rc) && rc < cells.len() && cells[rc] is .Int(v) {
+        v
+    } else if t.rows.len() > 0 {
+        let mx: i64 = t.rows[0].rowid
+        for r in t.rows { if r.rowid > mx { mx = r.rowid } }
+        mx + 1
+    } else { 1 }
+    let padded: Vec<Cell> = cells.clone()
+    while padded.len() < t.columns.len() { padded.push(.Null) }
+    img.tables[ti].rows.push(SqliteRow { rowid: next_id, cells: move padded })
+}
+
+/// Returns a `Rows` view of table `name` inside `img`.
+priv fn sqlite_rows_of(img: SqliteImage, name: str) -> Rows fails { Bad } {
+    let .Some(ti) = sqlite_table_idx(img, name) else { fail corrupt("SQLite catalog has no table $name") }
+    let t: view SqliteTableData = img.tables[ti]
+    Rows { table: t.name.clone(), columns: t.columns.clone(), rows: [r.cells.clone() for r in t.rows] }
+}
+
+// ---- DDL helpers for index column discovery ----
+
+/// Extracts PRIMARY KEY column indices from a `CREATE TABLE` DDL string.
+priv fn parse_primary_key_cols(ddl: str, columns: Vec<str>) -> Vec<u64> {
+    let b: [u8] = std.bytes.of_str(ddl)
+    let .Some(lo) = find_open_paren(b) else { return [] }
+    let parts: Vec<str> = split_top_level_commas(b, lo + 1)
+    let col_idx: u64 = 0
+    for raw in parts {
+        let trimmed: str = raw.trim()
+        if trimmed.len() == 0 { continue }
+        let upper: str = std.text.upper(trimmed)
+        if upper.starts_with("PRIMARY KEY") || (upper.starts_with("CONSTRAINT") && upper.contains("PRIMARY KEY")) {
+            let names: Vec<str> = parse_index_column_names(trimmed)
+            let out: Vec<u64> = []
+            for n in names {
+                if columns.find_index(|c: str| -> bool { std.text.eq_ignore_ascii_case(c, n) }) is .Some(ci) { out.push(ci) }
+            }
+            if out.len() > 0 { return out }
+            continue
+        }
+        if upper.starts_with("UNIQUE") || upper.starts_with("CHECK") || upper.starts_with("FOREIGN") || upper.starts_with("CONSTRAINT") {
+            continue
+        }
+        if upper.contains("PRIMARY KEY") && col_idx < columns.len() {
+            return [col_idx]
+        }
+        col_idx += 1
+    }
+    []
+}
+
+/// Extracts parenthesized column names from `CREATE INDEX ... (a, "b" ASC)` or `PRIMARY KEY (a, b)`.
+priv fn parse_index_column_names(sql: str) -> Vec<str> {
+    let b: [u8] = std.bytes.of_str(sql)
+    let .Some(lo) = find_open_paren(b) else { return [] }
+    let out: Vec<str> = []
+    for part in split_top_level_commas(b, lo + 1) {
+        let s: str = part.trim()
+        if s.len() == 0 { continue }
+        let (name, _) = read_sql_ident(s)
+        if name.len() > 0 { out.push(move name) }
+    }
+    out
+}
+
+// ---- Low-level SQLite 3 binary encoding ----
+
+/// Appends a big-endian 16-bit unsigned integer into `page[at..at+2]`.
+priv fn put_be16(mut page: Vec<u8>, at: u64, v: u64) {
+    page[at] = ((v >> 8) & 0xff).to_u8()
+    page[at + 1] = (v & 0xff).to_u8()
+}
+
+/// Appends a big-endian 32-bit unsigned integer into `page[at..at+4]`.
+priv fn put_be32(mut page: Vec<u8>, at: u64, v: u32) {
+    page[at] = ((v >> 24) & 0xff).to_u8()
+    page[at + 1] = ((v >> 16) & 0xff).to_u8()
+    page[at + 2] = ((v >> 8) & 0xff).to_u8()
+    page[at + 3] = (v & 0xff).to_u8()
+}
+
+/// Appends a SQLite big-endian varint (1..9 bytes) representing `v` (interpreted as 64-bit unsigned).
+@overflow(wrap)
+priv fn push_sqlite_varint(mut out: Vec<u8>, v_in: i64) {
+    let v: u64 = v_in.to_u64()
+    if v <= 0x7f {
+        out.push(v.to_u8())
+        return
+    }
+    if (v & 0xff00_0000_0000_0000) != 0 {
+        // 9-byte varint: 8 bytes of 7 bits with high bit set, then 8 low bits.
+        out.push((((v >> 57) & 0x7f) | 0x80).to_u8())
+        out.push((((v >> 50) & 0x7f) | 0x80).to_u8())
+        out.push((((v >> 43) & 0x7f) | 0x80).to_u8())
+        out.push((((v >> 36) & 0x7f) | 0x80).to_u8())
+        out.push((((v >> 29) & 0x7f) | 0x80).to_u8())
+        out.push((((v >> 22) & 0x7f) | 0x80).to_u8())
+        out.push((((v >> 15) & 0x7f) | 0x80).to_u8())
+        out.push((((v >> 8) & 0x7f) | 0x80).to_u8())
+        out.push((v & 0xff).to_u8())
+        return
+    }
+    let tmp: [u8; 9] = [0u8; 9]
+    let n: u64 = 0
+    let rem: u64 = v
+    while rem > 0 {
+        tmp[n] = (rem & 0x7f).to_u8()
+        rem >>= 7
+        n += 1
+    }
+    for i in 0..n {
+        let rev: u64 = n - 1 - i
+        let byte: u8 = if rev > 0 { tmp[rev] | 0x80 } else { tmp[rev] }
+        out.push(byte)
+    }
+}
+
+/// Encodes one SQLite record payload (header length + serial types + column values).
+priv fn pack_sqlite_record(cells: Vec<Cell>, rowid_col: Option<u64>) -> Vec<u8> {
+    let serials: Vec<u8> = []
+    let body: Vec<u8> = []
+    for i in 0..cells.len() {
+        let c: Cell = if rowid_col == .Some(i) { .Null } else { cells[i].clone() }
+        match c {
+            .Null => push_sqlite_varint(mut serials, 0)
+            .Int(x) => {
+                if x == 0 {
+                    push_sqlite_varint(mut serials, 8)
+                } else if x == 1 {
+                    push_sqlite_varint(mut serials, 9)
+                } else if x >= -128 && x <= 127 {
+                    push_sqlite_varint(mut serials, 1)
+                    body.push((x & 0xff).to_u8())
+                } else if x >= -32_768 && x <= 32_767 {
+                    push_sqlite_varint(mut serials, 2)
+                    body.push(((x >> 8) & 0xff).to_u8())
+                    body.push((x & 0xff).to_u8())
+                } else if x >= -8_388_608 && x <= 8_388_607 {
+                    push_sqlite_varint(mut serials, 3)
+                    body.push(((x >> 16) & 0xff).to_u8())
+                    body.push(((x >> 8) & 0xff).to_u8())
+                    body.push((x & 0xff).to_u8())
+                } else if x >= -2_147_483_648 && x <= 2_147_483_647 {
+                    push_sqlite_varint(mut serials, 4)
+                    body.push(((x >> 24) & 0xff).to_u8())
+                    body.push(((x >> 16) & 0xff).to_u8())
+                    body.push(((x >> 8) & 0xff).to_u8())
+                    body.push((x & 0xff).to_u8())
+                } else if x >= -140_737_488_355_328 && x <= 140_737_488_355_327 {
+                    push_sqlite_varint(mut serials, 5)
+                    body.push(((x >> 40) & 0xff).to_u8())
+                    body.push(((x >> 32) & 0xff).to_u8())
+                    body.push(((x >> 24) & 0xff).to_u8())
+                    body.push(((x >> 16) & 0xff).to_u8())
+                    body.push(((x >> 8) & 0xff).to_u8())
+                    body.push((x & 0xff).to_u8())
+                } else {
+                    push_sqlite_varint(mut serials, 6)
+                    let u: u64 = x.to_u64()
+                    body.push(((u >> 56) & 0xff).to_u8())
+                    body.push(((u >> 48) & 0xff).to_u8())
+                    body.push(((u >> 40) & 0xff).to_u8())
+                    body.push(((u >> 32) & 0xff).to_u8())
+                    body.push(((u >> 24) & 0xff).to_u8())
+                    body.push(((u >> 16) & 0xff).to_u8())
+                    body.push(((u >> 8) & 0xff).to_u8())
+                    body.push((u & 0xff).to_u8())
+                }
+            }
+            .Float(f) => {
+                push_sqlite_varint(mut serials, 7)
+                let u: u64 = f.to_bits()
+                body.push(((u >> 56) & 0xff).to_u8())
+                body.push(((u >> 48) & 0xff).to_u8())
+                body.push(((u >> 40) & 0xff).to_u8())
+                body.push(((u >> 32) & 0xff).to_u8())
+                body.push(((u >> 24) & 0xff).to_u8())
+                body.push(((u >> 16) & 0xff).to_u8())
+                body.push(((u >> 8) & 0xff).to_u8())
+                body.push((u & 0xff).to_u8())
+            }
+            .Blob(b) => {
+                push_sqlite_varint(mut serials, (12 + 2 * b.len()).to_i64())
+                body.push_bytes(b)
+            }
+            .Text(s) => {
+                let b: [u8] = std.bytes.of_str(s)
+                push_sqlite_varint(mut serials, (13 + 2 * b.len()).to_i64())
+                body.push_bytes(b)
+            }
+        }
+    }
+    // Header length includes the length of its own varint.
+    let hdr_len: u64 = serials.len() + 1
+    let len_var: Vec<u8> = []
+    push_sqlite_varint(mut len_var, hdr_len.to_i64())
+    if len_var.len() + serials.len() != hdr_len {
+        hdr_len = serials.len() + len_var.len()
+        len_var.clear()
+        push_sqlite_varint(mut len_var, hdr_len.to_i64())
+        if len_var.len() + serials.len() != hdr_len {
+            hdr_len = serials.len() + len_var.len()
+            len_var.clear()
+            push_sqlite_varint(mut len_var, hdr_len.to_i64())
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(len_var.len() + serials.len() + body.len())
+    out.push_bytes(len_var)
+    out.push_bytes(serials)
+    out.push_bytes(body)
+    out
+}
+
+// ---- Page allocator & B-tree builders ----
+
+priv struct PagePool {
+    /// 0-indexed array where `pages[pgno - 1]` is the 4096-byte page for 1-based `pgno`.
+    priv pages: Vec<Vec<u8>>,
+}
+
+priv fn PagePool.new() -> PagePool {
+    // Reserve page 1 for sqlite_schema root + 100-byte database header.
+    PagePool { pages: [Vec.filled<u8>(WRITE_PAGE_SIZE, 0)] }
+}
+
+/// Allocates a new zeroed page and returns its 1-based page number.
+priv fn PagePool.alloc(mut pool: PagePool) -> u32 {
+    let pgno: u32 = (pool.pages.len() + 1).to_u32()
+    pool.pages.push(Vec.filled<u8>(WRITE_PAGE_SIZE, 0))
+    pgno
+}
+
+/// Allocates an overflow page chain for `rest` and returns the first overflow page number.
+priv fn PagePool.write_overflow(mut pool: PagePool, rest: [u8]) -> u32 {
+    let chunk_cap: u64 = WRITE_PAGE_SIZE - 4
+    let n_pages: u64 = (rest.len() + chunk_cap - 1) / chunk_cap
+    let pgnos: Vec<u32> = Vec.with_capacity(n_pages)
+    for _ in 0..n_pages { pgnos.push(pool.alloc()) }
+    for i in 0..n_pages {
+        let start: u64 = i * chunk_cap
+        let end: u64 = std.num.min(start + chunk_cap, rest.len())
+        let pg_idx: u64 = pgnos[i].to_u64() - 1
+        let next_pg: u32 = if i + 1 < n_pages { pgnos[i + 1] } else { 0 }
+        put_be32(mut pool.pages[pg_idx], 0, next_pg)
+        for j in 0..(end - start) {
+            pool.pages[pg_idx][4 + j] = rest[start + j]
+        }
+    }
+    pgnos[0]
+}
+
+/// Writes a single B-tree page (leaf `0x0d`/`0x0a` or interior `0x05`/`0x02`) into `pool.pages[pgno - 1]`.
+priv fn PagePool.write_btree_page(mut pool: PagePool, pgno: u32, ptype: u8, cells: Vec<Vec<u8>>, right_ptr: Option<u32>) {
+    let pg_idx: u64 = pgno.to_u64() - 1
+    let hdr_off: u64 = if pgno == 1 { 100 } else { 0 }
+    let hdr_len: u64 = if right_ptr is .Some(_) { 12 } else { 8 }
+    let content_pos: u64 = WRITE_PAGE_SIZE
+    let ptr_off: u64 = hdr_off + hdr_len
+    for i in 0..cells.len() {
+        let clen: u64 = cells[i].len()
+        content_pos -= clen
+        for j in 0..clen {
+            pool.pages[pg_idx][content_pos + j] = cells[i][j]
+        }
+        put_be16(mut pool.pages[pg_idx], ptr_off + i * 2, content_pos)
+    }
+    pool.pages[pg_idx][hdr_off] = ptype
+    put_be16(mut pool.pages[pg_idx], hdr_off + 1, 0)
+    put_be16(mut pool.pages[pg_idx], hdr_off + 3, cells.len())
+    put_be16(mut pool.pages[pg_idx], hdr_off + 5, content_pos)
+    pool.pages[pg_idx][hdr_off + 7] = 0
+    if right_ptr is .Some(rp) {
+        put_be32(mut pool.pages[pg_idx], hdr_off + 8, rp)
+    }
+}
+
+/// Builds a table B-tree (`0x0d` leaves, `0x05` interior nodes) and returns its root page number.
+/// If `force_root` is `.Some(1)`, places the root on page 1 (leaving bytes 0..100 for the DB header).
+priv fn build_table_btree(mut pool: PagePool, rows_in: Vec<SqliteRow>, rowid_col: Option<u64>, force_root: Option<u32>) -> u32 {
+    let rows: Vec<SqliteRow> = rows_in.clone()
+    rows.sort_by(|a: SqliteRow, b: SqliteRow| -> std.Ordering { a.rowid.cmp(b.rowid) })
+    if rows.len() == 0 {
+        let root: u32 = force_root ?? pool.alloc()
+        pool.write_btree_page(root, 0x0d, [], .None)
+        return root
+    }
+    let max_local: u64 = WRITE_PAGE_SIZE - 35
+    let min_local: u64 = ((WRITE_PAGE_SIZE - 12) * 32 / 255) - 23
+    // Encode every leaf cell up front (with overflow chains already allocated).
+    let leaf_cells: Vec<(i64, Vec<u8>)> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let payload: Vec<u8> = pack_sqlite_record(r.cells, rowid_col)
+        let cell: Vec<u8> = []
+        push_sqlite_varint(mut cell, payload.len().to_i64())
+        push_sqlite_varint(mut cell, r.rowid)
+        if payload.len() <= max_local {
+            cell.push_bytes(payload)
+        } else {
+            let k: u64 = min_local + ((payload.len() - min_local) % (WRITE_PAGE_SIZE - 4))
+            let local_len: u64 = if k <= max_local { k } else { min_local }
+            cell.push_bytes(payload[0..local_len])
+            let ov: u32 = pool.write_overflow(payload[local_len..payload.len()])
+            cell.push(((ov >> 24) & 0xff).to_u8())
+            cell.push(((ov >> 16) & 0xff).to_u8())
+            cell.push(((ov >> 8) & 0xff).to_u8())
+            cell.push((ov & 0xff).to_u8())
+        }
+        leaf_cells.push((r.rowid, move cell))
+    }
+    // Check if everything fits on a single leaf page (respecting page 1's 100-byte header if forced).
+    let root_avail: u64 = WRITE_PAGE_SIZE - (if force_root == .Some(1) { 100 } else { 0 }) - 8
+    let total_need: u64 = 0
+    for (_, c) in leaf_cells { total_need += c.len() + 2 }
+    if total_need <= root_avail {
+        let root: u32 = force_root ?? pool.alloc()
+        pool.write_btree_page(root, 0x0d, [c.clone() for (_, c) in leaf_cells], .None)
+        return root
+    }
+    // Pack into multiple 0x0d leaf pages.
+    let leaf_avail: u64 = WRITE_PAGE_SIZE - 8
+    let level: Vec<(u32, i64)> = []
+    let cur: Vec<Vec<u8>> = []
+    let cur_used: u64 = 0
+    let cur_max: i64 = 0
+    for (rid, cell) in move leaf_cells {
+        let need: u64 = cell.len() + 2
+        if cur.len() > 0 && cur_used + need > leaf_avail {
+            let pg: u32 = pool.alloc()
+            pool.write_btree_page(pg, 0x0d, cur, .None)
+            level.push((pg, cur_max))
+            cur = []
+            cur_used = 0
+        }
+        cur_max = rid
+        cur_used += need
+        cur.push(move cell)
+    }
+    if cur.len() > 0 {
+        let pg: u32 = pool.alloc()
+        pool.write_btree_page(pg, 0x0d, cur, .None)
+        level.push((pg, cur_max))
+    }
+    // Build 0x05 interior levels bottom-up until a single root page holds all pointers.
+    while level.len() > 1 {
+        let int_cells: Vec<Vec<u8>> = Vec.with_capacity(level.len() - 1)
+        let int_need: u64 = 0
+        for i in 0..level.len() - 1 {
+            let c: Vec<u8> = []
+            let ch: u32 = level[i].0
+            c.push(((ch >> 24) & 0xff).to_u8())
+            c.push(((ch >> 16) & 0xff).to_u8())
+            c.push(((ch >> 8) & 0xff).to_u8())
+            c.push((ch & 0xff).to_u8())
+            push_sqlite_varint(mut c, level[i].1)
+            int_need += c.len() + 2
+            int_cells.push(move c)
+        }
+        let r_avail: u64 = WRITE_PAGE_SIZE - (if force_root == .Some(1) { 100 } else { 0 }) - 12
+        if int_need <= r_avail {
+            let root: u32 = force_root ?? pool.alloc()
+            pool.write_btree_page(root, 0x05, int_cells, .Some(level[level.len() - 1].0))
+            return root
+        }
+        // Split across multiple interior pages; each gets at least one cell + rightmost child.
+        let i_avail: u64 = WRITE_PAGE_SIZE - 12
+        let next_level: Vec<(u32, i64)> = []
+        let pos: u64 = 0
+        while pos < level.len() {
+            let batch: Vec<Vec<u8>> = []
+            let used: u64 = 0
+            let start_pos: u64 = pos
+            while pos + 1 < level.len() {
+                let need: u64 = int_cells[pos].len() + 2
+                if batch.len() > 0 && used + need > i_avail { break }
+                // Avoid leaving a single orphan child at the very end without a separator if possible.
+                if pos + 2 == level.len() && batch.len() >= 2 && used + need > i_avail { break }
+                batch.push(int_cells[pos].clone())
+                used += need
+                pos += 1
+            }
+            if pos == start_pos && pos + 1 == level.len() {
+                // Single trailing child promoted directly.
+                next_level.push(level[pos])
+                break
+            }
+            let right_child: (u32, i64) = level[pos]
+            let pg: u32 = pool.alloc()
+            pool.write_btree_page(pg, 0x05, batch, .Some(right_child.0))
+            next_level.push((pg, right_child.1))
+            pos += 1
+        }
+        level = move next_level
+    }
+    let root: u32 = level[0].0
+    if force_root is .Some(fr) && root != fr {
+        // Copy root into forced page (unreachable when root check above triggers first).
+        pool.pages[fr.to_u64() - 1] = pool.pages[root.to_u64() - 1].clone()
+        return fr
+    }
+    root
+}
+
+/// SQLite index key ordering: NULL < Int/Float (numeric) < Text (UTF-8 memcmp) < Blob (memcmp).
+priv fn cmp_sqlite_cell(a: Cell, b: Cell) -> std.Ordering {
+    match (a, b) {
+        (.Null, .Null) => .Equal
+        (.Null, _) => .Less
+        (_, .Null) => .Greater
+        (.Int(x), .Int(y)) => x.cmp(y)
+        (.Int(x), .Float(y)) => cmp_f64_sqlite(x.to_f64(), y)
+        (.Float(x), .Int(y)) => cmp_f64_sqlite(x, y.to_f64())
+        (.Float(x), .Float(y)) => cmp_f64_sqlite(x, y)
+        (.Int(_) | .Float(_), _) => .Less
+        (_, .Int(_) | .Float(_)) => .Greater
+        (.Text(x), .Text(y)) => cmp_bytes(std.bytes.of_str(x), std.bytes.of_str(y))
+        (.Text(_), .Blob(_)) => .Less
+        (.Blob(_), .Text(_)) => .Greater
+        (.Blob(x), .Blob(y)) => cmp_bytes(x, y)
+    }
+}
+
+priv fn cmp_f64_sqlite(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn cmp_index_keys(a: Vec<Cell>, b: Vec<Cell>) -> std.Ordering {
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let o: std.Ordering = cmp_sqlite_cell(a[i].clone(), b[i].clone())
+        if o != .Equal { return o }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Encodes one index entry payload (with overflow chain if > index max_local).
+priv fn encode_index_payload(mut pool: PagePool, payload: Vec<u8>) -> Vec<u8> {
+    let max_local: u64 = ((WRITE_PAGE_SIZE - 12) * 64 / 255) - 23
+    let min_local: u64 = ((WRITE_PAGE_SIZE - 12) * 32 / 255) - 23
+    let out: Vec<u8> = []
+    push_sqlite_varint(mut out, payload.len().to_i64())
+    if payload.len() <= max_local {
+        out.push_bytes(payload)
+    } else {
+        let k: u64 = min_local + ((payload.len() - min_local) % (WRITE_PAGE_SIZE - 4))
+        let local_len: u64 = if k <= max_local { k } else { min_local }
+        out.push_bytes(payload[0..local_len])
+        let ov: u32 = pool.write_overflow(payload[local_len..payload.len()])
+        out.push(((ov >> 24) & 0xff).to_u8())
+        out.push(((ov >> 16) & 0xff).to_u8())
+        out.push(((ov >> 8) & 0xff).to_u8())
+        out.push((ov & 0xff).to_u8())
+    }
+    out
+}
+
+/// Builds a SQLite index B-tree (`0x0a` leaves, `0x02` interior nodes) for `tbl` on `key_cols`.
+priv fn build_index_btree(mut pool: PagePool, tbl: SqliteTableData, key_cols: Vec<u64>) -> u32 {
+    if tbl.rows.len() == 0 {
+        let root: u32 = pool.alloc()
+        pool.write_btree_page(root, 0x0a, [], .None)
+        return root
+    }
+    // Extract [key_col_0, ..., rowid] records and sort in SQLite index key order.
+    let entries: Vec<Vec<Cell>> = Vec.with_capacity(tbl.rows.len())
+    for r in tbl.rows {
+        let rec: Vec<Cell> = Vec.with_capacity(key_cols.len() + 1)
+        for ci in key_cols {
+            rec.push(if ci < r.cells.len() { r.cells[ci].clone() } else { .Null })
+        }
+        rec.push(.Int(r.rowid))
+        entries.push(move rec)
+    }
+    entries.sort_by(|a: Vec<Cell>, b: Vec<Cell>| -> std.Ordering { cmp_index_keys(a, b) })
+    let encoded: Vec<Vec<u8>> = [encode_index_payload(mut pool, pack_sqlite_record(e, .None)) for e in entries]
+    let leaf_avail: u64 = WRITE_PAGE_SIZE - 8
+    let total_need: u64 = 0
+    for c in encoded { total_need += c.len() + 2 }
+    if total_need <= leaf_avail {
+        let root: u32 = pool.alloc()
+        pool.write_btree_page(root, 0x0a, encoded, .None)
+        return root
+    }
+    // Split sorted entries into leaf pages separated by promoted divider entries.
+    // `children` has `N` page numbers; `seps` has `N - 1` separator cells between adjacent children.
+    let children: Vec<u32> = []
+    let seps: Vec<Vec<u8>> = []
+    let cur: Vec<Vec<u8>> = []
+    let used: u64 = 0
+    for i in 0..encoded.len() {
+        let need: u64 = encoded[i].len() + 2
+        if cur.len() > 0 && used + need > leaf_avail {
+            if i + 1 < encoded.len() {
+                let pg: u32 = pool.alloc()
+                pool.write_btree_page(pg, 0x0a, cur, .None)
+                children.push(pg)
+                seps.push(encoded[i].clone())
+                cur = []
+                used = 0
+            } else {
+                // Final entry overflows `cur`: promote the previous entry as separator and place final entry on a new leaf.
+                let sep: Vec<u8> = cur[cur.len() - 1].clone()
+                cur.truncate(cur.len() - 1)
+                let pg: u32 = pool.alloc()
+                pool.write_btree_page(pg, 0x0a, cur, .None)
+                children.push(pg)
+                seps.push(move sep)
+                cur = [encoded[i].clone()]
+                used = need
+            }
+        } else {
+            cur.push(encoded[i].clone())
+            used += need
+        }
+    }
+    let last_pg: u32 = pool.alloc()
+    pool.write_btree_page(last_pg, 0x0a, cur, .None)
+    children.push(last_pg)
+
+    // Build 0x02 interior levels bottom-up until a single root holds all children.
+    let int_avail: u64 = WRITE_PAGE_SIZE - 12
+    while children.len() > 1 {
+        let int_cells: Vec<Vec<u8>> = Vec.with_capacity(seps.len())
+        let all_need: u64 = 0
+        for i in 0..seps.len() {
+            let ic: Vec<u8> = Vec.with_capacity(4 + seps[i].len())
+            let ch: u32 = children[i]
+            ic.push(((ch >> 24) & 0xff).to_u8())
+            ic.push(((ch >> 16) & 0xff).to_u8())
+            ic.push(((ch >> 8) & 0xff).to_u8())
+            ic.push((ch & 0xff).to_u8())
+            ic.push_bytes(seps[i])
+            all_need += ic.len() + 2
+            int_cells.push(move ic)
+        }
+        if all_need <= int_avail {
+            let root: u32 = pool.alloc()
+            pool.write_btree_page(root, 0x02, int_cells, .Some(children[children.len() - 1]))
+            return root
+        }
+        let next_children: Vec<u32> = []
+        let next_seps: Vec<Vec<u8>> = []
+        let batch: Vec<Vec<u8>> = []
+        let b_used: u64 = 0
+        for i in 0..seps.len() {
+            let need: u64 = int_cells[i].len() + 2
+            if batch.len() > 0 && b_used + need > int_avail {
+                if i + 1 < seps.len() {
+                    let pg: u32 = pool.alloc()
+                    pool.write_btree_page(pg, 0x02, batch, .Some(children[i]))
+                    next_children.push(pg)
+                    next_seps.push(seps[i].clone())
+                    batch = []
+                    b_used = 0
+                } else {
+                    batch.truncate(batch.len() - 1)
+                    let pg: u32 = pool.alloc()
+                    pool.write_btree_page(pg, 0x02, batch, .Some(children[i - 1]))
+                    next_children.push(pg)
+                    next_seps.push(seps[i - 1].clone())
+                    batch = [int_cells[i].clone()]
+                    b_used = need
+                }
+            } else {
+                batch.push(int_cells[i].clone())
+                b_used += need
+            }
+        }
+        let last_int: u32 = pool.alloc()
+        pool.write_btree_page(last_int, 0x02, batch, .Some(children[children.len() - 1]))
+        next_children.push(last_int)
+        children = move next_children
+        seps = move next_seps
+    }
+    children[0]
+}
+
+/// Serializes `img` into a complete, self-contained SQLite 3 database file (4096-byte pages, UTF-8, legacy journal mode).
+priv fn write_sqlite_image(img: SqliteImage) -> Vec<u8> fails { Bad } {
+    let pool: PagePool = PagePool.new()
+    let tbl_roots: Vec<u32> = Vec.with_capacity(img.tables.len())
+    let tbl_by_name: Map<str, u64> = Map.new()
+    for i in 0..img.tables.len() {
+        tbl_by_name.insert(std.text.lower(img.tables[i].name), i)
+        let root: u32 = build_table_btree(mut pool, img.tables[i].rows, img.tables[i].rowid_col, .None)
+        tbl_roots.push(root)
+    }
+    let idx_roots: Vec<u32> = Vec.with_capacity(img.indexes.len())
+    for ix in img.indexes {
+        let .Some(ti) = tbl_by_name.lookup(std.text.lower(ix.tbl_name)) else {
+            fail corrupt("SQLite index ${ix.name} references missing table ${ix.tbl_name}")
+        }
+        let root: u32 = build_index_btree(mut pool, img.tables[ti], ix.key_cols)
+        idx_roots.push(root)
+    }
+    // Assemble sqlite_schema rows in original order.
+    let schema_rows: Vec<SqliteRow> = Vec.with_capacity(img.items.len())
+    let rid: i64 = 1
+    for item in img.items {
+        let cells: Vec<Cell> = match item {
+            .Table(ti) => [
+                .Text("table"),
+                .Text(img.tables[ti].name.clone()),
+                .Text(img.tables[ti].name.clone()),
+                .Int(tbl_roots[ti].to_i64()),
+                .Text(img.tables[ti].ddl.clone()),
+            ]
+            .Index(ii) => [
+                .Text("index"),
+                .Text(img.indexes[ii].name.clone()),
+                .Text(img.indexes[ii].tbl_name.clone()),
+                .Int(idx_roots[ii].to_i64()),
+                if img.indexes[ii].sql is .Some(s) { .Text(s.clone()) } else { .Null },
+            ]
+            .Other(c) => c.clone()
+        }
+        schema_rows.push(SqliteRow { rowid: rid, cells: move cells })
+        rid += 1
+    }
+    let _ = build_table_btree(mut pool, schema_rows, .None, .Some(1))
+    // Write 100-byte SQLite 3 database header at offset 0 of page 1.
+    let total_pages: u32 = pool.pages.len().to_u32()
+    let next_change: u32 = img.change_counter + 1
+    let next_cookie: u32 = img.schema_cookie + 1
+    for i in 0..16u64 { pool.pages[0][i] = SQLITE_MAGIC[i] }
+    put_be16(mut pool.pages[0], 16, WRITE_PAGE_SIZE)
+    pool.pages[0][18] = 1 // write version: legacy
+    pool.pages[0][19] = 1 // read version: legacy
+    pool.pages[0][20] = 0 // reserved bytes per page
+    pool.pages[0][21] = 64 // max embedded payload fraction
+    pool.pages[0][22] = 32 // min embedded payload fraction
+    pool.pages[0][23] = 32 // leaf payload fraction
+    put_be32(mut pool.pages[0], 24, next_change)
+    put_be32(mut pool.pages[0], 28, total_pages)
+    put_be32(mut pool.pages[0], 32, 0) // first freelist trunk
+    put_be32(mut pool.pages[0], 36, 0) // freelist count
+    put_be32(mut pool.pages[0], 40, next_cookie)
+    put_be32(mut pool.pages[0], 44, 4) // schema format 4
+    put_be32(mut pool.pages[0], 48, 0)
+    put_be32(mut pool.pages[0], 52, 0)
+    put_be32(mut pool.pages[0], 56, 1) // UTF-8
+    put_be32(mut pool.pages[0], 60, 0)
+    put_be32(mut pool.pages[0], 64, 0)
+    put_be32(mut pool.pages[0], 68, 0)
+    for i in 72..92u64 { pool.pages[0][i] = 0 }
+    put_be32(mut pool.pages[0], 92, next_change) // version-valid-for
+    put_be32(mut pool.pages[0], 96, 3_046_000) // SQLite version 3.46.0
+    let out: Vec<u8> = Vec.with_capacity(pool.pages.len() * WRITE_PAGE_SIZE)
+    for p in pool.pages { out.push_bytes(p) }
+    out
+}
+
+// ---- DuckLake 1.1 SQLite catalog bootstrap ----
+
+/// Table definitions for a new DuckLake 1.1 SQLite catalog (matching DuckDB 2.0.1).
+priv const DUCKLAKE_V11_TABLES: [(str, str, Option<u64>); 26] = [
+    ("ducklake_metadata", "CREATE TABLE ducklake_metadata(\"key\" VARCHAR NOT NULL, \"value\" VARCHAR NOT NULL, \"scope\" VARCHAR, scope_id BIGINT)", .None),
+    ("ducklake_snapshot", "CREATE TABLE ducklake_snapshot(snapshot_id BIGINT PRIMARY KEY, snapshot_time VARCHAR, schema_version BIGINT, next_catalog_id BIGINT, next_file_id BIGINT)", .Some(0)),
+    ("ducklake_snapshot_changes", "CREATE TABLE ducklake_snapshot_changes(snapshot_id BIGINT PRIMARY KEY, changes_made VARCHAR, author VARCHAR, commit_message VARCHAR, commit_extra_info VARCHAR)", .Some(0)),
+    ("ducklake_schema", "CREATE TABLE ducklake_schema(schema_id BIGINT PRIMARY KEY, schema_uuid VARCHAR, begin_snapshot BIGINT, end_snapshot BIGINT, schema_name VARCHAR, path VARCHAR, path_is_relative BIGINT, parent_schema_id BIGINT)", .Some(0)),
+    ("ducklake_table", "CREATE TABLE ducklake_table(table_id BIGINT, table_uuid VARCHAR, begin_snapshot BIGINT, end_snapshot BIGINT, schema_id BIGINT, table_name VARCHAR, path VARCHAR, path_is_relative BIGINT)", .None),
+    ("ducklake_view", "CREATE TABLE ducklake_view(view_id BIGINT, view_uuid VARCHAR, begin_snapshot BIGINT, end_snapshot BIGINT, schema_id BIGINT, view_name VARCHAR, dialect VARCHAR, \"sql\" VARCHAR, column_aliases VARCHAR)", .None),
+    ("ducklake_tag", "CREATE TABLE ducklake_tag(object_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, \"key\" VARCHAR, \"value\" VARCHAR)", .None),
+    ("ducklake_column_tag", "CREATE TABLE ducklake_column_tag(table_id BIGINT, column_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, \"key\" VARCHAR, \"value\" VARCHAR)", .None),
+    ("ducklake_data_file", "CREATE TABLE ducklake_data_file(data_file_id BIGINT PRIMARY KEY, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, file_order BIGINT, path VARCHAR, path_is_relative BIGINT, file_format VARCHAR, record_count BIGINT, file_size_bytes BIGINT, footer_size BIGINT, row_id_start BIGINT, partition_id BIGINT, encryption_key VARCHAR, mapping_id BIGINT, partial_max BIGINT, row_group_count BIGINT)", .Some(0)),
+    ("ducklake_file_column_stats", "CREATE TABLE ducklake_file_column_stats(data_file_id BIGINT, table_id BIGINT, column_id BIGINT, column_size_bytes BIGINT, value_count BIGINT, null_count BIGINT, min_value VARCHAR, max_value VARCHAR, contains_nan BIGINT, extra_stats VARCHAR, min_is_exact BIGINT, max_is_exact BIGINT)", .None),
+    ("ducklake_file_variant_stats", "CREATE TABLE ducklake_file_variant_stats(data_file_id BIGINT, table_id BIGINT, column_id BIGINT, variant_path VARCHAR, shredded_type VARCHAR, column_size_bytes BIGINT, value_count BIGINT, null_count BIGINT, min_value VARCHAR, max_value VARCHAR, contains_nan BIGINT, extra_stats VARCHAR)", .None),
+    ("ducklake_delete_file", "CREATE TABLE ducklake_delete_file(delete_file_id BIGINT PRIMARY KEY, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, data_file_id BIGINT, path VARCHAR, path_is_relative BIGINT, format VARCHAR, delete_count BIGINT, file_size_bytes BIGINT, footer_size BIGINT, encryption_key VARCHAR, partial_max BIGINT, row_group_count BIGINT)", .Some(0)),
+    ("ducklake_column", "CREATE TABLE ducklake_column(column_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, table_id BIGINT, column_order BIGINT, column_name VARCHAR, column_type VARCHAR, initial_default VARCHAR, default_value VARCHAR, nulls_allowed BIGINT, parent_column BIGINT, default_value_type VARCHAR, default_value_dialect VARCHAR)", .None),
+    ("ducklake_table_stats", "CREATE TABLE ducklake_table_stats(table_id BIGINT, record_count BIGINT, next_row_id BIGINT, file_size_bytes BIGINT)", .None),
+    ("ducklake_table_column_stats", "CREATE TABLE ducklake_table_column_stats(table_id BIGINT, column_id BIGINT, contains_null BIGINT, contains_nan BIGINT, min_value VARCHAR, max_value VARCHAR, extra_stats VARCHAR, min_is_exact BIGINT, max_is_exact BIGINT)", .None),
+    ("ducklake_partition_info", "CREATE TABLE ducklake_partition_info(partition_id BIGINT, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)", .None),
+    ("ducklake_partition_column", "CREATE TABLE ducklake_partition_column(partition_id BIGINT, table_id BIGINT, partition_key_index BIGINT, column_id BIGINT, \"transform\" VARCHAR)", .None),
+    ("ducklake_file_partition_value", "CREATE TABLE ducklake_file_partition_value(data_file_id BIGINT, table_id BIGINT, partition_key_index BIGINT, partition_value VARCHAR)", .None),
+    ("ducklake_files_scheduled_for_deletion", "CREATE TABLE ducklake_files_scheduled_for_deletion(data_file_id BIGINT, path VARCHAR, path_is_relative BIGINT, schedule_start VARCHAR)", .None),
+    ("ducklake_inlined_data_tables", "CREATE TABLE ducklake_inlined_data_tables(table_id BIGINT, table_name VARCHAR, schema_version BIGINT)", .None),
+    ("ducklake_column_mapping", "CREATE TABLE ducklake_column_mapping(mapping_id BIGINT, table_id BIGINT, \"type\" VARCHAR)", .None),
+    ("ducklake_name_mapping", "CREATE TABLE ducklake_name_mapping(mapping_id BIGINT, column_id BIGINT, source_name VARCHAR, target_field_id BIGINT, parent_column BIGINT, is_partition BIGINT)", .None),
+    ("ducklake_schema_versions", "CREATE TABLE ducklake_schema_versions(begin_snapshot BIGINT, schema_version BIGINT, table_id BIGINT)", .None),
+    ("ducklake_macro", "CREATE TABLE ducklake_macro(schema_id BIGINT, macro_id BIGINT, macro_name VARCHAR, begin_snapshot BIGINT, end_snapshot BIGINT)", .None),
+    ("ducklake_macro_impl", "CREATE TABLE ducklake_macro_impl(macro_id BIGINT, impl_id BIGINT, dialect VARCHAR, \"sql\" VARCHAR, \"type\" VARCHAR)", .None),
+    ("ducklake_macro_parameters", "CREATE TABLE ducklake_macro_parameters(macro_id BIGINT, impl_id BIGINT, column_id BIGINT, parameter_name VARCHAR, parameter_type VARCHAR, default_value VARCHAR, default_value_type VARCHAR)", .None),
+]
+
+/// Additional DuckLake 1.1 tables (sort metadata and view column tags).
+priv const DUCKLAKE_V11_EXTRA_TABLES: [(str, str); 3] = [
+    ("ducklake_sort_info", "CREATE TABLE ducklake_sort_info(sort_id BIGINT, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)"),
+    ("ducklake_sort_expression", "CREATE TABLE ducklake_sort_expression(sort_id BIGINT, table_id BIGINT, sort_key_index BIGINT, expression VARCHAR, dialect VARCHAR, sort_direction VARCHAR, null_order VARCHAR)"),
+    ("ducklake_view_column_tag", "CREATE TABLE ducklake_view_column_tag(view_id BIGINT, column_name VARCHAR, begin_snapshot BIGINT, end_snapshot BIGINT, \"key\" VARCHAR, \"value\" VARCHAR)"),
+]
+
+/// Creates a fresh DuckLake 1.1 SQLite catalog image initialized at snapshot 0 with schema `main`.
+priv fn init_ducklake_sqlite(data_path: str, encrypted: bool, now_ts: str, main_uuid: str) -> SqliteImage fails { Bad } {
+    let norm_path: str = if data_path.ends_with("/") { data_path.clone() } else { "$data_path/" }
+    let img = SqliteImage { change_counter: 0, schema_cookie: 0, tables: [], indexes: [], items: [] }
+    for (name, ddl, pk_col) in DUCKLAKE_V11_TABLES {
+        let (cols, rowid_col) = parse_create_table_columns(ddl)
+        let ti: u64 = img.tables.len()
+        img.tables.push(SqliteTableData { name: name.clone(), ddl: ddl.clone(), columns: move cols, rowid_col: rowid_col, rows: [] })
+        img.items.push(.Table(ti))
+        if pk_col is .Some(kc) {
+            let ii: u64 = img.indexes.len()
+            img.indexes.push(SqliteIndexDef {
+                name: "sqlite_autoindex_${name}_1",
+                tbl_name: name.clone(),
+                sql: .None,
+                key_cols: [kc],
+            })
+            img.items.push(.Index(ii))
+        }
+    }
+    for (name, ddl) in DUCKLAKE_V11_EXTRA_TABLES {
+        let (cols, rowid_col) = parse_create_table_columns(ddl)
+        let ti: u64 = img.tables.len()
+        img.tables.push(SqliteTableData { name: name.clone(), ddl: ddl.clone(), columns: move cols, rowid_col: rowid_col, rows: [] })
+        img.items.push(.Table(ti))
+    }
+    sqlite_insert_row(mut img, "ducklake_metadata", [.Text("version"), .Text("1.1"), .Null, .Null])?
+    sqlite_insert_row(mut img, "ducklake_metadata", [.Text("created_by"), .Text("iceblood"), .Null, .Null])?
+    sqlite_insert_row(mut img, "ducklake_metadata", [.Text("data_path"), .Text(norm_path), .Null, .Null])?
+    sqlite_insert_row(mut img, "ducklake_metadata", [.Text("encrypted"), .Text(if encrypted { "true" } else { "false" }), .Null, .Null])?
+    sqlite_insert_row(mut img, "ducklake_snapshot", [.Int(0), .Text(now_ts.clone()), .Int(0), .Int(1), .Int(0)])?
+    sqlite_insert_row(mut img, "ducklake_snapshot_changes", [.Int(0), .Text("created_schema:\"main\""), .Null, .Null, .Null])?
+    sqlite_insert_row(mut img, "ducklake_schema", [.Int(0), .Text(main_uuid.clone()), .Int(0), .Null, .Text("main"), .Text("main/"), .Int(1), .Null])?
+    img
+}

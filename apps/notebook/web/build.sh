@@ -1,28 +1,32 @@
 #!/bin/bash
 # build.sh DIR: puts the notebook for browsers into DIR, as static files for any web server: the page, the window and the engine as
 # WebAssembly modules, and a notebook that queries a public Iceberg table. Nothing of it belongs in the repository.
-#
-# Blood 0.0.22 has to be installed beside the pinned version, which can't build either module.
+# Set ICEBLOOD_WASM to reuse an engine module from tests/wasm/all.sh.
 set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: $0 DIR" >&2; exit 2; }
 repo=$(cd "$(dirname "$0")/../../.." && pwd); web=$repo/apps/notebook/web
 mkdir -p "$1"; out=$(cd "$1" && pwd)
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+if [ -z "${ICEBLOOD_WASM:-}" ]; then
+  "$repo/tests/wasm/all.sh" --no-check
+  ICEBLOOD_WASM="$repo/apps/web/js/iceblood.wasm"
+fi
 
-"$repo/tests/wasm/all.sh" --no-check
-
-# The window has a workspace of its own, as in ../build.sh. The lock file names the compiler's release, so it is made anew.
+# The browser and desktop windows have the same dependencies. Use a separate workspace for the browser entry point.
+work=$repo/target/notebook-web
+rm -rf "$work/window/apps" "$work/window/pkg"
 mkdir -p "$work/window/apps/notebook" "$work/window/pkg"
 cp "$repo"/apps/notebook/*.blood "$work/window/apps/notebook/"
 cp "$web"/*.blood "$work/window/apps/notebook/"   # with a package.blood of its own
 for p in arrow json lz4 notebook sequence sql trace; do cp -R "$repo/pkg/$p" "$work/window/pkg/"; done
-sed 's/toolchain: .*/toolchain: "0.0.22"/' "$repo/apps/notebook/workspace/workspace.blood" > "$work/window/workspace.blood"
+cp "$repo"/apps/notebook/workspace/{workspace.blood,package.lock} "$work/window/"
 (
-  cd "$work/window"; export BLOOD_TOOLCHAIN=0.0.22
-  blood pkg update
+  cd "$work/window"
+  unset BLOOD_DB
+  blood pkg fetch
   blood build apps/notebook --release --emit cdylib --target wasm32-unknown-unknown -o "$work/window.wasm"
 )
 
 cp "$web"/js/* "$repo"/apps/web/js/{errors,host,session}.js "$web/nyc taxi.sql" "$web/sample.json" "$out/"
-mv "$repo/apps/web/js/iceblood.wasm" "$work/window.wasm" "$out/"
+cp "$ICEBLOOD_WASM" "$out/iceblood.wasm"
+mv "$work/window.wasm" "$out/"
 chmod 644 "$out"/*

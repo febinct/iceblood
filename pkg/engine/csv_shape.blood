@@ -183,19 +183,18 @@ priv fn CsvTyping.fits(y: CsvTyping, s: str, t: CsvType) -> bool {
         .Day => if y.date.now.len() > 0 { exec.moment_fits(s, y.date.now) } else { b.len() > 5 && (scan.plain_day(b) is .Some(_) && b.len() == 10 || exec.parse_date(s) is .Some(_)) },
         .Moment => {
             if y.time.now.len() > 0 { return exec.moment_fits(s, y.time.now) }
-            b.len() > 5 && (scan.plain_moment(b) is .Some(_) || !has_ending(s) && exec.parse_timestamp(s, false) is .Some(_))
+            b.len() > 5 && (scan.plain_moment(b) is .Some(_) || exec.parse_plain_timestamp(without_utc(s)) is .Some(_))
         }
         .Zoned => b.len() > 5 && (exec.parse_timestamp(s, true) is .Some(_) || exec.names_zone(s)),
         _ => y.number_fits(s, t),
     }
 }
 
-/// Whether anything follows the time of day of `s`: an offset, a zone's name, or a word such as `PM`.
-priv fn has_ending(s: str) -> bool {
-    if has_offset(s) { return true }
-    let t: str = s.trim().clone()
-    let last: u8 = if t.len() > 0 { t.byte(t.len() - 1) } else { 0 }
-    (last | 32) >= 'a' && (last | 32) <= 'z'
+/// `s` without ` UTC` behind its time of day. DuckDB takes that for no zone in a file, though it does keep the text of a partition's name.
+priv fn without_utc(s: str) -> str {
+    let t: str = s.trim()
+    if t.len() < 5 || !t.contains(":") || !std.text.ends_with(std.text.lower(t), " utc") || t.byte(t.len() - 5) == ' ' { return s.clone() }
+    t[0..t.len() - 4].clone()
 }
 
 priv fn CsvTyping.number_fits(y: CsvTyping, given: str, t: CsvType) -> bool {
@@ -406,7 +405,7 @@ priv fn look_at_csv(url: str, b: [u8], whole: bool, o: CsvTold) -> Option<CsvLoo
         }
         // A header that nothing is asked of may have any number of values.
         if !o.look && o.header == .Some(true) { t.reader.form.kept = true }
-        let (fault, short) = t.read(url, b, whole)
+        let (fault, short) = t.read(url, b, whole, if o.look { csv.CHUNK } else { TOLD_ROWS })
         if short { return .None }
         if fault is .Some(e) {
             if bad is .None { bad = .Some(e.clone()) }
@@ -426,12 +425,12 @@ priv fn look_at_csv(url: str, b: [u8], whole: bool, o: CsvTold) -> Option<CsvLoo
     // What the later rows say about the types. A row that is wrong is left to the scan.
     let head: Vec<Option<str>> = if t.seen.rows > 0 { [t.seen.get(0, c) for c in 0..t.seen.width] } else { [] }
     let (rows, second): (u64, u64) = (t.seen.rows, t.second)
-    let chunks: u64 = g.chunks
+    let chunks: u64 = if o.look { g.chunks } else { 1 }
     let i: u64 = 1
     let width: u64 = t.fit.columns
     while i < chunks && !t.done {
         t.seen = CsvRowsSeen { width: width }
-        let (fault, short) = t.read(url, b, whole)
+        let (fault, short) = t.read(url, b, whole, csv.CHUNK)
         if short { return .None }
         if t.seen.rows == 0 { break }
         rows += t.seen.rows
@@ -454,9 +453,12 @@ priv fn look_at_csv(url: str, b: [u8], whole: bool, o: CsvTold) -> Option<CsvLoo
     .Some(move out)
 }
 
-/// Reads up to a chunk of rows: what is wrong with the last, and whether there have to be more bytes.
-priv fn CsvTrial.read(mut t: CsvTrial, url: str, b: [u8], whole: bool) -> (Option<scan.ScanError>, bool) {
-    while t.seen.rows < csv.CHUNK {
+/// The rows that are looked at if the options say all there is to know: a header, and one after it.
+priv const TOLD_ROWS: u64 = 2
+
+/// Reads up to `most` rows: what is wrong with the last, and whether there have to be more bytes.
+priv fn CsvTrial.read(mut t: CsvTrial, url: str, b: [u8], whole: bool, most: u64) -> (Option<scan.ScanError>, bool) {
+    while t.seen.rows < most {
         match t.reader.next(b, whole) {
             .Row => {
                 // A row that isn't UTF-8 is left out with the other bad ones.
@@ -465,6 +467,7 @@ priv fn CsvTrial.read(mut t: CsvTrial, url: str, b: [u8], whole: bool) -> (Optio
                 if t.second == t.start { t.second = t.reader.rows.at }
                 t.reader.form.kept = false
             }
+            .Other => {}
             .Bad(fault) => return (.Some(scan.csv_error(url, b, b, t.reader.start, false, fault.show(t.fit.columns))), false),
             .Short => return (.None, true),
             .End => { t.done = true; break }
@@ -480,8 +483,11 @@ priv fn CsvTold.has_header(o: CsvTold, head: Vec<Option<str>>, types: Vec<CsvTyp
     let want: Vec<Option<CsvType>> = [.Some(t) for t in types]
     if o.columns.len() > 0 {
         if head.len() < o.columns.len() { return false }
-        if head[..o.names.len()].any(|v: Option<str>| -> bool { v is .None }) { return false }
-        let same: bool = for i in 0..o.names.len() { if !std.text.eq_ignore_ascii_case(head[i] ?? "", o.names[i]) { break false } } else { true }
+        // An empty name only says no before one that differs from the name given: DuckDB stops at the first of either.
+        let same: bool = for i in 0..o.names.len() {
+            let .Some(v) = head[i] else { return false }
+            if !std.text.eq_ignore_ascii_case(v, o.names[i]) { break false }
+        } else { true }
         if same { return true }
         want = o.columns.clone()
     } else if !head.any(|v: Option<str>| -> bool { v is .Some(_) }) { return true }
@@ -528,11 +534,11 @@ priv fn header_names(head: Vec<Option<str>>, normal: bool) -> Vec<str> {
         let name: str = head[i].clone() ?? ""
         if name.len() == 0 || !normal && name.trim().len() == 0 { name = column_name(head.len(), i) }
         name = if normal { normal_name(name) } else { exec.trim_spaces(name) }
-        while seen.lookup(std.text.lower(name)) is .Some(n) {
-            seen.insert(std.text.lower(name), n + 1)
+        while seen.lookup(name_key(name)) is .Some(n) {
+            seen.insert(name_key(name), n + 1)
             name = "${name}_${n + 1}"
         }
-        seen.insert(std.text.lower(name), 0)
+        seen.insert(name_key(name), 0)
         out.push(name)
     }
     out

@@ -336,6 +336,8 @@ duck = duckdb.connect(config={'threads': 1})
 known, contents = {None: None}, {}
 # By the names of tables in DuckDB: the defaults of their columns, and their triggers with their numbers.
 defaults, fires = {}, {}
+# By the same names: the field ids of their columns.
+ids = {}
 
 
 def table_at(place):
@@ -345,6 +347,7 @@ def table_at(place):
     keep(name, t.scan().to_arrow())
     has = {int(k.rsplit('.', 1)[1]): int(v) for k, v in t.properties.items() if k.startswith('iceblood.default-sql.')}
     defaults[name] = {f.name: has.get(f.field_id, f.write_default) for f in t.schema().fields if has.get(f.field_id, f.write_default) is not None}
+    ids[name] = {f.name: f.field_id for f in t.schema().fields}
     fires[name] = {k.rsplit('.', 1)[1]: int(re.search(r'tag, (\d+) from z', v)[1]) for k, v in t.properties.items() if k.startswith('iceblood.trigger.')}
     known[place] = name
     return name
@@ -484,19 +487,23 @@ def run(text, tables):
 
 
 def seconds(before, start, end, touched):
-    """The defaults and triggers that the touched tables had at other moments than `before`, as dicts of tables' names."""
-    each = [[before.tables[t]] + [n for n in moments(t, start, end) if n and before.tables[t] and (defaults[n], fires[n]) != (defaults[before.tables[t]], fires[before.tables[t]])] if t in touched else [None] for t in TABLES]
+    """The defaults and triggers that the touched tables had at other moments than `before`, as dicts of pairs of tables' names. A change looks for
+    triggers once, before it reads, but for defaults each time that it tries to commit, so the two may be of different moments."""
+    def other(t, of): return [n for n in moments(t, start, end) if n and of[n] != of[before.tables[t]]]
+    each = [list(itertools.product(*([now, *other(t, of)] for of in (defaults, fires)))) if (now := before.tables[t]) and t in touched else [None] for t in TABLES]
     return [dict(zip(TABLES, ns)) for ns in itertools.product(*each)][1:]
 
 
 def ruled(tables, rules=None):
-    """Gives the copies of tables the defaults and triggers that the tables `rules` have, for columns that those have too."""
+    """Gives the copies of tables the defaults and triggers that the pairs of tables in `rules` have, or their own, for columns that those have too.
+    A column that was renamed meanwhile is still the same."""
     for t, name in tables.items():
-        at = (rules or tables).get(t)
-        if t not in TABLES or not name or not at: continue
-        fires[f'now_{t}'] = dict(fires[at])
+        if t not in TABLES or not name: continue
+        at, fired = rules and rules.get(t) or (name, name)
+        fires[f'now_{t}'] = dict(fires[fired])
+        had = {i: c for c, i in ids[at].items()}
         for c in contents[name][0]:
-            if c in contents[at][0]: duck.execute(f'alter table now_{t} alter {c} ' + (f'set default {defaults[at][c]}' if c in defaults[at] else 'drop default'))
+            if was := had.get(ids[name][c]): duck.execute(f'alter table now_{t} alter {c} ' + (f'set default {defaults[at][was]}' if was in defaults[at] else 'drop default'))
 
 
 def copies(tables, rules=None):
@@ -558,6 +565,30 @@ def makes(turn, before, state):
     return False
 
 
+def again(turn, before, state):
+    """Whether a DROP TRIGGER made this commit, which changes nothing, as another client dropped that trigger or replaced its table while it ran. A catalog
+    takes the removal of a property that is gone, and Iceberg has no requirement that a property is there, so both are told that it's done."""
+    m = re.fullmatch(r'drop trigger (\w+) on \{(\w)\}', turn[0].text)
+    if not m or len(turn) > 1 or state.what[1:] != ['remove-properties'] or state.changed != {m[2]} or not state.tables[m[2]] or not before.tables[m[2]]: return False
+    return whole(state.tables[m[2]]) == whole(before.tables[m[2]]) and any(n and m[1] in fires[n] for n in moments(m[2], turn[0].start, state.sure))
+
+
+def too_late(turn, before, state):
+    """Whether a default was set or dropped here for a column that another client dropped meanwhile. In format 2 it is a property under the column's
+    number, which needs no schema to be the current one, so the commit may follow the one that dropped the column, and changes nothing."""
+    m = re.fullmatch(r'alter table \{(\w)\} alter column (\w+) (?:set default \d+|drop default)', turn[0].text)
+    if not m or len(turn) > 1 or state.changed != {m[1]} or not state.tables[m[1]] or not before.tables[m[1]]: return False
+    if state.what[1:] not in ([], ['set-properties'], ['remove-properties']) or whole(state.tables[m[1]]) != whole(before.tables[m[1]]): return False
+    return m[2] not in whole(state.tables[m[1]])[0][0] and any(n and m[2] in whole(n)[0][0] for n in moments(m[1], turn[0].start, state.sure))
+
+
+def once_more(turn, before, state):
+    """Whether a CREATE OR REPLACE TRIGGER that has its commit made this one, too. If the answer to the first was lost and another client replaced
+    the trigger meanwhile, the table doesn't tell that it was made, so it is asked for again. Iceberg can't require what a property is."""
+    if len(turn) > 1 or not turn.made or turn.how not in ('ok', 'unknown') or not turn[0].text.startswith('create or replace trigger') or state.what[1:] != ['set-properties']: return False
+    return turn.start <= state.sure and state.first <= turn.end + LATE * (turn.how == 'unknown') and makes(turn, before, state)
+
+
 # Each commit belongs to one statement or transaction. Those whose number is new in the table come first.
 turns = []
 for w in writes:
@@ -584,8 +615,11 @@ for s in states:
     if s.changed == {'w'}:
         text = f"create or replace view {{w}} as {body(s.tables['w'])}" if s.tables['w'] else 'drop view {w}'
         by = next((t for t in sorted(could, key=lambda t: t.how != 'ok') if t[0].text == text), None)
+    # A compaction would do for a commit that changes nothing as well, but only this one lacks its commit then.
+    elif twice := next((t for t in order if again(t, before, s) or too_late(t, before, s)), None): by = twice
     else: by = next((t for t in order if any(not x.text.startswith('select') for x in t) and makes(t, before, s)), None)
     if by: by.made.append(s)
+    elif any(once_more(t, before, s) for t in turns): pass
     else:
         def lines(t): return '\n        '.join(f'{x.text}  [{x.how} {x.error}]' for x in t)
         diff = {t: (contents.get(before.tables[t], ([], []))[0], contents.get(s.tables[t], ([], []))[0], [str(k) + (' +' if d > 0 else ' -') for c in [collections.Counter(contents.get(s.tables[t], ([], []))[1])] for e in [collections.Counter(contents.get(before.tables[t], ([], []))[1])] for k in c | e for d in [c[k] - e[k]] if d][:12]) for t in s.changed}
@@ -652,8 +686,8 @@ for t in turns:
     changes = [x for x in t if not x.text.startswith('select')]
     what = '\n        '.join(shown(x) for x in t) + f'\n      ended {t.how} {t.error}'
     if len(t.made) > 1 and not t[0].text.startswith('call '): wrong(f'made twice: {what}')
-    # An expiry can find the table dropped once it is made, as it removes files afterwards, and a cancelled call keeps what it had committed.
-    if t.made and t.how not in ('ok', 'unknown') and not (t.how == '42P01' and t[0].text.startswith('call system.expire') or t.how == '57014' and t[0].text.startswith('call ')): wrong(f'failed, but its commit is there: {what} {t.made[0].what}')
+    # A cancelled call keeps what it had committed.
+    if t.made and t.how not in ('ok', 'unknown') and not (t.how == '57014' and t[0].text.startswith('call ')): wrong(f'failed, but its commit is there: {what} {t.made[0].what}')
     single = len(t) == 1 and '; ' not in t[0].text and t.how != 'rolled back'
     if t.how == 'ok' and not t.made and changes and not t[0].text.startswith('call ') and single and not without(t): wrong(f'succeeded, but there is no commit: {what}')
     if single and t.how[:2] in ('42', '0A') and not t[0].text.startswith('call ') and not without(t): wrong(f'refused without a reason: {what}')

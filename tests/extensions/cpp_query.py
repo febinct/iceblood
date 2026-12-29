@@ -25,7 +25,7 @@ def checks(binary, bridge, library):
         "create macro loaded_macro() as 3", "attach ':memory:' as aux",
         "create macro aux.main.loaded_macro() as 4", "use aux",
         "select cpp_macro('() AS (5)') as id",
-        "select main.loaded_macro() as id, aux.main.loaded_macro() as other",
+        "select iceberg.main.loaded_macro() as id, aux.main.loaded_macro() as other",
     ], [(3, 4)], error="catalog is read-only")
     script(binary, plugin, [
         "create macro loaded_macro() as 3",

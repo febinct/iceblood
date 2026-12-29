@@ -11,9 +11,10 @@ priv const READ_TOO: [str; 18] = [
 /// How the refusal of an option that would write several files starts.
 priv const ONE_FILE: str = "EXPORT DATABASE writes one file for each table, so it has no option "
 
-/// Writes the current database, called `of` if it is named, into directory `to`.
-priv fn export_database(j: Job, of: str, to: str, options: Vec<sql.CopyOption>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+/// Writes the current database, called `of` if it is named, into directory `named`.
+priv fn export_database(j: Job, of: str, named: str, options: Vec<sql.CopyOption>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
     may_open(lake)?
+    let to: str = lake.lockdown.at_home(named)
     check_external_path(lake, to)?
     if of.len() > 0 && !std.text.eq_ignore_ascii_case(of, lake.database()) { fail said("EXPORT DATABASE writes the current database, ${lake.database()}, and not $of: USE it first") }
     // All tables are read as they are at one time.
@@ -38,19 +39,32 @@ priv fn export_all(j: Job, to: str, given: Vec<sql.CopyOption>, mut lake: Lake, 
     let views: Vec<Relation> = views_ordered([r.clone() for r in all if r.kind == "VIEW"])?
     let make: Vec<str> = []
     for s in all_spaces([], mut lake, pool)? { make.push("CREATE SCHEMA IF NOT EXISTS ${std.text.join([quoted_name(p) for p in s], ".")};") }
+    lake.learn_all(pool)?
     for s in lake.kept.sequences { make.append_cloned(sequence_made(s)) }
     for (name, typ) in lake.kept.types { make.push("CREATE TYPE ${name_made(name)} AS ${typ.written()};") }
     for r in tables {
         make.push(relation_made(r))
         make.append_cloned(indexes_made(r))
     }
-    for m in lake.kept.macros { make.push("CREATE MACRO ${name_made(m.name)}${m.text};") }
+    let db_low: str = std.text.lower(lake.database())
+    for m in lake.kept.macros {
+        if m.database.len() > 0 && !std.text.eq_ignore_ascii_case(m.database, lake.database()) { continue }
+        let full: str = if m.schema != "main" { "${m.schema}.${m.name}" } else { m.name.clone() }
+        make.push("CREATE MACRO ${name_made(full)}${m.text};")
+    }
     for r in views { make.push(relation_made(r)) }
     for r in tables { make.append_cloned(comments_made(r)) }
     for r in views { make.append_cloned(comments_made(r)) }
     for n in lake.kept.notes {
         let kind: str = match n.kind { .Sequence => "SEQUENCE", .Type => "TYPE", .Macro => "MACRO", .TableMacro => "MACRO TABLE" }
-        make.push("COMMENT ON $kind ${name_made(n.name)} IS '${n.text.replace("'", "''")}';")
+        let target: str = n.name.clone()
+        if n.kind is .Macro | .TableMacro {
+            let prefix: str = "$db_low."
+            if !target.starts_with(prefix) { continue }
+            target = target[prefix.len()..].clone()
+            if target.starts_with("main.") { target = target[5..].clone() }
+        }
+        make.push("COMMENT ON $kind ${name_made(target)} IS '${n.text.replace("'", "''")}';")
     }
 
     let load: Vec<str> = []
@@ -172,8 +186,8 @@ priv fn options_back(r: Relation, options: Vec<sql.CopyOption>) -> Vec<str> {
 /// Carries out the statements in `schema.sql` and `load.sql` of directory `from`.
 priv fn import_database(j: Job, from: str, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
     may_open(lake)?
-    check_external_path(lake, from)?
-    let dir: str = from.clone()
+    let dir: str = lake.lockdown.at_home(from)
+    check_external_path(lake, dir)?
     while dir.len() > 1 && dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
     let root: str = if objstore.is_local(dir) { objstore.slashed(dir) } else { objstore.typed(dir) }
     let schema: str = read_statements("$root/schema.sql", pool)?
@@ -209,12 +223,13 @@ priv fn in_step(file: str, s: str, e: Error) -> Error {
 
 priv fn import_one(j: Job, text: str, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
     let (s, _) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
-    if s is .Import { .. } | .Export { .. } | .Begin { .. } | .Commit | .Rollback { fail said("this statement can't be part of an import") }
+    if s is .Import { .. } | .Export { .. } | .Begin { .. } | .Commit | .Rollback | .DoBlock { .. } { fail said("this statement can't be part of an import") }
     import_statement(j, s, text, mut lake, pool)?
 }
 
 /// Carries out `given`, whose text is `text`.
 priv fn import_statement(j: Job, given: sql.Statement, text: str, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    lake.forget_numbers()
     let s: sql.Statement = given.clone()
     // Defaults need a newer format than tables have by default.
     if s is .CreateTable { make } && make.columns.any(|c: sql.ColumnDef| -> bool { c.initial.len() > 0 }) && given_prop(make.options, VERSION_KEY) is .None && given_prop(make.options, "format_version") is .None {

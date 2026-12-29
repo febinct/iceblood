@@ -24,7 +24,7 @@ pub enum ZoneCall {
     InVariant
 }
 
-/// The last number of [[ZoneCall.Series]] is 1 if the end is part of the list, and twice this for each month and 2 for each day of a step.
+/// The last number of [[ZoneCall.Series]] has 1 if the end is part of the list, 2 if a step of 0 fails, and 4 times [[STEP_MONTH]] for each month and 4 for each day of a step.
 pub const STEP_MONTH: i64 = 17_179_869_184
 
 /// The zones used lately.
@@ -53,6 +53,8 @@ priv fn KeptZones.slot(k: KeptZones, name: [u8]) -> u64 {
 }
 
 /// Makes `last` the place of the zone called `name`, if there is one.
+priv fn seek_zone(mut k: KeptZones, name: [u8]) -> bool { k.seek(name) }
+
 priv fn KeptZones.seek(mut k: KeptZones, name: [u8]) -> bool {
     if k.last < k.called.len() && std.bytes.of_str(k.called[k.last]) == name { return true }
     if k.slots.len() == 0 { k.slots = [0u32; 2048].to_vec() }
@@ -290,7 +292,7 @@ priv fn zone_call(w: ZoneCall, mut k: KeptZones, a: [u8], b: [u8], x: [i64; 4], 
 
 /// Moments on the calendar of `z`, each a step from the one before. Going back the time of day comes first, as in ICU.
 priv fn moments_there(z: zone.Zone, x: [i64; 4], mut out: Vec<u8>, mut why: str) -> Outcome {
-    let (with_end, step): (bool, i64) = (x[3] & 1 != 0, x[3] >> 1)
+    let (with_end, no_zero, step): (bool, bool, i64) = (x[3] & 1 != 0, x[3] & 2 != 0, x[3] >> 2)
     let days: i64 = std.i64.rem_floor(step + STEP_MONTH / 2, STEP_MONTH) - STEP_MONTH / 2
     let months: i64 = (step - days) / STEP_MONTH
     let (up, down): (bool, bool) = (months > 0 || days > 0 || x[2] > 0, months < 0 || days < 0 || x[2] < 0)
@@ -299,7 +301,13 @@ priv fn moments_there(z: zone.Zone, x: [i64; 4], mut out: Vec<u8>, mut why: str)
         return .Fail
     }
     push_count(mut out, 0)
-    if !up && !down { return .Text }
+    if !up && !down {
+        if no_zero {
+            why = "interval cannot be 0"
+            return .Fail
+        }
+        return .Text
+    }
     let (v, n): (i64, i64) = (x[0], 0)
     while v == x[1] && with_end || (if up { v < x[1] } else { v > x[1] }) {
         if n == LONGEST_SERIES {
@@ -323,6 +331,18 @@ pub fn show_moment_in(z: zone.Zone, t: Type, v: i64) -> str {
     let unit: i64 = if t.is_nanos() { 1_000_000_000 } else { 1_000_000 }
     let ahead: i64 = z.ahead_at(std.i64.div_floor(v, unit))
     "${show_value(if t.is_nanos() { .TimestampNs } else { .Timestamp }, v + ahead * unit)}${ahead_text(ahead)}"
+}
+
+/// Adds what [[show_moment_in]] gives to `out`, without a string of its own.
+@overflow(wrap)
+priv fn push_moment_in(z: zone.Zone, t: Type, v: i64, mut out: Vec<u8>) {
+    if is_far(v, FAR) { return push_shown(t, v, mut out) }
+    let unit: i64 = if t.is_nanos() { 1_000_000_000 } else { 1_000_000 }
+    let ahead: i64 = z.ahead_at(std.i64.div_floor(v, unit))
+    push_shown(if t.is_nanos() { .TimestampNs } else { .Timestamp }, v + ahead * unit, mut out)
+    if ahead % 3600 != 0 { return out.push_bytes(std.bytes.of_str(ahead_text(ahead))) }
+    out.push(if ahead < 0 { '-' } else { '+' })
+    push_number(ahead.unsigned_abs() / 3600, 2, mut out)
 }
 
 /// Runs `call` on the first `n` rows of register `r` if its zone is a constant, and returns whether it did.

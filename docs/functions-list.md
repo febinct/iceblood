@@ -2,7 +2,7 @@
 
 <!-- Written by tests/docs/functions.py from the pages of docs/functions. -->
 
-All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has all 573 functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
+All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has 573 functions of DuckDB 2.0.1, not counting collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what is missing or works differently.
 
 Table functions are described with their files: [`read_parquet`, `glob`, `read_text`, `read_blob`](parquet.md), [`read_csv`, `sniff_csv`](csv.md), [`read_json`, `read_ndjson`](json.md). Tables have [metadata tables](tables.md) and [maintenance procedures](maintenance.md).
 
@@ -47,6 +47,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`substring_grapheme`](functions/text.md#grapheme-clusters) | `length` clusters from `start` |
 | [`strip_accents`](functions/text.md#strip_accents) | Removes accents and other diacritics |
 | [`nfc_normalize`](functions/text.md#nfc_normalize) | Converts to Unicode normalization form C, so that composed and decomposed forms of a character compare equal |
+| [`icu_sort_key`](functions/text.md#icu_sort_key) | Returns the sort key of a string in hexadecimal digits |
 | [`stem`](functions/text.md#stem) | Reduces a word to its stem with the Snowball stemmer of the language |
 | [`levenshtein`](functions/text.md#levenshtein), [`editdist3`](functions/text.md#levenshtein) | Minimum number of single-character insertions, deletions and substitutions that turn `a` into `b` |
 | [`damerau_levenshtein`](functions/text.md#damerau_levenshtein) | Like `levenshtein`, but swapping two adjacent characters counts as one edit |
@@ -169,7 +170,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`isnan`](functions/numeric.md#isnan) | Whether `x` is `NaN` |
 | [`isinf`](functions/numeric.md#isinf) | Whether `x` is positive or negative infinity |
 | [`isfinite`](functions/numeric.md#isfinite) | Whether `x` is neither infinite nor `NaN` |
-| [`signbit`](functions/numeric.md#signbit) | Whether the sign bit is set. iceblood has no negative zero, so this is `x < 0` |
+| [`signbit`](functions/numeric.md#signbit) | Whether the sign bit is set (true for negative numbers and `-0.0`, false for `0.0` and `NaN`) |
 | [`nextafter`](functions/numeric.md#nextafter) | The next representable number after `x` in the direction of `y` |
 | [`random`](functions/numeric.md#random) | A pseudorandom number from 0 (inclusive) to 1 (exclusive), drawn for each row |
 | [`setseed`](functions/numeric.md#setseed) | Seeds `random` and `uuid`, with a number from -1 to 1 |
@@ -341,7 +342,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | Function | Description |
 |---|---|
 | [`list_value`](functions/list.md#list_value), [`list_pack`](functions/list.md#list_value) | Creates a list of its arguments, like `[a, b]` |
-| [`array_value`](functions/list.md#array_value) | Same as `list_value` |
+| [`array_value`](functions/list.md#array_value) | Creates a fixed-length list of its `N` arguments |
 | [`range`](functions/list.md#range) | List of numbers or times from `start` (0 by default) up to but not including `stop` |
 | [`generate_series`](functions/list.md#generate_series) | Like `range`, but includes `stop` |
 | [`generate_subscripts`](functions/list.md#generate_subscripts) | One row for each index of the list |
@@ -443,7 +444,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`switch`](functions/struct-map.md#switch) | The value of the key in `cases`, else `default` or `NULL` |
 | [`union_value`](functions/struct-map.md#union_value) | Creates a union with one member |
 | [`union_extract`](functions/struct-map.md#union_extract) | The value if the union holds that member, else `NULL` |
-| [`union_tag`](functions/struct-map.md#union_tag) | Name of the member that the union holds |
+| [`union_tag`](functions/struct-map.md#union_tag) | Name of the member that the union holds, as an `ENUM` of the union's member names in their order |
 | [`enum_first`](functions/struct-map.md#enums) | First value of the type |
 | [`enum_last`](functions/struct-map.md#enums) | Last value of the type |
 | [`enum_range`](functions/struct-map.md#enums) | All values |
@@ -514,11 +515,16 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`st_aswkb`](functions/geometry.md#st_aswkb), [`st_asbinary`](functions/geometry.md#st_aswkb) | Writes WKB |
 | [`st_asgeojson`](functions/geometry.md#st_asgeojson) | Writes a GeoJSON geometry object |
 | [`st_geometrytype`](functions/geometry.md#st_geometrytype) | Kind of geometry |
+| [`st_x`](functions/geometry.md#coordinates) | X coordinate of a point |
+| [`st_y`](functions/geometry.md#coordinates) | Y coordinate of a point |
+| [`st_z`](functions/geometry.md#coordinates), [`st_m`](functions/geometry.md#coordinates) | Z and M coordinate of a point |
+| [`st_xmin`](functions/geometry.md#coordinates), [`st_ymin`](functions/geometry.md#coordinates), [`st_zmin`](functions/geometry.md#coordinates), [`st_mmin`](functions/geometry.md#coordinates) | Least coordinate |
+| [`st_xmax`](functions/geometry.md#coordinates), [`st_ymax`](functions/geometry.md#coordinates), [`st_zmax`](functions/geometry.md#coordinates), [`st_mmax`](functions/geometry.md#coordinates) | Greatest coordinate |
 | [`st_intersects_extent`](functions/geometry.md#st_intersects_extent) | Whether the bounding boxes intersect |
-| [`st_intersects`](functions/geometry.md#st_intersects) | Whether the geometries have a place in common |
-| [`st_contains`](functions/geometry.md#st_contains) | Whether `a` contains `b` |
-| [`st_within`](functions/geometry.md#st_within) | Whether `a` is within `b` |
-| [`st_dwithin`](functions/geometry.md#st_dwithin) | Whether the geometries are within a distance |
+| [`st_intersects`](functions/geometry.md#st_intersects) | Whether the geometries have a place in common, boundaries included |
+| [`st_contains`](functions/geometry.md#st_contains) | Whether no place of `b` is outside `a`, and one is inside both |
+| [`st_within`](functions/geometry.md#st_within) | `st_contains(b, a)` |
+| [`st_dwithin`](functions/geometry.md#st_dwithin) | Whether the shortest distance between the geometries is `distance` or less |
 | [`st_crs`](functions/geometry.md#st_crs) | Coordinate reference system of the type, or `NULL` |
 | [`st_setcrs`](functions/geometry.md#st_setcrs) | Sets the coordinate reference system without transforming coordinates |
 

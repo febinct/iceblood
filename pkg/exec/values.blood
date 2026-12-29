@@ -109,7 +109,7 @@ priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 pub fn parse_time(text: str) -> Option<i64> { .Some(parse_clock(text)? / 1000) }
 
 /// A time of day `hh:mm:ss` without the UTC offset after it, which DuckDB's TIME checks and ignores.
-fn without_offset(text: str) -> str {
+priv fn without_offset(text: str) -> str {
     let s: str = text.trim().clone()
     let b: [u8] = s
     let at: u64 = 0
@@ -411,42 +411,67 @@ priv fn push_day(v: i64, mut out: Vec<u8>) {
     push_number(d.to_u64(), 2, mut out)
 }
 
-/// Adds the time that is `us` microseconds after midnight.
+/// Adds the time that is `us` microseconds after midnight. An interval can have more than 99 hours.
+@overflow(wrap)
 priv fn push_clock(us: u64, mut out: Vec<u8>) {
     let s: u64 = us / 1_000_000
-    push_number(s / 3600, 2, mut out)
-    out.push(58)
-    push_number(s / 60 % 60, 2, mut out)
-    out.push(58)
-    push_number(s % 60, 2, mut out)
-    let left: u64 = us % 1_000_000
-    if left == 0 { return }
-    let places: u64 = 6
-    while left % 10 == 0 {
-        left = left / 10
-        places -= 1
+    let hours: u64 = s / 3600
+    let room: [u8; 15] = [58u8; 15]
+    let first: u64 = 0
+    if hours < 100 { put_clock(mut room, 0, hours) } else {
+        push_number(hours, 2, mut out)
+        first = 2
     }
-    out.push(46)
-    push_number(left, places, mut out)
+    put_clock(mut room, 3, s / 60 % 60)
+    put_clock(mut room, 6, s % 60)
+    let left: u64 = us % 1_000_000
+    let end: u64 = 8
+    if left > 0 {
+        room[8] = 46
+        put_clock(mut room, 9, left / 10_000)
+        put_clock(mut room, 11, left / 100 % 100)
+        put_clock(mut room, 13, left % 100)
+        end = 15
+        while room[end - 1] == 48 { end -= 1 }
+    }
+    out.push_bytes(room[first..end])
+}
+
+/// Writes `v`, which is below 100, as two digits.
+@inline
+@overflow(wrap)
+priv fn put_clock(mut room: [u8; 15], at: u64, v: u64) {
+    room[at] = 48 + (v / 10).to_u8()
+    room[at + 1] = 48 + (v % 10).to_u8()
+}
+
+/// The eight digits of `v`, below 10^8, the first in the lowest byte: halves, then quarters, then digits are divided at once within a word
+/// (Khuong, "How to print integers really fast", 2017).
+@inline
+@overflow(wrap)
+priv fn digit_bytes(v: u64) -> u64 {
+    let halves: u64 = (v / 10_000) | ((v % 10_000) << 32)
+    let tops: u64 = ((halves * 10_486) >> 20) & 0x0000_007f_0000_007f
+    let quarters: u64 = ((halves - tops * 100) << 16) + tops
+    let tens: u64 = ((quarters * 103) >> 10) & 0x000f_000f_000f_000f
+    ((quarters - tens * 10) << 8) + tens
 }
 
 /// Adds the digits of `v`, with zeros before them up to `width` of them, which is 20 at most.
 @overflow(wrap)
 priv fn push_number(v: u64, width: u64, mut out: Vec<u8>) {
-    let room: [u8; 20] = [48u8; 20]
-    let left: u64 = v
-    let at: u64 = 20
-    while left >= 100 && at >= 2 {
-        let two: u64 = left % 100
-        left = left / 100
-        at -= 2
-        room[at] = 48 + (two / 10).to_u8()
-        room[at + 1] = 48 + (two % 10).to_u8()
+    let rest: u64 = v
+    let least: u64 = width
+    if v >= 100_000_000 || width > 8 {
+        push_number(v / 100_000_000, if width > 8 { width - 8 } else { 0 }, mut out)
+        rest = v % 100_000_000
+        least = 8
     }
-    while left > 0 && at > 0 {
-        at -= 1
-        room[at] = 48 + (left % 10).to_u8()
-        left = left / 10
-    }
-    out.push_bytes(room[std.num.min(at, 20 - width)..20])
+    let digits: u64 = digit_bytes(rest)
+    let zeros: u64 = std.num.min(std.u64.trailing_zeros(digits) / 8, 8 - least)
+    let room: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut room, 0, (digits | 0x3030_3030_3030_3030) >> (zeros * 8))
+    // All eight bytes, of which the last don't stay: one store instead of a copy of unknown length.
+    out.push_bytes(room)
+    out.truncate(out.len() - zeros)
 }

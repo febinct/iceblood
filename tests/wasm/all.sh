@@ -1,21 +1,16 @@
 #!/bin/bash
-# all.sh [--no-check]: builds apps/web/js/iceblood.wasm from a copy of the working tree, then runs every check of it in
-# Chromium. Run it after larger changes to the engine: CI doesn't build the module. About 5 minutes on 4 cores.
-# PYTHON is a Python with tests/requirements.txt. The check of the npm package needs npm. Blood 0.0.22 has to be installed beside the pinned version.
+# all.sh [--no-check]: builds apps/web/js/iceblood.wasm and optionally tests it in Chromium.
+# PYTHON is a Python with tests/requirements.txt. The package check needs npm.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../.." && pwd); python=${PYTHON:-python3}
-out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
-
-# The lock file names the compiler's own release, so the build has a copy of it that fits.
-(cd "$repo" && git ls-files -z --cached --others --exclude-standard | tar --null --ignore-failed-read -cf - -T -) | tar -xf - -C "$out"
 (
-    # The copy is compared with the repository's commit.
-    export GIT_DIR=$(cd "$repo" && git rev-parse --absolute-git-dir) GIT_WORK_TREE=$out
-    cd "$out"; export BLOOD_TOOLCHAIN=0.0.22
-    pkg/version/stamp.sh sh -c 'blood pkg update && blood build web --emit cdylib --target wasm32-unknown-unknown -o "$1"' sh "$repo/apps/web/js/iceblood.wasm"
+    cd "$repo"
+    blood pkg fetch
+    pkg/version/stamp.sh blood build web --emit cdylib --target wasm32-unknown-unknown -o apps/web/js/iceblood.wasm
 )
-[ "${1:-}" = --no-check ] && exit
+[ "${1:-}" = --no-check ] && exit 0
 
+out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 wasm=$repo/apps/web/js/iceblood.wasm; sets=$("$python" -c "import sys; sys.path.insert(0,'$here/../sql-compare'); import place; print(place.TESTS)")/wasm/queries
 for s in h1 ds1; do [ -n "$(ls "$sets/$s" 2>/dev/null)" ] || "$python" "$here/make.py" $s; done
 node "$repo/wasm/build.mjs" "$wasm" "$out/npm" > /dev/null

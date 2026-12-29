@@ -180,17 +180,43 @@ test "workers that split a column's values make the same key set as one alone" (
 test "workers number rows as one alone does" (seed: u64) {
     provide { std.tasks.PoolTasks } {
         let r: std.rand.Rng = std.rand.seeded(seed + 911)
-        for (one, two) in [(2_400u64, 1u64), (3, 70_000), (1_000_000_000_000, 1_000_000_000)] {
+        // In no order, and in the order of the first key, where few rows reach into each worker's range.
+        for (one, two, sorted) in [(2_400u64, 1u64, false), (3, 70_000, false), (1_000_000_000_000, 1_000_000_000, false), (300_000, 1, true), (90_000, 2, true)] {
             let n: u64 = WIDE_BUILD + r.below(100_000)
             let (a, b): (Col, Col) = (Col.new(.Int, 0), Col.new(.Int, 0))
             for _ in 0..n {
                 a.vals.push(r.below(one).to_i64())
                 b.vals.push(0 - r.below(two).to_i64())
             }
+            if sorted { a.vals.sort() }
             for i in 0..n { if r.below(50) == 0 { b.put_null(i) } }
             let rows = Rows { n: n, cols: [move a, move b] }
             assert codes_wide(rows, [1, 0], 4) == make_codes(rows, [1, 0])
         }
+        // Single non-null unified text dictionary column takes `codes_dict_small` and matches `make_codes`.
+        assert code_stretch(60_000_000, 60, 18) % HASHED == 0 && (60_000_000 + code_stretch(60_000_000, 60, 18) - 1) / code_stretch(60_000_000, 60, 18) <= 72
+        assert code_stretch(60_000_000, 12_000, 18) % HASHED == 0 && (60_000_000 + code_stretch(60_000_000, 12_000, 18) - 1) / code_stretch(60_000_000, 12_000, 18) <= 18
+        assert code_stretch(60_000_000, 60, 4) % HASHED == 0 && (60_000_000 + code_stretch(60_000_000, 60, 4) - 1) / code_stretch(60_000_000, 60, 4) <= 16
+        let cx: Context = Context.new(2)
+        let dict = parquet.StrTable.new()
+        let ids: Vec<i64> = []
+        for s in ["AIR", "FOB", "MAIL", "RAIL", "REG AIR", "SHIP", "TRUCK"] { ids.push(dict.intern(std.bytes.of_str(s)).to_i64()) }
+        let d: u64 = cx.add_dict(move dict)
+        let n: u64 = WIDE_BUILD + 5_000
+        let col = Col.new(.Text, d)
+        // Use a subset of dict entries in non-identity order (`SHIP` before `MAIL`).
+        for i in 0..n { col.vals.push(if i % 3 == 0 { ids[5] } else { ids[2] }) }
+        let t: u64 = cx.add(Rows { n: n, cols: [move col] }, [1])
+        let s: u64 = cx.tables[t].store
+        let c = Codes { store: s, cols: [0], codes: [], rows: [] }
+        c.number(cx)
+        let (want_codes, want_first) = make_codes(cx.stores[s], [0])
+        assert c.codes == want_codes && c.rows == want_first
+        // Exercise `codes_direct_small` with multi-HASHED stretches (`workers = 2` -> 8 stretches, `stretch > HASHED`).
+        let big_a: Col = Col.new(.Int, 0)
+        for i in 0..160_000u64 { big_a.vals.push(((i * 7 + 3) % 250).to_i64()) }
+        let big_rows = Rows { n: 160_000, cols: [move big_a] }
+        assert codes_wide(big_rows, [0], 2) == make_codes(big_rows, [0])
     }
 }
 
@@ -206,7 +232,7 @@ test "the rows of a build side that a probe touched are marked, however many the
             let b: u64 = cx.add(Rows.of(n, [Col { typ: .Int, vals: keys.clone() }]), [11])
             let asked: Vec<i64> = [r.below(n * 8).to_i64() for _ in 0..50_000]
             let p: u64 = cx.add(Rows.of(asked.len(), [Col { typ: .Int, vals: asked.clone() }]), [1])
-            let j = Join { kind: .BuildMark, build: b, probe: [Ex.col(1, .Int)], built: [11], residual: [], mark: 99 }
+            let j = Join { kind: .BuildMark, build: b, keys: JoinKeys.new([Ex.col(1, .Int)], [11])?, residual: [], mark: 99 }
             let t: u64 = run_tables(mut cx, Pipeline { source: .Table { table: p }, steps: [.Join { join: move j }], finish: .Collect { ids: [11, 99] } })?
             let want: Set<i64> = Set.new()
             for k in asked { want.insert(k) }
@@ -232,8 +258,8 @@ test "short decimals are read as long ones are" {
     assert short_decimal("-1234.5", 2) == .Some(-123450)
     assert short_decimal("1.234", 2) is .None
     assert short_decimal("1.2.3", 4) is .None
-    for (text, v) in [("1.5", 1.5f64), ("-0.1", -0.1), ("123456789012.34", 123456789012.34), (".3", 0.3), ("7", 7.0), ("+2.", 2.0), ("0.000000000001", 0.000000000001)] { let x: f64 = v; assert short_real(text) == .Some(unreal(x)) }
-    for text in ["0", "-0.0", "1e3", "1234567890.123456", "", "."] { assert short_real(text) is .None }
+    for (text, v) in [("1.5", 1.5f64), ("-0.1", -0.1), ("123456789012.34", 123456789012.34), (".3", 0.3), ("7", 7.0), ("+2.", 2.0), ("0.000000000001", 0.000000000001), ("0", 0.0), ("-0.0", -0.0)] { let x: f64 = v; assert short_real(text) == .Some(unreal(x)) }
+    for text in ["1e3", "1234567890.123456", "", "."] { assert short_real(text) is .None }
 }
 
 test "all workers rank wide numbers as one does" (seed: u64) {

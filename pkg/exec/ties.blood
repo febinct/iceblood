@@ -24,7 +24,7 @@ pub fn Placed.joined(x: Placed) -> Vec<u32> {
 
 /// Which groups of a finished partition can be among the first by all sort keys that are known here, if that leaves any out. The
 /// keys aren't packed any more, and `own` has the strings of those that are texts if the context doesn't.
-fn Context.wanted_first(cx: Context, p: Prog, x: Part, own: Option<view Vec<parquet.StrTable>>, place: Vec<u64>) -> Option<Vec<u32>> fails { Error } {
+pub fn Context.wanted_first(cx: Context, p: Prog, x: Part, own: Option<view Vec<parquet.StrTable>>, place: Vec<u64>, maps: Option<[std.ReadMap]> = .None) -> Option<Vec<u32>> fails { Error } {
     let .Some(b) = p.best else { return .None }
     if !x.states.all(|s: State| -> bool { s.sure(p.aggs) }) || !x.is_safe(p) { return .None }
     let found: Placed = (best_left(x, p)?)?
@@ -61,16 +61,22 @@ fn Context.wanted_first(cx: Context, p: Prog, x: Part, own: Option<view Vec<parq
         if m.typ != .Text {
             let reals: bool = m.typ == .Double
             let xs: view Vec<i64> = x.keys[c]
-            found.narrow([if reals { order_bits(unreal(real(xs[i.to_u64()]))) } else { xs[i.to_u64()] } for i in found.tied], if k.descending { -1 } else { 0 }, b.want)
+            found.narrow([if reals { ordered_zero(xs[i.to_u64()]) } else { xs[i.to_u64()] } for i in found.tied], if k.descending { -1 } else { 0 }, b.want)
             continue
         }
-        if own is .Some(_) { break }
+        // A piece that was written out has its strings by key, but for those that the context keeps, see [[finish_saved]].
+        if own is .Some(mine) {
+            let lasts: Option<u64> = cx.lasting(p, c)
+            let one: [parquet.StrTable] = if lasts is .Some(d) { cx.dicts[d..d + 1] } else { mine[c..c + 1] }
+            found.narrow_texts(one, [0, one[0].len()], x.keys[c], k.descending, b.want)
+            continue
+        }
         let d: u64 = context_dict(m.names, place)
         let heap: Option<u64> = .None
         for h in 0..p.heaps.len() { if p.heaps[h].place == d { heap = .Some(h) } }
-        if heap is .Some(h) { found.narrow_texts(p.heaps[h].tables, p.heaps[h].from, x.keys[c], k.descending, b.want) } else {
+        if heap is .Some(h) { found.narrow_texts(p.heaps[h].tables, p.heaps[h].from, x.keys[c], k.descending, b.want, maps) } else {
             let one: [parquet.StrTable] = cx.dicts[d..d + 1]
-            found.narrow_texts(one, [0, one[0].len()], x.keys[c], k.descending, b.want)
+            found.narrow_texts(one, [0, one[0].len()], x.keys[c], k.descending, b.want, maps)
         }
     }
     .Some(found.joined())
@@ -108,7 +114,7 @@ priv fn Placed.narrow(mut x: Placed, vals: Vec<i64>, flip: i64, want: u64) {
 }
 
 /// The same by strings, where `ids` has the number of each group's among those of all `tables`, see [[string_among]].
-priv fn Placed.narrow_texts(mut x: Placed, tables: [parquet.StrTable], from: Vec<u64>, ids: [i64], descending: bool, want: u64) {
+priv fn Placed.narrow_texts(mut x: Placed, tables: [parquet.StrTable], from: Vec<u64>, ids: [i64], descending: bool, want: u64, maps: Option<[std.ReadMap]> = .None) {
     if x.sure.len() + x.tied.len() <= want { return }
     let left: u64 = want - x.sure.len()
     let worse: std.Ordering = if descending { .Less } else { .Greater }
@@ -119,29 +125,29 @@ priv fn Placed.narrow_texts(mut x: Placed, tables: [parquet.StrTable], from: Vec
     let bar: Option<u64> = .None
     for g in was {
         let id: u64 = ids[g.to_u64()].to_u64()
-        if bar is .Some(b) { if id != b && parquet.compare_texts(string_among(tables, from, id), string_among(tables, from, b)) == worse { continue } }
+        if bar is .Some(b) { if id != b && parquet.compare_texts(string_among(tables, from, id, maps), string_among(tables, from, b, maps)) == worse { continue } }
         near.push(g)
         if near.len() < room { continue }
-        bar = .Some(nearest_texts(tables, from, ids, mut near, left, worse))
+        bar = .Some(nearest_texts(tables, from, ids, mut near, left, worse, maps))
         room = std.num.max(room, near.len() * 2)
     }
     if left == 0 { return }
-    let last: u64 = nearest_texts(tables, from, ids, mut near, left, worse)
+    let last: u64 = nearest_texts(tables, from, ids, mut near, left, worse, maps)
     for g in near {
         let id: u64 = ids[g.to_u64()].to_u64()
-        if id == last || parquet.compare_texts(string_among(tables, from, id), string_among(tables, from, last)) == .Equal { x.tied.push(g) } else { x.sure.push(g) }
+        if id == last || parquet.compare_texts(string_among(tables, from, id, maps), string_among(tables, from, last, maps)) == .Equal { x.tied.push(g) } else { x.sure.push(g) }
     }
 }
 
 /// Leaves of `near` the groups whose string isn't after the one at place `want`, and returns that one.
-priv fn nearest_texts(tables: [parquet.StrTable], from: Vec<u64>, ids: [i64], mut near: Vec<u32>, want: u64, worse: std.Ordering) -> u64 requires near.len() >= want && want > 0 {
+priv fn nearest_texts(tables: [parquet.StrTable], from: Vec<u64>, ids: [i64], mut near: Vec<u32>, want: u64, worse: std.Ordering, maps: Option<[std.ReadMap]> = .None) -> u64 requires near.len() >= want && want > 0 {
     near.sort_by { (a: u32, b: u32) -> Ordering => {
-        let by: std.Ordering = parquet.compare_texts(string_among(tables, from, ids[a.to_u64()].to_u64()), string_among(tables, from, ids[b.to_u64()].to_u64()))
+        let by: std.Ordering = parquet.compare_texts(string_among(tables, from, ids[a.to_u64()].to_u64(), maps), string_among(tables, from, ids[b.to_u64()].to_u64(), maps))
         if worse == .Greater { by } else { by.reverse() }
     } }
     let last: u64 = ids[near[want - 1].to_u64()].to_u64()
     let n: u64 = want
-    while n < near.len() && parquet.compare_texts(string_among(tables, from, ids[near[n].to_u64()].to_u64()), string_among(tables, from, last)) == .Equal { n += 1 }
+    while n < near.len() && parquet.compare_texts(string_among(tables, from, ids[near[n].to_u64()].to_u64(), maps), string_among(tables, from, last, maps)) == .Equal { n += 1 }
     near.truncate(n)
     last
 }

@@ -18,6 +18,13 @@ appends time, peak `RssAnon` and answer to a file. `--report` lists the queries 
 more than 10%, or is slower. iceblood maps local files, whose pages aren't in `RssAnon`, while DuckDB reads them into its buffers.
 
 ```sh
+python tests/memory/full_machine.py ./iceblood
+```
+
+`full_machine.py` runs a join that outgrows the machine with the default `--memory`, alone and beside a process that holds a third of the
+memory. It has to fail with `out of memory` before the kernel kills it. Linux only, about 15 seconds, and all but 2% of the memory.
+
+```sh
 python tests/memory/writes.py ./iceblood results.jsonl --tpch LAKE [--memory 1000 500] [--only sorted] [--timeout 900]
 ```
 
@@ -31,6 +38,13 @@ python tests/memory/order_by.py ./iceblood [SEED [ROUNDS [ROWS]]]
 
 `order_by.py` sorts random rows by random keys under limits from 120 MB, with and without `LIMIT` and `OFFSET`, to CSV and through
 `COPY` to Parquet, and compares the rows and their order with DuckDB. It prints how many of the queries spilled. 30 queries take 90 s.
+
+```sh
+python tests/memory/hungry.py ./iceblood [--memory 8000 1000 600 300] [--clickhouse PROGRAM] [--duckdb] [--only sort] [--folder DIR]
+```
+
+`hungry.py` times groupings by 10 million texts (counted, the first ten, by two keys, all written to Parquet), a self-join and a full sort of 10 million rows under each limit, one at a time, and prints
+CPU time and peak memory beside those of ClickHouse and DuckDB. It fails if iceblood fails or an answer differs. Two minutes for iceblood alone.
 
 ```sh
 sudo python tests/memory/pressure.py ./iceblood SEED SECONDS [CACHE_MB LIMIT_MB]

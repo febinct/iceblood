@@ -54,6 +54,8 @@ pub struct Cache {
     priv disk: Vec<Disk>,
     /// Under what each URL is kept. The functions that are `pub` take URLs, and the others what this makes of them.
     priv claims: std.sync.Mutex<Claims>,
+    /// Which column chunks other processes sharing memory have also asked for: see [[shared_pages.blood]].
+    priv asked: std.sync.Mutex<Asked>,
 }
 
 pub fn Cache.new(cap: u64) -> Cache { Cache.over(cap, Vec.new_linear<Disk>()) }
@@ -62,17 +64,18 @@ pub fn Cache.new(cap: u64) -> Cache { Cache.over(cap, Vec.new_linear<Disk>()) }
 pub fn Cache.over(cap: u64, move disk: Vec<Disk>) -> Cache { Cache.under(cap, move disk, StoreConfig {}) }
 
 /// The same for objects that are read with the credentials in `own`.
-fn Cache.under(cap: u64, move disk: Vec<Disk>, own: StoreConfig) -> Cache {
+pub fn Cache.under(cap: u64, move disk: Vec<Disk>, own: StoreConfig) -> Cache {
     let k = Kept {
         objects: Map.new(), entries: Vec.new_linear<Entry>(), free: [], once: Line { ids: [], head: 0 }, often: Line { ids: [], head: 0 },
         bytes: 0, often_bytes: 0, tick: 0,
     }
-    Cache { state: std.sync.Mutex.new<Kept>(move k), cap: std.sync.Atomic.new(cap), disk: move disk, claims: std.sync.Mutex.new<Claims>(Claims.of(own)) }
+    Cache { state: std.sync.Mutex.new<Kept>(move k), cap: std.sync.Atomic.new(cap), disk: move disk, claims: std.sync.Mutex.new<Claims>(Claims.of(own)), asked: std.sync.Mutex.new<Asked>(new_asked()) }
 }
 
 pub fn Cache.close(move c: Cache) needs { std.sys.Fs } {
-    let Cache { state, cap: _, disk, claims } = move c
+    let Cache { state, cap: _, disk, claims, asked } = move c
     let _ = claims.into_inner()
+    close_asked(asked.into_inner())
     disk.drain_with(|move d: Disk| { d.close() })
     let Kept { entries, .. } = state.into_inner()
     entries.drain_with(|move e: Entry| {
@@ -128,9 +131,9 @@ priv fn first_number(s: str) -> u64 {
 }
 
 /// Keeps what comes through `g` from now on apart from what came through other grants.
-fn Cache.hear(c: Cache, g: Grant) { c.claims.with(|mut k: Claims| { k.add(g) }) }
+pub fn Cache.hear(c: Cache, g: Grant) { c.claims.with(|mut k: Claims| { k.add(g) }) }
 
-fn Cache.key(c: Cache, url: str) -> str { c.claims.with(|mut k: Claims| -> str { k.key(url) }) }
+pub fn Cache.key(c: Cache, url: str) -> str { if is_local(url) { url.clone() } else { c.claims.with(|mut k: Claims| -> str { k.key(url) }) } }
 
 /// The most bytes it holds, in its own memory or in that of all processes.
 pub fn Cache.limit(c: Cache) -> u64 { if c.disk.len() > 0 && c.disk[0].shared { std.num.max(c.most(), c.disk[0].limit) } else { c.most() } }
@@ -138,7 +141,7 @@ pub fn Cache.limit(c: Cache) -> u64 { if c.disk.len() > 0 && c.disk[0].shared { 
 priv fn Cache.most(c: Cache) -> u64 { c.cap.load(.Relaxed) }
 
 /// Changes how much it may hold in its own memory, and drops what is too much. False if it was so already.
-fn Cache.set_limit(c: Cache, cap: u64) -> bool {
+pub fn Cache.set_limit(c: Cache, cap: u64) -> bool {
     let was: u64 = c.cap.swap(cap, .AcqRel)
     if was == cap { return false }
     if was < cap { return true }
@@ -170,13 +173,16 @@ pub fn Cache.rival(c: Cache, bps: u64) { if bps > 0 { for k in 0..c.disk.len() {
 pub fn Cache.is_coming(c: Cache, url: str, wanted: Vec<Range>) -> bool needs { std.sys.Fs, std.sys.Clock } { c.disk.len() > 0 && c.disk[0].is_coming(c.key(url), wanted) }
 
 /// Tells those processes that this one fetches `at` now and will keep it here. False if one of them was first.
-pub fn Cache.claim(c: Cache, url: str, at: ReadPlan) -> bool needs { std.sys.Fs } { c.disk.len() == 0 || c.disk[0].claim(c.key(url), at) }
+pub fn Cache.claim(c: Cache, url: str, at: ReadPlan) -> bool needs { std.sys.Fs, std.sys.Clock } { c.disk.len() == 0 || c.disk[0].claim(c.key(url), at) }
 
 /// Stores `bytes`, read as `at` says, for the processes that share memory, and releases the claim on them. [[Cache.keep]]
 /// does so too, but takes the bytes, which a scan may need for longer than others should wait.
 pub fn Cache.publish(c: Cache, url: str, at: ReadPlan, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } {
     if c.disk.len() > 0 && c.disk[0].shared && at.total == bytes.len() { c.disk[0].store(c.key(url), at, bytes) }
 }
+
+/// Shows those processes that this one still waits for what it claimed.
+pub fn Cache.renew_claims(c: Cache) needs { std.sys.Fs, std.sys.Clock } { if c.disk.len() > 0 && c.disk[0].shared { c.disk[0].renew_claims() } }
 
 /// Releases the claims on what this process no longer fetches.
 pub fn Cache.release_claims(c: Cache) needs { std.sys.Fs } { if c.disk.len() > 0 && c.disk[0].shared { c.disk[0].unclaim_all() } }
@@ -199,9 +205,29 @@ pub linear enum Pin {
 
 pub fn Pin.of(move b: std.sync.Shared<Vec<u8>>) -> Pin { .Buffer(move b) }
 
-pub fn Pin.with<R>(p: Pin, body: |[u8]| -> R from {}) -> R {
+/// Whether `p` is a mapping of a shared file.
+pub fn Pin.is_mapped(p: Pin) -> bool { p is .Mapped(_) }
+
+/// Takes the mapping out of `p`, or releases `p` if it holds an in-process buffer.
+pub fn Pin.into_map(move p: Pin) -> Option<std.ReadMap> {
+    match move p {
+        .Mapped(m) => .Some(move m),
+        .Buffer(b) => {
+            std.sync.Shared.release<Vec<u8>>(move b)
+            .None
+        }
+    }
+}
+
+pub fn Pin.with<R>(p: Pin, body: |[u8]| -> R from {}) -> R from {} {
     match p {
-        .Buffer(b) => b.with(|x: Vec<u8>| -> R { body(x.view_of()) }),
+        // Shared.with may return a view into the closure. Only the owned result can leave this pin.
+        .Buffer(b) => {
+            let answer: Option<R> = .None
+            b.with(|x: Vec<u8>| { answer = .Some(body(x.view_of())) })
+            let .Some(value) = move answer else { assert false; return body([]) }
+            move value
+        }
         .Mapped(m) => body(m.view_of()),
     }
 }
@@ -254,7 +280,7 @@ pub fn Look.copy_to(l: Look, mut out: Vec<u8>, at: ReadPlan) {
 }
 
 /// Runs `body` on the bytes found and their layout, without a copy where they lie in one buffer.
-pub fn Look.with<R>(l: Look, body: |[u8], ReadPlan| -> R from {}) -> R {
+pub fn Look.with<R>(l: Look, body: |[u8], ReadPlan| -> R from {}) -> R from {} {
     if l.pins.len() == 1 {
         let at = ReadPlan { offs: [], lens: [], ats: [], total: 0, waste: 0 }
         for p in l.parts {
@@ -402,7 +428,7 @@ pub fn Cache.keep(c: Cache, name: str, at: ReadPlan, move bytes: Vec<u8>) needs 
 }
 
 /// The same for what [[key_in]] calls `url`.
-fn Cache.keep_as(c: Cache, url: str, at: ReadPlan, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Cache.keep_as(c: Cache, url: str, at: ReadPlan, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } {
     if at.total != bytes.len() { return }
     if !is_local(url) { for k in 0..c.disk.len() { c.disk[k].store(url, at, bytes) } }
     c.keep_shared(url, at, std.sync.Shared.new<Vec<u8>>(move bytes))
@@ -458,8 +484,8 @@ pub fn Cache.get(c: Cache, name: str) -> Option<Vec<u8>> needs { std.sys.Fs, std
         let .Some((r, b)) = c.disk[k].longest(url) else { continue }
         let at: ReadPlan = plan_reads([r], 0, std.u64.MAX)
         for j in 0..k { c.disk[j].store(url, at, b) }
-        c.keep_shared(url, at, std.sync.Shared.new<Vec<u8>>(b.clone()))
-        return .Some(b.clone())
+        if at.total > 0 && at.total <= c.most() / 4 { c.keep_shared(url, at, std.sync.Shared.new<Vec<u8>>(b.clone())) }
+        return .Some(move b)
     }
     .None
 }

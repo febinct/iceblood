@@ -11,7 +11,13 @@ pub struct Settled {
     priv at: u64 = 0,
     /// What [[Settled.news]] gave last.
     priv told: u64 = 0,
+    /// The last file of which a row group is done, and how many were done since.
+    priv last: u64 = 0,
+    priv since: u64 = 0,
 }
+
+/// How many row groups are done before a sink hears of those behind one that isn't.
+priv const HEARD_AFTER: u64 = 4
 
 /// What is left of one file.
 priv struct FileLeft {
@@ -24,11 +30,14 @@ priv struct FileLeft {
     priv at: u64 = 0,
 }
 
-fn Settled.new(files: u64) -> Settled { Settled { files: [FileLeft {} for _ in 0..files] } }
+pub fn Settled.new(files: u64) -> Settled { Settled { files: [FileLeft {} for _ in 0..files] } }
+
+/// Whether anybody asks for it.
+pub fn Settled.is_kept(s: Settled) -> bool { s.files.len() > 0 }
 
 /// Notes `n` more pieces of the row group ranked `rank`.
 @overflow(wrap)
-fn Settled.add(mut s: Settled, rank: u64, n: u64) {
+pub fn Settled.add(mut s: Settled, rank: u64, n: u64) {
     if s.files.len() == 0 { return }
     let (f, g): (u64, u64) = (rank >> 32, rank & 0xffff_ffff)
     while s.files[f].open.len() <= g {
@@ -41,21 +50,23 @@ fn Settled.add(mut s: Settled, rank: u64, n: u64) {
 
 /// Notes that one piece of the row group ranked `rank` is done.
 @overflow(wrap)
-fn Settled.done(mut s: Settled, rank: u64) {
+pub fn Settled.done(mut s: Settled, rank: u64) {
     if s.files.len() == 0 || rank == NO_RANK { return }
     let (f, g): (u64, u64) = (rank >> 32, rank & 0xffff_ffff)
     s.files[f].open[g] = s.files[f].open[g] - 1
+    s.last = std.num.max(s.last, f)
+    s.since += 1
 }
 
 /// Whether the row group ranked `rank` was never cut into pieces.
-fn Settled.is_whole(s: Settled, rank: u64) -> bool {
+pub fn Settled.is_whole(s: Settled, rank: u64) -> bool {
     if rank == NO_RANK || s.files.len() == 0 { return false }
     let (f, g): (u64, u64) = (rank >> 32, rank & 0xffff_ffff)
     g < s.files[f].pieces.len() && s.files[f].pieces[g] == 1
 }
 
 /// The row group that is read right after the one ranked `rank`, if it is known, in one piece and not done.
-fn Settled.after(s: Settled, rank: u64) -> Option<u64> {
+pub fn Settled.after(s: Settled, rank: u64) -> Option<u64> {
     if rank == NO_RANK || s.files.len() == 0 { return .None }
     let (f, g): (u64, u64) = (rank >> 32, (rank & 0xffff_ffff) + 1)
     while f < s.files.len() {
@@ -72,10 +83,10 @@ fn Settled.after(s: Settled, rank: u64) -> Option<u64> {
 }
 
 /// Notes that all row groups of file `f` that are read are known.
-fn Settled.plan(mut s: Settled, f: u64) { if s.files.len() > 0 { s.files[f].planned = true } }
+pub fn Settled.plan(mut s: Settled, f: u64) { if s.files.len() > 0 { s.files[f].planned = true } }
 
 /// The rank below which nothing is left to do.
-fn Settled.rank(mut s: Settled) -> u64 {
+pub fn Settled.rank(mut s: Settled) -> u64 {
     while s.at < s.files.len() {
         let g: u64 = s.files[s.at].at
         while g < s.files[s.at].open.len() && s.files[s.at].open[g] == 0 { g += 1 }
@@ -88,12 +99,61 @@ fn Settled.rank(mut s: Settled) -> u64 {
     std.u64.MAX
 }
 
-/// The same if it has risen since this was asked last.
-fn Settled.news(mut s: Settled) -> Option<u64> {
+/// The same if it has risen since this was asked last, or if more row groups behind it are done.
+pub fn Settled.news(mut s: Settled) -> Option<u64> {
     let now: u64 = s.rank()
-    if now == s.told { return .None }
+    if now == s.told && s.since < HEARD_AFTER { return .None }
     s.told = now
+    s.since = 0
     .Some(now)
+}
+
+/// The stretches behind [[Settled.rank]] of which every row group is done, each from its first rank up to the one after its last. Nothing can come between
+/// two row groups of one stretch any more.
+@overflow(wrap)
+fn Settled.stretches(s: Settled) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if s.files.len() == 0 { return out }
+    let from: Option<u64> = .None
+    for f in s.at..s.last + 1 {
+        // Others that are yet to be planned could come between those that are done.
+        if !s.files[f].planned {
+            if from is .Some(a) { out.push((a, f << 32)) }
+            from = .None
+            continue
+        }
+        for g in 0..s.files[f].open.len() {
+            let rank: u64 = f << 32 | g
+            if s.files[f].open[g] == 0 { from = .Some(from ?? rank) } else {
+                if from is .Some(a) { out.push((a, rank)) }
+                from = .None
+            }
+        }
+    }
+    if from is .Some(a) { out.push((a, (s.last + 1) << 32)) }
+    out
+}
+
+test "stretches end where a row group isn't done or a file isn't planned" {
+    let s: Settled = Settled.new(5)
+    for f in [0u64, 1, 2, 4] {
+        s.add(f << 32, 1)
+        s.add(f << 32 | 1, 1)
+        if f != 2 { s.plan(f) }
+    }
+    assert s.stretches() == []
+    s.done(1)
+    s.done(1 << 32)
+    assert s.stretches() == [(1, 1 << 32 | 1)]
+    s.done(2 << 32)
+    s.done(4 << 32 | 1)
+    assert s.stretches() == [(1, 1 << 32 | 1), (4 << 32 | 1, 5 << 32)]
+    s.done(1 << 32 | 1)
+    s.plan(2)
+    s.plan(3)
+    s.done(2 << 32 | 1)
+    s.done(4 << 32)
+    assert s.stretches() == [(1, 5 << 32)]
 }
 
 test "a row group is followed by the next one that is read" {

@@ -1,0 +1,69 @@
+namespace ducklake
+
+priv fn catalog_at(name: str) -> str needs { std.sys.Fs, std.sys.Env, objstore.Host } fails { Bad } {
+    let path: str = "${std.sys.temp_dir()}/iceblood-$name-${new_uuid_bad()?}/c.sqlite"
+    create_sqlite(path, write_sqlite_image(init_ducklake_sqlite("/tmp/d", false, "2026-01-01 00:00:00+00", new_uuid_bad()?)?)?)?
+    path
+}
+
+test "a catalog isn't created over another" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let path: str = catalog_at("twice")?
+        let old: Vec<u8> = std.sys.Fs.read(path)?
+        assert (try create_sqlite(path, [1])) is .Err(.Raced { .. })
+        assert std.sys.Fs.read(path)? == old
+        std.sys.Fs.remove_tree(parent_dir(path))?
+    }
+}
+
+test "one writer of an SQLite file keeps the others out" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let path: str = catalog_at("locks")?
+        let l: Locked = lock_sqlite(path, pool)?
+        defer unlock(move l)
+        let other: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move other)
+        assert (try std.sys.Fs.lock(other, .RangeExclusive { start: RESERVED_BYTE, len: 1 })) is .Err(_)
+        // Readers may go on until something is written.
+        std.sys.Fs.lock(other, .RangeExclusive { start: SHARED_FIRST, len: 1 })?
+        std.sys.Fs.lock(other, .RangeUnlock { start: SHARED_FIRST, len: 1 })?
+        let img: SqliteImage = load_sqlite_image(open_db(std.sys.Fs.read(path)?, [])?)?
+        replace(l, write_sqlite_image(img)?, pool)?
+        assert !has_journal(path)
+        assert load_sqlite_image(open_db(std.sys.Fs.read(path)?, [])?)?.change_counter > img.change_counter
+        std.sys.Fs.remove_tree(parent_dir(path))?
+    }
+}
+
+test "what a writer that crashed had written is undone" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let path: str = catalog_at("undone")?
+        let old: Vec<u8> = std.sys.Fs.read(path)?
+        let journal: Vec<u8> = journal_of(old, 4096, 77)
+        let pages: u64 = old.len() / 4096
+        let torn: Vec<u8> = old.clone()
+        for i in 4096..torn.len() { torn[i] = 7 }
+        torn.push_bytes(Vec.filled<u8>(8192, 9))
+        std.sys.Fs.write(path, torn)?
+        std.sys.Fs.write("$path-journal", journal)?
+        assert read_image(path)?.file == old && !has_journal(path)
+        // The last page of a journal that wasn't written as a whole doesn't count: the file wasn't touched then.
+        std.sys.Fs.write("$path-journal", journal[0..journal.len() - 1].to_vec())?
+        assert read_image(path)?.file == old && !has_journal(path)
+        let Some(b) = before_in(journal[0..journal.len() - 1])? else { fail corrupt("no journal") }
+        assert b.pages == pages && b.at.len() == pages - 1
+        // Journals that SQLite wouldn't write.
+        let odd: Vec<u8> = journal.clone()
+        put_be32(mut odd, 24, 1000)
+        assert (try before_in(odd)) is .Err(_)
+        odd = journal[0..SECTOR].to_vec()
+        put_be32(mut odd, 8, std.u32.MAX)
+        put_be32(mut odd, 16, std.u32.MAX)
+        let Some(empty) = before_in(odd)? else { fail corrupt("no journal") }
+        assert empty.at.len() == 0
+        assert before_in([1, 2, 3])? is .None
+        std.sys.Fs.remove_tree(parent_dir(path))?
+    }
+}

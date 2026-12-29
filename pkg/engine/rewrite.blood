@@ -120,8 +120,9 @@ priv fn gather(mut g: Gather, p: Plan) {
         }
         .Project { input, items } => {
             gather(mut g, input)
-            let made: Vec<exec.Ex> = []
-            for (_, e) in items { made.push(e.replace(g.from, g.to)) }
+            let empty_from: bool = g.from.len() == 0
+            let made: Vec<exec.Ex> = Vec.with_capacity<exec.Ex>(items.len())
+            for (_, e) in items { made.push(if empty_from { e.clone() } else { e.replace(g.from, g.to) }) }
             for i in 0..items.len() {
                 // A column passed on as it is may yet be defined, by a join that `promote` gathers.
                 if made[i].op == .Col && made[i].v.to_u64() == items[i].0 { continue }
@@ -134,10 +135,10 @@ priv fn gather(mut g: Gather, p: Plan) {
                 g.parts.push(p.clone())
                 return
             }
-            gather(mut g, left)
+            gather_side(mut g, left)
             // A side that isn't gathered only loses the names that a view or a derived table gives its columns.
             let side: Plan = if join.kind == .Inner { Plan.One } else { without_names(right, mut g.from, mut g.to) }
-            if join.kind == .Inner { gather(mut g, right) }
+            if join.kind == .Inner { gather_side(mut g, right) }
             let j: JoinInfo = join.clone()
             j.on = []
             for e in join.on { tidy(e.replace(g.from, g.to)).conjuncts(mut j.on) }
@@ -145,6 +146,17 @@ priv fn gather(mut g: Gather, p: Plan) {
         }
         _ => { g.parts.push(p.clone()) }
     }
+}
+
+/// Gathers a side of a join. One that computes something from the lists of its groups, such as quantiles, is a part with its projection:
+/// apart from it the lists would have to be made, and joined.
+priv fn gather_side(mut g: Gather, p: Plan) {
+    if p is .Filter { input: .Project { .. }, all } {
+        gather_side(mut g, p.inputs()[0])
+        for e in all { tidy(names_as_stored(e.replace(g.from, g.to))).conjuncts(mut g.all) }
+    } else if p is .Project { input, items } && has_lists(input) && items.any(|x: (u64, exec.Ex)| -> bool { x.1.op is .Call(.Statistic(_)) }) {
+        g.parts.push(p.clone())
+    } else { gather(mut g, p) }
 }
 
 /// `p` without projections at its top that only pass columns on, and what stands for the columns that they made. Rules that compare
@@ -181,11 +193,36 @@ priv fn without_names(p: Plan, mut from: Vec<u64>, mut to: Vec<exec.Ex>) -> Plan
 priv fn settle(mut g: Gather) {
     for i in 0..g.all.len() { g.all[i] = g.all[i].replace(g.from, g.to) }
     for i in 0..g.to.len() { g.to[i] = g.to[i].replace(g.from, g.to) }
-    for i in 0..g.hung.len() { for k in 0..g.hung[i].join.on.len() { g.hung[i].join.on[k] = g.hung[i].join.on[k].replace(g.from, g.to) } }
+    for i in 0..g.hung.len() {
+        let right: Vec<u64> = g.hung[i].plan.outputs()
+        let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+        for m in 0..g.from.len() {
+            if !right.contains(g.from[m]) {
+                from.push(g.from[m])
+                to.push(g.to[m].clone())
+            }
+        }
+        if from.len() == 0 { continue }
+        for k in 0..g.hung[i].join.on.len() { g.hung[i].join.on[k] = g.hung[i].join.on[k].replace(from, to) }
+    }
 }
 
 /// Whether `e` reads a column that was declared as an ENUM. Any other text may be none of the names, and then its cast fails.
 priv fn is_stored_name(e: exec.Ex) -> bool { e.op == .Call(.Word(.NumberOf)) && e.v == STORED_NAMES }
+
+/// The `place`-th name in `joined`, the NUL-separated bytes of [[joined_names]].
+priv fn stored_name_at(joined: str, place: i64) -> Option<str> {
+    if place < 0 { return .None }
+    let raw: Vec<u8> = exec.bytes_of(.Blob, joined)
+    let (at, start): (i64, u64) = (0, 0)
+    for i in 0..raw.len() {
+        if raw[i] != 0 { continue }
+        if at == place { return .Some(std.text.from_utf8_lossy(raw[start..i])) }
+        at += 1
+        start = i + 1
+    }
+    .None
+}
 
 /// `e` with the names of an ENUM's column as the text that it stores, and a UBIGINT's or a HUGEINT's as the decimals, which the scan can
 /// look for.
@@ -194,6 +231,20 @@ priv fn names_as_stored(e: exec.Ex) -> exec.Ex {
     if e.op == .IsNull && is_stored_name(e.args[0]) { return exec.Ex { args: [e.args[0].args[0].clone()], ..e.clone() } }
     let args: Vec<exec.Ex> = [names_as_stored(a) for a in e.args]
     if e.op == .Call(.Word(.NameAt)) && is_stored_name(args[1]) && args[1].args[1].s == args[0].s { return args[1].args[0].clone() }
+    if e.op is .Eq | .NotEq && is_stored_name(args[0]) && args[1].op == .Const {
+        if stored_name_at(args[0].args[1].s, args[1].v) is .Some(word) { return exec.Ex { args: [args[0].args[0].clone(), exec.Ex.text(word)], ..e.clone() } }
+    }
+    if e.op is .Eq | .NotEq && is_stored_name(args[1]) && args[0].op == .Const {
+        if stored_name_at(args[1].args[1].s, args[0].v) is .Some(word) { return exec.Ex { args: [exec.Ex.text(word), args[1].args[0].clone()], ..e.clone() } }
+    }
+    if e.op == .In && is_stored_name(args[0]) && args[1..].all(|a: exec.Ex| -> bool { a.op == .Const }) {
+        let texts: Vec<exec.Ex> = [args[0].args[0].clone()]
+        let ok: bool = true
+        for a in args[1..] {
+            if stored_name_at(args[0].args[1].s, a.v) is .Some(word) { texts.push(exec.Ex.text(word)) } else { ok = false }
+        }
+        if ok { return exec.Ex { args: move texts, ..e.clone() } }
+    }
     if e.op is .Eq | .NotEq | .Less | .LessEq | .In | .IsNull {
         for a in args { if decimal_below(a) is .Some(x) {
             // The same registers under another name.
@@ -227,6 +278,7 @@ priv fn settled_filter(e: exec.Ex) -> exec.Ex {
 /// `a = 1 or a = 2` as `a in (1, 2)`, which the scan can apply.
 priv fn tidy(e: exec.Ex) -> exec.Ex {
     if e.op == .And { return exec.factor(exec.Ex.all([tidy(a) for a in e.args])) }
+    if e.op == .Eq && e.args[0].typ == .Text { return equal_pieces(e.args[0], e.args[1]) ?? e.clone() }
     if e.op != .Or { return e.clone() }
     let args: Vec<exec.Ex> = []
     let rest: Vec<exec.Ex> = []
@@ -286,22 +338,20 @@ priv fn wants_none(e: exec.Ex, right: Vec<u64>, on: Vec<exec.Ex>) -> bool {
 priv fn unmatched(mut g: Gather, columns: Vec<ColumnInfo>) -> bool {
     let any: bool = false
     for i in 0..g.hung.len() {
-        let j: JoinInfo = g.hung[i].join.clone()
-        if j.kind != .Left || j.single || j.nearest { continue }
+        if g.hung[i].join.kind != .Left || g.hung[i].join.single || g.hung[i].join.nearest { continue }
         let right: Vec<u64> = g.hung[i].plan.outputs()
-        if !g.all.any(|e: exec.Ex| -> bool { wants_none(e, right, j.on) }) { continue }
+        if !g.all.any(|e: exec.Ex| -> bool { wants_none(e, right, g.hung[i].join.on) }) { continue }
         any = true
         for id in right {
             g.from.push(id)
             g.to.push(exec.Ex.null(columns[id].typ))
         }
+        // Its own condition does read them; `settle` skips each join's own right outputs.
+        g.hung[i].join.kind = .Anti
         settle(mut g)
         let all: Vec<exec.Ex> = []
         for e in g.all { settled_filter(e).conjuncts(mut all) }
         g.all = [e.clone() for e in all if !e.is_true()]
-        // Its own condition does read them.
-        j.kind = .Anti
-        g.hung[i].join = move j
     }
     any
 }
@@ -350,6 +400,8 @@ priv fn distributed(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> O
         for e in g.hung[i].join.on { if !e.touches(right) { add_new(mut g.all, e) } }
         g.hung[i].join.on = [e.clone() for e in g.hung[i].join.on if e.touches(right)]
     }
+    if outs.len() > 1 { separate(mut g.all, outs) }
+    for i in 0..g.hung.len() { if g.hung[i].join.kind != .Mark && !g.hung[i].join.null_aware { separate(mut g.hung[i].join.on, [g.hung[i].plan.outputs()]) } }
     add_chained(mut g.all)
     let classes: Vec<Vec<u64>> = equal_columns(g.all)
     // A filter on one column holds for every column equal to it.
@@ -402,8 +454,18 @@ priv fn regathered(p: Plan, g: Gather, made: Region, columns: Vec<ColumnInfo>) -
             Plan.Region { inner: move r }
         }
     if g.from.len() == 0 && !(p is .Project { .. }) { return core }
-    let items: Vec<(u64, exec.Ex)> = []
-    for id in p.outputs() { items.push((id, exec.Ex.col(id, columns[id].typ).replace(g.from, g.to))) }
+    let outs_p: Vec<u64> = p.outputs()
+    let items: Vec<(u64, exec.Ex)> = Vec.with_capacity<(u64, exec.Ex)>(outs_p.len())
+    if g.from.len() > 8 {
+        let map: Map<u64, u64> = Map.new()
+        for i in 0..g.from.len() { if map.lookup(g.from[i]) is .None { map.insert(g.from[i], i) } }
+        for id in outs_p {
+            if map.lookup(id) is .Some(at) { items.push((id, exec.in_place_of(exec.Ex.col(id, columns[id].typ), g.to[at].clone()))) }
+            else { items.push((id, exec.Ex.col(id, columns[id].typ))) }
+        }
+    } else {
+        for id in outs_p { items.push((id, exec.Ex.col(id, columns[id].typ).replace(g.from, g.to))) }
+    }
     Plan.Project { input: move core, items: move items }
 }
 
@@ -437,6 +499,15 @@ priv fn hung_plainly(plan: Plan, move j: JoinInfo) -> Hung {
 // ---- Dropping columns ----
 
 priv fn want(mut out: Vec<u64>, e: exec.Ex) { e.columns(mut out) }
+
+priv fn want_set(mut out: Vec<u64>, mut seen: Set<u64>, e: exec.Ex) {
+    if e.op == .Col {
+        let id: u64 = e.v.to_u64()
+        if seen.insert(id) { out.push(id) }
+        return
+    }
+    for a in e.args { want_set(mut out, mut seen, a) }
+}
 
 priv fn want_ids(mut out: Vec<u64>, ids: Vec<u64>) { for i in ids { if !out.contains(i) { out.push(i) } } }
 
@@ -477,9 +548,13 @@ priv fn prune(p: Plan, need: Vec<u64>, mut shared: Vec<Vec<u64>>) -> Plan {
         .Project { input, items } => {
             let keep: Vec<(u64, exec.Ex)> = []
             let n: Vec<u64> = []
+            let n_set: Set<u64> = Set.new()
+            let need_set: Set<u64> = Set.new()
+            let big: bool = need.len() > 8
+            if big { for id in need { let _ = need_set.insert(id) } }
             for (id, e) in items {
-                if !need.contains(id) { continue }
-                want(mut n, e)
+                if (if big { !need_set.contains(id) } else { !need.contains(id) }) { continue }
+                if big { want_set(mut n, mut n_set, e) } else { want(mut n, e) }
                 keep.push((id, e.clone()))
             }
             Plan.Project { input: prune(input, n, mut shared), items: move keep }
@@ -502,14 +577,20 @@ priv fn prune(p: Plan, need: Vec<u64>, mut shared: Vec<Vec<u64>>) -> Plan {
         }
         .Aggregate { input, agg } => {
             let a: AggInfo = agg.clone()
-            a.aggs = [g.clone() for g in agg.aggs if need.contains(g.id)]
+            if need.len() > 8 {
+                let need_set: Set<u64> = Set.new()
+                for id in need { let _ = need_set.insert(id) }
+                a.aggs = [g.clone() for g in agg.aggs if need_set.contains(g.id)]
+            } else {
+                a.aggs = [g.clone() for g in agg.aggs if need.contains(g.id)]
+            }
             let n: Vec<u64> = []
             for (_, e) in a.keys { want(mut n, e) }
             for g in a.aggs {
                 for e in g.arg { want(mut n, e) }
                 for e in g.filter { want(mut n, e) }
             }
-            past_names(prune(input, n, mut shared), a)
+            past_names(prune(input, n, mut shared), move a)
         }
         .Sort { input, keys, limit, offset } => {
             let n: Vec<u64> = need.clone()
@@ -573,8 +654,8 @@ priv fn prune(p: Plan, need: Vec<u64>, mut shared: Vec<Vec<u64>>) -> Plan {
 // ---- The whole statement ----
 
 /// `agg` over `p`, or over what `p` only gives other names to, so that groupings of the same rows look the same.
-priv fn past_names(p: Plan, agg: AggInfo) -> Plan {
-    let .Project { input, items } = p else { return Plan.Aggregate { input: p.clone(), agg: agg.clone() } }
+priv fn past_names(move p: Plan, move agg: AggInfo) -> Plan {
+    let .Project { input, items } = p else { return Plan.Aggregate { input: move p, agg: move agg } }
     let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([], [])
     for (id, e) in items {
         if e.op != .Col { return Plan.Aggregate { input: p.clone(), agg: agg.clone() } }
@@ -621,11 +702,21 @@ priv fn tables_scanned(s: Statement, tables: u64) -> Vec<u64> {
     scans
 }
 
+priv struct ScanCounts { priv counts: Vec<u64> }
+
+impl PlanVisitor for ScanCounts {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Scan { table, .. } { v.counts[table] += 1 }
+        // A step runs again and again.
+        if p is .Recurse { .. } { let _ = visit_inputs(p, mut v) }
+        visit_inputs(p, mut v)
+    }
+}
+
 priv fn count_scans(p: Plan, mut scans: Vec<u64>) {
-    if p is .Scan { table, .. } { scans[table] += 1 }
-    // A step runs again and again.
-    if p is .Recurse { .. } { for i in p.inputs() { count_scans(i, mut scans) } }
-    for i in p.inputs() { count_scans(i, mut scans) }
+    let v = ScanCounts { counts: std.mem.take(mut scans) }
+    let _ = v.node(p)
+    scans = move v.counts
 }
 
 /// Empties the shared queries that nobody reads any more, because their readers took them in. Planning goes through
@@ -641,13 +732,24 @@ priv fn drop_unread(mut s: Statement) {
     }
 }
 
-priv fn count_uses(p: Plan, mut uses: Vec<u64>) {
-    if p is .Shared { query, .. } { uses[query] += 1 }
-    // The rows a step reads are no query to put in its place.
-    if p is .Recurse { cycle, .. } {
-        for q in cycle.tables() { uses[q] += 2 }
+priv struct SharedUses { priv counts: Vec<u64>, priv plain: bool = false }
+
+impl PlanVisitor for SharedUses {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Shared { query, .. } { v.counts[query] += 1 }
+        // The rows a step reads are no query to put in its place.
+        if p is .Recurse { cycle, .. } {
+            if v.plain { return false }
+            for q in cycle.tables() { v.counts[q] += 2 }
+        }
+        visit_inputs(p, mut v)
     }
-    for i in p.inputs() { count_uses(i, mut uses) }
+}
+
+priv fn count_uses(p: Plan, mut uses: Vec<u64>) {
+    let v = SharedUses { counts: std.mem.take(mut uses) }
+    let _ = v.node(p)
+    uses = move v.counts
 }
 
 /// `p` with the shared queries that only it reads put in place.
@@ -748,82 +850,116 @@ priv fn asked_of(s: Statement, q: u64) -> Vec<exec.Ex> {
     out
 }
 
+@derive(Copy)
+priv struct HasRecurse {}
+
+impl PlanVisitor for HasRecurse {
+    fn node(mut v: Self, p: Plan) -> bool { p is .Recurse { .. } || visit_inputs(p, mut v) }
+}
+
+priv fn has_recurse(p: Plan) -> bool {
+    let v = HasRecurse {}
+    v.node(p)
+}
+
+/// Drops unused columns before the main rewrite passes for flat statements without CTEs, subqueries, or recursion.
+priv fn prune_statement(mut s: Statement) {
+    if s.shared.len() > 0 || s.params.len() > 0 || has_recurse(s.plan) { return }
+    let read: Vec<Vec<u64>> = []
+    s.plan = prune(s.plan, s.output, mut read)
+}
+
 /// Rewrites every query of the statement.
 pub fn optimize(given: Statement, opt: scan.ScanOptions = scan.ScanOptions {}) -> Statement {
     let s: Statement = given.clone()
+    keep_draws(mut s)
+    prune_statement(mut s)
     if opt.takes(.Plainly) {
-        s.plan = plainly(s.plan)
-        for q in mut s.params { q.plan = plainly(q.plan) }
-        for p in mut s.shared { p = plainly(p) }
+        plainly_in(mut s.plan)
+        for q in mut s.params { plainly_in(mut q.plan) }
+        for p in mut s.shared { plainly_in(mut p) }
     }
     let folds: bool = opt.takes(.Apart) && fold_rows(mut s)
     if opt.takes(.Empty) { empty_all(mut s) }
-    keep_draws(mut s)
     if opt.takes(.Bar) { cut_all(mut s) }
     count_apart(mut s)
     if opt.takes(.Apart) { read_apart(mut s) }
     stop_all(mut s)
-    if opt.takes(.Split) { if split_unions(s) is .Some(apart) { s = apart.clone() } }
-    let out: Statement = s.clone()
+    if opt.takes(.Split) { if split_unions(s) is .Some(apart) { s = move apart } }
     let uses: Vec<u64> = uses_of(s)
-    let apart: bool = opt.takes(.Gather) && groups_structs(s)
-    let picks: bool = opt.takes(.Picks) && (apart || makes_picked(s))
-    let lists: bool = opt.takes(.ListsApart) && makes_lists(s)
+    let possible = Candidates { shapes: s.shapes, gather: opt.takes(.Gather), picks: opt.takes(.Picks) }
+    let _ = possible.node(s.plan)
+    for q in s.params { let _ = possible.node(q.plan) }
+    for p in s.shared { let _ = possible.node(p) }
+    let apart: bool = possible.apart
+    let picks: bool = possible.picks && (apart || possible.made && possible.read)
+    let lists: bool = opt.takes(.ListsApart) && possible.lists
     let kept: bool = opt.takes(.Gather) && opt.takes(.KeptValues)
-    let spelled: bool = opt.takes(.EarlyGroups) && has_spelled(s)
-    let unnested: bool = opt.takes(.EarlyGroups) && has_unnested(s)
-    let sums: bool = opt.takes(.LinearSums) && has_sums(s)
-    let keys: bool = opt.takes(.FewerKeys) && has_several_keys(s)
-    out.plan = inline(s.plan, uses, s.shared, s.columns)
-    if apart { out.plan = by_struct_fields(out.plan, s.shapes, mut out.columns) }
+    let spelled: bool = opt.takes(.EarlyGroups) && possible.spelled
+    let unnested: bool = opt.takes(.EarlyGroups) && possible.unnested
+    let sums: bool = opt.takes(.LinearSums) && possible.sums
+    let keys: bool = opt.takes(.FewerKeys) && possible.keys
+    let parted: bool = opt.takes(.FewerKeys) && possible.parted
+    let orig_shared: Vec<Plan> = if s.shared.len() > 0 { s.shared.clone() } else { [] }
+    let orig_columns: Vec<ColumnInfo> = if orig_shared.len() > 0 { s.columns.clone() } else { [] }
+    let shapes: Vec<Vec<tabular.Part>> = s.shapes.clone()
+    let out: Statement = move s
+    if orig_shared.len() > 0 { out.plan = inline(out.plan, uses, orig_shared, orig_columns) }
+    if parted { out.plan = by_readable(out.plan, mut out.columns) }
+    if apart { out.plan = by_struct_fields(out.plan, shapes, mut out.columns) }
     if lists { out.plan = lists_apart(out.plan, mut out.columns, kept) }
-    if picks { out.plan = picked(out.plan, s.shapes, mut out.columns) }
+    if picks { out.plan = picked(out.plan, shapes, mut out.columns) }
     if spelled { out.plan = spelled_lists(out.plan, mut out) }
     out.plan = rewrite(out.plan, [], out.columns)
     let either: bool = opt.takes(.Either)
-    if either { out.plan = either_keys(out.plan, mut out) }
-    let kept: bool = opt.takes(.KeptSides) && has_kind(s, .Sorts)
+    if either { if either_keys_opt(out.plan, mut out) is .Some(q) { out.plan = move q } }
+    let kept: bool = opt.takes(.KeptSides) && has_kind(out, .Sorts)
     if kept { out.plan = limit_kept_sides(out.plan) }
-    let read: Vec<Vec<u64>> = [[] for _ in s.shared]
-    out.plan = extracted_early(prune(out.plan, s.output, mut read), s.output, opt, mut read, mut out.columns)
+    let read: Vec<Vec<u64>> = [[] for _ in orig_shared]
+    let out_ids: Vec<u64> = out.output.clone()
+    out.plan = extracted_early(prune(if opt.takes(.Ranks) { without_order(out.plan, out_ids, out.columns) } else { out.plan.clone() }, out_ids, mut read), out_ids, opt, mut read, mut out.columns)
     if unnested { out.plan = early_unnest(out.plan, mut out) }
-    if sums { out.plan = linear_sums(out.plan, mut out.columns) }
+    if sums { linear_sums_in(mut out.plan, mut out.columns) }
     if keys { out.plan = fewer_keys(out.plan, out.columns) }
     for i in 0..out.params.len() {
-        out.params[i].plan = inline(s.params[i].plan, uses, s.shared, s.columns)
-        if apart { out.params[i].plan = by_struct_fields(out.params[i].plan, s.shapes, mut out.columns) }
+        if orig_shared.len() > 0 { out.params[i].plan = inline(out.params[i].plan, uses, orig_shared, orig_columns) }
+        if parted { out.params[i].plan = by_readable(out.params[i].plan, mut out.columns) }
+        if apart { out.params[i].plan = by_struct_fields(out.params[i].plan, shapes, mut out.columns) }
         if lists { out.params[i].plan = lists_apart(out.params[i].plan, mut out.columns, kept) }
-        if picks { out.params[i].plan = picked(out.params[i].plan, s.shapes, mut out.columns) }
+        if picks { out.params[i].plan = picked(out.params[i].plan, shapes, mut out.columns) }
         if spelled { out.params[i].plan = spelled_lists(out.params[i].plan, mut out) }
         out.params[i].plan = rewrite(out.params[i].plan, [], out.columns)
-        if either { out.params[i].plan = either_keys(out.params[i].plan, mut out) }
+        if either { if either_keys_opt(out.params[i].plan, mut out) is .Some(q) { out.params[i].plan = move q } }
         if kept { out.params[i].plan = limit_kept_sides(out.params[i].plan) }
         let need: Vec<u64> = []
         if out.params[i].id is .Some(id) { need.push(id) }
-        out.params[i].plan = extracted_early(prune(out.params[i].plan, need, mut read), need, opt, mut read, mut out.columns)
+        out.params[i].plan = extracted_early(prune(if opt.takes(.Ranks) { without_order(out.params[i].plan, need, out.columns) } else { out.params[i].plan.clone() }, need, mut read), need, opt, mut read, mut out.columns)
         if unnested { out.params[i].plan = early_unnest(out.params[i].plan, mut out) }
-        if sums { out.params[i].plan = linear_sums(out.params[i].plan, mut out.columns) }
+        if sums { linear_sums_in(mut out.params[i].plan, mut out.columns) }
         if keys { out.params[i].plan = fewer_keys(out.params[i].plan, out.columns) }
     }
     // A shared query reads only earlier ones, so by its turn all its readers are known.
-    for k in 0..s.shared.len() {
-        let i: u64 = s.shared.len() - 1 - k
+    for k in 0..orig_shared.len() {
+        let i: u64 = orig_shared.len() - 1 - k
         if uses[i] < 2 { continue }
-        out.shared[i] = inline(s.shared[i], uses, s.shared, s.columns)
-        if apart { out.shared[i] = by_struct_fields(out.shared[i], s.shapes, mut out.columns) }
+        out.shared[i] = inline(orig_shared[i], uses, orig_shared, orig_columns)
+        if parted { out.shared[i] = by_readable(out.shared[i], mut out.columns) }
+        if apart { out.shared[i] = by_struct_fields(out.shared[i], shapes, mut out.columns) }
         if lists { out.shared[i] = lists_apart(out.shared[i], mut out.columns, kept) }
-        if picks { out.shared[i] = picked(out.shared[i], s.shapes, mut out.columns) }
+        if picks { out.shared[i] = picked(out.shared[i], shapes, mut out.columns) }
         if spelled { out.shared[i] = spelled_lists(out.shared[i], mut out) }
         out.shared[i] = rewrite(out.shared[i], asked_of(out, i), out.columns)
-        if either { out.shared[i] = either_keys(out.shared[i], mut out) }
+        if either { if either_keys_opt(out.shared[i], mut out) is .Some(q) { out.shared[i] = move q } }
         if kept { out.shared[i] = limit_kept_sides(out.shared[i]) }
         let need: Vec<u64> = read[i].clone()
-        out.shared[i] = extracted_early(prune(out.shared[i], need, mut read), need, opt, mut read, mut out.columns)
+        out.shared[i] = extracted_early(prune(if opt.takes(.Ranks) { without_order(out.shared[i], need, out.columns) } else { out.shared[i].clone() }, need, mut read), need, opt, mut read, mut out.columns)
         if unnested { out.shared[i] = early_unnest(out.shared[i], mut out) }
-        if sums { out.shared[i] = linear_sums(out.shared[i], mut out.columns) }
+        if sums { linear_sums_in(mut out.shared[i], mut out.columns) }
         if keys { out.shared[i] = fewer_keys(out.shared[i], out.columns) }
     }
     drop_unread(mut out)
+    if opt.takes(.Empty) { tell_readers(mut out) }
+    positional_reads(mut out, opt)
     if folds { fold_conditions(mut out) }
     if opt.takes(.WholeWindows) { group_windows(mut out) }
     if opt.takes(.Fuse) {
@@ -840,6 +976,9 @@ pub fn optimize(given: Statement, opt: scan.ScanOptions = scan.ScanOptions {}) -
     if opt.takes(.CaseFilters) { case_filters_all(mut out) }
     if opt.takes(.Share) { share_repeated(mut out) }
     if opt.takes(.Latest) { latest_all(mut out) }
+    if packed_keys_opt(out.plan, mut out) is .Some(q) { out.plan = move q }
+    for i in 0..out.params.len() { if packed_keys_opt(out.params[i].plan, mut out) is .Some(q) { out.params[i].plan = move q } }
+    for i in 0..out.shared.len() { if packed_keys_opt(out.shared[i], mut out) is .Some(q) { out.shared[i] = move q } }
     note_paths(mut out)
     out
 }

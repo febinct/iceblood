@@ -29,6 +29,10 @@ pub shareable extern service Machine {
     fn usage(pid: i32, flavor: i32, mut out: Usage) -> i32 = "proc_pid_rusage"
     @target(os: "macos")
     fn pid() -> i32 = "getpid"
+    @target(os: "macos")
+    fn this_host() -> u32 = "mach_host_self"
+    @target(os: "macos")
+    fn host_counts(host: u32, flavor: i32, mut out: VmStats, mut n: u32) -> i32 = "host_statistics64"
     @target(os: "windows")
     fn counters(process: i64, mut out: Counters, size: u32) -> i32 = "K32GetProcessMemoryInfo"
     @target(os: "linux")
@@ -47,6 +51,18 @@ pub shareable extern service Machine {
     fn get_mac_limit(kind: i32, mut out: Limit) -> i32 = "getrlimit"
     @target(os: "macos")
     fn set_mac_limit(kind: i32, mut limit: Limit) -> i32 = "setrlimit"
+    @target(os: "linux")
+    fn set_priority(which: i32, who: u32, nice: i32) -> i32 = "setpriority"
+    @target(os: "macos")
+    fn set_mac_priority(which: i32, who: u32, nice: i32) -> i32 = "setpriority"
+    /// Paths end with a zero.
+    @target(os: "linux")
+    fn disk(@ptr path: [u8], mut out: DiskRoom) -> i32 = "statvfs"
+    @target(os: "macos")
+    fn mac_disk(@ptr path: [u8], mut out: MacDiskRoom) -> i32 = "statvfs"
+    /// The last two are for the size of the disk and what is free of it, and may be null.
+    @target(os: "windows")
+    fn windows_disk(@ptr dir: [u8], mut free: u64, all: u64, all_free: u64) -> i32 = "GetDiskFreeSpaceExA"
 }
 
 /// Windows' `MEMORYSTATUSEX`.
@@ -60,6 +76,30 @@ priv struct MemoryStatus {
     rest: [u64; 6],
 }
 
+/// glibc's and musl's `statvfs` with 64 bits.
+@repr(C)
+priv struct DiskRoom {
+    block: u64 = 0,
+    /// The unit of the counts.
+    unit: u64 = 0,
+    blocks: u64 = 0,
+    free: u64 = 0,
+    /// What processes without privileges can have of these.
+    usable: u64 = 0,
+    rest: [u64; 11] = [0; 11],
+}
+
+/// macOS's `statvfs`.
+@repr(C)
+priv struct MacDiskRoom {
+    block: u64 = 0,
+    unit: u64 = 0,
+    blocks: u32 = 0,
+    free: u32 = 0,
+    usable: u32 = 0,
+    rest: [u32; 11] = [0; 11],
+}
+
 /// macOS's `xsw_usage`.
 @derive(Copy)
 @repr(C)
@@ -70,6 +110,10 @@ priv struct SwapUsage {
     /// The size of a page, and whether swap is encrypted.
     rest: [u32; 2] = [0; 2],
 }
+
+/// Room for macOS's `vm_statistics64` (rev 1, 38 words of 32 bits).
+@repr(C)
+priv struct VmStats { w: [u32; 38] }
 
 /// macOS's `rusage_info_v0`.
 @repr(C)
@@ -152,7 +196,11 @@ priv const WORKER_MEMORY: u64 = 250_000_000
 priv const FEW_WORKERS: u64 = 4
 
 /// How many of `n` workers to run by default when a query may gather `memory` bytes.
-pub fn workers_within(n: u64, memory: u64) -> u64 { std.num.min(n, std.num.max(memory / WORKER_MEMORY, FEW_WORKERS)) }
+pub fn workers_within(n: u64, memory: u64) -> u64
+    ensures { count => count <= n && (n == 0 || count > 0) }
+{
+    std.num.min(n, std.num.max(memory / WORKER_MEMORY, FEW_WORKERS))
+}
 
 /// The directories below /sys/fs/cgroup of the cgroups in `mine`, the text of /proc/self/cgroup, that have controller `name`, and of those
 /// above them, each with whether it is of version 2. In a container the paths may be the host's, and then only the mounted root is there.
@@ -219,6 +267,33 @@ pub fn memory_group() -> Option<MemoryGroup> needs { std.sys.Fs } {
     least_group(if mine.len() == 0 { "0::/" } else { mine }, |path: str| -> str { text_of(path) })
 }
 
+/// Bytes that Linux can still move to swap space: what the machine has free by `info`, or what the process's cgroup may take of it, by its
+/// `memory.swap.max` and `memory.swap.current`. Version 1 has neither file, and there the machine's counts.
+priv fn swap_left(info: str, most: str, used: str) -> u64 {
+    let free: u64 = 0
+    for l in info.lines() { if l.starts_with("SwapFree:") { free = std.u64.saturating_mul(first_number(l), 1024) } }
+    if most.trim().len() == 0 || most.starts_with("max") { return free }
+    std.num.min(free, std.u64.saturating_sub(first_number(most), first_number(used)))
+}
+
+/// The same for the process, whose memory `g` limits.
+priv fn free_swap(g: Option<MemoryGroup>) -> u64 needs { std.sys.Fs } {
+    let (most, used): (str, str) = ("", "")
+    if g is .Some(o) { if o.used.ends_with("/memory.current") {
+        let dir: str = std.text.replace(o.used, "/memory.current", "")
+        most = text_of("$dir/memory.swap.max")
+        used = text_of("$dir/memory.swap.current")
+    } }
+    swap_left(text_of("/proc/meminfo"), most, used)
+}
+
+test "what may still go to swap is the least of the machine's and the cgroup's" {
+    let info: str = "MemTotal: 1000 kB\nSwapTotal: 900 kB\nSwapFree: 500 kB\n"
+    assert swap_left(info, "", "") == 512_000 && swap_left(info, "max\n", "4096\n") == 512_000
+    assert swap_left(info, "0\n", "0\n") == 0 && swap_left(info, "300000\n", "100000\n") == 200_000
+    assert swap_left("MemTotal: 1000 kB\n", "max", "0") == 0
+}
+
 /// `QUOTA PERIOD` in microseconds as cores, rounded up. None without a limit, which is `max` or -1.
 priv fn cores_in(text: str) -> Option<u64> {
     let words: Vec<str> = text.trim().split(" ")
@@ -252,7 +327,12 @@ pub service Memory {
     fn strain(g: Option<MemoryGroup>) -> Strain
     /// Ends the process, and says why on standard error.
     fn give_up(why: str)
+    /// Bytes that can still be written to the file system of the directory `dir`, or none where the system doesn't say.
+    fn free_disk(dir: str) -> Option<u64>
 }
+
+/// The exit code of [[Memory.give_up]].
+pub const GAVE_UP: u8 = 53
 
 /// `M_MMAP_THRESHOLD` of glibc's `mallopt`.
 priv const MMAP_THRESHOLD: i32 = -3
@@ -260,7 +340,15 @@ priv const MMAP_THRESHOLD: i32 = -3
 priv const TRIM_THRESHOLD: i32 = -1
 priv const MOST_UNMAPPED: i32 = 33_554_432
 
+priv fn host_port() -> u32 needs { Machine } {
+    match std.os.target() {
+        .MacOs => Machine.this_host(),
+        _ => 0,
+    }
+}
+
 pub layer SystemMemory: Memory needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, Machine } {
+    let host: u32 = host_port()
     fn give_back(most: u64) {
         if held_memory() <= most { return }
         give_all_back()
@@ -273,10 +361,56 @@ pub layer SystemMemory: Memory needs { std.sys.Fs, std.sys.Stdio, std.sys.Proces
         }
     }
     fn held() -> u64 { held_memory() }
-    fn strain(g: Option<MemoryGroup>) -> Strain { memory_strain(g) }
+    fn strain(g: Option<MemoryGroup>) -> Strain { memory_strain(g, host) }
     fn give_up(why: str) {
         std.sys.Stdio.eprintln("iceblood: $why")
-        std.sys.Process.exit(1)
+        std.sys.Process.exit(GAVE_UP)
+    }
+    fn free_disk(dir: str) -> Option<u64> { disk_left(dir) }
+}
+
+/// Has Linux end process `pid` rather than this one if memory runs out. Raising that number needs no rights.
+pub fn offer_first(pid: u32) needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return }
+    let mine: i64 = std.num.parse_i64((std.sys.Fs.read_text("/proc/self/oom_score_adj") ?? "").trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return }
+    // Without /proc it stays as it is.
+    std.sys.Fs.write("/proc/$pid/oom_score_adj", std.bytes.of_str("${std.num.min(mine + 200, 1000)}")) ?? ()
+}
+
+/// Gives all threads of process `pid` this nice value, which on Linux each has for itself. Returns whether the system allowed it for
+/// all of them: only some processes may lower it. Does nothing on Windows.
+pub fn set_nice(pid: u32, nice: i32) -> bool needs { std.sys.Fs, Machine } {
+    match std.os.target() {
+        .Linux => {
+            let threads: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/proc/$pid/task") ?? []]
+            threads.all(|t: str| -> bool {
+                let id: u32 = std.num.parse_u32(t) catch { std.Malformed { .. } | std.Overflow { .. } => return true }
+                // One that ended meanwhile doesn't count.
+                Machine.set_priority(0, id, nice) == 0 || !(std.sys.Fs.exists("/proc/$pid/task/$t") ?? false)
+            })
+        }
+        .MacOs => Machine.set_mac_priority(0, pid, nice) == 0,
+        _ => true,
+    }
+}
+
+priv fn disk_left(dir: str) -> Option<u64> needs { Machine } {
+    let path: Vec<u8> = std.bytes.of_str(dir)
+    path.push(0)
+    match std.os.target() {
+        .Linux => {
+            let d = DiskRoom {}
+            if Machine.disk(path, mut d) == 0 { .Some(std.u64.saturating_mul(d.usable, d.unit)) } else { .None }
+        }
+        .MacOs => {
+            let d = MacDiskRoom {}
+            if Machine.mac_disk(path, mut d) == 0 { .Some(std.u64.saturating_mul(d.usable.to_u64(), d.unit)) } else { .None }
+        }
+        .Windows => {
+            let free: u64 = 0
+            if Machine.windows_disk(path, mut free, 0, 0) != 0 { .Some(free) } else { .None }
+        }
+        _ => .None,
     }
 }
 

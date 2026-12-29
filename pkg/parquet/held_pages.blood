@@ -1,0 +1,613 @@
+namespace parquet;
+
+// Pages of plain texts that a query takes out of the cache of decompressed pages for as long as it runs. The table of a worker's keys
+// owns such a page, and each new key is a place in it instead of a copy. Pivot's groups point into its cached pages in the same way.
+
+/// A decompressed page that was taken out of the cache: the number of its file there, and where in the file it is.
+pub struct HeldPage {
+    pub file: u64,
+    pub home: u64,
+    pub bytes: Vec<u8>,
+    pub head: Vec<u8> = [],
+}
+
+/// A decompressed page in a shared mapping held by the query: its file and offset there, and its slice of `maps[map]`.
+@derive(Copy, Eq)
+pub struct MappedPage {
+    pub file: u64,
+    pub home: u64,
+    pub map: u64,
+    pub at: u64,
+    pub len: u64,
+}
+
+/// A page that new strings are in while the cursor still reads it.
+@derive(Copy)
+priv struct Awaited {
+    /// The split that it will be.
+    priv split: u64,
+    priv file: u64,
+    priv home: u64,
+    /// The place in [[StrTable.places]] of the first string that is in it, and what all of them take.
+    priv first: u64,
+    priv used: u64,
+}
+
+/// Strings that take less than one byte in so many of a page are copied out of it.
+priv const USED_OF: u64 = 4
+/// Pages that are smaller are copied from.
+priv const LEAST_HELD: u64 = 65_536
+/// The room of each split for strings that a table with pages copies.
+priv const APART_ROOM: u64 = 262_144
+priv const NO_PAGE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Has the table hold pages from now on. Must be empty.
+pub fn StrTable.hold_pages(mut t: StrTable) { t.holds = t.len() == 0 && !t.fixed }
+
+/// Adds a copy of `s` to a split that isn't a page.
+fn StrTable.add_apart(mut t: StrTable, s: [u8]) -> u32 {
+    let x: u64 = t.put_apart(s)
+    t.places.push(x)
+    (t.len() - 1).to_u32()
+}
+
+@overflow(wrap)
+fn StrTable.put_apart(mut t: StrTable, s: [u8]) -> u64 {
+    let k: u64 = t.apart
+    if k == NO_PAGE || t.splits[k].bytes.len() + s.len() + 4 > t.splits[k].bytes.cap() {
+        k = t.splits.len()
+        t.splits.push(Split { bytes: Vec.with_capacity<u8>(std.num.max(APART_ROOM, s.len() + 4)) })
+        t.apart = k
+    }
+    t.splits[k].bytes.push_u32_le(s.len().to_u32())
+    let x: u64 = (k << PLACE_BITS) | t.splits[k].bytes.len()
+    t.splits[k].bytes.push_bytes(s)
+    x
+}
+
+/// Which of the awaited pages the page `buffer` of `other` is, or [[NO_PAGE]] if its strings have to be copied.
+fn StrTable.awaited(mut t: StrTable, other: StrTable, buffer: u64) -> u64 {
+    if !t.holds || buffer == 0 || buffer > other.lent_pages.len() { return NO_PAGE }
+    let (file, home): (u64, u64) = other.lent_pages[buffer - 1]
+    if file == 0 { return NO_PAGE }
+    for k in 0..t.awaits.len() { if t.awaits[k].file == file && t.awaits[k].home == home { return k } }
+    t.awaits.push(Awaited { split: t.splits.len(), file: file, home: home, first: t.places.len(), used: 0 })
+    t.splits.push(Split {})
+    t.awaits.len() - 1
+}
+
+/// Whether strings are in a page that the scan still reads.
+pub fn StrTable.awaits_pages(t: StrTable) -> bool { t.awaits.len() > 0 }
+
+/// Whether a string in the current window had to be added without checking an awaited page of another table.
+pub fn StrTable.had_loose_held(t: StrTable) -> bool { t.loose_held }
+
+/// [[StrTable.intern_from]] for a table that holds pages from the first page on.
+@overflow(wrap)
+fn StrTable.intern_held(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]> = .None) {
+    if t.frozen {
+        t.intern_held_frozen(other, ids, mut out, maps)
+        return
+    }
+    let hashes: [u64; 32] = [0u64; 32]
+    let found: [u64; 32] = [FREE; 32]
+    let from: [u64; 32] = [0u64; 32]
+    let to: [u64; 32] = [0u64; 32]
+    let shift: u64 = shift_for(t.slots.len())
+    let mask: u64 = t.slots.len() - 1
+    let (last, last_hash, last_id): (u64, u64, u32) = (0, 0, NO_ID)
+    let at: u64 = 0
+    out.reserve(ids.len())
+    while at < ids.len() {
+        let (k, buffer): (u64, u64) = other.spans(ids[at..ids.len()], mut from, mut to, maps)
+        let bytes: [u8] = other.buffer(buffer, maps)
+        let page: u64 = t.awaited(other, buffer)
+        let _ = hash_spans(bytes, from, to, k, mut hashes)
+        for i in 0..k { found[i] = t.slots[hashes[i] >> shift] }
+        let dirty: bool = false
+        for i in 0..k {
+            let (h, id): (u64, u64) = (hashes[i], ids[at + i])
+            let s: [u8] = bytes[from[i]..to[i]]
+            if h != last_hash || last_id == NO_ID || id != last && !same_bytes(other.at_mapped(maps, last), s) {
+                t.asked += 1
+                let hit: u32 = NO_ID
+                let j: u64 = h >> shift
+                let e: u64 = found[i]
+                if e != FREE && (e ^ h) >> 32 == 0 {
+                    if t.at_or(other, e & 0xffff_ffff, maps) is .Some(old) { if same_bytes(old, s) { hit = (e & 0xffff_ffff).to_u32() } }
+                }
+                if hit == NO_ID {
+                    let missed: bool = false
+                    if dirty || e != FREE {
+                        e = t.slots[j]
+                        while e != FREE {
+                            if (e ^ h) >> 32 == 0 {
+                                if t.at_or(other, e & 0xffff_ffff, maps) is .Some(old) {
+                                    if same_bytes(old, s) {
+                                        hit = (e & 0xffff_ffff).to_u32()
+                                        break
+                                    }
+                                } else { missed = true }
+                            }
+                            j = (j + 1) & mask
+                            e = t.slots[j]
+                        }
+                    }
+                    if hit == NO_ID {
+                        if missed {
+                            t.repeats = true
+                            t.loose_held = true
+                        }
+                        let new_id: u64 = if page == NO_PAGE { t.add(s).to_u64() } else {
+                            let x: u64 = t.len()
+                            t.places.push((t.awaits[page].split << PLACE_BITS) | from[i])
+                            t.awaits[page].used += s.len()
+                            x
+                        }
+                        t.kept = t.len()
+                        t.slots[j] = (h & 0xffff_ffff_0000_0000) | new_id
+                        dirty = true
+                        if (t.kept - t.first) * 2 > t.slots.len() {
+                            grow(mut t)
+                            shift = shift_for(t.slots.len())
+                            mask = t.slots.len() - 1
+                        }
+                        hit = new_id.to_u32()
+                    }
+                }
+                last_id = hit
+                last_hash = h
+                last = id
+            }
+            out.push(last_id.to_i64())
+        }
+        at += k
+    }
+}
+
+/// String `id` using hoisted `places` slice, which may be in a page of `other`, if one of the two has it.
+@inline
+@overflow(wrap)
+priv fn StrTable.at_or_places(t: StrTable, places: [u64], other: StrTable, id: u64, maps: Option<[std.ReadMap]>) -> Option<[u8]> from { t, other, maps } {
+    let flat: u64 = t.ends.len()
+    if id < flat {
+        let from: u64 = if id == 0 { 0 } else { t.ends[id - 1] }
+        return .Some(t.bytes[from..t.ends[id]])
+    }
+    let x: u64 = places[id - flat]
+    let (k, p): (u64, u64) = (x >> PLACE_BITS, x & PLACE_MASK)
+    if t.splits[k].map_slot != NO_SPLIT || t.splits[k].bytes.len() > 0 { return .Some(text_at(t.split_bytes(k, maps), p)) }
+    for a in t.awaits {
+        if a.split != k { continue }
+        for j in 0..other.lent_pages.len() { if other.lent_pages[j] == (a.file, a.home) { return .Some(text_at(other.buffer(j + 1, maps), p)) } }
+        return .None
+    }
+    .None
+}
+
+/// [[StrTable.intern_held]] once the slots are frozen, where awaited strings from before [[StrTable.freeze]] are read via [[StrTable.at_or_places]].
+@overflow(wrap)
+priv fn StrTable.intern_held_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]>) {
+    if t.is_flat() && t.open.len() == 0 && other.lent_pages.len() == 0 {
+        t.intern_frozen_flat(other, ids, mut out, maps)
+        return
+    }
+    let hashes: [u64; 32] = [0u64; 32]
+    let found: [u64; 32] = [FREE; 32]
+    let from: [u64; 32] = [0u64; 32]
+    let to: [u64; 32] = [0u64; 32]
+    let slots_vec: Vec<u64> = std.mem.replace<Vec<u64>>(mut t.slots, [])
+    let sieve_vec: Vec<u64> = std.mem.replace<Vec<u64>>(mut t.sieve, [])
+    let recent: Vec<u64> = std.mem.replace<Vec<u64>>(mut t.recent, [])
+    let tplaces: Vec<u64> = std.mem.replace<Vec<u64>>(mut t.places, [])
+    let thashes: Vec<u32> = std.mem.replace<Vec<u32>>(mut t.hashes, [])
+    let slots: [u64] = slots_vec.view_of()
+    let sieve: [u64] = sieve_vec.view_of()
+    let shift: u64 = shift_for(slots.len())
+    let mask: u64 = slots.len() - 1
+    let words: u64 = sieve.len() - 1
+    let rmask: u64 = recent.len() - 1
+    let asked: u64 = t.asked
+    let (last, last_hash, last_id): (u64, u64, u32) = (0, 0, NO_ID)
+    let other_flat: bool = other.places.len() == 0
+    let flat_other: u64 = other.ends.len()
+    let unmapped_splits: bool = other.splits.len() > 0 && other.mapped_spans.len() == 0
+    let at: u64 = 0
+    out.reserve(ids.len())
+    while at < ids.len() {
+        let (k, buffer): (u64, u64) = if unmapped_splits && ids[at] >= flat_other {
+            let most: u64 = std.num.min(32, ids.len() - at)
+            let pl: [u64] = other.places
+            let sp: u64 = pl[ids[at] - flat_other] >> PLACE_BITS
+            let b: [u8] = other.splits[sp].bytes
+            if flat_other == 0 && other.splits.len() == 1 {
+                for i in 0..most {
+                    let p: u64 = pl[ids[at + i]] & PLACE_MASK
+                    from[i] = p
+                    to[i] = p + std.bytes.load_u32_le(b, p - 4).to_u64()
+                }
+                (most, 1)
+            } else {
+                let n: u64 = 0
+                while n < most && ids[at + n] >= flat_other {
+                    let x: u64 = pl[ids[at + n] - flat_other]
+                    if (x >> PLACE_BITS) != sp { break }
+                    let p: u64 = x & PLACE_MASK
+                    from[n] = p
+                    to[n] = p + std.bytes.load_u32_le(b, p - 4).to_u64()
+                    n += 1
+                }
+                (n, sp + 1)
+            }
+        } else if other_flat {
+            let most: u64 = std.num.min(32, ids.len() - at)
+            let oe: [u64] = other.ends
+            for i in 0..most {
+                let id: u64 = ids[at + i]
+                from[i] = if id == 0 { 0 } else { oe[id - 1] }
+                to[i] = oe[id]
+            }
+            (most, 0)
+        } else {
+            other.spans(ids[at..ids.len()], mut from, mut to, maps)
+        }
+        let bytes: [u8] = if buffer > 0 && unmapped_splits { other.splits[buffer - 1].bytes } else if buffer == 0 { other.bytes } else { other.buffer(buffer, maps) }
+        let page: u64 = if !t.holds || buffer == 0 || buffer > other.lent_pages.len() { NO_PAGE } else {
+            let (file, home): (u64, u64) = other.lent_pages[buffer - 1]
+            if file == 0 { NO_PAGE } else {
+                let found_p: u64 = NO_PAGE
+                for aw in 0..t.awaits.len() { if t.awaits[aw].file == file && t.awaits[aw].home == home { found_p = aw; break } }
+                if found_p == NO_PAGE {
+                    t.awaits.push(Awaited { split: t.splits.len(), file: file, home: home, first: tplaces.len(), used: 0 })
+                    t.splits.push(Split {})
+                    found_p = t.awaits.len() - 1
+                }
+                found_p
+            }
+        }
+        let _ = hash_spans(bytes, from, to, k, mut hashes)
+        for i in 0..k {
+            let h: u64 = hashes[i]
+            let (word, bits): (u64, u64) = (sieve[h >> 44 & words], sieve_bits(h))
+            found[i] = if word & bits == bits { slots[h >> shift] } else { FREE }
+        }
+        tplaces.reserve(k)
+        thashes.reserve(k)
+        if page != NO_PAGE {
+            let split_hi: u64 = t.awaits[page].split << PLACE_BITS
+            let used_add: u64 = 0
+            for i in 0..k {
+                let (h, id): (u64, u64) = (hashes[i], ids[at + i])
+                let s: [u8] = bytes[from[i]..to[i]]
+                let same_prev: bool = h == last_hash && last_id != NO_ID && (id == last || if i > 0 { same_bytes(bytes[from[i - 1]..to[i - 1]], s) } else { same_bytes(other.at_mapped(maps, last), s) })
+                if !same_prev {
+                    asked += 1
+                    let e: u64 = found[i]
+                    let j: u64 = h >> shift
+                    let hit: u32 = NO_ID
+                    while e != FREE {
+                        if (e ^ h) >> 32 == 0 {
+                            if t.at_or_places(tplaces, other, e & 0xffff_ffff, maps) is .Some(old) {
+                                if same_bytes(old, s) {
+                                    hit = (e & 0xffff_ffff).to_u32()
+                                    break
+                                }
+                            }
+                        }
+                        j = (j + 1) & mask
+                        e = slots[j]
+                    }
+                    if hit != NO_ID {
+                        last_id = hit
+                    } else {
+                        let rslot: u64 = (h >> 32) & rmask
+                        let re: u64 = recent[rslot]
+                        let rhit: u32 = NO_ID
+                        if re != FREE && (re ^ h) >> 32 == 0 {
+                            if t.at_or_places(tplaces, other, re & 0xffff_ffff, maps) is .Some(old) {
+                                if same_bytes(old, s) { rhit = (re & 0xffff_ffff).to_u32() }
+                            }
+                        }
+                        if rhit != NO_ID {
+                            last_id = rhit
+                        } else {
+                            let new_id: u64 = t.ends.len() + tplaces.len()
+                            tplaces.push(split_hi | from[i])
+                            used_add += s.len()
+                            thashes.push((h >> 32).to_u32())
+                            recent[rslot] = (h & 0xffff_ffff_0000_0000) | new_id
+                            last_id = new_id.to_u32()
+                        }
+                    }
+                    last_hash = h
+                    last = id
+                }
+                out.push(last_id.to_i64())
+            }
+            t.awaits[page].used += used_add
+        } else {
+            for i in 0..k {
+                let (h, id): (u64, u64) = (hashes[i], ids[at + i])
+                let s: [u8] = bytes[from[i]..to[i]]
+                let same_prev: bool = h == last_hash && last_id != NO_ID && (id == last || if i > 0 { same_bytes(bytes[from[i - 1]..to[i - 1]], s) } else { same_bytes(other.at_mapped(maps, last), s) })
+                if !same_prev {
+                    asked += 1
+                    let e: u64 = found[i]
+                    let j: u64 = h >> shift
+                    let hit: u32 = NO_ID
+                    while e != FREE {
+                        if (e ^ h) >> 32 == 0 {
+                            if t.at_or_places(tplaces, other, e & 0xffff_ffff, maps) is .Some(old) {
+                                if same_bytes(old, s) {
+                                    hit = (e & 0xffff_ffff).to_u32()
+                                    break
+                                }
+                            }
+                        }
+                        j = (j + 1) & mask
+                        e = slots[j]
+                    }
+                    if hit != NO_ID {
+                        last_id = hit
+                    } else {
+                        let rslot: u64 = (h >> 32) & rmask
+                        let re: u64 = recent[rslot]
+                        let rhit: u32 = NO_ID
+                        if re != FREE && (re ^ h) >> 32 == 0 {
+                            if t.at_or_places(tplaces, other, re & 0xffff_ffff, maps) is .Some(old) {
+                                if same_bytes(old, s) { rhit = (re & 0xffff_ffff).to_u32() }
+                            }
+                        }
+                        if rhit != NO_ID {
+                            last_id = rhit
+                        } else {
+                            let new_id: u64 = t.ends.len() + tplaces.len()
+                            if t.holds && tplaces.len() > 0 {
+                                tplaces.push(t.put_apart(s))
+                            } else {
+                                t.bytes.push_bytes(s)
+                                t.ends.push(t.bytes.len())
+                            }
+                            thashes.push((h >> 32).to_u32())
+                            recent[rslot] = (h & 0xffff_ffff_0000_0000) | new_id
+                            last_id = new_id.to_u32()
+                        }
+                    }
+                    last_hash = h
+                    last = id
+                }
+                out.push(last_id.to_i64())
+            }
+        }
+        at += k
+    }
+    t.asked = asked
+    t.kept = t.ends.len() + tplaces.len()
+    t.slots = move slots_vec
+    t.sieve = move sieve_vec
+    t.recent = move recent
+    t.places = move tplaces
+    t.hashes = move thashes
+}
+
+/// Whether string `id` is in a page that the cursor still has.
+@inline
+@overflow(wrap)
+fn StrTable.is_awaited(t: StrTable, id: u64) -> bool { id >= t.ends.len() && t.awaits.any(|a: Awaited| -> bool { a.split == t.places[id - t.ends.len()] >> PLACE_BITS }) }
+
+/// String `id`, which may be in a page of `other`, if one of the two has it.
+@inline
+@overflow(wrap)
+fn StrTable.at_or(t: StrTable, other: StrTable, id: u64, maps: Option<[std.ReadMap]> = .None) -> Option<[u8]> from { t, other, maps } {
+    if id < t.ends.len() { return .Some(t.at(id)) }
+    let x: u64 = t.places[id - t.ends.len()]
+    let (k, p): (u64, u64) = (x >> PLACE_BITS, x & PLACE_MASK)
+    if t.splits[k].map_slot != NO_SPLIT || t.splits[k].bytes.len() > 0 { return .Some(text_at(t.split_bytes(k, maps), p)) }
+    for a in t.awaits {
+        if a.split != k { continue }
+        for j in 0..other.lent_pages.len() { if other.lent_pages[j] == (a.file, a.home) { return .Some(text_at(other.buffer(j + 1, maps), p)) } }
+        return .None
+    }
+    .None
+}
+
+/// The string at `p` of `page`, whose length is in the four bytes before it.
+@inline
+@overflow(wrap)
+priv fn text_at(page: [u8], p: u64) -> [u8] { page[p..p + std.bytes.load_u32_le(page, p - 4).to_u64()] }
+
+/// Takes `page` over if enough of it is strings of the table. A few are copied.
+pub fn StrTable.take_page(mut t: StrTable, mut page: HeldPage) {
+    for i in 0..t.awaits.len() {
+        let a: Awaited = t.awaits[i]
+        if a.file != page.file || a.home != page.home { continue }
+        if a.used < page.bytes.len() / USED_OF { return t.copy_out(page.file, page.home, page.bytes) }
+        t.awaits[i] = t.awaits[t.awaits.len() - 1]
+        let _ = t.awaits.try_pop()
+        t.splits[a.split].bytes = std.mem.take(mut page.bytes)
+        t.pages.push((a.split, a.file, a.home, std.mem.take(mut page.head)))
+        return
+    }
+}
+
+/// Copies the strings that are in a page which the cursor goes on reading.
+@overflow(wrap)
+pub fn StrTable.copy_out(mut t: StrTable, file: u64, home: u64, page: [u8]) {
+    for i in 0..t.awaits.len() {
+        let a: Awaited = t.awaits[i]
+        if a.file != file || a.home != home { continue }
+        t.awaits[i] = t.awaits[t.awaits.len() - 1]
+        let _ = t.awaits.try_pop()
+        for i in a.first..t.places.len() {
+            let x: u64 = t.places[i]
+            if x >> PLACE_BITS == a.split { t.places[i] = t.put_apart(text_at(page, x & PLACE_MASK)) }
+        }
+        return
+    }
+}
+
+/// Moves all pages to `out`, also those that it no longer needed. The strings in them can't be read any more.
+pub fn StrTable.leave_pages(mut t: StrTable, mut out: Vec<HeldPage>) {
+    t.drop_pages()
+    t.leave_unused(mut out)
+}
+
+/// Moves the pages to `out` that no string is in any more.
+pub fn StrTable.leave_unused(mut t: StrTable, mut out: Vec<HeldPage>) {
+    if t.left.len() == 0 { return }
+    for p in mut t.left { out.push(HeldPage { file: p.file, home: p.home, bytes: std.mem.take(mut p.bytes), head: std.mem.take(mut p.head) }) }
+    t.left = []
+}
+
+fn StrTable.drop_pages(mut t: StrTable) {
+    for (k, file, home, head) in mut t.pages { t.left.push(HeldPage { file: file, home: home, bytes: std.mem.take(mut t.splits[k].bytes), head: std.mem.take(mut head) }) }
+    t.pages = []
+}
+
+/// Takes the page at hand out of the cache, if the cursor may and the page is one of plain texts.
+fn check_out(mut c: ColumnCursor, file: Source, hdr: PageHeader) -> bool {
+    if !c.holds || file.kept.len() == 0 || c.file == 0 || c.codec == .Uncompressed || c.pt != .ByteArray || hdr.data_v1 is .None || page_encoding(hdr) != .Some(.Plain) { return false }
+    let size: u64 = unpacked_size(hdr)
+    if size < LEAST_HELD { return false }
+    let .Some((b, h)) = file.kept[0].check_out_with_head(c.file, c.home, size) else { return false }
+    c.sc.page_buf = move b
+    c.sc.unpacked = true
+    c.out = .Some(c.home)
+    c.out_head = move h
+    c.stats.bytes_kept += size
+    true
+}
+
+/// Keeps a reference to the mapped page `page` if enough of it is strings of the table; otherwise copies those strings out.
+/// Returns whether the table kept a reference to `page.map`.
+pub fn StrTable.take_mapped(mut t: StrTable, page: MappedPage, maps: [std.ReadMap]) -> bool {
+    for i in 0..t.awaits.len() {
+        let a: Awaited = t.awaits[i]
+        if a.file != page.file || a.home != page.home { continue }
+        if a.used < page.len / USED_OF {
+            assert page.map < maps.len()
+            t.copy_out(page.file, page.home, maps[page.map].view_of()[page.at..page.at + page.len])
+            return false
+        }
+        t.awaits[i] = t.awaits[t.awaits.len() - 1]
+        let _ = t.awaits.try_pop()
+        t.splits[a.split].map_slot = t.mapped_spans.len().to_u32()
+        t.mapped_spans.push((page.map, page.at, page.len))
+        return true
+    }
+    false
+}
+
+/// Marks the pinned shared page at hand as held in place, with no copy, when it is one of plain texts.
+fn hold_mapped_pin(mut c: ColumnCursor, file: Source, hdr: PageHeader) -> bool {
+    if !c.holds || c.pin == NO_PIN || c.file == 0 || c.codec == .Uncompressed || c.pt != .ByteArray || c.crypto is .Some(_) || hdr.data_v1 is .None || page_encoding(hdr) != .Some(.Plain) { return false }
+    let size: u64 = unpacked_size(hdr)
+    if size < LEAST_HELD { return false }
+    let .Some(p) = file.pinned else { return false }
+    let h: Home = p.homes[c.pin]
+    if h.map == NO_MAP || h.size != size { return false }
+    c.out_mapped = .Some(MappedPage { file: c.file, home: c.home, map: h.map, at: h.at, len: h.size })
+    true
+}
+
+/// Ends the use of a page that was taken out or held in a shared mapping.
+fn end_page(mut c: ColumnCursor) {
+    c.zstd_frame = zstd.Frame.empty()
+    c.zstd_decoded = 0
+    c.zstd_expected = 0
+    if c.out is .Some(h) {
+        c.done.push(HeldPage { file: c.file, home: h, bytes: std.mem.take(mut c.sc.page_buf), head: std.mem.take(mut c.out_head) })
+        c.out = .None
+    }
+    if c.out_mapped is .Some(mp) {
+        c.done_mapped.push(mp)
+        c.out_mapped = .None
+    }
+}
+
+/// Takes the dictionary page at hand out of the cache, if the cursor may and it is one of plain texts.
+fn check_out_dict(mut c: ColumnCursor, file: Source, hdr: PageHeader) -> bool {
+    if !c.holds || file.kept.len() == 0 || c.file == 0 || c.codec == .Uncompressed || c.pt != .ByteArray || c.raw || c.loose || hdr.dictionary is .None { return false }
+    let size: u64 = hdr.uncompressed_page_size.to_u64()
+    if size < LEAST_HELD { return false }
+    let .Some((b, h)) = file.kept[0].check_out_with_head(c.file, c.dict_home, size) else { return false }
+    c.sc.dict_buf = move b
+    c.sc.unpacked = true
+    c.dict_out = .Some(c.dict_home)
+    c.dict_out_head = move h
+    c.stats.bytes_kept += size
+    true
+}
+
+/// Marks the pinned shared dictionary page at hand as held in place, with no copy, when it is one of plain texts.
+fn hold_mapped_dict(mut c: ColumnCursor, file: Source, hdr: PageHeader, pin: u64) -> bool {
+    if !c.holds || pin == NO_PIN || c.file == 0 || c.codec == .Uncompressed || c.pt != .ByteArray || c.raw || c.loose || c.crypto is .Some(_) || hdr.dictionary is .None { return false }
+    let size: u64 = hdr.uncompressed_page_size.to_u64()
+    if size < LEAST_HELD { return false }
+    let .Some(p) = file.pinned else { return false }
+    let h: Home = p.homes[pin]
+    if h.map == NO_MAP || h.size != size { return false }
+    c.dict_out_mapped = .Some(MappedPage { file: c.file, home: c.dict_home, map: h.map, at: h.at, len: h.size })
+    c.dict_pin = pin
+    true
+}
+
+/// Ends the use of a dictionary page that was taken out or held in a shared mapping (if not currently lent to a `StrTable`).
+fn end_dict_page(mut c: ColumnCursor) {
+    if c.dict_lent { return }
+    if c.dict_out is .Some(h) {
+        c.done.push(HeldPage { file: c.file, home: h, bytes: std.mem.take(mut c.sc.dict_buf), head: std.mem.take(mut c.dict_out_head) })
+        c.dict_out = .None
+    }
+    if c.dict_out_mapped is .Some(mp) {
+        c.done_mapped.push(mp)
+        c.dict_out_mapped = .None
+    }
+}
+
+/// The pages taken out of the cache that the cursor is done with, all of them if it reads no more.
+pub fn cursor_done_pages(mut c: ColumnCursor, ends: bool) -> Vec<HeldPage> {
+    if ends {
+        end_page(mut c)
+        end_dict_page(mut c)
+    }
+    if c.done.len() == 0 { return [] }
+    std.mem.take(mut c.done)
+}
+
+/// The mapped shared pages that the cursor is done with, all of them if it reads no more.
+pub fn cursor_done_mapped(mut c: ColumnCursor, ends: bool) -> Vec<MappedPage> {
+    if ends {
+        end_page(mut c)
+        end_dict_page(mut c)
+    }
+    if c.done_mapped.len() == 0 { return [] }
+    std.mem.take(mut c.done_mapped)
+}
+
+/// The page at hand, if it was taken out.
+pub fn cursor_held_page(c: ColumnCursor) -> Option<(u64, u64, [u8])> from { c } { if c.out is .Some(h) { .Some((c.file, h, c.sc.page_buf)) } else { .None } }
+
+/// The mapped shared page at hand, if it is held in place.
+pub fn cursor_held_mapped(c: ColumnCursor) -> Option<MappedPage> { c.out_mapped }
+
+/// The dictionary page at hand, if it was taken out (reading from `names` if lent there).
+pub fn cursor_held_dict_page(c: ColumnCursor, names: StrTable) -> Option<(u64, u64, [u8])> from { c, names } {
+    let .Some(h) = c.dict_out else { return .None }
+    if c.dict_lent { .Some((c.file, h, names.splits[c.dict_lent_split].bytes)) } else { .Some((c.file, h, c.sc.dict_buf)) }
+}
+
+/// The mapped shared dictionary page at hand, if it is held in place.
+pub fn cursor_held_dict_mapped(c: ColumnCursor) -> Option<MappedPage> { c.dict_out_mapped }
+
+/// Takes back the page at `home` that the cursor is done with.
+fn take_done(mut c: ColumnCursor, home: u64) -> Option<HeldPage> {
+    for i in 0..c.done.len() { if c.done[i].home == home { return (try c.done.swap_remove(i)).ok() } }
+    .None
+}
+
+/// Takes back the mapped page at `home` that the cursor is done with.
+fn take_done_mapped(mut c: ColumnCursor, home: u64) -> Option<MappedPage> {
+    for i in 0..c.done_mapped.len() { if c.done_mapped[i].home == home { return (try c.done_mapped.swap_remove(i)).ok() } }
+    .None
+}

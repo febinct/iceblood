@@ -1,0 +1,95 @@
+/// MySQL wire protocol framing, authentication, and packet parser tests.
+namespace mysqlclient
+
+test "mysql_native_password and caching_sha2_password produce expected digests" {
+    let scramble: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    assert native_password_auth("", scramble) == []
+    assert caching_sha2_auth("", scramble) == []
+    let nat: Vec<u8> = native_password_auth("hunter2", scramble)
+    assert nat.len() == 20
+    let sha: Vec<u8> = caching_sha2_auth("hunter2", scramble)
+    assert sha.len() == 32
+    // Verify mathematical identity: XORing back with SHA1(scramble || SHA1(SHA1(pw))) recovers SHA1(pw).
+    let s1: [u8; 20] = std.crypto.sha1("hunter2")
+    let s2: [u8; 20] = std.crypto.sha1(s1)
+    let buf: Vec<u8> = scramble.clone()
+    buf.push_bytes(s2)
+    let s3: [u8; 20] = std.crypto.sha1(buf)
+    assert [nat[i] ^ s3[i] for i in 0..20u64] == s1.to_vec()
+    // Same check for caching_sha2_password.
+    let h1: [u8; 32] = std.crypto.sha256("hunter2")
+    let h2: [u8; 32] = std.crypto.sha256(h1)
+    let buf2: Vec<u8> = h2.to_vec()
+    buf2.push_bytes(scramble)
+    let h3: [u8; 32] = std.crypto.sha256(buf2)
+    assert [sha[i] ^ h3[i] for i in 0..32u64] == h1.to_vec()
+}
+
+test "length-encoded integers, packets, HandshakeV10, ColumnDefinition41, and text rows" {
+    let at: u64 = 0
+    assert read_lenenc_int([42], mut at) == .Some(42) && at == 1
+    at = 0
+    assert read_lenenc_int([0xfc, 0x34, 0x12], mut at) == .Some(0x1234) && at == 3
+    at = 0
+    assert read_lenenc_int([0xfd, 0x56, 0x34, 0x12], mut at) == .Some(0x123456) && at == 4
+    at = 0
+    assert read_lenenc_int([0xfe, 1, 0, 0, 0, 2, 0, 0, 0], mut at) == .Some(1u64 | (2u64 << 32)) && at == 9
+    at = 0
+    assert read_lenenc_int([0xfb], mut at) is .None
+    at = 0
+    assert read_lenenc_int([0xfc, 1], mut at) is .None
+
+    // HandshakeV10 parsing with 20-byte scramble + plugin name.
+    let hs: Vec<u8> = [10]
+    push_nul_str(mut hs, "8.0.46")
+    push_u32_le(mut hs, 7)
+    for i in 0..8u8 { hs.push(i + 1) }
+    hs.push(0)
+    push_u16_le(mut hs, (CAP_PROTOCOL_41 | CAP_SECURE_CONNECTION | CAP_SSL).to_u16())
+    hs.push(45)
+    push_u16_le(mut hs, 2)
+    push_u16_le(mut hs, (CAP_PLUGIN_AUTH >> 16).to_u16())
+    hs.push(21)
+    for _ in 0..10 { hs.push(0) }
+    for i in 0..12u8 { hs.push(i + 9) }
+    hs.push(0)
+    push_nul_str(mut hs, "caching_sha2_password")
+    let .Some(parsed) = parse_handshake(hs) else { assert false; return }
+    assert parsed.scramble.len() == 20 && parsed.auth_plugin == "caching_sha2_password"
+    assert (parsed.capabilities & CAP_SSL) != 0 && (parsed.capabilities & CAP_PLUGIN_AUTH) != 0
+
+    // ERR packet strips control bytes and preserves SQLSTATE.
+    let err: ErrPacket = parse_err([0xff, 0x15, 0x04, '#', '2', '8', '0', '0', '0', 'b', 'a', 'd', 27, 'x'])
+    assert err.code == "28000" && err.message == "bad x"
+
+    // ColumnDefinition41 distinguishes binary blobs from numeric types that also use charset 63.
+    assert parse_column_def(mk_col("id", 63, 0x08)) == .Some(("id", false, 0x08))
+    assert parse_column_def(mk_col("bin", 63, 0xfc)) == .Some(("bin", true, 0xfc))
+    assert parse_column_def(mk_col("txt", 45, 0xfc)) == .Some(("txt", false, 0xfc))
+
+    // Text row preserves NULLs and embedded NUL bytes.
+    let row: Vec<u8> = [3, 'a', 0, 'b', 0xfb, 0]
+    let .Some(vals) = parse_text_row(row, 3) else { assert false; return }
+    assert vals == [.Some(['a', 0, 'b']), .None, .Some([])]
+    assert parse_text_row([3, 'a'], 1) is .None
+    assert parse_text_row([1, 'a', 1, 'b'], 1) is .None
+
+    // Quoting escapes backticks, backslashes, and single quotes.
+    assert quote_ident("a`b") == "`a``b`"
+    assert quote_str("it's\\here") == "'it''s\\\\here'"
+}
+
+priv fn mk_col(name: str, charset: u16, col_type: u8) -> Vec<u8> {
+    let out: Vec<u8> = [3, 'd', 'e', 'f', 0, 0, 0]
+    out.push(name.len().to_u8())
+    out.push_bytes(name)
+    out.push(0)
+    out.push(0x0c)
+    push_u16_le(mut out, charset)
+    push_u32_le(mut out, 255)
+    out.push(col_type)
+    push_u16_le(mut out, 0)
+    out.push(0)
+    push_u16_le(mut out, 0)
+    out
+}

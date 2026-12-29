@@ -88,8 +88,45 @@ const checks = {
       })
     }),
 
+  /** A value in a variant is read as it is outside of one, and an integer as a BIGINT. */
+  variants: () =>
+    connected(async (c) => {
+      const values = [
+        'true', 'false', '3::bigint', '-9223372036854775807 - 1', '1.25::decimal(5, 2)', '-0.05::decimal(5, 2)', '-12345678901.5::decimal(18, 4)',
+        '-1234567890123456789012345678.0123456789::decimal(38, 10)', '1.5::float', '-2.5e300::double', "'nan'::double", "'-infinity'::double", "''", "'é'", "repeat('é', 40)", "'\\x01\\xff'::blob",
+        "date '2024-02-29'", "date '1969-12-31'", "timestamp '2024-02-29 12:30:01.123456'", "timestamp '1969-12-31 23:59:59.9995'", "timestamptz '2024-02-29 12:30:01+00'",
+        "timestamp_ns '2024-02-29 12:30:01.999999999'", "time '12:00:01.5'", "'6ccd780c-baba-1026-9564-5b8c656024db'::uuid", 'null',
+        '[]::int[]', '[1::bigint, null, 2]', "[['a'], []]", "{'a': 1::bigint, 'b': {'c': [{'d': 'é'}], 'e': null}}", "{'__proto__': 'x', 'toString': 'y'}", 'range(300)', "list_transform(range(300), lambda i: 'item ' || i)",
+      ]
+      for (const v of values) {
+        const [plain, held] = await one(c, `SELECT ${v}, (${v})::variant`)
+        assert.deepEqual(held, plain, v)
+      }
+      // Integers of any width, which a file keeps.
+      assert.deepEqual(await one(c, "SELECT 1::tinyint::variant, 70000::int::variant, {'a': 1::int}::variant"), [1n, 70000n, { a: 1n }])
+      const file = join(scratch, 'variants.parquet')
+      await c.query(`COPY (SELECT {'a': 1, 'b': -300, 'c': 70000, 'd': 5000000000}::variant AS v) TO '${file}' (FORMAT parquet, SHREDDING {v: 'STRUCT(a TINYINT, b SMALLINT, c INTEGER, d BIGINT)'})`)
+      assert.deepEqual(await one(c, `SELECT v FROM '${file}'`), [{ a: 1n, b: -300n, c: 70000n, d: 5000000000n }])
+      // More names than one byte counts, and values further apart than two do.
+      const wide = Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`name ${i}`, `${i} `.repeat(100)]))
+      assert.deepEqual(await one(c, 'SELECT ?::json::variant', [JSON.stringify(wide)]), [wide])
+      // Inside of other types.
+      assert.deepEqual(await one(c, "SELECT [1::int::variant, 'x'::variant, null], {'v': [2::bigint]::variant, 'n': 3::int}, map {'k': {'a': true}::variant}"), [
+        [1n, 'x', null], { v: [2n], n: 3 }, new Map([['k', { a: true }]]),
+      ])
+      // Of another type in each row, over several batches.
+      const mixed = "CASE i % 4 WHEN 0 THEN i::variant WHEN 1 THEN ('v' || i)::variant WHEN 2 THEN {'i': i::int}::variant END"
+      const many = await (await c.query(`SELECT ${mixed} AS v FROM range(200001) r(i)`)).rows()
+      assert.equal(many.length, 200001)
+      many.forEach(({ v }, k) => assert.deepEqual(v, [BigInt(k), `v${k}`, { i: BigInt(k) }, null][k % 4]))
+      const raw = await (await c.query("SELECT 'x'::variant AS v")).arrow()
+      assert.deepEqual(Object.keys(raw.get(0).v.toJSON()), ['metadata', 'value'])
+    }),
+
   numbers: () =>
     connected({ bigint: false }, async (c) => {
+      assert.deepEqual(await one(c, "SELECT 5::bigint::variant, [6::bigint]::variant"), [5, [6]])
+      await assert.rejects(async () => (await c.query('SELECT 9007199254740993::bigint::variant')).rows(), RangeError)
       const [row] = await (await c.query("SELECT count(*) AS n, sum(i) AS s, [max(i)] AS l, -3::hugeint AS h, 1.5::decimal(3, 1) AS d FROM range(5) r(i)")).rows()
       assert.deepEqual(row, { n: 5, s: 10, l: [4], h: -3, d: '1.5' })
       assert.equal(JSON.stringify(row), '{"n":5,"s":10,"l":[4],"h":-3,"d":"1.5"}')

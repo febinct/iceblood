@@ -65,6 +65,7 @@ priv struct ScanState {
     priv edge: i64,
     priv bar: Option<i64>,
     priv ready: Vec<Held>,
+    priv ranges: Vec<Held> = [],
     priv landed: Vec<Held>,
     priv put_off: Vec<Held>,
     priv waiting: Vec<Held>,
@@ -123,6 +124,7 @@ priv enum Outcome {
     /// The first half is done, and the other goes back.
     Cut
     Units(u8)
+    Ranges(u8)
     Fail
 }
 
@@ -161,6 +163,8 @@ priv enum PoolBug {
     NobodyThere
     /// A unit waits for room for its payload even when no other has one.
     StayInLine
+    /// Ranges are queued even when the scan mixes local and remote files.
+    MixedRanges
 }
 
 @derive(Copy, Eq)
@@ -203,6 +207,10 @@ priv struct PoolModel {
     priv helpers: u64 = 0,
     /// The most units a file has.
     priv units: u8 = 2,
+    /// The most local ranges a local file queues (0 disables range exploration).
+    priv ranges: u8 = 0,
+    /// Whether a non-brief scan may still end via `enough` while ranges or units are queued.
+    priv stop_early: bool = false,
     /// Whether a sink that is full says so for all workers, as `exec`'s do, and not each for itself.
     priv shared_full: bool = false,
     priv failures: u8 = 1,
@@ -218,6 +226,13 @@ priv fn model_plan(kind: Kind, files: Vec<(i64, i64)>, memory: u64) -> Plan {
     let order: Option<ScanOrder> = if kind == .Ordered || kind == .First { .Some(ScanOrder { col: 0, descending: false, nulls_first: false, want: 1 }) } else { .None }
     let spec = ScanSpec { columns: [Column { field_id: 1, name: "a", kind: .Int }], ranges: [], order: order, brief: kind == .Brief || kind == .First }
     Plan.new([DataFile { url: "s3://b/f", size: 1, best: f.0, worst: f.1 } for f in files], spec, ScanOptions { workers: 2, memory: memory })
+}
+
+/// A scan of files with explicit URLs (local paths or remote URLs) and worker count.
+priv fn mixed_plan(kind: Kind, urls: Vec<str>, workers: u64, memory: u64) -> Plan {
+    let order: Option<ScanOrder> = if kind == .Ordered || kind == .First { .Some(ScanOrder { col: 0, descending: false, nulls_first: false, want: 1 }) } else { .None }
+    let spec = ScanSpec { columns: [Column { field_id: 1, name: "a", kind: .Int }], ranges: [], order: order, brief: kind == .Brief || kind == .First }
+    Plan.new([DataFile { url: u.clone(), size: 1, best: 0, worst: 1 } for u in urls], spec, ScanOptions { workers: workers, memory: memory })
 }
 
 /// The [[DataFile.seq]] of a file whose units lie outside of what metadata says about it.
@@ -254,7 +269,9 @@ priv fn ScanState.real(s: ScanState, plan: Plan) -> State {
     }
     State {
         next_file: s.next_file.to_u64(), next_ahead: 0, begun: s.begun.to_u64(), past: s.past.to_u64(), edge: s.edge, bar: s.bar, firsts: [], bar_text: [], words: [], barred: 0,
-        ready: [model_unit(p, plan) for p in s.ready], landed: move landed, put_off: [model_run(p, plan) for p in s.put_off],
+        ready: [model_unit(p, plan) for p in s.ready],
+        ranges: [LocalRange { file: p.file.to_u64(), lo: 0, hi: 1, first_row: 0, size: 1 } for p in s.ranges],
+        landed: move landed, put_off: [model_run(p, plan) for p in s.put_off],
         waiting: [Waiting { run: model_run(p, plan), wanted: [], at_ns: if p.side { LATER } else { 0 } } for p in s.waiting], warm: s.warm,
         errands: [if p.stage == .Footer { Errand.Fetch { url: "", what: Parked { into: nothing(), then: .Footer { file: p.file.to_u64(), had: nothing(), tail: 0 } } } } else { .Read { run: model_run(p, plan), wanted: [] } } for p in s.errands],
         in_line: [model_run(p, plan) for p in s.in_line], paying: s.paying.to_u64(),
@@ -276,6 +293,7 @@ priv fn ScanState.take(mut s: ScanState, r: State, scan: u8) {
     s.past = r.past.to_u8()
     s.edge = r.edge
     s.ready = [Held { stage: .Unit, scan: scan, file: u.file.to_u8(), held: 0 } for u in r.ready]
+    s.ranges = [Held { stage: .Unit, scan: scan, file: q.file.to_u8(), held: 0 } for q in r.ranges]
     s.landed.truncate(r.landed.len())
     s.put_off.truncate(r.put_off.len())
     s.errands.truncate(r.errands.len())
@@ -298,7 +316,9 @@ priv fn ScanState.take(mut s: ScanState, r: State, scan: u8) {
 priv fn PoolState.locked(mut n: PoolState, m: PoolModel, i: u64, body: |std.sync.Mutex<State>| -> () from {}) {
     let lock: std.sync.Mutex<State> = std.sync.Mutex.new(n.scans[i].real(m.plans[i]))
     body(lock)
-    n.scans[i].take(lock.into_inner(), i.to_u8())
+    let r: State = lock.into_inner()
+    n.scans[i].take(r, i.to_u8())
+    release_state(move r)
 }
 
 priv fn PoolState.fail(mut n: PoolState, m: PoolModel, i: u64) {
@@ -326,14 +346,20 @@ priv fn pool_next(m: PoolModel, mut n: PoolState, w: u64) -> bool {
     for i in 0..n.scans.len() {
         if n.workers[w].over[i] { continue }
         let plan: view Plan = m.plans[i]
-        if plan.spec.brief && n.workers[w].full[i] {
+        if (plan.spec.brief || m.stop_early) && n.workers[w].full[i] {
             if m.bug != .LeaveQuietly { n.scans[i].enough = true }
             n.workers[w].over[i] = true
             changed = true
             continue
         }
         let left: u64 = plan.opt.memory
-        for k in 0..n.scans.len() { if k != i { left = std.u64.saturating_sub(left, memory_of(n.scans[k].real(m.plans[k]))) } }
+        for k in 0..n.scans.len() {
+            if k != i {
+                let other: State = n.scans[k].real(m.plans[k])
+                left = std.u64.saturating_sub(left, memory_of(other))
+                release_state(move other)
+            }
+        }
         let bar: Option<i64> = n.scans[i].bar
         let start: u64 = if plan.spec.brief && (bar is .None || plan.spec.order is .Some(_)) { m.workers } else { std.u64.MAX }
         let share: bool = n.workers[w].flying.len() < std.num.max(plan.opt.memory / m.workers, 1)
@@ -346,10 +372,14 @@ priv fn pool_next(m: PoolModel, mut n: PoolState, w: u64) -> bool {
         let kept: Vec<Held> = if m.bug == .OwnBudget && real.memory < plan.opt.memory && real.ready.len() > 0 { std.mem.replace(mut n.scans[i].put_off, []) } else { [] }
         let held_back: Vec<Held> = if m.bug == .StrictEdge && plan.spec.brief && bar is .None && real.ready.any(|u: Unit| -> bool { u.places.0 > real.edge }) { std.mem.replace(mut n.scans[i].ready, []) } else { [] }
         let in_line: Vec<Held> = if m.bug == .StayInLine && real.memory >= plan.opt.payloads { std.mem.replace(mut n.scans[i].in_line, []) } else { [] }
-        if kept.len() + held_back.len() + forgotten.len() + in_line.len() > 0 { real = n.scans[i].real(plan) }
+        if kept.len() + held_back.len() + forgotten.len() + in_line.len() > 0 {
+            release_state(move real)
+            real = n.scans[i].real(plan)
+        }
         let job: Job = next_job(mut real, plan, left, share, bar, [], false, start, m.helps(w), false)
         let hand: Option<Held> = match move job {
             .Done => {
+                release_state(move real)
                 n.workers[w].over[i] = true
                 changed = true
                 if n.scans[i].failed {
@@ -363,6 +393,7 @@ priv fn pool_next(m: PoolModel, mut n: PoolState, w: u64) -> bool {
             .Again(_) => if put_off is .Some(p) { .Some(Held { stage: .Rest, scan: p.scan, file: p.file, held: p.held }) } else { .None },
             .File(f) => .Some(Held { stage: .Footer, scan: i.to_u8(), file: f.to_u8(), held: 0 }),
             .Unit(u) => .Some(Held { stage: .Unit, scan: i.to_u8(), file: u.file.to_u8(), held: 0 }),
+            .LocalRange(r) => .Some(Held { stage: .Unit, scan: i.to_u8(), file: r.file.to_u8(), held: 0 }),
             .Ahead(_) => .None,
             .Errand(_) => errand,
             .Payload(r) => .Some(piece_of(r, i.to_u8())),
@@ -374,6 +405,7 @@ priv fn pool_next(m: PoolModel, mut n: PoolState, w: u64) -> bool {
         let waited: bool = real.waiting.len() < n.scans[i].waiting.len() || (sent && hand is .Some(p) && p.stage != .Footer)
         let let_in: bool = real.in_line.len() < n.scans[i].in_line.len()
         n.scans[i].take(real, i.to_u8())
+        release_state(move real)
         if in_line.len() > 0 { n.scans[i].in_line = move in_line }
         if kept.len() > 0 { n.scans[i].put_off = move kept }
         if held_back.len() > 0 { n.scans[i].ready = move held_back }
@@ -399,6 +431,7 @@ priv fn PoolState.pay(mut n: PoolState, m: PoolModel, w: u64, p: Held) {
     let real: State = n.scans[i].real(plan)
     let ready: Option<Run> = reserve(mut real, model_run(p.at(.Payload), plan), plan)
     n.scans[i].take(real, p.scan)
+    release_state(move real)
     if ready is .Some(r) { n.ask(m, w, piece_of(r, p.scan), false) }
 }
 
@@ -450,11 +483,24 @@ priv fn pool_do(m: PoolModel, mut n: PoolState, w: u64, out: Outcome) -> bool {
             if k == 0 { n.scans[i].edge = std.i64.MAX }
             return true
         }
+        .Ranges(k) => {
+            if p.stage != .Footer || k == 0 { return false }
+            let f: u64 = p.file.to_u64()
+            if !m.plans[i].src[f].local { return false }
+            if m.bug != .MixedRanges && !plans_in_ranges(m.plans[i], f, 100) { return false }
+            for _ in 0..k { n.scans[i].ranges.push(p.at(.Unit)) }
+            n.scans[i].open += k
+            n.scans[i].footers -= 1
+            n.scans[i].open -= 1
+            return true
+        }
         _ => {}
     }
     match p.stage {
         .Footer => { return false }
         .Unit => {
+            let local: bool = m.plans[i].src[p.file.to_u64()].local
+            if local && out is .Read | .ReadWhole | .ReadTogether | .Wait | .WaitSide { return false }
             if out is .Read | .ReadWhole | .ReadTogether | .Wait | .WaitSide { n.scans[i].warm = false }
             if out == .Close { n.scans[i].warm = true }
             match out {
@@ -483,6 +529,10 @@ priv fn pool_do(m: PoolModel, mut n: PoolState, w: u64, out: Outcome) -> bool {
                 n.scans[i].waiting.push(q)
             }
             .Close => { n.close(m, w, p, false) }
+            .CloseFull => {
+                if !m.stop_early { return false }
+                n.close(m, w, p, true)
+            }
             .Cut => {
                 if n.cuts >= m.cuts || !spec.brief { return false }
                 n.cuts += 1
@@ -576,7 +626,7 @@ priv fn pool_steps(s: PoolState) -> Vec<PoolStep> {
     for w in 0..s.workers.len() {
         out.push(.Next { w: w })
         if s.side is .Some(_) { for a in [PoolStep.LandSide { w: w }, .TakeSide { w: w }, .Untend { w: w }] { out.push(a) } }
-        for o in [Outcome.Read, .ReadWhole, .ReadTogether, .Wait, .WaitSide, .Close, .CloseFull, .PutOff, .PutOffBar, .Cut, .Units(0), .Units(1), .Units(2), .Fail] { if s.workers[w].hand is .Some(_) { out.push(.Do { w: w, out: o }) } }
+        for o in [Outcome.Read, .ReadWhole, .ReadTogether, .Wait, .WaitSide, .Close, .CloseFull, .PutOff, .PutOffBar, .Cut, .Units(0), .Units(1), .Units(2), .Ranges(1), .Ranges(2), .Ranges(3), .Fail] { if s.workers[w].hand is .Some(_) { out.push(.Do { w: w, out: o }) } }
         for k in 0..s.workers[w].flying.len() { for f in [false, true] { out.push(.Land { w: w, k: k, fails: f }) } }
     }
     out
@@ -586,7 +636,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
     fn init(m: Self, mut out: Vec<PoolState>) {
         let scans: Vec<ScanState> = []
         for p in m.plans {
-            scans.push(ScanState { next_file: 0, begun: 0, past: 0, edge: std.i64.MAX, bar: .None, ready: [], landed: [], put_off: [], waiting: [], errands: [], warm: false, in_flight: 0, footers: 0, open: p.files.len().to_u8(), memory: 0, enough: false, failed: false })
+            scans.push(ScanState { next_file: 0, begun: 0, past: 0, edge: std.i64.MAX, bar: .None, ready: [], landed: [], put_off: [], waiting: [], errands: [], warm: p.src.all(|x: Source| -> bool { x.local }), in_flight: 0, footers: 0, open: p.files.len().to_u8(), memory: 0, enough: false, failed: false })
         }
         let none: Vec<bool> = [false for _ in m.plans]
         out.push(PoolState { scans: move scans, workers: [WorkerState { hand: .None, flying: [], over: none.clone(), full: none.clone(), gone: false } for _ in 0..m.workers], cuts: 0, failures: 0, late: false })
@@ -600,6 +650,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
     fn actions(m: Self, s: PoolState, mut out: Vec<PoolStep>) {
         for a in pool_steps(s) {
             if a is .Do { out: .Units(k), .. } && k > m.units { continue }
+            if a is .Do { out: .Ranges(k), .. } && k > m.ranges { continue }
             if pool_step(m, s, a) is .Some(_) { out.push(a) }
         }
     }
@@ -609,6 +660,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
             let x: view ScanState = s.scans[i]
             if s.scans.any(|y: ScanState| -> bool { y.failed }) || x.enough || s.workers.any(|w: WorkerState| -> bool { w.full[i] }) { continue }
             let all: Vec<Held> = [p for p in x.ready]
+            for p in x.ranges { all.push(p) }
             for p in x.landed { all.push(p) }
             for p in x.put_off { all.push(p) }
             for p in x.waiting { all.push(p) }
@@ -705,7 +757,9 @@ priv fn asks_first(kind: Kind, memory: u8, helper: bool, warm: bool) -> bool {
     let unit = Held { stage: .Unit, scan: 0, file: 0, held: 0 }
     let s = ScanState { next_file: 1, begun: 1, past: 0, edge: std.i64.MAX, bar: .None, ready: [unit], landed: [Held { stage: .Whole, scan: 0, file: 0, held: 1 }], put_off: [], waiting: [], errands: [], warm: warm, in_flight: 0, footers: 0, open: 2, memory: memory, enough: false, failed: false }
     let real: State = s.real(plan)
-    next_job(mut real, plan, plan.opt.memory, true, .None, [], false, if kind == .Brief { 4 } else { std.u64.MAX }, helper, false) is .Unit(_)
+    let out: bool = next_job(mut real, plan, plan.opt.memory, true, .None, [], false, if kind == .Brief { 4 } else { std.u64.MAX }, helper, false) is .Unit(_)
+    release_state(move real)
+    out
 }
 
 test "units that wait for a read on the side go on once it is taken in" {
@@ -743,6 +797,7 @@ test "the model of the scheduler finds seeded bugs" {
         verify.breaks("nobody at the loop", try_pool(PoolModel { bug: .NobodyThere, sides: true, plans: [model_plan(.All, [(0, 1)], 2)] }), kind: .Some(.Deadlock)),
         verify.breaks("memory not returned", try_pool(PoolModel { bug: .KeepMemory, plans: [model_plan(.All, [(0, 1)], 2)] }), op: .Some("memory")),
         verify.breaks("waiting for room that nobody makes", try_pool(PoolModel { bug: .StayInLine, plans: [tight(model_plan(.All, [(0, 1)], 2), 1)] }), kind: .Some(.Deadlock)),
+        verify.breaks("local ranges in a mixed scan", try_pool(PoolModel { bug: .MixedRanges, workers: 3, units: 1, ranges: 2, failures: 0, plans: [mixed_plan(.All, ["/local/a.parquet", "s3://b/f"], 3, 2)] }), kind: .Some(.Deadlock)),
     ])
 }
 
@@ -758,10 +813,570 @@ test "the unit that has waited longest is looked at first" {
     let real: State = ScanState { next_file: 3, begun: 3, past: 0, edge: std.i64.MAX, bar: .None, ready: [], landed: [], put_off: [], waiting: [Held { stage: .Whole, scan: 0, file: f.to_u8(), held: 1 } for f in 0..3], errands: [], warm: false, in_flight: 0, footers: 0, open: 3, memory: 0, enough: false, failed: false }.real(plan)
     for f in 0..3 { assert due(mut real, 1) is .Some(q) && q.run.u.file == f }
     assert due(mut real, 1) is .None
+    release_state(move real)
 }
 
 test "a row group slightly over the part size stays whole" {
-    let part: u64 = 16_777_216
+    let part: std.NonZeroU64 = 16_777_216
     let cases: Vec<(u64, u64)> = [(0, 1), (part + 1, 1), (part * 3 / 2 - 1, 1), (part * 3 / 2, 2), (part * 2, 2), (part * 5, 5)]
     for (n, want) in cases { assert parts_of(n, part) == want }
+}
+
+
+test "a disabled scan fails before workers split files, even with no columns" {
+    let p = Plan.new([], ScanSpec { columns: [], ranges: [] }, ScanOptions { part: 0 })
+    let r: Result<State, ScanError> = try start_state(p)
+    assert r is .Err(.Table { .. })
+    if move r is .Ok(s) { release_state(move s) }
+    assert parts_of(std.u64.MAX, 1) == std.u64.MAX
+    assert parts_of(std.u64.MAX, 2) == 9_223_372_036_854_775_808u64
+    assert parts_of(std.u64.MAX, std.NonZeroU64(std.u64.MAX)) == 1
+}
+
+test "local ranges finish across mixed scans, more ranges than workers, errors, and early stop" {
+    // Mixed local + remote scan with fewer files than workers must not deadlock on ranges.
+    prove_pool(PoolModel { workers: 3, units: 1, ranges: 2, failures: 0, plans: [mixed_plan(.All, ["/local/a.parquet", "s3://b/f"], 3, 2)] })
+    // All-local scan with more ranges than workers, a helper, and a failure.
+    prove_pool(PoolModel { workers: 2, helpers: 1, units: 1, ranges: 3, failures: 1, plans: [mixed_plan(.All, ["/local/a.parquet"], 2, 2)] })
+    // All-local scan stopped early by `enough` while ranges remain queued.
+    prove_pool(PoolModel { workers: 2, helpers: 1, units: 1, ranges: 3, failures: 0, stop_early: true, shared_full: true, plans: [mixed_plan(.All, ["/local/a.parquet"], 2, 2)] })
+}
+
+// --- Exhaustive state-exploring model for ordered top-N scans with bar tightening ---
+
+/// One unit with a unique id, live row count, and place bounds, to verify no unit is lost or executed twice.
+@derive(Copy, Eq, Hash, Show)
+priv struct TopUnit {
+    priv id: u8,
+    priv file: u8,
+    priv best: i64,
+    priv worst: i64,
+    priv rows: u16 = 10,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TopHand {
+    File(u8)
+    Unit(TopUnit)
+    PutOff
+}
+
+@derive(Eq, Hash)
+priv struct TopState {
+    priv next_file: u8,
+    priv footers: u8,
+    priv open: u8,
+    priv begun: u8,
+    priv past: u8,
+    priv pruned_units: u8,
+    priv rows_queued: u16,
+    priv edge: i64,
+    priv bar: Option<i64>,
+    priv pruned_bar: Option<i64>,
+    priv ready_heap: bool,
+    priv ready_unpruned: bool,
+    priv ready: Vec<TopUnit>,
+    priv put_off: u8,
+    priv in_line: u8,
+    priv hands: Vec<Option<TopHand>>,
+    priv gone: Vec<bool>,
+    priv asleep: Vec<bool>,
+    priv wake_any: u8,
+    priv wake_caller: bool,
+    /// Bitmasks over unit ids: planned, taken via `next_job`, run to completion, dropped past bar.
+    priv planned: u16,
+    priv taken: u16,
+    priv completed: u16,
+    priv dropped: u16,
+    priv dup_taken: bool,
+    priv dup_done: bool,
+    priv dropped_tie: bool,
+    priv progress_planned: u8,
+    priv progress_finished: u8,
+    priv enough: bool,
+    priv failed: bool,
+    priv cancelled: bool,
+    priv failures_left: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv enum TopStep {
+    Next { w: u64 }
+    Wake { w: u64 }
+    PlanFile { w: u64 }
+    FailFile { w: u64 }
+    FinishUnit { w: u64, next_bar: Option<i64>, early_end: bool }
+    FinishPutOff { w: u64 }
+    TightenBar { bar: i64 }
+    Cancel
+    Rest
+}
+
+@derive(Copy, Eq)
+priv enum TopBug {
+    None
+    /// Forgets to decrement `open` when `prune_ready` drops queued units.
+    LeakOpen
+    /// Uses `>=` instead of `>` on the bar, dropping a unit tied with the bar.
+    DropTie
+    /// Forgets to subtract dropped units' rows from `rows_queued` in `prune_ready`.
+    BadRowsQueued
+    /// Omits waking a sleeping caller when `prune_ready` drops units while work waits.
+    MissPruneWake
+}
+
+priv struct TopModel {
+    priv bug: TopBug = .None,
+    priv plan: Plan,
+    /// Per file: the units produced when that file is planned.
+    priv file_units: Vec<Vec<TopUnit>>,
+    /// Distinct tightening steps the bar may move down to (e.g. [2, 1, 0]).
+    priv bars: Vec<i64>,
+    priv workers: u64 = 2,
+    priv warm: bool = true,
+    /// When true, worker 0 is a caller and later workers are helpers (can't take `in_line` or remote work).
+    priv helper_last: bool = false,
+    /// Initial number of put-off units waiting once `ready` drains.
+    priv init_put_off: u8 = 0,
+    /// Initial number of `in_line` payloads waiting for a caller.
+    priv init_in_line: u8 = 0,
+    /// When true, the caller starts asleep with a queued unit ready to be pruned by the helper.
+    priv caller_sleeping: bool = false,
+    priv allow_early: bool = false,
+    priv allow_fail: bool = false,
+    priv allow_cancel: bool = false,
+}
+
+priv fn top_unit_to_real(u: TopUnit) -> Unit {
+    Unit {
+        file: u.file.to_u64(), first: 0, rows: 1, live: [1], columns: [], pass_ppm: 1,
+        keyed: [], seq: 0, probes: [], hints: [], places: (u.best, u.worst), page_best: [],
+        seq_rank: u.id.to_u64(), counted_rows: u.rows.to_u64(),
+    }
+}
+
+priv fn dummy_put_off() -> Run {
+    Run { u: top_unit_to_real(TopUnit { id: 0, file: 0, best: 0, worst: 0, rows: 0 }), early: nothing(), late: nothing(), pass: .Whole, held: 0, due: 0, read: 0 }
+}
+
+priv fn TopState.to_real(s: TopState, m: TopModel) -> State {
+    let put_offs: Vec<Run> = []
+    for _ in 0..s.put_off { put_offs.push(dummy_put_off()) }
+    let in_lines: Vec<Run> = []
+    for _ in 0..s.in_line { in_lines.push(dummy_put_off()) }
+    State {
+        next_file: s.next_file.to_u64(), next_ahead: 0, begun: s.begun.to_u64(), past: s.past.to_u64(),
+        rows_queued: s.rows_queued.to_u64(),
+        edge: s.edge, bar: s.bar, firsts: [], bar_text: [], words: [], barred: 0,
+        pruned_units: s.pruned_units.to_u64(),
+        ready: [top_unit_to_real(u) for u in s.ready],
+        ready_heap: s.ready_heap, ready_unpruned: s.ready_unpruned, pruned_bar: s.pruned_bar,
+        landed: [], put_off: move put_offs, in_line: move in_lines, waiting: [], warm: m.warm,
+        in_flight: 0, footers: s.footers.to_u64(), open: s.open.to_u64(), memory: 0,
+        enough: s.enough, error: if s.failed || s.cancelled { .Some(.Cancelled) } else { .None },
+        workers: m.plan.opt.workers,
+    }
+}
+
+priv fn wake_all_top(mut n: TopState) {
+    for i in 0..n.asleep.len() { n.asleep[i] = false }
+    n.wake_any = 0
+    n.wake_caller = false
+}
+
+priv fn top_step(m: TopModel, s: TopState, a: TopStep) -> Option<TopState> {
+    let n: TopState = s.clone()
+    match a {
+        .Rest => return if s.gone.all(|x: bool| -> bool { x }) { .Some(move n) } else { .None },
+        .Wake { w } => {
+            if s.gone[w] || !s.asleep[w] { return .None }
+            let is_caller: bool = !(m.helper_last && w + 1 == m.workers)
+            if is_caller && s.wake_caller {
+                n.asleep[w] = false
+                n.wake_caller = false
+                return .Some(move n)
+            }
+            if s.wake_any > 0 {
+                n.asleep[w] = false
+                n.wake_any -= 1
+                return .Some(move n)
+            }
+            return .None
+        }
+        .Cancel => {
+            if !m.allow_cancel || s.cancelled || s.gone.all(|x: bool| -> bool { x }) { return .None }
+            n.cancelled = true
+            wake_all_top(mut n)
+            return .Some(move n)
+        }
+        .TightenBar { bar } => {
+            if s.gone.all(|x: bool| -> bool { x }) || s.failed || s.cancelled || s.enough { return .None }
+            if s.bar is .Some(cur) && bar >= cur { return .None }
+            n.bar = .Some(bar)
+            return .Some(move n)
+        }
+        .Next { w } => {
+            if s.gone[w] || s.asleep[w] || s.hands[w] is .Some(_) { return .None }
+            let is_helper: bool = m.helper_last && w + 1 == m.workers
+            let real: State = s.to_real(m)
+            let was_open: bool = real.open > 0
+            let before_pruned: u64 = real.pruned_units
+            let before_ready: Vec<TopUnit> = s.ready.clone()
+            let start: u64 = if m.plan.spec.brief && (s.bar is .None || m.plan.spec.order is .Some(_)) { std.num.min(m.workers, BRIEF_UNITS) } else { std.u64.MAX }
+            let lift_going: bool = m.plan.all_local && m.plan.spec.order is .Some(_) && s.bar is .Some(_)
+            let job: Job = next_job(mut real, m.plan, m.plan.opt.memory, true, s.bar, [], false, start, is_helper, false)
+            let pruned_now: u64 = real.pruned_units - before_pruned
+            if m.bug == .LeakOpen && pruned_now > 0 { real.open += pruned_now }
+            if m.bug == .DropTie && s.bar is .Some(b) {
+                for u in before_ready {
+                    if u.best == b { n.dropped_tie = true }
+                }
+            }
+            // Identify which queued units were dropped by `prune_ready` inside `next_job`.
+            let dropped_rows: u64 = 0
+            if pruned_now > 0 {
+                let kept_ids: u16 = 0
+                for u in real.ready { kept_ids = kept_ids | (1u16 << u.seq_rank.to_u16()) }
+                let popped_id: Option<u64> = match job { .Unit(u) => .Some(u.seq_rank), _ => .None }
+                if popped_id is .Some(pid) { kept_ids = kept_ids | (1u16 << pid.to_u16()) }
+                for u in before_ready {
+                    let bit: u16 = 1u16 << u.id.to_u16()
+                    if (kept_ids & bit) == 0 {
+                        if (n.completed | n.dropped) & bit != 0 { n.dup_done = true }
+                        if s.bar is .Some(b) && u.best <= b { n.dropped_tie = true }
+                        n.dropped = n.dropped | bit
+                        n.progress_finished += 1
+                        dropped_rows += u.rows.to_u64()
+                    }
+                }
+            }
+            if m.bug == .BadRowsQueued && pruned_now > 0 { real.rows_queued += dropped_rows }
+            let done_now: bool = was_open && real.open == 0
+            let wake_c: bool = !done_now && pruned_now > 0 && m.bug != .MissPruneWake && (real.in_line.len() > 0 || real.put_off.len() > 0 || (!real.warm && (real.ready.len() > 0 || real.open > std.u64.saturating_sub(real.begun, real.past))))
+            let ready_more: u64 = if real.warm { real.ready.len() } else { 0 }
+            let wake_n: u64 = if ready_more == 0 { 0 } else if lift_going { std.num.min(ready_more, m.workers) } else { 1 }
+            n.next_file = real.next_file.to_u8()
+            n.footers = real.footers.to_u8()
+            n.open = real.open.to_u8()
+            n.begun = real.begun.to_u8()
+            n.past = real.past.to_u8()
+            n.pruned_units = real.pruned_units.to_u8()
+            n.rows_queued = real.rows_queued.to_u16()
+            n.put_off = real.put_off.len().to_u8()
+            n.in_line = real.in_line.len().to_u8()
+            n.edge = real.edge
+            n.pruned_bar = real.pruned_bar
+            n.ready_heap = real.ready_heap
+            n.ready_unpruned = real.ready_unpruned
+            n.ready = [TopUnit { id: u.seq_rank.to_u8(), file: u.file.to_u8(), best: u.places.0, worst: u.places.1, rows: u.counted_rows.to_u16() } for u in real.ready]
+            match move job {
+                .Done => { n.gone[w] = true }
+                .Wait => { n.asleep[w] = true }
+                .File(f) => { n.hands[w] = .Some(.File(f.to_u8())) }
+                .Again(_) | .Payload(_) => { n.hands[w] = .Some(.PutOff) }
+                .Unit(u) => {
+                    let tu = TopUnit { id: u.seq_rank.to_u8(), file: u.file.to_u8(), best: u.places.0, worst: u.places.1, rows: u.counted_rows.to_u16() }
+                    let bit: u16 = 1u16 << tu.id.to_u16()
+                    if (n.taken & bit) != 0 { n.dup_taken = true }
+                    n.taken = n.taken | bit
+                    n.hands[w] = .Some(.Unit(tu))
+                }
+                _ => {
+                    release_state(move real)
+                    return .None
+                },
+            }
+            // Mirror `step()` wake-ups: wake_all on done, else wake_caller / wake_some bounded by sleepers.
+            let sleepers: u8 = 0
+            for i in 0..m.workers { if n.asleep[i] && !n.gone[i] { sleepers += 1 } }
+            if done_now {
+                wake_all_top(mut n)
+            } else {
+                if wake_c { n.wake_caller = true }
+                let wn: u8 = if !n.asleep[w] && !n.gone[w] && wake_n > 0 { wake_n.to_u8() } else if n.asleep[w] && pruned_now > 0 && !wake_c && wake_n > 0 && m.bug != .MissPruneWake { wake_n.to_u8() } else { 0 }
+                if wn > 0 && sleepers > 0 { n.wake_any = std.num.min(sleepers, n.wake_any + wn) }
+            }
+            release_state(move real)
+            return .Some(move n)
+        }
+        .PlanFile { w } => {
+            let .Some(.File(f)) = s.hands[w] else { return .None }
+            n.hands[w] = .None
+            let real: State = s.to_real(m)
+            let us: Vec<TopUnit> = m.file_units[f.to_u64()].clone()
+            real.open += us.len()
+            real.footers -= 1
+            real.open -= 1
+            if us.len() == 0 { real.edge = std.i64.MAX }
+            for u in us {
+                push_ready_order(mut real, m.plan.spec.order, top_unit_to_real(u))
+                n.planned = n.planned | (1u16 << u.id.to_u16())
+            }
+            n.progress_planned += us.len().to_u8()
+            n.open = real.open.to_u8()
+            n.footers = real.footers.to_u8()
+            n.rows_queued = real.rows_queued.to_u16()
+            n.edge = real.edge
+            n.ready_heap = real.ready_heap
+            n.ready_unpruned = real.ready_unpruned
+            n.ready = [TopUnit { id: u.seq_rank.to_u8(), file: u.file.to_u8(), best: u.places.0, worst: u.places.1, rows: u.counted_rows.to_u16() } for u in real.ready]
+            if real.open == 0 { wake_all_top(mut n) }
+            else if real.ready.len() > 1 {
+                let sleepers: u8 = 0
+                for i in 0..m.workers { if n.asleep[i] && !n.gone[i] { sleepers += 1 } }
+                if m.warm { n.wake_any = std.num.min(sleepers, n.wake_any + (real.ready.len() - 1).to_u8()) }
+                else { n.wake_caller = true }
+            } else if real.in_line.len() > 0 || real.put_off.len() > 0 { n.wake_caller = true }
+            release_state(move real)
+            return .Some(move n)
+        }
+        .FailFile { w } => {
+            if !m.allow_fail || s.failures_left == 0 { return .None }
+            let .Some(.File(_)) = s.hands[w] else { return .None }
+            n.hands[w] = .None
+            n.failures_left -= 1
+            if !n.enough { n.failed = true }
+            wake_all_top(mut n)
+            return .Some(move n)
+        }
+        .FinishPutOff { w } => {
+            let .Some(.PutOff) = s.hands[w] else { return .None }
+            n.hands[w] = .None
+            let real: State = s.to_real(m)
+            finish_state(mut real, 0, 0, false)
+            n.open = real.open.to_u8()
+            n.past = real.past.to_u8()
+            n.edge = real.edge
+            if real.open == 0 { wake_all_top(mut n) }
+            else if real.in_line.len() > 0 || real.put_off.len() > 0 || !m.warm { n.wake_caller = true }
+            else if real.ready.len() > 0 {
+                let sleepers: u8 = 0
+                for i in 0..m.workers { if n.asleep[i] && !n.gone[i] { sleepers += 1 } }
+                if sleepers > 0 { n.wake_any = std.num.min(sleepers, n.wake_any + 1) }
+            }
+            release_state(move real)
+            return .Some(move n)
+        }
+        .FinishUnit { w, next_bar, early_end } => {
+            let .Some(.Unit(tu)) = s.hands[w] else { return .None }
+            if early_end && !m.allow_early { return .None }
+            if next_bar is .Some(nb) {
+                if s.bar is .Some(cur) && nb >= cur { return .None }
+            }
+            n.hands[w] = .None
+            let bit: u16 = 1u16 << tu.id.to_u16()
+            if (n.completed | n.dropped) & bit != 0 { n.dup_done = true }
+            // Check real `within_bar` as `step` does after popping a unit.
+            let mut_u: Unit = top_unit_to_real(tu)
+            let dropped_here: bool = if s.bar is .Some(b) && m.plan.spec.order is .Some(o) { !within_bar(mut mut_u, o, b, [], false) } else { false }
+            if dropped_here {
+                if s.bar is .Some(b) && tu.best <= b { n.dropped_tie = true }
+                n.dropped = n.dropped | bit
+            } else {
+                n.completed = n.completed | bit
+            }
+            let real: State = s.to_real(m)
+            finish_state(mut real, tu.id.to_u64(), 0, false)
+            n.open = real.open.to_u8()
+            n.past = real.past.to_u8()
+            n.edge = real.edge
+            n.progress_finished += 1
+            if next_bar is .Some(nb) { n.bar = .Some(nb) }
+            if early_end {
+                n.enough = true
+                wake_all_top(mut n)
+            } else if real.open == 0 {
+                wake_all_top(mut n)
+            } else if real.in_line.len() > 0 || real.put_off.len() > 0 || (!m.warm && (real.ready.len() > 0 || real.open > std.u64.saturating_sub(real.begun, real.past))) {
+                n.wake_caller = true
+            } else if m.warm && real.ready.len() > 0 {
+                let sleepers: u8 = 0
+                for i in 0..m.workers { if n.asleep[i] && !n.gone[i] { sleepers += 1 } }
+                if sleepers > 0 { n.wake_any = std.num.min(sleepers, n.wake_any + 1) }
+            }
+            release_state(move real)
+            return .Some(move n)
+        }
+    }
+}
+
+impl verify.Model<TopState, TopStep> for TopModel {
+    fn init(m: Self, mut out: Vec<TopState>) {
+        let init_ready: Vec<TopUnit> = if m.caller_sleeping && m.file_units.len() > 0 { m.file_units[0].clone() } else { [] }
+        let init_rows: u16 = 0
+        let init_planned: u16 = 0
+        for u in init_ready {
+            init_rows += u.rows
+            init_planned = init_planned | (1u16 << u.id.to_u16())
+        }
+        let next_file: u8 = if m.caller_sleeping { 1 } else { 0 }
+        let asleep: Vec<bool> = [m.caller_sleeping && w == 0 for w in 0..m.workers]
+        out.push(TopState {
+            next_file: next_file, footers: 0,
+            open: (m.plan.files.len().to_u8() - next_file) + init_ready.len().to_u8() + m.init_put_off + m.init_in_line,
+            begun: m.init_put_off + m.init_in_line, past: m.init_put_off, pruned_units: 0,
+            rows_queued: init_rows, edge: std.i64.MAX,
+            bar: .None, pruned_bar: .None, ready_heap: false, ready_unpruned: init_ready.len() > 0, ready: move init_ready,
+            put_off: m.init_put_off, in_line: m.init_in_line,
+            hands: [.None for _ in 0..m.workers], gone: [false for _ in 0..m.workers], asleep: move asleep,
+            wake_any: 0, wake_caller: false,
+            planned: init_planned, taken: 0, completed: 0, dropped: 0, dup_taken: false, dup_done: false, dropped_tie: false,
+            progress_planned: init_ready.len().to_u8(), progress_finished: 0, enough: false, failed: false, cancelled: false,
+            failures_left: if m.allow_fail { 1 } else { 0 },
+        })
+    }
+    fn actions(m: Self, s: TopState, mut out: Vec<TopStep>) {
+        if top_step(m, s, .Rest) is .Some(_) { out.push(.Rest) }
+        if top_step(m, s, .Cancel) is .Some(_) { out.push(.Cancel) }
+        for b in m.bars {
+            let a = TopStep.TightenBar { bar: b }
+            if top_step(m, s, a) is .Some(_) { out.push(a) }
+        }
+        for w in 0..m.workers {
+            for a in [TopStep.Next { w: w }, .Wake { w: w }, .PlanFile { w: w }, .FailFile { w: w }, .FinishPutOff { w: w }] {
+                if top_step(m, s, a) is .Some(_) { out.push(a) }
+            }
+            if s.hands[w] is .Some(.Unit(_)) {
+                let earlies: Vec<bool> = if m.allow_early { [false, true] } else { [false] }
+                for early in earlies {
+                    let a0 = TopStep.FinishUnit { w: w, next_bar: .None, early_end: early }
+                    if top_step(m, s, a0) is .Some(_) { out.push(a0) }
+                    for b in m.bars {
+                        let ab = TopStep.FinishUnit { w: w, next_bar: .Some(b), early_end: early }
+                        if top_step(m, s, ab) is .Some(_) { out.push(ab) }
+                    }
+                }
+            }
+        }
+    }
+    fn step(m: Self, s: TopState, a: TopStep) -> Option<TopState> { top_step(m, s, a) }
+    fn check(m: Self, s: TopState, mut broken: Vec<verify.FailureId>) {
+        if s.dup_taken { broken.push(verify.FailureId.invariant("unit", .Custom("taken twice"))) }
+        if s.dup_done { broken.push(verify.FailureId.invariant("unit", .Custom("done twice"))) }
+        if s.dropped_tie { broken.push(verify.FailureId.invariant("bar", .Custom("dropped tie or kept unit"))) }
+        if !s.failed && !s.cancelled && !s.enough {
+            let sum_rows: u16 = 0
+            for u in s.ready { sum_rows += u.rows }
+            if sum_rows != s.rows_queued { broken.push(verify.FailureId.invariant("rows_queued", .Custom("mismatch"))) }
+            let in_hand: u8 = 0
+            let hand_footers: u8 = 0
+            for h in s.hands {
+                if h is .Some(.File(_)) { in_hand += 1; hand_footers += 1 }
+                else if h is .Some(.Unit(_) | .PutOff) { in_hand += 1 }
+            }
+            if hand_footers != s.footers { broken.push(verify.FailureId.invariant("footers", .Custom("wrong"))) }
+            let unopened: u8 = m.plan.files.len().to_u8() - s.next_file
+            if s.ready.len().to_u8() + s.put_off + s.in_line + in_hand + unopened != s.open { broken.push(verify.FailureId.invariant("open", .Custom("wrong"))) }
+            // Every non-terminal state with work left must have a worker awake or a wake-up on its way.
+            if s.open > 0 && !s.gone.all(|x: bool| -> bool { x }) {
+                let any_awake: bool = false
+                for w in 0..m.workers {
+                    if !s.gone[w] && !s.asleep[w] { any_awake = true }
+                }
+                let has_wake: bool = s.wake_any > 0 || s.wake_caller
+                if !any_awake && !has_wake { broken.push(verify.FailureId.invariant("wake", .Custom("all asleep with work left"))) }
+            }
+            if s.gone.all(|x: bool| -> bool { x }) {
+                if s.open != 0 { broken.push(verify.FailureId.invariant("units", .Custom("open left"))) }
+                if s.rows_queued != 0 { broken.push(verify.FailureId.invariant("rows_queued", .Custom("left"))) }
+                if s.begun + m.init_put_off != s.past { broken.push(verify.FailureId.invariant("begun", .Custom("mismatch"))) }
+                if (s.completed | s.dropped) != s.planned { broken.push(verify.FailureId.invariant("units", .Custom("lost"))) }
+                if s.progress_finished != s.progress_planned { broken.push(verify.FailureId.invariant("progress", .Custom("mismatch"))) }
+            }
+        }
+    }
+}
+
+impl verify.Temporal<TopState, TopStep, PoolGoal, u8> for TopModel {
+    fn holds(_m: Self, _p: PoolGoal, s: TopState) -> bool { s.gone.all(|x: bool| -> bool { x }) }
+    fn law(_m: Self, a: TopStep) -> Option<u8> {
+        match a { .Next { w } | .Wake { w } | .PlanFile { w } | .FailFile { w } | .FinishUnit { w, .. } | .FinishPutOff { w } => .Some(w.to_u8()), _ => .None }
+    }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(m: Self, mut props: Vec<verify.Property<PoolGoal>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.Eventually { pred: .AllGone })
+        for w in 0..m.workers { fair.push(.Weak { law: w.to_u8() }) }
+    }
+}
+
+impl verify.Named<TopStep> for TopModel {
+    fn action_name(_m: Self, a: TopStep) -> str {
+        match a {
+            .Next { .. } => "next", .Wake { .. } => "wake", .PlanFile { .. } => "plan file", .FailFile { .. } => "fail file",
+            .FinishUnit { .. } => "finish unit", .FinishPutOff { .. } => "finish put_off", .TightenBar { .. } => "tighten bar", .Cancel => "cancel", .Rest => "rest",
+        }
+    }
+}
+
+priv fn top_local_plan(files: Vec<(i64, i64)>) -> Plan {
+    let order = ScanOrder { col: 0, descending: false, nulls_first: false, want: 1 }
+    let spec = ScanSpec { columns: [Column { field_id: 1, name: "a", kind: .Int }], ranges: [], order: .Some(order), brief: true }
+    Plan.new([DataFile { url: "/local/f$i.parquet", size: 1, best: files[i].0, worst: files[i].1 } for i in 0..files.len()], spec, ScanOptions { workers: 2, memory: 2 })
+}
+
+priv fn prove_top(move m: TopModel) needs { std.test.Asserts } {
+    let spec = verify.spec<TopModel, TopState, TopStep>(move m)
+    let space = spec.explore(.{ name: "topn", deadlock: true })
+    spec.liveness(space, .{ name: "topn" })
+}
+
+test "top-N bar tightening drops queued units without losing or duplicating any and always ends" {
+    // Three files with units spanning ties (1), past-bar (2, 3), and missing statistics (ANY_PLACE), with distinct row counts.
+    let files: Vec<(i64, i64)> = [(std.i64.MIN, std.i64.MAX), (1, 3), (2, 4)]
+    let units: Vec<Vec<TopUnit>> = [
+        [TopUnit { id: 0, file: 0, best: std.i64.MIN, worst: std.i64.MAX, rows: 11 }, TopUnit { id: 1, file: 0, best: 2, worst: 4, rows: 17 }],
+        [TopUnit { id: 2, file: 1, best: 1, worst: 2, rows: 23 }, TopUnit { id: 3, file: 1, best: 3, worst: 4, rows: 29 }],
+        [TopUnit { id: 4, file: 2, best: 2, worst: 3, rows: 31 }],
+    ]
+    // 1. Bar tightens while units are queued, taken, and finishing (tracks rows_queued and wakes).
+    prove_top(TopModel { plan: top_local_plan(files), file_units: units.clone(), bars: [2, 1] })
+    // 2. Same with an early end (`enough`).
+    prove_top(TopModel { plan: top_local_plan(files), file_units: units.clone(), bars: [1], allow_early: true })
+    // 3. Same with a failing file.
+    prove_top(TopModel { plan: top_local_plan(files), file_units: units.clone(), bars: [1], allow_fail: true })
+    // 4. Same with a cancelled scan.
+    prove_top(TopModel { plan: top_local_plan(files), file_units: units.clone(), bars: [1], allow_cancel: true })
+    // 5. Sleeping caller with put-off / in-line work when helper prunes the last queued units.
+    let wake_files: Vec<(i64, i64)> = [(0, 4)]
+    let wake_units: Vec<Vec<TopUnit>> = [[TopUnit { id: 0, file: 0, best: 3, worst: 4, rows: 19 }]]
+    prove_top(TopModel { plan: top_local_plan(wake_files), file_units: wake_units.clone(), bars: [2], helper_last: true, init_put_off: 1, caller_sleeping: true })
+    prove_top(TopModel { plan: top_local_plan(wake_files), file_units: wake_units.clone(), bars: [2], helper_last: true, init_in_line: 1, caller_sleeping: true })
+    // 6. Verify the model catches seeded accounting, rows_queued, tie-dropping, and missed-wake bugs.
+    verify.assert_all_break([
+        verify.breaks("leaked open on prune_ready", verify.spec<TopModel, TopState, TopStep>(TopModel { bug: .LeakOpen, plan: top_local_plan(files), file_units: units.clone(), bars: [1] }).try_explore(.{ name: "topn", deadlock: true }).verdict, op: .Some("open")),
+        verify.breaks("bad rows_queued on prune_ready", verify.spec<TopModel, TopState, TopStep>(TopModel { bug: .BadRowsQueued, plan: top_local_plan(files), file_units: units.clone(), bars: [1] }).try_explore(.{ name: "topn", deadlock: true }).verdict, op: .Some("rows_queued")),
+        verify.breaks("dropped tie with bar", verify.spec<TopModel, TopState, TopStep>(TopModel { bug: .DropTie, plan: top_local_plan(files), file_units: units, bars: [1] }).try_explore(.{ name: "topn", deadlock: true }).verdict, op: .Some("bar")),
+        verify.breaks("missed caller wake on prune_ready", verify.spec<TopModel, TopState, TopStep>(TopModel { bug: .MissPruneWake, plan: top_local_plan(wake_files), file_units: wake_units, bars: [2], helper_last: true, init_in_line: 1, caller_sleeping: true }).try_explore(.{ name: "topn", deadlock: true }).verdict, op: .Some("wake")),
+    ])
+}
+
+test "top-N equal first 8 bytes stays queued when text bound is absent or tied" {
+    let asc = ScanOrder { col: 0, descending: false, nulls_first: false, want: 1 }
+    let desc = ScanOrder { col: 0, descending: true, nulls_first: false, want: 1 }
+    let p: i64 = 42
+    let u_no_text: Unit = top_unit_to_real(TopUnit { id: 0, file: 0, best: p, worst: p })
+    let u_tie: Unit = top_unit_to_real(TopUnit { id: 1, file: 0, best: p, worst: p })
+    u_tie.best_text = std.bytes.of_str("prefix00_b")
+    let u_past: Unit = top_unit_to_real(TopUnit { id: 2, file: 0, best: p, worst: p })
+    u_past.best_text = std.bytes.of_str("prefix00_z")
+    let ba: Vec<u8> = std.bytes.of_str("prefix00_a")
+    let bb: Vec<u8> = std.bytes.of_str("prefix00_b")
+    let bz: Vec<u8> = std.bytes.of_str("prefix00_z")
+    // Equal first 8 bytes without full text bound must stay queued (both open and shut bar).
+    assert !past_order_bar(u_no_text, asc, p, ba.view_of(), false)
+    assert !past_order_bar(u_no_text, asc, p, ba.view_of(), true)
+    assert !past_order_bar(u_no_text, desc, p, bz.view_of(), true)
+    // Equal first 8 bytes with empty bar text must stay queued in both past_order_bar and within_bar.
+    assert !past_order_bar(u_past, asc, p, [], false)
+    assert !past_order_bar(u_past, asc, p, [], true)
+    let u_check: Unit = u_past.clone()
+    assert within_bar(mut u_check, asc, p, [], false)
+    assert within_bar(mut u_check, asc, p, [], true)
+    // Exact tie stays queued when bar is not shut, drops when shut.
+    assert !past_order_bar(u_tie, asc, p, bb.view_of(), false)
+    assert past_order_bar(u_tie, asc, p, bb.view_of(), true)
+    // Strictly past with both text bounds present drops in ASC, stays in DESC.
+    assert past_order_bar(u_past, asc, p, bb.view_of(), false)
+    assert !within_bar(mut u_check, asc, p, bb.view_of(), false)
+    assert !past_order_bar(u_past, desc, p, bb.view_of(), false)
 }

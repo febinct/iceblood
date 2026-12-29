@@ -39,7 +39,7 @@ SELECT * FROM glob('data/*');
 | `can_have_nan` | Accepted for compatibility: files whose statistics leave out `NaN` counts are never pruned wrongly, with or without it |
 | `allow_empty` | Return zero rows instead of an error when a glob matches no files |
 
-Without `union_by_name`, the schema of the first file governs the query; subsequent files missing a referenced column or using an incompatible type, nested ones included, fail the query, where DuckDB casts. If a file is modified in place mid-scan, the query fails rather than returning inconsistent data.
+Without `union_by_name`, the schema of the first file governs the query, and a later file that lacks a referenced column fails it. Values of other types are cast to those of the first file, as in DuckDB, if there are at most 64 files. With more, or with types that have no cast or nested ones that differ, queries that read the column fail. A column whose type in the first file is Arrow's null type, as pyarrow and pandas write one without any value, takes its type from the first file that has another, where DuckDB refuses the later file. If a file is modified in place mid-scan, the query fails rather than returning inconsistent data.
 
 As in DuckDB, a column whose name an earlier one has in any case gets a number: `a`, `A`, `a` are read as `a`, `A_1`, `a_2`. `"a.b"` is the column of that name, and `a.b` the field `b` of the struct `a`.
 
@@ -99,6 +99,7 @@ COPY sales.orders FROM 'orders.parquet';
 | `parquet_version` | `V1` (default) writes plain and dictionary pages, which every reader takes. `V2` also uses `DELTA_BINARY_PACKED` and `DELTA_LENGTH_BYTE_ARRAY` where they are smaller |
 | `data_page_size_limit`, `string_dictionary_page_size_limit`, `dictionary_size_limit` | Maximum bytes of a page before compression (default 1 MiB, and never more than 16,384 rows), bytes of a dictionary (default 1 MiB), and values of a dictionary (default 65,536; `0` for no dictionaries) |
 | `order_by` | Columns or expressions over the output columns to sort each file by, `ORDER_BY (day DESC, id NULLS LAST)`. The target is a directory. Unlike in DuckDB, whose files are sorted runs, rows without `partition_by` are also in order from one file to the next |
+| `partition_path` | Expression over the `partition_by` columns that names the directory of each partition, relative to the target, in place of `key=value`: `PARTITION_PATH format('{}/{:02d}', year, month)`. Fails if two partitions share a directory, or if a path is null, empty, absolute, or contains `..`. Not with `hive_file_pattern false` |
 | `partition_by` | Columns used to create Hive partition directories (`year=2026/...`). Partition columns are omitted from the data files unless `write_partition_columns` is set |
 | `file_size_bytes`, `row_groups_per_file`, `per_thread_output` | File-splitting controls: rotate after a target size (e.g. `'500MB'`), after a row-group count, or write several files side by side: one per worker thread, up to 16, and one more for rows left at the end that are too few for a row group of their own. A fast local disk takes several files faster than one, since the kernel serializes buffered writes to a file |
 | `overwrite`, `overwrite_or_ignore`, `append` | Directory conflict modes (non-empty target directories error by default): replace **all** files in the directory, replace only colliding filenames, or add uniquely named files |
@@ -106,6 +107,7 @@ COPY sales.orders FROM 'orders.parquet';
 | `write_bloom_filter`, `bloom_filter_false_positive_ratio` | Dictionary-encoded columns get Bloom filters by default, all columns if either option is given, and none with `false`; share of absent values a filter may let through (default `0.01`) |
 | `field_ids` | Field ids of the columns: `'auto'` numbers them from 0, `{id: 1, s: {__duckdb_field_id: 2, x: 3}}` sets those of `id`, `s` and its field `x` |
 | `shredding` | Columns that a `VARIANT` is split into, by name: `{v: 'STRUCT(a BIGINT, b VARCHAR[])'}`. A value that doesn't fit its column stays in the binary `value` beside it. `'NULL'` splits nothing. By default the columns are chosen from up to 4,096 rows spread over the first ones written |
+| `compression_level` | Accepted with `zstd` for compatibility, from -131072 to 22. Files are written at one level whatever it says |
 | `kv_metadata` | Custom Parquet footer key-value metadata (e.g. `{source: 'crm'}`). A value can be a blob, `'\xC3\xB6'::BLOB`, whose bytes have to be UTF-8 |
 | `return_files` | Include written file paths in the statement result |
 | `return_stats` | Return a row for each file: `filename`, `count`, `file_size_bytes`, `footer_size_bytes`, `column_statistics` (for each column, list, map and struct a map of `num_values`, `null_count`, `min`, `max`, …), `partition_keys` and `extra_info` with `row_group_count`. Not for CSV or JSON |

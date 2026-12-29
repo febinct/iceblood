@@ -35,6 +35,8 @@ write('lists', pa.table({'l': [[x, x[:9]] for x in texts['j'].to_pylist()]}), LI
 shared = document(0, 60_000)
 write('delta_shared', pa.table({'id': range(5000), 'j': [f'{shared}{i}' for i in range(5000)]}), compression='zstd', use_dictionary=False,
       column_encoding={'id': 'PLAIN', 'j': 'DELTA_BYTE_ARRAY'})
+# More pages in a column chunk than two bytes can count.
+write('many_pages', pa.table({'id': range(70_000), 'j': ['{"n":[%d]}' % (i % 900) for i in range(70_000)]}), compression='none', use_dictionary=False, data_page_size=1, write_batch_size=1)
 # 20 million values in one page and 80 million rows in one row group.
 n = 20_000_000
 many = pa.table({'k': pa.concat_arrays([pa.repeat(pa.scalar(7, pa.int64()), n // 2), pa.repeat(pa.scalar(9, pa.int64()), n // 2)]), 'z': pa.nulls(n, pa.string()),

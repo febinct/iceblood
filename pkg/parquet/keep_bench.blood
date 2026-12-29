@@ -1,0 +1,209 @@
+namespace parquet
+
+priv const KEEP_BENCH_N: u64 = 61440
+priv const KEEP_BENCH_BATCH: u64 = 2048
+priv const KEEP_BENCH_DICT: u64 = 2526
+
+priv fn make_bench_data(dict_len: u64) -> (Vec<u32>, Vec<u8>) {
+    let r: std.rand.Rng = std.rand.seeded(42)
+    let passes: Vec<u8> = [if i % 7 == 0 { 1u8 } else { 0u8 } for i in 0..dict_len]
+    let codes: Vec<u32> = [r.below(dict_len).to_u32() for _ in 0..KEEP_BENCH_N]
+    (codes, passes)
+}
+
+@overflow(wrap)
+priv fn check_bench_out(codes: [u32], passes: [u8], got: [u64]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..codes.len() {
+        let bit: u64 = (got[i >> 6] >> (i & 63)) & 1
+        assert bit == passes[codes[i].to_u64()].to_u64()
+        sum += bit
+    }
+    sum
+}
+
+/// Previous chain: 64-step shift-and-or dependency per word.
+@inline(never)
+@overflow(wrap)
+priv fn passing_chain(codes: [u32], passes: [u8], mut out: [u64]) requires (codes.len() + 63) / 64 <= out.len() {
+    for w in 0..codes.len() / 64 {
+        let of: [u32] = codes[w * 64..w * 64 + 64]
+        let x: u64 = 0
+        for j in 0..64 { x = (x >> 1) | (passes[of[j].to_u64()].to_u64() << 63) }
+        out[w] = x
+    }
+}
+
+/// Previous `few_passing` on 32-bit SIMD lanes (8 codes at a time).
+@inline(never)
+@overflow(wrap)
+priv fn few_passing_u32x8(codes: [u32], passes: [u8], mut out: [u64]) requires passes.len() <= 64 && codes.len() / 64 <= out.len() {
+    let set: u64 = 0
+    for i in 0..passes.len() { set |= passes[i].to_u64() << i }
+    let (low, high) = (std.simd.u32x8.splat((set & 0xffff_ffff).to_u32()), std.simd.u32x8.splat((set >> 32).to_u32()))
+    let (one, last, zero) = (std.simd.u32x8.splat(1), std.simd.u32x8.splat(31), std.simd.u32x8.splat(0))
+    let five = std.simd.u32x8.splat(5)
+    for w in 0..codes.len() / 64 {
+        let of: [u32] = codes[w * 64..w * 64 + 64]
+        let x: u64 = 0
+        for j in 0..8 {
+            let code: simd<u32, 8> = std.simd.u32x8.load_slice(of, j * 8)
+            let upper: simd<u32, 8> = zero - (code >> five)
+            let hit: simd<u32, 8> = (((low ^ ((low ^ high) & upper)) >> (code & last)) & one)
+            x |= (hit != zero).bitmask().to_u64() << (j * 8)
+        }
+        out[w] = x
+    }
+}
+
+/// Encodes `codes` as one bit-packed RLE stream of width `w` (multiple of 8 codes).
+@overflow(wrap)
+priv fn pack_rle_stream(codes: [u32], w: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let groups: u64 = codes.len() / 8
+    let hdr: u64 = groups * 2 + 1
+    while hdr >= 128 {
+        out.push((hdr & 127 | 128).to_u8())
+        hdr = hdr >> 7
+    }
+    out.push(hdr.to_u8())
+    let bits: u64 = 0
+    let held: u64 = 0
+    for c in codes {
+        bits |= c.to_u64() << held
+        held += w
+        while held >= 8 {
+            out.push((bits & 255).to_u8())
+            bits = bits >> 8
+            held -= 8
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn run_passing_bench(mut b: std.perf.Bencher, dict_len: u64, f: |[u32], [u8], mut [u64]| -> ()) -> u64 {
+    let (codes, passes) = make_bench_data(dict_len)
+    let out = Vec.filled<u64>(KEEP_BENCH_N / 64, 0)
+    b.set_bytes_per_iter(KEEP_BENCH_N * 4)
+    while b.step() {
+        for batch in 0..KEEP_BENCH_N / KEEP_BENCH_BATCH {
+            let lo: u64 = batch * KEEP_BENCH_BATCH
+            let wo: u64 = lo / 64
+            f(codes[lo..lo + KEEP_BENCH_BATCH], passes, mut out[wo..wo + KEEP_BENCH_BATCH / 64])
+        }
+        let _ = out[0].black_box()
+    }
+    check_bench_out(codes, passes, out)
+}
+
+pub fn bench_passing_chain(mut b: std.perf.Bencher) -> u64 {
+    run_passing_bench(mut b, KEEP_BENCH_DICT, |c, p, mut o| { passing_chain(c, p, mut o) })
+}
+
+pub fn bench_passing_bits_2526(mut b: std.perf.Bencher) -> u64 {
+    run_passing_bench(mut b, KEEP_BENCH_DICT, |c, p, mut o| { passing_bits(c, p, mut o) })
+}
+
+pub fn bench_few_u32x8_50(mut b: std.perf.Bencher) -> u64 {
+    run_passing_bench(mut b, 50, |c, p, mut o| { few_passing_u32x8(c, p, mut o) })
+}
+
+pub fn bench_few_bytes_50(mut b: std.perf.Bencher) -> u64 {
+    run_passing_bench(mut b, 50, |c, p, mut o| { few_passing(c, p, mut o) })
+}
+
+pub fn bench_few_u32x8_11(mut b: std.perf.Bencher) -> u64 {
+    run_passing_bench(mut b, 11, |c, p, mut o| { few_passing_u32x8(c, p, mut o) })
+}
+
+pub fn bench_few_bytes_11(mut b: std.perf.Bencher) -> u64 {
+    run_passing_bench(mut b, 11, |c, p, mut o| { few_passing(c, p, mut o) })
+}
+
+@overflow(wrap)
+priv fn run_rle_bench(mut b: std.perf.Bencher, dict_len: u64, w: u64, direct: bool) -> u64 {
+    let (codes, passes) = make_bench_data(dict_len)
+    let stream: Vec<u8> = pack_rle_stream(codes, w)
+    let tmp = Vec.filled<u32>(KEEP_BENCH_BATCH, 0)
+    let out = Vec.filled<u64>(KEEP_BENCH_N / 64, 0)
+    let .Ok(bw) = try rle_width(w) else { assert false; return 0 }
+    b.set_bytes_per_iter(KEEP_BENCH_N * w / 8)
+    while b.step() {
+        let st = RleState { pos: 0, bw: bw, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+        for batch in 0..KEEP_BENCH_N / KEEP_BENCH_BATCH {
+            let wo: u64 = batch * (KEEP_BENCH_BATCH / 64)
+            if direct {
+                for j in wo..wo + KEEP_BENCH_BATCH / 64 { out[j] = 0 }
+                let .Ok(_) = try rle_passing_bits(stream, mut st, KEEP_BENCH_BATCH, passes, mut out.slice_mut(wo, wo + KEEP_BENCH_BATCH / 64)) else { assert false; return 0 }
+            } else {
+                let .Ok(_) = try rle_fill(stream, mut st, KEEP_BENCH_BATCH, mut tmp) else { assert false; return 0 }
+                assert codes_max(tmp).to_u64() < dict_len
+                few_passing(tmp, passes, mut out.slice_mut(wo, wo + KEEP_BENCH_BATCH / 64))
+            }
+        }
+        let _ = out[0].black_box()
+    }
+    check_bench_out(codes, passes, out)
+}
+
+pub fn bench_rle_unpack_then_few_w6_50(mut b: std.perf.Bencher) -> u64 {
+    run_rle_bench(mut b, 50, 6, false)
+}
+
+pub fn bench_rle_direct_w6_50(mut b: std.perf.Bencher) -> u64 {
+    run_rle_bench(mut b, 50, 6, true)
+}
+
+pub fn bench_rle_unpack_then_few_w4_11(mut b: std.perf.Bencher) -> u64 {
+    run_rle_bench(mut b, 11, 4, false)
+}
+
+pub fn bench_rle_direct_w4_11(mut b: std.perf.Bencher) -> u64 {
+    run_rle_bench(mut b, 11, 4, true)
+}
+
+@overflow(wrap)
+priv fn run_rle_wide_bench(mut b: std.perf.Bencher, dict_len: u64, w: u64, direct: bool) -> u64 {
+    let (codes, passes) = make_bench_data(dict_len)
+    let padded: Vec<u8> = passes.clone()
+    let cap: u64 = 1u64 << w
+    if cap > padded.len() { padded.resize_u8(cap, PASS_INVALID) }
+    let stream: Vec<u8> = pack_rle_stream(codes, w)
+    let tmp = Vec.filled<u32>(KEEP_BENCH_BATCH, 0)
+    let out = Vec.filled<u64>(KEEP_BENCH_N / 64, 0)
+    let .Ok(bw) = try rle_width(w) else { assert false; return 0 }
+    b.set_bytes_per_iter(KEEP_BENCH_N * w / 8)
+    while b.step() {
+        let st = RleState { pos: 0, bw: bw, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+        for batch in 0..KEEP_BENCH_N / KEEP_BENCH_BATCH {
+            let wo: u64 = batch * (KEEP_BENCH_BATCH / 64)
+            if direct {
+                for j in wo..wo + KEEP_BENCH_BATCH / 64 { out[j] = 0 }
+                let .Ok(_) = try rle_passing_wide_bits(stream, mut st, KEEP_BENCH_BATCH, padded, dict_len, mut out.slice_mut(wo, wo + KEEP_BENCH_BATCH / 64)) else { assert false; return 0 }
+            } else {
+                let .Ok(_) = try rle_fill(stream, mut st, KEEP_BENCH_BATCH, mut tmp) else { assert false; return 0 }
+                assert codes_max(tmp).to_u64() < dict_len
+                passing_bits(tmp, passes, mut out.slice_mut(wo, wo + KEEP_BENCH_BATCH / 64))
+            }
+        }
+        let _ = out[0].black_box()
+    }
+    check_bench_out(codes, passes, out)
+}
+
+pub fn bench_rle_unpack_then_pass_w12_2526(mut b: std.perf.Bencher) -> u64 {
+    run_rle_wide_bench(mut b, KEEP_BENCH_DICT, 12, false)
+}
+
+pub fn bench_rle_direct_w12_2526(mut b: std.perf.Bencher) -> u64 {
+    run_rle_wide_bench(mut b, KEEP_BENCH_DICT, 12, true)
+}
+
+pub fn bench_rle_unpack_then_pass_w16_20000(mut b: std.perf.Bencher) -> u64 {
+    run_rle_wide_bench(mut b, 20000, 16, false)
+}
+
+pub fn bench_rle_direct_w16_20000(mut b: std.perf.Bencher) -> u64 {
+    run_rle_wide_bench(mut b, 20000, 16, true)
+}

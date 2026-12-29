@@ -95,6 +95,37 @@ test "views can read files, and their functions are their own" {
     }
 }
 
+priv fn view_rows(text: str, dir: str, mut lake: Lake, pool: objstore.Pool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let a: Answer = execute(text, [], mut lake, pool, Limits { dir: dir.clone(), scan: scan.ScanOptions { workers: 2 } })?
+    [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()]
+}
+
+test "views over read_csv work in attached databases" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all("$d/dt=2026-01-01")?
+        std.sys.Fs.make_dir_all("$d/dt=2026-01-02")?
+        let a: [u8] = "id,v\n1,10\n"
+        let b: [u8] = "id,v\n2,20\n"
+        std.sys.Fs.write("$d/dt=2026-01-01/a.csv", a.to_vec())?
+        std.sys.Fs.write("$d/dt=2026-01-02/b.csv", b.to_vec())?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.start(Start { folder: "", bare: true })?
+        defer lake.close()
+        assert view_rows("ATTACH ':memory:' AS lab", d, mut lake, pool)? == []
+        assert set_up("USE lab", mut lake)?
+        assert view_rows("CREATE VIEW v1 AS SELECT * FROM read_csv('$d/dt=*/*.csv', hive_partitioning = true)", d, mut lake, pool)? == []
+        assert view_rows("SELECT id, v, dt FROM v1 WHERE dt = '2026-01-02'", d, mut lake, pool)? == ["2|20|2026-01-02"]
+        assert view_rows("CREATE VIEW v2 AS SELECT id, v FROM v1 WHERE dt = '2026-01-01'", d, mut lake, pool)? == []
+        assert view_rows("SELECT * FROM v2", d, mut lake, pool)? == ["1|10"]
+        assert view_rows("ATTACH ':memory:' AS other", d, mut lake, pool)? == []
+        assert set_up("USE other", mut lake)?
+        assert view_rows("SELECT id, v FROM lab.v1 ORDER BY id", d, mut lake, pool)? == ["1|10", "2|20"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
 test "a summary has a row for each column" {
     provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let d: str = new_dir()
@@ -109,5 +140,251 @@ test "a summary has a row for each column" {
         // Counting the values of a column that is sketched, too.
         assert told_in(d, "select approx_count_distinct(a), count(a), approx_quantile(a, 0.5), count(*) from t")? == ["3|3|2|4"]
         std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "views and relations named main are not treated as schemas" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all(d)?
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        defer lake.close()
+
+        // USE, DROP SCHEMA, and CREATE SCHEMA under a view must fail without touching the view.
+        assert view_rows("CREATE VIEW v AS SELECT 1 AS a", d, mut lake, pool)? == []
+        assert (try set_up("USE v", mut lake)) is .Err(.Query { what, .. }) && what.contains("no database or schema v")
+        assert (try view_rows("DROP SCHEMA v", d, mut lake, pool)) is .Err(.Catalog { error: .NoSpace { .. } })
+        assert (try view_rows("DROP SCHEMA v CASCADE", d, mut lake, pool)) is .Err(.Catalog { error: .NoSpace { .. } })
+        assert (try view_rows("CREATE SCHEMA v.sub", d, mut lake, pool)) is .Err(.Catalog { error: .NoSpace { .. } })
+        assert view_rows("SELECT a FROM v", d, mut lake, pool)? == ["1"]
+        assert view_rows("DROP VIEW v", d, mut lake, pool)? == []
+
+        // A table named main must not shadow the root main schema or nest tables inside its directory.
+        assert view_rows("CREATE TABLE main AS SELECT 2 AS m", d, mut lake, pool)? == ["1"]
+        assert view_rows("CREATE TABLE main.t AS SELECT 1 AS x", d, mut lake, pool)? == ["1"]
+        assert !(std.sys.Fs.exists("$d/main/t") ?? false)
+        assert view_rows("SELECT x FROM main.t", d, mut lake, pool)? == ["1"]
+        assert view_rows("SELECT m FROM main.main", d, mut lake, pool)? == ["2"]
+        assert view_rows("SHOW TABLES FROM main", d, mut lake, pool)? == ["main", "t"]
+        assert set_up("USE main", mut lake)?
+        assert view_rows("SELECT x FROM t", d, mut lake, pool)? == ["1"]
+        assert view_rows("DROP TABLE main", d, mut lake, pool)? == []
+        assert view_rows("SELECT x FROM t", d, mut lake, pool)? == ["1"]
+
+        // The same holds for a view named main.
+        assert view_rows("CREATE VIEW main AS SELECT 3 AS m", d, mut lake, pool)? == []
+        assert view_rows("SELECT x FROM main.t", d, mut lake, pool)? == ["1"]
+        assert view_rows("SHOW TABLES FROM main", d, mut lake, pool)? == ["main", "t"]
+        assert view_rows("DROP VIEW main", d, mut lake, pool)? == []
+        assert view_rows("SELECT x FROM t", d, mut lake, pool)? == ["1"]
+    }
+}
+
+test "view rewrites preserve backtick, single-quoted, and double-quoted table names" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all(d)?
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        told_in(d, "CREATE SCHEMA s")?
+        told_in(d, "CREATE TABLE s.t AS SELECT 1 AS a")?
+        told_in(d, "CREATE TABLE s.u AS SELECT 2 AS b")?
+        told_in(d, "CREATE TABLE s.\"a`b\" AS SELECT 3 AS c")?
+        told_in(d, "CREATE TABLE s.\"a'b\" AS SELECT 4 AS d")?
+        told_in(d, "CREATE TABLE s.\"a b\" AS SELECT 5 AS e")?
+
+        told_in(d, "CREATE VIEW s.v_bt AS SELECT * FROM `t`, `u`")?
+        assert told_in(d, "SELECT * FROM s.v_bt")? == ["1|2"]
+
+        told_in(d, "CREATE VIEW s.v_bt_esc AS SELECT * FROM `a``b`")?
+        assert told_in(d, "SELECT * FROM s.v_bt_esc")? == ["3"]
+
+        told_in(d, "CREATE VIEW s.v_sq AS SELECT * FROM 't', 'u'")?
+        assert told_in(d, "SELECT * FROM s.v_sq")? == ["1|2"]
+
+        told_in(d, "CREATE VIEW s.v_sq_esc AS SELECT * FROM 'a''b'")?
+        assert told_in(d, "SELECT * FROM s.v_sq_esc")? == ["4"]
+
+        told_in(d, "CREATE VIEW s.v_dq AS SELECT * FROM \"a b\"")?
+        assert told_in(d, "SELECT * FROM s.v_dq")? == ["5"]
+
+        assert renamed_at("SELECT * FROM \"a\"\"b\", `t`", [("a\"b", 14, "s.\"a\"\"b\""), ("t", 22, "s.t")]) == "SELECT * FROM s.\"a\"\"b\", s.t"
+    }
+}
+
+test "temporary views read the names, query text and limits of the statement that reads them" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all(d)?
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+
+        // As in DuckDB, they read the table that their name means now, in the database of USE.
+        let bare: Lake = Lake.start(Start { folder: "", bare: true })?
+        defer bare.close()
+        assert view_rows("ATTACH ':memory:' AS lab", d, mut bare, pool)? == []
+        assert set_up("USE lab", mut bare)?
+        assert view_rows("CREATE TABLE t AS SELECT 1 AS x", d, mut bare, pool)? == ["1"]
+        assert view_rows("CREATE TEMP VIEW tv AS SELECT * FROM t", d, mut bare, pool)? == []
+        assert view_rows("CREATE TEMP VIEW tv2 AS SELECT * FROM tv", d, mut bare, pool)? == []
+        assert view_rows("ATTACH ':memory:' AS other", d, mut bare, pool)? == []
+        assert set_up("USE other", mut bare)?
+        assert view_rows("CREATE TABLE t AS SELECT 99 AS x", d, mut bare, pool)? == ["1"]
+        assert view_rows("SELECT * FROM tv", d, mut bare, pool)? == ["99"]
+        assert view_rows("SELECT * FROM tv2", d, mut bare, pool)? == ["99"]
+
+        // Real query text and limits reach current_query() and current_setting() inside a temp view.
+        assert view_rows("CREATE TEMP VIEW tv_meta AS SELECT current_query() AS q, current_setting('threads') AS th, current_setting('memory_limit') AS mem", d, mut bare, pool)? == []
+        let lim: Limits = Limits { dir: d.clone(), memory: 2 << 30, scan: scan.ScanOptions { workers: 3 } }
+        let direct: Answer = execute("SELECT current_setting('threads'), current_setting('memory_limit')", [], mut bare, pool, lim)?
+        let expected_settings: str = "${direct.show(0, 0)}|${direct.show(0, 1)}"
+        direct.close()
+        let ans: Answer = execute("SELECT * FROM tv_meta", [], mut bare, pool, lim)?
+        assert [std.text.join([ans.show(r, c) for c in 0..ans.names.len()], "|") for r in 0..ans.rows()] == ["SELECT * FROM tv_meta|$expected_settings"]
+        assert ans.show(0, 1) == "3"
+        ans.close()
+        assert view_rows("SET threads = 5", d, mut bare, pool)? == []
+        assert view_rows("SET memory_limit = '4GiB'", d, mut bare, pool)? == []
+        assert view_rows("SELECT * FROM tv_meta", d, mut bare, pool)? == ["SELECT * FROM tv_meta|5|4GiB"]
+
+        // Variables still evaluate dynamically inside temp views.
+        assert view_rows("SET VARIABLE x = 42", d, mut bare, pool)? == []
+        assert view_rows("CREATE TEMP VIEW tv_var AS SELECT getvariable('x') AS v", d, mut bare, pool)? == []
+        assert view_rows("SELECT * FROM tv_var", d, mut bare, pool)? == ["42"]
+        assert view_rows("SET VARIABLE x = 7", d, mut bare, pool)? == []
+        assert view_rows("SELECT * FROM tv_var", d, mut bare, pool)? == ["7"]
+
+        // The same with schemas of a directory.
+        let lake: Lake = Lake.folder(d)
+        defer lake.close()
+        assert view_rows("CREATE TABLE t AS SELECT 10 AS x", d, mut lake, pool)? == ["1"]
+        assert view_rows("CREATE TEMP VIEW tv_main AS SELECT * FROM t", d, mut lake, pool)? == []
+        assert view_rows("CREATE SCHEMA s", d, mut lake, pool)? == []
+        assert set_up("USE s", mut lake)?
+        assert view_rows("CREATE TABLE t AS SELECT 20 AS x", d, mut lake, pool)? == ["1"]
+        assert view_rows("CREATE TEMP VIEW tv_s AS SELECT * FROM t", d, mut lake, pool)? == []
+        assert set_up("USE main", mut lake)?
+        assert view_rows("SELECT * FROM tv_s", d, mut lake, pool)? == ["10"]
+        assert view_rows("ATTACH ':memory:' AS extra", d, mut lake, pool)? == []
+        assert set_up("USE extra", mut lake)?
+        assert view_rows("CREATE TABLE t AS SELECT 99 AS x", d, mut lake, pool)? == ["1"]
+        assert view_rows("SELECT * FROM tv_main", d, mut lake, pool)? == ["99"]
+        assert view_rows("SELECT * FROM tv_s", d, mut lake, pool)? == ["99"]
+    }
+}
+
+test "replacement scans inside views work in non-default schemas and attached databases" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all(d)?
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        let csv: [u8] = "id,v\n1,10\n2,20\n"
+        let js: [u8] = "{\"id\": 3, \"v\": 30}\n"
+        std.sys.Fs.write("$d/data.csv", csv.to_vec())?
+        std.sys.Fs.write("$d/data.json", js.to_vec())?
+
+        let rel: str = "iceblood-rel-${std.Uuid.v4()?.text()}.parquet"
+        defer { let _ = try std.sys.Fs.remove(rel) }
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+
+        // Relative filename (no slash) inside a view in a non-default schema.
+        let lake: Lake = Lake.folder(d)
+        defer lake.close()
+        assert view_rows("COPY (SELECT 7 AS a) TO '$rel'", d, mut lake, pool)? == ["1"]
+        assert view_rows("CREATE SCHEMA s", d, mut lake, pool)? == []
+        assert set_up("USE s", mut lake)?
+        assert view_rows("CREATE VIEW v AS SELECT * FROM '$rel'", d, mut lake, pool)? == []
+        assert view_rows("SELECT * FROM v", d, mut lake, pool)? == ["7"]
+        assert set_up("USE main", mut lake)?
+        assert view_rows("SELECT * FROM s.v", d, mut lake, pool)? == ["7"]
+
+        // CSV and JSON replacement scans inside views in an attached database and its schema.
+        let bare: Lake = Lake.start(Start { folder: "", bare: true })?
+        defer bare.close()
+        assert view_rows("ATTACH ':memory:' AS lab", d, mut bare, pool)? == []
+        assert set_up("USE lab", mut bare)?
+        assert view_rows("CREATE VIEW vc AS SELECT * FROM '$d/data.csv'", d, mut bare, pool)? == []
+        assert view_rows("SELECT id, v FROM vc ORDER BY id", d, mut bare, pool)? == ["1|10", "2|20"]
+        assert view_rows("CREATE VIEW vj AS SELECT * FROM '$d/data.json'", d, mut bare, pool)? == []
+        assert view_rows("SELECT id, v FROM vj", d, mut bare, pool)? == ["3|30"]
+        assert view_rows("CREATE SCHEMA s", d, mut bare, pool)? == []
+        assert set_up("USE s", mut bare)?
+        assert view_rows("CREATE VIEW vs AS SELECT * FROM '$d/data.csv'", d, mut bare, pool)? == []
+        assert view_rows("SELECT count(*) FROM vs", d, mut bare, pool)? == ["2"]
+        assert view_rows("ATTACH ':memory:' AS other", d, mut bare, pool)? == []
+        assert set_up("USE other", mut bare)?
+        assert view_rows("SELECT id, v FROM lab.vc ORDER BY id", d, mut bare, pool)? == ["1|10", "2|20"]
+    }
+}
+
+test "parsed views are cached and invalidated on replace, drop, rename, and settings changes" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all(d)?
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        defer lake.close()
+
+        assert view_rows("CREATE TABLE t AS SELECT * FROM (VALUES (1), (NULL), (2)) u(x)", d, mut lake, pool)? == ["3"]
+        assert view_rows("CREATE VIEW v AS SELECT x FROM t ORDER BY x", d, mut lake, pool)? == []
+        assert lake.parsed_views.len() == 0
+        assert view_rows("SELECT x FROM v", d, mut lake, pool)? == ["1", "2", "NULL"]
+        assert lake.parsed_views.len() == 1
+        assert view_rows("SELECT x FROM v", d, mut lake, pool)? == ["1", "2", "NULL"]
+        assert lake.parsed_views.len() == 1
+
+        // Session settings applied after parsing still take effect on cached views.
+        assert set_up("SET default_null_order = 'nulls_first'", mut lake)?
+        assert view_rows("SELECT x FROM v", d, mut lake, pool)? == ["NULL", "1", "2"]
+        assert set_up("SET default_order = 'desc'", mut lake)?
+        assert view_rows("SELECT x FROM v", d, mut lake, pool)? == ["NULL", "2", "1"]
+
+        // Replacing, renaming, and dropping drop the cached entry and pick up new definitions.
+        assert view_rows("CREATE OR REPLACE VIEW v AS SELECT x * 10 AS y FROM t WHERE x IS NOT NULL ORDER BY y", d, mut lake, pool)? == []
+        assert view_rows("SELECT y FROM v", d, mut lake, pool)? == ["20", "10"]
+        assert view_rows("ALTER VIEW v RENAME TO v2", d, mut lake, pool)? == []
+        assert view_rows("SELECT y FROM v2", d, mut lake, pool)? == ["20", "10"]
+        assert view_rows("DROP VIEW v2", d, mut lake, pool)? == []
+        assert lake.parsed_views.len() == 0
+    }
+}
+
+test "one-row post-aggregate compute folding preserves linear sums, overflow, nulls, and wide scopes" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all(d)?
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        defer lake.close()
+
+        assert view_rows("CREATE TABLE s AS SELECT x::SMALLINT AS x FROM (VALUES (1), (2), (3), (NULL)) u(x)", d, mut lake, pool)? == ["4"]
+        assert view_rows("SELECT sum(x), sum(x + 1), sum(x + 2), sum(x + 3), sum(x + 4), sum(x + 5) FROM s", d, mut lake, pool)? == ["6|9|12|15|18|21"]
+
+        // Overflow inside a linear sum still fails identically to normal execution.
+        assert view_rows("CREATE TABLE hi AS SELECT x::SMALLINT AS x FROM (VALUES (32767), (1)) u(x)", d, mut lake, pool)? == ["2"]
+        assert (try view_rows("SELECT sum(x), sum(x + 1), sum(x + 2), sum(x + 3), sum(x + 4) FROM hi", d, mut lake, pool)) is .Err(.Overflow { .. })
+
+        // All-null input folds cleanly to NULLs.
+        assert view_rows("CREATE TABLE empty_x AS SELECT x::SMALLINT AS x FROM (VALUES (NULL), (NULL)) u(x)", d, mut lake, pool)? == ["2"]
+        assert view_rows("SELECT sum(x), sum(x + 1), sum(x + 2), sum(x + 3), sum(x + 4) FROM empty_x", d, mut lake, pool)? == ["NULL|NULL|NULL|NULL|NULL"]
+
+        // Wide table (>16 columns) uses indexed scope lookup and still reports ambiguity on self-join.
+        assert view_rows("CREATE TABLE wide AS SELECT 1 c0, 2 c1, 3 c2, 4 c3, 5 c4, 6 c5, 7 c6, 8 c7, 9 c8, 10 c9, 11 c10, 12 c11, 13 c12, 14 c13, 15 c14, 16 c15, 17 c16, 18 c17", d, mut lake, pool)? == ["1"]
+        assert view_rows("SELECT c0, C17, wide.c5 FROM wide", d, mut lake, pool)? == ["1|18|6"]
+        assert (try view_rows("SELECT c5 FROM wide a JOIN wide b ON a.c0 = b.c0", d, mut lake, pool)) is .Err(.Query { what, .. }) && what.contains("several tables")
+
+        // Opaque statistic states and raw binary columns fall back to normal execution instead of reading through Context.constant.
+        assert view_rows("CREATE TABLE q AS SELECT 1458 AS k, CAST(13045 AS UBIGINT) AS ubig, '\\x00\\xff'::BLOB AS b", d, mut lake, pool)? == ["1"]
+        assert view_rows("SELECT quantile_disc(ubig, 0.3), count(DISTINCT (ubig, ubig)) FROM q WHERE k IS NOT DISTINCT FROM 1458", d, mut lake, pool)? == ["13045|1"]
+        assert view_rows("SELECT octet_length(min(b)) FROM q", d, mut lake, pool)? == ["2"]
     }
 }

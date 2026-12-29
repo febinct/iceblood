@@ -1,0 +1,282 @@
+/// Tests for `INSERT OVERWRITE` (static and dynamic modes, transactions, constraints, triggers, indexes, guards).
+namespace engine
+
+priv fn ow_dir() -> str needs { std.sys.Random, std.sys.Env } { new_dir() }
+
+/// Runs statements in one session on `dir` and returns the last statement's rows.
+priv fn ow_session(dir: str, stmts: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(dir)
+    let out: Vec<str> = []
+    for s in stmts {
+        let a: Answer = execute(s, [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+        out = [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()]
+        a.close()
+    }
+    out
+}
+
+/// Runs `stmts` in one session and expects the last statement to fail, returning its error message.
+priv fn ow_err(dir: str, stmts: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(dir)
+    for i in 0..stmts.len() {
+        let got: Result<Answer, Error> = try execute(stmts[i], [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })
+        match move got {
+            .Ok(a) => { a.close() }
+            .Err(e) => {
+                if i + 1 < stmts.len() { fail e }
+                return match e {
+                    .Query { what, .. } => what.clone(),
+                    .Unsupported { what } => what.clone(),
+                    .Value { what } => what.clone(),
+                    .Overflow { what } => what.clone(),
+                    .ReadOnly => "read-only",
+                    .Ledger { error } => error.text(),
+                    .Catalog { error } => "$error",
+                    _ => "other",
+                }
+            }
+        }
+    }
+    "ok"
+}
+
+priv fn is_read_only(mut lake: Lake, text: str, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let a: Answer = execute(text, [], mut lake, pool, Limits {}) catch {
+        Error.ReadOnly => return true
+        e => fail e
+    }
+    a.close()
+    false
+}
+
+test "partition datum keys compare by type with null==null and float bits with NaN==NaN" {
+    assert datum_key(.Int, .Identity, .Null) == datum_key(.Int, .Identity, .Null)
+    assert datum_key(.Int, .Identity, .Null) != datum_key(.Int, .Identity, .Int(0))
+    assert datum_key(.Int, .Void, .Int(1)) == datum_key(.Int, .Void, .Null)
+    // IEEE 754 float bits: -0.0 != +0.0, all NaNs equal, widened f32 matches f64.
+    let pos_zero: Vec<u8> = exec.low_bytes(0.0f64.to_bits(), 8)
+    let neg_zero: Vec<u8> = exec.low_bytes((-0.0f64).to_bits(), 8)
+    let nan1: Vec<u8> = exec.low_bytes(0x7ff8_0000_0000_0001u64, 8)
+    let nan2: Vec<u8> = exec.low_bytes(0xfff8_0000_0000_0007u64, 8)
+    let f32_one: Vec<u8> = exec.low_bytes(1.5f32.to_bits().to_u64(), 4)
+    let f64_one: Vec<u8> = exec.low_bytes(1.5f64.to_bits(), 8)
+    assert datum_key(.Double, .Identity, .Raw(pos_zero)) != datum_key(.Double, .Identity, .Raw(neg_zero))
+    assert datum_key(.Double, .Identity, .Raw(nan1)) == datum_key(.Double, .Identity, .Raw(nan2))
+    assert datum_key(.Double, .Identity, .Raw(f32_one)) == datum_key(.Double, .Identity, .Raw(f64_one))
+    // Decimals match across .Int and padded .Raw encodings.
+    let dec: tabular.Type = .Decimal { precision: 20, scale: 2 }
+    assert datum_key(dec, .Identity, .Int(42)) == datum_key(dec, .Identity, .Raw([0, 0, 42]))
+    assert datum_key(dec, .Identity, .Int(-1)) == datum_key(dec, .Identity, .Raw([255, 255, 255]))
+    // Multi-column keys have no separator collisions.
+    let cols: Vec<(tabular.Type, tabular.Transform)> = [(.Text, .Identity), (.Text, .Identity)]
+    assert partition_key_of(cols, [.Text(std.bytes.of_str("a|b")), .Text(std.bytes.of_str("c"))])
+        != partition_key_of(cols, [.Text(std.bytes.of_str("a")), .Text(std.bytes.of_str("b|c"))])
+}
+
+test "iceberg_partition_overwrite_mode supports SET, RESET, GLOBAL, current_setting and duckdb_settings" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = ow_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        assert ow_session(d, ["select current_setting('iceberg_partition_overwrite_mode')"])? == ["static"]
+        assert ow_session(d, ["select name, value from duckdb_settings() where name = 'iceberg_partition_overwrite_mode'"])? == ["iceberg_partition_overwrite_mode|static"]
+        assert ow_session(d, ["set iceberg_partition_overwrite_mode = 'DYNAMIC'", "select current_setting('iceberg_partition_overwrite_mode')"])? == ["dynamic"]
+        assert ow_session(d, ["set iceberg_partition_overwrite_mode = 'dynamic'", "reset iceberg_partition_overwrite_mode", "select current_setting('iceberg_partition_overwrite_mode')"])? == ["static"]
+        assert ow_session(d, ["set global iceberg_partition_overwrite_mode = 'dynamic'", "set iceberg_partition_overwrite_mode = 'static'", "reset iceberg_partition_overwrite_mode", "select current_setting('iceberg_partition_overwrite_mode')"])? == ["dynamic"]
+        assert ow_session(d, ["set global iceberg_partition_overwrite_mode = 'dynamic'", "reset global iceberg_partition_overwrite_mode", "select current_setting('iceberg_partition_overwrite_mode')"])? == ["static"]
+        assert ow_err(d, ["set iceberg_partition_overwrite_mode = 'partial'"])?.contains("static and dynamic")
+    }
+}
+
+test "static and dynamic insert overwrite replace the right rows and preserve time travel" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = ow_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        // Unpartitioned table: static replaces all, keeps history, operation is overwrite.
+        told_in(d, "create table u (id bigint, v bigint)")?
+        told_in(d, "insert into u values (1, 10), (2, 20)")?
+        let before_snap: str = told_in(d, "select snapshot_id from u.snapshots order by committed_at desc limit 1")?[0]
+        assert told_in(d, "insert overwrite u values (7, 70), (8, 80)")? == ["2"]
+        assert told_in(d, "select id, v from u order by id")? == ["7|70", "8|80"]
+        assert told_in(d, "select id, v from u version as of $before_snap order by id")? == ["1|10", "2|20"]
+        assert told_in(d, "select operation from u.snapshots order by committed_at desc limit 1")? == ["overwrite"]
+        // Empty query: dynamic changes nothing; static leaves an empty table.
+        assert ow_session(d, ["set iceberg_partition_overwrite_mode = 'dynamic'", "insert overwrite u select id, v from u where false"])? == ["0"]
+        assert told_in(d, "select count(*) from u")? == ["2"]
+        assert ow_session(d, ["set iceberg_partition_overwrite_mode = 'dynamic'", "insert overwrite u values (9, 90)"])? == ["1"]
+        assert told_in(d, "select id, v from u")? == ["9|90"]
+        assert told_in(d, "insert overwrite u select id, v from u where false")? == ["0"]
+        assert told_in(d, "select count(*) from u")? == ["0"]
+
+        // Partitioned table (day + nulls + v3 deletion vectors): dynamic replaces only touched partitions.
+        told_in(d, "create table p (id bigint, v bigint, d date) partitioned by (d) with ('format-version' = '3')")?
+        told_in(d, "insert into p values (1, 10, date '2026-01-01'), (2, 20, date '2026-01-02'), (3, 30, date '2026-01-02'), (4, 40, null)")?
+        told_in(d, "delete from p where id = 2")?
+        assert ow_session(d, ["set iceberg_partition_overwrite_mode = 'dynamic'", "insert overwrite table p values (22, 220, date '2026-01-02'), (44, 440, null)"])? == ["2"]
+        assert told_in(d, "select id, v, d from p order by id")? == ["1|10|2026-01-01", "22|220|2026-01-02", "44|440|NULL"]
+        // Delete file on replaced partition was dropped.
+        assert told_in(d, "select count(*) from p.delete_files")? == ["0"]
+        // Static replaces all partitions.
+        assert told_in(d, "insert overwrite into p values (99, 990, date '2026-01-05')")? == ["1"]
+        assert told_in(d, "select id, v, d from p")? == ["99|990|2026-01-05"]
+    }
+}
+
+test "dynamic insert overwrite handles float NaN and signed zero partitions and refuses old partition specs" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = ow_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        told_in(d, "create table fl (id int, k double) partitioned by (k)")?
+        told_in(d, "insert into fl values (1, 'nan'::double), (2, '0.0'::double), (3, '-inf'::double), (4, 1.5), (5, null)")?
+        assert ow_session(d, ["set iceberg_partition_overwrite_mode = 'dynamic'", "insert overwrite fl values (10, 'nan'::double), (20, '0.0'::double)"])? == ["2"]
+        assert told_in(d, "select id, k from fl order by id")? == ["3|-inf", "4|1.5", "5|NULL", "10|nan", "20|0.0"]
+
+        // Partition spec evolution: live files in older spec are refused until rewrite_data_files.
+        told_in(d, "create table ev (id int, a int, b int) partitioned by (a)")?
+        told_in(d, "insert into ev values (1, 1, 10), (2, 2, 20)")?
+        told_in(d, "alter table ev set partitioned by (b)")?
+        let err: str = ow_err(d, ["set iceberg_partition_overwrite_mode = 'dynamic'", "insert overwrite ev values (3, 1, 10)"])?
+        assert err.contains("rewrite_data_files")
+        told_in(d, "call rewrite_data_files('ev', options => map('rewrite-all', 'true'))")?
+        assert ow_session(d, ["set iceberg_partition_overwrite_mode = 'dynamic'", "insert overwrite ev values (3, 9, 10)"])? == ["1"]
+        assert told_in(d, "select id, a, b from ev order by id")? == ["2|2|20", "3|9|10"]
+    }
+}
+
+test "self-reading query, WITH, RETURNING, PREPARE, EXPLAIN, branches and unreserved names work" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = ow_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        told_in(d, "create table t (id int, v int default 5, dbl int generated always as (v * 2) virtual)")?
+        told_in(d, "insert into t (id, v) values (1, 10), (2, 20), (3, 30)")?
+        assert told_in(d, "insert overwrite t (id, v) select id, v + 1 from t where id >= 2 returning id, v, dbl")? == ["2|21|42", "3|31|62"]
+        assert told_in(d, "select id, v, dbl from t order by id")? == ["2|21|42", "3|31|62"]
+        assert told_in(d, "with src as (select 10 as id) insert overwrite t by name select id from src returning id, v")? == ["10|5"]
+        assert ow_session(d, ["prepare p as insert overwrite t (id, v) values ($1, $2)", "execute p(4, 40)"])? == ["1"]
+        assert told_in(d, "select id, v from t")? == ["4|40"]
+        let plan: Vec<str> = told_in(d, "explain insert overwrite t (id, v) values (1, 1)")?
+        assert plan.len() == 1 && plan[0].contains("insert overwrite t")
+        // Branch target.
+        told_in(d, "alter table t create branch dev")?
+        assert told_in(d, "insert overwrite t.branch_dev (id, v) values (7, 70)")? == ["1"]
+        assert told_in(d, "select id, v from t")? == ["4|40"]
+        assert told_in(d, "select id, v from t.branch_dev")? == ["7|70"]
+        // Non-reserved overwrite and quoted table/into names.
+        told_in(d, "create table overwrite (overwrite int)")?
+        assert told_in(d, "insert overwrite overwrite (overwrite) values (1), (2)")? == ["2"]
+        assert told_in(d, "select overwrite from overwrite order by overwrite")? == ["1", "2"]
+        told_in(d, "create table \"table\" (a int)")?
+        assert told_in(d, "insert overwrite \"table\" values (3)")? == ["1"]
+        assert told_in(d, "select a from \"table\"")? == ["3"]
+        told_in(d, "create table \"into\" (a int)")?
+        assert told_in(d, "insert overwrite \"into\" values (4)")? == ["1"]
+        assert told_in(d, "select a from \"into\"")? == ["4"]
+    }
+}
+
+test "insert overwrite retries a stale snapshot only for repeatable sources" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = ow_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        told_in(d, "create table t as select 1::bigint as i")?
+        let before = ledger.open_folder(["t"], "$d/t", pool)?
+        told_in(d, "insert into t values (2)")?
+        for callback in [true, false] {
+            let lake = Lake.folder(d)
+            defer lake.close()
+            // Only a retry would see the even row and try to dispatch this signature.
+            lake.extensions = [extension.Function { name: "once_only", args: [2], result: 2, aggregate: false, flags: 2, address: 0 }]
+            let source = if callback { "select once_only(i) from t where i % 2 = 0" } else { "select i + 10 from t" }
+            let j = Job { text: "insert overwrite t $source", known: [], limits: Limits {} }
+            let q = sql.parse(source)?
+            let result: Result<Done, Error> = try overwrite_rows(j, ["t"], [], false, [move q], mut lake, pool, false, .Some(before.clone()))
+            if callback {
+                assert result is .Err(.Ledger { error: .Conflict { .. } })
+                assert told_in(d, "select i from t order by i")? == ["1", "2"]
+            } else {
+                let done: Done = (move result)?
+                assert done.count == 2
+                assert told_in(d, "select i from t order by i")? == ["11", "12"]
+            }
+        }
+    }
+}
+
+test "insert overwrite works in transactions, rolls back cleanly and honors READ ONLY" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = ow_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        told_in(d, "create table t (id int, p int) partitioned by (p)")?
+        told_in(d, "insert into t values (1, 1), (2, 2)")?
+        // Rollback undoes overwrite.
+        ow_session(d, ["begin", "insert overwrite t values (9, 9)", "rollback"])?
+        assert told_in(d, "select id, p from t order by id")? == ["1|1", "2|2"]
+        // Dynamic overwrite after an insert in the same transaction sees and replaces the new partition.
+        ow_session(d, [
+            "set iceberg_partition_overwrite_mode = 'dynamic'",
+            "begin",
+            "insert into t values (3, 3)",
+            "insert overwrite t values (30, 3), (10, 1)",
+            "commit",
+        ])?
+        assert told_in(d, "select id, p from t order by id")? == ["2|2", "10|1", "30|3"]
+        // READ ONLY transaction refuses overwrite.
+        assert ow_err(d, ["begin read only", "insert overwrite t values (1, 1)"])?.contains("read-only")
+    }
+}
+
+test "constraints, triggers, search indexes and read-only guards work on insert overwrite" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = ow_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        // PRIMARY KEY, UNIQUE, NOT NULL, CHECK.
+        told_in(d, "create table k (id int primary key, u int unique, p int not null, check (u > 0)) partitioned by (p)")?
+        told_in(d, "insert into k values (1, 10, 1), (2, 20, 2)")?
+        // Reusing key from replaced partition succeeds; colliding with remaining partition fails.
+        assert ow_session(d, ["set iceberg_partition_overwrite_mode = 'dynamic'", "insert overwrite k values (1, 10, 1), (3, 30, 1)"])? == ["2"]
+        assert told_in(d, "select id, u, p from k order by id")? == ["1|10|1", "2|20|2", "3|30|1"]
+        assert ow_err(d, ["set iceberg_partition_overwrite_mode = 'dynamic'", "insert overwrite k values (2, 99, 1)"])?.contains("Duplicate key")
+        assert ow_err(d, ["insert overwrite k values (5, 50, 1), (5, 60, 2)"])?.contains("Duplicate key")
+        assert ow_err(d, ["insert overwrite k values (5, -1, 1)"])?.contains("CHECK")
+        assert told_in(d, "select id, u, p from k order by id")? == ["1|10|1", "2|20|2", "3|30|1"]
+
+        // Triggers: INSERT triggers fire; DELETE triggers cause refusal.
+        told_in(d, "create table log (id int)")?
+        told_in(d, "create table src (id int)")?
+        told_in(d, "create trigger tr_ins after insert on src referencing new table as n for each statement insert into log select id from n")?
+        assert told_in(d, "insert overwrite src values (11), (12)")? == ["2"]
+        assert told_in(d, "select id from log order by id")? == ["11", "12"]
+        told_in(d, "create trigger tr_del after delete on src for each statement insert into log values (-1)")?
+        assert ow_err(d, ["insert overwrite src values (13)"])?.contains("DELETE triggers")
+        assert told_in(d, "select id from src order by id")? == ["11", "12"]
+
+        // Search index: BM25 returns only surviving and newly written rows.
+        told_in(d, "create table docs (id int, p int, body varchar) partitioned by (p)")?
+        told_in(d, "insert into docs values (1, 1, 'alpha beta'), (2, 2, 'alpha gamma')")?
+        told_in(d, "create index idx_body on docs using text (body)")?
+        assert ow_session(d, ["set iceberg_partition_overwrite_mode = 'dynamic'", "insert overwrite docs values (3, 1, 'delta epsilon')"])? == ["1"]
+        assert told_in(d, "select id from docs where bm25(body, 'alpha') > 0 order by id")? == ["2"]
+        assert told_in(d, "select id from docs where bm25(body, 'delta') > 0 order by id")? == ["3"]
+
+        // Read-only engine guard and external access guard.
+        assert may_change("insert overwrite src values (1)")
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let ro: Lake = Lake.folder(d)
+        ro.writes = false
+        assert is_read_only(mut ro, "insert overwrite src values (1)", pool)?
+        assert ow_err(d, ["set enable_external_access = false", "insert overwrite '$d/src' values (1)"])?.contains("external access")
+    }
+}
+
+test "a file whose manifest leaves out a partition value belongs to no known partition" {
+    let cols: Vec<(tabular.Type, tabular.Transform)> = [(.Int, .Identity), (.Int, .Void)]
+    assert !leaves_out(cols, [.Int(1), .Null]) && !leaves_out(cols, [.Null, .Unsaid]) && !leaves_out(cols, [.Int(1)])
+    assert leaves_out(cols, [.Unsaid, .Null]) && leaves_out(cols, [])
+    assert !leaves_out([], [])
+}

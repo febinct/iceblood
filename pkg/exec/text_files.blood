@@ -29,6 +29,8 @@ pub struct TextPlan {
     pub suffix: str = "",
     pub line: str = "\n",
     pub pack: scan.Packing,
+    /// The session's zone for `TIMESTAMPTZ` values, or `.None` for UTC.
+    pub clocks: Option<zone.Zone> = .None,
 }
 
 pub fn TextPlan.new(json: bool, low: str) -> TextPlan {
@@ -84,7 +86,15 @@ pub fn TextPlan.columns(t: TextPlan, names: Vec<str>, types: Vec<Type>, parts: V
             before.push(':')
         } else if c > 0 { before.push_bytes(std.bytes.of_str(t.delim)) }
         // Those of JSON are written by the query: see [[with_formats]].
-        let form: str = if t.json { "" } else { match types[c] { .Date => t.date.clone(), .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => t.time.clone(), _ => "" } }
+        // In CSV, TIMESTAMPFORMAT applies to TIMESTAMP and TIMESTAMPTZ, not nanosecond timestamps (as in DuckDB).
+        let form: str = if t.json { "" } else {
+            match types[c] {
+                .Date => if t.date.len() > 0 { (plain_format(t.date, false)).ok() ?? t.date.clone() } else { "" },
+                .Timestamp => if t.time.len() > 0 { (plain_format(t.time, false)).ok() ?? t.time.clone() } else { "" },
+                .TimestampTz => t.time.clone(),
+                _ => "",
+            }
+        }
         out.push(TextColumn {
             name: names[c].clone(), before: move before, forced: forced[c], single: types[c] == .Single, plain: types[c] == .Text, optional: t.geo && names[c] == "${FEATURE}bbox",
             bare: easy && form.len() == 0 && !types[c].is_bytes() && !(types[c] is .Nested(_) | .Interval), marks: marks.clone(), form: move form, parts: parts[c].clone(),
@@ -222,16 +232,20 @@ priv fn TextPlan.cells(t: TextPlan, x: TextColumn, col: Col, words: parquet.StrT
         let v: i64 = col.vals[r]
         let s: [u8] = if stored { words.at(v.to_u64()) } else { "" }
         if form.len() > 0 {
-            write_moment(if col.typ == .Date { (midnight(v) ?? v) } else { v }, nanos, form, mut out)
-        } else if t.json { put_json_any(if x.plain && col.typ == .Json { .Text } else { col.typ }, x.parts, col.at(r), s, mut out) }
-        else {
+            if col.typ == .TimestampTz { write_moment_in(t.clocks, v, false, true, form, mut out) }
+            else { write_moment(if col.typ == .Date { (midnight(v) ?? v) } else { v }, nanos, form, mut out) }
+        } else if t.json {
+            let kt: Type = if x.plain && col.typ == .Json { .Text } else { col.typ }
+            if t.clocks is .Some(_) { put_json_any_in(t.clocks, kt, x.parts, col.at(r), s, mut out) } else { put_json_any(kt, x.parts, col.at(r), s, mut out) }
+        } else {
             if col.typ is .Text | .Json | .Bit {
                 if x.bare && !x.forced { out.push_bytes(s) } else { t.quoted(x, s, mut out) }
                 ends.push(out.len())
                 continue
             }
             match col.typ {
-                .Nested(_) => push_nested(x.parts, s, mut out),
+                .Nested(_) => if t.clocks is .Some(_) { push_nested_in(t.clocks, x.parts, s, mut out) } else { push_nested(x.parts, s, mut out) },
+                .TimestampTz | .TimestampTzNs => if t.clocks is .Some(z) { push_moment_in(z, col.typ, v, mut out) } else { push_shown(col.typ, v, mut out) },
                 _ if stored && t.raw => out.push_bytes(s),
                 _ if stored => out.push_bytes(std.bytes.of_str(show_bytes(col.typ, s))),
                 _ if x.single => out.push_bytes(std.bytes.of_str(show_single(real(v)))),

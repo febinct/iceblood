@@ -1,6 +1,6 @@
 # Tables
 
-iceblood reads and writes standard Apache Iceberg tables (format versions 2 and 3), either through a REST catalog or in directory-backed `--folder` storage. Catalog-managed tables must be modified through their catalog. This page covers creating, loading, changing, and inspecting tables; [Table maintenance](maintenance.md) covers compaction, snapshot expiration, and the other `CALL` procedures.
+iceblood reads and writes standard Apache Iceberg tables (format versions 2 and 3), either through a catalog or in directory-backed `--folder` storage. Catalog-managed tables must be modified through their catalog. This page covers creating, loading, changing, and inspecting tables; [Table maintenance](maintenance.md) covers compaction, snapshot expiration, and the other `CALL` procedures.
 
 Tables of format version 1 can be read; changing them needs `ALTER TABLE t SET ('format-version' = '2')`. Metadata without a member that its version requires, encrypted tables, deletion vectors whose cardinality differs from the manifest's record count, and files whose nested columns have another shape than the schema's are errors, not empty or `NULL` results.
 
@@ -9,7 +9,7 @@ Tables of format version 1 can be read; changing them needs `ALTER TABLE t SET (
 | Append rows | [`INSERT`](#loading-data), or `COPY table FROM 'files.parquet'` |
 | Modify or remove rows | [`UPDATE`, `DELETE`](#update-delete-merge-and-truncate) |
 | Upsert or sync by key | [`MERGE`](#upserts-with-merge) |
-| Replace part of a table | [`DELETE` and `INSERT` in a transaction](#replacing-a-partition) |
+| Replace a table or partitions | [`INSERT OVERWRITE`](#overwriting-data), or [`DELETE` and `INSERT` in a transaction](#replacing-a-partition) |
 | Delete all rows | `TRUNCATE` |
 | Rebuild a table from a query | `CREATE OR REPLACE TABLE ... AS` |
 | Change columns or partitioning (metadata only) | [`ALTER TABLE`](#schema-and-partition-evolution) |
@@ -23,6 +23,7 @@ An Iceberg table is a set of immutable files. Each commit writes a new metadata 
 | Statement | Data files | Delete files | Snapshot operation |
 |---|---|---|---|
 | `INSERT`, `COPY ... FROM` | Adds files | | `append` |
+| `INSERT OVERWRITE` | Drops replaced files, adds new ones | Drops those that only apply to replaced files | `overwrite` |
 | `DELETE` | Drops files whose rows are all deleted | Marks the other deleted rows | `delete` |
 | `UPDATE`, `MERGE` | Adds files with the new row versions | Marks the old row versions | `overwrite` |
 | `rewrite_data_files` | Replaces files, applying deletes | Drops those that no longer apply | `replace` |
@@ -77,7 +78,7 @@ CREATE OR REPLACE TABLE sales.regions PARTITIONED BY (region) AS
 - **Format version**: Tables default to Iceberg v2, automatically upgrading to v3 when using constant column defaults, `TIMESTAMP_NS`, `VARIANT`, `GEOMETRY`, or `GEOGRAPHY`. Set explicitly with `WITH ('format-version' = '3')`.
 - **Location**: `WITH ('location' = '...')` sets a catalog table's storage root. All other `WITH` entries become [table properties](#table-properties).
 - **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed columns are stored as listed in [Data types](sql.md#data-types). `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
-- **Fixed-length vector columns**: `FLOAT[N]` enforces length `N` on writes via the table property `iceblood.list-length.<field_id>` (other engines read it as a regular `LIST<FLOAT>`).
+- **Fixed-length vector columns**: `FLOAT[N]` enforces length `N` on writes via the table property `iceblood.list-length.<field_id>` (other engines read it as a regular `LIST<FLOAT>`). Lists of such lists (`FLOAT[N][]`, up to three deep) have the property for each list.
 - **Collations**: `name VARCHAR COLLATE NOCASE` in `CREATE TABLE`, `ADD COLUMN`, or `ALTER COLUMN ... TYPE` applies a [collation](queries.md#text-time-zones-and-collations) wherever the column is compared. `CREATE TABLE AS` keeps those of its query, also inside lists, maps, and structs. They are stored in the table property `iceblood.collation.<field_id>`, which other engines ignore; the values are stored as written.
 
 ### Constraints
@@ -98,7 +99,8 @@ CREATE TABLE sales.customers (
 - **Other engines don't enforce them**: Iceberg has no constraints. They are kept in the table properties `iceblood.constraint.<name>`, and a `PRIMARY KEY` also as the schema's `identifier-field-ids`, which Flink uses for upserts. Spark or Trino can write rows that violate them. iceblood never relies on them to plan a query, so results stay correct then. A later iceblood write only fails if its own rows are part of a violation. `add_files` is refused on tables with constraints.
 - **Cost**: A `CHECK` is evaluated with the rows. For a key, the statement looks up its new keys in the key columns of the table, so `INSERT` of a few rows into a large table reads those columns, pruned by the file and page statistics. `UPDATE` and `MERGE` that don't set a key column skip this.
 - **Unique indexes**: `CREATE UNIQUE INDEX [IF NOT EXISTS] name ON t (id, region)` adds a `UNIQUE` constraint of that name, and `DROP INDEX name [ON t]` removes it. Without `ON`, every table of the schema is opened to find it. `CREATE INDEX` without `UNIQUE` is for [lookups by value](performance.md#bloom-filters).
-- **Limits**: Keys can't have nested, `VARIANT`, or spatial columns. A `CHECK` can't contain subqueries or aggregates. `ADD COLUMN` can't declare one; add it with `ADD CONSTRAINT` afterwards. `FOREIGN KEY` and `REFERENCES` are refused.
+  - Expressions can be part of it: `CREATE UNIQUE INDEX i ON t (lower(name), (a + b))`. They have to give the same value in every session, so functions such as `now()`, casts that depend on the time zone, macros, and variables are refused, as are generated columns. Versions of iceblood that lack them (0.2.0 and older) refuse to write to a table with such an index. `ON CONFLICT` without columns, `INSERT OR REPLACE`, and `INSERT OR IGNORE` aren't supported on it. Columns that an index over expressions reads can be renamed, but not dropped or changed in type.
+- **Limits**: Keys can't have nested, `VARIANT`, or spatial columns. A `CHECK` can't contain subqueries or aggregates. `ADD COLUMN` can declare `UNIQUE`; add others with `ADD CONSTRAINT` afterwards. `FOREIGN KEY` and `REFERENCES` are refused.
 
 ### Generated columns
 
@@ -133,7 +135,7 @@ Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `BIGNUM`, `TIMETZ`, `TIME_NS`
 - **Other engines** ignore the property and see valid Iceberg columns: `string`, `decimal(38, 0)` for `HUGEINT`, and for `UNION` a struct of `_member`, the position of the member from 0, and all members, of which the others are null.
 - **Values are checked when they are read**, as another engine may have written them. Text that is not of the declared type (`'later'` for an `INTERVAL`, a name the `ENUM` does not have), a number outside the range of the declared type, and a union with no or several members fail the query that reads them. Filters on an `ENUM` or a number compare the stored value, so a query that does not return the value counts such rows.
 - **Pruning**: Filters on numbers, and those that compare an `ENUM` with text, use file and page statistics. Filters on the other types stored as text are evaluated for each row.
-- **Nested types**: The types also work inside lists, maps, and structs, except `ENUM`, which becomes `VARCHAR` there.
+- **Nested types**: The types also work inside lists, maps, and structs.
 - **Schema changes**: `ALTER COLUMN ... TYPE` to or from these types rewrites the column, except from a whole number to a wider one that Iceberg can promote the stored type to, such as `UTINYINT` to `INTEGER` or `BIGINT`. Members cannot be added to a `UNION` or dropped from it. If another engine adds, drops, or moves its fields, the column reads as the stored struct. `CREATE OR REPLACE TABLE` in Spark and Trino keeps field ids and properties, so a new column with the name of an old one also keeps its declared type.
 - **`HUGEINT`** is limited to 38 digits.
 
@@ -147,6 +149,20 @@ Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `BIGNUM`, `TIMETZ`, `TIME_NS`
 | `truncate(n, column)` | Prefix of `n` characters, or multiple of `n` | Ranges of codes or numbers |
 
 See [Table layout](performance.md#table-layout) for how to choose a partitioning and sort order, with measurements.
+
+### Tables over existing files
+
+`format` and `location` make a table that reads the CSV, TSV, Parquet, JSON or NDJSON files under a path, local or in object storage:
+
+```sql
+CREATE TABLE events (id BIGINT, v DOUBLE, dt DATE)
+PARTITIONED BY (dt)
+WITH (format = 'csv', location = 's3://bucket/events', header = 'true');
+```
+
+The files are listed at each query. `PARTITIONED BY` names the columns that come from `key=value` directories, and filters on them skip files. A column that isn't named there but is a key of every file's directories is read from the path as well, as in the readers. CSV columns are read by position, those of Parquet and JSON by name. The other options are those of [`read_csv`](csv.md), `read_json` and `read_parquet`, except those that declare columns, partitions or rejected rows.
+
+Such a table is read-only: only `DROP TABLE`, which leaves the files alone, `RENAME TO` and `COMMENT ON COLUMN` change it. Constraints aren't checked against the files. It has no snapshots, so there is no time travel. It can be in a folder, an attached `:memory:` database or a session's temporary tables, not in an Iceberg catalog.
 
 ### Table properties
 
@@ -232,7 +248,7 @@ TRUNCATE sales.regions;
 - **Several columns at once**: `SET (region, total) = ('uk', 0)` pairs columns with values, and `SET (a, b) = 0` gives one value to all of them.
 - **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). A new deletion vector replaces the earlier deletes of its data file. A new position delete file does so while they have at most 65,536 rows, and otherwise once there are 16 of them, so that the cost of a scan doesn't grow with the number of `DELETE`s. Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
-- **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
+- **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions, whose `rowid` it can return too; `MERGE` exposes `merge_action`).
 - **Changes inside `WITH`**: `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, and `COPY` can stand in the `WITH` clause that a statement begins with, and what follows reads the rows of their `RETURNING`, or else one row with a `Count`:
 
   <!-- not run: changes two tables, which needs a catalog -->
@@ -257,6 +273,7 @@ INSERT OR REPLACE INTO sales.quotas (region, n) VALUES ('eu', 5);
 ```
 
 - **`excluded`** is the row that was to be inserted, with defaults filled in. Names without a table mean the existing row.
+- **`OVERRIDING SYSTEM VALUE`** and **`OVERRIDING USER VALUE`**, which `pg_dump --inserts` writes, are read and change nothing, as there are no identity columns.
 - **`INSERT OR REPLACE`** sets the columns that the statement gives, and leaves the others.
 - **Conflict target**: `DO UPDATE` and `OR REPLACE` need one if the table has several keys. A violation of another key is still an error. `DO NOTHING` without a target skips conflicts with any key.
 - **Repeated keys in one statement**: The first row counts. With several keys and `DO NOTHING`, only rows that are inserted reserve their keys. For example, with a unique constraint on each column, `(1, 1), (2, 1), (2, 2)` inserts the first and last rows into an empty table. Use `ORDER BY` on an input query to choose which rows come first.
@@ -278,7 +295,7 @@ WHEN NOT MATCHED AND c.op <> 'D' THEN INSERT (id, placed_at, region, total) VALU
 ```
 
 - **Duplicate source rows**: `MERGE` fails if several source rows match the same target row, hence the `QUALIFY`. DuckDB doesn't check this.
-- **Branches**: `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, and `WHEN NOT MATCHED BY SOURCE`, each with an optional condition. Actions are `UPDATE SET ...`, `UPDATE SET *`, `INSERT`, `INSERT *`, `INSERT BY NAME`, `DELETE`, `DO NOTHING`, and `ERROR`.
+- **Branches**: `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, and `WHEN NOT MATCHED BY SOURCE`, each with an optional condition. Actions are `UPDATE SET ...`, `UPDATE SET *`, `INSERT`, `INSERT *`, `INSERT BY NAME`, `INSERT DEFAULT VALUES`, `DELETE`, `DO NOTHING`, and `ERROR`.
 - **Full sync**: `WHEN NOT MATCHED BY SOURCE THEN DELETE` removes rows that the source no longer has. The source must then be complete.
 - **`UPDATE ... FROM` and `DELETE ... USING`** modify each target row at most once, whichever source row matches.
 
@@ -300,6 +317,24 @@ COMMIT;
 ```
 
 If the filter covers whole partitions, the `DELETE` drops their files from the metadata without reading them.
+
+### Overwriting data
+
+`INSERT OVERWRITE` atomically replaces rows in one `overwrite` snapshot, preserving table UUID, schema, partition spec, properties, and snapshot history for time travel:
+
+```sql
+INSERT OVERWRITE sales.regions SELECT region, count(*) FROM sales.orders GROUP BY region;
+
+SET iceberg_partition_overwrite_mode = 'dynamic';
+INSERT OVERWRITE TABLE sales.orders BY NAME SELECT * FROM staging.orders_february;
+```
+
+- **Syntax**: `INSERT OVERWRITE [INTO | TABLE] name [(columns)] [BY NAME | BY POSITION] query [RETURNING ...]`, with optional leading `WITH`, in prepared statements, on branches (`t.branch_dev`), and in `EXPLAIN`. `OVERWRITE` is not a reserved keyword. `ON CONFLICT`, `OR REPLACE`, `OR IGNORE`, `DEFAULT VALUES`, and `PARTITION (...)` clauses are refused.
+- **Overwrite mode (`iceberg_partition_overwrite_mode`)**:
+  - `static` (default) replaces every live data and delete file in the table. An empty query leaves an empty table.
+  - `dynamic` replaces only the partitions of the current default spec that receive at least one row (an unpartitioned table is treated as one partition), dropping delete files that only apply to the replaced files. An empty query changes nothing. If live data files of an older partition spec remain, or a manifest leaves out partition values, the statement fails until `CALL rewrite_data_files(...)` with `rewrite-all` moves the rows to files of the current spec.
+- **Self-reads and concurrency**: A query reading the target table sees the snapshot before the overwrite; old files remain in storage. Commits are pinned to the snapshot read and retry from the new snapshot on conflict.
+- **Constraints and triggers**: `NOT NULL`, `CHECK`, defaults, and generated columns work as in `INSERT`; `PRIMARY KEY` and `UNIQUE` are checked among new rows and surviving rows. `INSERT` triggers fire; tables with `DELETE` triggers are refused.
 
 ## Concurrent writers
 
@@ -343,9 +378,10 @@ COMMIT;
 | Tables | Changes to several tables |
 |---|---|
 | REST catalog with `POST /v1/{prefix}/transactions/commit` | Atomic, within one catalog |
+| [SQL catalog](storage.md#iceberg-sql-catalogs-postgresql) in PostgreSQL | Atomic, within one catalog |
 | REST catalog without it, or `--folder` | One table per transaction; changing a second one is an error, except by [triggers](sql.md#triggers) in a folder, where the tables are committed one after another |
 
-Transactions support `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` (except `RENAME TO`). `COMMIT` can't drop a table and change others in one step, so `DROP TABLE` of a table that the transaction didn't make has to be its only change, or be followed by a `CREATE TABLE` of the same name. A statement that can't be part of a transaction is refused, and `COMMIT` then fails, as after any other error. Only a refused index leaves the transaction as it was. Not supported inside a transaction: new schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
+Transactions support `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` (except `RENAME TO`). `COMMIT` can't drop a table and change others in one step, so `DROP TABLE` of a table that the transaction didn't make has to be its only change, or be followed by a `CREATE TABLE` of the same name. A statement that can't be part of a transaction is refused, and `COMMIT` then fails, as after any other error. Only a refused index leaves the transaction as it was. Not supported inside a transaction: new schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
 
 > [!NOTE]
 > Apache Polaris 1.7 can't create a table and change others in one commit. A transaction that only creates and fills one table works.
@@ -368,20 +404,40 @@ DROP TABLE IF EXISTS sales.top;
 DROP SCHEMA archive CASCADE;
 ```
 
-`COMMENT ON TABLE sales.orders IS 'text'`, `COMMENT ON COLUMN sales.orders.total IS 'text'`, and `COMMENT ON VIEW v IS 'text'` store descriptions where Spark and Trino do: the property `comment` of a table or view, and a column's `doc` in the schema. A column of a view can have one too. `COMMENT ON SEQUENCE`, `TYPE`, `MACRO`, and `MACRO TABLE` last as long as what they describe, the session. `NULL` removes one. `duckdb_tables()`, `duckdb_columns()`, and `duckdb_views()` show them; `information_schema.tables` loads no metadata, so its `TABLE_COMMENT` is always `NULL`.
+`COMMENT ON TABLE sales.orders IS 'text'`, `COMMENT ON COLUMN sales.orders.total IS 'text'`, and `COMMENT ON VIEW v IS 'text'` store descriptions where Spark and Trino do: the property `comment` of a table or view, and a column's `doc` in the schema. A column of a view can have one too. A stored sequence keeps its comment too. `COMMENT ON TYPE`, `MACRO`, `MACRO TABLE`, and a temporary sequence last as long as what they describe, the session. `NULL` removes one. `duckdb_tables()`, `duckdb_columns()`, and `duckdb_views()` show them; `information_schema.tables` loads no metadata, so its `TABLE_COMMENT` is always `NULL`.
 
 - **Columns are identified by id, not name**: Renaming or reordering columns needs no rewrite, and a column that is added under the name of a dropped one starts out empty.
 - **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. These change metadata alone.
-- **Other type changes**: `ALTER TABLE t ALTER COLUMN c TYPE VARCHAR`, or `TYPE INT USING length(c)` to compute the new values, rewrites the table: it adds a column, fills it like an `UPDATE`, and puts it in the place of the old one, in one commit. It fails if a value can't be cast, if the table is partitioned or sorted by the column, or if another writer changes the table meanwhile. Earlier snapshots keep the old column. Fields of a struct, elements of a list, and values of a map can only change with the whole column.
+- **Other type changes**: `ALTER TABLE t ALTER COLUMN c TYPE VARCHAR`, or `TYPE INT USING length(c)` to compute the new values (`TYPE USING length(c)` takes the type of the expression), rewrites the table: it adds a column, fills it like an `UPDATE`, and puts it in the place of the old one, in one commit. It fails if a value can't be cast, if the table is partitioned or sorted by the column, or if another writer changes the table meanwhile. Earlier snapshots keep the old column. Fields of a struct, elements of a list, and values of a map can only change with the whole column.
 - **Defaults** can be any expression without columns, subqueries, and aggregates: `DEFAULT 0`, `DEFAULT now()`, `DEFAULT uuid()`, `DEFAULT nextval('ids')`.
   - Constants are part of the Iceberg v3 schema, which other engines apply too. Existing rows get the default of a new column when they are read.
   - A field of a struct can have one too, also inside lists and maps: `ALTER TABLE t ADD COLUMN items.element.unit VARCHAR DEFAULT 'kg'`. Structs that are written without the field get its default; a struct that is `NULL` stays so. In format version 2, and for a default that isn't part of the schema, `ADD COLUMN` rewrites the rows, and structs written later without the field have `NULL` there.
   - Other expressions, and constants in tables of format version 2, are kept as SQL in the table property `iceblood.default-sql.<field id>` and evaluated for each row that iceblood writes. Constant lists, maps, and structs written out as `[1, 2]`, `MAP {'k': 1}`, and `{'a': 1}` are kept in `iceblood.default.<field id>`, because Iceberg Java and PyIceberg reject a schema with a nested default. `ADD COLUMN` with one of these updates the existing rows. Other engines ignore the properties and write `NULL`.
-  - Sequences belong to a session, so inserting with `DEFAULT nextval('ids')` fails in a session without a sequence `ids`.
+  - `DEFAULT nextval('ids')` is kept with the schema of a [stored sequence](#sequences), as `nextval('main.ids')`, and looked up in the table's own database first. With a temporary sequence, inserting fails in sessions that have none called so.
 - **Constraints**: `ALTER TABLE t ADD CONSTRAINT positive CHECK (total > 0)`, `ADD PRIMARY KEY (id)`, and `ADD UNIQUE (id, region)` check the existing rows first; `DROP CONSTRAINT positive` removes one. Before changing the type or collation of a column used in a `CHECK`, drop the constraint and add it back afterwards in the same transaction. See [Constraints](#constraints).
 - **Partitioning**: A new spec applies to new files. Existing files keep theirs, and queries prune both. `rewrite_data_files` moves old files to the current spec.
 - **`CREATE OR REPLACE TABLE`** keeps the old snapshots for time travel, unlike `DROP TABLE` followed by `CREATE TABLE`.
 - **`DROP TABLE` / `RENAME`**: In a catalog, `DROP TABLE` unregisters the table (file deletion depends on the catalog and `PURGE_REQUESTED`). In `--folder` mode, `DROP TABLE` removes the table directory on local disk or object storage. `RENAME TO` for a table on local disk moves its directory; since Iceberg metadata has absolute paths, the manifests, manifest lists, and position delete files of all snapshots are written again, while data files stay as they are. A rename that is interrupted is finished by the next statement that opens the table. Snapshots and time travel are kept, the metadata log starts anew. Tables in object storage without a catalog, tables of format version 1, and tables with a search index can't be renamed that way. Triggers and indexes go with the table, which DuckDB refuses to rename then; a trigger that writes into the table by name has to be made again.
+
+## Sequences
+
+```sql
+CREATE SEQUENCE item_ids START 1000;
+CREATE TABLE items (id BIGINT DEFAULT nextval('item_ids'), name VARCHAR);
+INSERT INTO items (name) VALUES ('tea'), ('cups') RETURNING id;
+SELECT setval('item_ids', 5000);
+ALTER SEQUENCE item_ids OWNED BY items;   -- DROP TABLE items drops it too
+```
+
+`CREATE SEQUENCE` keeps the sequence for all sessions, in the current schema of the catalog or folder. Iceberg has no sequences, so it is an empty table called `iceblood_sequence_<name>`, whose properties say where the sequence is. iceblood doesn't list these tables; other engines do, and neither appending to one nor compacting it changes the sequence.
+
+- **Uniqueness**: A statement takes its numbers in memory and then moves the sequence on with one compare-and-swap commit, before anything else that it did can be seen. If another session was faster, the statement runs again with numbers that it reserves first, so no number is given twice, whichever sessions, servers, and machines share the sequence. Under contention some numbers stay unused.
+- **Cost**: One small commit for each statement that takes numbers, however many it takes. A sequence that many short statements share limits them to the rate at which the catalog commits.
+- **Transactions**: Numbers are taken at once and `ROLLBACK` doesn't return them, as in DuckDB and Postgres. A statement in a transaction can't run again, so it reserves 1,000 numbers. It fails, and the transaction with it, if it needs more while other sessions take some. `CREATE SEQUENCE` in a transaction is visible to others before `COMMIT`; `ROLLBACK` removes the sequence. `DROP SEQUENCE` takes effect with `COMMIT`.
+- **`currval`** is the last number that any session took, as in DuckDB.
+- **`DROP SEQUENCE`** fails while the default of a table uses the sequence or a table owns it. `CASCADE` drops it alone and leaves the default, so that inserts without a value fail. Tables that were renamed since, or got their default from another program, aren't found.
+- **`COMMENT ON SEQUENCE`** is stored with it.
+- **Session only**: `CREATE TEMP SEQUENCE`, `CREATE SEQUENCE` in `init.sql`, and sessions without a catalog or folder for Iceberg tables keep the sequence in memory.
 
 ## Views
 
@@ -415,7 +471,7 @@ SELECT column_name, data_type FROM information_schema.columns WHERE table_name =
 SELECT table_name, estimated_size, column_count FROM duckdb_tables();
 ```
 
-`pg_catalog.pg_class`, `pg_attribute`, `pg_namespace`, `pg_type`, and the other views that DuckDB has there, `sqlite_master`, and `duckdb_tables` without parentheses read the same catalog. A table of that name comes first.
+`pg_catalog.pg_class`, `pg_attribute`, `pg_namespace`, `pg_type`, and the other views that DuckDB has there, `sqlite_master`, and `duckdb_tables` without parentheses read the same catalog. A table of that name comes first. Object ids are hashes of names, so they change when something is renamed. `estimated_size` is `total-records` of the snapshot summary.
 
 `iceberg_scan('t')` and `iceberg_snapshots('t')` take a table name or location as in DuckDB's Iceberg extension. `iceberg_scan` accepts `snapshot_from_id` and `snapshot_from_timestamp`; `allow_moved_paths` has no effect.
 

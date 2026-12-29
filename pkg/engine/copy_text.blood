@@ -37,8 +37,8 @@ pub fn text_option(mut t: exec.TextPlan, o: sql.CopyOption) -> bool fails { exec
                 x => fail at_error(o.at, "COMPRESSION is none, gzip, zstd or auto, not $x"),
             }
         }
-        "dateformat" | "date_format" => { t.date = format_said(o)? }
-        "timestampformat" | "timestamp_format" => { t.time = format_said(o)? }
+        "dateformat" | "date_format" => { t.date = format_said(o, false, t.json)? }
+        "timestampformat" | "timestamp_format" => { t.time = format_said(o, true, t.json)? }
         "array" if t.json => {
             t.array = switched(o)?
         }
@@ -73,12 +73,12 @@ priv fn byte_said(o: sql.CopyOption) -> u8 fails { exec.Error } {
     if s.len() == 0 { 0 } else { s.byte(0) }
 }
 
-/// A format of STRFTIME, ready for [[exec.write_moment]].
-priv fn format_said(o: sql.CopyOption) -> str fails { exec.Error } {
+/// A format of STRFTIME, ready for [[exec.write_moment_in]] or `strftime`.
+priv fn format_said(o: sql.CopyOption, time: bool, json: bool) -> str fails { exec.Error } {
     let s: str = one_value(o)?
     if s.len() == 0 { return s }
-    if std.text.lower(s) == "iso" && o.name.starts_with("time") { s = "%Y-%m-%dT%H:%M:%S.%fZ" }
-    match exec.plain_format(s, false) {
+    if !json && time && std.text.lower(s) == "iso" { s = "%Y-%m-%dT%H:%M:%S.%fZ" }
+    match exec.zoned_write_format(s) {
         .Ok(f) => f.clone(),
         .Err(e) => fail at_error(o.at, e),
     }
@@ -105,8 +105,10 @@ pub fn check_text(t: exec.TextPlan) fails { Error } {
 /// The query `q` with its dates and timestamps as text, those inside lists, structs and maps too, if `t` is JSON with formats
 /// for them. As in DuckDB that comes before anything else, so directories of PARTITION_BY have such names too. `s` is `q` bound.
 pub fn with_formats(q: sql.Query, s: Statement, t: exec.TextPlan) -> Option<sql.Query> fails { Error } {
-    if !t.json || t.date.len() + t.time.len() == 0 { return .None }
-    check_unions(s)?
+    let has_reg: bool = !t.raw && s.kinds.any(|k: exec.Type| -> bool { k is .RegClass | .RegType })
+    let has_json_fmt: bool = t.json && t.date.len() + t.time.len() > 0
+    if !has_json_fmt && !has_reg { return .None }
+    if has_json_fmt { check_unions(s)? }
     let asked: Vec<str> = []
     let any: bool = false
     for i in 0..s.names.len() {
@@ -128,6 +130,8 @@ priv fn instead_of(q: sql.Query, asked: Vec<str>, n: u64) -> sql.Query fails { E
 /// Column `i` of `s`, called `c` and that number, as the text that `t` asks for. `.None` if it stays what it is.
 priv fn column_said(t: exec.TextPlan, s: Statement, i: u64) -> Option<str> {
     let c: str = "c$i"
+    if !t.raw && s.kinds[i] is .RegClass | .RegType { return .Some("CAST($c AS VARCHAR)") }
+    if !t.json { return .None }
     match s.kinds[i] {
         .Nested(k) => part_said(t, c, s.shapes[k.to_u64()], 0, 0),
         .Date => said_by(t, c, t.date),

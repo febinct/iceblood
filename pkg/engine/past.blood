@@ -9,7 +9,8 @@ priv fn past_path(at: u64, view: Vec<str>) -> Vec<str> {
 }
 
 /// Opens tables as they were, which the statement names, or the query of `view`, whose names of one part are in `space`.
-priv fn open_pasts(past: Vec<sql.TableRef>, view: Vec<str>, space: Vec<str>, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>)
+/// Returns any inner table or view paths referenced by mounted views opened at a past version.
+priv fn open_pasts(past: Vec<sql.TableRef>, view: Vec<str>, space: Vec<str>, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) -> Vec<Vec<str>>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let asks: Vec<PastAsk> = []
@@ -24,7 +25,7 @@ priv fn open_pasts(past: Vec<sql.TableRef>, view: Vec<str>, space: Vec<str>, tex
         }
         asks.push(PastAsk { path: move full, moment: moment_of(t, text, known, mut lake, pool)?, at: at })
     }
-    open_wanted(others, mut lake, pool, mut out)?
+    let more: Vec<Vec<str>> = open_wanted(others, mut lake, pool, mut out)?
     let held: Vec<HeldText> = hold_together(asks, mut lake, pool)?
     // Where each is in `out`.
     let places: Vec<u64> = []
@@ -39,13 +40,14 @@ priv fn open_pasts(past: Vec<sql.TableRef>, view: Vec<str>, space: Vec<str>, tex
         }
         let info: TableInfo = match held.find(|h: HeldText| -> bool { h.path == a.path && h.named == names_ref(a.moment) }) {
             .None => table_as_of(a.path, a.moment, mut lake, pool, mut out)?
-            .Some(h) => TableInfo { path: a.path.clone(), table: lake.past_table(a, h)? }
+            .Some(h) => TableInfo { path: a.path.clone(), table: lake.past_table(a, h)?, origin: origin_for_path(a.path, lake) }
         }
         lake.hold(a.path, mut info.table)
         info.path = past_path(a.at, view)
         places.push(out.len())
         out.push(move info)
     }
+    more
 }
 
 /// A table that is read as it was at `moment`, named at `at`.
@@ -136,7 +138,12 @@ priv fn check_past(path: Vec<str>, lake: Lake) needs { std.sys.Fs } fails { Erro
     if is_file(path) { fail .Unsupported { what: "earlier versions and metadata of files, which only tables have" } }
     if lake.mounted(path) is .Some((k, _)) { fail lake.only_iceberg(k, path) }
     if !lake.open && !stays_inside(path) { fail .Catalog { error: .NoTable { name: path.clone() } } }
-    if (is_place(path) || !stays_inside(path)) && !lake.is_temp_place(path) { check_external_path(lake, path[0])? }
+    if (is_place(path) || !stays_inside(path)) && !lake.is_temp_place(path) {
+        check_admin_only(lake, "reading a table by path or URL")?
+        check_external_path(lake, path[0])?
+    } else {
+        check_table_right(lake, path, .Select)?
+    }
     if lake.has_changed(path) { fail .Unsupported { what: "earlier versions and metadata of a table that this transaction has changed" } }
 }
 
@@ -204,7 +211,12 @@ priv fn open_unheld(path: Vec<str>, named: bool, mut lake: Lake, pool: objstore.
         return ledger.open_text(path, h.place, h.text) catch { e => fail ledger_error(e) }
     }
     let url: str = if is_place(path) { path[0].clone() } else { lake.dir_of(path) }
-    let docs: Vec<(str, Vec<u8>)> = scan.read_metadata([url], pool) catch { e => fail .Scan { error: e.clone() } }
+    let docs: Vec<(str, Vec<u8>)> = scan.read_metadata([url], pool) catch { e => {
+        if lake.access.enabled && !is_place(path) && e is .Store { error: se } && missing_table(se) is .Some(_) {
+            fail .Catalog { error: .NoTable { name: path.clone() } }
+        }
+        fail .Scan { error: e.clone() }
+    } }
     ledger.open_text(path, docs[0].0, docs[0].1) catch { e => fail ledger_error(e) }
 }
 
@@ -215,11 +227,11 @@ priv fn table_as_of(path: Vec<str>, m: ledger.Moment, mut lake: Lake, pool: objs
         if real is .Err(_) {
             let o: ledger.Open = open_to_read(plain, named, mut lake, pool)?
             let then: ledger.Open = o.at(m) catch { e => fail ledger_error(e) }
-            return open_sheet(path, then, kind, pool, mut out)?
+            return open_sheet(path, then, kind, origin_for_path(plain, lake), pool, mut out)?
         }
     }
     let o: ledger.Open = open_to_read(path, named, mut lake, pool)?
-    TableInfo { path: path.clone(), table: ledger.table_at(std.text.join(path, "."), o.doc.encode(), m) catch { e => fail ledger_error(e) } }
+    TableInfo { path: path.clone(), table: ledger.table_at(std.text.join(path, "."), o.doc.encode(), m) catch { e => fail ledger_error(e) }, origin: origin_for_path(path, lake) }
 }
 
 /// What Spark's names such as `t.branch_dev` and `t.snapshot_id_5` stand for, if `n` is one.
@@ -247,13 +259,13 @@ priv fn open_suffixed(mut todo: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Po
         let (version, sheet) = (by_suffix(n), sheet_name(n))
         if version is .None && sheet is .None { rest.push(n.clone()); continue }
         let real: Result<Vec<TableInfo>, Error> = try open_tables([n.clone()], mut lake, pool)
-        if real is .Ok(ts) { out.push(ts[0].clone()); continue }
+        if real is .Ok(ts) { push_opened_table(ts[0], mut lake, pool, mut out)?; continue }
         if sheet is .Some((plain, kind)) {
             // As in `t.branch_dev.files`.
             let (base, m): (Vec<str>, Option<ledger.Moment>) = match by_suffix(plain) { .Some((p, m)) => (p.clone(), .Some(m)), .None => (plain.clone(), .None) }
             let o: ledger.Open = open_to_read(base, false, mut lake, pool)?
             if m is .Some(x) { o = o.at(x) catch { e => fail ledger_error(e) } }
-            let made: TableInfo = open_sheet(n, o, kind, pool, mut out)?
+            let made: TableInfo = open_sheet(n, o, kind, origin_for_path(base, lake), pool, mut out)?
             out.push(move made)
         }
         if version is .Some((plain, m)) {

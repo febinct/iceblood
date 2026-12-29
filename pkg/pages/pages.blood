@@ -5,17 +5,27 @@
 /// which it measured to make that read 24% slower, and it keeps nothing of a scan that is large. Here a
 /// page is kept when it is decompressed for the second time, so data that is read once costs a count.
 ///
-/// A page comes in only over pages that were asked for less often than it (after TinyLFU, Einziger et
-/// al. 2017). Queries that go round more data than fits then keep what is there, where dropping the
-/// page used least recently would throw out each one just before its turn.
+/// Which pages stay goes by how many bytes are asked for between two requests of the same page (after LIRS,
+/// Jiang and Zhang, SIGMETRICS 2002), as an average that follows the latest slowly. A page comes in over one
+/// that is asked for less often by that, that nobody has asked for in twice as long, or that is overdue by its own average while
+/// the newcomer was asked for lately. Queries that go round
+/// more data than fits then keep what is there, where dropping the page used least recently would throw out
+/// each one just before its turn. And what queries have turned away from leaves, however often they asked for
+/// it before: by counts, as in TinyLFU, it would keep out what they read now.
+///
+/// Pages are spread across [[SHARDS]] independent shards by key hash so concurrent scan workers pin and look up
+/// cached pages without contending on one mutex, while [[Cache.held_bytes]] enforces the global memory cap.
 namespace pages
 
+priv const SHARDS: u64 = 32
 priv const SLOTS: u64 = 262_144
-/// Counts stop here, and are halved now and then, so that what was popular once can leave.
-priv const MOST: u64 = 15
-/// How often the cache's size is asked for before they are. TinyLFU counts entries, but while few pages are here their number
-/// says nothing of how many would fit.
-priv const AGED_AFTER: u64 = 8
+priv const SHARD_SLOTS: u64 = SLOTS / SHARDS
+/// A key may be noted in any of so many slots next to each other. With one slot a key, two pages that share it push each other out
+/// each time a scan comes round, and neither is ever kept: 13% of 36,000 pages.
+priv const WAYS: u64 = 4
+/// Bits of a slot that tell keys apart. The others have a time in units of `TICK` bytes, enough for an exabyte.
+priv const TAG_BITS: u32 = 10
+priv const TICK: u64 = 64
 
 /// A file, by its number in this cache, and a place in it.
 @derive(Copy, Eq, Hash)
@@ -27,31 +37,39 @@ priv struct Key {
 priv linear struct Page {
     priv key: Key,
     priv bytes: Option<std.sync.Shared<Vec<u8>>>,
+    /// Raw page header bytes (and uncompressed V2 levels), kept with the page when provided.
+    priv head: Vec<u8>,
     priv size: u64,
-    priv asked: u64,
+    /// When it was last asked for, by [[Cache.now]], and how long that takes from one time to the next.
+    priv last: u64,
+    priv gap: u64,
 }
 
-priv struct Kept {
-    priv files: Map<str, u64>,
+priv struct Shard {
     priv places: Map<Key, u64>,
     priv pages: Vec<Page>,
     priv free: Vec<u64>,
     priv bytes: u64,
     /// Where the search for a page to drop goes on.
     priv hand: u64,
-    /// How often pages that aren't here were asked for: a tag of the key above `MOST`'s bits.
-    priv counts: Vec<u64>,
-    /// The bytes of all pages asked for since the counts were last halved.
-    priv asked: u64,
-    /// Pages whose checksums were right.
-    priv verified: Set<Key>,
+    /// When pages that aren't here were last asked for, below a tag of the key, their [[Page.gap]], and the latest gap alone.
+    priv times: Vec<u64>,
+    priv gaps: Vec<u64>,
+    priv latest: Vec<u64>,
 }
 
 /// So many are known at once. Then all are forgotten, and verified again.
 priv const MOST_VERIFIED: u64 = 1_048_576
 
 pub struct Cache {
-    priv state: std.sync.Mutex<Kept>,
+    priv shards: Vec<std.sync.Mutex<Shard>>,
+    priv files: std.sync.Mutex<Map<str, u64>>,
+    priv verified: std.sync.Mutex<Set<Key>>,
+    /// Exact sum of `Shard.bytes` across all shards (held plus admitted-not-yet-landed).
+    priv held_bytes: std.sync.Atomic<u64>,
+    /// The bytes of all pages asked for across the cache, which is the shared time for LIRS gaps.
+    priv now: std.sync.Atomic<u64>,
+    priv trim_hand: std.sync.Atomic<u64>,
     priv cap: std.sync.Atomic<u64>,
     /// The most that large pages being decoded may take together, and what they have taken. No page is kept in it: it is
     /// here because all who decode share this.
@@ -64,48 +82,72 @@ pub struct Cache {
     priv ahead: Ahead,
 }
 
+priv fn new_shard() -> Shard {
+    Shard {
+        places: Map.new(), pages: Vec.new_linear<Page>(), free: [], bytes: 0, hand: 0,
+        times: Vec<u64> { items: std.buf.filled<u64>(SHARD_SLOTS, 0) },
+        gaps: Vec<u64> { items: std.buf.filled<u64>(SHARD_SLOTS, 0) },
+        latest: Vec<u64> { items: std.buf.filled<u64>(SHARD_SLOTS, 0) },
+    }
+}
+
 /// A cache of at most `cap` bytes.
 pub fn Cache.new(cap: u64) -> Cache {
-    let k = Kept {
-        files: Map.new(), places: Map.new(), pages: Vec.new_linear<Page>(), free: [], bytes: 0, hand: 0,
-        counts: Vec<u64> { items: std.buf.filled<u64>(SLOTS, 0) }, asked: 0, verified: Set.new(),
+    let shards: Vec<std.sync.Mutex<Shard>> = Vec.new_linear<std.sync.Mutex<Shard>>()
+    for _ in 0..SHARDS { shards.push_linear(std.sync.Mutex.new<Shard>(new_shard())) }
+    Cache {
+        shards: move shards,
+        files: std.sync.Mutex.new<Map<str, u64>>(Map.new()),
+        verified: std.sync.Mutex.new<Set<Key>>(Set.new()),
+        held_bytes: std.sync.Atomic.new(0u64),
+        now: std.sync.Atomic.new(TICK),
+        trim_hand: std.sync.Atomic.new(0u64),
+        cap: std.sync.Atomic.new(cap),
+        most: std.sync.Atomic.new(std.u64.MAX),
+        taken: std.sync.Atomic.new(0u64),
+        parts: std.sync.Atomic.new(16u64),
+        let_in: std.sync.Atomic.new(0u64),
+        ahead: Ahead.new(),
     }
-    Cache { state: std.sync.Mutex.new<Kept>(move k), cap: std.sync.Atomic.new(cap), most: std.sync.Atomic.new(std.u64.MAX), taken: std.sync.Atomic.new(0u64), parts: std.sync.Atomic.new(16u64), let_in: std.sync.Atomic.new(0u64), ahead: Ahead.new() }
 }
 
 pub fn Cache.close(move c: Cache) {
-    let Cache { state, ahead, .. } = move c
+    let Cache { shards, files, verified, ahead, .. } = move c
     ahead.close()
-    let Kept { pages, .. } = state.into_inner()
-    pages.drain_with(|move p: Page| {
-        let Page { bytes, .. } = move p
-        if move bytes is .Some(b) { std.sync.Shared.release<Vec<u8>>(move b) }
+    let _ = files.into_inner()
+    let _ = verified.into_inner()
+    shards.drain_with(|move m: std.sync.Mutex<Shard>| {
+        let Shard { pages, .. } = m.into_inner()
+        pages.drain_with(|move p: Page| {
+            let Page { bytes, .. } = move p
+            if move bytes is .Some(b) { std.sync.Shared.release<Vec<u8>>(move b) }
+        })
     })
 }
 
 /// Bytes held.
-pub fn Cache.held(c: Cache) -> u64 { c.state.with(|mut k: Kept| -> u64 { k.bytes }) }
+pub fn Cache.held(c: Cache) -> u64 { c.held_bytes.load(.Acquire) }
 
 /// How many pages it has let in so far.
 pub fn Cache.pages_let_in(c: Cache) -> u64 { c.let_in.load(.Acquire) }
 
 /// The number of the file at `url`, whose bytes never change.
 pub fn Cache.file(c: Cache, url: str) -> u64 {
-    c.state.with(|mut k: Kept| -> u64 {
-        if k.files.lookup(url) is .Some(n) { return n }
-        let n: u64 = k.files.len() + 1
-        k.files.insert(url.clone(), n)
+    c.files.with(|mut m: Map<str, u64>| -> u64 {
+        if m.lookup(url) is .Some(n) { return n }
+        let n: u64 = m.len() + 1
+        m.insert(url.clone(), n)
         n
     })
 }
 
 /// Whether the checksum of the page at `at` was right before.
-pub fn Cache.is_verified(c: Cache, file: u64, at: u64) -> bool { c.state.with(|mut k: Kept| -> bool { k.verified.contains(Key { file: file, at: at }) }) }
+pub fn Cache.is_verified(c: Cache, file: u64, at: u64) -> bool { c.verified.with(|mut v: Set<Key>| -> bool { v.contains(Key { file: file, at: at }) }) }
 
 pub fn Cache.set_verified(c: Cache, file: u64, at: u64) {
-    c.state.with(|mut k: Kept| {
-        if k.verified.len() >= MOST_VERIFIED { k.verified.clear() }
-        let _ = k.verified.insert(Key { file: file, at: at })
+    c.verified.with(|mut v: Set<Key>| {
+        if v.len() >= MOST_VERIFIED { v.clear() }
+        let _ = v.insert(Key { file: file, at: at })
     })
 }
 
@@ -116,13 +158,27 @@ pub fn Cache.set_limit(c: Cache, cap: u64) { if c.cap.swap(cap, .AcqRel) > cap {
 pub fn Cache.set_parts(c: Cache, parts: u64) { c.parts.store(std.num.max(parts, 1), .Release) }
 
 /// Drops pages down to the limit. A page that [[Cache.admit]] let in before looks at the limit again in [[Cache.land]].
-fn Cache.trim(c: Cache) {
-    let out: Vec<std.sync.Shared<Vec<u8>>> = c.state.with(|mut k: Kept| -> Vec<std.sync.Shared<Vec<u8>>> {
-        let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-        let _: bool = make_room(mut k, c.cap.load(.Acquire), std.u64.MAX, std.u64.MAX, mut out)
-        out
-    })
-    let_go(move out)
+pub fn Cache.trim(c: Cache) {
+    loop {
+        let cur: u64 = c.held_bytes.load(.Acquire)
+        let cap: u64 = c.cap.load(.Acquire)
+        if cur <= cap { return }
+        let start: u64 = c.trim_hand.fetch_add(1, .Relaxed) & (SHARDS - 1)
+        let dropped: bool = false
+        for step in 0..SHARDS {
+            let now_held: u64 = c.held_bytes.load(.Acquire)
+            let now_cap: u64 = c.cap.load(.Acquire)
+            if now_held <= now_cap { return }
+            let over: u64 = now_held - now_cap
+            let goal: u64 = std.num.max(over / (SHARDS - step), 1)
+            let s: u64 = (start + step) & (SHARDS - 1)
+            let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+            let freed: u64 = c.shards[s].with(|mut k: Shard| -> u64 { drop_at_least(mut k, c, goal, mut out) })
+            let_go(move out)
+            if freed > 0 { dropped = true }
+        }
+        if !dropped { return }
+    }
 }
 
 /// Sets how many bytes [[Cache.take]] hands out.
@@ -160,17 +216,20 @@ pub fn Cache.find(c: Cache, file: u64, at: u64, size: u64, mut out: Vec<u8>) -> 
     let cap: u64 = c.cap.load(.Relaxed)
     if size == 0 || size > cap / std.num.max(c.parts.load(.Relaxed), 1) { return .Unknown }
     let hit: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-    let seen: u64 = c.state.with(|mut k: Kept| -> u64 {
-        k.asked += size
-        if k.asked / AGED_AFTER > cap { age(mut k) }
+    let now: u64 = c.now.fetch_add(size, .Relaxed) + size
+    let s: u64 = shard_of(key)
+    let again: bool = c.shards[s].with(|mut k: Shard| -> bool {
         if k.places.lookup(key) is .Some(i) {
-            k.pages[i].asked = std.num.min(k.pages[i].asked + 1, MOST)
+            touch(mut k, i, now)
             if k.pages[i].bytes is .Some(b) { hit.push_linear(b.share()) }
-            return 0
+            return false
         }
-        let n: u64 = std.num.min(counted(k, key) + 1, MOST)
-        set_count(mut k, key, n)
-        n
+        let h: u64 = mixed(key)
+        let before: Option<u64> = slot_of(k, h)
+        let latest: u64 = if before is .Some(i) { std.u64.saturating_sub(now, asked_at(k, i)) } else { ONCE }
+        let gap: u64 = if before is .Some(i) { mean_gap(k.gaps[i], latest) } else { ONCE }
+        note_asked(mut k, h, now, gap, latest)
+        before is .Some(_)
     })
     let here: bool = hit.len() > 0 && hit[0].with(|b: Vec<u8>| -> bool {
         if b.len() != size { return false }
@@ -179,27 +238,47 @@ pub fn Cache.find(c: Cache, file: u64, at: u64, size: u64, mut out: Vec<u8>) -> 
         true
     })
     let_go(move hit)
-    if here { .Here } else if seen > 1 { .Wanted } else { .Unknown }
+    if here { .Here } else if again { .Wanted } else { .Unknown }
 }
 
 /// Lends the pages of `file` at `places` that are here, at most `most`, and tells the places of those. They count as asked
 /// for. [[Cache.unpin]] gives them back.
 pub fn Cache.pin(c: Cache, file: u64, places: Vec<u64>, most: u64) -> (Vec<u64>, Vec<std.sync.Shared<Vec<u8>>>) {
+    let unused: Vec<u8> = []
+    let (at, pins, _) = c.pin_with_heads(file, places, most, mut unused)
+    (move at, move pins)
+}
+
+/// Like [[Cache.pin]], and appends any cached page header bytes into `head_buf`, returning `(at_in_buf, len)` per pinned page
+/// (`(0, 0)` when a page has no cached header).
+pub fn Cache.pin_with_heads(c: Cache, file: u64, places: Vec<u64>, most: u64, mut head_buf: Vec<u8>) -> (Vec<u64>, Vec<std.sync.Shared<Vec<u8>>>, Vec<(u64, u64)>) {
     let pins: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
     let at: Vec<u64> = []
-    c.state.with(|mut k: Kept| {
-        for p in places {
-            if pins.len() == most { return }
-            let .Some(i) = k.places.lookup(Key { file: file, at: p }) else { continue }
-            k.asked += k.pages[i].size
-            k.pages[i].asked = std.num.min(k.pages[i].asked + 1, MOST)
+    let heads: Vec<(u64, u64)> = []
+    let base: u64 = c.now.load(.Relaxed)
+    let seen: u64 = 0
+    for p in places {
+        if pins.len() == most { break }
+        let key = Key { file: file, at: p }
+        c.shards[shard_of(key)].with(|mut k: Shard| {
+            let .Some(i) = k.places.lookup(key) else { return }
+            seen += k.pages[i].size
+            touch(mut k, i, base + seen)
             if k.pages[i].bytes is .Some(b) {
                 pins.push_linear(b.share())
                 at.push(p)
+                if k.pages[i].head.len() > 0 {
+                    let from: u64 = head_buf.len()
+                    head_buf.push_bytes(k.pages[i].head)
+                    heads.push((from, k.pages[i].head.len()))
+                } else {
+                    heads.push((0, 0))
+                }
             }
-        }
-    })
-    (move at, move pins)
+        })
+    }
+    if seen > 0 { let _ = c.now.fetch_add(seen, .Relaxed) }
+    (move at, move pins, move heads)
 }
 
 pub fn Cache.unpin(_c: Cache, move pins: Vec<std.sync.Shared<Vec<u8>>>) { let_go(move pins) }
@@ -208,69 +287,162 @@ pub fn Cache.unpin(_c: Cache, move pins: Vec<std.sync.Shared<Vec<u8>>>) { let_go
 pub fn Cache.large(c: Cache, file: u64, places: Vec<u64>, least: u64) -> (Vec<u64>, Vec<std.sync.Shared<Vec<u8>>>) {
     let pins: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
     let at: Vec<u64> = []
-    c.state.with(|mut k: Kept| {
-        for p in places {
-            let .Some(i) = k.places.lookup(Key { file: file, at: p }) else { continue }
-            if k.pages[i].size < least { continue }
+    for p in places {
+        let key = Key { file: file, at: p }
+        c.shards[shard_of(key)].with(|mut k: Shard| {
+            let .Some(i) = k.places.lookup(key) else { return }
+            if k.pages[i].size - k.pages[i].head.len() < least { return }
             if k.pages[i].bytes is .Some(b) {
                 pins.push_linear(b.share())
                 at.push(p)
             }
-        }
-    })
+        })
+    }
     (move at, move pins)
 }
 
-/// Drops the pages of `file` at `places`. How often they were asked for is still known.
+/// Takes the page of `file` at `at` out, if it is here with `size` bytes and nobody else reads it. [[Cache.hand_back]] brings it back.
+pub fn Cache.check_out(c: Cache, file: u64, at: u64, size: u64) -> Option<Vec<u8>> {
+    if c.check_out_with_head(file, at, size) is .Some((b, _)) { .Some(move b) } else { .None }
+}
+
+/// Like [[Cache.check_out]], returning any cached page header bytes alongside the page body.
+pub fn Cache.check_out_with_head(c: Cache, file: u64, at: u64, size: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    let key = Key { file: file, at: at }
+    let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+    let head: Vec<u8> = []
+    c.shards[shard_of(key)].with(|mut k: Shard| {
+        let .Some(i) = k.places.lookup(key) else { return }
+        if k.pages[i].size - k.pages[i].head.len() != size { return }
+        if k.pages[i].bytes is .Some(b) { if std.sync.Shared.strong_count<Vec<u8>>(b) != 1 { return } }
+        head = std.mem.take(mut k.pages[i].head)
+        let now: u64 = c.now.fetch_add(k.pages[i].size, .Relaxed) + k.pages[i].size
+        touch(mut k, i, now)
+        drop_page(mut k, i, c, mut out)
+    })
+    let got: Option<(Vec<u8>, Vec<u8>)> = .None
+    out.drain_with(|move b: std.sync.Shared<Vec<u8>>| {
+        match std.sync.Shared.try_unwrap<Vec<u8>>(move b) {
+            .Ok(v) => { got = .Some((move v, std.mem.take(mut head))) }
+            .Err(s) => { std.sync.Shared.release<Vec<u8>>(move s) }
+        }
+    })
+    got
+}
+
+/// Puts a page back that was taken out, if there is still room for it.
+pub fn Cache.hand_back(c: Cache, file: u64, at: u64, move bytes: Vec<u8>, move head: Vec<u8> = []) {
+    if c.admit(file, at, bytes.len() + head.len()) { c.land_with(file, at, move bytes, move head) }
+}
+
+/// Drops the pages of `file` at `places`. When they were asked for is still known.
 pub fn Cache.forget(c: Cache, file: u64, places: Vec<u64>) {
     let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-    c.state.with(|mut k: Kept| { for p in places { if k.places.lookup(Key { file: file, at: p }) is .Some(i) { drop_page(mut k, i, mut out) } } })
+    for p in places {
+        let key = Key { file: file, at: p }
+        c.shards[shard_of(key)].with(|mut k: Shard| { if k.places.lookup(key) is .Some(i) { drop_page(mut k, i, c, mut out) } })
+    }
     let_go(move out)
 }
 
-/// Keeps a page, if pages that were asked for less often make room for it.
-pub fn Cache.keep(c: Cache, file: u64, at: u64, bytes: [u8]) {
+/// Keeps a page (and optional raw header bytes), if pages that were not asked for in as long make room for it.
+pub fn Cache.keep(c: Cache, file: u64, at: u64, bytes: [u8], head: [u8] = []) {
     // Room comes first, so that a page that isn't let in is never copied.
-    if !c.admit(file, at, bytes.len()) { return }
+    if !c.admit(file, at, bytes.len() + head.len()) { return }
     // `to_vec` copies byte by byte.
     let own: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
     own.push_bytes(bytes)
-    c.land(file, at, move own)
+    let own_head: Vec<u8> = Vec.with_capacity<u8>(head.len())
+    if head.len() > 0 { own_head.push_bytes(head) }
+    c.land_with(file, at, move own, move own_head)
+}
+
+/// Atomically reserves `n` bytes against [[Cache.cap]], respecting [[Cache.parts]].
+priv fn try_reserve(c: Cache, n: u64) -> bool {
+    let parts: u64 = std.num.max(c.parts.load(.Relaxed), 1)
+    let had: u64 = c.held_bytes.load(.Acquire)
+    loop {
+        let cap: u64 = c.cap.load(.Acquire)
+        if n == 0 || n > cap / parts || had > cap - n { return false }
+        let (found, ok) = c.held_bytes.compare_exchange(had, had + n, .AcqRel, .Acquire)
+        if ok { return true }
+        had = found
+    }
 }
 
 /// Makes room for a page of `n` bytes and counts it as held. True if [[Cache.land]] has to follow.
-fn Cache.admit(c: Cache, file: u64, at: u64, n: u64) -> bool {
+pub fn Cache.admit(c: Cache, file: u64, at: u64, n: u64) -> bool {
+    let cap0: u64 = c.cap.load(.Acquire)
+    if n == 0 || n > cap0 / std.num.max(c.parts.load(.Relaxed), 1) { return false }
     let key = Key { file: file, at: at }
+    let s: u64 = shard_of(key)
+    let h: u64 = mixed(key)
+    let tries: u64 = 32 + n / 4096
+    let now: u64 = c.now.load(.Relaxed)
     let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-    let room: bool = c.state.with(|mut k: Kept| -> bool {
-        // Under the lock, so that a limit that was lowered and trimmed to isn't passed again.
-        let cap: u64 = c.cap.load(.Acquire)
-        if n == 0 || n > cap / std.num.max(c.parts.load(.Relaxed), 1) || k.places.lookup(key) is .Some(_) { return false }
-        let asked: u64 = counted(k, key)
-        let ok: bool = make_room(mut k, cap - n, asked, 32, mut out)
-        if ok { k.bytes += n }
-        ok
+    let (ok, present, by, used): (bool, bool, (u64, u64), u64) = c.shards[s].with(|mut k: Shard| -> (bool, bool, (u64, u64), u64) {
+        if k.places.lookup(key) is .Some(_) { return (false, true, (ONCE, ONCE), 0) }
+        let by: (u64, u64) = if slot_of(k, h) is .Some(i) { (k.gaps[i], k.latest[i]) } else { (ONCE, ONCE) }
+        if try_reserve(c, n) {
+            k.bytes += n
+            return (true, false, by, 0)
+        }
+        if by.0 == ONCE { return (false, false, by, 0) }
+        let looked: u64 = evict_outdone(mut k, c, n, by, tries, now, mut out)
+        if try_reserve(c, n) {
+            k.bytes += n
+            return (true, false, by, looked)
+        }
+        (false, false, by, looked)
     })
     let_go(move out)
-    room
+    if ok || present || by.0 == ONCE { return ok }
+    let left: u64 = std.u64.saturating_sub(tries, used)
+    let step: u64 = 1
+    while step < SHARDS && left > 0 {
+        let cap: u64 = c.cap.load(.Acquire)
+        if n <= cap && c.held_bytes.load(.Acquire) <= cap - n { break }
+        let other: u64 = (s + step) & (SHARDS - 1)
+        let evicted: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+        let looked: u64 = c.shards[other].with(|mut k: Shard| -> u64 { evict_outdone(mut k, c, n, by, left, now, mut evicted) })
+        let_go(move evicted)
+        left = std.u64.saturating_sub(left, looked)
+        step += 1
+    }
+    c.shards[s].with(|mut k: Shard| -> bool {
+        if k.places.lookup(key) is .Some(_) { return false }
+        if try_reserve(c, n) {
+            k.bytes += n
+            return true
+        }
+        false
+    })
 }
 
 /// Puts a page that was let in at its place.
-fn Cache.land(c: Cache, file: u64, at: u64, move own: Vec<u8>) {
+pub fn Cache.land(c: Cache, file: u64, at: u64, move own: Vec<u8>) { c.land_with(file, at, move own, []) }
+
+/// Puts a page and its header bytes that were let in at their place.
+pub fn Cache.land_with(c: Cache, file: u64, at: u64, move own: Vec<u8>, move head: Vec<u8>) {
     let key = Key { file: file, at: at }
-    let n: u64 = own.len()
+    let n: u64 = own.len() + head.len()
     let b: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move own)
-    c.state.with(|mut k: Kept| {
+    let h: u64 = mixed(key)
+    c.shards[shard_of(key)].with(|mut k: Shard| {
         // Another worker can have been faster, and the limit lower since, which [[Cache.trim]] couldn't apply to this page.
-        if k.places.lookup(key) is .Some(_) || k.bytes > c.cap.load(.Acquire) {
+        if k.places.lookup(key) is .Some(_) || c.held_bytes.load(.Acquire) > c.cap.load(.Acquire) {
             k.bytes -= n
+            let _ = c.held_bytes.fetch_sub(n, .AcqRel)
             return
         }
         let i: u64 = k.free.try_pop() ?? k.pages.len()
-        if i == k.pages.len() { k.pages.push_linear(Page { key: key, bytes: .None, size: 0, asked: 0 }) }
+        if i == k.pages.len() { k.pages.push_linear(Page { key: key, bytes: .None, head: [], size: 0, last: 0, gap: 0 }) }
         k.pages[i].key = key
         k.pages[i].size = n
-        k.pages[i].asked = counted(k, key)
+        k.pages[i].head = move head
+        let (last, gap): (u64, u64) = if slot_of(k, h) is .Some(slot) { (asked_at(k, slot), k.gaps[slot]) } else { (c.now.load(.Relaxed), ONCE) }
+        k.pages[i].last = last
+        k.pages[i].gap = gap
         if std.mem.replace(mut k.pages[i].bytes, .Some(b.share())) is .Some(old) { std.sync.Shared.release<Vec<u8>>(move old) }
         k.places.insert(key, i)
         let _ = c.let_in.fetch_add(1, .AcqRel)
@@ -282,27 +454,50 @@ priv fn let_go(move xs: Vec<std.sync.Shared<Vec<u8>>>) {
     xs.drain_with(|move b: std.sync.Shared<Vec<u8>>| { std.sync.Shared.release<Vec<u8>>(move b) })
 }
 
-/// Drops pages asked for less than `asked` times until at most `most` bytes are left. Looks at no more
-/// than `tries` pages. Returns whether that was enough.
-priv fn make_room(mut k: Kept, most: u64, asked: u64, tries: u64, mut out: Vec<std.sync.Shared<Vec<u8>>>) -> bool {
+/// Drops pages from `k` that are [[outdone]] by `(gap, latest)` until `need` bytes fit below `c.cap` or `tries` pages have been checked.
+priv fn evict_outdone(mut k: Shard, c: Cache, need: u64, by: (u64, u64), tries: u64, now: u64, mut out: Vec<std.sync.Shared<Vec<u8>>>) -> u64 {
     let looked: u64 = 0
-    while k.bytes > most {
-        if looked >= tries || looked >= 2 * k.pages.len() { return false }
+    let steps: u64 = 0
+    let (gap, latest) = by
+    while looked < tries && steps < k.pages.len() {
+        let cap: u64 = c.cap.load(.Acquire)
+        if need <= cap && c.held_bytes.load(.Acquire) <= cap - need { break }
+        steps += 1
+        k.hand = if k.hand + 1 < k.pages.len() { k.hand + 1 } else { 0 }
+        let i: u64 = k.hand
+        if k.pages[i].size == 0 { continue }
+        looked += 1
+        if !outdone(std.u64.saturating_sub(now, k.pages[i].last), k.pages[i].gap, gap, latest) { continue }
+        drop_page(mut k, i, c, mut out)
+    }
+    looked
+}
+
+/// Drops pages from `k` until at least `goal` bytes are freed or `k` has no resident pages left.
+priv fn drop_at_least(mut k: Shard, c: Cache, goal: u64, mut out: Vec<std.sync.Shared<Vec<u8>>>) -> u64 {
+    let freed: u64 = 0
+    let looked: u64 = 0
+    while freed < goal && k.places.len() > 0 && looked < 2 * k.pages.len() {
         looked += 1
         k.hand = if k.hand + 1 < k.pages.len() { k.hand + 1 } else { 0 }
         let i: u64 = k.hand
-        if k.pages[i].size == 0 || k.pages[i].asked >= asked { continue }
-        drop_page(mut k, i, mut out)
+        let sz: u64 = k.pages[i].size
+        if sz == 0 { continue }
+        drop_page(mut k, i, c, mut out)
+        freed += sz
     }
-    true
+    freed
 }
 
-priv fn drop_page(mut k: Kept, i: u64, mut out: Vec<std.sync.Shared<Vec<u8>>>) {
-    k.bytes -= k.pages[i].size
+priv fn drop_page(mut k: Shard, i: u64, c: Cache, mut out: Vec<std.sync.Shared<Vec<u8>>>) {
+    let sz: u64 = k.pages[i].size
+    k.bytes -= sz
+    let _ = c.held_bytes.fetch_sub(sz, .AcqRel)
     k.pages[i].size = 0
+    k.pages[i].head = []
     let key: Key = k.pages[i].key
-    let n: u64 = k.pages[i].asked
-    set_count(mut k, key, n)
+    let (last, gap): (u64, u64) = (k.pages[i].last, k.pages[i].gap)
+    note_asked(mut k, mixed(key), last, gap, gap)
     let _ = k.places.remove(key)
     k.free.push(i)
     if std.mem.replace(mut k.pages[i].bytes, .None) is .Some(b) { out.push_linear(move b) }
@@ -315,20 +510,55 @@ priv fn mixed(key: Key) -> u64 {
     x ^ (x >> 32)
 }
 
-/// How often `key` was asked for, as far as is known.
-priv fn counted(k: Kept, key: Key) -> u64 {
-    let h: u64 = mixed(key)
-    let e: u64 = k.counts[h % SLOTS]
-    if e / (MOST + 1) == h / (MOST + 1) { e % (MOST + 1) } else { 0 }
+@inline
+priv fn shard_of(key: Key) -> u64 { (mixed(key) >> 13) & (SHARDS - 1) }
+
+/// A slot's value for the key of hash `h` and a time.
+priv fn tagged(h: u64, at: u64) -> u64 { h >> (64 - TAG_BITS) << (64 - TAG_BITS) | at / TICK }
+
+/// The slot of the key with hash `h`, whose page isn't here, if it was asked for as far as is known.
+priv fn slot_of(k: Shard, h: u64) -> Option<u64> {
+    let from: u64 = h % (SHARD_SLOTS / WAYS) * WAYS
+    for i in from..from + WAYS {
+        let e: u64 = k.times[i]
+        if e != 0 && e >> (64 - TAG_BITS) == h >> (64 - TAG_BITS) { return .Some(i) }
+    }
+    .None
 }
 
-priv fn set_count(mut k: Kept, key: Key, n: u64) {
-    let h: u64 = mixed(key)
-    k.counts[h % SLOTS] = h / (MOST + 1) * (MOST + 1) + n
+/// When the key in slot `i` was last asked for.
+priv fn asked_at(k: Shard, i: u64) -> u64 { (k.times[i] & ((1u64 << (64 - TAG_BITS)) - 1)) * TICK }
+
+/// Notes when the key with hash `h` was last asked for, over the one of its slots that was asked for longest ago if it has none.
+priv fn note_asked(mut k: Shard, h: u64, at: u64, gap: u64, latest: u64) {
+    let slot: u64 = slot_of(k, h) ?? {
+        let from: u64 = h % (SHARD_SLOTS / WAYS) * WAYS
+        let oldest: u64 = from
+        for i in from + 1..from + WAYS { if asked_at(k, i) < asked_at(k, oldest) { oldest = i } }
+        oldest
+    }
+    k.times[slot] = tagged(h, at)
+    k.gaps[slot] = gap
+    k.latest[slot] = latest
 }
 
-priv fn age(mut k: Kept) {
-    k.asked = 0
-    for i in 0..k.pages.len() { k.pages[i].asked = k.pages[i].asked / 2 }
-    for i in 0..SLOTS { k.counts[i] = k.counts[i] / (MOST + 1) * (MOST + 1) + k.counts[i] % (MOST + 1) / 2 }
+/// The gap of a page that was asked for once.
+priv const ONCE: u64 = std.u64.MAX
+
+/// The average of gaps `had` with one more. Of the last one alone, popular pages of queries that go round lose to others by chance. One long
+/// gap counts as three times the average at most, so that a pause isn't remembered for long.
+priv fn mean_gap(had: u64, next: u64) -> u64 { if had == ONCE { next } else { had - had / 4 + std.num.min(next, std.u64.saturating_mul(had, 3)) / 4 } }
+
+priv fn touch(mut k: Shard, i: u64, now: u64) {
+    k.pages[i].gap = mean_gap(k.pages[i].gap, std.u64.saturating_sub(now, k.pages[i].last))
+    k.pages[i].last = now
+}
+
+/// Whether a page that nobody has asked for in `idle` bytes, and before every `had` bytes, should make room for one that is asked for every
+/// `gap` bytes, and was after `latest` bytes this time. Workers take the pages of a scan in another order each time, so a gap that is a little
+/// longer says nothing. One short gap can be chance too: it is enough only against a page that is twice overdue.
+priv fn outdone(idle: u64, had: u64, gap: u64, latest: u64) -> bool {
+    if gap == ONCE { return false }
+    let more: u64 = std.u64.saturating_add(gap, gap / 4)
+    idle / 2 > gap || idle > more && had > more || idle > std.u64.saturating_add(latest, latest / 4) && (had == ONCE || idle / 2 > had)
 }

@@ -5,16 +5,30 @@
 namespace parquet
 
 /// Says of each value of the chunk's dictionary whether its rows are to be kept, with 1 or 0.
-pub fn cursor_set_passing(mut c: ColumnCursor, move passes: Vec<u8>) { c.passes = move passes }
+/// For medium dictionaries (`65..=65536`), pads the table to the next power of two with `PASS_INVALID`
+/// so direct bit-packed lookup needs no per-code range check.
+@overflow(wrap)
+pub fn cursor_set_passing(mut c: ColumnCursor, move passes: Vec<u8>) {
+    c.passes = move passes
+    if c.dict_len > 64 && c.passes.len() == c.dict_len && c.dict_len <= 65536 {
+        let cap: u64 = 128
+        while cap < c.dict_len { cap = cap << 1 }
+        if cap > c.passes.len() { c.passes.resize_u8(cap, PASS_INVALID) }
+    }
+}
 
 /// Whether [[cursor_keep_passing]] can be used.
 pub fn cursor_has_passing(c: ColumnCursor) -> bool { c.passes.len() > 0 }
 
 /// Whether no value of the dictionary passes, so that no row of a chunk without other pages does.
-pub fn cursor_passes_none(c: ColumnCursor) -> bool { c.passes.len() > 0 && c.passes.all(|x: u8| -> bool { x == 0 }) }
+pub fn cursor_passes_none(c: ColumnCursor) -> bool {
+    c.passes.len() > 0 && c.passes.all(|x: u8| -> bool { x == 0 || x == PASS_INVALID })
+}
 
 /// The bytes of the table that a filter looks a row's code up in, or 0 while no dictionary is loaded.
-pub fn cursor_lookup_size(c: ColumnCursor) -> u64 { if c.passes.len() > 0 { c.passes.len() } else { c.dict_len * 8 } }
+pub fn cursor_lookup_size(c: ColumnCursor) -> u64 {
+    if c.passes.len() > 0 { if c.dict_len > 0 { c.dict_len } else { c.passes.len() } } else { c.dict_len * 8 }
+}
 
 /// Clears the bits of `sel` for those of the next `n` rows that are null or whose value doesn't pass. With
 /// `want`, the values of the rows left are put in `out`, but only once [[cursor_kept_ints]] is called; the others
@@ -39,7 +53,7 @@ pub fn cursor_keep_passing(mut c: ColumnCursor, file: Source, n: u64, want: bool
             if want { scatter_ints(c, m, mut out) }
         } else {
             let late: bool = want && rows == n && c.all_valid
-            keep_codes(mut c, file, rows, at, want && !late, mut out, mut spare, sel)?
+            keep_codes(mut c, file, rows, at, want && !late, want, mut out, mut spare, sel)?
             if late { c.late = n }
         }
         cursor_advance(mut c, rows)
@@ -76,7 +90,8 @@ pub fn cursor_keep_texts(mut c: ColumnCursor, file: Source, n: u64, want: bool, 
             if want && !c.remap_ready {
                 let some: u64 = 0
                 for x in c.passes[0..c.dict_len] { some += x.to_u64() }
-                if some * 2 > c.dict_len { number_dictionary(mut c, .None, mut names, [], .None, false, .None) } else {
+                if some * 2 > c.dict_len { number_dictionary(mut c, file, .None, mut names, [], .None, false, .None) } else {
+                    if c.dict_in_buf { materialize_dict_str(mut c, file) }
                     // No row is left that has another string.
                     for i in 0..c.dict_len { c.remap.push(if c.passes[i] != 0 { names.number(c.sc.dict_str_data[c.sc.dict_str_off[i]..c.sc.dict_str_off[i + 1]]) } else { NO_ID }) }
                     c.remap_ready = true
@@ -87,7 +102,7 @@ pub fn cursor_keep_texts(mut c: ColumnCursor, file: Source, n: u64, want: bool, 
                 if want { scatter_u32(c.codes[0..m], c.remap, c.picked, mut out) }
             } else {
                 let none: [i64; 0] = []
-                keep_codes(mut c, file, rows, at, false, mut none[0..0], mut spare, sel)?
+                keep_codes(mut c, file, rows, at, false, want, mut none[0..0], mut spare, sel)?
                 if want && rows == n && c.all_valid { c.late = n } else if want { number_kept(c, rows, at, spare, mut out) }
             }
         }
@@ -167,14 +182,22 @@ priv fn clear_failing(codes: [u32], passes: [u8], rows: [u32], mut bits: [u64]) 
     }
 }
 
-/// The same for `rows` rows of one page, by unpacking all their codes.
+/// The same for `rows` rows of one page. Tests bit-packed codes directly when `need_codes` is false and
+/// the width is at most 16 bits; otherwise unpacks `c.codes` first.
 @overflow(wrap)
-priv fn keep_codes(mut c: ColumnCursor, file: Source, rows: u64, at: u64, want: bool, mut out: [i64], mut keep: [u64], sel: [u64]) fails { Error } {
+priv fn keep_codes(mut c: ColumnCursor, file: Source, rows: u64, at: u64, want: bool, need_codes: bool, mut out: [i64], mut keep: [u64], sel: [u64]) fails { Error } {
     let nn: u64 = cursor_non_null(c, rows)
-    cursor_codes(mut c, file, nn)?
     // A bit per value, then per row.
     let hits: [u64; 65] = [0; 65]
-    passing_bits(c.codes[0..nn], c.passes, mut hits[0..65])
+    let passes: [u8] = c.passes[0..c.dict_len]
+    if !need_codes && c.dict_len <= 64 && c.rle.bw <= 6 {
+        rle_passing_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, passes, mut hits[0..65])?
+    } else if !need_codes && c.rle.bw <= 16 {
+        rle_passing_wide_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, c.passes, c.dict_len, mut hits[0..65])?
+    } else {
+        cursor_codes(mut c, file, nn)?
+        passing_bits(c.codes[0..nn], passes, mut hits[0..65])
+    }
     if c.all_valid && !want && at == 0 {
         let whole: u64 = rows / 64
         for w in 0..whole { keep[w] = keep[w] & hits[w] }
@@ -215,36 +238,59 @@ priv fn passing_bits(codes: [u32], passes: [u8], mut out: [u64]) requires (codes
     if passes.len() <= 64 {
         few_passing(codes, passes, mut out)
     } else {
+        // Eight codes joined with constant shifts break the 64-step dependency chain on both x86 and ARM64.
         for w in 0..codes.len() / 64 {
             let of: [u32] = codes[w * 64..w * 64 + 64]
             let x: u64 = 0
-            // The first code ends up lowest.
-            for j in 0..64 { x = (x >> 1) | (passes[of[j].to_u64()].to_u64() << 63) }
+            for j in 0..8 {
+                let o: u64 = j * 8
+                let byte: u64 = passes[of[o].to_u64()].to_u64()
+                    | (passes[of[o + 1].to_u64()].to_u64() << 1)
+                    | (passes[of[o + 2].to_u64()].to_u64() << 2)
+                    | (passes[of[o + 3].to_u64()].to_u64() << 3)
+                    | (passes[of[o + 4].to_u64()].to_u64() << 4)
+                    | (passes[of[o + 5].to_u64()].to_u64() << 5)
+                    | (passes[of[o + 6].to_u64()].to_u64() << 6)
+                    | (passes[of[o + 7].to_u64()].to_u64() << 7)
+                x |= byte << (j * 8)
+            }
             out[w] = x
         }
     }
     for i in codes.len() / 64 * 64..codes.len() { out[i >> 6] = out[i >> 6] | (passes[codes[i].to_u64()].to_u64() << (i & 63)) }
 }
 
-/// The whole words of [[passing_bits]] for a dictionary of up to 64 values, which fit a bitmap: 8 codes at a time.
+/// The whole words of [[passing_bits]] for a dictionary of up to 64 values: narrows 64 codes to bytes,
+/// looks them up with 16-byte shuffles (one shuffle for <= 16 values, two-shuffle bitmap for 17..=64),
+/// and packs 64 result bits at once.
 @overflow(wrap)
 priv fn few_passing(codes: [u32], passes: [u8], mut out: [u64]) requires passes.len() <= 64 && codes.len() / 64 <= out.len() {
-    let set: u64 = 0
-    for i in 0..passes.len() { set |= passes[i].to_u64() << i }
-    let (low, high) = (std.simd.u32x8.splat((set & 0xffff_ffff).to_u32()), std.simd.u32x8.splat((set >> 32).to_u32()))
-    let (one, last, zero) = (std.simd.u32x8.splat(1), std.simd.u32x8.splat(31), std.simd.u32x8.splat(0))
-    let five = std.simd.u32x8.splat(5)
-    for w in 0..codes.len() / 64 {
-        let of: [u32] = codes[w * 64..w * 64 + 64]
-        let x: u64 = 0
-        for j in 0..8 {
-            let code: simd<u32, 8> = std.simd.u32x8.load_slice(of, j * 8)
-            // All ones for codes from 32 on.
-            let upper: simd<u32, 8> = zero - (code >> five)
-            let hit: simd<u32, 8> = (((low ^ ((low ^ high) & upper)) >> (code & last)) & one)
-            x |= (hit != zero).bitmask().to_u64() << (j * 8)
+    let words: u64 = codes.len() / 64
+    if words == 0 { return }
+    let tp: SmallPass = small_pass_of(passes)
+    let zero = std.simd.u8x64.splat(0)
+    let buf: [u8; 64] = [0u8; 64]
+    if tp.small {
+        for w in 0..words {
+            let of: [u32] = codes[w * 64..w * 64 + 64]
+            for k in 0..64 { buf[k] = of[k].to_u8() }
+            out[w] = (std.simd.u8x64.swizzle(tp.t64, std.simd.u8x64.load(buf[0..64], 0)) != zero).bitmask()
         }
-        out[w] = x
+        return
+    }
+    let bit = std.simd.u8x64.from_array([
+        1u8, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+        1u8, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+        1u8, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+        1u8, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    let three = std.simd.u8x64.splat(3)
+    let seven = std.simd.u8x64.splat(7)
+    for w in 0..words {
+        let of: [u32] = codes[w * 64..w * 64 + 64]
+        for k in 0..64 { buf[k] = of[k].to_u8() }
+        let c: simd<u8, 64> = std.simd.u8x64.load(buf[0..64], 0)
+        out[w] = ((std.simd.u8x64.swizzle(tp.t64, c >> three) & std.simd.u8x64.swizzle(bit, c & seven)) != zero).bitmask()
     }
 }
 

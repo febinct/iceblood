@@ -1,0 +1,266 @@
+/// Unit tests for top-N bounded merge, histogram selection, bin sizing, and monotonic frozen-group fast path.
+namespace exec
+
+/// Reference top-`want` selection on `xs[a..b]` matching [[pick_top_range]]'s tie-breaking by largest index.
+priv fn ref_top_range(xs: [i64], a: u64, b: u64, want: u64) -> Vec<(i64, u32)> {
+    if b <= a || want == 0 { return [] }
+    let all: Vec<(i64, u32)> = [(xs[i], i.to_u32()) for i in a..b]
+    all.sort()
+    let from: u64 = std.u64.saturating_sub(all.len(), want)
+    all[from..all.len()].to_vec()
+}
+
+test "pick_top_range and sort_pairs match exact sort across ties, negatives, and wide values" {
+    let cases: Vec<Vec<i64>> = [
+        [1, 1, 1, 5, 3, 5, 2, 5, 1, 0, 0, 3],
+        [0, 1022, 1023, 1024, 5000, 1023, 1022, 1025, 1023],
+        [-5, 0, 10, -1, 10, 3, 2, -100, 10, 7],
+        [0x7fff_ffff, 0x8000_0000, 1, 0x8000_0001, 0x8000_0000, 42, 0x7fff_fffe],
+        [],
+        [42],
+    ]
+    for xs in cases {
+        for want in [0u64, 1, 2, 4, 8, 20] {
+            let non_neg: bool = xs.all(|v: i64| -> bool { v >= 0 })
+            let got: Vec<(i64, u32)> = pick_top_range(xs, 0, xs.len(), want, non_neg)
+            sort_pairs(mut got)
+            let exp: Vec<(i64, u32)> = ref_top_range(xs, 0, xs.len(), want)
+            // When negative values are present, pick_top_range only keeps strictly positive values (> 0), matching stock_share.
+            if non_neg {
+                assert got == exp
+            } else {
+                let pos_exp: Vec<(i64, u32)> = [p for p in exp if p.0 > 0]
+                if xs.len() <= want {
+                    assert got == exp
+                } else {
+                    assert got == pos_exp
+                }
+            }
+        }
+    }
+    // Subrange test with non-zero start offset.
+    let sub: Vec<i64> = [99, 99, 1, 4, 2, 4, 3, 4, 1, 99]
+    let got_sub: Vec<(i64, u32)> = pick_top_range(sub, 2, 9, 3, true)
+    sort_pairs(mut got_sub)
+    assert got_sub == ref_top_range(sub, 2, 9, 3)
+}
+
+test "bin_bits avoids expanding past COUNT_BITS on low-mass scans" {
+    // Q39-like mass: 722,688 rows (total >> 18 == 2 < 4) with low partial floor must stay <= COUNT_BITS (18).
+    assert bin_bits(426_328, 722_688, 5, 10, false) <= COUNT_BITS
+    // High-mass scan: 100M rows (total >> 18 == 381 >= 4) with floor 200 expands to COUNT_BITS + MORE_BITS (20).
+    assert bin_bits(10_000_000, 100_000_000, 200, 10, false) == COUNT_BITS + MORE_BITS
+    // Small scan stays compact in cache.
+    assert bin_bits(8_000, 20_000, 500, 10, false) == MIN_COUNT_BITS
+}
+
+test "frozen monotonic fast path matches reference map across hits, all-new batches, late nulls, and self-disable" {
+    for nk in [2u64, 3] {
+        let g: Groups = Groups.new(nk, 4)
+        let ks: Vec<u32> = [k.to_u32() for k in 0..nk]
+        let regs: Vec<Reg> = [Reg.new() for _ in 0..nk]
+        let ids: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+        let known: Map<(i64, i64, i64), u32> = Map.new()
+        let next_key: i64 = 100
+
+        // Seed unfrozen table and freeze it.
+        for b in 0..6u64 {
+            let n: u64 = 128
+            for k in 0..nk { regs[k].reset() }
+            for i in 0..n {
+                let v: i64 = (b * 64 + i % 64).to_i64()
+                for k in 0..nk { regs[k].vals[i] = v + k.to_i64() * 10_000 }
+            }
+            assert g.assign(regs, ks, n, mut ids)
+            for i in 0..n {
+                let key: (i64, i64, i64) = (regs[0].vals[i], if nk > 1 { regs[1].vals[i] } else { 0 }, if nk > 2 { regs[2].vals[i] } else { 0 })
+                known.insert(key, ids[i])
+            }
+            if b == 5 { g.freeze() }
+        }
+        assert g.frozen > 0 && g.seen_max < std.i64.MAX
+        next_key = g.seen_max + 10
+
+        // Batch 1: strictly monotonic all-new keys (triggers nrest == 0 fast path).
+        let n1: u64 = 200
+        for k in 0..nk { regs[k].reset() }
+        for i in 0..n1 {
+            let v: i64 = next_key + i.to_i64()
+            for k in 0..nk { regs[k].vals[i] = v }
+        }
+        next_key += n1.to_i64()
+        let before: u64 = g.n
+        assert g.assign(regs, ks, n1, mut ids)
+        assert g.n == before + n1
+        for i in 0..n1 {
+            assert ids[i].to_u64() == before + i
+            for k in 0..nk { assert g.keys[k][ids[i].to_u64()] == regs[k].vals[i] }
+        }
+
+        // Batch 2: mixed frozen hits, brand-new monotonic keys, and repeated post-freeze keys.
+        let n2: u64 = 180
+        for k in 0..nk { regs[k].reset() }
+        for i in 0..n2 {
+            if i % 3 == 0 {
+                // Frozen hit.
+                let v: i64 = (i % 64).to_i64()
+                for k in 0..nk { regs[k].vals[i] = v + k.to_i64() * 10_000 }
+            } else if i % 3 == 1 {
+                // Strictly new above seen_max.
+                let v: i64 = next_key
+                next_key += 1
+                for k in 0..nk { regs[k].vals[i] = v }
+            } else {
+                // Repeat of a key inserted in batch 1 (below seen_max, above frozen_max).
+                let v: i64 = g.frozen_max + 10 + (i % 10).to_i64()
+                for k in 0..nk { regs[k].vals[i] = v }
+            }
+        }
+        assert g.assign(regs, ks, n2, mut ids)
+        for i in 0..n2 {
+            let e: u64 = ids[i].to_u64()
+            assert e < g.n
+            for k in 0..nk { assert g.keys[k][e] == regs[k].vals[i] }
+            if i % 3 == 0 {
+                let key: (i64, i64, i64) = (regs[0].vals[i], if nk > 1 { regs[1].vals[i] } else { 0 }, if nk > 2 { regs[2].vals[i] } else { 0 })
+                assert (known.get(key) ?? NONE) == ids[i]
+            }
+        }
+
+        // Batch 3: late nulls arrive; must fall back cleanly and preserve null marks.
+        let n3: u64 = 64
+        for k in 0..nk {
+            regs[k].reset()
+            regs[k].nulls = k == nk - 1
+            if k == nk - 1 { std.slice.fill<u64>(mut regs[k].valid.slice_mut(0, 1), std.u64.MAX) }
+        }
+        for i in 0..n3 {
+            let v: i64 = next_key + i.to_i64()
+            for k in 0..nk { regs[k].vals[i] = v }
+            if i % 4 == 0 {
+                regs[nk - 1].vals[i] = 0
+                regs[nk - 1].valid[0] = regs[nk - 1].valid[0] & ((1u64 << i) ^ std.u64.MAX)
+            }
+        }
+        assert g.assign(regs, ks, n3, mut ids)
+        for i in 0..n3 {
+            let e: u64 = ids[i].to_u64()
+            assert e < g.n
+            let is_null: bool = i % 4 == 0
+            assert (g.marks.len() > 0 && ((g.marks[e] >> (nk - 1)) & 1) != 0) == is_null
+        }
+    }
+    // Non-monotonic batch (< 25% exceeding seen_max) self-disables the monotonic fast path.
+    let g2: Groups = Groups.new(2, 4)
+    let ks2: Vec<u32> = [0u32, 1u32]
+    let regs2: Vec<Reg> = [Reg.new(), Reg.new()]
+    let ids2: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    for k in 0..2u64 { regs2[k].reset() }
+    for i in 0..128u64 {
+        regs2[0].vals[i] = (i * 100).to_i64()
+        regs2[1].vals[i] = (i * 200).to_i64()
+    }
+    assert g2.assign(regs2, ks2, 128, mut ids2)
+    g2.freeze()
+    assert g2.seen_max < std.i64.MAX
+    for i in 0..128u64 {
+        regs2[0].vals[i] = ((i % 32) * 100).to_i64()
+        regs2[1].vals[i] = ((i % 32) * 200).to_i64()
+    }
+    assert g2.assign(regs2, ks2, 128, mut ids2)
+    assert g2.seen_max == std.i64.MAX
+}
+
+/// Runs a multi-worker top-N COUNT(*) grouping over two computed `.Own` text keys and an integer key,
+/// comparing the bounded direct-merge result against an unbounded reference aggregate.
+priv fn verify_top_bounded_case(n: u64, want: u64, only: bool, with_nulls: bool, mem_limit: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let cx: Context = Context.new(6)
+    if mem_limit != std.u64.MAX { cx.limit_memory(mem_limit, "/spill") }
+    let r: std.rand.Rng = std.rand.seeded(42_001 + want + (if with_nulls { 7 } else { 0 }))
+    let c0: Col = Col.new(.Int, 0)
+    let c1: Col = Col.new(.Int, 0)
+    let c2: Col = Col.new(.Int, 0)
+    let valid1: Vec<u64> = Vec.filled<u64>((n + 63) / 64, std.u64.MAX)
+    for i in 0..n {
+        let bucket: u64 = r.below(100)
+        // Heavy hitters + ties at boundary + long tail of rare groups.
+        let k: u64 = if bucket < 25 { r.below(15) } else if bucket < 40 { 15 + r.below(40) } else { 100 + r.below(40_000) }
+        c0.vals.push((k % 7).to_i64())
+        if with_nulls && k == 3 {
+            c1.vals.push(0)
+            valid1[i >> 6] = valid1[i >> 6] & ((1u64 << (i & 63)) ^ std.u64.MAX)
+        } else {
+            c1.vals.push(k.to_i64())
+        }
+        c2.vals.push((k * 3 + 1).to_i64())
+    }
+    if with_nulls {
+        c1.nulls = true
+        c1.valid = move valid1
+    }
+    let src: u64 = cx.add(Rows { n: n, cols: [move c0, move c1, move c2] }, [1, 2, 3])
+    let steps: Vec<Step> = [
+        .Compute { items: [
+            (10, Ex.call2(.Concat, .Text, Ex.text("ref_"), Ex.call1(.Cast, .Text, Ex.col(2, .Int)))),
+            (11, Ex.call2(.Concat, .Text, Ex.text("url_"), Ex.call1(.Cast, .Text, Ex.col(3, .Int)))),
+        ] },
+    ]
+    let agg: Finish = .Aggregate { keys: [1, 10, 11], aggs: [Agg { id: 99, kind: .Count, arg: [] }], sets: [], grouping: [] }
+    let full_p = Pipeline { source: .Table { table: src }, steps: steps.clone(), finish: agg.clone(), best: .None }
+    let top_p = Pipeline {
+        source: .Table { table: src },
+        steps: move steps,
+        finish: move agg,
+        best: .Some(BestGroups { key: SortKey { id: 99, descending: true, nulls_first: false }, want: want, only: only }),
+    }
+    let flags = Flags { halt: std.sync.Atomic.new(false), tight: std.sync.Atomic.new(false) }
+    let full_t: u64 = run_until(mut cx, full_p, flags)?
+    let flags2 = Flags { halt: std.sync.Atomic.new(false), tight: std.sync.Atomic.new(false) }
+    let top_t: u64 = run_until(mut cx, top_p, flags2)?
+    cx.load(full_t)?
+    cx.load(top_t)?
+
+    let expected: Map<str, i64> = Map.new()
+    let all_counts: Vec<i64> = []
+    for row in 0..cx.rows(full_t) {
+        let key: str = "${cx.show(full_t, row, 1)}|${cx.show(full_t, row, 10)}|${cx.show(full_t, row, 11)}"
+        let cnt: i64 = cx.stores[cx.tables[full_t].store].cols[3].vals[row]
+        expected.insert(key, cnt)
+        all_counts.push(cnt)
+    }
+    all_counts.sort()
+    let cut: i64 = if all_counts.len() >= want { all_counts[all_counts.len() - want] } else { 0 }
+    let got_n: u64 = cx.rows(top_t)
+    if only {
+        assert got_n == std.num.min(want, all_counts.len())
+    } else {
+        assert got_n >= std.num.min(want, all_counts.len())
+    }
+    let seen: Map<str, bool> = Map.new()
+    let strictly_above: u64 = 0
+    for row in 0..got_n {
+        let key: str = "${cx.show(top_t, row, 1)}|${cx.show(top_t, row, 10)}|${cx.show(top_t, row, 11)}"
+        let cnt: i64 = cx.stores[cx.tables[top_t].store].cols[3].vals[row]
+        assert !(seen.get(key) ?? false)
+        assert (expected.get(key) ?? -1) == cnt
+        seen.insert(move key, true)
+        assert cnt >= cut
+        if cnt > cut { strictly_above += 1 }
+    }
+    let exp_above: u64 = 0
+    for c in all_counts { if c > cut { exp_above += 1 } }
+    assert strictly_above == exp_above
+    cx.close()
+}
+
+test "drop_bounded direct top-N merge matches full aggregate with multiple text dicts, nulls, and fallbacks" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Small LIMIT (10), no nulls and with nulls.
+        verify_top_bounded_case(60_000, 10, true, false, std.u64.MAX)?
+        verify_top_bounded_case(60_000, 10, true, true, std.u64.MAX)?
+        // Larger LIMIT (300) exercises parallel build_winner_dict_cols across 2 text dicts.
+        verify_top_bounded_case(60_000, 300, true, true, std.u64.MAX)?
+        // Tie-preserving mode (only: false) falls back cleanly to standard merge.
+        verify_top_bounded_case(60_000, 10, false, false, std.u64.MAX)?
+    }
+}

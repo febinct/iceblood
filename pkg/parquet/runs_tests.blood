@@ -44,7 +44,7 @@ test "codes in runs of any length are those written" {
     for (seed, w, most) in [(1u64, 1u64, 5u64), (2, 5, 1), (3, 8, 12), (4, 9, 40), (5, 17, 63), (6, 24, 9), (7, 25, 200), (8, 29, 20)] {
         let (src, want) = random_runs(seed, 9000, w, most)
         for step in [4096u64, 777, 13] {
-            let st = RleState { pos: 0, bw: w, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+            let st = RleState { pos: 0, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
             let at: u64 = 0
             while at < 9000 {
                 let n: u64 = if 9000 - at < step { 9000 - at } else { step }
@@ -117,5 +117,52 @@ test "numbers of strings go to the rows that aren't null" {
         let out: Vec<u32> = [if i < nn { i.to_u32() + 7 } else { 1 } for i in 0..rows]
         spread_ids(there, first, nn, rows, mut out)
         assert out == want
+    }
+}
+
+test "the widest RLE value decodes and an overwide value clears the output" {
+    let out: Vec<u32> = []
+    let src: [u8; 5] = [2, 255, 255, 255, 255]
+    assert decode_rle_u32(src, 32, 1, mut out)? == 5
+    assert out == [std.u32.MAX]
+    assert (try decode_rle_u32(src, 33, 1, mut out)) is .Err(.InvalidBitWidth { width: 33 })
+    assert out.len() == 0
+}
+
+test "sliced unpack_groups and short_code_runs match plain unpack1 for every width, start offset, and truncation" {
+    let sentinel: u32 = 0xdead_beef
+    for w in 1u64..26 {
+        // Direct unpack_groups at every start offset 0..16 and output offset 0..9 against unpack1.
+        for groups in [0u64, 1, 2, 7, 19] {
+            for at in 0u64..16 {
+                let raw_len: u64 = at + groups * w + 28
+                let raw: Vec<u8> = [((i * 131 + w * 17 + at * 7 + 3) & 255).to_u8() for i in 0..raw_len]
+                let out_at: u64 = at % 9
+                let out: Vec<u32> = Vec.filled<u32>(out_at + groups * 8 + 5, sentinel)
+                unpack_groups(raw, at, w, groups, mut out, out_at)
+                for i in 0..out_at { assert out[i] == sentinel }
+                for i in 0..groups * 8 { assert out[out_at + i] == unpack1(raw, at, i * w, w) }
+                for i in out_at + groups * 8..out.len() { assert out[i] == sentinel }
+            }
+        }
+        // Random mixed runs starting at every byte offset 0..8 and truncated at every tail length.
+        let (stream, want) = random_runs(1000 + w, 640, w, 17)
+        for prefix in 0u64..8 {
+            let padded: Vec<u8> = Vec.filled<u8>(prefix, 0xaa)
+            padded.push_bytes(stream)
+            let st = RleState { pos: prefix, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+            let got: Vec<u32> = Vec.filled<u32>(640, sentinel)
+            rle_fill(padded, mut st, 640, mut got)?
+            assert got == want[0..640].to_vec()
+        }
+        // Truncated streams must fail (matching naive_hybrid), never read out of bounds.
+        for cut in [0u64, 1, 2, stream.len() / 2, stream.len() - 1] {
+            let st = RleState { pos: 0, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+            let got: Vec<u32> = Vec.filled<u32>(want.len(), 0)
+            let res = try rle_fill(stream[0..cut], mut st, want.len(), mut got)
+            let ref_res = naive_hybrid(stream[0..cut], w, want.len())
+            assert res is .Err(_)
+            assert ref_res is .None
+        }
     }
 }

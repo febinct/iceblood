@@ -9,10 +9,12 @@ priv fn after(texts: Vec<str>, shared: bool = false, dir: str = ".") -> str need
     for i in 0..texts.len() {
         // As a file does it that is run at the start.
         if shared && i + 1 == texts.len() { lake = lake.alone() } else if shared {
-            if !set_up(texts[i], mut lake)? { fail said("this can't be in the file") }
+            if !set_up(texts[i].replace("create sequence", "create temp sequence"), mut lake)? { fail said("this can't be in the file") }
             continue
         }
-        let a: Answer = execute(texts[i], [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() })?
+        // Without a directory of its own nothing is to be stored.
+        let text: str = if dir == "." { texts[i].replace("create sequence", "create temp sequence") } else { texts[i].clone() }
+        let a: Answer = execute(text, [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() })?
         defer a.close()
         let rows: Vec<str> = []
         for r in 0..a.rows() { rows.push(std.text.join([a.show(r, c) for c in 0..a.names.len()], ",")) }
@@ -25,7 +27,7 @@ priv fn after(texts: Vec<str>, shared: bool = false, dir: str = ".") -> str need
 priv fn complaint(texts: Vec<str>, shared: bool = false) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, objstore.Host, std.sys.Env } fails { Error, objstore.StoreError } {
     after(texts, shared) catch {
         Error.Query { what, .. } => what.clone()
-        Error.Unsupported { what } | Error.Value { what } => what.clone()
+        Error.Unsupported { what } | Error.Value { what } | Error.Disk { what } => what.clone()
         e => fail e
     }
 }
@@ -115,6 +117,8 @@ test "types with names of their own" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
         assert after(["create type mood as enum ('sad', 'ok')", "select 'sad'::mood < 'ok'::mood"])? == "true"
         assert after(["create type e as enum (select x from (values ('q'), ('p'), ('q')) t(x))", "select enum_range(null::e)"])? == "[q, p]"
+        assert after(["create type e as enum ()", "select enum_range(null::e), enum_first(null::e), [null]::e[]"])? == "[],NULL,[NULL]"
+        assert after(["prepare q as (summarize select $1::int as x)", "select 1", "execute q(7)"])?.starts_with("x,INTEGER,7,7,1")
         assert after(["create type n as decimal(5, 1)", "create type p as struct(a n)", "drop type n", "select {'a': 1.26}::p"])? == "{'a': 1.3}"
         assert complaint(["create type e as integer", "create type e as varchar"])? == "there is a type called e already"
         assert complaint(["create type varchar as integer"])? == "there is a type called varchar already"
@@ -131,7 +135,7 @@ test "columns take the types of their table's schema first" {
             "create table s.made as select null::e as a", "create table x.u(a e, p x.p)",
             "select string_agg(table_name || ' ' || column_name || ' ' || data_type, '; ' order by table_name, column_name) from information_schema.columns where table_schema in ('s', 'x')",
         ]
-        assert after(steps, false, dir)? == "made a ENUM('here'); t a ENUM('near'); t b ENUM('near'); t c ENUM('near'); u a ENUM('here'); u p STRUCT(a INTEGER, b VARCHAR)"
+        assert after(steps, false, dir)? == "made a ENUM('here'); t a ENUM('near'); t b ENUM('near'); t c ENUM('near'); u a ENUM('here'); u p STRUCT(a INTEGER, b ENUM('here'))"
     }
 }
 
@@ -186,12 +190,16 @@ test "the most columns of a pivot" {
 test "sequences in a session" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
         assert after(["create sequence s start 5", "select nextval('s') from range(3)"])? == "5;6;7"
+        // Each row of VALUES takes its numbers before the next one does.
+        assert after(["create sequence s", "select a from (values (nextval('s') + nextval('s')), (nextval('s') + nextval('s'))) t(a)"])? == "3;7"
+        assert after(["create sequence s", "select a from (values (nextval('s')), (currval('s')), (nextval('s') + 10), (7), (nextval('s'))) t(a)"])? == "1;1;12;7;3"
+        assert after(["create sequence s", "select a from (values (nextval('s')), (nextval('s')), (nextval('s'))) t(a)"])? == "1;2;3"
         assert after(["create sequence s", "select coalesce(x, nextval('s')) from (values (10), (null), (20), (null)) t(x)"])? == "10;1;20;2"
         assert after(["create sequence s", "select nextval('s'), v from (select v from (values (3), (1), (2)) t(v) order by v)"])? == "1,1;2,2;3,3"
         assert complaint(["create sequence s", "select currval('s')"])? == "the sequence s has given no number in this session"
         assert complaint(["create sequence s maxvalue 2", "select nextval('s') from range(3)"])? == "the sequence s has reached its maximum (2)"
         // Each client would get the same numbers.
-        assert complaint(["create sequence s", "select nextval('s')"], true)? == "there is no sequence called s in this session"
+        assert complaint(["create sequence s", "select nextval('s')"], true)? == "there is no sequence called s"
         assert complaint(["create sequence s", "create sequence r"], true)?.starts_with("a server's variables")
     }
 }
@@ -274,5 +282,95 @@ test "units from a column follow the session's zone" {
         let zone: str = "set timezone = 'America/Los_Angeles'"
         assert after([zone.clone(), "select datesub(p, a, z), datesub(p, z, a), datediff(p, a, z), date_trunc(p, a) from (values ('month', timestamptz '2004-01-31 12:00:00-08', timestamptz '2004-02-29 13:05:00-08'), ('day', timestamptz '2004-01-31 23:00:00-08', timestamptz '2004-04-29 03:05:00-07')) t(p, a, z)"])? == "1,0,1,2004-01-01 00:00:00-08;88,-88,89,2004-01-31 00:00:00-08"
         assert after([zone.clone(), "select date_part(p, z) from (values ('timezone', timestamptz '2004-01-01 03:00:00+00'), ('dow', timestamptz '2004-01-01 03:00:00+00'), ('year', timestamptz '2004-01-01 03:00:00+00')) t(p, z)"])? == "-28800.0;3.0;2003.0"
+    }
+}
+
+test "max_temp_directory_size stops a query that spills more" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let sorted: str = "select sum(i) from (select i from range(1000000) r(i) order by hash(i) limit 900000)"
+        let (small, few): (str, str) = ("set memory_limit = '32MB'", "set threads = 2")
+        let whole: str = after([small.clone(), few.clone(), sorted.clone()])?
+        assert after([small.clone(), few.clone(), "set max_temp_directory_size = '1GB'", sorted.clone()])? == whole
+        for (size, bytes) in [("0B", "0 bytes"), ("100KB", "100000 bytes")] {
+            let told: str = complaint([small.clone(), few.clone(), "set max_temp_directory_size = '$size'", sorted.clone()])?
+            assert told == "a query needs more temporary files than the $bytes of max_temp_directory_size"
+        }
+        let shown: str = "select current_setting('max_temp_directory_size')"
+        assert after(["set max_temp_directory_size = '0KiB'", shown.clone()])? == "0 bytes"
+        assert after(["set max_temp_directory_size = -1", shown.clone()])? == "16383.9 PiB"
+    }
+}
+
+test "struct variables work in reader options and expressions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all("$d/part/dt=2026-01-01")?
+        std.sys.Fs.write("$d/people.csv", b"1,ann,1.5\n2,bob,2.5\n")?
+        std.sys.Fs.write("$d/part/dt=2026-01-01/rows.csv", b"1,10\n")?
+        std.sys.Fs.write("$d/people.json", b"{\"id\": 1, \"name\": \"ann\"}\n")?
+        let cols: str = "set variable cols = {'id': 'INT', 'name': 'VARCHAR', 'score': 'DOUBLE'}"
+        assert after([cols.clone(), "select getvariable('cols')"])? == "{'id': INT, 'name': VARCHAR, 'score': DOUBLE}"
+        assert after([cols.clone(), "from read_csv('$d/people.csv', header = false, columns = getvariable('cols')) order by id"])? == "1,ann,1.5;2,bob,2.5"
+        assert after(["set variable t = 'DOUBLE'", "from read_csv('$d/people.csv', header = false, columns = {'id': 'INT', 'name': 'VARCHAR', 'score': getvariable('t')}) order by id"])? == "1,ann,1.5;2,bob,2.5"
+        assert after(["set variable ht = {'dt': 'VARCHAR'}", "from read_csv('$d/part/**/*.csv', header = false, columns = {'id': 'BIGINT', 'v': 'BIGINT'}, hive_partitioning = true, hive_types = getvariable('ht'))"])? == "1,10,2026-01-01"
+        assert after(["set variable jcols = {'id': 'BIGINT', 'name': 'VARCHAR'}", "from read_json('$d/people.json', columns = getvariable('jcols'))"])? == "1,ann"
+        assert after(["set variable s = {'a': 1, 'b': 'it''s', 'c': null::int}", "select getvariable('s').a, getvariable('s').b, getvariable('s').c"])? == "1,it's,NULL"
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "variables respect session settings and validate casts eagerly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        assert after(["set timezone = 'America/New_York'", "set variable t = ('2024-06-01 ' || '12:00:00')::timestamptz", "set timezone = 'UTC'", "select getvariable('t')"])? == "2024-06-01 16:00:00+00"
+        assert after(["set timezone = 'America/New_York'", "set variable t = '2024-06-01 12:00:00'::timestamptz", "set timezone = 'UTC'", "select getvariable('t')"])? == "2024-06-01 16:00:00+00"
+        assert after(["set timezone = 'America/New_York'", "set variable t = timestamptz '2024-06-01 12:00:00'", "set timezone = 'UTC'", "select getvariable('t')"])? == "2024-06-01 16:00:00+00"
+        assert after(["set default_collation = 'nocase'", "set variable eq = ('abc' = 'ABC')", "reset default_collation", "select getvariable('eq')"])? == "true"
+        assert after(["set lambda_syntax = 'enable_single_arrow'", "set variable xs = list_transform([1, 2, 3], x -> x * 2)", "reset lambda_syntax", "select getvariable('xs')"])? == "[2, 4, 6]"
+        assert complaint(["set variable bad = 'not_an_int'::int"])?.len() > 0
+        assert after(["set variable n = null::int", "select getvariable('n'), typeof(getvariable('n'))"])? == "NULL,INTEGER"
+    }
+}
+
+test "union and variant variables preserve tags and runtime types" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        assert after(["set variable u = union_value(num := 42)::union(num int, str varchar)", "select union_tag(getvariable('u')), union_extract(getvariable('u'), 'num'), union_extract(getvariable('u'), 'str')"])? == "num,42,NULL"
+        assert after(["set variable u = union_value(str := 'it''s, ok')::union(num int, str varchar)", "select union_tag(getvariable('u')), union_extract(getvariable('u'), 'str'), union_extract(getvariable('u'), 'num')"])? == "str,it's, ok,NULL"
+        assert after(["set variable u = union_value(num := null::int)::union(num int, str varchar)", "select getvariable('u') is null, union_tag(getvariable('u')), union_extract(getvariable('u'), 'num')"])? == "false,num,NULL"
+        assert after(["set variable u = union_value(v := parse_json('{\"a\": 1}'))::union(v variant, n int)", "select union_tag(getvariable('u')), variant_type(union_extract(getvariable('u'), 'v')), union_extract(getvariable('u'), 'v').a"])? == "v,OBJECT,1"
+        assert after(["set variable v = parse_json('{\"a\": 1, \"b\": \"hi\", \"c\": [true, null]}')", "select variant_type(getvariable('v')), variant_typeof(getvariable('v')), getvariable('v').a, getvariable('v').b, getvariable('v').c[1], variant_typeof(getvariable('v').c[2])"])? == "OBJECT,OBJECT(a, b, c),1,hi,true,VARIANT_NULL"
+        assert after(["set variable v = date '2024-06-01'::variant", "select variant_typeof(getvariable('v')), getvariable('v')"])? == "DATE,2024-06-01"
+        assert after(["set variable v = {'d': date '2024-06-01', 'n': 1.50::decimal(5, 2)}::variant", "select variant_typeof(getvariable('v').d), getvariable('v').d, variant_typeof(getvariable('v').n), getvariable('v').n"])? == "DATE,2024-06-01,DECIMAL(9, 2),1.50"
+        assert after(["set variable v = [date '2024-06-01', null::variant]::variant", "select variant_typeof(getvariable('v')), variant_typeof(getvariable('v')[1]), variant_typeof(getvariable('v')[2])"])? == "ARRAY(2),DATE,VARIANT_NULL"
+    }
+}
+
+test "variables preserve logical types across eager evaluation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        assert after(["set variable e = 'a'::enum('a', 'b')", "select typeof(getvariable('e')), getvariable('e')"])? == "ENUM('a', 'b'),a"
+        assert after(["set variable e = null::enum('a', 'b')", "select typeof(getvariable('e')), getvariable('e')"])? == "ENUM('a', 'b'),NULL"
+        assert after(["create type mood as enum ('happy', 'sad')", "set variable m = (select 'happy'::mood)", "select typeof(getvariable('m')), getvariable('m'), getvariable('m') = 'happy'::mood"])? == "ENUM('happy', 'sad'),happy,true"
+        assert after(["set variable u = '18446744073709551616'::uhugeint", "select typeof(getvariable('u')), getvariable('u')"])? == "UHUGEINT,18446744073709551616"
+        assert after(["set variable h = '170141183460469231731687303715884105727'::hugeint", "select typeof(getvariable('h')), getvariable('h')"])? == "HUGEINT,170141183460469231731687303715884105727"
+        assert after(["set variable bn = '1234567890123456789012345678901234567890'::bignum", "select typeof(getvariable('bn')), getvariable('bn')"])? == "BIGNUM,1234567890123456789012345678901234567890"
+        assert after(["set variable tz = '12:34:56+02'::timetz", "select typeof(getvariable('tz')), getvariable('tz')"])? == "TIME WITH TIME ZONE,12:34:56+02"
+        assert after(["set variable tn = '12:34:56.123456789'::time_ns", "select typeof(getvariable('tn')), getvariable('tn')"])? == "TIME_NS,12:34:56.123456789"
+        assert after(["set variable b = '0101'::bit", "select typeof(getvariable('b')), getvariable('b')"])? == "BIT,0101"
+        assert after(["set variable d = 12.345::decimal(10, 3)", "select typeof(getvariable('d')), getvariable('d')"])? == "DECIMAL(10,3),12.345"
+        assert after(["set variable ut = 200::utinyint", "set variable us = 60000::usmallint", "set variable ui = 4000000000::uinteger", "set variable ub = 10000000000000000000::ubigint", "select typeof(getvariable('ut')), typeof(getvariable('us')), typeof(getvariable('ui')), typeof(getvariable('ub'))"])? == "UTINYINT,USMALLINT,UINTEGER,UBIGINT"
+        assert after(["set variable ts = '2024-06-01 12:00:00'::timestamp_s", "set variable tms = '2024-06-01 12:00:00.123'::timestamp_ms", "set variable tns = '2024-06-01 12:00:00.123456789'::timestamp_ns", "select typeof(getvariable('ts')), typeof(getvariable('tms')), typeof(getvariable('tns'))"])? == "TIMESTAMP_S,TIMESTAMP_MS,TIMESTAMP_NS"
+        assert after(["set variable xs = ['18446744073709551616'::uhugeint]", "select typeof(getvariable('xs')), getvariable('xs')"])? == "UHUGEINT[],[18446744073709551616]"
+        assert after(["set variable s = {'u': '18446744073709551616'::uhugeint, 'tz': '12:34:56+02'::timetz}", "select typeof(getvariable('s').u), getvariable('s').u, typeof(getvariable('s').tz), getvariable('s').tz"])? == "UHUGEINT,18446744073709551616,TIME WITH TIME ZONE,12:34:56+02"
+    }
+}
+
+test "values inside a list, struct or map of a variable keep their types" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        assert after(["set variable v = [{'p': 1}::variant, null]", "select getvariable('v')[1].p, typeof(getvariable('v')), getvariable('v')"])? == "1,VARIANT[],[{'p': 1}, NULL]"
+        assert after(["set variable v = map(['x', 'y, z'], [{'p': date '2024-06-01'}::variant, 7::variant])", "select variant_typeof(getvariable('v')['x'].p), getvariable('v')['y, z']"])? == "DATE,7"
+        assert after(["set variable v = {'k': union_value(m := null::date)}", "select getvariable('v').k is null, union_tag(getvariable('v').k)"])? == "false,m"
+        assert after(["set variable v = row(union_value(m := [1, 2])::union(n int, m int[]), 'it''s')", "select getvariable('v')"])? == "([1, 2], 'it\\'s')"
+        assert after(["set variable v = {'p': 170141183460469231731687303715884105727::hugeint}::variant", "select getvariable('v').p::hugeint"])? == "170141183460469231731687303715884105727"
+        assert after(["set variable v = ['{\"a\": [1, null]}'::json]", "select getvariable('v')"])? == "[{\"a\": [1, null]}]"
+        assert after(["set variable v = {'b': '10101'::bit, 't': ['01:02:03+05'::timetz]}", "select typeof(getvariable('v'))"])? == "STRUCT(b BIT, t TIME WITH TIME ZONE[])"
     }
 }

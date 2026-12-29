@@ -1,0 +1,361 @@
+/// Prepared lookup tables for ENUM name lists: byte offsets for [[Word.NameAt]] (place to text) and an open-addressing
+/// hash table for [[Word.NumberOf]] (text to place). Kept per worker by the constant's identity in [[Prog.fixed]], so
+/// rows never re-hash or compare all names. Small lists (up to [[ENUM_SCAN_MAX]] names) stay on the linear scan.
+namespace exec
+
+/// Up to this many names, scanning the NUL-separated bytes directly avoids table setup and matches or beats hashing.
+priv const ENUM_SCAN_MAX: u64 = 16
+
+/// How many distinct prepared ENUM name lists a worker keeps at once.
+priv const KEPT_ENUMS: u64 = 16
+
+/// Up to this many names, [[Worker.eval_enum_name]] caches output string ids directly by enum place without collisions.
+priv const ENUM_DIRECT_CACHE_MAX: u64 = 8192
+
+/// Counts the NUL-terminated names in `names`, stopping as soon as `limit` is reached.
+@overflow(wrap)
+priv fn count_enum_names_capped(names: [u8], limit: u64) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    let zero = std.simd.u8x32.splat(0u8)
+    while i + 32 <= names.len() && count < limit {
+        let hit: u32 = (std.simd.u8x32.load(names, i) == zero).bitmask()
+        count += std.u64.popcount(hit.to_u64())
+        i += 32
+    }
+    while i < names.len() && count < limit {
+        if names[i] == 0 { count += 1 }
+        i += 1
+    }
+    if count > limit { limit } else { count }
+}
+
+@inline(always)
+priv fn enum_hash(word: [u8]) -> u64 { std.hash.wyhash(word, 0) }
+
+/// Prepared byte offsets and (lazily built) open-addressing hash table for one constant NUL-separated ENUM name list.
+pub struct EnumTable {
+    priv id: u64,
+    priv branch: u64,
+    /// Byte offset of each name's first byte in `names`, plus one past the final NUL byte (`len == count + 1`).
+    /// Name `k` is `names[starts[k] .. starts[k + 1] - 1]`.
+    priv starts: Vec<u32>,
+    /// Open-addressing slots built lazily on first [[Word.NumberOf]] lookup: `k + 1` for name `k`, 0 for empty.
+    priv slots: Vec<u32> = [],
+    /// 1-byte hash fingerprint per slot so non-matching probes avoid reading `starts` and `names`.
+    priv tags: Vec<u8> = [],
+    priv mask: u64 = 0,
+}
+
+pub fn EnumTable.size(t: EnumTable) -> u64 { t.starts.cap() * 4 + t.slots.cap() * 4 + t.tags.cap() }
+
+pub fn EnumTable.count(t: EnumTable) -> u64 { if t.starts.len() > 0 { t.starts.len() - 1 } else { 0 } }
+
+/// Builds byte offsets for every NUL-terminated name in `names`. Trailing bytes without a NUL are ignored, matching
+/// [[enum_name]] and [[number_of]].
+@overflow(wrap)
+pub fn EnumTable.build(branch: u64, id: u64, names: [u8]) -> EnumTable {
+    let starts: Vec<u32> = Vec.with_capacity<u32>(32)
+    starts.push(0u32)
+    let i: u64 = 0
+    let zero = std.simd.u8x32.splat(0u8)
+    while i + 32 <= names.len() {
+        let hit: u32 = (std.simd.u8x32.load(names, i) == zero).bitmask()
+        while hit != 0 {
+            let at: u64 = i + std.u64.trailing_zeros(hit.to_u64())
+            starts.push((at + 1).to_u32())
+            hit &= hit - 1
+        }
+        i += 32
+    }
+    while i < names.len() {
+        if names[i] == 0 { starts.push((i + 1).to_u32()) }
+        i += 1
+    }
+    EnumTable { id: id, branch: branch, starts: move starts }
+}
+
+/// Builds the hash table on first [[Word.NumberOf]] lookup and returns the bytes added to [[EnumTable.size]].
+@overflow(wrap)
+pub fn EnumTable.ensure_hash(mut t: EnumTable, names: [u8]) -> u64 {
+    if t.slots.len() > 0 { return 0 }
+    let count: u64 = t.count()
+    if count == 0 { return 0 }
+    let before: u64 = t.size()
+    // Load factor <= 2/3 keeps probe chains short while staying compact (5,000 -> 8,192; 70,000 -> 131,072).
+    let want: u64 = count + count / 2 + 1
+    let cap: u64 = 16
+    while cap < want { cap <<= 1 }
+    let mask: u64 = cap - 1
+    let slots: Vec<u32> = Vec.filled<u32>(cap, 0u32)
+    let tags: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    for k in 0..count {
+        let word: [u8] = slice_at(t.starts, names, k)
+        let h: u64 = enum_hash(word)
+        let tag: u8 = (h >> 56).to_u8()
+        let at: u64 = h & mask
+        while slots[at] != 0 {
+            if tags[at] == tag {
+                let prev: u64 = slots[at].to_u64() - 1
+                if same_bytes(slice_at(t.starts, names, prev), word) { break }
+            }
+            at = (at + 1) & mask
+        }
+        if slots[at] == 0 {
+            slots[at] = (k + 1).to_u32()
+            tags[at] = tag
+        }
+    }
+    t.slots = move slots
+    t.tags = move tags
+    t.mask = mask
+    t.size() - before
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slice_at(starts: [u32], names: [u8], idx: u64) -> [u8] from { names } {
+    let from: u64 = starts[idx].to_u64()
+    let to: u64 = starts[idx + 1].to_u64() - 1
+    names[from..to]
+}
+
+/// Name number `k` of `names`, or empty bytes when `k` is out of range.
+@inline(always)
+pub fn EnumTable.name_at(t: EnumTable, names: [u8], k: i64) -> [u8] from { names } {
+    if k < 0 { return names[0..0] }
+    let idx: u64 = k.to_u64()
+    if idx + 1 >= t.starts.len() { return names[0..0] }
+    slice_at(t.starts, names, idx)
+}
+
+/// The place of `name` in `names`, or `.None` if absent. Requires [[EnumTable.ensure_hash]] to have run.
+@overflow(wrap)
+pub fn EnumTable.number_of(t: EnumTable, names: [u8], name: [u8]) -> Option<i64> {
+    if t.slots.len() == 0 { return .None }
+    let h: u64 = enum_hash(name)
+    let tag: u8 = (h >> 56).to_u8()
+    let mask: u64 = t.mask
+    let at: u64 = h & mask
+    let slots: [u32] = t.slots
+    let tags: [u8] = t.tags
+    let starts: [u32] = t.starts
+    loop {
+        let s: u32 = slots[at]
+        if s == 0 { return .None }
+        if tags[at] == tag {
+            let k: u64 = s.to_u64() - 1
+            let cand: [u8] = slice_at(starts, names, k)
+            if same_bytes(cand, name) { return .Some(k.to_i64()) }
+        }
+        at = (at + 1) & mask
+    }
+}
+
+/// Per-worker cache of prepared [[EnumTable]]s, keyed by `(branch, enum_id)` so rows never hash or compare all names.
+pub struct KeptEnums {
+    priv list: Vec<EnumTable> = [],
+    priv last: u64 = 0,
+    /// Total heap bytes of all kept tables, counted against `--memory` in [[Worker.gathered]].
+    priv bytes: u64 = 0,
+}
+
+pub fn KeptEnums.size(k: KeptEnums) -> u64 { k.bytes }
+
+/// Returns the index in `k.list` of the prepared table for `(branch, id)`, building it (and its hash table when
+/// `need_hash` is true) on first use.
+pub fn KeptEnums.seek(mut k: KeptEnums, branch: u64, id: u64, names: [u8], need_hash: bool) -> u64 {
+    if k.last < k.list.len() {
+        let e: view EnumTable = k.list[k.last]
+        if e.id == id && e.branch == branch {
+            if need_hash && e.slots.len() == 0 { k.bytes += k.list[k.last].ensure_hash(names) }
+            return k.last
+        }
+    }
+    for i in 0..k.list.len() {
+        let e: view EnumTable = k.list[i]
+        if e.id == id && e.branch == branch {
+            k.last = i
+            if need_hash && e.slots.len() == 0 { k.bytes += k.list[i].ensure_hash(names) }
+            return i
+        }
+    }
+    let table: EnumTable = EnumTable.build(branch, id, names)
+    if need_hash { let _ = table.ensure_hash(names) }
+    let added: u64 = table.size()
+    if k.list.len() < KEPT_ENUMS {
+        k.last = k.list.len()
+        k.list.push(move table)
+        k.bytes += added
+    } else {
+        k.last = (k.last + 1) % KEPT_ENUMS
+        k.bytes = k.bytes - k.list[k.last].size() + added
+        k.list[k.last] = move table
+    }
+    k.last
+}
+
+/// Runs [[Word.NameAt]] for a single row from [[Worker.call_row]].
+priv fn enum_name_call(mut k: KeptEnums, branch: u64, id: u64, names: [u8], place: i64, mut out: Vec<u8>) -> Outcome {
+    if id != 0 {
+        let at: u64 = k.seek(branch, id, names, false)
+        out.push_bytes(k.list[at].name_at(names, place))
+    } else {
+        out.push_bytes(enum_name(names, place))
+    }
+    .Text
+}
+
+/// Runs [[Word.NumberOf]] for a single row from [[Worker.call_row]].
+priv fn enum_number_call(mut k: KeptEnums, branch: u64, id: u64, names: [u8], name: [u8]) -> Outcome {
+    let found: Option<i64> = if id != 0 {
+        let at: u64 = k.seek(branch, id, names, true)
+        k.list[at].number_of(names, name)
+    } else {
+        number_of(names, name)
+    }
+    if found is .Some(v) { .Num(v) } else { .Fail }
+}
+
+/// Stores `v` in dictionary `d` for this batch, respecting [[Worker.fits]] for large names.
+@inline
+priv fn Worker.store_enum_passing(mut w: Worker, d: u64, v: [u8]) -> i64 {
+    if w.full { return 0 }
+    if v.len() > LARGE && !w.fits(v.len()) { return 0 }
+    w.store_value(d, v)
+}
+
+/// Stores `v` in dictionary `d` across batches, respecting [[Worker.fits]] for large names.
+@inline
+priv fn Worker.store_enum_lasting(mut w: Worker, d: u64, v: [u8]) -> i64 {
+    if w.full { return 0 }
+    if v.len() > LARGE && !w.fits(v.len()) { return 0 }
+    w.store_lasting(d, v)
+}
+
+/// Batch evaluation of [[Word.NumberOf]] with a constant ENUM name list, using `cache` once per distinct dictionary
+/// entry (`id < lasting`) and the worker's prepared hash table for large ENUMs (`call.enum_id != 0`).
+pub fn Worker.eval_enum_number(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, r: u64, mut cache: Cache, lasting: u64, mut d: Reg, n: u64, maps: Option<[std.ReadMap]> = .None) {
+    let from: Names = call.args[0].names
+    let enum_bytes: [u8] = call.args[1].s
+    let use_table: bool = call.enum_id != 0
+    let enums: KeptEnums = std.mem.replace<KeptEnums>(mut w.enums, KeptEnums {})
+    let at: u64 = if use_table { enums.seek(w.branch, call.enum_id, enum_bytes, true) } else { 0 }
+    for i in 0..n {
+        if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
+        let id: u64 = w.regs[r].vals[i].to_u64()
+        let keep: bool = id < lasting
+        if keep && cache.state[id] != 0 {
+            if cache.state[id] == 1 {
+                d.vals[i] = cache.vals[id]
+            } else {
+                w.why = refusal(.NumberOf)
+                w.settle(mut d, .Fail, call, i)
+            }
+            continue
+        }
+        let s: [u8] = string_of_mapped(w.own, cx.dicts, names, from, id.to_i64(), maps)
+        let found: Option<i64> = if use_table { enums.list[at].number_of(enum_bytes, s) } else { number_of(enum_bytes, s) }
+        match found {
+            .Some(v) => {
+                d.vals[i] = v
+                if keep {
+                    cache.state[id] = 1
+                    cache.vals[id] = v
+                    cache.known += 1
+                }
+            }
+            .None => {
+                if keep { cache.state[id] = 3 }
+                w.why = refusal(.NumberOf)
+                w.settle(mut d, .Fail, call, i)
+            }
+        }
+    }
+    w.enums = move enums
+}
+
+/// Batch evaluation of [[Word.NameAt]] with a constant ENUM name list, using the worker's prepared offsets for large
+/// ENUMs (`call.enum_id != 0`) and caching output string ids directly by place up to [[ENUM_DIRECT_CACHE_MAX]].
+@overflow(wrap)
+pub fn Worker.eval_enum_name(mut w: Worker, call: TextCall, r: u64, t: u64, mut d: Reg, n: u64) {
+    let enum_bytes: [u8] = call.args[0].s
+    let use_table: bool = call.enum_id != 0
+    let enums: KeptEnums = std.mem.replace<KeptEnums>(mut w.enums, KeptEnums {})
+    let at: u64 = if use_table { enums.seek(w.branch, call.enum_id, enum_bytes, false) } else { 0 }
+    let count: u64 = if use_table { enums.list[at].count() } else { count_enum_names_capped(enum_bytes, ENUM_SCAN_MAX + 1) }
+    if count == 0 {
+        for i in 0..n {
+            if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
+            d.vals[i] = w.store_enum_passing(call.out, enum_bytes[0..0])
+        }
+        w.enums = move enums
+        return
+    }
+    if count <= ENUM_DIRECT_CACHE_MAX {
+        let cache: Cache = std.mem.replace<Cache>(mut w.caches[t], Cache { state: [], vals: [] })
+        if cache.state.len() != count { cache = Cache { state: Vec.filled<u8>(count, 0u8), vals: Vec.filled<i64>(count, 0i64) } }
+        let hits: u64 = 0
+        for i in 0..n {
+            if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
+            let k: i64 = w.regs[r].vals[i]
+            if k >= 0 && k.to_u64() < count {
+                let ku: u64 = k.to_u64()
+                if cache.state[ku] == 1 {
+                    d.vals[i] = cache.vals[ku]
+                    hits += 1
+                    continue
+                }
+                let word: [u8] = if use_table { enums.list[at].name_at(enum_bytes, k) } else { enum_name(enum_bytes, k) }
+                let id: i64 = w.store_enum_lasting(call.out, word)
+                d.vals[i] = id
+                if !w.full {
+                    cache.state[ku] = 1
+                    cache.vals[ku] = id
+                    cache.known += 1
+                }
+            } else {
+                d.vals[i] = w.store_enum_passing(call.out, enum_bytes[0..0])
+            }
+        }
+        if hits > 0 { w.own[call.out].note_asked(hits) }
+        w.caches[t] = move cache
+        w.enums = move enums
+        return
+    }
+    if w.storing[call.out] == .Never {
+        for i in 0..n {
+            if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
+            let k: i64 = w.regs[r].vals[i]
+            let word: [u8] = enums.list[at].name_at(enum_bytes, k)
+            d.vals[i] = w.store_enum_passing(call.out, word)
+        }
+        w.enums = move enums
+        return
+    }
+    let cache: Cache = w.recent_of(t)
+    let hits: u64 = 0
+    for i in 0..n {
+        if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
+        let k: i64 = w.regs[r].vals[i]
+        let slot: u64 = recent_slot(k)
+        cache.filled += 1
+        if cache.state[slot] == 1 && cache.vals[slot] == k {
+            cache.known += 1
+            hits += 1
+            d.vals[i] = cache.vals[RECENT + slot]
+            continue
+        }
+        let word: [u8] = enums.list[at].name_at(enum_bytes, k)
+        let id: i64 = w.store_enum_lasting(call.out, word)
+        d.vals[i] = id
+        if !w.full {
+            cache.state[slot] = 1
+            cache.vals[slot] = k
+            cache.vals[RECENT + slot] = id
+        }
+    }
+    if hits > 0 { w.own[call.out].note_asked(hits) }
+    w.caches[t] = move cache
+    w.enums = move enums
+}

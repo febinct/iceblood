@@ -1,0 +1,1647 @@
+/// DuckDB column segment decoders (Uncompressed, Constant, Empty, RLE, BitPacking, Dictionary, FSST, DICT_FSST, ZSTD,
+/// Roaring, ALP, ALPRD) and DuckDB physical value -> `ducklake.Cell` conversion.
+///
+/// Format references: DuckDB `src/storage/compression/` (MIT).
+namespace ducklake
+
+// ---- Bit-Unpacking (32-element LSB-first groups) ----
+
+priv fn duck_unpack_u64(src: [u8], count: u64, width: u64) -> Vec<u64> fails { Bad } {
+    if width > 64 { fail corrupt("DuckDB bitpacking width $width exceeds 64") }
+    let out: Vec<u64> = Vec.with_capacity(count)
+    if width == 0 {
+        for _ in 0..count { out.push(0) }
+        return out
+    }
+    let groups: u64 = (count + 31) / 32
+    let need_bytes: u64 = groups * width * 4
+    if need_bytes > src.len() { fail corrupt("DuckDB bitpacked buffer truncated") }
+    let mask: u64 = if width == 64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << width) - 1 }
+    for i in 0..count {
+        let bit_pos: u64 = i * width
+        let byte_idx: u64 = bit_pos / 8
+        let bit_off: u64 = bit_pos & 7
+        let v: u64 = 0
+        let bits_left: u64 = width
+        let dst_shift: u64 = 0
+        let bi: u64 = byte_idx
+        let bo: u64 = bit_off
+        while bits_left > 0 {
+            let take: u64 = std.num.min(bits_left, 8 - bo)
+            let chunk: u64 = ((src[bi].to_u64() >> bo) & ((1u64 << take) - 1)) << dst_shift
+            v |= chunk
+            bits_left -= take
+            dst_shift += take
+            bi += 1
+            bo = 0
+        }
+        out.push(v & mask)
+    }
+    out
+}
+
+priv fn duck_unpack_u128_le(src: [u8], count: u64, width: u64) -> Vec<(u64, u64)> fails { Bad } {
+    if width > 128 { fail corrupt("DuckDB 128-bit bitpacking width $width exceeds 128") }
+    let out: Vec<(u64, u64)> = Vec.with_capacity(count)
+    if width == 0 {
+        for _ in 0..count { out.push((0, 0)) }
+        return out
+    }
+    let groups: u64 = (count + 31) / 32
+    let need_bytes: u64 = groups * width * 4
+    if need_bytes > src.len() { fail corrupt("DuckDB 128-bit bitpacked buffer truncated") }
+    for i in 0..count {
+        let bit_pos: u64 = i * width
+        let lo: u64 = 0
+        let hi: u64 = 0
+        let bits_left: u64 = width
+        let dst_shift: u64 = 0
+        let bi: u64 = bit_pos / 8
+        let bo: u64 = bit_pos & 7
+        while bits_left > 0 {
+            let take: u64 = std.num.min(bits_left, 8 - bo)
+            let raw: u64 = (src[bi].to_u64() >> bo) & ((1u64 << take) - 1)
+            if dst_shift < 64 {
+                lo |= raw << dst_shift
+                if dst_shift + take > 64 {
+                    hi |= raw >> (64 - dst_shift)
+                }
+            } else {
+                hi |= raw << (dst_shift - 64)
+            }
+            bits_left -= take
+            dst_shift += take
+            bi += 1
+            bo = 0
+        }
+        out.push((lo, hi))
+    }
+    out
+}
+
+priv fn sign_extend_u64(v: u64, width: u64) -> u64 {
+    if width == 0 || width >= 64 { return v }
+    let sign_bit: u64 = 1u64 << (width - 1)
+    if (v & sign_bit) != 0 { v | (0xffff_ffff_ffff_ffffu64 << width) } else { v }
+}
+
+priv fn add_u128(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    let lo: u64 = a.0.wrapping_add(b.0)
+    let carry: u64 = if lo < a.0 { 1 } else { 0 }
+    (lo, a.1.wrapping_add(b.1).wrapping_add(carry))
+}
+
+priv fn load_fixed_u64(b: [u8], at: u64, sz: u64) -> u64 {
+    match sz {
+        1 => b[at].to_u64()
+        2 => std.bytes.load_u16_le(b, at).to_u64()
+        4 => std.bytes.load_u32_le(b, at).to_u64()
+        8 => std.bytes.load_u64_le(b, at)
+        _ => 0
+    }
+}
+
+priv fn push_fixed_u64(mut out: Vec<u8>, v: u64, sz: u64) {
+    for j in 0..sz { out.push(((v >> (j * 8)) & 0xff).to_u8()) }
+}
+
+priv fn mask_for_size(sz: u64) -> u64 {
+    match sz {
+        1 => 0xffu64
+        2 => 0xffffu64
+        4 => 0xffff_ffffu64
+        _ => 0xffff_ffff_ffff_ffffu64
+    }
+}
+
+// ---- FSST Decoder (adapted from DuckDB third_party/fsst/libfsst.cpp, MIT) ----
+
+priv struct FsstDecoder {
+    priv lens: Vec<u8>,
+    priv syms: Vec<u64>,
+}
+
+priv fn fsst_import(buf: [u8]) -> Option<FsstDecoder> fails { Bad } {
+    if buf.len() < 17 { return .None }
+    let version: u64 = std.bytes.load_u64_le(buf, 0)
+    if (version >> 32) != 20190218u64 { return .None }
+    let zero_term: u64 = (buf[8] & 1).to_u64()
+    let histo: Vec<u8> = buf[9..17].to_vec()
+    let lens: Vec<u8> = [0 for _ in 0..255u64]
+    let syms: Vec<u64> = [0 for _ in 0..255u64]
+    lens[0] = 1
+    syms[0] = 0
+    let code: u64 = zero_term
+    if zero_term != 0 {
+        if histo[0] == 0 { fail corrupt("FSST zero-terminated symbol histogram underflow") }
+        histo[0] = histo[0] - 1
+    }
+    let pos: u64 = 17
+    for l in 1..9u64 {
+        let h_idx: u64 = l & 7
+        let sym_len: u64 = h_idx + 1
+        let cnt: u64 = histo[h_idx].to_u64()
+        for _ in 0..cnt {
+            if code >= 255 { fail corrupt("FSST symbol table exceeds 255 entries") }
+            if pos + sym_len > buf.len() { fail corrupt("FSST symbol table truncated") }
+            lens[code] = sym_len.to_u8()
+            let word: u64 = 0
+            for j in 0..sym_len {
+                word |= buf[pos].to_u64() << (j * 8)
+                pos += 1
+            }
+            syms[code] = word
+            code += 1
+        }
+    }
+    .Some(FsstDecoder { lens: move lens, syms: move syms })
+}
+
+priv fn fsst_decompress(dec: FsstDecoder, inp: [u8]) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = Vec.with_capacity(inp.len() * 2)
+    let i: u64 = 0
+    while i < inp.len() {
+        let code: u8 = inp[i]
+        i += 1
+        if code == 255 {
+            if i >= inp.len() { fail corrupt("FSST escape at end of input") }
+            out.push(inp[i])
+            i += 1
+        } else {
+            let slen: u64 = dec.lens[code.to_u64()].to_u64()
+            let word: u64 = dec.syms[code.to_u64()]
+            for j in 0..slen {
+                out.push(((word >> (j * 8)) & 0xff).to_u8())
+            }
+        }
+    }
+    out
+}
+
+// ---- Segment Slices ----
+
+priv fn segment_slice(f: DuckFile, ptr: DuckDataPtr) -> [u8] fails { Bad } {
+    let payload: [u8] = duck_block_payload(f, ptr.block_ptr.block_id)?
+    let off: u64 = ptr.block_ptr.offset.to_u64()
+    if off > payload.len() { fail corrupt("DuckDB segment offset $off exceeds block size ${payload.len()}") }
+    let end: u64 = match ptr.byte_size {
+        .Some(sz) => {
+            let e: u64 = off + sz.to_u64()
+            if e > payload.len() { fail corrupt("DuckDB segment end $e exceeds block size ${payload.len()}") }
+            e
+        }
+        .None => payload.len()
+    }
+    payload[off..end]
+}
+
+priv fn align8(n: u64) -> u64 { (n + 7) & ~7u64 }
+
+// ---- Validity Decoding ----
+
+priv fn decode_validity(f: DuckFile, col: DuckPersistCol, total_rows: u64) -> Vec<bool> fails { Bad } {
+    duck_take(f, total_rows)?
+    let out: Vec<bool> = Vec.with_capacity(total_rows)
+    for ptr in col.pointers {
+        let n: u64 = ptr.tuple_count
+        duck_take(f, n)?
+        if n == 0 { continue }
+        match ptr.compression {
+            DUCK_C_CONSTANT => {
+                let valid: bool = ptr.stats.has_no_null
+                for _ in 0..n { out.push(valid) }
+            }
+            DUCK_C_EMPTY => {
+                for _ in 0..n { out.push(true) }
+            }
+            DUCK_C_UNCOMPRESSED => {
+                let seg: [u8] = segment_slice(f, ptr)?
+                let words: u64 = (n + 63) / 64
+                if words * 8 > seg.len() { fail corrupt("DuckDB uncompressed validity segment truncated") }
+                for i in 0..n {
+                    let w: u64 = std.bytes.load_u64_le(seg, (i / 64) * 8)
+                    out.push(((w >> (i & 63)) & 1) != 0)
+                }
+            }
+            DUCK_C_ROARING => {
+                decode_roaring_validity(segment_slice(f, ptr)?, n, mut out)?
+            }
+            _ => fail unsupported("DuckDB validity compression ${ptr.compression}")
+        }
+    }
+    if out.len() < total_rows {
+        out.reserve(total_rows - out.len())
+        while out.len() < total_rows { out.push(true) }
+    }
+    out
+}
+
+priv fn decode_roaring_validity(seg: [u8], count: u64, mut out: Vec<bool>) fails { Bad } {
+    if seg.len() < 8 { fail corrupt("DuckDB roaring validity header truncated") }
+    let meta_off: u64 = std.bytes.load_u64_le(seg, 0)
+    if meta_off > seg.len() - 8 { fail corrupt("DuckDB roaring metadata offset out of bounds") }
+    let data: [u8] = seg[8..8 + meta_off]
+    let meta: [u8] = seg[8 + meta_off..seg.len()]
+    let container_count: u64 = (count + 2047) / 2048
+    let types_bytes: u64 = ((container_count + 31) / 32) * 8
+    if types_bytes > meta.len() { fail corrupt("DuckDB roaring container types truncated") }
+    let ctypes: Vec<u64> = duck_unpack_u64(meta[0..types_bytes], container_count, 2)?
+    let runs_count: u64 = 0
+    for ct in ctypes { if ((ct >> 1) & 1) != 0 { runs_count += 1 } }
+    let arrays_count: u64 = container_count - runs_count
+    let mpos: u64 = types_bytes
+    let runs_bytes: u64 = ((runs_count + 31) / 32) * 28
+    if mpos + runs_bytes + arrays_count > meta.len() { fail corrupt("DuckDB roaring container metadata truncated") }
+    let run_sizes: Vec<u64> = if runs_count > 0 { duck_unpack_u64(meta[mpos..mpos + runs_bytes], runs_count, 7)? } else { [] }
+    mpos += runs_bytes
+    let arr_cards: [u8] = meta[mpos..mpos + arrays_count]
+    let ri: u64 = 0
+    let ai: u64 = 0
+    let dpos: u64 = 0
+    for ci in 0..container_count {
+        let csize: u64 = std.num.min(2048u64, count - ci * 2048)
+        let is_run: bool = ((ctypes[ci] >> 1) & 1) != 0
+        let is_inv: bool = (ctypes[ci] & 1) != 0
+        if is_run {
+            let nruns: u64 = run_sizes[ri]
+            ri += 1
+            // Runs are always of NULLs.
+            let base: u64 = out.len()
+            for _ in 0..csize { out.push(true) }
+            if nruns < 4 {
+                dpos = (dpos + 3) & ~3u64
+                if dpos + nruns * 4 > data.len() { fail corrupt("DuckDB roaring uncompressed run container truncated") }
+                for k in 0..nruns {
+                    let st: u64 = std.bytes.load_u16_le(data, dpos + k * 4).to_u64()
+                    let ln: u64 = std.bytes.load_u16_le(data, dpos + k * 4 + 2).to_u64() + 1
+                    let end: u64 = std.num.min(st + ln, csize)
+                    for p in st..end { out[base + p] = false }
+                }
+                dpos += nruns * 4
+            } else {
+                if dpos + 8 + nruns * 2 > data.len() { fail corrupt("DuckDB roaring compressed run container truncated") }
+                let segs: [u8] = data[dpos..dpos + 8]
+                let pairs: [u8] = data[dpos + 8..dpos + 8 + nruns * 2]
+                let sidx: u64 = 0
+                let scnt: u64 = 0
+                for k in 0..nruns {
+                    while sidx < 8 && scnt >= segs[sidx].to_u64() { scnt = 0; sidx += 1 }
+                    scnt += 1
+                    let st: u64 = sidx * 256 + pairs[k * 2].to_u64()
+                    while sidx < 8 && scnt >= segs[sidx].to_u64() { scnt = 0; sidx += 1 }
+                    scnt += 1
+                    let en: u64 = sidx * 256 + pairs[k * 2 + 1].to_u64()
+                    let end: u64 = std.num.min(en, csize)
+                    for p in st..end { out[base + p] = false }
+                }
+                dpos += 8 + nruns * 2
+            }
+        } else {
+            let card: u64 = arr_cards[ai].to_u64()
+            ai += 1
+            if card == 249 {
+                // Bitset container
+                dpos = align8(dpos)
+                let stored_words: u64 = (csize + 63) / 64
+                if dpos + stored_words * 8 > data.len() { fail corrupt("DuckDB roaring bitset container truncated") }
+                for p in 0..csize {
+                    let w: u64 = std.bytes.load_u64_le(data, dpos + (p / 64) * 8)
+                    out.push(((w >> (p & 63)) & 1) != 0)
+                }
+                dpos += stored_words * 8
+            } else {
+                // Array container: is_inv (NULLS=true) means listed indices are NULLs; non-inverted means listed indices are VALIDs.
+                let base: u64 = out.len()
+                let fill: bool = is_inv
+                for _ in 0..csize { out.push(fill) }
+                if card < 8 {
+                    dpos = (dpos + 1) & ~1u64
+                    if dpos + card * 2 > data.len() { fail corrupt("DuckDB roaring uncompressed array container truncated") }
+                    for k in 0..card {
+                        let idx: u64 = std.bytes.load_u16_le(data, dpos + k * 2).to_u64()
+                        if idx < csize { out[base + idx] = !is_inv }
+                    }
+                    dpos += card * 2
+                } else {
+                    if dpos + 8 + card > data.len() { fail corrupt("DuckDB roaring compressed array container truncated") }
+                    let segs: [u8] = data[dpos..dpos + 8]
+                    let vals: [u8] = data[dpos + 8..dpos + 8 + card]
+                    let sidx: u64 = 0
+                    let scnt: u64 = 0
+                    for k in 0..card {
+                        while sidx < 8 && scnt >= segs[sidx].to_u64() { scnt = 0; sidx += 1 }
+                        scnt += 1
+                        let idx: u64 = sidx * 256 + vals[k].to_u64()
+                        if idx < csize { out[base + idx] = !is_inv }
+                    }
+                    dpos += 8 + card
+                }
+            }
+        }
+    }
+}
+
+// ---- Fixed-Width Scalar Decoding ----
+
+priv fn decode_fixed_column(f: DuckFile, col: DuckPersistCol, typ: DuckType, total_rows: u64) -> Vec<u8> fails { Bad } {
+    let sz: u64 = duck_phys_size(typ)
+    duck_take(f, std.u64.saturating_mul(total_rows, 1 + sz / 8))?
+    let out: Vec<u8> = Vec.with_capacity(total_rows * sz)
+    for ptr in col.pointers {
+        let n: u64 = ptr.tuple_count
+        duck_take(f, std.u64.saturating_mul(n, 1 + sz / 8))?
+        if n == 0 { continue }
+        match ptr.compression {
+            DUCK_C_CONSTANT => {
+                let val: Vec<u8> = if ptr.stats.has_min && ptr.stats.min_bytes.len() == sz { ptr.stats.min_bytes.clone() } else { [0 for _ in 0..sz] }
+                for _ in 0..n { out.push_bytes(val) }
+            }
+            DUCK_C_UNCOMPRESSED => {
+                let seg: [u8] = segment_slice(f, ptr)?
+                if n * sz > seg.len() { fail corrupt("DuckDB uncompressed fixed segment truncated") }
+                out.push_bytes(seg[0..n * sz])
+            }
+            DUCK_C_RLE => {
+                decode_rle(segment_slice(f, ptr)?, n, sz, mut out)?
+            }
+            DUCK_C_BITPACKING => {
+                decode_bitpacking(segment_slice(f, ptr)?, n, sz, f.vector_size, mut out)?
+            }
+            DUCK_C_ALP => {
+                decode_alp(segment_slice(f, ptr)?, n, sz == 4, mut out)?
+            }
+            DUCK_C_ALPRD => {
+                decode_alprd(segment_slice(f, ptr)?, n, sz == 4, mut out)?
+            }
+            // Booleans are bits there, as those that say which values are null.
+            DUCK_C_ROARING if typ.id == DUCK_T_BOOL => {
+                let bits: Vec<bool> = Vec.with_capacity(n)
+                decode_roaring_validity(segment_slice(f, ptr)?, n, mut bits)?
+                for b in bits { out.push(if b { 1 } else { 0 }) }
+            }
+            _ => fail unsupported("DuckDB fixed-width compression ${ptr.compression} for type ${typ.id}")
+        }
+    }
+    if out.len() < total_rows * sz { fail corrupt("DuckDB segments hold fewer than $total_rows values") }
+    out
+}
+
+priv fn decode_rle(seg: [u8], count: u64, sz: u64, mut out: Vec<u8>) fails { Bad } {
+    if seg.len() < 8 { fail corrupt("DuckDB RLE segment header truncated") }
+    let cnt_off: u64 = std.bytes.load_u64_le(seg, 0)
+    if cnt_off < 8 || cnt_off > seg.len() { fail corrupt("DuckDB RLE count offset out of range") }
+    let val_cap: u64 = (cnt_off - 8) / sz
+    let cnt_cap: u64 = (seg.len() - cnt_off) / 2
+    let cap: u64 = std.num.min(val_cap, cnt_cap)
+    let produced: u64 = 0
+    let entry: u64 = 0
+    while produced < count {
+        if entry >= cap { fail corrupt("DuckDB RLE runs exhausted before segment row count") }
+        let run_len: u64 = std.bytes.load_u16_le(seg, cnt_off + entry * 2).to_u64()
+        if run_len > count - produced { fail corrupt("DuckDB RLE run exceeds remaining rows") }
+        let voff: u64 = 8 + entry * sz
+        for _ in 0..run_len { out.push_bytes(seg[voff..voff + sz]) }
+        produced += run_len
+        entry += 1
+    }
+}
+
+priv fn decode_bitpacking(seg: [u8], count: u64, sz: u64, vec_size: u64, mut out: Vec<u8>) fails { Bad } {
+    if seg.len() < 8 { fail corrupt("DuckDB bitpacking header truncated") }
+    let meta_end: u64 = std.bytes.load_u64_le(seg, 0)
+    let group_sz: u64 = if vec_size > 512 { vec_size } else { 2048 }
+    let ngroups: u64 = (count + group_sz - 1) / group_sz
+    let meta_bytes: u64 = ngroups * 4
+    if meta_end < 8 + meta_bytes || meta_end > seg.len() { fail corrupt("DuckDB bitpacking metadata table truncated") }
+    let meta_start: u64 = meta_end - meta_bytes
+    let mask: u64 = mask_for_size(sz)
+    for gi in 0..ngroups {
+        let enc: u32 = std.bytes.load_u32_le(seg, meta_end - (gi + 1) * 4)
+        let mode: u8 = ((enc >> 24) & 0xff).to_u8()
+        let g_start: u64 = (enc & 0x00ff_ffffu32).to_u64()
+        let g_end: u64 = if gi + 1 < ngroups {
+            (std.bytes.load_u32_le(seg, meta_end - (gi + 2) * 4) & 0x00ff_ffffu32).to_u64()
+        } else {
+            meta_start
+        }
+        if g_start < 8 || g_start > g_end || g_end > meta_start { fail corrupt("DuckDB bitpacking group bounds invalid") }
+        let g: [u8] = seg[g_start..g_end]
+        let g_rows: u64 = std.num.min(group_sz, count - gi * group_sz)
+        if sz <= 8 {
+            // Modes: CONSTANT=2, CONSTANT_DELTA=3, DELTA_FOR=4, FOR=5
+            match mode {
+                2 => {
+                    if g.len() < sz { fail corrupt("DuckDB bitpacking CONSTANT truncated") }
+                    let c: u64 = load_fixed_u64(g, 0, sz)
+                    for _ in 0..g_rows { push_fixed_u64(mut out, c, sz) }
+                }
+                3 => {
+                    if g.len() < sz * 2 { fail corrupt("DuckDB bitpacking CONSTANT_DELTA truncated") }
+                    let base: u64 = load_fixed_u64(g, 0, sz)
+                    let step: u64 = load_fixed_u64(g, sz, sz)
+                    let cur: u64 = base & mask
+                    for _ in 0..g_rows {
+                        push_fixed_u64(mut out, cur, sz)
+                        cur = cur.wrapping_add(step) & mask
+                    }
+                }
+                5 => {
+                    if g.len() < sz * 2 { fail corrupt("DuckDB bitpacking FOR truncated") }
+                    let base: u64 = load_fixed_u64(g, 0, sz)
+                    let w: u64 = load_fixed_u64(g, sz, sz)
+                    let packed: Vec<u64> = duck_unpack_u64(g[sz * 2..g.len()], g_rows, w)?
+                    for v in packed { push_fixed_u64(mut out, base.wrapping_add(v) & mask, sz) }
+                }
+                4 => {
+                    if g.len() < sz * 3 { fail corrupt("DuckDB bitpacking DELTA_FOR truncated") }
+                    let base: u64 = load_fixed_u64(g, 0, sz)
+                    let w: u64 = load_fixed_u64(g, sz, sz)
+                    let delta_off: u64 = load_fixed_u64(g, sz * 2, sz)
+                    let packed: Vec<u64> = duck_unpack_u64(g[sz * 3..g.len()], g_rows, w)?
+                    let cur: u64 = delta_off
+                    for v in packed {
+                        cur = cur.wrapping_add(base).wrapping_add(v) & mask
+                        push_fixed_u64(mut out, cur, sz)
+                    }
+                }
+                _ => fail corrupt("DuckDB unknown bitpacking mode $mode")
+            }
+        } else {
+            // 16-byte (INT128 / UINT128 / UUID / DECIMAL)
+            match mode {
+                2 => {
+                    if g.len() < 16 { fail corrupt("DuckDB 128-bit bitpacking CONSTANT truncated") }
+                    for _ in 0..g_rows { out.push_bytes(g[0..16]) }
+                }
+                3 => {
+                    if g.len() < 32 { fail corrupt("DuckDB 128-bit bitpacking CONSTANT_DELTA truncated") }
+                    let cur: (u64, u64) = (std.bytes.load_u64_le(g, 0), std.bytes.load_u64_le(g, 8))
+                    let step: (u64, u64) = (std.bytes.load_u64_le(g, 16), std.bytes.load_u64_le(g, 24))
+                    for _ in 0..g_rows {
+                        out.push_bytes(le_u64_bytes(cur.0))
+                        out.push_bytes(le_u64_bytes(cur.1))
+                        cur = add_u128(cur, step)
+                    }
+                }
+                5 => {
+                    if g.len() < 32 { fail corrupt("DuckDB 128-bit bitpacking FOR truncated") }
+                    let base: (u64, u64) = (std.bytes.load_u64_le(g, 0), std.bytes.load_u64_le(g, 8))
+                    let w: u64 = std.bytes.load_u64_le(g, 16)
+                    let packed: Vec<(u64, u64)> = duck_unpack_u128_le(g[32..g.len()], g_rows, w)?
+                    for v in packed {
+                        let sum: (u64, u64) = add_u128(base, v)
+                        out.push_bytes(le_u64_bytes(sum.0))
+                        out.push_bytes(le_u64_bytes(sum.1))
+                    }
+                }
+                4 => {
+                    if g.len() < 48 { fail corrupt("DuckDB 128-bit bitpacking DELTA_FOR truncated") }
+                    let base: (u64, u64) = (std.bytes.load_u64_le(g, 0), std.bytes.load_u64_le(g, 8))
+                    let w: u64 = std.bytes.load_u64_le(g, 16)
+                    let cur: (u64, u64) = (std.bytes.load_u64_le(g, 32), std.bytes.load_u64_le(g, 40))
+                    let packed: Vec<(u64, u64)> = duck_unpack_u128_le(g[48..g.len()], g_rows, w)?
+                    for v in packed {
+                        cur = add_u128(add_u128(cur, base), v)
+                        out.push_bytes(le_u64_bytes(cur.0))
+                        out.push_bytes(le_u64_bytes(cur.1))
+                    }
+                }
+                _ => fail corrupt("DuckDB unknown 128-bit bitpacking mode $mode")
+            }
+        }
+    }
+}
+
+// ---- ALP & ALPRD Float/Double Decoding ----
+
+priv const ALP_POW10_F64: [f64; 24] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0,
+    1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23,
+]
+priv const ALP_FACT10_F64: [f64; 19] = [
+    1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9,
+    1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15, 1e-16, 1e-17, 1e-18,
+]
+
+priv fn decode_alp(seg: [u8], count: u64, is_f32: bool, mut out: Vec<u8>) fails { Bad } {
+    if seg.len() < 4 { fail corrupt("DuckDB ALP segment header truncated") }
+    let meta_end: u64 = std.bytes.load_u32_le(seg, 0).to_u64()
+    if meta_end < 4 || meta_end > seg.len() { fail corrupt("DuckDB ALP metadata pointer out of bounds") }
+    let nvectors: u64 = (count + 1023) / 1024
+    let meta_size: u64 = nvectors * 4
+    if meta_end < 4 + meta_size { fail corrupt("DuckDB ALP metadata table truncated") }
+    let meta_start: u64 = meta_end - meta_size
+    let elem_sz: u64 = if is_f32 { 4 } else { 8 }
+    for vi in 0..nvectors {
+        let vstart: u64 = std.bytes.load_u32_le(seg, meta_end - (vi + 1) * 4).to_u64()
+        let vend: u64 = if vi + 1 < nvectors {
+            std.bytes.load_u32_le(seg, meta_end - (vi + 2) * 4).to_u64()
+        } else {
+            meta_start
+        }
+        if vstart < 4 || vstart > vend || vend > meta_start { fail corrupt("DuckDB ALP vector $vi bounds invalid") }
+        let v: [u8] = seg[vstart..vend]
+        let vrows: u64 = std.num.min(1024u64, count - vi * 1024)
+        if v.len() < 1 { fail corrupt("DuckDB ALP vector header truncated") }
+        let exp: u8 = v[0]
+        if exp == 0xffu8 {
+            // Uncompressed ALP vector: 1-byte sentinel followed by raw values.
+            if 1 + vrows * elem_sz > v.len() { fail corrupt("DuckDB uncompressed ALP vector truncated") }
+            out.push_bytes(v[1..1 + vrows * elem_sz])
+            continue
+        }
+        // Compressed ALP vector: exp(u8), fac(u8), exc_cnt(u16), for_val(u64), bit_width(u8) = 13 bytes.
+        if v.len() < 13 { fail corrupt("DuckDB ALP FOR header truncated") }
+        let fac: u8 = v[1]
+        let exc_cnt: u16 = std.bytes.load_u16_le(v, 2)
+        let for_val: u64 = std.bytes.load_u64_le(v, 4)
+        let bw: u64 = v[12].to_u64()
+        let p: u64 = 13
+        let bp_bytes: u64 = if bw > 0 { ((vrows + 31) / 32) * bw * 4 } else { 0 }
+        if p + bp_bytes > v.len() { fail corrupt("DuckDB ALP bitpacked body truncated") }
+        let packed: Vec<u64> = if bw > 0 { duck_unpack_u64(v[p..p + bp_bytes], vrows, bw)? } else { [0 for _ in 0..vrows] }
+        p += bp_bytes
+        let base_out: u64 = out.len()
+        if exp.to_u64() >= ALP_FACT10_F64.len() || fac.to_u64() >= ALP_POW10_F64.len() {
+            fail corrupt("DuckDB ALP exponent/factor out of range")
+        }
+        for i in 0..vrows {
+            let iv: i64 = for_val.wrapping_add(packed[i]).to_i64()
+            if is_f32 {
+                let fv: f32 = (iv.to_f64() * ALP_POW10_F64[fac.to_u64()] * ALP_FACT10_F64[exp.to_u64()]).to_f32()
+                out.push_bytes(le_u32_bytes(fv.to_bits()))
+            } else {
+                let dv: f64 = iv.to_f64() * ALP_POW10_F64[fac.to_u64()] * ALP_FACT10_F64[exp.to_u64()]
+                out.push_bytes(le_u64_bytes(dv.to_bits()))
+            }
+        }
+        let ec: u64 = exc_cnt.to_u64()
+        if ec > 0 {
+            if p + ec * elem_sz + ec * 2 > v.len() { fail corrupt("DuckDB ALP exceptions truncated") }
+            let ex_off: u64 = p
+            let pos_off: u64 = p + ec * elem_sz
+            for k in 0..ec {
+                let epos: u64 = std.bytes.load_u16_le(v, pos_off + k * 2).to_u64()
+                if epos >= vrows { fail corrupt("DuckDB ALP exception position out of range") }
+                for j in 0..elem_sz {
+                    out[base_out + epos * elem_sz + j] = v[ex_off + k * elem_sz + j]
+                }
+            }
+        }
+    }
+}
+
+priv fn decode_alprd(seg: [u8], count: u64, is_f32: bool, mut out: Vec<u8>) fails { Bad } {
+    let elem_sz: u64 = if is_f32 { 4 } else { 8 }
+    let elem_bits: u64 = elem_sz * 8
+    // Segment header: meta_end(u32), right_bw(u8), left_bw(u8), dict_cnt(u8), dict[dict_cnt x u16].
+    if seg.len() < 7 { fail corrupt("DuckDB ALPRD segment header truncated") }
+    let meta_end: u64 = std.bytes.load_u32_le(seg, 0).to_u64()
+    let right_bw: u64 = seg[4].to_u64()
+    let left_bw: u64 = seg[5].to_u64()
+    let dict_cnt: u64 = seg[6].to_u64()
+    if dict_cnt > 8 || meta_end > seg.len() || right_bw >= elem_bits || left_bw > 3 {
+        fail corrupt("DuckDB ALPRD header invalid")
+    }
+    let data_start: u64 = 7 + dict_cnt * 2
+    if data_start > meta_end { fail corrupt("DuckDB ALPRD dictionary truncated") }
+    let dict: Vec<u16> = [0 for _ in 0..8u64]
+    for i in 0..dict_cnt { dict[i] = std.bytes.load_u16_le(seg, 7 + i * 2) }
+    let nvectors: u64 = (count + 1023) / 1024
+    let meta_size: u64 = nvectors * 4
+    if meta_end < data_start + meta_size { fail corrupt("DuckDB ALPRD metadata truncated") }
+    let meta_start: u64 = meta_end - meta_size
+    for vi in 0..nvectors {
+        let vstart: u64 = std.bytes.load_u32_le(seg, meta_end - (vi + 1) * 4).to_u64()
+        let vend: u64 = if vi + 1 < nvectors {
+            std.bytes.load_u32_le(seg, meta_end - (vi + 2) * 4).to_u64()
+        } else {
+            meta_start
+        }
+        if vstart < data_start || vstart > vend || vend > meta_start { fail corrupt("DuckDB ALPRD vector $vi bounds invalid") }
+        let v: [u8] = seg[vstart..vend]
+        let vrows: u64 = std.num.min(1024u64, count - vi * 1024)
+        if v.len() < 2 { fail corrupt("DuckDB ALPRD vector header truncated") }
+        let exc_cnt: u16 = std.bytes.load_u16_le(v, 0)
+        if exc_cnt == 0xffffu16 {
+            if 2 + vrows * elem_sz > v.len() { fail corrupt("DuckDB uncompressed ALPRD vector truncated") }
+            out.push_bytes(v[2..2 + vrows * elem_sz])
+            continue
+        }
+        let p: u64 = 2
+        let left_bytes: u64 = if left_bw > 0 { ((vrows + 31) / 32) * left_bw * 4 } else { 0 }
+        let right_bytes: u64 = if right_bw > 0 { ((vrows + 31) / 32) * right_bw * 4 } else { 0 }
+        if p + left_bytes + right_bytes > v.len() { fail corrupt("DuckDB ALPRD packed body truncated") }
+        let left_idx: Vec<u64> = if left_bw > 0 { duck_unpack_u64(v[p..p + left_bytes], vrows, left_bw)? } else { [0 for _ in 0..vrows] }
+        p += left_bytes
+        let right_vals: Vec<u64> = if right_bw > 0 { duck_unpack_u64(v[p..p + right_bytes], vrows, right_bw)? } else { [0 for _ in 0..vrows] }
+        p += right_bytes
+        let left_parts: Vec<u16> = Vec.with_capacity(vrows)
+        for i in 0..vrows {
+            let di: u64 = left_idx[i]
+            if di >= 8 { fail corrupt("DuckDB ALPRD dictionary index out of range") }
+            left_parts.push(dict[di])
+        }
+        let ec: u64 = exc_cnt.to_u64()
+        if ec > 0 {
+            if p + ec * 4 > v.len() { fail corrupt("DuckDB ALPRD exceptions truncated") }
+            let ex_off: u64 = p
+            let pos_off: u64 = p + ec * 2
+            for k in 0..ec {
+                let epos: u64 = std.bytes.load_u16_le(v, pos_off + k * 2).to_u64()
+                if epos >= vrows { fail corrupt("DuckDB ALPRD exception position out of range") }
+                left_parts[epos] = std.bytes.load_u16_le(v, ex_off + k * 2)
+            }
+        }
+        for i in 0..vrows {
+            let bits: u64 = (left_parts[i].to_u64() << right_bw) | right_vals[i]
+            push_fixed_u64(mut out, bits, elem_sz)
+        }
+    }
+}
+
+// ---- String / Blob Decoding ----
+
+priv fn decode_string_column(f: DuckFile, col: DuckPersistCol, valid: Vec<bool>, total_rows: u64) -> Vec<Option<Vec<u8>>> fails { Bad } {
+    duck_take(f, total_rows)?
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(total_rows)
+    for ptr in col.pointers {
+        let n: u64 = ptr.tuple_count
+        duck_take(f, n)?
+        if n == 0 { continue }
+        let seg_start: u64 = out.len()
+        match ptr.compression {
+            DUCK_C_CONSTANT => {
+                let s: Vec<u8> = ptr.stats.min_bytes.clone()
+                duck_take(f, std.u64.saturating_mul(n, s.len() / 8))?
+                for i in 0..n {
+                    if seg_start + i < valid.len() && !valid[seg_start + i] { out.push(.None) } else { out.push(.Some(s.clone())) }
+                }
+            }
+            DUCK_C_UNCOMPRESSED => {
+                decode_string_uncompressed(f, ptr, valid, seg_start, mut out)?
+            }
+            DUCK_C_DICTIONARY => {
+                decode_string_dictionary(f, segment_slice(f, ptr)?, n, valid, seg_start, mut out)?
+            }
+            DUCK_C_DICT_FSST => {
+                decode_string_dict_fsst(f, segment_slice(f, ptr)?, n, valid, seg_start, mut out)?
+            }
+            DUCK_C_FSST => {
+                decode_string_fsst(f, segment_slice(f, ptr)?, n, valid, seg_start, mut out)?
+            }
+            DUCK_C_ZSTD => {
+                decode_string_zstd(f, ptr, n, valid, seg_start, mut out)?
+            }
+            _ => fail unsupported("DuckDB string compression ${ptr.compression}")
+        }
+    }
+    if out.len() < total_rows {
+        out.reserve(total_rows - out.len())
+        while out.len() < total_rows { out.push(.None) }
+    }
+    out
+}
+
+priv fn decode_string_uncompressed(f: DuckFile, ptr: DuckDataPtr, valid: Vec<bool>, seg_start: u64, mut out: Vec<Option<Vec<u8>>>) fails { Bad } {
+    let seg: [u8] = segment_slice(f, ptr)?
+    let n: u64 = ptr.tuple_count
+    if seg.len() < 8 + n * 4 { fail corrupt("DuckDB uncompressed string segment truncated") }
+    let dict_size: u64 = std.bytes.load_u32_le(seg, 0).to_u64()
+    let dict_end: u64 = std.bytes.load_u32_le(seg, 4).to_u64()
+    if dict_end > seg.len() || dict_size > dict_end { fail corrupt("DuckDB uncompressed string dictionary bounds invalid") }
+    let prev_off: u64 = 0
+    for i in 0..n {
+        let enc: i32 = std.bytes.load_u32_le(seg, 8 + i * 4).to_i32()
+        let abs_off: u64 = if enc < 0 { (0i64 - enc.to_i64()).to_u64() } else { enc.to_u64() }
+        if abs_off > dict_size || abs_off < prev_off { fail corrupt("DuckDB uncompressed string offset out of bounds") }
+        let entry_len: u64 = abs_off - prev_off
+        let pos_in_seg: u64 = dict_end - abs_off
+        prev_off = abs_off
+        if seg_start + i < valid.len() && !valid[seg_start + i] {
+            out.push(.None)
+            continue
+        }
+        if enc < 0 {
+            // Overflow string: marker holds [block_id: i64, offset: i32] (12 bytes) pointing to overflow chain.
+            if entry_len < 12 || pos_in_seg + 12 > seg.len() { fail corrupt("DuckDB overflow string marker truncated") }
+            let obid: i64 = std.bytes.load_u64_le(seg, pos_in_seg).to_i64()
+            let ooff: u64 = std.bytes.load_u32_le(seg, pos_in_seg + 8).to_u64()
+            out.push(.Some(read_overflow_string(f, obid, ooff)?))
+        } else {
+            out.push(.Some(seg[pos_in_seg..pos_in_seg + entry_len].to_vec()))
+        }
+    }
+}
+
+priv fn read_overflow_string(f: DuckFile, start_block: i64, start_offset: u64) -> Vec<u8> fails { Bad } {
+    let payload: [u8] = duck_block_payload(f, start_block)?
+    if start_offset + 4 > payload.len() { fail corrupt("DuckDB overflow string length out of bounds") }
+    let rem: u64 = std.bytes.load_u32_le(payload, start_offset).to_u64()
+    if rem > f.bytes.len() { fail corrupt("DuckDB overflow string of $rem bytes is longer than the file") }
+    duck_take_text(f, rem)?
+    let out: Vec<u8> = Vec.with_capacity(rem)
+    let blk: i64 = start_block
+    let off: u64 = start_offset + 4
+    let hops: u64 = 0
+    while rem > 0 {
+        hops += 1
+        if hops > f.block_count + 16 { fail corrupt("DuckDB overflow string chain cycle") }
+        let p: [u8] = duck_block_payload(f, blk)?
+        let usable: u64 = if p.len() >= 8 { p.len() - 8 } else { 0 }
+        if off > usable { fail corrupt("DuckDB overflow string block offset out of bounds") }
+        let take: u64 = std.num.min(rem, usable - off)
+        out.push_bytes(p[off..off + take])
+        rem -= take
+        if rem > 0 {
+            blk = std.bytes.load_u64_le(p, usable).to_i64()
+            off = 0
+        }
+    }
+    out
+}
+
+priv fn decode_string_dictionary(f: DuckFile, seg: [u8], count: u64, valid: Vec<bool>, seg_start: u64, mut out: Vec<Option<Vec<u8>>>) fails { Bad } {
+    if seg.len() < 12 { fail corrupt("DuckDB dictionary string header truncated") }
+    let idx_buf_off: u64 = std.bytes.load_u32_le(seg, 0).to_u64()
+    let idx_buf_cnt: u64 = std.bytes.load_u32_le(seg, 4).to_u64()
+    let bw: u64 = std.bytes.load_u32_le(seg, 8).to_u64()
+    if idx_buf_cnt == 0 || idx_buf_off < 12 || idx_buf_off + idx_buf_cnt * 4 > seg.len() {
+        fail corrupt("DuckDB dictionary string header out of bounds")
+    }
+    let sels: Vec<u64> = duck_unpack_u64(seg[12..idx_buf_off], count, bw)?
+    let dict_start: u64 = idx_buf_off + idx_buf_cnt * 4
+    let dict_area: [u8] = seg[dict_start..seg.len()]
+    let offsets: Vec<u64> = [std.bytes.load_u32_le(seg, idx_buf_off + i * 4).to_u64() for i in 0..idx_buf_cnt]
+    for i in 0..count {
+        let sel: u64 = sels[i]
+        if sel == 0 || (seg_start + i < valid.len() && !valid[seg_start + i]) {
+            out.push(.None)
+            continue
+        }
+        if sel >= idx_buf_cnt { fail corrupt("DuckDB dictionary index $sel out of range") }
+        let off: u64 = offsets[sel]
+        let prev: u64 = offsets[sel - 1]
+        if off < prev || off > dict_area.len() { fail corrupt("DuckDB dictionary offset out of range") }
+        let slen: u64 = off - prev
+        let start: u64 = dict_area.len() - off
+        duck_take_text(f, slen)?
+        out.push(.Some(dict_area[start..start + slen].to_vec()))
+    }
+}
+
+priv fn decode_string_dict_fsst(f: DuckFile, seg: [u8], count: u64, valid: Vec<bool>, seg_start: u64, mut out: Vec<Option<Vec<u8>>>) fails { Bad } {
+    // dict_fsst_compression_header_t: dict_size(u32), dict_count(u32), mode(u8), len_bw(u8), idx_bw(u8), pad(u8), symtab_size(u32) = 16 bytes
+    if seg.len() < 16 { fail corrupt("DuckDB DICT_FSST header truncated") }
+    let dict_size: u64 = std.bytes.load_u32_le(seg, 0).to_u64()
+    let dict_count: u64 = std.bytes.load_u32_le(seg, 4).to_u64()
+    let mode: u8 = seg[8]
+    let len_bw: u64 = seg[9].to_u64()
+    let idx_bw: u64 = seg[10].to_u64()
+    let symtab_size: u64 = std.bytes.load_u32_le(seg, 12).to_u64()
+    if dict_count == 0 || mode > 2 { fail corrupt("DuckDB DICT_FSST header invalid") }
+    let pos: u64 = align8(16)
+    if pos + dict_size > seg.len() { fail corrupt("DuckDB DICT_FSST dictionary truncated") }
+    let dict_bytes: [u8] = seg[pos..pos + dict_size]
+    pos = align8(pos + dict_size)
+    if pos + symtab_size > seg.len() { fail corrupt("DuckDB DICT_FSST symbol table truncated") }
+    let sym_bytes: [u8] = seg[pos..pos + symtab_size]
+    pos = align8(pos + symtab_size)
+    duck_take(f, dict_count)?
+    let len_bytes: u64 = ((dict_count + 31) / 32) * len_bw * 4
+    if pos + len_bytes > seg.len() { fail corrupt("DuckDB DICT_FSST lengths truncated") }
+    let lens: Vec<u64> = duck_unpack_u64(seg[pos..pos + len_bytes], dict_count, len_bw)?
+    pos = align8(pos + len_bytes)
+    let idx_bytes: u64 = ((count + 31) / 32) * idx_bw * 4
+    if pos + idx_bytes > seg.len() { fail corrupt("DuckDB DICT_FSST indices truncated") }
+    let indices: Vec<u64> = if mode == 2 { [] } else { duck_unpack_u64(seg[pos..pos + idx_bytes], count, idx_bw)? }
+    // Prefix sums of lengths give offsets into dict_bytes.
+    let offsets: Vec<u64> = Vec.with_capacity(dict_count)
+    let running: u64 = 0
+    for i in 0..dict_count {
+        offsets.push(running)
+        running += lens[i]
+        if running > dict_size { fail corrupt("DuckDB DICT_FSST string lengths exceed dictionary") }
+    }
+    let fsst: Option<FsstDecoder> = if mode == 1 || mode == 2 { fsst_import(sym_bytes)? } else { .None }
+    for i in 0..count {
+        let didx: u64 = if mode == 2 { i + 1 } else { indices[i] }
+        if didx == 0 || (seg_start + i < valid.len() && !valid[seg_start + i]) {
+            out.push(.None)
+            continue
+        }
+        if didx >= dict_count { fail corrupt("DuckDB DICT_FSST index $didx out of range") }
+        let slen: u64 = lens[didx]
+        let soff: u64 = offsets[didx]
+        let raw: [u8] = dict_bytes[soff..soff + slen]
+        let val: Vec<u8> = if slen == 0 {
+            []
+        } else if mode == 0 {
+            raw.to_vec()
+        } else if fsst is .Some(dec) {
+            fsst_decompress(dec, raw)?
+        } else {
+            raw.to_vec()
+        }
+        duck_take_text(f, val.len())?
+        out.push(.Some(move val))
+    }
+}
+
+priv fn decode_string_fsst(f: DuckFile, seg: [u8], count: u64, valid: Vec<bool>, seg_start: u64, mut out: Vec<Option<Vec<u8>>>) fails { Bad } {
+    // Legacy FSST segment: [dict_size: u32, dict_end: u32, symtab_len: u32, bitpacking_width: u32] = 16 bytes
+    // Wait: DuckDB FSST header is [dict_size(u32), dict_end(u32)] followed by fsst_symbol_table_size(u32), then bitpacked delta offsets, symbol table at dict_end - symtab_size.
+    if seg.len() < 16 { fail corrupt("DuckDB FSST header truncated") }
+    let dict_size: u64 = std.bytes.load_u32_le(seg, 0).to_u64()
+    let dict_end: u64 = std.bytes.load_u32_le(seg, 4).to_u64()
+    let sym_size: u64 = std.bytes.load_u32_le(seg, 8).to_u64()
+    if dict_end > seg.len() || dict_size > dict_end || sym_size > dict_size {
+        fail corrupt("DuckDB FSST header bounds invalid")
+    }
+    let sym_start: u64 = dict_end - sym_size
+    let dec_opt: Option<FsstDecoder> = fsst_import(seg[sym_start..dict_end])?
+    let bw: u64 = seg[12].to_u64()
+    if bw > 32 { fail corrupt("DuckDB FSST offsets have $bw bits") }
+    let off_start: u64 = 16
+    let off_bytes: u64 = ((count + 31) / 32) * bw * 4
+    if off_start + off_bytes > seg.len() { fail corrupt("DuckDB FSST offsets truncated") }
+    let deltas: Vec<u64> = duck_unpack_u64(seg[off_start..off_start + off_bytes], count, bw)?
+    let prev: u64 = 0
+    let data_end: u64 = sym_start
+    for i in 0..count {
+        let cur: u64 = prev + deltas[i]
+        let slen: u64 = deltas[i]
+        prev = cur
+        if seg_start + i < valid.len() && !valid[seg_start + i] {
+            out.push(.None)
+            continue
+        }
+        if cur > data_end { fail corrupt("DuckDB FSST string offset out of bounds") }
+        let start: u64 = data_end - cur
+        let raw: [u8] = seg[start..start + slen]
+        let val: Vec<u8> = if slen == 0 { [] } else if dec_opt is .Some(dec) { fsst_decompress(dec, raw)? } else { raw.to_vec() }
+        duck_take_text(f, val.len())?
+        out.push(.Some(move val))
+    }
+}
+
+/// The `size` compressed bytes of a vector that begins at `at` of `page`. If it `goes_on`, the last 8 bytes of a page name the block with the rest.
+priv fn zstd_bytes(f: DuckFile, page: [u8], at: u64, size: u64, goes_on: bool) -> Vec<u8> fails { Bad } {
+    if size > f.bytes.len() { fail corrupt("DuckDB ZSTD vector is longer than the file") }
+    duck_take_text(f, size)?
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let (rest, from): ([u8], u64) = (page, at)
+    loop {
+        if !goes_on || from + 8 > rest.len() {
+            if size - out.len() > std.u64.saturating_sub(rest.len(), from) { fail corrupt("DuckDB ZSTD page is truncated") }
+            out.push_bytes(rest[from..from + size - out.len()])
+            return out
+        }
+        let n: u64 = std.num.min(size - out.len(), rest.len() - 8 - from)
+        out.push_bytes(rest[from..from + n])
+        if out.len() == size { return out }
+        if n == 0 { fail corrupt("DuckDB ZSTD page is empty") }
+        rest = duck_block_payload(f, duck_block_id(rest, rest.len() - 8)?)?
+        from = 0
+    }
+}
+
+priv fn duck_block_id(b: [u8], at: u64) -> i64 fails { Bad } {
+    let id: u64 = std.bytes.load_u64_le(b, at)
+    if id > std.i64.MAX.to_u64() { fail corrupt("DuckDB block id $id is invalid") }
+    id.to_i64()
+}
+
+/// Strings in vectors of [[DuckFile.vector_size]] or 2048 values, whichever is larger. The segment begins with a block id (i64), an offset (u32),
+/// the plain size (u64) and the compressed size (u64) for each vector, each kind together and aligned. At its offset, in the segment itself
+/// if the block id is -1, a vector has the lengths of its strings (u32) and then one frame, which goes on in other blocks if it has to.
+priv fn decode_string_zstd(f: DuckFile, ptr: DuckDataPtr, count: u64, valid: Vec<bool>, seg_start: u64, mut out: Vec<Option<Vec<u8>>>) fails { Bad } {
+    let whole: [u8] = duck_block_payload(f, ptr.block_ptr.block_id)?
+    let begin: u64 = ptr.block_ptr.offset.to_u64()
+    if begin > whole.len() { fail corrupt("DuckDB segment offset $begin exceeds block size ${whole.len()}") }
+    let seg: [u8] = whole[begin..whole.len()]
+    let size: u64 = std.num.max(f.vector_size, 2048u64)
+    let nvectors: u64 = (count + size - 1) / size
+    let sizes_at: u64 = align8(nvectors * 12)
+    if sizes_at + nvectors * 16 > seg.len() { fail corrupt("DuckDB ZSTD segment metadata truncated") }
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    for vi in 0..nvectors {
+        let is_here: bool = std.bytes.load_u64_le(seg, vi * 8) == DUCK_INVALID_PTR
+        let page: [u8] = if is_here { seg } else { duck_block_payload(f, duck_block_id(seg, vi * 8)?)? }
+        let at: u64 = (std.bytes.load_u32_le(seg, nvectors * 8 + vi * 4).to_u64() + 3) & ~3u64
+        let plain: u64 = std.bytes.load_u64_le(seg, sizes_at + vi * 8)
+        let packed: u64 = std.bytes.load_u64_le(seg, sizes_at + (nvectors + vi) * 8)
+        let vrows: u64 = std.num.min(size, count - vi * size)
+        if at + vrows * 4 > page.len() { fail corrupt("DuckDB ZSTD string lengths truncated") }
+        let total: u64 = 0
+        for i in 0..vrows { total += std.bytes.load_u32_le(page, at + i * 4).to_u64() }
+        if total != plain { fail corrupt("DuckDB ZSTD string lengths don't add up") }
+        duck_take_text(f, plain)?
+        let texts: Vec<u8> = []
+        if plain > 0 {
+            let src: Vec<u8> = zstd_bytes(f, page, at + vrows * 4, packed, !is_here || begin == 0)?
+            texts.reserve(plain)
+            let _ = std.compress.zstd.decompress_with_scratch_into(src, plain, mut scratch, mut texts) catch { _ => fail corrupt("DuckDB ZSTD decompression failed") }
+            if texts.len() != plain { fail corrupt("DuckDB ZSTD vector has ${texts.len()} bytes instead of $plain") }
+        }
+        let from: u64 = 0
+        for i in 0..vrows {
+            let n: u64 = std.bytes.load_u32_le(page, at + i * 4).to_u64()
+            let row: u64 = seg_start + vi * size + i
+            out.push(if row < valid.len() && !valid[row] { .None } else { .Some(texts[from..from + n].to_vec()) })
+            from += n
+        }
+    }
+}
+
+// ---- Recursive Column Decoding -> Vec<Cell> ----
+
+/// Where the values of each of `rows` lists end.
+priv fn list_ends(f: DuckFile, col: DuckPersistCol, rows: u64) -> Vec<u64> fails { Bad } {
+    let raw: Vec<u8> = decode_fixed_column(f, col, DuckType { id: DUCK_T_UBIGINT }, rows)?
+    let ends: Vec<u64> = [std.bytes.load_u64_le(raw, i * 8) for i in 0..rows]
+    for i in 1..rows { if ends[i] < ends[i - 1] { fail corrupt("DuckDB list $i ends before it begins") } }
+    if rows > 0 { duck_take(f, ends[rows - 1])? }
+    ends
+}
+
+/// Counts a cell that is written into another.
+priv fn duck_take_cell(f: DuckFile, c: Cell) fails { Bad } {
+    match c { .Text(s) => duck_take_text(f, s.len())?, .Blob(b) => duck_take_text(f, b.len())?, _ => duck_take(f, 1)? }
+}
+
+priv fn decode_duck_column(f: DuckFile, col: DuckPersistCol, row_count: u64) -> Vec<Cell> fails { Bad } {
+    let typ: DuckType = col.typ
+    duck_take(f, row_count)?
+    let valid: Vec<bool> = if col.children.len() > 0 {
+        decode_validity(f, col.children[0], row_count)?
+    } else {
+        [true for _ in 0..row_count]
+    }
+    if duck_is_string(typ) {
+        let strs: Vec<Option<Vec<u8>>> = decode_string_column(f, col, valid, row_count)?
+        let out: Vec<Cell> = Vec.with_capacity(row_count)
+        let is_blob: bool = typ.id == DUCK_T_BLOB || typ.id == DUCK_T_GEOMETRY || typ.id == DUCK_T_BIT || typ.id == DUCK_T_BIGNUM
+        for s in move strs {
+            out.push(match move s {
+                .None => .Null
+                .Some(b) => if is_blob { .Blob(move b) } else {
+                    if b.any(|x: u8| -> bool { x == 0 }) { .Blob(move b) } else { .Text(std.text.from_utf8_lossy(b)) }
+                }
+            })
+        }
+        return out
+    }
+    if duck_phys_size(typ) > 0 {
+        let raw: Vec<u8> = decode_fixed_column(f, col, typ, row_count)?
+        let sz: u64 = duck_phys_size(typ)
+        let out: Vec<Cell> = Vec.with_capacity(row_count)
+        for i in 0..row_count {
+            if i < valid.len() && !valid[i] {
+                out.push(.Null)
+            } else {
+                out.push(fixed_bytes_to_cell(raw[i * sz..(i + 1) * sz], typ))
+            }
+        }
+        return out
+    }
+    if typ.id == DUCK_T_LIST || typ.id == DUCK_T_MAP {
+        // List entries are stored as (offset: u64, length: u64) — wait: in DuckDB persistent storage, list column pointers hold u64 cumulative end-offsets!
+        let ends: Vec<u64> = list_ends(f, col, row_count)?
+        let child_rows: u64 = if row_count > 0 { ends[row_count - 1] } else { 0 }
+        let child_cells: Vec<Cell> = if col.children.len() >= 2 { decode_duck_column(f, col.children[1], child_rows)? } else { [] }
+        let out: Vec<Cell> = Vec.with_capacity(row_count)
+        let prev: u64 = 0
+        for i in 0..row_count {
+            let cur: u64 = ends[i]
+            if i < valid.len() && !valid[i] {
+                out.push(.Null)
+            } else if typ.id == DUCK_T_MAP {
+                let pairs: Vec<str> = []
+                for j in std.num.min(prev, child_cells.len())..std.num.min(cur, child_cells.len()) {
+                    duck_take_cell(f, child_cells[j])?
+                    pairs.push(format_map_entry(child_cells[j]))
+                }
+                out.push(.Text("{${std.text.join(pairs, ", ")}}"))
+            } else {
+                let elems: Vec<str> = []
+                for j in std.num.min(prev, child_cells.len())..std.num.min(cur, child_cells.len()) {
+                    duck_take_cell(f, child_cells[j])?
+                    elems.push(format_nested_elem(child_cells[j], if typ.children.len() > 0 { typ.children[0].1 } else { DuckType { id: DUCK_T_INVALID } }))
+                }
+                out.push(.Text("[${std.text.join(elems, ", ")}]"))
+            }
+            prev = cur
+        }
+        return out
+    }
+    if typ.id == DUCK_T_ARRAY {
+        let asz: u64 = typ.array_size.to_u64()
+        duck_take(f, std.u64.saturating_mul(row_count, asz))?
+        let child_cells: Vec<Cell> = if col.children.len() >= 2 { decode_duck_column(f, col.children[1], row_count * asz)? } else { [] }
+        let elem_t: DuckType = if typ.children.len() > 0 { typ.children[0].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+        let out: Vec<Cell> = Vec.with_capacity(row_count)
+        for i in 0..row_count {
+            if i < valid.len() && !valid[i] {
+                out.push(.Null)
+            } else {
+                let elems: Vec<str> = []
+                for j in 0..asz {
+                    let idx: u64 = i * asz + j
+                    if idx < child_cells.len() {
+                        duck_take_cell(f, child_cells[idx])?
+                        elems.push(format_nested_elem(child_cells[idx], elem_t))
+                    }
+                }
+                out.push(.Text("[${std.text.join(elems, ", ")}]"))
+            }
+        }
+        return out
+    }
+    if typ.id == DUCK_T_STRUCT || typ.id == DUCK_T_TUPLE {
+        let sub_cols: Vec<Vec<Cell>> = []
+        for k in 1..col.children.len() {
+            sub_cols.push(decode_duck_column(f, col.children[k], row_count)?)
+        }
+        let out: Vec<Cell> = Vec.with_capacity(row_count)
+        for i in 0..row_count {
+            if i < valid.len() && !valid[i] {
+                out.push(.Null)
+            } else {
+                let parts: Vec<str> = []
+                for k in 0..sub_cols.len() {
+                    let cname: str = if k < typ.children.len() { typ.children[k].0.clone() } else { "f$k" }
+                    let ctype: DuckType = if k < typ.children.len() { typ.children[k].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+                    duck_take(f, cname.len() / 8)?
+                    duck_take_cell(f, sub_cols[k][i])?
+                    let vtxt: str = format_nested_elem(sub_cols[k][i], ctype)
+                    if typ.id == DUCK_T_TUPLE { parts.push(vtxt) } else { parts.push("'${cname.replace("'", "''")}': $vtxt") }
+                }
+                out.push(.Text(if typ.id == DUCK_T_TUPLE { "(${std.text.join(parts, ", ")})" } else { "{${std.text.join(parts, ", ")}}" }))
+            }
+        }
+        return out
+    }
+    if typ.id == DUCK_T_VARIANT {
+        return decode_duck_variant_col(f, col, valid, row_count)?
+    }
+    fail unsupported("DuckDB column logical type ${typ.id}")
+}
+
+priv fn duck_varint_u32(b: [u8], mut p: u64) -> u64 fails { Bad } {
+    let val: u64 = 0
+    let shift: u64 = 0
+    for _ in 0..5u64 {
+        if p >= b.len() { fail corrupt("DuckDB variant varint truncated") }
+        let byte: u8 = b[p]
+        p += 1
+        val |= ((byte & 0x7f).to_u64()) << shift
+        if (byte & 0x80) == 0 { return val }
+        shift += 7
+    }
+    fail corrupt("DuckDB variant varint overflow")
+}
+
+priv fn encode_duck_variant_node(keys: [str], child_k: [u64], child_v: [u64], val_t: [u8], val_off: [u64], data: [u8], vidx: u64, depth: u64, mut left: u64, mut m: variant.Maker) fails { Bad } {
+    if depth > 64 { fail corrupt("DuckDB variant nesting depth exceeded") }
+    if left == 0 { fail corrupt("DuckDB variant has values in more than one place") }
+    left -= 1
+    if vidx >= val_t.len() || vidx >= val_off.len() { m.null(); return }
+    let tid: u8 = val_t[vidx]
+    let off: u64 = val_off[vidx]
+    match tid {
+        0 => m.null()
+        1 => m.bool(true)
+        2 => m.bool(false)
+        3 => {
+            if off + 1 > data.len() { fail corrupt("DuckDB variant INT8 truncated") }
+            m.int(sign_extend_u64(data[off].to_u64(), 8).to_i64(), 1)
+        }
+        4 => {
+            if off + 2 > data.len() { fail corrupt("DuckDB variant INT16 truncated") }
+            m.int(sign_extend_u64(std.bytes.load_u16_le(data, off).to_u64(), 16).to_i64(), 2)
+        }
+        5 => {
+            if off + 4 > data.len() { fail corrupt("DuckDB variant INT32 truncated") }
+            m.int(sign_extend_u64(std.bytes.load_u32_le(data, off).to_u64(), 32).to_i64(), 4)
+        }
+        6 => {
+            if off + 8 > data.len() { fail corrupt("DuckDB variant INT64 truncated") }
+            m.int(std.bytes.load_u64_le(data, off).to_i64(), 8)
+        }
+        7 => {
+            if off + 16 > data.len() { fail corrupt("DuckDB variant INT128 truncated") }
+            let lo: u64 = std.bytes.load_u64_le(data, off)
+            let hi: i64 = std.bytes.load_u64_le(data, off + 8).to_i64()
+            m.decimal(hi, lo, 0, 16)
+        }
+        8 => {
+            if off + 1 > data.len() { fail corrupt("DuckDB variant UINT8 truncated") }
+            m.int(data[off].to_u64().to_i64(), 2)
+        }
+        9 => {
+            if off + 2 > data.len() { fail corrupt("DuckDB variant UINT16 truncated") }
+            m.int(std.bytes.load_u16_le(data, off).to_u64().to_i64(), 4)
+        }
+        10 => {
+            if off + 4 > data.len() { fail corrupt("DuckDB variant UINT32 truncated") }
+            m.int(std.bytes.load_u32_le(data, off).to_u64().to_i64(), 8)
+        }
+        11 => {
+            if off + 8 > data.len() { fail corrupt("DuckDB variant UINT64 truncated") }
+            let u: u64 = std.bytes.load_u64_le(data, off)
+            if u <= 0x7fff_ffff_ffff_ffffu64 { m.int(u.to_i64(), 8) } else { m.decimal(0, u, 0, 16) }
+        }
+        12 => {
+            if off + 16 > data.len() { fail corrupt("DuckDB variant UINT128 truncated") }
+            let lo: u64 = std.bytes.load_u64_le(data, off)
+            let hi: i64 = std.bytes.load_u64_le(data, off + 8).to_i64()
+            m.decimal(hi, lo, 0, 16)
+        }
+        13 => {
+            if off + 4 > data.len() { fail corrupt("DuckDB variant FLOAT truncated") }
+            m.float(std.bytes.load_u32_le(data, off))
+        }
+        14 => {
+            if off + 8 > data.len() { fail corrupt("DuckDB variant DOUBLE truncated") }
+            m.double(std.bytes.load_u64_le(data, off))
+        }
+        15 => {
+            let p: u64 = off
+            let width: u64 = duck_varint_u32(data, mut p)?
+            let scale: u32 = duck_varint_u32(data, mut p)?.to_u32()
+            if width <= 4 {
+                if p + 2 > data.len() { fail corrupt("DuckDB variant DECIMAL16 truncated") }
+                let v: i64 = sign_extend_u64(std.bytes.load_u16_le(data, p).to_u64(), 16).to_i64()
+                m.decimal(if v < 0 { -1 } else { 0 }, v.to_u64(), scale, 4)
+            } else if width <= 9 {
+                if p + 4 > data.len() { fail corrupt("DuckDB variant DECIMAL32 truncated") }
+                let v: i64 = sign_extend_u64(std.bytes.load_u32_le(data, p).to_u64(), 32).to_i64()
+                m.decimal(if v < 0 { -1 } else { 0 }, v.to_u64(), scale, 4)
+            } else if width <= 18 {
+                if p + 8 > data.len() { fail corrupt("DuckDB variant DECIMAL64 truncated") }
+                let v: i64 = std.bytes.load_u64_le(data, p).to_i64()
+                m.decimal(if v < 0 { -1 } else { 0 }, v.to_u64(), scale, 8)
+            } else {
+                if p + 16 > data.len() { fail corrupt("DuckDB variant DECIMAL128 truncated") }
+                let lo: u64 = std.bytes.load_u64_le(data, p)
+                let hi: i64 = std.bytes.load_u64_le(data, p + 8).to_i64()
+                m.decimal(hi, lo, scale, 16)
+            }
+        }
+        16 => {
+            let p: u64 = off
+            let slen: u64 = duck_varint_u32(data, mut p)?
+            if p + slen > data.len() { fail corrupt("DuckDB variant VARCHAR truncated") }
+            m.text(data[p..p + slen])
+        }
+        17 => {
+            let p: u64 = off
+            let blen: u64 = duck_varint_u32(data, mut p)?
+            if p + blen > data.len() { fail corrupt("DuckDB variant BLOB truncated") }
+            m.bytes(data[p..p + blen])
+        }
+        18 => {
+            if off + 16 > data.len() { fail corrupt("DuckDB variant UUID truncated") }
+            let lo: u64 = std.bytes.load_u64_le(data, off)
+            let hi: u64 = std.bytes.load_u64_le(data, off + 8) ^ 0x8000_0000_0000_0000u64
+            let ub: Vec<u8> = [
+                ((hi >> 56) & 0xff).to_u8(), ((hi >> 48) & 0xff).to_u8(), ((hi >> 40) & 0xff).to_u8(), ((hi >> 32) & 0xff).to_u8(),
+                ((hi >> 24) & 0xff).to_u8(), ((hi >> 16) & 0xff).to_u8(), ((hi >> 8) & 0xff).to_u8(), (hi & 0xff).to_u8(),
+                ((lo >> 56) & 0xff).to_u8(), ((lo >> 48) & 0xff).to_u8(), ((lo >> 40) & 0xff).to_u8(), ((lo >> 32) & 0xff).to_u8(),
+                ((lo >> 24) & 0xff).to_u8(), ((lo >> 16) & 0xff).to_u8(), ((lo >> 8) & 0xff).to_u8(), (lo & 0xff).to_u8(),
+            ]
+            m.uuid(ub)
+        }
+        19 => {
+            if off + 4 > data.len() { fail corrupt("DuckDB variant DATE truncated") }
+            m.date(sign_extend_u64(std.bytes.load_u32_le(data, off).to_u64(), 32).to_i64())
+        }
+        20 => {
+            if off + 8 > data.len() { fail corrupt("DuckDB variant TIME truncated") }
+            m.moment(.Time, std.bytes.load_u64_le(data, off).to_i64())
+        }
+        22 => {
+            if off + 8 > data.len() { fail corrupt("DuckDB variant TIMESTAMP_S truncated") }
+            m.moment(.Micros, std.bytes.load_u64_le(data, off).to_i64().wrapping_mul(1_000_000))
+        }
+        23 => {
+            if off + 8 > data.len() { fail corrupt("DuckDB variant TIMESTAMP_MS truncated") }
+            m.moment(.Micros, std.bytes.load_u64_le(data, off).to_i64().wrapping_mul(1_000))
+        }
+        24 => {
+            if off + 8 > data.len() { fail corrupt("DuckDB variant TIMESTAMP truncated") }
+            m.moment(.Micros, std.bytes.load_u64_le(data, off).to_i64())
+        }
+        25 => {
+            if off + 8 > data.len() { fail corrupt("DuckDB variant TIMESTAMP_NS truncated") }
+            m.moment(.Nanos, std.bytes.load_u64_le(data, off).to_i64())
+        }
+        27 => {
+            if off + 8 > data.len() { fail corrupt("DuckDB variant TIMESTAMPTZ truncated") }
+            m.moment(.MicrosTz, std.bytes.load_u64_le(data, off).to_i64())
+        }
+        34 => {
+            if off + 8 > data.len() { fail corrupt("DuckDB variant TIMESTAMPTZ_NS truncated") }
+            m.moment(.NanosTz, std.bytes.load_u64_le(data, off).to_i64())
+        }
+        29 => {
+            // OBJECT
+            let p: u64 = off
+            let cnt: u64 = duck_varint_u32(data, mut p)?
+            let cidx: u64 = if cnt > 0 { duck_varint_u32(data, mut p)? } else { 0 }
+            m.start()
+            for j in 0..cnt {
+                if cidx + j >= child_k.len() || cidx + j >= child_v.len() { fail corrupt("DuckDB variant OBJECT child out of bounds") }
+                let ki: u64 = child_k[cidx + j]
+                let vi: u64 = child_v[cidx + j]
+                let kname: str = if ki < keys.len() { keys[ki].clone() } else { "" }
+                m.field(std.bytes.of_str(kname))
+                encode_duck_variant_node(keys, child_k, child_v, val_t, val_off, data, vi, depth + 1, mut left, mut m)?
+            }
+            m.end_object()
+        }
+        30 => {
+            // ARRAY
+            let p: u64 = off
+            let cnt: u64 = duck_varint_u32(data, mut p)?
+            let cidx: u64 = if cnt > 0 { duck_varint_u32(data, mut p)? } else { 0 }
+            m.start()
+            for j in 0..cnt {
+                if cidx + j >= child_v.len() { fail corrupt("DuckDB variant ARRAY child out of bounds") }
+                m.item()
+                encode_duck_variant_node(keys, child_k, child_v, val_t, val_off, data, child_v[cidx + j], depth + 1, mut left, mut m)?
+            }
+            m.end_array()
+        }
+        _ => fail unsupported("DuckDB variant logical type $tid")
+    }
+}
+
+priv fn encode_duck_variant_row(keys: [str], child_k: [u64], child_v: [u64], val_t: [u8], val_off: [u64], data: [u8]) -> Cell fails { Bad } {
+    if val_t.len() == 0 { return .Null }
+    let m: variant.Maker = variant.Maker.new()
+    // Each value is in one other at most.
+    let left: u64 = val_t.len()
+    encode_duck_variant_node(keys, child_k, child_v, val_t, val_off, data, 0, 0, mut left, mut m)?
+    let buf: Vec<u8> = []
+    m.finish(mut buf)
+    .Blob(move buf)
+}
+
+priv fn decode_duck_variant_col(f: DuckFile, col: DuckPersistCol, valid: Vec<bool>, row_count: u64) -> Vec<Cell> fails { Bad } {
+    if col.children.len() < 2 { return [.Null for _ in 0..row_count] }
+    let unsh: view DuckPersistCol = col.children[1]
+    if unsh.children.len() < 5 { return [.Null for _ in 0..row_count] }
+    // unsh.children: [0]=validity, [1]=keys (LIST<VARCHAR>), [2]=children (LIST<STRUCT(u32,u32)>), [3]=values (LIST<STRUCT(u8,u32)>), [4]=data (BLOB)
+    let uvalid: Vec<bool> = decode_validity(f, unsh.children[0], row_count)?
+    // 1. keys
+    let k_ends: Vec<u64> = list_ends(f, unsh.children[1], row_count)?
+    let k_total: u64 = if row_count > 0 { k_ends[row_count - 1] } else { 0 }
+    let k_cells: Vec<Cell> = if unsh.children[1].children.len() >= 2 { decode_duck_column(f, unsh.children[1].children[1], k_total)? } else { [] }
+    // 2. children (keys_index: u32, values_index: u32)
+    let c_ends: Vec<u64> = list_ends(f, unsh.children[2], row_count)?
+    let c_total: u64 = if row_count > 0 { c_ends[row_count - 1] } else { 0 }
+    let ck_raw: Vec<u8> = if unsh.children[2].children.len() >= 2 && unsh.children[2].children[1].children.len() >= 2 {
+        decode_fixed_column(f, unsh.children[2].children[1].children[1], DuckType { id: DUCK_T_UINTEGER }, c_total)?
+    } else { [] }
+    let cv_raw: Vec<u8> = if unsh.children[2].children.len() >= 2 && unsh.children[2].children[1].children.len() >= 3 {
+        decode_fixed_column(f, unsh.children[2].children[1].children[2], DuckType { id: DUCK_T_UINTEGER }, c_total)?
+    } else { [] }
+    // 3. values (type_id: u8, byte_offset: u32)
+    let v_ends: Vec<u64> = list_ends(f, unsh.children[3], row_count)?
+    let v_total: u64 = if row_count > 0 { v_ends[row_count - 1] } else { 0 }
+    let vt_raw: Vec<u8> = if unsh.children[3].children.len() >= 2 && unsh.children[3].children[1].children.len() >= 2 {
+        decode_fixed_column(f, unsh.children[3].children[1].children[1], DuckType { id: DUCK_T_UTINYINT }, v_total)?
+    } else { [] }
+    let vo_raw: Vec<u8> = if unsh.children[3].children.len() >= 2 && unsh.children[3].children[1].children.len() >= 3 {
+        decode_fixed_column(f, unsh.children[3].children[1].children[2], DuckType { id: DUCK_T_UINTEGER }, v_total)?
+    } else { [] }
+    // 4. data (BLOB)
+    let dvalid: Vec<bool> = if unsh.children[4].children.len() > 0 { decode_validity(f, unsh.children[4].children[0], row_count)? } else { [true for _ in 0..row_count] }
+    let d_blobs: Vec<Option<Vec<u8>>> = decode_string_column(f, unsh.children[4], dvalid, row_count)?
+
+    let out: Vec<Cell> = Vec.with_capacity(row_count)
+    let (kp, cp, vp): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..row_count {
+        let (ke, ce, ve): (u64, u64, u64) = (k_ends[i], c_ends[i], v_ends[i])
+        if (i < valid.len() && !valid[i]) || (i < uvalid.len() && !uvalid[i]) {
+            out.push(.Null)
+        } else {
+            let rkeys: Vec<str> = []
+            for j in std.num.min(kp, k_cells.len())..std.num.min(ke, k_cells.len()) {
+                duck_take_cell(f, k_cells[j])?
+                rkeys.push(match k_cells[j] { .Text(s) => s.clone(), .Blob(b) => std.text.from_utf8_lossy(b), _ => "" })
+            }
+            let rck: Vec<u64> = []
+            let rcv: Vec<u64> = []
+            for j in cp..ce {
+                rck.push(if (j + 1) * 4 <= ck_raw.len() { std.bytes.load_u32_le(ck_raw, j * 4).to_u64() } else { 0 })
+                rcv.push(if (j + 1) * 4 <= cv_raw.len() { std.bytes.load_u32_le(cv_raw, j * 4).to_u64() } else { 0 })
+            }
+            let rvt: Vec<u8> = []
+            let rvo: Vec<u64> = []
+            for j in vp..ve {
+                rvt.push(if j < vt_raw.len() { vt_raw[j] } else { 0 })
+                rvo.push(if (j + 1) * 4 <= vo_raw.len() { std.bytes.load_u32_le(vo_raw, j * 4).to_u64() } else { 0 })
+            }
+            let rdata: Vec<u8> = if i < d_blobs.len() && d_blobs[i] is .Some(b) { b.clone() } else { [] }
+            out.push(encode_duck_variant_row(rkeys, rck, rcv, rvt, rvo, rdata)?)
+        }
+        kp = ke; cp = ce; vp = ve
+    }
+    out
+}
+
+priv fn format_nested_blob(b: [u8]) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: Vec<u8> = ['\'']
+    out.reserve(b.len() * 5 + 2)
+    for byte in b {
+        out.push('\\')
+        out.push('\\')
+        out.push('x')
+        out.push(std.bytes.of_str(hex)[((byte >> 4) & 0x0f).to_u64()])
+        out.push(std.bytes.of_str(hex)[(byte & 0x0f).to_u64()])
+    }
+    out.push('\'')
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn format_nested_elem(c: Cell, t: DuckType) -> str {
+    match c {
+        .Null => "NULL"
+        .Int(v) => "$v"
+        .Float(v) => "$v"
+        .Blob(b) => {
+            if t.id == DUCK_T_BLOB { format_nested_blob(b) }
+            else { "'${std.text.from_utf8_lossy(b).replace("'", "''")}'" }
+        }
+        .Text(s) => {
+            if t.id == DUCK_T_VARCHAR || t.id == DUCK_T_CHAR { "'${s.replace("'", "''")}'" }
+            else { s.clone() }
+        }
+    }
+}
+
+priv fn format_map_entry(c: Cell) -> str {
+    // Map child is STRUCT(key, value) formatted as {'key': K, 'value': V} -> convert to K=V.
+    let .Text(s) = c else { return "" }
+    let inner: str = if s.starts_with("{") && s.ends_with("}") { s[1..s.len() - 1].clone() } else { s.clone() }
+    // Strip 'key': and , 'value':
+    let k_pref: str = "'key': "
+    let v_sep: str = ", 'value': "
+    if inner.starts_with(k_pref) {
+        let rest: str = inner[k_pref.len()..inner.len()].clone()
+        let found_sep: Option<u64> = try rest.find(v_sep)
+        if found_sep is .Some(at) {
+            return "${rest[0..at]}=${rest[at + v_sep.len()..rest.len()]}"
+        }
+    }
+    inner
+}
+
+// ---- Physical Value -> Cell Formatting ----
+
+priv fn fixed_bytes_to_cell(b: [u8], typ: DuckType) -> Cell {
+    match typ.id {
+        DUCK_T_BOOL => .Int(if b[0] != 0 { 1 } else { 0 })
+        DUCK_T_TINYINT => .Int(sign_extend_u64(b[0].to_u64(), 8).to_i64())
+        DUCK_T_UTINYINT => .Int(b[0].to_u64().to_i64())
+        DUCK_T_SMALLINT => .Int(sign_extend_u64(std.bytes.load_u16_le(b, 0).to_u64(), 16).to_i64())
+        DUCK_T_USMALLINT => .Int(std.bytes.load_u16_le(b, 0).to_u64().to_i64())
+        DUCK_T_INTEGER => .Int(sign_extend_u64(std.bytes.load_u32_le(b, 0).to_u64(), 32).to_i64())
+        DUCK_T_UINTEGER => .Int(std.bytes.load_u32_le(b, 0).to_u64().to_i64())
+        DUCK_T_BIGINT => .Int(std.bytes.load_u64_le(b, 0).to_i64())
+        DUCK_T_UBIGINT => {
+            let v: u64 = std.bytes.load_u64_le(b, 0)
+            if v <= 0x7fff_ffff_ffff_ffffu64 { .Int(v.to_i64()) } else { .Text("$v") }
+        }
+        DUCK_T_FLOAT => .Float(std.f32.from_bits(std.bytes.load_u32_le(b, 0)).to_f64())
+        DUCK_T_DOUBLE => .Float(std.f64.from_bits(std.bytes.load_u64_le(b, 0)))
+        DUCK_T_HUGEINT => {
+            let lo: u64 = std.bytes.load_u64_le(b, 0)
+            let hi: i64 = std.bytes.load_u64_le(b, 8).to_i64()
+            .Text(format_i128(lo, hi))
+        }
+        DUCK_T_UHUGEINT => {
+            let lo: u64 = std.bytes.load_u64_le(b, 0)
+            let hi: u64 = std.bytes.load_u64_le(b, 8)
+            .Text(format_u128(lo, hi))
+        }
+        DUCK_T_DECIMAL => {
+            let sz: u64 = duck_phys_size(typ)
+            let (lo, hi): (u64, i64) = if sz == 2 {
+                let v: i64 = sign_extend_u64(std.bytes.load_u16_le(b, 0).to_u64(), 16).to_i64()
+                (v.to_u64(), if v < 0 { -1 } else { 0 })
+            } else if sz == 4 {
+                let v: i64 = sign_extend_u64(std.bytes.load_u32_le(b, 0).to_u64(), 32).to_i64()
+                (v.to_u64(), if v < 0 { -1 } else { 0 })
+            } else if sz == 8 {
+                let v: i64 = std.bytes.load_u64_le(b, 0).to_i64()
+                (v.to_u64(), if v < 0 { -1 } else { 0 })
+            } else {
+                (std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, 8).to_i64())
+            }
+            .Text(format_decimal128(lo, hi, typ.scale.to_u64()))
+        }
+        DUCK_T_UUID => {
+            let lo: u64 = std.bytes.load_u64_le(b, 0)
+            let hi: u64 = std.bytes.load_u64_le(b, 8) ^ 0x8000_0000_0000_0000u64
+            .Text(format_uuid_u128(hi, lo))
+        }
+        DUCK_T_DATE => .Text(format_duck_date(sign_extend_u64(std.bytes.load_u32_le(b, 0).to_u64(), 32).to_i64()))
+        DUCK_T_TIME => .Text(format_duck_time_us(std.bytes.load_u64_le(b, 0).to_i64()))
+        DUCK_T_TIME_NS => .Text(format_duck_time_ns(std.bytes.load_u64_le(b, 0).to_i64()))
+        DUCK_T_TIMETZ => .Text(format_duck_timetz(std.bytes.load_u64_le(b, 0)))
+        DUCK_T_TIMESTAMP => .Text(format_duck_ts_us(std.bytes.load_u64_le(b, 0).to_i64(), false))
+        DUCK_T_TIMESTAMPTZ => .Text(format_duck_ts_us(std.bytes.load_u64_le(b, 0).to_i64(), true))
+        DUCK_T_TIMESTAMP_S => .Text(format_duck_ts_us(std.i64.saturating_mul(std.bytes.load_u64_le(b, 0).to_i64(), 1_000_000), false))
+        DUCK_T_TIMESTAMP_MS => .Text(format_duck_ts_us(std.i64.saturating_mul(std.bytes.load_u64_le(b, 0).to_i64(), 1_000), false))
+        DUCK_T_TIMESTAMP_NS => .Text(format_duck_ts_ns(std.bytes.load_u64_le(b, 0).to_i64()))
+        DUCK_T_INTERVAL => {
+            let mo: i64 = sign_extend_u64(std.bytes.load_u32_le(b, 0).to_u64(), 32).to_i64()
+            let dy: i64 = sign_extend_u64(std.bytes.load_u32_le(b, 4).to_u64(), 32).to_i64()
+            let us: i64 = std.bytes.load_u64_le(b, 8).to_i64()
+            .Text(format_duck_interval(mo, dy, us))
+        }
+        _ => .Null
+    }
+}
+
+priv fn divmod10_u128(lo: u64, hi: u64) -> ((u64, u64), u64) {
+    // Divide 128-bit unsigned (hi, lo) by 10 using 32-bit limbs.
+    let w3: u64 = hi >> 32
+    let w2: u64 = hi & 0xffff_ffffu64
+    let w1: u64 = lo >> 32
+    let w0: u64 = lo & 0xffff_ffffu64
+    let q3: u64 = w3 / 10
+    let r: u64 = w3 % 10
+    let n2: u64 = (r << 32) | w2
+    let q2: u64 = n2 / 10
+    r = n2 % 10
+    let n1: u64 = (r << 32) | w1
+    let q1: u64 = n1 / 10
+    r = n1 % 10
+    let n0: u64 = (r << 32) | w0
+    let q0: u64 = n0 / 10
+    r = n0 % 10
+    (((q1 << 32) | q0, (q3 << 32) | q2), r)
+}
+
+priv fn format_u128(lo: u64, hi: u64) -> str {
+    if lo == 0 && hi == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let cur_lo: u64 = lo
+    let cur_hi: u64 = hi
+    while cur_lo != 0 || cur_hi != 0 {
+        let ((nlo, nhi), rem) = divmod10_u128(cur_lo, cur_hi)
+        digits.push((48u64 + rem).to_u8())
+        cur_lo = nlo
+        cur_hi = nhi
+    }
+    let out: Vec<u8> = Vec.with_capacity(digits.len())
+    let i: u64 = digits.len()
+    while i > 0 { i -= 1; out.push(digits[i]) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn format_i128(lo: u64, hi: i64) -> str {
+    if hi >= 0 { return format_u128(lo, hi.to_u64()) }
+    // Two's complement negate: (~hi, ~lo) + 1
+    let inv_lo: u64 = (~lo).wrapping_add(1)
+    let carry: u64 = if inv_lo == 0 { 1 } else { 0 }
+    let inv_hi: u64 = (~hi.to_u64()).wrapping_add(carry)
+    "-${format_u128(inv_lo, inv_hi)}"
+}
+
+priv fn format_decimal128(lo: u64, hi: i64, scale: u64) -> str {
+    let raw: str = format_i128(lo, hi)
+    if scale == 0 { return raw }
+    let neg: bool = raw.starts_with("-")
+    let mag: str = if neg { raw[1..raw.len()].clone() } else { raw }
+    let padded: str = if mag.len() <= scale {
+        let z: Vec<u8> = ['0' for _ in 0..(scale + 1 - mag.len())]
+        "${std.text.from_utf8_lossy(z)}$mag"
+    } else {
+        mag
+    }
+    let split: u64 = padded.len() - scale
+    let res: str = "${padded[0..split]}.${padded[split..padded.len()]}"
+    if neg { "-$res" } else { res }
+}
+
+priv fn hex_u64_fixed(v: u64, nibbles: u64) -> str {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let out: Vec<u8> = Vec.with_capacity(nibbles)
+    let i: u64 = nibbles
+    while i > 0 {
+        i -= 1
+        out.push(hex[(v >> (i * 4)) & 0xf])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn format_uuid_u128(hi: u64, lo: u64) -> str {
+    "${hex_u64_fixed(hi >> 32, 8)}-${hex_u64_fixed((hi >> 16) & 0xffff, 4)}-${hex_u64_fixed(hi & 0xffff, 4)}-${hex_u64_fixed(lo >> 48, 4)}-${hex_u64_fixed(lo & 0xffff_ffff_ffffu64, 12)}"
+}
+
+priv fn pad_num(v: i64, width: u64) -> str {
+    let s: str = "$v"
+    if s.len() >= width { return s }
+    let z: Vec<u8> = ['0' for _ in 0..(width - s.len())]
+    "${std.text.from_utf8_lossy(z)}$s"
+}
+
+priv fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z: i64 = z_in + 719_468
+    let era: i64 = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe: i64 = z - era * 146_097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    if m <= 2 { y += 1 }
+    (y, m, d)
+}
+
+priv fn format_duck_date(days: i64) -> str {
+    if days == 2_147_483_647 { return "infinity" }
+    if days == -2_147_483_647 || days == -2_147_483_648 { return "-infinity" }
+    let (y, m, d) = civil_from_days(days)
+    if y <= 0 { "${pad_num(1 - y, 4)}-${pad_num(m, 2)}-${pad_num(d, 2)} (BC)" }
+    else { "${pad_num(y, 4)}-${pad_num(m, 2)}-${pad_num(d, 2)}" }
+}
+
+priv fn format_duck_time_us(us: i64) -> str {
+    let total_s: i64 = us / 1_000_000
+    let frac: i64 = us % 1_000_000
+    let h: i64 = total_s / 3600
+    let m: i64 = (total_s % 3600) / 60
+    let s: i64 = total_s % 60
+    if frac == 0 { "${pad_num(h, 2)}:${pad_num(m, 2)}:${pad_num(s, 2)}" }
+    else { "${pad_num(h, 2)}:${pad_num(m, 2)}:${pad_num(s, 2)}.${pad_num(frac, 6)}" }
+}
+
+priv fn format_duck_time_ns(ns: i64) -> str {
+    let total_s: i64 = ns / 1_000_000_000
+    let frac: i64 = ns % 1_000_000_000
+    let h: i64 = total_s / 3600
+    let m: i64 = (total_s % 3600) / 60
+    let s: i64 = total_s % 60
+    if frac == 0 { "${pad_num(h, 2)}:${pad_num(m, 2)}:${pad_num(s, 2)}" }
+    else { "${pad_num(h, 2)}:${pad_num(m, 2)}:${pad_num(s, 2)}.${pad_num(frac, 9)}" }
+}
+
+priv fn format_duck_timetz(bits: u64) -> str {
+    // DuckDB dtime_tz_t: top 40 bits = microseconds, bottom 24 bits = offset_seconds + MAX_OFFSET (57599).
+    let us: i64 = (bits >> 24).to_i64()
+    let raw_off: i64 = (bits & 0xff_ffffu64).to_i64() - 57_599
+    let sign: str = if raw_off < 0 { "-" } else { "+" }
+    let mag: i64 = if raw_off < 0 { -raw_off } else { raw_off }
+    let oh: i64 = mag / 3600
+    let om: i64 = (mag % 3600) / 60
+    let os: i64 = mag % 60
+    let tz: str = if os != 0 { "$sign${pad_num(oh, 2)}:${pad_num(om, 2)}:${pad_num(os, 2)}" }
+        else if om != 0 { "$sign${pad_num(oh, 2)}:${pad_num(om, 2)}" }
+        else { "$sign${pad_num(oh, 2)}" }
+    "${format_duck_time_us(us)}$tz"
+}
+
+priv fn format_duck_ts_us(us: i64, with_tz: bool) -> str {
+    if us == 9_223_372_036_854_775_807 { return "infinity" }
+    if us == -9_223_372_036_854_775_807 || us == (-9_223_372_036_854_775_807 - 1) { return "-infinity" }
+    let day_us: i64 = 86_400_000_000
+    let days: i64 = us / day_us - (if us % day_us < 0 { 1 } else { 0 })
+    let rem: i64 = us % day_us + (if us % day_us < 0 { day_us } else { 0 })
+    let (y, m, d) = civil_from_days(days)
+    let date_s: str = if y <= 0 { "${pad_num(1 - y, 4)}-${pad_num(m, 2)}-${pad_num(d, 2)}" } else { "${pad_num(y, 4)}-${pad_num(m, 2)}-${pad_num(d, 2)}" }
+    let bc: str = if y <= 0 { " (BC)" } else { "" }
+    let tz: str = if with_tz { "+00" } else { "" }
+    "$date_s ${format_duck_time_us(rem)}$tz$bc"
+}
+
+priv fn format_duck_ts_ns(ns: i64) -> str {
+    let day_ns: i64 = 86_400_000_000_000
+    let days: i64 = ns / day_ns - (if ns % day_ns < 0 { 1 } else { 0 })
+    let rem: i64 = ns % day_ns + (if ns % day_ns < 0 { day_ns } else { 0 })
+    let (y, m, d) = civil_from_days(days)
+    let date_s: str = if y <= 0 { "${pad_num(1 - y, 4)}-${pad_num(m, 2)}-${pad_num(d, 2)}" } else { "${pad_num(y, 4)}-${pad_num(m, 2)}-${pad_num(d, 2)}" }
+    let bc: str = if y <= 0 { " (BC)" } else { "" }
+    "$date_s ${format_duck_time_ns(rem)}$bc"
+}
+
+priv fn format_duck_interval(mo: i64, dy: i64, us: i64) -> str {
+    let parts: Vec<str> = []
+    if mo != 0 { parts.push("$mo ${if mo == 1 || mo == -1 { "month" } else { "months" }}") }
+    if dy != 0 { parts.push("$dy ${if dy == 1 || dy == -1 { "day" } else { "days" }}") }
+    if us != 0 || parts.len() == 0 {
+        let neg: bool = us < 0
+        let mag: i64 = if neg { std.i64.saturating_sub(0, us) } else { us }
+        let s: str = format_duck_time_us(mag)
+        parts.push(if neg { "-$s" } else { s })
+    }
+    std.text.join(parts, " ")
+}

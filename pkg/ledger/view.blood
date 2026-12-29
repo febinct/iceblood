@@ -17,7 +17,7 @@ pub struct View {
     /// The names of its columns, if the query may give them others.
     pub columns: Vec<str>,
     pub secure: bool = false,
-    priv doc: Doc,
+    doc: Doc,
     /// The version of the metadata, in a directory.
     priv version: u64 = 0,
 }
@@ -81,7 +81,7 @@ pub fn view_folders(places: Vec<(Vec<str>, str)>, pool: objstore.Pool) -> Vec<Re
             out.push(try view_folder(name, dir, pool))
             continue
         }
-        let last: bool = got[k + 1] is .Err(.Http { status: 404, .. }) || got[k + 1] is .Err(.Local { .. })
+        let last: bool = got[k + 1] is .Err(e) && objstore.is_unseen(e)
         if last && got[k] is .Ok(b) { out.push(try view_of(name, b, v)) } else { out.push(try view_folder(name, dir, pool)) }
         k += 2
     }
@@ -97,11 +97,21 @@ priv fn view_of(name: Vec<str>, b: Vec<u8>, version: u64) -> Option<View> fails 
 /// The view in directory `dir`, or none.
 priv fn view_folder(name: Vec<str>, dir: str, pool: objstore.Pool) -> Option<View> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let at: str = view_dir(dir)
-    let .Some(first) = version_of(at, pool)? else { return .None }
-    let v: u64 = newest_after(at, first, pool)?
+    let seen: Option<u64> = version_of(at, pool) catch {
+        // A plain file cannot contain a view. HTTP has no directory listing when there is no hint.
+        LedgerError.Store { error: .Local { kind: .Some(.NotDir), .. } } => return .None
+        // S3 answers 403 for a hint that isn't there if the bucket can't be listed.
+        LedgerError.Store { error: .Http { status: 403, .. } } => return .None
+        LedgerError.Store { error: .BadUrl { .. } } if dir.starts_with("http://") || dir.starts_with("https://") => return .None
+        e => fail e.clone()
+    }
+    let .Some(first) = seen else { return .None }
+    let v: u64 = newest_after(at, first, pool, true)?
     let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each([version_url(at, v)]) catch { e => fail store_error(e) }
-    let .Ok(b) = got[0] else { return .None }
-    view_of(name, b, v)?
+    match got[0] {
+        .Ok(b) => view_of(name, b, v)?,
+        .Err(e) => if objstore.is_absent(e) { .None } else { fail store_error(e) },
+    }
 }
 
 /// A version of a view, but for its number and the schema's.
@@ -114,13 +124,19 @@ pub fn put_view_named(name: Vec<str>, text: str, space: Vec<str>, columns: Vec<N
     needs { objstore.Host, std.sys.Fs } fails { LedgerError } requires name.len() > 1
 {
     let now: i64 = objstore.wall_ms().to_i64()
+    let placed: bool = cat.keeps_places(name)
     let .Some(v) = old else {
+        if placed {
+            let .Some(at) = (cat.place_for(name, "", pool) catch { e => fail catalog_error(e) }) else { return false }
+            return place_view(name, .None, first_view(text, space, columns, secure, at, now)?, mut cat, pool)?
+        }
         let (schema, _) = new_schema(columns, 0, 0)
         let props: str = if secure { "{\"$SECURE_PROP\":\"true\"}" } else { "{}" }
         return cat.create_view(name, "{\"name\":${quoted(name[name.len() - 1])},\"schema\":$schema,\"view-version\":${view_version(text, space, 1, 0, now)},\"properties\":$props}", pool) catch { e => fail catalog_error(e) }
     }
-    let (us, _) = next_version(v, text, space, columns, secure, now) catch { _ => fail bad_metadata(std.text.join(name, ".")) }
+    let (us, made) = next_version(v, text, space, columns, secure, now) catch { _ => fail bad_metadata(std.text.join(name, ".")) }
     if us.len() == 0 { return true }
+    if placed { return place_view(name, .Some(v.clone()), made, mut cat, pool)? }
     let done: catalog.Outcome = cat.commit_view(name, "[{\"type\":\"assert-view-uuid\",\"uuid\":${quoted(v.doc.text("view-uuid") ?? "")}}]", us, pool) catch { e => fail catalog_error(e) }
     match done {
         .Done => true,
@@ -279,6 +295,10 @@ priv fn shaped(text: str, aside: Vec<str>) -> str fails { std.json.Bad } {
 
 /// Commits `updates` to the catalog, or without one writes `d`, which has them, as the next metadata in `dir`.
 priv fn change_view(v: View, updates: str, d: Doc, dir: str, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    if cat.len() > 0 && cat[0].keeps_places(v.name) {
+        let _: bool = place_view(v.name, .Some(v.clone()), d, mut cat[0], pool)?
+        return
+    }
     if cat.len() > 0 {
         let done: catalog.Outcome = cat[0].commit_view(v.name, "[{\"type\":\"assert-view-uuid\",\"uuid\":${quoted(v.doc.text("view-uuid") ?? "")}}]", updates, pool) catch { e => fail catalog_error(e) }
         match done {
@@ -287,9 +307,14 @@ priv fn change_view(v: View, updates: str, d: Doc, dir: str, mut cat: Vec<catalo
             .Unknown => fail .Unsure { name: v.name.clone() },
         }
     }
-    let at: str = view_dir(dir)
-    if !(pool.put_new(version_url(at, v.version + 1), std.bytes.of_str(d.encode())) catch { e => fail store_error(e) }) { fail .Conflict { name: v.name.clone() } }
-    tell_version(at, v.version + 1, pool)?
+    if !put_view_version(dir, v.version + 1, d, pool)? { fail .Conflict { name: v.name.clone() } }
+}
+
+/// The first metadata of a view at `at`.
+priv fn first_view(text: str, space: Vec<str>, columns: Vec<NewColumn>, secure: bool, at: str, now: i64) -> Doc needs { std.sys.Random } fails { LedgerError } {
+    let (schema, _) = new_schema(columns, 0, 0)
+    let props: str = if secure { "{\"$SECURE_PROP\":\"true\"}" } else { "{}" }
+    Doc.parse("{\"view-uuid\":\"${fresh_name()?}\",\"format-version\":1,\"location\":${quoted(at)},\"current-version-id\":1,\"versions\":[${view_version(text, space, 1, 0, now)}],\"version-log\":[{\"timestamp-ms\":$now,\"version-id\":1}],\"schemas\":[$schema],\"properties\":$props}") catch { _ => fail bad_metadata(at) }
 }
 
 /// [[put_view_named]] in directory `dir`.
@@ -303,15 +328,23 @@ pub fn put_view_folder(name: Vec<str>, dir: str, text: str, space: Vec<str>, col
         if us.len() == 0 { return true }
         d = made
     } else {
-        let (schema, _) = new_schema(columns, 0, 0)
-        let props: str = if secure { "{\"$SECURE_PROP\":\"true\"}" } else { "{}" }
-        d = Doc.parse("{\"view-uuid\":\"${fresh_name()?}\",\"format-version\":1,\"location\":${quoted(dir)},\"current-version-id\":1,\"versions\":[${view_version(text, space, 1, 0, now)}],\"version-log\":[{\"timestamp-ms\":$now,\"version-id\":1}],\"schemas\":[$schema],\"properties\":$props}") catch { _ => fail bad_metadata(dir) }
+        d = first_view(text, space, columns, secure, dir, now)?
     }
+    if put_view_version(dir, version, d, pool)? { return true }
+    if version == 1 { return false }
+    fail .Conflict { name: name.clone() }
+}
+
+/// Makes `d` version `version` of the view in directory `dir`. False if there is such a version already, or the one before it is gone with the view.
+priv fn put_view_version(dir: str, version: u64, d: Doc, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let at: str = view_dir(dir)
-    if !(pool.put_new(version_url(at, version), std.bytes.of_str(d.encode())) catch { e => fail store_error(e) }) {
-        if version == 1 { return false }
-        fail .Conflict { name: name.clone() }
+    let held: Option<std.os.Fd> = objstore.hold_place(dir, false)
+    defer objstore.let_place(move held)
+    if objstore.is_local(dir) {
+        let there: Vec<(u64, str)> = versions_in(at, pool)?
+        if version == 1 && there.len() > 0 || version > 1 && !there.any(|x: (u64, str)| -> bool { x.0 + 1 == version }) { return false }
     }
+    if !(pool.put_new(version_url(at, version), std.bytes.of_str(d.encode())) catch { e => fail store_error(e) }) { return false }
     tell_version(at, version, pool)?
     true
 }

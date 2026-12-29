@@ -1,0 +1,407 @@
+/// Unit tests for `DO` block execution, quoting/format functions, variable binding, retries, transactions,
+/// cancellation/timeout, notices, and access rules.
+namespace engine
+
+priv fn do_rows(text: str, mut l: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let a: Answer = execute(text, [], mut l, pool, limits)?
+    defer a.close()
+    let rows: Vec<str> = []
+    for r in 0..a.rows() {
+        let cells: Vec<str> = []
+        for c in 0..a.ids.len() { cells.push(a.show(r, c)) }
+        rows.push(std.text.join(cells, ","))
+    }
+    std.text.join(rows, ";")
+}
+
+priv fn do_err(text: str, mut l: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> Option<Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    match (try execute(text, [], mut l, pool, limits)) {
+        .Ok(a) => { a.close(); .None }
+        .Err(e) => .Some(e),
+    }
+}
+
+test "quote_ident, quote_literal, quote_nullable, and PG format vs DuckDB format" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let l: Lake = Lake.folder(new_dir())
+        defer l.close()
+
+        assert do_rows("SELECT quote_ident('orders'), quote_ident('select'), quote_ident('A B'), quote_ident('a\"b'), quote_ident(''), quote_ident(NULL)", mut l, pool)? == "orders,\"select\",\"A B\",\"a\"\"b\",\"\",NULL"
+        assert do_rows("SELECT quote_literal('a''b'), quote_literal('a\\b'), quote_literal(42), quote_literal(NULL)", mut l, pool)? == "'a''b',E'a\\\\b','42',NULL"
+        assert do_rows("SELECT quote_nullable('hi'), quote_nullable(NULL), quote_nullable(7)", mut l, pool)? == "'hi',NULL,'7'"
+
+        // SQL format stays DuckDB's; PL expressions use PostgreSQL's format().
+        let _ = do_rows("CREATE TABLE out_fmt (k VARCHAR, v VARCHAR)", mut l, pool)?
+        let _ = do_rows("""
+            DO $$$$
+            DECLARE
+                s1 TEXT;
+                s2 TEXT;
+                s3 TEXT;
+            BEGIN
+                s1 := format('hello %s, %I, %L, %L, %%', 'world', 'select', 'a''b', NULL);
+                s2 := format('%2$$s-%1$$I-%s', 'tbl', 'val');
+                s3 := format('%s', NULL);
+                INSERT INTO out_fmt VALUES ('pl1', s1), ('pl2', s2), ('pl3', s3);
+                INSERT INTO out_fmt VALUES ('sql', format('{}={}', 'k', 42));
+            END $$$$;
+        """, mut l, pool)?
+        assert do_rows("SELECT k, v FROM out_fmt ORDER BY k", mut l, pool)? == "pl1,hello world, \"select\", 'a''b', NULL, %;pl2,val-tbl-val;pl3,;sql,k=42"
+
+        // NULL for %I fails with SQLSTATE 22004.
+        let e: Option<Error> = do_err("DO $$$$ DECLARE x TEXT; BEGIN x := format('%I', NULL); END $$$$", mut l, pool)
+        assert e is .Some(_)
+        if e is .Some(err) { assert pg_sqlstate_of(err).0 == "22004" }
+    }
+}
+
+test "issue 1745 examples, control flow, RECORD, diagnostics, and notices" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let l: Lake = Lake.folder(new_dir())
+        defer l.close()
+
+        let _ = do_rows("CREATE TABLE a (i INT)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE b (i INT)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE todo (name VARCHAR)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE \"select\" (i INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO todo VALUES ('a'), ('select')", mut l, pool)?
+
+        // Example 1 from #1745
+        let _ = do_rows("DO $$$$ BEGIN IF (SELECT count(*) FROM a) = 0 THEN INSERT INTO a VALUES (1); END IF; END $$$$", mut l, pool)?
+        assert do_rows("SELECT i FROM a", mut l, pool)? == "1"
+
+        // Example 2 from #1745: loop over tables with dynamic SQL + PG format
+        let _ = do_rows("""
+            DO $$$$
+            DECLARE t TEXT;
+            BEGIN
+                FOR t IN SELECT name FROM todo LOOP
+                    EXECUTE format('INSERT INTO %I VALUES (1)', t);
+                END LOOP;
+            END $$$$;
+        """, mut l, pool)?
+        assert do_rows("SELECT count(*) FROM a", mut l, pool)? == "2"
+        assert do_rows("SELECT count(*) FROM \"select\"", mut l, pool)? == "1"
+
+        // Example 3 from #1745: carry on after an error
+        let _ = do_rows("""
+            DO $$$$ BEGIN
+                INSERT INTO a VALUES (CAST('x' AS INT));
+            EXCEPTION WHEN OTHERS THEN
+                INSERT INTO b VALUES (-1);
+            END $$$$;
+        """, mut l, pool)?
+        assert do_rows("SELECT i FROM b", mut l, pool)? == "-1"
+
+        // RECORD (declared & undeclared), FOR int/REVERSE/BY, WHILE, EXIT/CONTINUE with labels, SELECT INTO [STRICT],
+        // PERFORM, GET DIAGNOSTICS, FOUND, RAISE NOTICE, RAISE EXCEPTION P0001, bare RAISE rethrow.
+        let _ = do_rows("CREATE TABLE log_t (k VARCHAR, v VARCHAR)", mut l, pool)?
+        let a: Answer = execute("""
+            DO $$$$
+            <<outer_blk>>
+            DECLARE
+                total BIGINT := 0;
+                n BIGINT := 0;
+                rec RECORD;
+                x INT := 10;
+            BEGIN
+                FOR i IN 1..6 BY 2 LOOP
+                    total := total + i;
+                END LOOP;
+                FOR j IN REVERSE 4..2 LOOP
+                    total := total + j;
+                END LOOP;
+                INSERT INTO log_t VALUES ('total', CAST(total AS VARCHAR));
+
+                -- Undeclared RECORD in FOR query
+                FOR r IN SELECT i FROM a ORDER BY i LOOP
+                    n := n + r.i;
+                END LOOP;
+                INSERT INTO log_t VALUES ('for_sum', CAST(n AS VARCHAR));
+                INSERT INTO log_t VALUES ('for_found', CAST(FOUND AS VARCHAR));
+
+                -- Declared RECORD with SELECT INTO
+                SELECT 7 AS k, 'ok' AS msg INTO STRICT rec;
+                INSERT INTO log_t VALUES ('rec', rec.msg || '_' || CAST(rec.k AS VARCHAR));
+
+                -- PERFORM & GET DIAGNOSTICS ROW_COUNT
+                PERFORM i FROM a;
+                GET DIAGNOSTICS n = ROW_COUNT;
+                INSERT INTO log_t VALUES ('perf', CAST(n AS VARCHAR) || '_' || CAST(FOUND AS VARCHAR));
+
+                -- Shadowing in nested block
+                DECLARE x INT := 99;
+                BEGIN
+                    INSERT INTO log_t VALUES ('inner_x', CAST(x AS VARCHAR));
+                    INSERT INTO log_t VALUES ('outer_x', CAST(outer_blk.x AS VARCHAR));
+                END;
+                INSERT INTO log_t VALUES ('after_x', CAST(x AS VARCHAR));
+
+                RAISE NOTICE 'done total=%', total;
+                RAISE WARNING 'warn %%';
+            END outer_blk $$$$;
+        """, [], mut l, pool, Limits {})?
+        assert a.notices.len() == 2
+        assert a.notices[0] == Notice { level: "NOTICE", message: "done total=18" }
+        assert a.notices[1] == Notice { level: "WARNING", message: "warn %" }
+        assert a.pg_kind == .Some(.Utility { tag: "DO" })
+        a.close()
+
+        assert do_rows("SELECT k, v FROM log_t ORDER BY k", mut l, pool)? == "after_x,10;for_found,true;for_sum,2;inner_x,99;outer_x,10;perf,2_true;rec,ok_7;total,18"
+
+        // RAISE EXCEPTION -> SQLSTATE P0001, and bare RAISE rethrows with same SQLSTATE.
+        let r_err: Option<Error> = do_err("DO $$$$ BEGIN BEGIN RAISE EXCEPTION 'boom %', 42; EXCEPTION WHEN OTHERS THEN RAISE; END; END $$$$", mut l, pool)
+        assert r_err is .Some(.Raised { code: "P0001", what: "boom 42" })
+        // STRICT errors: P0002 (no rows) and P0003 (too many rows).
+        assert do_err("DO $$$$ DECLARE x INT; BEGIN SELECT i INTO STRICT x FROM a WHERE i = 999; END $$$$", mut l, pool) is .Some(.Raised { code: "P0002", .. })
+        assert do_err("DO $$$$ DECLARE x INT; BEGIN SELECT i INTO STRICT x FROM a; END $$$$", mut l, pool) is .Some(.Raised { code: "P0003", .. })
+    }
+}
+
+test "DO variables preserve exact types, column wins over variable, and FOR reads snapshot as of start" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let l: Lake = Lake.folder(new_dir())
+        defer l.close()
+
+        // Column wins over variable of the same name; variable never replaced in table/column names.
+        let _ = do_rows("CREATE TABLE x (x INT, y INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO x VALUES (1, 100)", mut l, pool)?
+        let _ = do_rows("""
+            DO $$$$
+            DECLARE
+                x INT := 50;
+                z INT := 7;
+                got INT;
+            BEGIN
+                SELECT x INTO got FROM x;
+                INSERT INTO x (x, y) VALUES (got + z, x);
+                UPDATE x SET x = x + z WHERE y = 50;
+            END $$$$;
+        """, mut l, pool)?
+        // Row 1: (1, 100). Row 2: inserted (got=1 + z=7 = 8, x=50), then updated SET x = x(col=8) + z(var=7) = 15.
+        assert do_rows("SELECT x, y FROM x ORDER BY y", mut l, pool)? == "15,50;1,100"
+
+        // Exact types preserved (DECIMAL, TIMESTAMPTZ, LIST, STRUCT, typed NULL, BLOB, UUID, VARIANT).
+        let _ = do_rows("CREATE TABLE typed_t (d DECIMAL(10,2), ts TIMESTAMPTZ, ls INT[], st STRUCT(a INT, b VARCHAR), n INT, bl BLOB, u UUID, v VARIANT)", mut l, pool)?
+        let _ = do_rows("""
+            DO $$$$
+            DECLARE
+                v_d DECIMAL(10,2) := 123.45;
+                v_ts TIMESTAMPTZ := TIMESTAMPTZ '2026-06-01 12:34:56+00';
+                v_ls INT[] := [1, 2, 3];
+                v_st STRUCT(a INT, b VARCHAR) := {'a': 9, 'b': 'hi'};
+                v_n INT := NULL;
+                v_bl BLOB := '\\xDE\\xAD'::BLOB;
+                v_u UUID := UUID '12345678-1234-5678-1234-567812345678';
+                v_v VARIANT := parse_json('{"k":1}')::VARIANT;
+            BEGIN
+                INSERT INTO typed_t VALUES (v_d, v_ts, v_ls, v_st, v_n, v_bl, v_u, v_v);
+                EXECUTE 'INSERT INTO typed_t VALUES ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8)' USING v_d, v_ts, v_ls, v_st, v_n, v_bl, v_u, v_v;
+            END $$$$;
+        """, mut l, pool)?
+        assert do_rows("SELECT count(*) FROM typed_t WHERE d = 123.45 AND ts = TIMESTAMPTZ '2026-06-01 12:34:56+00' AND ls = [1, 2, 3] AND st.a = 9 AND st.b = 'hi' AND n IS NULL AND u = UUID '12345678-1234-5678-1234-567812345678'", mut l, pool)? == "2"
+
+        // FOR query reads snapshot as of start: inserting into the same table does not loop forever.
+        let _ = do_rows("CREATE TABLE grow (v INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO grow VALUES (1), (2)", mut l, pool)?
+        let _ = do_rows("DO $$$$ BEGIN FOR r IN SELECT v FROM grow LOOP INSERT INTO grow VALUES (r.v + 10); END LOOP; END $$$$", mut l, pool)?
+        assert do_rows("SELECT v FROM grow ORDER BY v", mut l, pool)? == "1;2;11;12"
+    }
+}
+
+test "DO block transactions, no whole-block retry, timeout/cancel uncatchable, and access rules" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let l: Lake = Lake.folder(new_dir())
+        defer l.close()
+
+        let _ = do_rows("CREATE TABLE t1 (id BIGINT)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE \"MIXED\" (id BIGINT)", mut l, pool)?
+        let _ = do_rows("CREATE SEQUENCE seq1 START 1", mut l, pool)?
+
+        // Block inserts into t1 then hits case-insensitive table name and stored sequence: t1 row inserted ONCE.
+        let _ = do_rows("""
+            DO $$$$ BEGIN
+                INSERT INTO t1 VALUES (100);
+                INSERT INTO mixed VALUES (nextval('seq1'));
+            END $$$$;
+        """, mut l, pool)?
+        assert do_rows("SELECT count(*) FROM t1", mut l, pool)? == "1"
+        assert do_rows("SELECT id FROM \"MIXED\"", mut l, pool)? == "1"
+
+        // Inside BEGIN .. COMMIT: DO without EXCEPTION commits/rolls back with the transaction.
+        let _ = do_rows("BEGIN", mut l, pool)?
+        let _ = do_rows("DO $$$$ BEGIN INSERT INTO t1 VALUES (200); END $$$$", mut l, pool)?
+        let _ = do_rows("ROLLBACK", mut l, pool)?
+        assert do_rows("SELECT count(*) FROM t1 WHERE id = 200", mut l, pool)? == "0"
+
+        // Inside BEGIN .. COMMIT: DO with EXCEPTION anywhere is refused BEFORE anything runs.
+        let _ = do_rows("BEGIN", mut l, pool)?
+        assert do_err("DO $$$$ BEGIN INSERT INTO t1 VALUES (300); BEGIN NULL; EXCEPTION WHEN OTHERS THEN NULL; END; END $$$$", mut l, pool) is .Some(.Unsupported { .. })
+        let _ = do_rows("ROLLBACK", mut l, pool)?
+        assert do_rows("SELECT count(*) FROM t1 WHERE id = 300", mut l, pool)? == "0"
+
+        // Infinite loop without any query ends on time limit, and WHEN OTHERS does NOT catch timeout.
+        let t_err: Option<Error> = do_err(
+            "DO $$$$ BEGIN BEGIN LOOP NULL; END LOOP; EXCEPTION WHEN OTHERS THEN INSERT INTO t1 VALUES (999); END; END $$$$",
+            mut l, pool, Limits { time: 50 },
+        )
+        assert t_err is .Some(_)
+        assert do_rows("SELECT count(*) FROM t1 WHERE id = 999", mut l, pool)? == "0"
+
+        // Refused inside EXECUTE at runtime.
+        for bad_dyn in [
+            "DO $$$$ BEGIN EXECUTE 'BEGIN'; END $$$$",
+            "DO $$$$ BEGIN EXECUTE 'COMMIT'; END $$$$",
+            "DO $$$$ BEGIN EXECUTE 'ROLLBACK'; END $$$$",
+            "DO $$$$ BEGIN EXECUTE 'DO $$in$$ BEGIN NULL; END $$in$$'; END $$$$",
+            "DO $$$$ BEGIN EXECUTE 'EXECUTE IMMEDIATE ''SELECT 1'''; END $$$$",
+            "DO $$$$ BEGIN EXECUTE 'ATTACH '':memory:'' AS m'; END $$$$",
+            "DO $$$$ BEGIN EXECUTE 'USE other'; END $$$$",
+            "DO $$$$ BEGIN EXECUTE 'CREATE SECRET k (TYPE s3)'; END $$$$",
+        ] {
+            assert do_err(bad_dyn, mut l, pool) is .Some(_)
+        }
+
+        // describe_for_pg returns DO without running anything.
+        let meta: PgStatementMeta = describe_for_pg("DO $$$$ BEGIN INSERT INTO t1 VALUES (777); END $$$$", [], mut l, pool)?
+        assert meta.kind == .Utility { tag: "DO" } && meta.param_count == 0 && meta.columns.len() == 0
+        assert do_rows("SELECT count(*) FROM t1 WHERE id = 777", mut l, pool)? == "0"
+
+        // Access control: hidden table `secret_t` has identical SQLERRM to absent table `no_such_t`.
+        let _ = do_rows("CREATE TABLE secret_t (id INT)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE errs (tag VARCHAR, msg VARCHAR)", mut l, pool)?
+        let policy = auth.AccessPolicy {
+            enabled: true,
+            rules: [auth.AccessRule { subject: "alice", tables: ["iceberg.main.t1", "iceberg.main.errs"], rights: [.Select, .Insert, .Change, .Own] }],
+        }
+        l = l.with_access(policy)
+        l.bind_caller(.Some(access_user("alice", [])))
+
+        let _ = do_rows("""
+            DO $$$$ BEGIN
+                BEGIN PERFORM * FROM secret_t; EXCEPTION WHEN OTHERS THEN INSERT INTO errs VALUES ('hidden', SQLERRM); END;
+                BEGIN PERFORM * FROM no_such_t; EXCEPTION WHEN OTHERS THEN INSERT INTO errs VALUES ('absent', SQLERRM); END;
+            END $$$$;
+        """, mut l, pool)?
+        let h_msg: str = do_rows("SELECT msg FROM errs WHERE tag = 'hidden'", mut l, pool)?
+        let a_msg: str = do_rows("SELECT msg FROM errs WHERE tag = 'absent'", mut l, pool)?
+        assert h_msg.replace("secret_t", "<T>") == a_msg.replace("no_such_t", "<T>")
+
+        // Caller without query:mutate cannot run or describe DO.
+        let ro_user = auth.SecurityContext {
+            principal: auth.Principal { id: "local~ro", subject: "alice", provider_id: "local", kind: .Human, groups: [], auth_method: .LocalPassword },
+            grant: auth.ExecutionGrant { scopes: [auth.SCOPE_EXECUTE.clone()], admin: false },
+            binding_id: auth.derive_binding_id("local", "ro"),
+        }
+        l.bind_caller(.Some(ro_user))
+        assert do_err("DO $$$$ BEGIN NULL; END $$$$", mut l, pool) is .Some(.Forbidden { .. })
+        assert (try describe_for_pg("DO $$$$ BEGIN NULL; END $$$$", [], mut l, pool)) is .Err(.Forbidden { .. })
+        assert (try columns_of("DO $$$$ BEGIN NULL; END $$$$", [], mut l, pool)) is .Err(.Forbidden { .. })
+
+        // Read-only lake refuses DO even without auth.
+        l.clear_caller()
+        l.access.enabled = false
+        l.writes = false
+        assert do_err("DO $$$$ BEGIN NULL; END $$$$", mut l, pool) is .Some(.ReadOnly)
+    }
+}
+
+test "DO block review fixes: EXECUTE hides vars, notice memory cap, and IDENTIFIER with block vars" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let l: Lake = Lake.folder(new_dir())
+        defer l.close()
+
+        // 1. EXECUTE hides block variables and restores them on error / caught EXCEPTION / FOR body.
+        assert do_err("DO $$$$ DECLARE z INT := 5; r INT; BEGIN EXECUTE 'SELECT z' INTO r; END $$$$", mut l, pool) is .Some(_)
+        assert do_err("DO $$$$ DECLARE z INT := 5; BEGIN FOR r IN EXECUTE 'SELECT z' LOOP NULL; END LOOP; END $$$$", mut l, pool) is .Some(_)
+        let _ = do_rows("CREATE TABLE ev_log (k VARCHAR, v INT)", mut l, pool)?
+        let _ = do_rows("""
+            DO $$$$
+            DECLARE z INT := 5; r INT := 0;
+            BEGIN
+                BEGIN EXECUTE 'SELECT z' INTO r; EXCEPTION WHEN OTHERS THEN INSERT INTO ev_log VALUES ('h', z); END;
+                EXECUTE 'SELECT $$1 + 1' INTO STRICT r USING z;
+                INSERT INTO ev_log VALUES ('u', r);
+                FOR rec IN EXECUTE 'SELECT $$1 * 2 AS v' USING z LOOP
+                    INSERT INTO ev_log VALUES ('f', rec.v + z);
+                END LOOP;
+            END $$$$;
+        """, mut l, pool)?
+        assert do_rows("SELECT k, v FROM ev_log ORDER BY k", mut l, pool)? == "f,15;h,5;u,6"
+
+        // 2. Notice memory cap fails with uncatchable Error.Memory under a small memory limit.
+        let _ = do_rows("CREATE TABLE nm_sent (id INT)", mut l, pool)?
+        let mem_err: Option<Error> = do_err(
+            "DO $$$$ BEGIN BEGIN LOOP RAISE NOTICE '%', repeat('x', 1000); END LOOP; EXCEPTION WHEN OTHERS THEN INSERT INTO nm_sent VALUES (1); END; END $$$$",
+            mut l, pool, Limits { memory: 2_000_000 },
+        )
+        assert mem_err is .Some(.Memory { .. })
+        assert do_rows("SELECT count(*) FROM nm_sent", mut l, pool)? == "0"
+
+        // 3. IDENTIFIER(var) across FROM, INSERT, UPDATE, DELETE vs plain query_table(var) and ordinary `identifier` table.
+        let _ = do_rows("CREATE TABLE zz (id INT)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE tbl (id INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO tbl VALUES (99)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE identifier (a INT)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE id_res (k VARCHAR, v BIGINT)", mut l, pool)?
+        let _ = do_rows("""
+            DO $$$$
+            DECLARE tbl TEXT := 'zz'; n BIGINT := 0;
+            BEGIN
+                INSERT INTO IDENTIFIER(tbl) VALUES (9);
+                INSERT INTO IDENTIFIER(tbl) SELECT 10;
+                INSERT INTO identifier (tbl) VALUES (11);
+                SELECT count(*) INTO STRICT n FROM IDENTIFIER(tbl);
+                INSERT INTO id_res VALUES ('id', n);
+                SELECT id INTO STRICT n FROM query_table(tbl);
+                INSERT INTO id_res VALUES ('qt', n);
+                INSERT INTO identifier (a) VALUES (7);
+            END $$$$;
+        """, mut l, pool)?
+        assert do_rows("SELECT id FROM zz ORDER BY id", mut l, pool)? == "9;10;11"
+        assert do_rows("SELECT a FROM identifier", mut l, pool)? == "7"
+        assert do_rows("SELECT k, v FROM id_res ORDER BY k", mut l, pool)? == "id,3;qt,99"
+
+        // 4. Views & parsed_views cache: a view's text never sees block variables, and replacing a view inside DO invalidates cache.
+        let _ = do_rows("CREATE TABLE vt1 (x INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO vt1 VALUES (10)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE vt2 (x INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO vt2 VALUES (20)", mut l, pool)?
+        let _ = do_rows("CREATE VIEW v1 AS SELECT x FROM vt1", mut l, pool)?
+        let _ = do_rows("CREATE VIEW v2 AS SELECT x FROM vt2", mut l, pool)?
+        let _ = do_rows("CREATE TABLE vout (k VARCHAR, v INT)", mut l, pool)?
+
+        // Read v1 first inside DO (x := 999), then outside.
+        let _ = do_rows("DO $$$$ DECLARE x INT := 999; got INT; BEGIN SELECT x INTO STRICT got FROM v1; INSERT INTO vout VALUES ('v1_in', got); END $$$$", mut l, pool)?
+        assert l.parsed_views.len() >= 1
+        assert do_rows("SELECT x FROM v1", mut l, pool)? == "10"
+
+        // Read v2 first outside, then inside DO (x := 888).
+        assert do_rows("SELECT x FROM v2", mut l, pool)? == "20"
+        let _ = do_rows("DO $$$$ DECLARE x INT := 888; got INT; BEGIN SELECT x INTO STRICT got FROM v2; INSERT INTO vout VALUES ('v2_in', got); END $$$$", mut l, pool)?
+
+        // Replace v1 inside DO and verify both inner and outer reads see the new definition.
+        let _ = do_rows("DO $$$$ DECLARE x INT := 777; got INT; BEGIN CREATE OR REPLACE VIEW v1 AS SELECT x + 100 AS x FROM vt1; SELECT x INTO STRICT got FROM v1; INSERT INTO vout VALUES ('v1_rep', got); END $$$$", mut l, pool)?
+        assert do_rows("SELECT x FROM v1", mut l, pool)? == "110"
+        assert do_rows("SELECT k, v FROM vout ORDER BY k", mut l, pool)? == "v1_in,10;v1_rep,110;v2_in,20"
+
+        // View creation and stale view reads never see DO block variables.
+        assert do_err("DO $$$$ DECLARE only_var INT := 7; BEGIN CREATE OR REPLACE VIEW v_bad AS SELECT only_var; END $$$$", mut l, pool) is .Some(_)
+        assert do_err("DO $$$$ DECLARE only_var INT := 7; BEGIN CREATE OR REPLACE TEMP VIEW v_tbad AS SELECT only_var; END $$$$", mut l, pool) is .Some(_)
+        let _ = do_rows("CREATE TABLE vt_drop (id INT, dropped_c INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO vt_drop VALUES (1, 50)", mut l, pool)?
+        let _ = do_rows("CREATE VIEW v_stale AS SELECT dropped_c FROM vt_drop", mut l, pool)?
+        let _ = do_rows("ALTER TABLE vt_drop DROP COLUMN dropped_c", mut l, pool)?
+        assert do_err("DO $$$$ DECLARE dropped_c INT := 777; got INT; BEGIN SELECT dropped_c INTO got FROM v_stale; END $$$$", mut l, pool) is .Some(_)
+    }
+}

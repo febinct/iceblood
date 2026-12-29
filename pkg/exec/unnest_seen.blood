@@ -19,8 +19,9 @@ priv fn keeps_elements(s: Spread) -> bool { s.lists.len() == 1 && (s.lists[0].1 
 
 /// [[Worker.spread]] for such a list.
 @overflow(wrap)
-pub fn Worker.spread_known(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, k: u64, mut room: PairRoom, n: u64, end: u64) {
+pub fn Worker.spread_known(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, k: u64, mut room: PairRoom, n: u64, end: u64, mid: Option<view MidBatch> = .None) {
     let (r, by): (u64, Names) = (s.lists[0].0.to_u64(), s.lists[0].1)
+    let (pr, rr): (u64, u64) = (s.pair.to_u64(), s.row.to_u64())
     for _ in w.listed.len()..std.num.max(w.listed.len(), k + 1) { w.listed.push(Listed {}) }
     let seen: Listed = std.mem.replace<Listed>(mut w.listed[k], Listed {})
     if seen.from.len() == 0 { w.clear_spread(s, k) }
@@ -28,6 +29,9 @@ pub fn Worker.spread_known(mut w: Worker, cx: Context, halt: std.sync.Atomic<boo
     let lasting: u64 = match by { .Own(d) => w.own[d].stable(), .Scan(c) => names[c].stable(), _ => known_strings(w.own, cx.dicts, names, by) }
     let whole: Vec<u8> = []
     let (last, from, many): (Option<i64>, u64, u64) = (.None, 0, 0)
+    let pair: Vec<i64> = std.mem.replace<Vec<i64>>(mut w.regs[pr].vals, [])
+    let row: Vec<i64> = std.mem.replace<Vec<i64>>(mut w.regs[rr].vals, [])
+    let filled: u64 = 0
     for i in 0..n {
         if w.error is .Some(_) { break }
         if w.has_list(s.lists[0].0, by, i) {
@@ -39,12 +43,44 @@ pub fn Worker.spread_known(mut w: Worker, cx: Context, halt: std.sync.Atomic<boo
                     from = seen.from[id].to_u64() - 1
                     many = seen.many[id].to_u64()
                 } else {
-                    whole.clear()
-                    whole.push_bytes(string_of(w.own, cx.dicts, names, by, v))
-                    from = w.spreads[k][0].vals.len()
-                    if s.split.len() > 0 { many = w.spread_split(s, k, whole) } else {
-                        many = count_at(whole, 0)
-                        w.spread_list(s, k, 0, s.lists[0].2, whole, many)
+                    let raw: [u8] = string_of(w.own, cx.dicts, names, by, v)
+                    let raw_len: u64 = raw.len()
+                    if s.split.len() == 0 {
+                        many = count_at(raw, 0)
+                        if many > KEPT_ELEMENTS {
+                            if filled > 0 {
+                                w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, filled, end, mid)
+                                filled = 0
+                            }
+                            w.stream_known_list(cx, halt, b, names, x, s, k, mut room, mut pair, mut row, mut seen, i, many, end, mid)
+                            last = .None
+                            continue
+                        }
+                        from = w.spreads[k][0].vals.len()
+                        let off: u64 = 4
+                        if by is .Own(_) && raw_len <= SHORT_SPREAD_BYTES {
+                            whole.clear()
+                            whole.push_bytes(raw)
+                            w.spread_list_part(s, k, 0, s.lists[0].2, whole, mut off, many)
+                        } else {
+                            w.spread_list_slice(cx, names, s, k, 0, i, mut off, many)
+                        }
+                    } else {
+                        from = w.spreads[k][0].vals.len()
+                        let pos: u64 = 0
+                        if by is .Own(_) && raw_len <= SHORT_SPREAD_BYTES {
+                            whole.clear()
+                            whole.push_bytes(raw)
+                            many = w.spread_split_part(s, k, whole, mut pos, KEPT_ELEMENTS)
+                        } else {
+                            many = w.spread_split_slice(cx, names, s, k, by, id, mut pos, KEPT_ELEMENTS)
+                        }
+                        if pos <= raw_len {
+                            w.stream_known_split(cx, halt, b, names, x, s, k, by, id, i, from, many, pos, raw_len, filled, mut room, mut pair, mut row, mut seen, end, mid)
+                            filled = 0
+                            last = .None
+                            continue
+                        }
                     }
                     if s.place { for e in 0..many { w.spreads[k][1].add_one(.Some(e.to_i64() + 1)) } }
                     if id < lasting {
@@ -57,42 +93,218 @@ pub fn Worker.spread_known(mut w: Worker, cx: Context, halt: std.sync.Atomic<boo
                     }
                 }
             }
-            for e in from..from + many {
-                room.pair.push(i.to_i64())
-                room.row.push(e.to_i64())
-            }
-            if many == 0 && s.keep {
-                room.pair.push(i.to_i64())
-                room.row.push(-1)
+            if many == 0 {
+                if s.keep {
+                    pair[filled] = i.to_i64()
+                    row[filled] = -1
+                    filled += 1
+                    if filled == BATCH {
+                        w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, filled, end, mid)
+                        filled = 0
+                    }
+                }
+            } else if filled + many < BATCH {
+                fill_pair_slice(mut pair.slice_mut(filled, filled + many), mut row.slice_mut(filled, filled + many), i.to_i64(), from.to_i64())
+                filled += many
+            } else {
+                let done: u64 = 0
+                if filled > 0 {
+                    let take: u64 = BATCH - filled
+                    fill_pair_slice(mut pair.slice_mut(filled, BATCH), mut row.slice_mut(filled, BATCH), i.to_i64(), from.to_i64())
+                    w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, BATCH, end, mid)
+                    filled = 0
+                    done = take
+                }
+                if many - done >= BATCH && w.error is .None {
+                    let full: u64 = (many - done) / BATCH
+                    w.flush_known_full(cx, halt, b, names, x, s, mut room, mut pair, mut row, i.to_i64(), (from + done).to_i64(), full, end, mid)
+                    done += full * BATCH
+                }
+                let rest: u64 = many - done
+                if rest > 0 && w.error is .None {
+                    fill_pair_slice(mut pair.slice_mut(0, rest), mut row.slice_mut(0, rest), i.to_i64(), (from + done).to_i64())
+                    filled = rest
+                }
             }
         } else if s.keep {
-            room.pair.push(i.to_i64())
-            room.row.push(-1)
+            pair[filled] = i.to_i64()
+            row[filled] = -1
+            filled += 1
+            if filled == BATCH {
+                w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, filled, end, mid)
+                filled = 0
+            }
         }
-        if room.pair.len() < MAX_PAIRS && i + 1 < n { continue }
-        if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
-        w.pass_pairs(cx, halt, b, names, x, mut room, s.pair.to_u64(), s.row.to_u64(), end)
-        if w.spreads[k][0].vals.len() >= KEPT_ELEMENTS {
+        if w.spreads[k][0].vals.len() >= KEPT_ELEMENTS || (mid is .Some(_) && s.types[0].is_bytes() && w.spread_rows >= SPREAD_CHECK && w.spreads[k][0].vals.len() >= MAX_PAIRS) {
+            if filled > 0 {
+                w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, filled, end, mid)
+                filled = 0
+            }
             w.clear_spread(s, k)
             seen.from.clear()
             seen.many.clear()
             last = .None
+            if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
         }
     }
+    if filled > 0 && w.error is .None {
+        w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, filled, end, mid)
+    }
+    w.regs[pr].vals = move pair
+    w.regs[rr].vals = move row
     w.listed[k] = move seen
 }
 
-/// Adds the parts of `text` as elements. How many there are.
+@inline(always)
 @overflow(wrap)
-priv fn Worker.spread_split(mut w: Worker, s: Spread, k: u64, text: [u8]) -> u64 {
-    let (n, i): (u64, u64) = (0, 0)
-    let into: u64 = s.into[0]
-    while i <= text.len() {
-        let end: u64 = if s.split.len() == 1 { byte_place(text, i, s.split[0]) } else { find_bytes(text, s.split, i) ?? text.len() }
-        w.spreads[k][0].add_one(.Some(w.store_value(into, text[i..end])))
-        i = end + s.split.len()
-        n += 1
+priv fn fill_pair_slice(mut pair: [i64], mut row: [i64], p: i64, from: i64)
+    requires pair.len() == row.len()
+{
+    for e in 0..pair.len() {
+        pair[e] = p
+        row[e] = from + e.to_i64()
     }
+}
+
+/// Passes `count` pairs from `pair` / `row` to downstream instructions.
+@overflow(wrap)
+priv fn Worker.flush_known(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, mut room: PairRoom, mut pair: Vec<i64>, mut row: Vec<i64>, count: u64, end: u64, mid: Option<view MidBatch>) {
+    if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
+    if w.error is .Some(_) { return }
+    let (pr, rr): (u64, u64) = (s.pair.to_u64(), s.row.to_u64())
+    let live: view Vec<u32> = x.live
+    for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
+    std.mem.swap<Vec<i64>>(mut room.near, mut w.near)
+    std.mem.swap<Stretches>(mut room.stretches, mut w.stretches)
+    std.mem.swap<Vec<i64>>(mut pair, mut w.regs[pr].vals)
+    std.mem.swap<Vec<i64>>(mut row, mut w.regs[rr].vals)
+    w.regs[pr].reset()
+    w.regs[rr].reset()
+    w.pass_rows(cx, halt, b, names, x, room.saved, pr, end, count, mid)
+    std.mem.swap<Vec<i64>>(mut pair, mut w.regs[pr].vals)
+    std.mem.swap<Vec<i64>>(mut row, mut w.regs[rr].vals)
+    for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
+    std.mem.swap<Vec<i64>>(mut room.near, mut w.near)
+    std.mem.swap<Stretches>(mut room.stretches, mut w.stretches)
+    if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+}
+
+/// Passes `full` consecutive `BATCH`-sized chunks for one outer row `p`, swapping `x.live` once across all chunks.
+@overflow(wrap)
+priv fn Worker.flush_known_full(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, mut room: PairRoom, mut pair: Vec<i64>, mut row: Vec<i64>, p: i64, from: i64, full: u64, end: u64, mid: Option<view MidBatch>) {
+    let (pr, rr): (u64, u64) = (s.pair.to_u64(), s.row.to_u64())
+    let live: view Vec<u32> = x.live
+    for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
+    std.mem.swap<Vec<i64>>(mut room.near, mut w.near)
+    std.mem.swap<Stretches>(mut room.stretches, mut w.stretches)
+    for c in 0..full {
+        if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
+        if w.error is .Some(_) { break }
+        fill_pair_slice(mut pair.slice_mut(0, BATCH), mut row.slice_mut(0, BATCH), p, from + (c * BATCH).to_i64())
+        std.mem.swap<Vec<i64>>(mut pair, mut w.regs[pr].vals)
+        std.mem.swap<Vec<i64>>(mut row, mut w.regs[rr].vals)
+        w.regs[pr].reset()
+        w.regs[rr].reset()
+        w.pass_rows(cx, halt, b, names, x, room.saved, pr, end, BATCH, mid)
+        std.mem.swap<Vec<i64>>(mut pair, mut w.regs[pr].vals)
+        std.mem.swap<Vec<i64>>(mut row, mut w.regs[rr].vals)
+    }
+    for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
+    std.mem.swap<Vec<i64>>(mut room.near, mut w.near)
+    std.mem.swap<Stretches>(mut room.stretches, mut w.stretches)
+    if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+}
+
+/// Streams a single split text with more than `KEPT_ELEMENTS` parts in pieces without caching it in `seen`.
+@overflow(wrap)
+priv fn Worker.stream_known_split(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, k: u64, by: Names, id: u64, i: u64, from: u64, first_many: u64, first_pos: u64, text_len: u64, filled: u64, mut room: PairRoom, mut pair: Vec<i64>, mut row: Vec<i64>, mut seen: Listed, end: u64, mid: Option<view MidBatch>) {
+    if filled > 0 { w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, filled, end, mid) }
+    if s.place { for e in 0..first_many { w.spreads[k][1].add_one(.Some(e.to_i64() + 1)) } }
+    let done_first: u64 = 0
+    while done_first < first_many && w.error is .None {
+        let take: u64 = std.num.min(BATCH, first_many - done_first)
+        fill_pair_slice(mut pair.slice_mut(0, take), mut row.slice_mut(0, take), i.to_i64(), (from + done_first).to_i64())
+        w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, take, end, mid)
+        done_first += take
+    }
+    w.clear_spread(s, k)
+    seen.from.clear()
+    seen.many.clear()
+    if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+    let (pos, done): (u64, u64) = (first_pos, first_many)
+    while pos <= text_len && w.error is .None {
+        if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }); break }
+        let got: u64 = w.spread_split_slice(cx, names, s, k, by, id, mut pos, BATCH)
+        if s.place { for e in 0..got { w.spreads[k][1].add_one(.Some((done + e).to_i64() + 1)) } }
+        fill_pair_slice(mut pair.slice_mut(0, got), mut row.slice_mut(0, got), i.to_i64(), 0)
+        w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, got, end, mid)
+        w.clear_spread(s, k)
+        if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+        done += got
+    }
+}
+
+/// Streams a single list of `total > KEPT_ELEMENTS` elements in pieces of `BATCH`.
+@overflow(wrap)
+priv fn Worker.stream_known_list(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, k: u64, mut room: PairRoom, mut pair: Vec<i64>, mut row: Vec<i64>, mut seen: Listed, i: u64, total: u64, end: u64, mid: Option<view MidBatch>) {
+    w.clear_spread(s, k)
+    seen.from.clear()
+    seen.many.clear()
+    if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+    let off: u64 = 4
+    let done: u64 = 0
+    while done < total && w.error is .None {
+        if halt.load(.Relaxed) { return w.stop(.Scan { error: .Cancelled }) }
+        let take: u64 = std.num.min(BATCH, total - done)
+        w.spread_list_slice(cx, names, s, k, 0, i, mut off, take)
+        if s.place { for e in 0..take { w.spreads[k][1].add_one(.Some((done + e).to_i64() + 1)) } }
+        fill_pair_slice(mut pair.slice_mut(0, take), mut row.slice_mut(0, take), i.to_i64(), 0)
+        w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, take, end, mid)
+        w.clear_spread(s, k)
+        if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+        done += take
+    }
+}
+
+/// Adds up to `most` split parts of string `id` starting at byte offset `pos`, without copying the input text.
+@overflow(wrap)
+priv fn Worker.spread_split_slice(mut w: Worker, cx: Context, names: [parquet.StrTable], s: Spread, k: u64, by: Names, id: u64, mut pos: u64, most: u64) -> u64 {
+    match by {
+        .Own(d) => {
+            let src: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.gone())
+            let got: u64 = w.spread_split_part(s, k, src.at(id), mut pos, most)
+            w.own[d] = move src
+            got
+        }
+        .Shared(d) => w.spread_split_part(s, k, cx.dicts[d].at(id), mut pos, most),
+        .Scan(c) => w.spread_split_part(s, k, names[c].at(id), mut pos, most),
+        _ => 0,
+    }
+}
+
+/// Adds up to `most` parts of `text` starting at byte offset `pos` as elements. How many there were.
+@overflow(wrap)
+priv fn Worker.spread_split_part(mut w: Worker, s: Spread, k: u64, text: [u8], mut pos: u64, most: u64) -> u64 {
+    let (n, i): (u64, u64) = (0, pos)
+    let into: u64 = s.into[0]
+    let step: u64 = s.split.len()
+    if step == 1 {
+        let sep: u8 = s.split[0]
+        while i <= text.len() && n < most {
+            let end: u64 = byte_place(text, i, sep)
+            w.spreads[k][0].add_one(.Some(w.store_value(into, text[i..end])))
+            i = end + 1
+            n += 1
+        }
+    } else {
+        while i <= text.len() && n < most {
+            let end: u64 = find_bytes(text, s.split, i) ?? text.len()
+            w.spreads[k][0].add_one(.Some(w.store_value(into, text[i..end])))
+            i = end + step
+            n += 1
+        }
+    }
+    pos = i
     n
 }
 

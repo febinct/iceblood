@@ -19,6 +19,46 @@ pub struct Bounds {
     pub nulls: i64,
     /// Values that are NaN, which the bounds leave out, or -1 when unknown.
     pub nans: i64 = -1,
+    /// Whether `lo` is an actual value of the column (Parquet `is_min_value_exact`).
+    pub lo_exact: bool = false,
+    /// Whether `hi` is an actual value of the column (Parquet `is_max_value_exact`).
+    pub hi_exact: bool = false,
+}
+
+/// Combines a running text lower bound `(bytes, exact)` with one from another row group or file.
+/// The least bound is exact if any contributor that attains it is exact.
+pub fn merge_min_text(move cur: Option<(Vec<u8>, bool)>, val: [u8], exact: bool) -> Option<(Vec<u8>, bool)> {
+    let .Some((a, ax)) = move cur else { return .Some((val.to_vec(), exact)) }
+    match std.slice.cmp(val, a) {
+        .Less => .Some((val.to_vec(), exact)),
+        .Equal => .Some((move a, ax || exact)),
+        .Greater => .Some((move a, ax)),
+    }
+}
+
+/// Combines a running text upper bound `(bytes, exact)` with one from another row group or file.
+/// The greatest bound is exact if any contributor that attains it is exact.
+pub fn merge_max_text(move cur: Option<(Vec<u8>, bool)>, val: [u8], exact: bool) -> Option<(Vec<u8>, bool)> {
+    let .Some((z, zx)) = move cur else { return .Some((val.to_vec(), exact)) }
+    match std.slice.cmp(val, z) {
+        .Greater => .Some((val.to_vec(), exact)),
+        .Equal => .Some((move z, zx || exact)),
+        .Less => .Some((move z, zx)),
+    }
+}
+
+/// No file has as many rows or bytes as this. A count in metadata that is larger is taken for it, so that sums over many files
+/// fit in 64 bits, and a file with this many rows has a count that can't be true.
+pub const MOST_COUNTED: i64 = 70_368_744_177_664
+
+/// An encryption key carried by a file entry. Redacted in `Show` output.
+@derive(Eq)
+pub struct SecretKey {
+    pub bytes: Vec<u8> = [],
+}
+
+impl std.Show for SecretKey {
+    fn show(k: Self, mut s: str) { if k.bytes.len() > 0 { s.push("<REDACTED>") } }
 }
 
 /// A live file of a snapshot.
@@ -66,6 +106,14 @@ pub struct Entry {
     pub counted: bool = true,
     /// Iceberg `sort_order_id` (field 140), or `.None` when absent. `0` means unsorted.
     pub sort_order_id: Option<i32> = .None,
+    /// Exact Parquet Thrift footer length in bytes when recorded in metadata (e.g. DuckLake), or 0 if unknown.
+    pub footer_size: u64 = 0,
+    /// Whether its columns go by name even if it has field ids, which another table gave them.
+    pub by_name: bool = false,
+    /// Complete in-memory Parquet file bytes for small inlined data fragments, or empty for stored files.
+    pub inline: Vec<u8> = [],
+    /// AES-GCM key bytes (16 or 32 bytes) for Parquet Modular Encryption (`PARE`), or empty when unencrypted.
+    pub encryption_key: SecretKey = SecretKey {},
 }
 
 /// Forgets null counts that leave rows out. Iceberg's ORC writer counts a struct's fields only where the struct is there,
@@ -333,7 +381,7 @@ priv fn column_all_match(t: Table, e: Entry, p: Pred) -> bool {
     }
     let .Some(b) = bounds_of(e, p.field_id) else { return false }
     // Bounds leave nulls out, and those never match.
-    if b.nulls != 0 && !(b.nulls < 0 && src.required) { return false }
+    if b.nulls != 0 && !(b.nulls < 0 && src.never_null()) { return false }
     let (lo, hi) = b.ends(src.typ)
     all_match(p, lo, hi)
 }

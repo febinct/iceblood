@@ -16,6 +16,16 @@ pub struct Request {
     pub path: Vec<str>,
     pub query: Vec<(str, str)>,
     pub token: str,
+    /// The user and password of `Authorization: Basic`, and whether there was one.
+    pub basic: bool = false,
+    pub basic_user: str = "",
+    pub basic_pass: str = "",
+    /// Who the client is, as the server tells its engine. From others it says nothing.
+    pub principal_header: str = "",
+    /// Who it comes from, once that is known.
+    pub caller: Option<auth.SecurityContext> = .None,
+    /// The time zone that the session of a PostgreSQL client is in, or empty.
+    pub zone: str = "",
     /// Whether a web page of another site may have sent it: see [[Request.stray]].
     pub stray: bool,
     /// Whether a web page of another site sent it, by its `Origin`.
@@ -39,6 +49,8 @@ pub struct Request {
     pub parent: Option<trace.Remote> = .None,
     /// Whether the client will ask for the query's profile.
     pub profile: bool = false,
+    /// Whether the server asks its engine who else may have the answer.
+    pub alike: bool = false,
     /// A client that waits for a word before it sends the body.
     pub expects: bool,
     /// HTTP/1.0, which knows no chunks.
@@ -62,8 +74,8 @@ priv fn bad(what: str) -> BadRequest { BadRequest { status: 400, what: what.clon
 /// Reads the header with which the server tells an engine a [[Grant]].
 priv fn read_grant(value: str) -> Grant fails { BadRequest } {
     let xs: Vec<u64> = [std.text.parse_u64(x) catch { _ => fail bad("Iceblood-Grant isn't made of numbers") } for x in value.split(" ")]
-    if xs.len() != 5 || xs[1] == 0 { fail bad("Iceblood-Grant takes five numbers") }
-    Grant { cache: xs[0], running: xs[1], memory: xs[2], since: xs[3], trial: xs[4] }
+    if xs.len() != 7 || xs[1] == 0 { fail bad("Iceblood-Grant takes seven numbers") }
+    Grant { cache: xs[0], running: xs[1], memory: xs[2], since: xs[3], trial: xs[4], most: xs[5], own: xs[6] }
 }
 
 /// Parses a request head, or answers `.None` while it is incomplete.
@@ -106,7 +118,21 @@ pub fn parse_request(rx: [u8]) -> Option<Request> fails { BadRequest } {
         value = value.trim()
         let name: str = lower(std.bytes.to_str(line[0..colon]) catch { _ => fail bad("a header isn't UTF-8") })
         match name {
-            "authorization" => { if r.token.len() > 0 { fail twice("Authorization") }; if lower(value).starts_with("bearer ") { r.token = value[7..value.len()].trim() } }
+            "authorization" => {
+                if r.token.len() > 0 || r.basic { fail twice("Authorization") }
+                let lv: str = lower(value)
+                if lv.starts_with("bearer ") {
+                    r.token = value[7..value.len()].trim()
+                } else if lv.starts_with("basic ") {
+                    let b64: str = value[6..value.len()].trim()
+                    let raw: Vec<u8> = (try std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)).ok() ?? fail bad("Basic Authorization isn't valid base64")
+                    let pair: str = std.bytes.to_str(raw) catch { _ => fail bad("Basic Authorization isn't UTF-8") }
+                    let col: u64 = (try pair.find(":")).ok() ?? fail bad("Basic Authorization needs user:password")
+                    r.basic = true
+                    r.basic_user = pair[0..col].clone()
+                    r.basic_pass = pair[col + 1..pair.len()].clone()
+                }
+            }
             "host" => {
                 // Whoever looked at the first would not know which one counts here.
                 if host is .Some(_) { fail twice("Host") }
@@ -127,6 +153,7 @@ pub fn parse_request(rx: [u8]) -> Option<Request> fails { BadRequest } {
             "mcp-name" => { if r.mcp.name is .Some(_) { fail twice("Mcp-Name") }; r.mcp.name = .Some(value) }
             "iceblood-max-streams" => { r.max_streams = std.num.max(std.text.parse_u64(value) catch { _ => fail bad("Iceblood-Max-Streams isn't a number") }, 1) }
             "iceblood-grant" => { r.grant = .Some(read_grant(value)?) }
+            "iceblood-principal" => { r.principal_header = value }
             "iceblood-query-id" => {
                 if !is_id(value) { fail bad("Iceblood-Query-Id takes 1 to 64 letters, digits, - and _") }
                 r.query_id = value
@@ -137,6 +164,7 @@ pub fn parse_request(rx: [u8]) -> Option<Request> fails { BadRequest } {
                 r.transaction = value
             }
             "iceblood-sql-length" => { r.sql_len = .Some(std.text.parse_u64(value) catch { _ => fail bad("Iceblood-Sql-Length isn't a number") }) }
+            "iceblood-alike" => { r.alike = true }
             "iceblood-profile" => { r.profile = value != "0" && lower(value) != "false" }
             "traceparent" => { parent = value }
             // More than one is one list.
@@ -196,21 +224,7 @@ pub fn Request.param(r: Request, name: str) -> str {
 /// Undoes percent-encoding.
 priv fn decode(s: str) -> str fails { BadRequest } {
     if !s.contains("%") { return s.clone() }
-    let b: Vec<u8> = std.bytes.of_str(s)
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < b.len() {
-        if b[i] != '%' {
-            out.push(b[i])
-            i += 1
-            continue
-        }
-        if i + 2 >= b.len() { fail bad("a % in the address needs two digits") }
-        let .Some(h) = std.enc.hex_nibble(b[i + 1]) else { fail bad("a % in the address needs two digits") }
-        let .Some(l) = std.enc.hex_nibble(b[i + 2]) else { fail bad("a % in the address needs two digits") }
-        out.push(h * 16 + l)
-        i += 3
-    }
+    let out = std.enc.percent_decode_bytes(s) catch { _ => fail bad("a % in the address needs two digits") }
     std.bytes.to_str(out) catch { _ => fail bad("the address isn't UTF-8") }
 }
 
@@ -244,6 +258,6 @@ priv fn is_id(s: str) -> bool {
 }
 
 test "an engine reads what the server grants it" {
-    assert try { read_grant("4000 2 700 9 500")? } is .Ok(g) && g == Grant { cache: 4000, running: 2, memory: 700, since: 9, trial: 500 }
-    for x in ["", "4000", "4000 1", "4000 0 1 1 0", "x 1 1 1 1", "1 2 3 4", "1 2 3 4 5 6"] { assert try { read_grant(x)? } is .Err(_) }
+    assert try { read_grant("4000 2 700 9 500 800 600")? } is .Ok(g) && g == Grant { cache: 4000, running: 2, memory: 700, since: 9, trial: 500, most: 800, own: 600 }
+    for x in ["", "4000", "4000 1", "4000 0 1 1 0", "x 1 1 1 1", "1 2 3 4 5 6", "1 2 3 4 5 6 7 8"] { assert try { read_grant(x)? } is .Err(_) }
 }

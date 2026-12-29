@@ -36,9 +36,9 @@ priv struct Held {
     priv waiting: u64,
 }
 
-fn Ring.new() -> Ring { Ring { held: std.sync.Mutex.new<Held>(Held { keys: [], got_ns: 0, tried_ns: 0, waiting: 0 }), pokes: std.sync.Channel.unbounded<u64>() } }
+pub fn Ring.new() -> Ring { Ring { held: std.sync.Mutex.new<Held>(Held { keys: [], got_ns: 0, tried_ns: 0, waiting: 0 }), pokes: std.sync.Channel.unbounded<u64>() } }
 
-fn Ring.close(move r: Ring) {
+pub fn Ring.close(move r: Ring) {
     let Ring { held, pokes } = move r
     let _ = held.into_inner()
     pokes.release()
@@ -51,7 +51,14 @@ priv struct Caller {
     priv owner: str = "",
     /// Whether calls may change something, as far as the server lets anyone.
     priv writes: bool = true,
+    /// Where the request came from: see [[address_of]].
+    priv address: u64 = 0,
+    /// Who queries run for, if the engines are to know.
+    priv context: Option<auth.SecurityContext> = .None,
 }
+
+/// The client as the line knows it ([[Party]]): the user whom the token names, or else the machine.
+priv fn party_of(c: Caller) -> u64 { if c.owner.len() == 0 { c.address } else { std.hash.xxh64(std.bytes.of_str(c.owner), 0) } }
 
 /// Why a request isn't let in, as RFC 6750 has it.
 @derive(Eq, Show)
@@ -65,7 +72,7 @@ priv fn scopes(cfg: Config) -> Vec<str> { if cfg.max_transactions > 0 || cfg.boo
 priv fn too_narrow() -> Denied { Denied { status: 403, error: "insufficient_scope", why: "this changes something, which takes the scope $WRITE_SCOPE", scope: "$READ_SCOPE $WRITE_SCOPE" } }
 
 /// Finds out who sent `r`. `.None` is for a token whose key isn't known, or not yet.
-fn Site.caller(s: Site, r: Request) -> Option<Caller> needs { std.sys.Clock } fails { Denied } {
+priv fn Site.caller(s: Site, r: Request) -> Option<Caller> needs { std.sys.Clock } fails { Denied } {
     let own: bool = s.cfg.token.len() > 0 && std.crypto.ct_eq(std.bytes.of_str(r.token), std.bytes.of_str(s.cfg.token))
     if own || s.cfg.token.len() == 0 && s.cfg.issuer.len() == 0 { return .Some(Caller {}) }
     if r.token.len() == 0 { fail Denied { status: 401, error: "", why: "a token is needed", scope: every_scope(s.cfg) } }
@@ -89,7 +96,7 @@ priv fn not_valid(cfg: Config, why: str) -> Denied { Denied { status: 401, error
 priv fn every_scope(cfg: Config) -> str { std.text.join(scopes(cfg), " ") }
 
 /// [[Site.caller]], after a look for new keys if that is what it takes.
-fn Site.settled_caller(s: Site, r: Request) -> Caller needs { std.sys.Clock } fails { Denied } {
+pub fn Site.settled_caller(s: Site, r: Request) -> Caller needs { std.sys.Clock } fails { Denied } {
     if s.caller(r)? is .Some(c) { return c }
     let from: u64 = std.sys.Clock.now()
     // Anyone can send a token with a made-up key, so that doesn't make for more than a fetch now and then.
@@ -104,6 +111,19 @@ fn Site.settled_caller(s: Site, r: Request) -> Caller needs { std.sys.Clock } fa
         s.agent.ring.held.with(|mut h: Held| { h.waiting -= 1 })
     }
     s.caller(r)? ?? fail not_valid(s.cfg, "the token is signed with a key that ${s.cfg.issuer} doesn't have")
+}
+
+/// The client of `/mcp` that sent `r`, which [[admit]] has let in.
+pub fn Site.agent_caller(s: Site, r: Request) -> Caller needs { std.sys.Clock } fails { Denied } {
+    let .Some(ctx) = r.caller else { return s.settled_caller(r)? }
+    if !ctx.is_authenticated() { return Caller {} }
+    if ctx.principal.auth_method is .StaticToken { return Caller { context: .Some(ctx.clone()) } }
+    let writes: bool = ctx.has_scope(auth.SCOPE_MCP_WRITE)
+    if !writes && !ctx.has_scope(auth.SCOPE_MCP_READ) { fail Denied { status: 403, error: "insufficient_scope", why: "the token lacks the scope $READ_SCOPE", scope: READ_SCOPE.clone() } }
+    // Engines know only the scopes of the rest of the server.
+    let told: auth.SecurityContext = ctx.clone()
+    told.grant.scopes = if writes { [auth.SCOPE_EXECUTE, auth.SCOPE_MUTATE] } else { [auth.SCOPE_EXECUTE] }
+    Caller { owner: "ctx ${ctx.binding_id} ${ctx.client_id}", writes: writes, context: .Some(told) }
 }
 
 /// The header that says what a client lacks and where to get it.
@@ -143,7 +163,8 @@ priv fn is_safe_url(url: str) -> bool {
 
 /// Keeps the keys fresh until [[Ring.pokes]] closes. `complain` hears when that starts to fail.
 priv fn keep_keys(s: Site, complain: |str| -> ()) needs { std.sys.Clock, std.sys.Fs, objstore.Host } {
-    if s.cfg.issuer.len() == 0 { return }
+    // With other ways to sign in, `keep_all_keys` does this.
+    if s.cfg.issuer.len() == 0 || s.cfg.auth.has_auth() { return }
     let told: bool = false
     loop {
         let got: Result<Vec<oauth.Key>, oauth.BadDocument> = try fetch_keys(s.cfg)

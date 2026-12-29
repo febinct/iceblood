@@ -20,12 +20,13 @@ SELECT list_value(1, 2, 3);  -- [1, 2, 3]
 
 ### array_value
 
-`array_value(value T, ...) → T[]`
+`array_value(value T, ...) → T[N]`
 
-Same as `list_value`. In DuckDB, it creates an array of fixed size.
+Creates a fixed-length list of its `N` arguments.
 
 ```sql
-SELECT array_value(1, 2);  -- [1, 2]
+SELECT array_value(1, 2);          -- [1, 2]
+SELECT typeof(array_value(1, 2));  -- 'INTEGER[2]'
 ```
 
 ### range
@@ -33,7 +34,7 @@ SELECT array_value(1, 2);  -- [1, 2]
 `range([start BIGINT,] stop BIGINT [, step BIGINT]) → BIGINT[]`<br>
 `range(start TIMESTAMP, stop TIMESTAMP, step INTERVAL) → TIMESTAMP[]`
 
-List of numbers or times from `start` (0 by default) up to but not including `stop`. In `FROM`, it is a table with one column, `range`.
+List of numbers or times from `start` (0 by default) up to but not including `stop`. In `FROM`, it is a table with one column, `range`, where a step of 0 is an error unless a bound or step is `NULL`; as a scalar expression (and inside `FROM unnest(range(..))`), step 0 returns an empty list.
 
 ```sql
 SELECT range(5);          -- [0, 1, 2, 3, 4]
@@ -550,4 +551,4 @@ Distances and similarities of two vectors of numbers, computed as `DOUBLE`. They
 | `array_cosine_similarity(a, b)`, `list_cosine_similarity(a, b)` | FLOAT of two `FLOAT[]`, else DOUBLE | Cosine of the angle | `array_cosine_similarity([1, 0]::FLOAT[2], [2, 0]::FLOAT[2])` → `1.0` |
 | `array_inner_product(a, b)`, `array_dot_product(a, b)`, `list_inner_product(a, b)`, `list_dot_product(a, b)` | DOUBLE | Inner product | `list_inner_product([1, 2], [3, 4])` → `11.0` |
 | `array_negative_inner_product(a, b)`, `array_negative_dot_product(a, b)`, `list_negative_inner_product(a, b)`, `list_negative_dot_product(a, b)` | DOUBLE | Inner product times -1, for sorting in ascending order | `list_negative_inner_product([1, 2], [3, 4])` → `-11.0` |
-| `array_cross_product(a, b)` | DOUBLE[] | Cross product of three-dimensional vectors | `array_cross_product([1, 0, 0]::FLOAT[3], [0, 1, 0]::FLOAT[3])` → `[0.0, 0.0, 1.0]` |
+| `array_cross_product(a, b)` | FLOAT[3] of `FLOAT[]`/`FLOAT[3]`, else DOUBLE[3] | Cross product of three-dimensional vectors | `array_cross_product([1, 0, 0]::FLOAT[3], [0, 1, 0]::FLOAT[3])` → `[0.0, 0.0, 1.0]` |

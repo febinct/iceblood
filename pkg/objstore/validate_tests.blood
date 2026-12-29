@@ -160,3 +160,66 @@ test "the files of a pattern are remembered only if each has an ETag" {
         p.close()
     }
 }
+
+priv layer UnreadableNext: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path.ends_with("/v2.metadata.json") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "an unreadable successor cannot validate a cached version" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: str = "${std.sys.temp_dir()}/iceblood-stale-${std.Uuid.v4()?.text()}"
+        let url: str = "$d/metadata/v1.metadata.json"
+        let p: Pool = Pool.open(StoreConfig {}, 1)?
+        defer p.close()
+        p.put(hint_of(d), b"1".to_vec())?
+        p.put(url, b"{}".to_vec())?
+        let held: Vec<Assumption> = [.Hint { dir: d.clone(), hint: b"1".to_vec(), url: url.clone(), doc: b"{}".to_vec() }]
+        assert p.validate(held).0
+        provide { UnreadableNext } {
+            assert !p.validate(held).0 && p.stopped()
+            p.end_speculation()
+        }
+        std.sys.Fs.remove_tree(d)?
+        for at in ["s3://b/t", "https://example.test/t", "gs://b/t"] {
+            assert !is_absent(.Http { url: at.clone(), status: 403 }) && is_unseen(.Http { url: at.clone(), status: 403 })
+            assert !is_unseen(.Http { url: at.clone(), status: 503 })
+            assert is_absent(.Http { url: at.clone(), status: 404 })
+        }
+    }
+}
+
+test "local glob assumptions detect added, changed and removed files" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: str = "${std.sys.temp_dir()}/iceblood-glob-val-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(d)?
+        defer std.sys.Fs.remove_tree(d) ?? ()
+        let p: Pool = Pool.open(StoreConfig {}, 1)?
+        defer p.close()
+        std.sys.Fs.write("$d/a.parquet", b"one".to_vec())?
+        let pat: str = typed("$d/*.parquet")
+        let first: Vec<Found> = p.glob(pat)?
+        assert first.len() == 1
+        // Freshly written files get a freshness nonce so cached_sighting won't speculate on them.
+        assert !is_settled_tag(first[0].tag)
+        assert is_settled_tag("\"3-100-100-1-0-2\"")
+        // Simulate a settled tag match by checking unchanged size/url mismatch behavior and add/remove detection.
+        let held: Vec<Assumption> = [.Match { pattern: pat.clone(), files: first.clone() }]
+        // Fresh tag changes on next glob, so validation rejects and halts.
+        assert !p.validate(held).0 && p.stopped()
+        p.end_speculation()
+        // Adding a second file changes the listing count.
+        std.sys.Fs.write("$d/b.parquet", b"two".to_vec())?
+        let both: Vec<Found> = p.glob(pat)?
+        assert both.len() == 2
+        assert !p.validate([.Match { pattern: pat.clone(), files: first }]).0
+        p.end_speculation()
+        // Removing a file also fails validation.
+        std.sys.Fs.remove("$d/b.parquet")?
+        assert !p.validate([.Match { pattern: pat, files: both }]).0
+        p.end_speculation()
+    }
+}

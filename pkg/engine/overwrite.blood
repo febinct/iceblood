@@ -1,0 +1,220 @@
+/// `INSERT OVERWRITE`: atomically replaces the whole table (`static`) or the partitions receiving rows (`dynamic`) in one snapshot.
+namespace engine
+
+/// Whether the session's `iceberg_partition_overwrite_mode` is `dynamic`. The default is `static`.
+fn Lake.dynamic_overwrite(l: Lake) -> bool {
+    l.kept.options.any(|o: (str, str)| -> bool { o.0 == "iceberg_partition_overwrite_mode" && o.1 == "dynamic" })
+}
+
+/// Replaces rows of table `name` with the result of `query`, retrying from the new snapshot on concurrent commits.
+priv fn overwrite_rows(j: Job, name: Vec<str>, columns: Vec<str>, by_name: bool, query: Vec<sql.Query>, mut lake: Lake, pool: objstore.Pool, capture_new: bool = false, first: Option<ledger.Open> = .None, alias: str = "") -> Done
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let dynamic: bool = lake.dynamic_overwrite()
+    let since: u64 = std.sys.Clock.now()
+    let initial: Option<ledger.Open> = first.clone()
+    let k: u64 = 0
+    while k < AMEND_TRIES || ledger.in_time(since) {
+        k += 1
+        let d = Done {}
+        let opened: Option<ledger.Open> = std.mem.replace<Option<ledger.Open>>(mut initial, .None)
+        let done: Result<(), Error> = try overwrite_once(j, name, columns, by_name, query, dynamic, mut d, mut lake, pool, capture_new, opened, alias)
+        match done {
+            .Ok(_) => return d,
+            // A new snapshot would run the source again, including any native callbacks.
+            .Err(.Ledger { error: .Conflict { .. } }) if lake.turn is .None && !lake.write_callbacks => {
+                lake.note_loss(name)
+                ledger.wait_turn() catch { e => fail ledger_error(e) }
+            }
+            .Err(e) => fail e.clone(),
+        }
+    }
+    fail .Ledger { error: .Conflict { name: name.clone() } }
+}
+
+priv fn overwrite_once(j: Job, name: Vec<str>, columns: Vec<str>, by_name: bool, query: Vec<sql.Query>, dynamic: bool, mut d: Done, mut lake: Lake, pool: objstore.Pool, capture_new: bool, opened: Option<ledger.Open>, alias: str)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let o: ledger.Open = if opened is .Some(have) { have.clone() } else { open_rows(name, mut lake, pool)? }
+    if o.table.version < 2 { fail .Unsupported { what: "changing the rows of a table of format version 1; ALTER TABLE .. SET ('format-version' = '2') makes that possible" } }
+    let had_snap: bool = ledger.snapshot_id(o) is .Some(_)
+    let live: ledger.Contents = if had_snap { ledger.contents(o, pool) catch { e => fail ledger_error(e) } } else { ledger.Contents {} }
+    let spec_id: i32 = o.spec_id()
+    if dynamic && live.data.any(|h: ledger.Held| -> bool { h.spec != spec_id }) {
+        fail said("dynamic INSERT OVERWRITE cannot replace partitions while the table has live data files from an older partition spec: run CALL rewrite_data_files('${plain_name(o.name)}', options => map('rewrite-all', 'true')) first")
+    }
+    let f: Filling = filling(o, columns, by_name, mut lake, pool)?
+    let fields: Vec<tabular.Field> = f.fields.clone()
+    let p: Prepared = prepare_fill(j, name, move f, query, mut lake, pool, .Some(o.clone()), alias)?
+    if j.returning.len() == 0 && !capture_new {
+        let shape: Layout = layout_of(o)?
+        shape.sorted = filed_order(p.statement, fields.len())
+        shape.follow_table(o, fields)?
+        let k: FileSink = FileSink.new(shape, fields, Picked {})?
+        k.fit(j)
+        let ran: Result<u64, Error> = try pour_into(j, o, p, fields, mut k, pool)
+        if ran is .Err(e) { k.undo(pool); fail e.clone() }
+        let (added, unsent) = k.finish_unsent(pool) catch { e => { k.undo(pool); fail e } }
+        let n: u64 = ran.ok() ?? 0
+        let work: Option<ledger.Work> = overwrite_work(o, live, dynamic, move added) catch { e => { k.undo(pool); fail e } }
+        if work is .Some(w) { commit_overwrite(j, mut o, move w, move unsent, !had_snap, mut lake, pool)? }
+        if n > 0 { follow_open(j, o, .Enough, mut lake, pool) }
+        d.count = n
+        return
+    }
+    let a: Answer = j.run(p, pool)?
+    d.count = a.rows()
+    if capture_new { d.new_sheet = .Some(sheet_from_answer(a, 0, fields.len(), .None)) }
+    let written: Result<(), Error> = try {
+        let added: Vec<iceberg.FileRecord> = if d.count > 0 { write_rows(a, Picked {}, fields, o, pool, j.limits.scan.workers)? } else { [] }
+        let urls: Vec<str> = [x.url.clone() for x in added]
+        let work: Option<ledger.Work> = overwrite_work(o, live, dynamic, move added) catch { e => {
+            if urls.len() > 0 { pool.remove_all(urls) ?? () }
+            fail e
+        } }
+        if work is .Some(w) { commit_overwrite(j, mut o, move w, [], !had_snap, mut lake, pool)? }
+        if d.count > 0 { follow_open(j, o, .Enough, mut lake, pool) }
+    }
+    if written is .Err(e) { a.close(); fail e.clone() }
+    if j.returning.len() > 0 { d.rows.push(a.from(fields.len())) } else { a.close() }
+}
+
+/// Commits overwrite work `w` on `o` and checks PRIMARY KEY / UNIQUE constraints on the post-overwrite snapshot.
+priv fn commit_overwrite(j: Job, mut o: ledger.Open, move w: ledger.Work, move unsent: Vec<(str, Vec<u8>)>, was_empty: bool, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let check_keys: bool = w.added.len() > 0 && o.table.rules.any(is_key)
+    let new: Vec<str> = if !check_keys || w.all || was_empty { [] } else { [f.url.clone() for f in w.added] }
+    commit_files(mut o, w, move unsent, mut lake, pool)?
+    if check_keys { keys_differ(j, o, new, mut lake, pool)? }
+    // A replacement can remove referenced keys even when its input is empty.
+    check_foreign_keys(j, o, false, mut lake, pool)?
+}
+
+/// Makes the tables among `tables` that are `o`, called `name`, those of the snapshot that is replaced.
+priv fn pin_reads(mut tables: Vec<TableInfo>, name: Vec<str>, o: ledger.Open, lake: Lake) {
+    let target_key: str = lake.key(name)
+    let suffixed: bool = by_suffix(name) is .Some(_)
+    for i in 0..tables.len() {
+        if tables[i].held.len() > 0 || tables[i].view.len() > 0 || tables[i].path.len() == 0 || tables[i].path[0].starts_with("\0") { continue }
+        let same: bool = tables[i].path == name || (!suffixed && by_suffix(tables[i].path) is .None && lake.key(tables[i].path) == target_key)
+        if same { tables[i].table = o.table.clone() }
+    }
+}
+
+/// Builds the commit `Work` for `INSERT OVERWRITE`, or `.None` when nothing is added or removed.
+priv fn overwrite_work(o: ledger.Open, live: ledger.Contents, dynamic: bool, move added: Vec<iceberg.FileRecord>) -> Option<ledger.Work> fails { Error } {
+    let spec_id: i32 = o.spec_id()
+    if !dynamic {
+        if added.len() == 0 && live.data.len() == 0 && live.deletes.len() == 0 { return .None }
+        return .Some(ledger.Work { operation: "overwrite", added: move added, spec_id: spec_id, all: true, pinned: true })
+    }
+    if added.len() == 0 { return .None }
+    let .Some(spec) = o.table.spec(spec_id) else { fail .Unsupported { what: "a table without its partition spec" } }
+    if spec.is_wide() {
+        return .Some(ledger.Work { operation: "overwrite", added: move added, spec_id: spec_id, all: true, pinned: true })
+    }
+    let cols: Vec<(tabular.Type, tabular.Transform)> = partition_cols(o.table, spec)
+    if live.data.any(|h: ledger.Held| -> bool { leaves_out(cols, h.file.partition) }) {
+        fail said("dynamic INSERT OVERWRITE cannot tell which partitions to replace, as a manifest leaves out partition values: run CALL rewrite_data_files('${plain_name(o.name)}', options => map('rewrite-all', 'true')) first")
+    }
+    let touched: Map<str, bool> = Map.new()
+    for f in added { touched.insert(partition_key_of(cols, f.partition), true) }
+    let (replaced, kept): (Vec<ledger.Held>, Vec<ledger.Held>) = ([], [])
+    let (replaced_urls, kept_urls): (Map<str, bool>, Map<str, bool>) = (Map.new(), Map.new())
+    for h in live.data {
+        if touched.contains(partition_key_of(cols, h.file.partition)) {
+            replaced_urls.insert(h.file.url.clone(), true)
+            replaced.push(h.clone())
+        } else {
+            kept_urls.insert(h.file.url.clone(), true)
+            kept.push(h.clone())
+        }
+    }
+    for h in replaced {
+        if kept_urls.contains(h.file.url) { fail twice_listed("overwriting one partition of a data file that the table lists in two partitions") }
+    }
+    let removed: Vec<str> = [ledger.removal_name(h.file) for h in replaced]
+    let wide: Vec<i32> = o.wide_specs()
+    for d in live.deletes {
+        if delete_only_replaced(d, spec_id, cols, touched, replaced, kept, replaced_urls, kept_urls, wide) {
+            removed.push(ledger.removal_name(d.file))
+        }
+    }
+    removed.sort()
+    removed.dedup()
+    .Some(ledger.Work { operation: "overwrite", added: move added, spec_id: spec_id, removed: move removed, pinned: true })
+}
+
+/// Whether delete file `d` only applies to data files being replaced by a dynamic overwrite.
+priv fn delete_only_replaced(
+    d: ledger.Held,
+    spec_id: i32,
+    cols: Vec<(tabular.Type, tabular.Transform)>,
+    touched: Map<str, bool>,
+    replaced: Vec<ledger.Held>,
+    kept: Vec<ledger.Held>,
+    replaced_urls: Map<str, bool>,
+    kept_urls: Map<str, bool>,
+    wide: Vec<i32>,
+) -> bool {
+    if d.file.referenced is .Some(u) { return replaced_urls.contains(u) && !kept_urls.contains(u) }
+    if d.file.content == .EqualityDeletes && wide.contains(d.spec) {
+        let dq: i64 = d.file.seq ?? 0
+        if kept.any(|f: ledger.Held| -> bool { (f.file.seq ?? 0) < dq }) { return false }
+        return replaced.any(|f: ledger.Held| -> bool { (f.file.seq ?? 0) < dq })
+    }
+    if d.spec != spec_id { return false }
+    touched.contains(partition_key_of(cols, d.file.partition))
+}
+
+/// Partition value types and transforms of `spec` in `t`.
+priv fn partition_cols(t: tabular.Table, spec: tabular.PartSpec) -> Vec<(tabular.Type, tabular.Transform)> {
+    let out: Vec<(tabular.Type, tabular.Transform)> = []
+    for p in spec.fields {
+        let src: tabular.Type = match t.field_by_id(p.source_id) { .Some(f) => f.typ, .None => .Int }
+        out.push((tabular.parted_type(p.transform, src), p.transform))
+    }
+    out
+}
+
+/// Whether `part`, the partition of a file, lacks a value that may be anything, so that no partition can be said to be its own.
+priv fn leaves_out(cols: Vec<(tabular.Type, tabular.Transform)>, part: Vec<tabular.Datum>) -> bool {
+    for i in 0..cols.len() { if cols[i].1 != .Void && (i >= part.len() || part[i] == .Unsaid) { return true } }
+    false
+}
+
+/// Canonical, collision-free key for a partition tuple under `cols`.
+priv fn partition_key_of(cols: Vec<(tabular.Type, tabular.Transform)>, part: Vec<tabular.Datum>) -> str {
+    let out: Vec<str> = []
+    for i in 0..cols.len() {
+        let d: tabular.Datum = if i < part.len() { part[i].clone() } else { .Null }
+        out.push(datum_key(cols[i].0, cols[i].1, d))
+    }
+    std.text.join(out, "|")
+}
+
+/// Canonical key for a single partition datum: null == null, floats by IEEE 754 bits with all NaNs equal, decimals by 16-byte value.
+priv fn datum_key(t: tabular.Type, tr: tabular.Transform, d: tabular.Datum) -> str {
+    if tr == .Void || d == .Null { return "N" }
+    if d == .Unsaid { return "U" }
+    match t {
+        .Float | .Double => {
+            let bits: i64 = match d {
+                .Raw(b) => tabular.real_bits(b) ?? 0,
+                .Int(x) => x,
+                _ => 0,
+            }
+            let canon: i64 = if tabular.real_key(bits) == tabular.NAN_KEY { 0x7ff8_0000_0000_0000 } else { bits }
+            "F:${canon.to_u64()}"
+        }
+        .Decimal { .. } => "D:${std.enc.hex_str(tabular.wide_of(d))}"
+        .Bool => if d is .Int(x) && x != 0 { "B:1" } else { "B:0" }
+        _ => match d {
+            .Int(x) => "I:$x",
+            .Text(b) | .Raw(b) => "X:${std.enc.hex_str(b)}",
+            .Null => "N",
+            .Unsaid => "U",
+        },
+    }
+}

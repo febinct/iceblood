@@ -58,7 +58,7 @@ priv fn validate_trigger(j: Job, make: sql.CreateTrigger, o: ledger.Open, mut la
     }
     // Its tables and columns have to be there, or else no statement could change the table any more. To know that, the table is as good
     // as its changed rows.
-    let seen: Vec<(str, TableInfo)> = [(n.clone(), TableInfo { path: [n.clone()], table: o.table.clone() }) for n in [CHANGED_ROWS.clone(), make.old_table.clone(), make.new_table.clone()] if n.len() > 0]
+    let seen: Vec<(str, TableInfo)> = [(n.clone(), TableInfo { path: [n.clone()], table: o.table.clone(), origin: .Temp }) for n in [CHANGED_ROWS.clone(), make.old_table.clone(), make.new_table.clone()] if n.len() > 0]
     let each: Option<str> = if make.for_each == .Statement { .None } else if make.event == .Delete { .Some("old") } else { .Some("new") }
     let home: str = lake.source_of(make.table)
     in_trigger(j, make.name, make.action_sql, each, home, move seen, true, mut lake, pool)?
@@ -120,6 +120,9 @@ priv fn change_rows_with_triggers(j: Job, s: sql.Statement, upserted: bool, mut 
     for tr in o.table.triggers {
         let known: bool = (tr.timing == "BEFORE" || tr.timing == "AFTER") && (tr.event == "INSERT" || tr.event == "UPDATE" || tr.event == "DELETE") && (tr.for_each == "ROW" || tr.for_each == "STATEMENT")
         if !known { fail said("this version can't read trigger ${tr.name} of table ${plain_name(o.name)}, so it doesn't change the table") }
+    }
+    if s is .Insert { overwrite: true, .. } && o.table.triggers.any(|tr: tabular.Trigger| -> bool { tr.event == "DELETE" }) {
+        fail .Unsupported { what: "INSERT OVERWRITE on tables with DELETE triggers" }
     }
     if event == "MERGE" {
         if !upserted { fail .Unsupported { what: "MERGE INTO on tables with triggers" } }
@@ -216,17 +219,17 @@ priv fn for_changed(s: sql.Statement, row: str, mut lake: Lake, pool: objstore.P
     let rows = sql.TableRef.Table { path: [CHANGED_ROWS.clone()], alias: row.clone(), columns: [], at: 0 }
     match s {
         .Change { with, of, .. } => match of {
-            .Insert { name, columns, by_name, query, alias, conflict } if query.len() > 0 => {
+            .Insert { name, columns, by_name, query, alias, conflict, overwrite } if query.len() > 0 => {
                 // The queries of WITH may name the row too.
                 let q: sql.Query = query[0].clone()
                 let all: Vec<sql.Cte> = with.clone()
                 all.append_cloned(q.with)
                 q.with = move all
-                for_changed(.Insert { name: name.clone(), columns: columns.clone(), by_name: by_name, query: [move q], alias: alias.clone(), conflict: conflict.clone() }, row, mut lake, pool)?
+                for_changed(.Insert { name: name.clone(), columns: columns.clone(), by_name: by_name, query: [move q], alias: alias.clone(), conflict: conflict.clone(), overwrite: overwrite }, row, mut lake, pool)?
             }
             _ => if with.len() == 0 { for_changed(of, row, mut lake, pool)? } else { fail .Unsupported { what: "WITH before a DELETE in FOR EACH ROW triggers" } },
         },
-        .Insert { name, columns, by_name, query, alias, conflict } => {
+        .Insert { name, columns, by_name, query, alias, conflict, overwrite } => {
             if conflict.len() > 0 { fail .Unsupported { what: "ON CONFLICT in FOR EACH ROW triggers" } }
             if query.len() == 0 { fail .Unsupported { what: "DEFAULT VALUES in FOR EACH ROW triggers" } }
             if query[0].body is .Values { rows: given } && given.any(|r: Vec<sql.Expr>| -> bool { r.any(|e: sql.Expr| -> bool { is_default(e) }) }) {
@@ -234,7 +237,7 @@ priv fn for_changed(s: sql.Statement, row: str, mut lake: Lake, pool: objstore.P
             }
             let made: sql.Expr = .Star { table: MADE_ROWS.clone(), drop: [], swap: [], rename: [] }
             let q: sql.Query = sql.select_from([sql.SelectItem { expr: move made, alias: "", text: "*" }], [move rows, derived(query[0], MADE_ROWS)], [])
-            .Insert { name: name.clone(), columns: columns.clone(), by_name: by_name, query: [move q], alias: alias.clone(), conflict: [] }
+            .Insert { name: name.clone(), columns: columns.clone(), by_name: by_name, query: [move q], alias: alias.clone(), conflict: [], overwrite: overwrite }
         }
         .Delete { name, alias, using, filter } => {
             let every: Vec<sql.TableRef> = using.clone()
@@ -259,7 +262,35 @@ priv fn open_spelled(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> led
 priv fn fire_trigger(j: Job, tr: tabular.Trigger, move trans: Vec<(str, TableInfo)>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let each: Option<str> = if tr.for_each != "ROW" { .None } else if tr.event == "DELETE" { .Some("old") } else { .Some("new") }
     let home: str = lake.trigger_home.clone()
-    in_trigger(j, tr.name, tr.action_sql, each, home, move trans, false, mut lake, pool)?
+    in_trigger(j, tr.name, tr.action_sql, each, home, move trans, false, mut lake, pool) catch { e => fail trigger_error(e, tr, home, lake, pool) }
+}
+
+/// What the caller hears of `e`, which stopped trigger `tr`. The caller didn't write the trigger's statement.
+@inline(never)
+priv fn trigger_error(e: Error, tr: tabular.Trigger, home: str, lake: Lake, pool: objstore.Pool) -> Error needs { std.sys.Fs } {
+    if home == "temp" || is_uncatchable(e, pool) || sees_statement(lake, tr, .None) { return e.clone() }
+    .Forbidden { what: "a trigger that this statement fires needs a right that the caller doesn't have" }
+}
+
+/// Whether the caller has a right on every relation that the statement of `tr` names. `of` is the database and the schema of the trigger's
+/// table, if names without a schema are to be looked for there too. What can't be told counts as no.
+priv fn sees_statement(lake: Lake, tr: tabular.Trigger, of: Option<(str, str)>) -> bool needs { std.sys.Fs } {
+    if lake.is_access_admin() { return true }
+    // Functions that take the name of a relation as a text.
+    let small: str = std.text.lower(tr.action_sql)
+    for word in ["nextval", "currval", "setval", "regclass", "_privilege"] { if small.contains(word) { return false } }
+    let (s, _) = sql.parse_statement(tr.action_sql) catch { sql.SyntaxError { .. } => return false }
+    let known: Vec<str> = [std.text.lower(n) for n in [tr.old_table.clone(), tr.new_table.clone()] if n.len() > 0]
+    let .Some(names) = names_in_change(s, known) else { return false }
+    if names.calls.any(|c: sql.TableRef| -> bool { !(c is .Function { name: "range" | "generate_series", .. }) }) { return false }
+    let paths: Vec<Vec<str>> = names.paths.clone()
+    for t in names.past { if t is .Past { path, .. } { paths.push(path.clone()) } }
+    for path in paths {
+        if lake.temp_table(path) is .Some(_) || lake.temp_view(path) is .Some(_) { continue }
+        if !can_see_table(lake, path) { return false }
+        if path.len() == 1 && of is .Some((db, space)) && !can_see_relation(lake, db, space, path[0]) { return false }
+    }
+    true
 }
 
 /// Runs `text`, the statement of trigger `name`, or only looks if it could with `dry`. It sees `trans`, and `each` is what it calls the
@@ -279,13 +310,14 @@ priv fn in_trigger(j: Job, name: str, text: str, each: Option<str>, home: str, m
         lake.trigger_home = move was
         lake.transitions = move before
     }
-    let filled: sql.Statement = lake.fill_in(s, text, [], j.limits)?
+    let filled: sql.Statement = lake.filled(s, text, [], j.limits, pool)?
     if each is .Some(row) { filled = for_changed(filled, row, mut lake, pool)? }
     if !dry {
         let a: Answer = run_parsed(filled, text, [], mut lake, pool, j.limits)?
         a.close()
         return
     }
+    check_write_access(lake, filled)?
     if name_changed(filled) is .Some(target) { let _ = open_spelled(target, mut lake, pool)? }
     let k = Job { text: text.clone(), known: [], limits: j.limits.clone(), zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone() }
     match filled {
@@ -299,7 +331,7 @@ priv fn in_trigger(j: Job, name: str, text: str, each: Option<str>, home: str, m
 }
 
 /// Which database table `name` is in.
-fn Lake.source_of(l: Lake, name: Vec<str>) -> str {
+pub fn Lake.source_of(l: Lake, name: Vec<str>) -> str {
     if l.is_temp_place(name) || l.temp_table(name) is .Some(_) || l.temp_view(name) is .Some(_) || l.is_step_table(name) { return "temp" }
     if is_place(name) { return "place ${name[0]}" }
     if l.mounted(name) is .Some((k, _)) { return "mount $k" }
@@ -363,7 +395,7 @@ priv fn transition_table(alias: str, table: tabular.Table, move sheet: Sheet) ->
         collations: table.collations.clone(),
         generated: table.generated.clone(),
     }
-    TableInfo { path: [alias.clone()], table: move t, held: [move sheet] }
+    TableInfo { path: [alias.clone()], table: move t, held: [move sheet], origin: .Temp }
 }
 
 /// Resolves active transition table aliases from `todo` into `out` (shadowing base/temp tables).
@@ -400,7 +432,8 @@ priv fn trigger_rows(mut lake: Lake, pool: objstore.Pool) -> Listing needs { std
             }
             continue
         }
-        if lake.mounted(names[i]) is .Some(_) { continue }
+        // One table that the caller may not read would leave the list empty.
+        if lake.mounted(names[i]) is .Some(_) || !has_table_right(lake, names[i], .Select) { continue }
         open_paths.push(names[i].clone())
         rel_idx.push(i)
     }
@@ -412,6 +445,7 @@ priv fn trigger_rows(mut lake: Lake, pool: objstore.Pool) -> Listing needs { std
         for m in 0..opened.len() { if opened[m].path == open_paths[k] { found = .Some(m); break } }
         let .Some(m) = found else { continue }
         let space_path: str = if r.space.len() == 0 { "main" } else { r.space.clone() }
+        let temp: bool = r.kind == "LOCAL TEMPORARY"
         for tr in opened[m].table.triggers {
             rows.push([
                 word(r.db),
@@ -423,8 +457,8 @@ priv fn trigger_rows(mut lake: Lake, pool: objstore.Pool) -> Listing needs { std
                 word(tr.event),
                 word(std.text.join(tr.columns, "\u{1f}")),
                 word(tr.for_each),
-                .Bool(r.kind == "LOCAL TEMPORARY"),
-                word(trigger_text(tr, r.name)),
+                .Bool(temp),
+                if temp || sees_statement(lake, tr, .Some((r.db.clone(), r.space.clone()))) { word(trigger_text(tr, r.name)) } else { sql.Expr.Null },
             ])
         }
     }

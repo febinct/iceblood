@@ -7,6 +7,8 @@ priv const USAGE: str = "usage: iceblood [options]               (an interactive
        iceblood notebook [FILE]       (a window with cells of SQL and Markdown, kept in a .sql file)
        iceblood tables [NAMESPACE]
        iceblood serve [options]       (`iceblood serve --help` lists them)
+       iceblood login [options]       (Browser SSO sign-in for an iceblood server; `iceblood login --help` lists them)
+       iceblood auth <cmd> [options]  (SCRAM password hashing and ES256 key generation; `iceblood auth --help`)
        iceblood mcp [options]         (tools for AI models over standard input and output; `iceblood mcp --help` lists them)
        iceblood fetch URL [KB]
        iceblood pipe [options]        (a session over standard input and output, for programs; docs/pipe.md has the format)
@@ -91,68 +93,79 @@ priv struct Args {
 
 priv struct BadArg { msg: str }
 
-priv fn number(xs: Vec<str>, i: u64, flag: str) -> u64 fails { BadArg } {
-    if i >= xs.len() { fail BadArg { msg: "$flag needs a number" } }
-    std.text.parse_u64(xs[i]) catch { _ => fail BadArg { msg: "$flag needs a number" } }
+/// Command-line values before the machine supplies the memory and worker limits.
+/// A dash-prefixed file name is still a value. Only options in their own right can ask for help.
+@derive(cli.Command)
+priv struct Options {
+    @cli.Command(positional: true, allow_hyphen_values: true) pub words: Vec<str>,
+    @cli.Command(long: "extension") pub extensions: Vec<str>,
+    @cli.Command(last_wins: true) pub file: str = "",
+    @cli.Command(last_wins: true, long: "namespace") pub space: str = "",
+    @cli.Command(last_wins: true) pub folder: str = "",
+    @cli.Command(last_wins: true) pub init: str = "",
+    pub no_init: bool,
+    @cli.Command(alias: "-safe") pub safe_mode: bool,
+    @cli.Command(last_wins: true) pub mode: Option<str>,
+    pub explain: bool,
+    // Clients report the command's wording for a bad worker count.
+    @cli.Command(last_wins: true) pub workers: Option<str>,
+    @cli.Command(last_wins: true, prescan: true) pub memory: Option<u64>,
+    @cli.Command(last_wins: true) pub temp: Option<str>,
+    pub stats: bool,
+    pub profile: bool,
+    @cli.Command(last_wins: true) pub profile_output: str = "",
+    @cli.Command(last_wins: true) pub repeat: u64 = 1,
+    pub cold: bool,
+    @cli.Command(last_wins: true) pub fetch_memory: Option<u64>,
+    @cli.Command(last_wins: true) pub cache_memory: Option<u64>,
+    @cli.Command(last_wins: true) pub disk_cache: str = "",
+    @cli.Command(last_wins: true) pub disk_cache_size: Option<u64>,
+    @cli.Command(last_wins: true) pub payload: Option<str>,
+    pub no_page_index: bool,
+    pub verify_files: bool,
+    @cli.Command(delimiter: ",") pub without: Vec<str>,
+    @cli.Command(hidden: true) pub engine: bool,
 }
 
-priv fn word(xs: Vec<str>, i: u64, flag: str) -> str fails { BadArg } {
-    if i >= xs.len() { fail BadArg { msg: "$flag needs a value" } }
-    xs[i].clone()
+priv fn options(xs: Vec<str>) -> Options fails { cli.Usage } {
+    cli.parse_versioned<Options>("iceblood", version.text(), xs)?
 }
 
-priv fn parse(xs: Vec<str>) -> Args needs { objstore.Machine, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { BadArg } {
-    let a = Args {
-        words: [], file: "", start: engine.Start {}, opt: scan.ScanOptions {}, memory: .None, cache: .None, machine: objstore.machine_memory(), disk: "", disk_bytes: objstore.DISK_BYTES, temp: std.sys.temp_dir(),
-        repeat: 1, explain: false, stats: false, cold: false, profile: false, profile_path: "",
+priv fn workers_given(o: Options) -> Option<u64> fails { BadArg } {
+    let .Some(text) = o.workers else { return .None }
+    let .Some(n) = (try std.text.parse_u64(text)).ok() else { fail BadArg { msg: "--workers needs a number" } }
+    .Some(std.num.max(n, 1))
+}
+
+priv fn scan_options(o: Options) -> scan.ScanOptions fails { BadArg } {
+    let opt = scan.ScanOptions { verify: o.verify_files, page_index: !o.no_page_index }
+    if o.fetch_memory is .Some(n) { opt.memory = n; opt.most_memory = n }
+    if o.payload is .Some(p) {
+        opt.payload = match p {
+            "early" => .Early, "late" => .Late, "auto" => .Auto,
+            _ => fail BadArg { msg: "--payload needs auto, early or late" }
+        }
     }
-    let workers: Option<u64> = .None
-    let i: u64 = 0
-    while i < xs.len() {
-        let x: view str = xs[i]
-        i += 1
-        if x == "--workers" { workers = .Some(std.num.max(number(xs, i, x)?, 1)); i += 1 }
-        else if x == "--fetch-memory" { a.opt.memory = number(xs, i, x)?; a.opt.most_memory = a.opt.memory; i += 1 }
-        else if x == "--cache-memory" { a.cache = .Some(std.u64.saturating_mul(number(xs, i, x)?, 1_000_000)); i += 1 }
-        else if x == "--disk-cache" { a.disk = word(xs, i, x)?; i += 1 }
-        else if x == "--disk-cache-size" { a.disk_bytes = std.u64.saturating_mul(number(xs, i, x)?, 1_000_000); i += 1 }
-        else if x == "--memory" { a.memory = .Some(std.u64.saturating_mul(number(xs, i, x)?, 1_000_000)); i += 1 }
-        else if x == "--temp" { a.temp = word(xs, i, x)?; i += 1 }
-        else if x == "--repeat" { a.repeat = std.num.max(number(xs, i, x)?, 1); i += 1 }
-        else if x == "--file" { a.file = word(xs, i, x)?; i += 1 }
-        else if x == "--extension" { a.extensions.push(word(xs, i, x)?); i += 1 }
-        else if x == "--namespace" { a.start.space = word(xs, i, x)?; i += 1 }
-        else if x == "--folder" { a.start.folder = word(xs, i, x)?; i += 1 }
-        else if x == "--init" { a.start.init = word(xs, i, x)?; i += 1 }
-        else if x == "--no-init" { a.start.bare = true }
-        else if x == "--safe-mode" || x == "-safe" { a.start.safe = true }
-        else if x == "--payload" {
-            if i >= xs.len() { fail BadArg { msg: "--payload needs auto, early or late" } }
-            a.opt.payload = if xs[i] == "early" { .Early } else if xs[i] == "late" { .Late } else if xs[i] == "auto" { .Auto } else {
-                fail BadArg { msg: "--payload needs auto, early or late" }
-            }
-            i += 1
-        }
-        else if x == "--mode" {
-            let name: str = word(xs, i, x)?
-            a.mode = .Some(shell.mode_called(name) ?? fail BadArg { msg: "--mode needs one of ${std.text.join(shell.mode_names(), ", ")}" })
-            i += 1
-        }
-        else if x == "--verify-files" { a.opt.verify = true }
-        else if x == "--no-page-index" { a.opt.page_index = false }
-        else if x == "--without" {
-            if i >= xs.len() { fail BadArg { msg: "--without needs the names of shortcuts" } }
-            for name in xs[i].split(",") { a.opt.off = a.opt.off | (scan.shortcut_bit(name) ?? fail BadArg { msg: "no shortcut is called $name" }) }
-            i += 1
-        }
-        else if x == "--explain" { a.explain = true }
-        else if x == "--cold" { a.cold = true }
-        else if x == "--stats" { a.stats = true }
-        else if x == "--profile" { a.profile = true }
-        else if x == "--profile-output" { a.profile_path = word(xs, i, x)?; i += 1 }
-        else if x == "--engine" { a.engine = true }
-        else if x.starts_with("--") { fail BadArg { msg: "unknown option $x" } }
-        else { a.words.push(xs[i - 1].clone()) }
+    for name in o.without { opt.off = opt.off | (scan.shortcut_bit(name) ?? fail BadArg { msg: "no shortcut is called $name" }) }
+    opt
+}
+
+priv fn parse(xs: Vec<str>) -> Args needs { objstore.Machine, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { BadArg, cli.Usage } {
+    let o: Options = options(xs)?
+    let workers: Option<u64> = workers_given(o)?
+    let opt: scan.ScanOptions = scan_options(o)?
+    let mode: Option<shell.Mode> = if o.mode is .Some(name) {
+        .Some(shell.mode_called(name) ?? fail BadArg { msg: "--mode needs one of ${std.text.join(shell.mode_names(), ", ")}" })
+    } else { .None }
+    let a = Args {
+        words: move o.words, extensions: move o.extensions, file: move o.file, opt: opt, mode: mode,
+        start: engine.Start { space: move o.space, folder: move o.folder, init: move o.init, bare: o.no_init, safe: o.safe_mode },
+        memory: if o.memory is .Some(n) { .Some(std.u64.saturating_mul(n, 1_000_000)) } else { .None },
+        cache: if o.cache_memory is .Some(n) { .Some(std.u64.saturating_mul(n, 1_000_000)) } else { .None },
+        machine: objstore.machine_memory(), disk: move o.disk_cache,
+        disk_bytes: if o.disk_cache_size is .Some(n) { std.u64.saturating_mul(n, 1_000_000) } else { objstore.DISK_BYTES },
+        temp: o.temp ?? std.sys.temp_dir(), repeat: std.num.max(o.repeat, 1), explain: o.explain, stats: o.stats,
+        cold: o.cold, profile: o.profile, profile_path: move o.profile_output, engine: o.engine,
     }
     let wanted: u64 = workers ?? objstore.workers_within(objstore.machine_cores(), query_memory(a))
     a.opt.workers = objstore.workers_for_files(wanted, objstore.raise_files())
@@ -160,16 +173,16 @@ priv fn parse(xs: Vec<str>) -> Args needs { objstore.Machine, std.sys.Env, std.s
 }
 
 /// What the data cache may hold: by default a quarter of the machine's memory, or of what the process may take.
-fn cache_memory(a: Args) -> u64 { a.cache ?? std.num.min(objstore.spare_share(a.machine), (a.memory ?? std.u64.MAX) / 4) }
+priv fn cache_memory(a: Args) -> u64 { a.cache ?? std.num.min(objstore.spare_share(a.machine), (a.memory ?? std.u64.MAX) / 4) }
 
 /// What a query may gather before it spills, by which the default number of workers goes.
-fn query_memory(a: Args) -> u64 { a.memory ?? objstore.query_share(a.machine, a.cache ?? objstore.spare_share(a.machine)) }
+priv fn query_memory(a: Args) -> u64 { a.memory ?? objstore.query_share(a.machine, a.cache ?? objstore.spare_share(a.machine)) }
 
 /// All that a query may hold.
-fn whole_memory(a: Args) -> u64 { a.memory ?? objstore.whole_share(a.machine, a.cache ?? objstore.spare_share(a.machine)) }
+priv fn whole_memory(a: Args) -> u64 { a.memory ?? objstore.whole_share(a.machine, a.cache ?? objstore.spare_share(a.machine)) }
 
 /// `grants` are the keys that secrets hold.
-priv fn open_pool(a: Args, grants: Vec<objstore.Grant>) -> objstore.Pool needs { objstore.Machine, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { objstore.StoreError } {
+priv fn open_pool(a: Args, grants: Vec<objstore.Grant>) -> objstore.Pool needs { objstore.Machine, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { objstore.StoreError } {
     let cfg: objstore.StoreConfig = objstore.StoreConfig.from_env()
     cfg.trust_env()?
     cfg.cache_bytes = cache_memory(a)
@@ -196,13 +209,18 @@ pub fn main() -> u8 {
         // Before anything starts a thread.
         objstore.grow_file_table(if serves { objstore.FILES } else { objstore.COMMAND_FILES })
         provide { objstore.Files = objstore.LocalFiles } {
+            if given.len() > 0 && given[0] == "login" { return server.login_command(given[1..given.len()].to_vec()) }
+            if given.len() > 0 && given[0] == "auth" { return server.auth_command(given[1..given.len()].to_vec()) }
             if !serves {
                 provide { std.Unsafe } {
                     provide { extension.Loader, extension.CallApi } { return run_traced(given) }
                 }
             }
             let rest: Vec<str> = given[1..given.len()].to_vec()
-            if given[0] == "mcp" { server.mcp_command(rest) } else { server.command(rest) }
+            // A command's layer, though a server has no limit: with another one, all of the engine would be compiled a second time.
+            provide { std.tasks.Tasks = Tasks.Narrow(std.u64.MAX) } {
+                if given[0] == "mcp" { server.mcp_command(rest) } else { server.command(rest) }
+            }
         }
     }
 }
@@ -218,14 +236,6 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops) -> u
     needs { extension.Loader, extension.CallApi, std.Unsafe, std.sys.Tty, std.sys.Signals, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
 {
     try {
-        if words.contains("--help") {
-            std.sys.Stdio.write_out(USAGE)?
-            return 0
-        }
-        if words.contains("--version") {
-            std.sys.Stdio.write_out("${version.text()}\n")?
-            return 0
-        }
         let a: Args = parse(words)?
         let first: str = if a.words.len() > 0 { a.words[0].clone() } else { "" }
         if a.extensions.len() == 0 { return execute_local(a, first, words, out, stops)? }
@@ -271,6 +281,17 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops) -> u
         }
     } catch {
         extension.Error.Message { what } => { complain(what); 1 }
+        cli.Usage { code, kind, message, .. } => {
+            if code == 0 {
+                let page: str = match kind {
+                    .Help { .. } => USAGE.clone(),
+                    .Version => "${version.text()}\n",
+                    _ => message.clone(),
+                }
+                if (try std.sys.Stdio.write_out(page)).is_err() { return 1 }
+            } else { std.sys.Stdio.eprintln(message) }
+            code
+        }
         BadArg { msg } => {
             complain(msg)
             std.sys.Stdio.eprintln(USAGE)
@@ -279,7 +300,7 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops) -> u
         objstore.StoreError.Http { url, status } => { complain(objstore.error_text(.Http { url: url.clone(), status: status })); 1 }
         objstore.StoreError.Credentials { what } => { complain(what); 1 }
         objstore.StoreError.BadUrl { url } => { complain(objstore.error_text(.BadUrl { url: url.clone() })); 1 }
-        objstore.StoreError.Local { path } => { complain(objstore.error_text(.Local { path: path.clone() })); 1 }
+        objstore.StoreError.Local { path, kind } => { complain(objstore.error_text(.Local { path: path.clone(), kind: kind })); 1 }
         objstore.StoreError.Unwritten { path, kind } => { complain(objstore.error_text(.Unwritten { path: path.clone(), kind: kind })); 1 }
         objstore.StoreError.Pattern { what } => { complain(what); 1 }
         objstore.StoreError.TooLarge { url } => { complain(objstore.error_text(.TooLarge { url: url.clone() })); 1 }

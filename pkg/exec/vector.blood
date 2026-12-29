@@ -1,5 +1,5 @@
-/// Batches of values and the loops over them. A null's value is 0 and doubles have one NaN and one
-/// zero, so equal values always have equal bits.
+/// Batches of values and the loops over them. A null's value is 0 and doubles have one NaN while
+/// keeping the sign of zero (-0.0 and +0.0). Real comparisons and hashes normalize -0.0 to +0.0.
 namespace exec
 
 /// Rows a batch holds at most.
@@ -87,7 +87,7 @@ pub fn Reg.fail_row(mut r: Reg, i: u64) { r.fail_as(i, .Range) }
 pub fn Reg.fail_as(mut r: Reg, i: u64, why: Why) { r.fail_for(i, why.bit()) }
 
 /// Whether a row has no value for a reason that a function said.
-fn Reg.said(r: Reg) -> bool { r.bad && r.why & Why.Said.bit() != 0 }
+pub fn Reg.said(r: Reg) -> bool { r.bad && r.why & Why.Said.bit() != 0 }
 
 /// Row `i` has no value because of one of `why`, the bits of some causes.
 @overflow(wrap)
@@ -438,28 +438,75 @@ pub fn Reg.fetch(mut r: Reg, xs: [i64], nulls: bool, valid: [u64], at: Reg, n: u
 
 // ---- Doubles ----
 
+priv const CANON_NAN: i64 = 0x7ff8_0000_0000_0000
+priv const POS_INF_BITS: i64 = 0x7ff0_0000_0000_0000
+
 @inline
 priv fn real(v: i64) -> f64 { std.f64.from_bits(v.to_u64()) }
 
-/// A double's bits, with one NaN and one zero.
+/// A double's bits, with one NaN and the sign of zero preserved.
 @inline
 priv fn unreal(x: f64) -> i64 {
-    // Adding 0 turns -0 into 0 and leaves the rest.
-    let y: f64 = x + 0.0
-    if y == y { std.f64.to_bits(y).to_i64() } else { 0x7ff8_0000_0000_0000 }
+    if x == x { std.f64.to_bits(x).to_i64() } else { CANON_NAN }
+}
+
+/// Canonicalizes any NaN bit pattern to [[CANON_NAN]] while leaving -0.0 and all other values intact.
+@inline
+@overflow(wrap)
+priv fn tidy_bits(v: i64) -> i64 {
+    if (v & 0x7fff_ffff_ffff_ffff) > POS_INF_BITS { CANON_NAN } else { v }
+}
+
+/// Maps -0.0 to +0.0 and leaves all other double bit patterns unchanged.
+@inline
+@overflow(wrap)
+priv fn norm_zero(v: i64) -> i64 {
+    if (v << 1) == 0 { 0 } else { v }
+}
+
+/// Whether two canonicalized double bit patterns are equal under SQL semantics (-0.0 == +0.0, NaN == NaN).
+@inline
+@overflow(wrap)
+priv fn same_real(a: i64, b: i64) -> bool {
+    a == b || ((a | b) << 1) == 0
 }
 
 /// [[unreal]] of doubles given as bits.
+@overflow(wrap)
 priv fn unreal_all(mut xs: [i64]) { for x in mut xs { x = unreal(real(x)) } }
 
-/// An integer that orders as the double does, with NaN last.
+/// An integer that orders as the double does, with -0.0 below +0.0 and NaN last. Bijective on finite/infinite/canonical NaN.
 @inline
 @overflow(wrap)
 priv fn order_bits(v: i64) -> i64 { v ^ ((v >> 63) & 0x7fff_ffff_ffff_ffff) }
 
+/// An integer that orders as the double does, with -0.0 equal to +0.0 and NaN last.
+/// Negative doubles map to minus their magnitude so -0.0 becomes 0 without colliding with any other value.
+@inline
+@overflow(wrap)
+priv fn ordered_zero(v: i64) -> i64 {
+    let s: i64 = v >> 63
+    (v ^ (s & 0x7fff_ffff_ffff_ffff)) - s
+}
+
+/// Inverse of [[ordered_zero]] for finite, infinite, and canonical NaN values (0 maps to +0.0).
+@inline
+@overflow(wrap)
+priv fn unorder_zero(v: i64) -> i64 {
+    if v < 0 { (-v) | std.i64.MIN } else { v }
+}
+
+/// Whether any of the first `n` values holds IEEE-754 -0.0 (`i64.MIN`). Branchless so LLVM vectorizes it.
+@overflow(wrap)
+priv fn has_neg_zero(xs: [i64], n: u64) -> bool requires n <= xs.len() {
+    let any: i64 = 0
+    for i in 0..n { any = any | (if xs[i] == std.i64.MIN { 1i64 } else { 0i64 }) }
+    any != 0
+}
+
 /// How the doubles with the bits `a` and `b` compare, in the order that columns have: NaN is equal to itself
-/// and above everything else, as in DuckDB.
-pub fn compare_reals(a: i64, b: i64) -> std.Ordering { order_bits(unreal(real(a))).cmp(order_bits(unreal(real(b)))) }
+/// and above everything else, and -0.0 equals +0.0, as in DuckDB.
+pub fn compare_reals(a: i64, b: i64) -> std.Ordering { ordered_zero(tidy_bits(a)).cmp(ordered_zero(tidy_bits(b))) }
 
 @overflow(wrap)
 priv fn tidy(mut xs: [i64], n: u64) requires n <= xs.len() {
@@ -613,11 +660,12 @@ priv fn cmp_loop(op: Cmp, a: [i64], b: [i64], n: u64, mut out: [i64]) requires n
 }
 
 @overflow(wrap)
-priv fn cmp_real(or_equal: bool, a: [i64], b: [i64], n: u64, mut out: [i64]) requires n <= a.len() && n <= b.len() && n <= out.len() {
-    if or_equal {
-        for i in 0..n { out[i] = if order_bits(a[i]) <= order_bits(b[i]) { 1i64 } else { 0i64 } }
-    } else {
-        for i in 0..n { out[i] = if order_bits(a[i]) < order_bits(b[i]) { 1i64 } else { 0i64 } }
+priv fn cmp_real(op: Cmp, a: [i64], b: [i64], n: u64, mut out: [i64]) requires n <= a.len() && n <= b.len() && n <= out.len() {
+    match op {
+        .Eq => { for i in 0..n { out[i] = if same_real(a[i], b[i]) { 1i64 } else { 0i64 } } }
+        .NotEq => { for i in 0..n { out[i] = if !same_real(a[i], b[i]) { 1i64 } else { 0i64 } } }
+        .Less => { for i in 0..n { out[i] = if real(a[i]) < real(b[i]) || (b[i] == CANON_NAN && a[i] != CANON_NAN) { 1i64 } else { 0i64 } } }
+        .LessEq => { for i in 0..n { out[i] = if real(a[i]) <= real(b[i]) || b[i] == CANON_NAN { 1i64 } else { 0i64 } } }
     }
 }
 
@@ -628,8 +676,8 @@ pub fn Reg.compare(mut r: Reg, op: Cmp, reals: bool, a: Reg, b: Reg, n: u64) {
     r.blame(b)
     if a.wide || b.wide {
         for i in 0..n { r.vals[i] = holds(op, a.at(i).cmp(b.at(i))) }
-    } else if reals && (op == .Less || op == .LessEq) {
-        cmp_real(op == .LessEq, a.vals, b.vals, n, mut r.vals.slice_mut(0, n))
+    } else if reals {
+        cmp_real(op, a.vals, b.vals, n, mut r.vals.slice_mut(0, n))
     } else {
         cmp_loop(op, a.vals, b.vals, n, mut r.vals.slice_mut(0, n))
     }
@@ -637,12 +685,17 @@ pub fn Reg.compare(mut r: Reg, op: Cmp, reals: bool, a: Reg, b: Reg, n: u64) {
 }
 
 /// Equality where null equals null. It is never null itself.
-pub fn Reg.same(mut r: Reg, a: Reg, b: Reg, n: u64) {
+pub fn Reg.same(mut r: Reg, a: Reg, b: Reg, reals: bool, n: u64) {
     r.reset()
     r.blame(a)
     r.blame(b)
-    cmp_loop(.Eq, a.vals, b.vals, n, mut r.vals.slice_mut(0, n))
-    if a.wide || b.wide { for i in 0..n { r.vals[i] = holds(.Eq, a.at(i).cmp(b.at(i))) } }
+    if a.wide || b.wide {
+        for i in 0..n { r.vals[i] = holds(.Eq, a.at(i).cmp(b.at(i))) }
+    } else if reals {
+        cmp_real(.Eq, a.vals, b.vals, n, mut r.vals.slice_mut(0, n))
+    } else {
+        cmp_loop(.Eq, a.vals, b.vals, n, mut r.vals.slice_mut(0, n))
+    }
     if !a.nulls && !b.nulls { return }
     for i in 0..n {
         let x: bool = !a.nulls || bit(a.valid, i)
@@ -844,6 +897,8 @@ pub fn Reg.choose(mut r: Reg, c: Reg, a: Reg, n: u64) {
     if !r.nulls && !a.nulls && !r.bad && !a.bad && !c.bad { return }
     let t: [u64; 64] = [0u64; 64]
     truth_bits(c.vals, n, mut t[0..64])
+    let from_else: u64 = 0
+    let from_then: u64 = 0
     for w in 0..WORDS {
         let no: u64 = t[w] ^ std.u64.MAX
         let rv: u64 = if r.nulls { r.valid[w] } else { std.u64.MAX }
@@ -853,10 +908,18 @@ pub fn Reg.choose(mut r: Reg, c: Reg, a: Reg, n: u64) {
         let ce: u64 = if c.bad { c.err[w] } else { 0 }
         r.valid[w] = (rv & no) | (av & t[w])
         r.err[w] = (re & no) | (ae & t[w]) | ce
+        // Only a selected arm can contribute a diagnostic.
+        if (r.bad || a.bad) && w * 64 < n {
+            let valid = low_mask(n - w * 64) & (ce ^ std.u64.MAX)
+            from_else |= re & no & valid
+            from_then |= ae & t[w] & valid
+        }
     }
     r.nulls = r.nulls || a.nulls
-    r.bad = r.bad || a.bad || c.bad
-    r.why |= a.why | c.why
+    r.bad = from_else != 0 || from_then != 0 || c.bad
+    if from_else == 0 { r.why = 0 }
+    if from_then != 0 { r.why |= a.why }
+    if c.bad { r.why |= c.why }
 }
 
 @overflow(wrap)

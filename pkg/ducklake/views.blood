@@ -1,0 +1,163 @@
+/// Views in a DuckLake catalog (`ducklake_view`, `ducklake_tag`, and `ducklake_view_column_tag`).
+namespace ducklake
+
+/// Resolves each of `paths` as a view in the catalog at `at`, or `.None` if it isn't one.
+pub fn find_views(at: scan.SourceCall, paths: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<Option<scan.SourceView>> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    if paths.len() == 0 { return [] }
+    let place: Place = place_of_url(at.url)?
+    let shown: str = shown_place(place)
+    let wish: Wish = wish_of(shown, at.options)?
+    let store: Store = store_at(place, wish.schema, pool) catch { e => fail told_at(shown, .None, move e) }
+    let got: Result<Vec<Option<scan.SourceView>>, Bad> = try views_in(mut store, wish.at, paths, pool)
+    close_store(move store)
+    match move got {
+        .Ok(v) => move v
+        .Err(e) => fail told_at(shown, .None, move e)
+    }
+}
+
+priv struct DlView {
+    priv id: i64,
+    priv schema_id: i64,
+    priv name: str,
+    priv dialect: str,
+    priv sql: str,
+    priv aliases: str,
+}
+
+priv fn views_in(mut store: Store, at: Moment, paths: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<Option<scan.SourceView>> needs { objstore.Host } fails { Bad } {
+    let .Some(pin) = pins_of(mut store, [at], pool)?[0].clone() else { fail .NoVersion { which: match at { .Version(n) => "version $n", .Time(_) => "snapshot as old as that", .Newest => "snapshot" } } }
+    let got: Vec<Rows> = read_all(mut store, [
+        Ask { table: "ducklake_metadata" },
+        Ask { table: "ducklake_schema", live: .Some(pin.id) },
+        Ask { table: "ducklake_view", live: .Some(pin.id) },
+        Ask { table: "ducklake_tag", live: .Some(pin.id) },
+        Ask { table: "ducklake_view_column_tag", what: .Exists },
+    ], pool)?
+    let _ = settings_in(got[0])?
+    let schemas: Vec<Named> = named_in(got[1], "schema")?
+    let all_views: Vec<DlView> = dl_views_in(got[2])?
+    let matched: Vec<Option<(DlView, Vec<str>)>> = []
+    let any_found: bool = false
+    for p in paths {
+        if p.len() < 2 { matched.push(.None); continue }
+        let space: Vec<str> = p[0..p.len() - 1].to_vec()
+        let .Some(s) = schema_at(schemas, space) else { matched.push(.None); continue }
+        let last: str = p[p.len() - 1].clone()
+        let found: Option<DlView> = for v in all_views {
+            if v.schema_id == s.id && std.text.eq_ignore_ascii_case(v.name, last) { break .Some(v.clone()) }
+        } else { .None }
+        if found is .Some(v) {
+            any_found = true
+            matched.push(.Some((move v, move space)))
+        } else {
+            matched.push(.None)
+        }
+    }
+    if !any_found { return [.None for _ in paths] }
+    let comments: Map<i64, str> = view_comments_in(got[3])?
+    let col_docs: Map<i64, Vec<(str, str)>> = if told(got[4])? != 0 {
+        view_col_comments_in(read_all(mut store, [Ask { table: "ducklake_view_column_tag", live: .Some(pin.id) }], pool)?[0])?
+    } else { Map.new() }
+    let out: Vec<Option<scan.SourceView>> = []
+    for m in move matched {
+        let .Some((v, space)) = move m else { out.push(.None); continue }
+        let aliases: Vec<str> = parse_view_aliases(v.aliases)?
+        out.push(.Some(scan.SourceView {
+            text: move v.sql,
+            dialect: move v.dialect,
+            columns: move aliases,
+            space: move space,
+            comment: comments.lookup(v.id) ?? "",
+            docs: col_docs.lookup(v.id) ?? [],
+        }))
+    }
+    out
+}
+
+priv fn dl_views_in(r: Rows) -> Vec<DlView> fails { Bad } {
+    if r.rows.len() == 0 { return [] }
+    let (id, schema_id, name): (Col, Col, Col) = (column(r, "view_id")?, column(r, "schema_id")?, column(r, "view_name")?)
+    let (dialect, sql, aliases): (Col, Col, Col) = (maybe(r, "dialect"), column(r, "sql")?, maybe(r, "column_aliases"))
+    [DlView {
+        id: number_of(r, row, id)?,
+        schema_id: number_of(r, row, schema_id)?,
+        name: name_of(r, row, name)?,
+        dialect: text_of(r, row, dialect)? ?? "",
+        sql: name_of(r, row, sql)?,
+        aliases: text_of(r, row, aliases)? ?? "",
+    } for row in r.rows]
+}
+
+priv fn view_comments_in(r: Rows) -> Map<i64, str> fails { Bad } {
+    let (id, key, val): (Col, Col, Col) = (column(r, "object_id")?, column(r, "key")?, column(r, "value")?)
+    let out: Map<i64, str> = Map.new()
+    for row in r.rows {
+        if text_of(r, row, key)? == .Some("comment") {
+            if text_of(r, row, val)? is .Some(v) { out.insert(number_of(r, row, id)?, move v) }
+        }
+    }
+    out
+}
+
+priv fn view_col_comments_in(r: Rows) -> Map<i64, Vec<(str, str)>> fails { Bad } {
+    let (id, col, key, val): (Col, Col, Col, Col) = (column(r, "view_id")?, column(r, "column_name")?, column(r, "key")?, column(r, "value")?)
+    let out: Map<i64, Vec<(str, str)>> = Map.new()
+    for row in r.rows {
+        if text_of(r, row, key)? == .Some("comment") {
+            if text_of(r, row, val)? is .Some(v) {
+                let vid: i64 = number_of(r, row, id)?
+                let list: Vec<(str, str)> = out.remove(vid) ?? []
+                list.push((name_of(r, row, col)?, move v))
+                out.insert(vid, move list)
+            }
+        }
+    }
+    out
+}
+
+/// Parses `ducklake_view.column_aliases`: comma-separated identifiers, optionally double-quoted with `""` escapes.
+priv fn parse_view_aliases(raw: str) -> Vec<str> fails { Bad } {
+    if raw.trim().len() == 0 { return [] }
+    let b: [u8] = std.bytes.of_str(raw)
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let out: Vec<str> = []
+    while i < n {
+        while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+        if i >= n { break }
+        if b[i] == '"' {
+            i += 1
+            let buf: Vec<u8> = []
+            let closed: bool = false
+            while i < n {
+                if b[i] == '"' {
+                    if i + 1 < n && b[i + 1] == '"' {
+                        buf.push('"')
+                        i += 2
+                    } else {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    buf.push(b[i])
+                    i += 1
+                }
+            }
+            if !closed { fail corrupt("unterminated quote in ducklake_view.column_aliases") }
+            out.push(std.text.from_utf8_slice(buf) catch { _ => fail corrupt("invalid UTF-8 in ducklake_view.column_aliases") })
+            while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+            if i < n {
+                if b[i] != ',' { fail corrupt("unexpected character in ducklake_view.column_aliases") }
+                i += 1
+            }
+        } else {
+            let start: u64 = i
+            while i < n && b[i] != ',' { i += 1 }
+            out.push(raw[start..i].trim().clone())
+            if i < n { i += 1 }
+        }
+    }
+    out
+}

@@ -1,0 +1,46 @@
+/// `INTERSECT ALL` and `EXCEPT ALL` as one grouping of both sides with a count of each side's rows, and each group's row then repeated as often
+/// as the two counts say. The grouping is parallel, partitioned and can spill, where [[exec.set_op]] fills one hash table on one thread.
+/// DuckDB 2.0.1 numbers the equal rows of each side with `row_number()` and joins the numbers (`PlanSetOperation`).
+namespace engine
+
+/// Tables with fewer rows together are left to [[exec.set_op]].
+priv const LEAST_COUNTED_ROWS: u64 = 65_536
+
+/// What stands for `left kind right`, unless the columns don't match as they are.
+priv fn counted_sides(mut r: Runner, kind: exec.SetKind, left: Plan, right: Plan, ids: Vec<u64>, left_ids: Vec<u64>, right_ids: Vec<u64>) -> Option<Plan> {
+    if !(kind is .IntersectAll | .ExceptAll) || ids.len() == 0 || ids.len() > MOST_KEPT || left_ids.len() != right_ids.len() { return .None }
+    for i in 0..ids.len() {
+        let t: exec.Type = r.columns[left_ids[i]].typ
+        if t == .Null || t != r.columns[right_ids[i]].typ || t != r.columns[ids[i]].typ { return .None }
+    }
+    let (a, mine): (Plan, Vec<u64>) = one_side(mut r, left, left_ids, 0)
+    let (b, theirs): (Plan, Vec<u64>) = one_side(mut r, right, right_ids, 1)
+    let both: Vec<u64> = [new_id(mut r, r.columns[id].typ) for id in mine]
+    let which: exec.Ex = exec.Ex.col(both[ids.len()], .Int)
+    let (n, m, turn): (u64, u64, u64) = (new_id(mut r, .Int), new_id(mut r, .Int), new_id(mut r, .Int))
+    let agg = AggInfo {
+        keys: [(ids[i], exec.Ex.col(both[i], r.columns[ids[i]].typ)) for i in 0..ids.len()],
+        aggs: [exec.Agg { id: n, kind: .Count, arg: [], filter: [exec.Ex.eq(which.clone(), exec.Ex.int(0))] }, exec.Agg { id: m, kind: .Count, arg: [], filter: [exec.Ex.eq(which.clone(), exec.Ex.int(1))] }],
+    }
+    let groups: Plan = Plan.Aggregate { input: .Set { kind: .UnionAll, left: move a, right: move b, ids: move both, left_ids: move mine, right_ids: move theirs }, agg: move agg }
+    let (x, y): (exec.Ex, exec.Ex) = (exec.Ex.col(n, .Int), exec.Ex.col(m, .Int))
+    let times: exec.Ex = if kind == .ExceptAll { exec.Ex.call2(.Sub, .Int, move x, move y) } else { exec.Ex { op: .Case, typ: .Int, args: [exec.Ex.call2(.LessEq, .Bool, x.clone(), y.clone()), x.clone(), y.clone()] } }
+    let list: exec.Ex = call_of(.Word(.Series), ints_shape(mut r), [exec.Ex.int(0), move times, exec.Ex.int(1), exec.Ex.int(0)])
+    .Some(.Project { input: .Unnest { input: move groups, lists: [move list], ids: [turn], place: false, keep: false }, items: [(id, exec.Ex.col(id, r.columns[id].typ)) for id in ids] })
+}
+
+/// `p` with the columns `from`, called anew, and `which` beside them.
+priv fn one_side(mut r: Runner, p: Plan, from: Vec<u64>, which: i64) -> (Plan, Vec<u64>) {
+    let items: Vec<(u64, exec.Ex)> = [(new_id(mut r, r.columns[id].typ), exec.Ex.col(id, r.columns[id].typ)) for id in from]
+    items.push((new_id(mut r, .Int), exec.Ex.int(which)))
+    let made: Vec<u64> = [id for (id, _) in items]
+    (Plan.Project { input: p.clone(), items: move items }, move made)
+}
+
+/// The type of a list of whole numbers.
+priv fn ints_shape(mut r: Runner) -> exec.Type {
+    let shape: Vec<tabular.Part> = list_parts([tabular.Part { form: .Value, typ: .Long }])
+    for k in 0..r.ctx.shapes.len() { if r.ctx.shapes[k] == shape { return .Nested(k.to_u32()) } }
+    r.ctx.shapes.push(move shape)
+    .Nested((r.ctx.shapes.len() - 1).to_u32())
+}

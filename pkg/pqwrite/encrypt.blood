@@ -1,0 +1,169 @@
+/// Parquet Modular Encryption (AES-GCM-V1, `PARE` magic) writer for uniform-key encrypted files.
+namespace pqwrite
+
+/// Builds a 12-byte GCM nonce from a 4-byte random prefix and a monotonic 64-bit module sequence number.
+priv fn next_nonce(prefix: [u8; 4], mut seq: u64) -> [u8; 12] {
+    let n: u64 = seq
+    seq += 1
+    [
+        prefix[0], prefix[1], prefix[2], prefix[3],
+        (n & 0xff).to_u8(), ((n >> 8) & 0xff).to_u8(), ((n >> 16) & 0xff).to_u8(), ((n >> 24) & 0xff).to_u8(),
+        ((n >> 32) & 0xff).to_u8(), ((n >> 40) & 0xff).to_u8(), ((n >> 48) & 0xff).to_u8(), ((n >> 56) & 0xff).to_u8(),
+    ]
+}
+
+/// Finishes `f` as a uniform-key AES-GCM-V1 encrypted Parquet file (`PARE` magic, empty AAD, matching DuckDB/DuckLake).
+/// All chunks must still be buffered inside `f` (i.e. `File.take` has not been called yet).
+pub fn File.finish_encrypted(mut f: File, s: Schema, key: [u8], nonce_prefix: [u8; 4]) fails { parquet.Error } {
+    // Discard unencrypted bloom buffers and plaintext-offset page indexes, and normalize row-group order.
+    for g in mut f.groups {
+        for c in mut g.chunks {
+            c.bloom = []
+            c.bloom_size = 0
+            c.bloom_at = 0
+            c.column_index = []
+            c.offset_index = []
+        }
+    }
+    f.blooms = 0
+    put_in_order(mut f)
+    let plain: Vec<u8> = f.take()
+    f.taken = 0
+    let seq: u64 = 1
+    let out: Vec<u8> = Vec.with_capacity(plain.len() + 4096)
+    out.push('P'); out.push('A'); out.push('R'); out.push('E')
+    let aad: [u8] = []
+    for gi in 0..f.groups.len() {
+        let g_start: u64 = out.len()
+        for ci in 0..f.groups[gi].chunks.len() {
+            let old_start: u64 = f.groups[gi].chunks[ci].start
+            let old_size: u64 = f.groups[gi].chunks[ci].size
+            let old_end: u64 = old_start + old_size
+            let new_start: u64 = out.len()
+            let new_data: u64 = new_start
+            let pos: u64 = old_start
+            let saw_data: bool = false
+            while pos < old_end {
+                let (hdr_end, body_end, is_dict) = parquet.page_header_bounds(plain, pos)?
+                if !is_dict && !saw_data {
+                    new_data = out.len()
+                    saw_data = true
+                }
+                let n1: [u8; 12] = next_nonce(nonce_prefix, mut seq)
+                parquet.encrypt_module_into(key, n1, aad, plain[pos..hdr_end], mut out)?
+                let n2: [u8; 12] = next_nonce(nonce_prefix, mut seq)
+                parquet.encrypt_module_into(key, n2, aad, plain[hdr_end..body_end], mut out)?
+                pos = body_end
+            }
+            f.groups[gi].chunks[ci].start = new_start
+            f.groups[gi].chunks[ci].data = new_data
+            f.groups[gi].chunks[ci].size = out.len() - new_start
+        }
+        f.splits[gi] = g_start
+    }
+    // Encode Thrift FileMetaData using the encrypted offsets.
+    let t: Thrift = Thrift.new()
+    t.int(1, 2)
+    t.list(2, T_STRUCT, s.count)
+    t.out.push_bytes(s.elements.view_of())
+    t.long(3, f.rows.to_i64())
+    t.list(4, T_STRUCT, f.groups.len())
+    for i in 0..f.groups.len() {
+        let g: view GroupInfo = f.groups[i]
+        let plain_sz: u64 = 0
+        let comp_sz: u64 = 0
+        t.element()
+        t.list(1, T_STRUCT, g.chunks.len())
+        for j in 0..g.chunks.len() {
+            plain_sz += g.chunks[j].plain
+            comp_sz += g.chunks[j].size
+            put_chunk(mut t, s.leaves[j], g.chunks[j], (0, 0, 0, 0))
+        }
+        t.long(2, plain_sz.to_i64())
+        t.long(3, g.rows.to_i64())
+        if f.sorting.len() > 0 {
+            t.list(4, T_STRUCT, f.sorting.len())
+            for sc in f.sorting {
+                t.element()
+                t.int(1, sc.column_idx.to_i64())
+                t.flag(2, sc.descending)
+                t.flag(3, sc.nulls_first)
+                t.end()
+            }
+        }
+        t.long(5, f.splits[i].to_i64())
+        t.long(6, comp_sz.to_i64())
+        t.head(7, 4)
+        put_varint(mut t.out, zigzag(i.to_i64()))
+        t.end()
+    }
+    if f.notes.len() > 0 {
+        t.list(5, T_STRUCT, f.notes.len())
+        for (key_s, value_s) in f.notes { t.element(); t.binary(1, key_s); t.binary(2, value_s); t.end() }
+    }
+    t.binary(6, "iceblood")
+    t.list(7, T_STRUCT, s.leaves.len())
+    for _ in s.leaves { t.element(); t.mark(1); t.end() }
+    t.out.push_byte(0)
+    // FileCryptoMetaData { 1: EncryptionAlgorithm { 1: AesGcmV1 {} } } followed by encrypted FileMetaData module.
+    let footer_start: u64 = out.len()
+    let cm: Thrift = Thrift.new()
+    cm.open(1)
+    cm.open(1)
+    cm.end()
+    cm.end()
+    cm.out.push_byte(0)
+    out.push_bytes(cm.out.view_of())
+    let fn_nonce: [u8; 12] = next_nonce(nonce_prefix, mut seq)
+    parquet.encrypt_module_into(key, fn_nonce, aad, t.out.view_of(), mut out)?
+    let flen: u64 = out.len() - footer_start
+    f.footer = flen
+    let flen32: u32 = flen.to_u32()
+    out.push((flen32 & 0xff).to_u8())
+    out.push(((flen32 >> 8) & 0xff).to_u8())
+    out.push(((flen32 >> 16) & 0xff).to_u8())
+    out.push(((flen32 >> 24) & 0xff).to_u8())
+    out.push('P'); out.push('A'); out.push('R'); out.push('E')
+    f.bytes = std.bytes.Bytes.new()
+    f.bytes.push_bytes(out)
+    f.splits.sort()
+}
+
+test "PARE AES-GCM-V1 finish_encrypted round-trips through parquet reader" {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "id", typ: .Long, required: false, initial: .Null },
+        tabular.Field { id: 2, name: "name", typ: .Text, required: false, initial: .Null },
+    ]
+    let schema: Schema = Schema.new(fields)?
+    let sc: Scratch = Scratch.new()
+    let opt = Options { codec: .Zstd, deltas: false }
+    let strs: parquet.StrTable = parquet.StrTable.new()
+    let s0: i64 = strs.intern(std.bytes.of_str("alpha")).to_i64()
+    let s1: i64 = strs.intern(std.bytes.of_str("beta")).to_i64()
+    let c0: Chunk = encode_chunk(schema.leaves[0], Entries { rows: 2, vals: [10, 20] }, strs, opt, mut sc)?
+    let c1: Chunk = encode_chunk(schema.leaves[1], Entries { rows: 2, vals: [s0, s1] }, strs, opt, mut sc)?
+    let f: File = File.new(schema)
+    f.add_group(schema, 2, [move c0, move c1], opt)
+    let key: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    f.finish_encrypted(schema, key, [0xaa, 0xbb, 0xcc, 0xdd])?
+    let bytes: Vec<u8> = f.take()
+    assert bytes[0..4] == ['P', 'A', 'R', 'E']
+    assert bytes[bytes.len() - 4..bytes.len()] == ['P', 'A', 'R', 'E']
+    // Unencrypted reader refuses PARE file; wrong key fails GCM auth.
+    assert (try parquet.read_metadata_tail(bytes, bytes.len())) is .Err(.UnsupportedSchema { .. })
+    let bad_key: Vec<u8> = key.clone()
+    bad_key[0] = bad_key[0] ^ 0xff
+    assert (try parquet.read_metadata_tail_with_key(bytes, bytes.len(), bad_key)) is .Err(.Foreign { .. })
+    // Correct key decrypts footer metadata and column chunk pages.
+    let .Ok(meta) = parquet.read_metadata_tail_with_key(bytes, bytes.len(), key)? else { assert false; return }
+    assert meta.num_rows == 2 && meta.row_groups.len() == 1
+    assert meta.crypto is .Some(_)
+    let (st0, ln0) = parquet.chunk_span(meta, 0, 0, bytes.len())?
+    assert ln0 > 0
+    let hdr_plain: Vec<u8> = []
+    let body_off: u64 = parquet.decrypt_module_at(bytes, st0, key, [], mut hdr_plain)?
+    assert hdr_plain.len() > 0 && body_off > st0
+    let body_plain: Vec<u8> = []
+    let next_off: u64 = parquet.decrypt_module_at(bytes, body_off, key, [], mut body_plain)?
+    assert body_plain.len() > 0 && next_off <= st0 + ln0
+}

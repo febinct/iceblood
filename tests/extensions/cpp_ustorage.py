@@ -13,6 +13,17 @@ def checks(binary, bridge, library):
     run = cli(binary, plugin)
     attach = "attach 'books' as shelfdb (type shelf, read_only); "
     run(attach + "select sum(id) from shelfdb.items", [(54,)])
+    # A failed table lookup retries the DuckLake view without reopening the storage scan.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).as_posix().replace("'", "''")
+        lake = f"attach 'ducklake:sqlite:{root}/lake.sqlite' as dl (data_path '{root}/data'); "
+        script(binary, plugin, [
+            attach + lake + "create table dl.main.ids as select 18::bigint as id",
+            "create view dl.main.chosen as select id from ids",
+            "select a.id from shelfdb.items a join dl.main.chosen b on a.id = b.id",
+        ], [(18,)])
+        run(attach + lake + "select database_name, readonly from duckdb_databases() "
+            "where database_name in ('shelfdb', 'dl') order by database_name", [("dl", False), ("shelfdb", True)])
     run("attach 'ShElF:prefixed'; select sum(id) from prefixed.items", [(54,)])
     run("attach 'shelf:books' as shelfdb (type shelf); select sum(id) from shelfdb.items", [(54,)])
     run("attach 'typed' as shelfdb (type shelf, flag, off false, count 17, quoted '17', big 3000000000, "

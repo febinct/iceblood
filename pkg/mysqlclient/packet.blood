@@ -1,0 +1,279 @@
+/// MySQL 4.1+ wire packet framing, length-encoded values, handshake, column definitions, and rows.
+namespace mysqlclient
+
+/// Maximum total answer size (1 GiB).
+priv const MOST_MESSAGE: u64 = 1_073_741_824
+/// Maximum single MySQL packet payload (2^24 - 1).
+priv const MAX_PACKET: u64 = 16_777_215
+
+/// Capability flags.
+priv const CAP_LONG_PASSWORD: u32 = 0x0000_0001
+priv const CAP_CONNECT_WITH_DB: u32 = 0x0000_0008
+priv const CAP_PROTOCOL_41: u32 = 0x0000_0200
+priv const CAP_SSL: u32 = 0x0000_0800
+priv const CAP_TRANSACTIONS: u32 = 0x0000_2000
+priv const CAP_SECURE_CONNECTION: u32 = 0x0000_8000
+priv const CAP_MULTI_STATEMENTS: u32 = 0x0001_0000
+priv const CAP_MULTI_RESULTS: u32 = 0x0002_0000
+priv const CAP_PLUGIN_AUTH: u32 = 0x0008_0000
+priv const CAP_DEPRECATE_EOF: u32 = 0x0100_0000
+
+/// Server status flags.
+priv const SERVER_IN_TRANS: u16 = 0x0001
+priv const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008
+
+/// Binary character set / collation ID in `ColumnDefinition41`.
+priv const CHARSET_BINARY: u16 = 63
+/// `utf8mb4_general_ci`, accepted by all MySQL 5.5+ and MariaDB servers.
+priv const CHARSET_UTF8MB4: u8 = 45
+
+/// Reads one logical MySQL packet (assembling 16 MiB continuation frames).
+/// Updates `seq` to the next expected sequence number.
+pub fn Line.read_packet(mut l: Line, mut seq: u8, most: u64, until: u64, stopped: || -> bool from {}) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let out: Vec<u8> = []
+    loop {
+        l.fill(4, until, stopped)?
+        let hdr: [u8] = l.rx.view_range(l.at, l.at + 4)
+        let len: u64 = hdr[0].to_u64() | (hdr[1].to_u64() << 8) | (hdr[2].to_u64() << 16)
+        let got_seq: u8 = hdr[3]
+        if got_seq != seq { fail .Ended { what: "the server sent an out-of-order packet" } }
+        seq = wrap_inc(seq)
+        if out.len() + len > most { fail .Ended { what: "the server's answer is too large" } }
+        l.fill(4 + len, until, stopped)?
+        if len > 0 {
+            out.push_bytes(l.rx.view_range(l.at + 4, l.at + 4 + len))
+        }
+        l.at += 4 + len
+        if len < MAX_PACKET { break }
+    }
+    out
+}
+
+/// Frames `payload` into one or more MySQL packets starting at `seq`, updating `seq`.
+priv fn frame_packet(payload: [u8], mut seq: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + 8)
+    let off: u64 = 0
+    loop {
+        let rem: u64 = payload.len() - off
+        let chunk: u64 = std.num.min(rem, MAX_PACKET)
+        out.push((chunk & 0xff).to_u8())
+        out.push(((chunk >> 8) & 0xff).to_u8())
+        out.push(((chunk >> 16) & 0xff).to_u8())
+        out.push(seq)
+        seq = wrap_inc(seq)
+        if chunk > 0 { out.push_bytes(payload[off..off + chunk]) }
+        off += chunk
+        if chunk < MAX_PACKET { break }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn wrap_inc(x: u8) -> u8 { x + 1 }
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xff).to_u8())
+    out.push((v >> 8).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+priv fn push_nul_str(mut out: Vec<u8>, s: str) {
+    out.push_bytes(s)
+    out.push(0)
+}
+
+priv fn u16_le_at(b: [u8], at: u64) -> Option<u16> {
+    if at + 2 > b.len() { return .None }
+    .Some(b[at].to_u16() | (b[at + 1].to_u16() << 8))
+}
+
+priv fn u32_le_at(b: [u8], at: u64) -> Option<u32> {
+    if at + 4 > b.len() { return .None }
+    .Some(b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24))
+}
+
+/// Reads a MySQL length-encoded integer starting at `at`, advancing `at`. Returns `.None` on `0xfb` (NULL) or truncation.
+priv fn read_lenenc_int(b: [u8], mut at: u64) -> Option<u64> {
+    if at >= b.len() { return .None }
+    let first: u8 = b[at]
+    if first < 0xfb {
+        at += 1
+        return .Some(first.to_u64())
+    }
+    if first == 0xfc {
+        let v: u16 = u16_le_at(b, at + 1)?
+        at += 3
+        return .Some(v.to_u64())
+    }
+    if first == 0xfd {
+        if at + 4 > b.len() { return .None }
+        let v: u64 = b[at + 1].to_u64() | (b[at + 2].to_u64() << 8) | (b[at + 3].to_u64() << 16)
+        at += 4
+        return .Some(v)
+    }
+    if first == 0xfe {
+        if at + 9 > b.len() { return .None }
+        let lo: u64 = u32_le_at(b, at + 1)?.to_u64()
+        let hi: u64 = u32_le_at(b, at + 5)?.to_u64()
+        at += 9
+        return .Some(lo | (hi << 32))
+    }
+    .None
+}
+
+/// Reads a length-encoded byte slice starting at `at`, advancing `at`.
+priv fn read_lenenc_bytes(b: [u8], mut at: u64) -> Option<Vec<u8>> {
+    let n: u64 = read_lenenc_int(b, mut at)?
+    if n > b.len() - at { return .None }
+    let out: Vec<u8> = b[at..at + n].to_vec()
+    at += n
+    .Some(move out)
+}
+
+/// Skips a length-encoded byte slice starting at `at`, advancing `at`.
+priv fn skip_lenenc_bytes(b: [u8], mut at: u64) -> Option<()> {
+    let n: u64 = read_lenenc_int(b, mut at)?
+    if n > b.len() - at { return .None }
+    at += n
+    .Some(())
+}
+
+/// Reads a NUL-terminated UTF-8 string starting at `at`, advancing `at` past the NUL.
+priv fn read_nul_str(b: [u8], mut at: u64) -> Option<str> {
+    let end: u64 = at
+    while end < b.len() && b[end] != 0 { end += 1 }
+    if end >= b.len() { return .None }
+    let s: str = std.text.from_utf8_lossy(b[at..end])
+    at = end + 1
+    .Some(move s)
+}
+
+/// Parsed MySQL `HandshakeV10` packet.
+priv struct Handshake {
+    priv capabilities: u32,
+    priv scramble: Vec<u8>,
+    priv auth_plugin: str,
+}
+
+priv fn parse_handshake(b: [u8]) -> Option<Handshake> {
+    if b.len() < 15 || b[0] != 10 { return .None }
+    let at: u64 = 1
+    let _ = read_nul_str(b, mut at)?
+    // connection_id (4) + auth_plugin_data_part_1 (8) + filler (1) + cap_1 (2) = 15 bytes
+    if at + 15 > b.len() { return .None }
+    let scramble: Vec<u8> = b[at + 4..at + 12].to_vec()
+    let cap_lo: u32 = u16_le_at(b, at + 13)?.to_u32()
+    at += 15
+    let caps: u32 = cap_lo
+    let plugin: str = "mysql_native_password"
+    if at + 16 <= b.len() {
+        // charset (1) + status (2) + cap_hi (2) + auth_data_len (1) + reserved (10)
+        let cap_hi: u32 = u16_le_at(b, at + 3)?.to_u32()
+        caps = cap_lo | (cap_hi << 16)
+        let auth_len: u64 = b[at + 5].to_u64()
+        at += 16
+        if (caps & CAP_SECURE_CONNECTION) != 0 {
+            let part2_len: u64 = if auth_len > 8 { std.num.max(13u64, auth_len - 8) } else { 13 }
+            if at + part2_len > b.len() { return .None }
+            let raw_end: u64 = at + part2_len
+            // Strip trailing NUL byte included in the 21-byte auth_plugin_data.
+            let trim_end: u64 = if raw_end > at && b[raw_end - 1] == 0 { raw_end - 1 } else { raw_end }
+            scramble.push_bytes(b[at..trim_end])
+            at = raw_end
+        }
+        if (caps & CAP_PLUGIN_AUTH) != 0 && at < b.len() {
+            let end: u64 = at
+            while end < b.len() && b[end] != 0 { end += 1 }
+            plugin = std.text.from_utf8_lossy(b[at..end])
+        }
+    }
+    .Some(Handshake { capabilities: caps, scramble: move scramble, auth_plugin: move plugin })
+}
+
+/// Parsed MySQL `ERR` packet (`0xff`).
+priv struct ErrPacket {
+    priv code: str,
+    priv message: str,
+}
+
+priv fn parse_err(b: [u8]) -> ErrPacket {
+    if b.len() < 3 || b[0] != 0xff { return ErrPacket { code: "", message: "the server's error can't be read" } }
+    let at: u64 = 3
+    let code: str = ""
+    if at + 6 <= b.len() && b[at] == '#' {
+        code = plain(std.text.from_utf8_lossy(b[at + 1..at + 6]))
+        at += 6
+    }
+    let msg: str = if at < b.len() { plain(std.text.from_utf8_lossy(b[at..b.len()])) } else { "it doesn't say why" }
+    if msg.len() == 0 { msg = "it doesn't say why" }
+    ErrPacket { code: move code, message: move msg }
+}
+
+/// Parsed `OK` or `CLIENT_DEPRECATE_EOF` packet.
+@derive(Copy)
+priv struct OkPacket {
+    priv affected: u64,
+    priv status_flags: u16,
+}
+
+priv fn parse_ok(b: [u8]) -> Option<OkPacket> {
+    if b.len() < 5 || (b[0] != 0x00 && b[0] != 0xfe) { return .None }
+    let at: u64 = 1
+    let affected: u64 = read_lenenc_int(b, mut at)?
+    let _ = read_lenenc_int(b, mut at)?
+    let status: u16 = u16_le_at(b, at)?
+    .Some(OkPacket { affected: affected, status_flags: status })
+}
+
+/// Parses a classic `EOF` packet (`0xfe`, 5 bytes), returning `status_flags`.
+priv fn parse_eof_status(b: [u8]) -> Option<u16> {
+    if b.len() < 5 || b[0] != 0xfe { return .None }
+    u16_le_at(b, 3)
+}
+
+/// Whether a MySQL text-protocol column carries raw binary bytes (as opposed to ASCII numbers/dates or UTF-8 text).
+priv fn is_binary_type(col_type: u8, charset: u16) -> bool {
+    if charset != CHARSET_BINARY { return false }
+    // VARCHAR(0x0f), BIT(0x10), TINY_BLOB(0xf9)..BLOB(0xfc), VAR_STRING(0xfd), STRING(0xfe), GEOMETRY(0xff).
+    col_type == 0x0f || col_type == 0x10 || col_type >= 0xf9
+}
+
+/// Parses a `ColumnDefinition41` packet, returning `(column_name, is_binary, column_type)`.
+priv fn parse_column_def(b: [u8]) -> Option<(str, bool, u8)> {
+    let at: u64 = 0
+    // catalog, schema, table, org_table
+    for _ in 0..4 { skip_lenenc_bytes(b, mut at)? }
+    let name_bytes: Vec<u8> = read_lenenc_bytes(b, mut at)?
+    let .Ok(name) = try std.text.from_utf8(name_bytes) else { return .None }
+    // org_name
+    skip_lenenc_bytes(b, mut at)?
+    // fixed-length fields marker (0x0c) + charset(2) + length(4) + type(1) + flags(2) + decimals(1) + filler(2)
+    let fixed_len: u64 = read_lenenc_int(b, mut at)?
+    if fixed_len < 10 || at + fixed_len > b.len() { return .None }
+    let charset: u16 = u16_le_at(b, at)?
+    let col_type: u8 = b[at + 6]
+    .Some((move name, is_binary_type(col_type, charset), col_type))
+}
+
+/// Parses one TextResultset row of `width` columns (`0xfb` => `.None`, else raw length-encoded bytes).
+priv fn parse_text_row(b: [u8], width: u64) -> Option<Vec<Option<Vec<u8>>>> {
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(width)
+    let at: u64 = 0
+    for _ in 0..width {
+        if at >= b.len() { return .None }
+        if b[at] == 0xfb {
+            at += 1
+            out.push(.None)
+        } else {
+            let v: Vec<u8> = read_lenenc_bytes(b, mut at)?
+            out.push(.Some(move v))
+        }
+    }
+    if at == b.len() { .Some(move out) } else { .None }
+}

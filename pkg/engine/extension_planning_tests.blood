@@ -275,3 +275,26 @@ test "empty projections and pruned VALUES keep their cardinality across planning
         }
     }
 }
+
+test "planning preserves positional counts only for unchanged row number joins" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        for (tail, original, changed) in [("", "3", "5"), (" positional join range(4) c(k)", "4", "6")] {
+            let s = planning_bound("select count(*) as n from range(2) a(i) positional join range(10, 13) b(j)$tail")?
+            let .Some(payload) = planning_projection(s) else { assert false; return }
+            assert payload.contains("1:c0,2,r1,r3\n")
+            apply_projection(mut s, payload, false)?
+            assert has_positional(s.plan)
+            let before = Prepared { statement: optimize(s), tables: [] }
+            assert before.run(pool, scan.ScanOptions {})?.show(0, 0) == original
+
+            // Disjoint data keys leave all five rows unmatched. Their coalesced
+            // positions are 1, 2, 1, 2, 3, so the next join adds only position 4.
+            apply_projection(mut s, payload.replace("1:c0,2,r1,r3\n", "1:c0,2,r0,r2\n"), false)?
+            assert !has_positional(s.plan)
+            let after = Prepared { statement: optimize(s), tables: [] }
+            assert after.run(pool, scan.ScanOptions {})?.show(0, 0) == changed
+        }
+    }
+}

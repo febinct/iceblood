@@ -52,6 +52,49 @@ test "rows wait for those before them and join them" {
     }
 }
 
+test "rows behind a late row group are joined before it is there" {
+    provide { std.tasks.PoolTasks } {
+        let o: Outlet = line_outlet(100)?
+        for r in [1u64, 2, 3, 5, 6] { leave_some(o, 0, r, 50) }
+        // The first and the fifth aren't done.
+        assert o.settle(0, 0, 1, false, [(1, 4), (5, 7)])
+        leave_some(o, 0, 0, 10)
+        leave_some(o, 0, 4, 10)
+        o.send_waiting(1)
+        let got: Vec<(u64, u64, u64)> = groups_sent(o)
+        o.close()
+        assert got == [(0, 0, 10), (0, 1, 100), (0, 3, 60), (0, 5, 100)]
+    }
+}
+
+test "late rows don't join others across stretches that were sent" {
+    provide { std.tasks.PoolTasks } {
+        let o: Outlet = line_outlet(100)?
+        for r in [1u64, 2, 5, 6, 9] { leave_some(o, 0, r, 50) }
+        assert o.settle(0, 0, 1, false, [(1, 3), (5, 7)])
+        for r in [3u64, 8] { leave_some(o, 0, r, 10) }
+        assert o.settle(0, 10, 1, false)
+        o.send_waiting(1)
+        let got: Vec<(u64, u64, u64)> = groups_sent(o)
+        o.close()
+        assert got == [(0, 1, 100), (0, 3, 10), (0, 5, 100), (0, 8, 60)]
+    }
+}
+
+test "rows after a late row group that was sent stay apart from those before it" {
+    provide { std.tasks.PoolTasks } {
+        let o: Outlet = line_outlet(100)?
+        o.note_sent(unit_place(0, 3))
+        for r in [5u64, 6] { leave_some(o, 0, r, 50) }
+        assert o.settle(0, 0, 1, false, [(5, 7)])
+        for r in [2u64, 4, 7] { leave_some(o, 0, r, 10) }
+        o.send_waiting(1)
+        let got: Vec<(u64, u64, u64)> = groups_sent(o)
+        o.close()
+        assert got == [(0, 2, 10), (0, 4, 10), (0, 5, 100), (0, 7, 10)]
+    }
+}
+
 test "rows on both sides of a row group that was sent stay apart" {
     provide { std.tasks.PoolTasks } {
         let o: Outlet = line_outlet(100)?
@@ -77,6 +120,46 @@ test "rows of a branch that is late don't join those behind a row group that was
         let got: Vec<(u64, u64, u64)> = groups_sent(o)
         o.close()
         assert got == [(0, 0, 5), (1, 0, 90), (1, 1, 95)] || got == [(0, 0, 5), (1, 0, 90), (1, 1, 90), (1, 2, 5)]
+    }
+}
+
+test "rows of two branches don't join across one between them that isn't done" {
+    provide { std.tasks.PoolTasks } {
+        let o: Outlet = line_outlet(100)?
+        leave_some(o, 0, 0, 10)
+        assert o.settle(0, std.u64.MAX, 1, false)
+        leave_some(o, 2, 0, 10)
+        leave_some(o, 2, 1, 90)
+        // Nothing of branch 1 waits, but its rows are still to come.
+        o.ask_upto()
+        assert o.settle(2, std.u64.MAX, 1, false)
+        leave_some(o, 1, 0, 95)
+        o.ask_upto()
+        assert o.settle(1, std.u64.MAX, 1, false)
+        o.send_waiting(1)
+        let got: Vec<(u64, u64, u64)> = groups_sent(o)
+        o.close()
+        assert got == [(0, 0, 10), (1, 0, 95), (2, 0, 100)]
+    }
+}
+
+test "a row group that was sent stays known while a branch before it isn't done" {
+    provide { std.tasks.PoolTasks } {
+        let o: Outlet = line_outlet(100)?
+        o.note_sent(unit_place(2, 0))
+        assert o.settle(2, std.u64.MAX, 1, false)
+        leave_some(o, 0, 0, 10)
+        leave_some(o, 3, 0, 10)
+        assert o.settle(3, std.u64.MAX, 1, false)
+        o.ask_upto()
+        assert o.settle(0, std.u64.MAX, 1, false)
+        leave_some(o, 1, 0, 10)
+        o.ask_upto()
+        assert o.settle(1, std.u64.MAX, 1, false)
+        o.send_waiting(1)
+        let got: Vec<(u64, u64, u64)> = groups_sent(o)
+        o.close()
+        assert got == [(0, 0, 20), (3, 0, 10)]
     }
 }
 
@@ -129,5 +212,73 @@ test "a writer that asks is told up to where all was sent" {
         o.close()
         // The second pile might still have grown, and waited.
         assert told == [5]
+    }
+}
+
+test "rows of a wide table are sent before there is a row group for each worker" {
+    provide { std.tasks.PoolTasks } {
+        let o: Outlet = line_outlet(100)?
+        for r in 0..3 { leave_some(o, 0, r, 60) }
+        let bytes: u64 = WAITING_BYTES * 4
+        o.line_up.with(|mut l: LineUp| -> () { for i in 0..3 { l.waiting[i].bytes = bytes } })
+        // 180 rows, where four workers fill 400. Both runs go, as either has more bytes than may wait.
+        assert o.settle(0, 3, 4, false)
+        assert o.line_up.with(|mut l: LineUp| -> bool { l.runs.len() == 0 && l.waiting.len() == 1 })
+        o.send_waiting(4)
+        let got: Vec<(u64, u64, u64)> = groups_sent(o)
+        o.close()
+        assert got == [(0, 0, 60), (0, 1, 60), (0, 2, 60)]
+    }
+}
+
+test "rows behind a file that isn't done are sent once they take half the room" {
+    provide { std.tasks.PoolTasks } {
+        let o: Outlet = line_outlet(100)?
+        for r in 1..5 { leave_some(o, 0, r, 10 * r) }
+        assert o.relieve()
+        assert o.line_up.with(|mut l: LineUp| -> bool {
+            for i in 0..4 { l.waiting[i].bytes = if i == 2 { (1 << 27) + 1 } else { 1 << 27 } }
+            l.waiting.len() == 4
+        })
+        // 512 MB of 1 GB: the largest goes, and then there is room.
+        assert o.relieve()
+        leave_some(o, 0, 0, 5)
+        assert o.settle(0, 5, 1, false)
+        o.send_waiting(1)
+        let got: Vec<(u64, u64, u64)> = groups_sent(o)
+        o.close()
+        // Nothing joins across the one that was sent.
+        assert got == [(0, 0, 35), (0, 3, 30), (0, 4, 40)]
+    }
+}
+
+test "a table's short stretches make whole row groups where little may wait" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(3)
+        cx.limit_memory(64, "/spill")
+        // As a split into many pieces leaves them: 200 stretches of 500 rows.
+        let parts: Vec<u64> = []
+        for k in 0..200u64 {
+            let t: u64 = cx.add(Rows { n: 500, cols: [Col { vals: [(k * 500 + i).to_i64() for i in 0..500u64], ..Col.new(.Int, 0) }] }, [1])
+            cx.evict(t)?
+            parts.push(t)
+        }
+        let t: u64 = cx.stack(parts)?
+        // Workers may gather a whole row group.
+        cx.disk.memory = 1 << 26
+        assert cx.on_disk(t)
+        let s: pqwrite.Schema = pqwrite.Schema.new([tabular.Field { id: 1, name: "i", typ: .Long, required: false, initial: .Null, label: "long" }])?
+        let o: Outlet = Outlet.new(s, pqwrite.Options { group_rows: 10_000 }, 10_000, 0, [], [], 1 << 14, .None, true)
+        o.keep_order()
+        let (halt, tight): (std.sync.Atomic<bool>, std.sync.Atomic<bool>) = (std.sync.Atomic.new(false), std.sync.Atomic.new(false))
+        let ran: Result<Vec<Worker>, Error> = try cx.run_once(Pipeline { source: .Table { table: t }, steps: [], finish: .Collect { ids: [1] } }, 0, .None, Flags { halt: halt, tight: tight }, .Some(o))
+        o.send_waiting(3)
+        let got: Vec<(u64, u64, u64)> = groups_sent(o)
+        o.close()
+        cx.close()
+        assert ran?.all(|w: Worker| -> bool { w.error is .None })
+        assert got.fold(0, |n: u64, g: (u64, u64, u64)| -> u64 { n + g.2 }) == 100_000
+        // One for each of the 200 stretches if those counted as full ones. A worker takes 20 at once, and what is left of those may go by itself.
+        assert got.len() <= 24
     }
 }

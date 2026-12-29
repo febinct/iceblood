@@ -22,6 +22,8 @@ priv struct TableStats {
     priv scans: Vec<Vec<tabular.Pred>> = [],
     /// How many scans of it the statement has, once [[footers_ahead]] counted them.
     priv reads: u64 = 0,
+    /// Whether [[footers_ahead]] skipped its files because its scans wait only on join keys that read no table.
+    priv deferred: bool = false,
     /// What `files` go back under to [[objstore.Pool.listings]], unless they are few or not all.
     priv key: Option<iceberg.ListingKey> = .None,
     /// How many of `files` are of each data manifest.
@@ -44,35 +46,94 @@ priv fn store_error(e: objstore.StoreError) -> exec.Error { .Scan { error: .Stor
 
 priv fn table_error(url: str, e: tabular.Error) -> exec.Error { .Scan { error: .Table { url: url.clone(), error: e.clone() } } }
 
-/// What the scans of one table read: the filters of each, and every column.
+/// What the scans of one table read: the filters of each, every column, and any primary sort-key columns above them.
 priv struct Wants {
     priv specs: Vec<scan.ScanSpec>,
     priv ids: Vec<i32>,
+    priv order_ids: Vec<i32> = [],
+}
+
+/// Traces sort-key column `col` down through projections and filters to a base `Scan`, returning `(table, field_id)`.
+priv fn ordered_scan_field(p: Plan, col: u64, tables: Vec<TableInfo>) -> Option<(u64, i32)> {
+    match p {
+        .Scan { table, ids, fields, .. } => {
+            for i in 0..ids.len() {
+                if ids[i] == col && fields[i] != PLACE { return .Some((table, tables[table].table.fields[fields[i]].id)) }
+            }
+            .None
+        }
+        .Filter { input, .. } => ordered_scan_field(input, col, tables),
+        .Project { input, items } => {
+            for (id, e) in items {
+                if id == col { return if e.op == .Col { ordered_scan_field(input, e.v.to_u64(), tables) } else { .None } }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv struct ObservedScans {
+    priv tables: view Vec<TableInfo>,
+    priv columns: view Vec<ColumnInfo>,
+    priv out: Vec<Wants>,
+}
+
+impl PlanVisitor for ObservedScans {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Sort { input, keys, .. } && keys.len() > 0 {
+            if ordered_scan_field(input, keys[0].id, v.tables) is .Some((table, id)) {
+                if !v.out[table].order_ids.contains(id) { v.out[table].order_ids.push(id) }
+            }
+        }
+        if p is .Scan { table, ids, fields, filter, extra } {
+            let rest: Vec<exec.Ex> = []
+            let t: view tabular.Table = v.tables[table].table
+            let d: ScanDraft = draft_scan(t, table, ids, fields, extra, filter, v.columns, mut rest)
+            for i in 0..fields.len() {
+                let f = fields[i]
+                if f != PLACE { let id: i32 = v.tables[table].table.fields[f].id; v.out[table].ids.push(id) }
+            }
+            for i in 0..extra.len() {
+                let f = extra[i].1
+                if f != PLACE { let id: i32 = v.tables[table].table.fields[f].id; v.out[table].ids.push(id) }
+            }
+            v.out[table].specs.push(move d.spec)
+        }
+        visit_inputs(p, mut v)
+    }
 }
 
 priv fn note_scans(p: Plan, tables: Vec<TableInfo>, columns: Vec<ColumnInfo>, mut out: Vec<Wants>) {
-    if p is .Scan { table, ids, fields, filter, extra } {
-        let rest: Vec<exec.Ex> = []
-        let t: view tabular.Table = tables[table].table
-        let mine: Vec<i32> = []
-        let d: ScanDraft = draft_scan(t, table, ids, fields, extra, filter, columns, mut rest)
-        for f in fields { if f != PLACE { mine.push(t.fields[f].id) } }
-        for (_, f) in extra { if f != PLACE { mine.push(t.fields[f].id) } }
-        out[table].ids.append_copy(mine)
-        out[table].specs.push(d.spec.clone())
+    let v = ObservedScans { tables: tables, columns: columns, out: std.mem.take(mut out) }
+    let _ = v.node(p)
+    out = move v.out
+}
+
+priv struct SteadyScans {
+    priv tables: view Vec<TableInfo>,
+    priv columns: view Vec<ColumnInfo>,
+    priv out: Vec<(u64, scan.ScanSpec)>,
+}
+
+impl PlanVisitor for SteadyScans {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Region { inner: reg } && reg.parts.len() == 1 && reg.hung.len() > 0 && reg.hung.all(|h: Hung| -> bool { h.join.kind is .Left | .Anti | .Mark }) {
+            if reg.parts[0] is .Scan { table, ids, fields, filter, extra } {
+                let rest: Vec<exec.Ex> = []
+                let d: ScanDraft = draft_scan(v.tables[table].table, table, ids, fields, extra, filter, v.columns, mut rest)
+                v.out.push((table, move d.spec))
+            }
+        }
+        visit_inputs(p, mut v)
     }
-    for i in p.inputs() { note_scans(i, tables, columns, mut out) }
 }
 
 /// The scans in `p` whose rows all go into left, anti and mark joins, so that no keys can spare any of their pages.
 priv fn note_steady(p: Plan, tables: Vec<TableInfo>, columns: Vec<ColumnInfo>, mut out: Vec<(u64, scan.ScanSpec)>) {
-    if p is .Region { inner: reg } && reg.parts.len() == 1 && reg.hung.len() > 0 && reg.hung.all(|h: Hung| -> bool { h.join.kind is .Left | .Anti | .Mark }) {
-        if reg.parts[0] is .Scan { table, ids, fields, filter, extra } {
-            let rest: Vec<exec.Ex> = []
-            out.push((table, draft_scan(tables[table].table, table, ids, fields, extra, filter, columns, mut rest).spec.clone()))
-        }
-    }
-    for i in p.inputs() { note_steady(i, tables, columns, mut out) }
+    let v = SteadyScans { tables: tables, columns: columns, out: std.mem.take(mut out) }
+    let _ = v.node(p)
+    out = move v.out
 }
 
 /// How much one scan of a table takes.
@@ -85,6 +146,12 @@ priv struct Need {
     priv stops: bool,
 }
 
+priv struct ScanNeeds { priv out: Vec<Need> }
+
+impl PlanVisitor for ScanNeeds {
+    fn node(mut v: Self, p: Plan) -> bool { note_needs(p, .None, false, mut v.out); false }
+}
+
 /// Notes what the scans of `p` need, when the plan above it takes `most` rows of any kind. `cut` says that it
 /// does so after a filter.
 priv fn note_needs(p: Plan, most: Option<u64>, cut: bool, mut out: Vec<Need>) {
@@ -93,7 +160,11 @@ priv fn note_needs(p: Plan, most: Option<u64>, cut: bool, mut out: Vec<Need>) {
         .Project { input, .. } => { note_needs(input, most, cut, mut out) }
         .Filter { input, .. } => { note_needs(input, most, true, mut out) }
         .Sort { input, keys, limit, offset } => { note_needs(input, if keys.len() == 0 && limit is .Some(n) { .Some(std.u64.saturating_add(n, offset)) } else { .None }, false, mut out) }
-        _ => { for i in p.inputs() { note_needs(i, .None, false, mut out) } }
+        _ => {
+            let v = ScanNeeds { out: std.mem.take(mut out) }
+            let _ = visit_inputs(p, mut v)
+            out = move v.out
+        }
     }
 }
 
@@ -199,7 +270,7 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
     let keyed: Vec<Option<Vec<i32>>> = [pool.last_keys(t.table.location) for t in tables]
     for k in 0..wants.len() { if keyed[k] is .Some(ids) { for id in ids { if !wants[k].ids.contains(id) { wants[k].ids.push(id) } } } }
     let counted: Vec<bool> = if counts { only_counted(s, tables.len()) } else { [false for _ in tables] }
-    let told: Vec<Telling> = if counts { telling(s, tables.len()) } else { [.Nothing for _ in tables] }
+    let told: Vec<Telling> = if counts { telling_to_spare(s, tables) } else { [.Nothing for _ in tables] }
     let out: Vec<TableStats> = [TableStats { rows: 0.0, files: [] } for _ in tables]
     let lists: Vec<str> = []
     let maybe: Vec<str> = []
@@ -227,8 +298,11 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
     let here: Map<str, Vec<u8>> = Map.new()
     let picked: Vec<Option<FromList>> = [.None for _ in tables]
     if lists.len() > 0 {
-        if pool.workers() == 0 { fail wrong("a scan needs workers") }
-        read_lists_and_ends(tables, at, counted, pool)
+        let skip_ends: Vec<bool> = if at.all(|k: u64| -> bool { names_metadata(tables[k].path) }) {
+            let (ahead, deferred) = ahead_wants_of(s, tables)
+            [counted[k] || (deferred[k] && ahead[k].specs.len() == 0) for k in 0..tables.len()]
+        } else { counted.clone() }
+        read_lists_and_ends(tables, at, skip_ends, pool)
         // The manifests of one table don't wait for the lists of others.
         let wrong_list: Option<exec.Error> = .None
         let (_, early) = pool.read_frozen_then(lists, maybe, |i: u64, body: Vec<u8>| -> Vec<(str, u64)> {
@@ -285,27 +359,159 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
     for k in 0..tables.len() { out[k].scans = scans[k].clone() }
     if all.len() == 0 {
         add_parts(mut parted, mut out)
+        if counts { iceberg_text_stats(s, tables, told, mut out, pool) }
         return out
     }
     let whole: Vec<tabular.Table> = [t.table.clone() for t in tables]
     let found: Vec<Vec<tabular.Entry>> = scan.list_files(whole, all, kept, scans, move here, pool, unknown) catch { e => fail .Scan { error: e.clone() } }
     add_found(all, move found, mut parted, mut out)
     add_parts(mut parted, mut out)
+    if counts { iceberg_text_stats(s, tables, told, mut out, pool) }
     out
+}
+
+/// For Iceberg tables answered wholly by totals (`Telling.All`), reads Parquet footers of at most [[FOOTERS_FIRST]]
+/// candidate files per table to obtain exact text `MIN`/`MAX` bounds.
+priv fn iceberg_text_stats(s: Statement, tables: Vec<TableInfo>, told: Vec<Telling>, mut out: Vec<TableStats>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let asked: Vec<Vec<(i32, bool, bool)>> = text_totals_asked(s, tables)
+    for k in 0..tables.len() {
+        if told[k] != .All || asked[k].len() == 0 || !tells_rows(out[k]) { continue }
+        if !out[k].files.all(|e: tabular.Entry| -> bool { e.format == "parquet" && e.inline.len() == 0 && e.encryption_key.bytes.len() == 0 && e.size >= 12 }) { continue }
+        let .Some(open) = iceberg_text_candidates(out[k].files, asked[k]) else { continue }
+        if open.len() == 0 || open.len() > FOOTERS_FIRST { continue }
+        if !open.all(|i: u64| -> bool { (try scan.check_named(tables[k].table, out[k].files[i].url)) is .Ok(_) }) { continue }
+        let ids: Vec<i32> = [x.0 for x in asked[k]]
+        // On error (missing, encrypted or corrupt file), leave manifest bounds intact so the scan runs and reports it.
+        if (try scan.measure_iceberg_text(tables[k].table, mut out[k].files, open, ids, pool)) is .Err(_) { continue }
+    }
+}
+
+/// Candidate file indices in `files` whose Parquet footers need reading for Iceberg text `MIN`/`MAX` `asked`.
+/// `.None` if metadata is contradictory or candidates exceed [[FOOTERS_FIRST]].
+priv fn iceberg_text_candidates(files: [tabular.Entry], asked: Vec<(i32, bool, bool)>) -> Option<Vec<u64>> {
+    let chosen: Vec<bool> = [false for _ in files]
+    let count: u64 = 0
+    for (fid, want_min, want_max) in asked {
+        let least_hi: Option<Vec<u8>> = .None
+        let greatest_lo: Option<Vec<u8>> = .None
+        for e in files {
+            if e.rows == 0 { continue }
+            for b in e.bounds {
+                if b.field_id != fid { continue }
+                let all_null: bool = b.values > 0 && b.values.to_u64() == e.rows && b.nulls == b.values
+                if all_null {
+                    if b.lo is .Some(_) || b.hi is .Some(_) { return .None }
+                    break
+                }
+                if b.values >= 0 && b.nulls > b.values { return .None }
+                if b.lo is .Some(l) && b.hi is .Some(h) && std.slice.cmp(l, h) == .Greater { break }
+                if b.hi is .Some(h) {
+                    if least_hi is .Some(cur) { if std.slice.cmp(h, cur) == .Less { least_hi = .Some(h.clone()) } } else { least_hi = .Some(h.clone()) }
+                }
+                if b.lo is .Some(l) {
+                    if greatest_lo is .Some(cur) { if std.slice.cmp(l, cur) == .Greater { greatest_lo = .Some(l.clone()) } } else { greatest_lo = .Some(l.clone()) }
+                }
+                break
+            }
+        }
+        for i in 0..files.len() {
+            if files[i].rows == 0 || chosen[i] { continue }
+            let found: Option<tabular.Bounds> = tabular.bounds_of(files[i], fid)
+            let need: bool = match found {
+                .None => true,
+                .Some(b) => {
+                    if b.values > 0 && b.values.to_u64() == files[i].rows && b.nulls == b.values {
+                        false
+                    } else {
+                        let inv: bool = b.lo is .Some(l) && b.hi is .Some(h) && std.slice.cmp(l, h) == .Greater
+                        let min_cand: bool = want_min && !b.lo_exact && (inv || b.lo is .None || least_hi is .None || (b.lo is .Some(l) && least_hi is .Some(mh) && std.slice.cmp(l, mh) != .Greater))
+                        let max_cand: bool = want_max && !b.hi_exact && (inv || b.hi is .None || greatest_lo is .None || (b.hi is .Some(h) && greatest_lo is .Some(ml) && std.slice.cmp(h, ml) != .Less))
+                        min_cand || max_cand
+                    }
+                }
+            }
+            if need {
+                chosen[i] = true
+                count += 1
+                if count > FOOTERS_FIRST { return .None }
+            }
+        }
+    }
+    .Some([i for i in 0..chosen.len() if chosen[i]])
 }
 
 /// The footers read before a scan, for the rows and bounds in them. Where more files may have wanted rows, the
 /// scan opens each as it gets to it.
 priv const FOOTERS_FIRST: u64 = 64
 
+/// [[telling]], downgrading `.Part` to `.Nothing` for tables where answering the footer-told aggregates neither
+/// drops a scan nor removes any column from a scan that still runs.
+priv fn telling_to_spare(s: Statement, tables: Vec<TableInfo>) -> Vec<Telling> {
+    let told: Vec<Telling> = telling(s, tables.len())
+    if !told.any(|t: Telling| -> bool { t == .Part }) { return told }
+    let spared: Vec<bool> = [false for _ in tables]
+    note_sparing_files(s.plan, tables, mut spared)
+    for q in s.params { note_sparing_files(q.plan, tables, mut spared) }
+    for q in s.shared { note_sparing_files(q, tables, mut spared) }
+    for k in 0..told.len() { if told[k] == .Part && !spared[k] { told[k] = .Nothing } }
+    told
+}
+
+/// Marks in `spared` each table that has a scan where footer totals either answer every aggregate or drop a scanned column.
+priv fn note_sparing_files(p: Plan, tables: Vec<TableInfo>, mut spared: Vec<bool>) {
+    if p is .Aggregate { input, agg } && over_files(input, agg) is .Some(o) {
+        if spares_scan_work(o, tables[o.table]) { spared[o.table] = true }
+        return
+    }
+    for i in p.inputs() { note_sparing_files(i, tables, mut spared) }
+}
+
+priv fn spares_scan_work(o: OverFiles, info: TableInfo) -> bool {
+    if o.aggs.all(|a: exec.Agg| -> bool { may_tell(a) }) { return true }
+    let kept: Vec<u64> = []
+    let kept_adds_up: bool = true
+    for a in o.aggs {
+        if may_tell(a) { continue }
+        if a.distinct || a.filter.len() > 0 || !(a.kind is .Sum | .Avg) || a.arg.len() != 1 || a.arg[0].op != .Col || !a.arg[0].typ.is_exact() { kept_adds_up = false }
+        for e in a.arg { kept.append_copy(e.column_list()) }
+        for e in a.filter { kept.append_copy(e.column_list()) }
+    }
+    let t: view tabular.Table = info.table
+    let can_bound: bool = info.source is .None && info.only is .None
+    for a in o.aggs {
+        if !may_tell(a) || a.arg.len() == 0 { continue }
+        if a.kind != .Count && !can_bound { continue }
+        let cols: Vec<u64> = a.arg[0].column_list()
+        if cols.len() != 1 { continue }
+        let .Ok(i) = try o.ids.index_of(cols[0]) else { continue }
+        if o.fields[i] == PLACE { continue }
+        let f: view tabular.Field = t.fields[o.fields[i]]
+        if f.nested.len() > 0 || f.inside { continue }
+        // Dropping this aggregate either removes a column from the scan, or removes a MIN/MAX that would disable
+        // dictionary-run summing (`Prog.adds_up`) on the remaining SUM/AVG aggregates.
+        if !kept.contains(cols[0]) || kept_adds_up && a.kind is .Min | .Max { return true }
+    }
+    false
+}
+
 /// The same of plain files, whose footers say it, and of files that a source lists without their rows. All of
 /// them are read if they are `told` to answer everything, or a part where that costs no request.
 priv fn file_stats(t: tabular.Table, move files: Vec<tabular.Entry>, w: Wants, told: Telling, pool: objstore.Pool) -> TableStats needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
-    let open: Vec<u64> = [i for i in 0..files.len() if !files[i].counted && scan.rows_guessed(files[i]) is .None && w.specs.any(|s: scan.ScanSpec| -> bool { scan.files_for(t, s, [files[i].clone()]).len() > 0 })]
     // Row offsets take the row counts of every file.
     let all: bool = told == .All || told == .Part && files.all(|f: tabular.Entry| -> bool { objstore.is_local(f.url) }) || w.specs.any(|s: scan.ScanSpec| -> bool { s.counts() })
-    // Of many files, one says about how many rows a byte holds, unless it is known of others.
-    if !all && open.len() > FOOTERS_FIRST { open.truncate(if files.any(|f: tabular.Entry| -> bool { f.rows > 0 && f.content == .Data }) { 0 } else { 1 }) }
+    let bad: Vec<u64> = scan.fill_cached_bounds(t, mut files, w.specs, w.order_ids, if all { w.ids } else { [] }, all, pool)
+    let open: Vec<u64> = []
+    if files.any(|f: tabular.Entry| -> bool { !f.counted }) {
+        let filters: Vec<scan.FileFilter> = [scan.FileFilter.new(t, s, [], files.len()) for s in w.specs]
+        for i in 0..files.len() {
+            if !files[i].counted && !bad.contains(i) && files[i].encryption_key.bytes.len() == 0 && scan.rows_guessed(files[i]) is .None && filters.any(|f: scan.FileFilter| -> bool { f.takes(t, files[i]) }) {
+                open.push(i)
+                if !all && open.len() > FOOTERS_FIRST { break }
+            }
+        }
+        // Of many files, one says about how many rows a byte holds, unless it is known of others.
+        if !all && open.len() > FOOTERS_FIRST { open.truncate(if files.any(|f: tabular.Entry| -> bool { f.rows > 0 && f.content == .Data }) { 0 } else { 1 }) }
+    }
     let out = TableStats { rows: 0.0, files: move files }
     if open.len() > 0 { scan.measure_all(t, mut out.files, open, w.ids, pool) catch { e => fail .Scan { error: e.clone() } } }
     let (rows, bytes): (f64, f64) = (0.0, 0.0)
@@ -406,23 +612,283 @@ priv fn relation(r: Runner, d: ScanDraft) -> scan.Relation {
 /// the keys of earlier ones may rule most of them out. Up to it, a wait at the start of that scan costs more.
 priv const FEW_FILES: u64 = 64
 
+/// Memoized results of [[reads_no_table]] for shared queries and scalar parameters, so a DAG of CTEs is walked once.
+priv struct NoTableMemo {
+    priv shared: Map<u64, bool> = Map.new(),
+    priv params: Map<u64, bool> = Map.new(),
+}
+
+/// Whether `e` references a scalar subquery parameter whose plan reads a table.
+priv fn expr_reads_table(e: exec.Ex, shared: Vec<Plan>, params: Vec<Param>, mut seen_shared: Vec<u64>, mut seen_params: Vec<u64>, mut memo: NoTableMemo) -> bool {
+    if e.op == .Param {
+        let k: u64 = e.v.to_u64()
+        if memo.params.lookup(k) is .Some(ok) { return !ok }
+        if k >= params.len() || seen_params.contains(k) { return true }
+        seen_params.push(k)
+        let ok: bool = reads_no_table_in(params[k].plan, shared, params, mut seen_shared, mut seen_params, mut memo)
+        let _ = seen_params.try_pop()
+        memo.params.insert(k, ok)
+        return !ok
+    }
+    for a in e.args { if expr_reads_table(a, shared, params, mut seen_shared, mut seen_params, mut memo) { return true } }
+    false
+}
+
+priv fn reads_no_table_in(p: Plan, shared: Vec<Plan>, params: Vec<Param>, mut seen_shared: Vec<u64>, mut seen_params: Vec<u64>, mut memo: NoTableMemo) -> bool {
+    for e in own_expressions(p) {
+        if expr_reads_table(e, shared, params, mut seen_shared, mut seen_params, mut memo) { return false }
+    }
+    match p {
+        .One | .Rows { .. } | .Held { .. } | .Stored { .. } => true,
+        .Scan { .. } | .Recurse { .. } | .Secure { .. } => false,
+        .Shared { query, .. } => {
+            if memo.shared.lookup(query) is .Some(ok) { return ok }
+            if query >= shared.len() || seen_shared.contains(query) { return false }
+            seen_shared.push(query)
+            let ok: bool = reads_no_table_in(shared[query], shared, params, mut seen_shared, mut seen_params, mut memo)
+            let _ = seen_shared.try_pop()
+            memo.shared.insert(query, ok)
+            ok
+        }
+        _ => {
+            for i in p.inputs() { if !reads_no_table_in(i, shared, params, mut seen_shared, mut seen_params, mut memo) { return false } }
+            true
+        }
+    }
+}
+
+/// Whether `p` reads no table, so its join keys are in memory before any store request could be answered.
+priv fn reads_no_table(p: Plan, shared: Vec<Plan>, params: Vec<Param>) -> bool {
+    let seen_shared: Vec<u64> = []
+    let seen_params: Vec<u64> = []
+    let memo = NoTableMemo {}
+    reads_no_table_in(p, shared, params, mut seen_shared, mut seen_params, mut memo)
+}
+
+priv fn reads_no_table_memo(p: Plan, shared: Vec<Plan>, params: Vec<Param>, mut memo: NoTableMemo) -> bool {
+    let seen_shared: Vec<u64> = []
+    let seen_params: Vec<u64> = []
+    reads_no_table_in(p, shared, params, mut seen_shared, mut seen_params, mut memo)
+}
+
+priv fn mark_equal_class(classes: Vec<Vec<u64>>, id: u64, mut out: Map<u64, bool>) {
+    out.insert(id, true)
+    for cls in classes {
+        if cls.contains(id) {
+            for x in cls { out.insert(x, true) }
+        }
+    }
+}
+
+priv fn key_pair(e: exec.Ex) -> Option<(u64, u64)> {
+    if e.op == .Same && e.args[0].op == .Col && e.args[1].op == .Col { return .Some((e.args[0].v.to_u64(), e.args[1].v.to_u64())) }
+    column_pair(e)
+}
+
+/// Collects the scans of `p` eligible for speculative read-ahead in [[footers_ahead]]. Scans filtered by an equality
+/// on a plain column against an input that reads no table (and a join kind that drops unmatched target rows) are
+/// left out and noted in `skipped`, so their files are not requested before those keys are applied.
+priv fn note_scans_ahead(
+    p: Plan, inherited: Map<u64, bool>, shared: Vec<Plan>, params: Vec<Param>, tables: Vec<TableInfo>, columns: Vec<ColumnInfo>,
+    mut memo: NoTableMemo, mut out: Vec<Wants>, mut skipped: Vec<bool>,
+) {
+    match p {
+        .Scan { table, ids, fields, filter, extra } => {
+            let t: view tabular.Table = tables[table].table
+            let filtered: bool = for i in 0..ids.len() {
+                if inherited.contains(ids[i]) && fields[i] != PLACE && !(t.fields[fields[i]].id is tabular.COUNT_ID | tabular.GROUP_ID) { break true }
+            } else { false }
+            if filtered {
+                skipped[table] = true
+                return
+            }
+            let rest: Vec<exec.Ex> = []
+            let d: ScanDraft = draft_scan(t, table, ids, fields, extra, filter, columns, mut rest)
+            for f in fields { if f != PLACE { out[table].ids.push(t.fields[f].id) } }
+            for (_, f) in extra { if f != PLACE { out[table].ids.push(t.fields[f].id) } }
+            out[table].specs.push(d.spec.clone())
+        }
+        .Region { inner: reg } => {
+            let free_parts: Vec<bool> = [reads_no_table_memo(q, shared, params, mut memo) for q in reg.parts]
+            let free_hung: Vec<bool> = [reads_no_table_memo(h.plan, shared, params, mut memo) for h in reg.hung]
+            let late: Vec<u64> = []
+            for h in reg.hung { late.append_copy(h.plan.outputs()) }
+            let pairs: Vec<exec.Ex> = [e.clone() for e in reg.all if !e.touches(late)]
+            let classes: Vec<Vec<u64>> = equal_columns(pairs)
+            let for_parts: Map<u64, bool> = Map.new()
+            let left_free: Map<u64, bool> = Map.new()
+            for q in reg.parts {
+                for id in q.outputs() {
+                    if inherited.contains(id) {
+                        mark_equal_class(classes, id, mut for_parts)
+                        mark_equal_class(classes, id, mut left_free)
+                    }
+                }
+            }
+            for i in 0..reg.parts.len() {
+                if !free_parts[i] { continue }
+                let mine: Vec<u64> = reg.parts[i].outputs()
+                for id in mine { left_free.insert(id, true) }
+                for cls in classes {
+                    if cls.any(|id: u64| -> bool { mine.contains(id) }) {
+                        for c in cls {
+                            left_free.insert(c, true)
+                            if !mine.contains(c) { for_parts.insert(c, true) }
+                        }
+                    }
+                }
+                for e in pairs {
+                    if e.op == .Same {
+                        if key_pair(e) is .Some((a, z)) && mine.contains(a) != mine.contains(z) {
+                            let other: u64 = if mine.contains(a) { z } else { a }
+                            mark_equal_class(classes, other, mut for_parts)
+                            mark_equal_class(classes, other, mut left_free)
+                        }
+                    } else if computed_key(e, mine) is .Some((far, _)) {
+                        mark_equal_class(classes, far, mut for_parts)
+                        mark_equal_class(classes, far, mut left_free)
+                    }
+                }
+            }
+            for k in 0..reg.hung.len() {
+                if !free_hung[k] || reg.hung[k].join.kind != .Semi { continue }
+                let mine: Vec<u64> = reg.hung[k].plan.outputs()
+                for e in reg.hung[k].join.on {
+                    if key_pair(e) is .Some((a, z)) {
+                        if mine.contains(a) != mine.contains(z) {
+                            let other: u64 = if mine.contains(a) { z } else { a }
+                            mark_equal_class(classes, other, mut for_parts)
+                            mark_equal_class(classes, other, mut left_free)
+                        }
+                    } else if computed_key(e, mine) is .Some((far, _)) {
+                        mark_equal_class(classes, far, mut for_parts)
+                        mark_equal_class(classes, far, mut left_free)
+                    }
+                }
+            }
+            let left_free_ids: Vec<u64> = []
+            for q in reg.parts { for id in q.outputs() { if left_free.contains(id) && !left_free_ids.contains(id) { left_free_ids.push(id) } } }
+            for i in 0..reg.parts.len() {
+                note_scans_ahead(reg.parts[i], if free_parts[i] { Map.new() } else { for_parts.clone() }, shared, params, tables, columns, mut memo, mut out, mut skipped)
+            }
+            for k in 0..reg.hung.len() {
+                let h: view Hung = reg.hung[k]
+                if free_hung[k] || h.join.null_aware || h.join.keeps_right() {
+                    note_scans_ahead(h.plan, Map.new(), shared, params, tables, columns, mut memo, mut out, mut skipped)
+                    continue
+                }
+                let h_outs: Vec<u64> = h.plan.outputs()
+                let hung_keyed: Map<u64, bool> = Map.new()
+                for e in h.join.on {
+                    if key_pair(e) is .Some((a, z)) {
+                        if h_outs.contains(a) && left_free.contains(z) { hung_keyed.insert(a, true) }
+                        if h_outs.contains(z) && left_free.contains(a) { hung_keyed.insert(z, true) }
+                    } else if computed_key(e, left_free_ids) is .Some((far, _)) {
+                        if h_outs.contains(far) { hung_keyed.insert(far, true) }
+                    }
+                }
+                note_scans_ahead(h.plan, hung_keyed, shared, params, tables, columns, mut memo, mut out, mut skipped)
+            }
+        }
+        .Join { left, right, join } => {
+            if join.kind == .Full {
+                note_scans_ahead(left, Map.new(), shared, params, tables, columns, mut memo, mut out, mut skipped)
+                note_scans_ahead(right, Map.new(), shared, params, tables, columns, mut memo, mut out, mut skipped)
+                return
+            }
+            let left_free: bool = reads_no_table_memo(left, shared, params, mut memo)
+            let right_free: bool = reads_no_table_memo(right, shared, params, mut memo)
+            let (l_outs, r_outs): (Vec<u64>, Vec<u64>) = (left.outputs(), right.outputs())
+            let (l_keyed, r_keyed): (Map<u64, bool>, Map<u64, bool>) = (Map.new(), Map.new())
+            if left_free && !join.null_aware && !join.keeps_right() {
+                for e in join.on {
+                    if key_pair(e) is .Some((a, z)) {
+                        if r_outs.contains(a) && l_outs.contains(z) { r_keyed.insert(a, true) }
+                        if r_outs.contains(z) && l_outs.contains(a) { r_keyed.insert(z, true) }
+                    } else if computed_key(e, l_outs) is .Some((far, _)) {
+                        if r_outs.contains(far) { r_keyed.insert(far, true) }
+                    }
+                }
+            }
+            if right_free && join.kind is .Inner | .Semi && !join.nearest {
+                for e in join.on {
+                    if key_pair(e) is .Some((a, z)) {
+                        if l_outs.contains(a) && r_outs.contains(z) { l_keyed.insert(a, true) }
+                        if l_outs.contains(z) && r_outs.contains(a) { l_keyed.insert(z, true) }
+                    } else if computed_key(e, r_outs) is .Some((far, _)) {
+                        if l_outs.contains(far) { l_keyed.insert(far, true) }
+                    }
+                }
+            }
+            note_scans_ahead(left, l_keyed, shared, params, tables, columns, mut memo, mut out, mut skipped)
+            note_scans_ahead(right, r_keyed, shared, params, tables, columns, mut memo, mut out, mut skipped)
+        }
+        .Project { input, items } => {
+            let child: Map<u64, bool> = Map.new()
+            for (id, e) in items { if inherited.contains(id) && e.op == .Col { child.insert(e.v.to_u64(), true) } }
+            note_scans_ahead(input, child, shared, params, tables, columns, mut memo, mut out, mut skipped)
+        }
+        .Filter { input, .. } => {
+            note_scans_ahead(input, inherited, shared, params, tables, columns, mut memo, mut out, mut skipped)
+        }
+        .Sort { input, limit, offset, .. } => {
+            note_scans_ahead(input, if limit is .None && offset == 0 { inherited } else { Map.new() }, shared, params, tables, columns, mut memo, mut out, mut skipped)
+        }
+        .Aggregate { input, agg } => {
+            let child: Map<u64, bool> = Map.new()
+            if agg.sets.len() == 0 {
+                for (id, e) in agg.keys { if inherited.contains(id) && e.op == .Col { child.insert(e.v.to_u64(), true) } }
+            }
+            note_scans_ahead(input, child, shared, params, tables, columns, mut memo, mut out, mut skipped)
+        }
+        .Set { left, right, ids, left_ids, right_ids, .. } => {
+            let (lk, rk): (Map<u64, bool>, Map<u64, bool>) = (Map.new(), Map.new())
+            for i in 0..ids.len() {
+                if inherited.contains(ids[i]) {
+                    lk.insert(left_ids[i], true)
+                    rk.insert(right_ids[i], true)
+                }
+            }
+            note_scans_ahead(left, lk, shared, params, tables, columns, mut memo, mut out, mut skipped)
+            note_scans_ahead(right, rk, shared, params, tables, columns, mut memo, mut out, mut skipped)
+        }
+        .Unnest { input, .. } => {
+            let child: Map<u64, bool> = Map.new()
+            for id in input.outputs() { if inherited.contains(id) { child.insert(id, true) } }
+            note_scans_ahead(input, child, shared, params, tables, columns, mut memo, mut out, mut skipped)
+        }
+        _ => {
+            for i in p.inputs() { note_scans_ahead(i, Map.new(), shared, params, tables, columns, mut memo, mut out, mut skipped) }
+        }
+    }
+}
+
+priv fn ahead_wants_of(s: Statement, tables: Vec<TableInfo>) -> (Vec<Wants>, Vec<bool>) {
+    let wants: Vec<Wants> = [Wants { specs: [], ids: [] } for _ in tables]
+    let skipped: Vec<bool> = [false for _ in tables]
+    let memo = NoTableMemo {}
+    note_scans_ahead(s.plan, Map.new(), s.shared, s.params, tables, s.columns, mut memo, mut wants, mut skipped)
+    for q in s.params { note_scans_ahead(q.plan, Map.new(), s.shared, s.params, tables, s.columns, mut memo, mut wants, mut skipped) }
+    for q in s.shared { note_scans_ahead(q, Map.new(), s.shared, s.params, tables, s.columns, mut memo, mut wants, mut skipped) }
+    (move wants, move skipped)
+}
+
 /// The files of `s`'s scans whose footers and deletes by position the first scan should fetch on the side. With `counts`,
 /// files that metadata counts are left out.
 priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, mut stats: Vec<TableStats>, counts: bool, pool: objstore.Pool) -> Vec<scan.Coming> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     let planning: u64 = pool.trace.begin("plan reads ahead")
     defer pool.trace.end(planning)
-    let wants: Vec<Wants> = [Wants { specs: [], ids: [] } for _ in tables]
-    note_scans(s.plan, tables, s.columns, mut wants)
-    for q in s.params { note_scans(q.plan, tables, s.columns, mut wants) }
-    for q in s.shared { note_scans(q, tables, s.columns, mut wants) }
+    let all_wants: Vec<Wants> = wants_of(s, tables)
+    let (wants, skipped) = ahead_wants_of(s, tables)
     let whole: Vec<bool> = unspared_tables(s, tables, stats)
     let steady: Vec<(u64, scan.ScanSpec)> = []
     note_steady(s.plan, tables, s.columns, mut steady)
     let out: Vec<scan.Coming> = []
     for k in 0..tables.len() {
-        stats[k].reads = wants[k].specs.len()
+        stats[k].reads = all_wants[k].specs.len()
+        stats[k].deferred = skipped[k] && wants[k].specs.len() == 0
         // The manifests left unread otherwise hold no file that a scan can want.
-        if stats[k].partly { continue }
+        if stats[k].partly || wants[k].specs.len() == 0 { continue }
         let known: tabular.Estimates = estimates_in(mut stats[k])
         let many: bool = stats[k].scans.len() > 0 && known.footers_for(stats[k].scans) > FEW_FILES
         // Of which manifest each file is.
@@ -442,7 +908,7 @@ priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, mut stats: Vec<Table
                 if files.len() > FEW_FILES { break }
                 if !filter.takes(tables[k].table, e) { continue }
                 // What several scans want of a file comes with the first of them.
-                if e.format != "parquet" || objstore.is_local(e.url) || files.any(|f: scan.Coming| -> bool { f.url == e.url }) { continue }
+                if e.format != "parquet" || e.inline.len() > 0 || objstore.is_local(e.url) || files.any(|f: scan.Coming| -> bool { f.url == e.url }) { continue }
                 if counts && e.content == .Data && scan.counted_alone(tables[k].table, e, d, deletes) { continue }
                 files.push(scan.Coming { url: e.url.clone(), size: e.size, beside: 1, likely: scan.likely_reads(tables[k].table, e, d, []), foot: scan.foot_of(e), known: tables[k].files.len() > 0, wants: scan.want_of(tables[k].table, e, d) })
                 mine.push(e.to_owned())
@@ -462,7 +928,7 @@ priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, mut stats: Vec<Table
         if wants[k].specs.len() < 2 { continue }
         for (table, d) in steady {
             if table != k { continue }
-            let steadily: Vec<tabular.Entry> = [e.clone() for e in scan.files_for(tables[k].table, d, stats[k].files) if e.content == .Data && e.format == "parquet"]
+            let steadily: Vec<tabular.Entry> = [e.clone() for e in scan.files_for(tables[k].table, d, stats[k].files) if e.content == .Data && e.format == "parquet" && e.inline.len() == 0]
             for e in steadily { out.push(scan.Coming { url: e.url.clone(), size: e.size, beside: steadily.len(), wants: scan.want_of(tables[k].table, e, d), sure: true, again: true }) }
         }
     }

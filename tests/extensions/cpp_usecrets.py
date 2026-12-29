@@ -26,6 +26,12 @@ def explicit_providers(binary, bridge, fixture):
     for sql in (native + named, named + native):
         run(sql + query, [("native_gcs",)])
     run(native + named.replace("bucket/", "bucket/p") + query, [("addon",)])
+    web = ("create secret web in connection (type lower('HTTP'), "
+           "scope ['https://a.example', 'https://b.example']); ")
+    run(named + web + "select name, storage from which_secret('https://B.example:443/x', 'http')",
+        [("web", "connection")])
+    run(named + web + "select name from which_secret('https://a.example.other/x', 'http')", [])
+    run(named + "create secret web in connection (type http, scope [])", error="nonempty list for SCOPE")
     run(named + "drop secret addon; " + query, [])
     # Two workers provide the same type and provider. Only one gets the
     # values, and a worker with just this registration must still load.

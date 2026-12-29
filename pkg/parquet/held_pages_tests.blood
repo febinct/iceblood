@@ -1,0 +1,367 @@
+namespace parquet
+
+/// A page of plain strings, and where each begins.
+priv fn plain_page(all: Vec<Vec<u8>>) -> (Vec<u8>, Vec<u64>) {
+    let (bytes, at): (Vec<u8>, Vec<u64>) = ([], [])
+    for s in all {
+        bytes.push_u32_le(s.len().to_u32())
+        at.push(bytes.len())
+        bytes.push_bytes(s)
+    }
+    (move bytes, move at)
+}
+
+/// Adds the strings of `pages` to a table that holds pages, a batch at a time as a scan does, and says which string each number is.
+priv fn hold(mut r: std.rand.Rng, pages: Vec<Vec<Vec<u8>>>, mut t: StrTable, mut all: Vec<Vec<u8>>, mut given: u64) {
+    for home in 0..pages.len() {
+        let (bytes, at) = plain_page(pages[home])
+        let from: u64 = 0
+        while from < at.len() {
+            let to: u64 = std.num.min(at.len(), from + 1 + r.below(40))
+            // Some batches come copied, as those that begin on another kind of page.
+            let lent: bool = r.below(5) != 0
+            let names: StrTable = StrTable.new()
+            names.copied = true
+            if lent {
+                names.places = at[from..to].to_vec()
+                names.splits = [Split { bytes: bytes.clone() }]
+                names.lent_pages = [(3, home)]
+            } else { for i in from..to { let _ = names.add(pages[home][i]) } }
+            if r.below(12) == 0 { t.freeze() }
+            let ids: Vec<i64> = []
+            t.intern_from(names, [i for i in 0..to - from], mut ids)
+            for i in 0..ids.len() {
+                let id: u64 = ids[i].to_u64()
+                while all.len() <= id { all.push([]) }
+                assert all[id].len() == 0 || all[id] == pages[home][from + i]
+                all[id] = pages[home][from + i].clone()
+            }
+            if r.below(15) == 0 { t.copy_out(3, home, bytes) }
+            if r.below(25) == 0 { let _ = t.forget() }
+            from = to
+        }
+        let page = HeldPage { file: 3, home: home, bytes: bytes.clone() }
+        t.take_page(mut page)
+        assert !t.awaits_pages()
+        if page.bytes.len() == 0 { given += 1 } else { assert page.bytes == bytes }
+    }
+}
+
+test "strings that stay in their pages read like copies, and equal ones are found" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 11)
+        let (ts, all): (Vec<StrTable>, Vec<Vec<Vec<u8>>>) = ([], [])
+        let given: u64 = 0
+        for _ in 0..3 {
+            let kinds: u64 = 20 + r.below(3000)
+            let pages: Vec<Vec<Vec<u8>>> = [[some_text(r.below(kinds)) for _ in 0..1 + r.below(300)] for _ in 0..6]
+            let t: StrTable = StrTable.new()
+            t.hold_pages()
+            let mine: Vec<Vec<u8>> = []
+            hold(mut r, pages, mut t, mut mine, mut given)
+            assert t.len() == mine.len()
+            for i in 0..mine.len() { assert t.at(i).to_vec() == mine[i] }
+            ts.push(move t)
+            all.push(move mine)
+        }
+        // Two strings have one number exactly if they are equal.
+        let maps: Vec<Vec<i64>> = StrTable.identify(ts)
+        let seen: Map<i64, Vec<u8>> = Map.new()
+        let back: Map<Vec<u8>, i64> = Map.new()
+        for k in 0..3 { for i in 0..all[k].len() {
+            let id: i64 = maps[k][i]
+            if seen.lookup(id) is .Some(s) { assert s == all[k][i] } else { seen.insert(id, all[k][i].clone()) }
+            if back.lookup(all[k][i]) is .Some(x) { assert x == id } else { back.insert(all[k][i].clone(), id) }
+        } }
+        // The copies are the same strings, and every page comes back once.
+        let left: Vec<HeldPage> = []
+        for k in 0..3 {
+            ts[k].flatten()
+            assert ts[k].is_flat() && !ts[k].holds
+            for i in 0..all[k].len() { assert ts[k].at(i).to_vec() == all[k][i] }
+            ts[k].leave_unused(mut left)
+        }
+        assert left.len() == given && left.all(|p: HeldPage| -> bool { p.bytes.len() > 0 })
+    }
+}
+
+test "a page of which few strings stay is given back at once" {
+    let (bytes, at) = plain_page([Vec.filled<u8>(9_000, 1), [2, 3], [4]])
+    let names: StrTable = StrTable.new()
+    names.copied = true
+    names.places = [at[1], at[2]]
+    names.splits = [Split { bytes: bytes.clone() }]
+    names.lent_pages = [(1, 40)]
+    let t: StrTable = StrTable.new()
+    t.hold_pages()
+    let _ = t.intern([7])
+    t.freeze()
+    let ids: Vec<i64> = []
+    t.intern_from(names, [0, 1, 0], mut ids)
+    assert ids == [1, 2, 1] && t.awaits_pages()
+    let page = HeldPage { file: 1, home: 40, bytes: bytes.clone() }
+    t.take_page(mut page)
+    assert page.bytes == bytes && !t.awaits_pages()
+    assert t.at(0) == [7] && t.at(1) == [2, 3] && t.at(2) == [4]
+}
+
+test "held pages work before freeze, preserve pre-interned constants, and survive mid-page freeze" {
+    let vals: Vec<Vec<u8>> = [[], std.bytes.of_str("hit"), std.bytes.of_str("alpha"), std.bytes.of_str("beta"), std.bytes.of_str("hit"), []]
+    let (bytes, at) = plain_page(vals)
+    let names: StrTable = StrTable.new()
+    names.copied = true
+    names.places = at.clone()
+    names.splits = [Split { bytes: bytes.clone() }]
+    names.lent_pages = [(2, 10)]
+
+    let t: StrTable = StrTable.new()
+    t.hold_pages()
+    // Pre-intern CASE constants before reading any scan pages.
+    let id_empty: u32 = t.intern([])
+    let id_hit: u32 = t.intern(std.bytes.of_str("hit"))
+    let ids: Vec<i64> = []
+    t.intern_from(names, [0, 1, 2, 3, 4, 5], mut ids)
+    assert t.awaits_pages() && !t.is_flat() && !t.had_loose_held()
+    // Constant strings equal to column values must share the same id.
+    assert ids[0] == id_empty.to_i64() && ids[5] == id_empty.to_i64()
+    assert ids[1] == id_hit.to_i64() && ids[4] == id_hit.to_i64()
+    assert ids[2] != ids[3]
+
+    // Copying from a separate constant table while the scan page is still awaited matches pre-interned constants cleanly.
+    let consts: StrTable = StrTable.new()
+    let c0: u32 = consts.intern([])
+    let c1: u32 = consts.intern(std.bytes.of_str("hit"))
+    let c_ids: Vec<i64> = []
+    t.intern_from(consts, [c0.to_u64(), c1.to_u64()], mut c_ids)
+    assert c_ids == [id_empty.to_i64(), id_hit.to_i64()] && !t.had_loose_held()
+
+    // Freezing mid-page while the scan page is still awaited must still match slots via at_or.
+    t.freeze()
+    let more: Vec<i64> = []
+    t.intern_from(names, [2, 3, 0], mut more)
+    assert more == [ids[2], ids[3], id_empty.to_i64()]
+
+    // Overwriting a copied-out page's original buffer must not corrupt copied strings.
+    let page = HeldPage { file: 2, home: 10, bytes: bytes.clone() }
+    t.take_page(mut page)
+    assert !t.awaits_pages() && page.bytes.len() == 0
+    assert t.at(ids[2].to_u64()) == std.bytes.of_str("alpha")
+    assert t.at(ids[3].to_u64()) == std.bytes.of_str("beta")
+}
+
+test "a fallback batch without lent_pages handles awaited slot collisions safely" {
+    provide { std.tasks.PoolTasks } {
+        let vals: Vec<Vec<u8>> = [std.bytes.of_str("page-only-one"), std.bytes.of_str("page-only-two")]
+        let (bytes, at) = plain_page(vals)
+        let names: StrTable = StrTable.new()
+        names.copied = true
+        names.places = at.clone()
+        names.splits = [Split { bytes: bytes.clone() }]
+        names.lent_pages = [(5, 99)]
+
+        let t: StrTable = StrTable.new()
+        t.hold_pages()
+        let first: Vec<i64> = []
+        t.intern_from(names, [0, 1], mut first)
+        assert t.awaits_pages() && !t.had_loose_held()
+
+        // A fallback batch has copied bytes without lent_pages while page (5, 99) is still awaited.
+        let fallback: StrTable = StrTable.new()
+        let f0: u32 = fallback.add(vals[0])
+        let second: Vec<i64> = []
+        t.intern_from(fallback, [f0.to_u64()], mut second)
+        assert t.had_loose_held() && t.may_repeat()
+
+        let page = HeldPage { file: 5, home: 99, bytes: bytes.clone() }
+        t.take_page(mut page)
+        assert !t.awaits_pages()
+        // StrTable.identify must give the awaited string and its fallback duplicate the same id.
+        let maps: Vec<Vec<i64>> = StrTable.identify([move t])
+        assert maps[0][first[0].to_u64()] == maps[0][second[0].to_u64()]
+    }
+}
+
+priv fn some_text(k: u64) -> Vec<u8> { Vec.filled<u8>(1 + k % 23, (k % 251).to_u8()) }
+
+/// Writes `bytes` to a temporary file, maps it read-only, and removes the directory entry so only the mapping holds it.
+priv fn map_temp(bytes: [u8], tag: str) -> std.ReadMap needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir: str = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    let path: str = "$dir/iceblood-held-test-$pid-$nonce-$tag"
+    std.sys.Fs.write(path, bytes.to_vec())?
+    let m: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let _ = try std.sys.Fs.remove(path)
+    move m
+}
+
+priv fn close_test_maps(move maps: Vec<std.ReadMap>) {
+    maps.drain_with(|move rm: std.ReadMap| {
+        let _: bool = try { std.ReadMap.close(move rm)?; true } catch { std.os.Errno { .. } => false }
+    })
+}
+
+test "mapped pages stay zero-copy through lookup, shift, unite, and flatten" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 71)
+        let maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+        let (ts, all): (Vec<StrTable>, Vec<Vec<Vec<u8>>>) = ([], [])
+        let kept_maps: u64 = 0
+        for tab in 0..2 {
+            let t: StrTable = StrTable.new()
+            t.hold_pages()
+            let _ = t.intern([0u8])
+            t.freeze()
+            let mine: Vec<Vec<u8>> = [[0u8]]
+            let local_maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+            for home in 0..3 {
+                let texts: Vec<Vec<u8>> = [some_text(1 + r.below(80)) for _ in 0..80]
+                let (bytes, at) = plain_page(texts)
+                let pad: Vec<u8> = [99u8, 88, 77, 66]
+                pad.push_bytes(bytes)
+                let .Ok(m) = try map_temp(pad, "$seed-$tab-$home") else { assert false; break }
+                let midx: u64 = local_maps.len()
+                local_maps.push_linear(move m)
+                let names: StrTable = StrTable.new()
+                names.copied = true
+                names.places = at
+                names.mapped_spans = [(midx, 4, bytes.len())]
+                names.splits = [Split { map_slot: 0 }]
+                names.lent_pages = [(5, home)]
+                let ids: Vec<i64> = []
+                t.intern_from(names, [i for i in 0..texts.len()], mut ids, .Some(local_maps.view_linear()))
+                for i in 0..ids.len() {
+                    let id: u64 = ids[i].to_u64()
+                    while mine.len() <= id { mine.push([]) }
+                    assert mine[id].len() == 0 || mine[id] == texts[i]
+                    mine[id] = texts[i].clone()
+                }
+                let mp = MappedPage { file: 5, home: home, map: midx, at: 4, len: bytes.len() }
+                if t.take_mapped(mp, local_maps.view_linear()) { kept_maps += 1 }
+                assert !t.awaits_pages()
+            }
+            let base: u64 = maps.len()
+            t.shift_maps(base)
+            local_maps.drain_with(|move rm: std.ReadMap| { maps.push_linear(move rm) })
+            assert t.len() == mine.len()
+            for i in 0..mine.len() { assert t.at_mapped(.Some(maps.view_linear()), i).to_vec() == mine[i] }
+            ts.push(move t)
+            all.push(move mine)
+        }
+        assert kept_maps > 0 && ts.any(|t: StrTable| -> bool { t.has_mapped() })
+        // Account for mapped page bytes in size/used/spread_size.
+        for t in ts { if t.has_mapped() { assert t.size() >= t.used() && t.used() > 0 && t.spread_size() > 0 } }
+        let ids: Vec<Vec<i64>> = StrTable.identify(ts, .Some(maps.view_linear()))
+        let seen: Map<i64, Vec<u8>> = Map.new()
+        let back: Map<Vec<u8>, i64> = Map.new()
+        for k in 0..2 { for i in 0..all[k].len() {
+            let id: i64 = ids[k][i]
+            if seen.lookup(id) is .Some(s) { assert s == all[k][i] } else { seen.insert(id, all[k][i].clone()) }
+            if back.lookup(all[k][i]) is .Some(x) { assert x == id } else { back.insert(all[k][i].clone(), id) }
+        } }
+        for k in 0..2 {
+            ts[k].flatten(.Some(maps.view_linear()))
+            assert ts[k].is_flat() && !ts[k].has_mapped()
+            for i in 0..all[k].len() { assert ts[k].at(i).to_vec() == all[k][i] }
+        }
+        close_test_maps(move maps)
+    }
+}
+
+test "a mapped page of which few strings stay is copied out and not kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let (bytes, at) = plain_page([Vec.filled<u8>(9_000, 1), [2, 3], [4]])
+        let maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+        let .Ok(m) = try map_temp(bytes, "sparse") else { assert false; close_test_maps(move maps); return }
+        maps.push_linear(move m)
+        let names: StrTable = StrTable.new()
+        names.copied = true
+        names.places = [at[1], at[2]]
+        names.mapped_spans = [(0, 0, bytes.len())]
+        names.splits = [Split { map_slot: 0 }]
+        names.lent_pages = [(1, 40)]
+        let t: StrTable = StrTable.new()
+        t.hold_pages()
+        let _ = t.intern([7])
+        t.freeze()
+        let ids: Vec<i64> = []
+        t.intern_from(names, [0, 1, 0], mut ids, .Some(maps.view_linear()))
+        assert ids == [1, 2, 1] && t.awaits_pages()
+        let mp = MappedPage { file: 1, home: 40, map: 0, at: 0, len: bytes.len() }
+        assert !t.take_mapped(mp, maps.view_linear())
+        assert !t.awaits_pages() && !t.has_mapped()
+        close_test_maps(move maps)
+        // Copies outlive the closed mapping and are readable without `maps`.
+        assert t.at(0) == [7] && t.at(1) == [2, 3] && t.at(2) == [4]
+    }
+}
+
+test "place_non_empty skips runs of empty strings and preserves non-empty offsets" {
+    let vals: Vec<Vec<u8>> = [
+        [], [], [], [], [],
+        std.bytes.of_str("alpha"),
+        [], [], [], [],
+        std.bytes.of_str("beta"),
+        [],
+        std.bytes.of_str("gamma"),
+        [], [], [], [], [], [],
+    ]
+    let (bytes, _) = plain_page(vals)
+    let places: Vec<u64> = []
+    let out: Vec<u32> = Vec.filled<u32>(vals.len(), 0)
+    let end: u64 = place_non_empty(bytes, 0, vals.len(), [], 10, mut places, mut out.slice_mut(0, vals.len())) catch { _ => { assert false; 0 } }
+    assert end == bytes.len()
+    assert places.len() == 3
+    for i in 0..vals.len() {
+        if vals[i].len() == 0 {
+            assert out[i] == NO_ID
+        } else {
+            let idx: u64 = out[i].to_u64() - 10
+            assert text_at(bytes, places[idx]) == vals[i]
+        }
+    }
+}
+
+test "lent dictionary and lent plain page coexist in StrTable through intern_held_frozen and take_page" {
+    let dict_vals: Vec<Vec<u8>> = [[], std.bytes.of_str("phrase-a"), std.bytes.of_str("phrase-b"), std.bytes.of_str("phrase-c")]
+    let plain_vals: Vec<Vec<u8>> = [std.bytes.of_str("phrase-b"), std.bytes.of_str("phrase-d"), std.bytes.of_str("phrase-e")]
+    let (dict_bytes, dict_at) = plain_page(dict_vals)
+    let (plain_bytes, plain_at) = plain_page(plain_vals)
+
+    // Simulate lasting lent dict in split 0 (excluding empty string) + per-batch lent plain page in split 1.
+    let names: StrTable = StrTable.new()
+    names.copied = true
+    names.splits = [Split { bytes: dict_bytes.clone() }, Split { bytes: plain_bytes.clone() }]
+    names.lent_pages = [(7, 100), (7, 200)]
+    for i in 1..dict_at.len() { names.places.push(dict_at[i]) }
+    names.kept_splits = 1
+    names.kept_places = names.places.len()
+    names.kept = names.kept_places
+    for p in plain_at { names.places.push((1u64 << PLACE_BITS) | p) }
+
+    let t: StrTable = StrTable.new()
+    t.hold_pages()
+    let _ = t.intern(std.bytes.of_str("phrase-a"))
+    t.freeze()
+    let ids: Vec<i64> = []
+    t.intern_from(names, [0, 1, 2, 3, 4, 5], mut ids)
+    // "phrase-a" hits frozen slot 0; "phrase-b" (id 1 in dict and id 3 in plain) hits recent and shares id.
+    assert ids[0] == 0 && ids[1] == ids[3] && ids[2] != ids[1] && ids[4] != ids[5]
+    assert t.awaits_pages()
+
+    // Take both pages into t.
+    let p_plain = HeldPage { file: 7, home: 200, bytes: plain_bytes.clone() }
+    let p_dict = HeldPage { file: 7, home: 100, bytes: dict_bytes.clone() }
+    t.take_page(mut p_plain)
+    t.take_page(mut p_dict)
+    assert !t.awaits_pages()
+    assert t.at(ids[0].to_u64()) == std.bytes.of_str("phrase-a")
+    assert t.at(ids[1].to_u64()) == std.bytes.of_str("phrase-b")
+    assert t.at(ids[2].to_u64()) == std.bytes.of_str("phrase-c")
+    assert t.at(ids[4].to_u64()) == std.bytes.of_str("phrase-d")
+    assert t.at(ids[5].to_u64()) == std.bytes.of_str("phrase-e")
+
+    // next_batch preserves lasting dict split 0 while truncating batch split 1.
+    names.next_batch()
+    assert names.splits.len() == 1 && names.places.len() == 3 && names.stable() == 3
+    assert names.at(0) == std.bytes.of_str("phrase-a")
+}

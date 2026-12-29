@@ -3,7 +3,7 @@
 to find the rows that DuckDB finds in a table of its own.
 
     python3 tests/conformance/crafted.py ./iceblood [promoted claims ..]        (needs duckdb, fastavro and pyarrow)"""
-import glob, json, os, shutil, struct, sys, tempfile
+import contextlib, glob, itertools, json, os, shutil, struct, sys, tempfile
 from collections import Counter
 import duckdb, fastavro, pyarrow as pa, pyarrow.parquet as pq
 from corpora import ask, Crash
@@ -195,7 +195,7 @@ def rows_or_refused(name, what, table, filters, cols='*', must=None):
 def claims():
     """Counts, sizes, formats and offsets that aren't true of the files."""
     at = ['true', 'k < 20', "s = 's150'", 's is null']; D.execute("create or replace table t as select i::int k, case when i % 10 <> 0 then 's' || i end s from range(200) r(i) where i % 7 <> 3")
-    def table(n): make(n, 'create table t (k int, s varchar)', "insert into t select i, case when i % 10 <> 0 then 's' || i end from range(200) r(i)", 'delete from t where k % 7 = 3')
+    def table(n, v=2): make(n, f"create table t (k int, s varchar) with ('format-version' = '{v}')", "insert into t select i, case when i % 10 <> 0 then 's' || i end from range(200) r(i)", 'delete from t where k % 7 = 3')
     for what, change, must in (('fewer rows', lambda f: f.update(record_count=100), None), ('more rows', lambda f: f.update(record_count=1000), None), ('no rows', lambda f: f.update(record_count=0), None),
                                ('a size too small', lambda f: f.update(file_size_in_bytes=f['file_size_in_bytes'] - 9), None), ('a size too large', lambda f: f.update(file_size_in_bytes=f['file_size_in_bytes'] + 9), None),
                                ('no size', lambda f: f.update(file_size_in_bytes=0), None), ('a size below zero', lambda f: f.update(file_size_in_bytes=-1), None), ('a size of 2^62', lambda f: f.update(file_size_in_bytes=1 << 62), None),
@@ -204,6 +204,26 @@ def claims():
         for content in (0, 1):
             n = f"claim {what} {content}".replace(' ', '_'); table(n); manifests(n, lambda x: x['data_file']['content'] == content and change(x['data_file']))
             rows_or_refused(n, f"{what} claimed for {('data', 'deletes')[content]}", 't', at, 'k, s', must)
+    # Where a deletion vector is in its file, and what a manifest list counts.
+    for field in ('content_offset', 'content_size_in_bytes'):
+        for far in (1 << 27, 1 << 40, 1 << 62):
+            n = f'vector_{field}_{far}'; table(n, 3); manifests(n, lambda x: x['data_file']['content'] == 1 and x['data_file'].update({field: far})); rows_or_refused(n, f'{field} {far} claimed for a vector', 't', at, 'k, s', 'refused')
+    n = 'counted'; table(n)
+    for p in glob.glob(f'{W}/{n}/t/metadata/snap-*.avro'): avro(p, lambda x: x.update({c: (1 << 31) - 1 if 'files' in c else 1 << 62 for c in x if c.endswith('_count')}))
+    rows_or_refused(n, 'counts of a manifest list', 't', at, 'k, s', 'rows'); make(n, 'delete from t where k = 5'); D.execute('delete from t where k = 5'); rows_or_refused(n, 'counts of a manifest list, after a delete', 't', at, 'k, s', 'rows')
+
+    # Counts of several files whose sum is past 64 bits, in changes and maintenance too.
+    D.execute("create or replace table t as select i::int k, 's' s from range(400) r(i) where i % 7 <> 3 and i <> 5")
+    for v, field in itertools.product((2, 3), ('record_count', 'file_size_in_bytes', 'summary')):
+        n = f'sums_{v}{field}'; make(n, f"create table t (k int, s varchar) with ('format-version' = {v})", *[f"insert into t select i, 's' from range({100 * i}, {100 * i + 100}) r(i)" for i in range(4)], 'delete from t where k % 7 = 3')
+        most = (1 << 63) - 1
+        if field == 'summary': metadata(n, lambda m: [x['summary'].update({c: str(most) for c in x['summary'] if c.startswith('total-')}) for x in m['snapshots']])
+        else: manifests(n, lambda x: x['data_file'].update({field: most}))
+        # A deletion vector that claims as many rows as its file claims doesn't prove that no row is left.
+        lying = v == 3 and field == 'record_count'
+        for q in ("call system.compute_table_stats('t')", 'delete from t where k = 5', "call system.rewrite_manifests('t')", "call system.rewrite_data_files('t')"):
+            with contextlib.suppress(ValueError) if lying else contextlib.nullcontext(): run(n, q)
+        rows_or_refused(n, f'version {v}: {field} past what fits, after maintenance', 't', ['k >= 0', 'k < 20'], 'k, s', 'refused' if lying else 'rows')
 
 
 def summaries():

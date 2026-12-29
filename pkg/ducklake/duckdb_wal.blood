@@ -1,0 +1,653 @@
+/// DuckDB `DataChunk` binary deserializer and Write-Ahead Log (`.wal` / `.checkpoint.wal`) replay.
+///
+/// Format references: DuckDB `src/common/types/data_chunk.cpp`, `src/common/types/vector.cpp`,
+/// `src/storage/wal_replay.cpp`, and `src/include/duckdb/storage/serialization/wal.json` (MIT).
+namespace ducklake
+
+// WALType enum values (`duckdb/common/enums/wal_type.hpp`).
+priv const WAL_CREATE_TABLE: u8 = 1
+priv const WAL_DROP_TABLE: u8 = 2
+priv const WAL_USE_TABLE: u8 = 25
+priv const WAL_INSERT_TUPLE: u8 = 26
+priv const WAL_DELETE_TUPLE: u8 = 27
+priv const WAL_UPDATE_TUPLE: u8 = 28
+priv const WAL_ROW_GROUP_DATA: u8 = 29
+priv const WAL_VERSION: u8 = 98
+priv const WAL_CHECKPOINT: u8 = 99
+priv const WAL_FLUSH: u8 = 100
+
+/// Deserialized DuckDB `DataChunk`: column-major `Cell` vectors.
+priv struct DuckChunk {
+    priv rows: u64,
+    priv types: Vec<DuckType>,
+    priv cols: Vec<Vec<Cell>>,
+}
+
+priv fn read_duck_data_chunk(mut d: DuckDeser) -> DuckChunk fails { Bad } {
+    dd_expect(mut d, 100)?
+    let rows: u64 = dd_uleb(mut d)?
+    let types: Vec<DuckType> = []
+    if dd_opt(mut d, 101)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n { types.push(read_duck_type(mut d)?) }
+    }
+    dd_take(mut d, rows)?
+    let cols: Vec<Vec<Cell>> = []
+    if dd_opt(mut d, 102)? {
+        let n: u64 = dd_uleb(mut d)?
+        for i in 0..n {
+            let typ: DuckType = if i < types.len() { types[i].clone() } else { DuckType { id: DUCK_T_INVALID } }
+            let cells: Vec<Cell> = read_duck_vector(mut d, typ, rows)?
+            if cells.len() != rows { fail corrupt("DuckDB vector has ${cells.len()} values in a chunk of $rows") }
+            cols.push(move cells)
+        }
+    }
+    dd_end(mut d)?
+    DuckChunk { rows: rows, types: move types, cols: move cols }
+}
+
+priv fn read_duck_vector(mut d: DuckDeser, typ: DuckType, count: u64) -> Vec<Cell> fails { Bad } {
+    dd_deeper(mut d)?
+    let out: Vec<Cell> = read_duck_vector_in(mut d, typ, count)?
+    d.depth -= 1
+    out
+}
+
+/// Counts the values in `c`, which are written into one cell or are repeated.
+priv fn dd_take_cell(mut d: DuckDeser, c: Cell, times: u64 = 1) fails { Bad } {
+    let len: u64 = match c { .Text(s) => s.len(), .Blob(b) => b.len(), _ => 0 }
+    dd_take(mut d, std.u64.saturating_mul(1 + len / 8, times))?
+}
+
+priv fn read_duck_vector_in(mut d: DuckDeser, typ: DuckType, count: u64) -> Vec<Cell> fails { Bad } {
+    dd_take(mut d, count)?
+    // VectorType: FLAT_VECTOR=0, FSST=1, CONSTANT_VECTOR=2, DICTIONARY=3, SEQUENCE=4
+    let vtype: u8 = if dd_opt(mut d, 90)? { dd_uleb(mut d)?.to_u8() } else { 0 }
+    if vtype == 2 {
+        // CONSTANT_VECTOR: nested flat vector of count 1
+        let one: Vec<Cell> = read_duck_vector(mut d, typ, 1)?
+        let val: Cell = if one.len() > 0 { one[0].clone() } else { .Null }
+        dd_take_cell(mut d, val, count)?
+        return [val.clone() for _ in 0..count]
+    }
+    if vtype != 0 {
+        fail unsupported("non-flat WAL vector type $vtype in DuckDB catalog")
+    }
+    if typ.id == DUCK_T_GEOMETRY {
+        if dd_opt(mut d, 99)? { let _ = dd_uleb(mut d)? }
+    }
+    dd_expect(mut d, 100)?
+    let has_mask: bool = dd_bool(mut d)?
+    let valid: Vec<bool> = [true for _ in 0..count]
+    if has_mask {
+        dd_expect(mut d, 101)?
+        let mask_bytes: Vec<u8> = dd_blob(mut d)?
+        for i in 0..count {
+            let bi: u64 = i / 8
+            if bi < mask_bytes.len() {
+                valid[i] = ((mask_bytes[bi].to_u64() >> (i & 7)) & 1) != 0
+            }
+        }
+    }
+    let out: Vec<Cell> = Vec.with_capacity(count)
+    let sz: u64 = duck_phys_size(typ)
+    if sz > 0 {
+        dd_expect(mut d, 102)?
+        let raw: Vec<u8> = dd_blob(mut d)?
+        if raw.len() < count * sz { fail corrupt("DuckDB WAL fixed vector truncated") }
+        for i in 0..count {
+            if !valid[i] { out.push(.Null) } else { out.push(fixed_bytes_to_cell(raw[i * sz..(i + 1) * sz], typ)) }
+        }
+    } else if duck_is_string(typ) {
+        let is_blob: bool = typ.id == DUCK_T_BLOB || typ.id == DUCK_T_GEOMETRY || typ.id == DUCK_T_BIT || typ.id == DUCK_T_BIGNUM
+        if dd_opt(mut d, 107)? {
+            // DuckDB 2.0 string vector layout: 107 byte_data_length (optional_idx as uleb), 108 length_data (blob of count*u32), 109 byte_data (blob).
+            let total_bytes: u64 = dd_uleb(mut d)?
+            let len_blob: Vec<u8> = if dd_opt(mut d, 108)? { dd_blob(mut d)? } else { [] }
+            let byte_blob: Vec<u8> = if dd_opt(mut d, 109)? { dd_blob(mut d)? } else { [] }
+            if len_blob.len() < count * 4 || byte_blob.len() < total_bytes { fail corrupt("DuckDB WAL string vector truncated") }
+            let pos: u64 = 0
+            for i in 0..count {
+                if !valid[i] {
+                    out.push(.Null)
+                    continue
+                }
+                let slen: u64 = std.bytes.load_u32_le(len_blob, i * 4).to_u64()
+                if pos + slen > byte_blob.len() { fail corrupt("DuckDB WAL string length out of bounds") }
+                let b: Vec<u8> = byte_blob[pos..pos + slen].to_vec()
+                pos += slen
+                if is_blob || b.any(|x: u8| -> bool { x == 0 }) { out.push(.Blob(move b)) } else { out.push(.Text(std.text.from_utf8_lossy(b))) }
+            }
+        } else if dd_opt(mut d, 102)? {
+            let n: u64 = dd_uleb(mut d)?
+            for i in 0..n {
+                let b: Vec<u8> = dd_blob(mut d)?
+                if i < valid.len() && !valid[i] { out.push(.Null) }
+                else if is_blob || b.any(|x: u8| -> bool { x == 0 }) { out.push(.Blob(move b)) }
+                else { out.push(.Text(std.text.from_utf8_lossy(b))) }
+            }
+        }
+        if out.len() < count {
+            out.reserve(count - out.len())
+            while out.len() < count { out.push(.Null) }
+        }
+    } else if typ.id == DUCK_T_STRUCT || typ.id == DUCK_T_TUPLE {
+        let sub_cols: Vec<Vec<Cell>> = []
+        if dd_opt(mut d, 103)? {
+            let n: u64 = dd_uleb(mut d)?
+            for k in 0..n {
+                let ct: DuckType = if k < typ.children.len() { typ.children[k].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+                sub_cols.push(read_duck_vector(mut d, ct, count)?)
+            }
+        }
+        for i in 0..count {
+            if !valid[i] { out.push(.Null); continue }
+            let parts: Vec<str> = []
+            for k in 0..sub_cols.len() {
+                let cname: str = if k < typ.children.len() { typ.children[k].0.clone() } else { "f$k" }
+                let ct: DuckType = if k < typ.children.len() { typ.children[k].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+                dd_take(mut d, cname.len() / 8)?
+                dd_take_cell(mut d, sub_cols[k][i])?
+                let vtxt: str = format_nested_elem(sub_cols[k][i], ct)
+                if typ.id == DUCK_T_TUPLE { parts.push(vtxt) } else { parts.push("'${cname.replace("'", "''")}': $vtxt") }
+            }
+            out.push(.Text(if typ.id == DUCK_T_TUPLE { "(${std.text.join(parts, ", ")})" } else { "{${std.text.join(parts, ", ")}}" }))
+        }
+    } else if typ.id == DUCK_T_LIST || typ.id == DUCK_T_MAP {
+        dd_expect(mut d, 104)?
+        let list_size: u64 = dd_uleb(mut d)?
+        let entries: Vec<(u64, u64)> = []
+        if dd_opt(mut d, 105)? {
+            let n: u64 = dd_uleb(mut d)?
+            for _ in 0..n {
+                dd_expect(mut d, 100)?
+                let off: u64 = dd_uleb(mut d)?
+                dd_expect(mut d, 101)?
+                let ln: u64 = dd_uleb(mut d)?
+                dd_end(mut d)?
+                entries.push((off, ln))
+            }
+        }
+        dd_expect(mut d, 106)?
+        let child_t: DuckType = if typ.children.len() > 0 { typ.children[0].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+        let child_cells: Vec<Cell> = read_duck_vector(mut d, child_t, list_size)?
+        for i in 0..count {
+            if !valid[i] || i >= entries.len() { out.push(.Null); continue }
+            let (off, ln) = entries[i]
+            if ln > child_cells.len() || off > child_cells.len() - ln { fail corrupt("DuckDB list goes past its values") }
+            let end: u64 = off + ln
+            for j in off..end { dd_take_cell(mut d, child_cells[j])? }
+            if typ.id == DUCK_T_MAP {
+                let pairs: Vec<str> = []
+                for j in off..end { pairs.push(format_map_entry(child_cells[j])) }
+                out.push(.Text("{${std.text.join(pairs, ", ")}}"))
+            } else {
+                let elems: Vec<str> = []
+                for j in off..end { elems.push(format_nested_elem(child_cells[j], child_t)) }
+                out.push(.Text("[${std.text.join(elems, ", ")}]"))
+            }
+        }
+    } else if typ.id == DUCK_T_ARRAY {
+        dd_expect(mut d, 103)?
+        let asz: u64 = dd_uleb(mut d)?
+        dd_expect(mut d, 104)?
+        let child_t: DuckType = if typ.children.len() > 0 { typ.children[0].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+        let child_cells: Vec<Cell> = read_duck_vector(mut d, child_t, std.u64.saturating_mul(asz, count))?
+        for i in 0..count {
+            if !valid[i] { out.push(.Null); continue }
+            let elems: Vec<str> = []
+            for j in 0..asz {
+                let idx: u64 = i * asz + j
+                if idx < child_cells.len() {
+                    dd_take_cell(mut d, child_cells[idx])?
+                    elems.push(format_nested_elem(child_cells[idx], child_t))
+                }
+            }
+            out.push(.Text("[${std.text.join(elems, ", ")}]"))
+        }
+    } else if typ.id == DUCK_T_VARIANT {
+        // VARIANT has PhysicalType::STRUCT with 4 unshredded fields: keys, children, values, data.
+        let k_entries: Vec<(u64, u64)> = []
+        let k_cells: Vec<Cell> = []
+        let c_entries: Vec<(u64, u64)> = []
+        let ck_cells: Vec<Cell> = []
+        let cv_cells: Vec<Cell> = []
+        let v_entries: Vec<(u64, u64)> = []
+        let vt_cells: Vec<Cell> = []
+        let vo_cells: Vec<Cell> = []
+        let d_cells: Vec<Cell> = []
+        if dd_opt(mut d, 103)? {
+            let n: u64 = dd_uleb(mut d)?
+            if n >= 1 {
+                let (e0, c0) = read_wal_list_raw(mut d, DuckType { id: DUCK_T_VARCHAR }, count)?
+                k_entries = move e0; k_cells = move c0
+            }
+            if n >= 2 {
+                let (e1, s1) = read_wal_list_struct2(mut d, DuckType { id: DUCK_T_UINTEGER }, DuckType { id: DUCK_T_UINTEGER }, count)?
+                c_entries = move e1; ck_cells = move s1.0; cv_cells = move s1.1
+            }
+            if n >= 3 {
+                let (e2, s2) = read_wal_list_struct2(mut d, DuckType { id: DUCK_T_UTINYINT }, DuckType { id: DUCK_T_UINTEGER }, count)?
+                v_entries = move e2; vt_cells = move s2.0; vo_cells = move s2.1
+            }
+            if n >= 4 {
+                d_cells = read_duck_vector(mut d, DuckType { id: DUCK_T_BLOB }, count)?
+            }
+        }
+        for i in 0..count {
+            if !valid[i] { out.push(.Null); continue }
+            let rkeys: Vec<str> = []
+            if i < k_entries.len() {
+                let (off, ln) = k_entries[i]
+                if ln > k_cells.len() || off > k_cells.len() - ln { fail corrupt("DuckDB variant keys are out of bounds") }
+                for j in off..off + ln {
+                    dd_take_cell(mut d, k_cells[j])?
+                    rkeys.push(match k_cells[j] { .Text(s) => s.clone(), .Blob(b) => std.text.from_utf8_lossy(b), _ => "" })
+                }
+            }
+            let rck: Vec<u64> = []
+            let rcv: Vec<u64> = []
+            if i < c_entries.len() {
+                let (off, ln) = c_entries[i]
+                if ln > ck_cells.len() || off > ck_cells.len() - ln { fail corrupt("DuckDB variant children are out of bounds") }
+                dd_take(mut d, ln)?
+                for j in off..off + ln {
+                    rck.push(if j < ck_cells.len() && ck_cells[j] is .Int(v) { v.to_u64() } else { 0 })
+                    rcv.push(if j < cv_cells.len() && cv_cells[j] is .Int(v) { v.to_u64() } else { 0 })
+                }
+            }
+            let rvt: Vec<u8> = []
+            let rvo: Vec<u64> = []
+            if i < v_entries.len() {
+                let (off, ln) = v_entries[i]
+                if ln > vt_cells.len() || off > vt_cells.len() - ln { fail corrupt("DuckDB variant values are out of bounds") }
+                dd_take(mut d, ln)?
+                for j in off..off + ln {
+                    rvt.push(if j < vt_cells.len() && vt_cells[j] is .Int(v) { v.to_u8() } else { 0 })
+                    rvo.push(if j < vo_cells.len() && vo_cells[j] is .Int(v) { v.to_u64() } else { 0 })
+                }
+            }
+            let rdata: Vec<u8> = if i < d_cells.len() && d_cells[i] is .Blob(b) { b.clone() } else { [] }
+            out.push(encode_duck_variant_row(rkeys, rck, rcv, rvt, rvo, rdata)?)
+        }
+    } else {
+        fail unsupported("DuckDB WAL vector of logical type ${typ.id}")
+    }
+    dd_end(mut d)?
+    out
+}
+
+priv fn read_wal_list_raw(mut d: DuckDeser, child_t: DuckType, count: u64) -> (Vec<(u64, u64)>, Vec<Cell>) fails { Bad } {
+    dd_take(mut d, count)?
+    let vtype: u8 = if dd_opt(mut d, 90)? { dd_uleb(mut d)?.to_u8() } else { 0 }
+    if vtype == 2 {
+        dd_deeper(mut d)?
+        let (e1, c1) = read_wal_list_raw(mut d, child_t, 1)?
+        d.depth -= 1
+        let one: (u64, u64) = if e1.len() > 0 { e1[0] } else { (0, 0) }
+        return ([one for _ in 0..count], move c1)
+    }
+    dd_expect(mut d, 100)?
+    if dd_bool(mut d)? { dd_expect(mut d, 101)?; let _ = dd_blob(mut d)? }
+    dd_expect(mut d, 104)?
+    let list_size: u64 = dd_uleb(mut d)?
+    let entries: Vec<(u64, u64)> = []
+    if dd_opt(mut d, 105)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n {
+            dd_expect(mut d, 100)?
+            let off: u64 = dd_uleb(mut d)?
+            dd_expect(mut d, 101)?
+            let ln: u64 = dd_uleb(mut d)?
+            dd_end(mut d)?
+            entries.push((off, ln))
+        }
+    }
+    dd_expect(mut d, 106)?
+    let cells: Vec<Cell> = read_duck_vector(mut d, child_t, list_size)?
+    dd_end(mut d)?
+    (move entries, move cells)
+}
+
+priv fn read_wal_list_struct2(mut d: DuckDeser, t0: DuckType, t1: DuckType, count: u64) -> (Vec<(u64, u64)>, (Vec<Cell>, Vec<Cell>)) fails { Bad } {
+    dd_take(mut d, count)?
+    let vtype: u8 = if dd_opt(mut d, 90)? { dd_uleb(mut d)?.to_u8() } else { 0 }
+    if vtype == 2 {
+        dd_deeper(mut d)?
+        let (e1, s1) = read_wal_list_struct2(mut d, t0, t1, 1)?
+        d.depth -= 1
+        let one: (u64, u64) = if e1.len() > 0 { e1[0] } else { (0, 0) }
+        return ([one for _ in 0..count], move s1)
+    }
+    dd_expect(mut d, 100)?
+    if dd_bool(mut d)? { dd_expect(mut d, 101)?; let _ = dd_blob(mut d)? }
+    dd_expect(mut d, 104)?
+    let list_size: u64 = dd_uleb(mut d)?
+    let entries: Vec<(u64, u64)> = []
+    if dd_opt(mut d, 105)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n {
+            dd_expect(mut d, 100)?
+            let off: u64 = dd_uleb(mut d)?
+            dd_expect(mut d, 101)?
+            let ln: u64 = dd_uleb(mut d)?
+            dd_end(mut d)?
+            entries.push((off, ln))
+        }
+    }
+    dd_expect(mut d, 106)?
+    let (c0, c1) = read_wal_struct2_raw(mut d, t0, t1, list_size)?
+    dd_end(mut d)?
+    (move entries, (move c0, move c1))
+}
+
+priv fn read_wal_struct2_raw(mut d: DuckDeser, t0: DuckType, t1: DuckType, count: u64) -> (Vec<Cell>, Vec<Cell>) fails { Bad } {
+    dd_take(mut d, count)?
+    let vtype: u8 = if dd_opt(mut d, 90)? { dd_uleb(mut d)?.to_u8() } else { 0 }
+    if vtype == 2 {
+        dd_deeper(mut d)?
+        let (a1, b1) = read_wal_struct2_raw(mut d, t0, t1, 1)?
+        d.depth -= 1
+        let av: Cell = if a1.len() > 0 { a1[0].clone() } else { .Null }
+        let bv: Cell = if b1.len() > 0 { b1[0].clone() } else { .Null }
+        return ([av.clone() for _ in 0..count], [bv.clone() for _ in 0..count])
+    }
+    dd_expect(mut d, 100)?
+    if dd_bool(mut d)? { dd_expect(mut d, 101)?; let _ = dd_blob(mut d)? }
+    let c0: Vec<Cell> = []
+    let c1: Vec<Cell> = []
+    if dd_opt(mut d, 103)? {
+        let n: u64 = dd_uleb(mut d)?
+        if n >= 1 { c0 = read_duck_vector(mut d, t0, count)? }
+        if n >= 2 { c1 = read_duck_vector(mut d, t1, count)? }
+    }
+    dd_end(mut d)?
+    (move c0, move c1)
+}
+
+// ---- WAL Mutation Staging & Replay ----
+
+priv enum WalOp {
+    CreateTable { meta: DuckTableMeta }
+    DropTable { name: str }
+    UseTable { name: str }
+    Insert { rows: Vec<Vec<Cell>> }
+    Delete { row_ids: Vec<i64> }
+    Update { col_idx: u64, values: Vec<Cell>, row_ids: Vec<i64> }
+}
+
+priv fn read_wal_target_name(mut d: DuckDeser) -> str fails { Bad } {
+    let legacy_schema: str = if dd_opt(mut d, 101)? { dd_str(mut d)? } else { "" }
+    let legacy_name: str = if dd_opt(mut d, 102)? { dd_str(mut d)? } else { "" }
+    let qname: Vec<str> = if dd_opt(mut d, 103)? { read_qualified_name(mut d)? } else { [] }
+    let _ = legacy_schema
+    if qname.len() > 0 { qname[qname.len() - 1].clone() } else { move legacy_name }
+}
+
+/// Replays one DuckDB `.wal` file into `tables`. Uncommitted trailing entries (after the last valid `WAL_FLUSH`) are ignored.
+/// If a `CHECKPOINT` entry matches `file.meta_block`, entries preceding that checkpoint are already reflected in the main file and skipped.
+priv fn replay_duck_wal(f: DuckFile, wal: [u8], mut tables: Vec<DuckTable>) fails { Bad } {
+    if wal.len() == 0 { return }
+    let pos: u64 = 0
+    let wal_version: u64 = 1
+    // First entry may be unframed WAL_VERSION (100=98, 101=version, optional 102=db_identifier, optional 103=checkpoint_iteration, 0xFFFF).
+    if wal.len() >= 7 && std.bytes.load_u16_le(wal, 0) == 100 && wal[2] == WAL_VERSION {
+        let d0 = DuckDeser { data: wal[0..std.num.min(128u64, wal.len())].to_vec() }
+        dd_expect(mut d0, 100)?
+        let _ = dd_uleb(mut d0)?
+        if dd_opt(mut d0, 101)? { wal_version = dd_uleb(mut d0)? }
+        if dd_opt(mut d0, 102)? {
+            let n: u64 = dd_uleb(mut d0)?
+            for _ in 0..n { let _ = dd_uleb(mut d0)? }
+        }
+        if dd_opt(mut d0, 103)? {
+            let wal_iter: u64 = dd_uleb(mut d0)?
+            // A WAL from an earlier checkpoint iteration is already reflected in the main database file.
+            if wal_iter < f.iteration { return }
+        }
+        dd_end(mut d0)?
+        pos = d0.pos
+    }
+    if wal_version == 3 { fail unsupported("encrypted DuckDB WAL files") }
+    if wal_version != 1 && wal_version != 2 { fail unsupported("DuckDB WAL version $wal_version") }
+    if wal_version == 1 {
+        // Unframed WAL v1: parse sequentially until EOF or truncated tail.
+        let d: DuckDeser = duck_deser(f, wal[pos..wal.len()].to_vec())
+        let pending: Vec<WalOp> = []
+        let cur_table: str = ""
+        while !dd_at_end(d) {
+            let step: Result<bool, Bad> = try parse_wal_entry(f, mut d, mut pending, mut cur_table, false)
+            match step {
+                .Ok(flushed) => if flushed {
+                    apply_wal_ops(move pending, mut tables)?
+                    pending = []
+                }
+                // The end of a log is often half an entry.
+                .Err(e) => { if e is .Unsupported { .. } { fail e.clone() }; break }
+            }
+        }
+        duck_take(f, d.taken)?
+        return
+    }
+    // WAL v2: each entry is [size: u64 LE][checksum: u64 LE][size bytes].
+    // First scan framed entries to check if a CHECKPOINT entry matches `f.meta_block` (if so, the main file already contains everything up to it).
+    let frames: Vec<Vec<u8>> = []
+    let skip_before: u64 = 0
+    while pos + 16 <= wal.len() {
+        let sz: u64 = std.bytes.load_u64_le(wal, pos)
+        let stored_sum: u64 = std.bytes.load_u64_le(wal, pos + 8)
+        if sz == 0 || sz > wal.len() - (pos + 16) { break }
+        let body: [u8] = wal[pos + 16..pos + 16 + sz]
+        if duck_checksum(body) != stored_sum { break }
+        // Check for CHECKPOINT entry (field 100 = 99, field 101 = MetaBlockPointer).
+        if sz >= 3 && std.bytes.load_u16_le(body, 0) == 100 && body[2] == WAL_CHECKPOINT {
+            let cd = DuckDeser { data: body.to_vec() }
+            if (try read_wal_checkpoint_meta(mut cd)) is .Ok(mp) {
+                if mp.block_pointer == f.meta_block {
+                    skip_before = frames.len() + 1
+                }
+            }
+        }
+        frames.push(body.to_vec())
+        pos += 16 + sz
+    }
+    let pending: Vec<WalOp> = []
+    let cur_table: str = ""
+    for i in skip_before..frames.len() {
+        let d: DuckDeser = duck_deser(f, frames[i].clone())
+        let flushed: bool = parse_wal_entry(f, mut d, mut pending, mut cur_table, true)?
+        duck_take(f, d.taken)?
+        if flushed {
+            apply_wal_ops(move pending, mut tables)?
+            pending = []
+        }
+    }
+}
+
+priv fn read_wal_checkpoint_meta(mut d: DuckDeser) -> DuckMetaPtr fails { Bad } {
+    dd_expect(mut d, 100)?
+    let _ = dd_uleb(mut d)?
+    dd_expect(mut d, 101)?
+    let mp: DuckMetaPtr = read_duck_meta_ptr(mut d)?
+    dd_end(mut d)?
+    mp
+}
+
+priv fn parse_wal_entry(f: DuckFile, mut d: DuckDeser, mut pending: Vec<WalOp>, mut cur_table: str, framed: bool) -> bool fails { Bad } {
+    dd_expect(mut d, 100)?
+    let wtype: u8 = dd_uleb(mut d)?.to_u8()
+    if wtype == WAL_FLUSH {
+        dd_end(mut d)?
+        return true
+    }
+    match wtype {
+        WAL_CREATE_TABLE => {
+            if dd_opt(mut d, 101)? && dd_bool(mut d)? {
+                if read_create_info(mut d)? is .Some(tm) {
+                    pending.push(.CreateTable { meta: move tm })
+                }
+            }
+            dd_end(mut d)?
+        }
+        WAL_DROP_TABLE => {
+            let name: str = read_wal_target_name(mut d)?
+            dd_end(mut d)?
+            pending.push(.DropTable { name: move name })
+        }
+        WAL_USE_TABLE => {
+            let name: str = read_wal_target_name(mut d)?
+            dd_end(mut d)?
+            cur_table = name.clone()
+            pending.push(.UseTable { name: move name })
+        }
+        WAL_INSERT_TUPLE => {
+            dd_expect(mut d, 101)?
+            let chunk: DuckChunk = read_duck_data_chunk(mut d)?
+            dd_end(mut d)?
+            let rows: Vec<Vec<Cell>> = Vec.with_capacity(chunk.rows)
+            for r in 0..chunk.rows {
+                rows.push([chunk.cols[c][r].clone() for c in 0..chunk.cols.len()])
+            }
+            pending.push(.Insert { rows: move rows })
+        }
+        WAL_DELETE_TUPLE => {
+            dd_expect(mut d, 101)?
+            let chunk: DuckChunk = read_duck_data_chunk(mut d)?
+            dd_end(mut d)?
+            let rids: Vec<i64> = []
+            if chunk.cols.len() >= 1 {
+                for cell in chunk.cols[0] {
+                    if cell is .Int(id) { rids.push(id) }
+                }
+            }
+            pending.push(.Delete { row_ids: move rids })
+        }
+        WAL_UPDATE_TUPLE => {
+            let col_path: Vec<u64> = []
+            if dd_opt(mut d, 101)? {
+                let n: u64 = dd_uleb(mut d)?
+                for _ in 0..n { col_path.push(dd_uleb(mut d)?) }
+            }
+            dd_expect(mut d, 102)?
+            let chunk: DuckChunk = read_duck_data_chunk(mut d)?
+            dd_end(mut d)?
+            if col_path.len() == 1 && chunk.cols.len() == 2 {
+                let rids: Vec<i64> = []
+                for cell in chunk.cols[1] {
+                    if cell is .Int(id) { rids.push(id) }
+                }
+                pending.push(.Update { col_idx: col_path[0], values: chunk.cols[0].clone(), row_ids: move rids })
+            }
+        }
+        WAL_ROW_GROUP_DATA => {
+            // 101: PersistentCollectionData { 100: row_groups: Vec<PersistentRowGroupData> }
+            dd_expect(mut d, 101)?
+            let rows: Vec<Vec<Cell>> = []
+            if dd_opt(mut d, 100)? {
+                let ng: u64 = dd_uleb(mut d)?
+                for _ in 0..ng {
+                    let types: Vec<DuckType> = []
+                    if dd_opt(mut d, 100)? {
+                        let nt: u64 = dd_uleb(mut d)?
+                        for _ in 0..nt { types.push(read_duck_type(mut d)?) }
+                    }
+                    let pcols: Vec<DuckPersistCol> = []
+                    if dd_opt(mut d, 101)? {
+                        let nc: u64 = dd_uleb(mut d)?
+                        for ci in 0..nc {
+                            let ct: DuckType = if ci < types.len() { types[ci].clone() } else { DuckType { id: DUCK_T_INVALID } }
+                            pcols.push(read_duck_persist_col(mut d, ct)?)
+                        }
+                    }
+                    if dd_opt(mut d, 102)? { let _ = dd_uleb(mut d)? }
+                    let gcount: u64 = if dd_opt(mut d, 103)? { dd_uleb(mut d)? } else { 0 }
+                    dd_end(mut d)?
+                    duck_take(f, gcount)?
+                    let decoded: Vec<Vec<Cell>> = [decode_duck_column(f, pc, gcount)? for pc in pcols]
+                    for r in 0..gcount {
+                        rows.push([decoded[c][r].clone() for c in 0..decoded.len()])
+                    }
+                }
+            }
+            dd_end(mut d)?
+            dd_end(mut d)?
+            pending.push(.Insert { rows: move rows })
+        }
+        WAL_CHECKPOINT => {
+            if dd_opt(mut d, 101)? { let _ = read_duck_meta_ptr(mut d)? }
+            dd_end(mut d)?
+        }
+        _ => {
+            // For framed v2 WAL entries, skip irrelevant catalog entries (schemas, views, sequences, indexes, macros, types, triggers).
+            if framed { return false }
+            fail unsupported("unframed DuckDB WAL v1 entry type $wtype")
+        }
+    }
+    false
+}
+
+priv fn find_duck_table(tables: Vec<DuckTable>, name: str) -> Option<u64> {
+    for i in 0..tables.len() {
+        if std.text.eq_ignore_ascii_case(tables[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn apply_wal_ops(move ops: Vec<WalOp>, mut tables: Vec<DuckTable>) fails { Bad } {
+    let active: Option<u64> = .None
+    for op in move ops {
+        match move op {
+            .CreateTable { meta } => {
+                let cols: Vec<str> = [c.name.clone() for c in meta.columns if !c.generated]
+                let t = DuckTable { name: meta.name.clone(), columns: move cols, rows: [], alive: [] }
+                if find_duck_table(tables, meta.name) is .Some(idx) {
+                    tables[idx] = move t
+                } else {
+                    tables.push(move t)
+                }
+            }
+            .DropTable { name } => {
+                if find_duck_table(tables, name) is .Some(idx) {
+                    let removed: Result<DuckTable, std.NotFound> = try tables.swap_remove(idx)
+                    if removed is .Err(_) { active = .None } else { active = .None }
+                }
+            }
+            .UseTable { name } => {
+                active = find_duck_table(tables, name)
+            }
+            .Insert { rows } => {
+                if active is .Some(idx) {
+                    let width: u64 = tables[idx].columns.len()
+                    for row in move rows {
+                        if row.len() != width { fail corrupt("DuckDB WAL has rows of ${row.len()} columns for ${tables[idx].name}, which has $width") }
+                        tables[idx].rows.push(move row)
+                        tables[idx].alive.push(true)
+                    }
+                }
+            }
+            .Delete { row_ids } => {
+                if active is .Some(idx) {
+                    for rid in row_ids {
+                        if rid >= 0 && rid.to_u64() < tables[idx].alive.len() {
+                            tables[idx].alive[rid.to_u64()] = false
+                        }
+                    }
+                }
+            }
+            .Update { col_idx, values, row_ids } => {
+                if active is .Some(idx) {
+                    let n: u64 = std.num.min(values.len(), row_ids.len())
+                    for k in 0..n {
+                        let rid: i64 = row_ids[k]
+                        if rid >= 0 && rid.to_u64() < tables[idx].rows.len() {
+                            let r: u64 = rid.to_u64()
+                            if col_idx < tables[idx].rows[r].len() {
+                                tables[idx].rows[r][col_idx] = values[k].clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

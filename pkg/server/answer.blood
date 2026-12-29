@@ -12,7 +12,7 @@ pub struct Slot {
 
 pub fn Slot.new(move pool: objstore.Pool, move lake: engine.Lake) -> Slot { Slot { pool: move pool, lake: std.sync.Mutex.new<engine.Lake>(move lake), watched: std.sync.Mutex.new<Option<Watched>>(.None) } }
 
-pub fn Slot.close(move s: Slot) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+pub fn Slot.close(move s: Slot) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let Slot { pool, lake, watched } = move s
     let _ = watched.into_inner()
     let _ = lake.into_inner()
@@ -33,9 +33,13 @@ pub struct Site {
     priv threads: Threads,
     /// Bytes that connections gather for bodies. See [[BODIES]].
     priv bodies: std.sync.Atomic<u64>,
+    /// Whether clients wait to connect because there are too many. Connections are closed after an answer then: see [[welcome]].
+    priv full: std.sync.Atomic<bool>,
     /// Clients that keep an answer waiting.
     priv crowd: std.sync.Shared<std.sync.Mutex<Crowd>>,
     priv queries: std.sync.Mutex<Registry>,
+    /// Queries whose answers others wait for. Its lock is taken before that of `line`.
+    priv twins: std.sync.Mutex<Twins>,
     /// Queries that still run on engines although their results are being sent.
     priv flowing: std.sync.Mutex<Vec<Flowing>>,
     /// The engines that run the queries, if this server has any.
@@ -45,11 +49,17 @@ pub struct Site {
     priv transaction_slots: std.sync.Semaphore,
     /// What models may do, and their calls.
     priv agent: Agent,
+    /// Who may come in: see [[AuthState]].
+    priv auth_state: AuthState,
+    /// Shared PostgreSQL wire protocol state (cancels, SCRAM verifier, cert hash).
+    priv pg: PgShared,
+    /// What Arrow Flight clients leave here between calls.
+    priv flight_state: std.sync.Mutex<FlightState>,
     /// Where traces go, if anywhere.
     priv out: Option<std.sync.Shared<otlp.Exporter>>,
 }
 
-fn Site.fronts(s: Site) -> bool { s.cfg.program.len() > 0 }
+pub fn Site.fronts(s: Site) -> bool { s.cfg.program.len() > 0 }
 
 pub const MAX_STREAMS: u64 = 16
 priv const ARROW: str = "application/vnd.apache.arrow.stream"
@@ -86,29 +96,53 @@ priv struct Batch {
     priv failed: bool,
 }
 
-priv fn permitted(s: Site, r: Request) -> bool { s.cfg.token.len() == 0 || std.crypto.ct_eq(std.bytes.of_str(r.token), std.bytes.of_str(s.cfg.token)) }
+priv fn caller_binding(r: Request) -> str { if r.caller is .Some(ctx) { ctx.binding_id.clone() } else { "" } }
 
 /// Whether to go on with a request whose head has come. If not, the client was told why and the connection must
 /// close: a refused client's body isn't worth waiting for, and one that isn't let in gets no second try for free.
-priv fn admit(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
-    if s.cfg.issuer.len() > 0 && (r.path.len() == 1 && r.path[0] == "mcp" || asks_for_metadata(s.cfg, r)) {
-        if !asks_for_metadata(s.cfg, r) && (try s.settled_caller(r)) is .Err(no) {
+priv fn admit(mut c: Conn, mut d: Desk, s: Site, mut r: Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    if !s.cfg.engine && (asks_for_metadata(s.cfg, r) || is_public_auth_route(r)) {
+        return let_in(mut c, mut d, s, r)?
+    }
+    let is_mcp: bool = !s.cfg.engine && r.path.len() == 1 && r.path[0] == "mcp"
+    if is_mcp && s.cfg.issuer.len() > 0 && !s.cfg.auth.has_auth() {
+        // Legacy MCP-only OAuth path keeps exact existing RFC 9728/6750 challenge behavior.
+        if (try s.settled_caller(r)) is .Err(no) {
             send_text(mut c, mut d, Request { close: true, ..r.clone() }, no.status, denial(no), challenge(s.cfg, no))?
             return false
         }
         return let_in(mut c, mut d, s, r)?
     }
-    if s.cfg.token.len() == 0 && s.cfg.issuer.len() > 0 {
-        send_fault(mut c, mut d, fault(401, "28000", "only /mcp takes tokens of an identity provider: set ICEBLOOD_TOKEN for the rest"), true)?
+    if !s.cfg.engine && r.stray && !s.auth_state.config.has_auth() {
+        send_fault(mut c, mut d, fault(403, "28000", STRAY), true)?
         return false
     }
-    let no: Option<Fault> = if !permitted(s, r) { .Some(fault(401, "28000", "the token is missing or wrong")) } else if s.cfg.token.len() == 0 && r.stray {
-        .Some(fault(403, "28000", STRAY))
-    } else { .None }
-    if no is .Some(f) {
-        send_fault(mut c, mut d, f, true)?
+    // A browser sends the password that it knows along with requests that other sites make it send.
+    if !s.cfg.engine && r.basic && r.foreign {
+        send_fault(mut c, mut d, fault(403, "28000", "web pages of other sites can't use a password"), true)?
         return false
     }
+    let ctx: auth.SecurityContext = s.authenticate(r, peer_text(c.client.address)) catch { no => {
+        if is_mcp {
+            send_text(mut c, mut d, Request { close: true, ..r.clone() }, no.status, denial(no), challenge(s.cfg, no))?
+        } else {
+            send_fault(mut c, mut d, fault(no.status, if no.status == 429 { "53300" } else { "28000" }, no.why), true)?
+        }
+        return false
+    } }
+    if !s.cfg.engine && !is_mcp && ctx.grant.mcp_only {
+        send_fault(mut c, mut d, fault(401, "28000", "only /mcp takes tokens of the provider of --oauth-issuer"), true)?
+        return false
+    }
+    if !s.cfg.engine && !is_mcp && !is_exchange_auth_route(r) && ctx.is_authenticated() {
+        let need_tx: bool = r.path.len() >= 2 && r.path[0] == "v1" && r.path[1] == "transaction"
+        let scope_ok: bool = if need_tx { ctx.can_transact() } else { ctx.can_read() }
+        if !scope_ok {
+            send_fault(mut c, mut d, fault(403, "42501", if need_tx { "this takes the scope transaction:manage" } else { "this takes the scope query:execute" }), true)?
+            return false
+        }
+    }
+    r.caller = .Some(ctx)
     let_in(mut c, mut d, s, r)?
 }
 
@@ -181,12 +215,29 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
         send_text(mut c, mut d, r, 200, metadata(s.cfg))?
         return true
     }
+    if !s.cfg.engine && (is_public_auth_route(r) || is_exchange_auth_route(r)) {
+        return serve_auth_route(mut c, mut d, s, r, body)?
+    }
     if s.fronts() && p.len() == 1 && p[0] == "mcp" { return converse(mut c, mut d, s, r, body)? }
     if p.len() < 2 || p[0] != "v1" { fail fault(404, "08P01", "there is nothing here") }
+    // From [[broke]]: `bytes` is the engine's total private memory aim, or 0 to tidy an idle engine.
+    if s.cfg.engine && p.len() == 3 && p[1] == "memory" && r.method is .Post {
+        let bytes: u64 = std.text.parse_u64(p[2]) catch { _ => fail fault(400, "08P01", "not a number of bytes") }
+        for k in 0..s.slots.len_linear() {
+            if bytes > 0 { s.slots[k].pool.aim_at(bytes) } else {
+                s.slots[k].pool.tidy(IDLE_KEEPS)
+                s.slots[k].pool.opened.clear()
+                s.slots[k].lake.with(|mut l: engine.Lake| { l.clear_join_cache() })
+            }
+        }
+        c.send(mut d.poller, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n${closing(r.close)}\r\n", "")?
+        return true
+    }
     if p.len() == 2 {
         match p[1] {
             "query" => {
                 if !(r.method is .Post) { fail wrong_method() }
+                if r.profile { check_profile_access(s, r)? }
                 if s.fronts() { return front_query(mut c, mut d, s, r, body)? }
                 let (text, stream) = halves(r, body)?
                 return query(mut c, mut d, s, r, text, values_in(stream)?)?
@@ -194,6 +245,10 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
             "tool" if s.cfg.engine => {
                 if !(r.method is .Post) { fail wrong_method() }
                 return tool(mut c, mut d, s, r, text_of(body)?)?
+            }
+            "pg" if s.cfg.engine => {
+                if !(r.method is .Post) { fail wrong_method() }
+                return pg_engine_endpoint(mut c, mut d, s, r, body)?
             }
             "schema" => {
                 if !(r.method is .Post) { fail wrong_method() }
@@ -205,13 +260,22 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
                 if !(r.method is .Post) { fail wrong_method() }
                 return if s.fronts() { front_begin(mut c, mut d, s, r)? } else { engine_transaction(mut c, mut d, s, r, .Begin)? }
             }
+            "unchanged" if s.cfg.engine => {
+                let status: u64 = if is_unchanged(s, r)? { 204 } else { 409 }
+                c.send(mut d.poller, "HTTP/1.1 $status ${reason(status)}\r\nContent-Length: 0\r\n${closing(r.close)}\r\n", "")?
+                return true
+            }
             _ => {}
         }
         if !(r.method is .Get) { fail wrong_method() }
         if s.fronts() && (p[1] == "namespaces" || p[1] == "tables") { return front_pass(mut c, mut d, s, r, "")? }
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         match p[1] {
-            "server" => out.push_str("{\"name\":\"iceblood\",\"version\":\"${version.NUMBER}\",\"commit\":\"${version.commit()}\",\"protocol\":1,\"codecs\":[\"lz4\",\"zstd\"],\"max_streams\":$MAX_STREAMS,\"parameters\":true,\"transactions\":${s.fronts() && s.cfg.max_transactions > 0}}"),
+            "server" => out.push_str(std.json.encode(sqlwire.Info {
+                name: "iceblood", version: version.NUMBER.clone(), commit: version.commit(), protocol: 1,
+                codecs: ["lz4", "zstd"], max_streams: MAX_STREAMS.to_i64(), parameters: true,
+                transactions: s.fronts() && s.cfg.max_transactions > 0,
+            })),
             "namespaces" => push_names(mut out, "namespaces", list(d, s, r, r.param("parent"), false)?),
             "tables" => push_names(mut out, "tables", list(d, s, r, r.param("namespace"), true)?),
             _ => fail fault(404, "08P01", "there is nothing here"),
@@ -226,9 +290,16 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
     }
     if p[1] != "query" || p.len() > 4 { fail fault(404, "08P01", "there is nothing here") }
     let id: str = p[2].clone()
+    let owner: str = caller_binding(r)
+    if !s.cfg.engine && !s.queries.with(|mut q: Registry| -> bool { q.owns(id, owner) }) {
+        fail fault(404, "02000", "there is no query $id")
+    }
     if p.len() == 4 {
         if !(r.method is .Get) { fail wrong_method() }
-        if p[3] == "profile" { return send_profile(mut c, mut d, s, r, id)? }
+        if p[3] == "profile" {
+            check_profile_access(s, r)?
+            return send_profile(mut c, mut d, s, r, id)?
+        }
         let k: u64 = std.text.parse_u64(p[3]) catch { _ => fail fault(404, "02000", "there is no such stream") }
         return if s.fronts() { front_stream(mut c, mut d, s, r, id, k)? } else { stream(mut c, mut d, s, r, id, k)? }
     }
@@ -258,6 +329,12 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
 }
 
 priv fn wrong_method() -> Fault { fault(405, "08P01", "that address takes another method") }
+
+priv fn check_profile_access(s: Site, r: Request) fails { Fault } {
+    if !s.cfg.auth.access.enabled { return }
+    if r.caller is .Some(ctx) && ctx.is_admin() { return }
+    fail fault(403, "42501", "profiling requires admin privileges when access rules are configured")
+}
 
 priv fn text_of(body: [u8]) -> str fails { Fault } { std.bytes.to_str(body) catch { _ => fail fault(400, "08P01", "the query isn't UTF-8 text") } }
 
@@ -294,23 +371,23 @@ priv fn push_names(mut out: std.bytes.Bytes, what: str, names: Vec<Vec<str>>) {
 
 /// Waits for a slot.
 priv fn enter(s: Site) -> u64 needs { std.sys.Clock } fails { Fault } {
-    stand(s, "", std.sys.Clock.now(), std.u64.MAX, || -> bool { false })?
+    let _ = stand(s, "", 0, std.sys.Clock.now(), std.u64.MAX, || -> bool { false })?
     s.free.with(|mut f: Vec<u64>| -> u64 { f.try_pop() ?? 0 })
 }
 
 /// Counts a request that is about to wait in its worker, or refuses it. Everything that waits there for longer than moments goes
 /// through here, so that workers are left for the rest. [[Site.end_wait]] must follow.
-fn Site.begin_wait(s: Site) fails { Fault } {
+pub fn Site.begin_wait(s: Site) fails { Fault } {
     if s.waiting.fetch_add(1, .AcqRel) < s.threads.waiting { return }
     s.end_wait()
     fail too_many()
 }
 
-fn Site.end_wait(s: Site) { let _ = s.waiting.fetch_sub(1, .AcqRel) }
+pub fn Site.end_wait(s: Site) { let _ = s.waiting.fetch_sub(1, .AcqRel) }
 
-priv fn leave(s: Site, k: u64) {
+priv fn leave(s: Site, k: u64) needs { std.sys.Clock } {
     s.free.with(|mut f: Vec<u64>| { f.push(k) })
-    s.end_turn()
+    s.end_turn(Share {})
 }
 
 priv fn list(d: Desk, s: Site, r: Request, name: str, tables: bool) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, objstore.Host } fails { Fault } {
@@ -321,6 +398,8 @@ priv fn list(d: Desk, s: Site, r: Request, name: str, tables: bool) -> Vec<Vec<s
     check_affinity(s, k, r)?
     let w: Watched = begin_watch(s, k, r, "", d.place, if tables { "list tables" } else { "list namespaces" }, "")
     let got: Result<Vec<Vec<str>>, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<Vec<Vec<str>>, engine.Error> {
+        l.bind_caller(r.caller)
+        defer l.clear_caller()
         try browse(mut l, space, tables, s.slots[k].pool)
     })
     end_watch(s, k, w, if got is .Err(e) { sqlstate(e) } else { "" }, .None)
@@ -328,7 +407,8 @@ priv fn list(d: Desk, s: Site, r: Request, name: str, tables: bool) -> Vec<Vec<s
     got.ok() ?? []
 }
 
-priv fn browse(mut l: engine.Lake, space: Vec<str>, tables: bool, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { engine.Error } {
+priv fn browse(mut l: engine.Lake, space: Vec<str>, tables: bool, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Clock, objstore.Host } fails { engine.Error } {
+    l.check_caller()?
     if tables { l.tables(space, pool)? } else { l.namespaces(space, pool)? }
 }
 
@@ -347,18 +427,30 @@ priv const LEAST_PIECE: u64 = 16_777_216
 priv const MOST_PIECE: u64 = 268_435_456
 
 /// Runs a statement. Also says whether all of its rows went to `flow`.
-priv fn run_on(slot: Slot, text: str, values: Vec<engine.Value>, most: engine.Limits, flow: Option<view std.sync.Shared<exec.Flow>>) -> Result<(engine.Answer, bool), engine.Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+priv fn run_on(slot: Slot, caller: Option<auth.SecurityContext>, zone: str, text: str, values: Vec<engine.Value>, most: engine.Limits, flow: Option<view std.sync.Shared<exec.Flow>>, pg_wire: bool = false) -> Result<(engine.Answer, bool), engine.Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     slot.lake.with(|mut l: engine.Lake| -> Result<(engine.Answer, bool), engine.Error> {
-        let a: engine.Answer = engine.execute(text, values, mut l, slot.pool, most, flow) catch { e => return .Err(e) }
-        let .Some(f) = flow else { return .Ok((move a, false)) }
-        let gone: Result<bool, engine.Error> = f.with(|x: exec.Flow| -> Result<bool, engine.Error> { try results.pour(mut a, x, std.num.clamp(most.memory / 8, LEAST_PIECE, MOST_PIECE), most.scan.workers) })
-        a.close()
-        match gone { .Ok(g) => .Ok((move a, g)), .Err(e) => .Err(e.clone()) }
+        l.bind_caller(caller)
+        defer l.clear_caller()
+        let prev_pg: bool = l.pg_wire
+        l.pg_wire = pg_wire
+        defer { l.pg_wire = prev_pg }
+        let before: Option<str> = if zone.len() > 0 { .Some(l.lend_zone(zone)) } else { .None }
+        defer if before is .Some(z) { let _ = l.lend_zone(z) }
+        try {
+            let a: engine.Answer = engine.execute(text, values, mut l, slot.pool, most, flow)?
+            let .Some(f) = flow else { return .Ok((move a, false)) }
+            let gone: Result<bool, engine.Error> = f.with(|x: exec.Flow| -> Result<bool, engine.Error> { try results.pour(mut a, x, std.num.clamp(most.memory / 8, LEAST_PIECE, MOST_PIECE), most.scan.workers) })
+            a.close()
+            match gone { .Ok(g) => (move a, g), .Err(e) => fail e.clone() }
+        }
     })
 }
 
 /// What the caches that queries on slot `k` use may hold.
 priv fn cache_of(s: Site, k: u64) -> u64 { if s.cfg.engine { s.slots[k].pool.cache_share() } else { s.cfg.cache ?? 0 } }
+
+/// How much of that may be in this process's own memory rather than in `/dev/shm`.
+priv fn own_cache_of(s: Site, k: u64, r: Request) -> u64 { if s.cfg.engine && r.grant is .Some(g) { g.own } else { cache_of(s, k) } }
 
 priv fn workers_for(cfg: Config, r: Request) -> u64 {
     let .Some(g) = r.grant else { return cfg.workers }
@@ -369,6 +461,9 @@ priv fn workers_for(cfg: Config, r: Request) -> u64 {
 
 /// What a query may hold beside the cache.
 priv fn memory_for(cfg: Config, r: Request) -> u64 { if r.grant is .Some(g) && g.memory > 0 { g.memory } else { cfg.memory } }
+
+/// The most that this may become. Its operators plan with that.
+priv fn most_for_query(cfg: Config, r: Request) -> u64 { if r.grant is .Some(g) && g.most > 0 { g.most } else { memory_for(cfg, r) } }
 
 /// Since when validations of other engines count for the query. Only the server that started this engine may say so: it knows when the
 /// query came, and a client could ask for older data.
@@ -382,22 +477,42 @@ priv fn execute(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
 {
     check_affinity(s, k, r)?
-    // The cache counts towards what the process may hold.
-    let most = engine.Limits { scan: scan.ScanOptions { workers: workers_for(s.cfg, r) }, memory: std.u64.saturating_add(memory_for(s.cfg, r), cache_of(s, k)), dir: s.cfg.temp.clone(), since: since_for(s.cfg, r), trial: trial_for(s.cfg, r), whole: flow is .None }
+    carry_through(within, s, k, r, id, text, values, flow, flow is .None) catch { e => fail fault_of(e) }
+}
+
+/// The same, for who wants the engine's own error. Only a `whole` answer is all in memory.
+priv fn carry_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>, whole: bool, pg_wire: bool = false) -> (engine.Answer, bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { engine.Error }
+{
+    // Private cache counts towards what the process may hold; shared `/dev/shm` blocks do not live in `RssAnon`.
+    let own: u64 = own_cache_of(s, k, r)
+    let query_mem: u64 = most_for_query(s.cfg, r)
+    let most = engine.Limits { scan: scan.ScanOptions { workers: workers_for(s.cfg, r) }, memory: std.u64.saturating_add(query_mem, own), own_memory: query_mem, dir: s.cfg.temp.clone(), since: since_for(s.cfg, r), trial: trial_for(s.cfg, r), whole: whole, alike: s.cfg.engine && r.alike }
+    if s.cfg.engine { s.slots[k].pool.start_at(std.u64.saturating_add(memory_for(s.cfg, r), own)) }
     let w: Watched = begin_watch(s, k, r, id, within, "", text)
     // Without engines queries share the process, so what it holds says nothing about any of them.
-    let got: Result<(engine.Answer, bool), engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<(engine.Answer, bool), engine.Error> { run_on(s.slots[k], text, values, most, flow) }) } else { run_on(s.slots[k], text, values, most, flow) }
+    let got: Result<(engine.Answer, bool), engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<(engine.Answer, bool), engine.Error> { run_on(s.slots[k], r.caller, r.zone, text, values, most, flow, pg_wire) }) } else { run_on(s.slots[k], r.caller, r.zone, text, values, most, flow, pg_wire) }
     match move got {
         .Ok(x) => {
             let (a, gone) = move x
+            if s.cfg.engine { note_need(s, k, id, a) }
+            if most.alike { note_alike(s, k, id) }
             end_watch(s, k, w, "", .Some(if gone && flow is .Some(f) { f.with(|y: exec.Flow| -> u64 { y.rows() }) } else { a.rows() }))
             (move a, gone)
         }
         .Err(e) => {
             if e is .Trial { drop_watch(s, k, w) } else { end_watch(s, k, w, sqlstate(e), .None) }
-            fail fault_of(e)
+            fail e.clone()
         }
     }
+}
+
+/// Notes for the server of this engine what the query needed to write nothing to files: see [[Line.learn]].
+priv fn note_need(s: Site, k: u64, id: str, a: engine.Answer) {
+    let (peak, cached): (u64, u64) = s.slots[k].pool.peak_memory()
+    if peak == 0 { return }
+    let need: u64 = peak - cached + a.spilled()
+    s.queries.with(|mut q: Registry| { q.note_need(id, need) })
 }
 
 priv fn schema(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: Vec<engine.Value>) -> bool
@@ -420,6 +535,8 @@ priv fn plan_columns(d: Desk, s: Site, r: Request, text: str, values: Vec<engine
     check_affinity(s, k, r)?
     let w: Watched = begin_watch(s, k, r, "", d.place, "describe the result", text)
     let got: Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>), engine.Error> {
+        l.bind_caller(r.caller)
+        defer l.clear_caller()
         try engine.columns_of(text, values, mut l, s.slots[k].pool)
     })
     end_watch(s, k, w, if got is .Err(e) { sqlstate(e) } else { "" }, .None)
@@ -433,7 +550,7 @@ priv fn query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: 
 {
     let id: str = if r.query_id.len() > 0 { r.query_id.clone() } else { new_id()? }
     let now: u64 = std.sys.Clock.now()
-    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now)).err() }) is .Some(f) {
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now, caller_binding(r))).err() }) is .Some(f) {
         // An engine may hear of a cancelled query late.
         let late: bool = s.cfg.engine && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) })
         fail if late { cancelled() } else { f.clone() }
@@ -460,6 +577,11 @@ priv const MOST_ROOM: u64 = 67_108_864
 
 /// The header by which an engine tells its server that the query still runs. Clients don't get it.
 priv const FLOWS: str = "Iceblood-Flows"
+/// What the query needed, for the server of an engine: see [[note_need]].
+priv const NEED: str = "Iceblood-Need"
+
+/// How a server asks its engine who else may have a query's answer, and how that says so: see [[engine.Lake.alike]].
+priv const ALIKE: str = "Iceblood-Alike"
 
 /// Either way in which a request can fail.
 priv enum Failed {
@@ -491,7 +613,7 @@ priv fn query_flowing(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, te
             drop_rows(running.join_ok())
             fail .Bad(s.queries.with(|mut q: Registry| -> Fault { q.why(id) }))
         }
-        let mover: std.tasks.Task<(), std.tasks.NoError> = fork { flow.with(|x: exec.Flow| { x.set_aside() }) }
+        let mover: std.tasks.Task<(), std.tasks.NoError> = fork { flow.with(|x: exec.Flow| { x.set_aside(s.cfg.keep_disk) }) }
         let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, 0, flow, "Iceblood-Query-Id: $id\r\nIceblood-Streams: $streams\r\n${if s.cfg.engine { "$FLOWS: 1\r\n" } else { "" }}")
         mover.join_ok()
         drop_rows(running.join_ok())
@@ -511,7 +633,7 @@ priv fn drop_rows(move got: Result<Option<std.sync.Shared<Rows>>, Fault>) {
 priv fn remove_quietly(path: str) needs { std.sys.Fs } { if path.len() > 0 { std.sys.Fs.remove(path) ?? () } }
 
 /// Removes the files of results that nobody reads any more.
-fn Site.clear_litter(s: Site) needs { std.sys.Fs } { for p in s.queries.with(|mut q: Registry| -> Vec<str> { q.take_litter() }) { remove_quietly(p) } }
+pub fn Site.clear_litter(s: Site) needs { std.sys.Fs } { for p in s.queries.with(|mut q: Registry| -> Vec<str> { q.take_litter() }) { remove_quietly(p) } }
 
 priv fn note_failure(s: Site, id: str, f: Fault) needs { std.sys.Clock } {
     let at: u64 = std.sys.Clock.now()
@@ -537,7 +659,9 @@ priv fn send_whole(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, text:
         fail if s.cfg.max_transactions > 0 && engine.may_change(text) { fault(499, "57014", "the statement was cancelled after it had made its change") } else { cancelled() }
     }
     let n: u64 = rows.with(|x: Rows| -> u64 { x.shape.rows })
-    send_stream(mut c, mut d, s, r, id, 0, move rows, "Iceblood-Query-Id: $id\r\nIceblood-Streams: $streams\r\nIceblood-Rows: $n\r\n")?
+    let need: u64 = if s.cfg.engine { s.queries.with(|mut q: Registry| -> u64 { q.need_of(id) }) } else { 0 }
+    let alike: str = if s.cfg.engine && r.alike { match s.queries.with(|mut q: Registry| -> engine.ForOthers { q.alike_of(id) }) { .No => "", .Before => "$ALIKE: before\r\n", .While => "$ALIKE: while\r\n" } } else { "" }
+    send_stream(mut c, mut d, s, r, id, 0, move rows, "Iceblood-Query-Id: $id\r\nIceblood-Streams: $streams\r\nIceblood-Rows: $n\r\n$alike${if need > 0 { "$NEED: $need\r\n" } else { "" }}")?
 }
 
 /// Waits for a slot for query `id`, and gets it ready. [[let_go]] has to follow.
@@ -555,7 +679,7 @@ priv fn take_slot(s: Site, r: Request, id: str) -> u64 needs { std.sys.Clock } f
     k
 }
 
-priv fn let_go(s: Site, id: str, k: u64) needs { objstore.Memory } {
+priv fn let_go(s: Site, id: str, k: u64) needs { objstore.Memory, std.sys.Clock } {
     // Giving memory back takes time, so a part of the next query's stays.
     if s.cfg.engine { s.slots[k].pool.tidy(s.cfg.keep) }
     s.queries.with(|mut q: Registry| { q.unslot(id) })

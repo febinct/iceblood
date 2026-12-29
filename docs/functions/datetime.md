@@ -422,7 +422,7 @@ SELECT strftime(DATE '2026-12-25', '%A, %-d %B %Y');
 
 `strptime(string VARCHAR, format VARCHAR | VARCHAR[]) → TIMESTAMP`
 
-Parses a string by a format, or by the first that fits of a list. The result is a `TIMESTAMPTZ` if the format has `%z`. The format must be constant. Fails if the string doesn't match.
+Parses a string by a format, or by the first that fits of a list. The result is `TIMESTAMPTZ` if any format has `%z` or `%Z`, `TIMESTAMP_NS` if any has `%n`, and `TIMESTAMPTZ_NS` if any has `%n` and any has `%z` or `%Z`. The format must be constant. Fails if the string doesn't match.
 
 ```sql
 SELECT strptime('25.12.2026 14:30', '%d.%m.%Y %H:%M');  -- 2026-12-25 14:30:00
@@ -460,7 +460,7 @@ The examples show Thursday, 2026-03-05 07:04:09.012345.
 | `%S`, `%-S` | Second | `09`, `9` |
 | `%g`, `%f`, `%n` | Milliseconds, microseconds, nanoseconds | `012`, `012345`, `012345000` |
 | `%z` | UTC offset, for a `TIMESTAMPTZ` in the session time zone | `+00` |
-| `%Z` | Name of the session time zone, empty for types without a zone. Not in `strptime` | `UTC` |
+| `%Z` | Name of the time zone (`UTC` for `TIMESTAMPTZ` in UTC, empty for types without a zone); accepted in `strptime` anywhere in the format, including with `%n` and `%z` | `UTC` |
 | `%x`, `%X`, `%c` | ISO date, ISO time, both | `2026-03-05`, `07:04:09`, `2026-03-05 07:04:09` |
 | `%%` | A percent sign | `%` |
 

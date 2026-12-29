@@ -43,11 +43,33 @@ pub struct ByteSet {
     priv high: bool = false,
 }
 
+@derive(Copy)
+priv struct PrefixPart {
+    priv word: u64 = 0,
+    priv mask: u64 = 0,
+    priv size: u8 = 0,
+    priv maybe: bool = false,
+    priv disjoint: bool = false,
+}
+
+/// Fused plan for a common straight anchored capture shape:
+/// `(.Text | .Maybe)* .Save(2*g) .Run(but=delim) .Save(2*g+1) .Text([delim]) .Run(but=tail_but, b=0) .End .Done`.
+priv struct CapturePlan {
+    priv valid: bool = false,
+    priv n_pre: u8 = 0,
+    priv pre: [PrefixPart; 6] = [PrefixPart {}; 6],
+    priv group: u32 = 0,
+    priv delim: u8 = 0,
+    priv need_one: bool = false,
+    priv tail_but: u8 = 0,
+}
+
 pub struct Direct {
     priv steps: Vec<Step>,
     priv texts: Vec<u8>,
     priv sets: Vec<ByteSet>,
     priv choices: u32,
+    priv cap: CapturePlan = CapturePlan {},
 }
 
 /// Steps, and choices between two ways. Every choice can double the time.
@@ -71,7 +93,7 @@ priv fn direct(tree: Node, fixed: bool) -> Option<Direct> {
 }
 
 /// Lets texts be compared as numbers, and those that may be missing be passed without a branch, which nothing could foretell.
-fn Direct.tighten(mut d: Direct) {
+priv fn Direct.tighten(mut d: Direct) {
     for i in 0..d.steps.len() {
         let s: Step = d.steps[i]
         if s.what == .Text {
@@ -90,10 +112,70 @@ fn Direct.tighten(mut d: Direct) {
         for j in t.a.to_u64()..t.b.to_u64() { if d.texts[j] == 0 { zero = true } }
         if t.b - t.a <= 8 && !zero { d.steps[i].what = .Maybe }
     }
+    // Mark `.Maybe` steps whose first byte cannot begin what follows when the pattern is straight and anchored at end:
+    // taking the optional text can then never need to backtrack.
+    let anchored_end: bool = d.goes_straight() && d.steps.len() >= 2 && d.steps[d.steps.len() - 2].what == .End
+    if anchored_end {
+        for i in 0..d.steps.len() {
+            if d.steps[i].what != .Maybe { continue }
+            let t: Step = d.steps[i + 1]
+            let next: [u64; 4] = [0; 4]
+            d.begins(i + 2, mut next)
+            if t.a < t.b && !has_byte(next, d.texts[t.a.to_u64()]) { d.steps[i].b = 1 }
+        }
+        d.build_capture_plan()
+    }
+}
+
+/// Compiles a fused [[CapturePlan]] if `d` matches the general delimited-capture shape.
+priv fn Direct.build_capture_plan(mut d: Direct) {
+    let n: u64 = d.steps.len()
+    let k: u64 = 0
+    let plan = CapturePlan {}
+    while k < n {
+        let s: Step = d.steps[k]
+        if s.what == .Text {
+            let sz: u32 = s.b - s.a
+            if sz == 0 || sz > 8 || plan.n_pre >= 6 { return }
+            plan.pre[plan.n_pre.to_u64()] = PrefixPart { word: s.word, mask: s.mask, size: sz.to_u8(), maybe: false, disjoint: true }
+            plan.n_pre += 1
+            k += 1
+        } else if s.what == .Maybe && k + 1 < n && d.steps[k + 1].what == .Text {
+            let t: Step = d.steps[k + 1]
+            let sz: u32 = t.b - t.a
+            if sz == 0 || sz > 8 || plan.n_pre >= 6 { return }
+            plan.pre[plan.n_pre.to_u64()] = PrefixPart { word: t.word, mask: t.mask, size: sz.to_u8(), maybe: true, disjoint: s.b != 0 }
+            plan.n_pre += 1
+            k += 2
+        } else { break }
+    }
+    // Expect: .Save(2*g), .Run(but=delim), .Save(2*g+1), .Text([delim]), .Run(but=tail_but, b=0), .End, .Done
+    if k + 7 != n { return }
+    let s_open: Step = d.steps[k]
+    let s_run1: Step = d.steps[k + 1]
+    let s_close: Step = d.steps[k + 2]
+    let s_delim: Step = d.steps[k + 3]
+    let s_run2: Step = d.steps[k + 4]
+    let s_end: Step = d.steps[k + 5]
+    let s_done: Step = d.steps[k + 6]
+    if s_open.what != .Save || (s_open.a & 1) != 0 { return }
+    if s_run1.what != .Run { return }
+    let .Some(delim) = d.sets[s_run1.a.to_u64()].but else { return }
+    if s_close.what != .Save || s_close.a != s_open.a + 1 { return }
+    if s_delim.what != .Text || s_delim.b - s_delim.a != 1 || d.texts[s_delim.a.to_u64()] != delim { return }
+    if s_run2.what != .Run || s_run2.b != 0 { return }
+    let .Some(tail_but) = d.sets[s_run2.a.to_u64()].but else { return }
+    if s_end.what != .End || s_done.what != .Done { return }
+    plan.valid = true
+    plan.group = s_open.a / 2
+    plan.delim = delim
+    plan.need_one = s_run1.b == 1
+    plan.tail_but = tail_but
+    d.cap = plan
 }
 
 /// The eight bytes of `text` from `i` on as one number, with zeros after the end.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn word_at(text: [u8], i: u64) -> u64 requires i <= text.len() {
     if i + 8 <= text.len() { return std.bytes.load_u64_le(text, i) }
@@ -105,44 +187,141 @@ priv fn word_at(text: [u8], i: u64) -> u64 requires i <= text.len() {
     out
 }
 
-/// Where byte `but` is in `text` from `i` on, or the text's end, and whether there are bytes of characters outside of ASCII before.
-@inline
+priv const LO_BITS: u64 = 0x0101_0101_0101_0101
+priv const HI_BITS: u64 = 0x8080_8080_8080_8080
+
+/// Where byte `but` is in `text[i..n]`, or `n`, and whether any byte before it is outside of ASCII.
+@inline(always)
 @overflow(wrap)
-priv fn stretch(text: [u8], i: u64, but: u8) -> (u64, bool) requires i <= text.len() {
-    let n: u64 = text.len()
+priv fn stretch_range(text: [u8], i: u64, n: u64, but: u8) -> (u64, bool) requires i <= n && n <= text.len() {
     let at: u64 = i
-    let high: bool = false
-    let end = std.simd.u8x32.splat(but)
-    let top = std.simd.u8x32.splat(0x80)
-    while at + 32 <= n {
-        let v = std.simd.u8x32.load(text, at)
-        let hit: u32 = (v == end).bitmask()
-        let odd: u32 = (v >= top).bitmask()
+    let mask: u64 = but.to_u64() * LO_BITS
+    let high_bits: u64 = 0
+    // Most runs before a delimiter (such as a host name before `/`) end in the first 16 bytes.
+    if at + 8 <= n {
+        let w: u64 = std.bytes.load_u64_le(text, at)
+        let x: u64 = w ^ mask
+        let hit: u64 = (x - LO_BITS) & (x ^ std.u64.MAX) & HI_BITS
         if hit != 0 {
-            let k: u32 = hit.trailing_zeros()
-            return (at + k.to_u64(), high || odd & ((1u32 << k) - 1) != 0)
+            let k: u64 = std.u64.trailing_zeros(hit) >> 3
+            let hi: u64 = w & ((1u64 << (k * 8)) - 1) & HI_BITS
+            return (at + k, hi != 0)
         }
-        high = high || odd != 0
-        at += 32
+        high_bits = w & HI_BITS
+        at += 8
+    }
+    if at + 8 <= n {
+        let w: u64 = std.bytes.load_u64_le(text, at)
+        let x: u64 = w ^ mask
+        let hit: u64 = (x - LO_BITS) & (x ^ std.u64.MAX) & HI_BITS
+        if hit != 0 {
+            let k: u64 = std.u64.trailing_zeros(hit) >> 3
+            let hi: u64 = w & ((1u64 << (k * 8)) - 1) & HI_BITS
+            return (at + k, (high_bits | hi) != 0)
+        }
+        high_bits |= w & HI_BITS
+        at += 8
+    }
+    let high: bool = high_bits != 0
+    if at + 32 <= n {
+        let end = std.simd.u8x32.splat(but)
+        let top = std.simd.u8x32.splat(0x80)
+        let acc = std.simd.u8x32.splat(0)
+        while at + 32 <= n {
+            let v = std.simd.u8x32.load(text, at)
+            let hit: u32 = (v == end).bitmask()
+            if hit != 0 {
+                let k: u32 = hit.trailing_zeros()
+                if !high {
+                    let odd: u32 = (v >= top).bitmask()
+                    high = ((acc >= top).bitmask() != 0) || (odd & ((1u32 << k) - 1) != 0)
+                }
+                return (at + k.to_u64(), high)
+            }
+            acc = acc | v
+            at += 32
+        }
+        if !high { high = (acc >= top).bitmask() != 0 }
     }
     if at == n { return (n, high) }
-    if n >= 32 {
-        // The last bytes again, without those that were looked at.
-        let v = std.simd.u8x32.load(text, n - 32)
-        let past: u32 = (at + 32 - n).to_u32()
-        let hit: u32 = (v == end).bitmask() >> past
-        let odd: u32 = (v >= top).bitmask() >> past
+    while at + 8 <= n {
+        let w: u64 = std.bytes.load_u64_le(text, at)
+        let x: u64 = w ^ mask
+        let hit: u64 = (x - LO_BITS) & (x ^ std.u64.MAX) & HI_BITS
         if hit != 0 {
-            let k: u32 = hit.trailing_zeros()
-            return (at + k.to_u64(), high || odd & ((1u32 << k) - 1) != 0)
+            let k: u64 = std.u64.trailing_zeros(hit) >> 3
+            if !high && k > 0 { high = (w & ((1u64 << (k * 8)) - 1) & HI_BITS) != 0 }
+            return (at + k, high)
         }
-        return (n, high || odd != 0)
+        high = high || (w & HI_BITS) != 0
+        at += 8
     }
     while at < n && text[at] != but {
         high = high || text[at] >= 0x80
         at += 1
     }
     (at, high)
+}
+
+/// Checks `text[i..n]` for `but` and high bytes in one branchless SIMD pass: returns `(has_but, has_high)`.
+@inline(always)
+@overflow(wrap)
+priv fn scan_without(text: [u8], i: u64, n: u64, but: u8) -> (bool, bool) requires i <= n && n <= text.len() {
+    let at: u64 = i
+    if n - i >= 32 {
+        let end = std.simd.u8x32.splat(but)
+        let top = std.simd.u8x32.splat(0x80)
+        let v0 = std.simd.u8x32.load(text, at)
+        let any_hit = v0 == end
+        let any_high = v0
+        at += 32
+        while at + 32 <= n {
+            let v = std.simd.u8x32.load(text, at)
+            any_hit = any_hit | (v == end)
+            any_high = any_high | v
+            at += 32
+        }
+        // `n - 32 >= i`, so all bytes of this overlapping load are inside `text[i..n]`.
+        let vt = std.simd.u8x32.load(text, n - 32)
+        any_hit = any_hit | (vt == end)
+        any_high = any_high | vt
+        return (any_hit.bitmask() != 0, (any_high >= top).bitmask() != 0)
+    }
+    let mask: u64 = but.to_u64() * LO_BITS
+    if n - i >= 8 {
+        let w0: u64 = std.bytes.load_u64_le(text, at)
+        let x0: u64 = w0 ^ mask
+        let hit: u64 = (x0 - LO_BITS) & (x0 ^ std.u64.MAX)
+        let hi: u64 = w0
+        at += 8
+        while at + 8 <= n {
+            let w: u64 = std.bytes.load_u64_le(text, at)
+            let x: u64 = w ^ mask
+            hit |= (x - LO_BITS) & (x ^ std.u64.MAX)
+            hi |= w
+            at += 8
+        }
+        let wt: u64 = std.bytes.load_u64_le(text, n - 8)
+        let xt: u64 = wt ^ mask
+        hit |= (xt - LO_BITS) & (xt ^ std.u64.MAX)
+        hi |= wt
+        return ((hit & HI_BITS) != 0, (hi & HI_BITS) != 0)
+    }
+    let hi: u8 = 0
+    while at < n {
+        let b: u8 = text[at]
+        if b == but { return (true, hi >= 0x80) }
+        hi |= b
+        at += 1
+    }
+    (false, hi >= 0x80)
+}
+
+/// Where byte `but` is in `text` from `i` on, or the text's end, and whether there are bytes of characters outside of ASCII before.
+@inline(always)
+@overflow(wrap)
+priv fn stretch(text: [u8], i: u64, but: u8) -> (u64, bool) requires i <= text.len() {
+    stretch_range(text, i, text.len(), but)
 }
 
 priv fn has_byte(s: [u64; 4], b: u8) -> bool { (s[(b >> 6).to_u64()] >> (b & 63).to_u64()) & 1 == 1 }
@@ -329,7 +508,7 @@ pub fn Direct.run(d: Direct, text: [u8], at: u64, mut out: Vec<i64>) -> Directio
                     i = to
                     high = odd
                 } else { while i < text.len() && has_byte(x.bits, text[i]) { i += 1 } }
-                if high && !std.bytes.is_valid_utf8(text[from..i]) { return .Odd }
+                if high && !is_unicode(text[from..i]) { return .Odd }
                 good = s.b == 0 || i > from
             }
             .Either => {
@@ -374,22 +553,163 @@ pub fn Direct.run(d: Direct, text: [u8], at: u64, mut out: Vec<i64>) -> Directio
 pub const TOGETHER: u64 = 256
 
 /// Whether [[Direct.run_all]] can do the steps: none of them goes back but past a text that may be missing.
-fn Direct.goes_straight(d: Direct) -> bool { !d.steps.any(|s: Step| -> bool { s.what is .Either | .Jump }) }
+pub fn Direct.goes_straight(d: Direct) -> bool { !d.steps.any(|s: Step| -> bool { s.what is .Either | .Jump }) }
+
+/// Outcomes of [[Direct.run_all]] for each text.
+pub const RUN_UNSURE: u8 = 0
+pub const RUN_MATCH: u8 = 1
+pub const RUN_NO_MATCH: u8 = 2
+
+/// Matches one prefix part against `bytes[p..e]` without branching on optional matches.
+@inline(always)
+@overflow(wrap)
+priv fn apply_prefix_part(part: PrefixPart, bytes: [u8], blen: u64, e: u64, mut p: u64, mut may_back: bool) -> bool {
+    let sz: u64 = part.size.to_u64()
+    let hit: bool = sz <= e - p && ((if p + 8 <= blen { std.bytes.load_u64_le(bytes, p) } else { word_at(bytes[0..e], p) }) ^ part.word) & part.mask == 0
+    if part.maybe {
+        p += if hit { sz } else { 0 }
+        may_back = may_back || (hit && !part.disjoint)
+        return true
+    }
+    p += sz
+    hit
+}
+
+/// Whether `text` is valid UTF-8. Texts outside of ASCII are mostly in alphabets whose letters take two bytes, such as Cyrillic or Greek, and those are
+/// checked 32 bytes at a time: a byte that continues a letter stands behind each one that begins it, and nowhere else. The rest is for the library.
+@overflow(wrap)
+priv fn is_unicode(text: [u8]) -> bool {
+    let n: u64 = text.len()
+    if n < 32 { return std.bytes.is_valid_utf8(text) }
+    let top = std.simd.u8x32.splat(0x80)
+    let (first, wide) = (std.simd.u8x32.splat(0xc2), std.simd.u8x32.splat(0xe0))
+    let begins = std.simd.u8x32.splat(0xc0)
+    let at: u64 = 0
+    // Whether the last block ended with the first byte of a letter.
+    let open: u32 = 0
+    loop {
+        let v = std.simd.u8x32.load(text, at)
+        let high: u32 = (v >= top).bitmask()
+        let lead: u32 = (v >= begins).bitmask()
+        if (v >= first).bitmask() != lead || (v >= wide).bitmask() != 0 { return std.bytes.is_valid_utf8(text) }
+        if (high & (lead ^ 0xffff_ffff)) != ((lead << 1) | open) { return false }
+        open = lead >> 31
+        at += 32
+        if at == n { return open == 0 }
+        if at + 32 > n {
+            // The last 32 bytes. Whether their first one continues a letter is seen above, as are all others up to `at`.
+            let again: u64 = n - 32
+            open = if text[again - 1] >= 0xc0 { 1 } else { 0 }
+            at = again
+        }
+    }
+}
+
+/// Single-pass fused runner for [[CapturePlan]]. Keeps `p` and `e` in registers and skips the redundant delimiter step.
+@inline(never)
+@overflow(wrap)
+priv fn run_capture_plan(plan: CapturePlan, bytes: [u8], starts: [u64], ends: [u64], mut from: [u64], mut to: [u64], mut good: [u8])
+    requires ends.len() == starts.len() && from.len() == starts.len() && to.len() == starts.len() && good.len() == starts.len()
+{
+    let n: u64 = starts.len()
+    let blen: u64 = bytes.len()
+    let n_pre: u64 = plan.n_pre.to_u64()
+    let p0: PrefixPart = plan.pre[0]
+    let p1: PrefixPart = plan.pre[1]
+    let p2: PrefixPart = plan.pre[2]
+    let p3: PrefixPart = plan.pre[3]
+    let delim: u8 = plan.delim
+    let need_one: bool = plan.need_one
+    let tail_but: u8 = plan.tail_but
+    // Defer UTF-8 validation out of the main loop using a 32-byte bitmask so it stays a leaf loop with no SIMD/GPR spills.
+    let hi_bits: [u64; 4] = [0; 4]
+    for i in 0..n {
+        let p: u64 = starts[i]
+        let e: u64 = ends[i]
+        let may_back: bool = false
+        let ok: bool = true
+        if n_pre <= 4 {
+            if n_pre >= 1 && !apply_prefix_part(p0, bytes, blen, e, mut p, mut may_back) { ok = false }
+            if ok && n_pre >= 2 && !apply_prefix_part(p1, bytes, blen, e, mut p, mut may_back) { ok = false }
+            if ok && n_pre >= 3 && !apply_prefix_part(p2, bytes, blen, e, mut p, mut may_back) { ok = false }
+            if ok && n_pre >= 4 && !apply_prefix_part(p3, bytes, blen, e, mut p, mut may_back) { ok = false }
+        } else {
+            for j in 0..n_pre {
+                if !apply_prefix_part(plan.pre[j], bytes, blen, e, mut p, mut may_back) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if !ok {
+            good[i] = if may_back { RUN_UNSURE } else { RUN_NO_MATCH }
+            continue
+        }
+        let cap_start: u64 = p
+        let (z, hi1) = stretch_range(bytes, p, e, delim)
+        if z == e || (need_one && z == p) {
+            good[i] = if may_back { RUN_UNSURE } else { RUN_NO_MATCH }
+            if hi1 && !may_back {
+                from[i] = cap_start
+                to[i] = z
+                hi_bits[i >> 6] |= 1u64 << (i & 63)
+            }
+            continue
+        }
+        let tail_start: u64 = z + 1
+        let (has_but, hi2) = scan_without(bytes, tail_start, e, tail_but)
+        if has_but {
+            good[i] = if may_back { RUN_UNSURE } else { RUN_NO_MATCH }
+            if hi1 && !may_back {
+                from[i] = cap_start
+                to[i] = z
+                hi_bits[i >> 6] |= 1u64 << (i & 63)
+            }
+            continue
+        }
+        from[i] = cap_start
+        to[i] = z
+        good[i] = RUN_MATCH
+        if hi1 || hi2 {
+            // `delim` is ASCII (< 0x80), so `bytes[cap_start..z]` and `bytes[z+1..e]` are valid UTF-8 iff `bytes[cap_start..e]` is.
+            hi_bits[i >> 6] |= 1u64 << (i & 63)
+        }
+    }
+    if (hi_bits[0] | hi_bits[1] | hi_bits[2] | hi_bits[3]) != 0 {
+        for w in 0..4u64 {
+            let bits: u64 = hi_bits[w]
+            while bits != 0 {
+                let i: u64 = w * 64 + std.u64.trailing_zeros(bits)
+                bits &= bits - 1
+                let stop: u64 = if good[i] == RUN_MATCH { ends[i] } else { to[i] }
+                if !is_unicode(bytes[from[i]..stop]) { good[i] = RUN_UNSURE }
+            }
+        }
+    }
+}
 
 /// Matches the texts `bytes[starts[i]..ends[i]]`, at most [[TOGETHER]], a step at a time for all of them. That way nothing has to
 /// be foretold about what the next step is, which is most of what a short text costs in [[Direct.run]]. For texts that match as a
-/// whole `good` gets 1, and `from` and `to` where group `g` is in `bytes`. The others may still match in another way.
+/// whole `good` gets [[RUN_MATCH]], and `from` and `to` where group `g` is in `bytes`. Texts that cannot match at all get
+/// [[RUN_NO_MATCH]]; the rest get [[RUN_UNSURE]] and must fall back to [[Regex.find]].
 @overflow(wrap)
-fn Direct.run_all(d: Direct, bytes: [u8], starts: [u64], ends: [u64], g: u32, mut from: [u64], mut to: [u64], mut good: [u8])
+pub fn Direct.run_all(d: Direct, bytes: [u8], starts: [u64], ends: [u64], g: u32, mut from: [u64], mut to: [u64], mut good: [u8])
     requires ends.len() == starts.len() && from.len() == starts.len() && to.len() == starts.len() && good.len() == starts.len() && starts.len() <= TOGETHER
 {
+    if d.cap.valid && g == d.cap.group {
+        run_capture_plan(d.cap, bytes, starts, ends, mut from, mut to, mut good)
+        return
+    }
     let n: u64 = starts.len()
     let at: [u64; 256] = [0; 256]
+    let may_back: [u8; 256] = [0; 256]
+    let anchored_end: bool = d.steps.len() >= 2 && d.steps[d.steps.len() - 2].what == .End
+    let blen: u64 = bytes.len()
     for i in 0..n {
         at[i] = starts[i]
         from[i] = starts[i]
         to[i] = ends[i]
-        good[i] = 1
+        good[i] = RUN_MATCH
     }
     let k: u64 = 0
     loop {
@@ -398,45 +718,106 @@ fn Direct.run_all(d: Direct, bytes: [u8], starts: [u64], ends: [u64], g: u32, mu
         match s.what {
             .Text => {
                 let size: u64 = (s.b - s.a).to_u64()
-                for i in 0..n {
-                    let text: [u8] = bytes[0..ends[i]]
-                    let same: bool = size <= ends[i] - at[i] && (word_at(text, at[i]) ^ s.word) & s.mask == 0
-                    if same && size > 8 { for j in 8..size { if text[at[i] + j] != d.texts[s.a.to_u64() + j] { same = false } } }
-                    if same { at[i] += size } else { good[i] = 0 }
+                if size == 1 {
+                    let b0: u8 = d.texts[s.a.to_u64()]
+                    for i in 0..n {
+                        let p: u64 = at[i]
+                        if p < ends[i] && bytes[p] == b0 { at[i] = p + 1 }
+                        else if good[i] == RUN_MATCH { good[i] = if anchored_end && may_back[i] == 0 { RUN_NO_MATCH } else { RUN_UNSURE } }
+                    }
+                } else {
+                    for i in 0..n {
+                        let p: u64 = at[i]
+                        let e: u64 = ends[i]
+                        let same: bool = size <= e - p && ((if p + 8 <= blen { std.bytes.load_u64_le(bytes, p) } else { word_at(bytes[0..e], p) }) ^ s.word) & s.mask == 0
+                        if same && size > 8 { for j in 8..size { if bytes[p + j] != d.texts[s.a.to_u64() + j] { same = false } } }
+                        if same { at[i] = p + size }
+                        else if good[i] == RUN_MATCH { good[i] = if anchored_end && may_back[i] == 0 { RUN_NO_MATCH } else { RUN_UNSURE } }
+                    }
                 }
             }
             .Maybe => {
                 let t: Step = d.steps[k]
                 let size: u64 = (t.b - t.a).to_u64()
-                for i in 0..n { at[i] += if (word_at(bytes[0..ends[i]], at[i]) ^ t.word) & t.mask == 0 { size } else { 0 } }
+                let disjoint: bool = s.b != 0
+                if disjoint {
+                    for i in 0..n {
+                        let p: u64 = at[i]
+                        let e: u64 = ends[i]
+                        let hit: bool = size <= e - p && ((if p + 8 <= blen { std.bytes.load_u64_le(bytes, p) } else { word_at(bytes[0..e], p) }) ^ t.word) & t.mask == 0
+                        at[i] = p + (if hit { size } else { 0 })
+                    }
+                } else {
+                    for i in 0..n {
+                        let p: u64 = at[i]
+                        let e: u64 = ends[i]
+                        let hit: bool = size <= e - p && ((if p + 8 <= blen { std.bytes.load_u64_le(bytes, p) } else { word_at(bytes[0..e], p) }) ^ t.word) & t.mask == 0
+                        if hit {
+                            at[i] = p + size
+                            may_back[i] = 1
+                        }
+                    }
+                }
                 k += 1
             }
             .One => {
                 let x: view ByteSet = d.sets[s.a.to_u64()]
-                for i in 0..n { if at[i] < ends[i] && has_byte(x.bits, bytes[at[i]]) { at[i] += 1 } else { good[i] = 0 } }
+                for i in 0..n {
+                    let p: u64 = at[i]
+                    if p < ends[i] && has_byte(x.bits, bytes[p]) { at[i] = p + 1 }
+                    else if good[i] == RUN_MATCH { good[i] = if anchored_end && may_back[i] == 0 { RUN_NO_MATCH } else { RUN_UNSURE } }
+                }
             }
             .Run => {
                 let x: view ByteSet = d.sets[s.a.to_u64()]
-                for i in 0..n {
-                    let text: [u8] = bytes[0..ends[i]]
-                    let end: u64 = at[i]
-                    let high: bool = x.high
-                    if x.but is .Some(b) {
-                        let (z, odd) = stretch(text, end, b)
-                        end = z
-                        high = odd
-                    } else { while end < text.len() && has_byte(x.bits, text[end]) { end += 1 } }
-                    if (s.b == 1 && end == at[i]) || high && !std.bytes.is_valid_utf8(text[at[i]..end]) { good[i] = 0 }
-                    at[i] = end
+                if x.but is .Some(b) {
+                    if s.b == 0 && d.steps[k].what == .End && d.steps[k + 1].what == .Done {
+                        for i in 0..n {
+                            if good[i] != RUN_MATCH { continue }
+                            let p: u64 = at[i]
+                            let e: u64 = ends[i]
+                            let (has_but, has_high) = scan_without(bytes, p, e, b)
+                            if has_but { good[i] = if anchored_end && may_back[i] == 0 { RUN_NO_MATCH } else { RUN_UNSURE } }
+                            else if has_high && !is_unicode(bytes[p..e]) { good[i] = RUN_UNSURE }
+                            else { at[i] = e }
+                        }
+                        break
+                    }
+                    for i in 0..n {
+                        if good[i] != RUN_MATCH { continue }
+                        let p: u64 = at[i]
+                        let e: u64 = ends[i]
+                        let (z, high) = stretch_range(bytes, p, e, b)
+                        if high && !is_unicode(bytes[p..z]) { good[i] = RUN_UNSURE }
+                        else if s.b == 1 && z == p { good[i] = if anchored_end && may_back[i] == 0 { RUN_NO_MATCH } else { RUN_UNSURE } }
+                        at[i] = z
+                    }
+                } else {
+                    for i in 0..n {
+                        if good[i] != RUN_MATCH { continue }
+                        let p: u64 = at[i]
+                        let e: u64 = ends[i]
+                        let end: u64 = p
+                        while end < e && has_byte(x.bits, bytes[end]) { end += 1 }
+                        if x.high && !is_unicode(bytes[p..end]) { good[i] = RUN_UNSURE }
+                        else if s.b == 1 && end == p { good[i] = if anchored_end && may_back[i] == 0 { RUN_NO_MATCH } else { RUN_UNSURE } }
+                        at[i] = end
+                    }
                 }
             }
             .Save => {
                 if s.a == g * 2 { for i in 0..n { from[i] = at[i] } }
                 if s.a == g * 2 + 1 { for i in 0..n { to[i] = at[i] } }
             }
-            .End => { for i in 0..n { if at[i] != ends[i] { good[i] = 0 } } }
+            .End => {
+                for i in 0..n {
+                    if at[i] != ends[i] && good[i] == RUN_MATCH {
+                        good[i] = if anchored_end && may_back[i] == 0 { RUN_NO_MATCH } else { RUN_UNSURE }
+                    }
+                }
+            }
             .Done | .Either | .Jump => { break }
         }
     }
-    for i in 0..n { if at[i] != ends[i] { good[i] = 0 } }
+    for i in 0..n { if good[i] == RUN_MATCH && at[i] != ends[i] { good[i] = RUN_UNSURE } }
 }

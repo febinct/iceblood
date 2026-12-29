@@ -1,0 +1,259 @@
+/// Read-only plan walks. Matching here keeps each borrowed child inside the lifetime of its enclosing operator.
+namespace engine
+
+priv trait PlanVisitor {
+    /// Return true to stop the walk. The visitor chooses whether to descend through [[visit_inputs]].
+    fn node(mut v: Self, p: Plan) -> bool;
+}
+
+/// Borrow the children in [[Plan.inputs]] order, including the auxiliary plans of a recursive query.
+priv fn visit_inputs<V: PlanVisitor>(p: Plan, mut v: V) -> bool {
+    match p {
+        .One | .Rows { .. } | .Held { .. } | .Extension(_) | .Scan { .. } | .Shared { .. } | .Stored { .. } => false,
+        .Filter { input, .. } | .Project { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } | .Match { input, .. } | .Unnest { input, .. } | .Apply { input, .. } | .Secure { input, .. } => v.node(input),
+        .Join { left, right, .. } | .Set { left, right, .. } => v.node(left) || v.node(right),
+        .Recurse { base, step, cycle, .. } => v.node(base) || v.node(step) || visit_cycle(cycle, mut v),
+        .Region { inner } => return visit_parts(inner, mut v),
+    }
+}
+
+priv trait ExpressionVisitor {
+    fn expression(mut v: Self, e: exec.Ex) -> bool;
+}
+
+priv fn visit_list<V: ExpressionVisitor>(es: Vec<exec.Ex>, mut v: V) -> bool {
+    for i in 0..es.len() { if v.expression(es[i]) { return true } }
+    false
+}
+
+/// Borrow expressions owned by this operator, stopping at the first match.
+priv fn visit_own<V: ExpressionVisitor>(p: Plan, mut v: V) -> bool {
+    match p {
+        .One | .Held { .. } | .Extension(_) | .Shared { .. } | .Stored { .. } | .Sort { .. } | .Window { .. } | .Set { .. } | .Recurse { .. } | .Secure { .. } => {}
+        .Rows { rows, .. } => return visit_literals(rows, mut v),
+        .Scan { filter, .. } => return visit_list(filter, mut v),
+        .Filter { all, .. } => return visit_list(all, mut v),
+        .Unnest { lists, .. } => return visit_list(lists, mut v),
+        .Apply { scan, on, .. } => return visit_list(scan.args, mut v) || visit_list(on, mut v),
+        .Cut { limit, offset, .. } => return v.expression(limit) || v.expression(offset),
+        .Match { spec, .. } => return visit_match_tests(spec, mut v),
+        .Project { items, .. } => return visit_items(items, mut v),
+        .Join { join, .. } => return visit_list(join.on, mut v),
+        .Region { inner } => return visit_predicates(inner, mut v),
+        .Aggregate { agg, .. } => return visit_aggregates(agg, mut v),
+    }
+    false
+}
+
+priv struct CollectedExpressions { priv items: Vec<exec.Ex> }
+
+impl ExpressionVisitor for CollectedExpressions {
+    fn expression(mut v: Self, e: exec.Ex) -> bool { v.items.push(e.clone()); false }
+}
+
+/// An owned copy for callers that keep the expressions.
+priv fn own_expressions(p: Plan) -> Vec<exec.Ex> {
+    let v = CollectedExpressions { items: [] }
+    let _ = visit_own(p, mut v)
+    move v.items
+}
+
+priv struct ColumnUses {
+    priv used: Vec<u64>,
+    priv made: Map<u64, bool>,
+    priv outer: bool,
+}
+
+impl ExpressionVisitor for ColumnUses {
+    fn expression(mut v: Self, e: exec.Ex) -> bool { e.columns(mut v.used); false }
+}
+
+impl PlanVisitor for ColumnUses {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if v.outer {
+            // Pass-through nodes add no columns of their own. The walk will reach their inputs.
+            if !(p is .Filter { .. } | .Cut { .. } | .Secure { .. } | .Sort { .. }) {
+                for id in p.outputs() { v.made.insert(id, true) }
+            }
+            if p is .Scan { extra, .. } { for (id, _) in extra { v.made.insert(id, true) } }
+            if p is .Match { spec, .. } {
+                for (id, _, _) in spec.shifts { v.made.insert(id, true) }
+                for c in spec.cells { v.made.insert(c.id, true) }
+            }
+        }
+        let _ = visit_own(p, mut v)
+        visit_inputs(p, mut v)
+    }
+}
+
+priv fn used_columns(p: Plan, mut out: Vec<u64>) {
+    let v = ColumnUses { used: std.mem.take(mut out), made: Map.new(), outer: false }
+    let _ = v.node(p)
+    out = move v.used
+}
+
+/// Columns `p` reads from the queries around it.
+pub fn Plan.outer_columns(p: Plan) -> Vec<u64> {
+    let v = ColumnUses { used: [], made: Map.new(), outer: true }
+    let _ = v.node(p)
+    [u for u in v.used if v.made.lookup(u) is .None]
+}
+
+@derive(Copy)
+priv struct Dependencies {
+    priv shared: view Vec<u64>,
+    priv params: view Vec<u64>,
+}
+
+impl ExpressionVisitor for Dependencies {
+    fn expression(mut v: Self, e: exec.Ex) -> bool { has_param(e, v.params) }
+}
+
+impl PlanVisitor for Dependencies {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Shared { query, .. } { return v.shared.contains(query) }
+        if v.params.len() > 0 && visit_own(p, mut v) { return true }
+        visit_inputs(p, mut v)
+    }
+}
+
+/// Whether `p` reads any of these shared queries or values.
+priv fn depends(p: Plan, shared: Vec<u64>, params: Vec<u64>) -> bool {
+    let v = Dependencies { shared: shared, params: params }
+    v.node(p)
+}
+
+@derive(Copy)
+priv struct Draws {}
+
+impl ExpressionVisitor for Draws {
+    fn expression(mut _v: Self, e: exec.Ex) -> bool { e.draws() }
+}
+
+impl PlanVisitor for Draws {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Extension(_) | .Apply { .. } { return true }
+        if p is .Aggregate { agg, .. } && agg.aggs.any(|a: exec.Agg| -> bool { a.native_args.volatile_call != 0 }) { return true }
+        visit_own(p, mut v) || visit_inputs(p, mut v)
+    }
+}
+
+/// Whether anything in `p` gives something else each time it is read, as a sample does.
+priv fn draws_in(p: Plan) -> bool {
+    let v = Draws {}
+    v.node(p)
+}
+
+priv fn visit_parts<V: PlanVisitor>(inner: Region, mut v: V) -> bool {
+    for i in 0..inner.parts.len() { if v.node(inner.parts[i]) { return true } }
+    for i in 0..inner.hung.len() { if v.node(inner.hung[i].plan) { return true } }
+    false
+}
+
+priv fn visit_aggregates<V: ExpressionVisitor>(agg: AggInfo, mut v: V) -> bool {
+    for i in 0..agg.keys.len() { if v.expression(agg.keys[i].1) { return true } }
+    for i in 0..agg.aggs.len() { if visit_list(agg.aggs[i].arg, mut v) || visit_list(agg.aggs[i].filter, mut v) { return true } }
+    false
+}
+
+priv fn visit_predicates<V: ExpressionVisitor>(inner: Region, mut v: V) -> bool {
+    if visit_list(inner.all, mut v) { return true }
+    for i in 0..inner.hung.len() { if visit_list(inner.hung[i].join.on, mut v) { return true } }
+    for i in 0..inner.made.len() { if v.expression(inner.made[i].1) { return true } }
+    false
+}
+
+priv fn visit_match_tests<V: ExpressionVisitor>(spec: exec.Matching, mut v: V) -> bool {
+    for i in 0..spec.tests.len() { if visit_list(spec.tests[i], mut v) { return true } }
+    for i in 0..spec.later.len() { if visit_list(spec.later[i], mut v) { return true } }
+    false
+}
+
+priv fn visit_cycle<V: PlanVisitor>(cycle: Cycle, mut v: V) -> bool {
+    if cycle.keyed is .Some(k) { if v.node(k.view().fold) || v.node(k.view().merge) { return true } }
+    for i in 0..cycle.unseen.len() { if v.node(cycle.unseen[i]) { return true } }
+    false
+}
+
+priv fn visit_literals<V: ExpressionVisitor>(rows: Vec<Vec<exec.Ex>>, mut v: V) -> bool {
+    for i in 0..rows.len() { if visit_list(rows[i], mut v) { return true } }
+    false
+}
+
+priv fn visit_items<V: ExpressionVisitor>(items: Vec<(u64, exec.Ex)>, mut v: V) -> bool {
+    for i in 0..items.len() { if v.expression(items[i].1) { return true } }
+    false
+}
+
+/// Copy-on-change plan walk: returns `.Some(q)` only when a node or descendant changed,
+/// so passes that find nothing to do return without cloning the plan or its expressions.
+priv trait PlanTransform {
+    fn node(mut t: Self, p: Plan) -> Option<Plan>;
+}
+
+/// Transforms each child of `p` by borrow; returns `.None` when no child changed.
+priv fn transform_inputs<T: PlanTransform>(p: Plan, mut t: T) -> Option<Plan> {
+    match p {
+        .One | .Rows { .. } | .Held { .. } | .Extension(_) | .Scan { .. } | .Shared { .. } | .Stored { .. } => .None,
+        .Filter { input, .. } | .Project { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } | .Match { input, .. } | .Unnest { input, .. } | .Apply { input, .. } | .Secure { input, .. } => {
+            let below: Plan = t.node(input)?
+            .Some(p.over([move below]))
+        }
+        .Join { left, right, .. } | .Set { left, right, .. } => {
+            let l: Option<Plan> = t.node(left)
+            let r: Option<Plan> = t.node(right)
+            if l is .None && r is .None { return .None }
+            .Some(p.over([l ?? left.clone(), r ?? right.clone()]))
+        }
+        .Region { inner } => transform_parts(p, inner, mut t),
+        .Recurse { base, step, cycle, .. } => transform_recurse(p, base, step, cycle, mut t),
+    }
+}
+
+priv fn transform_parts<T: PlanTransform>(p: Plan, inner: Region, mut t: T) -> Option<Plan> {
+    let changed: bool = false
+    let parts: Vec<Option<Plan>> = []
+    for i in 0..inner.parts.len() {
+        let q: Option<Plan> = t.node(inner.parts[i])
+        if q is .Some(_) { changed = true }
+        parts.push(move q)
+    }
+    let hung: Vec<Option<Plan>> = []
+    for i in 0..inner.hung.len() {
+        let q: Option<Plan> = t.node(inner.hung[i].plan)
+        if q is .Some(_) { changed = true }
+        hung.push(move q)
+    }
+    if !changed { return .None }
+    let all: Vec<Plan> = []
+    for i in 0..inner.parts.len() { all.push(std.mem.replace<Option<Plan>>(mut parts[i], .None) ?? inner.parts[i].clone()) }
+    for i in 0..inner.hung.len() { all.push(std.mem.replace<Option<Plan>>(mut hung[i], .None) ?? inner.hung[i].plan.clone()) }
+    .Some(p.over(move all))
+}
+
+priv fn transform_recurse<T: PlanTransform>(p: Plan, base: Plan, step: Plan, cycle: Cycle, mut t: T) -> Option<Plan> {
+    let b: Option<Plan> = t.node(base)
+    let st: Option<Plan> = t.node(step)
+    let changed: bool = b is .Some(_) || st is .Some(_)
+    let kf: Option<Plan> = .None
+    let km: Option<Plan> = .None
+    if cycle.keyed is .Some(k) {
+        kf = t.node(k.view().fold)
+        km = t.node(k.view().merge)
+        if kf is .Some(_) || km is .Some(_) { changed = true }
+    }
+    let unseen: Vec<Option<Plan>> = []
+    for i in 0..cycle.unseen.len() {
+        let q: Option<Plan> = t.node(cycle.unseen[i])
+        if q is .Some(_) { changed = true }
+        unseen.push(move q)
+    }
+    if !changed { return .None }
+    let all: Vec<Plan> = [b ?? base.clone(), st ?? step.clone()]
+    if cycle.keyed is .Some(k) {
+        all.push(kf ?? k.view().fold.clone())
+        all.push(km ?? k.view().merge.clone())
+    }
+    for i in 0..cycle.unseen.len() { all.push(std.mem.replace<Option<Plan>>(mut unseen[i], .None) ?? cycle.unseen[i].clone()) }
+    .Some(p.over(move all))
+}

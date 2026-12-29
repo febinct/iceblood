@@ -1,11 +1,11 @@
 /// Unit tests for what can be checked without a store.
 namespace scan
 
-fn sets(xs: Vec<Members>, rs: Vec<IntRange>) -> ScanSpec {
+priv fn sets(xs: Vec<Members>, rs: Vec<IntRange>) -> ScanSpec {
     ScanSpec { columns: [Column { field_id: 1, name: "a", kind: .Int }], ranges: rs.clone(), members: xs.clone() }
 }
 
-fn values(m: Members) -> Vec<i64> {
+priv fn values(m: Members) -> Vec<i64> {
     let out: Vec<i64> = []
     for i in 0..m.bits.len() * 64 { if ((m.bits[i >> 6] >> (i & 63)) & 1) != 0 { out.push(m.base + i.to_i64()) } }
     out
@@ -123,7 +123,7 @@ test "a filter is worth reading only for bytes it can save" {
 }
 
 /// A cursor over a page holding a dictionary of the 8-byte integers `xs`, each below 128.
-fn over_dictionary(xs: Vec<u8>) -> (Vec<u8>, parquet.ColumnCursor) fails { parquet.Error } {
+priv fn over_dictionary(xs: Vec<u8>) -> (Vec<u8>, parquet.ColumnCursor) fails { parquet.Error } {
     let n: u8 = xs.len().to_u8()
     let page: Vec<u8> = [0x15, 4, 0x15, n * 16, 0x15, n * 16, 0x4c, 0x15, n * 2, 0x15, 0, 0, 0]
     for v in xs { page.push_bytes([v, 0, 0, 0, 0, 0, 0, 0]) }
@@ -207,7 +207,7 @@ test "gaps are read through only when requests outnumber connections" {
     assert plan_for(sparse, 0, 2_000_000, 8_388_608).waste == 0
 }
 
-fn delete_naming(lo: str, hi: str) -> tabular.Entry {
+priv fn delete_naming(lo: str, hi: str) -> tabular.Entry {
     let b = tabular.Bounds { field_id: iceberg.DELETE_PATH_ID, lo: .Some(std.bytes.of_str(lo)), hi: .Some(std.bytes.of_str(hi)), values: 1, nulls: 0 }
     tabular.Entry {
         content: .PositionDeletes, url: "d", format: "parquet", spec_id: 0, partition: [], rows: 1, size: 1, seq: 1,
@@ -256,7 +256,7 @@ test "places follow the order, and unknown bounds leave every place" {
 }
 
 /// 400 rows in four pages, whose first places are `best`.
-fn paged(best: Vec<i64>, last: i64) -> Unit {
+priv fn paged(best: Vec<i64>, last: i64) -> Unit {
     let pages: Vec<parquet.PageLocation> = [parquet.PageLocation { offset: i * 1000, len: 1000, first_row: i * 100 } for i in 0..4]
     let spec = parquet.ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 400 }
     let c = UnitColumn { missing: false, absent: .Null, spec: spec, start: 0, len: 4000, dict: objstore.Range { off: 0, len: 0 }, pages: pages, filter: true, used: true, proven: [] }
@@ -439,16 +439,116 @@ test "a bar for text tells apart strings that share their first eight bytes" {
     let bar: Option<i64> = .None
     let text: Vec<u8> = []
     let shut: bool = false
-    lower_text(mut bar, mut text, mut shut, up, "customer-5", true)
-    lower_text(mut bar, mut text, mut shut, up, "customer-4", false)
-    lower_text(mut bar, mut text, mut shut, up, "customer-6", true)
+    assert lower_text(mut bar, mut text, mut shut, up, "customer-5", true)
+    assert lower_text(mut bar, mut text, mut shut, up, "customer-4", false)
+    assert !lower_text(mut bar, mut text, mut shut, up, "customer-6", true)
     assert bar == .Some(level) && std.slice.cmp(text, "customer-4") == .Equal && !shut
-    lower_text(mut bar, mut text, mut shut, up, "customer-4", true)
-    lower_text(mut bar, mut text, mut shut, up, "customer-4", false)
+    assert lower_text(mut bar, mut text, mut shut, up, "customer-4", true)
+    assert !lower_text(mut bar, mut text, mut shut, up, "customer-4", false)
     assert shut && within_bar(mut u, up, level, "customer-4", true)
     // Once enough rows have the first string, no page that starts with it is read.
     u.page_text[3] = std.bytes.of_str("customer-1")
     assert !within_bar(mut u, up, level, "customer-1", true)
+}
+
+test "compare_place handles direction, unknown texts and common prefixes" {
+    let up = ScanOrder { col: 0, descending: false, nulls_first: false }
+    let down = ScanOrder { descending: true, ..up }
+    // Place is compared first; at equal places full strings break ties, and empty means level.
+    let p_a: i64 = up.place(tabular.text_key("Alpha#000001"))
+    let p_c: i64 = up.place(tabular.text_key("Customer#001"))
+    assert up.compare_place(p_a, "Alpha#000001", p_c, "Customer#001") == .Less
+    assert up.compare_place(p_c, "Customer#001", p_a, "Alpha#000001") == .Greater
+    assert up.compare_place(p_c, "Customer#001", p_c, "Customer#002") == .Less
+    assert up.compare_place(p_c, "Customer#002", p_c, "Customer#001") == .Greater
+    assert up.compare_place(p_c, "Customer#002", p_c, "Customer#002") == .Equal
+    assert up.compare_place(p_c, "", p_c, "Customer#002") == .Equal
+    assert up.compare_place(p_c, "Customer#002", p_c, "") == .Equal
+    assert up.compare_place(p_c, "", p_c, "") == .Equal
+    // Descending reverses both place and whole-string order.
+    let d_a: i64 = down.place(tabular.text_key("Alpha#000001"))
+    let d_c: i64 = down.place(tabular.text_key("Customer#001"))
+    assert down.compare_place(d_c, "Customer#001", d_a, "Alpha#000001") == .Less
+    assert down.compare_place(d_c, "Customer#002", d_c, "Customer#001") == .Less
+    assert down.compare_place(d_c, "Customer#001", d_c, "Customer#002") == .Greater
+    assert down.compare_place(d_c, "", d_c, "Customer#002") == .Equal
+    // Long strings (>300 bytes) sharing a long prefix.
+    let prefix: Vec<u8> = Vec.filled<u8>(320, 97u8)
+    let long_a: Vec<u8> = prefix.clone()
+    long_a.push(98u8)
+    let long_b: Vec<u8> = prefix.clone()
+    long_b.push(99u8)
+    let p_l: i64 = up.place(tabular.text_key(long_a))
+    assert up.compare_place(p_l, long_a, p_l, long_b) == .Less
+    assert down.compare_place(down.place(tabular.text_key(long_a)), long_a, down.place(tabular.text_key(long_b)), long_b) == .Greater
+}
+
+priv struct TestTextBarSink {
+    priv bar: Option<(Vec<u8>, bool)> = .None,
+}
+
+impl Sink<()> for TestTextBarSink {
+    fn batch(mut _s: Self, _shared: (), _b: Batch, _names: [parquet.StrTable]) {}
+    fn merge(mut _s: Self, move _other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) {}
+    fn fork(s: Self) -> Self { TestTextBarSink { bar: s.bar.clone() } }
+    fn text_bar(s: Self, _shared: ()) -> Option<(Vec<u8>, bool)> { s.bar.clone() }
+}
+
+test "a running unit sees shared text bar updates via the counter and stops on prefix ties" {
+    let down = ScanOrder { col: 0, descending: true, nulls_first: false, want: 1 }
+    let spec = ScanSpec { columns: [Column { field_id: 1, name: "s", kind: .Str }], ranges: [], order: .Some(down) }
+    let st: State = State {
+        next_file: 0, next_ahead: 0, begun: 0, past: 0, edge: std.i64.MAX, bar: .None, firsts: [], bar_text: [],
+        bar_gen: .Some(std.sync.Shared.new_atomic<u64>(0u64)), words: [], barred: 0, ready: [], landed: [], put_off: [],
+        waiting: [], in_flight: 0, footers: 0, open: 0, memory: 0, error: .None,
+    }
+    let gen: std.sync.Shared<std.sync.Atomic<u64>> = match st.bar_gen {
+        .Some(g) => g.share(),
+        .None => std.sync.Shared.new_atomic<u64>(0u64),
+    }
+    let lock: std.sync.Mutex<State> = std.sync.Mutex.new(move st)
+    let w1 = new_worker(spec, TestTextBarSink {})
+    let w2 = new_worker(spec, TestTextBarSink {})
+    let p: i64 = down.place(tabular.text_key("Customer#001"))
+    let u: Unit = Unit {
+        file: 0, first: 0, rows: 128, live: Vec.filled<u64>(2, std.u64.MAX), columns: [], pass_ppm: 1000000,
+        keyed: [], seq: 0, probes: [], hints: [], places: (p, p), page_best: [], best_text: std.bytes.of_str("Customer#005"),
+    }
+    // Worker 1 finds Customer#006 (closed) and publishes once; counter goes 0 -> 1.
+    assert lower_text(mut w1.bar, mut w1.bar_text, mut w1.shut, down, "Customer#006", true)
+    gen.with(|a: std.sync.Atomic<u64>| {
+        push_text_bar(mut w1, lock, a, down)
+        assert a.load(.Relaxed) == 1 && w1.bar_seen == 1
+        // Pushing the same bar again does not bump the counter.
+        push_text_bar(mut w1, lock, a, down)
+        assert a.load(.Relaxed) == 1
+        // Worker 2 checks counter, pulls Customer#006, and sees its unit (best Customer#005) is past the bar.
+        assert !unit_past_bar(w2, spec, u, w2.bar)
+        pull_text_bar(mut w2, lock, a, down)
+        assert w2.bar_seen == 1 && w2.shut && std.slice.cmp(w2.bar_text, "Customer#006") == .Equal
+        assert unit_past_bar(w2, spec, u, w2.bar)
+        // A unit whose best text equals a shut bar is also past it; an unshut bar keeps it.
+        u.best_text = std.bytes.of_str("Customer#006")
+        assert unit_past_bar(w2, spec, u, w2.bar)
+        w2.shut = false
+        assert !unit_past_bar(w2, spec, u, w2.bar)
+        // Worker 2 lowers the bar further to Customer#009 and bumps the counter to 2.
+        assert lower_text(mut w2.bar, mut w2.bar_text, mut w2.shut, down, "Customer#009", false)
+        push_text_bar(mut w2, lock, a, down)
+        assert a.load(.Relaxed) == 2 && w2.bar_seen == 2
+        // Worker 1 pulls Customer#009 on its next relaxed check.
+        pull_text_bar(mut w1, lock, a, down)
+        assert w1.bar_seen == 2 && !w1.shut && std.slice.cmp(w1.bar_text, "Customer#009") == .Equal
+        // share_words bumps the counter when a worker brings a better bar between units.
+        assert lower_text(mut w1.bar, mut w1.bar_text, mut w1.shut, down, "Customer#010", true)
+        assert share_words(mut w1, (), lock, down) == .Some(p)
+        assert a.load(.Relaxed) == 3 && w1.bar_seen == 3
+        // Calling share_words with no improvement does not bump the counter.
+        assert share_words(mut w2, (), lock, down) == .Some(p)
+        assert a.load(.Relaxed) == 3 && w2.bar_seen == 3 && w2.shut && std.slice.cmp(w2.bar_text, "Customer#010") == .Equal
+    })
+    std.sync.Shared.release_atomic<u64>(move gen)
+    release_state(lock.into_inner())
 }
 
 test "values that repeat count once towards a bar on different ones" {
@@ -494,7 +594,7 @@ test "what one key set has and another lacks" {
     assert few.minus(few, 0) == .Some([]) && few.minus(far, 1) is .None && far.minus(few, 0) is .None
 }
 
-fn group(name: str, how: parquet.RepetitionType, kids: i32) -> parquet.SchemaElement {
+priv fn group(name: str, how: parquet.RepetitionType, kids: i32) -> parquet.SchemaElement {
     parquet.SchemaElement {
         phys_type: if kids == 0 { .Some(.Int32) } else { .None }, type_length: .None, repetition: .Some(how), name: name.clone(), num_children: if kids == 0 { .None } else { .Some(kids) },
         converted_type: .None, scale: .None, precision: .None, field_id: .None, is_unsigned: false, is_non_lex_bytes: false,
@@ -567,4 +667,153 @@ test "keys that are kept remember rows of files that give each row its number" {
     // A part of an Avro file may number its rows from its own start.
     assert !has_lasting_rows(DataFile { format: .Avro, ..f.clone() })
     assert !has_lasting_rows(DataFile { frozen: false, ..f.clone() }) && !has_lasting_rows(DataFile { window: 64, ..f.clone() })
+}
+
+test "few_values skips zero words using coarse survey" {
+    provide { std.tasks.PoolTasks } {
+        let bits: Vec<u64> = Vec<u64> { items: std.buf.filled<u64>(20_000, 0) }
+        for v in [10u64, 500_000, 1_200_000] { bits[v >> 6] |= 1u64 << (v & 63) }
+        let m: Members = Members.packed(0, 0, move bits)
+        m.survey()
+        assert m.coarse.len() > 0
+        let spec: ScanSpec = with_member_ranges(sets([m.clone()], []))
+        assert few_values(spec, 0, 64) == .Some([10, 500_000, 1_200_000])
+        assert few_values(spec, 0, 2) is .None
+        let clipped: ScanSpec = with_member_ranges(sets([m.clone()], [IntRange { col: 0, lo: 20, hi: 1_000_000 }]))
+        assert few_values(clipped, 0, 64) == .Some([500_000])
+        let empty: ScanSpec = with_member_ranges(sets([move m], [IntRange { col: 0, lo: 20, hi: 100 }]))
+        assert few_values(empty, 0, 64) is .None
+    }
+}
+
+priv fn rg_file(groups: u64, opt: pqwrite.Options) -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<tabular.Field> = [tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null, nested: [] }]
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let words: parquet.StrTable = parquet.StrTable.new()
+    for _ in 0..groups {
+        let vals: Vec<i64> = [(i & 3).to_i64() for i in 0u64..64]
+        let c0: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[0], pqwrite.Entries { rows: vals.len(), vals: vals }, words, opt, mut sc)?
+        f.add_group(s, 64, [move c0], opt)
+    }
+    f.finish(s, opt)
+    f.take()
+}
+
+test "parallel local ranges compute small sets at most once per file" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-smallsets-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        defer pool.close()
+        let dict_bytes: Vec<u8> = rg_file(40, pqwrite.Options { page_rows: 64, deltas: false })?
+        let plain_bytes: Vec<u8> = rg_file(40, pqwrite.Options { page_rows: 64, deltas: false, dict_values: 0 })?
+        pool.put("$dir/dict.parquet", dict_bytes)?
+        pool.put("$dir/plain.parquet", plain_bytes)?
+        let dict_meta: parquet.FileMetaData = parquet.read_metadata_slice(dict_bytes)?
+        assert dict_meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.dictionary_only
+        let plain_meta: parquet.FileMetaData = parquet.read_metadata_slice(plain_bytes)?
+        assert plain_meta.row_groups[0].columns[0].meta_data is .Some(cm) && !cm.dictionary_only
+        let spec = ScanSpec {
+            columns: [Column { field_id: 1, name: "k", kind: .Int }],
+            ranges: [],
+            members: [Members.of(0, [1, 3])],
+        }
+        let opt = ScanOptions { workers: 4 }
+        // Dictionary-encoded column needs small_sets, computed once for the file across all parallel ranges.
+        let p_dict: Plan = Plan.new([DataFile { url: "$dir/dict.parquet", size: dict_bytes.len(), frozen: true }], spec.clone(), opt)
+        let r_dict: ScanResult<Numbers> = run_plan<(), Numbers>(move p_dict, pool, (), Numbers { xs: [] })?
+        assert r_dict.sink.xs.len() == 40 * 32
+        assert r_dict.stats.groups == 40
+        assert r_dict.stats.small_set_walks == 1
+        // Plain column without Bloom filters or dictionaries skips few_values altogether.
+        let p_plain: Plan = Plan.new([DataFile { url: "$dir/plain.parquet", size: plain_bytes.len(), frozen: true }], spec, opt)
+        let r_plain: ScanResult<Numbers> = run_plan<(), Numbers>(move p_plain, pool, (), Numbers { xs: [] })?
+        assert r_plain.sink.xs.len() == 40 * 32
+        assert r_plain.stats.groups == 40
+        assert r_plain.stats.small_set_walks == 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn text_meta(move groups: Vec<(i64, Option<parquet.Statistics>)>, type_order: bool = true) -> parquet.FileMetaData {
+    let root = parquet.schema_group("r", .Required, 1, .None)
+    let elem = parquet.SchemaElement { logical: .Text, ..parquet.schema_leaf("s", .Optional, .ByteArray, .None, .Some(1)) }
+    let leaf = parquet.LeafColumn {
+        col_index: 0, name: "s", phys_type: .ByteArray, repetition: .Optional, type_length: 0,
+        is_unsigned: false, is_non_lex_bytes: false, has_type_defined_order: type_order, levels: 1, text: true,
+    }
+    let rgs: Vec<parquet.RowGroup> = []
+    let total: i64 = 0
+    for (rows, st) in move groups {
+        total += rows
+        let cm = parquet.ColumnMetaData {
+            phys_type: .ByteArray, encodings: [], path_in_schema: ["s"], codec: .Uncompressed,
+            num_values: rows, total_uncompressed_size: 0, total_compressed_size: 0, data_page_offset: 4,
+            index_page_offset: .None, dictionary_page_offset: .None, statistics: move st,
+        }
+        rgs.push(parquet.RowGroup {
+            columns: [parquet.ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(move cm) }],
+            total_byte_size: 0, num_rows: rows, file_offset: .None, total_compressed_size: .None,
+        })
+    }
+    parquet.FileMetaData {
+        version: 2, schema: [root, elem], leaves: [leaf], num_rows: total, row_groups: move rgs,
+        key_value_metadata: [], created_by: .None,
+    }
+}
+
+priv fn text_stat(lo: Option<str>, hi: Option<str>, lo_exact: Option<bool>, hi_exact: Option<bool>, nulls: Option<i64> = .Some(0)) -> parquet.Statistics {
+    parquet.Statistics {
+        has_min_value: lo is .Some(_), has_max_value: hi is .Some(_),
+        min_value: if lo is .Some(s) { std.bytes.of_str(s) } else { [] },
+        max_value: if hi is .Some(s) { std.bytes.of_str(s) } else { [] },
+        has_legacy_min: false, has_legacy_max: false, legacy_min: [], legacy_max: [],
+        null_count: nulls, distinct_count: .None, is_min_value_exact: lo_exact, is_max_value_exact: hi_exact,
+    }
+}
+
+test "bounds_in propagates exactness across row groups for text columns" {
+    let f = tabular.Field { id: -1001, name: "s", typ: .Text, required: false, initial: .Null }
+    let col = Column { field_id: -1001, name: "s", kind: .Str }
+    // Least lo inexact and another RG exact -> lo_exact must be false; greatest hi exact -> hi_exact true.
+    let m1 = text_meta([
+        (10, .Some(text_stat(.Some("aa"), .Some("mm"), .Some(false), .Some(true)))),
+        (10, .Some(text_stat(.Some("ab"), .Some("zz"), .Some(true), .Some(true)))),
+    ])
+    let b1: tabular.Bounds = bounds_in(m1, 0, col, f, 20)
+    assert b1.lo == .Some(std.bytes.of_str("aa")) && !b1.lo_exact
+    assert b1.hi == .Some(std.bytes.of_str("zz")) && b1.hi_exact
+    // Missing exactness flags (.None) are NOT exact.
+    let m2 = text_meta([(10, .Some(text_stat(.Some("aa"), .Some("zz"), .None, .None)))])
+    let b2: tabular.Bounds = bounds_in(m2, 0, col, f, 10)
+    assert b2.lo == .Some(std.bytes.of_str("aa")) && !b2.lo_exact
+    assert b2.hi == .Some(std.bytes.of_str("zz")) && !b2.hi_exact
+    // Tie at the least lo between inexact and exact becomes exact; all-null and empty RGs are skipped.
+    let m3 = text_meta([
+        (0, .None),
+        (5, .Some(text_stat(.None, .None, .None, .None, .Some(5)))),
+        (10, .Some(text_stat(.Some("aa"), .Some("zz"), .Some(false), .Some(false)))),
+        (10, .Some(text_stat(.Some("aa"), .Some("mm"), .Some(true), .Some(true)))),
+    ])
+    let b3: tabular.Bounds = bounds_in(m3, 0, col, f, 25)
+    assert b3.lo == .Some(std.bytes.of_str("aa")) && b3.lo_exact
+    assert b3.hi == .Some(std.bytes.of_str("zz")) && !b3.hi_exact && b3.nulls == 5
+    // One-sided stats: exact lo with missing hi keeps lo_exact while hi is .None.
+    let m4 = text_meta([(10, .Some(text_stat(.Some("aa"), .None, .Some(true), .None)))])
+    let b4: tabular.Bounds = bounds_in(m4, 0, col, f, 10)
+    assert b4.lo == .Some(std.bytes.of_str("aa")) && b4.lo_exact && b4.hi is .None && !b4.hi_exact
+    // Missing statistics in a non-empty RG makes bounds unknown.
+    let m5 = text_meta([(10, .Some(text_stat(.Some("aa"), .Some("zz"), .Some(true), .Some(true)))), (10, .None)])
+    let b5: tabular.Bounds = bounds_in(m5, 0, col, f, 20)
+    assert b5.lo is .None && b5.hi is .None && !b5.lo_exact && !b5.hi_exact
+    // Old writer without TypeDefinedOrder is unusable.
+    let m6 = text_meta([(10, .Some(text_stat(.Some("aa"), .Some("zz"), .Some(true), .Some(true))))], false)
+    let b6: tabular.Bounds = bounds_in(m6, 0, col, f, 10)
+    assert b6.lo is .None && b6.hi is .None && !b6.lo_exact && !b6.hi_exact
+    // Binary columns do not set text exactness flags.
+    let bf = tabular.Field { id: -1001, name: "s", typ: .Binary, required: false, initial: .Null }
+    let m7 = text_meta([(10, .Some(text_stat(.Some("aa"), .Some("zz"), .Some(true), .Some(true))))])
+    let b7: tabular.Bounds = bounds_in(m7, 0, col, bf, 10)
+    assert !b7.lo_exact && !b7.hi_exact
 }

@@ -47,7 +47,7 @@ def checks(binary, library):
     qualified("select len(parameters) as n, parameter_types[1] as t, return_type, stability, has_side_effects "
               "from duckdb_functions() where function_name='native_shift' order by n",
               [(1, "BIGINT", "BIGINT", "CONSISTENT", False), (2, "BIGINT", "BIGINT", "CONSISTENT", False)])
-    run("create macro m_add(n) as n - 1; select function_type, database_name, internal, extension_name "
+    run("create temp macro m_add(n) as n - 1; select function_type, database_name, internal, extension_name "
         "from duckdb_functions() where function_name='m_add' order by function_type",
         [("macro", "temp", False, None), ("table_macro", "system", True, "native_macros")])
 

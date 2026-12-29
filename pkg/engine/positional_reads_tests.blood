@@ -1,0 +1,71 @@
+namespace engine
+
+priv fn positional_has_full_join(p: Plan) -> bool {
+    if p is .Join { join, .. } && join.kind == .Full { return true }
+    p.inputs().any(|q: Plan| -> bool { positional_has_full_join(q) })
+}
+
+priv fn count_limited_sorts(p: Plan) -> u64 {
+    let n: u64 = if p is .Sort { limit: .Some(l), .. } && l < SENTINEL_LIMIT { 1 } else { 0 }
+    for q in p.inputs() { n += count_limited_sorts(q) }
+    n
+}
+
+test "count(*) over positional joins eliminates full join and windows" {
+    let s: Statement = plan_of("select count(*) from orders a positional join orders b")?
+    assert !positional_has_full_join(s.plan)
+    assert !has_window(s.plan)
+
+    let chain: Statement = plan_of("select count(*) from orders a positional join orders b positional join orders c")?
+    assert !positional_has_full_join(chain.plan)
+    assert !has_window(chain.plan)
+}
+
+test "count(col) reads its side and drops the unread side" {
+    let s: Statement = plan_of("select count(a.o_orderkey), count(*) from orders a positional join orders b")?
+    assert !positional_has_full_join(s.plan)
+    assert !has_window(s.plan)
+
+    // Filter above the join is not a plain count and must not eliminate both sides.
+    let filtered: Statement = plan_of("select count(*) from orders a positional join orders b where a.o_orderkey is null and b.o_orderkey is null")?
+    assert positional_has_full_join(filtered.plan)
+}
+
+test "limit over positional join pushes limit into sides" {
+    let s: Statement = plan_of("select a.o_orderkey, b.o_custkey from orders a positional join orders b limit 10 offset 5")?
+    // Outer sort + two pushed limits on the two sides.
+    assert count_limited_sorts(s.plan) == 3
+
+    let chain: Statement = plan_of("select a.o_orderkey, b.o_custkey, c.o_orderkey from orders a positional join orders b positional join orders c limit 10")?
+    // Outer sort + three pushed limits across the 3-way chain.
+    assert count_limited_sorts(chain.plan) == 4
+
+    // User ORDER BY must not push limit into positional sides.
+    let ordered: Statement = plan_of("select a.o_orderkey, b.o_custkey from orders a positional join orders b order by a.o_orderkey limit 10")?
+    assert count_limited_sorts(ordered.plan) == 1
+
+    // Filter above the join must not have limit pushed past it.
+    let filtered: Statement = plan_of("select a.o_orderkey, b.o_custkey from orders a positional join orders b where a.o_orderkey > 10 limit 10")?
+    assert count_limited_sorts(filtered.plan) == 1
+}
+
+test "positional join semantics with counts, unread sides, limits, empty sides, and chains" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        assert answer("select count(*) from (values (1), (2), (3)) a(x) positional join (values (10), (20)) b(y)")? == "3"
+        assert answer("select count(*) from (values (1)) a(x) positional join (select 1 where false) b(y)")? == "1"
+        assert answer("select count(*) from (select 1 where false) a(x) positional join (select 1 where false) b(y)")? == "0"
+        assert answer("select count(*) from range(2) a(x) positional join range(5) b(y) positional join range(3) c(z)")? == "5"
+        assert answer("select sum(a.x), count(a.x), count(*) from (values (10), (20)) a(x) positional join range(5) b(y)")? == "30,2,5"
+        assert answer("select sum(b.y), count(b.y), count(*) from range(5) a(x) positional join (values (10), (20)) b(y)")? == "30,2,5"
+        assert answer("select a.x from (values (10), (20)) a(x) positional join range(4) b(y)")? == "10;20;NULL;NULL"
+        assert answer("select coalesce(a.x, -1) from (values (10), (20)) a(x) positional join range(4) b(y)")? == "10;20;-1;-1"
+        assert answer("select a.x, b.y from range(10) a(x) positional join range(4) b(y) limit 4 offset 2")? == "2,2;3,3;4,NULL;5,NULL"
+        assert answer("select a.x, b.y, c.z from range(6) a(x) positional join range(3) b(y) positional join range(5) c(z) limit 3 offset 2")? == "2,2,2;3,NULL,3;4,NULL,4"
+        assert answer("select count(*) from (values (1), (2)) a(x) positional join range(5) b(y) where a.x is null")? == "3"
+        assert answer("select 1 from range(2) a(x) positional join range(4) b(y)")? == "1;1;1;1"
+        assert answer("select a.x, c.z from range(2) a(x) positional join range(5) b(y) positional join range(3) c(z)")? == "0,0;1,1;NULL,2;NULL,NULL;NULL,NULL"
+        assert answer("select a.x, b.y from (select x from range(10) t(x) order by x desc) a positional join range(4) b(y) limit 3 offset 1")? == "8,1;7,2;6,3"
+        assert answer("select a.x from (select x from range(5) t(x) where x > 1) a positional join range(5) b(y)")? == "2;3;4;NULL;NULL"
+        assert answer("select count(*), count(a.r) from (select random() as r from range(3)) a positional join range(5) b")? == "5,3"
+    }
+}

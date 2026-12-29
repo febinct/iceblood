@@ -104,7 +104,16 @@ pub fn cached_sighting(sets: Vec<Vec<str>>, pool: objstore.Pool) -> Option<(Sigh
     let out: Sighted = Sighted.none()
     let ds: Vec<objstore.Assumption> = []
     for set in sets { for n in set {
-        if objstore.is_local(n) { return .None }
+        if objstore.is_local(n) {
+            if !objstore.has_pattern(n) { return .None }
+            let key: str = objstore.slashed(n)
+            if out.patterns.lookup(key) is .Some(_) { continue }
+            let .Some(fs) = pool.last_match(key) else { return .None }
+            out.patterns.insert(key.clone(), out.found.len())
+            out.found.push([PlainFile { name: f.url.clone(), url: f.tag.clone(), size: f.size, end: [] } for f in fs])
+            ds.push(.Match { pattern: objstore.typed(key), files: move fs })
+            continue
+        }
         if objstore.has_pattern(n) {
             if out.patterns.lookup(n) is .Some(_) { continue }
             let .Some(fs) = pool.last_match(n) else { return .None }
@@ -204,7 +213,7 @@ pub fn find_files(wanted: Vec<str>, ending: str, may_lack: bool, pool: objstore.
         let before: u64 = out.len()
         if seen.names.lookup(n) is .Some(k) {
             let e: view objstore.End = seen.ends[k]
-            out.push(plain_file(n, e.size, e.tag, e.bytes))
+            if !add_folder(n, e.size, ending, pool, mut out)? { out.push(plain_file(n, e.size, e.tag, e.bytes)) }
         } else if seen.patterns.lookup(n) is .Some(k) {
             out.append_cloned(seen.found[k])
         } else if objstore.has_pattern(n) {
@@ -213,15 +222,16 @@ pub fn find_files(wanted: Vec<str>, ending: str, may_lack: bool, pool: objstore.
             if out.len() == before && objstore.is_local(n) {
                 let own: Vec<Result<objstore.End, objstore.StoreError>> = pool.ends([n.clone()], FIRST_END) catch { e => fail .Store { error: e.clone() } }
                 if own[0] is .Ok(e) { out.push(plain_file(n, e.size, e.tag, e.bytes)) }
+                if own[0] is .Err(e) && !not_there(e) { fail .Store { error: e.clone() } }
             }
         } else {
             match ends[next] {
-                .Ok(e) => out.push(plain_file(n, e.size, e.tag, e.bytes)),
+                .Ok(e) => { if !add_folder(n, e.size, ending, pool, mut out)? { out.push(plain_file(n, e.size, e.tag, e.bytes)) } }
                 .Err(e) => {
                     if !not_there(e) || n.starts_with("http") { fail .Store { error: e.clone() } }
                     // `/**` after it would be all files of the machine.
                     if n == "" { fail .Store { error: .Pattern { what: "no files match an empty name" } } }
-                    add_matches("${if n.ends_with("/") { n[0..n.len() - 1].clone() } else { n.clone() }}/**/*$ending", pool, mut out)?
+                    add_matches(all_below(n, ending), pool, mut out)?
                 }
             }
             next += 1
@@ -232,11 +242,35 @@ pub fn find_files(wanted: Vec<str>, ending: str, may_lack: bool, pool: objstore.
     out
 }
 
-priv fn not_there(e: objstore.StoreError) -> bool { e is .Local { .. } | .Http { status: 404, .. } }
+priv fn all_below(dir: str, ending: str) -> str { "${if dir.ends_with("/") { dir[0..dir.len() - 1].clone() } else { dir.clone() }}/**/*$ending" }
+
+/// Whether `name`, an object of `size` bytes, is a directory, whose files are added to `out`. A directory answers like an
+/// empty object in OneLake and Azure's hierarchical namespaces, and so does the marker `dir/` that S3's console makes.
+priv fn add_folder(name: str, size: u64, ending: str, pool: objstore.Pool, mut out: Vec<PlainFile>) -> bool needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    if size > 0 || objstore.is_local(name) || name.starts_with("http") { return false }
+    // Whoever may read a file may lack the right to list.
+    let inside: Vec<objstore.Found> = pool.glob(objstore.typed(all_below(name, ending))) catch {
+        objstore.StoreError.Http { status: 403, .. } => return false
+        e => fail .Store { error: e.clone() }
+    }
+    for f in inside { out.push(plain_file(objstore.plain_url(f.url), f.size, f.tag, [])) }
+    if inside.len() > 0 || name.ends_with("/") { return true }
+    // A listing leaves directories out, so an empty one isn't in it, and an empty file is.
+    let own: Vec<objstore.Found> = pool.glob(objstore.typed(name)) catch { e => fail .Store { error: e.clone() } }
+    !own.any(|f: objstore.Found| -> bool { objstore.plain_url(f.url) == name })
+}
+
+priv fn not_there(e: objstore.StoreError) -> bool { objstore.is_absent(e) || e is .Local { kind: .Some(.IsDir), .. } }
 
 priv fn add_matches(pattern: str, pool: objstore.Pool, mut out: Vec<PlainFile>) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let local: bool = objstore.is_local(pattern)
     let found: Vec<objstore.Found> = pool.glob(objstore.typed(pattern)) catch { e => fail .Store { error: e.clone() } }
-    for f in found { out.push(plain_file(objstore.plain_url(f.url), f.size, f.tag, [])) }
+    if local {
+        if found.len() > 0 && found.all(|f: objstore.Found| -> bool { objstore.is_settled_tag(f.tag) }) { pool.saw_match(pattern, found) }
+        for f in move found { out.push(PlainFile { name: move f.url, url: move f.tag, size: f.size, end: [] }) }
+        return
+    }
+    for f in move found { out.push(plain_file(objstore.plain_url(f.url), f.size, f.tag, [])) }
 }
 
 priv fn plain_file(name: str, size: u64, tag: str, end: Vec<u8>) -> PlainFile {
@@ -245,14 +279,36 @@ priv fn plain_file(name: str, size: u64, tag: str, end: Vec<u8>) -> PlainFile {
 
 /// Gives each file the URL to read it by, in place of its tag, so that no two are alike.
 priv fn number_places(mut files: Vec<PlainFile>) {
+    let unique: bool = for i in 1..files.len() {
+        if !(files[i - 1].name < files[i].name) { break false }
+    } else { true }
+    if unique {
+        for i in 0..files.len() {
+            let tag: str = std.mem.take(mut files[i].url)
+            let local: bool = objstore.is_local(files[i].name)
+            let url: str = if local && tag.len() >= 2 && tag.byte(0) == '"' && tag.byte(tag.len() - 1) == '"' {
+                "${files[i].name}\0$tag"
+            } else {
+                let turn: u64 = if tag.len() == 0 && !local { 1 } else { 0 }
+                objstore.pinned(objstore.typed(files[i].name), tag, turn)
+            }
+            files[i].url = move url
+        }
+        return
+    }
     let seen: Map<str, u64> = Map.new()
     for i in 0..files.len() {
         let name: str = files[i].name.clone()
         let n: u64 = seen.lookup(name) ?? 0
         seen.insert(name.clone(), n + 1)
-        let tag: str = files[i].url.clone()
+        let tag: str = std.mem.take(mut files[i].url)
+        let local: bool = objstore.is_local(name)
+        if local && n == 0 && tag.len() >= 2 && tag.byte(0) == '"' && tag.byte(tag.len() - 1) == '"' {
+            files[i].url = "$name\0$tag"
+            continue
+        }
         // Without a tag nothing tells whether what is in memory is still the file.
-        let turn: u64 = if tag.len() == 0 && !objstore.is_local(name) { n + 1 } else { n }
+        let turn: u64 = if tag.len() == 0 && !local { n + 1 } else { n }
         files[i].url = objstore.pinned(objstore.typed(name), tag, turn)
     }
 }
@@ -271,18 +327,18 @@ pub fn PlainFile.entry_as(f: PlainFile, format: str, values: Vec<tabular.Datum>)
 // ---- Footers ----
 
 /// The footers of `files`, read on every worker. Those in a store stay in memory for the scan.
-pub fn read_footers(files: Vec<PlainFile>, pool: objstore.Pool, whole: bool = false, mentioned: Option<Vec<str>> = .None) -> Vec<parquet.FileMetaData> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+pub fn read_footers(files: Vec<PlainFile>, pool: objstore.Pool, whole: bool = false, mentioned: Option<Vec<str>> = .None, ids: Vec<i32> = []) -> Vec<parquet.FileMetaData> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     let out: Vec<parquet.FileMetaData> = []
     let n: u64 = std.num.min(pool.workers(), files.len())
     if n == 0 { return out }
     // By file, a large footer that all workers decoded together.
     let large: Vec<Option<parquet.FileMetaData>> = [.None for _ in 0..files.len()]
     if !whole && mentioned is .Some(names) && files.len() < pool.workers() {
-        for i in 0..files.len() { if objstore.is_local(files[i].url) && files[i].size >= parquet.LARGE_FOOTER { large[i] = large_footer(files[i].url, names, pool)? } }
+        for i in 0..files.len() { if objstore.is_local(files[i].url) && files[i].size >= parquet.LARGE_FOOTER { large[i] = large_footer(files[i].url, names, ids, pool)? } }
     }
     let done: Vec<bool> = [m is .Some(_) for m in large]
     let parts: Vec<Result<Vec<parquet.FileMetaData>, ScanError>> = std.tasks.run_workers<Result<Vec<parquet.FileMetaData>, ScanError>>(n, |k: u64| -> Result<Vec<parquet.FileMetaData>, ScanError> {
-        try footers_share(files, k, n, pool, whole, mentioned, done)
+        try footers_share(files, k, n, pool, whole, mentioned, ids, done)
     })
     // Footers of many row groups are large, so they are moved and not copied.
     let slots: Vec<Option<parquet.FileMetaData>> = move large
@@ -319,9 +375,9 @@ pub fn OpenFooters.free(move o: OpenFooters) {
 
 pub fn OpenFooters.with<R>(o: OpenFooters, i: u64, body: |parquet.FileMetaData| -> R from {}) -> R { o.metas[o.which[i]].with(|m: parquet.FileMetaData| -> R { body(m) }) }
 
-/// The footers of `files` with the statistics of the columns that are `mentioned`, or of all. Those of local files are kept
+/// The footers of `files` with the statistics of the columns that are `mentioned` (or matching `ids`), or of all. Those of local files are kept
 /// for the scan and later statements.
-pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Option<Vec<str>>) -> OpenFooters needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Option<Vec<str>>, ids: Vec<i32> = []) -> OpenFooters needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     let metas: Vec<std.sync.Shared<parquet.FileMetaData>> = Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>()
     let which: Vec<u64> = [0 for _ in files]
     let lacking: Vec<u64> = []
@@ -329,7 +385,7 @@ pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Optio
     for i in 0..files.len() {
         if objstore.is_local(files[i].url) && pool.footer(files[i].url) is .Some(m) {
             let more: Option<Vec<str>> = m.with(|x: parquet.FileMetaData| -> Option<Vec<str>> {
-                if x.has_leaves(.None) || mentioned is .Some(ns) && (ns.len() == 0 || x.has_leaves(.Some(leaves_named(x, ns)))) { .None } else { .Some(if x.row_groups.len() * x.leaves.len() <= MOST_CHUNKS { leaf_names(x) } else { decoded_names(x) }) }
+                if x.has_leaves(.None) || mentioned is .Some(ns) && (ns.len() == 0 && ids.len() == 0 || x.has_leaves(.Some(leaves_matching(x, ns, ids)))) { .None } else { .Some(if x.row_groups.len() * x.leaves.len() <= MOST_CHUNKS { leaf_names(x) } else { decoded_names(x) }) }
             })
             if more is .Some(had) {
                 // What was decoded before is decoded again with it, or two statements in turn would each throw out the other's. A footer that
@@ -344,7 +400,7 @@ pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Optio
         }
         lacking.push(i)
     }
-    let read: Result<Vec<parquet.FileMetaData>, ScanError> = try read_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: files[i].end.clone() } for i in lacking], pool, false, if mentioned is .Some(_) { .Some(move names) } else { .None })
+    let read: Result<Vec<parquet.FileMetaData>, ScanError> = try read_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: files[i].end.clone() } for i in lacking], pool, false, if mentioned is .Some(_) { .Some(move names) } else { .None }, ids)
     let out = OpenFooters { metas: move metas, which: move which }
     let news: Vec<parquet.FileMetaData> = match move read {
         .Ok(ms) => move ms,
@@ -377,7 +433,7 @@ priv fn decoded_names(m: parquet.FileMetaData) -> Vec<str> {
 }
 
 /// The footer of every `n`th of `files` from the `k`th on, but for those that are `done`.
-priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool, whole: bool, mentioned: Option<Vec<str>>, done: Vec<bool>) -> Vec<parquet.FileMetaData>
+priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool, whole: bool, mentioned: Option<Vec<str>>, ids: Vec<i32>, done: Vec<bool>) -> Vec<parquet.FileMetaData>
     needs { std.sys.Fs, objstore.Host } fails { ScanError } requires n > 0
 {
     let mine: Vec<u64> = [i for i in 0..files.len() if i % n == k && !done[i]]
@@ -388,11 +444,13 @@ priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool
         let f: view PlainFile = files[mine[j]]
         if f.size < 12 { fail parquet_error(f.url, .Truncated) }
         if objstore.is_local(f.url) { continue }
-        if f.end.len() > 0 { ends[j] = f.end.clone() } else if pool.cache.get(f.url) is .Some(b) { ends[j] = b.clone() } else {
+        if f.end.len() > 0 { ends[j] = f.end.clone() } else if pool.cache.get(f.url) is .Some(b) { ends[j] = move b } else {
             want.push((j, std.num.min(f.size, objstore.first_read(f.size, LONGEST_END, FIRST_END, files.len()))))
         }
     }
     let read: Vec<Option<parquet.FileMetaData>> = [.None for _ in mine]
+    // For the ends of local files, one after another.
+    let end: Vec<u8> = []
     // The second round is for footers longer than the guess.
     for _ in 0..2 {
         fetch_ends(files, mine, want, k, pool, mut ends)?
@@ -400,8 +458,12 @@ priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool
         for j in 0..mine.len() {
             if read[j] is .Some(_) { continue }
             let f: view PlainFile = files[mine[j]]
-            if objstore.is_local(f.url) { read[j] = .Some(local_footer(f.url, whole, mentioned, pool)?); continue }
-            let r: Result<parquet.FileMetaData, u64> = try { if whole { parquet.read_metadata_tail(ends[j], f.size)? } else { footer_naming(ends[j], f.size, mentioned)? } } catch { e => fail parquet_error(f.url, e) }
+            if objstore.is_local(f.url) {
+                let got: Option<parquet.FileMetaData> = if whole { .None } else { local_end(f, mentioned, ids, pool, mut end) }
+                read[j] = .Some(if move got is .Some(m) { move m } else { local_footer(f.url, whole, mentioned, ids, pool)? })
+                continue
+            }
+            let r: Result<parquet.FileMetaData, u64> = try { if whole { parquet.read_metadata_tail(ends[j], f.size)? } else { footer_naming(ends[j], f.size, mentioned, ids)? } } catch { e => fail parquet_error(f.url, e) }
             match move r {
                 .Ok(m) => {
                     if !objstore.may_change(f.url) {
@@ -409,7 +471,7 @@ priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool
                         // What comes before the footer are columns that the scan may want.
                         let have: u64 = ends[j].len()
                         if have > parquet.footer_length(ends[j]) && !(have == f.size && have <= KEEP_WHOLE) {
-                            pool.data.keep(f.url, objstore.plan_reads([objstore.Range { off: f.size - have, len: have }], 0, std.u64.MAX), ends[j].clone())
+                            pool.data.keep(f.url, objstore.plan_reads([objstore.Range { off: f.size - have, len: have }], 0, std.u64.MAX), std.mem.take(mut ends[j]))
                         }
                     }
                     read[j] = .Some(move m)
@@ -433,10 +495,49 @@ priv fn fetch_ends(files: Vec<PlainFile>, mine: Vec<u64>, want: Vec<(u64, u64)>,
     let urls: Vec<str> = [files[mine[j]].url.clone() for (j, _) in want]
     let ranges: Vec<objstore.Range> = [objstore.Range { off: files[mine[j]].size - len, len: len } for (j, len) in want]
     let got: Vec<Vec<u8>> = pool.read_ends_on(k, urls, ranges) catch { e => fail .Store { error: e.clone() } }
-    for i in 0..want.len() { ends[want[i].0] = got[i].clone() }
+    for i in 0..want.len() { ends[want[i].0] = std.mem.take(mut got[i]) }
 }
 
-priv fn local_footer(url: str, whole: bool, mentioned: Option<Vec<str>>, pool: objstore.Pool) -> parquet.FileMetaData needs { std.sys.Fs } fails { ScanError } {
+/// The footer of a local file read by [[read_end]]. `.None` if that finds none, which [[local_footer]] then reads or reports.
+priv fn local_end(f: PlainFile, mentioned: Option<Vec<str>>, ids: Vec<i32>, pool: objstore.Pool, mut end: Vec<u8>) -> Option<parquet.FileMetaData> needs { std.sys.Fs, objstore.Host } {
+    let path: str = objstore.local_path(f.url).clone()
+    // [[local_footer]] meets the same failures again and reports them.
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let got: Option<(parquet.FileMetaData, u64)> = read_end(fd, f.size, mut end, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { .Some(footer_naming(tail, f.size, mentioned, ids) catch { _ => return .None }) })
+    let .Some((m, n)) = move got else { return .None }
+    pool.note_fs("OPEN", path, 0, 0)
+    pool.note_fs("READ", path, n, f.size - n)
+    .Some(move m)
+}
+
+/// The footer of the open Parquet file `fd` of `size` bytes and how many bytes were read for it, into `end`, which grows to hold them. Mapping
+/// each of many files takes longer than decoding their footers: every worker's `mmap` and `munmap` wait for one lock of the process, and each
+/// `munmap` interrupts the other cores. `.None` if the footer is long or anything is unusual.
+priv fn read_end(fd: std.os.Fd, size: u64, mut end: Vec<u8>, decode: |[u8]| -> Option<Result<parquet.FileMetaData, u64>> from {}) -> Option<(parquet.FileMetaData, u64)> needs { std.sys.Fs, objstore.Host } {
+    let magic: Vec<u8> = [0, 0, 0, 0]
+    if size < 12 || !objstore.read_whole(fd, 0, mut magic[0..4]) || magic != [80, 65, 82, 49] { return .None }
+    // Not as many as the file before needed, which may be the only one with a long footer.
+    let n: u64 = std.num.min(size, FIRST_END)
+    for _ in 0..2 {
+        if end.len() < n { end = Vec.filled(n, 0) }
+        if !objstore.read_whole(fd, size - n, mut end[0..n]) { return .None }
+        let .Some(read) = decode(end[0..n]) else { return .None }
+        match move read {
+            .Ok(m) => return .Some((move m, n)),
+            .Err(more) => {
+                if more > MOST_COPIED || more > size { return .None }
+                n = more
+            }
+        }
+    }
+    .None
+}
+
+/// The longest footer that is read into memory instead of mapped.
+priv const MOST_COPIED: u64 = 1_048_576
+
+priv fn local_footer(url: str, whole: bool, mentioned: Option<Vec<str>>, ids: Vec<i32>, pool: objstore.Pool) -> parquet.FileMetaData needs { std.sys.Fs } fails { ScanError } {
     let path: str = objstore.local_path(url).clone()
     let m: std.ReadMap = open_map(path)?
     defer close_map(move m)
@@ -449,13 +550,13 @@ priv fn local_footer(url: str, whole: bool, mentioned: Option<Vec<str>>, pool: o
     }
     try {
         if whole || mentioned is .None || parquet.footer_length(data) < FEW_BYTES { return (if whole { parquet.read_metadata_slice(data)? } else { parquet.read_metadata_slice_for(data, .None)? }) }
-        let .Ok(got) = footer_naming(data, data.len(), mentioned)? else { fail parquet.Error.InvalidFooterLength }
+        let .Ok(got) = footer_naming(data, data.len(), mentioned, ids)? else { fail parquet.Error.InvalidFooterLength }
         got
     } catch { e => fail parquet_error(url, e) }
 }
 
-/// The footer of a local file with the statistics of the columns `named`, decoded by all workers, or nothing if it isn't large.
-priv fn large_footer(url: str, named: Vec<str>, pool: objstore.Pool) -> Option<parquet.FileMetaData> needs { std.sys.Fs, std.tasks.Tasks } fails { ScanError } {
+/// The footer of a local file with the statistics of the columns `named` (or matching `ids`), decoded by all workers, or nothing if it isn't large.
+priv fn large_footer(url: str, named: Vec<str>, ids: Vec<i32>, pool: objstore.Pool) -> Option<parquet.FileMetaData> needs { std.sys.Fs, std.tasks.Tasks } fails { ScanError } {
     let path: str = objstore.local_path(url).clone()
     let m: std.ReadMap = open_map(path)?
     defer close_map(move m)
@@ -467,7 +568,7 @@ priv fn large_footer(url: str, named: Vec<str>, pool: objstore.Pool) -> Option<p
         pool.note_fs("OPEN", path, 0, 0)
         pool.note_fs("READ", path, bytes, data.len() - bytes)
     }
-    let read: Result<parquet.FileMetaData, u64> = parquet.read_metadata_split(data, data.len(), pool.workers(), |s: parquet.FileMetaData| -> Vec<bool> { leaves_named(s, named) }) catch { e => fail parquet_error(url, e) }
+    let read: Result<parquet.FileMetaData, u64> = parquet.read_metadata_split(data, data.len(), pool.workers(), |s: parquet.FileMetaData| -> Vec<bool> { leaves_matching(s, named, ids) }) catch { e => fail parquet_error(url, e) }
     match move read {
         .Ok(got) => if got.row_groups.len() == 1 { .None } else { .Some(move got) },
         .Err(_) => .None,
@@ -477,14 +578,26 @@ priv fn large_footer(url: str, named: Vec<str>, pool: objstore.Pool) -> Option<p
 /// A footer shorter than this is decoded for all columns, as that takes no time.
 priv const FEW_BYTES: u64 = 65_536
 
-/// A footer with the statistics of the columns whose names, or those of the groups around them, are `mentioned`, or of all.
-priv fn footer_naming(tail: [u8], size: u64, mentioned: Option<Vec<str>>) -> Result<parquet.FileMetaData, u64> fails { parquet.Error } {
+/// A footer with the statistics of the columns whose names (or `ids`), or those of the groups around them, are `mentioned`, or of all.
+priv fn footer_naming(tail: [u8], size: u64, mentioned: Option<Vec<str>>, ids: Vec<i32> = []) -> Result<parquet.FileMetaData, u64> fails { parquet.Error } {
     if mentioned is .Some(names) && parquet.footer_length(tail) >= FEW_BYTES {
-        let read: Result<parquet.FileMetaData, u64> = parquet.read_metadata_choosing(tail, size, |s: parquet.FileMetaData| -> Vec<bool> { leaves_named(s, names) })?
+        let read: Result<parquet.FileMetaData, u64> = parquet.read_metadata_choosing(tail, size, |s: parquet.FileMetaData| -> Vec<bool> { leaves_matching(s, names, ids) })?
         // The bytes of all columns together say where each is in a file of one row group.
         if !(read is .Ok(m) && m.row_groups.len() == 1) { return read }
     }
     parquet.read_metadata_for(tail, size, .None)?
+}
+
+priv fn leaves_matching(meta: parquet.FileMetaData, names: Vec<str>, ids: Vec<i32>) -> Vec<bool> {
+    let out: Vec<bool> = leaves_named(meta, names)
+    if ids.len() == 0 { return out }
+    let leaf: u64 = 0
+    for i in 1..meta.schema.len() {
+        if meta.schema[i].phys_type is .None { continue }
+        if leaf < out.len() { if meta.schema[i].field_id is .Some(fid) && ids.contains(fid) { out[leaf] = true } }
+        leaf += 1
+    }
+    out
 }
 
 priv fn leaves_named(meta: parquet.FileMetaData, names: Vec<str>) -> Vec<bool> {
@@ -520,10 +633,13 @@ priv fn can_be(e: parquet.SchemaElement, p: parquet.PhysicalType) -> bool {
 
 /// The type of the values in element `e`. DuckDB reads bytes that nothing is said about as BLOB, unless told
 /// that `text` is meant.
-pub fn plain_type(e: parquet.SchemaElement, text: bool) -> tabular.Type {
+pub fn plain_type(e: parquet.SchemaElement, text: bool) -> tabular.Type { plain_type_as(e, BytesAs { text: text, geo: true }) }
+
+priv fn plain_type_as(e: parquet.SchemaElement, how: BytesAs) -> tabular.Type {
     let .Some(p) = e.phys_type else { return .Other }
     if !can_be(e, p) { return .Other }
-    if e.geo is .Some(_) { return .Geometry }
+    if how.geo && e.geo is .Some(_) { return .Geometry }
+    let text: bool = how.text
     match e.logical {
         .Text => .Text,
         .Json => if text { .Text } else { .Json },
@@ -598,6 +714,9 @@ priv fn limits_told(t: tabular.Type, name: str) -> Option<(i64, i64)> {
     if whole { limits_of(name) } else { .None }
 }
 
+/// The [[Column.step]] of such a column.
+priv fn step_told(t: tabular.Type, name: str) -> i64 { if t != .Timestamp { 0 } else if name == "TIMESTAMP_S" { 1_000_000 } else if name == "TIMESTAMP_MS" { 1000 } else { 0 } }
+
 /// Whether what leaf `k` holds is all in `ends`. What its type doesn't say, its statistics have to.
 priv fn within_limits(meta: parquet.FileMetaData, k: u64, col: Column, ends: (i64, i64)) -> bool {
     let at: u64 = 0
@@ -622,9 +741,10 @@ priv fn within_limits(meta: parquet.FileMetaData, k: u64, col: Column, ends: (i6
 pub fn reads_as(has: tabular.Type, want: tabular.Type) -> bool {
     match (has, want) {
         (.Unknown, _) | (.Text, .Json) | (.Json, .Text) | (.Text, .Binary) | (.Json, .Binary) | (.Geometry, .Binary) | (.Binary, .Geometry) => true,
-        (.Int, .Long) | (.Long, .Int) | (.Float, .Double) | (.Double, .Float) => true,
+        (.Int, .Long) | (.Long, .Int) | (.Float, .Double) => true,
         (.Timestamp, .TimestampNs) | (.TimestampNs, .Timestamp) | (.TimestampTz, .TimestampTzNs) | (.TimestampTzNs, .TimestampTz) | (.Date, .Timestamp) | (.Date, .TimestampNs) => true,
-        (.Int, .Decimal { scale: 0, .. }) | (.Long, .Decimal { scale: 0, .. }) => true,
+        (.Int, .Decimal { precision, scale: 0 }) => precision >= 10,
+        (.Long, .Decimal { precision, scale: 0 }) => precision >= 19,
         (.Decimal { precision: a, scale: x }, .Decimal { precision: b, scale: y }) => a <= b && x == y,
         // As the scan reads them, whatever the file counts them in.
         (.Time | .TimeTz | .TimeNs, .Time | .TimeTz | .TimeNs) => true,
@@ -674,8 +794,8 @@ pub struct BytesAs {
 /// The columns of a file, each followed by the fields inside it if it is a struct. Their ids count down from
 /// `first`. As in DuckDB, a name that an earlier column has in any case gets a number at its end.
 pub fn plain_fields(meta: parquet.FileMetaData, first: i32, x: BytesAs) -> Vec<tabular.Field> {
-    let w = Schema { schema: if x.geo { meta.schema.clone() } else { [parquet.SchemaElement { geo: .None, ..e.clone() } for e in meta.schema] }, es: elements_of(meta.schema), first: first, text: x.text, fields: [] }
-    for (i, name) in column_names(meta.schema, children_of(w.es, 0)) { w.add(i, name, true, 0) }
+    let w = Schema { es: elements_of(meta.schema), first: first, text: x.text, geo: x.geo, fields: [] }
+    for (i, name) in column_names(meta.schema, children_of(w.es, 0)) { w.add(meta.schema, i, name, true, 0) }
     w.fields
 }
 
@@ -712,10 +832,10 @@ priv fn own_names(schema: Vec<parquet.SchemaElement>, spec: ScanSpec) -> Vec<str
 
 /// The footer being turned into fields.
 priv struct Schema {
-    priv schema: Vec<parquet.SchemaElement>,
     priv es: Vec<Element>,
     priv first: i32,
     priv text: bool,
+    priv geo: bool,
     priv fields: Vec<tabular.Field>,
 }
 
@@ -725,20 +845,20 @@ priv fn Schema.id(w: Schema, i: u64) -> i32 { w.first - i.to_i32() }
 priv const DEEPEST: u64 = 32
 
 /// Adds element `i` as a field called `name`. `must` says whether what it is in always has a value.
-priv fn Schema.add(mut w: Schema, i: u64, name: str, must: bool, depth: u64) {
-    let how: parquet.RepetitionType = w.schema[i].repetition ?? .Optional
+priv fn Schema.add(mut w: Schema, schema: Vec<parquet.SchemaElement>, i: u64, name: str, must: bool, depth: u64) {
+    let how: parquet.RepetitionType = schema[i].repetition ?? .Optional
     let group: bool = w.es[i].size > 1
-    let t: tabular.Type = if how == .Repeated { .Other } else { plain_type(w.schema[i], w.text) }
+    let t: tabular.Type = if how == .Repeated { .Other } else { plain_type_as(schema[i], BytesAs { text: w.text, geo: w.geo }) }
     let parts: Vec<tabular.Part> = []
-    let ok: bool = (group || t.is_rich() || how == .Repeated) && w.part(i, "", depth, mut parts)
+    let ok: bool = (group || t.is_rich() || how == .Repeated) && w.part(schema, i, "", depth, mut parts)
     if !ok { parts.clear() }
     let form: str = if parts.len() == 0 { "" } else { match parts[0].form { .List => "list", .Map => "map", .Struct => "struct", .Value => "" } }
     let always: bool = must && how == .Required
     w.fields.push(tabular.Field {
         id: w.id(i), name: name.clone(), typ: if parts.len() > 0 && parts[0].form == .Value { parts[0].typ } else { t }, required: always, initial: .Null, inside: depth > 0,
-        label: if form.len() > 0 { form.clone() } else if t == .Other { w.stored_as(i) } else if number_name(w.schema[i]) is .Some(n) { n } else if t is .Geometry | .Geography { spelled(t, system_of(w.schema[i])) } else { type_name(t) }, nested: move parts,
+        label: if form.len() > 0 { form.clone() } else if t == .Other { stored_as(schema, i) } else if number_name(schema[i]) is .Some(n) { n } else if t is .Geometry | .Geography { spelled(t, system_of(schema[i], w.geo)) } else { type_name(t) }, nested: move parts,
     })
-    if form == "struct" && depth < DEEPEST { for k in children_of(w.es, i) { w.add(k, "$name.${w.schema[k].name}", always, depth + 1) } }
+    if form == "struct" && depth < DEEPEST { for k in children_of(w.es, i) { w.add(schema, k, "$name.${schema[k].name}", always, depth + 1) } }
 }
 
 /// How edges run, by the number that Parquet gives it.
@@ -746,11 +866,11 @@ priv const EDGES: [str; 5] = ["spherical", "vincenty", "thomas", "andoyer", "kar
 
 /// The reference system of a geometry or a geography, with how edges run unless that is on a sphere. Some writers
 /// put the whole definition there as JSON, whose `id` names it.
-priv fn system_of(e: parquet.SchemaElement) -> str {
-    if e.geo is .Some(g) {
+priv fn system_of(e: parquet.SchemaElement, geo: bool = true) -> str {
+    if geo { if e.geo is .Some(g) {
         let known: str = if g.starts_with("{") { (try named_in(g)).ok() ?? "" } else { g.clone() }
         return if known.contains(",") || known.contains("(") || known.contains(")") { "" } else { known }
-    }
+    } }
     let name: str = e.system.trim().clone()
     if name.len() == 0 { name = "OGC:CRS84" }
     if name.starts_with("{") { name = named_in(name) catch { _ => "unknown" } }
@@ -767,25 +887,25 @@ priv fn named_in(definition: str) -> str fails { std.json.Bad } {
 }
 
 /// How the file calls a type that can't be read.
-priv fn Schema.stored_as(w: Schema, i: u64) -> str {
-    let p: str = if w.schema[i].phys_type is .Some(t) { t.label() } else { "group" }
-    if w.schema[i].logical == .None { p } else { "${w.schema[i].logical} in $p" }
+priv fn stored_as(schema: Vec<parquet.SchemaElement>, i: u64) -> str {
+    let p: str = if schema[i].phys_type is .Some(t) { t.label() } else { "group" }
+    if schema[i].logical == .None { p } else { "${schema[i].logical} in $p" }
 }
 
 /// Adds the parts of element `i`, itself first. Returns whether the scan can deliver all of it.
-priv fn Schema.part(w: Schema, i: u64, name: str, depth: u64, mut out: Vec<tabular.Part>, within: bool = false) -> bool {
+priv fn Schema.part(w: Schema, schema: Vec<parquet.SchemaElement>, i: u64, name: str, depth: u64, mut out: Vec<tabular.Part>, within: bool = false) -> bool {
     let id: i32 = w.id(i)
     let at: u64 = out.len()
-    let e: view parquet.SchemaElement = w.schema[i]
+    let e: view parquet.SchemaElement = schema[i]
     if !within && is_bare_list(e) {
         out.push(tabular.Part { form: .List, id: id, name: name.clone() })
-        let ok: bool = w.part(i, "element", depth + 1, mut out, true)
+        let ok: bool = w.part(schema, i, "element", depth + 1, mut out, true)
         out[at].size = out.len() - at
         return ok
     }
     if w.es[i].size == 1 {
-        let t: tabular.Type = plain_type(e, w.text)
-        out.push(tabular.Part { form: .Value, id: id, name: name.clone(), typ: t, detail: if t is .Geometry | .Geography { system_of(e) } else { number_name(e) ?? "" } })
+        let t: tabular.Type = plain_type_as(e, BytesAs { text: w.text, geo: w.geo })
+        out.push(tabular.Part { form: .Value, id: id, name: name.clone(), typ: t, detail: if t is .Geometry | .Geography { system_of(e, w.geo) } else { number_name(e) ?? "" } })
         return t != .Other
     }
     if depth >= DEEPEST { return false }
@@ -794,23 +914,23 @@ priv fn Schema.part(w: Schema, i: u64, name: str, depth: u64, mut out: Vec<tabul
         return true
     }
     let ok: bool = true
-    let keys: Option<(u64, u64)> = keys_only(w.schema, w.es, i)
+    let keys: Option<(u64, u64)> = keys_only(schema, w.es, i)
     if e.logical == .List || keys is .Some(_) {
-        let .Some((_, x)) = (if keys is .Some(_) { keys } else { list_within(w.schema, w.es, i) }) else { return false }
+        let .Some((_, x)) = (if keys is .Some(_) { keys } else { list_within(schema, w.es, i) }) else { return false }
         out.push(tabular.Part { form: .List, id: id, name: name.clone() })
-        ok = w.part(x, "element", depth + 1, mut out, true)
+        ok = w.part(schema, x, "element", depth + 1, mut out, true)
     } else if e.logical == .Map {
         let kids: Vec<u64> = children_of(w.es, i)
         if kids.len() != 1 { return false }
         let pair: Vec<u64> = children_of(w.es, kids[0])
         if pair.len() != 2 { return false }
         out.push(tabular.Part { form: .Map, id: id, name: name.clone() })
-        let k: bool = w.part(pair[0], "key", depth + 1, mut out)
-        ok = w.part(pair[1], "value", depth + 1, mut out) && k
+        let k: bool = w.part(schema, pair[0], "key", depth + 1, mut out)
+        ok = w.part(schema, pair[1], "value", depth + 1, mut out) && k
     } else {
         out.push(tabular.Part { form: .Struct, id: id, name: name.clone() })
         for k in children_of(w.es, i) {
-            if !w.part(k, w.schema[k].name, depth + 1, mut out) { ok = false }
+            if !w.part(schema, k, schema[k].name, depth + 1, mut out) { ok = false }
         }
     }
     out[at].size = out.len() - at
@@ -923,6 +1043,48 @@ pub fn measure_all(t: tabular.Table, mut files: Vec<tabular.Entry>, which: Vec<u
     for j in 0..which.len() { metas.with<()>(j, |m: parquet.FileMetaData| { measure(t, m, mut files[which[j]], some) }) }
 }
 
+/// Reads Parquet footers for Iceberg candidate files `which` and updates `files[i].bounds` with exact text
+/// bounds for `ids` where the column resolves by field id (as in a scan) as plain UTF-8 text.
+pub fn measure_iceberg_text(t: tabular.Table, mut files: Vec<tabular.Entry>, which: Vec<u64>, ids: Vec<i32>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let of: Vec<tabular.Field> = [f.clone() for f in t.fields if ids.contains(f.id) && f.typ == .Text && f.nested.len() == 0 && !f.inside]
+    if of.len() == 0 || which.len() == 0 { return }
+    let names: Vec<str> = []
+    for f in of { names.push(f.name.clone()); names.append_cloned(t.aliases_of(f.id)) }
+    let metas: OpenFooters = open_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: [] } for i in which], pool, .Some(move names), ids)?
+    defer metas.free()
+    let columns: Vec<Column> = [Column { field_id: f.id, name: f.name.clone(), inside: .Some(f.inside), kind: .Str, aliases: t.aliases_of(f.id), mapped: t.mapped, unit: .None } for f in of]
+    for j in 0..which.len() {
+        let idx: u64 = which[j]
+        let rows: u64 = files[idx].rows
+        let df = DataFile { url: files[idx].url.clone(), size: files[idx].size, by_name: files[idx].by_name }
+        let found: Vec<tabular.Bounds> = metas.with<Vec<tabular.Bounds>>(j, |m: parquet.FileMetaData| -> Vec<tabular.Bounds> {
+            if m.crypto is .Some(_) || m.num_rows < 0 || m.num_rows.to_u64() != rows { return [] }
+            let cols: Vec<Option<u64>> = resolve_columns(m, df, ScanSpec { columns: columns.clone(), ranges: [] })
+            let leaves: Vec<u64> = [i for i in 0..m.schema.len() if m.schema[i].phys_type is .Some(_)]
+            let out: Vec<tabular.Bounds> = []
+            for c in 0..of.len() {
+                let .Some(k) = cols[c] else { continue }
+                if plain_type(m.schema[leaves[k]], false) != .Text || !(m.leaves[k].phys_type is .ByteArray) { continue }
+                out.push(bounds_in(m, k, columns[c], of[c], rows))
+            }
+            out
+        })
+        for pb in move found { merge_iceberg_text_bound(mut files[idx].bounds, move pb, rows) }
+    }
+}
+
+priv fn merge_iceberg_text_bound(mut bounds: Vec<tabular.Bounds>, move pb: tabular.Bounds, rows: u64) {
+    let all_null: bool = pb.lo is .None && pb.hi is .None && pb.values > 0 && pb.values == pb.nulls && pb.values.to_u64() == rows
+    for i in 0..bounds.len() {
+        if bounds[i].field_id != pb.field_id { continue }
+        if all_null { bounds[i] = move pb; return }
+        if pb.lo is .Some(l) { bounds[i].lo = .Some(l.clone()); bounds[i].lo_exact = pb.lo_exact }
+        if pb.hi is .Some(h) { bounds[i].hi = .Some(h.clone()); bounds[i].hi_exact = pb.hi_exact }
+        return
+    }
+    if all_null || pb.lo is .Some(_) || pb.hi is .Some(_) { bounds.push(move pb) }
+}
+
 /// What the row groups of a file say together about leaf `k`, which is column `c`.
 priv fn bounds_in(meta: parquet.FileMetaData, k: u64, c: Column, f: tabular.Field, rows: u64) -> tabular.Bounds {
     let leaf: view parquet.LeafColumn = meta.leaves[k]
@@ -933,57 +1095,71 @@ priv fn bounds_in(meta: parquet.FileMetaData, k: u64, c: Column, f: tabular.Fiel
     let nans_known: bool = f.typ is .Float | .Double
     let scale: i64 = if leaf.unit == .Millis && c.unit is .Micros | .Clock { 1000 } else { 1 }
     let bounded: bool = scale > 1 || bounds_usable(leaf, c)
-    // The least and the greatest so far: of numbers as filters compare them, or of strings.
+    let lo_ok: bool = bounded && c.kind == .Str && leaf.phys_type is .ByteArray
+    let hi_ok: bool = lo_ok
+    // The least and the greatest so far: of numbers as filters compare them, or of strings with exactness.
     let ends: Option<(i64, i64)> = .None
-    let texts: Option<(Vec<u8>, Vec<u8>)> = .None
+    let text_lo: Option<(Vec<u8>, bool)> = .None
+    let text_hi: Option<(Vec<u8>, bool)> = .None
     for g in meta.row_groups {
+        if g.num_rows == 0 { continue }
         let .Some(cm) = g.columns[k].meta_data else { return out }
         let .Some(st) = cm.statistics else { return out }
         if leaf.levels > 0 { if st.null_count is .Some(n) { nulls += n } else { counted = false } }
         if nans_known { if st.nan_count is .Some(nc) && nc >= 0 { nans += nc } else { nans_known = false } }
         // Nulls have no bounds.
         if st.null_count == .Some(g.num_rows) && meta.counts_nulls { continue }
-        if !bounded || !st.has_min_value || !st.has_max_value { bounded = false; continue }
-        // Only texts are cut short, and what else isn't a value of the column is no use for its ends.
-        if c.kind != .Str && (st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false)) { bounded = false; continue }
         if c.kind == .Str {
-            if !(leaf.phys_type is .ByteArray) || std.slice.cmp(st.min_value, st.max_value) == .Greater { bounded = false; continue }
-            let (lo, hi): (Vec<u8>, Vec<u8>) = (st.min_value.clone(), st.max_value.clone())
-            if texts is .Some((a, z)) {
-                if std.slice.cmp(a, lo) == .Less { lo = a.clone() }
-                if std.slice.cmp(z, hi) == .Greater { hi = z.clone() }
+            if !lo_ok && !hi_ok { continue }
+            if st.has_min_value && st.has_max_value && std.slice.cmp(st.min_value, st.max_value) == .Greater {
+                lo_ok = false
+                hi_ok = false
+                continue
             }
-            texts = .Some((move lo, move hi))
+            if lo_ok {
+                if !st.has_min_value { lo_ok = false } else {
+                    text_lo = tabular.merge_min_text(move text_lo, st.min_value, f.typ == .Text && st.is_min_value_exact == .Some(true))
+                }
+            }
+            if hi_ok {
+                if !st.has_max_value { hi_ok = false } else {
+                    text_hi = tabular.merge_max_text(move text_hi, st.max_value, f.typ == .Text && st.is_max_value_exact == .Some(true))
+                }
+            }
             continue
         }
+        if !bounded || !st.has_min_value || !st.has_max_value { bounded = false; continue }
+        // Only texts are cut short, and what else isn't a value of the column is no use for its ends.
+        if st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false) { bounded = false; continue }
         let .Some((lo, hi)) = ends_of(st.min_value, st.max_value, leaf, false) else { bounded = false; continue }
         if lo > hi { bounded = false; continue }
         ends = if ends is .Some((a, z)) { .Some((std.num.min(a, lo), std.num.max(z, hi))) } else { .Some((lo, hi)) }
     }
     if counted { out.nulls = nulls }
     if nans_known { out.nans = nans }
-    if !bounded { return out }
-    if texts is .Some((a, z)) {
-        out.lo = .Some(a.clone())
-        out.hi = .Some(z.clone())
+    if c.kind == .Str {
+        if lo_ok { if move text_lo is .Some((a, ex)) { out.lo = .Some(move a); out.lo_exact = ex } }
+        if hi_ok { if move text_hi is .Some((z, ex)) { out.hi = .Some(move z); out.hi_exact = ex } }
+        return out
     }
+    if !bounded { return out }
     let .Some((a, z)) = ends else { return out }
     // Where all values are one, it is read from here.
     if !leaf.takes(c.unit, a) || !leaf.takes(c.unit, z) { return out }
     if a < std.i64.MIN / scale || z > std.i64.MAX / scale { return out }
-    out.lo = single_value(f.typ, a * scale)
-    out.hi = single_value(f.typ, z * scale)
+    out.lo = single_value(f.typ, a * scale, false)
+    out.hi = single_value(f.typ, z * scale, true)
     out
 }
 
 /// `v` as Iceberg stores bounds of type `t`.
 @overflow(wrap)
-priv fn single_value(t: tabular.Type, v: i64) -> Option<Vec<u8>> {
+priv fn single_value(t: tabular.Type, v: i64, upper: bool) -> Option<Vec<u8>> {
     match t {
         .Bool => .Some([(v & 1).to_u8()]),
         .Decimal { .. } => .Some(tabular.number_bytes(v)),
-        // Back from the number that sorts as the double does.
-        .Float | .Double => .Some(little(if v < 0 { (-v) | std.i64.MIN } else { v })),
+        // Back from the number that sorts as the double does: -0.0 for lower bound of zero, +0.0 for upper.
+        .Float | .Double => .Some(little(if v == 0 { if upper { 0 } else { std.i64.MIN } } else if v < 0 { (-v) | std.i64.MIN } else { v })),
         _ => .Some(little(v)),
     }
 }

@@ -1,0 +1,36 @@
+namespace engine
+
+test "INTERSECT ALL and EXCEPT ALL of large sides are groupings of both, and keep as many equal rows as they should" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table a (x int, t varchar)")?
+        told_in(d, "create table b (x int, t varchar)")?
+        // 4 rows of each x in a, and of each even x 1 or 4 in b.
+        told_in(d, "insert into a select case when i % 20000 > 0 then i % 20000 end, 'n' || i % 20000 from range(80000) r(i)")?
+        told_in(d, "insert into b select case when i % 10000 > 0 then i % 10000 * 2 end, 'n' || i % 10000 * 2 from range(40000) r(i) where i < 10000 or i % 4 = 0 or i % 10000 = 0")?
+        let except: str = "select count(*), count(x), sum(x), count(distinct t) from (select x, t from a except all select x, t from b)"
+        let both: str = "select count(*), count(x), sum(x), count(distinct t) from (select x, t from a intersect all select x, t from b)"
+        let (n, m): (str, str) = ("(select x, t, count(*) n from a group by all)", "(select x, t, count(*) m from b group by all)")
+        assert told_in(d, except)? == told_in(d, "select sum(n - coalesce(m, 0)), sum(case when x is not null then n - coalesce(m, 0) end), sum(x * (n - coalesce(m, 0))), count(*) from (select a.*, m from $n a left join $m b on a.x is not distinct from b.x and a.t = b.t) where n > coalesce(m, 0)")?
+        assert told_in(d, both)? == told_in(d, "select sum(least(n, m)), sum(case when a.x is not null then least(n, m) end), sum(a.x * least(n, m)), count(*) from $n a join $m b on a.x is not distinct from b.x and a.t = b.t")?
+        // Few rows, and no rows, on a side.
+        assert told_in(d, "select x from (select x from a except all select x from a where x <> 7 or x is null)")? == ["7", "7", "7", "7"]
+        assert told_in(d, "select count(*) from (select x from a except all select x from b where x < 0)")? == ["80000"]
+        assert told_in(d, "select count(*) from (select x from a where x < 0 except all select x from b)")? == ["0"]
+    }
+}
+
+test "a column selected twice on both sides of a set operation, in a grouping that both share" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table t (d int, s varchar)")?
+        told_in(d, "insert into t values (1, 'a'), (1, null), (2, 'b')")?
+        let some: str = "(select d, d from t group by d, d union all select d, d from t where s is null)"
+        let once: str = "(select distinct d, d from t)"
+        assert told_in(d, "select count(c0) from ($some except all $once) u(c0, c1)")? == ["1"]
+        assert told_in(d, "select c0, c1 from ($some except all $once) u(c0, c1)")? == ["1|1"]
+        assert told_in(d, "select count(c1), sum(c0) from ($some intersect all $once) u(c0, c1)")? == ["2|3"]
+        assert told_in(d, "select count(c0), sum(c1) from ($some union all $once) u(c0, c1)")? == ["5|7"]
+        assert told_in(d, "select count(c1) from ($some except $once) u(c0, c1)")? == ["0"]
+    }
+}

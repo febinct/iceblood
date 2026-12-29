@@ -63,10 +63,14 @@ pub struct TextCall {
     priv fixed: Vec<Option<wkb.Shape>> = [],
     /// The path that a function of JSON looks at, if it doesn't vary.
     priv path: Option<json.Path> = .None,
+    /// The document that [[JsonOp.Holds]] looks for, if it doesn't vary.
+    priv sought: Option<HeldJson> = .None,
     /// Those of [[JsonOp.Many]].
     priv paths: Vec<json.Path> = [],
     /// What each argument is made of, for [[JsonOp.Make]].
     priv shapes: Vec<Vec<tabular.Part>> = [],
+    /// Constant identity (`fixed_index + 1`) for a large ENUM name list in [[Word.NameAt]] or [[Word.NumberOf]], or 0.
+    priv enum_id: u64 = 0,
 }
 
 pub enum Outcome {
@@ -256,6 +260,9 @@ priv fn next_char(s: [u8], i: u64) -> u64 {
 pub fn fold_text(e: Ex) -> Option<Ex> {
     if e.args.len() == 0 { return .None }
     if e.op == .Like && e.args[0].op == .Null { return .Some(Ex.null(.Bool)) }
+    if e.op is .Call(.Length | .Upper | .Lower | .Trim | .LeftTrim | .RightTrim | .Substring | .Replace | .StartsWith | .EndsWith | .Contains) {
+        if e.args.any(|x: Ex| -> bool { x.op == .Null }) { return .Some(Ex.null(e.typ)) }
+    }
     if e.args[0].op != .Const || e.args[0].typ != .Text { return .None }
     let a: Vec<u8> = bytes_of(.Text, e.args[0].s)
     let out: Vec<u8> = []
@@ -265,6 +272,34 @@ pub fn fold_text(e: Ex) -> Option<Ex> {
         .Call(.Length) => { return .Some(Ex.int(parquet.char_count(a))) }
         .Call(.Upper) => { change_case(a, true, mut out) }
         .Call(.Lower) => { change_case(a, false, mut out) }
+        .Call(.Trim) => { push_trimmed(a, true, true, mut out) }
+        .Call(.LeftTrim) => { push_trimmed(a, true, false, mut out) }
+        .Call(.RightTrim) => { push_trimmed(a, false, true, mut out) }
+        .Call(.StartsWith) => {
+            if e.args.len() != 2 || e.args[1].op != .Const || e.args[1].typ != .Text { return .None }
+            let b: Vec<u8> = bytes_of(.Text, e.args[1].s)
+            return .Some(Ex.truth(a.len() >= b.len() && same_bytes(a[0..b.len()], b)))
+        }
+        .Call(.EndsWith) => {
+            if e.args.len() != 2 || e.args[1].op != .Const || e.args[1].typ != .Text { return .None }
+            let b: Vec<u8> = bytes_of(.Text, e.args[1].s)
+            return .Some(Ex.truth(a.len() >= b.len() && same_bytes(a[a.len() - b.len()..a.len()], b)))
+        }
+        .Call(.Contains) => {
+            if e.args.len() != 2 || e.args[1].op != .Const || e.args[1].typ != .Text { return .None }
+            let b: Vec<u8> = bytes_of(.Text, e.args[1].s)
+            return .Some(Ex.truth(find_bytes(a, b, 0) is .Some(_)))
+        }
+        .Call(.Substring) => {
+            if e.args.len() < 2 || e.args.len() > 3 || e.args[1].op != .Const || e.args[1].typ != .Int || e.args[1].s.len() > 0 { return .None }
+            if e.args.len() == 3 && (e.args[2].op != .Const || e.args[2].typ != .Int || e.args[2].s.len() > 0) { return .None }
+            substring(a, e.args[1].v, if e.args.len() == 3 { .Some(e.args[2].v) } else { .None }, mut out)
+        }
+        .Call(.Replace) => {
+            if e.args.len() != 3 || e.args[1].op != .Const || e.args[1].typ != .Text || e.args[2].op != .Const || e.args[2].typ != .Text { return .None }
+            replace_all(a, bytes_of(.Text, e.args[1].s), bytes_of(.Text, e.args[2].s), mut out)
+            if out.len() > LONGEST { return .None }
+        }
         _ => { return .None }
     }
     .Some(Ex.word(.Text, show_bytes(.Text, out)))
@@ -422,27 +457,65 @@ priv const COUNTED: u64 = 64
 /// The characters of the strings `ids` of `names`, of which many are neighbours: where all are ASCII, where each ends says it.
 @overflow(wrap)
 priv fn count_all(names: parquet.StrTable, ids: [i64], mut out: [i64]) requires ids.len() <= out.len() {
+    if names.len() == 0 { return }
     if !names.is_flat() {
         for i in 0..ids.len() { if ids[i].to_u64() < names.len() { out[i] = parquet.char_count(names.at(ids[i].to_u64())) } }
         return
     }
     let text: [u8] = names.text()
+    let stops: [u64] = names.stops()
     let at: u64 = 0
+    // Once consecutive blocks contain non-ASCII bytes, skip the redundant `has_high` pre-scan for a stretch.
+    let wide_blocks: u64 = 0
+    let skip_probe: u64 = 0
     while at < ids.len() {
         let to: u64 = std.num.min(at + COUNTED, ids.len())
+        if skip_probe > 0 {
+            skip_probe -= 1
+            let any_wide: bool = false
+            for i in at..to {
+                let k: u64 = ids[i].to_u64()
+                let f: u64 = if k == 0 { 0 } else { stops[k - 1] }
+                let t: u64 = stops[k]
+                let cc: i64 = parquet.char_count(text[f..t])
+                out[i] = cc
+                if cc.to_u64() != t - f { any_wide = true }
+            }
+            if !any_wide {
+                wide_blocks = 0
+                skip_probe = 0
+            }
+            at = to
+            continue
+        }
         let wide: bool = false
         let bytes: u64 = 0
         for i in at..to {
             let k: u64 = ids[i].to_u64()
-            out[i] = (names.start(k + 1) - names.start(k)).to_i64()
+            let f: u64 = if k == 0 { 0 } else { stops[k - 1] }
+            out[i] = (stops[k] - f).to_i64()
             bytes += out[i].to_u64()
         }
-        let (from, end): (u64, u64) = (names.start(ids[at].to_u64()), names.start(ids[to - 1].to_u64() + 1))
+        let first_id: u64 = ids[at].to_u64()
+        let from: u64 = if first_id == 0 { 0 } else { stops[first_id - 1] }
+        let end: u64 = stops[ids[to - 1].to_u64()]
         // In order and nearly end to end, so that one look at all of it is less than one at each.
         let near: bool = from <= end && end - from <= bytes * 2
         if near { for i in at + 1..to { if ids[i] < ids[i - 1] { near = false } } }
         if near { wide = has_high(text[from..end]) }
-        if !near || wide { for i in at..to { out[i] = parquet.char_count(names.at(ids[i].to_u64())) } }
+        if !near || wide {
+            for i in at..to {
+                let k: u64 = ids[i].to_u64()
+                let f: u64 = if k == 0 { 0 } else { stops[k - 1] }
+                out[i] = parquet.char_count(text[f..stops[k]])
+            }
+            if wide {
+                wide_blocks += 1
+                if wide_blocks >= 2 { skip_probe = 16 }
+            }
+        } else {
+            wide_blocks = 0
+        }
         at = to
     }
 }
@@ -614,7 +687,7 @@ priv fn text_call(mut tongues: collation.Collators, t: TextCall, a: [u8], b: [u8
             if t.v == 1 { .Null } else { .Num(0) }
         }
         .Rank => .Num(text_rank(t, a)),
-        .Bucket => .Num(bucket_number(t.v.to_u32(), .Binary, .Raw(a.to_vec()))),
+        .Bucket => .Num(bucket_number(tabular.TransformSize(t.v.to_u32()), .Binary, .Raw(a.to_vec()))),
         .Concat => {
             out.push_bytes(a)
             out.push_bytes(b)
@@ -682,8 +755,8 @@ priv fn text_call(mut tongues: collation.Collators, t: TextCall, a: [u8], b: [u8
             .WhichTexts => if t.finder is .Some(f) { .Num(f.which(a)) } else { .Fail },
             .CountWords => .Num(fts.count_words(a, t.words).to_i64()),
             .CountOf | .ItemAt | .ValueOf | .FieldOf | .Holds | .KeysOf | .ValuesOf => nested_call(f, t.shape, a, b, x, y, mut out),
-            .Distance => match vector.between_lists(vector.Metric.of(t.v), a, b) { .Real(x) => .Num(unreal(x)), .Null => .Null, .Unlike => .Fail },
-            .SortList | .DistinctList | .HasAny | .HasAll | .Spread | .Common | .RepeatList | .ZipLists => listed_call(mut tongues, f, t, a, b, x, mut out),
+            .Distance(m) => match vector.between_lists(m, a, b) { .Real(x) => .Num(unreal(x)), .Null => .Null, .Unlike => .Fail },
+            .SortList | .DistinctList | .HasAny | .HasAll | .Spread(_) | .Common | .RepeatList | .ZipLists => listed_call(mut tongues, f, t, a, b, x, mut out),
             .HashOf => .Num(parquet.hash_string(a).to_i64()),
             .Statistic(k) => statistic_call(k, t, a, b, c, x, mut out),
             .MapOf | .EntriesOf | .MapOfEntries | .MergeMaps | .JoinItems | .JoinLists | .SliceOf | .StepOf | .Thinned | .Flatten | .Reshape | .OrderOf | .FromOrder => build_call(mut tongues, f, t, a, b, x, y, mut out),

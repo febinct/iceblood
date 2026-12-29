@@ -45,6 +45,7 @@ The notebook window is also linked with `pkg/ui`, `pkg/md`, `pkg/ansi` and `pkg/
 | `pkg/json/change.blood` | JSON comparison, containment, merge patch: DuckDB's JSON extension |
 | `pkg/sql/function_rows.blood` | Names, descriptions, examples and signatures of DuckDB's functions, exported from `duckdb_functions()` |
 | `pkg/engine/pg_calls.blood` | PostgreSQL catalog functions and their constants: DuckDB's `default_functions.cpp` |
+| `pkg/ducklake/duckdb_deser.blood`, `pkg/ducklake/duckdb_codecs.blood`, `pkg/ducklake/duckdb_wal.blood` | Single-file checksum, metadata chain, segment decoders, FSST import, and WAL replay: `checksum.cpp`, `src/storage/compression/`, `third_party/fsst/libfsst.cpp`, `wal_replay.cpp` |
 
 ## DuckDB Spatial
 

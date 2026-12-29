@@ -87,9 +87,9 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 | `new_line`, `prefix`, `suffix` | CSV | Line ending, and text before and after the rows |
 | `array` | JSON | Write one JSON array instead of one object per line. With `geojson`, a `FeatureCollection` |
 | `geometry_column`, `id_column`, `bbox` | GeoJSON | See [GeoJSON](json.md#geojson) |
-| `dateformat`, `timestampformat` | Both | `strftime` format strings |
+| `dateformat`, `timestampformat` | Both | `strftime` format strings (`TIMESTAMPTZ` uses the session time zone; in CSV applies to `TIMESTAMP` and `TIMESTAMPTZ`, in JSON also to nanosecond timestamps and nested values) |
 | `compression` | Both | `auto` (by file name), `none`, `gzip`, or `zstd` |
-| `partition_by`, `order_by`, `file_size_bytes`, `per_thread_output`, `overwrite`, `append`, `filename_pattern`, `return_files`, … | Both | Same semantics as [Parquet](parquet.md#copy--to-options) |
+| `partition_by`, `partition_path`, `order_by`, `file_size_bytes`, `per_thread_output`, `overwrite`, `append`, `filename_pattern`, `return_files`, … | Both | Same semantics as [Parquet](parquet.md#copy--to-options) |
 
 **`COPY ... FROM`** loads CSV files by column position and JSON files by key, using the table's column types instead of inferred ones. It takes the options of `read_csv` and `read_json`, except those that rename, retype, or add columns. For those, use `INSERT INTO ... SELECT ... FROM read_csv(...)`.
 
@@ -128,4 +128,6 @@ To copy a database into another catalog without files in between, use [`COPY FRO
 ## Performance notes
 
 - Uncompressed files are split into chunks and parsed in parallel, including files with quoted line breaks. Compressed files are read on a single worker.
-- Only projected columns are converted. With 4 threads on local files of 100 to 550 MB, most queries take 0.4x to 1.4x DuckDB's time, `gzip` files 1.4x to 1.6x, and `ignore_errors` 2.2x. `COPY` writes rows while the query runs and takes 0.6x to 1.0x, dates and timestamps to CSV 1.4x. A third of TPC-H SF10 `lineitem` (20 million rows, 4 x86 cores) takes 4.4 s to CSV and 7.9 s to JSON, 5.5 s and 8.3 s in DuckDB 2.0.1, with a peak RSS of 1.0 to 1.2 GB. Benchmarks: [`csv_files_speed.py`](../tests/functions/csv_files_speed.py), [`copy_text_speed.py`](../tests/functions/copy_text_speed.py).
+- `WHERE` conditions of the form `=`, `IN`, `BETWEEN`, `<`, `>` and `LIKE 'prefix%'` on `VARCHAR` columns are tested on the bytes of the file as each value is read. The remaining values of a row that fails are neither unquoted nor copied, only counted.
+- With `auto_detect = false` and `columns`, only the first 64 KB of each file are read before the scan, for many files concurrently. `CREATE TABLE ... AS SELECT` detects the files' format once.
+- Only projected columns are converted. `COPY` writes rows while the query runs. Benchmarks: [`csv_files_speed.py`](../tests/functions/csv_files_speed.py), [`copy_text_speed.py`](../tests/functions/copy_text_speed.py).

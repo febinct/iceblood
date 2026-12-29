@@ -7,20 +7,10 @@ namespace engine
 /// A struct with more fields is hashed in one piece.
 priv const MOST_FIELDS: u64 = 8
 
-/// Whether some grouping of the statement has a struct among its keys, or asks for the greatest or least of any nested value
-/// or the number of different structs.
-priv fn groups_structs(s: Statement) -> bool {
-    has_struct_group(s.plan, s.shapes, s.columns) || s.params.any(|q: Param| -> bool { has_struct_group(q.plan, s.shapes, s.columns) })
-        || s.shared.any(|p: Plan| -> bool { has_struct_group(p, s.shapes, s.columns) })
-}
-
-priv fn has_struct_group(p: Plan, shapes: Vec<Vec<tabular.Part>>, columns: Vec<ColumnInfo>) -> bool {
-    if p is .Aggregate { agg, .. } {
-        for (_, e) in agg.keys { if struct_fields(e.typ, shapes).len() > 0 { return true } }
-        if agg.aggs.any(|a: exec.Agg| -> bool { a.kind is .Max | .Min && a.arg[0].op == .Call(.OrderOf) || counts_structs(a, shapes) }) { return true }
-    }
-    for i in p.inputs() { if has_struct_group(i, shapes, columns) { return true } }
-    false
+/// Whether to group by struct fields or split a nested extreme or distinct count.
+priv fn has_struct_group(agg: AggInfo, shapes: Vec<Vec<tabular.Part>>) -> bool {
+    for (_, e) in agg.keys { if struct_fields(e.typ, shapes).len() > 0 { return true } }
+    agg.aggs.any(|a: exec.Agg| -> bool { a.kind is .Max | .Min && a.arg[0].op == .Call(.OrderOf) || counts_structs(a, shapes) })
 }
 
 /// The types of the fields of type `t`, a struct whose fields can be keys. Empty for anything else.
@@ -30,12 +20,12 @@ priv fn struct_fields(t: exec.Type, shapes: Vec<Vec<tabular.Part>>) -> Vec<exec.
     if shape[0].form != .Struct || tabular.is_union(shape, 0) || shape.len() - 1 > MOST_FIELDS { return [] }
     let out: Vec<exec.Type> = []
     for p in shape[1..shape.len()] {
-        // Intervals are told apart by their length, and enums, bits and the like only by a name.
-        if p.form != .Value || p.typ == .Interval || p.detail.len() > 0 { return [] }
-        match exec.type_of(p.typ) {
-            .Some(.Null) | .None => { return [] }
-            .Some(x) => out.push(x),
-        }
+        // Intervals are told apart by their length, and some types only by the name in `detail`.
+        if p.form != .Value || p.typ == .Interval { return [] }
+        let kind: exec.Type = part_kind(p) ?? return []
+        if kind is .Null | .Whole(.U64 | .I128) || p.detail.len() > 0 && !(kind is .Whole(_) | .Single | .TimestampS | .TimestampMs) { return [] }
+        // What a REAL is in a register, whose own name says nothing of how it sorts.
+        out.push(if kind == .Single { .Double } else { kind })
     }
     out
 }

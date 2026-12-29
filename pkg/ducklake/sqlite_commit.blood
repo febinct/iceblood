@@ -1,0 +1,290 @@
+/// Changing an SQLite file in place, with the locks and the rollback journal of SQLite (https://www.sqlite.org/lockingv3.html,
+/// https://www.sqlite.org/fileformat.html#the_rollback_journal), so that DuckDB, SQLite and other sessions can write to it too, and
+/// whoever opens it after a crash puts it back as it was.
+///
+/// A writer holds the lock on `RESERVED_BYTE` from before it reads until it has committed. To write, it also takes those that
+/// readers need. Blood's range locks belong to the open file, so they also hold against other sessions of this process.
+namespace ducklake
+
+priv const PENDING_BYTE: u64 = 0x4000_0000
+priv const RESERVED_BYTE: u64 = 0x4000_0001
+priv const SHARED_FIRST: u64 = 0x4000_0002
+priv const SHARED_SIZE: u64 = 510
+/// How long to wait for a lock, and between two tries.
+priv const LOCK_NS: u64 = 30_000_000_000
+priv const LOCK_AGAIN_MS: i64 = 5
+/// How many tries of [[read_image]] a journal has to outlast to look like that of a writer that crashed.
+priv const LEFT_TRIES: u64 = 10
+
+priv const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+priv const SECTOR: u64 = 512
+
+/// An SQLite file that nobody else writes to until it is closed.
+priv struct Locked {
+    priv fd: std.os.Fd,
+    priv path: str,
+    /// Whether nobody else reads it either.
+    priv alone: bool = false,
+}
+
+priv fn local_error(path: str) -> Bad { .Scan { error: .Store { error: .Local { path: path.clone() } } } }
+
+/// Waits for the lock on `len` bytes from `start` on.
+priv fn lock_range(fd: std.os.Fd, path: str, start: u64, len: u64, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    let until: u64 = std.sys.Clock.now() + LOCK_NS
+    loop {
+        let got: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .RangeExclusive { start: start, len: len })
+        let .Err(e) = got else { return }
+        if !(e.kind is .WouldBlock | .Denied) { fail .Refused { what: "the file system can't lock this SQLite file, which writes need" } }
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        if std.sys.Clock.now() >= until { fail .Refused { what: "another connection keeps this SQLite file locked" } }
+        std.sys.Clock.sleep(std.time.millis(LOCK_AGAIN_MS))
+    }
+}
+
+/// Opens the SQLite file at `path` to change it. If a writer crashed, this undoes what it had written.
+priv fn lock_sqlite(path: str, pool: objstore.Pool) -> Locked needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    let l = Locked { fd: std.sys.Fs.open(path, .ReadWrite) catch { _ => fail local_error(path) }, path: path.clone() }
+    let done: Result<(), Bad> = try {
+        lock_range(l.fd, path, RESERVED_BYTE, 1, pool)?
+        // The writers of a write-ahead log don't take that lock, but have the file locked as readers for as long as they are connected.
+        let head: Vec<u8> = piece(path, 0, HEAD_BYTES) catch { _ => fail local_error(path) }
+        if has_journal(path) || head.len() > 18 && head[18] == 2 {
+            be_alone(l, pool)?
+            l.alone = true
+        }
+        if has_journal(path) { undo(l)? }
+    }
+    if move done is .Err(e) {
+        unlock(move l)
+        fail e
+    }
+    l
+}
+
+/// Gives up the locks.
+priv fn unlock(move l: Locked) needs { std.sys.Fs } {
+    let Locked { fd, .. } = move l
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Waits until nobody reads the file.
+priv fn be_alone(l: Locked, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    // This keeps new readers out while those that are there finish.
+    lock_range(l.fd, l.path, PENDING_BYTE, 1, pool)?
+    lock_range(l.fd, l.path, SHARED_FIRST, SHARED_SIZE, pool)?
+}
+
+/// Undoes what a writer that crashed had written to the file at `path`, unless somebody else has it open or may not write to it.
+priv fn undo_left(path: str) needs { std.sys.Fs } {
+    let Ok(fd) = try std.sys.Fs.open(path, .ReadWrite) else { return }
+    let l = Locked { fd: move fd, path: path.clone() }
+    let done: Result<(), Bad> = try {
+        for (start, len) in [(RESERVED_BYTE, 1u64), (PENDING_BYTE, 1u64), (SHARED_FIRST, SHARED_SIZE)] {
+            std.sys.Fs.lock(l.fd, .RangeExclusive { start: start, len: len }) catch { _ => fail local_error(path) }
+        }
+        if has_journal(path) { undo(l)? }
+    }
+    // The caller finds the journal again if this failed.
+    let _ = done is .Ok(_)
+    unlock(move l)
+}
+
+// ---- The journal ----
+
+/// What a page adds to the number of its journal.
+@overflow(wrap)
+priv fn journal_sum(page: [u8], salt: u32) -> u32 {
+    let sum: u32 = salt
+    let i: u64 = page.len() - 200
+    while i > 0 {
+        sum += page[i].to_u32()
+        i = std.u64.saturating_sub(i, 200)
+    }
+    sum
+}
+
+/// A journal that puts back all pages of `old`.
+priv fn journal_of(old: [u8], page: u64, salt: u32) -> Vec<u8> {
+    let pages: u64 = old.len() / page
+    let out: Vec<u8> = Vec.with_capacity(SECTOR + pages * (page + 8))
+    out.push_bytes(JOURNAL_MAGIC)
+    out.push_bytes(Vec.filled<u8>(SECTOR - 8, 0))
+    put_be32(mut out, 8, pages.to_u32())
+    put_be32(mut out, 12, salt)
+    put_be32(mut out, 16, pages.to_u32())
+    put_be32(mut out, 20, SECTOR.to_u32())
+    put_be32(mut out, 24, page.to_u32())
+    let number: Vec<u8> = Vec.filled<u8>(4, 0)
+    for k in 0..pages {
+        let b: [u8] = old[k * page..(k + 1) * page]
+        put_be32(mut number, 0, (k + 1).to_u32())
+        out.push_bytes(number)
+        out.push_bytes(b)
+        put_be32(mut number, 0, journal_sum(b, salt))
+        out.push_bytes(number)
+    }
+    out
+}
+
+/// What a journal says that the file was like: the size of its pages, how many there were, and where in the journal those are that changed.
+priv struct Before {
+    priv page: u64,
+    priv pages: u64,
+    priv at: Vec<(u64, u64)> = [],
+}
+
+priv fn is_size(n: u64, least: u64) -> bool { n >= least && n <= 65_536 && (n & (n - 1)) == 0 }
+
+/// Reads a journal as SQLite does: pages up to the first that wasn't written as a whole count.
+priv fn before_in(j: [u8]) -> Option<Before> fails { Bad } {
+    if j.len() < SECTOR || j[0..8] != JOURNAL_MAGIC { return .None }
+    // That of a transaction over several files names another journal at its end.
+    if j[j.len() - 8..j.len()] == JOURNAL_MAGIC { fail unsupported("an SQLite journal of several files. Opening the catalog with SQLite repairs it") }
+    let (sector, page): (u64, u64) = (be_u32(j, 20).to_u64(), be_u32(j, 24).to_u64())
+    if !is_size(sector, 32) || !is_size(page, 512) { fail corrupt("the SQLite journal has impossible sizes") }
+    let b = Before { page: page, pages: be_u32(j, 16).to_u64() }
+    let at: u64 = 0
+    while at + sector <= j.len() && at + 28 <= j.len() && j[at..at + 8] == JOURNAL_MAGIC {
+        let (n, salt): (u32, u32) = (be_u32(j, at + 8), be_u32(j, at + 12))
+        at += sector
+        let left: u64 = if n == std.u32.MAX { (j.len() - at) / (page + 8) } else { n.to_u64() }
+        while left > 0 {
+            left -= 1
+            if at + page + 8 > j.len() { return .Some(b) }
+            let number: u64 = be_u32(j, at).to_u64()
+            if number == 0 || be_u32(j, at + 4 + page) != journal_sum(j[at + 4..at + 4 + page], salt) { return .Some(b) }
+            if number <= b.pages { b.at.push((number, at + 4)) }
+            at += page + 8
+        }
+        at = (at + sector - 1) / sector * sector
+    }
+    .Some(b)
+}
+
+priv fn write_whole(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len() { done += std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()])? }
+}
+
+priv fn overwrite(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_whole(fd, 0, bytes)?
+    std.sys.Fs.truncate(fd, bytes.len())?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Puts back what the journal beside the file says, and removes it.
+priv fn undo(l: Locked) needs { std.sys.Fs } fails { Bad } {
+    let j: Vec<u8> = std.sys.Fs.read("${l.path}-journal") catch { _ => fail local_error("${l.path}-journal") }
+    if before_in(j)? is .Some(b) {
+        let done: Result<(), std.sys.IoError> = try {
+            for (number, at) in b.at { write_whole(l.fd, (number - 1) * b.page, j[at..at + b.page])? }
+            // A file that was longer than the journal says has lost pages to a transaction that never ended.
+            if std.sys.Fs.size(l.fd)? > b.pages * b.page { std.sys.Fs.truncate(l.fd, b.pages * b.page)? }
+            std.sys.Fs.sync(l.fd, .Stable)?
+        }
+        if done is .Err(_) { fail local_error(l.path) }
+    }
+    drop_journal(l.path) catch { _ => fail local_error("${l.path}-journal") }
+}
+
+priv fn folder_of(path: str) -> str {
+    let dir: str = parent_dir(path)
+    if dir.len() > 0 { dir } else if path.starts_with("/") { "/" } else { "." }
+}
+
+/// Syncs the entry of `path` in its folder. As in SQLite, a system that can't do that is no reason to fail.
+priv fn sync_beside(path: str) needs { std.sys.Fs } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder_of(path))) ?? () }
+
+/// Ends a transaction, as nothing puts the file back from now on.
+priv fn drop_journal(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove("$path-journal")?
+    // If the entry comes back after a loss of power, the transaction is undone as a whole.
+    sync_beside(path)
+}
+
+/// Writes a file that is on the disk when this returns.
+priv fn write_durable(path: str, bytes: [u8], how: std.sys.OpenHow) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, how)?
+    let done: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if move done is .Err(e) { fail e }
+}
+
+// ---- Commits ----
+
+/// Copies the pages that are committed in the write-ahead log to the file, and removes the log. Until it is gone, reading it again gives the same.
+priv fn absorb_log(l: Locked) needs { std.sys.Fs } fails { Bad } {
+    let name: str = "${l.path}-wal"
+    if !(std.sys.Fs.exists(name) ?? false) { return }
+    let done: Result<(), std.sys.IoError> = try {
+        let head: Vec<u8> = piece(l.path, 0, HEAD_BYTES)?
+        let log: Vec<u8> = std.sys.Fs.read(name)?
+        if log.len() >= LOG_HEAD && head.len() == HEAD_BYTES {
+            let page: u64 = page_size_of(head)
+            let (pages, _) = parse_wal(log, page)
+            for (number, at) in pages.entries() { if number > 0 { write_whole(l.fd, (number.to_u64() - 1) * page, log[at..at + page])? } }
+            std.sys.Fs.sync(l.fd, .Stable)?
+        }
+        std.sys.Fs.remove(name)?
+        std.sys.Fs.remove("${l.path}-shm") ?? ()
+        sync_beside(l.path)
+    }
+    if done is .Err(_) { fail local_error(name) }
+}
+
+priv fn page_size_of(head: [u8]) -> u64 { if be_u16(head, 16) == 1 { 65_536 } else { be_u16(head, 16) } }
+
+/// Makes `bytes` the content of the file. After a failure or a crash it is as before.
+priv fn replace(l: Locked, move bytes: Vec<u8>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    // SQLite keeps nothing in the page that has the locks.
+    if bytes.len() > PENDING_BYTE { fail unsupported("an SQLite catalog of more than 1 GB") }
+    if !l.alone { be_alone(l, pool)? }
+    absorb_log(l)?
+    let old: Vec<u8> = std.sys.Fs.read(l.path) catch { _ => fail local_error(l.path) }
+    // Whether it has a write-ahead log stays as it was.
+    for i in 18..20u64 { bytes[i] = old[i] }
+    let random: Vec<u8> = std.sys.Random.bytes(4) catch { _ => fail unsupported("random number generator unavailable") }
+    let journal: str = "${l.path}-journal"
+    let noted: Result<(), std.sys.IoError> = try {
+        write_durable(journal, journal_of(old, page_size_of(old), be_u32(random, 0)), .Truncate)?
+        sync_beside(l.path)
+    }
+    if noted is .Err(_) {
+        std.sys.Fs.remove(journal) ?? ()
+        fail local_error(journal)
+    }
+    let done: Result<(), std.sys.IoError> = try {
+        overwrite(l.fd, bytes)?
+        drop_journal(l.path)?
+    }
+    if done is .Err(_) {
+        // Where this fails too, the journal stays for whoever opens the file next.
+        if (try overwrite(l.fd, old)) is .Ok(_) { drop_journal(l.path) ?? () }
+        fail local_error(l.path)
+    }
+}
+
+/// Makes a new file of `bytes` at `path`, where nobody else may have made one meanwhile.
+priv fn create_sqlite(path: str, bytes: [u8]) needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    std.sys.Fs.make_dir_all(folder_of(path)) catch { _ => fail local_error(path) }
+    let temporary: str = "$path.iceblood-tmp-${new_uuid_bad()?}"
+    let done: Result<(), std.sys.IoError> = try {
+        write_durable(temporary, bytes, .Truncate)?
+        let linked: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))
+        if linked is .Err(e) {
+            if e.kind is .Exists { fail e.clone() }
+            // The file system may have no links.
+            write_durable(path, bytes, .CreateNew)?
+        }
+        sync_beside(path)
+    }
+    std.sys.Fs.remove(temporary) ?? ()
+    if done is .Err(e) {
+        if e.kind is .Exists { fail .Raced { what: "another session has just created this catalog" } }
+        fail local_error(path)
+    }
+}

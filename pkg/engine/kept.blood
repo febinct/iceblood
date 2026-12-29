@@ -13,13 +13,16 @@ priv struct Choice {
 
 priv fn counting(name: str, also: str, usual: str) -> Choice { Choice { name: name.clone(), also: also.clone(), usual: usual.clone(), counts: true } }
 
+/// How DuckDB shows a `max_temp_directory_size` of -1. Its default is 90% of the free space.
+priv const NO_LIMIT: str = "16383.9 PiB"
+
 priv fn choices() -> Vec<Choice> {
     let out: Vec<Choice> = [
-        counting("threads", "worker_threads", ""), counting("memory_limit", "max_memory", ""), counting("temp_directory", "", ""),
+        counting("threads", "worker_threads", ""), counting("memory_limit", "max_memory", ""), counting("temp_directory", "", ""), counting("max_temp_directory_size", "", NO_LIMIT),
         counting("schema", "", ""), counting("search_path", "", ""), counting("timezone", "", "UTC"),
         counting("default_null_order", "null_order", "NULLS_LAST"), counting("default_order", "", "ASCENDING"), counting("calendar", "", "gregorian"),
-        counting("lambda_syntax", "", "DEFAULT"), counting("error_on_division_by_zero", "", "true"), counting("ieee_floating_point_ops", "", "true"), counting("integer_division", "", "false"), counting("verify_files", "", "false"), counting("enable_geoparquet_conversion", "", "true"), counting("max_execution_time", "", "0"), counting("preserve_insertion_order", "", "true"), counting("immediate_transaction_mode", "", "false"), counting("pivot_limit", "", "${sql.PIVOT_LIMIT}"), counting("order_by_non_integer_literal", "", "false"), counting("scalar_subquery_error_on_multiple_rows", "", "true"), counting("default_collation", "", ""),
-        counting("enable_external_access", "", "true"), counting("allowed_directories", "", "[]"), counting("allowed_paths", "", "[]"),
+        counting("lambda_syntax", "", "DEFAULT"), counting("iceberg_partition_overwrite_mode", "", "static"), counting("error_on_division_by_zero", "", "true"), counting("ieee_floating_point_ops", "", "true"), counting("integer_division", "", "false"), counting("verify_files", "", "false"), counting("enable_geoparquet_conversion", "", "true"), counting("max_execution_time", "", "0"), counting("preserve_insertion_order", "", "true"), counting("immediate_transaction_mode", "", "false"), counting("pivot_limit", "", "${sql.PIVOT_LIMIT}"), counting("order_by_non_integer_literal", "", "false"), counting("scalar_subquery_error_on_multiple_rows", "", "true"), counting("default_collation", "", ""),
+        counting("enable_external_access", "", "true"), counting("allowed_directories", "", "[]"), counting("allowed_paths", "", "[]"), counting("home_directory", "", ""),
         counting("disabled_filesystems", "", ""), counting("lock_configuration", "", "false"), counting("allowed_configs", "", "[]"),
         counting("enable_logging", "", "false"), counting("logging_level", "", "INFO"), counting("logging_mode", "", "LEVEL_ONLY"), counting("logging_sink", "logging_storage", "memory"), counting("enabled_log_types", "", ""), counting("disabled_log_types", "", ""),
         counting("enable_profiling", "enable_profile", ""), counting("profiling_output", "profile_output", ""), counting("profiling_mode", "", "standard"), counting("profiling_coverage", "", "SELECT"), counting("tracked_metrics", "", "[*]"),
@@ -73,20 +76,21 @@ fn Lake.known_choice(l: Lake, name: str) -> Choice fails { Error } {
 }
 
 /// Whether a session can have a value of its own for the option `name` beside that of `SET GLOBAL`.
-priv fn is_layered(name: str) -> bool { !(name is "threads" | "memory_limit" | "temp_directory" | "schema" | "search_path") && !is_lockdown_option(name) }
+priv fn is_layered(name: str) -> bool { !(name is "threads" | "memory_limit" | "temp_directory" | "max_temp_directory_size" | "schema" | "search_path") && !is_lockdown_option(name) }
 
 /// Whether the option `name` has a value that isn't from `SET GLOBAL`.
 priv fn Lake.has_own(l: Lake, name: str) -> bool { l.kept.options.any(|o: (str, str)| -> bool { o.0 == name && !l.wide.contains(o) }) }
 
 /// Keeps what `k` says. Returns whether it could without executing a query or a registered pragma.
-fn Lake.take_step(mut l: Lake, k: sql.Keeping) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn Lake.take_step(mut l: Lake, k: sql.Keeping) -> bool needs { std.sys.Fs } fails { Error } {
+    check_keep_access(l, k)?
     match k {
         .Variable { name, value } => {
             if !is_constant_text(value) { return false }
             l.set_variable(name, value)
         }
         .ResetVariable { name } => { l.kept.variables = [v.clone() for v in l.kept.variables if !std.text.eq_ignore_ascii_case(v.0, name)] }
-        .Option { name, values, wide, listed, bare, literal, pragma, .. } => {
+        .Option { name, values: given, wide, listed, bare, literal, pragma, .. } => {
             if pragma is .Some(args) {
                 if extension_pragma_candidate(l, name) { return false }
                 if args.len() > 1 && args.any(|a: (str, sql.OptionLiteral)| -> bool { a.1 is .Nested(_) }) { fail said("the option $name takes one value") }
@@ -111,6 +115,7 @@ fn Lake.take_step(mut l: Lake, k: sql.Keeping) -> bool needs { std.sys.Fs } fail
             let c: Choice = l.known_choice(name)?
             check_config_change(l, c.name, c.also)?
             check_temp_dir_change(l, c.name)?
+            let values: Vec<str> = if c.name is "profiling_output" | "temp_directory" | "home_directory" { [l.lockdown.at_home(v) for v in given] } else { given.clone() }
             // A path set before external access went stays, as in DuckDB.
             if c.name == "profiling_output" && values.len() > 0 && values[0].len() > 0 { check_external_path(l, std.text.join(values, ","))? }
             if (bare || values.len() == 0 && !listed) && !(c.name is "search_path" | "tracked_metrics" | "enabled_log_types" | "disabled_log_types" | "profiling_output") { fail said("the option $name takes a value: SET $name = ..") }
@@ -121,6 +126,7 @@ fn Lake.take_step(mut l: Lake, k: sql.Keeping) -> bool needs { std.sys.Fs } fail
             let own: bool = l.has_own(c.name)
             let had: Vec<(str, str)> = l.kept.options.clone()
             l.choose_option(c, std.text.join(values, ","))?
+            if c.name == "home_directory" { l.lockdown.home = std.text.join(values, ",") }
             if !wide || !is_layered(c.name) { return true }
             l.wide = [o.clone() for o in l.wide if o.0 != c.name]
             for o in l.kept.options { if o.0 == c.name { l.wide.push(o.clone()) } }
@@ -146,6 +152,7 @@ fn Lake.take_step(mut l: Lake, k: sql.Keeping) -> bool needs { std.sys.Fs } fail
             l.kept.options = [o.clone() for o in l.kept.options if o.0 != c.name]
             if c.name == "default_null_order" { l.kept.nulls = .None }
             if c.name == "timezone" { l.kept.zone = "" }
+            if c.name == "home_directory" { l.lockdown.home = l.lockdown.users_home.clone() }
             if c.name == "lambda_syntax" { l.kept.arrows = false }
             if c.name == "error_on_division_by_zero" { l.kept.dividing.loose = false }
             if c.name == "ieee_floating_point_ops" { l.kept.dividing.strict = false }
@@ -161,25 +168,38 @@ fn Lake.take_step(mut l: Lake, k: sql.Keeping) -> bool needs { std.sys.Fs } fail
                 for o in l.wide.clone() { if o.0 == c.name { l.choose_option(c, o.1)? } }
             }
         }
-        .CreateMacro { make, replace, absent, .. } => {
-            let at: Option<u64> = .None
-            for i in 0..l.kept.macros.len() { if l.kept.macros[i].name == make.name && l.kept.macros[i].makes_table() == make.makes_table() { at = .Some(i) } }
+        .CreateMacro { make, path, temp, replace, absent, .. } => {
+            let ctx: sql.Kept = l.kept_context()
+            let (db, schema, name) = ctx.macro_place(path, temp)
+            let placed = sql.Macro { name: move name, database: move db, schema: move schema, ..make.clone() }
+            let at: Option<u64> = ctx.macro_at(placed.database, placed.schema, placed.name, placed.makes_table())
             if at is .Some(i) {
                 if absent { return true }
-                if !replace { fail said("there is a macro called ${make.name} already") }
-                l.kept.macros[i] = make.clone()
-                l.kept.set_note(macro_kind(make), make.name, "")
-            } else { l.kept.macros.push(make.clone()) }
+                if !replace { fail said("there is a macro called ${placed.name} already") }
+                l.kept.macros[i] = placed.clone()
+                l.kept.set_note(macro_kind(placed), placed.note_key(), "")
+            } else { l.kept.macros.push(move placed) }
         }
-        .DropMacro { name: written, absent, table } => {
-            let makes: bool = table || !l.kept.has(.Macro, l.kept.resolved(.Macro, written))
-            let name: str = l.kept.resolved(if makes { .TableMacro } else { .Macro }, written)
-            let left: Vec<sql.Macro> = [m.clone() for m in l.kept.macros if m.name != name || m.makes_table() != makes]
-            if !absent && left.len() == l.kept.macros.len() { fail said("there is no macro called $name") }
-            l.kept.macros = move left
-            l.kept.set_note(if makes { .TableMacro } else { .Macro }, name, "")
+        .DropMacro { path, absent, table } => {
+            let ctx: sql.Kept = l.kept_context()
+            let found: Option<u64> = if table { ctx.find_macro_index(path, true) } else { ctx.find_macro_index(path, false) }
+            if !table && found is .None { found = ctx.find_macro_index(path, true) }
+            let .Some(i) = found else {
+                if absent { return true }
+                fail said("there is no macro called ${std.text.join(path, ".")}")
+            }
+            let gone: sql.Macro = l.kept.macros[i].clone()
+            l.kept.macros = [l.kept.macros[j].clone() for j in 0..l.kept.macros.len() if j != i]
+            l.kept.set_note(macro_kind(gone), gone.note_key(), "")
         }
         .Comment { note } => {
+            if note.kind is .Macro | .TableMacro {
+                let ctx: sql.Kept = l.kept_context()
+                let path: Vec<str> = if note.path.len() > 0 { note.path.clone() } else { note.name.split(".") }
+                let .Some(i) = ctx.find_macro_index(path, note.kind == .TableMacro) else { fail said("there is no macro called ${note.name}") }
+                l.kept.set_note(note.kind, l.kept.macros[i].note_key(), note.text)
+                return true
+            }
             let name: str = l.kept.resolved(note.kind, note.name)
             let found: bool = l.kept.has(note.kind, name)
             if !found { fail said("there is no ${match note.kind { .Sequence => "sequence", .Type => "type", _ => "macro" }} called ${note.name}") }
@@ -195,6 +215,7 @@ fn Lake.take_step(mut l: Lake, k: sql.Keeping) -> bool needs { std.sys.Fs } fail
             l.kept.types = [t.clone() for t in l.kept.types if t.0 != name]
             l.kept.set_note(.Type, name, "")
         }
+        .OwnSequence { .. } => fail said("a sequence of the session is owned by no table"),
         .CreateSequence { make, replace, absent, .. } => {
             let was: Vec<sequence.Sequence> = [s.clone() for s in l.kept.sequences if s.name != make.name]
             if was.len() < l.kept.sequences.len() {
@@ -205,9 +226,9 @@ fn Lake.take_step(mut l: Lake, k: sql.Keeping) -> bool needs { std.sys.Fs } fail
             l.kept.set_note(.Sequence, make.name, "")
             l.kept.sequences = move was
         }
-        .DropSequence { name: written, absent } => {
-            let name: str = l.kept.resolved(.Sequence, written)
-            if !absent && !l.kept.has(.Sequence, name) { fail said("there is no sequence called $name") }
+        .DropSequence { path, absent, .. } => {
+            let name: str = l.kept.resolved(.Sequence, sql.kept_name(path))
+            if !absent && !l.kept.has(.Sequence, name) { fail said("${sql.NO_SEQUENCE}$name") }
             l.kept.sequences = [s.clone() for s in l.kept.sequences if s.name != name]
             l.kept.set_note(.Sequence, name, "")
         }
@@ -240,11 +261,11 @@ priv fn keep_type(mut l: Lake, make: sql.MadeType, replace: bool, absent: bool) 
     if at is .Some(i) { l.kept.types[i].1 = move to } else { l.kept.types.push((make.name.clone(), move to)) }
 }
 
-priv fn is_type(t: sql.TypeName) -> bool { t.name == "enum" || (try named_alone(t)) is .Ok(_) }
+priv fn is_type(t: sql.TypeName) -> bool { t.name == "enum" || t.name == "enum()" || (try named_alone(t)) is .Ok(_) }
 
 /// The names of an ENUM that a query gives: each text once, in the order they first come in.
 priv fn names_from(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let a: Answer = j.run(prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan)?, pool)?
+    let a: Answer = j.run(prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)?, pool)?
     defer a.close()
     if a.ids.len() != 1 { fail said("the query of an ENUM gives one column, and this gives ${a.ids.len()}") }
     let seen: Map<str, bool> = Map.new()
@@ -260,11 +281,11 @@ priv fn names_from(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool) ->
 }
 
 /// Takes over where the sequences `now` are, among those that are still there.
-fn Lake.catch_up(mut l: Lake, now: Vec<sequence.Sequence>) {
+pub fn Lake.catch_up(mut l: Lake, now: Vec<sequence.Sequence>) {
     for s in mut l.kept.sequences { for n in now { if n.name == s.name { s = n.clone() } } }
 }
 
-fn Lake.set_variable(mut l: Lake, name: str, value: sql.Expr) {
+priv fn Lake.set_variable(mut l: Lake, name: str, value: sql.Expr) {
     for i in 0..l.kept.variables.len() {
         if std.text.eq_ignore_ascii_case(l.kept.variables[i].0, name) {
             l.kept.variables[i] = (name.clone(), value.clone())
@@ -284,11 +305,15 @@ priv fn gmt_name(name: str) -> Option<str> {
     .Some("Etc/GMT${if name.byte(3) == '-' || hours == 0 { "+" } else { "-" }}$hours")
 }
 
-fn Lake.choose_option(mut l: Lake, c: Choice, value: str) needs { std.sys.Fs } fails { Error } {
+priv fn Lake.choose_option(mut l: Lake, c: Choice, value: str) needs { std.sys.Fs } fails { Error } {
     let kept: str = value.clone()
     match c.name {
         "threads" => { if (std.text.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }) == 0 { fail said("threads is a whole number above 0") } }
         "memory_limit" => { let _ = memory_of(value)? }
+        "max_temp_directory_size" => {
+            let n: u64 = spill_limit(value)?
+            if n == std.u64.MAX { kept = NO_LIMIT.clone() } else if n < 1024 { kept = "$n bytes" }
+        }
         "max_execution_time" | "pivot_limit" => {
             if (std.text.parse_i64(value) catch { std.Malformed { .. } | std.Overflow { .. } => -1 }) < 0 { fail said("${c.name} is a whole number from 0 up") }
         }
@@ -315,12 +340,23 @@ fn Lake.choose_option(mut l: Lake, c: Choice, value: str) needs { std.sys.Fs } f
             kept = z.name.clone()
             l.kept.zone = if z.is_utc() { "" } else { kept.clone() }
         }
+        "index_scan_percentage" => {
+            let part: f64 = (try std.num.parse_f64(value.trim())).ok() ?? -1.0
+            if !(part >= 0.0 && part <= 1.0) { fail said("index_scan_percentage is a part from 0 to 1") }
+        }
         "calendar" => { if std.text.lower(value) != "gregorian" { fail .Unsupported { what: "the calendar $value" } } }
         "lambda_syntax" => {
             l.kept.arrows = match std.text.upper(value) {
                 "DEFAULT" | "DISABLE_SINGLE_ARROW" => false,
                 "ENABLE_SINGLE_ARROW" => true,
                 _ => fail said("$value isn't a value of lambda_syntax: there are DEFAULT, ENABLE_SINGLE_ARROW and DISABLE_SINGLE_ARROW"),
+            }
+        }
+        "iceberg_partition_overwrite_mode" => {
+            kept = match std.text.lower(value) {
+                "static" => "static",
+                "dynamic" => "dynamic",
+                _ => fail said("$value isn't a value of iceberg_partition_overwrite_mode: there are static and dynamic"),
             }
         }
         "default_collation" => {
@@ -359,21 +395,31 @@ fn Lake.choose_option(mut l: Lake, c: Choice, value: str) needs { std.sys.Fs } f
     l.kept.options.push((c.name.clone(), move kept))
 }
 
+/// Bytes that `max_temp_directory_size` allows. There is no limit if it is below 0, or what DuckDB calls its default.
+priv fn spill_limit(value: str) -> u64 fails { Error } {
+    let s: str = std.text.lower(value.trim())
+    if s.starts_with("-") || s == std.text.lower(NO_LIMIT) || s == "90% of available disk space" { return std.u64.MAX }
+    let zero: Vec<str> = ["0", "0b", "0kb", "0kib", "0mb", "0mib", "0gb", "0gib", "0 bytes"]
+    if zero.contains(s) { return 0 }
+    size_of(sql.CopyOption { name: "max_temp_directory_size", values: [s.clone()], keys: [], at: 0 }) catch { e => fail located("", e) }
+}
+
 priv fn memory_of(value: str) -> u64 fails { Error } {
     if value.trim().ends_with("%") { fail .Unsupported { what: "memory_limit as a percentage" } }
     size_of(sql.CopyOption { name: "memory_limit", values: [value.trim().clone()], keys: [], at: 0 }) catch { e => fail located("", e) }
 }
 
 /// Whether GeoParquet's metadata is left alone, and its geometries are bytes.
-fn Lake.reads_bytes(l: Lake) -> bool { l.kept.options.any(|o: (str, str)| -> bool { o.0 == "enable_geoparquet_conversion" && o.1 == "false" }) }
+pub fn Lake.reads_bytes(l: Lake) -> bool { l.kept.options.any(|o: (str, str)| -> bool { o.0 == "enable_geoparquet_conversion" && o.1 == "false" }) }
 
 /// `given` with what the session's options say instead.
-fn Lake.limits(l: Lake, given: Limits) -> Limits {
+pub fn Lake.limits(l: Lake, given: Limits) -> Limits {
     let out: Limits = given.clone()
     for (name, value) in l.kept.options {
         match name {
             "threads" => { out.scan.workers = std.text.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => given.scan.workers } }
             "memory_limit" => { out.memory = (try memory_of(value)).ok() ?? given.memory }
+            "max_temp_directory_size" => { out.scan.spilled = (try spill_limit(value)).ok() ?? given.scan.spilled }
             "temp_directory" => { if value.len() > 0 { out.dir = value.clone() } }
             "preserve_insertion_order" => {
                 out.in_order = value != "false"
@@ -392,7 +438,6 @@ priv fn is_constant_text(e: sql.Expr) -> bool {
     match e {
         .Number { .. } | .Text { .. } | .Bool(_) | .Null => true,
         .Negate(x) => x is .Number { .. },
-        .Cast { arg, .. } => is_constant_text(arg),
         .Call { call } => call.name == "list_value" && !call.args.any(|x: sql.Expr| -> bool { !is_constant_text(x) }),
         _ => false,
     }
@@ -402,30 +447,66 @@ priv fn is_constant_text(e: sql.Expr) -> bool {
 priv fn reads_options(small: str) -> bool { small.contains("current_setting") || small.contains("duckdb_settings") || small.contains("show") }
 
 /// `s` with the session's variables, macros and options in their places, and `values` for its parameters.
-fn Lake.fill_in(l: Lake, s: sql.Statement, text: str, values: Vec<sql.Expr>, limits: Limits) -> sql.Statement fails { Error } {
-    let asks: bool = false
-    let qualified = [f.name.clone() for f in l.extensions if f.sql_function() && !f.is_table() && f.name.contains(".")]
-    if values.len() == 0 && qualified.len() == 0 && l.extension_macros.len() + l.kept.macros.len() + l.kept.types.len() + l.kept.sequences.len() + l.kept.variables.len() + l.kept.tables.len() == 0 && l.kept.nulls is .None && !l.kept.descending && !l.kept.idle && !l.kept.first && l.kept.dividing.is_usual() && l.kept.zone.len() == 0 && !l.kept.arrows && l.kept.collation.len() == 0 && !l.kept.options.any(|o: (str, str)| -> bool { o.0 == "pivot_limit" }) {
-        // Nearly every statement of nearly every session.
-        let small: str = std.text.lower(text)
-        asks = reads_options(small) || small.contains("getvariable") || small.contains("current_query") || small.contains("pg_get_") || small.contains("format_pg_type") || small.contains("$$") || small.contains("nextval") || small.contains("currval") || small.contains("setval") || small.contains("current_schema") || small.contains("current_database") || small.contains("current_catalog") || small.contains("duckdb_variables") || small.contains("duckdb_sequences") || small.contains("duckdb_functions") || small.contains("histogram")
-        if !asks { return s.clone() }
+pub fn Lake.fill_in(l: Lake, s: sql.Statement, text: str, values: Vec<sql.Expr>, limits: Limits) -> sql.Statement fails { Error } {
+    if sql.has_dynamic_name(s) {
+        let resolved: sql.Statement = resolve_dynamic_names(l, s, text, values, limits, 0)?
+        return expand_statement(l, resolved, text, values, limits) catch { e => fail e.error.clone() }
     }
+    expand_statement(l, s, text, values, limits) catch { e => fail e.error.clone() }
+}
+
+/// Expands a temporary view's query against the outer statement `text` and `limits`.
+/// Unlike [[Lake.fill_in]], `text` is the outer statement so `view_text` is inspected for special functions.
+priv fn fill_in_view(l: Lake, q: sql.Query, text: str, limits: Limits, view_text: str = "") -> sql.Query fails { Error } {
+    let always: bool = view_text.len() == 0 || q.arrows || q.zone.len() > 0 || q.collation.len() > 0
+    let .Query { query } = (expand_statement(l, .Query { query: q.clone() }, text, [], limits, always, view_text) catch { e => fail e.error.clone() }) else { return q.clone() }
+    query
+}
+
+/// Only a request for a sequence can be retried after a lookup. Keep its name separate from the diagnostic.
+priv struct Unfilled {
+    priv error: Error,
+    priv sequence: Option<str>,
+}
+
+/// `l.kept` populated with the current database, schema, search path, and attached databases.
+priv fn Lake.kept_context(l: Lake) -> sql.Kept {
     let kept: sql.Kept = l.kept.clone()
-    kept.qualified_functions = move qualified
-    // A user macro of the same kind takes precedence until dropped.
-    for m in l.extension_macros {
-        if !l.kept.has(macro_kind(m), m.name) { kept.macros.push(m.clone()) }
-        else if !m.makes_table() { kept.shadowed_macros.push(m.clone()) }
-    }
-    if l.transitions.len() > 0 { kept.tables = [t.clone() for t in kept.tables if !l.transitions.any(|x: (str, TableInfo)| -> bool { std.text.eq_ignore_ascii_case(x.0, t.0) })] }
     kept.database = l.database()
     kept.schema = std.text.join(l.here(), ".")
     kept.schemas = [if o.len() == 0 { MAIN.clone() } else { std.text.join(o, ".") } for o in l.others]
+    kept.databases = l.databases()
+    // A session without a folder can still own macros in its initial catalog after USE.
+    if !kept.databases.contains(catalog.USUAL_NAME) && kept.macros.any(|m: sql.Macro| -> bool { m.database == catalog.USUAL_NAME }) {
+        kept.databases.push(catalog.USUAL_NAME.clone())
+    }
+    kept
+}
+
+/// Whether `expand_statement` needs to walk `s` for session macros/variables/options/sequences or `values`.
+fn Lake.needs_expand(l: Lake, text: str, values: Vec<sql.Expr>) -> bool {
+    if l.extension_macros.len() > 0 || l.extensions.any(|f: extension.Function| -> bool { f.sql_function() && f.name.contains(".") }) { return true }
+    if values.len() > 0 || l.kept.macros.len() + l.kept.types.len() + l.kept.sequences.len() + l.kept.variables.len() + l.kept.tables.len() > 0 || l.kept.nulls is .Some(_) || l.kept.descending || l.kept.idle || l.kept.first || !l.kept.dividing.is_usual() || l.kept.zone.len() > 0 || l.kept.arrows || l.kept.collation.len() > 0 || l.kept.options.any(|o: (str, str)| -> bool { o.0 == "pivot_limit" }) {
+        return true
+    }
+    let small: str = std.text.lower(text)
+    reads_options(small) || small.contains("getvariable") || small.contains("current_query") || small.contains("pg_get_") || small.contains("format_pg_type") || small.contains("$$") || small.contains("nextval") || small.contains("currval") || small.contains("setval") || small.contains("current_schema") || small.contains("current_database") || small.contains("current_catalog") || small.contains("duckdb_variables") || small.contains("duckdb_sequences") || small.contains("duckdb_functions") || small.contains("histogram")
+}
+
+priv fn expand_statement(l: Lake, s: sql.Statement, text: str, values: Vec<sql.Expr>, limits: Limits, always: bool = false, check_text: str = "") -> sql.Statement fails { Unfilled } {
+    if !always && !l.needs_expand(if check_text.len() > 0 { check_text } else { text }, values) { return s.clone() }
+    let kept: sql.Kept = l.kept_context()
+    kept.qualified_functions = [f.name.clone() for f in l.extensions if f.sql_function() && !f.is_table() && f.name.contains(".")]
+    // Only expansion sees extension macros. CREATE, DROP and COMMENT index the session's own macros.
+    for m in l.extension_macros {
+        if kept.find_macro_index(m.name.split("."), m.makes_table()) is .None { kept.macros.push(m.clone()) }
+        else { kept.shadowed_macros.push(m.clone()) }
+    }
+    if l.transitions.len() > 0 { kept.tables = [t.clone() for t in kept.tables if !l.transitions.any(|x: (str, TableInfo)| -> bool { std.text.eq_ignore_ascii_case(x.0, t.0) })] }
     kept.asked = text.clone()
     // Clients of a server each have a copy of its session, which would give all of them the same numbers.
-    if !l.follows { kept.sequences = [] }
-    if reads_options(std.text.lower(text)) {
+    if !l.follows { for q in mut kept.sequences { if q.mark == 0 { q.name = "" } } }
+    if always || reads_options(std.text.lower(if check_text.len() > 0 { check_text } else { text })) {
         for c in choices() {
             if kept.options.any(|o: (str, str)| -> bool { o.0 == c.name }) { continue }
             if !c.counts && kept.registered.any(|o: sql.RegisteredOption| -> bool { o.name == c.name }) { continue }
@@ -444,11 +525,11 @@ fn Lake.fill_in(l: Lake, s: sql.Statement, text: str, values: Vec<sql.Expr>, lim
         for c in choices() { if c.also.len() > 0 { for (name, v) in kept.options.clone() { if name == c.name { kept.options.push((c.also.clone(), v.clone())) } } } }
     }
     let f: sql.Filling = sql.Filling.new(kept, values)
-    f.statement(s) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    f.statement(s) catch { e => fail Unfilled { error: syntax_error(text, e.at, e.what), sequence: f.missing_sequence.clone() } }
 }
 
 /// `c`, which executes `r`, with the variables of the same names for the parameters that it gives no value.
-fn Lake.with_variables(l: Lake, c: sql.Call, r: sql.Ready) -> sql.Call {
+priv fn Lake.with_variables(l: Lake, c: sql.Call, r: sql.Ready) -> sql.Call {
     let out: sql.Call = c.clone()
     if c.args.len() > 0 { return out }
     for n in r.names {
@@ -458,21 +539,17 @@ fn Lake.with_variables(l: Lake, c: sql.Call, r: sql.Ready) -> sql.Call {
     out
 }
 
-/// The statement that `asked` executes, with its values in it, and its text.
-fn Lake.executed(mut l: Lake, asked: sql.Call, text: str, limits: Limits, pool: objstore.Pool) -> (sql.Statement, str)
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
-{
+/// The prepared statement that `asked` executes with its values bound and its original text.
+pub fn Lake.executed(l: Lake, asked: sql.Call, text: str, limits: Limits) -> (sql.Statement, str) fails { Error } {
+    let (k, values) = execution(l, asked, text)?
+    (l.fill_in(l.ready[k].of, l.ready[k].text, values, limits)?, l.ready[k].text.clone())
+}
+
+/// The index of the prepared statement that `asked` executes, and the values to bind.
+priv fn execution(l: Lake, asked: sql.Call, text: str) -> (u64, Vec<sql.Expr>) fails { Error } {
     for i in 0..l.ready.len() {
-        if !std.text.eq_ignore_ascii_case(l.ready[i].name, asked.name) { continue }
-        // The graph may have been replaced or dropped by another statement
-        // or session. Resolve the pattern in the executing snapshot.
-        if l.ready[i].graph_source.len() > 0 {
-            let original = l.ready[i].graph_source.clone()
-            let (s, _, _) = parse_in_catalog(original, mut l, pool)?
-            let .Keep { keep: .Prepare { ready } } = s else { fail said("expected a prepared graph query") }
-            l.ready[i] = ready.clone()
-        }
         let r: view sql.Ready = l.ready[i]
+        if !std.text.eq_ignore_ascii_case(r.name, asked.name) { continue }
         let c: sql.Call = l.with_variables(asked, r)
         let given: u64 = c.args.len() + c.named.len()
         if given < r.values { fail .MissingValues { wanted: r.values, given: given } }
@@ -489,7 +566,7 @@ fn Lake.executed(mut l: Lake, asked: sql.Call, text: str, limits: Limits, pool: 
         }
         // They are worked out once each, not for every row, so they can't read any.
         for v in values { if sql.paths_in(v).len() > 0 { fail syntax_error(text, c.at, "a value of EXECUTE can't be a column") } }
-        return (l.fill_in(r.of, r.text, values, limits)?, r.text.clone())
+        return (i, move values)
     }
     fail said("there is no prepared statement called ${asked.name}")
 }
@@ -497,31 +574,150 @@ fn Lake.executed(mut l: Lake, asked: sql.Call, text: str, limits: Limits, pool: 
 /// The most elements of a list that are written out.
 priv const WRITTEN: u64 = 10_000
 
+/// The logical SQL type of column `col` of `a`, before `told_apart` converts transport-only types to text.
+priv fn answer_type(a: Answer, col: u64) -> str {
+    if col < a.said.len() && a.said[col].len() > 0 { a.said[col].clone() }
+    else if a.types[col] is .Nested(_) { exec.part_name(a.shape(col), 0) }
+    else { a.types[col].name() }
+}
+
 /// Works out `value` and keeps it.
 priv fn keep_value(j: Job, name: str, value: sql.Expr, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let one: sql.Query = sql.select_from([sql.SelectItem { expr: value.clone(), alias: "v", text: "v" }], [], [])
-    let a: Answer = j.run(prepare_query(one, j.text, j.known, mut lake, pool, j.limits.scan)?, pool)?
+    one.zone = j.zone.clone()
+    one.arrows = j.arrows
+    one.collation = j.collation.clone()
+    let a: Answer = j.run(prepare_query(one, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)?, pool)?
     defer a.close()
     if a.rows() != 1 || a.ids.len() != 1 { fail said("a variable has one value, and this gives ${a.rows()}") }
-    let typ: str = if a.types[0] is .Nested(_) { exec.part_name(a.shape(0), 0) } else { a.types[0].name() }
+    let typ: str = answer_type(a, 0)
     if a.is_null(0, 0) {
-        lake.set_variable(name, .Null)
+        // Fallback to untyped NULL for types that cannot be spelled in a CAST (e.g. bare ENUM).
+        let typed_null: sql.Expr = if a.types[0] == .Null { .Null } else { cast_to(.Null, typ) catch { Error.Unsupported { .. } => .Null, e => fail e } }
+        lake.set_variable(name, typed_null)
         return
     }
-    let shown: str = a.show(0, 0)
-    let whole: sql.Expr = cast_to(.Text { value: shown.clone() }, typ)?
-    // What takes only lists that are written out, such as the files of a table, can then take it.
-    if a.types[0] is .Nested(_) && typ.ends_with("[]") && !typ[0..typ.len() - 2].ends_with("]") && !typ.contains("(") {
-        let item: str = typ[0..typ.len() - 2].clone()
-        let b: Answer = answer_to(j, "SELECT unnest('${shown.replace("'", "''")}'::$typ) AS v", pool)?
-        defer b.close()
-        if b.rows() <= WRITTEN && b.rows() > 0 {
-            let items: Vec<sql.Expr> = []
-            for i in 0..b.rows() { items.push(if b.is_null(i, 0) { sql.Expr.Null } else if item == "VARCHAR" { sql.Expr.Text { value: b.show(i, 0) } } else { cast_to(.Text { value: b.show(i, 0) }, item)? }) }
-            whole = .Call { call: sql.Call { name: "list_value", args: move items, at: 0 } }
+    if a.types[0] is .Nested(_) {
+        let shape: Vec<tabular.Part> = a.shape(0)
+        if shape.len() == 1 && shape[0].form == .Value && shape[0].typ == .Variant {
+            let bytes: [u8] = a.words(0).at(a.column(0).vals[0].to_u64())
+            lake.set_variable(name, variant_value_expr(bytes)?)
+            return
+        }
+        // Text doesn't tell which member a union has, nor the types inside a variant.
+        if holds_told_types(shape) {
+            let bytes: [u8] = a.words(0).at(a.column(0).vals[0].to_u64())
+            lake.set_variable(name, member_expr(shape, bytes, typ)?)
+            return
+        }
+    }
+    let whole: sql.Expr = cast_to(.Text { value: a.show(0, 0) }, typ)?
+    // What takes only lists or structs that are written out, such as the files or columns of a reader, can then take it.
+    if a.types[0] is .Nested(_) {
+        let shape: Vec<tabular.Part> = a.shape(0)
+        let list: bool = shape[0].form == .List && shape[1].form == .Value
+        // The shape has VARCHAR for TIMETZ, which only the cast can restore.
+        if typ == exec.part_name(shape, 0) && (list || shape[0].form == .Struct && !tabular.is_tuple(shape, 0)) {
+            let values: Vec<sql.Expr> = written_parts(shape, a.words(0).at(a.column(0).vals[0].to_u64()))?
+            if values.len() > 0 && values.len() <= WRITTEN { whole = .Call { call: sql.Call { name: if list { "list_value" } else { "struct_pack" }, args: move values, at: 0 } } }
         }
     }
     lake.set_variable(name, whole)
+}
+
+/// Reconstructs a `VARIANT` value as a SQL expression preserving its runtime types.
+priv fn variant_value_expr(bytes: [u8]) -> sql.Expr fails { Error } {
+    if bytes.len() == 0 { return cast_to(.Null, "VARIANT")? }
+    if exec.variant_is_json(bytes) {
+        return .Call { call: sql.Call { name: "parse_json", args: [.Text { value: exec.variant_json(bytes) }], at: 0, built_in: true } }
+    }
+    if exec.variant_scalar(bytes) is .Some((text, sql_typ)) {
+        return cast_to(cast_to(.Text { value: move text }, sql_typ)?, "VARIANT")?
+    }
+    if exec.variant_entries(bytes) is .Some((is_obj, entries)) && entries.len() <= WRITTEN {
+        if entries.len() == 0 {
+            return .Call { call: sql.Call { name: "parse_json", args: [.Text { value: if is_obj { "{}" } else { "[]" } }], at: 0, built_in: true } }
+        }
+        if is_obj {
+            let pairs: Vec<sql.Expr> = []
+            for (k, sub) in entries {
+                pairs.push(.Call { call: sql.Call { name: "struct_pack", args: [.Text { value: "k" }, .Text { value: k.clone() }, .Text { value: "v" }, variant_value_expr(sub)?], at: 0, built_in: true } })
+            }
+            return .Call { call: sql.Call { name: "variant_of_pairs", args: [.Call { call: sql.Call { name: "list_value", args: move pairs, at: 0, built_in: true } }], at: 0, built_in: true } }
+        }
+        let items: Vec<sql.Expr> = []
+        for (_, sub) in entries { items.push(variant_value_expr(sub)?) }
+        return cast_to(.Call { call: sql.Call { name: "list_value", args: move items, at: 0, built_in: true } }, "VARIANT")?
+    }
+    .Call { call: sql.Call { name: "parse_json", args: [.Text { value: exec.variant_json(bytes) }], at: 0, built_in: true } }
+}
+
+/// Reconstructs a `UNION` value as `CAST(union_value(<tag> := <member>) AS UNION(...))`.
+priv fn union_value_expr(shape: Vec<tabular.Part>, bytes: [u8], typ: str) -> sql.Expr fails { Error } {
+    let .Some((tag, sub, body)) = exec.union_active(shape, bytes) else { return cast_to(.Null, typ)? }
+    let member_typ: str = exec.part_name(sub, 0)
+    let member: sql.Expr = match body {
+        .None => cast_to(.Null, member_typ)?,
+        .Some(raw) => member_expr(sub, raw, member_typ)?,
+    }
+    let made = sql.Expr.Call { call: sql.Call { name: "union_value", args: [], named: [(move tag, move member)], at: 0, built_in: true } }
+    cast_to(made, typ)?
+}
+
+/// Whether `shape` has a union or a variant in it.
+priv fn holds_told_types(shape: Vec<tabular.Part>) -> bool {
+    for i in 0..shape.len() { if shape[i].typ == .Variant || tabular.is_union(shape, i) { return true } }
+    false
+}
+
+/// The value `raw` of a part shaped as `sub`, without the byte that says that it isn't null.
+priv fn member_expr(sub: Vec<tabular.Part>, raw: [u8], member_typ: str) -> sql.Expr fails { Error } {
+    if sub.len() == 1 && sub[0].form == .Value {
+        if sub[0].typ == .Variant {
+            let payload: [u8] = if raw.len() >= 4 { raw[4..] } else { "" }
+            return variant_value_expr(payload)?
+        }
+        let s: str = exec.show_member_scalar(sub[0], raw)
+        if member_typ == "VARCHAR" { return .Text { value: move s } }
+        return cast_to(.Text { value: move s }, member_typ)?
+    }
+    if tabular.is_union(sub, 0) { return union_value_expr(sub, raw, member_typ)? }
+    if holds_told_types(sub) { return parts_expr(sub, raw, member_typ)? }
+    cast_to(.Text { value: exec.show_nested(sub, raw) }, member_typ)?
+}
+
+priv fn own_call(name: str, args: Vec<sql.Expr>) -> sql.Expr { .Call { call: sql.Call { name: name.clone(), args: args.clone(), at: 0, built_in: true } } }
+
+/// What a list, map or struct holds, each value by [[member_expr]]. In a struct with names, the name of each comes before it.
+priv fn written_parts(sub: Vec<tabular.Part>, raw: [u8]) -> Vec<sql.Expr> fails { Error } {
+    let out: Vec<sql.Expr> = []
+    let named: bool = sub[0].form == .Struct && !tabular.is_tuple(sub, 0)
+    for (k, body) in exec.nested_entries(sub, raw) {
+        if named { out.push(.Text { value: sub[k].name.clone() }) }
+        let inner: Vec<tabular.Part> = exec.part_at(sub, k)
+        let typ: str = exec.part_name(inner, 0)
+        out.push(match body {
+            // Not every type has a name to cast to.
+            .None => cast_to(.Null, typ) catch { Error.Unsupported { .. } => sql.Expr.Null, e => fail e },
+            .Some(b) => member_expr(inner, b, typ)?,
+        })
+    }
+    out
+}
+
+/// A list, map or struct written out.
+priv fn parts_expr(sub: Vec<tabular.Part>, raw: [u8], typ: str) -> sql.Expr fails { Error } {
+    let values: Vec<sql.Expr> = written_parts(sub, raw)?
+    let made: sql.Expr = match sub[0].form {
+        .Map => {
+            let (keys, of): (Vec<sql.Expr>, Vec<sql.Expr>) = ([], [])
+            for i in 0..values.len() { if i % 2 == 0 { keys.push(values[i].clone()) } else { of.push(values[i].clone()) } }
+            own_call("map", [own_call("list_value", keys), own_call("list_value", of)])
+        }
+        .Struct => own_call(if tabular.is_tuple(sub, 0) { "row" } else { "struct_pack" }, values),
+        _ => own_call("list_value", values),
+    }
+    cast_to(made, typ)?
 }
 
 priv fn cast_to(value: sql.Expr, typ: str) -> sql.Expr fails { Error } {

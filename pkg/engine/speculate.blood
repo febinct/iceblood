@@ -36,18 +36,20 @@ priv fn waits_for_validation(s: Statement) -> bool {
 }
 
 priv fn run_query(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None, nested_key: u64 = 0) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    lake.recalls = j.limits.alike
+    defer lake.recalls = false
     // Transactions pin their snapshots already. Re-execution would advance sequences twice.
     // A native callback can read a table in the middle of planning. Never
     // publish a speculative snapshot to the statement's nested readers.
     // Planning callbacks may have effects even before execution starts.
     let caching = cache_registered(lake.extensions)
-    if !caching && lake.turn is .None && lake.nested_pins == 0 && lake.backoff == 0 && lake.kept.sequences.len() == 0 && !has_extension_hook(lake.extensions, "planning") && !has_extension_hook(lake.extensions, "operator") {
+    if !caching && lake.turn is .None && lake.nested_pins == 0 && lake.backoff == 0 && !lake.kept.sequences.any(|s: sequence.Sequence| -> bool { s.mark == 0 }) && lake.numbers.len() == 0 && !has_extension_hook(lake.extensions, "planning") && !has_extension_hook(lake.extensions, "operator") {
         let (any, same, told, got): (bool, bool, Vec<(str, objstore.Reply)>, TrialRun) = run_speculative(q, j, mut lake, pool, flow)
         if !any || same {
             if any { lake.misses = 0 }
             return match move got {
                 .Finished(result) => result?,
-                .Waiting(p) => j.run_asked(p, pool, if pool.is_alone() { .None } else { flow })?,
+                .Waiting(p) => j.run_asked_cached(p, mut lake.join_cache, pool, if pool.is_alone() { .None } else { flow })?,
             }
         }
         // The result or error reflects a superseded snapshot.
@@ -61,13 +63,16 @@ priv fn run_query(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool, flo
         // The answers are younger than the statement, so it may use them. A later one may not.
         if lake.rest.len() > 0 { lake.rest[0].hear(move told) }
         let_out(flow)
-        let again: Result<Prepared, Error> = try prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan)
+        let again: Result<Prepared, Error> = try prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)
         if lake.rest.len() > 0 { lake.rest[0].hear([]) }
-        return j.run_asked(again?, pool, flow)?
+        ensure_join_cache(mut lake)
+        return j.run_asked_cached(again?, mut lake.join_cache, pool, flow)?
     }
     if lake.backoff > 0 { lake.backoff -= 1 }
-    let_out(flow)
-    let prepared = prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan, false, false, true)?
+    // A conflict on a stored sequence restarts the query. Keep its result in the runner until the numbers are committed:
+    // a bounded flow would fill before its readers or its spill task could start.
+    let prepared: Prepared = prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits, false, true)?
+    if lake.numbers.len() == 0 { let_out(flow) }
     let reset = caching && authorize_cache_reset(mut prepared.statement, lake.extensions)
     if caching && !reset { condition_cache(mut prepared, j, mut lake, pool)? }
     // Metadata, binding and optimizer callbacks see the session snapshot
@@ -76,7 +81,12 @@ priv fn run_query(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool, flo
         execute_scenario(q, mut prepared.statement, lake, nested_key, pool)?
         nested_execution(nested_key, true)?
     }
-    let ran: Result<Answer, Error> = try j.run_asked(prepared, pool, flow)
+    let ran: Result<Answer, Error> = if lake.numbers.len() > 0 {
+        try j.run_asked(prepared, pool)
+    } else if lake.turn is .None {
+        ensure_join_cache(mut lake)
+        try j.run_asked_cached(prepared, mut lake.join_cache, pool, flow)
+    } else { try j.run_asked(prepared, pool, flow) }
     if nested_key != 0 {
         nested_execution(nested_key, false) catch { e => {
             if move ran is .Ok(a) { a.close() }
@@ -117,11 +127,12 @@ priv fn run_speculative(q: sql.Query, j: Job, mut lake: Lake, pool: objstore.Poo
 
 /// Plans and executes the query on cached metadata, and says whether it rests on any.
 priv fn run_trusting(q: sql.Query, j: Job, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> (bool, TrialRun) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
-    let first: Result<Prepared, Error> = try prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan)
+    let first: Result<Prepared, Error> = try prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)
     lake.trusting = false
     let any: bool = pool.no_more_doubts()
+    ensure_join_cache(mut lake)
     let got: TrialRun = match move first {
-        .Ok(p) => if any && lake.extensions.len() > 0 && waits_for_validation(p.statement) { .Waiting(move p) } else { .Finished(try j.run_asked(p, pool, flow)) },
+        .Ok(p) => if any && lake.extensions.len() > 0 && waits_for_validation(p.statement) { .Waiting(move p) } else { .Finished(try j.run_asked_cached(p, mut lake.join_cache, pool, flow)) },
         .Err(e) => .Finished(.Err(move e)),
     }
     (any, move got)

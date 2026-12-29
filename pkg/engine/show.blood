@@ -87,6 +87,7 @@ priv fn rows_shown(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool
 
 /// A row for each index of table `name`, those included that another engine dropped and `REINDEX` makes again.
 priv fn indexes_shown(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<sql.Expr>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    check_table_right(lake, name, .Select)?
     let o: ledger.Open = open_target(name, mut lake, pool)?
     let files: Vec<tabular.Entry> = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
     let texts: Vec<scan.TextIndex> = wanted_text(o, pool)?
@@ -102,6 +103,7 @@ priv fn indexes_shown(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> Ve
     for x in o.table.lookups {
         let names: Vec<str> = []
         for id in x.columns { if o.table.field_by_id(id) is .Some(f) { names.push(f.name.clone()) } }
+        if x.keys.len() > 0 { names = [part_shown(k) for k in parts_now(x.keys, x.read, o.table.fields)] }
         let row: Vec<sql.Expr> = [word(x.name), word(std.text.join(names, ", ")), word("lookup"), word(if x.unique { "unique" } else { "" })]
         // Its Bloom filters are inside the data files.
         for _ in 0..6 { row.push(sql.Expr.Null) }
@@ -178,11 +180,11 @@ priv fn whole_table(q: sql.Query) -> Option<Vec<str>> {
 }
 
 /// The type of a table's column, as SQL has it.
-fn field_type_text(f: tabular.Field) -> str {
+priv fn field_type_text(f: tabular.Field) -> str {
     let b: Binder = new_binder([], [])
     if f.declared.len() == 1 && told_type(mut b, f.declared[0]) is .Some(t) { if is_stored_as(t, f.typ) { return f.declared[0].clone() } }
     if f.declared.len() > 1 { return column_type_text(told_parts(mut b, f).1, 0) }
-    if f.nested.len() > 0 { column_type_text(f.nested, 0) } else { column_type_text([tabular.Part { form: .Value, typ: f.typ, detail: if scan.is_number_name(f.label) { f.label.clone() } else { "" } }], 0) }
+    if f.nested.len() > 0 { column_type_text(with_lengths(f.nested, f.lengths), 0) } else { column_type_text([tabular.Part { form: .Value, typ: f.typ, detail: if scan.is_number_name(f.label) { f.label.clone() } else { "" } }], 0) }
 }
 
 /// What is in the last column of these rows for a generated column.
@@ -200,7 +202,7 @@ priv fn table_columns(t: tabular.Table, name: Vec<str>, mut lake: Lake, pool: ob
         if f.inside || f.hidden { continue }
         at.push(i)
         let other: sql.Expr = if f.preset.len() > 0 { word(f.preset) } else if default_of(defaults, f) is .Some(s) { word(if f.typ is .Int | .Long | .Float | .Double | .Decimal { .. } | .Bool { s } else { "'${s.replace("'", "''")}'" }) } else { sql.Expr.Null }
-        out.push([word(f.name), word(field_type_text(f)), word(if f.required && f.id > tabular.PLAIN_ID { "NO" } else { "YES" }), key_mark(f, t.rules), move other, sql.Expr.Null])
+        out.push([word(f.name), word(field_type_text(f)), word(if f.never_null() { "NO" } else { "YES" }), key_mark(f, t.rules), move other, sql.Expr.Null])
     }
     placed_among(t.generated, t.fields, at, out, [.Some([word(g.name), word(g.typ), word("YES"), sql.Expr.Null, word(generated_cast(g, t.fields)), word(MADE_MARK)]) for g in t.generated])
 }
@@ -210,13 +212,18 @@ priv fn described(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool) -> 
     let out: Vec<Vec<sql.Expr>> = []
     // Of a table more is known than of a query's columns.
     if whole_table(q) is .Some(name) {
-        let ts: Vec<TableInfo> = open_all(just(name), j.text, j.known, mut lake, pool)?
+        let ts: Vec<TableInfo> = open_all(just(name), j.text, j.known, mut lake, pool, j.limits)?
         // Storage providers supply their schema at bind, just like table functions.
         if ts.len() == 1 && ts[0].view.len() == 0 && ts[0].storage is .None {
             return table_columns(ts[0].table, name, mut lake, pool)
         }
+        for t in ts {
+            if t.view.len() == 0 && t.table.external is .Some(_) && (t.path == name || t.also.contains(name)) {
+                return table_columns(t.table, name, mut lake, pool)
+            }
+        }
     }
-    let p: Prepared = prepare_query(q, j.text, j.known, mut lake, pool)?
+    let p: Prepared = prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)?
     let s: view Statement = p.statement
     // As in DuckDB, a column that is read as it is keeps the mark of its key, even where a join repeats it.
     let marks: Map<u64, sql.Expr> = Map.new()
@@ -231,7 +238,7 @@ priv fn column_type_text(parts: Vec<tabular.Part>, i: u64) -> str requires i < p
     match parts[i].form {
         .Value if scan.is_number_name(parts[i].detail) => parts[i].detail.clone(),
         .Value => match parts[i].typ { .Int => "INTEGER", .Float => "FLOAT", .TimeTz => exec.Type.TimeTz.name(), .TimeNs => exec.Type.TimeNs.name(), _ => exec.part_name(parts, i) },
-        .List => "${column_type_text(parts, i + 1)}[]",
+        .List => "${column_type_text(parts, i + 1)}${if parts[i].detail.len() > 0 { parts[i].detail } else { "[]" }}",
         .Map => "MAP(${std.text.join([column_type_text(parts, k) for k in inner], ", ")})",
         .Struct => {
             let rows: bool = tabular.is_tuple(parts, i)
@@ -243,7 +250,7 @@ priv fn column_type_text(parts: Vec<tabular.Part>, i: u64) -> str requires i < p
 }
 
 /// The query that answers with these rows.
-fn Listing.query(l: Listing) -> sql.Query {
+pub fn Listing.query(l: Listing) -> sql.Query {
     let named: Vec<str> = ["c$i" for i in 0..l.names.len()]
     // VALUES has at least one row, so for none there is one that LIMIT takes away.
     let rows: Vec<Vec<sql.Expr>> = if l.rows.len() > 0 { l.rows.clone() } else { [[sql.Expr.Null for _ in l.names]] }

@@ -34,14 +34,26 @@ pub struct Conn {
     /// When the head of the request at hand had come, by [[std.perf.now_ns]].
     priv asked_ns: u64,
     priv wait_until: u64,
-    /// Whether the turn is a spare one, its place in the line, and what stands for the query's text there, or 0.
-    priv spare: bool = false,
+    /// What sort of turn it has, its place in the line, and what stands for the query's text there, or 0.
+    priv share: Share = Share {},
     priv ticket: u64 = 0,
     priv text: u64 = 0,
+    /// What its query asks for (see [[same_of]]), the query whose answer others may wait for or empty, and whether the client was told already that
+    /// it is cancelled.
+    priv same: str = "",
+    priv leads: str = "",
+    /// The query that [[may_start]] put in line, until it runs.
+    priv named: str = "",
+    priv told_off: bool = false,
     /// Room for its body, taken from what all connections share.
     priv room: u64,
     priv pace: Pace,
     priv client: Client,
+    priv pg: Option<PgConn> = .None,
+    /// Its state, if it speaks Arrow Flight, and otherwise nothing.
+    priv flight: Vec<FlightConn> = [],
+    /// Since when a client of PostgreSQL or Arrow Flight has been silent.
+    priv idle_from: u64 = 0,
 }
 
 /// Who is at the other end.
@@ -69,6 +81,8 @@ priv enum Stage {
 
 /// How long a connection may stay silent between requests.
 priv const IDLE_NS: u64 = 120_000_000_000
+/// A PostgreSQL client keeps its session, as pools do for hours. One that is gone is found out by the system ([[KeepAlive]]).
+priv const PG_IDLE_NS: u64 = 86_400_000_000_000
 /// How long a client may take for a handshake or a request's head, however often it sends some of it.
 priv const HEAD_NS: u64 = 10_000_000_000
 /// How long it may take for a body: this, and for each byte as long as at 64 KB a second.
@@ -133,10 +147,35 @@ pub fn Conn.new(move sock: Sock) -> Conn {
 
 /// Says what the connection waits for from now on. Each has its time, which starts when the wait does and not
 /// again with each byte.
-pub fn Conn.rest(mut c: Conn, now: u64) {
-    let next: Stage = if c.sock is .Shaking(_) { .Handshake } else if c.turn is .Waits { .. } { .Turn } else if c.asked is .Some(_) { .Body } else if c.rx.len() > 0 { .Head } else { .Idle }
+pub fn Conn.rest(mut c: Conn, now: u64) needs { std.sys.Net } {
+    if c.flight.len() > 0 {
+        let stage: Stage = c.flight_stage()
+        if stage == c.stage && c.due_ns > 0 { return }
+        c.stage = stage
+        if stage == .Turn {
+            c.due_ns = c.wait_until
+            return
+        }
+        if stage == .Idle {
+            c.release_empty()
+            c.idle_from = now
+        }
+        c.due_ns = now + (match stage { .Idle => FLIGHT_IDLE_NS, .Body => BODY_NS + MAX_BODY * BODY_BYTE_NS, _ => HEAD_NS })
+        return
+    }
+    let pg_shaking: bool = if c.pg is .Some(p) { p.phase != .Ready } else { false }
+    let next: Stage = if c.sock is .Shaking(_) || pg_shaking { .Handshake } else if c.turn is .Waits { .. } { .Turn } else if c.asked is .Some(_) { .Body } else if c.rx.len() > 0 && (c.pg is .None) { .Head } else { .Idle }
+    if next == .Idle && c.pg is .Some(p) {
+        let most: u64 = p.idle_tx_timeout_ns()
+        c.stage = .Idle
+        c.release_empty()
+        c.due_ns = now + if most > 0 { std.num.min(PG_IDLE_NS, most) } else { PG_IDLE_NS }
+        c.idle_from = now
+        return
+    }
     if next == c.stage && c.due_ns > 0 { return }
     c.stage = next
+    if next is .Idle | .Turn { c.release_empty() }
     if next == .Turn {
         c.due_ns = c.wait_until
         return
@@ -147,6 +186,20 @@ pub fn Conn.rest(mut c: Conn, now: u64) {
         .Handshake | .Head => HEAD_NS
         .Body => BODY_NS + (match c.asked { .Some(r) => r.body_len, .None => 0 }) * BODY_BYTE_NS
     })
+}
+
+/// Gives back the buffers of a connection that waits. Thousands may, and each held up to 64 KB, over TLS several times that.
+priv fn Conn.release_empty(mut c: Conn) needs { std.sys.Net } {
+    if c.rx.len() == 0 && c.rx.cap() > 0 { c.rx = std.bytes.Bytes.new() }
+    let sock: Sock = std.mem.replace(mut c.sock, .Gone)
+    match move sock {
+        .Secure(s) => {
+            let str: tls.io.Stream = move s
+            str.release_empty()
+            c.set(.Secure(move str))
+        }
+        other => c.set(move other),
+    }
 }
 
 /// Whether `rx` holds a whole head, or too much to be one.

@@ -19,10 +19,6 @@ concurrency:
 env:
   # Tests that take a few seconds pass the default limit of 30 on a slow machine.
   BLOOD_TEST_TIMEOUT_MS: 120000
-  # The version that `toolchain` in workspace.blood names.
-  BLOOD: "0.0.19"
-  # The commit of that tag, for building the Windows compiler from source.
-  BLOOD_COMMIT: 2d107f137191b2c89b36998034017627a48fbf34
 
 jobs:
   # Finds the systems that a pull request still has to be checked on. The other jobs are skipped, which counts as success:
@@ -49,6 +45,8 @@ jobs:
         env:
           PR: ${{ github.event.pull_request.number }}
         run: echo "lane=$((PR % 4))" | tee -a "$GITHUB_OUTPUT"
+      - name: Test the report of the unit tests
+        run: python3 tests/ci/test_receipt.py
       - id: files
         run: |
           code=true
@@ -117,7 +115,7 @@ jobs:
       group: ci-macos-${{ github.event_name == 'pull_request' && needs.changes.outputs.lane || github.event_name == 'push' && github.ref || github.run_id }}
       queue: ${{ github.event_name == 'pull_request' && 'max' || 'single' }}
     runs-on: macos-15
-    timeout-minutes: 50
+    timeout-minutes: 75
     steps:
       # Only a few macOS machines run at once. A pull request that was merged while it waited for one is tested on main.
       - id: merged
@@ -137,44 +135,10 @@ jobs:
           driver: libadbc_driver_iceblood.dylib
           green: ${{ needs.changes.outputs.key && format('green-macos-{0}', needs.changes.outputs.key) }}
 
-  # Blood has no download for Windows yet, so the compiler is built from its source: here down to LLVM's
-  # language, and on Windows from there. That happens once for each version, then it comes from the cache.
-  windows-compiler:
-    name: Windows compiler
-    needs: changes
-    if: needs.changes.outputs.windows == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: built
-        with:
-          path: blood-windows
-          key: blood-windows-${{ env.BLOOD }}
-          enableCrossOsArchive: true
-          lookup-only: true
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.built.outputs.cache-hit != 'true'
-      - uses: ./.github/actions/blood
-        if: steps.built.outputs.cache-hit != 'true'
-      - name: Compile Blood for Windows
-        if: steps.built.outputs.cache-hit != 'true'
-        run: |
-          git clone -q --depth 1 --branch "v$BLOOD" https://github.com/anomalyco/blood source
-          test "$(git -C source rev-parse HEAD)" = "$BLOOD_COMMIT"
-          sh source/tools/stage-bootstrap-ws.sh "$PWD/workspace"
-          cd workspace
-          ~/.blood/bin/blood build blood.drive.main --emit ir --target x86_64-pc-windows-msvc -o ../ir
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.built.outputs.cache-hit != 'true'
-        with:
-          name: blood-windows-ir
-          path: ir
-          retention-days: 1
-
   windows:
     name: Windows
-    needs: [changes, windows-compiler]
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
     concurrency:
       group: ci-windows-${{ github.event_name == 'push' && github.ref || github.run_id }}
     runs-on: windows-2025
@@ -183,63 +147,7 @@ jobs:
       - name: Keep line endings
         run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Find Microsoft's linker libraries
-        run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" |
-            Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir)=' } >> $env:GITHUB_ENV
-          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: compiler
-        with:
-          path: blood-windows
-          key: blood-windows-${{ env.BLOOD }}
-          enableCrossOsArchive: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: steps.compiler.outputs.cache-hit != 'true'
-        with:
-          name: blood-windows-ir
-          path: ir
-      # What the bootstrap.ps1 beside the files does, on every core.
-      - name: Build Blood
-        if: steps.compiler.outputs.cache-hit != 'true'
-        run: |
-          $manifest = Get-Content ir\MANIFEST.txt
-          $flags = -split (($manifest -like 'cflags: *')[0].Substring(8))
-          Push-Location ir
-          $manifest | Select-String '^(\d{4}-\S+\.ll) ' | ForEach-Object { $_.Matches[0].Groups[1].Value } |
-            ForEach-Object -ThrottleLimit ([Environment]::ProcessorCount) -Parallel {
-              & clang -c @using:flags $_ -o "$_.obj"
-              if ($LASTEXITCODE) { throw "can't compile $_" }
-            }
-          Get-ChildItem *.obj -Name | Set-Content objects.rsp
-          New-Item -ItemType Directory ..\blood-windows | Out-Null
-          lld-link /NOLOGO /Brepro /SUBSYSTEM:CONSOLE /STACK:8388608 /NODEFAULTLIB:libcmt /OPT:REF /OPT:SAFEICF `
-            /OUT:..\blood-windows\blood.exe '@objects.rsp' kernel32.lib synchronization.lib bcrypt.lib ws2_32.lib `
-            legacy_stdio_definitions.lib msvcrt.lib ucrt.lib vcruntime.lib
-          if ($LASTEXITCODE) { throw "can't link Blood" }
-          Pop-Location
-          Remove-Item -Recurse ir
-          git clone -q --depth 1 --branch "v$env:BLOOD" https://github.com/anomalyco/blood source
-          if ((git -C source rev-parse HEAD) -ne $env:BLOOD_COMMIT) { throw "v$env:BLOOD is not the pinned commit" }
-          Push-Location source
-          ..\blood-windows\blood.exe build --std-store ..\blood-windows\std-store
-          if ($LASTEXITCODE) { throw "can't build Blood's standard library" }
-          Pop-Location
-          Remove-Item -Recurse -Force source
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.compiler.outputs.cache-hit != 'true'
-        with:
-          path: blood-windows
-          key: blood-windows-${{ env.BLOOD }}
-          enableCrossOsArchive: true
-      - name: Use Blood
-        run: |
-          "$PWD\blood-windows" >> $env:GITHUB_PATH
-          "BLOOD_STD_STORE=$PWD\blood-windows\std-store" >> $env:GITHUB_ENV
-          & blood-windows\blood.exe --version
-          & blood-windows\blood.exe pkg fetch
-          if ($LASTEXITCODE) { throw "can't fetch the packages in package.lock" }
+      - uses: ./.github/actions/blood
       - uses: ./.github/actions/check
         with:
           platform: windows-x86_64

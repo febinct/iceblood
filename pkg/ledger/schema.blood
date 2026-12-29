@@ -23,6 +23,8 @@ pub struct NewColumn {
     pub doc: str = "",
     /// How many elements its lists have, or 0 where any number will do.
     pub length: i64 = 0,
+    /// The same for the lists in those, from the outside in. Empty if any number will do in all.
+    pub inner_lengths: Vec<i64> = [],
     /// The collation of each part of its type, in the order of [[tabular.Field.nested]] and empty where there is none. Empty if no part has one.
     pub collations: Vec<str> = [],
     /// The same for the types that parts were declared as and Iceberg doesn't have. See [[tabular.Field.declared]].
@@ -58,7 +60,7 @@ pub struct NewTable {
 
 /// `s` as metadata has it, taking ids from `next`. As Iceberg does, all fields of a struct get theirs before
 /// anything inside them.
-fn Shape.json(s: Shape, mut next: i32) -> str {
+pub fn Shape.json(s: Shape, mut next: i32) -> str {
     match s {
         .One { name } => quoted(name),
         .List { item } => {
@@ -85,7 +87,7 @@ priv fn take_id(mut next: i32) -> i32 {
 }
 
 /// Column `c` as a schema has it.
-fn column_json(c: NewColumn, id: i32, mut next: i32) -> str {
+priv fn column_json(c: NewColumn, id: i32, mut next: i32) -> str {
     let more: str = ""
     if c.initial.len() > 0 { more = "$more,\"initial-default\":${c.initial}" }
     if c.write.len() > 0 && c.typ is .One { .. } { more = "$more,\"write-default\":${c.write}" }
@@ -94,7 +96,7 @@ fn column_json(c: NewColumn, id: i32, mut next: i32) -> str {
 }
 
 /// Schema `id` with the columns `cs`, whose field ids come after `last`, and the highest id in it.
-fn new_schema(cs: Vec<NewColumn>, id: i64, last: i32) -> (str, i32) {
+priv fn new_schema(cs: Vec<NewColumn>, id: i64, last: i32) -> (str, i32) {
     let next: i32 = last + cs.len().to_i32() + 1
     let out: Vec<str> = []
     for i in 0..cs.len() { out.push(column_json(cs[i], last + i.to_i32() + 1, mut next)) }
@@ -112,18 +114,19 @@ pub fn field_of(s: Shape) -> tabular.Field fails { LedgerError } {
 /// The properties that say how long lists are in those of `cs` that care, with ids as [[new_schema]] gives them.
 priv fn length_props(cs: Vec<NewColumn>, last: i32) -> Vec<(str, str)> { [length_prop(last + i.to_i32() + 1, cs[i].length) for i in 0..cs.len() if cs[i].length > 0] }
 
-/// The properties that say which collation, which declared type and which default in SQL `cs` and what is inside them have, with ids as [[new_schema]] gives
+/// The properties that say which collation, which declared type, which default in SQL and which length of lists in lists `cs` and what is inside them have, with ids as [[new_schema]] gives
 /// them.
-fn mark_props(cs: Vec<NewColumn>, last: i32) -> Vec<(str, str)> fails { std.json.Bad } {
+priv fn mark_props(cs: Vec<NewColumn>, last: i32) -> Vec<(str, str)> fails { std.json.Bad } {
     let out: Vec<(str, str)> = []
     for i in 0..cs.len() { if cs[i].preset.len() > 0 { out.push(preset_prop(last + i.to_i32() + 1, cs[i].preset)) } }
-    if !cs.any(|c: NewColumn| -> bool { c.collations.len() + c.declared.len() > 0 }) { return out }
+    if !cs.any(|c: NewColumn| -> bool { c.collations.len() + c.declared.len() + c.inner_lengths.len() > 0 }) { return out }
     let (schema, _) = new_schema(cs, 0, last)
     let fields: Vec<tabular.Field> = tabular.parse_fields(std.json.Cursor.new(std.bytes.of_str(schema)))?
     for i in 0..cs.len() {
         let id: i32 = last + i.to_i32() + 1
         for f in fields {
             if f.id != id { continue }
+            for k in 0..cs[i].inner_lengths.len() { if cs[i].inner_lengths[k] > 0 && k + 1 < f.nested.len() { out.push(length_prop(f.nested[k + 1].id, cs[i].inner_lengths[k])) } }
             for k in 0..std.num.max(cs[i].collations.len(), cs[i].declared.len()) {
                 let own: i32 = if k == 0 { id } else if k < f.nested.len() { f.nested[k].id } else { continue }
                 if k < cs[i].declared.len() && cs[i].declared[k].len() > 0 {
@@ -150,7 +153,7 @@ priv fn default_props(cs: Vec<NewColumn>, last: i32) -> Vec<(str, str)> fails { 
 }
 
 /// `value` of type `typ` with the ids of fields for their names, as Iceberg writes values of structs. Fields that it leaves out are null.
-fn by_ids(typ: str, value: str) -> str fails { std.json.Bad } {
+priv fn by_ids(typ: str, value: str) -> str fails { std.json.Bad } {
     if !typ.starts_with("{") || value == "null" { return value.clone() }
     let t: Doc = Doc.parse(typ)?
     match t.text("type") ?? "" {
@@ -179,7 +182,7 @@ priv fn all_by_ids(typ: str, values: str) -> str fails { std.json.Bad } {
 }
 
 /// `t.props`, and the lengths of lists, the collations, the declared types and the defaults of lists and structs in columns whose ids come after `last`.
-fn props_of(t: NewTable, last: i32) -> Vec<(str, str)> fails { std.json.Bad } {
+priv fn props_of(t: NewTable, last: i32) -> Vec<(str, str)> fails { std.json.Bad } {
     let out: Vec<(str, str)> = [(k.clone(), v.clone()) for (k, v) in t.props]
     out.append_cloned(length_props(t.columns, last))
     out.append_cloned(mark_props(t.columns, last)?)
@@ -190,7 +193,7 @@ fn props_of(t: NewTable, last: i32) -> Vec<(str, str)> fails { std.json.Bad } {
 }
 
 /// The usual name of a partition field, as Iceberg's own writers give it.
-fn part_name(p: NewPart) -> str {
+priv fn part_name(p: NewPart) -> str {
     if p.name.len() > 0 { return p.name.clone() }
     match p.transform {
         .Identity | .Unknown => p.column.clone(),
@@ -203,7 +206,7 @@ fn part_name(p: NewPart) -> str {
 
 /// A partition field that a table has or had.
 @derive(Eq, Show)
-struct OldPart {
+pub struct OldPart {
     source: i32,
     transform: str,
     id: i32,
@@ -211,7 +214,7 @@ struct OldPart {
 }
 
 /// Partition spec `id` over `fields`, with field ids from `next`, except that fields a spec had before keep theirs.
-fn spec_json(ps: Vec<NewPart>, fields: Vec<tabular.Field>, id: i64, mut next: i32, old: Vec<OldPart> = []) -> str fails { LedgerError } {
+priv fn spec_json(ps: Vec<NewPart>, fields: Vec<tabular.Field>, id: i64, mut next: i32, old: Vec<OldPart> = []) -> str fails { LedgerError } {
     let out: Vec<str> = []
     let seen: Vec<str> = []
     for p in ps {
@@ -242,7 +245,7 @@ fn spec_json(ps: Vec<NewPart>, fields: Vec<tabular.Field>, id: i64, mut next: i3
 /// Whether another field of column `source` has or had the name `n`.
 priv fn is_taken(old: Vec<OldPart>, id: i32, source: i32, n: str) -> bool { old.any(|x: OldPart| x.id != id && x.source == source && std.text.lower(x.name) == std.text.lower(n)) }
 
-fn find_field(fields: Vec<tabular.Field>, name: str) -> tabular.Field fails { LedgerError } {
+priv fn find_field(fields: Vec<tabular.Field>, name: str) -> tabular.Field fails { LedgerError } {
     for f in fields { if f.name == name { return f.clone() } }
     let low: str = std.text.lower(name)
     for f in fields { if std.text.lower(f.name) == low { return f.clone() } }
@@ -250,7 +253,7 @@ fn find_field(fields: Vec<tabular.Field>, name: str) -> tabular.Field fails { Le
 }
 
 /// Metadata of a table without data.
-priv fn first_metadata(t: NewTable, location: str, uuid: str, now: i64) -> str fails { LedgerError } {
+pub fn first_metadata(t: NewTable, location: str, uuid: str, now: i64) -> str fails { LedgerError } {
     let (schema, last) = new_schema(t.columns, 0, 0)
     let start: str = "{\"format-version\":${t.version},\"table-uuid\":\"$uuid\",\"location\":${quoted(location)},\"last-sequence-number\":0,\"last-updated-ms\":$now,\"last-column-id\":$last,\"current-schema-id\":0,\"schemas\":[$schema]"
     let fields: Vec<tabular.Field> = tabular.parse_fields(std.json.Cursor.new(std.bytes.of_str(schema))) catch { _ => fail bad_metadata(location) }
@@ -274,6 +277,7 @@ pub fn new_folder(t: NewTable, dir: str) -> Open needs { objstore.Host, std.sys.
 /// Makes a table in the catalog. With `staged` it comes to be only with its first commit, which needs it to
 /// be [[Need.New]]. A catalog that can't do that makes it at once, empty.
 pub fn new_named(t: NewTable, staged: bool, mut cat: catalog.Catalog, pool: objstore.Pool) -> Open needs { objstore.Host, std.sys.Fs } fails { LedgerError } requires t.name.len() > 1 {
+    if cat.keeps_places(t.name) { return new_placed(t, mut cat, pool)? }
     // The ids here are only for telling columns apart: the catalog gives its own.
     let text: str = first_metadata(t, "s3://x/y", "0-0", 0)?
     let draft: Doc = Doc.parse(text) catch { _ => fail bad_metadata(std.text.join(t.name, ".")) }
@@ -295,7 +299,7 @@ pub fn new_named(t: NewTable, staged: bool, mut cat: catalog.Catalog, pool: objs
 }
 
 /// Everything that makes the table `d`, which a catalog has drafted but not kept.
-priv fn coming(d: Doc) -> Vec<Update> fails { std.json.Bad } {
+pub fn coming(d: Doc) -> Vec<Update> fails { std.json.Bad } {
     let out: Vec<Update> = []
     if d.text("table-uuid") is .Some(u) { out.push(.SetUuid { uuid: u }) }
     out.push(.Upgrade { version: d.long("format-version") ?? 2 })
@@ -369,6 +373,11 @@ priv fn replacement(o: Open, t: NewTable) -> Vec<Update> fails { LedgerError, st
     for x in o.table.lookups { gone.push("${iceberg.LOOKUP_KEY}${x.name}") }
     // Triggers belong to the old table, as DuckDB drops them with it.
     for tr in o.table.triggers { gone.push(trigger_key(tr.name)) }
+    // External source properties belong to the old table definition and must not leak into a replacement.
+    let old_props: Doc = o.doc.object("properties")?
+    for (k, _) in old_props.items {
+        if k.starts_with(iceberg.EXTERNAL_KEY) && !props.any(|p: (str, str)| -> bool { p.0 == k }) { gone.push(k.clone()) }
+    }
     if gone.len() > 0 { out.push(.RemoveProps { keys: move gone }) }
     if props.len() > 0 { out.push(.SetProps { items: move props }) }
     out
@@ -380,14 +389,14 @@ priv fn is_unsorted(order: str) -> bool fails { std.json.Bad } {
 }
 
 /// One more than the highest `id` in the list under `key`.
-fn next_id(d: Doc, key: str, id: str) -> i64 fails { std.json.Bad } {
+priv fn next_id(d: Doc, key: str, id: str) -> i64 fails { std.json.Bad } {
     let most: i64 = -1
     for s in d.list(key)? { most = std.num.max(most, Doc.parse(s)?.long(id) ?? 0) }
     most + 1
 }
 
 /// The spec for `ps` with its id, and whether the table has it already.
-fn pick_spec(d: Doc, ps: Vec<NewPart>, fields: Vec<tabular.Field>) -> ((str, i64), bool) fails { LedgerError, std.json.Bad } {
+priv fn pick_spec(d: Doc, ps: Vec<NewPart>, fields: Vec<tabular.Field>) -> ((str, i64), bool) fails { LedgerError, std.json.Bad } {
     let old: Vec<OldPart> = []
     let had: Vec<(str, i64)> = []
     for s in d.list("partition-specs")? {

@@ -6,6 +6,8 @@ namespace engine
 priv struct PlanningText {
     priv lines: Vec<str> = [],
     priv reply: bool = false,
+    /// An earlier rewrite may have changed the row numbers of a chained positional join.
+    priv changed: bool = false,
     priv at: u64 = 0,
     priv issue: str = "result schema",
     priv active: Vec<(u64, Vec<u64>)> = [],
@@ -49,7 +51,9 @@ priv fn planning_field(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type, pr
     }
     let line = planning_line(mut w)?
     if !line.starts_with(prefix) { return .None }
-    (try planning_value(s, ids, t, line[prefix.len()..].clone())).ok()
+    let value = (try planning_value(s, ids, t, line[prefix.len()..].clone())).ok()?
+    if !w.changed && value != x { w.changed = true }
+    .Some(move value)
 }
 
 priv fn planning_predicates(s: Statement, ids: Vec<u64>, all: Vec<exec.Ex>, mut w: PlanningText) -> Option<Vec<exec.Ex>> {
@@ -146,11 +150,12 @@ priv fn planning_join(s: Statement, left: Vec<u64>, right: Vec<u64>, join: JoinI
     let ids = left.clone()
     ids.append_copy(right)
     if ids.len() > 4096 { return .None }
+    let changed = w.changed
     let on = planning_predicates(s, ids, join.on, mut w)?
-    planning_checked_join(s, left, right, join, move on)
+    planning_checked_join(s, left, right, join, move on, changed)
 }
 
-priv fn planning_checked_join(s: Statement, left: Vec<u64>, right: Vec<u64>, join: JoinInfo, move on: Vec<exec.Ex>) -> Option<JoinInfo> {
+priv fn planning_checked_join(s: Statement, left: Vec<u64>, right: Vec<u64>, join: JoinInfo, move on: Vec<exec.Ex>, changed_inputs: bool = false) -> Option<JoinInfo> {
     if join.kind == .Mark && (left.len() >= 4096 || planning_column(s, join.mark)? != .Bool) { return .None }
     if join.null_aware && !planning_membership(on, left, right) { return .None }
     if join.nearest {
@@ -161,7 +166,9 @@ priv fn planning_checked_join(s: Statement, left: Vec<u64>, right: Vec<u64>, joi
             if e.op is .Less | .LessEq && !is_word(e.args[0].typ) { return .None }
         }
     }
-    .Some(JoinInfo { on: move on, ..join.clone() })
+    // Only the original equality on gap-free row numbers justifies positional count and LIMIT rewrites.
+    let positional = join.positional && !changed_inputs && on == join.on
+    .Some(JoinInfo { on: move on, positional, ..join.clone() })
 }
 
 priv fn planning_flag(value: bool) -> str { if value { "1" } else { "0" } }

@@ -34,7 +34,7 @@ priv fn macro_named(name: str) -> Option<Macro> {
         "map_contains" => macro_of(["m", "k"], "list_contains(map_keys(m), k)"),
         "map_contains_value" => macro_of(["m", "v"], "list_contains(map_values(m), v)"),
         "map_contains_entry" => macro_of(["m", "k", "v"], "case when map_contains(m, k) then m[k] is not distinct from v when m is not null then false end"),
-        "list_cross_product" if name != list => macro_of(["a", "b"], "case when array_inner_product(a::double[3], b::double[3]) is not null then [(a::double[3])[2] * (b::double[3])[3] - (a::double[3])[3] * (b::double[3])[2], (a::double[3])[3] * (b::double[3])[1] - (a::double[3])[1] * (b::double[3])[3], (a::double[3])[1] * (b::double[3])[2] - (a::double[3])[2] * (b::double[3])[1]] end"),
+        "list_cross_product" if name != list => macro_of(["a", "b"], "case when array_inner_product(a::double[3], b::double[3]) is not null then array_value((a::double[3])[2] * (b::double[3])[3] - (a::double[3])[3] * (b::double[3])[2], (a::double[3])[3] * (b::double[3])[1] - (a::double[3])[1] * (b::double[3])[3], (a::double[3])[1] * (b::double[3])[2] - (a::double[3])[2] * (b::double[3])[1]) end"),
         "list_bit_and" => macro_of(["l"], "list_reduce(l, lambda a, y: coalesce(a & y, a, y), null)"),
         "list_bit_or" => macro_of(["l"], "list_reduce(l, lambda a, y: coalesce(a | y, a, y), null)"),
         "list_bit_xor" => macro_of(["l"], "list_reduce(l, lambda a, y: coalesce(xor(a, y), a, y), null)"),
@@ -51,20 +51,33 @@ priv fn macro_named(name: str) -> Option<Macro> {
     }
 }
 
+priv fn spread_named(name: str) -> Option<exec.SpreadKind> {
+    match name {
+        "var_pop" => .Some(.VarPop),
+        "var_samp" => .Some(.VarSamp),
+        "stddev_pop" => .Some(.StddevPop),
+        "stddev_samp" => .Some(.StddevSamp),
+        "sem" => .Some(.Sem),
+        "skewness" => .Some(.Skewness),
+        "kurtosis" => .Some(.Kurtosis),
+        "kurtosis_pop" => .Some(.KurtosisPop),
+        "close_sum" => .Some(.CloseSum),
+        "close_avg" => .Some(.CloseAvg),
+        _ => .None,
+    }
+}
+
 /// Binds `list_stddev_samp(l)` and the other statistics of a list of numbers. `.None` if `c` is another function.
 priv fn spread_call(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> Option<exec.Ex> fails { exec.Error } {
-    let which: Option<i64> = .None
-    if c.name.starts_with("list_") || c.name.starts_with("array_") {
-        for i in 0..exec.SPREADS.len() { if c.name.ends_with("_${exec.SPREADS[i]}") && c.name.len() <= exec.SPREADS[i].len() + 6 { which = .Some(i.to_i64()) } }
-    }
-    let .Some(v) = which else { return .None }
+    let start: u64 = if c.name.starts_with("list_") { 5 } else if c.name.starts_with("array_") { 6 } else { return .None }
+    let .Some(k) = spread_named(c.name[start..]) else { return .None }
     if args.len() != 1 { fail at_error(c.at, "${c.name} doesn't take ${args.len()} arguments") }
     if args[0].typ == .Null { return .Some(exec.Ex.null(.Double)) }
     let _ = a_list(b, args[0], c)?
     let item: exec.Type = element_type(mut b, args[0])?
     if item == .Null { return .Some(exec.Ex.null(.Double)) }
     if !item.is_number() { fail at_error(c.at, "${c.name} takes a list of numbers, not a ${type_text(b, args[0].typ)}") }
-    .Some(exec.Ex { op: .Call(.Spread), typ: .Double, args: args.clone(), v: v })
+    .Some(exec.Ex { op: .Call(.Spread(k)), typ: .Double, args: args.clone() })
 }
 
 /// Binds the expression `body`, in which the names `params` stand for `args`.
@@ -78,6 +91,7 @@ priv fn in_sql(mut b: Binder, params: Vec<str>, args: Vec<exec.Ex>, body: str) -
         given.push(Parameter { name: params[i].clone(), number: 0, typ: x.typ, means: [move x] })
     }
     let before: Vec<Parameter> = std.mem.replace(mut b.given, move given)
+    let prev_frame: u64 = std.mem.replace<u64>(mut b.lambda_frame, 0)
     // Its own texts are compared as they are.
     let dress: exec.Type = std.mem.replace<exec.Type>(mut b.dress, .Text)
     // Nothing in it is a key of the query's grouping sets, whatever it looks like.
@@ -85,6 +99,7 @@ priv fn in_sql(mut b: Binder, params: Vec<str>, args: Vec<exec.Ex>, body: str) -
     let asking: Vec<(sql.Expr, exec.Ex)> = if top is .Some(k) { std.mem.replace(mut b.calls[k].asking, []) } else { [] }
     let x: Result<exec.Ex, exec.Error> = try bind_expr(mut b, spelled(body)?)
     if top is .Some(k) { b.calls[k].asking = move asking }
+    b.lambda_frame = prev_frame
     b.given = move before
     b.dress = dress
     around(o, x?)
@@ -100,6 +115,12 @@ priv fn macro_call(mut b: Binder, c: sql.Call, m: Macro) -> exec.Ex fails { exec
     if args.len() == 1 && list_total(mut b, c.name, args[0])? is .Some(e) { return e }
     if c.name is "list_avg" | "array_avg" && list_mean(mut b, args[0])? is .Some(e) { return e }
     for i in args.len()..m.params.len() { args.push(bind_expr(mut b, spelled(m.defaults[i - least])?)?) }
+    if c.name is "list_resize" | "array_resize" && args.len() == 3 && args[0].typ is .Nested(k) && b.shapes[k.to_u64()][0].form == .List && args[2].typ != .Null {
+        let item: exec.Type = element_type(mut b, args[0])?
+        if item != .Null && args[2].typ != item && has_enums(b, item) {
+            args[2] = become(mut b, args[2], exec.part_at(b.shapes[k.to_u64()], 1))?
+        }
+    }
     if c.name is "list_to_string" | "list_string_agg" | "array_to_string" | "array_string_agg" {
         if args[1].column_list().len() > 0 { fail at_error(c.at, "${c.name} takes a constant text to put between") }
         if known_joined(mut b, c, args[0], args[1])? is .Some(e) { return e }
@@ -108,17 +129,24 @@ priv fn macro_call(mut b: Binder, c: sql.Call, m: Macro) -> exec.Ex fails { exec
             return call_of(.JoinItems, .Text, [in_sql(mut b, ["l"], [args[0].clone()], "l::text[]")?, by])
         }
     }
+    if c.name == "array_cross_product" && args.len() == 2 && args.any(|a: exec.Ex| -> bool { is_float_list(b, a.typ) }) && args.all(|a: exec.Ex| -> bool { is_float_list(b, a.typ) || a.typ == .Null }) {
+        return in_sql(mut b, m.params, args, "case when array_inner_product(a::float[3], b::float[3]) is not null then array_value((a::float[3])[2] * (b::float[3])[3] - (a::float[3])[3] * (b::float[3])[2], (a::float[3])[3] * (b::float[3])[1] - (a::float[3])[1] * (b::float[3])[3], (a::float[3])[1] * (b::float[3])[2] - (a::float[3])[2] * (b::float[3])[1]) end")?
+    }
     in_sql(mut b, m.params, args, m.body)?
 }
 
 /// `list_sum`, `list_min` and `list_max` of `l`. A sum has the type that `sum` gives. `.None` for other functions, and for
 /// elements that aren't numbers, times or text.
 priv fn list_total(mut b: Binder, name: str, l: exec.Ex) -> Option<exec.Ex> fails { exec.Error } {
-    let which: i64 = if name is "list_sum" | "array_sum" { exec.FOLD_SUM } else if name is "list_min" | "array_min" { exec.FOLD_LEAST } else if name is "list_max" | "array_max" { exec.FOLD_MOST } else { 0 }
+    let which: i64 = if name is "list_sum" | "array_sum" { exec.FOLD_SUM } else if name is "list_min" | "array_min" { exec.FOLD_LEAST } else if name is "list_max" | "array_max" { exec.FOLD_MOST } else if name is "list_product" | "array_product" { exec.FOLD_PRODUCT } else { 0 }
     if which == 0 || !(l.typ is .Nested(k) && b.shapes[k.to_u64()][0].form == .List) { return .None }
-    if which != exec.FOLD_SUM && compares_text(b, l.typ) { return .Some(in_sql(mut b, ["l"], [l.clone()], "list_sort(l, '${if which == exec.FOLD_LEAST { "ASC" } else { "DESC" }}', 'NULLS LAST')[1]")?) }
+    if which is exec.FOLD_LEAST | exec.FOLD_MOST && compares_text(b, l.typ) { return .Some(in_sql(mut b, ["l"], [l.clone()], "list_sort(l, '${if which == exec.FOLD_LEAST { "ASC" } else { "DESC" }}', 'NULLS LAST')[1]")?) }
     let item: exec.Type = element_type(mut b, l)?
     let body: str = if which == exec.FOLD_LEAST { "list_reduce(l, lambda a, y: least(a, y), null)" } else { "list_reduce(l, lambda a, y: greatest(a, y), null)" }
+    if which == exec.FOLD_PRODUCT {
+        if !(item.is_whole() || item.is_real()) { return .None }
+        body = "list_reduce(l, lambda a, y: coalesce(a * y, a, y::double), null::double)"
+    }
     if which == exec.FOLD_SUM {
         let to: str = if item is .Decimal { scale, .. } { "decimal(38, $scale)" } else if item.is_real() { "double" } else if item == .Bignum { "bignum" } else if item.is_whole() || item is .Bool | .Vast { "hugeint" } else { return .None }
         body = "list_reduce(l, lambda a, y: coalesce(a + y::$to, a, y::$to), null::$to)"
@@ -187,7 +215,7 @@ priv fn list_aggregate(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error
     to.args = [c.args[0].clone()]
     for a in c.args[2..c.args.len()] { to.args.push(a.clone()) }
     let known: bool = macro_named(to.name) is .Some(_) || list_statistic(to.name) is .Some(_)
-    for s in exec.SPREADS { known = known || s == kind }
+    known = known || spread_named(kind) is .Some(_)
     if !known { fail unsupported("$kind of a list") }
     bind_call(mut b, to)?
 }
@@ -211,7 +239,7 @@ priv fn sort_list(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fai
     }
     if args[0].typ == .Null { return exec.Ex.null(.Null) }
     let _ = a_list(b, args[0], c)?
-    let t: exec.Type = args[0].typ
+    let t: exec.Type = unfixed_outer_type(mut b, args[0].typ)
     if places {
         how |= exec.SORT_PLACES
         t = whole_type(mut b, list_parts(parts_for(b, .Int)?))
@@ -232,9 +260,52 @@ priv fn listed(mut b: Binder, c: sql.Call, f: exec.Func, args: Vec<exec.Ex>) -> 
     let t: exec.Type = all[0].typ
     if t == .Null { return exec.Ex.null(.Null) }
     let _ = a_list(b, all[0], c)?
-    if !two { return call_of(f, t, all) }
-    if f != .Common { return call_of(f, .Bool, all) }
+    if !two { return call_of(f, unfixed_outer_type(mut b, t), all) }
+    if f != .Common { return few_looked_for(mut b, f, all)? ?? call_of(f, .Bool, all) }
+    if few_in_common(mut b, all)? is .Some(x) { return x }
+    let out_t: exec.Type = unfixed_outer_type(mut b, t)
     // Nothing is in an unknown list.
-    let none: exec.Ex = exec.Ex { op: .Pack, typ: t }
-    choose([is_null(all[0]), exec.Ex.null(t), coalesce([call_of(f, t, all), move none])?])?
+    let none: exec.Ex = exec.Ex { op: .Pack, typ: out_t }
+    choose([is_null(all[0]), exec.Ex.null(out_t), coalesce([call_of(f, out_t, all), move none])?])?
+}
+
+/// With more elements than this, a list is gone through once for all of them.
+priv const MOST_LOOKED_FOR: u64 = 16
+
+/// `list_has_any(x, [1, 2])` and `list_has_all(x, [1, 2])` of a column as `list_contains(x, 1) OR list_contains(x, 2)`, or with `AND`:
+/// that looks at the numbers of the elements where the scan has them, and makes no list of a row. A NULL in the constant list counts for nothing.
+priv fn few_looked_for(mut b: Binder, f: exec.Func, all: Vec<exec.Ex>) -> Option<exec.Ex> fails { exec.Error } {
+    let at: u64 = if f == .HasAny && all[0].op != .Col { 1 } else { 0 }
+    let list: exec.Ex = all[at].clone()
+    let .Some(asked) = few_constants(mut b, list, all[1 - at])? else { return .None }
+    let out: Vec<exec.Ex> = []
+    for e in asked { out.push(holds_item(mut b, list, key_of(b, e))?) }
+    if f == .HasAll || out.len() == 1 { return .Some(exec.Ex.all(move out)) }
+    .Some(exec.Ex { op: .Or, typ: .Bool, args: move out })
+}
+
+/// `list_intersect(x, [1, 2])` of a column as the elements of `x` that are `IN (1, 2)`, each once, for the same reason.
+priv fn few_in_common(mut b: Binder, all: Vec<exec.Ex>) -> Option<exec.Ex> fails { exec.Error } {
+    let .Some(asked) = few_constants(mut b, all[0], all[1])? else { return .None }
+    let args: Vec<exec.Ex> = [all[0].clone()]
+    args.append_cloned(asked)
+    let names: Vec<str> = ["l"]
+    let given: str = ""
+    for i in 0..asked.len() {
+        names.push("x${i}")
+        given.push(if i == 0 { "x${i}" } else { ", x${i}" })
+    }
+    .Some(in_sql(mut b, names, args, "list_distinct(list_filter(l, lambda e: e in (${given})))")?)
+}
+
+/// The different elements of the constant list `known`, but for NULLs, if they are at least one and few, and `list` is a column of
+/// the same type.
+priv fn few_constants(mut b: Binder, list: exec.Ex, known: exec.Ex) -> Option<Vec<exec.Ex>> fails { exec.Error } {
+    if list.op != .Col || compares_text(b, list.typ) || compares_text(b, known.typ) { return .None }
+    let t: exec.Type = element_type(mut b, known)?
+    let items: Vec<exec.Ex> = if known.op == .Pack { known.args.clone() } else { known_elements(known, t, b.shapes) ?? return .None }
+    if t is .Nested(_) || items.any(|e: exec.Ex| -> bool { !(e.op is .Const | .Null) || e.typ != t && e.op == .Const }) { return .None }
+    let asked: Vec<exec.Ex> = []
+    for e in items { if e.op == .Const && !asked.contains(e) { asked.push(e.clone()) } }
+    if asked.len() == 0 || asked.len() > MOST_LOOKED_FOR { .None } else { .Some(move asked) }
 }

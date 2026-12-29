@@ -484,7 +484,7 @@ priv fn ask_for(mut l: Loop, p: Part) {
 
 /// Reads `plan`'s ranges of `url` into one buffer laid out as the plan says. If the URL is [[pinned]], an
 /// object of another version fails with `FAULT_CHANGED`.
-pub fn Loop.submit(mut l: Loop, id: u64, url: str, plan: ReadPlan) needs { std.sys.Dns } fails { StoreError } {
+pub fn Loop.submit(mut l: Loop, id: u64, url: str, plan: ReadPlan) needs { std.sys.Dns, std.sys.Clock } fails { StoreError } {
     let (at, tag) = split_pin(url)
     let g: u64 = add_group(mut l, id, at, plan.offs.len(), plan.total)?
     if tag.len() > 0 {
@@ -501,36 +501,36 @@ pub fn Loop.submit(mut l: Loop, id: u64, url: str, plan: ReadPlan) needs { std.s
 }
 
 /// Reads the whole object, which is `size` bytes long if that is known: then it can be [[is_brief]].
-pub fn Loop.submit_whole(mut l: Loop, id: u64, url: str, size: u64 = 0) needs { std.sys.Dns } fails { StoreError } {
+pub fn Loop.submit_whole(mut l: Loop, id: u64, url: str, size: u64 = 0) needs { std.sys.Dns, std.sys.Clock } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, 1, 0)?
     ask_for(mut l, Part { group: g, want: .Whole, off: 0, len: 0, at: 0, skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false, hint: size })
 }
 
 /// Asks for the object's length, delivered as eight little-endian bytes.
-pub fn Loop.submit_length(mut l: Loop, id: u64, url: str) needs { std.sys.Dns } fails { StoreError } {
+pub fn Loop.submit_length(mut l: Loop, id: u64, url: str) needs { std.sys.Dns, std.sys.Clock } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, 1, 8)?
     ask_for(mut l, Part { group: g, want: .Length, off: 0, len: 0, at: 0, skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
 }
 
 /// Asks for the object's last `n` bytes, or for all of a shorter one. They are delivered after its length,
 /// which takes eight little-endian bytes. Azure has no such ranges.
-pub fn Loop.submit_tail(mut l: Loop, id: u64, url: str, n: u64) needs { std.sys.Dns } fails { StoreError } {
+pub fn Loop.submit_tail(mut l: Loop, id: u64, url: str, n: u64) needs { std.sys.Dns, std.sys.Clock } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, 1, 8 + n)?
     ask_for(mut l, Part { group: g, want: .Tail, off: 0, len: n, at: 8, skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
 }
 
 /// Asks for the object's first `n` bytes, or for all of a shorter one, delivered after its length as by [[Loop.submit_tail]]. Of an
 /// object longer than `most` only the length is: the connection is closed at the headers, as that ends the transfer sooner than reading on.
-fn Loop.submit_front(mut l: Loop, id: u64, url: str, n: u64, most: u64) needs { std.sys.Dns } fails { StoreError } {
+pub fn Loop.submit_front(mut l: Loop, id: u64, url: str, n: u64, most: u64) needs { std.sys.Dns, std.sys.Clock } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, 1, 8 + n)?
     ask_for(mut l, Part { group: g, want: .Front, off: most, len: n, at: 8, skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
 }
 
 /// Sends `r`. Its answer's `status` is the HTTP status, or a fault if none came.
-pub fn Loop.submit_call(mut l: Loop, id: u64, r: Request) needs { std.sys.Dns } fails { StoreError } { let _ = submit_group(mut l, id, r)? }
+pub fn Loop.submit_call(mut l: Loop, id: u64, r: Request) needs { std.sys.Dns, std.sys.Clock } fails { StoreError } { let _ = submit_group(mut l, id, r)? }
 
 /// [[Loop.submit_call]], returning the call's group.
-priv fn submit_group(mut l: Loop, id: u64, r: Request) -> u64 needs { std.sys.Dns } fails { StoreError } {
+priv fn submit_group(mut l: Loop, id: u64, r: Request) -> u64 needs { std.sys.Dns, std.sys.Clock } fails { StoreError } {
     if r.act == .Call && !r.url.starts_with("http://") && !r.url.starts_with("https://") { fail .BadUrl { url: r.url.clone() } }
     if r.act is .Replace | .RemoveVersion && !valid_compare(store_of(store_name(r.url)), r.compare) {
         fail .BadUrl { url: r.url.clone() }
@@ -567,7 +567,7 @@ priv fn asking(target: str, r: Option<Request>) -> str {
     }
 }
 
-priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64, near: bool = false) -> u64 needs { std.sys.Dns } fails { StoreError } {
+priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64, near: bool = false) -> u64 needs { std.sys.Dns, std.sys.Clock } fails { StoreError } {
     let asked_ns: u64 = std.perf.now_ns()
     let grant: Option<u64> = grant_for(l, url)?
     let cfg: view StoreConfig = l.grants[grant ?? 0].cfg
@@ -578,14 +578,15 @@ priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64, near: 
     }
     if grant is .Some(_) && cfg.trouble.len() > 0 { fail .Credentials { what: cfg.trouble.clone() } }
     let own: str = http_url_in(url, cfg, rg)?
-    let http: str = if grant is .None { known_way(l, own) } else { own.clone() }
+    let bare: bool = may_follow(l, grant)
+    let http: str = if bare { known_way(l, own) } else { own.clone() }
     let a: Address = parse_address(http)?
     let target: str = a.target.clone()
     // What the user named may be anywhere.
     a.near = near || (grant is .Some(k) && l.grants[k].whose.len() == 0 && l.grants[k].cfg.endpoint.len() > 0)
     let host: u64 = server_for(mut l, move a)?
     let g = Group {
-        id: id, host: host, target: move target, url: if grant is .None { own } else { url.clone() }, object: url.clone(), left: parts, status: 0,
+        id: id, host: host, target: move target, url: if bare { own } else { url.clone() }, object: url.clone(), left: parts, status: 0,
         grant: grant, rg: move rg, moved: false, at: http, call: .None, lease: l.leased[grant ?? 0], asked_ns: asked_ns,
     }
     l.open += 1
@@ -603,7 +604,7 @@ priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64, near: 
     l.groups.len() - 1
 }
 
-priv fn server_for(mut l: Loop, move a: Address) -> u64 needs { std.sys.Dns } fails { StoreError } {
+priv fn server_for(mut l: Loop, move a: Address) -> u64 needs { std.sys.Dns, std.sys.Clock } fails { StoreError } {
     for i in 0..l.servers.len() {
         let b: view Address = l.servers[i].address
         if same_server(b, a) { return i }
@@ -649,7 +650,12 @@ pub fn Loop.next_within(mut l: Loop, most_ns: u64) -> Option<Fetched> needs { ob
     l.stats.receive_ns += later - woke
     if later >= l.check_ns { look_over(mut l, later) }
     end_lost(mut l)
-    if l.open == 0 { shelve_idle(mut l) }
+    if l.open == 0 {
+        shelve_idle(mut l)
+        // Nobody may drive the loop for a while.
+        tell_gate(mut l, later)
+        meet(mut l, later)
+    }
     l.left_ns = std.sys.Clock.now()
     l.done.try_pop()
 }
@@ -1073,6 +1079,7 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host, std.sys.Fs } f
     l.wall_ms = wall_ms()
     for k in 0..l.leases.len() { if l.leases[k].aws is .Some(_) { tend_aws(mut l, k, now)? } }
     tell_gate(mut l, now)
+    meet(mut l, now)
     borrow(mut l)
     let (tokens, token_ns): (u64, u64) = tokens_for(l, now)
     while l.later_at < l.later.len() && l.busy < l.window && tokens > 0 {
@@ -1164,7 +1171,7 @@ priv fn signer_of(l: Loop, g: Group) -> Option<Signer> {
 }
 
 /// Asks the catalog to sign `p`, which goes back to the queue once that is done.
-priv fn get_signed(mut l: Loop, p: Part, s: Signer) needs { std.sys.Dns } fails { StoreError } {
+priv fn get_signed(mut l: Loop, p: Part, s: Signer) needs { std.sys.Dns, std.sys.Clock } fails { StoreError } {
     let .Some(g) = l.groups[p.group] else { return }
     let (base, target): (str, str) = (base_of(l, g), g.target.clone())
     let verb: str = match g.call { .Some(r) => if r.act == .Call { r.method.clone() } else { r.act.verb(r.url) }, .None => verb_of(p) }
@@ -1590,6 +1597,8 @@ priv fn signed_by(mut l: Loop, g: Group, r: Plain) -> (str, str) needs { std.sys
     let now: std.time.Timestamp = std.sys.Clock.wall()
     if store == .S3 || store == .Web {
         let target: str = if r.query.len() > 0 { "${r.path}?${r.query}" } else { r.path.clone() }
+        // Where a redirect led, only what the same secret is for sees its token.
+        if is_web(l.grants[k].prefix) { return (target, if covers(l.grants[k].prefix, g.at) { web_heads(l.grants[k].cfg) } else { "" }) }
         if !may_show(l.grants[k], name) || l.grants[k].cfg.key.len() == 0 { return (target, "") }
         let range: str = ""
         for (hk, hv) in r.heads { if hk == "Range" { range = hv.clone() } }
@@ -2008,7 +2017,7 @@ priv fn digest_call(mut l: Loop, c: u64, head: Head) -> bool needs { objstore.Ho
 
 /// The whole of a gzipped body, or `.None` if it is damaged, cut off or longer than `most`. Not the streaming decoder's bounded
 /// calls, which return what fits and succeed.
-fn gunzipped(b: [u8], most: u64) -> Option<Vec<u8>> {
+priv fn gunzipped(b: [u8], most: u64) -> Option<Vec<u8>> {
     let out: Vec<u8> = []
     if (try std.compress.gzip.decompress_into(b, most, mut out)).is_ok() { .Some(move out) } else { .None }
 }
@@ -2115,7 +2124,7 @@ priv fn follow(mut l: Loop, c: u64, head: Head) -> bool needs { objstore.Host } 
 
 /// Moves group `i` to the region that came with the grant's keys. On an EC2 machine that is known only after
 /// the first requests were made up for the usual one.
-priv fn find_region(mut l: Loop, i: u64) needs { std.sys.Dns } {
+priv fn find_region(mut l: Loop, i: u64) needs { std.sys.Dns, std.sys.Clock } {
     let .Some(g) = l.groups[i] else { return }
     let .Some(k) = g.grant else { return }
     let cfg: StoreConfig = l.grants[k].cfg.clone()

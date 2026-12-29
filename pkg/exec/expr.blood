@@ -64,6 +64,9 @@ pub enum Type {
     Enum(u32)
     /// Text that is compared without some of what tells it apart: [[NO_CASE]], [[NO_ACCENTS]] and [[COMPOSED]].
     Collated(u32)
+    /// PostgreSQL object identifier types (`regclass` / `regtype`), kept as 64-bit integer OIDs.
+    RegClass
+    RegType
 }
 
 /// A scalar function of one or more arguments.
@@ -118,9 +121,10 @@ pub enum Func {
     FieldOf
     /// Whether a list has the element `args[1]`.
     Holds
-    /// The distance between two lists of doubles by the [[vector.Metric]] with code `v`. With one argument,
-    /// the distance that a scan gave as an integer: its bits, or [[scan.UNLIKE]], which fails the row.
-    Distance
+    /// The distance between two lists of doubles.
+    Distance(vector.Metric)
+    /// The distance that a scan gave as an integer: its bits, or [[scan.UNLIKE]], which fails the row.
+    ScannedDistance
     /// A map's keys or values as a list.
     KeysOf
     ValuesOf
@@ -149,8 +153,8 @@ pub enum Func {
     /// Whether two lists share an element, whether the first has all those of the second, and what they share.
     HasAny
     HasAll
-    /// A statistic of a list of numbers: which one is in `v`, see [[spread_of]].
-    Spread
+    /// A statistic of a list of numbers, see [[spread_of]].
+    Spread(SpreadKind)
     Common
     /// `args[0]`, a list, `args[1]` times over.
     RepeatList
@@ -284,7 +288,7 @@ pub enum Op {
     Call(Func)
 }
 
-@derive(Eq, Show)
+@derive(Show)
 pub struct Ex {
     pub op: Op,
     pub typ: Type,
@@ -295,8 +299,27 @@ pub struct Ex {
     pub s: str = "",
 }
 
+/// Written out, as the derived one allocates for the arguments on every call since Blood 0.0.24, and a filter of many conditions compares
+/// each with all before it. Every field has to be here, and what differs most often comes first.
+impl Eq for Ex {
+    fn eq(a: Ex, b: Ex) -> bool {
+        if a.v != b.v || a.w != b.w || a.args.len() != b.args.len() || a.op != b.op || a.typ != b.typ || a.s != b.s { return false }
+        for i in 0..a.args.len() { if a.args[i] != b.args[i] { return false } }
+        true
+    }
+}
+
+/// A physical operator that can run again with a different representation.
+@derive(Copy, Eq, Show)
+pub enum Retry {
+    WideKey
+    Quantile
+    TextId
+}
+
 @derive(Eq, Show)
 pub enum Error {
+    Retry(Retry)
     /// A mistake in the query, `at` bytes into it, or somewhere unknown.
     Query { at: Option<u64>, what: str }
     /// SQL the engine doesn't run yet.
@@ -402,6 +425,8 @@ pub fn Type.name(t: Type) -> str {
         .TimeTz => "TIME WITH TIME ZONE",
         .Enum(_) => "ENUM",
         .Collated(_) => "VARCHAR",
+        .RegClass => "REGCLASS",
+        .RegType => "REGTYPE",
     }
 }
 
@@ -487,7 +512,10 @@ pub fn Ex.fails_itself(e: Ex) -> bool {
         .Mod => e.args[1].op != .Const || e.args[1].v <= 0,
         .Cast => e.typ != .Text && e.args[0].typ != e.typ && !always_fits(e.args[0].typ, e.typ),
         .Call(f) => f.traits().fails,
-        _ => false,
+        // An empty list needs a starting value.
+        .FoldList => e.args.len() < 4,
+        .Col | .Const | .Null | .Param | .And | .Or | .Not | .Eq | .NotEq | .Less | .LessEq | .Same | .Div | .Concat | .IsNull | .Case
+        | .Coalesce | .Like | .In | .Rank | .Curve | .Bucket | .Pack | .Arg | .MapList | .Let | .Try => false,
     }
 }
 
@@ -579,7 +607,7 @@ priv fn Ex.add_conjuncts(e: Ex, mut out: Vec<Ex>, mut at: Map<u64, Vec<u64>>) {
 }
 
 /// A number that is the same for equal expressions, and rarely for others.
-fn Ex.mix(e: Ex) -> u64 {
+priv fn Ex.mix(e: Ex) -> u64 {
     let out: u64 = std.u64.wrapping_mul(e.v.to_u64() ^ std.u64.rotate_left(e.w.to_u64(), 17), 0x9E3779B97F4A7C15)
     for i in 0..e.s.len() { out = std.u64.wrapping_mul(out ^ e.s.byte(i).to_u64(), 0x100000001B3) }
     for a in e.args { out = std.u64.wrapping_mul(std.u64.rotate_left(out, 23) ^ a.mix(), 0x9E3779B97F4A7C15) }
@@ -594,10 +622,35 @@ priv fn disjuncts(e: Ex, mut out: Vec<Ex>) {
     out.push(e.clone())
 }
 
+/// A long series of inequalities against one integer column is one exclusion set. Keep other
+/// predicates separate: evaluating an expression just once could change its errors or random draws.
+priv fn exclusion_set(parts: Vec<Ex>) -> Option<Ex> {
+    let args: Vec<Ex> = []
+    let seen: Map<i64, bool> = Map.new()
+    for p in parts {
+        if p.op != .NotEq { return .None }
+        let k: u64 = if p.args[0].op == .Col { 0 } else { 1 }
+        let x: view Ex = p.args[k]
+        let n: view Ex = p.args[1 - k]
+        if x.op != .Col || x.typ != .Int || n.op != .Const || n.typ != .Int { return .None }
+        if args.len() == 0 { args.push(p.args[k].clone()) } else if args[0] != p.args[k] { return .None }
+        if !seen.contains(n.v) { seen.insert(n.v, true); args.push(p.args[1 - k].clone()) }
+    }
+    if args.len() < 3 { return .None }
+    .Some(Ex.not(Ex { op: .In, typ: .Bool, args: move args }))
+}
+
 /// Pulls what every branch of an OR requires out of it: `(a and b) or (a and c)` is `a and (b or c)`.
 pub fn factor(e: Ex) -> Ex {
     if e.op == .And {
         let parts: Vec<Ex> = []
+        if e.args.len() > FEW_CONDITIONS {
+            if exclusion_set(e.args) is .Some(excluded) { return excluded }
+            // Share one index across the whole list, including nested ORs that yield several terms.
+            let at: Map<u64, Vec<u64>> = Map.new()
+            for a in e.args { factor(a).add_conjuncts(mut parts, mut at) }
+            return Ex.all(move parts)
+        }
         for a in e.args { factor(a).conjuncts(mut parts) }
         return Ex.all(move parts)
     }

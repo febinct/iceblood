@@ -5,15 +5,17 @@ namespace engine
 /// Procedures that only read their table.
 priv const READERS: [str; 3] = ["ancestors_of", "maintenance_report", "create_changelog_view"]
 
-/// Fails if `s` would change something in a catalog that is for reading only.
-fn Lake.guard(l: Lake, s: sql.Statement) fails { Error } {
+/// Fails if `s` would change something in a catalog that is for reading only, or violates table access rules.
+pub fn Lake.guard(l: Lake, s: sql.Statement) needs { std.sys.Fs } fails { Error } {
+    check_write_access(l, s)?
     if l.rest.len() + l.mounts.len() == 0 { return }
     match s {
         .Query { .. } | .Explain { .. } | .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases | .ShowIndexes { .. } | .Keep { .. } | .AttachMemory { .. } | .Execute { .. } | .Begin { .. } | .Commit | .Rollback => {}
+        .DynamicName { .. } | .ExecuteImmediate { .. } => fail said("unresolved dynamic SQL statement"),
         // It writes files, not tables.
         .Copy { .. } | .Export { .. } => {}
         // Each of its statements is looked at by itself.
-        .Import { .. } | .Stepped { .. } | .CopyDatabase { .. } => {}
+        .Import { .. } | .Stepped { .. } | .CopyDatabase { .. } | .DoBlock { .. } => {}
         .CreateTable { make } => l.guard_table(make.name)?,
         .CreateSchema { name, .. } => l.guard_space(name)?,
         .Drop { kind, name, .. } => if kind == .Schema { l.guard_space(name)? } else { l.guard_table(name)? },
@@ -33,13 +35,22 @@ fn Lake.guard(l: Lake, s: sql.Statement) fails { Error } {
     }
 }
 
-fn Lake.guard_table(l: Lake, name: Vec<str>) fails { Error } {
-    if l.mounted(name) is .Some((k, _)) { fail l.only_read(k, name) }
+pub fn Lake.guard_table(l: Lake, name: Vec<str>) fails { Error } {
+    if l.mounted(name) is .Some((k, _)) {
+        if l.mounts[k].kind is .Files(.DuckLake) && !l.mounts[k].read_only { l.guard_turn()?; return }
+        fail l.only_read(k, name)
+    }
     if in_catalog(name, l) { l.rest[0].may_change(full_name(name, l)) catch { e => fail .Catalog { error: e.clone() } } }
 }
 
+/// Changes of a DuckLake catalog commit one by one, so that `ROLLBACK` couldn't take them back.
+priv fn Lake.guard_turn(l: Lake) fails { Error } { if l.in_turn() { fail .Unsupported { what: "changing a DuckLake catalog in a transaction: each statement commits by itself" } } }
+
 priv fn Lake.guard_space(l: Lake, space: Vec<str>) fails { Error } {
-    if l.mounted_space(space) is .Some((k, _)) { fail l.only_read(k, space) }
+    if l.mounted_space(space) is .Some((k, _)) {
+        if l.mounts[k].kind is .Files(.DuckLake) && !l.mounts[k].read_only { l.guard_turn()?; return }
+        fail l.only_read(k, space)
+    }
     if space_in_catalog(space, l) { l.rest[0].may_change_space(space) catch { e => fail .Catalog { error: e.clone() } } }
 }
 

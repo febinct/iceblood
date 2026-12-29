@@ -1,0 +1,1313 @@
+/// DuckDB single-file storage container, checksums, metadata block chains, and binary deserializer.
+///
+/// Format references: DuckDB `storage_info.hpp`, `checksum.cpp`, `binary_deserializer.cpp`, `checkpoint_manager.cpp`,
+/// `table_data_reader.cpp`, `row_group.cpp`, `column_data.cpp`, and `storage/serialization/*.json`.
+namespace ducklake
+
+priv const DUCK_HEADER_SIZE: u64 = 4096
+priv const DUCK_DB_HDR1: u64 = 4096
+priv const DUCK_DB_HDR2: u64 = 8192
+priv const DUCK_DATA_START: u64 = 12288
+priv const DUCK_INVALID_PTR: u64 = 0xffff_ffff_ffff_ffff
+priv const DUCK_END_FIELD: u16 = 0xffff
+
+// DuckDB LogicalTypeId values (`duckdb/common/types.hpp`).
+priv const DUCK_T_INVALID: u8 = 0
+priv const DUCK_T_SQLNULL: u8 = 1
+priv const DUCK_T_BOOL: u8 = 10
+priv const DUCK_T_TINYINT: u8 = 11
+priv const DUCK_T_SMALLINT: u8 = 12
+priv const DUCK_T_INTEGER: u8 = 13
+priv const DUCK_T_BIGINT: u8 = 14
+priv const DUCK_T_DATE: u8 = 15
+priv const DUCK_T_TIME: u8 = 16
+priv const DUCK_T_TIMESTAMP_S: u8 = 17
+priv const DUCK_T_TIMESTAMP_MS: u8 = 18
+priv const DUCK_T_TIMESTAMP: u8 = 19
+priv const DUCK_T_TIMESTAMP_NS: u8 = 20
+priv const DUCK_T_DECIMAL: u8 = 21
+priv const DUCK_T_FLOAT: u8 = 22
+priv const DUCK_T_DOUBLE: u8 = 23
+priv const DUCK_T_CHAR: u8 = 24
+priv const DUCK_T_VARCHAR: u8 = 25
+priv const DUCK_T_BLOB: u8 = 26
+priv const DUCK_T_INTERVAL: u8 = 27
+priv const DUCK_T_UTINYINT: u8 = 28
+priv const DUCK_T_USMALLINT: u8 = 29
+priv const DUCK_T_UINTEGER: u8 = 30
+priv const DUCK_T_UBIGINT: u8 = 31
+priv const DUCK_T_TIMESTAMPTZ: u8 = 32
+priv const DUCK_T_TIMESTAMPTZ_NS: u8 = 33
+priv const DUCK_T_TIMETZ: u8 = 34
+priv const DUCK_T_TIME_NS: u8 = 35
+priv const DUCK_T_BIT: u8 = 36
+priv const DUCK_T_BIGNUM: u8 = 39
+priv const DUCK_T_UHUGEINT: u8 = 49
+priv const DUCK_T_HUGEINT: u8 = 50
+priv const DUCK_T_VALIDITY: u8 = 53
+priv const DUCK_T_UUID: u8 = 54
+priv const DUCK_T_GEOMETRY: u8 = 60
+priv const DUCK_T_STRUCT: u8 = 100
+priv const DUCK_T_LIST: u8 = 101
+priv const DUCK_T_MAP: u8 = 102
+priv const DUCK_T_ENUM: u8 = 104
+priv const DUCK_T_UNION: u8 = 107
+priv const DUCK_T_ARRAY: u8 = 108
+priv const DUCK_T_VARIANT: u8 = 109
+priv const DUCK_T_TUPLE: u8 = 110
+
+// DuckDB CompressionType values (`duckdb/common/enums/compression_type.hpp`).
+priv const DUCK_C_UNCOMPRESSED: u8 = 1
+priv const DUCK_C_CONSTANT: u8 = 2
+priv const DUCK_C_RLE: u8 = 3
+priv const DUCK_C_DICTIONARY: u8 = 4
+priv const DUCK_C_BITPACKING: u8 = 6
+priv const DUCK_C_FSST: u8 = 7
+priv const DUCK_C_ALP: u8 = 10
+priv const DUCK_C_ALPRD: u8 = 11
+priv const DUCK_C_ZSTD: u8 = 12
+priv const DUCK_C_ROARING: u8 = 13
+priv const DUCK_C_EMPTY: u8 = 14
+priv const DUCK_C_DICT_FSST: u8 = 15
+
+// ---- Checksum (adapted from DuckDB src/common/checksum.cpp, MIT) ----
+
+priv fn duck_checksum_rem(b: [u8]) -> u64 {
+    let m: u64 = 0xc6a4_a793_5bd1_e995
+    let seed: u64 = 0xe17a_1465
+    let h: u64 = seed ^ b.len().wrapping_mul(m)
+    let n_blocks: u64 = b.len() / 8
+    for i in 0..n_blocks {
+        let k: u64 = std.bytes.load_u64_le(b, i * 8)
+        k = k.wrapping_mul(m)
+        k ^= k >> 47
+        k = k.wrapping_mul(m)
+        h ^= k
+        h = h.wrapping_mul(m)
+    }
+    let tail_at: u64 = n_blocks * 8
+    let rem: u64 = b.len() - tail_at
+    if rem > 0 {
+        let j: u64 = rem
+        while j > 0 {
+            j -= 1
+            h ^= b[tail_at + j].to_u64() << (j * 8)
+        }
+        h = h.wrapping_mul(m)
+    }
+    h ^= h >> 47
+    h = h.wrapping_mul(m)
+    h ^= h >> 47
+    h
+}
+
+/// DuckDB 64-bit block/header/WAL checksum.
+priv fn duck_checksum(b: [u8]) -> u64 {
+    let res: u64 = 5381
+    let n_words: u64 = b.len() / 8
+    for i in 0..n_words {
+        let w: u64 = std.bytes.load_u64_le(b, i * 8)
+        res ^= w.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    }
+    if b.len() > n_words * 8 {
+        res ^= duck_checksum_rem(b[n_words * 8..b.len()])
+    }
+    res
+}
+
+/// Whether `b` begins with a DuckDB single-file database MainHeader (`DUCK` magic at offset 8).
+priv fn is_duckdb_bytes(b: [u8]) -> bool {
+    b.len() >= 12 && b[8] == 'D' && b[9] == 'U' && b[10] == 'C' && b[11] == 'K'
+}
+
+// ---- Storage Container & Metadata Chain ----
+
+@derive(Copy, Eq)
+priv struct DuckMetaPtr {
+    priv block_pointer: u64 = DUCK_INVALID_PTR,
+    priv offset: u32 = 0,
+}
+
+@derive(Copy, Eq)
+priv struct DuckBlockPtr {
+    priv block_id: i64 = -1,
+    priv offset: u32 = 0,
+}
+
+priv struct DuckFile {
+    priv bytes: Vec<u8>,
+    priv version: u64,
+    priv iteration: u64,
+    priv meta_block: u64,
+    priv block_count: u64,
+    priv block_alloc_size: u64,
+    priv vector_size: u64,
+    priv ser_compat: u64,
+    /// How much was decoded so far, and the most that may be, see [[duck_take]].
+    priv taken: std.sync.Atomic<u64>,
+    priv most: u64,
+}
+
+/// The most that is decoded of `len` bytes, in values of 8 bytes. Runs of equal values take next to no space, so damaged counts could
+/// ask for any number of them.
+priv fn most_values(len: u64) -> u64 { 16_777_216 + len * 16 }
+
+/// Counts `n` values before they are decoded.
+priv fn duck_take(f: DuckFile, n: u64) fails { Bad } {
+    if n > f.most || f.taken.fetch_add(n, .Relaxed) > f.most - n { fail corrupt("DuckDB file has impossible counts") }
+}
+
+/// Counts a text of `len` bytes.
+priv fn duck_take_text(f: DuckFile, len: u64) fails { Bad } { duck_take(f, 1 + len / 8)? }
+
+priv fn parse_duck_file(move bytes: Vec<u8>) -> DuckFile fails { Bad } {
+    if bytes.len() < DUCK_DATA_START || !is_duckdb_bytes(bytes) {
+        fail corrupt("not a DuckDB database file")
+    }
+    let version: u64 = std.bytes.load_u64_le(bytes, 12)
+    // Flags: 4 x u64 at offset 20. Flag 0 bit 0 indicates encrypted DuckDB database.
+    let flags0: u64 = std.bytes.load_u64_le(bytes, 20)
+    if (flags0 & 1) != 0 {
+        fail unsupported("encrypted DuckDB catalog files")
+    }
+    // Check both double-buffered DatabaseHeaders at 4096 and 8192 and pick the valid one with higher iteration.
+    let found: bool = false
+    let best_iter: u64 = 0
+    let best_meta: u64 = DUCK_INVALID_PTR
+    let best_blocks: u64 = 0
+    let best_alloc: u64 = 262_144
+    let best_vec: u64 = 2048
+    let best_ser: u64 = 0
+    for off in [DUCK_DB_HDR1, DUCK_DB_HDR2] {
+        let stored: u64 = std.bytes.load_u64_le(bytes, off)
+        let calc: u64 = duck_checksum(bytes[off + 8..off + DUCK_HEADER_SIZE])
+        if stored != calc { continue }
+        let iter: u64 = std.bytes.load_u64_le(bytes, off + 8)
+        let meta: u64 = std.bytes.load_u64_le(bytes, off + 16)
+        let blk_cnt: u64 = std.bytes.load_u64_le(bytes, off + 32)
+        let alloc: u64 = std.bytes.load_u64_le(bytes, off + 40)
+        let vec_sz: u64 = std.bytes.load_u64_le(bytes, off + 48)
+        let ser: u64 = std.bytes.load_u64_le(bytes, off + 56)
+        if !found || iter >= best_iter {
+            found = true
+            best_iter = iter
+            best_meta = meta
+            best_blocks = blk_cnt
+            best_alloc = if alloc == 0 { 262_144 } else { alloc }
+            best_vec = if vec_sz == 0 { 2048 } else { vec_sz }
+            best_ser = ser
+        }
+    }
+    if !found { fail corrupt("both DuckDB database headers failed checksum verification") }
+    if best_alloc < 16_384 || best_alloc > 16 * 1024 * 1024 {
+        fail corrupt("DuckDB block allocation size $best_alloc is out of range")
+    }
+    if best_vec < 64 || best_vec > 1_048_576 || (best_vec & (best_vec - 1)) != 0 { fail corrupt("DuckDB vector size $best_vec is out of range") }
+    let most: u64 = most_values(bytes.len())
+    let blocks: u64 = (bytes.len() - DUCK_DATA_START) / best_alloc
+    DuckFile {
+        bytes: move bytes,
+        version: version,
+        iteration: best_iter,
+        meta_block: best_meta,
+        // The end of the file can be missing blocks that are free.
+        block_count: std.num.min(best_blocks, blocks),
+        block_alloc_size: best_alloc,
+        vector_size: best_vec,
+        ser_compat: best_ser,
+        taken: std.sync.Atomic.new(0u64),
+        most: most,
+    }
+}
+
+/// Returns the verified payload slice (skipping the 8-byte checksum header) of data/metadata block `block_id`.
+priv fn duck_block_payload(f: DuckFile, block_id: i64) -> [u8] fails { Bad } {
+    if block_id < 0 { fail corrupt("invalid DuckDB block id $block_id") }
+    let bid: u64 = block_id.to_u64()
+    if bid > (f.bytes.len() - DUCK_DATA_START) / f.block_alloc_size {
+        fail corrupt("DuckDB block id $bid exceeds file size")
+    }
+    let off: u64 = DUCK_DATA_START + bid * f.block_alloc_size
+    let end: u64 = off + f.block_alloc_size
+    if end > f.bytes.len() { fail corrupt("DuckDB block $bid is truncated") }
+    let stored: u64 = std.bytes.load_u64_le(f.bytes, off)
+    let calc: u64 = duck_checksum(f.bytes[off + 8..end])
+    if stored != calc { fail corrupt("DuckDB block $bid failed checksum verification") }
+    f.bytes[off + 8..end]
+}
+
+/// A block for metadata has 64 parts of a multiple of 8 bytes each: 4088 in blocks of 256 KiB, 248 in the smallest ones.
+priv fn duck_meta_stride(f: DuckFile) -> u64 { (f.block_alloc_size - 8) / 64 / 8 * 8 }
+
+/// Follows a DuckDB `MetadataManager` sub-block chain starting at `ptr` and returns the concatenated stream.
+priv fn duck_meta_chain(f: DuckFile, ptr: DuckMetaPtr) -> Vec<u8> fails { Bad } {
+    if ptr.block_pointer == DUCK_INVALID_PTR { return [] }
+    let stride: u64 = duck_meta_stride(f)
+    let out: Vec<u8> = []
+    let cur: u64 = ptr.block_pointer
+    let first: bool = true
+    let hops: u64 = 0
+    let max_hops: u64 = f.block_count * 64 + 256
+    while cur != DUCK_INVALID_PTR {
+        hops += 1
+        if hops > max_hops { fail corrupt("DuckDB metadata chain contains a cycle") }
+        duck_take_text(f, stride)?
+        let sub: u64 = (cur >> 56) & 0xff
+        let bid: u64 = cur & 0x00ff_ffff_ffff_ffff
+        let payload: [u8] = duck_block_payload(f, bid.to_i64())?
+        let sub_off: u64 = sub * stride
+        if sub_off + stride > payload.len() {
+            fail corrupt("DuckDB metadata sub-block $sub on block $bid is out of bounds")
+        }
+        let nxt: u64 = std.bytes.load_u64_le(payload, sub_off)
+        let start: u64 = if first && ptr.offset.to_u64() >= 8 { ptr.offset.to_u64() } else { 8 }
+        first = false
+        if start > stride { fail corrupt("DuckDB metadata offset $start exceeds sub-block size") }
+        out.push_bytes(payload[sub_off + start..sub_off + stride])
+        cur = nxt
+    }
+    out
+}
+
+// ---- BinaryDeserializer ----
+
+priv struct DuckDeser {
+    priv data: Vec<u8>,
+    priv pos: u64 = 0,
+    /// As in [[DuckFile]], for vectors that are in the stream itself.
+    priv taken: u64 = 0,
+    priv most: u64 = 16_777_216,
+    /// How many types, values or vectors the one being read is in.
+    priv depth: u64 = 0,
+}
+
+/// No type of a catalog comes near this, and each level takes some of the stack.
+priv const DUCK_MOST_DEPTH: u64 = 64
+
+/// A reader of `data` that may decode what is left of `f`. When it is done, `duck_take(f, d.taken)` counts that.
+priv fn duck_deser(f: DuckFile, move data: Vec<u8>) -> DuckDeser {
+    DuckDeser { data: move data, most: std.u64.saturating_sub(f.most, f.taken.load(.Relaxed)) }
+}
+
+priv fn dd_take(mut d: DuckDeser, n: u64) fails { Bad } {
+    if n > d.most - d.taken { fail corrupt("DuckDB binary stream has impossible counts") }
+    d.taken += n
+}
+
+/// Goes into a nested object. Take 1 from `d.depth` after it.
+priv fn dd_deeper(mut d: DuckDeser) fails { Bad } {
+    d.depth += 1
+    if d.depth > DUCK_MOST_DEPTH { fail corrupt("DuckDB binary stream is nested too deeply") }
+}
+
+priv fn dd_at_end(d: DuckDeser) -> bool { d.pos >= d.data.len() }
+
+priv fn dd_need(d: DuckDeser, n: u64) fails { Bad } {
+    if n > d.data.len() - d.pos { fail corrupt("truncated DuckDB binary stream") }
+}
+
+priv fn dd_u8(mut d: DuckDeser) -> u8 fails { Bad } {
+    dd_need(d, 1)?
+    let v: u8 = d.data[d.pos]
+    d.pos += 1
+    v
+}
+
+priv fn dd_bool(mut d: DuckDeser) -> bool fails { Bad } { dd_u8(mut d)? != 0 }
+
+priv fn dd_u16(mut d: DuckDeser) -> u16 fails { Bad } {
+    dd_need(d, 2)?
+    let v: u16 = std.bytes.load_u16_le(d.data, d.pos)
+    d.pos += 2
+    v
+}
+
+priv fn dd_u32(mut d: DuckDeser) -> u32 fails { Bad } {
+    dd_need(d, 4)?
+    let v: u32 = std.bytes.load_u32_le(d.data, d.pos)
+    d.pos += 4
+    v
+}
+
+priv fn dd_u64(mut d: DuckDeser) -> u64 fails { Bad } {
+    dd_need(d, 8)?
+    let v: u64 = std.bytes.load_u64_le(d.data, d.pos)
+    d.pos += 8
+    v
+}
+
+priv fn dd_f32(mut d: DuckDeser) -> f32 fails { Bad } {
+    std.f32.from_bits(dd_u32(mut d)?)
+}
+
+priv fn dd_f64(mut d: DuckDeser) -> f64 fails { Bad } {
+    std.f64.from_bits(dd_u64(mut d)?)
+}
+
+priv fn dd_bytes(mut d: DuckDeser, n: u64) -> Vec<u8> fails { Bad } {
+    dd_need(d, n)?
+    let out: Vec<u8> = d.data[d.pos..d.pos + n].to_vec()
+    d.pos += n
+    out
+}
+
+priv fn dd_uleb(mut d: DuckDeser) -> u64 fails { Bad } {
+    let res: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let b: u8 = dd_u8(mut d)?
+        if shift >= 64 { fail corrupt("DuckDB unsigned LEB128 overflow") }
+        res |= (b & 0x7f).to_u64() << shift
+        shift += 7
+        if (b & 0x80) == 0 { break }
+    }
+    res
+}
+
+priv fn dd_sleb(mut d: DuckDeser, max_bits: u64 = 64) -> i64 fails { Bad } {
+    let res: u64 = 0
+    let shift: u64 = 0
+    let b: u8 = 0
+    loop {
+        b = dd_u8(mut d)?
+        if shift >= max_bits { fail corrupt("DuckDB signed LEB128 overflow") }
+        res |= (b & 0x7f).to_u64() << shift
+        shift += 7
+        if (b & 0x80) == 0 { break }
+    }
+    if shift < 64 && (b & 0x40) != 0 {
+        res |= 0xffff_ffff_ffff_ffffu64 << shift
+    }
+    res.to_i64()
+}
+
+priv fn dd_str(mut d: DuckDeser) -> str fails { Bad } {
+    let len: u64 = dd_uleb(mut d)?
+    let raw: Vec<u8> = dd_bytes(mut d, len)?
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn dd_blob(mut d: DuckDeser) -> Vec<u8> fails { Bad } {
+    let len: u64 = dd_uleb(mut d)?
+    dd_bytes(mut d, len)?
+}
+
+priv fn dd_peek(d: DuckDeser) -> u16 fails { Bad } {
+    dd_need(d, 2)?
+    std.bytes.load_u16_le(d.data, d.pos)
+}
+
+priv fn dd_next(mut d: DuckDeser) -> u16 fails { Bad } {
+    dd_u16(mut d)?
+}
+
+priv fn dd_expect(mut d: DuckDeser, id: u16) fails { Bad } {
+    let got: u16 = dd_next(mut d)?
+    if got != id { fail corrupt("DuckDB binary field mismatch: expected $id, got $got at offset ${d.pos}") }
+}
+
+priv fn dd_opt(mut d: DuckDeser, id: u16) -> bool fails { Bad } {
+    if dd_peek(d)? == id {
+        d.pos += 2
+        true
+    } else {
+        false
+    }
+}
+
+priv fn dd_end(mut d: DuckDeser) fails { Bad } {
+    let got: u16 = dd_next(mut d)?
+    if got != DUCK_END_FIELD {
+        fail corrupt("DuckDB expected end-of-object (0xFFFF), got $got at offset ${d.pos}")
+    }
+}
+
+// ---- LogicalType ----
+
+@derive(Eq)
+priv struct DuckType {
+    priv id: u8,
+    priv width: u8 = 0,
+    priv scale: u8 = 0,
+    priv array_size: u32 = 0,
+    priv alias: str = "",
+    priv children: Vec<(str, DuckType)> = [],
+}
+
+priv fn duck_phys_size(t: DuckType) -> u64 {
+    match t.id {
+        DUCK_T_BOOL | DUCK_T_TINYINT | DUCK_T_UTINYINT => 1
+        DUCK_T_SMALLINT | DUCK_T_USMALLINT => 2
+        DUCK_T_INTEGER | DUCK_T_UINTEGER | DUCK_T_FLOAT | DUCK_T_DATE => 4
+        DUCK_T_BIGINT | DUCK_T_UBIGINT | DUCK_T_DOUBLE | DUCK_T_TIME | DUCK_T_TIME_NS | DUCK_T_TIMETZ | DUCK_T_TIMESTAMP | DUCK_T_TIMESTAMP_S | DUCK_T_TIMESTAMP_MS | DUCK_T_TIMESTAMP_NS | DUCK_T_TIMESTAMPTZ | DUCK_T_TIMESTAMPTZ_NS => 8
+        DUCK_T_HUGEINT | DUCK_T_UHUGEINT | DUCK_T_UUID | DUCK_T_INTERVAL => 16
+        DUCK_T_DECIMAL => if t.width <= 4 { 2 } else if t.width <= 9 { 4 } else if t.width <= 18 { 8 } else { 16 }
+        _ => 0
+    }
+}
+
+priv fn duck_is_signed(t: DuckType) -> bool {
+    match t.id {
+        DUCK_T_TINYINT | DUCK_T_SMALLINT | DUCK_T_INTEGER | DUCK_T_BIGINT | DUCK_T_HUGEINT | DUCK_T_DECIMAL | DUCK_T_DATE | DUCK_T_TIME | DUCK_T_TIME_NS | DUCK_T_TIMESTAMP | DUCK_T_TIMESTAMP_S | DUCK_T_TIMESTAMP_MS | DUCK_T_TIMESTAMP_NS | DUCK_T_TIMESTAMPTZ | DUCK_T_TIMESTAMPTZ_NS | DUCK_T_UUID => true
+        _ => false
+    }
+}
+
+priv fn duck_is_string(t: DuckType) -> bool {
+    t.id == DUCK_T_VARCHAR || t.id == DUCK_T_BLOB || t.id == DUCK_T_CHAR || t.id == DUCK_T_BIT || t.id == DUCK_T_BIGNUM || t.id == DUCK_T_GEOMETRY
+}
+
+priv fn read_duck_type(mut d: DuckDeser) -> DuckType fails { Bad } {
+    dd_deeper(mut d)?
+    dd_expect(mut d, 100)?
+    let id: u8 = dd_uleb(mut d)?.to_u8()
+    let t = DuckType { id: id }
+    if dd_opt(mut d, 101)? {
+        if dd_bool(mut d)? {
+            read_duck_type_info(mut d, mut t)?
+        }
+    }
+    dd_end(mut d)?
+    d.depth -= 1
+    t
+}
+
+priv fn read_duck_type_info(mut d: DuckDeser, mut t: DuckType) fails { Bad } {
+    dd_expect(mut d, 100)?
+    let info_type: u8 = dd_uleb(mut d)?.to_u8()
+    if dd_opt(mut d, 101)? { t.alias = dd_str(mut d)? }
+    if dd_opt(mut d, 103)? {
+        if dd_bool(mut d)? {
+            // ExtensionTypeInfo: 100 modifiers, 101 properties
+            if dd_opt(mut d, 100)? {
+                let n: u64 = dd_uleb(mut d)?
+                for _ in 0..n {
+                    if dd_opt(mut d, 100)? { skip_duck_value(mut d)? }
+                    if dd_opt(mut d, 101)? { let _ = dd_str(mut d)? }
+                    dd_end(mut d)?
+                }
+            }
+            if dd_opt(mut d, 101)? {
+                let n: u64 = dd_uleb(mut d)?
+                for _ in 0..n {
+                    if dd_opt(mut d, 0)? { let _ = dd_str(mut d)? }
+                    if dd_opt(mut d, 1)? { skip_duck_value(mut d)? }
+                    dd_end(mut d)?
+                }
+            }
+            dd_end(mut d)?
+        }
+    }
+    // Subclass fields (id >= 200). LogicalTypeInfoType enum:
+    // 0=INVALID, 1=GENERIC, 2=DECIMAL, 3=STRING, 4=LIST, 5=STRUCT, 6=ENUM, 7=USER, 8=AGGREGATE_STATE, 9=ARRAY, 10=ANY, 11=INTEGER_LITERAL, 12=TEMPLATE, 13=GEO, 14=UNBOUND
+    match info_type {
+        2 => {
+            // DECIMAL_TYPE_INFO
+            if dd_opt(mut d, 200)? { t.width = dd_uleb(mut d)?.to_u8() }
+            if dd_opt(mut d, 201)? { t.scale = dd_uleb(mut d)?.to_u8() }
+        }
+        3 => {
+            // STRING_TYPE_INFO
+            if dd_opt(mut d, 200)? { let _ = dd_str(mut d)? }
+        }
+        4 => {
+            // LIST_TYPE_INFO
+            if dd_opt(mut d, 200)? {
+                let child: DuckType = read_duck_type(mut d)?
+                t.children.push(("element", move child))
+            }
+        }
+        5 => {
+            // STRUCT_TYPE_INFO
+            if dd_opt(mut d, 200)? {
+                let n: u64 = dd_uleb(mut d)?
+                for _ in 0..n {
+                    // pair<string, LogicalType> is serialized as object { 0: first, 1: second }
+                    let cname: str = if dd_opt(mut d, 0)? { dd_str(mut d)? } else { "" }
+                    dd_expect(mut d, 1)?
+                    let ctype: DuckType = read_duck_type(mut d)?
+                    dd_end(mut d)?
+                    t.children.push((move cname, move ctype))
+                }
+            }
+        }
+        6 => {
+            // ENUM_TYPE_INFO: 200 values_count, 201 values (vector<string>)
+            if dd_opt(mut d, 200)? { let _ = dd_uleb(mut d)? }
+            if dd_opt(mut d, 201)? {
+                let n: u64 = dd_uleb(mut d)?
+                for _ in 0..n { let _ = dd_str(mut d)? }
+            }
+        }
+        9 => {
+            // ARRAY_TYPE_INFO
+            if dd_opt(mut d, 200)? {
+                let child: DuckType = read_duck_type(mut d)?
+                t.children.push(("element", move child))
+            }
+            if dd_opt(mut d, 201)? { t.array_size = dd_uleb(mut d)?.to_u32() }
+        }
+        13 => {
+            // GEO_TYPE_INFO: 200 crs (string or object)
+            if dd_opt(mut d, 200)? {
+                if dd_opt(mut d, 100)? { let _ = dd_str(mut d)? }
+                if dd_opt(mut d, 101)? { let _ = dd_uleb(mut d)? }
+                dd_end(mut d)?
+            }
+        }
+        _ => {}
+    }
+    dd_end(mut d)?
+}
+
+/// Deserializes and discards a DuckDB `Value` object (`src/common/types/value.cpp`).
+priv fn skip_duck_value(mut d: DuckDeser) fails { Bad } {
+    dd_deeper(mut d)?
+    dd_expect(mut d, 100)?
+    let typ: DuckType = read_duck_type(mut d)?
+    dd_expect(mut d, 101)?
+    let is_null: bool = dd_bool(mut d)?
+    if !is_null {
+        if dd_opt(mut d, 102)? {
+            match typ.id {
+                DUCK_T_BOOL => { let _ = dd_bool(mut d)? }
+                DUCK_T_TINYINT => { let _ = dd_sleb(mut d, 8)? }
+                DUCK_T_SMALLINT => { let _ = dd_sleb(mut d, 16)? }
+                DUCK_T_INTEGER | DUCK_T_DATE => { let _ = dd_sleb(mut d, 32)? }
+                DUCK_T_BIGINT | DUCK_T_TIME | DUCK_T_TIME_NS | DUCK_T_TIMESTAMP | DUCK_T_TIMESTAMP_S | DUCK_T_TIMESTAMP_MS | DUCK_T_TIMESTAMP_NS | DUCK_T_TIMESTAMPTZ | DUCK_T_TIMESTAMPTZ_NS => { let _ = dd_sleb(mut d, 64)? }
+                DUCK_T_UTINYINT | DUCK_T_USMALLINT | DUCK_T_UINTEGER | DUCK_T_UBIGINT | DUCK_T_TIMETZ => { let _ = dd_uleb(mut d)? }
+                DUCK_T_HUGEINT | DUCK_T_UUID => {
+                    let _ = dd_sleb(mut d, 64)?
+                    let _ = dd_uleb(mut d)?
+                }
+                DUCK_T_UHUGEINT => {
+                    let _ = dd_uleb(mut d)?
+                    let _ = dd_uleb(mut d)?
+                }
+                DUCK_T_FLOAT => { let _ = dd_f32(mut d)? }
+                DUCK_T_DOUBLE => { let _ = dd_f64(mut d)? }
+                DUCK_T_DECIMAL => {
+                    let sz: u64 = duck_phys_size(typ)
+                    if sz == 2 { let _ = dd_sleb(mut d, 16)? }
+                    else if sz == 4 { let _ = dd_sleb(mut d, 32)? }
+                    else if sz == 8 { let _ = dd_sleb(mut d, 64)? }
+                    else { let _ = dd_sleb(mut d, 64)?; let _ = dd_uleb(mut d)? }
+                }
+                DUCK_T_INTERVAL => {
+                    // interval_t object: 1 months (i32), 2 days (i32), 3 micros (i64)
+                    if dd_opt(mut d, 1)? { let _ = dd_sleb(mut d, 32)? }
+                    if dd_opt(mut d, 2)? { let _ = dd_sleb(mut d, 32)? }
+                    if dd_opt(mut d, 3)? { let _ = dd_sleb(mut d, 64)? }
+                    dd_end(mut d)?
+                }
+                DUCK_T_VARCHAR | DUCK_T_BLOB | DUCK_T_CHAR | DUCK_T_BIT | DUCK_T_BIGNUM | DUCK_T_GEOMETRY => {
+                    let _ = dd_blob(mut d)?
+                }
+                DUCK_T_LIST | DUCK_T_STRUCT | DUCK_T_MAP | DUCK_T_ARRAY | DUCK_T_UNION | DUCK_T_VARIANT | DUCK_T_TUPLE => {
+                    // nested children list: 100 children: vector<Value>
+                    if dd_opt(mut d, 100)? {
+                        let n: u64 = dd_uleb(mut d)?
+                        for _ in 0..n { skip_duck_value(mut d)? }
+                    }
+                    dd_end(mut d)?
+                }
+                _ => { let _ = dd_blob(mut d)? }
+            }
+        }
+    }
+    dd_end(mut d)?
+    d.depth -= 1
+}
+
+// ---- Statistics, DataPointer, PersistentColumnData, RowGroupPointer ----
+
+priv struct DuckBaseStats {
+    priv has_null: bool = false,
+    priv has_no_null: bool = false,
+    priv distinct_count: u64 = 0,
+    /// Constant/min value bytes in physical little-endian representation (empty if absent).
+    priv min_bytes: Vec<u8> = [],
+    priv has_min: bool = false,
+}
+
+priv fn read_duck_meta_ptr(mut d: DuckDeser) -> DuckMetaPtr fails { Bad } {
+    let bp: u64 = if dd_opt(mut d, 100)? { dd_uleb(mut d)? } else { DUCK_INVALID_PTR }
+    let off: u32 = if dd_opt(mut d, 101)? { dd_uleb(mut d)?.to_u32() } else { 0 }
+    dd_end(mut d)?
+    DuckMetaPtr { block_pointer: bp, offset: off }
+}
+
+priv fn read_duck_block_ptr(mut d: DuckDeser) -> DuckBlockPtr fails { Bad } {
+    let bid: i64 = if dd_opt(mut d, 100)? { dd_sleb(mut d, 64)? } else { -1 }
+    let off: u32 = if dd_opt(mut d, 101)? { dd_uleb(mut d)?.to_u32() } else { 0 }
+    dd_end(mut d)?
+    DuckBlockPtr { block_id: bid, offset: off }
+}
+
+priv fn read_numeric_stat_val(mut d: DuckDeser, typ: DuckType) -> Option<Vec<u8>> fails { Bad } {
+    dd_expect(mut d, 100)?
+    let has_v: bool = dd_bool(mut d)?
+    let out: Option<Vec<u8>> = .None
+    if has_v {
+        dd_expect(mut d, 101)?
+        let b: Vec<u8> = match typ.id {
+            DUCK_T_BOOL => [if dd_bool(mut d)? { 1 } else { 0 }]
+            DUCK_T_TINYINT => [dd_sleb(mut d, 8)?.to_u8()]
+            DUCK_T_UTINYINT => [dd_uleb(mut d)?.to_u8()]
+            DUCK_T_SMALLINT => le_u16_bytes(dd_sleb(mut d, 16)?.to_u16())
+            DUCK_T_USMALLINT => le_u16_bytes(dd_uleb(mut d)?.to_u16())
+            DUCK_T_INTEGER | DUCK_T_DATE => le_u32_bytes(dd_sleb(mut d, 32)?.to_u32())
+            DUCK_T_UINTEGER => le_u32_bytes(dd_uleb(mut d)?.to_u32())
+            DUCK_T_BIGINT | DUCK_T_TIME | DUCK_T_TIME_NS | DUCK_T_TIMESTAMP | DUCK_T_TIMESTAMP_S | DUCK_T_TIMESTAMP_MS | DUCK_T_TIMESTAMP_NS | DUCK_T_TIMESTAMPTZ | DUCK_T_TIMESTAMPTZ_NS => le_i64_bytes(dd_sleb(mut d, 64)?)
+            DUCK_T_UBIGINT | DUCK_T_TIMETZ => le_u64_bytes(dd_uleb(mut d)?)
+            DUCK_T_HUGEINT | DUCK_T_UUID => {
+                // hugeint_t serialized as upper (i64 sleb) then lower (u64 uleb); physical memory is lower then upper (LE).
+                let hi: i64 = dd_sleb(mut d, 64)?
+                let lo: u64 = dd_uleb(mut d)?
+                let v: Vec<u8> = le_u64_bytes(lo)
+                v.push_bytes(le_i64_bytes(hi))
+                move v
+            }
+            DUCK_T_UHUGEINT => {
+                let hi: u64 = dd_uleb(mut d)?
+                let lo: u64 = dd_uleb(mut d)?
+                let v: Vec<u8> = le_u64_bytes(lo)
+                v.push_bytes(le_u64_bytes(hi))
+                move v
+            }
+            DUCK_T_FLOAT => le_u32_bytes(dd_f32(mut d)?.to_bits())
+            DUCK_T_DOUBLE => le_u64_bytes(dd_f64(mut d)?.to_bits())
+            DUCK_T_DECIMAL => {
+                let sz: u64 = duck_phys_size(typ)
+                if sz == 2 { le_u16_bytes(dd_sleb(mut d, 16)?.to_u16()) }
+                else if sz == 4 { le_u32_bytes(dd_sleb(mut d, 32)?.to_u32()) }
+                else if sz == 8 { le_i64_bytes(dd_sleb(mut d, 64)?) }
+                else {
+                    let hi: i64 = dd_sleb(mut d, 64)?
+                    let lo: u64 = dd_uleb(mut d)?
+                    let v: Vec<u8> = le_u64_bytes(lo)
+                    v.push_bytes(le_i64_bytes(hi))
+                    move v
+                }
+            }
+            DUCK_T_INTERVAL => {
+                let mo: i32 = if dd_opt(mut d, 1)? { dd_sleb(mut d, 32)?.to_i32() } else { 0 }
+                let dy: i32 = if dd_opt(mut d, 2)? { dd_sleb(mut d, 32)?.to_i32() } else { 0 }
+                let us: i64 = if dd_opt(mut d, 3)? { dd_sleb(mut d, 64)? } else { 0 }
+                dd_end(mut d)?
+                let v: Vec<u8> = le_u32_bytes(mo.to_u32())
+                v.push_bytes(le_u32_bytes(dy.to_u32()))
+                v.push_bytes(le_i64_bytes(us))
+                move v
+            }
+            _ => fail unsupported("DuckDB numeric stats for logical type ${typ.id}")
+        }
+        out = .Some(move b)
+    }
+    dd_end(mut d)?
+    out
+}
+
+priv fn le_u16_bytes(v: u16) -> Vec<u8> { [(v & 0xff).to_u8(), ((v >> 8) & 0xff).to_u8()] }
+
+priv fn le_u32_bytes(v: u32) -> Vec<u8> {
+    [(v & 0xff).to_u8(), ((v >> 8) & 0xff).to_u8(), ((v >> 16) & 0xff).to_u8(), ((v >> 24) & 0xff).to_u8()]
+}
+
+priv fn read_duck_base_stats(mut d: DuckDeser, typ: DuckType) -> DuckBaseStats fails { Bad } {
+    dd_deeper(mut d)?
+    dd_expect(mut d, 100)?
+    let has_null: bool = dd_bool(mut d)?
+    dd_expect(mut d, 101)?
+    let has_no_null: bool = dd_bool(mut d)?
+    dd_expect(mut d, 102)?
+    let distinct_count: u64 = dd_uleb(mut d)?
+    let st = DuckBaseStats { has_null: has_null, has_no_null: has_no_null, distinct_count: distinct_count }
+    dd_expect(mut d, 103)?
+    // type_stats object
+    if typ.id == DUCK_T_VALIDITY || typ.id == DUCK_T_SQLNULL {
+        // empty object
+    } else if typ.id == DUCK_T_GEOMETRY {
+        if dd_opt(mut d, 200)? {
+            let _ = dd_blob(mut d)?
+            if dd_opt(mut d, 201)? { let _ = dd_blob(mut d)? }
+            if dd_opt(mut d, 202)? { let _ = dd_bool(mut d)? }
+            if dd_opt(mut d, 203)? { let _ = dd_bool(mut d)? }
+            if dd_opt(mut d, 204)? { let _ = dd_uleb(mut d)? }
+        } else {
+            if dd_opt(mut d, 300)? {
+                for fid in [101u16, 102, 103, 104, 105, 106, 107, 108] {
+                    if dd_opt(mut d, fid)? { let _ = dd_f64(mut d)? }
+                }
+                dd_end(mut d)?
+            }
+            if dd_opt(mut d, 301)? { let _ = dd_uleb(mut d)? }
+            if dd_opt(mut d, 302)? { let _ = dd_uleb(mut d)? }
+        }
+    } else if duck_is_string(typ) {
+        if dd_opt(mut d, 200)? {
+            // Legacy StringStats
+            let min_b: Vec<u8> = dd_blob(mut d)?
+            let _ = if dd_opt(mut d, 201)? { dd_blob(mut d)? } else { [] }
+            if dd_opt(mut d, 202)? { let _ = dd_bool(mut d)? }
+            if dd_opt(mut d, 203)? { let _ = dd_bool(mut d)? }
+            if dd_opt(mut d, 204)? { let _ = dd_uleb(mut d)? }
+            st.min_bytes = move min_b
+            st.has_min = true
+        } else {
+            if dd_opt(mut d, 204)? { let _ = dd_uleb(mut d)? }
+            let has_mm: bool = false
+            let mm: Vec<u8> = []
+            if dd_opt(mut d, 205)? {
+                has_mm = true
+                mm = dd_blob(mut d)?
+            }
+            let packed: u32 = if dd_opt(mut d, 206)? { dd_uleb(mut d)?.to_u32() } else { 0 }
+            if dd_opt(mut d, 207)? { let _ = dd_uleb(mut d)? }
+            if has_mm && mm.len() >= 16 {
+                let min_len: u64 = (packed & 0xf).to_u64()
+                if min_len <= mm.len() / 2 {
+                    st.min_bytes = mm[0..min_len].to_vec()
+                    st.has_min = true
+                }
+            }
+        }
+    } else if typ.id == DUCK_T_LIST || typ.id == DUCK_T_MAP {
+        let child: DuckType = if typ.children.len() > 0 { typ.children[0].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+        if dd_opt(mut d, 200)? { let _ = read_duck_base_stats(mut d, child)? }
+    } else if typ.id == DUCK_T_ARRAY {
+        let child: DuckType = if typ.children.len() > 0 { typ.children[0].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+        if dd_opt(mut d, 200)? { let _ = read_duck_base_stats(mut d, child)? }
+    } else if typ.id == DUCK_T_STRUCT || typ.id == DUCK_T_UNION || typ.id == DUCK_T_TUPLE {
+        if dd_opt(mut d, 200)? {
+            let n: u64 = dd_uleb(mut d)?
+            for i in 0..n {
+                let child: DuckType = if i < typ.children.len() { typ.children[i].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+                let _ = read_duck_base_stats(mut d, child)?
+            }
+        }
+    } else if typ.id == DUCK_T_VARIANT {
+        if dd_opt(mut d, 200)? { let _ = dd_uleb(mut d)? }
+        if dd_opt(mut d, 225)? {
+            let unshredded = DuckType {
+                id: DUCK_T_STRUCT,
+                children: [
+                    ("keys", DuckType { id: DUCK_T_LIST, children: [("element", DuckType { id: DUCK_T_VARCHAR })] }),
+                    ("children", DuckType { id: DUCK_T_LIST, children: [("element", DuckType { id: DUCK_T_STRUCT, children: [("keys_index", DuckType { id: DUCK_T_UINTEGER }), ("values_index", DuckType { id: DUCK_T_UINTEGER })] })] }),
+                    ("values", DuckType { id: DUCK_T_LIST, children: [("element", DuckType { id: DUCK_T_STRUCT, children: [("type_id", DuckType { id: DUCK_T_UTINYINT }), ("byte_offset", DuckType { id: DUCK_T_UINTEGER })] })] }),
+                    ("data", DuckType { id: DUCK_T_BLOB }),
+                ],
+            }
+            let _ = read_duck_base_stats(mut d, unshredded)?
+        }
+        if dd_opt(mut d, 230)? {
+            let sh_type: DuckType = read_duck_type(mut d)?
+            if dd_opt(mut d, 235)? { let _ = read_duck_base_stats(mut d, sh_type)? }
+        }
+    } else if duck_phys_size(typ) > 0 {
+        if dd_opt(mut d, 200)? {
+            if read_numeric_stat_val(mut d, typ)? is .Some(b) {
+                st.min_bytes = move b
+                st.has_min = true
+            }
+            dd_expect(mut d, 201)?
+            let _ = read_numeric_stat_val(mut d, typ)?
+        }
+    }
+    dd_end(mut d)?
+    dd_end(mut d)?
+    d.depth -= 1
+    st
+}
+
+priv fn skip_distinct_stats(mut d: DuckDeser) fails { Bad } {
+    if dd_opt(mut d, 100)? { let _ = dd_uleb(mut d)? }
+    if dd_opt(mut d, 101)? { let _ = dd_uleb(mut d)? }
+    if dd_opt(mut d, 102)? {
+        if dd_bool(mut d)? {
+            // HyperLogLog: 100 type, 101 data blob
+            if dd_opt(mut d, 100)? { let _ = dd_uleb(mut d)? }
+            if dd_opt(mut d, 101)? { let _ = dd_blob(mut d)? }
+            dd_end(mut d)?
+        }
+    }
+    dd_end(mut d)?
+}
+
+priv fn skip_table_statistics(mut d: DuckDeser, cols: Vec<DuckColDef>) fails { Bad } {
+    if dd_opt(mut d, 100)? {
+        let n: u64 = dd_uleb(mut d)?
+        let phys: Vec<DuckType> = [c.typ.clone() for c in cols if !c.generated]
+        for i in 0..n {
+            let typ: DuckType = if i < phys.len() { phys[i].clone() } else { DuckType { id: DUCK_T_INVALID } }
+            if dd_bool(mut d)? {
+                dd_expect(mut d, 100)?
+                let _ = read_duck_base_stats(mut d, typ)?
+                if dd_opt(mut d, 101)? {
+                    if dd_bool(mut d)? { skip_distinct_stats(mut d)? }
+                }
+                dd_end(mut d)?
+            }
+        }
+    }
+    if dd_opt(mut d, 101)? {
+        if dd_bool(mut d)? {
+            // BlockingSample: 100 base_reservoir_sample, 101 type, 102 destroyed
+            if dd_opt(mut d, 100)? {
+                if dd_bool(mut d)? {
+                    if dd_opt(mut d, 100)? { let _ = dd_uleb(mut d)? }
+                    if dd_opt(mut d, 101)? { let _ = dd_f64(mut d)? }
+                    if dd_opt(mut d, 102)? { let _ = dd_uleb(mut d)? }
+                    if dd_opt(mut d, 103)? { let _ = dd_uleb(mut d)? }
+                    if dd_opt(mut d, 104)? { let _ = dd_uleb(mut d)? }
+                    if dd_opt(mut d, 105)? {
+                        let m: u64 = dd_uleb(mut d)?
+                        for _ in 0..m {
+                            if dd_opt(mut d, 0)? { let _ = dd_f64(mut d)? }
+                            if dd_opt(mut d, 1)? { let _ = dd_uleb(mut d)? }
+                            dd_end(mut d)?
+                        }
+                    }
+                    dd_end(mut d)?
+                }
+            }
+            let stype: u64 = if dd_opt(mut d, 101)? { dd_uleb(mut d)? } else { 1 }
+            if dd_opt(mut d, 102)? { let _ = dd_bool(mut d)? }
+            if stype == 2 {
+                // RESERVOIR_PERCENTAGE_SAMPLE
+                if dd_opt(mut d, 200)? { let _ = dd_f64(mut d)? }
+                if dd_opt(mut d, 201)? { let _ = dd_uleb(mut d)? }
+            } else {
+                // RESERVOIR_SAMPLE
+                if dd_opt(mut d, 200)? { let _ = dd_uleb(mut d)? }
+                if dd_opt(mut d, 201)? {
+                    if dd_bool(mut d)? {
+                        // ReservoirChunk: 100 chunk (DataChunk)
+                        if dd_opt(mut d, 100)? { let _ = read_duck_data_chunk(mut d)? }
+                        dd_end(mut d)?
+                    }
+                }
+            }
+            dd_end(mut d)?
+        }
+    }
+    dd_end(mut d)?
+}
+
+priv struct DuckDataPtr {
+    priv tuple_count: u64 = 0,
+    priv block_ptr: DuckBlockPtr = DuckBlockPtr {},
+    priv compression: u8 = 0,
+    priv stats: DuckBaseStats = DuckBaseStats {},
+    priv overflow_blocks: Vec<i64> = [],
+    priv byte_size: Option<u32> = .None,
+}
+
+priv fn read_duck_data_ptr(mut d: DuckDeser, typ: DuckType) -> DuckDataPtr fails { Bad } {
+    // 100 row_start (deleted in v1.5.0, may appear in older files)
+    if dd_opt(mut d, 100)? { let _ = dd_uleb(mut d)? }
+    let tuple_count: u64 = if dd_opt(mut d, 101)? { dd_uleb(mut d)? } else { 0 }
+    dd_expect(mut d, 102)?
+    let block_ptr: DuckBlockPtr = read_duck_block_ptr(mut d)?
+    dd_expect(mut d, 103)?
+    let compression: u8 = dd_uleb(mut d)?.to_u8()
+    dd_expect(mut d, 104)?
+    let stats: DuckBaseStats = read_duck_base_stats(mut d, typ)?
+    let overflow: Vec<i64> = []
+    if dd_opt(mut d, 105)? {
+        if dd_bool(mut d)? {
+            // SerializedStringSegmentState: field 1 = overflow_blocks: vector<block_id_t>
+            if dd_opt(mut d, 1)? {
+                let n: u64 = dd_uleb(mut d)?
+                for _ in 0..n { overflow.push(dd_sleb(mut d, 64)?) }
+            }
+            dd_end(mut d)?
+        }
+    }
+    let byte_size: Option<u32> = .None
+    if dd_opt(mut d, 106)? {
+        if dd_bool(mut d)? { byte_size = .Some(dd_uleb(mut d)?.to_u32()) }
+    }
+    dd_end(mut d)?
+    DuckDataPtr {
+        tuple_count: tuple_count,
+        block_ptr: block_ptr,
+        compression: compression,
+        stats: move stats,
+        overflow_blocks: move overflow,
+        byte_size: byte_size,
+    }
+}
+
+priv struct DuckPersistCol {
+    priv typ: DuckType,
+    priv pointers: Vec<DuckDataPtr> = [],
+    priv children: Vec<DuckPersistCol> = [],
+}
+
+priv fn read_duck_persist_col(mut d: DuckDeser, typ: DuckType) -> DuckPersistCol fails { Bad } {
+    let actual: DuckType = typ.clone()
+    let extra_kind: u8 = 0
+    if dd_opt(mut d, 99)? {
+        if dd_bool(mut d)? {
+            if dd_opt(mut d, 100)? { extra_kind = dd_uleb(mut d)?.to_u8() }
+            if dd_opt(mut d, 101)? {
+                if extra_kind == 1 {
+                    // VARIANT storage_type
+                    let _ = read_duck_type(mut d)?
+                } else {
+                    // GEOMETRY storage_type
+                    let _ = dd_uleb(mut d)?
+                }
+            }
+            dd_end(mut d)?
+        }
+    }
+    let col = DuckPersistCol { typ: actual.clone() }
+    if dd_opt(mut d, 100)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n { col.pointers.push(read_duck_data_ptr(mut d, actual)?) }
+    }
+    if actual.id == DUCK_T_VALIDITY {
+        dd_end(mut d)?
+        return col
+    }
+    // 101: validity column (for all non-validity types)
+    if dd_opt(mut d, 101)? {
+        col.children.push(read_duck_persist_col(mut d, DuckType { id: DUCK_T_VALIDITY })?)
+    }
+    // 102: child_column (LIST/MAP/ARRAY) or sub_columns (STRUCT/UNION/TUPLE)
+    if actual.id == DUCK_T_LIST || actual.id == DUCK_T_MAP || actual.id == DUCK_T_ARRAY {
+        if dd_opt(mut d, 102)? {
+            let child_t: DuckType = if actual.children.len() > 0 { actual.children[0].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+            col.children.push(read_duck_persist_col(mut d, child_t)?)
+        }
+    } else if actual.id == DUCK_T_STRUCT || actual.id == DUCK_T_UNION || actual.id == DUCK_T_TUPLE {
+        if dd_opt(mut d, 102)? {
+            let n: u64 = dd_uleb(mut d)?
+            for i in 0..n {
+                let child_t: DuckType = if i < actual.children.len() { actual.children[i].1.clone() } else { DuckType { id: DUCK_T_INVALID } }
+                col.children.push(read_duck_persist_col(mut d, child_t)?)
+            }
+        }
+    } else if actual.id == DUCK_T_VARIANT {
+        // 102 unshredded, 103 shredded
+        if dd_opt(mut d, 102)? {
+            let unshredded = DuckType {
+                id: DUCK_T_STRUCT,
+                children: [
+                    ("keys", DuckType { id: DUCK_T_LIST, children: [("element", DuckType { id: DUCK_T_VARCHAR })] }),
+                    ("children", DuckType { id: DUCK_T_LIST, children: [("element", DuckType { id: DUCK_T_STRUCT, children: [("keys_index", DuckType { id: DUCK_T_UINTEGER }), ("values_index", DuckType { id: DUCK_T_UINTEGER })] })] }),
+                    ("values", DuckType { id: DUCK_T_LIST, children: [("element", DuckType { id: DUCK_T_STRUCT, children: [("type_id", DuckType { id: DUCK_T_UTINYINT }), ("byte_offset", DuckType { id: DUCK_T_UINTEGER })] })] }),
+                    ("data", DuckType { id: DUCK_T_BLOB }),
+                ],
+            }
+            col.children.push(read_duck_persist_col(mut d, unshredded)?)
+        }
+        if dd_opt(mut d, 103)? { fail unsupported("shredded VARIANT columns in DuckDB catalogs") }
+    }
+    dd_end(mut d)?
+    col
+}
+
+priv struct DuckRowGroupPtr {
+    priv row_start: u64 = 0,
+    priv tuple_count: u64 = 0,
+    priv data_pointers: Vec<DuckMetaPtr> = [],
+    priv delete_pointers: Vec<DuckMetaPtr> = [],
+}
+
+priv fn read_duck_row_group_ptr(mut d: DuckDeser) -> DuckRowGroupPtr fails { Bad } {
+    dd_expect(mut d, 100)?
+    let row_start: u64 = dd_uleb(mut d)?
+    dd_expect(mut d, 101)?
+    let tuple_count: u64 = dd_uleb(mut d)?
+    let data_ptrs: Vec<DuckMetaPtr> = []
+    if dd_opt(mut d, 102)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n { data_ptrs.push(read_duck_meta_ptr(mut d)?) }
+    }
+    let del_ptrs: Vec<DuckMetaPtr> = []
+    if dd_opt(mut d, 103)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n { del_ptrs.push(read_duck_meta_ptr(mut d)?) }
+    }
+    if dd_opt(mut d, 104)? { let _ = dd_bool(mut d)? }
+    if dd_opt(mut d, 105)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n { let _ = dd_uleb(mut d)? }
+    }
+    if dd_opt(mut d, 106)? { let _ = dd_bool(mut d)? }
+    if dd_opt(mut d, 107)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n { let _ = dd_uleb(mut d)? }
+    }
+    dd_end(mut d)?
+    DuckRowGroupPtr { row_start: row_start, tuple_count: tuple_count, data_pointers: move data_ptrs, delete_pointers: move del_ptrs }
+}
+
+// ---- CreateInfo & Checkpoint Catalog ----
+
+priv struct DuckColDef {
+    priv name: str,
+    priv typ: DuckType,
+    priv generated: bool = false,
+}
+
+priv struct DuckTableMeta {
+    priv schema: str,
+    priv name: str,
+    priv columns: Vec<DuckColDef>,
+    priv total_rows: u64 = 0,
+    priv table_pointer: DuckMetaPtr = DuckMetaPtr {},
+}
+
+priv fn read_qualified_name(mut d: DuckDeser) -> Vec<str> fails { Bad } {
+    let out: Vec<str> = []
+    if dd_opt(mut d, 100)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n { out.push(dd_str(mut d)?) }
+    }
+    dd_end(mut d)?
+    out
+}
+
+priv fn skip_logical_deps(mut d: DuckDeser) fails { Bad } {
+    if dd_opt(mut d, 100)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n {
+            // LogicalDependency: 100 entry (CatalogEntryInfo), 101 catalog (string)
+            if dd_opt(mut d, 100)? {
+                if dd_opt(mut d, 100)? { let _ = dd_uleb(mut d)? }
+                if dd_opt(mut d, 101)? { let _ = dd_str(mut d)? }
+                if dd_opt(mut d, 102)? { let _ = dd_str(mut d)? }
+                if dd_opt(mut d, 103)? { let _ = read_qualified_name(mut d)? }
+                dd_end(mut d)?
+            }
+            if dd_opt(mut d, 101)? { let _ = dd_str(mut d)? }
+            dd_end(mut d)?
+        }
+    }
+    dd_end(mut d)?
+}
+
+priv fn skip_constraint(mut d: DuckDeser) fails { Bad } {
+    dd_expect(mut d, 100)?
+    let kind: u8 = dd_uleb(mut d)?.to_u8()
+    // ConstraintType: NOT_NULL=1, CHECK=2, UNIQUE=3, FOREIGN_KEY=4
+    match kind {
+        1 => {
+            if dd_opt(mut d, 200)? { let _ = dd_uleb(mut d)? }
+        }
+        3 => {
+            if dd_opt(mut d, 200)? { let _ = dd_bool(mut d)? }
+            if dd_opt(mut d, 201)? { let _ = dd_uleb(mut d)? }
+            if dd_opt(mut d, 202)? {
+                let n: u64 = dd_uleb(mut d)?
+                for _ in 0..n { let _ = dd_str(mut d)? }
+            }
+        }
+        4 => {
+            for fid in [200u16, 201] {
+                if dd_opt(mut d, fid)? {
+                    let n: u64 = dd_uleb(mut d)?
+                    for _ in 0..n { let _ = dd_str(mut d)? }
+                }
+            }
+            if dd_opt(mut d, 202)? { let _ = dd_uleb(mut d)? }
+            if dd_opt(mut d, 203)? { let _ = dd_str(mut d)? }
+            if dd_opt(mut d, 204)? { let _ = dd_str(mut d)? }
+            for fid in [205u16, 206] {
+                if dd_opt(mut d, fid)? {
+                    let n: u64 = dd_uleb(mut d)?
+                    for _ in 0..n { let _ = dd_uleb(mut d)? }
+                }
+            }
+            if dd_opt(mut d, 207)? { let _ = read_qualified_name(mut d)? }
+        }
+        _ => fail unsupported("CHECK constraints in DuckDB catalog tables")
+    }
+    dd_end(mut d)?
+}
+
+priv fn skip_index_storage_info(mut d: DuckDeser) fails { Bad } {
+    if dd_opt(mut d, 100)? { let _ = dd_str(mut d)? }
+    if dd_opt(mut d, 101)? { let _ = dd_uleb(mut d)? }
+    if dd_opt(mut d, 102)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n {
+            if dd_opt(mut d, 100)? { let _ = dd_uleb(mut d)? }
+            if dd_opt(mut d, 101)? {
+                let m: u64 = dd_uleb(mut d)?
+                for _ in 0..m { let _ = dd_uleb(mut d)? }
+            }
+            if dd_opt(mut d, 102)? {
+                let m: u64 = dd_uleb(mut d)?
+                for _ in 0..m { let _ = read_duck_block_ptr(mut d)? }
+            }
+            for fid in [103u16, 104, 105] {
+                if dd_opt(mut d, fid)? {
+                    let m: u64 = dd_uleb(mut d)?
+                    for _ in 0..m { let _ = dd_uleb(mut d)? }
+                }
+            }
+            dd_end(mut d)?
+        }
+    }
+    if dd_opt(mut d, 103)? {
+        let n: u64 = dd_uleb(mut d)?
+        for _ in 0..n {
+            if dd_opt(mut d, 0)? { let _ = dd_str(mut d)? }
+            if dd_opt(mut d, 1)? { skip_duck_value(mut d)? }
+            dd_end(mut d)?
+        }
+    }
+    dd_end(mut d)?
+}
+
+/// Reads a `CreateInfo` object. Returns `.Some(DuckTableMeta)` for `TABLE_ENTRY`, `.None` for other supported catalog entries.
+priv fn read_create_info(mut d: DuckDeser) -> Option<DuckTableMeta> fails { Bad } {
+    dd_expect(mut d, 100)?
+    let cat_type: u8 = dd_uleb(mut d)?.to_u8()
+    let schema: str = "main"
+    if dd_opt(mut d, 101)? { let _ = dd_str(mut d)? }
+    if dd_opt(mut d, 102)? { schema = dd_str(mut d)? }
+    if dd_opt(mut d, 103)? { let _ = dd_bool(mut d)? }
+    if dd_opt(mut d, 104)? { let _ = dd_bool(mut d)? }
+    if dd_opt(mut d, 105)? { let _ = dd_uleb(mut d)? }
+    if dd_opt(mut d, 106)? { let _ = dd_str(mut d)? }
+    if dd_opt(mut d, 107)? { skip_duck_value(mut d)? }
+    if dd_opt(mut d, 108)? {
+        // InsertionOrderPreservingMap<string>: 100 map (vector<pair<string, string>>)
+        if dd_opt(mut d, 100)? {
+            let n: u64 = dd_uleb(mut d)?
+            for _ in 0..n {
+                if dd_opt(mut d, 0)? { let _ = dd_str(mut d)? }
+                if dd_opt(mut d, 1)? { let _ = dd_str(mut d)? }
+                dd_end(mut d)?
+            }
+        }
+        dd_end(mut d)?
+    }
+    if dd_opt(mut d, 109)? { skip_logical_deps(mut d)? }
+    if dd_opt(mut d, 110)? { let _ = dd_str(mut d)? }
+    let qname: Vec<str> = if dd_opt(mut d, 111)? { read_qualified_name(mut d)? } else { [] }
+    // CatalogType::TABLE_ENTRY = 1, SCHEMA_ENTRY = 2, VIEW_ENTRY = 3, INDEX_ENTRY = 4, SEQUENCE_ENTRY = 7, TYPE_ENTRY = 8
+    let out: Option<DuckTableMeta> = .None
+    if cat_type == 1 {
+        let tname: str = if dd_opt(mut d, 200)? { dd_str(mut d)? } else { "" }
+        if qname.len() >= 2 {
+            if tname.len() == 0 { tname = qname[qname.len() - 1].clone() }
+            if qname.len() >= 3 { schema = qname[qname.len() - 2].clone() }
+            else if qname[0].len() > 0 { schema = qname[0].clone() }
+        }
+        let cols: Vec<DuckColDef> = []
+        dd_expect(mut d, 201)?
+        if dd_opt(mut d, 100)? {
+            let n: u64 = dd_uleb(mut d)?
+            for _ in 0..n {
+                let cname: str = if dd_opt(mut d, 100)? { dd_str(mut d)? } else { "" }
+                dd_expect(mut d, 101)?
+                let ctype: DuckType = read_duck_type(mut d)?
+                if dd_opt(mut d, 102)? {
+                    if dd_bool(mut d)? { fail unsupported("default/generated expressions in DuckDB catalog columns") }
+                }
+                let category: u8 = if dd_opt(mut d, 103)? { dd_uleb(mut d)?.to_u8() } else { 0 }
+                if dd_opt(mut d, 104)? { let _ = dd_uleb(mut d)? }
+                if dd_opt(mut d, 105)? { skip_duck_value(mut d)? }
+                if dd_opt(mut d, 106)? {
+                    if dd_opt(mut d, 100)? {
+                        let m: u64 = dd_uleb(mut d)?
+                        for _ in 0..m {
+                            if dd_opt(mut d, 0)? { let _ = dd_str(mut d)? }
+                            if dd_opt(mut d, 1)? { let _ = dd_str(mut d)? }
+                            dd_end(mut d)?
+                        }
+                    }
+                    dd_end(mut d)?
+                }
+                dd_end(mut d)?
+                cols.push(DuckColDef { name: move cname, typ: move ctype, generated: category != 0 })
+            }
+        }
+        dd_end(mut d)?
+        if dd_opt(mut d, 202)? {
+            let n: u64 = dd_uleb(mut d)?
+            for _ in 0..n {
+                if dd_bool(mut d)? { skip_constraint(mut d)? }
+            }
+        }
+        if dd_opt(mut d, 203)? { if dd_bool(mut d)? { fail unsupported("CREATE TABLE AS query in DuckDB checkpoint") } }
+        if dd_opt(mut d, 204)? { let n: u64 = dd_uleb(mut d)?; if n > 0 { fail unsupported("partition expressions in DuckDB catalog") } }
+        if dd_opt(mut d, 205)? { let n: u64 = dd_uleb(mut d)?; if n > 0 { fail unsupported("sort expressions in DuckDB catalog") } }
+        if dd_opt(mut d, 206)? { let n: u64 = dd_uleb(mut d)?; if n > 0 { fail unsupported("table option expressions in DuckDB catalog") } }
+        out = .Some(DuckTableMeta { schema: move schema, name: move tname, columns: move cols })
+    } else if cat_type == 2 {
+        // SCHEMA_ENTRY: 200 options
+        if dd_opt(mut d, 200)? { let n: u64 = dd_uleb(mut d)?; if n > 0 { fail unsupported("schema option expressions in DuckDB catalog") } }
+    } else if cat_type == 7 {
+        // SEQUENCE_ENTRY: 200..209
+        if dd_opt(mut d, 200)? { let _ = dd_str(mut d)? }
+        if dd_opt(mut d, 201)? { let _ = dd_uleb(mut d)? }
+        if dd_opt(mut d, 202)? { let _ = dd_sleb(mut d, 64)? }
+        if dd_opt(mut d, 203)? { let _ = dd_sleb(mut d, 64)? }
+        if dd_opt(mut d, 204)? { let _ = dd_sleb(mut d, 64)? }
+        if dd_opt(mut d, 205)? { let _ = dd_sleb(mut d, 64)? }
+        if dd_opt(mut d, 206)? { let _ = dd_sleb(mut d, 64)? }
+        if dd_opt(mut d, 207)? { let _ = dd_bool(mut d)? }
+        if dd_opt(mut d, 208)? { if dd_bool(mut d)? { let _ = dd_sleb(mut d, 64)? } }
+    } else if cat_type == 8 {
+        // TYPE_ENTRY: 200 name, 201 type
+        if dd_opt(mut d, 200)? { let _ = dd_str(mut d)? }
+        if dd_opt(mut d, 201)? { let _ = read_duck_type(mut d)? }
+    } else {
+        fail unsupported("catalog entry type $cat_type in DuckDB checkpoint")
+    }
+    dd_end(mut d)?
+    out
+}
+
+/// Reads all table definitions from the root checkpoint metadata chain of `file`.
+priv fn read_checkpoint_tables(f: DuckFile) -> Vec<DuckTableMeta> fails { Bad } {
+    if f.meta_block == DUCK_INVALID_PTR { return [] }
+    let stream: Vec<u8> = duck_meta_chain(f, DuckMetaPtr { block_pointer: f.meta_block, offset: 0 })?
+    let d: DuckDeser = duck_deser(f, move stream)
+    let tables: Vec<DuckTableMeta> = []
+    if !dd_opt(mut d, 100)? { return tables }
+    let n_entries: u64 = dd_uleb(mut d)?
+    for _ in 0..n_entries {
+        dd_expect(mut d, 99)?
+        let etype: u8 = dd_uleb(mut d)?.to_u8()
+        dd_expect(mut d, 100)?
+        let present: bool = dd_bool(mut d)?
+        if !present { fail corrupt("DuckDB checkpoint entry missing CreateInfo") }
+        let meta: Option<DuckTableMeta> = read_create_info(mut d)?
+        if etype == 1 {
+            // Table entry followed by table_pointer (101), total_rows (102), index_pointers (103), index_storage_infos (104), next_row_id (105).
+            dd_expect(mut d, 101)?
+            let tptr: DuckMetaPtr = read_duck_meta_ptr(mut d)?
+            dd_expect(mut d, 102)?
+            let total_rows: u64 = dd_uleb(mut d)?
+            if dd_opt(mut d, 103)? {
+                let m: u64 = dd_uleb(mut d)?
+                for _ in 0..m { let _ = read_duck_block_ptr(mut d)? }
+            }
+            if dd_opt(mut d, 104)? {
+                let m: u64 = dd_uleb(mut d)?
+                for _ in 0..m { skip_index_storage_info(mut d)? }
+            }
+            if dd_opt(mut d, 105)? { let _ = dd_uleb(mut d)? }
+            if move meta is .Some(tm) {
+                tm.total_rows = total_rows
+                tm.table_pointer = tptr
+                tables.push(move tm)
+            }
+        } else if etype == 4 {
+            // INDEX_ENTRY: optional legacy 101 root_block_pointer
+            if dd_opt(mut d, 101)? { let _ = read_duck_block_ptr(mut d)? }
+        }
+        dd_end(mut d)?
+    }
+    dd_end(mut d)?
+    tables
+}

@@ -1,0 +1,155 @@
+/// In-memory DuckDB catalog reader for DuckLake (`ducklake:duckdb:...` and `.ducklake` / `.duckdb` files).
+namespace ducklake
+
+priv struct DuckTable {
+    priv name: str,
+    priv columns: Vec<str>,
+    /// All rows indexed by physical row_id; deleted rows have `alive[i] == false`.
+    priv rows: Vec<Vec<Cell>>,
+    priv alive: Vec<bool>,
+}
+
+priv struct DuckDb {
+    priv tables: Vec<DuckTable>,
+}
+
+/// Opens a DuckDB single-file database image together with its optional `.wal` and `.checkpoint.wal` logs.
+priv fn open_duckdb(move file_bytes: Vec<u8>, wal: [u8], ckpt_wal: [u8]) -> DuckDb fails { Bad } {
+    let f: DuckFile = parse_duck_file(move file_bytes)?
+    let metas: Vec<DuckTableMeta> = read_checkpoint_tables(f)?
+    let tables: Vec<DuckTable> = Vec.with_capacity(metas.len())
+    for m in metas {
+        let cols: Vec<str> = [c.name.clone() for c in m.columns if !c.generated]
+        let phys_types: Vec<DuckType> = [c.typ.clone() for c in m.columns if !c.generated]
+        let (rows, alive) = read_checkpoint_table_rows(f, m, phys_types) catch {
+            Bad.Corrupt { what } => fail corrupt("DuckDB table ${m.name}: $what")
+            Bad.Unsupported { what } => fail unsupported("DuckDB table ${m.name}: $what")
+            e => fail e
+        }
+        tables.push(DuckTable { name: m.name.clone(), columns: move cols, rows: move rows, alive: move alive })
+    }
+    if wal.len() > 0 { replay_duck_wal(f, wal, mut tables)? }
+    if ckpt_wal.len() > 0 { replay_duck_wal(f, ckpt_wal, mut tables)? }
+    DuckDb { tables: move tables }
+}
+
+priv fn read_checkpoint_table_rows(f: DuckFile, m: DuckTableMeta, phys_types: Vec<DuckType>) -> (Vec<Vec<Cell>>, Vec<bool>) fails { Bad } {
+    if m.table_pointer.block_pointer == DUCK_INVALID_PTR {
+        return ([], [])
+    }
+    let stream: Vec<u8> = duck_meta_chain(f, m.table_pointer)?
+    let d: DuckDeser = duck_deser(f, move stream)
+    skip_table_statistics(mut d, m.columns)?
+    duck_take(f, d.taken)?
+    let rg_count: u64 = dd_u64(mut d)?
+    let rows: Vec<Vec<Cell>> = []
+    let alive: Vec<bool> = []
+    for _ in 0..rg_count {
+        let rg: DuckRowGroupPtr = read_duck_row_group_ptr(mut d)?
+        let gcount: u64 = rg.tuple_count
+        if gcount == 0 { continue }
+        duck_take(f, std.u64.saturating_mul(gcount, phys_types.len() + 1))?
+        // Decode row-group delete vector if any delete_pointers are present (RowVersionManager::Deserialize).
+        let del_mask: Vec<bool> = [false for _ in 0..gcount]
+        if rg.delete_pointers.len() > 0 && rg.delete_pointers[0].block_pointer != DUCK_INVALID_PTR {
+            let dstream: Vec<u8> = duck_meta_chain(f, rg.delete_pointers[0])?
+            let dd: DuckDeser = duck_deser(f, move dstream)
+            let vec_size: u64 = f.vector_size
+            let chunk_count: u64 = dd_u64(mut dd)?
+            for _ in 0..chunk_count {
+                let vec_idx: u64 = dd_u64(mut dd)?
+                let ctype: u8 = dd_u8(mut dd)?
+                if vec_idx > (gcount - 1) / vec_size { fail corrupt("DuckDB delete vector $vec_idx is past the rows") }
+                duck_take(f, vec_size)?
+                let base_row: u64 = vec_idx * vec_size
+                let end_row: u64 = std.num.min(gcount, base_row + vec_size)
+                if ctype == 0 {
+                    // CONSTANT_INFO: entire vector is deleted
+                    let _ = dd_u64(mut dd)?
+                    for r in base_row..end_row { del_mask[r] = true }
+                } else if ctype == 1 {
+                    // VECTOR_INFO: start + ValidityMask (valid bit == deleted)
+                    let _ = dd_u64(mut dd)?
+                    let flag: u8 = dd_u8(mut dd)?
+                    if flag == 0 {
+                        // BITMASK
+                        let mask_bytes: u64 = (vec_size + 7) / 8
+                        let mb: Vec<u8> = dd_bytes(mut dd, mask_bytes)?
+                        for r in base_row..end_row {
+                            let j: u64 = r - base_row
+                            if ((mb[j / 8] >> (j & 7).to_u8()) & 1) != 0 { del_mask[r] = true }
+                        }
+                    } else if flag == 1 || flag == 2 {
+                        // VALID_VALUES (1: listed rows are deleted) or INVALID_VALUES (2: listed rows are alive)
+                        let n: u64 = dd_u32(mut dd)?.to_u64()
+                        if flag == 2 {
+                            for r in base_row..end_row { del_mask[r] = true }
+                        }
+                        let is_u32: bool = vec_size >= 65535
+                        for _ in 0..n {
+                            let idx: u64 = if is_u32 { dd_u32(mut dd)?.to_u64() } else { dd_u16(mut dd)?.to_u64() }
+                            let r: u64 = base_row + idx
+                            if r < end_row { del_mask[r] = flag == 1 }
+                        }
+                    } else {
+                        fail corrupt("DuckDB delete ValidityMask flag $flag invalid")
+                    }
+                } else if ctype != 2 {
+                    fail corrupt("DuckDB ChunkInfoType $ctype invalid")
+                }
+            }
+        }
+        let col_cells: Vec<Vec<Cell>> = Vec.with_capacity(phys_types.len())
+        for ci in 0..phys_types.len() {
+            if ci >= rg.data_pointers.len() {
+                col_cells.push([.Null for _ in 0..gcount])
+                continue
+            }
+            let cstream: Vec<u8> = duck_meta_chain(f, rg.data_pointers[ci])?
+            let cd: DuckDeser = duck_deser(f, move cstream)
+            let pcol: DuckPersistCol = read_duck_persist_col(mut cd, phys_types[ci])?
+            col_cells.push(decode_duck_column(f, pcol, gcount)?)
+        }
+        for r in 0..gcount {
+            rows.push([col_cells[c][r].clone() for c in 0..col_cells.len()])
+            alive.push(!del_mask[r])
+        }
+    }
+    (move rows, move alive)
+}
+
+priv fn has_duckdb_table(db: DuckDb, name: str) -> bool {
+    find_duck_table(db.tables, name) is .Some(_)
+}
+
+/// Reads live rows of table `name` in `db`, optionally filtering by `only = (col_name, int_val)`.
+priv fn duckdb_rows_of(db: DuckDb, name: str, only: Option<(str, i64)>) -> Rows fails { Bad } {
+    let .Some(idx) = find_duck_table(db.tables, name) else {
+        fail corrupt("DuckDB catalog has no table $name")
+    }
+    let t: view DuckTable = db.tables[idx]
+    let filter_col: Option<u64> = match only {
+        .None => .None
+        .Some((cname, _)) => {
+            let found: Option<u64> = .None
+            for ci in 0..t.columns.len() {
+                if std.text.eq_ignore_ascii_case(t.columns[ci], cname) { found = .Some(ci); break }
+            }
+            found
+        }
+    }
+    let out_rows: Vec<Vec<Cell>> = []
+    for r in 0..t.rows.len() {
+        if !t.alive[r] { continue }
+        if only is .Some((_, want)) && filter_col is .Some(ci) {
+            let ok: bool = match t.rows[r][ci] {
+                .Int(v) => v == want
+                .Text(s) => { let p: Option<i64> = try std.num.parse_i64(s); p == .Some(want) }
+                _ => false
+            }
+            if !ok { continue }
+        }
+        out_rows.push(t.rows[r].clone())
+    }
+    Rows { table: name.clone(), columns: t.columns.clone(), rows: move out_rows }
+}

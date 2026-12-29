@@ -8,8 +8,11 @@ namespace objstore
 
 pub struct Crew {
     priv calls: std.sync.Semaphore,
-    /// Workers that sleep or are about to.
+    /// Helper workers that sleep or are about to.
     priv asleep: std.sync.Atomic<u64>,
+    priv caller_calls: std.sync.Semaphore,
+    /// Caller workers without requests in flight that sleep or are about to.
+    priv callers_asleep: std.sync.Atomic<u64>,
     /// How many workers issue requests now. It only grows: a link that kept them busy once will again.
     priv callers: std.sync.Atomic<u64>,
 }
@@ -23,7 +26,15 @@ priv const WATCH_NS: u64 = 50_000_000
 /// How long a worker sleeps at most before it looks again by itself.
 priv const NAP_NS: u64 = 5_000_000
 
-fn Crew.new() -> Crew { Crew { calls: std.sync.Semaphore.new(0), asleep: std.sync.Atomic.new(0u64), callers: std.sync.Atomic.new(FIRST_CALLERS) } }
+pub fn Crew.new() -> Crew {
+    Crew {
+        calls: std.sync.Semaphore.new(0),
+        asleep: std.sync.Atomic.new(0u64),
+        caller_calls: std.sync.Semaphore.new(0),
+        callers_asleep: std.sync.Atomic.new(0u64),
+        callers: std.sync.Atomic.new(FIRST_CALLERS),
+    }
+}
 
 /// The workers that issue requests now.
 pub fn Pool.callers(p: Pool) -> u64 { std.num.min(p.workers(), p.crew.callers.load(.Acquire)) }
@@ -82,14 +93,52 @@ pub fn Crew.get_up(c: Crew) { let _ = c.asleep.fetch_sub(1, .AcqRel) }
 /// Sleeps until [[Crew.wake]], or for [[NAP_NS]].
 pub fn Crew.sleep(c: Crew) { let _ = c.calls.acquire_timeout(1, std.time.nanos(NAP_NS)) }
 
+/// The same for a caller that has no requests in flight. Separate from [[Crew.asleep]] so [[Crew.has_sleepers]] stays helper-only.
+pub fn Crew.lie_down_caller(c: Crew) { let _ = c.callers_asleep.fetch_add(1, .AcqRel) }
+
+pub fn Crew.get_up_caller(c: Crew) { let _ = c.callers_asleep.fetch_sub(1, .AcqRel) }
+
+/// Sleeps until woken, or for [[NAP_NS]].
+pub fn Crew.sleep_caller(c: Crew) { let _ = c.caller_calls.acquire_timeout(1, std.time.nanos(NAP_NS)) }
+
+/// Sleeps until woken, or for `ns`.
+pub fn Crew.sleep_caller_for(c: Crew, ns: u64) { let _ = c.caller_calls.acquire_timeout(1, std.time.nanos(ns)) }
+
+/// Releases up to `most` permits, never exceeding `asleep`, so repeated wakes don't pile up surplus permits across turns or scans.
+priv fn wake_sem(sem: std.sync.Semaphore, asleep: std.sync.Atomic<u64>, most: u64) -> u64 {
+    let waiting: u64 = asleep.load(.Acquire)
+    if waiting == 0 || most == 0 { return 0 }
+    let n: u64 = std.num.min(std.u64.saturating_sub(waiting, sem.available_permits()), most)
+    if n > 0 { sem.release(n) }
+    n
+}
+
 /// Wakes one worker, if any sleeps.
-pub fn Crew.wake(c: Crew) { if c.asleep.load(.Acquire) > 0 { c.calls.release(1) } }
+pub fn Crew.wake(c: Crew) { c.wake_some(1) }
 
-/// Wakes all of them.
-pub fn Crew.wake_all(c: Crew) { c.wake_some(std.u64.MAX) }
+/// Wakes one sleeping helper, if any.
+pub fn Crew.wake_helper(c: Crew) { let _ = wake_sem(c.calls, c.asleep, 1) }
 
-/// Wakes `most` of them, or all if they are fewer.
+/// Wakes one sleeping caller, if any.
+pub fn Crew.wake_caller(c: Crew) { let _ = wake_sem(c.caller_calls, c.callers_asleep, 1) }
+
+/// Wakes up to `most` sleeping callers.
+pub fn Crew.wake_callers(c: Crew, most: u64) { let _ = wake_sem(c.caller_calls, c.callers_asleep, most) }
+
+/// Wakes all sleeping helpers and callers.
+pub fn Crew.wake_all(c: Crew) {
+    let _ = wake_sem(c.calls, c.asleep, std.u64.MAX)
+    let _ = wake_sem(c.caller_calls, c.callers_asleep, std.u64.MAX)
+}
+
+/// Wakes `most` sleeping workers, helpers first and then callers.
 pub fn Crew.wake_some(c: Crew, most: u64) {
-    let n: u64 = std.num.min(c.asleep.load(.Acquire), most)
-    if n > 0 { c.calls.release(n) }
+    let h: u64 = wake_sem(c.calls, c.asleep, most)
+    if most > h { let _ = wake_sem(c.caller_calls, c.callers_asleep, most - h) }
+}
+
+/// Discards permits left behind by an earlier scan when nobody is asleep.
+pub fn Crew.drain(c: Crew) {
+    if c.asleep.load(.Acquire) == 0 { while c.calls.available_permits() > 0 && c.calls.acquire_timeout(1, std.time.nanos(0)) {} }
+    if c.callers_asleep.load(.Acquire) == 0 { while c.caller_calls.available_permits() > 0 && c.caller_calls.acquire_timeout(1, std.time.nanos(0)) {} }
 }

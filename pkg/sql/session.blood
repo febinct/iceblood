@@ -14,7 +14,7 @@ pub struct Setting {
     /// Retain unquoted literal types for storage callbacks.
     pub numeric: bool = false,
     pub boolean: bool = false,
-    /// Of `MAP {'name': 'value'}`.
+    /// Of `MAP {'name': 'value'}`, or of a list with no names.
     pub pairs: Vec<(str, str)>,
     /// Explicit MAP, including an empty MAP, as distinct from a struct.
     pub is_map: bool = false,
@@ -27,8 +27,9 @@ pub enum SessionStep {
     Attach { place: str, name: str, replace: bool, absent: bool, settings: Vec<Setting>, at: u64 }
     Detach { name: str, absent: bool }
     Use { path: Vec<str> }
-    CreateSecret { name: str, replace: bool, absent: bool, storage: str, persistent: bool, settings: Vec<Setting>, at: u64 }
-    DropSecret { name: str, absent: bool, storage: str }
+    /// `storage` is as in `CREATE SECRET name IN storage`, or empty.
+    CreateSecret { name: str, storage: str, persistent: bool, replace: bool, absent: bool, settings: Vec<Setting>, at: u64 }
+    DropSecret { name: str, storage: str, absent: bool }
     /// `INSTALL` or `LOAD`, which DuckDB needs before it can do some things.
     Extension { name: str }
 }
@@ -61,7 +62,7 @@ pub fn parse_step(text: str) -> Option<SessionStep> fails { SyntaxError } {
 priv const STORED_HOW: [str; 7] = ["type", "read_write", "storage_version", "block_size", "row_group_size", "encryption_cipher", "compress"]
 
 /// `ATTACH ':memory:' AS name`, or none, with nothing read, if the statement is another one.
-fn Parser.attached_memory(mut p: Parser) -> Option<Statement> fails { SyntaxError } {
+pub fn Parser.attached_memory(mut p: Parser) -> Option<Statement> fails { SyntaxError } {
     let from: u64 = p.i
     if !p.take_word("attach") { return .None }
     let replace: bool = p.is_word("or") && p.word_at(1, "replace")
@@ -99,7 +100,7 @@ fn Parser.attached_memory(mut p: Parser) -> Option<Statement> fails { SyntaxErro
     .Some(.AttachMemory { name: move name, replace: replace, absent: absent })
 }
 
-fn Parser.step(mut p: Parser) -> Option<SessionStep> fails { SyntaxError } {
+pub fn Parser.step(mut p: Parser) -> Option<SessionStep> fails { SyntaxError } {
     let at: u64 = p.tokens[p.i].at
     // It holds tables, so it is a statement.
     if p.attached_memory()? is .Some(_) { return .None }
@@ -138,15 +139,15 @@ fn Parser.step(mut p: Parser) -> Option<SessionStep> fails { SyntaxError } {
             return .None
         }
         let absent: bool = p.if_not_exists()
-        let name: str = if p.is_symbol("(") || p.is_word("in") { "" } else { p.any_name("a name")? }
+        let name: str = if p.is_symbol("(") || p.is_word("in") && !p.symbol_at(1, "(") { "" } else { p.any_name("a name")? }
         let storage: str = if p.take_word("in") { std.text.lower(p.any_name("a secret storage name")?) } else { "" }
-        if persistent && (storage is "" | "memory") {
+        if persistent && (storage is "" | "memory" | "connection") {
             fail SyntaxError { at: at, what: "secrets aren't kept: PERSISTENT requires an explicit extension storage" }
         }
         return .Some(.CreateSecret { name: name, storage: storage, persistent: persistent, replace: replace, absent: absent, settings: p.settings(true)?, at: at })
     }
-    if p.is_word("drop") && p.word_at(1, "secret") {
-        p.i += 2
+    if p.is_word("drop") && (p.word_at(1, "secret") || p.word_at(1, "temporary") && p.word_at(2, "secret")) {
+        p.i += if p.word_at(1, "secret") { 2 } else { 3 }
         let absent: bool = p.if_exists()?
         let name = p.any_name("a secret's name")?
         let storage: str = if p.take_word("from") { std.text.lower(p.any_name("a secret storage name")?) } else { "" }
@@ -155,13 +156,13 @@ fn Parser.step(mut p: Parser) -> Option<SessionStep> fails { SyntaxError } {
     .None
 }
 
-fn Parser.text_value(mut p: Parser, wanted: str) -> str fails { SyntaxError } {
+priv fn Parser.text_value(mut p: Parser, wanted: str) -> str fails { SyntaxError } {
     if p.tokens[p.i].kind != .Text { fail p.unexpected(wanted) }
     p.i += 1
     p.tokens[p.i - 1].text.clone()
 }
 
-fn Parser.settings(mut p: Parser, secret: bool = false) -> Vec<Setting> fails { SyntaxError } {
+pub fn Parser.settings(mut p: Parser, secret: bool = false) -> Vec<Setting> fails { SyntaxError } {
     p.expect_symbol("(")?
     let out: Vec<Setting> = []
     loop {
@@ -179,6 +180,8 @@ fn Parser.settings(mut p: Parser, secret: bool = false) -> Vec<Setting> fails { 
                 if !p.take_symbol(",") { break }
             }
             p.expect_symbol("]")?
+            // Native providers read unnamed pairs. Extension providers receive a typed list.
+            if s.name == "scope" { s.pairs = [("", item.clone()) for item in items] }
             s.items = .Some(move items)
         } else if p.is_symbol("{") || p.is_word("map") && p.symbol_at(1, "{") {
             s.is_map = p.take_word("map")
@@ -191,6 +194,15 @@ fn Parser.settings(mut p: Parser, secret: bool = false) -> Vec<Setting> fails { 
                 if !p.take_symbol(",") { break }
             }
             p.expect_symbol("}")?
+        } else if s.name == "scope" && (p.is_symbol("[") || p.is_symbol("(")) {
+            let end: str = if p.is_symbol("[") { "]" } else { ")" }
+            p.i += 1
+            loop {
+                s.pairs.push(("", p.text_value("the start of a URL in quotes")?))
+                if !p.take_symbol(",") { break }
+            }
+            p.expect_symbol(end)?
+            if secret { s.items = .Some([v.clone() for (_, v) in s.pairs]) }
         } else if p.is_symbol(",") || p.is_symbol(")") {
             // As in DuckDB, a name alone turns something on.
             s.value = "true"

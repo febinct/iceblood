@@ -1,37 +1,45 @@
 # Verification
 
-Property, differential and model tests built on Blood's [`pkg/verify`](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/verify). They run with `blood test pkg/NAME` and in CI on Linux, macOS and Windows.
+Property, differential and model tests built on Blood's [`pkg/verify`](https://github.com/anomalyco/blood/tree/v0.0.24/pkg/verify). They run with `blood test pkg/NAME` and in CI on Linux, macOS and Windows.
 
 ## Setup
 
 - **Dependency:** `cd pkg/NAME && blood pkg add verify --test` adds `verify` to the package's `test_deps`. `package.lock` pins its commit. It is not linked into any binary, but Blood verifies the lock on every build, so a new clone needs `blood pkg fetch` first.
-- **File names:** models are in `*_model_tests.blood`, property and differential tests in `*_props_tests.blood`, reference implementations in `naive_tests.blood`.
-- **Seeds:** every property has a fixed seed, so CI failures reproduce locally. Change `seed` or raise `trials` to search further.
+- **File names:** models are in `*_model_tests.blood`. Properties live beside unit tests or in `*_props_tests.blood`. The scalar reference decoders are in `naive_tests.blood`.
+- **Seeds:** CI runs fixed campaigns. Increase `trials` or change the seed to search further. A manual Compare run includes an additional sweep of object read plans. Reproduce the range with `blood test pkg/objstore -k "every wanted byte" --seeds 8:100` and reproduce a failure with `--seed S`. A root that takes a tape can also use `--fuzz 100` and `--replay TOKEN` in the VM.
+- **Replay:** `verify.property` shrinks a false result and `verify.compare` shrinks a mismatch. Copy the reported `bt1_` token into `replay: "TOKEN"` in that property's options to run just that input. For a regression, remove `replay` and add `regress: ["TOKEN"]` to run it before the generated cases. See [the histogram cutoff](../pkg/exec/cutoff_tests.blood) for a tape built from explicit choices. A change to the generator can invalidate a tape. Keep an explicit example when the data is easier to read than its choices.
+- **Witnesses:** draw each choice from the tape and start mutable state inside each trial. When testing reuse, draw the whole sequence in one trial. Return false on mismatches and use `t.show("name", value)` to include values in the final replay. A trap ends the test before the property can shrink it.
 - **Seeded bugs:** `verify.breaks` runs the generator of a property against an implementation with a known bug and fails if the bug goes undetected.
 
-## Decoders and deletes
+## Property and differential tests
 
-Each implementation is compared with a reference written from the format specification that decodes one value, bit or byte at a time. Inputs include streams no writer of ours produces and corrupted ones, which both sides must reject.
+Cases count fresh trials. Reference decoders read one value, bit or byte at a time. Round trips check our own encoders, and corrupt inputs with a known defect must return the expected error. An arbitrary byte change may still give a legal page, so those cursor tests only require that reading it finishes without a trap.
 
 | Code | Properties | Cases | Seeded bugs |
 |---|---|---|---|
 | Parquet RLE / bit-packed hybrid, definition levels (`pkg/parquet`) | Full decode, batched decode, skip and positional decode equal the reference at bit widths 0 to 32; varints of 1 to 11 bytes | 18,000 | Truncated run header, truncated run value, 32-bit load window, dropped partial group, unchecked maximum level |
 | Dictionary predicates and aggregates (`pkg/parquet`) | Equality, set membership, code marking and 128-bit sums equal row-at-a-time evaluation | 17,000 | Unchecked dictionary bound |
 | `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` (`pkg/parquet`) | Values and end offset equal the reference | 5,500 | Missing 32-bit wraparound |
+| ALP pages (`pkg/parquet`) | Floating-point bytes and exceptions agree with the bit-by-bit decoder | 2,000 | |
+| Text filters (`pkg/parquet`) | Prefix comparisons, multiple ranges and clipped endpoints agree with comparisons of complete strings | 8,000 | |
 | SIMD range filter and null spreading (`pkg/parquet`) | SIMD and scalar paths equal the reference | 4,000 | |
 | Snappy, LZ4 raw blocks (`pkg/parquet`, `pkg/lz4`) | SIMD and scalar decoders equal the reference on arbitrary token streams; LZ4 compression round-trips | 18,500 | Overlapping match copied in one load, truncated offset, truncated length, match before the start of the block, unchecked output size, missing final literals |
-| Zstandard frames (`pkg/zstd`) | Frames of `std` round-trip; on frames of `std` and libzstd, damaged, cut short, concatenated or given too little room, the decoder returns the bytes of `std.compress.zstd` or refuses with it, and writes nothing outside its output | 9,500 | |
+| Zstandard frames (`pkg/zstd`) | Round trips and sequences of concatenated, damaged and intact frames in shared scratch space agree with `std.compress.zstd`. Another 7,515 checks use five libzstd frames and their variants | 800 | |
 | Zstd, Gzip, LZ4 pages (`pkg/parquet`) | Round trip; a page whose size differs from its header is rejected | 800 | |
-| Column cursors (`pkg/parquet`) | Any sequence of read, selective read, range filter, dictionary filter and skip over chunks of mixed encodings, codecs, page versions and null patterns equals the input rows; corrupted chunks never trap; an offset index that contradicts the pages is rejected | 6,000 | Nulls read as values, skips that count values instead of rows, exclusive upper bound, filter that restores rows |
+| Column cursors (`pkg/parquet`) | Any sequence of read, selective read, range filter, dictionary filter and skip over chunks of mixed encodings, codecs, page versions and null patterns equals the input rows. Arbitrary changes must never trap. Wrong row counts and out-of-file spans must give `InvalidPage` and `Truncated` respectively | 6,100 | Nulls read as values, skips that count values instead of rows, exclusive upper bound, filter that restores rows |
+| String cursors (`pkg/parquet`) | Plain and delta-encoded strings agree with a list model. Arbitrary changes must never trap. Invalid lengths must give `Truncated` | 2,600 | |
 | Size limits (`pkg/parquet`) | No valid file within the [documented maximums](parquet.md) is refused: pages at the maximum compression ratio of each codec, pages past 64 MiB and 16,777,216 values, dictionaries of 9 million values, a row group of 2³¹ − 1 rows, footers past 128 MiB, 65,536 columns and 65,536 metadata keys | 500 | |
 | Roaring bitmaps (`pkg/bitmap`) | Construction, set algebra, range updates, rank, select and serialization equal a sorted list; decoding equals a reader written from [RoaringFormatSpec](https://github.com/RoaringBitmap/RoaringFormatSpec); unsorted arrays are rejected and adjacent runs merged at any position | 6,260 | Containers cut at 4,096 values, lost last container, rejected empty buckets, rejected adjacent runs |
-| Deletion vectors (`pkg/iceberg`) | Round trip; every single-byte change and truncation is rejected; a blob with a valid checksum and corrupted bitmap yields ascending positions or an error | 4,500 | |
-| Row deletes (`pkg/scan`) | Selection masks, position merging and delete file pruning equal a list of rows; a scan of a file with 5 row groups returns the rows that are not deleted, with and without page indexes and split row groups | 12,250 | Whole words cleared, last word ignored |
+| Deletion vectors (`pkg/tabular`) | Round trip, rejection of a sampled single-byte change and truncation, and ascending positions or an error for a changed bitmap with a valid checksum | 4,500 | |
+| Row deletes (`pkg/scan`) | Selection masks, position merging and delete file pruning equal a list of rows; a scan of a file with 5 row groups returns the rows that are not deleted, with and without page indexes and split row groups | 16,750 | Whole words cleared, last word ignored |
 | Position delete planning (`pkg/bitmap`, `pkg/scan`) | Clearing a selection mask by a bitmap, unions of partial bitmaps, and positions gathered by several workers with sequence numbers, partitions and deletion vectors equal a list | 860 | |
+| Packed document lengths (`pkg/fts`) | Lengths round-trip across block boundaries and a sampled byte change fails the checksum | 200 | |
+| Histograms and grouped distinct keys (`pkg/exec`) | Cutoffs equal a sorted prefix bound. Counts of distinct words agree with a list of pairs | 350 | |
+| HTTP/2 (`pkg/http2`) | Split input gives the same events and wire output. Flow control agrees with a window model. HPACK fields and table sizes round-trip across resizes | 210 | |
 
 ### Production mutants
 
-`verify.breaks` seeds bugs in the references. To measure how sensitive the properties are to the production code, 81 one-line mutants of the kernels, decoders and delete planning were run against the property tests of their package, without the other unit tests: wrong run lengths, short SIMD tails, dropped buckets, misplaced nulls, weakened bounds checks.
+`verify.breaks` seeds bugs in the references. In a separate experiment ([#347](https://github.com/nicosuave/iceblood/pull/347), [#362](https://github.com/nicosuave/iceblood/pull/362)), 81 one-line mutants of the kernels, decoders and delete planning were run against the property tests of their package, without the other unit tests: wrong run lengths, short SIMD tails, dropped buckets, misplaced nulls, weakened bounds checks.
 
 | Package | Mutants | Detected | Equivalent |
 |---|---|---|---|
@@ -71,7 +79,7 @@ The equivalent mutants cannot change a result: a refill threshold that no bit wi
 | Ties at a top-N limit, repeated keys, joins below a `UNION ALL` | 3 | 1 |
 | **Total** | **28** | **25** |
 
-21 are found in the first round. With ten rounds, 20,000 queries, the filter moved below `LIMIT` and the repeated key are found as well, both in the seventh. The last one is never found: joins below a `UNION ALL` that are taken for each other, a former bug that a unit test covers. The generators were extended after earlier counts, which had missed up to 8 of 17, so these mutants no longer say how many unknown bugs the oracles would miss.
+21 are found in the first round. With ten rounds, 20,000 queries, the filter moved below `LIMIT` and the repeated key are found as well, both in the seventh. The last one, confusing the joins under a `UNION ALL`, escaped all ten rounds. The `unionjoins` oracle now checks each constant branch against its own join cardinality in Python. The counts above predate this generator. The generators were extended after earlier counts, which had missed up to 8 of 17, so these mutants no longer say how many unknown bugs the oracles would miss.
 
 ### SQLite's sqllogictest corpus
 
@@ -96,7 +104,7 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 
 ## Fuzzing
 
-`apps/fuzz` mutates files, table metadata, SQL, notebooks, requests and answers with [libFuzzer](https://llvm.org/docs/LibFuzzer.html), guided by the coverage of the whole engine. An input must be read or refused: a trap, a crash, over 10 s or over 2.5 GB is a failure. It is run by hand, not in CI. [Targets, seeds and commands](../apps/fuzz/README.md).
+`apps/fuzz` mutates files, table metadata, SQL, notebooks, requests and answers with [libFuzzer](https://llvm.org/docs/LibFuzzer.html), guided by the coverage of the whole engine. An input must be read or refused: a trap, a crash, over 10 s or over 2.5 GB is a failure. The coverage-guided campaigns run by hand. Compare runs `blood test apps/fuzz` to replay late and repeated commits of single-table inserts and two-table transactions against the simulated catalog. [Targets, seeds and commands](../apps/fuzz/README.md).
 
 | Targets | Input |
 |---|---|
@@ -107,8 +115,13 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 | `accents_text`, `accents_run` | Statements with multi-byte characters at each token |
 | `catalog` | Answers of a REST catalog |
 | `changes` | Metadata and delete files of tables that are changed, maintained and dropped |
+| `ducklake`, `duckdb`, `ducklake_rows`, `mysql_rows` | DuckLake catalogs in SQLite and DuckDB files with their logs, in PostgreSQL and in MySQL |
+| `encrypted` | Footers, page headers and pages of encrypted Parquet files, before their encryption |
+| `postgres`, `mysql` | What a PostgreSQL or MySQL server sends |
+| `geo`, `collation` | GeoParquet metadata; language tags and the sort keys of texts |
 | `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
 | `mcp`, `edits`, `tokens`, `notebook` | MCP messages, edits of notebooks, access tokens, notebook files |
+| `pgwire`, `flight` | PostgreSQL's messages and values, HTTP/2 and the messages of Arrow Flight SQL |
 | `answers` | What a REST catalog and S3 send: cut, late, mislabeled or replaced answers. While the bytes themselves are right, a query gives the right rows or an error |
 | `copies` | Parquet, JSON and CSV files written to Parquet and to an Iceberg table, which must give back the same rows |
 | `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |
@@ -304,10 +317,11 @@ A model lists the states of a protocol and its atomic steps. `explore` visits ev
 | Reads and writes of that memory (`pkg/objstore/cache.blood`) | Linearizability of `Cache.look` and `Cache.publish`, and the bytes returned | 5 histories, each of 4 threads and 4,000 calls on 100 ranges, without eviction (sampled) | Histories recorded from the implementation | Miss after a completed hit |
 | Scan scheduler: jobs, memory budget, early ends and failures over one or two concurrent scans (`next_job`, `finish`, `give_up`, `due` in `pkg/scan/sched.blood`) | Deadlock freedom, termination, exact counts of open units, footers, requests and memory, no lost unit, a failure ends all scans, a full sink ends its scan without failing the query | 2 workers, 2 reads of memory, 1 or 2 scans, up to 2 files of 2 units, 1 failure, 1 split unit, 1 read on the side that starts in flight or landed; up to 295,896 states per configuration | The model calls these functions for every transition under a scan's lock | Worker with a full sink leaves without ending the scan, memory of other scans ignored, file bounds hold back the only work left, failure noted in one scan, memory not returned, a loop that counts as idle while a read on the side has landed but isn't in the cache, no worker at the loop that has such a read |
 | Row groups from the workers to the Parquet writer (`pkg/exec/outlet.blood`) | Deadlock freedom, order, no lost row group, bounded queue, also when an encoder or the writer fails | 3 workers, 5 row groups, queue of 1 or 2, 1 failure on each side (61,573 states) | The model calls `Outlet.put` and `Outlet.next` for every transition of the queue | Writer leaves after a failure, row groups sent in completion order, no end after a failure |
+| Ordered output across branches (`pkg/exec/ordered_model_tests.blood`) | Watermarks never pass unsent groups. Restart discards waiting rows and reaches both lanes. Group and byte permits balance including at end of input | All 24 completion orders of 2 groups per branch, 2 branches, 2 lanes, 1 restart, encoder failure at each step or no failure | Drives `scan.Settled`, the production line and queue. Separate unequal-byte test fills both budgets | |
 | Tables moved between memory and disk (`pkg/exec/spill.blood`) | Rows, shared strings and files survive `evict`, `load`, `settle`, `stack`, `empty`, `discard` and `piece`; `settle` evicts all but the tables to keep | Every sequence of up to 4 of 11 moves over 3 tables that share rows or a dictionary (16,104 sequences) | Runs the implementation on an in-memory file system | Shared dictionary freed, strings kept after eviction, kept table evicted through its alias |
 | Schemas that `expire_snapshots` with `clean_expired_metadata` forgets (`idle_schemas` in `pkg/ledger/expire.blood`) | The current schema, the schemas of all snapshots and the types of all columns named by live equality deletes stay known | 4 columns, 3 snapshots; columns are added, dropped and deleted by, rows appended, deletes compacted (89,958 states) | The step calls the function on JSON schemas | Schemas of equality deletes overlooked |
 | Connections that a pool's loops lend each other (`pkg/objstore/borrow.blood`) | The pool's counts equal the sums over its loops, a loop never waits for its own share, a throttled one doesn't borrow, loans stay within three quarters of the connections and what is unused | 2 loops with 8 connections, 1 with 16, throttled at any point (138,337 states) | Runs `borrow` and `settle_flying` on a real pool; the start of a read is modeled | Loans to a throttled loop, no limit on loans, a count not given back, half of all instead of half of the unused |
-| Limit on bulk requests shared by a pool's loops (`pkg/objstore/gate.blood`) | The shared weight equals the sum over the loops, a loop with nothing in flight can always start one read, a loop whose worker left holds nothing, deadlock freedom | 3 loops of 3 reads, 1 retry each, a limit that drops from 2 connections to 1 (100,602 states) | The model calls `let_in`; the counting of `tell_gate` and `leave_gate` is modeled | Weight kept by an idle loop, no request beyond the limit, a request counted twice |
+| Limit on bulk requests shared by a pool's loops (`pkg/objstore/gate.blood`) | The shared weight and byte count equal the sums over the loops, a loop with nothing in flight can always start one read, a loop whose worker left holds nothing, deadlock freedom | 3 loops of 3 reads, 1 retry each, a limit that drops from 2 connections to 1 (100,602 states). Also 2 loops with 2 reads each of different weights, with partial retries | Calls `let_in` and the accounting transition of `tell_gate` and `leave_gate` | Weight kept by an idle loop, no request beyond the limit, a request counted twice, a resumed range charged in full |
 | Search for that limit (`step_gate`, `judge`) | The limit stays within its bounds and ends at 75% or more of the best rate that the link has at any limit, also within 30 s after the link changed. With whole requests of 1 and 4 MiB, also when workers fetch the bytes only every 40 ms, 70% within a minute | Simulation: 216 links (rate of a connection and of the link, loss of rate past a number of connections, round trip), 3 numbers of workers, 1 change; whole requests on 12 of them | Runs the implementation against a modeled link without noise | Probes upwards only |
 | Sleep and wake-up of workers without requests (`pkg/objstore/crew.blood`) | No lost wake-up, only workers without a job count as asleep, deadlock freedom | 3 sleepers, 3 offers of 1 or 2 jobs (16,709 states), sequentially consistent | The model calls `lie_down`, `get_up`, `sleep` and `wake_some`; the loop around them is modeled | Counted as asleep during a job, no second look, woken before the offer |
 | Pages decompressed for another worker's row group (`pkg/pages/ahead.blood`) | A page is decompressed once and only while a reader wants it, readers get its bytes, withdrawn offers leave nothing behind, also when withdrawn during decompression | Every sequence of up to 5 operations, 2 readers of the same 2 pages (49,211 sequences) | Runs the implementation, on one thread | Bytes or pages kept after a withdrawal, page stored twice, page stored for nobody |

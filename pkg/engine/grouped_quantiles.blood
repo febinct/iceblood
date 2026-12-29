@@ -22,6 +22,31 @@ priv fn quantiles_by_group(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore
     }
 }
 
+/// `p` with the quantiles by group in it computed without lists, before [[note_groupings]] looks for aggregates to run concurrently: those are
+/// run without the projection above them, and then have to make the lists. Only where the values are sure to fit in memory, as
+/// [[quantiles_by_group]] can begin again with lists and this can't.
+priv fn with_quantiles(mut r: Runner, p: Plan) -> Plan fails { exec.Error } {
+    if !r.opt.takes(.Gather) || !r.opt.takes(.KeptValues) || !lists_groups(p) { return p.clone() }
+    if p is .Project { input, items } && has_lists(input) {
+        let grouped: Plan = if input is .Filter { input: below, .. } { below.clone() } else { input.clone() }
+        let .Aggregate { input: .Window { input: below, .. }, .. } = grouped else { return p.clone() }
+        let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+        let (_, most) = estimate(mut r, below)
+        r.known = move known
+        if !is_near_scan(below) || most * KEPT_BYTES > r.ctx.memory().to_f64() / 8.0 { return p.clone() }
+        if counted_quantiles(mut r, input, items)? is .Some(q) { return q.clone() }
+        return kept_values(mut r, p) ?? p.clone()
+    }
+    let below: Vec<Plan> = []
+    for i in p.inputs() { below.push(with_quantiles(mut r, i)?) }
+    p.over(below)
+}
+
+priv fn lists_groups(p: Plan) -> bool {
+    if p is .Window { calls, .. } { if calls.any(|c: exec.WindowCall| -> bool { c.kind is .List | .Join }) { return true } }
+    p.inputs().any(|i: Plan| -> bool { lists_groups(i) })
+}
+
 /// What each row takes while an aggregation keeps its value: the pair of its group and the value, and a copy of both in the merge.
 priv const KEPT_BYTES: f64 = 32.0
 
@@ -35,20 +60,27 @@ priv struct AskedOfLists {
     priv kinds: Vec<Vec<exec.Quantile>>,
 }
 
+/// The column that `p` passes on as `id`, if it only names one again.
+priv fn first_name(p: Plan, id: u64) -> u64 {
+    if p is .Project { items, .. } { for (k, e) in items { if k == id && e.op == .Col { return e.v.to_u64() } } }
+    id
+}
+
 /// What the projection `p` asks of the lists of the aggregate below it, if that is quantiles by group and nothing else.
 priv fn asked_of_lists(p: Plan, columns: Vec<ColumnInfo>) -> Option<AskedOfLists> {
     let .Project { input, items } = p else { return .None }
     let tests: Vec<exec.Ex> = if input is .Filter { all, .. } { all.clone() } else { [] }
     let grouped: Plan = if input is .Filter { input: below, .. } { below.clone() } else { input.clone() }
-    let .Aggregate { input: .Window { calls, .. }, agg } = grouped else { return .None }
+    let .Aggregate { input: .Window { input: rows, calls }, agg } = grouped else { return .None }
     if agg.keys.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
     let lists: Vec<u64> = [c.id for c in calls]
     if !agg.keys.all(|k: (u64, exec.Ex)| -> bool { k.1.op == .Col && !lists.contains(k.1.v.to_u64()) }) { return .None }
-    let by: Vec<u64> = [e.v.to_u64() for (_, e) in agg.keys]
+    // A key may be a partition's column under another name.
+    let by: Vec<u64> = [first_name(rows, e.v.to_u64()) for (_, e) in agg.keys]
     // The order of a list makes no difference to its quantiles.
     if !calls.all(|c: exec.WindowCall| -> bool {
         c.kind == .List && c.n == std.i64.MAX && !c.distinct && c.rank.len() == 0 && c.args.len() == 1 && c.keep.len() <= 1 && exec.can_select(columns[c.args[0]].typ)
-            && c.partition.len() == by.len() && c.partition.all(|i: u64| -> bool { by.contains(i) })
+            && c.partition.len() == by.len() && c.partition.all(|i: u64| -> bool { by.contains(first_name(rows, i)) })
     }) { return .None }
     let out = AskedOfLists { rest: [], asked: [], calls: [], kinds: [] }
     // The lists' names above the aggregate, and which call makes each.
@@ -67,12 +99,21 @@ priv fn asked_of_lists(p: Plan, columns: Vec<ColumnInfo>) -> Option<AskedOfLists
     }
     if made.len() == 0 || !items.all(|x: (u64, exec.Ex)| -> bool { find_quantiles(x.1, made, mut out.asked, true) }) || !tests.all(|e: exec.Ex| -> bool { find_quantiles(e, made, mut out.asked, true) }) || out.asked.len() == 0 { return .None }
     for e in out.asked {
+        if e.op == .Call(.Statistic(.Mad)) {
+            let .Ok(k) = try made.index_of(e.args[0].v.to_u64()) else { return .None }
+            let from: exec.Type = columns[calls[of[k]].args[0]].typ
+            let to: exec.Type = if from.is_whole() { .Double } else { from }
+            if !from.is_number() || !same_words(e.typ, to) { return .None }
+            out.calls.push(calls[of[k]].clone())
+            out.kinds.push([exec.Quantile { kind: .Mad, q: 0, from: from, reals: from == .Double, to: to }])
+            continue
+        }
         let .Some((id, f, shares)) = quantile_in(e, true) else { return .None }
         let .Ok(k) = try made.index_of(id) else { return .None }
         let from: exec.Type = columns[calls[of[k]].args[0]].typ
         let to: exec.Type = if f != .Between { from } else if from.is_whole() { .Double } else if from == .Date { .Timestamp } else { from }
         let bytes: Vec<u8> = exec.bytes_of(shares.typ, shares.s)
-        if e.v != 1 && e.typ != to || f == .Around && from == .Single { return .None }
+        if e.v != 1 && !same_words(e.typ, to) || f == .Around && from == .Single { return .None }
         let each: Vec<exec.Quantile> = []
         for at in 0..std.bytes.load_u32_le(bytes, 0).to_u64() {
             // A byte for whether there is one, and the share.
@@ -118,7 +159,14 @@ priv fn kept_values(mut r: Runner, p: Plan) -> Option<Plan> {
 
 /// Whether the aggregation at `p` keeps the values that its lists are for, so that these needn't be made.
 priv fn keeps_values(p: Plan, columns: Vec<ColumnInfo>) -> bool {
-    if p is .Aggregate { input: .Window { input: below, calls }, agg } { return agg.sets.len() == 0 && lists_outer(below, calls, agg.keys) }
+    if p is .Aggregate { input: .Window { .. }, agg } && agg.sets.len() == 0 {
+        let (below, calls) = below_windows(p.inputs()[0])
+        if lists_outer(below, calls, agg.keys) { return true }
+    }
+    if p is .Project { input, .. } {
+        let below: Plan = if input is .Filter { input: under, .. } { under.clone() } else { input.clone() }
+        if below is .Aggregate { input: .Window { .. }, .. } && keeps_values(below, columns) { return true }
+    }
     asked_of_lists(p, columns) is .Some(_)
 }
 
@@ -137,6 +185,14 @@ priv fn outer_values(c: exec.WindowCall, items: Vec<(u64, exec.Ex)>) -> Option<(
     .Some((c.n.to_u64(), c.order[0].descending))
 }
 
+/// What is below the windows at the top of `p`, and all their calls.
+priv fn below_windows(p: Plan) -> (Plan, Vec<exec.WindowCall>) {
+    let .Window { input, calls } = p else { return (p.clone(), []) }
+    let (below, first) = below_windows(input)
+    for c in calls { first.push(c.clone()) }
+    (move below, move first)
+}
+
 /// Whether all of `calls` are lists that [[outer_values]] takes, of the groups by `keys`.
 priv fn lists_outer(below: Plan, calls: Vec<exec.WindowCall>, keys: Vec<(u64, exec.Ex)>) -> bool {
     let .Project { items, .. } = below else { return false }
@@ -148,7 +204,8 @@ priv fn lists_outer(below: Plan, calls: Vec<exec.WindowCall>, keys: Vec<(u64, ex
 priv fn outer_lists(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, pool: objstore.Pool) -> Option<u64>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    let .Window { input: below, calls } = input else { return .None }
+    if !(input is .Window { .. }) { return .None }
+    let (below, calls) = below_windows(input)
     if agg.sets.len() > 0 || agg.grouping.len() > 0 || !lists_outer(below, calls, agg.keys) { return .None }
     let .Project { items, .. } = below else { return .None }
     let made: Vec<u64> = [c.id for c in calls]
@@ -195,4 +252,4 @@ priv fn outer_lists(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, poo
 }
 
 /// Whether an aggregation gave up as its values took too much memory.
-priv fn is_no_room(e: exec.Error) -> bool { e is .Query { what, .. } && what.contains(exec.NO_ROOM) }
+priv fn is_no_room(e: exec.Error) -> bool { e is .Retry(.Quantile) }

@@ -1,5 +1,5 @@
 name: Install Blood
-description: Installs the toolchain version pinned in workspace.blood, verified against the SHA256SUMS in this directory, and the packages in package.lock.
+description: Installs the toolchain pinned in workspace.blood and fetches the packages in package.lock.
 outputs:
   version:
     description: The version that was installed
@@ -7,28 +7,61 @@ outputs:
 runs:
   using: composite
   steps:
-    # SHA256SUMS is committed rather than fetched from the release, so a replaced release asset or tag fails here.
-    # To upgrade: update `toolchain` in workspace.blood, BLOOD and BLOOD_COMMIT in ci.yml, and SHA256SUMS.
+    # Pin the installers and archives together so replacing either at the release tag fails verification.
     - id: install
       shell: bash
       env:
         SUMS: ${{ github.action_path }}/SHA256SUMS
       run: |
-        version=$(sed -n 's/.*toolchain[^0-9]*\([0-9.]*\).*/\1/p' workspace.blood | head -1)
+        version=$(sed -n 's/.*toolchain[^0-9]*\([0-9.]*\).*/\1/p' workspace.blood)
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        for workspace in apps/{notebook,site}/workspace/workspace.blood; do
+          grep -Fq "toolchain: \"$version\"" "$workspace" || { echo "update $workspace to Blood $version" >&2; exit 1; }
+        done
+        installer=install.sh
         case "$RUNNER_OS-$RUNNER_ARCH" in
           Linux-X64) archive=blood-$version-linux-x86_64.tar.gz ;;
           Linux-ARM64) archive=blood-$version-linux-arm64.tar.gz ;;
           macOS-ARM64) archive=blood-$version-macos-arm64.tar.gz ;;
+          Windows-X64) archive=blood-$version-windows-x86_64.zip; installer=install.ps1 ;;
           *) echo "no pinned toolchain for $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
         esac
         cd "$RUNNER_TEMP"
-        curl -fsSL --retry 5 --retry-all-errors -O "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+        curl -fsSL --retry 5 --retry-all-errors -O "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/$installer"
         curl -fsSL --retry 5 --retry-all-errors -O "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
-        grep -E "  (install\.sh|$archive)\$" "$SUMS" > pinned
-        test "$(wc -l < pinned)" -eq 2
-        shasum -a 256 -c pinned
-        sh install.sh --version "$version" --archive "$archive" --checksums "$SUMS"
-        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        awk -v script="$installer" -v archive="$archive" '
+          $2 == script { print; scripts++ }
+          $2 == archive { print; archives++ }
+          END { exit !(scripts == 1 && archives == 1) }
+        ' "$SUMS" > pinned
+        if [ "$RUNNER_OS" = Windows ]; then
+          sha256sum -c pinned
+        else
+          shasum -a 256 -c pinned
+          sh install.sh --version "$version" --archive "$archive" --checksums "$SUMS"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        fi
         echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "BLOOD=$version" >> "$GITHUB_ENV"
+
+    - name: Install Blood and find Microsoft's linker libraries
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+        cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" |
+          Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir)=' } >> $env:GITHUB_ENV
+        "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+        Set-Location $env:RUNNER_TEMP
+        $root = "$env:RUNNER_TEMP\blood"
+        pwsh -NoProfile -File .\install.ps1 -Version $env:BLOOD -InstallRoot $root -NoPathUpdate -SkipDoctor `
+          -ArchivePath "$PWD\blood-$env:BLOOD-windows-x86_64.zip" -ChecksumsPath "$PWD\pinned"
+        if ($LASTEXITCODE) { throw "can't install Blood" }
+        "$root\bin" >> $env:GITHUB_PATH
+
     - shell: bash
-      run: blood pkg fetch
+      run: |
+        banner=$(blood --version)
+        echo "$banner"
+        test "$(echo "$banner" | awk 'NR == 1 { print $2 }' | tr -d '\r')" = "$BLOOD"
+        blood pkg fetch
