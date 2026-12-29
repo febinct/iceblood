@@ -120,7 +120,7 @@ test "symlink manifests take partitions only from manifest path, support duplica
 
         let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
         defer pool.close()
-        let lake: Lake = Lake.start(Start { folder: "", bare: true })?
+        let lake: Lake = Lake.folder(d)
         defer lake.close()
         let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
 
@@ -179,7 +179,7 @@ test "symlink partition pruning reads only matching folder manifests, including 
 
         let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
         defer pool.close()
-        let lake: Lake = Lake.start(Start { folder: "", bare: true })?
+        let lake: Lake = Lake.folder(d)
         defer lake.close()
         let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
 
@@ -244,7 +244,7 @@ test "symlink manifest errors report manifest and line without leaking secret te
 
         let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
         defer pool.close()
-        let lake: Lake = Lake.start(Start { folder: "", bare: true })?
+        let lake: Lake = Lake.folder(d)
         defer lake.close()
         let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
 
@@ -302,7 +302,7 @@ test "symlink manifests enforce lockdown: allowed_directories, traversal, symlin
 
         let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
         defer pool.close()
-        let lake: Lake = Lake.start(Start { folder: "", bare: true })?
+        let lake: Lake = Lake.folder(d)
         defer lake.close()
         let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
 
@@ -346,6 +346,150 @@ test "symlink manifests enforce lockdown: allowed_directories, traversal, symlin
         let cache: Map<str, bool> = Map.new()
         assert (try check_symlink_target(Lockdown {}, false, "/etc/passwd", "s3://b/m", 1, mut cache)) is .Err(e) && "$e".contains("line 1") && !"$e".contains("/etc/passwd")
         assert (try check_symlink_target(Lockdown {}, false, "file:///etc/passwd", "s3://b/m", 2, mut cache)) is .Err(e) && "$e".contains("line 2") && !"$e".contains("/etc/passwd")
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "unresolved symlink table fails loudly instead of silently returning no rows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all("$d/raw")?
+        std.sys.Fs.make_dir_all("$d/m")?
+        std.sys.Fs.write("$d/raw/a.csv", b"1\n")?
+        std.sys.Fs.write("$d/m/symlink.txt", std.bytes.of_str("$d/raw/a.csv\n"))?
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        defer lake.close()
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
+        let a0: Answer = run_ext("CREATE TEMP TABLE e (id BIGINT) WITH (format = 'csv', location = '$d/m', input_format = 'symlink')", mut lake, pool, lim)?
+        a0.close()
+
+        let q0: sql.Query = sql.parse("SELECT * FROM e")?
+        let .Query { query: q } = lake.filled(.Query { query: move q0 }, "SELECT * FROM e", [], lim, pool)? else { assert false; return }
+        let tables: Vec<TableInfo> = open_noted(names_in(q), "SELECT * FROM e", [], mut lake, pool, lim)?
+        assert has_pending_symlinks(tables)
+        let s: Statement = optimize(bind(q, tables, [])?, lim.scan)
+
+        // Running through Prepared.run (read_stats) must fail loudly.
+        let r_prep: str = match (try Prepared { statement: s.clone(), tables: tables.clone() }.run(pool, lim.scan)) {
+            .Err(e) => "$e",
+            .Ok(a) => { a.close(); "" }
+        }
+        assert r_prep.contains("internal error") && r_prep.contains("not resolved")
+
+        // Running directly through run_statement (bypassing read_stats) must also fail loudly.
+        let ctx: exec.Context = exec.Context.new(2)
+        let r: Runner = new_runner(s, tables.clone(), [TableStats { rows: 0.0, files: [] } for _ in tables], move ctx, lim.scan)
+        let ord: Option<Order> = .None
+        let r_run: str = match (try run_statement(s, mut r, pool, true, .None, mut ord)) {
+            .Err(e) => "$e",
+            .Ok(_) => ""
+        }
+        r.ctx.close_quickly()
+        assert r_run.contains("internal error") && r_run.contains("not resolved")
+
+        // Laying a scan directly through lower_scan must also fail loudly.
+        let ctx2: exec.Context = exec.Context.new(2)
+        let r2: Runner = new_runner(s, tables.clone(), [TableStats { rows: 0.0, files: [] } for _ in tables], move ctx2, lim.scan)
+        let r_scan: str = match (try lower_scan(r2, Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }, [])) {
+            .Err(e) => "$e",
+            .Ok(_) => ""
+        }
+        r2.ctx.close_quickly()
+        assert r_scan.contains("internal error") && r_scan.contains("not resolved")
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "symlink tables work as sources in UPDATE, DELETE, MERGE, RETURNING, basis_of, and to_regclass" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all("$d/db")?
+        std.sys.Fs.make_dir_all("$d/raw")?
+        std.sys.Fs.make_dir_all("$d/e1/dt=2026-01-01")?
+        std.sys.Fs.make_dir_all("$d/e1/dt=2026-01-02")?
+        std.sys.Fs.make_dir_all("$d/e2")?
+        std.sys.Fs.write("$d/raw/p1.csv", b"1,100\n2,200\n")?
+        std.sys.Fs.write("$d/raw/p2.csv", b"3,300\n4,400\n")?
+        std.sys.Fs.write("$d/raw/extra.csv", b"1,5\n2,10\n")?
+        std.sys.Fs.write("$d/e1/dt=2026-01-01/symlink.txt", std.bytes.of_str("$d/raw/p1.csv\n"))?
+        std.sys.Fs.write("$d/e1/dt=2026-01-02/symlink.txt", std.bytes.of_str("$d/raw/p2.csv\n"))?
+        std.sys.Fs.write("$d/e2/symlink.txt", std.bytes.of_str("$d/raw/extra.csv\n"))?
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder("$d/db")
+        defer lake.close()
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
+
+        for stmt in [
+            "CREATE TABLE k (id BIGINT, v BIGINT)",
+            "INSERT INTO k VALUES (1, 10), (2, 20), (3, 30), (5, 50)",
+            "CREATE TABLE e1 (id BIGINT, v BIGINT, dt VARCHAR) PARTITIONED BY (dt) WITH (format = 'csv', location = '$d/e1', input_format = 'symlink')",
+            "CREATE TABLE e2 (id BIGINT, bonus BIGINT) WITH (format = 'csv', location = '$d/e2', input_format = 'symlink')",
+        ] {
+            let a: Answer = run_ext(stmt, mut lake, pool, lim)?
+            a.close()
+        }
+
+        // Verify basis_of resolves TARGET by path (not tables.len() - 1) and preserves target predicates.
+        let upd_sql: str = "UPDATE k SET v = e1.v FROM e1 WHERE k.id = e1.id AND k.id = 1"
+        let (st_u0, _) = sql.parse_statement(upd_sql)?
+        let st_u: sql.Statement = lake.filled(st_u0, upd_sql, [], lim, pool)?
+        let .Update { name: k_name, .. } = st_u else { assert false; return }
+        let j_u = Job { text: upd_sql.clone(), known: [], limits: lim.clone() }
+        let o_k: ledger.Open = open_rows(k_name, mut lake, pool)?
+        let (p_u, m_u) = prepare_amend(j_u, st_u, k_name, o_k, mut lake, pool)?
+        assert target_index(p_u.tables) < p_u.tables.len() - 1
+        let basis: Option<ledger.Basis> = basis_of(st_u, p_u, m_u, o_k, [])
+        assert basis is .Some(b) && b.preds.len() > 0
+
+        // UPDATE FROM two symlink tables with RETURNING.
+        let a_u: Answer = run_ext("UPDATE k SET v = e1.v + e2.bonus FROM e1, e2 WHERE k.id = e1.id AND k.id = e2.id AND e1.dt = '2026-01-01' RETURNING k.id, k.v", mut lake, pool, lim)?
+        let got_u: Vec<str> = sym_rows(a_u)
+        got_u.sort()
+        assert got_u == ["1|105", "2|210"]
+        a_u.close()
+
+        // DELETE WHERE id IN (SELECT ... FROM symlink) + DELETE USING.
+        let a_d1: Answer = run_ext("DELETE FROM k WHERE id IN (SELECT id FROM e1 WHERE dt = '2026-01-02') RETURNING id", mut lake, pool, lim)?
+        assert sym_rows(a_d1) == ["3"]
+        a_d1.close()
+        let a_d2: Answer = run_ext("DELETE FROM k USING e2 WHERE k.id = e2.id AND e2.bonus = 10 RETURNING k.id", mut lake, pool, lim)?
+        assert sym_rows(a_d2) == ["2"]
+        a_d2.close()
+
+        // MERGE with MATCHED UPDATE, MATCHED DELETE, NOT MATCHED INSERT, NOT MATCHED BY SOURCE DELETE, and RETURNING.
+        let a_m: Answer = run_ext(
+            "MERGE INTO k USING e1 ON k.id = e1.id WHEN MATCHED AND e1.id = 1 THEN UPDATE SET v = e1.v + 1 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (e1.id, e1.v) WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING k.id, k.v",
+            mut lake, pool, lim,
+        )?
+        let got_m: Vec<str> = sym_rows(a_m)
+        got_m.sort()
+        assert got_m == ["1|101", "2|200", "3|300", "4|400", "5|50"]
+        a_m.close()
+
+        let a_k: Answer = run_ext("SELECT id, v FROM k ORDER BY id", mut lake, pool, lim)?
+        assert sym_rows(a_k) == ["1|101", "2|200", "3|300", "4|400"]
+        a_k.close()
+
+        // to_regclass beside symlink table in SELECT and DML.
+        let a_rc: Answer = run_ext("SELECT count(*), to_regclass('k') IS NOT NULL FROM e1 WHERE dt = '2026-01-01'", mut lake, pool, lim)?
+        assert sym_rows(a_rc) == ["2|true"]
+        a_rc.close()
+        let a_rc_u: Answer = run_ext("UPDATE k SET v = k.v + 1 FROM e1 WHERE k.id = e1.id AND e1.id = 1 AND to_regclass('k') IS NOT NULL RETURNING k.id, k.v", mut lake, pool, lim)?
+        assert sym_rows(a_rc_u) == ["1|102"]
+        a_rc_u.close()
+
+        // Partition pruning during UPDATE: poison dt=2026-01-02 and filter on dt=2026-01-01.
+        std.sys.Fs.write("$d/e1/dt=2026-01-02/symlink.txt", b"POISONED_LINE\n")?
+        let a_pr: Answer = run_ext("UPDATE k SET v = e1.v FROM e1 WHERE k.id = e1.id AND e1.dt = '2026-01-01' AND k.id = 1 RETURNING k.id, k.v", mut lake, pool, lim)?
+        assert sym_rows(a_pr) == ["1|100"]
+        a_pr.close()
 
         std.sys.Fs.remove_tree(d)?
     }

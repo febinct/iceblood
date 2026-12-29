@@ -563,6 +563,282 @@ def run_server_and_security(work):
         cat.terminate(); cat.wait(20)
 
 
+def pg_rows(conn, sql):
+    msgs = conn.query(sql)
+    errs = [m for m in msgs if m[0] == b"E"]
+    assert not errs, (sql, errs)
+    from wire import parse_data_row
+    out = []
+    for tag, body in msgs:
+        if tag == b"D":
+            out.append([None if v is None else v.decode("utf-8") for v in parse_data_row(body)])
+    return out
+
+
+def run_statement_parity(work):
+    """Compares a symlink table with an identical ordinary table across queries, DML (ordinary & DuckLake),
+    RETURNING, multiple symlink tables, concurrent writers (basis_of), DO blocks, PIVOT, views, macros,
+    prepared statements with partition parameters, subqueries, set ops, windows, COPY, to_regclass,
+    and format_type over --pg-listen."""
+    sys.path.insert(0, str(HERE.parent / "pgwire"))
+    from wire import PgConn
+
+    d = work / "parity"
+    d.mkdir()
+    raw = d / "raw"
+    raw.mkdir()
+    (raw / "p1.csv").write_text("1,10,a\n2,20,b\n3,30,a\n")
+    (raw / "p2.csv").write_text("4,40,b\n5,50,c\n")
+    (raw / "p3.csv").write_text("6,60,a\n")
+    (raw / "b1.csv").write_text("1,5\n2,7\n4,9\n")
+    (raw / "b2.csv").write_text("5,11\n6,13\n")
+
+    e1_dir = d / "e1"
+    for part, fn in [("dt=2026-01-01", "p1.csv"), ("dt=2026-01-02", "p2.csv"), ("dt=2026-01-03", "p3.csv")]:
+        (e1_dir / part).mkdir(parents=True)
+        (e1_dir / part / "symlink.txt").write_text(f"{(raw / fn).as_posix()}\n")
+
+    e2_dir = d / "e2"
+    for part, fn in [("grp=x", "b1.csv"), ("grp=y", "b2.csv")]:
+        (e2_dir / part).mkdir(parents=True)
+        (e2_dir / part / "list").write_text(f"{(raw / fn).as_posix()}\n")
+
+    sym_db, ord_db = d / "sym_db", d / "ord_db"
+    sym_db.mkdir(); ord_db.mkdir()
+
+    def run_both(sql, check_output=True, extra=()):
+        c1, o1, e1 = run_cli(sql, "--folder", sym_db.as_posix(), *extra)
+        c2, o2, e2 = run_cli(sql, "--folder", ord_db.as_posix(), *extra)
+        assert c1 == 0 and c2 == 0, (sql, (c1, o1, e1), (c2, o2, e2))
+        if check_output:
+            assert o1 == o2, (sql, o1, o2)
+        return o1
+
+    # Seed symlink DB and ordinary DB with identical rows in e1 and e2.
+    code, out, err = run_cli(
+        f"CREATE TABLE e1 (id BIGINT, v BIGINT, tag VARCHAR, dt VARCHAR) PARTITIONED BY (dt) "
+        f"WITH (format = 'csv', location = '{e1_dir.as_posix()}', input_format = 'symlink'); "
+        f"CREATE TABLE e2 (id BIGINT, bonus BIGINT, grp VARCHAR) PARTITIONED BY (grp) "
+        f"WITH (format = 'csv', location = '{e2_dir.as_posix()}', input_format = 'symlink');",
+        "--folder", sym_db.as_posix(),
+    )
+    assert code == 0, (out, err)
+    code, out, err = run_cli(
+        "CREATE TABLE e1 (id BIGINT, v BIGINT, tag VARCHAR, dt VARCHAR); "
+        "INSERT INTO e1 VALUES (1,10,'a','2026-01-01'),(2,20,'b','2026-01-01'),(3,30,'a','2026-01-01'),"
+        "(4,40,'b','2026-01-02'),(5,50,'c','2026-01-02'),(6,60,'a','2026-01-03'); "
+        "CREATE TABLE e2 (id BIGINT, bonus BIGINT, grp VARCHAR); "
+        "INSERT INTO e2 VALUES (1,5,'x'),(2,7,'x'),(4,9,'x'),(5,11,'y'),(6,13,'y');",
+        "--folder", ord_db.as_posix(),
+    )
+    assert code == 0, (out, err)
+
+    # 1. Queries, aggregates, windows, set ops, subqueries, PIVOT, views, macros, prepared statements, regclass.
+    queries = [
+        "SELECT id, v, tag, dt FROM e1 ORDER BY id",
+        "SELECT id, v FROM e1 WHERE dt = '2026-01-02' ORDER BY id",
+        "SELECT id, v FROM e1 WHERE false",
+        "SELECT id, v FROM e1 ORDER BY id LIMIT 0",
+        "SELECT dt, count(*), sum(v) FROM e1 GROUP BY dt HAVING sum(v) >= 60 ORDER BY dt",
+        "SELECT id, dt, row_number() OVER (PARTITION BY dt ORDER BY id), sum(v) OVER (PARTITION BY dt ORDER BY id), lag(v) OVER (ORDER BY id) FROM e1 ORDER BY id",
+        "SELECT id, v FROM e1 QUALIFY row_number() OVER (PARTITION BY dt ORDER BY v DESC) = 1 ORDER BY id",
+        "SELECT id FROM e1 WHERE dt = '2026-01-01' UNION SELECT id FROM e2 WHERE grp = 'x' ORDER BY id",
+        "SELECT id FROM e1 WHERE dt <= '2026-01-02' UNION ALL SELECT id FROM e2 ORDER BY id",
+        "SELECT id FROM e1 INTERSECT SELECT id FROM e2 ORDER BY id",
+        "SELECT id FROM e1 EXCEPT SELECT id FROM e2 ORDER BY id",
+        "SELECT e1.id, (SELECT max(e2.bonus) FROM e2 WHERE e2.id <= e1.id) AS mb FROM e1 ORDER BY e1.id",
+        "SELECT id FROM e1 WHERE EXISTS (SELECT 1 FROM e2 WHERE e2.id = e1.id AND e2.grp = 'x') ORDER BY id",
+        "SELECT id FROM e1 WHERE NOT EXISTS (SELECT 1 FROM e2 WHERE e2.id = e1.id) ORDER BY id",
+        "SELECT id FROM e1 WHERE id IN (SELECT id FROM e2 WHERE bonus >= 9) ORDER BY id",
+        "PIVOT e1 ON dt IN ('2026-01-01', '2026-01-02', '2026-01-03') USING sum(v) GROUP BY tag ORDER BY tag",
+        "PIVOT e1 ON dt USING sum(v) GROUP BY tag ORDER BY tag",
+        "CREATE TEMP VIEW v_e1 AS SELECT id, v, dt FROM e1; SELECT id, v FROM v_e1 WHERE dt = '2026-01-02' ORDER BY id",
+        "CREATE TEMP MACRO m_sum(p) AS TABLE SELECT sum(v) AS s FROM e1 WHERE dt = p; SELECT s FROM m_sum('2026-01-01')",
+        "PREPARE qp AS SELECT id, v FROM e1 WHERE dt = $1 ORDER BY id; EXECUTE qp('2026-01-02')",
+        "SELECT count(*), to_regclass('e1') IS NOT NULL, to_regclass('e2') IS NOT NULL FROM e1 WHERE dt = '2026-01-01'",
+    ]
+    for q in queries:
+        run_both(q)
+
+    # Persistent view over symlink table.
+    run_both("CREATE VIEW v_keep AS SELECT id, v, dt FROM e1", check_output=False)
+    run_both("SELECT id, v FROM v_keep WHERE dt = '2026-01-03' ORDER BY id")
+
+    # COPY TO parquet and csv.
+    cp_s, cp_o = d / "cp_s.parquet", d / "cp_o.parquet"
+    cc_s, cc_o = d / "cp_s.csv", d / "cp_o.csv"
+    assert run_cli(f"COPY (SELECT id, v, dt FROM e1 WHERE dt >= '2026-01-02' ORDER BY id) TO '{cp_s.as_posix()}' (FORMAT PARQUET)", "--folder", sym_db.as_posix())[0] == 0
+    assert run_cli(f"COPY (SELECT id, v, dt FROM e1 WHERE dt >= '2026-01-02' ORDER BY id) TO '{cp_o.as_posix()}' (FORMAT PARQUET)", "--folder", ord_db.as_posix())[0] == 0
+    assert pq.read_table(cp_s).to_pylist() == pq.read_table(cp_o).to_pylist()
+    assert run_cli(f"COPY (SELECT id, v, dt FROM e1 ORDER BY id) TO '{cc_s.as_posix()}' (FORMAT CSV, HEADER true)", "--folder", sym_db.as_posix())[0] == 0
+    assert run_cli(f"COPY (SELECT id, v, dt FROM e1 ORDER BY id) TO '{cc_o.as_posix()}' (FORMAT CSV, HEADER true)", "--folder", ord_db.as_posix())[0] == 0
+    assert cc_s.read_text() == cc_o.read_text()
+
+    # 2. CTAS, INSERT ... SELECT (with/without RETURNING), UPDATE FROM, DELETE USING, DELETE IN, MERGE (all WHEN kinds), DO blocks.
+    run_both("CREATE TABLE ctas_t AS SELECT id, v, dt FROM e1 WHERE dt = '2026-01-01' ORDER BY id", check_output=False)
+    run_both("SELECT id, v, dt FROM ctas_t ORDER BY id")
+
+    def reset_k():
+        run_both("DROP TABLE IF EXISTS k; CREATE TABLE k (id BIGINT, v BIGINT, note VARCHAR)", check_output=False)
+        run_both("INSERT INTO k VALUES (1,1,'init'),(2,2,'init'),(3,3,'init'),(4,4,'init'),(7,7,'only_k'),(8,8,'only_k')", check_output=False)
+
+    reset_k()
+    run_both("INSERT INTO k SELECT id, v, dt FROM e1 WHERE dt = '2026-01-03' RETURNING id, v, note")
+    run_both("SELECT id, v, note FROM k ORDER BY id")
+
+    # DELETE WHERE id IN (SELECT ... FROM e1) - unfiltered and partition-filtered, with RETURNING.
+    run_both("DELETE FROM k WHERE id IN (SELECT id FROM e1 WHERE dt = '2026-01-03') RETURNING id")
+    run_both("SELECT id, v, note FROM k ORDER BY id")
+    reset_k()
+    run_both("DELETE FROM k WHERE id IN (SELECT id FROM e1) AND id <= 2 RETURNING id")
+    run_both("SELECT id, v, note FROM k ORDER BY id")
+
+    # UPDATE FROM e1 (unfiltered, partition-filtered, and multiple symlink tables e1 + e2, with RETURNING & to_regclass).
+    reset_k()
+    run_both("UPDATE k SET v = e1.v, note = e1.dt FROM e1 WHERE k.id = e1.id AND e1.dt = '2026-01-01' RETURNING k.id, k.v, k.note")
+    run_both("SELECT id, v, note FROM k ORDER BY id")
+    run_both("UPDATE k SET v = e1.v + e2.bonus, note = e2.grp FROM e1, e2 WHERE k.id = e1.id AND k.id = e2.id AND to_regclass('k') IS NOT NULL RETURNING k.id, k.v, k.note")
+    run_both("SELECT id, v, note FROM k ORDER BY id")
+
+    # DELETE USING e1 and DELETE USING e1, e2 (with and without partition filter, with RETURNING).
+    reset_k()
+    run_both("DELETE FROM k USING e1 WHERE k.id = e1.id AND e1.dt = '2026-01-02' RETURNING k.id")
+    run_both("DELETE FROM k USING e1, e2 WHERE k.id = e1.id AND k.id = e2.id AND e2.grp = 'x' AND e1.id = 1 RETURNING k.id")
+    run_both("SELECT id, v, note FROM k ORDER BY id")
+
+    # MERGE with ALL WHEN kinds (MATCHED UPDATE, MATCHED DELETE, MATCHED DO NOTHING, NOT MATCHED INSERT,
+    # NOT MATCHED BY SOURCE UPDATE, NOT MATCHED BY SOURCE DELETE), with and without partition filter,
+    # RETURNING, and joining two symlink tables.
+    reset_k()
+    run_both(
+        "MERGE INTO k USING e1 ON k.id = e1.id "
+        "WHEN MATCHED AND e1.id = 1 THEN UPDATE SET v = e1.v + 100, note = e1.dt "
+        "WHEN MATCHED AND e1.id = 2 THEN DO NOTHING "
+        "WHEN MATCHED AND e1.id = 3 THEN DELETE "
+        "WHEN NOT MATCHED AND e1.id = 5 THEN INSERT (id, v, note) VALUES (e1.id, e1.v, e1.dt) "
+        "WHEN NOT MATCHED BY SOURCE AND k.id = 7 THEN UPDATE SET v = 777, note = 'orphan' "
+        "WHEN NOT MATCHED BY SOURCE AND k.id = 8 THEN DELETE "
+        "RETURNING k.id, k.v, k.note"
+    )
+    run_both("SELECT id, v, note FROM k ORDER BY id")
+
+    reset_k()
+    run_both(
+        "MERGE INTO k USING (SELECT e1.id, e1.v + e2.bonus AS v, e1.dt FROM e1 JOIN e2 ON e1.id = e2.id WHERE e1.dt = '2026-01-01') AS s "
+        "ON k.id = s.id "
+        "WHEN MATCHED THEN UPDATE SET v = s.v, note = s.dt "
+        "WHEN NOT MATCHED THEN INSERT (id, v, note) VALUES (s.id, s.v, s.dt) "
+        "RETURNING k.id, k.v, k.note"
+    )
+    run_both("SELECT id, v, note FROM k ORDER BY id")
+
+    # DO block reading symlink table (scalar SELECT INTO, FOR r IN SELECT, UPDATE FROM).
+    reset_k()
+    run_both(
+        "DO $$ "
+        "DECLARE tot BIGINT; r RECORD; "
+        "BEGIN "
+        "  SELECT sum(v) INTO tot FROM e1 WHERE dt = '2026-01-01'; "
+        "  INSERT INTO k VALUES (100, tot, 'from_do'); "
+        "  FOR r IN SELECT id, v FROM e1 WHERE dt = '2026-01-02' ORDER BY id LOOP "
+        "    UPDATE k SET v = r.v + 1, note = 'loop' WHERE id = r.id; "
+        "  END LOOP; "
+        "END $$;",
+        check_output=False,
+    )
+    run_both("SELECT id, v, note FROM k ORDER BY id")
+
+    # 3. DuckLake target mutations (dl_amend): INSERT, UPDATE FROM, DELETE IN, DELETE USING, MERGE (all WHEN kinds), RETURNING.
+    dl_dir = d / "dl"
+    dl_dir.mkdir()
+    dl_prefix = f"ATTACH 'ducklake:sqlite:{(dl_dir / 'meta.sqlite').as_posix()}' AS dl (DATA_PATH '{(dl_dir / 'data').as_posix()}/'); "
+    code, out, err = run_cli(
+        dl_prefix + "CREATE TABLE dl.ks (id BIGINT, v BIGINT, note VARCHAR); CREATE TABLE dl.ko (id BIGINT, v BIGINT, note VARCHAR); "
+        "INSERT INTO dl.ks VALUES (1,1,'i'),(2,2,'i'),(3,3,'i'),(4,4,'i'),(7,7,'o'),(8,8,'o'); "
+        "INSERT INTO dl.ko VALUES (1,1,'i'),(2,2,'i'),(3,3,'i'),(4,4,'i'),(7,7,'o'),(8,8,'o');",
+        "--folder", sym_db.as_posix(),
+    )
+    assert code == 0, (out, err)
+    dl_stmts = [
+        "INSERT INTO dl.TBL SELECT id, v, dt FROM e1 WHERE dt = '2026-01-03' RETURNING id, v, note",
+        "UPDATE dl.TBL SET v = e1.v + e2.bonus, note = e1.dt FROM e1, e2 WHERE dl.TBL.id = e1.id AND dl.TBL.id = e2.id AND e1.dt = '2026-01-01' RETURNING dl.TBL.id, dl.TBL.v, dl.TBL.note",
+        "DELETE FROM dl.TBL WHERE id IN (SELECT id FROM e1 WHERE dt = '2026-01-03') RETURNING id",
+        "DELETE FROM dl.TBL USING e2 WHERE dl.TBL.id = e2.id AND e2.grp = 'x' AND dl.TBL.id = 2 RETURNING dl.TBL.id",
+        "MERGE INTO dl.TBL USING e1 ON dl.TBL.id = e1.id "
+        "WHEN MATCHED AND e1.id = 1 THEN UPDATE SET v = e1.v + 50, note = 'm' "
+        "WHEN MATCHED AND e1.id = 3 THEN DELETE "
+        "WHEN NOT MATCHED AND e1.id = 5 THEN INSERT (id, v, note) VALUES (e1.id, e1.v, e1.dt) "
+        "WHEN NOT MATCHED BY SOURCE AND dl.TBL.id = 7 THEN UPDATE SET v = 700, note = 'u' "
+        "WHEN NOT MATCHED BY SOURCE AND dl.TBL.id = 8 THEN DELETE "
+        "RETURNING dl.TBL.id, dl.TBL.v, dl.TBL.note",
+    ]
+    for st_sql in dl_stmts:
+        c1, o1, e1 = run_cli(dl_prefix + st_sql.replace("TBL", "ks"), "--folder", sym_db.as_posix())
+        c2, o2, e2 = run_cli(dl_prefix + st_sql.replace("TBL", "ko"), "--folder", ord_db.as_posix())
+        assert c1 == 0 and c2 == 0, (st_sql, (c1, o1, e1), (c2, o2, e2))
+        assert o1 == o2, (st_sql, o1, o2)
+    c1, o1, e1 = run_cli(dl_prefix + "SELECT id, v, note FROM dl.ks ORDER BY id", "--folder", sym_db.as_posix())
+    c2, o2, e2 = run_cli(dl_prefix + "SELECT id, v, note FROM dl.ko ORDER BY id", "--folder", ord_db.as_posix())
+    assert c1 == 0 and c2 == 0 and o1 == o2, (o1, o2, e1, e2)
+
+    # 4. Concurrent writers (basis_of) against a partitioned target table while both read symlink tables.
+    reset_k()
+    run_both("DROP TABLE IF EXISTS kp; CREATE TABLE kp (id BIGINT, v BIGINT, bucket BIGINT) PARTITIONED BY (bucket)", check_output=False)
+    run_both("INSERT INTO kp VALUES (1,1,1),(2,2,1),(3,3,1),(4,4,2),(5,5,2),(6,6,2)", check_output=False)
+    port_c = free_port()
+    pg_port = free_port()
+    srv_c = subprocess.Popen(
+        [BIN, "serve", "--no-init", "--folder", sym_db.as_posix(), "--allow-writes", "--allow-paths",
+         "--listen", f"127.0.0.1:{port_c}", "--pg-listen", f"127.0.0.1:{pg_port}"],
+        env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        wait_port(port_c)
+        wait_port(pg_port)
+        import concurrent.futures
+        # Disjoint partitions updated concurrently using symlink source e1 (exercises basis_of target_preds).
+        def do_write(sql):
+            return http_query(port_c, sql)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            f1 = ex.submit(do_write, "UPDATE kp SET v = e1.v + 1000 FROM e1 WHERE kp.id = e1.id AND kp.bucket = 1 AND e1.dt = '2026-01-01'")
+            f2 = ex.submit(do_write, "UPDATE kp SET v = e1.v + 2000 FROM e1 WHERE kp.id = e1.id AND kp.bucket = 2 AND e1.dt >= '2026-01-02'")
+            r1, r2 = f1.result(), f2.result()
+        assert r1[0] == 200 and r2[0] == 200, (r1, r2)
+        st_kp, body_kp = http_query(port_c, "SELECT id, v, bucket FROM kp ORDER BY id")
+        assert st_kp == 200 and '"v": 1010' in body_kp and '"v": 2040' in body_kp and '"v": 2060' in body_kp, (st_kp, body_kp)
+
+        # 5. --pg-listen: to_regclass() and format_type() beside a symlink table.
+        with PgConn("127.0.0.1", pg_port) as conn:
+            conn.startup_and_auth()
+            rows_pg = pg_rows(
+                conn,
+                "SELECT count(*), to_regclass('kp')::text, format_type(23, -1), format_type(1043, 14) "
+                "FROM e1 WHERE dt = '2026-01-01'",
+            )
+            assert rows_pg == [["3", "kp", "integer", "character varying(10)"]], rows_pg
+            rows_pg2 = pg_rows(
+                conn,
+                "SELECT id, format_type(20, -1), to_regclass('e1')::text FROM e1 WHERE dt = '2026-01-03'",
+            )
+            assert rows_pg2 == [["6", "bigint", "e1"]], rows_pg2
+    finally:
+        srv_c.terminate(); srv_c.wait(20)
+
+    # 6. Prepared statement partition pruning: poison dt=2026-01-03 and execute with parameter '2026-01-01'.
+    (e1_dir / "dt=2026-01-03/symlink.txt").write_text("POISONED_MANIFEST_LINE\n")
+    code, out, err = run_cli(
+        "PREPARE qp AS SELECT id, v FROM e1 WHERE dt = $1 ORDER BY id; EXECUTE qp('2026-01-01')",
+        "--folder", sym_db.as_posix(),
+    )
+    assert code == 0 and "1,10" in out and "3,30" in out, (code, out, err)
+    # Partition-filtered UPDATE with poisoned other partition succeeds too.
+    code, out, err = run_cli(
+        "UPDATE k SET v = e1.v FROM e1 WHERE k.id = e1.id AND e1.dt = '2026-01-01' RETURNING k.id, k.v",
+        "--folder", sym_db.as_posix(),
+    )
+    assert code == 0 and "1,10" in out, (code, out, err)
+
+
 def main():
     rng = random.Random(SEED)
     work = pathlib.Path(tempfile.mkdtemp(prefix="iceblood-symlinks-")).resolve()
@@ -575,7 +851,8 @@ def main():
             run_s3_pruning_proof(work, s3, s3_env)
         run_limits_and_million(work)
         run_server_and_security(work)
-        print(f"symlinks: {ROUNDS} random rounds + issue 1809 + S3 pruning + 1M/limits + server security ok")
+        run_statement_parity(work)
+        print(f"symlinks: {ROUNDS} random rounds + issue 1809 + S3 pruning + 1M/limits + server security + statement parity ok")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
