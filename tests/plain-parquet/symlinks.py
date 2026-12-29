@@ -575,6 +575,12 @@ def pg_rows(conn, sql):
     return out
 
 
+def in_order(sql, out):
+    """The lines of `out`, sorted unless `sql` is a query with ORDER BY."""
+    lines = out.splitlines()
+    return lines if "ORDER BY" in sql and "RETURNING" not in sql else sorted(lines)
+
+
 def run_statement_parity(work):
     """Compares a symlink table with an identical ordinary table across queries, DML (ordinary & DuckLake),
     RETURNING, multiple symlink tables, concurrent writers (basis_of), DO blocks, PIVOT, views, macros,
@@ -611,7 +617,8 @@ def run_statement_parity(work):
         c2, o2, e2 = run_cli(sql, "--folder", ord_db.as_posix(), *extra)
         assert c1 == 0 and c2 == 0, (sql, (c1, o1, e1), (c2, o2, e2))
         if check_output:
-            assert o1 == o2, (sql, o1, o2)
+            # RETURNING promises no order.
+            assert in_order(sql, o1) == in_order(sql, o2), (sql, o1, o2)
         return o1
 
     # Seed symlink DB and ordinary DB with identical rows in e1 and e2.
@@ -776,7 +783,7 @@ def run_statement_parity(work):
         c1, o1, e1 = run_cli(dl_prefix + st_sql.replace("TBL", "ks"), "--folder", sym_db.as_posix())
         c2, o2, e2 = run_cli(dl_prefix + st_sql.replace("TBL", "ko"), "--folder", ord_db.as_posix())
         assert c1 == 0 and c2 == 0, (st_sql, (c1, o1, e1), (c2, o2, e2))
-        assert o1 == o2, (st_sql, o1, o2)
+        assert in_order(st_sql, o1) == in_order(st_sql, o2), (st_sql, o1, o2)
     c1, o1, e1 = run_cli(dl_prefix + "SELECT id, v, note FROM dl.ks ORDER BY id", "--folder", sym_db.as_posix())
     c2, o2, e2 = run_cli(dl_prefix + "SELECT id, v, note FROM dl.ko ORDER BY id", "--folder", ord_db.as_posix())
     assert c1 == 0 and c2 == 0 and o1 == o2, (o1, o2, e1, e2)
