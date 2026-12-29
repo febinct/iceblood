@@ -635,3 +635,85 @@ test "parallel local ranges compute small sets at most once per file" {
         std.sys.Fs.remove_tree(dir)?
     }
 }
+
+priv fn text_meta(move groups: Vec<(i64, Option<parquet.Statistics>)>, type_order: bool = true) -> parquet.FileMetaData {
+    let root = parquet.schema_group("r", .Required, 1, .None)
+    let elem = parquet.SchemaElement { logical: .Text, ..parquet.schema_leaf("s", .Optional, .ByteArray, .None, .Some(1)) }
+    let leaf = parquet.LeafColumn {
+        col_index: 0, name: "s", phys_type: .ByteArray, repetition: .Optional, type_length: 0,
+        is_unsigned: false, is_non_lex_bytes: false, has_type_defined_order: type_order, levels: 1, text: true,
+    }
+    let rgs: Vec<parquet.RowGroup> = []
+    let total: i64 = 0
+    for (rows, st) in move groups {
+        total += rows
+        let cm = parquet.ColumnMetaData {
+            phys_type: .ByteArray, encodings: [], path_in_schema: ["s"], codec: .Uncompressed,
+            num_values: rows, total_uncompressed_size: 0, total_compressed_size: 0, data_page_offset: 4,
+            index_page_offset: .None, dictionary_page_offset: .None, statistics: move st,
+        }
+        rgs.push(parquet.RowGroup {
+            columns: [parquet.ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(move cm) }],
+            total_byte_size: 0, num_rows: rows, file_offset: .None, total_compressed_size: .None,
+        })
+    }
+    parquet.FileMetaData {
+        version: 2, schema: [root, elem], leaves: [leaf], num_rows: total, row_groups: move rgs,
+        key_value_metadata: [], created_by: .None,
+    }
+}
+
+priv fn text_stat(lo: Option<str>, hi: Option<str>, lo_exact: Option<bool>, hi_exact: Option<bool>, nulls: Option<i64> = .Some(0)) -> parquet.Statistics {
+    parquet.Statistics {
+        has_min_value: lo is .Some(_), has_max_value: hi is .Some(_),
+        min_value: if lo is .Some(s) { std.bytes.of_str(s) } else { [] },
+        max_value: if hi is .Some(s) { std.bytes.of_str(s) } else { [] },
+        has_legacy_min: false, has_legacy_max: false, legacy_min: [], legacy_max: [],
+        null_count: nulls, distinct_count: .None, is_min_value_exact: lo_exact, is_max_value_exact: hi_exact,
+    }
+}
+
+test "bounds_in propagates exactness across row groups for text columns" {
+    let f = tabular.Field { id: -1001, name: "s", typ: .Text, required: false, initial: .Null }
+    let col = Column { field_id: -1001, name: "s", kind: .Str }
+    // Least lo inexact and another RG exact -> lo_exact must be false; greatest hi exact -> hi_exact true.
+    let m1 = text_meta([
+        (10, .Some(text_stat(.Some("aa"), .Some("mm"), .Some(false), .Some(true)))),
+        (10, .Some(text_stat(.Some("ab"), .Some("zz"), .Some(true), .Some(true)))),
+    ])
+    let b1: tabular.Bounds = bounds_in(m1, 0, col, f, 20)
+    assert b1.lo == .Some(std.bytes.of_str("aa")) && !b1.lo_exact
+    assert b1.hi == .Some(std.bytes.of_str("zz")) && b1.hi_exact
+    // Missing exactness flags (.None) are NOT exact.
+    let m2 = text_meta([(10, .Some(text_stat(.Some("aa"), .Some("zz"), .None, .None)))])
+    let b2: tabular.Bounds = bounds_in(m2, 0, col, f, 10)
+    assert b2.lo == .Some(std.bytes.of_str("aa")) && !b2.lo_exact
+    assert b2.hi == .Some(std.bytes.of_str("zz")) && !b2.hi_exact
+    // Tie at the least lo between inexact and exact becomes exact; all-null and empty RGs are skipped.
+    let m3 = text_meta([
+        (0, .None),
+        (5, .Some(text_stat(.None, .None, .None, .None, .Some(5)))),
+        (10, .Some(text_stat(.Some("aa"), .Some("zz"), .Some(false), .Some(false)))),
+        (10, .Some(text_stat(.Some("aa"), .Some("mm"), .Some(true), .Some(true)))),
+    ])
+    let b3: tabular.Bounds = bounds_in(m3, 0, col, f, 25)
+    assert b3.lo == .Some(std.bytes.of_str("aa")) && b3.lo_exact
+    assert b3.hi == .Some(std.bytes.of_str("zz")) && !b3.hi_exact && b3.nulls == 5
+    // One-sided stats: exact lo with missing hi keeps lo_exact while hi is .None.
+    let m4 = text_meta([(10, .Some(text_stat(.Some("aa"), .None, .Some(true), .None)))])
+    let b4: tabular.Bounds = bounds_in(m4, 0, col, f, 10)
+    assert b4.lo == .Some(std.bytes.of_str("aa")) && b4.lo_exact && b4.hi is .None && !b4.hi_exact
+    // Missing statistics in a non-empty RG makes bounds unknown.
+    let m5 = text_meta([(10, .Some(text_stat(.Some("aa"), .Some("zz"), .Some(true), .Some(true)))), (10, .None)])
+    let b5: tabular.Bounds = bounds_in(m5, 0, col, f, 20)
+    assert b5.lo is .None && b5.hi is .None && !b5.lo_exact && !b5.hi_exact
+    // Old writer without TypeDefinedOrder is unusable.
+    let m6 = text_meta([(10, .Some(text_stat(.Some("aa"), .Some("zz"), .Some(true), .Some(true))))], false)
+    let b6: tabular.Bounds = bounds_in(m6, 0, col, f, 10)
+    assert b6.lo is .None && b6.hi is .None && !b6.lo_exact && !b6.hi_exact
+    // Binary columns do not set text exactness flags.
+    let bf = tabular.Field { id: -1001, name: "s", typ: .Binary, required: false, initial: .Null }
+    let m7 = text_meta([(10, .Some(text_stat(.Some("aa"), .Some("zz"), .Some(true), .Some(true))))])
+    let b7: tabular.Bounds = bounds_in(m7, 0, col, bf, 10)
+    assert !b7.lo_exact && !b7.hi_exact
+}
