@@ -1,0 +1,174 @@
+/// The graph name and all relation names are separate identifiers. Nothing
+/// parsed here can inject text into a metadata query.
+namespace engine
+
+priv struct PropertyGraph {
+    priv name: str,
+    priv database: str,
+    priv schema: str,
+    priv vertices: Vec<PropertyTable> = [],
+    priv edges: Vec<PropertyTable> = [],
+}
+
+priv struct PropertyTable {
+    priv path: Vec<str>,
+    priv label: str,
+    priv properties: Vec<str> = [],
+    priv aliases: Vec<str> = [],
+    priv source: Vec<str> = [],
+    priv source_pk: Vec<str> = [],
+    priv source_fk: Vec<str> = [],
+    priv destination: Vec<str> = [],
+    priv destination_pk: Vec<str> = [],
+    priv destination_fk: Vec<str> = [],
+    priv discriminator: str = "",
+    priv sub_labels: Vec<str> = [],
+    priv all: bool = false,
+    priv except: Vec<str> = [],
+    priv alias: str = "",
+    priv declared: Vec<str> = [],
+}
+
+priv struct PropertyParser {
+    priv words: Vec<(u8, str)>,
+    priv at: u64 = 0,
+}
+
+priv fn PropertyParser.take(mut p: PropertyParser, key: str) -> bool {
+    if p.at == p.words.len() || p.words[p.at].0 == 5 || !same_name(p.words[p.at].1, key) { return false }
+    p.at += 1
+    true
+}
+
+priv fn PropertyParser.expect(mut p: PropertyParser, key: str) fails { Error } {
+    if !p.take(key) { fail said("expected $key in property graph definition") }
+}
+
+priv fn PropertyParser.identifier(mut p: PropertyParser) -> str fails { Error } {
+    if p.at == p.words.len() || !(p.words[p.at].0 is 1 | 5) { fail said("expected an identifier in property graph definition") }
+    let (kind, s) = p.words[p.at].clone()
+    p.at += 1
+    if kind == 5 { s[1..s.len() - 1].clone().replace("\"\"", "\"") } else { move s }
+}
+
+priv fn PropertyParser.path(mut p: PropertyParser) -> Vec<str> fails { Error } {
+    let path: Vec<str> = [p.identifier()?]
+    while p.take(".") { path.push(p.identifier()?) }
+    if path.len() > 3 || !stays_inside(path) { fail said("invalid property graph identifier") }
+    move path
+}
+
+priv fn PropertyParser.columns(mut p: PropertyParser) -> Vec<str> fails { Error } {
+    p.expect("(")?
+    let columns: Vec<str> = [p.identifier()?]
+    while p.take(",") { columns.push(p.identifier()?) }
+    p.expect(")")?
+    move columns
+}
+
+priv fn PropertyParser.endpoint(mut p: PropertyParser) -> (Vec<str>, Vec<str>, Vec<str>) fails { Error } {
+    if !p.take("key") { return (p.path()?, [], []) }
+    let fk = p.columns()?
+    p.expect("references")?
+    let path = p.path()?
+    let pk = p.columns()?
+    if fk.len() != pk.len() { fail said("edge and vertex key column counts must match") }
+    (move path, move pk, move fk)
+}
+
+priv fn PropertyParser.table(mut p: PropertyParser, edge: bool) -> PropertyTable fails { Error } {
+    let name = p.path()?
+    let t = PropertyTable { path: name.clone(), label: name[name.len() - 1].clone(), declared: move name }
+    if p.take("as") { t.alias = p.identifier()?; t.label = t.alias.clone() }
+    if edge {
+        p.expect("source")?
+        let (source, pk, fk) = p.endpoint()?
+        t.source = move source
+        t.source_pk = move pk
+        t.source_fk = move fk
+        p.expect("destination")?
+        let (dest, dpk, dfk) = p.endpoint()?
+        t.destination = move dest
+        t.destination_pk = move dpk
+        t.destination_fk = move dfk
+    }
+    if p.take("properties") {
+        if p.take("(") {
+            loop {
+                let col = p.identifier()?
+                let alias = if p.take("as") { p.identifier()? } else { col.clone() }
+                if contains_ci(t.aliases, alias) { fail said("duplicate property $alias") }
+                t.properties.push(move col)
+                t.aliases.push(move alias)
+                if !p.take(",") { break }
+            }
+            p.expect(")")?
+        } else {
+            let _ = p.take("are")
+            p.expect("all")?
+            p.expect("columns")?
+            t.all = true
+            if p.take("except") { t.except = p.columns()? }
+        }
+    } else if p.take("no") { p.expect("properties")? }
+    else {
+        if p.take("all") { p.expect("properties")? }
+        t.all = true
+    }
+    if p.take("label") { t.label = p.identifier()? }
+    if p.take("in") {
+        t.discriminator = p.identifier()?
+        t.sub_labels = p.columns()?
+    }
+    move t
+}
+
+priv fn PropertyParser.tables(mut p: PropertyParser, edge: bool) -> Vec<PropertyTable> fails { Error } {
+    p.expect("tables")?
+    p.expect("(")?
+    let tables: Vec<PropertyTable> = [p.table(edge)?]
+    while p.take(",") { tables.push(p.table(edge)?) }
+    p.expect(")")?
+    move tables
+}
+
+priv struct PropertyCommand {
+    priv method: str,
+    priv path: Vec<str>,
+    priv replace: bool,
+    priv optional: bool,
+    priv vertices: Vec<PropertyTable> = [],
+    priv edges: Vec<PropertyTable> = [],
+}
+
+priv fn property_command(text: str) -> Option<PropertyCommand> fails { Error } {
+    let words = sql.statement_tokens(text) catch { sql.SyntaxError { .. } => return .None }
+    if words.len() == 0 || words[0].0 != 1 { return .None }
+    let method = std.text.lower(words[0].1)
+    let p = PropertyParser { words: move words, at: 1 }
+    if method == "pragma" && p.take("show_property_graphs") {
+        if p.take("(") { p.expect(")")? }
+        let _ = p.take(";")
+        if p.at < p.words.len() { fail said("unexpected tokens after show_property_graphs") }
+        return .Some(PropertyCommand { method: "list", path: [], replace: false, optional: false })
+    }
+    if !(method is "create" | "drop" | "describe" | "desc" | "show" | "summarize") { return .None }
+    let replace = method == "create" && p.take("or")
+    if replace && !p.take("replace") { return .None }
+    if !p.take("property") || !p.take("graph") { return .None }
+    let optional = (method is "create" | "drop") && p.take("if")
+    if optional {
+        if replace { fail said("OR REPLACE and IF NOT EXISTS cannot be combined") }
+        if method == "create" { p.expect("not")? }
+        p.expect("exists")?
+    }
+    let c = PropertyCommand { method: method.clone(), path: p.path()?, replace, optional }
+    if method == "create" {
+        p.expect("vertex")?
+        c.vertices = p.tables(false)?
+        if p.take("edge") { c.edges = p.tables(true)? }
+    }
+    let _ = p.take(";")
+    if p.at < p.words.len() { fail said("unexpected tokens after property graph statement") }
+    .Some(move c)
+}

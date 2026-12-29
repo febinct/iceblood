@@ -1,0 +1,52 @@
+namespace engine
+
+priv fn property_inspection(name: str) -> bool {
+    std.text.lower(name) is "get_pg_vtablenames" | "get_pg_etablenames" | "get_pg_vcolnames" | "get_pg_ecolnames" | "describe_property_graph"
+}
+
+priv fn property_names(mut lake: Lake, pool: objstore.Pool) -> sql.Query
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let names: Vec<str> = []
+    let db = lake.database()
+    if property_rows(db, mut lake, pool)? is .Some(a) {
+        defer a.close()
+        for i in 0..a.rows() {
+            let name = property_string(a, i, 0)
+            if same_name(property_string(a, i, 20), db) && !contains_ci(names, name) { names.push(move name) }
+        }
+    }
+    names.sort()
+    typed_values_query([("property_graph", "varchar")], [[word(n)] for n in names])
+}
+
+priv fn property_description(g: PropertyGraph) -> sql.Query fails { Error } {
+    let cols = property_columns()
+    let names = std.text.join([quoted(cols[i].0) for i in 0..14], ",")
+    property_sql("select * from (values ${property_values(g, true)}) as pg_description($names)")?
+}
+
+priv fn property_catalog(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, text: str, known: Vec<exec.Ex>,
+                         mut lake: Lake, pool: objstore.Pool) -> sql.Query
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let method = std.text.lower(name)
+    let columns = method is "get_pg_vcolnames" | "get_pg_ecolnames"
+    let n: u64 = if columns { 2 } else { 1 }
+    if args.len() != n || named.len() > 0 { fail located(text, at_error(at, "$name takes $n positional arguments")) }
+    let b = new_binder([], known)
+    let path = one_text(mut b, args[0], at) catch { e => fail located(text, e) }
+    let g = property_graph(sql.parse_name(path), mut lake, pool)?
+    if method == "describe_property_graph" { return property_description(g)? }
+    let vertex = method is "get_pg_vtablenames" | "get_pg_vcolnames"
+    let tables = if vertex { g.vertices.clone() } else { g.edges.clone() }
+    if columns {
+        let key = one_text(mut b, args[1], at) catch { e => fail located(text, e) }
+        for t in tables {
+            if same_name(t.path[2], key) { return typed_values_query([("colnames", "varchar")], [[word(s)] for s in t.properties]) }
+        }
+        fail said("Table name $key does not exist")
+    }
+    let column = if vertex { "vtables" } else { "etables" }
+    typed_values_query([(move column, "varchar")], [[word(t.path[2])] for t in tables])
+}

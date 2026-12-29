@@ -461,6 +461,9 @@ void invoke(ib_call &call, bool describe) {
         }
     }
 
+    // Traversal binders resolve the CSR and its weight type before execution.
+    const bool csr = pgq_csr_function(fn);
+    if (csr) attach_pgq_csr(expr, fn, call, !describe);
     Owned bind_data;
     if (scalar.bind) {
         const auto resolved = simple.args;
@@ -530,8 +533,14 @@ void invoke(ib_call &call, bool describe) {
     }
     if (!replacement && !scalar.execute) throw std::runtime_error("missing scalar execution callback");
     if (describe) return describe_result(call, result);
-    if (pgq_vertex_function(fn)) attach_pgq_vertices(expr, fn, call);
     if (dynamic) verify_result(module, call, result);
+    if (csr) {
+        // This package indexes the component input directly and its
+        // ternary edge executor collapses three constants to one insert.
+        // Keep literal expressions for bind, then expand the affected lane.
+        if (fn.name == "weakly_connected_component") arguments.constants &= ~(UINT64_C(1) << 1);
+        if (fn.name == "create_csr_edge" && call.argc == 7) arguments.constants &= ~(UINT64_C(1) << 6);
+    }
     Owned local;
     if (!replacement && scalar.init) {
         local = scalar.init(expr.state(), expr.expr(), bind_data.get());
@@ -659,11 +668,11 @@ void register_scalar(Module &module, Function &fn, const void *raw) {
         fn.desc.result = read_type(module, &declared);
     }
     fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
-    if (pgq_vertex_function(fn)) {
+    if (pgq_csr_function(fn)) {
         // The package erases one constant ID and broadcasts the outcome.
         // Memoize that result across worker batches of the same statement.
         if (fn.name == "delete_csr") fn.desc.flags |= IB_STATEMENT_STABLE | IB_ORDERED;
-        else fn.desc.flags |= IB_VOLATILE;
+        else fn.desc.flags |= IB_VOLATILE | IB_ORDERED;
     }
     if (scalar.bind_expression || fn.has_optional()) fn.desc.flags |= IB_CALLED_ON_NULL;
     fn.desc.scalar = [](ib_call *call) { return guarded(call, [&] { invoke(*call, false); }); };

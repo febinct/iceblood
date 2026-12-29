@@ -1,0 +1,134 @@
+/// Resolve aliases and key columns once, against the same snapshots on
+/// which we check edge completeness. A property alias is not a key name.
+namespace engine
+
+priv fn property_field(t: tabular.Table, name: str) -> tabular.Field fails { Error } {
+    if t.field(name) is .Some(f) { return move f }
+    fail said("property graph column $name does not exist")
+}
+
+priv fn property_table(mut t: PropertyTable, db: str, mut lake: Lake, pool: objstore.Pool) -> TableInfo
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    t.path = property_path(t.declared, lake)?
+    if !same_name(t.path[0], db) || same_name(t.path[2], "__duckpgq_internal") {
+        fail said("property graph tables must be in database $db")
+    }
+    let r = property_relation(t.path, mut lake, pool)?
+    if t.all {
+        for name in t.except { let _ = property_field(r.table, name)? }
+        t.properties = [f.name.clone() for f in r.table.fields if !f.inside && !f.hidden && !contains_ci(t.except, f.name)]
+        t.properties.sort()
+        t.aliases = t.properties.clone()
+    } else {
+        for name in mut t.properties { name = property_field(r.table, name)?.name.clone() }
+    }
+    if t.discriminator.len() > 0 {
+        let f = property_field(r.table, t.discriminator)?
+        if !(std.text.lower(field_type_text(f)) is "tinyint" | "smallint" | "integer" | "bigint" | "utinyint" | "usmallint" | "uinteger" | "ubigint") ||
+            t.sub_labels.len() > 64 { fail said("property graph discriminator requires an integer with at most 64 labels") }
+        t.discriminator = f.name.clone()
+    }
+    move r
+}
+
+priv fn property_vertex(vertices: Vec<PropertyTable>, name: Vec<str>, lake: Lake) -> u64 fails { Error } {
+    let path = property_path(name, lake)?
+    let found: Option<u64> = .None
+    for i in 0..vertices.len() {
+        let v: view PropertyTable = vertices[i]
+        let matches = same_name(v.path[0], path[0]) && same_name(v.path[1], path[1]) && same_name(v.path[2], path[2])
+        if !matches && !(name.len() == 1 && same_name(v.alias, name[0])) { continue }
+        if found is .Some(_) { fail said("ambiguous vertex table ${std.text.join(name, ".")}") }
+        found = .Some(i)
+    }
+    if found is .Some(i) { return i }
+    fail said("unknown vertex table ${std.text.join(name, ".")}")
+}
+
+priv fn property_endpoint(which: str, ref: Vec<str>, move pk: Vec<str>, move fk: Vec<str>, vertices: Vec<PropertyTable>,
+                          tables: Vec<TableInfo>, edge: TableInfo, lake: Lake, pool: objstore.Pool) -> (Vec<str>, Vec<str>, Vec<str>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let i = property_vertex(vertices, ref, lake)?
+    let path = vertices[i].path.clone()
+    let vertex = tables[i].clone()
+    if pk.len() == 0 {
+        for link in lake.temps.foreign_keys {
+            if link.child != edge.table.location || link.parent != vertex.table.location { continue }
+            if pk.len() != 0 { fail said("ambiguous $which foreign key, specify KEY explicitly") }
+            pk = link.referenced.clone()
+            fk = link.columns.clone()
+        }
+        if pk.len() == 0 { fail said("no $which foreign key, specify KEY explicitly") }
+    }
+    let join: Vec<str> = []
+    let present: Vec<str> = []
+    for k in 0..pk.len() {
+        let parent = property_field(vertex.table, pk[k])?
+        let child = property_field(edge.table, fk[k])?
+        if parent.nested.len() > 0 || child.nested.len() > 0 {
+            fail said("incompatible $which key types for ${child.name} and ${parent.name}")
+        }
+        pk[k] = parent.name.clone()
+        fk[k] = child.name.clone()
+        join.push("e.${quoted(child.name)} = v.${quoted(parent.name)}")
+        present.push("e.${quoted(child.name)} is not null")
+    }
+    // SQL NULL keys do not identify an edge. A non-NULL key must identify
+    // an actual vertex, even when the tables have no FK constraints.
+    let q = property_sql("select 1 from pg_edges e anti join pg_vertices v on ${std.text.join(join, " and ")} where ${std.text.join(present, " and ")} limit 1")?
+    let e = edge.clone()
+    e.path = ["pg_edges"]
+    vertex.path = ["pg_vertices"]
+    let a = property_query(q, [move e, move vertex], lake, pool)?
+    defer a.close()
+    if a.rows() > 0 { fail said("Incomplete edge: $which key references no row in vertex table ${path[2]}") }
+    (move path, move pk, move fk)
+}
+
+priv fn property_labels(t: PropertyTable, mut labels: Vec<str>) fails { Error } {
+    let add = t.sub_labels.clone()
+    add.push(t.label.clone())
+    for name in add {
+        if contains_ci(labels, name) { fail said("duplicate property graph label $name") }
+        labels.push(name.clone())
+    }
+}
+
+priv fn property_definition(c: PropertyCommand, full: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> PropertyGraph
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if !same_name(full[1], MAIN) {
+        let parent: Vec<str> = if lake.folder_called(full[0]) is .Some(_) { [full[0].clone()] } else { [] }
+        let spaces = lake.namespaces(parent, pool)?
+        if !spaces.any(|s: Vec<str>| -> bool { s.len() > 0 && same_name(s[s.len() - 1], full[1]) }) {
+            fail said("Schema with name ${full[1]} does not exist")
+        }
+    }
+    let g = PropertyGraph { database: full[0].clone(), schema: full[1].clone(), name: full[2].clone(),
+                            vertices: c.vertices.clone(), edges: c.edges.clone() }
+    let tables: Vec<TableInfo> = []
+    let labels: Vec<str> = []
+    for v in mut g.vertices {
+        property_labels(v, mut labels)?
+        tables.push(property_table(mut v, g.database, mut lake, pool)?)
+    }
+    for t in mut g.edges {
+        property_labels(t, mut labels)?
+        let e = property_table(mut t, g.database, mut lake, pool)?
+        let source_parent = std.mem.take(mut t.source_pk)
+        let source_child = std.mem.take(mut t.source_fk)
+        let (source, source_pk, source_fk) = property_endpoint("source", t.source, move source_parent, move source_child, g.vertices, tables, e, lake, pool)?
+        t.source = move source
+        t.source_pk = move source_pk
+        t.source_fk = move source_fk
+        let destination_parent = std.mem.take(mut t.destination_pk)
+        let destination_child = std.mem.take(mut t.destination_fk)
+        let (destination, destination_pk, destination_fk) = property_endpoint("destination", t.destination, move destination_parent, move destination_child, g.vertices, tables, e, lake, pool)?
+        t.destination = move destination
+        t.destination_pk = move destination_pk
+        t.destination_fk = move destination_fk
+    }
+    move g
+}

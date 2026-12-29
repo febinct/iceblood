@@ -1,0 +1,131 @@
+namespace engine
+
+priv fn property_strings(names: Vec<str>) -> str {
+    "[${std.text.join([in_text(name) for name in names], ",")}]::varchar[]"
+}
+
+priv fn property_row(g: PropertyGraph, t: PropertyTable, describe: bool) -> Vec<str> {
+    let vertex = t.source.len() == 0
+    let row: Vec<str> = [in_text(g.name), in_text(t.path[2]), in_text(t.label), if vertex { "true" } else { "false" }]
+    if vertex {
+        for _ in 0..2 { row.append_cloned(["null::varchar", "null::varchar[]", "null::varchar[]"]) }
+    } else {
+        row.append_cloned([in_text(t.source[2]), property_strings(t.source_pk), property_strings(t.source_fk)])
+        row.append_cloned([in_text(t.destination[2]), property_strings(t.destination_pk), property_strings(t.destination_fk)])
+    }
+    if t.discriminator.len() == 0 { row.append_cloned(["null::varchar", "null::varchar[]"]) }
+    else { row.append_cloned([in_text(t.discriminator), property_strings(t.sub_labels)]) }
+    // Blank catalog and schema denote an unqualified relation in main.
+    // Record non-default schemas so USE cannot redirect the binding.
+    row.push(if t.declared.len() == 3 { in_text(t.path[0]) } else if describe { "null::varchar" } else { "''" })
+    row.push(if t.declared.len() == 1 && same_name(t.path[1], MAIN) { "''" } else { in_text(t.path[1]) })
+    if describe { return move row }
+    for endpoint in [t.source.clone(), t.destination.clone()] {
+        if vertex { row.append_cloned(["null::varchar", "null::varchar"]) }
+        else { row.append_cloned(["''", if same_name(endpoint[1], MAIN) { "''" } else { in_text(endpoint[1]) }]) }
+    }
+    row.append_cloned([property_strings(t.properties), property_strings(t.aliases), in_text(g.database), in_text(g.schema), "true"])
+    move row
+}
+
+priv fn property_values(g: PropertyGraph, describe: bool) -> str {
+    let rows: Vec<str> = []
+    for t in g.vertices { rows.push("(${std.text.join(property_row(g, t, describe), ",")})") }
+    for t in g.edges { rows.push("(${std.text.join(property_row(g, t, describe), ",")})") }
+    std.text.join(rows, ",")
+}
+
+priv fn property_change(c: PropertyCommand, full: Vec<str>, mut own: Lake, pool: objstore.Pool, limits: Limits) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let target = "${quoted(full[0])}.main.__duckpgq_internal"
+    let exists = false
+    let create = c.method == "create"
+    let existing: Vec<Value> = []
+    if property_rows(full[0], mut own, pool)? is .Some(a) {
+        defer a.close()
+        exists = true
+        if property_find(full, a, !create && c.path.len() > 1)? is .Some(g) {
+            existing = [.Text(g.name.clone()), .Text(g.database.clone()), .Text(g.schema.clone())]
+        }
+    }
+    let found = existing.len() > 0
+    if create == found && !c.replace {
+        if c.optional { return false }
+        if found { fail said("Property graph ${full[2]} already exists") }
+        fail said("Property graph ${std.text.join(c.path, ".")} does not exist")
+    }
+    let insert = ""
+    if create {
+        let g = property_definition(c, full, mut own, pool)?
+        insert = "insert into $target values ${property_values(g, false)}"
+    }
+    if !exists {
+        let columns: Vec<str> = ["${quoted(col)} $kind" for (col, kind) in property_columns()]
+        let made = nested_statement("create table $target (${std.text.join(columns, ",")})", mut own, pool, limits, [])?
+        made.close()
+    }
+    if found {
+        let remove = "delete from $target where property_graph = ? and graph_catalog = ? and graph_schema = ?"
+        let gone = nested_statement(remove, mut own, pool, limits, existing)?
+        gone.close()
+    }
+    if create {
+        let added = nested_statement(insert, mut own, pool, limits, [])?
+        added.close()
+    }
+    // A second graph definition may have appeared after the lookup.
+    // A normal append can rebase, but this write must conflict instead.
+    let name: Vec<str> = [full[0].clone(), MAIN.clone(), "__duckpgq_internal"]
+    let o = open_target(name, mut own, pool)?
+    if !o.has_changed() { fail said("property graph metadata change was not staged") }
+    o.require_snapshot()
+    own.keep(o)
+    true
+}
+
+/// Use the callback transaction machinery so DDL is atomic with the
+/// caller's BEGIN and so a failed replacement keeps the original graph.
+priv fn property_write(c: PropertyCommand, lake: Lake, pool: objstore.Pool, limits: Limits)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let full = property_path(c.path, lake)?
+    if nested_session_read_only(lake) || lake.reads_only(full[0]) { fail .ReadOnly }
+    let key = lake.nested_pins
+    if key == 0 { fail said("property graph changes require the extension session") }
+    let own = nested_reader(lake.clone(), pool, true)
+    if !own.in_turn() { own.begin(false)? }
+    let saved = std.mem.replace(mut own.kept, sql.Kept {})
+    let views = std.mem.take(mut own.temps.views)
+    own.extension_macros = []
+    let changed = property_change(c, full, mut own, pool, limits) catch { e => {
+        discard_nested(own, lake, pool)
+        fail e
+    } }
+    own.kept = move saved
+    own.temps.views = move views
+    if changed { stage_nested(key, move own, lake, pool)? }
+    else { discard_nested(own, lake, pool) }
+}
+
+priv fn property_graph_command(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, limits: Limits) -> Option<Answer>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let .Some(c) = property_command(text)? else { return .None }
+    if lake.turn is .Some(t) && t.broken { fail said("Current transaction is aborted (please ROLLBACK)") }
+    if limits.trial > 0 { fail .Trial }
+    if values.len() > 0 { fail said("unexpected parameters in property graph statement") }
+    if c.method is "create" | "drop" {
+        let answer = nothing(Job { text: text.clone(), known: [], limits: limits.clone() }, pool)?
+        errdefer answer.close()
+        property_write(c, lake, pool, limits) catch { e => {
+            if !(lake.turn is .Some(t) && t.reads) { lake.break_turn() }
+            fail e
+        } }
+        return .Some(move answer)
+    }
+    if c.method == "summarize" { fail said("SUMMARIZE PROPERTY GRAPH is unsupported") }
+    let q = if c.method == "list" { property_names(mut lake, pool)? }
+        else { property_description(property_graph(c.path, mut lake, pool)?)? }
+    .Some(property_query(q, [], lake, pool)?)
+}

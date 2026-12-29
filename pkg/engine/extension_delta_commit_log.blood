@@ -1,0 +1,239 @@
+/// Replay the exporter's JSON actions. A checkpoint is optional for recovery
+/// and never proves that we own a log. Require an unbroken, owned history.
+namespace engine
+
+priv struct DeltaPriorFile {
+    priv size: i64,
+    priv dv: str,
+    priv stats: str,
+    priv modified_ms: i64,
+    priv data_change: bool,
+}
+
+priv struct DeltaTombstone {
+    priv path: str,
+    priv deleted_ms: i64,
+    priv size: i64,
+    priv dv: Option<DeltaDV>,
+}
+
+priv struct DeltaHistory {
+    priv version: i64 = -1,
+    priv hint: i64 = -1,
+    priv hint_rows: i64 = 0,
+    priv native_checkpoint: bool = false,
+    priv checkpoint: i64 = -1,
+    priv time_ms: i64 = 0,
+    priv schema_json: str = "",
+    priv protocol: str = "",
+    priv name: str = "",
+    priv dv: bool = false,
+    priv widening: bool = false,
+    priv configuration: str = "",
+    priv files: Map<str, DeltaPriorFile> = Map.new(),
+    priv removed: Map<str, DeltaTombstone> = Map.new(),
+    priv sizes: Map<str, i64> = Map.new(),
+}
+
+priv fn delta_bad_log(reason: str) -> Error { said("cannot update existing Delta log: $reason") }
+
+priv fn delta_log_doc(raw: str) -> ledger.Doc fails { Error } {
+    if !raw.starts_with("{") || !raw.ends_with("}") { fail delta_bad_log("expected a JSON object") }
+    let d = ledger.Doc.parse(std.bytes.of_str(raw)) catch { _ => fail delta_bad_log("invalid JSON") }
+    let seen: Map<str, bool> = Map.new()
+    for (k, _) in d.items {
+        if seen.contains(k) { fail delta_bad_log("duplicate key $k") }
+        seen.insert(k.clone(), true)
+    }
+    move d
+}
+
+priv fn delta_log_vector(raw: str) -> Option<DeltaDV> fails { Error } {
+    if raw == "null" { return .None }
+    let v = delta_log_doc(raw)?
+    let path = v.text("pathOrInlineDv") ?? ""
+    let offset = v.long("offset") ?? -1
+    let size = v.long("sizeInBytes") ?? 0
+    let count = v.long("cardinality") ?? -1
+    if v.text("storageType") != .Some("u") || path.len() < 20 || offset < 0 || offset > 2147483647 ||
+        size <= 0 || size > 2147483647 || count < 0 { fail delta_bad_log("unsupported deletion vector") }
+    .Some(DeltaDV { path: move path, offset, size, count })
+}
+
+/// Reusing the path with another vector leaves a distinct tombstone. The
+/// path length disambiguates separators in paths and in the Z85 alphabet.
+priv fn delta_file_key(path: str, dv: Option<DeltaDV>) -> str {
+    if dv is .Some(d) { "${path.len()}:${path}u${d.path}:${d.offset}" } else { "${path.len()}:$path" }
+}
+
+priv fn delta_log_removal(mut removed: Map<str, DeltaTombstone>, path: str, size: i64, raw: str, deleted_ms: i64) fails { Error } {
+    let dv = delta_log_vector(raw)?
+    let key = delta_file_key(path, dv)
+    removed.insert(move key, DeltaTombstone { path: path.clone(), size, dv: move dv, deleted_ms })
+}
+
+priv fn delta_prior_file(mut h: DeltaHistory, action: str, value: ledger.Doc) fails { Error } {
+    let path = value.text("path") ?? fail delta_bad_log("missing file path")
+    let size = value.long("size") ?? fail delta_bad_log("missing file size")
+    if path.len() == 0 || size < 0 { fail delta_bad_log("invalid file metadata") }
+    if h.sizes.lookup(path) is .Some(bytes) && bytes != size { fail delta_bad_log("file size changed at $path") }
+    h.sizes.insert(path.clone(), size)
+    let dv = value.get("deletionVector") ?? "null"
+    let changed = value.get("dataChange") ?? ""
+    if changed != "true" && changed != "false" { fail delta_bad_log("invalid dataChange") }
+    if action == "remove" {
+        let previous = h.files.remove(path) ?? fail delta_bad_log("removal of an unknown file")
+        if previous.dv != dv || previous.size != size || changed != "true" { fail delta_bad_log("inconsistent removal") }
+        let deleted = value.long("deletionTimestamp") ?? fail delta_bad_log("missing deletion timestamp")
+        delta_log_removal(mut h.removed, path, size, dv, deleted)?
+    } else {
+        if h.files.get_view(path) is .Some(f) && (changed != "false" || f.dv != dv || f.size != size) {
+            fail delta_bad_log("duplicate add")
+        }
+        let stats = value.text("stats") ?? fail delta_bad_log("missing file statistics")
+        let modified_ms = value.long("modificationTime") ?? fail delta_bad_log("missing file modification time")
+        let _ = h.removed.remove(delta_file_key(path, delta_log_vector(dv)?))
+        h.files.insert(move path, DeltaPriorFile { size, dv: move dv, stats: move stats, modified_ms, data_change: changed == "true" })
+    }
+}
+
+priv fn delta_prior_owner(plan: DeltaPlan, value: ledger.Doc) -> i64 fails { Error } {
+    let params = delta_log_doc(value.get("operationParameters") ?? "")?
+    if value.text("operation") != .Some("CONVERT") || params.text("convertedFrom") != .Some("DuckLake") ||
+        params.text("duckLakeTableUuid") != .Some(plan.table_uuid.clone()) || params.text("duckLakeSchemaUuid") != .Some(plan.schema_uuid.clone()) {
+        fail delta_bad_log("not an export of this DuckLake table")
+    }
+    let snapshot = std.text.parse_i64(params.text("duckLakeSnapshotId") ?? "") catch { _ => fail delta_bad_log("invalid DuckLake snapshot") }
+    if snapshot < 0 || snapshot > plan.snapshot { fail delta_bad_log("stale DuckLake snapshot") }
+    value.long("timestamp") ?? fail delta_bad_log("missing commit timestamp")
+}
+
+/// Removing the last vector does not authorize a protocol downgrade.
+priv fn delta_prior_features(mut h: DeltaHistory, value: ledger.Doc) fails { Error } {
+    let r = value.long("minReaderVersion") ?? 0
+    let w = value.long("minWriterVersion") ?? 0
+    if r == 1 && w == 2 && value.items.len() == 2 { return }
+    if r != 3 || w != 7 || value.items.len() != 4 { fail delta_bad_log("unsupported protocol") }
+    let features = value.get("readerFeatures") ?? fail delta_bad_log("missing reader features")
+    if value.get("writerFeatures") != .Some(features.clone()) { fail delta_bad_log("unsupported writer features") }
+    let names = value.list("readerFeatures") catch { _ => fail delta_bad_log("invalid features") }
+    if names.len() == 0 { fail delta_bad_log("empty reader features") }
+    for raw in names {
+        let name = std.json.decode<str>(raw) catch { _ => fail delta_bad_log("invalid feature name") }
+        match name {
+            "deletionVectors" => h.dv = true,
+            "typeWidening" => h.widening = true,
+            _ => fail delta_bad_log("unsupported table feature $name"),
+        }
+    }
+}
+
+priv fn delta_log_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail .Disk { what: "cannot read $path: $e" } }
+    let text = std.text.from_utf8(bytes) catch { _ => fail delta_bad_log("invalid UTF-8 in $path") }
+    text.clone()
+}
+
+priv fn delta_prior_commit(mut h: DeltaHistory, plan: DeltaPlan, path: str) needs { std.sys.Fs } fails { Error } {
+    let body = delta_log_text(path)?
+    let n = 0u64
+    for line in body.split("\n") {
+        if line.trim().len() == 0 { continue }
+        let record = delta_log_doc(line.trim())?
+        if record.items.len() != 1 { fail delta_bad_log("expected one action per line") }
+        let (kind, raw) = record.items[0]
+        let value = delta_log_doc(raw)?
+        if n == 0 && kind == "commitInfo" {
+            h.time_ms = delta_prior_owner(plan, value)?
+            let exporter = value.text("engineInfo") ?? ""
+            h.native_checkpoint = match exporter {
+                "Iceblood" => true,
+                "DuckLake-Delta-Exporter/1.0.0" => false,
+                _ => fail delta_bad_log("unknown exporter"),
+            }
+        } else if n == 1 && kind == "metaData" {
+            if value.text("id") != .Some(delta_table_identity(plan)) { fail delta_bad_log("foreign table id") }
+            h.name = value.text("name") ?? fail delta_bad_log("missing name")
+            h.schema_json = value.text("schemaString") ?? fail delta_bad_log("missing schema")
+            h.configuration = value.get("configuration") ?? fail delta_bad_log("missing configuration")
+        } else if n == 2 && kind == "protocol" {
+            delta_prior_features(mut h, value)?
+            h.protocol = raw.clone()
+        } else if n >= 3 && (kind == "remove" || kind == "add") {
+            delta_prior_file(mut h, kind, value)?
+        } else { fail delta_bad_log("unexpected action $kind") }
+        n += 1
+    }
+    if n < 3 { fail delta_bad_log("incomplete JSON commit") }
+}
+
+priv fn delta_version_name(version: i64) -> str {
+    let digits = "$version"
+    let zeros = "00000000000000000000"
+    "${zeros[digits.len()..zeros.len()]}$digits"
+}
+
+priv fn delta_log_dir(dir: str, lake: Lake) -> bool needs { std.sys.Fs } fails { Error } {
+    may_open(lake)?
+    check_external_path(lake, dir)?
+    let st = std.sys.Fs.lstat(dir) catch { e => {
+        if e.kind is .NotFound { return false }
+        fail .Disk { what: "$dir: $e" }
+    } }
+    if !(st.kind is .Dir) { fail delta_bad_log("expected a directory, not a link") }
+    true
+}
+
+priv fn delta_log_versions(dir: str, lake: Lake, mut h: DeltaHistory) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let versions: Vec<i64> = []
+    let entries = std.sys.Fs.list(dir) catch { e => fail .Disk { what: "$dir: $e" } }
+    for entry in entries {
+        let name = entry.name
+        if name != "_last_checkpoint" && !name.ends_with(".json") && !name.contains(".checkpoint.") { continue }
+        let path = "$dir/$name"
+        check_external_path(lake, path)?
+        let st = std.sys.Fs.lstat(path) catch { e => fail .Disk { what: "$path: $e" } }
+        if !(st.kind is .File) { fail delta_bad_log("expected a regular file at $path") }
+        if name == "_last_checkpoint" {
+            let raw = delta_log_text(path)?
+            let hint = delta_log_doc(raw.trim())?
+            h.hint = hint.long("version") ?? -1
+            h.hint_rows = hint.long("size") ?? 0
+            if h.hint < 0 || h.hint_rows <= 0 || hint.items.len() != 2 { fail delta_bad_log("unsupported checkpoint pointer") }
+            continue
+        }
+        if name.len() < 21 { fail delta_bad_log("unexpected file $name") }
+        for i in 0..20 { if name.byte(i) < '0' || name.byte(i) > '9' { fail delta_bad_log("unexpected file $name") } }
+        let v = std.text.parse_i64(name[0..20]) catch { _ => fail delta_bad_log("invalid version") }
+        match name[20..name.len()] {
+            ".json" => versions.push(v),
+            ".checkpoint.parquet" => h.checkpoint = std.num.max(h.checkpoint, v),
+            _ => fail delta_bad_log("unsupported checkpoint or commit"),
+        }
+    }
+    versions.sort()
+    move versions
+}
+
+priv fn delta_history(plan: DeltaPlan, lake: Lake) -> DeltaHistory needs { std.sys.Fs } fails { Error } {
+    let h = DeltaHistory {}
+    let dir = "${plan.root}/_delta_log"
+    if !delta_log_dir(dir, lake)? { return move h }
+    let versions = delta_log_versions(dir, lake, mut h)?
+    for v in versions {
+        if v != h.version + 1 { fail delta_bad_log("missing commit before version $v") }
+        delta_prior_commit(mut h, plan, "$dir/${delta_version_name(v)}.json")?
+        h.version = v
+        if h.hint == v {
+            // The stock exporter includes active adds only. Its next native
+            // checkpoint restores the removals from the original JSON.
+            let removed = if h.native_checkpoint { h.removed.len() } else { 0u64 }
+            if h.hint_rows.to_u64() != 2 + h.files.len() + removed { fail delta_bad_log("checkpoint row count mismatch") }
+        }
+    }
+    if h.checkpoint > h.version || h.hint > h.version { fail delta_bad_log("checkpoint without a commit") }
+    for f in plan.files {
+        if h.sizes.lookup(f.path) is .Some(bytes) && bytes != f.size { fail delta_bad_log("file size changed at ${f.path}") }
+    }
+    move h
+}

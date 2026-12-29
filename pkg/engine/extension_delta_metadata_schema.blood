@@ -1,0 +1,197 @@
+/// Resolve DuckLake's parent-column tree and validate older physical schemas.
+namespace engine
+
+priv struct DeltaColumn {
+    priv id: i64,
+    priv parent: i64,
+    priv name: str,
+    priv kind: str,
+    priv nullable: bool,
+    priv children: Vec<u64> = [],
+    priv history: Vec<str> = [],
+}
+
+priv fn delta_decimal(kind: str) -> Option<(i64, i64)> {
+    if !kind.starts_with("decimal(") || !kind.ends_with(")") { return .None }
+    let parts = kind[8..kind.len()-1].clone().split(",")
+    if parts.len() != 2 { return .None }
+    let p = std.text.parse_i64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let s = std.text.parse_i64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if p <= 0 || p > 38 || s < 0 || s > p { return .None }
+    .Some((p, s))
+}
+
+priv fn delta_kind(raw: str) -> str fails { Error } {
+    let k = std.text.lower(raw).replace(" ", "")
+    match k {
+        "int8" | "tinyint" => "byte",
+        "int16" | "smallint" | "uint8" | "utinyint" => "short",
+        "int32" | "int" | "integer" | "uint16" | "usmallint" => "integer",
+        "int64" | "bigint" | "uint32" | "uinteger" => "long",
+        "float32" | "float" | "real" => "float",
+        "float64" | "double" => "double",
+        "boolean" | "date" | "map" | "list" | "struct" => k.clone(),
+        "blob" => "binary",
+        "varchar" | "json" => "string",
+        _ => {
+            if k.contains("timestamp") { return "timestamp" }
+            if delta_decimal(k) is .Some((p, s)) { return "decimal($p,$s)" }
+            fail said("delta_export cannot represent DuckLake type $raw")
+        },
+    }
+}
+
+priv fn delta_digits(kind: str) -> i64 {
+    match kind { "byte" => 3, "short" => 5, "integer" => 10, "long" => 20, _ => 0 }
+}
+
+priv fn delta_can_widen(old: str, now: str) -> bool {
+    let digits = delta_digits(old)
+    if now == "double" { return old == "float" || digits > 0 && digits <= 10 }
+    if delta_decimal(now) is .Some((p, s)) {
+        if delta_decimal(old) is .Some((width, scale)) { return s >= scale && p - s >= width - scale }
+        return digits > 0 && digits <= p - s
+    }
+    digits > 0 && digits < delta_digits(now)
+}
+
+priv fn delta_field_metadata(c: DeltaColumn) -> str {
+    let steps: Vec<str> = []
+    for i in 0..c.history.len() {
+        let next = if i+1 < c.history.len() { c.history[i+1] } else { c.kind }
+        steps.push("{\"fromType\":${json_text(c.history[i])},\"toType\":${json_text(next)}}")
+    }
+    if steps.len() == 0 { "{}" } else { "{\"delta.typeChanges\":[${std.text.join(steps, ",")}]}" }
+}
+
+priv fn delta_fields(columns: Vec<DeltaColumn>, indices: Vec<u64>, depth: u64) -> str fails { Error } {
+    let fields: Vec<str> = []
+    for i in indices {
+        let c = columns[i]
+        let kind = delta_field_type(columns, i, depth)?
+        fields.push("{\"name\":${json_text(c.name)},\"type\":$kind,\"nullable\":${c.nullable},\"metadata\":${delta_field_metadata(c)}}")
+    }
+    "{\"type\":\"struct\",\"fields\":[${std.text.join(fields, ",")}]}"
+}
+
+priv fn delta_field_type(columns: Vec<DeltaColumn>, i: u64, depth: u64) -> str fails { Error } {
+    if depth > 64 { fail said("DuckLake schema nesting exceeds 64 levels") }
+    let c = columns[i]
+    let children = c.children
+    if c.kind == "struct" && children.len() > 0 { return delta_fields(columns, children, depth+1)? }
+    if c.kind == "list" && children.len() == 1 {
+        let elt = delta_field_type(columns, children[0], depth+1)?
+        return "{\"type\":\"array\",\"elementType\":$elt,\"containsNull\":${columns[children[0]].nullable}}"
+    }
+    if c.kind == "map" && children.len() == 2 {
+        let k = if columns[children[1]].name == "key" { 1u64 } else { 0u64 }
+        let key = delta_field_type(columns, children[k], depth+1)?
+        let value = delta_field_type(columns, children[1-k], depth+1)?
+        let nullable = columns[children[1-k]].nullable
+        return "{\"type\":\"map\",\"keyType\":$key,\"valueType\":$value,\"valueContainsNull\":$nullable}"
+    }
+    if children.len() > 0 || c.kind is "list" | "map" | "struct" { fail said("invalid children for DuckLake column ${c.name}") }
+    json_text(c.kind)
+}
+
+priv fn delta_parent(a: Answer, i: u64) -> i64 fails { Error } {
+    if a.is_null(i, 3) { return -1 }
+    let p = a.column(3).vals[i]
+    if p < 0 { fail said("negative DuckLake parent column id") }
+    p
+}
+
+priv fn delta_column_tree(mut columns: Vec<DeltaColumn>) -> Vec<u64> fails { Error } {
+    let ids: Map<i64, u64> = Map.new()
+    let names: Map<str, bool> = Map.new()
+    let roots: Vec<u64> = []
+    for i in 0..columns.len() {
+        let c = columns[i]
+        let key = "${c.parent}:${std.text.lower(c.name)}"
+        if c.id < 0 || c.name.len() == 0 || ids.lookup(c.id) is .Some(_) || names.lookup(key) is .Some(_) {
+            fail said("invalid or duplicate DuckLake column ${c.name}")
+        }
+        ids.insert(c.id, i)
+        names.insert(move key, true)
+    }
+    for i in 0..columns.len() {
+        let parent = columns[i].parent
+        if parent < 0 { roots.push(i); continue }
+        let next = parent
+        let depth = 0u64
+        while next >= 0 {
+            let .Some(j) = ids.lookup(next) else { fail said("unknown DuckLake parent column $next") }
+            if depth == 0 { columns[j].children.push(i) }
+            depth += 1
+            if depth > 64 { fail said("cyclic or too deeply nested DuckLake schema") }
+            next = columns[j].parent
+        }
+    }
+    if roots.len() == 0 { fail said("delta_export requires a nonempty DuckLake schema") }
+    move roots
+}
+
+/// A name-based Delta reader can't resolve a rename or detect name reuse.
+/// Only historical versions present in a file that's still live matter.
+priv fn delta_schema_history(db: str, mut plan: DeltaPlan, mut columns: Vec<DeltaColumn>, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let q = "select distinct c.column_id::bigint, c.column_name, c.column_type, c.parent_column::bigint, c.begin_snapshot from ducklake_column c join ducklake_data_file f on f.table_id=c.table_id where c.table_id=${plan.id} and f.end_snapshot is null and c.end_snapshot is not null and c.begin_snapshot<=f.begin_snapshot and c.end_snapshot>f.begin_snapshot order by c.begin_snapshot"
+    let a = delta_metadata_query(db, q, ["ducklake_column", "ducklake_data_file"], mut lake, pool)?
+    defer a.close()
+    for row in 0..a.rows() {
+        let id = a.column(0).vals[row]
+        let name = a.show(row, 1)
+        let parent = delta_parent(a, row)?
+        for c in mut columns {
+            let same = c.parent == parent && c.name == name
+            if id != c.id && (c.parent != parent || !same_name(c.name, name)) { continue }
+            if id != c.id || !same {
+                plan.held = .Some(("needs_rewrite", "column $name was renamed or reused in active data files; rewrite the table"))
+                return
+            }
+            let old = delta_kind(a.show(row, 2))?
+            if old == c.kind || c.history.contains(old) { continue }
+            if !delta_can_widen(old, c.kind) || c.history.len() > 0 && !delta_can_widen(c.history[c.history.len()-1], old) {
+                plan.held = .Some(("needs_rewrite", "column $name changed from $old to ${c.kind}; rewrite the table"))
+                return
+            }
+            c.history.push(move old)
+            plan.widening = true
+        }
+    }
+    for c in columns {
+        if !(c.kind is "map" | "list") { continue }
+        for i in c.children {
+            if columns[i].history.len() > 0 {
+                plan.held = .Some(("needs_rewrite", "the element type of ${c.name} changed; rewrite the table"))
+                return
+            }
+        }
+    }
+}
+
+priv fn delta_plan_schema(db: str, mut plan: DeltaPlan, mut lake: Lake, pool: objstore.Pool) -> DeltaSchema
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let q = "select column_id::bigint, column_name, column_type, parent_column::bigint, coalesce(nulls_allowed,true) from ducklake_column where table_id=${plan.id} and end_snapshot is null order by column_order, column_id"
+    let a = delta_metadata_query(db, q, ["ducklake_column"], mut lake, pool)?
+    defer a.close()
+    let columns: Vec<DeltaColumn> = []
+    for i in 0..a.rows() {
+        if a.is_null(i, 0) || a.is_null(i, 1) || a.is_null(i, 2) || a.is_null(i, 4) { fail said("null DuckLake column metadata") }
+        let name = a.show(i, 1)
+        for bad in [" ", ",", ";", "{", "}", "(", ")", "=", "\n", "\t"] {
+            if name.contains(bad) {
+                plan.held = .Some(("unsupported_column_name", "column $name requires Delta column mapping; rename the column"))
+                return DeltaSchema { columns: [], roots: [] }
+            }
+        }
+        columns.push(DeltaColumn { id: a.column(0).vals[i], name: move name, kind: delta_kind(a.show(i, 2))?,
+            parent: delta_parent(a, i)?, nullable: a.column(4).vals[i] != 0 })
+    }
+    let roots = delta_column_tree(mut columns)?
+    delta_schema_history(db, mut plan, mut columns, mut lake, pool)?
+    if plan.held is .None { plan.schema_json = delta_fields(columns, roots, 0)? }
+    DeltaSchema { columns: move columns, roots: move roots }
+}

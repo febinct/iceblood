@@ -1,0 +1,260 @@
+/// GRAPH_TABLE is a table expression. Preserve the enclosing SQL, including
+/// parameter spellings, quoted names and comments. Only tokens outside quotes
+/// can introduce a pattern or delimit one of its SQL expressions.
+namespace engine
+
+priv struct MatchElement {
+    priv variable: str,
+    priv label: str,
+    priv predicate: str,
+}
+
+priv struct MatchStep {
+    priv edge: MatchElement,
+    priv direction: i32,
+    priv low: u64 = 1,
+    priv high: Option<u64> = .Some(1),
+    priv repeated: bool = false,
+    priv optional: bool = false,
+}
+
+priv struct MatchChain {
+    priv name: str = "",
+    priv shortest: bool = false,
+    priv nodes: Vec<MatchElement> = [],
+    priv steps: Vec<MatchStep> = [],
+}
+
+priv struct MatchReader {
+    priv text: str,
+    priv spans: Vec<sql.Span>,
+    priv i: u64 = 0,
+    priv serial: u64 = 0,
+    priv marks: u64 = 0,
+    priv numbered: bool = false,
+    priv preparing: bool = false,
+}
+
+priv fn graph_reader_has(r: MatchReader, word: str) -> bool {
+    if r.i >= r.spans.len() { return false }
+    let t = r.spans[r.i]
+    t.kind is .Word | .Symbol | .Parameter && same_name(r.text[t.from..t.to], word)
+}
+
+priv fn graph_reader_take(mut r: MatchReader, word: str) -> bool {
+    if !graph_reader_has(r, word) { return false }
+    r.i += 1
+    true
+}
+
+priv fn graph_reader_expect(mut r: MatchReader, word: str) fails { Error } {
+    if !graph_reader_take(mut r, word) { fail said("GRAPH_TABLE expected $word") }
+}
+
+priv fn graph_reader_named(r: MatchReader) -> bool {
+    r.i < r.spans.len() && r.spans[r.i].kind is .Word | .Quoted
+}
+
+priv fn graph_reader_identifier(mut r: MatchReader) -> str fails { Error } {
+    if !graph_reader_named(r) { fail said("GRAPH_TABLE expected an identifier") }
+    let t = r.spans[r.i]
+    r.i += 1
+    let name = r.text[t.from..t.to].clone()
+    if t.kind == .Word { return move name }
+    let path = sql.parse_name(name)
+    if path.len() != 1 || path[0].len() == 0 { fail said("invalid quoted graph identifier") }
+    path[0].clone()
+}
+
+/// Number anonymous parameters as their source fragments are consumed.
+/// A graph quantifier is consumed by step(), never passed here. This
+/// preserves the order even when a predicate moves to a CTE.
+priv fn graph_reader_fragment(mut r: MatchReader, lo: u64, hi: u64) -> str fails { Error } {
+    let part = r.text[lo..hi].clone()
+    let pieces: Vec<str> = []
+    let at: u64 = 0
+    for t in sql.spans(part) {
+        if t.kind != .Parameter { continue }
+        if part[t.from..t.to] == "?" {
+            r.marks += 1
+            pieces.push(part[at..t.from].clone())
+            pieces.push("$$${r.marks}")
+            at = t.to
+        } else if t.to > t.from + 1 && part.byte(t.from + 1) >= '0' && part.byte(t.from + 1) <= '9' { r.numbered = true }
+    }
+    if r.marks > 0 && r.numbered { fail said("a query can use ? or $$1, not both") }
+    if at == 0 { return move part }
+    pieces.push(part[at..].clone())
+    std.text.join(pieces, "")
+}
+
+/// A filter, or one item of COLUMNS. Nested function calls, list literals
+/// and struct constructors can contain commas or the words of the grammar.
+priv fn graph_reader_expression(mut r: MatchReader, stop: str, item: bool) -> str fails { Error } {
+    let first = r.i
+    let depth: u64 = 0
+    while r.i < r.spans.len() {
+        if depth == 0 && (graph_reader_has(r, stop) || graph_reader_has(r, ")") || item && graph_reader_has(r, ",")) { break }
+        if graph_reader_has(r, ";") { fail said("unexpected semicolon in GRAPH_TABLE") }
+        if graph_reader_has(r, "(") || graph_reader_has(r, "[") || graph_reader_has(r, "{") { depth += 1 }
+        if graph_reader_has(r, ")") || graph_reader_has(r, "]") || graph_reader_has(r, "}") {
+            if depth == 0 { fail said("unbalanced GRAPH_TABLE expression") }
+            depth -= 1
+        }
+        r.i += 1
+    }
+    if r.i == first || depth != 0 || r.i == r.spans.len() { fail said("expected a complete GRAPH_TABLE expression") }
+    let lo = r.spans[first].from
+    let hi = r.spans[r.i - 1].to
+    graph_reader_fragment(mut r, lo, hi)?
+}
+
+priv fn graph_reader_element(mut r: MatchReader, edge: bool) -> MatchElement fails { Error } {
+    let close = if edge { "]" } else { ")" }
+    graph_reader_expect(mut r, if edge { "[" } else { "(" })?
+    let variable = if graph_reader_named(r) && !graph_reader_has(r, "is") && !graph_reader_has(r, "where") {
+        graph_reader_identifier(mut r)?
+    } else {
+        r.serial += 1
+        "__pgq_anon_${r.serial}"
+    }
+    let label = if graph_reader_take(mut r, ":") || graph_reader_take(mut r, "is") { graph_reader_identifier(mut r)? } else { "" }
+    let predicate = if graph_reader_take(mut r, "where") { graph_reader_expression(mut r, close, false)? } else { "" }
+    graph_reader_expect(mut r, close)?
+    MatchElement { variable: move variable, label: move label, predicate: move predicate }
+}
+
+priv fn graph_reader_bound(mut r: MatchReader) -> u64 fails { Error } {
+    if r.i >= r.spans.len() || r.spans[r.i].kind != .Number { fail said("expected a graph path length") }
+    let t = r.spans[r.i]
+    let length = std.text.parse_u64(r.text[t.from..t.to]) catch { _ => fail said("invalid graph path length") }
+    if length > 2147483647 { fail said("graph path length exceeds INTEGER range") }
+    r.i += 1
+    length
+}
+
+priv fn graph_reader_step(mut r: MatchReader) -> MatchStep fails { Error } {
+    let reverse = graph_reader_take(mut r, "<")
+    graph_reader_expect(mut r, "-")?
+    let element = if graph_reader_has(r, "[") {
+        graph_reader_element(mut r, true)?
+    } else {
+        r.serial += 1
+        MatchElement { variable: "__pgq_anon_${r.serial}", label: "", predicate: "" }
+    }
+    if !graph_reader_has(r, ">") { graph_reader_expect(mut r, "-")? }
+    let forward = graph_reader_take(mut r, ">")
+    if reverse && forward { fail said("bidirectional graph patterns require two directed edges") }
+    let s = MatchStep { edge: move element, direction: if forward { 1 } else if reverse { -1 } else { 0 } }
+    if graph_reader_take(mut r, "+") {
+        s.high = .None
+    } else if graph_reader_take(mut r, "*") {
+        s.low = 0
+        s.high = .None
+    } else if graph_reader_take(mut r, "?") {
+        s.optional = true
+    } else if graph_reader_take(mut r, "{") {
+        s.low = if graph_reader_has(r, ",") { 0 } else { graph_reader_bound(mut r)? }
+        if graph_reader_take(mut r, ",") {
+            s.high = if graph_reader_has(r, "}") { .None } else { .Some(graph_reader_bound(mut r)?) }
+        } else { s.high = .Some(s.low) }
+        graph_reader_expect(mut r, "}")?
+    } else { return move s }
+    if s.high is .Some(n) { if n < s.low { fail said("invalid graph path length range") } }
+    s.repeated = !(s.high is .Some(1))
+    move s
+}
+
+priv fn graph_reader_chain(mut r: MatchReader) -> MatchChain fails { Error } {
+    let c = MatchChain {}
+    if graph_reader_named(r) && !graph_reader_has(r, "any") && !graph_reader_has(r, "all") && !graph_reader_has(r, "walk") {
+        c.name = graph_reader_identifier(mut r)?
+        graph_reader_expect(mut r, "=")?
+    }
+    if graph_reader_take(mut r, "any") {
+        graph_reader_expect(mut r, "shortest")?
+        c.shortest = true
+    } else { let _ = graph_reader_take(mut r, "all") }
+    let _ = graph_reader_take(mut r, "walk")
+    c.nodes.push(graph_reader_element(mut r, false)?)
+    while graph_reader_has(r, "-") || graph_reader_has(r, "<") {
+        let step = graph_reader_step(mut r)?
+        if step.high is .None && !c.shortest { fail said("unbounded WALK requires ANY SHORTEST") }
+        c.steps.push(move step)
+        c.nodes.push(graph_reader_element(mut r, false)?)
+    }
+    move c
+}
+
+priv fn read_graph_table(mut r: MatchReader, mut lake: Lake, pool: objstore.Pool) -> str
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let first = r.i
+    let path: Vec<str> = [graph_reader_identifier(mut r)?]
+    while graph_reader_take(mut r, ".") { path.push(graph_reader_identifier(mut r)?) }
+    graph_reader_expect(mut r, "match")?
+    let chains: Vec<MatchChain> = [graph_reader_chain(mut r)?]
+    while graph_reader_take(mut r, ",") { chains.push(graph_reader_chain(mut r)?) }
+    let filter = if graph_reader_take(mut r, "where") { graph_reader_expression(mut r, "columns", false)? } else { "" }
+    let items: Vec<str> = []
+    if graph_reader_take(mut r, "columns") {
+        graph_reader_expect(mut r, "(")?
+        loop {
+            items.push(graph_reader_expression(mut r, ")", true)?)
+            if !graph_reader_take(mut r, ",") || graph_reader_has(r, ")") { break }
+        }
+        graph_reader_expect(mut r, ")")?
+    }
+    graph_reader_expect(mut r, ")")?
+    let named: Vec<str> = []
+    for i in first..r.i {
+        let t = r.spans[i]
+        if r.preparing && t.kind == .Parameter && r.text.byte(t.from) == '$' && t.to > t.from + 1 {
+            let name = r.text[t.from..t.to].clone()
+            if !(name.byte(1) >= '0' && name.byte(1) <= '9') && !contains_ci(named, name) { named.push(move name) }
+        }
+        if t.kind is .Word | .Quoted && std.text.lower(r.text[t.from..t.to]).contains("__pgq_") {
+            fail said("reserved GRAPH_TABLE identifier")
+        }
+    }
+    let graph = property_graph(path, mut lake, pool)?
+    graph_match_query(graph, chains, filter, items, named, mut lake, pool)?
+}
+
+priv fn graph_match_sql(text: str, mut lake: Lake, pool: objstore.Pool) -> Option<str>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if lake.nested_read || !property_graph_enabled(lake.extensions) { return .None }
+    let r = MatchReader { text: text.clone(), spans: [s for s in sql.spans(text) if s.kind != .Comment] }
+    if r.spans.len() == 0 { return .None }
+    r.preparing = graph_reader_has(r, "prepare")
+    let pieces: Vec<str> = []
+    let start: u64 = 0
+    while r.i < r.spans.len() {
+        let t = r.spans[r.i]
+        r.i += 1
+        if t.kind != .Word || !same_name(text[t.from..t.to], "graph_table") || !graph_reader_take(mut r, "(") { continue }
+        pieces.push(graph_reader_fragment(mut r, start, t.from)?)
+        let query = read_graph_table(mut r, mut lake, pool)?
+        pieces.push("($query)")
+        start = r.spans[r.i - 1].to
+    }
+    if pieces.len() == 0 { return .None }
+    pieces.push(graph_reader_fragment(mut r, start, text.len())?)
+    .Some(std.text.join(pieces, ""))
+}
+
+/// Only the original statement may request COPY, EXPLAIN or PREPARE.
+/// The graph expansion itself is always a query.
+priv fn graph_match_reply(text: str, source: str) -> (sql.Statement, u64, Option<str>) fails { Error } {
+    let (s, wanted) = sql.parse_statement(source) catch { sql.SyntaxError { at, what } => fail syntax_error(source, at, what) }
+    let valid = match s {
+        .Query { .. } => true,
+        .Keep { keep: .Prepare { ready } } => ready.of is .Query { .. } && sql.operation(text) == "PREPARE",
+        .Explain { of, .. } => of is .Query { .. } && sql.operation(text) == "EXPLAIN",
+        .Copy { .. } => sql.operation(text) == "COPY",
+        _ => false,
+    }
+    if !valid { fail said("GRAPH_TABLE requires a query") }
+    (move s, wanted, .Some(source.clone()))
+}

@@ -2,7 +2,7 @@
 #include "context.hpp"
 
 namespace ibcpp {
-// Only these entry points have a contract for a vertex-only CSR.
-bool pgq_vertex_function(const Function &);
-void attach_pgq_vertices(Context &, const Function &, const ib_call &);
+// Only the pinned package and exact CSR signatures can share this state.
+bool pgq_csr_function(const Function &);
+void attach_pgq_csr(Context &, const Function &, const ib_call &, bool execute);
 }

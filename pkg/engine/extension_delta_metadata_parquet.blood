@@ -1,0 +1,113 @@
+/// Match Delta's name-based schema against each Parquet footer. The catalog
+/// is authoritative for evolution, but cannot recast unrelated physical data.
+namespace engine
+
+priv struct DeltaSchema {
+    priv columns: Vec<DeltaColumn>,
+    priv roots: Vec<u64>,
+}
+
+/// Parquet stores a tree in preorder. Index each subtree's exclusive end
+/// from the leaves up, so old dropped fields can be skipped in one step.
+priv fn delta_parquet_ends(fields: Vec<parquet.SchemaElement>) -> Vec<u64> fails { Error } {
+    let ends = [0u64 for _ in fields]
+    let i = fields.len()
+    while i > 0 {
+        i -= 1
+        let next = i+1
+        let n = fields[i].num_children ?? 0
+        if n < 0 || n > 0 && fields[i].phys_type is .Some(_) { fail said("invalid Parquet schema") }
+        for _ in 0..n.to_u64() {
+            if next >= fields.len() { fail said("incomplete Parquet schema") }
+            next = ends[next]
+        }
+        ends[i] = next
+    }
+    if ends.len() < 2 || ends[0] != fields.len() { fail said("invalid Parquet root") }
+    move ends
+}
+
+priv fn delta_parquet_kind(e: parquet.SchemaElement) -> str {
+    if e.logical is .Integer { bits } && e.phys_type == .Some(.Int32) {
+        if bits == 8 { return if e.is_unsigned { "short" } else { "byte" } }
+        if bits == 16 { return if e.is_unsigned { "integer" } else { "short" } }
+        if bits != 0 && bits != 32 { return "" }
+    }
+    match scan.plain_type(e, false) {
+        .Text | .Json => "string",
+        .Binary => "binary",
+        .Int => "integer",
+        .Long => "long",
+        .Bool => "boolean",
+        .Date => "date",
+        .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => "timestamp",
+        .Float if e.phys_type == .Some(.Float) => "float",
+        .Double if e.phys_type == .Some(.Double) => "double",
+        .Decimal { precision, scale } if e.logical == .Decimal => {
+            let fits = match e.phys_type {
+                .Some(.Int32) => precision <= 9,
+                .Some(.Int64) => precision <= 18,
+                .Some(.ByteArray) | .Some(.FixedLenByteArray) => true,
+                _ => false,
+            }
+            if fits { "decimal($precision,$scale)" } else { "" }
+        },
+        _ => "",
+    }
+}
+
+priv fn delta_parquet_struct(columns: Vec<DeltaColumn>, indices: Vec<u64>, fields: Vec<parquet.SchemaElement>, ends: Vec<u64>, at: u64) fails { Error } {
+    let positions: Map<str, u64> = Map.new()
+    let j = at+1
+    while j < ends[at] {
+        let name = std.text.lower(fields[j].name)
+        if positions.lookup(name) is .Some(_) { fail said("duplicate Parquet field $name") }
+        positions.insert(move name, j)
+        j = ends[j]
+    }
+    for i in indices {
+        let c = columns[i]
+        let .Some(k) = positions.lookup(std.text.lower(c.name)) else {
+            if c.nullable { continue }
+            fail said("missing required DuckLake field ${c.name} in Parquet file")
+        }
+        if fields[k].name != c.name { fail said("Parquet field name differs from DuckLake field ${c.name}") }
+        delta_parquet_field(columns, i, fields, ends, k, false)?
+    }
+}
+
+/// Struct members use names. List elements and map pairs use their positions
+/// within the repeated group, irrespective of the writer's wrapper names.
+priv fn delta_parquet_field(columns: Vec<DeltaColumn>, i: u64, fields: Vec<parquet.SchemaElement>, ends: Vec<u64>, at: u64, repeated: bool) fails { Error } {
+    let c = columns[i]
+    let e = fields[at]
+    let mismatch = "Parquet type mismatch for DuckLake field ${c.name} (expected ${c.kind})"
+    if !repeated && e.repetition == .Some(.Repeated) { fail said(mismatch) }
+    if e.phys_type is .Some(_) {
+        let kind = delta_parquet_kind(e)
+        if c.kind != kind && !c.history.contains(kind) { fail said(mismatch) }
+        return
+    }
+    if c.kind == "struct" && e.logical == .None {
+        delta_parquet_struct(columns, c.children, fields, ends, at)?
+        return
+    }
+    let group = at+1
+    if group >= ends[at] || ends[group] != ends[at] || fields[group].repetition != .Some(.Repeated) { fail said(mismatch) }
+    let first = group+1
+    if c.kind == "list" && e.logical == .List {
+        let name = fields[group].name
+        let wrapped = first < ends[group] && ends[first] == ends[group] && name != "array" && name != "${e.name}_tuple"
+        delta_parquet_field(columns, c.children[0], fields, ends, if wrapped { first } else { group }, !wrapped)?
+        return
+    }
+    if c.kind == "map" && e.logical == .Map && first < ends[group] {
+        let second = ends[first]
+        if second >= ends[group] || ends[second] != ends[group] { fail said(mismatch) }
+        let key = if columns[c.children[1]].name == "key" { 1u64 } else { 0u64 }
+        delta_parquet_field(columns, c.children[key], fields, ends, first, false)?
+        delta_parquet_field(columns, c.children[1-key], fields, ends, second, false)?
+        return
+    }
+    fail said(mismatch)
+}

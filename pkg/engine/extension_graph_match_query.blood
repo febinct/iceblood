@@ -1,0 +1,206 @@
+/// A chain binds each variable once. A second occurrence constrains the
+/// same row, including when a cycle ends at the first variable.
+namespace engine
+
+priv fn graph_plan_vertex(p: GraphMatchPlan, g: PropertyGraph, e: MatchElement) -> PropertyTable fails { Error } {
+    for b in p.bindings {
+        if !b.edge && same_name(b.variable, e.variable) && graph_label(b.table, e.label) { return b.table.clone() }
+    }
+    graph_table_for(g.vertices, e)?
+}
+
+/// The question mark is an outer join, unlike a bounded walk. Keep
+/// predicates on both optional elements inside its ON condition.
+priv fn graph_plan_optional_join(mut p: GraphMatchPlan, arcs: str, src: str, e: MatchElement, edge: PropertyTable, v: MatchElement, vertex: PropertyTable) fails { Error } {
+    let n = p.relations.len()
+    let m = p.terms.len()
+    graph_expose(mut p, e, edge, true)?
+    graph_expose(mut p, v, vertex, false)?
+    if p.relations.len() != n + 2 { fail said("optional graph edge and vertex must be new variables") }
+    let dst = p.relations.try_pop() ?? fail said("missing optional vertex")
+    let rel = p.relations.try_pop() ?? fail said("missing optional edge")
+    let on: Vec<str> = ["$src.__pgq_id = $arcs.__pgq_s"]
+    while p.terms.len() > m { on.push(p.terms.try_pop() ?? break) }
+    let rhs = "$arcs join $rel on ${quoted_name(e.variable)}.__pgq_id = $arcs.__pgq_e join $dst on ${quoted_name(v.variable)}.__pgq_id = $arcs.__pgq_d"
+    let lhs = std.text.join(p.relations, " cross join ")
+    p.relations = ["$lhs left join ($rhs) on ${std.text.join(on, " and ")}"]
+}
+
+priv fn graph_plan_chain(mut p: GraphMatchPlan, g: PropertyGraph, c: MatchChain, keep_ids: bool) fails { Error } {
+    let left = graph_plan_vertex(p, g, c.nodes[0])?
+    graph_expose(mut p, c.nodes[0], left, false)?
+    let length: Vec<str> = ["0"]
+    let ids: Vec<str> = ["[${quoted_name(c.nodes[0].variable)}.__pgq_id]"]
+    let record = c.name.len() > 0 && keep_ids
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let right = graph_plan_vertex(p, g, c.nodes[i + 1])?
+        let edge = graph_matching_edge(g, step, left, right)?
+        let src = quoted_name(c.nodes[i].variable)
+        let dst = quoted_name(c.nodes[i + 1].variable)
+        if step.high is .Some(0) {
+            graph_expose(mut p, c.nodes[i + 1], right, false)?
+            p.terms.push(if graph_same_path(left.path, right.path) { "$src.__pgq_id = $dst.__pgq_id" } else { "false" })
+            left = move right
+            continue
+        }
+        p.serial += 1
+        let arcs = graph_arcs(mut p, edge, step, left, right)?
+        if step.optional {
+            if c.name.len() > 0 || i + 1 != c.steps.len() { fail said("optional graph edge must end an unnamed path") }
+            graph_plan_optional_join(mut p, arcs, src, step.edge, edge, c.nodes[i + 1], right)?
+            continue
+        }
+        let link = if step.repeated {
+            if !graph_same_path(left.path, right.path) { fail said("quantified graph edges need one vertex table") }
+            let walk = graph_walk(mut p, step, left, arcs, record)
+            length.push("$walk.__pgq_n")
+            if record { ids.push("list_slice($walk.__pgq_ids, 2, -1)") }
+            move walk
+        } else {
+            graph_expose(mut p, step.edge, edge, true)?
+            p.terms.push("${quoted_name(step.edge.variable)}.__pgq_id = $arcs.__pgq_e")
+            length.push("1")
+            if record { ids.push("[$arcs.__pgq_e, $arcs.__pgq_d]") }
+            arcs.clone()
+        }
+        graph_expose(mut p, c.nodes[i + 1], right, false)?
+        p.relations.push(link.clone())
+        p.terms.push("$src.__pgq_id = $link.__pgq_s")
+        p.terms.push("$dst.__pgq_id = $link.__pgq_d")
+        left = move right
+    }
+    if c.name.len() > 0 {
+        for (name, _, _) in p.paths {
+            if same_name(name, c.name) { fail said("duplicate graph path ${c.name}") }
+        }
+        let path = "(${std.text.join(ids, " || ")})"
+        p.paths.push((c.name.clone(), "(${std.text.join(length, " + ")})", move path))
+    }
+}
+
+priv fn graph_element_value(b: MatchBinding) -> str {
+    let alias = quoted_name(b.variable)
+    let fields: Vec<str> = ["${quoted_name(n)} := $alias.${quoted_name(n)}" for n in b.table.aliases]
+    "struct_pack(${std.text.join(fields, ", ")})"
+}
+
+/// Whole element values, even inside a function, contain just the declared
+/// properties. Qualified columns and projection aliases keep their meaning.
+priv fn graph_value_at(p: GraphMatchPlan, r: MatchReader, i: u64) -> Option<str> {
+    let t = r.spans[i]
+    if !(t.kind is .Word | .Quoted) || graph_reader_has(r, ".") || graph_reader_has(r, "(") || graph_reader_has(r, ":") { return .None }
+    if i > 0 {
+        let prev = r.spans[i - 1]
+        let word = r.text[prev.from..prev.to].clone()
+        if word == "." || same_name(word, "as") { return .None }
+    }
+    let name = if t.kind == .Word { r.text[t.from..t.to].clone() } else { r.text[t.from + 1..t.to - 1].clone().replace("\"\"", "\"") }
+    for b in p.bindings {
+        if same_name(name, b.variable) { return .Some(graph_element_value(b)) }
+    }
+    .None
+}
+
+priv fn graph_plan_expression(p: GraphMatchPlan, text: str, item: bool) -> str fails { Error } {
+    let r = MatchReader { text: text.clone(), spans: [s for s in sql.spans(text) if s.kind != .Comment] }
+    let start: u64 = 0
+    let parts: Vec<str> = []
+    while r.i < r.spans.len() {
+        let i = r.i
+        let t = r.spans[i]
+        r.i += 1
+        if graph_value_at(p, r, i) is .Some(value) {
+            parts.push(text[start..t.from].clone())
+            parts.push(value.clone())
+            start = t.to
+            continue
+        }
+        if t.kind != .Word { continue }
+        let op = std.text.lower(text[t.from..t.to])
+        if !(op is "path_length" | "element_id" | "vertices" | "edges") || !graph_reader_take(mut r, "(") { continue }
+        let variable = graph_reader_identifier(mut r)?
+        graph_reader_expect(mut r, ")")?
+        let end = r.spans[r.i - 1].to
+        let expr = ""
+        for (name, length, ids) in p.paths {
+            if !same_name(name, variable) { continue }
+            expr = match op {
+                "path_length" => length.clone(),
+                "element_id" => ids.clone(),
+                "vertices" => "list_slice($ids, 1, -1, 2)",
+                _ => "list_slice($ids, 2, -1, 2)",
+            }
+        }
+        if expr.len() == 0 { fail said("unknown graph path $variable") }
+        parts.push(text[start..t.from].clone())
+        parts.push(move expr)
+        if item && i == 0 && r.i == r.spans.len() { parts.push(" as ${quoted_name(text[t.from..end])}") }
+        start = end
+    }
+    parts.push(text[start..].clone())
+    std.text.join(parts, "")
+}
+
+priv fn graph_plan_columns(p: GraphMatchPlan, items: Vec<str>) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let projections: Vec<str> = if items.len() == 0 { ["*"] } else { items.clone() }
+    for item in projections {
+        let r = MatchReader { text: item.clone(), spans: [s for s in sql.spans(item) if s.kind != .Comment] }
+        let variable = if graph_reader_named(r) { graph_reader_identifier(mut r)? } else { "" }
+        let star = (variable.len() == 0 || graph_reader_take(mut r, ".")) && graph_reader_take(mut r, "*") && r.i == r.spans.len()
+        let bare = variable.len() > 0 && r.spans.len() == 1
+        let expanded = false
+        if star || bare {
+            for b in p.bindings {
+                if variable.len() > 0 && !same_name(b.variable, variable) { continue }
+                if b.variable.starts_with("__pgq_anon_") || items.len() == 0 && b.edge { continue }
+                let alias = quoted_name(b.variable)
+                if star {
+                    for column in b.table.aliases { out.push("$alias.${quoted_name(column)}") }
+                } else {
+                    out.push("${graph_element_value(b)} as $alias")
+                }
+                expanded = true
+            }
+        }
+        if star && !expanded { fail said("unknown graph variable $variable") }
+        if !expanded { out.push(graph_plan_expression(p, item, true)?) }
+    }
+    if out.len() == 0 { fail said("GRAPH_TABLE has no projected properties") }
+    move out
+}
+
+priv fn graph_needs_ids(text: str) -> bool {
+    for t in sql.spans(text) {
+        if t.kind == .Word && std.text.lower(text[t.from..t.to]) is "vertices" | "edges" | "element_id" { return true }
+    }
+    false
+}
+
+priv fn graph_match_query(graph: PropertyGraph, chains: Vec<MatchChain>, filter: str, items: Vec<str>, named: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> str
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let p = GraphMatchPlan {}
+    // PREPARE assigns names their slots on first use. Keep those uses
+    // ahead of reordered predicates and projections, in source order.
+    if named.len() > 0 { p.ctes.push("__pgq_parameters as (select ${std.text.join(named, ", ")})") }
+    let keep_ids = graph_needs_ids(filter) || items.any(|item: str| -> bool { graph_needs_ids(item) })
+    for c in chains { graph_plan_chain(mut p, graph, c, keep_ids)? }
+    for path in p.tables {
+        let table = property_relation(path, mut lake, pool)?
+        for field in table.table.fields {
+            if !field.hidden && (same_name(field.name, "rowid") || same_name(field.name, "__pgq_id")) {
+                fail said("physical column ${field.name} conflicts with GRAPH_TABLE row identity")
+            }
+        }
+    }
+    if filter.len() > 0 {
+        let expr = graph_plan_expression(p, filter, false)?
+        p.terms.push("($expr)")
+    }
+    let fields = std.text.join(graph_plan_columns(p, items)?, ", ")
+    let sources = std.text.join(p.relations, ", ")
+    let conditions = if p.terms.len() == 0 { "" } else { " where ${std.text.join(p.terms, " and ")}" }
+    "with recursive ${std.text.join(p.ctes, ", ")} select $fields from $sources$conditions"
+}

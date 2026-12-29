@@ -1,0 +1,138 @@
+/// Prepare the complete DuckLake snapshot before any Delta log is written.
+namespace engine
+
+priv struct DeltaPlan {
+    priv id: i64,
+    priv name: str,
+    priv schema: str,
+    priv root: str,
+    priv table_uuid: str,
+    priv schema_uuid: str,
+    priv schema_json: str = "",
+    priv snapshot: i64,
+    priv files: Vec<DeltaFile> = [],
+    priv widening: bool = false,
+    priv retain_dv: bool = false,
+    priv removes: Vec<DeltaTombstone> = [],
+    priv sidecar: Option<DeltaSidecar> = .None,
+    priv held: Option<(str, str)> = .None,
+}
+
+priv struct DeltaFile {
+    priv id: i64,
+    priv path: str,
+    priv size: i64,
+    priv records: i64,
+    priv modified_ms: i64 = 0,
+    priv data_change: bool = true,
+    priv stats: str = "",
+    priv dv: Option<DeltaDV> = .None,
+}
+
+priv fn delta_local_root(t: DeltaRelation, lake: Lake) -> str needs { std.sys.Fs } fails { Error } {
+    let raw = t.root.clone() ?? fail said("delta_export cannot publish active data files without a table root")
+    if !objstore.is_local(raw) || raw.contains("\0") || raw.contains("\\") { fail said("delta_export requires a local data path") }
+    let root = objstore.local_path(raw).clone()
+    if !root.starts_with("/") || root.len() < 2 || !stays_inside(root[1..root.len()].clone().split("/")) {
+        fail said("delta_export requires an absolute local table root without parent references")
+    }
+    may_open(lake)?
+    check_external_path(lake, root)?
+    check_external_path(lake, "$root/_delta_log")?
+    move root
+}
+
+priv fn delta_initial_plan(db: str, t: DeltaRelation, mut lake: Lake, pool: objstore.Pool) -> DeltaPlan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let root = delta_local_root(t, lake)?
+    let id = std.text.parse_i64(t.id) catch { _ => fail said("invalid DuckLake table id") }
+    if id < 0 { fail said("negative DuckLake table id") }
+    let q = "select t.table_uuid::varchar, s.schema_uuid::varchar, (select max(snapshot_id)::bigint from ducklake_snapshot) from ducklake_table t join ducklake_schema s on t.schema_id = s.schema_id where t.table_id = $id and t.end_snapshot is null and s.end_snapshot is null"
+    let a = delta_metadata_query(db, q, ["ducklake_table", "ducklake_schema", "ducklake_snapshot"], mut lake, pool)?
+    defer a.close()
+    if a.rows() != 1 { fail said("delta_export requires one live table and schema for id $id") }
+    let changed = delta_changes(db, mut lake, pool)?
+    let snapshot = if changed.lookup(t.id) is .Some(n) { n } else {
+        if a.is_null(0, 2) { fail said("missing DuckLake snapshot for table $id") }
+        a.column(2).vals[0]
+    }
+    if a.is_null(0, 0) || a.show(0, 0).trim().len() == 0 { fail said("delta_export requires a stable DuckLake table UUID") }
+    if snapshot < 0 { fail said("invalid DuckLake snapshot for table $id") }
+    DeltaPlan { id, name: t.name.clone(), schema: t.schema.clone(), root: move root,
+        table_uuid: delta_path(a, 0, 0) ?? "", schema_uuid: delta_path(a, 0, 1) ?? "", snapshot }
+}
+
+/// Delta clients resolve relative paths from the table root. Convert absolute
+/// names under that root too, without decoding literal percent escapes twice.
+priv fn delta_data_path(root: str, raw: str, relative: bool) -> str fails { Error } {
+    if raw.contains("\0") || raw.contains("\\") || !objstore.is_local(raw) { fail said("invalid DuckLake data path") }
+    let base = if relative { raw.clone() } else { objstore.local_path(raw).clone() }
+    let start = 0u64
+    if relative {
+        while start < base.len() && base.byte(start) == '/' { start += 1 }
+    } else {
+        if !base.starts_with("$root/") { fail said("DuckLake data file is outside the table root") }
+        start = root.len() + 1
+    }
+    let name = base[start..base.len()].clone()
+    if name.len() == 0 || !stays_inside(name.split("/")) || name.starts_with("_delta_log/") {
+        fail said("invalid relative DuckLake data path")
+    }
+    move name
+}
+
+/// Never publish an add for a missing, truncated or encrypted file.
+priv fn delta_check_file(path: str, size: i64, records: i64, schema: DeltaSchema, lake: Lake) needs { std.sys.Fs } fails { Error } {
+    check_external_path(lake, path)?
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail .Disk { what: "cannot open DuckLake data file $path: $e" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.size(fd) catch { e => fail .Disk { what: "$e" } }
+    if size < 12 || bytes != size.to_u64() { fail said("DuckLake data file size mismatch for $path") }
+    let head = std.sys.Fs.read_exact_at(fd, 0, 4) catch { e => fail .Disk { what: "$e" } }
+    if !std.bytes.eq(head, b"PAR1") { fail said("invalid Parquet header in DuckLake data file $path") }
+    let tail = std.sys.Fs.read_exact_at(fd, bytes - 8, 8) catch { e => fail .Disk { what: "$e" } }
+    let n = parquet.footer_length(tail)
+    if n + 4 > bytes || n > lake.limits(Limits {}).memory { fail said("invalid Parquet footer size in $path") }
+    let data = std.sys.Fs.read_exact_at(fd, bytes - n, n) catch { e => fail .Disk { what: "$e" } }
+    let parsed = parquet.read_metadata_tail(data, bytes) catch { e => fail said("invalid DuckLake data file $path: $e") }
+    let .Ok(meta) = move parsed else { fail said("incomplete DuckLake data file $path") }
+    if meta.num_rows != records { fail said("DuckLake record count mismatch for $path") }
+    let ends = delta_parquet_ends(meta.schema)?
+    delta_parquet_struct(schema.columns, schema.roots, meta.schema, ends, 0)?
+}
+
+priv fn delta_active_files(db: str, mut plan: DeltaPlan, schema: DeltaSchema, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let q = "select data_file_id::bigint, path, coalesce(path_is_relative,true), file_size_bytes::bigint, record_count::bigint from ducklake_data_file where table_id = ${plan.id} and end_snapshot is null order by data_file_id"
+    let a = delta_metadata_query(db, q, ["ducklake_data_file"], mut lake, pool)?
+    defer a.close()
+    let paths: Map<str, bool> = Map.new()
+    for i in 0..a.rows() {
+        for k in 0..5 { if a.is_null(i,k) { fail said("null in DuckLake data file metadata") } }
+        let id = a.column(0).vals[i]
+        let size = a.column(3).vals[i]
+        let records = a.column(4).vals[i]
+        let path = delta_data_path(plan.root, a.show(i, 1), a.column(2).vals[i] != 0)?
+        if records < 0 || id < 0 || (paths.lookup(path) ?? false) || i > 0 && a.column(0).vals[i-1] == id {
+            fail said("invalid or duplicate DuckLake data file $id")
+        }
+        paths.insert(path.clone(), true)
+        delta_check_file("${plan.root}/$path", size, records, schema, lake)?
+        plan.files.push(DeltaFile { id, path: move path, size, records })
+    }
+}
+
+priv fn delta_plan(db: str, t: DeltaRelation, mut lake: Lake, pool: objstore.Pool) -> DeltaPlan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let plan = delta_initial_plan(db, t, mut lake, pool)?
+    let schema = delta_plan_schema(db, mut plan, mut lake, pool)?
+    if plan.held is .Some(_) { return move plan }
+    delta_active_files(db, mut plan, schema, mut lake, pool)?
+    delta_deletes(db, mut plan, mut lake, pool)?
+    delta_plan_stats(db, mut plan, mut lake, pool)?
+    for f in mut plan.files { f.path = std.text.join([objstore.encode_part(p) for p in f.path.split("/")], "/") }
+    move plan
+}

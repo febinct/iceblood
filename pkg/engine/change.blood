@@ -63,7 +63,7 @@ pub fn execute(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Poo
             end_storage(lake, storage) catch { e => { a.close(); fail e } }
             // Stopped for memory after the last operator that looks, it has an answer that nobody could read.
             if pool.finish() is .Some(what) {
-                if !may_change(text) {
+                if !a.published && !may_change(text) {
                     a.close()
                     fail over_limit(what, most)
                 }
@@ -118,11 +118,15 @@ priv fn execute_in_time(text: str, values: Vec<Value>, mut lake: Lake, pool: obj
 priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, most: Limits, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     lake.sources.next_statement()
     lake.forget_names()
+    if graph_syntax(lake) || !lake.nested_read && property_graph_enabled(lake.extensions) && sql.operation(text) == "PRAGMA" {
+        let result = property_graph_command(text, values, mut lake, pool, most)?
+        if move result is .Some(answer) { return move answer }
+    }
     let t0: u64 = std.perf.now_ns()
     let want_trace: bool = !lake.nested_read && !pool.trace.is_on() && lake.follows && (!(lake.profiling.format is .Off | .NoOutput) || should_record_log(lake, "HTTP", .Debug))
     if want_trace { pool.record() }
     let reading: u64 = pool.trace.begin("parse")
-    let parsed: Result<(sql.Statement, u64, Option<str>), Error> = try parse_syntax(text, lake)
+    let parsed: Result<(sql.Statement, u64, Option<str>), Error> = try parse_in_catalog(text, mut lake, pool)
     pool.trace.end(reading)
     let (s, wanted, rewritten) = match move parsed {
         .Ok(x) => move x,
@@ -160,7 +164,7 @@ priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objs
     if do_profile {
         let said: Result<(), Error> = try emit_duckdb_profile(mut lake, mut profiling, text, a, total_ns, rec ?? trace.Recording {}, pool.peak_memory())
         // A change is made by now, so only a query fails.
-        if said is .Err(e) { if queries {
+        if said is .Err(e) { if queries && !a.published {
             a.close()
             fail e
         } }
@@ -191,7 +195,7 @@ priv fn shown_there(move a: Answer, lake: Lake) -> Answer {
 
 priv fn run_parsed(s: sql.Statement, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if s is .Execute { call } {
-        let (of, own) = lake.executed(call, text, limits)?
+        let (of, own) = lake.executed(call, text, limits, pool)?
         return run_parsed(of, own, known, mut lake, pool, limits, flow)?
     }
     let j = Job { text: text.clone(), known: known.clone(), limits: limits.clone(), zone: lake.kept.zone.clone(), arrows: lake.kept.arrows, collation: lake.kept.collation.clone() }
@@ -249,6 +253,9 @@ priv fn run_keeping_rejects(j: Job, s: sql.Statement, mut lake: Lake, pool: objs
 priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if s is .Query { query } {
         let key: u64 = if lake.nested != 0 { lake.nested_pins } else { 0 }
+        if !lake.nested_read && delta_statement(query, lake.extensions) {
+            return run_delta_export(j, query, mut lake, pool)?
+        }
         return run_query(j, query, mut lake, pool, flow, key)?
     }
     if rows_shown(j, s, mut lake, pool)? is .Some(t) { return list_out(j, t, pool)? }
@@ -410,13 +417,13 @@ priv fn change_rows_bare(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
 /// The names and types of the columns that a statement answers with, without running it, and what nested types
 /// are made of.
 pub fn columns_of(given: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool) -> (Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let (s, wanted, rewritten) = parse_syntax(given, lake)?
+    let (s, wanted, rewritten) = parse_in_catalog(given, mut lake, pool)?
     let text: str = rewritten ?? given.clone()
     let known: Vec<exec.Ex> = constants_of(values, wanted)?
     if s is .Query { .. } { pre_bind_extensions(lake.extensions, text)? }
     s = lake.fill_in(s, text, [], Limits {})?
     if s is .Execute { call } {
-        let (of, own) = lake.executed(call, text, Limits {})?
+        let (of, own) = lake.executed(call, text, Limits {}, pool)?
         s = move of
         text = move own
     }

@@ -1,0 +1,159 @@
+/// The JSON commit is the publication point. Link the complete checkpoint
+/// afterwards, then replace the hint. A retry can finish either later step.
+namespace engine
+
+/// Stats-only replacements may not share a commit with data changes. Keep
+/// the old bounds for unchanged physical files in a data-changing version.
+priv fn delta_new_adds(mut plan: DeltaPlan, mut old: DeltaHistory, keep: Map<str, bool>, now: i64) -> Vec<str> fails { Error } {
+    let changed = keep.len() != old.files.len() || keep.len() != plan.files.len()
+    let adds: Vec<str> = []
+    for f in mut plan.files {
+        if keep.contains(f.path) {
+            let .Some(previous) = old.files.get_view(f.path) else { fail delta_bad_log("missing retained file") }
+            f.modified_ms = previous.modified_ms
+            f.data_change = previous.data_change
+            if previous.stats == f.stats { continue }
+            if changed { f.stats = previous.stats.clone(); continue }
+            f.data_change = false
+        } else {
+            f.modified_ms = now
+            let _ = old.removed.remove(delta_file_key(f.path, f.dv))
+        }
+        adds.push(delta_commit_action("add", delta_commit_add(f)))
+    }
+    move adds
+}
+
+priv fn delta_commit_changes(mut plan: DeltaPlan, mut old: DeltaHistory, now: i64, txn: str) -> Option<str> fails { Error } {
+    let keep: Map<str, bool> = Map.new()
+    for f in plan.files {
+        if old.files.get_view(f.path) is .Some(previous) && previous.dv == delta_commit_vector(f) {
+            keep.insert(f.path.clone(), true)
+        }
+    }
+    let removes: Vec<str> = []
+    let keys = old.files.keys()
+    keys.sort()
+    for path in keys {
+        if keep.contains(path) { continue }
+        let .Some(f) = old.files.get_view(path) else { fail delta_bad_log("file disappeared during replay") }
+        removes.push(delta_commit_action("remove", delta_commit_remove(path, f, now)))
+        delta_log_removal(mut old.removed, path, f.size, f.dv, now)?
+    }
+    let adds = delta_new_adds(mut plan, mut old, keep, now)?
+    let tombstones = old.removed.keys()
+    tombstones.sort()
+    for key in tombstones {
+        let entry = old.removed.remove(key) ?? fail delta_bad_log("missing tombstone")
+        plan.removes.push(move entry)
+    }
+    let protocol = delta_commit_protocol(plan)
+    let metadata = delta_commit_metadata(plan, now)
+    if old.native_checkpoint && adds.len() == 0 && removes.len() == 0 && old.schema_json == plan.schema_json && old.name == plan.name &&
+        old.protocol == protocol && delta_log_doc(metadata)?.get("configuration") == .Some(old.configuration.clone()) {
+        return .None
+    }
+    let lines: Vec<str> = [delta_commit_action("commitInfo", delta_commit_info(plan, now, txn)?),
+        delta_commit_action("metaData", metadata), delta_commit_action("protocol", protocol)]
+    for remove in move removes { lines.push(move remove) }
+    for add in move adds { lines.push(move add) }
+    .Some(std.text.join(lines, ""))
+}
+
+priv fn delta_existing_sidecar(path: str, bytes: Vec<u8>, lake: Lake) -> bool needs { std.sys.Fs } fails { Error } {
+    check_external_path(lake, path)?
+    let st = std.sys.Fs.lstat(path) catch { e => {
+        if e.kind is .NotFound { return false }
+        fail .Disk { what: "$path: $e" }
+    } }
+    if !(st.kind is .File) || st.len != bytes.len() { fail said("conflicting Delta deletion vector file $path") }
+    let existing = std.sys.Fs.read(path) catch { e => fail .Disk { what: "$path: $e" } }
+    if existing != bytes { fail said("conflicting Delta deletion vector file $path") }
+    true
+}
+
+priv fn delta_verify_log(plan: DeltaPlan, lake: Lake) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let _ = delta_history(plan, lake)?
+    if plan.sidecar is .Some(file) { let _ = delta_existing_sidecar("${plan.root}/${file.name}", file.bytes, lake)? }
+}
+
+priv fn delta_remove_temporary(path: str) needs { std.sys.Fs } {
+    // Publication has its own link. Failure here only leaves a hidden staging file.
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn delta_publish_version(plan: DeltaPlan, old: DeltaHistory, txn: str, now: i64, changes: Option<str>, lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let dir = "${plan.root}/_delta_log"
+    let version = if changes is .Some(_) { old.version + 1 } else { old.version }
+    let base = "$dir/${delta_version_name(version)}"
+    let tmp = "$dir/.iceblood-$txn.tmp"
+    let parquet = "$base.checkpoint.parquet"
+    let marker = "$dir/_last_checkpoint"
+    for path in [tmp.clone(), parquet.clone(), "$base.json", marker.clone()] { check_external_path(lake, path)? }
+    let rows = delta_checkpoint(plan, tmp, now, version, lake, pool)?
+    defer delta_remove_temporary(tmp)
+    if changes is .Some(body) {
+        let made = pool.put_new("$base.json", std.bytes.of_str(body).clone()) catch { e => fail store_failed(e) }
+        if !made { fail said("concurrent Delta commit at $base.json") }
+    }
+    if old.checkpoint == version {
+        // A crash between linking the checkpoint and publishing the hint.
+        // Do not direct readers at a file that does not match this snapshot.
+        let existing = std.sys.Fs.read(parquet) catch { e => fail .Disk { what: "$parquet: $e" } }
+        let staged = std.sys.Fs.read(tmp) catch { e => fail .Disk { what: "$tmp: $e" } }
+        if existing != staged { fail delta_bad_log("unrecognized checkpoint without a current pointer") }
+    } else {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(parquet)) catch { e => fail .Disk { what: "cannot publish $parquet: $e" } }
+    }
+    let body = "{\"version\":$version,\"size\":$rows}\n"
+    if old.hint < 0 {
+        let made = pool.put_new(marker, std.bytes.of_str(body).clone()) catch { e => fail store_failed(e) }
+        if !made { fail said("concurrent Delta checkpoint pointer at $marker") }
+    } else {
+        pool.put(marker, std.bytes.of_str(body).clone()) catch { e => fail store_failed(e) }
+    }
+}
+
+priv fn delta_publish(move plan: DeltaPlan, lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let dir = "${plan.root}/_delta_log"
+    if !delta_log_dir(dir, lake)? {
+        if plan.files.len() == 0 { return }
+        std.sys.Fs.make_dir_all(dir) catch { e => fail .Disk { what: "$dir: $e" } }
+    }
+    let fd = std.sys.Fs.open(dir, .Read) catch { e => fail .Disk { what: "$dir: $e" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { e => fail .Disk { what: "cannot lock Delta log $dir: $e" } }
+    let old = delta_history(plan, lake)?
+    if old.version < 0 && plan.files.len() == 0 { return }
+    plan.retain_dv = old.dv
+    plan.widening = plan.widening || old.widening
+    let txn = ledger.fresh_name() catch { e => fail ledger_error(e) }
+    let now = objstore.wall_ms().to_i64()
+    // The checkpoint byte comparison must not depend on DuckLake file ids.
+    plan.files.sort_by(|a: DeltaFile, b: DeltaFile| -> std.Ordering { a.path.cmp(b.path) })
+    let changes = delta_commit_changes(mut plan, mut old, now, txn)?
+    if changes is .None {
+        now = old.time_ms
+        if old.checkpoint == old.version && old.hint == old.version {
+            let path = "$dir/${delta_version_name(old.version)}.checkpoint.parquet"
+            let expected = delta_checkpoint_bytes(plan, now, lake, pool)?
+            let st = std.sys.Fs.lstat(path) catch { e => fail .Disk { what: "$path: $e" } }
+            if !(st.kind is .File) || st.len != expected.len() { fail delta_bad_log("invalid checkpoint length") }
+            let actual = std.sys.Fs.read(path) catch { e => fail .Disk { what: "$path: $e" } }
+            if actual != expected { fail delta_bad_log("checkpoint contents differ from the log") }
+        }
+    }
+    if plan.sidecar is .Some(file) {
+        let path = "${plan.root}/${file.name}"
+        if !delta_existing_sidecar(path, file.bytes, lake)? {
+            let made = pool.put_new(path, file.bytes) catch { e => fail store_failed(e) }
+            if !made { fail said("concurrent Delta deletion vector at $path") }
+        }
+    }
+    if changes is .None && old.hint == old.version && old.checkpoint == old.version { return }
+    delta_publish_version(plan, old, txn, now, changes, lake, pool)?
+}

@@ -1,0 +1,119 @@
+/// Delta log actions for the same snapshot as the Parquet checkpoint.
+namespace engine
+
+priv fn delta_features(plan: DeltaPlan) -> Vec<str> {
+    let features: Vec<str> = []
+    if plan.retain_dv || plan.files.any(|file: DeltaFile| -> bool { file.dv is .Some(_) }) { features.push("deletionVectors") }
+    if plan.widening { features.push("typeWidening") }
+    move features
+}
+
+priv fn delta_configuration(plan: DeltaPlan) -> Vec<(str, str)> {
+    let flags: Vec<(str, str)> = []
+    for f in delta_features(plan) {
+        flags.push((if f == "deletionVectors" { "delta.enableDeletionVectors" } else { "delta.enableTypeWidening" }, "true"))
+    }
+    move flags
+}
+
+priv fn delta_table_identity(plan: DeltaPlan) -> str { plan.table_uuid.clone() }
+
+priv fn delta_commit_protocol(plan: DeltaPlan) -> str {
+    let features = delta_features(plan)
+    let protocol = ledger.Doc {}
+    let modern = features.len() != 0
+    protocol.set("minReaderVersion", if modern { "3" } else { "1" })
+    protocol.set("minWriterVersion", if modern { "7" } else { "2" })
+    if modern {
+        let list = "[${std.text.join([ledger.quoted(name) for name in features], ",")}]"
+        protocol.set("readerFeatures", list)
+        protocol.set("writerFeatures", list)
+    }
+    protocol.encode()
+}
+
+priv fn delta_commit_metadata(plan: DeltaPlan, now: i64) -> str {
+    let meta = ledger.Doc {}
+    meta.set_text("id", delta_table_identity(plan))
+    meta.set_text("name", plan.name)
+    meta.set("format", "{\"provider\":\"parquet\",\"options\":{}}")
+    meta.set_text("schemaString", plan.schema_json)
+    meta.set("partitionColumns", "[]")
+    meta.set("createdTime", "$now")
+    let config = ledger.Doc {}
+    for (key, value) in delta_configuration(plan) { config.set_text(key, value) }
+    meta.set("configuration", config.encode())
+    meta.encode()
+}
+
+priv fn delta_commit_info(plan: DeltaPlan, now: i64, txn: str) -> str fails { Error } {
+    let info = ledger.Doc {}
+    let options = ledger.Doc {}
+    options.set_text("convertedFrom", "DuckLake")
+    options.set_text("duckLakeSnapshotId", "${plan.snapshot}")
+    options.set_text("duckLakeTableUuid", plan.table_uuid)
+    options.set_text("duckLakeSchemaUuid", plan.schema_uuid)
+    options.set_text("partitionBy", "[]")
+    info.set("timestamp", "$now")
+    info.set_text("operation", "CONVERT")
+    info.set("operationParameters", options.encode())
+    info.set_text("isolationLevel", "Serializable")
+    info.set("isBlindAppend", "false")
+    let size: i64 = 0
+    let rows: i64 = 0
+    for f in plan.files {
+        let deleted = if f.dv is .Some(d) { d.count } else { 0 }
+        if f.size < 0 || f.records < 0 || deleted < 0 || deleted > f.records ||
+            std.i64.MAX - rows < f.records - deleted || std.i64.MAX - size < f.size { fail said("invalid Delta export file totals") }
+        size += f.size
+        rows += f.records - deleted
+    }
+    let metrics = ledger.Doc {}
+    metrics.set_text("numFiles", "${plan.files.len()}")
+    metrics.set_text("numOutputBytes", "$size")
+    metrics.set_text("numOutputRows", "$rows")
+    info.set("operationMetrics", metrics.encode())
+    info.set_text("engineInfo", "Iceblood")
+    info.set_text("txnId", txn)
+    info.encode()
+}
+
+priv fn delta_commit_vector(f: DeltaFile) -> str {
+    let .Some(d) = f.dv else { return "null" }
+    let v = ledger.Doc {}
+    v.set_text("storageType", "u")
+    v.set_text("pathOrInlineDv", d.path)
+    v.set("offset", "${d.offset}")
+    v.set("sizeInBytes", "${d.size}")
+    v.set("cardinality", "${d.count}")
+    v.encode()
+}
+
+priv fn delta_commit_add(file: DeltaFile) -> str {
+    let add = ledger.Doc {}
+    add.set_text("path", file.path)
+    add.set("partitionValues", "{}")
+    add.set("size", "${file.size}")
+    add.set("modificationTime", "${file.modified_ms}")
+    add.set("dataChange", "${file.data_change}")
+    add.set_text("stats", file.stats)
+    add.set("tags", "{}")
+    add.set("deletionVector", delta_commit_vector(file))
+    add.encode()
+}
+
+priv fn delta_commit_remove(path: str, old: DeltaPriorFile, now: i64) -> str {
+    let remove = ledger.Doc {}
+    remove.set_text("path", path)
+    remove.set("deletionTimestamp", "$now")
+    remove.set("dataChange", "true")
+    remove.set("extendedFileMetadata", "true")
+    remove.set("partitionValues", "{}")
+    remove.set("size", "${old.size}")
+    remove.set("deletionVector", old.dv)
+    remove.encode()
+}
+
+priv fn delta_commit_action(key: str, value: str) -> str {
+    "{\"${key}\":$value}\n"
+}

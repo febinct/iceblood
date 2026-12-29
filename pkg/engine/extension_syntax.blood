@@ -14,11 +14,15 @@ priv struct ParserSettings {
 }
 
 priv fn register_syntax(mut lake: Lake) fails { Error } {
-    if !has_extension_hook(lake.extensions, "syntax") { return }
+    let pgq = property_graph_enabled(lake.extensions)
+    if !pgq && !has_extension_hook(lake.extensions, "syntax") { return }
     let edits = extension_hook(lake.extensions, .Syntax, "token_edits", "", "") catch { e => fail located("", e) }
     lake.syntax.token_edits = edits is .Some(_)
     for name in ["allow_parser_override_extension", "current_dialect", "active_grammar_extensions"] {
         let reply = extension_hook(lake.extensions, .Syntax, "setting", name, "") catch { e => fail located("", e) }
+        if reply is .None && pgq && name == "active_grammar_extensions" {
+            reply = .Some("Grammar extensions for this connection.")
+        }
         if reply is .None { continue }
         if lake.kept.registered.any(|o: sql.RegisteredOption| -> bool { o.name == name }) { fail said("duplicate extension setting $name") }
         let value: Option<str> = if name == "allow_parser_override_extension" { .Some("DEFAULT") } else { .None }
@@ -32,6 +36,7 @@ priv fn register_syntax(mut lake: Lake) fails { Error } {
 }
 
 priv fn select_grammar(lake: Lake, dialect: bool, key: str) fails { Error } {
+    if !dialect && same_name(key, "duckpgq") && property_graph_enabled(lake.extensions) { return }
     let action: str = if dialect { "dialect" } else { "grammars" }
     let reply = extension_hook(lake.extensions, .Syntax, action, key, "") catch { e => fail located("", e) }
     if reply is .Some(_) { return }
@@ -120,6 +125,26 @@ priv fn syntax_reply(text: str, move reply: str, tick: bool = false) -> (sql.Sta
     (move s, wanted, .Some(move reply))
 }
 
+priv fn graph_syntax(lake: Lake) -> bool {
+    !lake.nested_read && lake.syntax.dialect.len() == 0 && same_name(lake.syntax.grammars, "duckpgq") && property_graph_enabled(lake.extensions)
+}
+
+/// Graph patterns need the persisted definition in the current snapshot.
+priv fn parse_in_catalog(text: str, mut lake: Lake, pool: objstore.Pool) -> (sql.Statement, u64, Option<str>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if graph_syntax(lake) && graph_match_sql(text, mut lake, pool)? is .Some(source) {
+        let (s, count, sql_text) = graph_match_reply(text, source)?
+        if s is .Keep { keep: .Prepare { ready } } {
+            let saved = ready.clone()
+            saved.graph_source = text.clone()
+            return (.Keep { keep: .Prepare { ready: move saved } }, count, move sql_text)
+        }
+        return (move s, count, move sql_text)
+    }
+    parse_syntax(text, lake)?
+}
+
 priv fn parse_syntax(text: str, lake: Lake) -> (sql.Statement, u64, Option<str>) fails { Error } {
     let enabled = !lake.nested_read && has_extension_hook(lake.extensions, "syntax")
     if enabled && (lake.syntax.mode != "DEFAULT" || lake.syntax.dialect.len() > 0 || lake.syntax.grammars.len() > 0) {
@@ -173,7 +198,8 @@ priv fn parse_syntax(text: str, lake: Lake) -> (sql.Statement, u64, Option<str>)
     } }
     if !lake.nested_read && s is .Maintain { task: .Call { call } } &&
         (enabled && scenario_call(call.name, lake.extensions) || duck_schema_inspection(lake.extensions, call.name) ||
-         delta_export_registered(lake.extensions, call.name)) {
+         delta_export_registered(lake.extensions, call.name) ||
+         property_inspection(call.name) && property_graph_enabled(lake.extensions)) {
         // Check that CALL used the unqualified extension name. The
         // maintenance parser normally keeps just the last component.
         let words = sql.statement_tokens(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }

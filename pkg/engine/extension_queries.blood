@@ -8,10 +8,12 @@ priv linear struct NestedQueries {
     priv start: Option<Lake> = .None,
     priv memory: u64,
     priv dir: str,
+    priv serial: u64 = 0,
     priv frames: Vec<NestedFrame> = [],
 }
 
 priv struct NestedFrame {
+    priv statement: u64,
     priv lake: Lake,
     priv startup: bool = false,
     priv registered_macros: Vec<(str, str)> = [],
@@ -43,7 +45,7 @@ pub fn open_nested(memory: u64 = std.u64.MAX, dir: str = "") -> u64 fails { Erro
 
 /// After the last native worker and the module shutdown hooks have returned.
 pub fn close_nested(key: u64, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
-    let NestedQueries { writer, start, memory, dir, frames } = std.hot.box_into_inner<NestedQueries>(key)
+    let NestedQueries { writer, start, memory, dir, frames, .. } = std.hot.box_into_inner<NestedQueries>(key)
     writer.release_mutex()
     // Loading failed, or the CLI stopped before opening its session.
     if move start is .Some(l) { l.close() }
@@ -154,7 +156,9 @@ priv fn enter_nested(mut lake: Lake, pool: objstore.Pool, limits: Limits, writab
     if cap.memory == std.u64.MAX { cap.memory = queries.memory }
     if cap.dir.len() == 0 { cap.dir = queries.dir.clone() }
     let macros = if startup { registration_macros(copy) } else { [] }
-    queries.frames.push(NestedFrame { lake: move copy, writable, startup, registered_macros: move macros,
+    queries.serial += 1
+    let statement = queries.serial
+    queries.frames.push(NestedFrame { statement, lake: move copy, writable, startup, registered_macros: move macros,
         limits: move cap, config: pool.cfg.clone(), grants: move grants })
     std.hot.box_restore(move lease, move queries)
     key
@@ -278,6 +282,18 @@ priv fn nested_session_read_only(lake: Lake) -> bool {
     !lake.writes || !lake.follows || lake.turn is .Some(t) && t.reads
 }
 
+/// All callback batches of one statement share a frame. Expose only a
+/// session-local serial, never the handle of the nested query registry.
+priv fn nested_statement_id(lake: Lake) -> str fails { Error } {
+    if !lake.nested_read || lake.nested_pins == 0 { fail said("expected a nested statement") }
+    let (lease, queries) = hold_nested(lake.nested_pins)?
+    let n = queries.frames.len()
+    let serial = if n > 0 { queries.frames[n - 1].statement } else { 0u64 }
+    std.hot.box_restore(move lease, move queries)
+    if n == 0 { fail said("expected an active nested statement") }
+    "$serial"
+}
+
 /// A reader runs on a read-only copy even when the next callback can
 /// write. Catalog probes need the authority of the enclosing statement.
 priv fn nested_catalog_read_only(lake: Lake) -> bool fails { Error } {
@@ -331,6 +347,12 @@ priv fn nested_reader(move lake: Lake, pool: objstore.Pool, write: bool = false)
     own.nested_read = true
     own.extensions = []
     own.kept.sequences = []
+    // The worker's statement lifetime must never depend on a session or
+    // extension macro. Filter the read-only copy, never a staged writer.
+    if !write {
+        own.kept.macros.retain(|m: sql.Macro| -> bool { m.name != "iceblood_statement_id" && !m.name.ends_with(".iceblood_statement_id") })
+        own.extension_macros.retain(|m: sql.Macro| -> bool { m.name != "iceblood_statement_id" && !m.name.ends_with(".iceblood_statement_id") })
+    }
     own.trusting = false
     own.foreseen = .None
     own.restart()

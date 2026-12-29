@@ -1,0 +1,158 @@
+/// DuckPGQ keeps one row per graph table in the database's main schema.
+/// Persist names and bindings, never rows or CSR handles.
+namespace engine
+
+priv fn property_graph_enabled(fs: Vec<extension.Function>) -> bool {
+    fs.any(|f: extension.Function| -> bool {
+        f.extension_name == "duckpgq" && f.sql_function() && !f.aggregate && f.name == "create_csr_vertex" &&
+            f.args == [5, 2, 2, 2] && f.result == 2
+    })
+}
+
+priv fn property_columns() -> Vec<(str, str)> {
+    [("property_graph", "varchar"), ("table_name", "varchar"), ("label", "varchar"), ("is_vertex_table", "boolean"),
+     ("source_table", "varchar"), ("source_pk", "varchar[]"), ("source_fk", "varchar[]"),
+     ("destination_table", "varchar"), ("destination_pk", "varchar[]"), ("destination_fk", "varchar[]"),
+     ("discriminator", "varchar"), ("sub_labels", "varchar[]"), ("catalog", "varchar"), ("schema", "varchar"),
+     ("source_catalog", "varchar"), ("source_schema", "varchar"), ("destination_catalog", "varchar"), ("destination_schema", "varchar"),
+     ("properties", "varchar[]"), ("column_aliases", "varchar[]"), ("graph_catalog", "varchar"), ("graph_schema", "varchar"), ("verified", "boolean")]
+}
+
+priv fn property_path(path: Vec<str>, lake: Lake) -> Vec<str> fails { Error } {
+    let n = path.len()
+    if n == 0 || n > 3 || !stays_inside(path) { fail said("invalid property graph identifier") }
+    let db = lake.database()
+    let here = lake.here()
+    let schema = if here.len() > 0 { here[here.len() - 1].clone() } else { MAIN.clone() }
+    if n == 3 { db = path[0].clone(); schema = path[1].clone() }
+    else if n == 2 {
+        if lake.folder_called(path[0]) is .Some(_) { db = path[0].clone(); schema = MAIN.clone() }
+        else { schema = path[0].clone() }
+    }
+    if lake.folder_called(db) is .None && !same_name(db, lake.database()) || !stays_inside([db.clone(), schema.clone()]) {
+        fail said("unknown property graph database $db")
+    }
+    [move db, move schema, path[n - 1].clone()]
+}
+
+priv fn property_relation(path: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> TableInfo
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if path.len() != 3 || !stays_inside(path) || lake.mounted(path) is .Some(_) || in_catalog(path, lake) {
+        fail said("property graphs require local tables")
+    }
+    check_trigger_source(path, lake)?
+    let tables = open_extension_relation(path, mut lake, pool)?
+    let .Some(t) = tables.try_pop() else { fail said("property graph table does not exist") }
+    if t.source is .Some(_) || t.storage is .Some(_) || t.view.len() + t.instead.len() + t.held.len() > 0 || t.lent is .Some(_) {
+        fail said("property graphs require physical tables")
+    }
+    move t
+}
+
+priv fn property_query(q: sql.Query, move tables: Vec<TableInfo>, lake: Lake, pool: objstore.Pool) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let s = bind(q, tables, []) catch { e => fail located("", e) }
+    let limits = lake.limits(Limits {})
+    limits.scan.workers = 1
+    let p = Prepared { statement: optimize(s, limits.scan), tables: move tables }
+    p.run_within(pool, limits.scan, limits.memory, limits.dir)?
+}
+
+priv fn property_sql(text: str) -> sql.Query fails { Error } {
+    sql.parse(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+}
+
+priv fn property_list(a: Answer, i: u64, k: u64) -> Vec<str> fails { Error } {
+    if a.is_null(i, k) { return [] }
+    let text = a.show(i, k)
+    let names: Vec<str> = []
+    let it = std.json.Cursor.new(text)
+    while (it.next_elem() catch { _ => fail said("malformed DuckPGQ catalog list") }) is .Some(x) {
+        let raw = x.raw() catch { _ => fail said("malformed DuckPGQ catalog item") }
+        names.push(std.json.decode<str>(std.text.from_utf8_lossy(raw)) catch { _ => fail said("expected DuckPGQ column name") })
+    }
+    move names
+}
+
+priv fn property_string(a: Answer, i: u64, k: u64, fallback: str = "") -> str {
+    if a.is_null(i, k) { return fallback.clone() }
+    let s = a.show(i, k)
+    if s.len() == 0 { fallback.clone() } else { move s }
+}
+
+priv fn property_stored_path(a: Answer, i: u64, name: u64, catalog_at: u64, db: str) -> Vec<str> fails { Error } {
+    let path: Vec<str> = [property_string(a, i, catalog_at, db), property_string(a, i, catalog_at + 1, MAIN), property_string(a, i, name)]
+    if !same_name(path[0], db) || !stays_inside(path) { fail said("invalid table path in DuckPGQ catalog") }
+    move path
+}
+
+priv fn property_rows(db: str, mut lake: Lake, pool: objstore.Pool) -> Option<Answer>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let t = property_relation([db.clone(), MAIN.clone(), "__duckpgq_internal"], mut lake, pool) catch { e => {
+        if says_missing(e) || e == no_catalog() { return .None }
+        fail e
+    } }
+    let cols = property_columns()
+    if t.table.fields.len() != cols.len() || t.table.triggers.len() > 0 { fail said("invalid __duckpgq_internal table") }
+    let select: Vec<str> = []
+    for k in 0..cols.len() {
+        let f: view tabular.Field = t.table.fields[k]
+        if !same_name(cols[k].0, f.name) || !same_name(cols[k].1, field_type_text(f)) { fail said("invalid __duckpgq_internal column ${f.name}") }
+        let col = quoted(f.name)
+        select.push(if cols[k].1 == "varchar[]" { "to_json($col)::varchar" } else { move col })
+    }
+    t.path = ["pg_catalog_rows"]
+    let q = property_sql("select ${std.text.join(select, ",")} from pg_catalog_rows")?
+    .Some(property_query(q, [move t], lake, pool)?)
+}
+
+priv fn property_find(path: Vec<str>, a: Answer, qualified: bool) -> Option<PropertyGraph> fails { Error } {
+    let g = PropertyGraph { database: path[0].clone(), schema: path[1].clone(), name: path[2].clone() }
+    for i in 0..a.rows() {
+        if !same_name(property_string(a, i, 0), path[2]) || !same_name(property_string(a, i, 20), path[0]) ||
+            qualified && !same_name(property_string(a, i, 21), path[1]) { continue }
+        let schema = property_string(a, i, 21)
+        if schema.len() == 0 || g.vertices.len() + g.edges.len() > 0 && !same_name(schema, g.schema) {
+            fail said("ambiguous graph schema in __duckpgq_internal")
+        }
+        g.schema = move schema
+        g.name = a.show(i, 0)
+        g.database = a.show(i, 20)
+        let t = PropertyTable {
+            path: property_stored_path(a, i, 1, 12, g.database)?, label: property_string(a, i, 2),
+            discriminator: property_string(a, i, 10), sub_labels: property_list(a, i, 11)?,
+            properties: property_list(a, i, 18)?, aliases: property_list(a, i, 19)?,
+        }
+        if property_string(a, i, 12).len() > 0 { t.declared = t.path.clone() }
+        else if property_string(a, i, 13).len() > 0 { t.declared = t.path[1..].to_vec() }
+        else { t.declared = [t.path[2].clone()] }
+        if t.properties.len() != t.aliases.len() || t.label.len() == 0 || a.is_null(i, 3) { fail said("malformed property graph ${g.name}") }
+        if a.column(3).vals[i] != 0 { g.vertices.push(move t); continue }
+        t.source = property_stored_path(a, i, 4, 14, g.database)?
+        t.source_pk = property_list(a, i, 5)?
+        t.source_fk = property_list(a, i, 6)?
+        t.destination = property_stored_path(a, i, 7, 16, g.database)?
+        t.destination_pk = property_list(a, i, 8)?
+        t.destination_fk = property_list(a, i, 9)?
+        if t.source_pk.len() == 0 || t.source_pk.len() != t.source_fk.len() ||
+           t.destination_pk.len() == 0 || t.destination_pk.len() != t.destination_fk.len() { fail said("invalid keys in property graph ${g.name}") }
+        g.edges.push(move t)
+    }
+    if g.vertices.len() == 0 && g.edges.len() == 0 { return .None }
+    if g.vertices.len() == 0 { fail said("missing vertices in property graph ${g.name}") }
+    .Some(move g)
+}
+
+priv fn property_graph(path: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> PropertyGraph
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let full = property_path(path, lake)?
+    if property_rows(full[0], mut lake, pool)? is .Some(a) {
+        defer a.close()
+        if property_find(full, a, path.len() > 1)? is .Some(g) { return move g }
+    }
+    fail said("Property graph ${std.text.join(path, ".")} does not exist")
+}

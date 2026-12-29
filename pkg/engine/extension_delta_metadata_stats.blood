@@ -1,0 +1,68 @@
+/// Delta statistics describe the physical rows, including deleted positions.
+namespace engine
+
+/// Omit bounds that could change with timezone, NaN ordering or decoding.
+/// A missing bound costs pruning. A rounded inward bound loses rows.
+priv fn delta_bound(a: Answer, row: u64, col: u64, kind: str) -> Option<str> {
+    if a.is_null(row, col) { return .None }
+    let text = a.show(row, col)
+    if delta_digits(kind) > 0 {
+        let n = std.text.parse_i64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        return .Some("$n")
+    }
+    if kind == "string" || kind == "date" && text.len() == 10 && exec.parse_date(text) is .Some(_) { return .Some(move text) }
+    if delta_decimal(kind) is .Some((width, scale)) {
+        let start = if text.starts_with("-") { 1u64 } else { 0u64 }
+        let point = text.find(".") ?? text.len()
+        if point <= start || point - start > std.num.max(1i64, width-scale).to_u64() { return .None }
+        if point < text.len() && text.len() - point - 1 > scale.to_u64() { return .None }
+        for i in start..text.len() {
+            if i != point && (text.byte(i) < '0' || text.byte(i) > '9') { return .None }
+        }
+        return .Some(move text)
+    }
+    .None
+}
+
+priv fn delta_file_stats(a: Answer, mut row: u64, file: DeltaFile) -> str fails { Error } {
+    let lows = ledger.Doc {}
+    let highs = ledger.Doc {}
+    let counts = ledger.Doc {}
+    let previous: i64 = -1
+    while row < a.rows() && a.column(0).vals[row] == file.id {
+        let id = a.column(1).vals[row]
+        if id <= previous { fail said("duplicate DuckLake column statistics for file ${file.id}") }
+        previous = id
+        let name = a.show(row, 2)
+        let kind = delta_kind(a.show(row, 3))?
+        if !(kind is "struct" | "map" | "list") {
+            if delta_bound(a, row, 4, kind) is .Some(v) { lows.set_text(name, v) }
+            if delta_bound(a, row, 5, kind) is .Some(v) { highs.set_text(name, v) }
+            if !a.is_null(row, 6) {
+                let n = a.column(6).vals[row]
+                if n < 0 || n > file.records { fail said("invalid DuckLake null count for $name") }
+                counts.set(name, "$n")
+            }
+        }
+        row += 1
+    }
+    let stats = ledger.Doc {}
+    stats.set("numRecords", "${file.records}")
+    stats.set("minValues", lows.encode())
+    stats.set("maxValues", highs.encode())
+    stats.set("nullCount", counts.encode())
+    if file.dv is .Some(_) { stats.set("tightBounds", "false") }
+    stats.encode()
+}
+
+priv fn delta_plan_stats(db: str, mut plan: DeltaPlan, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if plan.files.len() == 0 { return }
+    let q = "select d.data_file_id::bigint, c.column_id::bigint, c.column_name, c.column_type, s.min_value, s.max_value, s.null_count::bigint from ducklake_data_file d join ducklake_file_column_stats s on d.data_file_id=s.data_file_id join ducklake_column c on c.column_id=s.column_id and c.table_id=d.table_id where d.table_id=${plan.id} and d.end_snapshot is null and c.end_snapshot is null and c.parent_column is null order by d.data_file_id, c.column_id"
+    let a = delta_metadata_query(db, q, ["ducklake_data_file", "ducklake_file_column_stats", "ducklake_column"], mut lake, pool)?
+    defer a.close()
+    let row = 0u64
+    for f in mut plan.files { f.stats = delta_file_stats(a, mut row, f)? }
+    if row != a.rows() { fail said("unmatched DuckLake file statistics") }
+}

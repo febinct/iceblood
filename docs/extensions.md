@@ -589,18 +589,52 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   the namespace. Iceblood reads `_duck_schema.table_versions` in the caller's
   transaction. A staged migration is visible until rollback. The package's separate
   connection in DuckDB sees only committed versions. This support covers inspection.
-- With `delta_export`, use `delta_export()` to inspect the export summary for empty
-  DuckLake tables. Put the metadata tables in the default database or attach one
-  metadata catalog named `__ducklake_metadata_<name>`. Use `tables` and `schemas`
-  to select tables before export planning. A SQL `WHERE` filters the result afterward.
-  Iceblood refuses requests that require exporting data files, updating an existing
-  Delta log, cleaning up dropped tables or accessing remote storage. It writes no files.
-- The standalone DuckDB 2.0.1 `duckpgq` package at `7e300af593` supports
-  `create_csr_vertex`, `get_csr_v`, `csr_get_w_type` and `delete_csr`. Use a
-  constant integer graph ID. Vertex arrays stay in the session until deletion.
-  A scan prevents changes to the same array until it closes. The worker limits
-  vertex storage to 1 GiB across 65,535 arrays. Persisted property graphs, edge
-  construction and graph traversal remain unsupported.
+- With `delta_export`, run `CALL delta_export()` or
+  `SELECT table_name, status FROM delta_export(tables := ['inventory.stock'])`.
+  Put the DuckLake metadata tables in the default database or attach one
+  metadata catalog named `__ducklake_metadata_<name>`. Select tables before
+  export with `tables` and `schemas`. Use a direct call outside a transaction.
+  Only summaries that need no writes can be joined or filtered with `WHERE`.
+  The package reports `needs_export` for a successful export.
+  Iceblood writes Delta JSON commits, Parquet checkpoints and deletion vectors
+  beside local Parquet data. It uses the existing files in place. Flush inlined
+  inserts in DuckLake first and keep the files and metadata stable during export.
+  Inline and Parquet deletes are included. Use absolute local table roots and
+  stable table UUIDs. Remote targets and dropped-table log removal are unsupported.
+  Publication is atomic per table. Keep the complete JSON history. A retry
+  can finish a missing checkpoint or pointer without duplicating a commit.
+  Unchanged exports reuse their version and deletion vectors.
+- With standalone DuckDB 2.0.1 `duckpgq` at `7e300af593`, run
+  `SET active_grammar_extensions = ['duckpgq']` in each session before
+  `CREATE PROPERTY GRAPH`, `DESCRIBE PROPERTY GRAPH`, `DROP PROPERTY GRAPH`
+  or `GRAPH_TABLE`. Iceblood stores definitions in `main.__duckpgq_internal`
+  and reads the current vertex and edge tables for each match. Use a persistent
+  database to reopen the graph. For example, given `people(id, name)` and
+  `links(src, dst)` in the same database, the following query returns the
+  length of a shortest path of one to four edges from person 1 to each match.
+
+  ```sql
+  set active_grammar_extensions = ['duckpgq'];
+  create property graph social vertex tables (people)
+    edge tables (links source key (src) references people(id)
+                      destination key (dst) references people(id));
+  from graph_table(social match p = any shortest (a:people)-[e:links]->{1,4}(b:people)
+                   where a.id = 1 columns(b.name, path_length(p) as hops));
+  ```
+
+  Repeated steps traverse one vertex table. Use unambiguous labels and
+  unique endpoint keys. Recursive traversal can visit every reachable pair.
+  `PRAGMA show_property_graphs` lists definitions. The catalog follows the
+  database's transaction limits, including single-table commits in local folders.
+- The same package exposes session-local compressed sparse row arrays via
+  `create_csr_vertex` and `create_csr_edge`. Use a constant integer ID and
+  supply all degrees before edges. Scan vertices, edges or weights with
+  `get_csr_v`, `get_csr_e` and `get_csr_w`. Traversal consumes the array at
+  the end of the statement. Otherwise release it with `delete_csr`.
+  Use `iterativelength2` for sparse IDs and directed paths. Bidirectional
+  search requires symmetric edges. Weighted searches require nonnegative
+  finite weights. The worker limits CSR and traversal storage to 1 GiB
+  and blocks mutations during scans.
 - Each worker tracks its loaded package, connections, function catalog and object cache.
   Each client gets its own settings, random generator and read-only catalog transaction.
   Extensions can look up schemas, tables, views and column types in the current Iceblood

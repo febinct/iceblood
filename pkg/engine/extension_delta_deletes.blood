@@ -1,0 +1,136 @@
+/// Delta's UUID-relative deletion vectors share the portable Roaring64
+/// framing used by Iceberg. Build a single sidecar per table in memory.
+/// Publication belongs to the same writer that publishes the log.
+namespace engine
+
+priv struct DeltaDV {
+    priv path: str,
+    priv offset: i64,
+    priv size: i64,
+    priv count: i64,
+}
+
+priv struct DeltaSidecar {
+    priv name: str,
+    priv bytes: Vec<u8>,
+}
+
+/// Delta spells the 16 UUID bytes as four big-endian Z85 groups.
+priv fn delta_z85(uuid: Vec<u8>) -> str requires uuid.len() == 16 {
+    let alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$$#"
+    let out = Vec.filled<u8>(20, 0)
+    for i in 0..4 {
+        let n = std.bytes.load_u32_be(uuid, 4 * i)
+        for j in 0..5 {
+            out[5 * i + 4 - j] = alphabet.byte((n % 85).to_u64())
+            n = n / 85
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Identical positions must not appear to be a new set of deletes on
+/// every export. Derive a version 8 UUID from the complete sidecar.
+priv fn delta_sidecar(mut plan: DeltaPlan, mut sets: Vec<bitmap.Roaring64>, most: u64) fails { Error } {
+    let bytes: Vec<u8> = [1]
+    // delta_active_files sorts by data_file_id.
+    for i in 0..sets.len() {
+        if sets[i].len() == 0 { continue }
+        let positions = std.mem.replace(mut sets[i], bitmap.Roaring64.new())
+        let count = positions.len()
+        let frame = tabular.deletion_vector_of(move positions)
+        if bytes.len() + frame.len() > most || bytes.len() + frame.len() > std.i32.MAX.to_u64() {
+            fail said("delta_export deletion vector exceeds the sidecar limit")
+        }
+        plan.files[i].dv = .Some(DeltaDV { path: "", offset: bytes.len().to_i64(), size: frame.len().to_i64() - 8, count: count.to_i64() })
+        bytes.append_move(move frame)
+    }
+    if bytes.len() == 1 { return }
+    let digest = std.crypto.sha256(bytes)
+    let uuid = digest[0..16].to_vec()
+    uuid[6] = (uuid[6] & 15) | 128
+    uuid[8] = (uuid[8] & 63) | 128
+    let h = std.enc.hex_str(uuid)
+    let name = "deletion_vector_${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}.bin"
+    let path = delta_z85(uuid)
+    for file in mut plan.files {
+        if std.mem.take(mut file.dv) is .Some(dv) { file.dv = .Some(DeltaDV { path: path.clone(), ..move dv }) }
+    }
+    plan.sidecar = .Some(DeltaSidecar { name: move name, bytes: move bytes })
+}
+
+/// Positions are zero-based within a single physical Parquet file. A
+/// duplicate can occur while a delete is being flushed from metadata.
+priv fn delta_position(a: Answer, r: u64, c: u64, file: DeltaFile, mut bits: bitmap.Roaring64) fails { Error } {
+    if a.is_null(r, c) || !a.types[c].is_whole() { fail said("delta_export requires non-null integer delete positions") }
+    let pos = a.column(c).at(r).narrow() ?? fail said("delta_export delete position out of range")
+    if pos < 0 || pos >= file.records { fail said("delta_export delete position $pos out of range for data file ${file.id}") }
+    let _ = bits.insert(pos.to_u64())
+}
+
+priv fn delta_parquet_deletes(path: str, file: DeltaFile, mut bits: bitmap.Roaring64, lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if objstore.has_pattern(path) { fail said("delta_export requires a single delete file") }
+    check_external_path(lake, path)?
+    let own = nested_reader(lake.clone(), pool)
+    own.kept.macros = []
+    own.extension_macros = []
+    let limits = own.limits(Limits {})
+    limits.scan.workers = 1
+    let q = "select pos from read_parquet(${sql_text(path)}, hive_partitioning := false)"
+    let p = prepare_with(q, [], mut own, pool, limits.scan)?
+    let a = p.run_within(pool, limits.scan, limits.memory, limits.dir)?
+    defer a.close()
+    for r in 0..a.rows() { delta_position(a, r, 0, file, mut bits)? }
+}
+
+/// A DuckLake table only acquires this relation on its first inline delete.
+/// A malformed relation must still fail the export.
+priv fn delta_inlined_deletes(db: str, plan: DeltaPlan, index: Map<u64, u64>, mut sets: Vec<bitmap.Roaring64>, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let name = "ducklake_inlined_delete_${plan.id}"
+    let path: Vec<str> = [db.clone(), "main", name.clone()]
+    if lake.mounted(path) is .Some(_) { fail said("delta_export requires a local DuckLake metadata catalog") }
+    check_trigger_source(path, lake)?
+    let _ = open_extension_relation(path, mut lake, pool) catch { e => {
+        if says_missing(e) || e == no_catalog() { return }
+        fail e
+    } }
+    let q = "select file_id::bigint, row_id from $name"
+    let a = delta_metadata_query(db, q, [name.clone()], mut lake, pool)?
+    defer a.close()
+    for r in 0..a.rows() {
+        if a.is_null(r, 0) { fail said("delta_export found a null delete file id") }
+        let id = a.column(0).vals[r]
+        if id >= 0 && index.lookup(id.to_u64()) is .Some(i) { delta_position(a, r, 1, plan.files[i], mut sets[i])? }
+    }
+}
+
+priv fn delta_deletes(db: str, mut plan: DeltaPlan, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if plan.files.len() == 0 { return }
+    let index: Map<u64, u64> = Map.new()
+    let sets: Vec<bitmap.Roaring64> = []
+    for i in 0..plan.files.len() {
+        index.insert(plan.files[i].id.to_u64(), i)
+        sets.push(bitmap.Roaring64.new())
+    }
+    // Look up only live data files, ignoring deletes for compacted files.
+    let q = "select data_file_id::bigint, path, coalesce(path_is_relative, true) from ducklake_delete_file where end_snapshot is null and table_id = ${plan.id}"
+    let a = delta_metadata_query(db, q, ["ducklake_delete_file"], mut lake, pool)?
+    defer a.close()
+    for r in 0..a.rows() {
+        if a.is_null(r, 0) { fail said("delta_export found a null delete file id") }
+        let id = a.column(0).vals[r]
+        if id < 0 { continue }
+        let .Some(i) = index.lookup(id.to_u64()) else { continue }
+        if a.is_null(r, 1) { fail said("delta_export found a null delete file path") }
+        let path = delta_data_path(plan.root, a.show(r, 1), a.column(2).vals[r] != 0)?
+        delta_parquet_deletes("${plan.root}/$path", plan.files[i], mut sets[i], lake, pool)?
+    }
+    delta_inlined_deletes(db, plan, index, mut sets, mut lake, pool)?
+    delta_sidecar(mut plan, mut sets, lake.limits(Limits {}).memory)?
+}

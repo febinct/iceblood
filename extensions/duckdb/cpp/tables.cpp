@@ -252,7 +252,8 @@ struct Cursor {
             if (!bound.callbacks.scan || bound.callbacks.in_out || bound.callbacks.in_out_final)
                 throw std::runtime_error("unsupported storage table scan");
         } else {
-            if (execute && pgq_vertex_function(fn)) attach_pgq_vertices(context, fn, call);
+            if ((execute || fn.name == "get_csr_w") && pgq_csr_function(fn))
+                attach_pgq_csr(context, fn, call, execute);
             bind_function(fn, call, execute, projection, depth);
             if (delegated || replacement.rows.schema.count) return;
         }
