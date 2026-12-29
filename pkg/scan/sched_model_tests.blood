@@ -363,6 +363,7 @@ priv fn pool_next(m: PoolModel, mut n: PoolState, w: u64) -> bool {
             .Again(_) => if put_off is .Some(p) { .Some(Held { stage: .Rest, scan: p.scan, file: p.file, held: p.held }) } else { .None },
             .File(f) => .Some(Held { stage: .Footer, scan: i.to_u8(), file: f.to_u8(), held: 0 }),
             .Unit(u) => .Some(Held { stage: .Unit, scan: i.to_u8(), file: u.file.to_u8(), held: 0 }),
+            .LocalRange(r) => .Some(Held { stage: .Unit, scan: i.to_u8(), file: r.file.to_u8(), held: 0 }),
             .Ahead(_) => .None,
             .Errand(_) => errand,
             .Payload(r) => .Some(piece_of(r, i.to_u8())),
@@ -773,4 +774,23 @@ test "a disabled scan fails before workers split files, even with no columns" {
     assert parts_of(std.u64.MAX, 1) == std.u64.MAX
     assert parts_of(std.u64.MAX, 2) == 9_223_372_036_854_775_808u64
     assert parts_of(std.u64.MAX, std.NonZeroU64(std.u64.MAX)) == 1
+}
+
+test "local ranges are handed to warm workers and helpers, and close the scan when all finish" {
+    let plan: Plan = model_plan(.All, [(0, 1)], 2)
+    let s = ScanState { next_file: 1, begun: 0, past: 0, edge: std.i64.MAX, bar: .None, ready: [], landed: [], put_off: [], waiting: [], errands: [], warm: true, in_flight: 0, footers: 0, open: 2, memory: 0, enough: false, failed: false }
+    let real: State = s.real(plan)
+    let lay = Layout { schema: [], same: [], far: false, cols: [], nests: [] }
+    real.ranges.push(LocalRange { file: 0, lo: 4, hi: 8, first_row: 400, size: 1000, layout: lay.clone() })
+    real.ranges.push(LocalRange { file: 0, lo: 0, hi: 4, first_row: 0, size: 1000, layout: lay })
+    // Helper and caller alike take queued local ranges in LIFO order.
+    let j1: Job = next_job(mut real, plan, plan.opt.memory, true, .None, [], false, std.u64.MAX, true, false)
+    assert j1 is .LocalRange(r) && r.lo == 0 && r.hi == 4
+    let j2: Job = next_job(mut real, plan, plan.opt.memory, true, .None, [], false, std.u64.MAX, false, false)
+    assert j2 is .LocalRange(r) && r.lo == 4 && r.hi == 8
+    // While ranges are still running, a third worker waits; once both finish, the scan is done.
+    assert next_job(mut real, plan, plan.opt.memory, true, .None, [], false, std.u64.MAX, true, false) is .Wait
+    finish_state(mut real, 0, 0, false)
+    finish_state(mut real, 0, 0, false)
+    assert next_job(mut real, plan, plan.opt.memory, true, .None, [], false, std.u64.MAX, true, false) is .Done
 }

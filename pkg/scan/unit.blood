@@ -112,16 +112,21 @@ priv fn is_only_filtered(spec: ScanSpec, df: DataFile, c: u64) -> bool {
 }
 
 /// The page indexes that a scan of `df` reads. [[plan_units]] looks at none of a row group that the footer rules out.
-priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<u64>>, nests: Vec<Nest>, spec: ScanSpec, opt: ScanOptions = ScanOptions {}) -> Vec<objstore.Range> {
+priv fn index_ranges_in(
+    meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<u64>>, nests: Vec<Nest>, spec: ScanSpec, opt: ScanOptions,
+    lo: u64, hi: u64, first_row_at: Option<u64>,
+) -> Vec<objstore.Range> {
     let out: Vec<objstore.Range> = []
     let inside: Option<Inside> = look_inside(cols, nests, spec)
     let keep_mask: Option<Vec<bool>> = limit_index_mask(meta, cols, df, spec, opt)
-    let first_row: u64 = 0
+    let first_row: u64 = first_row_at ?? 0
+    let start: u64 = if first_row_at is .Some(_) { lo } else { 0 }
     let kept: u64 = 0
-    for g in 0..meta.row_groups.len() {
+    for g in start..std.num.min(hi, meta.row_groups.len()) {
         let rg: view parquet.RowGroup = meta.row_groups[g]
         let base: u64 = first_row
         first_row += rg.num_rows.to_u64()
+        if g < lo { continue }
         if spec.only_groups is .Some((g_lo, g_hi)) && (g < g_lo || g >= g_hi) { continue }
         if keep_mask is .Some(km) && !km[g] { continue }
         if !spec.wants_rows(df.start + base, df.start + first_row) { continue }
@@ -153,6 +158,26 @@ priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<
                 if filtered && cc.column_index_length > 0 && cc.column_index_offset > 0 { out.push(objstore.Range { off: cc.column_index_offset.to_u64(), len: cc.column_index_length.to_u64() }) }
             }
         }
+    }
+    out
+}
+
+priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<u64>>, nests: Vec<Nest>, spec: ScanSpec, opt: ScanOptions = ScanOptions {}) -> Vec<objstore.Range> {
+    index_ranges_in(meta, df, cols, nests, spec, opt, 0, meta.row_groups.len(), .None)
+}
+
+/// What planning row groups `lo..hi` of `df` reads besides the footer: page indexes, and optionally Bloom filters.
+priv fn beside_range(
+    meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec, opt: ScanOptions,
+    lo: u64, hi: u64, first_row: u64, check_blooms: bool,
+) -> Vec<objstore.Range> {
+    let out: Vec<objstore.Range> = if opt.page_index { index_ranges_in(meta, df, l.cols, l.nests, spec, opt, lo, hi, .Some(first_row)) } else { [] }
+    if !check_blooms { return out }
+    let small: Vec<Option<Vec<i64>>> = small_sets(spec)
+    for g in lo..std.num.min(hi, meta.row_groups.len()) {
+        let probes: Vec<Probe> = group_probes(meta, g, l.cols, spec, small)
+        if probes.len() == 0 || group_pass_ppm(meta, g, l.cols, df, spec) is .None { continue }
+        for p in probes { add_ranges(p, mut out) }
     }
     out
 }
@@ -682,16 +707,19 @@ priv fn plan_units(
     from: u64 = 0,
     to: u64 = 0xffff_ffff_ffff_ffff,
     layout: Vec<Layout> = [],
+    first_row_at: Option<u64> = .None,
+    check_blooms: bool = true,
 ) -> Vec<Unit> fails { parquet.Error } {
     let (cols, nests): (Vec<Option<u64>>, Vec<Nest>) = if layout.len() > 0 { (layout[0].cols.clone(), layout[0].nests.clone()) } else { resolve_all(meta, df, spec) }
     let small: Vec<Option<Vec<i64>>> = small_sets(spec)
     let inside: Option<Inside> = look_inside(cols, nests, spec)
     let out: Vec<Unit> = []
     let rivals: Vec<Option<Vec<Rival>>> = rivals_of(meta, file, cols, df, spec)
-    let first_row: u64 = 0
+    let first_row: u64 = first_row_at ?? 0
+    let start_g: u64 = if first_row_at is .Some(_) { from } else { 0 }
     let kept: u64 = 0
     let ng: u64 = meta.row_groups.len()
-    for g in 0..std.num.min(to, ng) {
+    for g in start_g..std.num.min(to, ng) {
         let rows: u64 = meta.row_groups[g].num_rows.to_u64()
         let base: u64 = first_row
         first_row += rows
@@ -808,9 +836,11 @@ priv fn plan_units(
         }
         trim_ordered_pages(meta, g, cols, df, bytes, at, spec, mut u, mut stats)?
         if opt.takes(.LimitOrder) && unit_is_full_match(meta, g, cols, df, spec, u) { u.full_match = true }
-        for p in group_probes(meta, g, cols, spec, small) { if u.columns[p.col].filter { u.probes.push(p.clone()) } }
+        if check_blooms {
+            for p in group_probes(meta, g, cols, spec, small) { if u.columns[p.col].filter { u.probes.push(p.clone()) } }
+        }
         for p in group_dictionaries(meta, g, cols, spec, small) { if u.columns[p.col].filter { u.hints.push(p.clone()) } }
-        if blooms_exclude(mut u, bytes, at, mut stats) { continue }
+        if check_blooms && blooms_exclude(mut u, bytes, at, mut stats) { continue }
         out.push(move u)
     }
     if spec.emit_ordered && spec.reverse_rows { out.reverse() }
