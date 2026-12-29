@@ -78,6 +78,7 @@ plain-parquet/mixed_sources.py 1 12
 plain-parquet/pieces.py 1 8
 plain-parquet/open_files.py 1 2
 plain-parquet/file_bounds.py 1 200
+plain-parquet/footers.py 1 4
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
@@ -249,6 +250,7 @@ sql-compare/kept_builds.py 1 150
 sql-compare/relisted.py 1 100
 oracles/check.py 1 12
 reals/check.py 1 60
+reals/signed_zero.py 1 40
 functions/column_parts.py 1 12
 functions/type_pairs.py 10
 functions/in_between.py 3 300

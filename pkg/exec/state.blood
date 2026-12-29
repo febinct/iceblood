@@ -197,11 +197,13 @@ pub struct State {
     /// Narrowed `a` and `count` of a finished part; `a` / `count` stays empty while set.
     priv narrow_a: Option<NarrowCol> = .None,
     priv narrow_count: Option<NarrowCol> = .None,
+    /// Whether this distinct double state has seen -0.0.
+    priv neg_zero: bool = false,
 }
 
 pub fn State.new(spec: StateSpec) -> State {
     let s = State { spec: spec.clone(), a: [], hi: [], lo: [], far: [], wide: false, over: false, bound: 0, count: [], counted: spec.kind.counts() || spec.distinct || (spec.only is .Some(_) && !spec.kind.is_by() && spec.kind != .Distinct), seen: [] }
-    if spec.distinct { s.seen.push(Groups.new(if spec.two { 3 } else { 2 }, 16)) }
+    if spec.distinct { s.seen.push(Groups.new(if spec.two { 3 } else { 2 }, 16, 0)) }
     s
 }
 
@@ -629,13 +631,13 @@ pub fn State.see_two(mut s: State, r: Reg, by: Reg, then: Reg, two: Second, only
         let rank: i64 = (if null { none_by } else { 2 }) + (if null_then { none_then } else { 8 })
         let code: i64 = if r.nulls && !bit(r.valid, i) { -rank } else { rank }
         if s.wide {
-            let x: Wide = if null_then { Wide.of(0) } else if two.real { Wide.of(order_bits(unreal(real(then.vals[i])))) } else { then.at(i) }
-            let y: Wide = if null { Wide.of(0) } else if reals { Wide.of(order_bits(unreal(real(by.vals[i])))) } else { by.at(i) }
+            let x: Wide = if null_then { Wide.of(0) } else if two.real { Wide.of(ordered_zero(then.vals[i])) } else { then.at(i) }
+            let y: Wide = if null { Wide.of(0) } else if reals { Wide.of(ordered_zero(by.vals[i])) } else { by.at(i) }
             s.offer_two_wide(g, marked_as(r.at(i), mark), y, words(x.hi ^ turn, x.lo.to_i64() ^ turn), code)
             continue
         }
-        let x: i64 = if null_then { 0 } else if two.real { order_bits(unreal(real(then.vals[i]))) } else { then.vals[i] }
-        offer_two(most, g, r.vals[i] ^ mark, if null { 0 } else if reals { order_bits(unreal(real(by.vals[i]))) } else { by.vals[i] }, x ^ turn, code, mut s.a, mut s.lo, mut s.next, mut s.count)
+        let x: i64 = if null_then { 0 } else if two.real { ordered_zero(then.vals[i]) } else { then.vals[i] }
+        offer_two(most, g, r.vals[i] ^ mark, if null { 0 } else if reals { ordered_zero(by.vals[i]) } else { by.vals[i] }, x ^ turn, code, mut s.a, mut s.lo, mut s.next, mut s.count)
     }
 }
 
@@ -658,7 +660,7 @@ pub fn State.see_tied(mut s: State, regs: Vec<Reg>, tie: (bool, bool), gid: Vec<
         let rank: i64 = if none { none_by } else { 2 }
         let null: bool = r.nulls && !bit(r.valid, i)
         // Zeros of either sign are level.
-        let y: Wide = if none { Wide.of(0) } else if reals { Wide.of(order_bits(unreal(real(by.vals[i])))) } else if s.wide { by.at(i) } else { Wide.of(by.vals[i]) }
+        let y: Wide = if none { Wide.of(0) } else if reals { Wide.of(ordered_zero(by.vals[i])) } else if s.wide { by.at(i) } else { Wide.of(by.vals[i]) }
         let v: i64 = r.vals[i] ^ mark
         let first: Ordering = s.before(g, rank, y, most)
         if first == .Greater { continue }
@@ -815,8 +817,8 @@ pub fn State.see_by(mut s: State, r: Reg, by: Reg, only: Option<view Reg>, gid: 
             let rank: i64 = if !none { 2 } else if first { 1 } else { 3 }
             let code: i64 = if r.nulls && !bit(r.valid, i) { -rank } else { rank }
             if s.wide {
-                s.offer_any_wide(g, marked_as(r.at(i), mark), if none { Wide.of(0) } else if reals { Wide.of(order_bits(by.vals[i])) } else { by.at(i) }, code)
-            } else { offer_any(most, g, r.vals[i] ^ mark, if none { 0 } else if reals { order_bits(by.vals[i]) } else { by.vals[i] }, code, mut s.a, mut s.lo, mut s.count) }
+                s.offer_any_wide(g, marked_as(r.at(i), mark), if none { Wide.of(0) } else if reals { Wide.of(ordered_zero(by.vals[i])) } else { by.at(i) }, code)
+            } else { offer_any(most, g, r.vals[i] ^ mark, if none { 0 } else if reals { ordered_zero(by.vals[i]) } else { by.vals[i] }, code, mut s.a, mut s.lo, mut s.count) }
         }
         return
     }
@@ -828,8 +830,8 @@ pub fn State.see_by(mut s: State, r: Reg, by: Reg, only: Option<view Reg>, gid: 
             left &= left - 1
             let g: u64 = gid[i].to_u64()
             if s.wide {
-                s.offer_by_wide(g, marked_as(r.at(i), mark), if reals { Wide.of(order_bits(by.vals[i])) } else { by.at(i) })
-            } else { offer_by(most, g, r.vals[i] ^ mark, if reals { order_bits(by.vals[i]) } else { by.vals[i] }, mut s.a, mut s.lo, mut s.count) }
+                s.offer_by_wide(g, marked_as(r.at(i), mark), if reals { Wide.of(ordered_zero(by.vals[i])) } else { by.at(i) })
+            } else { offer_by(most, g, r.vals[i] ^ mark, if reals { ordered_zero(by.vals[i]) } else { by.vals[i] }, mut s.a, mut s.lo, mut s.count) }
         }
     }
 }
@@ -1990,6 +1992,18 @@ priv fn pair_keys(s: StateSpec) -> Vec<u32> {
 
 /// Notes the distinct values of a batch. There are `groups` so far.
 pub fn State.see(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64) {
+    if s.spec.real && !s.neg_zero && n > 0 && has_neg_zero(r.vals, n) {
+        s.neg_zero = true
+        s.forget_recent()
+        if s.seen.len() > 0 {
+            s.seen[0].reals = 2
+            if s.unique { s.seen[0].active = 2 } else { s.seen[0].activate(2) }
+        }
+        if s.probe.len() > 0 {
+            s.probe[0].reals = 2
+            s.probe[0].activate(2)
+        }
+    }
     s.return_to_grid(n, groups)
     if s.grid.open {
         if s.note_grid(r, gid, n, groups) { return }
@@ -2023,9 +2037,10 @@ pub fn State.see(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64) {
     for q in 0..if plain { 0u64 } else { starts } {
         let i: u64 = s.firsts[q].to_u64()
         if near {
-            let at: u64 = near_place(r.vals[i], gid[i])
-            if s.recent[at] == r.vals[i] && s.recent[at + 1] == gid[i].to_i64() { continue }
-            s.recent[at] = r.vals[i]
+            let nv: i64 = if s.neg_zero { norm_zero(r.vals[i]) } else { r.vals[i] }
+            let at: u64 = near_place(nv, gid[i])
+            if s.recent[at] == nv && s.recent[at + 1] == gid[i].to_i64() { continue }
+            s.recent[at] = nv
             s.recent[at + 1] = gid[i].to_i64()
         }
         pair[0].vals[k] = gid[i].to_i64()
@@ -2050,7 +2065,7 @@ pub fn State.see(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64) {
         if !s.settled && s.looked >= UNIQUE_FROM && s.seen[0].n * 10 >= s.looked * 9 {
             s.unique = true
             s.looked = 0
-            s.probe = [Groups.new(s.seen[0].nk, 16)]
+            s.probe = [Groups.new(s.seen[0].nk, 16, s.seen[0].reals, s.seen[0].active)]
             s.sample = [Reg.new() for _ in 0..s.seen[0].nk]
         }
     }
@@ -2134,7 +2149,8 @@ priv fn State.add_unique(mut s: State, pair: Vec<Reg>, n: u64, mut ids: Vec<u32>
     s.seen[0].append(pair, n)
     let m: u64 = 0
     for i in 0..n {
-        if scatter((pair[1].vals[i] ^ (pair[0].vals[i] << 32)).to_u64()) >> (64 - PROBED_BITS) != 0 { continue }
+        let pv: i64 = if s.neg_zero { norm_zero(pair[1].vals[i]) } else { pair[1].vals[i] }
+        if scatter((pv ^ (pair[0].vals[i] << 32)).to_u64()) >> (64 - PROBED_BITS) != 0 { continue }
         for k in 0..pair.len() { s.sample[k].vals[m] = pair[k].vals[i] }
         m += 1
     }
@@ -2151,7 +2167,7 @@ priv fn State.add_unique(mut s: State, pair: Vec<Reg>, n: u64, mut ids: Vec<u32>
 /// Puts the pairs that were only added in a table, so that the next ones can be looked up.
 pub fn State.look_up_seen(mut s: State) {
     let nk: u64 = s.seen[0].nk
-    let old: Groups = std.mem.replace<Groups>(mut s.seen[0], Groups.new(nk, 16))
+    let old: Groups = std.mem.replace<Groups>(mut s.seen[0], Groups.new(nk, 16, s.seen[0].reals, s.seen[0].active))
     let some: Vec<Reg> = [Reg.new() for _ in 0..nk]
     let ids: Vec<u32> = Vec.filled<u32>(BATCH, 0)
     let from: u64 = 0
@@ -2513,12 +2529,13 @@ pub fn State.choose_pairs(s: State, at: Vec<u32>, n: u64) -> State {
         rows.push(i.to_u32())
         groups.push(g.to_i64())
     }
-    let seen: Groups = Groups.new(from.nk, 16)
+    let seen: Groups = Groups.new(from.nk, 16, from.reals, from.active)
     seen.n = rows.len()
     seen.keys = [move groups]
     for k in 1..from.keys.len() { seen.keys.push(chosen(from.keys[k], rows)) }
     out.seen = [move seen]
     out.unique = s.unique
+    out.neg_zero = s.neg_zero
     out
 }
 

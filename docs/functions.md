@@ -7,7 +7,7 @@ iceblood implements 573 functions of DuckDB 2.0.1: all but internal ones, `json_
 ### Different results
 
 - **Floating-point math**: `sin`, `ln`, `exp`, `pow`, and the like are correctly rounded (`lgamma`, and `pow` for about 1 in 5,000 inputs, within 1 ULP). DuckDB uses the platform's C library, so the last digits can differ.
-- **Zero and NaN normalization**: Negative zero is canonicalized to `0.0` (`signbit(-0.0)` is `false`), and `NaN` has no sign bit.
+- **NaN normalization**: `NaN` has one canonical bit pattern with no sign bit (`signbit('nan'::DOUBLE)` is `false`).
 - **Approximate aggregates**: `approx_count_distinct` is exact up to 512 distinct values, with about 1.6% standard error beyond (DuckDB about 13%). `approx_quantile` stays within about 0.1% rank error. `approx_top_k` and `reservoir_quantile` are exact.
 - **Intervals**: `greatest` and `least` compare the total duration, where DuckDB compares months first. `avg` is exact to the microsecond.
 - **Order in lists**: `list_distinct` keeps the order of the input. DuckDB's is arbitrary.

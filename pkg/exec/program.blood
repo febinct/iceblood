@@ -64,7 +64,7 @@ pub enum Do {
     Real(RealOp)
     IntDiv(bool)
     Cmp { op: Cmp, reals: bool }
-    Same
+    Same(bool)
     And
     Or
     /// `And` and `Or` where nobody asks whether the outcome is false or unknown: it is never null, but false.
@@ -173,6 +173,7 @@ pub struct IntSet {
     /// Those that don't fit in 64 bits.
     priv large: Vec<Wide>,
     priv unknown: bool,
+    priv reals: bool = false,
     priv bitmap_min: i64 = 0,
     priv bitmap_span: u64 = 0,
     priv bitmap: Vec<u64> = [],
@@ -826,7 +827,7 @@ priv fn Compiler.compare_in(mut c: Compiler, op: Op, r0: u32, r1: u32) -> u32 fa
         let one: Names = c.p.meta[a.to_u64()].names
         if op == .Same {
             let u: Vec<u32> = c.unify([a, b], c.typ(a))?
-            return c.emit(.Same, u, .Bool, .None)
+            return c.emit(.Same(false), u, .Bool, .None)
         }
         if one == c.p.meta[b.to_u64()].names && !c.repeats(one) && (op == .Eq || op == .NotEq) {
             return c.emit(.Cmp { op: if op == .Eq { .Eq } else { .NotEq }, reals: false }, [a, b], .Bool, .None)
@@ -835,7 +836,7 @@ priv fn Compiler.compare_in(mut c: Compiler, op: Op, r0: u32, r1: u32) -> u32 fa
     }
     let reals: bool = c.typ(a) == .Double
     let how: Do = match op {
-        .Same => .Same,
+        .Same => .Same(reals),
         .Eq => .Cmp { op: .Eq, reals: reals },
         .NotEq => .Cmp { op: .NotEq, reals: reals },
         .Less => .Cmp { op: .Less, reals: reals },
@@ -1390,10 +1391,10 @@ pub fn Compiler.in_list(mut c: Compiler, e: Ex) -> u32 fails { Error } {
         for x in rest { rs.push(c.expr(x)?) }
         return c.text_call(.Plain(.In), rs, .Bool, if null { 1 } else { 0 }, 0, "")?
     }
-    let set = IntSet { vals: [], large: [], unknown: null }
+    let set = IntSet { vals: [], large: [], unknown: null, reals: false }
     for x in rest {
         let v: Wide = x.value()
-        if x.typ == .Double { v = Wide.of(unreal(real(x.v))) }
+        if x.typ == .Double { v = Wide.of(norm_zero(tidy_bits(x.v))) }
         if x.typ.scale() != t.scale() {
             let .Some(y) = v.rescale(x.typ.scale(), t.scale()) else { continue }
             // Rounding would make it equal to something it isn't.
@@ -1404,6 +1405,7 @@ pub fn Compiler.in_list(mut c: Compiler, e: Ex) -> u32 fails { Error } {
         if v.narrow() is .Some(y) { set.vals.push(y) } else { set.large.push(v) }
     }
     set.vals.sort()
+    set.reals = t == .Double && set.vals.contains(0)
     if t != .Double { set.build_bitmap() }
     let id: u64 = c.add_set(move set)
     c.emit(.InSet(id), [r], .Bool, .None)
@@ -2134,7 +2136,7 @@ priv fn Prog.takes_near(p: Prog) -> bool {
     if p.joins.len() + p.trees.len() + p.spreads.len() + p.lambdas.len() > 0 { return false }
     if !p.states.all(|s: StateSpec| -> bool { !s.distinct && s.kind is .Count | .SumInt | .SumReal | .MinInt | .MaxInt | .MinReal | .MaxReal }) { return false }
     p.ins.all(|x: Ins| -> bool {
-        x.op is .Fetch { from: .Batch, .. } | .Arith(_) | .IntDiv(_) | .Cmp { .. } | .Same | .And | .Or | .All | .Any | .Not | .Truth | .IsNull | .Case | .Within { .. } | .Coalesce | .InSet(_) | .Moment { .. } | .Mask | .Word(_) | .Stage(_)
+        x.op is .Fetch { from: .Batch, .. } | .Arith(_) | .IntDiv(_) | .Cmp { .. } | .Same(_) | .And | .Or | .All | .Any | .Not | .Truth | .IsNull | .Case | .Within { .. } | .Coalesce | .InSet(_) | .Moment { .. } | .Mask | .Word(_) | .Stage(_)
             // The strings of keys get numbers of the worker's own.
             || (if x.op is .Text(t) { p.calls[t].op == .Copy } else { false })
     })
@@ -2341,7 +2343,7 @@ pub fn Compiler.group(mut c: Compiler, mut cx: Context, keys: Vec<u64>, given: V
             for s in c.p.states { if s.late == late && s.arg == r { names = s.names } }
             if names == .Own(c.p.owns) { c.p.owns += 1 }
         }
-        let spec = StateSpec { rest: move rest, late: late, second: second, tie: tie, lead: lead, kind: kind, other: other, arg: r, distinct: distinct, two: distinct && kind != .Kept && (c.words || a.arg.any(|e: Ex| -> bool { e.op is .Call(.Word(.WordsOfId | .WordsOfText)) })) && takes_words(t), names: names, real: real && kind is .Distinct | .Sample | .LeastBy | .MostBy, first: a.kind == .First, nulls: match a.kind { .FirstBy(f) | .LastBy(f) => .Some(f), _ => .None }, only: if direct_filter || (a.kind is .FirstBy(_) | .LastBy(_) && lead is .None) { only } else { .None } }
+        let spec = StateSpec { rest: move rest, late: late, second: second, tie: tie, lead: lead, kind: kind, other: other, arg: r, distinct: distinct, two: distinct && kind != .Kept && (c.words || a.arg.any(|e: Ex| -> bool { e.op is .Call(.Word(.WordsOfId | .WordsOfText)) })) && takes_words(t), names: names, real: real && (distinct || kind is .Distinct | .Sample | .LeastBy | .MostBy), first: a.kind == .First, nulls: match a.kind { .FirstBy(f) | .LastBy(f) => .Some(f), _ => .None }, only: if direct_filter || (a.kind is .FirstBy(_) | .LastBy(_) && lead is .None) { only } else { .None } }
         spec.alone = distinct && kind != .Kept && keys.len() == 0 && !t.is_bytes() && !real && !spec.two
         let at: Option<u64> = .None
         for i in 0..c.p.states.len() {
@@ -2537,8 +2539,20 @@ pub fn Part.unfold(mut x: Part, p: Prog, cx: Context) {
     x.marks = move marks
     // Rows in ascending order say nothing about their columns, and other keys may have another place now.
     let was: Option<u64> = x.sorted
+    let was_active: u64 = x.active
+    let next_active: u64 = 0
     x.sorted = .None
-    for i in 0..p.unfold.len() { if p.unfold[i] is .Key(k) { if was == .Some(k) { x.sorted = .Some(i) } } }
+    for i in 0..p.unfold.len() {
+        match p.unfold[i] {
+            .Key(k) => {
+                if was == .Some(k) { x.sorted = .Some(i) }
+                if (was_active >> k) & 1 != 0 { next_active |= 1u64 << i }
+            }
+            .Words { k, .. } => { if (was_active >> k) & 1 != 0 { next_active |= 1u64 << i } }
+            .Row { store, col, .. } => { if cx.stores[store].cols[col].typ == .Double && has_neg_zero(x.keys[i], x.n) { next_active |= 1u64 << i } }
+        }
+    }
+    x.active = next_active
 }
 
 /// The keys that groups `from..to` stand for, and which of them are null.
@@ -2667,7 +2681,7 @@ priv fn codes_dict_small(vals: [i64], dlen: u64, workers: u64) -> (Vec<i64>, Vec
 /// Numbers the different values of `cols`, in the order they first come in, and returns each row's number and each number's
 /// first row.
 priv fn make_codes(rows: Rows, cols: Vec<u64>) -> (Vec<i64>, Vec<i64>) {
-    let g: Groups = Groups.new(cols.len(), 16)
+    let g: Groups = Groups.new(cols.len(), 16, reals_of_cols(rows, cols))
     let regs: Vec<Reg> = []
     let ks: Vec<u32> = []
     for i in 0..cols.len() {
@@ -2695,7 +2709,7 @@ priv fn make_codes(rows: Rows, cols: Vec<u64>) -> (Vec<i64>, Vec<i64>) {
 @overflow(wrap)
 priv fn codes_wide(rows: Rows, cols: Vec<u64>, workers: u64) -> (Vec<i64>, Vec<i64>) needs { std.tasks.Tasks } {
     let n: u64 = rows.n
-    let g: Groups = Groups.new(cols.len(), direct_bits(n, false))
+    let g: Groups = Groups.new(cols.len(), direct_bits(n, false), reals_of_cols(rows, cols))
     let jobs: Vec<(u64, u64)> = []
     for c in cols { for k in 0..(n + RANKED - 1) / RANKED { jobs.push((c, k * RANKED)) } }
     let ends: Vec<(i64, i64)> = std.tasks.par_map_dynamic<(u64, u64), (i64, i64)>(jobs, 1, |j: (u64, u64)| -> (i64, i64) { rows.cols[j.0].bounds_in(j.1, std.num.min(j.1 + RANKED, n)) })

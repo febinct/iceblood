@@ -169,7 +169,7 @@ test "table access enforces writes, MERGE clauses, triggers, constraints, and ad
 
         let alice: auth.SecurityContext = access_user("alice", [])
         let boss: auth.SecurityContext = access_user("boss", [], true)
-        lake.bind_caller(.Some(alice))
+        lake.bind_caller(.Some(alice.clone()))
 
         // Constraints and generated columns still work on owned/writable table `a`.
         assert (try run_text(mut lake, pool, "INSERT INTO a (id, val) VALUES (4, 'four')")).is_ok()
@@ -196,7 +196,9 @@ test "table access enforces writes, MERGE clauses, triggers, constraints, and ad
         assert (try run_text(mut lake, pool, "MERGE INTO m_chg t USING hr.payroll s ON t.id = s.id WHEN MATCHED THEN UPDATE SET val = 'x'")) is .Err(.Catalog { error: .NoTable { .. } })
 
         // Trigger firing runs under caller's rights: alice's INSERT into trg_src triggers INSERT into hr.payroll and fails closed!
-        assert (try run_text(mut lake, pool, "INSERT INTO trg_src VALUES (1)")) is .Err(.Catalog { error: .NoTable { .. } })
+        assert (try run_text(mut lake, pool, "INSERT INTO trg_src VALUES (1)")) is .Err(.Forbidden { what: "a trigger that this statement fires needs a right that the caller doesn't have" })
+        // The statement of a trigger is listed only for who has a right on all that it names.
+        assert run_text(mut lake, pool, "SELECT trigger_name, sql IS NULL FROM duckdb_triggers()")? == ["trg_leak|true"]
 
         // INSERT ... SELECT and CTAS require select on read sources.
         assert (try run_text(mut lake, pool, "INSERT INTO a (id, val) SELECT id, 'x' FROM hr.payroll")) is .Err(.Catalog { error: .NoTable { .. } })
@@ -229,8 +231,37 @@ test "table access enforces writes, MERGE clauses, triggers, constraints, and ad
         assert (try describe_for_pg("UPDATE hr.payroll SET salary = $1", [], mut lake, pool)) is .Err(.Catalog { error: .NoTable { .. } })
 
         // Verify hr.payroll untouched.
-        lake.bind_caller(.Some(boss))
+        lake.bind_caller(.Some(boss.clone()))
         assert run_text(mut lake, pool, "SELECT count(*), sum(salary) FROM hr.payroll")? == ["2|210000"]
+        assert run_text(mut lake, pool, "SELECT trigger_name, sql IS NULL FROM duckdb_triggers()")? == ["trg_leak|false"]
+
+        // Every place where a statement can name a relation counts.
+        for body in [
+            "INSERT INTO a (id, val) SELECT id, 'x' FROM hr.payroll",
+            "INSERT INTO a (id, val) SELECT id, val FROM a WHERE id IN (SELECT id FROM hr.payroll)",
+            "WITH p AS (SELECT id FROM hr.payroll) INSERT INTO a (id, val) SELECT id, 'x' FROM p",
+            "INSERT INTO a (id, val) SELECT 7, (SELECT max(salary)::TEXT FROM hr.payroll)",
+            "UPDATE a SET val = (SELECT max(salary)::TEXT FROM hr.payroll)",
+            "UPDATE a SET val = 'x' FROM hr.payroll p WHERE p.id = a.id",
+            "DELETE FROM a USING hr.payroll p WHERE p.id = a.id",
+            "DELETE FROM a WHERE EXISTS (SELECT 1 FROM hr.payroll p WHERE p.id = a.id)",
+            "DELETE FROM hr.payroll WHERE no_column > 0",
+            "MERGE INTO m_chg t USING hr.payroll s ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "MERGE INTO m_chg t USING a s ON t.id = s.id WHEN MATCHED THEN UPDATE SET val = (SELECT max(salary)::TEXT FROM hr.payroll)",
+        ] {
+            let tr = tabular.Trigger { name: "t", timing: "AFTER", event: "INSERT", columns: [], for_each: "STATEMENT", old_table: "", new_table: "", action_sql: body.clone() }
+            lake.bind_caller(.Some(alice.clone()))
+            assert !sees_statement(lake, tr, .None)
+            assert sees_statement(lake, tabular.Trigger { action_sql: body.replace("hr.payroll", "sales.orders"), ..tr.clone() }, .None)
+            lake.bind_caller(.Some(boss.clone()))
+            assert sees_statement(lake, tr, .None)
+        }
+
+        // A trigger that names only what the caller may see says what is wrong with it.
+        let _ = run_text(mut lake, pool, "CREATE TRIGGER t_own AFTER INSERT ON m_ins FOR EACH STATEMENT INSERT INTO a (id, val) VALUES (-5, 'x')")?
+        lake.bind_caller(.Some(alice.clone()))
+        assert (try run_text(mut lake, pool, "INSERT INTO m_ins VALUES (9, 'i9')")) is .Err(e) && !(e is .Forbidden { .. })
+        assert run_text(mut lake, pool, "SELECT trigger_name, sql IS NULL FROM duckdb_triggers() ORDER BY 1")? == ["t_own|false", "trg_leak|true"]
     }
 }
 
