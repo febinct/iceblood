@@ -49,7 +49,9 @@ mcp/check.py
 mcp/oauth.py
 server/auth.py
 server/flight.py
+server/three_ways.py 1 2
 server/access.py
+server/same_without_rights.py 1 15
 server/hidden_tables.py
 mcp/hostile.py 1 12 6
 ducklake/compare.py --rounds 6
