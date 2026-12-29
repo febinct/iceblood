@@ -189,13 +189,6 @@ priv struct State {
     priv error: Option<ScanError>,
     /// How many workers the scan has.
     priv workers: u64 = 1,
-    /// Local files whose cached footers ruled out every row group before workers started.
-    priv pruned: Vec<bool> = [],
-    priv pruned_files: u64 = 0,
-    priv unpruned_left: u64 = 0,
-    priv pruned_groups: u64 = 0,
-    /// Exact surviving row groups across all files when prescan inspected every file (0 when unknown).
-    priv known_units: u64 = 0,
     /// With [[ScanSpec.emit_ordered]], which row groups are done.
     priv settled: Settled = Settled.new(0),
 }
@@ -412,237 +405,20 @@ priv const BLIND_BYTES: u64 = 32_768
 /// How many workers `f` can occupy.
 priv fn worth(f: DataFile) -> u64 { 1 + (if f.rows == 0 { f.size / BLIND_BYTES } else { std.num.max(f.size / WORKER_BYTES, f.rows / WORKER_ROWS) }) }
 
-/// Most (row group * filtered column) checks in serial prescan before leaving the rest to parallel workers (~100 us cap).
-priv const MAX_PRESCAN_CHECKS: u64 = 2_048
-/// Cached footers snapshotted on the first and subsequent lock acquisitions in [[prescan_plan]].
-priv const PRESCAN_FIRST: u64 = 32
-priv const PRESCAN_BATCH: u64 = 64
-
-/// Advances `s.next_file` past files pre-pruned before workers started.
-priv fn advance_pruned(mut s: State) {
-    while s.next_file < s.pruned.len() && s.pruned[s.next_file] { s.next_file += 1 }
-}
-
-/// Number of filtered-column metadata checks [[group_pass_ppm]] evaluates per row group (at least 1).
-priv fn filter_checks_per_rg(spec: ScanSpec, has_inside: bool) -> u64 {
-    if spec.blind { return 1 }
-    let n: u64 = spec.ranges.len()
-    for lists in spec.either { for rs in lists { n += rs.len() } }
-    for c in spec.columns {
-        if c.areas.len() > 0 { n += 1 }
-        if c.one_of.len() > 0 || c.within.len() > 0 || c.only_null { n += 1 }
-    }
-    if has_inside { n += 1 }
-    std.num.max(1, n)
-}
-
-/// Used compressed bytes in row group `g` for columns `spec` reads or filters.
-priv fn rg_used_comp(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> u64 {
-    let rg: view parquet.RowGroup = meta.row_groups[g]
-    let total: u64 = 0
-    for c in 0..cols.len() {
-        let .Some(k) = cols[c] else { continue }
-        if k >= rg.columns.len() { continue }
-        let .Some(cm) = rg.columns[k].meta_data else { continue }
-        let filter: bool = is_filtered(spec, c) && !(!spec.blind && group_proves_col(meta, g, k, df, spec, c))
-        if filter || spec.columns[c].output || is_ordering(spec, c) { total += cm.total_compressed_size.to_u64() }
-    }
-    total
-}
-
-/// Inspects cached local footers for `p` in batches (releasing the footer cache lock before inspecting metadata),
-/// pre-pruning files with zero surviving row groups and counting surviving work with [[worth]] (using surviving rows
-/// and bytes, at least 1 per surviving file). Bounded by [[MAX_PRESCAN_CHECKS]] (row groups * filtered columns) and
-/// early-exits once accumulated work fills `most` workers; any files pruned before stopping stay pruned, and remaining
-/// files are counted by [[worth]] and pruned by workers in parallel.
-priv fn prescan_plan(p: Plan, mut s: State, pool: objstore.Pool, most: u64) -> u64 {
-    if s.open == 0 { return 0 }
-    let work: u64 = p.ahead.len()
-    if p.files.len() == 0 { return work }
-    if !p.src.all(|x: Source| -> bool { x.local }) {
-        for f in p.files {
-            if f.size == 0 { return most }
-            work = std.u64.saturating_add(work, worth(f))
-            if work >= most { return most }
-        }
-        return work
-    }
-    let can_prune_any: bool = !p.spec.blind && !p.spec.emit_ordered && (
-        p.spec.ranges.len() > 0 || p.spec.either.len() > 0 || p.spec.only_groups is .Some(_) || p.spec.numbers is .Some(_)
-            || p.spec.columns.any(|c: Column| -> bool { c.areas.len() > 0 || c.one_of.len() > 0 || c.within.len() > 0 || c.only_null })
-            || p.files.any(|f: DataFile| -> bool { f.keep.len() > 0 })
-    )
-    if !can_prune_any {
-        let fast: u64 = work
-        for f in p.files {
-            if f.size == 0 { return most }
-            fast = std.u64.saturating_add(fast, worth(f))
-            if fast >= most { return most }
-        }
-    }
-    let per_rg: u64 = filter_checks_per_rg(p.spec, false)
-    let checks: u64 = 0
-    let checks_per_file: u64 = 0
-    let layout: Vec<Layout> = []
-    let wanted_idxs: Vec<u64> = []
-    let inside: Option<Inside> = .None
-    let pruned: Vec<bool> = []
-    let pruned_files: u64 = 0
-    let pruned_groups: u64 = 0
-    let live_groups: u64 = 0
-    let all_seen: bool = p.ahead.len() == 0
-    let inspected: u64 = 0
-    let budget_hit: bool = false
-    let base: u64 = 0
-    let go: bool = true
-    while base < p.files.len() && go {
-        let step: u64 = if base == 0 { PRESCAN_FIRST } else { PRESCAN_BATCH }
-        if checks_per_file > 0 {
-            let left: u64 = std.u64.saturating_sub(MAX_PRESCAN_CHECKS, checks)
-            step = std.num.clamp(left / checks_per_file + 1, 1, step)
-        }
-        let end: u64 = std.num.min(base + step, p.files.len())
-        let urls: Vec<str> = [p.files[j].url.clone() for j in base..end]
-        let batch: Vec<Option<std.sync.Shared<parquet.FileMetaData>>> = pool.local_footers(urls)
-        let i: u64 = base
-        batch.drain_with(|move entry: Option<std.sync.Shared<parquet.FileMetaData>>| {
-            if go {
-                let f: view DataFile = p.files[i]
-                let eligible: bool = f.format == .Parquet && f.frozen && f.size > 0 && f.encryption_key.len() == 0 && f.inline.len() == 0 && f.live is .None
-                if !eligible {
-                    pruned.push(false)
-                    inspected = i + 1
-                    all_seen = false
-                    work = std.u64.saturating_add(work, if f.size == 0 { most } else { worth(f) })
-                    go = work < most
-                } else if entry is .Some(sh) {
-                    if checks >= MAX_PRESCAN_CHECKS {
-                        budget_hit = true
-                        all_seen = false
-                        go = false
-                    } else {
-                        sh.with(|meta: parquet.FileMetaData| {
-                            if !(layout.len() > 0 && layout_fits(layout[0], meta, f)) {
-                                layout = [layout_for(meta, f, p.spec)]
-                                let w: Vec<bool> = leaves_wanted(meta, layout[0], p.spec)
-                                wanted_idxs = [k for k in 0..w.len() if w[k]]
-                                inside = look_inside(layout[0].cols, layout[0].nests, p.spec)
-                                per_rg = filter_checks_per_rg(p.spec, inside is .Some(_))
-                            }
-                            let has_wanted: bool = meta.row_groups.len() == 0 || wanted_idxs.all(|k: u64| -> bool { k < meta.row_groups[0].columns.len() && meta.row_groups[0].columns[k].meta_data is .Some(_) })
-                            if !has_wanted {
-                                pruned.push(false)
-                                inspected = i + 1
-                                all_seen = false
-                                work = std.u64.saturating_add(work, worth(f))
-                                go = work < most
-                                return
-                            }
-                            let can_prune: bool = !p.spec.blind && !p.spec.emit_ordered
-                            if can_prune && !(layout[0].checked && absent_readable(layout[0], f)) {
-                                if (try check_kinds(meta, f, layout[0], p.spec)).is_ok() {
-                                    if kinds_schema_only(meta, f, layout[0], p.spec) { layout[0].checked = true }
-                                } else { can_prune = false }
-                            }
-                            let (first_row, kept, counted_rgs, live_rgs, surv_rows, surv_comp): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0)
-                            let aborted: bool = false
-                            for g in 0..meta.row_groups.len() {
-                                if checks >= MAX_PRESCAN_CHECKS {
-                                    aborted = true
-                                    break
-                                }
-                                checks += per_rg
-                                let rows: u64 = meta.row_groups[g].num_rows.to_u64()
-                                let gbase: u64 = first_row
-                                first_row += rows
-                                if p.spec.only_groups is .Some((g_lo, g_hi)) && (g < g_lo || g >= g_hi) { continue }
-                                counted_rgs += 1
-                                if !p.spec.wants_rows(f.start + gbase, f.start + first_row) { continue }
-                                while kept < f.keep.len() && f.keep[kept] < gbase { kept += 1 }
-                                if f.keep.len() > 0 && (kept == f.keep.len() || f.keep[kept] >= first_row) { continue }
-                                let .Some(_) = group_pass_ppm(meta, g, layout[0].cols, f, p.spec) else { continue }
-                                if inside is .Some(x) { if group_pass_ppm(meta, g, x.cols, f, x.in_group(meta, g)) is .None { continue } }
-                                live_rgs += 1
-                                surv_rows += rows
-                                surv_comp += rg_used_comp(meta, g, layout[0].cols, f, p.spec)
-                                let fw_now: u64 = 1 + std.num.max(surv_comp / WORKER_BYTES, surv_rows / WORKER_ROWS)
-                                if std.u64.saturating_add(work, fw_now) >= most {
-                                    all_seen = false
-                                    break
-                                }
-                            }
-                            if aborted {
-                                budget_hit = true
-                                all_seen = false
-                                go = false
-                                return
-                            }
-                            let fc: u64 = std.num.max(1, meta.row_groups.len()) * per_rg
-                            if fc > checks_per_file { checks_per_file = fc }
-                            if live_rgs == 0 && can_prune {
-                                pruned.push(true)
-                                pruned_files += 1
-                                pruned_groups += counted_rgs
-                            } else {
-                                pruned.push(false)
-                                live_groups += live_rgs
-                                if live_rgs == 0 { all_seen = false }
-                                let fw: u64 = if live_rgs == 0 { 1 } else { 1 + std.num.max(surv_comp / WORKER_BYTES, surv_rows / WORKER_ROWS) }
-                                work = std.u64.saturating_add(work, fw)
-                            }
-                            inspected = i + 1
-                            if work >= most {
-                                if inspected < p.files.len() { all_seen = false }
-                                go = false
-                            } else if checks >= MAX_PRESCAN_CHECKS {
-                                budget_hit = true
-                                all_seen = false
-                                go = false
-                            }
-                        })
-                    }
-                } else {
-                    pruned.push(false)
-                    inspected = i + 1
-                    all_seen = false
-                    work = std.u64.saturating_add(work, worth(f))
-                    go = work < most
-                }
-            }
-            if move entry is .Some(sh) { std.sync.Shared.release<parquet.FileMetaData>(move sh) }
-            i += 1
-        })
-        base = end
-    }
-    if budget_hit && work < most {
-        for j in inspected..p.files.len() {
-            let f: view DataFile = p.files[j]
-            if f.size == 0 {
-                work = most
-                break
-            }
-            work = std.u64.saturating_add(work, worth(f))
-            if work >= most { break }
-        }
-    }
-    if pruned_files > 0 {
-        s.pruned = move pruned
-        s.pruned_files = pruned_files
-        s.unpruned_left = p.files.len() - pruned_files
-        s.pruned_groups = pruned_groups
-        s.open -= pruned_files
-        advance_pruned(mut s)
-    }
-    if all_seen && live_groups > 0 { s.known_units = live_groups }
-    work
-}
-
-/// How many of the pool's workers `plans` can occupy, after pre-pruning dead local files from cached footers.
-priv fn size_workers(plans: Vec<Plan>, mut states: Vec<State>, pool: objstore.Pool) -> u64 {
+/// How many of the pool's workers `plans` can occupy, counting those whose loops still have reads in flight that others may wait for.
+priv fn useful_workers(plans: Vec<Plan>, pool: objstore.Pool) -> u64 {
     let most: u64 = pool.workers()
-    let want: u64 = 0
-    for i in 0..plans.len() { want = std.u64.saturating_add(want, prescan_plan(plans[i], mut states[i], pool, most)) }
-    std.num.clamp(std.num.max(want, pool.loops_aside()), 1, most)
+    let n: u64 = 0
+    for p in plans {
+        n += p.ahead.len()
+        for f in p.files {
+            // The size of a file isn't always known.
+            if f.size == 0 { return most }
+            n += worth(f)
+            if n >= most { return most }
+        }
+    }
+    std.num.clamp(std.num.max(n, pool.loops_aside()), 1, most)
 }
 
 /// Closes every mapping in `maps`.
@@ -669,17 +445,13 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
 {
     let states: Vec<State> = []
     for p in plans { states.push(start_state(p)?) }
-    let nw: u64 = size_workers(plans, mut states, pool)
-    for s in mut states { s.workers = nw }
-    for i in 0..plans.len() { pool.progress.expect(plans[i].files.len() - states[i].pruned_files) }
     let locks: Vec<std.sync.Mutex<State>> = []
     for s in move states { locks.push(std.sync.Mutex.new(move s)) }
+    for p in plans { pool.progress.expect(p.files.len()) }
+    pool.share_pace()
+    pool.tend_all()
     pool.crew.drain()
-    let all_local: bool = plans.all(|p: Plan| -> bool { p.src.all(|x: Source| -> bool { x.local }) })
-    if !all_local || pool.loops_aside() > 0 {
-        pool.share_pace()
-        pool.tend_all()
-    }
+    let nw: u64 = useful_workers(plans, pool)
     let held_count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new(0u64))
     let map_slots: Vec<std.sync.Mutex<Vec<std.ReadMap>>> = Vec.new_linear<std.sync.Mutex<Vec<std.ReadMap>>>()
     for _ in 0..nw { map_slots.push_linear(std.sync.Mutex.new<Vec<std.ReadMap>>(Vec.new_linear<std.ReadMap>())) }
@@ -731,7 +503,7 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
     let ends: Vec<State> = []
     for l in move locks { ends.push(l.into_inner()) }
     for i in 0..plans.len() {
-        let files: u64 = if ends[i].pruned.len() > 0 { ends[i].unpruned_left } else { plans[i].files.len() - ends[i].next_file }
+        let files: u64 = plans[i].files.len() - ends[i].next_file
         pool.progress.give_up(files + ends[i].barred, std.u64.saturating_sub(ends[i].open, files))
     }
     let failed: Option<ScanError> = .None
@@ -782,8 +554,6 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
         total.add(plan.stats)
         for f in plan.files { if !f.deleted.is_empty() { total.deleted_bytes += f.deleted.portable_size() } }
         total.files = plan.file_count()
-        total.groups += ends[out.len()].pruned_groups
-        total.groups_pruned += ends[out.len()].pruned_groups
         total.past_bar += ends[out.len()].barred
         out.push(ScanResult<S> { sink: move w.sink, tables: move w.tables, stats: total, urls: if plan.spec.place is .Some(_) { [f.url.clone() for f in plan.files] } else { [] }, whole: plan.whole.clone() })
     }
@@ -1106,12 +876,10 @@ priv fn due(mut s: State, now: u64) -> Option<Waiting> {
 /// checks that workers that go by this never wait for each other forever. A `helper` starts only what needs no request,
 /// and with `leave` this worker leaves it what only has to be decoded. With `room`, more requests take nothing from those in flight.
 priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option<i64>, text: [u8], shut: bool, start: u64, helper: bool, leave: bool, turn: Turn = Turn {}, room: bool = false) -> Job {
-    advance_pruned(mut s)
     if bar is .Some(b) && plan.spec.order is .Some(o) {
         // Files go in order, so past the first one that is out, all are.
         while s.next_file < plan.files.len() && (plan.files[s.next_file].best > b || (plan.files[s.next_file].best == b && o.past(plan.files[s.next_file].best_text, text, shut))) {
             s.next_file += 1
-            if s.pruned.len() > 0 { s.unpruned_left -= 1; advance_pruned(mut s) }
             s.open -= 1
             s.barred += 1
         }
@@ -1119,7 +887,6 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     if bar is .Some(b) && plan.spec.in_order {
         while s.next_file < plan.files.len() && place_of(plan.files[s.next_file].number ?? s.next_file, 0) > b {
             s.next_file += 1
-            if s.pruned.len() > 0 { s.unpruned_left -= 1; advance_pruned(mut s) }
             s.open -= 1
             s.barred += 1
         }
@@ -1163,7 +930,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     let sooner: bool = plan.spec.order is .Some(_) && s.ready.len() > 0 && s.next_file < plan.files.len() && plan.files[s.next_file].best < s.ready[s.ready.len() - 1].places.0
     let opens: bool = s.next_file < plan.files.len() && s.footers < (if wait { std.num.min(FOOTERS_AHEAD, most) } else { FOOTERS_AHEAD }) && s.ready.len() < (if wait && !sooner { most } else { 4096 }) && (!wait || plan.files[s.next_file].best <= edge)
     // How finely [[cuts_of_few]] cuts depends on how many row groups the filters leave, so local files are opened until each worker has one.
-    let counting: bool = cuts_local(plan) && s.begun + s.ready.len() < s.workers && s.next_file < plan.files.len() && plan.src[s.next_file].local
+    let counting: bool = cuts_local(plan) && s.begun + s.ready.len() < plan.opt.workers && s.next_file < plan.files.len() && plan.src[s.next_file].local
     if !((sooner || counting) && opens) && share && s.memory < memory && s.ready.len() > 0 && going < (if wide { std.num.max(most, WIDE_UNITS) } else { most }) {
         let k: u64 = s.ready.len() - 1
         if !slow || wide || s.ready[k].places.0 <= edge {
@@ -1175,12 +942,10 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
         }
     }
     if opens {
-        let file: u64 = s.next_file
-        s.edge = std.num.min(s.edge, plan.files[file].worst)
+        s.edge = std.num.min(s.edge, plan.files[s.next_file].worst)
         s.next_file += 1
-        if s.pruned.len() > 0 { s.unpruned_left -= 1; advance_pruned(mut s) }
         s.footers += 1
-        return .File(file)
+        return .File(s.next_file - 1)
     }
     let looking: bool = s.next_file < plan.files.len() || s.footers > 0 || s.ready.len() > 0 || going > 0
     // What was put off holds memory that this scan, or another one, needs to go on.
@@ -1921,15 +1686,12 @@ priv const PLANNED_AT_ONCE: u64 = 32
 /// Plans a file's units and queues them.
 priv fn plan_file<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool,
-    i: u64, size: u64, meta: parquet.FileMetaData, bytes: [u8], at: objstore.ReadPlan, laid: bool = false,
+    i: u64, size: u64, meta: parquet.FileMetaData, bytes: [u8], at: objstore.ReadPlan,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let from: view Source = plan.src[i]
     let f: view DataFile = plan.files[i]
-    if !laid { laid_out(mut w.layout, meta, f, plan.spec) }
-    if !(w.layout[0].checked && absent_readable(w.layout[0], f)) {
-        check_kinds(meta, f, w.layout[0], plan.spec)?
-        if kinds_schema_only(meta, f, w.layout[0], plan.spec) { w.layout[0].checked = true }
-    }
+    laid_out(mut w.layout, meta, f, plan.spec)
+    check_kinds(meta, f, w.layout[0], plan.spec)?
     // The other workers start on the first row groups of a large file while the rest are planned. An order needs them all, to
     // start with the best.
     let batches: u64 = meta.row_groups.len() / std.num.max(PLANNED_AT_ONCE, 2 * plan.opt.workers)
@@ -2313,14 +2075,11 @@ priv const LEAST_PIECE: u64 = 65_536
 priv fn cuts_for(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
     if plan.opt.workers < 2 || u.cut || u.orc.len() > 0 || plan.spec.brief && !plan.spec.wants_many() || plan.spec.order is .Some(_) || u.rows < LEAST_PIECE * 2 { return 1 }
     // Files that are yet to be opened count as one unit each.
-    let (left, workers): (u64, u64) = lock.with(|mut s: State| -> (u64, u64) {
-        let files_left: u64 = if s.pruned.len() == 0 { plan.files.len() - s.next_file } else { s.unpruned_left }
-        (1 + s.ready.len() + s.landed.len() + s.footers + files_left, s.workers)
-    })
-    if workers < 2 || left >= workers { return 1 }
+    let left: u64 = 1 + lock.with(|mut s: State| -> u64 { s.ready.len() + s.landed.len() + s.footers + plan.files.len() - s.next_file })
+    if left >= plan.opt.workers { return 1 }
     let live: u64 = 0
     for x in u.live { live += std.u64.popcount(x) }
-    std.num.min((workers + left - 1) / left, live / LEAST_PIECE)
+    std.num.min((plan.opt.workers + left - 1) / left, live / LEAST_PIECE)
 }
 
 /// Whether row groups of local files are cut by [[cuts_of_few]].
@@ -2348,16 +2107,12 @@ priv fn pieces_each(u: Unit) -> u64 {
 priv fn cuts_of_few(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
     if !cuts_local(plan) || u.cut || u.split || u.rows < LEAST_OF_FEW * 2 { return 1 }
     // `u` is among those begun. The files that other workers are opening are taken to have as many as those that are open.
-    let (units, workers): (u64, u64) = lock.with(|mut s: State| -> (u64, u64) {
-        if s.known_units > 0 { return (s.known_units, s.workers) }
+    let units: u64 = lock.with(|mut s: State| -> u64 {
         let found: u64 = s.begun + s.ready.len()
-        // Pre-pruned files are already-inspected empty files, so keep `plan.files.len()` as the denominator.
-        let left: u64 = s.footers + (if s.pruned.len() == 0 { plan.files.len() - s.next_file } else { s.unpruned_left })
-        let est: u64 = if left >= plan.files.len() { std.u64.MAX } else { found + found * left / (plan.files.len() - left) }
-        (est, s.workers)
+        let left: u64 = s.footers + plan.files.len() - s.next_file
+        if left >= plan.files.len() { std.u64.MAX } else { found + found * left / (plan.files.len() - left) }
     })
-    if workers < 2 { return 1 }
-    let aim: u64 = workers * pieces_each(u)
+    let aim: u64 = plan.opt.workers * pieces_each(u)
     if units == 0 || units >= aim { return 1 }
     let live: u64 = 0
     for x in u.live { live += std.u64.popcount(x) }
@@ -2739,7 +2494,7 @@ priv fn plan_local<C, S: Sink<C>>(
                     open_file(mut net, from.at, plan, pool, i)?
                     if !read_into(mut raw, net, from.at, pool, at) { fail .Store { error: .Local { path: from.at.clone() } } }
                 }
-                plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, plan.files[i].size, meta, raw[0..at.total], at, true)?
+                plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, plan.files[i].size, meta, raw[0..at.total], at)?
             }
         })
         std.sync.Shared.release<parquet.FileMetaData>(move kept)
