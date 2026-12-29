@@ -359,13 +359,85 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
     for k in 0..tables.len() { out[k].scans = scans[k].clone() }
     if all.len() == 0 {
         add_parts(mut parted, mut out)
+        if counts { iceberg_text_stats(s, tables, told, mut out, pool) }
         return out
     }
     let whole: Vec<tabular.Table> = [t.table.clone() for t in tables]
     let found: Vec<Vec<tabular.Entry>> = scan.list_files(whole, all, kept, scans, move here, pool, unknown) catch { e => fail .Scan { error: e.clone() } }
     add_found(all, move found, mut parted, mut out)
     add_parts(mut parted, mut out)
+    if counts { iceberg_text_stats(s, tables, told, mut out, pool) }
     out
+}
+
+/// For Iceberg tables answered wholly by totals (`Telling.All`), reads Parquet footers of at most [[FOOTERS_FIRST]]
+/// candidate files per table to obtain exact text `MIN`/`MAX` bounds.
+priv fn iceberg_text_stats(s: Statement, tables: Vec<TableInfo>, told: Vec<Telling>, mut out: Vec<TableStats>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let asked: Vec<Vec<(i32, bool, bool)>> = text_totals_asked(s, tables)
+    for k in 0..tables.len() {
+        if told[k] != .All || asked[k].len() == 0 || !tells_rows(out[k]) { continue }
+        if !out[k].files.all(|e: tabular.Entry| -> bool { e.format == "parquet" && e.inline.len() == 0 && e.encryption_key.bytes.len() == 0 && e.size >= 12 }) { continue }
+        let .Some(open) = iceberg_text_candidates(out[k].files, asked[k]) else { continue }
+        if open.len() == 0 || open.len() > FOOTERS_FIRST { continue }
+        if !open.all(|i: u64| -> bool { (try scan.check_named(tables[k].table, out[k].files[i].url)) is .Ok(_) }) { continue }
+        let ids: Vec<i32> = [x.0 for x in asked[k]]
+        // On error (missing, encrypted or corrupt file), leave manifest bounds intact so the scan runs and reports it.
+        if (try scan.measure_iceberg_text(tables[k].table, mut out[k].files, open, ids, pool)) is .Err(_) { continue }
+    }
+}
+
+/// Candidate file indices in `files` whose Parquet footers need reading for Iceberg text `MIN`/`MAX` `asked`.
+/// `.None` if metadata is contradictory or candidates exceed [[FOOTERS_FIRST]].
+priv fn iceberg_text_candidates(files: [tabular.Entry], asked: Vec<(i32, bool, bool)>) -> Option<Vec<u64>> {
+    let chosen: Vec<bool> = [false for _ in files]
+    let count: u64 = 0
+    for (fid, want_min, want_max) in asked {
+        let least_hi: Option<Vec<u8>> = .None
+        let greatest_lo: Option<Vec<u8>> = .None
+        for e in files {
+            if e.rows == 0 { continue }
+            for b in e.bounds {
+                if b.field_id != fid { continue }
+                let all_null: bool = b.values > 0 && b.values.to_u64() == e.rows && b.nulls == b.values
+                if all_null {
+                    if b.lo is .Some(_) || b.hi is .Some(_) { return .None }
+                    break
+                }
+                if b.values >= 0 && b.nulls > b.values { return .None }
+                if b.lo is .Some(l) && b.hi is .Some(h) && std.slice.cmp(l, h) == .Greater { break }
+                if b.hi is .Some(h) {
+                    if least_hi is .Some(cur) { if std.slice.cmp(h, cur) == .Less { least_hi = .Some(h.clone()) } } else { least_hi = .Some(h.clone()) }
+                }
+                if b.lo is .Some(l) {
+                    if greatest_lo is .Some(cur) { if std.slice.cmp(l, cur) == .Greater { greatest_lo = .Some(l.clone()) } } else { greatest_lo = .Some(l.clone()) }
+                }
+                break
+            }
+        }
+        for i in 0..files.len() {
+            if files[i].rows == 0 || chosen[i] { continue }
+            let found: Option<tabular.Bounds> = tabular.bounds_of(files[i], fid)
+            let need: bool = match found {
+                .None => true,
+                .Some(b) => {
+                    if b.values > 0 && b.values.to_u64() == files[i].rows && b.nulls == b.values {
+                        false
+                    } else {
+                        let inv: bool = b.lo is .Some(l) && b.hi is .Some(h) && std.slice.cmp(l, h) == .Greater
+                        let min_cand: bool = want_min && !b.lo_exact && (inv || b.lo is .None || least_hi is .None || (b.lo is .Some(l) && least_hi is .Some(mh) && std.slice.cmp(l, mh) != .Greater))
+                        let max_cand: bool = want_max && !b.hi_exact && (inv || b.hi is .None || greatest_lo is .None || (b.hi is .Some(h) && greatest_lo is .Some(ml) && std.slice.cmp(h, ml) != .Less))
+                        min_cand || max_cand
+                    }
+                }
+            }
+            if need {
+                chosen[i] = true
+                count += 1
+                if count > FOOTERS_FIRST { return .None }
+            }
+        }
+    }
+    .Some([i for i in 0..chosen.len() if chosen[i]])
 }
 
 /// The footers read before a scan, for the rows and bounds in them. Where more files may have wanted rows, the
