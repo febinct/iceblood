@@ -1,8 +1,10 @@
 """delta_pages.py ICEBLOOD [SEED [N]]: random INT32, INT64, DATE, TIMESTAMP and DECIMAL(15,2) columns with nulls
 written as DELTA_BINARY_PACKED pages by PyArrow (small V1/V2 pages) and DuckDB 2.0.1 (PARQUET_VERSION v2, one page per
 row group), comparing filters, sums, joins, LIMIT and OFFSET queries against DuckDB 2.0.1, plus mid-page corruption checks."""
-import csv, datetime, decimal, io, os, random, subprocess, sys, tempfile
+import csv, datetime, decimal, io, os, random, struct, subprocess, sys, tempfile
 import duckdb, pyarrow as pa, pyarrow.parquet as pq
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from thrift import Thrift, written
 
 if len(sys.argv) < 2:
     sys.exit("usage: delta_pages.py ICEBLOOD [SEED [N]]")
@@ -245,6 +247,55 @@ with tempfile.TemporaryDirectory(prefix="iceblood-delta-") as tmp:
     got_lim10 = parse_csv(res_lim10.stdout)
     if got_lim10 != [[str(i * 7 - 500)] for i in range(10)]:
         sys.exit(f"FAIL: LIMIT 10 before mid-page damage returned {got_lim10}")
+
+    # 7. Over-precision DECIMAL(5, 2) stored as DELTA_BINARY_PACKED INT32 & INT64 (with and without nulls).
+    # Distinct values keep DuckDB on DELTA_BINARY_PACKED instead of RLE_DICTIONARY.
+    # Row 5000 holds 1000.00 (raw 100000, 6 digits > precision 5); all other rows hold <= 5 digits.
+    bad_dec_path = f"{tmp}/bad_dec.parquet"
+    db.execute(f"""COPY (
+        SELECT i::BIGINT AS id,
+               (i % 100)::INT AS f,
+               (CASE WHEN i = 5000 THEN 1000.00 ELSE (i - 4500) / 100.0 END)::DECIMAL(9, 2) AS d32,
+               (CASE WHEN i = 5000 THEN -1000.00 ELSE (i - 4500) / 100.0 END)::DECIMAL(15, 2) AS d64,
+               (CASE WHEN i = 5000 THEN 1000.00 WHEN i % 5 = 0 THEN NULL ELSE (i - 4500) / 100.0 END)::DECIMAL(15, 2) AS d64n
+        FROM range(9000) t(i)
+    ) TO '{bad_dec_path}' (FORMAT parquet, CODEC zstd, PARQUET_VERSION v2, ROW_GROUP_SIZE 1048576)""")
+    pf_dec = pq.ParquetFile(bad_dec_path)
+    dec_encs = {pf_dec.metadata.row_group(0).column(c).path_in_schema: pf_dec.metadata.row_group(0).column(c).encodings for c in range(pf_dec.metadata.num_columns)}
+    for col in ("d32", "d64", "d64n"):
+        if "DELTA_BINARY_PACKED" not in dec_encs[col]:
+            sys.exit(f"FAIL: bad_dec column {col} not DELTA_BINARY_PACKED: {dec_encs[col]}")
+    # Patch footer SchemaElements so d32, d64, d64n declare precision 5 (zigzag 10).
+    raw_dec = open(bad_dec_path, "rb").read()
+    flen = struct.unpack("<I", raw_dec[-8:-4])[0]
+    meta = Thrift(raw_dec[-8 - flen:-8]).value(12)
+    for elem in meta[2][1][1]:
+        if elem.get(4, (0, b""))[1] in (b"d32", b"d64", b"d64n"):
+            elem[8] = (5, 10)
+            elem[10][1][5][1][2] = (5, 10)
+    new_foot = written(12, meta)
+    open(bad_dec_path, "wb").write(raw_dec[:-8 - flen] + new_foot + struct.pack("<I", len(new_foot)) + b"PAR1")
+
+    for col in ("d32", "d64", "d64n"):
+        # Full sum (cursor_total), filtered read hitting row 5000 (sparse and dense), and LIMIT past row 5000 must fail under --verify-files.
+        for label, sql in [
+            (f"sum({col}) over-precision", f"SELECT sum({col}) FROM '{bad_dec_path}'"),
+            (f"sparse select hitting 5000 ({col})", f"SELECT sum({col}) FROM '{bad_dec_path}' WHERE id = 5000"),
+            (f"dense select hitting 5000 ({col})", f"SELECT sum({col}) FROM '{bad_dec_path}' WHERE f < 50"),
+            (f"LIMIT 5001 hitting 5000 ({col})", f"SELECT {col} FROM '{bad_dec_path}' LIMIT 5001"),
+        ]:
+            r = run_iceblood(tmp, ["--workers", "1", "--cache-memory", "0", "--verify-files"], sql)
+            if r.returncode == 0 or "digits" not in r.stderr.lower():
+                sys.exit(f"FAIL: expected TooManyDigits for {label}, rc={r.returncode}, stderr={r.stderr[-300:]!r}")
+        # Queries that never read row 5000 (sparse/dense filter excluding 5000, or LIMIT before batch of 5000) pass under --verify-files.
+        for label, sql in [
+            (f"sparse filter excluding 5000 ({col})", f"SELECT sum({col}) FROM '{bad_dec_path}' WHERE f = 1"),
+            (f"dense filter excluding 5000 ({col})", f"SELECT sum({col}) FROM '{bad_dec_path}' WHERE f > 0"),
+            (f"LIMIT 10 before 5000 ({col})", f"SELECT {col} FROM '{bad_dec_path}' LIMIT 10"),
+        ]:
+            r = run_iceblood(tmp, ["--workers", "1", "--cache-memory", "0", "--verify-files"], sql)
+            if r.returncode != 0:
+                sys.exit(f"FAIL: {label} failed unexpectedly: {r.stderr[-300:]}")
 
     # Register views in DuckDB and substitute file paths for iceblood (avoiding CREATE VIEW stdout lines).
     tables = {

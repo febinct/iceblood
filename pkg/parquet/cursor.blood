@@ -1123,7 +1123,7 @@ priv fn cursor_codes(mut c: ColumnCursor, file: Source, nn: u64) fails { Error }
 
 /// Decodes `nn` consecutive integers into `out`, sign-extending `INT32`.
 @overflow(wrap)
-priv fn cursor_ints(mut c: ColumnCursor, file: Source, nn: u64, mut out: [i64]) fails { Error } {
+priv fn cursor_ints(mut c: ColumnCursor, file: Source, nn: u64, mut out: [i64], check: bool = true) fails { Error } {
     c.over = false
     match c.mode {
         .Dict => {
@@ -1142,6 +1142,9 @@ priv fn cursor_ints(mut c: ColumnCursor, file: Source, nn: u64, mut out: [i64]) 
         .Delta => {
             let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
             delta_next(src, mut c.delta, nn, mut out[0..nn])?
+            if check && file.verify != .Never && c.digits > 0 && c.digits <= 18 {
+                check_digits(c.name, out[0..nn], c.digits)?
+            }
             if c.change != .None {
                 if c.change is .Scale(k) {
                     let high: Vec<i64> = []
@@ -1222,6 +1225,9 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out: 
             for i in 0..BATCH_WORDS { valid[i] = std.u64.MAX }
             nulls = true
         }
+        // When a filter selected a subset of a delta page without unit conversion, check only the
+        // selected rows so sparse (`pick_delta`), dense, and nullable batches agree.
+        let check_sel: bool = sel.len() >= BATCH_WORDS && c.mode == .Delta && c.change == .None && file.verify != .Never && c.digits > 0 && c.digits <= 18
         if cursor_pick(mut c, file, rows, sel, at, mut valid)? is .Some(m) {
             c.over = false
             // Null rows read as 0, and those not asked for as anything.
@@ -1232,13 +1238,15 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out: 
         } else if pick_delta(mut c, file, rows, sel, at, mut out)? {
             c.over = false
         } else if c.all_valid {
-            cursor_ints(mut c, file, rows, mut out[at..at + rows])?
+            cursor_ints(mut c, file, rows, mut out[at..at + rows], !check_sel)?
+            if check_sel { check_selected_digits(c.name, out, sel, at, rows, c.digits)? }
         } else {
             let nn: u64 = cursor_non_null(c, rows)
             let tmp: Vec<i64> = std.mem.take(mut c.dense)
-            cursor_ints(mut c, file, nn, mut tmp.slice_mut(0, nn))?
+            cursor_ints(mut c, file, nn, mut tmp.slice_mut(0, nn), !check_sel)?
             spread_i64(tmp[0..nn], c.sc.def_bits, c.page_row, rows, at, mut out, mut valid)
             c.dense = move tmp
+            if check_sel { check_selected_digits(c.name, out, sel, at, rows, c.digits)? }
         }
         cursor_advance(mut c, rows)
         at += rows
@@ -1302,6 +1310,9 @@ priv fn pick_delta(mut c: ColumnCursor, file: Source, rows: u64, sel: [u64], at:
         c.delta.mini_left -= take
         c.delta.left -= take
         done += take
+    }
+    if file.verify != .Never && c.digits > 0 && c.digits <= 18 {
+        check_selected_digits(c.name, out, sel, at, rows, c.digits)?
     }
     true
 }
