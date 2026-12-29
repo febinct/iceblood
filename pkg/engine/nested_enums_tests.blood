@@ -1,0 +1,158 @@
+namespace engine
+
+/// What is wrong with the last of `texts`, run against the lake at `dir`.
+priv fn complaint_in(texts: Vec<str>, dir: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, objstore.Host, std.sys.Env } fails { Error, objstore.StoreError } {
+    after(texts, false, dir) catch {
+        Error.Query { what, .. } => what.clone()
+        Error.Unsupported { what } | Error.Value { what } | Error.Disk { what } => what.clone()
+        e => fail e
+    }
+}
+
+test "nested enums keep type and declaration order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let m: str = "ENUM('b', 'a')"
+        assert after([
+            "create type m as enum ('b', 'a')",
+            "select typeof(['a'::m]), typeof({'k': 'a'::m}), typeof(map(['a'::m], [1])), typeof(('a'::m)::union(e m, i int))",
+        ])? == "ENUM('b', 'a')[],STRUCT(k ENUM('b', 'a')),MAP(ENUM('b', 'a'), INTEGER),UNION(e ENUM('b', 'a'), i INTEGER)"
+        // Declaration order ('b' < 'a'), not alphabetical order.
+        assert after([
+            "create type m as enum ('b', 'a')",
+            "select list_sort(['a'::m, 'b'::m, null]), list_reverse_sort(['a'::m, 'b'::m, null]), list_min(['a'::m, 'b'::m]), list_max(['a'::m, 'b'::m]), ['b'::m] < ['a'::m], {'k': 'b'::m} < {'k': 'a'::m}",
+        ])? == "[b, a, NULL],[a, b, NULL],b,a,true,true"
+        // Quotes and non-ASCII labels round-trip through nested types.
+        assert after([
+            "create type q as enum ('it''s', 'café', 'a, b')",
+            "select typeof(['café'::q, 'it''s'::q]), list_sort(['a, b'::q, 'café'::q, 'it''s'::q])",
+        ])? == "ENUM('it''s', 'café', 'a, b')[],['it\\'s', café, 'a, b']"
+        // Hashing a nested ENUM uses its 0-based place.
+        assert after([
+            "create type m as enum ('b', 'a')",
+            "select hash(['a'::m]) = hash([1::bigint]), hash({'k': 'b'::m}) = hash({'k': 0::bigint})",
+        ])? == "true,true"
+        // union_tag returns an ENUM of member names in declaration order.
+        assert after([
+            "select typeof(union_tag(union_value(z := 1)::union(z int, a varchar))), union_tag(union_value(z := 1)::union(z int, a varchar)) < union_tag(union_value(a := 'x')::union(z int, a varchar)), union_tag(null::union(z int, a varchar))",
+        ])? == "ENUM('z', 'a'),true,NULL"
+        assert after([
+            "select typeof(x), x from (values (['a'::$m]), (['b'::$m])) t(x) order by x",
+        ])? == "ENUM('b', 'a')[],[b];ENUM('b', 'a')[],[a]"
+    }
+}
+
+test "nested enums combine with other enums and text as varchar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        assert after([
+            "create type m as enum ('b', 'a')",
+            "create type n as enum ('c', 'a')",
+            "select typeof(['a'::m, 'b']), typeof(['a'::m, 'c']), typeof(['a'::m, 'a'::n]), typeof(coalesce(['a'::m], ['b'])), typeof(['a'::m] || ['c'])",
+        ])? == "VARCHAR[],VARCHAR[],VARCHAR[],VARCHAR[],VARCHAR[]"
+        assert after([
+            "create type m as enum ('b', 'a')",
+            "select ['a'::m] = ['a'], ['a'::m] < ['b'::m], ['a'::m] < ['b'], {'k': 'a'::m} = {'k': 'a'}",
+        ])? == "true,false,true,true"
+        assert after([
+            "create type m as enum ('b', 'a')",
+            "select typeof(['a'::m] || ['b'::m]), typeof(coalesce(['a'::m], ['b'::m])), list_contains(['a'::m], 'c'), list_position(['a'::m], 'c'), map_contains(map(['a'::m], [1]), 'c'), map_extract(map(['a'::m], [1]), 'c')",
+        ])? == "ENUM('b', 'a')[],ENUM('b', 'a')[],false,NULL,false,[]"
+    }
+}
+
+test "nested enum casts, json, variant, aggregates and lambdas" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        // Valid and invalid casts into nested ENUMs.
+        assert complaint(["select ['c']::ENUM('b', 'a')[]"])? != ""
+        assert complaint(["select {'k': 'c'}::STRUCT(k ENUM('b', 'a'))"])? != ""
+        assert complaint(["select map(['c'], [1])::MAP(ENUM('b', 'a'), INTEGER)"])? != ""
+        assert complaint(["select 'a'::UNION(e ENUM('b', 'a'), i INTEGER)"])? != ""
+        assert complaint(["select 'c'::UNION(e ENUM('b', 'a'), i INTEGER)"])? != ""
+        assert complaint(["select union_value(e := 'c')::UNION(e ENUM('b', 'a'), i INTEGER)"])? != ""
+        assert after([
+            "select union_value(e := 'a')::UNION(e ENUM('b', 'a'), i INTEGER), try_cast(['a', 'c'] as ENUM('b', 'a')[]), try_cast({'k': 'c'} as STRUCT(k ENUM('b', 'a')))",
+        ])? == "a,[a, NULL],{'k': NULL}"
+        // JSON and VARIANT see names, and JSON rejects non-string values for ENUMs.
+        assert after([
+            "create type m as enum ('b', 'a')",
+            "select to_json(['a'::m, null]), (['a'::m, 'b'::m])::json::m[], from_json('[1, \"1\"]', '[\"ENUM(''2'', ''1'')\"]'), ((['a'::m, 'b'::m])::variant)::m[], (({'k': 'a'::m, 'v': null::m})::variant)::struct(k m, v m)",
+        ])? == "[\"a\",null],[a, b],[NULL, 1],[a, b],{'k': a, 'v': NULL}"
+        assert complaint(["select '[1]'::json::ENUM('1', '2')[]"])? != ""
+        assert complaint(["select (['c']::variant)::ENUM('b', 'a')[]"])? != ""
+        // Aggregates, lambdas, UNNEST and list_resize preserve ENUM types.
+        assert after([
+            "create type m as enum ('b', 'a')",
+            "with t(i, e) as (values (1, 'a'::m), (2, 'b'::m), (3, 'b'::m)) select typeof(list(e order by i)), list(e order by i), typeof(histogram(e)), histogram(e), typeof(arg_max(e, i)), arg_max(e, i), typeof(median(e)), median(e), typeof(quantile_disc(e, 0.5)), quantile_disc(e, 0.5) from t",
+        ])? == "ENUM('b', 'a')[],[a, b, b],MAP(ENUM('b', 'a'), UBIGINT),{b=2, a=1},ENUM('b', 'a'),b,ENUM('b', 'a'),b,ENUM('b', 'a'),b"
+        assert after([
+            "create type m as enum ('b', 'a')",
+            "select typeof(list_transform(['a'::m, 'b'::m], lambda x: x)), list_filter(['a'::m, 'b'::m], lambda x: x < 'a'::m), typeof(list_resize(['b'::m], 3, 'a')), list_resize(['b'::m], 3, 'a')",
+        ])? == "ENUM('b', 'a')[],[b],ENUM('b', 'a')[],[b, a, a]"
+        assert complaint(["select list_resize(['b'::ENUM('b', 'a')], 3, 'c')"])? != ""
+        assert after([
+            "create type m as enum ('b', 'a')",
+            "select typeof(u), u from (select unnest(['a'::m, 'b'::m]) as u) order by u",
+        ])? == "ENUM('b', 'a'),b;ENUM('b', 'a'),a"
+    }
+}
+
+test "nested enums in tables, ddl, validation, foreign data and pruning" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        let m: str = "ENUM('c', 'b', 'a')"
+        assert after([
+            "create table t (id int, a $m[], s struct(k $m, v int), mp map($m, int), u union(e $m, n int))",
+            "insert into t values (1, ['a', 'b', null], {'k': 'a', 'v': 10}, map(['b'], [1]), ('b'::$m)::union(e $m, n int)), (2, ['c'], {'k': 'c', 'v': 20}, map(['a'], [2]), (7::int)::union(e $m, n int))",
+            "select id, typeof(a), typeof(s), typeof(mp), typeof(u), list_sort(a), union_tag(u) from t order by id",
+        ], false, dir)? == "1,ENUM('c', 'b', 'a')[],STRUCT(k ENUM('c', 'b', 'a'), v INTEGER),MAP(ENUM('c', 'b', 'a'), INTEGER),UNION(e ENUM('c', 'b', 'a'), n INTEGER),[b, a, NULL],e;2,ENUM('c', 'b', 'a')[],STRUCT(k ENUM('c', 'b', 'a'), v INTEGER),MAP(ENUM('c', 'b', 'a'), INTEGER),UNION(e ENUM('c', 'b', 'a'), n INTEGER),[c],n"
+        // Invalid INSERT, UPDATE and MERGE are rejected.
+        assert complaint_in(["insert into t values (9, ['bad'], {'k': 'a', 'v': 1}, map(['a'], [1]), (1::int)::union(e $m, n int))"], dir)? != ""
+        assert complaint_in(["update t set s = {'k': 'bad', 'v': 1} where id = 1"], dir)? != ""
+        assert complaint_in(["merge into t using (values (1, ['bad'])) src(id, a) on t.id = src.id when matched then update set a = src.a"], dir)? != ""
+        // Valid UPDATE, MERGE and ALTER COLUMN TYPE.
+        assert after([
+            "update t set a = ['c', 'a'] where id = 1",
+            "merge into t using (values (2, ['b'], {'k': 'b', 'v': 22})) src(id, a, s) on t.id = src.id when matched then update set a = src.a, s = src.s",
+            "alter table t alter column a type varchar[]",
+            "select typeof(a), a from t where id = 1",
+        ], false, dir)? == "VARCHAR[],[c, a]"
+        assert after([
+            "alter table t alter column a type $m[]",
+            "select typeof(a), list_sort(a) from t where id = 1",
+        ], false, dir)? == "ENUM('c', 'b', 'a')[],[c, a]"
+        // Narrowing ALTER TYPE rejects existing values outside the new ENUM.
+        assert complaint_in(["alter table t alter column a type ENUM('c')[]"], dir)? != ""
+        // CTAS preserves nested ENUMs.
+        assert after([
+            "create table t2 as select id, a, s from t",
+            "select typeof(a), typeof(s) from t2 order by id limit 1",
+        ], false, dir)? == "ENUM('c', 'b', 'a')[],STRUCT(k ENUM('c', 'b', 'a'), v INTEGER)"
+        // Old tables written as plain VARCHAR (no iceblood.type property) keep reading as VARCHAR.
+        assert after([
+            "create table old_t (a varchar[], s struct(k varchar, v int))",
+            "insert into old_t values (['x', 'y'], {'k': 'z', 'v': 1})",
+            "select typeof(a), typeof(s), a, s from old_t",
+        ], false, dir)? == "VARCHAR[],STRUCT(k VARCHAR, v INTEGER),[x, y],{'k': z, 'v': 1}"
+        // Foreign invalid values stored in a table fail on read when an ENUM part is declared, and COPY FROM rejects invalid values.
+        let pq: str = "${dir}/foreign_bad.parquet"
+        let dir2: str = new_dir()
+        assert after([
+            "copy (select ['bad'] as a) to '$pq' (format parquet)",
+            "create table t_in (a $m[])",
+            "create table foreign_ne (a varchar[])",
+            "insert into foreign_ne values (['bad'])",
+            "alter table foreign_ne set ('iceblood.type.2' = 'ENUM(''c'', ''b'', ''a'')')",
+        ], false, dir2)? == ""
+        assert complaint_in(["copy t_in from '$pq' (format parquet)"], dir2)? != ""
+        assert complaint_in(["select a from foreign_ne"], dir2)? != ""
+        // Pruning on a nested ENUM field skips files that cannot match.
+        let dir3: str = new_dir()
+        let ea: str = after([
+            "create table tp (id int, s struct(k $m, v int))",
+            "insert into tp select i, {'k': 'b', 'v': i} from range(100) r(i)",
+            "insert into tp select i, {'k': 'c', 'v': i} from range(100, 200) r(i)",
+            "insert into tp select i, {'k': 'a', 'v': i} from range(200, 300) r(i)",
+            "explain analyze select sum(s.v) from tp where s.k = 'a'",
+        ], false, dir3)?
+        assert ea.contains("1 of 3 files")
+    }
+}

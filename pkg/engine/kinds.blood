@@ -71,12 +71,13 @@ priv fn based(move e: exec.Ex) -> exec.Ex {
 }
 
 /// `e` as functions take it that know of no other whole numbers than BIGINT, no other doubles and no names.
-priv fn plain(b: Binder, e: exec.Ex) -> exec.Ex fails { exec.Error } {
+priv fn plain(mut b: Binder, e: exec.Ex) -> exec.Ex fails { exec.Error } {
     match e.typ {
         .Whole(_) | .Int => named(e.clone(), .Int),
         .Single | .TimestampS | .TimestampMs => based(e.clone()),
         .Vast | .Bignum => cast(e.clone(), .Double)?,
         .Enum(_) => enum_text(b, e),
+        .Nested(_) if has_enums(b, e.typ) => enums_as_text(mut b, e)?,
         .Collated(_) => uncollated(e),
         _ => unmarked(e.clone()),
     }
@@ -190,6 +191,10 @@ priv fn loses_zone(a: exec.Type, b: exec.Type) -> bool { a == .TimestampTz && b 
 priv fn column_beside(a: exec.Type, b: exec.Type) -> Option<exec.Type> {
     let zoned: bool = loses_zone(a, b) || a == .Time && b == .TimeTz || a == .TimeTz && b == .Time
     if !zoned && common_type(a, b) is .Some(t) { return .Some(t) }
+    if a != b && a != .Null && b != .Null {
+        if a is .Enum(_) { return column_beside(.Text, b) }
+        if b is .Enum(_) { return column_beside(a, .Text) }
+    }
     if a is .Nested(_) || b is .Nested(_) { return .None }
     .Some(if rank_of(a) < rank_of(b) { b } else { a })
 }
@@ -473,6 +478,20 @@ priv fn takes_kinds(name: str) -> bool {
         || name.starts_with("iceblood_")
 }
 
+/// Whether `name` operates on the structure of nested values and keeps ENUMs inside them.
+priv fn keeps_nested_enums(name: str, args: Vec<exec.Ex>) -> bool {
+    name is "list_sort" | "array_sort" | "list_reverse_sort" | "array_reverse_sort" | "list_grade_up" | "array_grade_up" | "grade_up"
+        | "list_distinct" | "array_distinct" | "list_unique" | "array_unique"
+        | "list_has_any" | "array_has_any" | "list_has_all" | "array_has_all" | "&&" | "list_intersect" | "array_intersect"
+        | "list_concat" | "list_cat" | "array_concat" | "array_cat" | "list_slice" | "array_slice" | "list_reverse" | "array_reverse"
+        | "flatten" | "list_zip" | "array_zip" | "unpivot_list" | "list_aggregate" | "list_aggr" | "aggregate" | "array_aggregate" | "array_aggr"
+        | "struct_extract" | "struct_extract_at" | "struct_concat" | "struct_keys" | "struct_values"
+        | "struct_contains" | "struct_has" | "struct_position" | "struct_indexof" | "remap_struct"
+        | "union_tag" | "union_extract" | "map_keys" | "map_values" | "map_entries" | "map_concat"
+        | "array_length" | "list_length" | "cardinality"
+        || (name is "repeat" | "len" | "length" | "char_length" | "character_length") && args.len() > 0 && args[0].typ is .Nested(_)
+}
+
 /// The type of what a function gives, where that isn't the one that computes it. `t` is the type of the first argument.
 priv fn result_kind(name: str, args: Vec<exec.Ex>) -> Option<exec.Type> {
     let t: exec.Type = if args.len() > 0 { args[0].typ } else { .Null }
@@ -660,6 +679,69 @@ priv fn enum_text(b: Binder, e: exec.Ex) -> exec.Ex {
     call_of(.Word(.NameAt), .Text, [joined_names(enum_names(b, e.typ)), e.clone()])
 }
 
+/// Whether `detail` is the SQL spelling of an ENUM in a [[tabular.Part]].
+priv fn is_enum_detail(detail: str) -> bool { detail.len() >= 6 && detail.starts_with("ENUM(") && detail.ends_with(")") }
+
+/// The member names written in `detail` (`ENUM('b', 'a')`), with doubled quotes unescaped.
+priv fn enum_names_of_detail(detail: str) -> Option<Vec<str>> {
+    if !is_enum_detail(detail) { return .None }
+    let inner: [u8] = std.bytes.of_str(detail[5..detail.len() - 1])
+    if inner.len() == 0 { return .Some([]) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < inner.len() {
+        while i < inner.len() && inner[i] == ' ' { i += 1 }
+        if i >= inner.len() || inner[i] != '\'' { return .None }
+        i += 1
+        let word: Vec<u8> = []
+        let closed: bool = false
+        while i < inner.len() {
+            if inner[i] == '\'' {
+                if i + 1 < inner.len() && inner[i + 1] == '\'' {
+                    word.push('\'')
+                    i += 2
+                    continue
+                }
+                i += 1
+                closed = true
+                break
+            }
+            word.push(inner[i])
+            i += 1
+        }
+        if !closed { return .None }
+        out.push(std.text.from_utf8_lossy(word))
+        while i < inner.len() && inner[i] == ' ' { i += 1 }
+        if i < inner.len() {
+            if inner[i] != ',' { return .None }
+            i += 1
+        }
+    }
+    .Some(move out)
+}
+
+/// Whether `t` is an ENUM or a nested type with an ENUM inside it.
+priv fn has_enums(b: Binder, t: exec.Type) -> bool {
+    if t is .Enum(_) { return true }
+    let .Nested(k) = t else { return false }
+    b.shapes[k.to_u64()].any(|p: tabular.Part| -> bool { p.form == .Value && is_enum_detail(p.detail) })
+}
+
+/// `e` with every ENUM (scalar or inside a nested value) turned into its text names.
+priv fn enums_as_text(mut b: Binder, e: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if e.typ is .Enum(_) { return enum_text(b, e) }
+    let .Nested(k) = e.typ else { return e.clone() }
+    let parts: Vec<tabular.Part> = b.shapes[k.to_u64()].clone()
+    let any: bool = false
+    for i in 0..parts.len() {
+        if parts[i].form != .Value || !is_enum_detail(parts[i].detail) { continue }
+        parts[i].typ = .Text
+        parts[i].detail = ""
+        any = true
+    }
+    if any { become(mut b, e, parts)? } else { e.clone() }
+}
+
 /// The text `e` as the ENUM `t`.
 priv fn enum_of(b: Binder, e: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
     let names: Vec<str> = enum_names(b, t)
@@ -775,7 +857,7 @@ priv fn told_inside(mut b: Binder, x: exec.Ex, given: Vec<tabular.Part>) -> Opti
     let parts: Vec<tabular.Part> = given.clone()
     let any: bool = false
     for i in 0..parts.len() {
-        if !(part_kind(parts[i]) is .Some(t) && is_told(b, t)) || parts[i].form != .Value { continue }
+        if parts[i].form != .Value || !(part_kind_in(mut b, parts[i]) is .Some(t) && is_told(b, t)) { continue }
         parts[i].typ = .Text
         parts[i].detail = ""
         any = true
@@ -821,6 +903,15 @@ priv fn logical_type(t: tabular.Type) -> Option<exec.Type> {
     }
 }
 
+/// The type of a value that a part of a list, a map or a struct is, including ENUMs.
+priv fn part_kind_in(mut b: Binder, p: tabular.Part) -> Option<exec.Type> {
+    if is_enum_detail(p.detail) {
+        let .Some(names) = enum_names_of_detail(p.detail) else { return .None }
+        return (try enum_type(mut b, names, names.len() == 0)).ok()
+    }
+    part_kind(p)
+}
+
 /// The type of a value that a part of a list, a map or a struct is.
 priv fn part_kind(p: tabular.Part) -> Option<exec.Type> { if p.detail.len() > 0 && kind_named(p.detail) is .Some(t) { .Some(t) } else { logical_type(p.typ) } }
 
@@ -834,8 +925,11 @@ priv fn kind_named(name: str) -> Option<exec.Type> {
 /// What the part of a list is called whose values are of type `t`, if not by what it is stored as.
 priv fn part_detail(t: exec.Type) -> str { if t is .Collated(bits) { exec.collated_detail(bits) } else if (is_kind(t) || t == .Bit) && !(t is .Enum(_)) { t.name() } else { "" } }
 
+/// Like [[part_detail]], also naming ENUMs from `b`.
+priv fn part_detail_of(b: Binder, t: exec.Type) -> str { if t is .Enum(_) { type_text(b, t) } else { part_detail(t) } }
+
 /// Whether a value of type `f` has to be worked out to be one of type `t`, both as they are inside a list.
-priv fn needs_care(f: exec.Type, t: exec.Type) -> bool { f != t && f != .Null && (is_kind(f) || is_kind(t) || f == .Bit || t == .Bit || f == .Text && t == .Interval) && !is_free(f, t) }
+priv fn needs_care(f: exec.Type, t: exec.Type) -> bool { f != t && f != .Null && (f is .Enum(_) || t is .Enum(_) || (is_kind(f) || is_kind(t) || f == .Bit || t == .Bit || f == .Text && t == .Interval) && !is_free(f, t)) }
 
 // ---- Text and JSON ----
 
@@ -852,12 +946,28 @@ priv fn read_first(t: exec.Type) -> exec.Type {
 }
 
 /// The same for what is inside `parts`. JSON is read into whole numbers of up to 32 bits directly (`json`), text into 64 bits first.
-/// What becomes another whole number or an INTERVAL stays JSON, where `true` and `2.5` differ from the texts of them. Keys of maps are texts.
+/// What becomes another whole number, an INTERVAL or an ENUM stays JSON, where `true`, `1` and `2.5` differ from the texts of them. Keys of maps are texts.
 priv fn read_first_parts(parts: Vec<tabular.Part>, json: bool) -> Vec<tabular.Part> {
     let out: Vec<tabular.Part> = parts.clone()
     let keys: Vec<u64> = [i + 1 for i in 0..parts.len() if parts[i].form == .Map]
+    let union_members: Vec<u64> = []
+    if !json {
+        for i in 0..parts.len() {
+            if tabular.is_union(parts, i) { for k in tabular.parts_of(parts, i)[1..] { union_members.push(k) } }
+        }
+    }
     for i in 0..out.len() {
         if out[i].form != .Value || out[i].typ.is_rich() { continue }
+        if is_enum_detail(out[i].detail) {
+            if json && !keys.contains(i) {
+                out[i].typ = .Json
+                out[i].detail = ""
+            } else if json || !union_members.contains(i) {
+                out[i].typ = .Text
+                out[i].detail = ""
+            }
+            continue
+        }
         let .Some(t) = part_kind(out[i]) else { continue }
         if json && t is .Whole(_) | .Vast | .Interval && read_first(t) == .Text && !keys.contains(i) {
             out[i].typ = .Json
@@ -912,6 +1022,7 @@ priv fn json_became(mut b: Binder, e: exec.Ex, t: exec.Type, parts: Vec<tabular.
     let made: exec.Ex = if told { exec.Ex.null(t) } else if parts.len() > 0 { become(mut b, taken, parts)? } else { cast_any(mut b, taken, t)? }
     for (holds, value) in marks { made = choose([holds.clone(), value.clone(), move made])? }
     if more.len() == 0 && t == .Interval { made = in_sql(mut b, ["j", "made"], [e.clone(), move made], "case when json_type(j) in ('DOUBLE', 'BIGINT', 'UBIGINT', 'HUGEINT') then error('a number in JSON can''t become an INTERVAL')::interval else made end")? }
+    if more.len() == 0 && t is .Enum(_) { made = in_sql(mut b, ["j", "made"], [e.clone(), move made], "case when j is null or json_type(j) in ('VARCHAR', 'NULL') then made else error('only JSON text can become an ENUM')::${type_text(b, t)} end")? }
     if mild { tried(made, taken) } else { move made }
 }
 
@@ -925,7 +1036,7 @@ priv fn after_aggregate(kind: exec.AggKind, t: exec.Type, e: exec.Ex) -> exec.Ex
 }
 
 /// The type of aggregate `kind` over values of type `t`, and `arg` as the type that it is worked out from.
-priv fn aggregate_kind(b: Binder, kind: exec.AggKind, arg: exec.Ex) -> (exec.Ex, Option<exec.Type>) fails { exec.Error } {
+priv fn aggregate_kind(mut b: Binder, kind: exec.AggKind, arg: exec.Ex) -> (exec.Ex, Option<exec.Type>) fails { exec.Error } {
     let t: exec.Type = arg.typ
     match kind {
         .Count | .AboutDistinct => (enum_text(b, arg), .None),
@@ -936,13 +1047,13 @@ priv fn aggregate_kind(b: Binder, kind: exec.AggKind, arg: exec.Ex) -> (exec.Ex,
         .BitAnd | .BitOr | .BitXor if t == .Vast => (vast_bits(arg), .Some(.Whole(.I128))),
         .BitAnd | .BitOr | .BitXor if t.is_whole() => (unmarked(arg.clone()), .Some(t)),
         .Sum if t == .Bool => (cast(arg.clone(), .Int)?, .Some(.Whole(.I128))),
-        .Sum if t.is_whole() => (plain(b, arg)?, .Some(.Whole(.I128))),
+        .Sum if t.is_whole() => (plain(mut b, arg)?, .Some(.Whole(.I128))),
         // That of the times in UTC.
         .Avg if t == .TimeTz => (made(moment(.ZonedClock, .Time, [made(moment(.ZonedAs, t, [arg.clone(), exec.Ex.int(0)]))])), .None),
         .Avg if t == .TimeNs => (moment(.Same, .Time, [arg.clone()]), .Some(t)),
         // The estimate goes to the nearest value of the argument's type, which for these has more than 64 bits.
         .Near(_) if t is .Whole(.I128 | .U64) => (named(arg.clone(), t.kept()), .Some(.Whole(.I128))),
-        .Near(_) => (plain(b, arg)?, if t.is_whole() || t.is_real() { .Some(t) } else { .None }),
-        _ => (plain(b, arg)?, .None),
+        .Near(_) => (plain(mut b, arg)?, if t.is_whole() || t.is_real() { .Some(t) } else { .None }),
+        _ => (plain(mut b, arg)?, .None),
     }
 }

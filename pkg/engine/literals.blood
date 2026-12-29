@@ -20,8 +20,8 @@ priv fn stored_type(t: exec.Type) -> tabular.Type fails { exec.Error } {
         .Uuid => .Uuid,
         .Json => .Json,
         .Interval => .Interval,
-        .Enum(_) | .Collated(_) => .Text,
-        .Whole(_) | .Vast | .Bignum | .Single | .TimestampS | .TimestampMs | .TimeNs | .TimeTz => stored_type(t.kept())?,
+        .Collated(_) => .Text,
+        .Enum(_) | .Whole(_) | .Vast | .Bignum | .Single | .TimestampS | .TimestampMs | .TimeNs | .TimeTz => stored_type(t.kept())?,
         .Nested(_) => fail unsupported("a list of ${t.name()}"),
     }
 }
@@ -29,7 +29,7 @@ priv fn stored_type(t: exec.Type) -> tabular.Type fails { exec.Error } {
 /// The parts of type `t`.
 priv fn parts_for(b: Binder, t: exec.Type) -> Vec<tabular.Part> fails { exec.Error } {
     if t is .Nested(k) { return b.shapes[k.to_u64()].clone() }
-    [tabular.Part { form: .Value, typ: stored_type(t)?, detail: part_detail(t) }]
+    [tabular.Part { form: .Value, typ: stored_type(t)?, detail: part_detail_of(b, t) }]
 }
 
 /// The type whose parts are `parts`.
@@ -56,6 +56,16 @@ priv fn merged(x: Vec<tabular.Part>, y: Vec<tabular.Part>, loose: bool = false) 
     if x[0].form != y[0].form { return .None }
     if x[0].form == .Value {
         if x[0].typ.is_rich() || y[0].typ.is_rich() { return .Some([geo_merged(x[0], y[0])?]) }
+        let (xe, ye): (bool, bool) = (is_enum_detail(x[0].detail), is_enum_detail(y[0].detail))
+        if xe && ye {
+            return .Some([if x[0].detail == y[0].detail { x[0].clone() } else { tabular.Part { form: .Value, typ: .Text } }])
+        }
+        if xe || ye {
+            let other: exec.Type = part_kind(if xe { y[0] } else { x[0] })?
+            let both: exec.Type = if loose { column_beside(.Text, other)? } else if other is .Text | .Collated(_) { .Text } else { return .None }
+            let made: Option<tabular.Type> = (try stored_type(both)).ok()
+            return .Some([tabular.Part { form: .Value, typ: made?, detail: part_detail(both) }])
+        }
         let (s, t): (exec.Type, exec.Type) = (part_kind(x[0])?, part_kind(y[0])?)
         // Of two collations the right one's is taken, as in DuckDB.
         let both: exec.Type = if s is .Collated(_) && t is .Collated(_) { stronger(s, t) ?? t } else if loose { column_beside(s, t)? } else { common_type(s, t)? }
@@ -115,6 +125,7 @@ priv fn part_can_become(x: [tabular.Part], i: u64, y: [tabular.Part], j: u64) ->
         return true
     }
     if x[i].typ == y[j].typ && x[i].detail == y[j].detail { return true }
+    if is_enum_detail(x[i].detail) || is_enum_detail(y[j].detail) { return false }
     if x[i].typ.is_rich() || y[j].typ.is_rich() {
         return if is_geo(x[i]) && is_geo(y[j]) { geo_merged(x[i], y[j]) is .Some(_) }
             else if is_geo(x[i]) { y[j].typ is .Text | .Binary }
@@ -172,7 +183,7 @@ priv fn become(mut b: Binder, e: exec.Ex, parts: Vec<tabular.Part>) -> exec.Ex f
         if e.op == .Null { return exec.Ex.null(t) }
         return map_of_struct(mut b, e, mine, parts, t)?
     }
-    if parts[0].form == .Struct && mine[0].form == .Struct && (filled || cares(mine, 0, parts, 0, b.zone.len() > 0)) && (!tabular.is_union(parts, 0) || same_members(mine, parts)) { return fields_as(mut b, e, mine, parts, t)? }
+    if parts[0].form == .Struct && mine[0].form == .Struct && (filled || cares(mine, 0, parts, 0, b.zone.len() > 0)) && (tabular.is_union(parts, 0) == tabular.is_union(mine, 0)) { return fields_as(mut b, e, mine, parts, t)? }
     if parts[0].form == .List && mine[0].form == .List && tabular.is_union(parts, 1) && !tabular.is_union(mine, 1) && !(mine[1].form == .Value && mine[1].typ == .Other) { return each_as(mut b, e, part_told(parts, 1))? }
     // A row as it was written changes value by value, so that comparisons with it are still seen for what they are.
     if e.op == .Pack && tabular.is_tuple(mine, 0) && tabular.is_tuple(parts, 0) && tabular.parts_of(parts, 0).len() == e.args.len() {
@@ -193,7 +204,7 @@ priv fn become(mut b: Binder, e: exec.Ex, parts: Vec<tabular.Part>) -> exec.Ex f
     // What can't be rewritten in place is cast value by value.
     if parts[0].form == .List && mine[0].form == .List { return each_as(mut b, e, part_told(parts, 1))? }
     if parts[0].form == .Map && mine[0].form == .Map { return entries_as(mut b, e, parts)? }
-    if parts[0].form == .Struct && mine[0].form == .Struct && !tabular.is_union(parts, 0) { return fields_as(mut b, e, mine, parts, t)? }
+    if parts[0].form == .Struct && mine[0].form == .Struct && tabular.is_union(parts, 0) == tabular.is_union(mine, 0) { return fields_as(mut b, e, mine, parts, t)? }
     fail wrong("${type_text(b, e.typ)} can't become ${type_text(b, t)}")
 }
 
@@ -234,12 +245,15 @@ priv fn cares(x: [tabular.Part], i: u64, y: [tabular.Part], j: u64, zone: bool) 
     if zone && x[i].form == .Value && x[i].typ != .Unknown && (x[i].typ is .TimestampTz | .TimestampTzNs) != (y[j].typ is .TimestampTz | .TimestampTzNs) { return true }
     if zone && x[i].form == .Value && part_kind(y[j]) == .Some(.TimeTz) && x[i].typ != .Unknown && part_kind(x[i]) != .Some(.TimeTz) { return true }
     // A variant tells what kind of moment it holds only as it is read.
-    if x[i].form == .Value && x[i].typ == .Variant && part_type_of(y[j]) is .Some(t) && (lacks_variant(t) || t is .TimestampS | .TimestampMs || zone && exec_casts(t)) { return true }
+    if x[i].form == .Value && x[i].typ == .Variant && (is_enum_detail(y[j].detail) || part_type_of(y[j]) is .Some(t) && (lacks_variant(t) || t is .TimestampS | .TimestampMs || zone && exec_casts(t))) { return true }
     // Its moments become what the session's clocks show.
     if y[j].form == .Value && y[j].typ == .Variant && y[j].detail == ON_CLOCKS_HERE { return x[i].form == .Value && x[i].typ == .Variant && x[i].detail.len() == 0 }
     // A variant holds these as text.
-    if y[j].form == .Value && y[j].typ == .Variant && part_type_of(x[i]) is .Some(s) && lacks_variant(s) { return true }
-    if x[i].form == .Value { return if part_kind(x[i]) is .Some(f) { if part_kind(y[j]) is .Some(t) { needs_care(f, t) } else { false } } else { false } }
+    if y[j].form == .Value && y[j].typ == .Variant && (is_enum_detail(x[i].detail) || part_type_of(x[i]) is .Some(s) && lacks_variant(s)) { return true }
+    if x[i].form == .Value {
+        if is_enum_detail(x[i].detail) || is_enum_detail(y[j].detail) { return x[i].typ != .Other && x[i].detail != y[j].detail }
+        return if part_kind(x[i]) is .Some(f) { if part_kind(y[j]) is .Some(t) { needs_care(f, t) } else { false } } else { false }
+    }
     let (ours, theirs): (Vec<u64>, Vec<u64>) = (tabular.parts_of(x, i), tabular.parts_of(y, j))
     let from: Vec<Option<u64>> = if x[i].form == .Struct { exec.fields_from(x, i, y, j) ?? [] } else { [.Some(k) for k in 0..theirs.len()] }
     for k in 0..from.len() { if from[k] is .Some(f) && f < ours.len() && cares(x, ours[f], y, theirs[k], zone) { return true } }
@@ -290,8 +304,22 @@ priv fn fields_as(mut b: Binder, e: exec.Ex, mine: Vec<tabular.Part>, parts: Vec
     let .Some(from) = exec.fields_from(mine, 0, parts, 0) else { fail wrong("${type_text(b, e.typ)} can't become ${type_text(b, t)}") }
     let (o, xs) = once([e.clone()])
     let all: Vec<exec.Ex> = []
+    let remap_tag: bool = tabular.is_union(parts, 0) && !same_members(mine, parts)
     for k in 0..theirs.len() {
         let want: Vec<tabular.Part> = part_told(parts, theirs[k])
+        if k == 0 && remap_tag {
+            let old_tag: exec.Ex = call_of(.FieldOf, .Int, [xs[0].clone(), exec.Ex.int(0)])
+            let cases: Vec<exec.Ex> = []
+            for m in 1..theirs.len() {
+                if from[m] is .Some(f) {
+                    cases.push(compare(.Eq, old_tag.clone(), exec.Ex.int(f.to_i64() - 1))?)
+                    cases.push(exec.Ex.int(m.to_i64() - 1))
+                }
+            }
+            cases.push(exec.Ex.null(.Int))
+            all.push(choose(move cases)?)
+            continue
+        }
         let one: exec.Ex = if from[k] is .Some(f) { call_of(.FieldOf, part_type(mut b, mine, ours[f]), [xs[0].clone(), exec.Ex.int(f.to_i64())]) } else if of_id_in(b.lacking, parts[theirs[k]].id) is .Some(preset) { bind_expr(mut b, preset)? } else { exec.Ex.null(.Null) }
         let made: exec.Ex = become(mut b, one, want)?
         // What is nothing but null still has a type here.
@@ -340,11 +368,12 @@ priv fn widened(x: [tabular.Part], y: [tabular.Part]) -> Option<Vec<tabular.Part
 priv fn alike(mut b: Binder, es: Vec<exec.Ex>, what: str, loose: bool = false) -> (Vec<exec.Ex>, Vec<tabular.Part>) fails { exec.Error } {
     let all: Vec<tabular.Part> = parts_for(b, .Null)?
     let quoted: Option<exec.Type> = .None
+    let raised: bool = false
     let numbers: Vec<exec.Ex> = []
     for e in es {
         // ERROR gives a value of any type.
         if e.op is .Call(.Word(.Raise | .RaiseOverflow)) && e.typ == .Text {
-            if quoted is .None { quoted = .Some(.Text) }
+            raised = true
             continue
         }
         if e.op == .Const && (e.typ == .Text || e.typ is .Collated(bits) && bits & exec.BY_DEFAULT != 0) {
@@ -359,11 +388,12 @@ priv fn alike(mut b: Binder, es: Vec<exec.Ex>, what: str, loose: bool = false) -
         all = m
     }
     for e in numbers {
-        let t: exec.Type = if all[0].form == .Value { part_kind(all[0]) ?? .Null } else { .Null }
-        let .Some(m) = merged(all, parts_for(b, if t.is_number() { number_with(e, exec.Ex.null(t), false) } else { e.typ })?) else { fail wrong("$what has both ${exec.part_name(all, 0)} and ${type_text(b, e.typ)}") }
+        let t: exec.Type = if all[0].form == .Value { part_kind_in(mut b, all[0]) ?? .Null } else { .Null }
+        let .Some(m) = merged(all, parts_for(b, if t.is_number() { number_with(e, exec.Ex.null(t), false) } else { e.typ })?, loose) else { fail wrong("$what has both ${exec.part_name(all, 0)} and ${type_text(b, e.typ)}") }
         all = m
     }
-    if quoted is .Some(t) && all[0].form == .Value && all[0].typ == .Other { all = parts_for(b, t)? }
+    if quoted is .Some(t) && all[0].form == .Value && (all[0].typ == .Other || is_enum_detail(all[0].detail)) { all = parts_for(b, t)? }
+    else if raised && all[0].form == .Value && all[0].typ == .Other { all = parts_for(b, .Text)? }
     let out: Vec<exec.Ex> = []
     for e in es { out.push(become(mut b, e, all)?) }
     (move out, move all)
