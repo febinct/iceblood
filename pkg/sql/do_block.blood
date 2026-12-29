@@ -1,0 +1,1034 @@
+/// PL/pgSQL `DO` block AST and parser.
+namespace sql
+
+/// A parsed `DO [LANGUAGE plpgsql] <body> [LANGUAGE plpgsql]` statement.
+pub struct DoBlock {
+    pub block: PlBlock,
+    /// True if any block anywhere inside the body has an `EXCEPTION` clause.
+    pub has_exception: bool,
+    /// Byte offset of `DO` in the sent SQL text.
+    pub at: u64,
+}
+
+/// `[<<label>>] [DECLARE decls] BEGIN body [EXCEPTION WHEN OTHERS THEN handler] END [label]`
+pub struct PlBlock {
+    pub label: str = "",
+    pub decls: Vec<PlDecl> = [],
+    pub body: Vec<PlStmt> = [],
+    pub has_handler: bool = false,
+    pub handler: Vec<PlStmt> = [],
+    pub at: u64,
+}
+
+/// Variable declaration in `DECLARE`.
+pub struct PlDecl {
+    pub name: str,
+    pub is_record: bool = false,
+    pub is_constant: bool = false,
+    pub not_null: bool = false,
+    /// Absent when `is_record == true`.
+    pub typ: Option<TypeName> = .None,
+    pub initial: Option<Expr> = .None,
+    pub at: u64,
+}
+
+/// Assignment target (`x` or `r.field`).
+pub struct PlTarget {
+    pub name: str,
+    pub field: str = "",
+    pub at: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RaiseLevel {
+    Debug
+    Log
+    Info
+    Notice
+    Warning
+    Exception
+}
+
+/// A PL/pgSQL statement inside a `DO` block.
+pub enum PlStmt {
+    Block { block: PlBlock }
+    Null { at: u64 }
+    Return { at: u64 }
+    Assign { target: PlTarget, value: Expr, at: u64 }
+    If {
+        branches: Vec<(Expr, Vec<PlStmt>)>,
+        otherwise: Vec<PlStmt>,
+        at: u64,
+    }
+    Loop { label: str, body: Vec<PlStmt>, at: u64 }
+    While { label: str, cond: Expr, body: Vec<PlStmt>, at: u64 }
+    ForInt {
+        label: str,
+        var: str,
+        reverse: bool,
+        lower: Expr,
+        upper: Expr,
+        step: Option<Expr>,
+        body: Vec<PlStmt>,
+        at: u64,
+    }
+    ForQuery {
+        label: str,
+        targets: Vec<PlTarget>,
+        query: Query,
+        query_text: str,
+        body: Vec<PlStmt>,
+        at: u64,
+    }
+    ForExecute {
+        label: str,
+        targets: Vec<PlTarget>,
+        expr: Expr,
+        using: Vec<Expr>,
+        body: Vec<PlStmt>,
+        at: u64,
+    }
+    Exit { label: str, when: Option<Expr>, at: u64 }
+    Continue { label: str, when: Option<Expr>, at: u64 }
+    Perform { query: Query, query_text: str, at: u64 }
+    SelectInto { query: Query, query_text: str, targets: Vec<PlTarget>, strict: bool, at: u64 }
+    DmlInto { stmt: Statement, stmt_text: str, targets: Vec<PlTarget>, strict: bool, at: u64 }
+    Execute {
+        expr: Expr,
+        targets: Vec<PlTarget>,
+        strict: bool,
+        using: Vec<Expr>,
+        at: u64,
+    }
+    Raise {
+        level: RaiseLevel,
+        format: Option<str>,
+        args: Vec<Expr>,
+        at: u64,
+    }
+    GetDiagnostics { target: PlTarget, at: u64 }
+    Sql { stmt: Statement, stmt_text: str, at: u64 }
+}
+
+/// Enclosing block or loop frame tracked during parsing for EXIT/CONTINUE validation.
+priv struct PlScope {
+    priv label: str,
+    priv is_loop: bool,
+}
+
+/// Maps byte offsets in the unescaped DO body string back to exact byte offsets in the outer sent SQL text.
+priv struct OffsetMap {
+    /// For dollar-quoted bodies: direct start offset (`offsets` is empty).
+    priv base: u64,
+    /// For single-quoted bodies: per-byte offset table in the outer SQL text.
+    priv offsets: Vec<u64>,
+}
+
+priv fn OffsetMap.at(m: OffsetMap, k: u64) -> u64 {
+    if m.offsets.len() == 0 { return m.base + k }
+    if m.offsets.len() == 0 { return m.base }
+    let idx: u64 = std.num.min(k, m.offsets.len() - 1)
+    m.offsets[idx]
+}
+
+/// Builds an [[OffsetMap]] for a `.Text` token starting at `tok_at` in `outer_text`.
+priv fn make_offset_map(outer_text: str, tok_at: u64, body_len: u64) -> OffsetMap {
+    let b: [u8] = outer_text
+    if tok_at < b.len() && b[tok_at] == '$' {
+        if dollar_tag(b, tok_at) is .Some(body_start) {
+            return OffsetMap { base: body_start, offsets: [] }
+        }
+    }
+    // Single-quoted (possibly E'...' or N'...' or adjacent lines): map unescaped byte index to outer offset.
+    let offsets: Vec<u64> = []
+    let i: u64 = tok_at
+    let escaped_str: bool = false
+    if i + 1 < b.len() && (b[i] | 32) is 'e' | 'n' && b[i + 1] == '\'' {
+        escaped_str = (b[i] | 32) == 'e'
+        i += 2
+    } else if i < b.len() && b[i] == '\'' {
+        i += 1
+    }
+    while offsets.len() < body_len && i < b.len() {
+        let cur: u64 = i
+        if escaped_str && b[i] == '\\' && i + 1 < b.len() {
+            i += 2
+            offsets.push(cur)
+        } else if b[i] == '\'' {
+            if i + 1 < b.len() && b[i + 1] == '\'' {
+                i += 2
+                offsets.push(cur)
+            } else {
+                // End of literal chunk; advance over whitespace/comments to a possible continued line literal.
+                i += 1
+                while i < b.len() && b[i] != '\'' { i += 1 }
+                if i < b.len() && b[i] == '\'' { i += 1 }
+            }
+        } else {
+            i += 1
+            offsets.push(cur)
+        }
+    }
+    if offsets.len() == 0 { offsets.push(tok_at) }
+    OffsetMap { base: tok_at, offsets: move offsets }
+}
+
+/// Parses `DO [LANGUAGE plpgsql] <body> [LANGUAGE plpgsql]` from `p`, positioned at `DO`.
+pub fn Parser.do_block(mut p: Parser) -> Statement fails { SyntaxError } {
+    let do_at: u64 = p.tokens[p.i].at
+    p.i += 1
+    let lang_seen: bool = false
+    if p.take_word("language") {
+        p.expect_plpgsql_language()?
+        lang_seen = true
+    }
+    if p.tokens[p.i].kind != .Text { fail p.unexpected("a DO block body string (such as $$ ... $$)") }
+    let body_tok: Token = p.tokens[p.i].clone()
+    p.i += 1
+    if p.take_word("language") {
+        if lang_seen { fail SyntaxError { at: p.tokens[p.i - 1].at, what: "LANGUAGE specified more than once in DO block" } }
+        p.expect_plpgsql_language()?
+    }
+    let omap: OffsetMap = make_offset_map(p.text, body_tok.at, body_tok.text.len())
+    let (block, has_exc): (PlBlock, bool) = parse_do_body(body_tok.text, move omap)?
+    Statement.DoBlock { block: DoBlock { block: move block, has_exception: has_exc, at: do_at } }
+}
+
+priv fn Parser.expect_plpgsql_language(mut p: Parser) fails { SyntaxError } {
+    let t: Token = p.tokens[p.i].clone()
+    let lang: str = match t.kind {
+        .Word | .Quoted | .Text => std.text.lower(t.text),
+        _ => fail p.unexpected("a language name"),
+    }
+    p.i += 1
+    if lang != "plpgsql" {
+        fail SyntaxError { at: t.at, what: "unsupported language \"$lang\" in DO block: only plpgsql is supported" }
+    }
+}
+
+/// Parser state for a PL/pgSQL DO block body.
+priv struct PlParser {
+    priv p: Parser,
+    priv omap: OffsetMap,
+    priv scopes: Vec<PlScope> = [],
+    priv var_frames: Vec<Vec<str>> = [["found"]],
+    priv in_handler: bool = false,
+    priv has_exception: bool = false,
+}
+
+priv fn PlParser.visible_vars(pl: PlParser) -> Vec<str> {
+    let out: Vec<str> = []
+    for frame in pl.var_frames {
+        for v in frame { out.push(v.clone()) }
+    }
+    out
+}
+
+priv fn PlParser.fail_at(pl: PlParser, body_at: u64, what: str) -> SyntaxError {
+    SyntaxError { at: pl.omap.at(body_at), what: what.clone() }
+}
+
+priv fn PlParser.map_err(pl: PlParser, e: SyntaxError) -> SyntaxError {
+    SyntaxError { at: pl.omap.at(e.at), what: e.what.clone() }
+}
+
+priv fn PlParser.cur_at(pl: PlParser) -> u64 { pl.omap.at(pl.p.tokens[pl.p.i].at) }
+
+priv fn PlParser.enter(mut pl: PlParser) fails { SyntaxError } {
+    pl.p.enter() catch { e => fail pl.map_err(e) }
+}
+
+priv fn PlParser.leave(mut pl: PlParser) {
+    if pl.p.depth > 0 { pl.p.depth -= 1 }
+}
+
+priv fn parse_do_body(body: str, move omap: OffsetMap) -> (PlBlock, bool) fails { SyntaxError } {
+    let ts: Vec<Token> = tokens(body) catch { e => fail SyntaxError { at: omap.at(e.at), what: e.what } }
+    let pl = PlParser {
+        p: Parser { text: body.clone(), tokens: move ts, i: 0, depth: 0 },
+        omap: move omap,
+    }
+    let blk: PlBlock = pl.parse_block(true)?
+    // Optional trailing semicolon(s) on the outermost block.
+    while pl.p.take_symbol(";") {}
+    if pl.p.tokens[pl.p.i].kind != .End {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "found `${pl.p.tokens[pl.p.i].text}` after END of DO block")
+    }
+    (move blk, pl.has_exception)
+}
+
+/// Parses an optional `<<label>>`.
+priv fn PlParser.opt_label(mut pl: PlParser) -> str fails { SyntaxError } {
+    if !pl.p.is_symbol("<<") { return "" }
+    let at: u64 = pl.p.tokens[pl.p.i].at
+    pl.p.i += 1
+    let lbl: str = pl.pl_ident("a label")?
+    if !pl.p.take_symbol(">>") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected `>>` to close label") }
+    if lbl.len() == 0 { fail pl.fail_at(at, "label can't be empty") }
+    lbl
+}
+
+priv fn PlParser.pl_ident(mut pl: PlParser, what: str) -> str fails { SyntaxError } {
+    let t: view Token = pl.p.tokens[pl.p.i]
+    if !(t.kind is .Word | .Quoted) { fail pl.fail_at(t.at, "expected $what") }
+    pl.p.i += 1
+    t.text.clone()
+}
+
+/// Parses `[<<label>>] [DECLARE ...] BEGIN ... [EXCEPTION WHEN OTHERS THEN ...] END [label]`.
+priv fn PlParser.parse_block(mut pl: PlParser, outer: bool, given_label: str = "") -> PlBlock fails { SyntaxError } {
+    pl.enter()?
+    defer pl.leave()
+    let at: u64 = pl.cur_at()
+    let label: str = if given_label.len() > 0 { given_label.clone() } else { pl.opt_label()? }
+    pl.var_frames.push([])
+    defer { let _ = pl.var_frames.try_pop() }
+    let decls: Vec<PlDecl> = []
+    if pl.p.take_word("declare") {
+        while !pl.p.is_word("begin") && pl.p.tokens[pl.p.i].kind != .End {
+            if pl.p.take_symbol(";") { continue }
+            let d: PlDecl = pl.parse_decl(decls)?
+            let top: u64 = pl.var_frames.len() - 1
+            pl.var_frames[top].push(d.name.clone())
+            decls.push(move d)
+        }
+    }
+    if !pl.p.take_word("begin") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected BEGIN in DO block")
+    }
+    if pl.p.is_symbol(";") || pl.p.is_word("transaction") || pl.p.is_word("work") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "transactions cannot be started or ended inside DO blocks")
+    }
+    pl.scopes.push(PlScope { label: label.clone(), is_loop: false })
+    let body: Vec<PlStmt> = pl.parse_stmts(false, false)?
+    let has_handler: bool = false
+    let handler: Vec<PlStmt> = []
+    if pl.p.take_word("exception") {
+        has_handler = true
+        pl.has_exception = true
+        let saw_when: bool = false
+        while pl.p.take_word("when") {
+            let cond_at: u64 = pl.p.tokens[pl.p.i].at
+            if saw_when {
+                fail pl.fail_at(cond_at, "only a single WHEN OTHERS clause is supported in EXCEPTION")
+            }
+            if !pl.p.take_word("others") {
+                let got: str = pl.p.tokens[pl.p.i].text.clone()
+                fail pl.fail_at(cond_at, "unsupported EXCEPTION condition `$got`: only WHEN OTHERS is supported")
+            }
+            if !pl.p.take_word("then") {
+                fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected THEN after WHEN OTHERS")
+            }
+            saw_when = true
+            let was_in: bool = pl.in_handler
+            pl.in_handler = true
+            pl.var_frames.push(["sqlerrm"])
+            handler = pl.parse_stmts(false, true)?
+            let _ = pl.var_frames.try_pop()
+            pl.in_handler = was_in
+        }
+        if !saw_when {
+            fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected WHEN OTHERS THEN after EXCEPTION")
+        }
+    }
+    let _ = pl.scopes.try_pop()
+    if !pl.p.take_word("end") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected END to close BEGIN block")
+    }
+    // Optional matching end label (must not be a keyword like IF/LOOP/CASE).
+    if pl.p.tokens[pl.p.i].kind is .Word | .Quoted {
+        let end_at: u64 = pl.p.tokens[pl.p.i].at
+        let end_lbl: str = pl.pl_ident("block label")?
+        if label.len() == 0 {
+            fail pl.fail_at(end_at, "END label \"$end_lbl\" specified for unlabeled block")
+        }
+        if !std.text.eq_ignore_ascii_case(label, end_lbl) {
+            fail pl.fail_at(end_at, "END label \"$end_lbl\" does not match block label \"$label\"")
+        }
+    }
+    if !outer {
+        if !pl.p.take_symbol(";") {
+            fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected `;` after END")
+        }
+    }
+    PlBlock { label: move label, decls: move decls, body: move body, has_handler: has_handler, handler: move handler, at: at }
+}
+
+/// Parses one `DECLARE` variable declaration.
+priv fn PlParser.parse_decl(mut pl: PlParser, existing: Vec<PlDecl>) -> PlDecl fails { SyntaxError } {
+    let decl_at: u64 = pl.cur_at()
+    let name_at: u64 = pl.p.tokens[pl.p.i].at
+    let name: str = pl.pl_ident("a variable name")?
+    for d in existing {
+        if std.text.eq_ignore_ascii_case(d.name, name) {
+            fail pl.fail_at(name_at, "duplicate variable declaration \"$name\"")
+        }
+    }
+    if pl.p.is_word("alias") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "ALIAS declarations are not supported in DO blocks")
+    }
+    if pl.p.is_word("cursor") || pl.p.is_word("refcursor") || (pl.p.is_word("scroll") && pl.p.word_at(1, "cursor")) || (pl.p.is_word("no") && pl.p.word_at(1, "scroll") && pl.p.word_at(2, "cursor")) {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "cursors are not supported in DO blocks")
+    }
+    if pl.p.take_word("record") {
+        if !pl.p.take_symbol(";") {
+            fail pl.fail_at(pl.p.tokens[pl.p.i].at, "RECORD declarations cannot have constraints or initializers; expected `;`")
+        }
+        return PlDecl { name: move name, is_record: true, at: decl_at }
+    }
+    let is_constant: bool = pl.p.take_word("constant")
+    if pl.p.is_word("record") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "RECORD variables cannot be CONSTANT")
+    }
+    if pl.p.is_word("cursor") || pl.p.is_word("refcursor") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "cursors are not supported in DO blocks")
+    }
+    let typ: TypeName = pl.p.type_name() catch { e => fail pl.map_err(e) }
+    if pl.p.is_symbol("%") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "%TYPE and %ROWTYPE are not supported in DO blocks")
+    }
+    let not_null: bool = false
+    if pl.p.is_word("not") && pl.p.word_at(1, "null") {
+        pl.p.i += 2
+        not_null = true
+    }
+    let initial: Option<Expr> = .None
+    if pl.take_assign_op() || pl.p.take_word("default") {
+        let e: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+        initial = .Some(rewrite_pl_expr(e))
+    }
+    if is_constant && initial is .None {
+        fail pl.fail_at(name_at, "CONSTANT variable \"$name\" must have an initial value")
+    }
+    if !pl.p.take_symbol(";") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected `;` after declaration of \"$name\"")
+    }
+    PlDecl { name: move name, is_record: false, is_constant: is_constant, not_null: not_null, typ: .Some(move typ), initial: move initial, at: decl_at }
+}
+
+priv fn PlParser.take_assign_op(mut pl: PlParser) -> bool {
+    if pl.p.is_symbol(":") && pl.p.symbol_at(1, "=") {
+        pl.p.i += 2
+        return true
+    }
+    pl.p.take_symbol("=")
+}
+
+/// Parses a sequence of PL/pgSQL statements until a block/branch terminator (`END`, `EXCEPTION`, `ELSE`, `ELSIF`, `ELSEIF`, `WHEN`).
+priv fn PlParser.parse_stmts(mut pl: PlParser, in_if: bool, in_when: bool) -> Vec<PlStmt> fails { SyntaxError } {
+    let out: Vec<PlStmt> = []
+    loop {
+        while pl.p.take_symbol(";") {}
+        let t: view Token = pl.p.tokens[pl.p.i]
+        if t.kind == .End { break }
+        if t.kind == .Word {
+            if t.text == "end" { break }
+            if !in_if && !in_when && t.text == "exception" { break }
+            if in_if && t.text is "else" | "elsif" | "elseif" { break }
+            if in_when && t.text == "when" { break }
+        }
+        out.push(pl.parse_stmt()?)
+    }
+    out
+}
+
+/// Parses a single PL/pgSQL statement.
+priv fn PlParser.parse_stmt(mut pl: PlParser) -> PlStmt fails { SyntaxError } {
+    pl.enter()?
+    defer pl.leave()
+    let at: u64 = pl.cur_at()
+
+    // Labeled block or loop (`<<label>> ...`)
+    if pl.p.is_symbol("<<") {
+        let lbl: str = pl.opt_label()?
+        if pl.p.is_word("declare") || pl.p.is_word("begin") {
+            return .Block { block: pl.parse_block(false, lbl)? }
+        }
+        if pl.p.is_word("loop") { return pl.parse_loop(lbl, at)? }
+        if pl.p.is_word("while") { return pl.parse_while(lbl, at)? }
+        if pl.p.is_word("for") { return pl.parse_for(lbl, at)? }
+        if pl.p.is_word("foreach") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "FOREACH is not supported in DO blocks") }
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected DECLARE, BEGIN, LOOP, WHILE, or FOR after label <<$lbl>>")
+    }
+
+    // Nested block (`DECLARE ... BEGIN ... END;` or `BEGIN ... END;`)
+    if pl.p.is_word("declare") {
+        return .Block { block: pl.parse_block(false)? }
+    }
+    if pl.p.is_word("begin") {
+        if pl.p.symbol_at(1, ";") || pl.p.word_at(1, "transaction") || pl.p.word_at(1, "work") || pl.p.word_at(1, "isolation") || pl.p.word_at(1, "read") {
+            fail pl.fail_at(pl.p.tokens[pl.p.i].at, "transactions cannot be started or ended inside DO blocks")
+        }
+        return .Block { block: pl.parse_block(false)? }
+    }
+
+    // Unquoted keywords that introduce PL/pgSQL control flow or unsupported PL constructs
+    if pl.p.tokens[pl.p.i].kind == .Word {
+        let w: str = pl.p.tokens[pl.p.i].text.clone()
+        match w {
+            "null" => {
+                pl.p.i += 1
+                pl.expect_semi("NULL")?
+                return .Null { at: at }
+            }
+            "return" => {
+                let rat: u64 = pl.p.tokens[pl.p.i].at
+                pl.p.i += 1
+                if pl.p.is_word("next") { fail pl.fail_at(rat, "RETURN NEXT is not supported in DO blocks") }
+                if pl.p.is_word("query") { fail pl.fail_at(rat, "RETURN QUERY is not supported in DO blocks") }
+                if !pl.p.take_symbol(";") {
+                    fail pl.fail_at(rat, "RETURN cannot have a parameter in a DO block; use `RETURN;`")
+                }
+                return .Return { at: at }
+            }
+            "if" => return pl.parse_if(at)?,
+            "loop" => return pl.parse_loop("", at)?,
+            "while" => return pl.parse_while("", at)?,
+            "for" => return pl.parse_for("", at)?,
+            "exit" => return pl.parse_exit_or_continue(true, at)?,
+            "continue" => return pl.parse_exit_or_continue(false, at)?,
+            "perform" => return pl.parse_perform(at)?,
+            "execute" => return pl.parse_execute(at)?,
+            "raise" => return pl.parse_raise(at)?,
+            "get" => return pl.parse_get_diagnostics(at)?,
+            // Unsupported PL/pgSQL constructs refused at parse time with clear messages
+            "case" => fail pl.fail_at(pl.p.tokens[pl.p.i].at, "CASE statements are not supported in DO blocks"),
+            "assert" => fail pl.fail_at(pl.p.tokens[pl.p.i].at, "ASSERT is not supported in DO blocks"),
+            "foreach" => fail pl.fail_at(pl.p.tokens[pl.p.i].at, "FOREACH is not supported in DO blocks"),
+            "open" | "fetch" | "move" | "close" => fail pl.fail_at(pl.p.tokens[pl.p.i].at, "cursors ($w) are not supported in DO blocks"),
+            // Forbidden statements inside DO blocks
+            "do" => fail pl.fail_at(pl.p.tokens[pl.p.i].at, "nested DO blocks are not supported"),
+            "commit" | "rollback" | "abort" | "savepoint" | "release" => fail pl.fail_at(pl.p.tokens[pl.p.i].at, "transactions cannot be started or ended inside DO blocks"),
+            "start" if pl.p.word_at(1, "transaction") => fail pl.fail_at(pl.p.tokens[pl.p.i].at, "transactions cannot be started or ended inside DO blocks"),
+            "attach" | "detach" | "use" => fail pl.fail_at(pl.p.tokens[pl.p.i].at, "ATTACH, DETACH, and USE are not allowed inside DO blocks"),
+            "install" | "load" => fail pl.fail_at(pl.p.tokens[pl.p.i].at, "INSTALL and LOAD are not allowed inside DO blocks"),
+            _ => {}
+        }
+    }
+
+    // Variable assignment: `x := expr;` / `x = expr;` / `r.f := expr;` / `r.f = expr;`
+    if pl.at_assignment() {
+        return pl.parse_assignment(at)?
+    }
+
+    // Otherwise: an embedded SQL statement (SELECT INTO, DML, DDL, SET, etc.) terminated by `;`
+    pl.parse_embedded_sql(at)?
+}
+
+priv fn PlParser.expect_semi(mut pl: PlParser, after: str) fails { SyntaxError } {
+    if !pl.p.take_symbol(";") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected `;` after $after")
+    }
+}
+
+/// Whether current position starts `ident [ . ident ] ( := | = )` (not a SQL statement starter).
+priv fn PlParser.at_assignment(pl: PlParser) -> bool {
+    let t0: view Token = pl.p.tokens[pl.p.i]
+    if !(t0.kind is .Word | .Quoted) { return false }
+    let next: u64 = 1
+    if pl.p.symbol_at(1, ".") && pl.p.i + 2 < pl.p.tokens.len() && pl.p.tokens[pl.p.i + 2].kind is .Word | .Quoted {
+        next = 3
+    }
+    (pl.p.symbol_at(next, ":") && pl.p.symbol_at(next + 1, "=")) || pl.p.symbol_at(next, "=")
+}
+
+priv fn PlParser.parse_target(mut pl: PlParser) -> PlTarget fails { SyntaxError } {
+    let at: u64 = pl.cur_at()
+    let name: str = pl.pl_ident("a variable name")?
+    let field: str = ""
+    if pl.p.take_symbol(".") {
+        field = pl.pl_ident("a field name")?
+    }
+    PlTarget { name: move name, field: move field, at: at }
+}
+
+priv fn PlParser.parse_targets(mut pl: PlParser) -> Vec<PlTarget> fails { SyntaxError } {
+    let out: Vec<PlTarget> = [pl.parse_target()?]
+    while pl.p.take_symbol(",") {
+        out.push(pl.parse_target()?)
+    }
+    out
+}
+
+priv fn PlParser.parse_assignment(mut pl: PlParser, at: u64) -> PlStmt fails { SyntaxError } {
+    let target: PlTarget = pl.parse_target()?
+    if !pl.take_assign_op() { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected `:=` or `=`") }
+    let val: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+    pl.expect_semi("assignment")?
+    .Assign { target: move target, value: rewrite_pl_expr(val), at: at }
+}
+
+priv fn PlParser.parse_if(mut pl: PlParser, at: u64) -> PlStmt fails { SyntaxError } {
+    pl.p.i += 1
+    let branches: Vec<(Expr, Vec<PlStmt>)> = []
+    let cond: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+    if !pl.p.take_word("then") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected THEN after IF condition") }
+    let then_body: Vec<PlStmt> = pl.parse_stmts(true, false)?
+    branches.push((rewrite_pl_expr(cond), move then_body))
+    while pl.p.take_word("elsif") || pl.p.take_word("elseif") {
+        let econd: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+        if !pl.p.take_word("then") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected THEN after ELSIF condition") }
+        let ebody: Vec<PlStmt> = pl.parse_stmts(true, false)?
+        branches.push((rewrite_pl_expr(econd), move ebody))
+    }
+    let otherwise: Vec<PlStmt> = if pl.p.take_word("else") { pl.parse_stmts(true, false)? } else { [] }
+    if !pl.p.take_word("end") || !pl.p.take_word("if") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected END IF")
+    }
+    pl.expect_semi("END IF")?
+    .If { branches: move branches, otherwise: move otherwise, at: at }
+}
+
+priv fn PlParser.expect_end_loop(mut pl: PlParser, label: str) fails { SyntaxError } {
+    if !pl.p.take_word("end") || !pl.p.take_word("loop") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected END LOOP")
+    }
+    if pl.p.tokens[pl.p.i].kind is .Word | .Quoted {
+        let end_at: u64 = pl.p.tokens[pl.p.i].at
+        let end_lbl: str = pl.pl_ident("loop label")?
+        if label.len() == 0 {
+            fail pl.fail_at(end_at, "END LOOP label \"$end_lbl\" specified for unlabeled loop")
+        }
+        if !std.text.eq_ignore_ascii_case(label, end_lbl) {
+            fail pl.fail_at(end_at, "END LOOP label \"$end_lbl\" does not match loop label \"$label\"")
+        }
+    }
+    pl.expect_semi("END LOOP")?
+}
+
+priv fn PlParser.parse_loop(mut pl: PlParser, label: str, at: u64) -> PlStmt fails { SyntaxError } {
+    pl.p.i += 1
+    pl.scopes.push(PlScope { label: label.clone(), is_loop: true })
+    let body: Vec<PlStmt> = pl.parse_stmts(false, false)?
+    let _ = pl.scopes.try_pop()
+    pl.expect_end_loop(label)?
+    .Loop { label: label.clone(), body: move body, at: at }
+}
+
+priv fn PlParser.parse_while(mut pl: PlParser, label: str, at: u64) -> PlStmt fails { SyntaxError } {
+    pl.p.i += 1
+    let cond: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+    if !pl.p.take_word("loop") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected LOOP after WHILE condition") }
+    pl.scopes.push(PlScope { label: label.clone(), is_loop: true })
+    let body: Vec<PlStmt> = pl.parse_stmts(false, false)?
+    let _ = pl.scopes.try_pop()
+    pl.expect_end_loop(label)?
+    .While { label: label.clone(), cond: rewrite_pl_expr(cond), body: move body, at: at }
+}
+
+/// Whether top-level `..` appears before `LOOP` starting at token index `from`.
+priv fn has_range_before_loop(tokens: [Token], from: u64) -> bool {
+    let depth: u64 = 0
+    let k: u64 = from
+    while k < tokens.len() {
+        let t: view Token = tokens[k]
+        if t.kind == .End { return false }
+        if t.kind == .Symbol {
+            if t.text == "(" { depth += 1 }
+            else if t.text == ")" && depth > 0 { depth -= 1 }
+            else if t.text == ".." && depth == 0 { return true }
+            else if t.text == ";" && depth == 0 { return false }
+        } else if t.kind == .Word && t.text == "loop" && depth == 0 {
+            return false
+        }
+        k += 1
+    }
+    false
+}
+
+/// Finds the token index of top-level `LOOP` starting at `from`.
+priv fn find_loop_token(tokens: [Token], from: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let k: u64 = from
+    while k < tokens.len() {
+        let t: view Token = tokens[k]
+        if t.kind == .End { return .None }
+        if t.kind == .Symbol {
+            if t.text == "(" { depth += 1 }
+            else if t.text == ")" && depth > 0 { depth -= 1 }
+            else if t.text == ";" && depth == 0 { return .None }
+        } else if t.kind == .Word && t.text == "loop" && depth == 0 {
+            return .Some(k)
+        }
+        k += 1
+    }
+    .None
+}
+
+priv fn PlParser.parse_for(mut pl: PlParser, label: str, at: u64) -> PlStmt fails { SyntaxError } {
+    pl.p.i += 1
+    let targets: Vec<PlTarget> = pl.parse_targets()?
+    if !pl.p.take_word("in") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected IN in FOR loop") }
+
+    // Form 1: `FOR target[, ...] IN EXECUTE expr [USING expr, ...] LOOP`
+    if pl.p.take_word("execute") {
+        if pl.p.is_word("immediate") {
+            fail pl.fail_at(pl.p.tokens[pl.p.i].at, "EXECUTE IMMEDIATE is not allowed inside DO blocks; use EXECUTE instead")
+        }
+        let expr: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+        let using: Vec<Expr> = []
+        if pl.p.take_word("using") {
+            loop {
+                let u: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+                using.push(rewrite_pl_expr(u))
+                if !pl.p.take_symbol(",") { break }
+            }
+        }
+        if !pl.p.take_word("loop") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected LOOP after FOR ... IN EXECUTE") }
+        pl.scopes.push(PlScope { label: label.clone(), is_loop: true })
+        let pushed_var: bool = targets.len() == 1 && targets[0].field.len() == 0
+        if pushed_var { pl.var_frames.push([targets[0].name.clone()]) }
+        let body: Vec<PlStmt> = pl.parse_stmts(false, false)?
+        if pushed_var { let _ = pl.var_frames.try_pop() }
+        let _ = pl.scopes.try_pop()
+        pl.expect_end_loop(label)?
+        return .ForExecute { label: label.clone(), targets: move targets, expr: rewrite_pl_expr(expr), using: move using, body: move body, at: at }
+    }
+
+    // Form 2: `FOR i IN [REVERSE] lower .. upper [BY step] LOOP`
+    if pl.p.is_word("reverse") || has_range_before_loop(pl.p.tokens, pl.p.i) {
+        if targets.len() != 1 || targets[0].field.len() > 0 {
+            fail pl.fail_at(pl.p.tokens[pl.p.i].at, "integer FOR loop takes a single variable name")
+        }
+        let reverse: bool = pl.p.take_word("reverse")
+        let lower: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+        if !pl.p.take_symbol("..") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected `..` in integer FOR loop") }
+        let upper: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+        let step: Option<Expr> = if pl.p.take_word("by") {
+            .Some(rewrite_pl_expr(pl.p.expr() catch { e => fail pl.map_err(e) }))
+        } else { .None }
+        if !pl.p.take_word("loop") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected LOOP after integer FOR range") }
+        pl.scopes.push(PlScope { label: label.clone(), is_loop: true })
+        pl.var_frames.push([targets[0].name.clone()])
+        let body: Vec<PlStmt> = pl.parse_stmts(false, false)?
+        let _ = pl.var_frames.try_pop()
+        let _ = pl.scopes.try_pop()
+        pl.expect_end_loop(label)?
+        return .ForInt { label: label.clone(), var: targets[0].name.clone(), reverse: reverse, lower: rewrite_pl_expr(lower), upper: rewrite_pl_expr(upper), step: move step, body: move body, at: at }
+    }
+
+    // Form 3: `FOR target[, ...] IN query LOOP`
+    let q_start_tok: u64 = pl.p.i
+    let .Some(loop_tok) = find_loop_token(pl.p.tokens, q_start_tok) else {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected LOOP after FOR query")
+    }
+    let q_from: u64 = pl.p.tokens[q_start_tok].at
+    let q_to: u64 = pl.p.tokens[loop_tok].at
+    let q_text: str = pl.p.text[q_from..q_to].trim().clone()
+    let query: Query = parse(q_text) catch { e => fail pl.fail_at(q_from + e.at, e.what) }
+    pl.p.i = loop_tok + 1
+    pl.scopes.push(PlScope { label: label.clone(), is_loop: true })
+    let pushed_qvar: bool = targets.len() == 1 && targets[0].field.len() == 0
+    if pushed_qvar { pl.var_frames.push([targets[0].name.clone()]) }
+    let body: Vec<PlStmt> = pl.parse_stmts(false, false)?
+    if pushed_qvar { let _ = pl.var_frames.try_pop() }
+    let _ = pl.scopes.try_pop()
+    pl.expect_end_loop(label)?
+    .ForQuery { label: label.clone(), targets: move targets, query: move query, query_text: move q_text, body: move body, at: at }
+}
+
+priv fn PlParser.parse_exit_or_continue(mut pl: PlParser, is_exit: bool, at: u64) -> PlStmt fails { SyntaxError } {
+    let kw: str = if is_exit { "EXIT" } else { "CONTINUE" }
+    let kw_at: u64 = pl.p.tokens[pl.p.i].at
+    pl.p.i += 1
+    let label: str = ""
+    if (pl.p.tokens[pl.p.i].kind is .Word | .Quoted) && !pl.p.is_word("when") {
+        label = pl.pl_ident("label")?
+    }
+    // Validate label/loop enclosure at parse time.
+    if label.len() == 0 {
+        if !pl.scopes.any(|s: PlScope| -> bool { s.is_loop }) {
+            fail pl.fail_at(kw_at, "$kw cannot be used outside a loop")
+        }
+    } else {
+        let found: bool = pl.scopes.any(|s: PlScope| -> bool {
+            std.text.eq_ignore_ascii_case(s.label, label) && (is_exit || s.is_loop)
+        })
+        if !found {
+            fail pl.fail_at(kw_at, if is_exit { "there is no label \"$label\" attached to any block or loop enclosing this statement" } else { "there is no loop with label \"$label\" enclosing this statement" })
+        }
+    }
+    let when: Option<Expr> = if pl.p.take_word("when") {
+        .Some(rewrite_pl_expr(pl.p.expr() catch { e => fail pl.map_err(e) }))
+    } else { .None }
+    pl.expect_semi(kw)?
+    if is_exit { .Exit { label: move label, when: move when, at: at } }
+    else { .Continue { label: move label, when: move when, at: at } }
+}
+
+/// Scans to the next top-level `;`, returning its token index.
+priv fn PlParser.find_semi(pl: PlParser, from: u64) -> u64 fails { SyntaxError } {
+    let depth: u64 = 0
+    let k: u64 = from
+    while k < pl.p.tokens.len() {
+        let t: view Token = pl.p.tokens[k]
+        if t.kind == .End { fail pl.fail_at(t.at, "expected `;` at end of statement in DO block") }
+        if t.kind == .Symbol {
+            if t.text == "(" { depth += 1 }
+            else if t.text == ")" && depth > 0 { depth -= 1 }
+            else if t.text == ";" && depth == 0 { return k }
+        }
+        k += 1
+    }
+    fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected `;` at end of statement in DO block")
+}
+
+priv fn PlParser.parse_perform(mut pl: PlParser, at: u64) -> PlStmt fails { SyntaxError } {
+    let p_at: u64 = pl.p.tokens[pl.p.i].at
+    pl.p.i += 1
+    let semi: u64 = pl.find_semi(pl.p.i)?
+    if semi == pl.p.i { fail pl.fail_at(p_at, "expected an expression or query after PERFORM") }
+    let from: u64 = pl.p.tokens[pl.p.i].at
+    let to: u64 = pl.p.tokens[semi].at
+    let rest: str = pl.p.text[from..to].trim().clone()
+    let q_text: str = "SELECT $rest"
+    let query: Query = parse(q_text) catch { e => {
+        let adj: u64 = if e.at >= 7 { e.at - 7 } else { 0 }
+        fail pl.fail_at(from + adj, e.what)
+    } }
+    pl.p.i = semi + 1
+    .Perform { query: move query, query_text: move q_text, at: at }
+}
+
+priv fn PlParser.parse_execute(mut pl: PlParser, at: u64) -> PlStmt fails { SyntaxError } {
+    pl.p.i += 1
+    if pl.p.is_word("immediate") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "EXECUTE IMMEDIATE is not allowed inside DO blocks; use EXECUTE instead")
+    }
+    let expr: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+    let targets: Vec<PlTarget> = []
+    let strict: bool = false
+    let using: Vec<Expr> = []
+    let saw_into: bool = false
+    let saw_using: bool = false
+    loop {
+        if pl.p.take_word("into") {
+            if saw_into { fail pl.fail_at(pl.p.tokens[pl.p.i - 1].at, "INTO specified more than once in EXECUTE") }
+            saw_into = true
+            strict = pl.p.take_word("strict")
+            targets = pl.parse_targets()?
+        } else if pl.p.take_word("using") {
+            if saw_using { fail pl.fail_at(pl.p.tokens[pl.p.i - 1].at, "USING specified more than once in EXECUTE") }
+            saw_using = true
+            loop {
+                let u: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+                using.push(rewrite_pl_expr(u))
+                if !pl.p.take_symbol(",") { break }
+            }
+        } else {
+            break
+        }
+    }
+    pl.expect_semi("EXECUTE")?
+    .Execute { expr: rewrite_pl_expr(expr), targets: move targets, strict: strict, using: move using, at: at }
+}
+
+priv fn PlParser.parse_raise(mut pl: PlParser, at: u64) -> PlStmt fails { SyntaxError } {
+    let rat: u64 = pl.p.tokens[pl.p.i].at
+    pl.p.i += 1
+    // Bare `RAISE;` rethrows inside an EXCEPTION handler.
+    if pl.p.take_symbol(";") {
+        if !pl.in_handler {
+            fail pl.fail_at(rat, "RAISE without parameters cannot be used outside an exception handler")
+        }
+        return .Raise { level: .Exception, format: .None, args: [], at: at }
+    }
+    let level: RaiseLevel = .Exception
+    if pl.p.tokens[pl.p.i].kind == .Word {
+        match pl.p.tokens[pl.p.i].text {
+            "debug" => { level = .Debug; pl.p.i += 1 }
+            "log" => { level = .Log; pl.p.i += 1 }
+            "info" => { level = .Info; pl.p.i += 1 }
+            "notice" => { level = .Notice; pl.p.i += 1 }
+            "warning" => { level = .Warning; pl.p.i += 1 }
+            "exception" => { level = .Exception; pl.p.i += 1 }
+            _ => {}
+        }
+    }
+    if pl.p.tokens[pl.p.i].kind != .Text {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "RAISE requires a message format string literal")
+    }
+    let fmt: str = pl.p.tokens[pl.p.i].text.clone()
+    pl.p.i += 1
+    let args: Vec<Expr> = []
+    while pl.p.take_symbol(",") {
+        let a: Expr = pl.p.expr() catch { e => fail pl.map_err(e) }
+        args.push(rewrite_pl_expr(a))
+    }
+    if pl.p.is_word("using") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "RAISE ... USING options are not supported in DO blocks")
+    }
+    pl.expect_semi("RAISE")?
+    .Raise { level: level, format: .Some(move fmt), args: move args, at: at }
+}
+
+priv fn PlParser.parse_get_diagnostics(mut pl: PlParser, at: u64) -> PlStmt fails { SyntaxError } {
+    pl.p.i += 1
+    if pl.p.is_word("current") { pl.p.i += 1 }
+    if !pl.p.take_word("diagnostics") {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected DIAGNOSTICS after GET")
+    }
+    let target: PlTarget = pl.parse_target()?
+    if !pl.take_assign_op() {
+        fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected `=` or `:=` in GET DIAGNOSTICS")
+    }
+    let item_at: u64 = pl.p.tokens[pl.p.i].at
+    if !pl.p.take_word("row_count") {
+        let got: str = pl.p.tokens[pl.p.i].text.clone()
+        fail pl.fail_at(item_at, "unsupported GET DIAGNOSTICS item `$got`: only ROW_COUNT is supported")
+    }
+    pl.expect_semi("GET DIAGNOSTICS")?
+    .GetDiagnostics { target: move target, at: at }
+}
+
+/// Parses an embedded SQL statement up to `;`, supporting `SELECT ... INTO [STRICT]` and `DML ... RETURNING ... INTO [STRICT]`,
+/// rejecting plain `SELECT` without `INTO` and forbidden statements (`BEGIN`/`COMMIT`/`ROLLBACK`, `DO`, `EXECUTE IMMEDIATE`, `ATTACH`/`DETACH`/`USE`/`CREATE SECRET`).
+priv fn PlParser.parse_embedded_sql(mut pl: PlParser, at: u64) -> PlStmt fails { SyntaxError } {
+    let start_tok: u64 = pl.p.i
+    let semi: u64 = pl.find_semi(start_tok)?
+    let from: u64 = pl.p.tokens[start_tok].at
+    let to: u64 = pl.p.tokens[semi].at
+
+    // Check for `CREATE [OR REPLACE] [TEMPORARY] SECRET` / `DROP [TEMPORARY] SECRET` before delegating.
+    if pl.p.is_word("create") || pl.p.is_word("drop") {
+        for k in start_tok..std.num.min(semi, start_tok + 5) {
+            if pl.p.tokens[k].kind == .Word && pl.p.tokens[k].text == "secret" {
+                fail pl.fail_at(pl.p.tokens[start_tok].at, "CREATE SECRET and DROP SECRET are not allowed inside DO blocks")
+            }
+        }
+    }
+
+    // Check if this statement is a SELECT/WITH-SELECT with `INTO [STRICT] targets` or a DML with `RETURNING ... INTO [STRICT] targets`.
+    let into_opt: Option<(u64, u64, Vec<PlTarget>, bool, bool)> = pl.find_and_parse_into(start_tok, semi)?
+    if into_opt is .Some((into_tok, after_tok, targets, strict, is_dml)) {
+        let before: view str = pl.p.text[from..pl.p.tokens[into_tok].at]
+        let after: view str = pl.p.text[pl.p.tokens[after_tok].at..to]
+        let clean: str = "$before $after".trim().clone()
+        pl.p.i = semi + 1
+        if !is_dml {
+            let query: Query = parse(clean) catch { e => fail pl.fail_at(from + std.num.min(e.at, to - from), e.what) }
+            return .SelectInto { query: move query, query_text: move clean, targets: move targets, strict: strict, at: at }
+        }
+        let (stmt, _): (Statement, u64) = parse_statement_with_pl_vars(clean, pl.visible_vars()) catch { e => fail pl.fail_at(from + std.num.min(e.at, to - from), e.what) }
+        pl.check_inner_statement(stmt, from)?
+        return .DmlInto { stmt: move stmt, stmt_text: move clean, targets: move targets, strict: strict, at: at }
+    }
+
+    let raw: str = pl.p.text[from..to].trim().clone()
+    let (stmt, _): (Statement, u64) = parse_statement_with_pl_vars(raw, pl.visible_vars()) catch { e => fail pl.fail_at(from + e.at, e.what) }
+    pl.check_inner_statement(stmt, from)?
+    if stmt is .Query { .. } {
+        fail pl.fail_at(from, "query has no destination for result data: use SELECT ... INTO or PERFORM")
+    }
+    pl.p.i = semi + 1
+    .Sql { stmt: move stmt, stmt_text: move raw, at: at }
+}
+
+/// Checks that an embedded SQL statement is allowed inside a DO block.
+priv fn PlParser.check_inner_statement(pl: PlParser, s: Statement, body_at: u64) fails { SyntaxError } {
+    match s {
+        .Begin { .. } | .Commit | .Rollback => fail pl.fail_at(body_at, "transactions cannot be started or ended inside DO blocks"),
+        .DoBlock { .. } => fail pl.fail_at(body_at, "nested DO blocks are not supported"),
+        .ExecuteImmediate { .. } => fail pl.fail_at(body_at, "EXECUTE IMMEDIATE is not allowed inside DO blocks; use EXECUTE instead"),
+        .AttachMemory { .. } => fail pl.fail_at(body_at, "ATTACH is not allowed inside DO blocks"),
+        .DynamicName { of, .. } | .Explain { of, .. } | .Change { of, .. } => pl.check_inner_statement(of, body_at)?,
+        .Stepped { steps, of } => {
+            for x in steps { pl.check_inner_statement(x.of, body_at)? }
+            pl.check_inner_statement(of, body_at)?
+        }
+        _ => {}
+    }
+}
+
+/// Scans tokens `start_tok..semi` at paren/CASE depth 0 for a PL/pgSQL `INTO [STRICT] target[, ...]` clause
+/// in a `SELECT` (possibly after `WITH`) or after `RETURNING` in a DML statement.
+/// Returns `.Some((into_tok, after_tok, targets, strict, is_dml))` if found.
+priv fn PlParser.find_and_parse_into(mut pl: PlParser, start_tok: u64, semi: u64) -> Option<(u64, u64, Vec<PlTarget>, bool, bool)> fails { SyntaxError } {
+    let first: str = if pl.p.tokens[start_tok].kind == .Word { pl.p.tokens[start_tok].text.clone() } else { "" }
+    // Determine whether this starts with a query (`SELECT`, `WITH ... SELECT`) or DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`/`WITH ... DML`).
+    let depth: u64 = 0
+    let case_depth: u64 = 0
+    let saw_select: bool = first == "select"
+    let saw_dml: bool = first is "insert" | "update" | "delete" | "merge"
+    let saw_returning: bool = false
+    let k: u64 = start_tok
+    let into_tok: Option<u64> = .None
+    while k < semi {
+        let t: view Token = pl.p.tokens[k]
+        if t.kind == .Symbol {
+            if t.text == "(" { depth += 1 }
+            else if t.text == ")" && depth > 0 { depth -= 1 }
+        } else if t.kind == .Word && depth == 0 {
+            if t.text == "case" { case_depth += 1 }
+            else if t.text == "end" && case_depth > 0 { case_depth -= 1 }
+            else if case_depth == 0 {
+                if !saw_select && !saw_dml {
+                    if t.text == "select" { saw_select = true }
+                    else if t.text is "insert" | "update" | "delete" | "merge" { saw_dml = true }
+                }
+                if saw_dml && t.text == "returning" { saw_returning = true }
+                if t.text == "into" && (saw_select || saw_returning) {
+                    if into_tok is .Some(_) {
+                        fail pl.fail_at(t.at, "INTO specified more than once in query")
+                    }
+                    into_tok = .Some(k)
+                }
+            }
+        }
+        k += 1
+    }
+    let .Some(idx) = into_tok else { return .None }
+    let saved: u64 = pl.p.i
+    pl.p.i = idx + 1
+    let strict: bool = pl.p.take_word("strict")
+    let targets: Vec<PlTarget> = pl.parse_targets()?
+    let after: u64 = pl.p.i
+    pl.p.i = saved
+    // After INTO targets must be `;` or a valid trailing SQL clause keyword.
+    if after < semi {
+        let nxt: view Token = pl.p.tokens[after]
+        if !(nxt.kind == .Word && nxt.text is "from" | "where" | "group" | "having" | "window" | "qualify" | "order" | "limit" | "offset" | "union" | "intersect" | "except" | "fetch" | "for" | "using") {
+            fail pl.fail_at(nxt.at, "unexpected `${nxt.text}` after INTO target list")
+        }
+    }
+    .Some((idx, after, move targets, strict, saw_dml))
+}
+
+/// Rewrites top-level (non-subquery) `format(...)` calls in PL/pgSQL expressions to `iceblood_pg_format(...)`
+/// so PL expressions use PostgreSQL `format()` while SQL statements keep DuckDB's `format()`.
+priv fn rewrite_pl_expr(e: Expr) -> Expr {
+    match e {
+        .Call { call } => {
+            let new_args: Vec<Expr> = [rewrite_pl_expr(a) for a in call.args]
+            let new_named: Vec<(str, Expr)> = [(n.clone(), rewrite_pl_expr(x)) for (n, x) in call.named]
+            let new_filter: Vec<Expr> = [rewrite_pl_expr(x) for x in call.filter]
+            let is_pg_fmt: bool = std.text.eq_ignore_ascii_case(call.name, "format") && !call.method && call.over.len() == 0 && call.filter.len() == 0 && call.named.len() == 0 && !call.distinct
+            .Call { call: Call {
+                name: if is_pg_fmt { "iceblood_pg_format" } else { call.name.clone() },
+                args: move new_args,
+                named: move new_named,
+                filter: move new_filter,
+                built_in: if is_pg_fmt { true } else { call.built_in },
+                ..call.clone()
+            } }
+        }
+        .Not(x) => .Not(rewrite_pl_expr(x)),
+        .Negate(x) => .Negate(rewrite_pl_expr(x)),
+        .IsNull { arg, negated } => .IsNull { arg: rewrite_pl_expr(arg), negated: negated },
+        .Cast { arg, to } => .Cast { arg: rewrite_pl_expr(arg), to: to.clone() },
+        .Interval { amount, unit } => .Interval { amount: rewrite_pl_expr(amount), unit: unit.clone() },
+        .Binary { op, left, right } => .Binary { op: op, left: rewrite_pl_expr(left), right: rewrite_pl_expr(right) },
+        .Between { arg, lo, hi, negated } => .Between { arg: rewrite_pl_expr(arg), lo: rewrite_pl_expr(lo), hi: rewrite_pl_expr(hi), negated: negated },
+        .InList { arg, items, negated } => .InList { arg: rewrite_pl_expr(arg), items: [rewrite_pl_expr(x) for x in items], negated: negated },
+        .Like { arg, pattern, escape, fold, negated } => .Like { arg: rewrite_pl_expr(arg), pattern: rewrite_pl_expr(pattern), escape: escape.clone(), fold: fold, negated: negated },
+        .Case { operand, whens, other } => .Case {
+            operand: [rewrite_pl_expr(x) for x in operand],
+            whens: [rewrite_pl_expr(x) for x in whens],
+            other: [rewrite_pl_expr(x) for x in other],
+        },
+        .Row { items } => .Row { items: [rewrite_pl_expr(x) for x in items] },
+        .Lambda { params, body, arrow } => .Lambda { params: params.clone(), body: rewrite_pl_expr(body), arrow: arrow },
+        // Subqueries (`Scalar`, `Exists`, `InQuery`, `Quantified`) are SQL queries, so `format()` inside them stays DuckDB's.
+        _ => e.clone(),
+    }
+}

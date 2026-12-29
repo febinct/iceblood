@@ -314,6 +314,10 @@ priv struct Binder {
     priv clocks: bool = false,
     /// Who the statement runs for.
     priv caller: Option<auth.SecurityContext> = .None,
+    /// Active PL/pgSQL variables visible while binding inside a `DO` block (innermost first).
+    priv pl_vars: Vec<PlBinding> = [],
+    /// Typed parameter values for PL/pgSQL `EXECUTE ... USING`.
+    priv pl_params: Vec<PlValue> = [],
 }
 
 priv fn new_column(mut b: Binder, name: str, t: exec.Type) -> u64 {
@@ -338,17 +342,19 @@ priv fn empty_scope() -> Scope { Scope { columns: [], aliases: [], ctes: [] } }
 
 /// Binds `q` against `tables`, which hold every table it names, with `values` for its parameters. `now` is the time in
 /// microseconds since 1970.
-pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None) -> Statement fails { exec.Error } {
+pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = []) -> Statement fails { exec.Error } {
     let owned: Vec<TableInfo> = tables.clone()
-    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks, caller)?
+    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks, caller, pl_vars, pl_params)?
 }
 
 /// Like [[bind]], borrowing `tables` in place without cloning them.
-priv fn bind_with_tables(q: sql.Query, mut tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None) -> Statement fails { exec.Error } {
+priv fn bind_with_tables(q: sql.Query, mut tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = []) -> Statement fails { exec.Error } {
     let owned: Vec<TableInfo> = std.mem.take(mut tables)
     let b: Binder = new_binder_owned(move owned, values, now, luck, pivots)
     b.clocks = clocks
     b.caller = caller.clone()
+    b.pl_vars = pl_vars.clone()
+    b.pl_params = pl_params.clone()
     let res: Statement = try {
         let (bound, output) = bind_query(mut b, q)?
         let plan: Plan = independent(mut b, bound)?
@@ -1430,6 +1436,12 @@ priv fn bind_view(mut b: Binder, path: Vec<str>, v: ViewInfo, at: u64) -> (Plan,
     let given: Vec<Parameter> = std.mem.replace(mut b.given, [])
     let prev_frame: u64 = std.mem.replace<u64>(mut b.lambda_frame, 0)
     let loose: bool = std.mem.replace<bool>(mut b.loose, false)
+    let prev_pl_vars: Vec<PlBinding> = std.mem.replace<Vec<PlBinding>>(mut b.pl_vars, [])
+    let prev_pl_params: Vec<PlValue> = std.mem.replace<Vec<PlValue>>(mut b.pl_params, [])
+    defer {
+        b.pl_vars = move prev_pl_vars
+        b.pl_params = move prev_pl_params
+    }
     let (plan, out) = bind_query(mut b, v.query) catch {
         // A place in the view's text means nothing in the query's.
         exec.Error.Query { what, .. } => {

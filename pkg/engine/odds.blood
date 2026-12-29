@@ -5,7 +5,8 @@ namespace engine
 priv fn odd_call(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> Option<exec.Ex> fails { exec.Error } {
     let (least, most): (u64, u64) = match c.name {
         "iceblood_hash_with" => (2, 2),
-        "hash" | "format" | "printf" | "path_join" => (1, std.u64.MAX),
+        "hash" | "format" | "printf" | "path_join" | "iceblood_pg_format" => (1, std.u64.MAX),
+        "quote_ident" | "quote_literal" | "quote_nullable" => (1, 1),
         "switch" => (1, 3),
         "assert_true" => (1, 2),
         "error" => (1, 1),
@@ -21,6 +22,19 @@ priv fn odd_call(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> Option<exec.
         }
         "iceblood_hash_with" => named(maths(.HashWith, .Int, [retyped(args[0], .Int), retyped(args[1], .Int)]), .Whole(.U64)),
         "format" | "printf" => written_as(mut b, c, args)?,
+        "iceblood_pg_format" => pg_formatted(mut b, c, args)?,
+        "quote_ident" => {
+            let x: exec.Ex = fitted(b, c, args[0], 't')?
+            if x.op == .Null { exec.Ex.null(.Text) } else {
+                let e: exec.Ex = call_of(.Word(.QuoteIdent), .Text, [move x])
+                exec.fold_word(e) ?? e
+            }
+        }
+        "quote_literal" => quote_literal_ex(mut b, args[0])?,
+        "quote_nullable" => {
+            let lit: exec.Ex = quote_literal_ex(mut b, args[0])?
+            coalesce([move lit, exec.Ex.text("NULL")])?
+        }
         "path_join" => {
             let e: exec.Ex = call_of(.Word(.JoinPaths), .Text, [fitted(b, c, a, 't')? for a in args])
             exec.fold_word(e) ?? e
@@ -124,6 +138,32 @@ priv fn written_as(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fa
     }
     if xs[0].op == .Null { return exec.Ex.null(.Text) }
     let e: exec.Ex = call_of(.Word(if c.name == "format" { .Format } else { .Print }), .Text, xs)
+    exec.fold_word(e) ?? e
+}
+
+/// `quote_literal(x)`: casts any non-null value to text and wraps it in PostgreSQL literal quotes; returns NULL for NULL.
+priv fn quote_literal_ex(mut b: Binder, arg: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if arg.op == .Null || arg.typ == .Null { return exec.Ex.null(.Text) }
+    let txt: exec.Ex = if arg.typ == .Text { arg.clone() } else { cast_any(mut b, arg, .Text)? }
+    let e: exec.Ex = call_of(.Word(.QuoteLiteral), .Text, [move txt])
+    exec.fold_word(e) ?? e
+}
+
+/// PostgreSQL `format(fmt, args...)` used inside PL/pgSQL expressions.
+priv fn pg_formatted(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fails { exec.Error } {
+    let fmt: exec.Ex = fitted(b, c, args[0], 't')?
+    if fmt.op == .Null { return exec.Ex.null(.Text) }
+    let xs: Vec<exec.Ex> = [move fmt]
+    for given in args[1..] {
+        if given.op == .Null || given.typ == .Null {
+            xs.push(exec.Ex.null(.Text))
+        } else if given.typ == .Text {
+            xs.push(given.clone())
+        } else {
+            xs.push(cast_any(mut b, given, .Text)?)
+        }
+    }
+    let e: exec.Ex = call_of(.Word(.PgFormat), .Text, xs)
     exec.fold_word(e) ?? e
 }
 

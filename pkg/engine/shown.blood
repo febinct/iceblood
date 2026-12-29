@@ -5,14 +5,14 @@ namespace engine
 /// Opens those among `calls`, and adds the names of the tables that they read to `todo`.
 priv fn open_shown(calls: Vec<sql.TableRef>, view: Vec<str>, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>, mut todo: Vec<Vec<str>>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     for c in calls {
-        let .Function { name, args, named, at, .. } = c else { continue }
+        let .Function { name, args, named, at, from_identifier, .. } = c else { continue }
         if !stands_for_query(name) { continue }
         let q: sql.Query = if name == sql.SHOWN {
             let j = Job { text: text.clone(), known: known.clone(), limits: Limits {} }
             let .Some(l) = rows_shown(j, sql.shown_of(args), mut lake, pool)? else { continue }
             l.query()
         } else {
-            let (given, mine) = written_query(name, args, named, at, known) catch { e => fail located(text, e) }
+            let (given, mine) = written_query(name, args, named, at, known, lake.pl_bindings(), lake.pl_params, from_identifier) catch { e => fail located(text, e) }
             let .Query { query } = lake.fill_in(.Query { query: given }, mine, [], Limits {})? else { continue }
             move query
         }
@@ -26,9 +26,11 @@ priv fn open_shown(calls: Vec<sql.TableRef>, view: Vec<str>, text: str, known: V
 priv fn stands_for_query(name: str) -> bool { name == sql.SHOWN || name is "query" | "query_table" | "iceberg_scan" | "iceberg_snapshots" }
 
 /// The query of `query('..')` or `query_table('t')`, with those around it that it can name, and its text.
-priv fn written_query(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>) -> (sql.Query, str) fails { exec.Error } {
-    if name is "iceberg_scan" | "iceberg_snapshots" { return (table_read(name, args, named, at, known)?, "") }
+priv fn written_query(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], from_identifier: bool = false) -> (sql.Query, str) fails { exec.Error } {
+    if name is "iceberg_scan" | "iceberg_snapshots" { return (table_read(name, args, named, at, known, pl_vars, pl_params)?, "") }
     let b: Binder = new_binder([], known)
+    b.pl_vars = pl_vars.clone()
+    b.pl_params = pl_params.clone()
     let whole: bool = name == "query"
     let by_name: bool = false
     let more: Vec<sql.Expr> = if args.len() > 0 { args[1..].to_vec() } else { [] }
@@ -43,6 +45,26 @@ priv fn written_query(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)
         let x: exec.Ex = option_value(mut b, more[0])?
         if x.typ != .Bool || x.op != .Const { fail at_error(at, "query_table takes true or false after the names") }
         by_name = x.is_true()
+    }
+    // Inside a DO block, a bare name in `IDENTIFIER(var)` matching a visible block variable resolves to that variable,
+    // while plain `query_table(name)` keeps DuckDB's meaning (a bare name is a table's name).
+    if from_identifier && !whole && b.pl_vars.len() > 0 {
+        let var_path: Option<Vec<str>> = match args[0] {
+            .Column { path, .. } => .Some(path.clone()),
+            .Cast { arg: .Column { path, .. }, to } if to.name is "VARCHAR" | "varchar" => .Some(path.clone()),
+            _ => .None,
+        }
+        if var_path is .Some(vp) && bind_pl_var(mut b, vp, at)? is .Some(x) {
+            if x.op == .Null || x.typ == .Null { fail at_error(at, "IDENTIFIER can't be NULL") }
+            let plain: exec.Ex = if is_collated(x.typ) { uncollated(x) } else { move x }
+            if plain.typ != .Text { fail at_error(at, "IDENTIFIER takes a text expression, not ${plain.typ.name()}") }
+            if plain.op != .Const { fail at_error(at, "IDENTIFIER has to be a constant text expression") }
+            let parsed: Vec<str> = sql.parse_identifier(plain.s) catch { sql.SyntaxError { what, .. } => fail at_error(at, "invalid IDENTIFIER: $what") }
+            let q: sql.Query = whole_of(parsed)
+            around.append_cloned(q.with)
+            q.with = move around
+            return (move q, plain.s.clone())
+        }
     }
     let texts: Vec<str> = if whole { [one_text(mut b, args[0], at)?] } else { paths_of(mut b, args[0], name, at, true)? }
     let q: sql.Query = if whole {
@@ -61,8 +83,10 @@ priv fn written_query(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)
 }
 
 /// The query of `iceberg_scan(t, ..)` or `iceberg_snapshots(t, ..)`, where `t` is a table's name or location.
-priv fn table_read(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>) -> sql.Query fails { exec.Error } {
+priv fn table_read(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = []) -> sql.Query fails { exec.Error } {
     let b: Binder = new_binder([], known)
+    b.pl_vars = pl_vars.clone()
+    b.pl_params = pl_params.clone()
     if args.len() != 1 { fail at_error(at, "$name takes one table, by its name or location") }
     let moment: Option<sql.Moment> = .None
     for (key, e) in named {

@@ -3,10 +3,10 @@
 /// for executing dynamic SQL text (used by `EXECUTE IMMEDIATE` and future `DO` blocks).
 namespace engine
 
-/// Whether `e` contains any unbound `sql.Expr.Parameter`.
-priv fn has_parameter(e: sql.Expr) -> bool {
-    if e is .Parameter { .. } { return true }
-    for x in sql.inside(e) { if has_parameter(x) { return true } }
+/// Whether `e` contains any `sql.Expr.Parameter` whose index is not bound by `bound_count` PL parameters.
+priv fn has_unbound_parameter(e: sql.Expr, bound_count: u64) -> bool {
+    if e is .Parameter { index, .. } { return index >= bound_count }
+    for x in sql.inside(e) { if has_unbound_parameter(x, bound_count) { return true } }
     false
 }
 
@@ -19,12 +19,14 @@ priv fn eval_constant_expr(l: Lake, e: sql.Expr, text: str, at: u64, values: Vec
     let .Query { query } = move filled_stmt else { fail located(text, at_error(at, "$what has to be a constant expression")) }
     let .Select { select } = move query.body else { fail located(text, at_error(at, "$what has to be a constant expression")) }
     let expr: sql.Expr = select.items[0].expr.clone()
-    if has_parameter(expr) { fail located(text, at_error(at, "$what can't use a query parameter: use a literal, a variable, or a prepared statement")) }
+    if has_unbound_parameter(expr, l.pl_params.len()) { fail located(text, at_error(at, "$what can't use a query parameter: use a literal, a variable, or a prepared statement")) }
     if has_query(expr) { fail located(text, at_error(at, "$what can't contain a subquery")) }
     let b: Binder = new_binder([], [], now)
     b.caller = l.caller.clone()
     b.zone = l.kept.zone.clone()
     b.arrows = l.kept.arrows
+    b.pl_vars = l.pl_bindings()
+    b.pl_params = l.pl_params.clone()
     b.calls.push(new_calls(what))
     let x: exec.Ex = bind_expr(mut b, expr) catch { err => fail located(text, err) }
     if b.params.len() > 0 || b.pending.len() > 0 { fail located(text, at_error(at, "$what can't contain a subquery")) }
@@ -154,6 +156,12 @@ priv fn resolve_text_statement(
     }
     if inner is .Begin { .. } | .Commit | .Rollback {
         fail located(outer_text, at_error(at, "transactions can't be started or ended inside EXECUTE IMMEDIATE"))
+    }
+    if inner is .AttachMemory { .. } {
+        fail located(outer_text, at_error(at, "ATTACH is not allowed inside EXECUTE IMMEDIATE"))
+    }
+    if sql.contains_do_block(inner) {
+        fail located(outer_text, at_error(at, "DO blocks can't be run inside EXECUTE IMMEDIATE"))
     }
     if sql.contains_execute_immediate(inner) {
         fail located(outer_text, at_error(at, "EXECUTE IMMEDIATE can't run another EXECUTE IMMEDIATE"))

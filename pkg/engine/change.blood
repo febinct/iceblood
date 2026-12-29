@@ -6,6 +6,8 @@ pub struct Limits {
     pub scan: scan.ScanOptions = scan.ScanOptions {},
     /// For [[execute]] this is all that the process may hold, the block cache included, and elsewhere what operators gather.
     pub memory: u64 = std.u64.MAX,
+    /// What the query itself may hold beside the block cache, or `u64.MAX` to use `memory`.
+    pub own_memory: u64 = std.u64.MAX,
     pub dir: str = "",
     /// Whether a query's answer comes back in memory. Otherwise it may stay on disk, for [[Answer.open_piece]], and
     /// [[Answer.close]] has to follow.
@@ -111,6 +113,7 @@ priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objs
     lake.sources.next_statement()
     lake.forget_names()
     lake.forget_numbers()
+    lake.notices.clear()
     lake.recall = .None
     let t0: u64 = std.perf.now_ns()
     let want_trace: bool = !pool.trace.is_on() && lake.follows && (!(lake.profiling.format is .Off | .NoOutput) || should_record_log(lake, "HTTP", .Debug))
@@ -158,6 +161,10 @@ priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objs
 
 /// Runs statement `s` of `text`, which needs `wanted` values, with what the session keeps filled in.
 priv fn run_filled(move s: sql.Statement, wanted: u64, text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, most: Limits, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if s is .DoBlock { block } {
+        let _ = constants_of(values, wanted)?
+        return run_do_block(block, text, mut lake, pool, most)?
+    }
     if lists_sequences(text) { lake.learn_all(pool)? }
     let known: Vec<exec.Ex> = constants_of(values, wanted)?
     let (resolved, own_text, indirect): (sql.Statement, str, bool) = resolve_statement(move s, text, most, true, mut lake, pool)?
@@ -233,7 +240,23 @@ priv fn run_keeping_rejects(j: Job, s: sql.Statement, mut lake: Lake, pool: objs
 }
 
 /// Carries out any statement but those that start and end transactions.
+///
+/// Triggers come back here for each level of nesting, so what changes rows is apart from all else: the locals of
+/// the other statements took 135 KB of stack a level, and 32 levels hardly fit into the 8 MB that Windows gives.
 priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if !(s is .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } | .Change { .. }) { return run_other_statement(j, s, mut lake, pool, flow)? }
+    if is_temp(s) && !lake.follows { fail said("a server keeps no temporary tables or views for its clients") }
+    if change_temps(j, s, mut lake, pool)? is .Some(n) { return if n is .Some(k) { counted(j, k, pool)? } else { nothing(j, pool)? } }
+    if !lake.writes { fail .ReadOnly }
+    lake.guard(s)?
+    if try_change_ducklake(j, s, mut lake, pool)? is .Some(ans) { return ans }
+    let .Change { with, returning, of } = s else { return change_rows(j, s, mut lake, pool)? }
+    let k = Job { text: j.text.clone(), known: j.known.clone(), limits: j.limits.clone(), with: with.clone(), returning: returning.clone(), zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone() }
+    change_rows(k, of, mut lake, pool)?
+}
+
+/// Carries out a statement that isn't an INSERT, DELETE, UPDATE or MERGE.
+priv fn run_other_statement(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if s is .Query { query } { return run_query(j, query, mut lake, pool, flow)? }
     if rows_shown(j, s, mut lake, pool)? is .Some(t) { return list_out(j, t, pool)? }
     if s is .Explain { analyze, json, of } { return explain(j, analyze, json, of, mut lake, pool)? }
@@ -308,11 +331,6 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
             if name.len() == 1 && lake.space_in_folder(name) is .Some(_) { fail said("${name[0]} is an attached database, whose name a schema would hide") }
             create_space(lake.short_space(name), absent, mut lake, pool)?
             nothing(j, pool)?
-        }
-        .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } => change_rows(j, s, mut lake, pool)?,
-        .Change { with, returning, of } => {
-            let k = Job { text: j.text.clone(), known: j.known.clone(), limits: j.limits.clone(), with: with.clone(), returning: returning.clone(), zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone() }
-            change_rows(k, of, mut lake, pool)?
         }
         .Maintain { task } => maintain(j, task, mut lake, pool)?,
         .Truncate { name } => {
@@ -394,6 +412,10 @@ pub fn columns_of(given: str, values: Vec<Value>, mut lake: Lake, pool: objstore
     let text: str = given.clone()
     let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
     let known: Vec<exec.Ex> = constants_of(values, wanted)?
+    if s is .DoBlock { .. } {
+        check_statement(lake, s)?
+        return (["Success"], [.Bool], [])
+    }
     lake.forget_numbers()
     let (resolved, own_text, _): (sql.Statement, str, bool) = resolve_statement(move s, text, Limits {}, false, mut lake, pool)?
     s = move resolved
@@ -610,7 +632,7 @@ priv fn prepare_fill(j: Job, name: Vec<str>, move f: Filling, query: Vec<sql.Que
     let tables: Vec<TableInfo> = open_noted(names, j.text, j.known, mut lake, pool, j.limits)?
     if pinned is .Some(o) { pin_reads(mut tables, name, o, lake) }
     let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, j.text, j.known, lake, pool, j.limits.scan)?
-    let s: Statement = bind_into(q, tables, j.known, f, Returned { items: j.returning.clone(), table: called(name, known), schema: written_schema(name, known) }, lake.now(), lake.lucky(), pivots, lake.caller) catch { e => fail located(j.text, e) }
+    let s: Statement = bind_into(q, tables, j.known, f, Returned { items: j.returning.clone(), table: called(name, known), schema: written_schema(name, known) }, lake.now(), lake.lucky(), pivots, lake.caller, lake.pl_bindings(), lake.pl_params) catch { e => fail located(j.text, e) }
     lake.sow(s)
     s.numbers = lake.numbering()
     // Files hold the bytes of texts, and rows go into partitions by them.

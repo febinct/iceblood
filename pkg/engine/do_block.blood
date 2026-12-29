@@ -1,0 +1,1249 @@
+/// PL/pgSQL `DO` block execution, block-scoped typed variables, notices, and runtime control flow.
+namespace engine
+
+/// A notice emitted by `RAISE DEBUG|LOG|INFO|NOTICE|WARNING` inside a `DO` block.
+@derive(Eq, Show)
+pub struct Notice {
+    pub level: str,
+    pub message: str,
+}
+
+/// A typed PL/pgSQL variable value (never text-spliced into SQL).
+pub enum PlValue {
+    Scalar {
+        expr: exec.Ex,
+        /// Nested type shape when `expr.typ` is `.Nested(_)`.
+        shape: Vec<tabular.Part> = [],
+        /// Enum label list when `expr.typ` is `.Enum(_)`.
+        enum_names: Vec<str> = [],
+    }
+    Record {
+        assigned: bool = false,
+        fields: Vec<(str, PlValue)> = [],
+    }
+}
+
+/// One declared or implicit variable slot inside a lexical block or loop frame.
+priv struct PlVar {
+    priv name: str,
+    priv is_record: bool = false,
+    priv is_constant: bool = false,
+    priv not_null: bool = false,
+    priv typ: Option<sql.TypeName> = .None,
+    priv value: PlValue,
+}
+
+/// One lexical frame on `Lake.pl_vars` (innermost last).
+priv struct PlFrame {
+    priv label: str = "",
+    priv vars: Vec<PlVar> = [],
+}
+
+/// Snapshot of a visible variable passed into `Binder` (innermost first).
+priv struct PlBinding {
+    priv name: str,
+    priv label: str,
+    priv value: PlValue,
+}
+
+/// Per-notice memory accounting overhead (struct slot in `Vec<Notice>`, Vec growth slack, string headers).
+priv const NOTICE_OVERHEAD: u64 = 96
+
+/// Execution state carried through one `DO` block invocation.
+priv struct PlState {
+    priv row_count: i64 = 0,
+    priv active_error: Option<Error> = .None,
+    priv notice_bytes: u64 = 0,
+}
+
+/// Control flow signal returned by PL/pgSQL statements.
+priv enum PlSignal {
+    Next
+    Return
+    Exit { label: str }
+    Continue { label: str }
+}
+
+/// Returns all currently visible PL/pgSQL variables (innermost first), or empty when not inside a `DO` block.
+fn Lake.pl_bindings(l: Lake) -> Vec<PlBinding> {
+    if l.pl_vars.len() == 0 { return [] }
+    let out: Vec<PlBinding> = []
+    let i: u64 = l.pl_vars.len()
+    while i > 0 {
+        i -= 1
+        let f: view PlFrame = l.pl_vars[i]
+        for v in f.vars {
+            out.push(PlBinding { name: v.name.clone(), label: f.label.clone(), value: v.value.clone() })
+        }
+    }
+    out
+}
+
+/// Returns and clears any notices raised during the last statement on `l`.
+pub fn Lake.take_notices(mut l: Lake) -> Vec<Notice> {
+    std.mem.take<Vec<Notice>>(mut l.notices)
+}
+
+priv fn Lake.push_pl_frame(mut l: Lake, move frame: PlFrame) {
+    l.pl_vars.push(move frame)
+}
+
+priv fn Lake.pop_pl_frame(mut l: Lake) {
+    let _ = l.pl_vars.try_pop()
+}
+
+/// Updates the `FOUND` boolean in the outermost DO frame (`pl_vars[0]`).
+priv fn Lake.set_found(mut l: Lake, val: bool) {
+    if l.pl_vars.len() == 0 { return }
+    for v in mut l.pl_vars[0].vars {
+        if std.text.eq_ignore_ascii_case(v.name, "found") {
+            v.value = .Scalar { expr: exec.Ex.truth(val) }
+            return
+        }
+    }
+}
+
+/// Materializes a `PlValue.Scalar` into `b`, re-interning nested shapes and enum types.
+priv fn materialize_pl_scalar(mut b: Binder, expr: exec.Ex, shape: Vec<tabular.Part>, enum_names: Vec<str>) -> exec.Ex {
+    let x: exec.Ex = expr.clone()
+    if shape.len() > 0 {
+        let t: exec.Type = shape_of(mut b, shape, 0)
+        x.typ = t
+    } else if enum_names.len() > 0 {
+        let t: exec.Type = enum_type_of(mut b, enum_names)
+        x.typ = t
+    }
+    x
+}
+
+/// Interns `names` into `b.enums` and returns its `.Enum(idx)` type.
+priv fn enum_type_of(mut b: Binder, names: Vec<str>) -> exec.Type {
+    for k in 0..b.enums.len() { if b.enums[k] == names { return .Enum(k.to_u32()) } }
+    b.enums.push(names.clone())
+    .Enum((b.enums.len() - 1).to_u32())
+}
+
+/// Materializes any `PlValue` into `b` (packing `Record` as a SQL struct when referenced whole).
+priv fn materialize_pl_val(mut b: Binder, val: PlValue, name: str, at: u64) -> exec.Ex fails { exec.Error } {
+    match val {
+        .Scalar { expr, shape, enum_names } => materialize_pl_scalar(mut b, expr, shape, enum_names),
+        .Record { assigned, fields } => {
+            if !assigned { fail at_error(at, "record \"$name\" is not assigned yet") }
+            if fields.len() == 0 { fail at_error(at, "record \"$name\" has no fields") }
+            let items: Vec<exec.Ex> = []
+            for (fname, fval) in fields {
+                items.push(exec.Ex.text(fname))
+                items.push(materialize_pl_val(mut b, fval, "$name.$fname", at)?)
+            }
+            struct_of(mut b, items)?
+        }
+    }
+}
+
+/// Binds a PL/pgSQL variable or `record.field` / `label.var` reference when no SQL column matched `path`.
+priv fn bind_pl_var(mut b: Binder, path: Vec<str>, at: u64) -> Option<exec.Ex> fails { exec.Error } {
+    if b.pl_vars.len() == 0 || path.len() == 0 { return .None }
+    let first: str = path[0].clone()
+    // 1. Direct variable lookup (innermost frame first).
+    for v in b.pl_vars {
+        if !same_name(v.name, first) { continue }
+        if path.len() == 1 {
+            return .Some(materialize_pl_val(mut b, v.value, first, at)?)
+        }
+        match v.value {
+            .Record { assigned, fields } => {
+                if !assigned { fail at_error(at, "record \"$first\" is not assigned yet") }
+                let want: str = path[1].clone()
+                for (fname, fval) in fields {
+                    if same_name(fname, want) {
+                        let x: exec.Ex = materialize_pl_val(mut b, fval, "$first.$want", at)?
+                        for f in path[2..path.len()] { x = field_of(mut b, x, f, at)? }
+                        return .Some(move x)
+                    }
+                }
+                fail at_error(at, "record \"$first\" has no field \"$want\"")
+            }
+            .Scalar { expr, shape, enum_names } => {
+                let x: exec.Ex = materialize_pl_scalar(mut b, expr, shape, enum_names)
+                for f in path[1..path.len()] { x = field_of(mut b, x, f, at)? }
+                return .Some(move x)
+            }
+        }
+    }
+    // 2. Block-label-qualified lookup: `label.var[.field...]`.
+    if path.len() >= 2 {
+        let second: str = path[1].clone()
+        for v in b.pl_vars {
+            if v.label.len() == 0 || !same_name(v.label, first) || !same_name(v.name, second) { continue }
+            if path.len() == 2 {
+                return .Some(materialize_pl_val(mut b, v.value, "$first.$second", at)?)
+            }
+            match v.value {
+                .Record { assigned, fields } => {
+                    if !assigned { fail at_error(at, "record \"$second\" is not assigned yet") }
+                    let want: str = path[2].clone()
+                    for (fname, fval) in fields {
+                        if same_name(fname, want) {
+                            let x: exec.Ex = materialize_pl_val(mut b, fval, "$second.$want", at)?
+                            for f in path[3..path.len()] { x = field_of(mut b, x, f, at)? }
+                            return .Some(move x)
+                        }
+                    }
+                    fail at_error(at, "record \"$second\" has no field \"$want\"")
+                }
+                .Scalar { expr, shape, enum_names } => {
+                    let x: exec.Ex = materialize_pl_scalar(mut b, expr, shape, enum_names)
+                    for f in path[2..path.len()] { x = field_of(mut b, x, f, at)? }
+                    return .Some(move x)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `e` must never be caught by `EXCEPTION WHEN OTHERS` (cancellation, timeout, memory limit).
+priv fn is_uncatchable(e: Error, pool: objstore.Pool) -> bool {
+    pool.stopped() || pool.out_of_memory() is .Some(_) || e is .Scan { error: .Cancelled } | .Memory { .. } | .Trial
+}
+
+/// Fails immediately if cancelled or out of memory (checked on every loop iteration and statement).
+priv fn check_pl_health(pool: objstore.Pool) fails { Error } {
+    if pool.stopped() { fail .Scan { error: .Cancelled } }
+    if pool.out_of_memory() is .Some(what) { fail .Memory { what: what } }
+}
+
+/// Top-level entry point for running a `DO` block. Never retried as a whole (`run_numbered` / `run_spelled` are skipped).
+priv fn run_do_block(
+    do_block: sql.DoBlock,
+    text: str,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    most: Limits,
+) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let outer_stmt: sql.Statement = .DoBlock { block: do_block.clone() }
+    check_statement(lake, outer_stmt)?
+    if !lake.writes { fail .ReadOnly }
+    if lake.turn is .Some(t) {
+        if t.broken { fail said("Current transaction is aborted (please ROLLBACK)") }
+        if t.reads { fail said("cannot run DO block in a read-only transaction") }
+        if do_block.has_exception {
+            lake.break_turn()
+            fail .Unsupported { what: "EXCEPTION clauses in DO blocks inside a transaction: COMMIT first, or run outside a transaction" }
+        }
+    }
+    // Inner statements share the outer time/memory/worker limits, without restarting the timer per statement.
+    let inner_limits: Limits = Limits { time: 0, trial: 0, ..most.clone() }
+    let st = PlState {}
+
+    // Push root system frame holding `FOUND`.
+    lake.push_pl_frame(PlFrame {
+        label: "",
+        vars: [PlVar {
+            name: "found",
+            is_record: false,
+            is_constant: false,
+            not_null: true,
+            typ: .Some(sql.TypeName { name: "boolean", params: [] }),
+            value: .Scalar { expr: exec.Ex.truth(false) },
+        }],
+    })
+    let ran: Result<PlSignal, Error> = try exec_pl_block(do_block.block, mut st, text, inner_limits, mut lake, pool)
+    let _ = lake.pop_pl_frame()
+    lake.pl_params.clear()
+    let notices: Vec<Notice> = lake.take_notices()
+    match move ran {
+        .Ok(_) => {
+            let j = Job { text: text.clone(), known: [], limits: inner_limits, zone: lake.kept.zone.clone(), arrows: lake.kept.arrows, collation: lake.kept.collation.clone() }
+            let a: Answer = nothing(j, pool)?
+            a.silent = true
+            a.pg_kind = .Some(.Utility { tag: "DO" })
+            a.notices = move notices
+            a
+        }
+        .Err(e) => {
+            // Preserve notices emitted before the failure so PG/CLI can still deliver them.
+            lake.notices = move notices
+            if lake.turn is .Some(_) { lake.break_turn() }
+            fail e
+        }
+    }
+}
+
+/// Runs a `PlBlock`: initializes DECLARE variables, executes body, and handles `EXCEPTION WHEN OTHERS` if present.
+priv fn exec_pl_block(
+    block: sql.PlBlock,
+    mut st: PlState,
+    outer_text: str,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PlSignal needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    check_pl_health(pool)?
+    lake.push_pl_frame(PlFrame { label: block.label.clone(), vars: [] })
+    defer lake.pop_pl_frame()
+
+    // Initialize declared variables in order (each initializer may reference earlier declarations).
+    // Errors during DECLARE are not caught by this block's own EXCEPTION handler (PostgreSQL semantics).
+    for d in block.decls {
+        check_pl_health(pool)?
+        let var_val: PlValue = if d.is_record {
+            .Record { assigned: false, fields: [] }
+        } else {
+            let init_expr: sql.Expr = d.initial ?? sql.Expr.Null
+            let val: PlValue = eval_pl_expr(init_expr, d.typ, outer_text, d.at, limits, mut lake, pool)?
+            if d.not_null && pl_value_is_null(val) {
+                fail .Raised { code: "22004", what: "null value cannot be assigned to variable \"${d.name}\" declared NOT NULL" }
+            }
+            move val
+        }
+        let top: u64 = lake.pl_vars.len() - 1
+        lake.pl_vars[top].vars.push(PlVar {
+            name: d.name.clone(),
+            is_record: d.is_record,
+            is_constant: d.is_constant,
+            not_null: d.not_null,
+            typ: d.typ.clone(),
+            value: move var_val,
+        })
+    }
+
+    let sig: PlSignal = if !block.has_handler {
+        exec_pl_stmts(block.body, mut st, outer_text, limits, mut lake, pool)?
+    } else {
+        let tried: Result<PlSignal, Error> = try exec_pl_stmts(block.body, mut st, outer_text, limits, mut lake, pool)
+        match move tried {
+            .Ok(s) => move s,
+            .Err(e) => {
+                if is_uncatchable(e, pool) { fail e }
+                // Clean per-statement transient state before running the handler.
+                lake.forget_names()
+                lake.forget_numbers()
+                lake.rejects.now.clear()
+                lake.pl_params.clear()
+                let prev_err: Option<Error> = std.mem.replace<Option<Error>>(mut st.active_error, .Some(e.clone()))
+                let msg: str = reason(e)
+                lake.push_pl_frame(PlFrame {
+                    label: "",
+                    vars: [PlVar {
+                        name: "sqlerrm",
+                        is_record: false,
+                        is_constant: true,
+                        not_null: false,
+                        typ: .Some(sql.TypeName { name: "varchar", params: [] }),
+                        value: .Scalar { expr: exec.Ex.text(msg) },
+                    }],
+                })
+                let h_res: Result<PlSignal, Error> = try exec_pl_stmts(block.handler, mut st, outer_text, limits, mut lake, pool)
+                lake.pop_pl_frame()
+                st.active_error = move prev_err
+                h_res?
+            }
+        }
+    }
+
+    if sig is .Exit { label } && label.len() > 0 && block.label.len() > 0 && same_name(label, block.label) {
+        return .Next
+    }
+    sig
+}
+
+priv fn exec_pl_stmts(
+    stmts: Vec<sql.PlStmt>,
+    mut st: PlState,
+    outer_text: str,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PlSignal needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    for stmt in stmts {
+        let sig: PlSignal = exec_pl_stmt(stmt, mut st, outer_text, limits, mut lake, pool)?
+        if !(sig is .Next) { return sig }
+    }
+    .Next
+}
+
+priv fn exec_pl_stmt(
+    stmt: sql.PlStmt,
+    mut st: PlState,
+    outer_text: str,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PlSignal needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    check_pl_health(pool)?
+    match stmt {
+        .Block { block } => exec_pl_block(block, mut st, outer_text, limits, mut lake, pool)?,
+        .Null { .. } => .Next,
+        .Return { .. } => .Return,
+        .Assign { target, value, at } => {
+            exec_assign(target, value, outer_text, at, limits, mut lake, pool)?
+            .Next
+        }
+        .If { branches, otherwise, .. } => {
+            for (cond, body) in branches {
+                if eval_pl_bool(cond, outer_text, 0, limits, mut lake, pool)? {
+                    return exec_pl_stmts(body, mut st, outer_text, limits, mut lake, pool)?
+                }
+            }
+            exec_pl_stmts(otherwise, mut st, outer_text, limits, mut lake, pool)?
+        }
+        .Loop { label, body, .. } => {
+            loop {
+                check_pl_health(pool)?
+                let sig: PlSignal = exec_pl_stmts(body, mut st, outer_text, limits, mut lake, pool)?
+                match sig {
+                    .Next => {}
+                    .Continue { label: l } if l.len() == 0 || (label.len() > 0 && same_name(l, label)) => {}
+                    .Exit { label: l } if l.len() == 0 || (label.len() > 0 && same_name(l, label)) => break,
+                    other => return other,
+                }
+            }
+            .Next
+        }
+        .While { label, cond, body, at } => {
+            loop {
+                check_pl_health(pool)?
+                if !eval_pl_bool(cond, outer_text, at, limits, mut lake, pool)? { break }
+                let sig: PlSignal = exec_pl_stmts(body, mut st, outer_text, limits, mut lake, pool)?
+                match sig {
+                    .Next => {}
+                    .Continue { label: l } if l.len() == 0 || (label.len() > 0 && same_name(l, label)) => {}
+                    .Exit { label: l } if l.len() == 0 || (label.len() > 0 && same_name(l, label)) => break,
+                    other => return other,
+                }
+            }
+            .Next
+        }
+        .ForInt { label, var, reverse, lower, upper, step, body, at } => {
+            exec_for_int(label, var, reverse, lower, upper, step, body, mut st, outer_text, at, limits, mut lake, pool)?
+        }
+        .ForQuery { label, targets, query, query_text, body, at } => {
+            exec_for_query(label, targets, query, query_text, body, mut st, outer_text, at, limits, mut lake, pool)?
+        }
+        .ForExecute { label, targets, expr, using, body, at } => {
+            exec_for_execute(label, targets, expr, using, body, mut st, outer_text, at, limits, mut lake, pool)?
+        }
+        .Exit { label, when, at } => {
+            if when is .Some(cond) {
+                if !eval_pl_bool(cond, outer_text, at, limits, mut lake, pool)? { return .Next }
+            }
+            .Exit { label: label.clone() }
+        }
+        .Continue { label, when, at } => {
+            if when is .Some(cond) {
+                if !eval_pl_bool(cond, outer_text, at, limits, mut lake, pool)? { return .Next }
+            }
+            .Continue { label: label.clone() }
+        }
+        .Perform { query, query_text, .. } => {
+            let a: Answer = run_inner_stmt(.Query { query: query.clone() }, query_text, false, mut lake, pool, limits)?
+            defer a.close()
+            let n: i64 = count_answer_rows(mut a)?
+            st.row_count = n
+            lake.set_found(n > 0)
+            .Next
+        }
+        .SelectInto { query, query_text, targets, strict, at } => {
+            let a: Answer = run_inner_stmt(.Query { query: query.clone() }, query_text, true, mut lake, pool, limits)?
+            defer a.close()
+            assign_answer_into(mut a, targets, strict, mut st, outer_text, at, limits, mut lake, pool)?
+            .Next
+        }
+        .DmlInto { stmt: inner, stmt_text, targets, strict, at } => {
+            let a: Answer = run_inner_stmt(inner.clone(), stmt_text, true, mut lake, pool, limits)?
+            defer a.close()
+            assign_answer_into(mut a, targets, strict, mut st, outer_text, at, limits, mut lake, pool)?
+            .Next
+        }
+        .Execute { expr, targets, strict, using, at } => {
+            exec_dynamic_stmt(expr, targets, strict, using, mut st, outer_text, at, limits, mut lake, pool)?
+            .Next
+        }
+        .Raise { level, format, args, at } => {
+            exec_raise(level, format, args, mut st, outer_text, at, limits, mut lake, pool)?
+            .Next
+        }
+        .GetDiagnostics { target, at } => {
+            assign_pl_value(target, .Scalar { expr: exec.Ex.int(st.row_count) }, outer_text, at, limits, mut lake, pool)?
+            .Next
+        }
+        .Sql { stmt: inner, stmt_text, .. } => {
+            let kind: PgCommandKind = kind_of_statement(inner)
+            let a: Answer = run_inner_stmt(inner.clone(), stmt_text, true, mut lake, pool, limits)?
+            defer a.close()
+            update_diagnostics_for_stmt(kind, a, mut st, mut lake)
+            .Next
+        }
+    }
+}
+
+/// Counts total rows in an `Answer` (which may be on disk) without loading all rows at once.
+priv fn count_answer_rows(mut a: Answer) -> i64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if !a.on_disk() { return a.rows().to_i64() }
+    let total: i64 = 0
+    let piece: Piece = Piece.of(16_384)
+    while a.open_piece(mut piece)? {
+        total += a.rows().to_i64()
+    }
+    total
+}
+
+/// Updates `ROW_COUNT` and `FOUND` after a regular SQL statement (or non-INTO `EXECUTE`).
+priv fn update_diagnostics_for_stmt(kind: PgCommandKind, a: Answer, mut st: PlState, mut lake: Lake) {
+    match kind {
+        .Counted { .. } => {
+            let n: i64 = if a.rows() > 0 && a.ids.len() > 0 && !a.is_null(0, 0) { a.column(0).vals[0] } else { 0 }
+            st.row_count = n
+            lake.set_found(n > 0)
+        }
+        .Rows { .. } => {
+            let n: i64 = a.rows().to_i64()
+            st.row_count = n
+            lake.set_found(n > 0)
+        }
+        _ => {
+            st.row_count = 0
+        }
+    }
+}
+
+/// Runs an inner statement of a `DO` block through the standard engine path (`resolve_statement` -> `run_resolved_statement`).
+priv fn run_inner_stmt(
+    move s: sql.Statement,
+    stmt_text: str,
+    whole: bool,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    limits: Limits,
+) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    check_pl_health(pool)?
+    lake.forget_names()
+    lake.forget_numbers()
+    lake.rejects.now.clear()
+    let run_lim: Limits = Limits { whole: whole, time: 0, trial: 0, ..limits.clone() }
+    if lists_sequences(stmt_text) { lake.learn_all(pool)? }
+    let (resolved, own_text, indirect): (sql.Statement, str, bool) = resolve_statement(move s, stmt_text, run_lim, true, mut lake, pool)?
+    run_resolved_statement(resolved, own_text, [], indirect, mut lake, pool, run_lim, .None)?
+}
+
+/// Runs `FOR i IN [REVERSE] lower .. upper [BY step] LOOP body END LOOP`.
+priv fn exec_for_int(
+    label: str,
+    var: str,
+    reverse: bool,
+    lower_expr: sql.Expr,
+    upper_expr: sql.Expr,
+    step_expr: Option<sql.Expr>,
+    body: Vec<sql.PlStmt>,
+    mut st: PlState,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PlSignal needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let lo_val: PlValue = eval_pl_expr(lower_expr, .Some(sql.TypeName { name: "bigint", params: [] }), outer_text, at, limits, mut lake, pool)?
+    let hi_val: PlValue = eval_pl_expr(upper_expr, .Some(sql.TypeName { name: "bigint", params: [] }), outer_text, at, limits, mut lake, pool)?
+    if pl_value_is_null(lo_val) { fail .Raised { code: "22004", what: "lower bound of FOR loop cannot be null" } }
+    if pl_value_is_null(hi_val) { fail .Raised { code: "22004", what: "upper bound of FOR loop cannot be null" } }
+    let lo: i64 = pl_value_i64(lo_val)
+    let hi: i64 = pl_value_i64(hi_val)
+    let by: i64 = 1
+    if step_expr is .Some(se) {
+        let sv: PlValue = eval_pl_expr(se, .Some(sql.TypeName { name: "bigint", params: [] }), outer_text, at, limits, mut lake, pool)?
+        if pl_value_is_null(sv) { fail .Raised { code: "22004", what: "BY value of FOR loop cannot be null" } }
+        by = pl_value_i64(sv)
+        if by <= 0 { fail .Raised { code: "22023", what: "BY value of FOR loop must be greater than zero" } }
+    }
+
+    // Integer loop variable is implicitly declared and scoped to the loop (shadowing any outer variable).
+    lake.push_pl_frame(PlFrame {
+        label: label.clone(),
+        vars: [PlVar {
+            name: var.clone(),
+            is_record: false,
+            is_constant: false,
+            not_null: false,
+            typ: .Some(sql.TypeName { name: "bigint", params: [] }),
+            value: .Scalar { expr: exec.Ex.int(lo) },
+        }],
+    })
+    defer lake.pop_pl_frame()
+    let frame_idx: u64 = lake.pl_vars.len() - 1
+    let iterated: bool = false
+    let cur: i64 = lo
+    loop {
+        if reverse { if cur < hi { break } } else { if cur > hi { break } }
+        check_pl_health(pool)?
+        iterated = true
+        lake.pl_vars[frame_idx].vars[0].value = .Scalar { expr: exec.Ex.int(cur) }
+        let sig: PlSignal = exec_pl_stmts(body, mut st, outer_text, limits, mut lake, pool)?
+        match sig {
+            .Next => {}
+            .Continue { label: l } if l.len() == 0 || (label.len() > 0 && same_name(l, label)) => {}
+            .Exit { label: l } if l.len() == 0 || (label.len() > 0 && same_name(l, label)) => break,
+            other => {
+                lake.set_found(iterated)
+                return other
+            }
+        }
+        if reverse {
+            if cur - hi < by { break }
+            cur -= by
+        } else {
+            if hi - cur < by { break }
+            cur += by
+        }
+    }
+    lake.set_found(iterated)
+    .Next
+}
+
+/// Runs `FOR targets IN query LOOP body END LOOP` with snapshot-as-of-start and disk-backed spilling (`whole: false`).
+priv fn exec_for_query(
+    label: str,
+    targets: Vec<sql.PlTarget>,
+    query: sql.Query,
+    query_text: str,
+    body: Vec<sql.PlStmt>,
+    mut st: PlState,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PlSignal needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let a: Answer = run_inner_stmt(.Query { query: query.clone() }, query_text, false, mut lake, pool, limits)?
+    defer a.close()
+    iterate_answer_for(label, targets, mut a, body, mut st, outer_text, at, limits, mut lake, pool)?
+}
+
+/// Runs `FOR targets IN EXECUTE expr [USING ...] LOOP body END LOOP` with snapshot-as-of-start and disk-backed spilling.
+priv fn exec_for_execute(
+    label: str,
+    targets: Vec<sql.PlTarget>,
+    expr: sql.Expr,
+    using: Vec<sql.Expr>,
+    body: Vec<sql.PlStmt>,
+    mut st: PlState,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PlSignal needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let inner_text: str = eval_pl_text(expr, outer_text, at, limits, mut lake, pool, "query string of FOR ... IN EXECUTE")?
+    let params: Vec<PlValue> = []
+    for u in using { params.push(eval_pl_expr(u, .None, outer_text, at, limits, mut lake, pool)?) }
+    let a: Answer = run_pl_dynamic_sql(inner_text, move params, outer_text, at, false, limits, mut lake, pool)?
+    defer a.close()
+    iterate_answer_for(label, targets, mut a, body, mut st, outer_text, at, limits, mut lake, pool)?
+}
+
+/// Iterates rows of `a` piece-by-piece (bounded memory, spills when `a.on_disk()`), assigning into `targets`.
+priv fn iterate_answer_for(
+    label: str,
+    targets: Vec<sql.PlTarget>,
+    mut a: Answer,
+    body: Vec<sql.PlStmt>,
+    mut st: PlState,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PlSignal needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // If single undeclared target (e.g. `FOR r IN SELECT ...`), bind an implicit loop-scoped RECORD variable.
+    let implicit_rec: bool = targets.len() == 1 && targets[0].field.len() == 0 && find_pl_var(lake, targets[0].name) is .None
+    if implicit_rec {
+        lake.push_pl_frame(PlFrame {
+            label: label.clone(),
+            vars: [PlVar {
+                name: targets[0].name.clone(),
+                is_record: true,
+                value: .Record { assigned: false, fields: [] },
+            }],
+        })
+    }
+    defer if implicit_rec { lake.pop_pl_frame() }
+
+    let iterated: bool = false
+    let piece: Piece = Piece.of(16_384)
+    let done: bool = false
+    while !done && a.open_piece(mut piece)? {
+        for row in 0..a.rows() {
+            check_pl_health(pool)?
+            iterated = true
+            assign_row_to_targets(a, row, targets, outer_text, at, limits, mut lake, pool)?
+            let sig: PlSignal = exec_pl_stmts(body, mut st, outer_text, limits, mut lake, pool)?
+            match sig {
+                .Next => {}
+                .Continue { label: l } if l.len() == 0 || (label.len() > 0 && same_name(l, label)) => {}
+                .Exit { label: l } if l.len() == 0 || (label.len() > 0 && same_name(l, label)) => { done = true; break }
+                other => {
+                    lake.set_found(iterated)
+                    return other
+                }
+            }
+        }
+    }
+    lake.set_found(iterated)
+    .Next
+}
+
+/// Runs `EXECUTE expr [INTO [STRICT] targets] [USING ...]`.
+priv fn exec_dynamic_stmt(
+    expr: sql.Expr,
+    targets: Vec<sql.PlTarget>,
+    strict: bool,
+    using: Vec<sql.Expr>,
+    mut st: PlState,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let inner_text: str = eval_pl_text(expr, outer_text, at, limits, mut lake, pool, "query string of EXECUTE")?
+    let params: Vec<PlValue> = []
+    for u in using { params.push(eval_pl_expr(u, .None, outer_text, at, limits, mut lake, pool)?) }
+    let a: Answer = run_pl_dynamic_sql(inner_text, move params, outer_text, at, targets.len() > 0, limits, mut lake, pool)?
+    defer a.close()
+    if targets.len() > 0 {
+        assign_answer_into(mut a, targets, strict, mut st, outer_text, at, limits, mut lake, pool)?
+    } else {
+        let kind: PgCommandKind = a.pg_kind ?? .Utility { tag: "OK" }
+        update_diagnostics_for_stmt(kind, a, mut st, mut lake)
+    }
+}
+
+/// Parses and executes dynamic SQL text from PL/pgSQL `EXECUTE` / `FOR ... IN EXECUTE` using typed `PlValue` parameters.
+priv fn run_pl_dynamic_sql(
+    inner_text: str,
+    move params: Vec<PlValue>,
+    outer_text: str,
+    at: u64,
+    whole: bool,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    check_pl_health(pool)?
+    if inner_text.trim().len() == 0 {
+        fail inner_text_error(outer_text, at, 1, 1, "the query ends where a statement should be")
+    }
+    let (inner, wanted): (sql.Statement, u64) = sql.parse_statement(inner_text) catch {
+        sql.SyntaxError { at: there, what } => {
+            let (l, c) = sql.position(inner_text, there)
+            fail inner_text_error(outer_text, at, l, c, what)
+        }
+    }
+    if inner is .Begin { .. } | .Commit | .Rollback {
+        fail located(outer_text, at_error(at, "transactions cannot be started or ended inside EXECUTE"))
+    }
+    if inner is .AttachMemory { .. } {
+        fail located(outer_text, at_error(at, "ATTACH is not allowed inside EXECUTE"))
+    }
+    if sql.contains_do_block(inner) {
+        fail located(outer_text, at_error(at, "DO blocks cannot be run inside EXECUTE"))
+    }
+    if sql.contains_execute_immediate(inner) {
+        fail located(outer_text, at_error(at, "EXECUTE IMMEDIATE is not allowed inside EXECUTE"))
+    }
+    let given: u64 = params.len()
+    if given < wanted { fail .MissingValues { wanted: wanted, given: given } }
+    if given > wanted { fail .ExtraValues { wanted: wanted, given: given } }
+
+    lake.forget_names()
+    lake.forget_numbers()
+    lake.rejects.now.clear()
+    // PostgreSQL semantics: dynamic SQL text executed via `EXECUTE` / `FOR ... IN EXECUTE` sees only its
+    // `USING` parameters (`$1`, `$2`, ...), never the surrounding block's variables.
+    let prev_vars: Vec<PlFrame> = std.mem.replace<Vec<PlFrame>>(mut lake.pl_vars, [])
+    defer { lake.pl_vars = move prev_vars }
+    let prev_params: Vec<PlValue> = std.mem.replace<Vec<PlValue>>(mut lake.pl_params, move params)
+    defer { lake.pl_params = move prev_params }
+
+    let run_lim: Limits = Limits { whole: whole, time: 0, trial: 0, ..limits.clone() }
+    if lists_sequences(inner_text) { lake.learn_all(pool)? }
+    let filled: sql.Statement = lake.filled(inner, inner_text, [], run_lim, pool) catch {
+        Error.Query { line, column, what } if line > 0 && !what.starts_with("in this statement's text,") => {
+            fail inner_text_error(outer_text, at, line, column, what)
+        }
+        e => fail e,
+    }
+    let (resolved, own_text): (sql.Statement, str) = if filled is .Execute { call, immediate_fallback } {
+        if immediate_fallback && !lake.ready.any(|r: sql.Ready| -> bool { std.text.eq_ignore_ascii_case(r.name, "immediate") }) {
+            fail located(outer_text, at_error(at, "EXECUTE IMMEDIATE is not allowed inside EXECUTE"))
+        }
+        lake.executing(call, inner_text, run_lim, pool)?
+    } else {
+        (move filled, inner_text.clone())
+    }
+    run_resolved_statement(resolved, own_text, [], true, mut lake, pool, run_lim, .None)?
+}
+
+/// Applies `INTO [STRICT] targets` to `a`, updating `ROW_COUNT` and `FOUND`.
+priv fn assign_answer_into(
+    mut a: Answer,
+    targets: Vec<sql.PlTarget>,
+    strict: bool,
+    mut st: PlState,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if a.on_disk() { a.load()? }
+    let n: u64 = a.rows()
+    if n == 0 {
+        st.row_count = 0
+        lake.set_found(false)
+        if strict { fail .Raised { code: "P0002", what: "query returned no rows" } }
+        assign_nulls_to_targets(a, targets, outer_text, at, limits, mut lake, pool)?
+        return
+    }
+    if n > 1 && strict {
+        fail .Raised { code: "P0003", what: "query returned more than one row" }
+    }
+    assign_row_to_targets(a, 0, targets, outer_text, at, limits, mut lake, pool)?
+    st.row_count = 1
+    lake.set_found(true)
+}
+
+/// Assigns row `row` of `a` into `targets` (single `RECORD` target or 1+ scalar targets).
+priv fn assign_row_to_targets(
+    a: Answer,
+    row: u64,
+    targets: Vec<sql.PlTarget>,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if targets.len() == 1 && targets[0].field.len() == 0 {
+        if find_pl_var(lake, targets[0].name) is .Some((fi, vi)) && lake.pl_vars[fi].vars[vi].is_record {
+            let fields: Vec<(str, PlValue)> = []
+            for c in 0..a.ids.len() {
+                fields.push((a.names[c].clone(), extract_pl_value(a, row, c)?))
+            }
+            lake.pl_vars[fi].vars[vi].value = .Record { assigned: true, fields: move fields }
+            return
+        }
+    }
+    for i in 0..targets.len() {
+        let val: PlValue = if i < a.ids.len() { extract_pl_value(a, row, i)? } else { .Scalar { expr: exec.Ex.null(.Null) } }
+        assign_pl_value(targets[i], move val, outer_text, at, limits, mut lake, pool)?
+    }
+}
+
+/// Assigns NULLs to `targets` when non-STRICT `SELECT INTO` returns 0 rows.
+priv fn assign_nulls_to_targets(
+    a: Answer,
+    targets: Vec<sql.PlTarget>,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if targets.len() == 1 && targets[0].field.len() == 0 {
+        if find_pl_var(lake, targets[0].name) is .Some((fi, vi)) && lake.pl_vars[fi].vars[vi].is_record {
+            let fields: Vec<(str, PlValue)> = []
+            for c in 0..a.ids.len() {
+                let typ: exec.Type = a.types[c]
+                let shape: Vec<tabular.Part> = if typ is .Nested(_) { a.shape(c) } else { [] }
+                let en: Vec<str> = if typ is .Enum(_) { parse_enum_said(a, c) } else { [] }
+                fields.push((a.names[c].clone(), .Scalar { expr: exec.Ex.null(typ), shape: move shape, enum_names: move en }))
+            }
+            lake.pl_vars[fi].vars[vi].value = .Record { assigned: true, fields: move fields }
+            return
+        }
+    }
+    for t in targets {
+        assign_pl_value(t, .Scalar { expr: exec.Ex.null(.Null) }, outer_text, at, limits, mut lake, pool)?
+    }
+}
+
+/// Evaluates `value` and assigns it to `target` (`x` or `r.field`), casting to `target`'s declared type.
+priv fn exec_assign(
+    target: sql.PlTarget,
+    value: sql.Expr,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Some((fi, vi)) = find_pl_var(lake, target.name) else {
+        fail located(outer_text, at_error(target.at, "\"${target.name}\" is not a known variable"))
+    }
+    if lake.pl_vars[fi].vars[vi].is_constant {
+        fail located(outer_text, at_error(target.at, "variable \"${target.name}\" is declared CONSTANT"))
+    }
+    if target.field.len() == 0 {
+        if lake.pl_vars[fi].vars[vi].is_record {
+            fail located(outer_text, at_error(target.at, "cannot assign scalar expression directly to RECORD variable \"${target.name}\"; use SELECT ... INTO or FOR ... IN"))
+        }
+        let target_typ: Option<sql.TypeName> = lake.pl_vars[fi].vars[vi].typ.clone()
+        let val: PlValue = eval_pl_expr(value, target_typ, outer_text, at, limits, mut lake, pool)?
+        if lake.pl_vars[fi].vars[vi].not_null && pl_value_is_null(val) {
+            fail .Raised { code: "22004", what: "null value cannot be assigned to variable \"${target.name}\" declared NOT NULL" }
+        }
+        lake.pl_vars[fi].vars[vi].value = move val
+        return
+    }
+    if !lake.pl_vars[fi].vars[vi].is_record {
+        fail located(outer_text, at_error(target.at, "variable \"${target.name}\" is not a RECORD"))
+    }
+    let val: PlValue = eval_pl_expr(value, .None, outer_text, at, limits, mut lake, pool)?
+    assign_record_field(mut lake, fi, vi, target.name, target.field, move val, outer_text, target.at)?
+}
+
+/// Assigns an already-evaluated `PlValue` to `target`, casting to `target`'s declared type if needed.
+priv fn assign_pl_value(
+    target: sql.PlTarget,
+    move val: PlValue,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Some((fi, vi)) = find_pl_var(lake, target.name) else {
+        fail located(outer_text, at_error(target.at, "\"${target.name}\" is not a known variable"))
+    }
+    if lake.pl_vars[fi].vars[vi].is_constant {
+        fail located(outer_text, at_error(target.at, "variable \"${target.name}\" is declared CONSTANT"))
+    }
+    if target.field.len() > 0 {
+        if !lake.pl_vars[fi].vars[vi].is_record {
+            fail located(outer_text, at_error(target.at, "variable \"${target.name}\" is not a RECORD"))
+        }
+        assign_record_field(mut lake, fi, vi, target.name, target.field, move val, outer_text, target.at)?
+        return
+    }
+    if lake.pl_vars[fi].vars[vi].is_record {
+        if val is .Record { .. } {
+            lake.pl_vars[fi].vars[vi].value = move val
+            return
+        }
+        fail located(outer_text, at_error(target.at, "cannot assign scalar value to RECORD variable \"${target.name}\""))
+    }
+    let target_typ: Option<sql.TypeName> = lake.pl_vars[fi].vars[vi].typ.clone()
+    let cast_val: PlValue = match target_typ {
+        .Some(to) => cast_pl_value(move val, to, outer_text, at, limits, mut lake, pool)?,
+        .None => move val,
+    }
+    if lake.pl_vars[fi].vars[vi].not_null && pl_value_is_null(cast_val) {
+        fail .Raised { code: "22004", what: "null value cannot be assigned to variable \"${target.name}\" declared NOT NULL" }
+    }
+    lake.pl_vars[fi].vars[vi].value = move cast_val
+}
+
+priv fn assign_record_field(
+    mut lake: Lake,
+    fi: u64,
+    vi: u64,
+    rec_name: str,
+    field: str,
+    move val: PlValue,
+    outer_text: str,
+    at: u64,
+) fails { Error } {
+    let cur: PlValue = std.mem.replace<PlValue>(mut lake.pl_vars[fi].vars[vi].value, .Record { assigned: false, fields: [] })
+    let .Record { assigned, fields } = move cur else {
+        fail located(outer_text, at_error(at, "variable \"$rec_name\" is not a RECORD"))
+    }
+    if !assigned {
+        lake.pl_vars[fi].vars[vi].value = .Record { assigned: false, fields: move fields }
+        fail located(outer_text, at_error(at, "record \"$rec_name\" is not assigned yet"))
+    }
+    let found: bool = for f in mut fields {
+        if same_name(f.0, field) {
+            f.1 = move val
+            break true
+        }
+    } else { false }
+    lake.pl_vars[fi].vars[vi].value = .Record { assigned: true, fields: move fields }
+    if !found {
+        fail located(outer_text, at_error(at, "record \"$rec_name\" has no field \"$field\""))
+    }
+}
+
+/// Casts an already-evaluated `PlValue` to `to` using the engine's SQL cast semantics.
+priv fn cast_pl_value(
+    move val: PlValue,
+    to: sql.TypeName,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PlValue needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // Bind `val` via a temporary parameter slot so no text splicing occurs.
+    let prev: Vec<PlValue> = std.mem.replace<Vec<PlValue>>(mut lake.pl_params, [move val])
+    defer { lake.pl_params = move prev }
+    let cast_expr: sql.Expr = .Cast { arg: .Parameter { index: 0, name: "" }, to: to.clone() }
+    eval_pl_expr(cast_expr, .None, outer_text, at, limits, mut lake, pool)?
+}
+
+/// Finds the innermost variable named `name` on `lake.pl_vars`, returning `(frame_idx, var_idx)`.
+priv fn find_pl_var(lake: Lake, name: str) -> Option<(u64, u64)> {
+    let i: u64 = lake.pl_vars.len()
+    while i > 0 {
+        i -= 1
+        for j in 0..lake.pl_vars[i].vars.len() {
+            if same_name(lake.pl_vars[i].vars[j].name, name) {
+                return .Some((i, j))
+            }
+        }
+    }
+    .None
+}
+
+/// Executes `RAISE` (rethrow if `format` is `.None`, else format `%`/`%%` and emit notice or fail with `P0001`).
+priv fn exec_raise(
+    level: sql.RaiseLevel,
+    format: Option<str>,
+    args: Vec<sql.Expr>,
+    mut st: PlState,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Some(fmt) = format else {
+        let .Some(err) = st.active_error else {
+            fail located(outer_text, at_error(at, "RAISE without parameters cannot be used outside an exception handler"))
+        }
+        fail err.clone()
+    }
+    let arg_texts: Vec<str> = []
+    for a in args {
+        let v: PlValue = eval_pl_expr(a, .None, outer_text, at, limits, mut lake, pool)?
+        arg_texts.push(show_pl_value_for_raise(v, outer_text, at, limits, mut lake, pool)?)
+    }
+    let msg: str = format_raise_message(fmt, arg_texts, outer_text, at)?
+    if level == .Exception {
+        fail .Raised { code: "P0001", what: move msg }
+    }
+    let sev: str = match level {
+        .Debug => "DEBUG",
+        .Log => "LOG",
+        .Info => "INFO",
+        .Notice => "NOTICE",
+        .Warning => "WARNING",
+        .Exception => "ERROR",
+    }
+    let entry: u64 = NOTICE_OVERHEAD + sev.len() + msg.len()
+    let budget: u64 = std.num.min(limits.memory, limits.own_memory)
+    let cap: u64 = if budget == std.u64.MAX { std.u64.MAX } else { budget / 2 }
+    if st.notice_bytes > std.u64.saturating_sub(cap, entry) {
+        lake.notices.clear()
+        fail .Memory { what: "out of memory: held RAISE notices exceed the memory limit (${budget / 1_000_000} MB). More of --memory allows more" }
+    }
+    st.notice_bytes += entry
+    lake.notices.push(Notice { level: move sev, message: move msg })
+}
+
+/// Formats a PL/pgSQL `RAISE` format string (`%` for next arg, `%%` for literal `%`).
+priv fn format_raise_message(fmt: str, args: Vec<str>, outer_text: str, at: u64) -> str fails { Error } {
+    let b: [u8] = fmt
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let arg_idx: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' {
+            if i + 1 < b.len() && b[i + 1] == '%' {
+                out.push('%')
+                i += 2
+            } else {
+                if arg_idx >= args.len() {
+                    fail located(outer_text, at_error(at, "too few parameters specified for RAISE"))
+                }
+                out.push_bytes(std.bytes.of_str(args[arg_idx]))
+                arg_idx += 1
+                i += 1
+            }
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    if arg_idx < args.len() {
+        fail located(outer_text, at_error(at, "too many parameters specified for RAISE"))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Converts a `PlValue` to its PostgreSQL `RAISE` display string (`<NULL>` for NULL).
+priv fn show_pl_value_for_raise(
+    val: PlValue,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if pl_value_is_null(val) { return "<NULL>" }
+    if val is .Scalar { expr, .. } && expr.op == .Const && expr.typ == .Text {
+        return expr.s.clone()
+    }
+    let as_txt: PlValue = cast_pl_value(val.clone(), sql.TypeName { name: "varchar", params: [] }, outer_text, at, limits, mut lake, pool)?
+    if as_txt is .Scalar { expr, .. } && expr.op == .Const { expr.s.clone() } else { "<NULL>" }
+}
+
+/// Whether `e` may require `expand_statement` (macros, sequences, session variables, subqueries, or session options).
+priv fn expr_needs_expand(e: sql.Expr, lake: Lake) -> bool {
+    if lake.kept.macros.len() + lake.kept.types.len() + lake.kept.variables.len() + lake.kept.tables.len() > 0
+        || lake.kept.nulls is .Some(_) || lake.kept.descending || lake.kept.idle || lake.kept.first
+        || !lake.kept.dividing.is_usual() || lake.kept.zone.len() > 0 || lake.kept.arrows || lake.kept.collation.len() > 0
+    {
+        return true
+    }
+    expr_has_call_or_query(e)
+}
+
+priv fn expr_has_call_or_query(e: sql.Expr) -> bool {
+    if e is .Call { .. } | .Scalar { .. } | .Exists { .. } | .InQuery { .. } | .Quantified { .. } { return true }
+    for x in sql.inside(e) { if expr_has_call_or_query(x) { return true } }
+    false
+}
+
+/// Evaluates a PL/pgSQL expression (which may reference block variables, `format(...)`, sequences, or SQL subqueries).
+/// Pure constant expressions without subqueries or draws fold directly without allocating a `Runner`.
+/// Expressions with subqueries, sequences, or volatile functions run through `run_numbered` (sharing its
+/// access checks, transaction sequence lookahead, and per-expression `Error.Numbers` retry loop).
+priv fn eval_pl_expr(
+    e: sql.Expr,
+    cast_to_type: Option<sql.TypeName>,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PlValue needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    check_pl_health(pool)?
+    let expr: sql.Expr = match cast_to_type {
+        .Some(to) => .Cast { arg: e.clone(), to: to.clone() },
+        .None => e.clone(),
+    }
+
+    // Fast path without `lake.filled`: avoids lowercasing `outer_text` and expanding the AST on simple loop expressions
+    // such as `cnt := cnt + 1` or `r.v = 0 OR r.v = 4999999`.
+    if !expr_needs_expand(e, lake) {
+        if try_fold_pl_expr(expr, outer_text, lake.now(), lake.lucky(), lake)? is .Some(folded) { return move folded }
+    }
+
+    lake.forget_names()
+    lake.forget_numbers()
+    let q: sql.Query = sql.select_from([sql.SelectItem { expr: move expr, alias: "v", text: "" }], [], [])
+    let filled_stmt: sql.Statement = lake.filled(.Query { query: move q }, outer_text, [], limits, pool)?
+    let .Query { query: filled_q } = move filled_stmt else { fail located(outer_text, at_error(at, "expected an expression")) }
+
+    // Second fast path after expansion (handles pure calls like `format(...)`, `quote_ident(...)`, session vars/macros).
+    if filled_q.body is .Select { select } && select.items.len() == 1 && !has_query(select.items[0].expr) {
+        if try_fold_pl_expr(select.items[0].expr, outer_text, lake.now(), lake.lucky(), lake)? is .Some(folded) { return move folded }
+    }
+
+    let run_lim: Limits = Limits { whole: true, time: 0, trial: 0, ..limits.clone() }
+    let a: Answer = run_numbered(.Query { query: move filled_q }, outer_text, [], mut lake, pool, run_lim, .None)?
+    defer a.close()
+    if a.rows() != 1 || a.ids.len() != 1 {
+        fail located(outer_text, at_error(at, "expression returned ${a.rows()} rows instead of 1"))
+    }
+    extract_pl_value(a, 0, 0)?
+}
+
+priv fn try_fold_pl_expr(expr: sql.Expr, outer_text: str, now: i64, lucky: exec.Luck, lake: Lake) -> Option<PlValue> fails { Error } {
+    let b: Binder = new_binder([], [], now, lucky)
+    b.caller = lake.caller.clone()
+    b.zone = lake.kept.zone.clone()
+    b.arrows = lake.kept.arrows
+    b.clocks = true
+    b.dress = dress_of(lake.kept.collation) catch { err => fail located(outer_text, err) }
+    b.pl_vars = lake.pl_bindings()
+    b.pl_params = lake.pl_params.clone()
+    let bound: Result<exec.Ex, exec.Error> = try bind_expr(mut b, expr)
+    match move bound {
+        .Ok(x) if b.params.len() == 0 && b.pending.len() == 0 && !x.draws() && !b.sown && (x.op == .Const || x.op == .Null) => {
+            let shape: Vec<tabular.Part> = if x.typ is .Nested(k) { b.shapes[k.to_u64()].clone() } else { [] }
+            let en: Vec<str> = if x.typ is .Enum(k) { b.enums[k.to_u64()].clone() } else { [] }
+            .Some(.Scalar { expr: move x, shape: move shape, enum_names: move en })
+        }
+        .Ok(_) => .None,
+        .Err(err) => fail located(outer_text, err),
+    }
+}
+
+priv fn eval_pl_bool(
+    e: sql.Expr,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let val: PlValue = eval_pl_expr(e, .Some(sql.TypeName { name: "boolean", params: [] }), outer_text, at, limits, mut lake, pool)?
+    match val {
+        .Scalar { expr, .. } => expr.op == .Const && expr.v != 0,
+        .Record { .. } => false,
+    }
+}
+
+priv fn eval_pl_text(
+    e: sql.Expr,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    what: str,
+) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let val: PlValue = eval_pl_expr(e, .Some(sql.TypeName { name: "varchar", params: [] }), outer_text, at, limits, mut lake, pool)?
+    if pl_value_is_null(val) { fail .Raised { code: "22004", what: "$what cannot be NULL" } }
+    match val {
+        .Scalar { expr, .. } => expr.s.clone(),
+        .Record { .. } => fail located(outer_text, at_error(at, "$what must be text")),
+    }
+}
+
+priv fn pl_value_is_null(v: PlValue) -> bool {
+    match v {
+        .Scalar { expr, .. } => expr.op == .Null || expr.typ == .Null,
+        .Record { assigned, .. } => !assigned,
+    }
+}
+
+priv fn pl_value_i64(v: PlValue) -> i64 {
+    match v {
+        .Scalar { expr, .. } => expr.v,
+        .Record { .. } => 0,
+    }
+}
+
+/// Extracts a typed `PlValue` from cell `(row, col)` of `a` without text-splicing.
+priv fn extract_pl_value(a: Answer, row: u64, col: u64) -> PlValue fails { Error } {
+    let typ: exec.Type = a.types[col]
+    let shape: Vec<tabular.Part> = if typ is .Nested(_) { a.shape(col) } else { [] }
+    let en: Vec<str> = if typ is .Enum(_) { parse_enum_said(a, col) } else { [] }
+    if a.is_null(row, col) {
+        return .Scalar { expr: exec.Ex.null(typ), shape: move shape, enum_names: move en }
+    }
+    let v: exec.Ex = a.runner.ctx.constant(a.table, row, a.ids[col]) catch { e => fail located("", e) }
+    if typ != v.typ && !(typ is .Nested(_)) {
+        v.typ = typ
+    }
+    .Scalar { expr: move v, shape: move shape, enum_names: move en }
+}
+
+/// Recovers enum labels from `a.said[col]` (`ENUM('a', 'b')`).
+priv fn parse_enum_said(a: Answer, col: u64) -> Vec<str> {
+    if col >= a.said.len() || a.said[col].len() == 0 { return [] }
+    if (try sql.parse_type(a.said[col])) is .Ok(.One { name }) { name.words.clone() } else { [] }
+}

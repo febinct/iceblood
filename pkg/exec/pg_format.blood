@@ -1,0 +1,181 @@
+/// PostgreSQL-compatible `quote_ident`, `quote_literal`, and `format` for PL/pgSQL expressions.
+namespace exec
+
+/// PostgreSQL reserved and type-function keywords (lowercase, space-delimited) that `quote_ident` must quote.
+priv const PG_RESERVED_WORDS: str = " all analyse analyze and any array as asc asymmetric authorization binary both case cast check collate collation column concurrently constraint create cross current_catalog current_date current_role current_schema current_time current_timestamp current_user default deferrable desc distinct do else end except false fetch for foreign freeze from full grant group having ilike in initially inner intersect into is isnull join lateral leading left like limit localtime localtimestamp natural not notnull null offset on only or order outer overlaps placing primary references returning right select session_user similar some symmetric system_user table tablesample then to trailing true union unique user using variadic verbose when where window with "
+
+/// Whether `a` requires double-quoting under PostgreSQL `quote_ident` rules.
+priv fn pg_ident_needs_quotes(a: [u8]) -> bool {
+    if a.len() == 0 { return true }
+    let c0: u8 = a[0]
+    if !((c0 >= 'a' && c0 <= 'z') || c0 == '_') { return true }
+    for i in 1..a.len() {
+        let c: u8 = a[i]
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return true }
+    }
+    let word: str = std.text.from_utf8_lossy(a)
+    PG_RESERVED_WORDS.contains(" $word ")
+}
+
+/// Appends PostgreSQL `quote_ident(a)` to `out`.
+pub fn pg_quote_ident(a: [u8], mut out: Vec<u8>) {
+    if !pg_ident_needs_quotes(a) {
+        out.push_bytes(a)
+        return
+    }
+    out.push('"')
+    for b in a {
+        if b == '"' { out.push('"') }
+        out.push(b)
+    }
+    out.push('"')
+}
+
+/// Appends PostgreSQL `quote_literal(a)` to `out` (using `E'...'` when `a` contains a backslash).
+pub fn pg_quote_literal(a: [u8], mut out: Vec<u8>) {
+    let has_bs: bool = for b in a { if b == '\\' { break true } } else { false }
+    if has_bs { out.push('E') }
+    out.push('\'')
+    for b in a {
+        if b == '\'' {
+            out.push('\'')
+            out.push('\'')
+        } else if has_bs && b == '\\' {
+            out.push('\\')
+            out.push('\\')
+        } else {
+            out.push(b)
+        }
+    }
+    out.push('\'')
+}
+
+/// Counts Unicode scalar values in UTF-8 bytes `b` for field-width padding.
+priv fn utf8_chars(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for x in b { if (x & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+/// Parses an unsigned decimal integer starting at `at`, returning `(value, new_at)` or `.None` on overflow/absent.
+priv fn pg_parse_uint(s: [u8], at: u64) -> Option<(u64, u64)> {
+    let i: u64 = at
+    if i >= s.len() || !is_digit(s[i]) { return .None }
+    let v: u64 = 0
+    while i < s.len() && is_digit(s[i]) {
+        if v > 1_000_000_000 { return .None }
+        v = v * 10 + (s[i] - '0').to_u64()
+        i += 1
+    }
+    .Some((v, i))
+}
+
+/// Runs PostgreSQL `format(fmt, args...)` on `p`, appending the result to `out`.
+/// Returns `""` on success or an error message on failure.
+pub fn pg_format_layout(p: Layout, mut out: Vec<u8>) -> str {
+    if p.given.len() == 0 { return "format() requires at least 1 argument" }
+    let fmt: [u8] = p.held[p.given[0].from..p.given[0].to]
+    let i: u64 = 0
+    let next_arg: u64 = 1
+    let piece: Vec<u8> = []
+    while i < fmt.len() {
+        if fmt[i] != '%' {
+            out.push(fmt[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= fmt.len() { return "unterminated format() type specifier" }
+        if fmt[i] == '%' {
+            out.push('%')
+            i += 1
+            continue
+        }
+        // Optional position `n$`
+        let pos: Option<u64> = .None
+        if pg_parse_uint(fmt, i) is .Some((n, after)) && after < fmt.len() && fmt[after] == '$' {
+            if n == 0 { return "format specifies argument 0, but arguments are numbered from 1" }
+            pos = .Some(n)
+            i = after + 1
+        }
+        // Optional `-` flag
+        let left_align: bool = false
+        if i < fmt.len() && fmt[i] == '-' {
+            left_align = true
+            i += 1
+        }
+        // Optional width: integer or `*` or `*n$`
+        let width: u64 = 0
+        if i < fmt.len() && fmt[i] == '*' {
+            i += 1
+            let w_idx: u64 = if pg_parse_uint(fmt, i) is .Some((wn, wafter)) && wafter < fmt.len() && fmt[wafter] == '$' {
+                if wn == 0 { return "format specifies argument 0, but arguments are numbered from 1" }
+                i = wafter + 1
+                wn
+            } else {
+                let cur: u64 = next_arg
+                next_arg += 1
+                cur
+            }
+            if w_idx >= p.given.len() { return "too few arguments for format()" }
+            let wg: Given = p.given[w_idx]
+            if wg.kind != .Null {
+                let ws: str = std.text.from_utf8_lossy(p.held[wg.from..wg.to]).trim().clone()
+                let wv: i64 = std.text.parse_i64(ws) catch { std.Malformed { .. } | std.Overflow { .. } => return "width argument of format() must be an integer" }
+                if wv < 0 {
+                    left_align = true
+                    width = if wv == std.i64.MIN { 10_000_000 } else { (-wv).to_u64() }
+                } else {
+                    width = wv.to_u64()
+                }
+                if width > 10_000_000 { return "format() width is too large" }
+            }
+        } else if pg_parse_uint(fmt, i) is .Some((wn, wafter)) {
+            if wn > 10_000_000 { return "format() width is too large" }
+            width = wn
+            i = wafter
+        }
+        if i >= fmt.len() { return "unterminated format() type specifier" }
+        let kind: u8 = fmt[i]
+        i += 1
+        if !(kind is 's' | 'I' | 'L') { return "unrecognized format() type specifier \"${std.text.from_utf8_lossy([kind])}\"" }
+        let arg_idx: u64 = match pos {
+            .Some(n) => {
+                next_arg = n + 1
+                n
+            }
+            .None => {
+                let cur: u64 = next_arg
+                next_arg += 1
+                cur
+            }
+        }
+        if arg_idx >= p.given.len() { return "too few arguments for format()" }
+        let g: Given = p.given[arg_idx]
+        piece.clear()
+        match kind {
+            's' => {
+                if g.kind != .Null { piece.push_bytes(p.held[g.from..g.to]) }
+            }
+            'I' => {
+                if g.kind == .Null { return "null values cannot be formatted as an SQL identifier" }
+                pg_quote_ident(p.held[g.from..g.to], mut piece)
+            }
+            'L' => {
+                if g.kind == .Null { piece.push_bytes(b"NULL") }
+                else { pg_quote_literal(p.held[g.from..g.to], mut piece) }
+            }
+            _ => {}
+        }
+        let chars: u64 = utf8_chars(piece)
+        if width > chars {
+            let pad: u64 = width - chars
+            if !left_align { for _ in 0..pad { out.push(' ') } }
+            out.push_bytes(piece)
+            if left_align { for _ in 0..pad { out.push(' ') } }
+        } else {
+            out.push_bytes(piece)
+        }
+    }
+    ""
+}

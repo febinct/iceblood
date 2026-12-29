@@ -29,6 +29,8 @@ pub enum Error {
     Numbers { name: str, used: u64 }
     /// Who the statement runs for may not do it.
     Forbidden { what: str }
+    /// Raised by `RAISE EXCEPTION` (`P0001`) or PL/pgSQL runtime conditions (`P0002`, `P0003`, `22004`).
+    Raised { code: str, what: str }
 }
 
 /// What such an error says.
@@ -156,6 +158,12 @@ pub struct Lake {
     priv lent_writes: bool = false,
     /// Reusable immutable hash join builds across queries: see join_cache.blood.
     priv join_cache: Option<Box<JoinCache>> = .None,
+    /// Active PL/pgSQL block variable frames while a DO block runs (innermost last).
+    priv pl_vars: Vec<PlFrame> = [],
+    /// Typed parameter values bound for PL/pgSQL `EXECUTE ... USING` or cast helpers.
+    priv pl_params: Vec<PlValue> = [],
+    /// Notices emitted by `RAISE NOTICE|INFO|WARNING|DEBUG|LOG` during the current statement.
+    priv notices: Vec<Notice> = [],
     /// Parsed SQL queries of views, keyed by view identity and validated against the view's SQL text.
     priv parsed_views: Map<str, (str, sql.Query, u64)> = Map.new(),
 }
@@ -460,11 +468,11 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     defer pool.trace.end(binding)
     let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, lake, pool, opt)?
     let luck: exec.Luck = lake.lucky()
-    let s: Statement = bind_with_tables(q, mut tables, known, pivots, lake.now(), luck, clocks, lake.caller) catch { e => fail located(text, e) }
+    let s: Statement = bind_with_tables(q, mut tables, known, pivots, lake.now(), luck, clocks, lake.caller, lake.pl_bindings(), lake.pl_params) catch { e => fail located(text, e) }
     let drew: bool = s.sown || s.luck != luck
     if lake.recalls { lake.recall_query(names, text, known, tables, drew) }
     let views_timed: bool = tables.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).timed })
-    let volatile: bool = names.timed || views_timed || drew || lake.numbers.len() > 0 || names.pivots.len() > 0
+    let volatile: bool = names.timed || views_timed || drew || lake.numbers.len() > 0 || names.pivots.len() > 0 || lake.pl_vars.len() > 0 || lake.pl_params.len() > 0
     let cacheable: Vec<bool> = if volatile { [] } else { [is_cacheable_table(t, lake) for t in tables] }
     let join_meta: Option<Box<JoinMeta>> = if !volatile && cacheable.any(|b: bool| -> bool { b }) {
         .Some(Box.new(JoinMeta {
@@ -522,8 +530,10 @@ pub struct Answer {
     priv order: Option<Order> = .None,
     /// How long that has taken, in nanoseconds.
     pub sorting: u64 = 0,
-    /// PostgreSQL command kind of a statement resolved from `EXECUTE` or `EXECUTE IMMEDIATE`.
+    /// PostgreSQL command kind of a statement resolved from `EXECUTE`, `EXECUTE IMMEDIATE`, or `DO`.
     pub pg_kind: Option<PgCommandKind> = .None,
+    /// Notices raised during execution (e.g., `RAISE NOTICE` in a `DO` block).
+    pub notices: Vec<Notice> = [],
 }
 
 /// An ORDER BY that is left to whoever reads the rows, so that sorted ones aren't written to disk once more.
