@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+import warnings
 
 from wire import PgServer
 
@@ -220,20 +221,25 @@ def _check_sqlalchemy_sync(driver: str, port: int, token: str):
         with engine.connect() as sc:
             res = sc.execute(sa.text("SELECT id, name, amt FROM t_drv WHERE id = :id"), {"id": 2}).fetchall()
             assert res == [(2, "beta", decimal.Decimal("-3.25"))], f"{driver}: {res}"
-        insp = sa.inspect(engine)
-        assert insp.default_schema_name == "main", f"{driver} default_schema_name={insp.default_schema_name!r}"
-        assert "main" in insp.get_schema_names()
-        assert "t_drv" in insp.get_table_names()
-        assert "v_drv" in insp.get_view_names()
-        cols = insp.get_columns("t_drv")
-        assert [c["name"] for c in cols] == ["id", "name", "amt"], f"{driver} inspect columns={cols}"
-        assert insp.get_pk_constraint("t_drv")["constrained_columns"] == []
-        assert insp.get_foreign_keys("t_drv") == []
-        assert insp.get_unique_constraints("t_drv") == []
-        assert insp.get_check_constraints("t_drv") == []
-        assert insp.get_indexes("t_drv") == []
-        vdef = insp.get_view_definition("v_drv")
-        assert vdef and "t_drv" in vdef, f"{driver} view def={vdef!r}"
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", sa.exc.SAWarning)
+            insp = sa.inspect(engine)
+            assert insp.default_schema_name == "main", f"{driver} default_schema_name={insp.default_schema_name!r}"
+            assert "main" in insp.get_schema_names()
+            assert "t_drv" in insp.get_table_names()
+            assert "v_drv" in insp.get_view_names()
+            cols = insp.get_columns("t_drv")
+            assert [c["name"] for c in cols] == ["id", "name", "amt"], f"{driver} inspect columns={cols}"
+            assert isinstance(cols[0]["type"], sa.Integer), f"{driver} id type={cols[0]['type']!r}"
+            assert isinstance(cols[1]["type"], sa.String), f"{driver} name type={cols[1]['type']!r}"
+            assert isinstance(cols[2]["type"], sa.Numeric) and cols[2]["type"].precision == 10 and cols[2]["type"].scale == 2, f"{driver} amt type={cols[2]['type']!r}"
+            assert insp.get_pk_constraint("t_drv")["constrained_columns"] == []
+            assert insp.get_foreign_keys("t_drv") == []
+            assert insp.get_unique_constraints("t_drv") == []
+            assert insp.get_check_constraints("t_drv") == []
+            assert insp.get_indexes("t_drv") == []
+            vdef = insp.get_view_definition("v_drv")
+            assert vdef and "t_drv" in vdef, f"{driver} view def={vdef!r}"
 
         # INSERT ... RETURNING + rollback in explicit transaction
         with engine.connect() as sc:
@@ -295,20 +301,25 @@ def _check_sqlalchemy_asyncpg(port: int, token: str):
                 assert res == [(2, "beta", decimal.Decimal("-3.25"))], f"asyncpg: {res}"
 
             def do_inspect(sync_conn):
-                insp = sa.inspect(sync_conn)
-                assert insp.default_schema_name == "main", f"asyncpg default_schema_name={insp.default_schema_name!r}"
-                assert "main" in insp.get_schema_names()
-                assert "t_drv" in insp.get_table_names()
-                assert "v_drv" in insp.get_view_names()
-                cols = insp.get_columns("t_drv")
-                assert [c["name"] for c in cols] == ["id", "name", "amt"], f"asyncpg inspect columns={cols}"
-                assert insp.get_pk_constraint("t_drv")["constrained_columns"] == []
-                assert insp.get_foreign_keys("t_drv") == []
-                assert insp.get_unique_constraints("t_drv") == []
-                assert insp.get_check_constraints("t_drv") == []
-                assert insp.get_indexes("t_drv") == []
-                vdef = insp.get_view_definition("v_drv")
-                assert vdef and "t_drv" in vdef, f"asyncpg view def={vdef!r}"
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", sa.exc.SAWarning)
+                    insp = sa.inspect(sync_conn)
+                    assert insp.default_schema_name == "main", f"asyncpg default_schema_name={insp.default_schema_name!r}"
+                    assert "main" in insp.get_schema_names()
+                    assert "t_drv" in insp.get_table_names()
+                    assert "v_drv" in insp.get_view_names()
+                    cols = insp.get_columns("t_drv")
+                    assert [c["name"] for c in cols] == ["id", "name", "amt"], f"asyncpg inspect columns={cols}"
+                    assert isinstance(cols[0]["type"], sa.Integer), f"asyncpg id type={cols[0]['type']!r}"
+                    assert isinstance(cols[1]["type"], sa.String), f"asyncpg name type={cols[1]['type']!r}"
+                    assert isinstance(cols[2]["type"], sa.Numeric) and cols[2]["type"].precision == 10 and cols[2]["type"].scale == 2, f"asyncpg amt type={cols[2]['type']!r}"
+                    assert insp.get_pk_constraint("t_drv")["constrained_columns"] == []
+                    assert insp.get_foreign_keys("t_drv") == []
+                    assert insp.get_unique_constraints("t_drv") == []
+                    assert insp.get_check_constraints("t_drv") == []
+                    assert insp.get_indexes("t_drv") == []
+                    vdef = insp.get_view_definition("v_drv")
+                    assert vdef and "t_drv" in vdef, f"asyncpg view def={vdef!r}"
 
             async with engine.connect() as ac:
                 await ac.run_sync(do_inspect)

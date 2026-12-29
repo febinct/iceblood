@@ -1,14 +1,52 @@
 /// PostgreSQL `to_regtype`, `to_regclass`, `::regtype`, and `::regclass` binding and visible-relation lookup.
 namespace engine
 
-/// Returns whether `q` or any opened view in `tables` mentions `to_regclass` or a `regclass` cast.
-priv fn query_uses_regclass(q: sql.Query, tables: [TableInfo]) -> bool {
+/// Returns whether `q`, any opened view in `tables`, any bound parameter in `known`, or any active PL/pgSQL
+/// variable/parameter uses `to_regclass`, a `regclass` cast, or a `REGCLASS` value.
+priv fn query_uses_regclass(q: sql.Query, tables: [TableInfo], known: [exec.Ex], lake: Lake) -> bool {
     if regclass_in_query(q) { return true }
+    if known.any(|x: exec.Ex| -> bool { x.typ == .RegClass }) { return true }
+    if pl_has_regclass(lake) { return true }
     for t in tables {
         if t.view.len() > 0 && regclass_in_query(t.view[0].query) { return true }
         if t.instead.len() > 0 && regclass_in_query(t.instead[0]) { return true }
     }
     false
+}
+
+priv fn pl_val_has_regclass(v: PlValue) -> bool {
+    match v {
+        .Scalar { expr, .. } => expr.typ == .RegClass,
+        .Record { fields, .. } => fields.any(|p: (str, PlValue)| -> bool { pl_val_has_regclass(p.1) }),
+    }
+}
+
+priv fn pl_has_regclass(lake: Lake) -> bool {
+    for f in lake.pl_vars {
+        for v in f.vars {
+            if pl_val_has_regclass(v.value) { return true }
+        }
+    }
+    for p in lake.pl_params {
+        if pl_val_has_regclass(p) { return true }
+    }
+    false
+}
+
+priv fn regclass_in_filling(f: Filling) -> bool {
+    f.others.any(|e: sql.Expr| -> bool { regclass_in_expr(e) }) || f.inner.any(|p: (i32, sql.Expr)| -> bool { regclass_in_expr(p.1) })
+}
+
+priv fn regclass_in_returning(items: [sql.SelectItem]) -> bool {
+    items.any(|it: sql.SelectItem| -> bool { regclass_in_expr(it.expr) })
+}
+
+priv fn regclass_in_amending(m: Amending) -> bool {
+    regclass_in_returning(m.items) || regclass_in_filling(m.f) || regclass_in_returning(m.returned.items)
+}
+
+priv fn maybe_regclasses(needed: bool, mut lake: Lake, pool: objstore.Pool) -> Option<str> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if needed { .Some(visible_regclasses(mut lake, pool)?) } else { .None }
 }
 
 priv fn regclass_in_type(t: sql.TypeName) -> bool {
@@ -18,8 +56,48 @@ priv fn regclass_in_type(t: sql.TypeName) -> bool {
     false
 }
 
+priv fn regclass_in_edge(e: sql.Edge) -> bool {
+    match e {
+        .Start | .Current | .End => false,
+        .Preceding { by } | .Following { by } => regclass_in_expr(by),
+    }
+}
+
+priv fn regclass_in_match(m: sql.Match) -> bool {
+    if regclass_in_ref(m.input) { return true }
+    if m.partition.any(|it: sql.SelectItem| -> bool { regclass_in_expr(it.expr) }) { return true }
+    if m.order.any(|o: sql.OrderItem| -> bool { regclass_in_expr(o.expr) }) { return true }
+    if m.measures.any(|p: (sql.Expr, str)| -> bool { regclass_in_expr(p.0) }) { return true }
+    if m.defines.any(|p: (str, sql.Expr)| -> bool { regclass_in_expr(p.1) }) { return true }
+    false
+}
+
+priv fn regclass_in_window(w: sql.Window) -> bool {
+    if w.partition.any(|e: sql.Expr| -> bool { regclass_in_expr(e) }) { return true }
+    if w.order.any(|o: sql.OrderItem| -> bool { regclass_in_expr(o.expr) }) { return true }
+    if regclass_in_edge(w.frame.from) || regclass_in_edge(w.frame.to) { return true }
+    if w.pattern.any(|m: sql.Match| -> bool { regclass_in_match(m) }) { return true }
+    false
+}
+
+priv fn regclass_in_moment(m: sql.Moment) -> bool {
+    match m {
+        .Version(e) | .Time(e) | .Branch(e) | .Tag(e) => regclass_in_expr(e),
+    }
+}
+
+priv fn regclass_in_pivot_on(o: sql.PivotOn) -> bool {
+    if o.on.any(|e: sql.Expr| -> bool { regclass_in_expr(e) }) { return true }
+    if o.values.any(|it: sql.SelectItem| -> bool { regclass_in_expr(it.expr) }) { return true }
+    if o.query.any(|q: sql.Query| -> bool { regclass_in_query(q) }) { return true }
+    false
+}
+
 priv fn regclass_in_expr(e: sql.Expr) -> bool {
     match e {
+        .Column { .. } | .Number { .. } | .Text { .. } | .Bool(_) | .Null | .Parameter { .. } => false,
+        .Star { swap, .. } => swap.any(|p: (sql.Expr, str)| -> bool { regclass_in_expr(p.0) }),
+        .Columns { which, .. } => regclass_in_expr(which),
         .Cast { arg, to } => regclass_in_type(to) || regclass_in_expr(arg),
         .Call { call } => {
             let low: str = std.text.lower(call.name)
@@ -28,6 +106,7 @@ priv fn regclass_in_expr(e: sql.Expr) -> bool {
             for (_, a) in call.named { if regclass_in_expr(a) { return true } }
             for f in call.filter { if regclass_in_expr(f) { return true } }
             for o in call.order { if regclass_in_expr(o.expr) { return true } }
+            for w in call.over { if regclass_in_window(w) { return true } }
             false
         }
         .Binary { left, right, .. } => regclass_in_expr(left) || regclass_in_expr(right),
@@ -40,18 +119,21 @@ priv fn regclass_in_expr(e: sql.Expr) -> bool {
         .Case { operand, whens, other } => operand.any(|x: sql.Expr| -> bool { regclass_in_expr(x) }) || whens.any(|x: sql.Expr| -> bool { regclass_in_expr(x) }) || other.any(|x: sql.Expr| -> bool { regclass_in_expr(x) }),
         .Row { items } => items.any(|x: sql.Expr| -> bool { regclass_in_expr(x) }),
         .Exists { query } | .Scalar { query } => regclass_in_query(query),
-        _ => false,
     }
 }
 
 priv fn regclass_in_ref(r: sql.TableRef) -> bool {
     match r {
+        .Table { .. } => false,
         .Derived { query, .. } => regclass_in_query(query),
         .Join { left, right, on, .. } => regclass_in_ref(left) || regclass_in_ref(right) || on.any(|x: sql.Expr| -> bool { regclass_in_expr(x) }),
+        .Unnest { args, .. } => args.any(|x: sql.Expr| -> bool { regclass_in_expr(x) }),
+        .Past { moment, .. } => regclass_in_moment(moment),
         .Function { args, named, .. } => args.any(|x: sql.Expr| -> bool { regclass_in_expr(x) }) || named.any(|p: (str, sql.Expr)| -> bool { regclass_in_expr(p.1) }),
-        .Pivot { source, .. } | .Unpivot { source, .. } | .Sampled { source, .. } => regclass_in_ref(source),
-        .Match { spec } => regclass_in_ref(spec.input),
-        _ => false,
+        .Pivot { source, on, made, .. } => regclass_in_ref(source) || on.any(|o: sql.PivotOn| -> bool { regclass_in_pivot_on(o) }) || made.any(|it: sql.SelectItem| -> bool { regclass_in_expr(it.expr) }),
+        .Unpivot { source, items, .. } => regclass_in_ref(source) || items.any(|it: sql.SelectItem| -> bool { regclass_in_expr(it.expr) }),
+        .Sampled { source, sample } => regclass_in_ref(source) || regclass_in_expr(sample.count),
+        .Match { spec } => regclass_in_match(spec),
     }
 }
 
@@ -68,12 +150,14 @@ priv fn regclass_in_group(g: sql.GroupItem) -> bool {
 priv fn regclass_in_body(b: sql.Body) -> bool {
     match b {
         .Select { select } => {
+            if select.on.any(|e: sql.Expr| -> bool { regclass_in_expr(e) }) { return true }
             if select.from.any(|f: sql.TableRef| -> bool { regclass_in_ref(f) }) { return true }
             if select.items.any(|it: sql.SelectItem| -> bool { regclass_in_expr(it.expr) }) { return true }
             if select.filter.any(|e: sql.Expr| -> bool { regclass_in_expr(e) }) { return true }
             if select.group.any(|g: sql.GroupItem| -> bool { regclass_in_group(g) }) { return true }
             if select.having.any(|e: sql.Expr| -> bool { regclass_in_expr(e) }) { return true }
             if select.qualify.any(|e: sql.Expr| -> bool { regclass_in_expr(e) }) { return true }
+            if select.sample.any(|s: sql.Sample| -> bool { regclass_in_expr(s.count) }) { return true }
             false
         }
         .Set { left, right, .. } => regclass_in_body(left) || regclass_in_body(right),
@@ -85,6 +169,7 @@ priv fn regclass_in_body(b: sql.Body) -> bool {
 priv fn regclass_in_query(q: sql.Query) -> bool {
     for cte in q.with {
         for cq in cte.query { if regclass_in_query(cq) { return true } }
+        for k in cte.keys { if regclass_in_expr(k.expr) { return true } }
     }
     if regclass_in_body(q.body) { return true }
     if q.order.any(|o: sql.OrderItem| -> bool { regclass_in_expr(o.expr) }) { return true }
@@ -143,28 +228,33 @@ priv fn regtype_to_text(e: exec.Ex) -> exec.Ex {
 
 /// Evaluates or binds `to_regclass(x)` (`strict == false`) or `x::regclass` (`strict == true`).
 priv fn text_to_regclass(b: Binder, e: exec.Ex, strict: bool) -> exec.Ex fails { exec.Error } {
+    let .Some(table) = b.regclasses else { fail unsupported("to_regclass() isn't supported here") }
     if e.op == .Null || e.typ == .Null { return exec.Ex.null(.RegClass) }
     if e.op == .Const {
-        let got: Option<i64> = exec.parse_pg_regclass(e.s, b.regclasses, strict) catch { re => fail .Value { what: re.what } }
+        let got: Option<i64> = exec.parse_pg_regclass(e.s, table, strict) catch { re => fail .Value { what: re.what } }
         return match got {
             .Some(oid) => constant(.RegClass, oid),
             .None => exec.Ex.null(.RegClass),
         }
     }
-    call_of(.Word(.PgReg(.ParseClass)), .RegClass, [e.clone(), exec.Ex.text(b.regclasses), exec.Ex.int(if strict { 1 } else { 0 })])
+    call_of(.Word(.PgReg(.ParseClass)), .RegClass, [e.clone(), exec.Ex.text(table), exec.Ex.int(if strict { 1 } else { 0 })])
 }
 
 /// Evaluates or binds `regclass::text`.
-priv fn regclass_to_text(b: Binder, e: exec.Ex) -> exec.Ex {
+priv fn regclass_to_text(b: Binder, e: exec.Ex) -> exec.Ex fails { exec.Error } {
+    let .Some(table) = b.regclasses else { fail unsupported("to_regclass() isn't supported here") }
     if e.op == .Null || e.typ == .Null { return exec.Ex.null(.Text) }
-    if e.op == .Const { return exec.Ex.text(exec.show_regclass(e.v, b.regclasses)) }
-    call_of(.Word(.PgReg(.ShowClass)), .Text, [exec.Ex.text(b.regclasses), e.clone()])
+    if e.op == .Const { return exec.Ex.text(exec.show_regclass(e.v, table)) }
+    call_of(.Word(.PgReg(.ShowClass)), .Text, [exec.Ex.text(table), e.clone()])
 }
 
 /// Casts to or from `.RegType` / `.RegClass`.
 priv fn cast_reg(mut b: Binder, e: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
     if e.typ == t { return unmarked(e.clone()) }
-    if e.op == .Null || e.typ == .Null { return exec.Ex.null(t) }
+    if e.op == .Null || e.typ == .Null {
+        if t == .RegClass && b.regclasses is .None { fail unsupported("to_regclass() isn't supported here") }
+        return exec.Ex.null(t)
+    }
     if e.typ == .RegType {
         if t == .Text { return regtype_to_text(e) }
         if t == .Int { return named(e.clone(), .Int) }
@@ -173,7 +263,7 @@ priv fn cast_reg(mut b: Binder, e: exec.Ex, t: exec.Type) -> exec.Ex fails { exe
         fail wrong("REGTYPE can't become ${t.name()}")
     }
     if e.typ == .RegClass {
-        if t == .Text { return regclass_to_text(b, e) }
+        if t == .Text { return regclass_to_text(b, e)? }
         if t == .Int { return named(e.clone(), .Int) }
         if t.is_whole() { return cast(named(e.clone(), .Int), t)? }
         if t == .RegType { return named(e.clone(), .RegType) }
@@ -186,7 +276,10 @@ priv fn cast_reg(mut b: Binder, e: exec.Ex, t: exec.Type) -> exec.Ex fails { exe
     }
     if t == .RegClass {
         if e.typ == .Text { return text_to_regclass(b, e, true)? }
-        if e.typ == .Int || e.typ.is_whole() { return named(based(e.clone()), .RegClass) }
+        if e.typ == .Int || e.typ.is_whole() {
+            if b.regclasses is .None { fail unsupported("to_regclass() isn't supported here") }
+            return named(based(e.clone()), .RegClass)
+        }
         fail wrong("${e.typ.name()} can't become REGCLASS")
     }
     fail wrong("${e.typ.name()} can't become ${t.name()}")

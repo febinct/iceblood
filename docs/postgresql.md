@@ -16,7 +16,7 @@ with psycopg.connect("postgresql://me:secret@127.0.0.1:5432/iceblood", autocommi
     print(conn.execute("SELECT id, total FROM shop.orders WHERE id > %s", (1,)).fetchall())
 ```
 
-Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy (`postgresql+psycopg2://`, `postgresql+psycopg://`, `postgresql+asyncpg://`). Supports `to_regtype`, `to_regclass`, and `::regtype`/`::regclass` casts.
+Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy (`postgresql+psycopg2://`, `postgresql+psycopg://`, `postgresql+asyncpg://`). Supports `to_regtype`, `to_regclass`, and `::regtype`/`::regclass` casts (stored and returned as numeric OIDs in Arrow IPC, Parquet, and Iceberg tables; shown as names in text outputs).
 
 ## Signing in
 
