@@ -31,6 +31,7 @@ sql-compare/fuzz.py 1 600
 sql-compare/distinct_counts.py 1 300
 sql-compare/uneven.py 1 60
 sql-compare/top_texts.py 1 15
+sql-compare/pair_keys.py 1 15
 sql-compare/equal_names.py 1 1500
 security/places.py
 security/lockdown.py
@@ -68,6 +69,7 @@ plain-parquet/large_pages.py
 plain-parquet/null_columns.py 1 40
 plain-parquet/not_equal_pruning.py
 plain-parquet/mixed_sources.py 1 12
+plain-parquet/pieces.py 1 8
 plain-parquet/open_files.py 1 2
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100

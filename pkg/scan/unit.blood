@@ -101,6 +101,15 @@ priv struct Unit {
     priv before: u64 = 0,
     /// The worker that is to take it after the one before, see [[Turn.me]], or 0.
     priv kept_for: u64 = 0,
+    /// Live rows of this unit counted in [[State.rows_queued]] while waiting in a queue.
+    priv counted_rows: u64 = 0,
+}
+
+/// Number of live rows in `u`.
+priv fn live_count(u: Unit) -> u64 {
+    let n: u64 = 0
+    for x in u.live { n += std.u64.popcount(x) }
+    n
 }
 
 /// Whether a scan of `df` reads column `c` for nothing but its own filter, so that a row group whose statistics prove the filter needs
@@ -952,9 +961,12 @@ priv fn plan_units_prepared(
             u.columns[o.col].filter = true
             u.columns[o.col].used = true
         }
+        let intact: bool = df.keep.len() == 0 && df.deleted.is_empty() && df.keyed.len() == 0 && spec.either.len() == 0 && inside is .None
+        let pages_before: u64 = stats.pages_pruned
         prune_pages(meta, g, cols, bytes, at, spec, mut u, mut stats)?
         // Bloom filters and dictionaries only skip, as page bounds do.
         if spec.blind {
+            if intact && stats.pages_pruned == pages_before { u.counted_rows = rows }
             out.push(move u)
             continue
         }
@@ -977,6 +989,7 @@ priv fn plan_units_prepared(
             for p in group_dictionaries(meta, g, cols, spec, small) { if u.columns[p.col].filter { u.hints.push(p.clone()) } }
         }
         if check_blooms && u.probes.len() > 0 && blooms_exclude(mut u, bytes, at, mut stats) { continue }
+        if intact && stats.pages_pruned == pages_before { u.counted_rows = rows }
         out.push(move u)
     }
     if spec.emit_ordered && spec.reverse_rows { out.reverse() }
@@ -1696,7 +1709,7 @@ priv fn range_in_runs(u: Unit, spec: ScanSpec, c: u64) -> Option<IntRange> {
     let col: view UnitColumn = u.columns[c]
     if col.missing || !col.used || col.len > MOST_IN_RUNS || col.spec.leveled || spec.columns[c].kind == .Str { return .None }
     let .Some(r) = range_of(spec, c) else { return .None }
-    if r.lo > r.hi { .None } else { .Some(r) }
+    if r.lo > r.hi || (r.lo == std.i64.MIN && r.hi == std.i64.MAX) { .None } else { .Some(r) }
 }
 
 /// The chunks that [[narrow]] reads.
@@ -1766,6 +1779,7 @@ priv fn split_rest(u: Unit, from: u64, parts: u64) -> Vec<Unit> requires parts >
         p.cut = true
         p.rivals = .None
         p.left_at = 0
+        p.counted_rows = 0
         clear_rows(mut p.live, 0, start)
         clear_rows(mut p.live, at, u.rows)
         out.push(move p)
