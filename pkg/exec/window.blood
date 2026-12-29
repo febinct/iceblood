@@ -41,10 +41,10 @@ priv fn places(cx: Context, table: u64, ids: Vec<u64>) -> Vec<u64> fails { Error
 
 /// Marks the places from `base` on whose row differs from the one before in column `c`.
 @overflow(wrap)
-priv fn mark_steps(c: Col, order: [u32], base: u64, mut out: [u32]) {
+priv fn mark_steps(c: Col, real: bool, order: [u32], base: u64, mut out: [u32]) {
     let first: u64 = if base == 0 { 1 } else { 0 }
     let xs: [i64] = c.vals
-    if c.typ == .Double {
+    if real {
         for i in first..out.len() { out[i] = out[i] | (if !same_real(xs[order[base + i].to_u64()], xs[order[base + i - 1].to_u64()]) { 1u32 } else { 0u32 }) }
     } else {
         for i in first..out.len() { out[i] = out[i] | (if xs[order[base + i].to_u64()] != xs[order[base + i - 1].to_u64()] { 1u32 } else { 0u32 }) }
@@ -56,6 +56,15 @@ priv fn mark_steps(c: Col, order: [u32], base: u64, mut out: [u32]) {
     if c.nulls { for i in first..out.len() { if c.has(order[base + i].to_u64()) != c.has(order[base + i - 1].to_u64()) { out[i] = 1 } } }
 }
 
+/// Whether double column `c` contains -0.0 anywhere.
+priv fn col_has_neg_zero(c: Col) -> bool needs { std.tasks.Tasks } {
+    if c.typ != .Double || c.vals.len() == 0 { return false }
+    let n: u64 = c.vals.len()
+    if n <= STRETCH_ROWS { return has_neg_zero(c.vals, n) }
+    let jobs: Vec<u64> = [k * STRETCH_ROWS for k in 0..(n + STRETCH_ROWS - 1) / STRETCH_ROWS]
+    std.tasks.par_map<u64, bool>(jobs, |from: u64| -> bool { has_neg_zero(c.vals[from..std.num.min(n, from + STRETCH_ROWS)], std.num.min(STRETCH_ROWS, n - from)) }).any(|x: bool| -> bool { x })
+}
+
 /// Rows that a worker takes at a time.
 priv const STRETCH_ROWS: u64 = 32_768
 
@@ -63,9 +72,10 @@ priv const STRETCH_ROWS: u64 = 32_768
 /// also ends where one of `outer` does.
 priv fn runs(r: Rows, order: Vec<u32>, at: Vec<u64>, outer: Vec<u32>) -> (Vec<u32>, Vec<u32>) needs { std.tasks.Tasks } {
     let n: u64 = order.len()
+    let reals: Vec<bool> = [col_has_neg_zero(r.cols[c]) for c in at]
     let from: Vec<u32> = Vec.filled<u32>(n, 0)
     std.tasks.par_for_chunks_mut<u32>(mut from.slice_mut(0, n), STRETCH_ROWS, |k: u64, mut out: [u32]| {
-        for c in at { mark_steps(r.cols[c], order, k * STRETCH_ROWS, mut out) }
+        for i in 0..at.len() { mark_steps(r.cols[at[i]], reals[i], order, k * STRETCH_ROWS, mut out) }
         if outer.len() > 0 { for i in 0..out.len() { if outer[k * STRETCH_ROWS + i].to_u64() == k * STRETCH_ROWS + i { out[i] = 1 } } }
     })
     run_ends(move from)

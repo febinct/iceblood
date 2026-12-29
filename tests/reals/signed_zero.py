@@ -527,7 +527,7 @@ def check_lazy_switch(program, root, db, rng):
             in_neg = (rg == neg_rg)
             # Only inject -0.0 in the targeted row group; all other row groups have ONLY +0.0.
             z = -0.0 if (in_neg and idx % 7 == 0) else 0.0
-            d_small.append(z if idx % 5 == 0 else float(idx % 4))
+            d_small.append(z if idx % 5 == 0 else float(1 + (idx % 3)))
             # Rising key (sorted) except -0.0 appears in the targeted RG.
             d_rise.append(-0.0 if (in_neg and idx == rg * rgs + rgs // 2) else float(idx // 32))
             d_mix.append(z if idx % 11 == 0 else float((idx * 17) % 2500 - 1250))
