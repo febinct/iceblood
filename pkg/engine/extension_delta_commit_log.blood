@@ -19,6 +19,9 @@ priv struct DeltaTombstone {
 
 priv struct DeltaHistory {
     priv version: i64 = -1,
+    priv snapshot: i64 = -1,
+    priv mapping_max: i64 = 0,
+    priv physical_paths: Map<str, i64> = Map.new(),
     priv hint: i64 = -1,
     priv tip_digest: str = "",
     priv hint_tag: str = "",
@@ -81,6 +84,7 @@ priv fn delta_prior_file(mut h: DeltaHistory, action: str, value: ledger.Doc) fa
     if h.sizes.lookup(path) is .Some(bytes) && bytes != size { fail delta_bad_log("file size changed at $path") }
     h.sizes.insert(path.clone(), size)
     let dv = value.get("deletionVector") ?? "null"
+    if dv != "null" && !h.dv { fail delta_bad_log("deletion vector without protocol support") }
     let changed = value.get("dataChange") ?? ""
     if changed != "true" && changed != "false" { fail delta_bad_log("invalid dataChange") }
     if action == "remove" {
@@ -99,35 +103,63 @@ priv fn delta_prior_file(mut h: DeltaHistory, action: str, value: ledger.Doc) fa
     }
 }
 
-priv fn delta_prior_owner(plan: DeltaPlan, value: ledger.Doc) -> i64 fails { Error } {
+priv fn delta_prior_owner(mut h: DeltaHistory, plan: DeltaPlan, value: ledger.Doc) fails { Error } {
     let params = delta_log_doc(value.get("operationParameters") ?? "")?
     if value.text("operation") != .Some("CONVERT") || params.text("convertedFrom") != .Some("DuckLake") ||
         params.text("duckLakeTableUuid") != .Some(plan.table_uuid.clone()) || params.text("duckLakeSchemaUuid") != .Some(plan.schema_uuid.clone()) {
         fail delta_bad_log("not an export of this DuckLake table")
     }
     let snapshot = std.text.parse_i64(params.text("duckLakeSnapshotId") ?? "") catch { _ => fail delta_bad_log("invalid DuckLake snapshot") }
-    if snapshot < 0 || snapshot > plan.snapshot { fail delta_bad_log("stale DuckLake snapshot") }
-    value.long("timestamp") ?? fail delta_bad_log("missing commit timestamp")
+    if snapshot < 0 || snapshot < h.snapshot || snapshot > plan.snapshot { fail delta_bad_log("stale DuckLake snapshot") }
+    h.snapshot = snapshot
+    h.time_ms = value.long("timestamp") ?? fail delta_bad_log("missing commit timestamp")
 }
 
-/// Removing the last vector does not authorize a protocol downgrade.
-priv fn delta_prior_features(mut h: DeltaHistory, value: ledger.Doc) fails { Error } {
+priv fn delta_prior_features(value: ledger.Doc) -> Vec<str> fails { Error } {
     let r = value.long("minReaderVersion") ?? 0
     let w = value.long("minWriterVersion") ?? 0
-    if r == 1 && w == 2 && value.items.len() == 2 { return }
+    if r == 1 && w == 2 && value.items.len() == 2 { return [] }
     if r != 3 || w != 7 || value.items.len() != 4 { fail delta_bad_log("unsupported protocol") }
     let features = value.get("readerFeatures") ?? fail delta_bad_log("missing reader features")
     if value.get("writerFeatures") != .Some(features.clone()) { fail delta_bad_log("unsupported writer features") }
     let names = value.list("readerFeatures") catch { _ => fail delta_bad_log("invalid features") }
     if names.len() == 0 { fail delta_bad_log("empty reader features") }
+    let supported: Vec<str> = []
     for raw in names {
         let name = std.json.decode<str>(raw) catch { _ => fail delta_bad_log("invalid feature name") }
-        match name {
-            "deletionVectors" => h.dv = true,
-            "typeWidening" => h.widening = true,
-            _ => fail delta_bad_log("unsupported table feature $name"),
-        }
+        if !(name is "deletionVectors" | "typeWidening" | "columnMapping") { fail delta_bad_log("unsupported table feature $name") }
+        if supported.contains(name) { fail delta_bad_log("duplicate table feature $name") }
+        supported.push(move name)
     }
+    move supported
+}
+
+/// Validate the properties and schema of this version together. A later
+/// version cannot repair an ambiguous mapping in an earlier snapshot.
+priv fn delta_prior_protocol(mut h: DeltaHistory, value: ledger.Doc, schema: str) fails { Error } {
+    let features = delta_prior_features(value)?
+    let config = delta_log_doc(h.configuration)?
+    let maximum = 0i64
+    if features.contains("columnMapping") {
+        let raw = config.text("delta.columnMapping.maxColumnId") ?? fail delta_bad_log("missing maxColumnId")
+        maximum = std.text.parse_i64(raw) catch { _ => fail delta_bad_log("invalid maxColumnId") }
+        if maximum <= 0 || maximum > 2147483647 { fail delta_bad_log("invalid maxColumnId") }
+    }
+    if maximum < h.mapping_max { fail delta_bad_log("column mapping downgrade") }
+    let expected = delta_configuration(features, maximum)
+    if config.items.len() != expected.len() { fail delta_bad_log("inconsistent table configuration") }
+    for (key, setting) in expected {
+        if config.text(key) != .Some(setting.clone()) { fail delta_bad_log("inconsistent $key") }
+    }
+    let dv = features.contains("deletionVectors")
+    let widening = features.contains("typeWidening")
+    // Stock recomputes features from live files. Restore them when adopting
+    // that history, even if the last vector or widened column was dropped.
+    if h.native_checkpoint && (h.dv && !dv || h.widening && !widening) { fail delta_bad_log("protocol downgrade") }
+    delta_schema_transition(h.schema_json, h.mapping_max, schema, maximum, widening, mut h.physical_paths)?
+    h.mapping_max = maximum
+    h.dv = h.dv || dv
+    h.widening = h.widening || widening
 }
 
 priv fn delta_log_bytes(path: str, pool: objstore.Pool) -> Vec<u8> needs { std.sys.Fs, objstore.Host } fails { Error } {
@@ -148,11 +180,16 @@ priv fn delta_prior_commit(mut h: DeltaHistory, plan: DeltaPlan, path: str, pool
 {
     let body = delta_log_text(path, pool)?
     delta_replay_commit(mut h, plan, body)?
-    h.tip_digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(body)))
+    // Schema selection depends on every version, including dropped ids.
+    let digest = std.crypto.Sha256.new()
+    digest.update(std.bytes.of_str(h.tip_digest))
+    digest.update(std.bytes.of_str(body))
+    h.tip_digest = std.enc.hex_str(digest.finish())
 }
 
 priv fn delta_replay_commit(mut h: DeltaHistory, plan: DeltaPlan, body: str) fails { Error } {
     let n = 0u64
+    let schema = ""
     for line in body.split("\n") {
         if line.trim().len() == 0 { continue }
         let record = delta_log_doc(line.trim())?
@@ -160,7 +197,7 @@ priv fn delta_replay_commit(mut h: DeltaHistory, plan: DeltaPlan, body: str) fai
         let (kind, raw) = record.items[0]
         let value = delta_log_doc(raw)?
         if n == 0 && kind == "commitInfo" {
-            h.time_ms = delta_prior_owner(plan, value)?
+            delta_prior_owner(mut h, plan, value)?
             let exporter = value.text("engineInfo") ?? ""
             h.native_checkpoint = match exporter {
                 "Iceblood" => true,
@@ -170,10 +207,11 @@ priv fn delta_replay_commit(mut h: DeltaHistory, plan: DeltaPlan, body: str) fai
         } else if n == 1 && kind == "metaData" {
             if value.text("id") != .Some(delta_table_identity(plan)) { fail delta_bad_log("foreign table id") }
             h.name = value.text("name") ?? fail delta_bad_log("missing name")
-            h.schema_json = value.text("schemaString") ?? fail delta_bad_log("missing schema")
+            schema = value.text("schemaString") ?? fail delta_bad_log("missing schema")
             h.configuration = value.get("configuration") ?? fail delta_bad_log("missing configuration")
         } else if n == 2 && kind == "protocol" {
-            delta_prior_features(mut h, value)?
+            delta_prior_protocol(mut h, value, schema)?
+            h.schema_json = std.mem.take(mut schema)
             h.protocol = raw.clone()
         } else if n >= 3 && (kind == "remove" || kind == "add") {
             delta_prior_file(mut h, kind, value)?

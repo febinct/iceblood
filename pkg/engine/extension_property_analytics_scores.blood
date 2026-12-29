@@ -1,0 +1,107 @@
+namespace engine
+
+/// The signed package includes both CSR padding slots when it distributes
+/// dangling mass. They have no incident edges and are never output rows.
+priv fn analytic_pagerank(adj: Vec<Vec<u64>>, pool: objstore.Pool) -> Vec<sql.Expr> fails { Error } {
+    let n = adj.len() + 2
+    let size = n.to_f64()
+    let ranks: Vec<f64> = [1.0 / size for _ in 0..n]
+    let incoming: Vec<f64> = [0.0 for _ in 0..n]
+    // The L1 difference contracts by at least a factor of 0.85 per
+    // iteration from at most 2. Keep a finite bound for numerical errors.
+    for _ in 0..128 {
+        check_stopped(pool)?
+        let dangling = 0.0
+        for i in 0..n {
+            if i >= adj.len() || adj[i].len() == 0 { dangling += ranks[i]; continue }
+            let share = ranks[i] / adj[i].len().to_f64()
+            for j in adj[i] { incoming[j] += share }
+        }
+        let delta = 0.0
+        for i in 0..n {
+            let score = (1.0 - 0.85) / size + 0.85 * (incoming[i] + dangling / size)
+            delta = std.num.max(delta, std.f64.abs(score - ranks[i]))
+            ranks[i] = score
+            incoming[i] = 0.0
+        }
+        if delta < 1e-6 { return [sql.Expr.Text { value: json.show_real(ranks[i]) } for i in 0..adj.len()] }
+    }
+    fail said("DuckPGQ PageRank did not converge")
+}
+
+priv fn analytic_root(mut parent: Vec<u64>, start: u64) -> u64 {
+    let root = start
+    while parent[root] != root { root = parent[root] }
+    let i = start
+    while i != root {
+        let next = parent[i]
+        parent[i] = root
+        i = next
+    }
+    root
+}
+
+/// Component ids are vertex ordinals, not application keys. Link the
+/// current representative to the neighbor's in snapshot traversal order.
+priv fn analytic_components(adj: Vec<Vec<u64>>, pool: objstore.Pool) -> Vec<sql.Expr> fails { Error } {
+    let parent: Vec<u64> = [i for i in 0..adj.len()]
+    for i in 0..adj.len() {
+        if i % 4096 == 0 { check_stopped(pool)? }
+        let root = analytic_root(mut parent, i)
+        for j in adj[i] {
+            let other = analytic_root(mut parent, j)
+            parent[root] = other
+            root = other
+        }
+    }
+    let result: Vec<sql.Expr> = []
+    for i in 0..adj.len() { result.push(number_of(analytic_root(mut parent, i))) }
+    move result
+}
+
+/// Orient each pair by (degree, ordinal). Intersect only forward lists,
+/// so a hub does not cause a quadratic scan and each triangle is found
+/// exactly once. Each contributes two ordered neighbor pairs per vertex.
+priv fn analytic_triangles(forward: Vec<Vec<u64>>, mut counts: Vec<u64>, pool: objstore.Pool) fails { Error } {
+    let marked: Vec<bool> = [false for _ in forward]
+    let visits = 0u64
+    for i in 0..forward.len() {
+        if i % 256 == 0 { check_stopped(pool)? }
+        for j in forward[i] { marked[j] = true }
+        for j in forward[i] {
+            visits += forward[j].len()
+            if visits >= 16384 { check_stopped(pool)?; visits = 0 }
+            for k in forward[j] {
+                if marked[k] { counts[i] += 2; counts[j] += 2; counts[k] += 2 }
+            }
+        }
+        for j in forward[i] { marked[j] = false }
+    }
+}
+
+priv fn analytic_clustering(move adj: Vec<Vec<u64>>, pool: objstore.Pool) -> Vec<sql.Expr> fails { Error } {
+    for neighbors in mut adj { check_stopped(pool)?; neighbors.sort(); neighbors.dedup() }
+    let degree: Vec<u64> = [neighbors.len() for neighbors in adj]
+    let loops: Vec<bool> = [adj[i].contains(i) for i in 0..adj.len()]
+    let counts: Vec<u64> = [0 for _ in adj]
+    for i in 0..adj.len() {
+        // A self-loop puts i in its own neighborhood. Count its outgoing
+        // pairs plus the reverse pairs, with (i, i) counted only once.
+        if loops[i] { counts[i] = 2 * degree[i] - 1 }
+        let forward: Vec<u64> = []
+        for j in adj[i] {
+            if j == i { continue }
+            if loops[j] { counts[i] += 1 }
+            if degree[i] < degree[j] || degree[i] == degree[j] && i < j { forward.push(j) }
+        }
+        adj[i] = move forward
+    }
+    analytic_triangles(adj, mut counts, pool)?
+    let result: Vec<sql.Expr> = []
+    for i in 0..degree.len() {
+        let d = degree[i].to_f32()
+        let score: f32 = if d < 2.0 { 0.0 } else { counts[i].to_f32() / (d * (d - 1.0)) }
+        result.push(.Text { value: exec.show_single(score.to_f64()) })
+    }
+    move result
+}

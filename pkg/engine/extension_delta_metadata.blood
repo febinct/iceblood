@@ -14,6 +14,11 @@ priv struct DeltaPlan {
     priv inline: Vec<DeltaInline> = [],
     priv widening: bool = false,
     priv retain_dv: bool = false,
+    priv mapping_max: i64 = 0,
+    priv forced_mapping: bool = false,
+    priv prior_schema: str = "",
+    priv prior_max: i64 = 0,
+    priv prior_snapshot: i64 = -1,
     priv checked_tip: Option<(i64, str)> = .None,
     priv current_snapshot: i64 = 0,
     priv checkpoint_budget: u64 = std.u64.MAX,
@@ -33,6 +38,10 @@ priv struct DeltaFile {
     priv path: str,
     priv size: i64,
     priv records: i64,
+    priv begin: i64 = 0,
+    priv mapping_id: Option<i64> = .None,
+    priv rewritten: bool = false,
+    priv source: Option<str> = .None,
     priv modified_ms: i64 = 0,
     priv data_change: bool = true,
     priv stats: str = "",
@@ -119,7 +128,7 @@ priv fn delta_part(path: str, offset: u64, len: u64, pool: objstore.Pool) -> Vec
     move bytes
 }
 
-priv fn delta_check_file(path: str, size: i64, records: i64, schema: DeltaSchema, lake: Lake, pool: objstore.Pool)
+priv fn delta_check_file(path: str, size: i64, records: i64, lake: Lake, pool: objstore.Pool) -> parquet.FileMetaData
     needs { std.sys.Fs, objstore.Host } fails { Error }
 {
     check_external_path(lake, path)?
@@ -135,50 +144,99 @@ priv fn delta_check_file(path: str, size: i64, records: i64, schema: DeltaSchema
     let parsed = parquet.read_metadata_tail(data, bytes) catch { e => fail said("invalid DuckLake data file $path: $e") }
     let .Ok(meta) = move parsed else { fail said("incomplete DuckLake data file $path") }
     if meta.num_rows != records { fail said("DuckLake record count mismatch for $path") }
-    let ends = delta_parquet_ends(meta.schema)?
-    delta_parquet_struct(schema.columns, schema.roots, meta.schema, ends, 0)?
+    move meta
 }
 
-priv fn delta_active_files(db: str, mut plan: DeltaPlan, schema: DeltaSchema, mut lake: Lake, pool: objstore.Pool)
+priv fn delta_active_files(db: str, mut plan: DeltaPlan, mut lake: Lake, pool: objstore.Pool)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let layout = delta_metadata_query(db, "select * from ducklake_data_file limit 0", ["ducklake_data_file"], mut lake, pool)?
     defer layout.close()
-    let mapping = if contains_ci(layout.names, "mapping_id") { "mapping_id" } else { "null::bigint" }
-    let q = "select data_file_id::bigint, path, coalesce(path_is_relative,true), file_size_bytes::bigint, record_count::bigint, $mapping from ducklake_data_file where table_id = ${plan.id} and end_snapshot is null order by data_file_id"
+    let mapping = if contains_ci(layout.names, "mapping_id") { "mapping_id" } else { "null" }
+    let q = "select data_file_id::bigint, path, coalesce(path_is_relative,true), file_size_bytes::bigint, record_count::bigint, $mapping::bigint, begin_snapshot::bigint from ducklake_data_file where table_id = ${plan.id} and end_snapshot is null order by data_file_id"
     let a = delta_metadata_query(db, q, ["ducklake_data_file"], mut lake, pool)?
     defer a.close()
     let paths: Map<str, bool> = Map.new()
     for i in 0..a.rows() {
         for k in 0..5 { if a.is_null(i,k) { fail said("null in DuckLake data file metadata") } }
-        if !a.is_null(i, 5) {
-            plan.held = .Some(("needs_rewrite", "DuckLake field mappings require a rewrite before exporting to Delta"))
-            return
-        }
         let id = a.column(0).vals[i]
         let size = a.column(3).vals[i]
         let records = a.column(4).vals[i]
-        let path = delta_data_path(plan.root, a.show(i, 1), a.column(2).vals[i] != 0)?
-        if records < 0 || id < 0 || (paths.lookup(path) ?? false) || i > 0 && a.column(0).vals[i-1] == id {
+        if a.is_null(i, 6) || records < 0 || id < 0 || i > 0 && a.column(0).vals[i-1] == id {
             fail said("invalid or duplicate DuckLake data file $id")
         }
-        paths.insert(path.clone(), true)
-        delta_check_file("${plan.root}/$path", size, records, schema, lake, pool)?
-        plan.files.push(DeltaFile { id, path: move path, size, records })
+        let file = DeltaFile { id, path: "", size, records, begin: a.column(6).vals[i] }
+        if !a.is_null(i, 5) {
+            file.mapping_id = .Some(a.column(5).vals[i])
+            plan.forced_mapping = true
+        }
+        let raw = a.show(i, 1)
+        let relative = a.column(2).vals[i] != 0
+        // Imported objects may live outside the table. Never publish
+        // their absolute paths or modify them in place.
+        if !relative && file.mapping_id is .Some(_) {
+            let path = delta_location(raw)?
+            if !path.starts_with("${plan.root}/") {
+                if has_glob_meta(path) || objstore.is_local(path) &&
+                    (!path.starts_with("/") || path.len() < 2 || !stays_inside(path[1..].clone().split("/"))) {
+                    fail said("invalid imported DuckLake data path")
+                }
+                file.source = .Some(move path)
+            }
+        }
+        if file.source is .None { file.path = delta_data_path(plan.root, raw, relative)? }
+        let key = file.source.clone() ?? "${plan.root}/${file.path}"
+        if paths.contains(key) { fail said("duplicate DuckLake data file $id") }
+        paths.insert(move key, true)
+        plan.files.push(move file)
     }
+}
+
+priv fn delta_physical_files(db: str, mut plan: DeltaPlan, schema: DeltaSchema, mut lake: Lake, pool: objstore.Pool, budget: u64) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let left = budget
+    let staged = 0u64
+    for i in 0..plan.files.len() {
+        let path = plan.files[i].source.clone() ?? "${plan.root}/${plan.files[i].path}"
+        let meta = delta_check_file(path, plan.files[i].size, plan.files[i].records, lake, pool)?
+        delta_evolve_file(db, mut plan, i, schema, meta, mut lake, pool, left)?
+        if plan.held is .Some(_) { return left }
+        if plan.files[i].path.len() == 0 || plan.files[i].source is .Some(_) && !plan.files[i].rewritten {
+            fail said("imported DuckLake file requires a rewrite")
+        }
+        while staged < plan.inline.len() {
+            let size = plan.inline[staged].bytes.len()
+            if size > left { fail said("Delta rewrite exceeds memory limit") }
+            left -= size
+            staged += 1
+        }
+    }
+    left
 }
 
 priv fn delta_plan(db: str, t: DeltaRelation, registry: Vec<(str, str)>, budget: u64, mut lake: Lake, pool: objstore.Pool) -> DeltaPlan
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let plan = delta_initial_plan(db, t, mut lake, pool)?
+    let old = delta_history(plan, lake, pool)?
+    plan.checked_tip = .Some((old.version, move old.tip_digest))
+    plan.prior_schema = move old.schema_json
+    plan.prior_max = old.mapping_max
+    plan.prior_snapshot = old.snapshot
+    delta_active_files(db, mut plan, mut lake, pool)?
     let schema = delta_plan_schema(db, mut plan, mut lake, pool)?
     if plan.held is .Some(_) { return move plan }
-    delta_active_files(db, mut plan, schema, mut lake, pool)?
-    if plan.held is .Some(_) { return move plan }
     delta_deletes(db, mut plan, mut lake, pool)?
-    delta_plan_stats(db, mut plan, mut lake, pool)?
-    delta_inline(t, registry, db, mut plan, schema, mut lake, pool, budget)?
-    for f in mut plan.files { f.path = std.text.join([objstore.encode_part(p) for p in f.path.split("/")], "/") }
+    let left = delta_physical_files(db, mut plan, schema, mut lake, pool, budget)?
+    if plan.held is .Some(_) { return move plan }
+    delta_plan_stats(db, mut plan, schema, mut lake, pool)?
+    delta_inline(t, registry, db, mut plan, schema, mut lake, pool, left)?
+    let paths: Map<str, bool> = Map.new()
+    for f in mut plan.files {
+        if paths.contains(f.path) { fail said("duplicate Delta output path") }
+        paths.insert(f.path.clone(), true)
+        f.path = std.text.join([objstore.encode_part(p) for p in f.path.split("/")], "/")
+    }
     move plan
 }

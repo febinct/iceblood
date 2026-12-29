@@ -1,0 +1,126 @@
+/// Bind each source field once, at the snapshot that wrote the file. Only
+/// the resulting DuckLake ids are compared to the current table schema.
+namespace engine
+
+priv struct DeltaLayout {
+    priv columns: Vec<DeltaColumn> = [],
+    priv positions: Map<i64, u64> = Map.new(),
+    priv names: Set<str> = Set.new(),
+}
+
+priv fn delta_source_struct(old: DeltaSchema, indices: Vec<u64>, sources: DeltaSources, fields: Vec<parquet.SchemaElement>, ends: Vec<u64>, at: u64, parent: i64, mut out: DeltaLayout) fails { Error } {
+    let names: Map<str, u64> = Map.new()
+    let ids: Map<i64, u64> = Map.new()
+    let j = at+1
+    while j < ends[at] {
+        let e = fields[j]
+        let key = std.text.lower(e.name)
+        if e.name.contains("\0") || names.contains(key) { fail said("invalid or duplicate Parquet field ${e.name}") }
+        let _ = out.names.insert("$parent:$key")
+        names.insert(move key, j)
+        if !sources.explicit && e.field_id is .Some(id) && id >= 0 {
+            if ids.contains(id.to_i64()) { fail said("duplicate Parquet field id $id") }
+            ids.insert(id.to_i64(), j)
+        }
+        j = ends[j]
+    }
+    for i in indices {
+        let c = old.columns[i]
+        if sources.partitions.contains(c.id) { continue }
+        let name = c.name.clone()
+        if sources.explicit {
+            let .Some(mapped) = sources.names.get_view(c.id) else { continue }
+            name = mapped.to_owned()
+        }
+        let by_name = names.lookup(std.text.lower(name))
+        let by_id = ids.lookup(c.id)
+        if by_name is .Some(n) && by_id is .Some(k) && n != k {
+            fail said("ambiguous Parquet field id for DuckLake field $name")
+        }
+        let .Some(k) = (if by_id is .Some(_) { by_id } else { by_name }) else {
+            if sources.explicit { fail said("missing mapped Parquet field $name") }
+            if c.nullable || c.initial is .Some(_) { continue }
+            fail said("missing required DuckLake field $name in Parquet file")
+        }
+        delta_source_field(old, i, sources, fields, ends, k, false, false, mut out)?
+    }
+}
+
+/// List and map wrappers are structural, not columns. Their children have
+/// ids but are selected by position. Struct members use source names.
+priv fn delta_source_field(old: DeltaSchema, i: u64, sources: DeltaSources, fields: Vec<parquet.SchemaElement>, ends: Vec<u64>, at: u64, element: bool, repeated: bool, mut out: DeltaLayout) fails { Error } {
+    let c = old.columns[i]
+    let e = fields[at]
+    let mismatch = "Parquet type mismatch for DuckLake field ${c.name} (expected ${c.kind})"
+    if !repeated && e.repetition == .Some(.Repeated) {
+        // A bare repeated Parquet field describes both list and element.
+        if !sources.explicit || c.kind != "list" { fail said(mismatch) }
+        out.positions.insert(c.id, at)
+        out.columns.push(DeltaColumn { name: e.name.clone(), children: [], ..c.clone() })
+        let child = c.children[0]
+        if e.num_children == .Some(1) && old.columns[child].kind != "struct" {
+            let index = out.columns.len()
+            delta_source_field(old, child, sources, fields, ends, at+1, true, false, mut out)?
+            out.columns[index].unwrap = fields[at+1].name.clone()
+        } else {
+            delta_source_field(old, child, sources, fields, ends, at, true, true, mut out)?
+        }
+        return
+    }
+    if !sources.explicit && e.field_id is .Some(id) && id >= 0 && id.to_i64() != c.id {
+        fail said("Parquet field id differs from DuckLake field ${c.name}")
+    }
+    if element && sources.explicit {
+        let .Some(name) = sources.names.get_view(c.id) else { fail said("missing mapped element of ${c.name}") }
+        // Map slots are positional. A list element may be registered
+        // under its repeated wrapper name instead of the leaf name.
+        let wrapper = at > 0 && fields[at-1].repetition == .Some(.Repeated) && same_name(name, fields[at-1].name)
+        let valid = if c.name == "element" { same_name(name, e.name) || wrapper || name is "array" | "element" | "list" }
+            else { same_name(name, c.name) }
+        if !valid {
+            fail said("invalid mapped element $name")
+        }
+    }
+    let name = if element { c.name.clone() } else { e.name.clone() }
+    let kind = if e.phys_type is .Some(_) { delta_parquet_kind(e) } else { c.kind.clone() }
+    if kind != c.kind && !(sources.explicit && delta_can_widen(kind, c.kind)) { fail said(mismatch) }
+    out.positions.insert(c.id, at)
+    out.columns.push(DeltaColumn { name: move name, kind: move kind, children: [], ..c.clone() })
+    if e.phys_type is .Some(_) { return }
+    if c.kind == "struct" && e.logical == .None {
+        delta_source_struct(old, c.children, sources, fields, ends, at, c.id, mut out)?
+        return
+    }
+    let group = at+1
+    if group >= ends[at] || ends[group] != ends[at] || fields[group].repetition != .Some(.Repeated) { fail said(mismatch) }
+    let first = group+1
+    if c.kind == "list" && e.logical == .List {
+        let wrapper = fields[group].name
+        let wrapped = first < ends[group] && ends[first] == ends[group] && wrapper != "array" && wrapper != "${e.name}_tuple"
+        delta_source_field(old, c.children[0], sources, fields, ends, if wrapped { first } else { group }, true, !wrapped, mut out)?
+        return
+    }
+    if c.kind == "map" && e.logical == .Map && first < ends[group] {
+        let second = ends[first]
+        if second >= ends[group] || ends[second] != ends[group] { fail said(mismatch) }
+        let key = if old.columns[c.children[1]].name == "key" { 1u64 } else { 0u64 }
+        delta_source_field(old, c.children[key], sources, fields, ends, first, true, false, mut out)?
+        delta_source_field(old, c.children[1-key], sources, fields, ends, second, true, false, mut out)?
+        return
+    }
+    fail said(mismatch)
+}
+
+/// Even a missing nullable field needs a rewrite when its new physical
+/// name would otherwise expose data belonging to a different, dropped id.
+priv fn delta_must_project(schema: DeltaSchema, layout: DeltaLayout, fields: Vec<parquet.SchemaElement>) -> bool {
+    for c in schema.columns {
+        let .Some(k) = layout.positions.lookup(c.id) else {
+            if c.initial is .Some(_) || !c.nullable || layout.names.contains("${c.parent}:${std.text.lower(c.physical)}") { return true }
+            continue
+        }
+        let e = fields[k]
+        if e.name != c.physical || c.mapping_id >= 0 && e.field_id != .Some(c.mapping_id) { return true }
+    }
+    false
+}

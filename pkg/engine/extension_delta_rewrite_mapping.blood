@@ -1,0 +1,72 @@
+/// A DuckLake name map has its own column numbers. parent_column points
+/// into that map, while target_field_id identifies a field in the table.
+/// Resolve the two namespaces before looking at any physical field names.
+namespace engine
+
+priv struct DeltaSources {
+    priv explicit: bool = false,
+    priv names: Map<i64, str> = Map.new(),
+    priv partitions: Map<i64, str> = Map.new(),
+}
+
+priv fn delta_mapping_sources(db: str, table: i64, id: i64, old: DeltaSchema, mut lake: Lake, pool: objstore.Pool) -> DeltaSources
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let q = "select table_id::bigint, type from ducklake_column_mapping where mapping_id=$id"
+    let owner = delta_metadata_query(db, q, ["ducklake_column_mapping"], mut lake, pool)?
+    defer owner.close()
+    if id < 0 || owner.rows() != 1 || owner.is_null(0, 0) || owner.column(0).vals[0] != table || owner.show(0, 1) != "map_by_name" {
+        fail said("invalid DuckLake column mapping $id for table $table")
+    }
+    let layout = delta_metadata_query(db, "select * from ducklake_name_mapping limit 0", ["ducklake_name_mapping"], mut lake, pool)?
+    defer layout.close()
+    let partition = if contains_ci(layout.names, "is_partition") { "is_partition" } else { "false" }
+    let fields = "select column_id::bigint, source_name, target_field_id::bigint, parent_column::bigint, $partition from ducklake_name_mapping where mapping_id=$id"
+    let a = delta_metadata_query(db, fields, ["ducklake_name_mapping"], mut lake, pool)?
+    defer a.close()
+    if a.rows() == 0 { fail said("empty DuckLake name mapping $id") }
+    let targets: Map<i64, i64> = Map.new()
+    let sources = DeltaSources { explicit: true }
+    for r in 0..a.rows() {
+        if a.is_null(r, 0) || a.is_null(r, 1) || a.is_null(r, 2) || a.is_null(r, 4) {
+            fail said("incomplete DuckLake name mapping $id")
+        }
+        let key = a.column(0).vals[r]
+        let target = a.column(2).vals[r]
+        let name = a.show(r, 1)
+        if key < 0 || target < 0 || name.len() == 0 || name.contains("\0") || targets.contains(key) || sources.names.contains(target) {
+            fail said("invalid or duplicate DuckLake name mapping $id")
+        }
+        targets.insert(key, target)
+        if a.column(4).vals[r] != 0 { sources.partitions.insert(target, name.clone()) }
+        sources.names.insert(target, move name)
+    }
+    let by_id: Map<i64, u64> = Map.new()
+    for i in 0..old.columns.len() { by_id.insert(old.columns[i].id, i) }
+    let seen: Set<str> = Set.new()
+    for r in 0..a.rows() {
+        let target = a.column(2).vals[r]
+        let i = by_id.lookup(target) ?? fail said("unknown DuckLake name mapping target $target")
+        let c = old.columns[i]
+        let parent = if a.is_null(r, 3) { -1i64 } else {
+            targets.lookup(a.column(3).vals[r]) ?? fail said("unknown DuckLake name mapping parent")
+        }
+        if c.parent != parent || sources.partitions.contains(target) && (parent >= 0 || c.children.len() > 0) {
+            fail said("invalid DuckLake name mapping parent for ${c.name}")
+        }
+        let name = std.text.lower(a.show(r, 1))
+        if !seen.insert("$parent:$name") { fail said("duplicate DuckLake name mapping source $name") }
+    }
+    move sources
+}
+
+/// Like the file reader, decode a partition value only after testing the
+/// raw NULL sentinel, and take the outermost directory with the given key.
+priv fn delta_partition_value(path: str, key: str, kind: str) -> str fails { Error } {
+    for (name, raw) in hive_parts(path) {
+        if name != key { continue }
+        if is_no_value(raw, if kind == "string" { tabular.Type.Text } else { .Other }) { return "null" }
+        return delta_default_literal(objstore.decode_part(raw), kind)?
+    }
+    fail said("missing DuckLake Hive partition $key")
+}

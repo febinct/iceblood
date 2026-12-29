@@ -1,0 +1,164 @@
+/// DuckLake assigns column ids from 1, including nested fields. Preserve
+/// them in Delta and in rewritten Parquet, even when names are reused.
+namespace engine
+
+priv fn delta_needs_mapping(name: str) -> bool {
+    for bad in [" ", ",", ";", "{", "}", "(", ")", "=", "\n", "\t"] {
+        if name.contains(bad) { return true }
+    }
+    false
+}
+
+priv fn delta_bind_unmapped(mut old: DeltaLoggedSchema, columns: Vec<DeltaColumn>, indices: Vec<u64>, parent: str) fails { Error } {
+    for i in indices {
+        let c = columns[i]
+        let path = delta_schema_path(parent, c.name)
+        let k = old.names.lookup(path) ?? fail delta_bad_log("missing historical DuckLake column ${c.name}")
+        if old.fields[k].kind != c.kind { fail delta_bad_log("inconsistent historical type of ${c.name}") }
+        old.ids.insert(c.id, k)
+        delta_bind_unmapped(mut old, columns, c.children, path)?
+    }
+}
+
+priv fn delta_previous_schema(db: str, plan: DeltaPlan, mut lake: Lake, pool: objstore.Pool) -> DeltaLoggedSchema
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if plan.prior_schema.len() == 0 { return DeltaLoggedSchema { maximum: 0, widening: false } }
+    let old = delta_decode_schema(plan.prior_schema, plan.prior_max, true)?
+    if plan.prior_max == 0 {
+        let before = delta_schema_at(db, plan.id, plan.prior_snapshot, mut lake, pool)?
+        if old.fields.len() != before.columns.len() { fail delta_bad_log("incomplete historical DuckLake schema") }
+        delta_bind_unmapped(mut old, before.columns, before.roots, "")?
+    }
+    move old
+}
+
+priv struct DeltaEvolution {
+    priv mapped: bool,
+    priv maximum: i64,
+    priv active: Map<i64, u64> = Map.new(),
+    priv collection: Map<i64, bool> = Map.new(),
+    priv last_type: str = "",
+    priv owners: Map<str, i64> = Map.new(),
+}
+
+priv fn delta_name_key(parent: i64, name: str) -> str { "$parent:${std.text.lower(name)}" }
+
+/// Retain the whole committed chain even after DuckLake expires the older
+/// column versions. Only steps after that snapshot extend the chain.
+priv fn delta_old_column(mut c: DeltaColumn, old: DeltaLoggedSchema, mut evolution: DeltaEvolution) fails { Error } {
+    if old.ids.lookup(c.id) is .Some(k) {
+        let prior = old.fields[k]
+        c.physical = prior.physical.clone()
+        c.history = prior.history.clone()
+        evolution.owners.insert(delta_name_key(c.parent, c.physical), c.id)
+        if c.name != c.physical { evolution.mapped = true }
+    } else if old.maximum > 0 && c.id <= old.maximum {
+        fail delta_bad_log("reused dropped DuckLake column id ${c.id}")
+    }
+}
+
+priv fn delta_column_version(mut c: DeltaColumn, row: u64, a: Answer, begin: i64, first: bool, old: DeltaLoggedSchema,
+    mut plan: DeltaPlan, mut evolution: DeltaEvolution) fails { Error }
+{
+    let name = a.show(row, 1)
+    if c.parent != delta_parent(a, row)? { fail said("DuckLake column $name changed parents") }
+    if c.name != name { evolution.mapped = true }
+    if first {
+        if old.ids.lookup(c.id) is .Some(k) {
+            if begin > plan.prior_snapshot { fail delta_bad_log("reused DuckLake column id ${c.id}") }
+            evolution.last_type = old.fields[k].kind.clone()
+        } else {
+            c.physical = name.clone()
+            evolution.last_type = ""
+        }
+    }
+    if begin <= plan.prior_snapshot && old.ids.contains(c.id) { return }
+    // On first publication, retired types only matter if they describe
+    // a live file. Inline inserts are validated against their own layouts.
+    if !old.ids.contains(c.id) && !a.is_null(row, 5) {
+        let until = a.column(5).vals[row]
+        if !plan.files.any(|f: DeltaFile| -> bool { f.begin >= begin && f.begin < until }) { return }
+    }
+    let kind = delta_kind(a.show(row, 2))?
+    let last = std.mem.replace(mut evolution.last_type, kind.clone())
+    if last.len() == 0 || last == kind { return }
+    if !delta_can_widen(last, kind) {
+        plan.held = .Some(("needs_rewrite", "column $name changed from $last to $kind; rewrite the table"))
+        return
+    }
+    c.history.push(move last)
+}
+
+priv fn delta_column_versions(a: Answer, old: DeltaLoggedSchema, mut plan: DeltaPlan, mut schema: DeltaSchema,
+    mut evolution: DeltaEvolution) fails { Error }
+{
+    let previous = -1i64
+    let until = -1i64
+    let reserved = false
+    for row in 0..a.rows() {
+        for k in [0u64, 1u64, 2u64, 4u64] {
+            if a.is_null(row, k) { fail said("null DuckLake column history") }
+        }
+        let id = a.column(0).vals[row]
+        let begin = a.column(4).vals[row]
+        let end = if a.is_null(row, 5) { -1i64 } else { a.column(5).vals[row] }
+        let first = previous != id
+        // An add and drop in one DuckLake transaction reserves an id
+        // with an empty interval. It must have no other version.
+        if id < 0 || begin < 0 || begin > plan.current_snapshot || !a.is_null(row, 5) && (end < begin || end > plan.current_snapshot) ||
+            !first && (reserved || begin != until) || end == begin && (!first || evolution.active.contains(id) || old.ids.contains(id)) {
+            fail said("invalid or discontinuous DuckLake column history for id $id")
+        }
+        reserved = end == begin
+        previous = id
+        until = end
+        evolution.maximum = std.num.max(evolution.maximum, id)
+        let key = delta_name_key(delta_parent(a, row)?, a.show(row, 1))
+        if !evolution.owners.contains(key) { evolution.owners.insert(move key, id) }
+        let .Some(i) = evolution.active.lookup(id) else { evolution.mapped = true; continue }
+        delta_column_version(mut schema.columns[i], row, a, begin, first, old, mut plan, mut evolution)?
+        if plan.held is .Some(_) { return }
+    }
+}
+
+priv fn delta_assign_mapping(mut c: DeltaColumn, old: DeltaLoggedSchema, mut evolution: DeltaEvolution) fails { Error } {
+    if c.id <= 0 || c.id >= tabular.FILE_SEQ_ID.to_i64() { fail said("invalid Delta column mapping id ${c.id}") }
+    c.mapping_id = c.id.to_i32()
+    if old.ids.contains(c.id) || evolution.collection.contains(c.parent) { return }
+    let key = delta_name_key(c.parent, c.physical)
+    // Newly added fields cannot take the physical path of a retired field.
+    // Keep the first spelling where it still identifies only this column.
+    if old.maximum == 0 && !delta_needs_mapping(c.physical) && evolution.owners.lookup(key) == .Some(c.id) { return }
+    let name = "col-${c.id}"
+    while evolution.owners.contains(delta_name_key(c.parent, name)) { name = "_$name" }
+    evolution.owners.insert(delta_name_key(c.parent, name), c.id)
+    c.physical = move name
+}
+
+priv fn delta_evolve_schema(db: str, mut plan: DeltaPlan, mut schema: DeltaSchema, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let old = delta_previous_schema(db, plan, mut lake, pool)?
+    let evolution = DeltaEvolution { mapped: plan.forced_mapping || plan.prior_max > 0, maximum: plan.prior_max }
+    for i in 0..schema.columns.len() {
+        let id = schema.columns[i].id
+        evolution.active.insert(id, i)
+        if schema.columns[i].kind is "list" | "map" { evolution.collection.insert(id, true) }
+        if delta_needs_mapping(schema.columns[i].name) { evolution.mapped = true }
+        delta_old_column(mut schema.columns[i], old, mut evolution)?
+    }
+    let q = "select column_id::bigint, column_name, column_type, parent_column::bigint, begin_snapshot::bigint, end_snapshot::bigint from ducklake_column where table_id=${plan.id} order by column_id, begin_snapshot"
+    let versions = delta_metadata_query(db, q, ["ducklake_column"], mut lake, pool)?
+    defer versions.close()
+    delta_column_versions(versions, old, mut plan, mut schema, mut evolution)?
+    if plan.held is .Some(_) { return }
+    if evolution.mapped {
+        if evolution.maximum >= tabular.FILE_SEQ_ID.to_i64() { fail said("invalid Delta column mapping id ${evolution.maximum}") }
+        plan.mapping_max = evolution.maximum
+    }
+    for c in mut schema.columns {
+        if c.history.len() > 0 { plan.widening = true }
+        if evolution.mapped { delta_assign_mapping(mut c, old, mut evolution)? }
+    }
+}

@@ -60,7 +60,7 @@ priv fn graph_possible_hop(before: Option<u64>, after: Option<u64>, high: Option
     true
 }
 
-priv fn graph_walk_leg(mut p: GraphMatchPlan, edge: PropertyTable, step: MatchStep, src: PropertyTable, dst: PropertyTable, i: u64) -> str fails { Error } {
+priv fn graph_walk_leg(mut p: GraphMatchPlan, edge: PropertyTable, step: MatchStep, src: PropertyTable, dst: PropertyTable, i: u64, weight: str, kind: str) -> str fails { Error } {
     let raw = graph_plan_raw(mut p, edge)
     let l = graph_plan_raw(mut p, src)
     let r = graph_plan_raw(mut p, dst)
@@ -80,6 +80,20 @@ priv fn graph_walk_leg(mut p: GraphMatchPlan, edge: PropertyTable, step: MatchSt
     } else if mask.len() > 0 {
         filter = " where e.__pgq_id in (select __pgq_id from $raw$mask)"
     }
+    let cost = ""
+    let column = ""
+    if weight.len() > 0 {
+        let value = "e.${quoted_name(graph_weight_column(edge, weight)?)}"
+        let present: Vec<str> = ["$value is not null"]
+        for key in edge.source_fk { present.push("e.${quoted_name(key)} is not null") }
+        for key in edge.destination_fk { present.push("e.${quoted_name(key)} is not null") }
+        let conjunction = if filter.len() == 0 { " where " } else { " and " }
+        filter = "$filter$conjunction${std.text.join(present, " and ")}"
+        let amount = "min($value)::$kind"
+        let checked = if kind == "double" { "$amount >= 0 and isfinite($amount)" } else { "$amount >= 0" }
+        cost = ", if($checked, $amount, error('invalid DuckPGQ edge weight'))"
+        column = ", __pgq_weight"
+    }
     // Each selected edge must resolve to exactly one pair in the query
     // snapshot. Group by rowid separately for every physical edge table.
     let base = "from $raw e left join $l v on $by_src left join $r w on $by_dst$filter group by e.__pgq_id"
@@ -88,39 +102,61 @@ priv fn graph_walk_leg(mut p: GraphMatchPlan, edge: PropertyTable, step: MatchSt
     let v = "if($valid, min(v.__pgq_id), $bad)"
     let w = "if($valid, min(w.__pgq_id), $bad)"
     let name = "__pgq_leg${p.serial}_$i"
-    p.ctes.push("$name(__pgq_s, __pgq_d, __pgq_e) as materialized (select $v, $w, e.__pgq_id $base)")
+    p.ctes.push("$name(__pgq_s, __pgq_d, __pgq_e$column) as materialized (select $v, $w, e.__pgq_id$cost $base)")
     move name
 }
 
-priv fn graph_walk_arcs(mut p: GraphMatchPlan, g: PropertyGraph, step: MatchStep, edges: Vec<PropertyTable>, start: u64, end: u64) -> str fails { Error } {
+@derive(Copy)
+priv struct WalkLeg {
+    priv i: u64,
+    priv src: u64,
+    priv dst: u64,
+    priv forward: bool,
+    priv reverse: bool,
+}
+
+priv fn graph_walk_legs(g: PropertyGraph, step: MatchStep, edges: Vec<PropertyTable>, start: u64, end: u64) -> Vec<WalkLeg> fails { Error } {
     let pairs: Vec<(u64, u64)> = []
     for e in edges {
         pairs.push((graph_vertex_id(g, e.source)?, graph_vertex_id(g, e.destination)?))
     }
     let before = graph_table_distances(g, pairs, start, step.direction)
     let after = graph_table_distances(g, pairs, end, -step.direction)
-    let terms: Vec<str> = []
+    let legs: Vec<WalkLeg> = []
     let wildcard = graph_walk_wildcard(step)
     for i in 0..edges.len() {
         let (s, d) = pairs[i]
         let forward = step.direction >= 0 && (!wildcard || graph_possible_hop(before[s], after[d], step.high))
         let reverse = step.direction <= 0 && (!wildcard || graph_possible_hop(before[d], after[s], step.high))
         if !forward && !reverse { continue }
-        let leg = graph_walk_leg(mut p, edges[i], step, g.vertices[s], g.vertices[d], i)?
-        if forward { terms.push("select __pgq_s, __pgq_d, __pgq_e, $s, $d from $leg") }
-        if reverse {
-            let once = if s == d && forward { " where __pgq_s <> __pgq_d" } else { "" }
-            terms.push("select __pgq_d, __pgq_s, __pgq_e, $d, $s from $leg$once")
+        legs.push(WalkLeg { i: i, src: s, dst: d, forward: forward, reverse: reverse })
+    }
+    move legs
+}
+
+priv fn graph_walk_arcs(mut p: GraphMatchPlan, g: PropertyGraph, step: MatchStep, edges: Vec<PropertyTable>, start: u64,
+                        legs: Vec<WalkLeg>, weight: str = "", kind: str = "") -> str fails { Error } {
+    let terms: Vec<str> = []
+    let cost = if weight.len() > 0 { ", __pgq_weight" } else { "" }
+    for l in legs {
+        let s = l.src
+        let d = l.dst
+        let leg = graph_walk_leg(mut p, edges[l.i], step, g.vertices[s], g.vertices[d], l.i, weight, kind)?
+        if l.forward { terms.push("select __pgq_s, __pgq_d, __pgq_e, $s, $d$cost from $leg") }
+        if l.reverse {
+            let once = if s == d && l.forward { " where __pgq_s <> __pgq_d" } else { "" }
+            terms.push("select __pgq_d, __pgq_s, __pgq_e, $d, $s$cost from $leg$once")
         }
     }
     if terms.len() == 0 {
         if step.edge.predicate.len() > 0 { fail said("no matching graph table for edge predicate") }
         // A zero-hop solution can exist even with no usable edges.
         let raw = graph_plan_raw(mut p, g.vertices[start])
-        terms.push("select __pgq_id, __pgq_id, __pgq_id, 0, 0 from $raw where false")
+        let empty = if weight.len() > 0 { ", 0::$kind" } else { "" }
+        terms.push("select __pgq_id, __pgq_id, __pgq_id, 0, 0$empty from $raw where false")
     }
     let name = "__pgq_arc${p.serial}"
-    p.ctes.push("$name(__pgq_s, __pgq_d, __pgq_e, __pgq_from, __pgq_to) as materialized (${std.text.join(terms, " union all ")})")
+    p.ctes.push("$name(__pgq_s, __pgq_d, __pgq_e, __pgq_from, __pgq_to$cost) as materialized (${std.text.join(terms, " union all ")})")
     move name
 }
 
@@ -131,7 +167,8 @@ priv fn graph_walk(mut p: GraphMatchPlan, g: PropertyGraph, step: MatchStep, edg
     let start = graph_vertex_id(g, left.path)?
     let end = graph_vertex_id(g, right.path)?
     let raw = graph_plan_raw(mut p, left)
-    let arcs = graph_walk_arcs(mut p, g, step, edges, start, end)?
+    let legs = graph_walk_legs(g, step, edges, start, end)?
+    let arcs = graph_walk_arcs(mut p, g, step, edges, start, legs)?
     let name = "__pgq_walk${p.serial}"
     let extra = if record { ", __pgq_ids" } else { "" }
     let first = if record { ", [__pgq_id]" } else { "" }

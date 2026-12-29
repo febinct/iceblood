@@ -1,0 +1,183 @@
+/// DuckPGQ's table binders use CSR 0. Every integer id belongs to the
+/// caller's session, so keep the projection and its working state local
+/// to one invocation, including when two functions share a statement.
+namespace engine
+
+priv fn graph_analytic(name: str) -> bool {
+    std.text.lower(name) is "pagerank" | "weakly_connected_component" | "local_clustering_coefficient"
+}
+
+priv fn analytic_table(tables: Vec<PropertyTable>, label: str, kind: str) -> PropertyTable fails { Error } {
+    if label.len() == 0 { fail said("empty $kind label in property graph") }
+    graph_table_for(tables, MatchElement { variable: kind.clone(), label: label.clone(), predicate: "" })?
+}
+
+priv fn analytic_relation(t: PropertyTable, name: str, mut lake: Lake, pool: objstore.Pool) -> TableInfo
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let r = property_relation(t.path, mut lake, pool)?
+    for f in r.table.fields {
+        if !f.hidden && (same_name(f.name, "rowid") || same_name(f.name, "__pgq_id")) {
+            fail said("physical column ${f.name} conflicts with graph row identity")
+        }
+    }
+    r.path = [name.clone()]
+    move r
+}
+
+/// A vertex can be isolated. Check its full key even when no edge uses
+/// it. The public key column is the first source key, as in DuckPGQ.
+priv fn analytic_vertices(v: TableInfo, edge: PropertyTable, mask: str, lake: Lake, pool: objstore.Pool) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let key = quoted_name(edge.source_pk[0])
+    let tests: Vec<str> = []
+    for cols in [edge.source_pk.clone(), edge.destination_pk.clone()] {
+        if tests.len() > 0 && cols == edge.source_pk { continue }
+        let names: Vec<str> = []
+        for col in cols {
+            let f = property_field(v.table, col)?
+            if f.nested.len() > 0 { fail said("nested vertex key in property graph") }
+            let name = quoted_name(col)
+            tests.push("$name is not null")
+            names.push(move name)
+        }
+        tests.push("count(*) over (partition by ${std.text.join(names, ", ")}) = 1")
+    }
+    let q = property_sql("select rowid, $key, ${std.text.join(tests, " and ")} from pg_vertices$mask order by rowid")?
+    property_query(q, [v.clone()], lake, pool)?
+}
+
+/// Join actual key values in the SQL engine, including composite keys
+/// and casts. Keep the physical edge id so parallel edges stay distinct
+/// and a key matching more than one row cannot multiply the graph.
+priv fn analytic_edges(move v: TableInfo, move e: TableInfo, edge: PropertyTable, mask: str, directed: bool,
+                       lake: Lake, pool: objstore.Pool) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let src = graph_endpoint("v", edge.source_pk, edge.source_fk)?
+    let dst = graph_endpoint("w", edge.destination_pk, edge.destination_fk)?
+    let source = std.text.join(["e.${quoted_name(k)} is not null" for k in edge.source_fk], " and ")
+    let dest = std.text.join(["e.${quoted_name(k)} is not null" for k in edge.destination_fk], " and ")
+    let present = if directed { source.clone() } else { "($source) or ($dest)" }
+    let raw = "(select rowid as __pgq_id, * from pg_edges$mask) e"
+    let joins = "left join pg_vertices v on $src left join pg_vertices w on $dst"
+    let q = property_sql("select min(v.rowid), min(w.rowid), count(*) from $raw $joins where $present group by e.__pgq_id order by e.__pgq_id")?
+    property_query(q, [move v, move e], lake, pool)?
+}
+
+priv fn analytic_index(vertices: Answer, budget: u64) -> Map<i64, u64> fails { Error } {
+    let n = vertices.rows()
+    // Charge for the rowid map, adjacency, algorithm scratch and the
+    // two-column VALUES result. Never allocate by the largest key or rowid.
+    if n > budget / 512 { fail said("DuckPGQ graph analytics memory limit exceeded") }
+    let index: Map<i64, u64> = Map.new()
+    for i in 0..n {
+        if vertices.is_null(i, 0) || vertices.is_null(i, 2) || vertices.column(2).vals[i] == 0 {
+            fail said("Non-existent/non-unique vertices detected")
+        }
+        index.insert(vertices.column(0).vals[i], i)
+    }
+    if index.len() != n { fail said("duplicate graph row identity") }
+    move index
+}
+
+priv fn analytic_adjacency(index: Map<i64, u64>, edges: Answer, directed: bool, restricted: bool, budget: u64, pool: objstore.Pool) -> Vec<Vec<u64>> fails { Error } {
+    let n = index.len()
+    if n > budget / 512 || edges.rows() > (budget - n * 512) / 64 { fail said("DuckPGQ graph analytics memory limit exceeded") }
+    let adj: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let any = false
+    for i in 0..edges.rows() {
+        if i % 4096 == 0 { check_stopped(pool)? }
+        if edges.is_null(i, 0) || edges.is_null(i, 1) || edges.column(2).vals[i] != 1 {
+            fail said("Non-existent/non-unique vertices detected")
+        }
+        let s = index.lookup(edges.column(0).vals[i])
+        let d = index.lookup(edges.column(1).vals[i])
+        // A vertex sub-label induces a subgraph of the complete relation.
+        if restricted && (s is .None || d is .None) { continue }
+        let from = s ?? fail said("missing source vertex in property graph")
+        let to = d ?? fail said("missing destination vertex in property graph")
+        adj[from].push(to)
+        if !directed && to != from { adj[to].push(from) }
+        any = true
+    }
+    if !any && n > 0 {
+        if directed { fail said("Need to initialize CSR before running PageRank.") }
+        fail said("CSR not found. Is the graph populated?")
+    }
+    move adj
+}
+
+priv fn analytic_result(vertices: Answer, key: tabular.Field, name: str, typ: str, move scores: Vec<sql.Expr>, pool: objstore.Pool) -> sql.Query fails { Error } {
+    let rows: Vec<Vec<sql.Expr>> = []
+    let i: u64 = 0
+    for score in move scores {
+        if i % 4096 == 0 { check_stopped(pool)? }
+        rows.push([.Text { value: vertices.show(i, 1) }, move score])
+        i += 1
+    }
+    if i == 0 { rows.push([.Null, .Null]) }
+    let data = sql.Query { with: [], body: .Values { rows: move rows }, order: [], limit: [], offset: [] }
+    let cols: Vec<sql.SelectItem> = [named_item(.Cast { arg: column_at(["k"]), to: type_of_field(key)? }, key.name),
+                named_item(.Cast { arg: column_at(["x"]), to: sql.TypeName { name: typ.clone(), params: [] } }, name)]
+    let q = sql.select_from(move cols, [.Derived { query: move data, alias: "scores", columns: ["k", "x"] }], [])
+    if i == 0 { q.limit = [number_of(0)] }
+    move q
+}
+
+priv fn graph_analytics(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, text: str, known: Vec<exec.Ex>,
+                        mut lake: Lake, pool: objstore.Pool) -> sql.Query
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let method = std.text.lower(name)
+    let result: u64 = match method { "pagerank" => 3, "weakly_connected_component" => 2, _ => 13 }
+    if !lake.extensions.any(|f: extension.Function| -> bool {
+        f.extension_name == "duckpgq" && f.sql_function() && !f.aggregate && !f.is_table() &&
+            f.name == method && f.args == [5, 2] && f.result == result
+    }) { fail said("unsupported DuckPGQ signature for $name") }
+    if args.len() != 3 || named.len() > 0 { fail located(text, at_error(at, "$name takes 3 positional arguments")) }
+    let b = new_binder([], known)
+    let path = if args[0] is .Column { path: parts, .. } { parts.clone() }
+               else { sql.parse_name(one_text(mut b, args[0], at) catch { e => fail located(text, e) }) }
+    let vertex = one_text(mut b, args[1], at) catch { e => fail located(text, e) }
+    let link = one_text(mut b, args[2], at) catch { e => fail located(text, e) }
+    let g = property_graph(path, mut lake, pool)?
+    let node = analytic_table(g.vertices, vertex, "vertex")?
+    let edge = analytic_table(g.edges, link, "edge")?
+    if !graph_same_path(edge.source, node.path) { fail said("Vertex table $vertex is not a source of edge table $link") }
+    if !graph_same_path(edge.destination, node.path) { fail said("$name requires both endpoints to reference the same vertex table") }
+    let v = analytic_relation(node, "pg_vertices", mut lake, pool)?
+    let e = analytic_relation(edge, "pg_edges", mut lake, pool)?
+    for column in edge.source_fk { let _ = property_field(e.table, column)? }
+    for column in edge.destination_fk { let _ = property_field(e.table, column)? }
+    if node.discriminator.len() > 0 { let _ = property_field(v.table, node.discriminator)? }
+    if edge.discriminator.len() > 0 { let _ = property_field(e.table, edge.discriminator)? }
+    let key = property_field(v.table, edge.source_pk[0])?
+    let mask = graph_discriminator(node, vertex)?
+    // Opening an extension relation bypasses query name discovery.
+    // Install the hidden snapshot position after validating physical keys.
+    count_rows(mut v.table)
+    count_rows(mut e.table)
+    let directed = method == "pagerank"
+    let vertices = analytic_vertices(v, edge, mask, lake, pool)?
+    defer vertices.close()
+    let budget = std.num.min(property_limits(lake)?.memory, 1u64 << 30)
+    budget = std.u64.saturating_sub(budget, vertices.runner.ctx.held())
+    let index = analytic_index(vertices, budget)?
+    // The result and the bound VALUES cells both retain formatted keys.
+    for i in 0..vertices.rows() {
+        let bytes = vertices.show(i, 1).len()
+        if bytes > budget / 2 { fail said("DuckPGQ graph analytics memory limit exceeded") }
+        budget -= bytes * 2
+    }
+    let edges = analytic_edges(move v, move e, edge, graph_discriminator(edge, link)?, directed, lake, pool)?
+    defer edges.close()
+    budget = std.u64.saturating_sub(budget, edges.runner.ctx.held())
+    let adj = analytic_adjacency(index, edges, directed, mask.len() > 0, budget, pool)?
+    if directed { return analytic_result(vertices, key, method, "double", analytic_pagerank(adj, pool)?, pool)? }
+    if method == "weakly_connected_component" {
+        return analytic_result(vertices, key, "componentId", "bigint", analytic_components(adj, pool)?, pool)?
+    }
+    analytic_result(vertices, key, method, "float", analytic_clustering(move adj, pool)?, pool)?
+}

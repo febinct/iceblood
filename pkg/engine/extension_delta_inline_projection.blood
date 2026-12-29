@@ -1,0 +1,82 @@
+/// Generate the same typed projection for physical DuckLake files and
+/// inlined inserts. The old tree has source names, including imported names.
+/// Only struct members have names in Delta. Map slots and list elements are
+/// positional, with ids that must still belong to their original parent.
+namespace engine
+
+priv fn delta_default_literal(value: str, kind: str) -> str fails { Error } {
+    if kind == "timestamp" && !std.text.lower(value).contains("infinity") {
+        if exec.parse_nanos(value, true) is .Some(ns) && ns % 1000 != 0 {
+            fail said("cannot losslessly export nanosecond DuckLake timestamp value")
+        }
+    }
+    sql_text(value)
+}
+
+priv fn delta_inline_value(schema: DeltaSchema, i: u64, old: DeltaSchema, expr: str) -> str fails { Error } {
+    if expr.len() == 0 { return delta_inline_part(schema, i, old, .None, expr)? }
+    for j in old.roots {
+        if schema.columns[i].id == old.columns[j].id {
+            return delta_inline_part(schema, i, old, .Some(j), expr)?
+        }
+    }
+    fail said("missing DuckLake source id for ${schema.columns[i].name}")
+}
+
+priv fn delta_inline_part(schema: DeltaSchema, i: u64, old: DeltaSchema, source: Option<u64>, expr: str) -> str fails { Error } {
+    let c = schema.columns[i]
+    let .Some(j) = source else {
+        // A stored NULL stays NULL. Only an absent id gets its initial
+        // default, which is the text of a value, never a SQL expression.
+        let value = if c.initial is .Some(v) { delta_default_literal(v, c.kind)? } else { "null" }
+        if !c.nullable && c.initial is .None { fail said("missing required DuckLake field ${c.name}") }
+        return "cast($value as ${delta_inline_type(schema, i)?})"
+    }
+    let before = old.columns[j]
+    if before.parent != c.parent || before.id != c.id { fail said("changed DuckLake nested identity for ${c.name}") }
+    if before.kind != c.kind && !delta_can_widen(before.kind, c.kind) {
+        fail said("cannot convert DuckLake field ${before.name} from ${before.kind} to ${c.kind}")
+    }
+    let value = match c.kind {
+        "struct" => delta_inline_struct(schema, i, old, j, expr)?,
+        "list" => {
+            if before.children.len() != 1 { fail said("missing DuckLake list element in ${c.name}") }
+            let item = "delta_item_$i"
+            let wrapper = old.columns[before.children[0]].unwrap
+            let source_item = if wrapper.len() > 0 { "struct_extract($item, ${sql_text(wrapper)})" } else { item.clone() }
+            let child = delta_inline_part(schema, c.children[0], old, .Some(before.children[0]), source_item)?
+            "list_transform($expr, lambda $item: $child)"
+        },
+        "map" => {
+            if before.children.len() != 2 { fail said("missing DuckLake map field in ${c.name}") }
+            let item = "delta_item_$i"
+            let k = if schema.columns[c.children[1]].name == "key" { 1u64 } else { 0u64 }
+            let b = if old.columns[before.children[1]].name == "key" { 1u64 } else { 0u64 }
+            let key = delta_inline_part(schema, c.children[k], old, .Some(before.children[b]), "$item.key")?
+            let val = delta_inline_part(schema, c.children[1-k], old, .Some(before.children[1-b]), "$item.value")?
+            "map_from_entries(list_transform(map_entries($expr), lambda $item: {'key': $key, 'value': $val}))"
+        },
+        _ => "cast($expr as ${delta_inline_type(schema, i)?})",
+    }
+    if c.parent >= 0 && !c.nullable {
+        let message = sql_text("null in required DuckLake field ${c.name}")
+        return "case when $expr is null then error($message) else $value end"
+    }
+    move value
+}
+
+priv fn delta_inline_struct(schema: DeltaSchema, i: u64, old: DeltaSchema, j: u64, expr: str) -> str fails { Error } {
+    let members: Map<i64, u64> = Map.new()
+    for k in old.columns[j].children { members.insert(old.columns[k].id, k) }
+    let fields: Vec<str> = []
+    for k in schema.columns[i].children {
+        let child = schema.columns[k]
+        let source = members.lookup(child.id)
+        let field = if source is .Some(p) { "struct_extract($expr, ${sql_text(old.columns[p].name)})" } else { "" }
+        let value = delta_inline_part(schema, k, old, source, field)?
+        fields.push("${sql_text(child.name)}: $value")
+    }
+    // Packing members alone turns a null struct into a non-null struct
+    // of nulls, or even of defaults for fields that did not exist yet.
+    "case when $expr is null then null::${delta_inline_type(schema, i)?} else {${std.text.join(fields, ", ")}} end"
+}

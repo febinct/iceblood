@@ -88,6 +88,20 @@ def mixed(root, cmd, reader):
     assert [a["remove"]["path"] for a in actions(log, 1) if "remove" in a] == [path.name]
 
 
+def physical(field):
+    return field["metadata"]["delta.columnMapping.physicalName"]
+
+
+def identifier(field):
+    return '"' + physical(field).replace('"', '""') + '"'
+
+
+def mapped_fields(root, version):
+    meta, = [a["metaData"] for a in actions(root / "_delta_log", version) if "metaData" in a]
+    assert meta["configuration"]["delta.columnMapping.mode"] == "name"
+    return json.loads(meta["schemaString"])["fields"]
+
+
 def versions(root, cmd, reader):
     sql = setup(root, cmd[0]) + CHANGE + REGISTRY + (
         "delete from ducklake_data_file; delete from ducklake_column; "
@@ -113,7 +127,14 @@ def versions(root, cmd, reader):
     assert run(cmd, sql + EXPORT) == [["needs_export", 2]]
     files = additions(root, 0)
     assert len(files) == 2
-    rows = [run(reader, f"select row_id, tag, end_snapshot from read_parquet({quote(p)})")[0] for p, _ in files]
+    fields = mapped_fields(root, 0)
+    assert [f["name"] for f in fields] == ["row_id", "tag", "end_snapshot"]
+    projection = ", ".join(map(identifier, fields))
+    rows = [run(reader, f"select {projection} from read_parquet({quote(p)})")[0] for p, _ in files]
+    for path, stats in files:
+        assert set(stats["nullCount"]) == set(map(physical, fields))
+        ids = run(reader, f"select name, field_id from parquet_schema({quote(path)}) where column_id>0 order by column_id")
+        assert ids == [[physical(f), f["metadata"]["delta.columnMapping.id"]] for f in fields], ids
     assert sorted(rows) == [[123, None, "old's"], [456, "new", "visible"]], rows
     assert len(actions(root / "_delta_log", 0)) == 5
     empty = sql + (
@@ -162,15 +183,67 @@ def nested(root, cmd, reader):
         ("", "struct(a integer,b integer)", "nested type mismatch"),
         ("", "struct(a double)", "nested type mismatch"),
         ("insert into ducklake_column values (2,true,2,5,'b','int32',3,1,2); ",
-         "struct(a integer,b integer)", "changed DuckLake inlined nested field"),
+         "struct(a integer)", "nested type mismatch"),
         ("update ducklake_column set column_type='timestamp_ns' where column_id=4; ",
          "struct(a timestamp_ns)", "cannot losslessly export nanosecond"),
     ]:
         run(cmd, base + change + data(shape, "null") + EXPORT, error)
         assert unchanged(root) == original
+    required = "update ducklake_column set nulls_allowed=false where column_id=4; "
+    run(cmd, base + required + data("struct(a integer)", "{'a': null}") + EXPORT,
+        "null in required DuckLake field a")
+    assert unchanged(root) == original
     run(cmd, base + data("struct(a integer)", "{'a': 12}") + EXPORT)
     (path, _), = additions(root, 0)
     assert run(reader, f"select item.a from read_parquet({quote(path)})") == [[12]]
+
+
+def mapped_nested(root, cmd, reader):
+    base = setup(root, cmd[0]) + REGISTRY + (
+        "delete from ducklake_data_file; "
+        "insert into ducklake_column values (3,true,2,3,'items','list',null,1,null),"
+        "(1,true,2,4,'element','struct',3,1,null),(1,true,2,5,'qty','int32',4,1,null),"
+        "(2,true,2,6,'note','varchar',4,1,null),(4,true,2,7,'pairs','map',null,1,null),"
+        "(1,true,2,8,'value','int32',7,1,null),(2,false,2,9,'key','varchar',7,1,null); "
+        "create table ducklake_inlined_data_2_1(row_id bigint, begin_snapshot bigint, end_snapshot bigint, "
+        "id bigint,label varchar,items struct(qty integer, note varchar)[],pairs map(varchar, integer)); "
+        "insert into ducklake_inlined_data_2_1 values "
+        "(1,1,null,1,'x',[{'qty':4,'note':'dropped'},null],map(['n'],[12])),"
+        "(2,1,null,2,null,[],map([],[])),(3,1,null,3,'y',null,null); "
+    )
+    assert run(cmd, base + EXPORT) == [["needs_export", 1]]
+    (previous, _), = additions(root, 0)
+    before = previous.read_bytes()
+    evolved = base + CHANGE + (
+        "alter table ducklake_column add column initial_default varchar; "
+        "update ducklake_column set end_snapshot=2 where column_id in (5,6); "
+        "insert into ducklake_column values (1,true,2,5,'units sold','int64',4,2,null,null),"
+        "(2,true,2,10,'note','varchar',4,2,null,'new''s'); "
+    )
+    assert run(cmd, evolved + EXPORT) == [["needs_export", 2]]
+    (current, _), = additions(root, 1)
+    assert current != previous and previous.read_bytes() == before
+    assert run(reader, f"select items[1].note from read_parquet({quote(previous)}) where id=1") == [["dropped"]]
+    key, label, items, pairs = mapped_fields(root, 1)
+    qty, note = items["type"]["elementType"]["fields"]
+    assert qty["name"] == "units sold" and qty["type"] == "long"
+    assert note["name"] == "note" and physical(note) != "note"
+    ids = run(reader, f"select name, field_id from parquet_schema({quote(current)}) where field_id is not null")
+    assert len(ids) == 9 and len({i for _, i in ids}) == len(ids), ids
+    for f in (key, label, items, qty, note, pairs):
+        assert [physical(f), f["metadata"]["delta.columnMapping.id"]] in ids, (f, ids)
+    for f, children in ((items, ["element"]), (pairs, ["key", "value"])):
+        nested_ids = f["metadata"]["delta.columnMapping.nested.ids"]
+        for name in children:
+            assert [name, nested_ids[f"{physical(f)}.{name}"]] in ids, (f, ids)
+    values = identifier(items)
+    attrs = identifier(pairs)
+    rows = run(reader,
+               f"select {values}[1].{identifier(qty)}, {values}[1].{identifier(note)}, {values}[2] is null, "
+               f"len({values}), {attrs}['n'], cardinality({attrs}) "
+               f"from read_parquet({quote(current)}) order by {identifier(key)}")
+    assert rows == [[4, "new's", True, 2, 12, 1], [None, None, True, 0, None, 0],
+                    [None, None, True, None, None, None]], rows
 
 
 def guards(root, cmd, reader):
@@ -212,7 +285,7 @@ def main():
     cmd = command(args.iceblood, args.bridge, args.package)
     reader = [args.iceblood, "--no-init", "--workers", "1", "--mode", "json"]
     with tempfile.TemporaryDirectory() as folder:
-        for check in (mixed, versions, typed, nested, guards):
+        for check in (mixed, versions, typed, nested, mapped_nested, guards):
             check(Path(folder, check.__name__), cmd, reader)
     print("Delta inlined inserts, schema evolution, deletes, retries and guards passed")
 

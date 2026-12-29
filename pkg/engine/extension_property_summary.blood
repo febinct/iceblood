@@ -1,0 +1,111 @@
+/// DuckPGQ reports one row per backing table. Summarize physical keys,
+/// independently of exposed properties, labels and session CSR handles.
+namespace engine
+
+priv fn graph_summary_columns() -> Vec<(str, str)> {
+    let cols: Vec<(str, str)> = [
+        ("table_name", "varchar"), ("is_vertex_table", "boolean"), ("source_table", "varchar"),
+        ("destination_table", "varchar"), ("vertex_count", "bigint"), ("edge_count", "bigint"),
+        ("unique_source_count", "bigint"), ("unique_destination_count", "bigint"),
+        ("isolated_sources", "bigint"), ("isolated_destinations", "bigint"),
+    ]
+    for dir in ["in", "out"] {
+        cols.push(("avg_${dir}_degree", "double"))
+        for stat in ["min", "max", "q25", "q50", "q75"] { cols.push(("${stat}_${dir}_degree", "bigint")) }
+    }
+    move cols
+}
+
+/// As in DuckPGQ, summaries use the first column of each key. NULL is a
+/// degree group but contributes neither a distinct key nor an isolated
+/// vertex. Reuse the grouped keys to exclude connected vertices.
+priv fn graph_summary_groups(name: str, edge: TableInfo, fk: str, vertex: TableInfo, pk: str) -> str fails { Error } {
+    let key = quoted(property_field(edge.table, fk)?.name)
+    let parent = quoted(property_field(vertex.table, pk)?.name)
+    let groups = "select e.$key as k, count(*) as n from pg_edges e group by e.$key"
+    let stats = "avg(n) as mean_n, min(n) as low_n, max(n) as high_n, approx_quantile(n,0.25) as p25, approx_quantile(n,0.5) as p50, approx_quantile(n,0.75) as p75"
+    let totals = "select coalesce(sum(n), 0) as edges, count(k) as endpoints, $stats from ${name}_groups"
+    let isolated = "select count(v.$parent) as isolated from ${name}_vertices v anti join ${name}_groups d on v.$parent = d.k"
+    "${name}_groups as materialized ($groups), ${name}_totals as ($totals), ${name}_missing as ($isolated)"
+}
+
+priv fn graph_summary_edge(e: PropertyTable, source: TableInfo, destination: TableInfo, mut lake: Lake, pool: objstore.Pool) -> Vec<sql.Expr>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let edge = property_relation(e.path, mut lake, pool)?
+    let from = source.clone()
+    let to = destination.clone()
+    edge.path = ["pg_edges"]
+    from.path = ["src_vertices"]
+    to.path = ["dst_vertices"]
+    let src = graph_summary_groups("src", edge, e.source_fk[0], from, e.source_pk[0])?
+    let dst = graph_summary_groups("dst", edge, e.destination_fk[0], to, e.destination_pk[0])?
+    let stats: Vec<str> = ["$t.mean_n, $t.low_n, $t.high_n, $t.p25, $t.p50, $t.p75" for t in ["d", "s"]]
+    let columns = "s.edges, s.endpoints, d.endpoints, a.isolated, b.isolated, ${std.text.join(stats, ", ")}"
+    let q = property_sql("with $src, $dst select $columns from src_totals s cross join dst_totals d cross join src_missing a cross join dst_missing b")?
+    let a = property_query(q, [move edge, move from, move to], lake, pool)?
+    defer a.close()
+    let row: Vec<sql.Expr> = [word(e.path[2]), .Bool(false), word(e.source[2]), word(e.destination[2]), .Null]
+    for i in 0..a.ids.len() { row.push(if a.is_null(0, i) { sql.Expr.Null } else { word(a.show(0, i)) }) }
+    move row
+}
+
+priv fn property_summary(g: PropertyGraph, mut lake: Lake, pool: objstore.Pool) -> sql.Query
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let cols = graph_summary_columns()
+    let rows: Vec<Vec<sql.Expr>> = []
+    let vertices: Vec<TableInfo> = []
+    let count = property_sql("select count(*) from pg_vertices")?
+    for v in g.vertices {
+        let t = property_relation(v.path, mut lake, pool)?
+        t.path = ["pg_vertices"]
+        let a = property_query(count, [t.clone()], lake, pool)?
+        defer a.close()
+        let row: Vec<sql.Expr> = [word(v.path[2]), .Bool(true), .Null, .Null, word(a.show(0, 0))]
+        for _ in row.len()..cols.len() { row.push(.Null) }
+        rows.push(move row)
+        vertices.push(move t)
+    }
+    for e in g.edges {
+        let src = graph_vertex_id(g, e.source)?
+        let dst = graph_vertex_id(g, e.destination)?
+        rows.push(graph_summary_edge(e, vertices[src], vertices[dst], mut lake, pool)?)
+    }
+    let q = typed_values_query(cols, move rows)
+    // With no edge table there is no UNION branch to type the NULLs.
+    if g.edges.len() == 0 {
+        let .Select { select } = q.body.clone() else { return q }
+        for i in 2..cols.len() { if i != 4 { select.items[i].expr = .Null } }
+        q.body = .Select { select: move select }
+    }
+    move q
+}
+
+/// Turn only a parenthesized command into a query, leaving outer aliases,
+/// literals, comments and parameters intact.
+priv fn graph_summary_sql(text: str) -> Option<str> fails { Error } {
+    if !std.text.lower(text).contains("summarize") { return .None }
+    let r = MatchReader { text: text.clone(), spans: [s for s in sql.spans(text) if s.kind != .Comment] }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    while r.i < r.spans.len() {
+        let t = r.spans[r.i]
+        r.i += 1
+        if t.kind != .Symbol || text[t.from..t.to] != "(" || !graph_reader_take(mut r, "summarize") ||
+           !graph_reader_take(mut r, "property") || !graph_reader_take(mut r, "graph") { continue }
+        let path: Vec<str> = []
+        loop {
+            if !graph_reader_named(r) { fail said("expected a property graph name") }
+            path.push(graph_reader_identifier(mut r)?)
+            if !graph_reader_take(mut r, ".") { break }
+        }
+        if !graph_reader_has(r, ")") { fail said("expected ) after SUMMARIZE PROPERTY GRAPH") }
+        parts.push(text[start..t.to].clone())
+        parts.push("select * from summarize_property_graph(${in_text(name_text(path))})")
+        start = r.spans[r.i].from
+    }
+    if parts.len() == 0 { return .None }
+    parts.push(text[start..].clone())
+    .Some(std.text.join(parts, ""))
+}

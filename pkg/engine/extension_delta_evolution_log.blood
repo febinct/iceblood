@@ -1,0 +1,174 @@
+/// A Delta schema has no id for an unmapped field. Only its logical path
+/// at the recorded DuckLake snapshot can identify it during an upgrade.
+namespace engine
+
+priv struct DeltaLoggedField {
+    priv id: i64,
+    priv physical: str,
+    priv path: str,
+    priv kind: str,
+    priv history: Vec<str>,
+}
+
+priv struct DeltaLoggedSchema {
+    priv maximum: i64,
+    priv widening: bool,
+    priv fields: Vec<DeltaLoggedField> = [],
+    priv names: Map<str, u64> = Map.new(),
+    priv ids: Map<i64, u64> = Map.new(),
+}
+
+priv struct DeltaFieldMetadata {
+    priv physical: str,
+    priv nested: ledger.Doc = ledger.Doc {},
+    priv changes: Vec<(str, str, str)> = [],
+    priv used_ids: u64 = 0,
+    priv used_steps: u64 = 0,
+}
+
+/// A dot in a user name isn't a path separator.
+priv fn delta_schema_path(parent: str, name: str) -> str { "$parent${name.len()}:$name" }
+
+priv fn delta_read_metadata(d: ledger.Doc, physical: str, mapped: bool, widening: bool) -> DeltaFieldMetadata fails { Error } {
+    let m = DeltaFieldMetadata { physical: physical.clone() }
+    for (key, value) in d.items {
+        match key {
+            "delta.columnMapping.id" | "delta.columnMapping.physicalName" if mapped => {},
+            "delta.columnMapping.nested.ids" if mapped => {
+                m.nested = delta_log_doc(value)?
+                if m.nested.items.len() == 0 { fail delta_bad_log("empty nested column ids") }
+            },
+            "delta.typeChanges" if widening => {
+                let steps = d.list(key) catch { _ => fail delta_bad_log("invalid type changes") }
+                if steps.len() == 0 { fail delta_bad_log("empty type changes") }
+                for step in steps {
+                    let change = delta_log_doc(step)?
+                    let from = change.text("fromType") ?? fail delta_bad_log("missing prior type")
+                    let to = change.text("toType") ?? fail delta_bad_log("missing wider type")
+                    let path = change.text("fieldPath") ?? ""
+                    let width = if path.len() > 0 { 3u64 } else { 2u64 }
+                    if change.items.len() != width || !delta_can_widen(from, to) { fail delta_bad_log("invalid type change") }
+                    m.changes.push((move path, move from, move to))
+                }
+            },
+            _ => fail delta_bad_log("unsupported field metadata $key"),
+        }
+    }
+    move m
+}
+
+priv fn delta_read_steps(mut m: DeltaFieldMetadata, suffix: str, kind: str) -> Vec<str> fails { Error } {
+    let history: Vec<str> = []
+    let expected = ""
+    for (path, old, next) in m.changes {
+        if path != suffix { continue }
+        if history.len() > 0 && expected != old { fail delta_bad_log("discontinuous type changes") }
+        history.push(old.clone())
+        expected = next.clone()
+        m.used_steps += 1
+    }
+    if history.len() > 0 && expected != kind { fail delta_bad_log("wrong widened type") }
+    move history
+}
+
+priv fn delta_schema_boolean(d: ledger.Doc, key: str) fails { Error } {
+    let value = d.get(key) ?? ""
+    if !(value is "true" | "false") { fail delta_bad_log("invalid $key in schema") }
+}
+
+priv fn delta_read_struct(mut out: DeltaLoggedSchema, d: ledger.Doc, logical: str, physical: str, depth: u64) fails { Error } {
+    let fields = d.list("fields") catch { _ => fail delta_bad_log("invalid fields") }
+    if d.text("type") != .Some("struct") || fields.len() == 0 || d.items.len() != 2 { fail delta_bad_log("invalid struct schema") }
+    let names: Map<str, bool> = Map.new()
+    let paths: Map<str, bool> = Map.new()
+    for raw in fields {
+        let f = delta_log_doc(raw)?
+        let name = f.text("name") ?? ""
+        let kind = f.get("type") ?? fail delta_bad_log("missing field type")
+        delta_schema_boolean(f, "nullable")?
+        let meta = delta_log_doc(f.get("metadata") ?? "")?
+        let mapped = out.maximum > 0
+        let id = if mapped { meta.long("delta.columnMapping.id") ?? 0 } else { 0 }
+        let key = if mapped { meta.text("delta.columnMapping.physicalName") ?? "" } else { name.clone() }
+        if f.items.len() != 4 || name.len() == 0 || name.contains("\0") || key.len() == 0 || key.contains("\0") ||
+            names.contains(std.text.lower(name)) || paths.contains(std.text.lower(key)) {
+            fail delta_bad_log("invalid or duplicate column $name")
+        }
+        names.insert(std.text.lower(name), true)
+        paths.insert(std.text.lower(key), true)
+        let m = delta_read_metadata(meta, key, mapped, out.widening)?
+        delta_read_type(mut out, kind, delta_schema_path(logical, name), delta_schema_path(physical, key), id, key, mut m, "", depth)?
+        if m.used_steps != m.changes.len() || m.used_ids != m.nested.items.len() { fail delta_bad_log("invalid nested metadata for $name") }
+    }
+}
+
+priv fn delta_read_type(mut out: DeltaLoggedSchema, raw: str, logical: str, physical: str, id: i64, name: str,
+    mut m: DeltaFieldMetadata, suffix: str, depth: u64) fails { Error }
+{
+    if depth > 64 { fail delta_bad_log("schema nesting exceeds 64 levels") }
+    let d = if raw.starts_with("{") { delta_log_doc(raw)? } else { ledger.Doc {} }
+    let kind = if raw.starts_with("{") {
+        match d.text("type") ?? "" {
+            "struct" => "struct",
+            "array" => "list",
+            "map" => "map",
+            _ => fail delta_bad_log("invalid nested type"),
+        }
+    } else {
+        let t = std.json.decode<str>(raw) catch { _ => fail delta_bad_log("invalid type") }
+        if !(t is "byte" | "short" | "integer" | "long" | "float" | "double" | "boolean" | "date" | "timestamp" |
+            "string" | "binary") && delta_decimal(t) is .None { fail delta_bad_log("unsupported field type $t") }
+        move t
+    }
+    if out.maximum > 0 {
+        if id <= 0 || id > out.maximum || out.ids.contains(id) { fail delta_bad_log("invalid or duplicate column mapping id $id") }
+        out.ids.insert(id, out.fields.len())
+    }
+    let history = delta_read_steps(mut m, suffix, kind)?
+    out.names.insert(logical.clone(), out.fields.len())
+    out.fields.push(DeltaLoggedField { id, path: physical.clone(), physical: name.clone(), kind: kind.clone(), history: move history })
+    if kind == "struct" { delta_read_struct(mut out, d, logical, physical, depth+1)?; return }
+    if !(kind is "list" | "map") { return }
+    let items: Vec<str> = if kind == "list" { ["element"] } else { ["key", "value"] }
+    delta_schema_boolean(d, if kind == "list" { "containsNull" } else { "valueContainsNull" })?
+    if d.items.len() != items.len()+2 { fail delta_bad_log("invalid collection type") }
+    for step in items {
+        let next = if suffix.len() == 0 { step.clone() } else { "$suffix.$step" }
+        let child = d.get("${step}Type") ?? fail delta_bad_log("missing $step type")
+        let child_id = if out.maximum > 0 {
+            m.used_ids += 1
+            m.nested.long("${m.physical}.$next") ?? fail delta_bad_log("missing $next column mapping id")
+        } else { 0 }
+        delta_read_type(mut out, child, delta_schema_path(logical, step), delta_schema_path(physical, step), child_id, step, mut m, next, depth+1)?
+    }
+}
+
+priv fn delta_decode_schema(raw: str, maximum: i64, widening: bool) -> DeltaLoggedSchema fails { Error } {
+    let schema = DeltaLoggedSchema { maximum, widening }
+    delta_read_struct(mut schema, delta_log_doc(raw)?, "", "", 0)?
+    move schema
+}
+
+/// Preserve the id and physical path together. A high-water mark protects
+/// retired ids. The path registry protects names even after an intervening drop.
+priv fn delta_schema_transition(previous: str, previous_max: i64, schema: str, maximum: i64, widening: bool,
+    mut paths: Map<str, i64>) fails { Error }
+{
+    if maximum < previous_max || maximum > std.i32.MAX.to_i64() { fail delta_bad_log("invalid maximum column id") }
+    let now = delta_decode_schema(schema, maximum, widening)?
+    if maximum == 0 { return }
+    let old = if previous.len() > 0 { delta_decode_schema(previous, previous_max, true)? } else {
+        DeltaLoggedSchema { maximum: 0, widening: false }
+    }
+    for c in now.fields {
+        if c.id <= previous_max {
+            let i = old.ids.lookup(c.id) ?? fail delta_bad_log("reused dropped column id ${c.id}")
+            let before = old.fields[i]
+            if before.path != c.path { fail delta_bad_log("changed physical path of column ${c.id}") }
+            if before.kind != c.kind && !c.history.contains(before.kind) { fail delta_bad_log("unrecorded change of column ${c.id}") }
+        }
+        let path = std.text.lower(c.path)
+        if paths.lookup(path) is .Some(id) && id != c.id { fail delta_bad_log("reused physical path of column $id") }
+        paths.insert(move path, c.id)
+    }
+}

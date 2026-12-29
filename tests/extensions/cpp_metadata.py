@@ -103,26 +103,35 @@ def main():
         run(cmd, base + export)
         assert first_commit(root)["add"]["path"] == "part.parquet"
 
+    # An initial default applies only to absent fields. A dropped id
+    # must never leak through to a new column with the same spelling.
+    reader = [args.iceblood, "--no-init", "--workers", "1", "--mode", "json"]
+    previous = "insert into ducklake_column values (0,true,2,1,'id','int64',null,1,2); "
+    for change, name, expected in [
+        ("alter table ducklake_column add column initial_default varchar; "
+         "insert into ducklake_column values (3,true,2,3,'added','int64',null,2,null,'7'); ", "added", [7, 7]),
+        *[(f"update ducklake_column set column_name='{name}', begin_snapshot=2 where column_id=1; " + previous,
+           name, [1, 2]) for name in ("bad name", "newid")],
+        *[(f"update ducklake_column set column_name='{name}', column_id=3, begin_snapshot=2 where column_id=1; "
+           + previous, name, [None, None]) for name in ("ID", "id")],
+    ]:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sql = setup(root, args.iceblood) + advance + change
+            assert run(cmd, sql + export)[0][1] == "needs_export"
+            commit = first_commit(root)
+            fields = json.loads(commit["metaData"]["schemaString"])["fields"]
+            field = next(f for f in fields if f["name"] == name)
+            column = field["metadata"].get("delta.columnMapping.physicalName", name)
+            part = quote(root / commit["add"]["path"])
+            result = run(reader, f'select "{column}" from read_parquet({part}) order by 1')
+            assert result == [[v] for v in expected], (name, result)
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         base = setup(root, args.iceblood)
-        for change, status in [
-            ("alter table ducklake_data_file add column mapping_id bigint; "
-             "update ducklake_data_file set mapping_id=5; ", "needs_rewrite"),
-            (advance + "alter table ducklake_column add column initial_default varchar; "
-             "insert into ducklake_column values (3,true,2,3,'added','int64',null,2,null,'7'); ", "needs_rewrite"),
-            ("update ducklake_column set column_name='bad name' where column_id=1; ", "unsupported_column_name"),
-            (advance + "update ducklake_column set column_name='newid', begin_snapshot=2 where column_id=1; "
-             "insert into ducklake_column values (0,true,2,1,'id','int64',null,1,2); ", "needs_rewrite"),
-            (advance + "update ducklake_column set column_name='ID', column_id=3, begin_snapshot=2 where column_id=1; "
-             "insert into ducklake_column values (0,true,2,1,'id','int64',null,1,2); ", "needs_rewrite"),
-            (advance + "update ducklake_column set column_id=3, begin_snapshot=2 where column_id=1; "
-             "insert into ducklake_column values (0,true,2,1,'id','int64',null,1,2); ", "needs_rewrite"),
-        ]:
-            rows = run(cmd, base + change + export)
-            assert rows[0][1] == status, rows
-            assert not (root / "_delta_log").exists()
         for change, text in [
+            ("alter table ducklake_data_file add column mapping_id bigint; "
+             "update ducklake_data_file set mapping_id=5; ", "ducklake_column_mapping"),
             ("update ducklake_column set column_type='int64' where column_id=2; ", "Parquet type mismatch"),
             ("insert into ducklake_column values (3,false,2,3,'absent','int32',null,1,null); ", "missing required"),
             ("update ducklake_data_file set record_count=4; ", "record count mismatch"),

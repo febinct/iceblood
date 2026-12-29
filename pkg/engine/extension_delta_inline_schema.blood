@@ -5,86 +5,45 @@ namespace engine
 priv fn delta_inline_projection(db: str, id: i64, layout: Answer, since: i64, last: i64, schema: DeltaSchema, mut lake: Lake, pool: objstore.Pool) -> Vec<str>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    let catalog = delta_metadata_query(db, "select * from ducklake_column limit 0", ["ducklake_column"], mut lake, pool)?
-    defer catalog.close()
-    let initial = if contains_ci(catalog.names, "initial_default") { "initial_default" } else { "null::varchar" }
-    let q = "select column_id::bigint, column_name, column_type, parent_column::bigint, begin_snapshot::bigint, end_snapshot::bigint, $initial from ducklake_column where table_id=$id and (end_snapshot is null or (begin_snapshot<=$last and end_snapshot>$since))"
-    let a = delta_metadata_query(db, q, ["ducklake_column"], mut lake, pool)?
-    defer a.close()
-    let old: Map<i64, u64> = Map.new()
-    let children: Map<i64, u64> = Map.new()
-    let defaults: Map<i64, str> = Map.new()
-    let names: Map<str, bool> = Map.new()
-    for row in 0..a.rows() {
-        if a.is_null(row, 0) || a.is_null(row, 1) || a.is_null(row, 2) || a.is_null(row, 4) {
-            fail said("incomplete DuckLake inlined column history")
-        }
-        let key = a.column(0).vals[row]
-        if a.is_null(row, 5) && !a.is_null(row, 6) { defaults.insert(key, a.show(row, 6)) }
-        let begin = a.column(4).vals[row]
-        if begin > last { continue }
-        if key < 0 || begin < 0 || begin > since || !a.is_null(row, 5) && a.column(5).vals[row] <= last || old.lookup(key) is .Some(_) {
-            fail said("ambiguous DuckLake inlined column history")
-        }
-        old.insert(key, row)
-        if !a.is_null(row, 3) {
-            let parent = delta_parent(a, row)?
-            let n = children.lookup(parent) ?? 0
-            children.insert(parent, n+1)
-            continue
-        }
-        let name = a.show(row, 1)
-        if names.lookup(name) is .Some(_) { fail said("duplicate DuckLake inlined field $name") }
-        names.insert(move name, true)
+    // A single physical inline table must describe every live insert in
+    // it. Even replacing a field with one of the same name changes its id.
+    let q = "select column_id from ducklake_column where table_id=$id and (begin_snapshot is null or begin_snapshot<0 or (begin_snapshot>$since and begin_snapshot<=$last) or (end_snapshot>$since and end_snapshot<=$last)) limit 1"
+    let changed = delta_metadata_query(db, q, ["ducklake_column"], mut lake, pool)?
+    defer changed.close()
+    if changed.rows() > 0 { fail said("ambiguous DuckLake inlined column history") }
+    let old = delta_schema_at(db, id, since, mut lake, pool)?
+    if old.roots.len() != layout.names.len() - 3 { fail said("DuckLake inlined schema does not match its registered columns") }
+    let names: Map<str, u64> = Map.new()
+    let roots: Map<i64, u64> = Map.new()
+    for i in old.roots {
+        names.insert(old.columns[i].name.clone(), i)
+        roots.insert(old.columns[i].id, i)
     }
-    if names.len() != layout.names.len() - 3 { fail said("DuckLake inlined schema does not match its registered columns") }
     for k in 3..layout.names.len() {
-        if names.lookup(layout.names[k]) is .None { fail said("unexpected DuckLake inlined field ${layout.names[k]}") }
+        let .Some(i) = names.lookup(layout.names[k]) else { fail said("unexpected DuckLake inlined field ${layout.names[k]}") }
+        let c = old.columns[i]
+        let t = layout.types[k]
+        if t is .Nested(_) {
+            let parts = layout.shape(k)
+            delta_inline_shape(old, i, mut parts, 0)?
+        } else {
+            if delta_kind(t.name())? != c.kind { fail said("type mismatch for DuckLake inlined field ${c.name}") }
+            if t is .TimestampNs | .TimestampTzNs { fail said("cannot losslessly export nanosecond DuckLake inlined timestamps") }
+        }
     }
     let cols: Vec<str> = []
     for i in schema.roots {
-        let c = schema.columns[i]
-        let value = "null"
-        if old.lookup(c.id) is .Some(r) {
-            let name = a.show(r, 1)
-            if !a.is_null(r, 3) { fail said("DuckLake inlined field $name changed parents") }
-            let kind = delta_kind(a.show(r, 2))?
-            if kind != c.kind && !delta_can_widen(kind, c.kind) {
-                fail said("cannot convert DuckLake inlined field $name from $kind to ${c.kind}")
-            }
-            delta_inline_storage(layout, name, kind)?
-            value = quoted(name)
-            if c.children.len() > 0 {
-                delta_inline_children(schema, i, a, old, children)?
-                cols.push(move value)
-                continue
-            }
-        } else if defaults.lookup(c.id) is .Some(v) {
-            value = sql_text(v)
-        }
-        cols.push("cast($value as ${delta_inline_type(schema, i)?})")
+        let j = roots.lookup(schema.columns[i].id)
+        let expr = if j is .Some(k) { quoted(old.columns[k].name) } else { "" }
+        cols.push(delta_inline_part(schema, i, old, j, expr)?)
     }
     move cols
 }
 
-/// A name introduced on a different child id cannot read the old child,
-/// even with the same physical type. Refuse an ambiguous nested rewrite.
-priv fn delta_inline_children(schema: DeltaSchema, i: u64, a: Answer, old: Map<i64, u64>, children: Map<i64, u64>) fails { Error } {
-    let parent = schema.columns[i]
-    if (children.lookup(parent.id) ?? 0) != parent.children.len() { fail said("changed DuckLake inlined nested field ${parent.name}") }
-    for child in parent.children {
-        let c = schema.columns[child]
-        let .Some(r) = old.lookup(c.id) else { fail said("missing DuckLake inlined nested field ${c.name}") }
-        if delta_parent(a, r)? != c.parent || c.name != a.show(r, 1) || c.kind != delta_kind(a.show(r, 2))? {
-            fail said("changed DuckLake inlined nested field ${c.name}")
-        }
-        delta_inline_children(schema, child, a, old, children)?
-    }
-}
-
 /// The physical-file validator allows extra fields and missing nullable
 /// fields for evolution. Generated files must match the entire current tree.
-priv fn delta_inline_shape(schema: DeltaSchema, i: u64, parts: Vec<tabular.Part>, at: u64) fails { Error } {
+/// Validate the logical names before assigning physical names and field ids.
+priv fn delta_inline_shape(schema: DeltaSchema, i: u64, mut parts: Vec<tabular.Part>, at: u64) fails { Error } {
     let c = schema.columns[i]
     let mismatch = "nested type mismatch for DuckLake inlined field ${c.name}"
     if at >= parts.len() { fail said(mismatch) }
@@ -101,33 +60,22 @@ priv fn delta_inline_shape(schema: DeltaSchema, i: u64, parts: Vec<tabular.Part>
     }
     let kids = tabular.parts_of(parts, at)
     if kind != c.kind || kids.len() != c.children.len() { fail said(mismatch) }
+    parts[at].id = c.mapping_id
+    parts[at].name = c.physical.clone()
     if kind == "struct" {
         let positions: Map<str, u64> = Map.new()
         for k in kids { positions.insert(parts[k].name.clone(), k) }
         for child in c.children {
             let .Some(k) = positions.lookup(schema.columns[child].name) else { fail said(mismatch) }
-            delta_inline_shape(schema, child, parts, k)?
+            delta_inline_shape(schema, child, mut parts, k)?
         }
     } else {
         let reverse = kind == "map" && schema.columns[c.children[1]].name == "key"
         for k in 0..kids.len() {
             let child = c.children[if reverse { 1-k } else { k }]
-            delta_inline_shape(schema, child, parts, kids[k])?
+            delta_inline_shape(schema, child, mut parts, kids[k])?
         }
     }
-}
-
-priv fn delta_inline_storage(layout: Answer, name: str, kind: str) fails { Error } {
-    for k in 3..layout.names.len() {
-        if name != layout.names[k] { continue }
-        let t = layout.types[k]
-        if t is .Nested(_) && kind is "struct" | "list" | "map" { return }
-        if !(t is .Nested(_)) && delta_kind(t.name())? == kind {
-            if t is .TimestampNs | .TimestampTzNs { fail said("cannot losslessly export nanosecond DuckLake inlined timestamps") }
-            return
-        }
-    }
-    fail said("type mismatch for DuckLake inlined field $name")
 }
 
 priv fn delta_inline_type(schema: DeltaSchema, i: u64) -> str fails { Error } {

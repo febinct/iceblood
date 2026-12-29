@@ -594,7 +594,8 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   Put the DuckLake metadata tables in the default database or attach one
   metadata catalog named `__ducklake_metadata_<name>`. Include the inline data
   registry, its tables and any `ducklake_inlined_delete_<table_id>` tables
-  when copying a metadata snapshot. Select tables before
+  when copying a metadata snapshot. Keep the column history. For imported
+  files include `ducklake_column_mapping` and `ducklake_name_mapping`. Select tables before
   export with `tables` and `schemas`. Use a direct call outside a transaction.
   Only summaries that need no writes can be joined or filtered with `WHERE`.
   The package reports `needs_export` for a successful export.
@@ -609,9 +610,23 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   DuckLake 1.0 and 1.1 inline inserts become content-addressed Parquet files.
   Iceblood keeps the original catalog intact, reads live row versions by column ID
   and applies inline and Parquet deletes. Generated files and row IDs share a
-  quarter of the session memory limit across the export. A table with mapped
-  physical fields or older files requiring an initial default may need a rewrite.
-  Incompatible nested changes and lossy timestamp conversions fail the export.
+  quarter of the session memory limit across the export.
+
+  Renames, dropped columns, reused names, imported files and names containing
+  spaces can enable Delta name mapping. Readers then need support for the
+  `columnMapping` table feature. Physical names and field IDs stay stable
+  across renames, including inside structs. A replacement gets a different
+  identity even when the SQL name is unchanged. Supported widening steps
+  are recorded with `typeWidening`. An incompatible change can return
+  `needs_rewrite` without publishing a version.
+
+  Files that need projection, including imports from outside the table,
+  become immutable Parquet files beneath the table root. Iceblood preserves
+  physical row positions for deletion vectors and fills absent fields with
+  their initial defaults, leaving stored nulls intact. The original files
+  remain available to earlier snapshots. Rewriting requires room for a file's
+  sorted rows and encoded output. Unsupported layouts and lossy timestamp
+  conversions fail before publication.
 
   An unfiltered call or a schema selection also cleans up dropped tables. A
   table-only selection skips cleanup. Iceblood requires a dropped catalog row,
@@ -654,6 +669,40 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   Provide unique, valid keys on every candidate edge table within the upper
   bound, even on shorter routes excluded by the lower bound. Recursive
   traversal can visit every reachable pair.
+  For weighted paths, Iceblood adds `ANY CHEAPEST`, `COST` and `path_cost`.
+  Given a numeric `fare` property on links, this returns the cheapest routes
+  from person 1 and the edge IDs in traversal order.
+
+  ```sql
+  from graph_table(social match p = any cheapest (a:people)-[e:links]->+(b:people)
+                   cost e.fare where a.id = 1
+                   columns(b.name, path_cost(p) as fare, edges(p) as route));
+  ```
+
+  Use an unqualified property such as `COST fare` across several steps or
+  edge tables. A null weight or endpoint excludes the edge. Weights must be
+  finite and nonnegative. Integer steps sum as BIGINT. Floating and decimal
+  weights use DOUBLE, so close decimal costs can tie. Ties favor fewer hops,
+  then the lexicographically first row IDs. Put edge filters inside the
+  pattern to exclude candidates before ranking. The outer `WHERE` filters
+  the winners. The search evaluates all endpoint pairs, so overflow on
+  another pair can still fail the query. Weighted `?` edges are unsupported.
+
+  ```sql
+  summarize property graph social;
+  from pagerank(social, people, links);
+  from weakly_connected_component(social, people, links);
+  from local_clustering_coefficient(social, people, links);
+  ```
+
+  Use graph, vertex label and edge label in that order. The three table
+  functions require the same vertex table at both ends. Iceblood joins
+  complete composite keys and honors sub-labels. Results show the first
+  source key and the score or component ID. PageRank follows directed
+  edges. Components and local clustering use undirected neighbors.
+  Component IDs depend on traversal order. Analytics materialize the graph
+  in statement-local memory, limited to 1 GiB or the lower session limit.
+  Summaries use the first key column for degrees and approximate quartiles.
   `PRAGMA show_property_graphs` lists definitions. The catalog follows the
   database's transaction limits, including single-table commits in local folders.
 - The same package exposes session-local compressed sparse row arrays via

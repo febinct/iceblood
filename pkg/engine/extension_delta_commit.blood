@@ -112,9 +112,20 @@ priv fn delta_generated(plan: DeltaPlan, lake: Lake, pool: objstore.Pool, publis
     }
 }
 
+/// Bind the plan to the history used to choose its physical names. Neither
+/// cleanup nor a replacement at the same version may invalidate that choice.
+priv fn delta_check_tip(plan: DeltaPlan, old: DeltaHistory, stage: str) fails { Error } {
+    let .Some((version, digest)) = plan.checked_tip else { fail delta_bad_log("missing schema preflight") }
+    if old.version != version || old.tip_digest != digest { fail delta_bad_log("log changed after $stage") }
+}
+
 priv fn delta_verify_log(mut plan: DeltaPlan, lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
     let old = delta_history(plan, lake, pool)?
-    plan.checked_tip = .Some((old.version, move old.tip_digest))
+    delta_check_tip(plan, old, "schema selection")?
+    plan.retain_dv = old.dv
+    plan.widening = plan.widening || old.widening
+    if plan.mapping_max < old.mapping_max || plan.mapping_max > 2147483647 { fail delta_bad_log("invalid maxColumnId") }
+    delta_schema_transition(old.schema_json, old.mapping_max, plan.schema_json, plan.mapping_max, plan.widening, mut old.physical_paths)?
     delta_generated(plan, lake, pool, .None)?
 }
 
@@ -138,13 +149,8 @@ priv fn delta_publish_locked(move plan: DeltaPlan, dir: str, lease: str, lake: L
     needs { std.sys.Fs, objstore.Host } fails { Error }
 {
     let old = delta_history(plan, lake, pool, lease)?
-    // A cleanup between preflight and locking must not turn this into
-    // version zero. Also detect replacement at the very same version.
-    let .Some((version_seen, digest)) = plan.checked_tip else { fail delta_bad_log("missing preflight") }
-    if old.version != version_seen || old.tip_digest != digest { fail delta_bad_log("log changed after preflight") }
+    delta_check_tip(plan, old, "preflight")?
     if old.version < 0 && plan.files.len() == 0 { return }
-    plan.retain_dv = old.dv
-    plan.widening = plan.widening || old.widening
     let txn = ledger.fresh_name() catch { e => fail ledger_error(e) }
     let now = objstore.wall_ms().to_i64()
     // The checkpoint byte comparison must not depend on DuckLake file ids.
@@ -180,7 +186,7 @@ priv fn delta_publish(move plan: DeltaPlan, lake: Lake, pool: objstore.Pool)
         return
     }
     if !delta_log_dir(dir, lake)? {
-        if plan.files.len() == 0 { return }
+        if plan.files.len() == 0 { delta_check_tip(plan, DeltaHistory {}, "preflight")?; return }
         std.sys.Fs.make_dir_all(dir) catch { e => fail .Disk { what: "$dir: $e" } }
     }
     let fd = std.sys.Fs.open(dir, .Read) catch { e => fail .Disk { what: "$dir: $e" } }

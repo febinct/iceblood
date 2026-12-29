@@ -72,11 +72,8 @@ priv fn graph_plan_chain(mut p: GraphMatchPlan, g: PropertyGraph, c: MatchChain,
         left = move right
     }
     if c.name.len() > 0 {
-        for (name, _, _) in p.paths {
-            if same_name(name, c.name) { fail said("duplicate graph path ${c.name}") }
-        }
         let path = "(${std.text.join(ids, " || ")})"
-        p.paths.push((c.name.clone(), "(${std.text.join(length, " + ")})", move path))
+        p.paths.push(MatchPath { name: c.name.clone(), length: "(${std.text.join(length, " + ")})", ids: move path })
     }
 }
 
@@ -119,18 +116,20 @@ priv fn graph_plan_expression(p: GraphMatchPlan, text: str, item: bool) -> str f
         }
         if t.kind != .Word { continue }
         let op = std.text.lower(text[t.from..t.to])
-        if !(op is "path_length" | "element_id" | "vertices" | "edges") || !graph_reader_take(mut r, "(") { continue }
+        if !(op is "path_length" | "path_cost" | "element_id" | "vertices" | "edges") || !graph_reader_take(mut r, "(") { continue }
         let variable = graph_reader_identifier(mut r)?
         graph_reader_expect(mut r, ")")?
         let end = r.spans[r.i - 1].to
         let expr = ""
-        for (name, length, ids) in p.paths {
-            if !same_name(name, variable) { continue }
+        for path in p.paths {
+            if !same_name(path.name, variable) { continue }
             expr = match op {
-                "path_length" => length.clone(),
-                "element_id" => ids.clone(),
-                "vertices" => "list_slice($ids, 1, -1, 2)",
-                _ => "list_slice($ids, 2, -1, 2)",
+                "path_length" => path.length.clone(),
+                "path_cost" if path.cost.len() == 0 => fail said("path_cost requires ANY CHEAPEST"),
+                "path_cost" => path.cost.clone(),
+                "element_id" => path.ids.clone(),
+                "vertices" => "list_slice(${path.ids}, 1, -1, 2)",
+                _ => "list_slice(${path.ids}, 2, -1, 2)",
             }
         }
         if expr.len() == 0 { fail said("unknown graph path $variable") }
@@ -187,7 +186,13 @@ priv fn graph_match_query(graph: PropertyGraph, chains: Vec<MatchChain>, filter:
     // ahead of reordered predicates and projections, in source order.
     if named.len() > 0 { p.ctes.push("__pgq_parameters as (select ${std.text.join(named, ", ")})") }
     let keep_ids = graph_needs_ids(filter) || items.any(|item: str| -> bool { graph_needs_ids(item) })
-    for c in chains { graph_plan_chain(mut p, graph, c, keep_ids)? }
+    for c in chains {
+        for path in p.paths {
+            if same_name(path.name, c.name) { fail said("duplicate graph path ${c.name}") }
+        }
+        if c.cost.len() > 0 { graph_cheapest(mut p, graph, c, keep_ids, mut lake, pool)? }
+        else { graph_plan_chain(mut p, graph, c, keep_ids)? }
+    }
     for path in p.tables {
         let table = property_relation(path, mut lake, pool)?
         for field in table.table.fields {

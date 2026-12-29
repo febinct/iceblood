@@ -1,0 +1,121 @@
+/// Project only files that cannot represent the current Delta schema in
+/// place. Their replacement is immutable and addressed by the file id and
+/// digest, so two identical imports still contribute two sets of rows.
+namespace engine
+
+/// A rename in the same transaction as an insert can leave only the
+/// final catalog spelling. Resolve any differing field name by id.
+priv fn delta_renamed_field(meta: parquet.FileMetaData, schema: DeltaSchema) -> bool {
+    let names: Map<i64, str> = Map.new()
+    for c in schema.columns { names.insert(c.id, c.name.clone()) }
+    for e in meta.schema {
+        if e.field_id is .Some(id) && id >= 0 && names.lookup(id.to_i64()) is .Some(name) && name != e.name { return true }
+    }
+    false
+}
+
+priv fn delta_evolve_file(db: str, mut plan: DeltaPlan, index: u64, schema: DeltaSchema, meta: parquet.FileMetaData, mut lake: Lake, pool: objstore.Pool, budget: u64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let ends = delta_parquet_ends(meta.schema)?
+    let f = plan.files[index]
+    if f.mapping_id is .None && plan.mapping_max == 0 &&
+        !schema.columns.any(|c: DeltaColumn| -> bool { c.initial is .Some(_) }) && !delta_renamed_field(meta, schema) {
+        delta_parquet_struct(schema.columns, schema.roots, meta.schema, ends, 0)?
+        return
+    }
+    let old = delta_schema_at(db, plan.id, f.begin, mut lake, pool)?
+    let sources = if f.mapping_id is .Some(id) {
+        delta_mapping_sources(db, plan.id, id, old, mut lake, pool)?
+    } else { DeltaSources {} }
+    let layout = DeltaLayout {}
+    delta_source_struct(old, old.roots, sources, meta.schema, ends, 0, -1, mut layout)?
+    if !sources.explicit && !delta_must_project(schema, layout, meta.schema) {
+        delta_parquet_struct(schema.columns, schema.roots, meta.schema, ends, 0)?
+        return
+    }
+    // DuckLake and Delta share a timestamp kind, but Delta's writer
+    // stores microseconds. Check the original leaves before any cast,
+    // including children of structs, lists and maps. INT96 can hold nanos.
+    for c in schema.columns {
+        let .Some(k) = layout.positions.lookup(c.id) else { continue }
+        let e = meta.schema[k]
+        if e.phys_type == .Some(.Int96) || scan.plain_type(e, false) is .TimestampNs | .TimestampTzNs {
+            fail said("cannot losslessly export nanosecond DuckLake field ${c.name}")
+        }
+    }
+    let path = f.source.clone() ?? "${plan.root}/${f.path}"
+    let roots: Vec<u64> = if layout.columns.len() == 0 { [] } else { delta_column_tree(mut layout.columns)? }
+    let physical = DeltaSchema { roots: move roots, columns: move layout.columns }
+    let cols = delta_file_projection(schema, physical, sources, path)?
+    // A dictionary-encoded constant can expand to millions of positions.
+    // Reserve fixed-width slots before the sort, then account for the
+    // actual retained answer, including variable-length values.
+    if f.records.to_u64() > budget / 16 / (cols.len() + 1) { fail said("Delta rewrite exceeds memory limit") }
+    let a = delta_file_rows(path, f, meta, cols, lake, pool, budget)?
+    defer a.close()
+    let held = a.runner.ctx.held()
+    if held > budget { fail said("Delta rewrite exceeds memory limit") }
+    if a.rows() != f.records.to_u64() { fail said("DuckLake record count changed during Delta export") }
+    for r in 0..a.rows() {
+        if a.is_null(r, 0) || a.column(0).vals[r] != r.to_i64() { fail said("invalid DuckLake file row positions") }
+    }
+    let stats = delta_inline_stats(a, schema, f.dv is .Some(_))?
+    let bytes = delta_inline_bytes(a, schema, budget - held, pool)?
+    let name = "ducklake_rewrite_${f.id}_${std.enc.hex_str(std.crypto.sha256(bytes))}.parquet"
+    if plan.files.any(|file: DeltaFile| -> bool { file.path == name }) { fail said("duplicate DuckLake data path $name") }
+    plan.files[index].rewritten = true
+    plan.files[index].path = name.clone()
+    plan.files[index].size = bytes.len().to_i64()
+    plan.files[index].stats = move stats
+    plan.inline.push(DeltaInline { path: move name, bytes: move bytes })
+}
+
+priv fn delta_file_projection(schema: DeltaSchema, physical: DeltaSchema, sources: DeltaSources, path: str) -> Vec<str> fails { Error } {
+    let names: Map<i64, u64> = Map.new()
+    for i in physical.roots { names.insert(physical.columns[i].id, i) }
+    let cols: Vec<str> = []
+    for i in schema.roots {
+        let c = schema.columns[i]
+        if sources.partitions.get_view(c.id) is .Some(key) {
+            let value = delta_partition_value(path, key, c.kind)?
+            cols.push("cast($value as ${delta_inline_type(schema, i)?})")
+            continue
+        }
+        let expr = if names.lookup(c.id) is .Some(j) { quoted(physical.columns[j].name) } else { "" }
+        cols.push(delta_inline_value(schema, i, physical, expr)?)
+    }
+    move cols
+}
+
+/// Bind a single physical file, without pattern expansion, user macros,
+/// views or automatically inferred partitions. A private virtual column
+/// keeps the positions used by the file's existing deletion vector even
+/// when there is a real column called file_row_number.
+priv fn delta_file_rows(path: str, f: DeltaFile, meta: parquet.FileMetaData, cols: Vec<str>, lake: Lake, pool: objstore.Pool, budget: u64) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    check_external_path(lake, path)?
+    let url = objstore.typed(path)
+    let found = pool.ends([url.clone()], 1) catch { e => fail store_failed(e) }
+    let .Some(result) = found.try_pop() else { fail said("missing DuckLake source file") }
+    let end = match move result { .Ok(v) => move v, .Err(e) => fail store_failed(e) }
+    if end.size != f.size.to_u64() { fail said("DuckLake file size changed during Delta export") }
+    let turn = if end.tag.len() == 0 && !objstore.is_local(path) { 1u64 } else { 0u64 }
+    let file = scan.PlainFile { name: path.clone(), url: objstore.pinned(url, end.tag, turn), size: end.size, end: [] }
+    let fields = scan.plain_fields(meta, tabular.PLAIN_ID, scan.BytesAs { geo: false })
+    let pos = "_delta_position"
+    while fields.any(|field: tabular.Field| -> bool { same_name(field.name, pos) }) { pos = "${pos}_" }
+    fields.push(virtual_field(ROW_FIELD, pos, .Long, "long"))
+    let table = scan.plain_table(path, fields, [], [], true)
+    let entry = file.entry([])
+    scan.measure(table, meta, mut entry)
+    let tables: Vec<TableInfo> = [TableInfo { path: ["delta_source"], table: move table, files: [move entry] }]
+    let text = "select ${quoted(pos)}, ${std.text.join(cols, ", ")} from delta_source order by 1"
+    let q = sql.parse(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let s = bind(q, tables, []) catch { e => fail located(text, e) }
+    let limits = delta_limits(lake)
+    limits.scan.workers = 1
+    let p = Prepared { statement: optimize(s, limits.scan), tables: move tables }
+    p.run_within(pool, limits.scan, budget, limits.dir)?
+}
