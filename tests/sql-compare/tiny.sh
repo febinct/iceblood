@@ -60,6 +60,9 @@ sed -i 's/^\(priv const JUDGED: u64 = \).*/\1500/' pkg/scan/sieve.blood
 sed -i 's/^\(priv const SCREEN_ROWS: u64 = \).*/\11000/' pkg/scan/exec.blood
 sed -i 's/^\(priv const LEAST_RUN_NS: u64 = \).*/\10/' pkg/scan/relay.blood
 sed -i 's/^\(priv const SETUP_PARTS: u64 = \).*/\10/' pkg/scan/relay.blood
+sed -i 's/^\(priv const LEAST_PIECE: u64 = \).*/\12048/; s/^\(priv const LEAST_OF_FEW: u64 = \).*/\12048/' pkg/scan/sched.blood
+sed -i 's/^\(priv const MIN_TIMED_PAGE: u64 = \).*/\10/' pkg/parquet/cursor.blood
+sed -i 's/^\(priv const SLOTS: u64 = \).*/\12048/' pkg/pages/pages.blood
 sed -i 's/^\(priv const SMALL: f64 = \).*/\1100.0/' pkg/engine/lower.blood
 sed -i 's/^\(priv const RESCAN: f64 = \).*/\10.0/; s/^\(priv const PLACES_WORTH: f64 = \).*/\10.0/; s/^\(priv const TIED: f64 = \).*/\11000000.0/; s/ttfb_ns.to_f64() + RESCAN/ttfb_ns.to_f64() * RESCAN/' pkg/engine/joined_winners.blood
 sed -i 's/^\(priv const LEADER_ROWS: f64 = \).*/\11.5/; s/^\(priv const SAMPLED_ROWS: u64 = \).*/\164/; s/^\(priv const WORTH_SAMPLING: f64 = \).*/\10.0/; s/^\(priv const LIGHT_[A-Z]*: f64 = \).*/\10.0/' pkg/engine/leaders.blood
