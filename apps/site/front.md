@@ -163,6 +163,38 @@ CALL system.expire_snapshots(
 );
 ```
 
+## Server access
+
+`iceblood serve` offers the same tables over HTTP, PostgreSQL's protocol and Arrow Flight SQL, and decides for each caller which of them to show. [Server](../../docs/server.md)
+
+### PostgreSQL clients
+
+`iceblood serve --pg-listen` answers PostgreSQL's wire protocol: psql, psycopg, asyncpg and SQLAlchemy query Iceberg tables with parameters, transactions, cancellation and `COPY` in both directions, over TLS and SCRAM. The SQL stays iceblood's. [PostgreSQL clients](../../docs/postgresql.md)
+
+```sh
+psql -h sql.example.com -U ana iceblood \
+  -c "SELECT count(*) FROM sales.orders"
+```
+
+### Authentication and access control
+
+Callers sign in with OIDC tokens, API keys or passwords. Scopes say who may read and write, and rules give users, groups and OIDC roles rights on tables. They hold over HTTP, PostgreSQL's protocol, Flight SQL and MCP. [Authentication](../../docs/authentication.md)
+
+```json
+"access": [
+  {"group": "analysts",
+   "tables": ["prod.sales.*"],
+   "rights": ["select"]},
+  {"group": "loaders",
+   "tables": ["prod.sales.*"],
+   "rights": ["select", "insert", "change"]}
+]
+```
+
+### Arrow Flight SQL
+
+`iceblood serve --flight-listen` answers Flight SQL over gRPC, for its ADBC driver and `pyarrow.flight`. [Flight SQL](../../docs/flight.md)
+
 ## Interfaces
 
 ### Shell and command line
@@ -217,6 +249,7 @@ Iceberg tables are exchanged with other engines: Spark, Trino and PyIceberg read
 - **DuckDB compatibility**: DuckDB's own SQL test suite doesn't pass in full yet. [Known differences](../../docs/sql.md#differences-from-duckdb)
 - **Single node**: a query runs in one process. There is no distributed execution.
 - **Cloud services**: AWS S3 Tables has been tested live, read-only. GCS and Azure have only been tested against emulators.
+- **Access control**: rights are set in a file that the server reads at startup. No `GRANT`, row filters or column masks.
 - **Operators that can't spill**: non-equi joins, `list()` without `GROUP BY`, and some window functions over whole partitions.
 - **Writes**: always merge-on-read. No copy-on-write, no equality deletes.
 

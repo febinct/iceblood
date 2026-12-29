@@ -1,6 +1,6 @@
-# Authentication
+# Authentication and access control
 
-By default `iceblood serve` knows no users: whoever has `ICEBLOOD_TOKEN` may do everything that the server allows. `--auth-config FILE` (or `ICEBLOOD_AUTH_CONFIG`) lets several people and programs in, tells them apart, and decides whether each may read, write, or hold transactions.
+By default `iceblood serve` knows no users: whoever has `ICEBLOOD_TOKEN` may do everything that the server allows. `--auth-config FILE` (or `ICEBLOOD_AUTH_CONFIG`) lets several people and programs in, tells them apart, and decides whether each may read, write, or hold transactions, and [on which tables](#table-access).
 
 | Way to sign in | For | Sent as |
 |---|---|---|
@@ -177,6 +177,30 @@ An optional `access` list in `--auth-config` restricts which tables and views ea
   {"subject": "schema-owner", "tables": ["iceberg.staging.*"], "rights": ["select", "insert", "change", "own"]}
 ]
 ```
+
+Groups take the place of roles: put a user or an API key into `groups`, or take them from the identity provider with `groups_claim` and `roles_claim`, and give the rights to the group. For example, analysts who read one schema, and a loader that also writes to it:
+
+```json
+{
+  "users": {
+    "ana": {"salt": "…", "iterations": 10000, "stored_key": "…", "server_key": "…", "groups": ["analysts"], "scopes": ["query:execute"]},
+    "etl": {"salt": "…", "iterations": 10000, "stored_key": "…", "server_key": "…", "groups": ["loaders"], "scopes": ["query:execute", "query:mutate"]}
+  },
+  "access": [
+    {"group": "analysts", "tables": ["iceberg.sales.*"], "rights": ["select"]},
+    {"group": "loaders", "tables": ["iceberg.sales.*"], "rights": ["select", "insert", "change"]}
+  ]
+}
+```
+
+| Statement | `ana` | `etl` |
+|---|---|---|
+| `SELECT * FROM sales.orders` | Rows | Rows |
+| `INSERT INTO sales.orders ..` | Refused: no `query:mutate` | Inserts |
+| `DROP TABLE sales.orders` | Refused: no `query:mutate` | Refused: no `own` right |
+| `SELECT * FROM hr.salaries` | `there is no table hr.salaries` | `there is no table hr.salaries` |
+
+A caller needs both the scope and the right. There are no `CREATE ROLE`, `GRANT` or `REVOKE` statements: change the file and restart the server.
 
 Each rule matches callers with the same fields as `rules` (`provider`, `subject`, `tenant`, `group`, where OIDC roles are `role:NAME`), a list of `tables` patterns, and a list of `rights`:
 

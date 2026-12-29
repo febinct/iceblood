@@ -387,7 +387,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    Clients["HTTP and ADBC clients"] --> Front["Front process<br/>authentication, admission, routing"]
+    Clients["HTTP, ADBC, PostgreSQL<br/>and Flight SQL clients"] --> Front["Front process<br/>authentication, admission, routing"]
     Front --> E1["Engine process"]
     Front --> E2["Engine process"]
     Front --> E3["Engine process<br/>pinned to a transaction"]
@@ -416,7 +416,7 @@ flowchart LR
 - **Single node**: A query runs in one process. There is no distributed execution or shuffle.
 - **No code generation**: Expressions and pipelines are interpreted over vectors.
 - **No result cache**: Repeated queries reuse metadata, blocks, and pages, not results.
-- **HTTP/1.1 only**: Concurrency comes from connections, not HTTP/2 multiplexing.
+- **HTTP/1.1 for object stores and the HTTP API**: Concurrency comes from connections, not multiplexing. Only the [Flight SQL](flight.md) port speaks HTTP/2.
 - **Operators that can't spill**: Non-equi joins, `list()` without `GROUP BY`, and window calls that need a whole partition at hand ([window_ranges.blood](../pkg/exec/window_ranges.blood) and [window_carries.blood](../pkg/exec/window_carries.blood) list those that don't).
 - **No copy-on-write or equality-delete writes**: Row-level changes are always merge-on-read with positional deletes; the `write.delete.mode`, `write.update.mode`, and `write.merge.mode` table properties have no effect.
 - **WebAssembly**: The [browser build](webassembly.md) is single-threaded and read-only.
@@ -496,6 +496,9 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | Package | Responsibility |
 |---|---|
 | `pkg/server` | HTTP server, worker-process pool, concurrency limits, and query cancellation |
+| `pkg/auth` | Callers of the server: `--auth-config`, OIDC tokens, API keys, SCRAM passwords, scopes, and [rights on tables](authentication.md#table-access) |
+| `pkg/pgwire` | Messages and values of [PostgreSQL's wire protocol](postgresql.md) |
+| `pkg/flight` | [Arrow Flight SQL](flight.md) messages, gRPC, HTTP/2, and HPACK |
 | `pkg/mcp` | Model Context Protocol without transports: messages, tools, resources, skills, and tasks (see [MCP server](mcp.md)) |
 | `pkg/oauth` | Validation of an identity provider's access tokens for `/mcp` (pure, no I/O) |
 | `pkg/version` | Version and commit of the build |

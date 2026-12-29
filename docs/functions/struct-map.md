@@ -302,7 +302,7 @@ SELECT union_extract(union_value(num := 7), 'num');  -- 7
 Name of the member that the union holds, as an `ENUM` of the union's member names in their order.
 
 ```sql
-SELECT union_tag(union_value(num := 7));  -- 'num'
+SELECT union_tag(union_value(num := 7));  -- num
 ```
 
 ## Enums

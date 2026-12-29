@@ -99,6 +99,7 @@ Options about DuckDB's progress bar, caches, extensions, file format, and choice
 
 Spark's `IDENTIFIER(expr)` and `EXECUTE IMMEDIATE` are supported; DuckDB lacks both.
 
+<!-- not run: changes tables, which needs a catalog -->
 ```sql
 SET VARIABLE tbl = 'sales.orders';
 INSERT INTO IDENTIFIER(getvariable('tbl')) VALUES (1, 100);

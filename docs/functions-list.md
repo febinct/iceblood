@@ -342,7 +342,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | Function | Description |
 |---|---|
 | [`list_value`](functions/list.md#list_value), [`list_pack`](functions/list.md#list_value) | Creates a list of its arguments, like `[a, b]` |
-| [`array_value`](functions/list.md#array_value) | Same as `list_value` |
+| [`array_value`](functions/list.md#array_value) | Creates a fixed-length list of its `N` arguments |
 | [`range`](functions/list.md#range) | List of numbers or times from `start` (0 by default) up to but not including `stop` |
 | [`generate_series`](functions/list.md#generate_series) | Like `range`, but includes `stop` |
 | [`generate_subscripts`](functions/list.md#generate_subscripts) | One row for each index of the list |
@@ -444,7 +444,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`switch`](functions/struct-map.md#switch) | The value of the key in `cases`, else `default` or `NULL` |
 | [`union_value`](functions/struct-map.md#union_value) | Creates a union with one member |
 | [`union_extract`](functions/struct-map.md#union_extract) | The value if the union holds that member, else `NULL` |
-| [`union_tag`](functions/struct-map.md#union_tag) | Name of the member that the union holds |
+| [`union_tag`](functions/struct-map.md#union_tag) | Name of the member that the union holds, as an `ENUM` of the union's member names in their order |
 | [`enum_first`](functions/struct-map.md#enums) | First value of the type |
 | [`enum_last`](functions/struct-map.md#enums) | Last value of the type |
 | [`enum_range`](functions/struct-map.md#enums) | All values |

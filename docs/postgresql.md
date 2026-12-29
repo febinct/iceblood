@@ -9,11 +9,18 @@ PGPASSWORD=secret psql -h 127.0.0.1 -U me iceblood
 
 The port is closed by default. HTTP stays on `--listen`, with the same tables, limits and queue.
 
-Tested with psql, psycopg 2 and 3, asyncpg and SQLAlchemy.
+```python
+import psycopg
+
+with psycopg.connect("postgresql://me:secret@127.0.0.1:5432/iceblood", autocommit=True) as conn:
+    print(conn.execute("SELECT id, total FROM shop.orders WHERE id > %s", (1,)).fetchall())
+```
+
+Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy on psycopg 2 (`postgresql+psycopg2://`). SQLAlchemy on psycopg 3 can't connect yet.
 
 ## Signing in
 
-Passwords go through SCRAM-SHA-256. The password is `ICEBLOOD_TOKEN` with any user name, or that of a [user](authentication.md#users-and-passwords) in `--auth-config`, who then has the same [scopes](authentication.md#scopes) as over HTTP. [Temporary passwords](authentication.md#temporary-passwords) work too; API keys and tokens of an identity provider don't. The database name is ignored.
+Passwords go through SCRAM-SHA-256. The password is `ICEBLOOD_TOKEN` with any user name, or that of a [user](authentication.md#users-and-passwords) in `--auth-config`, who then has the same [scopes](authentication.md#scopes) as over HTTP and the same [rights on tables](authentication.md#table-access). [Temporary passwords](authentication.md#temporary-passwords) work too; API keys and tokens of an identity provider don't. The database name is ignored.
 
 An address that other machines can reach requires a token or `--auth-config`. With `--cert` and `--key`, connections may use TLS (`sslmode=require` or stricter, direct TLS included) and channel binding. Clients that don't ask for TLS are let in without it, as PostgreSQL does, so set `sslmode=verify-full` on theirs.
 

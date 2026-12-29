@@ -163,4 +163,6 @@ In `--folder` mode, `demo.orders` maps to `<folder>/demo/orders` (for example, `
 - [Python](python.md) — `import iceblood`, with Arrow, pandas, and Polars results
 - [Node.js](node.md) — `import { query } from 'iceblood'`, with objects, streams, and Arrow
 - [Server and ADBC](server.md) — HTTP Arrow server and Python/Go/Rust clients
+- [PostgreSQL clients](postgresql.md) — psql and PostgreSQL drivers against `iceblood serve`
+- [Authentication and access control](authentication.md) — users, API keys, OIDC, and rights on tables
 - [Performance and tuning](performance.md) — `EXPLAIN ANALYZE`, pruning, caching, and memory limits
