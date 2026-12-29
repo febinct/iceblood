@@ -109,9 +109,23 @@ with tempfile.TemporaryDirectory(prefix="iceblood-spilled-lists-") as d:
             FROM range({max(3, min(ROWS, 8))}) r(i)
         ) TO '{d}/nested.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)
     """)
+    # Two-list table (~3,000 rows x ~80 elements on release, scaled when ROWS < 8) so side-by-side SELECT unnest(xs), unnest(ss)
+    # exceeds aside_cap at both --memory 8 and --memory 32 and exercises slice_list_tree + take_slots_names with an unused list.
+    pair_rows = 3000 if ROWS >= 8 else 300
+    c.execute(f"""
+        COPY (
+            SELECT
+                i AS id,
+                i % 8 AS g,
+                CASE WHEN i % 9 = 0 THEN NULL WHEN i % 9 = 1 THEN []::BIGINT[] ELSE range(75 + (i % 11)) END AS xs,
+                CASE WHEN i % 10 = 0 THEN NULL WHEN i % 10 = 1 THEN []::VARCHAR[] ELSE list_transform(range(70 + (i % 13)), lambda x: CASE WHEN x % 17 = 0 THEN NULL ELSE 'p_' || CAST(x % 40 AS VARCHAR) END) END AS ss
+            FROM range({pair_rows}) r(i)
+        ) TO '{d}/pair.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)
+    """)
     T = f"'{d}/t.parquet'"
     SIDE = f"'{d}/side.parquet'"
     NESTED = f"'{d}/nested.parquet'"
+    PAIR = f"'{d}/pair.parquet'"
 
     def ujoin(join_kw, expr):
         return f"LEFT JOIN {expr} ON true" if join_kw == "LEFT JOIN" else f"CROSS JOIN {expr}"
@@ -485,6 +499,26 @@ with tempfile.TemporaryDirectory(prefix="iceblood-spilled-lists-") as d:
                 spilled += 1
                 if p_bytes > 0 and w_bytes > p_bytes:
                     mid_batch += 1
+
+    # Two lists of one table unnested side by side in SELECT, one unused, with and without a join below, at --memory 8 and 32.
+    side_by_side = [
+        ("unused_xs_plain", f"SELECT t.v2, count(*) FROM (SELECT t.*, unnest(t.xs) v, unnest(t.ss) v2 FROM {PAIR} t) t GROUP BY t.v2"),
+        ("unused_xs_join",  f"SELECT t.v2, count(*) FROM (SELECT t.*, unnest(t.xs) v, unnest(t.ss) v2 FROM (SELECT a.* FROM {PAIR} a JOIN {PAIR} b ON a.id = b.id WHERE b.g < 6) t) t GROUP BY t.v2"),
+        ("unused_ss_plain", f"SELECT t.v, count(*) FROM (SELECT t.*, unnest(t.xs) v, unnest(t.ss) v2 FROM {PAIR} t) t GROUP BY t.v"),
+        ("unused_ss_join",  f"SELECT t.v, count(*) FROM (SELECT t.*, unnest(t.xs) v, unnest(t.ss) v2 FROM (SELECT a.* FROM {PAIR} a JOIN {PAIR} b ON a.id = b.id WHERE b.g < 6) t) t GROUP BY t.v"),
+    ]
+    for label, q in side_by_side:
+        want = sorted([[norm(v) for v in x] for x in c.execute(q).fetchall()])
+        for mem in (8, 32):
+            w = C([2, 4])
+            r = run_ib(["--memory", str(mem), "--workers", str(w)], q)
+            got = sorted(read_csv_rows(r.stdout))
+            if r.returncode != 0 or got != want:
+                bad += 1
+                diff = next(((k, got[k], want[k]) for k in range(min(len(got), len(want))) if got[k] != want[k]), None)
+                print(f"BAD side_by_side={label} mem={mem} w={w} len={len(got)}/{len(want)}", r.stderr[-500:], "diff=", diff, flush=True)
+            else:
+                ok += 1
 
     # Row error inside a long UNNEST (failed cast mid-list) must fail cleanly.
     err_q = f"SELECT count(*) FROM {T} t, unnest(range({base_len})) u(j) WHERE cast(CASE WHEN u.j = {base_len - 1} THEN 'bad' ELSE '1' END AS INT) = 1"
