@@ -89,14 +89,81 @@ def checks(binary, bridge, package):
             (path(cost="other.weight"), "COST must name"),
             (path().replace("cost e.weight ", ""), "expected cost"),
             (path().replace("any cheapest", "any shortest").replace("cost e.weight ", ""), "requires ANY CHEAPEST"),
-            (path("?"), "optional edges"),
         ]:
             run([sql], [], error=error)
+        optional(run, path)
         run(["insert into road values (0,3,5,true)", path("+", "a.k=0 and b.k=3", trace)],
             [(3, 5, 1, "[15]")])
         heterogeneous(run)
         weights(run)
+        decimals(run)
     print("ok DuckPGQ weighted paths, signed CSR comparison, bounds, costs and guards", flush=True)
+
+
+def optional(run, path):
+    # Retain each distinct reachable endpoint. Fall back to an empty
+    # route only when the left row has no eligible arc at all.
+    trace = "e.rowid as edge_id, path_cost(p) as cost, path_length(p) as hops, element_id(p) as route"
+    missed = (None, None, 0, 0)
+    run([
+        path("?", "a.k=0", trace),
+        path("?", "a.k=0", trace, "e:road where e.rowid=9"),
+        path("?", "a.k=3 and b.k=4", trace),
+        path("?", "a.k=6", trace + ", e is null as absent, b is null as missing, edges(p) as edge_ids"),
+        # The optional predicate runs before ranking. MATCH WHERE sees
+        # only the winner and cannot turn a rejected route into a miss.
+        path("?", "a.k=0 and b.k=1 and e.rowid=5", trace),
+        "from graph_table(g match p = any cheapest (a:node)-[e:road]->?(b:node where e.rowid=5) "
+        "cost e.weight where a.k=0 columns(b.k as id, " + trace + "))",
+        "from graph_table(g match any cheapest (a:node)-[e:road where e.allowed]->?(b:node where b.k=3) "
+        "cost e.weight where a.k=1 columns(a.k as id, b.k, e.allowed))",
+    ], [
+        (1, 1, 2, 1, "[0, 1, 1]"), (2, 3, 1, 1, "[0, 3, 2]"), (3, 0, 12, 1, "[0, 0, 3]"),
+        (*missed, "[0]"), (4, 6, 0, 1, "[3, 6, 4]"), (*missed, "[6]", True, True, "[]"),
+        (1, 5, 2, 1, "[0, 5, 1]"), (1, None, None),
+    ])
+    run([
+        "prepare maybe as from graph_table(g match p = any cheapest "
+        "(a:node where a.k=?)-[e:road where e.weight<=?]->?(b:node where b.k=?) cost e.weight "
+        "columns(? as id, e.weight, b.k, path_cost(p) as cost, vertices(p) as v))",
+        "execute maybe(0,2,1,40)", "execute maybe(0,1,1,41)",
+    ], [(40, 2, 1, 2, "[0, 1]"), (41, None, None, 0, "[0]")])
+
+    run([
+        "from graph_table(g match p = any cheapest (a:node)-[e:road where e.weight<=a.k]->?(b:node) "
+        "cost weight where a.k in (0,1) columns(a.k as id, b.k as dst, path_cost(p) as total)) order by id",
+    ], [(0, None, 0), (1, 2, 0)])
+
+    def chain(first, mid, second, end, src=0):
+        return (f"from graph_table(g match p = any cheapest (a:node)-[e:road]->{first}(m:node where m.k={mid})"
+                f"-[f:road]->{second}(b:node where b.k={end}) cost weight where a.k={src} "
+                "columns(m.k as id, b.k, path_cost(p) as cost, path_length(p) as hops, element_id(p) as route))")
+
+    run([
+        chain("", 1, "?", 6), chain("+", 3, "?", 6),
+        chain("?", 1, "", 3), chain("?", 2, "+", 5),
+        chain("?", 1, "?", 3), chain("?", 1, "?", 6), chain("?", 1, "?", 3, 6),
+        # A later mandatory edge still needs a bound source.
+        chain("?", 1, "", 3, 6),
+    ], [
+        (1, None, 2, 1, "[0, 1, 1]"), (3, None, 5, 2, "[0, 1, 1, 2, 3]"),
+        (1, 3, 5, 2, "[0, 1, 1, 2, 3]"), (2, 5, 6, 3, "[0, 3, 2, 4, 3, 11, 5]"),
+        (1, 3, 5, 2, "[0, 1, 1, 2, 3]"), (1, None, 2, 1, "[0, 1, 1]"),
+        (*missed, "[6]"),
+    ])
+    run(["from graph_table(g match p = any cheapest (a:node)-[e:road]->?(a) cost weight "
+         "columns(a.k as id))"], [], error="must be new variables")
+    # Distinct costs can tie as doubles. Both the winner and the missing
+    # edge's zero must keep the declared decimal scale.
+    run([
+        "create table tariffs(s int, d int, fee decimal(20,2))",
+        "insert into tariffs values (0,1,9007199254740992.02),(0,1,9007199254740992.01),(6,1,null)",
+        "create property graph prices vertex tables(node) edge tables("
+        "tariffs source key(s) references node(k) destination key(d) references node(k))",
+        "from graph_table(prices match p = any cheapest (a:node)-[e:tariffs]->?(b:node) cost e.fee "
+        "where a.k in (0,6) columns(a.k as id, b.k, e.rowid, path_cost(p)::varchar as price, "
+        "typeof(path_cost(p)) as kind)) order by id",
+    ], [(0, 1, 1, "9007199254740992.01", "DECIMAL(38,2)"), (6, None, None, "0.00", "DECIMAL(38,2)")])
 
 
 def heterogeneous(run):
@@ -131,6 +198,19 @@ def heterogeneous(run):
         route("(a)-[e:rail]->(h:hub)-[f:boat]->(b:port)", before="(a:town), "),
     ], [best, best, (*best, "DOUBLE"), (*best, 2, 4, 1.25), (11.0, 2, "[0, 0, 0, 0, 0]", 1),
         (0, 0, "[0]", "BIGINT"), best])
+    # The reverse rail arc out of hub row 1 must never appear to leave
+    # town row 1, even when an undirected edge is requested.
+    run([
+        "insert into town values(2)",
+        route("(a:town)-[e:rail]-?(h:hub where h.k=1)", ", a.k as town, h.k as hub") + " order by town",
+        route("(a:hub)<-[e:rail]-?(b:town)", ", a.k as hub, b.k as town") + " order by hub",
+        route("(a:town)-[e:rail]->?(h:hub)-[f:boat]->?(b:port)", ", a.k as town, b.k as port")
+        + " order by town",
+    ], [
+        (1, 1, "[0, 0, 0]", 1, 1), (0, 0, "[1]", 2, None),
+        (1, 1, "[0, 0, 0]", 1, 1), (4, 1, "[1, 1, 0]", 2, 1),
+        (*best, 1, 1), (0.0, 0, "[1]", 2, None),
+    ])
 
 
 def weights(run):
@@ -155,6 +235,8 @@ def weights(run):
     run(["delete from fees", "insert into fees values(0,2,9223372036854775807,1e308),(2,1,1,1e308)",
          cost("price")], [], error="path cost overflow")
     run([cost("rate")], [], error="path cost overflow")
+    run([cost("price").replace("-[e:fees]->+", "-[e:fees]->(m:node)-[f:fees]->")
+         .replace("cost e.price", "cost price")], [], error="overflow")
     run([
         "create table last_fee(s int,d int,price double)", "insert into last_fee values (1,3,0.5)",
         "create property graph mixed vertex tables(node) edge tables("
@@ -163,6 +245,75 @@ def weights(run):
         "from graph_table(mixed match p = any cheapest (a:node)-[e:fees]->(m:node)-[f:fees]->(n:node)"
         "-[h:last_fee]->(b:node) cost price columns(path_cost(p) as id, typeof(path_cost(p)) as kind))",
     ], [(float(2**63), "DOUBLE")])
+
+
+def decimals(run):
+    # A double would round the direct edge and both alternatives to the
+    # same amount, then prefer the direct edge on hop count.
+    run([
+        "create table cents(s int,d int,fee decimal(25,2))",
+        "insert into cents values(0,1,9007199254740992.03),(0,2,9007199254740992.00),"
+        "(2,1,0.02),(2,1,0.01),(1,3,0.00),(3,1,0.00),(0,5,null)",
+        "create table mills(s int,d int,fee decimal(34,12))",
+        "insert into mills values (2,1,0.009999999999),(2,1,0.010000000000)",
+        "create table units(s int,d int,fee bigint)",
+        "insert into units values(0,4,9223372036854775807),(4,2,1)",
+        "create property graph payments vertex tables(node) edge tables("
+        "cents source key(s) references node(k) destination key(d) references node(k),"
+        "mills source key(s) references node(k) destination key(d) references node(k),"
+        "units source key(s) references node(k) destination key(d) references node(k))",
+    ], [])
+
+    def route(pattern, dst=1):
+        return (f"from graph_table(payments match p = any cheapest (a:node){pattern}(b:node) "
+                f"cost fee where a.k=0 and b.k={dst} columns(path_cost(p)::varchar as id, "
+                "typeof(path_cost(p)) as kind, edges(p) as route))")
+
+    run([
+        route("-[e:cents]->+"), route("-[e:cents]->{1,2}"), route("-[e:cents]->*", 0),
+        route("-[e:cents]->(m:node)-[f:mills]->"),
+        route("-[]->+"), route("-[e:units]->+(m:node)-[f:mills]->"),
+    ], [
+        ("9007199254740992.01", "DECIMAL(38,2)", "[1, 3]"),
+        ("9007199254740992.01", "DECIMAL(38,2)", "[1, 3]"),
+        ("0.00", "DECIMAL(38,2)", "[]"),
+        ("9007199254740992.009999999999", "DECIMAL(38,12)", "[1, 0]"),
+        ("9007199254740992.009999999999", "DECIMAL(38,12)", "[1, 0]"),
+        ("9223372036854775808.009999999999", "DECIMAL(38,12)", "[0, 1, 0]"),
+    ])
+    run([
+        "create table floating_fee(s int,d int,fee double)",
+        "create property graph approx vertex tables(node) edge tables("
+        "cents source key(s) references node(k) destination key(d) references node(k),"
+        "floating_fee source key(s) references node(k) destination key(d) references node(k))",
+        "from graph_table(approx match p = any cheapest (a:node)-[e:cents]->+(m:node where m.k=1)"
+        "-[f:floating_fee]->?(b:node) cost fee where a.k=0 columns(path_length(p) as id,"
+        "edges(p) as route, typeof(path_cost(p)) as kind))",
+    ], [(2, "[1, 3]", "DOUBLE")])
+    run(["insert into cents values(0,5,-0.01)", route("-[e:cents]->+")], [],
+        error="invalid DuckPGQ edge weight")
+    limit = "9" * 38
+    run([
+        "create table huge(s int,d int,fee decimal(38,0))",
+        f"insert into huge values(0,1,'{limit}'),(1,2,0)",
+        "create property graph ceiling vertex tables(node) edge tables("
+        "huge source key(s) references node(k) destination key(d) references node(k))",
+    ], [])
+    high = route("-[e:huge]->+", 2).replace("payments", "ceiling")
+    run([high], [(limit, "DECIMAL(38,0)", "[0, 1]")])
+    run(["update huge set fee=1 where s=1", high], [], error="overflow")
+    run([high.replace("-[e:huge]->+", "-[e:huge]->(m:node)-[f:huge]->")], [], error="overflow")
+    tiny = "0." + "0" * 37
+    run([
+        "create table fractions(s int,d int,fee decimal(38,38), n ubigint)",
+        f"insert into fractions values (0,1,'{tiny}3',3),(0,2,'{tiny}1',1),(2,1,'{tiny}1',1)",
+        "create property graph smallpay vertex tables(node) edge tables("
+        "fractions source key(s) references node(k) destination key(d) references node(k))",
+    ], [])
+    fractional = route("-[e:fractions]->+").replace("payments", "smallpay")
+    run([fractional, fractional.replace("cost fee", "cost n")], [
+        (tiny[1:] + "2", "DECIMAL(38,38)", "[1, 2]"), ("2", "BIGINT", "[1, 2]"),
+    ])
 
 
 if __name__ == "__main__":

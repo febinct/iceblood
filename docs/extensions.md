@@ -681,12 +681,20 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
 
   Use an unqualified property such as `COST fare` across several steps or
   edge tables. A null weight or endpoint excludes the edge. Weights must be
-  finite and nonnegative. Integer steps sum as BIGINT. Floating and decimal
-  weights use DOUBLE, so close decimal costs can tie. Ties favor fewer hops,
-  then the lexicographically first row IDs. Put edge filters inside the
-  pattern to exclude candidates before ranking. The outer `WHERE` filters
-  the winners. The search evaluates all endpoint pairs, so overflow on
-  another pair can still fail the query. Weighted `?` edges are unsupported.
+  finite and nonnegative. Integer paths sum as BIGINT. For decimal and
+  integer weights, Iceblood compares and adds costs exactly as DECIMAL(38,s),
+  where s is the largest decimal scale among the candidate edge tables.
+  Totals outside that precision fail. A step with floating-point weights
+  uses DOUBLE, as does the final total for a chain containing such a step.
+  Ties favor fewer hops, then the lexicographically first row IDs. Put edge
+  filters inside the pattern to exclude candidates before ranking. The outer
+  `WHERE` filters the winners. The search evaluates all endpoint pairs,
+  so overflow on another pair can still fail the query.
+
+  Use `(a:people)-[e:links]->?(b:people)` for an optional weighted edge.
+  If no eligible edge matches, the path keeps its prefix, cost and hop
+  count. The new edge and destination variables are NULL. A real edge
+  with zero cost still counts as one hop. Both variables must be new.
 
   ```sql
   summarize property graph social;
@@ -695,13 +703,21 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   from local_clustering_coefficient(social, people, links);
   ```
 
-  Use graph, vertex label and edge label in that order. The three table
-  functions require the same vertex table at both ends. Iceblood joins
-  complete composite keys and honors sub-labels. Results show the first
-  source key and the score or component ID. PageRank follows directed
-  edges. Components and local clustering use undirected neighbors.
-  Component IDs depend on traversal order. Analytics materialize the graph
-  in statement-local memory, limited to 1 GiB or the lower session limit.
+  Use graph, vertex label and edge label in that order. Both endpoint
+  tables contribute to the calculation. The vertex label selects which
+  table's rows to return. For example, for loans from readers to books,
+  `pagerank(library, books, loans)` returns the book keys and scores.
+  Equal keys in different tables identify distinct vertices. Iceblood
+  joins complete composite keys and honors sub-labels. Results show the
+  first key column of the selected table and the score or component ID.
+
+  PageRank follows directed edges. Components and local clustering use
+  undirected neighbors. With two different endpoint tables, edges with
+  a null endpoint are omitted, isolated vertices remain and clustering
+  is zero because no triangle is possible. Component IDs depend on
+  traversal order. The estimated graph working set is limited to 1 GiB
+  or the lower session limit. Materializing input rows can raise peak
+  memory above that estimate.
   Summaries use the first key column for degrees and approximate quartiles.
   `PRAGMA show_property_graphs` lists definitions. The catalog follows the
   database's transaction limits, including single-table commits in local folders.

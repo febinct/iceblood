@@ -9,22 +9,62 @@ priv fn graph_weight_column(edge: PropertyTable, name: str) -> str fails { Error
     fail said("unknown COST property $name on graph edge ${edge.label}")
 }
 
-priv fn graph_weight_type(edges: Vec<PropertyTable>, legs: Vec<WalkLeg>, name: str, mut lake: Lake, pool: objstore.Pool) -> str
+priv struct WeightedLeg {
+    priv right: PropertyTable,
+    priv edges: Vec<PropertyTable>,
+    priv legs: Vec<WalkLeg>,
+    priv floating: bool,
+}
+
+/// Select a common scale for exact terms before constructing any
+/// recursive term. In particular an integer prefix can exceed BIGINT
+/// before a later decimal edge contributes its first fractional digit.
+priv fn graph_weight_legs(p: GraphMatchPlan, g: PropertyGraph, c: MatchChain, first: PropertyTable,
+                          mut lake: Lake, pool: objstore.Pool) -> (Vec<WeightedLeg>, str, str)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    let kind = "bigint"
-    for i in 0..edges.len() {
-        if !legs.any(|l: WalkLeg| -> bool { l.i == i }) { continue }
-        let column = graph_weight_column(edges[i], name)?
-        let t = property_relation(edges[i].path, mut lake, pool)?
-        let f = property_field(t.table, column)?
-        let typ = std.text.lower(field_type_text(f))
-        if typ is "tinyint" | "smallint" | "integer" | "bigint" | "utinyint" | "usmallint" | "uinteger" | "ubigint" { continue }
-        if typ is "float" | "real" | "double" || typ.starts_with("decimal(") {
-            kind = "double"
-        } else { fail said("COST property $name must be numeric") }
+    let bindings = GraphMatchPlan { bindings: p.bindings.clone() }
+    let parts: Vec<WeightedLeg> = []
+    let scale: Option<u32> = .None
+    let left = first.clone()
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let node = c.nodes[i + 1]
+        let right = graph_plan_vertex(bindings, g, node)?
+        bindings.bindings.push(MatchBinding { variable: node.variable.clone(), table: right.clone(), edge: false })
+        let edges: Vec<PropertyTable> = []
+        if step.repeated { edges = graph_walk_edges(g, step, left, right)? }
+        else { edges.push(graph_matching_edge(g, step, left, right)?) }
+        let legs = graph_walk_legs(g, step, edges, graph_vertex_id(g, left.path)?, graph_vertex_id(g, right.path)?)?
+        let floating = false
+        for leg in legs {
+            let edge = edges[leg.i]
+            let column = graph_weight_column(edge, c.cost)?
+            let t = property_relation(edge.path, mut lake, pool)?
+            let f = property_field(t.table, column)?
+            // Wide integers may also have decimal physical storage.
+            let typ = std.text.lower(field_type_text(f))
+            if typ.starts_with("decimal(") && f.typ is .Decimal { scale: digits, .. } {
+                scale = .Some(std.num.max(scale ?? 0, digits))
+                continue
+            }
+            if typ is "tinyint" | "smallint" | "integer" | "bigint" | "utinyint" | "usmallint" | "uinteger" | "ubigint" { continue }
+            if typ is "float" | "real" | "double" { floating = true }
+            else { fail said("COST property ${c.cost} must be numeric") }
+        }
+        left = right.clone()
+        parts.push(WeightedLeg { right: move right, edges: move edges, legs: move legs, floating })
     }
-    move kind
+    // Signed 128-bit arithmetic can represent values past 38 digits.
+    // Keep the SQL precision bound explicit, including at scale 38.
+    if scale is .Some(s) {
+        let whole = if s == 38 { "0" } else { std.text.repeat("9", 38 - s.to_u64()) }
+        let fraction = if s == 0 { "" } else { ".${std.text.repeat("9", s.to_u64())}" }
+        let kind = "decimal(38,$s)"
+        let limit = "'$whole$fraction'::$kind"
+        return (move parts, move kind, move limit)
+    }
+    (move parts, "bigint", "9223372036854775807::bigint")
 }
 
 /// Every turn adds exactly one hop. After reaching the lower bound, an
@@ -32,22 +72,18 @@ priv fn graph_weight_type(edges: Vec<PropertyTable>, legs: Vec<WalkLeg>, name: s
 /// replace it, including under an upper bound. Keep one lexicographic
 /// minimum per key so cost, length and rowids always come from the same
 /// walk. A zero-cost cycle cannot improve the length on a tie.
-priv fn graph_weight_walk(mut p: GraphMatchPlan, g: PropertyGraph, step: MatchStep, edges: Vec<PropertyTable>,
-                          left: PropertyTable, right: PropertyTable, record: bool, weight: str, mut lake: Lake,
-                          pool: objstore.Pool) -> (str, str)
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+priv fn graph_weight_walk(mut p: GraphMatchPlan, g: PropertyGraph, step: MatchStep, part: WeightedLeg,
+                          left: PropertyTable, record: bool, weight: str, kind: str, limit: str) -> str fails { Error }
 {
     let start = graph_vertex_id(g, left.path)?
-    let end = graph_vertex_id(g, right.path)?
-    let legs = graph_walk_legs(g, step, edges, start, end)?
-    let kind = graph_weight_type(edges, legs, weight, mut lake, pool)?
+    let end = graph_vertex_id(g, part.right.path)?
     let raw = graph_plan_raw(mut p, left)
-    let arcs = graph_walk_arcs(mut p, g, step, edges, start, legs, weight, kind)?
+    let arcs = graph_walk_arcs(mut p, g, step, part.edges, start, part.legs, weight, kind)?
     if !step.repeated {
         // A vertex predicate can refer to a fixed edge, so retain parallel
         // candidates until the chain's predicates have all been applied.
-        p.terms.push("$arcs.__pgq_from = $start and $arcs.__pgq_to = $end")
-        return (move arcs, move kind)
+        if !step.optional { p.terms.push("$arcs.__pgq_from = $start and $arcs.__pgq_to = $end") }
+        return move arcs
     }
     let name = "__pgq_best${p.serial}"
     let keys = "__pgq_s, __pgq_table, __pgq_d, __pgq_stage"
@@ -56,17 +92,29 @@ priv fn graph_weight_walk(mut p: GraphMatchPlan, g: PropertyGraph, step: MatchSt
     let n = "struct_extract(t.__pgq_path, 'hops')"
     let old = "struct_extract(t.__pgq_path, 'amount')"
     let sum = "($old + a.__pgq_weight)"
-    let valid = if kind == "double" { "isfinite($sum)" } else { "$old <= 9223372036854775807::bigint - a.__pgq_weight" }
+    let valid = if kind == "double" { "isfinite($sum)" } else { "$old <= $limit - a.__pgq_weight" }
     let amount = "if($valid, $sum, error('DuckPGQ path cost overflow'))"
     let low = step.low
     let stage = "least($n + 1, $low)"
-    let cap = if step.high is .Some(limit) { " where $n < $limit" } else { "" }
+    let cap = if step.high is .Some(hops) { " where $n < $hops" } else { "" }
     let join = "a.__pgq_from = t.__pgq_table and a.__pgq_s = t.__pgq_d"
     let seed = "select __pgq_id, $start, __pgq_id, 0::bigint, struct_pack(amount := 0::$kind, hops := 0::bigint$first) from $raw"
     let expand = "select t.__pgq_s, a.__pgq_to, a.__pgq_d, $stage, struct_pack(amount := $amount, hops := $n + 1$next) from $name t join $arcs a on $join$cap"
     p.ctes.push("$name($keys, __pgq_path) using key ($keys, min(__pgq_path)) as ($seed union $expand)")
     p.terms.push("$name.__pgq_table = $end and $name.__pgq_stage = $low")
-    (move name, move kind)
+    move name
+}
+
+priv fn graph_weight_correlated(edge: MatchElement) -> bool fails { Error } {
+    let text = edge.predicate
+    if !text.contains(".") { return false }
+    let r = MatchReader { text: text.clone(), spans: [s for s in sql.spans(text) if s.kind != .Comment] }
+    while r.i < r.spans.len() {
+        if !graph_reader_named(r) { r.i += 1; continue }
+        let name = graph_reader_identifier(mut r)?
+        if graph_reader_has(r, ".") && !same_name(name, edge.variable) { return true }
+    }
+    false
 }
 
 priv fn graph_weight_route(mut p: GraphMatchPlan, g: PropertyGraph, c: MatchChain, record: bool, mut lake: Lake,
@@ -76,42 +124,61 @@ priv fn graph_weight_route(mut p: GraphMatchPlan, g: PropertyGraph, c: MatchChai
     let length: Vec<str> = []
     let cost: Vec<str> = []
     let ids: Vec<str> = ["[${quoted_name(c.nodes[0].variable)}.__pgq_id]"]
-    let floating = false
     let left = graph_plan_vertex(p, g, c.nodes[0])?
     graph_expose(mut p, c.nodes[0], left, false)?
+    let (parts, exact, limit) = graph_weight_legs(p, g, c, left, mut lake, pool)?
+    let kinds: Vec<str> = [move exact, "double"]
+    let floating = parts.any(|part: WeightedLeg| -> bool { part.floating })
     for i in 0..c.steps.len() {
         let step = c.steps[i]
-        if step.optional { fail said("ANY CHEAPEST does not support optional edges") }
-        let right = graph_plan_vertex(p, g, c.nodes[i + 1])?
-        let edges: Vec<PropertyTable> = []
-        if step.repeated { edges = graph_walk_edges(g, step, left, right)? }
-        else { edges.push(graph_matching_edge(g, step, left, right)?) }
+        let right = parts[i].right
         p.serial += 1
-        let (walk, kind) = graph_weight_walk(mut p, g, step, edges, left, right, record, c.cost, mut lake, pool)?
-        if step.repeated {
+        let kind = kinds[if parts[i].floating { 1u64 } else { 0u64 }]
+        let leg = step.clone()
+        // A predicate mentioning another binding belongs in the join,
+        // where it can still reject an optional match without losing its source.
+        let correlated = !step.repeated && graph_weight_correlated(step.edge)?
+        if correlated { leg.edge.predicate = "" }
+        let walk = graph_weight_walk(mut p, g, leg, parts[i], left, record, c.cost, kind, limit)?
+        if step.optional {
+            // A rejected or missing arc preserves its prefix. Test the
+            // edge id so a real edge of cost zero still counts as a hop.
+            let src = quoted_name(c.nodes[i].variable)
+            let edge = step.edge.clone()
+            if !correlated { edge.predicate = "" }
+            let direction = "$walk.__pgq_from = ${graph_vertex_id(g, left.path)?} and $walk.__pgq_to = ${graph_vertex_id(g, right.path)?}"
+            graph_plan_optional_join(mut p, walk, src, edge, parts[i].edges[0], c.nodes[i + 1], right, direction)?
+            length.push("if($walk.__pgq_e is null, 0::bigint, 1::bigint)")
+            cost.push("coalesce($walk.__pgq_weight, 0::$kind)")
+            ids.push("if($walk.__pgq_e is null, []::bigint[], [$walk.__pgq_e, $walk.__pgq_d])")
+        } else if step.repeated {
             length.push("struct_extract($walk.__pgq_path, 'hops')")
             cost.push("struct_extract($walk.__pgq_path, 'amount')")
             if record { ids.push("list_slice(struct_extract($walk.__pgq_path, 'ids'), 2, -1)") }
         } else {
             let edge = step.edge.clone()
-            // The leg already applied the edge predicate.
-            edge.predicate = ""
-            graph_expose(mut p, edge, edges[0], true)?
+            if !correlated { edge.predicate = "" }
+            graph_expose(mut p, edge, parts[i].edges[0], true)?
             p.terms.push("${quoted_name(edge.variable)}.__pgq_id = $walk.__pgq_e")
             length.push("1::bigint")
             cost.push("$walk.__pgq_weight")
             ids.push("[$walk.__pgq_e, $walk.__pgq_d]")
         }
-        graph_expose(mut p, c.nodes[i + 1], right, false)?
-        p.relations.push(walk.clone())
-        p.terms.push("${quoted_name(c.nodes[i].variable)}.__pgq_id = $walk.__pgq_s")
-        p.terms.push("${quoted_name(c.nodes[i + 1].variable)}.__pgq_id = $walk.__pgq_d")
-        if kind == "double" { floating = true }
-        left = move right
+        if !step.optional {
+            graph_expose(mut p, c.nodes[i + 1], right, false)?
+            p.relations.push(walk.clone())
+            p.terms.push("${quoted_name(c.nodes[i].variable)}.__pgq_id = $walk.__pgq_s")
+            p.terms.push("${quoted_name(c.nodes[i + 1].variable)}.__pgq_id = $walk.__pgq_d")
+        }
+        left = right.clone()
     }
+    // Rank exact-only walks before promoting any mixed chain subtotals.
     if floating && cost.len() > 1 { cost = ["($term)::double" for term in cost] }
     let sum = "(${std.text.join(cost, " + ")})"
-    if floating && cost.len() > 1 { sum = "if(isfinite($sum), $sum, error('DuckPGQ path cost overflow'))" }
+    if cost.len() > 1 {
+        let valid = if floating { "isfinite($sum)" } else { "$sum <= $limit" }
+        sum = "if($valid, $sum, error('DuckPGQ path cost overflow'))"
+    }
     MatchPath { name: c.name.clone(), length: "(${std.text.join(length, " + ")})", ids: "(${std.text.join(ids, " || ")})", cost: move sum }
 }
 
@@ -139,6 +206,7 @@ priv fn graph_cheapest(mut p: GraphMatchPlan, g: PropertyGraph, c: MatchChain, k
     p.ctes = std.mem.take(mut q.ctes)
     p.serial = q.serial
     let winner = "__pgq_winner${p.serial}"
+    let joined = winner.clone()
     let fields: Vec<str> = ["${path.cost} as __pgq_cost", "${path.length} as __pgq_n", "${path.ids} as __pgq_ids"]
     let ties: Vec<str> = [path.cost.clone(), path.length.clone(), path.ids.clone()]
     for i in 0..q.bindings.len() {
@@ -148,15 +216,25 @@ priv fn graph_cheapest(mut p: GraphMatchPlan, g: PropertyGraph, c: MatchChain, k
         // Different assignments of the waypoints can split the same walk.
         ties.push(id.clone())
         let e = MatchElement { variable: b.variable.clone(), label: "", predicate: "" }
+        let next = p.bindings.len()
         graph_expose(mut p, e, b.table, b.edge)?
-        p.terms.push("$id = $winner.__pgq_row$i")
+        let same = "$id = $winner.__pgq_row$i"
+        if b.optional {
+            // Reattach properties after ranking without discarding the
+            // null extension or matching a real row on another route.
+            if next == p.bindings.len() { fail said("optional graph edge and vertex must be new variables") }
+            p.bindings[next].optional = true
+            let relation = p.relations.try_pop() ?? fail said("missing optional graph relation")
+            joined = "$joined left join $relation on $same"
+        } else { p.terms.push(move same) }
     }
     let src = quoted_name(c.nodes[0].variable)
     let dst = quoted_name(c.nodes[c.steps.len()].variable)
     let order = "partition by $src.__pgq_id, $dst.__pgq_id order by ${std.text.join(ties, ", ")}"
-    let query = "select ${std.text.join(fields, ", ")} from ${std.text.join(q.relations, ", ")} where ${std.text.join(q.terms, " and ")}"
+    let conditions = if q.terms.len() == 0 { "" } else { " where ${std.text.join(q.terms, " and ")}" }
+    let query = "select ${std.text.join(fields, ", ")} from ${std.text.join(q.relations, ", ")}$conditions"
     p.ctes.push("$winner as materialized ($query qualify row_number() over ($order) = 1)")
-    p.relations.push(winner.clone())
+    p.relations.push(move joined)
     if c.name.len() > 0 {
         p.paths.push(MatchPath { name: c.name.clone(), length: "$winner.__pgq_n", ids: "$winner.__pgq_ids", cost: "$winner.__pgq_cost" })
     }

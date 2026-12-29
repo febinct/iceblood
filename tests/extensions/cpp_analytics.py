@@ -71,6 +71,7 @@ def checks(binary, bridge, package):
         run(["delete from links", "delete from people",
              *[f"select count(*) as id from {call}" for call in (WCC, LCC, RANK)]], [(0,), (0,), (0,)])
         more_graphs(run)
+        bipartite(run)
     print("ok DuckPGQ PageRank, components and local clustering over persisted graphs", flush=True)
 
 
@@ -90,13 +91,6 @@ def more_graphs(run):
         'select "user key" as id, componentId from weakly_connected_component(tenants,second_group,indirect) '
         'order by id',
     ], [("A", 1), ("B", 1), ("A", 3), ("B", 3), ("A", 1), ("B", 1)])
-    run([
-        ENABLE, "create table places(k integer)", "create table visits(src integer,dst integer)",
-        "create property graph travel vertex tables (people,places) edge tables "
-        "(visits source key(src) references people(k) destination key(dst) references places(k))",
-        "from pagerank(travel, people, visits)",
-    ], [], "same vertex table")
-    run(["from weakly_connected_component(travel, places, visits)"], [], "not a source")
     run([
         "insert into people(k) select i from range(2051) t(i)",
         "insert into links select i, i+1 from range(2049) t(i)",
@@ -119,6 +113,75 @@ def more_graphs(run):
         "(biglinks source key(s) references bigkeys(k) destination key(d) references bigkeys(k))",
         "set memory_limit='2MB'", "from pagerank(strings,bigkeys,biglinks)",
     ], [], "DuckPGQ graph analytics memory limit exceeded")
+
+
+def bipartite(run):
+    # Both endpoints start at rowid 0, with separate key names and types.
+    # The unrelated table is deliberately listed first in the graph.
+    run([
+        ENABLE,
+        "create table places(k integer)",
+        "create table borrowers(person_no integer, tenant integer, flags integer)",
+        "insert into borrowers values (0,1,1),(1,2,1),(2,2,2),(3,3,2)",
+        'create table books("book key" varchar, branch integer, flags integer)',
+        "create table loans(borrower integer, tenant integer, book varchar, branch integer, flags integer)",
+        "create property graph library vertex tables(places, books label title in flags (local_title,remote_title), "
+        "borrowers label patron in flags (adult,junior)) edge tables("
+        "loans source key(borrower,tenant) references borrowers(person_no,tenant) "
+        'destination key(book,branch) references books("book key",branch) label loan in flags (onsite,online))',
+    ], [])
+    wc = "weakly_connected_component(library, patron, loan)"
+    wb = "weakly_connected_component(library, title, loan)"
+    run([f"select count(distinct componentId) as id from {wc}", f"select count(*) as id from {wb}",
+         "select count(*) as id from pagerank(library,title,loan)"], [(4,), (0,), (0,)])
+    run(["insert into books values ('0',1,1),('1',2,1),('2',2,2),('3',3,2)",
+         "insert into loans values (0,1,'0',1,1),(0,1,'0',1,1),(0,1,'1',2,1),"
+         "(1,2,'1',2,1),(2,2,'2',2,2),(null,null,'0',1,1),(0,1,null,null,1)"], [])
+
+    # Sources all have the same base rank, 1/(10 + 0.85*3), including
+    # the two CSR padding slots. The three active sources send mass to
+    # the destinations in proportions 2/3, 4/3, 1 and 0 respectively.
+    run([
+        "select person_no as id, typeof(person_no) as kind, round(pagerank,5) as score "
+        "from pagerank(library, patron, loan) order by id",
+        'select "book key" as id, typeof("book key") as kind, round(pagerank,5) as score '
+        "from pagerank('library','title','loan') order by id",
+        "select count(*) as id, max(local_clustering_coefficient) as largest "
+        "from local_clustering_coefficient(library,patron,loan)",
+        "select count(*) as id, max(local_clustering_coefficient) as largest "
+        "from local_clustering_coefficient(library,title,loan)",
+    ], [(i, "INTEGER", 0.07968) for i in range(4)] + [
+        ("0", "VARCHAR", 0.12483), ("1", "VARCHAR", 0.16999),
+        ("2", "VARCHAR", 0.14741), ("3", "VARCHAR", 0.07968), (4, 0), (4, 0)])
+
+    # The source and destination lookups must use the same component
+    # numbers. Two equal rowids on opposite sides may still be isolated.
+    connected = (f'select a.person_no as id, b."book key" as book from {wc} a '
+                 f'join {wb} b on a.componentId=b.componentId order by 1,2')
+    pairs = [(0, "0"), (0, "1"), (1, "0"), (1, "1"), (2, "2")]
+    run([connected, "begin", "insert into loans values (3,3,'3',3,1)", connected,
+         "rollback", connected], [*pairs, *pairs, (3, "3"), *pairs])
+    run([
+        "select count(*) as id, count(distinct componentId) as groups_found "
+        "from weakly_connected_component(library,adult,onsite)",
+        "select count(*) as id, count(distinct componentId) as groups_found "
+        "from weakly_connected_component(library,adult,online)",
+        'select "book key" as id from pagerank(library,remote_title,online) order by id',
+        "begin", "insert into books values ('0',2,1)",
+        f"select count(*) as id, count(distinct componentId) as groups_found from {wb}", "rollback",
+    ], [(2, 1), (2, 2), ("2",), ("3",), (5, 4)])
+    for mutation, label in [
+        ("insert into books values ('3',3,1)", "patron"),
+        ("insert into borrowers values (3,3,1)", "title"),
+        ("insert into loans values (0,1,'1',1,1)", "patron"),
+        ("insert into loans values (0,2,'1',2,1)", "title"),
+    ]:
+        run(["begin", mutation, f"from pagerank(library,{label},loan)", "rollback"],
+            [], "Non-existent/non-unique vertices")
+    run(["begin", "insert into loans values (0,1,'absent',1,1)",
+         "from local_clustering_coefficient(library,title,loan)", "rollback"],
+        [], "Non-existent/non-unique vertices")
+    run(["from pagerank(library,places,loan)"], [], "not an endpoint")
 
 
 if __name__ == "__main__":
