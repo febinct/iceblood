@@ -23,7 +23,7 @@ def gen():
     keep=keep or ['v0']; h=R.choice(['','',' where v0 is not null',' where v0>5' if 'max(s)' not in ws[0] and 'min(s)' not in ws[0] else ''])
     names=[x.split()[-1] for x in keep]
     # The last digit of a deviation may differ from ours, so rows with one can't be counted or intersected.
-    way=R.randrange(3 if 'stddev' in q else 5)
+    way=R.randrange(2 if 'stddev' in q else 5)
     if way==0: return f"select distinct {', '.join(keep)} from ({q}){h}"
     if way==1: return f"select {', '.join(keep)}, max(v0) z from ({q}){h} group by all"
     if way==2: return f"select count(distinct {names[0]}), max({names[-1]}) from (select {', '.join(keep)} from ({q}){h})"
