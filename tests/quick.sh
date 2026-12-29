@@ -56,6 +56,7 @@ python/check.py
 security/files.py
 plain-parquet/large_pages.py
 plain-parquet/null_columns.py 1 40
+plain-parquet/not_equal_pruning.py
 plain-parquet/open_files.py 1 2
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
@@ -249,6 +250,7 @@ sql-compare/fixed_keys.py 6 30
 sql-compare/filtered_joins.py 1 200
 sql-compare/fixed_keys.py 61 150 --fused
 sql-compare/type_ends.py 1 200
+sql-compare/outer_chains.py 1 500
 writes/constraints_random.py 2
 writes/generated_random.py 1
 writes/generated_random.py 2
