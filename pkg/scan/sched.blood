@@ -194,6 +194,8 @@ priv struct State {
     priv pruned_files: u64 = 0,
     priv unpruned_left: u64 = 0,
     priv pruned_groups: u64 = 0,
+    /// Exact surviving row groups across all files when prescan inspected every file (0 when unknown).
+    priv known_units: u64 = 0,
     /// With [[ScanSpec.emit_ordered]], which row groups are done.
     priv settled: Settled = Settled.new(0),
 }
@@ -410,91 +412,95 @@ priv const BLIND_BYTES: u64 = 32_768
 /// How many workers `f` can occupy.
 priv fn worth(f: DataFile) -> u64 { 1 + (if f.rows == 0 { f.size / BLIND_BYTES } else { std.num.max(f.size / WORKER_BYTES, f.rows / WORKER_ROWS) }) }
 
-/// Surviving local work per worker for plans whose work above the scan is known to be small.
-priv const LOCAL_WORKER_ROWS: u64 = 1_500_000
-priv const LOCAL_GROUP_ROWS: u64 = 200_000
-priv const LOCAL_WARM_BYTES: u64 = 4_000_000
-priv const LOCAL_COLD_COMP_BYTES: u64 = 1_000_000
-/// Most local files pre-scanned on one thread before starting workers.
-priv const MAX_PRESCAN_FILES: u64 = 1_024
+/// Most (row group * filtered column) checks in serial prescan before leaving the rest to parallel workers (~100 us cap).
+priv const MAX_PRESCAN_CHECKS: u64 = 2_048
 /// Cached footers snapshotted on the first and subsequent lock acquisitions in [[prescan_plan]].
 priv const PRESCAN_FIRST: u64 = 32
-priv const PRESCAN_BATCH: u64 = 128
+priv const PRESCAN_BATCH: u64 = 64
 
 /// Advances `s.next_file` past files pre-pruned before workers started.
 priv fn advance_pruned(mut s: State) {
     while s.next_file < s.pruned.len() && s.pruned[s.next_file] { s.next_file += 1 }
 }
 
-/// Whether `spec` has any row-level filter predicate that may drop rows within a surviving row group.
-priv fn has_row_filter(spec: ScanSpec) -> bool {
-    !spec.blind && (spec.ranges.len() > 0 || spec.either.len() > 0 || spec.members.len() > 0 || spec.columns.any(|c: Column| -> bool { c.one_of.len() > 0 || c.within.len() > 0 || c.only_null || c.screened }))
+/// Number of filtered-column metadata checks [[group_pass_ppm]] evaluates per row group (at least 1).
+priv fn filter_checks_per_rg(spec: ScanSpec, has_inside: bool) -> u64 {
+    if spec.blind { return 1 }
+    let n: u64 = spec.ranges.len()
+    for lists in spec.either { for rs in lists { n += rs.len() } }
+    for c in spec.columns {
+        if c.areas.len() > 0 { n += 1 }
+        if c.one_of.len() > 0 || c.within.len() > 0 || c.only_null { n += 1 }
+    }
+    if has_inside { n += 1 }
+    std.num.max(1, n)
 }
 
-/// Estimates one surviving row group's work in milli-workers (1000 = one worker) and its cuttable piece limit.
-priv fn rg_work(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec, work_pass: u64, warm_pages: bool) -> (u64, u64) {
+/// Used compressed bytes in row group `g` for columns `spec` reads or filters.
+priv fn rg_used_comp(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> u64 {
     let rg: view parquet.RowGroup = meta.row_groups[g]
-    let rows: u64 = rg.num_rows.to_u64()
-    let (filter_comp, filter_uncomp, payload_comp, payload_uncomp): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let total: u64 = 0
     for c in 0..cols.len() {
         let .Some(k) = cols[c] else { continue }
         if k >= rg.columns.len() { continue }
         let .Some(cm) = rg.columns[k].meta_data else { continue }
         let filter: bool = is_filtered(spec, c) && !(!spec.blind && group_proves_col(meta, g, k, df, spec, c))
-        let used: bool = filter || spec.columns[c].output || is_ordering(spec, c)
-        if !used { continue }
-        let comp: u64 = cm.total_compressed_size.to_u64()
-        let uncomp: u64 = cm.total_uncompressed_size.to_u64()
-        if filter || is_ordering(spec, c) {
-            filter_comp += comp
-            filter_uncomp += uncomp
-        } else {
-            payload_comp += comp
-            payload_uncomp += uncomp
-        }
+        if filter || spec.columns[c].output || is_ordering(spec, c) { total += cm.total_compressed_size.to_u64() }
     }
-    let pieces: u64 = std.num.max(1, std.num.max(rows / LEAST_OF_FEW, (filter_comp + payload_comp) / 1_048_576 + 1))
-    if !spec.light_above {
-        let row_w: u64 = rows * 1000 / WORKER_ROWS
-        let byte_w: u64 = (filter_comp + payload_comp) * 1000 / WORKER_BYTES
-        return (std.num.max(row_w, byte_w), pieces)
-    }
-    let row_w: u64 = rows * 1000 / LOCAL_WORKER_ROWS
-    let group_w: u64 = if spec.grouped_above { (rows * work_pass / 1_000_000) * 1000 / LOCAL_GROUP_ROWS } else { 0 }
-    let pay_uncomp: u64 = payload_uncomp * work_pass / 1_000_000
-    let warm_w: u64 = row_w + group_w + (filter_uncomp + pay_uncomp) * 1000 / LOCAL_WARM_BYTES
-    let decomp_w: u64 = if warm_pages { 0 } else { (filter_comp + payload_comp * work_pass / 1_000_000) * 1000 / LOCAL_COLD_COMP_BYTES }
-    (warm_w + decomp_w, pieces)
+    total
 }
 
 /// Inspects cached local footers for `p` in batches (releasing the footer cache lock before inspecting metadata),
-/// pre-pruning files with zero surviving row groups and estimating surviving work.
-/// Exits early as soon as accumulated work fills `most` workers, so wide scans pay only the first batch.
-priv fn prescan_plan(p: Plan, mut s: State, pool: objstore.Pool, most: u64, warm_pages: bool) -> (u64, u64, bool) {
-    if s.open == 0 { return (0, 0, true) }
-    let work_milli: u64 = p.ahead.len() * 1000
-    let max_pieces: u64 = p.ahead.len()
-    let all_seen: bool = p.ahead.len() == 0
-    if p.files.len() == 0 { return (work_milli, max_pieces, all_seen) }
-    if p.files.len() > MAX_PRESCAN_FILES || !p.src.all(|x: Source| -> bool { x.local }) {
+/// pre-pruning files with zero surviving row groups and counting surviving work with [[worth]] (using surviving rows
+/// and bytes, at least 1 per surviving file). Bounded by [[MAX_PRESCAN_CHECKS]] (row groups * filtered columns) and
+/// early-exits once accumulated work fills `most` workers; any files pruned before stopping stay pruned, and remaining
+/// files are counted by [[worth]] and pruned by workers in parallel.
+priv fn prescan_plan(p: Plan, mut s: State, pool: objstore.Pool, most: u64) -> u64 {
+    if s.open == 0 { return 0 }
+    let work: u64 = p.ahead.len()
+    if p.files.len() == 0 { return work }
+    if !p.src.all(|x: Source| -> bool { x.local }) {
         for f in p.files {
-            if f.size == 0 { return (most * 1000, most, false) }
-            work_milli = std.u64.saturating_add(work_milli, worth(f) * 1000)
-            if work_milli >= most * 1000 { return (most * 1000, most, false) }
+            if f.size == 0 { return most }
+            work = std.u64.saturating_add(work, worth(f))
+            if work >= most { return most }
         }
-        return (work_milli, most, false)
+        return work
     }
-    let work_pass: u64 = if has_row_filter(p.spec) { 500_000 } else { 1_000_000 }
+    let can_prune_any: bool = !p.spec.blind && !p.spec.emit_ordered && (
+        p.spec.ranges.len() > 0 || p.spec.either.len() > 0 || p.spec.only_groups is .Some(_) || p.spec.numbers is .Some(_)
+            || p.spec.columns.any(|c: Column| -> bool { c.areas.len() > 0 || c.one_of.len() > 0 || c.within.len() > 0 || c.only_null })
+            || p.files.any(|f: DataFile| -> bool { f.keep.len() > 0 })
+    )
+    if !can_prune_any {
+        let fast: u64 = work
+        for f in p.files {
+            if f.size == 0 { return most }
+            fast = std.u64.saturating_add(fast, worth(f))
+            if fast >= most { return most }
+        }
+    }
+    let per_rg: u64 = filter_checks_per_rg(p.spec, false)
+    let checks: u64 = 0
+    let checks_per_file: u64 = 0
     let layout: Vec<Layout> = []
     let wanted_idxs: Vec<u64> = []
     let inside: Option<Inside> = .None
-    let pruned: Vec<bool> = Vec.filled<bool>(p.files.len(), false)
+    let pruned: Vec<bool> = []
     let pruned_files: u64 = 0
     let pruned_groups: u64 = 0
+    let live_groups: u64 = 0
+    let all_seen: bool = p.ahead.len() == 0
+    let inspected: u64 = 0
+    let budget_hit: bool = false
     let base: u64 = 0
     let go: bool = true
     while base < p.files.len() && go {
         let step: u64 = if base == 0 { PRESCAN_FIRST } else { PRESCAN_BATCH }
+        if checks_per_file > 0 {
+            let left: u64 = std.u64.saturating_sub(MAX_PRESCAN_CHECKS, checks)
+            step = std.num.clamp(left / checks_per_file + 1, 1, step)
+        }
         let end: u64 = std.num.min(base + step, p.files.len())
         let urls: Vec<str> = [p.files[j].url.clone() for j in base..end]
         let batch: Vec<Option<std.sync.Shared<parquet.FileMetaData>>> = pool.local_footers(urls)
@@ -504,70 +510,120 @@ priv fn prescan_plan(p: Plan, mut s: State, pool: objstore.Pool, most: u64, warm
                 let f: view DataFile = p.files[i]
                 let eligible: bool = f.format == .Parquet && f.frozen && f.size > 0 && f.encryption_key.len() == 0 && f.inline.len() == 0 && f.live is .None
                 if !eligible {
+                    pruned.push(false)
+                    inspected = i + 1
                     all_seen = false
-                    work_milli = std.u64.saturating_add(work_milli, if f.size == 0 { most * 1000 } else { worth(f) * 1000 })
-                    go = work_milli < most * 1000
+                    work = std.u64.saturating_add(work, if f.size == 0 { most } else { worth(f) })
+                    go = work < most
                 } else if entry is .Some(sh) {
-                    sh.with(|meta: parquet.FileMetaData| {
-                        if !(layout.len() > 0 && layout_fits(layout[0], meta, f)) {
-                            layout = [layout_for(meta, f, p.spec)]
-                            let w: Vec<bool> = leaves_wanted(meta, layout[0], p.spec)
-                            wanted_idxs = [k for k in 0..w.len() if w[k]]
-                            inside = look_inside(layout[0].cols, layout[0].nests, p.spec)
-                        }
-                        let has_wanted: bool = meta.row_groups.len() == 0 || wanted_idxs.all(|k: u64| -> bool { k < meta.row_groups[0].columns.len() && meta.row_groups[0].columns[k].meta_data is .Some(_) })
-                        if !has_wanted {
-                            all_seen = false
-                            work_milli = std.u64.saturating_add(work_milli, worth(f) * 1000)
-                            go = work_milli < most * 1000
-                            return
-                        }
-                        let can_prune: bool = !p.spec.blind && !p.spec.emit_ordered
-                        if can_prune && !(layout[0].checked && absent_readable(layout[0], f)) {
-                            if (try check_kinds(meta, f, layout[0], p.spec)).is_ok() {
-                                if kinds_schema_only(meta, f, layout[0], p.spec) { layout[0].checked = true }
-                            } else { can_prune = false }
-                        }
-                        let (first_row, kept, counted_rgs, live_rgs, file_work, file_pieces): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0)
-                        for g in 0..meta.row_groups.len() {
-                            let rows: u64 = meta.row_groups[g].num_rows.to_u64()
-                            let gbase: u64 = first_row
-                            first_row += rows
-                            if p.spec.only_groups is .Some((g_lo, g_hi)) && (g < g_lo || g >= g_hi) { continue }
-                            counted_rgs += 1
-                            if !p.spec.wants_rows(f.start + gbase, f.start + first_row) { continue }
-                            while kept < f.keep.len() && f.keep[kept] < gbase { kept += 1 }
-                            if f.keep.len() > 0 && (kept == f.keep.len() || f.keep[kept] >= first_row) { continue }
-                            let .Some(_) = group_pass_ppm(meta, g, layout[0].cols, f, p.spec) else { continue }
-                            if inside is .Some(x) { if group_pass_ppm(meta, g, x.cols, f, x.in_group(meta, g)) is .None { continue } }
-                            live_rgs += 1
-                            let (w, pc) = rg_work(meta, g, layout[0].cols, f, p.spec, work_pass, warm_pages)
-                            file_work = std.u64.saturating_add(file_work, w)
-                            file_pieces = std.u64.saturating_add(file_pieces, pc)
-                        }
-                        if live_rgs == 0 && can_prune {
-                            pruned[i] = true
-                            pruned_files += 1
-                            pruned_groups += counted_rgs
-                        } else {
-                            work_milli = std.u64.saturating_add(work_milli, file_work)
-                            max_pieces = std.u64.saturating_add(max_pieces, if live_rgs == 0 { 1 } else { file_pieces })
-                        }
-                        if work_milli >= most * 1000 {
-                            all_seen = false
-                            go = false
-                        }
-                    })
+                    if checks >= MAX_PRESCAN_CHECKS {
+                        budget_hit = true
+                        all_seen = false
+                        go = false
+                    } else {
+                        sh.with(|meta: parquet.FileMetaData| {
+                            if !(layout.len() > 0 && layout_fits(layout[0], meta, f)) {
+                                layout = [layout_for(meta, f, p.spec)]
+                                let w: Vec<bool> = leaves_wanted(meta, layout[0], p.spec)
+                                wanted_idxs = [k for k in 0..w.len() if w[k]]
+                                inside = look_inside(layout[0].cols, layout[0].nests, p.spec)
+                                per_rg = filter_checks_per_rg(p.spec, inside is .Some(_))
+                            }
+                            let has_wanted: bool = meta.row_groups.len() == 0 || wanted_idxs.all(|k: u64| -> bool { k < meta.row_groups[0].columns.len() && meta.row_groups[0].columns[k].meta_data is .Some(_) })
+                            if !has_wanted {
+                                pruned.push(false)
+                                inspected = i + 1
+                                all_seen = false
+                                work = std.u64.saturating_add(work, worth(f))
+                                go = work < most
+                                return
+                            }
+                            let can_prune: bool = !p.spec.blind && !p.spec.emit_ordered
+                            if can_prune && !(layout[0].checked && absent_readable(layout[0], f)) {
+                                if (try check_kinds(meta, f, layout[0], p.spec)).is_ok() {
+                                    if kinds_schema_only(meta, f, layout[0], p.spec) { layout[0].checked = true }
+                                } else { can_prune = false }
+                            }
+                            let (first_row, kept, counted_rgs, live_rgs, surv_rows, surv_comp): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0)
+                            let aborted: bool = false
+                            for g in 0..meta.row_groups.len() {
+                                if checks >= MAX_PRESCAN_CHECKS {
+                                    aborted = true
+                                    break
+                                }
+                                checks += per_rg
+                                let rows: u64 = meta.row_groups[g].num_rows.to_u64()
+                                let gbase: u64 = first_row
+                                first_row += rows
+                                if p.spec.only_groups is .Some((g_lo, g_hi)) && (g < g_lo || g >= g_hi) { continue }
+                                counted_rgs += 1
+                                if !p.spec.wants_rows(f.start + gbase, f.start + first_row) { continue }
+                                while kept < f.keep.len() && f.keep[kept] < gbase { kept += 1 }
+                                if f.keep.len() > 0 && (kept == f.keep.len() || f.keep[kept] >= first_row) { continue }
+                                let .Some(_) = group_pass_ppm(meta, g, layout[0].cols, f, p.spec) else { continue }
+                                if inside is .Some(x) { if group_pass_ppm(meta, g, x.cols, f, x.in_group(meta, g)) is .None { continue } }
+                                live_rgs += 1
+                                surv_rows += rows
+                                surv_comp += rg_used_comp(meta, g, layout[0].cols, f, p.spec)
+                                let fw_now: u64 = 1 + std.num.max(surv_comp / WORKER_BYTES, surv_rows / WORKER_ROWS)
+                                if std.u64.saturating_add(work, fw_now) >= most {
+                                    all_seen = false
+                                    break
+                                }
+                            }
+                            if aborted {
+                                budget_hit = true
+                                all_seen = false
+                                go = false
+                                return
+                            }
+                            let fc: u64 = std.num.max(1, meta.row_groups.len()) * per_rg
+                            if fc > checks_per_file { checks_per_file = fc }
+                            if live_rgs == 0 && can_prune {
+                                pruned.push(true)
+                                pruned_files += 1
+                                pruned_groups += counted_rgs
+                            } else {
+                                pruned.push(false)
+                                live_groups += live_rgs
+                                if live_rgs == 0 { all_seen = false }
+                                let fw: u64 = if live_rgs == 0 { 1 } else { 1 + std.num.max(surv_comp / WORKER_BYTES, surv_rows / WORKER_ROWS) }
+                                work = std.u64.saturating_add(work, fw)
+                            }
+                            inspected = i + 1
+                            if work >= most {
+                                if inspected < p.files.len() { all_seen = false }
+                                go = false
+                            } else if checks >= MAX_PRESCAN_CHECKS {
+                                budget_hit = true
+                                all_seen = false
+                                go = false
+                            }
+                        })
+                    }
                 } else {
+                    pruned.push(false)
+                    inspected = i + 1
                     all_seen = false
-                    work_milli = std.u64.saturating_add(work_milli, worth(f) * 1000)
-                    go = work_milli < most * 1000
+                    work = std.u64.saturating_add(work, worth(f))
+                    go = work < most
                 }
             }
             if move entry is .Some(sh) { std.sync.Shared.release<parquet.FileMetaData>(move sh) }
             i += 1
         })
         base = end
+    }
+    if budget_hit && work < most {
+        for j in inspected..p.files.len() {
+            let f: view DataFile = p.files[j]
+            if f.size == 0 {
+                work = most
+                break
+            }
+            work = std.u64.saturating_add(work, worth(f))
+            if work >= most { break }
+        }
     }
     if pruned_files > 0 {
         s.pruned = move pruned
@@ -577,22 +633,15 @@ priv fn prescan_plan(p: Plan, mut s: State, pool: objstore.Pool, most: u64, warm
         s.open -= pruned_files
         advance_pruned(mut s)
     }
-    (work_milli, max_pieces, all_seen)
+    if all_seen && live_groups > 0 { s.known_units = live_groups }
+    work
 }
 
-/// How many of the pool's workers `plans` can occupy, sizing local scans from surviving rows and column bytes in cached footers.
+/// How many of the pool's workers `plans` can occupy, after pre-pruning dead local files from cached footers.
 priv fn size_workers(plans: Vec<Plan>, mut states: Vec<State>, pool: objstore.Pool) -> u64 {
     let most: u64 = pool.workers()
-    let warm_pages: bool = pool.pages_warm()
-    let (work_milli, max_pieces, all_seen): (u64, u64, bool) = (0, 0, true)
-    for i in 0..plans.len() {
-        let (w, pieces, seen) = prescan_plan(plans[i], mut states[i], pool, most, warm_pages)
-        work_milli = std.u64.saturating_add(work_milli, w)
-        max_pieces = std.u64.saturating_add(max_pieces, pieces)
-        all_seen = all_seen && seen
-    }
-    let want: u64 = (work_milli + 999) / 1000
-    if all_seen { want = std.num.min(want, max_pieces) }
+    let want: u64 = 0
+    for i in 0..plans.len() { want = std.u64.saturating_add(want, prescan_plan(plans[i], mut states[i], pool, most)) }
     std.num.clamp(std.num.max(want, pool.loops_aside()), 1, most)
 }
 
@@ -2300,10 +2349,11 @@ priv fn cuts_of_few(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
     if !cuts_local(plan) || u.cut || u.split || u.rows < LEAST_OF_FEW * 2 { return 1 }
     // `u` is among those begun. The files that other workers are opening are taken to have as many as those that are open.
     let (units, workers): (u64, u64) = lock.with(|mut s: State| -> (u64, u64) {
+        if s.known_units > 0 { return (s.known_units, s.workers) }
         let found: u64 = s.begun + s.ready.len()
-        let total_files: u64 = plan.files.len() - s.pruned_files
+        // Pre-pruned files are already-inspected empty files, so keep `plan.files.len()` as the denominator.
         let left: u64 = s.footers + (if s.pruned.len() == 0 { plan.files.len() - s.next_file } else { s.unpruned_left })
-        let est: u64 = if left >= total_files { std.u64.MAX } else { found + found * left / (total_files - left) }
+        let est: u64 = if left >= plan.files.len() { std.u64.MAX } else { found + found * left / (plan.files.len() - left) }
         (est, s.workers)
     })
     if workers < 2 { return 1 }

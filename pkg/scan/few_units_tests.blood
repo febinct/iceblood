@@ -141,7 +141,6 @@ test "worker sizing follows surviving local work, pre-prunes dead files, and sca
                 Column { field_id: 2, name: "x", kind: .Int, output: false, of: .Some(.Long) },
             ],
             ranges: [IntRange { col: 1, lo: 500, hi: 1000 }],
-            light_above: true,
         }
         let files: Vec<DataFile> = [DataFile { url: "/skew_$i.parquet", size: 10_000_000, frozen: true, absent: [.Null, .Null] } for i in 0u64..100]
         // Case 1: 99 pruned files + 1 huge skewed row group (2M rows, 40 MB) at file 73 -> full 18 workers,
@@ -154,15 +153,15 @@ test "worker sizing follows surviving local work, pre-prunes dead files, and sca
         let s1: Vec<State> = [start_state(p1)?]
         let nw1: u64 = size_workers([p1], mut s1, pool)
         assert nw1 == 18 && s1[0].pruned_files == 73 && s1[0].open == 27 && s1[0].next_file == 73
-        // Case 2: 97 pruned files + 3 small selective row groups -> few workers, not 18.
+        // Case 2: 97 pruned files + 3 small selective row groups (30k rows, 100 KB each) -> 3 workers, not 18.
         for i in 0u64..100 {
-            let m: parquet.FileMetaData = if i < 3 { meta_with_rg(base, 100_000, 300_000, 600_000, 0, 100_000) } else { meta_with_rg(base, 1_000_000, 10_000_000, 20_000_000, 0, 100) }
+            let m: parquet.FileMetaData = if i < 3 { meta_with_rg(base, 30_000, 100_000, 200_000, 0, 100_000) } else { meta_with_rg(base, 1_000_000, 10_000_000, 20_000_000, 0, 100) }
             keep_meta(pool, files[i].url, move m)
         }
         let p2: Plan = Plan.new(files.clone(), spec.clone(), ScanOptions { workers: 18 })
         let s2: Vec<State> = [start_state(p2)?]
         let nw2: u64 = size_workers([p2], mut s2, pool)
-        assert nw2 <= 4 && nw2 >= 1 && s2[0].pruned_files == 97 && s2[0].open == 3
+        assert nw2 == 3 && s2[0].pruned_files == 97 && s2[0].open == 3
         // Case 3: all 100 files pruned -> 1 worker and open == 0.
         for i in 0u64..100 { keep_meta(pool, files[i].url, meta_with_rg(base, 1_000_000, 10_000_000, 20_000_000, 0, 100)) }
         let p3: Plan = Plan.new(files.clone(), spec.clone(), ScanOptions { workers: 18 })
@@ -203,6 +202,55 @@ test "worker sizing follows surviving local work, pre-prunes dead files, and sca
         let s6: Vec<State> = [start_state(p6)?]
         let nw6: u64 = size_workers([p6], mut s6, pool)
         assert nw6 == 18
+        // Case 7: many small surviving files under a heavy pipeline (`light_above: false`) must count at least
+        // 1 worker per surviving file (matching `worth(f)`), not sum fractional `rows / WORKER_ROWS` to 1 worker.
+        let small_files: Vec<DataFile> = [DataFile { url: "/small_$i.parquet", size: 8_000, rows: 1_000, frozen: true, absent: [.Null, .Null] } for i in 0u64..64]
+        for i in 0u64..64 { keep_meta(pool, small_files[i].url, meta_with_rg(base, 1_000, 4_000, 8_000, (i * 1_000).to_i64(), ((i + 1) * 1_000 - 1).to_i64())) }
+        let heavy_many = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "id", kind: .Int, output: true, of: .Some(.Long) },
+                Column { field_id: 2, name: "x", kind: .Int, output: true, of: .Some(.Long) },
+            ],
+            ranges: [],
+        }
+        let p7_18: Plan = Plan.new(small_files.clone(), heavy_many.clone(), ScanOptions { workers: 18 })
+        let s7_18: Vec<State> = [start_state(p7_18)?]
+        assert size_workers([p7_18], mut s7_18, pool) == 18
+        let pool4: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        defer pool4.close()
+        for i in 0u64..64 { keep_meta(pool4, small_files[i].url, meta_with_rg(base, 1_000, 4_000, 8_000, (i * 1_000).to_i64(), ((i + 1) * 1_000 - 1).to_i64())) }
+        let p7_4: Plan = Plan.new(small_files.clone(), heavy_many.clone(), ScanOptions { workers: 4 })
+        let s7_4: Vec<State> = [start_state(p7_4)?]
+        assert size_workers([p7_4], mut s7_4, pool4) == 4
+        // If 63 of 64 small files are pruned under a heavy pipeline, the 1 surviving file still gets 1 worker.
+        let heavy_one = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "id", kind: .Int, output: true, of: .Some(.Long) },
+                Column { field_id: 2, name: "x", kind: .Int, output: true, of: .Some(.Long) },
+            ],
+            ranges: [IntRange { col: 1, lo: 500, hi: 600 }],
+        }
+        let p7_1: Plan = Plan.new(small_files.clone(), heavy_one, ScanOptions { workers: 18 })
+        let s7_1: Vec<State> = [start_state(p7_1)?]
+        assert size_workers([p7_1], mut s7_1, pool) == 1 && s7_1[0].pruned_files == 63 && s7_1[0].open == 1
+        // Case 8: serial prescan caps work by row groups * filtered columns, keeps files pruned up to the cutoff,
+        // and counts remaining files by `worth(f)` so workers prune the rest in parallel.
+        let m40: parquet.FileMetaData = meta_with_rg(base, 10, 100, 200, 0, 100)
+        for _ in 1..40 { m40.row_groups.push(m40.row_groups[0].clone()) }
+        let many_rgs: Vec<DataFile> = [DataFile { url: "/many_rg_$i.parquet", size: 8_000, rows: 400, frozen: true, absent: [.Null, .Null] } for i in 0u64..80]
+        for i in 0u64..80 { keep_meta(pool, many_rgs[i].url, m40.clone()) }
+        let disj_spec = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "id", kind: .Int, output: true, of: .Some(.Long) },
+                Column { field_id: 2, name: "x", kind: .Int, output: false, of: .Some(.Long) },
+            ],
+            ranges: [],
+            either: [[[IntRange { col: 1, lo: 5_000, hi: 10_000 }], [IntRange { col: 1, lo: 20_000, hi: 30_000 }]]],
+        }
+        let p8: Plan = Plan.new(many_rgs, disj_spec, ScanOptions { workers: 18 })
+        let s8: Vec<State> = [start_state(p8)?]
+        let nw8: u64 = size_workers([p8], mut s8, pool)
+        assert nw8 == 18 && s8[0].pruned_files > 0 && s8[0].pruned_files < 80 && s8[0].next_file == s8[0].pruned_files && s8[0].unpruned_left == 80 - s8[0].pruned_files
     }
 }
 
