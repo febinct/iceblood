@@ -698,6 +698,10 @@ pub fn StrTable.intern_from(mut t: StrTable, other: StrTable, ids: [u64], mut ou
 /// string is hashed, a run of equal ones shows by their hashes.
 @overflow(wrap)
 priv fn StrTable.intern_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]>) {
+    if t.is_flat() && t.open.len() == 0 && other.lent_pages.len() == 0 {
+        t.intern_frozen_flat(other, ids, mut out, maps)
+        return
+    }
     let hashes: [u64; 32] = [0u64; 32]
     let found: [u64; 32] = [0u64; 32]
     let from: [u64; 32] = [0u64; 32]
@@ -740,6 +744,114 @@ priv fn StrTable.intern_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut
         at += k
     }
     t.sieve = move sieve
+}
+
+/// Fast path of [[StrTable.intern_frozen]] and [[StrTable.intern_held_frozen]] when `t` stores all strings flat in `t.bytes`/`t.ends`
+/// and `other` has no checked-out pages to await: probes `slots` and `recent` inline with batch-reserved storage.
+@overflow(wrap)
+fn StrTable.intern_frozen_flat(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]>) {
+    let hashes: [u64; 32] = [0u64; 32]
+    let found: [u64; 32] = [FREE; 32]
+    let rec: [u64; 32] = [FREE; 32]
+    let from: [u64; 32] = [0u64; 32]
+    let to: [u64; 32] = [0u64; 32]
+    let slots_vec: Vec<u64> = std.mem.replace<Vec<u64>>(mut t.slots, [])
+    let sieve_vec: Vec<u64> = std.mem.replace<Vec<u64>>(mut t.sieve, [])
+    let recent: Vec<u64> = std.mem.replace<Vec<u64>>(mut t.recent, [])
+    let tbytes: Vec<u8> = std.mem.replace<Vec<u8>>(mut t.bytes, [])
+    let tends: Vec<u64> = std.mem.replace<Vec<u64>>(mut t.ends, [])
+    let thashes: Vec<u32> = std.mem.replace<Vec<u32>>(mut t.hashes, [])
+    let slots: [u64] = slots_vec.view_of()
+    let sieve: [u64] = sieve_vec.view_of()
+    let shift: u64 = shift_for(slots.len())
+    let mask: u64 = slots.len() - 1
+    let words: u64 = sieve.len() - 1
+    let rmask: u64 = recent.len() - 1
+    let asked: u64 = t.asked
+    let (last, last_hash, last_id): (u64, u64, u32) = (0, 0, NO_ID)
+    let at: u64 = 0
+    out.reserve(ids.len())
+    while at < ids.len() {
+        let (k, buffer): (u64, u64) = other.spans(ids[at..ids.len()], mut from, mut to, maps)
+        let bytes: [u8] = other.buffer(buffer, maps)
+        let chunk_bytes: u64 = 0
+        for i in 0..k {
+            let (f, e): (u64, u64) = (from[i], to[i])
+            hashes[i] = hash_string(bytes[f..e])
+            chunk_bytes += e - f
+        }
+        for i in 0..k {
+            let h: u64 = hashes[i]
+            let (word, bits): (u64, u64) = (sieve[h >> 44 & words], sieve_bits(h))
+            found[i] = if word & bits == bits { slots[h >> shift] } else { FREE }
+            rec[i] = recent[(h >> 32) & rmask]
+        }
+        if chunk_bytes > tbytes.cap() - tbytes.len() {
+            let cur: u64 = tbytes.len()
+            if cur >= STRETCHED_FROM && cur < STRETCHED_TO { tbytes.reserve(std.num.max(cur * 3, chunk_bytes)) } else { tbytes.reserve(chunk_bytes) }
+        }
+        if k > tends.cap() - tends.len() { tends.reserve(k) }
+        if k > thashes.cap() - thashes.len() { thashes.reserve(k) }
+        let rec_dirty: bool = false
+        for i in 0..k {
+            let (h, id): (u64, u64) = (hashes[i], ids[at + i])
+            let s: [u8] = bytes[from[i]..to[i]]
+            let same_prev: bool = h == last_hash && last_id != NO_ID && (id == last || if i > 0 { same_bytes(bytes[from[i - 1]..to[i - 1]], s) } else { same_bytes(other.at_mapped(maps, last), s) })
+            if !same_prev {
+                asked += 1
+                let e: u64 = found[i]
+                let j: u64 = h >> shift
+                let hit: u32 = NO_ID
+                while e != FREE {
+                    if (e ^ h) >> 32 == 0 {
+                        let oid: u64 = e & 0xffff_ffff
+                        let os: u64 = if oid == 0 { 0 } else { tends[oid - 1] }
+                        if same_bytes(tbytes[os..tends[oid]], s) {
+                            hit = oid.to_u32()
+                            break
+                        }
+                    }
+                    j = (j + 1) & mask
+                    e = slots[j]
+                }
+                if hit != NO_ID {
+                    last_id = hit
+                } else {
+                    let rslot: u64 = (h >> 32) & rmask
+                    let re: u64 = if rec_dirty { recent[rslot] } else { rec[i] }
+                    let rhit: u32 = NO_ID
+                    if re != FREE && (re ^ h) >> 32 == 0 {
+                        let oid: u64 = re & 0xffff_ffff
+                        let os: u64 = if oid == 0 { 0 } else { tends[oid - 1] }
+                        if same_bytes(tbytes[os..tends[oid]], s) { rhit = oid.to_u32() }
+                    }
+                    if rhit != NO_ID {
+                        last_id = rhit
+                    } else {
+                        let new_id: u64 = tends.len()
+                        tbytes.push_bytes(s)
+                        tends.push(tbytes.len())
+                        thashes.push((h >> 32).to_u32())
+                        recent[rslot] = (h & 0xffff_ffff_0000_0000) | new_id
+                        rec_dirty = true
+                        last_id = new_id.to_u32()
+                    }
+                }
+                last_hash = h
+                last = id
+            }
+            out.push(last_id.to_i64())
+        }
+        at += k
+    }
+    t.asked = asked
+    t.kept = tends.len()
+    t.slots = move slots_vec
+    t.sieve = move sieve_vec
+    t.recent = move recent
+    t.bytes = move tbytes
+    t.ends = move tends
+    t.hashes = move thashes
 }
 
 /// Where the first of the strings `ids` start and end, up to 32 that lie in one buffer: how many those are, and which one for [[StrTable.buffer]].
