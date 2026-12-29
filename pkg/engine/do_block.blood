@@ -46,10 +46,14 @@ priv struct PlBinding {
     priv value: PlValue,
 }
 
+/// Per-notice memory accounting overhead (struct slot in `Vec<Notice>`, Vec growth slack, string headers).
+priv const NOTICE_OVERHEAD: u64 = 96
+
 /// Execution state carried through one `DO` block invocation.
 priv struct PlState {
     priv row_count: i64 = 0,
     priv active_error: Option<Error> = .None,
+    priv notice_bytes: u64 = 0,
 }
 
 /// Control flow signal returned by PL/pgSQL statements.
@@ -457,7 +461,7 @@ priv fn exec_pl_stmt(
             .Next
         }
         .Raise { level, format, args, at } => {
-            exec_raise(level, format, args, st, outer_text, at, limits, mut lake, pool)?
+            exec_raise(level, format, args, mut st, outer_text, at, limits, mut lake, pool)?
             .Next
         }
         .GetDiagnostics { target, at } => {
@@ -754,6 +758,10 @@ priv fn run_pl_dynamic_sql(
     lake.forget_names()
     lake.forget_numbers()
     lake.rejects.now.clear()
+    // PostgreSQL semantics: dynamic SQL text executed via `EXECUTE` / `FOR ... IN EXECUTE` sees only its
+    // `USING` parameters (`$1`, `$2`, ...), never the surrounding block's variables.
+    let prev_vars: Vec<PlFrame> = std.mem.replace<Vec<PlFrame>>(mut lake.pl_vars, [])
+    defer { lake.pl_vars = move prev_vars }
     let prev_params: Vec<PlValue> = std.mem.replace<Vec<PlValue>>(mut lake.pl_params, move params)
     defer { lake.pl_params = move prev_params }
 
@@ -1002,7 +1010,7 @@ priv fn exec_raise(
     level: sql.RaiseLevel,
     format: Option<str>,
     args: Vec<sql.Expr>,
-    st: PlState,
+    mut st: PlState,
     outer_text: str,
     at: u64,
     limits: Limits,
@@ -1032,6 +1040,14 @@ priv fn exec_raise(
         .Warning => "WARNING",
         .Exception => "ERROR",
     }
+    let entry: u64 = NOTICE_OVERHEAD + sev.len() + msg.len()
+    let budget: u64 = std.num.min(limits.memory, limits.own_memory)
+    let cap: u64 = if budget == std.u64.MAX { std.u64.MAX } else { budget / 2 }
+    if st.notice_bytes > std.u64.saturating_sub(cap, entry) {
+        lake.notices.clear()
+        fail .Memory { what: "out of memory: held RAISE notices exceed the memory limit (${budget / 1_000_000} MB). More of --memory allows more" }
+    }
+    st.notice_bytes += entry
     lake.notices.push(Notice { level: move sev, message: move msg })
 }
 
@@ -1082,9 +1098,27 @@ priv fn show_pl_value_for_raise(
     if as_txt is .Scalar { expr, .. } && expr.op == .Const { expr.s.clone() } else { "<NULL>" }
 }
 
-/// Evaluates a PL/pgSQL expression (which may reference block variables, `format(...)`, or SQL subqueries).
-/// Queries go through `prepare_query` (access control, scopes, views, temp tables, memory/time limits).
-/// Pure constant expressions without subqueries fold directly without allocating a `Runner`.
+/// Whether `e` may require `expand_statement` (macros, sequences, session variables, subqueries, or session options).
+priv fn expr_needs_expand(e: sql.Expr, lake: Lake) -> bool {
+    if lake.kept.macros.len() + lake.kept.types.len() + lake.kept.variables.len() + lake.kept.tables.len() > 0
+        || lake.kept.nulls is .Some(_) || lake.kept.descending || lake.kept.idle || lake.kept.first
+        || !lake.kept.dividing.is_usual() || lake.kept.zone.len() > 0 || lake.kept.arrows || lake.kept.collation.len() > 0
+    {
+        return true
+    }
+    expr_has_call_or_query(e)
+}
+
+priv fn expr_has_call_or_query(e: sql.Expr) -> bool {
+    if e is .Call { .. } | .Scalar { .. } | .Exists { .. } | .InQuery { .. } | .Quantified { .. } { return true }
+    for x in sql.inside(e) { if expr_has_call_or_query(x) { return true } }
+    false
+}
+
+/// Evaluates a PL/pgSQL expression (which may reference block variables, `format(...)`, sequences, or SQL subqueries).
+/// Pure constant expressions without subqueries or draws fold directly without allocating a `Runner`.
+/// Expressions with subqueries, sequences, or volatile functions run through `run_numbered` (sharing its
+/// access checks, transaction sequence lookahead, and per-expression `Error.Numbers` retry loop).
 priv fn eval_pl_expr(
     e: sql.Expr,
     cast_to_type: Option<sql.TypeName>,
@@ -1099,39 +1133,52 @@ priv fn eval_pl_expr(
         .Some(to) => .Cast { arg: e.clone(), to: to.clone() },
         .None => e.clone(),
     }
+
+    // Fast path without `lake.filled`: avoids lowercasing `outer_text` and expanding the AST on simple loop expressions
+    // such as `cnt := cnt + 1` or `r.v = 0 OR r.v = 4999999`.
+    if !expr_needs_expand(e, lake) {
+        if try_fold_pl_expr(expr, outer_text, lake.now(), lake.lucky(), lake)? is .Some(folded) { return move folded }
+    }
+
+    lake.forget_names()
+    lake.forget_numbers()
     let q: sql.Query = sql.select_from([sql.SelectItem { expr: move expr, alias: "v", text: "" }], [], [])
     let filled_stmt: sql.Statement = lake.filled(.Query { query: move q }, outer_text, [], limits, pool)?
     let .Query { query: filled_q } = move filled_stmt else { fail located(outer_text, at_error(at, "expected an expression")) }
 
-    // Fast path for pure constant expressions without subqueries or draws (keeps loops fast).
+    // Second fast path after expansion (handles pure calls like `format(...)`, `quote_ident(...)`, session vars/macros).
     if filled_q.body is .Select { select } && select.items.len() == 1 && !has_query(select.items[0].expr) {
-        let b: Binder = new_binder([], [], lake.now(), lake.lucky())
-        b.caller = lake.caller.clone()
-        b.zone = lake.kept.zone.clone()
-        b.arrows = lake.kept.arrows
-        b.clocks = true
-        b.dress = dress_of(lake.kept.collation) catch { err => fail located(outer_text, err) }
-        b.pl_vars = lake.pl_bindings()
-        b.pl_params = lake.pl_params.clone()
-        let bound: Result<exec.Ex, exec.Error> = try bind_expr(mut b, select.items[0].expr)
-        match move bound {
-            .Ok(x) if b.params.len() == 0 && b.pending.len() == 0 && !x.draws() && !b.sown && (x.op == .Const || x.op == .Null) => {
-                let shape: Vec<tabular.Part> = if x.typ is .Nested(k) { b.shapes[k.to_u64()].clone() } else { [] }
-                let en: Vec<str> = if x.typ is .Enum(k) { b.enums[k.to_u64()].clone() } else { [] }
-                return .Scalar { expr: move x, shape: move shape, enum_names: move en }
-            }
-            .Ok(_) => {}
-            .Err(err) => fail located(outer_text, err),
-        }
+        if try_fold_pl_expr(select.items[0].expr, outer_text, lake.now(), lake.lucky(), lake)? is .Some(folded) { return move folded }
     }
 
-    let p: Prepared = prepare_query(filled_q, outer_text, [], mut lake, pool, limits.scan, true, limits)?
-    let a: Answer = p.run_keeping(pool, limits.scan, limits.memory, limits.dir, true)?
+    let run_lim: Limits = Limits { whole: true, time: 0, trial: 0, ..limits.clone() }
+    let a: Answer = run_numbered(.Query { query: move filled_q }, outer_text, [], mut lake, pool, run_lim, .None)?
     defer a.close()
     if a.rows() != 1 || a.ids.len() != 1 {
         fail located(outer_text, at_error(at, "expression returned ${a.rows()} rows instead of 1"))
     }
     extract_pl_value(a, 0, 0)?
+}
+
+priv fn try_fold_pl_expr(expr: sql.Expr, outer_text: str, now: i64, lucky: exec.Luck, lake: Lake) -> Option<PlValue> fails { Error } {
+    let b: Binder = new_binder([], [], now, lucky)
+    b.caller = lake.caller.clone()
+    b.zone = lake.kept.zone.clone()
+    b.arrows = lake.kept.arrows
+    b.clocks = true
+    b.dress = dress_of(lake.kept.collation) catch { err => fail located(outer_text, err) }
+    b.pl_vars = lake.pl_bindings()
+    b.pl_params = lake.pl_params.clone()
+    let bound: Result<exec.Ex, exec.Error> = try bind_expr(mut b, expr)
+    match move bound {
+        .Ok(x) if b.params.len() == 0 && b.pending.len() == 0 && !x.draws() && !b.sown && (x.op == .Const || x.op == .Null) => {
+            let shape: Vec<tabular.Part> = if x.typ is .Nested(k) { b.shapes[k.to_u64()].clone() } else { [] }
+            let en: Vec<str> = if x.typ is .Enum(k) { b.enums[k.to_u64()].clone() } else { [] }
+            .Some(.Scalar { expr: move x, shape: move shape, enum_names: move en })
+        }
+        .Ok(_) => .None,
+        .Err(err) => fail located(outer_text, err),
+    }
 }
 
 priv fn eval_pl_bool(

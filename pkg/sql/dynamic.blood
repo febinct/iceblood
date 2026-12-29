@@ -10,6 +10,16 @@ priv enum TargetContext {
     CreateView
 }
 
+/// Reads one statement with `pl_vars` visible as PL/pgSQL block variables for `IDENTIFIER(var)` disambiguation.
+priv fn parse_statement_with_pl_vars(text: str, pl_vars: Vec<str>) -> (Statement, u64) fails { SyntaxError } {
+    let p = Parser { text: text.clone(), tokens: tokens(text)?, i: 0, depth: 0, pl_vars: pl_vars.clone() }
+    if p.is_word("create") || p.is_word("replace") { for i in 1..std.num.min(p.tokens.len(), 5) { if std.text.lower(p.tokens[i].text).starts_with("secret") { p.hush = true } } }
+    let s: Statement = p.statement()?
+    p.take_ends()
+    if p.tokens[p.i].kind != .End { fail p.unexpected("the end of the statement") }
+    (move s, p.values)
+}
+
 /// Reads one statement, optionally treating `$name` as a named parameter, and returns `(statement, param_count, param_names)`.
 pub fn parse_statement_named(text: str, naming: bool) -> (Statement, u64, Vec<str>) fails { SyntaxError } {
     let p = Parser { text: text.clone(), tokens: tokens(text)?, i: 0, depth: 0, naming: naming }
@@ -135,20 +145,21 @@ priv fn at_dynamic_target(p: Parser, kind: TargetContext) -> bool {
     let after: u64 = close + 1
     let t0: view Token = p.tokens[first]
     let single: bool = close == first + 1
+    let single_pl_var: bool = single && t0.kind == .Word && p.has_pl_var(t0.text)
     let next_is_lparen: bool = after < p.tokens.len() && p.tokens[after].kind == .Symbol && p.tokens[after].text == "("
     match kind {
         .CreateTable => {
             if next_is_lparen { return true }
-            if single { return is_single_non_name(t0) }
+            if single { return is_single_non_name(t0) || single_pl_var }
             is_unambiguous_expr_in_create_table(p.tokens, first)
         }
         .CreateView => {
             if next_is_lparen { return true }
-            if single { return is_single_non_name(t0) }
+            if single { return is_single_non_name(t0) || single_pl_var }
             true
         }
         .Insert => {
-            if single { return is_single_non_name(t0) }
+            if single { return is_single_non_name(t0) || single_pl_var }
             if starts_query_at(p.tokens, first) {
                 // `INSERT INTO identifier (SELECT 1)` vs `INSERT INTO identifier ((SELECT 't')) VALUES (1)`.
                 return after < p.tokens.len() && (
@@ -184,9 +195,9 @@ priv fn is_unambiguous_expr_in_create_table(tokens: [Token], first: u64) -> bool
             if t1.kind == .Symbol && t1.text == "(" {
                 return !(t0.text is "check" | "unique" | "primary" | "foreign" | "constraint")
             }
-            t1.kind == .Symbol && t1.text is "||" | "+" | "-" | "*" | "/" | "%" | "::" | "=" | "<>" | "!=" | "<" | ">" | "<=" | ">="
+            t1.kind == .Symbol && t1.text is "." | "||" | "+" | "-" | "*" | "/" | "%" | "::" | "=" | "<>" | "!=" | "<" | ">" | "<=" | ">="
         }
-        .Quoted => t1.kind == .Symbol && t1.text is "||" | "+" | "-" | "*" | "/" | "%" | "::" | "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=",
+        .Quoted => t1.kind == .Symbol && t1.text is "." | "||" | "+" | "-" | "*" | "/" | "%" | "::" | "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=",
         _ => false,
     }
 }

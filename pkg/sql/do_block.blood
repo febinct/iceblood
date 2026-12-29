@@ -211,8 +211,17 @@ priv struct PlParser {
     priv p: Parser,
     priv omap: OffsetMap,
     priv scopes: Vec<PlScope> = [],
+    priv var_frames: Vec<Vec<str>> = [["found"]],
     priv in_handler: bool = false,
     priv has_exception: bool = false,
+}
+
+priv fn PlParser.visible_vars(pl: PlParser) -> Vec<str> {
+    let out: Vec<str> = []
+    for frame in pl.var_frames {
+        for v in frame { out.push(v.clone()) }
+    }
+    out
 }
 
 priv fn PlParser.fail_at(pl: PlParser, body_at: u64, what: str) -> SyntaxError {
@@ -272,11 +281,16 @@ priv fn PlParser.parse_block(mut pl: PlParser, outer: bool, given_label: str = "
     defer pl.leave()
     let at: u64 = pl.cur_at()
     let label: str = if given_label.len() > 0 { given_label.clone() } else { pl.opt_label()? }
+    pl.var_frames.push([])
+    defer { let _ = pl.var_frames.try_pop() }
     let decls: Vec<PlDecl> = []
     if pl.p.take_word("declare") {
         while !pl.p.is_word("begin") && pl.p.tokens[pl.p.i].kind != .End {
             if pl.p.take_symbol(";") { continue }
-            decls.push(pl.parse_decl(decls)?)
+            let d: PlDecl = pl.parse_decl(decls)?
+            let top: u64 = pl.var_frames.len() - 1
+            pl.var_frames[top].push(d.name.clone())
+            decls.push(move d)
         }
     }
     if !pl.p.take_word("begin") {
@@ -308,7 +322,9 @@ priv fn PlParser.parse_block(mut pl: PlParser, outer: bool, given_label: str = "
             saw_when = true
             let was_in: bool = pl.in_handler
             pl.in_handler = true
+            pl.var_frames.push(["sqlerrm"])
             handler = pl.parse_stmts(false, true)?
+            let _ = pl.var_frames.try_pop()
             pl.in_handler = was_in
         }
         if !saw_when {
@@ -660,7 +676,10 @@ priv fn PlParser.parse_for(mut pl: PlParser, label: str, at: u64) -> PlStmt fail
         }
         if !pl.p.take_word("loop") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected LOOP after FOR ... IN EXECUTE") }
         pl.scopes.push(PlScope { label: label.clone(), is_loop: true })
+        let pushed_var: bool = targets.len() == 1 && targets[0].field.len() == 0
+        if pushed_var { pl.var_frames.push([targets[0].name.clone()]) }
         let body: Vec<PlStmt> = pl.parse_stmts(false, false)?
+        if pushed_var { let _ = pl.var_frames.try_pop() }
         let _ = pl.scopes.try_pop()
         pl.expect_end_loop(label)?
         return .ForExecute { label: label.clone(), targets: move targets, expr: rewrite_pl_expr(expr), using: move using, body: move body, at: at }
@@ -680,7 +699,9 @@ priv fn PlParser.parse_for(mut pl: PlParser, label: str, at: u64) -> PlStmt fail
         } else { .None }
         if !pl.p.take_word("loop") { fail pl.fail_at(pl.p.tokens[pl.p.i].at, "expected LOOP after integer FOR range") }
         pl.scopes.push(PlScope { label: label.clone(), is_loop: true })
+        pl.var_frames.push([targets[0].name.clone()])
         let body: Vec<PlStmt> = pl.parse_stmts(false, false)?
+        let _ = pl.var_frames.try_pop()
         let _ = pl.scopes.try_pop()
         pl.expect_end_loop(label)?
         return .ForInt { label: label.clone(), var: targets[0].name.clone(), reverse: reverse, lower: rewrite_pl_expr(lower), upper: rewrite_pl_expr(upper), step: move step, body: move body, at: at }
@@ -697,7 +718,10 @@ priv fn PlParser.parse_for(mut pl: PlParser, label: str, at: u64) -> PlStmt fail
     let query: Query = parse(q_text) catch { e => fail pl.fail_at(q_from + e.at, e.what) }
     pl.p.i = loop_tok + 1
     pl.scopes.push(PlScope { label: label.clone(), is_loop: true })
+    let pushed_qvar: bool = targets.len() == 1 && targets[0].field.len() == 0
+    if pushed_qvar { pl.var_frames.push([targets[0].name.clone()]) }
     let body: Vec<PlStmt> = pl.parse_stmts(false, false)?
+    if pushed_qvar { let _ = pl.var_frames.try_pop() }
     let _ = pl.scopes.try_pop()
     pl.expect_end_loop(label)?
     .ForQuery { label: label.clone(), targets: move targets, query: move query, query_text: move q_text, body: move body, at: at }
@@ -885,13 +909,13 @@ priv fn PlParser.parse_embedded_sql(mut pl: PlParser, at: u64) -> PlStmt fails {
             let query: Query = parse(clean) catch { e => fail pl.fail_at(from + std.num.min(e.at, to - from), e.what) }
             return .SelectInto { query: move query, query_text: move clean, targets: move targets, strict: strict, at: at }
         }
-        let (stmt, _): (Statement, u64) = parse_statement(clean) catch { e => fail pl.fail_at(from + std.num.min(e.at, to - from), e.what) }
+        let (stmt, _): (Statement, u64) = parse_statement_with_pl_vars(clean, pl.visible_vars()) catch { e => fail pl.fail_at(from + std.num.min(e.at, to - from), e.what) }
         pl.check_inner_statement(stmt, from)?
         return .DmlInto { stmt: move stmt, stmt_text: move clean, targets: move targets, strict: strict, at: at }
     }
 
     let raw: str = pl.p.text[from..to].trim().clone()
-    let (stmt, _): (Statement, u64) = parse_statement(raw) catch { e => fail pl.fail_at(from + e.at, e.what) }
+    let (stmt, _): (Statement, u64) = parse_statement_with_pl_vars(raw, pl.visible_vars()) catch { e => fail pl.fail_at(from + e.at, e.what) }
     pl.check_inner_statement(stmt, from)?
     if stmt is .Query { .. } {
         fail pl.fail_at(from, "query has no destination for result data: use SELECT ... INTO or PERFORM")

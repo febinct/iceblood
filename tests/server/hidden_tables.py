@@ -396,7 +396,13 @@ do $$ begin begin for r in select id from hr.hidden loop null; end loop; excepti
 do $$ begin begin perform * from hr.hidden; exception when others then raise exception '%', sqlerrm; end; end $$
 do $$ declare x bigint; begin begin select id into x from hr.hidden; exception when others then raise exception '%', sqlerrm; end; end $$
 do $$ begin begin execute 'select * from hr.hidden'; exception when others then raise exception '%', sqlerrm; end; end $$
-do $$ begin begin insert into hr.hidden values (9, 9, 'x'); exception when others then raise exception '%', sqlerrm; end; end $$
+do $$ begin begin execute 'insert into hr.hidden values (9, 9, ''x'')'; exception when others then raise exception '%', sqlerrm; end; end $$
+do $$ declare tbl text := 'hr.hidden'; n bigint; begin select count(*) into n from identifier(tbl); end $$
+do $$ declare tbl text := 'hr.hidden'; begin insert into identifier(tbl) values (9, 9, 'x'); end $$
+do $$ declare tbl text := 'hr.hidden'; begin update identifier(tbl) set id = 0; end $$
+do $$ declare tbl text := 'hr.hidden'; begin delete from identifier(tbl); end $$
+do $$ declare tbl text := 'hr.hidden'; n bigint; begin begin select count(*) into n from identifier(tbl); exception when others then raise exception '%', sqlerrm; end; end $$
+do $$ declare tbl text := 'hr.hidden'; begin begin insert into identifier(tbl) values (9, 9, 'x'); exception when others then raise exception '%', sqlerrm; end; end $$
 """.strip().split("\n")
 
 

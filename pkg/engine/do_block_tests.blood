@@ -313,3 +313,63 @@ test "DO block transactions, no whole-block retry, timeout/cancel uncatchable, a
         assert do_err("DO $$$$ BEGIN NULL; END $$$$", mut l, pool) is .Some(.ReadOnly)
     }
 }
+
+test "DO block review fixes: EXECUTE hides vars, notice memory cap, and IDENTIFIER with block vars" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let l: Lake = Lake.folder(new_dir())
+        defer l.close()
+
+        // 1. EXECUTE hides block variables and restores them on error / caught EXCEPTION / FOR body.
+        assert do_err("DO $$$$ DECLARE z INT := 5; r INT; BEGIN EXECUTE 'SELECT z' INTO r; END $$$$", mut l, pool) is .Some(_)
+        assert do_err("DO $$$$ DECLARE z INT := 5; BEGIN FOR r IN EXECUTE 'SELECT z' LOOP NULL; END LOOP; END $$$$", mut l, pool) is .Some(_)
+        let _ = do_rows("CREATE TABLE ev_log (k VARCHAR, v INT)", mut l, pool)?
+        let _ = do_rows("""
+            DO $$$$
+            DECLARE z INT := 5; r INT := 0;
+            BEGIN
+                BEGIN EXECUTE 'SELECT z' INTO r; EXCEPTION WHEN OTHERS THEN INSERT INTO ev_log VALUES ('h', z); END;
+                EXECUTE 'SELECT $$1 + 1' INTO STRICT r USING z;
+                INSERT INTO ev_log VALUES ('u', r);
+                FOR rec IN EXECUTE 'SELECT $$1 * 2 AS v' USING z LOOP
+                    INSERT INTO ev_log VALUES ('f', rec.v + z);
+                END LOOP;
+            END $$$$;
+        """, mut l, pool)?
+        assert do_rows("SELECT k, v FROM ev_log ORDER BY k", mut l, pool)? == "f,15;h,5;u,6"
+
+        // 2. Notice memory cap fails with uncatchable Error.Memory under a small memory limit.
+        let _ = do_rows("CREATE TABLE nm_sent (id INT)", mut l, pool)?
+        let mem_err: Option<Error> = do_err(
+            "DO $$$$ BEGIN BEGIN LOOP RAISE NOTICE '%', repeat('x', 1000); END LOOP; EXCEPTION WHEN OTHERS THEN INSERT INTO nm_sent VALUES (1); END; END $$$$",
+            mut l, pool, Limits { memory: 2_000_000 },
+        )
+        assert mem_err is .Some(.Memory { .. })
+        assert do_rows("SELECT count(*) FROM nm_sent", mut l, pool)? == "0"
+
+        // 3. IDENTIFIER(var) across FROM, INSERT, UPDATE, DELETE vs plain query_table(var) and ordinary `identifier` table.
+        let _ = do_rows("CREATE TABLE zz (id INT)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE tbl (id INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO tbl VALUES (99)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE identifier (a INT)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE id_res (k VARCHAR, v BIGINT)", mut l, pool)?
+        let _ = do_rows("""
+            DO $$$$
+            DECLARE tbl TEXT := 'zz'; n BIGINT := 0;
+            BEGIN
+                INSERT INTO IDENTIFIER(tbl) VALUES (9);
+                INSERT INTO IDENTIFIER(tbl) SELECT 10;
+                INSERT INTO identifier (tbl) VALUES (11);
+                SELECT count(*) INTO STRICT n FROM IDENTIFIER(tbl);
+                INSERT INTO id_res VALUES ('id', n);
+                SELECT id INTO STRICT n FROM query_table(tbl);
+                INSERT INTO id_res VALUES ('qt', n);
+                INSERT INTO identifier (a) VALUES (7);
+            END $$$$;
+        """, mut l, pool)?
+        assert do_rows("SELECT id FROM zz ORDER BY id", mut l, pool)? == "9;10;11"
+        assert do_rows("SELECT a FROM identifier", mut l, pool)? == "7"
+        assert do_rows("SELECT k, v FROM id_res ORDER BY k", mut l, pool)? == "id,3;qt,99"
+    }
+}

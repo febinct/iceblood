@@ -1011,6 +1011,7 @@ def test_compare_with_postgres(binary):
             ("DO $$ DECLARE x INT; BEGIN SELECT i INTO STRICT x FROM a WHERE i = 999; END $$", "P0002"),
             ("DO $$ DECLARE x INT; BEGIN SELECT i INTO STRICT x FROM a; END $$", "P0003"),
             ("DO $$ DECLARE x TEXT; BEGIN x := format('%I', NULL); END $$", "22004"),
+            ("DO $$ DECLARE z INT := 5; r INT; BEGIN EXECUTE 'SELECT z' INTO r; END $$", "42703"),
         ]
         for prog, want_code in err_progs:
             c_pg, c_ib = None, None
@@ -1044,7 +1045,300 @@ def test_compare_with_postgres(binary):
         shutil.rmtree(ib_dir, ignore_errors=True)
 
 
-# ---- 6. 5M-row FOR loop under --memory 200MB ----
+# ---- 6. Review Regressions: EXECUTE var hiding, nextval race, notice memory cap, IDENTIFIER(var) ----
+
+def test_execute_hides_block_vars(binary):
+    with tempfile.TemporaryDirectory(prefix="iceblood-do-exec-hide-") as d:
+        assert run_cli(binary, d, "CREATE TABLE log_t (k VARCHAR, v INT)").returncode == 0
+
+        # EXECUTE, EXECUTE INTO, and FOR ... IN EXECUTE must NOT see block variables.
+        for bad in [
+            "DO $$ DECLARE z INT := 5; BEGIN EXECUTE 'SELECT z'; END $$",
+            "DO $$ DECLARE z INT := 5; r INT; BEGIN EXECUTE 'SELECT z' INTO r; END $$",
+            "DO $$ DECLARE z INT := 5; BEGIN FOR r IN EXECUTE 'SELECT z' LOOP NULL; END LOOP; END $$",
+        ]:
+            res = run_cli(binary, d, bad)
+            assert res.returncode != 0, f"expected EXECUTE to hide block var z: {bad}"
+
+        # Restore block vars on every exit path: caught EXCEPTION, USING, query-making expr, and FOR loop body.
+        prog = """
+            DO $$
+            DECLARE
+                z INT := 5;
+                r INT := 0;
+                q TEXT := 'SELECT $1 + 10 AS v';
+            BEGIN
+                BEGIN
+                    EXECUTE 'SELECT z' INTO r;
+                EXCEPTION WHEN OTHERS THEN
+                    -- Block vars must be restored inside the handler too.
+                    INSERT INTO log_t VALUES ('caught_z', z);
+                END;
+                INSERT INTO log_t VALUES ('after_z', z);
+                -- Query-making expression and USING still see block vars.
+                EXECUTE (CASE WHEN z = 5 THEN q ELSE 'SELECT 0' END) INTO STRICT r USING z;
+                INSERT INTO log_t VALUES ('using_r', r);
+                -- FOR ... IN EXECUTE hides block vars from dynamic query, restores them for loop body.
+                FOR rec IN EXECUTE 'SELECT $1 * 2 AS v' USING z LOOP
+                    INSERT INTO log_t VALUES ('for_body', rec.v + z);
+                END LOOP;
+            END $$;
+        """
+        res = run_cli(binary, d, prog)
+        assert res.returncode == 0, res.stderr
+        assert cli_rows(binary, d, "SELECT k, v FROM log_t ORDER BY k") == [
+            ["after_z", "5"],
+            ["caught_z", "5"],
+            ["for_body", "15"],
+            ["using_r", "15"],
+        ]
+
+
+def test_nextval_race_pg(binary):
+    try:
+        import psycopg
+    except ImportError:
+        return
+    with tempfile.TemporaryDirectory(prefix="iceblood-do-seqrace-") as d:
+        assert run_cli(binary, d, "CREATE SEQUENCE sq; CREATE TABLE seq_hits (v BIGINT)").returncode == 0
+        pg_port = free_port()
+        http_port = free_port()
+        token = "seq-race-tok"
+        env = {**os.environ, "ICEBLOOD_TOKEN": token}
+        srv = subprocess.Popen(
+            [
+                binary, "serve", "--no-init", "--allow-writes", "--folder", d,
+                "--listen", f"127.0.0.1:{http_port}",
+                "--pg-listen", f"127.0.0.1:{pg_port}",
+                "--queries", "8", "--workers", "2",
+            ],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            for _ in range(100):
+                try:
+                    req = urllib.request.Request(f"http://127.0.0.1:{http_port}/v1/server", headers={"Authorization": f"Bearer {token}"})
+                    with urllib.request.urlopen(req, timeout=1) as resp:
+                        if resp.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+
+            # 6 concurrent psycopg sessions each run a 10-iteration nextval assignment loop 5 times (300 total).
+            do_sql = """
+                DO $$
+                DECLARE x BIGINT;
+                BEGIN
+                    FOR k IN 1..10 LOOP
+                        x := nextval('sq');
+                        INSERT INTO seq_hits VALUES (x);
+                    END LOOP;
+                END $$
+            """
+            barrier = threading.Barrier(6)
+            errors = []
+
+            def worker(wid):
+                try:
+                    with psycopg.connect(f"host=127.0.0.1 port={pg_port} user=me password={token} dbname=iceblood", autocommit=True) as conn:
+                        barrier.wait(timeout=15)
+                        for _ in range(5):
+                            conn.execute(do_sql)
+                except Exception as e:
+                    errors.append((wid, type(e).__name__, str(e)))
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=120)
+            assert not errors, f"nextval race errors: {errors}"
+
+            with psycopg.connect(f"host=127.0.0.1 port={pg_port} user=me password={token} dbname=iceblood", autocommit=True) as conn:
+                total, distinct = conn.execute("SELECT count(*), count(DISTINCT v) FROM seq_hits").fetchone()
+                assert total == 300 and distinct == 300, (total, distinct)
+
+                # Also exercise nextval in IF, WHILE, RAISE, USING, SELECT INTO, PERFORM, FOR query, and inside BEGIN..COMMIT.
+                conn.execute("CREATE TABLE seq_forms (v BIGINT)")
+                forms_do = """
+                    DO $$
+                    DECLARE a BIGINT; b BIGINT; c BIGINT;
+                    BEGIN
+                        IF nextval('sq') > 0 THEN INSERT INTO seq_forms VALUES (1); END IF;
+                        SELECT nextval('sq') INTO STRICT a;
+                        INSERT INTO seq_forms VALUES (a);
+                        PERFORM nextval('sq');
+                        EXECUTE 'INSERT INTO seq_forms VALUES ($1)' USING nextval('sq');
+                        FOR r IN SELECT nextval('sq') AS v LOOP
+                            INSERT INTO seq_forms VALUES (r.v);
+                        END LOOP;
+                        RAISE NOTICE 'n=%', nextval('sq');
+                        b := 0;
+                        WHILE b < 1 AND nextval('sq') > 0 LOOP
+                            b := b + 1;
+                        END LOOP;
+                    END $$
+                """
+                conn.execute(forms_do)
+                # Inside explicit transaction: nextval takes ahead and commits cleanly.
+                conn.execute("BEGIN")
+                conn.execute("DO $$ DECLARE x BIGINT; BEGIN x := nextval('sq'); INSERT INTO seq_forms VALUES (x); END $$")
+                conn.execute("COMMIT")
+                assert conn.execute("SELECT count(*) FROM seq_forms").fetchone() == (5,)
+        finally:
+            srv.terminate()
+            srv.wait(timeout=5)
+
+
+def test_notice_memory_limit(binary):
+    with tempfile.TemporaryDirectory(prefix="iceblood-do-noticemem-") as d:
+        assert run_cli(binary, d, "CREATE TABLE sentinel (id INT)").returncode == 0
+        spam_do = """
+            DO $$
+            BEGIN
+                BEGIN
+                    LOOP
+                        RAISE NOTICE '%', repeat('x', 1000);
+                    END LOOP;
+                EXCEPTION WHEN OTHERS THEN
+                    INSERT INTO sentinel VALUES (1);
+                END;
+            END $$
+        """
+        # CLI with --memory 100 must fail with out-of-memory quickly (not caught by WHEN OTHERS) and keep RSS bounded.
+        r_cli = run_cli(binary, d, spam_do, extra_args=("--memory", "100"), timeout=60)
+        assert r_cli.returncode != 0, "expected CLI notice flood to fail on memory limit"
+        assert "out of memory" in r_cli.stderr.lower(), r_cli.stderr
+        assert cli_rows(binary, d, "SELECT count(*) FROM sentinel") == [["0"]]
+
+        # Server with --memory 150 must fail with SQLSTATE 53200, stay near the limit, and keep serving afterward.
+        try:
+            import psycopg
+        except ImportError:
+            return
+        pg_port = free_port()
+        http_port = free_port()
+        token = "notice-mem-tok"
+        env = {**os.environ, "ICEBLOOD_TOKEN": token}
+        srv = subprocess.Popen(
+            [
+                binary, "serve", "--no-init", "--allow-writes", "--folder", d,
+                "--listen", f"127.0.0.1:{http_port}",
+                "--pg-listen", f"127.0.0.1:{pg_port}",
+                "--memory", "150", "--queries", "2", "--workers", "2",
+            ],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            for _ in range(100):
+                try:
+                    req = urllib.request.Request(f"http://127.0.0.1:{http_port}/v1/server", headers={"Authorization": f"Bearer {token}"})
+                    with urllib.request.urlopen(req, timeout=1) as resp:
+                        if resp.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+
+            with psycopg.connect(f"host=127.0.0.1 port={pg_port} user=me password={token} dbname=iceblood", autocommit=True) as conn:
+                conn.execute("SET statement_timeout = '15s'")
+                got_oom = False
+                try:
+                    conn.execute(spam_do)
+                except psycopg.Error as e:
+                    got_oom = (e.sqlstate == "53200")
+                    assert got_oom, f"expected 53200 out of memory, got {e.sqlstate}: {e}"
+                assert got_oom, "server notice flood did not fail with OOM"
+
+                # Check Linux RSS of server + child engine stays near the 150 MB limit (well under 400 MB).
+                if sys.platform == "linux":
+                    rss_mb = 0.0
+                    for stat in glob.glob("/proc/[0-9]*/stat"):
+                        try:
+                            parts = open(stat).read().rsplit(")", 1)[1].split()
+                            pid_i = int(stat.split("/")[2])
+                            ppid_i = int(parts[1])
+                            if pid_i == srv.pid or ppid_i == srv.pid:
+                                m = open(stat + "m").read().split()
+                                rss_mb += (int(m[1]) - int(m[2])) * 4096 / 1_000_000
+                        except (OSError, IndexError, ValueError):
+                            pass
+                    assert rss_mb < 350, f"server RSS grew too high after notice OOM: {rss_mb:.1f} MB"
+
+                # Server continues serving normally and WHEN OTHERS did not catch OOM.
+                assert conn.execute("SELECT 42").fetchone() == (42,)
+                assert conn.execute("SELECT count(*) FROM sentinel").fetchone() == (0,)
+        finally:
+            srv.terminate()
+            srv.wait(timeout=5)
+
+
+def test_identifier_with_block_vars(binary):
+    with tempfile.TemporaryDirectory(prefix="iceblood-do-identvar-") as d:
+        setup = """
+            CREATE TABLE zz (id INT);
+            CREATE TABLE tbl (id INT);
+            INSERT INTO tbl VALUES (99);
+            CREATE TABLE identifier (a INT);
+            CREATE TABLE todo (name VARCHAR);
+            INSERT INTO todo VALUES ('zz');
+            CREATE TABLE out_n (k VARCHAR, v BIGINT);
+        """
+        assert run_cli(binary, d, setup).returncode == 0
+
+        # Inside a DO block, a bare name in IDENTIFIER(...) matching a visible block variable resolves to that variable
+        # across FROM, INSERT (VALUES, column list, SELECT, lowercase `identifier (tbl)`), UPDATE, DELETE, CTAS, VIEW, DROP.
+        prog = """
+            DO $$
+            DECLARE
+                tbl TEXT := 'zz';
+                tmp_t TEXT := 'zz_copy';
+                tmp_v TEXT := 'zz_view';
+                n BIGINT := 0;
+            BEGIN
+                INSERT INTO IDENTIFIER(tbl) VALUES (9);
+                INSERT INTO IDENTIFIER(tbl) SELECT 10;
+                INSERT INTO IDENTIFIER(tbl) (id) VALUES (11);
+                INSERT INTO identifier (tbl) VALUES (12);
+                UPDATE IDENTIFIER(tbl) SET id = 109 WHERE id = 9;
+                DELETE FROM IDENTIFIER(tbl) WHERE id = 10;
+                SELECT count(*) INTO STRICT n FROM IDENTIFIER(tbl);
+                INSERT INTO out_n VALUES ('zz_cnt', n);
+
+                CREATE TABLE IDENTIFIER(tmp_t) AS SELECT id FROM IDENTIFIER(tbl);
+                CREATE VIEW IDENTIFIER(tmp_v) AS SELECT sum(id) AS s FROM IDENTIFIER(tmp_t);
+                SELECT s INTO STRICT n FROM IDENTIFIER(tmp_v);
+                INSERT INTO out_n VALUES ('view_sum', n);
+                DROP VIEW IDENTIFIER(tmp_v);
+                DROP TABLE IDENTIFIER(tmp_t);
+
+                -- Record field in FOR loop with IDENTIFIER(r.name)
+                FOR r IN SELECT name FROM todo LOOP
+                    INSERT INTO IDENTIFIER(r.name) VALUES (20);
+                    SELECT count(*) INTO STRICT n FROM IDENTIFIER(r.name);
+                    INSERT INTO out_n VALUES ('for_cnt', n);
+                END LOOP;
+
+                -- Plain query_table(tbl) keeps DuckDB's meaning (reads table `tbl`, not `'zz'`).
+                SELECT id INTO STRICT n FROM query_table(tbl);
+                INSERT INTO out_n VALUES ('qt_tbl', n);
+
+                -- Without a block variable named `a`, `INSERT INTO identifier (a)` keeps inserting into table `identifier`.
+                INSERT INTO identifier (a) VALUES (7);
+            END $$;
+        """
+        r = run_cli(binary, d, prog)
+        assert r.returncode == 0, r.stderr
+        assert cli_rows(binary, d, "SELECT id FROM zz ORDER BY id") == [["11"], ["12"], ["20"], ["109"]]
+        assert cli_rows(binary, d, "SELECT a FROM identifier ORDER BY a") == [["7"]]
+        assert cli_rows(binary, d, "SELECT k, v FROM out_n ORDER BY k") == [
+            ["for_cnt", "4"],
+            ["qt_tbl", "99"],
+            ["view_sum", "132"],
+            ["zz_cnt", "3"],
+        ]
+
+
+# ---- 7. 5M-row FOR loop under --memory 200MB ----
 
 def test_memory_5m_rows(binary):
     with tempfile.TemporaryDirectory(prefix="iceblood-do-mem-") as d:
@@ -1087,10 +1381,14 @@ def main():
     test_random_differential(binary, seed, rounds)
     test_splitters(binary)
     test_cancel_and_timeout_http_pg(binary)
+    test_execute_hides_block_vars(binary)
+    test_nextval_race_pg(binary)
+    test_notice_memory_limit(binary)
+    test_identifier_with_block_vars(binary)
     pg_ok = test_compare_with_postgres(binary)
     if "--memory" in flags:
         test_memory_5m_rows(binary)
-    print(f"do_blocks: {rounds} rounds + #1745 + splitters + cancel/timeout{' + postgres' if pg_ok else ''} passed")
+    print(f"do_blocks: {rounds} rounds + #1745 + splitters + cancel/timeout + regressions{' + postgres' if pg_ok else ''} passed")
 
 
 if __name__ == "__main__":
