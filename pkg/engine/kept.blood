@@ -532,7 +532,7 @@ priv fn keep_value(j: Job, name: str, value: sql.Expr, mut lake: Lake, pool: obj
     }
     let shown: str = a.show(0, 0)
     let whole: sql.Expr = cast_to(.Text { value: shown.clone() }, typ)?
-    // What takes only lists that are written out, such as the files of a table, can then take it.
+    // What takes only lists or structs that are written out, such as the files or columns of a reader, can then take it.
     if a.types[0] is .Nested(_) && typ.ends_with("[]") && !typ[0..typ.len() - 2].ends_with("]") && !typ.contains("(") {
         let item: str = typ[0..typ.len() - 2].clone()
         let b: Answer = answer_to(j, "SELECT unnest('${shown.replace("'", "''")}'::$typ) AS v", pool)?
@@ -542,8 +542,37 @@ priv fn keep_value(j: Job, name: str, value: sql.Expr, mut lake: Lake, pool: obj
             for i in 0..b.rows() { items.push(if b.is_null(i, 0) { sql.Expr.Null } else if item == "VARCHAR" { sql.Expr.Text { value: b.show(i, 0) } } else { cast_to(.Text { value: b.show(i, 0) }, item)? }) }
             whole = .Call { call: sql.Call { name: "list_value", args: move items, at: 0 } }
         }
+    } else if a.types[0] is .Nested(_) {
+        let shape: Vec<tabular.Part> = a.shape(0)
+        if shape.len() > 0 && shape[0].form == .Struct && !tabular.is_tuple(shape, 0) && !tabular.is_union(shape, 0) {
+            if struct_value_expr(j, shown, typ, shape, pool)? is .Some(packed) { whole = move packed }
+        }
     }
     lake.set_variable(name, whole)
+}
+
+/// A named struct written out as `struct_pack(name, value, ...)` so table function options can inspect its fields.
+priv fn struct_value_expr(j: Job, shown: str, typ: str, shape: Vec<tabular.Part>, pool: objstore.Pool) -> Option<sql.Expr> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let fields: Vec<u64> = tabular.parts_of(shape, 0)
+    if fields.len() == 0 || fields.len() > WRITTEN || fields.any(|k: u64| -> bool { shape[k].name.len() == 0 }) { return .None }
+    let picks: Vec<str> = ["v.${quoted_word(shape[k].name)}" for k in fields]
+    let b: Answer = answer_to(j, "SELECT ${std.text.join(picks, ", ")} FROM (SELECT '${shown.replace("'", "''")}'::$typ AS v)", pool)?
+    defer b.close()
+    if b.rows() != 1 || b.ids.len() != fields.len() { return .None }
+    let args: Vec<sql.Expr> = []
+    for i in 0..fields.len() {
+        let field_typ: str = if b.types[i] is .Nested(_) { exec.part_name(b.shape(i), 0) } else { b.types[i].name() }
+        let val: sql.Expr = if b.is_null(0, i) {
+            if b.types[i] == .Null { sql.Expr.Null } else { cast_to(.Null, field_typ)? }
+        } else if field_typ == "VARCHAR" {
+            sql.Expr.Text { value: b.show(0, i) }
+        } else {
+            cast_to(.Text { value: b.show(0, i) }, field_typ)?
+        }
+        args.push(.Text { value: shape[fields[i]].name.clone() })
+        args.push(move val)
+    }
+    .Some(.Call { call: sql.Call { name: "struct_pack", args: move args, at: 0 } })
 }
 
 priv fn cast_to(value: sql.Expr, typ: str) -> sql.Expr fails { Error } {
