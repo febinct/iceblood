@@ -30,6 +30,7 @@ sql-compare/logs.py
 sql-compare/fuzz.py 1 600
 sql-compare/distinct_counts.py 1 300
 sql-compare/uneven.py 1 60
+sql-compare/top_texts.py 1 15
 sql-compare/equal_names.py 1 1500
 security/places.py
 security/lockdown.py
