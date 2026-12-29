@@ -3,8 +3,9 @@ which reads the rows from before. The bounds of texts are cut short, by characte
 is_max_value_exact false or missing, only have the older names, in the signed order of older writers, or lack one side, the null count, or
 everything; the column order is missing; row groups and files are empty or all NULL. Texts share long starts, or differ between the orders of UTF-8
 and UTF-16. Each round reads them as plain files, and as an Iceberg table that took them with add_files or INSERT, whose rows are deleted by position,
-vector or value, updated, and whose columns are renamed, dropped and added again, with a default or none. Each query also runs without the shortcut."""
-import csv, importlib.util, io, os, random, struct, subprocess, sys, tempfile
+vector or value, updated, and whose columns are renamed, dropped and added again, with a default or none. Each query also runs without the shortcut.
+With S3SIM=PROGRAM, the program of apps/s3sim, the files and the table are in its store, and the writes and queries go there; equality deletes are left out."""
+import csv, importlib.util, io, os, random, socket, struct, subprocess, sys, tempfile, time
 import duckdb, pyarrow as pa, pyarrow.parquet as pq
 from thrift import Thrift, written
 
@@ -57,7 +58,7 @@ def shown(v): return 'NULL' if v is None else str(v)
 
 class Round:
     def __init__(s, seed, D):
-        s.R, s.D, s.db, s.seed = random.Random(seed), D, duckdb.connect(), seed; s.names = ['s', 't']; s.log = []; s.next = 0
+        s.at = 's3://wh' if STORE else D; s.R, s.D, s.db, s.seed = random.Random(seed), D, duckdb.connect(), seed; s.names = ['s', 't']; s.log = []; s.next = 0
         s.db.execute('create table x (id bigint, g int, s varchar, t varchar)')
     def part(s):
         R = s.R; C = R.choice; n = C([0, 1, 7, 60, 300, 3000]); ids = range(s.next, s.next + n); s.next += n
@@ -65,9 +66,9 @@ class Round:
         path = f'{s.D}/f{len(os.listdir(s.D))}.parquet'
         if C([0, 1]): s.db.register('part', t); s.db.execute(f"copy part to '{path}' (format parquet, row_group_size 2048)")
         else: pq.write_table(t, path, row_group_size=C([20, 299, 10 ** 6]), write_statistics=R.random() < .9, write_page_index=R.random() < .5, data_page_size=C([100, 2 ** 20]), write_batch_size=C([10, 1000]), use_dictionary=R.random() < .6)
-        odd(R, path); return t, path
+        odd(R, path); return t, path.replace(s.D, s.at)
     def ice(s, q, *more, ok=True):
-        r = subprocess.run([BIN, '--no-init', '--folder', f'{s.D}/lake', *more, q], capture_output=True, text=True, timeout=120)
+        r = subprocess.run([BIN, '--no-init', '--folder', f'{s.at}/lake', *more, q], capture_output=True, text=True, timeout=120)
         if ok and r.returncode: raise SystemExit(f'seed {s.seed}: {q}\n{r.stderr[-600:]}\n' + '\n'.join(s.log))
         s.log.append(q); return r
     def query(s, place, real):
@@ -91,7 +92,7 @@ class Round:
             q = s.query('PLACE', real); w = s.R.choice(['1', '2', '4', '8'])
             want = [[shown(v) for v in r] for r in s.db.execute(q.replace('PLACE', real)).fetchall()]
             for more in ([], ['--without', 'counts']) if 'order by' not in q else ([],):
-                r = subprocess.run([BIN, '--no-init', '--folder', f'{s.D}/lake', '--workers', w, '--mode', 'csv', *more, q.replace('PLACE', place)], capture_output=True, timeout=120)
+                r = subprocess.run([BIN, '--no-init', '--folder', f'{s.at}/lake', '--workers', w, '--mode', 'csv', *more, q.replace('PLACE', place)], capture_output=True, timeout=120)
                 got = [x or [''] for x in csv.reader(io.StringIO(r.stdout.decode('utf-8', 'replace'), newline=''))][1:]
                 if r.returncode or got != want:
                     bad += 1; print('BAD seed', s.seed, more, w, q.replace('PLACE', place), r.stderr.decode()[-300:], ascii(got[:3])[:300], ascii(want[:3])[:300], *(s.log if place == 'x' else []), sep='\n  ', flush=True)
@@ -114,7 +115,11 @@ class Round:
         else: s.ice("call system.rewrite_data_files(table => 'x')")
 
 def rounds(seed):
-    with tempfile.TemporaryDirectory(prefix='text-ends-') as D:
+    with tempfile.TemporaryDirectory(prefix='text-ends-', dir=STORE and STORE.name) as D:
+        if STORE:
+            wh = f'{STORE.name}/wh'
+            if os.path.islink(wh): os.unlink(wh)
+            os.symlink(D, wh)
         s = Round(seed, D); R = s.R; C = R.choice; bad = 0; os.mkdir(f'{D}/lake'); parts = [s.part() for _ in range(C([1, 2, 4, 9]))]
         for t, _ in parts: s.db.register('part', t); s.db.execute('insert into x select * from part')
         s.db.execute('create table plain as from x'); bad += s.check('read_parquet([' + ', '.join(f"'{p}'" for _, p in parts) + '])', 'plain', 12)
@@ -129,7 +134,7 @@ def rounds(seed):
             s.db.execute(f'insert into x ({names}) select id, g, s, t from part')
             if R.random() < .4: s.change(); fresh = fresh and s.names == ['s', 't'] and not any(' add column' in q for q in s.log)
         bad += s.check('x', 'x', 14)
-        if R.random() < .5 and s.db.execute('select count(*) from x').fetchone()[0]:
+        if not STORE and R.random() < .5 and s.db.execute('select count(*) from x').fetchone()[0]:
             c = C(s.names); gone = {r[0] for r in s.db.execute(f'select min({c}), max({c}) from x').fetchall() for r in [[r[0]], [r[1]]]} - {None} if R.random() < .7 else {C(HARD)}
             try: ends_told.add_equality_delete(f'{D}/lake/x', c, sorted(gone))
             except Exception as e: print('seed', seed, 'no equality delete:', repr(e)[:200]); return bad
@@ -138,5 +143,17 @@ def rounds(seed):
             bad += s.check('x', 'x', 8)
         return bad
 
+def store(sim, root):
+    """Starts the store over the folders in `root` and has iceblood use it."""
+    with socket.socket() as x: x.bind(('127.0.0.1', 0)); port = x.getsockname()[1]
+    p = subprocess.Popen([sim, '--port', str(port), '--latency-us', '1000', '--jitter-us', '3000', root], stdout=subprocess.DEVNULL)
+    os.environ.update(AWS_ENDPOINT_URL=f'http://127.0.0.1:{port}', AWS_ACCESS_KEY_ID='x', AWS_SECRET_ACCESS_KEY='y', AWS_REGION='us-east-1')
+    for _ in range(100):
+        try: socket.create_connection(('127.0.0.1', port)).close(); return p
+        except OSError: time.sleep(.05)
+    raise SystemExit('the store does not start')
+
+STORE = tempfile.TemporaryDirectory(prefix='text-ends-store-') if os.environ.get('S3SIM') else None
 if __name__ == '__main__':
+    if STORE: sim = store(os.environ['S3SIM'], STORE.name); import atexit; atexit.register(sim.kill)
     bad = sum(rounds(s) for s in range(SEED, SEED + N)); print(f'{SEED}: {N} rounds, {bad} bad'); sys.exit(bad > 0)
