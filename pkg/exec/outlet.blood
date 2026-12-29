@@ -217,15 +217,16 @@ pub fn Outlet.send_made(o: Outlet, move made: Result<Vec<pqwrite.Chunk>, pqwrite
 
 /// Sends what the worker gathered, once it is a row group or takes more than its room. While memory is `tight`, rows go to their partitions
 /// earlier, and piles have less room.
-pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet, tight: bool) {
+pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet, tight: bool, from: u64 = 0) {
     let p: view Prog = cx.progs[w.branch]
     let short: bool = tight && o.splits.len() > 0
     // With thousands of partitions it isn't worth the time for a few rows of each.
     // Encoding takes about as much again as the rows, which [[Context.room]] doesn't know of.
     let room: u64 = std.num.max(p.room / 2, std.num.min(p.room, LEAST_GATHERED))
     let most: u64 = std.num.min(room, o.most) / (if short && w.fed >= o.partitions() * WORTH_PILING { TIGHT } else { 1 })
-    if w.error is .Some(_) || w.fed == 0 || (!(if w.in_run { w.is_group(o) } else { w.fed + BATCH > o.opt.group_rows }) && w.gathered(p) <= std.num.max(most, w.floor * 2)) { return }
-    w.hand_all(cx, o, short)
+    let kept_bytes: u64 = if from == 0 { 0 } else { kept_own_size(w, w.kept_before(p, from).0) }
+    if w.error is .Some(_) || w.fed == 0 || (!(if w.in_run { w.is_group(o) } else { w.fed + BATCH > o.opt.group_rows }) && std.u64.saturating_sub(w.gathered(p), kept_bytes) <= std.num.max(most, w.floor * 2)) { return }
+    w.hand_all(cx, o, short, from)
 }
 
 /// Sends what workers still have at the end: with partitions all of it, else what makes a row group worth reading. The rest is the
@@ -259,10 +260,11 @@ priv const TIGHT: u64 = 4
 priv const WORTH_PILING: u64 = 32
 
 /// Sends all that the worker gathered.
-pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = false) {
+pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = false, keep_from: u64 = 0) {
     let p: view Prog = cx.progs[w.branch]
     if w.error is .Some(_) || w.fed == 0 { return }
     if o.shut.load(.Acquire) { return w.stop(.Disk { what: "the rows can't be written" }) }
+    let (kept, _) = w.kept_before(p, keep_from)
     let cols: Vec<Col> = [Col.new(p.meta[r.to_u64()].typ, 0) for r in p.outs]
     let r = Rows { n: w.fed, cols: std.mem.replace<Vec<Col>>(mut w.cols, move cols) }
     w.fed = 0
@@ -281,8 +283,8 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
             .Ok(false) => return w.stop(.Scan { error: .Cancelled }),
             .Err(e) => return w.stop(e.clone()),
         }
-        w.forget(cx)
-        w.floor = w.gathered(p)
+        w.forget(cx, keep_from)
+        w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
         return
     }
     if o.last is .Some(c) && n > 0 {
@@ -337,8 +339,9 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
             sent += 1
         }
     }
-    w.forget(cx)
-    w.floor = w.gathered(p)
+    if w.in_run { w.from = nth_place(first, std.num.max(sent, 1)) }
+    w.forget(cx, keep_from)
+    w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
 }
 
 /// Encodes column `c` of `s`, a chunk for each single value of it: that of `x` in the rows `at.0..at.1` of `order`,

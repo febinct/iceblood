@@ -58,7 +58,7 @@ priv fn Index.row_of(ix: Index, g: i64, t: u64) -> u32 { if ix.starts.len() == 0
 
 /// [[Worker.pair_up]] for a join with forks.
 @overflow(wrap)
-pub fn Worker.pair_forks(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, n: u64, end: u64) {
+pub fn Worker.pair_forks(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, n: u64, end: u64, mid: Option<view MidBatch> = .None) {
     let run: view JoinRun = cx.progs[w.branch].joins[j]
     let exists: bool = run.kind is .Semi | .Anti | .Mark
     let room: PairRoom = std.mem.replace<PairRoom>(mut w.rooms[j], PairRoom { pair: [], row: [], saved: [], hit: [] })
@@ -144,7 +144,7 @@ pub fn Worker.pair_forks(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>
                 k += m
                 t += m
                 if k == PAIRS_AT_ONCE {
-                    passed = w.keep_pairs(cx, halt, b, names, x, pc, j, k, mut room, end) || passed
+                    passed = w.keep_pairs(cx, halt, b, names, x, pc, j, k, mut room, end, mid) || passed
                     k = 0
                     if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
                 }
@@ -167,15 +167,15 @@ pub fn Worker.pair_forks(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>
             w.regs[rr].vals[k] = least.to_i64()
             k += 1
             if k == PAIRS_AT_ONCE {
-                passed = w.keep_pairs(cx, halt, b, names, x, pc, j, k, mut room, end) || passed
+                passed = w.keep_pairs(cx, halt, b, names, x, pc, j, k, mut room, end, mid) || passed
                 k = 0
                 // One batch can have billions of pairs.
                 if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
             }
         }
     }
-    if k > 0 && w.error is .None { passed = w.keep_pairs(cx, halt, b, names, x, pc, j, k, mut room, end) || passed }
-    if exists { w.give_hits(x, n, room.hit) } else if run.kind != .Left || passed || !w.pass_once(cx, halt, b, names, x, room, pr, rr, n, end) {
+    if k > 0 && w.error is .None { passed = w.keep_pairs(cx, halt, b, names, x, pc, j, k, mut room, end, mid) || passed }
+    if exists { w.give_hits(x, n, room.hit) } else if run.kind != .Left || passed || !w.pass_once(cx, halt, b, names, x, room, pr, rr, n, end, mid) {
         if run.kind == .Left {
             for t in 0..n {
                 if room.hit[t] != 0 { continue }
@@ -183,7 +183,7 @@ pub fn Worker.pair_forks(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>
                 room.row.push(-1)
             }
         }
-        w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end)
+        w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end, mid)
     }
     w.rooms[j] = move room
 }
@@ -191,7 +191,7 @@ pub fn Worker.pair_forks(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>
 /// Checks the `k` pairs in the registers for them, and keeps or notes those that pass. Returns whether some
 /// were handed on already.
 @overflow(wrap)
-priv fn Worker.keep_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, k: u64, mut room: PairRoom, end: u64) -> bool {
+priv fn Worker.keep_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, k: u64, mut room: PairRoom, end: u64, mid: Option<view MidBatch> = .None) -> bool {
     let run: view JoinRun = cx.progs[w.branch].joins[j]
     let (pr, rr): (u64, u64) = (run.pair.to_u64(), run.row.to_u64())
     w.regs[pr].reset()
@@ -216,14 +216,14 @@ priv fn Worker.keep_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool
         room.row.push(row)
     }
     if room.pair.len() < MAX_PAIRS { return false }
-    w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end)
+    w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end, mid)
     true
 }
 
 /// [[Worker.pass_pairs]] for a left join, if no row of the batch has two matches: the registers then stay as they are, and
 /// only the build rows are filled in. False if some row has more.
 @overflow(wrap)
-pub fn Worker.pass_once(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, room: PairRoom, pr: u64, rr: u64, n: u64, end: u64) -> bool {
+pub fn Worker.pass_once(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, room: PairRoom, pr: u64, rr: u64, n: u64, end: u64, mid: Option<view MidBatch> = .None) -> bool {
     let hits: i64 = 0
     for t in 0..n { hits += room.hit[t] }
     if hits != room.pair.len().to_i64() || w.error is .Some(_) { return false }
@@ -234,6 +234,6 @@ pub fn Worker.pass_once(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
         w.regs[rr].vals[t] = -1
     }
     for t in 0..room.pair.len() { w.regs[rr].vals[room.pair[t].to_u64()] = room.row[t] }
-    let _ = w.exec(cx, halt, b, names, x.end, end, n)
+    let _ = w.exec(cx, halt, b, names, x.end, end, n, if mid is .Some(m) { m.maps } else { .None }, mid)
     true
 }
