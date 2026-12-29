@@ -123,6 +123,7 @@ sql-compare/unnest_joins.py 1 60
 sql-compare/struct_keys.py 1 200
 sql-compare/inequality_joins.py 1 100
 sql-compare/few_spans.py 1 60
+sql-compare/cte_tags.py 1 200
 sql-compare/text_extremes.py 1 100
 sql-compare/ranked_texts.py 1 40
 sql-compare/by_several.py 1 60
