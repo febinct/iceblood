@@ -1050,7 +1050,7 @@ def test_memory_5m_rows(binary):
     with tempfile.TemporaryDirectory(prefix="iceblood-do-mem-") as d:
         assert run_cli(binary, d, "CREATE TABLE hits (v BIGINT)").returncode == 0
         t0 = time.monotonic()
-        r_plain = run_cli(binary, d, "SELECT count(*) FROM range(5000000)", extra_args=("--memory", "200MB"), timeout=120)
+        r_plain = run_cli(binary, d, "SELECT count(*) FROM range(5000000)", extra_args=("--memory", "200"), timeout=120)
         t_plain = time.monotonic() - t0
         assert r_plain.returncode == 0, r_plain.stderr
         assert "5000000" in r_plain.stdout, r_plain.stdout
@@ -1069,7 +1069,7 @@ def test_memory_5m_rows(binary):
             END $$;
         """
         t1 = time.monotonic()
-        r_do = run_cli(binary, d, do_5m, extra_args=("--memory", "200MB"), timeout=180)
+        r_do = run_cli(binary, d, do_5m, extra_args=("--memory", "200"), timeout=180)
         t_do = time.monotonic() - t1
         assert r_do.returncode == 0, r_do.stderr
         assert cli_rows(binary, d, "SELECT v FROM hits ORDER BY v") == [["0"], ["4999999"], ["5000000"]]
