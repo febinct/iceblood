@@ -39,6 +39,7 @@ logic/selftest.py
 notebook/check.py
 mcp/check.py
 mcp/oauth.py
+server/auth.py
 mcp/hostile.py 1 12 6
 ducklake/compare.py --rounds 6
 ducklake/codecs.py
@@ -219,6 +220,7 @@ sql-compare/text_cmp.py 1 300
 sql-compare/parts_cmp.py 1 300
 sql-compare/deletes_cmp.py 1 300
 sql-compare/repeats.py 1 150
+sql-compare/kept_builds.py 1 150
 sql-compare/relisted.py 1 100
 oracles/check.py 1 12
 reals/check.py 1 60
