@@ -10,11 +10,58 @@ priv const MOST_ROOM: u64 = 536_870_912
 /// About what a column chunk takes when decoded.
 priv const CHUNK_BYTES: u64 = 512
 
+/// Shards of a file's walked page map, so concurrent workers recall column pages without contending on [[Footers.state]].
+priv const WALKED_SHARDS: u64 = 16
+
+/// What [[walk_pages]] found in a column chunk.
+@derive(Eq, Show)
+pub struct Walked {
+    /// Bytes before the first data page.
+    pub before: u64,
+    pub pages: Vec<PageLocation>,
+}
+
+/// Per-file sharded map from column chunk start offset to its [[Walked]] page locations.
+pub struct WalkedMap {
+    priv shards: Vec<std.sync.Mutex<Map<u64, Walked>>>,
+}
+
+pub fn WalkedMap.new() -> WalkedMap {
+    let shards: Vec<std.sync.Mutex<Map<u64, Walked>>> = Vec.new_linear<std.sync.Mutex<Map<u64, Walked>>>()
+    for _ in 0..WALKED_SHARDS { shards.push_linear(std.sync.Mutex.new<Map<u64, Walked>>(Map.new())) }
+    WalkedMap { shards: move shards }
+}
+
+pub fn WalkedMap.close(move m: WalkedMap) {
+    let WalkedMap { shards } = move m
+    shards.drain_with(|move s: std.sync.Mutex<Map<u64, Walked>>| { let _ = s.into_inner() })
+}
+
+@overflow(wrap)
+priv fn walked_shard(start: u64) -> u64 { ((start * 0x9e37_79b9_7f4a_7c15) >> 56) & (WALKED_SHARDS - 1) }
+
+pub fn WalkedMap.lookup(m: WalkedMap, start: u64) -> Option<Walked> {
+    m.shards[walked_shard(start)].with(|mut s: Map<u64, Walked>| -> Option<Walked> { s.lookup(start) })
+}
+
+/// Inserts `w` at `start` if not already present; returns whether it was newly inserted.
+priv fn WalkedMap.insert_new(m: WalkedMap, start: u64, w: Walked) -> bool {
+    m.shards[walked_shard(start)].with(|mut s: Map<u64, Walked>| -> bool {
+        if s.lookup(start) is .Some(_) { return false }
+        s.insert(start, w.clone())
+        true
+    })
+}
+
+pub fn release_walked_map(move w: std.sync.Shared<WalkedMap>) {
+    std.sync.Shared.release_with<WalkedMap>(move w, |move m: WalkedMap| { m.close() })
+}
+
 priv linear struct KeptFooter {
     priv key: str,
     priv meta: std.sync.Shared<FileMetaData>,
     /// The pages of column chunks that the file has no index of, by where the chunk starts.
-    priv walked: Map<u64, Walked>,
+    priv walked: std.sync.Shared<WalkedMap>,
     priv size: u64,
     priv used: u64,
 }
@@ -26,14 +73,6 @@ priv struct KeptFooters {
     priv room: u64,
     /// Counts what is asked for.
     priv turn: u64,
-}
-
-/// What [[walk_pages]] found in a column chunk.
-@derive(Eq, Show)
-pub struct Walked {
-    /// Bytes before the first data page.
-    pub before: u64,
-    pub pages: Vec<PageLocation>,
 }
 
 pub struct Footers { priv state: std.sync.Mutex<KeptFooters> }
@@ -52,8 +91,9 @@ pub fn Footers.close(move f: Footers) {
 }
 
 priv fn drop_footer(move x: KeptFooter) {
-    let KeptFooter { meta, .. } = move x
+    let KeptFooter { meta, walked, .. } = move x
     std.sync.Shared.release<FileMetaData>(move meta)
+    release_walked_map(move walked)
 }
 
 /// The footer kept as `key`. Whoever gets it releases it.
@@ -66,20 +106,33 @@ pub fn Footers.find(f: Footers, key: str) -> Option<std.sync.Shared<FileMetaData
     })
 }
 
+/// The sharded walked-pages map of the file kept as `key`. Whoever gets it releases it via [[release_walked_map]].
+pub fn Footers.walked_map(f: Footers, key: str) -> Option<std.sync.Shared<WalkedMap>> {
+    f.state.with(|mut k: KeptFooters| -> Option<std.sync.Shared<WalkedMap>> {
+        let .Some(i) = k.places.lookup(key) else { return .None }
+        .Some(k.all[i].walked.share())
+    })
+}
+
 /// The pages of the chunk at `start` in the file whose footer is kept as `key`, if they were found before.
 pub fn Footers.walked(f: Footers, key: str, start: u64) -> Option<Walked> {
-    f.state.with(|mut k: KeptFooters| -> Option<Walked> { if k.places.lookup(key) is .Some(i) { k.all[i].walked.lookup(start) } else { .None } })
+    let .Some(wm) = f.walked_map(key) else { return .None }
+    let out: Option<Walked> = wm.with(|m: WalkedMap| -> Option<Walked> { m.lookup(start) })
+    release_walked_map(move wm)
+    out
 }
 
 /// Keeps `w`, the pages of the chunk at `start`, with the footer kept as `key`.
 pub fn Footers.keep_walked(f: Footers, key: str, start: u64, w: Walked) {
+    let size: u64 = w.pages.len() * std.mem.size_of<PageLocation>() + CHUNK_BYTES
     f.state.with(|mut k: KeptFooters| {
         let .Some(i) = k.places.lookup(key) else { return }
-        let size: u64 = w.pages.len() * std.mem.size_of<PageLocation>() + CHUNK_BYTES
-        if k.bytes + size > k.room || k.all[i].walked.lookup(start) is .Some(_) { return }
-        k.bytes += size
-        k.all[i].size += size
-        k.all[i].walked.insert(start, w.clone())
+        if k.bytes + size > k.room { return }
+        let inserted: bool = k.all[i].walked.with(|m: WalkedMap| -> bool { m.insert_new(start, w) })
+        if inserted {
+            k.bytes += size
+            k.all[i].size += size
+        }
     })
 }
 
@@ -88,7 +141,7 @@ pub fn Footers.count(f: Footers) -> u64 { f.state.with(|mut k: KeptFooters| -> u
 
 /// Keeps `meta` as `key`, in place of what was there. The footers that weren't asked for the longest time make room.
 pub fn Footers.keep(f: Footers, key: str, meta: std.sync.Shared<FileMetaData>) {
-    let size: u64 = meta.with(|m: FileMetaData| -> u64 { (m.row_groups.len() * m.leaves.len() + m.schema.len() + 4) * CHUNK_BYTES })
+    let size: u64 = meta.with(|m: FileMetaData| -> u64 { (m.row_groups.len() * m.leaves.len() + m.schema.len() + 4) * CHUNK_BYTES }) + WALKED_SHARDS * 128
     // Freed without the lock, as they are large.
     let out: Vec<KeptFooter> = Vec.new_linear<KeptFooter>()
     f.state.with(|mut k: KeptFooters| {
@@ -102,7 +155,7 @@ pub fn Footers.keep(f: Footers, key: str, meta: std.sync.Shared<FileMetaData>) {
         k.turn += 1
         k.bytes += size
         k.places.insert(key.clone(), k.all.len())
-        k.all.push_linear(KeptFooter { key: key.clone(), meta: meta.share(), walked: Map.new(), size: size, used: k.turn })
+        k.all.push_linear(KeptFooter { key: key.clone(), meta: meta.share(), walked: std.sync.Shared.new<WalkedMap>(WalkedMap.new()), size: size, used: k.turn })
     })
     out.drain_with(|move x: KeptFooter| { drop_footer(move x) })
 }

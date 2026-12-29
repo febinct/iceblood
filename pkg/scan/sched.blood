@@ -71,6 +71,11 @@ priv struct Local {
     /// The local file mapped last, likewise. At most one. On macOS a mapping can take over a millisecond.
     priv map: Vec<std.ReadMap>,
     priv map_at: str = "",
+    /// Cached page-cache file id and walked-pages map for the last local file this worker read.
+    priv paged_url: str = "",
+    priv paged_id: u64 = 0,
+    priv walked: Vec<std.sync.Shared<parquet.WalkedMap>>,
+    priv walked_url: str = "",
     /// Decoded footer and layout cached by this worker for [[LocalRange]] jobs. At most one.
     priv meta: Vec<std.sync.Shared<parquet.FileMetaData>>,
     priv meta_layout: Vec<std.sync.Shared<Layout>>,
@@ -157,6 +162,28 @@ priv fn close_file(mut n: Local) needs { std.sys.Fs } {
     n.file_at = ""
     let open: Vec<std.sync.Shared<std.os.Fd>> = std.mem.replace(mut n.file, Vec.new_linear<std.sync.Shared<std.os.Fd>>())
     open.drain_with(|move f: std.sync.Shared<std.os.Fd>| { objstore.release_file(move f) })
+}
+
+priv fn local_paged(mut n: Local, pool: objstore.Pool, url: str, frozen: bool) -> u64 {
+    if !frozen { return 0 }
+    if n.paged_url == url { return n.paged_id }
+    let id: u64 = pool.paged(url, true)
+    n.paged_url = url.clone()
+    n.paged_id = id
+    id
+}
+
+priv fn local_recall_pages(mut n: Local, mut u: Unit, url: str, pool: objstore.Pool) {
+    if n.walked_url != url {
+        let old: Vec<std.sync.Shared<parquet.WalkedMap>> = std.mem.replace(mut n.walked, Vec.new_linear<std.sync.Shared<parquet.WalkedMap>>())
+        old.drain_with(|move wm: std.sync.Shared<parquet.WalkedMap>| { parquet.release_walked_map(move wm) })
+        n.walked_url = ""
+        if pool.walked_map(url) is .Some(wm) {
+            n.walked.push_linear(move wm)
+            n.walked_url = url.clone()
+        }
+    }
+    if n.walked.len() > 0 { recall_pages_in(mut u, n.walked[0]) }
 }
 
 /// Keeps `m`, a mapping of the file at `path`, in place of the one before.
@@ -559,11 +586,12 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
         let mine: Vec<Worker<S>> = []
         for i in 0..plans.len() { mine.push(new_worker<S>(plans[i].spec, sinks[i].fork())) }
         pool.with<()>(k, |mut io: objstore.Loop| {
-            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_layout: Vec.new_linear<std.sync.Shared<Layout>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
+            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), walked: Vec.new_linear<std.sync.Shared<parquet.WalkedMap>>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_layout: Vec.new_linear<std.sync.Shared<Layout>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
             io.begin()
             work(mut mine, shared, mut io, mut net, locks, plans, pool, k)
             pool.crew.wake_all()
-            let Local { file, map, meta, meta_layout, scan_metas: sm, held, held_count: hc, .. } = move net
+            let Local { file, map, walked, meta, meta_layout, scan_metas: sm, held, held_count: hc, .. } = move net
+            walked.drain_with(|move wm: std.sync.Shared<parquet.WalkedMap>| { parquet.release_walked_map(move wm) })
             meta.drain_with(|move m: std.sync.Shared<parquet.FileMetaData>| { std.sync.Shared.release<parquet.FileMetaData>(move m) })
             meta_layout.drain_with(|move l: std.sync.Shared<Layout>| { std.sync.Shared.release<Layout>(move l) })
             release_scan_metas(move sm)
@@ -2687,7 +2715,7 @@ priv fn run_local_range<C, S: Sink<C>>(
         let n: u64 = live_bytes(u, true) + live_bytes(u, false)
         let parts: u64 = parts_of(n, part)
         let cut: Vec<Unit> = if parts > 1 {
-            if f.frozen { recall_pages(mut u, f.url, pool) }
+            if f.frozen { local_recall_pages(mut net, mut u, f.url, pool) }
             if has_pages(u) { split_within(move u, parts, std.u64.MAX) } else { [move u] }
         } else { [move u] }
         for p in move cut {
@@ -2856,8 +2884,8 @@ priv fn run_local_body<C, S: Sink<C>>(
 ) -> Option<Unit> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let r: Unit = move u
     w.stats.early += 1
-    let paged: u64 = pool.paged(plan.files[r.file].url, plan.files[r.file].frozen)
-    if paged != 0 { recall_pages(mut r, plan.files[r.file].url, pool) }
+    let paged: u64 = local_paged(mut net, pool, plan.files[r.file].url, plan.files[r.file].frozen)
+    if paged != 0 { local_recall_pages(mut net, mut r, plan.files[r.file].url, pool) }
     let chunks: Vec<objstore.Range> = []
     for c in 0..r.columns.len() { let _ = want_column(r, c, mut chunks) }
     let at: objstore.ReadPlan = objstore.plan_reads(chunks, 65_536, MOST_READ)
@@ -2883,8 +2911,8 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
         let parts: u64 = cuts_of_few(lock, plan, r)
         if parts > 1 {
             let f: view DataFile = plan.files[r.file]
-            let paged: u64 = pool.paged(f.url, f.frozen)
-            if f.frozen { recall_pages(mut r, f.url, pool) }
+            let paged: u64 = local_paged(mut net, pool, f.url, f.frozen)
+            if f.frozen { local_recall_pages(mut net, mut r, f.url, pool) }
             // Where the rows that count lie together, the pieces would otherwise have all of them or none.
             if has_pages(r) {
                 let few: objstore.ReadPlan = objstore.plan_reads(in_runs(r, plan.spec), 65_536, MOST_READ)
@@ -3036,7 +3064,7 @@ priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pat
     if !read_into(mut raw, net, path, pool, at) { fail .Store { error: .Local { path: path.clone() } } }
     if at.total >= 262_144 && (std.sys.Clock.now() - began) * 3 > at.total * 2 { lock.with(|mut s: State| { s.from_disk = true }) }
     let src = parquet.Source { bytes: raw[0..at.total], verify: always(plan), kept: pool.pages }
-    let paged: u64 = pool.paged(plan.files[u.file].url, plan.files[u.file].frozen)
+    let paged: u64 = local_paged(mut net, pool, plan.files[u.file].url, plan.files[u.file].frozen)
     if paged != 0 { learn_pages(mut u, plan.files[u.file].url, pool, src.bytes, at) }
     let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, at, src, at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()))
     tidy_held_maps(mut w, shared, mut net, net.held.len())
@@ -3068,7 +3096,7 @@ priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, p
         return
     }
     let before_bytes: u64 = w.stats.cursors.bytes_read
-    let paged: u64 = pool.paged(plan.files[r.file].url, plan.files[r.file].frozen)
+    let paged: u64 = local_paged(mut net, pool, plan.files[r.file].url, plan.files[r.file].frozen)
     if paged != 0 && r.orc.len() == 0 && (pool.pages[0].held() > 0 || pool.data.shares_pages()) { learn_pages(mut r, plan.files[r.file].url, pool, data, at) }
     let before_maps: u64 = net.held.len()
     w.kept_maps.clear()

@@ -28,20 +28,29 @@ priv struct Doing {
 /// What is wrong with `c`, if anything. `coming` is what was let in and hasn't landed.
 priv fn fault_in(c: Cache, coming: u64, trimmed: bool) -> str {
     let cap: u64 = c.cap.load(.Acquire)
-    c.state.with(|mut k: Kept| -> str {
-        let (sum, live): (u64, u64) = (0, 0)
-        for i in 0..k.pages.len() {
-            sum += k.pages[i].size
-            if (k.pages[i].size > 0) != (k.pages[i].bytes is .Some(_)) { return "a dropped page has bytes" }
-            if k.pages[i].size == 0 { continue }
-            live += 1
-            if k.places.lookup(k.pages[i].key) != .Some(i) { return "a page can't be found" }
-        }
-        if k.bytes != sum + coming { return "${k.bytes} bytes counted, $sum held and $coming coming" }
-        if k.places.len() != live || k.free.len() + live != k.pages.len() { return "places" }
-        if trimmed && coming == 0 && k.bytes > cap { return "${k.bytes} bytes held over a limit of $cap" }
-        ""
-    })
+    let (sum, shard_bytes): (u64, u64) = (0, 0)
+    for s in 0..SHARDS {
+        let bad: str = c.shards[s].with(|mut k: Shard| -> str {
+            let (s_sum, live): (u64, u64) = (0, 0)
+            for i in 0..k.pages.len() {
+                s_sum += k.pages[i].size
+                if (k.pages[i].size > 0) != (k.pages[i].bytes is .Some(_)) { return "a dropped page has bytes" }
+                if k.pages[i].size == 0 { continue }
+                live += 1
+                if k.places.lookup(k.pages[i].key) != .Some(i) { return "a page can't be found" }
+            }
+            if k.places.len() != live || k.free.len() + live != k.pages.len() { return "places" }
+            sum += s_sum
+            shard_bytes += k.bytes
+            ""
+        })
+        if bad.len() > 0 { return bad }
+    }
+    let held: u64 = c.held_bytes.load(.Acquire)
+    if held != shard_bytes { return "held_bytes $held != shard sum $shard_bytes" }
+    if shard_bytes != sum + coming { return "$shard_bytes bytes counted, $sum held and $coming coming" }
+    if trimmed && coming == 0 && held > cap { return "$held bytes held over a limit of $cap" }
+    ""
 }
 
 /// Runs a sequence on `file`, which no other uses. Returns what went wrong, and whether each step could come.
@@ -127,4 +136,167 @@ test "a large page that is refused doesn't count against one that fits" {
     assert c.take(400) is .Ok(()) && c.take(1) is .Err(1000)
     c.give(1000)
     assert c.take(1000) is .Ok(())
+}
+
+/// Counts how many distinct shards currently hold at least one page.
+priv fn active_shards(c: Cache) -> u64 {
+    let n: u64 = 0
+    for s in 0..SHARDS {
+        if c.shards[s].with(|mut k: Shard| -> bool { k.places.len() > 0 }) { n += 1 }
+    }
+    n
+}
+
+/// Finds a page offset in `file` that hashes to a shard other than `avoid1` and `avoid2`.
+priv fn offset_outside(file: u64, avoid1: u64, avoid2: u64, start: u64) -> u64 {
+    let at: u64 = start
+    loop {
+        let s: u64 = shard_of(Key { file: file, at: at })
+        if s != avoid1 && s != avoid2 { return at }
+        at += 1
+    }
+}
+
+test "a page larger than one segment's share is kept and global sum stays within the limit" {
+    // 32 segments, so one segment's share is 100 bytes; default parts=16 allows 200 bytes (> 100), parts=4 allows 800 bytes.
+    let c = Cache.new(3200)
+    defer c.close()
+    let out: Vec<u8> = []
+    let small: Vec<u8> = Vec.filled<u8>(100, 1)
+    for i in 0..32u64 {
+        let _ = c.find(1, i, 100, mut out)
+        let _ = c.find(1, i, 100, mut out)
+        c.keep(1, i, small)
+    }
+    assert c.held() == 3200 && active_shards(c) >= 8 && fault_in(c, 0, true) == ""
+    // A 200-byte page (2x one segment's share) is accepted at default parts=16 by evicting outdone pages in other shards.
+    let mid: Vec<u8> = Vec.filled<u8>(200, 2)
+    for _ in 0..3 {
+        let _ = c.find(1, 500, 200, mut out)
+        c.keep(1, 500, mid)
+    }
+    assert c.find(1, 500, 200, mut out) == .Here && out == mid
+    assert c.held() <= 3200 && fault_in(c, 0, true) == ""
+    // With parts=4, an 800-byte page (8x one segment's share) is kept while total bytes over all segments stay <= 3200.
+    c.set_parts(4)
+    let big: Vec<u8> = Vec.filled<u8>(800, 3)
+    for _ in 0..3 {
+        let _ = c.find(1, 600, 800, mut out)
+        c.keep(1, 600, big)
+    }
+    assert c.find(1, 600, 800, mut out) == .Here && out == big
+    assert c.held() <= 3200 && fault_in(c, 0, true) == ""
+}
+
+test "zero and small limits behave identically across segments" {
+    let z = Cache.new(0)
+    defer z.close()
+    let out: Vec<u8> = []
+    assert z.find(1, 0, 1, mut out) == .Unknown
+    assert !z.admit(1, 0, 1)
+    z.keep(1, 0, [1])
+    assert z.held() == 0 && fault_in(z, 0, true) == ""
+    let (at0, pins0) = z.pin(1, [0], 4)
+    assert at0.len() == 0 && pins0.len() == 0
+    z.unpin(move pins0)
+
+    // Small limit where cap / SHARDS == 1 byte, default parts=16 allows 2-byte pages and refuses 3-byte pages.
+    let c = Cache.new(32)
+    defer c.close()
+    assert c.find(1, 10, 3, mut out) == .Unknown && !c.admit(1, 10, 3)
+    assert c.find(1, 11, 2, mut out) == .Unknown && c.find(1, 11, 2, mut out) == .Wanted
+    c.keep(1, 11, [4, 5])
+    assert c.held() == 2 && c.find(1, 11, 2, mut out) == .Here && out == [4, 5]
+    // With parts=1, a 16-byte page (16x one segment's share) fits, two fill the cache, and a third cannot exceed 32.
+    c.set_parts(1)
+    c.set_limit(0)
+    c.set_limit(32)
+    let p16: Vec<u8> = Vec.filled<u8>(16, 9)
+    let a: u64 = 1
+    let b: u64 = offset_outside(1, shard_of(Key { file: 1, at: a }), SHARDS, 2)
+    let d: u64 = offset_outside(1, shard_of(Key { file: 1, at: a }), shard_of(Key { file: 1, at: b }), 2)
+    for k in [a, b] {
+        let _ = c.find(1, k, 16, mut out)
+        let _ = c.find(1, k, 16, mut out)
+        c.keep(1, k, p16)
+    }
+    assert c.held() == 32 && fault_in(c, 0, true) == ""
+    // One-shot miss does not evict or push held past 32.
+    assert c.find(1, d, 16, mut out) == .Unknown && !c.admit(1, d, 16)
+    assert c.held() == 32 && fault_in(c, 0, true) == ""
+    c.set_limit(16)
+    assert c.held() <= 16 && fault_in(c, 0, true) == ""
+    c.set_limit(0)
+    assert c.held() == 0 && fault_in(c, 0, true) == ""
+}
+
+test "replacement across segments shares one byte clock" {
+    let c = Cache.new(200)
+    defer c.close()
+    c.set_parts(2)
+    let a: u64 = 1
+    let sa: u64 = shard_of(Key { file: 1, at: a })
+    let b: u64 = offset_outside(1, sa, SHARDS, 2)
+    let sb: u64 = shard_of(Key { file: 1, at: b })
+    let d: u64 = offset_outside(1, sa, sb, 2)
+    let page: Vec<u8> = Vec.filled<u8>(100, 7)
+    let out: Vec<u8> = []
+    for k in [a, b] {
+        let _ = c.find(1, k, 100, mut out)
+        let _ = c.find(1, k, 100, mut out)
+        c.keep(1, k, page)
+    }
+    assert c.held() == 200
+    // Repeated hits in shard `sa` advance the single global byte clock; `b` in shard `sb` becomes idle against it.
+    for _ in 0..20 { assert c.find(1, a, 100, mut out) == .Here }
+    // `d` in a third shard with a short gap outdoes idle `b` in `sb` while active `a` in `sa` stays.
+    assert c.find(1, d, 100, mut out) == .Unknown
+    assert c.find(1, d, 100, mut out) == .Wanted
+    c.keep(1, d, page)
+    assert c.find(1, a, 100, mut out) == .Here
+    assert c.find(1, d, 100, mut out) == .Here
+    assert c.find(1, b, 100, mut out) != .Here
+    assert c.held() == 200 && fault_in(c, 0, true) == ""
+}
+
+test "lent pages across segments stay valid until handed back despite eviction and trim" {
+    let c = Cache.new(1024)
+    defer c.close()
+    c.set_parts(4)
+    let a: u64 = 1
+    let sa: u64 = shard_of(Key { file: 1, at: a })
+    let b: u64 = offset_outside(1, sa, SHARDS, 2)
+    let body_a: Vec<u8> = Vec.filled<u8>(64, 11)
+    let head_a: Vec<u8> = [1, 2, 3, 4]
+    let body_b: Vec<u8> = Vec.filled<u8>(64, 22)
+    let head_b: Vec<u8> = [5, 6, 7, 8]
+    let out: Vec<u8> = []
+    let _ = c.find(1, a, 64, mut out)
+    let _ = c.find(1, a, 64, mut out)
+    c.keep(1, a, body_a, head_a)
+    let _ = c.find(1, b, 64, mut out)
+    let _ = c.find(1, b, 64, mut out)
+    c.keep(1, b, body_b, head_b)
+    assert c.held() == 136 && fault_in(c, 0, true) == ""
+    let hbuf: Vec<u8> = []
+    let (at, pins, hspans) = c.pin_with_heads(1, [a, b], 8, mut hbuf)
+    assert at == [a, b] && pins.len() == 2 && hspans == [(0, 4), (4, 4)] && hbuf == [1, 2, 3, 4, 5, 6, 7, 8]
+    // Pinned pages cannot be checked out while lent.
+    assert c.check_out_with_head(1, a, 64) is .None && c.check_out_with_head(1, b, 64) is .None
+    // Forget one and trim the cache to 0; lent buffers stay valid and unchanged until unpinned.
+    c.forget(1, [a])
+    c.set_limit(0)
+    assert c.held() == 0 && fault_in(c, 0, true) == ""
+    assert pins[0].with(|v: Vec<u8>| -> bool { v == body_a })
+    assert pins[1].with(|v: Vec<u8>| -> bool { v == body_b })
+    c.unpin(move pins)
+    assert c.held() == 0 && fault_in(c, 0, true) == ""
+    // Check-out and hand-back across shards restores the page and accounts bytes accurately.
+    c.set_limit(1024)
+    c.keep(1, a, body_a, head_a)
+    let .Some((mine, hmine)) = c.check_out_with_head(1, a, 64) else { assert false; return }
+    assert mine == body_a && hmine == head_a && c.held() == 0 && fault_in(c, 0, true) == ""
+    c.hand_back(1, a, move mine, move hmine)
+    assert c.held() == 68 && fault_in(c, 0, true) == ""
+    assert c.find(1, a, 64, mut out) == .Here && out == body_a
 }
