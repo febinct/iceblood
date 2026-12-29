@@ -135,16 +135,20 @@ pub fn Worker.spread_known(mut w: Worker, cx: Context, halt: std.sync.Atomic<boo
                 filled = 0
             }
         }
-        if w.spreads[k][0].vals.len() >= KEPT_ELEMENTS || (mid is .Some(_) && s.types[0].is_bytes() && w.spread_rows >= SPREAD_CHECK && w.spreads[k][0].vals.len() >= MAX_PAIRS) {
+        if w.spreads[k][0].vals.len() >= KEPT_ELEMENTS || (mid is .Some(_) && s.types[0].is_bytes() && w.spreads[k][0].vals.len() >= MAX_PAIRS) {
             if filled > 0 {
-                w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, filled, end, mid)
+                w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, filled, end, mid, false)
                 filled = 0
             }
             w.clear_spread(s, k)
             seen.from.clear()
             seen.many.clear()
             last = .None
-            if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+            if mid is .Some(_) {
+                // Passing the pairs on has just checked the budget, but the elements' texts were still in use then.
+                w.spread_rows = std.num.max(w.spread_rows, SPREAD_CHECK)
+                w.maybe_relieve_spread(cx, halt, x.end, end, mid)
+            }
         }
     }
     if filled > 0 && w.error is .None {
@@ -190,7 +194,7 @@ priv fn fill_pair_slice(mut pair: [i64], mut row: [i64], p: i64, from: i64)
 
 /// Passes `count` pairs from `pair` / `row` to downstream instructions.
 @overflow(wrap)
-priv fn Worker.flush_known(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, mut room: PairRoom, mut pair: Vec<i64>, mut row: Vec<i64>, count: u64, end: u64, mid: Option<view MidBatch>) {
+priv fn Worker.flush_known(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, s: Spread, mut room: PairRoom, mut pair: Vec<i64>, mut row: Vec<i64>, count: u64, end: u64, mid: Option<view MidBatch>, relieve: bool = true) {
     if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
     if w.error is .Some(_) { return }
     let (pr, rr): (u64, u64) = (s.pair.to_u64(), s.row.to_u64())
@@ -208,7 +212,7 @@ priv fn Worker.flush_known(mut w: Worker, cx: Context, halt: std.sync.Atomic<boo
     for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
     std.mem.swap<Vec<i64>>(mut room.near, mut w.near)
     std.mem.swap<Stretches>(mut room.stretches, mut w.stretches)
-    if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+    if relieve && mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
 }
 
 /// Passes `full` consecutive `BATCH`-sized chunks for one outer row `p`, swapping `x.live` once across all chunks.
@@ -252,7 +256,11 @@ priv fn Worker.stream_known_split(mut w: Worker, cx: Context, halt: std.sync.Ato
     w.clear_spread(s, k)
     seen.from.clear()
     seen.many.clear()
-    if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+    if mid is .Some(_) {
+        // Passing the pairs on has just checked the budget, but the elements' texts were still in use then.
+        w.spread_rows = std.num.max(w.spread_rows, SPREAD_CHECK)
+        w.maybe_relieve_spread(cx, halt, x.end, end, mid)
+    }
     w.stream_known_split_range(cx, halt, b, names, x, s, k, by, id, i, first_many, std.u64.MAX, first_pos, mut room, mut pair, mut row, end, mid)
 }
 
@@ -262,7 +270,11 @@ priv fn Worker.stream_known_list(mut w: Worker, cx: Context, halt: std.sync.Atom
     w.clear_spread(s, k)
     seen.from.clear()
     seen.many.clear()
-    if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+    if mid is .Some(_) {
+        // Passing the pairs on has just checked the budget, but the elements' texts were still in use then.
+        w.spread_rows = std.num.max(w.spread_rows, SPREAD_CHECK)
+        w.maybe_relieve_spread(cx, halt, x.end, end, mid)
+    }
     w.stream_known_list_range(cx, halt, b, names, x, s, k, mut room, mut pair, mut row, i, 0, total, 4, end, mid)
 }
 
@@ -277,9 +289,10 @@ priv fn Worker.stream_known_list_range(mut w: Worker, cx: Context, halt: std.syn
         w.spread_list_slice(cx, names, s, k, 0, i, mut off, take)
         if s.place { for e in 0..take { w.spreads[k][1].add_one(.Some((done + e).to_i64() + 1)) } }
         fill_pair_slice(mut pair.slice_mut(0, take), mut row.slice_mut(0, take), i.to_i64(), 0)
-        w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, take, end, mid)
+        let had: u64 = w.spread_rows
+        w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, take, end, mid, false)
         w.clear_spread(s, k)
-        if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+        w.relieve_after_clear(cx, halt, x.end, end, mid, had)
         done += take
     }
 }
@@ -296,9 +309,10 @@ priv fn Worker.stream_known_split_range(mut w: Worker, cx: Context, halt: std.sy
         if got == 0 { break }
         if s.place { for e in 0..got { w.spreads[k][1].add_one(.Some((done + e).to_i64() + 1)) } }
         fill_pair_slice(mut pair.slice_mut(0, got), mut row.slice_mut(0, got), i.to_i64(), 0)
-        w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, got, end, mid)
+        let had: u64 = w.spread_rows
+        w.flush_known(cx, halt, b, names, x, s, mut room, mut pair, mut row, got, end, mid, false)
         w.clear_spread(s, k)
-        if mid is .Some(_) { w.maybe_relieve_spread(cx, halt, x.end, end, mid) }
+        w.relieve_after_clear(cx, halt, x.end, end, mid, had)
         done += got
     }
 }

@@ -109,9 +109,9 @@ with tempfile.TemporaryDirectory(prefix="iceblood-spilled-lists-") as d:
             FROM range({max(3, min(ROWS, 8))}) r(i)
         ) TO '{d}/nested.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)
     """)
-    # Two-list table (~3,000 rows x ~80 elements on release, scaled when ROWS < 8) so side-by-side SELECT unnest(xs), unnest(ss)
-    # exceeds aside_cap at both --memory 8 and --memory 32 and exercises slice_list_tree + take_slots_names with an unused list.
-    pair_rows = 3000 if ROWS >= 8 else 300
+    # Two-list table (~3,500 rows x ~80 elements on release, scaled when ROWS < 8) so side-by-side SELECT unnest(xs), unnest(ss)
+    # exceeds aside_cap at both --memory 8 and --memory 32 even with one list unread, exercising slice_list_tree + take_slots_names.
+    pair_rows = 3500 if ROWS >= 8 else 300
     c.execute(f"""
         COPY (
             SELECT
@@ -500,18 +500,20 @@ with tempfile.TemporaryDirectory(prefix="iceblood-spilled-lists-") as d:
                 if p_bytes > 0 and w_bytes > p_bytes:
                     mid_batch += 1
 
-    # Two lists of one table unnested side by side in SELECT, one unused, with and without a join below, at --memory 8 and 32.
+    # Two lists of one table unnested side by side in SELECT, one unused, with and without a join below, at --memory 2, 8, 32, and unbounded.
     side_by_side = [
         ("unused_xs_plain", f"SELECT t.v2, count(*) FROM (SELECT t.*, unnest(t.xs) v, unnest(t.ss) v2 FROM {PAIR} t) t GROUP BY t.v2"),
         ("unused_xs_join",  f"SELECT t.v2, count(*) FROM (SELECT t.*, unnest(t.xs) v, unnest(t.ss) v2 FROM (SELECT a.* FROM {PAIR} a JOIN {PAIR} b ON a.id = b.id WHERE b.g < 6) t) t GROUP BY t.v2"),
         ("unused_ss_plain", f"SELECT t.v, count(*) FROM (SELECT t.*, unnest(t.xs) v, unnest(t.ss) v2 FROM {PAIR} t) t GROUP BY t.v"),
         ("unused_ss_join",  f"SELECT t.v, count(*) FROM (SELECT t.*, unnest(t.xs) v, unnest(t.ss) v2 FROM (SELECT a.* FROM {PAIR} a JOIN {PAIR} b ON a.id = b.id WHERE b.g < 6) t) t GROUP BY t.v"),
+        ("unused_ss_rows",  f"SELECT t.id, t.v FROM (SELECT t.*, unnest(t.xs) v, unnest(t.ss) v2 FROM {PAIR} t) t WHERE t.id < 40"),
     ]
     for label, q in side_by_side:
         want = sorted([[norm(v) for v in x] for x in c.execute(q).fetchall()])
-        for mem in (8, 32):
+        for mem in (2, 8, 32, 0):
             w = C([2, 4])
-            r = run_ib(["--memory", str(mem), "--workers", str(w)], q)
+            flags = ["--workers", str(w)] if mem == 0 else ["--memory", str(mem), "--workers", str(w)]
+            r = run_ib(flags, q)
             got = sorted(read_csv_rows(r.stdout))
             if r.returncode != 0 or got != want:
                 bad += 1

@@ -423,3 +423,66 @@ test "halt stops a long UNNEST mid-batch" {
         cx.close()
     }
 }
+
+test "spread_known reclaims distinct split and list texts mid-batch under memory limit" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rows: u64 = 45
+        let each: u64 = 5_000
+        let pad: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        // 225,000 distinct ~90-byte texts (~20 MB raw, ~30 MB in StrTable), grouped by md5 under an 8 MB limit.
+        // Every 14 rows (70,000 >= MAX_PAIRS) clears and relieves mid-batch, leaving only a 3-row tail (< 4 MB).
+        let csv_tbl: parquet.StrTable = parquet.StrTable.new()
+        let csv_ids: Vec<i64> = []
+        csv_ids.reserve(rows)
+        for r in 0..rows {
+            let parts: Vec<str> = ["${pad}_${r}_${e}" for e in 0..each]
+            csv_ids.push(csv_tbl.intern(std.bytes.of_str(std.text.join(parts, ","))).to_i64())
+        }
+        for as_list in [false, true] {
+            let cx: Context = Context.new(1)
+            cx.shapes.push(list_text_shape())
+            let dict_id: u64 = cx.dicts.len()
+            cx.dicts.push(csv_tbl.clone())
+            let t: u64 = cx.add(Rows { n: rows, cols: [Col { typ: .Text, vals: csv_ids.clone(), dict: dict_id }] }, [1])
+            cx.limit_memory(8_000_000, "/spill")
+            let split: Ex = Ex.call2(.Call(.Word(.SplitAll)), .Nested(0), Ex.col(1, .Text), Ex.text(","))
+            let steps: Vec<Step> = if as_list {
+                [
+                    .Compute { items: [(2, split)] },
+                    .Unnest { lists: [Ex.col(2, .Nested(0))], ids: [3], types: [.Text], place: false, keep: false },
+                    .Compute { items: [(4, Ex.call1(.Call(.Word(.Md5)), .Text, Ex.col(3, .Text)))] },
+                ]
+            } else {
+                [
+                    .Unnest { lists: [split], ids: [3], types: [.Text], place: false, keep: false },
+                    .Compute { items: [(4, Ex.call1(.Call(.Word(.Md5)), .Text, Ex.col(3, .Text)))] },
+                ]
+            }
+            let n_steps: u64 = steps.len()
+            let p: Prog = compile(mut cx, Pipeline {
+                source: .Table { table: t },
+                steps: move steps,
+                finish: .Aggregate { keys: [4], aggs: [Agg { id: 5, kind: .Count, arg: [] }], sets: [], grouping: [] },
+            }, 0, n_steps)?
+            assert p.spreads.len() == 1
+            let into: u64 = p.spreads[0].into[0]
+            let rows_reg: u64 = p.rows.to_u64()
+            let stop: u64 = p.ins.len()
+            cx.progs = [move p]
+            let sets: DistinctSets = DistinctSets.new(cx, [0])
+            let w: Worker = Worker.new(cx, 0)
+            w.regs[rows_reg].reset()
+            for r in 0..rows { w.regs[rows_reg].vals[r] = r.to_i64() }
+            let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+            let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+            let tight: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+            let mid = MidBatch { tight: tight, sets: .Some(sets), outlet: .None, goal: .None, spill: .None }
+            let _ = w.exec(cx, halt, none, [], 0, stop, rows, .None, .Some(mid))
+            assert w.error is .None
+            // Spread output dictionary must have been dropped mid-batch once clear_spread unpinned it, not left holding all ~18 MB.
+            assert w.own[into].size() < 8_000_000
+            DistinctSets.close(move sets)
+            cx.close()
+        }
+    }
+}
