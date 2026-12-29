@@ -6,10 +6,10 @@ trap 'git worktree remove --force "$tree"' EXIT
 git worktree add -q --detach "$tree" HEAD
 for f in $(git diff --name-only --diff-filter=d HEAD; git ls-files -o --exclude-standard pkg); do mkdir -p "$tree/$(dirname $f)"; cp $f "$tree/$f"; done
 cd "$tree"
-sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOCAL_TEXTS: u64 = \).*/\132/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/' pkg/exec/worker.blood
+sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOCAL_TEXTS: u64 = \).*/\132/; s/^\(priv const MIN_LOCAL_TEXTS: u64 = \).*/\116/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/' pkg/exec/worker.blood
 sed -i 's/^\(priv const LEAST_COUNTED_ROWS: u64 = \).*/\1100/' pkg/engine/sets_counted.blood
 sed -i 's/^\(priv const LEFT_APART: u64 = \).*/\1200/' pkg/exec/pieces.blood
-sed -i 's/^\(priv const RECENT_KEYS: u64 = \).*/\132/' pkg/exec/groups.blood
+sed -i 's/^\(priv const RECENT_KEYS: u64 = \).*/\132/; s/^\(priv const TAIL_BITS: u64 = \).*/\14/; s/^\(priv const DENSE_TRIED: u64 = \).*/\164/' pkg/exec/groups.blood
 sed -i 's/^\(priv const SPLIT_GROUPS: u64 = \).*/\164/; s/^\(priv const PIECE_GROUPS: u64 = \).*/\164/; s/^\(priv const COPIED: u64 = \).*/\1128/' pkg/exec/merge.blood
 sed -i 's/^\(priv const SPLIT_PAIRS: u64 = \).*/\164/' pkg/exec/merge.blood
 sed -i 's/^\(priv const WINNER_ROWS: u64 = \).*/\164/' pkg/exec/winners.blood
