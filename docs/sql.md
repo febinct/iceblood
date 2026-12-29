@@ -10,7 +10,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 |---|---|
 | [Queries](queries.md) | `SELECT`, `FROM`, `WITH`, `VALUES`, `TABLE`, `PIVOT`, `UNPIVOT` |
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
-| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] TEMP SEQUENCE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP [SECURE] VIEW` |
+| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] TEMP SEQUENCE`, `PREPARE`, `EXECUTE`, `EXECUTE IMMEDIATE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP [SECURE] VIEW` |
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] [SECURE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE [OR REPLACE] TRIGGER`, `DROP TRIGGER`, `CREATE [OR REPLACE] SEQUENCE`, `ALTER SEQUENCE .. OWNED BY`, `DROP SEQUENCE`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
@@ -94,6 +94,22 @@ EXECUTE recent(region := 'eu');
 `SET GLOBAL` sets the value that `RESET` goes back to, and `RESET GLOBAL` removes it. `RESET` of `default_order`, `default_null_order`, `default_collation`, and `immediate_transaction_mode` goes back to the default instead, as in DuckDB. Both affect only this session. `threads`, `memory_limit`, `temp_directory`, `schema`, `search_path`, and the lockdown options have one value for both.
 
 Options about DuckDB's progress bar, caches, extensions, file format, and choice of operators are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW` returns one for `timezone`, `memory_limit`, `search_path`, `temp_directory`, `default_null_order`, the six lockdown options, and the logging and profiling options. `SHOW` followed by any other name describes a table. All other options are errors.
+
+## Dynamic SQL
+
+Spark's `IDENTIFIER(expr)` and `EXECUTE IMMEDIATE` are supported; DuckDB lacks both.
+
+```sql
+SET VARIABLE tbl = 'sales.orders';
+INSERT INTO IDENTIFIER(getvariable('tbl')) VALUES (1, 100);
+MERGE INTO IDENTIFIER($tbl || '_stage') t USING IDENTIFIER($tbl) s ON t.id = s.id WHEN MATCHED THEN DELETE;
+
+EXECUTE IMMEDIATE 'INSERT INTO sales.orders VALUES (?, ?)' USING 2, 200;
+EXECUTE IMMEDIATE 'SELECT * FROM sales.orders WHERE id = $id' USING 2 AS id;
+```
+
+- **`IDENTIFIER(expr)`**: accepted where a statement names a target table, view, or schema (`INSERT INTO`, `UPDATE`, `DELETE FROM`, `MERGE INTO`, `TRUNCATE`, `CREATE TABLE`/`VIEW`/`SCHEMA`, `DROP TABLE`/`VIEW`/`SCHEMA`, `ALTER TABLE`/`VIEW`, `COMMENT ON TABLE`/`VIEW`). In `FROM`, `JOIN`, and `USING`, it is rewritten to `query_table(expr)`. `expr` must be a constant non-null, non-empty text expression (literals, variables, scalar functions, or `PREPARE` parameters filled at `EXECUTE`; no columns, subqueries, random functions, or bare protocol `?` parameters). The string is parsed strictly as a dotted identifier, each part optionally double-quoted; trailing tokens or SQL are errors. `identifier` stays usable as an ordinary table, column, or function name (`INSERT INTO identifier (a, b) ...` and `CREATE TABLE identifier (a INT)` keep their meaning unless the parenthesized expression is unambiguously non-name). Not allowed as a target in stored bodies (triggers).
+- **`EXECUTE IMMEDIATE expr [USING value [AS name], ...]`**: evaluates `expr` (constant text as above) and runs the single statement it holds, binding constant `USING` values to `?`, `$1`, or (with `AS name`) `$name`. `INTO` is not supported. `BEGIN`, `COMMIT`, `ROLLBACK`, nested `EXECUTE IMMEDIATE`, and server-refused catalog statements (`ATTACH`, `USE`, `CREATE SECRET`) are refused inside. Prepared statements named `immediate` (`EXECUTE immediate`, `EXECUTE immediate(1)`) keep working. Servers treat `EXECUTE IMMEDIATE` as a mutating statement regardless of its inner text, so it requires a writable server and the `query:mutate` scope.
 
 ## Names
 

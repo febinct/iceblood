@@ -189,6 +189,7 @@ sql-compare/outer.py 1 200
 syntax/queries.py 1 400
 syntax/samples.py
 syntax/session.py
+syntax/dynamic.py 1 20
 syntax/lambda_syntax.py
 syntax/macro_names.py 1 40
 syntax/expressions.py

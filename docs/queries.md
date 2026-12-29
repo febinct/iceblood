@@ -522,7 +522,7 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 | Results of statements | `FROM (DESCRIBE orders)`, `FROM (SUMMARIZE orders)`, `FROM (SHOW TABLES)` |
 | The same row n times | `FROM repeat('a', 3)`, `FROM repeat_row(1, 'a', num_rows = 3)` |
 | Generated rows | `FROM range(10)`, `FROM generate_series(DATE '2026-01-01', DATE '2026-12-31', INTERVAL 1 MONTH)` |
-| Names in variables | `FROM query_table('orders')`, `FROM query_table(['a', 'b'])`, `FROM query('SELECT 42')` |
+| Names in variables | `FROM query_table('orders')`, `FROM IDENTIFIER($tbl)`, `FROM query_table(['a', 'b'])`, `FROM query('SELECT 42')` (Spark's `IDENTIFIER(...)` is also accepted on DML/DDL targets; DuckDB lacks it) |
 
 `rowid` numbers the rows of a table within a snapshot, starting at 0. Range predicates on it prune data files and row groups.
 
