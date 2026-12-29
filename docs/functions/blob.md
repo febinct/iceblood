@@ -155,7 +155,7 @@ SELECT from_big_endian_64('\x00\x00\x00\x00\x00\x00\x01\x00'::BLOB);  -- 256
 
 `hash(value ANY, ...) → UBIGINT`
 
-64-bit non-cryptographic hash of one or more values, with DuckDB's algorithm. `NULL` has a hash too. Lists, structs, maps and intervals can't be hashed.
+64-bit non-cryptographic hash of one or more values, with DuckDB's algorithm. `NULL` has a hash too. `GEOMETRY` values hash by their WKB bytes (`hash(st_aswkb(g))`). `GEOGRAPHY` and `VARIANT` cannot be hashed.
 
 ```sql
 SELECT hash('iceberg');              -- 1848623412944448061

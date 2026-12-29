@@ -373,7 +373,7 @@ priv fn put_decimal(v: i64, scale: u32, mut out: Vec<u8>) -> bool {
 }
 
 /// Adds a value that isn't nested: `w`, or `s` if it is text or bytes.
-priv fn put_json_single(t: Type, w: Wide, s: [u8], mut out: Vec<u8>) {
+priv fn put_json_single(t: Type, w: Wide, s: [u8], mut out: Vec<u8>, clocks: Option<zone.Zone> = .None) {
     match t {
         .Null | .Nested(_) => { out.push_bytes("null") }
         .Bool => { out.push_bytes(if w.lo != 0 { "true" } else { "false" }) }
@@ -384,8 +384,15 @@ priv fn put_json_single(t: Type, w: Wide, s: [u8], mut out: Vec<u8>) {
         .Json => json.put_value(s, json.whole(s), mut out),
         .Text => json.put_text(s, mut out),
         .Blob | .Uuid => json.put_text(std.bytes.of_str(show_bytes(t, s)), mut out),
+        .TimestampTz | .TimestampTzNs => {
+            out.push('"')
+            if clocks is .Some(z) { out.push_bytes(std.bytes.of_str(show_moment_in(z, t, w.lo.to_i64()))) }
+            else if t == .TimestampTz { push_shown(t, w.lo.to_i64(), mut out) }
+            else { out.push_bytes(std.bytes.of_str(show_wide(t, w))) }
+            out.push('"')
+        }
         // They have nothing to escape.
-        .Date | .Time | .Timestamp | .TimestampTz => {
+        .Date | .Time | .Timestamp => {
             out.push('"')
             push_shown(t, w.lo.to_i64(), mut out)
             out.push('"')
@@ -395,12 +402,12 @@ priv fn put_json_single(t: Type, w: Wide, s: [u8], mut out: Vec<u8>) {
 }
 
 /// Adds part `i` of a nested value at `at`.
-priv fn put_json_part(parts: [tabular.Part], i: u64, b: [u8], mut at: u64, mut out: Vec<u8>) {
+priv fn put_json_part(parts: [tabular.Part], i: u64, b: [u8], mut at: u64, mut out: Vec<u8>, clocks: Option<zone.Zone> = .None) {
     at += 1
-    if b[at - 1] == 0 { out.push_bytes("null") } else { put_json_body(parts, i, b, mut at, mut out) }
+    if b[at - 1] == 0 { out.push_bytes("null") } else { put_json_body(parts, i, b, mut at, mut out, clocks) }
 }
 
-priv fn put_json_body(parts: [tabular.Part], i: u64, b: [u8], mut at: u64, mut out: Vec<u8>) {
+priv fn put_json_body(parts: [tabular.Part], i: u64, b: [u8], mut at: u64, mut out: Vec<u8>, clocks: Option<zone.Zone> = .None) {
     match parts[i].form {
         .Value => {
             let from: u64 = at
@@ -412,15 +419,15 @@ priv fn put_json_body(parts: [tabular.Part], i: u64, b: [u8], mut at: u64, mut o
                 if k is .Vast | .Bignum { out.push_bytes(std.bytes.of_str(s)) } else { json.put_text(std.bytes.of_str(s), mut out) }
             }
             else if kind.is_rich() { put_json_rich(kind, b[from + 4..at], true, mut out) }
-            else if kind.is_bytes() { put_json_single(type_of(kind) ?? .Null, Wide.of(0), b[from + 4..at], mut out) }
-            else { put_json_single(type_of(kind) ?? .Null, stored_at(kind, b, from), "", mut out) }
+            else if kind.is_bytes() { put_json_single(type_of(kind) ?? .Null, Wide.of(0), b[from + 4..at], mut out, clocks) }
+            else { put_json_single(type_of(kind) ?? .Null, stored_at(kind, b, from), "", mut out, clocks) }
         }
         .Struct if tabular.is_tuple(parts, i) => {
             out.push('[')
             let (k, end, nth): (u64, u64, u64) = (i + 1, tabular.part_end(parts, i), 0)
             while k < end {
                 if nth > 0 { out.push(',') }
-                put_json_part(parts, k, b, mut at, mut out)
+                put_json_part(parts, k, b, mut at, mut out, clocks)
                 k = tabular.part_after(parts, k)
                 nth += 1
             }
@@ -436,7 +443,7 @@ priv fn put_json_body(parts: [tabular.Part], i: u64, b: [u8], mut at: u64, mut o
                 } else {
                     json.put_text(std.bytes.of_str(parts[k].name), mut out)
                     out.push(':')
-                    put_json_part(parts, k, b, mut at, mut out)
+                    put_json_part(parts, k, b, mut at, mut out, clocks)
                 }
                 k = tabular.part_after(parts, k)
                 nth += 1
@@ -450,7 +457,7 @@ priv fn put_json_body(parts: [tabular.Part], i: u64, b: [u8], mut at: u64, mut o
                 if nth > 0 { out.push(',') }
                 json.put_text(std.bytes.of_str(parts[k].name), mut out)
                 out.push(':')
-                put_json_part(parts, k, b, mut at, mut out)
+                put_json_part(parts, k, b, mut at, mut out, clocks)
                 k = tabular.part_after(parts, k)
                 nth += 1
             }
@@ -463,7 +470,7 @@ priv fn put_json_body(parts: [tabular.Part], i: u64, b: [u8], mut at: u64, mut o
             out.push('[')
             for k in 0..n {
                 if k > 0 { out.push(',') }
-                put_json_part(parts, elem, b, mut at, mut out)
+                put_json_part(parts, elem, b, mut at, mut out, clocks)
             }
             out.push(']')
         }
@@ -479,11 +486,11 @@ priv fn put_json_body(parts: [tabular.Part], i: u64, b: [u8], mut at: u64, mut o
                 skip_part(parts, key_part, b, mut at)
                 if parts[key_part].form == .Value && parts[key_part].typ is .Text | .Json { json.put_text(b[from + 4..at], mut out) } else {
                     let key: Vec<u8> = []
-                    show_body(parts, key_part, b, true, mut from, mut key)
+                    show_body(parts, key_part, b, true, mut from, mut key, clocks)
                     json.put_text(if parts[key_part].form == .Value { unquoted(key) } else { move key }, mut out)
                 }
                 out.push(':')
-                put_json_part(parts, val_part, b, mut at, mut out)
+                put_json_part(parts, val_part, b, mut at, mut out, clocks)
             }
             out.push('}')
         }
@@ -504,12 +511,17 @@ priv fn put_json_rich(t: tabular.Type, b: [u8], inside: bool, mut out: Vec<u8>) 
 }
 
 /// Adds a value of type `t`, which is made of `parts` if it is nested.
-pub fn put_json_any(t: Type, parts: [tabular.Part], w: Wide, s: [u8], mut out: Vec<u8>) {
-    if parts.len() == 0 { put_json_single(t, w, s, mut out) }
+pub fn put_json_any(t: Type, parts: [tabular.Part], w: Wide, s: [u8], mut out: Vec<u8>) { put_json_any_with(.None, t, parts, w, s, mut out) }
+
+/// [[put_json_any]] with `TIMESTAMPTZ` values shown in `clocks`.
+pub fn put_json_any_in(clocks: Option<zone.Zone>, t: Type, parts: [tabular.Part], w: Wide, s: [u8], mut out: Vec<u8>) { put_json_any_with(clocks, t, parts, w, s, mut out) }
+
+priv fn put_json_any_with(clocks: Option<zone.Zone>, t: Type, parts: [tabular.Part], w: Wide, s: [u8], mut out: Vec<u8>) {
+    if parts.len() == 0 { put_json_single(t, w, s, mut out, clocks) }
     else if parts.len() == 1 && parts[0].form == .Value { put_json_rich(parts[0].typ, s, false, mut out) }
     else {
         let at: u64 = 0
-        put_json_body(parts, 0, s, mut at, mut out)
+        put_json_body(parts, 0, s, mut at, mut out, clocks)
     }
 }
 

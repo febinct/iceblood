@@ -57,10 +57,10 @@ priv fn is_json_call(name: str) -> bool {
 }
 
 /// `x` as an argument that is JSON, or text that may be.
-priv fn json_arg(b: Binder, c: sql.Call, x: exec.Ex) -> exec.Ex fails { exec.Error } {
+priv fn json_arg(mut b: Binder, c: sql.Call, x: exec.Ex) -> exec.Ex fails { exec.Error } {
     if x.typ is .Text | .Json { return x.clone() }
     if x.typ == .Null { return exec.Ex.null(.Json) }
-    if x.typ is .Nested(_) { return json_made(x, 0)? }
+    if x.typ is .Nested(_) { return json_made(enums_as_text(mut b, x)?, 0)? }
     fail at_error(c.at, "${c.name} needs JSON, not a ${type_text(b, x.typ)}")
 }
 
@@ -88,7 +88,7 @@ priv fn json_call(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fai
         "json_keys" => looked_up(mut b, c, .Keys, texts, args, 1)?,
         "json" => {
             takes_args(c, n, 1, 1)?
-            json_op(.At, .Json, [json_arg(b, c, args[0])?, exec.Ex.text("$$")])
+            json_op(.At, .Json, [json_arg(mut b, c, args[0])?, exec.Ex.text("$$")])
         }
         "json_valid" | "json_structure" | "json_pretty" | "json_normalize" | "json_strip_nulls" => {
             takes_args(c, n, 1, 1)?
@@ -99,21 +99,21 @@ priv fn json_call(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fai
                 "json_normalize" => (.Sorted, .Text),
                 _ => (.Present, .Json),
             }
-            json_op(f, t, [json_arg(b, c, args[0])?])
+            json_op(f, t, [json_arg(mut b, c, args[0])?])
         }
         "json_contains" => {
             takes_args(c, n, 2, 2)?
-            json_op(.Holds, .Bool, [json_arg(b, c, args[0])?, json_arg(b, c, args[1])?])
+            json_op(.Holds, .Bool, [json_arg(mut b, c, args[0])?, json_arg(mut b, c, args[1])?])
         }
         "json_merge_patch" | "json_deep_merge" => {
             takes_args(c, n, 2, 1000)?
-            let out: exec.Ex = json_arg(b, c, args[0])?
-            for x in args[1..] { out = call_of(.Json(if c.name == "json_merge_patch" { .Patch } else { .Deep }), .Json, [move out, json_arg(b, c, x)?]) }
+            let out: exec.Ex = json_arg(mut b, c, args[0])?
+            for x in args[1..] { out = call_of(.Json(if c.name == "json_merge_patch" { .Patch } else { .Deep }), .Json, [move out, json_arg(mut b, c, x)?]) }
             out
         }
         "json_merge_patch_diff" => {
             takes_args(c, n, 2, 2)?
-            call_of(.Json(.Diff), .Json, [json_arg(b, c, args[0])?, json_arg(b, c, args[1])?])
+            call_of(.Json(.Diff), .Json, [json_arg(mut b, c, args[0])?, json_arg(mut b, c, args[1])?])
         }
         "json_set" | "json_insert" | "json_replace" | "json_remove" => {
             let gone: bool = c.name == "json_remove"
@@ -124,14 +124,14 @@ priv fn json_call(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fai
                 let p: json.Path = json.change_path(std.bytes.of_str(path.s)) catch { e => fail at_error(c.at, "JSON path error near '${e.near}'") }
                 if p.wild { fail at_error(c.at, "JSON path wildcards are not supported in JSON modification functions") }
             }
-            let all: Vec<exec.Ex> = [json_arg(b, c, args[0])?, move path]
+            let all: Vec<exec.Ex> = [json_arg(mut b, c, args[0])?, move path]
             // The value goes in as it is, so it is checked before.
-            if !gone { all.push(as_json(json_arg(b, c, args[2])?)?) }
+            if !gone { all.push(as_json(json_arg(mut b, c, args[2])?)?) }
             json_op(match c.name { "json_set" => .Set, "json_insert" => .Insert, "json_replace" => .Replace, _ => .Remove }, .Json, all)
         }
         "to_json" | "json_quote" => {
             takes_args(c, n, 1, 1)?
-            if args[0].typ == .Null { exec.Ex.null(.Json) } else { json_made(args[0], 0)? }
+            if args[0].typ == .Null { exec.Ex.null(.Json) } else { json_made(enums_as_text(mut b, args[0])?, 0)? }
         }
         "array_to_json" | "row_to_json" => {
             takes_args(c, n, 1, 1)?
@@ -139,21 +139,25 @@ priv fn json_call(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fai
             let want: tabular.Form = if c.name == "array_to_json" { .List } else { .Struct }
             let ok: bool = if args[0].typ is .Nested(k) { b.shapes[k.to_u64()][0].form == want } else { false }
             if !ok { fail at_error(c.at, "${c.name} takes a ${if want == .List { "list" } else { "struct" }}, not a ${type_text(b, args[0].typ)}") }
-            json_made(args[0], 0)?
+            json_made(enums_as_text(mut b, args[0])?, 0)?
         }
         "json_array" => {
             if n == 0 { return exec.Ex.word(.Json, "[]") }
-            exec.Ex { op: .Call(.Json(.Make)), typ: .Json, args: [json_value(if x.typ is .Enum(_) { enum_text(b, x) } else { x.clone() })? for x in args], v: 1 }
+            let made: Vec<exec.Ex> = []
+            for x in args { made.push(json_value(enums_as_text(mut b, x)?)?) }
+            exec.Ex { op: .Call(.Json(.Make)), typ: .Json, args: move made, v: 1 }
         }
         "json_object" => {
             if n == 0 { return exec.Ex.word(.Json, "{}") }
             if n % 2 == 1 { fail at_error(c.at, "json_object takes keys and values in turn, so an even number of arguments") }
             for i in 0..n / 2 { if !(args[i * 2].typ is .Text | .Null) { fail at_error(c.at, "json_object takes text as keys, not a ${type_text(b, args[i * 2].typ)}") } }
-            exec.Ex { op: .Call(.Json(.Make)), typ: .Json, args: [json_value(if x.typ is .Enum(_) { enum_text(b, x) } else { x.clone() })? for x in args], v: 2 }
+            let made: Vec<exec.Ex> = []
+            for x in args { made.push(json_value(enums_as_text(mut b, x)?)?) }
+            exec.Ex { op: .Call(.Json(.Make)), typ: .Json, args: move made, v: 2 }
         }
         "from_json" | "json_transform" | "from_json_strict" | "json_transform_strict" => {
             takes_args(c, n, 2, 2)?
-            let x: exec.Ex = json_arg(b, c, args[0])?
+            let x: exec.Ex = json_arg(mut b, c, args[0])?
             if args[1].op == .Null { return exec.Ex.null(.Null) }
             if args[1].op != .Const || !(args[1].typ is .Text | .Json) { fail at_error(c.at, "${c.name} takes a structure that is constant and JSON") }
             let said: [u8] = std.bytes.of_str(args[1].s)
@@ -171,7 +175,7 @@ priv fn json_call(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fai
         "iceblood_json_entry" if n == 2 && args[0].typ is .Text | .Null => exec.Ex { op: .Call(.Json(.Make)), typ: .Text, args: args.clone(), v: 3 },
         name if name == EACH || name == TREE => {
             takes_args(c, n, 1, 2)?
-            let all: Vec<exec.Ex> = [json_arg(b, c, args[0])?]
+            let all: Vec<exec.Ex> = [json_arg(mut b, c, args[0])?]
             if n == 2 {
                 all.push(path_arg(b, c, args[1])?)
                 if all[1].typ != .Text { fail at_error(c.at, "json_each and json_tree take their path as text") }
@@ -199,7 +203,7 @@ priv fn path_arg(b: Binder, c: sql.Call, x: exec.Ex) -> exec.Ex fails { exec.Err
 /// `f`, which gives a `t`, of what is at a path in JSON. A list of paths, or a path with a wildcard, gives a list.
 priv fn looked_up(mut b: Binder, c: sql.Call, f: exec.JsonOp, t: exec.Type, args: Vec<exec.Ex>, least: u64) -> exec.Ex fails { exec.Error } {
     takes_args(c, args.len(), least, 2)?
-    let x: exec.Ex = json_arg(b, c, args[0])?
+    let x: exec.Ex = json_arg(mut b, c, args[0])?
     if args.len() == 1 { return json_op(f, t, [move x]) }
     if args[1].typ is .Nested(k) {
         // Only the names of what is looked up differ, so each is a call of its own.
