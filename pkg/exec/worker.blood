@@ -42,6 +42,8 @@ pub struct Part {
     priv safe: bool = false,
     /// For each key column, values that none is below and none above, if a worker looked while the keys were in the cache.
     priv ends: Vec<Option<(i64, i64)>> = [],
+    /// Bitmask of double key columns in this part that contain -0.0.
+    priv active: u64 = 0,
 }
 
 /// Room for one join that repeats rows.
@@ -398,8 +400,8 @@ pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Work
         w.rooms[k].hit = Vec.filled<i64>(BATCH, 0)
     }
     w.groups.slides = true
-    w.groups.rising = w.groups.nk > 0 && (w.groups.reals == 0 || w.groups.nk == 1)
-    w.groups.serial = w.groups.nk == 1 && w.groups.reals == 0
+    w.groups.rising = w.groups.nk > 0
+    w.groups.serial = w.groups.nk == 1
     w.groups.slide_bits = SLIDE_BITS
     if p.sink is .Touch {
         let j: view JoinRun = p.joins[p.joins.len() - 1]
@@ -1245,6 +1247,25 @@ pub fn Reg.fill_nulls(mut r: Reg, a: Reg, n: u64) {
 }
 
 @overflow(wrap)
+priv fn in_set_real(vals: [i64], xs: [i64], n: u64, mut out: [i64]) requires n <= vals.len() && n <= out.len() {
+    if xs.len() <= 8 {
+        std.slice.fill<i64>(mut out, 0)
+        for v in xs { for i in 0..n { out[i] = out[i] | (if norm_zero(vals[i]) == v { 1i64 } else { 0i64 }) } }
+        return
+    }
+    for i in 0..n {
+        let v: i64 = norm_zero(vals[i])
+        let lo: u64 = 0
+        let hi: u64 = xs.len()
+        while lo < hi {
+            let m: u64 = (lo + hi) / 2
+            if xs[m] < v { lo = m + 1 } else { hi = m }
+        }
+        out[i] = if lo < xs.len() && xs[lo] == v { 1 } else { 0 }
+    }
+}
+
+@overflow(wrap)
 pub fn Reg.in_set(mut r: Reg, a: Reg, s: IntSet, n: u64) {
     r.reset()
     r.nulls = and_valid(mut r.valid.slice_mut(0, WORDS), a, a)
@@ -1253,22 +1274,7 @@ pub fn Reg.in_set(mut r: Reg, a: Reg, s: IntSet, n: u64) {
     if s.bitmap_span > 0 {
         in_bitmap(a.vals, s.bitmap, s.bitmap_min, s.bitmap_span, n, mut r.vals.slice_mut(0, n))
     } else if s.reals {
-        if xs.len() <= 8 {
-            let out: [i64] = r.vals.slice_mut(0, n)
-            std.slice.fill<i64>(mut out, 0)
-            for v in xs { for i in 0..n { out[i] = out[i] | (if norm_zero(a.vals[i]) == v { 1i64 } else { 0i64 }) } }
-        } else {
-            for i in 0..n {
-                let v: i64 = norm_zero(a.vals[i])
-                let lo: u64 = 0
-                let hi: u64 = xs.len()
-                while lo < hi {
-                    let m: u64 = (lo + hi) / 2
-                    if xs[m] < v { lo = m + 1 } else { hi = m }
-                }
-                r.vals[i] = if lo < xs.len() && xs[lo] == v { 1 } else { 0 }
-            }
-        }
+        in_set_real(a.vals, xs, n, mut r.vals.slice_mut(0, n))
     } else if xs.len() <= 8 {
         let out: [i64] = r.vals.slice_mut(0, n)
         std.slice.fill<i64>(mut out, 0)
@@ -2766,7 +2772,7 @@ pub fn Worker.finish_part_with(mut w: Worker, p: Prog, cx: Context, then: PartEn
     // where keys that were numbered as they came no longer are, because a filter dropped the row that a text was new in.
     let loose_held: bool = w.own.any(|t: parquet.StrTable| -> bool { t.had_loose_held() })
     let loose: bool = w.loose > 0 || blind || w.groups.frozen > 0 || w.froze_keys() || loose_held
-    let part = Part { n: n, keys: [], marks: [], rows: [], states: [], loose: loose, alone: if blind || loose_held { 0 } else { w.groups.frozen }, sorted: if loose { .None } else { w.groups.sorted_key() } }
+    let part = Part { n: n, keys: [], marks: [], rows: [], states: [], loose: loose, alone: if blind || loose_held { 0 } else { w.groups.frozen }, sorted: if loose { .None } else { w.groups.sorted_key() }, active: w.groups.active }
     part.keys = std.mem.replace<Vec<Vec<i64>>>(mut w.groups.keys, [])
     let rooms: Vec<Vec<i64>> = if last { [] } else { std.mem.take(mut w.emptied) }
     for _ in 0..w.groups.nk { w.groups.keys.push(rooms.try_pop() ?? []) }

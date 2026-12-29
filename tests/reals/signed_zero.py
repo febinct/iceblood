@@ -499,6 +499,164 @@ def random_query(rng, dir_a, dir_b):
     return f"SELECT id, rank() OVER (ORDER BY d), count(*) OVER (PARTITION BY d) FROM {pa} WHERE id < 2050 ORDER BY id LIMIT 25", ()
 
 
+def check_lazy_switch(program, root, db, rng):
+    """Exercise lazy -0.0 activation: last RG, first RG, probe-only join, single-worker part, 1/2 keys, direct ranges, spill."""
+    errors = []
+    asked = 0
+    sw_dir = os.path.join(root, "lazy_switch")
+    os.makedirs(sw_dir, exist_ok=True)
+
+    # 8 row groups of 4,000 rows each = 32,000 rows (plus a larger 70k-row build table for wide index).
+    rgs = 4000
+    n_rg = 8
+    n = rgs * n_rg
+
+    def write_variant(name, neg_rg):
+        path = os.path.join(sw_dir, f"{name}.parquet")
+        ks = list(range(n))
+        # Direct-sized double keys: 0.0 (with -0.0 in neg_rg) plus small integer-valued doubles or rising doubles.
+        d_small = []
+        d_rise = []
+        d_mix = []
+        f_small = []
+        i_small = []
+        i_wide = []
+        pad = []
+        for idx in ks:
+            rg = idx // rgs
+            in_neg = (rg == neg_rg)
+            # Only inject -0.0 in the targeted row group; all other row groups have ONLY +0.0.
+            z = -0.0 if (in_neg and idx % 7 == 0) else 0.0
+            d_small.append(z if idx % 5 == 0 else float(idx % 4))
+            # Rising key (sorted) except -0.0 appears in the targeted RG.
+            d_rise.append(-0.0 if (in_neg and idx == rg * rgs + rgs // 2) else float(idx // 32))
+            d_mix.append(z if idx % 11 == 0 else float((idx * 17) % 2500 - 1250))
+            f_small.append(z if idx % 5 == 0 else float(idx % 8))
+            i_small.append(idx % 16)
+            i_wide.append((idx * 13) % 5000)
+            pad.append(f"p{idx % 2000:05d}" + "x" * 40)
+        tbl = pa.table({
+            "id": pa.array(ks, type=pa.int64()),
+            "d_small": pa.array(d_small, type=pa.float64()),
+            "d_rise": pa.array(d_rise, type=pa.float64()),
+            "d_mix": pa.array(d_mix, type=pa.float64()),
+            "f_small": pa.array(f_small, type=pa.float32()),
+            "i_small": pa.array(i_small, type=pa.int32()),
+            "i_wide": pa.array(i_wide, type=pa.int32()),
+            "pad": pa.array(pad, type=pa.string()),
+        })
+        pq.write_table(tbl, path, row_group_size=rgs)
+        return path
+
+    p_last = write_variant("neg_last", n_rg - 1)
+    p_first = write_variant("neg_first", 0)
+    p_mid = write_variant("neg_mid", 3)
+    p_none = write_variant("no_neg", -1)
+
+    # Large build side with NO -0.0 at all (70,000 rows -> triggers wide/parallel index build).
+    p_build_wide = os.path.join(sw_dir, "build_wide.parquet")
+    nb = 70000
+    pq.write_table(
+        pa.table({
+            "bd": pa.array([0.0 if i == 0 else float(i - 10000) for i in range(nb)], type=pa.float64()),
+            "bf": pa.array([0.0 if i % 100 == 0 else float(i % 100) for i in range(nb)], type=pa.float32()),
+            "bi": pa.array([i % 16 for i in range(nb)], type=pa.int32()),
+            "bv": pa.array(list(range(nb)), type=pa.int64()),
+        }),
+        p_build_wide,
+        row_group_size=10000,
+    )
+
+    # Direct-sized small build side with NO -0.0 at all (only +0.0, 1.0, 2.0, 3.0).
+    p_build_direct = os.path.join(sw_dir, "build_direct.parquet")
+    pq.write_table(
+        pa.table({
+            "bd": pa.array([0.0, 1.0, 2.0, 3.0], type=pa.float64()),
+            "bi": pa.array([0, 1, 2, 3], type=pa.int32()),
+            "bv": pa.array([10, 20, 30, 40], type=pa.int64()),
+        }),
+        p_build_direct,
+        row_group_size=4,
+    )
+
+    # Queries per variant: 1-key direct/rising/mixed, 2-key packed-frozen (float/double + int), top-N count_bins, DISTINCT.
+    queries = []
+    for path in (p_last, p_first, p_mid):
+        t = f"read_parquet('{path}')"
+        queries.extend([
+            (f"SELECT d_small, count(*), sum(id) FROM {t} GROUP BY d_small ORDER BY d_small", (0,)),
+            (f"SELECT d_rise, count(*), sum(id) FROM {t} GROUP BY d_rise ORDER BY d_rise LIMIT 15", (0,)),
+            (f"SELECT d_mix, count(*) FROM {t} GROUP BY d_mix ORDER BY d_mix LIMIT 15", (0,)),
+            (f"SELECT d_small, i_small, count(*), sum(id) FROM {t} GROUP BY d_small, i_small ORDER BY d_small, i_small", (0,)),
+            (f"SELECT f_small, i_small, count(*), sum(id) FROM {t} GROUP BY f_small, i_small ORDER BY f_small, i_small", (0,)),
+            (f"SELECT d_mix, i_wide, count(*) c FROM {t} GROUP BY d_mix, i_wide ORDER BY c DESC, d_mix, i_wide LIMIT 10", (0,)),
+            (f"SELECT count(DISTINCT d_small), count(DISTINCT d_mix), count(DISTINCT d_rise) FROM {t}", ()),
+            (f"SELECT i_small, count(DISTINCT d_small), count(DISTINCT d_mix) FROM {t} GROUP BY i_small ORDER BY i_small", ()),
+            (f"SELECT id, d_mix FROM {t} ORDER BY d_mix ASC, id ASC LIMIT 12", ()),
+            (f"SELECT id, d_mix FROM {t} ORDER BY d_mix DESC, id ASC LIMIT 12", ()),
+        ])
+
+    # Probe-only -0.0 joins against NO--0.0 build tables (both direct-sized and wide hashed).
+    for probe in (p_last, p_first):
+        tp = f"read_parquet('{probe}')"
+        tb_d = f"read_parquet('{p_build_direct}')"
+        tb_w = f"read_parquet('{p_build_wide}')"
+        queries.extend([
+            (f"SELECT count(*), coalesce(sum(b.bv), 0) FROM {tp} a JOIN {tb_d} b ON a.d_small = b.bd", ()),
+            (f"SELECT count(*), coalesce(sum(b.bv), 0) FROM {tp} a JOIN {tb_d} b ON a.d_small = b.bd AND a.i_small = b.bi", ()),
+            (f"SELECT count(*), coalesce(sum(b.bv), 0) FROM {tp} a LEFT JOIN {tb_d} b ON a.d_small = b.bd", ()),
+            (f"SELECT count(*) FROM {tp} a WHERE EXISTS (SELECT 1 FROM {tb_d} b WHERE a.d_small = b.bd)", ()),
+            (f"SELECT count(*) FROM {tp} a WHERE NOT EXISTS (SELECT 1 FROM {tb_d} b WHERE a.d_small = b.bd)", ()),
+            (f"SELECT count(*), coalesce(sum(b.bv), 0) FROM {tp} a JOIN {tb_w} b ON a.d_mix = b.bd", ()),
+            (f"SELECT count(*), coalesce(sum(b.bv), 0) FROM {tp} a JOIN {tb_w} b ON a.d_mix = b.bd AND a.i_small = b.bi", ()),
+            (f"SELECT count(*), coalesce(sum(b.bv), 0) FROM {tp} a JOIN {tb_w} b ON a.d_mix IS NOT DISTINCT FROM b.bd", ()),
+        ])
+
+    # Also verify first-seen sign on single worker: neg_first must preserve -0.0, no_neg must preserve +0.0.
+    st_f, got_f = run_iceblood(program, root, f"SELECT d_small, signbit(d_small), count(*) FROM read_parquet('{p_first}') WHERE d_small = 0.0 GROUP BY d_small", ("--workers", "1"))
+    asked += 1
+    if st_f != "OK" or got_f != [["-0.0", "true", str(n // 5)]]:
+        errors.append(f"lazy_switch neg_first sign mismatch: {st_f} {got_f}")
+    st_l, got_l = run_iceblood(program, root, f"SELECT d_small, signbit(d_small), count(*) FROM read_parquet('{p_last}') WHERE d_small = 0.0 GROUP BY d_small", ("--workers", "1"))
+    asked += 1
+    if st_l != "OK" or got_l != [["0.0", "false", str(n // 5)]]:
+        errors.append(f"lazy_switch neg_last sign mismatch: {st_l} {got_l}")
+    st_n, got_n = run_iceblood(program, root, f"SELECT d_small, signbit(d_small), count(*) FROM read_parquet('{p_none}') WHERE d_small = 0.0 GROUP BY d_small", ("--workers", "1"))
+    asked += 1
+    if st_n != "OK" or got_n != [["0.0", "false", str(n // 5)]]:
+        errors.append(f"lazy_switch no_neg sign mismatch: {st_n} {got_n}")
+
+    # Run all queries across workers 1, 2, 4, 8 (rotating workers per query + all 4 on key switch cases).
+    for qi, (q, tie_cols) in enumerate(queries):
+        theirs = [[fmt_duck(v) for v in r] for r in db.sql(q).fetchall()]
+        worker_list = ("1", "2", "4", "8") if qi % 5 == 0 else (rng.choice(["1", "2", "4", "8"]),)
+        for w in worker_list:
+            asked += 1
+            st, ours = run_iceblood(program, root, q, ("--workers", w))
+            if st != "OK":
+                errors.append(f"lazy_switch w={w} failed: {ours}\n  {q}")
+            elif (diff := compare_rows(ours, theirs, tie_cols=tie_cols)):
+                errors.append(f"lazy_switch w={w} mismatch: {diff}\n  {q}")
+
+    # Spilled (--memory 60) lazy switch: -0.0 only in last row group with wide padding.
+    spill_queries = [
+        (f"SELECT d_mix, pad, count(*) FROM read_parquet('{p_last}') GROUP BY d_mix, pad HAVING d_mix = 0.0 ORDER BY pad LIMIT 10", (0,)),
+        (f"SELECT pad, count(DISTINCT d_mix) FROM read_parquet('{p_last}') GROUP BY pad ORDER BY pad LIMIT 10", ()),
+        (f"SELECT d_small, i_wide, count(*) FROM read_parquet('{p_last}') GROUP BY GROUPING SETS ((d_small, i_wide), (d_small), ()) ORDER BY d_small NULLS LAST, i_wide NULLS LAST LIMIT 15", (0,)),
+    ]
+    for q, tie_cols in spill_queries:
+        theirs = [[fmt_duck(v) for v in r] for r in db.sql(q).fetchall()]
+        for w in ("1", "4"):
+            asked += 1
+            st, ours = run_iceblood(program, root, q, ("--workers", w, "--memory", "60"))
+            if st != "OK":
+                errors.append(f"lazy_switch spill w={w} failed: {ours}\n  {q}")
+            elif (diff := compare_rows(ours, theirs, tie_cols=tie_cols)):
+                errors.append(f"lazy_switch spill w={w} mismatch: {diff}\n  {q}")
+
+    return asked, errors
+
+
 def main():
     program = sys.argv[1]
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
@@ -535,7 +693,12 @@ def main():
         asked += md_asked
         errors.extend(md_errors)
 
-        # 5. Randomized differential rounds
+        # 5. Lazy -0.0 activation switch (last RG, first RG, probe-only join, single-worker part, 1/2 keys, direct ranges, spill)
+        sw_asked, sw_errors = check_lazy_switch(program, root, db, rng)
+        asked += sw_asked
+        errors.extend(sw_errors)
+
+        # 6. Randomized differential rounds
         for _ in range(rounds):
             q, tie_cols = random_query(rng, dir_a, dir_b)
             theirs = [[fmt_duck(v) for v in r] for r in db.sql(q).fetchall()]

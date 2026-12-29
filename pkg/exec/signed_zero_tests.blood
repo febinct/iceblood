@@ -149,3 +149,71 @@ test "Groups and Partition merge -0.0 and +0.0 while keeping sole -0.0" {
     push_value(col, true, false, 0, [], mut raw_neg, false)
     assert k_neg == k_pos && raw_neg != k_pos
 }
+
+test "ordered_zero bijection, has_neg_zero, and lazy Groups activation" {
+    let neg: i64 = unreal(-0.0)
+    let pos: i64 = unreal(0.0)
+    let min_sub_neg: i64 = (0x8000_0000_0000_0001u64).to_i64()
+    let min_sub_pos: i64 = 1i64
+    let seq: Vec<i64> = [unreal(-std.f64.INFINITY), unreal(-2.5), unreal(-1.0), min_sub_neg, pos, min_sub_pos, unreal(1.0), unreal(2.5), unreal(std.f64.INFINITY), CANON_NAN]
+    assert ordered_zero(neg) == 0 && ordered_zero(pos) == 0
+    for i in 1..seq.len() { assert ordered_zero(seq[i - 1]) < ordered_zero(seq[i]) }
+    for v in seq { assert unorder_zero(ordered_zero(v)) == v }
+    assert unorder_zero(ordered_zero(neg)) == pos
+
+    // has_neg_zero detects only i64.MIN.
+    assert !has_neg_zero(seq, seq.len())
+    let with_first: Vec<i64> = [neg, pos, unreal(1.0)]
+    let with_last: Vec<i64> = [unreal(-1.0), pos, neg]
+    assert has_neg_zero(with_first, 3) && has_neg_zero(with_last, 3)
+
+    // Lazy activation from direct table: +0.0 first, then -0.0 collapses into group 0 keeping +0.0.
+    let g_dir: Groups = Groups.new(1, 16, 1)
+    let r0: Reg = Reg.new()
+    r0.vals[0] = pos
+    let gid: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    assert g_dir.assign([r0], [0], 1, mut gid)
+    assert g_dir.direct && g_dir.active == 0 && g_dir.n == 1
+    let r1: Reg = Reg.new()
+    r1.vals[0] = neg
+    assert g_dir.assign([r1], [0], 1, mut gid)
+    assert !g_dir.direct && g_dir.active == 1 && g_dir.n == 1 && gid[0] == 0 && g_dir.keys[0][0] == pos
+
+    // Lazy activation from 2-key frozen packed table: freeze without -0.0, then insert -0.0.
+    let g_frz: Groups = Groups.new(2, 16, 1)
+    let ra: Reg = Reg.new()
+    let rb: Reg = Reg.new()
+    for i in 0..32 {
+        ra.vals[i] = pos
+        rb.vals[i] = i.to_i64()
+    }
+    g_frz.start_hashing(64)
+    assert g_frz.assign([ra.clone(), rb.clone()], [0, 1], 32, mut gid)
+    assert g_frz.active == 0 && g_frz.n == 32
+    g_frz.freeze()
+    assert g_frz.assign([ra, rb.clone()], [0, 1], 32, mut gid)
+    assert g_frz.active == 0 && g_frz.n == 32
+    let rc: Reg = Reg.new()
+    for i in 0..32 { rc.vals[i] = neg }
+    assert g_frz.assign([rc, rb], [0, 1], 32, mut gid)
+    assert g_frz.active == 1 && g_frz.n == 32
+    for i in 0..32 { assert gid[i] == i.to_u32() }
+
+    // Probe-only -0.0 against a direct build table containing +0.0 (active == 0 on build side).
+    let g_find: Groups = Groups.new(1, 16, 1)
+    g_find.expect([(0, 0)], 1, true)
+    assert g_find.direct && g_find.active == 0
+    let rb0: Reg = Reg.new()
+    rb0.vals[0] = pos
+    assert g_find.assign([rb0], [0], 1, mut gid)
+    assert g_find.direct && g_find.active == 0
+    let rp: Reg = Reg.new()
+    rp.vals[0] = neg
+    rp.vals[1] = pos
+    rp.vals[2] = unreal(1.0)
+    let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+    let guess: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    g_find.find([rp], [0], false, 3, mut codes, mut guess, mut out)
+    assert out[0] == 0 && out[1] == 0 && out[2] == -1
+}

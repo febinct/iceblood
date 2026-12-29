@@ -39,11 +39,18 @@ priv fn stored_marks(rows: Rows, cols: Vec<u64>, from: u64, n: u64) -> Vec<u64> 
 /// Whether two rows have the same key. Packed ones are equal when their hashes are.
 @inline
 @overflow(wrap)
-priv fn same_key(rows: Rows, cols: Vec<u64>, codes: [u64], packed: bool, a: u64, b: u64) -> bool {
+priv fn same_key(rows: Rows, cols: Vec<u64>, codes: [u64], packed: bool, active: u64, a: u64, b: u64) -> bool {
     if packed { return codes[a] == codes[b] }
-    for c in cols {
-        let x: view Col = rows.cols[c]
-        let diff: bool = if x.typ == .Double { !same_real(x.vals[a], x.vals[b]) } else { x.vals[a] != x.vals[b] }
+    if active == 0 {
+        for c in cols {
+            let x: view Col = rows.cols[c]
+            if x.vals[a] != x.vals[b] || (x.nulls && x.has(a) != x.has(b)) { return false }
+        }
+        return true
+    }
+    for k in 0..cols.len() {
+        let x: view Col = rows.cols[cols[k]]
+        let diff: bool = if (active >> k) & 1 != 0 { !same_real(x.vals[a], x.vals[b]) } else { x.vals[a] != x.vals[b] }
         if diff || (x.nulls && x.has(a) != x.has(b)) { return false }
     }
     true
@@ -56,7 +63,7 @@ priv fn code_rows(g: Groups, rows: Rows, cols: Vec<u64>, nulls: bool, from: u64,
     if !g.direct && !g.packed {
         for k in 0..cols.len() {
             let c: view Col = rows.cols[cols[k]]
-            if c.typ == .Double { hash_real_column(c.vals[from..from + n], n, k == 0, mut out) } else { hash_column(c.vals[from..from + n], n, k == 0, mut out) }
+            if g.is_real(k) { hash_real_column(c.vals[from..from + n], n, k == 0, mut out) } else { hash_column(c.vals[from..from + n], n, k == 0, mut out) }
         }
         if nulls {
             let marks: Vec<u64> = stored_marks(rows, cols, from, n)
@@ -92,7 +99,7 @@ priv fn rows_in(codes: [u64], from: u64, n: u64, mask: u64, bits: u64, r: u64, m
 
 /// Puts rows in range `r` of the hash table.
 @overflow(wrap)
-priv fn fill_slots(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, mask: u64, bits: u64, r: u64, mut slots: [u64], mut out: Leftover) {
+priv fn fill_slots(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, active: u64, mask: u64, bits: u64, r: u64, mut slots: [u64], mut out: Leftover) {
     std.slice.fill<u64>(mut slots, FREE)
     let mine: Vec<u32> = Vec.filled<u32>(BATCH + 1, 0)
     let start: u64 = r << bits
@@ -114,7 +121,7 @@ priv fn fill_slots(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, ma
                     slots[at] = (h & 0xffff_ffff_0000_0000) | i
                     break
                 }
-                if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, packed, e & 0xffff_ffff, i) {
+                if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, packed, active, e & 0xffff_ffff, i) {
                     out.same += 1
                     break
                 }
@@ -127,7 +134,7 @@ priv fn fill_slots(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, ma
 
 /// Puts rows in range `r` of the hash table, from stretches already split by range.
 @overflow(wrap)
-priv fn fill_slots_apart(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, split: Vec<HashesApart>, packed: bool, mask: u64, bits: u64, r: u64, mut slots: [u64], mut out: Leftover) {
+priv fn fill_slots_apart(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, split: Vec<HashesApart>, packed: bool, active: u64, mask: u64, bits: u64, r: u64, mut slots: [u64], mut out: Leftover) {
     std.slice.fill<u64>(mut slots, FREE)
     let start: u64 = r << bits
     for s in split {
@@ -146,7 +153,7 @@ priv fn fill_slots_apart(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, split: Vec
                     slots[at] = (h & 0xffff_ffff_0000_0000) | i
                     break
                 }
-                if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, packed, e & 0xffff_ffff, i) {
+                if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, packed, active, e & 0xffff_ffff, i) {
                     out.same += 1
                     break
                 }
@@ -158,7 +165,7 @@ priv fn fill_slots_apart(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, split: Vec
 
 /// Puts the rows that [[fill_slots]] left into the whole table, and returns how many of them have the key of an earlier row.
 @overflow(wrap)
-priv fn fill_late(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, bits: u64, late: Vec<u32>, mut slots: [u64]) -> u64 {
+priv fn fill_late(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, active: u64, bits: u64, late: Vec<u32>, mut slots: [u64]) -> u64 {
     let mask: u64 = slots.len() - 1
     let same: u64 = 0
     for i in late {
@@ -170,7 +177,7 @@ priv fn fill_late(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, bit
                 slots[at] = (h & 0xffff_ffff_0000_0000) | i.to_u64()
                 break
             }
-            if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, packed, e & 0xffff_ffff, i.to_u64()) {
+            if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, packed, active, e & 0xffff_ffff, i.to_u64()) {
                 same += 1
                 break
             }
@@ -229,12 +236,12 @@ priv fn first_of(g: Groups, rows: Rows, cols: Vec<u64>, codes: Vec<u64>, from: u
     let mask: u64 = g.slots.len() - 1
     first_guess(g.slots, codes[from..from + n], n, mut out)
     for i in 0..n {
-        if out[i] != NONE && same_key(rows, cols, codes, g.packed, out[i].to_u64(), from + i) { continue }
+        if out[i] != NONE && same_key(rows, cols, codes, g.packed, g.active, out[i].to_u64(), from + i) { continue }
         let h: u64 = codes[from + i]
         let at: u64 = h & mask
         loop {
             let e: u64 = g.slots[at]
-            if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, g.packed, e & 0xffff_ffff, from + i) {
+            if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, g.packed, g.active, e & 0xffff_ffff, from + i) {
                 out[i] = (e & 0xffff_ffff).to_u32()
                 break
             }
@@ -287,6 +294,7 @@ pub fn Groups.fill_wide(mut g: Groups, rows: Rows, cols: Vec<u64>, workers: u64)
         std.tasks.par_for_chunks_mut<u64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| { code_rows(shape, rows, cols, nulls, k * HASHED, mut out) })
         let slots: Vec<u64> = std.mem.replace<Vec<u64>>(mut g.slots, [])
         let packed: bool = g.packed
+        let active: u64 = g.active
         if n <= APART_MAX {
             let ranges: u64 = size >> bits
             let stretches: Vec<u64> = [k * HASHED for k in 0..(n + HASHED - 1) / HASHED]
@@ -295,13 +303,13 @@ pub fn Groups.fill_wide(mut g: Groups, rows: Rows, cols: Vec<u64>, workers: u64)
             })
             std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
                 let mine = Leftover { same: 0, late: [] }
-                fill_slots_apart(rows, cols, codes, apart, packed, size - 1, bits, r, mut out, mut mine)
+                fill_slots_apart(rows, cols, codes, apart, packed, active, size - 1, bits, r, mut out, mut mine)
                 hand_in(left, mut mine)
             })
         } else {
             std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
                 let mine = Leftover { same: 0, late: [] }
-                fill_slots(rows, cols, codes, packed, size - 1, bits, r, mut out, mut mine)
+                fill_slots(rows, cols, codes, packed, active, size - 1, bits, r, mut out, mut mine)
                 hand_in(left, mut mine)
             })
         }
@@ -317,7 +325,7 @@ pub fn Groups.fill_wide(mut g: Groups, rows: Rows, cols: Vec<u64>, workers: u64)
     }
     late.sort()
     // A direct table has no slots, and leaves no rows.
-    if late.len() > 0 { same += fill_late(rows, cols, codes, g.packed, bits, late, mut g.slots.slice_mut(0, size)) }
+    if late.len() > 0 { same += fill_late(rows, cols, codes, g.packed, g.active, bits, late, mut g.slots.slice_mut(0, size)) }
     if same == 0 {
         g.n = n
         if g.packed {
