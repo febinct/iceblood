@@ -119,6 +119,7 @@ sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
 sql-compare/spilled_lists.py 1 20
 sql-compare/unnest_shapes.py 1 8
+sql-compare/unnest_joins.py 1 60
 sql-compare/struct_keys.py 1 200
 sql-compare/inequality_joins.py 1 100
 sql-compare/few_spans.py 1 60
