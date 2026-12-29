@@ -1,0 +1,105 @@
+/// `MIN`, `MAX` and `DISTINCT` aggregates over texts made from non-text columns or several columns, such as
+/// `SELECT max(md5(product_id::varchar))` or `SELECT count(DISTINCT md5(product_id::varchar))`, grouped by the
+/// source columns first where these have few distinct tuples. The text expression runs once per distinct tuple
+/// instead of once per input row, and the second grouping produces the final aggregates.
+///
+/// Counterpart of [[texts_made_late]] for aggregate arguments (eager aggregation, Yan and Larson, VLDB 1995).
+namespace engine
+
+/// Whether `a` ignores multiplicity and evaluates a made-text expression that benefits from pre-aggregation.
+priv fn is_made_argument(a: exec.Agg, arg: Vec<exec.Ex>) -> bool {
+    (a.kind is .Min | .Max || a.distinct) && arg.len() == 1 && makes_texts(arg[0])
+}
+
+/// Whether `e` reads a column from an unwrapped projection whose expression can fail.
+priv fn reads_risky(e: exec.Ex, from: Vec<u64>, to: Vec<exec.Ex>) -> bool {
+    if e.op == .Col {
+        for i in 0..from.len() { if from[i] == e.v.to_u64() { return can_fail(to[i]) } }
+        return false
+    }
+    e.args.any(|a: exec.Ex| -> bool { reads_risky(a, from, to) })
+}
+
+/// Whether every column read by `es` is in `held` and has a type whose equal values always share one text.
+priv fn safe_late_exprs(es: Vec<exec.Ex>, held: Vec<u64>) -> bool {
+    let cols: Vec<exec.Ex> = []
+    for e in es {
+        if !e.within(held) { return false }
+        sources_in(e, mut cols)
+    }
+    cols.all(|c: exec.Ex| -> bool { same_value_text(c.typ) })
+}
+
+/// `input` grouped by the keys of `agg` together with the source columns of made-text arguments (and their filters),
+/// followed by `agg` evaluating those arguments over the smaller set of rows, plus any post-projection `Sums`.
+priv fn arguments_made_late(mut r: Runner, input: Plan, agg: AggInfo, pool: objstore.Pool) -> Option<(Plan, AggInfo, Option<Sums>)>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if agg.aggs.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || !can_split_aggs(agg) { return .None }
+    let (below, from, to) = inline_project(input)
+    if below is .Aggregate { .. } { return .None }
+    let keys: Vec<(u64, exec.Ex)> = [(id, e.replace(from, to)) for (id, e) in agg.keys]
+    let args: Vec<Vec<exec.Ex>> = []
+    let filters: Vec<Vec<exec.Ex>> = []
+    let target: Vec<bool> = []
+    let late: Vec<bool> = []
+    for a in agg.aggs {
+        let arg: Vec<exec.Ex> = [e.replace(from, to) for e in a.arg]
+        let filter: Vec<exec.Ex> = [e.replace(from, to) for e in a.filter]
+        if arg.any(|e: exec.Ex| -> bool { e.draws() }) || filter.any(|e: exec.Ex| -> bool { e.draws() }) { return .None }
+        let hit: bool = is_made_argument(a, arg)
+        target.push(hit)
+        late.push(hit || a.distinct)
+        args.push(move arg)
+        filters.push(move filter)
+    }
+    if !target.any(|x: bool| -> bool { x }) { return .None }
+    let sources: Vec<exec.Ex> = []
+    let read: Vec<exec.Ex> = []
+    for (_, e) in keys {
+        if e.draws() { return .None }
+        sources_in(e, mut read)
+        if !sources.any(|x: exec.Ex| -> bool { x == e }) { sources.push(e.clone()) }
+    }
+    for i in 0..agg.aggs.len() {
+        if !target[i] { continue }
+        if filters[i].len() > 0 {
+            if agg.aggs[i].arg.any(|e: exec.Ex| -> bool { reads_risky(e, from, to) }) || agg.aggs[i].filter.any(|e: exec.Ex| -> bool { reads_risky(e, from, to) }) { return .None }
+            let fcols: Vec<exec.Ex> = []
+            for f in filters[i] { sources_in(f, mut fcols) }
+            if !fcols.all(|c: exec.Ex| -> bool { same_value_text(c.typ) }) { return .None }
+            for f in filters[i] {
+                sources_in(f, mut read)
+                sources_in(f, mut sources)
+            }
+        }
+        sources_in(args[i][0], mut read)
+        sources_in(args[i][0], mut sources)
+    }
+    if read.len() > MOST_MADE_FROM { return .None }
+    let held: Vec<u64> = [x.v.to_u64() for x in sources if x.op == .Col]
+    for i in 0..agg.aggs.len() {
+        if !late[i] || target[i] { continue }
+        if filters[i].len() > 0 && (agg.aggs[i].arg.any(|e: exec.Ex| -> bool { reads_risky(e, from, to) }) || agg.aggs[i].filter.any(|e: exec.Ex| -> bool { reads_risky(e, from, to) })) { return .None }
+        if !safe_late_exprs(args[i], held) || !safe_late_exprs(filters[i], held) { return .None }
+    }
+    if !few_pairs(mut r, below, read, pool)? { return .None }
+    let first = AggInfo { keys: [], aggs: [] }
+    let last = AggInfo { keys: [], aggs: [] }
+    let (old, new): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    for x in sources {
+        let id: u64 = new_id(mut r, x.typ)
+        first.keys.push((id, x.clone()))
+        if x.op == .Col {
+            old.push(x.v.to_u64())
+            new.push(exec.Ex.col(id, x.typ))
+        }
+    }
+    for (id, e) in keys {
+        let .Some(at) = first.keys.find_index(|k: (u64, exec.Ex)| -> bool { k.1 == e }) else { return .None }
+        last.keys.push((id, exec.Ex.col(first.keys[at].0, e.typ)))
+    }
+    let sums: Option<Sums> = split_aggs(mut r, agg, from, to, old, new, late, mut first, mut last)?
+    r.trace.push("text arguments of aggregates are made after a grouping by what they are made from")
+    .Some((Plan.Aggregate { input: move below, agg: move first }, move last, move sums))
+}
