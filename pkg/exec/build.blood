@@ -10,6 +10,9 @@ priv const WIDE_BUILD: u64 = 65_536
 /// Rows hashed at a time.
 priv const HASHED: u64 = 16_384
 
+/// Above this size [[Groups.fill_wide]] scans `codes` per range instead of holding 12 bytes a row in `HashesApart`.
+priv const APART_MAX: u64 = 4_194_304
+
 /// Rows that a range couldn't settle itself.
 priv struct Leftover {
     /// How many rows have the key of an earlier one.
@@ -81,6 +84,41 @@ priv fn rows_in(codes: [u64], from: u64, n: u64, mask: u64, bits: u64, r: u64, m
         m += if (codes[from + i] & mask) >> bits == r { 1u64 } else { 0u64 }
     }
     m
+}
+
+/// Puts rows in range `r` of the hash table.
+@overflow(wrap)
+priv fn fill_slots(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, mask: u64, bits: u64, r: u64, mut slots: [u64], mut out: Leftover) {
+    std.slice.fill<u64>(mut slots, FREE)
+    let mine: Vec<u32> = Vec.filled<u32>(BATCH + 1, 0)
+    let start: u64 = r << bits
+    let from: u64 = 0
+    while from < codes.len() {
+        let n: u64 = std.num.min(BATCH, codes.len() - from)
+        let m: u64 = rows_in(codes, from, n, mask, bits, r, mut mine)
+        for j in 0..m {
+            let i: u64 = mine[j].to_u64()
+            let h: u64 = codes[i]
+            let at: u64 = (h & mask) - start
+            loop {
+                if at == slots.len() {
+                    out.late.push(i.to_u32())
+                    break
+                }
+                let e: u64 = slots[at]
+                if e == FREE {
+                    slots[at] = (h & 0xffff_ffff_0000_0000) | i
+                    break
+                }
+                if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, packed, e & 0xffff_ffff, i) {
+                    out.same += 1
+                    break
+                }
+                at += 1
+            }
+        }
+        from += n
+    }
 }
 
 /// Puts rows in range `r` of the hash table, from stretches already split by range.
@@ -245,16 +283,24 @@ pub fn Groups.fill_wide(mut g: Groups, rows: Rows, cols: Vec<u64>, workers: u64)
         std.tasks.par_for_chunks_mut<u64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| { code_rows(shape, rows, cols, nulls, k * HASHED, mut out) })
         let slots: Vec<u64> = std.mem.replace<Vec<u64>>(mut g.slots, [])
         let packed: bool = g.packed
-        let ranges: u64 = size >> bits
-        let stretches: Vec<u64> = [k * HASHED for k in 0..(n + HASHED - 1) / HASHED]
-        let apart: Vec<HashesApart> = std.tasks.par_map_dynamic<u64, HashesApart>(stretches, 1, |from: u64| -> HashesApart {
-            hashes_apart(codes[from..std.num.min(n, from + HASHED)], from, size - 1, bits, ranges)
-        })
-        std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
-            let mine = Leftover { same: 0, late: [] }
-            fill_slots_apart(rows, cols, codes, apart, packed, size - 1, bits, r, mut out, mut mine)
-            hand_in(left, mut mine)
-        })
+        if n <= APART_MAX {
+            let ranges: u64 = size >> bits
+            let stretches: Vec<u64> = [k * HASHED for k in 0..(n + HASHED - 1) / HASHED]
+            let apart: Vec<HashesApart> = std.tasks.par_map_dynamic<u64, HashesApart>(stretches, 1, |from: u64| -> HashesApart {
+                hashes_apart(codes[from..std.num.min(n, from + HASHED)], from, size - 1, bits, ranges)
+            })
+            std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
+                let mine = Leftover { same: 0, late: [] }
+                fill_slots_apart(rows, cols, codes, apart, packed, size - 1, bits, r, mut out, mut mine)
+                hand_in(left, mut mine)
+            })
+        } else {
+            std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
+                let mine = Leftover { same: 0, late: [] }
+                fill_slots(rows, cols, codes, packed, size - 1, bits, r, mut out, mut mine)
+                hand_in(left, mut mine)
+            })
+        }
         g.slots = move slots
     }
     let rest: Vec<Leftover> = std.sync.Mutex.into_inner(move left)
