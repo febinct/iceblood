@@ -122,7 +122,7 @@ These read every file:
 
 ### Other query patterns
 
-- **Name the columns**: `SELECT *` for one user reads 2.6 MB from the sorted table above, `SELECT user_id, amount` 0.2 MB. Unused columns of subqueries and views are removed automatically.
+- **Name the columns**: `SELECT *` for one user reads 2.6 MB from the sorted table above, `SELECT user_id, amount` 0.2 MB. Unused columns of subqueries and views are pruned before the main rewrite passes, and repeated queries over settled local or remote glob patterns overlap directory/listing revalidation with planning and execution.
 - **Top-N**: `ORDER BY ts DESC LIMIT 10` starts with the row groups that have the earliest rows by their statistics, whichever file they are in, reads the sort column first and stops at files and row groups that can't beat the current tenth row, then fetches the other columns for the winners only.
 - **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files. Neither do `count(x)`, and over plain Parquet files or whole Iceberg tables of Parquet files without deletes `min(x)` and `max(x)` of integers, dates, times, timestamps, decimals up to 18 digits, and functions that keep their order such as `year(x)`, matching Iceberg's Java library; tables with wrong metadata bounds are repaired with `repair_table(repair_column_metrics => true)`.
 - **`GROUP BY` a sorted column with `HAVING`**: Where row groups share few values of a whole-number or date key, one of several or the only one, groups that fail `HAVING` on a count, sum, minimum or maximum are dropped after each row group, before the merge. No `ORDER BY` is needed.
@@ -328,7 +328,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `plainly` | Filters said more plainly, so that they compare columns with constants |
 | `range-joins` | Inequality join predicates, also on differences such as `abs(a.x - b.x) < 5` and `date_diff('day', a.t, b.t) <= 7`, probe a build side sorted per key instead of filtering all pairs |
 | `ranks` | Rows whose rank can't be low enough are dropped before a window sorts them, or a list of the first few is made |
-| `reads` | Chunks of local files that are used nearly whole are read into a buffer, of pages that the cache has only the headers, and page indexes and Bloom filters of files whose footer is in memory. Without it all of them are mapped |
+| `reads` | Chunks of local files that are used nearly whole are read into a buffer, of pages that the cache has only the headers, and page indexes and Bloom filters of files whose footer is in memory; unordered local Parquet scans with fewer files than workers also plan and decode guided row-group ranges in parallel from the shared footer. Without it all of them are mapped |
 | `screen` | Filters that aren't ranges or sets are asked before other columns are fetched or decoded |
 | `semi` | Joins that only check for a match become semi joins |
 | `sets-apart` | Grouping sets with few keys in common are groupings of their own, if nearly every row has other keys in all of them together |

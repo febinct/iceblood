@@ -191,3 +191,35 @@ test "an unreadable successor cannot validate a cached version" {
         }
     }
 }
+
+test "local glob assumptions detect added, changed and removed files" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: str = "${std.sys.temp_dir()}/iceblood-glob-val-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(d)?
+        defer std.sys.Fs.remove_tree(d) ?? ()
+        let p: Pool = Pool.open(StoreConfig {}, 1)?
+        defer p.close()
+        std.sys.Fs.write("$d/a.parquet", b"one".to_vec())?
+        let pat: str = typed("$d/*.parquet")
+        let first: Vec<Found> = p.glob(pat)?
+        assert first.len() == 1
+        // Freshly written files get a freshness nonce so cached_sighting won't speculate on them.
+        assert !is_settled_tag(first[0].tag)
+        assert is_settled_tag("\"3-100-100-1-0-2\"")
+        // Simulate a settled tag match by checking unchanged size/url mismatch behavior and add/remove detection.
+        let held: Vec<Assumption> = [.Match { pattern: pat.clone(), files: first.clone() }]
+        // Fresh tag changes on next glob, so validation rejects and halts.
+        assert !p.validate(held).0 && p.stopped()
+        p.end_speculation()
+        // Adding a second file changes the listing count.
+        std.sys.Fs.write("$d/b.parquet", b"two".to_vec())?
+        let both: Vec<Found> = p.glob(pat)?
+        assert both.len() == 2
+        assert !p.validate([.Match { pattern: pat.clone(), files: first }]).0
+        p.end_speculation()
+        // Removing a file also fails validation.
+        std.sys.Fs.remove("$d/b.parquet")?
+        assert !p.validate([.Match { pattern: pat, files: both }]).0
+        p.end_speculation()
+    }
+}

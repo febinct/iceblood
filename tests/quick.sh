@@ -28,6 +28,7 @@ sql-compare/words.py
 sql-compare/every_type.py
 sql-compare/logs.py
 sql-compare/fuzz.py 1 600
+sql-compare/distinct_counts.py 1 300
 sql-compare/equal_names.py 1 1500
 security/places.py
 security/lockdown.py
@@ -40,6 +41,9 @@ notebook/check.py
 mcp/check.py
 mcp/oauth.py
 server/auth.py
+server/flight.py
+server/access.py
+server/hidden_tables.py
 mcp/hostile.py 1 12 6
 ducklake/compare.py --rounds 6
 ducklake/codecs.py
@@ -61,6 +65,7 @@ security/files.py
 plain-parquet/large_pages.py
 plain-parquet/null_columns.py 1 40
 plain-parquet/not_equal_pruning.py
+plain-parquet/mixed_sources.py 1 12
 plain-parquet/open_files.py 1 2
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100

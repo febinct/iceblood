@@ -337,3 +337,28 @@ test "each CSV file has its own line breaks without auto_detect" {
         std.sys.Fs.remove_tree(d)?
     }
 }
+
+test "speculative local glob view revalidates when files change" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        std.sys.Fs.make_dir_all(d)?
+        defer std.sys.Fs.remove_tree(d) ?? ()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 } }
+        let _ = execute("copy (select i, i * 10 as v, 'a' as tag from range(4) t(i)) to '$d/p_0.parquet'", [], mut lake, pool, lim)?
+        let _ = execute("create temp view v as select * from read_parquet('$d/p_*.parquet')", [], mut lake, pool, lim)?
+        // Seed a stale cached match to exercise cached_sighting + concurrent local revalidation.
+        let pat: str = objstore.slashed("$d/p_*.parquet")
+        pool.saw_match(pat, [objstore.Found { url: "$d/p_0.parquet", size: 1, changed: .None, tag: "\"1-0-0-0-0-0\"" }])
+        let ans1: Answer = execute("select count(*), sum(v) from v where i >= 1", [], mut lake, pool, lim)?
+        assert [std.text.join([ans1.show(r, c) for c in 0..ans1.names.len()], "|") for r in 0..ans1.rows()] == ["3|60"]
+        ans1.close()
+        // Add a second file matching the glob and confirm the view sees all rows without stale cache results.
+        let _ = execute("copy (select i + 10 as i, (i + 10) * 10 as v, 'b' as tag from range(2) t(i)) to '$d/p_1.parquet'", [], mut lake, pool, lim)?
+        let ans2: Answer = execute("select count(*), sum(v) from v where i >= 1", [], mut lake, pool, lim)?
+        assert [std.text.join([ans2.show(r, c) for c in 0..ans2.names.len()], "|") for r in 0..ans2.rows()] == ["5|270"]
+        ans2.close()
+    }
+}

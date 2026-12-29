@@ -38,6 +38,7 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `shared_memory.py [SEED [SECONDS [CLIENTS [TOTAL_MB]]]]` | Sorts, joins, groupings and windows of many clients, whose memory limits rise and fall as others come and go, some of whom leave: every answer is DuckDB's, from memory or from files. Starts its own server |
 | `shared_cache_limit.py` | With a shared `/dev/shm` cache, a lone grouping spills under `--total-memory` instead of adding the full `--cache-memory` pool to its private memory limit. Starts its own server. Only on Linux |
 | `stalled.py` | With 200 clients that stop reading their results, others are answered within a second, 128 of the 200 are kept, and a slow reader from another address gets everything. Starts its own server |
+| `flight.py ICEBLOOD` | Arrow Flight and Flight SQL with pyarrow and the ADBC driver: types, large and slow answers, transactions, prepared statements, cancelling, TLS, and who may do what. Then clients that break HTTP/2, flood the server, never sign in, send bodies without an end or don't read. Needs `adbc-driver-flightsql`. Linux only, starts its own servers |
 | `full.py` | 400 clients on a server that takes 120 connections: all get all their answers, also beside 300 silent connections. Starts its own server |
 | `spool.py` | A slow reader whose result has no room on the disk: another query gets its turn after 10 s, and the slow one ends with 53100. A steady reader at 30 MB/s gets everything, and with room nobody waits. Starts its own servers |
 | `streaming.py` | Results of 6 million rows sent while their query runs: every row once over 1 to 4 streams and each codec, joins, unions and spilled sorts, a reader that stops while another query needs the only turn, clients that leave, cancelling, an error and a killed engine in the middle, and no files left. Starts its own servers |
@@ -52,6 +53,9 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `transactions.py` | Transactions over HTTP: isolation, ownership, conflicts, idle timeout, slots, engine crashes before and after commit, repeated commits and their limits, outcome retention, maximum duration, ten concurrent clients. Starts its own servers |
 | `wakeups.py [RUNS]` | Lost-wakeup stress test: thousands of concurrent short queries on few (2) and many (16) workers, plus back-to-back CLI batches with cache on and off, verifying answers against DuckDB with tight timeouts so no query hangs. Starts its own servers |
 | `perf.py` | Prints transfer speed for each codec and number of streams. Checks nothing |
+| `auth.py` | OIDC, API keys, local/temporary passwords, capability exchange, Browser SSO and principal isolation. Starts its own server |
+| `access.py` | Table-level access rules across HTTP, MCP and PostgreSQL wire, listings, error indistinguishability, admin-only features and concurrent cache isolation. Starts its own server |
+| `hidden_tables.py ICEBLOOD` | 317 statements about tables that the caller has no right on, over HTTP, `/v1/schema` and MCP, in a folder and in a REST catalog: they answer as for tables that don't exist, show no names or values, and change nothing. Needs `pyiceberg`. Starts its own server |
 
 Some of `hard.py` and `check.py` only prints answers for a person to read, such as those to malformed requests.
 
