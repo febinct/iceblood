@@ -64,6 +64,9 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 - **Built-in search**: Full-text search with BM25 ranking, stemming, prefix/fuzzy terms, and optional Puffin inverted indexes; exact and IVF-indexed approximate vector nearest-neighbor search; and hybrid ranking with `fuse`.
 - **Out-of-core execution**: Automatic spill-to-disk for aggregations, joins, and sorts that exceed the memory limit.
 - **Single binary + server + ADBC**: Run queries in an [interactive shell](docs/shell.md) or from the command line (`iceblood`), serve Arrow IPC streams over HTTP (`iceblood serve`), or connect from Python, Go, Rust, and R via the [ADBC driver](pkg/adbc/README.md).
+- **[PostgreSQL protocol](#postgresql-clients)**: `psql`, psycopg, asyncpg, and SQLAlchemy connect to `iceblood serve` as to a PostgreSQL server, with parameters, transactions, cancellation, `COPY` in both directions, TLS, and SCRAM.
+- **Arrow Flight SQL**: gRPC endpoint for Flight SQL's ADBC driver and `pyarrow.flight` (`--flight-listen`, see [Arrow Flight SQL](docs/flight.md)).
+- **[Authentication and access control](#authentication-and-access-control)**: OIDC identity providers, API keys, and users with passwords; read and write scopes; and per-table rights by user, group, or OIDC role, enforced over HTTP, PostgreSQL, Flight SQL, and MCP.
 - **Notebook**: SQL and Markdown cells, charts, pivot tables, and inputs in a native window, saved as a plain `.sql` file (`iceblood notebook`, see [Notebook](docs/notebook.md)).
 - **MCP server**: Tables and notebooks as tools for AI models, with tasks for long queries and skills (`iceblood mcp`, or `/mcp` of `iceblood serve`, see [MCP server](docs/mcp.md)).
 - **Profiling and tracing**: `EXPLAIN ANALYZE`, per-statement profiles (`--profile`), and [OpenTelemetry traces](docs/tracing.md) over OTLP.
@@ -153,12 +156,54 @@ CALL system.remove_orphan_files(table => 'shop.orders', dry_run => true);    -- 
 
 Nothing runs in the background: schedule the calls with cron or an orchestrator. See [Table maintenance](docs/maintenance.md) for a schedule, all options, and safety guards.
 
+## PostgreSQL clients
+
+`iceblood serve --pg-listen` answers PostgreSQL's wire protocol (3.0 and 3.2) beside HTTP, with the same tables, limits, and admission queue. The SQL dialect stays iceblood's:
+
+```sh
+ICEBLOOD_TOKEN=secret iceblood serve --allow-writes --pg-listen 127.0.0.1:5432
+
+export PGPASSWORD=secret
+psql -h 127.0.0.1 -U me iceblood -c "SELECT count(*) FROM shop.orders"
+psql -h 127.0.0.1 -U me iceblood -c "\copy shop.orders FROM 'orders.csv' WITH (FORMAT csv, HEADER)"
+```
+
+The port is closed by default. Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy on psycopg 2. See [PostgreSQL clients](docs/postgresql.md) for types, settings, and differences from PostgreSQL.
+
+## Authentication and access control
+
+`iceblood serve --auth-config auth.json` identifies callers, and grants each one scopes for the server and rights on tables:
+
+```json
+{
+  "users": {
+    "ana": {"salt": "…", "iterations": 10000, "stored_key": "…", "server_key": "…", "groups": ["analysts"], "scopes": ["query:execute"]}
+  },
+  "api_keys": {
+    "sha256:…": {"subject": "loader", "groups": ["loaders"], "scopes": ["query:execute", "query:mutate"]}
+  },
+  "access": [
+    {"group": "analysts", "tables": ["prod.sales.*"], "rights": ["select"]},
+    {"group": "loaders", "tables": ["prod.sales.*"], "rights": ["select", "insert", "change"]}
+  ]
+}
+```
+
+| Layer | Options |
+|---|---|
+| Sign-in | OIDC tokens, API keys, users with SCRAM-SHA-256 passwords, temporary passwords, browser login (`iceblood login`) |
+| Scopes | `query:execute`, `query:mutate`, `transaction:manage` |
+| Table rights | `select`, `insert`, `change`, `own`, by user, group, OIDC role, tenant, or provider. With `access`, everything else is denied |
+
+A table on which the caller holds no right is left out of listings and answers like one that doesn't exist. See [Authentication and access control](docs/authentication.md).
+
 ## Current limitations
 
 - **Maturity**: Blood is pre-alpha, and its TLS implementation, which iceblood uses, has not been audited.
 - **Cloud services**: AWS S3 Tables has been tested live, read-only. Google Cloud Storage and Azure with credentials have only been tested against emulators and mock servers. See [Object stores](docs/storage.md#object-stores).
 - **SQL**: No subqueries inside lambdas, or `SAVEPOINT`, and no geometric computations such as distance or area. See [Unsupported SQL features](docs/sql.md#unsupported-sql-features).
 - **DuckDB compatibility**: DuckDB's own SQL test suite does not pass in full yet. See [Differences from DuckDB](docs/sql.md#differences-from-duckdb).
+- **Access control**: Rights are set in the `--auth-config` file, which is read at startup. There are no `CREATE ROLE` or `GRANT` statements, row filters, or column masks.
 - **Memory**: Non-equi joins, `list()` without `GROUP BY`, and window partitions for some frames have to fit in memory. See [Memory](docs/performance.md#memory).
 - **File formats**: Parquet pages with LZO compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
 - **Platforms**: The notebook window is released for macOS and Windows. On Linux it has to be [built from source](docs/notebook.md#build-from-source). The WebAssembly build is read-only and single-threaded.
@@ -183,6 +228,9 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [dbt](docs/dbt.md) — the `dbt-iceblood` adapter: profiles, table settings, and incremental strategies
 - [Node.js](docs/node.md) — `import { query } from 'iceblood'`: objects, streams, and Arrow
 - [Server and ADBC](docs/server.md) — `iceblood serve`, Python and JavaScript clients, ADBC, deployment, and sizing
+- [PostgreSQL clients](docs/postgresql.md) — `--pg-listen`: psql, drivers, and `COPY` over PostgreSQL's wire protocol
+- [Arrow Flight SQL](docs/flight.md) — `--flight-listen`: Flight SQL and ADBC drivers, and `pyarrow.flight`
+- [Authentication and access control](docs/authentication.md) — users, API keys, OIDC, scopes, and rights per table
 - [WebAssembly](docs/webassembly.md) — `import { connect } from 'iceblood-wasm'`: the engine in a browser, CORS, and limits
 - [Performance and tuning](docs/performance.md) — pruning, `EXPLAIN ANALYZE`, CLI flags, caching, and memory limits
 - [Tracing](docs/tracing.md) — OpenTelemetry spans, trace context, and privacy

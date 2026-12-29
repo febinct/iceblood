@@ -20,7 +20,7 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 | [dbt](dbt.md) | The `dbt-iceblood` adapter: profiles, table settings, incremental strategies, and limitations |
 | [Node.js](node.md) | The `iceblood` npm package: rows as objects, Arrow, streaming, parameters, transactions, and TypeScript types |
 | [Server and ADBC](server.md) | `iceblood serve`: Python and JavaScript clients, the ADBC driver, systemd and container deployment, sizing, and security |
-| [Authentication](authentication.md) | Users, API keys, identity providers and browser logins for `iceblood serve`, and what each may do |
+| [Authentication and access control](authentication.md) | Users, API keys, identity providers and browser logins for `iceblood serve`, scopes, and rights on tables by user, group or role |
 | [PostgreSQL clients](postgresql.md) | `iceblood serve --pg-listen`: psql, drivers and `COPY` over PostgreSQL's wire protocol |
 | [Arrow Flight SQL](flight.md) | `iceblood serve --flight-listen`: Flight SQL and ADBC drivers, `pyarrow.flight`, supported calls and limits |
 | [MCP server](mcp.md) | `iceblood mcp`: tables and notebooks as tools for AI models, tasks, skills, and security |
