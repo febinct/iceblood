@@ -256,6 +256,7 @@ functions/geometry_nan.py 1 100
 functions/geoparquet.py 1 60
 functions/geo_boxes.py 1 5
 functions/small_differences.py 1
+types/fixed_lists.py 1 10
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350

@@ -79,6 +79,7 @@ priv fn merged(x: Vec<tabular.Part>, y: Vec<tabular.Part>, loose: bool = false) 
     if tabular.is_union(x, 0) || tabular.is_union(y, 0) { return .None }
     if x[0].form == .Struct && tabular.is_tuple(x, 0) && !tabular.is_tuple(y, 0) { return merged(y, x, loose) }
     let out: Vec<tabular.Part> = [x[0].clone()]
+    if x[0].form == .List && x[0].detail != y[0].detail { out[0].detail = "" }
     for k in 0..ours.len() {
         let (p, q): (Vec<tabular.Part>, Vec<tabular.Part>) = (exec.part_at(x, ours[k]), exec.part_at(y, theirs[k]))
         put_part(mut out, x[ours[k]].name, merged(p, q, loose)?)
@@ -113,6 +114,7 @@ priv fn part_can_become(x: [tabular.Part], i: u64, y: [tabular.Part], j: u64) ->
     if y[j].form == .Value && y[j].typ == .Json || x[i].form == .Value && x[i].typ == .Json { return true }
     if x[i].form == .Value && x[i].typ == .Text && y[j].form != .Value { return true }
     if x[i].form != y[j].form { return false }
+    if y[j].form == .List && y[j].detail.len() > 0 && x[i].detail != y[j].detail { return true }
     if x[i].form != .Value {
         let (ours, theirs): (Vec<u64>, Vec<u64>) = (tabular.parts_of(x, i), tabular.parts_of(y, j))
         if x[i].form == .Struct {
@@ -153,6 +155,7 @@ priv fn become(mut b: Binder, e: exec.Ex, parts: Vec<tabular.Part>) -> exec.Ex f
     if e.typ == .Null { return exec.Ex.null(t) }
     if parts.len() == 1 && parts[0].typ == .Variant && parts[0].detail == ON_CLOCKS_HERE && is_variant(b, e.typ) { return zone_word(.InVariant, t, [exec.Ex.text(b.zone), e.clone(), exec.Ex.int(0)]) }
     if collated_as(mut b, e, t, parts)? is .Some(same) { return same }
+    if relabelled_as(mut b, e, t, parts)? is .Some(same) { return same }
     if is_collated(e.typ) { return become(mut b, uncollated(e), parts)? }
     // A list of JSON can be read from its text.
     if e.typ == .Text && is_json_list(parts) {
@@ -176,7 +179,15 @@ priv fn become(mut b: Binder, e: exec.Ex, parts: Vec<tabular.Part>) -> exec.Ex f
     }
     let mine: Vec<tabular.Part> = b.shapes[k.to_u64()].clone()
     let filled: bool = b.lacking.len() > 0 && lacks_some(mine, 0, parts, 0, b.lacking)
-    if parts[0].form == .List && mine[0].form == .List && (filled || cares(mine, 1, parts, 1, b.zone.len() > 0)) { return each_as(mut b, e, part_told(parts, 1))? }
+    let want_len: i64 = if parts[0].form == .List { list_length_of(parts[0].detail) ?? 0 } else { 0 }
+    let check_outer: bool = parts[0].form == .List && mine[0].form == .List && want_len > 0 && mine[0].detail != parts[0].detail
+    if check_outer && !filled && !cares(mine, 1, parts, 1, b.zone.len() > 0) && without_list_lengths(mine) == without_list_lengths(parts) {
+        return of_length_as(b, e, want_len, t)?
+    }
+    if parts[0].form == .List && mine[0].form == .List && (filled || cares(mine, 1, parts, 1, b.zone.len() > 0)) {
+        let out: exec.Ex = each_as(mut b, e, part_told(parts, 1), want_len)?
+        return if check_outer { of_length_as(b, out, want_len, t)? } else { move out }
+    }
     if parts[0].form == .Map && mine[0].form == .Map && (filled || cares(mine, 0, parts, 0, b.zone.len() > 0)) { return entries_as(mut b, e, parts)? }
     if parts[0].form == .Map && mine[0].form == .Struct && !tabular.is_union(mine, 0) && !tabular.is_tuple(mine, 0) {
         // The names and values of nothing needn't fit the map.
@@ -184,7 +195,10 @@ priv fn become(mut b: Binder, e: exec.Ex, parts: Vec<tabular.Part>) -> exec.Ex f
         return map_of_struct(mut b, e, mine, parts, t)?
     }
     if parts[0].form == .Struct && mine[0].form == .Struct && (filled || cares(mine, 0, parts, 0, b.zone.len() > 0)) && (tabular.is_union(parts, 0) == tabular.is_union(mine, 0)) { return fields_as(mut b, e, mine, parts, t)? }
-    if parts[0].form == .List && mine[0].form == .List && tabular.is_union(parts, 1) && !tabular.is_union(mine, 1) && !(mine[1].form == .Value && mine[1].typ == .Other) { return each_as(mut b, e, part_told(parts, 1))? }
+    if parts[0].form == .List && mine[0].form == .List && tabular.is_union(parts, 1) && !tabular.is_union(mine, 1) && !(mine[1].form == .Value && mine[1].typ == .Other) {
+        let out: exec.Ex = each_as(mut b, e, part_told(parts, 1), want_len)?
+        return if check_outer { of_length_as(b, out, want_len, t)? } else { move out }
+    }
     // A row as it was written changes value by value, so that comparisons with it are still seen for what they are.
     if e.op == .Pack && tabular.is_tuple(mine, 0) && tabular.is_tuple(parts, 0) && tabular.parts_of(parts, 0).len() == e.args.len() {
         let theirs: Vec<u64> = tabular.parts_of(parts, 0)
@@ -198,11 +212,18 @@ priv fn become(mut b: Binder, e: exec.Ex, parts: Vec<tabular.Part>) -> exec.Ex f
     }
     // An empty list takes any form.
     if t is .Nested(_) && widened(mine, parts) is .Some(w) && can_become(w, parts) {
-        if e.op == .Const && exec.reshaped(w, parts, exec.bytes_of(e.typ, e.s)) is .Some(made) { return const_of(t, made) }
-        return call_of(.Reshape, t, [exec.Ex { op: e.op, typ: whole_type(mut b, w), args: e.args.clone(), v: e.v, w: e.w, s: e.s.clone() }])
+        if e.op == .Const && exec.reshaped(w, parts, exec.bytes_of(e.typ, e.s)) is .Some(made) {
+            let out: exec.Ex = const_of(t, made)
+            return if check_outer { of_length_as(b, out, want_len, t)? } else { move out }
+        }
+        let out: exec.Ex = call_of(.Reshape, t, [exec.Ex { op: e.op, typ: whole_type(mut b, w), args: e.args.clone(), v: e.v, w: e.w, s: e.s.clone() }])
+        return if check_outer { of_length_as(b, out, want_len, t)? } else { move out }
     }
     // What can't be rewritten in place is cast value by value.
-    if parts[0].form == .List && mine[0].form == .List { return each_as(mut b, e, part_told(parts, 1))? }
+    if parts[0].form == .List && mine[0].form == .List {
+        let out: exec.Ex = each_as(mut b, e, part_told(parts, 1), want_len)?
+        return if check_outer { of_length_as(b, out, want_len, t)? } else { move out }
+    }
     if parts[0].form == .Map && mine[0].form == .Map { return entries_as(mut b, e, parts)? }
     if parts[0].form == .Struct && mine[0].form == .Struct && tabular.is_union(parts, 0) == tabular.is_union(mine, 0) { return fields_as(mut b, e, mine, parts, t)? }
     fail wrong("${type_text(b, e.typ)} can't become ${type_text(b, t)}")
@@ -242,6 +263,7 @@ priv fn same_members(x: [tabular.Part], y: [tabular.Part]) -> bool {
 /// other than UTC, which casts to and from TIMESTAMPTZ go by.
 priv fn cares(x: [tabular.Part], i: u64, y: [tabular.Part], j: u64, zone: bool) -> bool {
     if x[i].form != y[j].form { return false }
+    if y[j].form == .List && y[j].detail.len() > 0 && x[i].detail != y[j].detail { return true }
     if zone && x[i].form == .Value && x[i].typ != .Unknown && (x[i].typ is .TimestampTz | .TimestampTzNs) != (y[j].typ is .TimestampTz | .TimestampTzNs) { return true }
     if zone && x[i].form == .Value && part_kind(y[j]) == .Some(.TimeTz) && x[i].typ != .Unknown && part_kind(x[i]) != .Some(.TimeTz) { return true }
     // A variant tells what kind of moment it holds only as it is read.
@@ -484,10 +506,10 @@ priv fn list_parts(inner: Vec<tabular.Part>) -> Vec<tabular.Part> {
     out
 }
 
-/// `[a, b]`.
-priv fn list_of(mut b: Binder, es: Vec<exec.Ex>) -> exec.Ex fails { exec.Error } {
+/// `[a, b]`, or `array_value(a, b)` when `fixed`.
+priv fn list_of(mut b: Binder, es: Vec<exec.Ex>, fixed: bool = false) -> exec.Ex fails { exec.Error } {
     let (items, inner): (Vec<exec.Ex>, Vec<tabular.Part>) = alike(mut b, es, "a list")?
-    let parts: Vec<tabular.Part> = list_parts(inner)
+    let parts: Vec<tabular.Part> = list_parts_sized(inner, if fixed { es.len().to_i64() } else { 0 })
     // Lists are compared by their bytes, so -0.0 is 0.0 in them.
     for e in mut items { if e.op == .Const && e.typ is .Double | .Single { e.v = double_const(std.f64.from_bits(e.v.to_u64()) + 0.0).v } }
     if exec.list_bytes(parts, items) is .Some(made) { return const_of(whole_type(mut b, parts), made) }
@@ -521,16 +543,16 @@ priv fn map_from(mut b: Binder, ks: exec.Ex, vs: exec.Ex) -> exec.Ex fails { exe
 /// Both lists, one after the other. With `loose`, a null adds nothing.
 priv fn join_lists(mut b: Binder, x: exec.Ex, y: exec.Ex, loose: bool) -> exec.Ex fails { exec.Error } {
     let two: Vec<exec.Ex> = matched(mut b, [x.clone(), y.clone()], "a joined list")?
-    let t: exec.Type = two[0].typ
+    let t: exec.Type = unfixed_outer_type(mut b, two[0].typ)
     let list: bool = if t is .Nested(k) { b.shapes[k.to_u64()][0].form == .List } else { t == .Null }
     if !list { fail wrong("${type_text(b, t)} isn't a list") }
-    if two[0].op == .Null { return if loose { two[1].clone() } else { exec.Ex.null(t) } }
-    if two[1].op == .Null { return if loose { two[0].clone() } else { exec.Ex.null(t) } }
+    if two[0].op == .Null { return if loose { named(two[1].clone(), t) } else { exec.Ex.null(t) } }
+    if two[1].op == .Null { return if loose { named(two[0].clone(), t) } else { exec.Ex.null(t) } }
     if two[0].op == .Const && two[1].op == .Const && t is .Nested(_) {
-        if exec.joined_list_bytes(exec.bytes_of(t, two[0].s), exec.bytes_of(t, two[1].s)) is .Some(made) { return const_of(t, made) }
+        if exec.joined_list_bytes(exec.bytes_of(two[0].typ, two[0].s), exec.bytes_of(two[1].typ, two[1].s)) is .Some(made) { return const_of(t, made) }
     }
     let both: exec.Ex = call_of(.JoinLists, t, two)
-    if loose { coalesce([move both, two[0].clone(), two[1].clone()])? } else { both }
+    if loose { coalesce([move both, named(two[0].clone(), t), named(two[1].clone(), t)])? } else { both }
 }
 
 /// The lists `all` one after the other. A null counts as an empty one, so nothing but nulls makes an empty list.
@@ -546,11 +568,12 @@ priv fn all_joined(mut b: Binder, all: Vec<exec.Ex>) -> exec.Ex fails { exec.Err
 priv fn append_to(mut b: Binder, x: exec.Ex, e: exec.Ex) -> exec.Ex fails { exec.Error } { join_lists(mut b, x, list_of(mut b, [e.clone()])?, true)? }
 
 /// `x[from:to]` or `x[from:to:step]` of a list, or a slice of a text.
-priv fn slice(b: Binder, args: Vec<exec.Ex>, at: u64) -> exec.Ex fails { exec.Error } {
+priv fn slice(mut b: Binder, args: Vec<exec.Ex>, at: u64) -> exec.Ex fails { exec.Error } {
     let t: exec.Type = args[0].typ
     if t == .Null { return args[0].clone() }
     let ok: bool = if t is .Nested(k) { b.shapes[k.to_u64()][0].form == .List } else { t == .Text }
     if !ok { fail at_error(at, "a ${type_text(b, t)} has no slices") }
+    t = unfixed_outer_type(mut b, t)
     // `[]` stands for either end.
     let open: str = exec.show_bytes(.Blob, [0, 0, 0, 0])
     let ends: Vec<exec.Ex> = [args[1].clone(), args[2].clone()]
@@ -582,7 +605,7 @@ priv fn flattened(mut b: Binder, x: exec.Ex, times: u64) -> exec.Ex fails { exec
         // Of nothing but nulls, nothing is left.
         let bare: bool = shape[1].form == .Value && shape[1].typ == .Other
         if shape[1].form != .List && !bare { fail wrong("${type_text(b, out.typ)} isn't a list of lists") }
-        out = call_of(.Flatten, if bare { out.typ } else { part_type(mut b, shape, 1) }, [out.clone()])
+        out = call_of(.Flatten, if bare { unfixed_outer_type(mut b, out.typ) } else { unfixed_outer_type(mut b, part_type(mut b, shape, 1)) }, [out.clone()])
     }
     out
 }
@@ -590,10 +613,16 @@ priv fn flattened(mut b: Binder, x: exec.Ex, times: u64) -> exec.Ex fails { exec
 /// `e` as the list, or the list of lists, of `t` that `to` says, with as many elements as it asks for.
 priv fn cast_lists(mut b: Binder, e: exec.Ex, t: exec.Type, to: sql.TypeName) -> exec.Ex fails { exec.Error } {
     let parts: Vec<tabular.Part> = parts_for(b, t)?
-    for _ in 0..to.lists { parts = list_parts(parts) }
+    let plain_parts: Vec<tabular.Part> = parts.clone()
+    for i in 0..to.lists {
+        parts = list_parts_sized(parts, to.size_of(i))
+        plain_parts = list_parts(plain_parts)
+    }
+    let goal: exec.Type = whole_type(mut b, parts)
+    if e.typ == goal { return unmarked(e.clone()) }
     // A null in `JSON[2]` is null, and in `JSON[]` a JSON value.
-    let told: bool = to.length is .Some(_) && e.typ == .Text && is_json_list(parts)
-    let out: exec.Ex = if told { json_taken(e, whole_type(mut b, parts), 2) } else { become(mut b, sized(b, e, to.length)?, parts)? }
+    let told: bool = to.length is .Some(_) && e.typ == .Text && is_json_list(plain_parts)
+    let out: exec.Ex = if told { json_taken(e, whole_type(mut b, plain_parts), 2) } else { become(mut b, sized(b, e, to.length)?, plain_parts)? }
     if to.inner.len() > 0 {
         // From the outermost list on.
         let sizes: i64 = 0
@@ -603,14 +632,14 @@ priv fn cast_lists(mut b: Binder, e: exec.Ex, t: exec.Type, to: sql.TypeName) ->
             if k + 3 < to.lists && n > 0 { fail unsupported("a number of elements for lists more than three deep") }
             if k + 3 >= to.lists { sizes = sizes * exec.SIZE_STEP + n }
         }
-        if out.op == .Null { return out }
+        if out.op == .Null { return exec.Ex.null(goal) }
         if out.op == .Const {
-            if !exec.has_sizes(parts, exec.bytes_of(out.typ, out.s), sizes) { fail wrong("a list doesn't have as many elements as its type says") }
-            return out
+            if !exec.has_sizes(plain_parts, exec.bytes_of(out.typ, out.s), sizes) { fail wrong("a list doesn't have as many elements as its type says") }
+            return retyped(out, goal)
         }
-        return exec.Ex { op: .Call(.Reshape), typ: out.typ, args: [move out], v: sizes }
+        return exec.Ex { op: .Call(.Reshape), typ: goal, args: [move out], v: sizes }
     }
-    if to.length is .Some(n) { of_length(b, out, n)? } else { move out }
+    if to.length is .Some(n) { of_length_as(b, out, n, goal)? } else { move out }
 }
 
 /// `e`, which fails at once if it is a constant list that doesn't have `length` elements. Those of lists in it are for [[of_length]].

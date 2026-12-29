@@ -1,0 +1,164 @@
+/// Fixed-length list labels (`[N]` in `tabular.Part.detail` of `.List` parts).
+///
+/// The register and storage layout of `T[N]` are identical to `T[]`, so list lengths exist only in
+/// binder shapes and result metadata. `finished` erases them from `Plan` and `ColumnInfo` via
+/// [[plain_nested_map]], so the optimizer, planner, executor and scanner never see them.
+namespace engine
+
+/// `tabular.Part.detail` for a list of fixed length `n`, or empty for variable length.
+priv fn list_length_detail(n: i64) -> str { if n > 0 { "[$n]" } else { "" } }
+
+/// The fixed length encoded in `detail` (`"[2]"` -> `.Some(2)`), or `.None`.
+priv fn list_length_of(detail: str) -> Option<i64> {
+    if detail.len() < 3 || !detail.starts_with("[") || !detail.ends_with("]") { return .None }
+    let n: i64 = (try std.text.parse_i64(detail[1..detail.len() - 1])).ok()?
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// Whether any `.List` part in `parts` carries a fixed length.
+priv fn has_list_lengths(parts: [tabular.Part]) -> bool {
+    parts.any(|p: tabular.Part| -> bool { p.form == .List && p.detail.len() > 0 })
+}
+
+/// Whether `t` is a nested type with any fixed-length list inside it.
+priv fn has_list_lengths_type(b: Binder, t: exec.Type) -> bool {
+    let .Nested(k) = t else { return false }
+    has_list_lengths(b.shapes[k.to_u64()])
+}
+
+/// `parts` with every `.List` part's fixed length cleared.
+priv fn without_list_lengths(parts: [tabular.Part]) -> Vec<tabular.Part> {
+    let out: Vec<tabular.Part> = parts.to_vec()
+    for p in mut out { if p.form == .List { p.detail = "" } }
+    out
+}
+
+/// `parts` with stored list lengths `lengths` (parallel to `parts`) attached as `[N]` details.
+priv fn with_lengths(parts: Vec<tabular.Part>, lengths: Vec<i64>) -> Vec<tabular.Part> {
+    if lengths.len() == 0 { return parts.clone() }
+    let out: Vec<tabular.Part> = parts.clone()
+    for i in 0..std.num.min(out.len(), lengths.len()) {
+        if out[i].form == .List && lengths[i] > 0 { out[i].detail = list_length_detail(lengths[i]) }
+    }
+    out
+}
+
+/// List parts wrapping `inner`, with fixed length `length` when positive.
+priv fn list_parts_sized(inner: Vec<tabular.Part>, length: i64) -> Vec<tabular.Part> {
+    let out: Vec<tabular.Part> = [tabular.Part { form: .List, detail: list_length_detail(length), size: inner.len() + 1 }]
+    put_part(mut out, "element", inner)
+    out
+}
+
+/// Whether `a` and `c` are the same register, ignoring fixed list lengths.
+priv fn same_nested_register(b: Binder, a: exec.Type, c: exec.Type) -> bool {
+    if a == c { return true }
+    let (.Nested(k), .Nested(j)) = (a, c) else { return false }
+    without_list_lengths(b.shapes[k.to_u64()]) == without_list_lengths(b.shapes[j.to_u64()])
+}
+
+/// `t` with only its outermost `.List` fixed length cleared (`INT[2]` -> `INT[]`, `INT[2][3]` -> `INT[2][]`).
+priv fn unfixed_outer_type(mut b: Binder, t: exec.Type) -> exec.Type {
+    let .Nested(k) = t else { return t }
+    let parts: Vec<tabular.Part> = b.shapes[k.to_u64()].clone()
+    if parts.len() == 0 || parts[0].form != .List || parts[0].detail.len() == 0 { return t }
+    parts[0].detail = ""
+    whole_type(mut b, parts)
+}
+
+/// `e` with all fixed list lengths dropped from its type by relabelling (no runtime expression).
+priv fn drop_list_lengths(mut b: Binder, e: exec.Ex) -> exec.Ex {
+    let .Nested(k) = e.typ else { return unmarked(e.clone()) }
+    let parts: Vec<tabular.Part> = b.shapes[k.to_u64()].clone()
+    if !has_list_lengths(parts) { return unmarked(e.clone()) }
+    let to: Vec<tabular.Part> = without_list_lengths(parts)
+    let t: exec.Type = whole_type(mut b, to)
+    if e.op == .Pack {
+        let out: exec.Ex = retyped(e, t)
+        for a in mut out.args { a = drop_list_lengths(mut b, a) }
+        return out
+    }
+    named(unmarked(e.clone()), t)
+}
+
+/// `e` as type `t` with parts `to`, if its shape differs only in collations and/or list lengths
+/// without adding any fixed length that `e` does not already guarantee.
+priv fn relabelled_as(mut b: Binder, e: exec.Ex, t: exec.Type, to: [tabular.Part]) -> Option<exec.Ex> fails { exec.Error } {
+    let (.Nested(k), .Nested(_)) = (e.typ, t) else { return .None }
+    let mine: Vec<tabular.Part> = b.shapes[k.to_u64()].clone()
+    if mine.len() != to.len() || !(has_list_lengths(mine) || has_list_lengths(to)) { return .None }
+    for i in 0..to.len() {
+        if to[i].form == .List && to[i].detail.len() > 0 && mine[i].detail != to[i].detail { return .None }
+    }
+    if uncollated_parts(without_list_lengths(mine)) != uncollated_parts(without_list_lengths(to)) { return .None }
+    if e.op != .Pack { return .Some(named(e.clone(), t)) }
+    let out: exec.Ex = retyped(e, t)
+    let list: bool = to[0].form == .List
+    let inner: Vec<u64> = tabular.parts_of(to, 0)
+    for i in 0..out.args.len() { out.args[i] = become(mut b, e.args[i], exec.part_at(to, inner[if list { 0 } else { i }]))? }
+    .Some(move out)
+}
+
+/// Top-level fixed list lengths for `CREATE TABLE AS`: `(outer, inner_lengths)` up to three list levels,
+/// dropping lengths inside structs/maps, deeper than three levels, or inner lengths >= `SIZE_STEP`.
+priv fn ctas_lengths(t: exec.Type, shapes: Vec<Vec<tabular.Part>>) -> (i64, Vec<i64>) {
+    let .Nested(k) = t else { return (0, []) }
+    let parts: view Vec<tabular.Part> = shapes[k.to_u64()]
+    if parts.len() == 0 || parts[0].form != .List { return (0, []) }
+    let outer: i64 = list_length_of(parts[0].detail) ?? 0
+    let inner: Vec<i64> = []
+    for d in 1..std.num.min(parts.len(), 3) {
+        if parts[d].form != .List { break }
+        let n: i64 = list_length_of(parts[d].detail) ?? 0
+        inner.push(if n > 0 && n < exec.SIZE_STEP { n } else { 0 })
+    }
+    while inner.len() > 0 && inner[inner.len() - 1] == 0 { inner.truncate(inner.len() - 1) }
+    (outer, move inner)
+}
+
+/// `e` with `n` checked as its list length and typed as `goal`.
+priv fn of_length_as(b: Binder, e: exec.Ex, n: i64, goal: exec.Type) -> exec.Ex fails { exec.Error } {
+    if e.op == .Null { return exec.Ex.null(goal) }
+    let checked: exec.Ex = of_length(b, e, n)?
+    retyped(checked, goal)
+}
+
+/// Maps each shape index in `shapes` to its plain (length-stripped) shape index, appending any missing
+/// plain shape to `shapes`. Returns empty when no shape has a fixed list length.
+priv fn plain_nested_map(mut shapes: Vec<Vec<tabular.Part>>) -> Vec<u32> {
+    if !shapes.any(|s: Vec<tabular.Part>| -> bool { has_list_lengths(s) }) { return [] }
+    let map: Vec<u32> = []
+    let n: u64 = shapes.len()
+    for i in 0..n {
+        if !has_list_lengths(shapes[i]) {
+            map.push(i.to_u32())
+            continue
+        }
+        let plain: Vec<tabular.Part> = without_list_lengths(shapes[i])
+        let found: Option<u32> = .None
+        for k in 0..shapes.len() {
+            if shapes[k] == plain {
+                found = .Some(k.to_u32())
+                break
+            }
+        }
+        if found is .Some(k) {
+            map.push(k)
+        } else {
+            let at: u32 = shapes.len().to_u32()
+            shapes.push(move plain)
+            map.push(at)
+        }
+    }
+    map
+}
+
+/// `t` as registers and the planner see it, with scalar kinds erased and fixed-length list shapes mapped to plain shapes.
+priv fn erased_type(t: exec.Type, shapes: [u32]) -> exec.Type {
+    if t is .Nested(k) && k.to_u64() < shapes.len() { .Nested(shapes[k.to_u64()]) } else { t.kept() }
+}
+
+/// Whether casting `a` to `b` is a no-op once scalar kinds and fixed list lengths are erased.
+priv fn is_free_in(a: exec.Type, b: exec.Type, shapes: [u32]) -> bool {
+    is_free(a, b) || a is .Nested(_) && b is .Nested(_) && erased_type(a, shapes) == erased_type(b, shapes)
+}
