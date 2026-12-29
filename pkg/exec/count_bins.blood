@@ -134,7 +134,32 @@ pub fn Part.take_stock(mut x: Part, p: Prog, workers: u64) {
 /// How many groups are asked for.
 priv fn Prog.wanted(p: Prog) -> u64 { if p.best is .Some(b) { b.want } else { 0 } }
 
-pub fn Part.stock_of(x: Part, from: Shares, want: u64) -> Stock { joined_stock([x.stock_share(from, want, 0, x.n)], want) }
+pub fn Part.stock_of(x: Part, from: Shares, want: u64) -> Stock {
+    let xs: [i64] = x.shares(from)
+    let out = Stock { low: 0, total: 0, floor: 0, first: [] }
+    for v in xs[0..x.n] {
+        out.low = if v < out.low { v } else { out.low }
+        out.total = std.u64.saturating_add(out.total, v.to_u64())
+    }
+    if want == 0 || x.n == 0 { return out }
+    let non_neg: bool = out.low >= 0
+    if !non_neg { return joined_stock([x.stock_share(from, want, 0, x.n)], want) }
+    let sure: u64 = if x.loose { x.alone } else { x.n }
+    let near: Vec<(i64, u32)> = pick_top_range(xs, 0, sure, want, true)
+    if near.len() >= want {
+        let floor: i64 = near[0].0
+        for (v, _) in near { if v < floor { floor = v } }
+        out.floor = floor
+    }
+    if sure < x.n {
+        for v in pick_top_range(xs, sure, x.n, want, true) { near.push(v) }
+    }
+    if want <= MOST_LEADERS {
+        sort_pairs(mut near)
+        out.first = [g for (_, g) in near[std.u64.saturating_sub(near.len(), want)..near.len()]]
+    }
+    out
+}
 
 /// A stretch of the groups of a worker's table, `ws[worker].parts[part]`. Tables differ in size and cores in speed, so steps over all groups
 /// hand these out one at a time, and none waits for the worker with the most.
@@ -199,7 +224,7 @@ priv fn sort_pairs(mut xs: Vec<(i64, u32)>) {
 priv fn pick_top_range(xs: [i64], a: u64, b: u64, want: u64, non_neg: bool) -> Vec<(i64, u32)> {
     if b <= a || want == 0 { return [] }
     if b - a <= want { return [(xs[i], i.to_u32()) for i in a..b] }
-    if non_neg {
+    if non_neg && want > LEAST_NEAR {
         let hist: Vec<u32> = Vec.filled<u32>(STOCK_HIST, 0)
         let cap: i64 = (STOCK_HIST - 1).to_i64()
         for v in xs[a..b] {
@@ -234,7 +259,7 @@ priv fn pick_top_range(xs: [i64], a: u64, b: u64, want: u64, non_neg: bool) -> V
     }
     let room: u64 = std.num.max(want * 2, LEAST_NEAR)
     let near: Vec<(i64, u32)> = []
-    let bar: i64 = if non_neg { (STOCK_HIST - 2).to_i64() } else { 0 }
+    let bar: i64 = if non_neg && want > LEAST_NEAR { (STOCK_HIST - 2).to_i64() } else { 0 }
     for i in a..b {
         if xs[i] <= bar { continue }
         near.push((xs[i], i.to_u32()))
@@ -444,7 +469,7 @@ priv struct PreparedWorker {
 }
 
 /// Computes unstocked part stocks, non-flat/held string halves, and candidate leaders for worker `w` in one pass.
-priv fn prepare_worker_bounded(p: Prog, w: Worker, keyed: Vec<bool>, any_keyed: bool, from: Shares, want: u64, looks: bool, most: u64, maps: Option<[std.ReadMap]>) -> PreparedWorker {
+priv fn prepare_worker_bounded(layout: KeyLayout, w: Worker, keyed: Vec<bool>, any_keyed: bool, from: Shares, want: u64, looks: bool, most: u64, maps: Option<[std.ReadMap]>) -> PreparedWorker {
     let stocks: Vec<(u64, Stock)> = []
     for q in 0..w.parts.len() {
         if w.parts[q].stock is .None { stocks.push((q, w.parts[q].stock_of(from, want))) }
@@ -468,7 +493,7 @@ priv fn prepare_worker_bounded(p: Prog, w: Worker, keyed: Vec<bool>, any_keyed: 
         let picked: Vec<(u64, u64)> = worker_best_leaders(w, from, move at, std.num.max(want, SHARE_LEADERS))
         leaders = Vec.with_capacity<LeaderEntry>(picked.len())
         for (q, g) in picked {
-            let h: u64 = group_hash_one(p, w, halves, q, g, maps)
+            let h: u64 = group_hash_one(layout, w, halves, q, g, maps)
             leaders.push(LeaderEntry { part: q.to_u32(), group: g.to_u32(), hash: h, share: w.parts[q].shares(from)[g] })
         }
     }
@@ -486,7 +511,7 @@ priv struct FilledBins {
 /// Fills one worker's bins directly (computing any missing flat string halves and counting exact leader shares in the same pass).
 @overflow(wrap)
 priv fn fill_worker_bins(
-    p: Prog, ws: Vec<Worker>, k: u64, given_halves: Vec<Vec<u32>>, keyed: Vec<bool>, any_keyed: bool, from: Shares,
+    p: Prog, layout: KeyLayout, ws: Vec<Worker>, k: u64, given_halves: Vec<Vec<u32>>, keyed: Vec<bool>, any_keyed: bool, from: Shares,
     bits: u64, shift: u64, size: u64, part_starts: Vec<u64>, leaders: LeaderSet, need_leaders: bool, maps: Option<[std.ReadMap]>,
 ) -> FilledBins {
     let w: view Worker = ws[k]
@@ -517,7 +542,7 @@ priv fn fill_worker_bins(
         while from_g < x.n {
             let to_g: u64 = std.num.min(from_g + STRETCH_GROUPS, x.n)
             let xs: [i64] = x.shares(from)
-            let of: Vec<u32> = x.bins_and_leaders(p, ws, k, q, active_halves, bits, from_g, to_g, xs, leaders, need_leaders, mut leader_sums, maps)
+            let of: Vec<u32> = x.bins_and_leaders(p, layout, ws, k, q, active_halves, bits, from_g, to_g, xs, leaders, need_leaders, mut leader_sums, maps)
             add_shares(of, xs[from_g..to_g], shift, mut sums.slice_mut(0, size))
             done.push((b + s, move of))
             from_g = to_g
@@ -530,7 +555,7 @@ priv fn fill_worker_bins(
 /// Fills one lane's bin totals and leader counts by claiming stretches from `turn`.
 @overflow(wrap)
 priv fn fill_bin_lane(
-    p: Prog, ws: Vec<Worker>, halves: Vec<Vec<Vec<u32>>>, jobs: Vec<TableRun>, from: Shares, bits: u64, shift: u64, size: u64,
+    p: Prog, layout: KeyLayout, ws: Vec<Worker>, halves: Vec<Vec<Vec<u32>>>, jobs: Vec<TableRun>, from: Shares, bits: u64, shift: u64, size: u64,
     leaders: LeaderSet, need_leaders: bool, maps: Option<[std.ReadMap]>, turn: std.sync.Atomic<u64>,
 ) -> FilledBins {
     let sums: Vec<u16> = Vec.filled<u16>(size, 0)
@@ -542,7 +567,7 @@ priv fn fill_bin_lane(
         let j: TableRun = jobs[i]
         let x: view Part = ws[j.worker].parts[j.part]
         let xs: [i64] = x.shares(from)
-        let of: Vec<u32> = x.bins_and_leaders(p, ws, j.worker, j.part, halves[j.worker], bits, j.from, j.to, xs, leaders, need_leaders, mut leader_sums, maps)
+        let of: Vec<u32> = x.bins_and_leaders(p, layout, ws, j.worker, j.part, halves[j.worker], bits, j.from, j.to, xs, leaders, need_leaders, mut leader_sums, maps)
         add_shares(of, xs[j.from..j.to], shift, mut sums.slice_mut(0, size))
         done.push((i, move of))
     }
@@ -551,17 +576,17 @@ priv fn fill_bin_lane(
 
 /// Runs stretch-claiming bin-filling lanes in parallel.
 priv fn run_fill_lanes(
-    p: Prog, ws: Vec<Worker>, halves: Vec<Vec<Vec<u32>>>, jobs: Vec<TableRun>, from: Shares, bits: u64, shift: u64, size: u64,
+    p: Prog, layout: KeyLayout, ws: Vec<Worker>, halves: Vec<Vec<Vec<u32>>>, jobs: Vec<TableRun>, from: Shares, bits: u64, shift: u64, size: u64,
     leaders: LeaderSet, need_leaders: bool, maps: Option<[std.ReadMap]>,
 ) -> Vec<FilledBins> needs { std.tasks.Tasks } {
     let lane_count: u64 = std.num.min(ws.len(), jobs.len())
     let turn: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     if lane_count <= 1 {
-        return [fill_bin_lane(p, ws, halves, jobs, from, bits, shift, size, leaders, need_leaders, maps, turn)]
+        return [fill_bin_lane(p, layout, ws, halves, jobs, from, bits, shift, size, leaders, need_leaders, maps, turn)]
     }
     let lanes: Vec<u64> = [k for k in 0..lane_count]
     std.tasks.par_map_dynamic<u64, FilledBins>(lanes, 1, |_k: u64| -> FilledBins {
-        fill_bin_lane(p, ws, halves, jobs, from, bits, shift, size, leaders, need_leaders, maps, turn)
+        fill_bin_lane(p, layout, ws, halves, jobs, from, bits, shift, size, leaders, need_leaders, maps, turn)
     })
 }
 
@@ -571,7 +596,7 @@ priv const HASHED_GROUPS: u64 = 2_048
 /// Computes the bin of each group in `from..to` and, when `need_leaders`, accumulates exact shares of matching leaders in one pass.
 @overflow(wrap)
 priv fn Part.bins_and_leaders(
-    x: Part, p: Prog, ws: Vec<Worker>, worker: u64, part: u64, halves: Vec<Vec<u32>>, bits: u64, first: u64, last: u64,
+    x: Part, p: Prog, layout: KeyLayout, ws: Vec<Worker>, worker: u64, part: u64, halves: Vec<Vec<u32>>, bits: u64, first: u64, last: u64,
     xs: [i64], leaders: LeaderSet, need_leaders: bool, mut leader_sums: Vec<i64>, maps: Option<[std.ReadMap]>,
 ) -> Vec<u32> {
     let less: u32 = (COUNT_BITS + MORE_BITS - bits).to_u32()
@@ -590,9 +615,13 @@ priv fn Part.bins_and_leaders(
         std.slice.fill<u64>(mut hs.slice_mut(0, m), 0)
         for k in 0..x.keys.len() {
             let col: [i64] = x.keys[k][from..from + m]
-            if p.meta[p.outs[k].to_u64()].names is .Own(d) {
-                let of: [u32] = halves[d]
-                for e in 0..m { hs[e] = mix(hs[e], if x.is_null(from + e, k) { 0 } else { of[col[e].to_u64()].to_i64() }) }
+            if layout.kind[k] >= 0 {
+                let of: [u32] = halves[layout.kind[k].to_u64()]
+                if has_marks {
+                    for e in 0..m { hs[e] = mix(hs[e], if x.is_null(from + e, k) { 0 } else { of[col[e].to_u64()].to_i64() }) }
+                } else {
+                    for e in 0..m { hs[e] = mix(hs[e], of[col[e].to_u64()].to_i64()) }
+                }
             } else if has_marks {
                 for e in 0..m { hs[e] = mix(hs[e], if x.is_null(from + e, k) { 0 } else { col[e] }) }
             } else { hash_column(col, m, k == 0, mut hs.slice_mut(0, m)) }
@@ -602,7 +631,7 @@ priv fn Part.bins_and_leaders(
             out.push(((h * PRIME) >> (64 - bits)).to_u32())
             let w0: u64 = sieve[(h >> 44) & smask]
             if ((w0 >> ((h >> 32) & 63)) & (w0 >> ((h >> 38) & 63)) & 1) != 0 {
-                let lid: u64 = probe_leader(p, ws, leaders, worker, part, from + e, h, maps)
+                let lid: u64 = probe_leader(layout, ws, leaders, worker, part, from + e, h, maps)
                 if lid != FREE { leader_sums[lid] = std.i64.saturating_add(leader_sums[lid], xs[from + e]) }
             }
         }
@@ -627,7 +656,11 @@ priv fn Part.bins(x: Part, p: Prog, halves: Vec<Vec<u32>>, bits: u64, first: u64
             let xs: [i64] = x.keys[k][from..from + m]
             if p.meta[p.outs[k].to_u64()].names is .Own(d) {
                 let of: [u32] = halves[d]
-                for e in 0..m { hs[e] = mix(hs[e], if x.is_null(from + e, k) { 0 } else { of[xs[e].to_u64()].to_i64() }) }
+                if has_marks {
+                    for e in 0..m { hs[e] = mix(hs[e], if x.is_null(from + e, k) { 0 } else { of[xs[e].to_u64()].to_i64() }) }
+                } else {
+                    for e in 0..m { hs[e] = mix(hs[e], of[xs[e].to_u64()].to_i64()) }
+                }
             } else if has_marks {
                 for e in 0..m { hs[e] = mix(hs[e], if x.is_null(from + e, k) { 0 } else { xs[e] }) }
             } else { hash_column(xs, m, k == 0, mut hs.slice_mut(0, m)) }
@@ -716,6 +749,7 @@ priv fn drop_bounded(mut cx: Context, p: Prog, mut ws: Vec<Worker>, used: Vec<bo
     let want: u64 = if least is .Some(_) { 0 } else { p.wanted() }
     let looks: bool = least is .None && !(from is .Pairs(_)) && want * 2 <= MOST_LEADERS
     let most: u64 = if looks { std.num.min(want, std.num.max(ADDED_LEADERS / parts, 1)) } else { 0 }
+    let layout: KeyLayout = make_key_layout(p)
     if fused_finish && !(all_small_fused && groups <= STRETCH_GROUPS * ws.len()) {
         std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_: u64, mut some: [Worker]| { some[0].finish_part_with(p, cx, true) })
         all_small_fused = false
@@ -740,7 +774,7 @@ priv fn drop_bounded(mut cx: Context, p: Prog, mut ws: Vec<Worker>, used: Vec<bo
             let hs: Vec<Vec<u32>> = if any_keyed {
                 [if keyed[d] && (some[0].0.own[d].holds || !some[0].0.own[d].is_flat()) { some[0].0.own[d].halves() } else { [] } for d in 0..keyed.len()]
             } else { [] }
-            let ls: Vec<LeaderEntry> = if looks && some[0].0.parts.len() > 0 { fetch_leader_entries(p, some[0].0, hs, from, most, want, maps) } else { [] }
+            let ls: Vec<LeaderEntry> = if looks && some[0].0.parts.len() > 0 { fetch_leader_entries(layout, some[0].0, hs, from, most, want, maps) } else { [] }
             some[0].1 = move hs
             some[0].2 = move ls
         })
@@ -754,10 +788,10 @@ priv fn drop_bounded(mut cx: Context, p: Prog, mut ws: Vec<Worker>, used: Vec<bo
     } else if small_parts {
         // One barrier computes unstocked stocks, held/split string halves, and candidate leaders per worker.
         let prepared: Vec<PreparedWorker> = if ws.len() <= 1 {
-            [prepare_worker_bounded(p, w, keyed, any_keyed, from, want, looks, most, maps) for w in ws]
+            [prepare_worker_bounded(layout, w, keyed, any_keyed, from, want, looks, most, maps) for w in ws]
         } else {
             std.tasks.par_map<Worker, PreparedWorker>(ws, |w: Worker| -> PreparedWorker {
-                prepare_worker_bounded(p, w, keyed, any_keyed, from, want, looks, most, maps)
+                prepare_worker_bounded(layout, w, keyed, any_keyed, from, want, looks, most, maps)
             })
         }
         for k in 0..prepared.len() {
@@ -790,15 +824,15 @@ priv fn drop_bounded(mut cx: Context, p: Prog, mut ws: Vec<Worker>, used: Vec<bo
             pre_halves = [[] for _ in ws]
         }
         leader_entries = if parts * most <= 256 {
-            [fetch_leader_entries(p, ws[k], pre_halves[k], from, most, want, maps) for k in 0..ws.len()]
+            [fetch_leader_entries(layout, ws[k], pre_halves[k], from, most, want, maps) for k in 0..ws.len()]
         } else {
             let ks: Vec<u64> = [k for k in 0..ws.len()]
             std.tasks.par_map<u64, Vec<LeaderEntry>>(ks, |k: u64| -> Vec<LeaderEntry> {
-                fetch_leader_entries(p, ws[k], pre_halves[k], from, most, want, maps)
+                fetch_leader_entries(layout, ws[k], pre_halves[k], from, most, want, maps)
             })
         }
     }
-    let leaders: LeaderSet = if looks { build_leader_set(p, ws, leader_entries, want, maps) } else { empty_leader_set() }
+    let leaders: LeaderSet = if looks { build_leader_set(layout, ws, leader_entries, want, maps) } else { empty_leader_set() }
     floor = std.num.max(floor, leaders.floor)
     if !looks { likely = floor }
     // By what is sure: the floors of the workers may add up to far more than any group has.
@@ -811,8 +845,9 @@ priv fn drop_bounded(mut cx: Context, p: Prog, mut ws: Vec<Worker>, used: Vec<bo
     // Shares are rounded up to multiples of a power of two, so that what will likely decide fits a bin.
     let shift: u64 = 0
     while std.num.max(floor, likely).to_u64() >> shift > FULL { shift += 1 }
-    // By Markov's inequality, at most `total / floor` bins can reach `floor`; count exact leader shares during bin filling when that bound is large.
+    // By Markov's inequality, at most `total / floor` bins can reach `floor`; raise `floor` via exact leader shares when that bound is large.
     let need_leaders: bool = looks && leaders.refs.len() >= want && (floor <= 0 || total / floor.to_u64() > std.num.max(std.u64.saturating_mul(want, 16), 256))
+    let fuse_leaders: bool = need_leaders && small_parts && any_keyed
     let jobs: Vec<TableRun> = table_runs(ws, |_x: Part| -> bool { true })
     let part_starts: Vec<Vec<u64>> = [[0u64 for _ in w.parts] for w in ws]
     for i in 0..jobs.len() { if jobs[i].from == 0 { part_starts[jobs[i].worker][jobs[i].part] = i } }
@@ -820,10 +855,10 @@ priv fn drop_bounded(mut cx: Context, p: Prog, mut ws: Vec<Worker>, used: Vec<bo
     let filled: Vec<FilledBins> = if groups <= STRETCH_GROUPS * ws.len() {
         let active: Vec<u64> = [k for k in 0..ws.len() if ws[k].parts.len() > 0]
         let got: Vec<FilledBins> = if active.len() <= 1 {
-            [fill_worker_bins(p, ws, k, halves[k], keyed, any_keyed, from, bits, shift, size, part_starts[k], leaders, need_leaders, maps) for k in active]
+            [fill_worker_bins(p, layout, ws, k, halves[k], keyed, any_keyed, from, bits, shift, size, part_starts[k], leaders, fuse_leaders, maps) for k in active]
         } else {
             std.tasks.par_map<u64, FilledBins>(active, |k: u64| -> FilledBins {
-                fill_worker_bins(p, ws, k, halves[k], keyed, any_keyed, from, bits, shift, size, part_starts[k], leaders, need_leaders, maps)
+                fill_worker_bins(p, layout, ws, k, halves[k], keyed, any_keyed, from, bits, shift, size, part_starts[k], leaders, fuse_leaders, maps)
             })
         }
         for i in 0..active.len() {
@@ -842,20 +877,24 @@ priv fn drop_bounded(mut cx: Context, p: Prog, mut ws: Vec<Worker>, used: Vec<bo
                 halves = move built
             }
         }
-        run_fill_lanes(p, ws, halves, jobs, from, bits, shift, size, leaders, need_leaders, maps)
+        run_fill_lanes(p, layout, ws, halves, jobs, from, bits, shift, size, leaders, false, maps)
     }
     // By stretch.
     let bins: Vec<Vec<u32>> = [[] for _ in jobs]
     let shares: Vec<Vec<u16>> = []
-    let leader_all: Vec<i64> = if need_leaders { Vec.filled<i64>(leaders.refs.len(), 0) } else { [] }
+    let leader_all: Vec<i64> = if fuse_leaders { Vec.filled<i64>(leaders.refs.len(), 0) } else { [] }
     for f in move filled {
         for (i, of) in move f.done { bins[i] = move of }
         shares.push(move f.sums)
-        if need_leaders {
+        if fuse_leaders {
             for g in 0..leader_all.len() { leader_all[g] = std.i64.saturating_add(leader_all[g], f.leader_sums[g]) }
         }
     }
-    if need_leaders { floor = std.num.max(floor, nth_most(mut leader_all, want)) }
+    if fuse_leaders {
+        floor = std.num.max(floor, nth_most(mut leader_all, want))
+    } else if need_leaders {
+        floor = std.num.max(floor, leaders_floor_marked(layout, ws, halves, from, leaders, jobs, part_starts, bins, bits, want, maps))
+    }
     if floor.to_u64() <= mean + mean / 2 { return .None }
     // A full bin may hold any number.
     let enough: u32 = std.num.min(floor.to_u64() >> shift, FULL).to_u32()
@@ -875,7 +914,7 @@ priv fn drop_bounded(mut cx: Context, p: Prog, mut ws: Vec<Worker>, used: Vec<bo
     }
     shares = []
     if can_finish_bounded(cx, p, ws, any_keyed) {
-        if finish_top_bounded(mut cx, p, mut ws, halves, jobs, part_starts, bins, live, maps) is .Some(table) { return .Some(table) }
+        if finish_top_bounded(mut cx, p, layout, mut ws, mut halves, jobs, part_starts, mut bins, live, maps) is .Some(table) { return .Some(table) }
     }
     filter_bounded(p, mut ws, used, groups, jobs, part_starts, bins, live, maps)
     .None

@@ -306,7 +306,7 @@ priv const LOCAL_GROUPS: u64 = 65_536
 /// The same where strings are among the keys, which take the cache too.
 priv const LOCAL_TEXTS: u64 = 16_384
 /// Minimum per-worker pre-freeze text-key limit on the first part when scaled down across many workers.
-priv const MIN_LOCAL_TEXTS: u64 = 2_048
+priv const MIN_LOCAL_TEXTS: u64 = 1_024
 
 /// Per-worker pre-freeze group limit for a worker's first part with text keys: bounds aggregate L2/L3 hash-table
 /// footprint across many cores and multiple text key dictionaries, ramping back to [[LOCAL_TEXTS]] on later parts.
@@ -358,7 +358,15 @@ pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Work
     for d in carried_texts(p) { w.own[d].known_part = CARRIED_KNOWN_PART }
     let key_dicts: u64 = 0
     for st in w.storing { if st == .Keys { key_dicts += 1 } }
-    if key_dicts > 0 { w.limit = first_part_text_limit(cx.workers, key_dicts) }
+    // Scale part 0's text-key freeze limit down on many-core scans so workers' unfrozen tables fit in shared cache,
+    // except on huge scans where every worker will fill multiple full parts anyway.
+    if key_dicts > 0 {
+        w.limit = if p.given == 0 || p.given / std.num.max(cx.workers * key_dicts, 1) < LOCAL_GROUPS * 8 {
+            first_part_text_limit(cx.workers, key_dicts)
+        } else {
+            LOCAL_TEXTS
+        }
+    }
     for _ in p.trees { w.kids.push([]) }
     for t in p.looks { w.sights.push(Sight.new(t.len())) }
     for _ in p.calls { w.caches.push(Cache { state: [], vals: [] }) }
@@ -2587,12 +2595,12 @@ priv fn Worker.stores_texts(w: Worker, n: u64) -> bool {
 /// goes to memory that was not in use yet. Pages of the room that no group takes are never touched.
 priv fn Worker.make_frozen_room(mut w: Worker, cx: Context) {
     let full: u64 = std.num.max(w.limit, LOCAL_GROUPS) * FROZEN_GROUPS + BATCH
-    // On a worker's first part the remaining scan size is unknown and part 0 sets aside at [[LOCAL_GROUPS]] when
-    // scaled down; capping the first reservation avoids simultaneous multi-MB mmap_lock contention across many cores.
-    let n: u64 = if w.parts.len() == 0 { std.num.min(full, LOCAL_GROUPS + BATCH) } else { full }
+    // On a scaled-down first text part the remaining scan size is unknown; capping the first reservation avoids
+    // simultaneous multi-MB mmap_lock contention and over-reservation across many cores.
+    let n: u64 = if w.parts.len() == 0 && w.limit < LOCAL_TEXTS { std.num.min(full, std.num.max(w.groups.n * 4, 16_384)) } else { full }
     // A state has up to seven columns, few have more than two.
     let columns: u64 = w.groups.nk + w.states.len() * 2 + 1
-    if n * columns * 8 > cx.disk.memory / cx.workers / ROOM_SHARE { return }
+    if full * columns * 8 > cx.disk.memory / cx.workers / ROOM_SHARE { return }
     for k in 0..w.groups.nk { reserve_to(mut w.groups.keys[k], n) }
     reserve_to(mut w.rows, n)
     for s in mut w.states { if !s.spec.distinct { s.reserve(n) } }
@@ -2682,8 +2690,11 @@ pub fn Worker.finish_part_with(mut w: Worker, p: Prog, cx: Context, last: bool =
     w.half = 0
     if n == 0 { return }
     w.whole = false
-    // [[losing_dicts]] needs all tables: also the last one, and those that end where rising keys start over.
-    if w.own.len() > 0 { w.sketch_keys() }
+    // [[losing_dicts]] needs all tables (including the last) when any aggregate state owns winner strings;
+    // [[Worker.better_limit]] only reads the sketch when starting another part (`!last`).
+    if w.own.len() > 0 && (!last || p.states.any(|s: StateSpec| -> bool { s.names is .Own(_) && !s.distinct && s.kind is .MinText | .MaxText | .LeastBy | .MostBy | .Any })) {
+        w.sketch_keys()
+    }
     let blind: bool = w.repeats_keys()
     // One that begins with frozen texts isn't frozen itself, see [[Worker.set_aside]], but may have a text twice just as well. That happens
     // where keys that were numbered as they came no longer are, because a filter dropped the row that a text was new in.

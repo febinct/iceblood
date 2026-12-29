@@ -62,14 +62,40 @@ priv struct TopWinner {
     priv group: u32,
 }
 
+/// Precomputed grouping key column layout so hot key hashing and equality avoid per-call metadata lookups.
+priv struct KeyLayout {
+    priv plain: Vec<u64>,
+    priv own: Vec<(u64, u64)>,
+    priv kind: Vec<i64>,
+}
+
+priv fn make_key_layout(p: Prog) -> KeyLayout {
+    let plain: Vec<u64> = []
+    let own: Vec<(u64, u64)> = []
+    let kind: Vec<i64> = Vec.with_capacity<i64>(p.outs.len())
+    for c in 0..p.outs.len() {
+        if p.meta[p.outs[c].to_u64()].names is .Own(d) {
+            own.push((c, d))
+            kind.push(d.to_i64())
+        } else {
+            plain.push(c)
+            kind.push(-1)
+        }
+    }
+    KeyLayout { plain: move plain, own: move own, kind: move kind }
+}
+
 /// 64-bit key hash of group `g` of part `q` in worker `w`, matching the hash that [[Part.bins]] computes.
 @inline
 @overflow(wrap)
-priv fn group_hash_one(p: Prog, w: Worker, halves: Vec<Vec<u32>>, q: u64, g: u64, maps: Option<[std.ReadMap]>) -> u64 {
+priv fn group_hash_one(layout: KeyLayout, w: Worker, halves: Vec<Vec<u32>>, q: u64, g: u64, maps: Option<[std.ReadMap]>) -> u64 {
     let x: view Part = w.parts[q]
+    let has_marks: bool = x.marks.len() > 0
+    let m: u64 = if has_marks { x.marks[g] } else { 0 }
     let h: u64 = 0
     for k in 0..x.keys.len() {
-        let v: i64 = if part_is_null(x, g, k) { 0 } else if p.meta[p.outs[k].to_u64()].names is .Own(d) {
+        let v: i64 = if has_marks && ((m >> k) & 1) != 0 { 0 } else if layout.kind[k] >= 0 {
+            let d: u64 = layout.kind[k].to_u64()
             if d < halves.len() && halves[d].len() > 0 {
                 halves[d][x.keys[k][g].to_u64()].to_i64()
             } else {
@@ -83,36 +109,31 @@ priv fn group_hash_one(p: Prog, w: Worker, halves: Vec<Vec<u32>>, q: u64, g: u64
 
 /// Whether group `(k1, q1, g1)` and group `(k2, q2, g2)` have equal keys across all columns, reading text bytes in place.
 @inline
-priv fn same_group_key(p: Prog, ws: Vec<Worker>, k1: u64, q1: u64, g1: u64, k2: u64, q2: u64, g2: u64, maps: Option<[std.ReadMap]>) -> bool {
+priv fn same_group_key(layout: KeyLayout, ws: Vec<Worker>, k1: u64, q1: u64, g1: u64, k2: u64, q2: u64, g2: u64, maps: Option<[std.ReadMap]>) -> bool {
     let x1: view Part = ws[k1].parts[q1]
     let x2: view Part = ws[k2].parts[q2]
     let m1: u64 = if x1.marks.len() > 0 { x1.marks[g1] } else { 0 }
     let m2: u64 = if x2.marks.len() > 0 { x2.marks[g2] } else { 0 }
     if m1 != m2 { return false }
-    for c in 0..x1.keys.len() {
-        if (m1 >> c) & 1 != 0 { continue }
-        if !(p.meta[p.outs[c].to_u64()].names is .Own(_)) {
-            if x1.keys[c][g1] != x2.keys[c][g2] { return false }
-        }
+    for c in layout.plain {
+        if (m1 >> c) & 1 == 0 && x1.keys[c][g1] != x2.keys[c][g2] { return false }
     }
-    for c in 0..x1.keys.len() {
+    for (c, d) in layout.own {
         if (m1 >> c) & 1 != 0 { continue }
-        if p.meta[p.outs[c].to_u64()].names is .Own(d) {
-            let id1: u64 = x1.keys[c][g1].to_u64()
-            let id2: u64 = x2.keys[c][g2].to_u64()
-            if k1 == k2 && id1 == id2 { continue }
-            if !parquet.same_bytes(ws[k1].own[d].at_mapped(maps, id1), ws[k2].own[d].at_mapped(maps, id2)) { return false }
-        }
+        let id1: u64 = x1.keys[c][g1].to_u64()
+        let id2: u64 = x2.keys[c][g2].to_u64()
+        if k1 == k2 && id1 == id2 { continue }
+        if !parquet.same_bytes(ws[k1].own[d].at_mapped(maps, id1), ws[k2].own[d].at_mapped(maps, id2)) { return false }
     }
     true
 }
 
 /// Collects one worker's candidate leaders with their 64-bit group hashes, without copying key strings.
-priv fn fetch_leader_entries(p: Prog, w: Worker, halves: Vec<Vec<u32>>, from: Shares, most: u64, want: u64, maps: Option<[std.ReadMap]>) -> Vec<LeaderEntry> {
+priv fn fetch_leader_entries(layout: KeyLayout, w: Worker, halves: Vec<Vec<u32>>, from: Shares, most: u64, want: u64, maps: Option<[std.ReadMap]>) -> Vec<LeaderEntry> {
     let at: Vec<(u64, u64)> = worker_best_leaders(w, from, worker_leaders(w, most), std.num.max(want, SHARE_LEADERS))
     let out: Vec<LeaderEntry> = Vec.with_capacity<LeaderEntry>(at.len())
     for (q, g) in at {
-        let h: u64 = group_hash_one(p, w, halves, q, g, maps)
+        let h: u64 = group_hash_one(layout, w, halves, q, g, maps)
         let s: i64 = w.parts[q].shares(from)[g]
         out.push(LeaderEntry { part: q.to_u32(), group: g.to_u32(), hash: h, share: s })
     }
@@ -121,7 +142,7 @@ priv fn fetch_leader_entries(p: Prog, w: Worker, halves: Vec<Vec<u32>>, from: Sh
 
 /// Deduplicates share `s` of all workers' leader candidates in place by 64-bit hash and exact key comparison.
 @overflow(wrap)
-priv fn meet_leader_entries_share(p: Prog, ws: Vec<Worker>, found: Vec<Vec<LeaderEntry>>, shares: u64, s: u64, maps: Option<[std.ReadMap]>) -> MetLeaders {
+priv fn meet_leader_entries_share(layout: KeyLayout, ws: Vec<Worker>, found: Vec<Vec<LeaderEntry>>, shares: u64, s: u64, maps: Option<[std.ReadMap]>) -> MetLeaders {
     let est: u64 = 0
     for f in found { est += f.len() }
     let cap: u64 = 64
@@ -153,7 +174,7 @@ priv fn meet_leader_entries_share(p: Prog, ws: Vec<Worker>, found: Vec<Vec<Leade
                 if (sl ^ h) >> 32 == 0 {
                     let idx: u64 = sl & 0xffff_ffff
                     let r: LeaderRef = refs[idx]
-                    if r.hash == h && same_group_key(p, ws, r.worker.to_u64(), r.part.to_u64(), r.group.to_u64(), k, e.part.to_u64(), e.group.to_u64(), maps) {
+                    if r.hash == h && same_group_key(layout, ws, r.worker.to_u64(), r.part.to_u64(), r.group.to_u64(), k, e.part.to_u64(), e.group.to_u64(), maps) {
                         hit = idx
                         break
                     }
@@ -175,18 +196,18 @@ priv fn meet_leader_entries_share(p: Prog, ws: Vec<Worker>, found: Vec<Vec<Leade
 
 /// Deduplicates candidate leaders across workers without copying strings, and builds an L1-sized probe table for them.
 @overflow(wrap)
-priv fn build_leader_set(p: Prog, ws: Vec<Worker>, found: Vec<Vec<LeaderEntry>>, want: u64, maps: Option<[std.ReadMap]>) -> LeaderSet needs { std.tasks.Tasks } {
+priv fn build_leader_set(layout: KeyLayout, ws: Vec<Worker>, found: Vec<Vec<LeaderEntry>>, want: u64, maps: Option<[std.ReadMap]>) -> LeaderSet needs { std.tasks.Tasks } {
     let total: u64 = 0
     for f in found { total += f.len() }
     if total == 0 { return empty_leader_set() }
-    let raw_shares: u64 = std.num.clamp(total / SHARE_LEADERS, 1, ws.len())
+    let raw_shares: u64 = std.num.clamp(total / (SHARE_LEADERS / 2), 1, ws.len())
     let shares: u64 = 1
     while shares * 2 <= raw_shares { shares *= 2 }
     let met: Vec<MetLeaders> = if shares <= 1 {
-        [meet_leader_entries_share(p, ws, found, 1, 0, maps)]
+        [meet_leader_entries_share(layout, ws, found, 1, 0, maps)]
     } else {
         let each: Vec<u64> = [s for s in 0..shares]
-        std.tasks.par_map_dynamic<u64, MetLeaders>(each, 1, |s: u64| -> MetLeaders { meet_leader_entries_share(p, ws, found, shares, s, maps) })
+        std.tasks.par_map_dynamic<u64, MetLeaders>(each, 1, |s: u64| -> MetLeaders { meet_leader_entries_share(layout, ws, found, shares, s, maps) })
     }
     let total_met: u64 = 0
     let all_non_neg: bool = true
@@ -267,7 +288,7 @@ priv fn build_leader_set(p: Prog, ws: Vec<Worker>, found: Vec<Vec<LeaderEntry>>,
 /// Probes `leaders` for group `(k, q, g)` with 64-bit hash `h`. Returns its leader index, or `FREE`.
 @inline
 @overflow(wrap)
-priv fn probe_leader(p: Prog, ws: Vec<Worker>, leaders: LeaderSet, k: u64, q: u64, g: u64, h: u64, maps: Option<[std.ReadMap]>) -> u64 {
+priv fn probe_leader(layout: KeyLayout, ws: Vec<Worker>, leaders: LeaderSet, k: u64, q: u64, g: u64, h: u64, maps: Option<[std.ReadMap]>) -> u64 {
     let at: u64 = h & leaders.mask
     let sl: u64 = leaders.slots[at]
     if sl == FREE { return FREE }
@@ -275,13 +296,58 @@ priv fn probe_leader(p: Prog, ws: Vec<Worker>, leaders: LeaderSet, k: u64, q: u6
         if (sl ^ h) >> 32 == 0 {
             let idx: u64 = sl & 0xffff_ffff
             let r: LeaderRef = leaders.refs[idx]
-            if r.hash == h && same_group_key(p, ws, r.worker.to_u64(), r.part.to_u64(), r.group.to_u64(), k, q, g, maps) { return idx }
+            if r.hash == h && same_group_key(layout, ws, r.worker.to_u64(), r.part.to_u64(), r.group.to_u64(), k, q, g, maps) { return idx }
         }
         at = (at + 1) & leaders.mask
         sl = leaders.slots[at]
         if sl == FREE { return FREE }
     }
     FREE
+}
+
+/// Computes exact leader floor for large multi-stretch scans by probing only groups whose bin holds a leader,
+/// preserving precomputed `Part.stock.bins` and avoiding per-group sieve checks across millions of groups.
+@overflow(wrap)
+priv fn leaders_floor_marked(
+    layout: KeyLayout, ws: Vec<Worker>, halves: Vec<Vec<Vec<u32>>>, from: Shares, leaders: LeaderSet,
+    jobs: Vec<TableRun>, part_starts: Vec<Vec<u64>>, bins: Vec<Vec<u32>>, bits: u64, want: u64, maps: Option<[std.ReadMap]>,
+) -> i64 needs { std.tasks.Tasks } {
+    if leaders.refs.len() < want { return 0 }
+    let marks: Vec<u64> = Vec.filled<u64>((1u64 << bits) / 64 + 1, 0)
+    for r in leaders.refs {
+        let b: u64 = bins[part_starts[r.worker.to_u64()][r.part.to_u64()] + r.group.to_u64() / STRETCH_GROUPS][r.group.to_u64() % STRETCH_GROUPS].to_u64()
+        marks[b >> 6] = marks[b >> 6] | (1u64 << (b & 63))
+    }
+    let found: Vec<Vec<(u64, i64)>> = if jobs.len() <= 1 {
+        [leader_hits_marked(layout, ws, halves, from, leaders, jobs[i], bins[i], marks, maps) for i in 0..jobs.len()]
+    } else {
+        let each: Vec<u64> = [i for i in 0..jobs.len()]
+        std.tasks.par_map_dynamic<u64, Vec<(u64, i64)>>(each, 1, |i: u64| -> Vec<(u64, i64)> {
+            leader_hits_marked(layout, ws, halves, from, leaders, jobs[i], bins[i], marks, maps)
+        })
+    }
+    let all: Vec<i64> = Vec.filled<i64>(leaders.refs.len(), 0)
+    for mine in found { for (lid, v) in mine { all[lid] = std.i64.saturating_add(all[lid], v) } }
+    nth_most(mut all, want)
+}
+
+@overflow(wrap)
+priv fn leader_hits_marked(
+    layout: KeyLayout, ws: Vec<Worker>, halves: Vec<Vec<Vec<u32>>>, from: Shares, leaders: LeaderSet,
+    j: TableRun, bin: Vec<u32>, marks: Vec<u64>, maps: Option<[std.ReadMap]>,
+) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = []
+    let w: view Worker = ws[j.worker]
+    let xs: [i64] = w.parts[j.part].shares(from)
+    for i in 0..bin.len() {
+        let b: u64 = bin[i].to_u64()
+        if (marks[b >> 6] >> (b & 63)) & 1 == 0 { continue }
+        let g: u64 = j.from + i
+        let h: u64 = group_hash_one(layout, w, halves[j.worker], j.part, g, maps)
+        let lid: u64 = probe_leader(layout, ws, leaders, j.worker, j.part, g, h, maps)
+        if lid != FREE { out.push((lid, xs[g])) }
+    }
+    out
 }
 
 /// Whether `finish_top_bounded` can merge the surviving groups directly and materialize only the winning strings.
@@ -301,7 +367,7 @@ priv fn can_finish_bounded(cx: Context, p: Prog, ws: Vec<Worker>, any_keyed: boo
 
 /// Scatters one worker's surviving groups into `nparts` hash-partitioned buckets by `bin & (nparts - 1)`.
 @overflow(wrap)
-priv fn scatter_worker_survivors(p: Prog, w: Worker, halves: Vec<Vec<u32>>, part_starts: Vec<u64>, jobs: Vec<TableRun>, bins: Vec<Vec<u32>>, live: Vec<u64>, nparts: u64, maps: Option<[std.ReadMap]>) -> Vec<Vec<Survivor>> {
+priv fn scatter_worker_survivors(layout: KeyLayout, w: Worker, halves: Vec<Vec<u32>>, part_starts: Vec<u64>, jobs: Vec<TableRun>, bins: Vec<Vec<u32>>, live: Vec<u64>, nparts: u64, maps: Option<[std.ReadMap]>) -> Vec<Vec<Survivor>> {
     let out: Vec<Vec<Survivor>> = [[] for _ in 0..nparts]
     let pmask: u64 = nparts - 1
     for q in 0..w.parts.len() {
@@ -315,7 +381,7 @@ priv fn scatter_worker_survivors(p: Prog, w: Worker, halves: Vec<Vec<u32>>, part
                 let bin: u64 = bs[i].to_u64()
                 if (live[bin >> 6] >> (bin & 63)) & 1 == 0 { continue }
                 let g: u64 = base + i
-                let h: u64 = group_hash_one(p, w, halves, q, g, maps)
+                let h: u64 = group_hash_one(layout, w, halves, q, g, maps)
                 out[bin & pmask].push(Survivor { part: q.to_u32(), group: g.to_u32(), hash: h })
             }
         }
@@ -325,7 +391,7 @@ priv fn scatter_worker_survivors(p: Prog, w: Worker, halves: Vec<Vec<u32>>, part
 
 /// Merges partition `pid` across all workers' buckets and returns at most `want` highest-count groups.
 @overflow(wrap)
-priv fn merge_top_partition(p: Prog, ws: Vec<Worker>, buckets: Vec<Vec<Vec<Survivor>>>, pid: u64, want: u64, maps: Option<[std.ReadMap]>) -> Vec<TopWinner> {
+priv fn merge_top_partition(layout: KeyLayout, ws: Vec<Worker>, buckets: Vec<Vec<Vec<Survivor>>>, pid: u64, want: u64, maps: Option<[std.ReadMap]>) -> Vec<TopWinner> {
     let total: u64 = 0
     for k in 0..buckets.len() { if buckets[k].len() > 0 { total += buckets[k][pid].len() } }
     if total == 0 { return [] }
@@ -360,7 +426,7 @@ priv fn merge_top_partition(p: Prog, ws: Vec<Worker>, buckets: Vec<Vec<Vec<Survi
                 if (sl ^ h) >> 32 == 0 {
                     let idx: u64 = sl & 0xffff_ffff
                     let r: LeaderRef = refs[idx]
-                    if r.hash == h && same_group_key(p, ws, r.worker.to_u64(), r.part.to_u64(), r.group.to_u64(), k, q, g, maps) {
+                    if r.hash == h && same_group_key(layout, ws, r.worker.to_u64(), r.part.to_u64(), r.group.to_u64(), k, q, g, maps) {
                         hit = idx
                         break
                     }
@@ -389,8 +455,8 @@ priv fn merge_top_partition(p: Prog, ws: Vec<Worker>, buckets: Vec<Vec<Vec<Survi
 /// Merges surviving groups in parallel partitions and builds the final table of at most `want` rows, copying only the winners' strings.
 @overflow(wrap)
 priv fn finish_top_bounded(
-    mut cx: Context, p: Prog, mut ws: Vec<Worker>, halves: Vec<Vec<Vec<u32>>>, jobs: Vec<TableRun>, part_starts: Vec<Vec<u64>>,
-    bins: Vec<Vec<u32>>, live: Vec<u64>, maps: Option<[std.ReadMap]>,
+    mut cx: Context, p: Prog, layout: KeyLayout, mut ws: Vec<Worker>, mut halves: Vec<Vec<Vec<u32>>>, jobs: Vec<TableRun>, part_starts: Vec<Vec<u64>>,
+    mut bins: Vec<Vec<u32>>, live: Vec<u64>, maps: Option<[std.ReadMap]>,
 ) -> Option<u64> needs { std.tasks.Tasks } {
     let .Some(b) = p.best else { return .None }
     let live_bins: u64 = 0
@@ -402,28 +468,31 @@ priv fn finish_top_bounded(
     let active: Vec<u64> = [k for k in 0..nw if ws[k].parts.len() > 0]
     let buckets: Vec<Vec<Vec<Survivor>>> = [[] for _ in 0..nw]
     if active.len() <= 1 {
-        for k in active { buckets[k] = scatter_worker_survivors(p, ws[k], halves[k], part_starts[k], jobs, bins, live, nparts, maps) }
+        for k in active { buckets[k] = scatter_worker_survivors(layout, ws[k], halves[k], part_starts[k], jobs, bins, live, nparts, maps) }
     } else {
         let made: Vec<Vec<Vec<Survivor>>> = std.tasks.par_map<u64, Vec<Vec<Survivor>>>(active, |k: u64| -> Vec<Vec<Survivor>> {
-            scatter_worker_survivors(p, ws[k], halves[k], part_starts[k], jobs, bins, live, nparts, maps)
+            scatter_worker_survivors(layout, ws[k], halves[k], part_starts[k], jobs, bins, live, nparts, maps)
         })
         for i in 0..active.len() { buckets[active[i]] = std.mem.replace<Vec<Vec<Survivor>>>(mut made[i], []) }
     }
     let total_surv: u64 = 0
     for bkt in buckets { for v in bkt { total_surv += v.len() } }
     if cx.disk.memory != std.u64.MAX && total_surv * 48 > cx.disk.memory / 8 { return .None }
+    halves = []
+    bins = []
     let all_winners: Vec<TopWinner> = []
     if nparts <= 1 || total_surv < 2_048 {
         for pid in 0..nparts {
-            for win in merge_top_partition(p, ws, buckets, pid, b.want, maps) { all_winners.push(win) }
+            for win in merge_top_partition(layout, ws, buckets, pid, b.want, maps) { all_winners.push(win) }
         }
     } else {
         let pids: Vec<u64> = [pid for pid in 0..nparts]
         let per_part: Vec<Vec<TopWinner>> = std.tasks.par_map_dynamic<u64, Vec<TopWinner>>(pids, 1, |pid: u64| -> Vec<TopWinner> {
-            merge_top_partition(p, ws, buckets, pid, b.want, maps)
+            merge_top_partition(layout, ws, buckets, pid, b.want, maps)
         })
         for list in per_part { for win in list { all_winners.push(win) } }
     }
+    buckets = []
     let winners: Vec<TopWinner> = if all_winners.len() <= b.want {
         move all_winners
     } else {
