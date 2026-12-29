@@ -416,7 +416,6 @@ priv fn is_constant_text(e: sql.Expr) -> bool {
     match e {
         .Number { .. } | .Text { .. } | .Bool(_) | .Null => true,
         .Negate(x) => x is .Number { .. },
-        .Cast { arg, .. } => is_constant_text(arg),
         .Call { call } => call.name == "list_value" && !call.args.any(|x: sql.Expr| -> bool { !is_constant_text(x) }),
         _ => false,
     }
@@ -519,16 +518,41 @@ priv fn execution(l: Lake, asked: sql.Call, text: str) -> (u64, Vec<sql.Expr>) f
 /// The most elements of a list that are written out.
 priv const WRITTEN: u64 = 10_000
 
+/// The logical SQL type of column `col` of `a`, before `told_apart` converts transport-only types to text.
+priv fn answer_type(a: Answer, col: u64) -> str {
+    if col < a.said.len() && a.said[col].len() > 0 { a.said[col].clone() }
+    else if a.types[col] is .Nested(_) { exec.part_name(a.shape(col), 0) }
+    else { a.types[col].name() }
+}
+
 /// Works out `value` and keeps it.
 priv fn keep_value(j: Job, name: str, value: sql.Expr, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let one: sql.Query = sql.select_from([sql.SelectItem { expr: value.clone(), alias: "v", text: "v" }], [], [])
+    one.zone = j.zone.clone()
+    one.arrows = j.arrows
+    one.collation = j.collation.clone()
     let a: Answer = j.run(prepare_query(one, j.text, j.known, mut lake, pool, j.limits.scan)?, pool)?
     defer a.close()
     if a.rows() != 1 || a.ids.len() != 1 { fail said("a variable has one value, and this gives ${a.rows()}") }
-    let typ: str = if a.types[0] is .Nested(_) { exec.part_name(a.shape(0), 0) } else { a.types[0].name() }
+    let typ: str = answer_type(a, 0)
     if a.is_null(0, 0) {
-        lake.set_variable(name, .Null)
+        // Fallback to untyped NULL for types that cannot be spelled in a CAST (e.g. bare ENUM).
+        let typed_null: sql.Expr = if a.types[0] == .Null { .Null } else { cast_to(.Null, typ) catch { Error.Unsupported { .. } => .Null, e => fail e } }
+        lake.set_variable(name, typed_null)
         return
+    }
+    if a.types[0] is .Nested(_) {
+        let shape: Vec<tabular.Part> = a.shape(0)
+        if shape.len() == 1 && shape[0].form == .Value && shape[0].typ == .Variant {
+            let bytes: [u8] = a.words(0).at(a.column(0).vals[0].to_u64())
+            lake.set_variable(name, variant_value_expr(bytes)?)
+            return
+        }
+        if shape.len() > 0 && tabular.is_union(shape, 0) {
+            let bytes: [u8] = a.words(0).at(a.column(0).vals[0].to_u64())
+            lake.set_variable(name, union_value_expr(shape, bytes, typ)?)
+            return
+        }
     }
     let shown: str = a.show(0, 0)
     let whole: sql.Expr = cast_to(.Text { value: shown.clone() }, typ)?
@@ -539,7 +563,15 @@ priv fn keep_value(j: Job, name: str, value: sql.Expr, mut lake: Lake, pool: obj
         defer b.close()
         if b.rows() <= WRITTEN && b.rows() > 0 {
             let items: Vec<sql.Expr> = []
-            for i in 0..b.rows() { items.push(if b.is_null(i, 0) { sql.Expr.Null } else if item == "VARCHAR" { sql.Expr.Text { value: b.show(i, 0) } } else { cast_to(.Text { value: b.show(i, 0) }, item)? }) }
+            for i in 0..b.rows() {
+                items.push(if b.is_null(i, 0) {
+                    if item == "\"NULL\"" { sql.Expr.Null } else { cast_to(.Null, item) catch { Error.Unsupported { .. } => sql.Expr.Null, e => fail e } }
+                } else if item == "VARCHAR" {
+                    sql.Expr.Text { value: b.show(i, 0) }
+                } else {
+                    cast_to(.Text { value: b.show(i, 0) }, item)?
+                })
+            }
             whole = .Call { call: sql.Call { name: "list_value", args: move items, at: 0 } }
         }
     } else if a.types[0] is .Nested(_) {
@@ -549,6 +581,59 @@ priv fn keep_value(j: Job, name: str, value: sql.Expr, mut lake: Lake, pool: obj
         }
     }
     lake.set_variable(name, whole)
+}
+
+/// Reconstructs a `VARIANT` value as a SQL expression preserving its runtime types.
+priv fn variant_value_expr(bytes: [u8]) -> sql.Expr fails { Error } {
+    if bytes.len() == 0 { return cast_to(.Null, "VARIANT")? }
+    if exec.variant_is_json(bytes) {
+        return .Call { call: sql.Call { name: "parse_json", args: [.Text { value: exec.variant_json(bytes) }], at: 0, built_in: true } }
+    }
+    if exec.variant_scalar(bytes) is .Some((text, sql_typ)) {
+        return cast_to(cast_to(.Text { value: move text }, sql_typ)?, "VARIANT")?
+    }
+    if exec.variant_entries(bytes) is .Some((is_obj, entries)) && entries.len() <= WRITTEN {
+        if entries.len() == 0 {
+            return .Call { call: sql.Call { name: "parse_json", args: [.Text { value: if is_obj { "{}" } else { "[]" } }], at: 0, built_in: true } }
+        }
+        if is_obj {
+            let pairs: Vec<sql.Expr> = []
+            for (k, sub) in entries {
+                pairs.push(.Call { call: sql.Call { name: "struct_pack", args: [.Text { value: "k" }, .Text { value: k.clone() }, .Text { value: "v" }, variant_value_expr(sub)?], at: 0, built_in: true } })
+            }
+            return .Call { call: sql.Call { name: "variant_of_pairs", args: [.Call { call: sql.Call { name: "list_value", args: move pairs, at: 0, built_in: true } }], at: 0, built_in: true } }
+        }
+        let items: Vec<sql.Expr> = []
+        for (_, sub) in entries { items.push(variant_value_expr(sub)?) }
+        return cast_to(.Call { call: sql.Call { name: "list_value", args: move items, at: 0, built_in: true } }, "VARIANT")?
+    }
+    .Call { call: sql.Call { name: "parse_json", args: [.Text { value: exec.variant_json(bytes) }], at: 0, built_in: true } }
+}
+
+/// Reconstructs a `UNION` value as `CAST(union_value(<tag> := <member>) AS UNION(...))`.
+priv fn union_value_expr(shape: Vec<tabular.Part>, bytes: [u8], typ: str) -> sql.Expr fails { Error } {
+    let .Some((tag, sub, body)) = exec.union_active(shape, bytes) else { return cast_to(.Null, typ)? }
+    let member_typ: str = exec.part_name(sub, 0)
+    let member: sql.Expr = match body {
+        .None => cast_to(.Null, member_typ)?,
+        .Some(raw) => union_member_expr(sub, raw, member_typ)?,
+    }
+    let made = sql.Expr.Call { call: sql.Call { name: "union_value", args: [], named: [(move tag, move member)], at: 0, built_in: true } }
+    cast_to(made, typ)?
+}
+
+priv fn union_member_expr(sub: Vec<tabular.Part>, raw: [u8], member_typ: str) -> sql.Expr fails { Error } {
+    if sub.len() == 1 && sub[0].form == .Value {
+        if sub[0].typ == .Variant {
+            let payload: [u8] = if raw.len() >= 4 { raw[4..] } else { "" }
+            return variant_value_expr(payload)?
+        }
+        let s: str = exec.show_member_scalar(sub[0], raw)
+        if sub[0].typ == .Text && exec.collation_told(sub[0].detail) is .None { return .Text { value: move s } }
+        return cast_to(.Text { value: move s }, member_typ)?
+    }
+    if sub.len() > 0 && tabular.is_union(sub, 0) { return union_value_expr(sub, raw, member_typ)? }
+    cast_to(.Text { value: exec.show_nested(sub, raw) }, member_typ)?
 }
 
 /// A named struct written out as `struct_pack(name, value, ...)` so table function options can inspect its fields.
@@ -561,7 +646,7 @@ priv fn struct_value_expr(j: Job, shown: str, typ: str, shape: Vec<tabular.Part>
     if b.rows() != 1 || b.ids.len() != fields.len() { return .None }
     let args: Vec<sql.Expr> = []
     for i in 0..fields.len() {
-        let field_typ: str = if b.types[i] is .Nested(_) { exec.part_name(b.shape(i), 0) } else { b.types[i].name() }
+        let field_typ: str = answer_type(b, i)
         let val: sql.Expr = if b.is_null(0, i) {
             if b.types[i] == .Null { sql.Expr.Null } else { cast_to(.Null, field_typ)? }
         } else if field_typ == "VARCHAR" {
