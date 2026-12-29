@@ -36,6 +36,7 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `defaults_race.py ICEBLOOD SEED SECONDS` | `INSERT`s that leave columns out, while others add, drop and rename these, change their defaults, replace the table and compact it. Each value has to be a default that the column with that field id had while the `INSERT` ran |
 | `equal_changes.py [SEED [SECONDS]]` | Twenty clients ask equal queries beside changes that a shared answer could miss: `UPDATE`, `MERGE`, a transaction, replaced tables and views, a view below a view, renamed columns, a new Parquet file. No answer is older than its question. Starts its own server |
 | `shared_memory.py [SEED [SECONDS [CLIENTS [TOTAL_MB]]]]` | Sorts, joins, groupings and windows of many clients, whose memory limits rise and fall as others come and go, some of whom leave: every answer is DuckDB's, from memory or from files. Starts its own server |
+| `shared_cache_limit.py` | With a shared `/dev/shm` cache, a lone grouping spills under `--total-memory` instead of adding the full `--cache-memory` pool to its private memory limit. Starts its own server. Only on Linux |
 | `stalled.py` | With 200 clients that stop reading their results, others are answered within a second, 128 of the 200 are kept, and a slow reader from another address gets everything. Starts its own server |
 | `full.py` | 400 clients on a server that takes 120 connections: all get all their answers, also beside 300 silent connections. Starts its own server |
 | `spool.py` | A slow reader whose result has no room on the disk: another query gets its turn after 10 s, and the slow one ends with 53100. A steady reader at 30 MB/s gets everything, and with room nobody waits. Starts its own servers |
@@ -49,6 +50,7 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `limit.py` | A query that needs more than `--engine-memory` ends its engine and nothing else. Linux only. Starts its own server |
 | `spill.py` | `--memory` with a small cache: the same answer from spilled rows, and no files left after an engine or the server is killed. Starts its own servers |
 | `transactions.py` | Transactions over HTTP: isolation, ownership, conflicts, idle timeout, slots, engine crashes before and after commit, repeated commits and their limits, outcome retention, maximum duration, ten concurrent clients. Starts its own servers |
+| `wakeups.py [RUNS]` | Lost-wakeup stress test: thousands of concurrent short queries on few (2) and many (16) workers, plus back-to-back CLI batches with cache on and off, verifying answers against DuckDB with tight timeouts so no query hangs. Starts its own servers |
 | `perf.py` | Prints transfer speed for each codec and number of streams. Checks nothing |
 
 Some of `hard.py` and `check.py` only prints answers for a person to read, such as those to malformed requests.

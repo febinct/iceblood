@@ -56,14 +56,20 @@ priv enum DormBug {
 }
 
 @derive(Copy)
-priv struct DormModel { priv bug: DormBug = .None, priv sleepers: u64 = 3, priv offers: u8 = 3 }
+priv struct DormModel { priv bug: DormBug = .None, priv sleepers: u64 = 3, priv offers: u8 = 3, priv callers: bool = false }
 
 /// Runs `body` on a real crew in the state of `s`, and takes over what it did.
-priv fn Dorm.on_crew(mut s: Dorm, body: |Crew| -> () from {}) {
-    let c = Crew { calls: std.sync.Semaphore.new(s.permits), asleep: std.sync.Atomic.new(s.asleep), callers: std.sync.Atomic.new(FIRST_CALLERS) }
+priv fn Dorm.on_crew(mut s: Dorm, callers: bool, body: |Crew| -> () from {}) {
+    let c = Crew {
+        calls: std.sync.Semaphore.new(if callers { 0 } else { s.permits }),
+        asleep: std.sync.Atomic.new(if callers { 0u64 } else { s.asleep }),
+        caller_calls: std.sync.Semaphore.new(if callers { s.permits } else { 0 }),
+        callers_asleep: std.sync.Atomic.new(if callers { s.asleep } else { 0u64 }),
+        callers: std.sync.Atomic.new(FIRST_CALLERS),
+    }
     body(c)
-    s.permits = c.calls.available_permits()
-    s.asleep = c.asleep.load(.Acquire)
+    s.permits = if callers { c.caller_calls.available_permits() } else { c.calls.available_permits() }
+    s.asleep = if callers { c.callers_asleep.load(.Acquire) } else { c.asleep.load(.Acquire) }
 }
 
 priv fn dorm_step(m: DormModel, s: Dorm, a: DormStep) -> Option<Dorm> {
@@ -73,12 +79,12 @@ priv fn dorm_step(m: DormModel, s: Dorm, a: DormStep) -> Option<Dorm> {
             if s.offers == 0 || s.due > 0 { return .None }
             n.offers -= 1
             n.due = jobs
-            if m.bug == .WakeFirst { n.on_crew(|c: Crew| { c.wake_some(jobs) }) } else { n.jobs += jobs }
+            if m.bug == .WakeFirst { n.on_crew(m.callers, |c: Crew| { c.wake_some(jobs) }) } else { n.jobs += jobs }
         }
         .Wake => {
             if s.due == 0 { return .None }
             n.due = 0
-            if m.bug == .WakeFirst { n.jobs += s.due } else { n.on_crew(|c: Crew| { c.wake_some(s.due) }) }
+            if m.bug == .WakeFirst { n.jobs += s.due } else { n.on_crew(m.callers, |c: Crew| { c.wake_some(s.due) }) }
         }
         .Look { w } => {
             let x: Napper = s.all[w]
@@ -87,24 +93,24 @@ priv fn dorm_step(m: DormModel, s: Dorm, a: DormStep) -> Option<Dorm> {
                 n.jobs -= 1
                 n.all[w].at = .Running
                 if x.resting && m.bug != .RunAsleep {
-                    n.on_crew(|c: Crew| { c.get_up() })
+                    n.on_crew(m.callers, |c: Crew| { if m.callers { c.get_up_caller() } else { c.get_up() } })
                     n.all[w].resting = false
                 }
             } else { n.all[w].at = if x.resting { .Asleep } else { .Tired } }
         }
         .Lie { w } => {
             if s.all[w].at != .Tired { return .None }
-            n.on_crew(|c: Crew| { c.lie_down() })
+            n.on_crew(m.callers, |c: Crew| { if m.callers { c.lie_down_caller() } else { c.lie_down() } })
             n.all[w] = Napper { at: if m.bug == .LookOnce { .Asleep } else { .Looking }, resting: true }
         }
         .Finish { w } => {
             if s.all[w].at != .Running { return .None }
-            if s.all[w].resting { n.on_crew(|c: Crew| { c.get_up() }) }
+            if s.all[w].resting { n.on_crew(m.callers, |c: Crew| { if m.callers { c.get_up_caller() } else { c.get_up() } }) }
             n.all[w] = Napper {}
         }
         .Rise { w } => {
             if s.all[w].at != .Asleep || s.permits == 0 { return .None }
-            n.on_crew(|c: Crew| { c.sleep() })
+            n.on_crew(m.callers, |c: Crew| { if m.callers { c.sleep_caller() } else { c.sleep() } })
             n.all[w].at = .Looking
         }
         .Rest => if s.offers > 0 || s.due > 0 || s.jobs > 0 || s.all.any(|x: Napper| -> bool { x.at != .Asleep }) { return .None }
@@ -129,6 +135,8 @@ impl verify.Model<Dorm, DormStep> for DormModel {
         }
         // Others leave work to those that sleep, so one that runs a job may not count.
         if s.asleep != counted { broken.push(verify.FailureId.invariant("asleep", .Custom("count"))) }
+        // Permits never pile up beyond the number of workers.
+        if s.permits > m.sleepers { broken.push(verify.FailureId.invariant("permits", .Custom("bounded"))) }
         // Nobody sleeps on while there are more jobs than workers about to look for one.
         if s.due == 0 && s.permits == 0 && sleeping > 0 && s.jobs > looking { broken.push(verify.FailureId.invariant("wake", .Custom("lost"))) }
     }
@@ -140,10 +148,12 @@ impl verify.Named<DormStep> for DormModel {
 
 priv fn try_dorm(m: DormModel) -> verify.Explored<Dorm, DormStep, verify.Exact<DormModel, Dorm>> { verify.spec<DormModel, Dorm, DormStep>(m).try_explore(.{ name: "crew", deadlock: true }) }
 
-test "no wake-up is lost, and only workers without a job count as asleep" {
+test "no wake-up is lost, permits stay bounded, and only workers without a job count as asleep" {
     let got = try_dorm(DormModel {})
     dbg(got.space.states_len())
     got.verdict.assert_proved()
+    let callers = try_dorm(DormModel { callers: true })
+    callers.verdict.assert_proved()
 }
 
 test "the model of sleeping workers finds seeded bugs" {

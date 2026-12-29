@@ -7,7 +7,7 @@ test "every page that is lent is where its number says" {
             l.homes.push(parquet.Home { home: i, pin: i, at: 0, size: i + 1 })
             l.pins.push_linear(objstore.Pin.of(std.sync.Shared.new<Vec<u8>>(Vec.filled<u8>(i + 1, i.to_u8()))))
         }
-        let right: bool = l.with<bool>(|lent: Option<parquet.Lent>| -> bool {
+        let right: bool = l.with<bool>(.None, |lent: Option<parquet.Lent>| -> bool {
             let .Some(p) = lent else { return false }
             for h in p.homes {
                 let b: [u8] = p.rows[h.pin / 16].pins[h.pin % 16].bytes
@@ -31,5 +31,45 @@ test "of lent pages only the headers are read, of others all" {
     let homes: Vec<parquet.Home> = [parquet.Home { home: h, pin: 0, at: 0, size: 1 } for h in [1_000u64, 29_000, 60_000]]
     let read: Vec<objstore.Range> = beside_homes(at, wanted, homes)
     assert read == [objstore.Range { off: 1_000, len: 256 }, objstore.Range { off: 11_000, len: 49_256 }]
+    let compact: objstore.ReadPlan = objstore.plan_reads(read, 0, 1 << 26)
+    assert compact.total == 256 + 49_256 && compact.total < at.total
+    assert compact.locate(1_000, PAGE_HEAD) == .Some(0) && compact.locate(1_000, 10_000) is .None
+    assert compact.locate(60_000, PAGE_HEAD) == .Some(256 + 49_000) && compact.locate(60_000, 10_000) is .None
+    assert compact.locate(14_000, 15_000) == .Some(256 + 3_000)
     assert beside_homes(at, wanted, []) == [objstore.Range { off: 1_000, len: 69_000 }]
+}
+
+priv fn temp_map(bytes: [u8], tag: str) -> std.ReadMap needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir: str = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    let path: str = "$dir/iceblood-pins-test-$pid-$nonce-$tag"
+    std.sys.Fs.write(path, bytes.to_vec())?
+    let m: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let _ = try std.sys.Fs.remove(path)
+    move m
+}
+
+test "held map slots enforce MOST_HELD_MAPS and release unused tail and all maps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(MOST_HELD_MAPS - 2)
+        assert claim_map_slot(count)
+        assert claim_map_slot(count)
+        assert !claim_map_slot(count)
+        assert count.load(.Relaxed) == MOST_HELD_MAPS
+
+        let maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+        let slot_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        for i in 0..4 {
+            assert claim_map_slot(slot_count)
+            let .Ok(rm) = try temp_map([i.to_u8(), 10, 20, 30], "$i") else { assert false; break }
+            maps.push_linear(move rm)
+        }
+        assert maps.len() == 4 && slot_count.load(.Relaxed) == 4
+        // Maps 2 and 3 at the tail were not kept; map 1 was kept so releasing stops before it.
+        release_unused_maps(mut maps, 0, [1u64], slot_count)
+        assert maps.len() == 2 && slot_count.load(.Relaxed) == 2
+        release_all_maps(mut maps, slot_count)
+        assert maps.len() == 0 && slot_count.load(.Relaxed) == 0
+        close_maps(move maps)
+    }
 }

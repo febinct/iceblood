@@ -15,10 +15,43 @@ priv const QUIET_NS: u64 = 1_000_000_000
 /// How long memory that an engine had may take to come back.
 priv const BACK_NS: u64 = 300_000_000
 /// Parts of all memory: idle engines go when less than one of [[SHORT]] is left, and busy ones below one of [[SHORTEST]].
+/// For a sole running query with little swap, [[CRITICAL]] is the immediate kill floor while [[SOLE_GRACE_NS]] lets a spill finish.
 priv const SHORT: u64 = 10
 priv const SHORTEST: u64 = 20
+priv const CRITICAL: u64 = 40
+priv const SOLE_GRACE_NS: u64 = 500_000_000
+priv const SOLE_SWAP_NS: u64 = 2_000_000_000
 /// What an idle engine may keep: it had that from the start, or takes it again with its next query.
 const IDLE_KEEPS: u64 = 64_000_000
+
+/// Tracks whether the sole running query is stuck in low memory rather than spilling.
+@derive(Copy, Eq, Show)
+priv struct SoleWatch {
+    priv at: Seat = Seat { engine: 0, life: 0 },
+    priv since: u64 = 0,
+    priv least: u64 = std.u64.MAX,
+}
+
+/// Decides whether to end the sole busy engine `x` (which holds `owned` bytes across `RssAnon + VmSwap`) when `bytes` of `all` are available
+/// and `swap` bytes of swap are free. With plentiful free swap, ending the only query is a last resort: only if it grew past all physical RAM
+/// without shrinking for [[SOLE_SWAP_NS]]. Without swap, a brief grace period lets an in-progress spill complete unless memory is below [[CRITICAL]].
+priv fn SoleWatch.should_end(mut w: SoleWatch, x: Tenant, owned: u64, bytes: u64, all: u64, swap: u64, now: u64) -> bool {
+    let has_swap: bool = swap >= all / SHORT
+    if has_swap && owned <= all {
+        w.since = 0
+        return false
+    }
+    if !has_swap && bytes < all / CRITICAL {
+        w.since = 0
+        return true
+    }
+    if w.since == 0 || w.at != x.at || owned + all / CRITICAL <= w.least {
+        w = SoleWatch { at: x.at, since: now, least: owned }
+        return false
+    }
+    w.least = std.num.min(w.least, owned)
+    std.u64.saturating_sub(now, w.since) >= (if has_swap { SOLE_SWAP_NS } else { SOLE_GRACE_NS })
+}
 
 /// An engine as the guard sees it.
 @derive(Copy, Eq, Show)
@@ -37,25 +70,36 @@ priv struct Tenant {
 /// Watches the memory until `stop` is closed.
 priv fn guard(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, objstore.Memory } {
     let group: Option<objstore.MemoryGroup> = objstore.memory_group()
-    let (busy, again): (bool, u64) = (true, 0)
+    let has_shared: bool = s.cfg.shared.len() > 0
+    let (busy, again, sole): (bool, u64, SoleWatch) = (true, 0, SoleWatch {})
     while std.sync.Channel.recv_timeout(stop, if busy { GUARD_NS } else { QUIET_NS }) is .Err(.Timeout) {
         busy = s.fleet.with(|mut f: Fleet| -> bool { f.is_busy() })
         let now: u64 = std.sys.Clock.now()
         let .Left { bytes, all } = objstore.Memory.strain(group) else { continue }
         // Enough for all queries, whatever they hold already.
         if bytes >= s.cfg.divided + all / SHORT {
+            sole.since = 0
+            s.fleet.with(|mut f: Fleet| { f.lack = 0 })
             s.move_line { mut l => l.lack(0) }
             continue
         }
-        let there: Vec<Tenant> = s.fleet.with(|mut f: Fleet| -> Vec<Tenant> { f.tenants(s.queries.with(|mut q: Registry| -> Vec<Seat> { q.held() })) })
+        let there: Vec<Tenant> = s.fleet.with(|mut f: Fleet| -> Vec<Tenant> { f.tenants(s.queries.with(|mut q: Registry| -> Vec<Seat> { q.held() }), has_shared) })
         for x in mut there { x.held = objstore.own_memory(x.pid) }
         let lack: u64 = missing(s.cfg.divided, there, bytes, all)
+        s.fleet.with(|mut f: Fleet| { f.lack = lack })
         s.move_line { mut l => l.lack(lack) }
+        if bytes >= all / SHORTEST { sole.since = 0 }
         if now < again || bytes >= all / SHORT { continue }
         if idle_to_end(there) is .Some(x) {
             s.fleet.with(|mut f: Fleet| { if f.is_idle(x.at) { f.bury(x.at.engine) } })
         } else if bytes < all / SHORTEST {
             let .Some(x) = busy_to_end(there, all) else { continue }
+            let n_busy: u64 = count_busy(there)
+            if n_busy == 1 {
+                let owned: u64 = std.num.max(x.held, objstore.owned_memory(x.pid))
+                if !sole.should_end(x, owned, bytes, all, free_swap(), now) { continue }
+            }
+            sole.since = 0
             s.fleet.with(|mut f: Fleet| { if f.is(x.at) { f.note_starved(x.at) } })
             lose(s, x.at)
         } else { continue }
@@ -63,11 +107,75 @@ priv fn guard(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.
     }
 }
 
+priv fn count_busy(all: Vec<Tenant>) -> u64 {
+    let n: u64 = 0
+    for x in all { if x.busy { n += 1 } }
+    n
+}
+
 /// How much of the `divided` bytes the machine can't give, with `bytes` of `all` left: what engines hold is part of them, and a reserve isn't.
 priv fn missing(divided: u64, there: Vec<Tenant>, bytes: u64, all: u64) -> u64 {
-    let has: u64 = std.u64.saturating_sub(bytes, all / SHORT)
-    for x in there { has += x.held }
+    let held: u64 = 0
+    for x in there { held = std.u64.saturating_add(held, x.held) }
+    let has: u64 = std.u64.saturating_sub(std.u64.saturating_add(bytes, held), all / SHORT)
     std.u64.saturating_sub(divided, has)
+}
+
+/// Bytes of free swap usable by this process on Linux, taking the tightest of `/proc/meminfo` and ancestor cgroups.
+priv fn free_swap() -> u64 needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let info: str = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    let mine: str = std.sys.Fs.read_text("/proc/self/cgroup") ?? ""
+    swap_free_from(info, if mine.len() == 0 { "0::/" } else { mine }, |path: str| -> str { std.sys.Fs.read_text(path) ?? "" })
+}
+
+priv fn swap_free_from(info: str, cgroups: str, read: |str| -> str) -> u64 {
+    let free: u64 = swap_free_meminfo(info)
+    if free == 0 { return 0 }
+    for line in cgroups.lines() {
+        let parts: Vec<str> = line.split(":")
+        if parts.len() < 3 { continue }
+        let unified: bool = parts[1].len() == 0
+        if !unified && !parts[1].split(",").contains("memory") { continue }
+        let dir: str = std.text.join(parts[2..parts.len()].to_vec(), ":")
+        loop {
+            while dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
+            let path: str = if unified { "/sys/fs/cgroup$dir" } else { "/sys/fs/cgroup/memory$dir" }
+            if unified {
+                let lim_s: str = read("$path/memory.swap.max").trim()
+                if lim_s.len() > 0 && lim_s != "max" {
+                    let cur: u64 = parse_first_u64(read("$path/memory.swap.current"))
+                    free = std.num.min(free, std.u64.saturating_sub(parse_first_u64(lim_s), cur))
+                }
+            } else {
+                let lim: u64 = parse_first_u64(read("$path/memory.memsw.limit_in_bytes"))
+                if lim > 0 && lim < 1 << 60 {
+                    let cur: u64 = parse_first_u64(read("$path/memory.memsw.usage_in_bytes"))
+                    free = std.num.min(free, std.u64.saturating_sub(lim, cur))
+                }
+            }
+            if dir.len() == 0 { break }
+            let up: Vec<str> = dir.split("/")
+            dir = std.text.join(up[0..up.len() - 1].to_vec(), "/")
+        }
+    }
+    free
+}
+
+priv fn swap_free_meminfo(info: str) -> u64 {
+    for l in info.lines() { if l.starts_with("SwapFree:") { return std.u64.saturating_mul(parse_first_u64(l), 1024) } }
+    0
+}
+
+priv fn parse_first_u64(s: str) -> u64 {
+    let (n, any): (u64, bool) = (0, false)
+    for c in std.bytes.of_str(s) {
+        if c >= '0' && c <= '9' {
+            n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (c - '0').to_u64())
+            any = true
+        } else if any { return n }
+    }
+    n
 }
 
 /// The idle engine that holds the most, if that is much.
@@ -96,12 +204,12 @@ priv fn goes_before(x: Tenant, y: Tenant) -> bool {
 }
 
 /// The engines that run, without those whose results in `held` clients still read, unless they are busy.
-priv fn Fleet.tenants(f: Fleet, held: Vec<Seat>) -> Vec<Tenant> {
+priv fn Fleet.tenants(f: Fleet, held: Vec<Seat>, shared: bool = false) -> Vec<Tenant> {
     let out: Vec<Tenant> = []
     for k in 0..f.engines.len_linear() {
         let (b, at): (Berth, Seat) = (f.berths[k], Seat { engine: k, life: f.berths[k].life })
         if !(b.phase is .Up) || !b.busy && held.contains(at) { continue }
-        if f.engines[k].child is .Some(c) { out.push(Tenant { at: at, pid: c.pid(), busy: b.busy, kept: b.kept, part: b.cache + b.memory }) }
+        if f.engines[k].child is .Some(c) { out.push(Tenant { at: at, pid: c.pid(), busy: b.busy, kept: b.kept, part: own_cache(b.cache, shared) + b.memory }) }
     }
     out
 }
@@ -125,4 +233,39 @@ test "idle engines go before busy ones, and of those the one furthest beyond its
     assert missing(1200 * mb, [idle, large], 300 * mb, all) == 150 * mb && missing(1000 * mb, [idle, large], 300 * mb, all) == 0
     // Small ones aren't what fills the memory.
     assert busy_to_end([idle, Tenant { at: at, busy: true, held: 60 * mb }], all) is .None
+}
+
+test "a sole query with free swap is spared until it exceeds all RAM without shrinking" {
+    let (mb, ms, all): (u64, u64, u64) = (1_000_000, 1_000_000, 4_000_000_000)
+    let x = Tenant { at: Seat { engine: 0, life: 1 }, busy: true, held: 1500 * mb, part: 1200 * mb }
+    let w = SoleWatch {}
+    // Plentiful swap and engine within physical RAM: never killed.
+    assert !w.should_end(x, 2000 * mb, 50 * mb, all, 4000 * mb, 100 * ms)
+    assert !w.should_end(x, 2000 * mb, 50 * mb, all, 4000 * mb, 10_000 * ms)
+    // Runaway engine past all physical RAM with swap: killed only after SOLE_SWAP_NS without shrinking.
+    assert !w.should_end(x, 4500 * mb, 50 * mb, all, 4000 * mb, 10_000 * ms)
+    assert !w.should_end(x, 4500 * mb, 50 * mb, all, 4000 * mb, 11_900 * ms)
+    assert w.should_end(x, 4500 * mb, 50 * mb, all, 4000 * mb, 12_000 * ms)
+    // No swap: grace period between 2.5% and 5%, immediate kill below 2.5%.
+    let w2 = SoleWatch {}
+    assert !w2.should_end(x, 1500 * mb, 150 * mb, all, 0, 1000 * ms)
+    assert !w2.should_end(x, 1500 * mb, 150 * mb, all, 0, 1400 * ms)
+    // A spill that shrinks by >= all/40 resets the grace clock.
+    assert !w2.should_end(x, 1300 * mb, 150 * mb, all, 0, 1450 * ms)
+    assert !w2.should_end(x, 1300 * mb, 150 * mb, all, 0, 1850 * ms)
+    assert w2.should_end(x, 1300 * mb, 150 * mb, all, 0, 1950 * ms)
+    assert w2.should_end(x, 1300 * mb, 80 * mb, all, 0, 1000 * ms)
+}
+
+test "free swap respects cgroup limits and MemorySwapMax=0" {
+    let info: str = "MemTotal: 4000000 kB\nSwapFree: 16000000 kB\n"
+    let kb: u64 = 1024
+    assert swap_free_from(info, "0::/\n", |_p: str| -> str { "max\n" }) == 16_000_000 * kb
+    assert swap_free_from(info, "0::/a\n", |p: str| -> str { if p == "/sys/fs/cgroup/a/memory.swap.max" { "0\n" } else { "max\n" } }) == 0
+    assert swap_free_from(info, "0::/a\n", |p: str| -> str {
+        if p == "/sys/fs/cgroup/a/memory.swap.max" { "4000000000\n" }
+        else if p == "/sys/fs/cgroup/a/memory.swap.current" { "1000000000\n" }
+        else { "max\n" }
+    }) == 3_000_000_000
+    assert swap_free_from("SwapFree: 0 kB\n", "0::/\n", |_p: str| -> str { "max\n" }) == 0
 }

@@ -149,8 +149,8 @@ priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>,
         }
         open_set(p, from, FileOptions {}, RowsAsked { number: names.numbered, group: names.grouped, bytes: lake.reads_bytes() }, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown) catch { e => fail located(text, e) }
     }
-    for c in names.calls {
-        let .Function { name, args, named, at, .. } = c else { continue }
+    for ci in 0..names.calls.len() {
+        let .Function { name, args, named, at, .. } = names.calls[ci] else { continue }
         if name == CHANGES || stands_for_query(name) || catalog_view(std.text.lower(name)) is .Some(_) || is_log_table_fn(std.text.lower(name)) { continue }
         may_open(lake)?
         if source_called(name) is .Some(kind) {
@@ -160,7 +160,8 @@ priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>,
             sources.push(move st)
             continue
         }
-        let given: Vec<sql.Expr> = with_built_paths(name, args, text, known, mut lake, pool)?
+        let around: Vec<sql.Cte> = if ci < names.call_with.len() { names.call_with[ci].clone() } else { [] }
+        let given: Vec<sql.Expr> = with_built_paths(name, args, at, around, names, text, known, mut lake, pool)?
         if looks_into_files(name) && lake.found_before(name, given, named, at, view, mut out) { continue }
         let before: u64 = out.len()
         open_call(name, given, named, at, view, RowsAsked { number: names.numbered, group: names.grouped, bytes: lake.reads_bytes() }, known, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown) catch { e => fail located(text, e) }
@@ -248,13 +249,17 @@ priv fn one_column(name: str, values: Vec<str>) -> sql.Query {
     sql.select_from([move column], [.Derived { query: move q, alias: "v", columns: ["x"] }], if none { [.Bool(false)] } else { [] })
 }
 
-/// The strings that `e` is, one or a list.
-priv fn paths_of(mut b: Binder, e: sql.Expr, name: str, at: u64) -> Vec<str> fails { exec.Error } {
+/// The strings that `e` is, one or a list. With `allow_names` unset, bare column references such as `l.path` are
+/// refused instead of being read as literal file names.
+priv fn paths_of(mut b: Binder, e: sql.Expr, name: str, at: u64, allow_names: bool = false) -> Vec<str> fails { exec.Error } {
     let items: Vec<sql.Expr> = [e.clone()]
     if e is .Call { call } { if call.name == "list_value" || call.name == "array_value" { items = [a.clone() for a in call.args] } }
     if items.len() == 0 { fail at_error(at, "$name needs at least one file to read") }
     let out: Vec<str> = []
     for i in items {
+        if !allow_names {
+            if column_path(i) is .Some(path) { fail at_error(at, "$name does not support column parameters such as ${std.text.join(path, ".")}; pass a path, a list of paths, or a subquery") }
+        }
         if path_in_struct(mut b, i, name, at)? is .Some(path) {
             out.push(path)
             continue
@@ -266,7 +271,22 @@ priv fn paths_of(mut b: Binder, e: sql.Expr, name: str, at: u64) -> Vec<str> fai
     out
 }
 
+/// Whether a single-part identifier looks like a double-quoted file path or glob pattern rather than a column reference.
+priv fn looks_like_path(path: Vec<str>) -> bool {
+    is_place(path) || is_file(path) || path.len() == 1 && (path[0].contains("\\") || objstore.has_pattern(path[0]))
+}
+
+priv fn column_path(e: sql.Expr) -> Option<Vec<str>> {
+    let path: Vec<str> = match e {
+        .Column { path, .. } => path.clone(),
+        .Cast { arg: .Column { path, .. }, to } if to.name is "VARCHAR" | "varchar" => path.clone(),
+        _ => return .None,
+    }
+    if looks_like_path(path) { .None } else { .Some(move path) }
+}
+
 priv fn option_value(mut b: Binder, e: sql.Expr) -> exec.Ex fails { exec.Error } {
+    if has_query(e) { fail wrong("a table function's arguments can't have a query in them") }
     // There are no columns here, and a name is what it says: `nullstr = "none"`.
     if e is .Cast { arg: .Column { path, .. }, to } && to.name is "VARCHAR" | "varchar" { return option_value(mut b, .Text { value: std.text.join(path, ".") })? }
     if e is .Column { path, .. } { return option_value(mut b, .Text { value: std.text.join(path, ".") })? }
@@ -285,11 +305,7 @@ priv fn set_file_option(mut o: FileOptions, mut b: Binder, key: str, e: sql.Expr
         if call.args.len() == 0 { fail at_error(at, "'hive_types' must specify the type of at least one column") }
         for i in 0..call.args.len() / 2 {
             let .Text { value: k } = call.args[2 * i] else { continue }
-            let t: str = match call.args[2 * i + 1] {
-                .Text { value } => value.clone(),
-                .Column { path, .. } => std.text.join(path, "."),
-                _ => "",
-            }
+            let t: str = option_type_text(mut b, call.args[2 * i + 1], "hive_types takes a struct such as {'year': INTEGER}", at)?
             let .Some(typ) = type_called(t) else { fail at_error(at, "hive_types: $k can't have the type $t") }
             o.hive_types.push((k.clone(), typ, width_called(t)))
         }

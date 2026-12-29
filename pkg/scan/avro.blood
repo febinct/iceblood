@@ -103,7 +103,11 @@ priv fn queue_parts(lock: std.sync.Mutex<State>, pool: objstore.Pool, i: u64, mo
     for k in 0..q.len() { q[k].seq_rank = i << 32 | k }
     q.reverse()
     pool.progress.plan(q.len(), true)
-    lock.with(|mut s: State| { line_up_parts(mut s, i, mut q) })
+    let (done, warm, ready): (bool, bool, u64) = lock.with(|mut s: State| -> (bool, bool, u64) {
+        line_up_parts(mut s, i, mut q)
+        (s.open == 0, s.warm, s.ready.len())
+    })
+    if done { pool.crew.wake_all() } else if ready > 1 { if warm { pool.crew.wake_some(ready - 1) } else { pool.crew.wake_callers(ready - 1) } }
 }
 
 /// The same with the lock held. `q` has the first part last.
@@ -135,12 +139,12 @@ priv fn start_avro(
     if f.size <= plan.opt.part || asks_places(f, plan.spec) {
         return queue_parts(lock, pool, i, [avro_unit(i, f, plan.spec, AvroPart { from: 0, to: f.size, cut: false, slack: 0, row: 0 })])
     }
-    fetch_head(mut io, mut net, lock, plan, i, AVRO_HEAD)?
+    fetch_head(mut io, mut net, lock, pool.crew, plan, i, AVRO_HEAD)?
 }
 
-priv fn fetch_head(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, i: u64, n: u64) needs { std.sys.Dns, std.sys.Clock } fails { ScanError } {
+priv fn fetch_head(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, crew: objstore.Crew, plan: Plan, i: u64, n: u64) needs { std.sys.Dns, std.sys.Clock } fails { ScanError } {
     let at: objstore.ReadPlan = objstore.plan_reads([objstore.Range { off: 0, len: std.num.min(n, plan.files[i].size) }], 0, MAX_REQUEST)
-    fetch(mut io, mut net, lock, plan.src[i].at, Parked { into: load(at), then: .Head { file: i } })?
+    fetch(mut io, mut net, lock, crew, plan.src[i].at, Parked { into: load(at), then: .Head { file: i } })?
 }
 
 priv fn head_landed(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64, bytes: [u8]) needs { std.sys.Dns, std.sys.Clock } fails { ScanError } {
@@ -149,7 +153,7 @@ priv fn head_landed(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<
     let h: avro.Header = avro.Header.read(bytes) catch {
         avro.Error.Short => {
             if bytes.len() >= f.size { fail avro_error(url, .Short) }
-            return fetch_head(mut io, mut net, lock, plan, i, bytes.len() * 8)?
+            return fetch_head(mut io, mut net, lock, pool.crew, plan, i, bytes.len() * 8)?
         }
         e => fail avro_error(url, e)
     }

@@ -146,20 +146,46 @@ priv fn Unpacking.of(w: u64) -> Unpacking requires w > 0 && w <= 25 {
 
 @inline(always)
 @overflow(wrap)
-priv fn Unpacking.unpack(by: Unpacking, src: [u8], at: u64, w: u64, groups: u64, mut out: [u32], out_at: u64)
-    requires w > 0 && w <= 25 && at + groups * w + 28 <= src.len() && out_at + groups * 8 <= out.len()
-{
-    let hi_off: u64 = w / 2
-    for g in 0..groups {
-        let p: u64 = at + g * w
-        let a: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(src, p))
-        let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(src, p + hi_off))
+priv fn unpack_sliced(by: Unpacking, s_lo: [u8], s_hi: [u8], w: u64, bytes: u64, mut dst: [u32]) {
+    if bytes + 16 > s_lo.len() || bytes + 16 > s_hi.len() || dst.len() < 8 { return }
+    let p: u64 = 0
+    let d: u64 = 0
+    let d_last: u64 = dst.len() - 8
+    while p < bytes && d <= d_last {
+        let a: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(s_lo, p))
+        let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(s_hi, p))
         let j: simd<u8, 32> = std.simd.u8x32.from_array([
             a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
         ])
         let t: [u8; 32] = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(j, by.shuf))
-        std.simd.u32x8.store_slice((std.simd.u32x8.load(t[0..32], 0) >> by.shift) & by.mask, mut out, out_at + g * 8)
+        std.simd.u32x8.store_slice((std.simd.u32x8.load(t[0..32], 0) >> by.shift) & by.mask, mut dst, d)
+        p += w
+        d += 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Unpacking.unpack(by: Unpacking, src: [u8], at: u64, w: u64, groups: u64, mut out: [u32], out_at: u64)
+    requires w > 0 && w <= 25 && at + groups * w + 28 <= src.len() && out_at + groups * 8 <= out.len()
+{
+    if groups == 0 { return }
+    let hi_off: u64 = w / 2
+    let bytes: u64 = groups * w
+    let s_lo: [u8] = src[at..at + bytes + 16]
+    let s_hi: [u8] = src[at + hi_off..at + hi_off + bytes + 16]
+    unpack_sliced(by, s_lo, s_hi, w, bytes, mut out[out_at..out_at + groups * 8])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn splat_u32x8(v: simd<u32, 8>, k: u64, mut dst: [u32]) {
+    if k + 7 > dst.len() { return }
+    let i: u64 = 0
+    while i < k {
+        std.simd.u32x8.store_slice(v, mut dst, i)
+        i += 8
     }
 }
 
@@ -185,11 +211,7 @@ priv fn short_code_runs(src: [u8], mut st: RleState, n: u64, from: u64, mut out:
         if hdr & 1 == 0 {
             if done + k + 7 > n { break }
             let v = std.simd.u32x8.splat(std.bytes.load_u32_le(src, pos + 1) & keep)
-            let i: u64 = 0
-            while i < k {
-                std.simd.u32x8.store_slice(v, mut out, done + i)
-                i += 8
-            }
+            splat_u32x8(v, k, mut out[done..done + k + 7])
             pos += 1 + width
             done += k
         } else {
@@ -871,6 +893,332 @@ priv fn rle_passing_bits(src: [u8], mut st: RleState, n: u64, passes: [u8], mut 
         while k < take {
             let code: u64 = unpack1(src, base, (idx + k) * w, w).to_u64()
             if code >= passes.len() { fail .InvalidDictionary }
+            if passes[code] != 0 { bitset_set(mut out, done + k) }
+            k += 1
+        }
+        rle_use_literals(mut st, take)
+        done += take
+    }
+}
+
+/// Compile-time bit-width tags for [[packed_wide_chunks]] (`7..=16`), so shifts, masks and
+/// upper-half offsets fold to constants (`ubfx` on ARM64, immediate shifts on x86-64).
+priv trait WideWidth { fn w() -> u64; }
+@derive(Copy) priv struct W7 {}
+@derive(Copy) priv struct W8 {}
+@derive(Copy) priv struct W9 {}
+@derive(Copy) priv struct W10 {}
+@derive(Copy) priv struct W11 {}
+@derive(Copy) priv struct W12 {}
+@derive(Copy) priv struct W13 {}
+@derive(Copy) priv struct W14 {}
+@derive(Copy) priv struct W15 {}
+@derive(Copy) priv struct W16 {}
+impl WideWidth for W7 { @inline fn w() -> u64 { 7 } }
+impl WideWidth for W8 { @inline fn w() -> u64 { 8 } }
+impl WideWidth for W9 { @inline fn w() -> u64 { 9 } }
+impl WideWidth for W10 { @inline fn w() -> u64 { 10 } }
+impl WideWidth for W11 { @inline fn w() -> u64 { 11 } }
+impl WideWidth for W12 { @inline fn w() -> u64 { 12 } }
+impl WideWidth for W13 { @inline fn w() -> u64 { 13 } }
+impl WideWidth for W14 { @inline fn w() -> u64 { 14 } }
+impl WideWidth for W15 { @inline fn w() -> u64 { 15 } }
+impl WideWidth for W16 { @inline fn w() -> u64 { 16 } }
+
+/// Sentinel stored past `dict_len` in a power-of-two padded `passes` table so out-of-range codes
+/// are detected without per-code bounds checks.
+priv const PASS_INVALID: u8 = 0x80
+priv const SWAR_PACK_MUL: u64 = 0x0102_0408_1020_4080u64
+priv const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080u64
+
+/// Unpacks and tests one 8-code group of constant width `W` (`7..=16`) from `g[p..]` against a
+/// `1 << W` table whose valid entries are `0` or `1` and out-of-range entries are `PASS_INVALID`.
+/// Returns `(byte_mask, packed_bytes)`.
+@inline(always)
+@overflow(wrap)
+priv fn test_padded_group<W: WideWidth>(g: [u8], p: u64, table: [u8]) -> (u64, u64)
+    requires p + 16 <= g.len() && table.len() == (1u64 << W.w())
+{
+    let w: u64 = W.w()
+    let hi_off: u64 = (4 * w) >> 3
+    let hi_bit: u64 = (4 * w) & 7
+    let mask: u64 = (1u64 << w) - 1
+    let lo: u64 = std.bytes.load_u64_le(g, p)
+    let hi: u64 = std.bytes.load_u64_le(g, p + hi_off) >> hi_bit
+    let b0: u64 = table[lo & mask].to_u64()
+    let b1: u64 = table[(lo >> w) & mask].to_u64()
+    let b2: u64 = table[(lo >> (w * 2)) & mask].to_u64()
+    let b3: u64 = table[(lo >> (w * 3)) & mask].to_u64()
+    let b4: u64 = table[hi & mask].to_u64()
+    let b5: u64 = table[(hi >> w) & mask].to_u64()
+    let b6: u64 = table[(hi >> (w * 2)) & mask].to_u64()
+    let b7: u64 = table[(hi >> (w * 3)) & mask].to_u64()
+    let packed: u64 = ((b0 | (b1 << 8)) | ((b2 << 16) | (b3 << 24)))
+        | (((b4 << 32) | (b5 << 40)) | ((b6 << 48) | (b7 << 56)))
+    ((packed * SWAR_PACK_MUL) >> 56, packed)
+}
+
+/// Unpacks and tests `dst.len()` 64-code chunks of constant width `W` against a `1 << W` table.
+@inline(always)
+@overflow(wrap)
+priv fn packed_const_padded_chunks<W: WideWidth>(s: [u8], table: [u8], mut dst: [u64]) -> bool
+    requires table.len() == (1u64 << W.w()) && dst.len() * (W.w() * 8) + 16 <= s.len()
+{
+    let w: u64 = W.w()
+    let step: u64 = w * 8
+    let err: u64 = 0
+    for c in 0..dst.len() {
+        let g: [u8] = s[c * step..c * step + step + 16]
+        let word: u64 = 0
+        for j in 0..8u64 {
+            let (m, e) = test_padded_group<W>(g, j * w, table)
+            err |= e
+            word |= m << (j * 8)
+        }
+        dst[c] = word
+    }
+    (err & SWAR_HIGH_BITS) == 0
+}
+
+/// Unpacks and tests one 8-code group of constant width `W` (`7..=16`) from `g[p..]` with explicit
+/// `passes.len()` checks (fallback when `passes` is not padded to `1 << W`).
+@inline(always)
+@overflow(wrap)
+priv fn test_const_group<W: WideWidth>(g: [u8], p: u64, passes: [u8]) -> Option<u64>
+    requires p + 16 <= g.len()
+{
+    let w: u64 = W.w()
+    let hi_off: u64 = (4 * w) >> 3
+    let hi_bit: u64 = (4 * w) & 7
+    let mask: u64 = (1u64 << w) - 1
+    let lim: u64 = passes.len()
+    let lo: u64 = std.bytes.load_u64_le(g, p)
+    let hi: u64 = std.bytes.load_u64_le(g, p + hi_off) >> hi_bit
+    let c0: u64 = lo & mask
+    let c1: u64 = (lo >> w) & mask
+    let c2: u64 = (lo >> (w * 2)) & mask
+    let c3: u64 = (lo >> (w * 3)) & mask
+    let c4: u64 = hi & mask
+    let c5: u64 = (hi >> w) & mask
+    let c6: u64 = (hi >> (w * 2)) & mask
+    let c7: u64 = (hi >> (w * 3)) & mask
+    if c0 >= lim || c1 >= lim || c2 >= lim || c3 >= lim || c4 >= lim || c5 >= lim || c6 >= lim || c7 >= lim {
+        return .None
+    }
+    let m: u64 = ((passes[c0].to_u64() | (passes[c1].to_u64() << 1)) | ((passes[c2].to_u64() << 2) | (passes[c3].to_u64() << 3)))
+        | (((passes[c4].to_u64() << 4) | (passes[c5].to_u64() << 5)) | ((passes[c6].to_u64() << 6) | (passes[c7].to_u64() << 7)))
+    .Some(m)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn packed_const_chunks<W: WideWidth>(s: [u8], passes: [u8], mut dst: [u64]) -> bool
+    requires dst.len() * (W.w() * 8) + 16 <= s.len()
+{
+    let w: u64 = W.w()
+    let step: u64 = w * 8
+    for c in 0..dst.len() {
+        let g: [u8] = s[c * step..c * step + step + 16]
+        let word: u64 = 0
+        for j in 0..8u64 {
+            let .Some(b) = test_const_group<W>(g, j * w, passes) else { return false }
+            word |= b << (j * 8)
+        }
+        dst[c] = word
+    }
+    true
+}
+
+/// Unpacks and tests `groups` groups of constant width `W` (`7..=16`) directly into `out`,
+/// processing aligned 64-code words in a tight loop and finishing any tail groups with `or_bits`.
+@inline(never)
+@overflow(wrap)
+priv fn packed_const_wide<W: WideWidth>(src: [u8], at: u64, groups: u64, passes: [u8], dict_len: u64, mut out: [u64], out_at: u64) -> bool
+    requires at + groups * W.w() + 16 <= src.len() && dict_len <= passes.len() && (out_at + groups * 8 + 63) / 64 <= out.len()
+{
+    if groups == 0 { return true }
+    let w: u64 = W.w()
+    let bytes: u64 = groups * w
+    let s: [u8] = src[at..at + bytes + 16]
+    let full_table: u64 = 1u64 << w
+    if passes.len() >= full_table {
+        let table: [u8] = passes[0..full_table]
+        let g: u64 = 0
+        if (out_at & 63) == 0 {
+            let chunks: u64 = groups / 8
+            if chunks > 0 {
+                let base_w: u64 = out_at >> 6
+                if !packed_const_padded_chunks<W>(s, table, mut out[base_w..base_w + chunks]) { return false }
+                g = chunks * 8
+            }
+        }
+        let err: u64 = 0
+        let p: u64 = g * w
+        while g < groups {
+            let (m, e) = test_padded_group<W>(s, p, table)
+            err |= e
+            or_bits(mut out, out_at + g * 8, m)
+            p += w
+            g += 1
+        }
+        return (err & SWAR_HIGH_BITS) == 0
+    }
+    let live: [u8] = passes[0..dict_len]
+    let g: u64 = 0
+    if (out_at & 63) == 0 {
+        let chunks: u64 = groups / 8
+        if chunks > 0 {
+            let base_w: u64 = out_at >> 6
+            if !packed_const_chunks<W>(s, live, mut out[base_w..base_w + chunks]) { return false }
+            g = chunks * 8
+        }
+    }
+    let p: u64 = g * w
+    while g < groups {
+        let .Some(b) = test_const_group<W>(s, p, live) else { return false }
+        or_bits(mut out, out_at + g * 8, b)
+        p += w
+        g += 1
+    }
+    true
+}
+
+/// Fallback for widths `1..=6` when `dict_len > 64` (so `rle_passing_bits` doesn't apply).
+@overflow(wrap)
+priv fn packed_narrow_wide_pass(src: [u8], at: u64, w: u64, groups: u64, passes: [u8], mut out: [u64], out_at: u64) -> bool
+    requires w >= 1 && w <= 6 && at + groups * w + 16 <= src.len() && (out_at + groups * 8 + 63) / 64 <= out.len()
+{
+    let lim: u64 = passes.len()
+    let mask: u64 = (1u64 << w) - 1
+    let bytes: u64 = groups * w
+    let s: [u8] = src[at..at + bytes + 16]
+    let p: u64 = 0
+    let g: u64 = 0
+    while p < bytes && g < groups {
+        let lo: u64 = std.bytes.load_u64_le(s, p)
+        let byte: u64 = 0
+        for i in 0..8u64 {
+            let c: u64 = (lo >> (i * w)) & mask
+            if c >= lim { return false }
+            byte |= passes[c].to_u64() << i
+        }
+        or_bits(mut out, out_at + g * 8, byte)
+        p += w
+        g += 1
+    }
+    true
+}
+
+/// Dispatches direct bit-packed testing for widths `1..=16` to constant-width kernels for `7..=16`.
+@inline(always)
+@overflow(wrap)
+priv fn packed_groups_wide_pass(
+    src: [u8], at: u64, w: u64, groups: u64, passes: [u8], dict_len: u64, mut out: [u64], out_at: u64,
+) -> bool
+    requires w >= 1 && w <= 16 && dict_len <= passes.len() && at + groups * w + 16 <= src.len() && (out_at + groups * 8 + 63) / 64 <= out.len()
+{
+    match w {
+        7 => packed_const_wide<W7>(src, at, groups, passes, dict_len, mut out, out_at)
+        8 => packed_const_wide<W8>(src, at, groups, passes, dict_len, mut out, out_at)
+        9 => packed_const_wide<W9>(src, at, groups, passes, dict_len, mut out, out_at)
+        10 => packed_const_wide<W10>(src, at, groups, passes, dict_len, mut out, out_at)
+        11 => packed_const_wide<W11>(src, at, groups, passes, dict_len, mut out, out_at)
+        12 => packed_const_wide<W12>(src, at, groups, passes, dict_len, mut out, out_at)
+        13 => packed_const_wide<W13>(src, at, groups, passes, dict_len, mut out, out_at)
+        14 => packed_const_wide<W14>(src, at, groups, passes, dict_len, mut out, out_at)
+        15 => packed_const_wide<W15>(src, at, groups, passes, dict_len, mut out, out_at)
+        16 => packed_const_wide<W16>(src, at, groups, passes, dict_len, mut out, out_at)
+        _ => packed_narrow_wide_pass(src, at, w, groups, passes[0..dict_len], mut out, out_at)
+    }
+}
+
+/// Tests whole runs with 1-byte headers directly into `out` for widths `1..=16`, stopping before a
+/// longer header or near an end.
+@overflow(wrap)
+priv fn short_passing_wide_runs(
+    src: [u8], mut st: RleState, n: u64, from: u64, passes: [u8], dict_len: u64, mut out: [u64],
+) -> u64 fails { Error }
+    requires st.bw >= 1 && st.bw <= 16 && dict_len >= 1 && dict_len <= passes.len() && (n + 63) / 64 <= out.len()
+{
+    let w: u64 = st.bw
+    let width: u64 = (w + 7) / 8
+    let keep: u32 = std.u32.MAX >> (32 - width * 8).to_u32()
+    let pos: u64 = st.pos
+    let done: u64 = from
+    while pos + 5 <= src.len() {
+        let hdr: u64 = src[pos].to_u64()
+        let k: u64 = hdr >> 1
+        if hdr >= 128 || k == 0 { break }
+        if hdr & 1 == 0 {
+            if done + k > n { break }
+            let v: u64 = (std.bytes.load_u32_le(src, pos + 1) & keep).to_u64()
+            if v >= dict_len { fail .InvalidDictionary }
+            if passes[v] != 0 { set_run(mut out, done, k) }
+            pos += 1 + width
+            done += k
+        } else {
+            if pos + 1 + k * w + 16 > src.len() || done + k * 8 > n { break }
+            if !packed_groups_wide_pass(src, pos + 1, w, k, passes, dict_len, mut out, done) { fail .InvalidDictionary }
+            pos += 1 + k * w
+            done += k * 8
+        }
+    }
+    st.pos = pos
+    done
+}
+
+/// Tests the next `n` codes of an RLE/bit-packed stream (`bw <= 16`) directly into `out`,
+/// which must start as zeros, without materializing 32-bit codes.
+/// `passes[0..dict_len]` holds `0` or `1`; any entries in `passes[dict_len..]` must hold `PASS_INVALID`.
+@overflow(wrap)
+priv fn rle_passing_wide_bits(src: [u8], mut st: RleState, n: u64, passes: [u8], dict_len: u64, mut out: [u64]) fails { Error }
+    requires st.bw <= 16 && dict_len <= passes.len() && (n + 63) / 64 <= out.len()
+{
+    if n == 0 { return }
+    if dict_len == 0 { fail .InvalidDictionary }
+    if st.bw == 0 {
+        if passes[0] != 0 { set_run(mut out, 0, n) }
+        return
+    }
+    let w: u64 = st.bw
+    let done: u64 = 0
+    while done < n {
+        if st.run_left > 0 {
+            let take: u64 = if n - done < st.run_left { n - done } else { st.run_left }
+            if st.run_val.to_u64() >= dict_len { fail .InvalidDictionary }
+            if passes[st.run_val.to_u64()] != 0 { set_run(mut out, done, take) }
+            st.run_left -= take
+            done += take
+            continue
+        }
+        if st.lit_left == 0 {
+            if st.pos < src.len() && src[st.pos] < 128 {
+                done = short_passing_wide_runs(src, mut st, n, done, passes, dict_len, mut out)?
+            }
+            if done < n { rle_next_run(src, mut st)? }
+            continue
+        }
+        let take: u64 = if n - done < st.lit_left { n - done } else { st.lit_left }
+        let base: u64 = st.pos
+        let idx: u64 = st.lit_idx
+        let k: u64 = 0
+        while k < take && ((idx + k) & 7) != 0 {
+            let code: u64 = unpack1(src, base, (idx + k) * w, w).to_u64()
+            if code >= dict_len { fail .InvalidDictionary }
+            if passes[code] != 0 { bitset_set(mut out, done + k) }
+            k += 1
+        }
+        let at: u64 = base + (idx + k) / 8 * w
+        let room: u64 = if src.len() - at >= 16 { (src.len() - at - 16) / w } else { 0 }
+        let want: u64 = (take - k) / 8
+        let g: u64 = if want < room { want } else { room }
+        if g > 0 {
+            if !packed_groups_wide_pass(src, at, w, g, passes, dict_len, mut out, done + k) { fail .InvalidDictionary }
+            k += g * 8
+        }
+        while k < take {
+            let code: u64 = unpack1(src, base, (idx + k) * w, w).to_u64()
+            if code >= dict_len { fail .InvalidDictionary }
             if passes[code] != 0 { bitset_set(mut out, done + k) }
             k += 1
         }

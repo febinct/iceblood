@@ -59,6 +59,8 @@ pub struct StrTable {
     priv in_line: bool = false,
     /// Whether new strings may stay in the pages that they come from. From the first one that does, all are in splits, some of which are pages.
     pub holds: bool = false,
+    /// Whether a string had to be added without checking a page that the cursor still held.
+    priv loose_held: bool = false,
     /// Which splits are pages, with the file and the place in it.
     priv pages: Vec<(u64, u64, u64)> = [],
     /// The pages that are still the cursor's.
@@ -69,6 +71,8 @@ pub struct StrTable {
     priv apart: u64 = NO_PAGE,
     /// Which pages this table has from a cursor that took them out of the cache, by split.
     priv lent_pages: Vec<(u64, u64)> = [],
+    /// Shared-mapping slices `(map_index, offset_in_map, length)` referenced by splits with `map_slot != NO_SPLIT`.
+    priv mapped_spans: Vec<(u64, u64, u64)> = [],
 }
 
 /// Strings whose hashes begin alike, end to end. Before each are 8 bytes with the upper half of its hash above its number in the
@@ -77,8 +81,23 @@ pub struct StrTable {
 priv struct Split {
     priv n: u64 = 0,
     priv bytes: Vec<u8> = [],
+    /// Index into [[StrTable.mapped_spans]], or [[NO_SPLIT]] when bytes live in `bytes`.
+    priv map_slot: u32 = NO_SPLIT,
     /// The one before it with the same beginning, or [[NO_SPLIT]].
     priv before: u32 = NO_SPLIT,
+}
+
+@inline
+@overflow(wrap)
+fn StrTable.split_bytes(t: StrTable, k: u64, maps: Option<[std.ReadMap]>) -> [u8] from { t, maps } {
+    let slot: u32 = t.splits[k].map_slot
+    if slot != NO_SPLIT {
+        let (m, at, len): (u64, u64, u64) = t.mapped_spans[slot.to_u64()]
+        let .Some(ms) = maps else { assert false; return t.splits[k].bytes }
+        assert m < ms.len()
+        return ms[m].view_of()[at..at + len]
+    }
+    t.splits[k].bytes
 }
 
 /// How many beginnings of hashes have splits of their own, as in ClickHouse's `AdaptiveAggregation`.
@@ -99,13 +118,13 @@ priv const RECORD_HEAD: u64 = 12
 /// Reads a little of each of the strings `ids`, so that the processor fetches all of them from memory at the same time. Those that are none
 /// are left out. The result only keeps the compiler from dropping it.
 @overflow(wrap)
-pub fn StrTable.touch(t: StrTable, ids: [i64]) -> u64 {
+pub fn StrTable.touch(t: StrTable, ids: [i64], maps: Option<[std.ReadMap]> = .None) -> u64 {
     let (seen, first): (u64, u64) = (0, t.ends.len())
     for v in ids {
         let i: u64 = v.to_u64() - first
         if i >= t.places.len() { continue }
         let x: u64 = t.places[i]
-        seen = seen ^ t.splits[x >> PLACE_BITS].bytes[(x & PLACE_MASK) - 1].to_u64()
+        seen = seen ^ t.split_bytes(x >> PLACE_BITS, maps)[(x & PLACE_MASK) - 1].to_u64()
     }
     seen
 }
@@ -146,30 +165,55 @@ priv fn StrTable.add_split(mut t: StrTable, s: [u8], h: u64) -> u32 {
 }
 
 @inline(never)
+@overflow(wrap)
 priv fn StrTable.at_split(t: StrTable, i: u64) -> [u8] from { t } {
     let x: u64 = t.places[i]
     let from: u64 = x & PLACE_MASK
-    let bytes: [u8] = t.splits[x >> PLACE_BITS].bytes
+    let s: view Split = t.splits[x >> PLACE_BITS]
+    assert s.map_slot == NO_SPLIT
+    let bytes: [u8] = s.bytes
     bytes[from..from + std.bytes.load_u32_le(bytes, from - 4).to_u64()]
 }
 
+@inline
+@overflow(wrap)
+priv fn StrTable.at_split_mapped(t: StrTable, maps: Option<[std.ReadMap]>, i: u64) -> [u8] from { t, maps } {
+    let x: u64 = t.places[i]
+    let from: u64 = x & PLACE_MASK
+    let bytes: [u8] = t.split_bytes(x >> PLACE_BITS, maps)
+    bytes[from..from + std.bytes.load_u32_le(bytes, from - 4).to_u64()]
+}
+
+/// Whether any split of `t` refers to a shared mapping.
+pub fn StrTable.has_mapped(t: StrTable) -> bool { t.mapped_spans.len() > 0 }
+
+/// Shifts every shared-mapping index in `t` by `by`, for when workers' mappings are combined.
+pub fn StrTable.shift_maps(mut t: StrTable, by: u64) {
+    if by == 0 { return }
+    for x in mut t.mapped_spans { x.0 += by }
+}
+
 /// Puts the strings of the splits after the others, as all but [[unite_by_share]] expect them.
-pub fn StrTable.flatten(mut t: StrTable) {
+pub fn StrTable.flatten(mut t: StrTable, maps: Option<[std.ReadMap]> = .None) {
     if t.places.len() == 0 { return }
     let size: u64 = 0
-    if t.holds { for i in 0..t.places.len() { size += t.at_split(i).len() } } else { for x in t.splits { size += x.bytes.len() } }
+    if t.holds { for i in 0..t.places.len() { size += t.at_split_mapped(maps, i).len() } } else {
+        for x in t.splits { size += x.bytes.len() }
+        for (_, _, len) in t.mapped_spans { size += len }
+    }
     let bytes: Vec<u8> = std.mem.take(mut t.bytes)
     let ends: Vec<u64> = std.mem.take(mut t.ends)
     bytes.reserve(size)
     ends.reserve(t.places.len())
     for i in 0..t.places.len() {
-        bytes.push_bytes(t.at_split(i))
+        bytes.push_bytes(t.at_split_mapped(maps, i))
         ends.push(bytes.len())
     }
     t.bytes = move bytes
     t.ends = move ends
     t.end_holding()
     t.splits = []
+    t.mapped_spans = []
     t.open = []
     t.places = []
 }
@@ -182,7 +226,7 @@ priv fn StrTable.end_holding(mut t: StrTable) {
     t.apart = NO_PAGE
 }
 
-priv const FREE: u64 = std.u64.MAX
+const FREE: u64 = std.u64.MAX
 priv const PRIME: u64 = 0x9e37_79b9_7f4a_7c15
 
 pub fn StrTable.new() -> StrTable { StrTable { bytes: [], ends: [], slots: Vec.filled<u64>(16, FREE), fixed: false } }
@@ -224,8 +268,10 @@ pub fn StrTable.clear(mut t: StrTable) requires !t.fixed {
     t.asked = 0
     t.came = 0
     t.repeats = false
+    t.loose_held = false
     t.end_holding()
     t.splits = []
+    t.mapped_spans = []
     t.open = []
     t.places = []
     std.slice.fill<u64>(mut t.slots.slice_mut(0, t.slots.len()), FREE)
@@ -247,6 +293,7 @@ pub fn StrTable.take_all(mut t: StrTable) -> StrTable requires !t.fixed {
 pub fn StrTable.spread_size(t: StrTable) -> u64 {
     let n: u64 = t.bytes.len() + t.ends.len() * (RECORD_HEAD + 12) + t.places.len() * 12
     for x in t.splits { n += x.bytes.len() }
+    for (_, _, len) in t.mapped_spans { n += len }
     n
 }
 
@@ -255,6 +302,7 @@ pub fn StrTable.size(t: StrTable) -> u64 {
     // Room that [[StrTable.stretch]] made beyond twice of what is there was never written to, so no memory is behind it.
     let n: u64 = std.num.min(t.bytes.cap(), t.bytes.len() * 2 + STRETCHED_FROM) + (t.ends.cap() + t.slots.cap() + t.places.cap()) * 8 + t.hashes.cap() * 4
     for x in t.splits { n += x.bytes.cap() }
+    for (_, _, len) in t.mapped_spans { n += len }
     n
 }
 
@@ -262,6 +310,7 @@ pub fn StrTable.size(t: StrTable) -> u64 {
 pub fn StrTable.used(t: StrTable) -> u64 {
     let n: u64 = t.bytes.len() + (t.ends.len() + t.slots.len() + t.places.len()) * 8 + t.hashes.len() * 4
     for x in t.splits { n += x.bytes.len() }
+    for (_, _, len) in t.mapped_spans { n += len }
     n
 }
 
@@ -302,7 +351,7 @@ pub fn StrTable.may_repeat(t: StrTable) -> bool { t.repeats }
 /// How many of the strings last as long as the table. The rest have ids from here on.
 pub fn StrTable.stable(t: StrTable) -> u64 { t.kept }
 
-/// String number `id`.
+/// String number `id`. Fails loudly if it lies in a shared mapping: call [[StrTable.at_mapped]] then.
 @inline
 pub fn StrTable.at(t: StrTable, id: u64) -> [u8] from { t } {
     if id >= t.ends.len() { return t.at_split(id - t.ends.len()) }
@@ -310,10 +359,18 @@ pub fn StrTable.at(t: StrTable, id: u64) -> [u8] from { t } {
     t.bytes[from..t.ends[id]]
 }
 
+/// String number `id`, reading from `maps` when it lies in a shared mapping.
+@inline
+pub fn StrTable.at_mapped(t: StrTable, maps: Option<[std.ReadMap]>, id: u64) -> [u8] from { t, maps } {
+    if id >= t.ends.len() { return t.at_split_mapped(maps, id - t.ends.len()) }
+    let from: u64 = if id == 0 { 0 } else { t.ends[id - 1] }
+    t.bytes[from..t.ends[id]]
+}
+
 /// The first `most` bytes of each of the strings `ids` as one number, the first byte lowest, or 0 for one
 /// that is shorter. An id must be of a string, unless there are none at all.
 @overflow(wrap)
-pub fn StrTable.heads(t: StrTable, ids: [i64], most: u64, mut out: [i64]) requires ids.len() == out.len() && most > 0 && most <= 8 {
+pub fn StrTable.heads(t: StrTable, ids: [i64], most: u64, mut out: [i64], maps: Option<[std.ReadMap]> = .None) requires ids.len() == out.len() && most > 0 && most <= 8 {
     let n: u64 = t.len()
     let bytes: [u8] = t.bytes
     let mask: u64 = if most == 8 { std.u64.MAX } else { (1u64 << (most * 8)) - 1 }
@@ -325,7 +382,7 @@ pub fn StrTable.heads(t: StrTable, ids: [i64], most: u64, mut out: [i64]) requir
         let id: u64 = ids[i].to_u64()
         let v: u64 = 0
         if id >= t.ends.len() {
-            let s: [u8] = t.at(id)
+            let s: [u8] = t.at_mapped(maps, id)
             if s.len() >= most { for k in 0..most { v |= s[k].to_u64() << (k * 8) } }
             out[i] = v.to_i64()
             continue
@@ -484,21 +541,29 @@ pub fn hash_string(s: [u8]) -> u64 {
 pub fn hash_words(lo: u64, hi: u64) -> u64 { fold(fold(lo ^ THIRD_PRIME, hi ^ (PRIME * 16)) ^ 16, PRIME) }
 
 /// The order of two texts by their bytes, eight at a time. Those that have to be told apart often start alike, such as the URLs of a site.
+@overflow(wrap)
 pub fn compare_texts(a: [u8], b: [u8]) -> Ordering {
     let n: u64 = std.num.min(a.len(), b.len())
     let i: u64 = 0
-    // Where two URLs of one site part is hard to foretell, but it is mostly within these.
-    while i + 32 <= n {
-        let same: u32 = (std.simd.u8x32.load(a, i) == std.simd.u8x32.load(b, i)).bitmask()
-        if same != std.u32.MAX {
-            let k: u64 = i + (same ^ std.u32.MAX).trailing_zeros().to_u64()
-            return if a[k] < b[k] { .Less } else { .Greater }
+    while i + 16 <= n {
+        let (x0, y0): (u64, u64) = (std.bytes.load_u64_le(a, i), std.bytes.load_u64_le(b, i))
+        if x0 != y0 {
+            let k: u64 = std.u64.trailing_zeros(x0 ^ y0) & 56
+            return if ((x0 >> k) & 0xff) < ((y0 >> k) & 0xff) { .Less } else { .Greater }
         }
-        i += 32
+        let (x1, y1): (u64, u64) = (std.bytes.load_u64_le(a, i + 8), std.bytes.load_u64_le(b, i + 8))
+        if x1 != y1 {
+            let k: u64 = std.u64.trailing_zeros(x1 ^ y1) & 56
+            return if ((x1 >> k) & 0xff) < ((y1 >> k) & 0xff) { .Less } else { .Greater }
+        }
+        i += 16
     }
-    while i + 8 <= n {
-        let (x, y): (u64, u64) = (std.bytes.load_u64_be(a, i), std.bytes.load_u64_be(b, i))
-        if x != y { return if x < y { .Less } else { .Greater } }
+    if i + 8 <= n {
+        let (x, y): (u64, u64) = (std.bytes.load_u64_le(a, i), std.bytes.load_u64_le(b, i))
+        if x != y {
+            let k: u64 = std.u64.trailing_zeros(x ^ y) & 56
+            return if ((x >> k) & 0xff) < ((y >> k) & 0xff) { .Less } else { .Greater }
+        }
         i += 8
     }
     while i < n {
@@ -511,11 +576,11 @@ pub fn compare_texts(a: [u8], b: [u8]) -> Ordering {
 /// How far to shift a hash for its place among `size` slots, a power of two. The places follow the order of the hashes, so
 /// growing and [[StrTable.unite]] go through memory in order.
 @inline
-priv fn shift_for(size: u64) -> u64 { 64 - std.u64.trailing_zeros(size) }
+fn shift_for(size: u64) -> u64 { 64 - std.u64.trailing_zeros(size) }
 
 /// The number of `s`, or the free slot it belongs in.
 @overflow(wrap)
-pub fn seek(t: StrTable, s: [u8], h: u64) -> (Option<u32>, u64) {
+pub fn seek(t: StrTable, s: [u8], h: u64, maps: Option<[std.ReadMap]> = .None) -> (Option<u32>, u64) {
     let mask: u64 = t.slots.len() - 1
     let i: u64 = h >> shift_for(t.slots.len())
     loop {
@@ -523,7 +588,7 @@ pub fn seek(t: StrTable, s: [u8], h: u64) -> (Option<u32>, u64) {
         if e == FREE { return (.None, i) }
         if (e ^ h) >> 32 == 0 {
             let id: u64 = e & 0xffff_ffff
-            let old: [u8] = t.at(id)
+            let old: [u8] = t.at_mapped(maps, id)
             if same_bytes(old, s) { return (.Some(id.to_u32()), i) }
         }
         i = (i + 1) & mask
@@ -545,17 +610,17 @@ pub fn StrTable.find_bare(t: StrTable, s: [u8]) -> Option<u32> {
 
 /// The id of `s`, adding it to a table that isn't fixed.
 @overflow(wrap)
-pub fn StrTable.intern(mut t: StrTable, s: [u8]) -> u32 {
+pub fn StrTable.intern(mut t: StrTable, s: [u8], maps: Option<[std.ReadMap]> = .None) -> u32 {
     t.asked += 1
-    t.intern_hashed(s, hash_string(s))
+    t.intern_hashed(s, hash_string(s), maps)
 }
 
 @overflow(wrap)
-pub fn StrTable.intern_hashed(mut t: StrTable, s: [u8], h: u64) -> u32 {
+pub fn StrTable.intern_hashed(mut t: StrTable, s: [u8], h: u64, maps: Option<[std.ReadMap]> = .None) -> u32 {
     if t.blind { return t.add_blindly(s, h) }
-    let (old, slot) = seek(t, s, h)
+    let (old, slot) = seek(t, s, h, maps)
     if old is .Some(id) { return id }
-    if t.frozen { return t.add_recent(s, h) }
+    if t.frozen { return t.add_recent(s, h, maps) }
     if t.fixed { return if t.bare { t.find_bare(s) ?? NO_ID } else { NO_ID } }
     let id: u32 = t.add(s)
     // Any temporary strings before it stay as well, so that ids keep their order.
@@ -573,13 +638,17 @@ priv const AHEAD: u64 = 32
 /// processor wait for them all at once. A string equal to the one before it isn't looked for: rows often come in
 /// such runs, and both are in the cache.
 @overflow(wrap)
-pub fn StrTable.intern_from(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>) {
+pub fn StrTable.intern_from(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]> = .None) {
+    if t.holds {
+        t.intern_held(other, ids, mut out, maps)
+        return
+    }
     if t.frozen {
-        t.intern_frozen(other, ids, mut out)
+        t.intern_frozen(other, ids, mut out, maps)
         return
     }
     if t.blind {
-        t.intern_blind(other, ids, mut out)
+        t.intern_blind(other, ids, mut out, maps)
         return
     }
     // Not on the heap, as rows on their way into partitions come a few at a time.
@@ -595,19 +664,19 @@ pub fn StrTable.intern_from(mut t: StrTable, other: StrTable, ids: [u64], mut ou
         let k: u64 = std.num.min(AHEAD, ids.len() - at)
         let m: u64 = 0
         for i in 0..k {
-            if at + i == 0 || !other.alike(ids[at + i - 1], ids[at + i]) {
+            if at + i == 0 || !other.alike(ids[at + i - 1], ids[at + i], maps) {
                 heads[m] = ids[at + i]
                 m += 1
             }
             run[i] = m
         }
-        for j in 0..m { hashes[j] = hash_string(other.at(heads[j])) }
+        for j in 0..m { hashes[j] = hash_string(other.at_mapped(maps, heads[j])) }
         t.asked += m
         look_ahead(t.slots, hashes, mut found)
         t.fetch(hashes, found, m, mut starts)
         for j in 0..m {
-            let s: [u8] = other.at(heads[j])
-            got[j + 1] = (if t.frozen && found[j] == FREE { t.add_recent(s, hashes[j]) } else { t.intern_near(s, hashes[j], found[j]) }).to_i64()
+            let s: [u8] = other.at_mapped(maps, heads[j])
+            got[j + 1] = (if t.frozen && found[j] == FREE { t.add_recent(s, hashes[j], maps) } else { t.intern_near(s, hashes[j], found[j]) }).to_i64()
         }
         for i in 0..k { out.push(got[run[i]]) }
         got[0] = got[m]
@@ -618,7 +687,7 @@ pub fn StrTable.intern_from(mut t: StrTable, other: StrTable, ids: [u64], mut ou
 /// [[StrTable.intern_from]] for a frozen table, whose slots and strings are in the cache. So nothing is read ahead but the slots, and as every
 /// string is hashed, a run of equal ones shows by their hashes.
 @overflow(wrap)
-priv fn StrTable.intern_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>) {
+priv fn StrTable.intern_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]>) {
     let hashes: [u64; 32] = [0u64; 32]
     let found: [u64; 32] = [0u64; 32]
     let from: [u64; 32] = [0u64; 32]
@@ -631,8 +700,8 @@ priv fn StrTable.intern_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut
     let at: u64 = 0
     out.reserve(ids.len())
     while at < ids.len() {
-        let (k, buffer): (u64, u64) = other.spans(ids[at..ids.len()], mut from, mut to)
-        let bytes: [u8] = other.buffer(buffer)
+        let (k, buffer): (u64, u64) = other.spans(ids[at..ids.len()], mut from, mut to, maps)
+        let bytes: [u8] = other.buffer(buffer, maps)
         let page: u64 = t.awaited(other, buffer)
         for i in 0..k { hashes[i] = hash_string(bytes[from[i]..to[i]]) }
         // Most strings aren't there. A look at the filter spares those the walk to a free slot.
@@ -644,15 +713,15 @@ priv fn StrTable.intern_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut
         for i in 0..k {
             let (h, id): (u64, u64) = (hashes[i], ids[at + i])
             let s: [u8] = bytes[from[i]..to[i]]
-            if h != last_hash || last_id == NO_ID || id != last && !same_bytes(other.at(last), s) {
+            if h != last_hash || last_id == NO_ID || id != last && !same_bytes(other.at_mapped(maps, last), s) {
                 t.asked += 1
                 let e: u64 = found[i]
                 let j: u64 = h >> shift
-                while e != FREE && ((e ^ h) >> 32 != 0 || !same_bytes(t.at(e & 0xffff_ffff), s)) {
+                while e != FREE && ((e ^ h) >> 32 != 0 || !same_bytes(t.at_mapped(maps, e & 0xffff_ffff), s)) {
                     j = (j + 1) & mask
                     e = t.slots[j]
                 }
-                last_id = if e == FREE { if page == NO_PAGE { t.add_recent(s, h) } else { t.place_recent(other, from[i], s, h, page) } } else { (e & 0xffff_ffff).to_u32() }
+                last_id = if e == FREE { if page == NO_PAGE { t.add_recent(s, h, maps) } else { t.place_recent(other, from[i], s, h, page, maps) } } else { (e & 0xffff_ffff).to_u32() }
                 last_hash = h
                 last = id
             }
@@ -665,7 +734,7 @@ priv fn StrTable.intern_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut
 
 /// Where the first of the strings `ids` start and end, up to 32 that lie in one buffer: how many those are, and which one for [[StrTable.buffer]].
 @overflow(wrap)
-priv fn StrTable.spans(t: StrTable, ids: [u64], mut from: [u64; 32], mut to: [u64; 32]) -> (u64, u64) requires ids.len() > 0 {
+fn StrTable.spans(t: StrTable, ids: [u64], mut from: [u64; 32], mut to: [u64; 32], maps: Option<[std.ReadMap]> = .None) -> (u64, u64) requires ids.len() > 0 {
     let most: u64 = std.num.min(32, ids.len())
     let flat: u64 = t.ends.len()
     let k: u64 = 0
@@ -678,7 +747,7 @@ priv fn StrTable.spans(t: StrTable, ids: [u64], mut from: [u64; 32], mut to: [u6
         return (k, 0)
     }
     let split: u64 = t.places[ids[0] - flat] >> PLACE_BITS
-    let bytes: [u8] = t.splits[split].bytes
+    let bytes: [u8] = t.split_bytes(split, maps)
     while k < most && ids[k] >= flat {
         let x: u64 = t.places[ids[k] - flat]
         if x >> PLACE_BITS != split { break }
@@ -690,16 +759,16 @@ priv fn StrTable.spans(t: StrTable, ids: [u64], mut from: [u64; 32], mut to: [u6
 }
 
 @inline
-fn StrTable.buffer(t: StrTable, i: u64) -> [u8] from { t } { if i == 0 { t.bytes } else { t.splits[i - 1].bytes } }
+fn StrTable.buffer(t: StrTable, i: u64, maps: Option<[std.ReadMap]> = .None) -> [u8] from { t, maps } { if i == 0 { t.bytes } else { t.split_bytes(i - 1, maps) } }
 
 /// [[StrTable.intern_from]] for a table that adds strings without a look. They go to the splits of their hashes, those of one split after
 /// another, so that each stretch of memory is fetched once per batch. A string equal to the one before it still gets the same number:
 /// sorted keys would otherwise take the memory of all rows.
 @overflow(wrap)
-priv fn StrTable.intern_blind(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>) {
+priv fn StrTable.intern_blind(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]>) {
     let n: u64 = ids.len()
     if n == 0 { return }
-    if t.in_line { return t.intern_in_line(other, ids, mut out) }
+    if t.in_line { return t.intern_in_line(other, ids, mut out, maps) }
     t.asked += n
     if t.open.len() == 0 { t.open = Vec.filled<u32>(SPLITS, NO_SPLIT) }
     // The new strings: the upper half of each hash above its place in `ids`.
@@ -709,9 +778,9 @@ priv fn StrTable.intern_blind(mut t: StrTable, other: StrTable, ids: [u64], mut 
     let before: u64 = 0
     out.reserve(n)
     for i in 0..n {
-        let s: [u8] = other.at(ids[i])
+        let s: [u8] = other.at_mapped(maps, ids[i])
         let h: u64 = hash_string(s)
-        if i == 0 || h != before || !same_bytes(other.at(ids[i - 1]), s) {
+        if i == 0 || h != before || !same_bytes(other.at_mapped(maps, ids[i - 1]), s) {
             new.push((h & 0xffff_ffff_0000_0000) | i)
             starts[(h >> 56) + 1] += 1
             t.hashes.push((h >> 32).to_u32())
@@ -736,12 +805,12 @@ priv fn StrTable.intern_blind(mut t: StrTable, other: StrTable, ids: [u64], mut 
         if lo == hi { continue }
         let at: u64 = lo
         while at < hi {
-            let k: u64 = t.split_for(p, RECORD_HEAD + other.at(ids[new[order[at].to_u64()] & 0xffff_ffff]).len())
+            let k: u64 = t.split_for(p, RECORD_HEAD + other.at_mapped(maps, ids[new[order[at].to_u64()] & 0xffff_ffff]).len())
             let to: Vec<u8> = std.mem.take(mut t.splits[k].bytes)
             let was: u64 = at
             while at < hi {
                 let j: u64 = order[at].to_u64()
-                let s: [u8] = other.at(ids[new[j] & 0xffff_ffff])
+                let s: [u8] = other.at_mapped(maps, ids[new[j] & 0xffff_ffff])
                 if to.len() + RECORD_HEAD + s.len() > to.cap() { break }
                 to.push_u64_le((new[j] & 0xffff_ffff_0000_0000) | (first + j))
                 to.push_u32_le(s.len().to_u32())
@@ -762,7 +831,7 @@ priv const BLIND_RUN: u64 = 128
 
 /// [[StrTable.intern_blind]] without splits. Texts of a page without a dictionary lie end to end in `other`, so they are copied at once.
 @overflow(wrap)
-priv fn StrTable.intern_in_line(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>) {
+priv fn StrTable.intern_in_line(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]>) {
     let n: u64 = ids.len()
     let hashes: Vec<u64> = Vec.filled<u64>(BLIND_RUN, 0)
     t.asked += n
@@ -779,7 +848,7 @@ priv fn StrTable.intern_in_line(mut t: StrTable, other: StrTable, ids: [u64], mu
         let (again, apart): (u64, u64) = (0, other.places.len())
         let before: u64 = last_hash
         for i in 0..k {
-            let h: u64 = hash_string(other.at(some[i]))
+            let h: u64 = hash_string(other.at_mapped(maps, some[i]))
             again += if h == before { 1 } else { 0 }
             apart = apart | (some[i] ^ (some[0] + i))
             hashes[i] = h
@@ -788,14 +857,14 @@ priv fn StrTable.intern_in_line(mut t: StrTable, other: StrTable, ids: [u64], mu
         if again > 0 {
             for i in 0..k {
                 let (h, id): (u64, u64) = (hashes[i], some[i])
-                if h != last_hash || last_id == NO_ID.to_u64() || id != last && !same_bytes(other.at(last), other.at(id)) { last_id = t.add_blindly(other.at(id), h).to_u64() }
+                if h != last_hash || last_id == NO_ID.to_u64() || id != last && !same_bytes(other.at_mapped(maps, last), other.at_mapped(maps, id)) { last_id = t.add_blindly(other.at_mapped(maps, id), h).to_u64() }
                 last_hash = h
                 last = id
                 out.push(last_id.to_i64())
             }
         } else {
             let first: u64 = t.ends.len()
-            if apart != 0 { for id in some { let _ = t.add(other.at(id)) } } else {
+            if apart != 0 { for id in some { let _ = t.add(other.at_mapped(maps, id)) } } else {
                 let from: u64 = other.start(some[0])
                 let shift: u64 = t.bytes.len() - from
                 t.bytes.push_bytes(other.bytes[from..other.ends[some[k - 1]]])
@@ -834,9 +903,9 @@ pub fn same_bytes(x: [u8], y: [u8]) -> bool {
 /// Whether two strings are equal. Most that aren't differ in length or in their last bytes, as URLs begin alike.
 @inline
 @overflow(wrap)
-priv fn StrTable.alike(t: StrTable, a: u64, b: u64) -> bool {
+priv fn StrTable.alike(t: StrTable, a: u64, b: u64, maps: Option<[std.ReadMap]> = .None) -> bool {
     if a == b { return true }
-    let (x, y): ([u8], [u8]) = (t.at(a), t.at(b))
+    let (x, y): ([u8], [u8]) = (t.at_mapped(maps, a), t.at_mapped(maps, b))
     let n: u64 = x.len()
     if n != y.len() { return false }
     if n >= 8 && std.bytes.load_u64_le(x, n - 8) != std.bytes.load_u64_le(y, n - 8) { return false }
@@ -849,16 +918,16 @@ priv const KNOWN_PART: u64 = 16
 
 /// [[StrTable.intern_from]] for a table that [[StrTable.unite]] is to put together with others. Once nearly
 /// all strings turn out to be new, they are added without a look, as they will be looked up then anyway.
-pub fn StrTable.gather_from(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>) {
-    if t.repeats { return t.keep_from(other, ids, mut out) }
-    t.intern_from(other, ids, mut out)
+pub fn StrTable.gather_from(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]> = .None) {
+    if t.repeats { return t.keep_from(other, ids, mut out, maps) }
+    t.intern_from(other, ids, mut out, maps)
     t.came += ids.len()
     t.repeats = nearly_all_new(t.len(), t.came, t.known_part)
 }
 
 /// [[StrTable.keep]] for the strings `ids` of `other`. Those of a page without a dictionary lie end to end there, so each run of them is copied at once.
 @overflow(wrap)
-priv fn StrTable.keep_from(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>) {
+priv fn StrTable.keep_from(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>, maps: Option<[std.ReadMap]>) {
     let (n, flat): (u64, u64) = (ids.len(), other.ends.len())
     out.reserve(n)
     let at: u64 = 0
@@ -868,7 +937,7 @@ priv fn StrTable.keep_from(mut t: StrTable, other: StrTable, ids: [u64], mut out
         while to < n && ids[to] == first + (to - at) { to += 1 }
         let k: u64 = to - at
         if first + k > flat {
-            for id in ids[at..to] { out.push(t.keep(other.at(id)).to_i64()) }
+            for id in ids[at..to] { out.push(t.keep(other.at_mapped(maps, id)).to_i64()) }
         } else {
             let from: u64 = other.start(first)
             let (id, shift): (u64, u64) = (t.ends.len(), t.bytes.len() - from)
@@ -895,6 +964,15 @@ priv fn nearly_all_new(n: u64, came: u64, part: u64) -> bool { came >= SURE && n
 /// How many strings there are to find.
 pub fn StrTable.window(t: StrTable) -> u64 { t.kept - t.first }
 
+/// The first string number still looked up by slots.
+@inline
+pub fn StrTable.first_id(t: StrTable) -> u64 { t.first }
+
+/// Counts external lookups resolved against this table (e.g. a caller's L1 cache) so [[StrTable.forget]]
+/// still sees the true repeat rate instead of only cache misses.
+@inline
+pub fn StrTable.note_asked(mut t: StrTable, n: u64) { t.asked += n }
+
 /// How many strings came to be looked for since [[StrTable.forget]], those in a run of equal ones once, and how many of them were there already.
 pub fn StrTable.found(t: StrTable) -> (u64, u64) { (t.asked, std.u64.saturating_sub(t.asked, t.len() - t.first)) }
 
@@ -919,6 +997,7 @@ pub fn StrTable.forget(mut t: StrTable) -> u64 requires !t.fixed {
     t.first = t.len()
     t.kept = t.first
     t.repeats = true
+    t.loose_held = false
     first
 }
 
@@ -945,7 +1024,7 @@ pub fn StrTable.freeze(mut t: StrTable) requires !t.fixed {
 /// The bits of a string in its word of the filter, by the upper half of its hash, which is what slots have.
 @inline
 @overflow(wrap)
-priv fn sieve_bits(h: u64) -> u64 { 1u64 << (h >> 32 & 63) | 1u64 << (h >> 38 & 63) }
+fn sieve_bits(h: u64) -> u64 { 1u64 << (h >> 32 & 63) | 1u64 << (h >> 38 & 63) }
 
 @overflow(wrap)
 priv fn sieve_of(slots: [u64]) -> Vec<u64> {
@@ -958,13 +1037,13 @@ priv fn sieve_of(slots: [u64]) -> Vec<u64> {
 
 /// The id of a string that a frozen table's slots don't have.
 @overflow(wrap)
-priv fn StrTable.add_recent(mut t: StrTable, s: [u8], h: u64) -> u32 {
+fn StrTable.add_recent(mut t: StrTable, s: [u8], h: u64, maps: Option<[std.ReadMap]> = .None) -> u32 {
     // Other bits than those that chose the slot.
     let to: u64 = (h >> 32) & (RECENT_TEXTS - 1)
     let e: u64 = t.recent[to]
     // A page that the cursor still has can't be read here. Then the string gets another number.
     if e != FREE && (e ^ h) >> 32 == 0 && !(t.holds && t.is_awaited(e & 0xffff_ffff)) {
-        let old: [u8] = t.at(e & 0xffff_ffff)
+        let old: [u8] = t.at_mapped(maps, e & 0xffff_ffff)
         if same_bytes(old, s) { return (e & 0xffff_ffff).to_u32() }
     }
     let id: u32 = t.add_blindly(s, h)
@@ -974,11 +1053,11 @@ priv fn StrTable.add_recent(mut t: StrTable, s: [u8], h: u64) -> u32 {
 
 /// [[StrTable.add_recent]] for a string at `at` of a page that `other` has, the awaited one `k`.
 @overflow(wrap)
-priv fn StrTable.place_recent(mut t: StrTable, other: StrTable, at: u64, s: [u8], h: u64, k: u64) -> u32 {
+fn StrTable.place_recent(mut t: StrTable, other: StrTable, at: u64, s: [u8], h: u64, k: u64, maps: Option<[std.ReadMap]> = .None) -> u32 {
     let to: u64 = (h >> 32) & (RECENT_TEXTS - 1)
     let e: u64 = t.recent[to]
     if e != FREE && (e ^ h) >> 32 == 0 {
-        if t.at_or(other, e & 0xffff_ffff) is .Some(old) { if same_bytes(old, s) { return (e & 0xffff_ffff).to_u32() } }
+        if t.at_or(other, e & 0xffff_ffff, maps) is .Some(old) { if same_bytes(old, s) { return (e & 0xffff_ffff).to_u32() } }
     }
     let id: u64 = t.len()
     t.places.push((t.awaits[k].split << PLACE_BITS) | at)
@@ -996,8 +1075,8 @@ pub fn StrTable.is_blind(t: StrTable) -> bool { t.blind }
 pub fn StrTable.is_frozen(t: StrTable) -> bool { t.frozen }
 
 /// Looks for every string again from here on.
-pub fn StrTable.look_again(mut t: StrTable) {
-    t.flatten()
+pub fn StrTable.look_again(mut t: StrTable, maps: Option<[std.ReadMap]> = .None) {
+    t.flatten(maps)
     t.blind = false
 }
 
@@ -1230,6 +1309,38 @@ pub fn StrTable.next_batch(mut t: StrTable) {
     t.bytes.truncate(if t.kept == 0 { 0 } else { t.ends[t.kept - 1] })
 }
 
+/// Reserves room for `n` strings taking `bytes` total bytes in an empty flat table.
+pub fn StrTable.reserve_texts(mut t: StrTable, n: u64, bytes: u64) requires !t.fixed {
+    if n > t.ends.cap() { t.ends.reserve(n - t.ends.len()) }
+    if bytes > t.bytes.cap() { t.bytes.reserve(bytes - t.bytes.len()) }
+}
+
+/// Compacts a flat, repeat-allowing table in place to keep only entries where `live[i] == 0`,
+/// writing each kept entry's new id into `live[i]`. Keeps the already-faulted backing buffers.
+pub fn StrTable.compact_live(mut t: StrTable, mut live: Vec<i64>) requires !t.fixed && t.is_flat() && t.repeats {
+    let n: u64 = t.ends.len()
+    let dst: u64 = 0
+    let out: u64 = 0
+    for i in 0..n {
+        if live[i] != 0 { continue }
+        let from: u64 = if i == 0 { 0 } else { t.ends[i - 1] }
+        let to: u64 = t.ends[i]
+        let len: u64 = to - from
+        if dst != from && len > 0 { t.bytes.copy_within(dst, from, len) }
+        dst += len
+        t.ends[out] = dst
+        live[i] = out.to_i64()
+        out += 1
+    }
+    t.bytes.truncate(dst)
+    t.ends.truncate(out)
+    t.kept = out
+    t.first = 0
+    t.hashes.clear()
+    t.asked = 0
+    if t.slots.len() > 16 { t.slots = Vec.filled<u64>(16, FREE) }
+}
+
 /// Makes room for `n` strings in an empty table, whose slots would be filled again each time it grows.
 pub fn StrTable.presize(mut t: StrTable, n: u64) {
     if t.fixed || t.ends.len() > 0 { return }
@@ -1240,7 +1351,7 @@ pub fn StrTable.presize(mut t: StrTable, n: u64) {
 }
 
 @overflow(wrap)
-priv fn grow(mut t: StrTable) {
+fn grow(mut t: StrTable) {
     let size: u64 = t.slots.len() * 4
     let shift: u64 = shift_for(size)
     let slots: Vec<u64> = Vec.filled<u64>(size, FREE)

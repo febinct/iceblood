@@ -5,16 +5,30 @@
 namespace parquet
 
 /// Says of each value of the chunk's dictionary whether its rows are to be kept, with 1 or 0.
-pub fn cursor_set_passing(mut c: ColumnCursor, move passes: Vec<u8>) { c.passes = move passes }
+/// For medium dictionaries (`65..=65536`), pads the table to the next power of two with `PASS_INVALID`
+/// so direct bit-packed lookup needs no per-code range check.
+@overflow(wrap)
+pub fn cursor_set_passing(mut c: ColumnCursor, move passes: Vec<u8>) {
+    c.passes = move passes
+    if c.dict_len > 64 && c.passes.len() == c.dict_len && c.dict_len <= 65536 {
+        let cap: u64 = 128
+        while cap < c.dict_len { cap = cap << 1 }
+        if cap > c.passes.len() { c.passes.resize_u8(cap, PASS_INVALID) }
+    }
+}
 
 /// Whether [[cursor_keep_passing]] can be used.
 pub fn cursor_has_passing(c: ColumnCursor) -> bool { c.passes.len() > 0 }
 
 /// Whether no value of the dictionary passes, so that no row of a chunk without other pages does.
-pub fn cursor_passes_none(c: ColumnCursor) -> bool { c.passes.len() > 0 && c.passes.all(|x: u8| -> bool { x == 0 }) }
+pub fn cursor_passes_none(c: ColumnCursor) -> bool {
+    c.passes.len() > 0 && c.passes.all(|x: u8| -> bool { x == 0 || x == PASS_INVALID })
+}
 
 /// The bytes of the table that a filter looks a row's code up in, or 0 while no dictionary is loaded.
-pub fn cursor_lookup_size(c: ColumnCursor) -> u64 { if c.passes.len() > 0 { c.passes.len() } else { c.dict_len * 8 } }
+pub fn cursor_lookup_size(c: ColumnCursor) -> u64 {
+    if c.passes.len() > 0 { if c.dict_len > 0 { c.dict_len } else { c.passes.len() } } else { c.dict_len * 8 }
+}
 
 /// Clears the bits of `sel` for those of the next `n` rows that are null or whose value doesn't pass. With
 /// `want`, the values of the rows left are put in `out`, but only once [[cursor_kept_ints]] is called; the others
@@ -167,8 +181,8 @@ priv fn clear_failing(codes: [u32], passes: [u8], rows: [u32], mut bits: [u64]) 
     }
 }
 
-/// The same for `rows` rows of one page. Tests bit-packed codes directly when `need_codes` is false and the
-/// dictionary fits 6 bits; otherwise unpacks `c.codes` first.
+/// The same for `rows` rows of one page. Tests bit-packed codes directly when `need_codes` is false and
+/// the width is at most 16 bits; otherwise unpacks `c.codes` first.
 @overflow(wrap)
 priv fn keep_codes(mut c: ColumnCursor, file: Source, rows: u64, at: u64, want: bool, need_codes: bool, mut out: [i64], mut keep: [u64], sel: [u64]) fails { Error } {
     let nn: u64 = cursor_non_null(c, rows)
@@ -177,6 +191,8 @@ priv fn keep_codes(mut c: ColumnCursor, file: Source, rows: u64, at: u64, want: 
     let passes: [u8] = c.passes[0..c.dict_len]
     if !need_codes && c.dict_len <= 64 && c.rle.bw <= 6 {
         rle_passing_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, passes, mut hits[0..65])?
+    } else if !need_codes && c.rle.bw <= 16 {
+        rle_passing_wide_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, c.passes, c.dict_len, mut hits[0..65])?
     } else {
         cursor_codes(mut c, file, nn)?
         passing_bits(c.codes[0..nn], passes, mut hits[0..65])
