@@ -190,6 +190,55 @@ struct PrivateState {
     virtual void end(void *) {}
     virtual void end(void *, HookError *) {}
 };
+// An explicit transaction around catalog enumeration never needs a
+// physical transaction. The real Connection controls BEGIN and COMMIT.
+// Only the connection opened in this bind on this thread may use it.
+struct MetadataRead {
+    Module &module;
+    std::weak_ptr<void> owner;
+    void *client = nullptr, *transaction = nullptr;
+    bool finished = false;
+
+    explicit MetadataRead(Module &module) : module(module) {}
+    ~MetadataRead() {
+        // Also fail closed on an exceptional exit with a retained client.
+        if (auto retained = owner.lock()) {
+            auto *tx = at<void *>(retained.get(), 600);
+            if (tx && tx == transaction) at<std::atomic<bool>>(tx, 72).store(true, std::memory_order_release);
+        }
+    }
+    void open(void *ptr) {
+        if (client) PrivateState::unavailable();
+        owner = at<std::weak_ptr<void>>(ptr);
+        if (owner.lock().get() != ptr) PrivateState::unavailable();
+        client = ptr;
+        // ExtractPlan and GetTableNames can parse without QueryBegin and
+        // reuse the explicit transaction. Force our parser guard on this
+        // private client only, before either can reach a binder.
+        auto &slots = at<decltype(Settings::settings)>(ptr, 368);
+        constexpr size_t parser_override = 5;
+        if (slots.size() <= parser_override) slots.resize(parser_override + 1);
+        Value mode{make_type(module, IB_VARCHAR)};
+        mode.set_bytes("STRICT");
+        slots[parser_override] = {true, std::move(mode)};
+    }
+    bool begin(void *tx, void *ptr) {
+        if (!tx || !ptr || transaction || finished || ptr != client || owner.lock().get() != client ||
+            at<bool>(ptr, 592) || at<void *>(ptr, 600) != tx || at<void *>(tx) != ptr ||
+            at<void *>(tx, 256) || !at<std::vector<void *>>(tx, 232).empty()) return false;
+        at<bool>(tx, 264) = true;
+        transaction = tx;
+        return true;
+    }
+    void commit(void *tx, void *ptr) {
+        if (!tx || transaction != tx || client != ptr || !at<bool>(tx, 264) ||
+            at<void *>(tx, 256) || !at<std::vector<void *>>(tx, 232).empty()) PrivateState::unavailable();
+        transaction = nullptr;
+        finished = true;
+    }
+};
+thread_local MetadataRead *metadata_read = nullptr;
+
 // 2.0.1 added three statement events before TransactionBegin.
 struct StatementState : PrivateState {
     virtual void statement(void *) { unavailable(); }
@@ -197,7 +246,10 @@ struct StatementState : PrivateState {
     virtual void finish(void *, HookError *) {}
 };
 template<class Base> struct TransactionState : Base {
-    virtual void begin(void *transaction, void *) {
+    virtual void begin(void *transaction, void *client) {
+        if constexpr (std::is_same_v<Base, StatementState>) {
+            if (metadata_read && metadata_read->begin(transaction, client)) return;
+        }
         // BeginTransaction publishes current_transaction before notifying
         // observers. A second ExtractPlan on the same connection would skip
         // this callback. Invalidate only this transaction until rollback.
@@ -209,7 +261,9 @@ template<class Base> struct TransactionState : Base {
         }
         Base::unavailable();
     }
-    virtual void commit(void *, void *) {}
+    virtual void commit(void *transaction, void *client) {
+        if (metadata_read && metadata_read->client == client) metadata_read->commit(transaction, client);
+    }
     virtual void rollback(void *, void *) {}
     virtual void rollback(void *, void *, HookError *) {}
     virtual bool can_rebind() { return false; }
@@ -228,6 +282,7 @@ template<bool patch> struct ConnectionGuard {
     virtual void opened(void *client) {
         if (!client || at<Shared>(client, 16).get() != db)
             throw std::runtime_error("nested DuckDB connections require a matching client database");
+        if (patch && metadata_read && metadata_read->module.db == db) metadata_read->open(client);
         auto *registry = at<void *>(client, patch ? 80 : 56);
         if (!registry) throw std::runtime_error("missing private client state registry");
         // ConnectionManager holds its own lock here. Only mutate the
@@ -362,6 +417,45 @@ void check_config_services(Module &m, void *services) {
     });
     publish_secrets(m);
     publish_indexes(m, s.indexes);
+}
+
+// RestoreSemanticMaterializations in this release opens a Connection
+// unconditionally. It skips non-DuckDB, non-DuckLake catalogs before
+// issuing any SQL. Preserve the normal refusal for all other binders.
+void bind_catalog_metadata(const Function &fn, const std::function<void()> &bind) {
+    auto &m = *fn.module;
+    if (metadata_read) PrivateState::unavailable();
+    if (!m.standalone_cpp || m.version != "v2.0.1" || m.name != "semantic_layer" ||
+        m.package_version != "a361b69211" || fn.name != "__semantic_view_create" ||
+        fn.args.size() != 2 || fn.args[0] != IB_BLOB || fn.args[1] != IB_VARCHAR) return bind();
+    auto &manager = callbacks(m);
+    auto previous = std::atomic_load(&manager.registry);
+    const auto &hooks = at<Hooks<true>>(previous.get());
+    if (!hooks.operators.empty() || !hooks.planners.empty() || !hooks.optimizers.empty() ||
+        !hooks.parsers.empty() || !hooks.storage.empty()) return bind();
+
+    // Install both guards in the immutable registry before allowing a
+    // nested client. Do not expose these hooks to the host's SQL parser.
+    auto guarded = std::make_shared<Hooks<true>>(hooks);
+    auto parse = +[](void *, const String &, ParserOptions &) -> ParserOverride { PrivateState::unavailable(); };
+    auto plan = +[](void *, void *) { PrivateState::unavailable(); };
+    guarded->parsers.push_back({nullptr, nullptr, reinterpret_cast<Method>(parse), {}});
+    guarded->planners.push_back({{reinterpret_cast<Method>(plan), nullptr, nullptr}, {}});
+    MetadataRead read(m);
+    struct Scope {
+        Callbacks &manager;
+        Shared previous, current;
+        ~Scope() {
+            metadata_read = nullptr;
+            std::atomic_compare_exchange_strong(&manager.registry, &current, previous);
+        }
+    } scope{manager, previous, guarded};
+    if (!std::atomic_compare_exchange_strong(&manager.registry, &previous, scope.current))
+        PrivateState::unavailable();
+    metadata_read = &read;
+    bind();
+    // IF NOT EXISTS can finish without opening any connection.
+    if (read.client && (!read.finished || !read.owner.expired())) PrivateState::unavailable();
 }
 
 uint64_t private_query_attempts() {

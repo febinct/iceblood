@@ -6,6 +6,7 @@
 #include "config_services.hpp"
 #include "constants.hpp"
 #include "engine_services.hpp"
+#include "parser.hpp"
 #include "resources.hpp"
 #include "vectors.hpp"
 #include "wire.hpp"
@@ -407,13 +408,34 @@ struct Statement {
     }
 };
 
+struct Extraction : ib_query_result {
+    Extraction() : ib_query_result{} {}
+    ~Extraction() { if (release) release(owner); }
+    Extraction(const Extraction &) = delete;
+
+    void validate() const {
+        if (schema.count != 3 || !columns || columns[0].type != IB_VARCHAR ||
+            columns[1].type != IB_BIGINT || columns[2].type != IB_VARCHAR)
+            throw std::runtime_error("invalid nested SQL statement metadata");
+        for (uint64_t row = 0; row < count; ++row) {
+            for (size_t i = 0; i < 3; ++i)
+                if (!columns[i].valid[row]) throw std::runtime_error("missing nested SQL statement metadata");
+            if (parameters(row) > 65535) throw std::runtime_error("too many nested SQL parameters");
+        }
+    }
+    uint64_t parameters(uint64_t row) const {
+        return static_cast<const uint64_t *>(columns[1].data)[row];
+    }
+    string text(size_t column, uint64_t row) const {
+        auto value = static_cast<const ib_string *>(columns[column].data)[row];
+        return string(value.data, value.size);
+    }
+};
+
 // Use the host parser to count parameters and distinguish a writable
 // statement with RETURNING from one producing an affected-row count.
 static Statement extract(const string &sql, bool single) {
-    struct Response : ib_query_result {
-        Response() : ib_query_result{} {}
-        ~Response() { if (release) release(owner); }
-    } info;
+    Extraction info;
     if (!ibcpp::ipc::extract(sql, info)) {
         // A query-only host predates statement metadata. Plain Query can
         // still execute, but has no reliable type or read-only guarantee.
@@ -422,19 +444,13 @@ static Statement extract(const string &sql, bool single) {
     }
     if (!info.count || (single && info.count != 1))
         throw std::runtime_error("expected exactly one SQL statement");
+    info.validate();
     auto i = info.count - 1;
-    if (info.schema.count != 3 || !info.columns || info.columns[0].type != IB_VARCHAR ||
-        info.columns[1].type != IB_BIGINT || info.columns[2].type != IB_VARCHAR ||
-        !info.columns[1].valid[i] || !info.columns[2].valid[i])
-        throw std::runtime_error("invalid nested SQL statement metadata");
-    auto count = static_cast<const uint64_t *>(info.columns[1].data)[i];
-    if (count > 65535) throw std::runtime_error("too many nested SQL parameters");
-    auto text = static_cast<const ib_string *>(info.columns[2].data)[i];
-    string name(text.data, text.size);
+    auto name = info.text(2, i);
     auto suffix = name.find("_RETURNING");
     if (suffix != string::npos) name.resize(suffix);
     static const std::unordered_map<string, Statement> kinds = {
-        {"SELECT", {1, 0, 0}}, {"INSERT", {2, 1, 0}}, {"UPDATE", {3, 1, 0}}, {"CREATE", {4, 2, 0}},
+        {"SELECT", {1, 0, 0}}, {"SELECT_WRITABLE", {1, 0, 0, true}}, {"INSERT", {2, 1, 0}}, {"UPDATE", {3, 1, 0}}, {"CREATE", {4, 2, 0}},
         {"CTAS", {4, 1, 0}}, {"DELETE", {5, 1, 0}}, {"PREPARE", {6, 2, 0}}, {"EXECUTE", {7, 0, 0}},
         {"ALTER", {8, 2, 0}}, {"TRANSACTION", {9, 2, 0}}, {"COPY", {10, 1, 0}}, {"EXPLAIN", {14, 0, 0}},
         {"DROP", {15, 2, 0}}, {"EXPORT", {16, 2, 0}}, {"CALL", {19, 0, 0}}, {"SET", {20, 2, 0}},
@@ -442,11 +458,10 @@ static Statement extract(const string &sql, bool single) {
     };
     auto statement = kinds.at(name);
     for (size_t row = 0; row < info.count; ++row) {
-        auto value = static_cast<const ib_string *>(info.columns[2].data)[row];
-        string kind(value.data, value.size);
+        auto kind = info.text(2, row);
         if (kind != "SELECT" && kind != "EXPLAIN") statement.writable = true;
     }
-    statement.count = count;
+    statement.count = info.parameters(i);
     if (suffix != string::npos) statement.result = 0;
     return statement;
 }
@@ -513,6 +528,7 @@ struct QueryResult : BaseQueryResult {
         statement = info.kind;
         info.describe(properties);
         collection = std::make_unique<ChunkRetainedCollection>(sql, args);
+        if (info.writable) ibcpp::ipc::invalidate_catalog();
         for (auto &name : collection->Get().query->names) names.push_back({name});
         types = collection->Get().types;
     }
@@ -574,6 +590,38 @@ static Statement inspect(const string &sql, bool single, const Parsed *stmt) {
     return info;
 }
 
+struct StatementParameter {
+    Identifier identifier;
+    uint64_t index;
+    ibcpp::LogicalType type;
+};
+struct StatementSignature {
+    std::vector<Identifier> names;
+    std::vector<ibcpp::LogicalType> types;
+    std::vector<StatementParameter> parameters;
+    Properties properties;
+    bool metadata_deferred = false;
+
+    StatementSignature() = default;
+    StatementSignature(StatementSignature &&) = default;
+    EXPORT ~StatementSignature();
+};
+StatementSignature::~StatementSignature() = default;
+static_assert(sizeof(StatementParameter) == 48 && sizeof(StatementSignature) == 216);
+
+// Describe against the current snapshot. The host reports result types,
+// but no inferred parameter types. Keep the inputs UNKNOWN and rebind
+// with concrete values on execution, including after a schema change.
+static void describe(const string &sql, Statement info, Properties &properties,
+                     std::vector<Identifier> &names, std::vector<ibcpp::LogicalType> &types) {
+    ibcpp::Query description(sql, Values(info.count), true);
+    info.describe(properties);
+    properties.bound = info.count == 0;
+    properties.rebind = true;
+    types = std::move(description.types);
+    for (auto &name : description.names) names.push_back({std::move(name)});
+}
+
 struct ClientContext {
     EXPORT Result Query(const string &sql, QueryParameters parameters);
     EXPORT Result Query(const string &, Format);
@@ -583,6 +631,9 @@ struct ClientContext {
     EXPORT Result Submit(Parsed, Format);
     EXPORT Result Submit(Parsed, const QueryParameters &);
     EXPORT Result Submit(Parsed, Arguments &, QueryParameters);
+    EXPORT Result RunInternalStatement(Parsed, const QueryParameters &);
+    EXPORT Result SubmitInternalStatement(Parsed, const QueryParameters &);
+    EXPORT StatementSignature BindStatement(Parsed);
     EXPORT Prepared Prepare(Parsed);
     EXPORT Result Submit(const string &sql, const QueryParameters &parameters);
     EXPORT Result Submit(const string &sql, Arguments &values, QueryParameters parameters);
@@ -667,6 +718,33 @@ Result ClientContext::Submit(Parsed stmt, Arguments &values, QueryParameters par
     return Query(std::move(stmt), parameters);
 }
 
+Result ClientContext::RunInternalStatement(Parsed stmt, const QueryParameters &parameters) {
+    return Query(std::move(stmt), parameters);
+}
+Result ClientContext::SubmitInternalStatement(Parsed stmt, const QueryParameters &parameters) {
+    return Submit(std::move(stmt), parameters);
+}
+
+StatementSignature ClientContext::BindStatement(Parsed stmt) {
+    StatementSignature signature;
+    // Binding borrows a catalog transaction and emits no query events.
+    RunFunctionInTransaction([&] {
+        auto sql = render(stmt);
+        auto info = inspect(sql, true, &stmt);
+        auto &params = stmt.value->parameters;
+        if (params.size() != info.count)
+            throw std::runtime_error("binding requires consecutive positional parameters");
+        for (auto &p : params)
+            if (!p.second || p.second > info.count || p.first != std::to_string(p.second))
+                throw std::runtime_error("binding requires consecutive positional parameters");
+        describe(sql, info, signature.properties, signature.names, signature.types);
+        signature.metadata_deferred = info.count != 0;
+        for (uint64_t i = 1; i <= info.count; ++i)
+            signature.parameters.push_back({{std::to_string(i)}, i, ibcpp::unknown_type()});
+    }, false);
+    return signature;
+}
+
 // The host describes a query without running it. Rebind on each execution
 // so a changed catalog or argument type is visible to the binder.
 struct PreparedStatement {
@@ -734,15 +812,8 @@ Prepared ClientContext::prepare(const string &sql, const Parsed *parsed) {
         scope = ibcpp::begin_callback_query(module(), this);
         if (parsed) result->query = render(*parsed);
         auto info = inspect(result->query, true, parsed);
-        ibcpp::Query description(result->query, Values(info.count), true);
         result->kind = info.kind;
-        info.describe(result->properties);
-        // The schema was described with NULL placeholders. Only the
-        // execution with concrete values knows the final types.
-        result->properties.bound = info.count == 0;
-        result->properties.rebind = true;
-        result->types = std::move(description.types);
-        for (auto &name : description.names) result->names.push_back({std::move(name)});
+        describe(result->query, info, result->properties, result->names, result->types);
         for (uint64_t i = 1; i <= info.count; ++i)
             result->positions.emplace(Identifier{std::to_string(i)}, i);
         result->context = at<std::weak_ptr<void>>(this);
@@ -807,6 +878,8 @@ struct Connection {
     EXPORT Result Submit(const string &sql, Arguments &values, const QueryParameters &parameters);
     EXPORT Result Submit(const string &sql, vector<Value> &values, const QueryParameters &parameters);
     EXPORT Prepared Prepare(const string &sql);
+    EXPORT vector<Parsed> ExtractStatements(const string &sql);
+    EXPORT vector<Parsed> ExtractStatements(const string &sql, bool);
     EXPORT bool IsAutoCommit();
     EXPORT bool HasActiveTransaction();
 
@@ -879,6 +952,29 @@ Result Connection::Submit(const string &sql, vector<Value> &values, const QueryP
 }
 Prepared Connection::Prepare(const string &sql) {
     return client().Prepare(sql);
+}
+vector<Parsed> Connection::ExtractStatements(const string &sql) {
+    return ExtractStatements(sql, true);
+}
+vector<Parsed> Connection::ExtractStatements(const string &sql, bool) {
+    client();
+    Extraction info;
+    if (!ibcpp::ipc::extract(sql, info)) throw std::runtime_error("host SQL extraction unavailable");
+    info.validate();
+    // Split without binding, so a later statement may reference a table
+    // that does not exist yet. Return only complete trees. A package can
+    // inspect, copy and rebind each one after this connection goes away.
+    vector<Parsed> result;
+    for (uint64_t i = 0; i < info.count; ++i) {
+        if (info.text(2, i) != "SELECT")
+            throw std::runtime_error("nested SQL extraction requires SELECT statements");
+        auto stmt = ibcpp::select_statement(info.text(0, i));
+        if (!stmt) throw std::runtime_error("unsupported nested SELECT tree");
+        if (stmt->parameters.size() != info.parameters(i))
+            throw std::runtime_error("nested SQL extraction requires consecutive positional parameters");
+        result.push_back({std::move(stmt)});
+    }
+    return result;
 }
 bool Connection::IsAutoCommit() {
     return at<bool>(context.get(), client().module().version == "v2.0.0" ? 568 : 592);

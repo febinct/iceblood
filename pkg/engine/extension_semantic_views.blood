@@ -1,0 +1,145 @@
+/// semantic_views 0.22.2 opens a DuckTableEntry in its inspection functions.
+/// Bind the same catalog as a native relation instead. Keep the actual package
+/// declarations in duckdb_functions(), and leave other callbacks alone.
+namespace engine
+
+priv fn semantic_inspection(fs: Vec<extension.Function>, name: str) -> Option<u64> {
+    for f in fs {
+        if f.extension_name != "semantic_views" || !f.sql_function() || !f.dynamic() || !same_name(f.name, name) { continue }
+        let n: u64 = match f.name {
+            "list_semantic_views" | "list_terse_semantic_views" | "show_semantic_metrics_all" | "show_semantic_dimensions_all"
+                | "show_semantic_facts_all" | "show_semantic_materializations_all" => 0,
+            "describe_semantic_view" | "show_columns_in_semantic_view" | "show_semantic_metrics" | "show_semantic_dimensions"
+                | "show_semantic_facts" | "show_semantic_materializations" => 1,
+            "show_semantic_dimensions_for_metric" => 2,
+            _ => continue,
+        }
+        if f.positional != n || f.args.len() != n + 1 || f.names.len() != n + 1 || f.names[n] != "search_path"
+            || !f.is_option(n) || f.optional != (1u64 << n) || f.flags & (extension.VARIADIC | extension.TABLE_INPUT_MASK) != 0 { continue }
+        if !f.args[0..n].all(|k: u64| -> bool { k == 4 }) || f.args[n] < extension.NESTED { continue }
+        let i = f.args[n] - extension.NESTED
+        if i < f.shapes.len() && f.shapes[i].kind == extension.LIST && f.shapes[i].fields.len() == 1 && f.shapes[i].fields[0].kind == 4 {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv struct SemanticRequest {
+    priv name: str,
+    priv path: Vec<str> = [],
+    priv metric: str = "",
+    priv schemas: Vec<str> = [],
+}
+
+priv fn semantic_request(name: str, n: u64, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>, lake: Lake) -> SemanticRequest fails { exec.Error } {
+    if args.len() != n { fail at_error(at, "$name takes $n positional arguments") }
+    let b = new_binder([], known)
+    let r = SemanticRequest { name: std.text.lower(name) }
+    if n > 0 {
+        r.path = sql.parse_name(one_text(mut b, args[0], at)?)
+        if r.path.len() > 3 || r.path.len() == 3 && !semantic_database(lake, r.path[0]) {
+            fail at_error(at, "semantic views are single-catalog and the catalog lives in '${lake.database()}'")
+        }
+    }
+    if n == 2 { r.metric = one_text(mut b, args[1], at)? }
+    if named.len() == 0 {
+        let here = lake.here()
+        r.schemas.push(if here.len() == 0 { MAIN.clone() } else { std.text.join(here, ".") })
+        for s in lake.others { r.schemas.push(if s.len() == 0 { MAIN.clone() } else { std.text.join(s, ".") }) }
+    } else {
+        if named.len() != 1 || !same_name(named[0].0, "search_path") { fail at_error(at, "$name takes only the search_path option") }
+        let .Call { call } = named[0].1 else { fail at_error(at, "search_path takes a list of schema names") }
+        if call.name != "list_value" { fail at_error(at, "search_path takes a list of schema names") }
+        for e in call.args { r.schemas.push(one_text(mut b, e, at)?) }
+    }
+    move r
+}
+
+priv fn semantic_database(l: Lake, name: str) -> bool {
+    if same_name(name, l.database()) { return true }
+    // A stored definition from an in-memory DuckDB uses "memory".
+    if l.current_folder() is .Some(i) { return l.folders[i].temp && l.database() == catalog.USUAL_NAME && same_name(name, "memory") }
+    false
+}
+
+/// Open just the package's table. A view, file or replacement scan must not
+/// get to supply a different catalog. open_tables includes staged writes and
+/// uses the caller's pins, including a second reference in the same query.
+priv fn semantic_rows(mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let path: Vec<str> = ["semantic_layer", "_definitions"]
+    if lake.in_folder(path) is .Some(_) || lake.mounted(path) is .Some(_) {
+        fail said("an attachment shadows the semantic_layer schema")
+    }
+    check_trigger_source(path, lake)?
+    let tables = open_tables([path], mut lake, pool)?
+    let text = "select schema_name, name, definition from semantic_layer._definitions"
+    let q = sql.parse(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let s = bind(q, tables, []) catch { e => fail located(text, e) }
+    if s.kinds != [exec.Type.Text, .Text, .Text] { fail said("invalid schema for semantic_layer._definitions") }
+    let limits = lake.limits(Limits {})
+    limits.scan.workers = 1
+    let p = Prepared { statement: optimize(s, limits.scan), tables: move tables }
+    p.run_within(pool, limits.scan, limits.memory, limits.dir)?
+}
+
+/// A qualified name is exact. A unique unqualified name can also resolve
+/// outside the path. Otherwise the first schema on the path wins.
+priv fn semantic_matches(r: SemanticRequest, a: Answer) -> Vec<u64> fails { Error } {
+    let n = r.path.len()
+    if n == 0 { return [i for i in 0..a.rows()] }
+    let rows: Vec<u64> = []
+    for i in 0..a.rows() {
+        if !same_name(a.show(i, 1), r.path[n - 1]) { continue }
+        if n == 1 || same_name(a.show(i, 0), r.path[n - 2]) { rows.push(i) }
+    }
+    let key = std.text.join(r.path, ".")
+    if rows.len() == 0 { fail said("semantic view '$key' does not exist") }
+    if rows.len() == 1 { return move rows }
+    for schema in r.schemas {
+        for i in rows { if same_name(a.show(i, 0), schema) { return [i] } }
+    }
+    if r.schemas.len() == 0 { fail said("semantic view '$key' is ambiguous") }
+    fail said("semantic view '$key' does not exist on the search path")
+}
+
+priv fn semantic_head(name: str) -> Vec<str> {
+    match name {
+        "list_semantic_views" => ["created_on", "name", "kind", "database_name", "schema_name", "comment"],
+        "list_terse_semantic_views" => ["created_on", "name", "kind", "database_name", "schema_name"],
+        "describe_semantic_view" => ["object_kind", "object_name", "parent_entity", "property", "property_value"],
+        "show_columns_in_semantic_view" => ["database_name", "schema_name", "semantic_view_name", "column_name", "data_type", "kind", "expression", "comment"],
+        "show_semantic_dimensions_for_metric" => ["table_name", "name", "data_type", "required", "synonyms", "comment", "labels"],
+        "show_semantic_materializations" | "show_semantic_materializations_all" => ["database_name", "schema_name", "semantic_view_name", "name", "table", "dimensions", "metrics"],
+        "show_semantic_metrics" | "show_semantic_metrics_all" => ["database_name", "schema_name", "semantic_view_name", "table_name", "name", "data_type", "synonyms", "comment"],
+        _ => ["database_name", "schema_name", "semantic_view_name", "table_name", "name", "data_type", "synonyms", "comment", "labels"],
+    }
+}
+
+priv fn semantic_catalog(name: str, n: u64, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool) -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let r = semantic_request(name, n, args, named, at, known, lake) catch { e => fail located(text, e) }
+    let a = semantic_rows(mut lake, pool)?
+    defer a.close()
+    let rows: Vec<Vec<str>> = []
+    for i in semantic_matches(r, a)? {
+        let key = a.show(i, 1)
+        let d = semantic_definition(a.show(i, 2)) catch { e => {
+            // Global SHOW skips malformed definitions. LIST still shows
+            // the storage key, but without metadata from the bad document.
+            if n != 0 { fail said("invalid definition for semantic view '$key': ${e.what}") }
+            SemanticDefinition {}
+        } }
+        semantic_records(r, key, d, mut rows, mut lake, pool)?
+    }
+    let cols: Vec<(str, str)> = [(c.clone(), if c == "required" { "boolean" } else { "varchar" }) for c in semantic_head(r.name)]
+    let q = typed_values_query(cols, [[word(s) for s in row] for row in rows])
+    if r.name != "describe_semantic_view" {
+        let order: Vec<str> = if r.name.starts_with("list_") { ["4", "5", "2"] }
+            else if r.name == "show_semantic_dimensions_for_metric" { ["2"] }
+            else if r.name == "show_columns_in_semantic_view" { ["6", "4"] }
+            else if r.name.starts_with("show_semantic_materializations") { ["1", "2", "3", "4"] }
+            else { ["1", "2", "3", "5"] }
+        q.order = [sql.OrderItem { expr: .Number { text: i.clone() }, descending: false, nulls_first: .None } for i in order]
+    }
+    move q
+}

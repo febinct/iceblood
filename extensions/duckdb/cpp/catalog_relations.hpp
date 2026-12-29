@@ -1,5 +1,6 @@
 #pragma once
 #include "catalog.hpp"
+#include "catalog_scan.hpp"
 #include "types.hpp"
 #include <unordered_set>
 
@@ -73,10 +74,8 @@ struct TableCatalogEntry : StandardEntry {
     virtual Owned GetStatistics(void *, uint64_t) { unavailable("GetStatistics"); }
     virtual Owned GetSample() { unavailable("GetSample"); }
     virtual uint64_t GetColumnIndex(std::string &, bool) const = 0;
-    // The package's private binder expects a DuckDB TableFunction and
-    // FunctionData. It cannot execute a host scan using that pair.
-    virtual Owned GetScanFunction(void *, Owned &) { unavailable("TableCatalogEntry::GetScanFunction"); }
-    virtual Owned GetScanFunction(void *, Owned &, const void *) { unavailable("TableCatalogEntry::GetScanFunction"); }
+    virtual TableFunction GetScanFunction(void *, std::unique_ptr<FunctionData> &) = 0;
+    virtual TableFunction GetScanFunction(void *, std::unique_ptr<FunctionData> &, const void *) = 0;
     virtual bool IsDuckTable() const { return false; }
     virtual void *TryGetDuckTableEntry() { return nullptr; }
     virtual std::vector<uint64_t> GetColumnSegmentInfo(const void *, const void *) { unavailable("GetColumnSegmentInfo"); }
@@ -88,7 +87,8 @@ struct TableCatalogEntry : StandardEntry {
     virtual Owned GetDefaultExpressionForColumn(void *, const void *, const void *, ib_wide, const void *) const {
         unavailable("GetDefaultExpressionForColumn");
     }
-    virtual Owned GetVirtualColumns() const { unavailable("GetVirtualColumns"); }
+    using VirtualColumns = std::unordered_map<uint64_t, std::pair<std::string, ibcpp::LogicalType>>;
+    virtual VirtualColumns GetVirtualColumns() const = 0;
     virtual std::vector<uint64_t> GetRowIdColumns() const { unavailable("GetRowIdColumns"); }
     virtual void *CreateTrigger(Transaction, void *) { unavailable("CreateTrigger"); }
     virtual void ScanTriggers(Transaction, const void *) const { unavailable("ScanTriggers"); }

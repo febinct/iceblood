@@ -48,6 +48,26 @@ def checks(binary, bridge, library):
     run("select cpp_parsed('select 1; select 2')", error="expected exactly one SQL statement")
     run("select cpp_parsed('select nonexistent_id')", error="there is no column nonexistent_id")
 
+    # Extract two independent trees, copy them, then bind in another client.
+    # The second statement consumes the first result after both binds.
+    script(binary, plugin, [
+        "create temp table bound_items as select 37::bigint as id",
+        "select cpp_bind_signature('select id from bound_items where '';'' = '';''; "
+        "select $1::bigint + $1::bigint as id /* ; ? */') as id",
+        "select cpp_bind_insert('insert into bound_items values (99) returning id') as id",
+        "select id from bound_items",
+    ], [(74,), (1,), (37,)])
+    run("select cpp_bind_signature('select * from (select 1_000::bigint) x(id); select ?::bigint as id')", [(1000,)])
+    run("select cpp_bind_insert('insert into bound_items values ($2) returning id')",
+        error="binding requires consecutive positional parameters")
+    run("select cpp_bind_signature('select 10::bigint as id; select ?::bigint + missing as id')",
+        error="there is no column missing")
+    run("select cpp_bind_signature('select 1; create temp table unbound(n int)')",
+        error="extraction requires SELECT statements")
+    run("select cpp_bind_signature('select 1; select $2::bigint as id')",
+        error="extraction requires consecutive positional parameters")
+    run("select cpp_bind_insert('select 42 as id')", error="rendered SQL statement type mismatch")
+
     # The fixture prepares once and executes twice. Binding (including NULL
     # and embedded NUL bytes) must work for reads and for writes, and neither
     # describe nor the rejected calls may execute the insert.
@@ -82,6 +102,10 @@ def checks(binary, bridge, library):
         "select id from items", "rollback", rows,
         query("insert into items values (5, 'x') returning id, label"), rows,
     ], [(8,), (8,), (17,), (17,), (8,), (5,), (13,)])
+    script(binary, plugin, [
+        "create temp table items as select 7::bigint as id, 'x' as label",
+        query("select id, label from items order by id"), "select count(added) as id from items",
+    ], [(7,), (0,)])
     # A failed scalar can turn into NULL under TRY, but its writes must never commit.
     for catch, message in [(False, "bad nested SQL result schema"),
                            (True, "failed to return a nested SQL result")]:

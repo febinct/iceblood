@@ -237,6 +237,24 @@ int compare_values(const Value &a, const Value &b) {
     }
 }
 
+template<class T> T &aggregate_state(void *states, uint64_t i) {
+    // Only Chunk(Module &, void *, count) supplies these internal
+    // pointers. POINTER is never a SQL argument or result.
+    auto state = vector_value(states, i);
+    if (state.type.id() != 51 || state.is_null || !state.data.lo)
+        throw std::runtime_error("invalid C++ aggregate state vector");
+    return *lane<T *>(state);
+}
+
+// Package binders retain ANY and bare DECIMAL in the declaration until
+// the aggregate bind callback. The logical arguments already describe
+// the bound expressions, including decimal width and scale.
+BoundSimple &resolve_first_argument(BindInput *input) {
+    auto &sig = *input->simple;
+    if (has_any(sig.args.at(0))) sig.args[0] = input->bound->signature.logical_args.at(0);
+    return sig;
+}
+
 enum class Selection { minimum, maximum, any_value };
 template<Selection mode> struct Selected {
     // Heap root is the least preferred retained value. Ordinary min/max
@@ -244,6 +262,7 @@ template<Selection mode> struct Selected {
     std::vector<Value> values;
     size_t limit = 1;
 
+    static Selected &group(void *states, uint64_t i) { return aggregate_state<Selected>(states, i); }
     static bool better(const Value &a, const Value &b) {
         if (mode == Selection::any_value) return false;
         auto order = compare_values(a, b);
@@ -259,7 +278,7 @@ template<Selection mode> struct Selected {
         std::push_heap(values.begin(), values.end(), better);
     }
     static Owned bind(BindInput *in) {
-        auto &sig = *in->simple;
+        auto &sig = resolve_first_argument(in);
         // DuckDB 2.0 resolves collated extrema by the bound name, using
         // arg_min for "min" and arg_max for every other name, even aliases.
         if (mode != Selection::any_value && collated(sig.args.at(0))) {
@@ -273,14 +292,6 @@ template<Selection mode> struct Selected {
             sig.result = make_type(schema, schema.shape(IB_LIST, {{"", child}}));
         }
         return {};
-    }
-    static Selected &group(void *states, uint64_t i) {
-        // Only Chunk(Module &, void *, count) supplies these internal
-        // pointers. POINTER is never a SQL argument or result.
-        auto state = vector_value(states, i);
-        if (state.type.id() != 51 || state.is_null || !state.data.lo)
-            throw std::runtime_error("invalid C++ aggregate state vector");
-        return *lane<Selected *>(state);
     }
     static void update(void *args, Input *, uint64_t argc, void *states, uint64_t n) {
         for (uint64_t i = 0; i < n; ++i) {
@@ -335,6 +346,60 @@ template<Selection mode> struct Selected {
         cb.finalize = finalize;
         cb.destroy = [](void *states, Input *, uint64_t n) {
             for (uint64_t i = 0; i < n; ++i) group(states, i).~Selected();
+        };
+    }
+};
+
+// Semantic model builders resolve aggregate calls and bind their result
+// types in the package. Other packages can copy the very same overloads.
+template<class T, bool count = false> struct Total {
+    T value = 0;
+    bool present = count;
+    void add(T x) {
+        if constexpr (std::is_floating_point_v<T>) value += x;
+        else if (__builtin_add_overflow(value, x, &value)) throw std::overflow_error("aggregate overflow");
+        present = true;
+    }
+    static T number(const Value &v) {
+        if constexpr (count) return 1;
+        if constexpr (std::is_floating_point_v<T>) return lane<double>(v);
+        switch (v.type.physical()) {
+        case 1: return lane<uint8_t>(v);
+        case 5: return lane<int16_t>(v);
+        case 7: return lane<int32_t>(v);
+        case 9: return lane<int64_t>(v);
+        case 204: return lane<__int128>(v);
+        default: throw std::runtime_error("unsupported SUM argument type");
+        }
+    }
+    static Total &group(void *states, uint64_t i) { return aggregate_state<Total>(states, i); }
+    static void install(Callbacks &cb) {
+        cb.size = [](StateInput *) -> uint64_t { return sizeof(Total); };
+        cb.init = [](StateInput *, void **states, uint64_t n) {
+            for (uint64_t i = 0; i < n; ++i) new (states[i]) Total();
+        };
+        cb.update = [](void *args, Input *, uint64_t argc, void *states, uint64_t n) {
+            for (uint64_t i = 0; i < n; ++i) {
+                if (count && !argc) group(states, i).add(1);
+                else {
+                    auto v = vector_value(args, i);
+                    if (!v.is_null) group(states, i).add(number(v));
+                }
+            }
+        };
+        cb.combine = [](void *src, void *dst, Input *, uint64_t n) {
+            for (uint64_t i = 0; i < n; ++i) {
+                const auto &other = group(src, i);
+                if (other.present) group(dst, i).add(other.value);
+            }
+        };
+        cb.finalize = [](void *states, FinalizeInput *in, void *out, uint64_t n, uint64_t offset) {
+            for (uint64_t i = 0; i < n; ++i) {
+                const auto &g = group(states, i);
+                Value result{in->input.state.function->signature.simple.result, !g.present};
+                std::memcpy(&result.data, &g.value, sizeof(T));
+                set_vector_value(out, offset + i, result);
+            }
         };
     }
 };
@@ -528,6 +593,49 @@ std::vector<std::shared_ptr<const void>> aggregate_definitions(const std::string
     Module schema;
     std::vector<std::shared_ptr<const void>> result;
     auto any = make_type(schema, IB_ANY);
+    if (name == "sum") {
+        for (auto input : {IB_ANY_DECIMAL, IB_BOOL, IB_SMALLINT, IB_INTEGER, IB_BIGINT, IB_HUGEINT, IB_DOUBLE}) {
+            auto fn = std::make_shared<Declaration>();
+            fn->name = name;
+            fn->path = {"system", "main", name};
+            auto arg = input == IB_ANY_DECIMAL ? unbound_decimal_type() : make_type(schema, input);
+            fn->parameters.push_back({"arg", arg, {}});
+            if (input == IB_DOUBLE) {
+                fn->result = arg;
+                Total<double>::install(fn->callbacks);
+            } else {
+                Total<__int128>::install(fn->callbacks);
+                fn->result = make_type(schema, IB_HUGEINT);
+                if (input == IB_ANY_DECIMAL) {
+                    fn->result = arg;
+                    fn->callbacks.bind = [](BindInput *in) -> Owned {
+                        Module schema;
+                        auto &sig = resolve_first_argument(in);
+                        auto type = read_type(schema, &sig.args.at(0));
+                        if (type >> 16 != 1) throw std::runtime_error("expected DECIMAL for SUM");
+                        sig.result = make_type(schema, IB_DECIMAL(38, type & 255));
+                        return {};
+                    };
+                }
+            }
+            result.push_back(std::move(fn));
+        }
+        return result;
+    }
+    if (name == "count" || name == "count_star") {
+        for (bool unary : {true, false}) {
+            if (unary && name == "count_star") continue;
+            auto fn = std::make_shared<Declaration>();
+            fn->name = name;
+            fn->path = {"system", "main", name};
+            if (unary) fn->parameters.push_back({"arg", any, {}});
+            fn->result = make_type(schema, IB_BIGINT);
+            fn->properties.nulls = 1;
+            Total<int64_t, true>::install(fn->callbacks);
+            result.push_back(std::move(fn));
+        }
+        return result;
+    }
     for (bool second : {false, true}) {
         auto fn = std::make_shared<Declaration>();
         fn->name = name;

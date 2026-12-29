@@ -173,9 +173,17 @@ SIZE(BoundAggregateExpression, 544);
 FIELD(BoundAggregateExpression, children, 488);
 FIELD(BoundAggregateExpression, aggr_type, 520);
 SIZE(BoundOperatorExpression, 96);
+FIELD(BoundOperatorExpression, children, 72);
+static_assert(uint8_t(ExpressionClass::BOUND_OPERATOR) == 34 &&
+              uint8_t(ExpressionType::OPERATOR_IS_NULL) == 14 && uint8_t(ExpressionType::OPERATOR_IS_NOT_NULL) == 15);
+static_assert(uint8_t(ExpressionType::COMPARE_EQUAL) == 25 && uint8_t(ExpressionType::COMPARE_NOTEQUAL) == 26 &&
+              uint8_t(ExpressionType::COMPARE_LESSTHAN) == 27 && uint8_t(ExpressionType::COMPARE_GREATERTHAN) == 28 &&
+              uint8_t(ExpressionType::COMPARE_LESSTHANOREQUALTO) == 29 &&
+              uint8_t(ExpressionType::COMPARE_GREATERTHANOREQUALTO) == 30);
 SIZE(LogicalFilter, 128);
 FIELD(LogicalFilter, projection_map, 104);
 SIZE(LogicalGet, 1216);
+FIELD(LogicalGet, table_index, 104);
 FIELD(LogicalGet, function, 112);
 FIELD(LogicalGet, bind_data, 600);
 FIELD(LogicalGet, returned_types, 624);
@@ -422,6 +430,13 @@ FIELD(RegisteredStateManager, has_states, 120);
 static_assert(GeneratedSettingInfo::MaxSettingIndex == (patch ? 144 : 140));
 SIZE(ErrorData, 128);
 SIZE(PlannerExtension, patch ? 40 : 32);
+#if IB_DUCKDB_PATCH
+static_assert(AllowParserOverrideExtensionSetting::SettingIndex == 5);
+FIELD(TransactionContext, auto_commit, 8);
+FIELD(MetaTransaction, all_transactions, 232);
+FIELD(MetaTransaction, modified_database, 256);
+FIELD(MetaTransaction, is_read_only, 264);
+#endif
 FIELD(TransactionContext, current_transaction, 16);
 FIELD(ClientContext, transaction, patch ? 584 : 560);
 FIELD(DatabaseInstance, config, 16);
@@ -666,6 +681,14 @@ SIZE(FileGlobInput, 40);
 FIELD(TableFunction, init_global, 200);
 FIELD(TableFunction, init_local, 208);
 FIELD(TableFunction, function, 216);
+FIELD(TableFunction, pushdown_complex_filter, 280);
+FIELD(TableFunction, get_table_entry, 336);
+FIELD(TableFunction, projection_pushdown, 449);
+FIELD(TableFunction, filter_pushdown, 450);
+FIELD(TableFunction, return_type, 456);
+FIELD(TableFunction, global_initialization, 484);
+FIELD(TableFunction, parallelism, 488);
+static_assert(uint8_t(TableFunctionParallelism::FORCE_SINGLE_THREADED) == 2);
 FIELD(TableFunction, function_info, 464);
 SIZE(BoundTableFunction, 488);
 FIELD(BoundTableFunction, qualified_name, 320);
@@ -674,6 +697,10 @@ FIELD(BoundTableFunction, definition, 472);
 SIZE(TableFunctionBindInput, 80);
 SIZE(TableFunctionInitInput, 112);
 FIELD(TableFunctionInitInput, column_indexes, 32);
+FIELD(TableFunctionInitInput, projection_ids, 56);
+FIELD(TableFunctionInitInput, filters, 80);
+FIELD(TableFunctionInitInput, sample_options, 88);
+FIELD(TableFunctionInitInput, multi_file_input, 104);
 SIZE(TableFunctionInput, 80);
 FIELD(TableFunctionInput, async_result, 24);
 FIELD(TableFunctionInput, results_execution_mode, 64);
@@ -777,6 +804,10 @@ bool filesystem_slots() {
 }
 
 int main() {
+    using Scan = TableFunction (TableCatalogEntry::*)(ClientContext &, unique_ptr<FunctionData> &);
+    using LookupScan = TableFunction (TableCatalogEntry::*)(ClientContext &, unique_ptr<FunctionData> &,
+                                                            const EntryLookupInfo &);
+    using Equal = bool (FunctionData::*)(const FunctionData &) const;
     using CreateSchema = optional_ptr<CatalogEntry> (Catalog::*)(CatalogTransaction, CreateSchemaInfo &);
     return !(filesystem_slots() &&
              SLOT(BufferManager::Unpin, 12) &&
@@ -812,6 +843,14 @@ int main() {
              SLOT(Catalog::TryLookupEntryInternal, patch ? 49 : 48) &&
              SLOT(TableCatalogEntry::GetColumns, 21) &&
              SLOT(TableCatalogEntry::GetStorage, 22) &&
+             slot(Scan(&TableCatalogEntry::GetScanFunction), 26, "GetScanFunction") &&
+             slot(LookupScan(&TableCatalogEntry::GetScanFunction), 27, "GetScanFunction(lookup)") &&
+             SLOT(FunctionData::Copy, 2) &&
+             slot(Equal(&FunctionData::Equals), 3, "FunctionData::Equals") &&
+             SLOT(FunctionData::SupportStatementCache, 4) &&
+             SLOT(GlobalTableFunctionState::MaxThreads, 2) &&
+             SLOT(TableCatalogEntry::GetVirtualColumns, 37) &&
+             SLOT(TableCatalogEntry::GetRowIdColumns, 38) &&
              SLOT(TableCatalogEntry::IsDuckTable, 28) &&
              SLOT(TableCatalogEntry::TryGetDuckTableEntry, 29) &&
              SLOT(ViewCatalogEntry::GetColumnInfo, 16) &&

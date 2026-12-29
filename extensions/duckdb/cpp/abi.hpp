@@ -69,7 +69,7 @@ using DefinitionOwners = std::map<std::weak_ptr<const void>, std::string, std::o
 struct Module {
     ib_extension_with_types api{};
     std::string name, version, path, package_version;
-    bool loading_dependency = false;
+    bool loading_dependency = false, standalone_cpp = false;
     // Every package must outlive the shared catalog and its callback objects.
     std::shared_ptr<Libraries> libraries;
     std::shared_ptr<void> files;

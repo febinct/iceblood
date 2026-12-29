@@ -503,6 +503,84 @@ template<bool patch> void check_private_connection(Module &m) {
     assert(private_query_attempts() == before + (patch ? 3 : 2));
 }
 
+void check_metadata_bind() {
+    using Event = void (*)(void *, void *);
+    using Tx = void (*)(void *, void *, void *);
+    struct Transaction {
+        void *client = nullptr;
+        uint64_t start = 0, id = 0;
+        std::mutex lock;
+        std::atomic<bool> invalid{false};
+        std::string error;
+        std::byte padding[120]{};
+        std::vector<void *> opened;
+        void *modified = nullptr;
+        bool read_only = false;
+    };
+    static_assert(offsetof(Transaction, invalid) == 72 && offsetof(Transaction, read_only) == 264);
+    Module m;
+    m.version = "v2.0.1";
+    m.name = "semantic_layer";
+    m.package_version = "a361b69211";
+    m.standalone_cpp = true;
+    load_catalog(m, [](void *) {});
+    Function fn;
+    fn.module = &m;
+    fn.name = "__semantic_view_create";
+    fn.args = {IB_BLOB, IB_VARCHAR};
+    auto &registry = at<Shared>(at<void *>(m.db, 1656), 48);
+    auto previous = registry;
+    auto *guard = at<std::vector<Shared>>(previous.get(), 232).at(0).get();
+    enum Phase { empty, implicit, query, statement, parser, planner, storage, retained, dependency, other };
+    for (auto phase : {empty, implicit, query, statement, parser, planner, storage, retained, dependency, other}) {
+        m.standalone_cpp = phase != dependency;
+        fn.name = phase == other ? "other" : "__semantic_view_create";
+        auto before = private_query_attempts();
+        Transaction tx;
+        std::unique_ptr<Context> leaked;
+        try {
+            bind_catalog_metadata(fn, [&] {
+                auto connection = std::make_unique<Context>(m, Context::Role::connection);
+                auto *client = tx.client = connection->client();
+                method<Event>(guard, 2)(guard, client);
+                auto &states = at<Map<Shared>>(at<void *>(client, 80), 48);
+                auto *state = states.at("iceblood.private_connection").get();
+                at<bool>(client, 592) = phase == implicit;
+                at<void *>(client, 600) = &tx;
+                method<Tx>(state, 9)(state, &tx, client);
+                assert(tx.read_only && !tx.invalid && registry != previous);
+                if (phase == query || phase == statement) method<Event>(state, phase == query ? 2 : 6)(state, client);
+                if (phase == parser) {
+                    auto &mode = at<decltype(Settings::settings)>(client, 368).at(5);
+                    assert(mode.first && mode.second.bytes() == "STRICT");
+                    auto &hook = at<std::vector<ParserHook>>(registry.get(), 24).at(0);
+                    using Parse = ParserOverride (*)(void *, const std::string &, ParserOptions &);
+                    ParserOptions options;
+                    reinterpret_cast<Parse>(hook.override_parser)(nullptr, "select 1", options);
+                }
+                if (phase == planner) {
+                    using Plan = void (*)(void *, void *);
+                    auto *planner = at<void *>(registry.get(), 104);
+                    at<Plan>(planner)(nullptr, nullptr);
+                }
+                if (phase == retained) {
+                    leaked = std::move(connection);
+                    return;
+                }
+                if (phase == storage) tx.opened.push_back(m.db);
+                at<void *>(client, 600) = nullptr;
+                method<Tx>(state, 10)(state, &tx, client);
+                method<Event>(guard, 3)(guard, client);
+            });
+            assert(phase == empty);
+        } catch (const std::runtime_error &e) {
+            assert(phase != empty && std::strstr(e.what(), "private DuckDB query execution"));
+            if (phase == implicit || phase == dependency || phase == other || phase == retained) assert(tx.invalid);
+        }
+        assert(previous == registry && private_query_attempts() == before + (phase != empty));
+    }
+}
+
 template<bool patch> void check_state(Module &m) {
     auto hook = std::make_shared<ClientHook<patch>>();
     add_callback(m, hook);
@@ -633,6 +711,7 @@ static void check_index_storage(const std::string &owner) {
 }
 
 int main() {
+    check_metadata_bind();
     check_index_storage("duckir");
     check_index_storage("spatial");
     for (bool fail : {false, true}) {

@@ -3,6 +3,7 @@
 #include "profiling.hpp"
 #include "aliases.hpp"
 #include "context.hpp"
+#include "config_services.hpp"
 #include "registration.hpp"
 #include "storage.hpp"
 #include "operator.hpp"
@@ -373,7 +374,9 @@ struct Cursor {
         }
         if (projection.empty()) {
             if (!callbacks.bind) throw std::runtime_error("null C++ table replacement without bind callback");
-            bind = callbacks.bind(context.client(), in, results, names);
+            if (fn.name == "__semantic_view_create") {
+                bind_catalog_metadata(fn, [&] { bind = callbacks.bind(context.client(), in, results, names); });
+            } else bind = callbacks.bind(context.client(), in, results, names);
             check_scan(callbacks);
             if (relation && !callbacks.in_out)
                 throw std::runtime_error("C++ TABLE parameter requires an input function");

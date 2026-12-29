@@ -587,16 +587,44 @@ struct Metadata {
                       {IB_VARCHAR, names, valid}, {IB_VARCHAR, kinds, valid}};
     ib_field columns[2]{{"Number", IB_BIGINT}, {"customer", IB_VARCHAR}};
     ib_vector empty[2]{{IB_BIGINT, nullptr, nullptr}, {IB_VARCHAR, nullptr, nullptr}};
-    int requests = 0;
+    ib_field token_field{"token", IB_VARCHAR};
+    ib_string token{"first", 5};
+    ib_vector token_data{IB_VARCHAR, &token, valid};
+    std::atomic<bool> replaced{false}, changed{false};
+    static constexpr size_t rows = 2049;
+    int64_t numbers[rows]{};
+    ib_string customers[rows]{};
+    uint8_t present[rows]{}, populated[rows]{};
+    ib_field selected[3]{{"c0", IB_VARCHAR}, {"c1", IB_BIGINT}, {"c2", IB_VARCHAR}};
+    ib_vector values[3]{{IB_VARCHAR, customers, populated}, {IB_BIGINT, numbers, present},
+                        {IB_VARCHAR, customers, populated}};
+    int scans = 0;
+
+    Metadata() {
+        for (size_t i = 0; i < rows; ++i) {
+            numbers[i] = i + 8;
+            present[i] = 1;
+        }
+        customers[rows - 1] = {"long customer name", 18};
+        populated[rows - 1] = 1;
+    }
 
     static int32_t query(void *self, const char *sql, uint64_t length, ib_query_result *result, char *error) {
         auto &m = *static_cast<Metadata *>(self);
         std::string text(sql, length);
-        ++m.requests;
         if (text.find("from information_schema.schemata") != std::string::npos) {
             *result = {1, {2, m.fields, 0, nullptr}, m.data, nullptr, nullptr};
         } else if (text.find("from information_schema.tables") != std::string::npos) {
             *result = {3, {4, m.fields, 0, nullptr}, m.data, nullptr, nullptr};
+        } else if (text.find("iceblood_relation_identity") != std::string::npos) {
+            assert(text.find("'Warehouse'") != std::string::npos && text.find("'Sales'") != std::string::npos);
+            assert(text.find(R"('in"voices')") != std::string::npos);
+            if (m.replaced) m.token = {"second", 6};
+            *result = {1, {1, &m.token_field, 0, nullptr}, &m.token_data, nullptr, nullptr};
+        } else if (text == R"(select "customer" as c0, "Number" as c1, "customer" as c2 from "Warehouse"."Sales"."in""voices" where "Number" is not null and "Number" > 7)") {
+            ++m.scans;
+            if (m.changed) m.selected[0].name = "unexpected";
+            *result = {rows, {3, m.selected, 0, nullptr}, m.values, nullptr, nullptr};
         } else if (text == R"(select * from "Warehouse"."Sales"."in""voices" limit 0)") {
             *result = {0, {2, m.columns, 0, nullptr}, m.empty, nullptr, nullptr};
         } else {
@@ -621,6 +649,104 @@ struct Result {
     std::string message, formatted;
     std::unordered_map<std::string, std::string> extra;
 };
+
+// The public logical-get and bound-expression layouts are verified with
+// the release headers in cpp_layout.cpp. The callback owns erased filters.
+struct ScanGet {
+    uint8_t prefix[8]{}, kind = 25, header[95]{};
+    uint64_t table = 0;
+    uint8_t function[488]{};
+    duckdb::FunctionData *bind;
+    uint8_t remaining[584]{};
+    std::vector<tables::ColumnIndex> columns{tables::ColumnIndex(1), tables::ColumnIndex(0)};
+};
+static_assert(offsetof(ScanGet, bind) == 600 && offsetof(ScanGet, columns) == 1192);
+
+struct Condition {
+    virtual ~Condition() = default;
+    uint8_t type, kind;
+    std::string alias;
+    uint64_t location = 0;
+    LogicalType result;
+    void *stats = nullptr;
+    Condition(uint8_t type, uint8_t kind, const Module &m) : type(type), kind(kind), result(make_type(m, IB_BOOL)) {}
+};
+
+struct Compare : Condition {
+    uint8_t function[400]{};
+    duckdb::TableFunction::Expressions args;
+    void *bind = nullptr;
+    explicit Compare(const Module &m) : Condition(28, 33, m) {}
+};
+struct NotNull : Condition {
+    duckdb::TableFunction::Expressions args;
+    explicit NotNull(const Module &m) : Condition(15, 34, m) {}
+};
+static_assert(sizeof(Compare) == 504 && sizeof(NotNull) == 96);
+
+void catalog_scan(Module &m, void *client, duckdb::TableCatalogEntry &table, const Qualified &path, Metadata &host) {
+    std::unique_ptr<duckdb::FunctionData> bind, other;
+    auto fn = table.GetScanFunction(client, bind, &path);
+    auto declaration = table.GetScanFunction(client, other);
+    assert(fn.projection_pushdown && !fn.filter_pushdown && fn.get_table_entry(bind.get()) == &table);
+    assert(declaration.get_table_entry(other.get()) == &table && other->Equals(*bind));
+    assert(!bind->SupportStatementCache() && !table.HasGeneratedColumns() && !table.GetStatistics(client, 0));
+    assert(table.GetVirtualColumns().empty() && table.GetRowIdColumns().empty());
+    auto copy = bind->Copy();
+    assert(copy->Equals(*bind));
+    ScanGet get;
+    get.bind = copy.get();
+    auto number = make_type(m, IB_BIGINT);
+    auto ref = [&] { return make_column_ref(m, number, 1, "untrusted alias"); };
+    auto check = std::make_unique<NotNull>(m);
+    check->args.push_back(ref());
+    auto compare = std::make_unique<Compare>(m);
+    compare->args.push_back(ref());
+    Value seven{number, false};
+    seven.data.lo = 7;
+    compare->args.push_back(make_constant_expression(m, seven, ""));
+    duckdb::TableFunction::Expressions filters;
+    filters.emplace_back(check.release());
+    filters.push_back(ref());
+    filters.emplace_back(compare.release());
+    auto text = make_type(m, IB_VARCHAR);
+    auto collated = std::make_unique<Compare>(m);
+    collated->args.push_back(make_column_ref(m, text, 0, "customer"));
+    Value label{text, false};
+    label.set_bytes("X");
+    collated->args.push_back(make_constant_expression(m, label, ""));
+    auto *unconsumed = collated.get();
+    filters.emplace_back(collated.release());
+    auto *residual = filters[1].get();
+    fn.pushdown_complex_filter(client, &get, copy.get(), filters);
+    assert(filters.size() == 2 && filters.front().get() == residual && filters.back().get() == unconsumed);
+    assert(!copy->Equals(*bind));
+    tables::InitInput init(copy.get(), 2);
+    init.projection = {1, 0, 1};
+    auto global = fn.init_global(client, init);
+    assert(method<uint64_t (*)(void *)>(global.get(), 2)(global.get()) == 1);
+    tables::ScanInput input{copy.get(), nullptr, global.get()};
+    Chunk output(m, std::vector<uint64_t>{IB_VARCHAR, IB_BIGINT, IB_VARCHAR}, 0);
+    fn.function(client, input, output.chunk());
+    assert(output.size() == 2048 && chunk_value(output.chunk(), 0, 0).is_null);
+    assert(chunk_value(output.chunk(), 1, 0).data.lo == 8);
+    host.changed = true;
+    fails([&] { fn.init_global(client, init); }, "schema changed");
+    host.replaced = true;
+    fails([&] { fn.init_global(client, init); }, "table changed");
+    fails([&] { table.GetScanFunction(client, other); }, "table changed");
+    // An open cursor still owns its original result across catalog changes.
+    fn.function(client, input, output.chunk());
+    assert(output.size() == 1 && chunk_value(output.chunk(), 0, 0).bytes() == "long customer name");
+    assert(chunk_value(output.chunk(), 1, 0).data.lo == 2056);
+    assert(chunk_value(output.chunk(), 2, 0).bytes() == "long customer name");
+    fn.function(client, input, output.chunk());
+    assert(!output.size());
+    init.projection = {2};
+    fails([&] { fn.init_global(client, init); }, "projection");
+    init.indexes[0].index = UINT64_MAX;
+    fails([&] { fn.init_global(client, init); }, "scan column");
+}
 
 void user_catalog(bool patch) {
     Module m;
@@ -692,8 +818,7 @@ void user_catalog(bool patch) {
         assert(table->ParentCatalog() == catalog && table->ParentSchema() == found.schema);
         assert(!table->IsDuckTable() && !table->TryGetDuckTableEntry());
         fails([&] { table->GetStorage(); }, "no native DuckDB storage");
-        duckdb::CatalogEntry::Owned bind;
-        fails([&] { table->GetScanFunction(client, bind, &path); }, "TableCatalogEntry::GetScanFunction");
+        std::unique_ptr<duckdb::FunctionData> bind;
         using Schema = void *(*)(void *, Transaction, const Lookup &, uint8_t);
         assert(method<Schema>(catalog, 9)(catalog, {}, {2, {"Warehouse", "Sales"}}, 0) == found.schema);
         assert(at<std::string>(found.entry, 32) == "in\"voices");
@@ -701,6 +826,10 @@ void user_catalog(bool patch) {
         assert(found.entry == find(catalog, {}, path).entry);
         path.at_clause = client;
         fails([&] { find(catalog, {}, path); }, "time travel");
+        fails([&] { table->GetScanFunction(client, bind, &path); }, "time travel");
+        path.at_clause = nullptr;
+        Qualified wrong{1, {"Other", "Sales", "in\"voices"}};
+        fails([&] { table->GetScanFunction(client, bind, &wrong); }, "mismatched");
         using Get = const void *(*)(void *, const std::string &);
         auto get = method<Get>(found.entry, 18);
         auto *column = get(found.entry, "CUSTOMER");
@@ -725,10 +854,11 @@ void user_catalog(bool patch) {
         assert(databases.at("warehouse").get() != db);
         assert(at<Names<void *>>(meta, 376).at("wAreHouse") == db);
         assert(get(found.entry, "customer") == column);
+        catalog_scan(m, client, *table, path, metadata);
         ipc::send_reply(sockets[1], {});
     }
     host.join();
-    assert(metadata.requests == 4);
+    assert(metadata.scans == 2);
     close(sockets[0]);
     close(sockets[1]);
     Context legacy(m);

@@ -65,6 +65,7 @@ static ib_duck_kind statement_kind(extraction *x, idx_t index) {
 #define DML(stmt) KIND(stmt, stmt, CHANGED_ROWS); KIND(stmt##_RETURNING, stmt, QUERY_RESULT)
 #define DDL(stmt) KIND(stmt, stmt, NOTHING)
     KIND(SELECT, SELECT, QUERY_RESULT);
+    KIND(SELECT_WRITABLE, SELECT, QUERY_RESULT);
     KIND(EXPLAIN, EXPLAIN, QUERY_RESULT);
     KIND(CALL, CALL, QUERY_RESULT);
     KIND(EXECUTE, EXECUTE, QUERY_RESULT);

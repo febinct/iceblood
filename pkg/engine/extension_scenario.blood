@@ -1,0 +1,245 @@
+/// anofox_scenario's lifecycle functions bind through the package, but
+/// their cursors require a DuckTableEntry. Store the local delta registry
+/// in a session-owned Iceberg table. No other catalog becomes writable.
+namespace engine
+
+priv struct ScenarioRegistry {
+    priv host: str,
+    priv place: str,
+    priv last: i64 = 0,
+}
+
+/// A rolled-back insert cannot give its id back. Rolling back creation of
+/// the table itself takes its sequence with it.
+priv fn restore_scenarios(mut temps: Temps, before: Vec<ScenarioRegistry>) {
+    let current = std.mem.replace(mut temps.registries, before.clone())
+    for r in mut temps.registries {
+        for s in current { if r.place == s.place { r.last = s.last } }
+    }
+}
+
+priv fn scenario_listing(f: extension.Function) -> bool {
+    f.name == "scenario_list" && f.extension_name == "anofox_scenario" && f.sql_function() && f.dynamic()
+        && !f.aggregate && f.args.len() == 0
+}
+
+priv fn scenario_verb(name: str) -> bool {
+    name is "scenario_create" | "scenario_freeze" | "scenario_unfreeze" | "scenario_drop"
+}
+
+priv fn scenario_call(name: str, fs: Vec<extension.Function>) -> bool {
+    (scenario_verb(name) || name == "scenario_list") && fs.any(|f: extension.Function| -> bool {
+        f.name == name && f.sql_function() && f.dynamic() && f.extension_name == "anofox_scenario"
+    })
+}
+
+/// Do not let another entry point look up a different, empty registry in
+/// the worker. WHAT IF constructs a temporary world without registering it.
+priv fn check_scenario_function(f: extension.Function, x: exec.ExtensionScan, shapes: Vec<Vec<tabular.Part>>, at: u64) fails { exec.Error } {
+    if f.name == "scenario_what_if" || scenario_listing(f) || scenario_verb(f.name) { return }
+    // The package also supports the reserved baseline without a registry.
+    if x.args.len() == 2 {
+        if f.name == "scenario_table" && scenario_baseline(x.args[1]) { return }
+        if f.name == "scenario_eval" && scenario_baseline(x.args[0]) { return }
+        if f.name == "scenario_compare" && x.args[0].op == .Const && x.args[0].typ is .Nested(k) {
+            let parts: [tabular.Part] = shapes[k.to_u64()][..]
+            if parts.len() == 2 && parts[0].form == .List && parts[1].typ == .Text &&
+                exec.list_items(parts, .Text, x.args[0]).all(scenario_baseline) { return }
+        }
+    }
+    fail at_error(at, "${f.name} requires native scenario storage beyond the local delta registry")
+}
+
+priv fn scenario_baseline(x: exec.Ex) -> bool { x.op == .Const && x.typ == .Text && same_name(x.s, "main") }
+
+priv fn bind_scenario_scan(mut x: exec.ExtensionScan, f: extension.Function, schema: extension.TableSchema, at: u64) fails { exec.Error } {
+    if f.extension_name != "anofox_scenario" || !scenario_verb(f.name) { return }
+    if schema.fields != [extension.Field { name: "success", kind: 1 }] || !f.sql_function() || f.aggregate ||
+        f.args.len() != x.args.len() || f.names.len() != f.args.len() || f.positional == 0 || f.positional > f.args.len() ||
+        f.positional > (if f.name == "scenario_create" { 2 } else { 1 }) || f.args[0] != 4 || f.positional == 2 && f.args[1] != 4 {
+        fail at_error(at, "unsupported ${f.name} signature")
+    }
+    for i in f.positional..x.args.len() {
+        if x.args[i].op == .Null { continue }
+        if f.name == "scenario_drop" && f.names[i] == "if_exists" && f.args[i] == 1 { continue }
+        if f.name == "scenario_create" && f.args[i] == 4 {
+            if f.names[i] == "from_scenario" { continue }
+            if f.names[i] == "mode" && same_name(x.args[i].s, "delta") { continue }
+        }
+        fail at_error(at, "${f.name} supports only local delta scenarios without declared keys")
+    }
+    x.name = f.name.clone()
+    x.session_only = true
+}
+
+priv fn scenario_host(lake: Lake) -> str fails { Error } {
+    if lake.current_mount() is .Some(_) || lake.root.len() == 0 && lake.rest.len() > 0 ||
+        lake.root.len() > 0 && !objstore.is_local(lake.root) {
+        fail said("scenario registry requires a local database")
+    }
+    lake.root.clone()
+}
+
+/// Supply the same snapshot as any other table opened by the statement.
+/// The synthetic call path also distinguishes two calls inside views.
+priv fn open_scenarios(path: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> TableInfo
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let host = scenario_host(lake)?
+    let place: Option<str> = .None
+    for r in lake.temps.registries { if r.host == host { place = .Some(r.place.clone()); break } }
+    let .Some(p) = move place else {
+        return TableInfo { path: path.clone(), table: tabular.Table { location: "", version: 2, fields: [], past: [], specs: [], snapshot: .None, aliases: [] } }
+    }
+    let opened = open_tables([[move p]], mut lake, pool)?
+    let .Some(t) = opened.try_pop() else { fail said("missing scenario registry") }
+    TableInfo { path: path.clone(), ..move t }
+}
+
+priv fn scenario_scan(b: Binder, x: exec.ExtensionScan, at: u64) -> Plan fails { exec.Error } {
+    let k = find_table(b, call_path(at, innermost(b))) ?? fail at_error(at, "missing scenario registry snapshot")
+    let ids = [id for (id, _, _) in x.columns]
+    let table: view tabular.Table = b.tables[k].table
+    if table.location.len() == 0 { return Plan.Rows { ids: move ids, rows: [] } }
+    let .Some(schema) = x.schema else { fail at_error(at, "missing scenario_list schema") }
+    if schema.fields.len() != 8 || table.fields.len() < schema.fields.len() { fail at_error(at, "unsupported scenario_list schema") }
+    for i in 0..schema.fields.len() {
+        if schema.fields[i].name != table.fields[i].name || logical_type(table.fields[i].typ) != .Some(exec.extension_type(schema.fields[i].kind)) {
+            fail at_error(at, "scenario registry column ${i + 1} does not match scenario_list")
+        }
+    }
+    Plan.Scan { table: k, ids: move ids, fields: [i for (_, i, _) in x.columns], filter: [], extra: [] }
+}
+
+/// Only an unconditional top-level invocation may change the registry.
+/// Check the original shape as well as the plan, since optimization may
+/// discard a filter or inline a view.
+priv fn scenario_statement(q: sql.Query, name: str) -> bool {
+    let .Select { select: s } = q.body else { return false }
+    if q.with.len() + q.order.len() + q.limit.len() + q.offset.len() + s.filter.len() + s.group.len() + s.having.len()
+        + s.qualify.len() + s.sample.len() > 0 || s.distinct || s.items.len() != 1 || s.from.len() != 1 { return false }
+    if !(s.from[0] is .Function { name: called, .. } && same_name(called, name)) { return false }
+    s.items[0].expr is .Star { swap, drop, .. } && swap.len() + drop.len() == 0 || s.items[0].expr is .Column { .. }
+}
+
+priv fn scenario_change(p: Plan) -> Option<exec.ExtensionScan> {
+    if p is .Project { input, items } && items.len() == 1 && items[0].1.op == .Col { return scenario_change(input) }
+    if p is .Extension(x) && x.session_only && scenario_verb(x.name) { return .Some(x.clone()) }
+    .None
+}
+
+priv fn scenario_result(p: Plan, changed: bool) -> Plan {
+    if p is .Project { input, .. } { return p.over([scenario_result(input, changed)]) }
+    .Rows { ids: p.outputs(), rows: [[exec.Ex.truth(changed)]] }
+}
+
+priv fn execute_scenario(q: sql.Query, mut s: Statement, lake: Lake, key: u64, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let .Some(x) = scenario_change(s.plan) else { return }
+    if !scenario_statement(q, x.name) || s.output.len() != 1 || s.shared.len() + s.params.len() > 0 {
+        fail said("${x.name} requires a standalone invocation")
+    }
+    let .Some(f) = lake.extensions.find(|f: extension.Function| -> bool { f.address == x.address && f.name == x.name && f.extension_name == "anofox_scenario" }) else {
+        fail said("scenario registry needs the owning extension")
+    }
+    let (old, limits, _) = nested_snapshot(key)?
+    if old.turn is .Some(t) && t.reads { fail said("cannot change a scenario in a read-only transaction") }
+    if old.nested_pins != key || nested_session_read_only(old) || old.reads_only(old.database()) { fail .ReadOnly }
+    if limits.trial > 0 { fail .Trial }
+    let own = nested_reader(old.clone(), pool, true)
+    if !own.in_turn() { own.begin(false)? }
+    let changed = mutate_scenario(x, f, mut own, pool, limits) catch { e => {
+        discard_nested(own, old, pool)
+        fail e
+    } }
+    if changed { stage_nested(key, move own, old, pool)? }
+    else { discard_nested(own, old, pool) }
+    s.plan = scenario_result(s.plan, changed)
+}
+
+/// Only this transient session can resolve the registry's SQL name.
+/// User tables, views, macros, types and default collations cannot mask it
+/// or change name equality. Parameter values never become query text.
+priv fn mutate_scenario(x: exec.ExtensionScan, f: extension.Function, mut own: Lake, pool: objstore.Pool, limits: Limits) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let host = scenario_host(own)?
+    let saved = std.mem.replace(mut own.kept, sql.Kept {})
+    let views = std.mem.take(mut own.temps.views)
+    own.extension_macros = []
+    let most = Limits { whole: true, ..limits.clone() }
+    let position = own.temps.registries.find_index(|r: ScenarioRegistry| -> bool { r.host == host })
+    let k = if position is .Some(i) {
+        own.kept.tables = [("registry", own.temps.registries[i].place.clone())]
+        i
+    } else {
+        if x.name != "scenario_create" { return missing_scenario(x, f)? }
+        // Names are immutable, case-sensitive and unique. A parent cannot
+        // be dropped until its last child is gone.
+        let sql_text = "create temp table registry(scenario_id bigint not null, name varchar primary key, mode varchar not null, frozen boolean not null, parent varchar, created_at timestamp not null, description varchar, merged_at timestamp)"
+        let created = nested_statement(sql_text, mut own, pool, most, [])?
+        created.close()
+        if own.kept.tables.len() != 1 { fail said("failed to create private scenario registry") }
+        let place = own.kept.tables[0].1.clone()
+        own.temps.registries.push(ScenarioRegistry { host: move host, place: move place })
+        own.temps.registries.len() - 1
+    }
+    let changed = scenario_rows(x, f, k, mut own, pool, most)?
+    own.kept = move saved
+    own.temps.views = move views
+    changed
+}
+
+priv fn missing_scenario(x: exec.ExtensionScan, f: extension.Function) -> bool fails { Error } {
+    if x.name == "scenario_drop" {
+        for i in f.positional..x.args.len() { if f.names[i] == "if_exists" && x.args[i].is_true() { return false } }
+    }
+    fail said("Scenario '${x.args[0].s}' not found")
+}
+
+priv fn has_scenario(text: str, name: str, mut own: Lake, pool: objstore.Pool, limits: Limits) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let found = nested_statement(text, mut own, pool, limits, [.Text(name.clone())])?
+    defer found.close()
+    found.rows() != 0
+}
+
+priv fn scenario_rows(x: exec.ExtensionScan, f: extension.Function, k: u64, mut own: Lake, pool: objstore.Pool, limits: Limits) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let name = x.args[0].s.clone()
+    let lookup = "select 1 from registry where name = ? limit 1"
+    let found = has_scenario(lookup, name, mut own, pool, limits)?
+    if x.name != "scenario_create" && !found { return missing_scenario(x, f)? }
+    let (text, values): (str, Vec<Value>) = match x.name {
+        "scenario_create" => {
+            if found { fail said("Scenario '$name' already exists") }
+            let description: Value = if f.positional == 2 && x.args[1].op != .Null { .Text(x.args[1].s.clone()) } else { .Null }
+            let parent: Value = .Null
+            for i in f.positional..x.args.len() {
+                if f.names[i] != "from_scenario" || x.args[i].s.len() == 0 { continue }
+                let base = x.args[i].s.clone()
+                if !has_scenario(lookup, base, mut own, pool, limits)? { fail said("Cannot branch from scenario '$base': not found") }
+                parent = .Text(move base)
+            }
+            own.temps.registries[k].last += 1
+            let id = exec.Wide.of(own.temps.registries[k].last)
+            ("insert into registry values (?, ?, 'delta', false, ?, ?, ?, null)",
+                [.Int(id), .Text(name.clone()), move parent, .Timestamp(std.sys.Clock.wall().ns / 1000), move description])
+        }
+        "scenario_drop" => {
+            if has_scenario("select 1 from registry where parent = ? limit 1", name, mut own, pool, limits)? {
+                fail said("Cannot drop scenario '$name': other scenarios branch from it")
+            }
+            ("delete from registry where name = ?", [.Text(name.clone())])
+        }
+        "scenario_freeze" | "scenario_unfreeze" => ("update registry set frozen = ? where name = ?", [.Bool(x.name == "scenario_freeze"), .Text(name.clone())]),
+        _ => fail said("unsupported scenario operation"),
+    }
+    let result = nested_statement(text, mut own, pool, limits, values)?
+    defer result.close()
+    if result.rows() != 1 || result.column(0).vals[0] != 1 { fail said("${x.name} did not change exactly one registry row") }
+    true
+}

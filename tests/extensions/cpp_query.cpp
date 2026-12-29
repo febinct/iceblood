@@ -12,6 +12,7 @@
 #include <vector>
 
 #ifdef IB_DUCKDB_HEADERS
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/sql_statement.hpp"
@@ -24,9 +25,7 @@ static_assert(sizeof(duckdb::PreparedStatement) == 528);
 namespace duckdb {
 struct DatabaseInstance;
 struct AttachedDatabase;
-struct ClientContext {
-    void RunFunctionInTransaction(const std::function<void()> &, bool = true);
-};
+struct ClientContext;
 struct DuckDB {
     std::shared_ptr<DatabaseInstance> instance;
     explicit DuckDB(DatabaseInstance &);
@@ -76,14 +75,16 @@ struct DatabaseInstance {
 template<class T, bool = true> struct shared_ptr { std::shared_ptr<T> value; };
 template<class T, class D = std::default_delete<T>, bool = true>
 struct unique_ptr : std::unique_ptr<T, D> { using std::unique_ptr<T, D>::unique_ptr; };
-enum class StatementType : uint8_t { SELECT_STATEMENT = 1 };
+enum class StatementType : uint8_t { SELECT_STATEMENT = 1, INSERT_STATEMENT = 2 };
 struct SQLStatement {
     explicit SQLStatement(StatementType type) : type(type) {}
     virtual ~SQLStatement() = default;
     virtual std::string ToString() const = 0;
     virtual unique_ptr<SQLStatement> Copy() const = 0;
     StatementType type;
-    char state[79]{};
+    uint32_t offset = 0, length = 0;
+    std::unordered_map<std::string, uint64_t> parameters;
+    bool anonymous = false;
     std::string query;
 };
 struct ResultFormat;
@@ -166,6 +167,25 @@ struct QueryParameters {
     void *args = nullptr;
     std::shared_ptr<void> format;
 };
+struct StatementParameter {
+    Identifier identifier;
+    uint64_t index;
+    void *type;
+};
+struct StatementSignature {
+    std::vector<Identifier> names;
+    std::vector<void *> types;
+    std::vector<StatementParameter> parameters;
+    char properties[136];
+    bool metadata_deferred;
+    ~StatementSignature();
+};
+struct ClientContext {
+    void RunFunctionInTransaction(const std::function<void()> &, bool = true);
+    StatementSignature BindStatement(unique_ptr<SQLStatement>);
+    unique_ptr<QueryResult> RunInternalStatement(unique_ptr<SQLStatement>, const QueryParameters &);
+    unique_ptr<QueryResult> SubmitInternalStatement(unique_ptr<SQLStatement>, const QueryParameters &);
+};
 struct PreparedStatement {
     alignas(8) char storage[528];
     ~PreparedStatement();
@@ -194,11 +214,17 @@ struct Connection {
     std::unique_ptr<QueryResult> Query(const std::string &);
     std::unique_ptr<QueryResult> Submit(const std::string &, vector<Value> &, const QueryParameters & = {});
     std::unique_ptr<PreparedStatement> Prepare(const std::string &);
+#if IB_DUCKDB_PATCH
+    vector<unique_ptr<SQLStatement>> ExtractStatements(const std::string &, bool = true);
+#else
+    vector<unique_ptr<SQLStatement>> ExtractStatements(const std::string &);
+#endif
 };
 }
 #endif
 
 static_assert(sizeof(duckdb::SQLStatement) == 120);
+static_assert(sizeof(duckdb::StatementParameter) == 48 && sizeof(duckdb::StatementSignature) == 216);
 static_assert(sizeof(duckdb::ColumnDataCollection) == 120);
 static_assert(sizeof(duckdb::ColumnDataRowCollection) == 192);
 static_assert(sizeof(duckdb::ColumnDataRow) == 24);
@@ -218,7 +244,7 @@ void *main_schema(void *db) {
     return at<Find>(at<void *>(catalog), 9 * 8)(catalog, {}, {2, {"main"}}, 0);
 }
 
-void check_items(void *client) {
+void *check_items(void *client) {
     auto *data = at<void *>(client, legacy ? 552 : 576);
     auto *schema = main_schema(at<void *>(data, 16));
     using Get = void *(*)(void *, Transaction, const Name &);
@@ -229,6 +255,7 @@ void check_items(void *client) {
     std::string id = "ID", label = "label";
     if (index(table, id, false) != 0 || index(table, label, false) != 1)
         throw std::runtime_error("wrong temp.items columns");
+    return table;
 }
 
 // A parsed CREATE MACRO can reach the catalog directly, without calling
@@ -301,15 +328,70 @@ int64_t install_macro(void *state, const std::string &sql, uint8_t conflict) {
 // script retained for diagnostics. Rendering and destruction run in the package.
 struct Rewritten : duckdb::SQLStatement {
     std::string sql;
-    explicit Rewritten(const std::string &text)
-        : SQLStatement(duckdb::StatementType::SELECT_STATEMENT), sql(text) {
+    explicit Rewritten(const std::string &text, duckdb::StatementType kind = duckdb::StatementType::SELECT_STATEMENT)
+        : SQLStatement(kind), sql(text) {
         query = "select -1::bigint; select -2::bigint";
     }
     std::string ToString() const override { return sql; }
     duckdb::unique_ptr<duckdb::SQLStatement> Copy() const override {
-        return duckdb::unique_ptr<duckdb::SQLStatement>(new Rewritten(sql));
+        return duckdb::unique_ptr<duckdb::SQLStatement>(new Rewritten(sql, type));
     }
 };
+
+int64_t bind_signature(duckdb::DatabaseInstance &db, const std::string &sql) {
+    using namespace duckdb;
+    // The first connection disappears before either statement is bound.
+    auto trees = Connection(db).ExtractStatements(sql);
+    if (trees.size() != 2) throw std::runtime_error("expected two SELECT trees");
+    auto direct = trees[0]->Copy();
+    auto parameterized = trees[1]->Copy();
+    trees.clear();
+    Connection connection(db);
+    auto &client = *connection.context;
+    auto check = [](const StatementSignature &s) {
+        if (s.metadata_deferred != !s.parameters.empty() || s.names.size() != 1 || s.types.size() != 1 ||
+            s.names[0].GetIdentifierName() != "id")
+            throw std::runtime_error("bad bound result schema");
+#ifdef IB_DUCKDB_HEADERS
+        if (s.types[0].id() != LogicalTypeId::BIGINT || !s.properties.IsReadOnly())
+            throw std::runtime_error("bad bound type or write flag");
+#endif
+    };
+    auto result = client.RunInternalStatement(direct->Copy(), {});
+    if (result->HasError()) throw std::runtime_error(result->GetError());
+    auto schema = client.BindStatement(std::move(direct));
+    check(schema);
+    if (!schema.parameters.empty()) throw std::runtime_error("unexpected bound parameter");
+    auto signature = client.BindStatement(parameterized->Copy());
+    check(signature);
+    if (signature.parameters.size() != 1 || signature.parameters[0].index != 1 ||
+        signature.parameters[0].identifier.GetIdentifierName() != "1")
+        throw std::runtime_error("bad bound input schema");
+    if (connection.HasActiveTransaction()) throw std::runtime_error("bind left an open transaction");
+    auto id = result->Fetch()->GetValue(0, 0).GetValue<int64_t>();
+    vector<Value> args;
+    args.push_back(Value::BIGINT(id));
+    auto submitted = connection.Submit(std::move(parameterized), args);
+    if (submitted->HasError()) throw std::runtime_error(submitted->GetError());
+    return submitted->Fetch()->GetValue(0, 0).GetValue<int64_t>();
+}
+
+int64_t bind_insert(duckdb::DatabaseInstance &db, const std::string &sql) {
+    using namespace duckdb;
+    Connection connection(db);
+    auto &client = *connection.context;
+    duckdb::unique_ptr<SQLStatement> write(new Rewritten(sql, StatementType::INSERT_STATEMENT));
+    auto signature = client.BindStatement(std::move(write));
+#ifdef IB_DUCKDB_HEADERS
+    if (signature.properties.IsReadOnly()) throw std::runtime_error("bound write reported as read-only");
+#endif
+    if (signature.names.size() != 1 || signature.names[0].GetIdentifierName() != "id")
+        throw std::runtime_error("wrong RETURNING schema");
+    auto rows = connection.ExtractStatements("select count(*)::bigint as n from bound_items");
+    auto result = client.SubmitInternalStatement(std::move(rows[0]), {});
+    if (result->HasError()) throw std::runtime_error(result->GetError());
+    return result->Fetch()->GetValue(0, 0).GetValue<int64_t>();
+}
 
 int64_t parsed(duckdb::DatabaseInstance &db, const std::string &sql) {
     using namespace duckdb;
@@ -423,6 +505,20 @@ int64_t execute(duckdb::DatabaseInstance &db, const std::string &sql) {
     auto result = [&] {
         duckdb::Connection connection(db);
         if (sql == "select id, label from items") check_items(connection.context.get());
+        if (sql == "select id, label from items order by id") {
+            auto *old = check_items(connection.context.get());
+            auto read = connection.Query("select 1");
+            if (read->HasError() || check_items(connection.context.get()) != old)
+                throw std::runtime_error("catalog changed on read");
+            auto changed = connection.Query("alter table items add column added integer");
+            if (changed->HasError()) throw std::runtime_error(changed->GetError());
+            auto *fresh = check_items(connection.context.get());
+            using Index = uint64_t (*)(void *, std::string &, bool);
+            auto index = at<Index>(at<void *>(fresh), 25 * 8);
+            std::string added = "added";
+            if (old == fresh || index(fresh, added, false) != 2 || index(old, added, true) != UINT64_MAX)
+                throw std::runtime_error("stale or overwritten catalog entry after nested ALTER");
+        }
         return connection.Query(sql);
     }();
     // Results and fetched chunks must survive their respective owners.
@@ -597,6 +693,8 @@ void cppquery_duckdb_cpp_init(duckdb::ExtensionLoader &loader) {
     publish("cpp_macro", [](void *state, const std::string &sql) { return install_macro(state, sql, 2); });
     publish("cpp_macro_if_absent", [](void *state, const std::string &sql) { return install_macro(state, sql, 1); });
     publish("cpp_prepared", prepared);
+    publish("cpp_bind_signature", bind_signature);
+    publish("cpp_bind_insert", bind_insert);
     duckdb::Connection registration(db);
     registration.context->RunFunctionInTransaction([&] { publish("cpp_parsed", parsed); });
     publish("cpp_collect", collect);

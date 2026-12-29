@@ -1,0 +1,169 @@
+/// The persisted semantic_views JSON. The storage key controls lookup;
+/// the definition's optional database and schema fields control display.
+namespace engine
+
+priv struct SemanticDefinition {
+    priv meta: ledger.Doc = ledger.Doc {},
+    priv tables: Vec<ledger.Doc> = [],
+    priv joins: Vec<ledger.Doc> = [],
+    priv members: Vec<SemanticMember> = [],
+    priv materializations: Vec<ledger.Doc> = [],
+}
+
+priv struct SemanticMember {
+    priv kind: str,
+    priv name: str,
+    priv expression: str,
+    priv source: str,
+    priv typ: Option<str>,
+    priv comment: str,
+    priv synonyms: str,
+    priv labels: str,
+    priv access: str,
+    priv window: SemanticWindow,
+}
+
+@derive(Eq, Show)
+priv struct BadSemantic { priv what: str }
+
+priv struct SemanticWindow {
+    priv required: Vec<str> = [],
+    priv spec: str = "",
+    priv inner: str = "",
+    priv function: str = "",
+}
+
+priv fn semantic_window(item: ledger.Doc) -> SemanticWindow fails { BadSemantic } {
+    let .Some(raw) = item.get("window_spec") else { return SemanticWindow {} }
+    let spec = semantic_object(raw)?
+    let parts: Vec<str> = []
+    let required: Vec<str> = []
+    for x in semantic_items(spec, "partition_dims")? {
+        required.push(std.json.decode<str>(x) catch { _ => fail BadSemantic { what: "invalid partition dimension" } })
+    }
+    if required.len() > 0 { parts.push("PARTITION BY ${std.text.join(required, ", ")}") }
+    let order: Vec<str> = []
+    for term in semantic_objects(spec, "order_by", ["expr"], [])? {
+        let expr = term.text("expr") ?? ""
+        required.push(expr.clone())
+        let direction = if term.text("order") == .Some("Desc") { " DESC" } else { "" }
+        let nulls = if term.text("nulls") == .Some("First") { "FIRST" } else { "LAST" }
+        order.push("$expr$direction NULLS $nulls")
+    }
+    if order.len() > 0 { parts.push("ORDER BY ${std.text.join(order, ", ")}") }
+    if spec.text("frame_clause") is .Some(frame) { parts.push(move frame) }
+    let inner = spec.text("inner_metric") ?? ""
+    let function = spec.text("window_function") ?? ""
+    let shown = "$function($inner) OVER (${std.text.join(parts, " ")})"
+    SemanticWindow { required: move required, spec: move shown, inner: move inner, function: move function }
+}
+
+priv fn semantic_object(raw: str) -> ledger.Doc fails { BadSemantic } {
+    ledger.Doc.parse(std.bytes.of_str(raw)) catch { _ => fail BadSemantic { what: "expected a JSON object" } }
+}
+
+priv fn semantic_items(d: ledger.Doc, key: str) -> Vec<str> fails { BadSemantic } {
+    d.list(key) catch { _ => fail BadSemantic { what: "expected an array for $key" } }
+}
+
+priv fn semantic_objects(d: ledger.Doc, key: str, fields: Vec<str>, lists: Vec<str>) -> Vec<ledger.Doc> fails { BadSemantic } {
+    let out: Vec<ledger.Doc> = []
+    for item in semantic_items(d, key)? {
+        let v = semantic_object(item)?
+        for field in fields { if v.text(field) is .None { fail BadSemantic { what: "missing field `$field`" } } }
+        for field in lists {
+            let values: Vec<str> = []
+            for x in semantic_items(v, field)? {
+                let s = std.json.decode<str>(x) catch { _ => fail BadSemantic { what: "expected strings in $field" } }
+                values.push(ledger.quoted(s))
+            }
+            v.set(field, "[${std.text.join(values, ",")}]")
+        }
+        out.push(move v)
+    }
+    move out
+}
+
+priv fn semantic_definition(raw: str) -> SemanticDefinition fails { BadSemantic } {
+    let d = semantic_object(raw)?
+    for key in ["dimensions", "metrics"] {
+        if d.get(key) is .None { fail BadSemantic { what: "missing field `$key`" } }
+    }
+    let tables = semantic_objects(d, "tables", ["table", "alias"], ["pk_columns", "synonyms"])?
+    let joins = semantic_objects(d, "joins", ["table"], ["fk_columns", "ref_columns"])?
+    let materials = semantic_objects(d, "materializations", ["table", "name"], ["dimensions", "metrics"])?
+    let members: Vec<SemanticMember> = []
+    for (key, kind) in [("facts", "FACT"), ("dimensions", "DIMENSION"), ("metrics", "METRIC")] {
+        for item in semantic_objects(d, key, ["name", "expr"], ["synonyms"])? {
+            let source = item.text("source_table")
+            let alias: str = ""
+            if source is .Some(a) {
+                for t in tables { if t.text("alias") is .Some(x) && same_name(x, a) { alias = x.clone(); break } }
+            }
+            let access = if item.keys().contains("access") {
+                item.text("access") ?? fail BadSemantic { what: "invalid access modifier" }
+            } else { "Public" }
+            if !(access is "Public" | "Private") { fail BadSemantic { what: "invalid access modifier" } }
+            members.push(SemanticMember {
+                kind: if kind == "METRIC" && source is .None { "DERIVED_METRIC" } else { kind.clone() },
+                name: item.text("name") ?? "", expression: item.text("expr") ?? "", source: move alias,
+                typ: item.text("output_type"), comment: item.text("comment") ?? "", synonyms: item.get("synonyms") ?? "[]",
+                labels: if item.get("is_filter") == .Some("true") { "[\"FILTER\"]" } else { "[]" },
+                access: std.text.upper(access), window: semantic_window(item)?,
+            })
+        }
+    }
+    SemanticDefinition { meta: move d, tables: move tables, joins: move joins, members: move members, materializations: move materials }
+}
+
+/// Only ordinary tables inside the same catalog can contribute types. Do
+/// not open files or execute expressions from the persisted document.
+/// Missing sources leave an empty type, as for a stale view in the package.
+priv fn semantic_sources(d: SemanticDefinition, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let schema = d.meta.text("resolution_schema_name") ?? (d.meta.text("schema_name") ?? "")
+    let db = d.meta.text("database_name") ?? ""
+    if schema.len() == 0 || !semantic_database(lake, db) { return [] }
+    let out: Vec<TableInfo> = []
+    for t in d.tables {
+        let alias = t.text("alias") ?? ""
+        let source = sql.parse_name(t.text("table") ?? "")
+        if source.len() == 0 || source.len() > 3 || source.len() == 3 && !semantic_database(lake, source[0]) { continue }
+        let space = if source.len() == 1 { schema.clone() } else { source[source.len() - 2].clone() }
+        let full: Vec<str> = [move space, source[source.len() - 1].clone()]
+        if !stays_inside(full) || lake.mounted(full) is .Some(_) || lake.in_folder(full) is .Some(_) { continue }
+        check_trigger_source(full, lake)?
+        let path = lake.short_space(full)
+        if is_place(path) || is_file(path) { continue }
+        let tables = open_extension_relation(full, mut lake, pool) catch { e => {
+            if says_missing(e) { continue }
+            fail e
+        } }
+        for table in move tables {
+            table.path = [alias.clone()]
+            out.push(move table)
+        }
+    }
+    move out
+}
+
+priv fn semantic_type(m: SemanticMember, tables: Vec<TableInfo>, members: Vec<SemanticMember>) -> str {
+    if m.typ is .Some(t) { return t.clone() }
+    if tables.len() == 0 { return "" }
+    // Parse one expression, then bind against just the resolved aliases.
+    // The binder has no extension callbacks and the plan is never run.
+    let expression = m.expression.clone()
+    if m.window.inner.len() > 0 {
+        for inner in members {
+            if !inner.kind.ends_with("METRIC") || inner.window.spec.len() > 0 { continue }
+            if same_name(inner.name, m.window.inner) || same_name("${inner.source}.${inner.name}", m.window.inner) {
+                expression = "${m.window.function}(${inner.expression}) over ()"
+                break
+            }
+        }
+    }
+    let .Ok(e) = try sql.parse_condition(expression) else { return "" }
+    let from: Vec<sql.TableRef> = [.Table { path: t.path.clone(), alias: t.path[0].clone(), columns: [], at: 0 } for t in tables]
+    let q = sql.select_from([sql.SelectItem { expr: move e, alias: "v", text: "" }], move from, [])
+    let .Ok(s) = try bind(q, tables, []) else { return "" }
+    if s.said.len() == 1 { s.said[0].clone() } else { "" }
+}

@@ -425,8 +425,11 @@ to absolute directories containing `tokenizer.json` and `model.safetensors`. The
 checks the files before loading the package. It does not download models.
 
 Use the same worker form for `semantic_views` 0.22.2 with C API 1.5.6. The package
-can register its catalog entries and validate YAML. Listing semantic views and metrics
-requires a native DuckDB table and returns an error. The adapter rejects DuckFlight
+can register its catalog entries and validate YAML. Iceblood reads the session's
+`semantic_layer._definitions` table for listings, descriptions, columns, dimensions,
+facts, metrics and materializations. These reads see staged changes and rollback.
+A missing source or an expression that cannot be bound can leave the displayed type
+empty. Inspection does not run the stored expressions. The adapter rejects DuckFlight
 0.2.7 before its bundled core can initialize against an incompatible database handle.
 
 ## DuckDB C++ extensions
@@ -568,16 +571,36 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   Iceblood caches candidate vectors for deterministic filters, rechecks the predicate
   and invalidates entries when the snapshot or schema changes. Memory statistics count
   the native bitmaps.
+- With the standalone 2.0.1 `semantic_layer` package at `a361b69211`, define a local
+  semantic view over Iceberg tables and query it with `semantic_view(...)`. The package
+  binds dimensions and metrics, including grouped `sum`, `count(*)` and `count(column)`.
+  Changes to source rows follow the transaction. The package keeps a new model
+  after `ROLLBACK`, as it does in DuckDB. Model creation permits one read-only catalog
+  transaction. Queries through the package's own SQL engine and persistent
+  materializations remain unsupported.
+- With `anofox_scenario`, local delta scenarios support creation, parent links, freeze,
+  unfreeze and drop. Use standalone statements for changes. `SHOW SCENARIOS` and
+  `scenario_list()` read the same session table, including uncommitted changes.
+  The registry is separate for each local database and expires at session close.
+  Materialized scenarios, declared keys, foreign bases, named scenario reads,
+  merges and diffs are unsupported.
 - Each worker tracks its loaded package, connections, function catalog and object cache.
   Each client gets its own settings, random generator and read-only catalog transaction.
   Extensions can look up schemas, tables, views and column types in the current Iceblood
-  database, attached databases and temporary catalog. The worker can ask Iceblood for casts
+  database, attached databases and temporary catalog. A package can scan Iceberg tables
+  by column, including repeated projections, integer comparisons and null tests. Each
+  scan materializes one read-only query and returns up to 2,048 rows per batch. A
+  changed table UUID, schema or snapshot requires a fresh bind. Row IDs, sampling,
+  partial reads of nested columns and direct access to DuckDB storage are unavailable.
+  The worker can ask Iceblood for casts
   and reports one execution thread. Nested namespaces, constraints, generated
   expressions, storage blocks, task scheduling and the DuckDB OS utility service
   are unavailable.
 - Packages importing the supported C++ connection and result methods can issue nested SQL
   during startup and callbacks. Prepared statements accept consecutive positional scalar
-  parameters. The worker binds parameter-dependent metadata at execution. Batches return the
+  parameters. A package can extract SELECT statements and inspect the result columns
+  of a bound statement without running it. Parameter types are unknown at bind time.
+  The worker binds parameter-dependent metadata at execution. Batches return the
   final result. Retained results support both sequential and random reads. Submission is synchronous. Typed value access requires a non-NULL value of
   the requested type. Write metadata identifies a modification without naming its catalog.
 - A package can open and close its own connection. Its local settings are separate, but

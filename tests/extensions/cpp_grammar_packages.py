@@ -54,16 +54,30 @@ CASES = {
          "create semantic view model tables (s as sales) dimensions (s.region as region) metrics (s.total as sum(amount)); "
          "select * from semantic_view(model dimensions region metrics total) order by region",
          [["x", 3], ["y", 5]]),
+        ("create table sales(region varchar, amount integer); "
+         "insert into sales values ('x',1), ('x',2), ('y',5), ('z',null), ('x',null), ('y',-7); "
+         "create semantic view model tables (s as sales) dimensions (s.region as region) "
+         "metrics (s.total as sum(amount), s.entered as count(*), s.priced as count(amount)); "
+         "alter semantic view model rename to by_region; "
+         "select * from semantic_view(by_region dimensions region metrics total, entered, priced) order by region",
+         [["x", 3, 3, 2], ["y", -2, 2, 2], ["z", None, 1, 0]]),
+        # Model registration belongs to the package. Source writes belong
+        # to Iceblood and must be rolled back independently.
+        ("create table sales(region varchar, amount integer); insert into sales values ('x',1), ('x',2); "
+         "begin; create semantic view model tables (s as sales) dimensions (s.region as region) "
+         "metrics (s.total as sum(amount)); rollback; insert into sales values ('x',99); "
+         "begin; insert into sales values ('x',-7); "
+         "select * from semantic_view(model dimensions region metrics total); rollback; "
+         "select * from semantic_view(model dimensions region metrics total)", [["x", 102]]),
+        ("create table sales(region varchar, amount decimal(12,2)); "
+         "insert into sales values ('x',2.79), ('x',-1.24), ('y',null); "
+         "create semantic view model tables (s as sales) dimensions (s.region as region) metrics (s.total as sum(amount)); "
+         "select region, typeof(total), total from semantic_view(model dimensions region metrics total) order by region",
+         [["x", "DECIMAL(38,2)", 1.55], ["y", "DECIMAL(38,2)", None]]),
+        ("create table sales(region varchar, amount integer); "
+         "create semantic view model tables (s as sales) dimensions (s.region as region) metrics (s.total as sum(missing))",
+         "Unknown column or semantic expression"),
     ],
-}
-
-
-# A successful translation can still reach a private storage or binder call.
-# Keep the stock rows above for comparison when those services become available.
-# Require a specific diagnostic before accepting any of these refusals.
-GUARDS = {
-    ("anofox_scenario", "create scenario"): "attached in read-only mode",
-    ("semantic_layer", "create table"): "TableCatalogEntry::GetScanFunction",
 }
 
 
@@ -73,7 +87,7 @@ def main():
     parser.add_argument("bridge", type=Path)
     parser.add_argument("packages", nargs="+", type=Path)
     args = parser.parse_args()
-    matched = refused = failed = 0
+    matched = failed = 0
     for package in args.packages:
         name = package.stem
         grammar = name.removeprefix("anofox_")
@@ -84,10 +98,8 @@ def main():
             with tempfile.TemporaryDirectory() as folder:
                 result = subprocess.run([*command, "--folder", folder, sql], text=True, capture_output=True, timeout=30)
             actual = None if result.returncode else last_result(result.stdout)
-            guard = next((reason for (package_name, prefix), reason in GUARDS.items()
-                          if name == package_name and query.startswith(prefix)), None)
-            if guard and result.returncode == 1 and guard in result.stderr:
-                refused += 1
+            if isinstance(expected, str) and result.returncode == 1 and expected in result.stderr:
+                matched += 1
                 continue
             warning = "does not preserve outer WHERE" in result.stderr
             if actual != expected or (name == "yardstick" and not warning):
@@ -95,7 +107,7 @@ def main():
                 failed += 1
             else:
                 matched += 1
-    print(f"{matched} matched, {refused} unsupported, {failed} unexpected")
+    print(f"{matched} matched, {failed} unexpected")
     return int(failed != 0)
 
 

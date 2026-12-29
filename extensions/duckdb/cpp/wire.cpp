@@ -1,5 +1,6 @@
 #include "wire.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <cstdio>
@@ -719,6 +720,12 @@ std::string read_catalog(const ib_host &host) {
     return names;
 }
 
+// An unrestricted request can include DDL anywhere in its batch. Invalidate
+// lazy listings even when the worker cannot parse the host dialect.
+static std::atomic<uint64_t> epoch{1};
+uint64_t catalog_epoch() { return epoch.load(std::memory_order_relaxed); }
+void invalidate_catalog() { epoch.fetch_add(1, std::memory_order_relaxed); }
+
 static thread_local int query_fd = -1;
 static thread_local std::string query_catalog;
 
@@ -879,6 +886,8 @@ static int32_t host_request(Tag tag, const char *text, uint64_t size, uint64_t c
             throw std::runtime_error(tag == Tag::Geometry ? "WKT exceeds 512 MiB" : "host SQL exceeds 1 MiB");
         if (!invoke_host(tag, std::string(text, size), *result, count, params))
             throw std::runtime_error("host SQL extraction unavailable");
+        // Raw callbacks do not supply a parsed statement kind.
+        if (tag == Tag::Query || tag == Tag::QueryParams) invalidate_catalog();
         return 1;
     } catch (const std::exception &e) {
         std::snprintf(error, IB_ERROR_SIZE, "%s", e.what());

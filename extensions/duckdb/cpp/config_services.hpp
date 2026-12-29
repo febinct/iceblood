@@ -40,6 +40,22 @@ struct HookError {
     explicit HookError(const char *text) : raw(text), message(text) {}
 };
 static_assert(sizeof(HookError) == 128);
+struct ParserOptions {
+    uint8_t identifier_case = 0;
+    bool integer_division = false;
+    uint8_t regex = 0;
+    uint64_t max_depth = 1000;
+    void *extensions = nullptr;
+    uint8_t mode = 0;
+    std::shared_ptr<void> grammar;
+    void *client = nullptr;
+};
+struct ParserOverride {
+    uint8_t status;
+    std::vector<std::unique_ptr<void, Destroy>> statements;
+    HookError error;
+};
+static_assert(sizeof(ParserOptions) == 56 && offsetof(ParserOptions, grammar) == 32 && sizeof(ParserOverride) == 160);
 struct ParserHook {
     void (*parse)(), (*plan)(), (*override_parser)();
     std::shared_ptr<void> info;
@@ -51,6 +67,7 @@ std::vector<std::string> extension_schemas(Module &);
 // The worker runs one request at a time. Detect private query errors
 // swallowed by an extension before it returned to the worker.
 uint64_t private_query_attempts();
+void bind_catalog_metadata(const Function &, const std::function<void()> &bind);
 void add_callback(Module &, std::shared_ptr<void>);
 void add_parser(Module &, ParserHook);
 void add_setting(Module &, const std::string &, Option);

@@ -1,6 +1,7 @@
 #include "parser.hpp"
 #include "aliases.hpp"
 #include "statements.hpp"
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <mutex>
@@ -804,6 +805,12 @@ std::vector<Token> tokenize(std::string_view sql) {
     size_t i = 0;
     auto peek = [&]() { return i < sql.size() ? sql[i] : '\0'; };
     auto digit = [&]() { return peek() >= '0' && peek() <= '9'; };
+    auto digits = [&]() {
+        while (digit()) {
+            ++i;
+            if (peek() == '_' && i + 1 < sql.size() && sql[i + 1] >= '0' && sql[i + 1] <= '9') ++i;
+        }
+    };
     auto letter = [&]() {
         auto c = static_cast<unsigned char>(peek());
         return c == '_' || c >= 128 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
@@ -859,18 +866,18 @@ std::vector<Token> tokenize(std::string_view sql) {
             while (letter() || digit() || peek() == '$') ++i;
         } else if (digit() || (c == '.' && pair.size() == 2 && pair[1] >= '0' && pair[1] <= '9')) {
             kind = Token::integer;
-            while (digit()) ++i;
+            digits();
             if (peek() == '.') {
                 kind = Token::number;
                 ++i;
-                while (digit()) ++i;
+                digits();
             }
             if (peek() == 'E' || peek() == 'e') {
                 kind = Token::number;
                 ++i;
                 if (peek() == '+' || peek() == '-') ++i;
                 require(digit());
-                while (digit()) ++i;
+                digits();
             }
         } else {
             ++i;
@@ -879,6 +886,8 @@ std::vector<Token> tokenize(std::string_view sql) {
             }
         }
         Text value(sql.substr(begin, i - begin));
+        if (kind == Token::integer || kind == Token::number)
+            value.erase(std::remove(value.begin(), value.end(), '_'), value.end());
         tokens.push_back({kind, value, type_key(value), begin, i});
     }
     tokens.push_back({Token::end, {}, {}, i, i});
@@ -1715,16 +1724,20 @@ std::optional<std::string> parsed_expression_name(const std::string &sql) {
     }
 }
 
-std::unique_ptr<void, Destroy> simple_select(const std::string &sql) {
+std::unique_ptr<duckdb::SQLStatement> select_statement(const std::string &sql) {
     if (sql.size() >= UINT32_MAX || sql.find('\0') != sql.npos) return {};
     try {
         Reader reader(sql);
         auto tree = reader.query();
         reader.take(";");
         if (reader.peek().kind != Token::end) return {};
-        return Owner(new Select(sql, std::move(tree), std::move(reader.parameters), reader.anonymous));
+        return std::make_unique<Select>(sql, std::move(tree), std::move(reader.parameters), reader.anonymous);
     } catch (const Unsupported &) {
         return {};
     }
+}
+
+std::unique_ptr<void, Destroy> simple_select(const std::string &sql) {
+    return Owner(select_statement(sql).release());
 }
 }

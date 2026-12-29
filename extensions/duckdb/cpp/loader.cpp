@@ -296,6 +296,7 @@ void close_module(void *module) {
 const ib_extension *load(std::unique_ptr<Module> &m, const char *path) {
     // Reject incompatible or duplicate packages before running any constructor.
     auto group = packages(path);
+    m->standalone_cpp = group.size() == 1 && group.front().adapter.empty();
     m->libraries = std::make_shared<Libraries>();
     auto &loaded = m->libraries->loaded;
     loaded.reserve(group.size());

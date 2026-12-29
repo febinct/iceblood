@@ -1,0 +1,98 @@
+/// Project the inspection functions from one validated catalog entry.
+namespace engine
+
+priv fn semantic_records(r: SemanticRequest, key: str, d: SemanticDefinition, mut rows: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let db = d.meta.text("database_name") ?? ""
+    let schema = d.meta.text("schema_name") ?? ""
+    if r.name.starts_with("list_") {
+        let row: Vec<str> = [d.meta.text("created_on") ?? "", key.clone(), "SEMANTIC_VIEW", db, schema]
+        if r.name == "list_semantic_views" { row.push(d.meta.text("comment") ?? "") }
+        rows.push(move row)
+        return
+    }
+    if r.name.starts_with("show_semantic_materializations") {
+        for m in d.materializations {
+            rows.push([db.clone(), schema.clone(), key.clone(), m.text("name") ?? "", m.text("table") ?? "", m.get("dimensions") ?? "[]", m.get("metrics") ?? "[]"])
+        }
+        return
+    }
+    let describe = r.name == "describe_semantic_view"
+    let columns = r.name == "show_columns_in_semantic_view"
+    let metric = r.name == "show_semantic_dimensions_for_metric"
+    let required: Vec<str> = []
+    if metric {
+        let .Some(found) = d.members.find(|m: SemanticMember| -> bool { m.kind.ends_with("METRIC") && same_name(m.name, r.metric) }) else { fail said("metric '${r.metric}' not found in semantic view '$key'") }
+        required = found.window.required.clone()
+    }
+    if describe { semantic_tables(d, db, schema, mut rows) }
+    let sources: Option<Vec<TableInfo>> = .None
+    for m in d.members {
+        let dimension = m.kind == "DIMENSION"
+        let measure = m.kind.ends_with("METRIC")
+        if !describe && !columns {
+            let wanted = if dimension { "dimensions" } else if measure { "metrics" } else { "facts" }
+            if !r.name.starts_with("show_semantic_$wanted") { continue }
+        }
+        if m.typ is .None && sources is .None { sources = .Some(semantic_sources(d, mut lake, pool)?) }
+        let typ = if sources is .Some(ts) { semantic_type(m, ts, d.members) } else { m.typ.clone() ?? "" }
+        if describe {
+            semantic_properties(m, typ, d, mut rows)
+        } else if columns {
+            if m.access != "PRIVATE" {
+                rows.push([db.clone(), schema.clone(), key.clone(), m.name.clone(), move typ, m.kind.clone(), m.expression.clone(), m.comment.clone()])
+            }
+        } else if metric {
+            let needed = contains_ci(required, m.name) || contains_ci(required, "${m.source}.${m.name}")
+            rows.push([m.source.clone(), m.name.clone(), move typ, "$needed", m.synonyms.clone(), m.comment.clone(), m.labels.clone()])
+        } else {
+            let row: Vec<str> = [db.clone(), schema.clone(), key.clone(), m.source.clone(), m.name.clone(), move typ, m.synonyms.clone(), m.comment.clone()]
+            if !measure { row.push(m.labels.clone()) }
+            rows.push(move row)
+        }
+    }
+    if describe {
+        for m in d.materializations {
+            let name = m.text("name") ?? ""
+            for property in ["table", "dimensions", "metrics"] {
+                let value = if property == "table" { m.text(property) ?? "" } else { m.get(property) ?? "[]" }
+                rows.push(["MATERIALIZATION", name.clone(), "", std.text.upper(property), move value])
+            }
+        }
+    }
+}
+
+priv fn semantic_tables(d: SemanticDefinition, db: str, schema: str, mut rows: Vec<Vec<str>>) {
+    if d.meta.text("comment") is .Some(c) { rows.push(["", "", "", "COMMENT", move c]) }
+    for t in d.tables {
+        let name = t.text("alias") ?? ""
+        rows.push(["TABLE", name.clone(), "", "BASE_TABLE_DATABASE_NAME", db.clone()])
+        rows.push(["TABLE", name.clone(), "", "BASE_TABLE_SCHEMA_NAME", schema.clone()])
+        rows.push(["TABLE", name.clone(), "", "BASE_TABLE_NAME", t.text("table") ?? ""])
+        if t.get("pk_columns") is .Some(pk) && pk != "[]" { rows.push(["TABLE", name.clone(), "", "PRIMARY_KEY", move pk]) }
+        if t.text("comment") is .Some(c) { rows.push(["TABLE", name.clone(), "", "COMMENT", move c]) }
+        if t.get("synonyms") is .Some(s) && s != "[]" { rows.push(["TABLE", name.clone(), "", "SYNONYMS", move s]) }
+    }
+    for j in d.joins {
+        let name = j.text("name") ?? ""
+        let source = j.text("from_alias") ?? ""
+        rows.push(["RELATIONSHIP", name.clone(), source.clone(), "TABLE", source.clone()])
+        rows.push(["RELATIONSHIP", name.clone(), source.clone(), "REF_TABLE", j.text("table") ?? ""])
+        rows.push(["RELATIONSHIP", name.clone(), source.clone(), "FOREIGN_KEY", j.get("fk_columns") ?? "[]"])
+        rows.push(["RELATIONSHIP", name.clone(), source.clone(), "REF_KEY", j.get("ref_columns") ?? "[]"])
+    }
+}
+
+priv fn semantic_properties(m: SemanticMember, typ: str, d: SemanticDefinition, mut rows: Vec<Vec<str>>) {
+    let source = m.source.clone()
+    if m.kind != "DERIVED_METRIC" {
+        if source.len() == 0 && d.tables.len() == 1 { source = d.tables[0].text("alias") ?? "" }
+        rows.push([m.kind.clone(), m.name.clone(), source.clone(), "TABLE", source.clone()])
+    }
+    rows.push([m.kind.clone(), m.name.clone(), source.clone(), "EXPRESSION", m.expression.clone()])
+    rows.push([m.kind.clone(), m.name.clone(), source.clone(), "DATA_TYPE", typ.clone()])
+    if m.comment.len() > 0 { rows.push([m.kind.clone(), m.name.clone(), source.clone(), "COMMENT", m.comment.clone()]) }
+    if m.synonyms != "[]" { rows.push([m.kind.clone(), m.name.clone(), source.clone(), "SYNONYMS", m.synonyms.clone()]) }
+    if m.labels != "[]" { rows.push([m.kind.clone(), m.name.clone(), source.clone(), "LABELS", m.labels.clone()]) }
+    if m.kind != "DIMENSION" { rows.push([m.kind.clone(), m.name.clone(), source.clone(), "ACCESS_MODIFIER", m.access.clone()]) }
+    if m.window.spec.len() > 0 { rows.push([m.kind.clone(), m.name.clone(), source.clone(), "WINDOW_SPEC", m.window.spec.clone()]) }
+}

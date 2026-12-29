@@ -63,6 +63,8 @@ struct QueryScope {
     QueryScope &operator=(const QueryScope &) = delete;
 };
 bool has_query_host();
+uint64_t catalog_epoch();
+void invalidate_catalog();
 const ib_host *query_host();
 // Current database first, then other visible names, separated by NUL.
 // No trailing terminator. An empty string means no catalog is available.

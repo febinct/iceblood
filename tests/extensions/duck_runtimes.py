@@ -1,12 +1,14 @@
 """Test trusted, unmodified python_udf and quackformers binaries offline."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import tempfile
 from unittest.mock import patch
 
 from check import cli
+from host_query import script
 
 
 def python_checks(binary, cpp, v1, package, libpython):
@@ -65,12 +67,73 @@ def model_checks(binary, cpp, v1, package):
 
 
 def catalog_checks(binary, cpp, v1, package):
-    run = cli(binary, f"{cpp}=capi:{v1}={package}")
+    plugin = f"{cpp}=capi:{v1}={package}"
+    run = cli(binary, plugin)
     run("select count(*) from semantic_layer._definitions", [(0,)])
     run("select * from verify_semantic_view_yaml('sales','{}')", error="missing field `dimensions`")
-    for function in ("list_semantic_views", "show_semantic_metrics_all"):
-        run(f"select count(*) from {function}()", error="is not a DuckDB table")
-    print("ok semantic_views catalog, YAML validation and native storage refusal", flush=True)
+    run("select function_type, extension_name from duckdb_functions() where function_name='list_semantic_views'",
+        [("table", "semantic_views")])
+    run("select * from show_semantic_metrics('missing')", error="does not exist")
+    run("select * from list_semantic_views('unsupplied')", error="positional")
+    run("select * from list_semantic_views()", [])
+    run("select count(*) from show_semantic_metrics_all()", [(0,)])
+
+    # A persisted definition in the format of the signed package. Leave
+    # output_type absent on base columns to exercise live schema binding.
+    data = {
+        "created_on": "2026-04-03", "database_name": "memory", "schema_name": "main",
+        "comment": "Sales by city", "tables": [{"alias": "o", "table": "orders", "pk_columns": ["id"]}],
+        "dimensions": [{"name": "city", "expr": "o.region", "source_table": "o", "is_filter": True}],
+        "facts": [{"name": "payment", "expr": "o.amount", "source_table": "o", "access": "Private"}],
+        "metrics": [
+            {"name": "total", "expr": "sum(o.amount)", "source_table": "o", "synonyms": ["Gross", "Sum"]},
+            {"name": "by_city", "expr": "sum(total) over (partition by city)", "source_table": "o",
+             "output_type": "HUGEINT", "window_spec": {"window_function": "sum", "inner_metric": "total",
+                                                      "partition_dims": ["city"]}},
+        ],
+        "materializations": [{"name": "daily", "table": "summary", "dimensions": ["city"], "metrics": ["total"]}],
+    }
+    add = "insert into semantic_layer._definitions values "
+    script(binary, plugin, [
+        "create table orders(id integer, region varchar, amount integer)",
+        add + f"('main','sales','{json.dumps(data)}')",
+        "select name as id, created_on, kind, database_name, schema_name, comment from list_semantic_views()",
+        "select name as id, table_name, synonyms from show_semantic_metrics_all() where name='total'",
+        "select name as id, data_type, labels from show_semantic_dimensions_all()",
+        "select name as id, data_type from show_semantic_facts('main.sales')",
+        "create schema other", "create table other.orders(amount varchar)", "use other",
+        "select name as id, data_type from show_semantic_facts('main.sales')", "use main",
+        "select name as id, required from show_semantic_dimensions_for_metric('sales','by_city')",
+        "select column_name as id, kind from show_columns_in_semantic_view('SALES') order by 1",
+        "select object_name as id, property_value from describe_semantic_view('sales') "
+        "where property='ACCESS_MODIFIER' and object_kind='FACT'",
+        "select name as id, metrics from show_semantic_materializations_all()",
+        "select name as id from show_semantic_dimensions('sales')",
+        "select name as id from show_semantic_facts_all()",
+        "select name as id from show_semantic_materializations('sales')",
+        "begin", add + """('other','sales','{"dimensions":[],"metrics":[{"name":"net","expr":"1"}]}')""",
+        "select name as id from show_semantic_metrics('sales', search_path := ['other'])",
+        "select count(*) as id from list_terse_semantic_views()", "rollback",
+        "select count(*) as id from list_terse_semantic_views()",
+        "begin", "delete from semantic_layer._definitions", "select count(*) as id from show_semantic_metrics_all()",
+        "rollback", "select count(*) as id from show_semantic_metrics_all()",
+    ], [
+        ("sales", "2026-04-03", "SEMANTIC_VIEW", "memory", "main", "Sales by city"),
+        ("total", "o", '["Gross","Sum"]'), ("city", "VARCHAR", '["FILTER"]'), ("payment", "INTEGER"), ("payment", "INTEGER"),
+        ("city", True), ("by_city", "METRIC"), ("city", "DIMENSION"), ("total", "METRIC"),
+        ("payment", "PRIVATE"), ("daily", '["total"]'), ("city",), ("payment",), ("daily",), ("net",), (2,), (1,), (0,), (2,),
+    ])
+    script(binary, plugin, [
+        add + "('main','invalid','{}')", "select name as id, comment from list_semantic_views()",
+        "select count(*) as id from show_semantic_metrics_all()", "select * from describe_semantic_view('invalid')",
+    ], [("invalid", ""), (0,)], error="missing field `dimensions`")
+    for invalid in (7, None):
+        document = json.dumps({"dimensions": [], "metrics": [{"name": "y", "expr": "1", "access": invalid}]})
+        run(add + f"('main','sales','{document}'); select * from show_columns_in_semantic_view('sales')",
+            error="invalid access modifier")
+    run("attach ':memory:' as aux; use aux; attach ':memory:' as semantic_layer; use iceberg; "
+        "select * from list_semantic_views()", error="shadows the semantic_layer schema")
+    print("ok semantic_views catalog, YAML validation, inspection and rollback", flush=True)
 
 
 if __name__ == "__main__":

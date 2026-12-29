@@ -18,6 +18,7 @@ priv enum Depth {
     Databases
     /// The columns of the one table that the argument names.
     OneTable
+    Identity
     /// The secrets of the session, or those of a TYPE for a URL, the longest SCOPE first.
     Secrets
     /// Triggers across base and temporary tables.
@@ -68,6 +69,7 @@ priv const TYPE_FUNCTION_WORDS: str = "anti asof at authorization binary by coll
 /// The query over `r` of the catalog view `name`, in small letters, and what `r` has to hold.
 priv fn catalog_view(name: str) -> Option<(str, Depth)> {
     .Some(match name {
+        "iceblood_relation_identity" => ("SELECT token FROM r", .Identity),
         "information_schema.tables" => ("SELECT db AS table_catalog, sch AS table_schema, name AS table_name, kind AS table_type, NULL::VARCHAR AS self_referencing_column_name, NULL::VARCHAR AS reference_generation, NULL::VARCHAR AS user_defined_type_catalog, NULL::VARCHAR AS user_defined_type_schema, NULL::VARCHAR AS user_defined_type_name, CASE WHEN writable THEN 'YES' ELSE 'NO' END AS is_insertable_into, 'NO' AS is_typed, CASE WHEN kind = 'LOCAL TEMPORARY' THEN 'PRESERVE' END AS commit_action, NULL::VARCHAR AS \"TABLE_COMMENT\" FROM r", .Names),
         "information_schema.columns" => (INFO_COLUMNS, .Columns),
         "information_schema.schemata" => ("SELECT db AS catalog_name, name AS schema_name, NULL::VARCHAR AS schema_owner, NULL::VARCHAR AS default_character_set_catalog, NULL::VARCHAR AS default_character_set_schema, NULL::VARCHAR AS default_character_set_name, NULL::VARCHAR AS sql_path FROM r", .Schemas),
@@ -120,6 +122,13 @@ priv fn open_catalog_calls(calls: Vec<sql.TableRef>, view: Vec<str>, text: str, 
         let of: Vec<str> = []
         // Names, places and accounts of secrets are no business of a session that is locked in, as in DuckDB.
         if depth == .Secrets && !lake.lockdown.external_access { fail located(text, at_error(at, "$low can't be read while enable_external_access is false")) }
+        if depth == .Identity {
+            if !lake.nested_read || args.len() != 3 || named.len() != 0 { fail located(text, at_error(at, "expected a nested relation lookup by database, schema and table")) }
+            let b = new_binder([], known)
+            for a in args { of.push(one_text(mut b, a, at) catch { e => fail located(text, e) }) }
+            out.push(view_info(call_path(at, view), ViewInfo { query: catalog_query(low, of, mut lake, pool)?, columns: [], space: [] }))
+            continue
+        }
         if depth == .Secrets && low == "which_secret" {
             let b: Binder = new_binder([], known)
             if args.len() != 2 || named.len() > 0 { fail located(text, at_error(at, "which_secret takes two arguments, a URL and the TYPE of a secret")) }
@@ -182,6 +191,10 @@ priv fn catalog_query(name: str, of: Vec<str>, mut lake: Lake, pool: objstore.Po
         .OneTable => {
             let rows: Vec<Vec<sql.Expr>> = described(Job { text: "", known: [], limits: Limits {} }, temp_or_whole(of, lake)?, mut lake, pool)?
             Listing { names: ["name", "typ", "nul", "def", "i", "k"], types: [.Text, .Text, .Text, .Text, .Int, .Text], rows: [[rows[i][0].clone(), rows[i][1].clone(), rows[i][2].clone(), rows[i][4].clone(), sql.Expr.Number { text: "$i" }, rows[i][3].clone()] for i in 0..rows.len()] }
+        }
+        .Identity => {
+            let token = nested_relation_token(of, mut lake, pool)?
+            Listing { names: ["token"], types: [.Text], rows: [[word(token)]] }
         }
         .Triggers => trigger_rows(mut lake, pool)?,
         .Names => {

@@ -455,3 +455,46 @@ test "nested SQL reclaims new temporary paths after a definite commit conflict" 
         assert answered("from extra", mut lake, pool)? == "30"
     }
 }
+
+test "native scan identity follows staged snapshots, schemas, replacement and rollback" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let key = open_nested(std.u64.MAX, std.sys.temp_dir())?
+        defer close_nested(key, pool)
+        let lake = Lake.empty()
+        defer lake.close()
+        lake.nested = key
+        let _ = answered("attach ':memory:' as shop", mut lake, pool)?
+        assert set_up("use shop", mut lake)?
+        let _ = answered("create table items(n int)", mut lake, pool)?
+        let _ = answered("create temp table items(n int)", mut lake, pool)?
+        let probe = "select token from iceblood_relation_identity('shop','main','items')"
+        let temp = "select token from iceblood_relation_identity('temp','main','items')"
+        assert (try answered(probe, mut lake, pool)) is .Err(_)
+        let frame = enter_nested(mut lake, pool, Limits {})?
+        let original = nested_rows(key, probe, pool)?
+        let shadow = nested_rows(key, temp, pool)?
+        assert original.len() > 0 && shadow.len() > 0 && original != shadow
+        assert nested_rows(key, probe, pool)? == original
+        assert (try nested_rows(key, "from iceblood_relation_identity('shop','..','items')", pool)) is .Err(_)
+        leave_nested(mut lake, frame, pool)
+        lake.begin(false)?
+        let _ = answered("insert into shop.main.items values (1)", mut lake, pool)?
+        let wrote = enter_nested(mut lake, pool, Limits {})?
+        let changed = nested_rows(key, probe, pool)?
+        assert changed != original && nested_rows(key, temp, pool)? == shadow
+        leave_nested(mut lake, wrote, pool)
+        let _ = answered("alter table shop.main.items add column note varchar", mut lake, pool)?
+        let altered = enter_nested(mut lake, pool, Limits {})?
+        assert nested_rows(key, probe, pool)? != changed
+        leave_nested(mut lake, altered, pool)
+        lake.end(false, pool)?
+        let _ = answered("drop table temp.main.items", mut lake, pool)?
+        let _ = answered("create temp table items(n int)", mut lake, pool)?
+        let restored = enter_nested(mut lake, pool, Limits {})?
+        assert nested_rows(key, probe, pool)? == original
+        assert nested_rows(key, temp, pool)? != shadow
+        leave_nested(mut lake, restored, pool)
+    }
+}

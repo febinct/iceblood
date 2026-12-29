@@ -163,24 +163,8 @@ struct Plan {
 using Planner = Plan (*)(void *, void *, Owned);
 static_assert(sizeof(Plan) == 584 && offsetof(Plan, result) == 577);
 
-struct Options {
-    uint8_t identifier_case = 0;
-    bool integer_division = false;
-    uint8_t regex = 0;
-    uint64_t max_depth = 1000;
-    void *extensions = nullptr;
-    uint8_t mode = 0;
-    Shared grammar;
-    void *client = nullptr;
-};
-struct Override {
-    uint8_t status;
-    std::vector<Owned> statements;
-    HookError error;
-};
-using Replace = Override (*)(void *, const std::string &, Options &);
-static_assert(sizeof(Options) == 56 && offsetof(Options, grammar) == 32 && sizeof(Override) == 160);
-
+using Options = ParserOptions;
+using Replace = ParserOverride (*)(void *, const std::string &, Options &);
 std::string render(const std::vector<Owned> &statements) {
     if (statements.size() != 1 || !statements.front())
         throw std::runtime_error("a parser extension must return one statement");

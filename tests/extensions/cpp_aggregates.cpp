@@ -4,6 +4,7 @@
 #include "context.hpp"
 #include "config_services.hpp"
 #include "types.hpp"
+#include "registration.hpp"
 #include <cassert>
 
 using namespace ibcpp;
@@ -69,6 +70,77 @@ struct Observer {
     }
     virtual void close(void *) { --clients; }
 };
+
+// Exercise the overloads through registration under a different name, as
+// when a package imports an engine aggregate into its own function set.
+void totals() {
+    Module m;
+    m.name = "totals";
+    m.version = "v2.0.1";
+    load_catalog(m, [](void *) {});
+    for (std::string name : {"sum", "count", "count_star"})
+        publish(m, layout::aggregate, "copied_" + name, aggregate_definitions(name));
+    assert(m.functions.size() == 10);
+    for (auto &fn : m.functions) {
+        const auto &f = fn->desc;
+        auto count = fn->name != "copied_sum";
+        auto tag = f.argc ? f.args[0] : 0;
+        bool star = !f.argc;
+        if (tag == IB_ANY) tag = IB_INTEGER;
+        if (tag == IB_ANY_DECIMAL) tag = IB_DECIMAL(8, 2);
+        ib_wide wide[]{{1, 0}, {0, 0}, {3, 0}};
+        int64_t data[]{1, 0, -3};
+        double real[]{1, 0, -0.5};
+        uint8_t valid[]{1, 0, 0}, present = 0;
+        if (tag == IB_BOOL) data[2] = 1;
+        const bool large = tag == IB_HUGEINT || tag >= 0x10000;
+        ib_vector arg{tag, data, valid};
+        if (large) arg.data = wide;
+        if (tag == IB_DOUBLE) arg.data = real;
+        ib_call_with_types frame{};
+        auto &call = frame.base;
+        char error[IB_ERROR_SIZE]{};
+        call.error = error;
+        call.user = fn.get();
+        call.argc = frame.present = f.argc;
+        call.args = star ? nullptr : &arg;
+        ib_wide answer{};
+        auto output = (f.flags & IB_RESOLVE_SCALAR) ? IB_DECIMAL(38, 2) : f.result;
+        ib_vector out{output, &answer, &present};
+        call.out = &out;
+        std::vector<std::max_align_t> left(1 + f.state_size / sizeof(std::max_align_t)), right(left.size());
+        call.state = left.data();
+        call.count = 1;
+        assert(f.init(&call) && f.finalize(&call));
+        assert(bool(present) == count && answer.lo == 0);
+        call.count = 3;
+        assert(f.update(&call));
+        call.state = right.data();
+        valid[2] = 1;
+        assert(f.init(&call) && f.update(&call));
+        call.state = left.data();
+        call.other = right.data();
+        assert(f.combine(&call));
+        call.other = nullptr;
+        call.count = 1;
+        assert(f.finalize(&call) && present);
+        if (count) assert(answer.lo == (star ? 6u : 3u));
+        else if (tag == IB_DOUBLE) {
+            double value;
+            std::memcpy(&value, &answer.lo, sizeof(value));
+            assert(value == 1.5);
+        } else if (large) assert(answer.lo == 5 && !answer.hi);
+        else if (tag == IB_BOOL) assert(answer.lo == 3 && !answer.hi);
+        else assert(answer.lo == UINT64_MAX && answer.hi == UINT64_MAX);
+        if (tag == IB_HUGEINT) {
+            wide[0] = {UINT64_MAX, INT64_MAX};
+            assert(!f.update(&call) && std::strstr(error, "overflow"));
+        }
+        assert(f.destroy(&call));
+        call.state = right.data();
+        assert(f.destroy(&call));
+    }
+}
 
 void check() {
     Module m;
@@ -178,6 +250,7 @@ void check() {
 }
 
 int main() {
+    totals();
     check();
     assert(!live);
 }
