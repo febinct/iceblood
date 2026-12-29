@@ -117,7 +117,8 @@ priv fn judge(held: u64, cached: u64, limit: u64, most: u64, goal: u64 = std.u64
 priv const LEFT_FREE: u64 = 16
 
 /// Whether a statement that holds `rest` beside the caches is about to use up the machine, or its container, which has `all` bytes and `left` of
-/// them to give, those of the caches included. One whose limit is more than there is asked for that, and may have swap space.
+/// them to give, those of the caches included. One whose limit is more than there is asked for that. Nothing is used up while there is swap
+/// space ([[free_swap]]), which is slow, but lets a statement finish.
 priv fn fills(rest: u64, limit: u64, left: u64, all: u64) -> bool {
     limit <= all && (rest > std.num.max(limit, all / 10 * 9) || left < all / LEFT_FREE && rest > all / 2)
 }
@@ -323,7 +324,7 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
                 cap = if s is .Left { bytes, .. } { std.num.min(left, beside_files(std.u64.saturating_add(bytes, cached), files, share)) } else { left }
             } else { cap = std.num.min(cap_of(p), p.cache_share()) }
             let v: Verdict = judge(held, cached, limit, cap, goal)
-            if fills(held - cached, limit, std.u64.saturating_add(room, cached), all) { v = Verdict { cache: v.cache, trim: true, tight: true, lost: true } }
+            if fills(held - cached, limit, std.u64.saturating_add(room, cached), all) && free_swap(group) < all / LEFT_FREE { v = Verdict { cache: v.cache, trim: true, tight: true, lost: true } }
             p.squeeze(v.cache)
             if !mapped { if maps_from(held - cached, goal) is .Some(bytes) {
                 p.gauge.mapped.store(true, .Relaxed)
@@ -346,7 +347,7 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
                 // What came back is there again.
                 room = std.u64.saturating_add(room, std.u64.saturating_sub(before, held))
                 v = judge(held, cached, limit, cap, goal)
-                if fills(held - cached, limit, std.u64.saturating_add(room, cached), all) { v.lost = true }
+                if fills(held - cached, limit, std.u64.saturating_add(room, cached), all) && free_swap(group) < all / LEFT_FREE { v.lost = true }
                 strikes = if v.lost { strikes + 1 } else { 0 }
                 if strikes >= STRIKES && !p.stopped() && !p.gauge.finished.load(.SeqCst) {
                     p.gauge.spent.store(held, .SeqCst)
@@ -359,7 +360,7 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
             p.gauge.tight.store(v.tight || short_of_it && held - cached > LITTLE_HELD, .Relaxed)
             let spent: u64 = p.gauge.spent.load(.Relaxed)
             // Told to stop, it went on. Merging and sorting don't look at the flag, and may take all the memory there is.
-            let last: bool = limit <= all && held >= spent && room < all / LEFT_FREE / 2
+            let last: bool = spent > 0 && limit <= all && held >= spent && room < all / LEFT_FREE / 2 && free_swap(group) < all / LEFT_FREE
             if spent > 0 && (last || held > spent + std.num.max(limit / 4, GRACE / 2)) {
                 p.abandon()
                 Memory.give_up(p.out_of_memory() ?? "")
