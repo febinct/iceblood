@@ -1416,15 +1416,21 @@ pub fn counted_dicts(p: Prog, used: Vec<bool>) -> Vec<bool> {
 pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>, held_maps: Option<[std.ReadMap]> = .None) -> u64 needs { std.tasks.Tasks } fails { Error } {
     let ws: Vec<Worker> = move all
     let nw: u64 = ws.len()
-    let open_groups: u64 = 0
-    for w in ws { open_groups += w.groups.n }
-    // Each copies a table that has too much room, so no worker waits for another's.
-    if nw <= 1 || open_groups < 4_096 {
-        for w in mut ws { w.finish_part(cx, true) }
-    } else {
-        std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, nw), 1, |_: u64, mut some: [Worker]| { some[0].finish_part(cx, true) })
+    let fused_finish: bool = nw > 1 && cx.progs[0].sets_of.len() == 0 && cx.progs[0].outs.len() > 0 && cx.progs[0].decider() is .Some(_) && ws.all(|w: Worker| -> bool { w.saved.len() == 0 && w.waiting.len() == 0 && w.rest is .None && w.emptied.len() == 0 })
+    if fused_finish {
+        if cx.progs[0].best is .Some(b) { if b.guards.len() > 0 { fused_finish = false } }
     }
-    end_waiting(cx.progs[0], mut ws)?
+    if !fused_finish {
+        let open_groups: u64 = 0
+        for w in ws { open_groups += w.groups.n }
+        // Each copies a table that has too much room, so no worker waits for another's.
+        if nw <= 1 || open_groups < 4_096 {
+            for w in mut ws { w.finish_part(cx, true) }
+        } else {
+            std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, nw), 1, |_: u64, mut some: [Worker]| { some[0].finish_part(cx, true) })
+        }
+        end_waiting(cx.progs[0], mut ws)?
+    }
     let p: Prog = std.mem.replace<Prog>(mut cx.progs[0], Prog.empty())
     let nk: u64 = p.outs.len()
     let used: Vec<bool> = Vec.filled<bool>(p.owns, false)
@@ -1433,7 +1439,19 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>, held_maps: 
     if p.best is .Some(b) { if b.guards.len() > 0 {
         p.best = if all_safe(p, ws) { .Some(BestGroups { guards: [], ..b.clone() }) } else { .None }
     } }
-    if drop_bounded(mut cx, p, mut ws, used, held_maps) is .Some(table) { return table }
+    if drop_bounded(mut cx, p, mut ws, used, held_maps, fused_finish) is .Some(table) { return table }
+    if fused_finish {
+        let open_groups: u64 = 0
+        for w in ws { open_groups += w.groups.n }
+        if open_groups > 0 {
+            if open_groups < 4_096 {
+                for w in mut ws { w.finish_part_with(p, cx, true) }
+            } else {
+                let c: view Context = cx
+                std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, nw), 1, |_: u64, mut some: [Worker]| { some[0].finish_part_with(p, c, true) })
+            }
+        }
+    }
     let lazy: Vec<bool> = lazy_dicts(cx, p, ws, used)
     if p.held.any(|h: (u64, u64)| -> bool { !lazy[h.1] }) {
         let needs_flatten: bool = ws.any(|w: Worker| -> bool { p.held.any(|h: (u64, u64)| -> bool { !lazy[h.1] && (w.own[h.1].holds || w.own[h.1].has_mapped()) }) })
