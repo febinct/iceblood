@@ -81,7 +81,7 @@ priv fn joined_groups(r: Runner, reg: Region) -> Vec<JoinedGroups> {
     let classes: Vec<Vec<u64>> = equal_columns(reg.all)
     let out: Vec<JoinedGroups> = []
     for i in 0..reg.parts.len() {
-        let .Some(g) = groups_of(r, reg.parts[i]) else { continue }
+        let .Some(g) = groups_of(r, reg.parts[i], false) else { continue }
         g.part = true
         g.at = i
         for (k, e) in g.keys {
@@ -90,10 +90,13 @@ priv fn joined_groups(r: Runner, reg: Region) -> Vec<JoinedGroups> {
         }
         if g.on.len() == g.keys.len() { out.push(g.clone()) }
     }
+    // Every fused grouping shares the same key expression and filters rows by the OR of their private
+    // WHEREs before computing keys, so fallible keys are safe when no hung join can drop outer rows.
+    let fallible_keys: bool = reg.hung.all(|h: Hung| -> bool { h.join.kind == .Left && !reg.all.any(|e: exec.Ex| -> bool { e.touches(h.plan.outputs()) }) })
     for i in 0..reg.hung.len() {
         let j: JoinInfo = reg.hung[i].join.clone()
         if j.kind != .Left || j.null_aware || j.nearest || j.lone || j.latest is .Some(_) { continue }
-        let .Some(g) = groups_of(r, reg.hung[i].plan) else { continue }
+        let .Some(g) = groups_of(r, reg.hung[i].plan, fallible_keys) else { continue }
         if j.on.len() != g.keys.len() { continue }
         let mine: Vec<u64> = reg.hung[i].plan.outputs()
         for (k, _) in g.keys {
@@ -123,10 +126,10 @@ priv fn same_for_all(classes: Vec<Vec<u64>>, e: exec.Ex) -> exec.Ex {
 }
 
 /// `p` as a grouping, if its filters can be asked of any row.
-priv fn groups_of(r: Runner, p: Plan) -> Option<JoinedGroups> {
+priv fn groups_of(r: Runner, p: Plan, fallible_keys: bool) -> Option<JoinedGroups> {
     match p {
         .Project { input, items } => {
-            let .Some(g) = groups_of(r, input) else { return .None }
+            let .Some(g) = groups_of(r, input, fallible_keys) else { return .None }
             if any_draw([e.clone() for (_, e) in items]) { return .None }
             let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([id for (id, _) in g.shown], [e.clone() for (_, e) in g.shown])
             g.shown = [(id, e.replace(from, to)) for (id, e) in items]
@@ -134,7 +137,7 @@ priv fn groups_of(r: Runner, p: Plan) -> Option<JoinedGroups> {
             .Some(move g)
         }
         .Filter { input, all } => {
-            let .Some(g) = groups_of(r, input) else { return .None }
+            let .Some(g) = groups_of(r, input, fallible_keys) else { return .None }
             if any_draw(all) || all.any(can_fail) { return .None }
             let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([id for (id, _) in g.shown], [e.clone() for (_, e) in g.shown])
             for e in all { g.having.push(e.replace(from, to)) }
@@ -147,8 +150,8 @@ priv fn groups_of(r: Runner, p: Plan) -> Option<JoinedGroups> {
             let .Some((from, to)) = rows_below(input, mut t) else { return .None }
             let keys: Vec<(u64, exec.Ex)> = [(id, e.replace(from, to)) for (id, e) in agg.keys]
             t.aggs = [exec.Agg { arg: [e.replace(from, to) for e in a.arg], filter: [e.replace(from, to) for e in a.filter], ..a.clone() } for a in agg.aggs]
-            if t.all.any(can_fail) || any_draw(t.all) || any_draw([e.clone() for (_, e) in keys]) { return .None }
-            if t.aggs.any(|a: exec.Agg| -> bool { a.filter.any(can_fail) || any_draw(a.filter) || any_draw(a.arg) }) { return .None }
+            if t.all.any(can_fail) || any_draw(t.all) || any_draw([e.clone() for (_, e) in keys]) || (!fallible_keys && keys.any(|x: (u64, exec.Ex)| -> bool { can_fail(x.1) })) { return .None }
+            if t.aggs.any(|a: exec.Agg| -> bool { a.filter.any(can_fail) || a.arg.any(can_fail) || any_draw(a.filter) || any_draw(a.arg) }) { return .None }
             // Rows that were chosen before, places in files and parts of variants belong to one scan.
             for (_, field, id) in t.cols { if field == PLACE || r.picked.contains(id) || r.columns[id].paths.len() > 0 { return .None } }
             let shown: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, e.typ)) for (id, e) in keys]
