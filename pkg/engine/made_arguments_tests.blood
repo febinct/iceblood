@@ -69,3 +69,18 @@ test "made arguments rewrite falls back when semantics or cardinality forbid it"
         assert std.text.join(told_in(d, "select min(x::varchar), max(x::varchar) from (values (interval '1 day'), (interval '24 hours')) t(x)")?, ";") == "1 day|24:00:00"
     }
 }
+
+test "cheap casts and concatenations keep the current plan above cached group counts" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        // 500 products x 180 days = 90,000 pairs (> 65,536) over 500,000 rows (~5.5 rows per pair, matching 5k x 365 over 10M rows).
+        told_in(d, "copy (select (hash(i * 7) % 500)::int product_id, date '2024-01-01' + (hash(i * 17) % 180)::int d, (hash(i * 13) % 100000)::int amount from range(500000) t(i)) to '$d/wide.parquet'")?
+        assert !made_arg_fired(d, "select product_id, max(d::varchar), count(*), sum(amount), min(amount) from '$d/wide.parquet' group by 1")?
+        assert !made_arg_fired(d, "select product_id, max(d::varchar) from '$d/wide.parquet' group by 1")?
+        assert !made_arg_fired(d, "select product_id, max(concat(product_id, '-', d)) from '$d/wide.parquet' group by 1")?
+        // Out-of-cache heavy call with only ~5.5 rows per first group (< 16) also keeps the current plan.
+        assert !made_arg_fired(d, "select product_id, max(md5(d::varchar)) from '$d/wide.parquet' group by 1")?
+        // Without GROUP BY, d alone has 180 values (<= 65,536, ~2,777 rows/group), so the rewrite still applies.
+        assert made_arg_fired(d, "select max(d::varchar), min(d::varchar) from '$d/wide.parquet'")?
+    }
+}
