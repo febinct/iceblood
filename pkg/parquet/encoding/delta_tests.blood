@@ -334,12 +334,13 @@ test "streamed delta pages work across batches on lent pages, V2 nulls, decimal 
         let row_i: u64 = 1234 + i
         if row_i % 3 == 0 { assert !bitset_test(valid, i) && out[i] == 0 } else { assert bitset_test(valid, i) && out[i] == (row_i * 13).to_i64() - 500 }
     }
-    // 3. Decimal digit verification on a streamed delta page when verify != Never.
+    // 3. Decimal digit verification on a streamed delta page happens per batch, not ahead of read rows.
     let bad_dec: Vec<Option<i64>> = [.Some(if i == 1500 { 1000 } else { (i % 900).to_i64() }) for i in 0..2000u64]
     let (dec_bytes, _) = make_delta_page(bad_dec, false, true, .Uncompressed)
     let spec_dec = ChunkSpec { name: "d", codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 2000, digits: 3 }
     let cur_dec: ColumnCursor = cursor_open(dec_bytes, spec_dec, 0, dec_bytes.len())?
-    assert (try cursor_read_i64(mut cur_dec, Source { bytes: dec_bytes, verify: .Always, kept: none }, 10, mut out, mut valid)).err() == .Some(.TooManyDigits { column: "d", digits: 3 })
+    let _ = cursor_read_i64(mut cur_dec, Source { bytes: dec_bytes, verify: .Always, kept: none }, 10, mut out, mut valid)?
+    assert (try cursor_read_i64(mut cur_dec, Source { bytes: dec_bytes, verify: .Always, kept: none }, 1990, mut out, mut valid)).err() == .Some(.TooManyDigits { column: "d", digits: 3 })
     // 4. Unit conversions on streamed delta pages: Scale (including 128-bit overflow into cursor_high), Times, UnsignLong.
     let big_dec: Vec<Option<i64>> = [.Some(if i == 5 { 1_000_000_000_000_000 } else { i.to_i64() }) for i in 0..100u64]
     let (sc_bytes, _) = make_delta_page(big_dec, false, true, .Uncompressed)
@@ -365,4 +366,78 @@ test "streamed delta pages work across batches on lent pages, V2 nulls, decimal 
     let u_cur2: ColumnCursor = cursor_open(u64_bytes, spec_u64, 0, u64_bytes.len())?
     cursor_unpack_with(mut u_cur2, move up)
     assert u_cur2.sc.delta_vals.cap() >= 512
+}
+
+test "delta decimal digit checks fire once per decoded batch across types, nulls, skips, sparse/dense selection, Scale, and cursor_total" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    let valid: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    let bad_err: Error = .TooManyDigits { column: "d", digits: 3 }
+    for narrow in [false, true] {
+        for with_nulls in [false, true] {
+            let n: u64 = 2000
+            let xs: Vec<Option<i64>> = [
+                if i == 1500 { .Some(-1000) }
+                else if with_nulls && i % 4 == 0 { .None }
+                else { .Some((i % 900).to_i64() - 450) }
+                for i in 0..n
+            ]
+            let (bytes, _) = make_delta_page(xs, narrow, true, .Zstd)
+            let spec = ChunkSpec { name: "d", codec: .Zstd, phys_type: if narrow { .Int32 } else { .Int64 }, optional: with_nulls, rows: n, digits: 3 }
+            let src_v = Source { bytes: bytes, verify: .Always, kept: none }
+            let src_n = Source { bytes: bytes, verify: .Never, kept: none }
+            // Verify off: succeeds even when reading the overflowing value.
+            let c0: ColumnCursor = cursor_open(bytes, spec, 0, bytes.len())?
+            let _ = cursor_read_i64(mut c0, src_n, n, mut out, mut valid)?
+            assert out[1500] == -1000
+            // Reading past row 1500 fails TooManyDigits.
+            let c1: ColumnCursor = cursor_open(bytes, spec, 0, bytes.len())?
+            assert (try cursor_read_i64(mut c1, src_v, n, mut out, mut valid)).err() == .Some(bad_err.clone())
+            // Reading before row 1500 (LIMIT) succeeds; reading row 1500 after skip fails; skipping past row 1500 succeeds.
+            let c2: ColumnCursor = cursor_open(bytes, spec, 0, bytes.len())?
+            let _ = cursor_read_i64(mut c2, src_v, 100, mut out, mut valid)?
+            cursor_skip(mut c2, src_v, 1400)?
+            assert (try cursor_read_i64(mut c2, src_v, 1, mut out, mut valid)).err() == .Some(bad_err.clone())
+            let c3: ColumnCursor = cursor_open(bytes, spec, 0, bytes.len())?
+            cursor_skip(mut c3, src_v, 1501)?
+            let _ = cursor_read_i64(mut c3, src_v, n - 1501, mut out, mut valid)?
+            // Sparse selection (pick_delta when !with_nulls) without row 1500 succeeds; with row 1500 fails.
+            let sel_sparse: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+            bitset_set(mut sel_sparse, 10)
+            bitset_set(mut sel_sparse, 1499)
+            bitset_set(mut sel_sparse, 1501)
+            let c4: ColumnCursor = cursor_open(bytes, spec, 0, bytes.len())?
+            let _ = cursor_read_some_i64(mut c4, src_v, n, mut out, mut valid, sel_sparse)?
+            bitset_set(mut sel_sparse, 1500)
+            let c5: ColumnCursor = cursor_open(bytes, spec, 0, bytes.len())?
+            assert (try cursor_read_some_i64(mut c5, src_v, n, mut out, mut valid, sel_sparse)).err() == .Some(bad_err.clone())
+            // Dense selection (> 25%, bypassing pick_delta) without row 1500 ALSO succeeds; with row 1500 fails.
+            let sel_dense: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, std.u64.MAX)
+            bitset_clear(mut sel_dense, 1500)
+            let c6: ColumnCursor = cursor_open(bytes, spec, 0, bytes.len())?
+            let _ = cursor_read_some_i64(mut c6, src_v, n, mut out, mut valid, sel_dense)?
+            bitset_set(mut sel_dense, 1500)
+            let c7: ColumnCursor = cursor_open(bytes, spec, 0, bytes.len())?
+            assert (try cursor_read_some_i64(mut c7, src_v, n, mut out, mut valid, sel_dense)).err() == .Some(bad_err.clone())
+            // Sum without materializing (cursor_total) fails TooManyDigits under verify and succeeds past skip.
+            let c8: ColumnCursor = cursor_open(bytes, spec, 0, bytes.len())?
+            assert (try cursor_total(mut c8, src_v, n)).err() == .Some(bad_err.clone())
+            let c9: ColumnCursor = cursor_open(bytes, spec, 0, bytes.len())?
+            cursor_skip(mut c9, src_v, 1501)?
+            let _ = cursor_total(mut c9, src_v, n - 1501)?
+        }
+    }
+    // Scale checks pre-scale digits: value 999 with digits=3 scaled by 100 (99900) must PASS; 1000 must FAIL.
+    let ok_sc: Vec<Option<i64>> = [.Some(999) for _ in 0..64u64]
+    let (ok_bytes, _) = make_delta_page(ok_sc, false, true, .Uncompressed)
+    let spec_ok_sc = ChunkSpec { name: "d", codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 64, digits: 3, unit: .Digits(2), want: .Digits(4) }
+    let c_ok: ColumnCursor = cursor_open(ok_bytes, spec_ok_sc, 0, ok_bytes.len())?
+    let _ = cursor_read_i64(mut c_ok, Source { bytes: ok_bytes, verify: .Always, kept: none }, 64, mut out, mut valid)?
+    assert out[0] == 99_900
+    let bad_sc: Vec<Option<i64>> = [.Some(if i == 5 { 1000 } else { 999 }) for i in 0..64u64]
+    let (bad_sc_bytes, _) = make_delta_page(bad_sc, false, true, .Uncompressed)
+    let spec_bad_sc = ChunkSpec { name: "d", codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 64, digits: 3, unit: .Digits(2), want: .Digits(4) }
+    let c_bad: ColumnCursor = cursor_open(bad_sc_bytes, spec_bad_sc, 0, bad_sc_bytes.len())?
+    assert (try cursor_read_i64(mut c_bad, Source { bytes: bad_sc_bytes, verify: .Always, kept: none }, 64, mut out, mut valid)).err() == .Some(bad_err)
 }
