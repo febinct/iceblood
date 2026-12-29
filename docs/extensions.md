@@ -584,6 +584,23 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   The registry is separate for each local database and expires at session close.
   Materialized scenarios, declared keys, foreign bases, named scenario reads,
   merges and diffs are unsupported.
+- With `duck_schema`, use `duck_schema_version()` to list histories or pass a table
+  name to look up one history. The `catalog_name` and `schema_name` options select
+  the namespace. Iceblood reads `_duck_schema.table_versions` in the caller's
+  transaction. A staged migration is visible until rollback. The package's separate
+  connection in DuckDB sees only committed versions. This support covers inspection.
+- With `delta_export`, use `delta_export()` to inspect the export summary for empty
+  DuckLake tables. Put the metadata tables in the default database or attach one
+  metadata catalog named `__ducklake_metadata_<name>`. Use `tables` and `schemas`
+  to select tables before export planning. A SQL `WHERE` filters the result afterward.
+  Iceblood refuses requests that require exporting data files, updating an existing
+  Delta log, cleaning up dropped tables or accessing remote storage. It writes no files.
+- The standalone DuckDB 2.0.1 `duckpgq` package at `7e300af593` supports
+  `create_csr_vertex`, `get_csr_v`, `csr_get_w_type` and `delete_csr`. Use a
+  constant integer graph ID. Vertex arrays stay in the session until deletion.
+  A scan prevents changes to the same array until it closes. The worker limits
+  vertex storage to 1 GiB across 65,535 arrays. Persisted property graphs, edge
+  construction and graph traversal remain unsupported.
 - Each worker tracks its loaded package, connections, function catalog and object cache.
   Each client gets its own settings, random generator and read-only catalog transaction.
   Extensions can look up schemas, tables, views and column types in the current Iceblood

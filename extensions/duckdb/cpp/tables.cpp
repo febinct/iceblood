@@ -3,6 +3,7 @@
 #include "profiling.hpp"
 #include "aliases.hpp"
 #include "context.hpp"
+#include "duckpgq.hpp"
 #include "config_services.hpp"
 #include "registration.hpp"
 #include "storage.hpp"
@@ -251,6 +252,7 @@ struct Cursor {
             if (!bound.callbacks.scan || bound.callbacks.in_out || bound.callbacks.in_out_final)
                 throw std::runtime_error("unsupported storage table scan");
         } else {
+            if (execute && pgq_vertex_function(fn)) attach_pgq_vertices(context, fn, call);
             bind_function(fn, call, execute, projection, depth);
             if (delegated || replacement.rows.schema.count) return;
         }

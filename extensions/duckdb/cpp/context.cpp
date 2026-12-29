@@ -439,6 +439,17 @@ Context::~Context() = default;
 void *Context::client() { return impl->client.get(); }
 void *Context::execution() { return &impl->execution; }
 
+void Context::register_state(const std::string &key, std::shared_ptr<void> state) {
+    auto &m = connection_module(at<Shared>(client(), 16).get());
+    auto &r = m.version == "v2.0.0" ? *at<Client<ClientPrefix>>(client()).registry
+                                    : *at<Client<InternalClient>>(client()).registry;
+    std::lock_guard<std::mutex> guard(r.lock);
+    if (!state || !r.states.emplace(key, std::move(state)).second)
+        throw std::runtime_error("invalid or duplicate client state: " + key);
+    std::atomic_store(&r.snapshot, Shared{});
+    r.populated.store(true, std::memory_order_release);
+}
+
 struct Expression::Impl {
     std::unique_ptr<Node> expr;
     CallData *call;

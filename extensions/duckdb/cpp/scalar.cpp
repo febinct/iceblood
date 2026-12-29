@@ -1,4 +1,5 @@
 #include "scalar.hpp"
+#include "duckpgq.hpp"
 #include "aliases.hpp"
 #include "catalog.hpp"
 #include "constants.hpp"
@@ -529,6 +530,7 @@ void invoke(ib_call &call, bool describe) {
     }
     if (!replacement && !scalar.execute) throw std::runtime_error("missing scalar execution callback");
     if (describe) return describe_result(call, result);
+    if (pgq_vertex_function(fn)) attach_pgq_vertices(expr, fn, call);
     if (dynamic) verify_result(module, call, result);
     Owned local;
     if (!replacement && scalar.init) {
@@ -657,6 +659,12 @@ void register_scalar(Module &module, Function &fn, const void *raw) {
         fn.desc.result = read_type(module, &declared);
     }
     fn.desc.flags |= IB_CONSTANT_ARGUMENTS;
+    if (pgq_vertex_function(fn)) {
+        // The package erases one constant ID and broadcasts the outcome.
+        // Memoize that result across worker batches of the same statement.
+        if (fn.name == "delete_csr") fn.desc.flags |= IB_STATEMENT_STABLE | IB_ORDERED;
+        else fn.desc.flags |= IB_VOLATILE;
+    }
     if (scalar.bind_expression || fn.has_optional()) fn.desc.flags |= IB_CALLED_ON_NULL;
     fn.desc.scalar = [](ib_call *call) { return guarded(call, [&] { invoke(*call, false); }); };
 }

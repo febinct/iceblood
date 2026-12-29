@@ -39,6 +39,7 @@ public:
     ~Context();
     void *client();
     void *execution();
+    void register_state(const std::string &key, std::shared_ptr<void> state);
 };
 
 // The callback owner constructs and destroys the bound function in place

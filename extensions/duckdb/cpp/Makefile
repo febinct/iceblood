@@ -5,7 +5,7 @@ OUT ?= $(ROOT)/target
 OBJ ?= $(OUT)/duckcpp-build
 CXXFLAGS ?= -O2 -Wall -Wextra
 FLAGS = $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fPIC -fvisibility=hidden -fno-strict-aliasing -I$(ROOT)/include -I.. -I. -I$(OBJ)
-BACKEND = $(addprefix $(OBJ)/,module.o loader.o catalog.o catalog_scan.o registration.o context.o types.o \
+BACKEND = $(addprefix $(OBJ)/,module.o loader.o catalog.o catalog_scan.o duckpgq.o registration.o context.o types.o \
     vectors.o scalar.o aggregates.o tables.o constants.o engine_services.o config_services.o client_services.o \
     filesystem.o file_io.o paths.o glob.o transactions.o loaded.o aliases.o connection.o casts.o http.o parser.o resources.o settings.o csv.o \
     hooks.o profiling.o logging.o secrets.o macros.o storage.o planning.o operator.o window.o opaque.o syntax.o variant.o copy.o copy_rewrite.o copy_lake.o pragma.o replacement.o custom_cast.o)

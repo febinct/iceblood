@@ -1,0 +1,134 @@
+/// duck_schema's version functions bind in the package. Its executor opens
+/// a private connection to read _duck_schema.table_versions. Use the caller's
+/// pinned Iceberg relation for that read and keep the aggregates in the plan.
+namespace engine
+
+priv fn duck_schema_inspection(fs: Vec<extension.Function>, name: str) -> bool {
+    if !same_name(name, "duck_schema_version") { return false }
+    let single = false
+    let list = false
+    for f in fs {
+        if !same_name(f.name, name) || !f.sql_function() || !f.is_table() { continue }
+        let n = f.positional
+        if f.extension_name != "duck_schema" || !f.dynamic() || n > 1 || f.args.len() != n + 2 || f.names.len() != n + 2
+            || f.flags & (extension.VARIADIC | extension.TABLE_INPUT_MASK) != 0 || f.optional != (3u64 << n)
+            || !f.args.all(|k: u64| -> bool { k == 4 }) { return false }
+        if !((f.names[n] == "catalog_name" && f.names[n + 1] == "schema_name") ||
+            (f.names[n] == "schema_name" && f.names[n + 1] == "catalog_name")) { return false }
+        if n == 1 { single = true } else { list = true }
+    }
+    single && list
+}
+
+priv fn duck_schema_columns() -> Vec<(str, str)> {
+    [("target_catalog", "varchar"), ("target_schema", "varchar"), ("target_table", "varchar"),
+        ("current_version", "bigint"), ("latest_stored_version", "bigint"), ("table_definition", "varchar"),
+        ("description", "varchar"), ("applied_at", "timestamp")]
+}
+
+/// Do not silently supply a different result shape to a newer package.
+priv fn check_duck_schema_result(schema: extension.TableSchema, at: u64) fails { exec.Error } {
+    let fields: Vec<extension.Field> = []
+    for (name, typ) in duck_schema_columns() {
+        let kind: u64 = match typ { "bigint" => 2, "timestamp" => 16, _ => 4 }
+        fields.push(extension.Field { name: name.clone(), kind })
+    }
+    if fields != schema.fields { fail at_error(at, "unsupported duck_schema_version result schema") }
+}
+
+priv struct SchemaVersionRequest {
+    priv database: str,
+    priv schema: Option<str> = .None,
+    priv table: Option<str> = .None,
+}
+
+priv fn version_argument(mut b: Binder, key: str, e: sql.Expr, at: u64) -> Option<str> fails { exec.Error } {
+    // Bind as a SQL expression. File-reader options treat a bare name
+    // (including current_date) as literal text.
+    let x = bind_expr(mut b, e)?
+    if b.params.len() > 0 || b.pending.len() > 0 || !cache_expression(x) || x.draws() { fail at_error(at, "$key requires constant text") }
+    let v = exec.constant(cast(x, .Text)?)?
+    if v.op == .Null { return .None }
+    if v.s.trim().len() == 0 { fail at_error(at, "$key cannot be empty") }
+    if key == "catalog_name" { .Some(v.s.clone()) } else { .Some(std.text.ascii_lower_str(v.s)) }
+}
+
+priv fn version_request(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>, lake: Lake) -> SchemaVersionRequest needs { objstore.Host } fails { exec.Error } {
+    if args.len() > 1 { fail at_error(at, "duck_schema_version takes at most one positional argument") }
+    let b = new_binder([], known, lake.now())
+    let req = SchemaVersionRequest { database: lake.database() }
+    if args.len() == 1 {
+        req.table = version_argument(mut b, "table_name", args[0], at)?
+        if req.table is .None { fail at_error(at, "table_name cannot be NULL") }
+        req.schema = .Some("main")
+    }
+    let seen: Vec<str> = []
+    for (key, value) in named {
+        let option = std.text.lower(key)
+        if seen.contains(option) { fail at_error(at, "duplicate argument $key to duck_schema_version") }
+        if option == "schema_name" {
+            req.schema = version_argument(mut b, option, value, at)?
+            if req.table is .Some(_) && req.schema is .None { fail at_error(at, "schema_name cannot be NULL") }
+        } else if option == "catalog_name" {
+            if version_argument(mut b, option, value, at)? is .Some(db) {
+                let found = only_like(lake.databases(), db) ?? fail at_error(at, "Catalog '$db' does not exist")
+                req.database = move found
+            }
+        } else { fail at_error(at, "unknown argument $key to duck_schema_version") }
+        seen.push(move option)
+    }
+    move req
+}
+
+priv fn missing_versions(req: SchemaVersionRequest) -> sql.Query {
+    let rows: Vec<Vec<sql.Expr>> = []
+    if req.table is .Some(table) {
+        rows.push([word(req.database), maybe_word(req.schema), word(table), number_of(0), number_of(0), .Null, .Null, .Null])
+    }
+    typed_values_query(duck_schema_columns(), move rows)
+}
+
+/// A single aggregate without GROUP BY also yields the zero version for a
+/// missing target. FIRST retains a NULL in the current row instead of
+/// borrowing a definition or comment from an older applied version.
+priv fn version_summary(req: SchemaVersionRequest, path: Vec<str>) -> sql.Query fails { Error } {
+    let expressions: Vec<str> = ["${sql_text(req.database)} as target_catalog"]
+    let filters: Vec<str> = []
+    let grouped = ""
+    if req.schema is .Some(s) { filters.push("target_schema = ${sql_text(s)}") }
+    if req.table is .Some(t) {
+        let schema = req.schema.clone() ?? fail said("missing target schema")
+        expressions.push("${sql_text(schema)} as target_schema")
+        expressions.push("${sql_text(t)} as target_table")
+        filters.push("target_table = ${sql_text(t)}")
+    } else {
+        expressions.push("target_schema::varchar as target_schema")
+        expressions.push("target_table::varchar as target_table")
+        grouped = " group by target_schema, target_table order by target_schema asc, target_table asc"
+    }
+    expressions.push("coalesce(max(version) filter (where status = 'APPLIED'), 0)::bigint as current_version")
+    expressions.push("coalesce(max(version), 0)::bigint as latest_stored_version")
+    let columns = duck_schema_columns()
+    for (col, typ) in columns[5..] {
+        expressions.push("first($col order by version desc nulls last) filter (where status = 'APPLIED' and version is not null)::$typ as $col")
+    }
+    let condition = if filters.len() == 0 { "" } else { " where ${std.text.join(filters, " and ")}" }
+    let query = "select ${std.text.join(expressions, ", ")} from ${name_text(path)}$condition$grouped"
+    sql.parse(query) catch { sql.SyntaxError { at, what } => fail syntax_error(query, at, what) }
+}
+
+priv fn duck_schema_query(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let req = version_request(args, named, at, known, lake) catch { e => fail located(text, e) }
+    if !lake.has_tables() { return missing_versions(req) }
+    let path: Vec<str> = [req.database.clone(), "_duck_schema", "table_versions"]
+    if !stays_inside(path) || lake.mounted(path) is .Some(_) { fail said("duck_schema_version requires a native catalog") }
+    check_trigger_source(path, lake)?
+    if !out.any(|t: TableInfo| -> bool { t.path == path }) {
+        let opened = open_extension_relation(path, mut lake, pool) catch { e => {
+            if says_missing(e) { return missing_versions(req) }
+            fail e
+        } }
+        out.append_move(move opened)
+    }
+    version_summary(req, path)?
+}

@@ -222,6 +222,8 @@ CASES = {
     ],
     "duckpgq": [
         ("select create_csr_vertex(7::integer, 3::bigint, 0::bigint, 1::bigint)", [[1]]),
+        ("select create_csr_vertex(11::integer, 4::bigint, i, i+5) from range(4) t(i); "
+         "select csrv from get_csr_v(11)", [[0], [0], [5], [6], [7], [8]]),
     ],
     "polyglot": [
         ("select polyglot_optimize('select 1+2 as n', 'duckdb')", [["SELECT 1 + 2 AS n"]]),
@@ -930,10 +932,13 @@ def run(args, path, folder):
             results["errors"].append(["expected rejection without nanoarrow", plain.returncode, plain.stderr[-1024:]])
             return results
         command[-1] = f"{args.bridge.resolve()}=adapter:{args.cpp.resolve()}={dependencies[0]};{path}"
+    # A catalog reader must be supplied by its package and must not
+    # silently consume a failed private query before returning rows.
+    catalog_reader = name in ("duck_schema", "delta_export", "duckpgq")
     controls = isolated_cases("control")
     for (sql, _), (plain_sql, _), rows in zip(cases, controls, expected, strict=True):
         try:
-            if name in C_CASES or name in EXTRA_CASES:
+            if catalog_reader or name in C_CASES or name in EXTRA_CASES:
                 for label, argv in control_commands.items():
                     control = subprocess.run([*argv, plain_sql], capture_output=True, text=True, timeout=30, env=env)
                     if control.returncode <= 0:
@@ -947,6 +952,9 @@ def run(args, path, folder):
                 results["errors"].append([sql, p.returncode, p.stderr[-1024:]])
                 if p.returncode < 0 or "extension initialization failed" in p.stderr:
                     break
+                continue
+            if catalog_reader and "private DuckDB query execution is unsupported" in p.stderr:
+                results["errors"].append([sql, "attempted private SQL"])
                 continue
             actual = last_result(p.stdout)
             if json.dumps(actual) != json.dumps(rows):
