@@ -56,7 +56,7 @@ pub fn cursor_keep_passing(mut c: ColumnCursor, file: Source, n: u64, want: bool
             keep_codes(mut c, file, rows, at, want && !late, want, mut out, mut spare, sel)?
             if late { c.late = n }
         }
-        cursor_advance(mut c, rows)
+        cursor_advance_page(mut c, file, rows)?
         at += rows
     }
     sel_and(mut sel[0..BATCH_WORDS], spare)
@@ -105,7 +105,7 @@ pub fn cursor_keep_texts(mut c: ColumnCursor, file: Source, n: u64, want: bool, 
                 if want && rows == n && c.all_valid { c.late = n } else if want { number_kept(c, rows, at, spare, mut out) }
             }
         }
-        cursor_advance(mut c, rows)
+        cursor_advance_page(mut c, file, rows)?
         at += rows
     }
     sel_and(mut sel[0..BATCH_WORDS], spare)
@@ -190,9 +190,39 @@ priv fn keep_codes(mut c: ColumnCursor, file: Source, rows: u64, at: u64, want: 
     let hits: [u64; 65] = [0; 65]
     let passes: [u8] = c.passes[0..c.dict_len]
     if !need_codes && c.dict_len <= 64 && c.rle.bw <= 6 {
-        rle_passing_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, passes, mut hits[0..65])?
+        if c.zstd.active {
+            ensure_rle_fast(mut c, file, nn)?
+            let saved: RleState = c.rle
+            if (try rle_passing_bits(c.sc.page_buf[0..c.val_end], mut c.rle, nn, passes, mut hits[0..65])) is .Err(e) {
+                if c.zstd.active && (e == .InvalidRle || e == .Truncated) {
+                    c.rle = saved
+                    for w in 0..65 { hits[w] = 0 }
+                    ensure_rle_exact(mut c, file, nn)?
+                    rle_passing_bits(c.sc.page_buf[0..c.val_end], mut c.rle, nn, passes, mut hits[0..65])?
+                } else {
+                    fail e
+                }
+            }
+        } else {
+            rle_passing_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, passes, mut hits[0..65])?
+        }
     } else if !need_codes && c.rle.bw <= 16 {
-        rle_passing_wide_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, c.passes, c.dict_len, mut hits[0..65])?
+        if c.zstd.active {
+            ensure_rle_fast(mut c, file, nn)?
+            let saved: RleState = c.rle
+            if (try rle_passing_wide_bits(c.sc.page_buf[0..c.val_end], mut c.rle, nn, c.passes, c.dict_len, mut hits[0..65])) is .Err(e) {
+                if c.zstd.active && (e == .InvalidRle || e == .Truncated) {
+                    c.rle = saved
+                    for w in 0..65 { hits[w] = 0 }
+                    ensure_rle_exact(mut c, file, nn)?
+                    rle_passing_wide_bits(c.sc.page_buf[0..c.val_end], mut c.rle, nn, c.passes, c.dict_len, mut hits[0..65])?
+                } else {
+                    fail e
+                }
+            }
+        } else {
+            rle_passing_wide_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, c.passes, c.dict_len, mut hits[0..65])?
+        }
     } else {
         cursor_codes(mut c, file, nn)?
         passing_bits(c.codes[0..nn], passes, mut hits[0..65])

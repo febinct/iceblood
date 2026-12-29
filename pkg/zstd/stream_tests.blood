@@ -1,0 +1,363 @@
+/// Tests for [[decompress_into]], [[raw_span]], and incremental [[Stream]] decoding.
+namespace zstd
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+priv fn push_block_header(mut out: Vec<u8>, last: bool, kind: u64, size: u64) {
+    let w: u64 = (size << 3) | ((kind & 3) << 1) | (if last { 1 } else { 0 })
+    out.push((w & 0xff).to_u8())
+    out.push(((w >> 8) & 0xff).to_u8())
+    out.push(((w >> 16) & 0xff).to_u8())
+}
+
+/// Writes a standard RFC 8878 frame header with 4-byte FCS (known content size).
+/// When `win_byte` is `.Some(wd)`, writes a non-single-segment frame with that window descriptor.
+priv fn push_frame_header(mut out: Vec<u8>, content_size: u64, win_byte: Option<u8>, has_ck: bool, dict_id: u32) {
+    push_u32_le(mut out, FRAME_MAGIC)
+    let single: u8 = if win_byte is .None { 0x20u8 } else { 0u8 }
+    let ck: u8 = if has_ck { 0x04u8 } else { 0u8 }
+    let did: u8 = if dict_id != 0 { 0x03u8 } else { 0u8 }
+    // FCS_Flag = 2 (4-byte FCS) -> bits 7..6 = 0x80.
+    out.push(0x80u8 | single | ck | did)
+    if win_byte is .Some(wd) { out.push(wd) }
+    if dict_id != 0 { push_u32_le(mut out, dict_id.to_u64()) }
+    push_u32_le(mut out, content_size)
+}
+
+/// Extracts the compressed block body (kind == 2) from a single-block `std.compress.zstd` frame,
+/// or fails if the compressor chose another block kind.
+priv fn compressed_block_body(plain: [u8]) -> Vec<u8> {
+    let frame: Vec<u8> = std.compress.zstd.compress(plain)
+    let at: u64 = 4
+    let _ = parse_frame_header_raw(frame, mut at) catch { _ => return [] }
+    let word: u64 = take(frame, mut at, 3) catch { _ => return [] }
+    let kind: u64 = (word >> 1) & 3
+    let size: u64 = word >> 3
+    if kind != 2 || at + size > frame.len() { return [] }
+    frame[at..at + size].to_vec()
+}
+
+priv fn make_noise(n: u64, seed_in: u64) -> Vec<u8> {
+    let seed: u64 = seed_in
+    let out: Vec<u8> = []
+    out.reserve_u8(n)
+    for _ in 0..n {
+        seed = step_of(mut seed)
+        out.push((seed >> 24 & 0xff).to_u8())
+    }
+    out
+}
+
+priv fn make_compressible(n: u64) -> Vec<u8> {
+    let pat: [u8] = std.bytes.of_str("alpha-beta-gamma-delta-0123456789-")
+    let out: Vec<u8> = []
+    out.reserve_u8(n)
+    for i in 0..n { out.push(pat[i % pat.len()]) }
+    out
+}
+
+/// Verifies [[Stream.step]] matches [[decompress]] byte-for-byte after every block and at completion.
+priv fn check_stream_matches(frame: [u8], expected: u64, mut room: Room, mut out: Vec<u8>) fails { Error } {
+    let want: Vec<u8> = Vec.filled<u8>(expected, 0xcc)
+    let got_whole: u64 = decompress(frame, mut room, mut want.slice_mut(0, expected))?
+    assert got_whole == expected
+
+    assert Stream.can_open(frame, expected)
+    let .Some(s) = Stream.open(frame, expected, mut room, mut out) else { assert false; return }
+    let prev: u64 = 0
+    let steps: u64 = 0
+    while s.active {
+        let stepped: bool = s.step(frame, mut room, mut out)?
+        assert stepped
+        assert s.pos() >= prev && s.pos() <= expected
+        assert out[0..s.pos()] == want[0..s.pos()]
+        prev = s.pos()
+        steps += 1
+    }
+    assert steps > 0
+    assert s.pos() == expected
+    assert out.len() == expected
+    assert out[0..expected] == want[0..expected]
+    // Calling step on a finished stream returns false cleanly.
+    let again: bool = s.step(frame, mut room, mut out)?
+    assert !again
+}
+
+test "stream unpacks raw, rle, compressed and mixed multi-block frames" {
+    let room = Room.new()
+    let out: Vec<u8> = []
+
+    // 1. Multi-block raw frame (>256 KiB = 3 raw blocks).
+    let raw_data: Vec<u8> = make_noise(300_000, 0x1111_2222_3333_4444)
+    let raw_frame: Vec<u8> = []
+    push_frame_header(mut raw_frame, raw_data.len(), .None, false, 0)
+    push_block_header(mut raw_frame, false, 0, 131_072)
+    raw_frame.push_bytes(raw_data[0..131_072])
+    push_block_header(mut raw_frame, false, 0, 131_072)
+    raw_frame.push_bytes(raw_data[131_072..262_144])
+    push_block_header(mut raw_frame, true, 0, raw_data.len() - 262_144)
+    raw_frame.push_bytes(raw_data[262_144..raw_data.len()])
+    check_stream_matches(raw_frame, raw_data.len(), mut room, mut out)?
+
+    // 2. Multi-block RLE frame.
+    let rle_frame: Vec<u8> = []
+    push_frame_header(mut rle_frame, 150_000, .None, false, 0)
+    push_block_header(mut rle_frame, false, 1, 100_000)
+    rle_frame.push(0x41u8)
+    push_block_header(mut rle_frame, true, 1, 50_000)
+    rle_frame.push(0x5au8)
+    check_stream_matches(rle_frame, 150_000, mut room, mut out)?
+
+    // 3. Multi-block compressed frame (>128 KiB, two compressed blocks with no checksum).
+    let comp_half: Vec<u8> = make_compressible(100_000)
+    let comp_body: Vec<u8> = compressed_block_body(comp_half)
+    assert comp_body.len() > 0
+    let comp_frame: Vec<u8> = []
+    push_frame_header(mut comp_frame, comp_half.len() * 2, .None, false, 0)
+    push_block_header(mut comp_frame, false, 2, comp_body.len())
+    comp_frame.push_bytes(comp_body)
+    push_block_header(mut comp_frame, true, 2, comp_body.len())
+    comp_frame.push_bytes(comp_body)
+    check_stream_matches(comp_frame, comp_half.len() * 2, mut room, mut out)?
+
+    // Checksummed frames are rejected by Stream.can_open and handled by decompress_into.
+    let std_frame: Vec<u8> = std.compress.zstd.compress(comp_half)
+    if !Stream.can_open(std_frame, comp_half.len()) {
+        assert Stream.open(std_frame, comp_half.len(), mut room, mut out) is .None
+        assert decompress_into(std_frame, comp_half.len(), mut room, mut out)? == comp_half.len()
+        assert out == comp_half
+    } else {
+        check_stream_matches(std_frame, comp_half.len(), mut room, mut out)?
+    }
+
+    // 4. Mixed frame: raw -> RLE -> compressed -> raw -> compressed, reusing `out`.
+    let c1: Vec<u8> = make_compressible(4_000)
+    let c1_body: Vec<u8> = compressed_block_body(c1)
+    assert c1_body.len() > 0
+    let c2: Vec<u8> = make_compressible(6_000)
+    let c2_body: Vec<u8> = compressed_block_body(c2)
+    assert c2_body.len() > 0
+    let r1: Vec<u8> = make_noise(5_000, 0xabcdef1234567891)
+    let r2: Vec<u8> = make_noise(7_000, 0x987654321fedcba1)
+    let mixed_len: u64 = r1.len() + 3_000 + c1.len() + r2.len() + c2.len()
+    let mixed: Vec<u8> = []
+    push_frame_header(mut mixed, mixed_len, .None, false, 0)
+    push_block_header(mut mixed, false, 0, r1.len())
+    mixed.push_bytes(r1)
+    push_block_header(mut mixed, false, 1, 3_000)
+    mixed.push(0x77u8)
+    push_block_header(mut mixed, false, 2, c1_body.len())
+    mixed.push_bytes(c1_body)
+    push_block_header(mut mixed, false, 0, r2.len())
+    mixed.push_bytes(r2)
+    push_block_header(mut mixed, true, 2, c2_body.len())
+    mixed.push_bytes(c2_body)
+    check_stream_matches(mixed, mixed_len, mut room, mut out)?
+
+    // 5. Incremental advance_to stops without unpacking trailing blocks.
+    let .Some(s) = Stream.open(raw_frame, raw_data.len(), mut room, mut out) else { assert false; return }
+    s.advance_to(raw_frame, 100, mut room, mut out)?
+    assert s.active && s.pos() == 131_072
+    assert out[0..131_072] == raw_data[0..131_072]
+    s.advance_to(raw_frame, 200_000, mut room, mut out)?
+    assert s.active && s.pos() == 262_144
+    s.finish(raw_frame, mut room, mut out)?
+    assert !s.active && s.pos() == raw_data.len()
+    assert out[0..raw_data.len()] == raw_data
+}
+
+test "stream handles frames whose window is smaller than content size" {
+    let room = Room.new()
+    let out: Vec<u8> = []
+    // Window_Descriptor = 0x30 -> exponent = 6, mantissa = 0 -> window = 1 << (10 + 6) = 65_536 B,
+    // strictly smaller than the 180_000 B content size (so block_limit = 65_536 B).
+    let c_plain: Vec<u8> = make_compressible(32_000)
+    let c_body: Vec<u8> = compressed_block_body(c_plain)
+    assert c_body.len() > 0
+    let r1: Vec<u8> = make_noise(60_000, 0x55aa_1234_5678_9ab1)
+    let r2: Vec<u8> = make_noise(58_000, 0x77cc_fedc_ba98_7651)
+    let total: u64 = r1.len() + 30_000 + c_plain.len() + r2.len()
+    let frame: Vec<u8> = []
+    push_frame_header(mut frame, total, .Some(0x30u8), false, 0)
+    push_block_header(mut frame, false, 0, r1.len())
+    frame.push_bytes(r1)
+    push_block_header(mut frame, false, 1, 30_000)
+    frame.push(0x2au8)
+    push_block_header(mut frame, false, 2, c_body.len())
+    frame.push_bytes(c_body)
+    push_block_header(mut frame, true, 0, r2.len())
+    frame.push_bytes(r2)
+    check_stream_matches(frame, total, mut room, mut out)?
+
+    // Eligible libzstd vectors from FRAMES also agree with decompress when opened by Stream.
+    let streamed: u64 = 0
+    for text in FRAMES {
+        let f: Vec<u8> = from_hex(text)
+        let n: u64 = std.compress.zstd.decompress(f, 1 << 20)?.len()
+        if Stream.can_open(f, n) {
+            check_stream_matches(f, n, mut room, mut out)?
+            streamed += 1
+        }
+    }
+    assert streamed > 0
+}
+
+test "every truncation and corrupt tail fails and clears out" {
+    let room = Room.new()
+    // Build a small multi-block frame (raw + RLE + compressed).
+    let c_plain: Vec<u8> = make_compressible(120)
+    let c_body: Vec<u8> = compressed_block_body(c_plain)
+    assert c_body.len() > 0
+    let r_plain: Vec<u8> = make_noise(40, 0xdead_beef_cafe_0001)
+    let total: u64 = r_plain.len() + 25 + c_plain.len()
+    let frame: Vec<u8> = []
+    push_frame_header(mut frame, total, .None, false, 0)
+    push_block_header(mut frame, false, 0, r_plain.len())
+    frame.push_bytes(r_plain)
+    push_block_header(mut frame, false, 1, 25)
+    frame.push(0x61u8)
+    push_block_header(mut frame, true, 2, c_body.len())
+    frame.push_bytes(c_body)
+
+    // Every single byte truncation 0..frame.len() must fail and leave `out` empty.
+    let out: Vec<u8> = Vec.filled<u8>(total + 32, 0xee)
+    for cut in 0..frame.len() {
+        let part: [u8] = frame[0..cut]
+        out = Vec.filled<u8>(total + 32, 0xee)
+        assert (try decompress_into(part, total, mut room, mut out)) is .Err(_)
+        assert out.len() == 0
+
+        out = Vec.filled<u8>(total + 32, 0xee)
+        if Stream.open(part, total, mut room, mut out) is .Some(s) {
+            assert (try s.finish(part, mut room, mut out)) is .Err(_)
+            assert !s.active && out.len() == 0
+        }
+    }
+
+    // Frame whose last block ends before declared content_size fails and clears `out`.
+    let short_frame: Vec<u8> = []
+    push_frame_header(mut short_frame, 100, .None, false, 0)
+    push_block_header(mut short_frame, true, 0, 50)
+    short_frame.push_bytes(make_noise(50, 0x12345))
+    out = Vec.filled<u8>(128, 0xee)
+    assert (try decompress_into(short_frame, 100, mut room, mut out)) is .Err(_)
+    assert out.len() == 0
+    out = Vec.filled<u8>(128, 0xee)
+    let .Some(ss) = Stream.open(short_frame, 100, mut room, mut out) else { assert false; return }
+    assert (try ss.finish(short_frame, mut room, mut out)) is .Err(_)
+    assert !ss.active && out.len() == 0
+
+    // Trailing garbage bytes after last block fail and clear `out`.
+    let trailing: Vec<u8> = frame.clone()
+    trailing.push(0xffu8)
+    out = Vec.filled<u8>(total + 32, 0xee)
+    assert (try decompress_into(trailing, total, mut room, mut out)) is .Err(_)
+    assert out.len() == 0
+    out = Vec.filled<u8>(total + 32, 0xee)
+    let .Some(ts) = Stream.open(trailing, total, mut room, mut out) else { assert false; return }
+    assert (try ts.finish(trailing, mut room, mut out)) is .Err(_)
+    assert !ts.active && out.len() == 0
+}
+
+test "raw_span lends only single-raw-block checksumless frames" {
+    let payload: Vec<u8> = make_noise(512, 0x7777_8888_9999_aaa1)
+
+    // Single-segment single raw block -> accepted.
+    let f1: Vec<u8> = []
+    push_frame_header(mut f1, payload.len(), .None, false, 0)
+    push_block_header(mut f1, true, 0, payload.len())
+    f1.push_bytes(payload)
+    let .Some((s1, e1)) = raw_span(f1, payload.len()) else { assert false; return }
+    assert f1[s1..e1] == payload
+
+    // Non-single-segment with valid window -> accepted.
+    let f2: Vec<u8> = []
+    push_frame_header(mut f2, payload.len(), .Some(0x30u8), false, 0)
+    push_block_header(mut f2, true, 0, payload.len())
+    f2.push_bytes(payload)
+    let .Some((s2, e2)) = raw_span(f2, payload.len()) else { assert false; return }
+    assert f2[s2..e2] == payload
+
+    // Empty 0-byte single raw block -> accepted.
+    let f0: Vec<u8> = []
+    push_frame_header(mut f0, 0, .None, false, 0)
+    push_block_header(mut f0, true, 0, 0)
+    let .Some((s0, e0)) = raw_span(f0, 0) else { assert false; return }
+    assert s0 == e0
+
+    // Reject: wrong expected size.
+    assert raw_span(f1, payload.len() + 1) is .None
+    assert raw_span(f1, payload.len() - 1) is .None
+
+    // Reject: trailing bytes.
+    let f_trail: Vec<u8> = f1.clone()
+    f_trail.push(0u8)
+    assert raw_span(f_trail, payload.len()) is .None
+
+    // Reject: truncated payload.
+    assert raw_span(f1[0..f1.len() - 1], payload.len()) is .None
+
+    // Reject: checksum flag set.
+    let f_ck: Vec<u8> = []
+    push_frame_header(mut f_ck, payload.len(), .None, true, 0)
+    push_block_header(mut f_ck, true, 0, payload.len())
+    f_ck.push_bytes(payload)
+    push_u32_le(mut f_ck, std.hash.xxh64(payload, 0) & 0xffff_ffff)
+    assert raw_span(f_ck, payload.len()) is .None
+
+    // Reject: dictionary id set.
+    let f_dict: Vec<u8> = []
+    push_frame_header(mut f_dict, payload.len(), .None, false, 42u32)
+    push_block_header(mut f_dict, true, 0, payload.len())
+    f_dict.push_bytes(payload)
+    assert raw_span(f_dict, payload.len()) is .None
+
+    // Reject: two raw blocks (first block has last == false).
+    let f_two: Vec<u8> = []
+    push_frame_header(mut f_two, payload.len(), .None, false, 0)
+    push_block_header(mut f_two, false, 0, 256)
+    f_two.push_bytes(payload[0..256])
+    push_block_header(mut f_two, true, 0, 256)
+    f_two.push_bytes(payload[256..512])
+    assert raw_span(f_two, payload.len()) is .None
+
+    // Reject: RLE block and compressed block.
+    let f_rle: Vec<u8> = []
+    push_frame_header(mut f_rle, 100, .None, false, 0)
+    push_block_header(mut f_rle, true, 1, 100)
+    f_rle.push(0x42u8)
+    assert raw_span(f_rle, 100) is .None
+
+    let comp: Vec<u8> = std.compress.zstd.compress(make_compressible(1_000))
+    assert raw_span(comp, 1_000) is .None
+}
+
+test "decompress_into reuses buffer across grow, shrink and errors" {
+    let room = Room.new()
+    let out: Vec<u8> = []
+
+    let small: Vec<u8> = make_noise(200, 0x1010_2020_3030_4041)
+    let f_small: Vec<u8> = std.compress.zstd.compress(small)
+    assert decompress_into(f_small, small.len(), mut room, mut out)? == small.len()
+    assert out == small
+
+    let big: Vec<u8> = make_compressible(180_000)
+    let f_big: Vec<u8> = std.compress.zstd.compress(big)
+    assert decompress_into(f_big, big.len(), mut room, mut out)? == big.len()
+    assert out == big
+
+    // Shrink back onto the larger buffer without leaving stale bytes.
+    assert decompress_into(f_small, small.len(), mut room, mut out)? == small.len()
+    assert out.len() == small.len() && out == small
+
+    // Error clears `out`, and the next valid frame still decodes cleanly.
+    assert (try decompress_into(f_big[0..f_big.len() - 5], big.len(), mut room, mut out)) is .Err(_)
+    assert out.len() == 0
+    assert decompress_into(f_big, big.len(), mut room, mut out)? == big.len()
+    assert out == big
+}
