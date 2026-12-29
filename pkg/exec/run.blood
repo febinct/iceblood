@@ -37,6 +37,8 @@ pub struct Work {
     priv start_evicts: u64,
     priv shared_held: Option<view std.sync.Atomic<u64>>,
     priv shared_evicts: Option<view std.sync.Atomic<u64>>,
+    /// Writes files flushed mid-batch during a long [[Spread]].
+    priv spill: Option<view SpillOut> = .None,
 }
 
 priv fn atomic_u64(a: std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) }
@@ -749,7 +751,24 @@ priv fn Context.read_all(cx: Context, move reads: Vec<Read>, mut lent: Vec<Vec<s
     for t in of { while goals.len() <= t { goals.push(new_goal()) } }
     let shared_limit: u64 = pool.data.shared_page_limit()
     let start_evicts: u64 = pool.data.shared_page_evicts()
-    let got: Result<Vec<scan.ScanResult<Crew>>, scan.ScanError> = try scan.run_all_mapped<Work, Crew>(move rels, mut specs, pool, opt, Work { cx: cx, halt: pool.halted(), tight: pool.tight(), goals: goals, of: of, outlet: outlet, sets: sets, yard: yard, shared_limit: shared_limit, start_evicts: start_evicts, shared_held: pool.data.shared_held_atomic(), shared_evicts: pool.data.shared_evicts_atomic() }, sinks, mut held_maps)
+    let wants_spill: bool = cx.disk.memory != std.u64.MAX && cx.progs.any(|p: Prog| -> bool { p.spreads.len() > 0 })
+    let spill_err: Option<str> = .None
+    let got: Result<Vec<scan.ScanResult<Crew>>, scan.ScanError> = if wants_spill {
+        let writers: u64 = std.num.clamp(cx.workers / 2, 1, 4)
+        let spill: SpillOut = SpillOut.new(writers)
+        let res: Result<Vec<scan.ScanResult<Crew>>, scan.ScanError> = scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..writers { tasks.push_linear(fork { spill.run() }) }
+            let ran: Result<Vec<scan.ScanResult<Crew>>, scan.ScanError> = try scan.run_all_mapped<Work, Crew>(move rels, mut specs, pool, opt, Work { cx: cx, halt: pool.halted(), tight: pool.tight(), goals: goals, of: of, outlet: outlet, sets: sets, yard: yard, shared_limit: shared_limit, start_evicts: start_evicts, shared_held: pool.data.shared_held_atomic(), shared_evicts: pool.data.shared_evicts_atomic(), spill: .Some(spill) }, sinks, mut held_maps)
+            std.sync.Channel.close(spill.ch)
+            tasks.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { std.tasks.Task.join_ok(move t) })
+            move ran
+        }
+        spill_err = SpillOut.finish(move spill)
+        move res
+    } else {
+        try scan.run_all_mapped<Work, Crew>(move rels, mut specs, pool, opt, Work { cx: cx, halt: pool.halted(), tight: pool.tight(), goals: goals, of: of, outlet: outlet, sets: sets, yard: yard, shared_limit: shared_limit, start_evicts: start_evicts, shared_held: pool.data.shared_held_atomic(), shared_evicts: pool.data.shared_evicts_atomic() }, sinks, mut held_maps)
+    }
     for g in move goals {
         let Goal { cutoff, top_keys, .. } = move g
         let _ = cutoff.into_inner()
@@ -757,7 +776,10 @@ priv fn Context.read_all(cx: Context, move reads: Vec<Read>, mut lent: Vec<Vec<s
     }
     for s in mut specs { lent.push(std.mem.replace<Vec<scan.Members>>(mut s.members, [])) }
     match move got {
-        .Ok(rs) => rs,
+        .Ok(rs) => {
+            if spill_err is .Some(why) { fail .Disk { what: why } }
+            rs
+        }
         .Err(e) => fail .Scan { error: move e },
     }
 }
@@ -851,6 +873,24 @@ priv fn Context.listed_in(cx: Context, branch: u64) -> u64 {
 
 /// Runs program `branch` over the first `n` rows of an in-memory source, but those that one of `but` marks.
 pub fn Context.run_table(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8>>, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet> = .None, move spare: Spare = Spare {}) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
+    if cx.disk.memory == std.u64.MAX || !cx.progs.any(|p: Prog| -> bool { p.spreads.len() > 0 }) {
+        return cx.run_table_with(n, branch, but, flags, sets, outlet, move spare, .None)
+    }
+    let writers: u64 = std.num.clamp(cx.workers / 2, 1, 4)
+    let spill: SpillOut = SpillOut.new(writers)
+    let ws: Vec<Worker> = scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..writers { tasks.push_linear(fork { spill.run() }) }
+        let out: Vec<Worker> = cx.run_table_with(n, branch, but, flags, sets, outlet, move spare, .Some(spill))
+        std.sync.Channel.close(spill.ch)
+        tasks.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { std.tasks.Task.join_ok(move t) })
+        move out
+    }
+    if SpillOut.finish(move spill) is .Some(why) && ws.len() > 0 { ws[0].stop(.Disk { what: why }) }
+    ws
+}
+
+priv fn Context.run_table_with(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8>>, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet>, move spare: Spare, spill: Option<view SpillOut>) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     // A few rows can each have many matches, so a small table is cut finer, for the workers to end together.
     let some: u64 = std.num.clamp(n / (cx.workers * 4) / ROWS_AT_ONCE * ROWS_AT_ONCE, ROWS_AT_ONCE, MORSEL)
@@ -864,10 +904,10 @@ pub fn Context.run_table(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8>>, fl
     if workers <= 1 {
         let w: Worker = Worker.new(cx, branch, move spare)
         w.share = whole
-        w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, 0, n, outlet)
+        w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, 0, n, outlet, spill)
         w.end_stretches(cx, outlet, passed, 0, 1)
         passed.close()
-        let all: Vec<Worker> = cx.run_heavy([move w], branch, but, flags, sets, outlet)
+        let all: Vec<Worker> = cx.run_heavy([move w], branch, but, flags, sets, outlet, spill)
         cx.end_line(outlet, branch, mut all)
         return all
     }
@@ -878,20 +918,20 @@ pub fn Context.run_table(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8>>, fl
             let first: u64 = next.fetch_add(passed.step, .Relaxed)
             if first * some >= n { break }
             w.stretch = first
-            w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, first * some, std.num.min(n, (first + passed.step) * some), outlet)
+            w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, first * some, std.num.min(n, (first + passed.step) * some), outlet, spill)
             w.end_stretches(cx, outlet, passed, first, first + passed.step)
         }
         w
     })
     passed.close()
-    let all: Vec<Worker> = cx.run_heavy(move done, branch, but, flags, sets, outlet)
+    let all: Vec<Worker> = cx.run_heavy(move done, branch, but, flags, sets, outlet, spill)
     cx.end_line(outlet, branch, mut all)
     all
 }
 
 /// Runs the batches that were put off because their keys have very many rows on the build side. A key
 /// can have most of a table, so all workers take a share of each batch's pairs.
-priv fn Context.run_heavy(cx: Context, move done: Vec<Worker>, branch: u64, but: Vec<Vec<u8>>, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet> = .None) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn Context.run_heavy(cx: Context, move done: Vec<Worker>, branch: u64, but: Vec<Vec<u8>>, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet> = .None, spill: Option<view SpillOut> = .None) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
     let ws: Vec<Worker> = move done
     let jobs: Vec<(u64, u64, u64)> = []
     for w in ws {
@@ -907,7 +947,7 @@ priv fn Context.run_heavy(cx: Context, move done: Vec<Worker>, branch: u64, but:
             if i >= jobs.len() { break }
             let (from, n, least) = jobs[i]
             some[0].share = .Some((least, least + SHARED_PAIRS))
-            some[0].run_rows(cx, flags.halt, flags.tight, sets, none, [], but, from, from + n, outlet)
+            some[0].run_rows(cx, flags.halt, flags.tight, sets, none, [], but, from, from + n, outlet, spill)
         }
     })
     ws
@@ -915,6 +955,24 @@ priv fn Context.run_heavy(cx: Context, move done: Vec<Worker>, branch: u64, but:
 
 /// Runs current program `branch` over a table on disk.
 pub fn Context.run_disk(cx: Context, table: u64, branch: u64, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet> = .None) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
+    if cx.disk.memory == std.u64.MAX || !cx.progs.any(|p: Prog| -> bool { p.spreads.len() > 0 }) {
+        return cx.run_disk_with(table, branch, flags, sets, outlet, .None)
+    }
+    let writers: u64 = std.num.clamp(cx.workers / 2, 1, 4)
+    let spill: SpillOut = SpillOut.new(writers)
+    let ws: Vec<Worker> = scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..writers { tasks.push_linear(fork { spill.run() }) }
+        let out: Vec<Worker> = cx.run_disk_with(table, branch, flags, sets, outlet, .Some(spill))
+        std.sync.Channel.close(spill.ch)
+        tasks.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { std.tasks.Task.join_ok(move t) })
+        move out
+    }
+    if SpillOut.finish(move spill) is .Some(why) && ws.len() > 0 { ws[0].stop(.Disk { what: why }) }
+    ws
+}
+
+priv fn Context.run_disk_with(cx: Context, table: u64, branch: u64, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet>, spill: Option<view SpillOut>) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
     let chunks: view Vec<Chunk> = cx.stores[cx.tables[table].store].chunks
     let want: Vec<bool> = Vec.filled<bool>(cx.tables[table].ids.len(), false)
     for x in cx.progs[branch].ins { if x.op is .Fetch { from: .Chunk, col, .. } { want[col] = true } }
@@ -938,7 +996,7 @@ pub fn Context.run_disk(cx: Context, table: u64, branch: u64, flags: Flags, sets
                         w.stretch = i
                         // Another stretch numbers its strings anew.
                         w.renumbered(cx)
-                        w.run_rows(cx, flags.halt, flags.tight, sets, none, names, [], 0, chunks[i].n, outlet)
+                        w.run_rows(cx, flags.halt, flags.tight, sets, none, names, [], 0, chunks[i].n, outlet, spill)
                     }
                     .Err(e) => { w.stop(e) }
                 }
@@ -954,7 +1012,7 @@ pub fn Context.run_disk(cx: Context, table: u64, branch: u64, flags: Flags, sets
 
 /// Runs the program over rows `from` up to `to`, but those that one of `but` marks. `halt` and `tight` are those of [[Flags]].
 @overflow(wrap)
-pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, tight: std.sync.Atomic<bool>, sets: DistinctSets, none: scan.Batch, names: [parquet.StrTable], but: Vec<Vec<u8>>, from: u64, to: u64, outlet: Option<view Outlet> = .None) needs { std.sys.Fs } {
+pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, tight: std.sync.Atomic<bool>, sets: DistinctSets, none: scan.Batch, names: [parquet.StrTable], but: Vec<Vec<u8>>, from: u64, to: u64, outlet: Option<view Outlet> = .None, spill: Option<view SpillOut> = .None) needs { std.sys.Fs } {
     let p: view Prog = cx.progs[w.branch]
     let at: u64 = p.rows.to_u64()
     let base: u64 = from
@@ -979,11 +1037,18 @@ pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, 
         w.turn = w.share
         w.next_texts(cx)
         if w.ticks.len() > 0 { w.tick(0, n) }
-        let before: u64 = w.fed
-        let _ = w.exec(cx, halt, none, names, 0, p.ins.len(), n)
+        w.batch_fed = 0
+        w.reported_fed = 0
+        w.spread_rows = 0
+        if p.needs_mid_batch(cx.disk.memory, outlet is .Some(_)) {
+            let mid = MidBatch { tight: tight, sets: .Some(sets), outlet: outlet, goal: .None, spill: spill }
+            let _ = w.exec(cx, halt, none, names, 0, p.ins.len(), n, .None, .Some(mid))
+        } else {
+            let _ = w.exec(cx, halt, none, names, 0, p.ins.len(), n, .None, .None)
+        }
         if w.in_run {
             w.seen_run += n
-            w.fed_run += w.fed - before
+            w.fed_run += w.batch_fed
         }
         if w.heavy > 0 { w.put_off.push((base, all, w.heavy)) }
         w.heavy = 0
@@ -994,7 +1059,7 @@ pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, 
             w.relieve(cx, near)
         }
         if w.ticks.len() > 0 { w.tick(w.ticks.len() - 1, 0) }
-        w.write_out(cx)
+        w.write_out(cx, spill)
         base += all
     }
 }

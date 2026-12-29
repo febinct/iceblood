@@ -78,7 +78,7 @@ pub fn Context.begin_beside(mut cx: Context, move made: Prog, halt: std.sync.Ato
 }
 
 /// Hands the rows of the pieces that stay in memory to the worker for them.
-pub fn Worker.pass_kept(mut w: Worker, cx: Context, move given: Leaving) {
+pub fn Worker.pass_kept(mut w: Worker, cx: Context, move given: Leaving, spill: Option<view SpillOut> = .None) {
     let l: Leaving = move given
     let kept: view Vec<bool> = cx.progs[w.branch].kept
     let mine: Vec<u32> = []
@@ -112,7 +112,7 @@ pub fn Worker.pass_kept(mut w: Worker, cx: Context, move given: Leaving) {
         names.push(move t)
     }
     let x: Worker = w.inner.try_pop() ?? Worker.new(cx, w.branch + 1)
-    x.take_rows(cx, move rows, names)
+    x.take_rows(cx, move rows, names, spill)
     for c in 0..l.texts.len() { if l.texts[c] is .Some(at) { w.texts[at] = std.mem.replace<parquet.StrTable>(mut names[c], parquet.StrTable.gone()) } }
     if x.error is .Some(e) { w.stop(e.clone()) }
     w.inner.push(move x)
@@ -120,7 +120,7 @@ pub fn Worker.pass_kept(mut w: Worker, cx: Context, move given: Leaving) {
 
 /// Runs the worker's program over `rows`, whose strings are in `names`, a table for each column.
 @overflow(wrap)
-priv fn Worker.take_rows(mut w: Worker, cx: Context, move rows: Rows, names: Vec<parquet.StrTable>) {
+priv fn Worker.take_rows(mut w: Worker, cx: Context, move rows: Rows, names: Vec<parquet.StrTable>, spill: Option<view SpillOut> = .None) {
     let p: view Prog = cx.progs[w.branch]
     let at: u64 = p.rows.to_u64()
     let many: u64 = rows.n
@@ -128,13 +128,19 @@ priv fn Worker.take_rows(mut w: Worker, cx: Context, move rows: Rows, names: Vec
     w.renumbered(cx)
     let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
     let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let want_mid: bool = p.needs_mid_batch(cx.disk.memory, false)
+    let mid = MidBatch { tight: never, sets: .None, outlet: .None, goal: .None, spill: spill }
     let base: u64 = 0
     while base < many && w.error is .None {
         let n: u64 = std.num.min(BATCH, many - base)
         w.regs[at].reset()
         for i in 0..n { w.regs[at].vals[i] = (base + i).to_i64() }
         w.next_texts(cx)
-        let _ = w.exec(cx, halt, none, names, 0, p.ins.len(), n)
+        w.batch_fed = 0
+        w.reported_fed = 0
+        w.spread_rows = 0
+        let _ = w.exec(cx, halt, none, names, 0, p.ins.len(), n, .None, if want_mid { .Some(mid) } else { .None })
         w.relieve(cx, false)
         base += n
     }

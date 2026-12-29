@@ -149,6 +149,8 @@ pub struct Worker {
     priv era: u64 = 0,
     /// The patterns that it ran lately.
     priv regexes: Regexes,
+    /// Prepared lookup tables for large constant ENUM name lists.
+    priv enums: KeptEnums = KeptEnums {},
     /// The formats of times that it wrote.
     priv forms: Vec<WriteForm> = [],
     /// Room for the lists of a batch, end to end, and where each stops.
@@ -307,6 +309,11 @@ pub struct Worker {
     priv top_keys: Option<TopKeys> = .None,
     /// The table's lookups when it was half full, 0 before.
     priv half: u64 = 0,
+    /// Rows fed to the sink during the current batch, and how many of those were shared with a `Top` goal.
+    priv batch_fed: u64 = 0,
+    priv reported_fed: u64 = 0,
+    /// Rows passed on by spreads since the last mid-batch budget check.
+    priv spread_rows: u64 = 0,
 }
 
 /// More groups than this no longer fit the cache.
@@ -422,9 +429,21 @@ pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Work
 }
 
 /// Sets the registers of constants.
-pub fn Worker.fix(mut w: Worker, cx: Context, mut spare: Spare) {
+pub fn Worker.fix(mut w: Worker, cx: Context, mut spare: Spare) { w.fix_unkept(cx, [], mut spare) }
+
+/// Sets the registers of constants, skipping bytes constants whose dictionary is in `kept` and already intact.
+pub fn Worker.fix_unkept(mut w: Worker, cx: Context, kept: [bool], mut spare: Spare) {
     let p: view Prog = cx.progs[w.branch]
+    let partial: bool = kept.len() > 0
     for f in p.fixed {
+        if partial {
+            let .Some(s) = f.s else { continue }
+            let .Own(d) = p.meta[f.reg.to_u64()].names else { continue }
+            if kept[d] { continue }
+            let v: i64 = w.own[d].intern(bytes_of(f.typ, s)).to_i64()
+            w.regs[f.reg.to_u64()] = spare.splat(v)
+            continue
+        }
         let v: Option<i64> = f.v
         if f.s is .Some(s) && p.meta[f.reg.to_u64()].names is .Own(d) { v = .Some(w.own[d].intern(bytes_of(f.typ, s)).to_i64()) }
         let r: Reg = if v is .Some(x) { spare.splat(x) } else { Reg.splat(v) }
@@ -536,8 +555,8 @@ priv fn is_large_key(e: Error) -> bool { e is .Retry(.WideKey) }
 
 /// Runs the instructions from `pc` up to `stop` over `n` rows, and the end of the pipeline when `stop`
 /// is past the last. Returns how many rows are left.
-pub fn Worker.exec(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64, maps: Option<[std.ReadMap]> = .None) -> u64 {
-    let n: u64 = w.exec_only(cx, halt, b, names, pc, stop, rows, maps)
+pub fn Worker.exec(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64, maps: Option<[std.ReadMap]> = .None, mid: Option<view MidBatch> = .None) -> u64 {
+    let n: u64 = w.exec_only(cx, halt, b, names, pc, stop, rows, maps, mid)
     if stop == cx.progs[w.branch].ins.len() && n > 0 && w.error is .None {
         w.take(cx, b, names, n)
         if w.ticks.len() > 0 { w.tick(w.ticks.len() - 1, 0) }
@@ -547,13 +566,13 @@ pub fn Worker.exec(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: s
 
 /// Runs those instructions alone. A join's conditions may be the last ones there are, and the rows they
 /// look at aren't the pipeline's.
-pub fn Worker.exec_only(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64, maps: Option<[std.ReadMap]> = .None) -> u64 {
+pub fn Worker.exec_only(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64, maps: Option<[std.ReadMap]> = .None, mid: Option<view MidBatch> = .None) -> u64 {
     w.era += 1
-    w.exec_same(cx, halt, b, names, pc, stop, rows, maps)
+    w.exec_same(cx, halt, b, names, pc, stop, rows, maps, mid)
 }
 
 /// [[Worker.exec_only]] on the rows that the instructions before it ran on.
-pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64, maps: Option<[std.ReadMap]> = .None) -> u64 {
+pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64, maps: Option<[std.ReadMap]> = .None, mid: Option<view MidBatch> = .None) -> u64 {
     let n: u64 = rows
     let p: view Prog = cx.progs[w.branch]
     let has_skips: bool = p.skips.len() > 0 && b.tested.len() > 0
@@ -593,7 +612,7 @@ pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
             }
             .Note(j) => { w.touch(cx, x, j, n) }
             .Pairs(j) => {
-                if p.joins[j].forks.len() > 0 { w.pair_forks(cx, halt, b, names, x, i, j, n, p.ins.len()) } else { w.pair_up(cx, halt, b, names, x, i, j, n, p.ins.len()) }
+                if p.joins[j].forks.len() > 0 { w.pair_forks(cx, halt, b, names, x, i, j, n, p.ins.len(), mid) } else { w.pair_up(cx, halt, b, names, x, i, j, n, p.ins.len(), mid) }
                 let kind: JoinKind = p.joins[j].kind
                 if !(kind is .Semi | .Anti | .Mark) {
                     if w.ticks.len() > 0 { w.tick_from(p, x.end) }
@@ -603,7 +622,7 @@ pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
             }
             .Spread(k) => {
                 w.turn = .None
-                w.spread(cx, halt, b, names, x, k, n, p.ins.len())
+                w.spread(cx, halt, b, names, x, k, n, p.ins.len(), mid)
                 if w.ticks.len() > 0 { w.tick_from(p, x.end) }
                 return 0
             }
@@ -695,7 +714,7 @@ priv const SHARED_PAIRS: u64 = 262_144
 priv const MAX_PAIRS: u64 = 65_536
 
 @overflow(wrap)
-pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, n: u64, end: u64) {
+pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, n: u64, end: u64, mid: Option<view MidBatch> = .None) {
     let run: view JoinRun = cx.progs[w.branch].joins[j]
     let ix: view Index = cx.indexes[run.index]
     let exists: bool = !(run.kind is .Inner | .Left)
@@ -867,13 +886,13 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b
         }
         k = 0
         if room.pair.len() >= MAX_PAIRS {
-            w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end)
+            w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end, mid)
             passed = true
         }
     }
     if exists {
         w.give_hits(x, n, room.hit)
-    } else if run.kind != .Left || passed || w.heavy != 0 || least != 0 || most != std.u64.MAX || !w.pass_once(cx, halt, b, names, x, room, pr, rr, n, end) {
+    } else if run.kind != .Left || passed || w.heavy != 0 || least != 0 || most != std.u64.MAX || !w.pass_once(cx, halt, b, names, x, room, pr, rr, n, end, mid) {
         if run.kind == .Left && w.heavy == 0 {
             for t in 0..n {
                 // A row whose pairs others take has some all the same.
@@ -884,7 +903,7 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b
                 room.row.push(-1)
             }
         }
-        w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end)
+        w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end, mid)
     }
     w.rooms[j] = move room
 }
@@ -950,7 +969,7 @@ priv fn Index.list_pairs(ix: Index, n: u64, mut room: PairRoom) -> bool requires
 }
 
 /// Runs what follows the join over the pairs gathered so far.
-pub fn Worker.pass_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, mut room: PairRoom, pr: u64, rr: u64, end: u64) {
+pub fn Worker.pass_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, mut room: PairRoom, pr: u64, rr: u64, end: u64, mid: Option<view MidBatch> = .None) {
     let live: view Vec<u32> = x.live
     for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
     std.mem.swap<Vec<i64>>(mut room.near, mut w.near)
@@ -967,7 +986,7 @@ pub fn Worker.pass_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>
             for j in 0..s.beside.len() { w.set_reg(s.beside[j].0, room.beside[j][from..from + k]) }
             if s.turn is .Some(r) { w.set_reg(r, room.turn[from..from + k]) }
         }
-        w.pass_rows(cx, halt, b, names, x, room.saved, pr, end, k)
+        w.pass_rows(cx, halt, b, names, x, room.saved, pr, end, k, mid)
         from += k
     }
     for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
@@ -980,15 +999,64 @@ pub fn Worker.pass_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>
 }
 
 /// Runs what follows `x` over `n` rows, which take what `saved` has of the rows in register `pr`.
-pub fn Worker.pass_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, saved: Vec<Reg>, pr: u64, end: u64, n: u64) {
+pub fn Worker.pass_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, saved: Vec<Reg>, pr: u64, end: u64, n: u64, mid: Option<view MidBatch> = .None) {
     for t in 0..x.live.len() {
         let r: u64 = x.live[t].to_u64()
         let d: Reg = std.mem.replace<Reg>(mut w.regs[r], Reg.empty())
         d.pick(saved[t], w.regs[pr], n)
         w.regs[r] = move d
     }
+    if mid is .Some(m) {
+        let before: u64 = w.batch_fed
+        let _ = w.exec(cx, halt, b, names, x.end, end, n, m.maps, mid)
+        if x.op is .Spread(_) {
+            w.spread_rows += std.num.max(n, w.batch_fed - before)
+            if w.spread_rows >= SPREAD_CHECK * 2 && end == cx.progs[w.branch].ins.len() {
+                w.spread_rows = 0
+                w.relieve_spread(cx, halt, x.end, m)
+                return
+            }
+        }
+        if w.own.len() > 0 { w.drop_made(cx, x.end, m.maps) }
+        return
+    }
     let _ = w.exec(cx, halt, b, names, x.end, end, n)
     if w.own.len() > 0 { w.drop_made(cx, x.end) }
+}
+
+/// Checks halt and memory budget mid-batch during a long [[Spread]], flushing and draining files as between batches.
+pub fn Worker.relieve_spread(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, from: u64, m: MidBatch) {
+    if halt.load(.Relaxed) { return w.stop(.Scan { error: .Cancelled }) }
+    if w.error is .Some(_) { return }
+    let p: view Prog = cx.progs[w.branch]
+    let tight: bool = is_set(m.tight)
+    if m.goal is .Some(g) {
+        if p.sink is .Top || p.sink is .Collect && p.order.len() > 0 {
+            w.share_cutoff(cx, g, from)
+            let more: u64 = w.batch_fed - w.reported_fed
+            w.reported_fed = w.batch_fed
+            w.share_goal(p, g.rows, g.bar, more)
+        } else if p.leading is .Some(_) {
+            share_leading(mut w, cx, g)
+        } else if p.one_extreme() { w.share_extreme(g.bar) }
+    }
+    if m.outlet is .Some(o) {
+        w.hand_over(cx, o, tight, from)
+    } else {
+        if m.sets is .Some(sets) {
+            w.share_pairs(cx, sets, tight, from)
+            w.hand_in_groups(cx, sets.ledger_of(w.branch))
+        }
+        w.relieve(cx, tight, m.maps, m.shared_page_room(), from)
+    }
+    if m.spill is .Some(sp) {
+        while w.error is .None && w.next_file(cx, m.spill) is .Some(file) {
+            if !sp.send(move file) {
+                w.stop(.Disk { what: sp.error() })
+                break
+            }
+        }
+    }
 }
 
 /// Makes `xs` the values of register `r`.
@@ -1619,6 +1687,11 @@ pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x
             w.regs[at] = move d
             return
         }
+        if call.op == .Plain(.Call(.Word(.NameAt))) && call.args.len() == 2 && call.args[0].reg is .None && !w.regs[x.args[0].to_u64()].wide {
+            w.eval_enum_name(call, x.args[0].to_u64(), t, mut d, n)
+            w.regs[at] = move d
+            return
+        }
         let few: bool = call.op is .Plain(.Call(.Word(_) | .Json(_))) || call.op is .Plain(.Cast) && call.args[0].typ == .Date
         if few && call.typ.is_bytes() && !w.regs[x.args[0].to_u64()].wide {
             if call.op is .Plain(.Call(.Word(f))) && f.appends() && w.caches[t].rarely() && w.spelled(cx, names, call, mut d, n) {
@@ -1778,6 +1851,8 @@ pub fn Worker.call_row(mut w: Worker, cx: Context, names: [parquet.StrTable], ca
                     w.regexes.why = ""
                     tongue_call(f, mut w.regexes.tongues, a, b, nums[0], mut w.buf, mut w.regexes.why)
                 }
+                .NameAt => enum_name_call(mut w.enums, w.branch, call.enum_id, a, nums[0], mut w.buf),
+                .NumberOf => enum_number_call(mut w.enums, w.branch, call.enum_id, b, a),
                 _ => word_call(f, a, b, c, nums, call.args.len(), mut w.buf),
             }
             // Copied field by field, as a core waits when it reads two words at once that were just written one by one.
@@ -2090,6 +2165,11 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
             w.caches[t] = move cache
             return
         }
+    }
+    if call.op == .Plain(.Call(.Word(.NumberOf))) && only == 0 && !d.wide && call.args.len() == 2 && call.args[1].reg is .None {
+        w.eval_enum_number(cx, names, call, r, mut cache, lasting, mut d, n, maps)
+        w.caches[t] = move cache
+        return
     }
     if call.op == .Plain(.Call(.Word(.Regex(.Found)))) && only == 0 && !d.wide {
         find_pattern(mut w, cx, names, call, r, mut cache, lasting, mut d, n)
@@ -2462,6 +2542,7 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             if p.ordered is .Some(_) && n > 0 { w.spans.push(RowSpan { rank: b.unit_rank, row: b.unit_row, worker: 0, start: w.fed, len: n }) }
             // Without columns, the count is all there is.
             w.fed += n
+            w.batch_fed += n
             if p.sink is .Top { w.prune_top(cx, false) }
         }
         .Group => {
@@ -2486,7 +2567,9 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
                 groups -= 1
                 w.rows.truncate(groups)
             }
-            w.fed += if w.passing > 0 { w.passing } else { n }
+            let added: u64 = if w.passing > 0 { w.passing } else { n }
+            w.fed += added
+            w.batch_fed += added
             w.took += n
             // [[Worker.next_texts]] sets a full one aside, if there is another batch.
             if groups > w.limit { if w.took > MOST_TAKEN { w.set_aside(cx) } } else if w.half == 0 && groups > w.limit / 2 { w.half = w.groups.asked }
@@ -2845,7 +2928,9 @@ priv fn Worker.run_batch(mut s: Worker, shared: Work, b: scan.Batch, names: [par
     if s.ticks.len() > 0 { s.tick(0, if b.screened { 0 } else if s.passing > 0 { s.passing } else { n }) }
     s.era += 1
     if done { for i in 0..again.len() { if again[i] { let _ = s.exec_same(shared.cx, shared.halt, b, names, i, i + 1, n, maps) } } }
-    let before: u64 = s.fed
+    s.batch_fed = 0
+    s.reported_fed = 0
+    s.spread_rows = 0
     s.recounted = b.screened && shared.cx.progs[s.branch].rerun
     s.sharing = shared.yard.has_room()
     if shared.outlet is .Some(o) { if o.lines_up(shared.cx.progs[s.branch]) {
@@ -2855,16 +2940,26 @@ priv fn Worker.run_batch(mut s: Worker, shared: Work, b: scan.Batch, names: [par
         if s.fed == 0 { s.from = place_of_batch(s.branch, b) }
         s.left = b.left
     } }
-    let _ = s.exec(shared.cx, shared.halt, b, names, if done { again.len() } else { 0 }, shared.cx.progs[s.branch].ins.len(), n, maps)
+    if shared.cx.progs[s.branch].needs_mid_batch(shared.cx.disk.memory, shared.outlet is .Some(_)) {
+        let mid = MidBatch {
+            tight: shared.tight, sets: .Some(shared.sets), outlet: shared.outlet, goal: .Some(shared.goals[shared.goal(s.branch)]), spill: shared.spill, maps: maps,
+            shared_limit: shared.shared_limit, start_evicts: shared.start_evicts, shared_held: shared.shared_held, shared_evicts: shared.shared_evicts,
+        }
+        let _ = s.exec(shared.cx, shared.halt, b, names, if done { again.len() } else { 0 }, shared.cx.progs[s.branch].ins.len(), n, maps, .Some(mid))
+    } else {
+        let _ = s.exec(shared.cx, shared.halt, b, names, if done { again.len() } else { 0 }, shared.cx.progs[s.branch].ins.len(), n, maps, .None)
+    }
     if s.in_run {
         s.seen_run += n
-        s.fed_run += s.fed - before
+        s.fed_run += s.batch_fed
     }
     s.all_rows = false
     s.lifted = false
     if shared.cx.progs[s.branch].sink is .Top || shared.cx.progs[s.branch].sink is .Collect && shared.cx.progs[s.branch].order.len() > 0 {
         s.share_cutoff(shared.cx, shared.goals[shared.goal(s.branch)])
-        s.share_goal(shared.cx.progs[s.branch], shared.goals[shared.goal(s.branch)].rows, shared.goals[shared.goal(s.branch)].bar, s.fed - before)
+        let more: u64 = s.batch_fed - s.reported_fed
+        s.reported_fed = s.batch_fed
+        s.share_goal(shared.cx.progs[s.branch], shared.goals[shared.goal(s.branch)].rows, shared.goals[shared.goal(s.branch)].bar, more)
     } else if shared.cx.progs[s.branch].leading is .Some(_) {
         share_leading(mut s, shared.cx, shared.goals[shared.goal(s.branch)])
     } else if shared.cx.progs[s.branch].one_extreme() { s.share_extreme(shared.goals[shared.goal(s.branch)].bar) }
@@ -3092,7 +3187,7 @@ impl scan.Sink<Work> for Worker {
         // With one key on a Top, a row level with the last one kept can't replace it; groups always need equal keys.
         if s.text_bar is .Some(x) { .Some((x.clone(), shared.cx.progs[s.branch].leading is .None && shared.cx.progs[s.branch].order.len() == 1)) } else { .None }
     }
-    fn due(mut s: Self, shared: Work) -> Option<scan.Write> { s.next_file(shared.cx) }
+    fn due(mut s: Self, shared: Work) -> Option<scan.Write> { s.next_file(shared.cx, shared.spill) }
     fn undone(mut s: Self, why: str) { s.stop(.Disk { what: why.clone() }) }
     fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) { s.others.push(move other) }
     // It sets itself up at its first batch, when it sees the program.

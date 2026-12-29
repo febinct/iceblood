@@ -294,7 +294,6 @@ What a DuckDB user may notice. See [Functions](functions.md#intentional-differen
 - **`COMMIT` after an error**: Fails and rolls the transaction back. DuckDB rolls back without an error.
 - **`DECIMAL` of mixed scale**: `CASE`, `COALESCE`, and `UNION` keep every decimal place, and a value that then needs more than 38 digits raises an error. DuckDB lowers the scale and rounds.
 - **`BIGNUM`**: `*`, `//`, `%`, `abs`, and `trunc` are exact and return `BIGNUM`. DuckDB computes them as `DOUBLE`.
-- **Fixed-length lists**: `INT[2]` is checked on cast, but the result's type is `INT[]`.
 - **`lag` and `lead` with `IGNORE NULLS` and their own `ORDER BY`**: The position and the offset count only rows with a value. DuckDB counts the position among all rows.
 - **`SYSTEM` samples**: Draw single rows, where DuckDB draws blocks of 2,048.
 

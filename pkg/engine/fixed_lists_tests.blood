@@ -1,0 +1,83 @@
+namespace engine
+
+test "fixed-length list producers keep their type" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        // Casts, nested fixed lists, array_value, array_cross_product, session types.
+        assert answer("select typeof([1, 2]::int[2]), pg_typeof([1, 2]::int[2]), typeof(null::int[2]), typeof([[1, 2], [3, 4], [5, 6]]::int[2][3]), typeof(([[1, 2], [3, 4], [5, 6]]::int[2][3])[1])")? == "INTEGER[2],integer[2],INTEGER[2],INTEGER[2][3],INTEGER[2]"
+        assert answer("select typeof([[1, 2]]::int[2][]), typeof([[1, 2, 3], [4]]::int[][2]), typeof(array_value(1, 2)), typeof(array_value(1, 2.5)), typeof(array_value([1, 2]::int[2], [3, 4]::int[2]))")? == "INTEGER[2][],INTEGER[][2],INTEGER[2],DECIMAL(11,1)[2],INTEGER[2][2]"
+        assert answer("select typeof(array_cross_product([1, 0, 0]::float[3], [0, 1, 0]::float[3])), array_cross_product([1, 0, 0]::float[3], [0, 1, 0]::float[3]), typeof(array_cross_product([1, 0, 0]::double[3], [0, 1, 0]::double[3])), typeof(array_cross_product([1, 0, 0], [0, 1, 0])), typeof(array_cross_product([1, 0, 0]::float[], [0, 1, 0]::float[]))")? == "FLOAT[3],[0.0, 0.0, 1.0],DOUBLE[3],DOUBLE[3],FLOAT[3]"
+        assert after([
+            "create type v2 as int[2]",
+            "create type m as enum ('b', 'a')",
+            "select typeof([1, 2]::v2), typeof([[1, 2]]::v2[]), typeof(['a', 'b']::m[2]), ['b', 'a']::m[2] < ['a', 'b']::m[2]",
+        ])? == "INTEGER[2],INTEGER[2][],ENUM('b', 'a')[2],true"
+        // Length checks fail loudly on cast, including inside structs and JSON.
+        assert complaint(["select [1, 2, 3]::int[2]"])? != ""
+        assert complaint(["select [1, 2]::int[2]::int[3]"])? != ""
+        assert complaint(["select {'a': [1, 2, 3]}::struct(a int[2])"])? != ""
+        assert complaint(["select '[1, 2, 3]'::json::int[2]"])? != ""
+        assert answer("select typeof({'a': [1, 2]}::struct(a int[2])), typeof(try_cast([1, 2, 3] as int[2])), try_cast([1, 2, 3] as int[2]), typeof(try_cast({'a': [1, 2, 3]} as struct(a int[2]))), try_cast({'a': [1, 2, 3]} as struct(a int[2]))")? == "STRUCT(a INTEGER[2]),INTEGER[2],NULL,STRUCT(a INTEGER[2]),{'a': NULL}"
+    }
+}
+
+test "fixed-length list keepers, mixtures and droppers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        // Aggregates, windows, structs, maps, list literals.
+        assert answer("with t(i, x) as (values (1, [1, 2]::int[2]), (2, [3, 4]::int[2]), (3, null)) select typeof(first(x)), typeof(any_value(x)), typeof(min(x)), typeof(max(x)), typeof(arg_max(x, i)), typeof(list(x)), typeof(mode(x)), typeof(quantile_disc(x, 0.5)) from t")? == "INTEGER[2],INTEGER[2],INTEGER[2],INTEGER[2],INTEGER[2],INTEGER[2][],INTEGER[2],INTEGER[2]"
+        assert answer("with t(x) as (values ([1, 2]::int[2])) select typeof({'a': x}), typeof({'a': x}.a), typeof(map {x: 1}), typeof(map_keys(map {x: 1})), typeof(map_values(map {1: x})), typeof([x, x]), typeof([x, null]), typeof(([x, x])[1]) from t")? == "STRUCT(a INTEGER[2]),INTEGER[2],MAP(INTEGER[2], INTEGER),INTEGER[2][],INTEGER[2][],INTEGER[2][],INTEGER[2][],INTEGER[2]"
+        // CASE, COALESCE, UNION, VALUES keep when all sides match, and drop to plain list when mixed.
+        assert answer("select typeof(case when true then [1, 2]::int[2] else [3, 4]::int[2] end), typeof(coalesce(null, [1, 2]::int[2])), typeof(coalesce([1, 2]::int[2], [3, 4]::bigint[2])), typeof(coalesce([1, 2]::int[2], [3, 4, 5]::int[3])), typeof(coalesce([1, 2]::int[2], [3, 4]::int[]))")? == "INTEGER[2],INTEGER[2],BIGINT[2],INTEGER[],INTEGER[]"
+        assert answer("select typeof(a) from (select [1, 2]::int[2] a union all select [3, 4]::int[2]) limit 1")? == "INTEGER[2]"
+        assert answer("select typeof(a) from (select [1, 2]::int[2] a union all select [3, 4, 5]::int[3]) limit 1")? == "INTEGER[]"
+        assert answer("select typeof(a) from (values ([1, 2]::int[2]), (null)) t(a) limit 1")? == "INTEGER[2]"
+        assert answer("select typeof(a) from (values ([1, 2]::int[2]), ([3, 4, 5]::int[3])) t(a) limit 1")? == "INTEGER[]"
+        assert answer("select typeof([[1, 2]::int[2], [3, 4, 5]::int[3]]), typeof([[1, 2]::int[2], [3, 4]::int[]])")? == "INTEGER[][],INTEGER[][]"
+        // List-returning operations drop the outer fixed length while keeping inner lengths.
+        assert answer("with t(x) as (values ([2, 1]::int[2])) select typeof(list_sort(x)), typeof(list_reverse(x)), typeof(list_distinct(x)), typeof(list_slice(x, 1, 1)), typeof(list_concat(x, x)), typeof(x || x), typeof(repeat(x, 2)), typeof(list_filter(x, lambda a: a > 1)), typeof(flatten([x])), typeof(list_sort([x, x])) from t")? == "INTEGER[],INTEGER[],INTEGER[],INTEGER[],INTEGER[],INTEGER[],INTEGER[],INTEGER[],INTEGER[],INTEGER[2][]"
+    }
+}
+
+test "fixed-length lists in tables, ctas, alter, views and explain parity" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table t (id int, v int[2], w int[2][3], e enum('b', 'a')[2])")?
+        told_in(d, "insert into t values (1, [1, 2], [[1, 2], [3, 4], [5, 6]], ['a', 'b']), (2, null, null, null)")?
+        assert told_in(d, "select column_name, column_type from (describe t) order by column_name")? == ["e|ENUM('b', 'a')[2]", "id|INTEGER", "v|INTEGER[2]", "w|INTEGER[2][3]"]
+        assert told_in(d, "select column_name, data_type from information_schema.columns where table_name = 't' order by ordinal_position")? == ["id|INTEGER", "v|INTEGER[2]", "w|INTEGER[2][3]", "e|ENUM('b', 'a')[2]"]
+        assert told_in(d, "select typeof(v), typeof(w), typeof(e) from t where id = 1")? == ["INTEGER[2]|INTEGER[2][3]|ENUM('b', 'a')[2]"]
+        // Views preserve fixed-length list types.
+        told_in(d, "create view vt as select id, v, w from t")?
+        assert told_in(d, "select typeof(v), typeof(w) from vt where id = 1")? == ["INTEGER[2]|INTEGER[2][3]"]
+        // CTAS keeps top-level lengths (up to 3 deep) and drops lengths inside structs/maps or >3 deep.
+        told_in(d, "create table c as select id, v, w, {'k': v} as s, map {'k': v} as m, [[v]] as d3, [[[v]]] as d4 from t")?
+        assert told_in(d, "select column_name, column_type from (describe c) order by column_name")? == [
+            "d3|INTEGER[2][][]",
+            "d4|INTEGER[][][][]",
+            "id|INTEGER",
+            "m|MAP(VARCHAR, INTEGER[])",
+            "s|STRUCT(k INTEGER[])",
+            "v|INTEGER[2]",
+            "w|INTEGER[2][3]",
+        ]
+        // CTAS table enforces length on subsequent INSERT.
+        assert !refused(d, "insert into c (id, v) values (3, [1, 2, 3])")?.starts_with("nothing")
+        // ALTER TABLE ALTER COLUMN TYPE updates length metadata.
+        told_in(d, "alter table t alter v type bigint[2]")?
+        assert told_in(d, "select typeof(v), v from t where id = 1")? == ["BIGINT[2]|[1, 2]"]
+        assert told_in(d, "select column_type from (describe t) where column_name = 'v'")? == ["BIGINT[2]"]
+        // Join and vector search EXPLAIN match plain list columns (no extra cast or reshape).
+        told_in(d, "create table vf (id int, v float[3])")?
+        told_in(d, "create table vp (id int, v float[])")?
+        told_in(d, "create table vq (id int, v float[])")?
+        told_in(d, "insert into vf values (1, [1.0, 2.0, 3.0]), (2, [4.0, 5.0, 6.0])")?
+        told_in(d, "insert into vp values (1, [1.0, 2.0, 3.0]), (2, [4.0, 5.0, 6.0])")?
+        told_in(d, "insert into vq values (1, [1.0, 2.0, 3.0]), (2, [4.0, 5.0, 6.0])")?
+        let plan_vf: Vec<str> = told_in(d, "explain select id from vf order by v <-> [1.0, 2.0, 3.0] limit 1")?
+        let plan_vp: Vec<str> = told_in(d, "explain select id from vp order by v <-> [1.0, 2.0, 3.0] limit 1")?
+        assert [s.replace("vf", "T") for s in plan_vf] == [s.replace("vp", "T") for s in plan_vp]
+        let plan_jf: Vec<str> = told_in(d, "explain select a.id from vf a join vp b on a.v = b.v")?
+        let plan_jp: Vec<str> = told_in(d, "explain select a.id from vq a join vp b on a.v = b.v")?
+        assert [s.replace("vf", "T").replace("vp", "U") for s in plan_jf] == [s.replace("vq", "T").replace("vp", "U") for s in plan_jp]
+        std.sys.Fs.remove_tree(d)?
+    }
+}

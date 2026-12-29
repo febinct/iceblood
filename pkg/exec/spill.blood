@@ -903,10 +903,202 @@ pub fn Worker.note_pace(mut w: Worker) {
 /// The columns whose text isn't to be compressed, by their bits, if that would save less than a third in those of `loose`.
 pub fn Worker.unpacked(w: Worker, loose: u64) -> u64 { if w.pace >= SLOW_WRITE { loose } else { std.u64.MAX } }
 
+/// Writes files that workers flush mid-batch, where `scan.Sink.batch` has no `std.sys.Fs`.
+pub struct SpillOut {
+    priv ch: std.sync.Channel<scan.Write>,
+    priv failed: std.sync.Atomic<bool>,
+    priv err: std.sync.Mutex<Option<str>>,
+}
+
+pub fn SpillOut.new(cap: u64) -> SpillOut {
+    SpillOut { ch: std.sync.Channel.new<scan.Write>(std.num.max(cap, 1)), failed: std.sync.Atomic.new(false), err: std.sync.Mutex.new<Option<str>>(.None) }
+}
+
+pub fn SpillOut.send(s: SpillOut, move w: scan.Write) -> bool {
+    if s.failed.load(.Acquire) { return false }
+    let ok: bool = match std.sync.Channel.send(s.ch, move w) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    ok && !s.failed.load(.Acquire)
+}
+
+pub fn SpillOut.run(s: SpillOut) needs { std.sys.Fs } {
+    loop {
+        let got: Result<scan.Write, std.sync.ChannelClosed> = try s.ch.recv()
+        let .Ok(w) = move got else { return }
+        if s.failed.load(.Relaxed) { continue }
+        scan.write_file(w.path, w.bytes) catch { e => {
+            let msg: str = "$e"
+            s.err.with(|mut x: Option<str>| -> () { if x is .None { x = .Some(msg.clone()) } })
+            s.failed.store(true, .Release)
+            std.sync.Channel.close(s.ch)
+            return
+        } }
+    }
+}
+
+pub fn SpillOut.error(s: SpillOut) -> str {
+    s.err.with(|mut x: Option<str>| -> str { if x is .Some(m) { m.clone() } else { "the temporary file couldn't be written" } })
+}
+
+pub fn SpillOut.finish(move s: SpillOut) -> Option<str> {
+    let SpillOut { ch, err, .. } = move s
+    std.sync.Channel.close_drain<scan.Write>(move ch) { move w => { let _ = w } }
+    err.into_inner()
+}
+
+/// Whether a pipeline with spreads may need mid-batch budget, cutoff, distinct, or outlet relief.
+pub fn Prog.needs_mid_batch(p: Prog, memory: u64, has_outlet: bool) -> bool {
+    p.spreads.len() > 0 && (memory != std.u64.MAX || has_outlet || p.sink is .Top || (p.sink is .Collect && p.order.len() > 0) || p.states.any(|s: StateSpec| -> bool { s.distinct }))
+}
+
+/// What a worker checks when a long [[Spread]] relieves mid-batch.
+pub struct MidBatch {
+    priv tight: view std.sync.Atomic<bool>,
+    priv sets: Option<view DistinctSets> = .None,
+    priv outlet: Option<view Outlet> = .None,
+    priv goal: Option<view Goal> = .None,
+    priv spill: Option<view SpillOut> = .None,
+    priv maps: Option<[std.ReadMap]> = .None,
+    priv shared_limit: u64 = 0,
+    priv start_evicts: u64 = 0,
+    priv shared_held: Option<view std.sync.Atomic<u64>> = .None,
+    priv shared_evicts: Option<view std.sync.Atomic<u64>> = .None,
+}
+
+pub fn MidBatch.shared_page_room(m: MidBatch) -> u64 {
+    if m.shared_limit == 0 { return 0 }
+    let .Some(held) = m.shared_held else { return 0 }
+    let .Some(evicts) = m.shared_evicts else { return 0 }
+    if atomic_u64(held) < m.shared_limit && atomic_u64(evicts) == m.start_evicts { m.shared_limit } else { 0 }
+}
+
+/// Which worker dictionaries and [[Worker.listed]] entries instructions before `from` still refer to.
+/// `from == 0` means between batches; `from > 0` is mid-batch right after `p.ins[from - 1]` (`x.end`).
+/// A [[Do.Spread]] keeps its input lists and trees, and keeps its output dictionaries (`into`) only while `w.spreads[k]` still holds live elements.
+pub fn Worker.kept_before(w: Worker, p: Prog, from: u64) -> (Vec<bool>, Vec<bool>) {
+    let kept: Vec<bool> = Vec.filled<bool>(p.owns, false)
+    let spread: Vec<bool> = Vec.filled<bool>(p.spreads.len(), false)
+    if from == 0 { return (move kept, move spread) }
+    for f in p.fixed { if p.meta[f.reg.to_u64()].names is .Own(d) { kept[d] = true } }
+    for x in p.ins[0..from] {
+        match p.meta[x.dst.to_u64()].names {
+            .Own(d) => { kept[d] = true }
+            // The texts of lists and structs that are there by their parts.
+            .Slot { tree, .. } => { for of in p.trees[tree].names { if of is .Own(d) { kept[d] = true } } }
+            _ => {}
+        }
+        if x.op is .Spread(k) {
+            let live: bool = k < w.spreads.len() && w.spreads[k].len() > 0 && w.spreads[k][0].vals.len() > 0
+            if live {
+                spread[k] = true
+                for i in 0..p.spreads[k].types.len() { if p.spreads[k].types[i].is_bytes() && i < p.spreads[k].into.len() { kept[p.spreads[k].into[i]] = true } }
+            }
+            for (_, names, _) in p.spreads[k].lists { if names is .Own(d) { kept[d] = true } }
+            if p.spreads[k].slot is .Some((tree, _)) { for of in p.trees[tree].names { if of is .Own(d) { kept[d] = true } } }
+            for (_, tree, _) in p.spreads[k].beside { for of in p.trees[tree].names { if of is .Own(d) { kept[d] = true } } }
+        }
+    }
+    (move kept, move spread)
+}
+
+/// Private bytes of the worker's dictionaries that `kept` holds in place during a mid-batch flush.
+pub fn kept_own_size(w: Worker, kept: [bool]) -> u64 {
+    let out: u64 = 0
+    for d in 0..w.own.len() { if kept[d] { out += w.own[d].size() - w.own[d].mapped_bytes() } }
+    out
+}
+
+/// Moves unkept dictionaries out of `w.own` and copies only the strings referenced by `r` from kept ones, renumbering `r`.
+priv fn Worker.take_own_for_rows(mut w: Worker, mut r: Rows, names: [Names], kept: [bool], maps: Option<[std.ReadMap]> = .None) -> Vec<parquet.StrTable> {
+    let own: Vec<parquet.StrTable> = []
+    for d in 0..w.own.len() {
+        if !kept[d] {
+            own.push(std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.new()))
+            continue
+        }
+        let cols: Vec<u64> = [c for c in 0..names.len() if names[c] == .Own(d)]
+        if cols.len() == 0 {
+            own.push(parquet.StrTable.gone())
+            continue
+        }
+        let out: parquet.StrTable = parquet.StrTable.in_line()
+        let src: view parquet.StrTable = w.own[d]
+        let map: Vec<i64> = Vec.filled<i64>(src.len(), -1)
+        for c in cols {
+            for i in 0..r.n {
+                if !r.cols[c].has(i) { continue }
+                let id: u64 = r.cols[c].vals[i].to_u64()
+                if map[id] < 0 { map[id] = out.gather(src.at_mapped(maps, id)).to_i64() }
+                r.cols[c].vals[i] = map[id]
+            }
+        }
+        own.push(move out)
+    }
+    own
+}
+
+/// Moves unkept dictionaries out of `w.own` and copies only the strings referenced by `parts` from kept ones, renumbering `parts`.
+priv fn Worker.take_own_for_parts(mut w: Worker, p: Prog, cx: Context, mut parts: Vec<Part>, kept: [bool], maps: Option<[std.ReadMap]> = .None) -> Vec<parquet.StrTable> {
+    let own: Vec<parquet.StrTable> = []
+    for d in 0..w.own.len() {
+        if !kept[d] {
+            own.push(std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.new()))
+            continue
+        }
+        let keys: Vec<u64> = [k for k in 0..p.outs.len() if p.meta[p.outs[k].to_u64()].names == .Own(d) && cx.lasting(p, k) is .None]
+        let states: Vec<u64> = [s for s in 0..p.states.len() if p.states[s].names == .Own(d)]
+        if keys.len() == 0 && states.len() == 0 {
+            own.push(parquet.StrTable.gone())
+            continue
+        }
+        let out: parquet.StrTable = parquet.StrTable.new()
+        let src: view parquet.StrTable = w.own[d]
+        let map: Vec<i64> = Vec.filled<i64>(src.len(), -1)
+        for x in mut parts {
+            for k in keys {
+                for i in 0..x.n {
+                    if x.marks.len() > 0 && ((x.marks[i] >> k) & 1) != 0 { continue }
+                    let v: i64 = x.keys[k][i]
+                    if v < 0 { continue }
+                    let id: u64 = v.to_u64()
+                    if map[id] < 0 { map[id] = out.intern(src.at_mapped(maps, id)).to_i64() }
+                    x.keys[k][i] = map[id]
+                }
+                if x.sorted == .Some(k) { x.sorted = .None }
+            }
+            for s in states {
+                let kind: StateKind = x.states[s].spec.kind
+                if kind is .MinText | .MaxText | .Any | .LeastBy | .MostBy {
+                    for i in 0..x.states[s].a.len() {
+                        let v: i64 = x.states[s].a[i]
+                        if v < 0 || (kind == .Any && x.states[s].lo[i] != 1) || (kind.is_by() && x.states[s].count[i] < 1) { continue }
+                        let id: u64 = v.to_u64()
+                        if map[id] < 0 { map[id] = out.intern(src.at_mapped(maps, id)).to_i64() }
+                        x.states[s].a[i] = map[id]
+                    }
+                }
+                if p.states[s].distinct && !p.states[s].two && x.states[s].seen.len() > 0 {
+                    for i in 0..x.states[s].seen[0].n {
+                        let v: i64 = x.states[s].seen[0].keys[1][i]
+                        if v < 0 { continue }
+                        let id: u64 = v.to_u64()
+                        if map[id] < 0 { map[id] = out.intern(src.at_mapped(maps, id)).to_i64() }
+                        x.states[s].seen[0].keys[1][i] = map[id]
+                    }
+                }
+            }
+        }
+        own.push(move out)
+    }
+    own
+}
+
 /// The next file to write of what the worker has flushed. None if there is no room for it, which stops the query.
-pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
+pub fn Worker.next_file(mut w: Worker, cx: Context, spill: Option<view SpillOut> = .None) -> Option<scan.Write> {
     w.note_pace()
-    let x: scan.Write = w.flushed_file(cx)?
+    let x: scan.Write = w.flushed_file(cx, spill)?
     if cx.disk.over() is .Some(e) {
         w.stop(e)
         return .None
@@ -914,7 +1106,7 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
     .Some(move x)
 }
 
-priv fn Worker.flushed_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
+priv fn Worker.flushed_file(mut w: Worker, cx: Context, spill: Option<view SpillOut> = .None) -> Option<scan.Write> {
     // What the last stretch that stays took.
     let last: u64 = 0
     while true {
@@ -950,7 +1142,11 @@ priv fn Worker.flushed_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
                 w.chunks[i].1.texts = l.texts.clone()
                 if stays { w.chunks[i].1.held = .Some(w.held.len()) }
             }
-            if l.next + 1 < l.starts.len() { w.leaving.push(move l) } else if kept.len() > 0 { w.pass_kept(cx, move l) }
+            if l.next + 1 < l.starts.len() { w.leaving.push(move l) } else {
+                let _ = cx.gathered.fetch_sub(w.counted, .Relaxed)
+                w.counted = 0
+                if kept.len() > 0 { w.pass_kept(cx, move l, spill) }
+            }
             // Rows whose columns have one value each take no bytes, but their file is looked for.
             if w.chunks.len() == before { continue }
             if stays {
@@ -1002,7 +1198,10 @@ priv fn Worker.flushed_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
                 }
             }
             std.mem.swap<Vec<parquet.StrTable>>(mut w.own, mut l.own)
-            if more { w.unfolding.push(move l) }
+            if more { w.unfolding.push(move l) } else {
+                let _ = cx.gathered.fetch_sub(w.counted, .Relaxed)
+                w.counted = 0
+            }
             // Groups whose columns have one value each take no bytes, but their file is looked for.
             if w.saved.len() == before { continue }
             if stays {
@@ -1016,22 +1215,24 @@ priv fn Worker.flushed_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
         if w.pressed { if w.put_out(cx) is .Some(x) { return .Some(move x) } }
         // What the worker beside it flushed.
         if w.inner.len() == 0 { return .None }
-        return w.inner[0].flushed_file(cx)
+        return w.inner[0].flushed_file(cx, spill)
     }
     .None
 }
 
 /// Writes the files that are due, where no scan does it.
-pub fn Worker.write_out(mut w: Worker, cx: Context) needs { std.sys.Fs } {
-    while w.next_file(cx) is .Some(x) { scan.write_file(x.path, x.bytes) catch { e => w.stop(.Disk { what: "$e" }) } }
+pub fn Worker.write_out(mut w: Worker, cx: Context, spill: Option<view SpillOut> = .None) needs { std.sys.Fs } {
+    while w.next_file(cx, spill) is .Some(x) { scan.write_file(x.path, x.bytes) catch { e => w.stop(.Disk { what: "$e" }) } }
 }
 
 /// Moves everything gathered so far into files, which the driver writes before the next batch.
-pub fn Worker.flush(mut w: Worker, cx: Context) {
+/// When `from > 0`, dictionaries referenced by instructions before `from` stay in place and rows are written from a copy of the texts they use.
+pub fn Worker.flush(mut w: Worker, cx: Context, from: u64 = 0, maps: Option<[std.ReadMap]> = .None) {
     let p: view Prog = cx.progs[w.branch]
+    let (kept, _) = w.kept_before(p, from)
     match p.sink {
         .Collect => {
-            if p.order.len() > 0 { w.sift(cx) }
+            if p.order.len() > 0 { w.sift(cx, from) }
             if w.fed == 0 { return }
             w.told = 0
             let cols: Vec<Col> = []
@@ -1048,8 +1249,11 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
             // memory as the rows.
             let r = Rows { n: w.fed, cols: std.mem.replace<Vec<Col>>(mut w.cols, move cols) }
             w.fed = 0
-            let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut w.own, [])
-            for _ in own { w.own.push(parquet.StrTable.new()) }
+            let own: Vec<parquet.StrTable> = if from == 0 {
+                let all: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut w.own, [])
+                for _ in all { w.own.push(parquet.StrTable.new()) }
+                move all
+            } else { w.take_own_for_rows(mut r, names, kept, maps) }
             let (list, starts, words): (Vec<u32>, Vec<u64>, Vec<i64>) = ([], [0, r.n], [])
             let start = TextStart {}
             let pieces: u64 = 0
@@ -1076,8 +1280,8 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
             let widest: u64 = widest_text(r.n, names, own, cx.dicts)
             let loose: u64 = loose_texts(names, own, cx.dicts)
             w.leaving.push(Leaving { widest: widest, loose: loose, rows: move r, names: move names, own: move own, list: move list, starts: move starts, pieces: pieces, words: move words, start: start, place: [], next: 0, at: 0, texts: move texts })
-            w.forget(cx)
-            w.floor = w.gathered(p)
+            w.forget(cx, from)
+            w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
             return
         }
         .Group => {
@@ -1089,13 +1293,24 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
             w.parted = 0
             w.paired = 0
             w.paired_groups = 0
-            if p.sets_of.len() == 0 {
-                let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut w.own, [])
-                for _ in own { w.own.push(parquet.StrTable.new()) }
-                w.parting.push(Parting { most: groups_at_once(cx, parts, own), parts: move parts, own: move own })
-                w.forget(cx)
+            if from > 0 && parts.len() == 0 {
+                let _ = cx.gathered.fetch_sub(w.counted, .Relaxed)
+                w.counted = 0
+                w.forget(cx, from)
                 w.groups.clear(0)
-                w.floor = w.gathered(p)
+                w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
+                return
+            }
+            let own: Vec<parquet.StrTable> = if from == 0 {
+                let all: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut w.own, [])
+                for _ in all { w.own.push(parquet.StrTable.new()) }
+                move all
+            } else { w.take_own_for_parts(p, cx, mut parts, kept, maps) }
+            if p.sets_of.len() == 0 {
+                w.parting.push(Parting { most: groups_at_once(cx, parts, own), parts: move parts, own: move own })
+                w.forget(cx, from)
+                w.groups.clear(0)
+                w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
                 return
             } else {
                 // Each set's groups on their own from here on, as they have in DuckDB from the start. Those of a set whose
@@ -1114,12 +1329,10 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
                 }
                 let sets: Vec<u64> = [s for s in 0..p.sets_of.len() if whole != .Some(s)]
                 let within: Vec<bool> = [i > 0 && p.sets_of[sets[i]].all(|k: u64| -> bool { p.sets_of[sets[i - 1]].contains(k) }) for i in 0..sets.len()]
-                let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut w.own, [])
-                for _ in own { w.own.push(parquet.StrTable.new()) }
                 w.unfolding.push(Unfolding { parts: move parts, pairs: move pairs, shared: move shared, whole: whole, sets: move sets, within: move within, own: move own })
-                w.forget(cx)
+                w.forget(cx, from)
                 w.groups.clear(0)
-                w.floor = w.gathered(p)
+                w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
                 return
             }
         }
@@ -1460,15 +1673,24 @@ priv fn read_saved(disk: Disk, f: Shape, v: Saved, nk: u64, j: MergeJob, mut own
 }
 
 /// Forgets every string and what was worked out from them, once nothing gathered refers to them.
-pub fn Worker.forget(mut w: Worker, cx: Context) {
-    for d in 0..w.own.len() { w.own[d] = parquet.StrTable.in_line() }
+/// When `from > 0`, dictionaries and [[Worker.listed]] entries still referenced by instructions before `from` stay in place.
+pub fn Worker.forget(mut w: Worker, cx: Context, from: u64 = 0) {
+    let p: view Prog = cx.progs[w.branch]
+    let (kept, spread) = w.kept_before(p, from)
+    for d in 0..w.own.len() {
+        if kept[d] { continue }
+        w.own[d] = parquet.StrTable.in_line()
+        if d == w.replace_scratch.recent_out { clear_replace_recent(mut w.replace_scratch) }
+    }
     for k in 0..w.caches.len() { w.caches[k] = Cache { state: [], vals: [] } }
     w.past_bar = []
     w.forget_compared()
-    w.listed = []
+    if from == 0 { w.listed = [] } else {
+        for k in 0..w.listed.len() { if !spread[k] { w.listed[k] = Listed {} } }
+    }
     w.apart = []
     let none: Spare = Spare {}
-    if w.regs.len() > 0 { w.fix(cx, mut none) }
+    if w.regs.len() > 0 { w.fix_unkept(cx, kept, mut none) }
 }
 
 /// Bytes of strings a worker holds before it looks for ones to drop.
@@ -1498,22 +1720,9 @@ pub fn Worker.drop_strings(mut w: Worker, cx: Context, maps: Option<[std.ReadMap
 pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64, maps: Option<[std.ReadMap]> = .None, shrink: bool = false) {
     if !shrink && w.made() < w.strings { return }
     let p: view Prog = cx.progs[w.branch]
-    // Which dictionaries belong to what only grows.
-    let kept: Vec<bool> = Vec.filled<bool>(w.own.len(), false)
-    // Whose elements stay where they are, see [[Worker.spread_known]].
-    let spread: Vec<bool> = Vec.filled<bool>(p.spreads.len(), false)
-    for x in p.ins[0..from] {
-        match p.meta[x.dst.to_u64()].names {
-            .Own(d) => { kept[d] = true }
-            // The texts of lists and structs that are there by their parts.
-            .Slot { tree, .. } => { for of in p.trees[tree].names { if of is .Own(d) { kept[d] = true } } }
-            _ => {}
-        }
-        if x.op is .Spread(k) {
-            spread[k] = true
-            for i in 0..p.spreads[k].types.len() { if p.spreads[k].types[i].is_bytes() && i < p.spreads[k].into.len() { kept[p.spreads[k].into[i]] = true } }
-        }
-    }
+    // Which dictionaries belong to what only grows, and whose elements stay where they are (see [[Worker.spread_known]]).
+    let (kept, spread) = w.kept_before(p, from)
+    let before_kept: Vec<bool> = kept.clone()
     let some: bool = p.sink is .Top || p.sink is .Collect && p.order.len() > 0
     if !some {
         for r in p.outs {
@@ -1572,14 +1781,14 @@ pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64, maps: Option<[std
     w.past_bar = []
     w.forget_states_compared()
     let none: Spare = Spare {}
-    if w.regs.len() > 0 { w.fix(cx, mut none) }
+    if w.regs.len() > 0 { w.fix_unkept(cx, before_kept, mut none) }
     w.strings = std.num.max(w.made() * 3, STRING_ROOM)
 }
 
 /// The same before rows would go to disk, unless pages of other processes hold the strings.
-pub fn Worker.shrink_made(mut w: Worker, cx: Context) {
+pub fn Worker.shrink_made(mut w: Worker, cx: Context, from: u64 = 0) {
     if w.own.len() == 0 || w.own.any(|t: parquet.StrTable| -> bool { t.has_mapped() }) { return }
-    w.drop_made(cx, 0, .None, true)
+    w.drop_made(cx, from, .None, true)
 }
 
 /// Whether copying its strings pays: a quarter or more was added to those that the last copy left.
@@ -1596,7 +1805,7 @@ priv fn Worker.made(w: Worker) -> u64 {
 /// What the worker has gathered, in private bytes, with the room that its tables have to grow.
 /// Shared `/dev/shm` page mappings are tracked separately in [[Context.mapped]] so live cached pages aren't charged against private RAM.
 pub fn Worker.gathered(w: Worker, p: Prog) -> u64 {
-    let out: u64 = w.parted
+    let out: u64 = w.parted + w.enums.size()
     for t in w.own { out += t.size() - t.mapped_bytes() }
     match p.sink {
         .Collect => {
@@ -1639,7 +1848,7 @@ priv fn Worker.weight(w: Worker, p: Prog, gathered: u64) -> u64 {
         return std.num.min(gathered, p.weigh_texts(gathered - free - split, split, n))
     }
     if !(p.sink is .Collect) { return gathered }
-    let used: u64 = w.parted
+    let used: u64 = w.parted + w.enums.size()
     for t in w.own { used += t.used() - t.mapped_bytes() }
     for c in w.cols { used += c.bytes() }
     for k in w.apart { used += k.size(false) }
@@ -1673,7 +1882,7 @@ priv const MANY_PIECES: u64 = 32
 /// Counts what the worker gathered, and says whether it should write that out. Rows spread unevenly over workers, so each may
 /// take what others leave until all together have more than the budget. From then on everything goes to disk in the end, what
 /// is still in memory too, so holding more than a worker's share gains nothing. While the process is near its limit, `tight`, a quarter of it is enough.
-pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool, extra_mapped: u64 = 0) -> bool {
+pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool, extra_mapped: u64 = 0, from: u64 = 0) -> bool {
     let mine: u64 = w.gathered(p)
     let weight: u64 = w.weight(p, mine)
     let was: u64 = cx.gathered.fetch_add(weight, .Relaxed)
@@ -1685,7 +1894,7 @@ pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool, extr
         }
         // Texts of rows that a filter dropped are no reason to go to disk.
         if !tight && w.may_shrink() {
-            w.shrink_made(cx)
+            w.shrink_made(cx, from)
             let before: u64 = weight
             mine = w.gathered(p)
             weight = w.weight(p, mine)
@@ -1707,16 +1916,17 @@ pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool, extr
     let most: u64 = if tight { p.room / 4 } else if p.sink is .Collect || p.sets_of.len() > 1 { p.room / 2 } else if p.best is .Some(_) { std.num.min(p.room, cx.room()) } else { p.room }
     // Each piece gets a stretch of its own, and what says where those are stays in memory. A hundred rows each would be too few.
     if p.cut is .Some(c) { if c.pieces() >= MANY_PIECES { most *= 2 } }
-    if mine > std.num.max(most, w.floor * 2) {
+    let kept_bytes: u64 = if from == 0 { 0 } else { kept_own_size(w, w.kept_before(p, from).0) }
+    if std.u64.saturating_sub(mine, kept_bytes) > std.num.max(most, w.floor * 2) {
         // Least and greatest texts that others replaced don't make a worker write its groups out either.
         if tight || !w.may_shrink() { return true }
-        w.shrink_made(cx)
+        w.shrink_made(cx, from)
         let left: u64 = w.gathered(p)
         weight = w.weight(p, left)
         let _ = cx.gathered.fetch_add(weight, .Relaxed)
         let _ = cx.gathered.fetch_sub(w.counted, .Relaxed)
         w.counted = weight
-        if left > std.num.max(most, w.floor * 2) { return true }
+        if std.u64.saturating_sub(left, kept_bytes) > std.num.max(most, w.floor * 2) { return true }
     }
     let .Some(c) = cx.cut_of(p, weight / std.num.max(w.fed, 1)) else { return false }
     p.sink is .Collect && p.order.len() == 0 && w.fed >= std.num.max(FLUSH_ROWS, c.pieces() * LEAST_SHARE)
@@ -1776,11 +1986,11 @@ priv fn Worker.outgrows_pages(mut w: Worker, cx: Context, p: Prog, extra_mapped:
     w.pages_fit == .Some(false) || gathered > all / PAGES_PART
 }
 
-/// Makes room between batches when the workers have gathered what they may, or memory is `tight`.
+/// Makes room between batches, or mid-batch after instruction `from`, when the workers have gathered what they may, or memory is `tight`.
 /// Live shared `/dev/shm` mappings that fit within `shared_room` without cache evictions stay zero-copy instead of being copied into private RAM.
-pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std.ReadMap]> = .None, shared_room: u64 = 0) {
+pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std.ReadMap]> = .None, shared_room: u64 = 0, from: u64 = 0) {
     let p: view Prog = cx.progs[w.branch]
-    if w.own.len() > 0 { w.drop_strings(cx, maps) }
+    if w.own.len() > 0 { w.drop_made(cx, from, maps) }
     if p.room == std.u64.MAX || w.error is .Some(_) { return }
     let able: bool = match p.sink {
         .Collect => p.outs.len() > 0,
@@ -1795,29 +2005,33 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std
     let extra: u64 = if live_shared { 0 } else { mapped }
     // Private pages (and shared mappings under eviction pressure) take more than the strings in them, so those are copied before anything goes to disk.
     if w.holds_pages(p) && (tight || cx.spilling.load(.Relaxed) || ((!live_shared || w.has_own_pages(p)) && w.outgrows_pages(cx, p, extra))) {
-        w.stalled = w.awaits_pages(p)
-        if w.stalled { return }
+        if w.awaits_pages(p) || (maps is .None && w.own.any(|t: parquet.StrTable| -> bool { t.has_mapped() })) {
+            w.stalled = w.awaits_pages(p)
+            return
+        }
         w.end_holding(maps)
         let _ = w.update_mapped(cx)
     }
     let post_extra: u64 = if live_shared { 0 } else { w.update_mapped(cx) }
-    if !able || !w.over_budget(cx, p, tight, post_extra) { return }
+    if !able || !w.over_budget(cx, p, tight, post_extra, from) { return }
     // Whoever runs the pipeline has another way, which sorts the rows and goes to disk with them.
     if w.states.any(|s: State| -> bool { s.spec.keeps() }) { return w.stop(.Retry(.Quantile)) }
     if p.sink is .Collect && p.order.len() > 0 {
         let had: u64 = w.fed
-        w.sift(cx)
+        w.sift(cx, from)
         // That may be room enough for a while.
         if w.fed < had / 2 { return }
     }
     // Never spill while texts are in pages, mapped ones or the one that is still being read, which no table has yet.
     if w.holds_pages(p) || w.own.any(|t: parquet.StrTable| -> bool { t.has_mapped() }) {
-        w.stalled = w.awaits_pages(p)
-        if w.stalled { return }
+        if w.awaits_pages(p) || (maps is .None && w.own.any(|t: parquet.StrTable| -> bool { t.has_mapped() })) {
+            w.stalled = w.awaits_pages(p)
+            return
+        }
         w.end_holding(maps)
         let _ = w.update_mapped(cx)
     }
-    w.flush(cx)
+    w.flush(cx, from, maps)
 }
 
 // ---- Reading ----

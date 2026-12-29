@@ -115,6 +115,7 @@ sql-compare/fuse.py 1 150
 sql-compare/groups_fused.py 1 60
 sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
+sql-compare/spilled_lists.py 1 20
 sql-compare/inequality_joins.py 1 100
 sql-compare/few_spans.py 1 60
 sql-compare/text_extremes.py 1 100
@@ -156,6 +157,7 @@ sql-compare/any_texts.py 1 100
 sql-compare/far_keys.py 1 100
 sql-compare/far_join_keys.py 1 1000
 sql-compare/bignum.py 1 1000
+types/large_enums.py 1
 sql-compare/id_keys.py 1 80
 sql-compare/deleted_limits.py 11 200
 sql-compare/groupings_joined.py 31 700
@@ -258,6 +260,7 @@ functions/geometry_nan.py 1 100
 functions/geoparquet.py 1 60
 functions/geo_boxes.py 1 5
 functions/small_differences.py 1
+types/fixed_lists.py 1 10
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
