@@ -422,12 +422,15 @@ SELECT isfinite(5.5);  -- true
 
 ### signbit
 
-`signbit(x DOUBLE) → BOOLEAN`
+`signbit(x DOUBLE) → BOOLEAN`<br>
+`signbit(x FLOAT) → BOOLEAN`
 
-Whether the sign bit is set. iceblood has no negative zero, so this is `x < 0`.
+Whether the sign bit is set (true for negative values and `-0.0`, false for `0.0` and `NaN`).
 
 ```sql
-SELECT signbit(-1.5);  -- true
+SELECT signbit(-1.5);         -- true
+SELECT signbit(-0.0::DOUBLE); -- true
+SELECT signbit(0.0::DOUBLE);  -- false
 ```
 
 ### nextafter

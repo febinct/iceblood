@@ -194,17 +194,45 @@ priv fn entry_spans(parts: [tabular.Part], b: [u8]) -> (Vec<(u64, u64)>, Vec<u64
     (keys, starts)
 }
 
+priv fn has_alt_forms(parts: [tabular.Part], i: u64) -> bool {
+    parts[i..tabular.part_end(parts, i)].any(|p: tabular.Part| -> bool {
+        p.form == .Value && (p.typ is .Interval | .Float | .Double | .Variant || p.typ.is_rich() || collation_told(p.detail) is .Some(_))
+    })
+}
+
 priv fn merge_maps(parts: [tabular.Part], a: [u8], b: [u8], mut out: Vec<u8>) -> Outcome {
     let (ours, places) = entry_spans(parts, a)
     let (theirs, others) = entry_spans(parts, b)
-    let table = KeyTable.of(b, theirs)
     let taken: Vec<bool> = Vec.filled<bool>(theirs.len(), false)
     push_count(mut out, 0)
-    for i in 0..ours.len() {
-        if table.find(b, theirs, a[ours[i].0..ours[i].1]) is .Some(k) {
-            taken[k] = true
-            out.push_bytes(b[others[k]..others[k + 1]])
-        } else { out.push_bytes(a[places[i]..places[i + 1]]) }
+    if has_alt_forms(parts, 1) {
+        let tongues = collation.Collators.new()
+        let b_norm: Vec<u8> = []
+        let b_spans: Vec<(u64, u64)> = []
+        for (from, _) in theirs {
+            let (at, start): (u64, u64) = (from, b_norm.len())
+            order_part(mut tongues, parts, 1, b, mut at, mut b_norm)
+            b_spans.push((start, b_norm.len()))
+        }
+        let table = KeyTable.of(b_norm, b_spans)
+        let key: Vec<u8> = []
+        for i in 0..ours.len() {
+            key.clear()
+            let at: u64 = ours[i].0
+            order_part(mut tongues, parts, 1, a, mut at, mut key)
+            if table.find(b_norm, b_spans, key) is .Some(k) {
+                taken[k] = true
+                out.push_bytes(b[others[k]..others[k + 1]])
+            } else { out.push_bytes(a[places[i]..places[i + 1]]) }
+        }
+    } else {
+        let table = KeyTable.of(b, theirs)
+        for i in 0..ours.len() {
+            if table.find(b, theirs, a[ours[i].0..ours[i].1]) is .Some(k) {
+                taken[k] = true
+                out.push_bytes(b[others[k]..others[k + 1]])
+            } else { out.push_bytes(a[places[i]..places[i + 1]]) }
+        }
     }
     let n: u64 = ours.len()
     for k in 0..theirs.len() {
@@ -236,8 +264,8 @@ priv const FEW_TO_COMPARE: u64 = 16
 
 /// Whether two of the keys at `spans` in `b`, each of the type of part `i` and after its byte for being null, are equal.
 priv fn map_keys_repeat(parts: [tabular.Part], i: u64, b: [u8], spans: [(u64, u64)]) -> bool {
-    // A month and 30 days are equal but have other bytes.
-    if spans.len() < 2 || !parts[i..tabular.part_end(parts, i)].any(|p: tabular.Part| -> bool { p.form == .Value && p.typ == .Interval }) { return keys_repeat(b, spans) }
+    // Equal values like -0.0/+0.0 or a month/30 days can have different raw bytes.
+    if spans.len() < 2 || !has_alt_forms(parts, i) { return keys_repeat(b, spans) }
     let made: Vec<u8> = []
     let tongues = collation.Collators.new()
     let ends: Vec<(u64, u64)> = []
@@ -553,7 +581,7 @@ priv fn order_body(mut tongues: collation.Collators, parts: [tabular.Part], i: u
                 push_ordered(mut out, w.lo.to_i64() ^ std.i64.MIN)
             } else {
                 let v: i64 = std.bytes.load_i64_le(b, from)
-                push_ordered(mut out, if parts[i].typ is .Float | .Double { ordered_real(unreal(real(v))) } else { v })
+                push_ordered(mut out, if parts[i].typ is .Float | .Double { ordered_real(norm_zero(tidy_bits(v))) } else { v })
             }
         }
         .Struct => order_inside(mut tongues, parts, i, b, mut at, mut out),
