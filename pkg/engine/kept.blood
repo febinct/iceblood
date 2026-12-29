@@ -256,7 +256,7 @@ priv fn is_type(t: sql.TypeName) -> bool { t.name == "enum" || t.name == "enum()
 
 /// The names of an ENUM that a query gives: each text once, in the order they first come in.
 priv fn names_from(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let a: Answer = j.run(prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan)?, pool)?
+    let a: Answer = j.run(prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)?, pool)?
     defer a.close()
     if a.ids.len() != 1 { fail said("the query of an ENUM gives one column, and this gives ${a.ids.len()}") }
     let seen: Map<str, bool> = Map.new()
@@ -443,6 +443,13 @@ pub fn Lake.fill_in(l: Lake, s: sql.Statement, text: str, values: Vec<sql.Expr>,
     expand_statement(l, s, text, values, limits) catch { e => fail e.error.clone() }
 }
 
+/// Expands a temporary view's query against the outer statement `text` and `limits`.
+/// Unlike [[Lake.fill_in]], `text` is the outer statement so it won't name functions inside the view.
+priv fn fill_in_view(l: Lake, q: sql.Query, text: str, limits: Limits) -> sql.Query fails { Error } {
+    let .Query { query } = (expand_statement(l, .Query { query: q.clone() }, text, [], limits, true) catch { e => fail e.error.clone() }) else { return q.clone() }
+    query
+}
+
 /// Only a request for a sequence can be retried after a lookup. Keep its name separate from the diagnostic.
 priv struct Unfilled {
     priv error: Error,
@@ -459,9 +466,9 @@ priv fn Lake.kept_context(l: Lake) -> sql.Kept {
     kept
 }
 
-priv fn expand_statement(l: Lake, s: sql.Statement, text: str, values: Vec<sql.Expr>, limits: Limits) -> sql.Statement fails { Unfilled } {
-    let asks: bool = false
-    if values.len() == 0 && l.kept.macros.len() + l.kept.types.len() + l.kept.sequences.len() + l.kept.variables.len() + l.kept.tables.len() == 0 && l.kept.nulls is .None && !l.kept.descending && !l.kept.idle && !l.kept.first && l.kept.dividing.is_usual() && l.kept.zone.len() == 0 && !l.kept.arrows && l.kept.collation.len() == 0 && !l.kept.options.any(|o: (str, str)| -> bool { o.0 == "pivot_limit" }) {
+priv fn expand_statement(l: Lake, s: sql.Statement, text: str, values: Vec<sql.Expr>, limits: Limits, always: bool = false) -> sql.Statement fails { Unfilled } {
+    let asks: bool = always
+    if !always && values.len() == 0 && l.kept.macros.len() + l.kept.types.len() + l.kept.sequences.len() + l.kept.variables.len() + l.kept.tables.len() == 0 && l.kept.nulls is .None && !l.kept.descending && !l.kept.idle && !l.kept.first && l.kept.dividing.is_usual() && l.kept.zone.len() == 0 && !l.kept.arrows && l.kept.collation.len() == 0 && !l.kept.options.any(|o: (str, str)| -> bool { o.0 == "pivot_limit" }) {
         // Nearly every statement of nearly every session.
         let small: str = std.text.lower(text)
         asks = reads_options(small) || small.contains("getvariable") || small.contains("current_query") || small.contains("pg_get_") || small.contains("format_pg_type") || small.contains("$$") || small.contains("nextval") || small.contains("currval") || small.contains("setval") || small.contains("current_schema") || small.contains("current_database") || small.contains("current_catalog") || small.contains("duckdb_variables") || small.contains("duckdb_sequences") || small.contains("duckdb_functions") || small.contains("histogram")
@@ -472,7 +479,7 @@ priv fn expand_statement(l: Lake, s: sql.Statement, text: str, values: Vec<sql.E
     kept.asked = text.clone()
     // Clients of a server each have a copy of its session, which would give all of them the same numbers.
     if !l.follows { for q in mut kept.sequences { if q.mark == 0 { q.name = "" } } }
-    if reads_options(std.text.lower(text)) {
+    if always || reads_options(std.text.lower(text)) {
         for c in choices() {
             if kept.options.any(|o: (str, str)| -> bool { o.0 == c.name }) { continue }
             let now: str = match c.name {
@@ -542,7 +549,7 @@ priv const WRITTEN: u64 = 10_000
 /// Works out `value` and keeps it.
 priv fn keep_value(j: Job, name: str, value: sql.Expr, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let one: sql.Query = sql.select_from([sql.SelectItem { expr: value.clone(), alias: "v", text: "v" }], [], [])
-    let a: Answer = j.run(prepare_query(one, j.text, j.known, mut lake, pool, j.limits.scan)?, pool)?
+    let a: Answer = j.run(prepare_query(one, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)?, pool)?
     defer a.close()
     if a.rows() != 1 || a.ids.len() != 1 { fail said("a variable has one value, and this gives ${a.rows()}") }
     let typ: str = if a.types[0] is .Nested(_) { exec.part_name(a.shape(0), 0) } else { a.types[0].name() }
