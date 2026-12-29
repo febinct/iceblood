@@ -210,6 +210,20 @@ priv fn settle(mut g: Gather) {
 /// Whether `e` reads a column that was declared as an ENUM. Any other text may be none of the names, and then its cast fails.
 priv fn is_stored_name(e: exec.Ex) -> bool { e.op == .Call(.Word(.NumberOf)) && e.v == STORED_NAMES }
 
+/// The `place`-th name in `joined`, the NUL-separated bytes of [[joined_names]].
+priv fn stored_name_at(joined: str, place: i64) -> Option<str> {
+    if place < 0 { return .None }
+    let raw: Vec<u8> = exec.bytes_of(.Blob, joined)
+    let (at, start): (i64, u64) = (0, 0)
+    for i in 0..raw.len() {
+        if raw[i] != 0 { continue }
+        if at == place { return .Some(std.text.from_utf8_lossy(raw[start..i])) }
+        at += 1
+        start = i + 1
+    }
+    .None
+}
+
 /// `e` with the names of an ENUM's column as the text that it stores, and a UBIGINT's or a HUGEINT's as the decimals, which the scan can
 /// look for.
 priv fn names_as_stored(e: exec.Ex) -> exec.Ex {
@@ -217,6 +231,20 @@ priv fn names_as_stored(e: exec.Ex) -> exec.Ex {
     if e.op == .IsNull && is_stored_name(e.args[0]) { return exec.Ex { args: [e.args[0].args[0].clone()], ..e.clone() } }
     let args: Vec<exec.Ex> = [names_as_stored(a) for a in e.args]
     if e.op == .Call(.Word(.NameAt)) && is_stored_name(args[1]) && args[1].args[1].s == args[0].s { return args[1].args[0].clone() }
+    if e.op is .Eq | .NotEq && is_stored_name(args[0]) && args[1].op == .Const {
+        if stored_name_at(args[0].args[1].s, args[1].v) is .Some(word) { return exec.Ex { args: [args[0].args[0].clone(), exec.Ex.text(word)], ..e.clone() } }
+    }
+    if e.op is .Eq | .NotEq && is_stored_name(args[1]) && args[0].op == .Const {
+        if stored_name_at(args[1].args[1].s, args[0].v) is .Some(word) { return exec.Ex { args: [exec.Ex.text(word), args[1].args[0].clone()], ..e.clone() } }
+    }
+    if e.op == .In && is_stored_name(args[0]) && args[1..].all(|a: exec.Ex| -> bool { a.op == .Const }) {
+        let texts: Vec<exec.Ex> = [args[0].args[0].clone()]
+        let ok: bool = true
+        for a in args[1..] {
+            if stored_name_at(args[0].args[1].s, a.v) is .Some(word) { texts.push(exec.Ex.text(word)) } else { ok = false }
+        }
+        if ok { return exec.Ex { args: move texts, ..e.clone() } }
+    }
     if e.op is .Eq | .NotEq | .Less | .LessEq | .In | .IsNull {
         for a in args { if decimal_below(a) is .Some(x) {
             // The same registers under another name.

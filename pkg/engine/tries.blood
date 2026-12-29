@@ -3,7 +3,7 @@ namespace engine
 
 /// `x` as type `to`, and null where it can't be. An error in `x` itself stays one.
 priv fn try_cast(mut b: Binder, x: sql.Expr, to: sql.TypeName) -> exec.Ex fails { exec.Error } {
-    enums_inside(mut b, try_unnamed(mut b, x, to)?, to, "try_cast")?
+    try_unnamed(mut b, x, to)?
 }
 
 /// The same, but any text can be in place of an ENUM inside of another type.
@@ -83,13 +83,20 @@ priv fn try_inside(mut b: Binder, e: exec.Ex, t: exec.Type) -> exec.Ex fails { e
 priv fn try_map(mut b: Binder, e: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
     let (.Nested(k), .Nested(f)) = (t, e.typ) else { return exec.Ex.null(t) }
     let (mine, parts): (Vec<tabular.Part>, Vec<tabular.Part>) = (b.shapes[f.to_u64()].clone(), b.shapes[k.to_u64()].clone())
-    if tabular.is_union(mine, 0) || tabular.is_tuple(mine, 0) || part_kind(parts[1]) != .Some(.Text) { return exec.Ex.null(t) }
+    if tabular.is_union(mine, 0) || tabular.is_tuple(mine, 0) { return exec.Ex.null(t) }
+    let key_t: exec.Type = part_kind_in(mut b, parts[1]) ?? .Null
+    if !(key_t is .Text | .Enum(_)) { return exec.Ex.null(t) }
     let each: exec.Type = part_type(mut b, parts, 1 + parts[1].size)
     let to: str = type_text(b, each)
     let ours: Vec<u64> = tabular.parts_of(mine, 0)
-    let names: str = std.text.join([in_text(mine[i].name) for i in ours], ", ")
     let values: str = std.text.join(["try_cast(struct_extract(s, ${in_text(mine[i].name)}) as $to)" for i in ours], ", ")
-    in_sql(mut b, ["s"], [e.clone()], "case when s is not null then map([$names], [$values]) end")?
+    if key_t == .Text {
+        let names: str = std.text.join([in_text(mine[i].name) for i in ours], ", ")
+        return in_sql(mut b, ["s"], [e.clone()], "case when s is not null then map([$names], [$values]) end")?
+    }
+    let key_sql: str = type_text(b, key_t)
+    let names: str = std.text.join(["try_cast(${in_text(mine[i].name)} as $key_sql)" for i in ours], ", ")
+    in_sql(mut b, ["s"], [e.clone()], "case when s is not null and len([$names]) = list_count([$names]) then map([$names], [$values]) end")?
 }
 
 priv fn type_with_lists(mut b: Binder, to: sql.TypeName) -> exec.Type fails { exec.Error } {
@@ -101,39 +108,7 @@ priv fn type_with_lists(mut b: Binder, to: sql.TypeName) -> exec.Type fails { ex
 }
 
 priv fn as_type(mut b: Binder, e: exec.Ex, to: sql.TypeName) -> exec.Ex fails { exec.Error } {
-    enums_inside(mut b, as_unnamed(mut b, e, to)?, to, "cast")?
-}
-
-/// `e`, which has type `to` but for the ENUMs inside of it, which are texts here, with `way` ("cast" or "try_cast") applied to these: a
-/// text that isn't one of the names is an error or null.
-priv fn enums_inside(mut b: Binder, e: exec.Ex, to: sql.TypeName, way: str) -> exec.Ex fails { exec.Error } {
-    if e.op == .Null || !(e.typ is .Nested(_)) || !names_enum(to) { return e.clone() }
-    let out: exec.Ex = in_sql(mut b, ["v"], [e.clone()], named_only(to, to.lists, "v", way, 0))?
-    // The fields keep the names that the type gives them.
-    if out.typ == e.typ { out } else { renamed(out, e.typ) }
-}
-
-priv fn names_enum(t: sql.TypeName) -> bool { same_name(t.name, "enum") || t.name == "enum()" || !same_name(t.name, "union") && t.inside.any(|p: (str, sql.TypeName)| -> bool { names_enum(p.1) }) }
-
-/// SQL for `v`, a value of type `t` in `lists` lists, as [[enums_inside]] has it. Parameters of lambdas are numbered by `depth`.
-priv fn named_only(t: sql.TypeName, lists: u64, v: str, way: str, depth: u64) -> str {
-    if !names_enum(t) { return v.clone() }
-    if lists > 0 { return "list_transform($v, lambda e$depth: ${named_only(t, lists - 1, "e$depth", way, depth + 1)})" }
-    if same_name(t.name, "enum") || t.name == "enum()" { return "$way($v as enum(${std.text.join([in_text(w) for w in t.words], ", ")}))::varchar" }
-    let parts: Vec<str> = []
-    if same_name(t.name, "map") {
-        for i in 0..2 { parts.push(named_only(t.inside[i].1, t.inside[i].1.lists + 1, if i == 0 { "map_keys($v)" } else { "map_values($v)" }, way, depth)) }
-        return "case when $v is not null then map(${std.text.join(parts, ", ")}) end"
-    }
-    for i in 0..t.inside.len() {
-        let name: str = t.inside[i].0.clone()
-        let of: view sql.TypeName = t.inside[i].1
-        let key: str = if name.len() > 0 { in_text(name) } else { "${i + 1}" }
-        let part: str = named_only(of, of.lists, "struct_extract($v, $key)", way, depth)
-        parts.push(if name.len() > 0 { "$key: $part" } else { part.clone() })
-    }
-    let all: str = std.text.join(parts, ", ")
-    "case when $v is not null then ${if t.inside[0].0.len() > 0 { "{$all}" } else { "row($all)" }} end"
+    as_unnamed(mut b, e, to)?
 }
 
 priv fn as_unnamed(mut b: Binder, e: exec.Ex, to: sql.TypeName) -> exec.Ex fails { exec.Error } {
