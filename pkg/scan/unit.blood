@@ -1460,9 +1460,11 @@ priv fn open_column(u: Unit, c: u64, file: u64, bytes: parquet.Source, at: objst
         let head_only: bool = false
         let where_at: Option<u64> = at.locate(col.pages[i].offset, plen)
         if where_at is .None && bytes.has_pin(col.pages[i].offset) {
-            plen = std.num.min(plen, PAGE_HEAD)
-            where_at = at.locate(col.pages[i].offset, plen)
-            head_only = where_at is .Some(_)
+            if at.locate_prefix(col.pages[i].offset, plen) is .Some((p, have)) {
+                where_at = .Some(p)
+                plen = have
+                head_only = true
+            }
         }
         let wanted: bool = where_at is .Some(_) && any_live(u.live, from, to)
         refs.push(parquet.PageRef { rows: to - from, at: where_at ?? 0, len: plen, fetched: wanted, home: col.pages[i].offset, head_only: head_only })
@@ -1472,11 +1474,10 @@ priv fn open_column(u: Unit, c: u64, file: u64, bytes: parquet.Source, at: objst
     let dict: (u64, u64) = match at.locate(col.dict.off, col.dict.len) {
         .Some(p) => (p, col.dict.len),
         .None => if col.dict.len > 0 && bytes.has_pin(col.dict.off) {
-            let dlen: u64 = std.num.min(col.dict.len, PAGE_HEAD)
-            match at.locate(col.dict.off, dlen) {
-                .Some(p) => {
+            match at.locate_prefix(col.dict.off, col.dict.len) {
+                .Some((p, have)) => {
                     dict_head_only = true
-                    (p, dlen)
+                    (p, have)
                 }
                 .None => (0, 0),
             }
@@ -1642,9 +1643,21 @@ priv const PAGE_HEAD: u64 = 256
 /// Shorter parts of a page are read along, as a read of its own for what follows costs more.
 priv const LEAST_HOLE: u64 = 4096
 
-/// What of `at` has to be read of the file: all but what follows the header of the `wanted` pages that are decompressed at `homes`. Pages
-/// that no row is wanted of are read as well where `at` spans them, since a reader may look at them too.
-priv fn beside_homes(at: objstore.ReadPlan, wanted: Vec<objstore.Range>, homes: Vec<parquet.Home>) -> Vec<objstore.Range> {
+/// What of `at` has to be read of the file: all but what follows the header of the `wanted` pages that are decompressed at `homes`,
+/// and none of the pages whose header bytes are cached in `heads`.
+priv fn beside_homes(at: objstore.ReadPlan, wanted: Vec<objstore.Range>, homes: Vec<parquet.Home>, heads: Vec<(u64, u64, u64)> = []) -> Vec<objstore.Range> {
+    if heads.len() > 0 {
+        let out: Vec<objstore.Range> = []
+        for r in wanted {
+            if heads.any(|h: (u64, u64, u64)| -> bool { h.0 == r.off }) { continue }
+            if r.len >= PAGE_HEAD + LEAST_HOLE && homes.any(|h: parquet.Home| -> bool { h.home == r.off }) {
+                out.push(objstore.Range { off: r.off, len: PAGE_HEAD })
+            } else {
+                out.push(r)
+            }
+        }
+        return out
+    }
     let holes: Vec<objstore.Range> = [objstore.Range { off: r.off + PAGE_HEAD, len: r.len - PAGE_HEAD } for r in wanted if r.len >= PAGE_HEAD + LEAST_HOLE && homes.any(|h: parquet.Home| -> bool { h.home == r.off })]
     holes.sort_by { a, b => a.off.cmp(b.off) }
     let out: Vec<objstore.Range> = []
