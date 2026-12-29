@@ -64,9 +64,9 @@ priv fn plan_relations(move rels: Vec<Relation>, move specs: Vec<ScanSpec>, pool
         let spec: ScanSpec = std.mem.replace<ScanSpec>(mut wants[bare.len()], ScanSpec { columns: [], ranges: [] })
         let b: Bare = match move one {
             .Files(f) => Bare.of(Plan.new(move f, move spec, opt)),
-            .Table(t) => plan_bare(t, .None, move spec, pool, opt)?,
+            .Table(t) => plan_bare(move t, .None, move spec, pool, opt)?,
             .Listed { table, files, seen } => {
-                let b: Bare = plan_bare(table, .Some(move files), move spec, pool, opt)?
+                let b: Bare = plan_bare(move table, .Some(move files), move spec, pool, opt)?
                 b.seen = .Some(seen)
                 b
             }
@@ -492,6 +492,112 @@ priv fn predicates(spec: ScanSpec, t: tabular.Table, files: u64 = std.u64.MAX) -
     out
 }
 
+/// Precomputed per-column table metadata shared across every file of a scan in [[plan_bare]].
+priv struct SpecFields {
+    priv field_idx: Vec<Option<u64>>,
+    priv base_absent: Vec<Const>,
+    priv has_float: bool,
+    priv has_file_val: bool,
+    priv has_part_specs: bool,
+}
+
+priv fn spec_fields(t: tabular.Table, spec: ScanSpec) -> SpecFields {
+    let field_idx: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(spec.columns.len())
+    let base_absent: Vec<Const> = Vec.with_capacity<Const>(spec.columns.len())
+    let has_float: bool = false
+    let has_file_val: bool = false
+    for col in spec.columns {
+        if col.kind == .Float { has_float = true }
+        if col.field_id is tabular.FILE_ID | tabular.FIRST_ROW_ID | tabular.FILE_SEQ_ID { has_file_val = true }
+        let idx: Option<u64> = .None
+        for i in 0..t.fields.len() {
+            if t.fields[i].id == col.field_id {
+                idx = .Some(i)
+                break
+            }
+        }
+        field_idx.push(idx)
+        let v: tabular.Datum = .Null
+        let of: tabular.Type = .Other
+        if idx is .Some(i) {
+            v = t.fields[i].initial.clone()
+            of = t.fields[i].typ
+        } else if col.part is .Some(_) {
+            for f in t.fields { for (id, typ, initial) in f.within { if id == col.field_id { v = initial.clone(); of = typ } } }
+        }
+        base_absent.push(match v {
+            .Null | .Unsaid => .Null,
+            .Int(x) => .Int(x),
+            .Text(x) => .Text(x.clone()),
+            .Raw(x) => raw_const(of, x),
+        })
+    }
+    let has_part_specs: bool = t.specs.any(|ps: tabular.PartSpec| -> bool { ps.fields.len() > 0 })
+    SpecFields { field_idx: move field_idx, base_absent: move base_absent, has_float: has_float, has_file_val: has_file_val, has_part_specs: has_part_specs }
+}
+
+priv fn absent_values_fast(e: tabular.Entry, t: tabular.Table, spec: ScanSpec, sf: SpecFields) -> Vec<Const> {
+    if !sf.has_file_val && (!sf.has_part_specs || e.partition.len() == 0) { return sf.base_absent.clone() }
+    let out: Vec<Const> = sf.base_absent.clone()
+    let ps: Option<tabular.PartSpec> = if sf.has_part_specs && e.partition.len() > 0 { t.spec(e.spec_id) } else { .None }
+    for c in 0..spec.columns.len() {
+        let id: i32 = spec.columns[c].field_id
+        if sf.has_file_val {
+            if file_value(e, id) is .Some(v) {
+                out[c] = move v
+                continue
+            }
+        }
+        if ps is .Some(s) {
+            for i in 0..std.num.min(s.fields.len(), e.partition.len()) {
+                if s.fields[i].source_id == id && s.fields[i].transform == .Identity && e.partition[i] != .Unsaid {
+                    let of: tabular.Type = if sf.field_idx[c] is .Some(fi) { t.fields[fi].typ } else { .Other }
+                    out[c] = match e.partition[i] {
+                        .Null | .Unsaid => .Null,
+                        .Int(x) => .Int(x),
+                        .Text(x) => .Text(x.clone()),
+                        .Raw(x) => raw_const(of, x),
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn set_same_fast(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: ScanSpec, sf: SpecFields) {
+    if !sf.has_file_val && (!sf.has_part_specs || e.partition.len() == 0) && e.bounds.len() == 0 {
+        for c in 0..spec.columns.len() {
+            let col: view Column = spec.columns[c]
+            if col.nested.len() > 0 || col.part is .Some(_) || spec.is_made(c) || col.unit is .Words { .. } { continue }
+            if sf.field_idx[c] is .Some(fi) && t.fields[fi].typ == .Unknown { f.same[c] = f.absent[c] != .Unread }
+        }
+        return
+    }
+    for c in 0..spec.columns.len() {
+        let col: view Column = spec.columns[c]
+        if col.nested.len() > 0 || col.part is .Some(_) || spec.is_made(c) || col.unit is .Words { .. } { continue }
+        let .Some(fi) = sf.field_idx[c] else { continue }
+        let of: view tabular.Field = t.fields[fi]
+        if sf.has_file_val && file_value(e, col.field_id) is .Some(_) { f.same[c] = true; continue }
+        if of.typ == .Unknown || (sf.has_part_specs && e.partition.len() > 0 && tabular.is_partition(t, e, of)) { f.same[c] = f.absent[c] != .Unread; continue }
+        if e.bounds.len() == 0 { continue }
+        let v: Const = match tabular.only_value(of, e) {
+            .Some(.Null) => .Null,
+            .Some(.Int(x)) => .Int(x),
+            .Some(.Text(x)) => .Text(x),
+            _ => continue,
+        }
+        f.absent[c] = move v
+        f.same[c] = true
+    }
+}
+
+priv fn no_nans_fast(e: tabular.Entry, spec: ScanSpec, has_float: bool) -> Vec<bool> {
+    if !has_float || e.bounds.len() == 0 { return [false for _ in spec.columns] }
+    no_nans(e, spec)
+}
+
 /// What the columns that `e` might lack read as there.
 priv fn absent_values(e: tabular.Entry, t: tabular.Table, spec: ScanSpec) -> Vec<Const> fails { ScanError } {
     let out: Vec<Const> = []
@@ -620,7 +726,7 @@ priv fn delivered_ids(spec: ScanSpec) -> Vec<i32> { [c.field_id for c in spec.co
 pub fn plan_table(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move want: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Plan
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
 {
-    let bare: Bare = plan_bare(t, move known, move want, pool, opt)?
+    let bare: Bare = plan_bare(t.clone(), move known, move want, pool, opt)?
     let some: Vec<Plan> = finish_plans([move bare], pool, opt)?
     let .Some(p) = some.try_pop() else { fail nothing_ran() }
     p
@@ -664,7 +770,7 @@ priv fn finish_plans(move bare: Vec<Bare>, pool: objstore.Pool, opt: ScanOptions
     out
 }
 
-priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move want: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Bare
+priv fn plan_bare(move t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move want: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Bare
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
 {
     check_filters(want)?
@@ -739,7 +845,7 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
     }
     // Those of equality deletes aren't known yet and take places all the same.
     if spec.nearest is .Some(n) && deletes.any(|e: tabular.Entry| -> bool { e.content == .EqualityDeletes }) { spec.nearest = .Some(Nearest { least: std.num.max(n.least, n.aim), ..n }) }
-    let found: Vec<Option<Found>> = if spec.nearest is .Some(_) { nearest_rows(t, data, gone, spec, pool, mut stats, mut fars)? } else if spec.only is .None && opt.takes(.TextIndex) { search_files(t, data, spec, pool, mut stats)? } else { [] }
+    let found: Vec<Option<Found>> = if spec.nearest is .Some(_) { nearest_rows(t, data, gone, spec, pool, mut stats, mut fars)? } else if spec.only is .None && opt.takes(.TextIndex) && spec.search.len() > 0 { search_files(t, data, spec, pool, mut stats)? } else { [] }
     if spec.only is .Some(only) && found.len() > 0 { spec.only = .Some(narrowed(only, data, found)) }
     if found.len() > 0 {
         let some: Vec<tabular.Entry> = []
@@ -752,7 +858,7 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
         }
         data = move some
     }
-    let counts: Map<str, Vec<Tally>> = if opt.takes(.TextIndex) { tally_files(t, data, hits, spec, pool)? } else { Map.new() }
+    let counts: Map<str, Vec<Tally>> = if opt.takes(.TextIndex) && (spec.only is .Some(_) || spec.columns.any(|c: Column| -> bool { c.tally.len() > 0 })) { tally_files(t, data, hits, spec, pool)? } else { Map.new() }
     if spec.order is .Some(o) { data.sort_by { (a: tabular.Entry, b: tabular.Entry) -> Ordering => {
         let by: Ordering = entry_places(t, a, spec, o).0.cmp(entry_places(t, b, spec, o).0)
         if by == .Equal { o.compare(entry_text(t, a, spec, o), entry_text(t, b, spec, o)) } else { by }
@@ -760,21 +866,26 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
     // Files named one by one keep the order in which they were.
     if spec.aged && snap.list.len() > 0 { by_age(mut data) }
     let answered: u64 = 0
+    let sf: SpecFields = spec_fields(t, spec)
+    let want_counts: bool = opt.takes(.Counts)
+    let has_fars: bool = fars.len() > 0
+    let has_counts: bool = counts.len() > 0
+    let has_hits: bool = hits.len() > 0
     for e in data {
         let .Some(format) = format_of(e.format) else { fail unsupported(e.url, "data files in ${e.format}") }
         let is_in: bool = e.inline.len() > 0
-        let f = DataFile { url: e.url.clone(), size: e.size, format: format, frozen: !is_in && !objstore.may_change(e.url), absent: absent_values(e, t, spec)?, no_nans: no_nans(e, spec), seq: e.seq, rows: e.rows, foot: foot_of(e), inline: e.inline.clone(), encryption_key: e.encryption_key.bytes.clone(), by_name: e.by_name, first_row: e.first_row, same: [false for _ in spec.columns] }
+        let f = DataFile { url: e.url.clone(), size: e.size, format: format, frozen: !is_in && !objstore.may_change(e.url), absent: absent_values_fast(e, t, spec, sf), no_nans: no_nans_fast(e, spec, sf.has_float), seq: e.seq, rows: e.rows, foot: foot_of(e), inline: e.inline.clone(), encryption_key: e.encryption_key.bytes.clone(), by_name: e.by_name, first_row: e.first_row, same: [false for _ in spec.columns] }
         if numbers { f.start = starts.lookup(aged_url(e)) ?? 0 }
         if format == .Json { f.form = json_form(e.format) }
         if format == .Csv { f.csv = csv_form(e.format) catch { _ => fail bad_table(e.url, "invalid CSV format description") } }
-        if opt.takes(.Counts) { set_same(mut f, e, t, spec) }
+        if want_counts { set_same_fast(mut f, e, t, spec, sf) }
         if format == .Positions { set_path(mut f, e, spec) }
-        if hits.get_view(e.url) is .Some(h) {
+        if has_hits { if hits.get_view(e.url) is .Some(h) {
             f.keep = [x.to_u64() for x in h.rows]
             if stand_in(h, mut f, spec) { answered += 1 }
-        }
-        if format == .Parquet && fars.lookup(e.url) is .Some(xs) { f.fars = xs.clone() }
-        if format == .Parquet && take_tallies(mut counts, e.url, mut f) { answered += 1 }
+        } }
+        if has_fars && format == .Parquet { if fars.lookup(e.url) is .Some(xs) { f.fars = xs.clone() } }
+        if has_counts && format == .Parquet && take_tallies(mut counts, e.url, mut f) { answered += 1 }
         if spec.order is .Some(o) {
             let (best, worst) = entry_places(t, e, spec, o)
             f.best = best
@@ -791,7 +902,7 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
     open_positions(mut p, data, pool)?
     for i in 0..data.len() {
         // With few rows of a file wanted, most of a column may not be.
-        if p.files[i].format == .Parquet && p.files[i].live is .None && p.files[i].keep.len() == 0 { p.files[i].likely = likely_reads(t, data[i], p.spec, p.files[i].same) }
+        if data[i].sizes.len() > 0 && p.files[i].format == .Parquet && p.files[i].live is .None && p.files[i].keep.len() == 0 { p.files[i].likely = likely_reads(t, data[i], p.spec, p.files[i].same) }
     }
     if data.len() == 0 { deletes = [] }
     if gone.len() > 0 {
@@ -800,7 +911,7 @@ priv fn plan_bare(t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move
             uncount(mut p.files[i], data[i].rows)
         }
     }
-    Bare { plan: move p, table: .Some(t.clone()), data: move data, deletes: move deletes, preds: move preds, placed: gone.len() > 0 }
+    Bare { plan: move p, table: .Some(move t), data: move data, deletes: move deletes, preds: move preds, placed: gone.len() > 0 }
 }
 
 /// Reads the deletes of all of `bare` in one round and applies them. If a scan of the data files follows, as `scans` says, their
@@ -1143,6 +1254,7 @@ priv fn count_files(mut p: Plan, t: tabular.Table, data: Vec<tabular.Entry>, del
     if p.spec.only is .Some(_) { return }
     for i in 0..data.len() {
         let e: view tabular.Entry = data[i]
+        if e.rows == 0 { continue }
         // Which of the kept rows are deleted, or null, isn't known.
         let some: bool = p.files[i].keep.len() > 0
         if some && deletes.len() > 0 { continue }
