@@ -299,12 +299,20 @@ pub struct Worker {
     priv top_keys: Option<TopKeys> = .None,
     /// The table's lookups when it was half full, 0 before.
     priv half: u64 = 0,
+    /// Reusable scratch buffers for [[copy_strings]] to avoid per-batch heap allocations.
+    priv copy_ids: Vec<u64> = [],
+    priv copy_out: Vec<i64> = [],
 }
 
 /// More groups than this no longer fit the cache.
 priv const LOCAL_GROUPS: u64 = 65_536
 /// The same where strings are among the keys, which take the cache too.
 priv const LOCAL_TEXTS: u64 = 16_384
+/// Minimum per-worker text-key group table limit when scaled down for many workers.
+priv const MIN_LOCAL_TEXTS: u64 = 4_096
+
+/// Per-worker pre-freeze group limit for text keys: keeps total pre-freeze hash-table work bounded across many cores.
+priv fn text_limit(workers: u64) -> u64 { std.num.clamp(LOCAL_TEXTS * 4 / std.num.max(workers, 1), MIN_LOCAL_TEXTS, LOCAL_TEXTS) }
 /// A table twice as large takes the place of one whose groups were looked up so many times each. The second is for texts among the keys.
 priv const REPEATED: u64 = 4
 priv const REPEATED_TEXTS: u64 = 32
@@ -347,7 +355,7 @@ pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Work
     w.storing = storing(p)
     for (_, d) in p.held { w.own[d].hold_pages() }
     for d in carried_texts(p) { w.own[d].known_part = CARRIED_KNOWN_PART }
-    if w.storing.contains(.Keys) { w.limit = LOCAL_TEXTS }
+    if w.storing.contains(.Keys) { w.limit = text_limit(cx.workers) }
     for _ in p.trees { w.kids.push([]) }
     for t in p.looks { w.sights.push(Sight.new(t.len())) }
     for _ in p.calls { w.caches.push(Cache { state: [], vals: [] }) }
@@ -2235,12 +2243,19 @@ priv fn all_from(xs: [i64], least: u64) -> bool {
 priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from: Names, r: u64, out: u64, mut cache: Cache, lasting: u64, mut d: Reg, n: u64, maps: Option<[std.ReadMap]> = .None) {
     if from is .Scan(c) && !d.nulls && !d.bad && all_from(w.regs[r].vals[0..n], lasting) {
         // Strings of this batch alone, of which only empty ones come again.
-        let all: Vec<u64> = [w.regs[r].vals[i].to_u64() for i in 0..n]
-        let new: Vec<i64> = Vec.with_capacity<i64>(n)
+        let all: Vec<u64> = std.mem.replace<Vec<u64>>(mut w.copy_ids, [])
+        all.clear()
+        if all.cap() < n { all.reserve(n - all.len()) }
+        for i in 0..n { all.push(w.regs[r].vals[i].to_u64()) }
+        let new: Vec<i64> = std.mem.replace<Vec<i64>>(mut w.copy_out, [])
+        new.clear()
+        if new.cap() < n { new.reserve(n - new.len()) }
         let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[out], parquet.StrTable.gone())
         store_all(w.storing[out], mut into, names[c], all, lasting, mut new, maps)
         w.own[out] = move into
         let _ = std.slice.copy_from<i64>(mut d.vals.slice_mut(0, n), new[0..n])
+        w.copy_ids = move all
+        w.copy_out = move new
         return
     }
     let rows: Vec<u64> = []
@@ -2545,7 +2560,7 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
     // Rising keys cost no look, and the merge can pass by tables that share none.
     let few: bool = !w.groups.rising && w.groups.frozen == 0 && (w.fed - n) * 20 < w.fed
     // The next rows may bring few strings again, and get the room for that anew.
-    if w.limit == LOCAL_GROUPS && w.stores_texts(n) { w.limit = LOCAL_TEXTS }
+    if w.limit == LOCAL_GROUPS && w.stores_texts(n) { w.limit = text_limit(cx.workers) }
     let was: u64 = w.loose
     if w.own.len() == 0 { w.sketch_keys() }
     w.passed += w.fed
@@ -2574,7 +2589,10 @@ priv fn Worker.stores_texts(w: Worker, n: u64) -> bool {
 /// Gives a table that was just frozen the room that it may need until it is set aside. Growing by doubling copies its columns, and each copy
 /// goes to memory that was not in use yet. Pages of the room that no group takes are never touched.
 priv fn Worker.make_frozen_room(mut w: Worker, cx: Context) {
-    let n: u64 = std.num.max(w.limit, LOCAL_GROUPS) * FROZEN_GROUPS + BATCH
+    let full: u64 = std.num.max(w.limit, LOCAL_GROUPS) * FROZEN_GROUPS + BATCH
+    // On a worker's first part the remaining scan size is unknown; pre-reserving `full` across many cores triggers
+    // simultaneous multi-MB mmap allocations and mmap_lock contention on medium scans.
+    let n: u64 = if w.parts.len() == 0 { std.num.min(full, std.num.max(w.groups.n * 4, 16_384)) } else { full }
     // A state has up to seven columns, few have more than two.
     let columns: u64 = w.groups.nk + w.states.len() * 2 + 1
     if n * columns * 8 > cx.disk.memory / cx.workers / ROOM_SHARE { return }
