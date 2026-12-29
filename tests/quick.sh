@@ -41,6 +41,8 @@ mcp/check.py
 mcp/oauth.py
 server/auth.py
 server/flight.py
+server/access.py
+server/hidden_tables.py
 mcp/hostile.py 1 12 6
 ducklake/compare.py --rounds 6
 ducklake/codecs.py
