@@ -173,6 +173,7 @@ syntax/queries.py 1 400
 syntax/samples.py
 syntax/session.py
 syntax/lambda_syntax.py
+syntax/macro_names.py 1 40
 syntax/expressions.py
 syntax/collate.py 1 300
 zones/clocks.py 1 100
