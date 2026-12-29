@@ -102,7 +102,7 @@ Each statement reads one snapshot per table. In a transaction, the snapshot is p
 
 ### Binding and rewriting
 
-The binder resolves names and types and turns subqueries into joins; uncorrelated scalar subqueries run once, before their consumer ([bind.blood](../pkg/engine/bind.blood), [depend.blood](../pkg/engine/depend.blood), [subquery.blood](../pkg/engine/subquery.blood)). Bare `SELECT *` over a single scan or held table (such as a view over a wide Parquet file set) emits the scan's visible columns directly without expanding stars or wrapping an identity projection. The logical plan is the `Plan` enum in [plan.blood](../pkg/engine/plan.blood).
+The binder resolves names and types and turns subqueries into joins; uncorrelated scalar subqueries run once, before their consumer ([bind.blood](../pkg/engine/bind.blood), [depend.blood](../pkg/engine/depend.blood), [subquery.blood](../pkg/engine/subquery.blood)). Inside a view, bare `SELECT *` over a single scan or held table (such as a view over a wide Parquet file set) emits the scan's visible columns directly without expanding stars or wrapping an identity projection. The logical plan is the `Plan` enum in [plan.blood](../pkg/engine/plan.blood).
 
 The rewrites that follow, most of them called from [rewrite.blood](../pkg/engine/rewrite.blood), prune unused columns before running the main rewrite passes and need no cost model. Two use estimates: the fusion of groupings compares the bytes read, and only build sides of few expected rows are shared:
 

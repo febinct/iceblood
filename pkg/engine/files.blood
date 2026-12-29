@@ -383,53 +383,25 @@ priv struct Constant {
     priv label: str = "",
 }
 
-/// The columns with one value for each of `files`, which have the columns `own` themselves.
-priv fn file_constants(files: Vec<scan.PlainFile>, own: Vec<str>, o: FileOptions) -> Vec<Constant> fails { exec.Error } {
+/// The columns with one value for each of `files`, where `has` reports whether the files already have a column of that name.
+priv fn file_constants(files: Vec<scan.PlainFile>, has: |str| -> bool, o: FileOptions) -> Vec<Constant> fails { exec.Error } {
     let more: Vec<Constant> = []
     let hive: Vec<Constant> = hive_columns(files, o)?
     if o.filename is .Some(name) {
-        if own.any(|f: str| -> bool { std.text.eq_ignore_ascii_case(f, name) }) || hive.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, name) }) {
+        if has(name) || hive.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, name) }) {
             fail wrong("the option filename adds a column $name, and the files have one already. `filename = 'another'` gives it another name")
         }
         more.push(Constant { name: name.clone(), typ: .Text, hidden: false, values: file_names(files) })
     }
     for c in move hive { more.push(move c) }
-    if !more.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, FILE_NAME) }) && !own.any(|f: str| -> bool { std.text.eq_ignore_ascii_case(f, FILE_NAME) }) {
+    if !more.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, FILE_NAME) }) && !has(FILE_NAME) {
         more.push(Constant { name: FILE_NAME, typ: .Text, hidden: true, values: file_names(files) })
     }
-    if !more.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, FILE_INDEX) }) && !own.any(|f: str| -> bool { std.text.eq_ignore_ascii_case(f, FILE_INDEX) }) {
+    if !more.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, FILE_INDEX) }) && !has(FILE_INDEX) {
         more.push(Constant { name: FILE_INDEX, typ: .Long, hidden: true, values: [.Int(i.to_i64()) for i in 0..files.len()] })
     }
     if o.tagged { more.push(Constant { name: FILE_TAG, typ: .Long, hidden: true, values: [.Int(i.to_i64()) for i in 0..files.len()] }) }
     more
-}
-
-priv fn file_constants_fields(files: Vec<scan.PlainFile>, fields: [tabular.Field], o: FileOptions) -> Vec<Constant> fails { exec.Error } {
-    let more: Vec<Constant> = []
-    let hive: Vec<Constant> = hive_columns(files, o)?
-    if o.filename is .Some(name) {
-        if fields.any(|f: tabular.Field| -> bool { std.text.eq_ignore_ascii_case(f.name, name) }) || hive.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, name) }) {
-            fail wrong("the option filename adds a column $name, and the files have one already. `filename = 'another'` gives it another name")
-        }
-        more.push(Constant { name: name.clone(), typ: .Text, hidden: false, values: file_names(files) })
-    }
-    for c in move hive { more.push(move c) }
-    if !more.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, FILE_NAME) }) && !fields.any(|f: tabular.Field| -> bool { std.text.eq_ignore_ascii_case(f.name, FILE_NAME) }) {
-        more.push(Constant { name: FILE_NAME, typ: .Text, hidden: true, values: file_names(files) })
-    }
-    if !more.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, FILE_INDEX) }) && !fields.any(|f: tabular.Field| -> bool { std.text.eq_ignore_ascii_case(f.name, FILE_INDEX) }) {
-        more.push(Constant { name: FILE_INDEX, typ: .Long, hidden: true, values: [.Int(i.to_i64()) for i in 0..files.len()] })
-    }
-    if o.tagged { more.push(Constant { name: FILE_TAG, typ: .Long, hidden: true, values: [.Int(i.to_i64()) for i in 0..files.len()] }) }
-    more
-}
-
-priv fn numbers_asked_fields(asked: RowsAsked, o: FileOptions, fields: [tabular.Field], more: Vec<Constant>) -> Vec<tabular.Field> {
-    if !asked.number && !o.row_number && !asked.group { return [] }
-    let out: Vec<tabular.Field> = []
-    if asked.number || o.row_number { out.push(tabular.Field { id: ROW_FIELD, name: ROW_NUMBER, typ: .Long, required: false, initial: .Null, hidden: !o.row_number }) }
-    if asked.group { out.push(tabular.Field { id: tabular.GROUP_ID, name: ROW_GROUP_NUMBER, typ: .Long, required: true, initial: .Null, hidden: true }) }
-    [f.clone() for f in out if !fields.any(|n: tabular.Field| -> bool { std.text.eq_ignore_ascii_case(n.name, f.name) }) && !more.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, f.name) })]
 }
 
 /// Adds the table that `patterns` name to `out`, as `path`. Several more go before it if some files need their
@@ -449,21 +421,17 @@ priv fn open_set(path: Vec<str>, patterns: Vec<str>, o: FileOptions, asked: Rows
     let metas: scan.OpenFooters = open_heads(files, mut heads, o, asked.bytes, mentioned, pool) catch { e => fail file_error(e) }
     defer metas.free()
     let s = FileSchema { fields: [], next: tabular.PLAIN_ID, own: [], shapes: [] }
-    if heads.len() == 1 && files.len() > 1 {
-        let taken: Result<(), exec.Error> = metas.with<Result<(), exec.Error>>(0, |m: parquet.FileMetaData| -> Result<(), exec.Error> { try s.take_single(m, o, heads[0].name, asked.bytes) })
-        if taken is .Err(e) { fail e }
-    } else {
-        for i in 0..heads.len() {
-            if i > 0 && !o.by_name {
-                metas.with<()>(i, |m: parquet.FileMetaData| { s.follow(m, o, asked.bytes) })
-                continue
-            }
-            let taken: Result<(), exec.Error> = metas.with<Result<(), exec.Error>>(i, |m: parquet.FileMetaData| -> Result<(), exec.Error> { try s.take(m, o, heads[i].name, asked.bytes) })
-            if taken is .Err(e) { fail e }
+    let single: bool = heads.len() == 1 && files.len() > 1
+    for i in 0..heads.len() {
+        if i > 0 && !o.by_name {
+            metas.with<()>(i, |m: parquet.FileMetaData| { s.follow(m, o, asked.bytes) })
+            continue
         }
+        let taken: Result<(), exec.Error> = metas.with<Result<(), exec.Error>>(i, |m: parquet.FileMetaData| -> Result<(), exec.Error> { try s.take(m, o, heads[i].name, asked.bytes, single) })
+        if taken is .Err(e) { fail e }
     }
-    let more: Vec<Constant> = file_constants_fields(files, s.fields, o)?
-    let made: Vec<tabular.Field> = numbers_asked_fields(asked, o, s.fields, more)
+    let more: Vec<Constant> = file_constants(files, |n: str| -> bool { s.fields.any(|f: tabular.Field| -> bool { std.text.eq_ignore_ascii_case(f.name, n) }) }, o)?
+    let made: Vec<tabular.Field> = numbers_asked(asked, o, |n: str| -> bool { s.fields.any(|f: tabular.Field| -> bool { std.text.eq_ignore_ascii_case(f.name, n) }) }, more)
     let place: str = std.text.join(patterns, ", ")
     let ids: Vec<i32> = [FIRST_CONSTANT - c.to_i32() for c in 0..more.len()]
     let entries: Vec<tabular.Entry> = Vec.with_capacity<tabular.Entry>(files.len())
@@ -548,11 +516,12 @@ priv struct RowsAsked {
 }
 
 /// The columns for that, except where a column of the files or a constant has the name.
-priv fn numbers_asked(asked: RowsAsked, o: FileOptions, own: Vec<str>, more: Vec<Constant>) -> Vec<tabular.Field> {
+priv fn numbers_asked(asked: RowsAsked, o: FileOptions, has: |str| -> bool, more: Vec<Constant>) -> Vec<tabular.Field> {
+    if !asked.number && !o.row_number && !asked.group { return [] }
     let out: Vec<tabular.Field> = []
     if asked.number || o.row_number { out.push(tabular.Field { id: ROW_FIELD, name: ROW_NUMBER, typ: .Long, required: false, initial: .Null, hidden: !o.row_number }) }
     if asked.group { out.push(tabular.Field { id: tabular.GROUP_ID, name: ROW_GROUP_NUMBER, typ: .Long, required: true, initial: .Null, hidden: true }) }
-    [f.clone() for f in out if !own.any(|n: str| -> bool { std.text.eq_ignore_ascii_case(n, f.name) }) && !more.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, f.name) })]
+    [f.clone() for f in out if !has(f.name) && !more.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, f.name) })]
 }
 
 /// `fields`, those of the files, with the constants. One that a file has too takes its place there. What `made` has
@@ -670,8 +639,9 @@ priv struct FileColumn {
     priv shape: Option<u64> = .None,
 }
 
-/// Single-head fast path when only one file's schema is read and no schema-group merging runs.
-priv fn FileSchema.take_single(mut s: FileSchema, m: parquet.FileMetaData, o: FileOptions, name: str, bytes: bool) fails { exec.Error } {
+/// Adds the columns of one more file, which is called `name`. With `bytes`, GeoParquet's metadata is left alone.
+/// With `single`, only one file's schema is read and no schema-group merging runs, so its fields are moved directly.
+priv fn FileSchema.take(mut s: FileSchema, m: parquet.FileMetaData, o: FileOptions, name: str, bytes: bool, single: bool = false) fails { exec.Error } {
     if !bytes && m.geo_fault.len() > 0 { fail file_error(scan.geo_error(m, name)) }
     let fields: Vec<tabular.Field> = scan.plain_fields(m, s.next, scan.BytesAs { text: o.text, geo: !bytes })
     if o.nanos {
@@ -680,19 +650,10 @@ priv fn FileSchema.take_single(mut s: FileSchema, m: parquet.FileMetaData, o: Fi
             if fields[k].typ == .Timestamp && is_int96(m, s.next - fields[k].id) { fields[k].typ = .TimestampNs; fields[k].label = "TIMESTAMP_NS" }
         }
     }
-    s.fields = move fields
-    s.next -= m.schema.len().to_i32()
-}
-
-/// Adds the columns of one more file, which is called `name`. With `bytes`, GeoParquet's metadata is left alone.
-priv fn FileSchema.take(mut s: FileSchema, m: parquet.FileMetaData, o: FileOptions, name: str, bytes: bool) fails { exec.Error } {
-    if !bytes && m.geo_fault.len() > 0 { fail file_error(scan.geo_error(m, name)) }
-    let fields: Vec<tabular.Field> = scan.plain_fields(m, s.next, scan.BytesAs { text: o.text, geo: !bytes })
-    if o.nanos {
-        for k in 0..fields.len() {
-            if fields[k].nested.any(|p: tabular.Part| -> bool { is_int96(m, s.next - p.id) }) { fail unsupported("int96_as for ${fields[k].name}, which has times inside a nested value,") }
-            if fields[k].typ == .Timestamp && is_int96(m, s.next - fields[k].id) { fields[k].typ = .TimestampNs; fields[k].label = "TIMESTAMP_NS" }
-        }
+    if single {
+        s.fields = move fields
+        s.next -= m.schema.len().to_i32()
+        return
     }
     let first_file: bool = s.fields.len() == 0
     let by_name: Map<str, u64> = Map.new()
