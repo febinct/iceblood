@@ -111,10 +111,47 @@ priv fn is_only_filtered(spec: ScanSpec, df: DataFile, c: u64) -> bool {
     is_filtered(spec, c) && !col.output && !col.screened && !col.only_null && col.within.len() == 0 && df.keyed.len() == 0 && !trims && !is_ordering(spec, c) && !is_in_either(spec, c)
 }
 
+/// Row groups of `meta` that pass footer-level bounds and row filters, as `(group, first_row)` pairs,
+/// together with the number of row groups ruled out.
+priv fn surviving_groups(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec) -> (Vec<(u64, u64)>, u64) {
+    let inside: Option<Inside> = look_inside(l.cols, l.nests, spec)
+    let out: Vec<(u64, u64)> = []
+    let pruned: u64 = 0
+    let first_row: u64 = 0
+    let kept: u64 = 0
+    for g in 0..meta.row_groups.len() {
+        let rows: u64 = meta.row_groups[g].num_rows.to_u64()
+        let base: u64 = first_row
+        first_row += rows
+        if spec.only_groups is .Some((g_lo, g_hi)) && (g < g_lo || g >= g_hi) { continue }
+        if !spec.wants_rows(df.start + base, df.start + first_row) {
+            pruned += 1
+            continue
+        }
+        while kept < df.keep.len() && df.keep[kept] < base { kept += 1 }
+        if df.keep.len() > 0 && (kept == df.keep.len() || df.keep[kept] >= first_row) {
+            pruned += 1
+            continue
+        }
+        if group_pass_ppm(meta, g, l.cols, df, spec) is .None {
+            pruned += 1
+            continue
+        }
+        if inside is .Some(x) {
+            if group_pass_ppm(meta, g, x.cols, df, x.in_group(meta, g)) is .None {
+                pruned += 1
+                continue
+            }
+        }
+        out.push((g, base))
+    }
+    (move out, pruned)
+}
+
 /// The page indexes that a scan of `df` reads. [[plan_units]] looks at none of a row group that the footer rules out.
 priv fn index_ranges_in(
     meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<u64>>, nests: Vec<Nest>, spec: ScanSpec, opt: ScanOptions,
-    lo: u64, hi: u64, first_row_at: Option<u64>,
+    lo: u64, hi: u64, first_row_at: Option<u64>, only: Vec<(u64, u64)> = [],
 ) -> Vec<objstore.Range> {
     let out: Vec<objstore.Range> = []
     let inside: Option<Inside> = look_inside(cols, nests, spec)
@@ -122,11 +159,14 @@ priv fn index_ranges_in(
     let first_row: u64 = first_row_at ?? 0
     let start: u64 = if first_row_at is .Some(_) { lo } else { 0 }
     let kept: u64 = 0
-    for g in start..std.num.min(hi, meta.row_groups.len()) {
+    let end_g: u64 = std.num.min(hi, meta.row_groups.len())
+    let count: u64 = if only.len() > 0 { only.len() } else { std.u64.saturating_sub(end_g, start) }
+    for step in 0..count {
+        let g: u64 = if only.len() > 0 { only[step].0 } else { start + step }
         let rg: view parquet.RowGroup = meta.row_groups[g]
-        let base: u64 = first_row
-        first_row += rg.num_rows.to_u64()
-        if g < lo { continue }
+        let base: u64 = if only.len() > 0 { only[step].1 } else { first_row }
+        first_row = base + rg.num_rows.to_u64()
+        if only.len() == 0 && g < lo { continue }
         if spec.only_groups is .Some((g_lo, g_hi)) && (g < g_lo || g >= g_hi) { continue }
         if keep_mask is .Some(km) && !km[g] { continue }
         if !spec.wants_rows(df.start + base, df.start + first_row) { continue }
@@ -166,15 +206,18 @@ priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<
     index_ranges_in(meta, df, cols, nests, spec, opt, 0, meta.row_groups.len(), .None)
 }
 
-/// What planning row groups `lo..hi` of `df` reads besides the footer: page indexes, and optionally Bloom filters.
+/// What planning row groups `lo..hi` (or sparse `only` pairs) of `df` reads besides the footer: page indexes, and optionally Bloom filters.
 priv fn beside_range(
     meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec, opt: ScanOptions,
-    lo: u64, hi: u64, first_row: u64, check_blooms: bool,
+    lo: u64, hi: u64, first_row: u64, check_blooms: bool, only: Vec<(u64, u64)> = [],
 ) -> Vec<objstore.Range> {
-    let out: Vec<objstore.Range> = if opt.page_index { index_ranges_in(meta, df, l.cols, l.nests, spec, opt, lo, hi, .Some(first_row)) } else { [] }
+    let out: Vec<objstore.Range> = if opt.page_index { index_ranges_in(meta, df, l.cols, l.nests, spec, opt, lo, hi, .Some(first_row), only) } else { [] }
     if !check_blooms { return out }
     let small: Vec<Option<Vec<i64>>> = small_sets(spec)
-    for g in lo..std.num.min(hi, meta.row_groups.len()) {
+    let end_g: u64 = std.num.min(hi, meta.row_groups.len())
+    let count: u64 = if only.len() > 0 { only.len() } else { std.u64.saturating_sub(end_g, lo) }
+    for step in 0..count {
+        let g: u64 = if only.len() > 0 { only[step].0 } else { lo + step }
         let probes: Vec<Probe> = group_probes(meta, g, l.cols, spec, small)
         if probes.len() == 0 || group_pass_ppm(meta, g, l.cols, df, spec) is .None { continue }
         for p in probes { add_ranges(p, mut out) }
@@ -710,7 +753,33 @@ priv fn plan_units(
     first_row_at: Option<u64> = .None,
     check_blooms: bool = true,
 ) -> Vec<Unit> fails { parquet.Error } {
-    let (cols, nests): (Vec<Option<u64>>, Vec<Nest>) = if layout.len() > 0 { (layout[0].cols.clone(), layout[0].nests.clone()) } else { resolve_all(meta, df, spec) }
+    if layout.len() > 0 {
+        return plan_units_with(file, df, file_len, meta, bytes, at, spec, sets, opt, mut stats, layout[0].cols, layout[0].nests, from, to, first_row_at, check_blooms)?
+    }
+    let (cols, nests): (Vec<Option<u64>>, Vec<Nest>) = resolve_all(meta, df, spec)
+    plan_units_with(file, df, file_len, meta, bytes, at, spec, sets, opt, mut stats, cols, nests, from, to, first_row_at, check_blooms)?
+}
+
+/// Plans row groups `from..to` (or sparse `only` `(group, first_row)` pairs) borrowing `cols` and `nests` without cloning [[Layout]].
+priv fn plan_units_with(
+    file: u64,
+    df: DataFile,
+    file_len: u64,
+    meta: parquet.FileMetaData,
+    bytes: [u8],
+    at: objstore.ReadPlan,
+    spec: ScanSpec,
+    sets: KeySets,
+    opt: ScanOptions,
+    mut stats: ScanStats,
+    cols: Vec<Option<u64>>,
+    nests: Vec<Nest>,
+    from: u64 = 0,
+    to: u64 = 0xffff_ffff_ffff_ffff,
+    first_row_at: Option<u64> = .None,
+    check_blooms: bool = true,
+    only: Vec<(u64, u64)> = [],
+) -> Vec<Unit> fails { parquet.Error } {
     let small: Vec<Option<Vec<i64>>> = small_sets(spec)
     let inside: Option<Inside> = look_inside(cols, nests, spec)
     let out: Vec<Unit> = []
@@ -719,11 +788,14 @@ priv fn plan_units(
     let start_g: u64 = if first_row_at is .Some(_) { from } else { 0 }
     let kept: u64 = 0
     let ng: u64 = meta.row_groups.len()
-    for g in start_g..std.num.min(to, ng) {
+    let end_g: u64 = std.num.min(to, ng)
+    let count: u64 = if only.len() > 0 { only.len() } else { std.u64.saturating_sub(end_g, start_g) }
+    for step in 0..count {
+        let g: u64 = if only.len() > 0 { only[step].0 } else { start_g + step }
         let rows: u64 = meta.row_groups[g].num_rows.to_u64()
-        let base: u64 = first_row
-        first_row += rows
-        if g < from { continue }
+        let base: u64 = if only.len() > 0 { only[step].1 } else { first_row }
+        first_row = base + rows
+        if only.len() == 0 && g < from { continue }
         if spec.only_groups is .Some((g_lo, g_hi)) && (g < g_lo || g >= g_hi) { continue }
         stats.groups += 1
         if !spec.wants_rows(df.start + base, df.start + first_row) {
