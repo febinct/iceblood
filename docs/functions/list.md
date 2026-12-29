@@ -25,7 +25,8 @@ SELECT list_value(1, 2, 3);  -- [1, 2, 3]
 Creates a fixed-length list of its `N` arguments.
 
 ```sql
-SELECT array_value(1, 2);  -- [1, 2] (INTEGER[2])
+SELECT array_value(1, 2);          -- [1, 2]
+SELECT typeof(array_value(1, 2));  -- 'INTEGER[2]'
 ```
 
 ### range
