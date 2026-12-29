@@ -740,9 +740,16 @@ priv fn scattered(parts: Vec<Part>, k: u64) -> bool {
     true
 }
 
+/// Bitmask of grouping output key columns that hold doubles.
+pub fn Prog.key_reals(p: Prog) -> u64 {
+    let m: u64 = 0
+    for k in 0..p.outs.len() { if p.meta[p.outs[k].to_u64()].typ == .Double { m |= 1u64 << k } }
+    m
+}
+
 /// Looks for a key column by which the parts are mostly apart.
 @overflow(wrap)
-priv fn find_zones(parts: Vec<Part>, nk: u64) -> Option<Zones> needs { std.tasks.Tasks } {
+priv fn find_zones(parts: Vec<Part>, nk: u64, reals: u64 = 0) -> Option<Zones> needs { std.tasks.Tasks } {
     for k in 0..std.num.min(nk, 4) {
         if scattered(parts, k) { continue }
         let ends: Vec<(i64, i64)> = std.tasks.par_map<Part, (i64, i64)>(parts, |p: Part| -> (i64, i64) { p.key_bounds(k) })
@@ -752,7 +759,8 @@ priv fn find_zones(parts: Vec<Part>, nk: u64) -> Option<Zones> needs { std.tasks
             lo = std.num.min(lo, a)
             hi = std.num.max(hi, b)
         }
-        if lo >= hi { continue }
+        // Double keys with any negative value may contain -0.0 (i64.MIN) alongside +0.0 (0).
+        if lo >= hi || ((reals >> k) & 1 != 0 && lo < 0) { continue }
         let bits: u64 = bits_for((hi - lo).to_u64())
         let shift: u64 = if bits > ZONE_BITS { bits - ZONE_BITS } else { 0 }
         let sets: Vec<Vec<u64>> = std.tasks.par_map<Part, Vec<u64>>(parts, |p: Part| -> Vec<u64> { zone_bits(p.keys[k], p.sorted == .Some(k), lo, shift) })
@@ -836,7 +844,8 @@ pub struct Packing {
 
 /// A packing of the keys in at most `most` words, if that makes them fewer.
 @overflow(wrap)
-priv fn find_packing(parts: Vec<Part>, nk: u64, most: u64 = 1) -> Option<Packing> needs { std.tasks.Tasks } {
+priv fn find_packing(parts: Vec<Part>, nk: u64, most: u64 = 1, reals: u64 = 0) -> Option<Packing> needs { std.tasks.Tasks } {
+    if reals != 0 { return .None }
     let marked: bool = false
     for x in parts { marked = marked || x.marks.len() > 0 }
     if nk == 1 && !marked { return .None }
@@ -964,7 +973,8 @@ pub struct Ranges {
 priv const SPARSEST_RANGE: u64 = 4
 
 @overflow(wrap)
-priv fn find_ranges(parts: Vec<Part>, nk: u64, packing: Option<Packing>, total: u64, pieces: u64) -> Option<Ranges> needs { std.tasks.Tasks } {
+priv fn find_ranges(parts: Vec<Part>, nk: u64, packing: Option<Packing>, total: u64, pieces: u64, reals: u64 = 0) -> Option<Ranges> needs { std.tasks.Tasks } {
+    if reals != 0 { return .None }
     let lo: i64 = 0
     let bits: u64 = 0
     if packing is .Some(g) {
@@ -1021,7 +1031,7 @@ priv fn tags_of(hs: [u64], mut out: [u32]) requires hs.len() == out.len() {
 /// values keep the numbers of their groups from before, as do states that are `late`. With `tagged`, keys stay as well and `tags` go
 /// to the pieces for them, see [[thin_piece]].
 @overflow(wrap)
-priv fn split_part(mut p: Part, pieces: u64, zones: Option<Zones>, packing: Option<Packing>, by: u64, pairs: bool, ranges: Option<Ranges> = .None, late: Vec<bool> = [], tagged: bool = false) {
+priv fn split_part(mut p: Part, pieces: u64, zones: Option<Zones>, packing: Option<Packing>, by: u64, pairs: bool, ranges: Option<Ranges> = .None, late: Vec<bool> = [], tagged: bool = false, reals: u64 = 0) {
     let tags: Vec<u32> = if tagged { Vec.filled<u32>(p.n, 0) } else { [] }
     let of: Vec<u8> = Vec.filled<u8>(p.n, 0)
     let starts: Vec<u64> = Vec.filled<u64>(pieces + 2, 0)
@@ -1048,7 +1058,8 @@ priv fn split_part(mut p: Part, pieces: u64, zones: Option<Zones>, packing: Opti
                 let first: bool = true
                 for k in 0..p.keys.len() {
                     if (by >> k) & 1 == 0 { continue }
-                    hash_column(p.keys[k][from..from + n], n, first, mut hs.slice_mut(0, n))
+                    if (reals >> k) & 1 != 0 { hash_real_column(p.keys[k][from..from + n], n, first, mut hs.slice_mut(0, n)) }
+                    else { hash_column(p.keys[k][from..from + n], n, first, mut hs.slice_mut(0, n)) }
                     first = false
                 }
                 if first { for i in 0..n { hs[i] = 0 } }
@@ -1122,9 +1133,9 @@ priv fn numbered_from(gid: [u32], first: u64, n: u64) -> bool requires n <= gid.
 /// in this piece, from the piece's first one on, and so it does with `late` states, which it leaves empty. Merges the other states in
 /// the first pass only.
 @overflow(wrap)
-priv fn merge_groups(parts: [Part], piece: u64, specs: Vec<StateSpec>, nk: u64, mask: i64, set: Option<view Vec<u64>>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, any_distinct: bool, pass: u64, ranges: Option<Ranges> = .None, late: Vec<bool> = []) -> (Part, Vec<Vec<u32>>) {
+priv fn merge_groups(parts: [Part], piece: u64, specs: Vec<StateSpec>, nk: u64, mask: i64, set: Option<view Vec<u64>>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, any_distinct: bool, pass: u64, ranges: Option<Ranges> = .None, late: Vec<bool> = [], reals: u64 = 0) -> (Part, Vec<Vec<u32>>) {
     let numbers: bool = any_distinct || late.len() > 0
-    let m: Merging = Merging.new(specs, nk, set)
+    let m: Merging = Merging.new(specs, nk, set, reals)
     m.skips = [specs[s].distinct || late.len() > 0 && late[s] for s in 0..specs.len()]
     if ranges is .Some(r) { m.groups.span(r.lo + (piece << r.shift).to_i64(), r.shift + 1) }
     let (upper, half): (u64, u64) = (0, 0)
@@ -1164,9 +1175,9 @@ pub struct Merging {
     priv idx: Vec<u32>,
 }
 
-pub fn Merging.new(specs: Vec<StateSpec>, nk: u64, set: Option<view Vec<u64>>) -> Merging {
+pub fn Merging.new(specs: Vec<StateSpec>, nk: u64, set: Option<view Vec<u64>>, reals: u64 = 0) -> Merging {
     let m = Merging {
-        groups: Groups.new(nk, 16), skips: [s.distinct for s in specs], outside: Vec.filled<bool>(nk, false), regs: [Reg.new() for _ in 0..nk],
+        groups: Groups.new(nk, 16, reals), skips: [s.distinct for s in specs], outside: Vec.filled<bool>(nk, false), regs: [Reg.new() for _ in 0..nk],
         ks: [k.to_u32() for k in 0..nk], gid: Vec.filled<u32>(BATCH, 0), idx: Vec.filled<u32>(BATCH, 0),
     }
     for s in specs {
@@ -1291,12 +1302,12 @@ priv fn split_pairs(cx: Context, mut parts: Vec<Part>, specs: Vec<StateSpec>, pi
 /// takes another share of them, and `add_pass` puts them together. `dense` tables of them take less memory. `pair_starts` says where
 /// the pairs of each piece start, by part and state, if [[split_pairs]] put them together.
 @overflow(wrap)
-priv fn merge_parts(parts: [Part], piece: u64, specs: Vec<StateSpec>, nk: u64, mask: i64, set: Option<view Vec<u64>>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, pairs: bool, pass: u64, passes: u64, dense: bool = false, ranges: Option<Ranges> = .None, pair_starts: Option<view Vec<Vec<Vec<u64>>>> = .None) -> Part {
+priv fn merge_parts(parts: [Part], piece: u64, specs: Vec<StateSpec>, nk: u64, mask: i64, set: Option<view Vec<u64>>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, pairs: bool, pass: u64, passes: u64, dense: bool = false, ranges: Option<Ranges> = .None, pair_starts: Option<view Vec<Vec<Vec<u64>>>> = .None, reals: u64 = 0) -> Part {
     let any_distinct: bool = false
     for s in specs { any_distinct = any_distinct || s.distinct }
-    let (x, maps) = merge_groups(parts, piece, specs, nk, mask, set, own, shared, any_distinct, pass, ranges)
+    let (x, maps) = merge_groups(parts, piece, specs, nk, mask, set, own, shared, any_distinct, pass, ranges, [], reals)
     if !any_distinct { return x }
-    let seen: Vec<Groups> = [if s.distinct { Groups.new(if s.two { 3 } else { 2 }, 16) } else { Groups.blank() } for s in specs]
+    let seen: Vec<Groups> = [if s.distinct { Groups.new(if s.two { 3 } else { 2 }, 16, if s.real { 2 } else { 0 }) } else { Groups.blank() } for s in specs]
     // Smaller tables when memory is short.
     for g in mut seen { g.dense = dense }
     let regs: Vec<Reg> = [Reg.new(), Reg.new(), Reg.new()]
@@ -1313,7 +1324,8 @@ priv fn merge_parts(parts: [Part], piece: u64, specs: Vec<StateSpec>, nk: u64, m
                 while n < BATCH && e < end {
                     let at: u64 = from.keys[0][e].to_u64() - first
                     let t: u32 = if at < maps[q].len() { maps[q][at] } else { NONE }
-                    if t != NONE && (passes == 1 || pass_of(from.keys[1][e], passes) == pass) {
+                    let pv: i64 = if specs[s].real { norm_zero(from.keys[1][e]) } else { from.keys[1][e] }
+                    if t != NONE && (passes == 1 || pass_of(pv, passes) == pass) {
                         regs[0].vals[n] = t.to_i64()
                         regs[1].vals[n] = from.keys[1][e]
                         if specs[s].two { regs[2].vals[n] = from.keys[2][e] }
@@ -1506,9 +1518,10 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>, held_maps: 
     } else if sets.len() > 0 && nk > 0 && total > SPLIT_GROUPS && !distinct {
         shares = cx.merge_sets(p, mut parts, specs, total, place)
     } else {
+        let reals: u64 = p.key_reals()
         let pieces: u64 = 1
         if sets.len() == 0 && nk > 0 && total > SPLIT_GROUPS { pieces = pieces_for(if distinct && !by_pairs { 0 } else { total }, cx.workers) }
-        let zones: Option<Zones> = if pieces > 1 && !distinct && parts.len() > 1 && total >= 131_072 && loose * 2 < total { find_zones(parts, nk) } else { .None }
+        let zones: Option<Zones> = if pieces > 1 && !distinct && parts.len() > 1 && total >= 131_072 && loose * 2 < total { find_zones(parts, nk, reals) } else { .None }
         // What is left of parts that are otherwise final takes their places in `parts`.
         let whole: Vec<Part> = []
         let alone: Vec<(u64, u64, u64)> = []
@@ -1535,11 +1548,11 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>, held_maps: 
             }
             pieces = std.num.max(2, pieces_for(left, cx.workers))
         }
-        let packing: Option<Packing> = if pieces > 1 { find_packing(parts, nk, std.u64.MAX) } else { .None }
-        let ranges: Option<Ranges> = if pieces > 1 && zones is .None { find_ranges(parts, nk, packing, total, pieces) } else { .None }
+        let packing: Option<Packing> = if pieces > 1 { find_packing(parts, nk, std.u64.MAX, reals) } else { .None }
+        let ranges: Option<Ranges> = if pieces > 1 && zones is .None { find_ranges(parts, nk, packing, total, pieces, reals) } else { .None }
         let late: Vec<bool> = if pieces > 1 && sets.len() == 0 && zones is .None && !distinct { late_states(p, specs, parts, total / pieces) } else { [] }
         let tagged: bool = late.len() > 0 && counted_by(p) is .Some(_)
-        if pieces > 1 { std.tasks.par_for_chunks_mut<Part>(mut parts.slice_mut(0, parts.len()), 1, |_k: u64, mut some: [Part]| { split_part(mut some[0], pieces, zones, packing, std.u64.MAX, !by_pairs, ranges, late, tagged) }) }
+        if pieces > 1 { std.tasks.par_for_chunks_mut<Part>(mut parts.slice_mut(0, parts.len()), 1, |_k: u64, mut some: [Part]| { split_part(mut some[0], pieces, zones, packing, std.u64.MAX, !by_pairs, ranges, late, tagged, reals) }) }
         let width: u64 = if packing is .Some(g) { g.words } else { nk }
         let merges: u64 = std.num.max(sets.len(), pieces)
         let c: view Context = cx
@@ -1577,7 +1590,7 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>, held_maps: 
             let jobs: Vec<u64> = [k for k in 0..merges * passes]
             let made: Vec<Part> = std.tasks.par_map_dynamic<u64, Part>(jobs, 1, |k: u64| -> Part {
                 let set: Option<view Vec<u64>> = if sets.len() > 0 { .Some(sets[k / passes]) } else { .None }
-                merge_parts(parts, 0, specs, nk, -1, set, [], c.dicts, false, k % passes, passes)
+                merge_parts(parts, 0, specs, nk, -1, set, [], c.dicts, false, k % passes, passes, false, .None, .None, reals)
             })
             std.tasks.par_for_chunks_mut(mut made.slice_mut(0, made.len()), passes, |_i: u64, mut some: [Part]| {
                 for q in 1..passes {
@@ -1630,7 +1643,7 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>, held_maps: 
 
 priv fn merge_pair_job(c: Context, p: Prog, parts: Vec<Part>, sets: Vec<Vec<u64>>, specs: Vec<StateSpec>, width: u64, nk: u64, ranges: Option<Ranges>, k: u64) -> (Part, Vec<Vec<u32>>) {
     let set: Option<view Vec<u64>> = if sets.len() > 0 { .Some(sets[k]) } else { .None }
-    let (x, m) = merge_groups(parts, if sets.len() > 0 { 0 } else { k }, specs, width, -1, set, [], c.dicts, true, 0, ranges)
+    let (x, m) = merge_groups(parts, if sets.len() > 0 { 0 } else { k }, specs, width, -1, set, [], c.dicts, true, 0, ranges, [], p.key_reals())
     // Only the groups that may stay have their distinct values counted.
     let left: Option<Vec<u32>> = if sets.len() == 0 && nk > 0 { x.undecided(p) } else { .None }
     if left is .Some(at) { (x.choose(at), renumbered(m, at, x.n)) } else { (move x, move m) }
@@ -1654,7 +1667,7 @@ priv fn merge_share_job(
     let set: Option<view Vec<u64>> = if sets.len() > 0 { .Some(sets[k]) } else { .None }
     let ps: Option<view Vec<Vec<Vec<u64>>>> = if pair_starts.len() > 0 { .Some(pair_starts) } else { .None }
     let x: Part = if late.len() > 0 { merge_best(parts, k, p, specs, width, c.dicts, ranges, late, bar) catch { e => { return Share { n: 0, cols: [], error: .Some(e.clone()) } } } } else {
-        merge_parts(parts, if sets.len() > 0 { 0 } else { k }, specs, width, -1, set, [], c.dicts, false, 0, 1, false, ranges, ps)
+        merge_parts(parts, if sets.len() > 0 { 0 } else { k }, specs, width, -1, set, [], c.dicts, false, 0, 1, false, ranges, ps, p.key_reals())
     }
     if packing is .Some(g) { g.unpack_keys(mut x) }
     // Without keys there is a row even when there was none to read.

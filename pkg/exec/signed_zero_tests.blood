@@ -1,0 +1,133 @@
+/// Unit tests for IEEE-754 signed zero (-0.0) preservation and equality semantics in exec.
+namespace exec
+
+test "signed zero bit primitives, comparisons, IN sets, and maths" {
+    let neg: i64 = unreal(-0.0)
+    let pos: i64 = unreal(0.0)
+    let nan1: i64 = unreal(std.f64.NAN)
+    let nan2: i64 = tidy_bits(0xfff8_0000_0000_0001u64.to_i64())
+    assert neg == std.i64.MIN
+    assert pos == 0
+    assert nan1 == CANON_NAN && nan2 == CANON_NAN
+    assert same_real(neg, pos) && same_real(pos, neg) && same_real(neg, neg) && same_real(nan1, nan2)
+    assert !same_real(neg, unreal(1.0)) && !same_real(neg, nan1)
+    assert ordered_zero(neg) == ordered_zero(pos)
+    assert ordered_zero(unreal(-1.0)) < ordered_zero(neg)
+    assert ordered_zero(pos) < ordered_zero(unreal(1.0))
+    assert ordered_zero(unreal(std.f64.INFINITY)) < ordered_zero(nan1)
+    assert compare_reals(neg, pos) == .Equal
+    assert compare_reals(nan1, nan2) == .Equal
+
+    // Vectorized comparisons and Same.
+    let a: Reg = Reg.new()
+    let b: Reg = Reg.new()
+    let d: Reg = Reg.new()
+    a.vals[0] = neg; b.vals[0] = pos
+    a.vals[1] = pos; b.vals[1] = neg
+    a.vals[2] = neg; b.vals[2] = neg
+    a.vals[3] = nan1; b.vals[3] = nan2
+    a.vals[4] = unreal(-1.0); b.vals[4] = neg
+    d.compare(.Eq, true, a, b, 5)
+    assert d.vals[0] == 1 && d.vals[1] == 1 && d.vals[2] == 1 && d.vals[3] == 1 && d.vals[4] == 0
+    d.compare(.NotEq, true, a, b, 5)
+    assert d.vals[0] == 0 && d.vals[1] == 0 && d.vals[2] == 0 && d.vals[3] == 0 && d.vals[4] == 1
+    d.compare(.Less, true, a, b, 5)
+    assert d.vals[0] == 0 && d.vals[1] == 0 && d.vals[2] == 0 && d.vals[3] == 0 && d.vals[4] == 1
+    d.compare(.LessEq, true, a, b, 5)
+    assert d.vals[0] == 1 && d.vals[1] == 1 && d.vals[2] == 1 && d.vals[3] == 1 && d.vals[4] == 1
+    d.same(a, b, true, 5)
+    assert d.vals[0] == 1 && d.vals[1] == 1 && d.vals[2] == 1 && d.vals[3] == 1 && d.vals[4] == 0
+
+    // RealToTruth and NegReal.
+    d.convert(.RealToTruth, a, 5)
+    assert d.vals[0] == 0 && d.vals[1] == 0 && d.vals[2] == 0 && d.vals[3] == 1 && d.vals[4] == 1
+    d.convert(.NegReal, a, 5)
+    assert d.vals[0] == pos && d.vals[1] == neg && d.vals[2] == pos && d.vals[3] == CANON_NAN && d.vals[4] == unreal(1.0)
+
+    // signbit (.IsNegative), HashReal, HashSingle, Even.
+    d.maths(.IsNegative, a, a, a, 5)
+    assert d.vals[0] == 1 && d.vals[1] == 0 && d.vals[2] == 1 && d.vals[3] == 0 && d.vals[4] == 1
+    let hr: Reg = Reg.new()
+    hr.maths(.HashReal, a, a, a, 5)
+    assert hr.vals[0] == hr.vals[1] && hr.vals[0] == hr.vals[2]
+    let hs: Reg = Reg.new()
+    hs.maths(.HashSingle, a, a, a, 5)
+    assert hs.vals[0] == hs.vals[1] && hs.vals[0] == hs.vals[2]
+    d.maths(.Even, a, a, a, 5)
+    assert d.vals[0] == neg && d.vals[1] == pos && d.vals[4] == unreal(-2.0)
+
+    // IntSet with reals.
+    let set = IntSet { vals: [0, unreal(1.5)], large: [], unknown: false, reals: true }
+    d.in_set(a, set, 5)
+    assert d.vals[0] == 1 && d.vals[1] == 1 && d.vals[2] == 1 && d.vals[3] == 0 && d.vals[4] == 0
+}
+
+test "Groups and Partition merge -0.0 and +0.0 while keeping sole -0.0" {
+    let neg: i64 = unreal(-0.0)
+    let pos: i64 = unreal(0.0)
+    // Group with only -0.0 preserves -0.0.
+    let g1: Groups = Groups.new(1, 16, 1)
+    let r: Reg = Reg.new()
+    for i in 0..64 { r.vals[i] = neg }
+    let gid: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    assert g1.assign([r.clone()], [0], 64, mut gid)
+    assert g1.n == 1 && g1.keys[0][0] == neg
+
+    // Group with -0.0 and +0.0 collapses to 1 group, and Groups.find matches both.
+    let g2: Groups = Groups.new(1, 16, 1)
+    for i in 0..64 { r.vals[i] = if i % 2 == 0 { neg } else { pos } }
+    assert g2.assign([r.clone()], [0], 64, mut gid)
+    assert g2.n == 1 && (g2.keys[0][0] == neg || g2.keys[0][0] == pos)
+    g2.freeze()
+    assert g2.assign([r.clone()], [0], 64, mut gid)
+    assert g2.n == 1
+    let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+    let guess: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    let found: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    g2.find([r], [0], false, 64, mut codes, mut guess, mut found)
+    for i in 0..64 { assert found[i] == 0 }
+
+    // Clearing a real-key Groups with room > 0 must wipe stale hash slots.
+    let g3: Groups = Groups.new(1, 16, 1)
+    let r2: Reg = Reg.new()
+    for i in 0..64 { r2.vals[i] = unreal(i.to_f64()) }
+    assert g3.assign([r2.clone()], [0], 64, mut gid)
+    assert g3.n == 64
+    g3.clear(64)
+    for i in 0..64 { r2.vals[i] = if i % 2 == 0 { neg } else { pos } }
+    assert g3.assign([r2], [0], 64, mut gid)
+    assert g3.n == 1
+
+    // Rising non-negative doubles use append_rising, then fall back to real-aware hashing on -0.0.
+    let g4: Groups = Groups.new(1, 16, 1)
+    g4.slides = true
+    g4.rising = true
+    let r4a: Reg = Reg.new()
+    for i in 0..32 { r4a.vals[i] = unreal(i.to_f64()) }
+    assert g4.assign([r4a], [0], 32, mut gid)
+    assert g4.n == 32 && g4.rising && g4.sorted_key() == .Some(0)
+    let r4b: Reg = Reg.new()
+    for i in 0..32 { r4b.vals[i] = if i % 2 == 0 { neg } else { unreal(1.0) } }
+    assert g4.assign([r4b], [0], 32, mut gid)
+    assert !g4.rising && g4.n == 32
+    for i in 0..32 { assert gid[i] == (if i % 2 == 0 { 0u32 } else { 1u32 }) }
+
+    // tidy leaves NaN-free batches untouched (including -0.0) and canonicalizes non-canonical NaNs.
+    let tv: Vec<i64> = [neg, pos, unreal(1.5), unreal(-2.5)]
+    tidy(mut tv.slice_mut(0, 4), 4)
+    assert tv[0] == neg && tv[1] == pos && tv[2] == unreal(1.5) && tv[3] == unreal(-2.5)
+    let tv2: Vec<i64> = [neg, 0xfff8_0000_0000_0001u64.to_i64(), pos]
+    tidy(mut tv2.slice_mut(0, 3), 3)
+    assert tv2[0] == neg && tv2[1] == CANON_NAN && tv2[2] == pos
+
+    // Partition with real = true deduplicates -0.0 and +0.0 while storing original bits.
+    let p: Partition = Partition.new(true)
+    p.reserve(4, .Double)
+    let h0: u64 = scatter(norm_zero(neg).to_u64())
+    p.add_word(neg, h0, 0)
+    p.add_word(pos, h0, 0)
+    assert p.n == 1
+    let saw_neg: bool = false
+    for i in 0..p.owners.len() { if p.owners[i] != NONE { saw_neg = p.words[i] == neg } }
+    assert saw_neg
+}

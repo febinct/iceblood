@@ -342,9 +342,14 @@ priv const LEAST_ROOM: u64 = 1 << 28
 pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Worker {
     let p: view Prog = cx.progs[branch]
     let spare: Spare = move from
+    let group_reals: u64 = 0
+    if p.sink is .Group {
+        let by: view Vec<u32> = p.grouped_by()
+        for k in 0..by.len() { if p.meta[by[k].to_u64()].typ == .Double { group_reals |= 1u64 << k } }
+    }
     let w = Worker {
         branch: branch, regs: [], own: [], caches: [], regexes: Regexes.new(), rooms: [], spreads: [], idx: spare.rows(), codes: spare.long.try_pop() ?? Vec.filled<u64>(BATCH, 0), gid: spare.rows(),
-        buf: [], layout: Layout { given: [], held: [] }, touched: [], cols: [], groups: Groups.new(if p.sink is .Group { p.grouped_by().len() } else { 0 }, LOCAL_BITS), states: [], rows: [], parts: [],
+        buf: [], layout: Layout { given: [], held: [] }, touched: [], cols: [], groups: Groups.new(if p.sink is .Group { p.grouped_by().len() } else { 0 }, LOCAL_BITS, group_reals), states: [], rows: [], parts: [],
         parted: 0, handed: 0, floor: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, strings: STRING_ROOM, bar: .None, text_bar: .None, room: BAR_ROOM, error: .None, others: [], ready: true,
     }
     if cx.measure {
@@ -393,8 +398,8 @@ pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Work
         w.rooms[k].hit = Vec.filled<i64>(BATCH, 0)
     }
     w.groups.slides = true
-    w.groups.rising = w.groups.nk > 0
-    w.groups.serial = w.groups.nk == 1
+    w.groups.rising = w.groups.nk > 0 && (w.groups.reals == 0 || w.groups.nk == 1)
+    w.groups.serial = w.groups.nk == 1 && w.groups.reals == 0
     w.groups.slide_bits = SLIDE_BITS
     if p.sink is .Touch {
         let j: view JoinRun = p.joins[p.joins.len() - 1]
@@ -406,7 +411,7 @@ pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Work
         let grids: bool = p.sets_of.len() == 0 && p.outs.len() > 0 && p.room >= GRID_ROOM && p.complete_by() is .None
         for s in 0..p.states.len() {
             w.states.push(State.new(p.states[s]))
-            if grids && p.states[s].kind == .Count && !p.states[s].two && p.shares(s) { w.states[s].open_grid() }
+            if grids && p.states[s].kind == .Count && !p.states[s].two && !p.states[s].real && p.shares(s) { w.states[s].open_grid() }
         }
     } else {
         for r in p.outs { w.cols.push(Col.new(p.meta[r.to_u64()].typ, 0)) }
@@ -1075,7 +1080,7 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
         .Real(op) => { d.real_op(op, regs[a], regs[z], n) }
         .IntDiv(rest) => { d.int_div(rest, regs[a], regs[z], n) }
         .Cmp { op, reals } => { d.compare(op, reals, regs[a], regs[z], n) }
-        .Same => { d.same(regs[a], regs[z], n) }
+        .Same(reals) => { d.same(regs[a], regs[z], reals, n) }
         .And | .Or => {
             d.take_all(regs[a], n)
             for k in 1..x.args.len() { d.also(regs[x.args[k].to_u64()], x.op == .Or, n) }
@@ -1247,6 +1252,23 @@ pub fn Reg.in_set(mut r: Reg, a: Reg, s: IntSet, n: u64) {
     let xs: [i64] = s.vals
     if s.bitmap_span > 0 {
         in_bitmap(a.vals, s.bitmap, s.bitmap_min, s.bitmap_span, n, mut r.vals.slice_mut(0, n))
+    } else if s.reals {
+        if xs.len() <= 8 {
+            let out: [i64] = r.vals.slice_mut(0, n)
+            std.slice.fill<i64>(mut out, 0)
+            for v in xs { for i in 0..n { out[i] = out[i] | (if norm_zero(a.vals[i]) == v { 1i64 } else { 0i64 }) } }
+        } else {
+            for i in 0..n {
+                let v: i64 = norm_zero(a.vals[i])
+                let lo: u64 = 0
+                let hi: u64 = xs.len()
+                while lo < hi {
+                    let m: u64 = (lo + hi) / 2
+                    if xs[m] < v { lo = m + 1 } else { hi = m }
+                }
+                r.vals[i] = if lo < xs.len() && xs[lo] == v { 1 } else { 0 }
+            }
+        }
     } else if xs.len() <= 8 {
         let out: [i64] = r.vals.slice_mut(0, n)
         std.slice.fill<i64>(mut out, 0)
@@ -1332,7 +1354,7 @@ pub fn Reg.convert(mut r: Reg, how: Conv, a: Reg, n: u64) {
             }
         }
         .ToTruth => { for i in 0..n { r.vals[i] = if xs[i] != 0 { 1i64 } else { 0i64 } } }
-        .RealToTruth => { for i in 0..n { r.vals[i] = if xs[i] != 0 { 1i64 } else { 0i64 } } }
+        .RealToTruth => { for i in 0..n { r.vals[i] = if (xs[i] << 1) != 0 { 1i64 } else { 0i64 } } }
         .AddMonths { months, micros, time } => {
             for i in 0..n {
                 let day: i64 = if time { day_of(xs[i]) } else { xs[i] }
@@ -1360,7 +1382,7 @@ pub fn Reg.convert(mut r: Reg, how: Conv, a: Reg, n: u64) {
             for i in 0..n { r.vals[i] = 0 - xs[i] }
             r.put_least(xs[0..n])
         }
-        .NegReal => { for i in 0..n { r.vals[i] = unreal(0.0 - real(xs[i])) } }
+        .NegReal => { for i in 0..n { r.vals[i] = if xs[i] == CANON_NAN { CANON_NAN } else { xs[i] ^ std.i64.MIN } } }
         .AbsInt => {
             for i in 0..n { r.vals[i] = if xs[i] < 0 { 0 - xs[i] } else { xs[i] } }
             r.put_least(xs[0..n])

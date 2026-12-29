@@ -772,7 +772,7 @@ The write-up, with measurements and all safeguards: [research/iceberg-metadata-w
 | B18 | Manifest without a content header (DI 1892) | The list's value | Right |
 | B19 | Delete files without field ids (DI 1896) | Name mapping | Not checked |
 | B20 | Row ids (DI 1765, SR 83903) | | Not supported yet |
-| B21 | Doubles as join keys: NaN, 0.0 and -0.0 (CH 119720) | The filter's equality is the join's | Right, checked with a join: doubles have one NaN and one zero from the moment they are read. So a stored -0.0 is shown as 0.0, where D shows -0.0 |
+| B21 | Doubles as join keys: NaN, 0.0 and -0.0 (CH 119720) | The filter's equality is the join's | Right, checked with `tests/reals/signed_zero.py`: doubles and floats keep `-0.0` and one canonical `NaN` (`0x7ff8_0000_0000_0000`), while comparisons, hashes, grouping, joins, `DISTINCT`, `IN`, sorting tie-breakers, pruning, and nested keys normalize `-0.0` to `0.0`, matching DuckDB |
 | B22 | Scan and join pick different parts of a partitioned filter (SR 77467) | One function for both | Doesn't arise: filters aren't partitioned |
 | B23 | A local time within a clock change (SR 82628) | The earlier instant below, the later above | Doesn't arise: timestamps with a zone are UTC |
 

@@ -166,11 +166,13 @@ pub struct Partition {
     /// How many pairs there are, and what it said last that it takes, in bytes.
     priv n: u64,
     priv told: u64,
+    /// Whether 64-bit values are IEEE-754 doubles (so -0.0 and +0.0 deduplicate together while keeping the stored sign).
+    priv real: bool = false,
     /// What went to disk, by class.
     priv runs: Vec<(u64, Chunk)>,
 }
 
-pub fn Partition.new() -> Partition { Partition { values: Values.new(), slots: [], short: [], pairs: [], sole: 0, words: [], owners: [], twos: [], listed: false, n: 0, told: 0, runs: [] } }
+pub fn Partition.new(real: bool = false) -> Partition { Partition { values: Values.new(), slots: [], short: [], pairs: [], sole: 0, words: [], owners: [], twos: [], listed: false, n: 0, told: 0, real: real, runs: [] } }
 
 pub fn Partition.size(p: Partition) -> u64 { p.values.size() + (p.slots.cap() + p.pairs.cap() + p.words.cap() + p.twos.cap()) * 8 + (p.short.cap() + p.owners.cap()) * 4 }
 
@@ -378,9 +380,14 @@ pub fn Partition.add_word(mut p: Partition, v: i64, h: u64, g: u32) {
         let size: u64 = slots_of(p.n + 1)
         let words: Vec<i64> = std.mem.replace<Vec<i64>>(mut p.words, Vec.filled<i64>(size, 0))
         let owners: Vec<u32> = std.mem.replace<Vec<u32>>(mut p.owners, Vec.filled<u32>(size, NONE))
-        for i in 0..owners.len() { if owners[i] != NONE { let _ = put_word(mut p.words, mut p.owners, words[i], scatter(words[i].to_u64()), owners[i]) } }
+        if p.real {
+            for i in 0..owners.len() { if owners[i] != NONE { let _ = put_real_word(mut p.words, mut p.owners, words[i], scatter(norm_zero(words[i]).to_u64()), owners[i]) } }
+        } else {
+            for i in 0..owners.len() { if owners[i] != NONE { let _ = put_word(mut p.words, mut p.owners, words[i], scatter(words[i].to_u64()), owners[i]) } }
+        }
     }
-    if put_word(mut p.words, mut p.owners, v, h, g) { p.n += 1 }
+    let added: bool = if p.real { put_real_word(mut p.words, mut p.owners, v, h, g) } else { put_word(mut p.words, mut p.owners, v, h, g) }
+    if added { p.n += 1 }
 }
 
 @inline
@@ -395,6 +402,22 @@ priv fn put_word(mut words: Vec<i64>, mut owners: Vec<u32>, v: i64, h: u64, g: u
             return true
         }
         if words[i] == v && owners[i] == g { return false }
+        i = (i + 1) & mask
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn put_real_word(mut words: Vec<i64>, mut owners: Vec<u32>, v: i64, h: u64, g: u32) -> bool {
+    let mask: u64 = owners.len() - 1
+    let i: u64 = pair_start(h ^ g.to_u64()) & mask
+    loop {
+        if owners[i] == NONE {
+            owners[i] = g
+            words[i] = v
+            return true
+        }
+        if same_real(words[i], v) && owners[i] == g { return false }
         i = (i + 1) & mask
     }
 }
@@ -503,7 +526,8 @@ priv fn Partition.encode(p: Partition, typ: Type, path: str, mut bytes: Vec<u8>)
         let runs: Vec<PairRun> = [run_of(.Int) for _ in 0..VALUE_CLASSES]
         for i in 0..p.owners.len() {
             if p.owners[i] == NONE { continue }
-            let c: u64 = class_of_hash(scatter(p.words[i].to_u64()))
+            let w: i64 = if p.real { norm_zero(p.words[i]) } else { p.words[i] }
+            let c: u64 = class_of_hash(scatter(w.to_u64()))
             runs[c].rows.cols[0].vals.push(p.owners[i].to_i64())
             runs[c].rows.cols[1].vals.push(p.words[i])
             runs[c].rows.n += 1
@@ -554,6 +578,8 @@ pub struct Lot {
     priv text: bool,
     /// Whether values take two words each.
     priv two: bool,
+    /// Whether 64-bit values are IEEE-754 doubles.
+    priv real: bool = false,
     /// The group of each, or of all.
     priv gids: Vec<u32>,
     priv sole: u32,
@@ -596,17 +622,17 @@ pub fn Lot.blank() -> Lot { Lot { base: 0, list: [], hashes: [], words: [], ids:
 
 /// The lot of a worker's pairs `seen`, which stay where they are. `noted` has the upper halves of the values' hashes, unless it is empty.
 @overflow(wrap)
-priv fn Lot.of(base: u64, seen: Groups, names: Option<view parquet.StrTable>, two: bool, noted: [u32]) -> Lot {
+priv fn Lot.of(base: u64, seen: Groups, names: Option<view parquet.StrTable>, two: bool, noted: [u32], real: bool = false) -> Lot {
     let vals: [i64] = seen.keys[1]
     let hashes: Vec<u64> = Vec.with_capacity<u64>(vals.len())
     if two { for i in 0..vals.len() { hashes.push(hash_two(vals[i].to_u64(), seen.keys[2][i].to_u64())) } } else if names is .Some(t) {
         // Hashes by pair, or else by string.
         let by_text: [u32] = t.noted()
         if noted.len() > 0 { for h in noted { hashes.push(h.to_u64() << 32) } } else if by_text.len() > 0 { for v in vals { hashes.push(by_text[v.to_u64()].to_u64() << 32) } } else { for v in vals { hashes.push(parquet.hash_string(t.at(v.to_u64()))) } }
-    } else { for v in vals { hashes.push(scatter(v.to_u64())) } }
+    } else if real { for v in vals { hashes.push(scatter(norm_zero(v).to_u64())) } } else { for v in vals { hashes.push(scatter(v.to_u64())) } }
     let shift: u64 = 64 - PARTITION_BITS - std.u64.trailing_zeros(VALUE_CLASSES)
     let (list, starts) = by_piece([(h >> shift).to_u32() for h in hashes], LOT_PARTS)
-    Lot { base: base, list: move list, hashes: move hashes, words: [], ids: [], tags: [], names: parquet.StrTable.gone(), text: names is .Some(_), two: two, gids: [], sole: 0, starts: [x.to_u32() for x in starts], shown: false }
+    Lot { base: base, list: move list, hashes: move hashes, words: [], ids: [], tags: [], names: parquet.StrTable.gone(), text: names is .Some(_), two: two, real: real, gids: [], sole: 0, starts: [x.to_u32() for x in starts], shown: false }
 }
 
 /// The number of string `i` in `names`.
@@ -644,7 +670,10 @@ pub fn Partition.pour(mut p: Partition, l: Lot, from: u64, to: u64) {
         if l.text { p.add_text(l.names.at(l.id(i)), l.tags[i].to_u64() << 32, g.to_u64()) } else if l.two {
             let (lo, hi): (u64, u64) = (l.words[i * 2].to_u64(), l.words[i * 2 + 1].to_u64())
             p.add_two(lo, hi, hash_two(lo, hi), g.to_u64())
-        } else { p.add_word(l.words[i], scatter(l.words[i].to_u64()), g) }
+        } else {
+            let v: i64 = l.words[i]
+            p.add_word(v, scatter((if p.real { norm_zero(v) } else { v }).to_u64()), g)
+        }
     }
 }
 
@@ -792,13 +821,14 @@ pub fn DistinctSets.new(cx: Context, of: Vec<u64>) -> DistinctSets {
         first.push(sizes.len())
         key_first.push(key_names.len())
         for _ in p.outs { key_names.push_linear(std.sync.Mutex.new<parquet.StrTable>(parquet.StrTable.new())) }
-        groups.push_linear(std.sync.Mutex.new<Numbered>(Numbered { groups: if p.shares_any() { Groups.new(p.outs.len(), 16) } else { Groups.blank() }, names: [], regs: [] }))
+        groups.push_linear(std.sync.Mutex.new<Numbered>(Numbered { groups: if p.shares_any() { Groups.new(p.outs.len(), 16, p.key_reals()) } else { Groups.blank() }, names: [], regs: [] }))
         if !p.shares_any() { continue }
         for s in 0..p.states.len() {
-            types.push(p.value_type(s))
+            let vt: Type = p.value_type(s)
+            types.push(vt)
             paces.push(Pace { came: 0, new: 0, keeps: true, unique: true, any: false })
             for _ in 0..PARTITIONS {
-                parts.push_linear(std.sync.Mutex.new<Partition>(Partition.new()))
+                parts.push_linear(std.sync.Mutex.new<Partition>(Partition.new(vt == .Double)))
                 sizes.push(0)
             }
         }
@@ -991,8 +1021,9 @@ priv fn DistinctSets.add(d: DistinctSets, cx: Context, r: u64, s: u64, seen: Gro
     let base: u64 = d.first[r] + s * PARTITIONS
     let at: u64 = base / PARTITIONS
     let names: Option<view parquet.StrTable> = table_of(mine, cx.dicts, own)
+    let real: bool = d.types[at] == .Double
     let plain: bool = numbers.len() == 1 && names is .None && !two
-    let l: Lot = if plain { lot_of_words(base, seen.keys[1], numbers[0]) } else { Lot.of(base, seen, names, two, noted) }
+    let l: Lot = if plain { lot_of_words(base, seen.keys[1], numbers[0], real) } else { Lot.of(base, seen, names, two, noted, real) }
     let (new, values) = d.pour(l, [k for k in 0..PARTITIONS if k % SHOWN == 0 && l.owes(k)], seen, numbers, names, cx, mut outbox)
     l.shown = true
     let came: u64 = 0
@@ -1235,7 +1266,8 @@ pub fn DistinctSets.spill(d: DistinctSets, cx: Context, most: u64, mut outbox: V
         any = true
         let old: Partition = d.parts[k].with(|mut p: Partition| -> Partition {
             let runs: Vec<(u64, Chunk)> = std.mem.replace<Vec<(u64, Chunk)>>(mut p.runs, [])
-            let old: Partition = std.mem.replace<Partition>(mut p, Partition.new())
+            let real: bool = p.real
+            let old: Partition = std.mem.replace<Partition>(mut p, Partition.new(real))
             p.runs = move runs
             d.resized(k, 0)
             old
@@ -1686,13 +1718,14 @@ priv fn DistinctSets.count_with(d: DistinctSets, cx: Context, lots: Vec<Lot>, ba
             for i in 0..to.len() { to[i].add_count(if levels.len() > 0 { levels[i].whole[g].to_u64() } else { g }, some) }
             continue
         }
-        let all: Partition = Partition.new()
+        let all: Partition = Partition.new(p.real)
         // What was written, or spilled from a table before, comes back as strings.
         all.listed = levels.len() > 0 || p.runs.len() > 0 || p.n > 0
         if most > 0 && lots[mine[0]].two && !all.listed { all.twos = Vec.filled<u64>(slots_of(most) * ENTRY, FREE) } else { all.reserve(most, d.types[base / PARTITIONS]) }
         for i in mine { all.pour(lots[i], part, part + 1) }
         for i in 0..p.owners.len() {
-            let h: u64 = scatter(p.words[i].to_u64())
+            let w: i64 = if p.real { norm_zero(p.words[i]) } else { p.words[i] }
+            let h: u64 = scatter(w.to_u64())
             if p.owners[i] != NONE && class_of_hash(h) == c { all.add_word(p.words[i], h, p.owners[i]) }
         }
         if p.owners.len() == 0 {
@@ -1711,7 +1744,7 @@ priv fn DistinctSets.count_with(d: DistinctSets, cx: Context, lots: Vec<Lot>, ba
                 if text {
                     let s: [u8] = names[1].at(v.to_u64())
                     all.add_text(s, parquet.hash_string(s), g.to_u64())
-                } else { all.add_word(v, scatter(v.to_u64()), g.to_u64().to_u32()) }
+                } else { all.add_word(v, scatter((if all.real { norm_zero(v) } else { v }).to_u64()), g.to_u64().to_u32()) }
             }
         }
         take_levels(mut to, all, levels)

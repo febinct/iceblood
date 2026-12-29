@@ -6,7 +6,7 @@ iceblood implements 573 functions of DuckDB 2.0.1: all but internal ones, `json_
 
 - **Integer arguments**: Functions that only take `INTEGER` or `HUGEINT` in DuckDB (`chr`, `lpad`, `to_base`, `factorial`) accept integers of any width.
 - **Floating-point math precision**: `sin`, `ln`, `exp`, `pow`, and related transcendental functions return the correctly rounded `DOUBLE` (within 0.5 ULP, except `lgamma` and ~1 in 5,000 inputs to `pow`, which may be within 1 ULP). DuckDB delegates to the platform C math library (`glibc` matches on most `sin`/`cos`/`exp`/`ln` inputs but can differ by 3–5 ULP on `sinh`, `cbrt`, `gamma`, etc.).
-- **Zero and NaN normalization**: Negative zero is canonicalized to `0.0` (`signbit(-0.0)` is `false`), and `NaN` has no sign bit.
+- **NaN normalization**: `NaN` has one canonical bit pattern with no sign bit (`signbit('nan'::DOUBLE)` is `false`). Signed zero (`-0.0`) is preserved in `DOUBLE` and `FLOAT` and compares and groups equal to `0.0`, matching DuckDB.
 - **Decimal rounding**: `trunc` and `round_even` on `DECIMAL` values require a constant scale argument.
 - **String slicing bounds**: `left`, `right`, and `substring` accept lengths greater than `4,294,967,295` without failing (unlike DuckDB), allowing safe predicate pushdown.
 - **Enums and unions**: `union_tag` returns `VARCHAR` instead of `ENUM`. An `ENUM` in a list, struct or map is a `VARCHAR`, also in what `list` and `histogram` return.
