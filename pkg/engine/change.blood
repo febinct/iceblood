@@ -240,7 +240,23 @@ priv fn run_keeping_rejects(j: Job, s: sql.Statement, mut lake: Lake, pool: objs
 }
 
 /// Carries out any statement but those that start and end transactions.
+///
+/// Triggers come back here for each level of nesting, so what changes rows is apart from all else: the locals of
+/// the other statements took 135 KB of stack a level, and 32 levels hardly fit into the 8 MB that Windows gives.
 priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if !(s is .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } | .Change { .. }) { return run_other_statement(j, s, mut lake, pool, flow)? }
+    if is_temp(s) && !lake.follows { fail said("a server keeps no temporary tables or views for its clients") }
+    if change_temps(j, s, mut lake, pool)? is .Some(n) { return if n is .Some(k) { counted(j, k, pool)? } else { nothing(j, pool)? } }
+    if !lake.writes { fail .ReadOnly }
+    lake.guard(s)?
+    if try_change_ducklake(j, s, mut lake, pool)? is .Some(ans) { return ans }
+    let .Change { with, returning, of } = s else { return change_rows(j, s, mut lake, pool)? }
+    let k = Job { text: j.text.clone(), known: j.known.clone(), limits: j.limits.clone(), with: with.clone(), returning: returning.clone(), zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone() }
+    change_rows(k, of, mut lake, pool)?
+}
+
+/// Carries out a statement that isn't an INSERT, DELETE, UPDATE or MERGE.
+priv fn run_other_statement(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if s is .Query { query } { return run_query(j, query, mut lake, pool, flow)? }
     if rows_shown(j, s, mut lake, pool)? is .Some(t) { return list_out(j, t, pool)? }
     if s is .Explain { analyze, json, of } { return explain(j, analyze, json, of, mut lake, pool)? }
@@ -315,11 +331,6 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
             if name.len() == 1 && lake.space_in_folder(name) is .Some(_) { fail said("${name[0]} is an attached database, whose name a schema would hide") }
             create_space(lake.short_space(name), absent, mut lake, pool)?
             nothing(j, pool)?
-        }
-        .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } => change_rows(j, s, mut lake, pool)?,
-        .Change { with, returning, of } => {
-            let k = Job { text: j.text.clone(), known: j.known.clone(), limits: j.limits.clone(), with: with.clone(), returning: returning.clone(), zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone() }
-            change_rows(k, of, mut lake, pool)?
         }
         .Maintain { task } => maintain(j, task, mut lake, pool)?,
         .Truncate { name } => {
