@@ -54,8 +54,9 @@ priv const VIEW_VERSION_MARK: str = "\0at"
 
 /// What comes before `path`, a name in the view's query.
 pub fn ViewInfo.front(v: ViewInfo, path: Vec<str>) -> Vec<str> {
-    // Names that a query can't write are of tables already found, such as [[past_path]].
-    if is_place(path) || path.len() > 0 && path[0].starts_with("\0") { return [] }
+    // Names that a query can't write are of tables already found, such as [[past_path]] or synthetic `\0rows` scans.
+    if is_place(path) || is_file(path) || path.any(|p: str| -> bool { p.starts_with("\0") }) { return [] }
+    if path.len() > 1 && std.text.eq_ignore_ascii_case(path[0], "temp") { return [] }
     let base: Vec<str> = if path.len() == 1 {
         v.space.clone()
     } else if v.others.any(|n: str| -> bool { std.text.eq_ignore_ascii_case(path[0], n) }) {
@@ -285,6 +286,8 @@ priv struct Binder {
     priv marks: Vec<RowMark> = [],
     /// Whether who reads the answer knows TIMETZ and TIME_NS as the numbers that they are kept as.
     priv clocks: bool = false,
+    /// Who the statement runs for.
+    priv caller: Option<auth.SecurityContext> = .None,
 }
 
 priv fn new_column(mut b: Binder, name: str, t: exec.Type) -> u64 {
@@ -309,16 +312,17 @@ priv fn empty_scope() -> Scope { Scope { columns: [], aliases: [], ctes: [] } }
 
 /// Binds `q` against `tables`, which hold every table it names, with `values` for its parameters. `now` is the time in
 /// microseconds since 1970.
-pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false) -> Statement fails { exec.Error } {
+pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None) -> Statement fails { exec.Error } {
     let owned: Vec<TableInfo> = tables.clone()
-    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks)?
+    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks, caller)?
 }
 
 /// Like [[bind]], borrowing `tables` in place without cloning them.
-priv fn bind_with_tables(q: sql.Query, mut tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false) -> Statement fails { exec.Error } {
+priv fn bind_with_tables(q: sql.Query, mut tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None) -> Statement fails { exec.Error } {
     let owned: Vec<TableInfo> = std.mem.take(mut tables)
     let b: Binder = new_binder_owned(move owned, values, now, luck, pivots)
     b.clocks = clocks
+    b.caller = caller.clone()
     let res: Statement = try {
         let (bound, output) = bind_query(mut b, q)?
         let plan: Plan = independent(mut b, bound)?
@@ -1355,8 +1359,15 @@ priv fn bind_instead(mut b: Binder, k: u64, name: str, columns: Vec<str>) -> Pla
     let hidden: Vec<str> = b.tables[k].hidden.clone()
     let top: u64 = b.scopes.len() - 1
     let mine: Vec<ScopeColumn> = std.mem.replace(mut b.scopes[top].columns, [])
+    let outer: Option<ViewInfo> = std.mem.replace(mut b.inside, .None)
     let dress: exec.Type = b.dress
-    let (base, made) = bind_query(mut b, q)?
+    let (base, made) = bind_query(mut b, q) catch { e => {
+        b.inside = move outer
+        b.dress = dress
+        b.scopes[top].columns = move mine
+        fail e
+    } }
+    b.inside = move outer
     b.dress = dress
     b.scopes[top].columns = move mine
     let all: Vec<tabular.Field> = b.tables[k].table.fields.clone()
