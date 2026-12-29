@@ -26,6 +26,16 @@ public:
 
 namespace duckdb {
 struct DatabaseInstance;
+// Wrap only the existing worker database. A standalone database would
+// require its own engine, catalog and transaction manager.
+struct DuckDB {
+    std::shared_ptr<DatabaseInstance> instance;
+    __attribute__((visibility("default"))) explicit DuckDB(DatabaseInstance &);
+    __attribute__((visibility("default"))) ~DuckDB();
+    __attribute__((visibility("default"))) bool ExtensionIsLoaded(const std::string &);
+    __attribute__((visibility("default"))) uint64_t NumberOfThreads();
+    __attribute__((visibility("default"))) static uint64_t StandardVectorSize();
+};
 struct SecretType;
 struct CreateSecretFunction;
 struct MetricInfo;

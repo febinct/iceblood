@@ -4,6 +4,7 @@ import json
 import os
 from unittest.mock import patch
 
+import cpp_plan_expressions
 from check import cli
 
 
@@ -77,6 +78,30 @@ def checks(binary, bridge, library):
     run("select i as bad_scan from range(1) t(i)", error="unsupported C++ logical plan rewrite")
     run("select i as bad_filter from range(3) t(i) where i < 2::bigint", error="unsupported C++ logical plan rewrite")
 
+    # Replacing a subtree changes both its output bindings and its rows.
+    run("select i as replace_root from range(3) t(i)", [(47,)])
+    run("select i as empty_result from range(3) t(i)", [])
+    run("select i as insert_project from range(2) t(i)", [(19,), (19,)])
+    run("select i as replace_optimizer from range(2) t(i)", [(23,), (23,)])
+    run("select max(i) as erase_filter from range(5) t(i) where i < 2::bigint", [(4,)])
+    run("select i as make_top_n from range(6) t(i) order by i limit 2", [(4,), (3,), (2,)])
+    run("select l.i as swap_scans, r.i as other from range(2) l(i) cross join range(4) r(i) "
+        "order by l.i, r.i", [(i, j) for i in range(2) for j in range(4)])
+    values = " from (values (1::bigint, 10::bigint), (2::bigint, 20::bigint)) t(a,b) where a = 1::bigint"
+    run("select b as project_map" + values, [(10,)])
+    run("select b as invalid_map" + values, error="unsupported C++ logical plan rewrite")
+    run("select a as dummy_map" + values, [(1,)])
+    run("select a as placeholder_map" + values, error="unsupported C++ logical plan rewrite")
+    run("select l.a as join_map from (values (1::bigint, 10::bigint)) l(a,b) "
+        "join (values (1::bigint)) r(c) on l.a = r.c", [(10,)])
+    run("select a as order_map, b as other from (values ('a', 10::bigint)) t(a,b) order by 1", [("a", 10)])
+    run("with c as materialized (select 7::bigint as x, 13::bigint as y) "
+        "select x as repeat_cte, y as second_value from c", [(7, 7)])
+    run("select l.i as lost_binding from range(2) l(i) cross join range(4) r(i)",
+        error="unsupported C++ logical plan rewrite")
+    for alias in ("duplicate_index", "wrong_schema"):
+        run(f"select i as {alias} from range(2) t(i)", error="unsupported C++ logical plan rewrite")
+
     # Bindings on the two sides share a column ordinal but have distinct
     # table indexes. Changing the comparison changes the actual join.
     run("select l.i as change_join from range(4) l(i) join range(4) r(j) on l.i = r.j order by l.i",
@@ -112,6 +137,7 @@ def checks(binary, bridge, library):
         [(42,), (7,)])
 
     with patch.dict(os.environ, ICEBLOOD_TRACE_PLANNING="1"):
+        cpp_plan_expressions.checks(run)
         # The optimized VALUES retains rows after the last column is pruned.
         # A window over a dummy scan has a zero-column projection below it.
         for sql, rows in (
@@ -126,9 +152,9 @@ def checks(binary, bridge, library):
             for phase in ("post_bind", "pre_optimize", "optimize"):
                 assert f" {phase} callback 0" in observed.stderr, observed.stderr
                 assert f" {phase} unsupported " not in observed.stderr, observed.stderr
-        skipped = run("select cpp_identity(i) from range(1) t(i)", [(0,)])
-        assert " post_bind unsupported " in skipped.stderr, skipped.stderr
-        assert " post_bind callback " not in skipped.stderr, skipped.stderr
+        identity = run("select cpp_identity(i) from range(1) t(i)", [(0,)])
+        assert " post_bind callback 0" in identity.stderr, identity.stderr
+        assert " post_bind unsupported " not in identity.stderr, identity.stderr
 
     # SQL value fallback runs only after binding real columns. An extension
     # can decline, return one expression, or veto a built-in value.

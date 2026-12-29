@@ -1,0 +1,47 @@
+/// A partition is indivisible. Sorting, spill and the final scatter all use
+/// the same lane as a native window with these PARTITION BY and ORDER BY keys.
+namespace exec
+
+priv fn extension_window(r: Rows, l: Lane, c: WindowCall, args: Vec<u64>, shared: Vec<parquet.StrTable>, most: u64, lo: u64, hi: u64) -> (Col, parquet.StrTable) fails { Error } {
+    let .Extension { address, constants, present, result } = c.kind else { fail wrong("missing extension window") }
+    let out = extension_column(c.typ, hi - lo)
+    let names = if out.typ.is_bytes() { parquet.StrTable.new() } else { parquet.StrTable.gone() }
+    let start = lo
+    while start < hi {
+        let end = l.part_end[start].to_u64()
+        if l.part[start].to_u64() != start || end <= start || end > hi { fail wrong("incomplete extension window partition") }
+        let input: Vec<extension.Column> = [extension.Column { kind: extension.arg_kind(address, i) } for i in 0..args.len()]
+        let available = std.u64.saturating_sub(most, names.size())
+        let left = extension_room(available)
+        for at in start..end {
+            let row = l.order[at].to_u64()
+            window_room(mut left, 64 * (1 + args.len()))?
+            for i in 0..args.len() {
+                let x: view Col = r.cols[args[i]]
+                let valid = x.has(row)
+                if valid && x.typ.is_bytes() {
+                    let bytes: [u8] = shared[x.dict].at(x.vals[row].to_u64())
+                    window_room(mut left, bytes.len())?
+                    extension_push(mut input[i], true, Wide.of(0), bytes)
+                } else { extension_push(mut input[i], valid, if valid { x.at(row) } else { Wide.of(0) }, []) }
+            }
+        }
+        let room = available - 3 * (extension_room(available) - left)
+        let value = extension.scalar(address, input, end - start, room, constants, result, [], present) catch { e => fail aggregate_error(e) }
+        for j in 0..end - start {
+            let dest = start - lo + j
+            if value.valid[j] == 0 { out.put_null(dest) }
+            else if out.typ.is_bytes() {
+                out.vals[dest] = names.intern(value.texts[j]).to_i64()
+                if names.size() > most { fail wrong("extension window strings exceed memory limit") }
+            } else { out.put(dest, extension_number(value, j)) }
+        }
+        start = end
+    }
+    (move out, move names)
+}
+
+priv fn window_room(mut left: u64, size: u64) fails { Error } {
+    if size > left { fail wrong("extension window partition exceeds memory limit") }
+    left -= size
+}

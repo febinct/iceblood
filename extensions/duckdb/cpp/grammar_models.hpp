@@ -1,10 +1,12 @@
 #pragma once
+#include "grammar_fields.hpp"
 
 // These are clauses on a table reference, not calls on a string containing
 // the table name. Keep the source (including any alias) in the inner SELECT.
 inline Reply model_input(const Input &in, size_t pos, size_t end, bool use_amox) {
     if (pos >= end) return {};
     Text state;
+    std::set<Text> names;
     const bool multiple = in.boundary(pos, end, ",") != end;
     while (pos < end) {
         auto comma = in.boundary(pos, end, ",");
@@ -12,11 +14,10 @@ inline Reply model_input(const Input &in, size_t pos, size_t end, bool use_amox)
         if (as == pos || (as < comma && (as + 2 != comma || in.label(as + 1).empty()))) return {};
         if (!multiple) state = in.join(pos, as);
         else {
-            // DuckDB names unaliased columns by the final path component.
-            // For computed fields the model needs an explicit, stable key.
-            if (as == comma && in.path(pos) != as) return {};
-            auto key = in.identifier(as == comma ? as - 1 : as + 1);
+            auto key = as == comma ? field_name(in, pos, as) : in.identifier(as + 1);
             if (key.empty()) return {};
+            if (!names.insert(type_key(key)).second)
+                throw std::runtime_error("DECIDE: duplicate GIVEN field " + key + ", name the inputs with AS");
             if (!state.empty()) state += ", ";
             state += key + " := " + in.join(pos, as);
         }
@@ -38,11 +39,14 @@ inline Reply answer(const Input &in, size_t pos, size_t end, bool use_amox, bool
     if (choose) {
         if (in.key(cut + 1) != "(" || in.mate[cut + 1] + 1 != end) return {};
         Text keys, values;
+        std::set<Text> labels;
         size_t count = 0;
         pos = cut + 2;
         while (pos < end - 1) {
             auto key = in.label(pos++);
             if (key.empty()) return {};
+            if (key == "''") throw std::runtime_error("DECIDE: an option must not be empty");
+            if (!labels.insert(key).second) throw std::runtime_error("DECIDE: duplicate option " + key);
             auto comma = in.boundary(pos, end - 1, ",");
             if (comma == end - 2) return {};
             if (count++) { keys += ", "; values += ", "; }
@@ -71,6 +75,7 @@ inline Reply decide_table(const Input &in, size_t start, size_t body, size_t end
     auto state = model_input(in, given + 1, end, use_amox);
     if (!state || given == body) return {};
     Text calls, exclude, outputs;
+    std::set<Text> names;
     unsigned index = 0;
     for (auto pos = body; pos < given;) {
         auto comma = in.boundary(pos, given, ",");
@@ -87,6 +92,9 @@ inline Reply decide_table(const Input &in, size_t start, size_t body, size_t end
         exclude += ref;
         auto confidence = in.identifier(comma - 1, "_confidence");
         auto probs = in.identifier(comma - 1, "_probabilities");
+        for (auto &name : {alias, confidence, probs})
+            if (!names.insert(type_key(name)).second)
+                throw std::runtime_error("DECIDE: duplicate output column " + name);
         if (choose) {
             outputs += ", struct_extract(" + ref + ", 'choice') AS " + alias +
                        ", struct_extract(" + ref + ", 'confidence') AS " + confidence +
@@ -114,8 +122,9 @@ inline Reply forecast(const Input &in, size_t start, size_t body, size_t end, bo
         if (!table || in.key(part + 1) != "by" || part + 2 >= order) return {};
         for (auto pos = part + 2; pos < order;) {
             auto comma = in.boundary(pos, order, ",");
-            if (comma == pos || comma + 1 == order || in.path(pos) != comma) return {};
-            auto key = in.tokens[comma - 1].text;
+            if (comma == pos || comma + 1 == order) return {};
+            auto key = field_name(in, pos, comma, true);
+            if (key.empty()) return {};
             keys += in.join(pos, comma) + " AS " + key + ", ";
             names += key + ", ";
             pos = comma + 1;
@@ -137,14 +146,17 @@ inline Reply forecast(const Input &in, size_t start, size_t body, size_t end, bo
     bool history = false;
     while (pos < end) {
         auto key = in.key(pos++);
-        if (key == "with" && table && !history && in.key(pos) == "history") {
+        if (key == "with" && in.key(pos) == "history") {
+            if (!table) throw std::runtime_error("WITH HISTORY requires FROM ... TIMESTRAL_FORECAST");
+            if (history) throw std::runtime_error("TIMESTRAL_FORECAST: repeated WITH HISTORY");
             history = true;
             ++pos;
             continue;
         }
         if (key == "using" && in.key(pos++) != "model") return {};
         auto slot = key == "horizon" ? &horizon : key == "every" ? &every : key == "using" ? &model : nullptr;
-        if (!slot || !slot->empty() || pos >= end) return {};
+        if (!slot || pos >= end) return {};
+        if (!slot->empty()) throw std::runtime_error("TIMESTRAL_FORECAST: repeated " + key);
         auto stop = option(pos);
         if (stop == pos) return {};
         *slot = in.join(pos, stop);
@@ -167,11 +179,17 @@ inline Reply forecast(const Input &in, size_t start, size_t body, size_t end, bo
     auto rows = "SELECT " + names + "unnest(__timestral_forecast, recursive := true)";
     if (!history) return "(" + rows + " FROM " + aggregate + ")";
     auto time_name = in.path(order + 2) == time_end ? in.tokens[time_end - 1].text : "ts";
+    auto field = type_key(time_name);
+    if (field.size() > 1 && field.front() == '"' && field.back() == '"') field = field.substr(1, field.size() - 2);
+    // The aggregate renames a timestamp that collides with any of the
+    // forecast fields. History must use that same name for UNION BY NAME.
+    const Text forecast_fields = ", forecast, q01, q05, q10, q15, q20, q25, q30, q35, q40, q45, q50, q55, q60, q65,"
+                                 " q70, q75, q80, q85, q90, q95, q99, ";
+    if (field.find(',') == Text::npos && forecast_fields.find(", " + field + ", ") != Text::npos) time_name = "ts";
     auto value_name = in.path(body) == part ? in.tokens[part - 1].text : "\"value\"";
     auto past = "SELECT " + keys + time + " AS " + time_name + ", " + value + " AS " + value_name +
                 ", false AS is_forecast" + from;
-    return "(SELECT " + names + time_name + ", " + value_name +
-           ", forecast, q01, q05, q10, q15, q20, q25, q30, q35, q40, q45, q50, q55, q60, q65, q70,"
-           " q75, q80, q85, q90, q95, q99, is_forecast FROM (" + past + " UNION ALL BY NAME " +
+    return "(SELECT " + names + time_name + ", " + value_name + forecast_fields +
+           "is_forecast FROM (" + past + " UNION ALL BY NAME " +
            rows + ", true AS is_forecast FROM " + aggregate + "))";
 }

@@ -1,0 +1,90 @@
+namespace engine
+
+test "a packed RTREE rechecks candidates and sees only the transaction's live rows" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d = new_dir()
+        let lake = Lake.folder(d)
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        told_in(d, "create table t (id int, g geometry)")?
+        told_in(d, "insert into t select i, st_point(i, 1) from range(300) r(i)")?
+        // The line's box contains the query point but the line itself does not.
+        told_in(d, "insert into t values (300, 'LINESTRING(0 0, 100 100)'::geometry), (301, null), (302, 'POINT EMPTY'::geometry)")?
+        let q: str = "select id from t where st_intersects(g, 'POINT(15 1)'::geometry) order by id"
+        let ddl: str = "create index places on t using rtree(g)"
+        assert searched(d, q)? == (0, "15")
+        assert failure(ddl, mut lake, pool).len() > 0
+        let .CreateIndex { make } = sql.parse_statement(ddl)?.0 else { assert false; return }
+        let j = Job { text: ddl.clone(), known: [], limits: Limits { scan: scan.ScanOptions { workers: 2 } } }
+        create_rtree(j, make, mut lake, pool)?
+        assert searched(d, q)? == (2, "15")
+        let stat = scan.open_tables(["$d/t"], pool)?[0].statistics[0].clone()
+        let path = objstore.local_path(stat.url)
+        let bytes = std.sys.Fs.read(path)?
+        let at = stat.blobs[0].offset
+        bytes[at] = bytes[at] ^ 1
+        std.sys.Fs.write(path, bytes)?
+        assert searched(d, q)? == (1, "15")
+        told_in(d, "reindex t")?
+        assert searched(d, q)? == (2, "15")
+        assert refused(d, "alter table t drop column g")?.contains("DROP INDEX")
+        assert told_in(d, "show indexes from t")?[0].starts_with("places|g|rtree|")
+        for s in ["begin", "delete from t where id = 15", "insert into t values (400, st_point(15, 1))"] { let _ = rows_of(s, mut lake, pool)? }
+        assert rows_of(q, mut lake, pool)? == "400"
+        assert searched(d, q)?.1 == "15"
+        let _ = rows_of("rollback", mut lake, pool)?
+        assert rows_of(q, mut lake, pool)? == "15"
+        told_in(d, "alter table t set tblproperties ('iceblood.index.follow' = 'false')")?
+        told_in(d, "update t set g = st_point(15, 1) where id = 90")?
+        assert searched(d, q)?.1 == "15 90"
+        told_in(d, "reindex t")?
+        assert searched(d, q)?.1 == "15 90"
+        let before = open_target(["t"], mut lake, pool)?
+        let .Some(g) = before.table.field("g") else { assert false; return }
+        let files = scan.data_files(before.table, pool)?
+        told_in(d, "drop index places on t")?
+        // A writer that had already started an update must not reattach it.
+        assert (try add_spatial(j, mut before, g, "places", files, [], mut lake, pool)) is .Err(.Ledger { error: .Conflict { .. } })
+        assert searched(d, q)? == (0, "15 90")
+        assert told_in(d, "show indexes from t")? == []
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "an empty DuckIR index trains after insert and serves just the matching metric" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d = new_dir()
+        let lake = Lake.folder(d)
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        told_in(d, "create table t (id int, v float[2], x float[])")?
+        let ddl: str = "create index embeddings on t using duckir_vss(v) with (metric='cosine')"
+        let .CreateIndex { make } = sql.parse_statement(ddl)?.0 else { assert false; return }
+        let j = Job { text: ddl.clone(), known: [], limits: Limits { scan: scan.ScanOptions { workers: 2 } } }
+        assert failure(ddl, mut lake, pool).len() > 0
+        let bad = sql.CreateIndex { column: "x", ..make.clone() }
+        assert (try create_ivf(j, bad, mut lake, pool)) is .Err(_)
+        create_ivf(j, make, mut lake, pool)?
+        assert told_in(d, "show indexes from t")?[0].starts_with("embeddings|v|duckir_vss|")
+        assert refused(d, "alter table t drop column v")?.contains("DROP INDEX")
+        for s in ["begin", "insert into t(id, v) values (1,[1,0]), (2,[0,1]), (3,[1,1]), (4,null)", "commit"] { let _ = rows_of(s, mut lake, pool)? }
+        let q: str = "select id from t order by array_cosine_distance(v, [1,0]::float[2]) limit 1"
+        assert searched(d, q)? == (1, "1")
+        assert searched(d, "select id from t order by array_cosine_distance(v, [1,0]::float[2]), id desc limit 1")? == (0, "1")
+        assert searched(d, "select id from t order by array_distance(v, [1,0]::float[2]) limit 1")? == (0, "1")
+        let stat = scan.open_tables(["$d/t"], pool)?[0].statistics[0].clone()
+        let path = objstore.local_path(stat.url)
+        let bytes = std.sys.Fs.read(path)?
+        std.sys.Fs.write(path, bytes[0..4].to_vec())?
+        assert searched(d, q)? == (0, "1")
+        std.sys.Fs.remove(path)?
+        assert searched(d, q)? == (0, "1")
+        told_in(d, "reindex t")?
+        assert searched(d, q)? == (1, "1")
+        told_in(d, "delete from t where id = 1")?
+        assert searched(d, q)?.1 == "3"
+        told_in(d, "drop index embeddings on t")?
+        assert searched(d, q)? == (0, "3")
+        std.sys.Fs.remove_tree(d)?
+    }
+}

@@ -121,11 +121,12 @@ struct QueryScope {
     using Tx = void (*)(void *, void *, void *);
     using Rollback = void (*)(void *, void *, void *, HookError *);
 
-    void begin() {
+    void begin(bool query = true) {
         // A nested query borrows the enclosing bind or execution snapshot.
         // Only the owner reports transaction boundaries to client state.
         if (owned)
             for (auto &s : states()) method<Tx>(s.get(), patch ? 9 : 6)(s.get(), owned.get(), client);
+        if (!query) return;
         started = true;
         for (auto &s : states()) method<Begin>(s.get(), 2)(s.get(), client);
         if (patch) {
@@ -258,6 +259,25 @@ std::shared_ptr<void> begin_callback_query(Module &m, void *client) {
     auto scope = std::make_shared<QueryScope>(m, client, m.version == "v2.0.1");
     scope->begin();
     return scope;
+}
+
+// RunFunctionInTransaction is also used for catalog registration. It must
+// notify transaction observers without reporting a SQL query or statement.
+// A nested call shares the active snapshot. Never reuse an invalidated one,
+// even when the package requests relaxed validation.
+void run_catalog_callback(Module &m, void *client, const std::function<void()> &callback) {
+    QueryScope scope(m, client, m.version == "v2.0.1");
+    if (!valid_catalog_transaction(scope.transaction))
+        throw std::runtime_error("invalid C++ catalog transaction");
+    scope.begin(false);
+    try {
+        callback();
+    } catch (const std::exception &e) {
+        // Preserve the original error if an observer throws on rollback.
+        std::snprintf(scope.failure, sizeof(scope.failure), "%s", e.what());
+        throw;
+    }
+    scope.end(nullptr);
 }
 
 void fail_callback_query(const std::shared_ptr<void> &scope, const char *message) noexcept {

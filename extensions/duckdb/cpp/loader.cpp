@@ -1,6 +1,8 @@
 #include "catalog.hpp"
+#include "connection.hpp"
 #include "context.hpp"
 #include "factory_services.h"
+#include "runtime.hpp"
 #include "secrets.hpp"
 #include "settings.hpp"
 #include "wire.hpp"
@@ -23,6 +25,7 @@ struct Libraries {
         std::string adapter_path;
         void *handle = nullptr;
         const ib_extension *adapter = nullptr;
+        bool catalog_v1 = false;
     };
     std::vector<Library> loaded;
     std::deque<std::string> dependency_names; // Descriptors borrow the prefixed names.
@@ -131,7 +134,14 @@ std::vector<Package> packages(std::string_view paths) {
     return result;
 }
 
-// A C v2 dependency registers native Iceblood functions via its explicitly
+// semantic_views unwraps the C handle as a DatabaseWrapper. Its DuckDB
+// shares the same instance as C++ connections and the extension loader.
+struct DatabaseWrapper {
+    std::shared_ptr<duckdb::DuckDB> database;
+};
+static_assert(sizeof(duckdb::DuckDB) == 16 && sizeof(DatabaseWrapper) == 16);
+
+// A C dependency registers native Iceblood functions via its explicitly
 // supplied adapter. Enter through the same manager as C++ so the parent's
 // loaded checks and callbacks only see successful initialization.
 void load_c_adapter(Module &m, Libraries::Library &library) {
@@ -143,7 +153,15 @@ void load_c_adapter(Module &m, Libraries::Library &library) {
     char error[IB_ERROR_SIZE]{};
     auto host = with_host ? ipc::query_host() : nullptr;
     const ib_extension *adapter;
-    if (!m.loading_dependency) {
+    if (library.catalog_v1) {
+        using Start = const ib_extension *(*)(uint64_t, const char *, char *, const ib_host *,
+                                               void *, const ib_extension **);
+        auto start = reinterpret_cast<Start>(dlsym(library.handle, "iceblood_duckdb_v1_catalog_init"));
+        if (!start) throw std::runtime_error("C v1 adapter lacks worker catalog services");
+        auto &db = *static_cast<duckdb::DatabaseInstance *>(m.db);
+        DatabaseWrapper wrapper{std::make_shared<duckdb::DuckDB>(db)};
+        adapter = start(IB_ABI_V1, m.path.c_str(), error, host, &wrapper, &library.adapter);
+    } else if (!m.loading_dependency) {
         // A sole capi: package explicitly selects this worker's C++ ABI.
         // Ordinary C dependencies never acquire the parent database.
         using Start = const ib_extension *(*)(uint64_t, const char *, char *, const ib_host *,
@@ -171,10 +189,10 @@ void load_c_adapter(Module &m, Libraries::Library &library) {
     if (ext.abi != IB_ABI_V1 || (ext.size != sizeof(ib_extension) && ext.size != sizeof(ib_extension_with_types)))
         throw std::runtime_error("incompatible C dependency descriptor");
     library.adapter = adapter;
-    // A host-aware adapter may publish just SQL macros or worker-owned
-    // secret providers, in which case there is no native function table.
+    // A package can register entirely through SQL or the worker catalog.
+    // The worker still checks for published descriptors after registration.
     bool worker_only = !ext.count && !ext.functions &&
-                       (host || (!m.loading_dependency && has_secret_provider(m)));
+                       (host || library.catalog_v1 || (!m.loading_dependency && has_secret_provider(m)));
     if (!ext.name || ext.name != m.name ||
         (!worker_only && (!ext.count || !ext.functions || ext.count > 65535 - m.descriptors.size())))
         throw std::runtime_error("invalid C dependency descriptor");
@@ -232,18 +250,7 @@ void load_entry(void *loader) {
     // Statically linked packages must keep using their own Connection methods.
     auto &file = library.adapter_path.empty() ? m.path : library.adapter_path;
     library.handle = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
-    if (!library.handle) {
-        // Resolve GPU dependencies through the worker's normal ELF search
-        // path. Keep the missing SONAME and loader reason in the diagnostic.
-        std::string message = dlerror();
-        if (message.rfind("libnvidia-ml.so", 0) == 0 || message.rfind("libcuda.so", 0) == 0)
-            message = m.name + " needs the NVIDIA driver and NVML in the worker environment: " + message;
-        else if (message.rfind("libcudart.so", 0) == 0 || message.rfind("libcublas", 0) == 0 ||
-                 message.rfind("libcusolver", 0) == 0 || message.rfind("libcusparse", 0) == 0 ||
-                 message.rfind("libnvrtc", 0) == 0)
-            message = m.name + " needs matching CUDA runtime libraries in the worker search path: " + message;
-        throw std::runtime_error(message);
-    }
+    if (!library.handle) throw std::runtime_error(runtime_error_message(m.name, dlerror()));
     if (!library.adapter_path.empty()) return load_c_adapter(m, library);
     auto symbol = m.name + "_duckdb_cpp_init";
     auto entry = reinterpret_cast<void (*)(void *)>(dlsym(library.handle, symbol.c_str()));
@@ -299,7 +306,12 @@ const ib_extension *load(std::unique_ptr<Module> &m, const char *path) {
         m->package_version = std::move(package.package_version);
         loaded.push_back({std::move(package.adapter)});
         m->loading_dependency = loaded.size() < group.size();
-        if (package.c_v1) {
+        if (package.c_v1 && m->name == "semantic_views") {
+            // The C adapter checks the package and handshake versions before
+            // dlopen. The shim checks this worker's engine version separately.
+            m->version = "v2.0.1";
+            loaded.back().catalog_v1 = true;
+        } else if (package.c_v1) {
             load_v1(*m, loaded.back());
             m->api.base.user = m.get();
             m->api.base.close = close_module;

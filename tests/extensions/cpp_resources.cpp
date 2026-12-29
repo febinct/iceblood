@@ -112,6 +112,7 @@ template<bool patch> void file_reads() {
         assert(at<std::shared_ptr<void>>(module.db, patch ? 1208 : 1152).get() == pool);
         assert(pool && method<Bytes>(pool, 2)(pool) == limit);
         assert(at<std::atomic<uint64_t>>(pool, 80) == limit);
+        auto &extension_charge = at<std::atomic<int64_t>>(pool, 256 + 11 * 8);
         auto &file_charge = at<std::atomic<int64_t>>(pool, 256 + 13 * 8);
         auto &total = at<std::atomic<int64_t>>(pool, 256 + 16 * 8);
         assert(used(db) == 0 && !file_charge && !total);
@@ -131,6 +132,38 @@ template<bool patch> void file_reads() {
                 assert(used(db) == 8192);
             }
         };
+        // Package memory is reserved by byte, file buffers by page. Both
+        // directions must honor the limit, and neither can refund the other.
+        using Adjust = void (*)(void *, uint64_t);
+        auto reserve = method<Adjust>(db, 24);
+        auto release = method<Adjust>(db, 25);
+        reserve(db, 0);
+        release(db, 0);
+        reserve(db, 582);
+        reserve(db, 7);
+        release(db, 1);
+        assert(used(db) == 8780 && extension_charge == 588 && file_charge == 8192 && total == 8780);
+        auto refuse = [&](Adjust adjust, uint64_t bytes) {
+            try {
+                adjust(db, bytes);
+                assert(false);
+            } catch (const std::runtime_error &) {
+                assert(used(db) == 8780 && extension_charge == 588 && file_charge == 8192 && total == 8780);
+            }
+        };
+        refuse(release, 589);
+        refuse(reserve, limit - 8779);
+        refuse(reserve, UINT64_MAX);
+        reserve(db, limit - 8780);
+        assert(used(db) == limit && total == static_cast<int64_t>(limit));
+        try {
+            allocate(db, 13, 1, true);
+            assert(false);
+        } catch (const std::runtime_error &) {
+            assert(used(db) == limit && file_charge == 8192);
+        }
+        release(db, limit - 8192);
+        assert(used(db) == 8192 && !extension_charge && total == 8192);
         rejects(13, 0, true);
         rejects(13, UINT64_MAX, true);
         rejects(13, limit - 4096, true); // The first read is still live.

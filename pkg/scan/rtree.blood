@@ -1,0 +1,195 @@
+/// Packed R-trees over immutable data files. The directory at the end of a blob bounds its leaves.
+/// A leaf holds boxes and the physical positions of their rows, before any snapshot's deletes.
+namespace scan
+
+pub const RTREE_TYPE: str = "iceblood-rtree-v1"
+priv const SPATIAL_ENTRY: u64 = 36
+priv const SPATIAL_LEAF: u64 = 128
+
+@derive(Copy)
+priv struct SpatialEntry {
+    priv area: tabular.Box,
+    priv row: u32,
+}
+
+/// Collects one data file, read with [[text_spec]] so the second column is the physical place.
+pub struct RTreeSink {
+    priv entries: Vec<SpatialEntry> = [],
+    priv seen: u64 = 0,
+    priv invalid: bool = false,
+}
+
+pub fn rtree_sink() -> RTreeSink { RTreeSink {} }
+
+impl Sink<()> for RTreeSink {
+    fn batch(mut s: Self, _none: (), b: Batch, names: [parquet.StrTable]) {
+        for i in live_rows(b) {
+            s.seen += 1
+            let (file, row) = split_place(b.ints[1][i])
+            if file != 0 || row >= 0xffff_ffff { s.invalid = true; continue }
+            let id: u32 = b.ids[0][i]
+            if id == parquet.NULL_ID { continue }
+            let x: wkb.Extent = wkb.Extent.new()
+            if (try x.add(names[0].at(id.to_u64()))) is .Err(_) { s.invalid = true; continue }
+            if !x.some { continue }
+            let inf: f64 = std.f64.INFINITY
+            let area = tabular.Box {
+                lo: (if x.open[0] { -inf } else { x.lo[0] }, if x.open[1] { -inf } else { x.lo[1] }),
+                hi: (if x.open[0] { inf } else { x.hi[0] }, if x.open[1] { inf } else { x.hi[1] }),
+            }
+            s.entries.push(SpatialEntry { area: area, row: row.to_u32() })
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) {
+        s.seen += other.seen
+        s.invalid = s.invalid || other.invalid
+        s.entries.append_move(move other.entries)
+    }
+    fn fork(s: Self) -> Self { RTreeSink {} }
+}
+
+priv fn add_box(mut out: Vec<u8>, b: tabular.Box) {
+    for v in [b.lo.0, b.lo.1, b.hi.0, b.hi.1] { out.push_u64_le(std.f64.to_bits(v)) }
+}
+
+priv fn larger_box(a: tabular.Box, b: tabular.Box) -> tabular.Box {
+    tabular.Box { lo: (std.num.min(a.lo.0, b.lo.0), std.num.min(a.lo.1, b.lo.1)), hi: (std.num.max(a.hi.0, b.hi.0), std.num.max(a.hi.1, b.hi.1)) }
+}
+
+/// Pack adjacent x intervals together. CRCs allow reading a leaf without reading its neighbours.
+pub fn RTreeSink.pack(move s: RTreeSink, file: tabular.Entry, field: i32) -> Option<(Vec<u8>, Vec<u8>)> {
+    if s.invalid || file.rows != s.seen || file.rows > 0xffff_ffff || file.url.len() > 0xffff_ffff { return .None }
+    s.entries.sort_by { (a: SpatialEntry, b: SpatialEntry) -> Ordering => {
+        if a.area.lo.0 < b.area.lo.0 { .Less } else if a.area.lo.0 > b.area.lo.0 { .Greater }
+        else if a.area.lo.1 < b.area.lo.1 { .Less } else if a.area.lo.1 > b.area.lo.1 { .Greater }
+        else { a.row.cmp(b.row) }
+    } }
+    let head: Vec<u8> = []
+    head.push_u32_le(field.to_u32())
+    head.push_u32_le(file.rows.to_u32())
+    head.push_u64_le(file.size)
+    head.push_u32_le(file.url.len().to_u32())
+    head.push_bytes(std.bytes.of_str(file.url))
+    let body: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.entries.len() {
+        let area: tabular.Box = s.entries[i].area
+        let start: u64 = body.len()
+        let count: u64 = std.num.min(SPATIAL_LEAF, s.entries.len() - i)
+        for e in s.entries[i..i + count] {
+            if e.row.to_u64() >= file.rows { return .None }
+            area = larger_box(area, e.area)
+            add_box(mut body, e.area)
+            body.push_u32_le(e.row)
+        }
+        add_box(mut head, area)
+        head.push_u32_le(count.to_u32())
+        head.push_u32_le(std.hash.crc32c(body[start..body.len()]))
+        i += count
+    }
+    let crc: u32 = std.hash.crc32c(head)
+    head.push_u32_le(crc)
+    .Some((move body, move head))
+}
+
+@derive(Copy)
+priv struct SpatialLeaf {
+    priv area: tabular.Box,
+    priv at: objstore.Range,
+    priv sum: u32,
+}
+
+priv struct SpatialFile {
+    priv path: str,
+    priv rows: u64,
+    priv size: u64,
+    priv leaves: Vec<SpatialLeaf> = [],
+}
+
+priv fn stored_box(b: [u8], at: u64) -> Option<tabular.Box> {
+    if at > b.len() || b.len() - at < 32 { return .None }
+    let lo = (std.f64.from_bits(std.bytes.load_u64_le(b, at)), std.f64.from_bits(std.bytes.load_u64_le(b, at + 8)))
+    let hi = (std.f64.from_bits(std.bytes.load_u64_le(b, at + 16)), std.f64.from_bits(std.bytes.load_u64_le(b, at + 24)))
+    if !(lo.0 <= hi.0 && lo.1 <= hi.1) { return .None }
+    .Some(tabular.Box { lo: lo, hi: hi })
+}
+
+priv fn spatial_directory(b: [u8], blob: puffin.Blob) -> Option<SpatialFile> {
+    if b.len() < 24 || blob.length < b.len() || blob.fields.len() != 1 { return .None }
+    let end: u64 = b.len() - 4
+    if std.hash.crc32c(b[0..end]) != std.bytes.load_u32_le(b, end) || std.bytes.load_u32_le(b, 0).to_i32() != blob.fields[0] { return .None }
+    let at: u64 = 20 + std.bytes.load_u32_le(b, 16).to_u64()
+    if at > end || (end - at) % 40 != 0 { return .None }
+    let .Ok(path) = try std.text.from_utf8(b[20..at].to_vec()) else { return .None }
+    let f = SpatialFile { path: path.clone(), rows: std.bytes.load_u32_le(b, 4).to_u64(), size: std.bytes.load_u64_le(b, 8) }
+    let n: u64 = 0
+    while at < end {
+        let area: tabular.Box = stored_box(b, at)?
+        let count: u64 = std.bytes.load_u32_le(b, at + 32).to_u64()
+        if count == 0 || count > SPATIAL_LEAF || n + count > f.rows { return .None }
+        f.leaves.push(SpatialLeaf { area: area, at: objstore.Range { off: n * SPATIAL_ENTRY, len: count * SPATIAL_ENTRY }, sum: std.bytes.load_u32_le(b, at + 36) })
+        at += 40
+        n += count
+    }
+    if n * SPATIAL_ENTRY != blob.length - b.len() { return .None }
+    .Some(move f)
+}
+
+/// A damaged leaf invalidates every candidate from that file. Empty results are conclusive only
+/// when all the leaves that could have matched were read.
+priv fn spatial_matches(b: [u8], leaf: SpatialLeaf, rows: u64, areas: Vec<tabular.Box>, mut found: Vec<u32>) -> bool {
+    if b.len() != leaf.at.len || std.hash.crc32c(b) != leaf.sum { return false }
+    let at: u64 = 0
+    while at < b.len() {
+        let .Some(area) = stored_box(b, at) else { return false }
+        let row: u32 = std.bytes.load_u32_le(b, at + 32)
+        if row.to_u64() >= rows { return false }
+        if areas.all(|q: tabular.Box| -> bool { q.may_touch(area) }) { found.push(row) }
+        at += SPATIAL_ENTRY
+    }
+    true
+}
+
+/// Query one indexed conjunct. Every surviving row still has to pass the original predicate.
+priv fn spatial_rows(t: tabular.Table, data: Vec<tabular.Entry>, spec: ScanSpec, pool: objstore.Pool) -> Vec<Option<Found>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    for c in spec.columns {
+        if c.areas.len() == 0 { continue }
+        let (urls, ranges, blobs) = heads_of(t, RTREE_TYPE, [c.field_id])
+        if blobs.len() == 0 { continue }
+        let (lookup, repeated) = by_url(data)
+        if repeated.len() > 0 { return [] }
+        let heads: Vec<Vec<u8>> = read_index_ranges(urls, ranges, pool)?
+        let out: Vec<Option<Found>> = [.None for _ in data]
+        for k in 0..heads.len() {
+            let .Some(f) = spatial_directory(heads[k], blobs[k]) else { continue }
+            let .Some(i) = lookup.lookup(f.path) else { continue }
+            if data[i].rows != f.rows || data[i].size != f.size || out[i] is .Some(_) { continue }
+            let leaves: Vec<SpatialLeaf> = [x for x in f.leaves if c.areas.all(|q: tabular.Box| -> bool { q.may_touch(x.area) })]
+            let spans: Vec<objstore.Range> = [objstore.Range { off: blobs[k].offset + x.at.off, len: x.at.len } for x in leaves]
+            let parts: Vec<Vec<u8>> = read_index_ranges([urls[k].clone() for _ in spans], spans, pool)?
+            let hits = Found { rows: [] }
+            let ok = for j in 0..parts.len() {
+                if !spatial_matches(parts[j], leaves[j], f.rows, c.areas, mut hits.rows) { break false }
+            } else { true }
+            if ok { hits.rows.sort(); out[i] = .Some(move hits) }
+        }
+        return out
+    }
+    []
+}
+
+/// The parts which still cover files, for SHOW INDEXES and maintenance.
+pub fn spatial_parts(t: tabular.Table, field: i32, live: Vec<tabular.Entry>, pool: objstore.Pool) -> Vec<IndexPart> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let (urls, ranges, blobs) = heads_of(t, RTREE_TYPE, [field])
+    let heads: Vec<Vec<u8>> = read_index_ranges(urls, ranges, pool)?
+    let out: Vec<IndexPart> = []
+    let (lookup, repeated) = by_url(live)
+    if repeated.len() > 0 { return [] }
+    for k in 0..heads.len() {
+        let .Some(f) = spatial_directory(heads[k], blobs[k]) else { continue }
+        let .Some(i) = lookup.lookup(f.path) else { continue }
+        if live[i].rows != f.rows || live[i].size != f.size { continue }
+        out.push(IndexPart { id: blobs[k].prop(puffin.ID) ?? "", files: [vector.Covered { path: f.path.clone(), rows: f.rows }], bytes: blobs[k].length, current: true })
+    }
+    out
+}

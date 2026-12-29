@@ -356,8 +356,10 @@ for example `--extension './target/duckcpp.so=capi:/path/to/duckdb.so=/path/to/q
 The worker supplies the supported factory services. Credential discovery and persistent storage
 still require separate permission.
 
-C v2 settings belong to the module. Session values shadow global values. SQL macros
-can declare typed parameters and scalar defaults. A package can register only macros.
+C v2 packages can register settings for booleans, integers up to 64 bits, floating-point
+values, text and lists of text. Session values shadow global values. For extension settings,
+`RESET SESSION` restores the declared default in 2.0.0 and exposes the global value
+in 2.0.1. SQL macros can declare typed parameters and scalar defaults. A package can register only macros.
 Calls in their bodies must still bind in Iceblood. Multi-file readers accept paths, lists and globs and require
 matching field IDs and schemas. File callbacks support regular local files and nonrecursive
 POSIX globs. Remote files, custom search paths, rename and deletion are unavailable.
@@ -422,6 +424,11 @@ Set `PYUD_PYTHON_LIB` to the absolute path of a trusted CPython shared library. 
 to absolute directories containing `tokenizer.json` and `model.safetensors`. The adapter
 checks the files before loading the package. It does not download models.
 
+Use the same worker form for `semantic_views` 0.22.2 with C API 1.5.6. The package
+can register its catalog entries and validate YAML. Listing semantic views and metrics
+requires a native DuckDB table and returns an error. The adapter rejects DuckFlight
+0.2.7 before its bundled core can initialize against an incompatible database handle.
+
 ## DuckDB C++ extensions
 
 The experimental C++ adapter accepts Linux ARM64 packages for DuckDB 2.0.0 and 2.0.1.
@@ -478,8 +485,10 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   literals. Aggregate bind can also receive constants. Other inputs are typed references. Scalar and aggregate
   bind callbacks can supply the result type. A scalar expression callback can return a constant,
   an input reference, the original implementation, a range-guarded temporal predicate or
-  division of its two original operands. Lambda arguments,
-  arbitrary expression trees, argument rewrites and writes to foreign databases are unsupported.
+  division of its two original operands. Iceblood executes the `core_functions` list
+  transform, filter and reduce overloads with its own vector kernels. They accept captures,
+  element positions and a seed for reduction. Custom lambda callbacks, arbitrary expression
+  trees, argument rewrites and writes to foreign databases are unsupported.
 - Dynamic tables accept constants, named arguments, typed defaults and supported typed keyword
   options and their aliases. A name and its alias cannot both supply the same argument.
   A table function may select its scan during binding, including a projected logical GET.
@@ -520,17 +529,25 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   Iceblood checks returned SQL before binding it. Parser overrides, dialects and grammar
   selection use the session settings offered by the loaded packages. Grammar selection
   must stay within one worker. Some grammars need an exported package parser. The adapter
-  handles nested query pipelines and literal keyword alternatives for CAST and TRY_CAST.
+  matches supported PEG rules, including multiword CAST and TRY_CAST alternatives,
+  and handles nested query pipelines. Private parser transformations still require a
+  compatible exported callback.
   A pipeline can end in COPY TO. Iceblood binds the destination expression, options and
   parameters from the original final top-level stage. An extension cannot substitute a destination.
   Parser failures can pass to registered operator binders that return constant projections,
-  literal VALUES or a retained PRQL SELECT. A standalone operator can handle a failed SELECT
-  bind. DDL and arbitrary physical operators remain unsupported.
-- Pre-bind observers can inspect SELECTs with joins, subqueries, nonrecursive CTEs and UNION.
-  Post-bind and optimizer callbacks can rewrite supported expressions in scans, filters,
-  projections, joins, filtered aggregates, windows, sets, scalar subqueries and materialized
-  CTEs. Iceblood checks operator structure, bindings, types and output columns before applying
-  the reply. Recursive CTEs, dependent joins and dynamic window offsets remain unsupported.
+  literal VALUES, ordered and limited results or a retained PRQL SELECT. A standalone
+  operator can handle a failed SELECT bind. Unary operators can emit several batches per
+  input and flush at the end. Custom DDL and arbitrary physical operators remain unsupported.
+- Pre-bind observers can inspect SELECTs with parameters, joins, subqueries, recursive CTEs,
+  windows and UNION. Post-bind and optimizer callbacks can rewrite supported expressions
+  in scans, filters, projections, joins, grouping sets, windows, set operations and CTEs.
+  These include correlated aggregates, dependent ranges, dynamic window offsets and
+  list lambdas with captures. Nested lambdas and some packed list literals still skip
+  planning callbacks.
+  A replacement subtree must bind to its actual inputs and preserve the result schema.
+  It can retain existing scans but cannot invent scan arguments. Structural replacements
+  exclude recursive plans and plans with existing physical taps. Keyed recursion, offset
+  RANGE frames and arbitrary extension expressions remain unsupported.
   Set `ICEBLOOD_TRACE_PLANNING=1` to log callback invocations, unsupported shapes and rewrite
   decisions to stderr. Unary physical taps receive in-memory batches on the selected edges.
   The worker checks that the tap preserves the input rows.
@@ -539,7 +556,18 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   Buffer services provide bounded in-memory file reads without persistent caching or spilling.
   CSV and JSON scans and COPY can use registered compression codecs by name or suffix.
   The 32 MiB stream limit applies. `read_blob` and `read_text` still read the original bytes.
-  Index type registration and lookup do not provide DuckDB table storage for index creation.
+- Loading spatial enables RTREE indexes on geometry columns and the 2.0.1 clustering
+  windows `ST_ClusterDBSCAN` and `ST_ClusterKMeans`. Clustering processes whole partitions.
+  Dense DBSCAN partitions can take quadratic time. DuckIR enables `DUCKIR_VSS` indexes
+  on fixed-length FLOAT arrays with `cosine` or `l2sq`. These use Iceblood index storage.
+  Matching single-key distance queries can use approximate nearest neighbors.
+  Create and drop indexes outside transactions. Use `REINDEX` to repair damaged parts.
+  DuckDB storage objects and package-specific index inspection remain unavailable.
+- With `query_condition_cache`, build or inspect a filter on a temporary table with
+  an unshadowed `rowid`. Use a standalone SELECT for builds and statistics resets.
+  Iceblood caches candidate vectors for deterministic filters, rechecks the predicate
+  and invalidates entries when the snapshot or schema changes. Memory statistics count
+  the native bitmaps.
 - Each worker tracks its loaded package, connections, function catalog and object cache.
   Each client gets its own settings, random generator and read-only catalog transaction.
   Extensions can look up schemas, tables, views and column types in the current Iceblood
@@ -666,6 +694,7 @@ To check the C adapters, use DuckDB 2.0.1's Python package and headers. Add
 ```sh
 python3 tests/extensions/check.py ./iceblood ./target/duckdb.so /path/to/duckdb/src/include
 python3 tests/extensions/check_v1.py ./iceblood ./target/duckv1.so /path/to/duckdb/src/include
+python3 tests/extensions/cpp_v1_catalog.py ./iceblood ./target/duckcpp.so ./target/duckv1.so /path/to/duckdb/src/include
 ```
 
 The runners compile and package each public C fixture once and run the same binary in both engines.

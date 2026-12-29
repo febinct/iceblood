@@ -1624,13 +1624,15 @@ static bool load(module *m, const char *path, char *error, const ib_factory_serv
     ib_duck_error_slot slot = {0};
     error_handle err = ib_duck_begin(&slot);
     duckdb_v2_extension_input input = {get_api, m, &m->context, &err};
+    m->settings.reset_to_default = !strcmp(VERSION, "v2.0.0");
     m->loading = true;
     const char *failure = ib_factory_start(m->factory, entry, &input);
     if (failure) ib_duck_error(&err, failure);
     m->loading = m->settings.loading = false;
     if (!ib_duck_finish(&(ib_call){.error = error}, &err)) return false;
     size_t copies = ib_duck_copy_functions(m->copies, &m->context, NULL);
-    m->desc.base.count += copies + (m->first_scan != NULL) + m->pragmas;
+    size_t settings = ib_duck_config_functions(&m->settings, &m->registry, m->name, NULL);
+    m->desc.base.count += copies + settings + (m->first_scan != NULL) + m->pragmas;
     bool worker_functions = services && services->registered(services->module);
     for (definition *d = m->definitions; d; d = d->next) {
         if (!d->registered || !d->skipped) continue;
@@ -1652,6 +1654,8 @@ static bool load(module *m, const char *path, char *error, const ib_factory_serv
     }
     size_t i = m->desc.base.count - copies;
     if (copies) ib_duck_copy_functions(m->copies, &m->context, m->functions + i);
+    i -= settings;
+    if (settings) ib_duck_config_functions(&m->settings, &m->registry, m->name, m->functions + i);
     if (m->pragmas) {
         static const uint64_t args[] = {IB_VARCHAR, IB_VARCHAR, IB_VARCHAR};
         m->functions[--i] = (ib_function){.name = "pragma", .kind = IB_HOOK, .argc = 3, .args = args,

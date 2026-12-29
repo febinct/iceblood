@@ -142,6 +142,39 @@ struct Scalar {
         if (lambda) throw std::runtime_error("scalar requires lambda binding");
     }
 };
+
+// DuckDB binds the lambda body before calling these functions and
+// executes it with an ExpressionExecutor over the captured columns.
+// Lower the matching core_functions declarations to the host list
+// operators so the expression and its captures stay in one executor.
+uint64_t list_lambda(const Module &module, const Function &fn, const Scalar &scalar) {
+    if (module.owner() != "core_functions" || !scalar.lambda || !scalar.execute || !scalar.bind ||
+        scalar.init || scalar.resolve || scalar.bind_expression || scalar.modified_databases ||
+        fn.desc.flags != (IB_PARAMETERS | IB_CALLED_ON_NULL) || fn.has_optional() ||
+        fn.table.base.positional != fn.args.size() || (fn.args.size() != 2 && fn.args.size() != 3) ||
+        fn.args[0] != IB_ANY_LIST || fn.args[1] != IB_LAMBDA)
+        throw std::runtime_error("unsupported C++ lambda function");
+    const auto list = copy_type(fn.declared[0]);
+    const auto any = make_type(module, IB_ANY);
+    const auto result = result_type(module, fn);
+    if (list.id() != 101 || list.physical() != 23 || !list.alias().empty() || list.has_extension() ||
+        !list.child_count() || !(list.child() == any))
+        throw std::runtime_error("expected LIST(ANY) for C++ lambda function");
+    const auto &name = fn.name;
+    if (name == "list_reduce" || name == "array_reduce" || name == "reduce") {
+        if (!(result == any) || (fn.args.size() == 3 && !(copy_type(fn.declared[2]) == any)))
+            throw std::runtime_error("unsupported C++ reduce signature");
+        return IB_LAMBDA_REDUCE;
+    }
+    if (fn.args.size() != 2 || !(result == list))
+        throw std::runtime_error("unsupported C++ list lambda signature");
+    if (name == "list_filter" || name == "array_filter" || name == "filter") return IB_LAMBDA_FILTER;
+    if (name == "list_transform" || name == "array_transform" || name == "list_apply" ||
+        name == "array_apply" || name == "apply")
+        return IB_LAMBDA_TRANSFORM;
+    throw std::runtime_error("unknown core_functions lambda function");
+}
+
 struct BoundScalar {
     Scalar scalar;
     BoundSignature signature;
@@ -606,7 +639,11 @@ const void *cast_default(Function &fn, const Value &source, const LogicalType &t
 
 void register_scalar(Module &module, Function &fn, const void *raw) {
     const auto &scalar = at<Scalar>(raw, layout::properties);
-    scalar.check();
+    if (scalar.lambda || std::find(fn.args.begin(), fn.args.end(), IB_LAMBDA) != fn.args.end()) {
+        fn.desc.flags |= list_lambda(module, fn, scalar);
+        fn.desc.result = IB_ANY;
+        return;
+    }
     if (!scalar.execute && !scalar.bind && !scalar.resolve && !scalar.bind_expression)
         throw std::runtime_error("missing scalar execution callback");
     const auto declared = result_type(module, fn);

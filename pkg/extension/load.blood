@@ -339,6 +339,24 @@ priv fn read_function(address: u64, types: u64) -> Function needs { std.Unsafe }
     move result
 }
 
+/// The binder consumes this whole signature. No vector callback can
+/// receive a lambda or replace the host's evaluation of its body.
+priv fn list_registration(f: NativeFunction, move name: str, address: u64) -> Function needs { std.Unsafe } fails { Error } {
+    let allowed = LAMBDA_MASK | QUALIFY_ON_CONFLICT | PARAMETERS | 1
+    let seeded = f.flags & LAMBDA_MASK == LAMBDA_REDUCE && f.argc == 3
+    if f.flags & allowed != f.flags || f.result != ANY || (f.argc != 2 && !seeded)
+        || f.scalar != 0 || f.state_size != 0 || f.init != 0 || f.update != 0 || f.combine != 0 || f.finalize != 0 || f.destroy != 0
+        || !valid_array(f.args, f.argc * 8) || at<u64>(f.args).read() != ANY_LIST || at<u64>(f.args + 8).read() != LAMBDA
+        || seeded && at<u64>(f.args + 16).read() != ANY {
+        fail .Message { what: "$name: invalid list lambda descriptor" }
+    }
+    let args: Vec<u64> = [ANY_LIST, LAMBDA]
+    if seeded { args.push(ANY) }
+    let (positional, optional, names, _, _, _) = read_parameters(f, name, args, 0)?
+    if optional != 0 || positional != f.argc { fail .Message { what: "$name: list lambda parameters must be required and positional" } }
+    Function { name: move name, args: move args, result: ANY, aggregate: false, positional, names: move names, flags: f.flags, address }
+}
+
 priv fn checked_registration(descriptor: NativeFunction, move raw: str, address: u64, types: u64) -> Function needs { std.Unsafe } fails { Error } {
     let f = descriptor
     let (name, result_alias, arg_aliases): (str, str, Vec<str>) = if f.kind >= 1 && f.kind <= 3 && f.flags & TYPE_ALIASES != 0 {
@@ -367,6 +385,7 @@ priv fn checked_registration(descriptor: NativeFunction, move raw: str, address:
             setting_global: f.flags & SETTING_GLOBAL != 0, flags: f.flags, address }
     }
     if f.kind < 1 || f.kind > 3 { fail .Message { what: "$name: unsupported extension function kind" } }
+    if f.kind == 1 && f.flags & LAMBDA_MASK != 0 { return list_registration(descriptor, move name, address)? }
     let aggregate: bool = f.kind == 2
     let table: bool = f.kind == 3
     let dynamic: bool = f.flags & DYNAMIC_SCHEMA != 0
@@ -378,6 +397,13 @@ priv fn checked_registration(descriptor: NativeFunction, move raw: str, address:
         f.flags & STATEMENT_STABLE != 0 && f.flags & 2 != 0 ||
         aggregate && f.flags & EXPRESSION_NAMES != 0 && f.flags & CONSTANT_ARGUMENTS == 0 {
         fail .Message { what: "$name: unsupported extension flags ${f.flags}" }
+    }
+    if f.flags & WINDOW != 0 {
+        let required = WINDOW | RESOLVE_SCALAR | CONSTANT_ARGUMENTS | 1
+        if f.kind != 1 || f.flags & required != required || f.flags & (required | PARAMETERS | QUALIFY_ON_CONFLICT) != f.flags || f.argc > 64 {
+            fail .Message { what: "$name: invalid extension window descriptor" }
+        }
+        allowed |= WINDOW
     }
     if (f.flags & (allowed | QUALIFY_ON_CONFLICT | WIDE_ARGS)) != f.flags { fail .Message { what: "$name: unsupported extension flags ${f.flags}" } }
     if aggregate || table {
@@ -402,7 +428,7 @@ priv fn checked_registration(descriptor: NativeFunction, move raw: str, address:
     if resolve && aggregate && (f.result != ANY || f.scalar == 0) {
         fail .Message { what: "$name: invalid aggregate resolver" }
     }
-    if resolve && !aggregate && (f.result != ANY || f.init == 0 || f.state_size != 0 || f.update != 0 || f.combine != 0 || f.finalize != 0 || f.destroy != 0) {
+    if resolve && !aggregate && ((f.result != ANY && f.flags & WINDOW == 0) || f.init == 0 || f.state_size != 0 || f.update != 0 || f.combine != 0 || f.finalize != 0 || f.destroy != 0) {
         fail .Message { what: "$name: invalid scalar resolver" }
     }
     if f.argc > MAX_WIDE_ARGS { fail .Message { what: "$name: too many extension arguments" } }
@@ -416,7 +442,8 @@ priv fn checked_registration(descriptor: NativeFunction, move raw: str, address:
     }
     let (positional, optional, names, options, tail, keyword_type) = read_parameters(f, name, args, types)?
     let fields: Vec<Field> = if table && !dynamic { table_fields(f, name, types)? } else { [] }
-    let result: u64 = if table || resolve { f.result } else { checked_type(f.result, name, types)? }
+    if f.flags & WINDOW != 0 && args.any(any_parameter) { fail .Message { what: "$name: a window needs concrete input types" } }
+    let result: u64 = if table || resolve && f.flags & WINDOW == 0 { f.result } else { checked_type(f.result, name, types)? }
     Function { name: move name, args: move args, result, aggregate, fields: move fields,
         arg_aliases: move arg_aliases, result_alias: move result_alias,
         positional, optional, options, parameter_tail: move tail, keyword_type, names: move names, flags: f.flags, address }

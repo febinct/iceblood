@@ -1,0 +1,359 @@
+/// query_condition_cache uses DuckTableEntry and DataTable::Scan directly.
+/// Execute the registered operations over Iceblood snapshots instead. A bit
+/// marks a 2048-row vector that may match. The original predicate always runs.
+namespace engine
+
+priv const CONDITION_VECTOR: u64 = 2048
+priv const VECTORS_PER_GROUP: u64 = 60
+
+priv struct ConditionCache {
+    priv entries: Vec<CachedCondition> = [],
+    priv hits: u64 = 0,
+    priv accesses: u64 = 0,
+}
+
+priv struct CachedCondition {
+    priv place: str,
+    priv snapshot: Option<tabular.Snapshot>,
+    priv fields: Vec<tabular.Field>,
+    priv predicate: Vec<exec.Ex>,
+    priv vectors: u64 = 0,
+    priv groups: Vec<u64> = [],
+}
+
+priv fn cache_schema(f: extension.Function) -> Option<Vec<extension.Field>> {
+    if f.extension_name != "query_condition_cache" || !f.sql_function() || !f.dynamic() || f.aggregate
+        || f.positional != f.args.len() || f.optional != 0 || f.flags & extension.VARIADIC != 0 { return .None }
+    if f.name == "condition_cache_stats" && f.args.len() == 0 {
+        return .Some([extension.Field { name: n.clone(), kind: 6 } for n in ["total_memory_bytes", "hit_count", "access_count"]])
+    }
+    if f.args != [4u64, 4u64] { return .None }
+    if f.name == "condition_cache_build" { return .Some([extension.Field { name: "status", kind: 4 }]) }
+    if f.name == "condition_cache_info" {
+        return .Some([extension.Field { name: n.clone(), kind: 5 } for n in ["cached_row_groups", "total_row_groups", "qualifying_vectors", "total_vectors"]])
+    }
+    .None
+}
+
+priv fn cache_registered(fs: Vec<extension.Function>) -> bool {
+    for f in fs { if f.extension_name == "query_condition_cache" && cache_schema(f) is .Some(_) { return true } }
+    false
+}
+
+priv fn cache_enabled_value(o: sql.RegisteredOption) -> bool {
+    if o.value is .Some(v) { return same_name(v, "true") || v == "1" }
+    false
+}
+
+priv fn cache_automatic(l: Lake) -> bool {
+    for o in l.kept.registered { if o.name == "use_query_condition_cache" { return cache_enabled_value(o) } }
+    false
+}
+
+/// No subqueries, volatile expressions, extension code or query-local types.
+/// Binding has already resolved the time zone, casts and collations.
+priv fn cache_expression(e: exec.Ex) -> bool {
+    if e.typ is .Nested(_) || e.op is .Param | .Arg | .Let | .MapList | .FoldList | .Call(.Draw(_)) | .Call(.Extension { .. }) { return false }
+    e.args.all(cache_expression)
+}
+
+priv fn cache_stats(c: CachedCondition) -> (u64, u64) {
+    let (groups, vectors): (u64, u64) = (0, 0)
+    for mask in c.groups {
+        if mask != 0 { groups += 1 }
+        vectors += std.u64.popcount(mask)
+    }
+    (groups, vectors)
+}
+
+priv fn cache_bytes(c: ConditionCache) -> u64 {
+    let bytes: u64 = 0
+    for entry in c.entries { bytes += entry.groups.len() * 8 }
+    bytes
+}
+
+priv fn same_predicate(xs: Vec<exec.Ex>, ys: Vec<exec.Ex>) -> bool {
+    if xs.len() != ys.len() { return false }
+    for x in xs { if !ys.contains(x) { return false } }
+    for y in ys { if !xs.contains(y) { return false } }
+    true
+}
+
+priv fn cache_lookup(mut c: ConditionCache, key: CachedCondition) -> Option<u64> {
+    c.entries.retain(|e: CachedCondition| -> bool { e.place != key.place || e.snapshot == key.snapshot && e.fields == key.fields })
+    for i in 0..c.entries.len() {
+        if c.entries[i].place == key.place && same_predicate(c.entries[i].predicate, key.predicate) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cache_references(mut e: exec.Ex, pairs: Vec<(u64, u64)>) {
+    if e.op == .Col {
+        for (id, k) in pairs { if id == e.v.to_u64() { e.v = k.to_i64(); return } }
+    }
+    for a in mut e.args { cache_references(mut a, pairs) }
+}
+
+/// Remap query-local column numbers to schema positions, keeping the type,
+/// constant and operator of every node. Never use display SQL as a key.
+priv fn cache_key(t: TableInfo, pairs: Vec<(u64, u64)>, filter: Vec<exec.Ex>) -> Option<CachedCondition> {
+    let ids = [id for (id, _) in pairs]
+    let predicate: Vec<exec.Ex> = []
+    for e in filter {
+        // A cache hit may skip a failing cast or arithmetic operation. Even the
+        // same conjunction in another evaluation order can expose a new error.
+        if !cache_expression(e) || e.risky() || !e.within(ids) { return .None }
+        let x = e.clone()
+        cache_references(mut x, pairs)
+        if x.op is .Eq | .NotEq | .Same && x.args[0].is_const() && !x.args[1].is_const() { x.args.reverse() }
+        predicate.push(move x)
+    }
+    .Some(CachedCondition { place: t.table.location.clone(), snapshot: t.table.snapshot.clone(),
+        fields: t.table.fields.clone(), predicate: move predicate })
+}
+
+/// Scan only the matching physical rowids. A delete leaves gaps, so the
+/// denominator comes from the data files, never the count of visible rows.
+priv fn build_condition(mut c: CachedCondition, t: TableInfo, pairs: Vec<(u64, u64)>, filter: Vec<exec.Ex>, columns: Vec<ColumnInfo>, rowid: u64, field: u64, j: Job, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let rows: u64 = 0
+    for file in scan.data_files(t.table, pool) catch { e => fail scan_error(e) } { rows += file.rows }
+    c.vectors = (rows + CONDITION_VECTOR - 1) / CONDITION_VECTOR
+    let groups = (c.vectors + VECTORS_PER_GROUP - 1) / VECTORS_PER_GROUP
+    if groups > j.limits.memory / 128 { fail said("condition cache exceeds memory limit") }
+    c.groups = Vec.filled<u64>(groups, 0)
+    if filter.any(|e: exec.Ex| -> bool { e.is_false() }) { return }
+    let read: Vec<u64> = []
+    for e in filter { e.columns(mut read) }
+    let extra = [(id, k) for (id, k) in pairs if id != rowid && read.contains(id)]
+    // Group before collection so a dense predicate materializes at most one
+    // number per vector, independently of how many matching rows it has.
+    let input = Plan.Scan { table: 0, ids: [rowid], fields: [field], filter: filter.clone(), extra: move extra }
+    let group = exec.Ex.call2(.IntDiv, .Int, exec.Ex.col(rowid, .Int), exec.Ex.int(CONDITION_VECTOR.to_i64()))
+    let out = columns.len()
+    let plan = Plan.Aggregate { input: move input, agg: AggInfo { keys: [(out, move group)], aggs: [] } }
+    let cols = columns.clone()
+    cols.push(ColumnInfo { name: "vector", typ: .Int })
+    let s = Statement { plan: move plan, output: [out], names: ["vector"], columns: move cols,
+        shared: [], params: [], types: [.Int], kinds: [.Int], said: ["BIGINT"] }
+    let p = Prepared { statement: move s, tables: [t.clone()] }
+    let a = j.run(p, pool)?
+    defer a.close()
+    let ids: view exec.Col = a.column(0)
+    for i in 0..a.rows() {
+        let id = ids.vals[i]
+        if !ids.has(i) || id < 0 || id.to_u64() >= c.vectors { fail said("condition cache scan produced an invalid vector") }
+        let v = id.to_u64()
+        c.groups[v / VECTORS_PER_GROUP] |= 1u64 << (v % VECTORS_PER_GROUP)
+    }
+}
+
+priv fn remember_condition(mut cache: ConditionCache, move c: CachedCondition, limit: u64) -> u64 {
+    if cache.entries.len() >= 128 || cache_bytes(cache) + c.groups.len() * 8 > limit / 16 { cache.entries = [] }
+    cache.entries.push(move c)
+    cache.entries.len() - 1
+}
+
+priv fn rowid_field(t: tabular.Table) -> Option<u64> {
+    for i in 0..t.fields.len() { if t.fields[i].id == tabular.COUNT_ID { return .Some(i) } }
+    .None
+}
+
+priv fn cache_scan(p: Plan) -> Option<Plan> {
+    if p is .Project { input, .. } { return cache_scan(input) }
+    if p is .Scan { .. } { return .Some(p.clone()) }
+    // A contradiction may already have been folded to an empty relation.
+    if p is .Rows { rows, .. } && rows.len() == 0 {
+        return .Some(Plan.Scan { table: 0, ids: [], fields: [], filter: [exec.Ex.truth(false)], extra: [] })
+    }
+    .None
+}
+
+/// Statistics can be requested immediately after a write, before any
+/// lookup on the changed table. Do not count obsolete snapshots.
+priv fn expire_conditions(mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let active: Vec<str> = []
+    for (_, place) in lake.kept.tables {
+        if lake.conditions.entries.any(|e: CachedCondition| -> bool { e.place == place }) { active.push(place.clone()) }
+    }
+    if active.len() == 0 { lake.conditions.entries = []; return }
+    let tables = open_tables([[p.clone()] for p in active], mut lake, pool)?
+    count_tables(mut tables)
+    lake.conditions.entries.retain(|e: CachedCondition| -> bool {
+        tables.any(|t: TableInfo| -> bool { t.table.location == e.place && t.table.snapshot == e.snapshot && t.table.fields == e.fields })
+    })
+}
+
+priv fn cache_operation(x: exec.ExtensionScan, j: Job, mut lake: Lake, pool: objstore.Pool) -> Vec<exec.Ex>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if x.args.len() == 0 {
+        expire_conditions(mut lake, pool)?
+        return [constant(exec.Type.Whole(.U64).kept(), v.to_i64()) for v in [cache_bytes(lake.conditions), lake.conditions.hits, lake.conditions.accesses]]
+    }
+    if x.args.len() != 2 { fail said("${x.name} requires a table and a predicate") }
+    let condition = x.args[1].s.clone()
+    let name = sql.parse_name(x.args[0].s)
+    let k = lake.temp_table(name) ?? fail said("${x.name} requires a temporary table")
+    let (alias, place) = lake.kept.tables[k].clone()
+    let tables = open_tables([[place.clone()]], mut lake, pool)?
+    count_tables(mut tables)
+    let field = rowid_field(tables[0].table) ?? fail said("${x.name} requires an unshadowed rowid")
+    let pred = sql.parse_condition(condition) catch { sql.SyntaxError { at, what } => fail syntax_error(condition, at, what) }
+    let from = sql.TableRef.Table { path: [move place], alias: move alias, columns: [], at: 0 }
+    let q = sql.select_from([named_item(sql.Expr.Column { path: ["rowid"], at: 0 }, "")], [move from], [move pred])
+    q.zone = lake.kept.zone.clone()
+    q.collation = lake.kept.collation.clone()
+    let bound = bind(q, tables, [], [], lake.now()) catch { e => fail located(condition, e) }
+    if bound.params.len() != 0 || bound.shared.len() != 0 || draws_in(bound.plan) { fail said("condition cache requires a deterministic predicate") }
+    let s = optimize(bound, j.limits.scan)
+    let plan = cache_scan(s.plan) ?? fail said("${x.name} requires a deterministic filter directly on a table")
+    let .Scan { ids, fields, filter, extra, .. } = plan else { fail said("expected a table scan") }
+    let pairs = extra.clone()
+    for i in 0..ids.len() { pairs.push((ids[i], fields[i])) }
+    let key = cache_key(tables[0], pairs, filter) ?? fail said("condition cache requires a deterministic predicate that cannot raise an error")
+    let found = cache_lookup(mut lake.conditions, key)
+    if x.name == "condition_cache_info" {
+        let .Some(i) = found else { return [exec.Ex.int(0) for _ in 0..4] }
+        let entry: view CachedCondition = lake.conditions.entries[i]
+        let (groups, vectors) = cache_stats(entry)
+        return [exec.Ex.int(v.to_i64()) for v in [groups, entry.groups.len(), vectors, entry.vectors]]
+    }
+    let rowid = s.output[0]
+    for (id, k) in pairs { if k == field { rowid = id } }
+    build_condition(mut key, tables[0], pairs, filter, s.columns, rowid, field, j, pool)?
+    let (groups, vectors) = cache_stats(key)
+    let status = "Cache Built: $vectors/${key.vectors} vectors, $groups/${key.groups.len()} row groups"
+    if found is .Some(i) { lake.conditions.entries[i] = move key } else { let _ = remember_condition(mut lake.conditions, move key, j.limits.memory) }
+    [exec.Ex.text(status)]
+}
+
+/// Expose a rowid interval to file and row group pruning. Sparse results
+/// also get a vector membership test. Bound the size of the generated plan.
+priv fn cache_ranges(c: CachedCondition, id: u64) -> Vec<exec.Ex> {
+    let (_, count) = cache_stats(c)
+    if count == 0 { return [exec.Ex.truth(false)] }
+    if count == c.vectors { return [] }
+    let (lo, hi): (u64, u64) = (c.vectors, 0)
+    let row = exec.Ex.col(id, .Int)
+    let args: Vec<exec.Ex> = [exec.Ex.call2(.IntDiv, .Int, row.clone(), exec.Ex.int(CONDITION_VECTOR.to_i64()))]
+    for i in 0..c.groups.len() {
+        let mask = c.groups[i]
+        while mask != 0 {
+            let v = i * VECTORS_PER_GROUP + std.u64.trailing_zeros(mask)
+            lo = std.num.min(lo, v)
+            hi = std.num.max(hi, v)
+            if count <= 4096 { args.push(exec.Ex.int(v.to_i64())) }
+            mask &= mask - 1
+        }
+    }
+    let cuts: Vec<exec.Ex> = []
+    if lo > 0 { cuts.push(exec.Ex.call2(.LessEq, .Bool, exec.Ex.int((lo * CONDITION_VECTOR).to_i64()), row.clone())) }
+    if hi + 1 < c.vectors { cuts.push(exec.Ex.call2(.Less, .Bool, row.clone(), exec.Ex.int(((hi + 1) * CONDITION_VECTOR).to_i64()))) }
+    if count <= 4096 && count < hi - lo + 1 { cuts.push(exec.Ex { op: .In, typ: .Bool, args: move args }) }
+    move cuts
+}
+
+priv fn cached_scan(p: Plan, mut tables: Vec<TableInfo>, mut columns: Vec<ColumnInfo>, j: Job, mut lake: Lake, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Scan { table, ids, fields, filter, extra } = p else { return p.clone() }
+    if filter.len() == 0 || !lake.is_temp_place(tables[table].path) || tables[table].only is .Some(_)
+        || tables[table].table.lookups.len() != 0 || tables[table].table.statistics.len() != 0 { return p.clone() }
+    count_rows(mut tables[table].table)
+    let t: view TableInfo = tables[table]
+    let field = rowid_field(t.table) ?? return p.clone()
+    let pairs = extra.clone()
+    for i in 0..ids.len() { pairs.push((ids[i], fields[i])) }
+    let key = cache_key(t, pairs, filter) ?? return p.clone()
+    let rowid = columns.len()
+    for (id, k) in pairs { if k == field { rowid = id } }
+    let more = extra.clone()
+    if rowid == columns.len() {
+        columns.push(ColumnInfo { name: "rowid", typ: .Int })
+        more.push((rowid, field))
+    }
+    let found = cache_lookup(mut lake.conditions, key)
+    lake.conditions.accesses += 1
+    let i = if found is .Some(k) {
+        lake.conditions.hits += 1
+        k
+    } else {
+        // The optimization is optional. A limited query for example may
+        // succeed even when evaluating the predicate over every row fails.
+        build_condition(mut key, t, pairs, filter, columns, rowid, field, j, pool) catch {
+            _ => { check_stopped(pool)?; return p.clone() }
+        }
+        remember_condition(mut lake.conditions, move key, j.limits.memory)
+    }
+    let cuts = cache_ranges(lake.conditions.entries[i], rowid)
+    if cuts.len() == 0 { return p.clone() }
+    if cuts[0].is_false() { return Plan.Rows { ids: ids.clone(), rows: [] } }
+    cuts.append_cloned(filter)
+    Plan.Scan { table, ids: ids.clone(), fields: fields.clone(), filter: move cuts, extra: move more }
+}
+
+priv fn cache_reset_function(f: extension.Function) -> bool {
+    f.extension_name == "query_condition_cache" && f.name == "condition_cache_reset_stats"
+        && f.sql_function() && !f.aggregate && !f.is_table() && f.args.len() == 0
+}
+
+/// A standalone scalar projection executes exactly once. Other plans keep the
+/// session guard, including detached Prepared.run callers that cannot update the counters.
+priv fn authorize_cache_reset(mut s: Statement, fs: Vec<extension.Function>) -> bool {
+    if s.output.len() != 1 || s.shared.len() != 0 || s.params.len() != 0 { return false }
+    let .Project { input: .One, items } = s.plan else { return false }
+    if items.len() != 1 || items[0].0 != s.output[0] { return false }
+    let e: view exec.Ex = items[0].1
+    let .Call(.Extension { address, .. }) = e.op else { return false }
+    if e.w != exec.SESSION_SCALAR || e.args.len() != 1 || !e.args[0].is_true() { return false }
+    if !fs.any(|f: extension.Function| -> bool { f.address == address && cache_reset_function(f) }) { return false }
+    let allowed = exec.Ex { w: 0, ..e.to_owned() }
+    s.plan = .Project { input: .One, items: [(s.output[0], move allowed)] }
+    true
+}
+
+/// Cache builds modify session state and have to be unconditionally consumed.
+priv fn standalone_build(p: Plan) -> bool {
+    if p is .Project { input, items } {
+        return items.all(|x: (u64, exec.Ex)| -> bool { x.1.op == .Col }) && standalone_build(input)
+    }
+    p is .Extension(x) && x.session_only && x.name == "condition_cache_build"
+}
+
+priv fn with_conditions(p: Plan, mut tables: Vec<TableInfo>, mut columns: Vec<ColumnInfo>, j: Job, mut lake: Lake, pool: objstore.Pool, automatic: bool, build: bool = false) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if p is .Extension(x) {
+        if x.session_only && lake.extensions.any(|f: extension.Function| -> bool { f.address == x.address && f.name == x.name && cache_schema(f) is .Some(_) }) {
+            if x.name == "condition_cache_build" && !build { fail said("condition_cache_build requires a standalone SELECT") }
+            let values = cache_operation(x, j, mut lake, pool)?
+            return Plan.Rows { ids: [id for (id, _, _) in x.columns], rows: [[values[k].clone() for (_, k, _) in x.columns]] }
+        }
+        return p.clone()
+    }
+    if automatic && p is .Scan { .. } { return cached_scan(p, mut tables, mut columns, j, mut lake, pool)? }
+    let children: Vec<Plan> = []
+    for child in p.inputs() {
+        children.push(with_conditions(child, mut tables, mut columns, j, mut lake, pool, automatic && !(p is .Secure { .. }), build)?)
+    }
+    p.over(move children)
+}
+
+/// Run only after binding and optimization succeed. PREPARE, DESCRIBE and
+/// EXPLAIN must neither populate the cache nor consume a cache lookup.
+priv fn condition_cache(mut prepared: Prepared, j: Job, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let automatic = cache_automatic(lake)
+    let (shared, params) = visible_outside_secure(prepared.statement.plan, prepared.statement.shared, prepared.statement.params)
+    let s = std.mem.replace<Plan>(mut prepared.statement.plan, .One)
+    prepared.statement.plan = with_conditions(s, mut prepared.tables, mut prepared.statement.columns, j, mut lake, pool, automatic, standalone_build(s))?
+    for i in 0..prepared.statement.params.len() {
+        if !params[i] { continue }
+        let p = std.mem.replace<Plan>(mut prepared.statement.params[i].plan, .One)
+        prepared.statement.params[i].plan = with_conditions(p, mut prepared.tables, mut prepared.statement.columns, j, mut lake, pool, automatic)?
+    }
+    for i in 0..prepared.statement.shared.len() {
+        if !shared[i] { continue }
+        let p = std.mem.replace<Plan>(mut prepared.statement.shared[i], .One)
+        prepared.statement.shared[i] = with_conditions(p, mut prepared.tables, mut prepared.statement.columns, j, mut lake, pool, automatic)?
+    }
+}

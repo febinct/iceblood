@@ -1,0 +1,92 @@
+namespace engine
+
+test "planning preserves a bound scalar and rejects changes to its dispatch, inputs and row mask" {
+    let fs: Vec<extension.Function> = [
+        extension.Function { name: "planning", hook: true, args: [4, 4, 4], result: 4, aggregate: false, flags: 0, address: 0 },
+        extension.Function { name: "narrow_call", args: [9], result: 9, aggregate: false, flags: 1, address: 987654321 },
+    ]
+    let s = bind(sql.parse("select narrow_call(v) as k from (values (7::smallint)) t(v)")?, [], [], [], 0, exec.Luck.seeded(0), false, fs)?
+    planning_collect_calls(mut s, fs)
+    let .Some(payload) = planning_projection(s) else { assert false; return }
+    let token = "f6e6172726f775f63616c6c.0.1,1,9,r0"
+    assert payload.contains(token) && !payload.contains("987654321")
+    for wrong in [".1.1,1,9,r0", ".0.0,1,9,r0", ".0.1,1,2,r0", ".0.1,1,9,33", ".0.1,1,9,r0,1,0"] {
+        assert (try apply_projection(mut s, payload.replace(".0.1,1,9,r0", wrong), false)) is .Err(_)
+    }
+    apply_projection(mut s, payload, false)?
+    let calls = own_expressions(s.plan)
+    assert calls[0].op is .Call(.Extension { address: 987654321, flags: 1 })
+    assert calls[0].args.len() == 2 && calls[0].args[1].is_true()
+}
+
+test "nested planning retains field names and child widths while rewriting list elements" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let s = planning_bound("select [v, 3::smallint] as xs, {'a:b': v} as y from (values (7::smallint)) t(v)")?
+        let .Some(payload) = planning_projection(s) else { assert false; return }
+        let slot = "f6c6973745f76616c7565,2,9,r0,9,3"
+        assert payload.contains(slot) && payload.contains("25:9:613a62")
+        for changed in [payload.replace("25:9:613a62", "25:9:61"), payload.replace(slot, "f6c6973745f76616c7565,2,9,r0,2,3")] {
+            assert (try apply_projection(mut s, changed, false)) is .Err(_)
+        }
+        apply_projection(mut s, payload.replace(slot, "f6c6973745f76616c7565,2,9,r0,9,8"), false)?
+        let prepared = Prepared { statement: optimize(s), tables: [] }
+        let a = prepared.run(pool, scan.ScanOptions {})?
+        assert a.rows() == 1 && a.show(0, 0) == "[7, 8]"
+    }
+}
+
+test "window planning retains per-row offsets, defaults, GROUPS and exclusions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let s = planning_bound("select lag(i, i + 1, 9::bigint) over (order by i) as l, nth_value(i, 1) over (order by i groups between 1 preceding and current row exclude current row) as n from range(3) t(i) order by i")?
+        let .Some(payload) = planning_projection(s) else { assert false; return }
+        assert payload.contains(":lag:") && payload.contains(":nth_value:") && payload.contains(":g-1:g0:")
+        assert (try apply_projection(mut s, payload.replace(":g-1:g0:", ":r-1:r0:"), false)) is .Err(_)
+        apply_projection(mut s, payload, false)?
+        let prepared = Prepared { statement: optimize(s), tables: [] }
+        let a = prepared.run(pool, scan.ScanOptions {})?
+        assert a.rows() == 3 && a.show(0, 0) == "9" && a.show(2, 0) == "9"
+        assert a.is_null(0, 1) && a.show(1, 1) == "0" && a.show(2, 1) == "1"
+    }
+}
+
+test "list-valued string functions keep their separator and result type during planning" {
+    let s = planning_bound("select string_split(v, ':') as xs, length_grapheme(v) as n from (values ('a:b')) t(v)")?
+    let .Some(payload) = planning_projection(s) else { assert false; return }
+    assert payload.contains("f737472696e675f73706c6974,2,4,r0,4,x3a")
+    assert (try apply_projection(mut s, payload.replace(",4,x3a", ",4,n"), false)) is .Err(_)
+    apply_projection(mut s, payload.replace(",4,x3a", ",4,x2d"), false)?
+    let calls = own_expressions(s.plan)
+    assert calls[0].op == .Call(.Word(.SplitAll)) && calls[0].args[1] == exec.Ex.text("-")
+    assert calls[1].op == .Call(.Word(.LengthSeen))
+}
+
+test "logical lambda rewrites separate parameter slots from captured table columns" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let s = planning_bound("select list_transform([i,i+1],lambda x: x+i)[2] as a from range(2) t(i) order by i")?
+        let .Some(payload) = planning_projection(s) else { assert false; return }
+        let captured = ",2,r0,m0,r0,r1"
+        assert payload.contains("l0,1,") && payload.contains(captured)
+        for invalid in [",2,r1,m0,r0,r1", ",2,r0,m0,r0,r2", ",2,9,m0,r0,r1", ",4,r0,m0,r0,r1"] {
+            assert (try apply_projection(mut s, payload.replace(captured, invalid), false)) is .Err(_)
+        }
+        apply_projection(mut s, payload.replace(captured, ",2,r0,m1,r0,r1"), false)?
+        let prepared = Prepared { statement: optimize(s), tables: [] }
+        let a = prepared.run(pool, scan.ScanOptions {})?
+        assert a.rows() == 2 && a.show(0, 0) == "1" && a.show(1, 0) == "1"
+    }
+}
+
+test "a filter and seeded reduction retain the declared lambda parameters and result types" {
+    let s = planning_bound("select list_filter([i,i+1],lambda x,j: x>i)[1] as f, list_reduce([i,i+1],lambda acc,x,k: acc+x+k, 4::bigint) as r from range(2) t(i)")?
+    let .Some(payload) = planning_projection(s) else { assert false; return }
+    assert payload.contains("l1,2,") && payload.contains("l3,3,")
+    assert (try apply_projection(mut s, payload.replace("l3,3,", "l3,1,"), false)) is .Err(_)
+    apply_projection(mut s, payload, false)?
+    assert planning_projection(s) == .Some(payload.clone())
+}

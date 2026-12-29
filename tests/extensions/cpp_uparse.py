@@ -93,11 +93,19 @@ def grammar_checks(run):
         [("convert_to(x as text)", "é")])
     run("set active_grammar_extensions=['strict_casts','conflict']", error="conflicting grammar keyword")
     run("set active_grammar_extensions=['unknown']", error="unknown grammar extension")
-    run("set active_grammar_extensions=['cursor']", error="unknown grammar extension")
+    run("set active_grammar_extensions=['cursor']; select positioned(42 as varchar)", [("42",)])
+    run("set active_grammar_extensions=['absent']", error="unknown grammar extension")
+    run("set active_grammar_extensions=['recursive']", error="unknown grammar extension")
+    phrases = "set active_grammar_extensions=['phrases','try_casts']; "
+    run(phrases + "select NEW type OF('42' as int), change value(maybe_cast('oops' as int) as int)", [(42, None)])
+    run(phrases + "select old type('42' as int)", error="found `(` where the end of the statement should be")
+    run(phrases + "select change type(42 as varchar), 'new type of(1 as varchar)'", [("42", "new type of(1 as varchar)")])
     run("set current_dialect='unsupported'", error="dialect changes require")
     dialect = "set current_dialect='alternate'; "
     run(dialect + "select coerce('42' as integer) as n, safe_coerce('bad' as int) as m", [(42, None)])
     run(both + dialect + "reset current_dialect; select convert_to('42' as integer)", [(42,)])
+    run(dialect + "select convert strictly('42' as integer)", [(42,)])
+    run(dialect + "select obsolete('42' as integer)", error="`)` should be")
     run(dialect + "select 17 as coerce", [(17,)])
 
 

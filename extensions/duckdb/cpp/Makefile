@@ -8,7 +8,7 @@ FLAGS = $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fPIC -fvisibility=hidden -fno-strict
 BACKEND = $(addprefix $(OBJ)/,module.o loader.o catalog.o registration.o context.o types.o \
     vectors.o scalar.o aggregates.o tables.o constants.o engine_services.o config_services.o client_services.o \
     filesystem.o file_io.o paths.o glob.o transactions.o loaded.o aliases.o connection.o casts.o http.o parser.o resources.o settings.o csv.o \
-    hooks.o profiling.o logging.o secrets.o macros.o storage.o planning.o operator.o opaque.o syntax.o variant.o copy.o copy_rewrite.o copy_lake.o pragma.o replacement.o custom_cast.o)
+    hooks.o profiling.o logging.o secrets.o macros.o storage.o planning.o operator.o window.o opaque.o syntax.o variant.o copy.o copy_rewrite.o copy_lake.o pragma.o replacement.o custom_cast.o)
 TESTS = $(ROOT)/tests/extensions
 .PHONY: all check layout
 all: $(OUT)/duckcpp.so $(OUT)/duckcpp-worker
@@ -28,7 +28,7 @@ $(OBJ)/%.o: %.cpp
 $(OBJ)/test-%: $(TESTS)/cpp_%.cpp $(BACKEND) $(OBJ)/wire.o
 	$(CXX) $(FLAGS) $^ $(LDFLAGS) -ldl -pthread -o "$@"
 
-UNITS = ucopy_remote uprofile ucast ucopy ucopy_rewrite ulogs umacro utypes settings registration parser resources types context wire aggregates vectors catalog constants filesystem services glob transactions loaded aliases
+UNITS = uruntime uwindow ucopy_remote uprofile ucast ucopy ucopy_rewrite ulogs umacro utypes settings registration parser resources types context wire aggregates vectors catalog constants filesystem services glob transactions loaded aliases
 check: all $(OBJ)/test-http $(addprefix $(OBJ)/test-,$(UNITS))
 	@set -e; for test in $(UNITS); do "$(OBJ)/test-$$test"; done
 	python3 -B $(TESTS)/cpp_http.py "$(OBJ)/test-http"

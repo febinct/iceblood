@@ -2,6 +2,7 @@
 #include "catalog.hpp"
 #include "config_services.hpp"
 #include "context.hpp"
+#include "engine_services.hpp"
 #include "hooks.hpp"
 #include "types.hpp"
 #include "tables.hpp"
@@ -490,6 +491,7 @@ template<bool patch> void check_private_connection(Module &m) {
         assert(transaction && !at<std::atomic<bool>>(transaction, 72));
         rejects([&] { method<Tx>(state, patch ? 9 : 6)(state, transaction, client); }, "private DuckDB query");
         assert(at<std::atomic<bool>>(transaction, 72) && !at<std::string>(transaction, 80).empty());
+        rejects([&] { run_catalog_callback(m, client, [] { assert(false); }); }, "invalid C++ catalog transaction");
         assert(!at<std::atomic<bool>>(m.db, patch ? 1816 : 1760));
         method<Event>(guard, 3)(guard, client);
         // A retained client remains guarded even after its connection closes.
@@ -504,6 +506,25 @@ template<bool patch> void check_private_connection(Module &m) {
 template<bool patch> void check_state(Module &m) {
     auto hook = std::make_shared<ClientHook<patch>>();
     add_callback(m, hook);
+    {
+        Context connection(m, Context::Role::connection);
+        auto *client = connection.client();
+        run_catalog_callback(m, client, [&] {
+            auto *transaction = at<void *>(client, patch ? 600 : 576);
+            assert(transaction);
+            run_catalog_callback(m, client, [&] { assert(at<void *>(client, patch ? 600 : 576) == transaction); });
+        });
+        assert(hook->events == "otc");
+        try {
+            run_catalog_callback(m, client, [] { throw std::runtime_error("registration failure"); });
+            assert(false);
+        } catch (const std::runtime_error &e) {
+            assert(!std::strcmp(e.what(), "registration failure"));
+        }
+        assert(!at<void *>(client, patch ? 600 : 576));
+    }
+    assert(hook->events == "otctrxd");
+    hook->events.clear();
     { Context success(m); }
     assert(hook->events == (patch ? "otqsfcexd" : "otqcexd"));
     hook->events.clear();
@@ -586,7 +607,34 @@ template<bool patch> void check(bool fail) {
 }
 }
 
+static void check_index_storage(const std::string &owner) {
+    Module m;
+    m.name = owner;
+    m.version = "v2.0.1";
+    load_catalog(m, [](void *loader) {
+        auto *db = at<void *>(loader);
+        auto &registry = duckdb::DBConfig::GetConfig(at<duckdb::DatabaseInstance>(db)).GetIndexTypes();
+        IndexType index;
+        index.name = "RTREE";
+        index.plan = [] { assert(false); };
+        registry.RegisterIndexType(index);
+        index.name = "DUCKIR_VSS";
+        index.plan = nullptr;
+        for (auto &callback : index.callbacks) callback = [] { assert(false); };
+        registry.RegisterIndexType(index);
+    });
+    auto descriptor = std::find_if(m.functions.begin(), m.functions.end(), [](auto &f) {
+        return f->desc.kind == IB_HOOK && f->name == "index";
+    });
+    assert(descriptor != m.functions.end());
+    auto &request = *static_cast<Hook *>((*descriptor)->data.get());
+    assert((request("create", "rtree", "") == "native:rtree") == (owner == "spatial"));
+    assert((request("create", "duckir_vss", "") == "native:duckir_vss") == (owner == "duckir"));
+}
+
 int main() {
+    check_index_storage("duckir");
+    check_index_storage("spatial");
     for (bool fail : {false, true}) {
         check<false>(fail);
         check<true>(fail);

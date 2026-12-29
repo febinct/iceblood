@@ -65,15 +65,31 @@ Indexes &indexes(Module &m) {
     return *at<Indexes *>(m.db, m.version == "v2.0.0" ? 1592 : 1648);
 }
 
+bool has_build_callbacks(const IndexType &type) {
+    return type.build[0] && type.build[2] && type.build[3] && type.build[4] && type.build[5] && type.build[6];
+}
+
 // Both native creation paths require a DuckTableEntry, including when
 // create_plan replaces the default physical builder. Catalog table entries
 // supplied by Iceblood have no DataTable, TableIOManager or row-group ids.
 String index_requirement(const IndexType &type) {
     if (type.plan) return "the physical index plan requires native DuckDB table storage";
-    if (type.build[0] && type.build[2] && type.build[3] && type.build[4] && type.build[5] && type.build[6])
+    if (has_build_callbacks(type))
         return "the index builder requires native DuckDB table storage";
     if (type.create) return "the index can be restored only from native DuckDB table storage";
     return "incomplete index build callbacks";
+}
+
+String fold(String key);
+
+// Match both the owner and the registered build path. A different package
+// can give the same SQL name to an index with an unrelated contract.
+String native_index(const IndexType &type, const String &owner) {
+    if (!type.plan && !has_build_callbacks(type)) return {};
+    auto name = fold(type.name);
+    if (name == "rtree" && fold(owner) == "spatial") return "native:rtree";
+    if (name == "duckir_vss" && fold(owner) == "duckir") return "native:duckir_vss";
+    return {};
 }
 
 void publish_indexes(Module &m, Indexes &registry) {
@@ -83,14 +99,23 @@ void publish_indexes(Module &m, Indexes &registry) {
         for (auto &[key, type] : registry.types) {
             auto it = registry.owners.find(key);
             RegistrationOwner owner(m, it == registry.owners.end() ? m.name : it->second);
-            m.skip(key, index_requirement(type));
+            auto reason = index_requirement(type);
+            if (!native_index(type, m.owner()).empty())
+                reason += ". CREATE INDEX uses Iceblood storage. DuckDB index internals are unavailable";
+            m.skip(key, reason);
         }
     }
     add_hook(m, "index", [&registry](const auto &action, const auto &key, const auto &) -> std::optional<String> {
         if (action != "create") throw std::runtime_error("unknown index operation");
-        auto *type = registry.find(key);
-        if (!type) return std::nullopt;
-        return index_requirement(*type);
+        std::lock_guard<std::mutex> guard(registry.lock);
+        auto it = registry.types.find(key);
+        if (it == registry.types.end()) return std::nullopt;
+        auto owner = registry.owners.find(key);
+        if (owner != registry.owners.end()) {
+            auto native = native_index(it->second, owner->second);
+            if (!native.empty()) return native;
+        }
+        return index_requirement(it->second);
     });
 }
 

@@ -19,7 +19,7 @@ static duckdb_arrow_options result_options(duckdb_result *r) {
 }
 
 static void connection_options(duckdb_connection con, duckdb_arrow_options *out) {
-    if (out) *out = con ? new_options() : NULL;
+    if (out) *out = ib_duck_host(con) ? new_options() : NULL;
 }
 
 static void destroy_options(duckdb_arrow_options *options) {

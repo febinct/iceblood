@@ -216,6 +216,10 @@ std::shared_ptr<void> storage_transaction(Module &m, void *client, const Shared 
     return read;
 }
 
+bool valid_catalog_transaction(const void *transaction) {
+    return transaction && !at<MetaTransaction>(transaction).validity.invalid.load(std::memory_order_acquire);
+}
+
 bool allow_catalog_creation(Module &m, void *client, void *attachment) {
     auto *meta = at<MetaTransaction *>(client, m.version == "v2.0.0" ? 576 : 600);
     if (!meta) return false;

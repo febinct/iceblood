@@ -1,0 +1,136 @@
+/// A list lambda reads a local chunk. Its parameter slots are in reverse
+/// declaration order, followed by the columns captured from the outer row.
+/// The list, initial accumulator and captures are bound in the outer scope.
+namespace engine
+
+priv struct PlanningLambda {
+    priv item: exec.Type,
+    priv body: exec.Type,
+    priv types: Vec<exec.Type> = [],
+    priv refs: Vec<exec.Ex> = [],
+}
+
+priv fn planning_lambda_type(s: Statement, token: str, arity: u64, source: exec.Type, result: exec.Type) -> Option<PlanningLambda> {
+    let (list, child) = planning_pack(s, source, 1)?
+    if list != "list_value" { return .None }
+    let item = child[0]
+    let fold = token is "l2" | "l3"
+    let required: u64 = if fold { 2 } else { 1 }
+    if arity < required || arity > required + 1 { return .None }
+    let body = match token {
+        "l0" => {
+            let (name, out) = planning_pack(s, result, 1)?
+            if name != "list_value" { return .None }
+            out[0]
+        }
+        "l1" if result == source => exec.Type.Bool,
+        "l2" if result == item => result,
+        "l3" => result,
+        _ => return .None,
+    }
+    let scope = PlanningLambda { item, body }
+    if arity > required {
+        scope.types.push(.Int)
+        scope.refs.push(exec.Ex { op: .Arg, typ: .Int, v: 1 })
+    }
+    scope.types.push(item)
+    scope.refs.push(exec.Ex { op: .Arg, typ: item.kept() })
+    if fold {
+        scope.types.push(result)
+        scope.refs.push(exec.Ex { op: .Arg, typ: result.kept(), v: 2 })
+    }
+    .Some(move scope)
+}
+
+priv fn planning_lambda_scope(s: Statement, types: Vec<exec.Type>) -> Statement {
+    Statement { plan: .One, output: [], names: [], columns: [ColumnInfo { name: "", typ: t.kept() } for t in types],
+        planning_types: types.clone(), shared: [], params: [], shapes: s.shapes.clone() }
+}
+
+/// Capture each reference in traversal order. Do not expose a query column
+/// or an argument owned by another lambda inside this local expression.
+priv fn planning_capture(s: Statement, x: exec.Ex, mut scope: PlanningLambda, depth: u64) -> Option<exec.Ex> {
+    if depth >= 64 || x.op is .MapList | .FoldList | .Let { return .None }
+    if x.op == .Arg {
+        let i = (try scope.refs.index_of(x)).ok()?
+        return .Some(exec.Ex.col(i, x.typ))
+    }
+    if x.op is .Col | .Param {
+        let i = scope.refs.len()
+        if i >= 4096 { return .None }
+        scope.types.push(planning_operand(s, x)?)
+        scope.refs.push(x.clone())
+        return .Some(exec.Ex.col(i, x.typ))
+    }
+    let args: Vec<exec.Ex> = []
+    for a in x.args { args.push(planning_capture(s, a, mut scope, depth + 1)?) }
+    .Some(exec.Ex { op: x.op, typ: x.typ, args: move args, s: x.s.clone(), v: x.v, w: x.w })
+}
+
+priv fn planning_lambda(s: Statement, ids: Vec<u64>, x: exec.Ex, result: exec.Type, depth: u64) -> Option<str> {
+    if x.v != 0 || x.w < 1 || x.w > 3 || x.args.len() < 3 || x.args.len() > 4 { return .None }
+    let token: str = if x.op == .FoldList { if x.args.len() == 4 { "l3" } else { "l2" } }
+        else if x.args.len() == 3 { "l0" } else if x.args[2] == x.args[1] { "l1" } else { return .None }
+    let arity = x.w.to_u64()
+    let source = planning_operand(s, x.args[0])?
+    let scope = planning_lambda_type(s, token, arity, source, result)?
+    let element = exec.Ex { op: .Arg, typ: scope.item.kept() }
+    if x.args[1] != element || x.s.split(".").len() != arity { return .None }
+    let body = planning_capture(s, x.args[if token == "l1" { 3u64 } else { 2 }], mut scope, depth + 1)?
+    let fields: Vec<str> = [token.clone(), "$arity", "${planning_tag(source)?}", "${planning_tag(scope.item)?}",
+        "${planning_tag(scope.body)?}", "${scope.refs.len() - arity}", x.s.clone()]
+    fields.push(planning_expr(s, ids, x.args[0], source, depth + 1)?)
+    if token == "l3" { fields.push(planning_expr(s, ids, x.args[3], result, depth + 1)?) }
+    for i in arity..scope.refs.len() {
+        fields.push("${planning_tag(scope.types[i])?}")
+        fields.push(planning_expr(s, ids, scope.refs[i], scope.types[i], depth + 1)?)
+    }
+    let frame = planning_lambda_scope(s, scope.types)
+    fields.push(planning_expr(frame, [i for i in 0..scope.refs.len()], body, scope.body, depth + 1)?)
+    .Some(std.text.join(fields, ","))
+}
+
+priv fn planning_lambda_value(s: Statement, ids: Vec<u64>, token: str, t: exec.Type, parts: Vec<str>, mut at: u64, depth: u64) -> exec.Ex fails { exec.Error } {
+    if parts.len() - at < 6 { fail bad_planning_reply() }
+    let arity = planning_unsigned(parts[at])?
+    at += 1
+    let source = planning_type(s, parts, mut at)?
+    let scope = planning_lambda_type(s, token, arity, source, t) ?? fail bad_planning_reply()
+    if planning_type(s, parts, mut at)? != scope.item || planning_type(s, parts, mut at)? != scope.body { fail bad_planning_reply() }
+    let count = planning_unsigned(parts[at])?
+    at += 1
+    if count > 4096 - arity { fail bad_planning_reply() }
+    let parameters = parts[at].split(".")
+    at += 1
+    if parameters.len() != arity { fail bad_planning_reply() }
+    for p in parameters {
+        let name = std.bytes.to_str(planning_bytes(p)?) catch { _ => fail bad_planning_reply() }
+        if name.len() == 0 || name.contains("\0") { fail bad_planning_reply() }
+    }
+    let list = planning_node(s, ids, source, parts, mut at, depth + 1)?
+    let initial: Vec<exec.Ex> = []
+    if token == "l3" { initial.push(planning_node(s, ids, t, parts, mut at, depth + 1)?) }
+    for _ in 0..count {
+        let kind = planning_type(s, parts, mut at)?
+        let arg = planning_node(s, ids, kind, parts, mut at, depth + 1)?
+        if !(arg.op is .Col | .Param) { fail bad_planning_reply() }
+        scope.refs.push(move arg)
+        scope.types.push(kind)
+    }
+    let frame = planning_lambda_scope(s, scope.types)
+    let slots: Vec<u64> = [i for i in 0..scope.refs.len()]
+    let body = planning_node(frame, slots, scope.body, parts, mut at, depth + 1)?
+    if planning_inner_lambda(body) { fail bad_planning_reply() }
+    let parameter = exec.Ex { op: .Arg, typ: scope.item.kept() }
+    let args: Vec<exec.Ex> = [move list, parameter.clone()]
+    if token == "l1" { args.push(move parameter) }
+    args.push(body.replace(slots, scope.refs))
+    args.append_move(move initial)
+    exec.Ex { op: if token is "l2" | "l3" { .FoldList } else { .MapList }, typ: t.kept(), w: arity.to_i64(), s: std.text.join(parameters, "."), args: move args }
+}
+
+priv fn planning_inner_lambda(e: exec.Ex) -> bool {
+    if e.op is .MapList | .FoldList | .Let { return true }
+    for arg in e.args { if planning_inner_lambda(arg) { return true } }
+    false
+}

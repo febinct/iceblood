@@ -19,29 +19,47 @@ priv fn planning_window_name(c: exec.WindowCall) -> Option<str> {
         .RowNumber => "row_number", .Rank => "rank", .DenseRank => "dense_rank",
         .PercentRank => "percent_rank", .CumeDist => "cume_dist", .Ntile => "ntile",
         .Lag => "lag", .Lead => "lead", .FirstValue => "first_value", .LastValue => "last_value",
+        .NthValue => "nth_value", .Fill => "fill", .List => "list",
+        .Aggregate(.CovarPop) => "covar_pop", .Aggregate(.CovarSamp) => "covar_samp",
         .Aggregate(.Count) if c.args.len() == 0 => "count_star",
         .Aggregate(k) => return planning_aggregate_name(k),
         _ => return .None,
     })
 }
 
-priv fn planning_edge(edge: exec.FrameEdge) -> Option<str> {
+priv fn planning_edge(edge: exec.FrameEdge, groups: bool) -> Option<str> {
     match edge {
-        .Start => .Some("s"), .End => .Some("e"), .Peers => .Some("p"), .Row(n) => .Some("r$n"),
+        .Start => .Some("s"), .End => .Some("e"), .Peers => .Some(if groups { "g0" } else { "p" }),
+        .Row(n) if n != std.i64.MIN => .Some("r$n"),
+        .Group(n) if n != std.i64.MIN => .Some("g$n"),
+        .Own { way: .Rows, back, .. } => .Some(if back { "R-" } else { "R+" }),
+        .Own { way: .Groups, back, .. } => .Some(if back { "G-" } else { "G+" }),
         _ => .None,
     }
 }
 
+priv fn planning_window_input(s: Statement, ids: Vec<u64>, id: u64, mut w: PlanningText) -> Option<u64> {
+    let t = planning_column(s, id)?
+    let kind = planning_tag(t)?
+    let x = planning_field(s, ids, exec.Ex.col(id, t.kept()), t, "$kind:", mut w)?
+    if x.op != .Col { return .None }
+    .Some(x.v.to_u64())
+}
+
 priv fn planning_window(s: Statement, ids: Vec<u64>, c: exec.WindowCall, mut w: PlanningText) -> Option<exec.WindowCall> {
     w.issue = "window ${planning_window_name(c) ?? "function"}"
-    if c.args.len() > 1 || c.partition.len() > 4096 || c.order.len() > 4096 || c.hole != .Nothing { return .None }
-    if c.fallback.len() != 0 || c.varies || c.offsets.len() != 0 || c.distinct || c.once || c.counted { return .None }
-    if c.keep.len() != 0 || c.rank.len() != 0 || c.loose || c.long { return .None }
+    if c.args.len() > 2 || c.partition.len() > 4096 || c.order.len() > 4096 || c.keep.len() > 1 { return .None }
+    if c.fallback.len() > 1 || c.distinct || c.once || c.counted || c.rank.len() != 0 || c.loose { return .None }
     let tag = planning_tag(planning_column(s, c.id)?)?
     let name = planning_window_name(c)?
-    let from = planning_edge(c.from)?
-    let to = planning_edge(c.to)?
+    let groups = c.from is .Group(_) | .Own { way: .Groups, .. } || c.to is .Group(_) | .Own { way: .Groups, .. }
+    let from = planning_edge(c.from, groups)?
+    let to = planning_edge(c.to, groups)?
+    let hole: str = match c.hole { .Nothing => "0", .Row => "1", .Group => "2", .Ties => "3" }
     let tail = ":${c.partition.len()}:${c.order.len()}:$from:$to:${planning_flag(c.skip)}:${c.n}"
+    if c.hole != .Nothing || c.varies || c.fallback.len() != 0 || c.args.len() == 2 || c.keep.len() != 0 {
+        tail = "$tail:$hole:${planning_flag(c.varies)}:${c.fallback.len()}:${planning_flag(c.args.len() == 2)}:${c.keep.len()}"
+    }
     let out = c.clone()
     if c.args.len() == 0 {
         if !planning_fixed(mut w, "$tag:$name:0:$tail") { return .None }
@@ -52,7 +70,7 @@ priv fn planning_window(s: Statement, ids: Vec<u64>, c: exec.WindowCall, mut w: 
         if w.reply {
             let line = planning_line(mut w)?
             if !line.starts_with(prefix) || !line.ends_with(tail) || line.len() <= prefix.len() + tail.len() { return .None }
-            let x = (try planning_value(s, ids, t, line[prefix.len()..line.len() - tail.len()])).ok()?
+            let x = (try planning_value(s, ids, t, line[prefix.len()..line.len() - tail.len()].clone())).ok()?
             if x.op != .Col { return .None }
             out.args[0] = x.v.to_u64()
         } else {
@@ -60,14 +78,20 @@ priv fn planning_window(s: Statement, ids: Vec<u64>, c: exec.WindowCall, mut w: 
             w.lines.push("${prefix}r$k$tail")
         }
     }
-    for i in 0..c.partition.len() {
-        let id = c.partition[i]
-        let t = planning_column(s, id)?
-        let kind = planning_tag(t)?
-        let x = planning_field(s, ids, exec.Ex.col(id, t.kept()), t, "$kind:", mut w)?
-        if x.op != .Col { return .None }
-        out.partition[i] = x.v.to_u64()
+    if c.args.len() == 2 { out.args[1] = planning_window_input(s, ids, c.args[1], mut w)? }
+    let offsets: u64 = 0
+    for edge in [c.from, c.to] {
+        if edge is .Own { at, .. } {
+            if at != offsets { return .None }
+            offsets += 1
+        }
     }
+    if c.offsets.len() != offsets + (if c.varies { 1 } else { 0 }) { return .None }
+    if c.varies { out.offsets[offsets] = planning_window_input(s, ids, c.offsets[offsets], mut w)? }
+    if c.fallback.len() != 0 { out.fallback[0] = planning_window_input(s, ids, c.fallback[0], mut w)? }
+    if c.keep.len() != 0 { out.keep[0] = planning_window_input(s, ids, c.keep[0], mut w)? }
+    for i in 0..offsets { out.offsets[i] = planning_window_input(s, ids, c.offsets[i], mut w)? }
+    for i in 0..c.partition.len() { out.partition[i] = planning_window_input(s, ids, c.partition[i], mut w)? }
     out.order = planning_keys(s, ids, c.order, mut w)?
     .Some(move out)
 }

@@ -32,6 +32,25 @@ def database_checks(binary, bridge, folder, platform):
             cli(binary, f"{bridge}={path}")("select 1", error=reason)
 
 
+def pool_checks(binary, bridge, include, folder, platform, db):
+    path = folder / "duck_pool_v1.duckdb_extension"
+    build("duck_pool_v1.c", include, path)
+    package(path, platform, "v1.5.6")
+    sql = "select count(*) as n, count(distinct connection_id) as ids from stable_pool()"
+    db.execute("load '" + str(path).replace("'", "''") + "'")
+    reference(db)(sql, [(16, 16)])
+    cli(binary, f"{bridge}={path}", lifecycle=("v1 pool",))(sql, [(16, 16)])
+    for name, reason in (
+        ("copied_info", "invalid DuckDB extension handle"),
+        ("copied_registration", "invalid DuckDB table registration"),
+        ("copied_connection", "invalid DuckDB connection for client context"),
+        ("copied_disconnect", "invalid DuckDB connection during disconnect"),
+    ):
+        copied = folder / f"{name}.duckdb_extension"
+        copied.hardlink_to(path)
+        cli(binary, f"{bridge}={copied}")("select 1", error=reason)
+
+
 def checks(run):
     common(run, "legacy")
     run("select legacy_list([1::bigint, null, -3])[3] as n, legacy_list([1::bigint, null])[2] as missing, "
@@ -105,6 +124,7 @@ def main():
 
         bridge = args.bridge.resolve()
         database_checks(args.iceblood, bridge, fixture.parent, platform)
+        pool_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent, platform, db)
         plugin = f"{bridge}={fixture}"
         run = cli(args.iceblood, plugin, lifecycle=("legacy", "connection"))
         checks(run)

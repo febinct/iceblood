@@ -6,6 +6,7 @@
 #include "types.hpp"
 #include "vectors.hpp"
 #include <cassert>
+#include <cstdlib>
 #include <functional>
 #include <optional>
 
@@ -282,7 +283,8 @@ struct Scalar {
     void *select = nullptr;
     void (*resolve)(void *) = nullptr;
     Owned (*bind)(void *);
-    void *other[12]{};
+    void *init = nullptr, *statistics = nullptr, *bind_lambda = nullptr;
+    void *other[9]{};
     std::shared_ptr<void> info;
     std::vector<uint8_t> properties;
 };
@@ -313,6 +315,50 @@ std::shared_ptr<Scalar> add(const LogicalType &type, const LogicalType &second) 
         }
     };
     return scalar;
+}
+
+void check_list_lambdas(const std::string &version) {
+    struct Placeholder {
+        void *vptr = nullptr;
+        uint8_t kind = 0, id = 106, physical = 2, immortal = 1;
+        uint32_t refs = 0;
+        std::string alias;
+        void *extension = nullptr;
+    } slot;
+    Module m;
+    m.name = "dependency_group";
+    m.version = version;
+    auto list = make_type(m, m.shape(IB_LIST, {{"", IB_ANY}}));
+    auto fn = std::make_shared<Scalar>();
+    fn->signature.params = {{"list", list, {}, layout::standard},
+                            {"lambda", LogicalType(reinterpret_cast<TypeInfo *>(&slot)), {}, layout::standard}};
+    fn->signature.result = list;
+    fn->special = 1;
+    fn->bind_lambda = &slot;
+    fn->bind = [](void *) -> Owned { std::abort(); };
+    fn->execute = [](duckdb::DataChunk &, duckdb::ExpressionState &, duckdb::Vector &) { std::abort(); };
+
+    // A name collision cannot opt an unrelated callback into host lowering.
+    publish(m, layout::scalar, "list_filter", {fn});
+    DefinitionOwners owners;
+    owners.emplace(fn, "core_functions");
+    publish(m, layout::scalar, "other_filter", {fn}, owners);
+    publish(m, layout::scalar, "list_reduce", {fn}, owners);
+    slot.physical = 7;
+    publish(m, layout::scalar, "list_filter", {fn}, owners);
+    slot.physical = 2;
+    fn->bind_lambda = nullptr;
+    publish(m, layout::scalar, "list_filter", {fn}, owners);
+    assert(m.functions.empty());
+    fn->bind_lambda = &slot;
+    publish(m, layout::scalar, "list_filter", {fn}, owners);
+    assert(m.functions.size() == 1);
+    const auto &desc = m.functions.front()->desc;
+    assert(!std::strcmp(desc.name, "core_functions:list_filter"));
+    assert(desc.flags == (IB_LAMBDA_FILTER | IB_REGISTRATION_OWNER | IB_QUALIFY_ON_CONFLICT |
+                          IB_CALLED_ON_NULL | IB_PARAMETERS));
+    assert(desc.argc == 2 && desc.args[0] == IB_ANY_LIST && desc.args[1] == IB_LAMBDA);
+    assert(desc.result == IB_ANY && !desc.scalar && !desc.init);
 }
 
 void check_temporal(Module &m) {
@@ -678,6 +724,7 @@ int main() {
         Module m;
         m.name = "registration";
         m.version = version;
+        check_list_lambdas(version);
         check_options(m);
         check_defaults(m);
         check_table_binding(m);

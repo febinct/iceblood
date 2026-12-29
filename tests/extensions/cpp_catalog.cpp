@@ -1,5 +1,6 @@
 // Exercise registration through the public entry point with the package ABI.
 #include "catalog.hpp"
+#include "catalog_relations.hpp"
 #include "aliases.hpp"
 #include "context.hpp"
 #include "types.hpp"
@@ -683,6 +684,16 @@ void user_catalog(bool patch) {
         Qualified path{1, {"Warehouse", "SALES", "in\"VOICES"}};
         auto found = find(catalog, {}, path);
         assert(!found.error && found.schema && found.entry);
+        // Debug packages check this cast before asking if the table has
+        // DuckDB storage. The base address must also be the table address.
+        auto *entry = static_cast<duckdb::CatalogEntry *>(found.entry);
+        auto *table = dynamic_cast<duckdb::TableCatalogEntry *>(entry);
+        assert(table && table == found.entry && !dynamic_cast<duckdb::ViewCatalogEntry *>(entry));
+        assert(table->ParentCatalog() == catalog && table->ParentSchema() == found.schema);
+        assert(!table->IsDuckTable() && !table->TryGetDuckTableEntry());
+        fails([&] { table->GetStorage(); }, "no native DuckDB storage");
+        duckdb::CatalogEntry::Owned bind;
+        fails([&] { table->GetScanFunction(client, bind, &path); }, "TableCatalogEntry::GetScanFunction");
         using Schema = void *(*)(void *, Transaction, const Lookup &, uint8_t);
         assert(method<Schema>(catalog, 9)(catalog, {}, {2, {"Warehouse", "Sales"}}, 0) == found.schema);
         assert(at<std::string>(found.entry, 32) == "in\"voices");
@@ -703,6 +714,9 @@ void user_catalog(bool patch) {
         assert((names == std::vector<std::string>{"in\"voices", "latest"}));
         auto *view = find(catalog, {}, {1, {"Sales", "latest"}}).entry;
         assert(view && at<uint8_t>(view, 16) == 3);
+        auto *view_entry = static_cast<duckdb::CatalogEntry *>(view);
+        assert(dynamic_cast<duckdb::ViewCatalogEntry *>(view_entry) == view);
+        assert(!dynamic_cast<duckdb::TableCatalogEntry *>(view_entry));
         using Info = std::shared_ptr<void> (*)(void *);
         fails([&] { method<Info>(view, 16)(view); }, "view is invalid");
         // A second client can overlap a retained cursor. Its default

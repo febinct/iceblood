@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from check import cli
 from duck_copy import queries as copy_queries
+from duck_config import settings as config_settings
 
 
 def checks(binary, bridge, parent, adapter, fixtures):
@@ -17,6 +18,9 @@ def checks(binary, bridge, parent, adapter, fixtures):
     factory = fixtures / "duck_factory.duckdb_extension"
     cli(binary, f"{bridge}=capi:{adapter}={factory}")("select factory_checked()", [(True,)])
     cli(binary, package("duck_factory"))("select 1", error="private DuckDB factory operations are unavailable")
+
+    config = fixtures / "duck_config.duckdb_extension"
+    config_settings(cli(binary, f"{bridge}=capi:{adapter}={config}"))
 
     # A C dependency can register only SQL macros. Its initializer needs
     # the same host as the C++ parent, including extraction during load.

@@ -1,5 +1,8 @@
 #pragma once
 #include "aliases.hpp"
+#include "constants.hpp"
+#include "parser.hpp"
+#include <set>
 #include <algorithm>
 #include <optional>
 #include <string_view>
@@ -11,7 +14,7 @@
 namespace ibcpp::grammar {
 using Text = std::string;
 using Reply = std::optional<Text>;
-struct Token { Text text; int type; };
+struct Token { Text text; int type; bool adjacent = false; };
 using Tokens = std::vector<Token>;
 
 enum Feature : unsigned {
@@ -172,8 +175,10 @@ struct Input {
 #include "grammar_models.hpp"
 #include "grammar_yardstick.hpp"
 #include "grammar_similarity.hpp"
+#include "grammar_scenario.hpp"
 
 inline Reply scenarios(const Input &in) {
+    if (in.key(0) == "what") return scenario_what_if(in);
     auto n = in.end;
     if (n == 2 && in.key(0) == "show" && in.key(1) == "scenarios") return "SELECT * FROM scenario_list()";
     if (n == 4 && in.key(0) == "preview" && in.key(1) == "merge" && in.key(2) == "scenario" && !in.label(3).empty())
@@ -211,13 +216,52 @@ inline Reply scenarios(const Input &in) {
     return {};
 }
 
+// Let dax_sql_rewrite decide which base tables are model references.
+// Its dry mode echoes unclaimed SQL, including ordinary host tables.
 inline Reply dax_statement(const Tokens &tokens) {
     Input in(tokens);
-    for (size_t i = 0; i + 2 < in.end; ++i) {
-        if (i && (in.key(0) != "select" || in.key(i - 1) != "(")) continue;
-        if (in.key(i + 1) != "semantic") continue;
-        auto op = in.key(i);
-        if (op == "show" || op == "describe" || op == "desc") return in.join(0, in.end);
+    auto op = in.key(0);
+    if (in.key(1) == "semantic" && (op == "show" || op == "describe" || op == "desc")) return in.join(0, in.end);
+    if (!in.query(0)) return {};
+    bool candidate = false;
+    for (size_t i = 0; i < in.end; ++i) {
+        auto word = in.key(i);
+        if (word == "insert" || word == "delete" || word == "update" || word == "merge" ||
+            word == "create" || word == "refresh" || word == "drop" || word == "copy") return {};
+        if (word == "from" || word == "join" || word == "table" || (word == "agg" && in.key(i + 1) == "("))
+            candidate = true;
+        if (i && in.key(i - 1) == "(" && in.key(i + 1) == "semantic" &&
+            (word == "show" || word == "describe" || word == "desc")) candidate = true;
+    }
+    if (candidate) return in.join(0, in.end);
+    return {};
+}
+
+inline Reply semantic_compiler(const Input &in) {
+    auto op = in.key(0);
+    if (op == "create" || op == "drop" || op == "alter") {
+        size_t pos = op == "create" && in.key(1) == "or" &&
+                     (in.key(2) == "replace" || in.key(2) == "alter") ? 3 : 1;
+        if (in.key(pos) != "semantic" || in.key(pos + 1) != "view") return {};
+        pos += 2;
+        if (in.key(pos) == "if") {
+            ++pos;
+            if (op == "create" && in.key(pos) == "not") ++pos;
+            if (in.key(pos++) != "exists") return {};
+        }
+        auto end = in.path(pos);
+        if (end == pos || end > pos + 3) return {};
+        if (op == "drop" && end != in.end) return {};
+        if (op == "create" && in.key(end) != "tables") return {};
+        if (op == "alter" && in.key(end) != "set" && in.key(end) != "unset" && in.key(end) != "rename") return {};
+        return "semantic_layer_peg_parse";
+    }
+    if (!in.query(0)) return {};
+    for (size_t i = 0; i < in.end; ++i) {
+        auto p = i + 1;
+        if (in.key(i) == "semantic" && in.key(p) == "view") ++p;
+        else if (in.key(i) != "semantic_view") continue;
+        if (in.key(p) == "(") return "semantic_view_sql";
     }
     return {};
 }
@@ -294,69 +338,7 @@ inline bool expression_start(const Input &in, size_t i) {
            prev == ">" || prev == "<" || prev == ">=" || prev == "<=" || prev == "<>" || prev == "!=" || prev == "distinct" || prev == "(" || prev == "[" || prev == ",";
 }
 
-inline Reply predicate(const Input &in, unsigned features, size_t start, size_t &next) {
-    auto pos = in.atom(start);
-    if (pos == start) return {};
-    auto left_end = pos;
-    auto op = in.key(pos++);
-    bool relation = op == "contradicts" || op == "implies" || op == "supports";
-    if (relation) {
-        if (!(features & relations)) return {};
-        next = in.atom(pos);
-        if (next == pos) return {};
-    } else {
-        if (!(features & predicates) || (op != "means" && op != "about" && op != "near") || in.type(pos) != 2) return {};
-        next = pos + 1;
-    }
-    auto arguments = in.join(start, left_end) + ", " + in.join(pos, next);
-    if (op == "near") op = "similarity";
-    auto sql = "rvbbit." + op + "(" + arguments + ")";
-    if (in.key(next) != "above") return sql;
-    if (relation) throw std::runtime_error(op + " does not take ABOVE");
-    if (in.type(next + 1) != 3) return {};
-    auto threshold = in.tokens[next + 1].text;
-    next += 2;
-    if (op == "means") return "rvbbit.truth(" + arguments + ", " + threshold + ")";
-    return "(" + sql + " > " + threshold + ")";
-}
-
-inline Reply classify(const Input &in, size_t start, size_t &next) {
-    if (in.key(start + 1) != "case" || in.key(start + 2) != "on") return {};
-    auto pos = in.until(start + 3, in.end, {"when"});
-    if (pos == start + 3) return {};
-    auto state = in.join(start + 3, pos);
-    struct Branch { Text test, result, threshold; };
-    std::vector<Branch> branches;
-    while (in.key(pos) == "when") {
-        if (branches.size() >= 64 || in.type(++pos) != 2) return {};
-        auto test = in.tokens[pos++].text;
-        Text threshold = "0.5";
-        if (in.key(pos) == "above") {
-            if (in.type(++pos) != 3) return {};
-            threshold = in.tokens[pos++].text;
-        }
-        if (in.key(pos++) != "then") return {};
-        auto end = in.until(pos, in.end, {"when", "else", "end"});
-        if (end == pos) return {};
-        branches.push_back({std::move(test), in.join(pos, end), std::move(threshold)});
-        pos = end;
-    }
-    if (branches.empty()) return {};
-    Text otherwise = "'unmatched'";
-    if (in.key(pos) == "else") {
-        auto end = in.until(++pos, in.end, {"end"});
-        if (end == pos) return {};
-        otherwise = in.join(pos, end);
-        pos = end;
-    }
-    if (in.key(pos) != "end") return {};
-    next = pos + 1;
-    Text tree = "rvbbit.leaf(" + otherwise + ")";
-    for (auto i = branches.rbegin(); i != branches.rend(); ++i)
-        tree = "rvbbit.branch(" + i->test + ", rvbbit.leaf(" + i->result + "), " + tree + ", " + i->threshold + ")";
-    return "struct_extract(rvbbit.decision_tree(" + state + ", " + tree + "), 'label')";
-}
-
+#include "grammar_rvbbit.hpp"
 #include "grammar_decide.hpp"
 
 // A grammar can accept a query as a SELECT atom. Only replace a whole
@@ -410,6 +392,9 @@ inline Reply lower(unsigned features, const Tokens &tokens) {
     if (features & interval) {
         if (auto sql = tick(in)) return sql;
     }
+    if ((features & scenario) && in.end >= 3) {
+        if (auto sql = scenario_lifecycle(in)) return sql;
+    }
     if (auto sql = statement(features, in)) return sql;
     Text out;
     size_t copied = 0;
@@ -419,6 +404,7 @@ inline Reply lower(unsigned features, const Tokens &tokens) {
         Reply replacement;
         if (word == "(" && (in.key(i + 1) == "show" || in.key(i + 1) == "describe" || in.key(i + 1) == "desc" ||
                             in.key(i + 1) == "compare" || in.key(i + 1) == "in" || in.key(i + 1) == "diff" ||
+                            in.key(i + 1) == "what" || in.key(i + 1) == "bom" ||
                             in.key(i + 1) == "preview" || in.key(i + 1) == "decide" || in.key(i + 1) == "similarity")) {
             Tokens inner(tokens.begin() + i + 1, tokens.begin() + in.mate[i]);
             if (auto sql = statement(features, Input(inner))) {
@@ -437,16 +423,12 @@ inline Reply lower(unsigned features, const Tokens &tokens) {
             } else if ((features & forecast_call) && word == "timestral_forecast" && in.key(i + 1) == "(") {
                 next = in.mate[i + 1] + 1;
                 replacement = forecast(in, i, i + 2, next - 1, false);
-            } else if (word == "semantic" && (features & semantic_case)) replacement = classify(in, i, next);
-            else if (word == "decide" && (features & decision) && in.type(i + 1) == 5 && in.key(i + 2) == "for") {
-                next = in.until(i + 3, in.end, {",", ")", "]", "as", "from", "where", "group", "order", "having",
-                                                    "qualify", "limit", "union", "except", "intersect", "then", "else", "end"});
-                if (next > i + 3) replacement = "rvbbit.run_tree(" + in.label(i + 1) + ", " + in.join(i + 3, next) + ")";
             } else if ((features & amox) && (word == "amox_yes_no" || word == "amox_choose"))
                 replacement = decide_call(in, i, next, true, word == "amox_choose");
             else if ((features & onnx) && (word == "decision_yes_no" || word == "decision_choose"))
                 replacement = decide_call(in, i, next, false, word == "decision_choose");
-            else if (features & (predicates | relations)) replacement = predicate(in, features, i, next);
+            else if (features & (predicates | relations | decision | semantic_case))
+                replacement = semantic_expression(in, features, i, next, 0);
         }
         if (!replacement) continue;
         out += in.join(copied, i) + " " + *replacement + " ";

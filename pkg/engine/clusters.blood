@@ -9,8 +9,16 @@ priv const ROWS_A_LIST: u64 = 200
 
 /// Makes an index of a column of vectors that has none for this metric.
 priv fn create_ivf(j: Job, make: sql.CreateIndex, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let duckir: bool = make.method == "duckir_vss"
     let (metric, lists, whole): (vector.Metric, u64, bool) = (.Line, 0, true)
     for (k, v) in make.options {
+        if duckir {
+            if k == "metric" && v == "l2sq" { metric = .Line }
+            else if k == "metric" && v == "cosine" { metric = .Angle }
+            else if k == "quantization" && v == "f32" { whole = true }
+            else { fail said("Iceblood's DUCKIR_VSS supports metric = l2sq or cosine and quantization = f32, not $k = $v") }
+            continue
+        }
         if k == "metric" && v is "l2" | "l2sq" { metric = .Line }
         else if k == "metric" && v == "cosine" { metric = .Angle }
         else if k == "metric" && v == "ip" { metric = .NegDot }
@@ -26,15 +34,35 @@ priv fn create_ivf(j: Job, make: sql.CreateIndex, mut lake: Lake, pool: objstore
     let o: ledger.Open = open_target(make.table, mut lake, pool)?
     let .Some(f) = o.table.field(make.column) else { fail said("the table has no column ${make.column}") }
     if !is_vectors(f) { fail said("a vector index needs lists of floats or doubles, and column ${f.name} has type ${f.label}") }
+    let name: str = index_name(make, f)
+    let kind: str = "ivf.${metric.name()}"
+    if duckir {
+        if f.nested[1].typ != .Float || (o.list_length(f.id) ?? 0) <= 0 { fail said("DuckIR VSS index keys must be of type FLOAT[N]") }
+        if has_lookup(o, name) || unique_called(o, name) || index_keys(o, name)?.len() > 0 {
+            if make.absent { return }
+            fail said("the table has an index $name already")
+        }
+    }
+    if duckir_index(o, f.id, kind) || duckir && index_def(o, kind, f.id) is .Some(_) { fail said("column ${f.name} has an index for ${metric.name()} already") }
     for x in scan.vector_indexes(o.table, pool) catch { e => fail scan_error(e) } {
         if x.field != f.id || x.model.metric != metric { continue }
         if make.absent { return }
         fail said("column ${f.name} has an index for ${metric.name()} already; REINDEX adds the data that it lacks")
     }
     let files: Vec<tabular.Entry> = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
-    let .Some(m) = find_clusters(j, o, f, metric, lists, files, pool)? else { fail said("column ${f.name} has no vectors yet, and an index is made from those that there are") }
-    let how = Making { whole: whole, lists: if lists == 0 { .None } else { .Some(lists) }, replaces: [] }
-    attach_vectors(j, mut o, f, index_name(make, f), m, how, files, [def_prop(vector_def(f.id, index_name(make, f), metric, how))], [], o.table.clone(), mut lake, pool)?
+    let how = Making { whole: whole, lists: if lists == 0 { .None } else { .Some(lists) }, replaces: [], duckir: duckir }
+    let d = vector_def(f.id, name, metric, how)
+    if duckir { d.options.push(("method", "duckir_vss")) }
+    let .Some(m) = find_clusters(j, o, f, metric, lists, files, pool)? else {
+        // An empty index has no centroids until the first insert with vectors.
+        if duckir { evolved(o, .SetProps { items: [def_prop(d)] }, false, mut lake, pool)?; return }
+        fail said("column ${f.name} has no vectors yet, and an index is made from those that there are")
+    }
+    attach_vectors(j, mut o, f, name, m, how, files, [def_prop(d)], [], o.table.clone(), mut lake, pool)?
+}
+
+priv fn duckir_index(o: ledger.Open, field: i32, kind: str) -> bool {
+    index_def(o, kind, field) is .Some(d) && d.text("method") == .Some("duckir_vss")
 }
 
 priv fn is_vectors(f: tabular.Field) -> bool { f.nested.len() == 2 && f.nested[0].form == .List && f.nested[1].typ is .Float | .Double }
@@ -47,6 +75,8 @@ priv struct Making {
     priv lists: Option<u64>,
     /// The parts that aren't needed once these are there.
     priv replaces: Vec<str>,
+    priv duckir: bool = false,
+    priv rebuild: bool = false,
 }
 
 /// Adds the data files that vector indexes don't cover, joined with the parts that aren't much larger. So an index
@@ -57,7 +87,8 @@ priv fn more_vectors(j: Job, mut o: ledger.Open, move indexes: Vec<scan.VectorIn
     for x in move indexes {
         let .Some(f) = o.table.field_by_id(x.field) else { continue }
         let more: Vec<tabular.Entry> = [e.clone() for e in files if !x.covered.contains(e.url)]
-        if !is_due(when, more, f.id) && !x.parts.any(|p: scan.IndexPart| -> bool { is_outdated(when, p) }) { continue }
+        let duckir: bool = duckir_index(o, f.id, "ivf.${x.model.metric.name()}")
+        if !is_due(if duckir { .Always } else { when }, more, f.id) && !x.parts.any(|p: scan.IndexPart| -> bool { is_outdated(when, p) }) { continue }
         let (whole, name, lists): (bool, str, Option<u64>) = (x.whole, x.name.clone(), x.lists)
         // A statement that adds rows shouldn't wait for all of a large index.
         let small: Vec<scan.IndexPart> = [p.clone() for p in x.parts if when != .Enough || p.rows() <= JOINED_ROWS]
@@ -65,7 +96,7 @@ priv fn more_vectors(j: Job, mut o: ledger.Open, move indexes: Vec<scan.VectorIn
         let all: bool = when != .Enough && old.len() == x.parts.len()
         let m: vector.Model = move x.model
         m.ready()
-        let how = Making { whole: whole, lists: lists, replaces: move old }
+        let how = Making { whole: whole, lists: lists, replaces: move old, duckir: duckir }
         if all && !suits(m, lists, joined) { if find_clusters(j, o, f, m.metric, lists ?? 0, joined, pool)? is .Some(fresh) {
             attach_vectors(j, mut o, f, name, fresh, how, joined, [], moved, before, mut lake, pool)?
             continue
@@ -181,7 +212,7 @@ priv fn attach_vectors(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, 
     let row: u64 = 4 * (d / 8 + 40) + if keep { 2 * vector.stored_size(d) } else { 0 }
     let fits: u64 = std.num.clamp(j.limits.memory / 2 / row, 1, 0xffff_ffff)
     let most: u64 = if j.limits.dir.len() > 0 { std.num.clamp(PART_MOST / row, fits, 0xffff_ffff) } else { fits }
-    let blobs: Vec<scan.VectorBlob> = scan.vector_blobs(o.table, f.id, pool) catch { e => fail scan_error(e) }
+    let blobs: Vec<scan.VectorBlob> = if how.rebuild { [] } else { scan.vector_blobs(o.table, f.id, pool) catch { e => fail scan_error(e) } }
     let fit: Vec<scan.VectorBlob> = []
     for x in move blobs { if x.part.can_merge(m, keep) { fit.push(move x) } }
     let from: u64 = 0
@@ -230,15 +261,21 @@ priv fn attach_part(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, m: 
     let made: vector.Built = b.finish(m, f.id, [vector.Covered { path: e.url.clone(), rows: e.rows } for e in mine], "${at.dir}/lists") catch { e => fail .Disk { what: "$e" } }
     pool.trace.end(id)
     let blob = puffin.Blob { typ: vector.PART_TYPE, fields: [f.id], props: [(vector.HEAD, "${made.head.len()}"), ("name", name.clone()), ("metric", m.metric.name())] }
+    if how.duckir { blob.props.push(("method", "duckir_vss")) }
     if how.lists is .Some(n) { blob.props.push(("lists", "$n")) }
     // Once the last one is there, everything that the old ones cover is covered again.
     if last && how.replaces.len() > 0 { blob.props.push((puffin.REPLACES, std.text.join(how.replaces, " "))) }
     // The head ends with its own CRC, and with that included the CRC of every head is the same.
-    if o.table.snapshot is .Some(s) { blob.snapshot = s.id; blob.props.push((puffin.ID, "${s.id}-${f.id}-${m.metric.name()}-${std.hash.crc32c(made.head[0..made.head.len() - 4])}")); blob.seq = std.num.max(o.doc.long("last-sequence-number") ?? 0, 0) }
+    if o.table.snapshot is .Some(s) {
+        blob.snapshot = s.id
+        let key = if how.duckir { ledger.fresh_name() catch { e => fail ledger_error(e) } } else { "${s.id}-${f.id}-${m.metric.name()}-${std.hash.crc32c(made.head[0..made.head.len() - 4])}" }
+        blob.props.push((puffin.ID, move key))
+        blob.seq = std.num.max(o.doc.long("last-sequence-number") ?? 0, 0)
+    }
     let bytes: Vec<puffin.Chunk> = move made.lists
     for x in move made.vectors { bytes.push(move x) }
     bytes.push(.Held { bytes: std.mem.take(mut made.head) })
-    let _ = ledger.attach(mut o, [ledger.Piece { blob: move blob, bytes: move bytes }], props, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+    let _ = ledger.attach(mut o, [ledger.Piece { blob: move blob, bytes: move bytes }], props, mut lake.rest, pool, ledger.AttachOptions { repair: how.rebuild, check_indexes: how.duckir }) catch { e => fail ledger_error(e) }
 }
 
 /// The rows of data files `files` of table `t` in the clusters of `m`, from their vectors.

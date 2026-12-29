@@ -3,7 +3,9 @@
 #include "constants.hpp"
 #include "context.hpp"
 #include "hooks.hpp"
-#include "grammar_actions.hpp"
+#include "grammar_keywords.hpp"
+#include "grammar_graph.hpp"
+#include "pragma.hpp"
 #include "operator.hpp"
 #include "parser.hpp"
 #include "tables.hpp"
@@ -16,15 +18,27 @@
 // Only packages importing these services pass their dialect edits through
 // this collector. A privately linked ParsedGrammar needs its own parser.
 namespace duckdb {
-struct PEGExpression;
-using Cursor = std::function<bool(const PEGExpression &)>;
+struct TransformProcess;
+struct PEGTransformer;
+struct ParseResult;
+template<class T> struct arena_deleter;
+template<class T, class D, bool> struct unique_ptr;
+using Transform = std::function<unique_ptr<TransformProcess, arena_deleter<TransformProcess>, true>(
+    PEGTransformer &, ParseResult &)>;
 struct GrammarChange {
     uint8_t kind;
     std::string name, definition;
-    std::function<void()> transform;
+    Transform transform;
     Cursor cursor;
     std::function<void()> matcher;
     bool collapsible, suppress;
+    __attribute__((visibility("default"))) static GrammarChange AddRule(const std::string &, Transform, bool);
+    __attribute__((visibility("default"))) static GrammarChange ReplaceRule(const std::string &, Transform);
+    __attribute__((visibility("default"))) static GrammarChange RemoveChoice(const std::string &, Cursor);
+    __attribute__((visibility("default"))) static GrammarChange ReplaceChoice(
+        const std::string &, const std::string &, Cursor);
+    __attribute__((visibility("default"))) static GrammarChange SetTransformProcess(
+        const std::string &, Transform, bool, bool);
     __attribute__((visibility("default"))) static GrammarChange AddChoice(
         const std::string &, const std::string &, Cursor);
     __attribute__((visibility("default"))) static GrammarChange PrependChoice(
@@ -35,6 +49,23 @@ struct GrammarChange {
 static_assert(sizeof(GrammarChange) == 176 && offsetof(GrammarChange, transform) == 72);
 #pragma GCC diagnostic pop
 
+GrammarChange GrammarChange::AddRule(const std::string &rule, Transform transform, bool suppress) {
+    return {0, ibcpp::grammar::peg::Reader{rule}.head(), rule, std::move(transform), {}, {}, false, suppress};
+}
+GrammarChange GrammarChange::ReplaceRule(const std::string &rule, Transform transform) {
+    auto change = AddRule(rule, std::move(transform), false);
+    change.kind = 5;
+    return change;
+}
+GrammarChange GrammarChange::RemoveChoice(const std::string &name, Cursor cursor) {
+    return {3, name, {}, {}, std::move(cursor), {}, false, false};
+}
+GrammarChange GrammarChange::ReplaceChoice(const std::string &name, const std::string &choice, Cursor cursor) {
+    return {4, name, choice, {}, std::move(cursor), {}, false, false};
+}
+GrammarChange GrammarChange::SetTransformProcess(const std::string &name, Transform transform, bool collapse, bool suppress) {
+    return {6, name, {}, std::move(transform), {}, {}, collapse, suppress};
+}
 GrammarChange GrammarChange::AddChoice(const std::string &name, const std::string &choice, Cursor cursor) {
     return {1, name, choice, {}, std::move(cursor), {}, false, false};
 }
@@ -43,9 +74,29 @@ GrammarChange GrammarChange::PrependChoice(const std::string &name, const std::s
 }
 struct ParsedGrammar {
     std::vector<GrammarChange> edits;
+    __attribute__((visibility("default"))) void AddRule(const std::string &, Transform, bool);
+    __attribute__((visibility("default"))) void ReplaceRule(const std::string &, Transform);
+    __attribute__((visibility("default"))) void RemoveChoice(const std::string &, const Cursor &);
+    __attribute__((visibility("default"))) void ReplaceChoice(const std::string &, const std::string &, const Cursor &);
+    __attribute__((visibility("default"))) void SetTransformProcess(const std::string &, Transform, bool, bool);
     __attribute__((visibility("default"))) void AddChoice(const std::string &, const std::string &, const Cursor &);
     __attribute__((visibility("default"))) void PrependChoice(const std::string &, const std::string &, const Cursor &);
 };
+void ParsedGrammar::AddRule(const std::string &rule, Transform transform, bool suppress) {
+    edits.push_back(GrammarChange::AddRule(rule, std::move(transform), suppress));
+}
+void ParsedGrammar::ReplaceRule(const std::string &rule, Transform transform) {
+    edits.push_back(GrammarChange::ReplaceRule(rule, std::move(transform)));
+}
+void ParsedGrammar::RemoveChoice(const std::string &name, const Cursor &cursor) {
+    edits.push_back(GrammarChange::RemoveChoice(name, cursor));
+}
+void ParsedGrammar::ReplaceChoice(const std::string &name, const std::string &choice, const Cursor &cursor) {
+    edits.push_back(GrammarChange::ReplaceChoice(name, choice, cursor));
+}
+void ParsedGrammar::SetTransformProcess(const std::string &name, Transform transform, bool collapse, bool suppress) {
+    edits.push_back(GrammarChange::SetTransformProcess(name, std::move(transform), collapse, suppress));
+}
 void ParsedGrammar::AddChoice(const std::string &name, const std::string &choice, const Cursor &cursor) {
     edits.push_back(GrammarChange::AddChoice(name, choice, cursor));
 }
@@ -77,6 +128,8 @@ std::vector<Token> unpack(std::string_view encoded) {
     auto pos = encoded.data(), end = pos + encoded.size();
     while (pos < end) {
         auto type = *pos++ - '0';
+        bool adjacent = type == 8;
+        if (adjacent) type = 4;
         size_t size = 0;
         auto length = std::from_chars(pos, end, size);
         if (type < 1 || type > 7 || type == 6 || !size || length.ec != std::errc() ||
@@ -85,7 +138,8 @@ std::vector<Token> unpack(std::string_view encoded) {
         pos = length.ptr + 1;
         std::string text(pos, size);
         if (type == 1 && !parser_keyword(type_key(text))) type = 5;
-        tokens.push_back({std::move(text), type});
+        if (adjacent && text != "?") throw std::runtime_error("invalid adjacent parameter");
+        tokens.push_back({std::move(text), type, adjacent});
         pos += size;
     }
     return tokens;
@@ -139,7 +193,8 @@ std::string render(const std::vector<Owned> &statements) {
 }
 
 struct Syntax;
-Reply lower(Syntax &, bool, const std::string &, const std::vector<Token> &, bool before = false);
+Reply lower(Syntax &, bool, const std::string &, const std::vector<Token> &, bool before = false,
+            std::string_view source = {});
 struct ImportedDialect {
     Shared owner;
     void operator()(void *) { owner.reset(); }
@@ -149,6 +204,7 @@ struct Edits {
     uint8_t pipeline = 0;
     unsigned actions = 0;
     Names<std::string> casts;
+    std::shared_ptr<const grammar::peg::Program> graph, commands;
 };
 
 struct Syntax {
@@ -174,7 +230,7 @@ struct Syntax {
         auto source = length.ptr + 1;
         auto tokens = unpack(std::string_view(source + size, end - (source + size)));
         if (tokens.empty()) return {};
-        if (auto sql = lower(*this, dialect, selection, tokens)) return sql;
+        if (auto sql = lower(*this, dialect, selection, tokens, false, std::string_view(source, size))) return sql;
         for (const auto &entry : parsers) {
             if (!entry.parse) continue;
             auto parsed = reinterpret_cast<Parse>(entry.parse)(entry.info.get(), tokens);
@@ -334,7 +390,8 @@ Reply Syntax::before(const std::string &mode, const std::string &sql) {
         if (!result.status) {
             auto rendered = render(result.statements);
             if (module.name == "yardstick") {
-                if (auto inner = grammar::yardstick_query(rendered)) return inner;
+                auto warn = [&](const std::string &message) { grammar::yardstick_warning(module, message); };
+                if (auto inner = grammar::yardstick_query(rendered, warn)) return inner;
             }
             return rendered;
         }
@@ -366,31 +423,19 @@ std::vector<void *> selected_rules(const Syntax &state, const std::string &key) 
     return selected;
 }
 
-// The built-in CastKeyword and TryCastKeyword transforms depend only
-// on which production matched, never on the particular literal. Preserve
-// that distinction and decline changes requiring a cursor or transformer.
 bool cast_choices(const Changes &changes, Edits &out) {
-    if (changes.empty()) return false;
-    for (auto &change : changes) {
-        if ((change.kind != 1 && change.kind != 2) || change.cursor || change.transform || change.matcher)
-            return false;
-        auto name = type_key(change.name);
-        if (name != "castkeyword" && name != "trycastkeyword") return false;
-        auto word = type_key(change.definition);
-        if (word.size() < 3 || word.front() != '\'' || word.back() != '\'') return false;
-        word = word.substr(1, word.size() - 2);
-        if (word.find_first_not_of("abcdefghijklmnopqrstuvwxyz_0123456789") != word.npos ||
-            (word.front() >= '0' && word.front() <= '9') || parser_keyword(word)) return false;
-        auto canonical = name == "castkeyword" ? "CAST" : "TRY_CAST";
-        auto inserted = out.casts.emplace(word, canonical);
-        if (!inserted.second && inserted.first->second != canonical) return false;
+    try {
+        return grammar::peg::Phrases{}.compile(changes, out.casts);
+    } catch (const grammar::peg::Invalid &) {
+        return false; // May require an extension's private grammar.
     }
-    return true;
 }
 
 void append(Edits &out, const Edits &next) {
     if ((out.actions | next.actions) & grammar::semantic && (out.actions | next.actions) & grammar::dax)
         throw std::runtime_error("conflicting SHOW SEMANTIC grammars");
+    if (next.graph) out.graph = next.graph;
+    if (next.commands) out.commands = next.commands;
     out.actions |= next.actions;
     out.pipeline |= next.pipeline;
     for (auto &[word, canonical] : next.casts) {
@@ -406,6 +451,8 @@ Edits selected_edits(const Syntax &state, const std::vector<void *> &rules) {
     return edits;
 }
 
+std::string scalar_rewrite(Module &, const std::string &, const std::string &);
+
 Reply Syntax::selected(bool dialect, const std::string &key, const std::string &sql) {
     void *target = nullptr;
     std::vector<void *> rules;
@@ -414,6 +461,18 @@ Reply Syntax::selected(bool dialect, const std::string &key, const std::string &
             if (IdentifierEqual{}(at<std::string>(d.get(), 8), key)) { target = d.get(); break; }
         }
         if (!target) return {};
+        if (module.name == "genzql" && type_key(key) == "genzql_unc" &&
+            (!dialect_compiler(module) || !query_parser(module))) {
+            if (sql.empty()) {
+                for (auto &fn : module.functions) {
+                    if (fn->name == "translate_for_unc" && fn->desc.kind == IB_SCALAR && fn->desc.scalar &&
+                        fn->desc.result == IB_VARCHAR && fn->args.size() == 1 && fn->args.front() == IB_VARCHAR)
+                        return "available";
+                }
+                throw std::runtime_error("missing genzql translator");
+            }
+            return scalar_rewrite(module, "translate_for_unc", sql);
+        }
         if (!dialect_compiler(module) || !query_parser(module)) {
             if (!sql.empty()) return {};
             if (!dialect_edits.count(key)) {
@@ -678,11 +737,23 @@ Reply rewrite(const Edits &edits, const std::vector<Token> &tokens) {
             auto sql = pipeline(group.stages, edits.pipeline, changed);
             if (!sql) return {};
             auto &outer = stack[stack.size() - 2].stages.back();
-            if (word == ")" && group.has_as && !outer.empty() &&
-                (outer.size() < 2 || outer[outer.size() - 2] != ".")) {
-                auto found = edits.casts.find(outer.back());
-                if (found != edits.casts.end()) {
-                    outer.back() = found->second;
+            if (word == ")" && group.has_as && !edits.casts.empty()) {
+                std::string phrase;
+                auto matched = edits.casts.end();
+                auto first = outer.size();
+                for (auto i = first; i && phrase.size() <= 256;) {
+                    --i;
+                    if (outer[i].size() > 128 || (i && outer[i - 1] == ".")) break;
+                    phrase = outer[i] + (phrase.empty() ? "" : " ") + phrase;
+                    auto found = edits.casts.find(phrase);
+                    if (found != edits.casts.end()) {
+                        matched = found;
+                        first = i;
+                    }
+                }
+                if (matched != edits.casts.end()) {
+                    outer.resize(first);
+                    outer.push_back(matched->second);
                     changed = true;
                 }
             }
@@ -705,18 +776,16 @@ Reply rewrite(const Edits &edits, const std::vector<Token> &tokens) {
     return sql;
 }
 
-// The DAX grammar offers both a self-executing SHOW table and a public
-// SQL rewrite function. Use the latter so the host validates and binds the
-// generated query. The table would start a private connection in the worker.
-Reply lower_actions(Module &module, unsigned actions, const std::vector<Token> &tokens) {
-    if (!(actions & grammar::dax)) return grammar::lower(actions, tokens);
-    auto sql = grammar::dax_statement(tokens);
-    if (!sql) return grammar::lower(actions, tokens);
+#include "grammar_packages.hpp"
+
+// Use the package's SQL translator, including its tokenizer and transform
+// callbacks. The host accepts only one read-only statement as the result.
+std::string scalar_rewrite(Module &module, const std::string &name, const std::string &sql) {
     for (auto &fn : module.functions) {
-        if (fn->name != "dax_sql_rewrite" || fn->desc.kind != IB_SCALAR || fn->desc.result != IB_VARCHAR ||
+        if (fn->name != name || fn->desc.kind != IB_SCALAR || fn->desc.result != IB_VARCHAR ||
             fn->args.size() != 1 || fn->args.front() != IB_VARCHAR || !fn->desc.scalar ||
             (fn->desc.flags & (IB_VARIADIC | IB_EXPRESSION_NAMES))) continue;
-        ib_string input{sql->data(), sql->size()}, result{};
+        ib_string input{sql.data(), sql.size()}, result{};
         uint8_t given = 1, valid = 0;
         ib_vector arg{IB_VARCHAR, &input, &given}, out{IB_VARCHAR, &result, &valid};
         uint64_t literal = 1;
@@ -731,14 +800,26 @@ Reply lower_actions(Module &module, unsigned actions, const std::vector<Token> &
         if (!fn->desc.scalar(&call)) throw std::runtime_error(error);
         if (call.count != 1 || !valid || !result.data || !result.size || result.size > (1u << 29) ||
             std::memchr(result.data, 0, result.size))
-            throw std::runtime_error("invalid DAX grammar rewrite");
+            throw std::runtime_error("invalid grammar rewrite from " + name);
         return std::string(result.data, result.size);
     }
-    throw std::runtime_error("missing DAX SQL rewriter");
+    throw std::runtime_error("missing SQL rewriter " + name);
+}
+
+Reply lower_actions(Module &module, unsigned actions, const std::vector<Token> &tokens) {
+    if (actions & grammar::semantic) {
+        if (auto sql = semantic_statement(module, tokens)) return sql;
+    }
+    if (!(actions & grammar::dax)) return grammar::lower(actions, tokens);
+    auto sql = grammar::dax_statement(tokens);
+    if (!sql) return grammar::lower(actions, tokens);
+    auto rewritten = scalar_rewrite(module, "dax_sql_rewrite", *sql);
+    if (rewritten == *sql) return grammar::lower(actions, tokens);
+    return rewritten;
 }
 
 Reply lower(Syntax &state, bool dialect, const std::string &selection, const std::vector<Token> &tokens,
-            bool before) {
+            bool before, std::string_view source) {
     if (dialect) {
         auto it = state.dialect_edits.find(selection);
         if (it == state.dialect_edits.end()) return {};
@@ -746,6 +827,24 @@ Reply lower(Syntax &state, bool dialect, const std::string &selection, const std
         return rewrite(it->second, tokens);
     }
     if (state.grammar_edits.empty() || selection == "-") return {};
+    auto apply = [&](const Edits &edits) -> Reply {
+        if (edits.commands && !before) {
+            grammar::Input in(tokens);
+            grammar::peg::Match match{*edits.commands, in};
+            if (in.end && match.rule("BoilstreamStatement", 0) == in.end &&
+                match.rule("BoilstreamHelp", 1) == 2 && in.key(0) == "boilstream") {
+                if (in.end != 2) throw std::runtime_error("boilstream_help: expected 0 string arguments");
+                return pragma_query(state.module, "boilstream_help");
+            }
+        }
+        if (edits.graph) {
+            grammar::Input in(tokens);
+            if (before) {
+                if (auto sql = grammar::graph_tables(in, *edits.graph)) return sql;
+            } else if (auto sql = grammar::graph_source(in, source)) return sql;
+        }
+        return before ? lower_actions(state.module, edits.actions, tokens) : rewrite(edits, tokens);
+    };
     if (!selection.empty()) {
         auto rules = selected_rules(state, selection);
         if (rules.empty()) return {};
@@ -757,7 +856,7 @@ Reply lower(Syntax &state, bool dialect, const std::string &selection, const std
                 if (sql && *sql != "?") return sql;
             }
         }
-        return before ? lower_actions(state.module, edits.actions, tokens) : rewrite(edits, tokens);
+        return apply(edits);
     }
     // A connection-open callback may have selected its own grammar.
     Context context(state.module, Context::Role::bind);
@@ -770,7 +869,7 @@ Reply lower(Syntax &state, bool dialect, const std::string &selection, const std
         if (it == state.grammar_edits.end()) return {};
         append(edits, it->second);
     }
-    return before ? lower_actions(state.module, edits.actions, tokens) : rewrite(edits, tokens);
+    return apply(edits);
 }
 }
 
@@ -796,6 +895,42 @@ Owned parse_statement(Module &m, void *client, const std::string &sql) {
     return std::move(parser.statements.front());
 }
 
+namespace {
+// Only associate a SQL transform with productions attached at their
+// declared entry points. A homonymous, unreachable rule has no effect.
+bool package_rules(const std::string &name, const Changes &changes, Edits &edits) {
+    bool graph = type_key(name) == "quack_weave";
+    if (!graph && type_key(name) != "boilstream") return false;
+    auto program = std::make_shared<grammar::peg::Program>();
+    auto has = [&](int kind, const std::string &rule, const std::string &definition) {
+        return std::any_of(changes.begin(), changes.end(), [&](auto &change) {
+            return change.kind == kind && change.name == rule && change.definition == definition;
+        });
+    };
+    if (graph) {
+        if (!has(2, "Statement", "QwStandalone") || !has(2, "InnerTableRef", "QwGraphTable") ||
+            !has(0, "QwStandalone", "QwStandalone <- 'MATCH' QwGraphToken+") ||
+            !has(7, "QwGraphToken", "") ||
+            !has(0, "QwGraphTable", "QwGraphTable <- 'GRAPH_TABLE' '(' Identifier 'MATCH' QwPgqVertex "
+                                   "QwPgqStep* WhereClause? 'COLUMNS' '(' TargetList ')' ')' TableAlias?") ||
+            !has(0, "QwPgqVertex", "QwPgqVertex <- '(' Identifier ':' Identifier ')'") ||
+            !has(0, "QwPgqEdge", "QwPgqEdge <- '[' Identifier ':' Identifier ']'") ||
+            !has(0, "QwPgqStep", "QwPgqStep <- '-' QwPgqEdge '->' QwPgqVertex")) return false;
+    } else if (!has(2, "Statement", "BoilstreamStatement") ||
+               !has(0, "BoilstreamCommand", "BoilstreamCommand <- 'BOILSTREAM' BoilstreamVerb StringLiteral*") ||
+               !has(0, "BoilstreamHelp", "BoilstreamHelp <- 'HELP'")) return false;
+    try {
+        for (auto &change : changes)
+            if (change.kind == 0) program->apply(change);
+    } catch (const grammar::peg::Invalid &) {
+        return false;
+    }
+    if (graph) edits.graph = std::move(program);
+    else edits.commands = std::move(program);
+    return true;
+}
+}
+
 void publish_syntax(Module &m, const std::vector<ParserHook> &parsers, const std::vector<Shared> &dialects,
                     const Names<Shared> &grammars) {
     if (parsers.empty() && dialects.empty() && grammars.empty()) return;
@@ -817,14 +952,19 @@ void publish_syntax(Module &m, const std::vector<ParserHook> &parsers, const std
             edits.pipeline = query_pipeline(changes);
             if (!edits.pipeline && (edits.actions = grammar::recognize(changes, name))) {
                 token_edits = true;
-                if (edits.actions & grammar::semantic) m.skip(name, "semantic view definitions and serialized view queries");
-                else if (edits.actions & grammar::dax) m.skip(name, "only read-only SHOW and DESCRIBE SEMANTIC");
-                else if (edits.actions & grammar::scenario) m.skip(name, "scenario mutations and WHAT IF");
-                else if (edits.actions & grammar::similarity) m.skip(name, "selected similarity expressions, metadata and single-item searches only");
-                else if (edits.actions & grammar::yardstick) m.skip(name, "only single-query Yardstick parser overrides without warnings");
-                else if (edits.actions & (grammar::amox | grammar::onnx)) m.skip(name, "multiple computed GIVEN fields require explicit aliases");
-                else if (edits.actions & grammar::forecast_call) m.skip(name, "TIMESTRAL_FORECAST partition keys must be columns");
-                else if (!(edits.actions & grammar::interval)) m.skip(name, "MCP, decision tree DDL and nested semantic operators");
+                if (edits.actions & grammar::semantic) m.skip(name, "explicit semantic_view queries and local definitions only, catalog binding required");
+                else if (edits.actions & grammar::dax) m.skip(name, "read-only semantic metadata and model queries only");
+                else if (edits.actions & grammar::scenario) m.skip(name, "local scenario registry operations and single-mutation WHAT IF require catalog support, no ATTACH or MERGE");
+                else if (edits.actions & grammar::similarity) m.skip(name, "selected similarity expressions, metadata, material searches and BOM queries only");
+                else if (edits.actions & grammar::yardstick) m.skip(name, "only single-query Yardstick parser overrides");
+                else if (edits.actions & (grammar::amox | grammar::onnx)) m.skip(name, "implicit GIVEN names require a host-renderable expression");
+                else if (edits.actions & grammar::forecast_call) m.skip(name, "computed TIMESTRAL_FORECAST partition keys require a host-renderable expression");
+                else if (!(edits.actions & grammar::interval)) m.skip(name, "MCP, decision tree DDL and semantic expressions nested beyond 32 levels");
+            } else if (!edits.pipeline && package_rules(name, changes, edits)) {
+                if (edits.graph) {
+                    token_edits = true;
+                    m.skip(name, "only parameter-free MATCH and GRAPH_TABLE with property projections and simple filters");
+                } else m.skip(name, "only BOILSTREAM HELP, no authentication, registration or catalog commands");
             } else if (!edits.pipeline && !cast_choices(changes, edits)) {
                 m.skip(name, "grammar changes require a package-exported PEG parser");
                 continue;
@@ -835,8 +975,12 @@ void publish_syntax(Module &m, const std::vector<ParserHook> &parsers, const std
     }
     for (auto &dialect : dialects) {
         if (query_parser(m) && dialect_compiler(m)) state->dialects.push_back(dialect);
-        else if (std::get_deleter<ImportedDialect>(dialect)) {
-            m.skip(at<std::string>(dialect.get(), 8), "only CAST and TRY_CAST keyword alternatives in imported dialects");
+        else if (m.name == "genzql" && type_key(at<std::string>(dialect.get(), 8)) == "genzql_unc") {
+            // translate_for_unc compiles only the tolerant dialect. Strict
+            // genzql additionally checks the original grammar spans.
+            state->dialects.push_back(dialect);
+        } else if (std::get_deleter<ImportedDialect>(dialect)) {
+            m.skip(at<std::string>(dialect.get(), 8), "only finite CAST and TRY_CAST keyword productions in imported dialects");
             state->dialects.push_back(dialect);
         } else if ((m.name == "anofox_scenario" || m.name == "anofox_similarity") &&
                    state->grammar_edits.count(at<std::string>(dialect.get(), 8))) {
@@ -851,7 +995,7 @@ void publish_syntax(Module &m, const std::vector<ParserHook> &parsers, const std
             token_edits = true;
             state->dialect_edits["decide"].actions = grammar::decide_sql;
             state->dialects.push_back(dialect);
-            m.skip("decide", "DECIDE statements only, without inline slots or optional joins");
+            m.skip("decide", "DECIDE supports SELECT templates and simple semantic join sources");
         } else m.skip(m.name, "dialect changes require a package-exported PEG parser");
     }
     if (parsers.empty() && state->grammars.empty() && state->dialects.empty()) return;

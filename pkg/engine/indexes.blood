@@ -48,6 +48,8 @@ priv fn create_index(j: Job, make: sql.CreateIndex, mut lake: Lake, pool: objsto
         for f in lake.extensions {
             if !f.hook || f.name != "index" { continue }
             let reason = call_extension_hook(f, "create", make.method, "") catch { e => fail located("", e) }
+            if reason == .Some("native:rtree") && make.method == "rtree" { return create_rtree(j, make, mut lake, pool)? }
+            if reason == .Some("native:duckir_vss") && make.method == "duckir_vss" { return create_ivf(j, make, mut lake, pool)? }
             if reason is .Some(why) { fail said("cannot create a ${make.method} index: $why") }
         }
         fail .Unsupported { what: "indexes of kind ${make.method}; there are `text` and `ivf`" }
@@ -80,8 +82,18 @@ priv fn reindex(j: Job, name: Vec<str>, mut lake: Lake, pool: objstore.Pool) nee
     let files: Vec<tabular.Entry> = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
     let texts: Vec<scan.TextIndex> = wanted_text(o, pool)?
     let vectors: Vec<scan.VectorIndex> = scan.vector_indexes(o.table, pool) catch { e => fail scan_error(e) }
+    // A valid directory says nothing about the checksums of the lists or
+    // cached vectors. An explicit rebuild reads those from the table again.
+    vectors.retain(|x: scan.VectorIndex| -> bool { !duckir_index(o, x.field, "ivf.${x.model.metric.name()}") })
     let lost: Vec<LostVectors> = lost_vectors(o, vectors)
-    if texts.len() + vectors.len() + lost.len() == 0 { fail said("the table has no index; CREATE INDEX makes one") }
+    for x in mut lost {
+        if x.how.duckir {
+            x.how.rebuild = true
+            x.how.replaces = replaced_parts(o.table, vector.PART_TYPE, x.field.id, x.name)
+        }
+    }
+    let trees: Vec<IndexDef> = spatial_defs(o)
+    if texts.len() + vectors.len() + lost.len() + trees.len() == 0 { fail said("the table has no index; CREATE INDEX makes one") }
     // Those that were made before indexes were noted there are noted now.
     let notes: Vec<(str, str)> = []
     for x in texts { if index_def(o, text_kind(x.by), x.field) is .None { notes.push(def_prop(text_def(x.field, x.name, x.places, x.by))) } }
@@ -90,6 +102,24 @@ priv fn reindex(j: Job, name: Vec<str>, mut lake: Lake, pool: objstore.Pool) nee
     ledger.open_up(mut o, mut lake.rest, pool) catch { e => fail ledger_error(e) }
     more_text(j, mut o, texts, files, .Asked, [], o.table.clone(), mut lake, pool)?
     more_vectors(j, mut o, move vectors, files, .Asked, [], o.table.clone(), mut lake, pool)?
+    more_spatial(j, mut o, trees, files, mut lake, pool, true)?
+    rebuild_vectors(j, mut o, lost, files, mut lake, pool)?
+}
+
+/// Include unreadable parts as well. A rebuilt directory may be byte-for-byte
+/// identical, so its new ID must not be derived from that directory.
+priv fn replaced_parts(t: tabular.Table, typ: str, field: i32, name: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for file in t.statistics {
+        for b in file.blobs {
+            if b.typ != typ || b.fields != [field] || b.prop("name") != .Some(name.clone()) { continue }
+            if b.prop(puffin.ID) is .Some(id) && id.len() > 0 { ids.push(id.clone()) }
+        }
+    }
+    move ids
+}
+
+priv fn rebuild_vectors(j: Job, mut o: ledger.Open, lost: Vec<LostVectors>, files: Vec<tabular.Entry>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     for x in lost {
         // Without vectors there is still nothing to make it from.
         let .Some(m) = find_clusters(j, o, x.field, x.metric, x.how.lists ?? 0, files, pool)? else { continue }

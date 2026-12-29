@@ -17,8 +17,8 @@ def build(out, source="cpp_fixture.cpp", flags=()):
                     "-fPIC", "-fvisibility=hidden", "-shared", *flags, HERE / source, "-o", out], check=True)
 
 
-def package(path, platform="linux_arm64", version="v2.0.1", abi="CPP"):
-    fields = ["4", platform, version, "v1.0.0", abi, "", "", ""]
+def package(path, platform="linux_arm64", version="v2.0.1", abi="CPP", release="v1.0.0"):
+    fields = ["4", platform, version, release, abi, "", "", ""]
     with path.open("ab") as f:
         f.write(b"\x00\x93\x04\x10duckdb_signature\x80\x04")
         for value in reversed(fields):

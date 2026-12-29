@@ -1,0 +1,81 @@
+/// Iceblood storage for a registered RTREE. One immutable tree per file, joined to the
+/// snapshot's live files at scan time. A file not covered yet is scanned in full.
+namespace engine
+
+priv fn spatial_defs(o: ledger.Open) -> Vec<IndexDef> {
+    let out: Vec<IndexDef> = []
+    for f in o.table.fields {
+        if f.typ != .Geometry { continue }
+        let .Some(d) = index_def(o, "rtree", f.id) else { continue }
+        if d.text("name") is .Some(n) { out.push(IndexDef { kind: "rtree", field: f.id, name: n.clone() }) }
+    }
+    out
+}
+
+priv fn spatial_coverage(parts: Vec<scan.IndexPart>) -> Map<str, bool> {
+    let covered: Map<str, bool> = Map.new()
+    for p in parts { for f in p.files { covered.insert(f.path.clone(), true) } }
+    covered
+}
+
+priv fn create_rtree(j: Job, make: sql.CreateIndex, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if make.options.len() > 0 { fail said("Iceblood's packed RTREE does not support ${make.options[0].0}") }
+    let o = open_target(make.table, mut lake, pool)?
+    let .Some(f) = o.table.field(make.column) else { fail said("the table has no column ${make.column}") }
+    if f.typ != .Geometry { fail said("an RTREE needs a GEOMETRY column") }
+    let d = IndexDef { kind: "rtree", field: f.id, name: index_name(make, f) }
+    if has_lookup(o, d.name) || unique_called(o, d.name) || index_keys(o, d.name)?.len() > 0 {
+        if make.absent { return }
+        fail said("the table has an index ${d.name} already")
+    }
+    if index_def(o, "rtree", f.id) is .Some(_) { fail said("column ${f.name} has an RTREE already") }
+    let files = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
+    if files.len() == 0 {
+        evolved(o, .SetProps { items: [def_prop(d)] }, false, mut lake, pool)?
+        return
+    }
+    add_spatial(j, mut o, f, d.name, files, [def_prop(d)], mut lake, pool)?
+}
+
+priv fn more_spatial(j: Job, mut o: ledger.Open, trees: Vec<IndexDef>, files: Vec<tabular.Entry>, mut lake: Lake, pool: objstore.Pool, rebuild: bool = false) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    for d in trees {
+        let .Some(f) = o.table.field_by_id(d.field) else { continue }
+        // A sound directory can still point at damaged leaves. REINDEX
+        // regenerates the entries from physical rows even for covered files.
+        if rebuild {
+            if files.len() > 0 { add_spatial(j, mut o, f, d.name, files, [], mut lake, pool, true)? }
+            continue
+        }
+        let parts = scan.spatial_parts(o.table, d.field, files, pool) catch { e => fail scan_error(e) }
+        let covered = spatial_coverage(parts)
+        let missing: Vec<tabular.Entry> = [e.clone() for e in files if !covered.contains(e.url)]
+        if missing.len() > 0 { add_spatial(j, mut o, f, d.name, missing, [], mut lake, pool)? }
+    }
+}
+
+priv fn add_spatial(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, files: Vec<tabular.Entry>, props: Vec<(str, str)>, mut lake: Lake, pool: objstore.Pool, rebuild: bool = false) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let pieces: Vec<ledger.Piece> = []
+    let budget: u64 = j.limits.memory / 2
+    for file in files {
+        if file.rows > 0xffff_ffff || file.rows > budget / 128 { fail said("RTREE build exceeds the memory or row limit") }
+        let r = scan.run<(), scan.RTreeSink>(files_of(o, [file.clone()]), scan.text_spec(f.name), pool, j.limits.scan, (), scan.rtree_sink()) catch { e => fail scan_error(e) }
+        if r.urls != [file.url.clone()] { fail said("RTREE build read a different file") }
+        let sink: scan.RTreeSink = move r.sink
+        let .Some((body, head)) = sink.pack(file, f.id) else { fail said("RTREE build found invalid geometry or row positions") }
+        if body.len() + head.len() > budget { fail said("RTREE build exceeds the memory limit") }
+        budget -= body.len() + head.len()
+        let blob = puffin.Blob { typ: scan.RTREE_TYPE, fields: [f.id], props: [(vector.HEAD, "${head.len()}"), ("name", name.clone())] }
+        if o.table.snapshot is .Some(s) {
+            blob.snapshot = s.id
+            blob.seq = std.num.max(o.doc.long("last-sequence-number") ?? 0, 0)
+            let key = ledger.fresh_name() catch { e => fail ledger_error(e) }
+            blob.props.push((puffin.ID, move key))
+            if rebuild && pieces.len() == 0 {
+                let old = replaced_parts(o.table, scan.RTREE_TYPE, f.id, name)
+                if old.len() > 0 { blob.props.push((puffin.REPLACES, std.text.join(old, " "))) }
+            }
+        }
+        pieces.push(ledger.Piece { blob: move blob, bytes: [.Held { bytes: move body }, .Held { bytes: move head }] })
+    }
+    let _ = ledger.attach(mut o, move pieces, props, mut lake.rest, pool, ledger.AttachOptions { repair: rebuild, check_indexes: true }) catch { e => fail ledger_error(e) }
+}

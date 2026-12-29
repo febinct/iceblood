@@ -49,7 +49,14 @@ def model_checks(binary, cpp, v1, package):
             (root / "tokenizer.json").write_text("{}")
             (root / "model.safetensors").touch()
             run("select 1", error=f"{key}/model.safetensors")
-            (root / "model.safetensors").write_bytes(b"corrupt")
+            weights = root / "model.safetensors"
+            for invalid in (b"version https://git-lfs.github.com/spec/v1", b"corrupt",
+                            (2**64 - 1).to_bytes(8, "little") + b"{}", (2).to_bytes(8, "little") + b"{}"):
+                weights.write_bytes(invalid)
+                run("select 1", error=f"invalid safetensors header or missing weights in {key}/model.safetensors")
+            # Valid envelope, invalid tokenizer. The worker still has to
+            # contain failures that only the package decoder can detect.
+            weights.write_bytes((2).to_bytes(8, "little") + b"{}x")
         # Malformed nonempty inputs panic in the signed 1.5.6 build.
         # cli() requires a normal error exit, never a signal in Iceblood.
         cli(binary, f"{v1}={package}")("select 1", error="requires worker isolation")
@@ -57,11 +64,23 @@ def model_checks(binary, cpp, v1, package):
     print("ok quackformers offline preflight and worker isolation", flush=True)
 
 
+def catalog_checks(binary, cpp, v1, package):
+    run = cli(binary, f"{cpp}=capi:{v1}={package}")
+    run("select count(*) from semantic_layer._definitions", [(0,)])
+    run("select * from verify_semantic_view_yaml('sales','{}')", error="missing field `dimensions`")
+    for function in ("list_semantic_views", "show_semantic_metrics_all"):
+        run(f"select count(*) from {function}()", error="is not a DuckDB table")
+    print("ok semantic_views catalog, YAML validation and native storage refusal", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iceblood")
     for name in ("cpp", "v1", "python_udf", "libpython", "quackformers"):
         parser.add_argument(name, type=lambda p: Path(p).resolve(strict=True))
+    parser.add_argument("--semantic-views", type=lambda p: Path(p).resolve(strict=True))
     args = parser.parse_args()
     python_checks(args.iceblood, args.cpp, args.v1, args.python_udf, args.libpython)
     model_checks(args.iceblood, args.cpp, args.v1, args.quackformers)
+    if args.semantic_views:
+        catalog_checks(args.iceblood, args.cpp, args.v1, args.semantic_views)

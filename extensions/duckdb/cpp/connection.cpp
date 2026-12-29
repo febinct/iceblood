@@ -1,5 +1,7 @@
 #include "connection.hpp"
 #include "catalog.hpp"
+#include "client_services.hpp"
+#include "statements.hpp"
 #include "context.hpp"
 #include "config_services.hpp"
 #include "constants.hpp"
@@ -89,10 +91,18 @@ using std::string;
 template<class T, bool safe = true, class Allocator = std::allocator<T>>
 struct vector : std::vector<T, Allocator> {};
 using Values = std::vector<ibcpp::Value>;
-using std::unique_ptr;
+template<class T, bool = true> struct shared_ptr { std::shared_ptr<T> value; };
+template<class T, class D = std::default_delete<T>, bool = true> struct unique_ptr { std::unique_ptr<T, D> value; };
+struct ResultFormat;
+using Format = shared_ptr<ResultFormat>;
+using Parsed = unique_ptr<SQLStatement>;
 
-struct DatabaseInstance;
-struct DuckDB { std::shared_ptr<DatabaseInstance> instance; };
+DuckDB::DuckDB(DatabaseInstance &db) : instance(ibcpp::connection_module(&db).catalog, &db) {}
+DuckDB::~DuckDB() = default;
+bool DuckDB::ExtensionIsLoaded(const string &name) { return instance->ExtensionIsLoaded(name); }
+uint64_t DuckDB::NumberOfThreads() { return 1; } // The worker executes one request synchronously.
+uint64_t DuckDB::StandardVectorSize() { return 2048; }
+
 DatabaseInstance &ExtensionLoader::GetDatabaseInstance() const { return *db; }
 
 // Inline unique_ptr, vector and optional_idx accessors use these reporters.
@@ -238,7 +248,7 @@ uint64_t ColumnDataRow::RowIndex() const { return base + row; }
 
 struct ColumnDataRowCollection {
     std::vector<ColumnDataRow> rows;
-    std::vector<unique_ptr<DataChunk>> chunks;
+    std::vector<std::unique_ptr<DataChunk>> chunks;
     std::shared_ptr<void> database;
     std::unordered_map<uint64_t, BufferHandle> handles;
     uint8_t buffer_policy = 2; // DISALLOW_ZERO_COPY
@@ -270,10 +280,10 @@ struct ColumnDataCollection {
     EXPORT ~ColumnDataCollection();
     EXPORT Value GetValue(uint64_t col, uint64_t index) const;
     EXPORT ColumnDataRowCollection GetRows() const;
-    unique_ptr<DataChunk> chunk(uint64_t offset) const {
+    std::unique_ptr<DataChunk> chunk(uint64_t offset) const {
         if (offset >= count) return {};
         auto data = query->chunk(offset, std::min<uint64_t>(count - offset, 2048));
-        return unique_ptr<DataChunk>(static_cast<DataChunk *>(data));
+        return std::unique_ptr<DataChunk>(static_cast<DataChunk *>(data));
     }
 };
 static_assert(sizeof(ColumnDataCollection) == 120 && offsetof(ColumnDataCollection, count) == 40);
@@ -297,24 +307,24 @@ ColumnDataRowCollection ColumnDataCollection::GetRows() const {
 // QueryResult::Collection and TakeCollection cast the last field of the
 // result to this type. Taking it also invokes its virtual destructor inline.
 struct ChunkRetainedCollection {
-    unique_ptr<ColumnDataCollection> data;
+    std::unique_ptr<ColumnDataCollection> data;
     uint64_t offset = 0;
     ChunkRetainedCollection(const string &sql, const Values &args)
         : data(std::make_unique<ColumnDataCollection>(sql, args)) {}
     virtual ~ChunkRetainedCollection() = default;
     EXPORT ColumnDataCollection &Get();
-    EXPORT unique_ptr<ColumnDataCollection> Take();
-    EXPORT unique_ptr<DataChunk> FetchRaw();
+    EXPORT std::unique_ptr<ColumnDataCollection> Take();
+    EXPORT std::unique_ptr<DataChunk> FetchRaw();
 };
 ColumnDataCollection &ChunkRetainedCollection::Get() {
     if (!data) throw std::runtime_error("query result collection already taken");
     return *data;
 }
-unique_ptr<ColumnDataCollection> ChunkRetainedCollection::Take() {
+std::unique_ptr<ColumnDataCollection> ChunkRetainedCollection::Take() {
     Get();
     return std::move(data);
 }
-unique_ptr<DataChunk> ChunkRetainedCollection::FetchRaw() {
+std::unique_ptr<DataChunk> ChunkRetainedCollection::FetchRaw() {
     auto result = Get().chunk(offset);
     if (result) offset += result->DeriveSize();
     return result;
@@ -489,9 +499,9 @@ struct ClientProperties {
 
 struct QueryResult : BaseQueryResult {
     ClientProperties client_properties;
-    unique_ptr<QueryResult> next;
+    std::unique_ptr<QueryResult> next;
     std::shared_ptr<void> context, buffer, format, format_state;
-    unique_ptr<ChunkRetainedCollection> collection;
+    std::unique_ptr<ChunkRetainedCollection> collection;
 
     explicit QueryResult(const string &message) {
         statement = 0;
@@ -517,7 +527,7 @@ struct QueryResult : BaseQueryResult {
     EXPORT void PrepareCollected(const char *expected);
     EXPORT uint64_t RowCount();
     EXPORT const Identifier &ColumnName(uint64_t index) const;
-    EXPORT unique_ptr<DataChunk> FetchRaw();
+    EXPORT std::unique_ptr<DataChunk> FetchRaw();
 };
 static_assert(sizeof(QueryResult) == 464);
 QueryResult::~QueryResult() = default;
@@ -540,42 +550,76 @@ uint64_t QueryResult::RowCount() {
     return collection->Get().count;
 }
 const Identifier &QueryResult::ColumnName(uint64_t index) const { return names.at(index); }
-unique_ptr<DataChunk> QueryResult::FetchRaw() {
+std::unique_ptr<DataChunk> QueryResult::FetchRaw() {
     PrepareCollected("chunk");
     return collection->FetchRaw();
 }
 
 struct PreparedStatement;
+using Result = std::unique_ptr<QueryResult>;
+using Prepared = std::unique_ptr<PreparedStatement>;
+
+// Render the current tree, not SQLStatement::query, which can contain an
+// entire script or the text preceding a package rewrite. The host parser
+// must independently recognize a single statement of the same kind.
+static string render(const Parsed &stmt) {
+    if (!stmt.value) throw std::runtime_error("missing nested SQL statement");
+    return stmt.value->ToString();
+}
+
+static Statement inspect(const string &sql, bool single, const Parsed *stmt) {
+    auto info = extract(sql, single || stmt);
+    if (stmt && info.kind != stmt->value->kind)
+        throw std::runtime_error("rendered SQL statement type mismatch");
+    return info;
+}
+
 struct ClientContext {
-    EXPORT unique_ptr<QueryResult> Query(const string &sql, QueryParameters parameters);
-    EXPORT unique_ptr<QueryResult> Submit(const string &sql, const QueryParameters &parameters);
-    EXPORT unique_ptr<QueryResult> Submit(const string &sql, Arguments &values, QueryParameters parameters);
-    EXPORT unique_ptr<PreparedStatement> Prepare(const string &sql);
+    EXPORT Result Query(const string &sql, QueryParameters parameters);
+    EXPORT Result Query(const string &, Format);
+    EXPORT Result Query(Parsed, Format);
+    EXPORT Result Query(Parsed, const QueryParameters &);
+    EXPORT Result Submit(const string &, Format);
+    EXPORT Result Submit(Parsed, Format);
+    EXPORT Result Submit(Parsed, const QueryParameters &);
+    EXPORT Result Submit(Parsed, Arguments &, QueryParameters);
+    EXPORT Prepared Prepare(Parsed);
+    EXPORT Result Submit(const string &sql, const QueryParameters &parameters);
+    EXPORT Result Submit(const string &sql, Arguments &values, QueryParameters parameters);
+    EXPORT Prepared Prepare(const string &sql);
     EXPORT uint8_t TryGetCurrentSetting(const Identifier &, Value &) const;
     EXPORT uint64_t GetConnectionId() const;
+    EXPORT void RunFunctionInTransaction(const std::function<void()> &, bool);
     EXPORT void *GetLogger() const;
 
     ibcpp::Module &module() const { return ibcpp::connection_module(at<std::shared_ptr<void>>(this, 16).get()); }
-    unique_ptr<QueryResult> run(const string &sql, const QueryParameters &parameters, bool single,
-                                const vector<Value> *values = nullptr, const Statement *prepared = nullptr);
+    Result run(const string &, const QueryParameters &, bool single, const vector<Value> *values = nullptr,
+               const Statement *prepared = nullptr, const Parsed *parsed = nullptr);
+    Prepared prepare(const string &, const Parsed *);
 };
 
 uint64_t ClientContext::GetConnectionId() const { return ibcpp::connection_id(module(), this); }
 void *ClientContext::GetLogger() const { return ibcpp::client_logger(module(), this); }
 
+void ClientContext::RunFunctionInTransaction(const std::function<void()> &callback, bool) {
+    ibcpp::run_catalog_callback(module(), this, callback);
+}
+
 uint8_t ClientContext::TryGetCurrentSetting(const Identifier &key, Value &result) const {
     return ibcpp::lookup_setting(module(), key.name, result, const_cast<ClientContext *>(this));
 }
 
-unique_ptr<QueryResult> ClientContext::run(const string &sql, const QueryParameters &parameters, bool single,
-                                            const vector<Value> *values, const Statement *prepared) {
+Result ClientContext::run(const string &sql, const QueryParameters &parameters, bool single,
+                          const vector<Value> *values, const Statement *prepared, const Parsed *parsed) {
     std::shared_ptr<void> scope;
-    unique_ptr<QueryResult> result;
+    Result result;
     try {
         scope = ibcpp::begin_callback_query(module(), this);
         auto args = arguments(parameters, values);
-        auto info = prepared ? *prepared : extract(sql, single || !args.empty());
-        result = std::make_unique<QueryResult>(sql, info, args);
+        auto rendered = parsed ? render(*parsed) : string{};
+        auto &source = parsed ? rendered : sql;
+        auto info = prepared ? *prepared : inspect(source, single || !args.empty(), parsed);
+        result = std::make_unique<QueryResult>(source, info, args);
     } catch (const std::exception &e) {
         result = std::make_unique<QueryResult>(e.what());
     }
@@ -589,15 +633,38 @@ unique_ptr<QueryResult> ClientContext::run(const string &sql, const QueryParamet
     }
     return result;
 }
-unique_ptr<QueryResult> ClientContext::Query(const string &sql, QueryParameters parameters) {
+Result ClientContext::Query(const string &sql, QueryParameters parameters) {
     return run(sql, parameters, false);
 }
-unique_ptr<QueryResult> ClientContext::Submit(const string &sql, const QueryParameters &parameters) {
+Result ClientContext::Submit(const string &sql, const QueryParameters &parameters) {
     return run(sql, parameters, true);
 }
-unique_ptr<QueryResult> ClientContext::Submit(const string &sql, Arguments &values, QueryParameters parameters) {
+Result ClientContext::Submit(const string &sql, Arguments &values, QueryParameters parameters) {
     parameters.args = &values;
     return run(sql, parameters, true);
+}
+
+Result ClientContext::Query(const string &sql, Format format) {
+    return run(sql, {nullptr, std::move(format.value)}, false);
+}
+Result ClientContext::Query(Parsed stmt, Format format) {
+    return run({}, {nullptr, std::move(format.value)}, true, nullptr, nullptr, &stmt);
+}
+Result ClientContext::Query(Parsed stmt, const QueryParameters &parameters) {
+    return run({}, parameters, true, nullptr, nullptr, &stmt);
+}
+Result ClientContext::Submit(const string &sql, Format format) {
+    return run(sql, {nullptr, std::move(format.value)}, true);
+}
+Result ClientContext::Submit(Parsed stmt, Format format) {
+    return Query(std::move(stmt), std::move(format));
+}
+Result ClientContext::Submit(Parsed stmt, const QueryParameters &parameters) {
+    return Query(std::move(stmt), parameters);
+}
+Result ClientContext::Submit(Parsed stmt, Arguments &values, QueryParameters parameters) {
+    parameters.args = &values;
+    return Query(std::move(stmt), parameters);
 }
 
 // The host describes a query without running it. Rebind on each execution
@@ -631,11 +698,11 @@ struct PreparedStatement {
     EXPORT const std::vector<Identifier> &GetNames() const;
     EXPORT const Named<uint64_t> &GetNamedParameterMap() const;
     EXPORT uint64_t GetParameterCount() const;
-    EXPORT unique_ptr<QueryResult> Execute(vector<Value> &, const QueryParameters &);
-    EXPORT unique_ptr<QueryResult> Execute(Arguments &, const QueryParameters &);
-    EXPORT unique_ptr<QueryResult> Submit(vector<Value> &, const QueryParameters &);
-    EXPORT unique_ptr<QueryResult> Submit(Arguments &, const QueryParameters &);
-    unique_ptr<QueryResult> run(const QueryParameters &, const vector<Value> *values);
+    EXPORT Result Execute(vector<Value> &, const QueryParameters &);
+    EXPORT Result Execute(Arguments &, const QueryParameters &);
+    EXPORT Result Submit(vector<Value> &, const QueryParameters &);
+    EXPORT Result Submit(Arguments &, const QueryParameters &);
+    Result run(const QueryParameters &, const vector<Value> *values);
 };
 static_assert(sizeof(PreparedStatement) == 528);
 PreparedStatement::~PreparedStatement() = default;
@@ -654,13 +721,20 @@ const std::vector<Identifier> &PreparedStatement::GetNames() const { return name
 const Named<uint64_t> &PreparedStatement::GetNamedParameterMap() const { return positions; }
 uint64_t PreparedStatement::GetParameterCount() const { return positions.size(); }
 
-unique_ptr<PreparedStatement> ClientContext::Prepare(const string &sql) {
+Prepared ClientContext::Prepare(const string &sql) {
+    return prepare(sql, nullptr);
+}
+Prepared ClientContext::Prepare(Parsed stmt) {
+    return prepare({}, &stmt);
+}
+Prepared ClientContext::prepare(const string &sql, const Parsed *parsed) {
     auto result = std::make_unique<PreparedStatement>(sql);
     std::shared_ptr<void> scope;
     try {
         scope = ibcpp::begin_callback_query(module(), this);
-        auto info = extract(sql, true);
-        ibcpp::Query description(sql, Values(info.count), true);
+        if (parsed) result->query = render(*parsed);
+        auto info = inspect(result->query, true, parsed);
+        ibcpp::Query description(result->query, Values(info.count), true);
         result->kind = info.kind;
         info.describe(result->properties);
         // The schema was described with NULL placeholders. Only the
@@ -687,23 +761,23 @@ unique_ptr<PreparedStatement> ClientContext::Prepare(const string &sql) {
     return result;
 }
 
-unique_ptr<QueryResult> PreparedStatement::run(const QueryParameters &parameters, const vector<Value> *values) {
+Result PreparedStatement::run(const QueryParameters &parameters, const vector<Value> *values) {
     if (!success) return std::make_unique<QueryResult>(error.message);
     auto client = context.lock();
     if (!client) return std::make_unique<QueryResult>("prepared statement connection was closed");
     Statement info{kind, properties.result_type, properties.parameters, !properties.writes.empty()};
     return static_cast<ClientContext *>(client.get())->run(query, parameters, true, values, &info);
 }
-unique_ptr<QueryResult> PreparedStatement::Execute(vector<Value> &values, const QueryParameters &parameters) {
+Result PreparedStatement::Execute(vector<Value> &values, const QueryParameters &parameters) {
     return run(parameters, &values);
 }
-unique_ptr<QueryResult> PreparedStatement::Execute(Arguments &values, const QueryParameters &parameters) {
+Result PreparedStatement::Execute(Arguments &values, const QueryParameters &parameters) {
     return run({&values, parameters.format}, nullptr);
 }
-unique_ptr<QueryResult> PreparedStatement::Submit(vector<Value> &values, const QueryParameters &parameters) {
+Result PreparedStatement::Submit(vector<Value> &values, const QueryParameters &parameters) {
     return Execute(values, parameters);
 }
-unique_ptr<QueryResult> PreparedStatement::Submit(Arguments &values, const QueryParameters &parameters) {
+Result PreparedStatement::Submit(Arguments &values, const QueryParameters &parameters) {
     return Execute(values, parameters);
 }
 
@@ -719,12 +793,20 @@ struct Connection {
     EXPORT ~Connection();
     EXPORT static Connection CreateInternal(DatabaseInstance &db);
     EXPORT static Connection CreateInternal(ClientContext &client);
-    EXPORT unique_ptr<QueryResult> Query(const string &sql);
-    EXPORT unique_ptr<QueryResult> QueryParamsRecursive(const string &sql, vector<Value> &values);
-    EXPORT unique_ptr<QueryResult> Submit(const string &sql, const QueryParameters &parameters);
-    EXPORT unique_ptr<QueryResult> Submit(const string &sql, Arguments &values, const QueryParameters &parameters);
-    EXPORT unique_ptr<QueryResult> Submit(const string &sql, vector<Value> &values, const QueryParameters &parameters);
-    EXPORT unique_ptr<PreparedStatement> Prepare(const string &sql);
+    EXPORT Result Query(const string &sql);
+    EXPORT Result Query(const string &, Format);
+    EXPORT Result Query(Parsed, Format);
+    EXPORT Result Submit(const string &, Format);
+    EXPORT Result Submit(Parsed, Format);
+    EXPORT Result Submit(Parsed, const QueryParameters &);
+    EXPORT Result Submit(Parsed, Arguments &, const QueryParameters &);
+    EXPORT Result Submit(Parsed, vector<Value> &, const QueryParameters &);
+    EXPORT Prepared Prepare(Parsed);
+    EXPORT Result QueryParamsRecursive(const string &sql, vector<Value> &values);
+    EXPORT Result Submit(const string &sql, const QueryParameters &parameters);
+    EXPORT Result Submit(const string &sql, Arguments &values, const QueryParameters &parameters);
+    EXPORT Result Submit(const string &sql, vector<Value> &values, const QueryParameters &parameters);
+    EXPORT Prepared Prepare(const string &sql);
     EXPORT bool IsAutoCommit();
     EXPORT bool HasActiveTransaction();
 
@@ -756,22 +838,46 @@ Connection Connection::CreateInternal(ClientContext &client) {
     auto db = at<std::shared_ptr<DatabaseInstance>>(&client, 16);
     return Connection(*db, true, &client);
 }
-unique_ptr<QueryResult> Connection::Query(const string &sql) {
-    return client().Query(sql, {});
+Result Connection::Query(const string &sql) {
+    return client().Query(sql, QueryParameters{});
 }
-unique_ptr<QueryResult> Connection::QueryParamsRecursive(const string &sql, vector<Value> &values) {
+Result Connection::Query(const string &sql, Format format) {
+    return client().Query(sql, std::move(format));
+}
+Result Connection::Query(Parsed stmt, Format format) {
+    return client().Query(std::move(stmt), std::move(format));
+}
+Result Connection::Submit(const string &sql, Format format) {
+    return client().Submit(sql, std::move(format));
+}
+Result Connection::Submit(Parsed stmt, Format format) {
+    return client().Submit(std::move(stmt), std::move(format));
+}
+Result Connection::Submit(Parsed stmt, const QueryParameters &parameters) {
+    return client().Submit(std::move(stmt), parameters);
+}
+Result Connection::Submit(Parsed stmt, Arguments &values, const QueryParameters &parameters) {
+    return client().Submit(std::move(stmt), values, parameters);
+}
+Result Connection::Submit(Parsed stmt, vector<Value> &values, const QueryParameters &parameters) {
+    return client().run({}, parameters, true, &values, nullptr, &stmt);
+}
+Prepared Connection::Prepare(Parsed stmt) {
+    return client().Prepare(std::move(stmt));
+}
+Result Connection::QueryParamsRecursive(const string &sql, vector<Value> &values) {
     return client().run(sql, {}, true, &values);
 }
-unique_ptr<QueryResult> Connection::Submit(const string &sql, const QueryParameters &parameters) {
+Result Connection::Submit(const string &sql, const QueryParameters &parameters) {
     return client().Submit(sql, parameters);
 }
-unique_ptr<QueryResult> Connection::Submit(const string &sql, Arguments &values, const QueryParameters &parameters) {
+Result Connection::Submit(const string &sql, Arguments &values, const QueryParameters &parameters) {
     return client().Submit(sql, values, parameters);
 }
-unique_ptr<QueryResult> Connection::Submit(const string &sql, vector<Value> &values, const QueryParameters &parameters) {
+Result Connection::Submit(const string &sql, vector<Value> &values, const QueryParameters &parameters) {
     return client().run(sql, parameters, true, &values);
 }
-unique_ptr<PreparedStatement> Connection::Prepare(const string &sql) {
+Prepared Connection::Prepare(const string &sql) {
     return client().Prepare(sql);
 }
 bool Connection::IsAutoCommit() {

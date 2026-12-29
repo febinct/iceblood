@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "catalog_relations.hpp"
 #include "aggregates.hpp"
 #include "profiling.hpp"
 #include "copy.hpp"
@@ -73,30 +74,32 @@ template<size_t N> struct VTable {
     template<class F> void set(size_t slot, F fn) { methods.at(slot) = reinterpret_cast<Method>(fn); }
 };
 
-// The file buffer service supports uncached reads. There is no storage
-// engine or spilling. The limit is independent of the host query budget.
+// Uncached reads and extension reservations share a non-spilling worker
+// limit independent of the host query budget.
 constexpr uint64_t buffer_limit = uint64_t{1} << 30;
 struct Buffers {
     Method *vptr;
     void *db;
     VTable<45> table{typeid(Buffers)};
     std::weak_ptr<void> self;
-    std::atomic<uint64_t> usage{0};
+    BufferBudget budget{buffer_limit};
     std::shared_ptr<void> pool = make_file_buffer_pool(buffer_limit);
 
     explicit Buffers(void *database) : db(database) {
         vptr = table.methods.data();
         table.methods.fill(+[] { throw std::runtime_error("DuckDB buffer management is unsupported"); });
         table.set(4, +[](Buffers *b, uint8_t tag, uint64_t size, bool disposable) {
-            return allocate_file_buffer(b->self.lock(), tag, size, disposable, buffer_limit, b->usage, b->pool.get());
+            return allocate_file_buffer(b->self.lock(), tag, size, disposable, b->budget, b->pool.get());
         });
         table.set(12, unpin_file_buffer);
-        table.set(13, +[](Buffers *b) { return b->usage.load(); });
+        table.set(13, +[](Buffers *b) { return b->budget.used.load(); });
         table.set(14, +[](Buffers *) { return buffer_limit; }); // GetMaxMemory
         // GetUsedSwap counts only this buffer manager's spill files. File
         // buffers are never evicted to disk and the host owns its spills.
         table.set(15, +[](Buffers *) -> uint64_t { return 0; });
         table.set(23, +[](Buffers *) { return allocator(); });
+        table.set(24, +[](Buffers *b, uint64_t bytes) { b->budget.reserve(b->pool.get(), bytes); });
+        table.set(25, +[](Buffers *b, uint64_t bytes) { b->budget.release(b->pool.get(), bytes); });
         table.set(31, +[](Buffers *) -> const std::string & {
             static const std::string empty;
             return empty;
@@ -390,7 +393,7 @@ bool same_overload(const void *a, const void *b) {
 
 // Scalar, aggregate and window functions share a CatalogSet. Packages use
 // TryGetFunction (a scalar lookup) to inspect other kinds in that set too.
-constexpr uint8_t window_function = 32;
+constexpr uint8_t window_function = layout::window;
 bool same_set(uint8_t a, uint8_t b) {
     auto function = [](uint8_t kind) {
         return kind == layout::scalar || kind == layout::aggregate || kind == window_function;
@@ -559,7 +562,7 @@ struct Schema {
     TypeRegistry<Entry> types;
     // A client sees its own immutable names and column lists. Pointers from
     // a lookup or scan remain valid through the catalog transaction.
-    std::vector<std::shared_ptr<Entry>> relations;
+    std::vector<std::shared_ptr<duckdb::CatalogEntry>> relations;
     bool listed = false;
     void load_relations();
 
@@ -636,7 +639,8 @@ struct Schema {
         if (kind == 8) return self->types.scan(visit);
         if (kind == 1 || kind == 3) {
             self->load_relations();
-            for (auto &relation : self->relations) visit(*relation);
+            // The scan callback accepts the common catalog entry prefix.
+            for (auto &relation : self->relations) visit(at<Entry>(relation.get()));
             return;
         }
         size_t count = self->entries.size();
@@ -938,42 +942,24 @@ static_assert(offsetof(Catalog, fields.current.data.dependencies) == 128 &&
 
 // DuckDB stores user tables and views in a single namespace. A name-only
 // lookup must also work for tables whose column types Iceblood cannot export.
-struct Relation {
-    Entry entry;
-    Catalog *catalog;
-    Schema *schema;
-    std::unordered_set<std::string> dependencies;
+std::string quote_identifier(const std::string &s) {
+    std::string out(1, '"');
+    for (char c : s) {
+        if (!c) throw std::runtime_error("NUL in Iceblood identifier");
+        if (c == '"') out += c;
+        out += c;
+    }
+    return out + '"';
+}
 
-    Relation(Schema &s, uint64_t oid, uint8_t kind, const std::string &name)
-        : entry(oid, kind, name), catalog(static_cast<Catalog *>(s.catalog)), schema(&s) {
-        entry.temporary = s.entry.temporary;
-        entry.internal = false;
-    }
-    static std::string quote(const std::string &s) {
-        std::string out(1, '"');
-        for (char c : s) {
-            if (!c) throw std::runtime_error("NUL in Iceblood identifier");
-            if (c == '"') out += c;
-            out += c;
-        }
-        return out + '"';
-    }
-    std::string describe() const {
-        // Iceblood resolves temporary objects first for a bare table name.
-        auto prefix = entry.temporary ? "" : quote(catalog->attached->entry.name) + "." + quote(schema->entry.name) + ".";
-        return "select * from " + prefix + quote(entry.name) + " limit 0";
-    }
-    template<size_t N> void parents(VTable<N> &vt) {
-        entry.vptr = vt.methods.data();
-        auto parent = +[](Relation *r) { return r->catalog; };
-        auto owner = +[](Relation *r) { return r->schema; };
-        vt.set(11, parent);
-        vt.set(12, parent);
-        vt.set(13, owner);
-        vt.set(14, owner);
-    }
-};
-static_assert(sizeof(Relation) == 328);
+std::string describe(const duckdb::StandardEntry &entry) {
+    // Iceblood resolves temporary objects first for a bare table name.
+    auto &catalog = *static_cast<Catalog *>(entry.catalog);
+    auto &schema = *static_cast<Schema *>(entry.schema);
+    auto prefix = entry.temporary ? "" : quote_identifier(catalog.attached->entry.name) + "." +
+                                         quote_identifier(schema.entry.name) + ".";
+    return "select * from " + prefix + quote_identifier(entry.name) + " limit 0";
+}
 
 struct Column {
     std::string name;
@@ -1004,15 +990,14 @@ struct Columns {
 };
 static_assert(sizeof(Column) == 208 && sizeof(Columns) == 112);
 
-struct Table {
-    Relation relation;
-    std::vector<void *> constraints;
-    std::unique_ptr<Columns> data;
-    VTable<48> methods{typeid(Table)};
+struct Table final : duckdb::TableCatalogEntry {
+    mutable std::unique_ptr<Columns> data;
+    Table(Schema &s, uint64_t oid, const std::string &name)
+        : TableCatalogEntry(oid, 1, name, s.entry.temporary, s.catalog, &s) {}
 
-    const Columns &columns() {
+    const Columns &columns() const {
         if (data) return *data;
-        Query q(relation.describe(), true);
+        Query q(describe(*this), true);
         auto result = std::make_unique<Columns>();
         for (size_t i = 0; i < q.names.size(); ++i) {
             if (!result->indexes.emplace(q.names[i], i).second)
@@ -1023,58 +1008,37 @@ struct Table {
         data = std::move(result);
         return *data;
     }
-    Table(Schema &s, uint64_t oid, const std::string &name) : relation(s, oid, 1, name) {
-        relation.parents(methods);
-        methods.set(17, +[](Table *t, const std::string &name) { return t->columns().indexes.count(name) != 0; });
-        methods.set(18, +[](Table *t, const std::string &name) -> const Column & {
-            auto &list = t->columns();
-            return list.columns.at(list.find(name, false));
-        });
-        methods.set(19, +[](Table *t, uint64_t i) -> const Column & { return t->columns().columns.at(i); });
-        methods.set(20, +[](Table *t) {
-            std::vector<LogicalType> types;
-            for (auto &col : t->columns().columns) types.push_back(col.type);
-            return types;
-        });
-        methods.set(21, +[](Table *t) -> const Columns & { return t->columns(); });
-        methods.set(25, +[](Table *t, std::string &name, bool optional) {
-            auto &list = t->columns();
-            auto index = list.find(name, optional);
-            if (index != UINT64_MAX) name = list.columns.at(index).name;
-            return index;
-        });
-        methods.set(28, +[](Table *) { return false; }); // IsDuckTable
-        methods.set(29, +[](Table *) -> void * { return nullptr; });
+    bool ColumnExists(const std::string &name) const override { return columns().indexes.count(name) != 0; }
+    const void *GetColumn(const std::string &name) const override {
+        auto &list = columns();
+        return &list.columns.at(list.find(name, false));
+    }
+    const void *GetColumn(uint64_t i) const override { return &columns().columns.at(i); }
+    std::vector<LogicalType> GetTypes() const override {
+        std::vector<LogicalType> types;
+        for (auto &col : columns().columns) types.push_back(col.type);
+        return types;
+    }
+    const void *GetColumns() const override { return &columns(); }
+    uint64_t GetColumnIndex(std::string &name, bool optional) const override {
+        auto &list = columns();
+        auto index = list.find(name, optional);
+        if (index != UINT64_MAX) name = list.columns.at(index).name;
+        return index;
     }
 };
 
-struct View {
-    struct Info {
-        std::vector<LogicalType> types;
-        std::vector<std::string> names;
-    };
-    Relation relation;
-    void *query = nullptr;
-    std::string sql;
-    std::vector<std::string> aliases;
-    uint8_t security = 0;
-    std::mutex lock;
-    std::shared_ptr<Info> data;
-    int state = 2;
-    uint64_t thread = 0;
-    Names<Value> comments;
-    VTable<20> methods{typeid(View)};
-
-    View(Schema &s, uint64_t oid, const std::string &name) : relation(s, oid, 3, name) {
-        relation.parents(methods);
-        methods.set(16, +[](View *v) {
-            if (!v->data) {
-                Query q(v->relation.describe(), true);
-                v->data = std::make_shared<Info>(Info{q.types, q.names});
-                v->state = 0;
-            }
-            return v->data;
-        });
+struct View final : duckdb::ViewCatalogEntry {
+    View(Schema &s, uint64_t oid, const std::string &name)
+        : ViewCatalogEntry(oid, 3, name, s.entry.temporary, s.catalog, &s) {}
+    std::shared_ptr<Info> GetColumnInfo() const override {
+        std::lock_guard<std::mutex> guard(lock);
+        if (!data) {
+            Query q(describe(*this), true);
+            data = std::make_shared<Info>(Info{q.types, q.names});
+            state = 0;
+        }
+        return data;
     }
 };
 
@@ -1108,19 +1072,14 @@ void Schema::load_relations() {
     auto &owner = *static_cast<Catalog *>(catalog);
     if (listed || !owner.live) return;
     Query rows("select table_catalog, table_schema, table_name, table_type from information_schema.tables", true);
-    std::vector<std::shared_ptr<Entry>> result;
+    std::vector<std::shared_ptr<duckdb::CatalogEntry>> result;
     for (uint64_t i = 0; i < rows.count(); ++i) {
         if (!same_name(rows.value(0, i).bytes(), owner.attached->entry.name) ||
             !same_name(rows.value(1, i).bytes(), entry.name)) continue;
         auto name = rows.value(2, i).bytes();
         auto oid = i + 1;
-        if (rows.value(3, i).bytes() == "VIEW") {
-            auto view = std::make_shared<View>(*this, oid, name);
-            result.emplace_back(view, &view->relation.entry);
-        } else {
-            auto table = std::make_shared<Table>(*this, oid, name);
-            result.emplace_back(table, &table->relation.entry);
-        }
+        if (rows.value(3, i).bytes() == "VIEW") result.push_back(std::make_shared<View>(*this, oid, name));
+        else result.push_back(std::make_shared<Table>(*this, oid, name));
     }
     relations.swap(result);
     listed = true;
@@ -1326,8 +1285,6 @@ void publish_functions(Module &module, Catalog &catalog) {
             const auto &name = entry.name;
             if (name.find('.') != std::string::npos)
                 return module.skip(name, "unsupported function name");
-            if (entry.kind == window_function)
-                return module.skip(name, "window callbacks are unavailable in Iceblood SQL");
             if (&schema != &catalog.schema) {
                 publish(module, entry.kind, schema.entry.name + "." + name, overloads, schema.owners[&entry]);
                 for (auto *candidate : path) {

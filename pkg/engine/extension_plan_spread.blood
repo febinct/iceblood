@@ -1,0 +1,75 @@
+/// A dependent table range is a scalar range followed by UNNEST. Its
+/// arguments bind to the input row, unlike an independent range scan.
+namespace engine
+
+priv fn planning_const_series(p: Plan) -> bool {
+    let .Unnest { lists, ids, place: false, .. } = p else { return false }
+    if lists.len() != 1 || ids.len() != 1 { return false }
+    let x: view exec.Ex = lists[0]
+    x.op == .Call(.Word(.Series)) && x.args.len() == 4 && x.args.all(|a: exec.Ex| -> bool { a.op == .Const })
+}
+
+priv fn planning_range(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type, depth: u64) -> Option<str> {
+    if x.args.len() != 4 || x.args[3].op != .Const { return .None }
+    let name: str = if x.args[3].v == exec.SERIES_WITH_END { "generate_series" } else { "range" }
+    let args = [x.args[i].clone() for i in 0..3]
+    if planning_range_value(s, name, t, [.Int, .Int, .Int], move args)? != x { return .None }
+    let parts: Vec<str> = ["f${objstore.hex(std.bytes.of_str(name))}", "3"]
+    for i in 0..3 {
+        parts.push("2")
+        parts.push(planning_expr(s, ids, x.args[i], .Int, depth + 1)?)
+    }
+    .Some(std.text.join(parts, ","))
+}
+
+priv fn planning_range_value(s: Statement, name: str, t: exec.Type, types: Vec<exec.Type>, move args: Vec<exec.Ex>) -> Option<exec.Ex> {
+    if types != [exec.Type.Int, .Int, .Int] || args.len() != 3 { return .None }
+    let (kind, items) = planning_pack(s, t, 1)?
+    if kind != "list_value" || items != [exec.Type.Int] { return .None }
+    args.push(exec.Ex.int(if name == "generate_series" { exec.SERIES_WITH_END } else { 0 }))
+    .Some(exec.Ex { op: .Call(.Word(.Series)), typ: t, args: move args })
+}
+
+priv fn planning_spread(s: Statement, p: Plan, all: Vec<exec.Ex>, mut w: PlanningText, depth: u64) -> Option<Plan> {
+    if planning_const_series(p) { return planning_series(s, p, all, mut w, depth) }
+    let .Unnest { input, lists, place: false, keep: false, .. } = p else { return .None }
+    let at = depth
+    if all.len() > 0 {
+        if !planning_fixed(mut w, "?${all.len()}") { return .None }
+        at += 1
+    }
+    if !planning_fixed(mut w, "N${lists.len()}") { return .None }
+    if w.collect { w.spreads.push(.Some(p.clone())) }
+    let child = planning_tree(s, input, mut w, at + 1)?
+    let spread = planning_lists(s, p, move child, mut w)?
+    if all.len() == 0 { return .Some(move spread) }
+    let predicates = planning_predicates(s, spread.outputs(), all, mut w)?
+    .Some(.Filter { input: move spread, all: move predicates })
+}
+
+priv fn planning_lists(s: Statement, p: Plan, move child: Plan, mut w: PlanningText) -> Option<Plan> {
+    let .Unnest { lists, ids, place: false, keep: false, .. } = p else { return .None }
+    let inputs = child.outputs()
+    if ids.len() == 0 || ids.len() != lists.len() || ids.len() + inputs.len() > 4096 { return .None }
+    let made: Vec<exec.Ex> = []
+    for i in 0..ids.len() {
+        let list = lists[i].typ
+        let element = planning_column(s, ids[i])?
+        let (kind, items) = planning_pack(s, list, 1)?
+        if kind != "list_value" || items != [element] || inputs.contains(ids[i]) { return .None }
+        let prefix = "${planning_tag(element)?}:${planning_tag(list)?}:"
+        made.push(planning_field(s, inputs, lists[i], list, prefix, mut w)?)
+    }
+    .Some(.Unnest { input: move child, lists: move made, ids: ids.clone(), place: false, keep: false })
+}
+
+priv fn planning_new_spread(s: Statement, line: str, move child: Plan, mut w: PlanningText) -> Option<Plan> {
+    let fields = line.split(":")
+    if fields.len() != 2 { return .None }
+    let k = planning_index(fields[1])?
+    if k >= w.spreads.len() { return .None }
+    let original = std.mem.replace<Option<Plan>>(mut w.spreads[k], .None)?
+    let .Unnest { lists, .. } = original else { return .None }
+    if line != "N${lists.len()}:$k" { return .None }
+    planning_lists(s, original, move child, mut w)
+}

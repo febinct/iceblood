@@ -84,17 +84,38 @@ struct Node {
     Types types;
     uint64_t cardinality = 0;
     bool estimated = false;
-    uint64_t table;
-    explicit Node(uint8_t kind, uint64_t table = 0) : kind(kind), table(table) {}
+    explicit Node(uint8_t kind) : kind(kind) {}
 };
 struct Values : Node {
+    uint64_t table = 4;
     Types inputs = {&bigint};
     std::vector<Expressions> rows;
-    Values() : Node(28, 4) { children.push_back(std::make_unique<Node>(29)); }
+    Values() : Node(28) { children.push_back(std::make_unique<Node>(29)); }
     explicit Values(int n) : Values() {
         for (int i : {n, n + 5}) rows.emplace_back().push_back(std::make_unique<Constant>(i));
     }
 };
+struct Ordered : Node {
+    struct Key {
+        uint8_t direction = 3, nulls = 3;
+        std::unique_ptr<Column> column = std::make_unique<Column>();
+        std::unique_ptr<Expression> stats;
+    };
+    std::vector<Key> keys;
+    std::vector<uint64_t> projection;
+    Ordered() : Node(7), keys(1) { children.push_back(std::make_unique<Values>(42)); }
+};
+struct Limited : Node {
+    struct Limit {
+        uint8_t kind = 1;
+        uint64_t count = 1;
+        double percentage = -1;
+        std::unique_ptr<Expression> expression;
+    } take, skip;
+    std::optional<uint64_t> unpruned;
+    Limited() : Node(6) {}
+};
+static_assert(sizeof(Ordered) == 152 && sizeof(Limited) == 184);
 struct Bound {
     std::unique_ptr<Node> plan;
     Types types;
@@ -180,6 +201,13 @@ Bound provide(void *client, void *binder, int *info, duckdb::SQLStatement &stmt)
         for (bool null : {false, true}) rows->rows.emplace_back().push_back(fraction(null));
         result.plan = std::move(rows);
         return result;
+    } else if (sql == "emit_op sorted" || sql == "emit_op bad_key" || sql == "emit_op bad_limit") {
+        auto order = std::make_unique<Ordered>();
+        if (sql == "emit_op bad_key") ++order->keys.front().column->column;
+        auto limit = std::make_unique<Limited>();
+        if (sql == "emit_op bad_limit") limit->take.kind = 2;
+        limit->children.push_back(std::move(order));
+        result.plan = std::move(limit);
     } else if (sql == "emit_op rows") {
         result.plan = std::make_unique<Values>(*info);
     } else if (sql == "emit_op project" || sql == "emit_op invalid") {
@@ -263,7 +291,7 @@ struct TapOperator {
     void *arena = nullptr;
     struct Link { void *next = nullptr, *input = nullptr; } *first, *last;
     uint64_t count = 1;
-    uint8_t type = 0;
+    uint8_t type = 80; // EXTENSION
     Types types;
     Link link;
     std::string mode;
@@ -278,13 +306,23 @@ struct TapOperator {
         });
         vtable[10] = reinterpret_cast<Method>(+[](TapOperator *, void *) { return std::make_unique<TapState>(); });
         vtable[12] = reinterpret_cast<Method>(execute);
-        for (auto slot : {19, 20, 27, 44})
+        vtable[13] = reinterpret_cast<Method>(flush);
+        vtable[19] = reinterpret_cast<Method>(+[](TapOperator *self) { return self->mode == "op_flush"; });
+        for (auto slot : {20, 27, 44})
             vtable[slot] = reinterpret_cast<Method>(+[](TapOperator *) { return false; });
         vtable[21] = reinterpret_cast<Method>(+[](TapOperator *) -> uint8_t { return 1; });
     }
 
+    static uint8_t flush(TapOperator *, void **, Chunk &out, TapState &global, TapState &state) {
+        out.count = 1;
+        auto &buffer = out.columns.at(0).buffer;
+        buffer->set_size(1);
+        *static_cast<int64_t *>(buffer->data()) = state.rows + global.chunks;
+        return global.chunks++ == 0 ? 0 : 1;
+    }
+
     static uint8_t execute(TapOperator *self, void **context, Chunk &in, Chunk &out, TapState &, TapState &state) {
-        if (!context[0] || !context[1] || in.columns.size() != 1 || !in.count || !*in.count)
+        if (!context[0] || !context[1] || in.columns.empty() || !in.count || !*in.count)
             throw std::runtime_error("tap received invalid input");
         if (self->mode == "tap_child") throw std::runtime_error("tap saw child of " + std::to_string(*in.count) + " rows");
         if (self->mode == "tap_many") {
@@ -295,7 +333,22 @@ struct TapOperator {
         }
         state.rows += *in.count;
         ++state.chunks;
+        if (self->mode == "op_flush") return 0;
+        if (self->mode == "op_blocked") return 3;
+        if (self->mode == "op_end") return 2;
         out = in;
+        if (self->mode == "op_invalid") out.columns.clear();
+        if (self->mode == "op_drop") out.count = 0;
+        if (self->mode == "op_first") out.count = 1;
+        if (self->mode == "op_add" || self->mode == "op_twice") {
+            auto *values = static_cast<int64_t *>(out.columns.front().buffer->data());
+            for (size_t i = 0; i < *in.count; ++i) ++values[i];
+            if (self->mode == "op_twice" && state.chunks % 2) return 1;
+        }
+        if (self->mode == "op_double") {
+            auto *values = static_cast<int64_t *>(out.columns.front().buffer->data());
+            for (size_t i = 0; i < *in.count; ++i) values[i] *= 2;
+        }
         if (self->mode == "tap_drop") out.count = 0;
         if (self->mode == "tap_change") ++*static_cast<int64_t *>(out.columns.front().buffer->data());
         return 0;
@@ -336,13 +389,27 @@ struct LogicalTap : Node {
         reinterpret_cast<std::vector<void *> *>(plan + 72)->push_back(&op);
         return &op;
     }
-    virtual const std::string *identity() const noexcept { return op.mode == "tap_opaque" ? nullptr : &op.mode; }
+    virtual const std::string *identity() const noexcept {
+        static const std::string observer = "duckdb_query_flow.tap";
+        if (op.mode == "tap_opaque") return nullptr;
+        return op.mode.find("tap_") == 0 ? &observer : &op.mode;
+    }
 };
 
 void tap(void *, std::unique_ptr<Node> &plan) {
     if (plan->kind != 1 || plan->expressions.empty()) return;
     auto name = plan->expressions.front()->alias;
-    if (name.find("tap_") != 0) return;
+    if (name.find("tap_") != 0 && name.find("op_") != 0) return;
+    if (name == "op_chain") {
+        plan = std::make_unique<LogicalTap>(std::move(plan), "op_add");
+        plan = std::make_unique<LogicalTap>(std::move(plan), "op_double");
+        return;
+    }
+    if (name == "op_input") {
+        auto &input = plan->children.at(0);
+        input = std::make_unique<LogicalTap>(std::move(input), "op_add");
+        return;
+    }
     if (name == "tap_many") {
         auto *scan = plan->children.at(0).get();
         if (scan->kind != 25) throw std::runtime_error("expected a logical range scan");

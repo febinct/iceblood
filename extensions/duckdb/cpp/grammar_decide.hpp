@@ -12,13 +12,16 @@ struct Decide {
         return true;
     }
 
+    Text template_sql(size_t start, size_t end);
+    Reply query();
+
     Text source(bool table_only = false) {
         if (!table_only && in.type(pos) == 2) return in.tokens[pos++].text;
         if (!table_only && take("(")) {
             auto start = pos;
             pos = in.mate[pos - 1] + 1;
             if (!in.query(start)) return {};
-            return literal(in.join(start, pos - 1));
+            return template_sql(start, pos - 1);
         }
         auto start = pos;
         pos = in.path(pos);
@@ -27,7 +30,8 @@ struct Decide {
     }
 
     bool options(Text &args, bool rule = false) {
-        if (rule ? in.key(pos) != "(" : !take("with")) return true;
+        if (rule && in.key(pos) != "(") return true;
+        if (!rule && (in.key(pos + 1) != "(" || !take("with"))) return true;
         if (!take("(")) return false;
         auto end = in.mate[pos - 1];
         if (pos == end) return false;
@@ -64,7 +68,9 @@ struct Decide {
                     if (take("on")) {
                         if (!take("(") || in.mate[pos - 1] == pos) return false;
                         auto close = in.mate[pos - 1];
-                        args += literal(in.join(pos, close));
+                        auto expr = template_sql(pos, close);
+                        if (expr.empty()) return false;
+                        args += expr;
                         pos = close + 1;
                     } else args += "''";
                 }
@@ -80,7 +86,7 @@ struct Decide {
     }
 
     Reply statement() {
-        if (in.key(0) != "decide") return {};
+        if (in.key(0) != "decide") return query();
         bool check = take("check");
         bool summary = check && take("summary");
         bool map = !check && take("map");
@@ -128,7 +134,9 @@ struct Decide {
                     args += ", combine := " + query;
                 }
             } else if (in.query(pos)) {
-                args += ", template := " + literal(in.join(pos, in.end));
+                auto text = template_sql(pos, in.end);
+                if (text.empty()) return {};
+                args += ", template := " + text;
                 pos = in.end;
             }
         }
@@ -138,3 +146,26 @@ struct Decide {
         return query;
     }
 };
+
+#include "grammar_slots.hpp"
+
+inline Text Decide::template_sql(size_t start, size_t end) {
+    try {
+        return literal(DecideTemplate{in}.expand(start, end));
+    } catch (const DecideTemplate::Invalid &) {
+        return {};
+    }
+}
+
+inline Reply Decide::query() {
+    if (!in.query(0)) return {};
+    DecideTemplate compiler{in};
+    try {
+        auto sql = compiler.expand(0, in.end);
+        if (compiler.has_inline) return "SELECT * FROM anofox_decide_compile_query(" + literal(sql) + ")";
+        if (compiler.changed) return sql;
+    } catch (const DecideTemplate::Invalid &) {
+        return {};
+    }
+    return {};
+}

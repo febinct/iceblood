@@ -25,6 +25,9 @@ def checks(run):
         raise AssertionError(result.stdout)
     run("emit_op rows", [(42,), (47,)])
     run("emit_op project", [(42,), (47,)])
+    run("emit_op sorted", [(42,)])
+    run("emit_op bad_key", error="unsupported C++ operator extension plan")
+    run("emit_op bad_limit", error="unsupported C++ operator extension plan")
     run("emit_op invalid", error="unsupported C++ operator extension plan")
     run("emit_op write", error="unsupported C++ operator extension plan")
     run("emit_op reject", error="operator rejected input")
@@ -54,6 +57,18 @@ def physical_checks(run):
     run("select 42::bigint as tap_change", error="tap changed a column value")
     run("select 42 as tap_drop", error="tap changed cardinality")
     run("select 42 as tap_opaque", error="unsupported C++ physical operator")
+    run("select 41::bigint as op_add", [(42,)])
+    run("select 20::bigint as op_chain", [(42,)])
+    run("select i * 3 as op_input from range(3) r(i)", [(3,), (6,), (9,)])
+    run("select i + 1 as op_first from range(3001) r(i)", [(1,), (2049,)])
+    run("select i + 1 as op_twice from range(3) r(i)", [(2,), (3,), (4,), (3,), (4,), (5,)])
+    run("select i + 1 as op_flush from range(3001) r(i)", [(3001,), (3002,)])
+    run("select 42 as op_drop", [])
+    run("select 42 as op_end", [])
+    run("select 'a' as op_copy, null::bigint as nil, 18446744073709551616::hugeint as wide",
+        [("a", None, 18446744073709551616)])
+    run("select 42 as op_invalid", error="changed output column count")
+    run("select 42 as op_blocked", error="unsupported C++ physical operator")
 
 
 def prepare_checks(binary, bridge, operator, planning):

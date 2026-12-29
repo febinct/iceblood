@@ -37,6 +37,17 @@ def checks(binary, bridge, library):
         "select cpp_macro('() AS (5)') as id", "rollback", "select loaded_macro() as id",
     ], [(3,)], error="catalog is read-only")
 
+    # The rewritten tree must render to just one statement of its declared
+    # kind. Neither a batch nor a mislabeled write can mutate the session.
+    script(binary, plugin, [
+        "create temp table parsed_items as select 37::bigint as id",
+        "select cpp_parsed('select id from parsed_items') as id",
+        "select cpp_parsed('delete from parsed_items returning id') as id",
+        "select id from parsed_items",
+    ], [(37,), (37,)], error="rendered SQL statement type mismatch")
+    run("select cpp_parsed('select 1; select 2')", error="expected exactly one SQL statement")
+    run("select cpp_parsed('select nonexistent_id')", error="there is no column nonexistent_id")
+
     # The fixture prepares once and executes twice. Binding (including NULL
     # and embedded NUL bytes) must work for reads and for writes, and neither
     # describe nor the rejected calls may execute the insert.

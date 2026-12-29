@@ -1,11 +1,13 @@
-/// A physical tap observes exactly one edge of an optimized query. A path
-/// starts at the root, with one child ordinal appended per logical input.
+/// A path starts at the root, with one child ordinal per logical input.
+/// Stages sharing an edge are listed in execution order, child first.
+/// An observer verifies its input in the worker. A transform returns rows.
 namespace engine
 
 priv struct PhysicalEdges {
     priv hook: extension.Function,
     priv generation: u64,
     priv paths: Vec<str>,
+    priv transforms: Vec<bool>,
 }
 
 priv fn take_physical_operator(mut s: Statement, f: extension.Function, reply: str) -> str fails { exec.Error } {
@@ -15,12 +17,16 @@ priv fn take_physical_operator(mut s: Statement, f: extension.Function, reply: s
     if fields.len() < 2 || fields.len() > 4097 { fail bad_planning_reply() }
     let generation = std.text.parse_u64(fields[0]) catch { _ => fail bad_planning_reply() }
     let paths: Vec<str> = []
-    for path in fields[1..] {
-        if !path.starts_with("r") || path.len() > 129 || paths.contains(path) { fail bad_planning_reply() }
+    let transforms: Vec<bool> = []
+    for field in fields[1..] {
+        let transform = field.starts_with("+")
+        let path = if transform { field[1..].clone() } else { field.clone() }
+        if !path.starts_with("r") || path.len() > 129 { fail bad_planning_reply() }
         for i in 1..path.len() { if path.byte(i) != '0' && path.byte(i) != '1' { fail bad_planning_reply() } }
-        paths.push(path.clone())
+        paths.push(move path)
+        transforms.push(transform)
     }
-    s.physical.push(PhysicalEdges { hook: f.clone(), generation, paths: move paths })
+    s.physical.push(PhysicalEdges { hook: f.clone(), generation, paths: move paths, transforms: move transforms })
     reply[end + 1..].clone()
 }
 
@@ -45,6 +51,7 @@ priv fn tap_batch(s: Statement, ctx: exec.Context, t: u64, ids: Vec<u64>, start:
     let bytes: u64 = 0
     for id in ids {
         let tag = planning_tag(s.planning_types[id]) ?? fail bad_planning_reply()
+        if tag >= extension.NESTED { fail bad_planning_reply() }
         fields.push("$tag")
         let c: view exec.Col = ctx.stored(t, id)
         for row in start..start + count {
@@ -60,7 +67,11 @@ priv fn tap_batch(s: Statement, ctx: exec.Context, t: u64, ids: Vec<u64>, start:
 
 priv fn tap_at(edges: Vec<PhysicalEdges>, path: str, payload: str) fails { exec.Error } {
     for edge in edges {
-        if edge.paths.contains(path) { send_edge(edge, path, payload)? }
+        for i in 0..edge.paths.len() {
+            if edge.paths[i] != path { continue }
+            if edge.transforms[i] { fail wrong("cannot transform the implicit dummy scan") }
+            send_edge(edge, "$i", payload)?
+        }
     }
 }
 
@@ -89,17 +100,19 @@ priv fn tap_tree(s: Statement, mut r: Runner, p: Plan, path: str, pool: objstore
     let node: Plan = if !below && !(p is .Join { .. }) { p.clone() } else {
         match p {
             .Region { inner } => return tap_tree(s, mut r, tap_region(inner)?, path, pool)?,
-            .Filter { input, all } if input is .Unnest { input: child, keep: false, .. } && !(child is .One) =>
+            .Filter { input, all } if input is .Unnest { input: child, keep: false, .. } && !(child is .One) && planning_const_series(input) =>
                 return tap_tree(s, mut r, tap_series(input, all)?, path, pool)?,
-            .Unnest { input, .. } if !(input is .One) =>
+            .Unnest { input, .. } if !(input is .One) && planning_const_series(p) =>
                 return tap_tree(s, mut r, tap_series(p, [])?, path, pool)?,
-            .Shared { query, from, .. } if from != s.shared[query].outputs() => {
+            .Shared { query, ids, from } if from != s.shared[query].outputs() => {
                 let t = r.made[query] ?? fail bad_planning_reply()
                 let read = Plan.Stored { table: t, ids: s.shared[query].outputs() }
-                let _ = tap_result(s, mut r, move read, "${path}0", pool)?
-                p.clone()
+                let .Stored { table, .. } = tap_result(s, mut r, move read, "${path}0", pool)? else { fail bad_planning_reply() }
+                if from.len() != ids.len() { fail bad_planning_reply() }
+                .Stored { table: r.ctx.rename(table, from, ids), ids: ids.clone() }
             }
-            .Project { input, .. } | .Filter { input, .. } | .Aggregate { input, .. } | .Window { input, .. } =>
+            .Project { input, .. } | .Filter { input, .. } | .Aggregate { input, .. } | .Window { input, .. } |
+            .Unnest { input, .. } =>
                 p.over([tap_tree(s, mut r, input, "${path}0", pool)?]),
             .Join { left, right, .. } | .Set { left, right, .. } => {
                 let a = tap_tree(s, mut r, left, "${path}0", pool)?
@@ -145,16 +158,106 @@ priv fn tap_result(s: Statement, mut r: Runner, move node: Plan, path: str, pool
     let pipe = lower(mut r, node, [], pool)?
     let t = store(mut r, pipe, ids, pool)?
     if r.ctx.on_disk(t) { fail wrong("physical tap input exceeds the in-memory execution budget") }
+    for edge in s.physical {
+        for i in 0..edge.paths.len() {
+            if edge.paths[i] == path { t = run_stage(s, mut r.ctx, edge, i, t, ids, pool)? }
+        }
+    }
+    .Stored { table: t, ids: move ids }
+}
+
+priv struct PhysicalOutput {
+    priv cols: Vec<exec.Col>,
+    priv words: Vec<parquet.StrTable>,
+    priv rows: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+priv fn physical_column(mut c: exec.Col, mut words: parquet.StrTable, typ: exec.Type, values: [str]) fails { exec.Error } {
+    let tag = planning_tag(typ) ?? fail bad_planning_reply()
+    if tag >= extension.NESTED { fail bad_planning_reply() }
+    for raw in values {
+        if raw == "n" {
+            c.add_one(.None)
+            if c.high.len() > 0 { c.high.push(0) }
+        } else if extension.string_slot(tag) {
+            if !raw.starts_with("x") || raw.len() > 16 * 1024 * 1024 + 1 { fail bad_planning_reply() }
+            let bytes = planning_bytes(raw[1..])?
+            if tag == 20 && bytes.len() != 16 || tag == 4 && !std.bytes.is_valid_utf8(bytes) { fail bad_planning_reply() }
+            c.add_one(.Some(words.intern(bytes).to_i64()))
+        } else {
+            let x = planning_constant(tag, typ, raw)?
+            let v = x.value()
+            c.add_one(.Some(v.lo.to_i64()))
+            if c.high.len() > 0 { c.high.push(v.hi) } else if v.narrow() is .None {
+                let row = c.vals.len() - 1
+                c.put(row, v)
+            }
+        }
+    }
+}
+
+/// The status precedes the row count and the column-major typed slots.
+/// A final flush has no input and may itself return multiple chunks.
+priv fn physical_output(s: Statement, ctx: exec.Context, mut out: PhysicalOutput, ids: Vec<u64>, data: str) -> str fails { exec.Error } {
+    if data.len() > 32 * 1024 * 1024 { fail bad_planning_reply() }
+    let fields = data.split("\n")
+    if fields.len() < 2 || !(fields[0] is "next" | "more" | "end") { fail bad_planning_reply() }
+    let n = planning_unsigned(fields[1])?
+    if n > 2048 || n * ids.len() > 65536 || fields.len() != 2 + n * ids.len() { fail bad_planning_reply() }
+    out.bytes += data.len() + n * (1 + 17 * ids.len())
+    if ctx.is_limited(out.bytes.to_f64()) { fail wrong("physical operator output exceeds the in-memory execution budget") }
+    let at: u64 = 2
+    for i in 0..ids.len() {
+        physical_column(mut out.cols[i], mut out.words[i], s.planning_types[ids[i]], fields[at..at + n])?
+        at += n
+    }
+    out.rows += n
+    fields[0].clone()
+}
+
+priv fn run_stage(s: Statement, mut ctx: exec.Context, edge: PhysicalEdges, i: u64, t: u64, ids: Vec<u64>, pool: objstore.Pool) -> u64
+    needs { objstore.Host } fails { exec.Error }
+{
+    let out = PhysicalOutput { cols: [], words: [] }
+    if edge.transforms[i] {
+        for id in ids {
+            out.cols.push(exec.Col.new(s.planning_types[id].kept(), 0))
+            out.words.push(parquet.StrTable.new())
+        }
+    }
     let start: u64 = 0
-    while start < r.ctx.rows(t) {
-        if pool.stopped() { fail .Scan { error: .Cancelled } }
-        let count = std.num.min(r.ctx.rows(t) - start, std.num.min(2048, 65536 / std.num.max(1, ids.len())))
-        let data = tap_batch(s, r.ctx, t, ids, start, count)?
-        tap_at(s.physical, path, data)?
+    loop {
+        let count = std.num.min(ctx.rows(t) - start, std.num.min(2048, 65536 / std.num.max(1, ids.len())))
+        let data = if count == 0 { "" } else { tap_batch(s, ctx, t, ids, start, count)? }
+        let stage = "$i"
+        let again: u64 = 0
+        loop {
+            if pool.stopped() { fail .Scan { error: .Cancelled } }
+            if !edge.transforms[i] {
+                send_edge(edge, stage, data)?
+                if count == 0 { return t }
+                break
+            }
+            let reply = call_extension_hook(edge.hook, "physical", "${edge.generation}:$stage", data)? ?? fail bad_planning_reply()
+            let status = physical_output(s, ctx, mut out, ids, reply)?
+            if status == "end" {
+                for k in 0..ids.len() {
+                    if out.words[k].len() != 0 { out.cols[k].dict = ctx.add_dict(std.mem.replace(mut out.words[k], parquet.StrTable.new())) }
+                }
+                if out.cols.len() != ids.len() { fail bad_planning_reply() }
+                return ctx.add(exec.Rows.of(out.rows, move out.cols), ids)
+            }
+            if status == "next" {
+                if count == 0 { fail bad_planning_reply() }
+                break
+            }
+            again += 1
+            if again >= 65536 { fail wrong("physical operator exceeded the output chunk limit") }
+            data = if count == 0 { "" } else { "more" }
+        }
         start += count
     }
-    tap_at(s.physical, path, "")?
-    .Stored { table: t, ids: move ids }
 }
 
 /// The planner exposes a constant series on the right of a join as a

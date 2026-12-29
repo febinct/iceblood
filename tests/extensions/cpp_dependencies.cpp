@@ -4,9 +4,16 @@
 #include "cpp_hooks.hpp"
 #include "../../include/iceblood_duckdb.h"
 #include <array>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <unordered_map>
+
+namespace duckdb {
+struct ClientContext {
+    void RunFunctionInTransaction(const std::function<void()> &, bool);
+};
+}
 
 namespace {
 constexpr bool legacy = IB_DUCKDB_PATCH == 0;
@@ -54,6 +61,15 @@ std::string guarded_query(duckdb::DatabaseInstance &db, duckdb::Connection &conn
     auto guard = connection_guard(db);
     auto &client = *connection.context;
     guard->OnConnectionOpened(client);
+    // The C function registration path enters a transaction before it
+    // touches the system catalog. It must not bypass the private guard.
+    bool entered = false;
+    try {
+        client.RunFunctionInTransaction([&] { entered = true; }, false);
+        throw std::runtime_error("unguarded private registration");
+    } catch (const std::runtime_error &e) {
+        if (entered || std::string(e.what()) != private_error) throw;
+    }
     auto result = connection.Query("select 1");
     guard->OnConnectionClosed(client);
     if (!result || !result->HasError() || result->RowCount() || result->GetError() != private_error)

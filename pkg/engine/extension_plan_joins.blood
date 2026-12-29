@@ -1,0 +1,75 @@
+/// Logical joins for the planner. The binder has already replaced dependent
+/// joins with joins on the distinct outer values, including null-safe keys.
+namespace engine
+
+priv fn planning_join_kind(join: JoinInfo, mut w: PlanningText) -> bool {
+    w.issue = "join"
+    if join.depend || join.latest is .Some(_) || join.on.len() > 4096 { return false }
+    if join.null_aware && join.kind != .Mark || join.single && (join.kind != .Left || join.nearest) { return false }
+    if join.lone && !join.nearest || join.nearest && !(join.kind is .Inner | .Left) { return false }
+    let code: u64 = match join.kind {
+        .Inner if join.nearest => if join.lone { 10 } else { 7 },
+        .Left if join.nearest => if join.lone { 11 } else { 8 },
+        .Left if join.single => 6, .Mark => if join.null_aware { 5 } else { 9 },
+        .Inner => 0, .Left => 1, .Full => 2, .Semi => 3, .Anti => 4,
+    }
+    planning_fixed(mut w, "J$code:${join.on.len()}")
+}
+
+/// The null-aware hash join needs one key on the build side. The probe
+/// may have one value for every row, as in 1 IN (SELECT ...).
+priv fn planning_membership(on: Vec<exec.Ex>, left: Vec<u64>, right: Vec<u64>) -> bool {
+    if on.len() != 1 { return false }
+    if on[0].op == .Null { return true }
+    if on[0].op != .Eq || on[0].args.len() != 2 { return false }
+    if compares_sides(on[0], left, right) { return true }
+    on[0].args[0].column_list().len() == 0 && on[0].args[1].within(right) && on[0].args[1].column_list().len() != 0
+}
+
+/// A plain ANTI join would keep rows where IN was unknown. Expose the
+/// marker and filter on NOT(marker) before projecting the left columns.
+priv fn planning_anti(s: Statement, left: Plan, right: Plan, join: JoinInfo, mut w: PlanningText, depth: u64) -> Option<Plan> {
+    let ids = left.outputs()
+    if ids.contains(join.mark) || right.outputs().contains(join.mark) || planning_column(s, join.mark)? != .Bool { return .None }
+    let items: Vec<(u64, exec.Ex)> = []
+    for id in ids { items.push((id, exec.Ex.col(id, planning_column(s, id)?.kept()))) }
+    let mark = JoinInfo { kind: .Mark, ..join.clone() }
+    let input = Plan.Join { left: left.clone(), right: right.clone(), join: move mark }
+    let kept = Plan.Filter { input: move input, all: [exec.Ex.not(exec.Ex.col(join.mark, .Bool))] }
+    planning_tree(s, Plan.Project { input: move kept, items: move items }, mut w, depth)
+}
+
+/// After optimization ordinary joins run as regions. Keep the explicit
+/// filter and projection above a MARK join at the same point in the tree.
+priv fn planning_anti_region(s: Statement, inner: Region, mut w: PlanningText, depth: u64) -> Option<Plan> {
+    if depth + inner.parts.len() + inner.hung.len() > 64 { return .None }
+    let tree = (try tap_region(inner)).ok()?
+    let made = planning_tree(s, tree, mut w, depth)?
+    .Some(planning_join_regions(made))
+}
+
+priv fn planning_join_regions(p: Plan) -> Plan {
+    match p {
+        .Project { input, .. } | .Filter { input, .. } => p.over([planning_join_regions(input)]),
+        .Join { left, right, join } if !join.stands() && join.latest is .None => {
+            let first = planning_join_regions(left)
+            let second = planning_join_regions(right)
+            if join.kind == .Inner {
+                return .Region { inner: Region { parts: [move first, move second], hung: [], all: join.on.clone(), ids: p.outputs() } }
+            }
+            let h = Hung { plan: move second, join: join.clone() }
+            .Region { inner: Region { parts: [move first], hung: [move h], all: [], ids: p.outputs() } }
+        }
+        _ => p.clone(),
+    }
+}
+
+/// The latest-pairs shortcut depends on the aggregate and its filters.
+/// A callback can change either, so lower its reply as the complete join.
+priv fn planning_latest(s: Statement, left: Plan, right: Plan, join: JoinInfo, mut w: PlanningText, depth: u64) -> Option<Plan> {
+    if !(join.kind is .Inner | .Left) || join.nearest { return .None }
+    let ordinary = JoinInfo { latest: .None, ..join.clone() }
+    let p = Plan.Join { left: left.clone(), right: right.clone(), join: move ordinary }
+    let made = planning_tree(s, p, mut w, depth)?
+    .Some(planning_join_regions(made))
+}

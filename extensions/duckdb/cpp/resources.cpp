@@ -130,7 +130,7 @@ void check_resource_services(Module &m, void *services) {
 }
 
 namespace {
-constexpr uint8_t external_file_cache = 13;
+constexpr uint8_t extension_memory = 11, external_file_cache = 13;
 
 // Even an uncached file in 2.0.1 constructs a metadata reservation against
 // the pool. Resize and GetUsedMemory run inside the package and access both
@@ -153,8 +153,8 @@ struct ReadPool {
     virtual uint64_t operator_limit() const { return limit.load(); }
     virtual void evict() { throw std::runtime_error("C++ file buffer eviction is unsupported"); }
     virtual void evict_internal() { evict(); }
-    void charge(int64_t bytes) {
-        total.bytes[external_file_cache] += bytes;
+    void charge(uint8_t tag, int64_t bytes) {
+        total.bytes[tag] += bytes;
         total.bytes[16] += bytes;
     }
 };
@@ -177,27 +177,23 @@ struct ReadNode {
     std::atomic<uint64_t> *usage;
     ReadPool *pool;
 
-    ReadNode(uint64_t bytes, uint64_t limit, std::atomic<uint64_t> &used, ReadPool *pool)
-        : usage(&used), pool(pool) {
+    ReadNode(uint64_t bytes, BufferBudget &budget, ReadPool *pool)
+        : usage(&budget.used), pool(pool) {
         constexpr uint64_t page = 4096;
-        if (!bytes || bytes > limit || bytes > UINT64_MAX - (page - 1))
+        if (!bytes || bytes > budget.limit || bytes > UINT64_MAX - (page - 1))
             throw std::runtime_error("invalid C++ file buffer size");
         capacity = size = (bytes + page - 1) & ~(page - 1);
-        uint64_t current = used.load();
-        do {
-            if (capacity > limit || current > limit - capacity)
-                throw std::runtime_error("C++ file buffer memory limit exceeded");
-        } while (!used.compare_exchange_weak(current, current + capacity));
+        budget.claim(capacity);
         internal = data = static_cast<unsigned char *>(std::aligned_alloc(page, capacity));
         if (!data) {
-            used -= capacity;
+            *usage -= capacity;
             throw std::bad_alloc();
         }
-        pool->charge(static_cast<int64_t>(capacity));
+        pool->charge(external_file_cache, static_cast<int64_t>(capacity));
     }
     virtual ~ReadNode() {
         std::free(internal);
-        pool->charge(-static_cast<int64_t>(capacity));
+        pool->charge(external_file_cache, -static_cast<int64_t>(capacity));
         *usage -= capacity;
     }
 };
@@ -242,8 +238,34 @@ std::shared_ptr<void> make_file_buffer_pool(uint64_t limit) {
     return std::make_shared<ReadPool>(limit);
 }
 
+void BufferBudget::claim(uint64_t bytes) {
+    auto current = used.load();
+    do {
+        if (bytes > limit || current > limit - bytes)
+            throw std::runtime_error("C++ buffer memory limit exceeded");
+    } while (!used.compare_exchange_weak(current, current + bytes));
+}
+
+void BufferBudget::reserve(void *pool, uint64_t bytes) {
+    if (!bytes) return;
+    auto &reader = *static_cast<ReadPool *>(pool);
+    claim(bytes);
+    reader.charge(extension_memory, static_cast<int64_t>(bytes));
+    reserved += bytes;
+}
+
+void BufferBudget::release(void *pool, uint64_t bytes) {
+    if (!bytes) return;
+    auto balance = reserved.load();
+    do {
+        if (bytes > balance) throw std::runtime_error("C++ extension released more memory than reserved");
+    } while (!reserved.compare_exchange_weak(balance, balance - bytes));
+    static_cast<ReadPool *>(pool)->charge(extension_memory, -static_cast<int64_t>(bytes));
+    used -= bytes;
+}
+
 FileRead allocate_file_buffer(std::shared_ptr<void> manager, uint8_t tag, uint64_t size, bool disposable,
-                              uint64_t limit, std::atomic<uint64_t> &usage, void *pool) {
+                              BufferBudget &budget, void *pool) {
     if (!manager || !pool || tag != external_file_cache || !disposable)
         throw std::runtime_error("C++ buffer manager only supports disposable file reads");
     // Retain the manager through the last buffer, including error unwinding
@@ -251,7 +273,7 @@ FileRead allocate_file_buffer(std::shared_ptr<void> manager, uint8_t tag, uint64
     auto memory = std::shared_ptr<ReadMemory>(new ReadMemory, [manager](ReadMemory *p) { delete p; });
     memory->self = memory;
     memory->manager = manager.get();
-    memory->node = std::make_unique<ReadNode>(size, limit, usage, static_cast<ReadPool *>(pool));
+    memory->node = std::make_unique<ReadNode>(size, budget, static_cast<ReadPool *>(pool));
     memory->bytes = memory->node->capacity;
     auto block = std::shared_ptr<ReadBlock>(new ReadBlock, DeleteReadBlock{});
     block->self = block;

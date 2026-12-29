@@ -14,15 +14,30 @@ struct DBConfig {
     EXPORT static DBConfig &GetConfig(DatabaseInstance &);
 };
 template<class T, bool = true> struct shared_ptr { std::shared_ptr<T> value; };
-struct PEGExpression;
+struct PEGExpression {
+    uint8_t type;
+    alignas(8) uint32_t size;
+    char payload[12];
+    std::vector<PEGExpression> children;
+};
+struct TransformProcess;
+struct PEGTransformer;
+struct ParseResult;
+template<class T> struct arena_deleter;
+template<class T, class D, bool> struct unique_ptr;
+using Transform = std::function<unique_ptr<TransformProcess, arena_deleter<TransformProcess>, true>(
+    PEGTransformer &, ParseResult &)>;
 using Cursor = std::function<bool(const PEGExpression &)>;
 struct GrammarChange {
     uint8_t kind;
     std::string name, definition;
-    std::function<void()> transform;
+    Transform transform;
     Cursor cursor;
     std::function<void()> matcher;
     bool collapsible, suppress;
+    EXPORT static GrammarChange AddRule(const std::string &, Transform = {}, bool = false);
+    EXPORT static GrammarChange RemoveChoice(const std::string &, Cursor);
+    EXPORT static GrammarChange ReplaceChoice(const std::string &, const std::string &, Cursor);
     EXPORT static GrammarChange AddChoice(const std::string &, const std::string &, Cursor = {});
     EXPORT static GrammarChange PrependChoice(const std::string &, const std::string &, Cursor = {});
 };
@@ -33,13 +48,31 @@ struct GrammarExtension {
         if (name == "conflict") return {GrammarChange::AddChoice("TryCastKeyword", "'convert_to'")};
         if (name == "unknown") return {GrammarChange::AddChoice("Statement", "'unknown'")};
         if (name == "cursor") return {GrammarChange::AddChoice("CastKeyword", "'positioned'",
-            [](const PEGExpression &) { return true; })};
+            [](const PEGExpression &item) {
+                return item.type == 0 && item.size == 4 && std::string(item.payload, 4) == "CAST";
+            })};
+        if (name == "absent") return {GrammarChange::AddChoice("CastKeyword", "'positioned'",
+            [](const PEGExpression &) { return false; })};
+        if (name == "recursive") return {GrammarChange::AddRule("Loop <- Loop"),
+            GrammarChange::AddChoice("CastKeyword", "Loop")};
+        if (name == "phrases") {
+            auto at = [](const PEGExpression &item) {
+                return item.type == 0 && item.size == 3 && std::string(item.payload, 3) == "old";
+            };
+            return {GrammarChange::AddRule("Prefix <- 'old' / 'change'"),
+                    GrammarChange::ReplaceChoice("Prefix", "'new'", at),
+                    GrammarChange::AddChoice("Prefix", "'old'"),
+                    GrammarChange::RemoveChoice("Prefix", at),
+                    GrammarChange::PrependChoice("CastKeyword", "Prefix ('type' / 'value') 'of'?")};
+        }
         return {GrammarChange::PrependChoice("TryCastKeyword", "'maybe_cast'")};
     }
     std::string name, description;
     EXPORT static void Register(DatabaseInstance &, shared_ptr<GrammarExtension>);
 };
 struct ParsedGrammar {
+    EXPORT void AddRule(const std::string &, Transform = {}, bool = false);
+    EXPORT void ReplaceRule(const std::string &, Transform = {});
     EXPORT void AddChoice(const std::string &, const std::string &, const Cursor & = {});
     EXPORT void PrependChoice(const std::string &, const std::string &, const Cursor & = {});
 };
@@ -55,7 +88,9 @@ struct DialectExtension {
             input.grammar.AddChoice("Statement", "'modify'");
             return;
         }
-        input.grammar.AddChoice("CastKeyword", "'coerce'");
+        input.grammar.AddRule("StrictCast <- 'obsolete'");
+        input.grammar.ReplaceRule("StrictCast <- 'coerce' / 'convert' 'strictly'");
+        input.grammar.AddChoice("CastKeyword", "StrictCast");
         input.grammar.PrependChoice("TryCastKeyword", "'safe_coerce'");
     }
     std::string name;
@@ -65,7 +100,7 @@ struct DialectExtension {
 
 extern "C" EXPORT void grammarfixture_duckdb_cpp_init(duckdb::DatabaseInstance **loader) {
     auto &config = duckdb::DBConfig::GetConfig(**loader);
-    for (auto name : {"strict_casts", "try_casts", "conflict", "unknown", "cursor"}) {
+    for (auto name : {"strict_casts", "try_casts", "conflict", "unknown", "cursor", "phrases", "recursive", "absent"}) {
         auto grammar = std::make_shared<duckdb::GrammarExtension>();
         grammar->name = name;
         duckdb::GrammarExtension::Register(**loader, {std::move(grammar)});
@@ -106,8 +141,54 @@ void observe(void *, void *stmt) {
     if (alias == "mutate") alias = "hidden";
     using Path = std::vector<std::string>;
     auto from = field<void *>(node, 144);
+    struct Arg { std::string name; void *expression; };
+    using Predicate = bool (*)(void *);
+    if (alias == "window_frame" || alias == "alter_frame") {
+        struct Order { uint8_t direction, nulls; void *expression; };
+        auto w = list.front();
+        if (field<uint8_t>(w, 9) != 14 || field<uint8_t>(w, 8) != 110 || field<Path>(w, 56) != Path{"sum"} ||
+            !field<Predicate>(field<void *>(w, 0), 24)(w) ||
+            field<std::vector<Arg>>(w, 112).size() != 1 || field<std::vector<void *>>(w, 136).size() != 1 ||
+            field<std::vector<Order>>(w, 160).size() != 1 || field<std::vector<Order>>(w, 160)[0].direction != 3 ||
+            !field<void *>(w, 184) || field<uint8_t>(w, 195) != 5 || field<uint8_t>(w, 196) != 4 ||
+            field<uint8_t>(w, 197) != 3 || !field<void *>(w, 200) || field<void *>(w, 208) ||
+            field<std::vector<Order>>(w, 216).size() != 1 || !field<void *>(node, 216))
+            throw std::runtime_error("invalid pre-bind window");
+        auto &offset = field<std::string>(field<void *>(w, 200), 64);
+        if (offset != "1") throw std::runtime_error("invalid pre-bind frame offset");
+        if (alias == "window_frame") throw std::runtime_error("observed named window");
+        offset = "2";
+        return;
+    }
+    if (alias == "params" || alias == "alter_param") {
+        auto sum = list.front();
+        if (!field<bool>(stmt, 80) || field<uint8_t>(sum, 9) != 9 ||
+            !field<Predicate>(field<void *>(sum, 0), 48)(sum))
+            throw std::runtime_error("invalid pre-bind parameter metadata");
+        auto &args = field<std::vector<Arg>>(sum, 120);
+        if (args.size() != 2 || field<uint8_t>(args[0].expression, 9) != 15 ||
+            field<uint8_t>(args[1].expression, 8) != 76 || field<std::string>(args[0].expression, 56) != "1" ||
+            field<std::string>(args[1].expression, 56) != "2")
+            throw std::runtime_error("invalid pre-bind parameters");
+        if (alias == "params") throw std::runtime_error("observed parameters");
+        field<std::string>(args[0].expression, 56) = "2";
+        return;
+    }
+    if (alias == "recursive_expr") {
+        using Entry = std::pair<std::string, void *>;
+        auto &ctes = field<std::vector<Entry>>(node, 40);
+        if (ctes.size() != 1 || field<uint8_t>(list.front(), 9) != 9)
+            throw std::runtime_error("invalid pre-bind CTE");
+        auto r = field<void *>(ctes[0].second, 72);
+        auto &args = field<std::vector<Arg>>(list.front(), 120);
+        if (!r || field<uint8_t>(r, 8) != 4 || field<std::string>(r, 120) != "x" || !field<bool>(r, 152) ||
+            !field<void *>(r, 160) || !field<void *>(r, 168) || field<Path>(r, 176) != Path{"i"} ||
+            args.size() != 2 || field<uint8_t>(args[1].expression, 9) != 17 ||
+            field<uint8_t>(args[1].expression, 56) != 2 || !field<void *>(args[1].expression, 72))
+            throw std::runtime_error("invalid recursive pre-bind tree");
+        throw std::runtime_error("observed recursive lambda");
+    }
     if (alias == "nested" || alias == "alter_arg") {
-        struct Arg { std::string name; void *expression; };
         auto arguments = [](void *call, const char *name, size_t count) -> std::vector<Arg> & {
             if (!call || field<uint8_t>(call, 9) != 9 || field<Path>(call, 56) != Path{name} ||
                 field<std::vector<Arg>>(call, 120).size() != count)

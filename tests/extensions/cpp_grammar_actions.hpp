@@ -1,10 +1,11 @@
 #pragma once
+#include "cpp_decision.hpp"
 
 // Input is the wire token stream from sql.statement_tokens(). Split only
 // at spaces here so that each test spells out the intended token boundaries.
 void check_grammar_actions() {
     using namespace ibcpp::grammar;
-    auto translate = [](unsigned features, const Text &sql) {
+    auto split = [](const Text &sql) {
         Tokens tokens;
         for (size_t i = 0; i < sql.size();) {
             auto j = sql.find(' ', i);
@@ -15,8 +16,12 @@ void check_grammar_actions() {
             if (j == sql.npos) break;
             i = j + 1;
         }
-        return lower(features, tokens);
+        return tokens;
     };
+    auto translate = [&](unsigned features, const Text &sql) {
+        return lower(features, split(sql));
+    };
+    check_decision_actions(translate);
     assert(translate(similarity, "select similarity score a against b using weighted tversky ( beta 2 , alpha 1 )")
            == "select weighted_tversky(a, b, 1, 2) ");
     assert(translate(similarity, "select similarity satisfies 'x' for y")
@@ -65,4 +70,68 @@ void check_grammar_actions() {
         try { yardstick_query(sql); } catch (const std::runtime_error &) { rejected = true; }
         assert(rejected);
     }
+    assert(translate(similarity, "similarity search sql from items using containment with ( threshold = 0.8 )")
+           == "SELECT 'SELECT * FROM find_similar_materials_jaccard(10, materials_table := ''items'', mode := ''containment'', threshold := 0.8)' AS \"sql\"");
+    assert(translate(similarity, "similarity analogs of from ids movements m in bom")
+           == "SELECT * FROM cold_start_analogs(5, materials_table := 'ids', bom_table := 'bom', movements_table := 'm')");
+    assert(translate(similarity, "similarity predecessors from ids")
+           == "SELECT * FROM infer_predecessors(materials_table := 'ids')");
+    assert(translate(similarity, "bom explode 'p' from h , c depth 1")
+           == "SELECT * FROM bom_explosion_1level('p', 'h', 'c')");
+    assert(translate(similarity, "similarity bom fingerprint 'x'")
+           == "SELECT * FROM wl_fingerprint('x', 3, 'bom_items')");
+    assert(translate(similarity, "similarity movements from t min quantity 8")
+           == "SELECT * FROM filter_recent_movements('t', 365, 8)");
+    assert(translate(similarity, "select similarity score a against b using coverage kernel with ( t := f ( x , y ) )")
+           == "select coverage_kernel(a, b, struct_pack(\"t\" := f ( x , y ))) ");
+    assert(translate(similarity, "select similarity satisfies 'x' for y lang l with ( default_bound = 2 )")
+           == "select value_satisfies(y, parse_quantity('x', l), NULL, 0.02, 0.05, 2) ");
+    assert(translate(similarity, "select similarity aas from coverage ( q , c , s , r ) prefix 'abc'")
+           == "select coverage_result_to_aas(q, c, s, r, 'abc') ");
+    assert(translate(similarity, "select similarity fuse ( textual a ) weights ( textual 1 )")
+           == "select fuse_embeddings(NULL::FLOAT[256], a, NULL::FLOAT[128], struct_pack(structural := 0.0, textual := 1, transactional := 0.0)) ");
+    assert(!translate(similarity, "similarity analogs from ids top 2 top 3"));
+    assert(!translate(similarity, "similarity search 'x' with ( t = 1 , T = 2 )"));
+    assert(!translate(similarity, "select similarity satisfies x for y units u"));
+    assert(!translate(similarity, "select similarity satisfies x for y with ( typo = 1 )"));
+    assert(!translate(similarity, "select similarity fuse ( textual a ) weights ( 1 , 2 )"));
+    assert(!translate(similarity, "bom convert i to components source 's'"));
+    assert(translate(scenario, "create materialized scenario s from a comment 'O''Neil'")
+           == "SELECT * FROM scenario_create('s', 'O''Neil', mode := 'materialized', from_scenario := 'a')");
+    assert(translate(scenario, "alter scenario s add keys ( main . t ( x , y ) , other . t ( id ) )")
+           == "SELECT * FROM scenario_refresh('s', key_columns := map(['t', 'other.t'], [['x', 'y'], ['id']]))");
+    assert(translate(scenario, "alter scenario s freeze") == "SELECT * FROM scenario_freeze('s')");
+    assert(translate(scenario, "unfreeze scenario s") == "SELECT * FROM scenario_unfreeze('s')");
+    assert(translate(scenario, "drop scenario if exists s") == "SELECT * FROM scenario_drop('s', if_exists := true)");
+    assert(translate(scenario, "what if ( update t set x = 'a' ) compare ( select x from t )")
+           == "SELECT * FROM scenario_what_if('update t set x = ''a''', 'select x from t', compare := true)");
+    assert(!translate(scenario, "what if ( drop table t ) select x from t"));
+    assert(!translate(scenario, "what if ( delete from t ) compare ( insert into t values ( 1 ) )"));
+    assert(!translate(scenario, "create scenario s with keys ( t ( a ) , main . t ( b ) )"));
+    assert(!translate(scenario, "create scenario s over remote"));
+    assert(!translate(scenario, "create scenario s attach"));
+    assert(!translate(scenario, "merge scenario s"));
+    assert(!translate(scenario, "select * from ( drop scenario s )"));
+    assert(!translate(scenario, "create scenario s from a from b"));
+    assert(dax_statement(split("with v as ( select * from ( show semantic views ) ) select * from v")));
+    assert(dax_statement(split("select agg ( orders ) from model")));
+    assert(!dax_statement(split("with c as ( select * from t ) delete from t")));
+    assert(!dax_statement(split("create semantic view v from 'remote'")));
+    assert(!dax_statement(split("select * from v ; drop semantic view v")));
+    auto compiler = [&](const Text &sql) { return semantic_compiler(Input(split(sql))); };
+    assert(compiler("create semantic view v tables ( t )") == "semantic_layer_peg_parse");
+    assert(compiler("drop semantic view if exists v") == "semantic_layer_peg_parse");
+    assert(compiler("select * from semantic view ( v metrics n )") == "semantic_view_sql");
+    assert(!compiler("create semantic view db . schema . v tables ( t )"));
+    assert(!compiler("alter semantic view v refresh materialization m"));
+    assert(!compiler("drop semantic view v ; select * from t"));
+    Text warning;
+    auto report = [&](const Text &message) { warning += message; };
+    assert(yardstick_query("SELECT * FROM yardstick('SELECT 1', 'can''t preserve filter')", report) == "SELECT 1");
+    assert(warning == "can't preserve filter");
+    warning.clear();
+    bool invalid = false;
+    try { yardstick_query("SELECT * FROM yardstick('SELECT 1', 'warn', 'extra')", report); }
+    catch (const std::runtime_error &) { invalid = true; }
+    assert(invalid && warning.empty());
 }

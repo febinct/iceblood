@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,17 @@ static bool python_runtime(char *error) {
     return global != NULL;
 }
 
+/* Safetensors starts with a little-endian header length and a JSON
+   object. Catch truncated downloads and Git LFS pointers without mapping
+   the weights. Leave the tensor schema and tokenizer to the extension. */
+static bool model_weights(int fd, off_t size) {
+    unsigned char prefix[9];
+    if (size <= 8 || pread(fd, prefix, sizeof(prefix), 0) != (ssize_t)sizeof(prefix) || prefix[8] != '{') return false;
+    uint64_t header = 0;
+    for (size_t i = 0; i < 8; ++i) header |= (uint64_t)prefix[i] << (8 * i);
+    return header >= 2 && header < (uint64_t)size - 8;
+}
+
 /* Without both folder overrides quackformers tries to fetch models at
    initialization. A missing or corrupt file causes a non-unwinding panic.
    Check local inputs first, then let the package decode them in a worker.
@@ -72,7 +84,14 @@ static bool model_cache(const char *option, const char *model, char *error) {
         int fd = openat(dir, files[i], O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
         struct stat st;
         bool valid = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0;
+        bool malformed = valid && !strcmp(files[i], "model.safetensors") && !model_weights(fd, st.st_size);
         if (fd >= 0) close(fd);
+        if (malformed) {
+            close(dir);
+            snprintf(error, IB_ERROR_SIZE, "quackformers invalid safetensors header or missing weights in %s/%s for %s",
+                     option, files[i], model);
+            return false;
+        }
         if (!valid) {
             close(dir);
             snprintf(error, IB_ERROR_SIZE, "quackformers requires a readable nonempty %s/%s for %s", option, files[i], model);

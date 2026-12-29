@@ -80,7 +80,8 @@ priv fn is_gone(e: ScanError) -> bool { if e is .Store { error: .Http { status, 
 
 priv fn find_rows(t: tabular.Table, data: Vec<tabular.Entry>, spec: ScanSpec, pool: objstore.Pool) -> Vec<Option<Found>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     let out: Vec<Option<Found>> = [.None for _ in data]
-    if spec.search.len() == 0 || data.len() == 0 { return out }
+    if data.len() == 0 { return out }
+    if spec.search.len() == 0 { return spatial_rows(t, data, spec, pool)? }
     let shelves: Vec<Shelf> = open_shelves(t, data, spec, pool)?
     if shelves.len() == 0 { return out }
     let asks: Vec<Ask> = []
@@ -596,4 +597,38 @@ pub fn text_blobs(t: tabular.Table, field: i32, by: Option<fts.Stemmer>, pool: o
         if p.by == by { out.push(TextBlob { part: move p, url: urls[k].clone(), at: objstore.Range { off: blobs[k].offset, len: blobs[k].length } }) }
     }
     out
+}
+
+/// A missing or truncated optional index leaves a file for the ordinary
+/// scan. An unreadable data file or a permission error is still an error.
+priv fn absent_index(e: objstore.StoreError, range: objstore.Range) -> bool needs { std.sys.Fs } {
+    if e is .Http { status: 404 | 416, .. } { return true }
+    if e is .Local { path } {
+        let st = std.sys.Fs.stat(objstore.local_path(path)) catch { std.sys.IoError { kind, .. } => return kind == .NotFound }
+        return st.len < range.off || st.len - range.off < range.len
+    }
+    false
+}
+
+/// On failure isolate the missing parts. An empty buffer fails the existing
+/// checksum validation, leaving every candidate of that part unknown.
+priv fn retry_index_reads(urls: Vec<str>, spans: Vec<objstore.Range>, error: objstore.StoreError, pool: objstore.Pool) -> Vec<Vec<u8>>
+    needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    if !(error is .Local { .. } | .Http { status: 404 | 416, .. }) { fail .Store { error: error.clone() } }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..spans.len() {
+        if pool.stopped() { fail .Cancelled }
+        let got = pool.read_frozen_ranges([urls[i].clone()], [spans[i]]) catch { e => {
+            if !absent_index(e, spans[i]) { fail .Store { error: e.clone() } }
+            out.push([])
+            continue
+        } }
+        out.push(std.mem.take(mut got[0]))
+    }
+    move out
+}
+
+priv fn read_index_ranges(urls: Vec<str>, spans: Vec<objstore.Range>, pool: objstore.Pool) -> Vec<Vec<u8>>
+    needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    pool.read_frozen_ranges(urls, spans) catch { e => retry_index_reads(urls, spans, e, pool)? }
 }

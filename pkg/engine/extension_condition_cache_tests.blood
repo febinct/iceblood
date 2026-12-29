@@ -1,0 +1,115 @@
+namespace engine
+
+/// The dynamic schemas are supplied by the host. There are no native
+/// handles in these tests. Every scan and mutation uses actual temp files.
+priv fn condition_functions() -> Vec<extension.Function> {
+    let fs: Vec<extension.Function> = []
+    for name in ["condition_cache_build", "condition_cache_info", "condition_cache_stats"] {
+        let args: Vec<u64> = if name == "condition_cache_stats" { [] } else { [4, 4] }
+        fs.push(extension.Function { name: name.clone(), extension_name: "query_condition_cache", positional: args.len(),
+            names: ["" for _ in args], args: move args, result: 0, aggregate: false, flags: 16, address: fs.len() + 1 })
+    }
+    move fs
+}
+
+test "condition cache dispatch requires the loaded owner and its table signatures" {
+    let fs = condition_functions()
+    assert cache_registered(fs)
+    fs[0].extension_name = "other"
+    fs[1].args[0] = 2
+    fs[2].flags = 0
+    assert !cache_registered(fs)
+}
+
+test "condition cache skips empty vectors and still evaluates the original predicate" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        lake.extensions = condition_functions()
+        lake.kept.registered = [registered_option(test_option("use_query_condition_cache", 1), 1, .Some("true"), false)?]
+        let _ = answered("create temp table t as select i from range(6145) r(i)", mut lake, pool)?
+        let info = "select * from condition_cache_info('temp.main.t', 'i = 4096')"
+        assert answered(info, mut lake, pool)? == "0,0,0,0"
+        assert answered("select * from condition_cache_build('t', 'i=4096')", mut lake, pool)? == "Cache Built: 1/4 vectors, 1/1 row groups"
+        assert answered(info, mut lake, pool)? == "1,1,1,4"
+        assert answered("select i from t where i=4096", mut lake, pool)? == "4096"
+        assert answered("select hit_count, access_count from condition_cache_stats()", mut lake, pool)? == "1,1"
+        assert answered("select count(*) from t where i in (0,4096)", mut lake, pool)? == "2"
+        assert answered("select count(*) from t where i in (0,4096)", mut lake, pool)? == "2"
+        assert answered("select count(*) from t where i = -1", mut lake, pool)? == "0"
+        assert answered("select * from condition_cache_info('t','i = -1')", mut lake, pool)? == "0,1,0,4"
+        assert answered("select * from condition_cache_build('t','false')", mut lake, pool)? == "Cache Built: 0/4 vectors, 0/1 row groups"
+        assert (try answered("select * from condition_cache_build('t','no_such_column = 1')", mut lake, pool)) is .Err(_)
+        assert (try answered("select * from condition_cache_build('t','random() > 0.5')", mut lake, pool)) is .Err(_)
+    }
+}
+
+test "condition cache misses changed and rolled back snapshots and a reused table name" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        lake.extensions = condition_functions()
+        lake.kept.registered = [registered_option(test_option("use_query_condition_cache", 1), 1, .Some("true"), false)?]
+        let _ = answered("create temp table t as select 0 as i", mut lake, pool)?
+        let count = "select count(*) from t where i = 1"
+        let info = "select * from condition_cache_info('t', 'i=1')"
+        assert answered(count, mut lake, pool)? == "0"
+        let _ = answered("update t set i=1", mut lake, pool)?
+        assert answered(info, mut lake, pool)? == "0,0,0,0"
+        assert answered(count, mut lake, pool)? == "1"
+        let _ = answered("begin", mut lake, pool)?
+        let _ = answered("delete from t", mut lake, pool)?
+        assert answered(count, mut lake, pool)? == "0"
+        let _ = answered("rollback", mut lake, pool)?
+        assert answered(count, mut lake, pool)? == "1"
+        let _ = answered("create or replace temp table t as select 0 as i", mut lake, pool)?
+        assert answered(info, mut lake, pool)? == "0,0,0,0"
+        let _ = answered("insert into t values (1), (1)", mut lake, pool)?
+        assert answered(count, mut lake, pool)? == "2"
+    }
+}
+
+test "condition cache bypasses fallible filters and scans inside secure subqueries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        lake.extensions = condition_functions()
+        lake.kept.registered = [registered_option(test_option("use_query_condition_cache", 1), 1, .Some("true"), false)?]
+        let _ = answered("create temp table t as select i from range(1,5) r(i)", mut lake, pool)?
+        let counters = "select hit_count, access_count from condition_cache_stats()"
+        assert answered("select i from t where 12 // i = 4", mut lake, pool)? == "3"
+        assert (try answered("select * from condition_cache_build('t','12 // i = 4')", mut lake, pool)) is .Err(_)
+        assert answered(counters, mut lake, pool)? == "0,0"
+        let _ = answered("create temp secure view visible_t as select i from t where i = (select max(i) from t where i < 4)", mut lake, pool)?
+        assert answered("select * from visible_t", mut lake, pool)? == "3"
+        assert answered(counters, mut lake, pool)? == "0,0"
+    }
+}
+
+test "condition cache side effects require the owning session and a standalone invocation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        lake.extensions = condition_functions()
+        lake.extensions.push(extension.Function { name: "condition_cache_reset_stats", extension_name: "query_condition_cache",
+            args: [], result: 1, aggregate: false, flags: 2, address: 4 })
+        lake.kept.registered = [registered_option(test_option("use_query_condition_cache", 1), 1, .Some("true"), false)?]
+        let _ = answered("create temp table t as select i from range(3) r(i)", mut lake, pool)?
+        assert answered("select i from t where i = 2", mut lake, pool)? == "2"
+        assert failure("explain analyze select * from condition_cache_stats()", mut lake, pool).contains("owning session")
+        assert failure("select count(*) from condition_cache_build('t','i = 1')", mut lake, pool).contains("standalone SELECT")
+        assert answered("select * from condition_cache_info('t','i=1')", mut lake, pool)? == "0,0,0,0"
+        assert failure("select condition_cache_reset_stats(), i from t", mut lake, pool).contains("standalone SELECT")
+        let reset = prepare("select condition_cache_reset_stats()", mut lake, pool)?
+        assert authorize_cache_reset(mut reset.statement, lake.extensions)
+        assert answered("select hit_count, access_count from condition_cache_stats()", mut lake, pool)? == "0,1"
+    }
+}

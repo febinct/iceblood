@@ -55,15 +55,60 @@ void read_only() {
     copied("select quack_mesh_version(), mesh_active_tx_count()");
     assert(!simple_select("select 1 where"));
     assert(!simple_select("select f(1, ) from t"));
-    assert(!simple_select("select row_number() over () from t"));
+    assert(copied("select row_number() over () from t") == R"sql(SELECT "row_number"() OVER () FROM "t")sql");
+    copied("select lag(i, 1, 0 ignore nulls) over (partition by k order by j desc nulls last) from x");
+    copied("select sum(distinct i order by j) filter (where i>0) over (order by j groups between 1 preceding "
+           "and 2 following exclude ties) from x");
+    copied("select first(i respect nulls) over (w range between 1 preceding and unbounded following) "
+           "from x window w as (order by i)");
+    copied("select (select rank() over w from x window w as (order by s)), count(*) over w "
+           "from y window w as (partition by k) qualify row_number() over w > 0 order by rank() over w");
+    copied("with recursive x(i) as (select 1 union all select i+1 from x where i<3) "
+           "select list_transform([i, i+1], lambda x: x+1) from x");
+    copied("select (a,b), list_transform([1,2], lambda x, i: x+i), list_filter([2,3], x -> x>2)");
+    copied("select case i when 1 then {'x': [i, i+1]}.x[1:2] else [2,3][:1] end, map {'a':i} from x");
+    copied("select 1 union select 2 intersect select 3 except all (select 4 union all select 5)");
+    copied("select t.i from t asof left join u on t.i >= u.i");
+    copied("select * from t, lateral (select t.i as i) u");
+    copied("select * from t natural join u positional join v");
+    assert(copied("select grouping(i), count(*) from t group by grouping sets ((i),())")
+           == R"sql(SELECT GROUPING("i"), "count_star"() FROM "t" GROUP BY GROUPING SETS (("i"), ()))sql");
+    copied("select a, b, c from x group by rollup(a, b), cube(c)");
+    assert(!simple_select("select * from x group by cube(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p)"));
+    assert(!simple_select("select rank() over unknown from t"));
+    assert(!simple_select("select sum(i) over (order by i rows between current row and 1 preceding) from t"));
+    assert(!simple_select("select rank() over w from x window w as (), w as ()"));
+    assert(!simple_select("select row_number() over (partition by row_number() over ()) from t"));
+    assert(!simple_select("select sum(i) over w from (select i from x window w as ()) q"));
+    assert(!simple_select("with recursive q as (select 1 union all select 2 limit 1) select * from q"));
     assert(!simple_select("select 1, 'open"));
     assert(!simple_select("select (select 1; select 2)"));
-    assert(!simple_select("select * from (select ? as x) s"));
+    assert(copied("select * from (select ? as x) s") == R"sql(SELECT * FROM (SELECT $1 AS "x") AS "s")sql");
     assert(!simple_select("select * from t join u"));
     assert(!simple_select("select 1 /* open"));
     assert(!simple_select("select " + std::string(120, '(') + "1" + std::string(120, ')')));
     assert(!simple_select("select 1; select 2"));
-    assert(!simple_select("select 1, ?"));
+    assert(copied("select 1, ?") == "SELECT 1, $1");
+    auto params = simple_select("with x as (select ? as i) select sum(i+?) over w from x window w as (order by ?)");
+    assert(params);
+    auto bound = at<duckdb::SelectStatement>(params.get()).Copy();
+    params.reset();
+    assert(bound->anonymous && bound->parameters.size() == 3 && bound->parameters.at("3") == 3);
+    assert(bound->ToString() == R"sql(WITH "x" AS (SELECT $1 AS "i") SELECT "sum"(("i" + $2)) OVER (ORDER BY $3) FROM "x")sql");
+    params = simple_select("select $2, $1, $2");
+    assert(params);
+    bound = at<duckdb::SelectStatement>(params.get()).Copy();
+    assert(bound->anonymous && bound->parameters.size() == 2 && bound->parameters.at("2") == 2);
+    params = simple_select("select $Param, $PARAM, $other");
+    assert(params);
+    bound = at<duckdb::SelectStatement>(params.get()).Copy();
+    assert(!bound->anonymous && bound->parameters.size() == 2 && bound->parameters.at("other") == 2);
+    assert(!simple_select("select $0"));
+    assert(!simple_select("select $1, $name"));
+    assert(!simple_select("select $9999999999999999999999999"));
+    assert(parsed_expression_name("t.n") == "n");
+    assert(parsed_expression_name("case when a then 1 else 2 end") == R"sql(CASE  WHEN ("a") THEN (1) ELSE 2 END)sql");
+    assert(!parsed_expression_name("a as b"));
 
     using namespace grammar;
     assert(lower(scenario, {{"show", 1}, {"scenarios", 5}}) == "SELECT * FROM scenario_list()");
@@ -152,9 +197,12 @@ void check(bool legacy) {
 }
 }
 
+#include "cpp_peg.hpp"
+
 void check_grammar_actions();
 
 int main() {
+    check_peg();
     check_grammar_actions();
     read_only();
     check(true);

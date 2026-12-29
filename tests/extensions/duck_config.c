@@ -37,13 +37,18 @@ static void update(duckdb_v2_custom_option_update_info_handle info, context ctx,
     CALL(custom_option_update_get_user_data, info, &user);
     CALL(custom_option_update_get_scope, info, &scope);
     CALL(custom_option_update_is_reset, info, &reset);
-    if (reset || user != &owner || (scope != GLOBAL && scope != SESSION)) return fail(err, "bad update info");
+    if (user != &owner || (scope != GLOBAL && scope != SESSION)) return fail(err, "bad update info");
     value v;
     int64_t n;
     CALL(custom_option_update_get_value, info, &v);
     CALL(value_get_bigint, v, &n);
     duckdb_v2_value_destroy(&v);
+    if (reset) {
+        if (n != 3) return fail(err, "RESET did not provide the default");
+        return;
+    }
     if (n < 0) return fail(err, "negative option rejected");
+    if (n > INT64_MAX - 2) return fail(err, "revision too large");
     duckdb_v2_factory_handle factory;
     CALL(context_get_factory, ctx, &factory);
     CALL(value_create_bigint, factory, n + (scope == SESSION ? 1 : 2), &v);
@@ -141,6 +146,21 @@ static void configure(duckdb_v2_scalar_function_exec_info_handle info, context c
     CALL(config_get_option_value, cfg, &TEXT("DUCK_REVISION"), &v, &scope);
     if (scope != SESSION) return fail(err, "global replaced session");
     duckdb_v2_vector_handle out;
+    CALL(scalar_function_exec_get_result, info, &out);
+    CALL(scalar_function_exec_get_row_count, info, &count);
+    CALL(vector_set_size, out, count);
+    for (idx_t i = 0; i < count; ++i) CALL(vector_set_value, out, i, v);
+    duckdb_v2_value_destroy(&v);
+}
+
+static void current_revision(duckdb_v2_scalar_function_exec_info_handle info, context ctx, error_slot err) {
+    duckdb_v2_config_handle cfg;
+    DUCKDB_V2_SETTING_SCOPE scope;
+    duckdb_v2_vector_handle out;
+    value v;
+    idx_t count;
+    CALL(context_get_config, ctx, &cfg);
+    CALL(config_get_option_value, cfg, &TEXT("duck_revision"), &v, &scope);
     CALL(scalar_function_exec_get_result, info, &out);
     CALL(scalar_function_exec_get_row_count, info, &count);
     CALL(vector_set_size, out, count);
@@ -286,8 +306,50 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_v2_extension_handle extension, context ctx, e
     CALL(factory_create_type_from_id, factory, ID(BIGINT), NULL, NULL, 0, &number);
     CALL(factory_create_type_from_id, factory, ID(VARCHAR), NULL, NULL, 0, &path);
     CALL(factory_create_type_from_id, factory, ID(ANY), NULL, NULL, 0, &any);
+    CALL(custom_option_create, factory, &option);
+    CALL(custom_option_set_name, option, &TEXT("duck_dialect"));
+    CALL(custom_option_set_type, option, path);
+    CALL(value_create_varchar, factory, &TEXT(""), &v);
+    CALL(custom_option_set_default_value, option, v);
+    duckdb_v2_value_destroy(&v);
+    CALL(custom_option_set_supports_scope, option, GLOBAL, false);
+    CALL(extension_register_custom_option, extension, option);
+    duckdb_v2_custom_option_destroy(&option);
+
+    CALL(custom_option_create, factory, &option);
+    CALL(custom_option_set_name, option, &TEXT("duck_tags"));
+    value items[2];
+    CALL(value_create_varchar, factory, &TEXT("first"), &items[0]);
+    CALL(value_create_null, factory, path, &items[1]);
+    CALL(value_create_list, factory, path, items, 2, &v);
+    duckdb_v2_value_destroy(&items[0]);
+    duckdb_v2_value_destroy(&items[1]);
+    CALL(custom_option_set_default_value, option, v);
+    duckdb_v2_value_destroy(&v);
+    CALL(extension_register_custom_option, extension, option);
+    duckdb_v2_custom_option_destroy(&option);
+
+    CALL(custom_option_create, factory, &option);
+    CALL(custom_option_set_name, option, &TEXT("duck_enabled"));
+    CALL(value_create_bool, factory, false, &v);
+    CALL(custom_option_set_default_value, option, v);
+    duckdb_v2_value_destroy(&v);
+    CALL(custom_option_set_default_scope, option, GLOBAL);
+    CALL(extension_register_custom_option, extension, option);
+    duckdb_v2_custom_option_destroy(&option);
+
     duckdb_v2_function_signature_handle sig;
     duckdb_v2_scalar_function_handle scalar;
+    CALL(scalar_function_create, factory, &scalar);
+    CALL(scalar_function_set_name, scalar, &TEXT("duck_current_revision"));
+    CALL(scalar_function_get_signature, scalar, &sig);
+    CALL(function_signature_set_return_type, sig, number);
+    CALL(scalar_function_set_property, scalar, DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
+         DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_VOLATILE);
+    CALL(scalar_function_set_exec_callback, scalar, current_revision);
+    CALL(extension_register_scalar_function, extension, scalar);
+    duckdb_v2_scalar_function_destroy(&scalar);
+
     CALL(scalar_function_create, factory, &scalar);
     CALL(scalar_function_set_name, scalar, &TEXT("duck_configure"));
     CALL(scalar_function_get_signature, scalar, &sig);

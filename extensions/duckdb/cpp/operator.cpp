@@ -7,6 +7,7 @@
 #include "engine_services.hpp"
 #include "logging.hpp"
 #include "vectors.hpp"
+#include "wire.hpp"
 #include <charconv>
 #include <unordered_set>
 #include "planning.hpp"
@@ -126,8 +127,59 @@ void check_dummy(const Node &parent) {
     if (child.kind != dummy_scan || !child.children.empty() || !child.expressions.empty()) unsupported();
 }
 
+// A bound ORDER BY refers to output bindings, not labels (which may
+// repeat). Only literal LIMIT/OFFSET can be carried over without a binder.
+struct BoundLimit {
+    uint8_t kind;
+    uint64_t rows;
+    double percentage;
+    Owned expression;
+    Text clause(const char *keyword) const {
+        if (kind > 1 || rows > INT64_MAX || (!kind && rows) || percentage != -1 || expression) unsupported();
+        return kind ? keyword + std::to_string(rows) : Text{};
+    }
+};
+struct BoundOrder {
+    uint8_t direction, nulls;
+    Owned expr, stats;
+};
+static_assert(sizeof(BoundLimit) == 32 && sizeof(BoundOrder) == 24);
+
+const Node &pass_child(const Node &parent, const Types &types) {
+    if (parent.children.size() != 1 || !parent.children.front() || !parent.expressions.empty() ||
+        (!parent.types.empty() && parent.types != types)) unsupported();
+    return at<Node>(parent.children.front().get());
+}
+
 Text render(const Bound &stmt) {
-    auto &root = at<Node>(stmt.plan.get());
+    const auto *node = &at<Node>(stmt.plan.get());
+    Text suffix;
+    if (node->kind == 6) { // LOGICAL_LIMIT
+        if (at<std::optional<uint64_t>>(node, 168)) unsupported(); // unpruned offset
+        suffix = at<BoundLimit>(node, 104).clause(" LIMIT ") + at<BoundLimit>(node, 136).clause(" OFFSET ");
+        node = &pass_child(*node, stmt.types);
+    }
+    if (node->kind == 7) { // LOGICAL_ORDER_BY
+        const auto &keys = at<std::vector<BoundOrder>>(node, 104);
+        if (keys.empty() || keys.size() > 4096 || !at<std::vector<uint64_t>>(node, 128).empty()) unsupported();
+        node = &pass_child(*node, stmt.types);
+        if (node->kind != projection && node->kind != expression_get) unsupported();
+        Text order;
+        for (auto &key : keys) {
+            auto *expr = key.expr.get();
+            if (!expr || at<uint8_t>(expr, 8) != 228 || at<uint8_t>(expr, 9) != 28 || at<uint64_t>(expr, 88) ||
+                at<uint64_t>(expr, 72) != at<uint64_t>(node, 104) || key.direction < 2 || key.direction > 3 ||
+                key.nulls < 2 || key.nulls > 3) unsupported();
+            auto index = at<uint64_t>(expr, 80);
+            if (index >= stmt.types.size() || !(expression_type(expr) == stmt.types[index])) unsupported();
+            order += order.empty() ? " ORDER BY " : ", ";
+            order += std::to_string(index + 1);
+            order += key.direction == 2 ? " ASC" : " DESC";
+            order += key.nulls == 2 ? " NULLS FIRST" : " NULLS LAST";
+        }
+        suffix.insert(0, order);
+    }
+    auto &root = *node;
     auto width = stmt.types.size();
     if (!width || width > 4096 || stmt.names.size() != width || stmt.set_operation ||
         !stmt.children.empty() || !stmt.binders.empty() || !stmt.originals.empty() ||
@@ -139,7 +191,7 @@ Text render(const Bound &stmt) {
             inputs = &at<Values>(root.children[0].get());
         else check_dummy(root);
     } else if (root.kind == expression_get) {
-        inputs = &at<Values>(stmt.plan.get());
+        inputs = &at<Values>(node);
         if (inputs->types != stmt.types) unsupported();
     } else unsupported();
 
@@ -150,7 +202,7 @@ Text render(const Bound &stmt) {
                                        : "c" + std::to_string(i);
         sql += " AS " + identifier(stmt.names[i]);
     }
-    if (!inputs) return sql;
+    if (!inputs) return sql + suffix;
     check_dummy(inputs->node);
     auto columns = inputs->types.size();
     if (!columns || columns > 4096 || inputs->rows.empty() || inputs->rows.size() > 65536 / columns ||
@@ -172,7 +224,7 @@ Text render(const Bound &stmt) {
         if (i) sql += ", ";
         sql += "c" + std::to_string(i);
     }
-    return sql + ")";
+    return sql + ")" + suffix;
 }
 
 Shared prql_state(const Module &m, void *client) {
@@ -228,7 +280,7 @@ void capture_operators(Module &m, const std::vector<Shared> &operators) {
     }
     if (m.operators.empty()) return;
     if (!m.syntax_state)
-        m.skip(m.name, "operator binding handles SELECT failures returning projections or VALUES. DDL and physical operators are unsupported");
+        m.skip(m.name, "operator binding handles failed SELECTs with projections, VALUES, ORDER BY and LIMIT. DDL and physical source plans are unsupported");
     add_hook(m, "operator", [&m](const Text &action, const Text &key, const Text &sql) -> std::optional<Text> {
         if (action != "bind" || key != "query") return {};
         Context context(m, Context::Role::bind);
@@ -253,7 +305,7 @@ std::optional<Text> bind_operator(Module &m, void *client, const ParserHook &hoo
 namespace ibcpp {
 namespace {
 [[noreturn]] void invalid_physical() {
-    throw std::runtime_error("unsupported C++ physical operator: expected a schema-preserving unary tap");
+    throw std::runtime_error("unsupported C++ physical operator: expected a synchronous schema-preserving unary operator");
 }
 
 template<class F> F dispatch(void *object, size_t slot) {
@@ -368,16 +420,26 @@ struct Execution {
     void *pipeline = nullptr;
 };
 
-struct Tap {
+struct Unary {
     Owned logical;
     InputEdge input;
     PhysicalPlan plan;
     void *op = nullptr;
     Owned global, local;
-    bool done = false;
+    bool observer, flush, done = false;
+    std::vector<uint64_t> tags;
+    std::unique_ptr<Chunk> pending;
 
-    Tap(Owned wrapper, void *client, Node &child, LogicalInput::Bindings bindings)
-        : logical(std::move(wrapper)), input(child) {
+    Unary(Owned wrapper, void *client, Node &child, LogicalInput::Bindings bindings, bool observer)
+        : logical(std::move(wrapper)), input(child), observer(observer) {
+        Module schema;
+        if (input.types.size() > 4096) invalid_physical();
+        for (auto &type : input.types) {
+            auto tag = read_type(schema, &type);
+            if (!tag || (tag > IB_INTERVAL && tag != IB_TIMESTAMP_S && tag != IB_TIMESTAMP_MS &&
+                         (tag >> 16) != 1) || !(make_type(schema, tag) == type)) invalid_physical();
+            tags.push_back(tag);
+        }
         input.arena = &plan.arena;
         auto &op_node = at<Node>(logical.get());
         auto *source = new LogicalInput(input, child, std::move(bindings));
@@ -389,9 +451,10 @@ struct Tap {
             op_node.children.size() != 1 || op_node.children.front().get() != source || at<Types>(op, 48) != input.types ||
             at<uint64_t>(op, 32) != 1 || !at<void *>(op, 16) || at<void *>(at<void *>(op, 16), 8) != &input)
             invalid_physical();
-        // Reject operators requiring a second pipeline, buffering,
-        // reordering, or a source/sink lifecycle.
-        for (auto slot : {19, 20, 27, 44})
+        // No Pipeline/Event scheduler, sources, sinks or order changes.
+        flush = dispatch<bool (*)(void *)>(op, 19)(op);
+        if (observer && flush) invalid_physical();
+        for (auto slot : {20, 27, 44})
             if (dispatch<bool (*)(void *)>(op, slot)(op)) invalid_physical();
         if (dispatch<uint8_t (*)(void *)>(op, 21)(op) != 1) invalid_physical();
     }
@@ -411,7 +474,8 @@ struct Tap {
         global.reset();
     }
 
-    void execute(Module &, Execution &, std::string_view);
+    Text step(Module &, Execution &, std::string_view);
+    Text output(Chunk &, const char *status) const;
 };
 
 uint64_t integer(std::string_view token) {
@@ -421,8 +485,67 @@ uint64_t integer(std::string_view token) {
     return value;
 }
 
-void Tap::execute(Module &m, Execution &exec, std::string_view data) {
+// Serialize validated native lanes in the same column-major order as
+// the host. Preserve the raw interval, hugeint and floating-point bits.
+Text Unary::output(Chunk &out, const char *status) const {
+    auto n = out.size();
+    if (n > 2048 || n * tags.size() > 65536) invalid_physical();
+    Text result = Text(status) + "\n" + std::to_string(n);
+    std::vector<ib_field> fields;
+    for (auto tag : tags) fields.push_back({nullptr, tag});
+    ipc::Storage storage;
+    struct Call : ib_call {
+        ~Call() { if (release) release(owner); }
+    } call{};
+    call.count = n;
+    // Validate the schema even if the callback emitted no rows.
+    if (!tags.empty()) call.out = storage.allocate(fields.data(), fields.size(), n ? n : 1);
+    out.copy(call, n);
+    for (size_t i = 0; i < tags.size() && n; ++i) {
+        auto &column = call.out[i];
+        for (size_t j = 0; j < n; ++j) {
+            result += '\n';
+            if (!column.valid[j]) {
+                result += 'n';
+            } else if (tags[i] == IB_VARCHAR || tags[i] == IB_BLOB || tags[i] == IB_UUID) {
+                const auto &value = static_cast<ib_string *>(column.data)[j];
+                if (value.size > (8u << 20)) invalid_physical();
+                result += 'x';
+                constexpr char hex[] = "0123456789abcdef";
+                for (size_t k = 0; k < value.size; ++k) {
+                    auto byte = static_cast<uint8_t>(value.data[k]);
+                    result += hex[byte >> 4];
+                    result += hex[byte & 15];
+                }
+            } else {
+                auto width = ipc::width(tags[i]);
+                if (width != 8 && width != 16) invalid_physical();
+                int64_t words[2];
+                std::memcpy(words, static_cast<char *>(column.data) + j * width, width);
+                result += std::to_string(words[0]);
+                if (width == 16) result += "/" + std::to_string(words[1]);
+            }
+            if (result.size() > (32u << 20)) invalid_physical();
+        }
+    }
+    return result;
+}
+
+Text Unary::step(Module &m, Execution &exec, std::string_view data) {
     if (!local || done) invalid_physical();
+    Chunk out(m, tags, 0, &input.types);
+    if (data.empty()) {
+        if (pending) invalid_physical();
+        if (flush) {
+            using Final = uint8_t (*)(void *, Execution &, void *, void *, void *);
+            auto result = dispatch<Final>(op, 13)(op, exec, out.chunk(), global.get(), local.get());
+            if (!result) return output(out, "more");
+            if (result != 1) invalid_physical();
+        }
+        auto reply = observer ? Text("ok") : output(out, "end");
+        finish(exec);
+        return reply;
+    }
     auto field = [&] {
         auto newline = data.find('\n');
         if (newline == data.npos) invalid_physical();
@@ -430,26 +553,35 @@ void Tap::execute(Module &m, Execution &exec, std::string_view data) {
         data.remove_prefix(newline + 1);
         return token;
     };
-    auto rows = integer(field());
-    if (!rows || rows > 2048 || input.types.size() > 4096) invalid_physical();
-    std::vector<uint64_t> tags(input.types.size());
-    Chunk in(m, tags, rows, &input.types), out(m, tags, 0, &input.types);
-    auto original = data;
-    for (size_t i = 0; i < input.types.size(); ++i) {
-        auto tag = integer(field());
-        if (!(make_type(m, tag) == input.types[i])) invalid_physical();
-        for (size_t j = 0; j < rows; ++j)
-            set_vector_value(in.vector(i), j, physical_literal(m, tag, field()));
+    if (pending) {
+        if (data != "more") invalid_physical();
+    } else {
+        auto rows = integer(field());
+        if (!rows || rows > 2048 || rows * tags.size() > 65536) invalid_physical();
+        pending = std::make_unique<Chunk>(m, tags, rows, &input.types);
+        auto original = data;
+        for (size_t i = 0; i < tags.size(); ++i) {
+            if (integer(field()) != tags[i]) invalid_physical();
+            for (size_t j = 0; j < rows; ++j)
+                set_vector_value(pending->vector(i), j, physical_literal(m, tags[i], field()));
+        }
+        if (!data.empty()) invalid_physical();
+        data = original;
     }
-    if (!data.empty()) invalid_physical();
+    auto rows = pending->size();
     using Execute = uint8_t (*)(void *, Execution &, void *, void *, void *, void *);
-    auto status = dispatch<Execute>(op, 12)(op, exec, in.chunk(), out.chunk(), global.get(), local.get());
+    auto status = dispatch<Execute>(op, 12)(op, exec, pending->chunk(), out.chunk(), global.get(), local.get());
+    if (!observer) {
+        if (status > 2 || (status == 2 && out.size())) invalid_physical();
+        auto reply = output(out, status == 1 ? "more" : status == 2 ? "end" : "next");
+        if (status != 1) pending.reset();
+        if (status == 2) finish(exec);
+        return reply;
+    }
     if (status || out.size() != rows)
         throw std::runtime_error("C++ tap changed cardinality or requested another batch");
-    // Comparing to the original wire values also catches an in-place
-    // modification if the package returned a reference to its input.
-    data = original;
-    for (size_t i = 0; i < input.types.size(); ++i) {
+    // Compare against the wire copy even if the tap modified its input in place.
+    for (size_t i = 0; i < tags.size(); ++i) {
         auto tag = integer(field());
         for (size_t j = 0; j < rows; ++j) {
             auto value = chunk_value(out.chunk(), i, j);
@@ -457,6 +589,8 @@ void Tap::execute(Module &m, Execution &exec, std::string_view data) {
                 throw std::runtime_error("C++ tap changed a column value");
         }
     }
+    pending.reset();
+    return "ok";
 }
 
 struct OperatorQuery {
@@ -501,7 +635,7 @@ struct OperatorRun {
     std::shared_ptr<OperatorQuery> query;
     Execution::Thread thread;
     Execution exec;
-    std::map<Text, std::unique_ptr<Tap>> taps;
+    std::vector<std::pair<Text, std::unique_ptr<Unary>>> stages;
     bool started = false;
     explicit OperatorRun(void *p) : client(at<std::weak_ptr<void>>(p).lock()), exec{p, &thread} {}
     ~OperatorRun() {
@@ -509,26 +643,36 @@ struct OperatorRun {
     }
 
     void collect(Owned &ptr, const Text &path) {
-        if (!ptr) return;
-        if (path.size() > 129) invalid_physical();
-        auto &node = at<Node>(ptr.get());
-        if (node.kind == 255) {
+        if (!ptr || path.size() > 129) invalid_physical();
+        // Unwrap inside out so every stage receives the same validated
+        // host bindings. Opaque operators cannot be traversed this way.
+        std::vector<std::pair<Owned, bool>> chain;
+        while (at<Node>(ptr.get()).kind == 255) {
+            auto &node = at<Node>(ptr.get());
             if (node.children.size() != 1 || !node.children[0] || !node.expressions.empty() ||
-                taps.size() >= 4096) invalid_physical();
-            auto &child = at<Node>(node.children[0].get());
-            if (child.kind == 255) invalid_physical();
+                chain.size() >= 128 || stages.size() + chain.size() >= 4096) invalid_physical();
             // This explicit opt-in permits standard traversal and binding
             // checks. An opaque logical operator may own a separate tree.
             auto *id = dispatch<const Text *(*)(void *)>(ptr.get(), 18)(ptr.get());
             if (!id || id->empty()) invalid_physical();
-            if (node.types.empty()) dispatch<void (*)(void *)>(ptr.get(), 16)(ptr.get());
+            // The query-flow observer promises exact passthrough. The
+            // general verification identifier promises only bindings/types.
+            chain.emplace_back(std::move(ptr), *id == "duckdb_query_flow.tap");
+            ptr = std::move(node.children.front());
+        }
+        auto &child = at<Node>(ptr.get());
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            auto &wrapper = it->first;
+            auto &node = at<Node>(wrapper.get());
+            node.children.front() = std::move(ptr);
+            if (node.types.empty()) dispatch<void (*)(void *)>(wrapper.get(), 16)(wrapper.get());
             using Get = LogicalInput::Bindings (*)(void *);
             auto bindings = dispatch<Get>(&child, 3)(&child);
             if (node.types != child.types || bindings.size() != child.types.size() ||
-                dispatch<Get>(ptr.get(), 3)(ptr.get()) != bindings) invalid_physical();
-            Owned wrapper = std::move(ptr);
+                dispatch<Get>(wrapper.get(), 3)(wrapper.get()) != bindings) invalid_physical();
             ptr = std::move(node.children.front());
-            taps.emplace(path, std::make_unique<Tap>(std::move(wrapper), exec.client, child, std::move(bindings)));
+            stages.emplace_back(path, std::make_unique<Unary>(std::move(wrapper), exec.client, child,
+                                                             std::move(bindings), it->second));
         }
         auto &children = at<Node>(ptr.get()).children;
         for (size_t i = 0; i < children.size(); ++i) collect(children[i], path + std::to_string(i));
@@ -579,13 +723,13 @@ const Owned &physical_root(Module &m, void *client, Text &result, Owned &plan, c
     auto &state = physical(m);
     auto run = std::make_unique<OperatorRun>(client);
     run->collect(plan, "r");
-    if (run->taps.empty()) return plan;
+    if (run->stages.empty()) return plan;
     if (state.action != "optimize" || !run->client || plan.get() != expected) invalid_physical();
     run->query = state.planning.lock();
     run->thread.logger = make_logger(m, true, run->client);
     state.active = std::move(run);
     Text header = "^" + std::to_string(++state.generation);
-    for (auto &item : state.active->taps) header += ":" + item.first;
+    for (auto &item : state.active->stages) header += (item.second->observer ? ":" : ":+") + item.first;
     result.insert(0, header + "\n");
     return plan;
 }
@@ -603,21 +747,20 @@ std::optional<Text> run_physical(Module &m, const Text &key, const Text &payload
         } else if (cmd == "begin") {
             if (run.started) invalid_physical();
             run.started = true;
-            for (auto &entry : run.taps) entry.second->open(run.exec);
+            for (auto &entry : run.stages) entry.second->open(run.exec);
         } else if (cmd == "finish") {
             if (!run.started) invalid_physical();
-            for (auto &entry : run.taps) if (!entry.second->done) invalid_physical();
-            run.taps.clear();
+            for (auto &entry : run.stages) if (!entry.second->done) invalid_physical();
+            run.stages.clear();
             if (run.query) {
                 end_callback_query(run.query->scope, nullptr);
                 run.query->scope.reset();
             }
             state.active.reset();
         } else {
-            auto it = run.taps.find(cmd);
-            if (!run.started || it == run.taps.end()) invalid_physical();
-            if (payload.empty()) it->second->finish(run.exec);
-            else it->second->execute(m, run.exec, payload);
+            auto index = integer(cmd);
+            if (!run.started || index >= run.stages.size()) invalid_physical();
+            return run.stages[index].second->step(m, run.exec, payload);
         }
         return "ok";
     } catch (...) {

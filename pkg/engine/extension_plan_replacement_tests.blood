@@ -1,0 +1,100 @@
+namespace engine
+
+test "a structural planner reply may move and remove bound scans without changing their arguments" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let s = planning_bound("select i as k from range(2) a(i) cross join range(5) b(j)")?
+        let .Some(original) = planning_projection(s) else { assert false; return }
+        let sections = original.split("P1\nJ0:0\n")
+        assert sections.len() == 2
+        let lines = sections[1].split("\n")
+        let first = "#0:1:72616e6765\n${lines[1]}\n"
+        let second = "#1:1:72616e6765\n${lines[3]}\n"
+        let head = "${sections[0]}~\n"
+        let before = s.columns.len()
+        let joined = "J0:1\n$second${first}1:c0,2,r0,r1\n"
+        let ordered = "S0:1:0\nS1:n:0\nP1\n${joined}2::r0\n0:0:2:m1,5,r0\n"
+        for invalid in [
+            ordered.replace("#1:", "#0:"), ordered.replace("#0:", "#2:"),
+            ordered.replace("72616e6765", "78"), ordered.replace("2::r0", "2::r2"),
+            ordered.replace("2::r0", "5::1"), ordered.replace("2::r0", "2:00:r0"),
+            ordered.replace("S0:1:", "S0:9223372036854775808:"), "$ordered.\n",
+        ] {
+            assert (try apply_projection(mut s, "$head$invalid", false, true)) is .Err(_)
+            assert s.columns.len() == before && planning_projection(s) == .Some(original.clone())
+        }
+        let reordered = s.clone()
+        apply_projection(mut reordered, "$head$ordered", false, true)?
+        let joined_result_plan = Prepared { statement: move reordered, tables: [] }
+        let joined_result = joined_result_plan.run(pool, scan.ScanOptions {})?
+        assert joined_result.rows() == 1 && joined_result.show(0, 0) == "1"
+
+        let body = "P1\n?1\n${second}1:c3,2,r0,2\n2:6b:m0,r0,10\n"
+        apply_projection(mut s, "$head$body", false)?
+        assert s.output == [before]
+        let result_plan = Prepared { statement: optimize(s), tables: [] }
+        let result = result_plan.run(pool, scan.ScanOptions {})?
+        assert result.rows() == 2 && result.show(0, 0) == "13" && result.show(1, 0) == "14"
+    }
+}
+
+test "structural replies validate every VALUES row and preserve set multiplicity and SQL widths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let original = planning_bound("select 1::smallint as k")?
+        let head = "!1\n9:6b\n~\n"
+        let rows = "@2:1\n9:1\n9:2\n"
+        for bad in ["@1:1\n9:32768\n", "@2:1\n9:1\n5:2\n", "@65537:0\n", "U0\n${rows}@1:1\n2:1\n", "P1\n.\n9::r0\n"] {
+            assert (try apply_projection(mut original, "$head$bad", false)) is .Err(_)
+        }
+        for (code, n) in [("0", 4u64), ("1", 2), ("2", 2), ("3", 0), ("4", 2), ("5", 0)] {
+            let s = original.clone()
+            apply_projection(mut s, "${head}U$code\n$rows$rows", false)?
+            assert planning_projection(s) is .Some(_)
+            let result_plan = Prepared { statement: optimize(s), tables: [] }
+            let result = result_plan.run(pool, scan.ScanOptions {})?
+            assert result.rows() == n
+        }
+        apply_projection(mut original, "${head}S0:0:0\nP1\n.\n9::n\n", false)?
+        let empty_plan = Prepared { statement: optimize(original), tables: [] }
+        let empty = empty_plan.run(pool, scan.ScanOptions {})?
+        assert empty.rows() == 0
+    }
+}
+
+test "a structural rewrite checks definition dependencies and rebinds aggregate arguments" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let s = planning_bound("with q as (select i as v from range(5) t(i)) select (select max(v) from q) as k")?
+        let .Some(payload) = planning_projection(s) else { assert false; return }
+        let changed = payload.replace("C0:", "~\nC0:").replace("G0:1\n", "G0:1:0\n?1\n").replace("R0\n", "R0\n1:c2,2,r0,3\n").replace("#1:", "#0:1:")
+        for bad in [changed.replace("G0:1:0", "G0:1:1"), changed.replace("c2,2,r0,3", "c2,2,b0,3"), changed.replace("R0\n", "R1\n")] {
+            assert (try apply_projection(mut s, bad, false)) is .Err(_)
+            assert planning_projection(s) == .Some(payload.clone())
+        }
+        apply_projection(mut s, changed, false)?
+        let result_plan = Prepared { statement: optimize(s), tables: [] }
+        let result = result_plan.run(pool, scan.ScanOptions {})?
+        assert result.rows() == 1 && result.show(0, 0) == "2"
+    }
+}
+
+test "an inserted limit preserves a bound window frame and rejects invented calls" {
+    let s = planning_bound("select lag(i) over (order by i rows between 1 preceding and current row) as k from range(4) t(i)")?
+    let .Some(payload) = planning_projection(s) else { assert false; return }
+    let at = payload.find("P1\n")?
+    let head = payload[0..at].clone()
+    let tree = payload[at..].clone()
+    let inserted = "${head}~\nS0:2:0\n$tree"
+    let changed = inserted.replace("W1\n", "W1:0\n").replace("#1:", "#0:1:")
+    assert changed.contains("W1:0\n") && changed.contains(":r-1:")
+    for bad in [changed.replace("W1:0", "W1:1"), changed.replace(":r-1:", ":r-2:"), changed.replace("lag:2:r0", "lag:2:r2")] {
+        assert (try apply_projection(mut s, bad, false)) is .Err(_)
+    }
+    apply_projection(mut s, changed, false)?
+    let .Some(again) = planning_projection(s) else { assert false; return }
+    assert again == "${head}S0:2:0\n$tree"
+}

@@ -13,6 +13,8 @@
 
 #ifdef IB_DUCKDB_HEADERS
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/transaction/transaction.hpp"
 static_assert(sizeof(duckdb::Connection) == 24);
@@ -22,7 +24,17 @@ static_assert(sizeof(duckdb::PreparedStatement) == 528);
 namespace duckdb {
 struct DatabaseInstance;
 struct AttachedDatabase;
-struct ClientContext;
+struct ClientContext {
+    void RunFunctionInTransaction(const std::function<void()> &, bool = true);
+};
+struct DuckDB {
+    std::shared_ptr<DatabaseInstance> instance;
+    explicit DuckDB(DatabaseInstance &);
+    ~DuckDB();
+    bool ExtensionIsLoaded(const std::string &);
+    uint64_t NumberOfThreads();
+    static uint64_t StandardVectorSize();
+};
 struct Transaction {
     static Transaction &Get(ClientContext &, AttachedDatabase &);
 };
@@ -54,6 +66,27 @@ struct Identifier {
     std::string name;
     const std::string &GetIdentifierName() const { return name; }
 };
+struct SettingLookupResult {
+    uint8_t scope;
+    operator bool() const { return scope != 3; }
+};
+struct DatabaseInstance {
+    SettingLookupResult TryGetCurrentSetting(const Identifier &, Value &) const;
+};
+template<class T, bool = true> struct shared_ptr { std::shared_ptr<T> value; };
+template<class T, class D = std::default_delete<T>, bool = true>
+struct unique_ptr : std::unique_ptr<T, D> { using std::unique_ptr<T, D>::unique_ptr; };
+enum class StatementType : uint8_t { SELECT_STATEMENT = 1 };
+struct SQLStatement {
+    explicit SQLStatement(StatementType type) : type(type) {}
+    virtual ~SQLStatement() = default;
+    virtual std::string ToString() const = 0;
+    virtual unique_ptr<SQLStatement> Copy() const = 0;
+    StatementType type;
+    char state[79]{};
+    std::string query;
+};
+struct ResultFormat;
 struct ColumnDataRow {
     DataChunk &chunk;
     uint64_t row, base;
@@ -146,9 +179,13 @@ struct PreparedStatement {
     std::unique_ptr<QueryResult> Submit(vector<Value> &, const QueryParameters & = {});
 };
 struct Connection {
-    std::shared_ptr<void> context;
+    std::shared_ptr<ClientContext> context;
     uint64_t id;
     explicit Connection(DatabaseInstance &);
+    explicit Connection(DuckDB &);
+    std::unique_ptr<QueryResult> Query(unique_ptr<SQLStatement>, shared_ptr<ResultFormat> = {});
+    std::unique_ptr<QueryResult> Submit(unique_ptr<SQLStatement>, vector<Value> &, const QueryParameters & = {});
+    std::unique_ptr<PreparedStatement> Prepare(unique_ptr<SQLStatement>);
     Connection(Connection &&) noexcept;
     Connection &operator=(Connection &&) noexcept;
     ~Connection();
@@ -161,6 +198,7 @@ struct Connection {
 }
 #endif
 
+static_assert(sizeof(duckdb::SQLStatement) == 120);
 static_assert(sizeof(duckdb::ColumnDataCollection) == 120);
 static_assert(sizeof(duckdb::ColumnDataRowCollection) == 192);
 static_assert(sizeof(duckdb::ColumnDataRow) == 24);
@@ -257,6 +295,67 @@ int64_t install_macro(void *state, const std::string &sql, uint8_t conflict) {
     using Add = void *(*)(void *, Transaction, CreateMacro &);
     at<Add>(at<void *>(schema), (legacy ? 21 : 22) * 8)(schema, transaction, info);
     return 1;
+}
+
+// Like a rewritten statement, the tree renders differently from the source
+// script retained for diagnostics. Rendering and destruction run in the package.
+struct Rewritten : duckdb::SQLStatement {
+    std::string sql;
+    explicit Rewritten(const std::string &text)
+        : SQLStatement(duckdb::StatementType::SELECT_STATEMENT), sql(text) {
+        query = "select -1::bigint; select -2::bigint";
+    }
+    std::string ToString() const override { return sql; }
+    duckdb::unique_ptr<duckdb::SQLStatement> Copy() const override {
+        return duckdb::unique_ptr<duckdb::SQLStatement>(new Rewritten(sql));
+    }
+};
+
+int64_t parsed(duckdb::DatabaseInstance &db, const std::string &sql) {
+    using namespace duckdb;
+    auto connection = [&] {
+        DuckDB handle(db);
+        if (handle.instance.get() != &db || !handle.ExtensionIsLoaded("cppquery") ||
+            handle.NumberOfThreads() != 1 || DuckDB::StandardVectorSize() != 2048)
+            throw std::runtime_error("incorrect worker database handle");
+        Value setting(nullptr);
+        if (!db.TryGetCurrentSetting(Identifier{"autoload_known_extensions"}, setting) ||
+            setting.GetValue<bool>() || db.TryGetCurrentSetting(Identifier{"missing_worker_setting"}, setting))
+            throw std::runtime_error("incorrect database setting scope");
+        return Connection(handle);
+    }();
+
+    bool ran = false;
+    connection.context->RunFunctionInTransaction([&] { ran = connection.HasActiveTransaction(); });
+    if (!ran || connection.HasActiveTransaction()) throw std::runtime_error("catalog callback lost transaction");
+    try {
+        connection.context->RunFunctionInTransaction([] { throw std::runtime_error("catalog failure"); });
+        throw std::runtime_error("catalog exception swallowed");
+    } catch (const std::runtime_error &e) {
+        if (std::string(e.what()) != "catalog failure" || connection.HasActiveTransaction()) throw;
+    }
+
+    auto value = [](auto result) {
+        if (result->HasError()) throw std::runtime_error(result->GetError());
+        if (result->RowCount() != 1 || result->ColumnCount() != 1)
+            throw std::runtime_error("expected one scalar result");
+        return result->Fetch()->GetValue(0, 0).template GetValue<int64_t>();
+    };
+    auto statement = [](const std::string &text) {
+        return duckdb::unique_ptr<SQLStatement>(new Rewritten(text));
+    };
+    auto direct = value(connection.Query(statement(sql)));
+    auto bound = connection.Prepare(statement("select ?::bigint as n"));
+    if (bound->HasError()) throw std::runtime_error(bound->GetError());
+    vector<Value> args;
+    args.push_back(Value::BIGINT(direct));
+    if (value(bound->Execute(args)) != direct ||
+        value(connection.Submit(statement("select ?::bigint as n"), args)) != direct)
+        throw std::runtime_error("parsed statement lost bound parameter");
+    auto invalid = connection.Prepare(duckdb::unique_ptr<SQLStatement>{});
+    if (!invalid->HasError() || invalid->GetError().find("missing nested SQL statement") == std::string::npos)
+        throw std::runtime_error("null SQL statement accepted");
+    return direct;
 }
 
 int64_t prepared(duckdb::DatabaseInstance &db, const std::string &sql) {
@@ -498,5 +597,7 @@ void cppquery_duckdb_cpp_init(duckdb::ExtensionLoader &loader) {
     publish("cpp_macro", [](void *state, const std::string &sql) { return install_macro(state, sql, 2); });
     publish("cpp_macro_if_absent", [](void *state, const std::string &sql) { return install_macro(state, sql, 1); });
     publish("cpp_prepared", prepared);
+    duckdb::Connection registration(db);
+    registration.context->RunFunctionInTransaction([&] { publish("cpp_parsed", parsed); });
     publish("cpp_collect", collect);
 }

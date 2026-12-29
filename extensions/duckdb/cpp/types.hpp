@@ -50,6 +50,8 @@ static_assert(offsetof(Value, data) == 16 && offsetof(Value, info) == 32);
 
 uint8_t logical_id(const void *logical);
 bool is_any(const LogicalType &);
+bool is_lambda(const LogicalType &);
+LogicalType lambda_type();
 bool has_any(const LogicalType &);
 bool has_template(const LogicalType &);
 using TemplateTypes = std::map<std::string, LogicalType>;

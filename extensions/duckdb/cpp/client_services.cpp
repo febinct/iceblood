@@ -88,6 +88,11 @@ DatabaseManager &DatabaseInstance::GetDatabaseManager() {
     return *at<DatabaseManager *>(this, m.version == "v2.0.0" ? 1656 : 1712);
 }
 
+uint8_t DatabaseInstance::TryGetCurrentSetting(const Identifier &key, Value &result) const {
+    auto &m = ibcpp::connection_module(const_cast<DatabaseInstance *>(this));
+    return ibcpp::lookup_setting(m, at<std::string>(&key), at<ibcpp::Value>(&result));
+}
+
 ClientData &ClientData::Get(ClientContext &client) {
     auto &m = ibcpp::connection_module(&DatabaseInstance::GetDatabase(client));
     return *at<ClientData *>(&client, m.version == "v2.0.0" ? 552 : 576);

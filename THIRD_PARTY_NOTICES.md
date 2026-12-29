@@ -46,6 +46,14 @@ The notebook window is also linked with `pkg/ui`, `pkg/md`, `pkg/ansi` and `pkg/
 | `pkg/sql/function_rows.blood` | Names, descriptions, examples and signatures of DuckDB's functions, exported from `duckdb_functions()` |
 | `pkg/engine/pg_calls.blood` | PostgreSQL catalog functions and their constants: DuckDB's `default_functions.cpp` |
 
+## DuckDB Spatial
+
+<https://github.com/duckdb/duckdb-spatial>. Copyright 2018-2025 Stichting DuckDB Foundation. [MIT License](#mit-license).
+
+| File | Adapted from |
+| --- | --- |
+| `extensions/duckdb/cpp/window.cpp` | Partition clustering rules, K-means initialization and summation order from `src/spatial/modules/main/spatial_functions_window.cpp` at `37bff11a` |
+
 ## {fmt}
 
 <https://github.com/fmtlib/fmt>, in the version DuckDB vendors. Copyright (c) 2012 - present, Victor Zverovich.
@@ -62,7 +70,7 @@ The notebook window is also linked with `pkg/ui`, `pkg/md`, `pkg/ansi` and `pkg/
 
 | File | Adapted from |
 | --- | --- |
-| `pkg/exec/chance.blood` | The PCG32 generator: `pcg_random.hpp` |
+| `pkg/exec/chance.blood`, `extensions/duckdb/cpp/window.cpp` | The PCG32 generator: `pcg_random.hpp` |
 
 ## rapidfuzz jaro_winkler
 

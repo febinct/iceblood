@@ -255,6 +255,14 @@ bool variable_array(const LogicalType &type) {
 bool is_any(const LogicalType &type) {
     return type.id() == any_id && parameter_target(type).id() == any_id;
 }
+// LAMBDA has a UINT8 placeholder in a DuckDB DataChunk, but no SQL
+// value. Only the declaration and bound expression paths expose it.
+LogicalType lambda_type() { return LogicalType(new TypeInfo(0, 106, 2)); }
+bool is_lambda(const LogicalType &type) {
+    return type.id() == 106 && type.physical() == 2 && !type.info->kind &&
+           type.alias().empty() && !type.has_extension();
+}
+
 LogicalType LogicalType::child() const {
     if (info->kind == array_info) return param<ArrayParameters>(info).child;
     if (info->kind != list_info) throw std::runtime_error("expected a list or map");

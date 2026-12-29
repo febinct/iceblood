@@ -275,6 +275,17 @@ bool capture_pragma(Module &m, uint8_t kind, const std::string &name, void *info
     return true;
 }
 
+// A grammar may expand a zero-argument query PRAGMA. Never run an
+// execute callback while parsing, even when a package overloads the name.
+std::string pragma_query(Module &m, const std::string &name) {
+    auto state = std::static_pointer_cast<Registry>(m.pragma_state);
+    if (!state || !state->count(name)) throw std::runtime_error("missing query PRAGMA: " + name);
+    Definitions queries;
+    for (auto &def : state->at(name))
+        if (callbacks(def.get()).query) queries.push_back(def);
+    return invoke(m, name, queries, {}).substr(1);
+}
+
 void publish_pragmas(Module &m) {
     auto state = std::static_pointer_cast<Registry>(m.pragma_state);
     if (!state || state->empty()) return;

@@ -57,6 +57,8 @@ extern "C" {
 #define IB_BIT 41
 #define IB_BIGNUM 42
 #define IB_ANY_UNION 43
+/* Declaration only. A lambda expression never occupies a vector slot. */
+#define IB_LAMBDA 44
 /* An ANY overload with a custom implicit cast cost. Cost 5 is IB_ANY.
    These are declaration tags only. Vectors always use concrete tags. */
 #define IB_ANY_COST_BASE UINT64_C(0x4000)
@@ -117,6 +119,11 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
    supplies the SQL of a single read-only query in its VARCHAR slot. */
 #define IB_TABLE_INPUT_SHIFT 24
 #define IB_TABLE_INPUT_MASK (UINT64_C(8191) << IB_TABLE_INPUT_SHIFT)
+/* IB_SCALAR with a fixed signature, IB_RESOLVE_SCALAR, IB_CONSTANT_ARGUMENTS
+   and IB_CALLED_ON_NULL. The resolver must confirm the declared result.
+   OVER is required. Each call gets a complete partition in window order,
+   including NULLs. The window frame does not restrict these functions. */
+#define IB_WINDOW (UINT64_C(1) << 37)
 /* Type aliases on a function signature. Append :<result>:<arg0>:... to
    the name, with UTF-8 names encoded in hex. An empty field denotes no
    alias. Lists of aliases use the SQL [] suffix. Vector tags keep their
@@ -158,6 +165,16 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
    division on the two original operands, in their original order.
    The host binds the operator and handles promotion and execution. */
 #define IB_REWRITE_SCALAR 262144
+/* Host list kernels. Select one operation in this two-bit field on an
+   IB_SCALAR with no callbacks or state. Arguments are IB_ANY_LIST,
+   IB_LAMBDA and, for a seeded reduction only, IB_ANY. Result is IB_ANY.
+   IB_PARAMETERS may name required positional slots. NULL lists yield
+   NULL. The host binds the body with the element, optional 1-based
+   index and captures. Reductions prepend the accumulator. */
+#define IB_LAMBDA_TRANSFORM (UINT64_C(1) << 22)
+#define IB_LAMBDA_FILTER (UINT64_C(2) << 22)
+#define IB_LAMBDA_REDUCE (UINT64_C(3) << 22)
+#define IB_LAMBDA_MASK (UINT64_C(3) << 22)
 /* Scalar or aggregate. Accept independently collated text arguments
    and return uncollated text. Bytes are passed unchanged. */
 #define IB_IGNORE_COLLATION 256

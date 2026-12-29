@@ -1,0 +1,138 @@
+/// Statement-local type numbers are unrelated to a module's registrations.
+/// Send the descriptor graph once, in child-first order, and check it on
+/// return. Only the original statement can introduce a nested SQL type.
+namespace engine
+
+priv fn planning_sql_tag(s: Statement, tag: u64) -> Option<exec.Type> {
+    if tag >= extension.NESTED {
+        let i = tag - extension.NESTED
+        if i >= s.shapes.len() || i >= 1024 { return .None }
+        return .Some(.Nested(i.to_u32()))
+    }
+    let t = exec.extension_type(tag)
+    if planning_tag(t) != .Some(tag) { return .None }
+    .Some(t)
+}
+
+priv fn planning_schema(s: Statement, mut w: PlanningText) -> bool {
+    if s.shapes.len() == 0 { return true }
+    if s.shapes.len() > 1024 { return false }
+    let shapes: Vec<extension.Shape> = []
+    let roots: Vec<str> = []
+    let left: u64 = 64 * 1024 * 1024
+    for i in 0..s.shapes.len() {
+        let typ = exec.Type.Nested(i.to_u32())
+        let .Ok(tag) = try native_result_type(s.shapes, typ, mut shapes, mut left) else { return false }
+        if tag < extension.NESTED { return false }
+        roots.push("$tag")
+    }
+    if !planning_fixed(mut w, "^${shapes.len()}:${std.text.join(roots, ",")}") { return false }
+    for shape in shapes {
+        if shape.kind == extension.GEOGRAPHY { return false }
+        let parts: Vec<str> = ["${shape.kind}"]
+        for field in shape.fields {
+            if field.name.len() > 4095 || field.name.contains("\0") { return false }
+            parts.push("${field.kind}")
+            parts.push(objstore.hex(std.bytes.of_str(field.name)))
+        }
+        if !planning_fixed(mut w, std.text.join(parts, ":")) { return false }
+    }
+    true
+}
+
+priv fn planning_part_type(s: Statement, parts: Vec<tabular.Part>, i: u64) -> Option<exec.Type> {
+    if i >= parts.len() { return .None }
+    if parts[i].form == .Value && !parts[i].typ.is_rich() { return part_kind(parts[i]) }
+    let k = (try s.shapes.index_of(exec.part_at(parts, i))).ok()?
+    .Some(.Nested(k.to_u32()))
+}
+
+priv fn planning_pack(s: Statement, t: exec.Type, n: u64) -> Option<(str, Vec<exec.Type>)> {
+    let .Nested(k) = t else { return .None }
+    let parts: Vec<tabular.Part> = s.shapes[k.to_u64()].clone()
+    if parts.len() < 2 || n > 4096 { return .None }
+    if parts[0].form == .List {
+        let item = planning_part_type(s, parts, 1)?
+        return .Some(("list_value", [item for _ in 0..n]))
+    }
+    if parts[0].form != .Struct || tabular.is_union(parts, 0) { return .None }
+    let children = tabular.parts_of(parts, 0)
+    if n != children.len() { return .None }
+    let types: Vec<exec.Type> = []
+    for i in children { types.push(planning_part_type(s, parts, i)?) }
+    .Some(("struct_pack", move types))
+}
+
+priv fn planning_nested(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type, depth: u64) -> Option<str> {
+    if x.op == .Call(.Word(.Series)) { return planning_range(s, ids, x, t, depth) }
+    if x.v != 0 || x.w != 0 || x.s.len() != 0 { return .None }
+    let args = x.args.clone()
+    let (name, types): (str, Vec<exec.Type>) = if x.op == .Pack { planning_pack(s, t, args.len())? } else {
+        if args.len() == 0 { return .None }
+        let source = args[0].typ
+        let .Nested(k) = source else { return .None }
+        let shape: Vec<tabular.Part> = s.shapes[k.to_u64()].clone()
+        if shape.len() < 2 { return .None }
+        match x.op {
+            .Call(.CountOf) => (if shape[0].form == .Map { "cardinality" } else { "array_length" }, [source]),
+            .Call(.ItemAt) => ("list_extract", [source, exec.Type.Int]),
+            .Call(.ValueOf) => ("map_extract_value", [source, planning_part_type(s, shape, 1)?]),
+            .Call(.FieldOf) => {
+                if args.len() != 2 || args[1].op != .Const { return .None }
+                let i = args[1].v.to_u64()
+                let children = tabular.parts_of(shape, 0)
+                if i >= children.len() { return .None }
+                args[1] = exec.Ex.text(shape[children[i]].name)
+                ("struct_extract", [source, exec.Type.Text])
+            }
+            _ => return .None,
+        }
+    }
+    if args.len() != types.len() || planning_nested_value(s, name, t, types, args.clone())? != x { return .None }
+    let parts: Vec<str> = ["f${objstore.hex(std.bytes.of_str(name))}", "${args.len()}"]
+    for i in 0..args.len() {
+        parts.push("${planning_tag(types[i])?}")
+        parts.push(planning_expr(s, ids, args[i], types[i], depth + 1)?)
+    }
+    .Some(std.text.join(parts, ","))
+}
+
+priv fn planning_nested_value(s: Statement, name: str, t: exec.Type, types: Vec<exec.Type>, move args: Vec<exec.Ex>) -> Option<exec.Ex> {
+    if name is "range" | "generate_series" { return planning_range_value(s, name, t, types, move args) }
+    if name is "list_value" | "struct_pack" {
+        let (constructor, expected) = planning_pack(s, t, args.len())?
+        if name != constructor || types != expected { return .None }
+        return .Some(exec.Ex { op: .Pack, typ: t, args: move args })
+    }
+    if types.len() == 0 { return .None }
+    let .Nested(k) = types[0] else { return .None }
+    let shape: Vec<tabular.Part> = s.shapes[k.to_u64()].clone()
+    if shape.len() < 2 { return .None }
+    let form = shape[0].form
+    let op: exec.Op = match name {
+        "array_length" if form == .List && types.len() == 1 && t == .Int => .Call(.CountOf),
+        "cardinality" if form == .Map && types.len() == 1 && t == .Int => .Call(.CountOf),
+        "list_extract" if form == .List && types.len() == 2 && types[1] == .Int => {
+            if planning_part_type(s, shape, 1)? != t { return .None }
+            .Call(.ItemAt)
+        }
+        "map_extract_value" if form == .Map && types.len() == 2 => {
+            if planning_part_type(s, shape, 1)? != types[1] || types[1] == .Interval || planning_part_type(s, shape, 1 + shape[1].size)? != t { return .None }
+            .Call(.ValueOf)
+        }
+        "struct_extract" if form == .Struct && types.len() == 2 && types[1] == .Text && args[1].op == .Const => {
+            if tabular.is_union(shape, 0) { return .None }
+            let children = tabular.parts_of(shape, 0)
+            let found = for j in 0..children.len() {
+                if shape[children[j]].name != args[1].s { continue }
+                if planning_part_type(s, shape, children[j])? != t { return .None }
+                args[1] = exec.Ex.int(j.to_i64())
+                break true
+            } else { false }
+            if !found { return .None }
+            .Call(.FieldOf)
+        }
+        _ => return .None,
+    }
+    .Some(exec.Ex { op, typ: t.kept(), args: move args })
+}

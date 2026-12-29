@@ -5,7 +5,9 @@
 #include "vectors.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,8 +28,9 @@ typedef struct option {
     ib_duck_config *config;
     duckdb_v2_str name, description, alias;
     type_handle type;
+    uint64_t setting_tag;
     value_handle initial, global, session;
-    bool supports_global, supports_session, registered, builtin, updating;
+    bool supports_global, supports_session, registered, builtin;
     scope default_scope;
     duckdb_v2_opaque user;
     duckdb_v2_custom_option_update_callback_fn update;
@@ -37,6 +40,7 @@ typedef struct {
     option *target;
     scope destination;
     value_handle value;
+    bool reset;
 } update;
 
 static DUCKDB_V2_ERROR invalid(error_handle *err, const char *message) {
@@ -203,8 +207,7 @@ GETTER(option_get_alias_count, option_handle, option, idx_t, p->alias.len != 0)
 GETTER(custom_option_update_get_user_data, update_handle, update, void *, p->target->user.ptr)
 GETTER(custom_option_update_get_value, update_handle, update, value_handle, ib_duck_value_copy(p->value))
 GETTER(custom_option_update_get_scope, update_handle, update, scope, p->destination)
-// The config API has no RESET operation. Every callback here comes from SET.
-GETTER(custom_option_update_is_reset, update_handle, update, bool, !p->value)
+GETTER(custom_option_update_is_reset, update_handle, update, bool, p->reset)
 
 static DUCKDB_V2_ERROR option_get_alias(option_handle h, idx_t index, duckdb_v2_str *out, error_handle *err) {
     if (!h || !out) return ib_duck_error(err, "invalid alias output");
@@ -322,33 +325,73 @@ static DUCKDB_V2_ERROR custom_option_set_update_callback(custom_handle h, duckdb
     return OK;
 }
 
+static bool unsigned_kind(uint64_t kind) {
+    return kind == IB_UBIGINT || (kind >= IB_UTINYINT && kind <= IB_UINTEGER);
+}
+
+static bool numeric_kind(uint64_t kind) {
+    return unsigned_kind(kind) || kind == IB_BIGINT || kind == IB_INTEGER || kind == IB_SMALLINT ||
+           kind == IB_TINYINT || kind == IB_FLOAT || kind == IB_DOUBLE;
+}
+
+static DUCKDB_V2_ERROR bad_cast(error_handle *err) {
+    return ib_duck_fail(err, DUCKDB_V2_ERROR_TYPE_CONVERSION, "cannot cast configuration option");
+}
+
+#include "config_list.h"
+
 static DUCKDB_V2_ERROR cast(option *o, value_handle src, value_handle *out, error_handle *err) {
     ib_duck_config *config = o->config;
     factory_handle factory = config->factory;
     const duckdb_ext_api_v2 *api = config->api;
     duckdb_v2_str text;
     uint64_t kind = ib_logical(o->type)->kind;
-    if ((kind == IB_BOOL || kind == IB_BIGINT || kind == IB_INTEGER) && ib_varchar_param(src, &text)) {
-        if (kind == IB_BOOL) {
-            if (ib_duck_same_identifier(text, TEXT("true")) || ib_duck_same_identifier(text, TEXT("1")))
-                return api->duckdb_v2_value_create_bool(factory, true, out, err);
-            if (ib_duck_same_identifier(text, TEXT("false")) || ib_duck_same_identifier(text, TEXT("0")))
-                return api->duckdb_v2_value_create_bool(factory, false, out, err);
-        } else if (text.len && text.len < 64) {
-            char buffer[64], *end;
-            memcpy(buffer, text.ptr, text.len);
-            buffer[text.len] = 0;
-            errno = 0;
-            long long n = strtoll(buffer, &end, 10);
-            if (end == buffer + text.len && !errno) {
-                if (kind == IB_BIGINT) return api->duckdb_v2_value_create_bigint(factory, n, out, err);
-                if (n >= INT32_MIN && n <= INT32_MAX)
-                    return api->duckdb_v2_value_create_int(factory, (int32_t)n, out, err);
-            }
-        }
-        return ib_duck_fail(err, DUCKDB_V2_ERROR_TYPE_CONVERSION, "cannot cast configuration option");
+    if (varchar_list(ib_logical(o->type)) && ib_varchar_param(src, &text))
+        return cast_list(ib_logical(o->type), text, out, err);
+    if ((kind != IB_BOOL && !numeric_kind(kind)) || !ib_varchar_param(src, &text))
+        return api->duckdb_v2_value_cast(factory, src, o->type, out, err);
+    if (kind == IB_BOOL) {
+        if (ib_duck_same_identifier(text, TEXT("true")) || ib_duck_same_identifier(text, TEXT("1")) ||
+            ib_duck_same_identifier(text, TEXT("yes")) || ib_duck_same_identifier(text, TEXT("t")) ||
+            ib_duck_same_identifier(text, TEXT("y")))
+            return api->duckdb_v2_value_create_bool(factory, true, out, err);
+        if (ib_duck_same_identifier(text, TEXT("false")) || ib_duck_same_identifier(text, TEXT("0")) ||
+            ib_duck_same_identifier(text, TEXT("no")) || ib_duck_same_identifier(text, TEXT("f")) ||
+            ib_duck_same_identifier(text, TEXT("n")))
+            return api->duckdb_v2_value_create_bool(factory, false, out, err);
+        return bad_cast(err);
     }
-    return api->duckdb_v2_value_cast(factory, src, o->type, out, err);
+    char buffer[128], *end;
+    if (!text.len || text.len >= sizeof(buffer)) return bad_cast(err);
+    memcpy(buffer, text.ptr, text.len);
+    buffer[text.len] = 0;
+    errno = 0;
+    if (kind == IB_FLOAT) {
+        float n = strtof(buffer, &end);
+        if (end != buffer + text.len || errno) return bad_cast(err);
+        return api->duckdb_v2_value_create_float(factory, n, out, err);
+    }
+    if (kind == IB_DOUBLE) {
+        double n = strtod(buffer, &end);
+        if (end != buffer + text.len || errno) return bad_cast(err);
+        return api->duckdb_v2_value_create_double(factory, n, out, err);
+    }
+    // Parse at full width. The value API range-checks narrowing casts.
+    value_handle number = NULL;
+    DUCKDB_V2_ERROR code;
+    if (unsigned_kind(kind)) {
+        if (memchr(buffer, '-', text.len)) return bad_cast(err);
+        uint64_t n = strtoull(buffer, &end, 10);
+        if (end != buffer + text.len || errno) return bad_cast(err);
+        code = api->duckdb_v2_value_create_ubigint(factory, n, &number, err);
+    } else {
+        int64_t n = strtoll(buffer, &end, 10);
+        if (end != buffer + text.len || errno) return bad_cast(err);
+        code = api->duckdb_v2_value_create_bigint(factory, n, &number, err);
+    }
+    if (!code) code = api->duckdb_v2_value_cast(factory, number, o->type, out, err);
+    ib_duck_value_destroy(&number);
+    return code;
 }
 
 static DUCKDB_V2_ERROR extension_register_custom_option(duckdb_v2_extension_handle extension, custom_handle h,
@@ -388,34 +431,49 @@ static DUCKDB_V2_ERROR custom_option_update_set_value(update_handle h, value_han
     return OK;
 }
 
+// A NULL handle denotes RESET. SET NULL carries a typed value handle.
+// The callback sees the declared default on RESET. Version 2.0.0 writes
+// that default into the session slot. Version 2.0.1 clears the override.
+static DUCKDB_V2_ERROR prepare_update(option *o, scope target, value_handle value, value_handle *out, error_handle *err) {
+    if (!supports(o, target)) return invalid(err, "unsupported configuration option scope");
+    if (o->config->updating) return invalid(err, "recursive custom option update");
+    update u = {o, target, NULL, !value};
+    DUCKDB_V2_ERROR code = OK;
+    if (value) code = cast(o, value, &u.value, err);
+    else u.value = ib_duck_value_copy(o->initial);
+    if (code) return code;
+    if (o->update) {
+        struct _duckdb_v2_custom_option_update_info info = {&u};
+        ib_duck_error_slot slot = {0};
+        error_handle callback = ib_duck_begin(&slot);
+        o->config->updating = true;
+        o->update(&info, o->config->context, &callback);
+        o->config->updating = false;
+        code = ib_duck_propagate(err, &callback);
+    }
+    if (code || u.reset) ib_duck_value_destroy(&u.value);
+    if (!code && u.reset && target == SESSION && o->config->reset_to_default)
+        u.value = ib_duck_value_copy(o->initial);
+    *out = u.value;
+    return code;
+}
+
+static void commit_update(option *o, scope target, value_handle value) {
+    value_handle *dest = target == GLOBAL ? &o->global : &o->session;
+    ib_duck_value_destroy(dest);
+    *dest = value;
+}
+
 static DUCKDB_V2_ERROR config_set_option_value(config_handle h, const duckdb_v2_str *name, value_handle value,
                                                scope target, error_handle *err) {
     if (!h || !value) return ib_duck_error(err, "invalid config or option value");
     option *o = find(h->internal_ptr, name);
     if (!o) return invalid(err, "unknown configuration option");
     if (target == DEFAULT_SCOPE) target = o->default_scope;
-    if (!supports(o, target)) return invalid(err, "unsupported configuration option scope");
-    if (o->updating) return invalid(err, "recursive custom option update");
-    update u = {o, target, NULL};
-    DUCKDB_V2_ERROR code = cast(o, value, &u.value, err);
-    if (code) return code;
-    if (o->update) {
-        struct _duckdb_v2_custom_option_update_info info = {&u};
-        ib_duck_error_slot slot = {0};
-        error_handle callback = ib_duck_begin(&slot);
-        o->updating = true;
-        o->update(&info, o->config->context, &callback);
-        o->updating = false;
-        code = ib_duck_propagate(err, &callback);
-        if (code) {
-            ib_duck_value_destroy(&u.value);
-            return code;
-        }
-    }
-    value_handle *dest = target == GLOBAL ? &o->global : &o->session;
-    ib_duck_value_destroy(dest);
-    *dest = u.value;
-    return OK;
+    value_handle replacement = NULL;
+    DUCKDB_V2_ERROR code = prepare_update(o, target, value, &replacement, err);
+    if (!code) commit_update(o, target, replacement);
+    return code;
 }
 
 static DUCKDB_V2_ERROR config_set_option_text(config_handle h, const duckdb_v2_str *name, const duckdb_v2_str *text,
@@ -427,6 +485,133 @@ static DUCKDB_V2_ERROR config_set_option_text(config_handle h, const duckdb_v2_s
     if (!code) code = config_set_option_value(h, name, value, target, err);
     ib_duck_value_destroy(&value);
     return code;
+}
+
+// Encode the candidate before publishing either slot. A GLOBAL update
+// shadowed by a SESSION value must still return the session value.
+static DUCKDB_V2_ERROR encode_setting(ib_call *call, option *o, value_handle local, value_handle global,
+                                      error_handle *err) {
+    value_handle effective = local ? local : global ? global : o->initial;
+    logical *type = ib_logical(o->type);
+    uint8_t valid = 0;
+    union { ib_string text; int64_t i; uint64_t u; double d; } slot = {0};
+    ib_vector out = {type->kind, &slot, &valid};
+    if (!ib_duck_value_get(effective, type, &out)) return invalid(err, "invalid configuration value");
+    if (valid && varchar_list(type)) {
+        ib_writer reply = {0};
+        if (!list_reply(&reply, slot.text, local != NULL)) {
+            free(reply.data);
+            return invalid(err, "invalid or oversized VARCHAR[] setting");
+        }
+        *call->out->valid = 1;
+        *(ib_string *)call->out->data = (ib_string){(const char *)reply.data, reply.size};
+        call->owner = reply.data;
+        call->release = free;
+        return OK;
+    }
+    ib_string text = {0};
+    char digits[64];
+    if (valid && type->kind == IB_VARCHAR) {
+        text = slot.text;
+        if (text.size > (8u << 20) || !ib_duck_utf8(text.data, text.size))
+            return invalid(err, "invalid or oversized extension setting");
+    } else if (valid) {
+        int n;
+        if (type->kind == IB_BOOL) n = snprintf(digits, sizeof(digits), "%s", slot.i ? "true" : "false");
+        else if (type->kind == IB_FLOAT) n = snprintf(digits, sizeof(digits), "%.9g", slot.d);
+        else if (type->kind == IB_DOUBLE) n = snprintf(digits, sizeof(digits), "%.17g", slot.d);
+        else if (unsigned_kind(type->kind)) n = snprintf(digits, sizeof(digits), "%" PRIu64, slot.u);
+        else n = snprintf(digits, sizeof(digits), "%" PRId64, slot.i);
+        if (n < 0 || (size_t)n >= sizeof(digits)) return invalid(err, "cannot encode configuration value");
+        text = (ib_string){digits, (size_t)n};
+    }
+    char *reply = malloc(3 + text.size);
+    if (!reply) return oom(err);
+    reply[0] = local || global || valid ? (char)type->kind : 0;
+    reply[1] = valid;
+    reply[2] = local != NULL;
+    if (text.size) memcpy(reply + 3, text.data, text.size);
+    *call->out->valid = 1;
+    *(ib_string *)call->out->data = (ib_string){reply, 3 + text.size};
+    call->owner = reply;
+    call->release = free;
+    return OK;
+}
+
+static DUCKDB_V2_ERROR setting_call(ib_call *call, error_handle *err) {
+    option *o = call->user;
+    if (!o || call->count != 1 || call->argc != 2 || !call->args || !call->out ||
+        call->args[0].type != IB_BIGINT || call->args[1].type != IB_VARCHAR ||
+        !call->args[0].valid || !*call->args[0].valid || !call->args[0].data || !call->args[1].valid ||
+        call->out->type != IB_VARCHAR || !call->out->valid || !call->out->data)
+        return invalid(err, "invalid extension setting call");
+    uint64_t op;
+    memcpy(&op, call->args[0].data, sizeof(op));
+    bool supplied = *call->args[1].valid;
+    if (op == 12 && !supplied) {
+        *call->out->valid = 1;
+        *(ib_string *)call->out->data = (ib_string){o->description.ptr ? o->description.ptr : "", o->description.len};
+        return OK;
+    }
+    uint64_t action = op & ~UINT64_C(3), level = op & 3;
+    if ((op && ((action != 4 && action != 8) || level == 3)) || (action != 4 && supplied))
+        return invalid(err, "invalid extension setting operation");
+    if (!op) return encode_setting(call, o, o->session, o->global, err);
+    scope target = level == 1 ? SESSION : level == 2 ? GLOBAL : o->default_scope;
+    value_handle input = NULL, replacement = NULL;
+    DUCKDB_V2_ERROR code = OK;
+    if (action == 4) {
+        if (supplied) {
+            if (!call->args[1].data) return invalid(err, "missing configuration value");
+            ib_string raw = *(const ib_string *)call->args[1].data;
+            if (raw.size > (8u << 20)) return invalid(err, "extension setting exceeds 8 MiB");
+            duckdb_v2_str text = {raw.data, raw.size};
+            code = o->config->api->duckdb_v2_value_create_varchar(o->config->factory, &text, &input, err);
+        } else code = o->config->api->duckdb_v2_value_create_null(o->config->factory, o->type, &input, err);
+    }
+    if (!code) code = prepare_update(o, target, input, &replacement, err);
+    ib_duck_value_destroy(&input);
+    if (code) return code;
+    code = encode_setting(call, o, target == SESSION ? replacement : o->session,
+                          target == GLOBAL ? replacement : o->global, err);
+    if (code) ib_duck_value_destroy(&replacement);
+    else commit_update(o, target, replacement);
+    return code;
+}
+
+static int32_t setting(ib_call *call) {
+    ib_duck_error_slot slot = {0};
+    error_handle err = ib_duck_begin(&slot);
+    DUCKDB_V2_ERROR code = setting_call(call, &err);
+    if (code && !slot.code) ib_duck_fail(&err, code, "extension setting failed");
+    return ib_duck_finish(call, &err);
+}
+
+idx_t ib_duck_config_functions(ib_duck_config *config, ib_registry *registry, const char *module, ib_function *out) {
+    static const uint64_t args[] = {IB_BIGINT, IB_VARCHAR};
+    idx_t count = 0;
+    for (option *o = config->first; o; o = o->next) {
+        // Policies and limits belong to the host. Never republish their
+        // internal read-only mirrors as extension-owned SQL options.
+        if (o->builtin) continue;
+        if (!out) {
+            logical *type = ib_logical(o->type);
+            if (o->name.len <= 4095 - strlen(module) - 1) {
+                if (varchar_list(type)) o->setting_tag = ib_duck_type_id(registry, o->type);
+                else if (type->kind == IB_BOOL || type->kind == IB_VARCHAR || numeric_kind(type->kind))
+                    o->setting_tag = type->kind;
+            }
+            if (!o->setting_tag)
+                fprintf(stderr, "DuckDB partial: %s: %.200s: unsupported custom option name or type\n",
+                        module, o->name.ptr);
+        }
+        if (!o->setting_tag) continue;
+        uint64_t flags = (o->setting_tag << 16) | (o->default_scope == GLOBAL ? IB_SETTING_GLOBAL : 0);
+        if (out) out[count] = (ib_function){.name = o->name.ptr, .kind = IB_SETTING, .argc = 2, .args = args,
+                                            .result = IB_VARCHAR, .flags = flags, .user = o, .scalar = setting};
+        ++count;
+    }
+    return count;
 }
 
 void ib_duck_config_api(duckdb_ext_api_v2 *api) {

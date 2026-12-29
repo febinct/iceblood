@@ -76,6 +76,23 @@ CASES = {
     "bharatdb": [
         ("select अनुवाद('चुनो 42')", [["SELECT 42"]]),
     ],
+    **{name: [("select anofox_contract_version()", [["1"]])]
+       for name in ("anofox_decide", "anofox_visualization", "anofox_tabfm")},
+    "timestral": [
+        ("select (timestral_version()).onnxruntime", [["1.29.0"]]),
+    ],
+    "llm": [
+        ("select llm_hash('a','b')", [["95873c31fc9446bfbe07b17b366af933"]]),
+    ],
+    "query_condition_cache": [
+        ("create temp table t as select i from range(6145) r(i); "
+         "select * from condition_cache_build('t','i=4096'); "
+         "select * from condition_cache_info('t','i=4096')", [[1, 1, 1, 4]]),
+        ("create or replace temp table t as select i from range(6145) r(i); "
+         "select * from condition_cache_build('t','i=4096'); update t set i=4096 where i=0; "
+         "select count(*) from t where i=4096", [[2]]),
+        ("select condition_cache_reset_stats(); select hit_count, access_count from condition_cache_stats()", [[0, 0]]),
+    ],
     "duckir": [
         ("select (duckir_vss_encode_query('[1,0]') <=> [0,1]::float[2])::int as a, "
          "([1,0]::float[2] <-> duckir_vss_encode_query('[1,0]'))::int as b", [[1, 0]]),
@@ -84,6 +101,10 @@ CASES = {
          "from (values (1,'1.25,-2.5'), (2,null), (3,'0.0,10')) t(i,v) order by i",
          [[1, "0000A03F000020C0"], [2, None], [3, "0000000000002041"]]),
         ("select * from duckir_vss_index_info()", []),
+        ("create table embeddings (id int, v float[2]); "
+         "create index e on embeddings using duckir_vss(v) with (metric='cosine'); "
+         "insert into embeddings values (1,[1,0]),(2,[0,1]),(3,[1,1]); "
+         "select id from embeddings order by array_cosine_distance(v,[1,0]::float[2]) limit 1", [[1]]),
     ],
     "cache_httpfs": [
         ("select * from cache_httpfs_get_cache_type()", [["on_disk", "enabled", "enabled", "enabled"]]),
@@ -119,7 +140,7 @@ CASES = {
          'false))."values"[1]::int', [[49]]),
     ],
     "pdf": [
-        ("select poppler_version()", [["25.07.0"]]),
+        ("select poppler_version()", [["26.01.0"]]),
         ("select page, contains(text, 'Iceblood') from read_pdf('@fixture', grain := 'page')", [[1, True]]),
         ("select count(*) from pdf_info('@fixture', detail := 'basic')", [[1]]),
     ],
@@ -154,6 +175,8 @@ CASES = {
     ],
     "rvbbit": [
         ("set rvbbit_transport='mock'; set rvbbit_ignore_env=true; set active_grammar_extensions=['rvbbit']; "
+         "select concat('ok',cast('a' means 'b' as varchar)) means 'c'", [[False]]),
+        ("set rvbbit_transport='mock'; set rvbbit_ignore_env=true; set active_grammar_extensions=['rvbbit']; "
          "select 'hello' means 'ok' as m, 'a' contradicts 'b' as c", [[False, False]]),
         ("set rvbbit_transport='mock'; set rvbbit_ignore_env=true; set active_grammar_extensions=['rvbbit']; "
          "select semantic case on 'ab'||'cd' when 'x' above 0.5 then 'yes' else 'n'||'o' end as answer", [["no"]]),
@@ -186,6 +209,8 @@ CASES = {
         name: [
             (f"set active_grammar_extensions=['{name}']; select {prefix}_yes_no('q' given x, y) "
              "from (select 'x' as x, 'y' as y where false) t", []),
+            (f"set active_grammar_extensions=['{name}']; select {prefix}_yes_no('q' given x + 1, lower(y)) "
+             "from (select 1 as x, 'y' as y where false) t", []),
             (f"set active_grammar_extensions=['{name}']; select ans from "
              "(select 'x' as x where false) t decide (ask 'q' as ans given x)", []),
         ]
@@ -504,6 +529,7 @@ EXTRA_CASES = {
          "current_setting('quackapi_max_pending_requests')>0 as enabled", [[0, 0, True]]),
     ],
     "genzql": [
+        ("set current_dialect='genzql_unc'; slay 40+2", [[42]]),
         # Engine min/max and any_value, then core_functions' avg and arg_min/max.
         ("select goat(i) as high, flop(i) as low, hot_take(i) as picked, mid(i)::bigint as mean, "
          "goated(s,i) as winner, flopped(s,i) as loser, w(i>1)::bigint as wins "
@@ -819,7 +845,15 @@ def reference(path, directory, *dependencies):
                                     "where extension_name = ? and loaded", [package.stem]).fetchone()
             if not filecmp.cmp(package, installed, shallow=False):
                 raise AssertionError(f"{package} differs from {installed}")
-        print(json.dumps([db.execute(sql).fetchall() for sql in sql_queries]))
+        def execute(sql):
+            # DuckDB parses a whole batch before SET current_dialect takes effect.
+            setting, sep, rest = sql.partition(";")
+            if sep and setting.lower().startswith("set current_dialect="):
+                db.execute(setting)
+                sql = rest
+            return db.execute(sql).fetchall()
+
+        print(json.dumps([execute(sql) for sql in sql_queries]))
 
 
 def last_result(output):
@@ -873,6 +907,8 @@ def run(args, path, folder):
     else:
         expected = [rows for _, rows in cases]
     cli = [args.iceblood, "--no-init", "--workers", "2", "--mode", "json"]
+    if name == "duckir":
+        cli += ["--folder", str(folder)]
     command = [*cli, "--extension", f"{args.bridge.resolve()}={path}"]
     control_commands = {"without extension": cli}
     if core:

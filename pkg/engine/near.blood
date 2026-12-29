@@ -72,18 +72,28 @@ priv fn nearest_wanted(col: u64, lists: (u64, u64), n: u64) -> scan.Nearest {
 
 /// The vector whose nearest rows `p` ends with, if the query lets an index find them, with how many lists to
 /// look at and how many rows to find. Filters are not its concern: see [[is_filtered]].
-priv fn approx_order(p: Pipe, d: ScanDraft, end: exec.Finish) -> Option<(vector.Query, scan.Nearest)> {
+priv fn approx_order(p: Pipe, d: ScanDraft, end: exec.Finish, t: tabular.Table) -> Option<(vector.Query, scan.Nearest)> {
     let .Top { keys, limit, offset, .. } = end else { return .None }
     if keys.len() == 0 || keys[0].nulls_first || limit == 0 || limit > MOST_NEAREST || offset > MOST_NEAREST { return .None }
     if !p.steps.all(|s: exec.Step| -> bool { s is .Filter { .. } | .Compute { .. } }) { return .None }
     for step in p.steps {
         let .Compute { items } = step else { continue }
-        for (id, e) in items {
-            if id != keys[0].id || e.op != .Call(.Distance) || e.w == 0 || e.args.len() != 2 { continue }
+        for (id, key) in items {
+            if id != keys[0].id { continue }
+            // Two FLOAT arrays give a rounded FLOAT distance. Keep that
+            // rounding in the final sort, and match the underlying metric.
+            let e: view exec.Ex = if key.op == .Call(.Maths(.NearSingle)) && key.args.len() == 1 { key.args[0] } else { key }
+            if e.op != .Call(.Distance) || e.args.len() != 2 { continue }
             let m: vector.Metric = vector.Metric.of(e.v)
             // More similar is nearer.
             if keys[0].descending != (m is .Cosine | .Dot) { return .None }
-            for c in 0..d.ids.len() { if near_of(e, d.ids[c]) is .Some(q) { return .Some((move q, nearest_wanted(c, lists_wanted(m, e.w), limit + offset))) } }
+            for c in 0..d.ids.len() {
+                let .Some(q) = near_of(e, d.ids[c]) else { continue }
+                // ANN ranks by distance alone. Truncating a set of equally distant
+                // candidates could lose the winner of a secondary sort key.
+                if e.w == 0 && (keys.len() != 1 || !(m is .Angle | .Line) || !scan.has_vector_index(t, d.spec.columns[c].field_id, q, true)) { continue }
+                return .Some((move q, nearest_wanted(c, lists_wanted(m, e.w), limit + offset)))
+            }
         }
     }
     .None
@@ -104,7 +114,7 @@ priv fn near_data(mut r: Runner, p: Pipe, end: exec.Finish) -> Option<Pipe> {
     if !d.types.any(|t: exec.Type| -> bool { t is .Nested(_) }) { return .None }
     let out: Pipe = p.clone()
     let u: ScanDraft = d.clone()
-    let approx: Option<(vector.Query, scan.Nearest)> = if is_filtered(p, d) { .None } else { approx_order(p, d, end) }
+    let approx: Option<(vector.Query, scan.Nearest)> = if is_filtered(p, d) { .None } else { approx_order(p, d, end, r.tables[d.table].table) }
     let any: bool = false
     for c in 0..d.ids.len() {
         if !(d.types[c] is .Nested(_)) || !d.spec.columns[c].output || ends_with(end, d.ids[c]) { continue }
@@ -132,7 +142,7 @@ priv fn near_data(mut r: Runner, p: Pipe, end: exec.Finish) -> Option<Pipe> {
             let col: scan.Column = d.spec.columns[c].clone()
             col.kind = .Float
             col.near = .Some(found[i].clone())
-            if approx is .Some((q, want)) && q == found[i] { u.spec.nearest = .Some(scan.Nearest { col: if i == 0 { c } else { u.ids.len() }, ..want }) }
+            if approx is .Some((q, want)) && want.col == c && q == found[i] { u.spec.nearest = .Some(scan.Nearest { col: if i == 0 { c } else { u.ids.len() }, ..want }) }
             if i == 0 {
                 u.ids[c] = now[i]
                 u.types[c] = .Int
@@ -182,7 +192,7 @@ priv fn prefiltered(mut r: Runner, p: Pipe, end: exec.Finish, pool: objstore.Poo
 {
     let .Scan(d) = p.source else { return .None }
     if d.spec.only is .Some(_) || !is_filtered(p, d) { return .None }
-    let .Some((q, want)) = approx_order(p, d, end) else { return .None }
+    let .Some((q, want)) = approx_order(p, d, end, r.tables[d.table].table) else { return .None }
     if !scan.has_vector_index(r.tables[d.table].table, d.spec.columns[want.col].field_id, q) { return .None }
     let (steps, read) = deciding(p)
     if read.contains(d.ids[want.col]) { return .None }

@@ -1,0 +1,340 @@
+/// Structural replies refer to scans, aggregates and windows by their
+/// original preorder index within each kind. Each reference consumes one
+/// bound operator. A new projection, VALUES, mark or relation reference
+/// gets fresh column IDs, with separate SQL and register types.
+namespace engine
+
+priv fn planning_index(text: str) -> Option<u64> { (try planning_unsigned(text)).ok() }
+
+priv fn planning_count(text: str) -> Option<u64> {
+    let n = planning_index(text)?
+    if n > 4096 { return .None }
+    .Some(n)
+}
+
+priv fn planning_fresh(mut s: Statement, t: exec.Type, move name: str) -> Option<u64> {
+    let id = s.columns.len()
+    if id >= MOST_COLUMNS_ALL { return .None }
+    s.columns.push(ColumnInfo { name: move name, typ: t.kept() })
+    s.planning_types.push(t)
+    .Some(id)
+}
+
+priv fn planning_new_items(mut s: Statement, ids: Vec<u64>, count: u64, mut w: PlanningText) -> Option<Vec<(u64, exec.Ex)>> {
+    let items: Vec<(u64, exec.Ex)> = []
+    for _ in 0..count {
+        let fields = planning_line(mut w)?.split(":")
+        if fields.len() != 3 { return .None }
+        let typ = planning_sql_tag(s, planning_index(fields[0])?)?
+        let bytes = (try planning_bytes(fields[1])).ok()?
+        let name = (try std.bytes.to_str(bytes)).ok()?
+        if name.contains("\0") { return .None }
+        let x = (try planning_value(s, ids, typ, fields[2])).ok()?
+        let id = planning_fresh(mut s, typ, move name)?
+        items.push((id, move x))
+    }
+    .Some(move items)
+}
+
+priv fn planning_new_rows(mut s: Statement, header: str, mut w: PlanningText) -> Option<Plan> {
+    let shape = header.split(":")
+    if shape.len() != 2 { return .None }
+    let n = planning_index(shape[0])?
+    let width = planning_count(shape[1])?
+    if n == 0 || n > 65536 / std.num.max(width, 1) { return .None }
+    let rows: Vec<Vec<exec.Ex>> = []
+    let ids: Vec<u64> = []
+    for i in 0..n {
+        let row: Vec<exec.Ex> = []
+        for j in 0..width {
+            let fields = planning_line(mut w)?.split(":")
+            if fields.len() != 2 { return .None }
+            let tag = planning_index(fields[0])?
+            let typ = planning_sql_tag(s, tag)?
+            if i == 0 { ids.push(planning_fresh(mut s, typ, "col$j")?) }
+            else if planning_column(s, ids[j])? != typ { return .None }
+            row.push((try planning_constant(tag, typ, fields[1])).ok()?)
+        }
+        rows.push(move row)
+    }
+    .Some(.Rows { ids: move ids, rows: move rows })
+}
+
+/// A pushed predicate is a separate filter on the wire. All its columns
+/// remain readable if the filter moves or disappears.
+priv fn planning_bound_scan(s: Statement, header: str, mut w: PlanningText) -> Option<Plan> {
+    let fields = header.split(":")
+    if fields.len() != 3 { return .None }
+    let k = planning_index(fields[0])?
+    if k >= w.scans.len() { return .None }
+    let scan = std.mem.replace<Option<Plan>>(mut w.scans[k], .None)?
+    w.at -= 1
+    w.lines[w.at] = "#${fields[1]}:${fields[2]}"
+    let ids = planning_table(s, scan, mut w)?
+    if scan is .Scan { table, fields: read, extra, .. } {
+        let all = read.clone()
+        for (_, field) in extra { all.push(field) }
+        return .Some(.Scan { table, ids: move ids, fields: move all, filter: [], extra: [] })
+    }
+    .Some(move scan)
+}
+
+priv fn planning_new_order(mut s: Statement, header: str, move child: Plan, mut w: PlanningText) -> Option<Plan> {
+    let fields = header.split(":")
+    if fields.len() != 3 { return .None }
+    let n = planning_count(fields[0])?
+    let limit: Option<u64> = .None
+    if fields[1] != "n" {
+        let most = planning_index(fields[1])?
+        if most > std.i64.MAX.to_u64() { return .None }
+        limit = .Some(most)
+    }
+    let offset = planning_index(fields[2])?
+    if offset > std.i64.MAX.to_u64() || n == 0 && offset == 0 && limit is .None { return .None }
+    let ids = child.outputs()
+    let keys: Vec<exec.SortKey> = []
+    let computed: Vec<(u64, exec.Ex)> = []
+    for _ in 0..n {
+        let key = planning_line(mut w)?.split(":")
+        if key.len() != 4 || !(key[0] is "0" | "1") || !(key[1] is "0" | "1") { return .None }
+        let typ = planning_sql_tag(s, planning_index(key[2])?)?
+        if typ is .Nested(_) | .Interval { return .None }
+        let x = (try planning_value(s, ids, typ, key[3])).ok()?
+        let id = if x.op == .Col { x.v.to_u64() } else {
+            let fresh = planning_fresh(mut s, typ, "")?
+            computed.push((fresh, move x))
+            fresh
+        }
+        keys.push(exec.SortKey { id, descending: key[0] == "1", nulls_first: key[1] == "1" })
+    }
+    if computed.len() == 0 { return .Some(.Sort { input: move child, keys: move keys, limit, offset }) }
+    // A sort reads column IDs. Compute each expression once and remove
+    // the temporary columns before resolving bindings above the sort.
+    if computed.len() + ids.len() > 4096 { return .None }
+    let keep = passed(child, s.columns)
+    let items = keep.clone()
+    items.append_move(move computed)
+    let input = Plan.Project { input: move child, items: move items }
+    let sorted = Plan.Sort { input: move input, keys: move keys, limit, offset }
+    .Some(.Project { input: move sorted, items: move keep })
+}
+
+priv fn planning_new_predicates(s: Statement, ids: Vec<u64>, n: u64, mut w: PlanningText) -> Option<Vec<exec.Ex>> {
+    let all: Vec<exec.Ex> = []
+    for _ in 0..n {
+        let line = planning_line(mut w)?
+        if !line.starts_with("1:") { return .None }
+        all.push((try planning_value(s, ids, .Bool, line[2..].clone())).ok()?)
+    }
+    .Some(move all)
+}
+
+priv fn planning_new_join(mut s: Statement, header: str, move left: Plan, move right: Plan, mut w: PlanningText) -> Option<Plan> {
+    let fields = header.split(":")
+    if fields.len() != 2 { return .None }
+    let n = planning_count(fields[1])?
+    let code = planning_index(fields[0])?
+    let kind: JoinType = match code {
+        0 | 7 | 10 => .Inner, 1 | 6 | 8 | 11 => .Left, 2 => .Full,
+        3 => .Semi, 4 => .Anti, 5 | 9 => .Mark,
+        _ => return .None,
+    }
+    let a = left.outputs()
+    let b = right.outputs()
+    if a.len() + b.len() > 4096 { return .None }
+    let ids = a.clone()
+    ids.append_copy(b)
+    let on = planning_new_predicates(s, ids, n, mut w)?
+    let mark: u64 = if kind == .Mark { planning_fresh(mut s, .Bool, "mark")? } else { 0 }
+    let info = JoinInfo { kind, on: [], mark, null_aware: code == 5, single: code == 6,
+        nearest: code is 7 | 8 | 10 | 11, lone: code is 10 | 11 }
+    let join = planning_checked_join(s, a, b, info, move on)?
+    if !w.optimized || join.stands() { return .Some(.Join { left: move left, right: move right, join: move join }) }
+    // After optimization only FULL and ASOF go directly to lower_join.
+    if kind == .Inner {
+        return .Some(.Region { inner: Region { parts: [move left, move right], hung: [], all: std.mem.take(mut join.on), ids: move ids } })
+    }
+    if kind == .Left { a.append_copy(b) }
+    if kind == .Mark { a.push(mark) }
+    let h = Hung { plan: move right, join: move join }
+    .Some(.Region { inner: Region { parts: [move left], hung: [move h], all: [], ids: move a } })
+}
+
+priv fn planning_reference(mut s: Statement, query: u64) -> Option<Plan> {
+    if query >= s.shared.len() { return .None }
+    let from = s.shared[query].outputs()
+    if from.len() > 4096 { return .None }
+    let ids: Vec<u64> = []
+    for id in from {
+        let typ = planning_column(s, id)?
+        let name = s.columns[id].name.clone()
+        ids.push(planning_fresh(mut s, typ, move name)?)
+    }
+    .Some(.Shared { query, ids: move ids, from: move from })
+}
+
+priv fn planning_new_set(mut s: Statement, code: str, move left: Plan, move right: Plan) -> Option<Plan> {
+    let kind: exec.SetKind = match code {
+        "0" | "1" => .UnionAll, "2" => .Intersect, "3" => .Except, "4" => .IntersectAll, "5" => .ExceptAll,
+        _ => return .None,
+    }
+    let a = left.outputs()
+    let b = right.outputs()
+    if a.len() != b.len() || a.len() == 0 && code != "0" { return .None }
+    let ids: Vec<u64> = []
+    for i in 0..a.len() {
+        let typ = planning_column(s, a[i])?
+        if typ != planning_column(s, b[i])? || code != "0" && typ is .Nested(_) | .Interval { return .None }
+        let name = s.columns[a[i]].name.clone()
+        ids.push(planning_fresh(mut s, typ, move name)?)
+    }
+    // UNION DISTINCT uses the same grouping as the ordinary binder.
+    let agg = AggInfo { keys: [], aggs: [] }
+    if code == "1" {
+        for id in ids {
+            let t = planning_column(s, id)?
+            let name = s.columns[id].name.clone()
+            let fresh = planning_fresh(mut s, t, move name)?
+            agg.keys.push((fresh, exec.Ex.col(id, t.kept())))
+        }
+    }
+    let input = Plan.Set { kind, left: move left, right: move right, ids: move ids, left_ids: move a, right_ids: move b }
+    if code == "1" { return .Some(.Aggregate { input: move input, agg: move agg }) }
+    .Some(move input)
+}
+
+/// The original call owns the frame, argument types, grouping sets and
+/// filters. Rebind its expressions against its new input in this tree.
+priv fn planning_bound_calls(s: Statement, line: str, move child: Plan, mut w: PlanningText) -> Option<Plan> {
+    let parts = line.split(":")
+    let k = planning_index(parts[parts.len() - 1])?
+    let ids = child.outputs()
+    if line.starts_with("G") {
+        if k >= w.groups.len() { return .None }
+        let agg = std.mem.replace<Option<AggInfo>>(mut w.groups[k], .None)?
+        if line != "${planning_group_header(agg)}:$k" { return .None }
+        let info = planning_aggregate(s, ids, agg, mut w)?
+        return .Some(.Aggregate { input: move child, agg: move info })
+    }
+    if k >= w.windows.len() { return .None }
+    let calls = std.mem.replace<Option<Vec<exec.WindowCall>>>(mut w.windows[k], .None)?
+    if line != "W${calls.len()}:$k" || ids.len() + calls.len() > 4096 { return .None }
+    let out: Vec<exec.WindowCall> = []
+    for c in calls { out.push(planning_window(s, ids, c, mut w)?) }
+    .Some(.Window { input: move child, calls: move out })
+}
+
+priv fn planning_new_tree(mut s: Statement, mut w: PlanningText, depth: u64) -> Option<Plan> {
+    if depth >= 64 { return .None }
+    let line = planning_line(mut w)?
+    if line == "." { return .Some(.One) }
+    if line.len() < 2 || line.byte(0) >= 128 { return .None }
+    let header = line[1..].clone()
+    match line.byte(0) {
+        '#' => return planning_bound_scan(s, header, mut w),
+        '@' => return planning_new_rows(mut s, header, mut w),
+        'R' => return planning_reference(mut s, planning_index(header)?),
+        'P' | '?' | 'S' | 'G' | 'W' | 'N' | 'J' | 'U' => {}
+        _ => return .None,
+    }
+    let child = planning_new_tree(mut s, mut w, depth + 1)?
+    match line.byte(0) {
+        'P' => {
+            let items = planning_new_items(mut s, child.outputs(), planning_count(header)?, mut w)?
+            .Some(.Project { input: move child, items: move items })
+        }
+        '?' => {
+            let n = planning_count(header)?
+            if n == 0 { return .None }
+            let all = planning_new_predicates(s, child.outputs(), n, mut w)?
+            .Some(.Filter { input: move child, all: move all })
+        }
+        'S' => planning_new_order(mut s, header, move child, mut w),
+        'N' => planning_new_spread(s, line, move child, mut w),
+        'G' | 'W' => planning_bound_calls(s, line, move child, mut w),
+        'J' => {
+            let right = planning_new_tree(mut s, mut w, depth + 1)?
+            planning_new_join(mut s, header, move child, move right, mut w)
+        }
+        'U' => {
+            let right = planning_new_tree(mut s, mut w, depth + 1)?
+            planning_new_set(mut s, header, move child, move right)
+        }
+        _ => .None,
+    }
+}
+
+priv fn planning_same_types(s: Statement, before: Vec<u64>, after: Vec<u64>) -> bool {
+    if before.len() != after.len() { return false }
+    for i in 0..before.len() {
+        let t = planning_column(s, before[i])
+        if t is .None || t != planning_column(s, after[i]) { return false }
+    }
+    true
+}
+
+/// Keep the original order of definitions and check dependencies before
+/// replacing each producer. Later readers see the producer's new columns.
+priv fn planning_new_definitions(mut s: Statement, mut w: PlanningText, order: Vec<(bool, u64, Plan)>) -> Option<u64> {
+    let shared: Vec<u64> = [i for i in 0..s.shared.len()]
+    let params: Vec<u64> = [i for i in 0..s.params.len()]
+    let depth: u64 = 0
+    for (param, i, original) in order {
+        let header: str = if param {
+            let tag = planning_tag(planning_param(s, i)?)?
+            "B$i:$tag:${planning_flag(s.params[i].id is .None)}"
+        } else {
+            let name = objstore.hex(std.bytes.of_str("cte$i"))
+            "C$i:$name"
+        }
+        if !planning_fixed(mut w, move header) { return .None }
+        depth += 1
+        let body = planning_new_tree(mut s, mut w, depth)?
+        let ids = body.outputs()
+        if !planning_same_types(s, original.outputs(), ids) || depends(body, shared, params) { return .None }
+        if param {
+            if s.params[i].id is .Some(_) {
+                if ids.len() != 1 { return .None }
+                s.params[i].id = .Some(ids[0])
+            }
+            s.params[i].plan = move body
+            params = [j for j in params if j != i]
+        } else {
+            s.shared[i] = move body
+            shared = [j for j in shared if j != i]
+        }
+    }
+    if shared.len() != 0 || params.len() != 0 { return .None }
+    .Some(depth)
+}
+
+/// A failed decode leaves the statement, including its column table,
+/// unchanged. Paths belonging to a previous physical tap cannot be moved.
+priv fn planning_replacement(s: Statement, mut w: PlanningText, move names: Vec<str>, optimized: bool) -> Option<Statement> {
+    if s.physical.len() != 0 || s.planning_types.len() > s.columns.len() { return .None }
+    let original = PlanningText { collect: true }
+    let _ = planning_root(s, mut original)?
+    w.scans = std.mem.take(mut original.scans)
+    w.groups = std.mem.take(mut original.groups)
+    w.windows = std.mem.take(mut original.windows)
+    w.spreads = std.mem.take(mut original.spreads)
+    w.optimized = optimized
+    let out = s.clone()
+    // Optimizer-generated columns may follow the original SQL bindings.
+    // Their erased register types are insufficient to infer a SQL width.
+    while out.planning_types.len() < out.columns.len() { out.planning_types.push(.Null) }
+    let depth = planning_new_definitions(mut out, mut w, original.definitions)?
+    let root = planning_new_tree(mut out, mut w, depth)?
+    let ids = root.outputs()
+    if w.at != w.lines.len() || !planning_same_types(out, s.output, ids) { return .None }
+    if s.by_number is .Some(previous) {
+        let remapped: Vec<u64> = []
+        for id in previous { remapped.push(ids[(try s.output.index_of(id)).ok()?]) }
+        out.by_number = .Some(move remapped)
+    }
+    out.names = move names
+    out.output = move ids
+    out.plan = move root
+    if (try check_deep(out)) is .Err(_) { return .None }
+    .Some(move out)
+}

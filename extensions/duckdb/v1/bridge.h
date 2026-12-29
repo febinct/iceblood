@@ -39,10 +39,11 @@ typedef struct {
    the definition, and table to the active scan. */
 typedef struct {
     char *error;
-    struct module *owner;
+    struct module *owner, *releasing;
 } ib_duck_scope;
 
 ib_duck_scope ib_duck_enter(char *error, const ib_duck_config *config);
+ib_duck_scope ib_duck_cleanup(const ib_duck_config *config);
 int32_t ib_duck_leave(ib_duck_scope previous);
 void ib_duck_error(const char *message);
 bool ib_duck_failed(void);

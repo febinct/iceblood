@@ -268,10 +268,18 @@ static scan *bind_table(ib_call *call, const ib_copy *copy) {
     return s;
 }
 
+static void release_description(void *owner) {
+    scan *s = owner;
+    if (!s) return;
+    ib_duck_scope previous = ib_duck_cleanup(s->fn->config);
+    release_scan(s);
+    ib_duck_leave(previous);
+}
+
 static int32_t describe_table(ib_call *call) {
     ib_duck_scope previous = ib_duck_enter(call->error, ((ib_duck_function *)call->user)->config);
     call->owner = bind_table(call, NULL);
-    call->release = release_scan;
+    call->release = release_description;
     return ib_duck_leave(previous);
 }
 

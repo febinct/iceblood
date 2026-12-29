@@ -1,0 +1,52 @@
+namespace engine
+
+/// Use names unrelated to the built-in kernels. A qualified alias also
+/// exercises the schema lookup after parsing a method call.
+priv fn list_extensions() -> Vec<extension.Function> {
+    let each = extension.Function {
+        name: "lists.each_item", args: [extension.ANY_LIST, extension.LAMBDA], result: extension.ANY,
+        aggregate: false, flags: extension.LAMBDA_TRANSFORM, address: 0,
+    }
+    [
+        extension.Function { name: "keep_item", flags: extension.LAMBDA_FILTER, ..each.clone() },
+        extension.Function { name: "fold_items", flags: extension.LAMBDA_REDUCE, ..each.clone() },
+        extension.Function {
+            name: "fold_items", flags: extension.LAMBDA_REDUCE | extension.PARAMETERS, positional: 3,
+            args: [extension.ANY_LIST, extension.LAMBDA, extension.ANY], names: ["list", "lambda", "initial_value"], ..each.clone()
+        },
+        move each,
+    ]
+}
+
+test "list extensions execute nested captures, typed NULLs and both reduction overloads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        load_registered(mut lake, list_extensions())?
+        assert lake.kept.registered_functions[2].types == ["ANY[]", "LAMBDA", "ANY"]
+        let rows = "from (values (1, [1, null, 3]), (2, []::int[]), (3, null::int[])) t(n, l) order by n"
+        assert answered("select lists.each_item(l, lambda x, i: x + i + n), keep_item(l, lambda x: x > n), fold_items(l, lambda s, x, i: s + coalesce(x, 0) * i, initial_value := n) $rows", mut lake, pool)? == "[3, NULL, 7],[3],11;[],[],2;NULL,NULL,NULL"
+        assert answered("select lists.each_item([[2, 3], [5]], lambda a, i: fold_items(a, lambda s, x: s + x + i)), fold_items([2, 3], lambda s, x: s * x, null::int)", mut lake, pool)? == "[6, 5],NULL"
+        assert answered("select typeof(lists.each_item(null::int[], lambda x: x::varchar)), lists.each_item([]::int[], lambda x: 'empty'::int)", mut lake, pool)? == "VARCHAR[],[]"
+        lake.kept.arrows = true
+        assert answered("select lists.each_item([4, 5], (x, i) -> x * i)", mut lake, pool)? == "[4, 10]"
+    }
+}
+
+test "a list extension rejects non-lambda slots and propagates evaluation errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        load_registered(mut lake, list_extensions())?
+        for bad in ["keep_item([1], null)", "keep_item([1], lambda x: x, 3)", "lists.each_item([1], x -> x)",
+            "fold_items([1], lambda s: s)", "lists.each_item([1], lambda x, x: x)", "fold_items([1], lambda s, x: x, wrong := 0)"] {
+            assert (try answered("select $bad", mut lake, pool)) is .Err(_)
+        }
+        assert (try answered("select lists.each_item(l, lambda x: 1 // x) from (values ([1, 0])) t(l)", mut lake, pool)) is .Err(.Value { what: "a division by zero" })
+        assert (try answered("select fold_items(l, lambda s, x: s + x) from (values ([]::int[])) t(l)", mut lake, pool)) is .Err(.Value { what: "an empty list can't be reduced without a first value" })
+    }
+}

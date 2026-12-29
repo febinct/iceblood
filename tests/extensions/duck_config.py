@@ -4,9 +4,42 @@ import os
 from unittest.mock import patch
 
 from check import build, cli, package, reference
+from host_query import script
+
+
+def settings(run):
+    import duckdb
+
+    after_reset = 3 if duckdb.__version__ == "2.0.0" else 42
+    run("select current_setting('duck_revision') as rev, current_setting('duck_dialect') as dialect, "
+        "current_setting('duck_enabled') as enabled", [(3, "", False)])
+    run("select description, input_type from duckdb_settings() where name = 'duck_revision'", [("revision", "BIGINT")])
+    run("set duck_revision = 13; set global duck_revision = 40; "
+        "select current_setting('DUCK_REVISION') as rev, duck_current_revision() as observed", [(14, 14)])
+    run("set global duck_revision = 40; set session duck_revision = 13; reset session duck_revision; "
+        "select current_setting('duck_revision') as rev, duck_current_revision() as observed",
+        [(after_reset, after_reset)])
+    run("set duck_revision = 13; reset duck_revision; reset global duck_revision; "
+        "select current_setting('duck_revision') as rev, duck_current_revision() as observed", [(3, 3)])
+    run("set duck_revision = -1", error="negative option rejected")
+    run("set duck_tags = ['a,b', 'x''y', NULL, 'NULL', '']; "
+        "select typeof(current_setting('duck_tags')) as t, current_setting('duck_tags')[1] as a, "
+        "current_setting('duck_tags')[2] as b, current_setting('duck_tags')[3] as c, "
+        "current_setting('duck_tags')[4] as d, current_setting('duck_tags')[5] as e",
+        [("VARCHAR[]", "a,b", "x'y", None, "NULL", "")])
+    run("set duck_tags = []; select len(current_setting('duck_tags'))", [(0,)])
+    run("set duck_tags = null; select current_setting('duck_tags') is null", [(True,)])
+    run("set duck_tags = ['change']; reset duck_tags; "
+        "select current_setting('duck_tags')[1] as a, current_setting('duck_tags')[2] as b", [("first", None)])
+    run("set duck_dialect = 'a''b:é'; set duck_enabled = true; "
+        "select current_setting('duck_dialect') as dialect, current_setting('duck_enabled') as enabled",
+        [("a'b:é", True)])
+    run("set duck_dialect = null; select current_setting('duck_dialect') is null", [(True,)])
+    run("set duck_dialect = 'x'; reset duck_dialect; select current_setting('duck_dialect')", [("",)])
 
 
 def queries(run, folder, duck=False):
+    settings(run)
     root = str(folder).replace("'", "''")
     run("select duck_argc_of() as a, duck_argc_of(1, 'two', [3]) as b", [(0, 3)])
     run("select duck_twice(duck_configure())", [(22,)])
@@ -18,7 +51,7 @@ def queries(run, folder, duck=False):
     run("select * from duck_label()", [(2, "BIGINT", "it's; quoted", -128, "TINYINT")])
     run("select * from duck_label(5, k := 2, label := 'other')", [(5, "BIGINT", "other", 2, "INTEGER")])
     run("select duck_last_arg(2, i) from range(3) t(i)", error="constant")
-    conflict = "Could not choose a best candidate" if duck else "no overload"
+    conflict = "Could not choose a best candidate" if duck else "ambiguous call"
     run("select duck_prefix({'a': 1::bigint})", error=conflict)
     run("select duck_prefix({'a': 1::bigint}, 9) as x, duck_prefix({'A': 2::bigint}, 'yes') as y", [(9, "yes")])
     for name in ("duck_first", "duck_last", "duck_exact"):
@@ -60,6 +93,12 @@ def checks(binary, bridge, include, folder):
         cli(binary, f"{bridge}={fixture}")("select duck_answer()", [(42,)])
     run = cli(binary, f"{bridge}={fixture}", lifecycle=("duck_config", "duck_hook_1", "duck_hook_2"))
     queries(run, folder)
+    run("set global duck_dialect = 'rejected'", error="unsupported configuration option scope")
+    run("set duck_revision = '1a'", error="cannot cast configuration option")
+    script(binary, f"{bridge}={fixture}", [
+        "set duck_revision = 19", "set duck_revision = -5",
+        "select current_setting('duck_revision') as id, duck_current_revision() as observed",
+    ], [(20, 20)], error="negative option rejected")
     root = str(folder).replace("'", "''")
     run(f"select * from duck_files('{root}/missing.*')", error="no files matched")
     (folder / "different.c").write_bytes(b"test")

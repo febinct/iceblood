@@ -123,7 +123,8 @@ const char *parameter_name(const void *param) {
 uint64_t parameter(Module &m, Function &fn, const void *logical) {
     auto declared = copy_type(logical);
     const bool table = fn.desc.kind == IB_TABLE && declared.id() == 103;
-    uint64_t type = table ? IB_VARCHAR : parameter_type(m, declared, fn.desc.kind == IB_TABLE);
+    const bool lambda = fn.desc.kind == IB_SCALAR && is_lambda(declared);
+    uint64_t type = table ? IB_VARCHAR : lambda ? IB_LAMBDA : parameter_type(m, declared, fn.desc.kind == IB_TABLE);
     fn.args.push_back(type);
     fn.declared.push_back(logical);
     return type;
@@ -249,6 +250,7 @@ void describe(Module &m, Function &fn) {
     const void *raw = fn.definition.get();
     if (!raw) throw std::runtime_error("missing function definition");
     parameters(m, fn, raw);
+    if (fn.desc.flags & IB_WINDOW) return register_window(m, fn, raw);
     if (fn.desc.kind == IB_TABLE) {
         register_table(m, fn, raw);
         return;
@@ -329,6 +331,7 @@ void publish(Module &m, uint8_t catalog_type, const std::string &name, const std
              const DefinitionOwners &owners) {
     uint64_t kind;
     switch (catalog_type) {
+    case layout::window:
     case layout::scalar: kind = IB_SCALAR; break;
     case layout::aggregate: kind = IB_AGGREGATE; break;
     case layout::table: kind = IB_TABLE; break;
@@ -369,6 +372,7 @@ void publish(Module &m, uint8_t catalog_type, const std::string &name, const std
         fn->module = &m;
         fn->name = name;
         fn->desc.kind = kind;
+        if (catalog_type == layout::window) fn->desc.flags |= IB_WINDOW;
         fn->definition = definition;
         RegistrationOwner registration(m, m.owner(owners, definition));
         size_t shapes = m.shapes.size(), fields = m.fields.size();

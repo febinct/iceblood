@@ -251,9 +251,12 @@ struct LogicalOperator {
     std::vector<Type> types;
     Index cardinality = 0;
     bool estimated = false;
-    Index table_index;
-    LogicalOperator(uint8_t kind, Index index) : kind(kind), table_index(index) { ++counts.live; }
+    explicit LogicalOperator(uint8_t kind) : kind(kind) { ++counts.live; }
     virtual ~LogicalOperator() { --counts.live; }
+};
+struct IndexedOperator : LogicalOperator {
+    Index table_index;
+    IndexedOperator(uint8_t kind, Index index) : LogicalOperator(kind), table_index(index) {}
 };
 
 void table_plans(Schema &schema) {
@@ -288,8 +291,8 @@ void table_plans(Schema &schema) {
         auto &arg = in.arguments->at(0);
         if (arg.is_null || arg.number == 0) return {};
         names = {"projected"};
-        auto plan = std::make_unique<LogicalOperator>(arg.number < 0 ? 2 : 1, index); // filter or projection
-        plan->children.push_back(std::make_unique<LogicalOperator>(29, index + 1)); // dummy scan
+        auto plan = std::make_unique<IndexedOperator>(arg.number < 0 ? 2 : 1, index); // filter or projection
+        plan->children.push_back(std::make_unique<IndexedOperator>(29, index + 1)); // dummy scan
         plan->expressions.push_back(std::make_unique<Constant>(arg.number));
         return plan;
     };
@@ -304,7 +307,7 @@ struct PlanningInput {
     State *info;
 };
 
-struct InputRows : LogicalOperator {
+struct InputRows : IndexedOperator {
     std::vector<Type> input_types;
     std::vector<std::vector<Expr>> rows;
 };
@@ -321,8 +324,8 @@ void check_input(PlanningInput &in, const Plan &plan) {
     size_t arity;
     switch (plan->kind) {
     case 25: case 29: case 31: arity = 0; break;
-    case 1: case 2: case 3: case 4: case 6: case 7: case 28: arity = 1; break;
-    case 52: case 54: case 56: case 75: case 76: case 77: case 79: arity = 2; break;
+    case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 28: arity = 1; break;
+    case 52: case 54: case 56: case 75: case 76: case 77: case 78: case 79: arity = 2; break;
     default: throw std::runtime_error("unexpected logical operator");
     }
     using Bindings = std::vector<std::pair<Index, Index>> (*)(LogicalOperator *);
@@ -333,7 +336,7 @@ void check_input(PlanningInput &in, const Plan &plan) {
     for (auto &child : plan->children) check_input(in, child);
 }
 
-struct Scan : LogicalOperator {
+struct Scan : IndexedOperator {
     char callbacks[320];
     Names path;
     char other[168];
@@ -432,6 +435,135 @@ struct OrderKey {
 };
 static_assert(sizeof(JoinCondition) == 40 && sizeof(OrderKey) == 24);
 
+struct TopN : LogicalOperator {
+    std::vector<OrderKey> keys;
+    Index count = 3, offset = 1;
+    std::optional<Index> unpruned;
+    std::shared_ptr<void> dynamic;
+    TopN() : LogicalOperator(8) {}
+};
+struct EmptyResult : LogicalOperator {
+    std::vector<Type> schema{&bigint};
+    std::vector<std::pair<Index, Index>> bindings{{0, 0}};
+    EmptyResult() : LogicalOperator(30) {}
+};
+static_assert(sizeof(TopN) == 176 && sizeof(EmptyResult) == 152);
+
+Plan &find_slot(Plan &plan, uint8_t kind) {
+    if (plan->kind == kind) return plan;
+    for (auto &child : plan->children) if (find_node(*child, kind)) return find_slot(child, kind);
+    throw std::runtime_error("missing operator to replace");
+}
+
+// Exercise the package-facing virtual methods immediately after changing
+// a map, while parent expressions still need their binding information.
+using BoundColumns = std::vector<std::pair<Index, Index>>;
+BoundColumns columns_of(LogicalOperator *node) {
+    using Get = BoundColumns (*)(LogicalOperator *);
+    return reinterpret_cast<Get>(pointer(pointer(node, 0), 3 * sizeof(void *)))(node);
+}
+BoundColumns project_map(LogicalOperator *node, size_t offset, std::vector<Index> map) {
+    field<std::vector<Index>>(node, offset) = std::move(map);
+    using Resolve = void (*)(LogicalOperator *);
+    reinterpret_cast<Resolve>(pointer(pointer(node, 0), 16 * sizeof(void *)))(node);
+    auto result = columns_of(node);
+    if (result.size() != node->types.size()) throw std::runtime_error("projection map changed binding width");
+    return result;
+}
+
+// New package operators can arrive before their types have been resolved.
+bool replace_tree(Statement &s, Index &next_table) {
+    const auto &name = s.names.at(0);
+    if (name == "replace_root") {
+        auto project = std::make_unique<IndexedOperator>(1, next_table++);
+        project->children.push_back(std::make_unique<IndexedOperator>(29, next_table++));
+        project->expressions.push_back(std::make_unique<Constant>(47));
+        s.plan = std::move(project);
+    } else if (name == "empty_result") {
+        s.plan = std::make_unique<EmptyResult>();
+    } else if (name == "erase_filter") {
+        auto &filter = find_slot(s.plan, 2);
+        Plan input = std::move(filter->children.at(0));
+        filter = std::move(input);
+    } else if (name == "swap_scans" || name == "lost_binding") {
+        auto &cross = find_slot(s.plan, 54);
+        if (name == "swap_scans") std::swap(cross->children.at(0), cross->children.at(1));
+        else {
+            Plan input = std::move(cross->children.at(1));
+            cross = std::move(input);
+        }
+    } else if (name == "project_map" || name == "invalid_map") {
+        auto &filter = find_slot(s.plan, 2);
+        if (filter->types.size() != 2) throw std::runtime_error("expected two input columns");
+        if (name == "invalid_map") {
+            field<std::vector<Index>>(filter.get(), 104).push_back(2);
+            filter->types.clear();
+        } else {
+            auto original = columns_of(filter.get());
+            auto mapped = project_map(filter.get(), 104, {1});
+            if (mapped != BoundColumns{original.at(1)} || filter->types.at(0)->id != bigint.id)
+                throw std::runtime_error("filter projection map ignored");
+        }
+    } else if (name == "join_map") {
+        auto &join = find_slot(s.plan, 52);
+        auto original = columns_of(join.get());
+        auto mapped = project_map(join.get(), 112, {1, 0});
+        if (mapped != BoundColumns{original.at(1), original.at(0), original.at(2)})
+            throw std::runtime_error("join projection map ignored");
+        auto &column = projected(*s.plan, 228);
+        field<Index>(column.get(), 72) = mapped.at(0).first;
+        field<Index>(column.get(), 80) = mapped.at(0).second;
+    } else if (name == "order_map") {
+        auto &order = find_slot(s.plan, 7);
+        auto original = columns_of(order.get());
+        auto mapped = project_map(order.get(), 128, {1, 0});
+        if (mapped != BoundColumns{original.at(1), original.at(0)} ||
+            order->types.at(0)->id != bigint.id || order->types.at(1)->id != varchar.id)
+            throw std::runtime_error("order projection map ignored");
+        project_map(order.get(), 128, {});
+    } else if (name == "dummy_map" || name == "placeholder_map") {
+        auto &filter = find_slot(s.plan, 2);
+        auto product = std::make_unique<LogicalOperator>(54);
+        product->children.push_back(std::make_unique<IndexedOperator>(29, next_table++));
+        product->children.push_back(std::move(filter->children.at(0)));
+        filter->children.at(0) = std::move(product);
+        field<std::vector<Index>>(filter.get(), 104).push_back(name == "dummy_map" ? 1 : 0);
+        filter->types.clear();
+        Plan root = std::move(filter);
+        s.plan = std::move(root);
+    } else if (name == "repeat_cte") {
+        auto &cte = find_slot(s.plan, 79);
+        auto &project = find_slot(cte->children.at(1), 1);
+        auto &first = project->expressions.at(0);
+        auto &second = project->expressions.at(1);
+        if (first->kind != 28 || second->kind != 28) throw std::runtime_error("expected CTE references");
+        field<Index>(second.get(), 80) = field<Index>(first.get(), 80);
+    } else if (name == "make_top_n") {
+        auto &limit = find_slot(s.plan, 6);
+        auto &order = limit->children.at(0);
+        if (order->kind != 7) throw std::runtime_error("expected sorted input");
+        auto top = std::make_unique<TopN>();
+        top->keys = std::move(field<std::vector<OrderKey>>(order.get(), 104));
+        top->keys.at(0).direction = 3;
+        top->children.push_back(std::move(order->children.at(0)));
+        limit = std::move(top);
+    } else if (name == "insert_project" || name == "duplicate_index" || name == "wrong_schema") {
+        auto &root = find_slot(s.plan, 1);
+        auto &child = root->children.at(0);
+        if (child->kind != 25) throw std::runtime_error("expected projected scan");
+        Index index = name == "duplicate_index" ? field<Index>(child.get(), 104) : next_table++;
+        auto project = std::make_unique<IndexedOperator>(1, index);
+        project->children.push_back(std::move(child));
+        project->expressions.push_back(std::make_unique<Constant>(19));
+        if (name == "wrong_schema") project->types.push_back(&varchar);
+        auto &column = root->expressions.at(0);
+        if (column->kind != 28) throw std::runtime_error("expected column reference");
+        field<Index>(column.get(), 72) = index;
+        child = std::move(project);
+    } else return false;
+    return true;
+}
+
 bool rewrite_tree(Statement &s) {
     auto &name = s.names.at(0);
     if (name == "change_window" || name == "bad_window") {
@@ -476,6 +608,46 @@ bool rewrite_tree(Statement &s) {
             consumer->expressions[0] = checked_copy(consumer->expressions[0]);
         }
         change_right(projected(*root->children[0], 141), 141, "+", 10);
+        return true;
+    }
+    if (name == "change_capture" || name == "bad_lambda_body" || name == "bad_lambda_slot") {
+        auto &expr = projected(*s.plan, 141);
+        auto copy = checked_copy(expr);
+        auto &extract = static_cast<BinaryCall &>(*copy);
+        if (extract.path.back() != "list_extract" || extract.children.at(0)->kind != 33)
+            throw std::runtime_error("expected extraction from a scalar");
+        auto &call = static_cast<BinaryCall &>(*extract.children.at(0));
+        if (call.path.back() != "list_transform" || call.children.size() != 3 || propagates_nulls(extract.children[0]))
+            throw std::runtime_error("expected transform with capture");
+        auto &lambda = call.children[1];
+        if (lambda->kind != 41 || lambda->type != 231 || lambda->result->id != 106 || call.children[2]->kind != 28 ||
+            !field<std::vector<Expr>>(lambda.get(), 80).empty() || field<Index>(lambda.get(), 104) != 1 ||
+            field<Names>(lambda.get(), 112) != Names{"x"})
+            throw std::runtime_error("expected bound lambda and column");
+        auto &visible = field<Expr>(lambda.get(), 72);
+        auto *bind = pointer(&call, 496);
+        if (!bind || !visible || visible->kind != 33) throw std::runtime_error("missing lambda body");
+        auto &bound = field<Expr>(bind, 16);
+        if (!bound || visible.get() == bound.get() || !equal_expr(visible, bound))
+            throw std::runtime_error("lambda bind expression differs");
+        auto &sum = static_cast<BinaryCall &>(*visible);
+        if (sum.path.back() != "+" || sum.children.size() != 2) throw std::runtime_error("expected addition");
+        for (Index i = 0; i < 2; ++i) {
+            auto &slot = sum.children[i];
+            if (slot->type != 227 || slot->kind != 36 || field<Index>(slot.get(), 72) != i)
+                throw std::runtime_error("incorrect local lambda slot");
+        }
+        if (name == "change_capture") {
+            auto &second = find_node(*s.plan, 1)->expressions.at(1);
+            if (second->kind != 28) throw std::runtime_error("expected second column");
+            call.children[2] = checked_copy(second);
+        } else if (name == "bad_lambda_body") {
+            field<Index>(sum.children[1].get(), 72) = 0;
+        } else {
+            field<Index>(sum.children[1].get(), 72) = 2;
+            field<Index>(static_cast<BinaryCall &>(*bound).children[1].get(), 72) = 2;
+        }
+        expr = std::move(copy);
         return true;
     }
     if (name == "change_case" || name == "change_cast" || name == "change_coalesce") {
@@ -570,7 +742,7 @@ void post_bind(PlanningInput &in, Statement &s) {
         duckdb::LogicalType old{std::exchange(s.types[0], &varchar)};
         return;
     }
-    if (rewrite_tree(s) || s.plan->kind != 1) return;
+    if (replace_tree(s, field<Index>(global, 0)) || rewrite_tree(s) || s.plan->kind != 1) return;
     auto &input = *s.plan->children.front();
     auto &expr = s.plan->expressions.front();
     if (s.names[0] == "borrow_client" || s.names[0] == "reject_borrow") {
@@ -652,6 +824,17 @@ void optimize(PlanningInput &in, Plan &p, bool before) {
         auto &column = *reinterpret_cast<Index *>(reinterpret_cast<char *>(x.get()) + 80);
         if (x->kind != 28 || column) throw std::runtime_error("wrong VALUES projection");
         column = 1;
+        return;
+    }
+    if (x->alias == "replace_optimizer") {
+        if (!before && (x->kind != 31 || static_cast<Constant &>(*x).value.number != 17))
+            throw std::runtime_error("pre-optimizer replacement did not survive");
+        auto project = std::make_unique<IndexedOperator>(1, field<Index>(p.get(), 104));
+        project->children.push_back(std::move(p->children.at(0)));
+        auto value = std::make_unique<Constant>(before ? 17 : 23);
+        value->alias = x->alias;
+        project->expressions.push_back(std::move(value));
+        p = std::move(project);
         return;
     }
     if (x->alias == "reject_optimize" && !before) throw std::runtime_error("optimizer rejected the plan");

@@ -37,6 +37,7 @@
 #include "duckdb/parallel/task_scheduler_pool.hpp"
 #include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
 #include "duckdb/common/types/geometry_crs.hpp"
@@ -83,6 +84,7 @@
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/parser/parser_extension.hpp"
+#include "duckdb/parser/grammar_change.hpp"
 #include "duckdb/main/external_resource_type_registry.hpp"
 #include "duckdb/main/external_resources_manager.hpp"
 #include "duckdb/function/encoding_function.hpp"
@@ -382,6 +384,17 @@ SIZE(ExtensionManager, 144);
 FIELD(ExtensionManager, loaded_extensions_info, 56);
 FIELD(ExtensionInfo, is_loaded, 112);
 SIZE(ExtensionInfo, patch ? 168 : 136);
+static_assert(uint8_t(CatalogType::WINDOW_FUNCTION_ENTRY) == abi_layout::window);
+static_assert(uint8_t(ExpressionType::WINDOW_FUNCTION) == 111);
+FIELD(WindowFunction, signature, abi_layout::signature);
+FIELD(WindowFunction, properties, abi_layout::properties);
+FIELD(WindowFunction, callbacks, 192);
+FIELD(WindowFunction, function_info, 296);
+FIELD(WindowFunction, window_enum, 312);
+FIELD(BoundWindowFunction, window_enum, 288);
+FIELD(BoundWindowFunction, definition, 296);
+SIZE(BoundWindowFunction, 344);
+SIZE(BindWindowFunctionInput, 56);
 FIELD(WindowFunctionCatalogEntry, functions, 384);
 FIELD(CreateWindowFunctionInfo, functions, abi_layout::function_set);
 FIELD(WindowFunctionSet, functions, abi_layout::overloads);
@@ -392,6 +405,12 @@ static_assert(static_cast<uint8_t>(CatalogType::WINDOW_FUNCTION_ENTRY) == 32);
 SIZE(ExtensionCallbackManager, 88);
 FIELD(ExtensionCallbackManager, callback_registry, 48);
 FIELD(DBConfig, callback_manager, patch ? 1640 : 1584);
+SIZE(PEGExpression, 48);
+FIELD(PEGExpression, text, 8);
+FIELD(PEGExpression, children, 24);
+SIZE(GrammarChange, 176);
+FIELD(GrammarChange, transform_process, 72);
+FIELD(GrammarChange, find_cursor, 104);
 SIZE(ParserExtension, 40);
 FIELD(ParserExtension, parser_info, 24);
 FIELD(MetaTransaction, transaction_validity, 24);
@@ -420,6 +439,13 @@ SIZE(MetricInfo, 128);
 FIELD(AttachedDatabase, catalog, 392);
 FIELD(ScalarFunctionCatalogEntry, functions, 384);
 FIELD(CatalogEntry, tags, 160);
+SIZE(CatalogEntry, 256);
+SIZE(InCatalogEntry, 264);
+SIZE(StandardEntry, 328);
+SIZE(TableCatalogEntry, 352);
+SIZE(ViewCatalogEntry, 536);
+FIELD(TableCatalogEntry, constraints, 328);
+FIELD(ViewCatalogEntry, view_columns, 448);
 FIELD(DBConfig, file_system, 72);
 FIELD(DBConfig, secret_manager, 80);
 FIELD(DBConfig, options, 104);
@@ -780,9 +806,15 @@ int main() {
              SLOT(BaseExpression::ToString, 8) &&
              SLOT(BufferManager::GetMaxMemory, 14) &&
              SLOT(BufferManager::GetUsedSwap, 15) &&
+             SLOT(BufferManager::ReserveMemory, 24) &&
+             SLOT(BufferManager::FreeReservedMemory, 25) &&
              SLOT(Expression::Copy, patch ? 19 : 18) &&
              SLOT(Catalog::TryLookupEntryInternal, patch ? 49 : 48) &&
              SLOT(TableCatalogEntry::GetColumns, 21) &&
+             SLOT(TableCatalogEntry::GetStorage, 22) &&
+             SLOT(TableCatalogEntry::IsDuckTable, 28) &&
+             SLOT(TableCatalogEntry::TryGetDuckTableEntry, 29) &&
+             SLOT(ViewCatalogEntry::GetColumnInfo, 16) &&
              SLOT(SchemaCatalogEntry::CreateFunction, patch ? 22 : 21) &&
              SLOT(SchemaCatalogEntry::CreateTableFunction, patch ? 26 : 25) &&
              SLOT(SchemaCatalogEntry::LookupEntry, patch ? 32 : 31) &&

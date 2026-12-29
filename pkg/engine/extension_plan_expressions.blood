@@ -5,6 +5,7 @@ namespace engine
 /// folding, so failures stay in their branch of a CASE or inside TRY_CAST.
 /// For the latter, evaluate the source once, outside the error handler.
 priv fn planning_conversion(x: exec.Ex, source: exec.Type, target: exec.Type, trying: bool) -> exec.Ex fails { exec.Error } {
+    if source is .Nested(_) || target is .Nested(_) { fail bad_planning_reply() }
     if trying {
         let arg = exec.Ex { op: .Arg, typ: source, v: std.num.max(exec.ONCE, free_from(x)) }
         let converted = cast(arg.clone(), target)?
@@ -47,6 +48,15 @@ priv fn planning_function_name(op: exec.Op) -> Option<str> {
         .Call(.Word(.TrimOf)) => "trim", .Call(.Word(.LeftTrimOf)) => "ltrim", .Call(.Word(.RightTrimOf)) => "rtrim",
         .Call(.Word(.PadLeft)) => "lpad", .Call(.Word(.PadRight)) => "rpad",
         .Call(.Word(.PlaceOf)) => "strpos", .Call(.Word(.SplitPart)) => "split_part",
+        .Call(.Word(.SplitAll)) => "string_split",
+        .Call(.Word(.LengthSeen)) => "length_grapheme", .Call(.Word(.SubstringSeen)) => "substring_grapheme",
+        .Call(.Word(.LeftSeen)) => "left_grapheme", .Call(.Word(.RightSeen)) => "right_grapheme",
+        .Call(.Word(.Jaro)) => "jaro_similarity", .Call(.Word(.JaroWinkler)) => "jaro_winkler_similarity",
+        .Call(.Word(.DamerauLevenshtein)) => "damerau_levenshtein",
+        .Call(.Word(.Bits)) | .Call(.Word(.BitsNumber)) => "bin", .Call(.Word(.FromBits)) => "unbin",
+        .Call(.Word(.HexNumber)) => "hex", .Call(.Word(.ToBase)) => "to_base",
+        .Call(.Word(.FormatBytes)) => "format_bytes", .Call(.Word(.FormatDecimalBytes)) => "formatreadabledecimalsize",
+        .Call(.Word(.UuidVersion)) => "uuid_extract_version", .Call(.Word(.UuidMoment)) => "uuid_extract_timestamp",
         .Call(.Word(.ByteCount)) => "strlen", .Call(.Word(.BitCount)) => "bit_length",
         .Call(.Word(.FromHex)) => "unhex", .Call(.Word(.ToBase64)) => "base64",
         .Call(.Word(.FromBase64)) => "from_base64", .Call(.Word(.UrlEncode)) => "url_encode",
@@ -65,7 +75,7 @@ priv fn planning_function_name(op: exec.Op) -> Option<str> {
     })
 }
 
-priv fn planning_signature(name: str, types: Vec<exec.Type>, t: exec.Type) -> Option<exec.Op> {
+priv fn planning_signature(s: Statement, name: str, types: Vec<exec.Type>, t: exec.Type) -> Option<exec.Op> {
     let n = types.len()
     if n == 0 { return .None }
     let first = types[0]
@@ -84,7 +94,11 @@ priv fn planning_signature(name: str, types: Vec<exec.Type>, t: exec.Type) -> Op
     let shape = shape_called(name, n, first)?
     let takes = shape.takes.replace("|", "")
     if n < shape.takes.split("|")[0].len() || n > takes.len() { return .None }
-    if !(shape.gives == .Type(t) || shape.gives == .First && t == first) { return .None }
+    if shape.gives == .Texts {
+        let .Nested(k) = t else { return .None }
+        let parts: view Vec<tabular.Part> = s.shapes[k.to_u64()]
+        if parts.len() != 2 || parts[0].form != .List || planning_part_type(s, parts, 1)? != .Text { return .None }
+    } else if !(shape.gives == .Type(t) || shape.gives == .First && t == first) { return .None }
     for i in 0..n {
         let valid = match takes[i..i + 1] {
             "t" => types[i] == .Text, "b" => types[i] == .Blob, "s" => types[i] is .Text | .Blob,
@@ -97,9 +111,15 @@ priv fn planning_signature(name: str, types: Vec<exec.Type>, t: exec.Type) -> Op
 }
 
 priv fn planning_function(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type, depth: u64) -> Option<str> {
+    if x.op is .Call(.Extension { .. }) { return planning_scalar(s, ids, x, t, depth) }
+    if x.op is .Pack | .Call(.Word(.Series)) | .Call(.ItemAt) | .Call(.FieldOf) | .Call(.CountOf) | .Call(.ValueOf) {
+        return planning_nested(s, ids, x, t, depth)
+    }
     let like = x.op == .Like
     if x.v != 0 || !like && (x.s.len() != 0 || x.w != 0) { return .None }
-    let name: str = if like { if x.w == 0 { "~~" } else { "~~*" } } else { planning_function_name(x.op)? }
+    let name: str = if like { if x.w == 0 { "~~" } else { "~~*" } }
+        else if x.op == .Call(.Word(.ByteCount)) && x.args.len() == 1 && x.args[0].typ == .Blob { "octet_length" }
+        else { planning_function_name(x.op)? }
     let parts: Vec<str> = ["f${objstore.hex(std.bytes.of_str(name))}", if like { "2" } else { "${x.args.len()}" }]
     let types: Vec<exec.Type> = []
     for arg in x.args {
@@ -113,8 +133,9 @@ priv fn planning_function(s: Statement, ids: Vec<u64>, x: exec.Ex, t: exec.Type,
         parts.push("4")
         parts.push("x${objstore.hex(std.bytes.of_str(x.s))}")
     }
-    if planning_signature(name, types, t) != .Some(x.op) { return .None }
+    if planning_signature(s, name, types, t) != .Some(x.op) { return .None }
     if x.op == .Call(.Round) && !planning_places(x.args[1]) { return .None }
+    if x.op == .Call(.Word(.SplitAll)) && x.args[1].op != .Const { return .None }
     .Some(std.text.join(parts, ","))
 }
 
@@ -124,34 +145,36 @@ priv fn planning_unsigned(raw: str) -> u64 fails { exec.Error } {
     std.text.parse_u64(raw) catch { _ => fail bad_planning_reply() }
 }
 
-priv fn planning_type(parts: Vec<str>, mut at: u64) -> exec.Type fails { exec.Error } {
+priv fn planning_type(s: Statement, parts: Vec<str>, mut at: u64) -> exec.Type fails { exec.Error } {
     if at >= parts.len() { fail bad_planning_reply() }
     let tag = planning_unsigned(parts[at])?
     at += 1
-    let t = exec.extension_type(tag)
-    if planning_tag(t) != .Some(tag) { fail bad_planning_reply() }
-    t
+    planning_sql_tag(s, tag) ?? fail bad_planning_reply()
 }
 
 priv fn planning_call(s: Statement, ids: Vec<u64>, token: str, t: exec.Type, parts: Vec<str>, mut at: u64, depth: u64) -> exec.Ex fails { exec.Error } {
+    if token.contains(".") { return planning_bound_scalar(s, ids, token, t, parts, mut at, depth)? }
     if at >= parts.len() || token.len() > 128 { fail bad_planning_reply() }
     let name = std.bytes.to_str(planning_bytes(token[1..])?) catch { _ => fail bad_planning_reply() }
     let n = planning_unsigned(parts[at])?
     at += 1
-    if n == 0 || n > 16 { fail bad_planning_reply() }
+    let nested = name is "range" | "generate_series" | "list_value" | "list_extract" | "struct_pack" | "struct_extract" | "array_length" | "cardinality" | "map_extract_value"
+    if n > 4096 || !nested && (n == 0 || n > 16) { fail bad_planning_reply() }
     let args: Vec<exec.Ex> = []
     let types: Vec<exec.Type> = []
     for _ in 0..n {
-        let arg = planning_type(parts, mut at)?
+        let arg = planning_type(s, parts, mut at)?
         types.push(arg)
         args.push(planning_node(s, ids, arg, parts, mut at, depth + 1)?)
     }
-    let op = planning_signature(name, types, t) ?? fail bad_planning_reply()
+    if nested { return planning_nested_value(s, name, t, types, move args) ?? fail bad_planning_reply() }
+    let op = planning_signature(s, name, types, t) ?? fail bad_planning_reply()
     if op == .Like {
         if args[1].op != .Const { fail bad_planning_reply() }
         return exec.Ex { op, typ: .Bool, args: [args[0].clone()], s: args[1].s.clone(), w: if name == "~~*" { 1 } else { 0 } }
     }
     if op == .Call(.Round) && !planning_places(args[1]) { fail bad_planning_reply() }
+    if op == .Call(.Word(.SplitAll)) && args[1].op != .Const { fail bad_planning_reply() }
     let x = exec.Ex { op, typ: t.kept(), args: move args }
     if t.is_whole() && op is .IntDiv | .Neg | .Call(.Abs) {
         return exec.Ex.call2(.Call(.Maths(.Within)), t.kept(), move x, exec.Ex.int(t.code()))

@@ -112,7 +112,7 @@ static int32_t try_cast(ib_call *call) { return invoke_cast(call, DUCKDB_CAST_TR
 
 static duckdb_state register_cast_function(duckdb_connection con, duckdb_cast_function fn) {
     definition *d = fn ? ((handle *)fn)->builder : NULL;
-    if (!loading || !con || ((handle *)con)->owner != loading || !d || !d->fn.cast ||
+    if (!connection_handle(loading, con) || !d || !d->fn.cast ||
         !d->fn.args[0] || !d->fn.result) return fail("incomplete DuckDB cast registration");
     if (!d->tags[0] || !d->fn.desc.result) return skip("cast", "custom cast type", 0);
     const char *from = d->tags[0] == IB_JSON ? NULL : ib_duck_type_name(d->fn.args[0]);

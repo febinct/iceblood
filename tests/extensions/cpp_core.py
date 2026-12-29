@@ -105,6 +105,23 @@ MORE_SQL = {
         "core_functions.to_hex('-255'::bignum) as neg_hex",
         "select core_functions.sum(x)::varchar as total "
         "from (values ('-2'::bignum), ('1000000000000000000000000000'::bignum)) t(x)",
+        # Require all aliases and both reduce overloads under the package
+        # name. Project scalars to avoid comparing CLI list formatting.
+        "select sum(core_functions.list_transform([n, null, 3], lambda x, i: coalesce(x, n) + i + k)[2]) as total, "
+        "sum(len(core_functions.list_filter([n, null, 3], lambda x, i: x >= k or i = 3))) as kept, "
+        "sum(core_functions.list_reduce([n, k], lambda a, x, i: a + x * i + n)) as folded, "
+        "sum(core_functions.list_reduce([n, k], lambda a, x, i: a + x * i, k)) as seeded "
+        "from (select n, n % 7 as k from range(4101) t(n)) q",
+        "select core_functions.array_transform([2, 3], lambda x: x * x)[2] as squared, "
+        "core_functions.list_apply(['x'], lambda x: x || '!')[1] as label, "
+        "core_functions.array_apply([[2, 4]], lambda xs: "
+        "core_functions.apply(xs, lambda x: x + len(xs)))[1][2] as nested_value, "
+        "core_functions.array_filter([null, 3], lambda v: v is not null)[1] as non_null, "
+        "len(core_functions.filter(null::integer[], lambda v: true)) as missing",
+        "select core_functions.array_reduce(['a', 'b'], lambda a, x: a || x) as letters, "
+        "core_functions.array_reduce([]::bigint[], lambda a, x: a + x, 7::bigint) as seed, "
+        "core_functions.reduce([1, 2, 3], lambda a, x: a - x) as diff, "
+        "core_functions.reduce([5], lambda a, x: coalesce(a, 1) + x, null::integer) as recovered",
     ),
     "sqlite_scanner": (
         "attach '@dir/one.sqlite' as store (type sqlite, read_only); "
@@ -152,6 +169,9 @@ MORE_SQL = {
 # Require evidence of the specific conversion or callback error from both engines.
 # Rejections are reported separately and never count toward successful SQL probes.
 REJECTIONS = {
+    "core_functions": (
+        ("select core_functions.list_transform(['bad'], lambda x: (x || '_element')::integer)[1]", "bad_element"),
+    ),
     "glue": (
         ("select n from hive_scan('@dir/bad', schema := {'n': 'INTEGER'}, format := 'csv', header := true)",
          "notanint"),
@@ -164,12 +184,45 @@ REJECTIONS = {
 }
 
 
-def probes(name):
+# The v2.0.0 spatial registration predates clustering windows.
+CLUSTER_SQL = (
+    "select id, st_clusterdbscan(g, minpoints := 2, eps := 1) over "
+    "(partition by p order by id rows between current row and current row) as density, "
+    "st_clusterkmeans(g, 2) over (partition by p order by id desc) as centers "
+    "from (values (2,0,st_point(1,0)), (4,0,st_point(21,0)), (3,0,st_point(20,0)), "
+    "(1,0,st_point(0,0)), (5,1,st_point(1,0)), (6,1,null), "
+    "(7,1,st_geomfromtext('POINT EMPTY'))) t(id,p,g) order by id",
+    "select id, st_clusterdbscan(g, 0, 2) over (order by id) as density, "
+    "st_clusterkmeans(g, k := 2) over (order by id) as centers from (values "
+    "(1,st_geomfromtext('LINESTRING (0 0, 2 0)')), (2,st_point(1,0)), "
+    "(3,st_geomfromtext('POINT M (20 0 5)')), (4,st_point(21,0))) t(id,g) order by id",
+    "select count(distinct c) as clusters, sum(c) as total from "
+    "(select st_clusterdbscan(st_point(i,0), 1, 2) over (order by i) as c from range(4100) t(i))",
+)
+CLUSTER_ERRORS = (
+    ("select st_clusterkmeans(st_point(1,0), 0) over () where false", "k must be larger than 0"),
+    ("select st_clusterdbscan(st_point(1,0), -1, 1) over ()", "eps must be a non-negative number"),
+    ("select st_clusterkmeans(st_point(1,0), k) over () from (values (1), (2)) t(k)", "constant"),
+    ("select st_clusterkmeans(st_geomfromtext('POINT M (1 0 0)'), 2) over ()", "weight"),
+)
+
+
+def clustering(name, version):
+    return name == "spatial" and version == "2.0.1"
+
+
+def rejections(name, version):
+    return REJECTIONS.get(name, ()) + (CLUSTER_ERRORS if clustering(name, version) else ())
+
+
+def probes(name, version=None):
     if sql := SQL[name]:
         yield sql
     if sql := EXTRA_SQL.get(name):
         yield sql
     yield from MORE_SQL.get(name, ())
+    if clustering(name, version):
+        yield from CLUSTER_SQL
 
 
 def quote(path):
@@ -248,6 +301,11 @@ def load_reference(db, path):
 def reference(path, dependencies):
     import duckdb
 
+    # DuckDB links these functions into main. Require their
+    # qualified package names on Iceblood to exclude builtins.
+    def reference_sql(sql):
+        return sql.replace("core_functions.", "") if path.stem == "core_functions" else sql
+
     root = path.parent
     target = root / "installed"
     result = {"version": duckdb.__version__, "signed": False, "errors": [], "expected": {}}
@@ -265,26 +323,23 @@ def reference(path, dependencies):
             result["dependencies"] = {dep.stem: load_reference(db, dep) for dep in dependencies}
             result["oracle"] = load_reference(db, path)
             fixture(db, path.stem, root)
-            for original in probes(path.stem):
+            for original in probes(path.stem, result["version"]):
                 sql = original.replace("@dir", quote(root))
                 try:
                     if "@statement" in sql:
                         # Serialize once so both engines receive the same AST.
                         ast, = db.execute("select json_serialize_sql('select 7')").fetchone()
                         sql = sql.replace("@statement", quote(ast))
-                    # DuckDB links these functions into main. Require their
-                    # qualified package names on Iceblood to exclude builtins.
-                    oracle = sql.replace("core_functions.", "") if path.stem == "core_functions" else sql
-                    result["expected"][original] = [sql, db.execute(oracle).fetchall()]
+                    result["expected"][original] = [sql, db.execute(reference_sql(sql)).fetchall()]
                     if path.stem == "excel" and original in MORE_SQL[path.stem]:
                         # The adapter must create its own file before reading it.
                         (root / "out.xlsx").unlink()
                 except duckdb.Error as error:
                     result["errors"].append(["reference", sql, str(error)])
-            for original, message in REJECTIONS.get(path.stem, ()):
+            for original, message in rejections(path.stem, result["version"]):
                 sql = original.replace("@dir", quote(root))
                 try:
-                    db.execute(sql).fetchall()
+                    db.execute(reference_sql(sql)).fetchall()
                 except duckdb.Error as error:
                     if message not in str(error).lower():
                         result["errors"].append(["unexpected reference error", sql, str(error)])
@@ -352,6 +407,8 @@ def check(args, source, root, result):
     oracle = json.loads(p.stdout)
     expected = oracle.pop("expected")
     result.update(oracle)
+    result["total"] = len(list(probes(name, result["version"])))
+    result["rejections"] = len(rejections(name, result["version"]))
     if not result["signed"]:
         raise ValueError("reference did not verify the signature")
     if not adapter:
@@ -402,7 +459,7 @@ def check(args, source, root, result):
                 result["prior_matched"] = 1
             if original in (SQL[name], EXTRA_SQL.get(name)):
                 result["baseline_matched"] += 1
-    for original, message in REJECTIONS.get(name, ()):
+    for original, message in rejections(name, result["version"]):
         sql = original.replace("@dir", quote(root))
         p = run([*command, sql])
         if p.returncode <= 0 or message not in p.stderr.lower():

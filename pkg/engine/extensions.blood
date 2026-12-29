@@ -37,14 +37,26 @@ priv enum ExtensionKind {
     Absent
     Scalar
     Aggregate
+    Window
 }
 
 priv fn extension_kind(extensions: Vec<extension.Function>, name: str) -> ExtensionKind {
-    for f in extensions { if f.sql_function() && !f.is_table() && same_name(f.name, name) { return if f.aggregate { .Aggregate } else { .Scalar } } }
+    for f in extensions {
+        if !f.sql_function() || f.is_table() || !same_name(f.name, name) { continue }
+        if f.flags & extension.WINDOW != 0 { return .Window }
+        return if f.aggregate { .Aggregate } else { .Scalar }
+    }
     .Absent
 }
 
 priv fn check_extension_call(c: sql.Call, kind: ExtensionKind) fails { exec.Error } {
+    if kind == .Window {
+        if c.over.len() == 0 || c.bare { fail at_error(c.at, "${c.name} requires OVER") }
+        if c.star || c.distinct || c.ignore is .Some(_) || c.filter.len() > 0 || c.order.len() > 0 || c.over[0].frame.exclude != .Nothing {
+            fail at_error(c.at, "${c.name} takes no *, DISTINCT, NULL modifier, FILTER, argument ORDER BY or EXCLUDE")
+        }
+        return
+    }
     if c.over.len() > 0 || c.bare { fail at_error(c.at, "${c.name} isn't a window function") }
     if c.star { fail at_error(c.at, "${c.name} does not take *") }
     if c.distinct || c.ignore is .Some(_) { fail at_error(c.at, "${c.name} takes no DISTINCT, IGNORE NULLS or RESPECT NULLS") }
@@ -192,6 +204,8 @@ priv fn table_pointer_argument(f: extension.Function, slot: u64) -> bool {
 }
 
 priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, names: Vec<str>) -> Option<u64> {
+    // Lambda parameters are expressions, never values (including SQL NULL).
+    if f.flags & extension.LAMBDA_MASK != 0 { return .None }
     let slots = extension_arguments(f, args.len(), names)?
     // Keep existing overload scores for narrow calls. For wide calls,
     // all 4096 wildcard slots together still cost less than a widening.
@@ -221,9 +235,11 @@ priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function, nam
         cost += step
         if kind == 4 && args[i].w == 1 && is_text_const(args[i]) { cost += 4 }
     }
-    // For otherwise identical matches prefer an explicit name and a fixed arity.
+    // Prefer explicit names. A variadic incurs a cost only when the
+    // call supplies a variadic argument. Its fixed prefix can tie an
+    // overload whose remaining parameters all have defaults.
     if slots.keywords { cost += 2 }
-    if f.flags & extension.VARIADIC != 0 { cost += 1 }
+    if f.flags & extension.VARIADIC != 0 && slots.width >= f.args.len() { cost += 1 }
     .Some(cost)
 }
 
@@ -279,7 +295,33 @@ priv fn resolve_scalar_type(mut b: Binder, k: u64, args: Vec<exec.Ex>, mut input
     (whole_type(mut b, extension_parts(schema.shapes, kind)?), move rewrite)
 }
 
+/// Resolve the signature before binding its body. A reduction may have
+/// a third argument, but only when the module registered that overload.
+priv fn extension_list_lambda(b: Binder, c: sql.Call) -> Option<ListLambda> {
+    if c.args.len() < 2 { return .None }
+    if !(c.args[1] is .Lambda { .. } || c.args[1] is .Call { call } && call.infix == "->") { return .None }
+    for f in b.extensions {
+        let mode = f.flags & extension.LAMBDA_MASK
+        if mode == 0 || !f.sql_function() || !same_name(f.name, c.name) { continue }
+        if extension_arguments(f, c.args.len() + c.named.len(), [key.clone() for (key, _) in c.named]) is .None { continue }
+        return .Some(match mode {
+            m if m == extension.LAMBDA_FILTER => .Filter,
+            m if m == extension.LAMBDA_REDUCE => .Reduce,
+            _ => .Transform,
+        })
+    }
+    .None
+}
+
 priv fn extension_scalar(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    if extension_list_lambda(b, c) is .Some(mode) {
+        if c.named.len() == 0 && c.args[1] is .Lambda { .. } { return bind_list_lambda(mut b, c, mode)? }
+        let call = c.clone()
+        let arrow = sql.arrow_argument(c.args[1]) catch { sql.SyntaxError { at, what } => fail at_error(at, what) }
+        if move arrow is .Some(e) { call.args[1] = move e }
+        for (_, value) in move std.mem.take(mut call.named) { call.args.push(move value) }
+        return bind_list_lambda(mut b, call, mode)?
+    }
     let (args, names) = bind_extension_args(mut b, c, false)?
     extension_scalar_bound(mut b, c, move args, names)?
 }
@@ -303,7 +345,8 @@ priv fn extension_scalar_bound(mut b: Binder, c: sql.Call, move args: Vec<exec.E
     // The last argument is the row mask for CASE and COALESCE, outside the SQL signature.
     args.push(exec.Ex.truth(true))
     let signature: str = exec.extension_signature(c.name, inputs)
-    exec.Ex { op: .Call(.Extension { address: f.address, flags: f.flags }), typ: t, args: move args, v: seed, s: move signature }
+    let pending: i64 = if cache_reset_function(f) { exec.SESSION_SCALAR } else { 0 }
+    exec.Ex { op: .Call(.Extension { address: f.address, flags: f.flags }), typ: t, args: move args, v: seed, w: pending, s: move signature }
 }
 
 priv fn extension_group(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {

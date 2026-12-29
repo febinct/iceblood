@@ -16,6 +16,8 @@ namespace duckdb {
 #define EXPORT __attribute__((visibility("default")))
 struct ClientContext;
 struct DatabaseManager;
+struct Identifier;
+struct Value;
 struct ExtensionManager;
 struct ConnectionManager;
 struct LogManager;
@@ -23,6 +25,7 @@ struct DatabaseInstance {
     EXPORT ExtensionManager &GetExtensionManager();
     EXPORT LogManager &GetLogManager() const;
     EXPORT bool ExtensionIsLoaded(const std::string &name);
+    EXPORT uint8_t TryGetCurrentSetting(const Identifier &, Value &) const;
     EXPORT static DatabaseInstance &GetDatabase(ClientContext &);
     EXPORT static const DatabaseInstance &GetDatabase(const ClientContext &);
     EXPORT DatabaseManager &GetDatabaseManager();
