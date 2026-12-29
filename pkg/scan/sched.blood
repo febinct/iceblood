@@ -39,7 +39,7 @@ priv struct LocalRange {
     priv first_row: u64,
     priv size: u64,
     priv groups: Vec<(u64, u64)> = [],
-    /// Total rows across the surviving row groups in this range, counted in [[State.rows_left]].
+    /// Total rows across the surviving row groups in this range, counted in [[State.rows_queued]].
     priv rows: u64 = 0,
 }
 
@@ -270,8 +270,8 @@ priv struct State {
     priv past: u64,
     /// Live rows of all surviving row groups opened so far, updated on [[narrow]]; pieces never add to it.
     priv rows_total: u64 = 0,
-    /// Live rows of unfinished units and ranges, updated on [[narrow]], [[share_out]] and unit completion.
-    priv rows_left: u64 = 0,
+    /// Live rows of units and ranges waiting in `ready`, `ranges`, or `landed` (not yet taken by a worker).
+    priv rows_queued: u64 = 0,
     /// The least last place of what has started since a unit was last done with. Where the scan has
     /// an order but no bar yet, what comes after it is likely not to be needed.
     priv edge: i64,
@@ -961,14 +961,14 @@ priv fn step<C, S: Sink<C>>(
             let rank: u64 = whole.seq_rank
             if bar is .Some(b) && plan.spec.order is .Some(o) && !within_bar(mut whole, o, b, w.bar_text, w.shut) {
                 w.stats.past_bar += 1
-                close_unit(lock, pool, closing(mut w, rank), 0, 0, false, whole.counted_rows)
+                close_unit(lock, pool, closing(mut w, rank), 0, 0)
                 return .Ran
             }
             if bar is .Some(b) && plan.spec.in_order {
                 cut_line(mut whole, b, 0)
                 if b < whole.first || whole.avro is .None && !any_live(whole.live, 0, whole.rows) {
                     w.stats.past_bar += 1
-                    close_unit(lock, pool, closing(mut w, rank), 0, 0, false, whole.counted_rows)
+                    close_unit(lock, pool, closing(mut w, rank), 0, 0)
                     return .Ran
                 }
             }
@@ -981,7 +981,7 @@ priv fn step<C, S: Sink<C>>(
             try {
                 if plan.files[u.file].format == .Positions {
                     if u.avro is .Some(p) { run_positions(mut w, shared, plan, u.file, p)? }
-                    close_unit(lock, pool, closing(mut w, rank), 0, 0, false, u.counted_rows)
+                    close_unit(lock, pool, closing(mut w, rank), 0, 0)
                 } else if from.local {
                     run_local(mut w, shared, mut net, from.at, plan, pool, lock, move u)?
                 } else {
@@ -1045,7 +1045,10 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     // before it is decoded is up to the memory budget.
     let ask: bool = !helper && !s.warm && plan.spec.order is .None && start == std.u64.MAX && share && s.memory < memory && s.ready.len() > 0
     if !ask && plan.spec.emit_ordered { landed_last(mut s, turn) }
-    if !ask { if take_landed(mut s.landed, leave) is .Some(p) { return .Landed(move p) } }
+    if !ask { if take_landed(mut s.landed, leave) is .Some(p) {
+        s.rows_queued = std.u64.saturating_sub(s.rows_queued, parked_rows(p))
+        return .Landed(move p)
+    } }
     if helper && !s.warm { return .Wait }
     // Without a bar there is no telling yet whether what comes later is needed at all.
     let slow: bool = start != std.u64.MAX && bar is .None
@@ -1075,6 +1078,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
         if !slow || wide || s.ready[k].places.0 <= edge {
             if s.ready.try_pop() is .Some(u) {
                 s.begun += 1
+                s.rows_queued = std.u64.saturating_sub(s.rows_queued, u.counted_rows)
                 s.edge = std.num.min(s.edge, u.places.1)
                 return .Unit(move u)
             }
@@ -1083,6 +1087,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     if !((sooner || counting) && opens) && s.warm && share && s.memory < memory && s.ranges.len() > 0 && going < (if wide { std.num.max(most, WIDE_UNITS) } else { most }) {
         if s.ranges.try_pop() is .Some(r) {
             s.begun += 1
+            s.rows_queued = std.u64.saturating_sub(s.rows_queued, r.rows)
             return .LocalRange(move r)
         }
     }
@@ -1204,25 +1209,24 @@ priv fn give_up_all(locks: Vec<std.sync.Mutex<State>>, e: ScanError, crew: objst
     crew.wake_all()
 }
 
-priv fn finish_state(mut s: State, rank: u64, bytes: u64, paid: bool, rows: u64 = 0) {
+priv fn finish_state(mut s: State, rank: u64, bytes: u64, paid: bool) {
     if paid { s.paying -= 1 }
     s.memory -= bytes
     s.open -= 1
     s.past += 1
-    s.rows_left = std.u64.saturating_sub(s.rows_left, rows)
     s.edge = std.i64.MAX
     s.settled.done(rank)
 }
 
 /// Closes one unit and returns the memory it held. `paid` says that [[reserve]] let it read its payload.
-priv fn finish(lock: std.sync.Mutex<State>, rank: u64, bytes: u64, paid: bool, rows: u64 = 0) {
-    lock.with(|mut s: State| { finish_state(mut s, rank, bytes, paid, rows) })
+priv fn finish(lock: std.sync.Mutex<State>, rank: u64, bytes: u64, paid: bool) {
+    lock.with(|mut s: State| { finish_state(mut s, rank, bytes, paid) })
 }
 
 /// [[finish]], which progress bars see, as well as that the unit took `read` bytes.
-priv fn close_unit(lock: std.sync.Mutex<State>, pool: objstore.Pool, rank: u64, bytes: u64, read: u64, paid: bool = false, rows: u64 = 0) {
+priv fn close_unit(lock: std.sync.Mutex<State>, pool: objstore.Pool, rank: u64, bytes: u64, read: u64, paid: bool = false) {
     let (done, wake_c, wake_any): (bool, bool, bool) = lock.with(|mut s: State| -> (bool, bool, bool) {
-        finish_state(mut s, rank, bytes, paid, rows)
+        finish_state(mut s, rank, bytes, paid)
         let done: bool = s.open == 0
         let wake_c: bool = !done && (s.in_line.len() > 0 || s.put_off.len() > 0 || (!s.warm && (s.ready.len() > 0 || s.open > std.u64.saturating_sub(s.begun, s.past))))
         let wake_any: bool = !done && !wake_c && s.warm && (s.ready.len() > 0 || s.ranges.len() > 0)
@@ -1232,22 +1236,13 @@ priv fn close_unit(lock: std.sync.Mutex<State>, pool: objstore.Pool, rank: u64, 
     if done { pool.crew.wake_all() } else if wake_c { pool.crew.wake_caller() } else if wake_any { pool.crew.wake() }
 }
 
-/// Removes `rows` from [[State.rows_left]] before handing remaining rows to [[hand_on]] or [[share_out]].
-priv fn release_rows(lock: std.sync.Mutex<State>, rows: u64) {
-    if rows == 0 { return }
-    lock.with(|mut s: State| { s.rows_left = std.u64.saturating_sub(s.rows_left, rows) })
-}
-
-/// Replaces `u`'s pre-[[narrow]] row count in [[State.rows_total]] and [[State.rows_left]] with its post-[[narrow]] live rows.
+/// Replaces `u`'s pre-[[narrow]] row count in [[State.rows_total]] with its post-[[narrow]] live rows.
 priv fn update_narrowed_rows(lock: std.sync.Mutex<State>, mut u: Unit) {
     let after: u64 = live_count(u)
     let before: u64 = u.counted_rows
     if after == before { return }
     u.counted_rows = after
-    lock.with(|mut s: State| {
-        s.rows_total = std.u64.saturating_sub(s.rows_total, before) + after
-        s.rows_left = std.u64.saturating_sub(s.rows_left, before) + after
-    })
+    lock.with(|mut s: State| { s.rows_total = std.u64.saturating_sub(s.rows_total, before) + after })
 }
 
 /// The bytes of the first pieces of work of a scan that may be over soon.
@@ -1286,7 +1281,6 @@ priv const DICT_SHARE: u64 = 4
 /// or for a scan with an order the pages that promise the first rows.
 priv fn first_piece(lock: std.sync.Mutex<State>, pool: objstore.Pool, move u: Unit, order: Option<ScanOrder>) -> Option<Unit> {
     let done: u64 = lock.with(|mut s: State| -> u64 { s.past })
-    let parent_rows: u64 = u.counted_rows
     let n: u64 = live_bytes(u, true) + live_bytes(u, false)
     let parts: Vec<Unit> = []
     if order is .Some(o) && u.page_best.len() > 0 {
@@ -1306,11 +1300,12 @@ priv fn first_piece(lock: std.sync.Mutex<State>, pool: objstore.Pool, move u: Un
     }
     parts.reverse()
     let first: Option<Unit> = parts.try_pop()
+    let queued_rows: u64 = std.u64.saturating_sub(child_rows, if first is .Some(f) { f.counted_rows } else { 0 })
     let extra: u64 = parts.len()
     pool.progress.plan(extra, false)
     let warm: bool = lock.with(|mut s: State| -> bool {
         s.open += extra
-        s.rows_left = std.u64.saturating_sub(s.rows_left, parent_rows) + child_rows
+        s.rows_queued += queued_rows
         while parts.try_pop() is .Some(p) { s.ready.push(move p) }
         s.warm
     })
@@ -1362,7 +1357,10 @@ priv fn neighbours(mut s: State, u: Unit, free: u64, small: u64, longest: u64) -
         bytes += more
         if s.bar is .Some(b) && next.first > b { break }
         if next.file != u.file || more > small || bytes > longest { break }
-        if s.ready.try_pop() is .Some(x) { out.push(move x) }
+        if s.ready.try_pop() is .Some(x) {
+            s.rows_queued = std.u64.saturating_sub(s.rows_queued, x.counted_rows)
+            out.push(move x)
+        }
         s.begun += 1
     }
     out
@@ -1443,7 +1441,10 @@ priv fn land(mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<St
         let n: u64 = ready.len()
         locks[scan].with(|mut s: State| {
             s.in_flight -= 1
-            while ready.try_pop() is .Some(x) { s.landed.push(move x) }
+            while ready.try_pop() is .Some(x) {
+                s.rows_queued += parked_rows(x)
+                s.landed.push(move x)
+            }
         })
         if n > 0 { pool.crew.wake_some(n) }
     }
@@ -2031,7 +2032,7 @@ priv fn queue_units<C, S: Sink<C>>(
     let (done, warm, ready, wake_rest): (bool, bool, u64, bool) = lock.with(|mut s: State| -> (bool, bool, u64, bool) {
         s.open += queue.len()
         s.rows_total += total_rows
-        s.rows_left += added_rows
+        s.rows_queued += added_rows
         for u in queue { s.settled.add(u.seq_rank, 1) }
         if last { s.settled.plan(i) }
         if last {
@@ -2183,7 +2184,6 @@ priv fn start_unit<C, S: Sink<C>>(
             let parts: u64 = cuts_for(lock, plan, r)
             if parts > 1 && l.with<bool>(|b: [u8], at: objstore.ReadPlan| -> bool { find_pages(mut r, b, at) }) {
                 let rank_u: u64 = r.seq_rank
-                let rows_u: u64 = r.counted_rows
                 let cut: Vec<Unit> = split_unit(move r, parts, false)
                 if cut.len() > 1 {
                     l.free()
@@ -2191,7 +2191,7 @@ priv fn start_unit<C, S: Sink<C>>(
                 }
                 if cut.try_pop() is .Some(one) { r = move one } else {
                     l.free()
-                    return close_unit(lock, pool, closing(mut w, rank_u), 0, 0, false, rows_u)
+                    return close_unit(lock, pool, closing(mut w, rank_u), 0, 0)
                 }
             }
             w.stats.early += 1
@@ -2204,16 +2204,15 @@ priv fn start_unit<C, S: Sink<C>>(
                 lock.with(|mut s: State| {
                     // [[next_job]] counts it again when it is taken again.
                     s.begun -= 1
-                    if std.mem.replace(mut slot, .None) is .Some(x) { s.ready.push(move x) }
+                    if std.mem.replace(mut slot, .None) is .Some(x) {
+                        s.rows_queued += x.counted_rows
+                        s.ready.push(move x)
+                    }
                 })
                 return
             }
-            if r.left_at > 0 {
-                release_rows(lock, r.counted_rows)
-                r.counted_rows = 0
-                return hand_on(lock, plan, pool, r, 0, false)
-            }
-            return close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0, false, r.counted_rows)
+            if r.left_at > 0 { return hand_on(lock, plan, pool, r, 0, false) }
+            return close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0)
         }
         l.free()
     }
@@ -2267,19 +2266,24 @@ priv fn start_unit<C, S: Sink<C>>(
 /// The fewest rows that are worth a piece of their own.
 priv const LEAST_PIECE: u64 = 65_536
 
-/// Live rows still to scan: unfinished units and ranges plus an estimate for files not yet opened.
-priv fn remaining_rows(s: State, plan: Plan) -> u64 {
+/// Live rows counted for a parked fetch in [[State.landed]].
+priv fn parked_rows(p: Parked) -> u64 {
+    match p.then { .Work { run } => run.u.counted_rows, _ => 0 }
+}
+
+/// Unbegun live rows left to scan: waiting and landed units plus `current` and an estimate for unopened files.
+priv fn remaining_rows(s: State, plan: Plan, current: u64) -> u64 {
     let left_files: u64 = s.footers + plan.files.len() - s.next_file
     if left_files >= plan.files.len() { return std.u64.MAX }
     let opened: u64 = plan.files.len() - left_files
     let extra: u64 = if left_files == 0 { 0 } else { s.rows_total * left_files / opened }
-    s.rows_left + extra
+    s.rows_queued + current + extra
 }
 
 /// How many pieces of at least `least` rows to cut a unit of `live` rows into so it gets its proportional share of `aim`.
 priv fn share_of_rows(lock: std.sync.Mutex<State>, plan: Plan, live: u64, aim: u64, least: u64) -> u64 {
     if live < least * 2 || aim < 2 { return 1 }
-    let total: u64 = lock.with(|mut s: State| -> u64 { remaining_rows(s, plan) })
+    let total: u64 = lock.with(|mut s: State| -> u64 { remaining_rows(s, plan, live) })
     if total == 0 { return 1 }
     if live > std.u64.MAX / aim { return live / least }
     let scaled: u64 = aim * live
@@ -2289,7 +2293,7 @@ priv fn share_of_rows(lock: std.sync.Mutex<State>, plan: Plan, live: u64, aim: u
 
 /// Into how many pieces to cut `u`, whose bytes are in memory. [[queue_units]] makes parts that are worth a request, and with many
 /// workers there may be hardly more of these than workers, so that most wait for the last. Cutting costs no request here, but each
-/// piece decodes the dictionaries again. So a unit is cut in proportion to its share of the scan's remaining live rows.
+/// piece decodes the dictionaries again. So a unit is cut in proportion to its share of the scan's unbegun live rows.
 priv fn cuts_for(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
     if plan.opt.workers < 2 || u.cut || u.orc.len() > 0 || plan.spec.brief && !plan.spec.wants_many() || plan.spec.order is .Some(_) || u.rows < LEAST_PIECE * 2 { return 1 }
     let live: u64 = if u.counted_rows > 0 { u.counted_rows } else { live_count(u) }
@@ -2317,7 +2321,7 @@ priv fn pieces_each(u: Unit) -> u64 {
 }
 
 /// Into how many pieces to cut `u`, a unit of a local file. [[queue_units]] knows only how many row groups its own file has left. Where
-/// the filters leave few in all files, each surviving row group gets pieces in proportion to its share of the scan's remaining live rows.
+/// the filters leave few in all files, each surviving row group gets pieces in proportion to its share of the scan's unbegun live rows.
 priv fn cuts_of_few(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
     if !cuts_local(plan) || u.cut || u.split || u.rows < LEAST_OF_FEW * 2 { return 1 }
     let live: u64 = if u.counted_rows > 0 { u.counted_rows } else { live_count(u) }
@@ -2328,7 +2332,6 @@ priv fn cuts_of_few(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
 priv fn share_out(lock: std.sync.Mutex<State>, pool: objstore.Pool, move parts: Vec<Unit>) {
     let queue: Vec<Unit> = move parts
     let n: u64 = queue.len()
-    let parent_rows: u64 = if n > 0 { queue[0].counted_rows } else { 0 }
     let child_rows: u64 = 0
     for p in mut queue {
         p.cut = true
@@ -2342,7 +2345,7 @@ priv fn share_out(lock: std.sync.Mutex<State>, pool: objstore.Pool, move parts: 
         if n > 1 { s.settled.add(queue[0].seq_rank, n - 1) }
         // [[next_job]] counts the pieces when they are taken.
         s.begun -= 1
-        s.rows_left = std.u64.saturating_sub(s.rows_left, parent_rows) + child_rows
+        s.rows_queued += child_rows
         while queue.try_pop() is .Some(p) { s.ready.push(move p) }
     })
     pool.crew.wake_some(n - 1)
@@ -2473,7 +2476,7 @@ priv fn close_run(lock: std.sync.Mutex<State>, pool: objstore.Pool, url: str, pl
     let wanted: bool = plan.keeps(pool, r.u.file)
     if wanted && r.early.keep { pool.keep_read(url, r.early.at, move r.early.bytes) }
     if wanted && r.late.keep { pool.keep_read(url, r.late.at, move r.late.bytes) }
-    close_unit(lock, pool, rank, r.held, r.read, r.pass == .Deliver, r.u.counted_rows)
+    close_unit(lock, pool, rank, r.held, r.read, r.pass == .Deliver)
 }
 
 /// Runs a part of an Avro, JSON or CSV file, and asks for more of it where its last block or row goes on.
@@ -2602,12 +2605,8 @@ priv fn run_shared<C, S: Sink<C>>(
         })
         return start_unit(mut w, shared, mut io, mut net, lock, url, plan, pool, move r.u)?
     }
-    if r.u.left_at > 0 {
-        release_rows(lock, r.u.counted_rows)
-        r.u.counted_rows = 0
-        return hand_on(lock, plan, pool, r.u, r.held, paid)
-    }
-    close_unit(lock, pool, closing(mut w, r.u.seq_rank), r.held, r.read, paid, r.u.counted_rows)
+    if r.u.left_at > 0 { return hand_on(lock, plan, pool, r.u, r.held, paid) }
+    close_unit(lock, pool, closing(mut w, r.u.seq_rank), r.held, r.read, paid)
 }
 
 /// Reads the bytes for a pass once more, this time with every dictionary. Nothing of the pass has run yet.
@@ -2744,7 +2743,7 @@ priv fn queue_local_ranges(
         s.footers -= 1
         s.open -= 1
         s.rows_total += total_rows
-        s.rows_left += total_rows
+        s.rows_queued += total_rows
         make_room(mut s.ranges, m)
         while chunks.try_pop() is .Some(r) { s.ranges.push(move r) }
         (s.open == 0, m == 0 && s.put_off.len() > 0)
@@ -2815,24 +2814,20 @@ priv fn run_local_range<C, S: Sink<C>>(
         idx += 1
         let left: Option<Unit> = run_local_body(mut w, shared, mut net, from.at, plan, pool, lock, move u)?
         if move left is .Some(rest) {
-            release_rows(lock, range.rows)
             if idx < todo.len() {
                 let more: Vec<Unit> = split_rest(rest, rest.left_at, rest.pieces)
                 while idx < todo.len() {
-                    let next_u: Unit = std.mem.replace<Unit>(mut todo[idx], empty_unit())
-                    next_u.counted_rows = 0
-                    more.push(move next_u)
+                    more.push(std.mem.replace<Unit>(mut todo[idx], empty_unit()))
                     idx += 1
                 }
                 share_out(lock, pool, move more)
             } else {
-                rest.counted_rows = 0
                 hand_on(lock, plan, pool, rest, 0, false)
             }
             return
         }
     }
-    close_unit(lock, pool, 0, 0, 0, false, range.rows)
+    close_unit(lock, pool, 0, 0, 0)
 }
 
 priv fn empty_unit() -> Unit {
@@ -3043,25 +3038,20 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
             }
             if parts > 1 {
                 let rank_u: u64 = r.seq_rank
-                let rows_u: u64 = r.counted_rows
                 let cut: Vec<Unit> = split_unit(move r, parts, false)
                 if cut.len() > 1 { return share_out(lock, pool, move cut) }
-                if cut.try_pop() is .Some(one) { r = move one } else { return close_unit(lock, pool, closing(mut w, rank_u), 0, 0, false, rows_u) }
+                if cut.try_pop() is .Some(one) { r = move one } else { return close_unit(lock, pool, closing(mut w, rank_u), 0, 0) }
             }
         }
         let rank: u64 = r.seq_rank
-        let rows: u64 = r.counted_rows
         if run_local_body(mut w, shared, mut net, path, plan, pool, lock, move r)? is .Some(rest) {
-            release_rows(lock, rows)
-            rest.counted_rows = 0
             return hand_on(lock, plan, pool, rest, 0, false)
         }
-        return close_unit(lock, pool, closing(mut w, rank), 0, 0, false, rows)
+        return close_unit(lock, pool, closing(mut w, rank), 0, 0)
     }
     w.stats.early += 1
-    let rows: u64 = r.counted_rows
     run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)?
-    close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0, false, rows)
+    close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0)
 }
 
 priv fn read_all(fd: std.os.Fd, at: objstore.ReadPlan, mut out: [u8]) -> bool needs { std.sys.Fs, objstore.Host } {
