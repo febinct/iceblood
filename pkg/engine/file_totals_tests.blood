@@ -16,9 +16,10 @@ test "counts and ends of whole files need nothing but their footers" {
         let all: str = "'$d/*.parquet'"
         assert told_in(d, "select count(*), count(x), min(x), max(x), min(d), max(d) from $all")? == ["250|225|-49|199|2024-01-01|2024-09-06"]
         assert told_in(d, "select min(year(d)), max(1 - x), min(u), max(u + 1) from $all")? == ["2024|50|0|250"]
+        assert told_in(d, "select min(s), max(s) from $all")? == ["s0|s99"]
         assert told_in(d, "select a.n + b.n from (select count(*) n from $all) a, (select count(s) n from $all) b")? == ["500"]
-        // Doubles may be no number, which bounds leave out, and texts may be cut short.
-        for q in ["max(r)", "min(s)", "count(*), sum(x)", "count(distinct x)", "max(x % 3)", "count(*) filter (x > 0)", "min(100 / x)"] { assert refused(d, "select $q from $all")? != "" }
+        // Doubles may be no number, which bounds leave out, and expressions on texts fall back.
+        for q in ["max(r)", "min(s || 'x')", "max(upper(s))", "count(*), sum(x)", "count(distinct x)", "max(x % 3)", "count(*) filter (x > 0)", "min(100 / x)"] { assert refused(d, "select $q from $all")? != "" }
         std.sys.Fs.remove_tree(d)?
     }
 }
@@ -256,4 +257,124 @@ test "iceberg_ends rejects inverted, out-of-range, missing, and contradictory bo
     assert check_iceberg_ends(tsns_f, [entry_with(5, [tabular.Bounds { field_id: 1, lo: .Some(le4(200_000)), hi: .Some(le4(200_000)), values: 5, nulls: 0 }])]) is .None
     assert check_iceberg_ends(tiny_f, [entry_with(5, [tabular.Bounds { field_id: 1, lo: .Some(le4(0)), hi: .Some(le4(200)), values: 5, nulls: 0 }])]) is .None
     assert check_iceberg_ends(tiny_f, [entry_with(5, [tabular.Bounds { field_id: 1, lo: .Some(le4(-128)), hi: .Some(le4(127)), values: 5, nulls: 0 }])]) == .Some(.Some((-128, 127)))
+}
+
+priv fn text_bound(id: i32, lo: Option<str>, hi: Option<str>, lo_exact: bool, hi_exact: bool, values: i64 = 5, nulls: i64 = 0) -> tabular.Bounds {
+    tabular.Bounds {
+        field_id: id,
+        lo: if lo is .Some(s) { .Some(std.bytes.of_str(s)) } else { .None },
+        hi: if hi is .Some(s) { .Some(std.bytes.of_str(s)) } else { .None },
+        values: values, nulls: nulls, lo_exact: lo_exact, hi_exact: hi_exact,
+    }
+}
+
+test "text_end requires the winning bound to be exact and skips empty or all-null files" {
+    let f = tabular.Field { id: -1001, name: "s", typ: .Text, required: false, initial: .Null }
+    // File whose flag is false must scan.
+    let inexact = TableStats { rows: 5.0, files: [entry_with(5, [text_bound(-1001, .Some("a"), .Some("z"), false, false)])] }
+    assert text_end(f, inexact, true) is .None && text_end(f, inexact, false) is .None
+    // File with least lo inexact and another file exact must scan for MIN, while MAX succeeds.
+    let split = TableStats {
+        rows: 10.0,
+        files: [
+            entry_with(5, [text_bound(-1001, .Some("aa"), .Some("mm"), false, true)]),
+            entry_with(5, [text_bound(-1001, .Some("ab"), .Some("zz"), true, true)]),
+        ],
+    }
+    assert text_end(f, split, true) is .None
+    assert text_end(f, split, false) == .Some(.Some(std.bytes.of_str("zz")))
+    // Tie at the least lo between inexact and exact answers MIN; exact lo + inexact hi answers MIN only.
+    let tied = TableStats {
+        rows: 10.0,
+        files: [
+            entry_with(5, [text_bound(-1001, .Some("aa"), .Some("zz"), false, false)]),
+            entry_with(5, [text_bound(-1001, .Some("aa"), .Some("mm"), true, true)]),
+        ],
+    }
+    assert text_end(f, tied, true) == .Some(.Some(std.bytes.of_str("aa")))
+    assert text_end(f, tied, false) is .None
+    // All-null and empty files give NULL; mixed with exact file gives its bound.
+    let nulls_only = TableStats {
+        rows: 5.0,
+        files: [entry_with(0, []), entry_with(5, [text_bound(-1001, .None, .None, false, false, 5, 5)])],
+    }
+    assert text_end(f, nulls_only, true) == .Some(.None) && text_end(f, nulls_only, false) == .Some(.None)
+    // File missing bounds makes the answer unknown.
+    let missing = TableStats {
+        rows: 10.0,
+        files: [entry_with(5, [text_bound(-1001, .Some("aa"), .Some("zz"), true, true)]), entry_with(5, [])],
+    }
+    assert text_end(f, missing, true) is .None && text_end(f, missing, false) is .None
+}
+
+test "iceberg_text_candidates prunes non-candidates and enforces FOOTERS_FIRST" {
+    let files: Vec<tabular.Entry> = [
+        entry_with(5, [text_bound(1, .Some("aaa"), .Some("bbb"), false, false)]),
+        entry_with(5, [text_bound(1, .Some("ccc"), .Some("ddd"), false, false)]),
+        entry_with(5, [text_bound(1, .Some("eee"), .Some("fff"), false, false)]),
+        entry_with(5, [text_bound(1, .None, .None, false, false, 5, 5)]),
+        entry_with(0, []),
+    ]
+    assert iceberg_text_candidates(files, [(1, true, false)]) == .Some([0])
+    assert iceberg_text_candidates(files, [(1, false, true)]) == .Some([2])
+    assert iceberg_text_candidates(files, [(1, true, true)]) == .Some([0, 2])
+    // A file without bounds is always a candidate.
+    let with_missing: Vec<tabular.Entry> = files.clone()
+    with_missing.push(entry_with(5, []))
+    assert iceberg_text_candidates(with_missing, [(1, true, false)]) == .Some([0, 5])
+    // More than FOOTERS_FIRST candidates falls back to scan.
+    let many: Vec<tabular.Entry> = [entry_with(5, [text_bound(1, .Some("aaa"), .Some("zzz"), false, false)]) for _ in 0..FOOTERS_FIRST + 1]
+    assert iceberg_text_candidates(many, [(1, true, false)]) is .None
+}
+
+test "iceberg text min and max answer from candidate Parquet footers and fall back on deletes, collations and rewrites" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        told_in(d, "create table t (id INT, s VARCHAR, c VARCHAR COLLATE NOCASE)")?
+        // Three separate files with distinct manifest bounds and strings sharing a >16-char prefix.
+        told_in(d, "insert into t values (1, 'common-long-prefix-0001-a', 'B'), (2, 'common-long-prefix-0001-b', 'a')")?
+        told_in(d, "insert into t values (3, 'common-long-prefix-0002-m', 'M'), (4, 'common-long-prefix-0002-n', 'n')")?
+        told_in(d, "insert into t values (5, 'common-long-prefix-0003-y', 'z'), (6, 'common-long-prefix-0003-z', 'Z')")?
+        // Zero data pages of all Parquet files, leaving footers intact: MIN/MAX of plain VARCHAR must still succeed.
+        let data_dir: str = "$d/t/data"
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(data_dir)?
+        for ent in entries {
+            if !ent.name.ends_with(".parquet") { continue }
+            let path: str = "$data_dir/${ent.name}"
+            let b: Vec<u8> = std.sys.Fs.read(path)?
+            let end: u64 = b.len() - parquet.footer_length(b)
+            for i in 4..end { b[i] = 0 }
+            std.sys.Fs.write(path, b)?
+        }
+        assert told_in(d, "select min(s), max(s) from t")? == ["common-long-prefix-0001-a|common-long-prefix-0003-z"]
+        // Collation and expressions must fall back to scanning (which fails on zeroed pages).
+        for q in ["min(c)", "max(c)", "min(upper(s))", "max(s || '!')", "min(s) filter (where id > 0)"] {
+            assert refused(d, "select $q from t")? != ""
+        }
+        // Renaming the column preserves field-id resolution from candidate footers.
+        told_in(d, "alter table t rename column s to label")?
+        assert told_in(d, "select min(label), max(label) from t")? == ["common-long-prefix-0001-a|common-long-prefix-0003-z"]
+        // Added column lacking in old files falls back to scan.
+        told_in(d, "alter table t add column extra VARCHAR")?
+        assert refused(d, "select min(extra) from t")? != ""
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "iceberg text min and max fall back on deletes and reuse footers cached by open_footers" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: d.clone() }
+        let _ = run_in("create table td (id INT, s VARCHAR) with ('write.delete.mode' = 'merge-on-read')", mut lake, pool, lim)?
+        let _ = run_in("insert into td values (1, 'aaa'), (2, 'mmm'), (3, 'zzz')", mut lake, pool, lim)?
+        assert run_in("select min(s), max(s) from td", mut lake, pool, lim)? == ["aaa|zzz"]
+        assert pool.footers_kept() >= 1
+        let _ = run_in("delete from td where id = 1 or id = 3", mut lake, pool, lim)?
+        assert run_in("select min(s), max(s) from td", mut lake, pool, lim)? == ["mmm|mmm"]
+        lake.close()
+        std.sys.Fs.remove_tree(d)?
+    }
 }
