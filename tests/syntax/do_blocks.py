@@ -1012,6 +1012,7 @@ def test_compare_with_postgres(binary):
             ("DO $$ DECLARE x INT; BEGIN SELECT i INTO STRICT x FROM a; END $$", "P0003"),
             ("DO $$ DECLARE x TEXT; BEGIN x := format('%I', NULL); END $$", "22004"),
             ("DO $$ DECLARE z INT := 5; r INT; BEGIN EXECUTE 'SELECT z' INTO r; END $$", "42703"),
+            ("DO $$ DECLARE only_var INT := 7; BEGIN CREATE OR REPLACE VIEW v_bad_pg AS SELECT only_var; END $$", "42703"),
         ]
         for prog, want_code in err_progs:
             c_pg, c_ib = None, None
@@ -1305,7 +1306,7 @@ def test_identifier_with_block_vars(binary):
                 INSERT INTO out_n VALUES ('zz_cnt', n);
 
                 CREATE TABLE IDENTIFIER(tmp_t) AS SELECT id FROM IDENTIFIER(tbl);
-                CREATE VIEW IDENTIFIER(tmp_v) AS SELECT sum(id) AS s FROM IDENTIFIER(tmp_t);
+                CREATE VIEW IDENTIFIER(tmp_v) AS SELECT sum(id) AS s FROM zz_copy;
                 SELECT s INTO STRICT n FROM IDENTIFIER(tmp_v);
                 INSERT INTO out_n VALUES ('view_sum', n);
                 DROP VIEW IDENTIFIER(tmp_v);
@@ -1336,6 +1337,76 @@ def test_identifier_with_block_vars(binary):
             ["view_sum", "132"],
             ["zz_cnt", "3"],
         ]
+
+
+def test_views_and_parsed_view_cache(binary):
+    with tempfile.TemporaryDirectory(prefix="iceblood-do-views-") as d:
+        # Run in a single CLI session so Lake.parsed_views is shared across all statements.
+        script = """
+            CREATE TABLE vt1 (x INT);
+            INSERT INTO vt1 VALUES (10);
+            CREATE TABLE vt2 (x INT);
+            INSERT INTO vt2 VALUES (20);
+            CREATE TABLE vres (k VARCHAR, v INT);
+            CREATE VIEW v1 AS SELECT x FROM vt1;
+            CREATE VIEW v2 AS SELECT x FROM vt2;
+
+            -- 1. v1 read FIRST inside DO (while block var x := 999 is live), THEN outside:
+            --    view column wins and parsed_views never captures block var x.
+            DO $$
+            DECLARE x INT := 999; got INT;
+            BEGIN
+                SELECT x INTO STRICT got FROM v1;
+                INSERT INTO vres VALUES ('v1_in_first', got);
+            END $$;
+            INSERT INTO vres SELECT 'v1_out_after', x FROM v1;
+
+            -- 2. v2 read FIRST outside (populates parsed_views), THEN inside DO (with x := 888):
+            INSERT INTO vres SELECT 'v2_out_first', x FROM v2;
+            DO $$
+            DECLARE x INT := 888; got INT;
+            BEGIN
+                SELECT x INTO STRICT got FROM v2;
+                INSERT INTO vres VALUES ('v2_in_after', got);
+            END $$;
+
+            -- 3. Replace v1 inside DO: parsed_views is invalidated for both inner and outer reads.
+            DO $$
+            DECLARE x INT := 777; got INT;
+            BEGIN
+                CREATE OR REPLACE VIEW v1 AS SELECT x + 100 AS x FROM vt1;
+                SELECT x INTO STRICT got FROM v1;
+                INSERT INTO vres VALUES ('v1_rep_in', got);
+            END $$;
+            INSERT INTO vres SELECT 'v1_rep_out', x FROM v1;
+        """
+        r = run_cli(binary, d, script)
+        assert r.returncode == 0, r.stderr
+        assert cli_rows(binary, d, "SELECT k, v FROM vres ORDER BY k") == [
+            ["v1_in_first", "10"],
+            ["v1_out_after", "10"],
+            ["v1_rep_in", "110"],
+            ["v1_rep_out", "110"],
+            ["v2_in_after", "20"],
+            ["v2_out_first", "20"],
+        ]
+
+        # 4. PostgreSQL rule: a view's text NEVER sees block variables (neither when created nor when read).
+        bad_create = "DO $$ DECLARE only_var INT := 7; BEGIN CREATE OR REPLACE VIEW v_bad AS SELECT only_var; END $$"
+        assert run_cli(binary, d, bad_create).returncode != 0, "CREATE VIEW inside DO must not see block var"
+        bad_temp = "DO $$ DECLARE only_var INT := 7; BEGIN CREATE OR REPLACE TEMP VIEW v_tbad AS SELECT only_var; END $$"
+        assert run_cli(binary, d, bad_temp).returncode != 0, "CREATE TEMP VIEW inside DO must not see block var"
+
+        # 5. Stale view whose referenced column was dropped must NOT resolve that column to a DO block variable.
+        stale_setup = """
+            CREATE TABLE vt_drop (id INT, dropped_c INT);
+            INSERT INTO vt_drop VALUES (1, 50);
+            CREATE VIEW v_stale AS SELECT dropped_c FROM vt_drop;
+            ALTER TABLE vt_drop DROP COLUMN dropped_c;
+        """
+        assert run_cli(binary, d, stale_setup).returncode == 0
+        read_stale = "DO $$ DECLARE dropped_c INT := 777; got INT; BEGIN SELECT dropped_c INTO got FROM v_stale; END $$"
+        assert run_cli(binary, d, read_stale).returncode != 0, "reading stale view inside DO must not bind block var"
 
 
 # ---- 7. 5M-row FOR loop under --memory 200MB ----
@@ -1385,6 +1456,7 @@ def main():
     test_nextval_race_pg(binary)
     test_notice_memory_limit(binary)
     test_identifier_with_block_vars(binary)
+    test_views_and_parsed_view_cache(binary)
     pg_ok = test_compare_with_postgres(binary)
     if "--memory" in flags:
         test_memory_5m_rows(binary)

@@ -219,10 +219,11 @@ def at_once(R, srv, qs, seconds):
                 elif kind == 'pg':
                     c = psycopg.connect(f'host=127.0.0.1 port={srv.p} user=me dbname=x', autocommit=True)
                     if r.random() < .6:
-                        t = threading.Timer(wait, c.cancel); t.start()
+                        # More than once, since one that overtakes its statement is ignored.
+                        over = threading.Event(); t = threading.Thread(target=lambda: [c.cancel() for w in [wait] + [1] * 60 if not over.wait(w)]); t.start()
                         try: c.execute('select count(*) from generate_series(1, 4000000000) a(i) where i % 7 = 3'); wrong('a cancelled query answers')
                         except psycopg.errors.QueryCanceled: pass
-                        t.join()
+                        over.set(); t.join()
                         if c.execute('select 41 + 1').fetchone() != (42,): wrong('after a cancel')
                     else: c.pgconn.send_query(slow.encode()); time.sleep(wait); os.close(os.dup(c.fileno())); socket.socket(fileno=os.dup(c.fileno())).shutdown(socket.SHUT_RDWR)
                     c.close()

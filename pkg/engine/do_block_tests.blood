@@ -371,5 +371,37 @@ test "DO block review fixes: EXECUTE hides vars, notice memory cap, and IDENTIFI
         assert do_rows("SELECT id FROM zz ORDER BY id", mut l, pool)? == "9;10;11"
         assert do_rows("SELECT a FROM identifier", mut l, pool)? == "7"
         assert do_rows("SELECT k, v FROM id_res ORDER BY k", mut l, pool)? == "id,3;qt,99"
+
+        // 4. Views & parsed_views cache: a view's text never sees block variables, and replacing a view inside DO invalidates cache.
+        let _ = do_rows("CREATE TABLE vt1 (x INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO vt1 VALUES (10)", mut l, pool)?
+        let _ = do_rows("CREATE TABLE vt2 (x INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO vt2 VALUES (20)", mut l, pool)?
+        let _ = do_rows("CREATE VIEW v1 AS SELECT x FROM vt1", mut l, pool)?
+        let _ = do_rows("CREATE VIEW v2 AS SELECT x FROM vt2", mut l, pool)?
+        let _ = do_rows("CREATE TABLE vout (k VARCHAR, v INT)", mut l, pool)?
+
+        // Read v1 first inside DO (x := 999), then outside.
+        let _ = do_rows("DO $$$$ DECLARE x INT := 999; got INT; BEGIN SELECT x INTO STRICT got FROM v1; INSERT INTO vout VALUES ('v1_in', got); END $$$$", mut l, pool)?
+        assert l.parsed_views.len() >= 1
+        assert do_rows("SELECT x FROM v1", mut l, pool)? == "10"
+
+        // Read v2 first outside, then inside DO (x := 888).
+        assert do_rows("SELECT x FROM v2", mut l, pool)? == "20"
+        let _ = do_rows("DO $$$$ DECLARE x INT := 888; got INT; BEGIN SELECT x INTO STRICT got FROM v2; INSERT INTO vout VALUES ('v2_in', got); END $$$$", mut l, pool)?
+
+        // Replace v1 inside DO and verify both inner and outer reads see the new definition.
+        let _ = do_rows("DO $$$$ DECLARE x INT := 777; got INT; BEGIN CREATE OR REPLACE VIEW v1 AS SELECT x + 100 AS x FROM vt1; SELECT x INTO STRICT got FROM v1; INSERT INTO vout VALUES ('v1_rep', got); END $$$$", mut l, pool)?
+        assert do_rows("SELECT x FROM v1", mut l, pool)? == "110"
+        assert do_rows("SELECT k, v FROM vout ORDER BY k", mut l, pool)? == "v1_in,10;v1_rep,110;v2_in,20"
+
+        // View creation and stale view reads never see DO block variables.
+        assert do_err("DO $$$$ DECLARE only_var INT := 7; BEGIN CREATE OR REPLACE VIEW v_bad AS SELECT only_var; END $$$$", mut l, pool) is .Some(_)
+        assert do_err("DO $$$$ DECLARE only_var INT := 7; BEGIN CREATE OR REPLACE TEMP VIEW v_tbad AS SELECT only_var; END $$$$", mut l, pool) is .Some(_)
+        let _ = do_rows("CREATE TABLE vt_drop (id INT, dropped_c INT)", mut l, pool)?
+        let _ = do_rows("INSERT INTO vt_drop VALUES (1, 50)", mut l, pool)?
+        let _ = do_rows("CREATE VIEW v_stale AS SELECT dropped_c FROM vt_drop", mut l, pool)?
+        let _ = do_rows("ALTER TABLE vt_drop DROP COLUMN dropped_c", mut l, pool)?
+        assert do_err("DO $$$$ DECLARE dropped_c INT := 777; got INT; BEGIN SELECT dropped_c INTO got FROM v_stale; END $$$$", mut l, pool) is .Some(_)
     }
 }

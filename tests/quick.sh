@@ -77,6 +77,7 @@ plain-parquet/not_equal_pruning.py
 plain-parquet/mixed_sources.py 1 12
 plain-parquet/pieces.py 1 8
 plain-parquet/open_files.py 1 2
+plain-parquet/file_bounds.py 1 200
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
@@ -255,6 +256,7 @@ functions/nested_text.py 1 300
 functions/geometry_nan.py 1 100
 functions/geoparquet.py 1 60
 functions/geo_boxes.py 1 5
+functions/small_differences.py 1
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350

@@ -14,6 +14,8 @@ priv struct PgCancelEntry {
     priv secret: Vec<u8>
     priv query_id: str
     priv slot_idx: Option<u64>
+    /// Whether a statement is under way: from its first message until the server is ready for the next one.
+    priv busy: bool
     priv cancelled: bool
 }
 
@@ -79,6 +81,7 @@ pub fn PgCancels.register(mut c: PgCancels, secret: Vec<u8>) -> (i32, u64) {
         secret: secret.clone(),
         query_id: "",
         slot_idx: .None,
+        busy: false,
         cancelled: false,
     })
     (pid, conn_id)
@@ -89,25 +92,40 @@ pub fn PgCancels.unregister(mut c: PgCancels, conn_id: u64) {
     c.entries.retain { e => e.conn_id != conn_id }
 }
 
-/// Marks `query_id` (and optional local `slot_idx`) as actively executing on `conn_id`.
-pub fn PgCancels.set_active_query(mut c: PgCancels, conn_id: u64, query_id: str, slot_idx: Option<u64>) {
+/// Notes a message of a statement. A cancel counts from here on, also between two messages, when nothing executes.
+pub fn PgCancels.note_busy(mut c: PgCancels, conn_id: u64) {
+    for i in 0..c.entries.len() { if c.entries[i].conn_id == conn_id { c.entries[i].busy = true } }
+}
+
+/// Notes that the session is ready for its next statement, which no earlier cancel is meant for.
+pub fn PgCancels.note_ready(mut c: PgCancels, conn_id: u64) {
     for i in 0..c.entries.len() {
         if c.entries[i].conn_id == conn_id {
-            c.entries[i].query_id = query_id.clone()
-            c.entries[i].slot_idx = slot_idx
+            c.entries[i].busy = false
             c.entries[i].cancelled = false
-            return
         }
     }
 }
 
-/// Clears the active query for `conn_id` once execution completes.
+/// Marks `query_id` (and optional local `slot_idx`) as actively executing on `conn_id`. Returns false if its statement was
+/// cancelled before that: then it must not start.
+pub fn PgCancels.set_active_query(mut c: PgCancels, conn_id: u64, query_id: str, slot_idx: Option<u64>) -> bool {
+    for i in 0..c.entries.len() {
+        if c.entries[i].conn_id == conn_id {
+            c.entries[i].query_id = query_id.clone()
+            c.entries[i].slot_idx = slot_idx
+            return !c.entries[i].cancelled
+        }
+    }
+    true
+}
+
+/// Clears the active query for `conn_id` once execution completes. A cancel stays: its statement may have more to execute.
 pub fn PgCancels.clear_active_query(mut c: PgCancels, conn_id: u64) {
     for i in 0..c.entries.len() {
         if c.entries[i].conn_id == conn_id {
             c.entries[i].query_id = ""
             c.entries[i].slot_idx = .None
-            c.entries[i].cancelled = false
             return
         }
     }
@@ -140,10 +158,9 @@ pub fn PgCancels.request_cancel(mut c: PgCancels, addr: u64, pid: i32, secret: [
         note_failed_cancel(mut c.failed, addr, now_ns)
         return .None
     }
-    c.entries[idx].cancelled = true
-    if c.entries[idx].query_id.len() == 0 && c.entries[idx].slot_idx is .None {
-        return .None
-    }
+    let active: bool = c.entries[idx].query_id.len() > 0 || c.entries[idx].slot_idx is .Some(_)
+    if active || c.entries[idx].busy { c.entries[idx].cancelled = true }
+    if !active { return .None }
     .Some(PgCancelTarget {
         query_id: c.entries[idx].query_id.clone(),
         slot_idx: c.entries[idx].slot_idx,

@@ -460,10 +460,15 @@ pub fn show_nested(parts: [tabular.Part], b: [u8]) -> str {
 }
 
 /// Adds what [[show_nested]] gives to `out`.
-pub fn push_nested(parts: [tabular.Part], b: [u8], mut out: Vec<u8>) {
+pub fn push_nested(parts: [tabular.Part], b: [u8], mut out: Vec<u8>) { push_nested_with(.None, parts, b, mut out) }
+
+/// [[push_nested]] with `TIMESTAMPTZ` values shown in `clocks`.
+pub fn push_nested_in(clocks: Option<zone.Zone>, parts: [tabular.Part], b: [u8], mut out: Vec<u8>) { push_nested_with(clocks, parts, b, mut out) }
+
+priv fn push_nested_with(clocks: Option<zone.Zone>, parts: [tabular.Part], b: [u8], mut out: Vec<u8>) {
     if parts.len() == 0 { return }
     if parts.len() == 1 && parts[0].form == .Value {
-        out.push_bytes(std.bytes.of_str(show_rich(parts[0].typ, b)))
+        out.push_bytes(std.bytes.of_str(show_rich(parts[0].typ, b, clocks)))
         return
     }
     let at: u64 = 0
@@ -479,24 +484,24 @@ pub fn push_nested(parts: [tabular.Part], b: [u8], mut out: Vec<u8>) {
         }
         at = 0
     }
-    show_body(parts, 0, b, true, mut at, mut out)
+    show_body(parts, 0, b, true, mut at, mut out, clocks)
 }
 
 /// How a value of a rich type prints. What isn't a geometry prints as the bytes it is.
-priv fn show_rich(t: tabular.Type, b: [u8]) -> str {
+priv fn show_rich(t: tabular.Type, b: [u8], clocks: Option<zone.Zone> = .None) -> str {
     if t is .Geometry | .Geography && show_shape(b) is .Some(s) { return s }
-    if t == .Variant { show_variant(b) } else { show_bytes(.Blob, b) }
+    if t == .Variant { show_variant_in(clocks, b) } else { show_bytes(.Blob, b) }
 }
 
-priv fn show_part(parts: [tabular.Part], i: u64, b: [u8], listed: bool, mut at: u64, mut out: Vec<u8>) {
+priv fn show_part(parts: [tabular.Part], i: u64, b: [u8], listed: bool, mut at: u64, mut out: Vec<u8>, clocks: Option<zone.Zone> = .None) {
     at += 1
-    if b[at - 1] == 0 { out.push_bytes("NULL") } else { show_body(parts, i, b, listed, mut at, mut out) }
+    if b[at - 1] == 0 { out.push_bytes("NULL") } else { show_body(parts, i, b, listed, mut at, mut out, clocks) }
 }
 
 /// `listed`: it stands in a list, where JSON needs no quotes. In a struct or a map it does, as in DuckDB.
-priv fn show_body(parts: [tabular.Part], i: u64, b: [u8], listed: bool, mut at: u64, mut out: Vec<u8>) {
+priv fn show_body(parts: [tabular.Part], i: u64, b: [u8], listed: bool, mut at: u64, mut out: Vec<u8>, clocks: Option<zone.Zone> = .None) {
     match parts[i].form {
-        .Value => show_alone(parts, i, b, listed, mut at, mut out),
+        .Value => show_alone(parts, i, b, listed, mut at, mut out, clocks),
         .Struct if tabular.is_tuple(parts, i) => {
             out.push('(')
             let k: u64 = i + 1
@@ -507,8 +512,8 @@ priv fn show_body(parts: [tabular.Part], i: u64, b: [u8], listed: bool, mut at: 
                     let from: u64 = at + 5
                     at += 1
                     skip_body(parts, k, b, mut at)
-                    out.push_bytes(std.bytes.of_str(show_variant(b[from..at])))
-                } else { show_part(parts, k, b, false, mut at, mut out) }
+                    out.push_bytes(std.bytes.of_str(show_variant_in(clocks, b[from..at])))
+                } else { show_part(parts, k, b, false, mut at, mut out, clocks) }
                 k = tabular.part_after(parts, k)
             }
             if k > i + 1 && tabular.part_after(parts, i + 1) == k { out.push(',') }
@@ -517,7 +522,7 @@ priv fn show_body(parts: [tabular.Part], i: u64, b: [u8], listed: bool, mut at: 
         .Struct if tabular.is_union(parts, i) => {
             let inner: Vec<u64> = tabular.parts_of(parts, i)
             let has: u64 = tag_at(b, at)
-            for k in 0..inner.len() { if k == has + 1 { show_part(parts, inner[k], b, false, mut at, mut out) } else { skip_part(parts, inner[k], b, mut at) } }
+            for k in 0..inner.len() { if k == has + 1 { show_part(parts, inner[k], b, false, mut at, mut out, clocks) } else { skip_part(parts, inner[k], b, mut at) } }
         }
         .Struct => {
             let k: u64 = i + 1
@@ -526,7 +531,7 @@ priv fn show_body(parts: [tabular.Part], i: u64, b: [u8], listed: bool, mut at: 
                 if k > i + 1 { out.push_bytes(", ") }
                 push_quoted(mut out, std.bytes.of_str(parts[k].name))
                 out.push_bytes(": ")
-                show_part(parts, k, b, false, mut at, mut out)
+                show_part(parts, k, b, false, mut at, mut out, clocks)
                 k = tabular.part_after(parts, k)
             }
             out.push('}')
@@ -538,34 +543,34 @@ priv fn show_body(parts: [tabular.Part], i: u64, b: [u8], listed: bool, mut at: 
             out.push(if list { '[' } else { '{' })
             for k in 0..n {
                 if k > 0 { out.push_bytes(", ") }
-                show_part(parts, i + 1, b, list, mut at, mut out)
+                show_part(parts, i + 1, b, list, mut at, mut out, clocks)
                 if list { continue }
                 out.push('=')
-                show_part(parts, tabular.part_after(parts, i + 1), b, false, mut at, mut out)
+                show_part(parts, tabular.part_after(parts, i + 1), b, false, mut at, mut out, clocks)
             }
             out.push(if list { ']' } else { '}' })
         }
     }
 }
 
-priv fn show_alone(parts: [tabular.Part], i: u64, b: [u8], listed: bool, mut at: u64, mut out: Vec<u8>) {
+priv fn show_alone(parts: [tabular.Part], i: u64, b: [u8], listed: bool, mut at: u64, mut out: Vec<u8>, clocks: Option<zone.Zone> = .None) {
     let from: u64 = at
     skip_body(parts, i, b, mut at)
     let typ: tabular.Type = parts[i].typ
     let kind: Option<Type> = kind_told(parts[i].detail)
     if kind is .None && !typ.is_rich() {
         let bytes: bool = typ.is_bytes()
-        show_leaf(typ, listed, if bytes { Wide.of(0) } else { stored_at(typ, b, from) }, if bytes { b[from + 4..at] } else { "" }, mut out)
+        show_leaf(typ, listed, if bytes { Wide.of(0) } else { stored_at(typ, b, from) }, if bytes { b[from + 4..at] } else { "" }, mut out, clocks)
         return
     }
-    let s: str = if kind is .Some(.Bignum) { show_bignum(b[from + 4..at]) } else if kind is .Some(k) { show_kind(k, Wide { hi: if scan.is_long(typ) { std.bytes.load_i64_le(b, from + 8) } else { 0 }, lo: std.bytes.load_u64_le(b, from) }) } else { show_rich(typ, b[from + 4..at]) }
+    let s: str = if kind is .Some(.Bignum) { show_bignum(b[from + 4..at]) } else if kind is .Some(k) { show_kind(k, Wide { hi: if scan.is_long(typ) { std.bytes.load_i64_le(b, from + 8) } else { 0 }, lo: std.bytes.load_u64_le(b, from) }) } else { show_rich(typ, b[from + 4..at], clocks) }
     // What is in a variant has its quotes.
     let bare: bool = typ == .Variant && b.len() > from + 4 && variant.value_at(b[from + 4..at], variant.names_of(b[from + 4..at]).end).kind is .Object | .Array
     if bare { out.push_bytes(std.bytes.of_str(s)) } else { push_text(mut out, std.bytes.of_str(s)) }
 }
 
 /// Adds a single value inside a nested one: `v`, or `s` if it is text or bytes. `listed` is as in [[show_body]].
-priv fn show_leaf(typ: tabular.Type, listed: bool, v: Wide, s: [u8], mut out: Vec<u8>) {
+priv fn show_leaf(typ: tabular.Type, listed: bool, v: Wide, s: [u8], mut out: Vec<u8>, clocks: Option<zone.Zone> = .None) {
     if typ == .Text { return push_text(mut out, s) }
     let t: Type = type_of(typ) ?? .Null
     if t is .Int | .Bool | .Double && !scan.is_long(typ) {
@@ -574,6 +579,7 @@ priv fn show_leaf(typ: tabular.Type, listed: bool, v: Wide, s: [u8], mut out: Ve
         return
     }
     if listed && t == .Json { return out.push_bytes(s) }
+    if clocks is .Some(z) && t is .TimestampTz | .TimestampTzNs { return push_text(mut out, std.bytes.of_str(show_moment_in(z, t, v.lo.to_i64()))) }
     push_text(mut out, std.bytes.of_str(if t.is_bytes() { show_bytes(t, s) } else if scan.is_long(typ) { show_wide(t, v) } else { show_value(t, v.lo.to_i64()) }))
 }
 

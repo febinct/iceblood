@@ -1,0 +1,155 @@
+/// Unit tests for COPY CSV/JSON session zones, FROM zero-step refusal, strptime %Z + %n, and hash(GEOMETRY).
+namespace engine
+
+/// Runs each statement on the same session lake in `dir`, returning the last one's rows.
+priv fn run_all_in(dir: str, stmts: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(dir)
+    let out: Vec<str> = []
+    for s in stmts {
+        let a: Answer = execute(s, [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+        out = [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()]
+        a.close()
+    }
+    out
+}
+
+priv fn fails_in(dir: str, stmts: Vec<str>) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let _ = run_all_in(dir, stmts) catch {
+        Error.Query { .. } | Error.Unsupported { .. } | Error.Overflow { .. } | Error.Value { .. } => return true
+        e => fail e
+    }
+    false
+}
+
+test "COPY to CSV and JSON writes TIMESTAMPTZ in the session zone" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        std.sys.Fs.make_dir_all(d)?
+        let q: str = "select '1900-01-01 12:00:00+00'::timestamptz ts, '1900-01-01 12:00:00.123456789+00'::timestamptz_ns ns, ['1900-01-01 12:00:00+00'::timestamptz, 'infinity'::timestamptz, '-infinity'::timestamptz, null] l, {'t': '1900-01-01 12:00:00+00'::timestamptz} st, map{'k': '1900-01-01 12:00:00+00'::timestamptz} m, map{'1900-01-01 12:00:00+00'::timestamptz: 1} mk, '10:20:30+02'::timetz ttz"
+        let _ = run_all_in(d, ["set timezone = 'Asia/Kolkata'", "copy ($q) to '$d/k.csv' (header false)"])?
+        assert told_in(d, "select content from read_text('$d/k.csv')")? == [
+            "1900-01-01 17:21:10+05:21:10,1900-01-01 17:21:10.123456789+05:21:10,\"['1900-01-01 17:21:10+05:21:10', infinity, -infinity, NULL]\",{'t': '1900-01-01 17:21:10+05:21:10'},{k='1900-01-01 17:21:10+05:21:10'},{'1900-01-01 17:21:10+05:21:10'=1},10:20:30+02\n",
+        ]
+        let _ = run_all_in(d, ["set timezone = 'Asia/Kolkata'", "copy ($q) to '$d/k.json'"])?
+        assert told_in(d, "select content from read_text('$d/k.json')")? == [
+            "{\"ts\":\"1900-01-01 17:21:10+05:21:10\",\"ns\":\"1900-01-01 17:21:10.123456789+05:21:10\",\"l\":[\"1900-01-01 17:21:10+05:21:10\",\"infinity\",\"-infinity\",null],\"st\":{\"t\":\"1900-01-01 17:21:10+05:21:10\"},\"m\":{\"k\":\"1900-01-01 17:21:10+05:21:10\"},\"mk\":{\"1900-01-01 17:21:10+05:21:10\":1},\"ttz\":\"10:20:30+02\"}\n",
+        ]
+        // TIMESTAMPFORMAT in both CSV and JSON uses the session zone.
+        let _ = run_all_in(d, ["set timezone = 'Asia/Kolkata'", "copy (select '1900-01-01 12:00:00+00'::timestamptz ts, '1900-01-01 12:00:00.123456789+00'::timestamptz_ns ns, 'infinity'::timestamptz inf, null::timestamptz nul) to '$d/tf.csv' (header false, timestampformat '%Y-%m-%d %H:%M:%S %z %Z')"])?
+        assert told_in(d, "select content from read_text('$d/tf.csv')")? == ["1900-01-01 17:21:10 +05:21:10 Asia/Kolkata,1900-01-01 17:21:10.123456789+05:21:10,infinity,\n"]
+        let _ = run_all_in(d, ["set timezone = 'Asia/Kolkata'", "copy (select '1900-01-01 12:00:00+00'::timestamptz ts, '1900-01-01 12:00:00.123456789+00'::timestamptz_ns ns, 'infinity'::timestamptz inf, null::timestamptz nul) to '$d/tf.json' (timestampformat '%Y-%m-%d %H:%M:%S %z %Z')"])?
+        assert told_in(d, "select content from read_text('$d/tf.json')")? == ["{\"ts\":\"1900-01-01 17:21:10 +05:21:10 Asia/Kolkata\",\"ns\":\"1900-01-01 17:21:10 +05:21:10 Asia/Kolkata\",\"inf\":\"infinity\",\"nul\":null}\n"]
+        // DST gap and overlap in America/New_York.
+        let dst: str = "select '2024-03-10 06:59:59+00'::timestamptz a, '2024-03-10 07:00:00+00'::timestamptz b, '2024-11-03 05:30:00+00'::timestamptz c, '2024-11-03 06:30:00+00'::timestamptz d"
+        let _ = run_all_in(d, ["set timezone = 'America/New_York'", "copy ($dst) to '$d/dst.csv' (header false)"])?
+        assert told_in(d, "select content from read_text('$d/dst.csv')")? == ["2024-03-10 01:59:59-05,2024-03-10 03:00:00-04,2024-11-03 01:30:00-04,2024-11-03 01:30:00-05\n"]
+        // Partitioned COPY and PER_THREAD_OUTPUT.
+        let _ = run_all_in(d, ["set timezone = 'Asia/Kolkata'", "copy (select 1 k, '1900-01-01 12:00:00+00'::timestamptz ts) to '$d/part_csv' (format csv, partition_by (k), header false)"])?
+        assert told_in(d, "select content from read_text('$d/part_csv/k=1/data_0.csv')")? == ["1900-01-01 17:21:10+05:21:10\n"]
+        let _ = run_all_in(d, ["set timezone = 'Asia/Kolkata'", "copy (select '1900-01-01 12:00:00+00'::timestamptz ts) to '$d/pto_json' (format json, per_thread_output true)"])?
+        assert told_in(d, "select content from read_text('$d/pto_json/*.json')")? == ["{\"ts\":\"1900-01-01 17:21:10+05:21:10\"}\n"]
+        // EXPORT DATABASE in Asia/Kolkata and IMPORT DATABASE in America/New_York preserves the exact instants.
+        let _ = run_all_in(d, [
+            "create table t_tz (id int, ts timestamptz, l timestamptz[])",
+            "insert into t_tz values (1, '1900-01-01 12:00:00+00', ['2024-11-03 05:30:00+00', '2024-11-03 06:30:00+00', 'infinity', null])",
+            "set timezone = 'Asia/Kolkata'",
+            "export database '$d/exp'",
+        ])?
+        assert told_in(d, "select content from read_text('$d/exp/t_tz.csv')")? == ["id,ts,l\n1,1900-01-01 17:21:10+05:21:10,\"['2024-11-03 11:00:00+05:30', '2024-11-03 12:00:00+05:30', infinity, NULL]\"\n"]
+        let d2: str = files_dir()
+        std.sys.Fs.make_dir_all(d2)?
+        assert run_all_in(d2, [
+            "set timezone = 'America/New_York'",
+            "import database '$d/exp'",
+            "set timezone = 'UTC'",
+            "select id, ts::varchar, l::varchar from t_tz",
+        ])? == ["1|1900-01-01 12:00:00+00|['2024-11-03 05:30:00+00', '2024-11-03 06:30:00+00', infinity, NULL]"]
+        // Default UTC stays unchanged.
+        let _ = told_in(d, "copy (select '1900-01-01 12:00:00+00'::timestamptz ts) to '$d/utc.csv' (header false)")?
+        assert told_in(d, "select content from read_text('$d/utc.csv')")? == ["1900-01-01 12:00:00+00\n"]
+        std.sys.Fs.remove_tree(d)?
+        std.sys.Fs.remove_tree(d2)?
+    }
+}
+
+test "step 0 in FROM range and generate_series fails while lists and unnest stay empty" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        for bad in [
+            "select * from range(1, 5, 0)",
+            "select * from generate_series(1, 5, 0)",
+            "select * from range(1, 1, 0)",
+            "select * from range(5, 1, 0)",
+            "select * from range(timestamp '2020-01-01', timestamp '2020-01-05', interval 0 day)",
+            "select * from generate_series(timestamp '2020-01-01', timestamp '2020-01-05', interval 0 day)",
+            "select * from range(timestamptz '2020-01-01 00:00:00+00', timestamptz '2020-01-05 00:00:00+00', interval 0 day)",
+            "select * from range(date '2020-01-01', date '2020-01-05', interval 0 day)",
+            "select * from (values (0), (2)) t(s), range(1, 5, s)",
+            "select * from (values (2), (0)) t(s), generate_series(1, 5, s)",
+            "select * from (values (interval 0 day)) t(s), range(timestamp '2020-01-01', timestamp '2020-01-05', s)",
+            "select * from (values (interval 0 day)) t(s), range(timestamptz '2020-01-01 00:00:00+00', timestamptz '2020-01-05 00:00:00+00', s)",
+            "select * from range(1, 5, 0) with ordinality",
+        ] { assert fails_cleanly(bad)? }
+        // Prepared statement parameter 0 fails; NULL bound or step gives no rows.
+        let d: str = files_dir()
+        std.sys.Fs.make_dir_all(d)?
+        assert fails_in(d, ["prepare p as select * from range(1, 5, $1)", "execute p(0)"])?
+        assert run_all_in(d, ["prepare p as select * from range(1, 5, $1)", "execute p(null)"])? == []
+        assert run_all_in(d, ["prepare p as select * from range($1, $2, $3)", "execute p(null, 5, 0)"])? == []
+        std.sys.Fs.remove_tree(d)?
+        // Scalar list, unnest(), FROM unnest(), NULL bounds/steps, and empty outer rows succeed.
+        assert answer("select range(1, 5, 0)::varchar, generate_series(1, 5, 0)::varchar")? == "[],[]"
+        assert answer("select count(*) from (select unnest(range(1, 5, 0)))")? == "0"
+        assert answer("select count(*) from unnest(range(1, 5, 0))")? == "0"
+        assert answer("select count(*) from unnest(generate_series(1, 5, 0))")? == "0"
+        assert answer("select count(*) from unnest(range(timestamp '2020-01-01', timestamp '2020-01-05', interval 0 day))")? == "0"
+        assert answer("select count(*) from range(1, 5, null)")? == "0"
+        assert answer("select count(*) from range(null, 5, 0)")? == "0"
+        assert answer("select count(*) from range(1, null, 0)")? == "0"
+        assert answer("select count(*) from (values (null::int, 0)) t(a, s), range(a, 5, s)")? == "0"
+        assert answer("select count(*) from (select 0 as s where false) t, range(1, 5, s)")? == "0"
+        assert answer("select count(*) from range(1, 5, 0) where false")? == "0"
+    }
+}
+
+test "strptime with both %Z and %n" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        assert answer("select typeof(strptime('2024-01-01 UTC 5', '%Y-%m-%d %Z %n')), strptime('2024-01-01 UTC 5', '%Y-%m-%d %Z %n')::varchar")? == "TIMESTAMPTZ_NS,2024-01-01 00:00:00.5+00"
+        assert answer("select strptime('UTC 2024-01-01 05', '%Z %Y-%m-%d %n')::varchar, strptime('2024-01-01 5 UTC', '%Y-%m-%d %n %Z')::varchar")? == "2024-01-01 00:00:00.05+00,2024-01-01 00:00:00.5+00"
+        assert answer("select strptime('2024-03-10 02:30:00 America/New_York 5', '%Y-%m-%d %H:%M:%S %Z %n')::varchar, strptime('2024-11-03 01:30:00 America/New_York 5', '%Y-%m-%d %H:%M:%S %Z %n')::varchar")? == "2024-03-10 07:30:00.5+00,2024-11-03 06:30:00.5+00"
+        assert answer("select typeof(try_strptime('2024-01-01 NoSuch/Zone 5', '%Y-%m-%d %Z %n')), try_strptime('2024-01-01 NoSuch/Zone 5', '%Y-%m-%d %Z %n')")? == "TIMESTAMPTZ_NS,NULL"
+        assert fails_cleanly("select strptime('2024-01-01 NoSuch/Zone 5', '%Y-%m-%d %Z %n')")?
+        // List forms where only some formats have %n or %Z.
+        assert answer("select typeof(strptime('2024-01-01 UTC', ['%Y-%m-%d %Z %n', '%Y-%m-%d %Z'])), strptime('2024-01-01 UTC', ['%Y-%m-%d %Z %n', '%Y-%m-%d %Z'])::varchar")? == "TIMESTAMPTZ_NS,2024-01-01 00:00:00+00"
+        assert answer("select typeof(strptime('2024-01-01 5', ['%Y-%m-%d %n', '%Y-%m-%d %Z'])), strptime('2024-01-01 5', ['%Y-%m-%d %n', '%Y-%m-%d %Z'])::varchar")? == "TIMESTAMPTZ_NS,2024-01-01 00:00:00.5+00"
+        assert answer("select typeof(strptime('2024-01-01', ['%Y-%m-%d', '%Y-%m-%d %n'])), strptime('2024-01-01', ['%Y-%m-%d', '%Y-%m-%d %n'])::varchar")? == "TIMESTAMP_NS,2024-01-01 00:00:00"
+        assert answer("select strptime('infinity', '%Y-%m-%d %Z %n')::varchar, strptime('epoch', '%Y-%m-%d %Z %n')::varchar")? == "infinity,1970-01-01 00:00:00+00"
+        // Non-UTC session zone for list with and without %Z.
+        let d: str = files_dir()
+        std.sys.Fs.make_dir_all(d)?
+        assert run_all_in(d, ["set timezone = 'America/New_York'", "select strptime('2024-01-01 5', ['%Y-%m-%d %n', '%Y-%m-%d %Z'])::varchar"])? == ["2024-01-01 00:00:00.5-05"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "hash of GEOMETRY matches hash of st_aswkb while GEOGRAPHY and VARIANT stay refused" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        for wkt in [
+            "POINT (1 2)", "POINT Z (1 2 3)", "POINT M (1 2 4)", "POINT ZM (1 2 3 4)", "POINT EMPTY",
+            "LINESTRING (0 0, 1 1, 2 0)", "LINESTRING EMPTY",
+            "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 4, 4 4, 4 2, 2 2))", "POLYGON EMPTY",
+            "MULTIPOINT ((0 0), (1 1))", "MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))",
+            "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((2 2, 3 2, 3 3, 2 2)))",
+            "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (0 0, 1 1))", "GEOMETRYCOLLECTION EMPTY",
+        ] {
+            assert answer("select hash('$wkt'::geometry) = hash(st_aswkb('$wkt'::geometry))")? == "true"
+        }
+        assert answer("select hash(null::geometry) = hash(null::blob)")? == "true"
+        assert answer("select hash(['POINT (1 2)'::geometry, 'LINESTRING (0 0, 1 1)'::geometry, null]) = hash([st_aswkb('POINT (1 2)'::geometry), st_aswkb('LINESTRING (0 0, 1 1)'::geometry), null])")? == "true"
+        assert answer("select hash({'a': 'POINT (1 2)'::geometry, 'b': 42}) = hash({'a': st_aswkb('POINT (1 2)'::geometry), 'b': 42})")? == "true"
+        assert answer("select hash('POINT (1 2)'::geometry('OGC:CRS84')) = hash('POINT (1 2)'::geometry)")? == "true"
+        assert fails_cleanly("select hash('POINT (1 2)'::geography)")?
+        assert fails_cleanly("select hash(1::variant)")?
+    }
+}

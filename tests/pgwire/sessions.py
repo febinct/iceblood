@@ -289,6 +289,34 @@ def lines(binary):
         c.close()
 
 
+def cancels(binary):
+    """A cancel is meant for the statement under way, also between two of its messages, and for no later one."""
+    with PgServer(binary, tls=False) as srv:
+        c = srv.connect()
+        c.settimeout(60)
+
+        def cancel():
+            with socket.create_connection(("127.0.0.1", srv.pg_port), timeout=10) as k:
+                k.sendall(make_cancel_request(c.pid, c.secret))
+                k.recv(1)  # The server closes once it is done.
+
+        slow = "SELECT count(*) FROM generate_series(1, 20000000000) AS a(i) WHERE i % 7 = 3"
+        c.sendall(make_parse("", slow) + make_bind("", "", [], []) + make_describe(b"P", "") + make_msg(b"H", b""))
+        while c.read_msg()[0] != b"T":
+            pass
+        cancel()
+        began = time.time()
+        c.sendall(make_execute("") + make_sync())
+        got = error(c.read_until_rfq())
+        check("a cancel between Describe and Execute counts", got == "57014" and time.time() - began < 5, (got, time.time() - began))
+        check("and only for that statement", rows(c.query("SELECT 1")) == [["1"]])
+        cancel()
+        check("one that comes when nothing is under way is ignored", rows(c.query("SELECT 2")) == [["2"]])
+        c.sendall(make_parse("", "SELECT 3") + make_bind("", "", [], []) + make_execute("") + make_sync())
+        check("with the extended protocol too", rows(c.read_until_rfq()) == [["3"]])
+        c.close()
+
+
 def hashed(binary, password):
     return json.loads(subprocess.run([binary, "auth", "hash-password"], input=password, capture_output=True, text=True, check=True).stdout)
 
@@ -344,6 +372,7 @@ def main():
         for part in (settings, transactions, copies, limits, crowds):
             part(srv)
     lines(binary)
+    cancels(binary)
     logins(binary)
     with PgServer(binary, token=None, tls=False, allow_writes=False) as srv:
         c = srv.connect()
