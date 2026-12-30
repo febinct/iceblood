@@ -100,6 +100,18 @@ def read_table_meta(name, folder=None):
         return json.load(f)
 
 
+def storage_name_of(mv_name, folder=None):
+    meta = read_table_meta(os.path.join(mv_name, "view"), folder=folder)
+    if meta:
+        cur_vid = meta.get("current-version-id")
+        for ver in meta.get("versions", []):
+            if ver.get("version-id") == cur_vid:
+                st = ver.get("storage-table")
+                if isinstance(st, dict) and st.get("name"):
+                    return st["name"]
+    return f"{mv_name}__storage"
+
+
 def current_snapshot_summary(name, folder=None):
     meta = read_table_meta(name, folder=folder)
     if not meta:
@@ -434,7 +446,7 @@ def record_strategy(counts, mv_name, mode, folder=None):
     if mode == "full":
         counts["D"] += 1
         return
-    summ = current_snapshot_summary(f"{mv_name}__storage", folder=folder)
+    summ = current_snapshot_summary(storage_name_of(mv_name, folder=folder), folder=folder)
     strat = summ.get("iceblood.refresh-strategy", "")
     if strat == "AB":
         counts["A"] += 1
@@ -882,6 +894,46 @@ def run_main_suite(round_idx, counts):
     _, rr_e4 = run_ice("REFRESH MATERIALIZED VIEW mv_evo", folder=sub)
     assert rr_e4[0][0] == "full" and "schema" in rr_e4[0][1], f"expected full/schema after rename, got {rr_e4}"
     check_mv_matches_live("mv_evo", "SELECT k, sum(val) AS s FROM evo GROUP BY k", folder=sub)
+
+    # SELECT * source rename and type promotion: REFRESH (both default and INCREMENTAL) must FAIL
+    # without committing, live query must match new names/typeof(), and CREATE OR REPLACE restores incremental!
+    run_ice("CREATE TABLE evo_star (id INT, amt INT)", folder=sub)
+    run_ice("INSERT INTO evo_star VALUES (1, 10), (2, 20)", folder=sub)
+    run_ice("CREATE MATERIALIZED VIEW mv_evo_star AS SELECT * FROM evo_star", folder=sub)
+    run_ice("INSERT INTO evo_star VALUES (3, 30)", folder=sub)
+    _, rr_es1 = run_ice("REFRESH MATERIALIZED VIEW mv_evo_star INCREMENTAL", folder=sub)
+    assert rr_es1[0][0] == "incremental"
+    record_strategy(counts, "mv_evo_star", rr_es1[0][0], folder=sub)
+    check_mv_matches_live("mv_evo_star", "SELECT * FROM evo_star", folder=sub)
+
+    # Rename exposed column: must refuse both REFRESH INCREMENTAL and REFRESH without committing.
+    run_ice("ALTER TABLE evo_star RENAME COLUMN amt TO amount", folder=sub)
+    err_r1 = run_ice("REFRESH MATERIALIZED VIEW mv_evo_star INCREMENTAL", folder=sub, expect_err=True)
+    assert "CREATE OR REPLACE MATERIALIZED VIEW" in err_r1, f"expected replace guidance on rename, got: {err_r1}"
+    err_r2 = run_ice("REFRESH MATERIALIZED VIEW mv_evo_star", folder=sub, expect_err=True)
+    assert "CREATE OR REPLACE MATERIALIZED VIEW" in err_r2, f"expected replace guidance on rename, got: {err_r2}"
+    check_mv_matches_live("mv_evo_star", "SELECT * FROM evo_star", folder=sub, expect_storage=False)
+    run_ice("CREATE OR REPLACE MATERIALIZED VIEW mv_evo_star AS SELECT * FROM evo_star", folder=sub)
+    run_ice("INSERT INTO evo_star VALUES (4, 40)", folder=sub)
+    _, rr_es2 = run_ice("REFRESH MATERIALIZED VIEW mv_evo_star INCREMENTAL", folder=sub)
+    assert rr_es2[0][0] == "incremental", f"expected incremental after CREATE OR REPLACE, got {rr_es2}"
+    record_strategy(counts, "mv_evo_star", rr_es2[0][0], folder=sub)
+    check_mv_matches_live("mv_evo_star", "SELECT * FROM evo_star", folder=sub)
+
+    # Type promotion on exposed column (INT -> BIGINT): must refuse both REFRESH INCREMENTAL and REFRESH without committing.
+    run_ice("ALTER TABLE evo_star ALTER COLUMN amount TYPE BIGINT", folder=sub)
+    run_ice("INSERT INTO evo_star VALUES (5, 5000000000)", folder=sub)
+    err_p1 = run_ice("REFRESH MATERIALIZED VIEW mv_evo_star INCREMENTAL", folder=sub, expect_err=True)
+    assert "CREATE OR REPLACE MATERIALIZED VIEW" in err_p1, f"expected replace guidance on promote, got: {err_p1}"
+    err_p2 = run_ice("REFRESH MATERIALIZED VIEW mv_evo_star", folder=sub, expect_err=True)
+    assert "CREATE OR REPLACE MATERIALIZED VIEW" in err_p2, f"expected replace guidance on promote, got: {err_p2}"
+    check_mv_matches_live("mv_evo_star", "SELECT * FROM evo_star", folder=sub, expect_storage=False)
+    run_ice("CREATE OR REPLACE MATERIALIZED VIEW mv_evo_star AS SELECT * FROM evo_star", folder=sub)
+    run_ice("INSERT INTO evo_star VALUES (6, 6000000000)", folder=sub)
+    _, rr_es3 = run_ice("REFRESH MATERIALIZED VIEW mv_evo_star INCREMENTAL", folder=sub)
+    assert rr_es3[0][0] == "incremental", f"expected incremental after CREATE OR REPLACE, got {rr_es3}"
+    record_strategy(counts, "mv_evo_star", rr_es3[0][0], folder=sub)
+    check_mv_matches_live("mv_evo_star", "SELECT * FROM evo_star", folder=sub)
 
     # Also test exact copy-count removal in Class C (removing 1 of 3 identical copies leaves 2!)
     run_ice("CREATE TABLE dups (k INT, f DOUBLE, s VARCHAR COLLATE NOCASE, iv INTERVAL)", folder=sub)
