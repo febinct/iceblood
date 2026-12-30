@@ -7,7 +7,7 @@ csv.field_size_limit(10**9); R = random.Random(seed); C = R.choice; bad = ref = 
 EL = {'n': 'x * 7919 % 1000', 'b': 'x + i * 1000000007', 's': "'t' || (x * 31 % 5000)", 'h': 'x::hugeint * 100000000000000000000', 'd': '(x % 977) / 8.0', 'c': '(x % 10007)::decimal(18, 3) / 8', 'c38': '(x * 13)::decimal(38, 5)', 'dt': "date '2000-01-01' + (x % 9999)::int", 'st': "{'a': x % 300, 'b': 'b' || x % 40}", 'l': '[x % 5, x % 3, null]', 'o': 'x % 3 = 0', 'nul': 'case when x % 7 = 0 then null else x % 400 end', 'uu': 'md5((x % 6000)::varchar)::uuid', 'bl': "('q' || x % 90)::blob", 'i': "to_days((x % 900)::int)"}
 NUM = {'n', 'b', 'c', 'c38', 'd', 'nul', 'h'}
 with tempfile.TemporaryDirectory(prefix='shared-unnests-') as d:
-    c = duckdb.connect(config={'threads': 1, 'memory_limit': '3GB', 'temp_directory': d, 'max_temp_directory_size': '4GB'})
+    c = duckdb.connect(config={'threads': 1, 'memory_limit': '3GB', 'temp_directory': d, 'max_temp_directory_size': '1GB'})
     for n in range(N):
         if n % 5 == 0:
             m = C([1, 1, 2, 3, 20, 300, 2100]); L = max(1, ALL // m); a, b = R.sample(sorted(EL), 2); shape = C(['{L}', '{L}', 'case when i % 3 = 0 then {L} else 3 end', '(hash(i) % ({L} * 2))::bigint', 'case when i = {m} - 1 then {L} * {m} else i % 4 end']).format(L=L, m=m); sep = C([' ', ', ', '--'])
@@ -18,6 +18,13 @@ with tempfile.TemporaryDirectory(prefix='shared-unnests-') as d:
         frm, v, o = C([(f"(select id, g, nm, unnest(a) v from {T}{w})", 'v', None), (f"(select id, g, nm, v, o from {T}, unnest(a) with ordinality u(v, o){w})", 'v', 'o'), (f"(select id, g, nm, v from {T} left join unnest(a) u(v) on true{w})", 'v', None),
             (f"(select id, g, nm, unnest(a) v, unnest(b) v2 from {T}{w})", 'v', 'v2'), (f"(select id, g, nm, unnest(a) v, unnest(b) v2, unnest(range(ln)) o from {T}{w})", 'v', 'o'), (f"(select id, g, nm, unnest(string_split(tx, '{sep}')) v from {T}{w})", 'v', None), (f"(select id, g, nm, v, o from {T}, unnest(string_split(tx, '{sep}')) with ordinality u(v, o){w})", 'v', 'o'),
             (f"(select id, g, nm, unnest(range(ln)) v from {T}{w})", 'v', None), (f"(select id, g, nm, v, o from {T}, range(ln) u(v), unnest([1, id]) q(o){w})", 'v', 'o'), (f"(select id, g, nm, v, w o from {T}, unnest(a) u(v), unnest(b[1:3]) q(w){w})", 'v', 'o'), (f"(select id, g, nm, unnest(list_filter(a, lambda x: x is not null)) v, len(b) v2 from {T}{w})", 'v', 'v2'), (f"(select id, g, nm, generate_subscripts(a, 1) v from {T}{w})", 'v', None)])
+        # DuckDB's lateral UNNEST keeps the list beside each of its elements and spills gigabytes of them: it gets the same rows without one.
+        words = f"string_split(tx, '{sep}')"
+        plain = {f"(select id, g, nm, v, o from {T}, unnest(a) with ordinality u(v, o){w})": f"(select id, g, nm, unnest(a) v, unnest(range(1, len(a) + 1)) o from {T}{w})",
+            f"(select id, g, nm, v from {T} left join unnest(a) u(v) on true{w})": f"(select id, g, nm, unnest(case when len(a) > 0 then a else [null] end) v from {T}{w})",
+            f"(select id, g, nm, v, o from {T}, unnest({words}) with ordinality u(v, o){w})": f"(select id, g, nm, unnest({words}) v, unnest(range(1, len({words}) + 1)) o from {T}{w})",
+            f"(select id, g, nm, v, o from {T}, range(ln) u(v), unnest([1, id]) q(o){w})": f"(select id, g, nm, v, unnest([1, id]) o from (select id, g, nm, unnest(range(ln)) v from {T}{w}))",
+            f"(select id, g, nm, v, w o from {T}, unnest(a) u(v), unnest(b[1:3]) q(w){w})": f"(select id, g, nm, v, unnest(few) o from (select id, g, nm, b[1:3] few, unnest(a) v from {T}{w}))"}.get(frm, frm)
         e = o or 'id'; pl = C(['', '', f' where v is not null', ' where id % 2 = 0', f' where hash({v}::varchar) % 3 = 0', f" where {v}::varchar like '%1%'"])
         A = lambda: C([f'count({v})', 'count(*)', f'count(distinct {v})', f'min({v}::varchar)', f'max({e}::varchar)', f'sum(hash({v}::varchar) % 1000)::bigint', f'sum(hash(id, {e}::varchar) % 1000)::bigint', 'sum(id)', 'max(nm)', f'count(distinct {e})', f'arg_max({e}::varchar, {v}::varchar || {e}::varchar)'])
         kind = R.random(); order = False
@@ -32,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='shared-unnests-') as d:
         else: q = f"select {C([v, 'id, ' + v, v + ', ' + e])} from {frm} t{pl}{C(['', ' limit 1000', ' limit 70000', ' limit 10 offset 66000'])}"; order = True
         q = 'select ' + ', '.join(f'z{i}::varchar' for i in range(len(c.execute('describe ' + q).fetchall()))) + f' from ({q}) z(' + ', '.join(f'z{i}' for i in range(len(c.execute('describe ' + q).fetchall()))) + ')'
         t0 = time.time()
-        try: want = [['NULL' if x is None else x for x in r] for r in c.execute(q).fetchall()]
+        try: want = [['NULL' if x is None else x for x in r] for r in c.execute(q.replace(frm, plain)).fetchall()]
         except (duckdb.OutOfMemoryException, duckdb.IOException): skipped += 1; continue
         t1 = time.time() - t0; wk = C([1, 2, 4, 16]); mem = C([[], [], [], ['--memory', '400']])
         p = subprocess.run([B, '--no-init', '--workers', str(wk), *mem, q], capture_output=True, text=True, timeout=100); t2 = time.time() - t1 - t0

@@ -17,7 +17,7 @@ def table(i):
         return pa.array(a,type=typ,mask=np.asarray(m))
     t={'a':nul(col(C([1,5,300])),pa.int32()),'b':nul(col(C([10,5000,10**6]))*1000003-9*10**9,pa.int64()),'s':pa.array(['t%d'%x if x%7 else '' for x in col(C([3,200,4000]))]),
        'z':pa.array([None if x%5==0 else 'long text number %d'%x for x in col(C([10,3000]))],pa.string()),'x':nul(col(50)/8.0-1,pa.float64()),'f':nul(col(2)==1,pa.bool_()),
-       'd':nul(col(400),pa.int32()).cast(pa.date32()),'h':nul(col(30).astype(object),pa.decimal128(38,2)),'i':pa.array(np.arange(n0),pa.int64())}
+       'd':nul(col(400),pa.int32()).cast(pa.date32()),'h':nul(col(30).astype(object),pa.decimal128(38,2)),'i':pa.array(np.arange(n0)+i*10**7,pa.int64())}
     if i and R.random()<.3:t.pop(C(['b','s','z','a']))
     t=pa.table(t)
     dic=C([True,True,True,False,['a','s','b'],['b','z']])
