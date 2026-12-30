@@ -33,7 +33,9 @@ def queries(run):
     run("select upper('x') as a, remaining as b from upper(2) order by i", [("X", 1), ("X", 0)])
     run("select * from cppfixture.read_blob(2) order by i", [(0, 1), (1, 0)])
     run("prepare p as select cppfixture.abs(?::bigint); execute p(40)", [(42,)])
-    run("select cppfixture.abs('oops')", error="no overload of cppfixture.abs")
+    run("select cppfixture.abs('40.25')", [(42,)])
+    run("select cppfixture.abs('oops')", error="'oops' isn't an BIGINT")
+    run("select cppfixture.abs('40'::varchar)", error="no overload of cppfixture.abs")
     run("select schema_name, function_name, function_type, parameter_types[1] as arg, return_type "
         "from duckdb_functions() where extension_name='cppfixture' and "
         "function_name in ('abs', 'max', 'read_blob') order by function_name",
