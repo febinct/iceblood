@@ -2,7 +2,7 @@
 # subqueries, windows, set operations, views, CTAS, DELETE, UPDATE, MERGE from them, and prepared statements with the partition as a parameter.
 # Usage: symlink_mix.py BIN SEED N
 import csv, io, os, random, shutil, subprocess, sys, tempfile, duckdb
-B, seed, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); r = random.Random(seed); C = r.choice; bad = ref = 0
+B, seed, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); r = random.Random(seed); C = r.choice; bad = ref = full = skip = 0; twos = {}
 def told(x): return 'NULL' if x is None else str(x)
 with tempfile.TemporaryDirectory(prefix='symix-') as d:
     c = duckdb.connect()
@@ -26,10 +26,10 @@ with tempfile.TemporaryDirectory(prefix='symix-') as d:
                 part = 'p, q' if two else 'p'; 
                 setup += f"create table {t} (id bigint, v bigint, s varchar, p varchar{', q bigint' if two else ''}) partitioned by ({part}) with (format='{fmt}', location='{d}/{t}/m', input_format='symlink');"
                 if not two: c.execute(f'alter table {t} drop q')
-                globals()['two_' + t] = two
+                twos[t] = two
         def cond(t, a=''):
             o = [f"{a}p='x'", f"{a}p<>'y'", f"{a}p is null", f"{a}p in ('y','z')", f"{a}p>'x' or {a}v>50", f"{a}v%3=0", f"{a}id<120", f"not ({a}p='z')", f"coalesce({a}p,'x')='x'", f"{a}p like '%y'", f"{a}p is not distinct from null", 'true', 'false', f"{a}p||'1'='x1'", f"upper({a}p)='Z'"]
-            if globals()['two_' + t]: o += [f"{a}q=2", f"{a}q is null", f"{a}q<3 and {a}p='x'", f"{a}q+1=3", f"{a}q between 2 and 3", f"{a}q=length({a}p)", f"{a}q::varchar='1'"] * 2
+            if twos[t]: o += [f"{a}q=2", f"{a}q is null", f"{a}q<3 and {a}p='x'", f"{a}q+1=3", f"{a}q between 2 and 3", f"{a}q=length({a}p)", f"{a}q::varchar='1'"] * 2
             return C(o)
         t, u = C('ab'), C('ab'); A = 'count(*), sum(v), min(id), max(s), count(p)'
         q = C([
@@ -65,12 +65,12 @@ with tempfile.TemporaryDirectory(prefix='symix-') as d:
             for x in pre.split(';'):
                 if x.strip(): c.execute(x)
             want = sorted([told(x) for x in w] for w in c.execute(q).fetchall())
-        except duckdb.Error as e: skip = globals().get('skip', 0) + 1; globals()['skip'] = skip; continue
+        except duckdb.Error as e: skip += 1; continue
         view = r.random() < .15
         p = subprocess.run([B, '--no-init', '--workers', C('148'), setup + pre + "select '#####' as mark;" + q], capture_output=True, text=True)
         if p.returncode: ref += 1; print('REFUSED', pre, q, p.stderr[:300]); continue
         got = sorted(list(csv.reader(io.StringIO(p.stdout.split('#####\n')[1])))[1:])
         got = [x for x in got if x]
-        full = globals().get("full", 0) + (len(want) > 0 and want[0][0] != "0"); globals()["full"] = full
+        full += len(want) > 0 and want[0][0] != "0"
         if got != want: bad += 1; print('BAD', n, pre, q, got[:3], want[:3])
-print(f'{seed}: {N} queries, {bad} bad, {ref} refused, {globals().get("full")} not empty, {globals().get("skip", 0)} refused by DuckDB')
+print(f'{seed}: {N} queries, {bad} bad, {ref} refused, {full} not empty, {skip} refused by DuckDB')
