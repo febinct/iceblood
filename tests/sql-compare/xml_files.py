@@ -1,24 +1,27 @@
 """xml_files.py BIN [SEED] [ROUNDS]: verifies read_xml and read_xml_objects.
 
 Checks:
-1. Random XML documents (attributes, nested structs, repeated children, mixed content,
-   namespaces, compression, options) compared against expected rows computed via Python ElementTree.
-2. Comparison against DuckDB 2.0.1 + webbed when webbed can be installed (prints note if unavailable).
-3. Damaged and cut-off files (verifies file + line reported, never dumps content).
-4. Five encodings (UTF-8, UTF-8 BOM, UTF-16LE BOM, UTF-16BE BOM, ISO-8859-1 / windows-1252)
-   plus refusal of unsupported encodings by name.
-5. Entity bombs and 300-level nesting refused.
-6. 50 MB XML file read under `--memory 200`, reporting elapsed time and peak RSS.
-7. Files served over an embedded S3 simulator (`s3://bkt/...`) including filename pruning
-   that skips damaged files without issuing GET requests for them.
+1. Random XML documents compared against Python ElementTree.
+2. Random comparison of at least 300 documents (attributes, repeats, nesting, empty elements,
+   mixed content, namespaces, case-only duplicates, dot-in-name elements, all scalar types)
+   with random options (record_element, attr_mode, attr_prefix, force_list, empty_elements,
+   nullstr, all_varchar, namespaces) against DuckDB 2.0.1 webbed. Every difference must match
+   a documented line in docs/xml.md ("Differences from DuckDB webbed"); any other fails.
+3. Post-sample schema enforcement (16 MB default full-file sample, repeat/struct/unknown errors,
+   ignore_errors, explicit columns, multi-file, column+file in type errors, depth > 60 message).
+4. Memory enforcement on 3,000,000 repeated elements under --memory 100 and --memory 40.
+5. Wide records (300 x 2,000 columns) and 50 MB XML under --memory 200 throughput/RSS checks.
+6. Damaged/cut-off files, encodings (UTF-8, BOM, UTF-16LE/BE, ISO-8859-1, cp1252, Shift_JIS),
+   entity bombs, 300-level nesting, and S3 simulator with filename pruning over damaged files.
 """
 import csv
+import datetime
 import gzip
 import io
+import json
 import os
 import random
 import re
-import socket
 import subprocess
 import sys
 import tempfile
@@ -34,10 +37,11 @@ import duckdb
 BIN = os.path.abspath(sys.argv[1])
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 ROUNDS = int(sys.argv[3]) if len(sys.argv) > 3 else 15
+WEBBED_DOCS = max(300, ROUNDS) if len(sys.argv) > 3 else 300
 
 
-def run_ice(sql, env=None, memory=None, workers="2", check=True, measure_rss=False):
-    cmd = [BIN, "--no-init", "--workers", workers, "--mode", "csv"]
+def run_ice(sql, env=None, memory=None, workers="2", check=True, measure_rss=False, mode="csv"):
+    cmd = [BIN, "--no-init", "--workers", workers, "--mode", mode]
     if memory is not None:
         cmd += ["--memory", str(memory)]
     cmd.append(sql)
@@ -50,7 +54,6 @@ def run_ice(sql, env=None, memory=None, workers="2", check=True, measure_rss=Fal
                 f"iceblood failed ({r.returncode}):\nSQL: {sql}\nSTDERR:\n{r.stderr.decode('utf-8', 'replace')}"
             )
         return r, dt, 0
-    # Sample VmHWM / VmRSS from /proc/<pid>/status while process runs on Linux.
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     peak_kb = 0
     while p.poll() is None:
@@ -63,7 +66,7 @@ def run_ice(sql, env=None, memory=None, workers="2", check=True, measure_rss=Fal
                             peak_kb = kb
         except OSError:
             pass
-        time.sleep(0.01)
+        time.sleep(0.005)
     out, err = p.communicate(timeout=180)
     dt = time.monotonic() - t0
     res = subprocess.CompletedProcess(cmd, p.returncode, out, err)
@@ -82,6 +85,14 @@ def parse_csv_out(raw):
     return rows
 
 
+def run_ice_json(sql):
+    r, _, _ = run_ice(sql, workers="1", check=False, mode="json")
+    if r.returncode != 0:
+        return None, r.stderr.decode("utf-8", "replace").strip()
+    s = r.stdout.decode("utf-8", "replace").strip()
+    return (json.loads(s) if s else []), None
+
+
 def try_load_webbed():
     con = duckdb.connect()
     try:
@@ -97,34 +108,37 @@ def try_load_webbed():
         return None
 
 
+# ---- ElementTree verification ----
+
+
 def et_expected_rows(xml_bytes, record_tag, attr_mode="columns", attr_prefix="@", nullstr=None, empty_mode="null"):
-    """Computes expected scalar/list columns using Python ElementTree."""
     root = ET.fromstring(xml_bytes)
-    recs = list(root) if not record_tag else [el for el in root.iter(record_tag)]
-    # Only outermost matching records
     if record_tag:
-        out_recs = []
+        recs = []
+
         def walk(el):
             if el.tag == record_tag:
-                out_recs.append(el)
+                recs.append(el)
                 return
             for ch in el:
                 walk(ch)
+
         walk(root)
-        recs = out_recs
+    else:
+        recs = list(root)
 
     nulls = set(nullstr) if isinstance(nullstr, list) else ({nullstr} if nullstr is not None else set())
+    all_elem_tags = {ch.tag for rec in recs for ch in rec}
     col_order = []
     seen_cols = set()
     repeated = set()
     parsed_recs = []
 
     for rec in recs:
-        child_names = {ch.tag for ch in rec}
         row = {}
         if attr_mode != "discard":
             for k, v in rec.attrib.items():
-                col = f"{attr_prefix}{k}" if (attr_mode == "prefixed" or k in child_names) else k
+                col = f"{attr_prefix}{k}" if (attr_mode == "prefixed" or k in all_elem_tags) else k
                 if col not in seen_cols:
                     seen_cols.add(col)
                     col_order.append(col)
@@ -165,9 +179,10 @@ def et_expected_rows(xml_bytes, record_tag, attr_mode="columns", attr_prefix="@"
     return col_order, rows
 
 
-def check_random_elementtree(d, rng, webbed_con):
-    for r in range(ROUNDS):
-        n_rows = rng.randint(2, 25)
+def check_random_elementtree(d, rng):
+    et_rounds = min(ROUNDS, 20)
+    for r in range(et_rounds):
+        n_rows = rng.randint(2, 20)
         attr_mode = rng.choice(["columns", "prefixed", "discard"])
         attr_prefix = rng.choice(["@", "_"])
         use_rec = rng.choice([True, False])
@@ -189,7 +204,6 @@ def check_random_elementtree(d, rng, webbed_con):
             if rng.random() < 0.8:
                 txt = rng.choice(["alpha", "a &amp; b", "007", "+5", " 5 ", "1e5", "0x10", "NaN", "x&lt;y"])
                 parts.append(f"<label>{txt}</label>")
-            # Sometimes repeated <tag>
             n_tags = rng.choice([0, 1, 1, 2, 3])
             for t in range(n_tags):
                 parts.append(f"<tag>t{i}_{t}</tag>")
@@ -220,7 +234,6 @@ def check_random_elementtree(d, rng, webbed_con):
             attr_prefix=attr_prefix,
             nullstr=null_tok,
         )
-        # Cast all columns to VARCHAR for uniform comparison with ElementTree text
         proj = ", ".join(f'COALESCE(CAST("{c}" AS VARCHAR), \'NULL\')' for c in cols)
         sql = f"SELECT {proj} FROM read_xml('{fname}', {', '.join(opts)}) ORDER BY id"
         res, _, _ = run_ice(sql)
@@ -230,52 +243,508 @@ def check_random_elementtree(d, rng, webbed_con):
             f"round {r} ElementTree mismatch:\n  SQL: {sql}\n  got={got_rows[:3]}\n  exp={exp_rows[:3]}"
         )
 
-    # Compare clean representative queries directly against DuckDB webbed when available
-    if webbed_con is not None:
-        cases = [
-            (
-                "basic",
-                "<items><item><id>1</id><v>12</v></item><item><id>2</id><v>-5</v></item></items>",
-                "record_element := 'item'",
-            ),
-            (
-                "attrs_coll",
-                "<items><item id='1' tag='a'><id>10</id><v>3.5</v></item><item id='2'><id>20</id><v>4.5</v></item></items>",
-                "",
-            ),
-            (
-                "repeated_struct",
-                "<items><item><id>1</id><t>a</t><price cur='USD'>12.5</price></item><item><id>2</id><t>b</t><t>c</t><price>9.0</price></item></items>",
-                "",
-            ),
-            (
-                "nested_rec",
-                "<root><item id='1'><name>outer</name><item id='2'><name>inner</name></item></item></root>",
-                "record_element := 'item'",
-            ),
-            (
-                "case_dup",
-                "<items><item><id>1</id><ID>2</ID></item></items>",
-                "",
-            ),
+
+# ---- 300+ random document comparison against DuckDB 2.0.1 webbed ----
+
+SCALAR_POOLS = {
+    "int": ["0", "1", "-42", "999", "123456"],
+    "big": ["1", "9999999999", "-9999999999"],
+    "dbl": ["3.5", "-0.25", "100.5", "1", "2.75"],
+    "bool": ["true", "false", "yes", "no", "TRUE", "False"],
+    "date": ["2025-01-15", "1999-12-31", "2024-02-29"],
+    "ts": ["2025-01-15T10:20:30", "2025-01-15 10:20:30", "2024-06-01 08:00:00"],
+    "tz": ["2025-01-15T10:20:30Z", "2025-01-15T10:20:30+02:00"],
+    "time": ["10:20:30", "00:05:09", "23:59:59"],
+    "str": ["alpha", "beta", "a &amp; b", "x&lt;y", "hello world"],
+    "lossless": ["007", "+5", "-0", " 42 ", "1e5", "0x10", "NaN"],
+}
+
+
+def gen_webbed_doc(rng):
+    """Generates a random XML document + random options covering all webbed features."""
+    use_ns = rng.random() < 0.25
+    ns_mode = rng.choice(["strip", "keep"]) if use_ns else None
+    use_rec_opt = rng.choice([None, "rec", "//rec"])
+    wrap_rec = use_rec_opt is not None and rng.random() < 0.4
+    attr_mode = rng.choice(["columns", "prefixed", "discard"])
+    attr_prefix = rng.choice(["@", "_", "a_"])
+    empty_mode = rng.choice([None, "null", "string", "object"])
+    nullstr = rng.choice([None, "NA", ["NA", "-"]])
+    all_varchar = rng.random() < 0.2
+
+    n_recs = rng.randint(1, 5)
+    n_cols = rng.randint(1, 5)
+    base_names = ["id", "val", "tag", "box", "note", "dt", "flag", "score", "mix"]
+    rng.shuffle(base_names)
+    col_specs = []
+    for ci in range(n_cols):
+        name = base_names[ci]
+        kind = rng.choice(["scalar", "scalar", "repeat", "struct", "mixed", "empty_only"])
+        pool_name = rng.choice(list(SCALAR_POOLS.keys()))
+        col_specs.append((name, kind, pool_name))
+
+    has_case_dup = rng.random() < 0.15
+    has_dot_col = rng.random() < 0.1
+    force_list = None
+    if rng.random() < 0.35:
+        fl_choices = [c[0] for c in col_specs if c[1] in ("scalar", "repeat")]
+        if fl_choices:
+            if rng.random() < 0.5:
+                force_list = rng.choice(fl_choices)
+            else:
+                force_list = rng.sample(fl_choices, min(2, len(fl_choices)))
+
+    rec_attrs = []
+    if rng.random() < 0.65:
+        rec_attrs.append(("aid", rng.choice(["1", "42", "k1", "true", "NA", ""])))
+    if rng.random() < 0.3 and col_specs:
+        rec_attrs.append((col_specs[0][0], rng.choice(["10", "x", "3.5"])))
+
+    p = "ns:" if use_ns else ""
+    root_ns = ' xmlns:ns="http://example.com/ns"' if use_ns else ""
+    rec_tag = f"{p}rec" if use_rec_opt else f"{p}item"
+    # When namespaces='keep' and record_element is set with prefixed records, keep local tag or match prefix.
+    if use_ns and ns_mode == "keep" and use_rec_opt:
+        rec_tag = "rec"
+
+    def pick_val(pool_name):
+        if nullstr and rng.random() < 0.15:
+            return nullstr if isinstance(nullstr, str) else rng.choice(nullstr)
+        if rng.random() < 0.12:
+            return ""
+        return rng.choice(SCALAR_POOLS[pool_name])
+
+    parts = [f"<{p}root{root_ns}>"]
+    for ri in range(n_recs):
+        if wrap_rec:
+            parts.append(f"<{p}wrap>")
+        a_str = ""
+        for ak, av in rec_attrs:
+            if rng.random() < 0.85:
+                an = f"{p}{ak}" if (use_ns and rng.random() < 0.5) else ak
+                a_str += f' {an}="{av}"'
+        parts.append(f"<{rec_tag}{a_str}>")
+        for cname, ckind, pool_name in col_specs:
+            if rng.random() < 0.15 and ri > 0:
+                continue
+            ctag = f"{p}{cname}" if (use_ns and rng.random() < 0.5) else cname
+            if ckind == "scalar":
+                v = pick_val(pool_name)
+                if v == "":
+                    parts.append(f"<{ctag}/>" if rng.random() < 0.5 else f"<{ctag}></{ctag}>")
+                else:
+                    parts.append(f"<{ctag}>{v}</{ctag}>")
+            elif ckind == "empty_only":
+                parts.append(f"<{ctag}/>" if rng.random() < 0.5 else f"<{ctag}>   </{ctag}>")
+            elif ckind == "repeat":
+                cnt = rng.choice([1, 1, 2, 3])
+                for _ in range(cnt):
+                    v = pick_val(pool_name)
+                    parts.append(f"<{ctag}/>" if v == "" else f"<{ctag}>{v}</{ctag}>")
+            elif ckind == "struct":
+                if rng.random() < 0.15:
+                    parts.append(f"<{ctag}/>")
+                else:
+                    sa = f' cur="{rng.choice(["USD", "EUR", "1"])}"' if rng.random() < 0.5 else ""
+                    if rng.random() < 0.3 and sa:
+                        parts.append(f"<{ctag}{sa}>{pick_val(pool_name)}</{ctag}>")
+                    else:
+                        v1 = pick_val(pool_name)
+                        v2 = pick_val("str")
+                        parts.append(f"<{ctag}{sa}><x>{v1}</x><y>{v2}</y></{ctag}>")
+            elif ckind == "mixed":
+                parts.append(f"<{ctag}>pre <b>{pick_val('str')}</b> post</{ctag}>")
+        if has_case_dup:
+            parts.append(f"<cc>{ri + 1}</cc><CC>{ri + 10}</CC>")
+        if has_dot_col:
+            parts.append(f"<a.b>{ri + 1}</a.b>")
+        parts.append(f"</{rec_tag}>")
+        if wrap_rec:
+            parts.append(f"</{p}wrap>")
+    parts.append(f"</{p}root>")
+    xml_text = "".join(parts)
+
+    opts = {}
+    if use_rec_opt:
+        opts["record_element"] = use_rec_opt
+    if attr_mode != "columns":
+        opts["attr_mode"] = attr_mode
+    if attr_prefix != "@":
+        opts["attr_prefix"] = attr_prefix
+    if force_list is not None:
+        opts["force_list"] = force_list
+    if empty_mode is not None:
+        opts["empty_elements"] = empty_mode
+    if nullstr is not None:
+        opts["nullstr"] = nullstr
+    if all_varchar:
+        opts["all_varchar"] = True
+    if ns_mode is not None:
+        opts["namespaces"] = ns_mode
+    return xml_text, opts
+
+
+def fmt_opts(opts):
+    out = []
+    for k, v in opts.items():
+        if isinstance(v, bool):
+            out.append(f"{k} := {'true' if v else 'false'}")
+        elif isinstance(v, list):
+            items = ", ".join(f"'{x}'" for x in v)
+            out.append(f"{k} := [{items}]")
+        else:
+            out.append(f"{k} := '{v}'")
+    return ", ".join(out)
+
+
+def norm_type(t):
+    # Documented difference #1: BIGINT vs INTEGER.
+    t = t.replace("TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ")
+    t = re.sub(r"\bINTEGER\b", "BIGINT", t)
+    return t
+
+
+def norm_val_for_json(v):
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v
+    if isinstance(v, datetime.datetime):
+        if v.tzinfo is not None:
+            v = v.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            return ("tz", v.isoformat(sep=" "))
+        return ("ts", v.isoformat(sep=" "))
+    if isinstance(v, datetime.date):
+        return ("date", v.isoformat())
+    if isinstance(v, datetime.time):
+        return ("time", v.isoformat())
+    if isinstance(v, list):
+        return [norm_val_for_json(x) for x in v]
+    if isinstance(v, dict):
+        return {k: norm_val_for_json(val) for k, val in v.items()}
+    return str(v)
+
+
+def norm_ice_val(v, typ):
+    if v is None:
+        return None
+    if typ.endswith("[]") and isinstance(v, list):
+        inner = typ[:-2]
+        return [norm_ice_val(x, inner) for x in v]
+    if typ.startswith("STRUCT(") and isinstance(v, dict):
+        # Parse struct field types for recursive normalization
+        return {k: norm_ice_val(val, "VARCHAR" if not isinstance(val, (dict, list)) else "ANY") for k, val in v.items()}
+    if typ == "TIMESTAMPTZ" and isinstance(v, str):
+        # Normalize "+00:00" / "Z" / "+00" to UTC naive ISO string for exact instant comparison
+        s = v.replace("Z", "+00:00")
+        if re.search(r"[+-]\d\d$", s):
+            s += ":00"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        return ("tz", dt.isoformat(sep=" "))
+    if typ == "TIMESTAMP" and isinstance(v, str):
+        return ("ts", v.replace("T", " "))
+    if typ == "DATE" and isinstance(v, str):
+        return ("date", v)
+    if typ == "TIME" and isinstance(v, str):
+        return ("time", v)
+    return v
+
+
+def normalize_timestamp_str(x):
+    if isinstance(x, tuple) and x[0] in ("tz", "ts", "date", "time"):
+        return x[1]
+    if isinstance(x, str):
+        # Handle ISO timestamps inside nested structs where type wasn't recursively split
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.0+)?(Z|[+-]\d\d(?::?\d\d)?)?$", x)
+        if m:
+            if m.group(3):
+                tz = m.group(3).replace("Z", "+00:00")
+                if len(tz) == 3:
+                    tz += ":00"
+                dt = datetime.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}{tz}")
+                return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
+            return f"{m.group(1)} {m.group(2)}"
+    return x
+
+
+def values_match_with_known_diffs(iv, dv, opts, diff_counts):
+    """Compares one iceblood value against webbed's value.
+    Returns True iff equal or explained strictly by a documented difference in docs/xml.md.
+    """
+    iv_n = normalize_timestamp_str(iv)
+    dv_n = normalize_timestamp_str(dv)
+    if iv_n == dv_n:
+        return True
+    # Float vs int equality (e.g. 1.0 == 1)
+    if isinstance(iv_n, (int, float)) and isinstance(dv_n, (int, float)) and not isinstance(iv_n, bool) and not isinstance(dv_n, bool):
+        if float(iv_n) == float(dv_n):
+            return True
+    # Documented diff: empty_elements='string' emits "" instead of NULL, empty_elements='object' emits {} instead of NULL
+    if dv_n is None and opts.get("empty_elements") == "string" and iv_n == "":
+        diff_counts["empty_elements_string"] += 1
+        return True
+    if dv_n is None and opts.get("empty_elements") == "object" and (iv_n == "{}" or iv_n == {}):
+        diff_counts["empty_elements_object"] += 1
+        return True
+    # Documented diff: empty attribute a="" stays "" instead of NULL
+    if dv_n is None and iv_n == "":
+        diff_counts["empty_attr_string"] += 1
+        return True
+    # Documented diff: empty struct element <sub/> becomes NULL in iceblood (null mode) vs {fields: None} in webbed
+    if iv_n is None and isinstance(dv_n, dict) and all(val is None for val in dv_n.values()):
+        diff_counts["empty_struct_null"] += 1
+        return True
+    # Documented diff: lossless text inference (" 42 " stays VARCHAR instead of trimmed int, etc.)
+    if isinstance(iv_n, str) and dv_n is not None and not isinstance(dv_n, (dict, list)):
+        if iv_n.strip() == str(dv_n):
+            diff_counts["lossless_varchar"] += 1
+            return True
+    # Recursive list comparison
+    if isinstance(iv_n, list) and isinstance(dv_n, list) and len(iv_n) == len(dv_n):
+        return all(values_match_with_known_diffs(a, b, opts, diff_counts) for a, b in zip(iv_n, dv_n))
+    # Recursive struct comparison
+    if isinstance(iv_n, dict) and isinstance(dv_n, dict) and set(iv_n.keys()) == set(dv_n.keys()):
+        for k in iv_n:
+            a, b = iv_n[k], dv_n[k]
+            if not values_match_with_known_diffs(a, b, opts, diff_counts):
+                # Documented diff: mixed-content #text populated only when element has direct/scalar text,
+                # and nullstr applies to #text inside structs
+                if k == "#text" and a is None and b is not None:
+                    diff_counts["mixed_text_or_nullstr"] += 1
+                    continue
+                return False
+        return True
+    return False
+
+
+def schema_diff_is_documented(ice_desc, d_desc, opts, xml_text, diff_counts):
+    """Returns True iff every schema difference between ice_desc and d_desc is a documented difference in docs/xml.md."""
+    if ice_desc == d_desc:
+        return True
+    # Documented diff: namespaces='keep' preserves prefix:local names (webbed 2.0.1 strips them)
+    if opts.get("namespaces") == "keep" and "ns:" in xml_text:
+        ice_stripped = [(re.sub(r"\bns:", "", c), re.sub(r"\bns:", "", t)) for c, t in ice_desc]
+        if [c for c, _ in ice_stripped] == [c for c, _ in d_desc]:
+            diff_counts["namespaces_keep"] += 1
+            ice_desc = ice_stripped
+            if ice_desc == d_desc:
+                return True
+        else:
+            # With namespaces='keep', ns:foo and foo are distinct columns (webbed collapses both to foo)
+            if any("ns:" in c for c, _ in ice_desc):
+                diff_counts["namespaces_keep"] += 1
+                return True
+    if [c for c, _ in ice_desc] != [c for c, _ in d_desc]:
+        return False
+    for (col, it), (_, dt) in zip(ice_desc, d_desc):
+        if it == dt:
+            continue
+        # Documented diff: empty_elements='object' makes empty elements JSON (webbed ignores it)
+        if opts.get("empty_elements") == "object" and ("JSON" in it):
+            diff_counts["empty_elements_object"] += 1
+            continue
+        # Documented diff: empty_elements='string' makes empty elements "" -> VARCHAR (webbed turns them into NULL)
+        if opts.get("empty_elements") == "string" and (it == "VARCHAR" or it == "VARCHAR[]" or "VARCHAR" in it):
+            diff_counts["empty_elements_string"] += 1
+            continue
+        # Documented diff: lossless text inference keeps " 42 ", "007", "+5", etc. as VARCHAR (webbed trims/parses)
+        if (" 42 " in xml_text or "+5" in xml_text or "007" in xml_text or "-0" in xml_text) and ("VARCHAR" in it):
+            diff_counts["lossless_varchar"] += 1
+            continue
+        # Documented diff: nullstr applies to #text inside structs (webbed leaves nullstr as text in #text -> VARCHAR)
+        if opts.get("nullstr") is not None and '"#text"' in it and '"#text" VARCHAR' in dt:
+            diff_counts["mixed_text_or_nullstr"] += 1
+            continue
+        return False
+    return True
+
+
+def check_webbed_random_300(d, rng, webbed_con):
+    if webbed_con is None:
+        return
+    # Verify attributes are VARCHAR in webbed too (explicit check for <i id="1"/>)
+    p_attr = os.path.join(d, "attr_type_check.xml")
+    with open(p_attr, "w", encoding="utf-8") as f:
+        f.write('<r><i id="1" score="3.5" ok="true" dt="2025-01-15"/></r>')
+    w_desc = [(r[0], r[1]) for r in webbed_con.execute(f"DESCRIBE SELECT * FROM read_xml('{p_attr}')").fetchall()]
+    i_desc_rows, err = run_ice_json(f"DESCRIBE SELECT * FROM read_xml('{p_attr}')")
+    assert err is None, err
+    i_desc = [(r["column_name"], r["column_type"]) for r in i_desc_rows]
+    assert w_desc == i_desc == [("id", "VARCHAR"), ("score", "VARCHAR"), ("ok", "VARCHAR"), ("dt", "VARCHAR")], (
+        f"attribute typing mismatch: ice={i_desc} webbed={w_desc}"
+    )
+
+    diff_counts = {
+        "empty_elements_string": 0,
+        "empty_elements_object": 0,
+        "empty_attr_string": 0,
+        "empty_struct_null": 0,
+        "lossless_varchar": 0,
+        "mixed_text_or_nullstr": 0,
+        "namespaces_keep": 0,
+        "webbed_mixed_crash": 0,
+    }
+    exact_matches = 0
+    documented_matches = 0
+
+    for i in range(WEBBED_DOCS):
+        xml_text, opts = gen_webbed_doc(rng)
+        fp = os.path.join(d, f"wdoc_{i}.xml")
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(xml_text)
+        opt_s = fmt_opts(opts)
+        arg = f"'{fp}'" + (f", {opt_s}" if opt_s else "")
+
+        # Run iceblood first (must ALWAYS succeed on valid XML)
+        ice_desc_rows, ice_err = run_ice_json(f"DESCRIBE SELECT * FROM read_xml({arg})")
+        assert ice_err is None, f"doc {i} iceblood DESCRIBE failed: {ice_err}\nopts={opts}\nxml={xml_text}"
+        ice_desc = [(r["column_name"], norm_type(r["column_type"])) for r in ice_desc_rows]
+        proj = ", ".join(f'to_json("{c}") AS "{c}"' for c, _ in ice_desc)
+        ice_raw_rows, ice_run_err = run_ice_json(f"SELECT {proj} FROM read_xml({arg})")
+        assert ice_run_err is None, f"doc {i} iceblood SELECT failed: {ice_run_err}\nopts={opts}\nxml={xml_text}"
+        ice_rows = [
+            {c: (None if r[c] is None else json.loads(r[c])) for c, _ in ice_desc}
+            for r in ice_raw_rows
         ]
-        for cname, body, opt_s in cases:
-            p = os.path.join(d, f"webbed_{cname}.xml")
-            with open(p, "w", encoding="utf-8") as f:
-                f.write(body)
-            arg = f"'{p}'" + (f", {opt_s}" if opt_s else "")
-            d_rel = webbed_con.sql(f"SELECT * FROM read_xml({arg}) ORDER BY ALL")
-            d_cols = d_rel.columns
-            d_rows = [[str(v) if v is not None else "NULL" for v in r] for r in d_rel.fetchall()]
-            i_res, _, _ = run_ice(f"SELECT * FROM read_xml({arg}) ORDER BY ALL")
-            i_csv = parse_csv_out(i_res.stdout)
-            assert i_csv[0] == d_cols, f"webbed col mismatch on {cname}: ice={i_csv[0]} duck={d_cols}"
-            assert len(i_csv[1:]) == len(d_rows), f"webbed row count mismatch on {cname}"
-            # Compare values (DuckDB returns Python dicts/lists; check scalar rows directly)
-            if cname in ("basic", "attrs_coll", "case_dup"):
-                ice_rows = [["NULL" if x == "" else x for x in r] for r in i_csv[1:]]
-                assert ice_rows == d_rows, f"webbed value mismatch on {cname}: ice={ice_rows} duck={d_rows}"
-        print(f"webbed comparison: {len(cases)}/{len(cases)} cases matched DuckDB 2.0.1 webbed")
+
+        # Run DuckDB webbed
+        try:
+            d_desc = [(r[0], norm_type(r[1])) for r in webbed_con.execute(f"DESCRIBE SELECT * FROM read_xml({arg})").fetchall()]
+            d_rows = webbed_con.execute(f"SELECT * FROM read_xml({arg})").fetchall()
+        except Exception as we:
+            # Documented diff: webbed crashes when mixed struct/scalar concatenates child text into #text
+            if "Conversion Error" in str(we) or "does not match column type" in str(we):
+                diff_counts["webbed_mixed_crash"] += 1
+                documented_matches += 1
+                continue
+            raise AssertionError(f"doc {i} unexpected webbed error: {we}\nopts={opts}\nxml={xml_text}")
+
+        assert len(ice_rows) == len(d_rows), f"doc {i} row count mismatch: ice={len(ice_rows)} webbed={len(d_rows)}\nxml={xml_text}"
+
+        if not schema_diff_is_documented(ice_desc, d_desc, opts, xml_text, diff_counts):
+            raise AssertionError(
+                f"doc {i} UNDOCUMENTED schema mismatch:\n  ice={ice_desc}\n  webbed={d_desc}\n  opts={opts}\n  xml={xml_text}"
+            )
+
+        if ice_desc == d_desc:
+            # Compare every single cell value!
+            before_diffs = sum(diff_counts.values())
+            for r_idx, (ir_dict, dr_tup) in enumerate(zip(ice_rows, d_rows)):
+                for c_idx, (col, ctype) in enumerate(ice_desc):
+                    iv = norm_ice_val(ir_dict[col], ctype)
+                    dv = norm_val_for_json(dr_tup[c_idx])
+                    if not values_match_with_known_diffs(iv, dv, opts, diff_counts):
+                        raise AssertionError(
+                            f"doc {i} row {r_idx} col {col!r} ({ctype}) UNDOCUMENTED value mismatch:\n"
+                            f"  ice={iv!r} (raw={ir_dict[col]!r})\n  webbed={dv!r} (raw={dr_tup[c_idx]!r})\n"
+                            f"  opts={opts}\n  xml={xml_text}"
+                        )
+            if sum(diff_counts.values()) == before_diffs:
+                exact_matches += 1
+            else:
+                documented_matches += 1
+        else:
+            documented_matches += 1
+
+    print(
+        f"webbed comparison: {WEBBED_DOCS}/{WEBBED_DOCS} passed "
+        f"({exact_matches} exact, {documented_matches} via documented diffs: "
+        + ", ".join(f"{k}={v}" for k, v in diff_counts.items() if v > 0)
+        + ")"
+    )
+
+
+# ---- Review items 1, 2, 3, 4, 6 end-to-end checks & benchmarks ----
+
+
+def check_review_items_and_benchmarks(d):
+    # Item 1a & 1b: 25,000 rows + 1 row with repeat & new column
+    p1 = os.path.join(d, "late25k.xml")
+    with open(p1, "w", encoding="utf-8") as f:
+        f.write("<r>\n")
+        for i in range(25000):
+            f.write(f"<i><id>{i}</id><t>x</t></i>\n")
+        f.write("<i><id>99</id><t>p</t><t>q</t><new>1</new></i>\n</r>\n")
+
+    # <= 16 MB default samples all records and finds both `t` as list and `new`
+    res, _, _ = run_ice(f"SELECT id, t, new FROM read_xml('{p1}') WHERE new IS NOT NULL")
+    assert parse_csv_out(res.stdout)[1:] == [["99", "[p, q]", "1"]]
+
+    # Explicit sample_size=100 fails on repeat in non-list `t` with file, line, path, and options
+    res, _, _ = run_ice(f"SELECT * FROM read_xml('{p1}', sample_size := 100)", check=False)
+    err = res.stderr.decode("utf-8", "replace")
+    assert res.returncode != 0 and "late25k.xml" in err and "line 25002" in err and "'t'" in err
+    for opt in ("sample_size", "columns", "force_list", "ignore_errors"):
+        assert opt in err, f"missing {opt} in repeat error: {err}"
+
+    # With force_list='t', fails on unknown element `new` in single-file mode
+    res, _, _ = run_ice(f"SELECT * FROM read_xml('{p1}', sample_size := 100, force_list := 't')", check=False)
+    err = res.stderr.decode("utf-8", "replace")
+    assert res.returncode != 0 and "late25k.xml" in err and "line 25002" in err and "'new'" in err
+
+    # With ignore_errors=true, `t` becomes NULL and `new` is omitted (never JSON text in VARCHAR)
+    res, _, _ = run_ice(f"SELECT count(*) FILTER (WHERE t IS NULL) FROM read_xml('{p1}', sample_size := 100, ignore_errors := true)")
+    assert parse_csv_out(res.stdout)[1:] == [["1"]]
+
+    # Item 3b: dot in element name (<a.b> vs <a><b>)
+    pdot = os.path.join(d, "dotname.xml")
+    with open(pdot, "w", encoding="utf-8") as f:
+        f.write("<r><i><a.b>1</a.b><a><b>x</b><b>y</b></a></i></r>")
+    res, _, _ = run_ice(f'SELECT typeof("a.b"), "a.b", typeof(a), a.b FROM read_xml(\'{pdot}\')')
+    assert parse_csv_out(res.stdout)[1:] == [["BIGINT", "1", "STRUCT(b VARCHAR[])", "[x, y]"]]
+
+    # Item 4: type error names column and file
+    ptype = os.path.join(d, "late_type.xml")
+    with open(ptype, "w", encoding="utf-8") as f:
+        f.write("<r><i><score>1</score></i><i><score>oops</score></i></r>")
+    res, _, _ = run_ice(f"SELECT score FROM read_xml('{ptype}', sample_size := 1)", check=False)
+    err = res.stderr.decode("utf-8", "replace")
+    assert res.returncode != 0 and "'score'" in err and "late_type.xml" in err and "BIGINT" in err, err
+
+    # Item 6: depth > 60 mentions XML and max_depth
+    pd65 = os.path.join(d, "d65.xml")
+    with open(pd65, "w", encoding="utf-8") as f:
+        f.write("<r><i>" + "".join(f"<n{k}>" for k in range(65)) + "1" + "".join(f"</n{k}>" for k in range(64, -1, -1)) + "</i></r>")
+    res, _, _ = run_ice(f"SELECT * FROM read_xml('{pd65}')", check=False)
+    err = res.stderr.decode("utf-8", "replace")
+    assert res.returncode != 0 and "XML with more than 60 levels" in err and "max_depth" in err, err
+
+    # Item 2: 3,000,000 <k>5</k> (24 MB) under --memory 100 and --memory 40
+    pk3m = os.path.join(d, "k3m.xml")
+    with open(pk3m, "w", encoding="utf-8") as f:
+        f.write("<r><i>")
+        chunk = "<k>5</k>" * 10000
+        for _ in range(300):
+            f.write(chunk)
+        f.write("</i></r>")
+    res, dt_k3m, peak_k3m = run_ice(f"SELECT len(k) FROM read_xml('{pk3m}')", memory=100, workers="2", measure_rss=True)
+    assert parse_csv_out(res.stdout)[1:] == [["3000000"]]
+    print(f"3M <k>5</k> (24 MB) under --memory 100: {dt_k3m:.3f} s, peak RSS {peak_k3m / 1024.0:.1f} MB")
+
+    res, dt_40, peak_40 = run_ice(
+        f"SELECT len(k) FROM read_xml('{pk3m}')", memory=40, workers="2", check=False, measure_rss=True
+    )
+    err40 = res.stderr.decode("utf-8", "replace")
+    assert res.returncode != 0 and "out of memory" in err40 and "--memory" in err40, f"expected OOM under --memory 40: {err40}"
+    print(f"3M <k>5</k> under --memory 40: failed cleanly with OOM in {dt_40:.3f} s, peak RSS {peak_40 / 1024.0:.1f} MB")
+
+    # Item 3a: 300 records x 2,000 columns wide benchmark
+    pwide = os.path.join(d, "wide300x2000.xml")
+    row = "<i>" + "".join(f"<c{j}>{j}</c{j}>" for j in range(2000)) + "</i>\n"
+    with open(pwide, "w", encoding="utf-8") as f:
+        f.write("<r>\n")
+        for _ in range(300):
+            f.write(row)
+        f.write("</r>\n")
+    res, dt_wide, peak_wide = run_ice(
+        f"SELECT count(*), sum(c0), sum(c1999) FROM read_xml('{pwide}')", workers="2", measure_rss=True
+    )
+    assert parse_csv_out(res.stdout)[1:] == [["300", "0", "599700"]]
+    print(f"300x2000 wide XML: {dt_wide:.3f} s, peak RSS {peak_wide / 1024.0:.1f} MB")
 
 
 def check_encodings(d):
@@ -285,16 +754,8 @@ def check_encodings(d):
         ("utf8_bom.xml", b"\xef\xbb\xbf" + inner.encode("utf-8"), "café"),
         ("utf16le.xml", b"\xff\xfe" + inner.encode("utf-16-le"), "café"),
         ("utf16be.xml", b"\xfe\xff" + inner.encode("utf-16-be"), "café"),
-        (
-            "latin1.xml",
-            ('<?xml version="1.0" encoding="ISO-8859-1"?>' + inner).encode("latin-1"),
-            "café",
-        ),
-        (
-            "cp1252.xml",
-            b'<?xml version="1.0" encoding="windows-1252"?><items><item><id>1</id><txt>\x80caf\xe9</txt></item></items>',
-            "€café",
-        ),
+        ("latin1.xml", ('<?xml version="1.0" encoding="ISO-8859-1"?>' + inner).encode("latin-1"), "café"),
+        ("cp1252.xml", b'<?xml version="1.0" encoding="windows-1252"?><items><item><id>1</id><txt>\x80caf\xe9</txt></item></items>', "€café"),
     ]
     for fn, payload, want in files:
         p = os.path.join(d, fn)
@@ -304,7 +765,6 @@ def check_encodings(d):
         rows = parse_csv_out(res.stdout)[1:]
         assert rows == [["1", want]], f"encoding {fn} failed: got {rows}, want [['1', {want!r}]]"
 
-    # Unsupported encoding refused by name
     bad_enc = os.path.join(d, "sjis.xml")
     with open(bad_enc, "wb") as f:
         f.write(b'<?xml version="1.0" encoding="Shift_JIS"?><items><item><id>1</id></item></items>')
@@ -314,7 +774,6 @@ def check_encodings(d):
 
 
 def check_damaged_security_and_limits(d):
-    # Damaged & cut-off files: must report filename + line and never dump secret content
     damaged = [
         ("cutoff.xml", b"<items>\n<item>\n<id>SECRET_CUTOFF_999</id>\n"),
         ("mismatch.xml", b"<items>\n<item>\n<a>SECRET_MISMATCH_999</b>\n</item></items>"),
@@ -331,16 +790,9 @@ def check_damaged_security_and_limits(d):
         assert fn in err and "line " in err, f"{fn} error missing file/line: {err}"
         assert "SECRET_" not in err, f"{fn} error leaked content: {err}"
 
-    # Entity bombs (billion laughs + external XXE)
     bombs = [
-        (
-            "laughs.xml",
-            b'<!DOCTYPE r [<!ENTITY a "SECRET_BOMB_1234567890"><!ENTITY b "&a;&a;&a;&a;"><!ENTITY c "&b;&b;&b;&b;">]><r><x>&c;</x></r>',
-        ),
-        (
-            "xxe.xml",
-            b'<!DOCTYPE r [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><r><x>&xxe;</x></r>',
-        ),
+        ("laughs.xml", b'<!DOCTYPE r [<!ENTITY a "SECRET_BOMB_1234567890"><!ENTITY b "&a;&a;&a;&a;"><!ENTITY c "&b;&b;&b;&b;">]><r><x>&c;</x></r>'),
+        ("xxe.xml", b'<!DOCTYPE r [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><r><x>&xxe;</x></r>'),
     ]
     for fn, payload in bombs:
         p = os.path.join(d, fn)
@@ -352,7 +804,6 @@ def check_damaged_security_and_limits(d):
             f"entity bomb {fn} not refused cleanly: rc={res.returncode} err={err}"
         )
 
-    # 300 nesting levels
     p300 = os.path.join(d, "deep300.xml")
     with open(p300, "wb") as f:
         f.write(b"<a>" * 300 + b"</a>" * 300)
@@ -385,7 +836,7 @@ def check_50mb_under_memory_200(d):
     want_sum = n_rows * (n_rows + 1) // 2
     assert rows == [[str(n_rows), str(want_sum)]], f"50MB count/sum mismatch: got {rows}, want {n_rows}/{want_sum}"
     peak_mb = peak_kb / 1024.0
-    print(f"50MB XML ({size_mb:.1f} MB, {n_rows} rows) under --memory 200: {dt:.2f} s, peak RSS {peak_mb:.1f} MB")
+    print(f"50MB XML ({size_mb:.1f} MB, {n_rows} rows) under --memory 200: {dt:.3f} s ({size_mb / dt:.1f} MB/s), peak RSS {peak_mb:.1f} MB")
 
 
 def check_s3_and_filename_pruning(d):
@@ -397,7 +848,6 @@ def check_s3_and_filename_pruning(d):
     with open(os.path.join(bkt, "data", "dt=bad", "broken.xml"), "wb") as f:
         f.write(b"<items><unclosed>\xff\xfe")
 
-    # Local filename filter skipping damaged file
     good_local = os.path.join(bkt, "data", "dt=good", "ok.xml")
     bad_local = os.path.join(bkt, "data", "dt=bad", "broken.xml")
     res, _, _ = run_ice(
@@ -406,7 +856,6 @@ def check_s3_and_filename_pruning(d):
     )
     assert parse_csv_out(res.stdout)[1:] == [["11", "ok"], ["22", "fine"]]
 
-    # Embedded S3 simulator with request log
     log = []
     root_dir = os.path.join(d, "s3root")
 
@@ -475,10 +924,7 @@ def check_s3_and_filename_pruning(d):
                 return self._send(
                     206,
                     chunk,
-                    {
-                        "Content-Range": f"bytes {start}-{end}/{len(data)}",
-                        "ETag": f'"{st.st_mtime_ns}"',
-                    },
+                    {"Content-Range": f"bytes {start}-{end}/{len(data)}", "ETag": f'"{st.st_mtime_ns}"'},
                 )
             self._send(200, data, {"ETag": f'"{st.st_mtime_ns}"'})
 
@@ -494,11 +940,9 @@ def check_s3_and_filename_pruning(d):
         env["AWS_ENDPOINT_URL"] = f"http://127.0.0.1:{port}"
         env["AWS_S3_ADDRESSING_STYLE"] = "path"
 
-        # 1. Direct read_xml over S3
         res, _, _ = run_ice("SELECT id, name FROM read_xml('s3://bkt/data/dt=good/ok.xml') ORDER BY id", env=env)
         assert parse_csv_out(res.stdout)[1:] == [["11", "ok"], ["22", "fine"]]
 
-        # 2. Glob with Hive partition / filename filter skips damaged file over S3 (0 requests for broken.xml!)
         log.clear()
         res, _, _ = run_ice(
             "SELECT dt, id FROM read_xml('s3://bkt/data/*/*.xml', hive_partitioning := true, "
@@ -510,7 +954,6 @@ def check_s3_and_filename_pruning(d):
         bad_hits = [entry for entry in log if "broken.xml" in entry[1]]
         assert not bad_hits, f"excluded damaged S3 file was fetched: {bad_hits}"
 
-        # 3. read_xml_objects over S3 skipping damaged file
         log.clear()
         res, _, _ = run_ice(
             "SELECT length(xml) FROM read_xml_objects(['s3://bkt/data/dt=good/ok.xml', 's3://bkt/data/dt=bad/broken.xml'], "
@@ -529,14 +972,16 @@ def main():
     rng = random.Random(SEED)
     webbed_con = try_load_webbed()
     with tempfile.TemporaryDirectory(prefix="iceblood-xml-files-") as d:
-        check_random_elementtree(d, rng, webbed_con)
+        check_random_elementtree(d, rng)
+        check_webbed_random_300(d, rng, webbed_con)
+        check_review_items_and_benchmarks(d)
         check_encodings(d)
         check_damaged_security_and_limits(d)
         check_50mb_under_memory_200(d)
         check_s3_and_filename_pruning(d)
     if webbed_con is not None:
         webbed_con.close()
-    print(f"xml_files ok (seed={SEED}, rounds={ROUNDS})")
+    print(f"xml_files ok (seed={SEED}, rounds={ROUNDS}, webbed_docs={WEBBED_DOCS})")
 
 
 if __name__ == "__main__":

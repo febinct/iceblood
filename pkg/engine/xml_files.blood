@@ -89,7 +89,7 @@ priv fn set_xml_option(mut o: JsonOptions, mut xp: scan.XmlPack, mut b: Binder, 
     if key == "force_list" {
         if xp.objects { fail at_error(at, "$name has no option $key. It has $XML_OBJECTS_OPTIONS") }
         let items: Vec<str> = option_text_or_list(mut b, e, key, name, at)?
-        for item in items { xp.force_list.push("*$item") }
+        for item in items { xp.force_list.push("\0$item") }
         return
     }
     if key == "nullstr" {
@@ -155,6 +155,7 @@ priv fn set_xml_option(mut o: JsonOptions, mut xp: scan.XmlPack, mut b: Binder, 
         }
         "sample_size" => {
             o.rows = option_count(x, key, name, at)?
+            o.explicit_sample_size = true
             if o.rows == 0 { fail at_error(at, "sample_size of $name is positive, or -1 for all rows") }
         }
         "maximum_sample_files" | "sample_files" => {
@@ -185,38 +186,92 @@ priv fn xml_compression(f: scan.PlainFile, said: Option<scan.Packing>) -> scan.P
     packing_named(f, said)?
 }
 
-/// Populates `force_list` and `force_struct` from user-declared SQL column types when skipping sniffing.
+/// Populates `force_list`, `force_struct`, `nested_known`, and `allow_any` from user-declared SQL column types.
 priv fn xml_hints_from_columns(columns: Vec<(str, str)>, mut xp: scan.XmlPack) fails { exec.Error } {
     xp.column_order = [c.0.clone() for c in columns]
+    let list_seen: Map<str, bool> = Map.new()
+    for f in xp.force_list { list_seen.insert(f.clone(), true) }
+    let struct_seen: Map<str, bool> = Map.new()
+    for f in xp.force_struct { struct_seen.insert(f.clone(), true) }
+    let nested_seen: Map<str, bool> = Map.new()
+    let any_seen: Map<str, bool> = Map.new()
     for (cname, typ_str) in columns {
         let t: sql.TypeName = type_of_text(typ_str)?
-        collect_type_hints(cname, t, mut xp)
+        collect_type_hints(cname, t, 0, mut xp, mut list_seen, mut struct_seen, mut nested_seen, mut any_seen)
     }
 }
 
-priv fn collect_type_hints(path: str, t: sql.TypeName, mut xp: scan.XmlPack) {
+priv fn collect_type_hints(
+    path: str,
+    t: sql.TypeName,
+    depth: u64,
+    mut xp: scan.XmlPack,
+    mut list_seen: Map<str, bool>,
+    mut struct_seen: Map<str, bool>,
+    mut nested_seen: Map<str, bool>,
+    mut any_seen: Map<str, bool>,
+) {
+    if depth > 0 && nested_seen.lookup(path) is .None {
+        nested_seen.insert(path.clone(), true)
+        xp.nested_known.push(path.clone())
+    }
     if t.lists > 0 {
-        if !xp.force_list.contains(path) { xp.force_list.push(path.clone()) }
+        if list_seen.lookup(path) is .None {
+            list_seen.insert(path.clone(), true)
+            xp.force_list.push(path.clone())
+        }
     }
     let low: str = std.text.lower(t.name)
+    if low == "json" || low == "map" {
+        if any_seen.lookup(path) is .None {
+            any_seen.insert(path.clone(), true)
+            xp.allow_any.push(path.clone())
+        }
+        return
+    }
     if low == "struct" || low == "row" {
-        if !xp.force_struct.contains(path) { xp.force_struct.push(path.clone()) }
+        if struct_seen.lookup(path) is .None {
+            struct_seen.insert(path.clone(), true)
+            xp.force_struct.push(path.clone())
+        }
         for (fname, ftyp) in t.inside {
-            collect_type_hints("$path.$fname", ftyp, mut xp)
+            collect_type_hints("$path\0$fname", ftyp, depth + 1, mut xp, mut list_seen, mut struct_seen, mut nested_seen, mut any_seen)
         }
     }
 }
 
-/// Result of sniffing sampled XML files.
-priv struct XmlLooked {
-    priv looked: Looked = Looked {},
-    priv pack: scan.XmlPack = scan.XmlPack {},
-    priv attr_only: Vec<str> = [],
-    priv records: u64 = 0,
+/// Collects `\0`-joined paths inferred as `"JSON"` or `"MAP"` in `t` into `xp.allow_any`.
+priv fn collect_guess_any_paths(t: Guess, path: str, mut xp: scan.XmlPack, mut any_seen: Map<str, bool>) {
+    if t.name is "JSON" | "MAP" {
+        if path.len() > 0 && any_seen.lookup(path) is .None {
+            any_seen.insert(path.clone(), true)
+            xp.allow_any.push(path.clone())
+        }
+        return
+    }
+    if t.name == "LIST" && t.inner.len() > 0 {
+        collect_guess_any_paths(t.inner[0], path, mut xp, mut any_seen)
+        return
+    }
+    if t.name == "STRUCT" {
+        for i in 0..t.keys.len() {
+            let child: str = if path.len() == 0 { t.keys[i].clone() } else { "$path\0${t.keys[i]}" }
+            collect_guess_any_paths(t.inner[i], child, mut xp, mut any_seen)
+        }
+    }
 }
 
-/// Sniffs up to `most` XML files in parallel: first discovering structure (column order, repeated
-/// elements, struct elements, attribute-only paths), then sampling canonical JSON lines for type inference.
+/// Result of single-pass XML sniffing.
+priv struct XmlLooked {
+    priv guess: Option<Guess> = .None,
+    priv pack: scan.XmlPack = scan.XmlPack {},
+    priv records: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+/// Sniffs up to `most` XML files in parallel in a single pass, discovering structure (column order,
+/// repeated elements, struct elements, nested fields, attribute-only paths) and inferring column types
+/// directly from XML text without a second JSON conversion pass.
 priv fn look_into_xml(files: Vec<scan.PlainFile>, most: u64, o: JsonOptions, base: scan.XmlPack, pool: objstore.Pool, mem_limit: u64) -> XmlLooked
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
@@ -225,18 +280,28 @@ priv fn look_into_xml(files: Vec<scan.PlainFile>, most: u64, o: JsonOptions, bas
     let workers: u64 = std.num.min(pool.workers(), n)
     if workers == 0 { return XmlLooked { pack: base.clone() } }
 
-    // Phase 1: structural sniff per file in parallel.
     let sniff_parts: Vec<Result<Vec<scan.XmlSniff>, scan.ScanError>> = std.tasks.run_workers<Result<Vec<scan.XmlSniff>, scan.ScanError>>(workers, |k: u64| -> Result<Vec<scan.XmlSniff>, scan.ScanError> {
         try sniff_xml_share(files, n, k, workers, o, base, pool, eff_mem)
     })
     let merged: scan.XmlPack = base.clone()
-    let col_seen: Map<str, bool> = Map.new()
     let rep_seen: Map<str, bool> = Map.new()
+    let wild_list: Map<str, bool> = Map.new()
+    for f in base.force_list {
+        rep_seen.insert(f.clone(), true)
+        if f.len() > 0 && f.byte(0) == 0 { wild_list.insert(f[1..].clone(), true) }
+    }
     let struct_seen: Map<str, bool> = Map.new()
+    for f in base.force_struct { struct_seen.insert(f.clone(), true) }
+    let scalar_seen: Map<str, bool> = Map.new()
     let attr_seen: Map<str, bool> = Map.new()
     let elem_seen: Map<str, bool> = Map.new()
     let all_attrs: Vec<str> = []
+    let col_events: Vec<(str, bool)> = []
+    let nested_events: Vec<(str, str, bool)> = []
+    let fit_map: Map<str, scan.XmlTypeFit> = Map.new()
+    let temp_map: Map<str, Vec<str>> = Map.new()
     let total_records: u64 = 0
+    let total_bytes: u64 = 0
     let any_matched_root: bool = false
     let first_root: str = ""
 
@@ -244,25 +309,25 @@ priv fn look_into_xml(files: Vec<scan.PlainFile>, most: u64, o: JsonOptions, bas
         .Ok(sniffs) => {
             for s in move sniffs {
                 total_records += s.records
+                total_bytes += s.sample_bytes
                 if s.matched_root { any_matched_root = true }
                 if first_root.len() == 0 && s.root_seen.len() > 0 { first_root = s.root_seen.clone() }
-                for c in s.column_order {
-                    if col_seen.lookup(c) is .None {
-                        col_seen.insert(c.clone(), true)
-                        merged.column_order.push(c.clone())
-                    }
-                }
+                for ev in s.col_events { col_events.push(ev.clone()) }
+                for nev in s.nested_events { nested_events.push(nev.clone()) }
                 for p in s.repeated {
                     if rep_seen.lookup(p) is .None {
                         rep_seen.insert(p.clone(), true)
-                        if !merged.force_list.contains(p) { merged.force_list.push(p.clone()) }
+                        merged.force_list.push(p.clone())
                     }
                 }
                 for p in s.structs {
                     if struct_seen.lookup(p) is .None {
                         struct_seen.insert(p.clone(), true)
-                        if !merged.force_struct.contains(p) { merged.force_struct.push(p.clone()) }
+                        merged.force_struct.push(p.clone())
                     }
+                }
+                for p in s.scalar_text_paths {
+                    if scalar_seen.lookup(p) is .None { scalar_seen.insert(p.clone(), true) }
                 }
                 for p in s.attr_paths {
                     if attr_seen.lookup(p) is .None {
@@ -273,10 +338,125 @@ priv fn look_into_xml(files: Vec<scan.PlainFile>, most: u64, o: JsonOptions, bas
                 for p in s.elem_paths {
                     if elem_seen.lookup(p) is .None { elem_seen.insert(p.clone(), true) }
                 }
+                for (pkey, f) in s.fits {
+                    let next_f: scan.XmlTypeFit = if fit_map.lookup(pkey) is .Some(prev) {
+                        scan.merge_xml_type_fit(prev, f)
+                    } else {
+                        f
+                    }
+                    fit_map.insert(pkey.clone(), next_f)
+                }
+                for (pkey, vals) in move s.other_temporal {
+                    if temp_map.lookup(pkey) is .Some(prev) {
+                        let combined: Vec<str> = prev.clone()
+                        combined.append_cloned(vals)
+                        temp_map.insert(pkey.clone(), move combined)
+                    } else {
+                        temp_map.insert(pkey.clone(), move vals)
+                    }
+                }
             }
         }
         .Err(e) => fail file_error(e),
     } }
+
+    // Determine table-wide attribute/element collisions so colliding attributes always use `attr_prefix`
+    // in every row (even rows where the sibling child element is absent).
+    let collide_seen: Map<str, bool> = Map.new()
+    for p in all_attrs {
+        if elem_seen.lookup(p) is .Some(_) && collide_seen.lookup(p) is .None {
+            collide_seen.insert(p.clone(), true)
+            merged.colliding_attrs.push(p.clone())
+        }
+    }
+
+    // Build final `column_order` and `attr_only` using resolved attribute keys.
+    let col_seen: Map<str, bool> = Map.new()
+    let attr_only: Map<str, bool> = Map.new()
+    for (plain_name, is_attr) in col_events {
+        let key: str = if is_attr {
+            let collides: bool = collide_seen.lookup(plain_name) is .Some(_)
+            if base.attr_mode == .Prefixed || collides { "${base.attr_prefix}$plain_name" } else { plain_name.clone() }
+        } else {
+            plain_name.clone()
+        }
+        if key.len() == 0 { continue }
+        if is_attr && elem_seen.lookup(key) is .None { attr_only.insert(key.clone(), true) }
+        if col_seen.lookup(key) is .None {
+            col_seen.insert(key.clone(), true)
+            merged.column_order.push(move key)
+        }
+    }
+
+    // Build final `nested_known` and per-struct child lists ordered `#text` first, then attributes, then elements (matching webbed).
+    let nested_seen: Map<str, bool> = Map.new()
+    let nested_text: Map<str, bool> = Map.new()
+    let nested_attrs_of: Map<str, Vec<str>> = Map.new()
+    let nested_elems_of: Map<str, Vec<str>> = Map.new()
+    for (parent_p, plain_name, is_attr) in nested_events {
+        let raw_path: str = "$parent_p\0$plain_name"
+        let key: str = if is_attr {
+            let collides: bool = collide_seen.lookup(raw_path) is .Some(_)
+            if collides { "${base.attr_prefix}$plain_name" } else { plain_name.clone() }
+        } else {
+            plain_name.clone()
+        }
+        if key.len() == 0 { continue }
+        let full_path: str = "$parent_p\0$key"
+        if is_attr && elem_seen.lookup(full_path) is .None { attr_only.insert(full_path.clone(), true) }
+        if nested_seen.lookup(full_path) is .Some(_) { continue }
+        nested_seen.insert(full_path.clone(), true)
+        merged.nested_known.push(move full_path)
+        if !is_attr && key == "#text" {
+            nested_text.insert(parent_p.clone(), true)
+        } else if is_attr {
+            if nested_attrs_of.lookup(parent_p) is .Some(prev) {
+                let next_v: Vec<str> = prev.clone()
+                next_v.push(move key)
+                nested_attrs_of.insert(parent_p.clone(), move next_v)
+            } else {
+                nested_attrs_of.insert(parent_p.clone(), [move key])
+            }
+        } else {
+            if nested_elems_of.lookup(parent_p) is .Some(prev) {
+                let next_v: Vec<str> = prev.clone()
+                next_v.push(move key)
+                nested_elems_of.insert(parent_p.clone(), move next_v)
+            } else {
+                nested_elems_of.insert(parent_p.clone(), [move key])
+            }
+        }
+    }
+
+    // If a child element was scalar text in some sampled records and a struct in others,
+    // allow `#text` inside that struct and fold its scalar text fit into `<path>\0#text`.
+    for p in merged.force_struct {
+        if scalar_seen.lookup(p) is .Some(_) {
+            let tpath: str = "$p\0#text"
+            if nested_seen.lookup(tpath) is .None {
+                nested_seen.insert(tpath.clone(), true)
+                merged.nested_known.push(tpath.clone())
+                nested_text.insert(p.clone(), true)
+            }
+            if fit_map.lookup(p) is .Some(sf) {
+                let next_f: scan.XmlTypeFit = if fit_map.lookup(tpath) is .Some(tf) {
+                    scan.merge_xml_type_fit(tf, sf)
+                } else {
+                    sf
+                }
+                fit_map.insert(tpath.clone(), next_f)
+            }
+            if temp_map.lookup(p) is .Some(sv) {
+                if temp_map.lookup(tpath) is .Some(tv) {
+                    let combined: Vec<str> = tv.clone()
+                    combined.append_cloned(sv)
+                    temp_map.insert(tpath.clone(), move combined)
+                } else {
+                    temp_map.insert(tpath.clone(), sv.clone())
+                }
+            }
+        }
+    }
 
     if base.root_element.len() > 0 && !any_matched_root && !o.lax {
         fail wrong("root_element '${base.root_element}' matched no element")
@@ -285,13 +465,23 @@ priv fn look_into_xml(files: Vec<scan.PlainFile>, most: u64, o: JsonOptions, bas
         let root_note: str = if first_root.len() > 0 { " (root element is <$first_root>)" } else { "" }
         fail wrong("read_xml: record_element '${base.record_element}' matched no element$root_note. Pass allow_empty = true or columns to read a file with no matching records")
     }
-
-    let attr_only: Vec<str> = [p.clone() for p in all_attrs if elem_seen.lookup(p) is .None]
-    if total_records == 0 {
-        return XmlLooked { pack: move merged, attr_only: move attr_only, records: 0 }
+    if total_records == 0 || merged.column_order.len() == 0 {
+        return XmlLooked { pack: move merged, records: total_records, bytes: total_bytes }
     }
 
-    // Phase 2: emit canonical JSON lines for the sampled records and infer types with json_shape.
+    let children_of: Map<str, Vec<str>> = Map.new()
+    for p in merged.force_struct {
+        let kids: Vec<str> = []
+        if nested_text.lookup(p) is .Some(_) { kids.push("#text") }
+        if nested_attrs_of.lookup(p) is .Some(as_list) {
+            for a in as_list { kids.push(a.clone()) }
+        }
+        if nested_elems_of.lookup(p) is .Some(es_list) {
+            for e in es_list { kids.push(e.clone()) }
+        }
+        if kids.len() > 0 { children_of.insert(p.clone(), move kids) }
+    }
+
     let g: Guessing = o.guess.clone()
     g.xml_mode = true
     g.xml_scalars = !merged.all_varchar
@@ -299,23 +489,108 @@ priv fn look_into_xml(files: Vec<scan.PlainFile>, most: u64, o: JsonOptions, bas
     g.xml_attr_only = attr_only.clone()
     g.many = .None
     g.rare = 0.0
-    let o_sample: JsonOptions = o.clone()
-    o_sample.guess = move g
 
-    let parts: Vec<Result<Looked, scan.ScanError>> = std.tasks.run_workers<Result<Looked, scan.ScanError>>(workers, |k: u64| -> Result<Looked, scan.ScanError> {
-        try sample_xml_share(files, n, k, workers, o_sample, merged, pool, eff_mem)
-    })
-    let out = Looked {}
-    for r in move parts { match move r {
-        .Ok(l) => {
-            join_samples(mut out.shape, l.shape, o_sample.guess)
-            out.layouts.append_copy(l.layouts)
-            out.rows += l.rows
-            out.bytes += l.bytes
+    let root_guess = Guess { name: "STRUCT", keys: merged.column_order.clone() }
+    for col in merged.column_order {
+        root_guess.inner.push(build_xml_guess(col, col, 1, merged, rep_seen, wild_list, struct_seen, attr_only, children_of, fit_map, temp_map, g)?)
+    }
+    XmlLooked { guess: .Some(move root_guess), pack: move merged, records: total_records, bytes: total_bytes }
+}
+
+priv fn build_xml_guess(
+    path: str,
+    name: str,
+    depth: u64,
+    pack: scan.XmlPack,
+    rep_seen: Map<str, bool>,
+    wild_list: Map<str, bool>,
+    struct_seen: Map<str, bool>,
+    attr_only: Map<str, bool>,
+    children_of: Map<str, Vec<str>>,
+    fit_map: Map<str, scan.XmlTypeFit>,
+    temp_map: Map<str, Vec<str>>,
+    g: Guessing,
+) -> Guess fails { exec.Error } {
+    let is_list: bool = rep_seen.lookup(path) is .Some(_) || wild_list.lookup(name) is .Some(_)
+    let is_struct: bool = struct_seen.lookup(path) is .Some(_)
+    let inner_depth: u64 = if is_list { depth + 1 } else { depth }
+    if is_list && depth > MOST_NESTED {
+        fail unsupported("XML with more than $MOST_NESTED levels, unless max_depth stops before that,")
+    }
+    let inner: Guess = if is_struct {
+        if inner_depth > MOST_NESTED {
+            fail unsupported("XML with more than $MOST_NESTED levels, unless max_depth stops before that,")
         }
-        .Err(e) => fail file_error(e),
-    } }
-    XmlLooked { looked: move out, pack: move merged, attr_only: move attr_only, records: total_records }
+        let kids: Vec<str> = children_of.lookup(path) ?? []
+        if kids.len() == 0 {
+            plain_guess("JSON")
+        } else {
+            let st = Guess { name: "STRUCT", keys: kids.clone() }
+            for k in kids {
+                st.inner.push(build_xml_guess("$path\0$k", k, inner_depth + 1, pack, rep_seen, wild_list, struct_seen, attr_only, children_of, fit_map, temp_map, g)?)
+            }
+            move st
+        }
+    } else {
+        resolve_xml_leaf_guess(path, pack, attr_only, fit_map, temp_map, g)
+    }
+    if is_list { Guess { name: "LIST", inner: [move inner] } } else { inner }
+}
+
+priv fn resolve_xml_leaf_guess(
+    path: str,
+    pack: scan.XmlPack,
+    attr_only: Map<str, bool>,
+    fit_map: Map<str, scan.XmlTypeFit>,
+    temp_map: Map<str, Vec<str>>,
+    g: Guessing,
+) -> Guess {
+    let .Some(f) = fit_map.lookup(path) else { return plain_guess("VARCHAR") }
+    if pack.all_varchar && !f.saw_empty_obj { return plain_guess("VARCHAR") }
+    if f.saw_empty_obj { return plain_guess("JSON") }
+    if f.non_nulls == 0 { return plain_guess("VARCHAR") }
+    if attr_only.lookup(path) is .Some(_) { return plain_guess("VARCHAR") }
+    if f.fit_bool { return plain_guess("BOOLEAN") }
+    if f.fit_whole { return plain_guess("BIGINT") }
+    if f.fit_double { return plain_guess("DOUBLE") }
+    if !f.maybe_temporal { return plain_guess("VARCHAR") }
+    // Fast path for pure ISO dates, timestamps, timestamptzs, or times.
+    if !f.saw_other_temporal {
+        let kinds: u64 = (if f.saw_iso_date { 1 } else { 0 }) + (if f.saw_iso_ts { 1 } else { 0 }) + (if f.saw_iso_tz { 1 } else { 0 }) + (if f.saw_plain_time { 1 } else { 0 })
+        if kinds == 0 { return plain_guess("VARCHAR") }
+        if kinds == 1 {
+            if f.saw_iso_date {
+                let bits: u64 = having("2025-01-15", g.dates, std.u64.MAX)
+                return Guess { name: "DATE", forms: forms_left(g.dates, bits) }
+            }
+            if f.saw_iso_tz { return plain_guess("TIMESTAMPTZ") }
+            if f.saw_iso_ts {
+                let bits: u64 = having("2025-01-15 10:20:30", g.times, std.u64.MAX) | having("2025-01-15T10:20:30", g.times, std.u64.MAX) | having("2025-01-15 10:20:30.123456", g.times, std.u64.MAX)
+                return Guess { name: "TIMESTAMP", forms: forms_left(g.times, bits) }
+            }
+            return plain_guess("TIME")
+        }
+    }
+    // General path: validate non-ISO or mixed temporal values via `Fits.take`.
+    let fits = Fits {}
+    fits.xml_bool = false
+    fits.xml_whole = false
+    fits.xml_double = false
+    if f.saw_iso_date { fits_take(mut fits, "2025-01-15", g) }
+    if f.saw_iso_ts { fits_take(mut fits, "2025-01-15 10:20:30", g) }
+    if f.saw_iso_tz { fits_take(mut fits, "2025-01-15T10:20:30Z", g) }
+    if f.saw_plain_time { fits_take(mut fits, "10:20:30", g) }
+    if temp_map.lookup(path) is .Some(samples) {
+        for s in samples {
+            fits_take(mut fits, s, g)
+            if fits_is_done(fits, g) { return plain_guess("VARCHAR") }
+        }
+    }
+    let name: str = fits_typ(fits, g)
+    Guess {
+        name: name.clone(),
+        forms: if name == "DATE" { forms_left(g.dates, fits.dates) } else if name == "TIMESTAMP" { forms_left(g.times, fits.times) } else { "" },
+    }
 }
 
 priv fn sniff_xml_share(files: Vec<scan.PlainFile>, n: u64, k: u64, workers: u64, o: JsonOptions, base: scan.XmlPack, pool: objstore.Pool, mem_limit: u64) -> Vec<scan.XmlSniff>
@@ -326,28 +601,8 @@ priv fn sniff_xml_share(files: Vec<scan.PlainFile>, n: u64, k: u64, workers: u64
         let f: view scan.PlainFile = files[i]
         let xp: scan.XmlPack = base.clone()
         xp.compression = xml_compression(f, o.packing)?
-        let raw: Vec<u8> = scan.read_head(k, f, std.u64.MAX, pool)?
-        out.push(scan.sniff_xml_bytes(f.url, raw, xp, o.lax, o.rows, mem_limit, .Some(pool.halted()))?)
+        let sample: scan.XmlSample = if o.explicit_sample_size { .Explicit(o.rows) } else { .Default(o.rows) }
+        out.push(scan.sniff_xml_file(k, f, xp, o.lax, sample, pool, mem_limit)?)
     }
     out
-}
-
-priv fn sample_xml_share(files: Vec<scan.PlainFile>, n: u64, k: u64, workers: u64, o: JsonOptions, merged: scan.XmlPack, pool: objstore.Pool, mem_limit: u64) -> Looked
-    needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } requires workers > 0
-{
-    let l = Looked {}
-    for i in n * k / workers..n * (k + 1) / workers {
-        let f: view scan.PlainFile = files[i]
-        let xp: scan.XmlPack = merged.clone()
-        xp.compression = xml_compression(f, o.packing)?
-        let raw: Vec<u8> = scan.read_head(k, f, std.u64.MAX, pool)?
-        let b: Vec<u8> = scan.unpack_xml(f.url, raw, xp, o.lax, mem_limit, .Some(pool.halted()), o.rows)?
-        let shape = Sampled {}
-        let (rows, end): (u64, Option<u64>) = look_at(f.url, b, true, .Lines, o, mut shape)?
-        l.layouts.push((i, .Lines))
-        join_samples(mut l.shape, shape, o.guess)
-        l.rows += rows
-        l.bytes += end ?? b.len()
-    }
-    l
 }

@@ -215,6 +215,9 @@ priv struct JsonRows {
     priv sought: Vec<Sought>,
     /// First the keys of `sought`, and then others that rows have. `strict` if these are all that they may have.
     priv keys: Vec<Vec<u8>>,
+    /// Open-addressing index over `keys` when `!any_case && keys.len() > 8` (empty otherwise).
+    priv key_slots: Vec<u32> = [],
+    priv key_hashes: Vec<u64> = [],
     priv strict: bool,
     /// Which of `sought` is all of the row.
     priv row: Option<u64>,
@@ -231,18 +234,46 @@ priv struct JsonRows {
 }
 
 priv const NOWHERE: u64 = std.u64.MAX
+priv const NO_KEY_SLOT: u32 = 0xffff_ffff
 
 /// Of keys that nothing is asked of, only so many are remembered.
 priv const MOST_KEYS: u64 = 100
 
+@overflow(wrap)
+priv fn hash_json_key(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for c in b { h = (h ^ c.to_u64()) * 0x100000001b3 }
+    h
+}
+
+priv fn build_key_index(keys: Vec<Vec<u8>>) -> (Vec<u32>, Vec<u64>) {
+    if keys.len() <= 8 { return ([], []) }
+    let cap: u64 = 32
+    while cap < keys.len() * 2 { cap *= 2 }
+    let mask: u64 = cap - 1
+    let slots: Vec<u32> = Vec.filled<u32>(cap, NO_KEY_SLOT)
+    let hashes: Vec<u64> = Vec.with_capacity<u64>(keys.len())
+    for i in 0..keys.len() {
+        let h: u64 = hash_json_key(keys[i])
+        hashes.push(h)
+        if keys[i].len() == 1 && keys[i][0] == 0xff { continue }
+        let idx: u64 = h & mask
+        while slots[idx] != NO_KEY_SLOT { idx = (idx + 1) & mask }
+        slots[idx] = i.to_u32()
+    }
+    (move slots, move hashes)
+}
+
 priv fn JsonRows.new(spec: ScanSpec, form: JsonForm) -> JsonRows fails { parquet.Error } {
     let schema: Vec<parquet.SchemaElement> = [json_element("root", .None, .None)]
+    let schema_seen: Map<str, bool> = Map.new()
     let sought: Vec<Sought> = []
-    let places: Vec<str> = []
+    let place_idx: Map<str, u64> = Map.new()
     let row: Option<u64> = .None
     for c in spec.columns {
         if !c.name.starts_with(JSON_ROW) { continue }
-        if schema.any(|e: parquet.SchemaElement| -> bool { e.name == c.name }) { continue }
+        if schema_seen.lookup(c.name) is .Some(_) { continue }
+        schema_seen.insert(c.name.clone(), true)
         // The number, the letter of [[JsonAs]] and the key.
         let rest: str = c.name[JSON_ROW.len()..].clone()
         let from: u64 = 0
@@ -250,12 +281,15 @@ priv fn JsonRows.new(spec: ScanSpec, form: JsonForm) -> JsonRows fails { parquet
         let end: u64 = from
         while end < rest.len() && !(rest.byte(end) is ':' | ';') { end += 1 }
         let place: str = rest[..from].clone()
-        let k: u64 = 0
-        while k < places.len() && places[k] != place { k += 1 }
-        if k == places.len() {
-            places.push(place.clone())
-            sought.push(Sought { key: if end < rest.len() { std.bytes.of_str(rest[end + 1..]).clone() } else { [] }, inside: end < rest.len() && rest.byte(end) == ';' })
-            if from == 0 { row = .Some(k) }
+        let k: u64 = match place_idx.lookup(place) {
+            .Some(idx) => idx,
+            .None => {
+                let idx: u64 = sought.len()
+                place_idx.insert(move place, idx)
+                sought.push(Sought { key: if end < rest.len() { std.bytes.of_str(rest[end + 1..]).clone() } else { [] }, inside: end < rest.len() && rest.byte(end) == ';' })
+                if from == 0 { row = .Some(idx) }
+                idx
+            }
         }
         let a: JsonAs = json_as(rest[from..end].clone())
         let page: u64 = schema.len() - 1
@@ -274,10 +308,16 @@ priv fn JsonRows.new(spec: ScanSpec, form: JsonForm) -> JsonRows fails { parquet
             keys.push(std.bytes.of_str("properties").clone())
         }
     }
-    for k in form.known { if !sought.any(|x: Sought| -> bool { std.bytes.eq(x.key, k) }) { keys.push(std.bytes.of_str(k).clone()) } }
+    if form.known.len() > 0 {
+        let sought_names: Map<str, bool> = Map.new()
+        for x in sought { sought_names.insert(std.text.from_utf8_lossy(x.key), true) }
+        for k in form.known { if sought_names.lookup(k) is .None { keys.push(std.bytes.of_str(k).clone()) } }
+    }
+    let (key_slots, key_hashes): (Vec<u32>, Vec<u64>) = if form.any_case { ([], []) } else { build_key_index(keys) }
     JsonRows {
         row: row, to: Gathered.new(move schema)?, spans: [json.Span { from: 0, to: 0 } for _ in sought],
-        inner: move inner, holder: holder, entries: json.Doc.new(), keys: move keys, strict: form.known.len() > 0, sought: move sought,
+        inner: move inner, holder: holder, entries: json.Doc.new(), keys: move keys,
+        key_slots: move key_slots, key_hashes: move key_hashes, strict: form.known.len() > 0, sought: move sought,
     }
 }
 
@@ -286,10 +326,24 @@ priv fn is_entry(e: json.Entry, b: [u8], name: [u8], any_case: bool) -> bool {
 }
 
 /// Which of `names` the key of `e` is, where the last row had `guess` at place `k`.
-priv fn find_key(e: json.Entry, b: [u8], names: Vec<Vec<u8>>, any_case: bool, k: u64, mut guess: Vec<u64>) -> u64 {
+priv fn find_key(e: json.Entry, b: [u8], names: Vec<Vec<u8>>, slots: [u32], hashes: [u64], any_case: bool, k: u64, mut guess: Vec<u64>) -> u64 {
     if k < guess.len() && guess[k] != NOWHERE && e.is_named(b, names[guess[k]]) { return guess[k] }
     let hit: u64 = NOWHERE
-    for j in 0..names.len() { if is_entry(e, b, names[j], any_case) { hit = j; break } }
+    if !any_case && e.plain && slots.len() > 0 {
+        let raw: [u8] = b[e.key.from..e.key.to]
+        let h: u64 = hash_json_key(raw)
+        let mask: u64 = slots.len() - 1
+        let idx: u64 = h & mask
+        loop {
+            let s: u32 = slots[idx]
+            if s == NO_KEY_SLOT { break }
+            let j: u64 = s.to_u64()
+            if hashes[j] == h && std.bytes.eq(names[j], raw) { hit = j; break }
+            idx = (idx + 1) & mask
+        }
+    } else {
+        for j in 0..names.len() { if is_entry(e, b, names[j], any_case) { hit = j; break } }
+    }
     if k == guess.len() { guess.push(hit) } else if k < guess.len() { guess[k] = hit }
     hit
 }
@@ -340,15 +394,12 @@ priv fn JsonRows.add(mut r: JsonRows, b: [u8], s: json.Span, d: json.Doc, form: 
     let within: Option<json.Span> = .None
     // A query for nothing in the rows doesn't mind what they have.
     if r.sought.len() > 0 { for e in d.entries {
-        let k: u64 = find_key(e, b, r.keys, form.any_case, i, mut r.guess)
+        let k: u64 = find_key(e, b, r.keys, r.key_slots, r.key_hashes, form.any_case, i, mut r.guess)
         if k == r.holder && k != NOWHERE && within is .None { within = .Some(e.value) }
         if k < r.spans.len() {
             if r.spans[k].to == 0 { r.spans[k] = e.value } else if !form.lax {
                 return "Object ${shown(b, s)} has duplicate key \"${std.text.from_utf8_lossy(r.keys[k])}\""
             }
-        } else if k == NOWHERE && !r.strict && r.keys.len() < MOST_KEYS {
-            // The next row most likely has it too, and then it is known at once.
-            if e.plain { r.keys.push(b[e.key.from..e.key.to].to_vec()) }
         } else if k == NOWHERE && r.strict {
             return "Object ${shown(b, s)} has unknown key \"${std.text.from_utf8_lossy(b[e.key.from..e.key.to])}\""
         }
@@ -357,7 +408,7 @@ priv fn JsonRows.add(mut r: JsonRows, b: [u8], s: json.Span, d: json.Doc, form: 
     if within is .Some(v) && b[v.from] == '{' && r.entries.take(b[..v.to], v.from) {
         i = 0
         for e in r.entries.entries {
-            let k: u64 = find_key(e, b, r.inner, form.any_case, i, mut r.inner_guess)
+            let k: u64 = find_key(e, b, r.inner, [], [], form.any_case, i, mut r.inner_guess)
             if k < r.spans.len() {
                 if r.spans[k].to == 0 { r.spans[k] = e.value } else if !form.lax {
                     return "Object ${shown(b, v)} has duplicate key \"${std.text.from_utf8_lossy(r.inner[k])}\""

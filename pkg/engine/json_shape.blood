@@ -37,8 +37,8 @@ priv struct Guessing {
     priv xml_scalars: bool = false,
     /// Keep every leaf XML value as VARCHAR.
     priv all_varchar: bool = false,
-    /// Dot-paths populated solely from XML attributes (inferred as VARCHAR, matching webbed).
-    priv xml_attr_only: Vec<str> = [],
+    /// `\0`-joined paths populated solely from XML attributes (inferred as VARCHAR, matching webbed).
+    priv xml_attr_only: Map<str, bool> = Map.new(),
 }
 
 /// What the strings in one place could all be.
@@ -61,6 +61,10 @@ priv struct Fits {
     priv last: u64 = 0,
     priv mark: u8 = 0,
 }
+
+priv fn fits_take(mut f: Fits, s: str, g: Guessing) { f.take(s, g) }
+priv fn fits_is_done(f: Fits, g: Guessing) -> bool { f.is_done(g) }
+priv fn fits_typ(f: Fits, g: Guessing) -> str { f.typ(g) }
 
 /// Whether nothing is left that text could be.
 priv fn Fits.is_done(f: Fits, g: Guessing) -> bool {
@@ -358,18 +362,22 @@ priv fn type_of_sample(s: Sampled, depth: u64, g: Guessing, path: str = "") -> G
         .Double => plain_guess("DOUBLE"),
         .Shape => plain_guess("GEOMETRY"),
         .Text => {
-            if g.xml_mode && path.len() > 0 && g.xml_attr_only.contains(path) {
+            if g.xml_mode && path.len() > 0 && g.xml_attr_only.lookup(path) is .Some(_) {
                 return plain_guess("VARCHAR")
             }
             let name: str = k.fits.typ(g)
             Guess { name: name.clone(), forms: if name == "DATE" { forms_left(g.dates, k.fits.dates) } else if name == "TIMESTAMP" { forms_left(g.times, k.fits.times) } else { "" } }
         }
         .List => {
-            if depth > MOST_NESTED { fail unsupported("JSON with more than $MOST_NESTED levels, unless maximum_depth stops before that,") }
+            if depth > MOST_NESTED {
+                fail unsupported(if g.xml_mode { "XML with more than $MOST_NESTED levels, unless max_depth stops before that," } else { "JSON with more than $MOST_NESTED levels, unless maximum_depth stops before that," })
+            }
             Guess { name: "LIST", inner: [type_of_sample(k.inner[0], depth + 1, g, path)?] }
         }
         .Struct => {
-            if depth > MOST_NESTED { fail unsupported("JSON with more than $MOST_NESTED levels, unless maximum_depth stops before that,") }
+            if depth > MOST_NESTED {
+                fail unsupported(if g.xml_mode { "XML with more than $MOST_NESTED levels, unless max_depth stops before that," } else { "JSON with more than $MOST_NESTED levels, unless maximum_depth stops before that," })
+            }
             s.guess_object(depth, g, path)?
         }
     }
@@ -397,7 +405,7 @@ priv fn Sampled.guess_object(s: Sampled, depth: u64, g: Guessing, path: str = ""
     if nameless || maps && share / k.inner.len().to_f64() < g.rare { return map_of(s.merged(depth + 1, g)?) }
     let out = Guess { name: "STRUCT", keys: k.keys.clone() }
     for i in 0..k.inner.len() {
-        let child_path: str = if path.len() == 0 { k.keys[i].clone() } else { "$path.${k.keys[i]}" }
+        let child_path: str = if path.len() == 0 { k.keys[i].clone() } else if g.xml_mode { "$path\0${k.keys[i]}" } else { "$path.${k.keys[i]}" }
         out.inner.push(type_of_sample(k.inner[i], depth + 1, g, child_path)?)
     }
     if g.many is .Some(n) && k.inner.len() >= n {
@@ -456,6 +464,9 @@ priv fn guess_text(t: Guess, lax: bool, mut forms: Vec<str>, xml_mode: bool = fa
                 let low: str = std.text.lower(t.keys[i])
                 if seen.lookup(low) is .Some(_) {
                     if lax { continue }
+                    if xml_mode {
+                        fail unsupported("an element with fields that differ only in their case, such as ${t.keys[i]}, without ignore_errors = true,")
+                    }
                     fail unsupported("an object with keys that differ only in their case, such as ${t.keys[i]}, without ignore_errors = true or case_insensitive_keys = true,")
                 }
                 seen.insert(move low, true)

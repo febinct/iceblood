@@ -42,6 +42,7 @@ priv struct JsonOptions {
     priv look: bool = true,
     /// Rows of each file that are looked at, and how many files.
     priv rows: u64 = 20_480,
+    priv explicit_sample_size: bool = false,
     priv most_files: u64 = 32,
     priv records: Records = .Auto,
     priv date: str = "",
@@ -429,6 +430,7 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
     let deep: bool = look || !o.objects && !is_xml_obj && o.records == .Auto
     let l = Looked {}
     let xml_pack = scan.XmlPack {}
+    let xml_guess: Option<Guess> = .None
     if o.xml is .Some(xp) {
         xml_pack = xp.clone()
         if is_xml_obj {
@@ -437,14 +439,10 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
             xml_hints_from_columns(o.columns, mut xml_pack)?
         } else if files.len() > 0 {
             let xl: XmlLooked = look_into_xml(files, most, o, xml_pack, pool, mem_limit)?
-            l = move xl.looked
+            xml_guess = move xl.guess
+            l.rows = xl.records
+            l.bytes = xl.bytes
             xml_pack = move xl.pack
-            o.guess.xml_mode = true
-            o.guess.xml_scalars = !xml_pack.all_varchar
-            o.guess.all_varchar = xml_pack.all_varchar
-            o.guess.xml_attr_only = move xl.attr_only
-            o.guess.many = .None
-            o.guess.rare = 0.0
         }
     } else if files.len() > 0 && (deep || o.layout == .Auto) {
         l = look_into(files, most, o, deep, pool)?
@@ -456,11 +454,11 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
     if is_xml_obj {
         columns.push(JsonColumn { key: "xml", name: "xml", typ: "VARCHAR" })
     } else if is_xml && look {
-        if files.len() > 0 && l.rows > 0 {
-            let t: Guess = type_of_sample(l.shape, 0, o.guess)?
-            if t.name == "STRUCT" {
-                for i in 0..t.keys.len() { columns.push(guessed_column(t.keys[i], t.keys[i], t.inner[i], o.lax, true)?) }
-            }
+        if xml_guess is .Some(t) && t.name == "STRUCT" {
+            let any_seen: Map<str, bool> = Map.new()
+            for a in xml_pack.allow_any { any_seen.insert(a.clone(), true) }
+            collect_guess_any_paths(t, "", mut xml_pack, mut any_seen)
+            for i in 0..t.keys.len() { columns.push(guessed_column(t.keys[i], t.keys[i], t.inner[i], o.lax, true)?) }
         }
         if columns.len() == 0 {
             columns.push(JsonColumn { key: "xml", name: "xml", typ: "VARCHAR" })
@@ -488,6 +486,10 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
     let known: Vec<str> = if !is_xml && look && records && !features && !o.lax && files.len() == 1 { [c.key.clone() for c in columns] } else { [] }
     // Keys with a zero byte in them can't be told apart in a list of names.
     if known.any(|k: str| -> bool { k.contains("\0") }) { known = [] }
+    if is_xml && !is_xml_obj && (o.columns.len() > 0 || l.rows > 0) {
+        xml_pack.check_schema = true
+        xml_pack.check_unknown = look && files.len() == 1
+    }
     let form = scan.JsonForm {
         layout: if is_xml { .Lines } else { o.layout },
         lax: o.lax,
@@ -503,12 +505,28 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
     } else {
         file_constants(files, |n: str| -> bool { columns.any(|c: JsonColumn| -> bool { std.text.eq_ignore_ascii_case(c.name, n) }) }, o.files, move given_hive)?
     }
+    let xml_place: str = if is_xml {
+        if files.len() == 1 { objstore.shown_url(files[0].url) } else { place.clone() }
+    } else { "" }
     let fields: Vec<tabular.Field> = []
     let items: Vec<sql.SelectItem> = []
     for i in 0..columns.len() {
         let c: view JsonColumn = columns[i]
-        let forms: str = forms_text(o, c, look)
-        let as_is: scan.JsonAs = if o.objects { .Raw } else { scanned_as(c.typ, forms) }
+        let raw_forms: str = forms_text(o, c, look)
+        let as_is: scan.JsonAs = if o.objects {
+            .Raw
+        } else if is_xml {
+            // XML emits scalar text as JSON strings; only VARCHAR/JSON take all values directly in the scan.
+            let tlow: str = std.text.lower(c.typ)
+            if tlow is "varchar" | "text" | "string" { .Text } else if tlow == "json" { .Json } else { .Raw }
+        } else {
+            scanned_as(c.typ, raw_forms)
+        }
+        let forms: str = if is_xml && look {
+            "\u{4}${c.name.replace("\u{4}", " ")}\u{4}${xml_place.replace("\u{4}", " ")}\u{4}$raw_forms"
+        } else {
+            move raw_forms
+        }
         let e: sql.Expr = json_field(mut fields, i, if records { .Some(c.key.clone()) } else { .None }, c.inside, as_is)
         if !o.objects && !(as_is != .Raw && as_is.takes_all()) {
             // The scan reads most values, and the function what is left.

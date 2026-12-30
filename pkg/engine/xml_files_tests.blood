@@ -91,11 +91,63 @@ test "read_xml type inference preserves leading zeros, plus, spaces, scientific,
         assert told_in(d, "SELECT a, b FROM read_xml('$d/nulls.xml', nullstr := 'NA', empty_elements := 'null') ORDER BY a NULLS FIRST")? == ["NULL|NULL", "5|hi"]
         assert told_in(d, "SELECT a, b FROM read_xml('$d/nulls.xml', nullstr := 'NA', empty_elements := 'string') ORDER BY a NULLS FIRST")? == ["NULL|", "5|hi"]
 
-        // Post-sample type mismatch produces a clear error naming options
+        // Post-sample type mismatch produces a clear error naming column, file, and options
         std.sys.Fs.write("$d/late.xml", std.bytes.of_str("<items><item><a>1</a></item><item><a>2</a></item><item><a>oops</a></item></items>"))?
         let err: str = refused(d, "SELECT a FROM read_xml('$d/late.xml', sample_size := 2)")?
-        assert err.contains("sample_size") && err.contains("all_varchar")
+        assert err.contains("'a'") && err.contains("late.xml") && err.contains("sample_size") && err.contains("all_varchar")
         assert told_in(d, "SELECT a FROM read_xml('$d/late.xml', sample_size := 2, ignore_errors := true) ORDER BY a NULLS LAST")? == ["1", "2", "NULL"]
+    }
+}
+
+test "read_xml post-sample schema enforcement, dot-in-name paths, table-wide attr collision, and depth > 60 message" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+
+        // 1. Post-sample repeat, struct, and unknown column errors (never JSON text in VARCHAR)
+        std.sys.Fs.write("$d/post.xml", std.bytes.of_str("<r>\n<i><id>1</id><t>x</t></i>\n<i><id>2</id><t>p</t><t>q</t><new>1</new></i>\n</r>"))?
+        let rep_err: str = xml_refused(d, "SELECT * FROM read_xml('$d/post.xml', sample_size := 1)")?
+        assert rep_err.contains("post.xml") && rep_err.contains("line 3") && rep_err.contains("'t'") && rep_err.contains("force_list") && rep_err.contains("sample_size") && rep_err.contains("ignore_errors")
+
+        let unk_err: str = xml_refused(d, "SELECT * FROM read_xml('$d/post.xml', sample_size := 1, force_list := 't')")?
+        assert unk_err.contains("post.xml") && unk_err.contains("line 3") && unk_err.contains("'new'") && unk_err.contains("columns") && unk_err.contains("sample_size")
+
+        // With ignore_errors = true, repeat becomes NULL and unknown column is omitted
+        assert told_in(d, "SELECT id, t FROM read_xml('$d/post.xml', sample_size := 1, ignore_errors := true) ORDER BY id")? == ["1|x", "2|NULL"]
+
+        // With explicit columns, unlisted <new> is omitted silently, while repeat in scalar `t` still errors
+        let col_rep_err: str = xml_refused(d, "SELECT * FROM read_xml('$d/post.xml', columns := {'id': 'BIGINT', 't': 'VARCHAR'})")?
+        assert col_rep_err.contains("post.xml") && col_rep_err.contains("'t'")
+        assert told_in(d, "SELECT id, t FROM read_xml('$d/post.xml', columns := {'id': 'BIGINT', 't': 'VARCHAR[]'}) ORDER BY id")? == ["1|[x]", "2|[p, q]"]
+
+        // Multi-file: unknown column in second file omitted, but struct in scalar column still errors
+        std.sys.Fs.write("$d/m1.xml", std.bytes.of_str("<r><i><id>1</id><t>x</t></i></r>"))?
+        std.sys.Fs.write("$d/m2.xml", std.bytes.of_str("<r><i><id>2</id><t>y</t><extra>9</extra></i></r>"))?
+        std.sys.Fs.write("$d/m3.xml", std.bytes.of_str("<r><i><id>3</id><t><sub>bad</sub></t></i></r>"))?
+        assert told_in(d, "SELECT id, t FROM read_xml(['$d/m1.xml', '$d/m2.xml'], maximum_sample_files := 1) ORDER BY id")? == ["1|x", "2|y"]
+        let struct_err: str = xml_refused(d, "SELECT id, t FROM read_xml(['$d/m1.xml', '$d/m3.xml'], maximum_sample_files := 1)")?
+        assert struct_err.contains("m3.xml") && struct_err.contains("'t'") && struct_err.contains("struct")
+
+        // 2. Dot in element name does not collide with nested path
+        std.sys.Fs.write("$d/dot.xml", std.bytes.of_str("<r><i><a.b>1</a.b><a><b>x</b><b>y</b></a></i></r>"))?
+        assert told_in(d, "SELECT typeof(\"a.b\"), \"a.b\", typeof(a), a.b FROM read_xml('$d/dot.xml')")? == ["BIGINT|1|STRUCT(b VARCHAR[])|[x, y]"]
+
+        // 3. Table-wide attribute-child collision works regardless of row order
+        std.sys.Fs.write("$d/coll2.xml", std.bytes.of_str("<r><i s=\"3.5\"/><i s=\"3.5\"><s>1</s></i></r>"))?
+        assert told_in(d, "SELECT \"@s\", s, typeof(\"@s\"), typeof(s) FROM read_xml('$d/coll2.xml') ORDER BY s NULLS FIRST")? == ["3.5|NULL|VARCHAR|BIGINT", "3.5|1|VARCHAR|BIGINT"]
+
+        // 4. Depth > 60 mentions XML and max_depth
+        let d65: Vec<u8> = []
+        d65.push_bytes("<r><i>")
+        for k in 0..65u64 { d65.push_bytes("<n$k>") }
+        d65.push('1')
+        let k: u64 = 65
+        while k > 0 { k -= 1; d65.push_bytes("</n$k>") }
+        d65.push_bytes("</i></r>")
+        std.sys.Fs.write("$d/d65.xml", d65)?
+        let d65_err: str = xml_refused(d, "SELECT * FROM read_xml('$d/d65.xml')")?
+        assert d65_err.contains("XML with more than 60 levels") && d65_err.contains("max_depth")
     }
 }
 
