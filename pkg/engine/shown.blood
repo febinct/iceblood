@@ -6,13 +6,14 @@ namespace engine
 priv fn open_shown(calls: Vec<sql.TableRef>, view: Vec<str>, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>, mut todo: Vec<Vec<str>>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     for c in calls {
         let .Function { name, args, named, at, from_identifier, .. } = c else { continue }
-        if !stands_for_query(name) { continue }
+        let low: str = std.text.lower(name)
+        if !stands_for_query(low) || is_duck_iceberg_fn(low) || is_duck_iceberg_proc(low) { continue }
         let q: sql.Query = if name == sql.SHOWN {
             let j = Job { text: text.clone(), known: known.clone(), limits: Limits {} }
             let .Some(l) = rows_shown(j, sql.shown_of(args), mut lake, pool)? else { continue }
             l.query()
         } else {
-            let (given, mine) = written_query(name, args, named, at, known, lake.pl_bindings(), lake.pl_params, from_identifier) catch { e => fail located(text, e) }
+            let (given, mine) = written_query(low, args, named, at, known, lake.pl_bindings(), lake.pl_params, from_identifier) catch { e => fail located(text, e) }
             let .Query { query } = lake.fill_in(.Query { query: given }, mine, [], Limits {})? else { continue }
             move query
         }
@@ -23,11 +24,14 @@ priv fn open_shown(calls: Vec<sql.TableRef>, view: Vec<str>, text: str, known: V
     }
 }
 
-priv fn stands_for_query(name: str) -> bool { name == sql.SHOWN || name is "query" | "query_table" | "iceberg_scan" | "iceberg_snapshots" }
+priv fn stands_for_query(name: str) -> bool {
+    let low: str = std.text.lower(name)
+    name == sql.SHOWN || low is "query" | "query_table" | "iceberg_scan" || is_duck_iceberg_fn(low) || is_duck_iceberg_proc(low)
+}
 
 /// The query of `query('..')` or `query_table('t')`, with those around it that it can name, and its text.
 priv fn written_query(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], from_identifier: bool = false) -> (sql.Query, str) fails { exec.Error } {
-    if name is "iceberg_scan" | "iceberg_snapshots" { return (table_read(name, args, named, at, known, pl_vars, pl_params)?, "") }
+    if name == "iceberg_scan" { return (table_read(name, args, named, at, known, pl_vars, pl_params)?, "") }
     let b: Binder = new_binder([], known)
     b.pl_vars = pl_vars.clone()
     b.pl_params = pl_params.clone()
@@ -82,24 +86,30 @@ priv fn written_query(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)
     (move q, texts[0].clone())
 }
 
-/// The query of `iceberg_scan(t, ..)` or `iceberg_snapshots(t, ..)`, where `t` is a table's name or location.
+/// The query of `iceberg_scan(t, ..)`, where `t` is a table's name or location.
 priv fn table_read(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = []) -> sql.Query fails { exec.Error } {
     let b: Binder = new_binder([], known)
     b.pl_vars = pl_vars.clone()
     b.pl_params = pl_params.clone()
     if args.len() != 1 { fail at_error(at, "$name takes one table, by its name or location") }
     let moment: Option<sql.Moment> = .None
-    for (key, e) in named {
+    for (raw_key, e) in named {
+        let key: str = std.text.lower(raw_key)
         match key {
-            "snapshot_from_id" if name == "iceberg_scan" => { moment = .Some(.Version(e.clone())) }
-            "snapshot_from_timestamp" if name == "iceberg_scan" => { moment = .Some(.Time(e.clone())) }
+            "snapshot_from_id" => {
+                let x: exec.Ex = option_value(mut b, e)?
+                if x.op != .Null { moment = .Some(.Version(e.clone())) }
+            }
+            "snapshot_from_timestamp" => {
+                let x: exec.Ex = option_value(mut b, e)?
+                if x.op != .Null { moment = .Some(.Time(e.clone())) }
+            }
             // Files are always looked for below the table's own location too.
             "allow_moved_paths" => {}
-            _ => fail at_error(at, "$name has no option $key"),
+            _ => fail at_error(at, "$name has no option $raw_key"),
         }
     }
-    let path: Vec<str> = sql.parse_name(paths_of(mut b, args[0], name, at, true)?[0])
-    if name == "iceberg_snapshots" { path.push(name.clone()) }
+    let path: Vec<str> = iceberg_table_arg(mut b, args[0], name, at)?
     let from: sql.TableRef = if moment is .Some(m) { .Past { path: move path, moment: m.clone(), alias: "", columns: [], at: at } } else { .Table { path: move path, alias: "", columns: [], at: at } }
     sql.select_from([sql.SelectItem { expr: sql.every_column(), alias: "", text: "*" }], [move from], [])
 }
