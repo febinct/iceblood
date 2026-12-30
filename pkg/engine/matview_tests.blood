@@ -12,7 +12,7 @@ priv fn mv_err(mut lake: Lake, pool: objstore.Pool, dir: str, text: str) -> Opti
     let r: Result<Answer, Error> = try execute(text, [], mut lake, pool, Limits { dir: dir.clone(), scan: scan.ScanOptions { workers: 2 } })
     match r {
         .Ok(a) => { a.close(); .None }
-        .Err(_) => .Some("error"),
+        .Err(e) => .Some(reason(e)),
     }
 }
 
@@ -132,7 +132,7 @@ test "materialized view freshness rules 1 through 6 and compaction" {
         assert told_in(d, "REFRESH MATERIALIZED VIEW mv")? == ["incremental|NULL|1|0"]
         assert explain_text(d, "SELECT * FROM mv")?.contains("mv: storage table")
 
-        // Rule 4: metadata-only schema change (column rename without new snapshot) makes MV stale!
+        // Rule 4: metadata-only schema change (column rename/swap without new snapshot) makes MV stale!
         told_in(d, "CREATE TABLE t2 (a INT, b INT)")?
         told_in(d, "INSERT INTO t2 VALUES (1, 2)")?
         told_in(d, "CREATE MATERIALIZED VIEW mv2 AS SELECT * FROM t2")?
@@ -141,9 +141,17 @@ test "materialized view freshness rules 1 through 6 and compaction" {
         told_in(d, "ALTER TABLE t2 RENAME COLUMN b TO a")?
         told_in(d, "ALTER TABLE t2 RENAME COLUMN a_tmp TO b")?
         assert explain_text(d, "SELECT * FROM mv2")?.contains("mv2: query,")
+        // Output columns are now (b=1, a=2), so SELECT a, b returns 2|1 and SELECT * returns 1|2.
         assert told_in(d, "SELECT a, b FROM mv2")? == ["2|1"]
-        told_in(d, "REFRESH MATERIALIZED VIEW mv2")?
+        // REFRESH refuses schema drift (column 1 changed from a to b) and leaves view running live!
+        let drift_err: str = refused(d, "REFRESH MATERIALIZED VIEW mv2")?
+        assert drift_err.contains("column 1") && drift_err.contains("CREATE OR REPLACE MATERIALIZED VIEW")
+        assert explain_text(d, "SELECT * FROM mv2")?.contains("mv2: query,")
+        assert told_in(d, "SELECT a, b FROM mv2")? == ["2|1"]
+        // CREATE OR REPLACE takes over the new columns cleanly.
+        told_in(d, "CREATE OR REPLACE MATERIALIZED VIEW mv2 AS SELECT * FROM t2")?
         assert explain_text(d, "SELECT * FROM mv2")?.contains("mv2: storage table")
+        assert told_in(d, "SELECT a, b FROM mv2")? == ["2|1"]
 
         // Rule 5: session settings change makes MV stale in that session.
         let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
@@ -160,9 +168,16 @@ test "materialized view freshness rules 1 through 6 and compaction" {
         assert refused(d, "CREATE MATERIALIZED VIEW mv_nd AS SELECT id, random() AS r FROM t")?.contains("GRACE PERIOD")
         assert refused(d, "CREATE MATERIALIZED VIEW mv_now AS SELECT id, now() AS ts FROM t")?.contains("GRACE PERIOD")
         assert refused(d, "CREATE MATERIALIZED VIEW mv_uuid AS SELECT id, uuid() AS u FROM t")?.contains("GRACE PERIOD")
-        assert refused(d, "CREATE MATERIALIZED VIEW mv_usr AS SELECT id, current_user AS u FROM t")?.contains("GRACE PERIOD")
         assert refused(d, "CREATE MATERIALIZED VIEW mv_smp AS SELECT id FROM t USING SAMPLE 50%")?.contains("GRACE PERIOD")
         assert refused(d, "CREATE MATERIALIZED VIEW mv_cat AS SELECT table_name FROM duckdb_tables()")?.contains("GRACE PERIOD")
+        // Caller-dependent definitions are ALWAYS refused, with OR without GRACE PERIOD.
+        assert refused(d, "CREATE MATERIALIZED VIEW mv_usr AS SELECT id, current_user AS u FROM t")?.contains("caller")
+        assert refused(d, "CREATE MATERIALIZED VIEW mv_usr_g GRACE PERIOD INTERVAL '1 hour' AS SELECT id, current_user AS u FROM t")?.contains("caller")
+        assert refused(d, "CREATE MATERIALIZED VIEW mv_sess_g GRACE PERIOD INTERVAL '1 hour' AS SELECT id, session_user AS u FROM t")?.contains("caller")
+        assert refused(d, "CREATE MATERIALIZED VIEW mv_role_g GRACE PERIOD INTERVAL '1 hour' AS SELECT id, current_role AS u FROM t")?.contains("caller")
+        assert refused(d, "CREATE MATERIALIZED VIEW mv_bare_g GRACE PERIOD INTERVAL '1 hour' AS SELECT id, user AS u FROM t")?.contains("caller")
+        assert refused(d, "CREATE MATERIALIZED VIEW mv_princ_g GRACE PERIOD INTERVAL '1 hour' AS SELECT id, iceblood_principal_id() AS u FROM t")?.contains("caller")
+        assert refused(d, "CREATE MATERIALIZED VIEW mv_priv_g GRACE PERIOD INTERVAL '1 hour' AS SELECT id, has_table_privilege('u', 't', 'select') AS p FROM t")?.contains("caller")
         // Seeded sample IS deterministic and succeeds without grace period.
         told_in(d, "CREATE MATERIALIZED VIEW mv_seeded AS SELECT id FROM t USING SAMPLE 50% (bernoulli, 42)")?
         assert explain_text(d, "SELECT * FROM mv_seeded")?.contains("mv_seeded: storage table")
@@ -175,10 +190,12 @@ test "materialized view freshness rules 1 through 6 and compaction" {
         let _: Vec<str> = mv_rows(mut lake, pool, d, "SET VARIABLE mv_v = 7")?
         assert mv_err(mut lake, pool, d, "CREATE MATERIALIZED VIEW mv_var GRACE PERIOD INTERVAL '1 hour' AS SELECT getvariable('mv_v') AS x") is .Some(_)
 
-        // Rule 2: dropped storage table degrades gracefully to live query (no error).
+        // Rule 2: dropped storage table degrades gracefully to live query (no error), and REFRESH names CREATE OR REPLACE.
         told_in(d, "DROP TABLE mv__storage")?
         assert explain_text(d, "SELECT * FROM mv")?.contains("mv: query,")
         assert told_in(d, "SELECT id, val FROM mv ORDER BY id")? == ["1|10", "2|20", "3|30"]
+        let miss_err: str = refused(d, "REFRESH MATERIALIZED VIEW mv")?
+        assert miss_err.contains("missing") && miss_err.contains("CREATE OR REPLACE MATERIALIZED VIEW")
     }
 }
 
@@ -191,7 +208,16 @@ test "grace period excuses rules 3 and 6 only, never 1, 2, 4, or 5, and refresh 
 
         // Grace excuses rule 3 (source changed).
         told_in(d, "CREATE MATERIALIZED VIEW mv_g GRACE PERIOD INTERVAL '1 hour' AS SELECT id, val FROM t")?
-        assert told_in(d, "SHOW CREATE MATERIALIZED VIEW mv_g")? == ["CREATE MATERIALIZED VIEW mv_g GRACE PERIOD INTERVAL '1 hours' AS SELECT id, val FROM t;"]
+        assert told_in(d, "SHOW CREATE MATERIALIZED VIEW mv_g")? == ["CREATE MATERIALIZED VIEW mv_g GRACE PERIOD INTERVAL '1 hour' AS SELECT id, val FROM t;"]
+        // SHOW CREATE includes PARTITIONED BY and singular/plural grace intervals.
+        told_in(d, "CREATE TABLE psrc (id INT, day DATE, grp VARCHAR)")?
+        told_in(d, "INSERT INTO psrc VALUES (1, DATE '2026-06-01', 'a')")?
+        told_in(d, "CREATE MATERIALIZED VIEW mv_part GRACE PERIOD INTERVAL '1 day' PARTITIONED BY (month(day), bucket(8, id), grp) AS SELECT id, day, grp FROM psrc")?
+        let shown_part: str = told_in(d, "SHOW CREATE MATERIALIZED VIEW mv_part")?[0]
+        assert shown_part == "CREATE MATERIALIZED VIEW mv_part GRACE PERIOD INTERVAL '1 day' PARTITIONED BY (month(\"day\"), bucket(8, id), grp) AS SELECT id, day, grp FROM psrc;"
+        // Executing SHOW CREATE output produces an identically partitioned materialized view.
+        told_in(d, shown_part.replace("mv_part", "mv_part2"))?
+        assert told_in(d, "SHOW CREATE MATERIALIZED VIEW mv_part2")?[0] == shown_part.replace("mv_part", "mv_part2")
         told_in(d, "INSERT INTO t VALUES (2, 20)")?
         assert explain_text(d, "SELECT * FROM mv_g")?.contains("mv_g: storage table")
         // Serving cached snapshot returns 1 row (within grace).
@@ -338,5 +364,77 @@ test "materialized view access rights match plain views on reads and check MV na
         // Direct write by Alice to mv_own__storage is DENIED (she has no rule for mv_own__storage).
         assert mv_err(mut lake, pool, d, "INSERT INTO mv_own__storage VALUES (999)") is .Some(_)
         let _: Vec<str> = mv_rows(mut lake, pool, d, "DROP MATERIALIZED VIEW mv_own")?
+
+        // Point 3: REFRESH by caller with select+change on MV but NO right on source must NOT leak source name.
+        let policy2 = auth.AccessPolicy {
+            enabled: true,
+            rules: [
+                auth.AccessRule { subject: "alice", tables: ["iceberg.main.mv_secret"], rights: [.Select, .Change] },
+            ],
+        }
+        let lake2: Lake = Lake.start(Start { folder: d.clone() })?.with_access(policy2)
+        defer lake2.close()
+        lake2.bind_caller(.Some(access_user("alice", [], false)))
+        let sel_err: Option<str> = mv_err(mut lake2, pool, d, "SELECT * FROM mv_secret")
+        let ref_err: Option<str> = mv_err(mut lake2, pool, d, "REFRESH MATERIALIZED VIEW mv_secret")
+        assert sel_err == .Some("view mv_secret needs a right that the caller doesn't have")
+        assert ref_err == .Some("view mv_secret needs a right that the caller doesn't have")
+    }
+}
+
+test "refresh refuses schema drift, allows mapped Iceberg types, and blocks nested caller dependence" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        // 1. Type promotion (INT -> BIGINT, DECIMAL(5,2) -> DECIMAL(12,2)) and nested view type change fail REFRESH.
+        told_in(d, "CREATE TABLE promo (id INT, amt DECIMAL(5, 2))")?
+        told_in(d, "INSERT INTO promo VALUES (1, 12.34)")?
+        told_in(d, "CREATE MATERIALIZED VIEW mv_promo AS SELECT * FROM promo")?
+        told_in(d, "ALTER TABLE promo ALTER COLUMN id TYPE BIGINT")?
+        told_in(d, "INSERT INTO promo VALUES (5000000000, 99.99)")?
+        assert refused(d, "REFRESH MATERIALIZED VIEW mv_promo")?.contains("CREATE OR REPLACE MATERIALIZED VIEW")
+        assert refused(d, "REFRESH MATERIALIZED VIEW mv_promo FULL")?.contains("CREATE OR REPLACE MATERIALIZED VIEW")
+        assert explain_text(d, "SELECT * FROM mv_promo")?.contains("mv_promo: query,")
+        assert told_in(d, "SELECT id, amt FROM mv_promo ORDER BY id")? == ["1|12.34", "5000000000|99.99"]
+        told_in(d, "CREATE OR REPLACE MATERIALIZED VIEW mv_promo AS SELECT * FROM promo")?
+        assert explain_text(d, "SELECT * FROM mv_promo")?.contains("mv_promo: storage table")
+
+        told_in(d, "ALTER TABLE promo ALTER COLUMN amt TYPE DECIMAL(12, 2)")?
+        assert refused(d, "REFRESH MATERIALIZED VIEW mv_promo")?.contains("column 2 (amt)")
+
+        // Nested view replaced with different column type fails REFRESH cleanly (not a cast error).
+        told_in(d, "CREATE VIEW nv AS SELECT 1::BIGINT AS a")?
+        told_in(d, "CREATE MATERIALIZED VIEW mv_nv AS SELECT * FROM nv")?
+        told_in(d, "CREATE OR REPLACE VIEW nv AS SELECT 'q' AS a")?
+        let nv_err: str = refused(d, "REFRESH MATERIALIZED VIEW mv_nv")?
+        assert nv_err.contains("column 1 (a)") && nv_err.contains("CREATE OR REPLACE MATERIALIZED VIEW")
+        assert told_in(d, "SELECT a FROM mv_nv")? == ["q"]
+
+        // 2. Iceberg-mapped types (HUGEINT, ENUM, INT[2], NULL, TINYINT, UBIGINT, INTERVAL, STRUCT, MAP) refresh cleanly!
+        told_in(d, "CREATE TABLE typed (h HUGEINT, e ENUM('a', 'b'), arr INT[2], ti TINYINT, ub UBIGINT, iv INTERVAL, st STRUCT(x INT, y VARCHAR), mp MAP(VARCHAR, INT))")?
+        told_in(d, "INSERT INTO typed VALUES (1234567890123456789012345::HUGEINT, 'a', [1, 2], 7::TINYINT, 9::UBIGINT, INTERVAL '2 days', {'x': 1, 'y': 'hi'}, MAP {'k': 3})")?
+        told_in(d, "CREATE MATERIALIZED VIEW mv_typed AS SELECT h, e, arr, ti, ub, iv, st, mp, NULL AS n FROM typed")?
+        assert told_in(d, "REFRESH MATERIALIZED VIEW mv_typed FULL")? == ["full|FULL requested|1|1"]
+        assert explain_text(d, "SELECT * FROM mv_typed")?.contains("mv_typed: storage table")
+
+        // 3. Nested plain view replaced later to depend on caller: GRACE PERIOD never excuses it, and REFRESH fails!
+        told_in(d, "CREATE TABLE owners (owner VARCHAR, secret INT)")?
+        told_in(d, "INSERT INTO owners VALUES ('alice', 100), ('bob', 200)")?
+        told_in(d, "CREATE VIEW v_own AS SELECT owner, secret FROM owners")?
+        told_in(d, "CREATE MATERIALIZED VIEW mv_own_g GRACE PERIOD INTERVAL '1 day' AS SELECT * FROM v_own")?
+        assert explain_text(d, "SELECT * FROM mv_own_g")?.contains("mv_own_g: storage table")
+        // Replace nested view to filter by current_user.
+        told_in(d, "CREATE OR REPLACE VIEW v_own AS SELECT owner, secret FROM owners WHERE owner = current_user")?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.start(Start { folder: d.clone() })?
+        defer lake.close()
+        lake.bind_caller(.Some(access_user("alice", [], false)))
+        assert std.text.join(mv_rows(mut lake, pool, d, "EXPLAIN SELECT * FROM mv_own_g")?, "\n").contains("mv_own_g: query,")
+        assert mv_rows(mut lake, pool, d, "SELECT owner, secret FROM mv_own_g")? == ["alice|100"]
+        lake.bind_caller(.Some(access_user("bob", [], false)))
+        assert mv_rows(mut lake, pool, d, "SELECT owner, secret FROM mv_own_g")? == ["bob|200"]
+        // REFRESH fails because of caller dependence.
+        assert mv_err(mut lake, pool, d, "REFRESH MATERIALIZED VIEW mv_own_g") is .Some(_)
     }
 }

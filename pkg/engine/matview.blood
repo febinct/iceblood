@@ -223,20 +223,31 @@ priv fn parse_refresh_context_in(text: str) -> RefreshContext fails { std.json.B
 
 // ---- Shared volatility & determinism test (used by join cache, materialized views, and incremental refresh) ----
 
+/// Function names that depend on the authenticated caller (always refused for materialized views, even with GRACE PERIOD).
+priv fn is_caller_call(name: str) -> bool {
+    name is "current_user" | "session_user" | "current_role" | "user" | "pg_has_role"
+        || name.starts_with("iceblood_principal_")
+        || (name.starts_with("has_") && name.ends_with("_privilege"))
+}
+
+/// Bare identifier names (without parentheses) that depend on the authenticated caller.
+priv fn is_caller_bare(name: str) -> bool {
+    name is "current_user" | "session_user" | "current_role"
+}
+
 /// Function names whose result does not follow from table snapshots alone (beyond [[asks_time]]).
 priv fn is_non_deterministic_call(name: str) -> bool {
-    name is "random" | "uuid" | "gen_random_uuid" | "uuidv4" | "uuidv7" | "setseed"
-        | "nextval" | "currval" | "setval"
-        | "current_user" | "session_user" | "current_role" | "user"
-        | "current_setting" | "current_query" | "current_database" | "current_schema" | "current_schemas" | "current_catalog"
-        | "to_regclass" | "to_regtype" | "has_table_privilege" | "pg_get_viewdef" | "obj_description" | "col_description"
-        | "pg_relation_size" | "pg_total_relation_size" | "pg_get_serial_sequence"
-        || name.starts_with("iceblood_principal_")
+    is_caller_call(name)
+        || name is "random" | "uuid" | "gen_random_uuid" | "uuidv4" | "uuidv7" | "setseed"
+            | "nextval" | "currval" | "setval"
+            | "current_setting" | "current_query" | "current_database" | "current_schema" | "current_schemas" | "current_catalog"
+            | "to_regclass" | "to_regtype" | "pg_get_viewdef" | "obj_description" | "col_description"
+            | "pg_relation_size" | "pg_total_relation_size" | "pg_get_serial_sequence"
 }
 
 /// Bare identifier names (without parentheses) that read caller identity or session/catalog state.
 priv fn is_non_deterministic_bare(name: str) -> bool {
-    name is "current_user" | "session_user" | "current_role" | "current_schema" | "current_catalog"
+    is_caller_bare(name) || name is "current_schema" | "current_catalog"
 }
 
 /// Whether bound expression `e` is deterministic (contains no random draws or sequence operations).
@@ -446,6 +457,8 @@ priv struct DepGraph {
     priv schemas: Vec<SchemaRef> = [],
     priv unprovable: Option<str> = .None,
     priv non_det: Option<str> = .None,
+    /// Non-empty when the view or any nested view depends on the caller (never excused by GRACE PERIOD).
+    priv caller_dep: Option<str> = .None,
     /// True if bare `user` appeared inside the view or nested views (needs binder check to distinguish column vs current_user).
     priv maybe_user: bool = false,
 }
@@ -473,6 +486,9 @@ priv fn walk_view_deps(v_idx: u64, tables: Vec<TableInfo>, lake: Lake, mut visit
     let cur_path: Vec<str> = tables[v_idx].path.clone()
     let v: view ViewInfo = tables[v_idx].view[0]
     let inner: Names = names_in(v.query)
+    if out.caller_dep is .None {
+        if inner.caller_call is .Some(fn_name) { out.caller_dep = .Some("query depends on caller ($fn_name)") }
+    }
     if out.non_det is .None {
         if inner.timed { out.non_det = .Some("query uses current time") }
         else if inner.unsown_sample { out.non_det = .Some("query uses an unseeded sample") }
@@ -681,9 +697,14 @@ priv fn evaluate_mv_freshness(
     mut lake: Lake,
     allow_grace: bool,
     now_ms: i64,
-    extra_non_det: Option<str>,
+    extra_caller_dep: Option<str>,
     pool: objstore.Pool,
 ) -> (FreshnessResult, Option<tabular.Table>) needs { std.sys.Fs, objstore.Host } {
+    // Caller-dependent definitions are NEVER served from shared storage, even within GRACE PERIOD.
+    let caller_dep: Option<str> = if deps.caller_dep is .Some(r) { .Some(r.clone()) } else { extra_caller_dep.clone() }
+    if caller_dep is .Some(why) {
+        return (FreshnessResult { fresh: false, reason: move why }, .None)
+    }
     let .Some(st) = storage else {
         return (FreshnessResult { fresh: false, reason: "storage table is unavailable" }, .None)
     }
@@ -712,7 +733,7 @@ priv fn evaluate_mv_freshness(
         return (FreshnessResult { fresh: false, reason: "session settings differ" }, .None)
     }
     // Rule 6: determinism / snapshot-only provenance (may be excused by grace period).
-    let non_det: Option<str> = if deps.non_det is .Some(r) { .Some(r.clone()) } else if deps.unprovable is .Some(r) { .Some(r.clone()) } else { extra_non_det.clone() }
+    let non_det: Option<str> = if deps.non_det is .Some(r) { .Some(r.clone()) } else { deps.unprovable.clone() }
     // Rule 3: source-states match (may be excused by grace period).
     let r3_err: Option<str> = if non_det is .None { check_source_states(deps.states, state.source_states) } else { .None }
     let excusable: Option<str> = if non_det is .Some(r) { .Some(r.clone()) } else { r3_err.clone() }
@@ -791,10 +812,10 @@ priv fn resolve_matviews(
                 }
             }
             let deps: DepGraph = collect_mv_deps(i, tables, lake)
-            let extra_non_det: Option<str> = if deps.non_det is .None && deps.unprovable is .None && deps.maybe_user {
-                if probe_uses_caller(tables[i].view[0], tables, lake) { .Some("query depends on current_user") } else { .None }
+            let extra_caller_dep: Option<str> = if deps.caller_dep is .None && deps.maybe_user {
+                if probe_uses_caller(tables[i].view[0], tables, lake) { .Some("query depends on caller (user)") } else { .None }
             } else { .None }
-            let (res, projected) = evaluate_mv_freshness(mv, st_table, st_path, deps, mut lake, allow_grace, now_ms, extra_non_det, pool)
+            let (res, projected) = evaluate_mv_freshness(mv, st_table, st_path, deps, mut lake, allow_grace, now_ms, extra_caller_dep, pool)
             let shown: str = clean_table_name(vpath)
             choices.push(MatViewChoice { name: move shown, used_storage: res.fresh, reason: res.reason.clone() })
             if res.fresh {
@@ -825,4 +846,117 @@ priv fn resolve_matviews(
         tables[idx].view = []
     }
     choices
+}
+
+/// Formats `PARTITIONED BY (...)` from `t`'s default partition spec, or empty when unpartitioned.
+priv fn format_partition_sql(t: tabular.Table) -> str {
+    let .Some(spec) = t.spec(t.default_spec_id) else { return "" }
+    let items: Vec<str> = []
+    for pf in spec.fields {
+        let .Some(f) = t.field_by_id(pf.source_id) else { continue }
+        let col: str = exec.shown_name(f.name)
+        let part: str = match pf.transform {
+            .Identity => col,
+            .Year => "year($col)",
+            .Month => "month($col)",
+            .Day => "day($col)",
+            .Hour => "hour($col)",
+            .Bucket { n } => "bucket($n, $col)",
+            .Truncate { width } => "truncate($width, $col)",
+            .Void | .Unknown => continue,
+        }
+        items.push(move part)
+    }
+    if items.len() == 0 { "" } else { " PARTITIONED BY (${std.text.join(items, ", ")})" }
+}
+
+/// Human-readable representation of a `ledger.Shape` for column-drift errors.
+priv fn describe_shape(s: ledger.Shape) -> str {
+    match s {
+        .One { name } => name.clone(),
+        .List { item } => "list<${describe_shape(item)}>",
+        .Map { key, value } => "map<${describe_shape(key)}, ${describe_shape(value)}>",
+        .Struct { names, items } => {
+            let fs: Vec<str> = ["${names[i]}: ${describe_shape(items[i])}" for i in 0..names.len()]
+            "struct<${std.text.join(fs, ", ")}>"
+        }
+    }
+}
+
+/// Human-readable description of a storage column's effective type (including declared/fixed-length details).
+priv fn describe_col_type(c: ledger.NewColumn) -> str {
+    let base: str = if c.declared.len() > 0 && c.declared[0].len() > 0 { c.declared[0].clone() } else { describe_shape(c.typ) }
+    if c.length > 0 { "$base[${c.length}]" } else { base }
+}
+
+/// Verifies before any refresh (full, incremental, or `none`) that the bound query's output columns
+/// match the view's stored schema and the storage table's columns in count, names, order, and types.
+priv fn verify_refresh_columns(
+    j: Job,
+    mv_name: Vec<str>,
+    v: ledger.View,
+    vi: ViewInfo,
+    storage: ledger.Open,
+    opened: Vec<TableInfo>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let mv_label: str = std.text.join(mv_name, ".")
+    let q: sql.Query = whole_of(mv_name)
+    q.zone = j.zone.clone()
+    q.arrows = j.arrows
+    q.collation = j.collation.clone()
+    let tables: Vec<TableInfo> = opened.clone()
+    let names: Names = names_in(vi.query)
+    let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, j.text, [], mut lake, pool, j.limits.scan)?
+    let need_reg: bool = query_uses_regclass(q, tables, [], lake)
+    let regclasses: Option<str> = maybe_regclasses(need_reg, mut lake, pool)?
+    let now: i64 = lake.now()
+    if has_pending(tables) {
+        let probe: Statement = bind_with_tables(q, mut tables, [], pivots, now, exec.Luck.seeded(0), false, lake.caller, [], [], regclasses, lake.pg_wire) catch { e => fail located(j.text, e) }
+        let opt_probe: Statement = optimize(probe)
+        let _ = resolve_pending(opt_probe, mut tables, mut lake, pool, j.limits)?
+    }
+    let s_query: Statement = bind_with_tables(q, mut tables, [], pivots, now, exec.Luck.seeded(0), false, lake.caller, [], [], regclasses, lake.pg_wire) catch { e => fail located(j.text, e) }
+    let p_query = Prepared { statement: s_query.clone(), tables: move tables }
+    let got_cols: Vec<ledger.NewColumn> = columns_for(p_query.statement, origins(p_query), [], false)?
+
+    if got_cols.len() != v.schema_columns.len() {
+        fail said("materialized view $mv_label columns changed (query returns ${got_cols.len()} columns, stored view has ${v.schema_columns.len()}); run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+    }
+    for i in 0..got_cols.len() {
+        if got_cols[i].name != v.schema_columns[i] {
+            fail said("materialized view $mv_label column ${i + 1} changed from ${v.schema_columns[i]} to ${got_cols[i].name}; run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+        }
+    }
+    let .Some(projected) = project_storage_for_view(storage.table, v.schema_columns) else {
+        for want in v.schema_columns {
+            let exists: bool = storage.table.fields.any(|f: tabular.Field| -> bool { !f.inside && std.text.eq_ignore_ascii_case(f.name, want) })
+            if !exists {
+                fail said("materialized view $mv_label column $want is missing from the storage table; run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+            }
+        }
+        fail said("materialized view $mv_label storage table columns do not match the view schema; run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+    }
+    // Bind `SELECT *` against the projected storage table so types (including HUGEINT, ENUM, INT[2], NULL) pass through the exact same `columns_for` pipeline.
+    let dummy: Vec<str> = ["\0mv_stor"]
+    let sq: sql.Query = whole_of(dummy)
+    sq.zone = j.zone.clone()
+    sq.arrows = j.arrows
+    sq.collation = j.collation.clone()
+    let st_tables: Vec<TableInfo> = [TableInfo { path: move dummy, table: move projected, origin: .Builtin }]
+    let s_stor: Statement = bind_with_tables(sq, mut st_tables, [], [], now, exec.Luck.seeded(0), false, lake.caller, [], [], .None, lake.pg_wire) catch { e => fail located(j.text, e) }
+    let p_stor = Prepared { statement: s_stor.clone(), tables: move st_tables }
+    let have_cols: Vec<ledger.NewColumn> = columns_for(p_stor.statement, origins(p_stor), [], false)?
+
+    if got_cols.len() != have_cols.len() {
+        fail said("materialized view $mv_label columns changed; run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+    }
+    for i in 0..got_cols.len() {
+        let g: view ledger.NewColumn = got_cols[i]
+        let h: view ledger.NewColumn = have_cols[i]
+        if g.typ != h.typ || g.declared != h.declared || g.length != h.length || g.inner_lengths != h.inner_lengths || g.collations != h.collations {
+            fail said("materialized view $mv_label column ${i + 1} (${g.name}) changed type from ${describe_col_type(h)} to ${describe_col_type(g)}; run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+        }
+    }
 }

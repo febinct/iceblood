@@ -1,0 +1,2031 @@
+/// Converts XML documents into canonical newline-delimited JSON objects (one per record)
+/// and provides structural sniffing over sampled XML records.
+///
+/// Built directly on [[xmlread.Reader]] without recursion, using integer-interned element paths
+/// (eliminating dot-path ambiguity and per-element string allocations) and flat reusable buffers
+/// bounded by `most_unpacked`, `--memory`, and periodic cancellation checks. Errors report file
+/// and line and never dump document content.
+namespace scan
+
+/// Unpacked file size threshold (16 MB): files at or below this size are sampled in full by default.
+pub const XML_FULL_SAMPLE_BYTES: u64 = 16_777_216
+
+priv const NO_PATH: u32 = 0xffff_ffff
+priv const NO_SLOT: u32 = 0xffff_ffff
+priv const NO_RUN: u32 = 0xffff_ffff
+
+/// Scalar type-fit summary collected in a single sniffing pass for one XML path.
+@derive(Copy, Eq, Show)
+pub struct XmlTypeFit {
+    /// Count of non-null scalar values seen at this path.
+    pub non_nulls: u64 = 0,
+    /// Whether an empty element became `{}` (`empty_elements = 'object'`).
+    pub saw_empty_obj: bool = false,
+    /// Whether a text or empty-string scalar value was seen.
+    pub saw_text: bool = false,
+    pub fit_bool: bool = true,
+    pub fit_whole: bool = true,
+    pub fit_double: bool = true,
+    pub maybe_temporal: bool = true,
+    pub saw_iso_date: bool = false,
+    pub saw_iso_ts: bool = false,
+    pub saw_iso_tz: bool = false,
+    pub saw_plain_time: bool = false,
+    pub saw_other_temporal: bool = false,
+}
+
+/// Merges two [[XmlTypeFit]] summaries from different files or records.
+pub fn merge_xml_type_fit(a: XmlTypeFit, b: XmlTypeFit) -> XmlTypeFit {
+    if a.non_nulls == 0 && !a.saw_empty_obj && !a.saw_text { return b }
+    if b.non_nulls == 0 && !b.saw_empty_obj && !b.saw_text { return a }
+    XmlTypeFit {
+        non_nulls: a.non_nulls + b.non_nulls,
+        saw_empty_obj: a.saw_empty_obj || b.saw_empty_obj,
+        saw_text: a.saw_text || b.saw_text,
+        fit_bool: a.fit_bool && b.fit_bool,
+        fit_whole: a.fit_whole && b.fit_whole,
+        fit_double: a.fit_double && b.fit_double,
+        maybe_temporal: a.maybe_temporal && b.maybe_temporal,
+        saw_iso_date: a.saw_iso_date || b.saw_iso_date,
+        saw_iso_ts: a.saw_iso_ts || b.saw_iso_ts,
+        saw_iso_tz: a.saw_iso_tz || b.saw_iso_tz,
+        saw_plain_time: a.saw_plain_time || b.saw_plain_time,
+        saw_other_temporal: a.saw_other_temporal || b.saw_other_temporal,
+    }
+}
+
+/// Structural and scalar-type summary of sampled XML records from one file.
+pub struct XmlSniff {
+    /// Top-level column keys in order of first appearance.
+    pub column_order: Vec<str> = [],
+    /// Element `\0`-joined paths seen more than once inside any sampled parent.
+    pub repeated: Vec<str> = [],
+    /// Element `\0`-joined paths seen with attributes or child elements in any sampled record.
+    pub structs: Vec<str> = [],
+    /// `\0`-joined paths of known nested struct fields (depth >= 2).
+    pub nested_known: Vec<str> = [],
+    /// `\0`-joined paths of child elements seen with non-whitespace scalar text (no children/attrs).
+    pub scalar_text_paths: Vec<str> = [],
+    /// Field `\0`-joined paths seen populated from XML attributes (using unprefixed plain names).
+    pub attr_paths: Vec<str> = [],
+    /// Field `\0`-joined paths seen populated from XML element text/children.
+    pub elem_paths: Vec<str> = [],
+    /// Top-level column order items: `(plain_name, is_attr)` in order of first appearance.
+    pub col_events: Vec<(str, bool)> = [],
+    /// Nested struct field events: `(parent_path, plain_name, is_attr)` in order of first appearance.
+    pub nested_events: Vec<(str, str, bool)> = [],
+    /// Per-path scalar type-fit summaries (`(\0-joined path, XmlTypeFit)`).
+    pub fits: Vec<(str, XmlTypeFit)> = [],
+    /// Non-ISO temporal text samples per `\0`-joined path (empty for non-temporal or plain ISO columns).
+    pub other_temporal: Vec<(str, Vec<str>)> = [],
+    /// Number of sampled records seen.
+    pub records: u64 = 0,
+    /// Approximate bytes covered by the sampled records.
+    pub sample_bytes: u64 = 0,
+    /// Document root element name (for error messages when `record_element` matches nothing).
+    pub root_seen: str = "",
+    /// Whether `root_element` matched (always true when `root_element` is empty and a root was seen).
+    pub matched_root: bool = false,
+}
+
+// ---- Path & Attribute Interners ----
+
+@overflow(wrap)
+priv fn hash_path_key(parent: u32, prefix: [u8], name: [u8], keep_ns: bool) -> u64 {
+    let h: u64 = 0xcbf29ce484222325 ^ parent.to_u64()
+    h = h * 0x100000001b3
+    if keep_ns && prefix.len() > 0 {
+        for b in prefix {
+            h = (h ^ b.to_u64()) * 0x100000001b3
+        }
+        h = (h ^ 58u64) * 0x100000001b3
+    }
+    for b in name {
+        h = (h ^ b.to_u64()) * 0x100000001b3
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn hash_str_key(parent: u32, s: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325 ^ parent.to_u64()
+    h = h * 0x100000001b3
+    for b in s {
+        h = (h ^ b.to_u64()) * 0x100000001b3
+    }
+    h
+}
+
+priv fn path_name_matches(stored: [u8], prefix: [u8], name: [u8], keep_ns: bool) -> bool {
+    if keep_ns && prefix.len() > 0 {
+        if stored.len() != prefix.len() + 1 + name.len() { return false }
+        if !std.bytes.eq(stored[..prefix.len()], prefix) { return false }
+        if stored[prefix.len()] != ':' { return false }
+        return std.bytes.eq(stored[prefix.len() + 1..], name)
+    }
+    std.bytes.eq(stored, name)
+}
+
+priv struct PathEntry {
+    priv hash: u64,
+    priv parent: u32,
+    priv name: str,
+    /// Pre-escaped `"name":` bytes for fast JSON emission.
+    priv json_key_colon: Vec<u8>,
+    priv is_list: bool = false,
+    priv is_struct: bool = false,
+    priv allow_any: bool = false,
+    priv is_known: bool = false,
+    priv attr_collides: bool = false,
+    priv skip_subtree: bool = false,
+    priv col_slot: u32 = NO_SLOT,
+}
+
+priv struct PathTable {
+    priv entries: Vec<PathEntry>,
+    priv slots: Vec<u32>,
+    priv wild_list: Map<str, bool>,
+    priv name_bytes: u64 = 0,
+    priv check_schema: bool = false,
+    priv check_unknown: bool = false,
+}
+
+priv fn PathTable.new(opt: XmlPack, for_convert: bool) -> PathTable {
+    let root = PathEntry {
+        hash: 0,
+        parent: 0,
+        name: "",
+        json_key_colon: [],
+        is_known: true,
+    }
+    let pt = PathTable {
+        entries: [move root],
+        slots: Vec.filled<u32>(64, NO_PATH),
+        wild_list: Map.new(),
+        name_bytes: 0,
+        check_schema: for_convert && opt.check_schema,
+        check_unknown: for_convert && opt.check_unknown,
+    }
+    // Pre-register wildcard force_list names (encoded with leading `\0`).
+    for f in opt.force_list {
+        if f.len() > 0 && f.byte(0) == 0 {
+            pt.wild_list.insert(f[1..].clone(), true)
+        }
+    }
+    // Pre-populate exact paths before enabling `skip_subtree` on unseen top-level elements.
+    let saved_check: bool = pt.check_schema
+    pt.check_schema = false
+    for i in 0..opt.column_order.len() {
+        let pid: u32 = pt.intern_str(0, opt.column_order[i])
+        pt.entries[pid.to_u64()].is_known = true
+        if pt.entries[pid.to_u64()].col_slot == NO_SLOT {
+            pt.entries[pid.to_u64()].col_slot = i.to_u32()
+        }
+    }
+    for p in opt.nested_known {
+        let pid: u32 = pt.intern_encoded_path(p)
+        if pid != 0 { pt.entries[pid.to_u64()].is_known = true }
+    }
+    for f in opt.force_list {
+        if f.len() == 0 || f.byte(0) == 0 { continue }
+        let pid: u32 = pt.intern_encoded_path(f)
+        if pid != 0 { pt.entries[pid.to_u64()].is_list = true }
+    }
+    for f in opt.force_struct {
+        let pid: u32 = pt.intern_encoded_path(f)
+        if pid != 0 { pt.entries[pid.to_u64()].is_struct = true }
+    }
+    for f in opt.allow_any {
+        let pid: u32 = pt.intern_encoded_path(f)
+        if pid != 0 { pt.entries[pid.to_u64()].allow_any = true }
+    }
+    for f in opt.colliding_attrs {
+        let pid: u32 = pt.intern_encoded_path(f)
+        if pid != 0 { pt.entries[pid.to_u64()].attr_collides = true }
+    }
+    // Propagate `allow_any` downward to any already-interned descendants.
+    for i in 1..pt.entries.len() {
+        let par: u64 = pt.entries[i].parent.to_u64()
+        if pt.entries[par].allow_any { pt.entries[i].allow_any = true }
+    }
+    pt.check_schema = saved_check
+    pt
+}
+
+priv fn PathTable.bytes(pt: PathTable) -> u64 {
+    pt.entries.cap() * std.mem.size_of<PathEntry>() + pt.slots.cap() * 4 + pt.name_bytes
+}
+
+priv fn PathTable.grow(mut pt: PathTable) {
+    let new_len: u64 = pt.slots.len() * 2
+    let mask: u64 = new_len - 1
+    let ns: Vec<u32> = Vec.filled<u32>(new_len, NO_PATH)
+    for id in 1..pt.entries.len() {
+        let idx: u64 = pt.entries[id].hash & mask
+        while ns[idx] != NO_PATH { idx = (idx + 1) & mask }
+        ns[idx] = id.to_u32()
+    }
+    pt.slots = move ns
+}
+
+priv fn make_json_key_colon(name: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(name.len() + 3)
+    json.put_text(std.bytes.of_str(name), mut out)
+    out.push(':')
+    out
+}
+
+priv fn PathTable.insert_entry(mut pt: PathTable, hash: u64, parent: u32, move ename: str) -> u32 {
+    if (pt.entries.len() + 1) * 2 >= pt.slots.len() { pt.grow() }
+    let mask: u64 = pt.slots.len() - 1
+    let idx: u64 = hash & mask
+    while pt.slots[idx] != NO_PATH { idx = (idx + 1) & mask }
+    let par_any: bool = pt.entries[parent.to_u64()].allow_any
+    let par_skip: bool = pt.entries[parent.to_u64()].skip_subtree
+    let is_wild_list: bool = pt.wild_list.lookup(ename) is .Some(_)
+    let skip_sub: bool = par_skip || (pt.check_schema && !pt.check_unknown && !par_any && (parent == 0 || pt.entries[parent.to_u64()].is_struct))
+    let jk: Vec<u8> = make_json_key_colon(ename)
+    pt.name_bytes += ename.len() + jk.cap()
+    let id: u32 = pt.entries.len().to_u32()
+    pt.entries.push(PathEntry {
+        hash: hash,
+        parent: parent,
+        name: move ename,
+        json_key_colon: move jk,
+        is_list: is_wild_list,
+        is_struct: false,
+        allow_any: par_any,
+        is_known: false,
+        skip_subtree: skip_sub,
+        col_slot: NO_SLOT,
+    })
+    pt.slots[idx] = id
+    id
+}
+
+priv fn PathTable.intern_tag(mut pt: PathTable, parent: u32, prefix: [u8], name: [u8], mode: XmlNamespaces) -> u32 {
+    let keep_ns: bool = mode == .Keep && prefix.len() > 0
+    let h: u64 = hash_path_key(parent, prefix, name, keep_ns)
+    let mask: u64 = pt.slots.len() - 1
+    let idx: u64 = h & mask
+    loop {
+        let slot: u32 = pt.slots[idx]
+        if slot == NO_PATH { break }
+        let e: view PathEntry = pt.entries[slot.to_u64()]
+        if e.hash == h && e.parent == parent && path_name_matches(std.bytes.of_str(e.name), prefix, name, keep_ns) {
+            return slot
+        }
+        idx = (idx + 1) & mask
+    }
+    let ename: str = xml_format_name(prefix, name, mode)
+    pt.insert_entry(h, parent, move ename)
+}
+
+priv fn PathTable.lookup_str(pt: PathTable, parent: u32, name: str) -> u32 {
+    let nb: [u8] = std.bytes.of_str(name)
+    let h: u64 = hash_str_key(parent, nb)
+    let mask: u64 = pt.slots.len() - 1
+    let idx: u64 = h & mask
+    loop {
+        let slot: u32 = pt.slots[idx]
+        if slot == NO_PATH { return NO_PATH }
+        let e: view PathEntry = pt.entries[slot.to_u64()]
+        if e.hash == h && e.parent == parent && std.bytes.eq(std.bytes.of_str(e.name), nb) {
+            return slot
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+priv fn PathTable.intern_str(mut pt: PathTable, parent: u32, name: str) -> u32 {
+    let nb: [u8] = std.bytes.of_str(name)
+    let h: u64 = hash_str_key(parent, nb)
+    let mask: u64 = pt.slots.len() - 1
+    let idx: u64 = h & mask
+    loop {
+        let slot: u32 = pt.slots[idx]
+        if slot == NO_PATH { break }
+        let e: view PathEntry = pt.entries[slot.to_u64()]
+        if e.hash == h && e.parent == parent && std.bytes.eq(std.bytes.of_str(e.name), nb) {
+            return slot
+        }
+        idx = (idx + 1) & mask
+    }
+    pt.insert_entry(h, parent, name.clone())
+}
+
+priv fn PathTable.intern_encoded_path(mut pt: PathTable, encoded: str) -> u32 {
+    if encoded.len() == 0 { return 0 }
+    let cur: u32 = 0
+    for seg in encoded.split("\0") {
+        cur = pt.intern_str(cur, seg)
+    }
+    cur
+}
+
+/// Encodes `pid` as `\0`-joined segments from record root.
+priv fn PathTable.encode_id(pt: PathTable, pid: u32) -> str {
+    if pid == 0 { return "" }
+    if pt.entries[pid.to_u64()].parent == 0 { return pt.entries[pid.to_u64()].name.clone() }
+    let segs: Vec<str> = []
+    let cur: u32 = pid
+    while cur != 0 {
+        segs.push(pt.entries[cur.to_u64()].name.clone())
+        cur = pt.entries[cur.to_u64()].parent
+    }
+    segs.reverse()
+    std.text.join(segs, "\0")
+}
+
+/// Formats `pid` as `/`-separated path for human-readable error messages.
+priv fn PathTable.display_path(pt: PathTable, pid: u32) -> str {
+    if pid == 0 { return "" }
+    if pt.entries[pid.to_u64()].parent == 0 { return pt.entries[pid.to_u64()].name.clone() }
+    let segs: Vec<str> = []
+    let cur: u32 = pid
+    while cur != 0 {
+        segs.push(pt.entries[cur.to_u64()].name.clone())
+        cur = pt.entries[cur.to_u64()].parent
+    }
+    segs.reverse()
+    std.text.join(segs, "/")
+}
+
+priv struct AttrNameEntry {
+    priv hash: u64,
+    priv plain_name: str,
+    priv prefixed_name: str,
+}
+
+priv struct AttrNameTable {
+    priv entries: Vec<AttrNameEntry>,
+    priv slots: Vec<u32>,
+    priv prefix: str,
+    priv name_bytes: u64 = 0,
+}
+
+priv fn AttrNameTable.new(attr_prefix: str) -> AttrNameTable {
+    AttrNameTable {
+        entries: [],
+        slots: Vec.filled<u32>(32, NO_PATH),
+        prefix: attr_prefix.clone(),
+        name_bytes: 0,
+    }
+}
+
+priv fn AttrNameTable.bytes(at: AttrNameTable) -> u64 {
+    at.entries.cap() * std.mem.size_of<AttrNameEntry>() + at.slots.cap() * 4 + at.name_bytes
+}
+
+priv fn AttrNameTable.grow(mut at: AttrNameTable) {
+    let new_len: u64 = at.slots.len() * 2
+    let mask: u64 = new_len - 1
+    let ns: Vec<u32> = Vec.filled<u32>(new_len, NO_PATH)
+    for id in 0..at.entries.len() {
+        let idx: u64 = at.entries[id].hash & mask
+        while ns[idx] != NO_PATH { idx = (idx + 1) & mask }
+        ns[idx] = id.to_u32()
+    }
+    at.slots = move ns
+}
+
+priv fn AttrNameTable.intern(mut at: AttrNameTable, prefix: [u8], name: [u8], mode: XmlNamespaces) -> u32 {
+    let keep_ns: bool = mode == .Keep && prefix.len() > 0
+    let h: u64 = hash_path_key(0, prefix, name, keep_ns)
+    let mask: u64 = at.slots.len() - 1
+    let idx: u64 = h & mask
+    loop {
+        let slot: u32 = at.slots[idx]
+        if slot == NO_PATH { break }
+        let e: view AttrNameEntry = at.entries[slot.to_u64()]
+        if e.hash == h && path_name_matches(std.bytes.of_str(e.plain_name), prefix, name, keep_ns) {
+            return slot
+        }
+        idx = (idx + 1) & mask
+    }
+    if (at.entries.len() + 1) * 2 >= at.slots.len() { at.grow() }
+    let mask2: u64 = at.slots.len() - 1
+    let idx2: u64 = h & mask2
+    while at.slots[idx2] != NO_PATH { idx2 = (idx2 + 1) & mask2 }
+    let plain: str = xml_format_name(prefix, name, mode)
+    let prefixed: str = "${at.prefix}$plain"
+    at.name_bytes += plain.len() + prefixed.len()
+    let id: u32 = at.entries.len().to_u32()
+    at.entries.push(AttrNameEntry { hash: h, plain_name: move plain, prefixed_name: move prefixed })
+    at.slots[idx2] = id
+    id
+}
+
+// ---- Flat Converter & Sniff Frames ----
+
+@derive(Copy)
+priv struct AttrSpan {
+    priv attr_name_id: u32,
+    priv line: u32,
+    priv from: u64,
+    priv to: u64,
+}
+
+@derive(Copy)
+priv struct ChildRun {
+    priv path_id: u32,
+    priv count: u32,
+    priv line: u32,
+    priv next_same: u32,
+    priv from: u64,
+    priv to: u64,
+    priv poisoned: bool,
+}
+
+@derive(Copy)
+priv struct XmlFrame {
+    priv path_id: u32,
+    priv line: u32,
+    priv attrs_from: u64,
+    priv runs_from: u64,
+    priv arena_from: u64,
+    priv text_from: u64,
+    priv own_text_non_ws: bool = false,
+    priv capturing_raw: bool = false,
+    priv skip_subtree: bool = false,
+    priv raw_start: u64 = 0,
+    priv raw_set: bool = false,
+    priv raw_depth: u64 = 0,
+}
+
+@derive(Copy)
+priv struct SniffFrame {
+    priv path_id: u32,
+    priv gen: u64,
+    priv attrs_from: u64,
+    priv kids_from: u64,
+    priv text_from: u64,
+    priv has_text: bool = false,
+    priv capturing_raw: bool = false,
+    priv raw_depth: u64 = 0,
+}
+
+@derive(Copy)
+priv struct EmittedField {
+    priv path_id: u32,
+    priv is_attr: bool,
+    priv is_text: bool,
+    priv as_list: bool,
+    priv poisoned: bool,
+    priv idx: u32,
+}
+
+/// Reusable scratch buffers for `emit_object` (zero per-record allocations).
+priv struct EmitScratch {
+    priv cur_gen: u64 = 0,
+    priv seen_gen: Vec<u64> = [],
+    priv attr_gen: Vec<u64> = [],
+    priv first_run: Vec<u32> = [],
+    priv last_run: Vec<u32> = [],
+    priv total_count: Vec<u64> = [],
+    priv poisoned: Vec<bool> = [],
+    priv ordered_pids: Vec<u32> = [],
+    priv fields: Vec<EmittedField> = [],
+    priv slot_gen: Vec<u64> = [],
+    priv slot_val: Vec<u32> = [],
+    priv sparse_slots: Vec<(u32, u32)> = [],
+}
+
+priv fn EmitScratch.ensure(mut es: EmitScratch, n_paths: u64, n_cols: u64) {
+    while es.seen_gen.len() < n_paths {
+        es.seen_gen.push(0)
+        es.attr_gen.push(0)
+        es.first_run.push(NO_RUN)
+        es.last_run.push(NO_RUN)
+        es.total_count.push(0)
+        es.poisoned.push(false)
+    }
+    while es.slot_gen.len() < n_cols {
+        es.slot_gen.push(0)
+        es.slot_val.push(0)
+    }
+}
+
+priv fn EmitScratch.bytes(es: EmitScratch) -> u64 {
+    (es.seen_gen.cap() + es.attr_gen.cap() + es.total_count.cap() + es.slot_gen.cap()) * 8
+        + (es.first_run.cap() + es.last_run.cap() + es.ordered_pids.cap() + es.slot_val.cap()) * 4
+        + es.poisoned.cap()
+        + es.fields.cap() * std.mem.size_of<EmittedField>()
+        + es.sparse_slots.cap() * 8
+}
+
+// ---- Helpers ----
+
+priv fn xml_error(url: str, e: xmlread.XmlError) -> ScanError {
+    .Packed { url: objstore.shown_url(url), what: "line ${e.line}: ${e.what}" }
+}
+
+priv fn check_halt(halt: Option<view std.sync.Atomic<bool>>) fails { ScanError } {
+    if halt is .Some(flag) {
+        if is_halted(flag) { fail .Cancelled }
+    }
+}
+
+priv fn check_mem(used: u64, mem_limit: u64, most: u64, url: str) fails { ScanError } {
+    if mem_limit < std.u64.MAX && used > mem_limit {
+        fail .Memory { what: "out of memory: XML conversion uses ${used / 1_000_000} MB, exceeding memory limit of ${mem_limit / 1_000_000} MB. More of --memory allows more" }
+    }
+    if used > most {
+        fail .Packed { url: objstore.shown_url(url), what: "unpacked XML exceeds limit of $most bytes" }
+    }
+}
+
+priv fn xml_format_name(prefix: [u8], name: [u8], mode: XmlNamespaces) -> str {
+    let local: str = std.text.from_utf8_lossy(name)
+    if mode == .Keep && prefix.len() > 0 {
+        "${std.text.from_utf8_lossy(prefix)}:$local"
+    } else {
+        local
+    }
+}
+
+priv fn is_xmlns_attr(prefix: [u8], name: [u8]) -> bool {
+    std.bytes.eq(prefix, "xmlns") || (prefix.len() == 0 && std.bytes.eq(name, "xmlns"))
+}
+
+priv fn strip_record_target(spec: str) -> str {
+    if spec.starts_with("//") { spec[2..].clone() } else { spec.clone() }
+}
+
+priv fn tag_matches_target(prefix: [u8], name: [u8], mode: XmlNamespaces, target: [u8]) -> bool {
+    path_name_matches(target, prefix, name, mode == .Keep && prefix.len() > 0)
+}
+
+priv fn is_all_xml_ws(b: [u8]) -> bool {
+    for c in b {
+        if !(c == ' ' || c == '\t' || c == '\n' || c == '\r') { return false }
+    }
+    true
+}
+
+priv fn is_null_text(b: [u8], nulls: Vec<str>) -> bool {
+    if nulls.len() == 0 { return false }
+    for n in nulls {
+        if std.bytes.eq(b, std.bytes.of_str(n)) { return true }
+    }
+    false
+}
+
+/// How many records to sample from an XML file: `Default(n)` inspects all records for files
+/// up to [[XML_FULL_SAMPLE_BYTES]] (16 MB) unpacked and caps at `n` above that; `Explicit(n)` honors `n`.
+@derive(Copy, Eq, Show)
+pub enum XmlSample {
+    Default(u64)
+    Explicit(u64)
+}
+
+priv fn effective_xml_sample_rows(unpacked_len: u64, sample: XmlSample) -> u64 {
+    match sample {
+        .Default(n) => if unpacked_len <= XML_FULL_SAMPLE_BYTES { std.u64.MAX } else { n },
+        .Explicit(n) => n,
+    }
+}
+
+/// Decompresses outer `.gz`/`.zst` wrapper if `opt.compression != .None`, bounded by `most_unpacked` and `mem_limit`.
+priv fn xml_outer_bytes(url: str, raw: [u8], opt: XmlPack, mem_limit: u64, halt: Option<view std.sync.Atomic<bool>>) -> Option<Vec<u8>> fails { ScanError } {
+    if opt.compression == .None { return .None }
+    check_halt(halt)?
+    let unpacked_cap: u64 = most_unpacked(raw.len())
+    let mem_cap: u64 = if mem_limit < std.u64.MAX { if mem_limit > raw.len() { mem_limit - raw.len() } else { 0 } } else { std.u64.MAX }
+    let most: u64 = std.num.min(unpacked_cap, mem_cap)
+    let out: Vec<u8> = []
+    let ok: bool = match opt.compression {
+        .Gzip => (try std.compress.gzip.decompress_into(raw, most, mut out)) is .Ok(_),
+        .Zstd => (try std.compress.zstd.decompress_into(raw, most, mut out)) is .Ok(_),
+        _ => false,
+    }
+    if !ok {
+        if mem_limit < std.u64.MAX && mem_cap < unpacked_cap && out.len() >= mem_cap / 2 {
+            fail .Memory { what: "out of memory: unpacking XML exceeds memory limit of ${mem_limit / 1_000_000} MB. More of --memory allows more" }
+        }
+        fail .Packed { url: objstore.shown_url(url), what: "it isn't packed with ${if opt.compression == .Gzip { "gzip" } else { "Zstandard" }}, is damaged, or unpacks to more than $most bytes" }
+    }
+    .Some(move out)
+}
+
+// ---- Structural Sniffing ----
+
+/// Structurally sniffs sampled records from `raw`, discovering column order, repeated child paths,
+/// struct paths, nested struct fields, attribute-only paths, and scalar type fits.
+pub fn sniff_xml_bytes(
+    url: str,
+    raw: [u8],
+    opt: XmlPack,
+    lax: bool,
+    sample: XmlSample,
+    mem_limit: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+) -> XmlSniff fails { ScanError } {
+    let decomp: Option<Vec<u8>> = xml_outer_bytes(url, raw, opt, mem_limit, halt)?
+    if decomp is .Some(plain) {
+        let eff_rows: u64 = effective_xml_sample_rows(plain.len(), sample)
+        sniff_xml_inner(url, plain, opt, lax, eff_rows, mem_limit, raw.len() + plain.cap(), halt)?
+    } else {
+        let eff_rows: u64 = effective_xml_sample_rows(raw.len(), sample)
+        sniff_xml_inner(url, raw, opt, lax, eff_rows, mem_limit, raw.len(), halt)?
+    }
+}
+
+/// Structurally sniffs an XML `PlainFile`, memory-mapping local uncompressed files directly
+/// without copying the whole file.
+pub fn sniff_xml_file(
+    k: u64,
+    f: PlainFile,
+    opt: XmlPack,
+    lax: bool,
+    sample: XmlSample,
+    pool: objstore.Pool,
+    mem_limit: u64,
+) -> XmlSniff needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    if objstore.is_local(f.url) && opt.compression == .None {
+        if f.size == 0 { return XmlSniff {} }
+        let path: str = objstore.local_path(f.url).clone()
+        let m: std.ReadMap = open_map(path)?
+        defer close_map(move m)
+        let b: [u8] = m.view_of()
+        pool.note_fs("OPEN", path, 0, 0)
+        pool.note_fs("READ", path, std.num.min(b.len(), XML_FULL_SAMPLE_BYTES), 0)
+        let eff_rows: u64 = effective_xml_sample_rows(b.len(), sample)
+        return sniff_xml_inner(f.url, b, opt, lax, eff_rows, mem_limit, 0, .Some(pool.halted()))?
+    }
+    let raw: Vec<u8> = read_head(k, f, std.u64.MAX, pool)?
+    sniff_xml_bytes(f.url, raw, opt, lax, sample, mem_limit, .Some(pool.halted()))?
+}
+
+priv fn is_xml_ws_b(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn is_xml_bool_bytes(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n == 2 {
+        return (b[0] | 32) == 'n' && (b[1] | 32) == 'o'
+    }
+    if n == 3 {
+        return (b[0] | 32) == 'y' && (b[1] | 32) == 'e' && (b[2] | 32) == 's'
+    }
+    if n == 4 {
+        return (b[0] | 32) == 't' && (b[1] | 32) == 'r' && (b[2] | 32) == 'u' && (b[3] | 32) == 'e'
+    }
+    if n == 5 {
+        return (b[0] | 32) == 'f' && (b[1] | 32) == 'a' && (b[2] | 32) == 'l' && (b[3] | 32) == 's' && (b[4] | 32) == 'e'
+    }
+    false
+}
+
+priv fn is_xml_whole_bytes(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    let from: u64 = if b[0] == '-' { 1 } else { 0 }
+    let digits: u64 = b.len() - from
+    if digits == 0 || digits > 19 { return false }
+    if from == 1 && digits == 1 && b[1] == '0' { return false }
+    if digits > 1 && b[from] == '0' { return false }
+    for i in from..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    if digits < 19 { return true }
+    let parsed: Option<i64> = try std.text.parse_i64(std.text.from_utf8_lossy(b))
+    parsed is .Some(_)
+}
+
+priv fn is_xml_decimal_bytes(b: [u8]) -> bool {
+    if b.len() < 3 { return false }
+    let from: u64 = if b[0] == '-' { 1 } else { 0 }
+    let dot: u64 = b.len()
+    for i in from..b.len() {
+        if b[i] == '.' { dot = i; break }
+    }
+    if dot == from || dot + 1 >= b.len() { return false }
+    if dot - from > 1 && b[from] == '0' { return false }
+    for i in from..dot {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    for i in dot + 1..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn is_plain_time_bytes(b: [u8]) -> bool {
+    if b.len() < 8 || b.len() > 15 { return false }
+    if b[2] != ':' || b[5] != ':' { return false }
+    for idx in [0u64, 1, 3, 4, 6, 7] {
+        if b[idx] < '0' || b[idx] > '9' { return false }
+    }
+    let hh: u64 = (b[0] - '0').to_u64() * 10 + (b[1] - '0').to_u64()
+    let mm: u64 = (b[3] - '0').to_u64() * 10 + (b[4] - '0').to_u64()
+    let ss: u64 = (b[6] - '0').to_u64() * 10 + (b[7] - '0').to_u64()
+    if hh > 23 || mm > 59 || ss > 59 { return false }
+    if b.len() == 8 { return true }
+    if b[8] != '.' || b.len() == 9 { return false }
+    for i in 9..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn is_iso_tz_bytes(b: [u8]) -> bool {
+    if b.len() < 20 || b.len() > 35 { return false }
+    if !(b[10] == 'T' || b[10] == ' ') { return false }
+    let tz_at: u64 = b.len()
+    for i in 11..b.len() {
+        if b[i] == 'Z' || b[i] == 'z' || b[i] == '+' || b[i] == '-' {
+            tz_at = i
+            break
+        }
+    }
+    if tz_at == b.len() { return false }
+    if plain_moment(b[..tz_at]) is .None { return false }
+    let rest: [u8] = b[tz_at..]
+    if rest.len() == 1 { return rest[0] == 'Z' || rest[0] == 'z' }
+    if !(rest[0] == '+' || rest[0] == '-') { return false }
+    if rest.len() == 3 {
+        if rest[1] < '0' || rest[1] > '9' || rest[2] < '0' || rest[2] > '9' { return false }
+        let hh: u64 = (rest[1] - '0').to_u64() * 10 + (rest[2] - '0').to_u64()
+        return hh <= 14
+    }
+    if rest.len() == 5 {
+        for idx in [1u64, 2, 3, 4] { if rest[idx] < '0' || rest[idx] > '9' { return false } }
+        let hh: u64 = (rest[1] - '0').to_u64() * 10 + (rest[2] - '0').to_u64()
+        let mm: u64 = (rest[3] - '0').to_u64() * 10 + (rest[4] - '0').to_u64()
+        return hh <= 14 && mm <= 59
+    }
+    if rest.len() == 6 && rest[3] == ':' {
+        for idx in [1u64, 2, 4, 5] { if rest[idx] < '0' || rest[idx] > '9' { return false } }
+        let hh: u64 = (rest[1] - '0').to_u64() * 10 + (rest[2] - '0').to_u64()
+        let mm: u64 = (rest[4] - '0').to_u64() * 10 + (rest[5] - '0').to_u64()
+        return hh <= 14 && mm <= 59
+    }
+    false
+}
+
+priv fn is_plausible_other_temporal(b: [u8]) -> bool {
+    if b.len() < 5 || b.len() > 40 || b[0] < '0' || b[0] > '9' { return false }
+    let has_sep: bool = false
+    for c in b {
+        if c == '-' || c == ':' { has_sep = true; continue }
+        let ok: bool = (c >= '0' && c <= '9') || c == ' ' || c == 'T' || c == 't' || c == '.' || c == 'Z' || c == 'z' || c == '+' || c == 'A' || c == 'P' || c == 'M' || c == 'a' || c == 'p' || c == 'm'
+        if !ok { return false }
+    }
+    has_sep
+}
+
+priv fn fit_mark_varchar(mut fit: XmlTypeFit) {
+    fit.fit_bool = false
+    fit.fit_whole = false
+    fit.fit_double = false
+    fit.maybe_temporal = false
+}
+
+priv fn fit_take_text(mut fit: XmlTypeFit, t: [u8], opt: XmlPack, mut other_list: Vec<str>, mut other_bytes: u64) {
+    fit.non_nulls += 1
+    fit.saw_text = true
+    if opt.all_varchar {
+        fit_mark_varchar(mut fit)
+        return
+    }
+    if !(fit.fit_bool || fit.fit_whole || fit.fit_double || fit.maybe_temporal) { return }
+    if t.len() == 0 || is_xml_ws_b(t[0]) || is_xml_ws_b(t[t.len() - 1]) {
+        fit_mark_varchar(mut fit)
+        return
+    }
+    if fit.fit_bool { fit.fit_bool = is_xml_bool_bytes(t) }
+    if fit.fit_whole { fit.fit_whole = is_xml_whole_bytes(t) }
+    if fit.fit_double { fit.fit_double = fit.fit_whole || is_xml_whole_bytes(t) || is_xml_decimal_bytes(t) }
+    if fit.maybe_temporal {
+        if t.len() < 5 || t.len() > 40 || t[0] < '0' || t[0] > '9' {
+            fit.maybe_temporal = false
+        } else if t.len() == 10 && plain_day(t) is .Some(_) {
+            fit.saw_iso_date = true
+        } else if plain_moment(t) is .Some(_) {
+            fit.saw_iso_ts = true
+        } else if is_iso_tz_bytes(t) {
+            fit.saw_iso_tz = true
+        } else if is_plain_time_bytes(t) {
+            fit.saw_plain_time = true
+        } else if is_plausible_other_temporal(t) {
+            fit.saw_other_temporal = true
+            let s: str = std.text.from_utf8_lossy(t)
+            other_bytes += s.len() + 24
+            other_list.push(move s)
+        } else {
+            fit.maybe_temporal = false
+        }
+    }
+}
+
+priv fn fit_take_empty(mut fit: XmlTypeFit, mode: XmlEmpty) {
+    match mode {
+        .Null => {}
+        .String => {
+            fit.non_nulls += 1
+            fit.saw_text = true
+            fit_mark_varchar(mut fit)
+        }
+        .Object => {
+            fit.non_nulls += 1
+            fit.saw_empty_obj = true
+        }
+    }
+}
+
+priv fn sniff_xml_inner(
+    url: str,
+    xml_bytes: [u8],
+    opt: XmlPack,
+    lax: bool,
+    max_records: u64,
+    mem_limit: u64,
+    base_bytes: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+) -> XmlSniff fails { ScanError } {
+    let out = XmlSniff {}
+    let r: xmlread.Reader = xmlread.Reader.new(xml_bytes) catch {
+        e => {
+            if lax { return out }
+            fail xml_error(url, e)
+        }
+    }
+    let target_str: str = strip_record_target(opt.record_element)
+    let target_bytes: [u8] = std.bytes.of_str(target_str)
+    let root_bytes: [u8] = std.bytes.of_str(opt.root_element)
+    let depth: u64 = 0
+    let root_depth: u64 = 0
+    let in_root: bool = false
+    let steps: u64 = 0
+    let next_gen: u64 = 0
+
+    let paths: PathTable = PathTable.new(opt, false)
+    let attr_names: AttrNameTable = AttrNameTable.new(opt.attr_prefix)
+    let frames: Vec<SniffFrame> = []
+    let attr_stack: Vec<AttrSpan> = []
+    let attr_buf: Vec<u8> = []
+    let text_buf: Vec<u8> = []
+    let kids_stack: Vec<u32> = []
+
+    // Per-path flags and type-fit accumulators indexed by `path_id` (O(1), zero Map allocations per record!).
+    let kid_gen: Vec<u64> = Vec.filled<u64>(paths.entries.len(), 0)
+    let kid_cnt: Vec<u64> = Vec.filled<u64>(paths.entries.len(), 0)
+    let col_seen: Vec<bool> = Vec.filled<bool>(paths.entries.len(), false)
+    let rep_seen: Vec<bool> = Vec.filled<bool>(paths.entries.len(), false)
+    let struct_seen: Vec<bool> = Vec.filled<bool>(paths.entries.len(), false)
+    let nested_seen: Vec<bool> = Vec.filled<bool>(paths.entries.len(), false)
+    let scalar_seen: Vec<bool> = Vec.filled<bool>(paths.entries.len(), false)
+    let attr_seen: Vec<bool> = Vec.filled<bool>(paths.entries.len(), false)
+    let elem_seen: Vec<bool> = Vec.filled<bool>(paths.entries.len(), false)
+    let fits: Vec<XmlTypeFit> = Vec.filled<XmlTypeFit>(paths.entries.len(), XmlTypeFit {})
+    let other_temp: Vec<Vec<str>> = [[] for _ in 0..paths.entries.len()]
+    let other_temp_bytes: u64 = 0
+    let most: u64 = most_unpacked(xml_bytes.len())
+
+    loop {
+        steps += 1
+        if (steps & 1023) == 0 {
+            check_halt(halt)?
+            let used: u64 = base_bytes + paths.bytes() + attr_names.bytes()
+                + text_buf.cap() + attr_buf.cap() + other_temp_bytes
+                + (kid_gen.cap() + kid_cnt.cap()) * 8
+                + attr_stack.cap() * std.mem.size_of<AttrSpan>()
+                + kids_stack.cap() * 4
+                + fits.cap() * std.mem.size_of<XmlTypeFit>()
+                + col_seen.cap() * 7
+            check_mem(used, mem_limit, most, url)?
+        }
+        let tok: xmlread.Token = r.next() catch {
+            e => {
+                if lax { break }
+                fail xml_error(url, e)
+            }
+        }
+        match tok {
+            .Start { prefix, name } => {
+                depth += 1
+                if depth == 1 && out.root_seen.len() == 0 {
+                    out.root_seen = xml_format_name(prefix, name, opt.namespaces)
+                }
+                if frames.len() > 0 {
+                    let top_i: u64 = frames.len() - 1
+                    if frames[top_i].capturing_raw { continue }
+                    let parent_pid: u32 = frames[top_i].path_id
+                    let cid: u32 = paths.intern_tag(parent_pid, prefix, name, opt.namespaces)
+                    grow_sniff_flags(
+                        paths.entries.len(),
+                        mut kid_gen, mut kid_cnt, mut col_seen, mut rep_seen, mut struct_seen,
+                        mut nested_seen, mut scalar_seen, mut attr_seen, mut elem_seen, mut fits, mut other_temp,
+                    )
+                    let cap_raw: bool = opt.max_depth >= 0 && (depth - root_depth) >= opt.max_depth.to_u64()
+                    next_gen += 1
+                    frames.push(SniffFrame {
+                        path_id: cid,
+                        gen: next_gen,
+                        attrs_from: attr_stack.len(),
+                        kids_from: kids_stack.len(),
+                        text_from: text_buf.len(),
+                        capturing_raw: cap_raw,
+                        raw_depth: depth,
+                    })
+                    continue
+                }
+                if !in_root {
+                    let matches_root: bool = if root_bytes.len() == 0 { depth == 1 } else { tag_matches_target(prefix, name, opt.namespaces, root_bytes) }
+                    if matches_root {
+                        in_root = true
+                        root_depth = depth
+                        out.matched_root = true
+                        if target_bytes.len() > 0 && tag_matches_target(prefix, name, opt.namespaces, target_bytes) {
+                            let cap_raw: bool = opt.max_depth >= 0 && opt.max_depth <= 1
+                            next_gen += 1
+                            let rec_pid: u32 = if cap_raw { paths.intern_tag(0, prefix, name, opt.namespaces) } else { 0 }
+                            grow_sniff_flags(
+                                paths.entries.len(),
+                                mut kid_gen, mut kid_cnt, mut col_seen, mut rep_seen, mut struct_seen,
+                                mut nested_seen, mut scalar_seen, mut attr_seen, mut elem_seen, mut fits, mut other_temp,
+                            )
+                            frames.push(SniffFrame {
+                                path_id: rec_pid,
+                                gen: next_gen,
+                                attrs_from: attr_stack.len(),
+                                kids_from: kids_stack.len(),
+                                text_from: text_buf.len(),
+                                capturing_raw: cap_raw,
+                                raw_depth: depth,
+                            })
+                        }
+                    }
+                    continue
+                }
+                let start_rec: bool = if target_bytes.len() > 0 { tag_matches_target(prefix, name, opt.namespaces, target_bytes) } else { depth == root_depth + 1 }
+                if start_rec {
+                    let cap_raw: bool = opt.max_depth >= 0 && opt.max_depth <= 1
+                    next_gen += 1
+                    let rec_pid: u32 = if cap_raw { paths.intern_tag(0, prefix, name, opt.namespaces) } else { 0 }
+                    grow_sniff_flags(
+                        paths.entries.len(),
+                        mut kid_gen, mut kid_cnt, mut col_seen, mut rep_seen, mut struct_seen,
+                        mut nested_seen, mut scalar_seen, mut attr_seen, mut elem_seen, mut fits, mut other_temp,
+                    )
+                    frames.push(SniffFrame {
+                        path_id: rec_pid,
+                        gen: next_gen,
+                        attrs_from: attr_stack.len(),
+                        kids_from: kids_stack.len(),
+                        text_from: text_buf.len(),
+                        capturing_raw: cap_raw,
+                        raw_depth: depth,
+                    })
+                }
+            }
+            .Attr { prefix, name, value } => {
+                if frames.len() == 0 || opt.attr_mode == .Discard { continue }
+                let top_i: u64 = frames.len() - 1
+                if frames[top_i].capturing_raw { continue }
+                if is_xmlns_attr(prefix, name) { continue }
+                let aid: u32 = attr_names.intern(prefix, name, opt.namespaces)
+                let afrom: u64 = attr_buf.len()
+                attr_buf.push_bytes(value)
+                attr_stack.push(AttrSpan { attr_name_id: aid, line: 0, from: afrom, to: attr_buf.len() })
+            }
+            .Text(t) => {
+                if frames.len() == 0 { continue }
+                let top_i: u64 = frames.len() - 1
+                if frames[top_i].capturing_raw { continue }
+                if !frames[top_i].has_text && !is_all_xml_ws(t) {
+                    frames[top_i].has_text = true
+                }
+                text_buf.push_bytes(t)
+                if t.len() >= 4096 || text_buf.len() > 1_048_576 {
+                    let used: u64 = base_bytes + paths.bytes() + attr_names.bytes() + text_buf.cap() + attr_buf.cap() + other_temp_bytes
+                    check_mem(used, mem_limit, most, url)?
+                }
+            }
+            .End { prefix: _, name: _ } => {
+                if frames.len() > 0 {
+                    let top_i: u64 = frames.len() - 1
+                    if frames[top_i].capturing_raw && depth > frames[top_i].raw_depth {
+                        depth -= 1
+                        continue
+                    }
+                    let f: SniffFrame = frames.pop() catch { std.NotFound => break }
+                    depth -= 1
+                    let has_attrs: bool = attr_stack.len() > f.attrs_from
+                    let has_kids: bool = kids_stack.len() > f.kids_from
+
+                    if frames.len() == 0 {
+                        // Record finished.
+                        out.records += 1
+                        out.sample_bytes = r.last_start
+                        if f.capturing_raw {
+                            let pid: u64 = f.path_id.to_u64()
+                            if !col_seen[pid] {
+                                col_seen[pid] = true
+                                out.column_order.push(paths.entries[pid].name.clone())
+                                out.col_events.push((paths.entries[pid].name.clone(), false))
+                            }
+                            if !elem_seen[pid] {
+                                elem_seen[pid] = true
+                                out.elem_paths.push(paths.entries[pid].name.clone())
+                            }
+                            if r.last_empty {
+                                fit_take_empty(mut fits[pid], opt.empty_elements)
+                            } else {
+                                fits[pid].non_nulls += 1
+                                fits[pid].saw_text = true
+                                fit_mark_varchar(mut fits[pid])
+                            }
+                        } else {
+                            for ai in f.attrs_from..attr_stack.len() {
+                                let a: AttrSpan = attr_stack[ai]
+                                let aid: u64 = a.attr_name_id.to_u64()
+                                let plain_name: str = attr_names.entries[aid].plain_name.clone()
+                                let apid: u32 = paths.intern_str(0, plain_name)
+                                grow_sniff_flags(
+                                    paths.entries.len(),
+                                    mut kid_gen, mut kid_cnt, mut col_seen, mut rep_seen, mut struct_seen,
+                                    mut nested_seen, mut scalar_seen, mut attr_seen, mut elem_seen, mut fits, mut other_temp,
+                                )
+                                let idx: u64 = apid.to_u64()
+                                if !attr_seen[idx] {
+                                    attr_seen[idx] = true
+                                    out.attr_paths.push(plain_name.clone())
+                                    out.col_events.push((plain_name.clone(), true))
+                                }
+                                if !col_seen[idx] {
+                                    col_seen[idx] = true
+                                    out.column_order.push(move plain_name)
+                                }
+                            }
+                            for ki in f.kids_from..kids_stack.len() {
+                                let cid: u64 = kids_stack[ki].to_u64()
+                                if !elem_seen[cid] {
+                                    elem_seen[cid] = true
+                                    out.elem_paths.push(paths.entries[cid].name.clone())
+                                    out.col_events.push((paths.entries[cid].name.clone(), false))
+                                }
+                                if !col_seen[cid] {
+                                    col_seen[cid] = true
+                                    out.column_order.push(paths.entries[cid].name.clone())
+                                }
+                                if kid_cnt[cid] > 1 && !rep_seen[cid] {
+                                    rep_seen[cid] = true
+                                    out.repeated.push(paths.entries[cid].name.clone())
+                                }
+                            }
+                            // The record's own text, beside its attributes and children if it has any.
+                            if f.has_text {
+                                let tpid: u32 = paths.intern_str(0, "#text")
+                                grow_sniff_flags(
+                                    paths.entries.len(),
+                                    mut kid_gen, mut kid_cnt, mut col_seen, mut rep_seen, mut struct_seen,
+                                    mut nested_seen, mut scalar_seen, mut attr_seen, mut elem_seen, mut fits, mut other_temp,
+                                )
+                                let ti: u64 = tpid.to_u64()
+                                if !col_seen[ti] {
+                                    col_seen[ti] = true
+                                    out.column_order.push("#text")
+                                    out.col_events.push(("#text", false))
+                                }
+                                if !elem_seen[ti] {
+                                    elem_seen[ti] = true
+                                    out.elem_paths.push("#text")
+                                }
+                                let txt: [u8] = text_buf[f.text_from..text_buf.len()]
+                                if !is_null_text(txt, opt.nullstr) {
+                                    fit_take_text(mut fits[ti], txt, opt, mut other_temp[ti], mut other_temp_bytes)
+                                }
+                            }
+                        }
+                        attr_stack.truncate(f.attrs_from)
+                        kids_stack.truncate(f.kids_from)
+                        attr_buf.clear()
+                        text_buf.clear()
+                        if in_root && depth < root_depth { in_root = false }
+                        if out.records >= max_records { break }
+                    } else {
+                        // Child element inside a record finished.
+                        let fpid: u64 = f.path_id.to_u64()
+                        let is_struct: bool = !f.capturing_raw && (has_attrs || has_kids)
+                        if f.capturing_raw {
+                            if r.last_empty {
+                                fit_take_empty(mut fits[fpid], opt.empty_elements)
+                            } else {
+                                fits[fpid].non_nulls += 1
+                                fits[fpid].saw_text = true
+                                fit_mark_varchar(mut fits[fpid])
+                            }
+                        } else if is_struct {
+                            let parent_enc: str = paths.encode_id(f.path_id)
+                            if !struct_seen[fpid] {
+                                struct_seen[fpid] = true
+                                out.structs.push(parent_enc.clone())
+                            }
+                            for ai in f.attrs_from..attr_stack.len() {
+                                let a: AttrSpan = attr_stack[ai]
+                                let aid: u64 = a.attr_name_id.to_u64()
+                                let plain_name: str = attr_names.entries[aid].plain_name.clone()
+                                let apid: u32 = paths.intern_str(f.path_id, plain_name)
+                                grow_sniff_flags(
+                                    paths.entries.len(),
+                                    mut kid_gen, mut kid_cnt, mut col_seen, mut rep_seen, mut struct_seen,
+                                    mut nested_seen, mut scalar_seen, mut attr_seen, mut elem_seen, mut fits, mut other_temp,
+                                )
+                                let idx: u64 = apid.to_u64()
+                                if !attr_seen[idx] {
+                                    attr_seen[idx] = true
+                                    out.attr_paths.push(paths.encode_id(apid))
+                                    out.nested_events.push((parent_enc.clone(), plain_name.clone(), true))
+                                }
+                                if !nested_seen[idx] {
+                                    nested_seen[idx] = true
+                                    out.nested_known.push(paths.encode_id(apid))
+                                }
+                            }
+                            for ki in f.kids_from..kids_stack.len() {
+                                let cid_u32: u32 = kids_stack[ki]
+                                let cid: u64 = cid_u32.to_u64()
+                                if !elem_seen[cid] {
+                                    elem_seen[cid] = true
+                                    out.elem_paths.push(paths.encode_id(cid_u32))
+                                    out.nested_events.push((parent_enc.clone(), paths.entries[cid].name.clone(), false))
+                                }
+                                if !nested_seen[cid] {
+                                    nested_seen[cid] = true
+                                    out.nested_known.push(paths.encode_id(cid_u32))
+                                }
+                                if kid_cnt[cid] > 1 && !rep_seen[cid] {
+                                    rep_seen[cid] = true
+                                    out.repeated.push(paths.encode_id(cid_u32))
+                                }
+                            }
+                            if f.has_text {
+                                let tpid: u32 = paths.intern_str(f.path_id, "#text")
+                                grow_sniff_flags(
+                                    paths.entries.len(),
+                                    mut kid_gen, mut kid_cnt, mut col_seen, mut rep_seen, mut struct_seen,
+                                    mut nested_seen, mut scalar_seen, mut attr_seen, mut elem_seen, mut fits, mut other_temp,
+                                )
+                                let ti: u64 = tpid.to_u64()
+                                if !elem_seen[ti] {
+                                    elem_seen[ti] = true
+                                    out.elem_paths.push(paths.encode_id(tpid))
+                                    out.nested_events.push((parent_enc.clone(), "#text", false))
+                                }
+                                if !nested_seen[ti] {
+                                    nested_seen[ti] = true
+                                    out.nested_known.push(paths.encode_id(tpid))
+                                }
+                                let txt: [u8] = text_buf[f.text_from..text_buf.len()]
+                                if !is_null_text(txt, opt.nullstr) {
+                                    fit_take_text(mut fits[ti], txt, opt, mut other_temp[ti], mut other_temp_bytes)
+                                }
+                            }
+                        } else {
+                            // Leaf scalar element.
+                            if f.has_text {
+                                if !scalar_seen[fpid] {
+                                    scalar_seen[fpid] = true
+                                    out.scalar_text_paths.push(paths.encode_id(f.path_id))
+                                }
+                                let txt: [u8] = text_buf[f.text_from..text_buf.len()]
+                                if !is_null_text(txt, opt.nullstr) {
+                                    fit_take_text(mut fits[fpid], txt, opt, mut other_temp[fpid], mut other_temp_bytes)
+                                }
+                            } else {
+                                fit_take_empty(mut fits[fpid], opt.empty_elements)
+                            }
+                        }
+                        attr_stack.truncate(f.attrs_from)
+                        kids_stack.truncate(f.kids_from)
+                        let parent_i: u64 = frames.len() - 1
+                        let pgen: u64 = frames[parent_i].gen
+                        if kid_gen[fpid] != pgen {
+                            kid_gen[fpid] = pgen
+                            kid_cnt[fpid] = 1
+                            kids_stack.push(f.path_id)
+                        } else {
+                            kid_cnt[fpid] += 1
+                        }
+                        if frames.len() == 1 { text_buf.truncate(f.text_from) }
+                    }
+                    continue
+                }
+                depth -= 1
+                if in_root && depth < root_depth { in_root = false }
+            }
+            .Finish => break,
+        }
+    }
+
+    // Export per-path type fits and any non-ISO temporal samples.
+    for pid in 1..paths.entries.len() {
+        let f: XmlTypeFit = fits[pid]
+        if f.non_nulls > 0 || f.saw_empty_obj || f.saw_text {
+            let pkey: str = paths.encode_id(pid.to_u32())
+            out.fits.push((pkey.clone(), f))
+            if other_temp[pid].len() > 0 {
+                out.other_temporal.push((move pkey, std.mem.take(mut other_temp[pid])))
+            }
+        }
+    }
+    out
+}
+
+priv fn grow_sniff_flags(
+    n: u64,
+    mut kid_gen: Vec<u64>,
+    mut kid_cnt: Vec<u64>,
+    mut col_seen: Vec<bool>,
+    mut rep_seen: Vec<bool>,
+    mut struct_seen: Vec<bool>,
+    mut nested_seen: Vec<bool>,
+    mut scalar_seen: Vec<bool>,
+    mut attr_seen: Vec<bool>,
+    mut elem_seen: Vec<bool>,
+    mut fits: Vec<XmlTypeFit>,
+    mut other_temp: Vec<Vec<str>>,
+) {
+    while kid_gen.len() < n {
+        kid_gen.push(0)
+        kid_cnt.push(0)
+        col_seen.push(false)
+        rep_seen.push(false)
+        struct_seen.push(false)
+        nested_seen.push(false)
+        scalar_seen.push(false)
+        attr_seen.push(false)
+        elem_seen.push(false)
+        fits.push(XmlTypeFit {})
+        other_temp.push([])
+    }
+}
+
+// ---- XML-to-NDJSON Converter ----
+
+/// Converts XML bytes (optionally wrapped in gzip/zstd) into canonical newline-delimited JSON objects.
+/// Enforces `most_unpacked`, `mem_limit`, schema boundaries, and periodic cancellation checks via `halt`.
+pub fn unpack_xml(
+    url: str,
+    raw: [u8],
+    opt: XmlPack,
+    lax: bool,
+    mem_limit: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+    max_records: u64 = std.u64.MAX,
+) -> Vec<u8> fails { ScanError } {
+    let most: u64 = most_unpacked(raw.len())
+    let decomp: Option<Vec<u8>> = xml_outer_bytes(url, raw, opt, mem_limit, halt)?
+    if decomp is .Some(plain) {
+        unpack_xml_inner(url, plain, opt, lax, mem_limit, most, raw.len() + plain.cap(), halt, max_records)?
+    } else {
+        unpack_xml_inner(url, raw, opt, lax, mem_limit, most, raw.len(), halt, max_records)?
+    }
+}
+
+priv fn unpack_xml_inner(
+    url: str,
+    xml_bytes: [u8],
+    opt: XmlPack,
+    lax: bool,
+    mem_limit: u64,
+    most: u64,
+    base_bytes: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+    max_records: u64,
+) -> Vec<u8> fails { ScanError } {
+    let out: Vec<u8> = []
+    if max_records == std.u64.MAX && xml_bytes.len() > 65_536 && !opt.objects {
+        let cap_hint: u64 = std.num.min(xml_bytes.len() / 2, if mem_limit < std.u64.MAX { mem_limit / 4 } else { xml_bytes.len() / 2 })
+        if cap_hint > 0 { out.reserve(cap_hint) }
+    }
+    let r: xmlread.Reader = xmlread.Reader.new(xml_bytes) catch {
+        e => {
+            if lax { return out }
+            fail xml_error(url, e)
+        }
+    }
+    if opt.objects {
+        let steps: u64 = 0
+        loop {
+            steps += 1
+            if (steps & 1023) == 0 { check_halt(halt)? }
+            let tok: xmlread.Token = r.next() catch {
+                e => {
+                    if lax { return out }
+                    fail xml_error(url, e)
+                }
+            }
+            if tok is .Finish { break }
+        }
+        out.push_bytes("{\"xml\":")
+        json.put_text(r.utf8_bytes(), mut out)
+        out.push_bytes("}\n")
+        check_mem(base_bytes + out.cap(), mem_limit, most, url)?
+        return out
+    }
+
+    let target_str: str = strip_record_target(opt.record_element)
+    let target_bytes: [u8] = std.bytes.of_str(target_str)
+    let root_bytes: [u8] = std.bytes.of_str(opt.root_element)
+    let depth: u64 = 0
+    let root_depth: u64 = 0
+    let in_root: bool = false
+    let matched_root: bool = false
+    let records_emitted: u64 = 0
+    let steps: u64 = 0
+
+    let paths: PathTable = PathTable.new(opt, true)
+    let attr_names: AttrNameTable = AttrNameTable.new(opt.attr_prefix)
+    let frames: Vec<XmlFrame> = []
+    let arena: Vec<u8> = []
+    let text_buf: Vec<u8> = []
+    let attr_buf: Vec<u8> = []
+    let scratch: Vec<u8> = []
+    let runs: Vec<ChildRun> = []
+    let attrs: Vec<AttrSpan> = []
+    let es = EmitScratch {}
+    es.ensure(paths.entries.len(), opt.column_order.len())
+
+    loop {
+        steps += 1
+        if (steps & 1023) == 0 {
+            check_halt(halt)?
+            let used: u64 = converter_bytes(base_bytes, out, arena, text_buf, attr_buf, scratch, runs, attrs, frames, paths, attr_names, es)
+            check_mem(used, mem_limit, most, url)?
+        }
+        let tok: xmlread.Token = r.next() catch {
+            e => {
+                if lax { return out }
+                fail xml_error(url, e)
+            }
+        }
+        // Record the byte offset right after `>` once a capturing_raw frame moves past its attributes.
+        if frames.len() > 0 {
+            let ti: u64 = frames.len() - 1
+            if frames[ti].capturing_raw && !frames[ti].raw_set && !(tok is .Attr { .. }) {
+                frames[ti].raw_start = r.content_start
+                frames[ti].raw_set = true
+            }
+        }
+        match tok {
+            .Start { prefix, name } => {
+                depth += 1
+                if frames.len() > 0 {
+                    let top_i: u64 = frames.len() - 1
+                    if frames[top_i].capturing_raw || frames[top_i].skip_subtree { continue }
+                    let parent_pid: u32 = frames[top_i].path_id
+                    let cid: u32 = paths.intern_tag(parent_pid, prefix, name, opt.namespaces)
+                    let skip_sub: bool = paths.entries[cid.to_u64()].skip_subtree
+                    let cap_raw: bool = !skip_sub && opt.max_depth >= 0 && (depth - root_depth) >= opt.max_depth.to_u64()
+                    frames.push(XmlFrame {
+                        path_id: cid,
+                        line: r.line.to_u32(),
+                        attrs_from: attrs.len(),
+                        runs_from: runs.len(),
+                        arena_from: arena.len(),
+                        text_from: text_buf.len(),
+                        capturing_raw: cap_raw,
+                        skip_subtree: skip_sub,
+                        raw_depth: depth,
+                    })
+                    continue
+                }
+                if !in_root {
+                    let matches_root: bool = if root_bytes.len() == 0 { depth == 1 } else { tag_matches_target(prefix, name, opt.namespaces, root_bytes) }
+                    if matches_root {
+                        in_root = true
+                        root_depth = depth
+                        matched_root = true
+                        if target_bytes.len() > 0 && tag_matches_target(prefix, name, opt.namespaces, target_bytes) {
+                            let cap_raw: bool = opt.max_depth >= 0 && opt.max_depth <= 1
+                            let rec_pid: u32 = if cap_raw { paths.intern_tag(0, prefix, name, opt.namespaces) } else { 0 }
+                            frames.push(XmlFrame {
+                                path_id: rec_pid,
+                                line: r.line.to_u32(),
+                                attrs_from: attrs.len(),
+                                runs_from: runs.len(),
+                                arena_from: arena.len(),
+                                text_from: text_buf.len(),
+                                capturing_raw: cap_raw,
+                                raw_depth: depth,
+                            })
+                        }
+                    }
+                    continue
+                }
+                let start_rec: bool = if target_bytes.len() > 0 { tag_matches_target(prefix, name, opt.namespaces, target_bytes) } else { depth == root_depth + 1 }
+                if start_rec {
+                    let cap_raw: bool = opt.max_depth >= 0 && opt.max_depth <= 1
+                    let rec_pid: u32 = if cap_raw { paths.intern_tag(0, prefix, name, opt.namespaces) } else { 0 }
+                    frames.push(XmlFrame {
+                        path_id: rec_pid,
+                        line: r.line.to_u32(),
+                        attrs_from: attrs.len(),
+                        runs_from: runs.len(),
+                        arena_from: arena.len(),
+                        text_from: text_buf.len(),
+                        capturing_raw: cap_raw,
+                        raw_depth: depth,
+                    })
+                }
+            }
+            .Attr { prefix, name, value } => {
+                if frames.len() == 0 || opt.attr_mode == .Discard { continue }
+                let top_i: u64 = frames.len() - 1
+                if frames[top_i].capturing_raw || frames[top_i].skip_subtree { continue }
+                if is_xmlns_attr(prefix, name) { continue }
+                let aid: u32 = attr_names.intern(prefix, name, opt.namespaces)
+                let afrom: u64 = attr_buf.len()
+                attr_buf.push_bytes(value)
+                attrs.push(AttrSpan { attr_name_id: aid, line: r.line.to_u32(), from: afrom, to: attr_buf.len() })
+            }
+            .Text(t) => {
+                if frames.len() == 0 { continue }
+                let top_i: u64 = frames.len() - 1
+                if frames[top_i].capturing_raw || frames[top_i].skip_subtree { continue }
+                if !frames[top_i].own_text_non_ws && !is_all_xml_ws(t) {
+                    frames[top_i].own_text_non_ws = true
+                }
+                text_buf.push_bytes(t)
+                if t.len() >= 4096 || text_buf.len() > 1_048_576 {
+                    let used: u64 = converter_bytes(base_bytes, out, arena, text_buf, attr_buf, scratch, runs, attrs, frames, paths, attr_names, es)
+                    check_mem(used, mem_limit, most, url)?
+                }
+            }
+            .End { prefix: _, name: _ } => {
+                if frames.len() > 0 {
+                    let top_i: u64 = frames.len() - 1
+                    if (frames[top_i].capturing_raw || frames[top_i].skip_subtree) && depth > frames[top_i].raw_depth {
+                        depth -= 1
+                        continue
+                    }
+                    let f: XmlFrame = frames.pop() catch { std.NotFound => break }
+                    depth -= 1
+                    if f.skip_subtree {
+                        attrs.truncate(f.attrs_from)
+                        runs.truncate(f.runs_from)
+                        arena.truncate(f.arena_from)
+                        text_buf.truncate(f.text_from)
+                        continue
+                    }
+                    if frames.len() == 0 {
+                        // Record finished: write directly to `out` and reset all per-record buffers.
+                        if f.capturing_raw {
+                            emit_raw_record(f, r, paths, opt, mut out)
+                        } else {
+                            emit_record(url, f, opt, lax, mut paths, attr_names, arena, text_buf, attr_buf, mut runs, attrs, mut es, mut out)?
+                        }
+                        out.push('\n')
+                        if arena.cap() > 4_194_304 { arena = [] } else { arena.clear() }
+                        text_buf.clear()
+                        attr_buf.clear()
+                        runs.clear()
+                        attrs.clear()
+                        let used: u64 = converter_bytes(base_bytes, out, arena, text_buf, attr_buf, scratch, runs, attrs, frames, paths, attr_names, es)
+                        check_mem(used, mem_limit, most, url)?
+                        records_emitted += 1
+                        if in_root && depth < root_depth { in_root = false }
+                        if records_emitted >= max_records { return out }
+                    } else {
+                        // Child element finished: append its JSON directly into `arena` and update parent's runs.
+                        let parent_i: u64 = frames.len() - 1
+                        let parent_runs_from: u64 = frames[parent_i].runs_from
+                        let parent_allow_any: bool = paths.entries[frames[parent_i].path_id.to_u64()].allow_any
+                        let has_attrs: bool = attrs.len() > f.attrs_from
+                        let has_kids: bool = runs.len() > f.runs_from
+                        let cid: u32 = f.path_id
+
+                        // Check if coalescing with parent's immediately preceding run of the same `path_id`.
+                        let can_coalesce: bool = !has_kids && runs.len() > parent_runs_from && runs[runs.len() - 1].path_id == cid && runs[runs.len() - 1].to == arena.len()
+                        if can_coalesce {
+                            let last_ri: u64 = runs.len() - 1
+                            // Enforce non-list repeat check immediately on 2nd occurrence!
+                            if opt.check_schema && !parent_allow_any && !paths.entries[cid.to_u64()].is_list && !paths.entries[cid.to_u64()].allow_any {
+                                if !lax {
+                                    fail schema_repeat_error(url, f.line, paths.display_path(cid))
+                                }
+                                runs[last_ri].poisoned = true
+                                runs[last_ri].count += 1
+                                attrs.truncate(f.attrs_from)
+                                if frames.len() == 1 { text_buf.truncate(f.text_from) }
+                                continue
+                            }
+                            if runs[last_ri].poisoned {
+                                runs[last_ri].count += 1
+                                attrs.truncate(f.attrs_from)
+                                if frames.len() == 1 { text_buf.truncate(f.text_from) }
+                                continue
+                            }
+                        }
+
+                        // Serialize child's value. For leaf elements (`!has_kids`), write directly into `arena`;
+                        // for struct elements with children (`has_kids`), serialize into `scratch` then move to `arena`.
+                        let val_poisoned: bool = false
+                        if has_kids {
+                            let c_ent_struct: bool = paths.entries[cid.to_u64()].is_struct
+                            let c_ent_any: bool = paths.entries[cid.to_u64()].allow_any
+                            scratch.clear()
+                            if opt.check_schema && !c_ent_struct && !c_ent_any {
+                                if !lax { fail schema_struct_error(url, f.line, paths.display_path(cid)) }
+                                scratch.push_bytes("null")
+                            } else {
+                                emit_object(url, f, false, opt, lax, mut paths, attr_names, arena, text_buf, attr_buf, mut runs, attrs, mut es, mut scratch)?
+                            }
+                            // Pop child's arena, runs, and attrs before appending serialized struct to parent's arena.
+                            arena.truncate(f.arena_from)
+                            runs.truncate(f.runs_from)
+                            attrs.truncate(f.attrs_from)
+
+                            let coal_after: bool = runs.len() > parent_runs_from && runs[runs.len() - 1].path_id == cid && runs[runs.len() - 1].to == arena.len()
+                            if coal_after {
+                                let last_ri: u64 = runs.len() - 1
+                                if opt.check_schema && !parent_allow_any && !paths.entries[cid.to_u64()].is_list && !paths.entries[cid.to_u64()].allow_any {
+                                    if !lax { fail schema_repeat_error(url, f.line, paths.display_path(cid)) }
+                                    runs[last_ri].poisoned = true
+                                    runs[last_ri].count += 1
+                                } else if !runs[last_ri].poisoned {
+                                    arena.push(',')
+                                    arena.push_bytes(scratch)
+                                    runs[last_ri].to = arena.len()
+                                    runs[last_ri].count += 1
+                                } else {
+                                    runs[last_ri].count += 1
+                                }
+                            } else {
+                                let vfrom: u64 = arena.len()
+                                arena.push_bytes(scratch)
+                                runs.push(ChildRun {
+                                    path_id: cid,
+                                    count: 1,
+                                    line: f.line,
+                                    next_same: NO_RUN,
+                                    from: vfrom,
+                                    to: arena.len(),
+                                    poisoned: false,
+                                })
+                            }
+                        } else {
+                            // Leaf or attr-only element (`runs.len() == f.runs_from`, `arena.len() == f.arena_from`).
+                            let vfrom: u64 = arena.len()
+                            if can_coalesce { arena.push(',') }
+                            serialize_leaf_or_attr_child(
+                                url, f, has_attrs, r, opt, lax, mut paths, attr_names,
+                                arena, text_buf, attr_buf, mut runs, attrs, mut es, mut scratch, mut val_poisoned,
+                            )?
+                            // `serialize_leaf_or_attr_child` wrote directly into `scratch` if attrs, or into `scratch` always -> wait:
+                            // append `scratch` into `arena` cleanly!
+                            arena.push_bytes(scratch)
+                            attrs.truncate(f.attrs_from)
+                            if can_coalesce {
+                                let last_ri: u64 = runs.len() - 1
+                                runs[last_ri].to = arena.len()
+                                runs[last_ri].count += 1
+                                if val_poisoned { runs[last_ri].poisoned = true }
+                            } else {
+                                runs.push(ChildRun {
+                                    path_id: cid,
+                                    count: 1,
+                                    line: f.line,
+                                    next_same: NO_RUN,
+                                    from: vfrom,
+                                    to: arena.len(),
+                                    poisoned: val_poisoned,
+                                })
+                            }
+                        }
+                        // A record's text is its own, without that of its children.
+                        if frames.len() == 1 { text_buf.truncate(f.text_from) }
+                    }
+                    continue
+                }
+                depth -= 1
+                if in_root && depth < root_depth { in_root = false }
+            }
+            .Finish => break,
+        }
+    }
+    if opt.root_element.len() > 0 && !matched_root && !lax {
+        fail .Packed { url: objstore.shown_url(url), what: "root_element '${opt.root_element}' matched no element" }
+    }
+    out
+}
+
+priv fn converter_bytes(
+    base_bytes: u64,
+    out: Vec<u8>,
+    arena: Vec<u8>,
+    text_buf: Vec<u8>,
+    attr_buf: Vec<u8>,
+    scratch: Vec<u8>,
+    runs: Vec<ChildRun>,
+    attrs: Vec<AttrSpan>,
+    frames: Vec<XmlFrame>,
+    paths: PathTable,
+    attr_names: AttrNameTable,
+    es: EmitScratch,
+) -> u64 {
+    base_bytes
+        + out.cap()
+        + arena.cap()
+        + text_buf.cap()
+        + attr_buf.cap()
+        + scratch.cap()
+        + runs.cap() * std.mem.size_of<ChildRun>()
+        + attrs.cap() * std.mem.size_of<AttrSpan>()
+        + frames.cap() * std.mem.size_of<XmlFrame>()
+        + paths.bytes()
+        + attr_names.bytes()
+        + es.bytes()
+}
+
+priv fn schema_repeat_error(url: str, line: u32, path: str) -> ScanError {
+    .Packed {
+        url: objstore.shown_url(url),
+        what: "line $line: element '$path' repeats, but column is not a list; increase sample_size (or set sample_size = -1), pass force_list, specify columns, or set ignore_errors = true",
+    }
+}
+
+priv fn schema_struct_error(url: str, line: u32, path: str) -> ScanError {
+    .Packed {
+        url: objstore.shown_url(url),
+        what: "line $line: element '$path' has child elements or attributes, but column is not a struct; increase sample_size (or set sample_size = -1), specify columns, pass force_list, or set ignore_errors = true",
+    }
+}
+
+priv fn schema_unknown_error(url: str, line: u32, kind: str, path: str) -> ScanError {
+    .Packed {
+        url: objstore.shown_url(url),
+        what: "line $line: unexpected $kind '$path' not seen in sample; increase sample_size (or set sample_size = -1), specify columns, pass force_list, or set ignore_errors = true",
+    }
+}
+
+priv fn emit_raw_record(f: XmlFrame, r: xmlread.Reader, paths: PathTable, opt: XmlPack, mut out: Vec<u8>) {
+    out.push('{')
+    out.push_bytes(paths.entries[f.path_id.to_u64()].json_key_colon)
+    if r.last_empty {
+        emit_empty_value(opt.empty_elements, mut out)
+    } else {
+        let b: [u8] = r.utf8_bytes()
+        let start: u64 = std.num.min(f.raw_start, b.len())
+        let end: u64 = std.num.min(r.last_start, b.len())
+        if end >= start { json.put_text(b[start..end], mut out) } else { json.put_text("", mut out) }
+    }
+    out.push('}')
+}
+
+priv fn emit_empty_value(mode: XmlEmpty, mut out: Vec<u8>) {
+    match mode {
+        .Null => out.push_bytes("null"),
+        .String => out.push_bytes("\"\""),
+        .Object => out.push_bytes("{}"),
+    }
+}
+
+priv fn emit_scalar_text(t: [u8], opt: XmlPack, mut out: Vec<u8>) {
+    if t.len() == 0 || is_all_xml_ws(t) {
+        emit_empty_value(opt.empty_elements, mut out)
+    } else if is_null_text(t, opt.nullstr) {
+        out.push_bytes("null")
+    } else {
+        json.put_text(t, mut out)
+    }
+}
+
+priv fn serialize_leaf_or_attr_child(
+    url: str,
+    f: XmlFrame,
+    has_attrs: bool,
+    r: xmlread.Reader,
+    opt: XmlPack,
+    lax: bool,
+    mut paths: PathTable,
+    attr_names: AttrNameTable,
+    arena: Vec<u8>,
+    text_buf: Vec<u8>,
+    attr_buf: Vec<u8>,
+    mut runs: Vec<ChildRun>,
+    attrs: Vec<AttrSpan>,
+    mut es: EmitScratch,
+    mut out: Vec<u8>,
+    mut poisoned: bool,
+) fails { ScanError } {
+    out.clear()
+    if f.capturing_raw {
+        if r.last_empty {
+            emit_empty_value(opt.empty_elements, mut out)
+        } else {
+            let b: [u8] = r.utf8_bytes()
+            let start: u64 = std.num.min(f.raw_start, b.len())
+            let end: u64 = std.num.min(r.last_start, b.len())
+            if end >= start { json.put_text(b[start..end], mut out) } else { json.put_text("", mut out) }
+        }
+        return
+    }
+    let cid: u64 = f.path_id.to_u64()
+    if !has_attrs {
+        if paths.entries[cid].is_struct {
+            let txt: [u8] = text_buf[f.text_from..text_buf.len()]
+            if !f.own_text_non_ws || txt.len() == 0 {
+                if opt.empty_elements == .Object { out.push_bytes("{}") } else { out.push_bytes("null") }
+            } else {
+                if opt.check_schema && !paths.entries[cid].allow_any {
+                    let tpid: u32 = paths.intern_str(f.path_id, "#text")
+                    if !paths.entries[tpid.to_u64()].is_known {
+                        if opt.check_unknown {
+                            if !lax { fail schema_unknown_error(url, f.line, "element text", paths.display_path(tpid)) }
+                        }
+                        out.push_bytes("null")
+                        return
+                    }
+                }
+                out.push_bytes("{\"#text\":")
+                emit_scalar_text(txt, opt, mut out)
+                out.push('}')
+            }
+            return
+        }
+        let txt: [u8] = text_buf[f.text_from..text_buf.len()]
+        if !f.own_text_non_ws {
+            emit_empty_value(opt.empty_elements, mut out)
+        } else if is_null_text(txt, opt.nullstr) {
+            out.push_bytes("null")
+        } else {
+            json.put_text(txt, mut out)
+        }
+        return
+    }
+    // Element has attributes (struct).
+    if opt.check_schema && !paths.entries[cid].is_struct && !paths.entries[cid].allow_any {
+        if !lax { fail schema_struct_error(url, f.line, paths.display_path(f.path_id)) }
+        out.push_bytes("null")
+        poisoned = false
+        return
+    }
+    emit_object(url, f, false, opt, lax, mut paths, attr_names, arena, text_buf, attr_buf, mut runs, attrs, mut es, mut out)?
+}
+
+priv fn emit_record(
+    url: str,
+    f: XmlFrame,
+    opt: XmlPack,
+    lax: bool,
+    mut paths: PathTable,
+    attr_names: AttrNameTable,
+    arena: Vec<u8>,
+    text_buf: Vec<u8>,
+    attr_buf: Vec<u8>,
+    mut runs: Vec<ChildRun>,
+    attrs: Vec<AttrSpan>,
+    mut es: EmitScratch,
+    mut out: Vec<u8>,
+) fails { ScanError } {
+    if attrs.len() == f.attrs_from && runs.len() == f.runs_from {
+        if f.own_text_non_ws {
+            if opt.check_schema {
+                let tpid: u32 = paths.intern_str(0, "#text")
+                if !paths.entries[tpid.to_u64()].is_known {
+                    if opt.check_unknown && !lax {
+                        fail schema_unknown_error(url, f.line, "element text", "#text")
+                    }
+                    out.push_bytes("{}")
+                    return
+                }
+            }
+            out.push_bytes("{\"#text\":")
+            emit_scalar_text(text_buf[f.text_from..text_buf.len()], opt, mut out)
+            out.push('}')
+        } else {
+            out.push_bytes("{}")
+        }
+        return
+    }
+    emit_object(url, f, true, opt, lax, mut paths, attr_names, arena, text_buf, attr_buf, mut runs, attrs, mut es, mut out)?
+}
+
+/// Serializes `f`'s attributes, grouped child runs (with repeated / `force_list` as arrays), and
+/// `#text` into `out` in O(fields) without heap allocations.
+priv fn emit_object(
+    url: str,
+    f: XmlFrame,
+    is_record: bool,
+    opt: XmlPack,
+    lax: bool,
+    mut paths: PathTable,
+    attr_names: AttrNameTable,
+    arena: Vec<u8>,
+    text_buf: Vec<u8>,
+    attr_buf: Vec<u8>,
+    mut runs: Vec<ChildRun>,
+    attrs: Vec<AttrSpan>,
+    mut es: EmitScratch,
+    mut out: Vec<u8>,
+) fails { ScanError } {
+    es.cur_gen += 1
+    let gen: u64 = es.cur_gen
+    es.ensure(paths.entries.len(), opt.column_order.len())
+    es.ordered_pids.clear()
+    es.fields.clear()
+
+    let parent_allow_any: bool = paths.entries[f.path_id.to_u64()].allow_any
+    let enforce: bool = opt.check_schema && !parent_allow_any
+
+    // 1. Group child runs by interned `path_id` via intrusive `next_same` links.
+    for ri in f.runs_from..runs.len() {
+        let cid: u32 = runs[ri].path_id
+        let ci: u64 = cid.to_u64()
+        runs[ri].next_same = NO_RUN
+        if es.seen_gen[ci] != gen {
+            es.seen_gen[ci] = gen
+            es.first_run[ci] = ri.to_u32()
+            es.last_run[ci] = ri.to_u32()
+            es.total_count[ci] = runs[ri].count.to_u64()
+            es.poisoned[ci] = runs[ri].poisoned
+            es.ordered_pids.push(cid)
+        } else {
+            let prev_ri: u64 = es.last_run[ci].to_u64()
+            runs[prev_ri].next_same = ri.to_u32()
+            es.last_run[ci] = ri.to_u32()
+            es.total_count[ci] += runs[ri].count.to_u64()
+            if runs[ri].poisoned { es.poisoned[ci] = true }
+            if enforce && !paths.entries[ci].is_list && !paths.entries[ci].allow_any {
+                if !lax { fail schema_repeat_error(url, runs[ri].line, paths.display_path(cid)) }
+                es.poisoned[ci] = true
+            }
+        }
+    }
+
+    // 2. Attributes (checking table-wide & per-element collision against child elements in O(1)).
+    for ai in f.attrs_from..attrs.len() {
+        let a: AttrSpan = attrs[ai]
+        let aid: u64 = a.attr_name_id.to_u64()
+        let plain_pid: u32 = paths.lookup_str(f.path_id, attr_names.entries[aid].plain_name)
+        let collides: bool = plain_pid != NO_PATH && (paths.entries[plain_pid.to_u64()].attr_collides || (plain_pid.to_u64() < es.seen_gen.len() && es.seen_gen[plain_pid.to_u64()] == gen))
+        let use_prefixed: bool = (is_record && opt.attr_mode == .Prefixed) || collides
+        let key_name: str = if use_prefixed { attr_names.entries[aid].prefixed_name.clone() } else { attr_names.entries[aid].plain_name.clone() }
+        if key_name.len() == 0 { continue }
+        let apid: u32 = paths.intern_str(f.path_id, key_name)
+        es.ensure(paths.entries.len(), opt.column_order.len())
+        let api: u64 = apid.to_u64()
+        if es.attr_gen[api] == gen { continue }
+        if enforce && !paths.entries[api].is_known {
+            if opt.check_unknown {
+                if !lax { fail schema_unknown_error(url, a.line, "attribute", paths.display_path(apid)) }
+            }
+            continue
+        }
+        es.attr_gen[api] = gen
+        es.fields.push(EmittedField {
+            path_id: apid,
+            is_attr: true,
+            is_text: false,
+            as_list: false,
+            poisoned: false,
+            idx: ai.to_u32(),
+        })
+    }
+
+    // 3. Children.
+    for oi in 0..es.ordered_pids.len() {
+        let cid: u32 = es.ordered_pids[oi]
+        let ci: u64 = cid.to_u64()
+        if es.attr_gen[ci] == gen { continue }
+        if enforce && !paths.entries[ci].is_known {
+            if opt.check_unknown {
+                if !lax { fail schema_unknown_error(url, runs[es.first_run[ci].to_u64()].line, "element", paths.display_path(cid)) }
+            }
+            continue
+        }
+        let pois: bool = es.poisoned[ci]
+        let as_list: bool = !pois && (es.total_count[ci] > 1 || paths.entries[ci].is_list)
+        es.fields.push(EmittedField {
+            path_id: cid,
+            is_attr: false,
+            is_text: false,
+            as_list: as_list,
+            poisoned: pois,
+            idx: es.first_run[ci],
+        })
+    }
+
+    // 4. `#text` for elements with attributes/children alongside non-whitespace text.
+    if f.own_text_non_ws {
+        let tpid: u32 = paths.intern_str(f.path_id, "#text")
+        es.ensure(paths.entries.len(), opt.column_order.len())
+        let ti: u64 = tpid.to_u64()
+        if es.attr_gen[ti] != gen && es.seen_gen[ti] != gen {
+            let allow_text: bool = true
+            if enforce && !paths.entries[ti].is_known {
+                if opt.check_unknown {
+                    if !lax { fail schema_unknown_error(url, f.line, "element text", paths.display_path(tpid)) }
+                }
+                allow_text = false
+            }
+            if allow_text {
+                es.fields.push(EmittedField {
+                    path_id: tpid,
+                    is_attr: false,
+                    is_text: true,
+                    as_list: false,
+                    poisoned: false,
+                    idx: 0,
+                })
+            }
+        }
+    }
+
+    // 5. Emit JSON object. For top-level records with `column_order`, emit in O(C) or O(K log K) slot order.
+    out.push('{')
+    let emitted: u64 = 0
+    let n_cols: u64 = opt.column_order.len()
+    if is_record && n_cols > 0 {
+        if es.fields.len() * 4 >= n_cols {
+            for fi in 0..es.fields.len() {
+                let slot: u32 = paths.entries[es.fields[fi].path_id.to_u64()].col_slot
+                if slot != NO_SLOT {
+                    es.slot_gen[slot.to_u64()] = gen
+                    es.slot_val[slot.to_u64()] = fi.to_u32()
+                }
+            }
+            for s in 0..n_cols {
+                if es.slot_gen[s] != gen { continue }
+                emit_one_field(es.fields[es.slot_val[s].to_u64()], f, opt, paths, arena, text_buf, attr_buf, runs, attrs, mut emitted, mut out)
+            }
+            for fi in 0..es.fields.len() {
+                if paths.entries[es.fields[fi].path_id.to_u64()].col_slot != NO_SLOT { continue }
+                emit_one_field(es.fields[fi], f, opt, paths, arena, text_buf, attr_buf, runs, attrs, mut emitted, mut out)
+            }
+        } else {
+            es.sparse_slots.clear()
+            for fi in 0..es.fields.len() {
+                let slot: u32 = paths.entries[es.fields[fi].path_id.to_u64()].col_slot
+                if slot != NO_SLOT { es.sparse_slots.push((slot, fi.to_u32())) }
+            }
+            es.sparse_slots.sort()
+            for (_, fi_u32) in es.sparse_slots {
+                emit_one_field(es.fields[fi_u32.to_u64()], f, opt, paths, arena, text_buf, attr_buf, runs, attrs, mut emitted, mut out)
+            }
+            for fi in 0..es.fields.len() {
+                if paths.entries[es.fields[fi].path_id.to_u64()].col_slot != NO_SLOT { continue }
+                emit_one_field(es.fields[fi], f, opt, paths, arena, text_buf, attr_buf, runs, attrs, mut emitted, mut out)
+            }
+        }
+    } else {
+        for fi in 0..es.fields.len() {
+            emit_one_field(es.fields[fi], f, opt, paths, arena, text_buf, attr_buf, runs, attrs, mut emitted, mut out)
+        }
+    }
+    out.push('}')
+}
+
+priv fn emit_one_field(
+    ef: EmittedField,
+    f: XmlFrame,
+    opt: XmlPack,
+    paths: PathTable,
+    arena: Vec<u8>,
+    text_buf: Vec<u8>,
+    attr_buf: Vec<u8>,
+    runs: Vec<ChildRun>,
+    attrs: Vec<AttrSpan>,
+    mut emitted: u64,
+    mut out: Vec<u8>,
+) {
+    if emitted > 0 { out.push(',') }
+    emitted += 1
+    out.push_bytes(paths.entries[ef.path_id.to_u64()].json_key_colon)
+    if ef.is_attr {
+        let a: AttrSpan = attrs[ef.idx.to_u64()]
+        let vb: [u8] = attr_buf[a.from..a.to]
+        if is_null_text(vb, opt.nullstr) {
+            out.push_bytes("null")
+        } else {
+            json.put_text(vb, mut out)
+        }
+        return
+    }
+    if ef.is_text {
+        emit_scalar_text(text_buf[f.text_from..text_buf.len()], opt, mut out)
+        return
+    }
+    if ef.poisoned {
+        out.push_bytes("null")
+        return
+    }
+    if ef.as_list {
+        out.push('[')
+        let cur: u32 = ef.idx
+        let first: bool = true
+        while cur != NO_RUN {
+            if !first { out.push(',') }
+            first = false
+            let run: ChildRun = runs[cur.to_u64()]
+            out.push_bytes(arena[run.from..run.to])
+            cur = run.next_same
+        }
+        out.push(']')
+    } else {
+        let run: ChildRun = runs[ef.idx.to_u64()]
+        out.push_bytes(arena[run.from..run.to])
+    }
+}

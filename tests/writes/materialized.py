@@ -94,28 +94,38 @@ class TinyS3:
                 p = urlsplit(self.path).path.lstrip("/")
                 return p, os.path.join(outer.root, p)
 
+            def _send(self, code, data=b"", headers=()):
+                try:
+                    self.send_response(code)
+                    for k, v in headers:
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    if data:
+                        self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
             def do_PUT(self):
                 rel, fp = self._fpath()
                 n = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(n) if n else b""
+                try:
+                    body = self.rfile.read(n) if n else b""
+                except (BrokenPipeError, ConnectionResetError):
+                    return
                 os.makedirs(os.path.dirname(fp), exist_ok=True)
                 with open(fp, "wb") as f:
                     f.write(body)
                 with outer.lock:
                     outer.log.append(("PUT", rel))
-                self.send_response(200)
-                self.send_header("ETag", '"1"')
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+                self._send(200, b"", [("ETag", '"1"')])
 
             def do_GET(self):
                 rel, fp = self._fpath()
                 with outer.lock:
                     outer.log.append(("GET", rel))
                 if not os.path.isfile(fp):
-                    self.send_response(404)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
+                    self._send(404)
                     return
                 with open(fp, "rb") as f:
                     data = f.read()
@@ -125,33 +135,24 @@ class TinyS3:
                     start = int(a) if a else 0
                     end = int(b) if b else len(data) - 1
                     chunk = data[start : end + 1]
-                    self.send_response(206)
-                    self.send_header("Content-Range", f"bytes {start}-{min(end, len(data)-1)}/{len(data)}")
-                    self.send_header("Content-Length", str(len(chunk)))
-                    self.end_headers()
-                    self.wfile.write(chunk)
+                    self._send(206, chunk, [("Content-Range", f"bytes {start}-{min(end, len(data)-1)}/{len(data)}")])
                     return
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                try:
-                    self.end_headers()
-                    self.wfile.write(data)
-                except BrokenPipeError:
-                    pass
+                self._send(200, data)
 
             def do_HEAD(self):
                 rel, fp = self._fpath()
                 with outer.lock:
                     outer.log.append(("HEAD", rel))
                 if not os.path.isfile(fp):
-                    self.send_response(404)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
+                    self._send(404)
                     return
                 sz = os.path.getsize(fp)
-                self.send_response(200)
-                self.send_header("Content-Length", str(sz))
-                self.end_headers()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(sz))
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def do_DELETE(self):
                 rel, fp = self._fpath()
@@ -159,11 +160,16 @@ class TinyS3:
                     outer.log.append(("DELETE", rel))
                 if os.path.isfile(fp):
                     os.remove(fp)
-                self.send_response(204)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+                self._send(204)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class QuietServer(ThreadingHTTPServer):
+            def handle_error(self, request, client_address):
+                exc = sys.exc_info()[1]
+                if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                    return
+                super().handle_error(request, client_address)
+
+        self.server = QuietServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -199,10 +205,16 @@ class Client:
             raise AssertionError(f"SQL failed ({p.returncode}): {sql}\n{p.stderr[-800:]}")
         return p.returncode, p.stdout, p.stderr
 
-    def rows(self, sql):
+    def table(self, sql):
         _, out, _ = self.run(sql)
         parsed = list(csv.reader(io.StringIO(out)))
-        return parsed[1:] if parsed else []
+        if not parsed:
+            return [], []
+        return parsed[0], parsed[1:]
+
+    def rows(self, sql):
+        _, body = self.table(sql)
+        return body
 
     def explain(self, sql):
         _, out, _ = self.run(f"EXPLAIN {sql}")
@@ -213,13 +225,31 @@ def sorted_rows(rows):
     return sorted(rows, key=lambda r: tuple(r))
 
 
-def assert_mv_matches(client, mv_name, live_sql, context=""):
-    got = sorted_rows(client.rows(f"SELECT * FROM {mv_name}"))
-    want = sorted_rows(client.rows(live_sql))
-    if got != want:
+def assert_mv_matches(client, mv_name, live_sql, context="", check_header=True):
+    got_hdr, got_rows = client.table(f"SELECT * FROM {mv_name}")
+    want_hdr, want_rows = client.table(live_sql)
+    if check_header and got_hdr != want_hdr:
         raise AssertionError(
-            f"MV mismatch ({context}) for {mv_name}:\n  got : {got[:10]}\n  want: {want[:10]}\n  live: {live_sql}"
+            f"MV column header mismatch ({context}) for {mv_name}:\n  got : {got_hdr}\n  want: {want_hdr}\n  live: {live_sql}"
         )
+    if sorted_rows(got_rows) != sorted_rows(want_rows):
+        raise AssertionError(
+            f"MV mismatch ({context}) for {mv_name}:\n  got : {sorted_rows(got_rows)[:10]}\n  want: {sorted_rows(want_rows)[:10]}\n  live: {live_sql}"
+        )
+    # Compare typeof() of every column when there is at least one row.
+    if got_rows and got_hdr:
+        def qcol(c):
+            return '"' + c.replace('"', '""') + '"'
+        mv_types = client.rows(
+            f"SELECT {', '.join(f'typeof({qcol(c)})' for c in got_hdr)} FROM {mv_name} LIMIT 1"
+        )
+        live_types = client.rows(
+            f"SELECT {', '.join(f'typeof({qcol(c)})' for c in want_hdr)} FROM ({live_sql}) AS _q LIMIT 1"
+        )
+        if mv_types != live_types:
+            raise AssertionError(
+                f"MV typeof() mismatch ({context}) for {mv_name}:\n  got : {mv_types}\n  want: {live_types}\n  live: {live_sql}"
+            )
 
 
 def assert_explain_storage(client, mv_name, context=""):
@@ -251,16 +281,19 @@ def run_seed(seed, mode, rest_port=None):
         a = qn("a")
         b = qn("b")
         c_swap = qn("c_swap")
+        c_promo = qn("c_promo")
         vp = qn("v_plain")
         mv1 = qn("mv1")
         mv2 = qn("mv2")
         mv_swap = qn("mv_swap")
+        mv_promo = qn("mv_promo")
         mv_sess = qn("mv_sess")
 
         # Seed base tables with random initial data.
         client.run(f"CREATE TABLE {a} (id INT, grp VARCHAR, val INT, ts TIMESTAMPTZ)")
         client.run(f"CREATE TABLE {b} (grp VARCHAR, mult INT)")
         client.run(f"CREATE TABLE {c_swap} (x INT, y INT)")
+        client.run(f"CREATE TABLE {c_promo} (id INT, amt DECIMAL(5, 2))")
 
         a_vals = []
         for i in range(1, rng.randint(6, 12)):
@@ -271,15 +304,18 @@ def run_seed(seed, mode, rest_port=None):
         client.run(f"INSERT INTO {a} VALUES {', '.join(a_vals)}")
         client.run(f"INSERT INTO {b} VALUES ('g1', 2), ('g2', 3), ('g3', 5), ('g4', 1)")
         client.run(f"INSERT INTO {c_swap} VALUES (10, 20), (30, 40)")
+        client.run(f"INSERT INTO {c_promo} VALUES (1, 12.34), (2, 56.78)")
 
         # Plain view over `a`.
         vp_filter = rng.choice(["val >= -100", "val > 0", "id % 2 = 0", "grp IN ('g1', 'g2', 'g3')"])
         vp_sql = f"SELECT id, grp, val FROM {a} WHERE {vp_filter}"
         client.run(f"CREATE VIEW {vp} AS {vp_sql}")
 
-        # Choose random MV1 definition shape: filter, join, grouping, window, or over plain view.
-        mv1_kind = rng.choice(["filter", "join", "group", "window", "view_group"])
-        if mv1_kind == "filter":
+        # Choose random MV1 definition shape: star, filter, join, grouping, window, or over plain view.
+        mv1_kind = rng.choice(["star", "filter", "join", "group", "window", "view_group"])
+        if mv1_kind == "star":
+            mv1_sql = f"SELECT * FROM {a}"
+        elif mv1_kind == "filter":
             mv1_sql = f"SELECT id, grp, val FROM {a} WHERE val > {rng.randint(-10, 10)}"
         elif mv1_kind == "join":
             mv1_sql = f"SELECT a.id, a.grp, a.val * b.mult AS scaled FROM {a} a JOIN {b} b ON a.grp = b.grp"
@@ -294,7 +330,7 @@ def run_seed(seed, mode, rest_port=None):
         cols_clause = ""
         if mv1_kind == "group" and rng.random() < 0.4:
             cols_clause = " (g, c, tot)"
-        part_clause = " PARTITIONED BY (grp)" if mv1_kind in ("filter", "group", "window") and not cols_clause and rng.random() < 0.4 else ""
+        part_clause = " PARTITIONED BY (grp)" if mv1_kind in ("star", "filter", "group", "window") and not cols_clause and rng.random() < 0.4 else ""
         tail = " WITH NO DATA" if with_no_data else ""
         client.run(f"CREATE MATERIALIZED VIEW {mv1}{cols_clause}{part_clause} AS {mv1_sql}{tail}")
 
@@ -311,11 +347,12 @@ def run_seed(seed, mode, rest_port=None):
         else:
             mv2_sql = f"SELECT grp, count(*) AS n FROM {mv1} GROUP BY grp"
 
+        mv1_live_hdr = f"SELECT * FROM ({mv1_sql}) AS _v(g, c, tot)" if cols_clause else mv1_sql
         mv2_live = mv2_sql.replace(mv1, f"({mv1_sql}) AS _mv1") if not cols_clause else f"SELECT count(*) AS groups, sum(tot) AS grand FROM ({mv1_sql}) AS _mv1(g, c, tot)"
         client.run(f"CREATE MATERIALIZED VIEW {mv2} AS {mv2_sql}")
 
         # Initial checks.
-        assert_mv_matches(client, mv1, mv1_sql, f"seed {seed} init mv1")
+        assert_mv_matches(client, mv1, mv1_live_hdr, f"seed {seed} init mv1")
         assert_mv_matches(client, mv2, mv2_live, f"seed {seed} init mv2")
         if with_no_data:
             client.run(f"REFRESH MATERIALIZED VIEW {mv1}")
@@ -327,22 +364,27 @@ def run_seed(seed, mode, rest_port=None):
         cur_mv1_storage = f"{mv1}__storage"
         next_id = 100
 
-        # Also create schema-swap MV and settings-sensitive MV for deterministic rule 4 & 5 checks in every seed!
-        mv_swap_sql = f"SELECT x, y FROM {c_swap}"
+        # Create SELECT * MVs for rule 4 schema-swap/rename & type-promotion checks, plus rule 5 settings MV!
+        mv_swap_sql = f"SELECT * FROM {c_swap}"
         client.run(f"CREATE MATERIALIZED VIEW {mv_swap} AS {mv_swap_sql}")
         assert_explain_storage(client, mv_swap, f"seed {seed} init mv_swap")
+
+        mv_promo_sql = f"SELECT * FROM {c_promo}"
+        client.run(f"CREATE MATERIALIZED VIEW {mv_promo} AS {mv_promo_sql}")
+        assert_explain_storage(client, mv_promo, f"seed {seed} init mv_promo")
 
         mv_sess_sql = f"SELECT id, val / 2 AS half, strftime(ts, '%Y-%m-%d %H') AS hr FROM {a}"
         client.run(f"CREATE MATERIALIZED VIEW {mv_sess} AS {mv_sess_sql}")
         assert_explain_storage(client, mv_sess, f"seed {seed} init mv_sess")
 
-        # Perform randomized mutations (8 steps per seed) covering every freshness rule & mutation kind.
+        # Perform randomized mutations covering every freshness rule & mutation kind.
         # Ensure rule 1 (direct storage write), rule 3 (source mutation), rule 4 (schema swap), and rule 5 (session settings)
         # ALL run in EVERY seed so intentional break tests fail reliably on seed 1!
         guaranteed = ["direct_storage_write", "source_dml", "schema_swap", "session_settings"]
         extras = [
             "source_dml",
             "source_merge",
+            "type_promote",
             "compaction",
             "rollback",
             "expire",
@@ -358,10 +400,15 @@ def run_seed(seed, mode, rest_port=None):
         for step_idx, action in enumerate(plan):
             tag = f"seed {seed} ({mode}) step {step_idx} {action}"
             if action == "direct_storage_write":
-                # Rule 1: write directly into storage table of mv_swap (guaranteed 2 INT columns: x, y).
+                # Rule 1: write directly into storage table of mv_swap (guaranteed 2 INT columns).
                 client.run(f"REFRESH MATERIALIZED VIEW {mv_swap}")
                 assert_explain_storage(client, mv_swap, f"{tag} before poison")
-                client.run(f"INSERT INTO {mv_swap}__storage VALUES (99999, -99999)")
+                # Locate current storage table name (may be __storage or __storage_1 after OR REPLACE).
+                st_name = f"{mv_swap}__storage"
+                rc_ins, _, _ = client.run(f"INSERT INTO {st_name} VALUES (99999, -99999)", check=False)
+                if rc_ins != 0:
+                    st_name = f"{mv_swap}__storage_1"
+                    client.run(f"INSERT INTO {st_name} VALUES (99999, -99999)")
                 assert_mv_matches(client, mv_swap, mv_swap_sql, f"{tag} after poison")
                 client.run(f"REFRESH MATERIALIZED VIEW {mv_swap}")
                 assert_explain_storage(client, mv_swap, f"{tag} after refresh")
@@ -379,12 +426,12 @@ def run_seed(seed, mode, rest_port=None):
                     client.run(f"UPDATE {a} SET val = val + 7 WHERE grp = '{g}'")
                 else:
                     client.run(f"DELETE FROM {a} WHERE id % 5 = 0")
-                assert_mv_matches(client, cur_mv1, mv1_sql, tag)
+                assert_mv_matches(client, cur_mv1, mv1_live_hdr, tag)
                 assert_mv_matches(client, mv2, mv2_live, tag)
                 if rng.random() < 0.7:
                     client.run(f"REFRESH MATERIALIZED VIEW {cur_mv1}")
                     assert_explain_storage(client, cur_mv1, tag)
-                    assert_mv_matches(client, cur_mv1, mv1_sql, f"{tag} post-refresh")
+                    assert_mv_matches(client, cur_mv1, mv1_live_hdr, f"{tag} post-refresh")
 
             elif action == "source_merge":
                 next_id += 1
@@ -393,19 +440,41 @@ def run_seed(seed, mode, rest_port=None):
                     f"ON dst.grp = src.grp WHEN MATCHED THEN UPDATE SET mult = src.mult "
                     f"WHEN NOT MATCHED THEN INSERT VALUES (src.grp, src.mult)"
                 )
-                assert_mv_matches(client, cur_mv1, mv1_sql, tag)
+                assert_mv_matches(client, cur_mv1, mv1_live_hdr, tag)
                 assert_mv_matches(client, mv2, mv2_live, tag)
 
             elif action == "schema_swap":
-                # Rule 4: metadata-only schema change (swap column names x <-> y, NO new snapshot!).
+                # Rule 4 + Point 1: metadata-only column swap on SELECT * source (NO new snapshot!).
+                # SELECT * FROM mv_swap must match live (swapped headers + values), REFRESH must FAIL
+                # without committing, and CREATE OR REPLACE must restore storage reads.
                 client.run(f"REFRESH MATERIALIZED VIEW {mv_swap}")
                 assert_explain_storage(client, mv_swap, f"{tag} pre-swap")
                 client.run(f"ALTER TABLE {c_swap} RENAME COLUMN x TO _tmp_mv_col")
                 client.run(f"ALTER TABLE {c_swap} RENAME COLUMN y TO x")
                 client.run(f"ALTER TABLE {c_swap} RENAME COLUMN _tmp_mv_col TO y")
                 assert_mv_matches(client, mv_swap, mv_swap_sql, f"{tag} after swap")
-                client.run(f"REFRESH MATERIALIZED VIEW {mv_swap}")
-                assert_explain_storage(client, mv_swap, f"{tag} post-refresh")
+                rc_ref, _, err_ref = client.run(f"REFRESH MATERIALIZED VIEW {mv_swap}", check=False)
+                if rc_ref == 0 or "CREATE OR REPLACE MATERIALIZED VIEW" not in err_ref:
+                    raise AssertionError(f"REFRESH should have refused swapped SELECT * columns ({tag}): rc={rc_ref} err={err_ref}")
+                # Must still run live and return swapped columns/values after failed refresh!
+                assert_mv_matches(client, mv_swap, mv_swap_sql, f"{tag} after refused refresh")
+                client.run(f"CREATE OR REPLACE MATERIALIZED VIEW {mv_swap} AS {mv_swap_sql}")
+                assert_explain_storage(client, mv_swap, f"{tag} post-replace")
+                assert_mv_matches(client, mv_swap, mv_swap_sql, f"{tag} post-replace")
+
+            elif action == "type_promote":
+                # Point 1: promote INT -> BIGINT and DECIMAL(5,2) -> DECIMAL(12,2) on SELECT * source.
+                client.run(f"ALTER TABLE {c_promo} ALTER COLUMN id TYPE BIGINT")
+                client.run(f"ALTER TABLE {c_promo} ALTER COLUMN amt TYPE DECIMAL(12, 2)")
+                client.run(f"INSERT INTO {c_promo} VALUES (5000000000, 1234567890.12)")
+                assert_mv_matches(client, mv_promo, mv_promo_sql, f"{tag} after promote")
+                rc_ref, _, err_ref = client.run(f"REFRESH MATERIALIZED VIEW {mv_promo}", check=False)
+                if rc_ref == 0 or "CREATE OR REPLACE MATERIALIZED VIEW" not in err_ref:
+                    raise AssertionError(f"REFRESH should have refused promoted types ({tag}): rc={rc_ref} err={err_ref}")
+                assert_mv_matches(client, mv_promo, mv_promo_sql, f"{tag} after refused refresh")
+                client.run(f"CREATE OR REPLACE MATERIALIZED VIEW {mv_promo} AS {mv_promo_sql}")
+                assert_explain_storage(client, mv_promo, f"{tag} post-replace")
+                assert_mv_matches(client, mv_promo, mv_promo_sql, f"{tag} post-replace")
 
             elif action == "session_settings":
                 # Rule 5: change TimeZone & integer_division in a single session over fresh mv_sess!
@@ -427,7 +496,7 @@ def run_seed(seed, mode, rest_port=None):
                 assert_explain_storage(client, cur_mv1, f"{tag} pre-compact")
                 client.run(f"CALL rewrite_data_files('{cur_mv1_storage}', options => map('rewrite-all', 'true'))")
                 assert_explain_storage(client, cur_mv1, f"{tag} post-compact")
-                assert_mv_matches(client, cur_mv1, mv1_sql, tag)
+                assert_mv_matches(client, cur_mv1, mv1_live_hdr, tag)
 
             elif action == "rollback":
                 anc = client.rows(
@@ -440,18 +509,18 @@ def run_seed(seed, mode, rest_port=None):
                     assert_explain_storage(client, cur_mv1, f"{tag} pre-rollback")
                     target_snap = anc[0][0]
                     client.run(f"CALL rollback_to_snapshot('{a}', {target_snap})")
-                    assert_mv_matches(client, cur_mv1, mv1_sql, tag)
+                    assert_mv_matches(client, cur_mv1, mv1_live_hdr, tag)
                     assert_mv_matches(client, mv2, mv2_live, tag)
 
             elif action == "expire":
                 client.run(f"CALL expire_snapshots('{a}', older_than => TIMESTAMP '2099-01-01 00:00:00', retain_last => 1)")
-                assert_mv_matches(client, cur_mv1, mv1_sql, tag)
+                assert_mv_matches(client, cur_mv1, mv1_live_hdr, tag)
                 assert_mv_matches(client, mv2, mv2_live, tag)
 
             elif action == "nested_view_change":
                 new_pred = rng.choice(["val >= 0", "val < 30", "id > 2"])
                 client.run(f"CREATE OR REPLACE VIEW {vp} AS SELECT id, grp, val FROM {a} WHERE {new_pred}")
-                assert_mv_matches(client, cur_mv1, mv1_sql, tag)
+                assert_mv_matches(client, cur_mv1, mv1_live_hdr, tag)
                 assert_mv_matches(client, mv2, mv2_live, tag)
 
             elif action == "other_client_commit":
@@ -459,7 +528,7 @@ def run_seed(seed, mode, rest_port=None):
                 client.run(f"REFRESH MATERIALIZED VIEW {cur_mv1}")
                 assert_explain_storage(client, cur_mv1, f"{tag} pre-other")
                 client2.run(f"INSERT INTO {a} VALUES ({next_id}, 'g2', 77, TIMESTAMPTZ '2026-06-15 18:00:00+00')")
-                assert_mv_matches(client, cur_mv1, mv1_sql, tag)
+                assert_mv_matches(client, cur_mv1, mv1_live_hdr, tag)
                 assert_mv_matches(client, mv2, mv2_live, tag)
 
             elif action == "branch_write":
@@ -491,7 +560,7 @@ def run_seed(seed, mode, rest_port=None):
                 assert_explain_storage(client, cur_mv1, f"{tag} mv1")
                 client.run(f"REFRESH MATERIALIZED VIEW {mv2}")
                 assert_explain_storage(client, mv2, f"{tag} mv2")
-                assert_mv_matches(client, cur_mv1, mv1_sql, tag)
+                assert_mv_matches(client, cur_mv1, mv1_live_hdr, tag)
                 assert_mv_matches(client, mv2, mv2_live, tag)
 
         # Final refresh + exact check on all MVs.
@@ -499,7 +568,7 @@ def run_seed(seed, mode, rest_port=None):
         assert_explain_storage(client, cur_mv1, f"seed {seed} final mv1")
         client.run(f"REFRESH MATERIALIZED VIEW {mv2}")
         assert_explain_storage(client, mv2, f"seed {seed} final mv2")
-        assert_mv_matches(client, cur_mv1, mv1_sql, f"seed {seed} final mv1")
+        assert_mv_matches(client, cur_mv1, mv1_live_hdr, f"seed {seed} final mv1")
         assert_mv_matches(client, mv2, mv2_live, f"seed {seed} final mv2")
     finally:
         if tmp_dir:

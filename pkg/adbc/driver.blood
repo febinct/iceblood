@@ -226,9 +226,9 @@ pub fn on_statement_set_option_int(st: u64, key: u64, value: i64, error: u64) ->
 
 /// Answers a call: one more than its status, so that zero means that it trapped.
 @c_fn("iceblood_adbc_call")
-pub fn on_call(slot: u64, args: std.ffi.Ptr<u64>) -> u32 { provide { std.Unsafe } { provide { std.sys.SystemFs, client.Host, C, Callbacks, Foreign } { answer(slot, args) } } }
+pub fn on_call(slot: u64, args: std.ffi.Ptr<u64>) -> u32 { provide { std.Unsafe } { provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, client.Host, C, Callbacks, Foreign } { answer(slot, args) } } }
 
-priv fn answer(slot: u64, args: std.ffi.Ptr<u64>) -> u32 needs { client.Host, std.sys.Fs, C, Callbacks, Foreign, std.Unsafe } {
+priv fn answer(slot: u64, args: std.ffi.Ptr<u64>) -> u32 needs { client.Host, std.sys.Fs, std.sys.Process, std.sys.Env, C, Callbacks, Foreign, std.Unsafe } {
     if slot == GET_SCHEMA { return stream_schema(args.read_at(0), args.read_at(1)) + 1 }
     if slot == GET_NEXT { return stream_next(args.read_at(0), args.read_at(1)) + 1 }
     let count: u64 = match slot {
@@ -252,17 +252,16 @@ priv fn answer(slot: u64, args: std.ffi.Ptr<u64>) -> u32 needs { client.Host, st
 }
 
 /// Numbers are those of the driver's table.
-priv fn dispatch(slot: u64, a: Vec<u64>) needs { client.Host, std.sys.Fs, C, Callbacks, Foreign, std.Unsafe } fails { client.Error } {
+priv fn dispatch(slot: u64, a: Vec<u64>) needs { client.Host, std.sys.Fs, std.sys.Process, std.sys.Env, C, Callbacks, Foreign, std.Unsafe } fails { client.Error } {
     // Every call but `StatementNew` starts with the object it is about.
     if a[0] == 0 { fail wrong("the handle is NULL") }
     let h: u64 = at<u64>(a[0]).read()
     match slot {
-        3 => check_database(h)?
-        4 => create(a[0], Database { settings: Settings {} })?
+        3 => init_database(h)?
+        4 => create_database(a[0])?
         5 => set_database_option(h, need_text(a[1], "the option's name")?, need_text(a[2], "the option's value")?)?
         6 => {
-            let (lease, _): (std.hot.BoxLease<Database>, Database) = hold<Database>(h, "database")?
-            std.hot.box_retire(move lease)
+            close_database(h)?
             at<u64>(a[0]).write(0)
         }
         7 => commit_or_rollback(h, true)?
@@ -289,7 +288,7 @@ priv fn dispatch(slot: u64, a: Vec<u64>) needs { client.Host, std.sys.Fs, C, Cal
         }
         12 => {
             if a[1] == 0 { fail wrong("the database is NULL") }
-            open_connection(h, database(at<u64>(a[1]).read())?)?
+            open_connection(h, at<u64>(a[1]).read())?
         }
         13 => create_connection(a[0])?
         14 => set_connection_option(h, need_text(a[1], "the option's name")?, need_text(a[2], "the option's value")?)?
@@ -353,6 +352,17 @@ priv fn create<T: std.Portable + std.Storable>(at_handle: u64, move value: T) ne
     }
 }
 
+priv fn create_database(at_handle: u64) needs { std.sys.Process, std.Unsafe } fails { client.Error } {
+    match std.hot.try_box_new_shared<Database>(Database { settings: Settings {}, engine: Vec.new_linear<LocalEngine>() }) {
+        .Ok(raw) => at<u64>(at_handle).write(raw)
+        .Err(back) => {
+            let Database { engine, .. } = move back
+            Vec.drain_with<LocalEngine>(move engine) { move e => stop_local(move e) }
+            fail client.Error.new(.Internal, "too many objects are open")
+        }
+    }
+}
+
 priv fn create_connection(at_handle: u64) needs { std.sys.Net, std.sys.Poll, std.Unsafe } fails { client.Error } {
     match std.hot.try_box_new_shared<Connection>(Connection { settings: Settings {}, pool: [], server: .None, running: [] }) {
         .Ok(raw) => at<u64>(at_handle).write(raw)
@@ -364,12 +374,7 @@ priv fn create_connection(at_handle: u64) needs { std.sys.Net, std.sys.Poll, std
     }
 }
 
-/// A server's address is checked when the first connection opens. This finds what can be found before.
-priv fn check_database(h: u64) needs { std.sys.Clock } fails { client.Error } {
-    if database(h)?.url.len() == 0 { fail wrong("the uri option isn't set; it is the server's address, such as http://localhost:8123") }
-}
-
-priv fn execute(h: u64, out: u64, rows: u64) needs { client.Host, C, Callbacks, std.Unsafe } fails { client.Error } {
+priv fn execute(h: u64, out: u64, rows: u64) needs { client.Host, std.sys.Process, C, Callbacks, std.Unsafe } fails { client.Error } {
     let (r, n): (Reader, i64) = run_statement(h)?
     if rows != 0 { at<i64>(rows).write(n) }
     if out != 0 { return publish(move r, out)? }

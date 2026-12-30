@@ -42,6 +42,7 @@ Against `iceblood serve` over the tables that `make_tables.py` writes with PyIce
 | `check_parameters.py` | Parameters of every type there and back, in filters, limits and lists, and wrong ones |
 | `check_transactions.py` | Autocommit off: commit, rollback, conflicts, metadata inside a transaction, close, threads. Server with `--allow-writes` |
 | `check_tls.py` | The same as above, against the real server |
+| `check_local.py` | Local engine without `uri`: options, folder, paths, `init.sql`, parameters, transactions, cancel, `GetObjects`, `read_only`, cleanup, fork, engine death, descriptors |
 
 To run one script alone, start its server and give its address. `ICEBLOOD_ADBC` names the driver's library:
 

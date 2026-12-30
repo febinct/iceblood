@@ -1,0 +1,325 @@
+/// Local engine lifecycle for an embedded ADBC database without a `uri`.
+namespace adbc
+
+/// Maximum time to wait for `iceblood serve --as-child` to finish startup (catalogs may be slow).
+priv const LOCAL_START_NS: u64 = 60_000_000_000
+
+/// Graceful shutdown wait after closing the child's stdin before killing and reaping it.
+priv const LOCAL_STOP_NS: u64 = 3_000_000_000
+
+/// Database options that configure a local engine process.
+@derive(Eq, Show)
+pub struct LocalOptions {
+    pub engine: str = "",
+    pub folder: str = "",
+    pub init: str = "",
+    pub space: str = "",
+    pub workers: str = "",
+    pub queries: str = "",
+    pub memory: str = "",
+    pub cache_memory: str = "",
+    pub disk_cache: str = "",
+    pub disk_cache_size: str = "",
+    pub temp: str = "",
+    pub read_only: Option<bool> = .None,
+}
+
+/// Running `iceblood serve --as-child` process owned by a local [[Database]].
+pub struct LocalEngine {
+    priv child: std.sys.IoChild,
+    priv owner_pid: u32,
+    priv child_pid: u32,
+    priv port: u16,
+    priv token: str,
+}
+
+@derive(Eq, Show)
+priv enum ChildReply {
+    Port { port: u16 }
+    Error { message: str }
+    Invalid
+}
+
+priv fn is_local_option(key: str) -> bool {
+    match key {
+        "adbc.iceblood.engine" | "adbc.iceblood.folder" | "adbc.iceblood.init" | "adbc.iceblood.namespace"
+        | "adbc.iceblood.workers" | "adbc.iceblood.queries" | "adbc.iceblood.memory"
+        | "adbc.iceblood.cache_memory" | "adbc.iceblood.disk_cache" | "adbc.iceblood.disk_cache_size"
+        | "adbc.iceblood.temp" | "adbc.iceblood.read_only" => true
+        _ => false
+    }
+}
+
+pub fn LocalOptions.get(o: LocalOptions, key: str) -> Option<str> {
+    match key {
+        "adbc.iceblood.engine" => .Some(o.engine.clone())
+        "adbc.iceblood.folder" => .Some(o.folder.clone())
+        "adbc.iceblood.init" => .Some(o.init.clone())
+        "adbc.iceblood.namespace" => .Some(o.space.clone())
+        "adbc.iceblood.workers" => .Some(o.workers.clone())
+        "adbc.iceblood.queries" => .Some(o.queries.clone())
+        "adbc.iceblood.memory" => .Some(o.memory.clone())
+        "adbc.iceblood.cache_memory" => .Some(o.cache_memory.clone())
+        "adbc.iceblood.disk_cache" => .Some(o.disk_cache.clone())
+        "adbc.iceblood.disk_cache_size" => .Some(o.disk_cache_size.clone())
+        "adbc.iceblood.temp" => .Some(o.temp.clone())
+        "adbc.iceblood.read_only" => .Some(if o.read_only ?? false { "true" } else { "false" })
+        _ => .None
+    }
+}
+
+pub fn LocalOptions.set(mut o: LocalOptions, key: str, value: str) -> bool fails { client.Error } {
+    match key {
+        "adbc.iceblood.engine" => { o.engine = value.clone() }
+        "adbc.iceblood.folder" => { o.folder = value.clone() }
+        "adbc.iceblood.init" => { o.init = value.clone() }
+        "adbc.iceblood.namespace" => { o.space = value.clone() }
+        "adbc.iceblood.workers" => { o.workers = value.clone() }
+        "adbc.iceblood.queries" => { o.queries = value.clone() }
+        "adbc.iceblood.memory" => { o.memory = value.clone() }
+        "adbc.iceblood.cache_memory" => { o.cache_memory = value.clone() }
+        "adbc.iceblood.disk_cache" => { o.disk_cache = value.clone() }
+        "adbc.iceblood.disk_cache_size" => { o.disk_cache_size = value.clone() }
+        "adbc.iceblood.temp" => { o.temp = value.clone() }
+        "adbc.iceblood.read_only" => { o.read_only = .Some(parse_flag(value)?) }
+        _ => return false
+    }
+    true
+}
+
+/// First local option set on `o`, if any.
+priv fn LocalOptions.first_set(o: LocalOptions) -> Option<str> {
+    if o.engine.len() > 0 { return .Some("adbc.iceblood.engine") }
+    if o.folder.len() > 0 { return .Some("adbc.iceblood.folder") }
+    if o.init.len() > 0 { return .Some("adbc.iceblood.init") }
+    if o.space.len() > 0 { return .Some("adbc.iceblood.namespace") }
+    if o.workers.len() > 0 { return .Some("adbc.iceblood.workers") }
+    if o.queries.len() > 0 { return .Some("adbc.iceblood.queries") }
+    if o.memory.len() > 0 { return .Some("adbc.iceblood.memory") }
+    if o.cache_memory.len() > 0 { return .Some("adbc.iceblood.cache_memory") }
+    if o.disk_cache.len() > 0 { return .Some("adbc.iceblood.disk_cache") }
+    if o.disk_cache_size.len() > 0 { return .Some("adbc.iceblood.disk_cache_size") }
+    if o.temp.len() > 0 { return .Some("adbc.iceblood.temp") }
+    if o.read_only is .Some(_) { return .Some("adbc.iceblood.read_only") }
+    .None
+}
+
+/// Checks option combinations at `AdbcDatabaseInit`.
+priv fn validate_database_options(s: Settings) fails { client.Error } {
+    if s.url.len() > 0 {
+        if s.local.first_set() is .Some(opt) {
+            fail wrong("$opt can't be used with uri")
+        }
+        return
+    }
+    if s.token.len() > 0 { fail wrong("adbc.iceblood.token requires uri") }
+    if s.ca_file.len() > 0 { fail wrong("adbc.iceblood.ca_file requires uri") }
+}
+
+/// Resolves the `iceblood` program path from the option, `ICEBLOOD_BINARY`, or PATH.
+priv fn local_program(configured: str, env_binary: Option<str>, windows: bool) -> str {
+    if configured.len() > 0 { return configured.clone() }
+    if env_binary is .Some(v) && v.len() > 0 { return v.clone() }
+    if windows { "iceblood.exe" } else { "iceblood" }
+}
+
+/// Builds the command-line arguments for `iceblood serve --as-child` from local options.
+priv fn local_args(o: LocalOptions) -> Vec<str> {
+    let args: Vec<str> = ["serve", "--as-child", "--allow-paths"]
+    if !(o.read_only ?? false) { args.push("--allow-writes") }
+    if o.folder.len() > 0 { args.push("--folder"); args.push(o.folder.clone()) }
+    if o.init == "none" { args.push("--no-init") }
+    else if o.init.len() > 0 { args.push("--init"); args.push(o.init.clone()) }
+    if o.space.len() > 0 { args.push("--namespace"); args.push(o.space.clone()) }
+    if o.workers.len() > 0 { args.push("--workers"); args.push(o.workers.clone()) }
+    if o.queries.len() > 0 { args.push("--queries"); args.push(o.queries.clone()) }
+    if o.memory.len() > 0 { args.push("--total-memory"); args.push(o.memory.clone()) }
+    if o.cache_memory.len() > 0 { args.push("--cache-memory"); args.push(o.cache_memory.clone()) }
+    if o.disk_cache.len() > 0 { args.push("--disk-cache"); args.push(o.disk_cache.clone()) }
+    if o.disk_cache_size.len() > 0 { args.push("--disk-cache-size"); args.push(o.disk_cache_size.clone()) }
+    if o.temp.len() > 0 { args.push("--temp"); args.push(o.temp.clone()) }
+    args
+}
+
+/// Parses the single JSON startup line written by `iceblood serve --as-child`.
+priv fn parse_child_line(line: str) -> ChildReply {
+    let trimmed: str = line.trim().clone()
+    if !trimmed.starts_with("{") { return .Invalid }
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    if (try cur.field("error")) is .Ok(err_cur) {
+        if (try err_cur.as_str()) is .Ok(msg) { return .Error { message: msg } }
+        return .Invalid
+    }
+    if (try cur.field("port")) is .Ok(port_cur) {
+        if (try port_cur.as_u64()) is .Ok(p) && p > 0 && p <= 65535 {
+            return .Port { port: p.to_u16() }
+        }
+    }
+    .Invalid
+}
+
+priv fn describe_exit(exit: Option<std.sys.Exit>) -> str {
+    match exit {
+        .Some(.Code { code }) => "exited with code $code"
+        .Some(.Signal { number }) => "killed by signal $number"
+        _ => "ended unexpectedly"
+    }
+}
+
+priv fn local_dead_error(exit: Option<std.sys.Exit>) -> client.Error {
+    let msg: str = match exit {
+        .Some(_) => "the local engine ended (${describe_exit(exit)})"
+        .None => "the local engine ended"
+    }
+    client.Error { kind: .Io, message: msg, sqlstate: "08006" }
+}
+
+/// Starts `iceblood serve --as-child` and waits up to [[LOCAL_START_NS]] for its JSON startup line.
+priv fn start_local(o: LocalOptions) -> LocalEngine needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } fails { client.Error } {
+    let program: str = local_program(o.engine, std.sys.Env.var("ICEBLOOD_BINARY"), std.os.target() is .Windows)
+    let token: str = std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => fail client.Error.new(.Io, "the system gave no random numbers") })
+    let cmd: std.sys.Command = std.sys.command(program)
+    cmd.args = local_args(o)
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }) catch { e => {
+        if e.kind is .NotFound {
+            fail client.Error.new(.NotFound, "can't find the iceblood program \"$program\"; set the adbc.iceblood.engine option or ICEBLOOD_BINARY, or put iceblood on PATH")
+        }
+        fail client.Error.new(.Io, "can't start \"$program\": ${std.sys.IoKind.message(e.kind)}")
+    } }
+    // Ignore BrokenPipe so we still read any error JSON or exit code from stdout.
+    child.write_all(std.bytes.of_str("$token\n")) catch { e => if !(e.kind is .BrokenPipe) {
+        child.abort()
+        fail client.Error.new(.Io, "can't send token to \"$program\": ${std.sys.IoKind.message(e.kind)}")
+    } }
+    let heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    let until: u64 = std.sys.Clock.now() + LOCAL_START_NS
+    let line_end: u64 = 0
+    let got_line: bool = false
+    let timed_out: bool = false
+    while !got_line {
+        let at: u64 = std.bytes.find_byte(heard.view_of(), 0, heard.len(), '\n')
+        if at < heard.len() {
+            line_end = at
+            got_line = true
+            break
+        }
+        if heard.len() > 65536 { break }
+        let now: u64 = std.sys.Clock.now()
+        if now >= until {
+            timed_out = true
+            break
+        }
+        let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut heard, until - now)
+        match r {
+            .Ok(0) => break
+            .Ok(_) => ()
+            .Err(e) => {
+                if e.kind is .TimedOut { timed_out = true }
+                break
+            }
+        }
+    }
+    if timed_out {
+        child.abort()
+        fail client.Error.new(.Timeout, "the local engine \"$program\" didn't start within 60 s")
+    }
+    if got_line {
+        let line: str = std.text.from_utf8_lossy(heard.view_range(0, line_end)).clone()
+        match parse_child_line(line) {
+            .Port { port } => {
+                let child_pid: u32 = child.pid()
+                return LocalEngine { child: move child, owner_pid: std.sys.Process.pid(), child_pid: child_pid, port: port, token: token }
+            }
+            .Error { message } => {
+                let exit: Option<std.sys.Exit> = reap_child(move child, 1_000_000_000)
+                let kind: client.Kind = if exit is .Some(.Code { code: 2 }) { .Invalid } else { .Io }
+                fail client.Error.new(kind, message)
+            }
+            .Invalid => ()
+        }
+    }
+    let exit: Option<std.sys.Exit> = reap_child(move child, 1_000_000_000)
+    fail client.Error.new(.Io, "the local engine \"$program\" ${describe_exit(exit)} without reporting its port; it may be older than this driver or not iceblood")
+}
+
+/// Closes stdin, waits up to `timeout_ns` for the child to exit, then kills and reaps it if still alive.
+priv fn reap_child(move child: std.sys.IoChild, timeout_ns: u64) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    child.close_stdin()
+    let exited: Option<std.sys.Exit> = (try child.wait_within(timeout_ns)).ok() ?? .None
+    if exited is .Some(code) { return .Some((try child.close_exit()).ok() ?? code) }
+    child.abort()
+    .None
+}
+
+/// Stops the local engine. In a forked child process, closes descriptors only without killing or waiting.
+priv fn stop_local(move e: LocalEngine) needs { std.sys.Process } {
+    let LocalEngine { child, owner_pid, .. } = move e
+    if std.sys.Process.pid() != owner_pid {
+        let detached = child.detach()
+        match move detached {
+            .Ok(_) => ()
+            .Err(err) => {
+                let std.sys.IoDetachError { child: c, .. } = move err
+                c.abort()
+            }
+        }
+        return
+    }
+    let _ = reap_child(move child, LOCAL_STOP_NS)
+}
+
+/// Polls whether the local engine owned by database `db` has exited.
+priv fn poll_local_exit(db: u64) -> Option<Option<std.sys.Exit>> needs { std.sys.Clock, std.sys.Process } {
+    let held: Result<(std.hot.BoxLease<Database>, Database), client.Error> = try hold<Database>(db, "database")
+    match move held {
+        .Err(_) => .Some(.None)
+        .Ok(pair) => {
+            let (lease, d) = move pair
+            let gone: Option<Option<std.sys.Exit>> = if d.engine.len() == 0 { .None } else if std.sys.Process.pid() != d.engine[0].owner_pid {
+                let pid: u32 = d.engine[0].child_pid
+                if pid > 0 && (try std.sys.Process.kill(pid.to_u64(), 0)) is .Err(_) { .Some(.None) } else { .None }
+            } else {
+                match try d.engine[0].child.try_wait() {
+                    .Ok(.Some(exit)) => .Some(.Some(exit))
+                    _ => .None
+                }
+            }
+            std.hot.box_restore(move lease, move d)
+            gone
+        }
+    }
+}
+
+priv fn check_local_alive(db: u64) needs { std.sys.Clock, std.sys.Process } fails { client.Error } {
+    if poll_local_exit(db) is .Some(exit) { fail local_dead_error(exit) }
+}
+
+priv fn check_connection_alive(h: u64) needs { std.sys.Clock, std.sys.Process } fails { client.Error } {
+    if connection_local(h) is .Some(db) { check_local_alive(db)? }
+}
+
+/// Says that the local engine has died, if that is behind transport failure `e`. Keeps the SQLSTATE of a commit whose outcome is unknown, 08007.
+priv fn translate_local_io(db: u64, e: client.Error) -> client.Error needs { std.sys.Clock, std.sys.Process } {
+    if e.kind != .Io || e.status != 0 { return e.clone() }
+    // Sockets can close slightly before the kernel marks the process waitable.
+    for i in 0..20 {
+        if poll_local_exit(db) is .Some(exit) {
+            let dead: client.Error = local_dead_error(exit)
+            if e.sqlstate == "08007" {
+                dead.message = "${e.message}; ${dead.message}"
+                dead.sqlstate = e.sqlstate.clone()
+            }
+            return dead
+        }
+        if i + 1 < 20 { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    e.clone()
+}
+
+priv fn local_io(h: u64, e: client.Error) -> client.Error needs { std.sys.Clock, std.sys.Process } {
+    if e.kind != .Io || e.status != 0 { return e.clone() }
+    if connection_local(h) is .Some(db) { return translate_local_io(db, e) }
+    e.clone()
+}

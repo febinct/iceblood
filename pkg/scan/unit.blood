@@ -339,6 +339,8 @@ priv fn resolve_checked(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec
             by_alias.insert(a.clone(), links.len() - 1)
         }
     }
+    // Groups and repeated leaves where a link expects a single value, and leaves with the id of an earlier one.
+    let odd: Vec<Odd> = []
     let leaf: u64 = 0
     // The groups around the next element: how many of their children are still to come, and what their names start those of their
     // fields with, and their paths of [[tabular.path_name]]s, which only aliases are compared with.
@@ -360,13 +362,22 @@ priv fn resolve_checked(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec
         let kids: i64 = (e.num_children ?? 0).to_i64()
         let path: str = if by_alias.len() == 0 { "" } else if own.len() > 0 { "$told${tabular.path_name(own[i])}" } else { "$told${tabular.path_name(e.name)}" }
         let name: view str = if own.len() > 0 { own[i] } else { e.name }
+        if kids > 0 || meta.leaves[leaf].repetition == .Repeated {
+            let inside: Option<bool> = .Some(around.len() > 0)
+            if has_ids && e.field_id is .Some(id) && by_id.lookup(id) is .Some(at) { odd.push(Odd { link: at, why: not_single(e, kids) }) }
+            if by_name.len() > 0 && by_name.lookup("$within$name") is .Some(at) { odd.push(Odd { link: at, inside: inside, why: not_single(e, kids) }) }
+            if by_alias.len() > 0 && by_alias.lookup(path) is .Some(at) { odd.push(Odd { link: at, inside: inside, why: not_single(e, kids) }) }
+        }
         if kids > 0 {
             around.push((kids, "$within$name.", "$path."))
             continue
         }
         // What a list or a map holds is no column of its own.
         if meta.leaves[leaf].repetition != .Repeated {
-            if has_ids && e.field_id is .Some(id) && by_id.lookup(id) is .Some(at) { set_all(links, at, leaf, .None, spec, mut out) }
+            if has_ids && e.field_id is .Some(id) && by_id.lookup(id) is .Some(at) {
+                if out[links[at].0] is .Some(_) { odd.push(Odd { link: at, twice: true, why: "is there more than once" }) }
+                set_all(links, at, leaf, .None, spec, mut out)
+            }
             let named: Option<u64> = if by_name.len() > 0 { by_name.lookup("$within$name") } else { .None }
             let mapped: Option<u64> = if by_alias.len() > 0 { by_alias.lookup(path) } else { .None }
             if (named is .Some(_) || mapped is .Some(_)) && (around.len() > 0 || met.lookup(name) is .None) {
@@ -381,6 +392,7 @@ priv fn resolve_checked(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec
     let error: Option<(u64, str)> = exact_leaves(meta, spec, df, es, index, mut out)
     match_loosely(meta, spec, mut out)
     if error is .None && spec.strict_roots && spec.parquet_types.len() > 0 && df.format == .Parquet { error = resolve_roots(meta, df, spec, mut out) }
+    if error is .None && odd.len() > 0 && df.format == .Parquet { error = first_odd(odd, links, spec, df, out) }
     // Not where rows without the column have a default.
     for c in 0..out.len() { if spec.columns[c].physical.len() == 0 && out[c] is .Some(k) && absent_value(df, c) == .Null && is_null_leaf(meta, k) { out[c] = .None } }
     for c in 0..df.same.len() { if df.same[c] { out[c] = .None } }
@@ -526,6 +538,7 @@ priv fn check_vector_position(meta: parquet.FileMetaData, url: str, last: u64) f
 
 priv fn check_kinds(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec) fails { ScanError } {
     if df.validate_vector && df.deleted.max() is .Some(last) { check_vector_position(meta, df.url, last)? }
+    if l.narrow.len() > 0 && l.error is .None { check_narrow(meta, df, l, spec)? }
     if needs_paths(spec) && wrong_chunk(meta) is .Some(path) { fail .Column { name: path.clone(), why: "has a mismatched Parquet column chunk in ${objstore.shown_url(df.url)}" } }
     if l.error is .Some((c, why)) { fail .Column { name: spec.columns[c].name.clone(), why: "$why in ${objstore.shown_url(df.url)}" } }
     if df.format == .Parquet && spec.parquet_types.len() > 0 { check_parquet_types(meta, df, l, spec)? }
