@@ -34,12 +34,35 @@ def checks(binary, bridge, package):
             [(True, 1, 1, 2, 'medium')])
         count = quote(f"select count(*) from read_parquet([{a}, {b}, {a}])")
         run(f"select estimated_bytes, estimated_files, total_row_groups from dryrun({count})", [(0, 2, 4)])
+        with Path(folder, "day-a.parquet").open("rb") as source:
+            source.seek(-8, 2)
+            metadata = 8 + int.from_bytes(source.read(4), "little")
+        one_count = quote(f"select count(*) from {a}")
+        run(f"call dryrun({one_count})", [(0, 1, 2, 2, "high", "", metadata)])
+        union = quote(f"select id from {a} where id < 5 union all select id from {a} where id >= 5")
+        run(f"select estimated_bytes = (select sum(total_compressed_size) from parquet_metadata({a}) "
+            f"where path_in_schema = 'id') as chunks, estimated_files, estimated_row_groups, total_row_groups, "
+            f"estimated_metadata_bytes, confidence from dryrun({union})", [(True, 1, 2, 2, metadata, "low")])
         empty = quote(f"select label from parquet_scan({glob}) where id >= 20")
         run(f"select estimated_bytes, estimated_files, estimated_row_groups, total_row_groups, estimated_metadata_bytes > 0 "
             f"from dryrun({empty})", [(0, 0, 0, 4, True)])
         join = quote(f"select count(*) from {a} x join {b} y using (id)")
         run(f"select estimated_bytes = (select sum(total_compressed_size) from parquet_metadata({glob}) "
             f"where path_in_schema = 'id') as keys, confidence from dryrun({join})", [(True, 'low')])
+        for join_op in ("cross join", ","):
+            filtered = quote(f"select * from {a} x {join_op} {b} y where x.id < 5")
+            run(f"select estimated_files, estimated_row_groups, total_row_groups, confidence "
+                f"from dryrun({filtered})", [(2, 4, 4, 'low')])
+
+        digits = quote(Path(folder, "digits.parquet"))
+        run(f"copy (select s, 2 as id from (values ('10'), ('2')) t(s)) to {digits} (format parquet)", [(2,)])
+        for value, groups in [('2', 1), ('3', 0)]:
+            lexical = quote(f"select s from {digits} where s = '{value}'")
+            run(f"select estimated_row_groups, total_row_groups, confidence from dryrun({lexical})",
+                [(groups, 1, 'medium')])
+        rounded = quote(f"select id from {digits} where id = cast(1.7 as int)")
+        run(f"select estimated_row_groups, confidence, notes like '%filter not analyzable%' "
+            f"from dryrun({rounded})", [(1, 'low', True)])
         complex_filter = quote(f"select error('must not run') from {a} where id = cast('invalid' as int)")
         run(f"select estimated_row_groups, confidence, notes like '%filter not analyzable%' "
             f"from dryrun({complex_filter})", [(2, 'low', True)])

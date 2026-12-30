@@ -65,6 +65,7 @@ priv fn dry_body(mut scan: DryScan, body: sql.Body, ordered: bool, branch: bool)
         .Nested { query } => dry_body(mut scan, query.body, ordered || query.order.len() > 0, branch)?,
         .Set { left, right, .. } => {
             dry_note(mut scan, "set operation scan bytes estimated as sum of Parquet leaf scans")
+            // Like dryrun, count distinct (file, group) pairs across branches.
             // A predicate in one branch can't prune a file read by another.
             dry_body(mut scan, left, false, true)?
             dry_body(mut scan, right, false, true)?
@@ -80,8 +81,10 @@ priv fn dry_body(mut scan: DryScan, body: sql.Body, ordered: bool, branch: bool)
                 if select.on.len() > 0 { dry_note(mut scan, "distinct expressions included in required columns with low confidence") }
             }
             if !branch {
+                // Column names alone don't identify which join input a predicate can prune.
+                let joined = select.from.len() > 1 || select.from.len() == 1 && select.from[0] is .Join { .. }
                 for e in select.filter {
-                    if !dry_filter(e, mut scan.tests) {
+                    if joined || !dry_filter(e, mut scan.tests) {
                         scan.complex = true
                         dry_note(mut scan, "filter not analyzable, assumed all row groups")
                     }
@@ -92,18 +95,28 @@ priv fn dry_body(mut scan: DryScan, body: sql.Body, ordered: bool, branch: bool)
     }
 }
 
-priv fn dry_query(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, known: Vec<exec.Ex>, at: u64) -> DryScan fails { exec.Error } {
-    let bad = at_error(at, "dryrun requires a non-NULL constant SQL string")
-    if args.len() != 1 || named.len() != 0 || has_query(args[0]) { fail bad }
+/// Resolve before opening files. Other overloads and arguments requiring a
+/// surrounding scope stay with the normal table binder.
+priv fn dryrun_input(fs: Vec<extension.Function>, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, known: Vec<exec.Ex>, at: u64) -> Option<str> fails { exec.Error } {
+    if args.len() != 1 || named.len() != 0 || has_query(args[0]) { return .None }
     let b = new_binder([], known)
     b.calls.push(new_calls("an argument of a table function"))
-    let x = bind_expr(mut b, args[0])?
-    if x.typ != .Text || !cache_expression(x) || x.draws() || !x.within([]) { fail bad }
-    let v = exec.constant(x)?
+    let .Ok(x) = try bind_expr(mut b, args[0]) else { return .None }
+    b.extensions = fs.clone()
+    let xs: Vec<exec.Ex> = [move x]
+    let (k, _, _) = resolve_extension(mut b, "dryrun", at, true, mut xs)?
+    if !dryrun_table(b.extensions[k]) { return .None }
+    let bad = at_error(at, "dryrun requires a non-NULL constant SQL string")
+    if xs[0].typ != .Text || !cache_expression(xs[0]) || xs[0].draws() || !xs[0].within([]) { fail bad }
+    let v = exec.constant(xs[0])?
     if v.op != .Const { fail bad }
-    let statements = sql.split(v.s) catch { sql.SyntaxError { what, .. } => fail at_error(at, what) }
+    .Some(move v.s)
+}
+
+priv fn dry_query(text: str, at: u64) -> DryScan fails { exec.Error } {
+    let statements = sql.split(text) catch { sql.SyntaxError { what, .. } => fail at_error(at, what) }
     if statements.len() != 1 { fail at_error(at, "dryrun only supports exactly one SQL statement") }
-    let q = sql.parse(v.s) catch { sql.SyntaxError { what, .. } => fail at_error(at, "dryrun only supports read-only SELECT queries: $what") }
+    let q = sql.parse(text) catch { sql.SyntaxError { what, .. } => fail at_error(at, "dryrun only supports read-only SELECT queries: $what") }
     let names = names_in(q)
     let scan = DryScan { columns: move names.columns }
     dry_body(mut scan, q.body, q.order.len() > 0, false)?
@@ -111,10 +124,10 @@ priv fn dry_query(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, known: Vec<e
     move scan
 }
 
-priv fn dryrun_view(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, known: Vec<exec.Ex>, at: u64, ld: Lockdown, pool: objstore.Pool) -> sql.Query
+priv fn dryrun_view(text: str, at: u64, ld: Lockdown, pool: objstore.Pool) -> sql.Query
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    let plan = dry_query(args, named, known, at)?
+    let plan = dry_query(text, at)?
     let patterns = allowed_patterns(ld, plan.paths)?
     let files = scan.find_files(patterns, ".parquet", false, pool) catch { e => fail file_error(e) }
     check_plain_files_exec(ld, files)?

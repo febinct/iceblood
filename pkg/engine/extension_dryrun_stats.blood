@@ -13,21 +13,31 @@ priv struct DryEstimate {
 priv struct DryTest {
     priv column: str,
     priv op: sql.BinaryOp,
-    priv literal: str,
+    priv literal: DryLiteral,
+}
+
+priv struct DryLiteral {
+    priv value: str,
+    priv text: bool = false,
 }
 
 /// A cast of a literal is useful only if the target type and value
 /// are recognizable without evaluating the expression.
-priv fn dry_literal(e: sql.Expr) -> Option<str> {
+priv fn dry_literal(e: sql.Expr) -> Option<DryLiteral> {
     match e {
-        .Text { value } => .Some(value.clone()),
-        .Number { text } => .Some(text.clone()),
-        .Bool(v) => .Some(if v { "true" } else { "false" }),
-        .Negate(.Number { text }) => .Some("-$text"),
+        .Text { value } => .Some(DryLiteral { value: value.clone(), text: true }),
+        .Number { text } => .Some(DryLiteral { value: text.clone() }),
+        .Bool(v) => .Some(DryLiteral { value: if v { "true" } else { "false" } }),
+        .Negate(.Number { text }) => .Some(DryLiteral { value: "-$text" }),
         .Cast { arg, to } if to.lists == 0 => {
             let s = dry_literal(arg)?
             let t = (try named_alone(to)).ok()?
-            if t is .Text | .Blob || t.is_number() && (try std.num.parse_f64(s)) is .Ok(_) { .Some(move s) } else { .None }
+            if t is .Text | .Blob && arg is .Text { .. } { return .Some(move s) }
+            // Only exact, in-range integers survive. Reusing the spelling of a
+            // rounded decimal or float can wrongly exclude the matching group.
+            let n = (try std.text.parse_i64(s.value)).ok()?
+            if !t.is_whole() || !takes(t, exec.Ex.int(n)) { return .None }
+            .Some(DryLiteral { value: "$n" })
         }
         _ => .None,
     }
@@ -48,9 +58,7 @@ priv fn dry_filter(e: sql.Expr, mut tests: Vec<DryTest>) -> bool {
     true
 }
 
-priv fn dry_bound(e: parquet.SchemaElement, raw: Vec<u8>) -> Option<str> {
-    let kind = leaf_type(e)
-    if kind == "BLOB" { return .Some(exec.show_bytes(.Blob, raw)) }
+priv fn dry_bound(e: parquet.SchemaElement, kind: str, raw: Vec<u8>) -> Option<str> {
     let .Text { value } = bound(e, kind, true, raw) else { return .None }
     let t: exec.Type = match kind {
         "DATE" => .Date, "TIME" => .Time, "TIMESTAMP" => .Timestamp, "TIMESTAMP_NS" => .TimestampNs,
@@ -60,9 +68,20 @@ priv fn dry_bound(e: parquet.SchemaElement, raw: Vec<u8>) -> Option<str> {
     .Some(exec.show_value(t, (try std.text.parse_i64(value)).ok()?))
 }
 
-priv fn dry_compare(literal: str, limit: str) -> Option<std.Ordering> {
+priv fn dry_compare(v: DryLiteral, e: parquet.SchemaElement, raw: Vec<u8>) -> Option<std.Ordering> {
+    let kind = leaf_type(e)
+    // Parquet orders strings by their bytes, even when the digits parse as numbers.
+    if kind is "VARCHAR" | "BLOB" {
+        if !v.text { return .None }
+        if kind == "BLOB" { return .Some(std.slice.cmp(exec.parse_bytes(.Blob, v.value)?, raw)) }
+        return .Some(std.slice.cmp(std.bytes.of_str(v.value), raw))
+    }
+    let literal: view str = v.value
+    let limit = dry_bound(e, kind, raw)?
     if limit.len() == 0 { return .None }
-    if (try std.text.parse_i64(literal)) is .Ok(i) && (try std.text.parse_i64(limit)) is .Ok(j) { return .Some(i.cmp(j)) }
+    let left: Option<i64> = (try std.text.parse_i64(literal)).ok()
+    let right: Option<i64> = (try std.text.parse_i64(limit)).ok()
+    if left is .Some(i) && right is .Some(j) { return .Some(i.cmp(j)) }
     let a = (try std.num.parse_f64(literal)).ok()
     let b = (try std.num.parse_f64(limit)).ok()
     if a is .None && b is .None { return .Some(literal.cmp(limit)) }
@@ -75,10 +94,8 @@ priv fn dry_compare(literal: str, limit: str) -> Option<std.Ordering> {
 priv fn dry_pruned(p: DryTest, e: parquet.SchemaElement, d: parquet.ColumnMetaData) -> Option<bool> {
     let .Some(s) = d.statistics else { return .None }
     if !(s.has_min_value || s.has_legacy_min) || !(s.has_max_value || s.has_legacy_max) { return .None }
-    let min = if s.has_min_value { dry_bound(e, s.min_value)? } else { dry_bound(e, s.legacy_min)? }
-    let lo = dry_compare(p.literal, min)?
-    let max = if s.has_max_value { dry_bound(e, s.max_value)? } else { dry_bound(e, s.legacy_max)? }
-    let hi = dry_compare(p.literal, max)?
+    let lo = if s.has_min_value { dry_compare(p.literal, e, s.min_value)? } else { dry_compare(p.literal, e, s.legacy_min)? }
+    let hi = if s.has_max_value { dry_compare(p.literal, e, s.max_value)? } else { dry_compare(p.literal, e, s.legacy_max)? }
     .Some(match p.op {
         .Eq => lo == .Less || hi == .Greater,
         .Less => lo != .Greater,
