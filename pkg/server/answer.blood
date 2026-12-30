@@ -307,7 +307,14 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
         .Delete => {
             let now: u64 = std.sys.Clock.now()
             // Under the lock, so that the slot can't have gone on to another query.
-            if s.fronts() { front_cancel(mut d, s, id) } else {
+            if s.fronts() { front_cancel(mut d, s, id) } else if s.cfg.engine && r.param("reason") == "timeout" {
+                s.queries.with(|mut q: Registry| {
+                    if q.timeout(id, now) is .Some(k) {
+                        s.slots[k].pool.stop()
+                        if s.cut_watch(k) is .Some((of, said)) { q.keep_profile(of, said) }
+                    }
+                })
+            } else {
                 s.queries.with(|mut q: Registry| {
                     if q.cancel(id, now) is .Some(k) {
                         s.slots[k].pool.stop()
@@ -473,21 +480,21 @@ priv fn since_for(cfg: Config, r: Request) -> u64 { if cfg.engine && r.grant is 
 priv fn trial_for(cfg: Config, r: Request) -> u64 { if cfg.engine && r.grant is .Some(g) { g.trial } else { 0 } }
 
 /// Carries out a statement. Nothing else uses the slot meanwhile, so it can hold on to the lake.
-priv fn execute(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>) -> (engine.Answer, bool)
+priv fn execute(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>, max_result: u64 = 0) -> (engine.Answer, bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
 {
     check_affinity(s, k, r)?
-    carry_through(within, s, k, r, id, text, values, flow, flow is .None) catch { e => fail fault_of(e) }
+    carry_through(within, s, k, r, id, text, values, flow, flow is .None, false, max_result) catch { e => fail fault_of(e) }
 }
 
 /// The same, for who wants the engine's own error. Only a `whole` answer is all in memory.
-priv fn carry_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>, whole: bool, pg_wire: bool = false) -> (engine.Answer, bool)
+priv fn carry_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>, whole: bool, pg_wire: bool = false, max_result: u64 = 0) -> (engine.Answer, bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { engine.Error }
 {
     // Private cache counts towards what the process may hold; shared `/dev/shm` blocks do not live in `RssAnon`.
     let own: u64 = own_cache_of(s, k, r)
     let query_mem: u64 = most_for_query(s.cfg, r)
-    let most = engine.Limits { scan: scan.ScanOptions { workers: workers_for(s.cfg, r) }, memory: std.u64.saturating_add(query_mem, own), own_memory: query_mem, dir: s.cfg.temp.clone(), since: since_for(s.cfg, r), trial: trial_for(s.cfg, r), whole: whole, alike: s.cfg.engine && r.alike }
+    let most = engine.Limits { scan: scan.ScanOptions { workers: workers_for(s.cfg, r) }, memory: std.u64.saturating_add(query_mem, own), own_memory: query_mem, dir: s.cfg.temp.clone(), since: since_for(s.cfg, r), trial: trial_for(s.cfg, r), whole: whole, alike: s.cfg.engine && r.alike, max_result: max_result }
     if s.cfg.engine { s.slots[k].pool.start_at(std.u64.saturating_add(memory_for(s.cfg, r), own)) }
     let w: Watched = begin_watch(s, k, r, id, within, "", text)
     // Without engines queries share the process, so what it holds says nothing about any of them.
@@ -553,7 +560,7 @@ priv fn query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: 
     if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now, caller_binding(r))).err() }) is .Some(f) {
         // An engine may hear of a cancelled query late.
         let late: bool = s.cfg.engine && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) })
-        fail if late { cancelled() } else { f.clone() }
+        fail if late { s.queries.with(|mut q: Registry| -> Fault { q.why(id) }) } else { f.clone() }
     }
     // A query on trial may have to start over, and a statement of a transaction isn't one that anybody reads much of.
     if trial_for(s.cfg, r) > 0 || r.transaction.len() > 0 {
@@ -561,7 +568,7 @@ priv fn query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: 
         return send_whole(mut c, mut d, s, r, id, text, move got)?
     }
     let path: str = if s.cfg.engine && s.cfg.temp.len() > 0 { "${s.cfg.temp}/flow-$id" } else { "" }
-    let flow: std.sync.Shared<exec.Flow> = std.sync.Shared.new<exec.Flow>(exec.Flow.new(std.num.min(std.num.max(r.max_streams, 1), MAX_STREAMS), std.num.clamp(memory_for(s.cfg, r) / 8, LEAST_ROOM, MOST_ROOM), path, codec_of(r)))
+    let flow: std.sync.Shared<exec.Flow> = std.sync.Shared.new<exec.Flow>(exec.Flow.new(std.num.min(std.num.max(r.max_streams, 1), MAX_STREAMS), std.num.clamp(memory_for(s.cfg, r) / 8, LEAST_ROOM, MOST_ROOM), path, codec_of(r), s.cfg.max_result_bytes))
     let sent: Result<bool, Failed> = try query_flowing(mut c, mut d, s, r, id, text, values, flow)
     exec.drop_flow(move flow)
     match sent {
@@ -692,10 +699,18 @@ priv fn run(within: Option<otlp.Place>, s: Site, r: Request, id: str, text: str,
 {
     let k: u64 = take_slot(s, r, id)?
     defer let_go(s, id, k)
-    let (a, gone): (engine.Answer, bool) = execute(within, s, k, r, id, text, values, flow)?
+    let (a, gone): (engine.Answer, bool) = execute(within, s, k, r, id, text, values, flow, s.cfg.max_result_bytes) catch { f => {
+        if flow is .Some(fl) && fl.with(|x: exec.Flow| -> bool { x.is_too_large() }) { fail result_too_large() }
+        if f == cancelled() && s.queries.with(|mut q: Registry| -> bool { q.is_timed_out(id) }) { fail timed_out() }
+        fail f
+    } }
     if gone { return .None }
     if results.too_wide(a) is .Some(c) { fail fault(400, "22003", "column ${a.names[c]} has a number of more than 38 digits") }
     let shape: results.Shape = results.Shape.of(a)
+    if s.cfg.max_result_bytes > 0 && results.arrow_bytes_within(a, shape, s.cfg.max_result_bytes) is .None {
+        a.close()
+        fail result_too_large()
+    }
     let streams: u64 = std.num.clamp(shape.batches(), 1, std.num.min(r.max_streams, MAX_STREAMS))
     .Some(std.sync.Shared.new<Rows>(Rows { schema: results.schema(a.names, results.types_of(a), a.shapes()), answer: move a, shape: shape, compression: codec_of(r), streams: streams }))
 }

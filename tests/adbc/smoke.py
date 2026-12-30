@@ -27,7 +27,7 @@ def build_probe(folder, header):
     return binary
 
 
-def check_manager(driver, url):
+def check_manager(driver, url, iceblood):
     import adbc_driver_manager.dbapi as dbapi
 
     database = {"uri": url, "adbc.iceblood.max_streams": "1", "adbc.iceblood.compression": "zstd",
@@ -42,6 +42,13 @@ def check_manager(driver, url):
     # The array belongs to the caller after the statement, stream, and connection close.
     result.validate(full=True)
     assert result.to_pylist() == [{"n": 42, "s": "ok"}]
+
+    with dbapi.connect(driver=str(driver), db_kwargs={"adbc.iceblood.engine": str(iceblood), "adbc.iceblood.init": "none"}, autocommit=True) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("select 42 as n")
+            local = cursor.fetch_arrow_table()
+    local.validate(full=True)
+    assert local.to_pylist() == [{"n": 42}]
 
 
 def main():
@@ -59,9 +66,9 @@ def main():
         try:
             start([args.iceblood.resolve(), "serve", "--listen", address], port)
             url = f"http://{address}"
-            subprocess.run([probe, args.driver.resolve(), url], check=True, timeout=60)
+            subprocess.run([probe, args.driver.resolve(), url, args.iceblood.resolve()], check=True, timeout=60)
             if args.manager:
-                check_manager(args.driver.resolve(), url)
+                check_manager(args.driver.resolve(), url, args.iceblood.resolve())
         finally:
             for server in servers:
                 server.terminate()

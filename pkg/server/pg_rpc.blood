@@ -59,7 +59,10 @@ priv fn pg_error_of(e: engine.Error) -> pgwire.ErrorInfo {
     pgwire.ErrorInfo.error(code, msg)
 }
 
-priv fn pg_error_from(f: Fault) -> pgwire.ErrorInfo { pgwire.ErrorInfo.error(if f.sqlstate.len() == 5 { f.sqlstate.clone() } else { "XX000" }, f.message) }
+priv fn pg_error_from(f: Fault) -> pgwire.ErrorInfo {
+    if f == timed_out() { return pgwire.ErrorInfo.error("57014", "canceling statement due to statement timeout") }
+    pgwire.ErrorInfo.error(if f.sqlstate.len() == 5 { f.sqlstate.clone() } else { "XX000" }, f.message)
+}
 
 priv fn too_much_kept() -> pgwire.ErrorInfo {
     pgwire.ErrorInfo.error("53200", "too many rows wait to be fetched in parts: fetch them all at once, or fewer with LIMIT")
@@ -74,7 +77,7 @@ priv fn pg_engine_endpoint(mut c: Conn, mut d: Desk, s: Site, r: Request, body: 
     let id: str = if r.query_id.len() > 0 { r.query_id.clone() } else { new_id()? }
     let now: u64 = std.sys.Clock.now()
     if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now, caller_binding(r))).err() }) is .Some(f) {
-        fail if s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { cancelled() } else { f.clone() }
+        fail if s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { s.queries.with(|mut q: Registry| -> Fault { q.why(id) }) } else { f.clone() }
     }
     let done: Result<bool, Failed> = try {
         if r.param("do") == "describe" { pg_engine_describe(mut c, mut d, s, r, id, body)? } else { pg_engine_run(mut c, mut d, s, r, id, body)? }
@@ -211,12 +214,18 @@ priv fn pg_carry_out(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id
     let (kind, _) = engine.classify_statement(ask.sql) catch { e => return (.Err(pg_error_of(e)), []) }
     // The session knows about transactions, so they begin and end there.
     if kind is .Begin { .. } | .Commit | .Rollback { return (.Err(pgwire.ErrorInfo.error("0A000", "a transaction begins and ends with a statement of its own")), []) }
+    let limit_ms: u64 = ask.timeout_ms
+    if s.cfg.query_timeout_ns > 0 {
+        let server_ms: u64 = std.num.max(s.cfg.query_timeout_ns / 1_000_000, 1)
+        if limit_ms > 0 { limit_ms = std.num.min(limit_ms, server_ms) }
+        else if !s.cfg.engine { limit_ms = server_ms }
+    }
     let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-    let got: Result<engine.Answer, engine.Error> = if ask.timeout_ms == 0 { pg_through(within, s, k, r, id, ask.sql, values) } else {
+    let got: Result<engine.Answer, engine.Error> = if limit_ms == 0 { pg_through(within, s, k, r, id, ask.sql, values) } else {
         let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
         scope {
             let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
-                if !done.wait_timeout(std.u64.saturating_mul(ask.timeout_ms, 1_000_000)) {
+                if !done.wait_timeout(std.u64.saturating_mul(limit_ms, 1_000_000)) {
                     over.store(true, .Release)
                     s.slots[k].pool.stop()
                 }
@@ -232,7 +241,8 @@ priv fn pg_carry_out(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id
         // A statement that was done before it heard of the end of its time is done.
         .Err(e) => {
             let notices: Vec<engine.Notice> = s.slots[k].lake.with(|mut l: engine.Lake| -> Vec<engine.Notice> { l.take_notices() })
-            (.Err(if over.load(.Acquire) { pgwire.ErrorInfo.error("57014", "canceling statement due to statement timeout") } else { pg_error_of(e) }), move notices)
+            let timed: bool = over.load(.Acquire) || (e is .Scan { error: .Cancelled } && id.len() > 0 && s.queries.with(|mut q: Registry| -> bool { q.is_timed_out(id) }))
+            (.Err(if timed { pgwire.ErrorInfo.error("57014", "canceling statement due to statement timeout") } else { pg_error_of(e) }), move notices)
         }
     }
 }
@@ -241,7 +251,7 @@ priv fn pg_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: 
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory }
 {
     try {
-        let (a, _) = carry_through(within, s, k, r, id, text, values, .None, false, true)?
+        let (a, _) = carry_through(within, s, k, r, id, text, values, .None, false, true, s.cfg.max_result_bytes)?
         move a
     }
 }
@@ -273,6 +283,11 @@ priv fn pg_pour(mut c: Conn, mut d: Desk, s: Site, to: PgSink, move ans: engine.
         return .Ok(PgDone { tag: tag, counted: false, rows: 0, kept: move kept })
     }
     defer a.close()
+    let limit_bytes: u64 = s.cfg.max_result_bytes
+    let on_disk: bool = a.on_disk()
+    if limit_bytes > 0 && !on_disk && results.arrow_bytes_within(a, results.Shape.of(a), limit_bytes) is .None {
+        return .Err(pgwire.ErrorInfo.error("54000", "the result is larger than --max-result"))
+    }
     let ctx: PgFormatCtx = pg_format_ctx_from_options(ask.format)
     let fields: Vec<pgwire.FieldDesc> = pg_fields_from_answer(a, if ask.copy is .Some(_) { .Unified { code: pgwire.FORMAT_TEXT } } else { ask.results })
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -282,10 +297,17 @@ priv fn pg_pour(mut c: Conn, mut d: Desk, s: Site, to: PgSink, move ans: engine.
         pg_begin_copy_out(shape, fields, mut out, mut lines)
     } else if !ask.described { pgwire.encode_row_description(fields, mut out) }
     let n: u64 = 0
+    let produced_bytes: u64 = 0
     let piece: engine.Piece = engine.Piece.of(PG_PIECE_ROWS)
     loop {
         let more: bool = a.open_piece(mut piece) catch { e => return .Err(pg_error_of(e)) }
         if !more { break }
+        if limit_bytes > 0 && on_disk {
+            let .Some(part_bytes) = results.arrow_bytes_within(a, results.Shape.of(a), std.u64.saturating_sub(limit_bytes, produced_bytes)) else {
+                return .Err(pgwire.ErrorInfo.error("54000", "the result is larger than --max-result"))
+            }
+            produced_bytes = std.u64.saturating_add(produced_bytes, part_bytes)
+        }
         for i in 0..a.rows() {
             let wrong: Result<(), pgwire.WireError> = try {
                 if ask.copy is .Some(shape) {
@@ -550,7 +572,11 @@ priv fn pg_pass_through(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, id: s
             had.consume(5 + n)
         }
         // It may be asked to stop while it sends.
-        if done is .None && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { done = .Some(.Err(pgwire.ErrorInfo.error("57014", "canceling statement due to user request"))) }
+        if done is .None && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) {
+            let why: Fault = s.queries.with(|mut q: Registry| -> Fault { q.why(id) })
+            let msg: str = if why == timed_out() { "canceling statement due to statement timeout" } else { "canceling statement due to user request" }
+            done = .Some(.Err(pgwire.ErrorInfo.error("57014", msg)))
+        }
         if done is .Some(.Err(_)) && !f.done && keep || done is .Some(.Err(x)) && x.code == "57014" { break }
         if there && !f.done { heard = (try hear(mut l, mut d)).is_ok() }
     }

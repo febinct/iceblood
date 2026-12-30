@@ -1,0 +1,278 @@
+/// Physical names in table sources, with conflicting names and field ids in the files.
+namespace scan
+
+priv fn exact_rows(t: tabular.Table, file: tabular.Entry, ids: Vec<i32>, ranges: Vec<IntRange>, pool: objstore.Pool, nulls: bool = false, off: u64 = 0) -> Vec<Vec<Cell>>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+{
+    let fields: Vec<tabular.Field> = [f.clone() for f in t.fields if ids.contains(f.id)]
+    let spec = ScanSpec {
+        columns: [Column { field_id: f.id, name: f.name.clone(), kind: if f.nested.len() > 0 { .Str } else { kind_of(f.typ) }, wide: is_long(f.typ), scale: if f.typ is .Decimal { scale, .. } { scale } else { 0 }, unit: unit_of(f.typ), only_null: nulls, loose: true } for f in fields],
+        ranges: ranges.clone(), place: .Some(fields.len()),
+    }
+    spec.columns.push(Column { field_id: -1, name: "", kind: .Int })
+    let r: ScanResult<SideSink> = run<SideWants, SideSink>(.Listed { table: t.clone(), files: [file.clone()], seen: 1 }, spec, pool, ScanOptions { workers: 2, off: off }, SideWants { fields: move fields }, SideSink { rows: [RowSink { rows: [] }] })?
+    [row.clone() for (_, row) in r.sink.rows[0].rows]
+}
+
+test "exact names select the same column for values, filters and footer bounds" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let d: str = objstore.slashed(tmp.path())
+        let logical = tabular.Field { id: 1, name: "customer_id", typ: .Long, required: false, initial: .Null }
+        let t: tabular.Table = source_table(d, exact_names([logical.clone()], [(1, "col-abc")])?, [(1, ["customer_id"])], [])
+        for i in 0..3u64 {
+            let stored: Vec<tabular.Field> = []
+            let entries: Vec<pqwrite.Entries> = []
+            if i != 2 {
+                stored.push(tabular.Field { required: true, ..logical.clone() })
+                entries.push(pqwrite.Entries { rows: 1, vals: [100] })
+            }
+            if i != 1 {
+                stored.push(tabular.Field { id: 2, name: if i == 0 { "col-abc" } else { "COL-ABC" }, required: true, ..logical.clone() })
+                entries.push(pqwrite.Entries { rows: 1, vals: [200] })
+            }
+            let bytes: Vec<u8> = write_parquet_groups(stored, [(1, entries)], pqwrite.Options {})?
+            let path: str = "$d/$i.parquet"
+            pool.put(path, bytes)?
+            let file: tabular.Entry = source_file(path, bytes.len(), .None, [])
+            // Prime the local cache with decoded leaves but no chunk paths.
+            let short: OpenFooters = open_footers([PlainFile { name: "", url: path.clone(), size: bytes.len(), end: [] }], pool, .None)?
+            assert short.with<bool>(0, |m: parquet.FileMetaData| -> bool { !has_chunk_paths(m) })
+            short.free()
+            if i == 0 {
+                let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+                let .Some(chunk) = meta.row_groups[0].columns[1].meta_data else { assert false; return }
+                meta.row_groups[0].columns[1].meta_data = .Some(parquet.ColumnMetaData { path_in_schema: ["customer_id"], ..chunk.clone() })
+                let df = DataFile { url: path.clone(), size: bytes.len() }
+                let spec: ScanSpec = bind(ScanSpec { columns: [Column { field_id: 1, name: "customer_id", kind: .Int }], ranges: [] }, t)?
+                assert (try check_kinds(meta, df, layout_for(meta, df, spec), spec)) is .Err(.Column { .. })
+                let measured: tabular.Entry = file.clone()
+                measure(t, meta, mut measured)
+                assert measured.bounds.len() == 0
+            }
+            let want: Cell = if i == 0 { .One(.Int(200)) } else { .One(.Null) }
+            assert exact_rows(t, file, [1], [], pool)? == [[want.clone()]]
+            for x in [100i64, 200] {
+                let got: Vec<Vec<Cell>> = exact_rows(t, file, [1], [IntRange { col: 0, lo: x, hi: x }], pool)?
+                assert got.len() == (if i == 0 && x == 200 { 1 } else { 0 })
+            }
+            let files: Vec<tabular.Entry> = [file.clone()]
+            measure_all(t, mut files, [0], [1], pool)?
+            assert files[0].bounds.len() == 1
+            let b: view tabular.Bounds = files[0].bounds[0]
+            assert b.nulls == (if i == 0 { 0 } else { 1 })
+            assert b.lo == b.hi && b.lo == (if i == 0 { tabular.encode_value(.Long, .Int(200)) } else { .None })
+        }
+    }
+}
+
+test "exact names reach struct fields directly and inside lists and maps" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        let st: str = "{\"type\":\"struct\",\"fields\":[{\"id\":2,\"name\":\"x\",\"type\":\"long\"},{\"id\":3,\"name\":\"y\",\"type\":\"long\"}]}"
+        for form in 0..3u64 {
+            let typ: str = if form == 0 { "$st" } else if form == 1 { "{\"type\":\"list\",\"element-id\":4,\"element\":$st}" } else { "{\"type\":\"map\",\"key-id\":5,\"key\":\"long\",\"value-id\":4,\"value\":$st}" }
+            let fields: Vec<tabular.Field> = tabular.parse_fields(std.json.Cursor.new("{\"fields\":[{\"id\":1,\"name\":\"s\",\"type\":$typ}]}"))?
+            let stored: Vec<tabular.Field> = fields.clone()
+            stored[0].name = "a.b"
+            let last: u64 = stored[0].nested.len() - 1
+            stored[0].nested[last].name = "c.d"
+            let entries: Vec<pqwrite.Entries> = []
+            if form == 2 { entries.push(pqwrite.Entries { rows: 1, reps: [0], defs: [2], vals: [7] }) }
+            for x in [100i64, 200] { entries.push(pqwrite.Entries { rows: 1, reps: if form == 0 { [] } else { [0] }, defs: if form == 0 { [2] } else { [4] }, vals: [x] }) }
+            let bytes: Vec<u8> = write_parquet_groups(stored, [(1, entries)], pqwrite.Options {})?
+            let path: str = "$d/f$form.parquet"
+            pool.put(path, bytes)?
+            let file: tabular.Entry = source_file(path, bytes.len(), .None, [])
+            let t: tabular.Table = source_table(d, exact_names(move fields, [(1, "a.b"), (2, "c.d"), (3, "X")])?, [], [])
+            let value: Cell = .Struct([.One(.Int(200)), .One(.Null)])
+            let want: Cell = if form == 0 { value.clone() } else if form == 1 { .List([value.clone()]) } else { .Map([(.One(.Int(7)), value.clone())]) }
+            assert exact_rows(t, file, [1], [], pool)? == [[want.clone()]]
+            if form == 0 {
+                let measured: tabular.Entry = file.clone()
+                measure(t, parquet.read_metadata_slice(bytes)?, mut measured)
+                assert measured.bounds.len() == 2 && measured.bounds[0].lo == tabular.encode_value(.Long, .Int(200)) && measured.bounds[1].nulls == 1
+                assert exact_rows(t, file, [2, 3], [IntRange { col: 0, lo: 200, hi: 200 }], pool)? == [[.One(.Int(200)), .One(.Null)]]
+            }
+            let bad: tabular.Table = t.clone()
+            bad.fields[0].nested[last - 1].typ = .Date
+            assert (try exact_rows(bad, file, [1], [], pool)) is .Err(.Column { .. })
+        }
+    }
+}
+
+test "exact plain fields ignore loose matches and reject ambiguous or incompatible storage" {
+    let id: i32 = tabular.PLAIN_ID
+    let f = tabular.Field { id: id, name: "id", typ: .Long, required: false, initial: .Null }
+    assert (try exact_names([f.clone()], [])) is .Err(.Column { .. })
+    assert (try exact_names([f.clone()], [(id, "k"), (id, "a")])) is .Err(.Column { .. })
+    let t: tabular.Table = source_table("", exact_names([f.clone()], [(id, "k")])?, [(id, ["K"])], [])
+    let spec: ScanSpec = bind(ScanSpec { columns: [Column { field_id: id, name: "id", kind: .Int }], ranges: [] }, t)?
+    let df = DataFile { url: "test", size: 0 }
+    let schema: Vec<parquet.SchemaElement> = [
+        parquet.schema_group("root", .Required, 2, .None),
+        parquet.schema_leaf("ID", .Optional, .Int64, .None, .None),
+        parquet.schema_leaf("K", .Optional, .Int64, .None, .None),
+    ]
+    assert resolve_columns(parquet.make_metadata(schema)?, df, spec) == [.None]
+    schema[2].name = "k"
+    assert resolve_columns(parquet.make_metadata(schema)?, df, spec) == [.Some(1)]
+    for other in ["k", "K"] {
+        schema[1].name = other.clone()
+        if other == "K" { schema[2] = parquet.schema_leaf("k", .Optional, .Boolean, .None, .None) }
+        let meta: parquet.FileMetaData = parquet.make_metadata(schema)?
+        assert (try check_kinds(meta, df, layout_for(meta, df, spec), spec)) is .Err(.Column { .. })
+        let file: tabular.Entry = source_file("test", 0, .None, [])
+        measure(t, meta, mut file)
+        assert file.bounds.len() == 0
+    }
+}
+
+test "exact paths follow every struct parent even when a sibling has the same leaf name" {
+    let leaf: str = "{\"id\":3,\"name\":\"id\",\"type\":\"long\"}"
+    let inner: str = "{\"id\":2,\"name\":\"child\",\"type\":{\"type\":\"struct\",\"fields\":[$leaf]}}"
+    let fields: Vec<tabular.Field> = tabular.parse_fields(std.json.Cursor.new("{\"fields\":[{\"id\":1,\"name\":\"s\",\"type\":{\"type\":\"struct\",\"fields\":[$inner]}}]}"))?
+    let t: tabular.Table = source_table("", exact_names(move fields, [(1, "p"), (2, "q"), (3, "r")])?, [], [])
+    let spec: ScanSpec = bind(ScanSpec { columns: [
+        Column { field_id: 1, name: "s", kind: .Str }, Column { field_id: 2, name: "s.child", kind: .Str }, Column { field_id: 3, name: "s.child.id", kind: .Int },
+    ], ranges: [] }, t)?
+    let df = DataFile { url: "test", size: 0 }
+    let schema: Vec<parquet.SchemaElement> = [
+        parquet.schema_group("root", .Required, 1, .None),
+        parquet.schema_group("p", .Optional, 2, .None),
+        parquet.schema_group("child", .Optional, 1, .Some(2)),
+        parquet.schema_leaf("r", .Optional, .Int64, .None, .Some(3)),
+        parquet.schema_group("q", .Optional, 1, .None),
+        parquet.schema_leaf("r", .Optional, .Int32, .None, .None),
+    ]
+    let layout: Layout = layout_for(parquet.make_metadata(schema)?, df, spec)
+    assert layout.error is .None && layout.cols == [.None, .None, .Some(1), .Some(1), .Some(1)]
+    assert layout.nests.len() == 2 && layout.nests.all(|n: Nest| -> bool { n.misfit == "" })
+    schema[4].name = "Q"
+    let missing: Layout = layout_for(parquet.make_metadata(schema)?, df, spec)
+    assert missing.cols[2] is .None && missing.nests.len() == 1 && !missing.nests[0].places[1].there
+    schema[1].name = "P"
+    let absent: Layout = layout_for(parquet.make_metadata(schema)?, df, spec)
+    assert absent.nests.len() == 0 && absent.cols.all(|k: Option<u64>| -> bool { k is .None })
+}
+
+test "exact decimal widening refuses unsigned rescaling" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let d: str = objstore.slashed(tmp.path())
+        for label in ["UINTEGER", "UBIGINT"] {
+            let stored = tabular.Field { id: 1, name: "p", typ: if label == "UINTEGER" { .Long } else { .Decimal { precision: 20, scale: 0 } }, label: label.clone(), required: true, initial: .Null }
+            let bytes: Vec<u8> = write_parquet_groups([stored.clone()], [(1, [pqwrite.Entries { rows: 1, vals: [123] }])], pqwrite.Options {})?
+            let path: str = "$d/$label.parquet"
+            pool.put(path, bytes)?
+            let file: tabular.Entry = source_file(path, bytes.len(), .None, [])
+            let f = tabular.Field { id: 1, name: "x", typ: .Decimal { precision: 22, scale: 0 }, required: false, initial: .Null }
+            let t: tabular.Table = source_table(d, exact_names([f.clone()], [(1, "p")])?, [], [])
+            assert exact_rows(t, file, [1], [], pool)? == [[.One(number(f.typ, 123, 0))]]
+            t.fields[0].typ = .Decimal { precision: 22, scale: 2 }
+            assert (try exact_rows(t, file, [1], [], pool)) is .Err(.Column { .. })
+            assert (try exact_rows(t, file, [1], [IntRange { col: 0, lo: 12300, hi: 12300 }], pool)) is .Err(.Column { .. })
+        }
+    }
+}
+
+test "exact partition constants override conflicting footer bounds" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let d: str = objstore.slashed(tmp.path())
+        let f = tabular.Field { id: 1, name: "region", typ: .Long, required: false, initial: .Null }
+        let t: tabular.Table = source_table(d, exact_names([f.clone()], [(1, "p")])?, [], [1])
+        for (name, x) in [("p", 3i64), ("p", 7i64), ("other", 9i64), ("p", 11i64)] {
+            let bytes: Vec<u8> = write_parquet_groups([tabular.Field { name: name.clone(), typ: if x == 11 { .Date } else { .Long }, required: true, ..f.clone() }], [(1, [pqwrite.Entries { rows: 1, vals: [x] }])], pqwrite.Options {})?
+            let path: str = "$d/$x.parquet"
+            pool.put(path, bytes)?
+            for counted in [false, true] {
+                let files: Vec<tabular.Entry> = [source_file(path, bytes.len(), if counted { .Some(1) } else { .None }, [.Int(7)])]
+                if !counted { measure_all(t, mut files, [0], [1], pool)? }
+                for off in [0u64, std.u64.MAX] {
+                    assert exact_rows(t, files[0], [1], [IntRange { col: 0, lo: 7, hi: 7 }], pool, false, off)? == [[.One(.Int(7))]]
+                }
+                assert tabular.entry_may_match(t, t.specs[0], files[0], [tabular.Pred { field_id: 1, lo: 7, hi: 7, names: [] }])
+                assert files[0].bounds.len() == 0
+            }
+        }
+    }
+}
+
+test "exact struct fields use defaults only when missing" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let d: str = objstore.slashed(tmp.path())
+        let child: str = "{\"id\":2,\"name\":\"x\",\"type\":\"long\",\"initial-default\":7}"
+        let fields: Vec<tabular.Field> = tabular.parse_fields(std.json.Cursor.new("{\"fields\":[{\"id\":1,\"name\":\"s\",\"type\":{\"type\":\"struct\",\"fields\":[$child]}}]}"))?
+        let t: tabular.Table = source_table(d, exact_names(fields.clone(), [(1, "s"), (2, "p")])?, [], [])
+        for i in 0..4u64 {
+            fields[0].nested[1].name = if i == 0 { "other" } else { "p" }
+            fields[0].nested[1].typ = if i == 1 { .Date } else { .Long }
+            let entries = pqwrite.Entries { rows: 1, defs: if i == 3 { [2] } else { [1] }, vals: if i == 3 { [9] } else { [] } }
+            let bytes: Vec<u8> = write_parquet_groups(fields, [(1, [entries])], pqwrite.Options {})?
+            if i == 1 {
+                // Replace the DATE marker with UNKNOWN in the compact Thrift LogicalType union.
+                for k in bytes.len() - parquet.footer_length(bytes)..bytes.len() - 4 {
+                    if bytes[k..k + 5] == [0x1c, 0x6c, 0, 0, 0] { bytes[k + 1] = 0xbc; break }
+                }
+                assert parquet.read_metadata_slice(bytes)?.schema[2].logical == .Null
+            }
+            let path: str = "$d/$i.parquet"
+            pool.put(path, bytes)?
+            let file: tabular.Entry = source_file(path, bytes.len(), .None, [])
+            let want: Cell = .One(if i == 0 { .Int(7) } else if i == 3 { .Int(9) } else { .Null })
+            assert exact_rows(t, file, [2], [], pool)? == [[want.clone()]]
+            assert exact_rows(t, file, [1], [], pool)? == [[.Struct([want.clone()])]]
+            assert exact_rows(t, file, [2], [IntRange { col: 0, lo: 7, hi: 7 }], pool)?.len() == (if i == 0 { 1 } else { 0 })
+            assert exact_rows(t, file, [2], [], pool, true)?.len() == (if want.is_null() { 1 } else { 0 })
+        }
+    }
+}
+
+test "exact binary widths and unsigned scales apply to projected and reconstructed children" {
+    for typ in ["fixed[16]", "decimal(22, 2)"] {
+        let child: str = "{\"id\":2,\"name\":\"x\",\"type\":\"$typ\"}"
+        let fields: Vec<tabular.Field> = tabular.parse_fields(std.json.Cursor.new("{\"fields\":[{\"id\":1,\"name\":\"s\",\"type\":{\"type\":\"struct\",\"fields\":[$child]}}]}"))?
+        let t: tabular.Table = source_table("", exact_names(move fields, [(1, "s"), (2, "p")])?, [], [])
+        let df = DataFile { url: "", size: 0 }
+        let fixed: bool = typ == "fixed[16]"
+        let schema: Vec<parquet.SchemaElement> = [
+            parquet.schema_group("root", .Required, 1, .None),
+            parquet.schema_group("s", .Optional, 1, .None),
+            parquet.schema_leaf("p", .Optional, .FixedLenByteArray, .None, .None),
+        ]
+        for id in [1i32, 2] {
+            let col = Column { field_id: id, name: if id == 1 { "s" } else { "s.x" }, kind: if fixed || id == 1 { .Str } else { .Int }, scale: if !fixed && id == 2 { 2 } else { 0 } }
+            let spec: ScanSpec = bind(ScanSpec { columns: [col], ranges: [] }, t)?
+            let types: Vec<parquet.PhysicalType> = if fixed { [.FixedLenByteArray, .ByteArray] } else { [.Int32, .Int64] }
+            for pt in types {
+                schema[2] = parquet.schema_leaf("p", .Optional, pt, .None, .None)
+                if fixed && pt == .FixedLenByteArray {
+                    let good: parquet.FileMetaData = parquet.make_metadata(schema)?
+                    check_kinds(good, df, layout_for(good, df, spec), spec)?
+                    schema[2].type_length = .Some(8)
+                }
+                if !fixed { schema[2].is_unsigned = true }
+                let meta: parquet.FileMetaData = parquet.make_metadata(schema)?
+                assert (try check_kinds(meta, df, layout_for(meta, df, spec), spec)) is .Err(.Column { .. })
+            }
+        }
+    }
+}

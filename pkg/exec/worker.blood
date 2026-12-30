@@ -148,6 +148,8 @@ pub struct Worker {
     priv lucks: Vec<(i64, Luck)> = [],
     priv drawer: Option<u64> = .None,
     priv doc: json.Doc = json.Doc.new(),
+    /// Unflushed conservative lower bound of uncompressed Arrow bytes collected for the final result.
+    priv result_added: u64 = 0,
     /// What the walks over JSON found in the rows at hand, which are those of `era`: that goes up when they change.
     priv sights: Vec<Sight> = [],
     priv era: u64 = 0,
@@ -2586,6 +2588,7 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             w.fed += n
             w.batch_fed += n
             if p.sink is .Top { w.prune_top(cx, false) }
+            else if cx.result_limit > 0 { w.count_result_bytes(cx, p, names, n, maps) }
         }
         .Group => {
             if w.passing == 0 { n = w.leave_doomed(p, n) }
@@ -3363,5 +3366,46 @@ pub fn Worker.blank(branch: u64) -> Worker {
     Worker {
         branch: branch, regs: [], own: [], caches: [], regexes: Regexes.new(), rooms: [], spreads: [], idx: [], codes: [], gid: [], buf: [], layout: Layout { given: [], held: [] }, touched: [], cols: [], groups: Groups.blank(), states: [],
         rows: [], parts: [], parted: 0, handed: 0, floor: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, strings: STRING_ROOM, bar: .None, text_bar: .None, room: BAR_ROOM, error: .None, others: [], ready: false,
+    }
+}
+
+/// Counts a conservative lower bound of uncompressed Arrow buffer bytes for `n` collected rows and stops all workers once [[Context.result_limit]] is exceeded.
+priv fn Worker.count_result_bytes(mut w: Worker, cx: Context, p: Prog, names: [parquet.StrTable], n: u64, maps: Option<[std.ReadMap]>) {
+    if cx.result_over.load(.Relaxed) { return w.stop(.Scan { error: .Cancelled }) }
+    let delta: u64 = 0
+    for k in 0..p.outs.len() {
+        if cx.result_cols is .Some(cols) && !cols.contains(k) { continue }
+        let reg_id: u64 = p.outs[k].to_u64()
+        let t: Type = p.meta[reg_id].typ
+        match t {
+            .Null | .Nested(_) | .Vast | .Bignum | .TimeNs | .TimeTz | .Enum(_) | .Collated(_) => {}
+            .Bool => { delta = std.u64.saturating_add(delta, n / 8) }
+            .Whole(.I8) | .Whole(.U8) => { delta = std.u64.saturating_add(delta, n) }
+            .Whole(.I16) | .Whole(.U16) => { delta = std.u64.saturating_add(delta, n * 2) }
+            .Date | .Whole(.I32) | .Whole(.U32) | .Single => { delta = std.u64.saturating_add(delta, n * 4) }
+            .Decimal { .. } | .Whole(.I128) | .Interval | .Uuid => { delta = std.u64.saturating_add(delta, n * 16) }
+            .Text | .Blob | .Json | .Bit => {
+                delta = std.u64.saturating_add(delta, n * 4)
+                let from: Names = p.meta[reg_id].names
+                if !(from is .None | .Slot { .. }) {
+                    let r: view Reg = w.regs[reg_id]
+                    for i in 0..n {
+                        if !r.nulls || ((r.valid[i >> 6] >> (i & 63)) & 1) != 0 {
+                            delta = std.u64.saturating_add(delta, string_of_mapped(w.own, cx.dicts, names, from, r.vals[i], maps).len())
+                        }
+                    }
+                }
+            }
+            _ => { delta = std.u64.saturating_add(delta, n * 8) }
+        }
+    }
+    w.result_added = std.u64.saturating_add(w.result_added, delta)
+    if w.result_added < 65_536 && w.result_added <= cx.result_limit { return }
+    let added: u64 = w.result_added
+    w.result_added = 0
+    let total: u64 = std.u64.saturating_add(cx.result_bytes.fetch_add(added, .Relaxed), added)
+    if total > cx.result_limit {
+        cx.result_over.store(true, .Release)
+        w.stop(.Scan { error: .Cancelled })
     }
 }

@@ -190,7 +190,8 @@ A failed request answers with a status of 400 or more and JSON:
 | 409 | `40001` | A write conflict that retries did not resolve |
 | 409 | `42710` | The query id is in use |
 | 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
-| 499 | `57014` | The statement was cancelled. If it may have made its change before that, the message says so |
+| 413 | `54000` | The result is larger than `--max-result` |
+| 499 | `57014` | The statement was cancelled, or ran longer than `--query-timeout`. If it may have made its change before that, the message says so |
 | 500 | `XX000` | Internal error, or the engine process crashed or exceeded `--engine-memory` during a query. Queries on other engines are unaffected |
 | 500 | `53200` | The query exceeded its memory with state that can't be spilled |
 | 500 | `53100` | No space left on the server's disk for a file that `COPY` or a local table writes |
@@ -216,6 +217,7 @@ responses carry `Connection: close`.
 | Response throughput | At least 17 KB/s, averaged over 1 min |
 | Responses blocked on a slow client | 128. Beyond that, responses blocked for over 2 s per MB are cut off, first those of the client address with the most, longest blocked first. All IPv6 clients count as one address |
 | Waiting for a turn to run | None, unless `--wait-timeout` sets one. A client that disconnects or cancels leaves the line. The state is `running` meanwhile |
+| Statement runtime | None, unless `--query-timeout` sets one (1 to 86,400 s). Waiting for a turn doesn't count; past it the statement is cancelled with 499 `57014` |
 | `GET /v1/query/ID/N` on a running query | 30 s, then 503. At most 64 at once |
 | Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, one that has been silent for a second makes room for a new client. If there is none, new clients wait to connect, and connections are closed after each answer (`Connection: close`) so that all have their turn |
 
@@ -229,6 +231,17 @@ body that ends early as a failure, never as a short result. `GET /v1/query/ID` t
 
 `state` is `running` (no stream can be read yet), `ready`, `done`, `failed` or `cancelled`. It is kept for 60 seconds after the end,
 or less on a busy server, which forgets the queries that ended longest ago once it knows 1,024.
+
+## Child server mode (`--as-child`)
+
+Bindings that manage a local engine process can start `iceblood serve --as-child` with normal engine flags (`--folder`, `--init`, `--no-init`, `--namespace`, `--workers`, `--queries`, `--total-memory`, `--cache-memory`, `--disk-cache`, `--disk-cache-size`, `--temp`, `--allow-paths`, `--allow-writes`) and speak the HTTP/1.1 protocol above over loopback:
+
+- **Token**: write a single non-empty bearer token line (`<token>\n`) to standard input (never pass it in argv or the environment). `ICEBLOOD_TOKEN` is ignored; an empty token exits with code 2.
+- **Listener**: binds `127.0.0.1:0` only. `--listen`, `--pg-listen`, `--flight-listen`, `--cert`, `--key`, `--auth-config`, `ICEBLOOD_AUTH_CONFIG`, `--oauth-*`, and `--public-url` are refused.
+- **Startup handshake**: writes exactly one JSON line to standard output and nothing else (`listening on` is suppressed):
+  - Ready: `{"port":40123,"version":"iceblood 0.4.2 (abcd1234)"}`
+  - Failure: `{"error":"..."}` followed by a non-zero exit.
+- **Lifecycle**: keep standard input open while the server is needed. When standard input reaches EOF (including if the parent dies with `SIGKILL`), the front terminates its engine subprocesses, removes its temporary directories and `/dev/shm` cache, and exits 0.
 
 ## Versions
 
