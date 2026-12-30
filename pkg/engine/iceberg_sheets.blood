@@ -1,0 +1,983 @@
+/// DuckDB's Iceberg extension metadata table functions (`iceberg_column_stats`, `iceberg_metadata`,
+/// `iceberg_files`, `iceberg_manifests`, `iceberg_history`, `iceberg_refs`, `iceberg_schemas`,
+/// `iceberg_partition_specs`, `iceberg_partitions`, `iceberg_partition_stats`, `iceberg_snapshots`).
+///
+/// Rows are materialized lazily after optimization so unread columns cost nothing and `--memory` holds.
+namespace engine
+
+priv const DUCK_VERSION_FORMAT: str = "v%s%s.metadata.json,%s%s.metadata.json"
+
+/// Whether `name` (lower-cased) is one of DuckDB's read-only Iceberg metadata table functions.
+priv fn is_duck_iceberg_fn(name: str) -> bool {
+    name is "iceberg_snapshots" | "iceberg_column_stats" | "iceberg_metadata" | "iceberg_files"
+        | "iceberg_manifests" | "iceberg_history" | "iceberg_refs" | "iceberg_schemas"
+        | "iceberg_partition_specs" | "iceberg_partitions" | "iceberg_partition_stats"
+}
+
+/// Whether `name` (lower-cased) is a DuckDB Iceberg maintenance procedure that changes a table.
+priv fn is_duck_iceberg_proc(name: str) -> bool {
+    name is "iceberg_expire_snapshots" | "iceberg_rewrite_data_files" | "iceberg_rollback_to_snapshot"
+}
+
+/// Whether DuckDB's metadata function `name` accepts `snapshot_from_id` and `snapshot_from_timestamp`.
+priv fn duck_fn_takes_snapshot(name: str) -> bool {
+    name is "iceberg_column_stats" | "iceberg_metadata" | "iceberg_files" | "iceberg_manifests"
+        | "iceberg_partitions" | "iceberg_partition_stats"
+}
+
+/// Options accepted by a DuckDB Iceberg table function, for error messages.
+priv fn duck_fn_options_text(name: str) -> str {
+    if name == "iceberg_metadata" {
+        "allow_moved_paths, metadata_compression_codec, version, version_name_format, snapshot_from_timestamp, snapshot_from_id, expected_table_uuid"
+    } else if duck_fn_takes_snapshot(name) {
+        "allow_moved_paths, metadata_compression_codec, version, version_name_format, snapshot_from_timestamp, snapshot_from_id"
+    } else {
+        "allow_moved_paths, metadata_compression_codec, version, version_name_format"
+    }
+}
+
+/// Validates `version`, `version_name_format`, `metadata_compression_codec`, and `allow_moved_paths`.
+/// Returns the requested compression codec (`"none"` or `"gzip"`) when explicitly given.
+priv fn check_iceberg_file_option(mut b: Binder, name: str, key: str, e: sql.Expr, at: u64, mut codec: Option<str>) -> bool fails { exec.Error } {
+    match key {
+        "allow_moved_paths" => {
+            let x: exec.Ex = option_value(mut b, e)?
+            if x.op != .Null && (x.typ != .Bool || x.op != .Const) { fail at_error(at, "$name: allow_moved_paths must be a boolean") }
+            true
+        }
+        "version" => {
+            let x: exec.Ex = option_value(mut b, e)?
+            if x.op == .Null { return true }
+            if x.op != .Const { fail at_error(at, "$name: version must be a constant") }
+            let val: str = if x.typ == .Text { x.s.clone() } else if x.typ == .Int { "${x.v}" } else { fail at_error(at, "$name: version must be text or an integer") }
+            if val != "?" { fail at_error(at, "$name does not support reading a specific metadata version ('$val'); omit version or pass '?'") }
+            true
+        }
+        "version_name_format" => {
+            let x: exec.Ex = option_value(mut b, e)?
+            if x.op == .Null { return true }
+            if x.typ != .Text || x.op != .Const { fail at_error(at, "$name: version_name_format must be text") }
+            if x.s != DUCK_VERSION_FORMAT { fail at_error(at, "$name does not support custom version_name_format '${x.s}'") }
+            true
+        }
+        "metadata_compression_codec" => {
+            let x: exec.Ex = option_value(mut b, e)?
+            if x.op == .Null { return true }
+            if x.typ != .Text || x.op != .Const { fail at_error(at, "$name: metadata_compression_codec must be text") }
+            let low: str = std.text.lower(x.s)
+            if !(low is "none" | "gzip") { fail at_error(at, "$name: metadata_compression_codec must be 'none' or 'gzip', not '${x.s}'") }
+            codec = .Some(move low)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Checks that an explicit `metadata_compression_codec` agrees with the metadata file that was opened,
+/// so ignoring it cannot silently read a different table version.
+priv fn check_opened_codec(name: str, codec: Option<str>, url: str, catalog_backed: bool) fails { Error } {
+    let .Some(c) = codec else { return }
+    if catalog_backed || url.len() == 0 { return }
+    let is_gz: bool = url.ends_with(".gz") || url.contains(".gz.metadata.")
+    if c == "none" && is_gz { fail said("$name: metadata_compression_codec => 'none' does not match compressed metadata file") }
+    if c == "gzip" && !is_gz { fail said("$name: metadata_compression_codec => 'gzip' does not match uncompressed metadata file") }
+}
+
+/// Extracts a table path from a DuckDB Iceberg table function argument, keeping quoted parts intact.
+priv fn iceberg_table_arg(mut b: Binder, arg: sql.Expr, name: str, at: u64) -> Vec<str> fails { exec.Error } {
+    if arg is .Column { path, .. } && !looks_like_path(path) { return path.clone() }
+    if arg is .Cast { arg: .Column { path, .. }, to } && to.name is "VARCHAR" | "varchar" && !looks_like_path(path) { return path.clone() }
+    sql.parse_name(paths_of(mut b, arg, name, at, true)?[0])
+}
+
+/// Opens DuckDB's Iceberg metadata table functions in `calls`, and refuses maintenance procedures in FROM.
+priv fn open_duck_iceberg(calls: Vec<sql.TableRef>, view: Vec<str>, space: Vec<str>, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    for c in calls {
+        let .Function { name, args, named, at, .. } = c else { continue }
+        let low: str = std.text.lower(name)
+        if is_duck_iceberg_proc(low) {
+            fail located(text, at_error(at, "$low changes a table and cannot be used in FROM; use CALL $low(...)"))
+        }
+        if !is_duck_iceberg_fn(low) { continue }
+        let b: Binder = new_binder([], known)
+        b.pl_vars = lake.pl_bindings()
+        b.pl_params = lake.pl_params.clone()
+        if args.len() != 1 { fail located(text, at_error(at, "$low takes one table, by its name or location")) }
+        let moment: Option<sql.Moment> = .None
+        let codec: Option<str> = .None
+        let expected_uuid: Option<str> = .None
+        for (raw_key, e) in named {
+            let key: str = std.text.lower(raw_key)
+            if check_iceberg_file_option(mut b, low, key, e, at, mut codec) catch { err => fail located(text, err) } { continue }
+            match key {
+                "snapshot_from_id" if duck_fn_takes_snapshot(low) => {
+                    let x: exec.Ex = option_value(mut b, e) catch { err => fail located(text, err) }
+                    if x.op == .Null { continue }
+                    if moment is .Some(_) { fail located(text, at_error(at, "$low takes either snapshot_from_id or snapshot_from_timestamp, not both")) }
+                    moment = .Some(.Version(e.clone()))
+                }
+                "snapshot_from_timestamp" if duck_fn_takes_snapshot(low) => {
+                    let x: exec.Ex = option_value(mut b, e) catch { err => fail located(text, err) }
+                    if x.op == .Null { continue }
+                    if moment is .Some(_) { fail located(text, at_error(at, "$low takes either snapshot_from_id or snapshot_from_timestamp, not both")) }
+                    moment = .Some(.Time(e.clone()))
+                }
+                "expected_table_uuid" if low == "iceberg_metadata" => {
+                    let x: exec.Ex = option_value(mut b, e) catch { err => fail located(text, err) }
+                    if x.op == .Null { continue }
+                    if x.typ != .Text || x.op != .Const { fail located(text, at_error(at, "$low: expected_table_uuid must be text")) }
+                    expected_uuid = .Some(x.s.clone())
+                }
+                _ => fail located(text, at_error(at, "$low has no option $raw_key, only ${duck_fn_options_text(low)}")),
+            }
+        }
+        let own: Vec<str> = iceberg_table_arg(mut b, args[0], low, at) catch { err => fail located(text, err) }
+        let path: Vec<str> = if own.len() == 1 && !is_place(own) { space.clone() } else { [] }
+        path.append_cloned(own)
+        let o: ledger.Open = open_to_read(path, false, mut lake, pool)?
+        check_opened_codec(low, codec, o.url, in_catalog(path, lake))?
+        if expected_uuid is .Some(want) {
+            let actual: str = o.doc.text("table-uuid") ?? ""
+            if !std.text.eq_ignore_ascii_case(want, actual) {
+                fail said("Table UUID mismatch: expected '$want', found '$actual'")
+            }
+        }
+        let pinned: bool = moment is .Some(_)
+        if moment is .Some(m) {
+            let lm: ledger.Moment = moment_of(.Past { path: path.clone(), moment: move m, alias: "", columns: [], at: at }, text, known, mut lake, pool)?
+            o = o.at(lm) catch { e => fail ledger_error(e) }
+        }
+        let s: Sheet = lazy_duck_sheet(o, low, pinned)?
+        out.push(sheet_table(call_path(at, view), move s, origin_for_path(path, lake)))
+    }
+}
+
+// ---- Lazy sheet shapes & materialization ----
+
+priv fn duck_sheet_shapes(o: ledger.Open, kind: str) -> Vec<Vec<tabular.Part>> fails { Error } {
+    match kind {
+        "iceberg_snapshots" => duck_snapshot_shapes(),
+        "iceberg_column_stats" => column_stats_shapes(),
+        "iceberg_metadata" => metadata_sheet_shapes(),
+        "iceberg_files" => file_sheet_shapes(o, false)?,
+        "iceberg_manifests" => manifest_shapes(false),
+        "iceberg_history" => [single_typed("made_current_at", .Timestamp, "TIMESTAMP_MS"), single("snapshot_id", .Long), single("parent_id", .Long), single("is_current_ancestor", .Bool)],
+        "iceberg_refs" => [single("name", .Text), single("type", .Text), single("snapshot_id", .Long), single("max_reference_age_in_ms", .Long), single("min_snapshots_to_keep", .Int), single("max_snapshot_age_in_ms", .Long)],
+        "iceberg_schemas" => schemas_sheet_shapes(),
+        "iceberg_partition_specs" => partition_specs_shapes(),
+        "iceberg_partitions" => partition_shapes(o, true)?,
+        "iceberg_partition_stats" => partition_stats_shapes(),
+        _ => fail said("unknown metadata function $kind"),
+    }
+}
+
+priv fn lazy_duck_sheet(o: ledger.Open, kind: str, pinned: bool) -> Sheet fails { Error } {
+    Sheet.lazy(duck_sheet_shapes(o, kind)?, o, kind, pinned)
+}
+
+/// Checks cancellation, process memory pressure, and `--memory` budget while populating a sheet.
+priv fn check_sheet_room(s: Sheet, kind: str, memory: u64, pool: objstore.Pool) fails { Error } {
+    if pool.stopped() { fail .Scan { error: .Cancelled } }
+    if pool.out_of_memory() is .Some(what) { fail .Memory { what: what } }
+    if memory < std.u64.MAX && s.bytes() > memory {
+        fail .Memory { what: "out of memory: $kind exceeds memory limit (${memory / 1_000_000} MB). More of --memory allows more" }
+    }
+}
+
+/// Whether any table in `tables` has a deferred metadata sheet awaiting materialization.
+priv fn has_pending_sheets(tables: Vec<TableInfo>) -> bool {
+    tables.any(|t: TableInfo| -> bool { t.held.len() > 0 && t.held[0].pending is .Some(_) })
+}
+
+/// Collects which columns of each `Plan.Held` table are read across `p`, and how many scans reference each table.
+priv fn note_held_reads(p: Plan, mut wanted: Vec<Vec<bool>>, mut uses: Vec<u64>) {
+    match p {
+        .Held { table, fields, .. } => {
+            if table < uses.len() {
+                uses[table] += 1
+                for f in fields {
+                    if f < wanted[table].len() { wanted[table][f] = true }
+                }
+            }
+        }
+        .One | .Rows { .. } | .Scan { .. } | .Shared { .. } | .Stored { .. } => {}
+        .Filter { input, .. } | .Project { input, .. } | .Aggregate { input, .. } | .Sort { input, .. }
+        | .Cut { input, .. } | .Window { input, .. } | .Match { input, .. } | .Unnest { input, .. } | .Secure { input, .. } => {
+            note_held_reads(input, mut wanted, mut uses)
+        }
+        .Join { left, right, .. } | .Set { left, right, .. } => {
+            note_held_reads(left, mut wanted, mut uses)
+            note_held_reads(right, mut wanted, mut uses)
+        }
+        .Region { inner } => {
+            for x in inner.parts { note_held_reads(x, mut wanted, mut uses) }
+            for h in inner.hung { note_held_reads(h.plan, mut wanted, mut uses) }
+        }
+        .Recurse { base, step, cycle, .. } => {
+            note_held_reads(base, mut wanted, mut uses)
+            note_held_reads(step, mut wanted, mut uses)
+            if cycle.reader is .Some(boxed) { note_held_reads(boxed.view(), mut wanted, mut uses) }
+            for u in cycle.unseen { note_held_reads(u, mut wanted, mut uses) }
+        }
+    }
+}
+
+/// Materializes all pending sheets in `tables` using only the columns referenced in `s` and bounded by `memory`.
+priv fn materialize_sheets(s: Statement, mut tables: Vec<TableInfo>, memory: u64, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if !has_pending_sheets(tables) { return }
+    let wanted: Vec<Vec<bool>> = [if t.held.len() > 0 { [false for _ in t.held[0].shapes] } else { [] } for t in tables]
+    let uses: Vec<u64> = [0u64 for _ in tables]
+    note_held_reads(s.plan, mut wanted, mut uses)
+    for q in s.shared { note_held_reads(q, mut wanted, mut uses) }
+    for param in s.params { note_held_reads(param.plan, mut wanted, mut uses) }
+    let used_bytes: u64 = 0
+    for k in 0..tables.len() {
+        if tables[k].held.len() == 0 { continue }
+        let .Some(ps) = std.mem.replace<Option<PendingSheet>>(mut tables[k].held[0].pending, .None) else { continue }
+        if uses[k] == 0 { continue }
+        let room: u64 = if memory == std.u64.MAX { std.u64.MAX } else { std.u64.saturating_sub(memory, used_bytes) }
+        let filled: Sheet = fill_duck_sheet(ps.open, ps.kind, ps.pinned, wanted[k], room, pool)?
+        filled.uses = uses[k]
+        used_bytes = std.u64.saturating_add(used_bytes, filled.bytes())
+        if memory < std.u64.MAX && used_bytes > memory {
+            fail .Memory { what: "out of memory: ${ps.kind} exceeds memory limit (${memory / 1_000_000} MB). More of --memory allows more" }
+        }
+        tables[k].held[0] = move filled
+    }
+}
+
+priv fn fill_duck_sheet(o: ledger.Open, kind: str, pinned: bool, wanted: Vec<bool>, memory: u64, pool: objstore.Pool) -> Sheet needs { std.sys.Fs, objstore.Host } fails { Error } {
+    match kind {
+        "iceberg_snapshots" => duck_snapshot_sheet(o)?,
+        "iceberg_column_stats" => column_stats_sheet(o, pinned, wanted, memory, pool)?,
+        "iceberg_metadata" => metadata_sheet(o, wanted, memory, pool)?,
+        "iceberg_files" => file_sheet(o, "files", pool, wanted, memory)?,
+        "iceberg_manifests" => manifest_sheet(o, false, pool, true)?,
+        "iceberg_history" => history_sheet(o, true)?,
+        "iceberg_refs" => refs_sheet(o)?,
+        "iceberg_schemas" => schemas_sheet(o)?,
+        "iceberg_partition_specs" => partition_specs_sheet(o)?,
+        "iceberg_partitions" => partition_sheet(o, pool, true)?,
+        "iceberg_partition_stats" => partition_stats_sheet(o, pinned, wanted, memory, pool)?,
+        _ => fail said("unknown metadata function $kind"),
+    }
+}
+
+// ---- Direct column push helpers (zero per-row Vec<u8> allocations) ----
+
+@inline
+priv fn col_push_i64(mut c: exec.Col, v: i64) { c.append([v], false, [1u64], 1) }
+
+@inline
+priv fn col_push_null(mut c: exec.Col) { c.append([0], true, [0u64], 1) }
+
+@inline
+priv fn col_push_opt_i64(mut c: exec.Col, v: Option<i64>) {
+    if v is .Some(x) { c.append([x], false, [1u64], 1) } else { c.append([0], true, [0u64], 1) }
+}
+
+@inline
+priv fn col_push_opt_str(mut c: exec.Col, mut w: parquet.StrTable, v: Option<str>) {
+    if v is .Some(s) {
+        let id: i64 = w.intern(std.bytes.of_str(s)).to_i64()
+        c.append([id], false, [1u64], 1)
+    } else {
+        c.append([0], true, [0u64], 1)
+    }
+}
+
+// ---- Parsed Iceberg schemas & partition specs from metadata JSON ----
+
+priv struct DocField {
+    priv id: i32,
+    priv name: str,
+    priv type_str: str,
+    priv typ: tabular.Type,
+    priv label: str,
+    priv required: bool,
+    priv doc: Option<str>,
+    priv composite: bool,
+}
+
+priv struct DocSchema {
+    priv id: i64,
+    priv top: Vec<DocField>,
+    priv all: Vec<DocField>,
+}
+
+priv struct DocPartField {
+    priv field_id: i64,
+    priv source_id: i32,
+    priv name: str,
+    priv transform_raw: str,
+    priv transform: tabular.Transform,
+}
+
+priv struct DocPartSpec {
+    priv id: i32,
+    priv fields: Vec<DocPartField>,
+}
+
+priv fn quote_struct_field(name: str) -> str {
+    let ok: bool = name.len() > 0
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        let alpha: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let digit: bool = b >= '0' && b <= '9'
+        if !(alpha || (digit && i > 0)) { ok = false; break }
+    }
+    if ok { name.clone() } else { "\"${name.replace("\"", "\"\"")}\"" }
+}
+
+priv fn duck_scalar_type_name(t: tabular.Type, raw: str) -> str {
+    let low: str = std.text.lower(raw)
+    if low.starts_with("fixed[") && low.ends_with("]") {
+        let inner: str = low[6..low.len() - 1].clone()
+        return "ICEBERG_FIXED($inner)"
+    }
+    match t {
+        .Bool => "BOOLEAN",
+        .Int => "INTEGER",
+        .Long => "BIGINT",
+        .Float => "FLOAT",
+        .Double => "DOUBLE",
+        .Decimal { precision, scale } => "DECIMAL($precision,$scale)",
+        .Date => "DATE",
+        .Time => "TIME",
+        .Timestamp => "TIMESTAMP",
+        .TimestampTz => "TIMESTAMP WITH TIME ZONE",
+        .TimestampNs => "TIMESTAMP_NS",
+        .TimestampTzNs => "TIMESTAMPTZ_NS",
+        .Text => "VARCHAR",
+        .Uuid => "UUID",
+        .Binary => "BLOB",
+        .Variant => "VARIANT",
+        .Geometry | .Geography => "GEOMETRY",
+        .Unknown => "SQLNULL",
+        _ => std.text.upper(raw),
+    }
+}
+
+/// Formats an Iceberg JSON type cursor as DuckDB's type string, and appends all descendant fields into `all`.
+priv fn walk_type_cursor(c: std.json.Cursor, mut all: Vec<DocField>) -> (str, tabular.Type, str, bool) fails { std.json.Bad } {
+    if c.kind()? != .Object {
+        let raw: str = c.as_str()?
+        let t: tabular.Type = tabular.type_from(raw)
+        return (duck_scalar_type_name(t, raw), t, raw, false)
+    }
+    let kind: str = c.field("type")?.as_str()?
+    if kind == "struct" {
+        let parts: Vec<str> = []
+        let children: Vec<DocField> = []
+        let it: std.json.Cursor = c.field("fields")?
+        while it.next_elem()? is .Some(f) {
+            let fid: i32 = f.field("id")?.as_i64()?.to_i32()
+            let fname: str = f.field("name")?.as_str()?
+            let req: bool = f.bool_or("required", false)?
+            let fdoc: Option<str> = f.opt_str("doc")?
+            let sub: Vec<DocField> = []
+            let (ts, tt, tl, comp) = walk_type_cursor(f.field("type")?, mut sub)?
+            parts.push("${quote_struct_field(fname)} $ts")
+            children.push(DocField { id: fid, name: fname, type_str: ts, typ: tt, label: tl, required: req, doc: fdoc, composite: comp })
+            children.append_move(move sub)
+        }
+        all.append_move(move children)
+        return ("STRUCT(${std.text.join(parts, ", ")})", .Other, "struct", true)
+    }
+    if kind == "list" {
+        let eid: i32 = c.field("element-id")?.as_i64()?.to_i32()
+        let req: bool = c.bool_or("element-required", false)?
+        let sub: Vec<DocField> = []
+        let (ts, tt, tl, comp) = walk_type_cursor(c.field("element")?, mut sub)?
+        all.push(DocField { id: eid, name: "element", type_str: ts.clone(), typ: tt, label: tl, required: req, doc: .None, composite: comp })
+        all.append_move(move sub)
+        return ("${ts}[]", .Other, "list", true)
+    }
+    if kind == "map" {
+        let kid: i32 = c.field("key-id")?.as_i64()?.to_i32()
+        let vid: i32 = c.field("value-id")?.as_i64()?.to_i32()
+        let vreq: bool = c.bool_or("value-required", false)?
+        let ksub: Vec<DocField> = []
+        let (kts, ktt, ktl, kcomp) = walk_type_cursor(c.field("key")?, mut ksub)?
+        let vsub: Vec<DocField> = []
+        let (vts, vtt, vtl, vcomp) = walk_type_cursor(c.field("value")?, mut vsub)?
+        all.push(DocField { id: kid, name: "key", type_str: kts.clone(), typ: ktt, label: ktl, required: true, doc: .None, composite: kcomp })
+        all.append_move(move ksub)
+        all.push(DocField { id: vid, name: "value", type_str: vts.clone(), typ: vtt, label: vtl, required: vreq, doc: .None, composite: vcomp })
+        all.append_move(move vsub)
+        return ("MAP($kts, $vts)", .Other, "map", true)
+    }
+    let t: tabular.Type = tabular.type_from(kind)
+    (duck_scalar_type_name(t, kind), t, kind, false)
+}
+
+priv fn parse_one_schema(text: str, default_id: i64) -> DocSchema fails { std.json.Bad } {
+    let b: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(b)
+    let sid: i64 = c.i64_or("schema-id", default_id)?
+    let top: Vec<DocField> = []
+    let all: Vec<DocField> = []
+    let it: std.json.Cursor = c.field("fields")?
+    while it.next_elem()? is .Some(f) {
+        let fid: i32 = f.field("id")?.as_i64()?.to_i32()
+        let fname: str = f.field("name")?.as_str()?
+        let req: bool = f.bool_or("required", false)?
+        let fdoc: Option<str> = f.opt_str("doc")?
+        let sub: Vec<DocField> = []
+        let (ts, tt, tl, comp) = walk_type_cursor(f.field("type")?, mut sub)?
+        let df = DocField { id: fid, name: fname, type_str: ts, typ: tt, label: tl, required: req, doc: fdoc, composite: comp }
+        top.push(df.clone())
+        all.push(move df)
+        all.append_move(move sub)
+    }
+    DocSchema { id: sid, top: move top, all: move all }
+}
+
+priv fn parse_doc_schemas(d: ledger.Doc) -> Vec<DocSchema> fails { Error } {
+    let out: Vec<DocSchema> = []
+    let list: Vec<str> = d.list("schemas") catch { std.json.Bad { .. } => [] }
+    if list.len() > 0 {
+        for s in list {
+            let parsed: DocSchema = parse_one_schema(s, 0) catch { _ => fail said("table metadata schemas can't be read") }
+            out.push(move parsed)
+        }
+    } else if d.get("schema") is .Some(one) {
+        let parsed: DocSchema = parse_one_schema(one, 0) catch { _ => fail said("table metadata schema can't be read") }
+        out.push(move parsed)
+    }
+    out.sort_by(|a: DocSchema, b: DocSchema| -> std.Ordering { a.id.cmp(b.id) })
+    out
+}
+
+priv fn parse_transform_raw(raw: str) -> tabular.Transform {
+    let low: str = std.text.lower(raw)
+    if low == "identity" { return .Identity }
+    if low == "year" { return .Year }
+    if low == "month" { return .Month }
+    if low == "day" { return .Day }
+    if low == "hour" { return .Hour }
+    if low == "void" { return .Void }
+    if low.starts_with("bucket[") && low.ends_with("]") {
+        if (try std.text.parse_i64(low[7..low.len() - 1])).ok() is .Some(n) && n > 0 {
+            if tabular.transform_size(n.to_u64()) is .Some(sz) { return .Bucket { n: sz } }
+        }
+    }
+    if low.starts_with("truncate[") && low.ends_with("]") {
+        if (try std.text.parse_i64(low[9..low.len() - 1])).ok() is .Some(w) && w > 0 {
+            if tabular.transform_size(w.to_u64()) is .Some(sz) { return .Truncate { width: sz } }
+        }
+    }
+    .Unknown
+}
+
+priv fn parse_part_field_list(fields_json: Vec<str>) -> Vec<DocPartField> fails { Error } {
+    let out: Vec<DocPartField> = []
+    for f in fields_json {
+        let fd: ledger.Doc = ledger.Doc.parse(f) catch { _ => fail said("partition spec can't be read") }
+        let fid: i64 = fd.long("field-id") ?? (1000 + out.len().to_i64())
+        let sid: i32 = (fd.long("source-id") ?? -1).to_i32()
+        let fname: str = fd.text("name") ?? ""
+        let tr_raw: str = fd.text("transform") ?? "unknown"
+        out.push(DocPartField { field_id: fid, source_id: sid, name: fname, transform_raw: tr_raw.clone(), transform: parse_transform_raw(tr_raw) })
+    }
+    out
+}
+
+priv fn parse_doc_specs(d: ledger.Doc) -> Vec<DocPartSpec> fails { Error } {
+    let out: Vec<DocPartSpec> = []
+    let list: Vec<str> = d.list("partition-specs") catch { std.json.Bad { .. } => [] }
+    if list.len() > 0 {
+        for s in list {
+            let sd: ledger.Doc = ledger.Doc.parse(s) catch { _ => fail said("partition-specs can't be read") }
+            let id: i32 = (sd.long("spec-id") ?? 0).to_i32()
+            let fs: Vec<str> = sd.list("fields") catch { std.json.Bad { .. } => [] }
+            out.push(DocPartSpec { id: id, fields: parse_part_field_list(fs)? })
+        }
+    } else if d.get("partition-spec") is .Some(_) {
+        let fs: Vec<str> = d.list("partition-spec") catch { std.json.Bad { .. } => [] }
+        out.push(DocPartSpec { id: 0, fields: parse_part_field_list(fs)? })
+    }
+    out.sort_by(|a: DocPartSpec, b: DocPartSpec| -> std.Ordering { a.id.cmp(b.id) })
+    out
+}
+
+priv fn find_field_in_schemas(schemas: Vec<DocSchema>, current_id: i64, field_id: i32) -> Option<DocField> {
+    for sc in schemas {
+        if sc.id == current_id {
+            for f in sc.all { if f.id == field_id { return .Some(f.clone()) } }
+        }
+    }
+    // Check newest schemas first if dropped from current schema.
+    for i in 0..schemas.len() {
+        let sc: view DocSchema = schemas[schemas.len() - 1 - i]
+        for f in sc.all { if f.id == field_id { return .Some(f.clone()) } }
+    }
+    .None
+}
+
+// ---- Safe Iceberg single-value bound decoding ----
+
+priv const DAY_US: i64 = 86_400_000_000
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+/// Decodes a single-value Iceberg bound into DuckDB's VARCHAR display form.
+/// Handles type promotions (INT->BIGINT, FLOAT->DOUBLE, DATE->TIMESTAMP/TIMESTAMP_NS, widened DECIMAL).
+/// Returns `.None` (NULL) for missing, composite, unsupported, or damaged bounds — never crashes.
+priv fn decode_bound_text(t: tabular.Type, b: [u8]) -> Option<str> {
+    match t {
+        .Bool => if b.len() == 1 { .Some(if b[0] != 0 { "true" } else { "false" }) } else { .None },
+        .Int => if b.len() == 4 { .Some("${std.bytes.load_i32_le(b, 0)}") } else { .None },
+        .Long => {
+            if b.len() == 4 { return .Some("${std.bytes.load_i32_le(b, 0)}") }
+            if b.len() == 8 { return .Some("${std.bytes.load_i64_le(b, 0)}") }
+            .None
+        }
+        .Float => {
+            if b.len() != 4 { return .None }
+            let x: f32 = std.f32.from_bits(std.bytes.load_u32_le(b, 0))
+            if x != x { return .Some("nan") }
+            .Some(json.show_real_as("$x"))
+        }
+        .Double => {
+            if b.len() == 4 {
+                let x: f32 = std.f32.from_bits(std.bytes.load_u32_le(b, 0))
+                if x != x { return .Some("nan") }
+                return .Some(json.show_real_as("$x"))
+            }
+            if b.len() != 8 { return .None }
+            .Some(exec.show_value(.Double, std.bytes.load_i64_le(b, 0)))
+        }
+        .Decimal { precision, scale } => {
+            if b.len() == 0 || b.len() > 16 { return .None }
+            .Some(exec.show_wide(.Decimal { precision: precision, scale: scale }, exec.Wide.from_bytes(b)))
+        }
+        .Date => {
+            if b.len() != 4 { return .None }
+            let days: i64 = std.bytes.load_i32_le(b, 0).to_i64()
+            .Some(exec.show_date(days))
+        }
+        .Time => {
+            if b.len() != 8 { return .None }
+            let us: i64 = std.bytes.load_i64_le(b, 0)
+            if us < 0 || us >= DAY_US { return .None }
+            .Some(exec.show_value(.Time, us))
+        }
+        .Timestamp => {
+            if b.len() == 4 {
+                let days: i64 = std.bytes.load_i32_le(b, 0).to_i64()
+                let us: i64 = (try std.i64.checked_mul(days, DAY_US)).ok()?
+                return .Some(exec.show_value(.Timestamp, us))
+            }
+            if b.len() != 8 { return .None }
+            .Some(exec.show_value(.Timestamp, std.bytes.load_i64_le(b, 0)))
+        }
+        .TimestampTz => {
+            if b.len() != 8 { return .None }
+            .Some(exec.show_value(.TimestampTz, std.bytes.load_i64_le(b, 0)))
+        }
+        .TimestampNs => {
+            if b.len() == 4 {
+                let days: i64 = std.bytes.load_i32_le(b, 0).to_i64()
+                let ns: i64 = (try std.i64.checked_mul(days, DAY_NS)).ok()?
+                return .Some(exec.show_value(.TimestampNs, ns))
+            }
+            if b.len() != 8 { return .None }
+            .Some(exec.show_value(.TimestampNs, std.bytes.load_i64_le(b, 0)))
+        }
+        .TimestampTzNs => {
+            if b.len() != 8 { return .None }
+            .Some(exec.show_value(.TimestampTzNs, std.bytes.load_i64_le(b, 0)))
+        }
+        .Text => .Some(std.text.from_utf8_lossy(b)),
+        .Uuid => if b.len() == 16 { .Some(exec.show_bytes(.Uuid, b)) } else { .None },
+        .Binary => .Some(exec.show_bytes(.Blob, b)),
+        _ => .None,
+    }
+}
+
+/// DuckDB's serialized type for a partition transform (`bucket`, `year`, `month`, `day`, `hour` are INTEGER).
+priv fn duck_part_serialized_type(tr: tabular.Transform, source_typ: tabular.Type, source_label: str) -> (tabular.Type, str) {
+    match tr {
+        .Bucket { .. } | .Year | .Month | .Day | .Hour => (.Int, "INTEGER"),
+        _ => (source_typ, duck_scalar_type_name(source_typ, source_label)),
+    }
+}
+
+/// Formats a manifest entry's partition tuple as `{'field': val, ...}` or `{}` using the partition spec's field names.
+priv fn format_partition_text(spec: DocPartSpec, values: Vec<tabular.Datum>, schemas: Vec<DocSchema>, schema_id: i64) -> str {
+    let n: u64 = std.num.min(spec.fields.len(), values.len())
+    if n == 0 { return "{}" }
+    let parts: Vec<tabular.Part> = [tabular.Part { form: .Struct, name: "", size: n + 1 }]
+    let cells: Vec<Vec<u8>> = []
+    for i in 0..n {
+        let pf: view DocPartField = spec.fields[i]
+        let src: Option<DocField> = find_field_in_schemas(schemas, schema_id, pf.source_id)
+        let src_typ: tabular.Type = if src is .Some(sf) { sf.typ } else { .Long }
+        let src_lbl: str = if src is .Some(sf) { sf.label } else { "long" }
+        let (pt, _) = duck_part_serialized_type(pf.transform, src_typ, src_lbl)
+        parts.push(tabular.Part { form: .Value, name: pf.name.clone(), typ: pt })
+        cells.push(if pf.transform == .Void { no_cell() } else { datum_cell(pt, values[i]) })
+    }
+    let body: Vec<u8> = struct_cell(cells)
+    exec.show_nested(parts, body[1..body.len()])
+}
+
+// ---- iceberg_column_stats ----
+
+priv fn column_stats_shapes() -> Vec<Vec<tabular.Part>> {
+    [
+        single("status", .Text),
+        single("content", .Text),
+        single("file_path", .Text),
+        single("partition", .Text),
+        single("column_name", .Text),
+        single("column_type", .Text),
+        single("lower_bound", .Text),
+        single("upper_bound", .Text),
+        single("column_size", .Long),
+        single("value_count", .Long),
+        single("null_value_count", .Long),
+        single("nan_value_count", .Long),
+        single("file_sequence_number", .Long),
+    ]
+}
+
+priv fn status_text(s: iceberg.Status) -> str {
+    match s { .Existing => "EXISTING", .Added => "ADDED", .Deleted => "DELETED" }
+}
+
+priv fn content_text(c: tabular.Content) -> str {
+    match c { .Data => "DATA", .PositionDeletes => "POSITION_DELETES", .EqualityDeletes => "EQUALITY_DELETES" }
+}
+
+/// Builds `iceberg_column_stats` reading only `wanted` columns and enforcing `memory`.
+priv fn column_stats_sheet(o: ledger.Open, pinned: bool, wanted: Vec<bool>, memory: u64, pool: objstore.Pool) -> Sheet needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let s = Sheet.new(column_stats_shapes())
+    let .Some(snap) = snap_now(o)? else { return s }
+    let schemas: Vec<DocSchema> = parse_doc_schemas(o.doc)?
+    let current_sid: i64 = o.doc.long("current-schema-id") ?? 0
+    let target_sid: i64 = if pinned && snap.schema_id >= 0 { snap.schema_id } else { current_sid }
+    let fields: Vec<DocField> = []
+    for sc in schemas { if sc.id == target_sid { fields = sc.all.clone(); break } }
+    if fields.len() == 0 && schemas.len() > 0 {
+        for sc in schemas { if sc.id == current_sid { fields = sc.all.clone(); break } }
+        if fields.len() == 0 { fields = schemas[schemas.len() - 1].all.clone() }
+    }
+    let ncols: u64 = fields.len()
+    if ncols == 0 { return s }
+
+    let w_status: bool = wanted[0]
+    let w_content: bool = wanted[1]
+    let w_path: bool = wanted[2]
+    let w_part: bool = wanted[3]
+    let w_cname: bool = wanted[4]
+    let w_ctype: bool = wanted[5]
+    let w_lo: bool = wanted[6]
+    let w_hi: bool = wanted[7]
+    let w_size: bool = wanted[8]
+    let w_val: bool = wanted[9]
+    let w_null: bool = wanted[10]
+    let w_nan: bool = wanted[11]
+    let w_fseq: bool = wanted[12]
+
+    // Pre-intern fixed dictionaries once.
+    let st_existing: i64 = if w_status { s.words[0].intern("EXISTING").to_i64() } else { 0 }
+    let st_added: i64 = if w_status { s.words[0].intern("ADDED").to_i64() } else { 0 }
+    let st_deleted: i64 = if w_status { s.words[0].intern("DELETED").to_i64() } else { 0 }
+    let ct_data: i64 = if w_content { s.words[1].intern("DATA").to_i64() } else { 0 }
+    let ct_pos: i64 = if w_content { s.words[1].intern("POSITION_DELETES").to_i64() } else { 0 }
+    let ct_eq: i64 = if w_content { s.words[1].intern("EQUALITY_DELETES").to_i64() } else { 0 }
+
+    let cname_ids: Vec<i64> = if w_cname { [s.words[4].intern(std.bytes.of_str(f.name)).to_i64() for f in fields] } else { [] }
+    let ctype_ids: Vec<i64> = if w_ctype { [s.words[5].intern(std.bytes.of_str(f.type_str)).to_i64() for f in fields] } else { [] }
+
+    let need_maps: bool = w_lo || w_hi || w_size || w_val || w_null || w_nan
+    let id_slot: Map<i32, u64> = Map.new()
+    if need_maps {
+        for i in 0..ncols { id_slot.insert(fields[i].id, i) }
+    }
+
+    let specs: Vec<DocPartSpec> = if w_part { parse_doc_specs(o.doc)? } else { [] }
+    let spec_map: Map<i32, u64> = Map.new()
+    for i in 0..specs.len() { spec_map.insert(specs[i].id, i) }
+
+    let manifests: Vec<iceberg.ManifestRecord> = o.manifests(snap, pool) catch { e => fail ledger_error(e) }
+    let empty_spec = DocPartSpec { id: -1, fields: [] }
+
+    // Reusable per-file slots to avoid quadratic map lookups.
+    let sizes_slot: Vec<Option<i64>> = if w_size { [.None for _ in 0..ncols] } else { [] }
+    let vals_slot: Vec<Option<i64>> = if w_val { [.None for _ in 0..ncols] } else { [] }
+    let nulls_slot: Vec<Option<i64>> = if w_null { [.None for _ in 0..ncols] } else { [] }
+    let nans_slot: Vec<Option<i64>> = if w_nan { [.None for _ in 0..ncols] } else { [] }
+    let lows_slot: Vec<Option<u64>> = if w_lo { [.None for _ in 0..ncols] } else { [] }
+    let highs_slot: Vec<Option<u64>> = if w_hi { [.None for _ in 0..ncols] } else { [] }
+
+    let at: u64 = 0
+    while at < manifests.len() {
+        check_sheet_room(s, "iceberg_column_stats", memory, pool)?
+        let batch: Vec<iceberg.ManifestRecord> = manifests[at..std.num.min(at + 64, manifests.len())].to_vec()
+        let lists: Vec<Vec<iceberg.FileRecord>> = o.read_manifests(batch, pool) catch { e => fail ledger_error(e) }
+        for bi in 0..batch.len() {
+            let m: view iceberg.ManifestRecord = batch[bi]
+            let spec_idx: Option<u64> = if w_part { spec_map.lookup(m.spec_id) } else { .None }
+            let files: view Vec<iceberg.FileRecord> = lists[bi]
+            for fi in 0..files.len() {
+                let f: view iceberg.FileRecord = files[fi]
+                if !w_status && !w_content && !w_path && !w_part && !w_cname && !w_ctype && !need_maps && !w_fseq {
+                    s.n += ncols
+                    continue
+                }
+                let st_id: i64 = match f.status { .Existing => st_existing, .Added => st_added, .Deleted => st_deleted }
+                let ct_id: i64 = match f.content { .Data => ct_data, .PositionDeletes => ct_pos, .EqualityDeletes => ct_eq }
+                let path_id: i64 = if w_path { s.words[2].intern(std.bytes.of_str(f.url)).to_i64() } else { 0 }
+                let part_id: i64 = if w_part {
+                    let pt: str = if spec_idx is .Some(si) { format_partition_text(specs[si], f.partition, schemas, target_sid) } else { format_partition_text(empty_spec, f.partition, schemas, target_sid) }
+                    s.words[3].intern(std.bytes.of_str(pt)).to_i64()
+                } else { 0 }
+
+                if w_size {
+                    for i in 0..ncols { sizes_slot[i] = .None }
+                    for (k, v) in f.sizes { if id_slot.lookup(k) is .Some(slot) { sizes_slot[slot] = .Some(v) } }
+                }
+                if w_val {
+                    for i in 0..ncols { vals_slot[i] = .None }
+                    for (k, v) in f.values { if id_slot.lookup(k) is .Some(slot) { vals_slot[slot] = .Some(v) } }
+                }
+                if w_null {
+                    for i in 0..ncols { nulls_slot[i] = .None }
+                    for (k, v) in f.nulls { if id_slot.lookup(k) is .Some(slot) { nulls_slot[slot] = .Some(v) } }
+                }
+                if w_nan {
+                    for i in 0..ncols { nans_slot[i] = .None }
+                    for (k, v) in f.nans { if id_slot.lookup(k) is .Some(slot) { nans_slot[slot] = .Some(v) } }
+                }
+                if w_lo {
+                    for i in 0..ncols { lows_slot[i] = .None }
+                    for i in 0..f.lows.len() { if id_slot.lookup(f.lows[i].0) is .Some(slot) { lows_slot[slot] = .Some(i) } }
+                }
+                if w_hi {
+                    for i in 0..ncols { highs_slot[i] = .None }
+                    for i in 0..f.highs.len() { if id_slot.lookup(f.highs[i].0) is .Some(slot) { highs_slot[slot] = .Some(i) } }
+                }
+
+                for ci in 0..ncols {
+                    if w_status { col_push_i64(mut s.cols[0], st_id) }
+                    if w_content { col_push_i64(mut s.cols[1], ct_id) }
+                    if w_path { col_push_i64(mut s.cols[2], path_id) }
+                    if w_part { col_push_i64(mut s.cols[3], part_id) }
+                    if w_cname { col_push_i64(mut s.cols[4], cname_ids[ci]) }
+                    if w_ctype { col_push_i64(mut s.cols[5], ctype_ids[ci]) }
+                    if w_lo {
+                        let decoded: Option<str> = if !fields[ci].composite && lows_slot[ci] is .Some(idx) { decode_bound_text(fields[ci].typ, f.lows[idx].1) } else { .None }
+                        col_push_opt_str(mut s.cols[6], mut s.words[6], decoded)
+                    }
+                    if w_hi {
+                        let decoded: Option<str> = if !fields[ci].composite && highs_slot[ci] is .Some(idx) { decode_bound_text(fields[ci].typ, f.highs[idx].1) } else { .None }
+                        col_push_opt_str(mut s.cols[7], mut s.words[7], decoded)
+                    }
+                    if w_size { col_push_opt_i64(mut s.cols[8], sizes_slot[ci]) }
+                    if w_val { col_push_opt_i64(mut s.cols[9], vals_slot[ci]) }
+                    if w_null { col_push_opt_i64(mut s.cols[10], nulls_slot[ci]) }
+                    if w_nan { col_push_opt_i64(mut s.cols[11], nans_slot[ci]) }
+                    if w_fseq { col_push_opt_i64(mut s.cols[12], f.file_seq) }
+                    s.n += 1
+                }
+                if (fi & 15) == 15 { check_sheet_room(s, "iceberg_column_stats", memory, pool)? }
+            }
+            check_sheet_room(s, "iceberg_column_stats", memory, pool)?
+        }
+        at += batch.len()
+    }
+    s
+}
+
+// ---- iceberg_metadata ----
+
+priv fn metadata_sheet_shapes() -> Vec<Vec<tabular.Part>> {
+    [
+        single("manifest_path", .Text),
+        single("manifest_sequence_number", .Long),
+        single("manifest_content", .Text),
+        single("status", .Text),
+        single("content", .Text),
+        single("file_path", .Text),
+        single("file_format", .Text),
+        single("record_count", .Long),
+        single("data_sequence_number", .Long),
+        single("file_sequence_number", .Long),
+    ]
+}
+
+priv fn metadata_sheet(o: ledger.Open, wanted: Vec<bool>, memory: u64, pool: objstore.Pool) -> Sheet needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let s = Sheet.new(metadata_sheet_shapes())
+    let .Some(snap) = snap_now(o)? else { return s }
+    let manifests: Vec<iceberg.ManifestRecord> = o.manifests(snap, pool) catch { e => fail ledger_error(e) }
+    let at: u64 = 0
+    while at < manifests.len() {
+        check_sheet_room(s, "iceberg_metadata", memory, pool)?
+        let batch: Vec<iceberg.ManifestRecord> = manifests[at..std.num.min(at + 64, manifests.len())].to_vec()
+        let lists: Vec<Vec<iceberg.FileRecord>> = o.read_manifests(batch, pool) catch { e => fail ledger_error(e) }
+        for bi in 0..batch.len() {
+            let m: view iceberg.ManifestRecord = batch[bi]
+            let mpath_id: i64 = if wanted[0] { s.words[0].intern(std.bytes.of_str(m.url)).to_i64() } else { 0 }
+            let mcont_id: i64 = if wanted[2] { s.words[2].intern(if m.deletes { "DELETE" } else { "DATA" }).to_i64() } else { 0 }
+            for f in lists[bi] {
+                if wanted[0] { col_push_i64(mut s.cols[0], mpath_id) }
+                if wanted[1] { col_push_i64(mut s.cols[1], m.seq) }
+                if wanted[2] { col_push_i64(mut s.cols[2], mcont_id) }
+                if wanted[3] { col_push_opt_str(mut s.cols[3], mut s.words[3], .Some(status_text(f.status))) }
+                if wanted[4] { col_push_opt_str(mut s.cols[4], mut s.words[4], .Some(content_text(f.content))) }
+                if wanted[5] { col_push_opt_str(mut s.cols[5], mut s.words[5], .Some(f.url.clone())) }
+                if wanted[6] { col_push_opt_str(mut s.cols[6], mut s.words[6], .Some(f.format.clone())) }
+                if wanted[7] { col_push_i64(mut s.cols[7], f.rows) }
+                if wanted[8] { col_push_opt_i64(mut s.cols[8], f.seq) }
+                if wanted[9] { col_push_opt_i64(mut s.cols[9], f.file_seq) }
+                s.n += 1
+            }
+            check_sheet_room(s, "iceberg_metadata", memory, pool)?
+        }
+        at += batch.len()
+    }
+    s
+}
+
+// ---- iceberg_schemas ----
+
+priv fn schemas_sheet_shapes() -> Vec<Vec<tabular.Part>> {
+    [
+        single("schema_id", .Int),
+        single("name", .Text),
+        single("field_id", .Int),
+        single("type", .Text),
+        single("required", .Bool),
+        single("doc", .Text),
+        single("is_current", .Bool),
+    ]
+}
+
+priv fn schemas_sheet(o: ledger.Open) -> Sheet fails { Error } {
+    let s = Sheet.new(schemas_sheet_shapes())
+    let current_id: i64 = o.doc.long("current-schema-id") ?? 0
+    for sc in parse_doc_schemas(o.doc)? {
+        let is_cur: i64 = if sc.id == current_id { 1 } else { 0 }
+        for f in sc.top {
+            s.push([
+                long_cell(sc.id),
+                bytes_cell(f.name),
+                long_cell(f.id.to_i64()),
+                bytes_cell(f.type_str),
+                long_cell(if f.required { 1 } else { 0 }),
+                maybe_text(f.doc),
+                long_cell(is_cur),
+            ])
+        }
+    }
+    s
+}
+
+// ---- iceberg_partition_specs ----
+
+priv fn partition_specs_shapes() -> Vec<Vec<tabular.Part>> {
+    [
+        single("spec_id", .Int),
+        single("is_default", .Bool),
+        single("field_id", .Long),
+        single("name", .Text),
+        single("transform", .Text),
+        single("source_id", .Long),
+        single("source_column", .Text),
+    ]
+}
+
+priv fn partition_specs_sheet(o: ledger.Open) -> Sheet fails { Error } {
+    let s = Sheet.new(partition_specs_shapes())
+    let default_id: i32 = (o.doc.long("default-spec-id") ?? 0).to_i32()
+    let current_sid: i64 = o.doc.long("current-schema-id") ?? 0
+    let schemas: Vec<DocSchema> = parse_doc_schemas(o.doc)?
+    for sp in parse_doc_specs(o.doc)? {
+        let is_def: i64 = if sp.id == default_id { 1 } else { 0 }
+        if sp.fields.len() == 0 {
+            s.push([long_cell(sp.id.to_i64()), long_cell(is_def), no_cell(), no_cell(), no_cell(), no_cell(), no_cell()])
+            continue
+        }
+        for pf in sp.fields {
+            let src_name: Option<str> = if find_field_in_schemas(schemas, current_sid, pf.source_id) is .Some(f) { .Some(f.name) } else { .None }
+            s.push([
+                long_cell(sp.id.to_i64()),
+                long_cell(is_def),
+                long_cell(pf.field_id),
+                bytes_cell(pf.name),
+                bytes_cell(pf.transform_raw),
+                long_cell(pf.source_id.to_i64()),
+                maybe_text(src_name),
+            ])
+        }
+    }
+    s
+}
+
+// ---- iceberg_partition_stats ----
+
+priv fn partition_stats_shapes() -> Vec<Vec<tabular.Part>> {
+    [
+        single("manifest_path", .Text),
+        single("added_snapshot_id", .Long),
+        single("partition_spec_id", .Int),
+        single_typed("partition_field_id", .Long, "UBIGINT"),
+        single("partition_field_name", .Text),
+        list_shape("partition_source_columns", .Text),
+        single("partition_field_transform", .Text),
+        single("partition_field_type", .Text),
+        single("lower_bound", .Text),
+        single("upper_bound", .Text),
+        single("contains_null", .Bool),
+        single("contains_nan", .Bool),
+    ]
+}
+
+priv fn partition_stats_sheet(o: ledger.Open, pinned: bool, wanted: Vec<bool>, memory: u64, pool: objstore.Pool) -> Sheet needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let s = Sheet.new(partition_stats_shapes())
+    let .Some(snap) = snap_now(o)? else { return s }
+    let schemas: Vec<DocSchema> = parse_doc_schemas(o.doc)?
+    let specs: Vec<DocPartSpec> = parse_doc_specs(o.doc)?
+    let spec_map: Map<i32, u64> = Map.new()
+    for i in 0..specs.len() { spec_map.insert(specs[i].id, i) }
+    let current_sid: i64 = o.doc.long("current-schema-id") ?? 0
+    let target_sid: i64 = if pinned && snap.schema_id >= 0 { snap.schema_id } else { current_sid }
+    let manifests: Vec<iceberg.ManifestRecord> = o.manifests(snap, pool) catch { e => fail ledger_error(e) }
+    for m in manifests {
+        let .Some(si) = spec_map.lookup(m.spec_id) else { continue }
+        let sp: view DocPartSpec = specs[si]
+        let n: u64 = std.num.min(m.parts.len(), sp.fields.len())
+        for i in 0..n {
+            let ps: view iceberg.PartSummary = m.parts[i]
+            let pf: view DocPartField = sp.fields[i]
+            let src: Option<DocField> = find_field_in_schemas(schemas, target_sid, pf.source_id)
+            let src_cols: Vec<Vec<u8>> = if src is .Some(sf) { [bytes_cell(sf.name)] } else { [] }
+            let src_typ: tabular.Type = if src is .Some(sf) { sf.typ } else { .Unknown }
+            let src_lbl: str = if src is .Some(sf) { sf.label } else { "unknown" }
+            let (ser_typ, ser_name) = duck_part_serialized_type(pf.transform, src_typ, src_lbl)
+            let lo_str: Option<str> = if ps.lo is .Some(b) { decode_bound_text(ser_typ, b) } else { .None }
+            let hi_str: Option<str> = if ps.hi is .Some(b) { decode_bound_text(ser_typ, b) } else { .None }
+            let nan_cell: Vec<u8> = if ps.nan is .Some(v) { long_cell(if v { 1 } else { 0 }) } else { no_cell() }
+            s.push_wanted([
+                bytes_cell(m.url),
+                long_cell(m.snapshot),
+                long_cell(m.spec_id.to_i64()),
+                long_cell(pf.field_id),
+                bytes_cell(pf.name),
+                list_cell(src_cols),
+                bytes_cell(pf.transform_raw),
+                bytes_cell(ser_name),
+                maybe_text(lo_str),
+                maybe_text(hi_str),
+                long_cell(if ps.has_null { 1 } else { 0 }),
+                move nan_cell,
+            ], wanted)
+        }
+        check_sheet_room(s, "iceberg_partition_stats", memory, pool)?
+    }
+    s
+}

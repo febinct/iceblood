@@ -14,6 +14,7 @@ priv fn number_columns(names: Vec<str>) -> Vec<(str, exec.Type)> { [(n.clone(), 
 priv fn procedure(name: str) -> Option<Procedure> {
     let (takes, gives): (Vec<str>, Vec<(str, exec.Type)>) = match name {
         "rollback_to_snapshot" => (["table", "snapshot_id"], number_columns(["previous_snapshot_id", "current_snapshot_id"])),
+        "iceberg_rollback_to_snapshot" => (["table_name", "snapshot_id"], number_columns(["previous_snapshot_id", "current_snapshot_id"])),
         "rollback_to_timestamp" => (["table", "timestamp"], number_columns(["previous_snapshot_id", "current_snapshot_id"])),
         "set_current_snapshot" => (["table", "snapshot_id", "ref"], number_columns(["previous_snapshot_id", "current_snapshot_id"])),
         "cherrypick_snapshot" => (["table", "snapshot_id"], number_columns(["source_snapshot_id", "current_snapshot_id"])),
@@ -22,8 +23,12 @@ priv fn procedure(name: str) -> Option<Procedure> {
         "ancestors_of" => (["table", "snapshot_id"], number_columns(["snapshot_id", "timestamp"])),
         "expire_snapshots" => (["table", "older_than", "retain_last", "max_concurrent_deletes", "stream_results", "snapshot_ids", "clean_expired_metadata"],
             number_columns(["deleted_data_files_count", "deleted_position_delete_files_count", "deleted_equality_delete_files_count", "deleted_manifest_files_count", "deleted_manifest_lists_count", "deleted_statistics_files_count"])),
+        "iceberg_expire_snapshots" => (["table_name", "older_than", "retain_last", "snapshot_ids"],
+            number_columns(["deleted_snapshots", "retained_snapshots"])),
         "remove_orphan_files" => (["table", "older_than", "location", "dry_run", "max_concurrent_deletes", "file_list_view", "equal_schemes", "equal_authorities", "prefix_mismatch_mode", "prefix_listing", "stream_results"], [("orphan_file_location", .Text)]),
         "rewrite_data_files" => (["table", "strategy", "sort_order", "options", "where", "branch"],
+            number_columns(["rewritten_data_files_count", "added_data_files_count", "rewritten_bytes_count", "failed_data_files_count", "removed_delete_files_count"])),
+        "iceberg_rewrite_data_files" => (["table_name", "target_file_size_bytes", "min_file_size_bytes", "max_file_size_bytes", "min_input_files", "max_files_to_rewrite", "rewrite_all", "output_spec_id"],
             number_columns(["rewritten_data_files_count", "added_data_files_count", "rewritten_bytes_count", "failed_data_files_count", "removed_delete_files_count"])),
         "rewrite_position_delete_files" | "convert_equality_deletes" => (["table", "options", "where", "branch"], number_columns(["rewritten_delete_files_count", "added_delete_files_count", "rewritten_bytes_count", "added_bytes_count"])),
         "rewrite_manifests" => (["table", "use_caching", "spec_id", "sort_by", "branch"], number_columns(["rewritten_manifests_count", "added_manifests_count"])),
@@ -65,7 +70,7 @@ priv fn args_of(j: Job, c: sql.ProcCall, p: Procedure) -> CallArgs fails { Error
         if g.has(name) { fail located(j.text, at_error(a.at, "$name is there twice")) }
         if a.value != .Null { g.args.push((name, a.value.clone())) }
     }
-    if !g.has("table") { fail located(j.text, at_error(c.at, "${c.name} needs to know the table")) }
+    if !g.has(p.takes[0]) { fail located(j.text, at_error(c.at, "${c.name} needs to know the table")) }
     g
 }
 
@@ -83,6 +88,34 @@ pub fn CallArgs.text(g: CallArgs, name: str) -> Option<str> fails { Error } {
         .None => .None,
         .Some(.Text { text }) => .Some(text.clone()),
         .Some(_) => fail g.bad(name, "text"),
+    }
+}
+
+/// The table path argument, accepting either a parsed identifier path or a text name/location.
+pub fn CallArgs.table_path(g: CallArgs, name: str) -> Vec<str> fails { Error } {
+    match g.get(name) {
+        .Some(.Path { path }) => path.clone(),
+        .Some(.Text { text }) => sql.parse_name(text),
+        _ => fail g.bad(name, "a table name"),
+    }
+}
+
+/// The table name as SQL text (preserving quoted parts with dots or case).
+pub fn CallArgs.table_text(g: CallArgs, name: str) -> str fails { Error } {
+    match g.get(name) {
+        .Some(.Path { path }) => name_text(path),
+        .Some(.Text { text }) => text.clone(),
+        _ => fail g.bad(name, "a table name"),
+    }
+}
+
+/// A byte size given as a whole number or a DuckDB formatted byte string (`'128MB'`, `'1 GiB'`, `'100 bytes'`).
+pub fn CallArgs.byte_size(g: CallArgs, name: str) -> Option<i64> fails { Error } {
+    match g.get(name) {
+        .None => .None,
+        .Some(.Number { text }) => .Some(std.text.parse_i64(text) catch { _ => fail g.bad(name, "a whole number or byte size") }),
+        .Some(.Text { text }) => .Some(exec.parse_formatted_bytes(text) ?? fail g.bad(name, "a byte size such as '128MB' or '1GiB'")),
+        .Some(_) => fail g.bad(name, "a whole number or byte size"),
     }
 }
 
@@ -208,7 +241,7 @@ priv fn sort_fields(j: Job, o: ledger.Open, keys: Vec<sql.OrderKey>) -> Vec<ledg
 
 /// The table that a call is about, or the branch of it, as in `t.branch_dev` or `branch => 'dev'`.
 priv fn open_kept(p: Procedure, g: CallArgs, mut lake: Lake, pool: objstore.Pool) -> ledger.Open needs { std.sys.Fs, objstore.Host } fails { Error } {
-    let name: Vec<str> = sql.parse_name(g.text("table")? ?? "")
+    let name: Vec<str> = g.table_path(p.takes[0])?
     let branch: str = if p.takes.contains("branch") && p.name != "fast_forward" { g.text("branch")? ?? "" } else { "" }
     if by_suffix(name) is .Some((plain, .Branch { name: b })) && found_table(name, mut lake, pool)? is .None {
         if !p.takes.contains("branch") { fail said("${p.name} is about a whole table, not a branch") }
@@ -228,7 +261,7 @@ priv fn carry_out(j: Job, p: Procedure, g: CallArgs, mut lake: Lake, pool: objst
     if p.name == "create_changelog_view" { return changelog_view(j, g, mut lake, pool)? }
     let o: ledger.Open = open_kept(p, g, mut lake, pool)?
     match p.name {
-        "rollback_to_snapshot" => moved_rows(mut o, .Ancestor { id: g.wanted_number("snapshot_id")? }, mut lake, pool)?,
+        "rollback_to_snapshot" | "iceberg_rollback_to_snapshot" => moved_rows(mut o, .Ancestor { id: g.wanted_number("snapshot_id")? }, mut lake, pool)?,
         "rollback_to_timestamp" => {
             let .Some(at) = g.time("timestamp", j, pool)? else { fail g.bad("timestamp", "given") }
             moved_rows(mut o, .Before { at: at }, mut lake, pool)?
@@ -258,19 +291,27 @@ priv fn carry_out(j: Job, p: Procedure, g: CallArgs, mut lake: Lake, pool: objst
             for id in ledger.lineage(ss, from) { if ledger.find_snap(ss, id) is .Some(s) { out.push([number_cell(id), number_cell(s.at)]) } }
             out
         }
-        "expire_snapshots" => {
+        "expire_snapshots" | "iceberg_expire_snapshots" => {
             lake.check_frozen(o.table.location, true, pool)?
             let ids: Vec<i64> = []
             for s in g.list("snapshot_ids")? { ids.push(std.text.parse_i64(s) catch { _ => fail g.bad("snapshot_ids", "whole numbers") }) }
             let x = ledger.Expiry { older_than: g.time("older_than", j, pool)?, keep_last: g.number("retain_last")?, ids: ids, metadata: g.flag("clean_expired_metadata")? }
             let e: ledger.Expired = ledger.expire(mut o, x, objstore.wall_ms().to_i64(), mut lake.rest, pool) catch { e => fail ledger_error(e) }
-            [[number_cell(n.to_i64()) for n in [e.data, e.positions, e.equalities, e.manifests, e.lists, e.statistics]]]
+            if p.name == "iceberg_expire_snapshots" {
+                [[number_cell(e.snapshots.to_i64()), number_cell(e.retained.to_i64())]]
+            } else {
+                [[number_cell(n.to_i64()) for n in [e.data, e.positions, e.equalities, e.manifests, e.lists, e.statistics]]]
+            }
         }
-        "rewrite_data_files" => {
-            for (k, v) in g.pairs("options")? {
-                if k != "output-spec-id" { continue }
-                let id: i64 = std.text.parse_i64(v) catch { _ => fail said("$k should be a whole number, not $v") }
-                o = o.with_spec(id.to_i32()) catch { e => fail ledger_error(e) }
+        "rewrite_data_files" | "iceberg_rewrite_data_files" => {
+            if p.name == "iceberg_rewrite_data_files" {
+                if g.number("output_spec_id")? is .Some(id) { o = o.with_spec(id.to_i32()) catch { e => fail ledger_error(e) } }
+            } else {
+                for (k, v) in g.pairs("options")? {
+                    if k != "output-spec-id" { continue }
+                    let id: i64 = std.text.parse_i64(v) catch { _ => fail said("$k should be a whole number, not $v") }
+                    o = o.with_spec(id.to_i32()) catch { e => fail ledger_error(e) }
+                }
             }
             let r: Recast = recast_table(j, g, mut o, mut lake, pool)?
             if r.made > 0 { follow_open(j, o, .Always, mut lake, pool, r.moved) }

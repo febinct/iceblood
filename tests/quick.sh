@@ -26,6 +26,7 @@ server/states.py --folder 2 6 4 6
 server/defaults_race.py 1 3
 server/defaults_race.py 2 3
 sql-compare/words.py
+sql-compare/iceberg_functions.py
 sql-compare/every_type.py
 sql-compare/logs.py
 sql-compare/fuzz.py 1 600
