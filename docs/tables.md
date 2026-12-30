@@ -454,6 +454,39 @@ DROP VIEW sales.european;
 
 Views follow the Apache Iceberg View specification with dialect set to `duckdb` (interoperable with catalogs that support Iceberg views). In `--folder` mode, view metadata is stored under `<view>/view/metadata` (iceblood-specific). An unqualified table name inside a view means a table or view in the schema of the view itself if there is one, as in DuckDB; `CREATE VIEW` writes that schema into the stored text, so that other engines read the same table. Any other unqualified name resolves against the catalog and namespace active at view creation time, whichever is current for a reader. A name that the view itself has or takes over is looked up there too: `CREATE VIEW sales.orders AS SELECT * FROM orders`.
 
+## Materialized views
+
+```sql
+CREATE MATERIALIZED VIEW sales.daily (day, revenue)
+  GRACE PERIOD INTERVAL '15 minutes'
+  PARTITIONED BY (month(day))
+  WITH ('write.parquet.compression-codec' = 'zstd')
+AS
+  SELECT date_trunc('day', placed_at) AS day, sum(total) AS revenue
+  FROM sales.orders
+  GROUP BY 1;
+
+REFRESH MATERIALIZED VIEW sales.daily;                 -- incremental when supported, else full
+REFRESH MATERIALIZED VIEW sales.daily FULL;            -- force a full rewrite
+ALTER MATERIALIZED VIEW sales.daily RENAME TO daily_rev;
+COMMENT ON MATERIALIZED VIEW sales.daily_rev IS 'Daily revenue totals';
+SHOW CREATE MATERIALIZED VIEW sales.daily_rev;
+DROP MATERIALIZED VIEW sales.daily_rev;
+```
+
+Materialized views follow the draft Apache Iceberg Materialized View specification (PR 11041): an Iceberg view whose current version points (`storage-table`) to an ordinary Iceberg storage table (`<name>__storage` by default) in the same catalog. Because that specification is still a draft, other Iceberg engines see a materialized view as a plain view and run its defining query; Trino's own Iceberg materialized views use a different format. For catalogs that drop unknown draft fields from view versions, iceblood also records the storage table pointer and its matching view version id in view properties.
+
+- **Freshness by default**: Queries on a materialized view always return current rows unless `GRACE PERIOD` is set. The storage table is read only when all of the following hold; otherwise the view's query runs live:
+  1. Walking the storage table's snapshot ancestry past `replace` (compaction) snapshots reaches a snapshot carrying `refresh-state` (direct writes to the storage table or expired ancestry invalidate it).
+  2. `view-uuid` and `view-version-id` in `refresh-state` match the view's current version.
+  3. Every source table (including through nested views and nested materialized views) matches its recorded UUID and current snapshot id on the recorded branch, and every nested view matches by UUID and version id.
+  4. Source and storage table schema ids match those recorded at refresh time (catching metadata-only column renames without a new snapshot).
+  5. Result-affecting session settings (time zone, default sort/null order, division semantics, collation) match those at refresh time (or defaults if refreshed by another engine).
+  6. The defining query is deterministic over Iceberg snapshots alone. Non-deterministic functions (`now()`, `random()`, `uuid()`, `current_user`, sequences, unseeded samples), plain files, non-Iceberg tables, and catalog views require an explicit `GRACE PERIOD` at creation time. Temporary tables, temporary views, session macros, session types, variables, and parameters are always refused.
+- **Grace period**: `GRACE PERIOD INTERVAL '...'` allows serving the storage table when stale by source changes (3) or non-determinism (6) while `now - refresh-start-timestamp-ms` is within the period. It never excuses direct writes or missing refresh state (1), version mismatch (2), schema changes (4), or session setting changes (5). `REFRESH MATERIALIZED VIEW` ignores `GRACE PERIOD`.
+- **Refresh**: `CREATE MATERIALIZED VIEW` populates the storage table unless `WITH NO DATA` is given. `REFRESH MATERIALIZED VIEW` pins each source once, replaces the storage table in a single snapshot (even when empty), and returns one row (`mode`, `reason`, `rows_added`, `rows_removed`), returning `none` when already fresh unless `FULL` is specified. `INCREMENTAL` fails with the reason rather than falling back to a full refresh. A nested materialized view is read from storage during refresh only if strictly fresh without grace.
+- **Replace, drop, and introspection**: `CREATE OR REPLACE MATERIALIZED VIEW` creates and populates a new storage table (inheriting partitioning and properties unless overridden) before switching the view and dropping the old storage table. `DROP MATERIALIZED VIEW` removes the view first, then its storage table. `EXPLAIN` reports `<name>: storage table` or `<name>: query, <reason>`. `pg_matviews` lists materialized views with `ispopulated`; `duckdb_views().sql` and `SHOW CREATE MATERIALIZED VIEW` return `CREATE MATERIALIZED VIEW ...`. `TEMP` and `SECURE` materialized views, and creating, refreshing, or dropping a materialized view inside `BEGIN ... COMMIT`, are refused.
+
 ## Introspection
 
 ```sql
