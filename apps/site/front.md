@@ -16,30 +16,6 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
 
-### Iceberg in R2: TPC-H SF10
-
-<!-- results of README.md -->
-
-[Link, settings, per-query times](../../docs/benchmarks/tpch-sf10.md)
-
-### Iceberg in R2: TPC-DS SF10
-
-<!-- results of README.md -->
-
-[Link, settings, per-query times](../../docs/benchmarks/tpcds-sf10.md)
-
-### Iceberg in R2: TPC-H SF100
-
-<!-- results of README.md -->
-
-[Link, settings, per-query times](../../docs/benchmarks/tpch-sf100.md)
-
-### Iceberg in R2: TPC-DS SF100
-
-<!-- results of README.md -->
-
-[Link, settings, per-query times](../../docs/benchmarks/tpcds-sf100.md)
-
 ## Every query
 
 Time of the other engine divided by iceblood's, for each query, on a logarithmic scale.
@@ -52,17 +28,9 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 
 <!-- by query: docs/benchmarks/local-parquet.md -->
 
-### TPC-H SF10, Iceberg in R2
-
-<!-- by query: docs/benchmarks/tpch-sf10.md -->
-
-### TPC-DS SF10, Iceberg in R2
-
-<!-- by query: docs/benchmarks/tpcds-sf10.md -->
-
 ## Notebook app
 
-[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.4.1/iceblood-notebook-0.4.1-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.4.1/iceblood-notebook-0.4.1-windows-x86_64.zip)
+[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.4.2/iceblood-notebook-0.4.2-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.4.2/iceblood-notebook-0.4.2-windows-x86_64.zip)
 
 SQL and Markdown cells, charts, pivot tables and inputs in a native window, saved as a plain `.sql` file. The app contains the engine and attaches the catalogs of `~/.iceblood/init.sql`.
 
