@@ -87,6 +87,7 @@ plain-parquet/footers.py 1 4
 plain-parquet/symlinks.py 1 5
 plain-parquet/symlink_mix.py 1 100
 sql-compare/csv_pruned.py 1 25
+sql-compare/xlsx_files.py 1 12
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
