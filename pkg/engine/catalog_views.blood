@@ -50,6 +50,7 @@ priv struct Relation {
     priv materialized: bool = false,
     priv populated: bool = false,
     priv grace_ms: Option<i64> = .None,
+    priv parts_sql: str = "",
 }
 
 priv const INFO_COLUMNS: str = "SELECT db AS table_catalog, sch AS table_schema, name AS table_name, c AS column_name, i::INTEGER AS ordinal_position, coalesce(d, g) AS column_default, n AS is_nullable, t AS data_type, NULL::INTEGER AS character_maximum_length, NULL::INTEGER AS character_octet_length, CASE WHEN t LIKE 'DECIMAL(%)' THEN regexp_extract(t, '^DECIMAL\\((\\d+)', 1)::INTEGER ELSE CASE t WHEN 'TINYINT' THEN 8 WHEN 'SMALLINT' THEN 16 WHEN 'INTEGER' THEN 32 WHEN 'BIGINT' THEN 64 WHEN 'HUGEINT' THEN 128 WHEN 'FLOAT' THEN 24 WHEN 'DOUBLE' THEN 53 END END::INTEGER AS numeric_precision, CASE WHEN t LIKE 'DECIMAL(%)' THEN 10 WHEN t IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'FLOAT', 'DOUBLE') THEN 2 END::INTEGER AS numeric_precision_radix, CASE WHEN t LIKE 'DECIMAL(%)' THEN regexp_extract(t, '(\\d+)\\)$$', 1)::INTEGER WHEN t IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'FLOAT', 'DOUBLE') THEN 0 END::INTEGER AS numeric_scale, NULL::INTEGER AS datetime_precision, CASE WHEN g IS NULL THEN 'NEVER' ELSE 'ALWAYS' END AS is_generated, g AS generation_expression, m AS \"COLUMN_COMMENT\" FROM (SELECT db, sch, path, name, unnest(cols) AS c, unnest(typs) AS t, unnest(nuls) AS n, unnest(defs) AS d, unnest(docs) AS m, unnest(gens) AS g, generate_subscripts(cols, 1) AS i FROM r)"
@@ -305,12 +306,16 @@ priv fn Relation.index_ddl(r: Relation, x: tabular.Lookup) -> str { "CREATE ${if
 
 priv fn note_word(s: str) -> sql.Expr { if s.len() == 0 { sql.Expr.Null } else { word(s) } }
 
+priv fn plural_unit(n: i64, singular: str) -> str {
+    if n == 1 { "INTERVAL '1 $singular'" } else { "INTERVAL '$n ${singular}s'" }
+}
+
 priv fn format_grace_interval(ms: i64) -> str {
-    if ms > 0 && ms % 86_400_000 == 0 { "INTERVAL '${ms / 86_400_000} days'" }
-    else if ms > 0 && ms % 3_600_000 == 0 { "INTERVAL '${ms / 3_600_000} hours'" }
-    else if ms > 0 && ms % 60_000 == 0 { "INTERVAL '${ms / 60_000} minutes'" }
-    else if ms % 1000 == 0 { "INTERVAL '${ms / 1000} seconds'" }
-    else { "INTERVAL '$ms milliseconds'" }
+    if ms > 0 && ms % 86_400_000 == 0 { plural_unit(ms / 86_400_000, "day") }
+    else if ms > 0 && ms % 3_600_000 == 0 { plural_unit(ms / 3_600_000, "hour") }
+    else if ms > 0 && ms % 60_000 == 0 { plural_unit(ms / 60_000, "minute") }
+    else if ms % 1000 == 0 { plural_unit(ms / 1000, "second") }
+    else { plural_unit(ms, "millisecond") }
 }
 
 /// The `CREATE TABLE` statement for its columns, without partitioning and properties, or a view's `CREATE [MATERIALIZED | SECURE] VIEW`.
@@ -320,7 +325,7 @@ fn Relation.ddl(r: Relation) -> str {
         let cols: str = if r.given.len() > 0 { " (${std.text.join([quoted_name(n) for n in r.given], ", ")})" } else { "" }
         if r.materialized {
             let grace: str = if r.grace_ms is .Some(ms) { " GRACE PERIOD ${format_grace_interval(ms)}" } else { "" }
-            return "CREATE MATERIALIZED VIEW ${r.whole_name()}$cols$grace AS ${r.text};"
+            return "CREATE MATERIALIZED VIEW ${r.whole_name()}$cols$grace${r.parts_sql} AS ${r.text};"
         }
         return "CREATE ${if r.db == "temp" { "TEMP " } else { "" }}${if r.secure { "SECURE " } else { "" }}VIEW ${r.whole_name()}$cols AS ${r.text};"
     }
@@ -460,6 +465,7 @@ priv fn described_all(move out: Vec<Relation>, names: Vec<Vec<str>>, mut lake: L
                     if st_tbl is .Some(tbl) {
                         let (st_state, _, _, _) = extract_storage_refresh(tbl, sp, mut lake, pool)
                         out[views[k]].populated = st_state is .Some(_)
+                        out[views[k]].parts_sql = format_partition_sql(tbl)
                     }
                 }
                 docs[views[k]] = v.docs()

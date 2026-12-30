@@ -109,7 +109,10 @@ priv fn create_storage_table(
         let nt: ledger.NewTable = new_table(j, lake.lightly(make), columns, mut lake, pool)?
         let got: Result<ledger.Open, Error> = try {
             let o: ledger.Open = coming_table(nt, false, mut lake, pool)?
-            if o.is_coming() { commit_none(mut o, mut lake, pool)? }
+            if o.is_coming() {
+                commit_none(mut o, mut lake, pool)?
+                o = open_target(storage_path, mut lake, pool)?
+            }
             o
         }
         match got {
@@ -193,8 +196,28 @@ priv fn create_matview_of(j: Job, c: sql.CreateMaterializedView, grace_ms: Optio
     let extra_cols: Vec<ledger.NewColumn> = extra_storage_columns(p.statement)
     let all_storage_cols: Vec<ledger.NewColumn> = storage_cols.clone()
     all_storage_cols.append_cloned(extra_cols)
-    // Shared volatility check (rule 6): non-provable definitions require a GRACE PERIOD.
+    // Caller-dependent definitions are ALWAYS refused (with or without GRACE PERIOD), including through nested views.
     let q_names: Names = names_in(q_bound)
+    let caller_why: Option<str> = if q_names.caller_call is .Some(fn_name) {
+        .Some("query depends on caller ($fn_name)")
+    } else if p.statement.used_caller {
+        .Some("query depends on caller")
+    } else {
+        let nested_caller: Option<str> = .None
+        for t in p.tables {
+            if t.view.len() > 0 {
+                if names_in(t.view[0].query).caller_call is .Some(fn_name) {
+                    nested_caller = .Some("query depends on caller ($fn_name)")
+                    break
+                }
+            }
+        }
+        nested_caller
+    }
+    if caller_why is .Some(why) {
+        fail said("materialized view ${std.text.join(c.name, ".")} cannot be created because its $why")
+    }
+    // Shared volatility check (rule 6): non-provable definitions require a GRACE PERIOD.
     let regclasses: Option<str> = if p.statement.regclasses.len() > 0 { .Some(p.statement.regclasses.clone()) } else { .None }
     let drew: bool = p.statement.sown || statement_draws(p.statement)
     if volatility_reason(q_names, p.tables, p.statement, drew, lake, regclasses, true, true) is .Some(why) {
@@ -264,7 +287,7 @@ priv fn create_matview_of(j: Job, c: sql.CreateMaterializedView, grace_ms: Optio
         }
     }
     if !c.with_data { return }
-    let ref_res: Result<Answer, Error> = try refresh_materialized_view(j, c.name, .Full, mut lake, pool)
+    let ref_res: Result<Answer, Error> = try refresh_materialized_view(j, c.name, .Full, mut lake, pool, true)
     match move ref_res {
         .Ok(a) => { a.close() }
         .Err(e) => {
@@ -389,12 +412,12 @@ priv fn refresh_answer(j: Job, mode: str, reason: Option<str>, rows_added: u64, 
 }
 
 /// Executes `REFRESH MATERIALIZED VIEW name [FULL | INCREMENTAL]`.
-priv fn refresh_materialized_view(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn refresh_materialized_view(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: Lake, pool: objstore.Pool, from_create: bool = false) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let since: u64 = std.sys.Clock.now()
     let k: u64 = 0
     while k < AMEND_TRIES || ledger.in_time(since) {
         k += 1
-        let got: Result<(str, Option<str>, u64, u64), Error> = try refresh_once(j, name, mode, mut lake, pool)
+        let got: Result<(str, Option<str>, u64, u64), Error> = try refresh_once(j, name, mode, from_create, mut lake, pool)
         match move got {
             .Ok((res_mode, res_reason, added, removed)) => return refresh_answer(j, res_mode, res_reason, added, removed, pool)?,
             .Err(.Ledger { error: .Conflict { .. } }) if lake.turn is .None => {
@@ -407,7 +430,7 @@ priv fn refresh_materialized_view(j: Job, name: Vec<str>, mode: sql.RefreshMode,
     fail .Ledger { error: .Conflict { name: name.clone() } }
 }
 
-priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: Lake, pool: objstore.Pool) -> (str, Option<str>, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, from_create: bool, mut lake: Lake, pool: objstore.Pool) -> (str, Option<str>, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     // 1. Record start timestamp before reading any sources.
     let refresh_start_ms: i64 = objstore.wall_ms().to_i64()
     // 2. Load the materialized view.
@@ -420,16 +443,32 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: La
     let .Some(st_id) = v.storage_table else {
         fail said("${std.text.join(name, ".")} is a view, not a materialized view")
     }
-    // 3. Open the storage table for commit (under MV ownership for access checks).
+    // 3. Open ALL sources ONCE (masking hidden source errors on REFRESH, with `allow_grace = false` for nested MVs).
+    let vi: ViewInfo = view_at(name, v, mut lake)?
+    let (opened, deps, extra_caller_dep) = open_for_refresh(name, vi, j, !from_create, mut lake, pool)?
+    let caller_dep: Option<str> = if deps.caller_dep is .Some(r) { .Some(r.clone()) } else { extra_caller_dep.clone() }
+    if caller_dep is .Some(why) {
+        fail said("materialized view ${std.text.join(name, ".")} cannot be refreshed because its $why")
+    }
+    // 4. Open the storage table for commit (under MV ownership for access checks).
     let storage_path: Vec<str> = resolve_storage_path(name, st_id, lake)
     let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(name.clone()))
     defer { lake.mv_owner_path = move prev_owner }
-    let storage: ledger.Open = open_rows(storage_path, mut lake, pool)?
+    let storage: ledger.Open = open_rows(storage_path, mut lake, pool) catch {
+        Error.Catalog { error: .NoTable { .. } } | Error.Ledger { error: .NoTable { .. } } => {
+            fail said("storage table for materialized view ${std.text.join(name, ".")} is missing; run CREATE OR REPLACE MATERIALIZED VIEW to make a new one")
+        }
+        Error.Scan { error: .Store { error: se } } if missing_table(se) is .Some(_) => {
+            fail said("storage table for materialized view ${std.text.join(name, ".")} is missing; run CREATE OR REPLACE MATERIALIZED VIEW to make a new one")
+        }
+        e => fail e.clone()
+    }
     if storage.table.version < 2 { fail .Unsupported { what: "refreshing a materialized view whose storage table has format version 1" } }
-    // 4. Open ALL sources ONCE (with `allow_grace = false` so nested MVs only use storage if strictly fresh).
-    let vi: ViewInfo = view_at(name, v, mut lake)?
-    let (opened, deps, extra_non_det) = open_for_refresh(name, vi, j, mut lake, pool)?
-    // 5. Inspect current storage refresh-state (walking past `replace` snapshots).
+    // 5. Verify output columns (count, names, order, types) still match the view schema and storage table BEFORE any refresh (`none`, incremental, or full).
+    if !from_create {
+        verify_refresh_columns(j, name, v, vi, storage, opened, mut lake, pool)?
+    }
+    // 6. Inspect current storage refresh-state (walking past `replace` snapshots).
     let (last_state, last_context, last_snap, _) = extract_storage_refresh(storage.table, storage_path, mut lake, pool)
     let settings: RefreshSettings = current_refresh_settings(lake)
     let next_state = RefreshState {
@@ -443,8 +482,8 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: La
         storage_schema_id: .Some(storage.table.schema_id),
         settings: settings.clone(),
     }
-    let non_det_reason: Option<str> = if deps.non_det is .Some(r) { .Some(r.clone()) } else if deps.unprovable is .Some(r) { .Some(r.clone()) } else { extra_non_det.clone() }
-    // 6. If already fresh by rules 1–6 (no grace period!) and not explicit FULL, commit nothing.
+    let non_det_reason: Option<str> = if deps.non_det is .Some(r) { .Some(r.clone()) } else { deps.unprovable.clone() }
+    // 7. If already fresh by rules 1–6 (no grace period!) and not explicit FULL, commit nothing.
     if mode != .Full {
         let mv_meta = MatViewMeta {
             view_uuid: v.uuid.clone(),
@@ -453,12 +492,12 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: La
             grace_period_ms: v.grace_period_ms,
             schema_columns: v.schema_columns.clone(),
         }
-        let (fresh_res, _) = evaluate_mv_freshness(mv_meta, .Some(storage.table.clone()), storage_path, deps, mut lake, false, refresh_start_ms, extra_non_det, pool)
+        let (fresh_res, _) = evaluate_mv_freshness(mv_meta, .Some(storage.table.clone()), storage_path, deps, mut lake, false, refresh_start_ms, extra_caller_dep, pool)
         if fresh_res.fresh {
             return ("none", .None, 0, 0)
         }
     }
-    // 7. Try incremental refresh via the seam (unless explicit FULL).
+    // 8. Try incremental refresh via the seam (unless explicit FULL).
     let fallback_reason: Option<str> = .None
     if mode != .Full {
         let input = RefreshInput {
@@ -487,7 +526,7 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: La
     } else {
         fallback_reason = .Some("FULL requested")
     }
-    // 8. Full refresh: overwrite storage table with rows computed from the exact `opened` sources.
+    // 9. Full refresh: overwrite storage table with rows computed from the exact `opened` sources.
     let (added, removed) = execute_full_refresh(j, name, vi, opened, mut storage, next_state, next_context, fallback_reason, mut lake, pool)?
     ("full", move fallback_reason, added, removed)
 }
@@ -508,7 +547,11 @@ priv fn populate_storage_once(
     defer { lake.mv_owner_path = move prev_owner }
     let refresh_start_ms: i64 = objstore.wall_ms().to_i64()
     let vi: ViewInfo = view_at(mv_name, synthetic_v, mut lake)?
-    let (opened, deps, _) = open_for_refresh(mv_name, vi, j, mut lake, pool)?
+    let (opened, deps, extra_caller_dep) = open_for_refresh(mv_name, vi, j, false, mut lake, pool)?
+    let caller_dep: Option<str> = if deps.caller_dep is .Some(r) { .Some(r.clone()) } else { extra_caller_dep.clone() }
+    if caller_dep is .Some(why) {
+        fail said("materialized view ${std.text.join(mv_name, ".")} cannot be created because its $why")
+    }
     let next_state = RefreshState {
         refresh_start_timestamp_ms: refresh_start_ms,
         view_uuid: synthetic_v.uuid.clone(),
@@ -530,6 +573,7 @@ priv fn open_for_refresh(
     mv_name: Vec<str>,
     vi: ViewInfo,
     j: Job,
+    mask_sources: bool,
     mut lake: Lake,
     pool: objstore.Pool,
 ) -> (Vec<TableInfo>, DepGraph, Option<str>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
@@ -538,13 +582,13 @@ priv fn open_for_refresh(
         path: mv_name.clone(),
         table: tabular.Table { location: "", version: 2, fields: [], past: [], specs: [], snapshot: .None, aliases: [] },
         view: [ViewInfo { matview: .None, ..vi.clone() }],
-        origin: .Builtin,
+        origin: if mask_sources { origin_for_path(mv_name, lake) } else { .Builtin },
     }
     let (tables, storage_map) = open_all_for_view(wrapper, j.text, j.limits, mut lake, pool)?
     // Collect dependency graph BEFORE switching any nested MV to its storage table!
     let deps: DepGraph = collect_mv_deps(0, tables, lake)
-    let extra_non_det: Option<str> = if deps.non_det is .None && deps.unprovable is .None && deps.maybe_user {
-        if probe_uses_caller(vi, tables, lake) { .Some("query depends on current_user") } else { .None }
+    let extra_caller_dep: Option<str> = if deps.caller_dep is .None && deps.maybe_user {
+        if probe_uses_caller(vi, tables, lake) { .Some("query depends on caller (user)") } else { .None }
     } else { .None }
     // Resolve nested MVs STRICTLY (`allow_grace = false`), starting from `wrapper`'s direct children.
     let inner_names: Names = names_in(q)
@@ -556,7 +600,7 @@ priv fn open_for_refresh(
         if !qualified_outer.paths.contains(full) { qualified_outer.paths.push(move full) }
     }
     let _ = resolve_matviews(qualified_outer, mut tables, storage_map, mut lake, pool, false)
-    (move tables, move deps, move extra_non_det)
+    (move tables, move deps, move extra_caller_dep)
 }
 
 /// Counts live rows currently in `storage` (for `rows_removed` of full refresh).
