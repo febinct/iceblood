@@ -8,6 +8,8 @@ pub struct Sniffed {
     pub columns: Vec<SheetColumn>,
     pub date_1904: bool,
     pub has_header: bool,
+    /// The row that names the columns, if one does.
+    pub header_row: Option<u64>,
     pub start_col: u64,
     pub end_col: u64,
     pub start_row: u64,
@@ -219,7 +221,6 @@ priv fn RowParser.parse_chunk(
     let cell_t: u8 = 0
     let cell_style: u64 = 0
     let has_v: bool = false
-    let has_is: bool = false
     let in_v: bool = false
     let in_is: bool = false
     let in_t: bool = false
@@ -242,7 +243,6 @@ priv fn RowParser.parse_chunk(
                     cell_t = 0
                     cell_style = 0
                     has_v = false
-                    has_is = false
                     in_v = false
                     in_is = false
                     in_t = false
@@ -254,7 +254,6 @@ priv fn RowParser.parse_chunk(
                     v_buf.clear()
                 } else if in_cell && std.bytes.eq(name, "is") {
                     in_is = true
-                    has_is = true
                     v_buf.clear()
                 } else if in_is && std.bytes.eq(name, "rPh") {
                     ph_depth += 1
@@ -300,7 +299,7 @@ priv fn RowParser.parse_chunk(
                 } else if in_cell && std.bytes.eq(name, "c") {
                     in_cell = false
                     prev_col = cell_col
-                    let cell_opt: Option<RawCell> = p.decode_cell(data, halt, cell_col, row_num, cell_t, cell_style, has_v, has_is, v_buf)?
+                    let cell_opt: Option<RawCell> = p.decode_cell(data, halt, cell_col, row_num, cell_t, cell_style, has_v, v_buf)?
                     if cell_opt is .Some(rc) { row_cells.push(move rc) }
                 } else if in_row && std.bytes.eq(name, "row") {
                     in_row = false
@@ -324,7 +323,6 @@ priv fn RowParser.decode_cell(
     cell_t: u8,
     style: u64,
     has_v: bool,
-    has_is: bool,
     buf: [u8],
 ) -> Option<RawCell> fails { Error } {
     match cell_t {
@@ -341,12 +339,11 @@ priv fn RowParser.decode_cell(
             .Some(RawCell { col: col, kind: .Text, text: p.shared_strings[idx].clone() })
         }
         2 => {
-            if !has_is { return .None }
             let txt: str = unescape_ooxml(std.text.from_utf8_lossy(buf))
             .Some(RawCell { col: col, kind: .Text, text: move txt })
         }
         3 => {
-            if !has_v { return .None }
+            if buf.len() == 0 { return .Some(RawCell { col: col, kind: .NoText, text: "" }) }
             let txt: str = unescape_ooxml(std.text.from_utf8_lossy(buf))
             .Some(RawCell { col: col, kind: .Text, text: move txt })
         }
@@ -394,7 +391,6 @@ pub fn sniff(
     let chunks: SheetChunks = SheetChunks.open(data, entry, max_bytes)?
     let parser: RowParser = RowParser.new(entry.name, move wb, max_bytes)
     let has_range: bool = range_opt is .Some(_)
-    let stops: bool = options.stops_at_empty()
 
     let need_col_scan: bool = match range_opt {
         .Some(rg) => rg.start_col is .None || rg.end_col is .None,
@@ -409,7 +405,6 @@ pub fn sniff(
     let first_nonempty: Option<SheetRow> = .None
     let second_row: Option<SheetRow> = .None
     let saw_first_in_range: bool = false
-    let first_row_num: u64 = 0
     let done: bool = false
 
     let chunk_buf: Vec<u8> = []
@@ -427,13 +422,10 @@ pub fn sniff(
                     if rg.start_col is .Some(sc) && c.col < sc { continue }
                     if rg.end_col is .Some(ec) && c.col > ec { continue }
                 }
-                if !has_range && c.kind == .Text && c.text.len() == 0 { continue }
                 filtered.push(c.clone())
             }
-            if filtered.len() == 0 {
-                if saw_first_in_range && stops && !need_col_scan { done = true; break }
-                continue
-            }
+            // In a range, a row that the sheet has counts even if it is blank there, as in DuckDB.
+            if !has_range && !saw_first_in_range && is_blank(filtered) { continue }
             if need_col_scan {
                 for c in filtered {
                     if range_opt is .Some(rg) {
@@ -444,12 +436,12 @@ pub fn sniff(
             }
             if !saw_first_in_range {
                 saw_first_in_range = true
-                first_row_num = row.num
                 if !has_range {
                     eff_start_row = row.num
-                    eff_start_col = filtered[0].col
-                    eff_end_col = filtered[0].col
+                    eff_start_col = MAX_COL
+                    eff_end_col = 1
                     for c in filtered {
+                        if blank_cell(c) { continue }
                         if c.col < eff_start_col { eff_start_col = c.col }
                         if c.col > eff_end_col { eff_end_col = c.col }
                     }
@@ -462,12 +454,8 @@ pub fn sniff(
                 continue
             }
             if second_row is .None {
-                if stops && row.num > first_row_num + 1 {
-                    if !need_col_scan { done = true; break }
-                } else {
-                    second_row = .Some(SheetRow { num: row.num, cells: move filtered })
-                    if !need_col_scan { done = true; break }
-                }
+                second_row = .Some(SheetRow { num: row.num, cells: move filtered })
+                if !need_col_scan { done = true; break }
             }
         }
     }
@@ -476,10 +464,10 @@ pub fn sniff(
         if !has_range {
             fail .EmptySheet { sheet: sheet_name.clone() }
         }
-        if eff_start_col > eff_end_col || eff_start_col == 0 || options.header == .Some(true) {
+        if eff_start_col > eff_end_col || eff_start_col == 0 {
             fail .EmptySheet { sheet: sheet_name.clone() }
         }
-        let names: Vec<str> = resolve_column_names(eff_start_col, eff_end_col, eff_start_row, true, .None, options.normalize_names, norm_fn)
+        let names: Vec<str> = resolve_column_names(eff_start_col, eff_end_col, eff_start_row, false, .None, options.normalize_names, norm_fn)
         let default_typ: ColType = if options.all_varchar || options.empty_as_varchar { .Varchar } else { .Double }
         let cols: Vec<SheetColumn> = [SheetColumn { name: n.clone(), typ: default_typ } for n in names]
         return Sniffed {
@@ -487,6 +475,7 @@ pub fn sniff(
             columns: move cols,
             date_1904: date_1904,
             has_header: false,
+            header_row: .None,
             start_col: eff_start_col,
             end_col: eff_end_col,
             start_row: eff_start_row,
@@ -513,12 +502,7 @@ pub fn sniff(
     )
 
     let first_data_cells: Vec<RawCell> = if has_header {
-        match second_row {
-            .Some(sr) if !has_range || sr.num == first_r.num + 1 => sr.cells.clone(),
-            _ => [],
-        }
-    } else if has_range && first_r.num > eff_start_row {
-        []
+        match second_row { .Some(sr) => sr.cells.clone(), .None => [] }
     } else {
         first_r.cells.clone()
     }
@@ -542,6 +526,7 @@ pub fn sniff(
         columns: move columns,
         date_1904: date_1904,
         has_header: has_header,
+        header_row: if has_header { .Some(first_r.num) } else { .None },
         start_col: eff_start_col,
         end_col: eff_end_col,
         start_row: eff_start_row,
@@ -594,7 +579,6 @@ pub fn convert_to_ndjson(
     let chunks: SheetChunks = SheetChunks.open(data, entry, max_bytes)?
     let parser: RowParser = RowParser.new(entry.name, move wb, max_bytes)
 
-    let has_range: bool = options.range is .Some(r) && r.len() > 0
     let stops: bool = options.stops_at_empty()
     let start_col: u64 = info.start_col
     let end_col: u64 = info.end_col
@@ -602,9 +586,9 @@ pub fn convert_to_ndjson(
     let end_row: Option<u64> = info.end_row
 
     let out: Vec<u8> = []
-    let skipped_header: bool = !info.has_header
     let data_started: bool = false
-    let next_expected_row: u64 = start_row
+    let first_row: u64 = match info.header_row { .Some(h) => h + 1, .None => start_row }
+    let next_expected_row: u64 = first_row
     let row_slots: Vec<Option<RawCell>> = [.None for _ in 0..width]
     let chunk_buf: Vec<u8> = []
     let rows_buf: Vec<SheetRow> = []
@@ -613,30 +597,22 @@ pub fn convert_to_ndjson(
     while !stop_reading && chunks.next_chunk(data, parser.ss_bytes, halt, mut chunk_buf)? {
         parser.parse_chunk(chunk_buf, data, halt, mut rows_buf)?
         for row in rows_buf {
-            if row.num < start_row { continue }
+            if row.num < first_row { continue }
             if end_row is .Some(er) && row.num > er {
                 stop_reading = true
                 break
             }
 
             for i in 0..width { row_slots[i] = .None }
-            let non_empty: bool = false
+            let blank: bool = true
             for c in row.cells {
                 if c.col < start_col || c.col > end_col { continue }
-                if !has_range && !skipped_header && c.kind == .Text && c.text.len() == 0 { continue }
+                if !blank_cell(c) { blank = false }
                 row_slots[c.col - start_col] = .Some(c.clone())
-                non_empty = true
             }
 
-            if !skipped_header {
-                if !non_empty { continue }
-                skipped_header = true
-                next_expected_row = row.num + 1
-                continue
-            }
-
-            if !non_empty {
-                if stops && (data_started || info.has_header) {
+            if blank && stops {
+                if data_started || info.has_header {
                     stop_reading = true
                     break
                 }
@@ -680,7 +656,7 @@ pub fn convert_to_ndjson(
 
     chunks.verify_eof(data, halt)?
 
-    if !stops && skipped_header {
+    if !stops {
         if end_row is .Some(er) && next_expected_row <= er {
             let tail: u64 = er - next_expected_row + 1
             for _ in 0..tail {

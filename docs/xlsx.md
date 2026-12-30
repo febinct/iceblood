@@ -41,3 +41,7 @@ SELECT * FROM read_xlsx('s3://bucket/reports/*.xlsx', sheet = 'Summary', filenam
 - **Open ranges**: Open ranges such as `A:B`, `8:10`, and `A8:B` stop at the sheet's last used row and column rather than emitting 1,048,576 rows or 16,384 columns of empty cells.
 - **OOXML text and 1904 dates**: `_xHHHH_` escapes (such as `_x000D_`) are decoded, phonetic `<rPh>` runs are omitted, strict OOXML namespaces are supported, and workbooks using the 1904 date system (`date1904="1"`) convert serial dates from `1904-01-01`.
 - **File sets and pruning**: `read_xlsx` accepts file lists, globs, `filename`, `hive_partitioning`, `hive_types`, `union_by_name`, `allow_empty`, and `columns`. Filters on `filename` or Hive partition columns prune excluded files before opening or unpacking them when `columns` is given.
+- **Gaps in the first row**: Without `range`, DuckDB may end the table at an empty cell in the first row; iceblood reads up to that row's last used cell.
+- **Dates out of range**: A serial number outside the range of dates is an error, or `NULL` with `ignore_errors = true`, where DuckDB returns `infinity`. Text such as `nan` in a column of numbers is an error too.
+- **`empty_as_varchar` with absent cells**: Applies to every column without a value in the first data row; DuckDB leaves columns whose cell the file omits as `DOUBLE`.
+- **The texts `true` and `false`**: Always `VARCHAR`; DuckDB infers `BOOLEAN` where the file holds them as inline strings, but not as shared ones.
