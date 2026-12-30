@@ -3,8 +3,8 @@
 
 #include "bridge.h"
 
-/* A table can retain a file across bind, initialization and execution.
-   Reclaim abandoned resources only after all three state destructors. */
+/* Each handle has an independent lifetime. Link it to the module so
+   registration destructors can still use it after a scan finishes. */
 typedef struct ib_duck_resource {
     struct ib_duck_resource *next, **prev;
     void *object;

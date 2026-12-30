@@ -220,6 +220,7 @@ typedef struct module {
     struct _duckdb_extension_info info;
     duckdb_database db;
     handle *handles;
+    ib_duck_files files;
     idx_t last_connection;
     ib_duck_replacements replacements;
     ib_duck_copies copies;
@@ -401,6 +402,7 @@ static duckdb_client_context new_context(duckdb_connection con, ib_duck_config *
         ctx->id = h->connection_id;
         ctx->config = &active.owner->config;
     }
+    if (!files && ctx->config && ctx->config->owner) files = &ctx->config->owner->files;
     ctx->files = files;
     ib_duck_track(files, &ctx->resource, ctx, -1);
     return &ctx->handle;
@@ -411,6 +413,12 @@ duckdb_client_context ib_duck_client_context(duckdb_connection con, ib_duck_conf
 }
 
 duckdb_client_context ib_duck_table_context(ib_duck_config *config, ib_duck_files *files) {
+    /* read_stat at f8ff95c keeps its handle only in bind data, then
+       releases the payload with duckdb_free, abandoning both the context
+       and the descriptor. Limit that cleanup to the audited release.
+       Other readers may retain all three objects in extra_info. */
+    module *m = config ? config->owner : NULL;
+    if (!m || strcmp(m->name, "read_stat") || strcmp(m->version, "f8ff95c")) files = NULL;
     return new_context(NULL, config, files);
 }
 
@@ -1158,6 +1166,7 @@ static void close_module(void *user) {
     /* A library finalizer can also disconnect a retained handle. */
     if (m->library) dlclose(m->library);
     while (m->handles) destroy_handle(m->handles);
+    ib_duck_release_files(&m->files);
     ib_duck_leave(previous);
     if (m->dependency && m->dependency->close) m->dependency->close(m->dependency->user);
     if (m->adapter) dlclose(m->adapter);

@@ -49,7 +49,7 @@ void ib_duck_release(ib_duck_resource *item) {
 }
 
 void ib_duck_release_files(ib_duck_files *files) {
-    // All callbacks for this scan have finished, including destructors.
+    // All callbacks for this owner have finished, including destructors.
     while (files->first) ib_duck_release(files->first);
 }
 

@@ -15,9 +15,9 @@ def checks(binary, bridge, include, folder):
     data.write_bytes(b"012345")
     missing = folder / "absent.data"
 
-    def query(path):
+    def query(path, function="stable_file"):
         args = ", ".join("'" + str(p).replace("'", "''") + "'" for p in (path, missing))
-        return f"select payload from stable_file({args})"
+        return f"select payload from {function}({args})"
 
     with duckdb.connect(config={"allow_unsigned_extensions": "true"}) as db:
         package(fixture, db.execute("pragma platform").fetchone()[0], "v1.5.6")
@@ -25,7 +25,8 @@ def checks(binary, bridge, include, folder):
         reference(db)(query(data), [("12345",)])
 
     run = cli(binary, f"{bridge}={fixture}")
-    run(query(data), [("12345",)])
+    retained = cli(binary, f"{bridge}={fixture}", lifecycle=("v1 retained",))
+    retained(query(data, "retained_file"), [("12345",)])
     run(query(data.as_uri()), [("12345",)])
     run(query("s3://bucket/key"), error="remote filesystem")
     link = folder / "input-link.data"

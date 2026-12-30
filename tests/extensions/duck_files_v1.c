@@ -1,10 +1,48 @@
 // Probe for optional metadata, then keep the input open across bind and scan.
 #define DUCKDB_EXTENSION_NAME duck_files_v1
 #include <duckdb_extension.h>
+#include <stdio.h>
 
 DUCKDB_EXTENSION_EXTERN
 
 #define REQUIRE(expr) do { if (!(expr)) { duckdb_bind_set_error(info, #expr); goto cleanup; } } while (0)
+
+// The registration can hold resources from the description bind through
+// the execution bind. Both scan payloads have gone when extra_info drops.
+typedef struct {
+    duckdb_client_context ctx;
+    duckdb_file_system fs;
+    duckdb_file_handle file;
+    bool rebound;
+} retained;
+
+static void unload(void *ptr) {
+    retained *r = ptr;
+    bool ok = r->rebound && duckdb_file_handle_size(r->file) == 6;
+    duckdb_destroy_client_context(&r->ctx);
+    duckdb_destroy_file_system(&r->fs);
+    duckdb_destroy_file_handle(&r->file);
+    if (ok && !r->ctx && !r->fs && !r->file) fprintf(stderr, "v1 retained close: 0 live\n");
+    duckdb_free(r);
+}
+
+static bool keep_file(duckdb_bind_info info, const char *path, duckdb_file_open_options opts) {
+    retained *r = duckdb_bind_get_extra_info(info);
+    if (!r) return true;
+    if (!r->ctx) {
+        duckdb_table_function_get_client_context(info, &r->ctx);
+        r->fs = duckdb_client_context_get_file_system(r->ctx);
+        return duckdb_file_system_open(r->fs, path, opts, &r->file) == DuckDBSuccess &&
+               duckdb_file_handle_seek(r->file, 3) == DuckDBSuccess;
+    }
+    duckdb_file_system probe = duckdb_client_context_get_file_system(r->ctx);
+    duckdb_file_handle other = NULL;
+    r->rebound = probe && duckdb_file_system_open(r->fs, path, opts, &other) == DuckDBSuccess &&
+                 duckdb_file_handle_size(other) == 6 && duckdb_file_handle_tell(r->file) == 3;
+    duckdb_destroy_file_handle(&other);
+    duckdb_destroy_file_system(&probe);
+    return r->rebound;
+}
 
 static void release(void *ptr) {
     duckdb_file_handle file = ptr;
@@ -36,6 +74,7 @@ static void bind_file(duckdb_bind_info info) {
         goto cleanup;
     }
     REQUIRE(duckdb_file_system_open(fs, path, opts, &other) == DuckDBSuccess);
+    REQUIRE(keep_file(info, path, opts));
     duckdb_destroy_file_open_options(&opts);
     duckdb_destroy_file_system(&fs);
     REQUIRE(!fs && !opts && duckdb_error_data_message(reason)[0]);
@@ -88,9 +127,14 @@ static void scan_file(duckdb_function_info info, duckdb_data_chunk out) {
     duckdb_data_chunk_set_size(out, 1);
 }
 
-DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, struct duckdb_extension_access *access) {
+static bool register_reader(duckdb_connection con, bool keep) {
     duckdb_table_function fn = duckdb_create_table_function();
-    duckdb_table_function_set_name(fn, "stable_file");
+    duckdb_table_function_set_name(fn, keep ? "retained_file" : "stable_file");
+    if (keep) {
+        retained *r = duckdb_malloc(sizeof(*r));
+        *r = (retained){0};
+        duckdb_table_function_set_extra_info(fn, r, unload);
+    }
     duckdb_logical_type text = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
     duckdb_table_function_add_parameter(fn, text);
     duckdb_table_function_add_parameter(fn, text);
@@ -100,6 +144,11 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, s
     duckdb_table_function_set_function(fn, scan_file);
     bool ok = duckdb_register_table_function(con, fn) == DuckDBSuccess;
     duckdb_destroy_table_function(&fn);
-    if (!ok) access->set_error(info, "stable_file registration failed");
+    return ok;
+}
+
+DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection con, duckdb_extension_info info, struct duckdb_extension_access *access) {
+    bool ok = register_reader(con, false) && register_reader(con, true);
+    if (!ok) access->set_error(info, "file reader registration failed");
     return ok;
 }
