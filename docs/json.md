@@ -27,7 +27,7 @@ By default, iceblood inspects the beginning of the file to detect whether it is 
 
 | Option | Description |
 |---|---|
-| `columns` | Explicit column name-to-type map (disables schema inference for those columns) |
+| `columns` | Explicit column name-to-type schema (disables schema inference for those columns): a `STRUCT`, a `MAP(VARCHAR, VARCHAR)` in entry order, or a `LIST` of two-text-field structs or rows (`name`, `type`) |
 | `format` | `'auto'`, `'newline_delimited'`, `'array'`, or `'unstructured'` |
 | `records` | `'true'` (expand object keys into columns), `'false'` (single value column per record), or `'auto'` |
 | `ignore_errors` | Substitute `NULL` for type-conversion mismatches and skip malformed JSON lines |
