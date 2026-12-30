@@ -119,6 +119,7 @@ pub struct Lake {
     /// Whether the statement is one whose query is prepared twice, and what its readers of CSV and JSON files found the first time.
     priv twice: bool = false,
     priv found_once: Vec<ReaderFound> = [],
+    priv found_ext: Vec<(Vec<str>, Vec<scan.PlainFile>)> = [],
     /// Whether to keep what the next query reads, and what the last one did: see [[Lake.alike]].
     priv recalls: bool = false,
     priv recall: Option<Recall> = .None,
@@ -229,7 +230,7 @@ priv fn open_into(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, 
     lake.mentioned = .Some(names.columns.clone())
     queries.push(names.clone())
     let seen: scan.Sighted = sight(queries, known, mut lake, pool)
-    out = open_files(names, [], text, known, seen, mut lake, pool)?
+    out = open_files(names, [], text, known, seen, mut lake, pool, limits.memory)?
     let todo: Vec<Vec<str>> = [n.clone() for n in names.paths if !is_file(n)]
     for full in open_pasts(names.past, [], [], text, known, mut lake, pool, mut out)? { if !todo.contains(full) && !out.any(|t: TableInfo| -> bool { t.path == full }) { todo.push(full.clone()) } }
     open_changes(names.calls, [], [], text, known, mut lake, pool, mut out)?
@@ -249,7 +250,7 @@ priv fn open_into(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, 
         let found: Result<Vec<TableInfo>, Error> = try open_tables(todo, mut lake, pool)
         match found {
             .Ok(ts) => {
-                for t in ts { push_opened_table(t, mut lake, pool, mut out)? }
+                for t in ts { push_opened_table(t, mut lake, pool, mut out, limits.memory)? }
                 todo = []
             }
             .Err(e) => {
@@ -264,7 +265,7 @@ priv fn open_into(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, 
                 let next: Vec<Vec<str>> = [n.clone() for n in todo if !views.any(|v: TableInfo| -> bool { v.path == n })]
                 let ahead: scan.Sighted = sight([names_in(v.view[0].query) for v in views], [], mut lake, pool)
                 for v in views {
-                    for full in open_inside(v, ahead, mut lake, pool, mut out)? { if !next.contains(full) && !out.any(|t: TableInfo| -> bool { t.path == full }) { next.push(full.clone()) } }
+                    for full in open_inside(v, ahead, mut lake, pool, mut out, limits.memory)? { if !next.contains(full) && !out.any(|t: TableInfo| -> bool { t.path == full }) { next.push(full.clone()) } }
                 }
                 todo = move next
             }
@@ -281,18 +282,19 @@ priv fn open_into(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, 
     }
     if counted { count_tables(mut out) }
     add_virtuals(mut out, asked)
+    charge_pending_tables(out, 0, limits.memory)?
     check_opened_access(lake, out)?
 }
 
 /// Opens the files that view `v` reads, and returns the whole names of its tables.
-priv fn open_inside(v: TableInfo, seen: scan.Sighted, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) -> Vec<Vec<str>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn open_inside(v: TableInfo, seen: scan.Sighted, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>, mem_limit: u64 = std.u64.MAX) -> Vec<Vec<str>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let inner: Names = names_in(v.view[0].query)
     if lake.mentioned is .Some(had) {
         let all: Vec<str> = had.clone()
         all.append_cloned(inner.columns)
         lake.mentioned = .Some(move all)
     }
-    for f in move open_files(inner, v.path, "", [], seen, mut lake, pool)? {
+    for f in move open_files(inner, v.path, "", [], seen, mut lake, pool, mem_limit)? {
         // Rows are numbered only where a query asks for it, so the later one may have more.
         let at: Option<u64> = .None
         for i in 0..out.len() { if out[i].path == f.path { at = .Some(i) } }
@@ -468,13 +470,13 @@ priv fn check_stopped(pool: objstore.Pool) fails { Error } { if pool.stopped() {
 priv fn stopped_or(e: Error, pool: objstore.Pool) -> Error { if pool.stopped() { .Scan { error: .Cancelled } } else { e.clone() } }
 
 /// Plans `q`, which was read from `text`. TIMETZ and TIME_NS are given out as text unless whoever reads the answer knows `clocks`.
-priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions = scan.ScanOptions {}, clocks: bool = false, limits: Limits = Limits {}) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions = scan.ScanOptions {}, clocks: bool = false, limits: Limits = Limits {}, resolve: bool = true) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     pool.heed()
     defer pool.unheed()
-    plan_query(q, text, known, mut lake, pool, opt, clocks, limits) catch { e => fail stopped_or(e, pool) }
+    plan_query(q, text, known, mut lake, pool, opt, clocks, limits, resolve) catch { e => fail stopped_or(e, pool) }
 }
 
-priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions, clocks: bool, limits: Limits) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions, clocks: bool, limits: Limits, resolve: bool) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     check_stopped(pool)?
     let names: Names = names_in(q)
     let tables: Vec<TableInfo> = open_noted(names, text, known, mut lake, pool, limits)?
@@ -483,10 +485,10 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, mut lake, pool, opt)?
     let regclasses: Option<str> = maybe_regclasses(query_uses_regclass(q, tables, known, lake), mut lake, pool)?
     let now: i64 = lake.now()
-    if has_pending_symlinks(tables) {
+    if resolve && has_pending(tables) {
         let probe: Statement = bind_with_tables(q, mut tables, known, pivots, now, exec.Luck.seeded(0), clocks, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire) catch { e => fail located(text, e) }
         let opt_probe: Statement = optimize(probe, opt)
-        let _ = resolve_symlinks(opt_probe, mut tables, lake, pool, limits)?
+        let _ = resolve_pending(opt_probe, mut tables, mut lake, pool, limits)?
     }
     let luck: exec.Luck = lake.lucky()
     let s: Statement = bind_with_tables(q, mut tables, known, pivots, now, luck, clocks, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire) catch { e => fail located(text, e) }
@@ -510,7 +512,7 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     let p = Prepared { statement: optimize(s, opt), tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys) }
     pool.trace.end(better)
     check_stopped(pool)?
-    lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) }
+    if resolve { lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) } }
     p
 }
 
@@ -864,7 +866,7 @@ priv fn new_runner(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSt
 /// still to be sorted by `order`.
 priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, outlet: Option<view exec.Outlet>, mut order: Option<Order>) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     for t in r.tables {
-        if t.symlink.len() > 0 { fail wrong("internal error: symlink manifest table ${path_text(t.path)} was not resolved before execution") }
+        if t.pending.len() > 0 { fail wrong("internal error: pending table ${path_text(t.path)} was not resolved before execution") }
     }
     // A query used as a value only reads values and shared queries bound before it.
     let every: Vec<u64> = [i for i in 0..r.shared.len()]

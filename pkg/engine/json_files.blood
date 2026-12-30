@@ -53,7 +53,7 @@ priv struct JsonOptions {
 
 priv const JSON_OPTIONS: str = "filename, hive_partitioning, hive_types, hive_types_autocast, union_by_name, allow_empty, ignore_errors, format, array, compression, maximum_object_size, columns, auto_detect, sample_size, maximum_sample_files, records, dateformat, timestampformat, geojson, maximum_depth, field_appearance_threshold, map_inference_threshold, convert_strings_to_integers, case_insensitive_keys and schema"
 
-priv fn open_json_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, path: Vec<str>, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown, kept: sql.Kept = sql.Kept {})
+priv fn open_json_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, path: Vec<str>, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown, kept: sql.Kept = sql.Kept {}, mem_limit: u64 = std.u64.MAX)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
@@ -62,7 +62,7 @@ priv fn open_json_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec
     for (key, e) in named { if key == "schema" { given = given_schema(mut b, e, at)? } else { o.set(mut b, key, e, name, at, kept)? } }
     let patterns: Vec<str> = allowed_patterns(ld, paths_of(mut b, args[0], name, at)?)?
     if given.len() > 0 { return open_given_json(path, patterns, given, o, name, at, pool, mut out, ld)? }
-    let _ = open_json(path, patterns, o, pool, mut out, ld)?
+    let _ = open_json(path, patterns, o, pool, mut out, ld, true, mem_limit)?
 }
 
 priv fn set_json_option(mut o: JsonOptions, mut b: Binder, key: str, e: sql.Expr, name: str, at: u64) fails { exec.Error } { o.set(mut b, key, e, name, at)? }
@@ -372,27 +372,45 @@ priv fn json_field(mut fields: Vec<tabular.Field>, i: u64, key: Option<str>, ins
 }
 
 /// Adds the table that `patterns` name to `out`, as `path`. The one that the scan reads goes before it.
-priv fn open_json(path: Vec<str>, patterns: Vec<str>, given: JsonOptions, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown) -> (Vec<scan.PlainFile>, Vec<JsonColumn>)
+priv fn open_json(path: Vec<str>, patterns: Vec<str>, given: JsonOptions, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown, defer_sniff: bool = false, mem_limit: u64 = std.u64.MAX) -> (Vec<scan.PlainFile>, Vec<JsonColumn>)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".json", given.files.allow_empty, pool) catch { e => fail file_error(e) }
-    check_plain_files_exec(ld, files)?
-    let columns: Vec<JsonColumn> = open_json_files(path, std.text.join(patterns, ", "), files, given, pool, mut out, .None)?
+    let (files, lazy) = find_files_maybe_lazy(patterns, ".json", given.files.allow_empty, pool, ld, defer_sniff && (given.columns.len() > 0 || given.objects))?
+    let columns: Vec<JsonColumn> = open_json_files(path, std.text.join(patterns, ", "), files, given, pool, mut out, .None, .None, defer_sniff, mem_limit, move lazy)?
     (files, columns)
 }
 
 /// Opens already-resolved JSON `files` as a table at `path`, optionally supplying partition constants directly.
-priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, given: JsonOptions, pool: objstore.Pool, mut out: Vec<TableInfo>, move given_hive: Option<Vec<Constant>> = .None) -> Vec<JsonColumn>
+/// When `defer_sniff` is true and columns are known (`columns` given or `objects`), defers layout/sample reads
+/// until after predicate pushdown so excluded files are never opened.
+priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, given: JsonOptions, pool: objstore.Pool, mut out: Vec<TableInfo>, move given_hive: Option<Vec<Constant>> = .None, move precomputed_more: Option<Vec<Constant>> = .None, defer_sniff: bool = false, mem_limit: u64 = std.u64.MAX, move lazy: Vec<bool> = []) -> Vec<JsonColumn>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let o: JsonOptions = given.clone()
-    settle_geo(mut o, files)
     let look: bool = o.look && o.columns.len() == 0 && !o.objects
     if !look && !o.objects && o.columns.len() == 0 { fail wrong("with auto_detect = false, read_json needs its columns in the option columns") }
     if o.columns.len() > 1 {
         if o.records == .No { fail wrong("read_json can only have one column with records = false") }
         o.records = .Yes
     }
+    if defer_sniff && (o.columns.len() > 0 || o.objects) && files.len() > 0 {
+        let col_specs: Vec<(str, str)> = if o.objects { [("json", "VARCHAR")] } else { o.columns.clone() }
+        let more: Vec<Constant> = if move precomputed_more is .Some(m) {
+            move m
+        } else {
+            file_constants(files, |n: str| -> bool { col_specs.any(|c: (str, str)| -> bool { std.text.eq_ignore_ascii_case(c.0, n) }) }, o.files, move given_hive)?
+        }
+        let stub_more: Vec<Constant> = [Constant { name: c.name.clone(), typ: c.typ, hidden: c.hidden, values: [], label: c.label.clone() } for c in more]
+        let pending = JsonPending {
+            outer_path: path.clone(), place: place.clone(), files: files.clone(), lazy: move lazy, o: given.clone(),
+            more: move more,
+        }
+        let (inner, outer) = build_file_stub(path, place, col_specs, stub_more, .AdminOnly { what: "reading JSON files" }, .Json(move pending))?
+        out.push(move inner)
+        out.push(move outer)
+        return []
+    }
+    settle_geo(mut o, files)
     o.guess.own_dates = o.date.len() > 0
     // The columns that a query names may be in the features' properties, or not.
     if o.guess.geo && o.columns.len() > 0 && o.records == .Yes { o.records = .Auto }
@@ -402,12 +420,12 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
     // The columns of files that are matched by name may be in any of them.
     let most: u64 = if o.files.by_name { std.u64.MAX } else { o.most_files }
     let deep: bool = look || !o.objects && o.records == .Auto
-    let l: Looked = if deep || o.layout == .Auto { look_into(files, most, o, deep, pool)? } else { Looked {} }
+    let l: Looked = if files.len() > 0 && (deep || o.layout == .Auto) { look_into(files, most, o, deep, pool)? } else { Looked {} }
     let columns: Vec<JsonColumn> = []
-    let records: bool = o.records == .Yes
+    let records: bool = o.records == .Yes || files.len() == 0 && o.records != .No && !o.objects
     let features: bool = false
     let members: Vec<str> = []
-    if deep {
+    if deep && files.len() > 0 {
         let t: Guess = type_of_sample(l.shape, 0, o.guess)?
         features = o.guess.geo && o.records == .Auto && is_feature(t)
         if o.records == .Auto { records = t.name == "STRUCT" || o.columns.len() > 1 }
@@ -430,7 +448,11 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
     // Keys with a zero byte in them can't be told apart in a list of names.
     if known.any(|k: str| -> bool { k.contains("\0") }) { known = [] }
     let form = scan.JsonForm { layout: o.layout, lax: o.lax, any_case: o.guess.any_case, records: records, geo: o.guess.geo, known: known, width: if l.rows > 0 { l.bytes / l.rows + 1 } else { 200 } }
-    let more: Vec<Constant> = file_constants(files, |n: str| -> bool { columns.any(|c: JsonColumn| -> bool { std.text.eq_ignore_ascii_case(c.name, n) }) }, o.files, move given_hive)?
+    let more: Vec<Constant> = if move precomputed_more is .Some(m) {
+        move m
+    } else {
+        file_constants(files, |n: str| -> bool { columns.any(|c: JsonColumn| -> bool { std.text.eq_ignore_ascii_case(c.name, n) }) }, o.files, move given_hive)?
+    }
     let fields: Vec<tabular.Field> = []
     let items: Vec<sql.SelectItem> = []
     for i in 0..columns.len() {

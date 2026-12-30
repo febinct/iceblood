@@ -129,16 +129,16 @@ priv fn apply_csv_external_options(mut o: CsvOptions, mut b: Binder, fmt: str, o
 priv fn refuse_external(o: ledger.Open, name: Vec<str>) fails { Error } { if o.table.external is .Some(_) { fail said("external table ${name[name.len() - 1]} is read-only") } }
 
 /// Adds `t` to `out`, expanding external file tables through [[open_external_table]].
-priv fn push_opened_table(t: TableInfo, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn push_opened_table(t: TableInfo, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>, mem_limit: u64 = std.u64.MAX) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if t.table.external is .Some(ext) {
         // Whoever can write to a catalog could otherwise have any file read here.
         if in_catalog(t.path, lake) { fail .Unsupported { what: "external file tables in an Iceberg catalog" } }
-        open_external_table(t.path, t.table, ext, mut lake, pool, mut out)?
+        open_external_table(t.path, t.table, ext, mut lake, pool, mut out, mem_limit)?
     } else { out.push(t.clone()) }
 }
 
-/// Discovers files for an external table location according to its format, deduplicated and sorted by path.
-priv fn find_external_files(patterns: Vec<str>, format: str, pool: objstore.Pool) -> Vec<str> needs { std.sys.Fs, objstore.Host } fails { Error } {
+/// Discovers files for an external table location according to its format, checked against lockdown, deduplicated and sorted by path.
+priv fn find_external_files(patterns: Vec<str>, format: str, pool: objstore.Pool, ld: Lockdown) -> Vec<scan.PlainFile> needs { std.sys.Fs, objstore.Host } fails { Error } {
     let endings: Vec<str> = match format {
         "csv" => [".csv"],
         "tsv" => [".tsv"],
@@ -147,15 +147,16 @@ priv fn find_external_files(patterns: Vec<str>, format: str, pool: objstore.Pool
         _ => [""],
     }
     let seen: Set<str> = Set.new()
-    let paths: Vec<str> = []
+    let files: Vec<scan.PlainFile> = []
     for ending in endings {
         let found: Vec<scan.PlainFile> = scan.find_files(patterns, ending, true, pool) catch { e => fail located("", file_error(e)) }
-        for f in found {
-            if seen.insert(f.name.clone()) { paths.push(f.name.clone()) }
+        for f in move found {
+            if seen.insert(f.name.clone()) { files.push(move f) }
         }
     }
-    paths.sort()
-    paths
+    check_plain_files_exec(ld, files) catch { e => fail located("", e) }
+    files.sort_by { (a: scan.PlainFile, b: scan.PlainFile) -> Ordering => a.name.cmp(b.name) }
+    files
 }
 
 /// The keys of the `key=value` directories of `files`, if all have the same ones.
@@ -169,7 +170,7 @@ priv fn keys_of_all(files: Vec<str>) -> Vec<str> {
 }
 
 /// Opens the external file table `table` (`ext`) at `path`, adding its backing scan and projection to `out`.
-priv fn open_external_table(path: Vec<str>, table: tabular.Table, ext: tabular.External, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn open_external_table(path: Vec<str>, table: tabular.Table, ext: tabular.External, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>, mem_limit: u64 = std.u64.MAX) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if out.any(|x: TableInfo| -> bool { x.path == path }) { return }
     if ext.input_format.len() > 0 {
         let kind: str = external_input_format(ext.input_format)?
@@ -181,9 +182,18 @@ priv fn open_external_table(path: Vec<str>, table: tabular.Table, ext: tabular.E
     let patterns: Vec<str> = allowed_patterns(lake.lockdown, [ext.location.clone()]) catch { e => fail located("", e) }
     let top: Vec<tabular.Field> = [f.clone() for f in table.fields if !f.inside && !f.hidden]
     let part_ids: Vec<i32> = if table.specs.len() > 0 { [pf.source_id for pf in table.specs[0].fields] } else { [] }
-    let files: Vec<str> = find_external_files(patterns, ext.format, pool)?
+    let cached: Option<Vec<scan.PlainFile>> = .None
+    for (p, fs) in lake.found_ext { if p == path { cached = .Some(fs.clone()); break } }
+    let files: Vec<scan.PlainFile> = match move cached {
+        .Some(fs) => move fs,
+        .None => {
+            let found: Vec<scan.PlainFile> = find_external_files(patterns, ext.format, pool, lake.lockdown)?
+            if lake.twice { lake.found_ext.push((path.clone(), found.clone())) }
+            move found
+        }
+    }
     // The files needn't have such a column, declared as a partition or not.
-    let keys: Vec<str> = keys_of_all(files)
+    let keys: Vec<str> = keys_of_all([f.name.clone() for f in files])
     let told: Vec<i32> = [f.id for f in top if !part_ids.contains(f.id) && keys.contains(f.name) && type_called(field_type_text(f)) is .Some(_)]
     if part_ids.len() + told.len() < top.len() { part_ids.append_copy(told) }
     let data_cols: Vec<(str, str)> = []
@@ -217,12 +227,12 @@ priv fn open_external_table(path: Vec<str>, table: tabular.Table, ext: tabular.E
         "csv" | "tsv" => {
             let o = CsvOptions { files: move fopt, columns: move data_cols }
             apply_csv_external_options(mut o, mut b, ext.format, ext.options) catch { e => fail located("", e) }
-            open_csv(inner, files, o, pool, mut out, lake.lockdown) catch { e => fail located("", e) }
+            open_csv_files(inner, ext.location, files, o, pool, mut out, .None, true, mem_limit) catch { e => fail located("", e) }
         }
         "json" | "ndjson" => {
             let o = JsonOptions { files: move fopt, columns: move data_cols, layout: if ext.format == "ndjson" { .Lines } else { .Auto } }
             for (k, v) in ext.options { set_json_option(mut o, mut b, k, .Text { value: v.clone() }, "CREATE TABLE", 0) catch { e => fail located("", e) } }
-            let _ = open_json(inner, files, o, pool, mut out, lake.lockdown) catch { e => fail located("", e) }
+            let _ = open_json_files(inner, ext.location, files, o, pool, mut out, .None, .None, true, mem_limit) catch { e => fail located("", e) }
         }
         "parquet" => {
             for (k, v) in ext.options { set_file_option(mut fopt, mut b, k, .Text { value: v.clone() }, "CREATE TABLE", 0) catch { e => fail located("", e) } }
@@ -235,6 +245,7 @@ priv fn open_external_table(path: Vec<str>, table: tabular.Table, ext: tabular.E
     out.push(TableInfo { path: path.clone(), table: table.clone(), instead: [move projected], origin: origin_for_path(path, lake) })
     let table_origin: TableOrigin = origin_for_path(path, lake)
     for i in start..out.len() { out[i].origin = table_origin.clone() }
+    charge_pending_tables(out, start, mem_limit)?
 }
 
 /// Empty result with the exact declared columns and types when no files exist at `location` yet.

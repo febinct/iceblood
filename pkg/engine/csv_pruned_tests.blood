@@ -1,0 +1,317 @@
+/// Tests for pre-sniff file pruning of CSV/JSON readers and external tables.
+namespace engine
+
+priv fn run_ok(sql: str, mut lake: Lake, pool: objstore.Pool, lim: Limits) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    match (try execute(sql, [], mut lake, pool, lim)) {
+        .Ok(x) => move x,
+        .Err(e) => { assert "$sql => $e" == ""; fail e }
+    }
+}
+
+priv fn pruned_rows(sql: str, mut lake: Lake, pool: objstore.Pool, lim: Limits) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let a: Answer = run_ok(sql, mut lake, pool, lim)?
+    let out: Vec<str> = [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()]
+    a.close()
+    out
+}
+
+priv fn pruned_error(sql: str, mut lake: Lake, pool: objstore.Pool, lim: Limits) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    match (try execute(sql, [], mut lake, pool, lim)) {
+        .Ok(a) => { a.close(); "" }
+        .Err(e) => "$e",
+    }
+}
+
+test "issue 1863 literal queries and JSON equivalents skip damaged excluded files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = objstore.slashed(new_dir())
+        std.sys.Fs.make_dir_all("$d/data/dt=1")?
+        std.sys.Fs.make_dir_all("$d/data/dt=2")?
+        std.sys.Fs.make_dir_all("$d/data/dt=3")?
+        std.sys.Fs.write("$d/data/dt=1/part.csv", b"1,10\n")?
+        // Damaged non-UTF8 bytes in excluded partition and compressed excluded file.
+        std.sys.Fs.write("$d/data/dt=2/part.csv", b"\xff\n")?
+        std.sys.Fs.write("$d/data/dt=3/part.csv.gz", b"\xff\x00not_gzip")?
+
+        std.sys.Fs.make_dir_all("$d/jdata/dt=1")?
+        std.sys.Fs.make_dir_all("$d/jdata/dt=2")?
+        std.sys.Fs.make_dir_all("$d/jdata/dt=3")?
+        std.sys.Fs.write("$d/jdata/dt=1/part.ndjson", b"{\"id\": 1, \"v\": 10}\n")?
+        std.sys.Fs.write("$d/jdata/dt=2/part.ndjson", b"\xff{not valid json\n")?
+        std.sys.Fs.write("$d/jdata/dt=3/part.json.gz", b"\xff\x00not_gzip")?
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let lake: Lake = Lake.start(Start { folder: "", bare: true })?
+        defer lake.close()
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
+        let a0: Answer = execute("ATTACH ':memory:' AS lab", [], mut lake, pool, lim)?
+        a0.close()
+        assert set_up("USE lab", mut lake)?
+
+        // Issue #1863 query 1: external CSV table partitioned by dt.
+        let ac: Answer = execute("CREATE TABLE t (id BIGINT, v BIGINT, dt VARCHAR) PARTITIONED BY (dt) WITH (format='csv', location='$d/data')", [], mut lake, pool, lim)?
+        ac.close()
+        let a1: Answer = execute("SELECT * FROM t WHERE dt='1'", [], mut lake, pool, lim)?
+        let r1: Vec<str> = [std.text.join([a1.show(r, c) for c in 0..a1.names.len()], "|") for r in 0..a1.rows()]
+        assert r1 == ["1|10|1"]
+        let s1: Vec<(str, scan.ScanStats)> = a1.scans()
+        assert s1.len() == 1 && s1[0].1.files == 1 && s1[0].1.files_pruned == 1
+        a1.close()
+
+        // Issue #1863 query 2: read_csv list with columns and filename predicate (including damaged .csv.gz).
+        let q2: str = "SELECT id, filename FROM read_csv(['$d/data/dt=1/part.csv','$d/data/dt=2/part.csv','$d/data/dt=3/part.csv.gz'], header=false, columns={'id':'BIGINT','v':'BIGINT'}, filename=true) WHERE filename='$d/data/dt=1/part.csv'"
+        let a2: Answer = execute(q2, [], mut lake, pool, lim)?
+        let r2: Vec<str> = [std.text.join([a2.show(r, c) for c in 0..a2.names.len()], "|") for r in 0..a2.rows()]
+        assert r2 == ["1|$d/data/dt=1/part.csv"]
+        let s2: Vec<(str, scan.ScanStats)> = a2.scans()
+        assert s2.len() == 1 && s2[0].1.files == 1 && s2[0].1.files_pruned == 2
+        a2.close()
+
+        // Selecting the damaged file fails with the exact same error text whether or not dt=1 is also listed.
+        let err_pruned: str = pruned_error("SELECT * FROM read_csv(['$d/data/dt=1/part.csv','$d/data/dt=2/part.csv'], header=false, columns={'id':'BIGINT','v':'BIGINT'}, filename=true) WHERE filename='$d/data/dt=2/part.csv'", mut lake, pool, lim)
+        let err_solo: str = pruned_error("SELECT * FROM read_csv(['$d/data/dt=2/part.csv'], header=false, columns={'id':'BIGINT','v':'BIGINT'}, filename=true) WHERE filename='$d/data/dt=2/part.csv'", mut lake, pool, lim)
+        assert err_pruned.len() > 0 && err_pruned == err_solo
+
+        // JSON equivalents: external table, read_json, read_ndjson, read_json_objects, read_ndjson_objects.
+        let ajc: Answer = execute("CREATE TABLE tj (id BIGINT, v BIGINT, dt VARCHAR) PARTITIONED BY (dt) WITH (format='ndjson', location='$d/jdata')", [], mut lake, pool, lim)?
+        ajc.close()
+        let aj1: Answer = execute("SELECT * FROM tj WHERE dt='1'", [], mut lake, pool, lim)?
+        let rj1: Vec<str> = [std.text.join([aj1.show(r, c) for c in 0..aj1.names.len()], "|") for r in 0..aj1.rows()]
+        assert rj1 == ["1|10|1"]
+        assert aj1.scans().len() == 1 && aj1.scans()[0].1.files == 1 && aj1.scans()[0].1.files_pruned == 1
+        aj1.close()
+
+        assert pruned_rows("SELECT id, v FROM read_json(['$d/jdata/dt=1/part.ndjson','$d/jdata/dt=2/part.ndjson','$d/jdata/dt=3/part.json.gz'], columns={'id':'BIGINT','v':'BIGINT'}, filename=true) WHERE filename='$d/jdata/dt=1/part.ndjson'", mut lake, pool, lim)? == ["1|10"]
+        assert pruned_rows("SELECT id, v FROM read_ndjson(['$d/jdata/dt=1/part.ndjson','$d/jdata/dt=2/part.ndjson'], columns={'id':'BIGINT','v':'BIGINT'}, filename=true) WHERE filename='$d/jdata/dt=1/part.ndjson'", mut lake, pool, lim)? == ["1|10"]
+        assert pruned_rows("SELECT json->>'$.id' FROM read_json_objects(['$d/jdata/dt=1/part.ndjson','$d/jdata/dt=2/part.ndjson'], filename=true) WHERE filename='$d/jdata/dt=1/part.ndjson'", mut lake, pool, lim)? == ["1"]
+        assert pruned_rows("SELECT json->>'$.v' FROM read_ndjson_objects(['$d/jdata/dt=1/part.ndjson','$d/jdata/dt=2/part.ndjson'], filename=true) WHERE filename='$d/jdata/dt=1/part.ndjson'", mut lake, pool, lim)? == ["10"]
+
+        // Zero files left returns 0 rows with declared columns and types, without error.
+        let az_csv: Answer = execute("SELECT * FROM t WHERE dt='99'", [], mut lake, pool, lim)?
+        assert az_csv.rows() == 0 && az_csv.names == ["id", "v", "dt"] && az_csv.said == ["BIGINT", "BIGINT", "VARCHAR"]
+        az_csv.close()
+        let az_rc: Answer = execute("SELECT id, v, filename FROM read_csv(['$d/data/dt=1/part.csv','$d/data/dt=2/part.csv'], header=false, columns={'id':'BIGINT','v':'BIGINT'}, filename=true) WHERE filename='none'", [], mut lake, pool, lim)?
+        assert az_rc.rows() == 0 && az_rc.names == ["id", "v", "filename"] && az_rc.said == ["BIGINT", "BIGINT", "VARCHAR"]
+        az_rc.close()
+        let az_json: Answer = execute("SELECT * FROM tj WHERE dt='99'", [], mut lake, pool, lim)?
+        assert az_json.rows() == 0 && az_json.names == ["id", "v", "dt"] && az_json.said == ["BIGINT", "BIGINT", "VARCHAR"]
+        az_json.close()
+        let az_obj: Answer = execute("SELECT json FROM read_json_objects(['$d/jdata/dt=1/part.ndjson','$d/jdata/dt=2/part.ndjson'], filename=true) WHERE filename='none'", [], mut lake, pool, lim)?
+        assert az_obj.rows() == 0 && az_obj.names == ["json"]
+        az_obj.close()
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "csv without columns keeps sampled files and inferred types unchanged while pruning excluded tail" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = objstore.slashed(new_dir())
+        // 14 Hive partitions: 01..10 are sampled (05 has a DOUBLE 5.5 so column v widens to DOUBLE);
+        // 11, 13, 14 are damaged; 12 is valid and selected.
+        for i in 1..15 {
+            let tag: str = if i < 10 { "0$i" } else { "$i" }
+            std.sys.Fs.make_dir_all("$d/m2/dt=$tag")?
+            let body: Vec<u8> = if i == 5 {
+                b"id,v\n5,5.5\n".to_vec()
+            } else if i is 11 | 13 | 14 {
+                b"\xff\n".to_vec()
+            } else {
+                std.bytes.of_str("id,v\n$i,${i * 10}\n")
+            }
+            std.sys.Fs.write("$d/m2/dt=$tag/part.csv", body)?
+        }
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        defer lake.close()
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
+
+        let a: Answer = execute("SELECT id, v, typeof(v), dt FROM read_csv('$d/m2/dt=*/part.csv', hive_partitioning=true, hive_types={'dt':'VARCHAR'}) WHERE dt = '12'", [], mut lake, pool, lim)?
+        let rows: Vec<str> = [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()]
+        assert rows == ["12|120.0|DOUBLE|12"]
+        assert a.scans().len() == 1 && a.scans()[0].1.files == 1 && a.scans()[0].1.files_pruned == 13
+        a.close()
+
+        // Selecting a sampled partition (dt='01') still skips all damaged tail files and keeps DOUBLE from dt='05'.
+        let a2: Answer = execute("SELECT id, v, typeof(v), dt FROM read_csv('$d/m2/dt=*/part.csv', hive_partitioning=true, hive_types={'dt':'VARCHAR'}) WHERE dt = '01'", [], mut lake, pool, lim)?
+        let rows2: Vec<str> = [std.text.join([a2.show(r, c) for c in 0..a2.names.len()], "|") for r in 0..a2.rows()]
+        assert rows2 == ["1|10.0|DOUBLE|01"]
+        a2.close()
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "excluded leading files never change dialect or rows of selected files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = objstore.slashed(new_dir())
+        // Excluded leading files use wildly different dialects (delimiters, quotes, line endings, headers)
+        // vs selected files. Each selected file must give identical rows with or without the excluded files.
+        let excluded: Vec<(str, Vec<u8>)> = [
+            ("e_comma", b"a,b\n99,\"ex,1\"\n".to_vec()),
+            ("e_semi", b"a;b\r\n98;'ex;2'\r\n".to_vec()),
+            ("e_pipe", b"97|ex3\n".to_vec()),
+            ("e_tab", b"a\tb\r\n96\tex4\r\n".to_vec()),
+        ]
+        let cases: Vec<(str, Vec<u8>, bool, str)> = [
+            ("s_comma_hdr", b"id,name\n1,\"hello, world\"\n2,\"plain\"\n".to_vec(), true, "1|hello, world;2|plain"),
+            ("s_semi_squote_crlf", b"id;name\r\n3;'semi;val'\r\n4;'other'\r\n".to_vec(), true, "3|semi;val;4|other"),
+            ("s_pipe_nohdr_lf", b"5|pipe_a\n6|pipe_b\n".to_vec(), false, "5|pipe_a;6|pipe_b"),
+            ("s_tab_nohdr_crlf", b"7\ttab_a\r\n8\ttab_b\r\n".to_vec(), false, "7|tab_a;8|tab_b"),
+        ]
+        for (name, body) in excluded {
+            std.sys.Fs.make_dir_all("$d/dial/k=$name")?
+            std.sys.Fs.write("$d/dial/k=$name/p.csv", body)?
+        }
+        for (name, body, _, _) in cases {
+            std.sys.Fs.make_dir_all("$d/dial/k=$name")?
+            std.sys.Fs.write("$d/dial/k=$name/p.csv", body)?
+        }
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        defer lake.close()
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
+
+        for (name, _, has_hdr, want) in cases {
+            let hdr: str = if has_hdr { "true" } else { "false" }
+            let solo: Vec<str> = pruned_rows("SELECT id, name FROM read_csv('$d/dial/k=$name/p.csv', header=$hdr, columns={'id':'BIGINT','name':'VARCHAR'}) ORDER BY id", mut lake, pool, lim)?
+            let with_excl: Vec<str> = pruned_rows("SELECT id, name FROM read_csv('$d/dial/k=*/p.csv', header=$hdr, columns={'id':'BIGINT','name':'VARCHAR'}, hive_partitioning=true) WHERE k = '$name' ORDER BY id", mut lake, pool, lim)?
+            assert std.text.join(solo, ";") == want
+            assert with_excl == solo
+        }
+
+        // Also test auto-detected header + delimiter without specifying header/delim/quote/new_line.
+        let solo_auto: Vec<str> = pruned_rows("SELECT id, name FROM read_csv('$d/dial/k=s_semi_squote_crlf/p.csv', columns={'id':'BIGINT','name':'VARCHAR'}) ORDER BY id", mut lake, pool, lim)?
+        let with_auto: Vec<str> = pruned_rows("SELECT id, name FROM read_csv('$d/dial/k=*/p.csv', columns={'id':'BIGINT','name':'VARCHAR'}, hive_partitioning=true) WHERE k = 's_semi_squote_crlf' ORDER BY id", mut lake, pool, lim)?
+        assert solo_auto == ["3|semi;val", "4|other"] && with_auto == solo_auto
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "filters, query shapes, DML, views, prepared statements, rejects, file_index, and memory limit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = objstore.slashed(new_dir())
+        std.sys.Fs.make_dir_all("$d/part/dt=2026-01-01")?
+        std.sys.Fs.make_dir_all("$d/part/dt=2026-01-02")?
+        std.sys.Fs.make_dir_all("$d/part/dt=2026-01-03")?
+        std.sys.Fs.make_dir_all("$d/part/dt=__HIVE_DEFAULT_PARTITION__")?
+        std.sys.Fs.write("$d/part/dt=2026-01-01/part.csv", b"1,10\n2,20\n")?
+        // Damaged file in dt=2026-01-02!
+        std.sys.Fs.write("$d/part/dt=2026-01-02/part.csv", b"\xff\n")?
+        std.sys.Fs.write("$d/part/dt=2026-01-03/part.csv", b"3,30\n4,40\n")?
+        std.sys.Fs.write("$d/part/dt=__HIVE_DEFAULT_PARTITION__/part.csv", b"5,50\n")?
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let lake: Lake = Lake.start(Start { folder: "", bare: true })?
+        defer lake.close()
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
+        let a0: Answer = execute("ATTACH ':memory:' AS lab", [], mut lake, pool, lim)?
+        a0.close()
+        assert set_up("USE lab", mut lake)?
+
+        let ac: Answer = execute("CREATE TABLE ext (id BIGINT, v BIGINT, dt VARCHAR) PARTITIONED BY (dt) WITH (format='csv', location='$d/part')", [], mut lake, pool, lim)?
+        ac.close()
+
+        let acd: Answer = execute("CREATE TABLE ext_d (id BIGINT, v BIGINT, dt DATE) PARTITIONED BY (dt) WITH (format='csv', location='$d/part')", [], mut lake, pool, lim)?
+        acd.close()
+
+        // Filters: IN, OR, LIKE, casts of partition values, NULL partitions, constant subquery, count(*).
+        assert pruned_rows("SELECT id, dt FROM ext WHERE dt IN ('2026-01-01', '2026-01-03') ORDER BY id", mut lake, pool, lim)? == ["1|2026-01-01", "2|2026-01-01", "3|2026-01-03", "4|2026-01-03"]
+        assert pruned_rows("SELECT id FROM ext WHERE dt = '2026-01-01' OR dt = '2026-01-03' ORDER BY id", mut lake, pool, lim)? == ["1", "2", "3", "4"]
+        assert pruned_rows("SELECT id FROM ext WHERE dt LIKE '2026-01-03%' ORDER BY id", mut lake, pool, lim)? == ["3", "4"]
+        assert pruned_rows("SELECT id FROM ext_d WHERE CAST(dt AS TIMESTAMP) = TIMESTAMP '2026-01-01 00:00:00' ORDER BY id", mut lake, pool, lim)? == ["1", "2"]
+        assert pruned_rows("SELECT id FROM ext_d WHERE dt >= DATE '2026-01-03' ORDER BY id", mut lake, pool, lim)? == ["3", "4"]
+        assert pruned_rows("SELECT id, dt FROM ext WHERE dt IS NULL ORDER BY id", mut lake, pool, lim)? == ["5|NULL"]
+        assert pruned_rows("SELECT id FROM ext WHERE dt IS NOT NULL AND dt <> '2026-01-02' ORDER BY id", mut lake, pool, lim)? == ["1", "2", "3", "4"]
+        assert pruned_rows("SELECT id FROM ext WHERE dt = (SELECT '2026-01-03') ORDER BY id", mut lake, pool, lim)? == ["3", "4"]
+        assert pruned_rows("SELECT count(*) FROM ext WHERE dt = '2026-01-01'", mut lake, pool, lim)? == ["2"]
+
+        // Prepared statement re-executed with different parameter values (never touching damaged dt=2026-01-02).
+        let ap: Answer = execute("PREPARE q_dt AS SELECT id FROM ext WHERE dt = $1 ORDER BY id", [], mut lake, pool, lim)?
+        ap.close()
+        assert pruned_rows("EXECUTE q_dt('2026-01-01')", mut lake, pool, lim)? == ["1", "2"]
+        assert pruned_rows("EXECUTE q_dt('2026-01-03')", mut lake, pool, lim)? == ["3", "4"]
+        assert pruned_rows("EXECUTE q_dt('2026-01-99')", mut lake, pool, lim)? == []
+
+        // Joins (self-join with distinct filters), UNION ALL, CTE, subquery, permanent & temp views.
+        assert pruned_rows("SELECT a.id, b.id FROM ext a JOIN ext b ON a.id + 2 = b.id WHERE a.dt = '2026-01-01' AND b.dt = '2026-01-03' ORDER BY a.id", mut lake, pool, lim)? == ["1|3", "2|4"]
+        assert pruned_rows("SELECT id FROM ext WHERE dt = '2026-01-01' UNION ALL SELECT id FROM ext WHERE dt = '2026-01-03' ORDER BY id", mut lake, pool, lim)? == ["1", "2", "3", "4"]
+        assert pruned_rows("WITH c AS (SELECT * FROM ext) SELECT id FROM c WHERE dt = '2026-01-01' ORDER BY id", mut lake, pool, lim)? == ["1", "2"]
+        assert pruned_rows("SELECT v FROM ext WHERE dt = '2026-01-03' AND id IN (SELECT id + 2 FROM ext WHERE dt = '2026-01-01') ORDER BY v", mut lake, pool, lim)? == ["30", "40"]
+        let av1: Answer = execute("CREATE VIEW v_ext AS SELECT * FROM ext", [], mut lake, pool, lim)?
+        av1.close()
+        let av2: Answer = execute("CREATE TEMP VIEW tv_ext AS SELECT * FROM ext", [], mut lake, pool, lim)?
+        av2.close()
+        assert pruned_rows("SELECT id FROM v_ext WHERE dt = '2026-01-01' ORDER BY id", mut lake, pool, lim)? == ["1", "2"]
+        assert pruned_rows("SELECT id FROM tv_ext WHERE dt = '2026-01-03' ORDER BY id", mut lake, pool, lim)? == ["3", "4"]
+
+        // EXPLAIN, EXPLAIN ANALYZE, DESCRIBE do not touch damaged excluded files.
+        let ae1: Answer = execute("EXPLAIN SELECT * FROM ext WHERE dt = '2026-01-01'", [], mut lake, pool, lim)?
+        assert ae1.rows() > 0
+        ae1.close()
+        let ae2: Answer = execute("EXPLAIN ANALYZE SELECT * FROM ext WHERE dt = '2026-01-01'", [], mut lake, pool, lim)?
+        assert ae2.rows() > 0
+        ae2.close()
+        let ad1: Answer = execute("DESCRIBE ext", [], mut lake, pool, lim)?
+        assert ad1.rows() == 3
+        ad1.close()
+        let ad2: Answer = execute("DESCRIBE SELECT id, v FROM ext WHERE dt = '2026-01-01'", [], mut lake, pool, lim)?
+        assert ad2.rows() == 2
+        ad2.close()
+
+        // DML sources: CTAS, INSERT, UPDATE ... FROM, DELETE ... USING, MERGE ... USING.
+        let actas: Answer = execute("CREATE TABLE dst AS SELECT id, v FROM ext WHERE dt = '2026-01-01'", [], mut lake, pool, lim)?
+        actas.close()
+        assert pruned_rows("SELECT id, v FROM dst ORDER BY id", mut lake, pool, lim)? == ["1|10", "2|20"]
+
+        let ains: Answer = execute("INSERT INTO dst SELECT id, v FROM ext WHERE dt = '2026-01-03'", [], mut lake, pool, lim)?
+        ains.close()
+        assert pruned_rows("SELECT id, v FROM dst ORDER BY id", mut lake, pool, lim)? == ["1|10", "2|20", "3|30", "4|40"]
+
+        let aupd: Answer = execute("UPDATE dst SET v = dst.v + e.v FROM ext e WHERE dst.id = e.id AND e.dt = '2026-01-01'", [], mut lake, pool, lim)?
+        aupd.close()
+        assert pruned_rows("SELECT id, v FROM dst ORDER BY id", mut lake, pool, lim)? == ["1|20", "2|40", "3|30", "4|40"]
+
+        let adel: Answer = execute("DELETE FROM dst USING ext e WHERE dst.id = e.id AND e.dt = '2026-01-03'", [], mut lake, pool, lim)?
+        adel.close()
+        assert pruned_rows("SELECT id, v FROM dst ORDER BY id", mut lake, pool, lim)? == ["1|20", "2|40"]
+
+        let amrg: Answer = execute("MERGE INTO dst USING (SELECT id, v FROM ext WHERE dt = '2026-01-03') s ON dst.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)", [], mut lake, pool, lim)?
+        amrg.close()
+        assert pruned_rows("SELECT id, v FROM dst ORDER BY id", mut lake, pool, lim)? == ["1|20", "2|40", "3|30", "4|40"]
+
+        // file_index preserved accurately when earlier files (including damaged ones) are excluded, plus duplicate paths.
+        let flist: str = "['$d/part/dt=2026-01-02/part.csv','$d/part/dt=2026-01-01/part.csv','$d/part/dt=2026-01-03/part.csv','$d/part/dt=2026-01-01/part.csv']"
+        assert pruned_rows("SELECT id, file_index FROM read_csv($flist, header=false, columns={'id':'BIGINT','v':'BIGINT'}) WHERE file_index = 2 ORDER BY id", mut lake, pool, lim)? == ["3|2", "4|2"]
+        assert pruned_rows("SELECT id, file_index FROM read_csv($flist, header=false, columns={'id':'BIGINT','v':'BIGINT'}, filename=true) WHERE filename = '$d/part/dt=2026-01-01/part.csv' ORDER BY file_index, id", mut lake, pool, lim)? == ["1|1", "2|1", "1|3", "2|3"]
+
+        // ignore_errors, store_rejects, union_by_name, allow_empty.
+        std.sys.Fs.make_dir_all("$d/rej/k=good")?
+        std.sys.Fs.make_dir_all("$d/rej/k=bad")?
+        std.sys.Fs.write("$d/rej/k=good/part.csv", b"1,10\nbad_int,20\n2,30\n")?
+        std.sys.Fs.write("$d/rej/k=bad/part.csv", b"\xff\n")?
+        assert pruned_rows("SELECT id, v FROM read_csv('$d/rej/k=*/part.csv', header=false, columns={'id':'BIGINT','v':'BIGINT'}, hive_partitioning=true, ignore_errors=true) WHERE k = 'good' ORDER BY id", mut lake, pool, lim)? == ["1|10", "2|30"]
+        assert pruned_rows("SELECT id, v FROM read_csv('$d/rej/k=*/part.csv', header=false, columns={'id':'BIGINT','v':'BIGINT'}, hive_partitioning=true, store_rejects=true) WHERE k = 'good' ORDER BY id", mut lake, pool, lim)? == ["1|10", "2|30"]
+        assert pruned_rows("SELECT count(*) FROM reject_errors", mut lake, pool, lim)? == ["1"]
+        assert pruned_rows("SELECT count(*) FROM reject_scans", mut lake, pool, lim)? == ["1"]
+        assert pruned_rows("SELECT id, v FROM read_csv('$d/rej/k=*/part.csv', header=false, columns={'id':'BIGINT','v':'BIGINT'}, hive_partitioning=true, union_by_name=true, allow_empty=true, ignore_errors=true) WHERE k = 'good' ORDER BY id", mut lake, pool, lim)? == ["1|10", "2|30"]
+        assert pruned_rows("SELECT id, v FROM read_csv('$d/rej/none_*.csv', header=false, columns={'id':'BIGINT','v':'BIGINT'}, allow_empty=true)", mut lake, pool, lim)? == []
+
+        // Tight --memory limit rejects excessive pending file metadata with Error.Memory.
+        let tiny_lim = Limits { scan: scan.ScanOptions { workers: 2 }, memory: 128, dir: std.sys.temp_dir() }
+        let mem_hit: bool = match (try execute("SELECT * FROM ext WHERE dt = '2026-01-01'", [], mut lake, pool, tiny_lim)) {
+            .Err(e) => e is .Memory { .. },
+            .Ok(a) => { a.close(); false }
+        }
+        assert mem_hit
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
