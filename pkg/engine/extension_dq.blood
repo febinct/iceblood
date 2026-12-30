@@ -1,0 +1,89 @@
+/// dqtest's binder describes one status column. Its global initializer
+/// uses a private Connection, so issue the DDL on the session's nested
+/// transaction after binding. No cursor runs while preparing a statement.
+namespace engine
+
+priv fn dq_initializer(f: extension.Function) -> bool {
+    f.extension_name == "dqtest" && f.name == "dq_init" && f.sql_function() && f.dynamic() && !f.aggregate
+        && f.args.len() == 0 && f.positional == 0 && f.optional == 0 && f.flags & (extension.VARIADIC | extension.TABLE_INPUT_MASK) == 0
+}
+
+priv fn bind_dq_scan(mut x: exec.ExtensionScan, f: extension.Function, schema: extension.TableSchema, at: u64) fails { exec.Error } {
+    if !dq_initializer(f) { return }
+    if schema.fields != [extension.Field { name: "status", kind: 4 }] { fail at_error(at, "unsupported dq_init result schema") }
+    x.session_only = true
+    x.name = f.name.clone()
+}
+
+/// dqtest 1.0.3, src/dq_schema.cpp. Keep defaults as expressions so that
+/// each INSERT generates its own UUID and timestamps.
+priv fn dq_ddl() -> Vec<str> {
+    let key = "varchar primary key default gen_random_uuid()::varchar"
+    let tests = std.text.join([
+        "test_id $key", "test_name varchar not null", "table_name varchar not null", "column_name varchar",
+        "test_type varchar not null", "test_params varchar", "severity varchar not null default 'error'",
+        "error_if varchar", "warn_if varchar", "tags varchar[]", "enabled boolean default true", "description varchar",
+        "created_at timestamp default now()", "updated_at timestamp default now()",
+    ], ", ")
+    let results = std.text.join([
+        "result_id $key", "test_id varchar not null", "execution_id varchar not null", "status varchar not null",
+        "rows_failed integer", "rows_total integer", "failed_sample varchar", "compiled_sql varchar",
+        "error_message varchar", "execution_time_ms integer", "executed_at timestamp default now()",
+    ], ", ")
+    let ddl: Vec<str> = ["create table if not exists dq_tests ($tests)", "create table if not exists dq_test_results ($results)"]
+    for (table, column) in [("dq_test_results", "test_id"), ("dq_test_results", "execution_id"), ("dq_tests", "table_name"), ("dq_tests", "enabled")] {
+        ddl.push("create index if not exists idx_${table}_$column on $table ($column)")
+    }
+    move ddl
+}
+
+/// The package stops at the first failed command and reports its error as
+/// data. Preserve earlier commands, still subject to rollback by the caller.
+priv fn dq_status(key: u64, pool: objstore.Pool) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (old, limits, _) = nested_snapshot(key)?
+    if old.nested_pins != key || nested_session_read_only(old) || old.reads_only(old.database()) { fail .ReadOnly }
+    if limits.trial > 0 { fail .Trial }
+    // Nested lookup indexes require session storage. A bare session gets
+    // that database on its first CREATE TABLE, through nested_database.
+    if old.root.len() + old.rest.len() + old.chosen.len() > 0 && !session_database_table(old, ["dq_tests"]) {
+        return "ERROR: dq_init requires a session database"
+    }
+    limits.whole = true
+    for ddl in dq_ddl() {
+        let answer = write_nested(ddl, [(0, ddl.clone())], key, pool, limits, []) catch { e => {
+            if is_uncatchable(e, pool) { fail e }
+            return "ERROR: ${reason(e)}"
+        } }
+        answer.close()
+    }
+    "SUCCESS: DQ tables initialized"
+}
+
+/// Only a direct scan may initialize the database. Keep the operators
+/// above it, even when projection pruning left no columns to materialize.
+priv fn dq_rows(p: Plan, fs: Vec<extension.Function>, key: u64, pool: objstore.Pool) -> Option<Plan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    match p {
+        .Project { input, .. } | .Aggregate { input, .. } | .Filter { input, .. } | .Sort { input, .. } | .Window { input, .. } => {
+            let .Some(child) = dq_rows(input, fs, key, pool)? else { return .None }
+            .Some(p.over([move child]))
+        }
+        .Extension(x) if x.session_only && x.name == "dq_init" => {
+            if !fs.any(|f: extension.Function| -> bool { x.address == f.address && dq_initializer(f) }) {
+                fail said("dq_init requires the owning extension")
+            }
+            let status = dq_status(key, pool)?
+            .Some(.Rows { ids: p.outputs(), rows: [[exec.Ex.text(status) for _ in x.columns]] })
+        }
+        _ => .None,
+    }
+}
+
+priv fn execute_dq(q: sql.Query, mut s: Statement, lake: Lake, key: u64, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let .Select { select } = q.body else { return }
+    if select.from.len() != 1 || !(select.from[0] is .Function { name, .. } && same_name(name, "dq_init")) { return }
+    if dq_rows(s.plan, lake.extensions, key, pool)? is .Some(plan) { s.plan = move plan }
+}
