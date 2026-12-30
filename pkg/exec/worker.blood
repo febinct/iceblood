@@ -287,6 +287,10 @@ pub struct Worker {
     /// Whether batches with many matches go to other workers, and those that will, see [[Parcel]].
     priv sharing: bool = false,
     priv aside: Vec<Parcel> = [],
+    priv aside_bytes: u64 = 0,
+    priv aside_cap: u64 = 0,
+    /// When unpacking an element range of a single long list row, the span to emit at the spread.
+    priv spread_slice: Option<SpreadSpan> = .None,
     priv others: Vec<Worker>,
     /// The worker of the pieces that aren't written, see [[Beside]]. At most one.
     priv inner: Vec<Worker> = [],
@@ -628,7 +632,7 @@ pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
             }
             .Spread(k) => {
                 w.turn = .None
-                w.spread(cx, halt, b, names, x, k, n, p.ins.len(), mid)
+                w.spread(cx, halt, b, names, x, i - 1, k, n, p.ins.len(), mid)
                 if w.ticks.len() > 0 { w.tick_from(p, x.end) }
                 return 0
             }
@@ -2954,18 +2958,25 @@ priv fn Worker.run_batch(mut s: Worker, shared: Work, b: scan.Batch, names: [par
     s.reported_fed = 0
     s.spread_rows = 0
     s.recounted = b.screened && shared.cx.progs[s.branch].rerun
-    s.sharing = shared.yard.has_room()
-    if shared.outlet is .Some(o) { if o.lines_up(shared.cx.progs[s.branch]) {
-        s.in_run = true
-        // Another worker doesn't know where its rows belong.
-        s.sharing = false
-        if s.fed == 0 { s.from = place_of_batch(s.branch, b) }
-        s.left = b.left
-    } }
+    s.aside_cap = shared.yard.room()
+    s.aside_bytes = 0
+    s.sharing = s.aside_cap > 0
+    if shared.outlet is .Some(o) {
+        if o.lines_up(shared.cx.progs[s.branch]) {
+            s.in_run = true
+            // Another worker doesn't know where its rows belong.
+            s.sharing = false
+            if s.fed == 0 { s.from = place_of_batch(s.branch, b) }
+            s.left = b.left
+        } else if shared.cx.progs[s.branch].sink is .Collect && shared.cx.progs[s.branch].order.len() == 0 {
+            s.sharing = false
+        }
+    }
     if shared.cx.progs[s.branch].needs_mid_batch(shared.cx.disk.memory, shared.outlet is .Some(_)) {
         let mid = MidBatch {
             tight: shared.tight, sets: .Some(shared.sets), outlet: shared.outlet, goal: .Some(shared.goals[shared.goal(s.branch)]), spill: shared.spill, maps: maps,
             shared_limit: shared.shared_limit, start_evicts: shared.start_evicts, shared_held: shared.shared_held, shared_evicts: shared.shared_evicts,
+            yard: .Some(shared.yard), crew: .Some(shared.crew),
         }
         let _ = s.exec(shared.cx, shared.halt, b, names, if done { again.len() } else { 0 }, shared.cx.progs[s.branch].ins.len(), n, maps, .Some(mid))
     } else {
@@ -2992,7 +3003,10 @@ priv fn Worker.run_batch(mut s: Worker, shared: Work, b: scan.Batch, names: [par
         s.relieve(shared.cx, tight, maps, shared.shared_page_room())
     }
     if s.ticks.len() > 0 { s.tick(s.ticks.len() - 1, 0) }
-    if s.aside.len() > 0 { shared.yard.store(std.mem.replace<Vec<Parcel>>(mut s.aside, [])) }
+    if s.aside.len() > 0 {
+        shared.yard.store(std.mem.replace<Vec<Parcel>>(mut s.aside, []))
+        s.aside_bytes = 0
+    }
 }
 
 priv fn Worker.run_screen(mut s: Worker, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>, maps: Option<[std.ReadMap]>) {

@@ -1,7 +1,7 @@
 """What a caller without rights learns of tables under access rules: python3 same_without_rights.py ICEBLOOD [SEED SHARE [ONLY]]
 
 One server has tables, sequences, indexes, triggers and comments that the caller has no right on, another lacks them. Both
-have to give the caller the same rows, schemas and errors, for about 2,200 reads, changes and listings over HTTP, /v1/schema,
+have to give the caller the same rows, schemas and errors, which name no such table that the statement doesn't, for about 2,200 reads, changes and listings over HTTP, /v1/schema,
 PostgreSQL's protocol and Flight SQL, the listings of HTTP, ADBC and MCP. A second server like the first tells what differs by itself. SHARE is
 the percentage of statements to run, chosen by SEED; ONLY keeps those that contain a text. Needs pyarrow, psycopg2 and
 adbc-driver-flightsql."""
@@ -82,7 +82,7 @@ def plain():
             if r.random()*100<SHARE: yield q.replace('{x}',x).replace('{l}',x.split('.')[-1].strip('"'))
 A1,A2,N=World('a1',1),World('a2',1),World('b',0)
 try:
-    state=A1.http('POST','/v1/query',b"select count(*), sum(salary) from hr.payroll",tok='root'); bad=n=noise=0; ok={}; SECRETS=['90000','120000','topsecret','secretbody','471108151','471208152','idx_pay','trg_h','150000']
+    state=A1.http('POST','/v1/query',b"select count(*), sum(salary) from hr.payroll",tok='root'); bad=n=noise=0; ok={}; NAMES=['payroll','hid','v_pay','hidseq']; SECRETS=['90000','120000','topsecret','secretbody','471108151','471208152','idx_pay','trg_h','150000']
     for how in ('http','schema','pg','flight'):
         f={'http':lambda w,q:w.http('POST','/v1/query',q.encode()),'schema':lambda w,q:w.http('POST','/v1/schema',q.encode()),'pg':lambda w,q:w.pgq(q),'flight':lambda w,q:w.flq(q)}[how]; seen=set()
         for q in stmts():
@@ -92,6 +92,8 @@ try:
             for w,r in (('A',a),('B',b)):
                 for z in SECRETS:
                     if z in str(r) and z not in q: print('SECRET',how,w,z,q,str(r)[:300]); bad+=1
+            for z in NAMES:
+                if re.search(rf'\b{z}\b',str(a)) and z not in q.lower(): print('NAME',how,z,q,str(a)[:300]); bad+=1
             if ma!=mb:
                 if mask(c)!=ma: noise+=1; print('NOISE',how,q[:120]) if noise<30 else 0; continue
                 bad+=1; k=(q.split(' ')[0],ma[:60])

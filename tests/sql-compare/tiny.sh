@@ -90,7 +90,7 @@ sed -i 's/^\(priv const [MP][A-Z]*_IDS: f64 = \)[0-9.e]*$/\11.0/' pkg/engine/id_
 sed -i 's/^\(priv const LEAST_JOINED: f64 = \).*/\1100.0/' pkg/engine/id_joins.blood
 sed -i 's/^\(priv const ODD_SLOTS: u64 = \).*/\1128/; s/^\(priv const ODD_WORDS: u64 = \).*/\11024/' pkg/parquet/text_words.blood
 sed -i 's/^\(priv const MANY_LEFT: u64 = \).*/\164/' pkg/exec/given_back.blood
-sed -i 's/^\(priv const PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const PARCEL_MATCHES: u64 = \).*/\12/' pkg/exec/parcels.blood
+sed -i 's/^\(priv const PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const PARCEL_MATCHES: u64 = \).*/\12/; s/^\(priv const SPREAD_PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const MIN_SPREAD_SHARE: u64 = \).*/\132/; s/^\(priv const MAX_STREAM_CHUNK_BYTES: u64 = \).*/\14096/' pkg/exec/parcels.blood
 sed -i 's/^\(priv const LEAST_TWOS: u64 = \).*/\116/' pkg/exec/twos.blood
 sed -i 's/^\(priv const MANY_SETS[A-Z_]*: f64 = \).*/\11.0/' pkg/engine/pairs_first.blood
 sed -i 's/^\(priv const MANY_EARLY: f64 = \).*/\164.0/; s/^\(priv const FEW_LATE: f64 = \).*/\18.0/' pkg/engine/early.blood

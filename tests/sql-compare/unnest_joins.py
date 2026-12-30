@@ -2,6 +2,7 @@
 # read the list itself, and one list of 100,000, where a table that keeps the list beside each element takes minutes (SLOW).
 # Usage: unnest_joins.py BIN SEED COUNT
 import sys,random,duckdb,subprocess,csv,io,tempfile
+csv.field_size_limit(10**9)
 B,seed,n=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); r=random.Random(seed); C=r.choice; bad=ref=skipped=0
 with tempfile.TemporaryDirectory(prefix='unnest-joins-') as d:
     c=duckdb.connect(config={'threads':2,'memory_limit':'2GB','temp_directory':d})
@@ -21,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix='unnest-joins-') as d:
         gb=' group by q' if ' q,' in o else ''
         q=C([f"select {o} from {u} a {C(['right','left','full','inner'])} join {J} j on {on}{gb}"]*3+[f"select {o} from {J} j {C(['left','right','full'])} join {u} a on {on}{gb}"]*2+[f"select count(*), sum(j) from {J} j where {key} {C(['','not '])}in (select v from {u} a)",f"select count(*), sum(j) from {J} j where {C(['','not '])}exists (select 1 from {u} a where {on})",f"select count(*), sum(id) from {u} a where {C(['','not '])}exists (select 1 from {J} j where {on})",f"select count(*), sum(j.j) from {J} j left join {u} a on {on} left join {u} b on b.v=j.{key} and b.id=a.id"])
         try: w=sorted(str([None if x is None else str(x) for x in t]) for t in c.execute(q).fetchall())
-        except duckdb.OutOfMemoryException: skipped+=1; continue
+        except (duckdb.OutOfMemoryException, duckdb.IOException): skipped+=1; continue
         except duckdb.Error: w=None
         try: p=subprocess.run([B,'--no-init','--workers',str(C([1,4])),q],capture_output=True,text=True,timeout=40)
         except subprocess.TimeoutExpired: print('SLOW',q); bad+=1; continue
