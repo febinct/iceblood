@@ -12,6 +12,7 @@ python3 tests/conformance/metadata_files.py ./iceblood
 python3 tests/conformance/vectors.py ./iceblood
 python3 tests/conformance/crafted.py ./iceblood
 python3 tests/conformance/names.py ./iceblood
+python3 tests/conformance/stored_types.py ./iceblood
 python3 tests/conformance/versions.py ./iceblood-old ./iceblood
 python3 tests/conformance/constrained.py ./iceblood
 python3 tests/conformance/writes.py ./iceblood
@@ -31,6 +32,7 @@ python3 tests/conformance/evolved.py ./iceblood
 | `vectors.py` | Their deletion vectors, put in the place of the one of a table, whole and damaged |
 | `crafted.py` | Tables that the specification allows and no writer at hand makes: partition columns promoted, unknown transforms, position deletes with rows, projection of missing columns, files in another order than they claim, false counts, sizes, formats, offsets and summaries, ids that name nothing, equality deletes on reals, equality deletes of a spec with only void fields, truncation at the least number, bounds of geometries |
 | `names.py` | How columns are found in files: by field ID, by name mapping, or by name. 200 random tables with names that are easily confused (`a.b` beside a struct `a` with a field `b`), whose files lose their IDs and get other names, orders and columns; then renames, drops and adds with more rows. DuckDB has the same rows. Arguments: first seed, number of tables |
+| `stored_types.py` | Data files that store a column as another type than the table has: 24 stored types under 18 table types, as a column and in a struct. iceblood has DuckDB's value or an error, never another value. Groups, lists, repeated field IDs and numbers out of range are errors, by field ID and by name mapping |
 | `constrained.py` | Four tables with keys and checks declared by ADD CONSTRAINT, ADD PRIMARY KEY and CREATE UNIQUE INDEX in a REST catalog: read by all engines after each step, across the snapshots that declare something, and changed, compacted, rolled back and expired by Spark and Trino. |
 | `versions.py` | Two versions of iceblood on the same tables and views: each reads and changes what the other made, 15 kinds of them. What the older version lacks is printed, not judged. |
 | `writes.py` | 29 tables that iceblood writes: types, partition transforms, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, compaction, evolution, tags, branches and upgrades. After each statement Spark, Trino, PyIceberg, DuckDB and iceblood read the table, and `spec.py` checks its files |

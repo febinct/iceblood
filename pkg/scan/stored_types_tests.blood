@@ -1,0 +1,70 @@
+/// Files whose columns aren't of the table's types.
+namespace scan
+
+priv fn stored_table(typ: tabular.Type, id: i32 = 1) -> tabular.Table {
+    source_table("table", [tabular.Field { id: id, name: "x", typ: typ, required: false, initial: .Null }], [], [])
+}
+
+/// Whether a scan of the only column of `t` takes a file with this schema.
+priv fn takes_file(t: tabular.Table, schema: Vec<parquet.SchemaElement>, by_name: bool = false) -> bool fails { ScanError, parquet.Error } {
+    let f: view tabular.Field = t.fields[0]
+    let c = Column { name: f.name.clone(), field_id: f.id, kind: kind_of(f.typ), unit: unit_of(f.typ), scale: if f.typ is .Decimal { scale, .. } { scale } else { 0 } }
+    let spec = bind(ScanSpec { columns: [move c], ranges: [] }, t)?
+    let df = DataFile { url: "data.parquet", size: 1, by_name: by_name }
+    let m = parquet.make_metadata(schema)?
+    (try check_kinds(m, df, layout_for(m, df, spec), spec)) is .Ok(_)
+}
+
+priv fn file_of(leaf: parquet.SchemaElement) -> Vec<parquet.SchemaElement> { [parquet.schema_group("root", .Required, 1, .None), parquet.SchemaElement { name: "x", field_id: .Some(1), ..leaf.clone() }] }
+
+test "a stored type is read only as a type that gives the same values" {
+    let long = parquet.schema_leaf("x", .Optional, .Int64, .None, .None)
+    let int = parquet.schema_leaf("x", .Optional, .Int32, .None, .None)
+    let date = parquet.SchemaElement { logical: .Date, ..int.clone() }
+    let time = parquet.SchemaElement { logical: .Time, unit: .Micros, ..long.clone() }
+    let stamp = parquet.SchemaElement { logical: .Timestamp { utc: false }, annotation: 8, unit: .Micros, ..long.clone() }
+    let money = parquet.SchemaElement { unit: .Digits(2), ..decimal_of(.Int64, 18, 2) }
+    let whole = parquet.SchemaElement { unit: .Digits(0), ..decimal_of(.Int64, 18, 0) }
+    let tall = parquet.SchemaElement { is_unsigned: true, ..int.clone() }
+    let text = parquet.SchemaElement { logical: .Text, ..parquet.schema_leaf("x", .Optional, .ByteArray, .None, .None) }
+    let bytes = parquet.schema_leaf("x", .Optional, .ByteArray, .None, .None)
+    let uuid = parquet.SchemaElement { logical: .Uuid, ..parquet.schema_leaf("x", .Optional, .FixedLenByteArray, .None, .None) }
+    let dec: tabular.Type = .Decimal { precision: 18, scale: 2 }
+    let cases: Vec<(parquet.SchemaElement, Vec<tabular.Type>, Vec<tabular.Type>)> = [
+        (move long, [.Long, .Int, .Bool, dec], [.Date, .Time, .Timestamp, .TimestampTz, .TimestampNs, .Text]),
+        (move int, [.Int, .Long, .Double], [.Date, .Time, .Timestamp]),
+        (move tall, [.Long, .Decimal { precision: 18, scale: 0 }], [.Double, .Float, dec, .Date]),
+        (move date, [.Date, .Timestamp], [.Int, .Long, .Bool, .Time, dec]),
+        (move time, [.Time], [.Int, .Long, .Date, .Timestamp, dec]),
+        (move stamp, [.Timestamp, .TimestampTz, .TimestampNs], [.Int, .Long, .Date, .Time, dec]),
+        (move money, [dec, .Bool], [.Int, .Long, .Date, .Timestamp, .Text]),
+        (move whole, [.Long, .Decimal { precision: 18, scale: 0 }], [.Date, .Timestamp]),
+        (move text, [.Text, .Json, .Binary], [.Uuid, .Long]),
+        (move bytes, [.Text, .Binary], [.Uuid]),
+        (move uuid, [.Uuid, .Binary], [.Text, .Long, dec]),
+    ]
+    for (leaf, good, bad) in cases {
+        for t in good { assert takes_file(stored_table(t), file_of(leaf))? }
+        for t in bad { assert !takes_file(stored_table(t), file_of(leaf))? }
+    }
+}
+
+test "a list or a struct under the id or the name of a single value isn't a missing column" {
+    let root = parquet.schema_group("root", .Required, 1, .None)
+    for id in [Option<i32>.None, .Some(1)] {
+        let group: Vec<parquet.SchemaElement> = [root.clone(), parquet.schema_group("x", .Optional, 1, id), parquet.schema_leaf("y", .Optional, .Int64, .None, if id is .Some(_) { .Some(2) } else { .None })]
+        assert !takes_file(stored_table(.Long), group)?
+        assert !takes_file(stored_table(.Long), [root.clone(), parquet.schema_leaf("x", .Repeated, .Int64, .None, id)])?
+    }
+    // Another column's group is none of its business.
+    assert takes_file(stored_table(.Long), [root.clone(), parquet.schema_group("x", .Optional, 1, .Some(7)), parquet.schema_leaf("x", .Optional, .Int64, .None, .Some(8))])?
+}
+
+test "two leaves with one field id are an error, and the first of one name is taken" {
+    let leaf = parquet.schema_leaf("x", .Optional, .Int64, .None, .Some(1))
+    let two: Vec<parquet.SchemaElement> = [parquet.schema_group("root", .Required, 2, .None), leaf.clone(), leaf.clone()]
+    assert !takes_file(stored_table(.Long), two)?
+    assert takes_file(stored_table(.Long), two, true)?
+    // An id that no column has can be there as often as it likes.
+    assert takes_file(stored_table(.Long, 3), two)?
+}

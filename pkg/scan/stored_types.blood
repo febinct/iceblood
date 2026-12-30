@@ -1,0 +1,104 @@
+/// Whether what a Parquet file stores is what the table's metadata says. Matching by field id or name only finds a column: numbers, dates,
+/// times and decimals share their physical types, and the decoder goes by those.
+namespace scan
+
+/// Whether decoding `e` as a column of type `want` gives the values that were written. Not only what Iceberg lets a writer store, but
+/// everything that reads right: whole numbers of another width, bytes for text, and timestamps with or without a zone.
+priv fn decodes_as(e: parquet.SchemaElement, want: tabular.Type) -> bool {
+    if e.logical == .Null { return true }
+    let has: tabular.Type = plain_type(e, false)
+    // The decoder restores the magnitude of a number without a sign, and can't rescale or convert it as well.
+    match want {
+        .Bool => has is .Bool | .Int | .Long | .Decimal,
+        .Int | .Long => if has is .Decimal { scale, .. } { scale == 0 } else { has is .Bool | .Int | .Long },
+        .Float | .Double => has is .Float | .Double | .Int | .Long | .Decimal && !e.is_unsigned,
+        .Decimal { scale, .. } => has is .Decimal | .Int | .Long && (!e.is_unsigned || scale == 0) || has == .Bool && scale == 0,
+        .Date => has == .Date,
+        .Time | .TimeTz | .TimeNs => has is .Time | .TimeTz | .TimeNs,
+        .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => has is .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Date,
+        .Text | .Json => has is .Text | .Json | .Binary,
+        .Uuid => has == .Uuid || has == .Binary && e.type_length == .Some(16),
+        .Binary => has is .Binary | .Text | .Json | .Uuid | .Geometry | .Geography,
+        _ => true,
+    }
+}
+
+/// What is wrong with reading leaf `e` as a column of type `want`, if anything is.
+pub fn misread(e: parquet.SchemaElement, want: tabular.Type) -> Option<str> {
+    if decodes_as(e, want) { .None } else { .Some("is ${type_name(plain_type(e, false))} where the table has ${type_name(want)}") }
+}
+
+/// The least and the greatest number of type `want`, as they are stored, if leaf `e` can hold others.
+priv fn narrower(e: parquet.SchemaElement, want: tabular.Type) -> Option<(i64, i64)> {
+    match (want, plain_type(e, false)) {
+        (.Int, .Long | .Decimal) => limits_of("INTEGER"),
+        (.Decimal { precision: b, scale: y }, .Decimal { precision: a, scale: x }) if a > b && x == y && b <= parquet.MOST_DIGITS => {
+            let past: i64 = 1
+            for _ in 0..b { past *= 10 }
+            .Some((1 - past, past - 1))
+        }
+        _ => .None,
+    }
+}
+
+/// Whether column `want` is looked at here. Those of plain files are held against the first file, and exact names have rules of their own.
+priv fn is_declared(want: Column) -> bool { want.of is .None && want.physical.len() == 0 && want.nested.len() == 0 && want.field_id > tabular.PLAIN_ID && want.physical_type != .Other }
+
+/// The first column that decoding leaf `cols[c]` would give other values than were written, and which ones have a type that is narrower
+/// than their leaf's. It follows from the schema, so files with the same one share it.
+priv fn check_stored(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec, cols: Vec<Option<u64>>, nests: [Nest], mut narrow: Vec<(u64, (i64, i64))>) -> Option<(u64, str)> {
+    // The schemas of other formats are made up here, and don't say all of this.
+    if df.format != .Parquet || !spec.columns.any(is_declared) { return .None }
+    let leaves: Vec<u64> = [i for i in 0..meta.schema.len() if meta.schema[i].phys_type is .Some(_)]
+    for c in 0..cols.len() {
+        let want: view Column = spec.columns[c]
+        let .Some(k) = cols[c] else { continue }
+        if !is_declared(want) || is_borrowed(nests, spec, c) { continue }
+        let e: view parquet.SchemaElement = meta.schema[leaves[k]]
+        if misread(e, want.physical_type) is .Some(why) { return .Some((c, why.clone())) }
+        if narrower(e, want.physical_type) is .Some(ends) { narrow.push((c, ends)) }
+    }
+    .None
+}
+
+/// Fails where the statistics of `meta` prove that a column has numbers which its type in the table doesn't have. Without statistics they pass.
+priv fn check_narrow(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec) fails { ScanError } {
+    for (c, (least, most)) in l.narrow {
+        let .Some(k) = l.cols[c] else { continue }
+        let want: view Column = spec.columns[c]
+        for g in meta.row_groups {
+            let .Some(cm) = g.columns[k].meta_data else { continue }
+            let (lo, hi) = int_bounds(cm, meta.leaves[k], want)
+            if (lo, hi) == (std.i64.MIN, std.i64.MAX) || lo >= least && hi <= most { continue }
+            fail .Column { name: want.name.clone(), why: "has numbers outside ${type_name(want.physical_type)} in ${objstore.shown_url(df.url)}" }
+        }
+    }
+}
+
+/// An element that the columns of a link can't be read from, though it goes by their id or name.
+priv struct Odd {
+    priv link: u64,
+    /// Whether it is in a struct, if it was found by its name.
+    priv inside: Option<bool> = .None,
+    /// Whether it is another leaf besides the one that was taken.
+    priv twice: bool = false,
+    priv why: str,
+}
+
+priv fn not_single(e: parquet.SchemaElement, kids: i64) -> str { "is ${if kids > 0 { shape_name(e, 2) } else { "a list" }} where the table has a single value" }
+
+/// The first column that a file has, but not as one single value. Reading it as absent would give nulls or its default.
+priv fn first_odd(odd: Vec<Odd>, links: Vec<(u64, u64)>, spec: ScanSpec, df: DataFile, cols: Vec<Option<u64>>) -> Option<(u64, str)> {
+    for o in odd {
+        let i: u64 = o.link
+        loop {
+            let (c, next) = links[i]
+            let want: view Column = spec.columns[c]
+            let known: bool = c < df.same.len() && df.same[c]
+            if is_declared(want) && !known && (o.twice || cols[c] is .None) && (o.inside is .None || want.inside is .None || o.inside == want.inside) { return .Some((c, o.why.clone())) }
+            if next == i { break }
+            i = next
+        }
+    }
+    .None
+}
