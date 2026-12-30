@@ -40,7 +40,7 @@ priv const CSV_OPTIONS: str = "delim, sep, quote, escape, comment, new_line, hea
 
 priv fn is_csv_reader(name: str) -> bool { name is "read_csv" | "read_csv_auto" | "sniff_csv" }
 
-priv fn open_csv_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, path: Vec<str>, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown)
+priv fn open_csv_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, path: Vec<str>, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown, mem_limit: u64 = std.u64.MAX)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
@@ -69,7 +69,7 @@ priv fn open_csv_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec<
         if name == "sniff_csv" { return show_csv_look(path, patterns, o, std.text.join(said, ", "), pool, mut out, ld)? }
         o.rejects.said = std.text.join(said, ", ")
     }
-    open_csv(path, patterns, o, pool, mut out, ld)?
+    open_csv(path, patterns, o, pool, mut out, ld, true, mem_limit)?
 }
 
 /// The one byte that the text of option `key` is, or 0 if it is empty.
@@ -527,10 +527,10 @@ priv fn look_at_csvs(patterns: Vec<str>, o: CsvOptions, pool: objstore.Pool, ld:
     (files, looks, columns)
 }
 
-/// Looks into already-resolved CSV `files`, deduplicating repeated paths when sniffing.
-priv fn look_at_csv_files(files: Vec<scan.PlainFile>, o: CsvOptions, pool: objstore.Pool) -> (Vec<CsvLook>, Vec<CsvColumn>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+/// Builds the deduplicated file list and index map (`unique[dup_of[i]]` is `files[i]`).
+priv fn dedup_csv_files(files: Vec<scan.PlainFile>) -> (Vec<scan.PlainFile>, Vec<u64>) {
     let unique: Vec<scan.PlainFile> = []
-    let dup_of: Vec<u64> = []
+    let dup_of: Vec<u64> = Vec.with_capacity<u64>(files.len())
     let seen: Map<str, u64> = Map.new()
     for i in 0..files.len() {
         if seen.lookup(files[i].name) is .Some(at) {
@@ -542,6 +542,12 @@ priv fn look_at_csv_files(files: Vec<scan.PlainFile>, o: CsvOptions, pool: objst
             dup_of.push(at)
         }
     }
+    (move unique, move dup_of)
+}
+
+/// Looks into already-resolved CSV `files`, deduplicating repeated paths when sniffing.
+priv fn look_at_csv_files(files: Vec<scan.PlainFile>, o: CsvOptions, pool: objstore.Pool) -> (Vec<CsvLook>, Vec<CsvColumn>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let (unique, dup_of) = dedup_csv_files(files)
     let has_dups: bool = unique.len() < files.len()
     let target: Vec<scan.PlainFile> = if has_dups { move unique } else { files.clone() }
     let (u_looks, columns) = sniff_csv_files(target, files.len() > 1, o, pool)?
@@ -551,7 +557,8 @@ priv fn look_at_csv_files(files: Vec<scan.PlainFile>, o: CsvOptions, pool: objst
     (looks, columns)
 }
 
-priv fn sniff_csv_files(files: Vec<scan.PlainFile>, several: bool, o: CsvOptions, pool: objstore.Pool) -> (Vec<CsvLook>, Vec<CsvColumn>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+/// Builds the [[CsvTold]] configuration for sniffing `o`.
+priv fn csv_told_for(o: CsvOptions) -> CsvTold fails { exec.Error } {
     let told: CsvTold = o.told.clone()
     if o.columns.len() > 0 {
         told.given.columns = .Some(o.columns.len())
@@ -561,11 +568,13 @@ priv fn sniff_csv_files(files: Vec<scan.PlainFile>, several: bool, o: CsvOptions
             told.typed.push(typ.clone())
         }
     } else if !told.look { fail wrong("with auto_detect = false, read_csv needs its columns in the option columns") }
+    told
+}
+
+/// Phase 1 of CSV sniffing: samples `0..left` of `files` to determine dialect and column types.
+priv fn sniff_csv_head(files: Vec<scan.PlainFile>, several: bool, o: CsvOptions, told: CsvTold, pool: objstore.Pool) -> (Vec<CsvLook>, Vec<CsvColumn>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let looks: Vec<CsvLook> = []
-    // First some files with all of the sample, until there are enough rows, and the others only to see that they are
-    // like those.
     let most: u64 = if o.files.by_name { files.len() } else { std.num.min(o.most_files, files.len()) }
-    // With nothing to find out, the first file is as good as several.
     let enough: u64 = if told.look { std.u64.saturating_mul(told.given.chunks, csv.CHUNK) } else { 0 }
     let rows: u64 = 0
     while looks.len() < most && (looks.len() == 0 || rows < enough || o.files.by_name) {
@@ -584,49 +593,111 @@ priv fn sniff_csv_files(files: Vec<scan.PlainFile>, several: bool, o: CsvOptions
     }
     let columns: Vec<CsvColumn> = merged_columns(looks, o.files.by_name, told.given.pad)
     if o.columns.len() == 0 && !o.files.by_name { for x in mut looks { o.adopt(mut x, columns) } }
-    let left: u64 = looks.len()
-    if left < files.len() {
-        // The dialect of the first file is likely that of all.
-        let d: csv.Dialect = looks[0].dialect.clone()
-        let like: CsvTold = told.clone()
-        like.given.delim = .Some(d.delim.clone())
-        like.given.quote = .Some(d.quote)
-        like.given.escape = .Some(d.escape)
-        like.given.comment = .Some(d.comment)
-        // Without auto_detect only a few rows of a file are looked at, too few to notice that its line breaks are others. Each tells its own.
-        if told.look { like.given.newline = .Some(d.newline) }
-        like.given.chunks = 1
-        let more: Vec<Result<CsvLook, scan.ScanError>> = look_into_csvs(files, left, files.len(), o, like, SHORT_CSV, pool)
-        for i in 0..more.len() {
-            let good: bool = false
-            if more[i] is .Ok(l) {
+    (move looks, move columns)
+}
+
+/// Sniffs `files[from..files.len()]` guided by dialect `d`, falling back to full `told` on any mismatch.
+priv fn sniff_csv_guided(files: Vec<scan.PlainFile>, from: u64, several: bool, o: CsvOptions, told: CsvTold, d: csv.Dialect, columns: Vec<CsvColumn>, pool: objstore.Pool, mut looks: Vec<CsvLook>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if from >= files.len() { return }
+    let like: CsvTold = told.clone()
+    like.given.delim = .Some(d.delim.clone())
+    like.given.quote = .Some(d.quote)
+    like.given.escape = .Some(d.escape)
+    like.given.comment = .Some(d.comment)
+    // Without auto_detect only a few rows of a file are looked at, too few to notice that its line breaks are others. Each tells its own.
+    if told.look { like.given.newline = .Some(d.newline) }
+    like.given.chunks = 1
+    let more: Vec<Result<CsvLook, scan.ScanError>> = look_into_csvs(files, from, files.len(), o, like, SHORT_CSV, pool)
+    for i in 0..more.len() {
+        let good: bool = false
+        if more[i] is .Ok(l) {
+            let x: CsvLook = l.clone()
+            o.rename(mut x, several)?
+            if o.columns.len() == 0 { o.adopt(mut x, columns) }
+            good = o.columns.len() > 0 || csv_matches(x, columns)
+            if good { looks.push(move x) }
+        }
+        if good { continue }
+        let all: Vec<Result<CsvLook, scan.ScanError>> = look_into_csvs(files, from + i, from + i + 1, o, told, FIRST_CSV, pool)
+        match all[0] {
+            .Ok(l) => {
                 let x: CsvLook = l.clone()
                 o.rename(mut x, several)?
-                if o.columns.len() == 0 { o.adopt(mut x, columns) }
-                good = o.columns.len() > 0 || csv_matches(x, columns)
-                if good { looks.push(move x) }
+                looks.push(move x)
             }
-            if good { continue }
-            let all: Vec<Result<CsvLook, scan.ScanError>> = look_into_csvs(files, left + i, left + i + 1, o, told, FIRST_CSV, pool)
-            match all[0] {
+            .Err(e) => fail file_error(e),
+        }
+    }
+}
+
+/// Checks that a sniffed file matches the inferred `columns` when `o.columns` wasn't given.
+priv fn check_csv_match(l: CsvLook, file_name: str, columns: Vec<CsvColumn>, o: CsvOptions) fails { exec.Error } {
+    if o.columns.len() > 0 || o.files.by_name || l.bytes == 0 { return }
+    let good: bool = if o.told.given.lax || l.is_bare() { columns.all(|c: CsvColumn| -> bool { csv_place(l, c.name) is .Some(_) }) } else { csv_matches(l, columns) }
+    if !good { fail csv_mismatch(columns, l, file_name) }
+}
+
+priv fn sniff_csv_files(files: Vec<scan.PlainFile>, several: bool, o: CsvOptions, pool: objstore.Pool) -> (Vec<CsvLook>, Vec<CsvColumn>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let told: CsvTold = csv_told_for(o)?
+    let (looks, columns) = sniff_csv_head(files, several, o, told, pool)?
+    let left: u64 = looks.len()
+    if left < files.len() {
+        let guide: csv.Dialect = looks[0].dialect.clone()
+        sniff_csv_guided(files, left, several, o, told, guide, columns, pool, mut looks)?
+    }
+    for i in 0..looks.len() { check_csv_match(looks[i], files[i].name, columns, o)? }
+    (looks, columns)
+}
+
+/// Mode 2 deferred tail sniffing: reuses `sampled_looks` for `unique[0..left]` and sniffs only selected files past `left`.
+/// The first selected file's dialect guides the rest if `files[0]` was excluded.
+priv fn sniff_selected_csv_tail(unique: Vec<scan.PlainFile>, dup_of: Vec<u64>, sampled_looks: Vec<CsvLook>, columns: Vec<CsvColumn>, several: bool, chosen: Option<Vec<u64>>, o: CsvOptions, pool: objstore.Pool) -> Vec<CsvLook> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let sel: Vec<u64> = match chosen {
+        .Some(xs) => xs.clone(),
+        .None => [i for i in 0..dup_of.len()],
+    }
+    if sel.len() == 0 { return [] }
+    let left: u64 = sampled_looks.len()
+    let tail_files: Vec<scan.PlainFile> = []
+    let tail_pos: Map<u64, u64> = Map.new()
+    for idx in sel {
+        let u: u64 = dup_of[idx]
+        if u < left || tail_pos.contains(u) { continue }
+        tail_pos.insert(u, tail_files.len())
+        tail_files.push(unique[u].clone())
+    }
+    let tail_looks: Vec<CsvLook> = []
+    if tail_files.len() > 0 {
+        let told: CsvTold = csv_told_for(o)?
+        let first_u: u64 = dup_of[sel[0]]
+        if first_u < left {
+            sniff_csv_guided(tail_files, 0, several, o, told, sampled_looks[first_u].dialect, columns, pool, mut tail_looks)?
+        } else {
+            // First selected file is past the Phase 1 sample; detect its dialect directly and guide the rest with it.
+            let lead: Vec<Result<CsvLook, scan.ScanError>> = look_into_csvs(tail_files, 0, 1, o, told, FIRST_CSV, pool)
+            match lead[0] {
                 .Ok(l) => {
                     let x: CsvLook = l.clone()
                     o.rename(mut x, several)?
-                    looks.push(move x)
+                    if o.columns.len() == 0 && !o.files.by_name { o.adopt(mut x, columns) }
+                    tail_looks.push(move x)
                 }
                 .Err(e) => fail file_error(e),
             }
+            if tail_files.len() > 1 {
+                let guide: csv.Dialect = tail_looks[0].dialect.clone()
+                sniff_csv_guided(tail_files, 1, several, o, told, guide, columns, pool, mut tail_looks)?
+            }
         }
     }
-    if o.columns.len() == 0 && !o.files.by_name {
-        for i in 0..looks.len() {
-            let l: view CsvLook = looks[i]
-            // With ignore_errors values of other types are left out, but the columns have to be there.
-            let good: bool = if told.given.lax || l.is_bare() { columns.all(|c: CsvColumn| -> bool { csv_place(l, c.name) is .Some(_) }) } else { csv_matches(l, columns) }
-            if !good && l.bytes > 0 { fail csv_mismatch(columns, l, files[i].name) }
-        }
+    let out: Vec<CsvLook> = Vec.with_capacity<CsvLook>(sel.len())
+    for idx in sel {
+        let u: u64 = dup_of[idx]
+        let l: CsvLook = if u < left { sampled_looks[u].clone() } else { tail_looks[tail_pos.lookup(u) ?? 0].clone() }
+        check_csv_match(l, unique[u].name, columns, o)?
+        out.push(move l)
     }
-    (looks, columns)
+    out
 }
 
 /// Settles the types of `columns`, and of the options that name some.
@@ -664,46 +735,119 @@ priv fn CsvOptions.settle_given(o: CsvOptions, mut columns: Vec<CsvColumn>) fail
     for i in 0..o.in_order.len() { columns[i].typ = o.in_order[i].clone() }
 }
 
-/// Adds the table that `patterns` name to `out`, as `path`. The one that the scan reads goes before it.
-priv fn open_csv(path: Vec<str>, patterns: Vec<str>, o: CsvOptions, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown)
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
-{
-    let (files, looks, found) = look_at_csvs(patterns, o, pool, ld)?
-    let columns: Vec<CsvColumn> = found.clone()
-    o.settle(mut columns)?
-    lay_csv(path, std.text.join(patterns, ", "), files, looks, columns, o, false, mut out, .None)?
-    if o.rejects.wanted() {
-        let last: u64 = out.len() - 1
-        out[last].rejects.push(CsvRejects { files: move files, looks: move looks, columns: move columns, o: o.clone() })
-    }
-}
-
-/// Opens already-resolved CSV `files` as a table at `path`, optionally supplying partition constants directly.
-priv fn open_csv_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, o: CsvOptions, pool: objstore.Pool, mut out: Vec<TableInfo>, move given_hive: Option<Vec<Constant>> = .None)
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
-{
-    let (looks, found) = look_at_csv_files(files, o, pool)?
-    let columns: Vec<CsvColumn> = found.clone()
-    o.settle(mut columns)?
-    lay_csv(path, place, files, looks, columns, o, false, mut out, move given_hive)?
-}
-
-/// Adds the table of files that were looked into to `out`, as `path`. With `faults` it has only the rows that something is wrong
-/// with: the number of the file, where the row starts, and for each column whether its value isn't of its type.
-priv fn lay_csv(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, looks: Vec<CsvLook>, columns: Vec<CsvColumn>, o: CsvOptions, faults: bool, mut out: Vec<TableInfo>, move given_hive: Option<Vec<Constant>> = .None) fails { exec.Error } {
-    let lax: bool = o.told.given.lax
+/// Validates `o.never_null` (`force_not_null`) against `columns`.
+priv fn check_force_not_null(o: CsvOptions, columns: Vec<CsvColumn>) -> Vec<u64> fails { exec.Error } {
     let forced: Vec<u64> = []
     for name in o.never_null {
         let hit: bool = false
         for i in 0..columns.len() { if std.text.eq_ignore_ascii_case(columns[i].name, name) { forced.push(i); hit = true } }
         if !hit { fail wrong("the option force_not_null names $name, and there is no such column") }
     }
-    let more: Vec<Constant> = if faults { [Constant { name: CSV_FILE, typ: .Long, hidden: false, values: [.Int(i.to_i64()) for i in 0..files.len()] }] } else { file_constants(files, |n: str| -> bool { columns.any(|c: CsvColumn| -> bool { std.text.eq_ignore_ascii_case(c.name, n) }) }, o.files, move given_hive)? }
+    forced
+}
+
+/// Adds the table that `patterns` name to `out`, as `path`. The one that the scan reads goes before it.
+priv fn open_csv(path: Vec<str>, patterns: Vec<str>, o: CsvOptions, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown, defer_sniff: bool = false, mem_limit: u64 = std.u64.MAX)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let (files, lazy) = find_files_maybe_lazy(patterns, ".csv", o.files.allow_empty, pool, ld, defer_sniff && o.columns.len() > 0)?
+    open_csv_files(path, std.text.join(patterns, ", "), files, o, pool, mut out, .None, defer_sniff, mem_limit, move lazy)?
+}
+
+/// Opens already-resolved CSV `files` as a table at `path`, optionally supplying partition constants directly.
+/// When `defer_sniff` is true and either `o.columns` is known or there are files beyond the Phase 1 sample,
+/// emits a pending stub so partition/`filename` filters prune files before sniffing.
+priv fn open_csv_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, o: CsvOptions, pool: objstore.Pool, mut out: Vec<TableInfo>, move given_hive: Option<Vec<Constant>> = .None, defer_sniff: bool = false, mem_limit: u64 = std.u64.MAX, move lazy: Vec<bool> = [])
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if defer_sniff && o.columns.len() > 0 {
+        let columns: Vec<CsvColumn> = []
+        o.settle(mut columns)?
+        let _ = check_force_not_null(o, columns)?
+        let more: Vec<Constant> = file_constants(files, |n: str| -> bool { columns.any(|c: CsvColumn| -> bool { std.text.eq_ignore_ascii_case(c.name, n) }) }, o.files, move given_hive)?
+        if files.len() == 0 {
+            lay_csv(path, place, [], [], columns, o, false, mut out, .None, .Some(move more))?
+            if o.rejects.wanted() {
+                let last: u64 = out.len() - 1
+                out[last].rejects.push(CsvRejects { files: [], looks: [], columns: move columns, o: o.clone() })
+            }
+            return
+        }
+        let col_specs: Vec<(str, str)> = [(c.name.clone(), c.typ.clone()) for c in columns]
+        let stub_more: Vec<Constant> = [Constant { name: c.name.clone(), typ: c.typ, hidden: c.hidden, values: [], label: c.label.clone() } for c in more]
+        let pending = CsvPending {
+            outer_path: path.clone(), place: place.clone(), files: files.clone(), lazy: move lazy, o: o.clone(),
+            columns: move columns, more: move more,
+        }
+        let (inner, outer) = build_file_stub(path, place, col_specs, stub_more, .AdminOnly { what: "reading CSV files" }, .Csv(move pending))?
+        out.push(move inner)
+        out.push(move outer)
+        return
+    }
+    if defer_sniff && files.len() > 1 {
+        let told: CsvTold = csv_told_for(o)?
+        let (unique, dup_of) = dedup_csv_files(files)
+        let (sampled_looks, found) = sniff_csv_head(unique, files.len() > 1, o, told, pool)?
+        let columns: Vec<CsvColumn> = found.clone()
+        o.settle(mut columns)?
+        let _ = check_force_not_null(o, columns)?
+        if sampled_looks.len() < unique.len() {
+            let more: Vec<Constant> = file_constants(files, |n: str| -> bool { columns.any(|c: CsvColumn| -> bool { std.text.eq_ignore_ascii_case(c.name, n) }) }, o.files, move given_hive)?
+            let col_specs: Vec<(str, str)> = [(c.name.clone(), c.typ.clone()) for c in columns]
+            let stub_more: Vec<Constant> = [Constant { name: c.name.clone(), typ: c.typ, hidden: c.hidden, values: [], label: c.label.clone() } for c in more]
+            let pending = CsvPending {
+                outer_path: path.clone(), place: place.clone(), files: files.clone(), o: o.clone(),
+                columns: move columns, sampled_looks: move sampled_looks, unique: move unique, dup_of: move dup_of,
+                more: move more,
+            }
+            let (inner, outer) = build_file_stub(path, place, col_specs, stub_more, .AdminOnly { what: "reading CSV files" }, .Csv(move pending))?
+            out.push(move inner)
+            out.push(move outer)
+            return
+        }
+        // All unique files were already sampled in Phase 1; finish eagerly without a second bind.
+        for i in 0..sampled_looks.len() { check_csv_match(sampled_looks[i], unique[i].name, columns, o)? }
+        let looks: Vec<CsvLook> = if unique.len() < files.len() {
+            let ls: Vec<CsvLook> = Vec.with_capacity<CsvLook>(files.len())
+            for idx in dup_of { ls.push(sampled_looks[idx].clone()) }
+            move ls
+        } else { move sampled_looks }
+        lay_csv(path, place, files, looks, columns, o, false, mut out, move given_hive)?
+        if o.rejects.wanted() {
+            let last: u64 = out.len() - 1
+            out[last].rejects.push(CsvRejects { files: files.clone(), looks: move looks, columns: move columns, o: o.clone() })
+        }
+        return
+    }
+    let (looks, found) = look_at_csv_files(files, o, pool)?
+    let columns: Vec<CsvColumn> = found.clone()
+    o.settle(mut columns)?
+    lay_csv(path, place, files, looks, columns, o, false, mut out, move given_hive)?
+    if o.rejects.wanted() {
+        let last: u64 = out.len() - 1
+        out[last].rejects.push(CsvRejects { files: files.clone(), looks: move looks, columns: move columns, o: o.clone() })
+    }
+}
+
+/// Adds the table of files that were looked into to `out`, as `path`. With `faults` it has only the rows that something is wrong
+/// with: the number of the file, where the row starts, and for each column whether its value isn't of its type.
+priv fn lay_csv(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, looks: Vec<CsvLook>, columns: Vec<CsvColumn>, o: CsvOptions, faults: bool, mut out: Vec<TableInfo>, move given_hive: Option<Vec<Constant>> = .None, move precomputed_more: Option<Vec<Constant>> = .None, fallback_date: str = "", fallback_time: str = "") fails { exec.Error } {
+    let lax: bool = o.told.given.lax
+    let forced: Vec<u64> = check_force_not_null(o, columns)?
+    let more: Vec<Constant> = if faults {
+        [Constant { name: CSV_FILE, typ: .Long, hidden: false, values: [.Int(i.to_i64()) for i in 0..files.len()] }]
+    } else if move precomputed_more is .Some(m) {
+        move m
+    } else {
+        file_constants(files, |n: str| -> bool { columns.any(|c: CsvColumn| -> bool { std.text.eq_ignore_ascii_case(c.name, n) }) }, o.files, move given_hive)?
+    }
     let (date, time): (str, str) = if looks.len() > 0 { (looks[0].date.clone(), looks[0].time.clone()) } else { ("", "") }
     for l in looks {
         if date.len() == 0 { date = l.date.clone() }
         if time.len() == 0 { time = l.time.clone() }
     }
+    if date.len() == 0 { date = fallback_date.clone() }
+    if time.len() == 0 { time = fallback_time.clone() }
     let fields: Vec<tabular.Field> = []
     let items: Vec<sql.SelectItem> = []
     let wanted: Vec<sql.Expr> = []
@@ -735,7 +879,7 @@ priv fn lay_csv(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, looks: V
         if !faults { items.push(sql.SelectItem { expr: move e, alias: c.name.clone(), text: "" }) }
     }
     constant_items(more, mut fields, mut items)
-    let entries: Vec<tabular.Entry> = []
+    let entries: Vec<tabular.Entry> = Vec.with_capacity<tabular.Entry>(files.len())
     for i in 0..files.len() {
         let l: view CsvLook = looks[i]
         let places: Vec<u64> = if o.columns.len() > 0 { [] } else { [csv_place(l, c.name) ?? std.u64.MAX for c in columns] }
@@ -746,7 +890,9 @@ priv fn lay_csv(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, looks: V
             from: l.from, places: if same { [] } else { move places }, never_null: forced.clone(), date: l.date.clone(), time: l.time.clone(), width: if l.rows > 0 { l.bytes / l.rows + 1 } else { 100 },
         }
         form.rows.kept = faults
-        entries.push(files[i].entry_as(form.name(), [c.values[i].clone() for c in more]))
+        let vals: Vec<tabular.Datum> = Vec.with_capacity<tabular.Datum>(more.len())
+        for c in 0..more.len() { vals.push(std.mem.replace<tabular.Datum>(mut more[c].values[i], .Null)) }
+        entries.push(files[i].entry_as(form.name(), vals))
     }
     let ids: Vec<i32> = [FIRST_CONSTANT - c.to_i32() for c in 0..more.len()]
     let at: Vec<str> = path.clone()
