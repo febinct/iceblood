@@ -1,0 +1,95 @@
+/// erpl_odata binds the public schema, but its initializer opens a private
+/// connection. Read the subscription table in the caller's snapshot instead.
+namespace engine
+
+priv fn odp_listing(f: extension.Function) -> bool {
+    f.extension_name == "erpl_odata" && f.name == "odp_odata_list_subscriptions" && f.sql_function() &&
+        f.dynamic() && !f.aggregate && f.args.len() == 0 && f.keyword_type == 0 &&
+        f.flags & (extension.VARIADIC | extension.TABLE_INPUT_MASK) == 0
+}
+
+priv fn odp_registered(fs: Vec<extension.Function>, name: str) -> bool {
+    same_name(name, "odp_odata_list_subscriptions") && fs.any(odp_listing)
+}
+
+priv fn odp_columns() -> Vec<(str, str)> {
+    [("subscription_id", "varchar"), ("service_url", "varchar"), ("entity_set_name", "varchar"),
+     ("secret_name", "varchar"), ("delta_token", "varchar"), ("created_at", "timestamp"),
+     ("last_updated", "timestamp"), ("subscription_status", "varchar"), ("preference_applied", "boolean")]
+}
+
+priv fn check_odp_result(schema: extension.TableSchema, at: u64) fails { exec.Error } {
+    let fields: Vec<extension.Field> = []
+    for (name, typ) in odp_columns() {
+        let kind: u64 = match typ { "boolean" => 1, "timestamp" => 16, _ => 4 }
+        fields.push(extension.Field { name: name.clone(), kind })
+    }
+    if fields != schema.fields { fail at_error(at, "unsupported odp_odata_list_subscriptions result schema") }
+}
+
+/// Prefer the current local database, then the first persistent directory
+/// by name. An attached :memory: database also has a directory, but loses
+/// its tokens on close. The schema still bears the package's former name.
+priv fn odp_path(lake: Lake) -> Vec<str> fails { Error } {
+    if nested_session_read_only(lake) { fail said("ODP delta state is unavailable in a read-only session or transaction") }
+    if lake.current_folder() is .None && lake.root.len() > 0 && objstore.is_local(lake.root) {
+        return ["erpl_web", "odp_subscriptions"]
+    }
+    let names: Vec<str> = []
+    let current = lake.database()
+    for f in lake.folders {
+        if f.temp || !objstore.is_local(f.dir) { continue }
+        if f.name == current { return [current.clone(), "erpl_web", "odp_subscriptions"] }
+        names.push(f.name.clone())
+    }
+    if names.len() == 0 { fail said("ODP delta state requires a persistent local database with --folder") }
+    names.sort()
+    [names[0].clone(), "erpl_web", "odp_subscriptions"]
+}
+
+priv fn odp_projection(path: Vec<str>) -> sql.Query fails { Error } {
+    // The package sorts before converting timestamps to whole epoch
+    // seconds. Empty tokens mean no delta position.
+    let items: Vec<str> = []
+    for (name, typ) in odp_columns() {
+        let expr = match name {
+            "delta_token" => "nullif(s.delta_token, '')",
+            "created_at" | "last_updated" => "make_timestamp((coalesce(epoch_us(s.$name), 0) // 1000000) * 1000000)",
+            "preference_applied" => "s.preference_applied",
+            _ => "coalesce(s.$name, 'NULL')",
+        }
+        items.push("$expr::$typ as $name")
+    }
+    let check = "case when s.schema_version is distinct from 2 then error('unsupported ODP subscription schema version') when s.preference_applied is null then error('missing ODP preference_applied') else true end"
+    let q = "select ${std.text.join(items, ", ")} from ${name_text(path)} s where $check order by s.created_at desc nulls last"
+    sql.parse(q) catch { sql.SyntaxError { at, what } => fail syntax_error(q, at, what) }
+}
+
+/// Listing never creates or migrates state. Only a missing physical table
+/// gives an empty relation. Propagate permission and metadata failures.
+priv fn odp_query(mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) -> sql.Query
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let path = odp_path(lake)?
+    if !stays_inside(path) || lake.mounted(path) is .Some(_) || in_catalog(path, lake) ||
+        path.len() == 2 && lake.in_folder(path) is .Some(_) { fail said("ODP delta state requires a persistent local database") }
+    check_trigger_source(path, lake)?
+    if !out.any(|t: TableInfo| -> bool { t.path == path }) {
+        let opened = open_extension_relation(path, mut lake, pool) catch { e => {
+            if !says_missing(e) { fail e }
+            let dir = objstore.local_path(lake.dir_of(path))
+            if present_at("$dir/view/metadata")? { fail said("ODP subscriptions require a physical table") }
+            return typed_values_query(odp_columns(), [])
+        } }
+        for t in opened {
+            if !objstore.is_local(t.table.location) || t.table.external is .Some(_) || t.table.generated.len() > 0 {
+                fail said("ODP subscriptions require a local physical table")
+            }
+            if !t.table.fields.any(|f: tabular.Field| -> bool { !f.inside && same_name(f.name, "schema_version") && f.typ == .Int }) {
+                fail said("ODP subscriptions require an integer schema_version column")
+            }
+        }
+        out.append_move(move opened)
+    }
+    odp_projection(path)?
+}
