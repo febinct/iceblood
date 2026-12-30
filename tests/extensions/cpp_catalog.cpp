@@ -1,5 +1,6 @@
 // Exercise registration through the public entry point with the package ABI.
 #include "catalog.hpp"
+#include "aggregates.hpp"
 #include "catalog_relations.hpp"
 #include "aliases.hpp"
 #include "context.hpp"
@@ -322,6 +323,37 @@ template<bool patch> void copy_aggregates(void *loader) {
     using Get = void *(*)(void *, Transaction, const Lookup &);
     auto create = method<Create>(schema, patch ? 22 : 21);
     auto get = method<Get>(schema, patch ? 32 : 31);
+
+    // Like core_functions, register SUM with both an existing signature and
+    // an additional overload. Leave other host signatures for lookup only.
+    auto *sum = get(schema, {}, {26, {"SUM"}});
+    assert(sum && sum == get(schema, {}, {27, {"sum"}}));
+    auto &overloads = at<Definitions>(sum, 416);
+    Registration totals;
+    totals.kind = 27;
+    totals.conflict = 3;
+    totals.path.back() = "sum";
+    totals.defs = {aggregate_definitions("sum").back(), aggregate_definitions("count_star").front()};
+    if (module.loading_dependency) {
+        auto original = overloads;
+        assert(original.size() == 7);
+        totals.defs.push_back(aggregate_definitions("sum").back());
+        fails([&] { create(schema, {}, totals); }, "overload already exists");
+        assert(overloads == original && at<std::string>(sum, 72).empty());
+        totals.defs.pop_back();
+        assert(!create(schema, {}, totals));
+        original.back() = totals.defs.front();
+        original.push_back(totals.defs.back());
+        assert(overloads == original);
+    } else {
+        auto before = overloads;
+        fails([&] { create(schema, {}, totals); }, "cannot alter");
+        totals.conflict = 0;
+        fails([&] { create(schema, {}, totals); }, "already exists");
+        assert(overloads == before);
+    }
+    assert(at<std::string>(sum, 72) == "dep" && overloads.size() == 8);
+
     for (std::string name : {"max", "min", "any_value"}) {
         auto source = module.loading_dependency ? name : "dep_" + name;
         auto *entry = get(schema, {}, {26, {source}});
@@ -354,10 +386,17 @@ template<bool patch> void aggregate_catalog() {
     m.name = "parent";
     m.loading_dependency = false;
     load_catalog(m, copy_aggregates<patch>);
-    assert(m.functions.size() == 14);
-    int executed = 0;
+    assert(m.functions.size() == 16);
+    int executed = 0, totals = 0;
     for (const auto &fn : m.functions) {
         const auto &f = fn->desc;
+        if (fn->name == "sum") {
+            assert(f.kind == IB_AGGREGATE && f.flags & IB_REGISTRATION_OWNER);
+            assert(!std::strcmp(f.name, "dep:sum") && (f.flags & IB_QUALIFY_ON_CONFLICT));
+            assert(!f.argc || (f.argc == 1 && f.args[0] == IB_DOUBLE));
+            ++totals;
+            continue;
+        }
         const bool dependency = fn->name.find("dep_") == 0;
         assert(f.kind == IB_AGGREGATE && f.flags & IB_RESOLVE_SCALAR);
         assert(bool(f.flags & IB_REGISTRATION_OWNER) == dependency);
@@ -403,7 +442,7 @@ template<bool patch> void aggregate_catalog() {
         assert(f.destroy(&call));
         ++executed;
     }
-    assert(executed == 6);
+    assert(executed == 6 && totals == 2);
 }
 
 int live_coordinates;

@@ -453,9 +453,14 @@ struct FunctionEntry {
     FunctionEntry(uint64_t oid, uint8_t kind, const std::string &name, void *catalog, void *schema)
         : entry(oid, kind, name), catalog(catalog), schema(schema), name(name) {}
 
-    void alter(const Definitions &defs) {
-        if (entry.kind == layout::aggregate || entry.kind == window_function)
+    void alter(const Definitions &defs, bool host_aggregate) {
+        if ((entry.kind == layout::aggregate && !host_aggregate) || entry.kind == window_function)
             throw std::runtime_error("cannot alter C++ aggregate or window function " + name);
+        // An aggregate package can supply some or all of the host signatures
+        // plus new overloads. Only the original defaults can be replaced.
+        std::unordered_set<const void *> defaults;
+        if (host_aggregate)
+            for (auto &def : overloads) defaults.insert(def.get());
         // A duplicate in a later position must leave the original set intact.
         auto merged = overloads;
         for (const auto &def : defs) {
@@ -465,8 +470,10 @@ struct FunctionEntry {
             if (match == merged.end()) {
                 if (merged.size() >= 65535) throw std::runtime_error("too many C++ overloads");
                 merged.push_back(def);
-            } else if (entry.kind == layout::scalar) {
+            } else if (entry.kind == layout::scalar || defaults.erase(match->get())) {
                 *match = def;
+            } else if (host_aggregate) {
+                throw std::runtime_error("C++ aggregate function overload already exists: " + name);
             } else {
                 throw std::runtime_error("C++ table function overload already exists: " + name);
             }
@@ -713,13 +720,17 @@ struct Schema {
             // Engine aggregates are lookup defaults. An extension may
             // still register its own qualified aggregate (e.g. pkg.max).
             // Keep detecting duplicate registrations between packages.
-            if (conflict == Conflict::error && !(kind == layout::aggregate && builtins.count(current->get())))
+            auto host = builtins.find(current->get());
+            bool host_aggregate = kind == layout::aggregate && host != builtins.end() &&
+                                  (*current)->entry.extension.empty() && (*current)->overloads == host->second;
+            if (conflict == Conflict::error && !host_aggregate)
                 throw std::runtime_error("C++ function already exists: " + name);
             if ((*current)->entry.kind != kind)
                 throw std::runtime_error("conflicting C++ function kinds: " + name);
             if (conflict == Conflict::alter) {
                 if (allow_alter) {
-                    (*current)->alter(defs);
+                    (*current)->alter(defs, host_aggregate);
+                    if (host_aggregate) (*current)->entry.extension = m.owner();
                     for (auto &def : defs) owners[&(*current)->entry].try_emplace(def, m.owner());
                 }
                 return nullptr;
