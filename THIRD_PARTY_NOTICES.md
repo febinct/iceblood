@@ -47,6 +47,16 @@ The notebook window is also linked with `pkg/ui`, `pkg/md`, `pkg/ansi` and `pkg/
 | `pkg/engine/pg_calls.blood` | PostgreSQL catalog functions and their constants: DuckDB's `default_functions.cpp` |
 | `pkg/ducklake/duckdb_deser.blood`, `pkg/ducklake/duckdb_codecs.blood`, `pkg/ducklake/duckdb_wal.blood` | Single-file checksum, metadata chain, segment decoders, FSST import, and WAL replay: `checksum.cpp`, `src/storage/compression/`, `third_party/fsst/libfsst.cpp`, `wal_replay.cpp` |
 
+## DuckDB community extension schemas
+
+Copyright 2018-2025 Stichting DuckDB Foundation. [MIT License](#mit-license).
+
+- `pkg/engine/extension_dq.blood` uses table definitions and index names from
+  [dqtest](https://github.com/vhe74/duckdb-dataquality-extension/blob/007e72f997e37dc1a435b61fba51fb47c3d79da5/src/dq_schema.cpp).
+- `pkg/engine/extension_filesystem_metadata.blood` uses the table definitions from
+  [filesystem_metadata](https://github.com/dentiny/duckdb_filesystem_metadata/blob/ef2d0792f0da5300d43e03965b14c00fae959001/sql/schema/0001_up.sql)
+  and [duck_schema](https://github.com/dentiny/duckdb_schema_management/blob/4f4c148553fc345be760938fa3e8da5ac1153365/sql/extension_schema.sql).
+
 ## DuckDB Spatial
 
 <https://github.com/duckdb/duckdb-spatial>. Copyright 2018-2025 Stichting DuckDB Foundation. [MIT License](#mit-license).

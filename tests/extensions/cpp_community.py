@@ -6,6 +6,7 @@ import filecmp
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -445,6 +446,14 @@ def file_cases(name, reader):
 
 
 C_CASES = {
+    "read_stat": [
+        ("select count(*) from read_stat('@fixture')", [[2]]),
+        ("select * from read_stat('@fixture') order by 1", COPY_ROWS),
+    ],
+    "zarr": [
+        ("select count(*) from read_zarr('@fixture')", [[3]]),
+        ("select * from read_zarr('@fixture') order by 1", [[0, 1], [1, 2], [2, 3]]),
+    ],
     "eviltransform": [
         ("select round(st_x(g))::bigint as x, round(st_y(g))::bigint as y from "
          "(select st_eviltransform(st_point(10,20), 'WGS84', 'EPSG:3857') as g)", [[1113195, 2273031]]),
@@ -522,6 +531,24 @@ C_CASES = {
 
 # Keep these separate so we can compare the original probe set across adapter changes.
 EXTRA_CASES = {
+    "aixchess": [
+        ("select eval_to_centipawns('1.25')", [[1]]),
+        ("select eval_to_centipawns(125::smallint)", [[125]]),
+    ],
+    "mpduck": [
+        ("select count(*) from read_mpfile('@fixture')", [[2]]),
+        ("select * from read_mpfile('@fixture') order by name", [["Alice", 2], ["Bob", 3]]),
+        ("select name, amount, src = '@fixture' as source_matches "
+         "from read_mpfile('@fixture', filename := 'src') order by name", [["Alice", 2, True], ["Bob", 3, True]]),
+    ],
+    "dqtest": [("select count(*) from dq_init()", [[1]])],
+    "filesystem_metadata": [("select count(*) from fs_metadata_schema_version()", [[1]])],
+    "table_inspector": [("select count(*) from inspect_database()", [[0]])],
+    "erpl_odata": [("select count(*) from odp_odata_list_subscriptions()", [[0]])],
+    "dryrun": [
+        ("copy (select * from range(10)) to '@fixture' (format parquet); "
+         "select count(*) from dryrun('select * from read_parquet(''@fixture'')')", [[1]]),
+    ],
     "quack_tunnel": [
         ("select count(*) from tunnels()", [[0]]),
     ],
@@ -739,6 +766,7 @@ def pdf_fixture():
 
 
 FIXTURES = {
+    "mpduck": ("sample.mp", "!,name,amount\n*,Alice,2\n*,Bob,3\n"),
     "pdf": ("page.pdf", pdf_fixture()),
     "agent_runs": ("catalog.xml", "<catalog><book><sku>B2</sku></book><book><sku>A1</sku></book></catalog>"),
     "zim": ("invalid.zim", "invalid ZIM"),
@@ -787,14 +815,33 @@ def queries(name, folder):
         output = fixture.with_name("output." + fmt)
         return [(sql.replace("@fixture", str(fixture).replace("'", "''"))
                     .replace("@output", str(output).replace("'", "''")), rows) for sql, rows in cases]
-    if name in C_CASES:
+    if name == "read_stat":
+        fixture = Path(folder, "input.dta").resolve()
+        fixture.write_bytes(zlib.decompress(base64.b64decode(FILE_DATA["dta"])))
+    elif name == "zarr":
+        fixture = Path(folder, "sample.zarr").resolve()
+        array = fixture / "items"
+        array.mkdir(parents=True, exist_ok=True)
+        metadata = {
+            ".zgroup": {"zarr_format": 2}, ".zattrs": {},
+            "items/.zattrs": {"_ARRAY_DIMENSIONS": ["row"]},
+            "items/.zarray": {"zarr_format": 2, "shape": [3], "chunks": [3], "dtype": "<i4",
+                              "compressor": None, "fill_value": 0, "order": "C", "filters": None},
+        }
+        for key, value in metadata.items():
+            (fixture / key).write_text(json.dumps(value))
+        (fixture / ".zmetadata").write_text(json.dumps({"zarr_consolidated_format": 1, "metadata": metadata}))
+        (array / "0").write_bytes(struct.pack("<iii", 1, 2, 3))
+    elif name == "dryrun":
+        fixture = Path(folder, "input.parquet").resolve()
+    elif name in C_CASES:
         if name == "duckdb_geoip_rs":
             asn_fixture(folder)
         return cases
-    if name in ("nanoarrow", "zim", "psql"):
+    elif name in ("nanoarrow", "zim", "psql"):
         output = str(Path(folder, "output").resolve()).replace("'", "''")
-        cases = [(sql.replace("@output", output), rows) for sql, rows in cases]
-    if name == "zipfs":
+        return [(sql.replace("@output", output), rows) for sql, rows in cases]
+    elif name == "zipfs":
         fixture = Path(folder, "files.zip").resolve()
         with zipfile.ZipFile(fixture, "w") as archive:
             archive.writestr("folder/alpha.txt", "hello")
@@ -828,8 +875,11 @@ def reference(path, directory, *dependencies):
     sql_queries = json.load(sys.stdin)
     if not probes(path.stem):
         raise ValueError(path.stem)
-    with duckdb.connect(config={"extension_directory": directory, "threads": 1,
-                                "autoinstall_known_extensions": False, "autoload_known_extensions": False}) as db:
+    persistent = path.stem in ("table_inspector", "erpl_odata")
+    with tempfile.TemporaryDirectory() as scratch, duckdb.connect(
+            database=str(Path(scratch, "test.db")) if persistent else ":memory:",
+            config={"extension_directory": directory, "threads": 1,
+                    "autoinstall_known_extensions": False, "autoload_known_extensions": False}) as db:
         if duckdb.__version__.startswith("1."):
             # A signed direct LOAD has no install_path in DuckDB 1.x.
             for package in (*dependencies, path):
@@ -838,6 +888,8 @@ def reference(path, directory, *dependencies):
         else:
             repo = path.parent.name if path.parent.name in ("query.farm", "query_farm") else "community"
             for package in dependencies:
+                if package.stem == "duck_schema":
+                    db.execute("load duck_schema from community")
                 if package.stem == "spatial":
                     db.execute("load spatial")
             db.execute(f'load "{path.stem}" from {repo}')
@@ -874,7 +926,7 @@ def run(args, path, folder):
 
     def isolated_cases(subdir):
         # A missing COPY output must not be masked by a file from another process.
-        if name not in FORMATS and name not in ("nanoarrow", "zim", "psql"):
+        if name not in FORMATS and name not in ("nanoarrow", "zim", "psql", "dryrun"):
             return cases
         directory = Path(folder, subdir)
         directory.mkdir()
@@ -891,12 +943,15 @@ def run(args, path, folder):
         if not args.cpp or not args.nanoarrow or args.nanoarrow.stem != "nanoarrow":
             raise ValueError("arrow needs --cpp and --nanoarrow pointing to the nanoarrow package")
         dependencies = [args.nanoarrow.absolute()]
-    core = {"duckdb_delta_sharing": "parquet", "genzql": "core_functions", "eviltransform": "spatial"}.get(name)
+    core = {"duckdb_delta_sharing": "parquet", "genzql": "core_functions", "eviltransform": "spatial",
+            "filesystem_metadata": "duck_schema"}.get(name)
     if core:
         package = getattr(args, core)
         if not package or package.stem != core:
             raise ValueError(f"{name} needs --{core.replace('_', '-')} pointing to the matching core package")
         # DuckDB links parquet and core_functions. Spatial has a signed install path.
+        if core == "duck_schema":
+            dependencies = [package.absolute()]
         if core == "spatial":
             if not args.cpp:
                 raise ValueError(f"{name} needs --cpp for spatial")
@@ -909,7 +964,7 @@ def run(args, path, folder):
     else:
         expected = [rows for _, rows in cases]
     cli = [args.iceblood, "--no-init", "--workers", "2", "--mode", "json"]
-    if name == "duckir":
+    if name in ("duckir", "table_inspector", "erpl_odata"):
         cli += ["--folder", str(folder)]
     command = [*cli, "--extension", f"{args.bridge.resolve()}={path}"]
     control_commands = {"without extension": cli}
@@ -934,7 +989,7 @@ def run(args, path, folder):
         command[-1] = f"{args.bridge.resolve()}=adapter:{args.cpp.resolve()}={dependencies[0]};{path}"
     # A catalog reader must be supplied by its package and must not
     # silently consume a failed private query before returning rows.
-    catalog_reader = name in ("duck_schema", "delta_export", "duckpgq")
+    catalog_reader = name in ("duck_schema", "delta_export", "duckpgq", "table_inspector", "erpl_odata")
     controls = isolated_cases("control")
     for (sql, _), (plain_sql, _), rows in zip(cases, controls, expected, strict=True):
         try:
@@ -977,6 +1032,7 @@ def main():
     parser.add_argument("--nanoarrow", type=Path, help="trusted nanoarrow package for arrow")
     parser.add_argument("--parquet", type=Path, help="trusted core parquet package for duckdb_delta_sharing")
     parser.add_argument("--spatial", type=Path, help="trusted core spatial package for eviltransform")
+    parser.add_argument("--duck-schema", type=Path, help="duck_schema dependency for filesystem_metadata")
     parser.add_argument("--core-functions", type=Path, help="trusted core_functions package for genzql")
     args = parser.parse_args()
     if bool(args.reference) != bool(args.extension_directory):
