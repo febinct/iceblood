@@ -81,6 +81,10 @@ priv struct FlowState {
     priv sent: u64 = 0,
     /// Since when readers hold up the query while there is no room on the disk, and what they had taken by then.
     priv stuck: Option<(u64, u64)> = .None,
+    /// Uncompressed Arrow buffer bytes produced across all streams.
+    priv produced: u64 = 0,
+    /// Whether [[Flow.max_bytes]] was exceeded.
+    priv too_large: bool = false,
     /// Batches to encode in, so that each doesn't take new pages.
     priv spare: Vec<Message> = [],
 }
@@ -88,6 +92,8 @@ priv struct FlowState {
 pub struct Flow {
     priv now: std.sync.Mutex<FlowState>,
     priv room: u64,
+    /// Maximum uncompressed Arrow buffer bytes across all streams, or 0 for none.
+    priv max_bytes: u64,
     /// The file for batches that wait, or empty if there can't be one.
     priv path: str,
     priv compression: arrow.IpcCompression,
@@ -109,14 +115,18 @@ pub enum Got {
 }
 
 /// For `lanes` readers, with at most `room` bytes of batches in memory, or one larger batch.
-pub fn Flow.new(lanes: u64, room: u64, path: str, compression: arrow.IpcCompression) -> Flow requires lanes > 0 {
+pub fn Flow.new(lanes: u64, room: u64, path: str, compression: arrow.IpcCompression, max_bytes: u64 = 0) -> Flow requires lanes > 0 {
     Flow {
-        now: std.sync.Mutex.new<FlowState>(FlowState { lanes: [Queue {} for _ in 0..lanes] }), room: room, path: path.clone(), compression: compression, freed: std.sync.Semaphore.new(0),
+        now: std.sync.Mutex.new<FlowState>(FlowState { lanes: [Queue {} for _ in 0..lanes] }), room: room, max_bytes: max_bytes, path: path.clone(), compression: compression, freed: std.sync.Semaphore.new(0),
         wakes: [std.sync.Semaphore.new(0) for _ in 0..lanes], begun: std.sync.Semaphore.new(0), shut: std.sync.Atomic.new(false),
     }
 }
 
 pub fn Flow.lanes(f: Flow) -> u64 { f.wakes.len() }
+
+pub fn Flow.max_bytes(f: Flow) -> u64 { f.max_bytes }
+
+pub fn Flow.is_too_large(f: Flow) -> bool { f.now.with(|mut c: FlowState| -> bool { c.too_large }) }
 
 pub fn Flow.path(f: Flow) -> str { f.path.clone() }
 
@@ -161,6 +171,8 @@ pub fn Flow.restart(f: Flow) -> bool {
         c.batches = 0
         c.rows = 0
         c.held = 0
+        c.produced = 0
+        c.too_large = false
         true
     })
     f.freed.release(1)
@@ -208,11 +220,21 @@ pub fn Flow.give_back(f: Flow, move m: Message) {
 /// Hands over a batch of `rows` rows, once there is room for it. Returns false if nobody wants it.
 pub fn Flow.put(f: Flow, move m: Message, rows: u64) -> bool {
     let bytes: u64 = m.bytes()
+    let raw: u64 = m.body.uncompressed_bytes()
     let one: Vec<Message> = [move m]
     let waits: bool = false
     while !f.shut.load(.Acquire) {
         let now: u64 = std.perf.now_ns()
+        let over: bool = false
+        let opened: bool = false
         let lane: Option<u64> = f.now.with(|mut c: FlowState| -> Option<u64> {
+            if !c.void && f.max_bytes > 0 && std.u64.saturating_add(c.produced, raw) > f.max_bytes {
+                if waits { c.done_waiting(now) }
+                c.too_large = true
+                over = true
+                opened = c.open
+                return .None
+            }
             if !c.void && c.held > 0 && c.held + bytes > f.room {
                 if !waits {
                     if c.waiting == 0 { c.since = now }
@@ -224,12 +246,17 @@ pub fn Flow.put(f: Flow, move m: Message, rows: u64) -> bool {
             let k: u64 = c.batches % c.lanes.len()
             c.batches += 1
             c.rows += rows
+            if !c.void { c.produced = std.u64.saturating_add(c.produced, raw) }
             if !c.lanes[k].lost && !c.void {
                 c.held += bytes
                 while one.try_pop() is .Some(x) { c.lanes[k].queue.push(.Here(move x)) }
             }
             .Some(k)
         })
+        if over {
+            if opened { f.shut() } else { f.wake_all() }
+            return false
+        }
         if lane is .Some(k) {
             f.wakes[k].release(1)
             f.begun.release(1)

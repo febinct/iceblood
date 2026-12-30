@@ -317,8 +317,10 @@ priv fn run_on_engine(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, bo
 {
     let at: Seat = seat_for(mut c, mut d, s, r, id)?
     let began: u64 = std.sys.Clock.now()
+    let deadline: u64 = if s.cfg.query_timeout_ns > 0 { std.u64.saturating_add(began, s.cfg.query_timeout_ns) } else { 0 }
     let memory: u64 = if s.cfg.divided > 0 { least_part(s.cfg.divided, s.cfg.turns()) + c.share.memory } else { 0 }
     let most: u64 = memory
+    let timed: bool = false
     let heard: Result<Reply, Fault> = try {
         if !s.queries.with(|mut q: Registry| -> bool { q.seat(id, at) }) { fail cancelled() }
         let g: Grant = s.fleet.with(|mut f: Fleet| -> Grant { f.grant(at, s.cfg.cache ?? 0, memory, if c.share.kind != .Usual { TRIAL_MS } else { 0 }, if c.share.kind == .Usual { s.cfg.pooled() } else { 0 }, s.cfg.shared.len() > 0) })
@@ -327,16 +329,20 @@ priv fn run_on_engine(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, bo
         // Whoever comes from now on may come after the engine looked at the tables.
         if c.leads.len() > 0 { s.twins.with(|mut t: Twins| { t.begin(id) }) }
         let l: Conn = send_ask(mut d, s, at, r, id, body, .Some(g), c.leads.len() > 0) catch { f => fail begun(s.cfg, r, body, f) }
-        if watch_client(mut l, mut c, mut d, s, at, id) {
+        let (killed, was_timed) = watch_client(mut l, mut c, mut d, s, at, id, deadline)
+        timed = was_timed
+        if killed {
             l.close()
-            fail begun(s.cfg, r, body, cancelled())
+            fail begun(s.cfg, r, body, if timed { timed_out() } else { cancelled() })
         }
         reply(mut d, s, at, move l) catch { f => fail begun(s.cfg, r, body, f) }
     }
     let took: u64 = std.sys.Clock.now() - began
     let got: Result<Reply, Fault> = if c.leads.len() > 0 { share_out(mut c, mut d, s, at, id, move heard, took) } else { move heard }
     if got is .Ok(p) && p.flows {
-        s.flowing.with(|mut v: Vec<Flowing>| { v.push(Flowing { id: id.clone(), at: at, text: c.text, share: c.share, began_ns: began, since: .None }) })
+        let now: u64 = std.sys.Clock.now()
+        if timed { s.queries.with(|mut q: Registry| { let _ = q.cancel_with(id, timed_out(), now) }) }
+        s.flowing.with(|mut v: Vec<Flowing>| { v.push(Flowing { id: id.clone(), at: at, text: c.text, share: c.share, began_ns: began, since: if timed { .Some(now) } else { .None } }) })
         return (at, move got?)
     }
     release_seat(s, r, at, c.share)
@@ -370,9 +376,12 @@ priv const CANCEL_NS: u64 = 2_000_000_000
 /// Waits for the engine's answer, and cancels the query if the client leaves before it. `id` is empty for
 /// what isn't a query. Work that nobody waits for any more should stop by itself within moments. An engine
 /// where it doesn't is ended, since each holds one of few places. Returns whether that was so.
-priv fn watch_client(mut l: Conn, mut c: Conn, mut d: Desk, s: Site, at: Seat, id: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+/// Waits for the engine's answer, and cancels the query if the client leaves or `deadline` passes before it.
+/// `id` is empty for what isn't a query. Returns `(killed, timed_out)`.
+priv fn watch_client(mut l: Conn, mut c: Conn, mut d: Desk, s: Site, at: Seat, id: str, deadline: u64 = 0) -> (bool, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
     let there: bool = true
     let since: Option<u64> = .None
+    let timed: bool = false
     let _ = try {
         while !l.receive()? {
             if there { there = c.is_there(mut d, s) }
@@ -380,8 +389,12 @@ priv fn watch_client(mut l: Conn, mut c: Conn, mut d: Desk, s: Site, at: Seat, i
             if since is .Some(t) {
                 if s.queries.with(|mut q: Registry| -> bool { q.overdue(at, id, now - t) }) {
                     lose(s, at)
-                    return true
+                    return (true, timed)
                 }
+            } else if deadline > 0 && id.len() > 0 && now >= deadline {
+                timed = true
+                since = .Some(now)
+                front_timeout_cancel(mut d, s, at, id)
             } else if id.len() == 0 {
                 if !there { since = .Some(now) }
             } else if !there || s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) {
@@ -395,13 +408,15 @@ priv fn watch_client(mut l: Conn, mut c: Conn, mut d: Desk, s: Site, at: Seat, i
                 }
             }
             let both: bool = there && c.rx.len() < 65_536 && c.watch(mut d.poller, 1, c.hearing())
+            let wait_until: u64 = std.sys.Clock.now() + if c.leads.len() > 0 { 100_000_000 } else { 1_000_000_000 }
+            if since is .None && deadline > 0 && deadline < wait_until { wait_until = deadline }
             // Cancelling may have taken longer than that.
-            let end: Result<(), Lost> = try l.wait(mut d.poller, std.sys.Clock.now() + if c.leads.len() > 0 { 100_000_000 } else { 1_000_000_000 })
+            let end: Result<(), Lost> = try l.wait(mut d.poller, wait_until)
             if both { c.unwatch(mut d.poller) }
             end?
         }
     }
-    false
+    (false, timed)
 }
 
 /// Counts a stream as read.
@@ -474,7 +489,7 @@ priv fn front_pass(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) ->
     let at: Seat = seat_for(mut c, mut d, s, r, "")?
     let got: Result<Reply, Fault> = try {
         let l: Conn = send_ask(mut d, s, at, r, "", body)?
-        if watch_client(mut l, mut c, mut d, s, at, "") {
+        if watch_client(mut l, mut c, mut d, s, at, "").0 {
             l.close()
             fail cancelled()
         }
@@ -507,6 +522,14 @@ priv fn front_cancel(mut d: Desk, s: Site, id: str) needs { std.sys.Fs, std.sys.
     let .Some(p) = ask_shortly(mut d, s, there, r) else { return }
     let Reply { link, .. } = move p
     put_link(s, there, move link)
+}
+
+/// Asks engine `at` to stop query `id` because `--query-timeout` elapsed. Ignores twin sharing: all clients share one clock.
+priv fn front_timeout_cancel(mut d: Desk, s: Site, at: Seat, id: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let r: Request = parse_request(std.bytes.of_str("DELETE /v1/query/$id?reason=timeout HTTP/1.1\r\n\r\n")) catch { BadRequest { .. } => return } ?? { return }
+    let .Some(p) = ask_shortly(mut d, s, at, r) else { return }
+    let Reply { link, .. } = move p
+    put_link(s, at, move link)
 }
 
 /// Sends an engine a request that it answers at once if it isn't stuck. None if it doesn't: whoever waits for that must not hold up the

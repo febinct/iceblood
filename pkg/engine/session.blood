@@ -31,6 +31,8 @@ pub enum Error {
     Forbidden { what: str }
     /// Raised by `RAISE EXCEPTION` (`P0001`) or PL/pgSQL runtime conditions (`P0002`, `P0003`, `22004`).
     Raised { code: str, what: str }
+    /// The result exceeded `--max-result`.
+    ResultTooLarge
 }
 
 /// What such an error says.
@@ -463,7 +465,7 @@ priv fn constants_of(values: Vec<Value>, wanted: u64) -> Vec<exec.Ex> fails { Er
 priv fn check_stopped(pool: objstore.Pool) fails { Error } { if pool.stopped() { fail .Scan { error: .Cancelled } } }
 
 /// Why a step that reads failed: whatever a stop made fail, the stop is the reason.
-priv fn stopped_or(e: Error, pool: objstore.Pool) -> Error { if pool.stopped() { .Scan { error: .Cancelled } } else { e.clone() } }
+priv fn stopped_or(e: Error, pool: objstore.Pool) -> Error { if e is .ResultTooLarge { .ResultTooLarge } else if pool.stopped() { .Scan { error: .Cancelled } } else { e.clone() } }
 
 /// Plans `q`, which was read from `text`. TIMETZ and TIME_NS are given out as text unless whoever reads the answer knows `clocks`.
 priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions = scan.ScanOptions {}, clocks: bool = false, limits: Limits = Limits {}) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
@@ -713,29 +715,29 @@ pub fn Prepared.run_within(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptio
 
 /// The same, but unless it is to be `whole` the answer may stay on disk, for [[Answer.open_piece]]. Then
 /// [[Answer.close]] has to follow. Rows may go to `outlet` or `flow` instead of the answer.
-pub fn Prepared.run_keeping(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
+pub fn Prepared.run_keeping(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None, max_result: u64 = 0) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let none: Option<Box<JoinCache>> = .None
-    p.run_as(mut none, pool, opt, memory, dir, whole, false, outlet, flow)?
+    p.run_as(mut none, pool, opt, memory, dir, whole, false, outlet, flow, max_result)?
 }
 
 /// Like [[Prepared.run_keeping]], borrowing and updating `cache` for cross-query hash join build reuse.
-priv fn run_prepared_with_cache(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool = false, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
+priv fn run_prepared_with_cache(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool = false, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None, max_result: u64 = 0) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    p.run_as(mut cache, pool, opt, memory, dir, whole, measure, outlet, flow)?
+    p.run_as(mut cache, pool, opt, memory, dir, whole, measure, outlet, flow, max_result)?
 }
 
-priv fn Prepared.run_as(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
+priv fn Prepared.run_as(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None, max_result: u64 = 0) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     pool.heed()
     defer pool.unheed()
-    p.run_heeding(mut cache, pool, opt, memory, dir, whole, measure, outlet, flow) catch { e => fail stopped_or(e, pool) }
+    p.run_heeding(mut cache, pool, opt, memory, dir, whole, measure, outlet, flow, max_result) catch { e => fail stopped_or(e, pool) }
 }
 
-priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet>, flow: Option<view std.sync.Shared<exec.Flow>>) -> Answer
+priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet>, flow: Option<view std.sync.Shared<exec.Flow>>, max_result: u64 = 0) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     // What a recording asks for costs a look at the clock for each batch and step.
@@ -760,8 +762,8 @@ priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, poo
     else if with_small_order(settled ?? p.statement, stats) is .Some(x) { settled = .Some(move x) }
     pool.trace.end(applying)
     match settled {
-        .Some(s) => run_bound(s, p.tables, p.join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?,
-        .None => run_bound(p.statement, p.tables, p.join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?,
+        .Some(s) => run_bound(s, p.tables, p.join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, max_result)?,
+        .None => run_bound(p.statement, p.tables, p.join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, max_result)?,
     }
 }
 
@@ -771,13 +773,13 @@ priv const LEAST_FETCHED: u64 = 67_108_864
 /// About what two encoded row groups take, which is how many may wait for each worker.
 priv const ENCODED_BYTES: u64 = 16_777_216
 
-priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<JoinMeta>>, mut cache: Option<Box<JoinCache>>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
+priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<JoinMeta>>, mut cache: Option<Box<JoinCache>>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None, max_result: u64 = 0) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     if has_pending_sheets(tables) {
         let ts: Vec<TableInfo> = tables.clone()
         materialize_sheets(s, mut ts, memory, pool)?
-        return run_bound(s, ts, join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?
+        return run_bound(s, ts, join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, max_result)?
     }
     let setting: u64 = pool.trace.begin("set up")
     let ctx: exec.Context = exec.Context.new(opt.workers)
@@ -807,7 +809,7 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<Jo
     let order: Option<Order> = .None
     let running: u64 = pool.trace.begin("run steps")
     let heading: Option<exec.Heading> = if flow is .Some(_) && outlet is .None { heading_of(s, tables) } else { .None }
-    let done: Result<(u64, Vec<u64>), exec.Error> = if flow is .Some(f) && heading is .Some(h) { try run_flowing(s, mut r, pool, whole, f, h, mut order) } else { try run_statement(s, mut r, pool, whole, outlet, mut order) }
+    let done: Result<(u64, Vec<u64>), exec.Error> = if flow is .Some(f) && heading is .Some(h) { try run_flowing(s, mut r, pool, whole, f, h, mut order, max_result) } else { try run_statement(s, mut r, pool, whole, outlet, mut order, max_result) }
     pool.trace.end(running)
     finish_join_run(mut r, mut cache)
     // Numbers that were taken stay so, whatever became of the statement.
@@ -819,7 +821,9 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<Jo
     } } }
     if watched { emit(r, from, run, done is .Err(_), pool) }
     hand_back(mut r.stats, pool)
-    if whole || done is .Err(_) { r.ctx.close_quickly() }
+    let too_large: bool = r.ctx.result_too_large() || (flow is .Some(f) && f.with(|x: exec.Flow| -> bool { x.is_too_large() }))
+    if whole || done is .Err(_) || too_large { r.ctx.close_quickly() }
+    if too_large { fail .ResultTooLarge }
     match move done {
         .Ok(x) => {
             let (t, ids) = move x
@@ -836,10 +840,10 @@ priv fn finish_statement(mut r: Runner, t: u64) {
 }
 
 /// [[run_statement]] with rows that may leave through `f` meanwhile.
-priv fn run_flowing(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, f: std.sync.Shared<exec.Flow>, h: exec.Heading, mut order: Option<Order>) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+priv fn run_flowing(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, f: std.sync.Shared<exec.Flow>, h: exec.Heading, mut order: Option<Order>, max_result: u64 = 0) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     f.with(|x: exec.Flow| { x.head(h) })
-    let o: exec.Outlet = exec.Outlet.to_flow(f, s.output.len()) catch { _ => return run_statement(s, mut r, pool, whole, .None, mut order)? }
-    let done: Result<(u64, Vec<u64>), exec.Error> = try run_statement(s, mut r, pool, whole, .Some(o), mut order)
+    let o: exec.Outlet = exec.Outlet.to_flow(f, s.output.len()) catch { _ => return run_statement(s, mut r, pool, whole, .None, mut order, max_result)? }
+    let done: Result<(u64, Vec<u64>), exec.Error> = try run_statement(s, mut r, pool, whole, .Some(o), mut order, max_result)
     o.close()
     done?
 }
@@ -858,7 +862,7 @@ priv fn new_runner(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSt
 
 /// Leaves the answer's table, in memory if it is to be `whole`, and returns it with its columns. Otherwise it may be on disk,
 /// still to be sorted by `order`.
-priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, outlet: Option<view exec.Outlet>, mut order: Option<Order>) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, outlet: Option<view exec.Outlet>, mut order: Option<Order>, max_result: u64 = 0) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     for t in r.tables {
         if t.symlink.len() > 0 { fail wrong("internal error: symlink manifest table ${path_text(t.path)} was not resolved before execution") }
     }
@@ -922,7 +926,12 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
             finish_statement(mut r, t)
             return (t, move ids)
         }
-        let t: u64 = store(mut r, from, input.outputs(), pool, .None, .None, .Some(keys[0].clone()))?
+        let out_ids: Vec<u64> = input.outputs()
+        let out_cols: Vec<u64> = [i for i in 0..out_ids.len() if ids.contains(out_ids[i])]
+        if max_result > 0 { r.ctx.limit_result(max_result, out_cols) }
+        let t_res: Result<u64, exec.Error> = try store(mut r, from, out_ids, pool, .None, .None, .Some(keys[0].clone()))
+        if max_result > 0 { r.ctx.clear_result_limit() }
+        let t: u64 = t_res?
         let ranges: Option<Vec<exec.Within>> = if r.ctx.on_disk(t) { r.ctx.run_ranges(t, keys[0])? } else { .None }
         if ranges is .Some(_) { order = .Some(Order { keys: keys.clone(), ranges: ranges ?? [] }) } else {
             let begin: Since = begun(r, "sort", pool)
@@ -946,7 +955,10 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
     let poured: Option<u64> = if to is .Some(_) && (s.by_number ?? []).len() == 0 { windows_to(mut r, plan, ids, pool, to)? } else { .None }
     let t: u64 = if poured is .Some(x) { x } else {
         let w: Pipe = lower(mut r, plan, [], pool)?
-        store(mut r, w, ids, pool, to, s.by_number)?
+        if max_result > 0 && to is .None { r.ctx.limit_result(max_result) }
+        let t_res: Result<u64, exec.Error> = try store(mut r, w, ids, pool, to, s.by_number)
+        if max_result > 0 && to is .None { r.ctx.clear_result_limit() }
+        t_res?
     }
     finish_statement(mut r, t)
     if whole { r.ctx.load(t)? }
