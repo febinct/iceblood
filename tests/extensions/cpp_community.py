@@ -557,6 +557,9 @@ EXTRA_CASES = {
          "(select count(*) from quackapi_middlewares()) as middleware_n, "
          "current_setting('quackapi_max_pending_requests')>0 as enabled", [[0, 0, True]]),
     ],
+    "marc21": [
+        ("select marc_isbn13('0-306-40615-2'), marc_issn('0378-5955')", [["9780306406157", "0378-5955"]]),
+    ],
     "genzql": [
         ("set current_dialect='genzql_unc'; slay 40+2", [[42]]),
         # Engine min/max and any_value, then core_functions' avg and arg_min/max.
@@ -943,8 +946,8 @@ def run(args, path, folder):
         if not args.cpp or not args.nanoarrow or args.nanoarrow.stem != "nanoarrow":
             raise ValueError("arrow needs --cpp and --nanoarrow pointing to the nanoarrow package")
         dependencies = [args.nanoarrow.absolute()]
-    core = {"duckdb_delta_sharing": "parquet", "genzql": "core_functions", "eviltransform": "spatial",
-            "filesystem_metadata": "duck_schema"}.get(name)
+    core = {"duckdb_delta_sharing": "parquet", "genzql": "core_functions", "marc21": "core_functions",
+            "eviltransform": "spatial", "filesystem_metadata": "duck_schema"}.get(name)
     if core:
         package = getattr(args, core)
         if not package or package.stem != core:
@@ -1043,7 +1046,7 @@ def main():
     parser.add_argument("--parquet", type=Path, help="trusted core parquet package for duckdb_delta_sharing")
     parser.add_argument("--spatial", type=Path, help="trusted core spatial package for eviltransform")
     parser.add_argument("--duck-schema", type=Path, help="duck_schema dependency for filesystem_metadata")
-    parser.add_argument("--core-functions", type=Path, help="trusted core_functions package for genzql")
+    parser.add_argument("--core-functions", type=Path, help="trusted core_functions package for genzql and marc21")
     args = parser.parse_args()
     if bool(args.reference) != bool(args.extension_directory):
         parser.error("supply --reference and --extension-directory together")
