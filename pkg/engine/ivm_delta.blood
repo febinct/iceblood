@@ -880,12 +880,13 @@ pub fn build_recompute_stmt(
 }
 
 /// Inserts `Plan.Join { kind: .Semi, left: base, right: ak_scan, on: on_preds }` directly below the
-/// target `Aggregate` (or its gather `Window`) / lowest `Window` in `p`.
+/// target `Aggregate` (or its gather `Window`) / lowest `Window` (or `Aggregate` below `Project`s under it) in `p`.
 priv fn insert_semi_join(p: Plan, root: RecomputeRoot, move ak_scan: Plan, move on_preds: Vec<exec.Ex>) -> Plan {
     let sj_info = JoinInfo { kind: .Semi, on: move on_preds }
     match root {
         .Aggregate => insert_below_aggregate(p, move ak_scan, move sj_info),
-        .Window => insert_below_windows(p, move ak_scan, move sj_info),
+        .Window => insert_below_windows(p, false, move ak_scan, move sj_info),
+        .WindowOverAggregate => insert_below_windows(p, true, move ak_scan, move sj_info),
     }
 }
 
@@ -907,21 +908,31 @@ priv fn insert_below_aggregate(p: Plan, move ak_scan: Plan, move sj: JoinInfo) -
     }
 }
 
-priv fn insert_below_windows(p: Plan, move ak_scan: Plan, move sj: JoinInfo) -> Plan {
+priv fn insert_below_windows(p: Plan, below_agg: bool, move ak_scan: Plan, move sj: JoinInfo) -> Plan {
     match p {
         .Window { input, calls } => {
             if has_window_below(input) {
-                Plan.Window { input: insert_below_windows(input, move ak_scan, move sj), calls: calls.clone() }
-            } else if input is .Aggregate { input: agg_in, agg } {
-                let restricted: Plan = Plan.Join { left: agg_in.clone(), right: move ak_scan, join: move sj }
-                Plan.Window { input: Plan.Aggregate { input: move restricted, agg: agg.clone() }, calls: calls.clone() }
+                Plan.Window { input: insert_below_windows(input, below_agg, move ak_scan, move sj), calls: calls.clone() }
+            } else if below_agg {
+                Plan.Window { input: insert_below_projects_agg(input, move ak_scan, move sj), calls: calls.clone() }
             } else {
                 let restricted: Plan = Plan.Join { left: input.clone(), right: move ak_scan, join: move sj }
                 Plan.Window { input: move restricted, calls: calls.clone() }
             }
         }
-        .Project { input, items } => Plan.Project { input: insert_below_windows(input, move ak_scan, move sj), items: items.clone() },
-        .Filter { input, all } => Plan.Filter { input: insert_below_windows(input, move ak_scan, move sj), all: all.clone() },
+        .Project { input, items } => Plan.Project { input: insert_below_windows(input, below_agg, move ak_scan, move sj), items: items.clone() },
+        .Filter { input, all } => Plan.Filter { input: insert_below_windows(input, below_agg, move ak_scan, move sj), all: all.clone() },
+        _ => p.clone(),
+    }
+}
+
+priv fn insert_below_projects_agg(p: Plan, move ak_scan: Plan, move sj: JoinInfo) -> Plan {
+    match p {
+        .Project { input, items } => Plan.Project { input: insert_below_projects_agg(input, move ak_scan, move sj), items: items.clone() },
+        .Aggregate { input, agg } => {
+            let restricted: Plan = Plan.Join { left: input.clone(), right: move ak_scan, join: move sj }
+            Plan.Aggregate { input: move restricted, agg: agg.clone() }
+        }
         _ => p.clone(),
     }
 }
@@ -959,36 +970,49 @@ priv fn carry_cols_through_projects(move p: Plan, needed: Vec<u64>, cols: Vec<Co
             Plan.Project { input: move below, items: move new_items }
         }
         .Filter { input, all } => Plan.Filter { input: carry_cols_through_projects(input.clone(), needed, cols), all: all.clone() },
+        .Window { input, calls } => Plan.Window { input: carry_cols_through_projects(input.clone(), needed, cols), calls: calls.clone() },
         _ => move p,
     }
 }
 
 // ---- Full-Refresh & Class A->B Augmentation with Hidden Columns ----
 
-/// Augments a Class A (`MergePlan`) statement so it computes and outputs both the view's visible
+/// Augments a merge (`MergePlan`) statement so it computes and outputs both the view's visible
 /// columns AND all hidden storage columns (`__ivm_count_star`, `__ivm_cnt_i`, `__ivm_sum_i`, etc.).
-/// If `ak_restrict` is `.Some((ak_slot, ak_types, ak_has_nulls))`, restricts the base via a `Semi`
-/// join on the affected keys (for Class A -> Class B per-group fallback in the same commit!).
+/// If `ak_restrict` is `.Some((ak_slot, ak_types, ak_has_nulls, flag_field))`, restricts the base via a `Semi`
+/// join on the affected keys (optionally filtering `tables[ak_slot]` by boolean field `flag_field`).
 /// If `order_by_keys` is `true`, appends an `ORDER BY` on the group keys so storage files prune on merge.
 pub fn build_merge_full_stmt(
     mp: MergePlan,
-    ak_restrict: Option<(u64, Vec<exec.Type>, Vec<bool>)> = .None,
+    ak_restrict: Option<(u64, Vec<exec.Type>, Vec<bool>, Option<u64>)> = .None,
     order_by_keys: bool = false,
 ) -> Statement {
     let s: Statement = mp.stmt.clone()
     let cols: Vec<ColumnInfo> = s.columns.clone()
     let base: Plan = mp.base.clone()
 
-    if ak_restrict is .Some((ak_slot, ak_types, ak_has_nulls)) {
+    if ak_restrict is .Some((ak_slot, ak_types, ak_has_nulls, flag_field)) {
         let ak_ids: Vec<u64> = [fresh_col(mut cols, "_ivm_ak_$i", ak_types[i]) for i in 0..ak_types.len()]
         let ak_fields: Vec<u64> = [i for i in 0..ak_types.len()]
-        let ak_scan: Plan = Plan.Held { table: ak_slot, ids: ak_ids.clone(), fields: move ak_fields }
+        let scan_ids: Vec<u64> = ak_ids.clone()
+        let ak_plan: Plan = match flag_field {
+            .Some(ff) => {
+                let fid: u64 = fresh_col(mut cols, "_ivm_ak_flag", .Bool)
+                scan_ids.push(fid)
+                ak_fields.push(ff)
+                Plan.Filter {
+                    input: Plan.Held { table: ak_slot, ids: move scan_ids, fields: move ak_fields },
+                    all: [exec.Ex.col(fid, .Bool)],
+                }
+            }
+            .None => Plan.Held { table: ak_slot, ids: move scan_ids, fields: move ak_fields },
+        }
         let on_preds: Vec<exec.Ex> = []
         for i in 0..mp.agg.keys.len() {
             let op: exec.Op = if ak_has_nulls[i] { .Same } else { .Eq }
             on_preds.push(exec.Ex.call2(op, .Bool, mp.agg.keys[i].1.clone(), exec.Ex.col(ak_ids[i], ak_types[i])))
         }
-        base = Plan.Join { left: move base, right: move ak_scan, join: JoinInfo { kind: .Semi, on: move on_preds } }
+        base = Plan.Join { left: move base, right: move ak_plan, join: JoinInfo { kind: .Semi, on: move on_preds } }
     }
 
     // Add auxiliary aggregates to `agg` for each hidden column.

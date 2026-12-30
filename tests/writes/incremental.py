@@ -440,7 +440,10 @@ def rand_t3_row(row_id):
     return f"({row_id}, {kv}, {tv}, {vv})"
 
 
-def record_strategy(counts, mv_name, mode, folder=None):
+def record_strategy(counts, mv_name, mode, reason="", folder=None):
+    assert not (reason or "").startswith("incremental refresh failed:"), (
+        f"unexpected incremental refresh error fallback on {mv_name}: mode={mode} reason={reason}"
+    )
     if mode == "none":
         return
     if mode == "full":
@@ -448,12 +451,16 @@ def record_strategy(counts, mv_name, mode, folder=None):
         return
     summ = current_snapshot_summary(storage_name_of(mv_name, folder=folder), folder=folder)
     strat = summ.get("iceblood.refresh-strategy", "")
-    if strat == "AB":
+    if strat == "merge, recompute":
         counts["A"] += 1
         counts["B"] += 1
         counts["AB"] += 1
-    elif strat in ("A", "B", "C"):
-        counts[strat] += 1
+    elif strat == "merge":
+        counts["A"] += 1
+    elif strat == "recompute":
+        counts["B"] += 1
+    elif strat == "rows":
+        counts["C"] += 1
     else:
         raise AssertionError(f"unexpected strategy '{strat}' for incremental refresh of {mv_name}: {summ}")
 
@@ -764,7 +771,7 @@ def run_main_suite(round_idx, counts):
             # Refresh mv_a_exact and mv_a_ungroup so -9999.99 / -999999 becomes the stored extreme, then delete it!
             for vname_ext in ("mv_a_exact", "mv_a_ungroup"):
                 _, rre = run_ice(f"REFRESH MATERIALIZED VIEW {vname_ext} INCREMENTAL", folder=sub)
-                record_strategy(counts, vname_ext, rre[0][0], folder=sub)
+                record_strategy(counts, vname_ext, rre[0][0], rre[0][1], folder=sub)
             run_ice(f"DELETE FROM t1 WHERE id = {ext_id}", folder=sub)
             run_ice("DELETE FROM t1 WHERE id = 4", folder=sub)  # removes NaN row in k=2!
         elif step == "update_and_merge":
@@ -816,7 +823,7 @@ def run_main_suite(round_idx, counts):
             run_ice("DELETE FROM t1", folder=sub)
             for vname, _, qsql, _, _, approx in [v for v in views if v[0] in ("mv_a_all", "mv_a_ungroup", "mv_b_aggs", "mv_c_filter")]:
                 _, rr = run_ice(f"REFRESH MATERIALIZED VIEW {vname}", folder=sub)
-                record_strategy(counts, vname, rr[0][0], folder=sub)
+                record_strategy(counts, vname, rr[0][0], rr[0][1], folder=sub)
                 check_mv_matches_live(vname, qsql, folder=sub, approx_float=approx)
             for _ in range(4):
                 run_ice("INSERT INTO t1 VALUES " + ", ".join(rand_t1_row(alloc_id()) for _ in range(8)), folder=sub)
@@ -830,13 +837,13 @@ def run_main_suite(round_idx, counts):
                 _, rr = run_ice(f"REFRESH MATERIALIZED VIEW {vname} INCREMENTAL", folder=sub)
                 mode = rr[0][0]
                 assert mode in ("incremental", "none"), f"expected incremental/none for {vname}, got {rr}"
-                record_strategy(counts, vname, mode, folder=sub)
+                record_strategy(counts, vname, mode, rr[0][1], folder=sub)
             else:
                 if step_idx == 0 and exp_cls == "D":
                     err = run_ice(f"REFRESH MATERIALIZED VIEW {vname} INCREMENTAL", folder=sub, expect_err=True)
                     assert "cannot refresh" in err or "incremental" in err, f"unexpected error for D view {vname}: {err}"
                 _, rr = run_ice(f"REFRESH MATERIALIZED VIEW {vname}", folder=sub)
-                record_strategy(counts, vname, rr[0][0], folder=sub)
+                record_strategy(counts, vname, rr[0][0], rr[0][1], folder=sub)
 
             check_mv_matches_live(vname, qsql, folder=sub, approx_float=approx)
             # Run DuckDB 2.0.1 cross-check on key steps (first, middle, last) to keep runtime brisk.
@@ -849,7 +856,7 @@ def run_main_suite(round_idx, counts):
     assert "rolled back" in err_rb, f"expected 'rolled back' in error, got: {err_rb}"
     _, rr_rb = run_ice("REFRESH MATERIALIZED VIEW mv_a_exact", folder=sub)
     assert rr_rb[0][0] == "full" and "rolled back" in rr_rb[0][1], f"expected full/rolled back, got {rr_rb}"
-    record_strategy(counts, "mv_a_exact", rr_rb[0][0], folder=sub)
+    record_strategy(counts, "mv_a_exact", rr_rb[0][0], rr_rb[0][1], folder=sub)
     mv_a_exact_sql = next(v[2] for v in views if v[0] == "mv_a_exact")
     check_mv_matches_live("mv_a_exact", mv_a_exact_sql, folder=sub)
 
@@ -861,7 +868,7 @@ def run_main_suite(round_idx, counts):
     assert "expired" in err_exp, f"expected 'expired' in error, got: {err_exp}"
     _, rr_exp = run_ice("REFRESH MATERIALIZED VIEW mv_a_exact", folder=sub)
     assert rr_exp[0][0] == "full" and "expired" in rr_exp[0][1], f"expected full/expired, got {rr_exp}"
-    record_strategy(counts, "mv_a_exact", rr_exp[0][0], folder=sub)
+    record_strategy(counts, "mv_a_exact", rr_exp[0][0], rr_exp[0][1], folder=sub)
     check_mv_matches_live("mv_a_exact", mv_a_exact_sql, folder=sub)
 
     # Test source column rename and type promotion (INT -> BIGINT) on a dedicated table!
@@ -871,7 +878,7 @@ def run_main_suite(round_idx, counts):
     run_ice("INSERT INTO evo VALUES (4, 20, 25)", folder=sub)
     _, rr_e1 = run_ice("REFRESH MATERIALIZED VIEW mv_evo INCREMENTAL", folder=sub)
     assert rr_e1[0][0] == "incremental"
-    record_strategy(counts, "mv_evo", rr_e1[0][0], folder=sub)
+    record_strategy(counts, "mv_evo", rr_e1[0][0], rr_e1[0][1], folder=sub)
     check_mv_matches_live("mv_evo", "SELECT k, sum(val) AS s FROM evo GROUP BY k", folder=sub)
 
     # Type promotion: INT -> BIGINT changes source schema_id -> falls back to full refresh, then resumes incremental!
@@ -879,14 +886,14 @@ def run_main_suite(round_idx, counts):
     run_ice("INSERT INTO evo VALUES (5, 30, 5000000000)", folder=sub)
     _, rr_e2 = run_ice("REFRESH MATERIALIZED VIEW mv_evo", folder=sub)
     assert rr_e2[0][0] == "full" and "schema" in rr_e2[0][1], f"expected full/schema after type promotion, got {rr_e2}"
-    record_strategy(counts, "mv_evo", rr_e2[0][0], folder=sub)
+    record_strategy(counts, "mv_evo", rr_e2[0][0], rr_e2[0][1], folder=sub)
     check_mv_matches_live("mv_evo", "SELECT k, sum(val) AS s FROM evo GROUP BY k", folder=sub)
 
     # Subsequent insert after schema-change full refresh MUST refresh incrementally again!
     run_ice("INSERT INTO evo VALUES (6, 30, 1)", folder=sub)
     _, rr_e3 = run_ice("REFRESH MATERIALIZED VIEW mv_evo INCREMENTAL", folder=sub)
     assert rr_e3[0][0] == "incremental", f"expected incremental after schema full refresh, got {rr_e3}"
-    record_strategy(counts, "mv_evo", rr_e3[0][0], folder=sub)
+    record_strategy(counts, "mv_evo", rr_e3[0][0], rr_e3[0][1], folder=sub)
     check_mv_matches_live("mv_evo", "SELECT k, sum(val) AS s FROM evo GROUP BY k", folder=sub)
 
     # Column rename of a non-referenced column changes source schema_id -> falls back cleanly, keeps exact column names/types!
@@ -903,7 +910,7 @@ def run_main_suite(round_idx, counts):
     run_ice("INSERT INTO evo_star VALUES (3, 30)", folder=sub)
     _, rr_es1 = run_ice("REFRESH MATERIALIZED VIEW mv_evo_star INCREMENTAL", folder=sub)
     assert rr_es1[0][0] == "incremental"
-    record_strategy(counts, "mv_evo_star", rr_es1[0][0], folder=sub)
+    record_strategy(counts, "mv_evo_star", rr_es1[0][0], rr_es1[0][1], folder=sub)
     check_mv_matches_live("mv_evo_star", "SELECT * FROM evo_star", folder=sub)
 
     # Rename exposed column: must refuse both REFRESH INCREMENTAL and REFRESH without committing.
@@ -917,7 +924,7 @@ def run_main_suite(round_idx, counts):
     run_ice("INSERT INTO evo_star VALUES (4, 40)", folder=sub)
     _, rr_es2 = run_ice("REFRESH MATERIALIZED VIEW mv_evo_star INCREMENTAL", folder=sub)
     assert rr_es2[0][0] == "incremental", f"expected incremental after CREATE OR REPLACE, got {rr_es2}"
-    record_strategy(counts, "mv_evo_star", rr_es2[0][0], folder=sub)
+    record_strategy(counts, "mv_evo_star", rr_es2[0][0], rr_es2[0][1], folder=sub)
     check_mv_matches_live("mv_evo_star", "SELECT * FROM evo_star", folder=sub)
 
     # Type promotion on exposed column (INT -> BIGINT): must refuse both REFRESH INCREMENTAL and REFRESH without committing.
@@ -932,7 +939,7 @@ def run_main_suite(round_idx, counts):
     run_ice("INSERT INTO evo_star VALUES (6, 6000000000)", folder=sub)
     _, rr_es3 = run_ice("REFRESH MATERIALIZED VIEW mv_evo_star INCREMENTAL", folder=sub)
     assert rr_es3[0][0] == "incremental", f"expected incremental after CREATE OR REPLACE, got {rr_es3}"
-    record_strategy(counts, "mv_evo_star", rr_es3[0][0], folder=sub)
+    record_strategy(counts, "mv_evo_star", rr_es3[0][0], rr_es3[0][1], folder=sub)
     check_mv_matches_live("mv_evo_star", "SELECT * FROM evo_star", folder=sub)
 
     # Also test exact copy-count removal in Class C (removing 1 of 3 identical copies leaves 2!)
@@ -952,7 +959,7 @@ def run_main_suite(round_idx, counts):
     )
     _, rr_d = run_ice("REFRESH MATERIALIZED VIEW mv_dups INCREMENTAL", folder=sub)
     assert rr_d[0][0] == "incremental", f"expected incremental for mv_dups, got {rr_d}"
-    record_strategy(counts, "mv_dups", rr_d[0][0], folder=sub)
+    record_strategy(counts, "mv_dups", rr_d[0][0], rr_d[0][1], folder=sub)
     check_mv_matches_live("mv_dups", "SELECT k, f, s, iv FROM dups", folder=sub)
 
 

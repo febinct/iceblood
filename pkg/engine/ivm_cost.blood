@@ -1,21 +1,30 @@
-/// Manifest-based cost model for choosing between incremental and full refresh.
+/// Manifest-based cost model for choosing between incremental and full materialized view refresh.
 ///
-/// Compares estimated bytes read by incremental refresh (changed source files, join partner scans,
-/// affected-group recomputation, and storage table merge/delete scans) against a full refresh,
-/// using manifest metadata only (zero data-file I/O). Also provides the mid-execution group-ratio
-/// switch when Class B (or Class A->B fallback) touches most of the stored groups.
+/// Over object storage, bytes read and rewritten decide (incremental must stay under 50% of full
+/// scan bytes, or 80% for append-only row views, and under 50% of stored groups mid-execution).
+/// On local files, disk reads are cheap compared to storage deletes, hash joins, and Parquet
+/// rewrites, so non-append-only refreshes on non-trivial tables also count storage rows rewritten
+/// and deleted: incremental falls back to full when estimated total work (reads plus weighted
+/// storage rewrites/deletes) reaches 75% of full work, when >15% of a source changed, or when
+/// >25% of stored rows/groups are touched (both pre- and mid-execution).
 namespace engine
 
-/// Maximum estimated incremental-to-full read ratio for Class A, Class B, and Class C with deletes.
+/// Maximum estimated incremental-to-full byte ratio over object storage (merge, recompute, rows with deletes).
 pub const IVM_FULL_READ_RATIO: f64 = 0.50
-/// Maximum estimated incremental-to-full read ratio for append-only Class C (avoids rewriting storage).
+/// Maximum estimated incremental-to-full byte ratio for append-only row views (no storage read/rewrite).
 pub const IVM_APPEND_READ_RATIO: f64 = 0.80
-/// Percentage of stored groups above which Class B (or A->B fallback) switches to full refresh.
+/// Percentage of stored groups above which object-storage refreshes switch to full mid-execution.
 pub const IVM_GROUP_SWITCH_PCT: u64 = 50
+/// Percentage of stored groups above which local-file refreshes switch to full (pre- or mid-execution).
+pub const IVM_LOCAL_GROUP_SWITCH_PCT: u64 = 25
+/// Maximum source change percentage for non-append-only local-file refreshes on non-trivial tables.
+pub const IVM_LOCAL_CHANGE_PCT: u64 = 15
+/// Maximum estimated incremental-to-full work ratio on local files (counting reads, joins, deletes, rewrites).
+pub const IVM_LOCAL_WORK_RATIO: f64 = 0.75
 /// Minimum stored group count before the mid-execution group-ratio switch triggers.
 pub const IVM_MIN_GROUPS_FOR_SWITCH: u64 = 4
-/// Minimum total source bytes before pre-execution byte-ratio fallback triggers on tiny tables
-/// unless a source's row-change percentage itself exceeds the threshold.
+/// Minimum total source bytes before byte/work/local thresholds trigger on tiny tables
+/// unless a source's row-change percentage itself exceeds the object-storage limit.
 pub const IVM_MIN_COST_BYTES: u64 = 262_144
 
 /// Result of pre-execution or mid-execution cost check.
@@ -26,11 +35,12 @@ pub enum CostDecision {
 
 /// Evaluates whether incremental refresh of `cls` is expected to be cheaper than full refresh.
 /// When `force_incremental` is `true` (`REFRESH ... INCREMENTAL`), never falls back for cost.
-pub fn decide_ivm_cost(
+priv fn decide_ivm_cost(
     cls: IvmClass,
     deltas: Vec<Option<SourceDelta>>,
     storage_bytes: u64,
     storage_rows: u64,
+    local: bool,
     force_incremental: bool,
 ) -> CostDecision {
     let plan: Plan = match cls {
@@ -49,6 +59,7 @@ pub fn decide_ivm_cost(
 
     let full_bytes: u64 = 0
     let delta_bytes: u64 = 0
+    let total_changed_rows: u64 = 0
     let any_deletes: bool = false
     let max_pct: u64 = 0
     let max_pct_name: str = ""
@@ -59,6 +70,7 @@ pub fn decide_ivm_cost(
         full_bytes += sd.total_bytes
         if sd.unchanged || sd.slices.len() == 0 { continue }
         delta_bytes += sd.changed_bytes
+        total_changed_rows += sd.changed_rows
         if sd.has_deletes { any_deletes = true }
         let ratio: f64 = source_change_ratio(sd)
         if ratio > max_ratio { max_ratio = ratio }
@@ -86,12 +98,26 @@ pub fn decide_ivm_cost(
         }
     }
 
-    // Estimate storage table read + recompute read bytes by class.
-    let is_append_only_c: bool = cls is .RowsNoGroups(_) && !any_deletes
-    let storage_read: u64 = if is_append_only_c {
+    // Estimate storage table read, rewrite/delete, and recompute work by strategy.
+    let is_append_only_rows: bool = cls is .RowsNoGroups(_) && !any_deletes
+    let touched_storage_rows: u64 = if is_append_only_rows { 0 } else { std.num.min(storage_rows, total_changed_rows) }
+    let touched_storage_ratio: f64 = if is_append_only_rows || storage_rows == 0 {
+        0.0
+    } else {
+        std.num.min(1.0, touched_storage_rows.to_f64() / storage_rows.to_f64())
+    }
+    let storage_read: u64 = if is_append_only_rows {
+        0
+    } else if cls is .RowsNoGroups(_) {
+        // Row-level deletions match against storage via join + ROW_NUMBER() window.
+        storage_bytes
+    } else {
+        (storage_bytes.to_f64() * std.num.min(1.0, std.num.max(max_ratio * 2.0, touched_storage_ratio))).to_u64()
+    }
+    let storage_write_bytes: u64 = if is_append_only_rows {
         0
     } else {
-        (storage_bytes.to_f64() * std.num.min(1.0, max_ratio * 2.0)).to_u64()
+        (storage_bytes.to_f64() * touched_storage_ratio).to_u64()
     }
     let recompute_read: u64 = match cls {
         .RecomputeGroups(_) => (full_bytes.to_f64() * std.num.min(1.0, max_ratio * 2.0)).to_u64(),
@@ -103,11 +129,9 @@ pub fn decide_ivm_cost(
         return .Incremental { est_inc_bytes: est_inc, est_full_bytes: full_bytes }
     }
 
-    let limit_ratio: f64 = if is_append_only_c { IVM_APPEND_READ_RATIO } else { IVM_FULL_READ_RATIO }
+    let limit_ratio: f64 = if is_append_only_rows { IVM_APPEND_READ_RATIO } else { IVM_FULL_READ_RATIO }
     let limit_pct: u64 = (limit_ratio * 100.0).to_u64()
 
-    // Trigger full refresh when row/byte change percentage exceeds threshold, or byte cost exceeds ratio
-    // on non-trivial tables.
     if max_pct > limit_pct {
         return .Full {
             reason: "${std.num.min(max_pct, 100)}% of $max_pct_name changed",
@@ -115,22 +139,64 @@ pub fn decide_ivm_cost(
             est_full_bytes: full_bytes,
         }
     }
-    if full_bytes >= IVM_MIN_COST_BYTES && est_inc.to_f64() >= full_bytes.to_f64() * limit_ratio {
-        let why: str = if max_pct > 0 && max_pct_name.len() > 0 {
-            "${std.num.min(max_pct, 100)}% of $max_pct_name changed"
-        } else {
-            "incremental refresh would read more than a full refresh"
+
+    if full_bytes >= IVM_MIN_COST_BYTES {
+        if !local {
+            // Object storage: bytes read + storage rewrite bytes vs full scan bytes.
+            if (est_inc + storage_write_bytes).to_f64() >= full_bytes.to_f64() * limit_ratio {
+                let why: str = if max_pct > 0 && max_pct_name.len() > 0 {
+                    "${std.num.min(max_pct, 100)}% of $max_pct_name changed"
+                } else {
+                    "incremental refresh would read more than a full refresh"
+                }
+                return .Full { reason: move why, est_inc_bytes: est_inc, est_full_bytes: full_bytes }
+            }
+        } else if !is_append_only_rows {
+            // Local files: count storage rows rewritten/deleted and join/window overhead alongside source reads.
+            if max_pct > IVM_LOCAL_CHANGE_PCT {
+                return .Full {
+                    reason: "${std.num.min(max_pct, 100)}% of $max_pct_name changed",
+                    est_inc_bytes: est_inc,
+                    est_full_bytes: full_bytes,
+                }
+            }
+            if storage_rows >= IVM_MIN_GROUPS_FOR_SWITCH && storage_bytes * 10 >= full_bytes && touched_storage_rows * 100 > storage_rows * IVM_LOCAL_GROUP_SWITCH_PCT {
+                let pct: u64 = std.num.min(touched_storage_rows * 100 / storage_rows, 100)
+                return .Full {
+                    reason: "$pct% of stored rows affected",
+                    est_inc_bytes: est_inc,
+                    est_full_bytes: full_bytes,
+                }
+            }
+            let full_work: f64 = (full_bytes + storage_bytes).to_f64()
+            let row_del_extra: u64 = if cls is .RowsNoGroups(_) { storage_bytes } else { 0 }
+            let inc_work: f64 = (delta_bytes * 2 + join_probe_bytes * 2 + recompute_read * 2 + storage_read + storage_write_bytes * 3 + row_del_extra).to_f64()
+            if inc_work >= full_work * IVM_LOCAL_WORK_RATIO {
+                let why: str = if max_pct > 0 && max_pct_name.len() > 0 {
+                    "${std.num.min(max_pct, 100)}% of $max_pct_name changed"
+                } else {
+                    "incremental refresh would cost more than a full refresh"
+                }
+                return .Full { reason: move why, est_inc_bytes: est_inc, est_full_bytes: full_bytes }
+            }
+        } else if est_inc.to_f64() >= full_bytes.to_f64() * limit_ratio {
+            return .Full {
+                reason: "${std.num.min(max_pct, 100)}% of $max_pct_name changed",
+                est_inc_bytes: est_inc,
+                est_full_bytes: full_bytes,
+            }
         }
-        return .Full { reason: move why, est_inc_bytes: est_inc, est_full_bytes: full_bytes }
     }
+
     .Incremental { est_inc_bytes: est_inc, est_full_bytes: full_bytes }
 }
 
-/// Mid-execution check for Class B (and Class A->B fallback): returns `.Some(reason)` when
-/// the number of affected groups exceeds `IVM_GROUP_SWITCH_PCT` of stored groups.
-pub fn should_switch_groups_to_full(affected_groups: u64, storage_rows: u64, force_incremental: bool) -> Option<str> {
+/// Mid-execution check for merge/recompute: returns `.Some(reason)` when the number of affected
+/// groups exceeds the group switch percentage (`25%` on local files, `50%` over object storage).
+priv fn should_switch_groups_to_full(affected_groups: u64, storage_rows: u64, local: bool, force_incremental: bool, large_table: bool = true) -> Option<str> {
     if force_incremental || storage_rows < IVM_MIN_GROUPS_FOR_SWITCH { return .None }
-    if affected_groups * 100 > storage_rows * IVM_GROUP_SWITCH_PCT {
+    let limit: u64 = if local && large_table { IVM_LOCAL_GROUP_SWITCH_PCT } else { IVM_GROUP_SWITCH_PCT }
+    if affected_groups * 100 > storage_rows * limit {
         let pct: u64 = std.num.min(affected_groups * 100 / storage_rows, 100)
         return .Some("$pct% of groups affected")
     }

@@ -97,13 +97,15 @@ pub struct MergePlan {
     pub hidden: Vec<HiddenCol> = [],
 }
 
-/// How the `SemiJoin` restriction is inserted into a Class B recompute query.
+/// How the `SemiJoin` restriction is inserted into a recompute query.
 @derive(Copy, Eq, Show)
 pub enum RecomputeRoot {
     /// `SemiJoin` goes directly under `Plan.Aggregate` (or under its gather `Plan.Window`).
     Aggregate
-    /// `SemiJoin` goes directly under the lowest `Plan.Window` (or under an `Aggregate` beneath it).
+    /// `SemiJoin` goes directly under the lowest `Plan.Window`.
     Window
+    /// `SemiJoin` goes under the `Plan.Aggregate` reached through zero or more `Plan.Project` layers below the lowest `Plan.Window`.
+    WindowOverAggregate
 }
 
 /// Plan metadata for Class B (`RecomputeGroups`).
@@ -765,15 +767,16 @@ priv fn try_recompute_window(stmt: Statement, tables: Vec<TableInfo>) -> Recompu
     let saw_window: bool = false
     let all_partitions: Vec<Vec<u64>> = []
 
-    // Peel Project / Filter (QUALIFY) / Window layers.
+    // Peel Project / Filter (QUALIFY) / Window layers, stopping at the direct input of the lowest Window.
     loop {
         match cur {
             .Project { input, items } => {
                 if !saw_window { proj_chain.push(items.clone()) }
-                // If we already saw a window, check if this projection only aliases columns for an inner window.
+                else if !has_window_below(input) { break }
                 cur = input.clone()
             }
             .Filter { input, .. } => {
+                if saw_window && !has_window_below(input) { break }
                 cur = input.clone()
             }
             .Window { input, calls } => {
@@ -785,6 +788,7 @@ priv fn try_recompute_window(stmt: Statement, tables: Vec<TableInfo>) -> Recompu
                     all_partitions.push(c.partition.clone())
                 }
                 cur = input.clone()
+                if !has_window_below(cur) { break }
             }
             _ => break,
         }
@@ -800,18 +804,53 @@ priv fn try_recompute_window(stmt: Statement, tables: Vec<TableInfo>) -> Recompu
         return .Refused { reason: "windows have no common PARTITION BY column" }
     }
 
-    // Check what sits beneath the lowest Window: either a keyable base, or an Aggregate whose common keys include `common`.
+    // Every common PARTITION BY column must be delivered by the direct input of the lowest Window.
+    let win_in_outs: Vec<u64> = cur.outputs()
+    for cid in common {
+        if !win_in_outs.contains(cid) {
+            return .Refused { reason: "window PARTITION BY column is not available at base" }
+        }
+    }
+
+    // Direct input of the lowest Window is the base, unless zero-or-more Projects lead to an
+    // Aggregate and every common key maps through those Projects to a common grouping key.
+    let root: RecomputeRoot = .Window
     let base: Plan = cur.clone()
     let key_exprs: Vec<exec.Ex> = [exec.Ex.col(id, stmt.columns[id].typ) for id in common]
-    if cur is .Aggregate { input: agg_in, agg } {
+
+    let walk: Plan = cur.clone()
+    let traced: Vec<u64> = common.clone()
+    let mapped_all: bool = true
+    while walk is .Project { input, items } {
+        for ti in 0..traced.len() {
+            let tid: u64 = traced[ti]
+            let next_id: Option<u64> = .None
+            for (id, e) in items {
+                if id == tid {
+                    if e.op == .Col { next_id = .Some(e.v.to_u64()) }
+                    break
+                }
+            }
+            match next_id {
+                .Some(src) => { traced[ti] = src }
+                .None => {
+                    mapped_all = false
+                    break
+                }
+            }
+        }
+        if !mapped_all { break }
+        walk = input.clone()
+    }
+    if mapped_all && walk is .Aggregate { input: agg_in, agg } {
         let agg_common: Vec<u64> = common_grouping_keys(agg)
         let agg_common_ids: Vec<u64> = [agg.keys[pos].0 for pos in agg_common]
         let mapped_exprs: Vec<exec.Ex> = []
-        for cid in common {
-            if !agg_common_ids.contains(cid) {
+        for tid in traced {
+            if !agg_common_ids.contains(tid) {
                 return .Refused { reason: "window PARTITION BY column is not a group key" }
             }
-            for (kid, ke) in agg.keys { if kid == cid { mapped_exprs.push(ke.clone()) } }
+            for (kid, ke) in agg.keys { if kid == tid { mapped_exprs.push(ke.clone()) } }
         }
         for a in agg.aggs {
             if !is_deterministic_agg(a, []) { return .Refused { reason: "non-deterministic aggregate" } }
@@ -819,6 +858,7 @@ priv fn try_recompute_window(stmt: Statement, tables: Vec<TableInfo>) -> Recompu
         if agg_in is .Window { .. } {
             return .Refused { reason: "nested window below aggregate and window" }
         }
+        root = .WindowOverAggregate
         base = agg_in.clone()
         key_exprs = move mapped_exprs
     }
@@ -832,7 +872,7 @@ priv fn try_recompute_window(stmt: Statement, tables: Vec<TableInfo>) -> Recompu
 
     .Hit(RecomputePlan {
         stmt: stmt.clone(),
-        root: .Window,
+        root: root,
         base: move base,
         key_exprs: move key_exprs,
         key_types: move key_types,

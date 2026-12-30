@@ -517,11 +517,16 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, from_create:
             non_det_reason: non_det_reason.clone(),
             force_incremental: mode == .Incremental,
         }
-        match try_incremental_refresh(j, input, mut lake, pool)? {
-            .Applied { rows_added, rows_removed } => return ("incremental", .None, rows_added, rows_removed),
-            .Fallback { reason } => {
+        let inc_res: Result<IncrementalOutcome, Error> = try try_incremental_refresh(j, input, mut lake, pool)
+        match move inc_res {
+            .Ok(.Applied { rows_added, rows_removed }) => return ("incremental", .None, rows_added, rows_removed),
+            .Ok(.Fallback { reason }) => {
                 if mode == .Incremental { fail said("cannot refresh ${std.text.join(name, ".")} incrementally: $reason") }
                 fallback_reason = .Some(move reason)
+            }
+            .Err(e) => {
+                if mode == .Incremental || is_hard_refresh_error(e, pool) { fail e }
+                fallback_reason = .Some("incremental refresh failed: ${reason(e)}")
             }
         }
     } else {
@@ -530,6 +535,17 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, from_create:
     // 9. Full refresh: overwrite storage table with rows computed from the exact `opened` sources.
     let (added, removed) = execute_full_refresh(j, name, vi, raw_opened, opened, mut storage, next_state, next_context, fallback_reason, mut lake, pool)?
     ("full", move fallback_reason, added, removed)
+}
+
+/// Errors that must keep their normal handling (retry on conflict, or fail) even in auto refresh mode:
+/// conflicts, cancellation, memory/result/trial limits, and I/O/store/catalog/ledger/permission errors.
+priv fn is_hard_refresh_error(e: Error, pool: objstore.Pool) -> bool {
+    if pool.stopped() { return true }
+    match e {
+        .Ledger { .. } | .Catalog { .. } | .Disk { .. } | .Memory { .. }
+        | .Trial | .ResultTooLarge | .ReadOnly | .Forbidden { .. } | .Scan { .. } => true,
+        _ => false,
+    }
 }
 
 /// Populates a newly created storage table during `CREATE OR REPLACE` before switching the view.
