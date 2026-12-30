@@ -43,7 +43,11 @@ def query():
 
 
 def in_steps(q):
-    """DuckDB runs the branches of a UNION ALL in any order where one unnests, so it gets their rows one after the other."""
+    """DuckDB runs the branches of a UNION ALL in any order where one unnests, so it gets their rows one after the other. A filter above UNNEST
+    changes the order too, so it reads the elements from a table."""
+    if ') u where v%3>0) t' in q:
+        at = q.index('(select id,g,s,unnest(a) v from'); end = q.index(') u where', at)
+        c.execute(f'create or replace temp table u as {q[at + 1:end]}'); return q[:at] + 'u' + q[end + 3:]
     if ' union all ' not in q: return q
     at = q.index('(select id,g,v,s from'); end = q.index(') t', at); one, two = q[at + 1:end].split(' union all ')
     c.execute(f'create or replace temp table u as {one}'); c.execute(f'insert into u {two}')

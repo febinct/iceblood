@@ -39,7 +39,7 @@ LISTS = ['xs', 'ts', 'list_sort(xs)', 'list_sort(list_distinct(ts))', 'xs[2:k]',
 TEXTS = ['s', 'upper(s)', 's || k::varchar', "array_to_string(ts, '-')", "replace(s, 'a', ts[1])", 'substring(s, k, 3)', "{'a': xs, 'b': k}::varchar", "{'a': s}::varchar", 'ts[2]', "concat_ws('/', s, k, ts[1])", 'md5(s)', "regexp_replace(s, '[a-c]', 'z')", "case when k > 2 then s else ts[1] end",
          'to_json(ts)::varchar', "json_extract_string(to_json(ts), '$[1]')", 'lpad(s, 9, ts[1])', 'chr(k + 70)', 'reverse(s)']
 NUMBERS = ['k', 'length(s)', 'list_sum(xs)', 'list_max(xs)', 'len(xs)', 'list_position(xs, k)', 'list_contains(xs, k)::int', 'list_contains(xs, v::int)::int', 'try_cast(s as int)', 'try_cast(ts[1] as int)', 'strpos(s, ts[1])', 'list_unique(xs)', 'len(list_filter(xs, lambda x: x = v))',
-           'list_reduce(xs[1:9], lambda a, b: a + b * k, 0)', "list_aggregate(xs, 'min')", 'levenshtein(s, ts[1])', '(s like ts[1] || \'%\')::int', 'quantile_cont(k, .5) over (partition by id)']
+           'list_reduce(xs[1:9], lambda a, b: a + b * k)', "list_aggregate(xs, 'min')", 'levenshtein(s, ts[1])', '(s like ts[1] || \'%\')::int', 'quantile_cont(k, .5) over (partition by id)']
 
 
 def value(plain=False):
