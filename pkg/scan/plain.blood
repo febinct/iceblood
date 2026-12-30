@@ -372,7 +372,7 @@ pub fn OpenFooters.with<R>(o: OpenFooters, i: u64, body: |parquet.FileMetaData| 
 
 /// The footers of `files` with the statistics of the columns that are `mentioned` (or matching `ids`), or of all. Those of local files are kept
 /// for the scan and later statements.
-pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Option<Vec<str>>, ids: Vec<i32> = []) -> OpenFooters needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Option<Vec<str>>, ids: Vec<i32> = [], paths: bool = false) -> OpenFooters needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     let metas: Vec<std.sync.Shared<parquet.FileMetaData>> = Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>()
     let which: Vec<u64> = [0 for _ in files]
     let lacking: Vec<u64> = []
@@ -392,6 +392,7 @@ pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Optio
         }
         if objstore.is_local(files[i].url) && pool.footer(files[i].url) is .Some(m) {
             let more: Option<Vec<str>> = m.with(|x: parquet.FileMetaData| -> Option<Vec<str>> {
+                if paths && !has_chunk_paths(x) { return .Some([]) }
                 if x.has_leaves(.None) || mentioned is .Some(ns) && (ns.len() == 0 && ids.len() == 0 || x.has_leaves(.Some(leaves_matching(x, ns, ids)))) { .None } else { .Some(if x.row_groups.len() * x.leaves.len() <= MOST_CHUNKS { leaf_names(x) } else { decoded_names(x) }) }
             })
             if more is .Some(had) {
@@ -411,7 +412,7 @@ pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Optio
         lack_by_key.insert(move key, li)
         lacking.push(i)
     }
-    let read: Result<Vec<parquet.FileMetaData>, ScanError> = try read_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: files[i].end.clone() } for i in lacking], pool, false, if mentioned is .Some(_) { .Some(move names) } else { .None }, ids)
+    let read: Result<Vec<parquet.FileMetaData>, ScanError> = try read_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: files[i].end.clone() } for i in lacking], pool, paths, if mentioned is .Some(_) { .Some(move names) } else { .None }, ids)
     let out = OpenFooters { metas: move metas, which: move which }
     let news: Vec<parquet.FileMetaData> = match move read {
         .Ok(ms) => move ms,
@@ -985,9 +986,9 @@ priv fn footer_plan(t: tabular.Table, ids: Option<Vec<i32>>) -> FooterPlan fails
     let columns: Vec<Column> = []
     for f in t.fields {
         if ids is .Some(some) && !some.contains(f.id) { continue }
-        let plain: bool = f.id <= tabular.PLAIN_ID && f.nested.len() == 0 && f.typ != .Other
+        let plain: bool = (f.id <= tabular.PLAIN_ID || f.physical.len() > 0) && f.nested.len() == 0 && f.typ != .Other
         if !plain && t.parquet_types.len() == 0 { continue }
-        let col = Column { field_id: f.id, name: f.name.clone(), inside: .Some(f.inside), kind: if f.nested.len() > 0 { .Str } else { kind_of(f.typ) }, aliases: t.aliases_of(f.id), mapped: t.mapped, unit: unit_of(f.typ), scale: if f.typ is .Decimal { scale, .. } { scale } else { 0 } }
+        let col = Column { field_id: f.id, name: f.name.clone(), inside: .Some(f.inside), kind: if f.nested.len() > 0 { .Str } else { kind_of(f.typ) }, physical: f.physical.clone(), physical_type: f.typ, physical_width: tabular.fixed_width(f.label), aliases: t.aliases_of(f.id), mapped: t.mapped, unit: unit_of(f.typ), scale: if f.typ is .Decimal { scale, .. } { scale } else { 0 } }
         if plain { of.push(f.clone()); columns.push(move col) } else { others.push(move col) }
     }
     columns.append_move(others)
@@ -1004,12 +1005,15 @@ priv fn measure_footer(t: tabular.Table, meta: parquet.FileMetaData, mut e: tabu
         set_same(mut df, e, t, plan.spec, sf)
     }
     let cols: Vec<Option<u64>> = []
+    let refused: bool = false
     if t.parquet_types.len() > 0 {
         let layout = layout_for(meta, df, plan.spec)
         check_kinds(meta, df, layout, plan.spec)?
         cols = std.mem.take(mut layout.cols)
     } else if plan.of.len() > 0 {
-        cols = resolve_columns(meta, df, plan.spec)
+        let (found, _, error) = resolve_checked(meta, df, plan.spec)
+        cols = move found
+        refused = error is .Some(_) || needs_paths(plan.spec) && wrong_chunk(meta) is .Some(_)
     }
     e.rows = std.num.max(meta.num_rows, 0).to_u64()
     e.counted = true
@@ -1018,7 +1022,7 @@ priv fn measure_footer(t: tabular.Table, meta: parquet.FileMetaData, mut e: tabu
     e.one_group = e.groups == 1 && (e.sizes.len() == 0 || e.sizes.len() == meta.leaves.len())
     let of: view Vec<tabular.Field> = plan.of
     let columns: view Vec<Column> = plan.spec.columns
-    if of.len() == 0 { return }
+    if of.len() == 0 || refused { return }
     let leaves: Vec<u64> = [i for i in 0..meta.schema.len() if meta.schema[i].phys_type is .Some(_)]
     // Beside nested columns only those of texts are known, for [[tabular.ColumnPart.bytes]]. They don't say where a column starts.
     if e.sizes.len() == 0 {
@@ -1031,6 +1035,16 @@ priv fn measure_footer(t: tabular.Table, meta: parquet.FileMetaData, mut e: tabu
         if bytes / SPELLED_BYTES > values { e.spelled.push(of[c].id) }
     } } }
     for c in 0..of.len() {
+        if of[c].physical.len() > 0 {
+            let id: i32 = of[c].id
+            if tabular.is_partition(t, e, of[c]) || e.bounds.any(|b: tabular.Bounds| -> bool { b.field_id == id }) { continue }
+            if cols[c] is .Some(k) {
+                if compute_leaf_bound(meta, k, columns[c], of[c], e.rows, .Some(leaves[k])) is .Some(b) { put_bound(mut e, id, b) }
+                continue
+            }
+            // An absent leaf can still have a partition value or an initial default.
+            if of[c].initial != .Null || t.specs.any(|s: tabular.PartSpec| -> bool { s.fields.any(|p: tabular.PartField| -> bool { p.source_id == id }) }) { continue }
+        }
         // What the scan will refuse has no bounds that would let it do without the file.
         if cols[c] is .Some(k) && (!reads_as(plain_type(meta.schema[leaves[k]], of[c].typ == .Text), of[c].typ) || limits_of(of[c].label) is .Some(ends) && !within_limits(meta, k, columns[c], ends)) { continue }
         if cols[c] is .Some(k) { e.bounds.push(bounds_in(meta, k, columns[c], of[c], e.rows)) } else if !t.strict && !(c < df.same.len() && df.same[c]) && absent_value(df, c) == .Null { e.bounds.push(tabular.Bounds { field_id: of[c].id, lo: .None, hi: .None, values: e.rows.to_i64(), nulls: e.rows.to_i64() }) }
@@ -1067,7 +1081,7 @@ priv fn leaf_bytes(meta: parquet.FileMetaData, k: u64) -> Option<u64> {
 /// How many bytes each column takes, or each of `ids`, in a file whose columns are all fields of `t`. Otherwise nothing.
 priv fn leaf_sizes(t: tabular.Table, meta: parquet.FileMetaData, ids: Option<Vec<i32>>) -> Vec<(i32, u64)> {
     if ids is .Some(some) && some.len() == 0 { return [] }
-    if t.fields.any(|f: tabular.Field| -> bool { f.id <= tabular.PLAIN_ID && (f.nested.len() > 0 || f.inside) }) { return [] }
+    if t.fields.any(|f: tabular.Field| -> bool { f.physical.len() > 0 || f.id <= tabular.PLAIN_ID && (f.nested.len() > 0 || f.inside) }) { return [] }
     let own: Vec<i32> = [f.id for f in t.fields if f.id <= tabular.PLAIN_ID]
     if own.len() != meta.leaves.len() { return [] }
     for i in 1..own.len() { if own[i] >= own[i - 1] { return [] } }
@@ -1101,7 +1115,12 @@ priv const MEASURE_BATCH: u64 = 1024
 pub fn measure_all(t: tabular.Table, mut files: Vec<tabular.Entry>, which: Vec<u64>, ids: Vec<i32>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     if which.len() == 0 { return }
     let names: Vec<str> = []
-    for f in t.fields { if ids.contains(f.id) { names.push(f.name.clone()); names.append_cloned(t.aliases_of(f.id)) } }
+    let paths: bool = for f in t.fields {
+        if !ids.contains(f.id) { continue }
+        if f.physical.len() > 0 { break true }
+        names.push(f.name.clone())
+        names.append_cloned(t.aliases_of(f.id))
+    } else { false }
     let some: Option<Vec<i32>> = .Some(ids.clone())
     let plan = footer_plan(t, some)?
     // Deduplicate repeated versioned URLs so a file listed many times is fetched and measured once,
@@ -1115,6 +1134,8 @@ pub fn measure_all(t: tabular.Table, mut files: Vec<tabular.Entry>, which: Vec<u
             unique.push(i)
             continue
         }
+        // Exact bounds also depend on the entry's partition constants and source bounds.
+        if paths { unique.push(i); continue }
         let key: str = objstore.version_key(files[i].url)
         match seen.lookup(key) {
             .Some(src) => dups.push((i, src)),
@@ -1128,7 +1149,7 @@ pub fn measure_all(t: tabular.Table, mut files: Vec<tabular.Entry>, which: Vec<u
     while at < unique.len() {
         let end: u64 = std.num.min(at + MEASURE_BATCH, unique.len())
         let batch: Vec<u64> = unique[at..end].to_vec()
-        let metas: OpenFooters = open_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: [] } for i in batch], pool, .Some(names.clone()))?
+        let metas: OpenFooters = open_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: [] } for i in batch], pool, .Some(names.clone()), [], paths)?
         for j in 0..batch.len() {
             let result = metas.with<Result<(), ScanError>>(j, |m: parquet.FileMetaData| -> Result<(), ScanError> { try measure_footer(t, m, mut files[batch[j]], some, plan) })
             if move result is .Err(err) { metas.free(); fail move err }
@@ -1152,7 +1173,7 @@ pub fn measure_all(t: tabular.Table, mut files: Vec<tabular.Entry>, which: Vec<u
 /// bounds for `ids` where the column resolves by field id (as in a scan) as plain UTF-8 text.
 pub fn measure_iceberg_text(t: tabular.Table, mut files: Vec<tabular.Entry>, which: Vec<u64>, ids: Vec<i32>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     if t.parquet_types.len() > 0 { return }
-    let of: Vec<tabular.Field> = [f.clone() for f in t.fields if ids.contains(f.id) && f.typ == .Text && f.nested.len() == 0 && !f.inside]
+    let of: Vec<tabular.Field> = [f.clone() for f in t.fields if f.physical.len() == 0 && ids.contains(f.id) && f.typ == .Text && f.nested.len() == 0 && !f.inside]
     if of.len() == 0 || which.len() == 0 { return }
     let names: Vec<str> = []
     for f in of { names.push(f.name.clone()); names.append_cloned(t.aliases_of(f.id)) }

@@ -416,6 +416,9 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
             out.columns[c].limits = limits_told(f.typ, f.declared[0])
             out.columns[c].step = step_told(f.typ, f.declared[0])
         }
+        out.columns[c].physical = f.physical.clone()
+        out.columns[c].physical_type = f.typ
+        if f.physical.len() > 0 { out.columns[c].physical_width = tabular.fixed_width(f.label) }
         out.columns[c].aliases = t.aliases_of(f.id)
         out.columns[c].inside = .Some(f.inside)
         out.columns[c].mapped = t.mapped
@@ -450,7 +453,7 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
         for c in 0..out.columns.len() {
             let col: view Column = out.columns[c]
             if rules.lookup(col.field_id) is .Some(i) {
-                if t.strict_roots && (col.field_id > tabular.PLAIN_ID || col.mapped || col.aliases.len() > 0 || col.inside == .Some(true) || col.part is .Some(_) || col.nested.len() > 0) {
+                if t.strict_roots && (col.field_id > tabular.PLAIN_ID || col.physical.len() > 0 || col.mapped || col.aliases.len() > 0 || col.inside == .Some(true) || col.part is .Some(_) || col.nested.len() > 0) {
                     fail .Column { name: col.name.clone(), why: "needs a plain top-level field without aliases for strict root matching" }
                 }
                 out.parquet_types.push((c, t.parquet_types[i].1.clone()))
@@ -593,7 +596,7 @@ priv fn absent_values(e: tabular.Entry, t: tabular.Table, spec: ScanSpec, sf: Sp
 
 /// Notes which columns have one value all through `e`, and takes it from the metadata: that of an identity
 /// partition, as Iceberg's own readers do (`PartitionUtil.constantsMap`), or the one both bounds agree on.
-priv fn set_same(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: ScanSpec, sf: SpecFields) {
+priv fn set_same(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: ScanSpec, sf: SpecFields, use_stats: bool = true) {
     if f.same.len() != spec.columns.len() { f.same = [false for _ in spec.columns] }
     if !sf.has_file_val && (!sf.has_part_specs || e.partition.len() == 0) && e.bounds.len() == 0 {
         for c in 0..spec.columns.len() {
@@ -610,7 +613,7 @@ priv fn set_same(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: Scan
         let of: view tabular.Field = t.fields[fi]
         if sf.has_file_val && file_value(e, col.field_id) is .Some(_) { f.same[c] = true; continue }
         if of.typ == .Unknown || (sf.has_part_specs && e.partition.len() > 0 && tabular.is_partition(t, e, of)) { f.same[c] = f.absent[c] != .Unread; continue }
-        if e.bounds.len() == 0 { continue }
+        if !use_stats || e.bounds.len() == 0 { continue }
         let v: Const = match tabular.only_value(of, e) {
             .Some(.Null) => .Null,
             .Some(.Int(x)) => .Int(x),
@@ -860,7 +863,8 @@ priv fn plan_bare(move t: tabular.Table, move known: Option<Vec<tabular.Entry>>,
         if numbers { f.start = starts.lookup(aged_url(e)) ?? 0 }
         if format == .Json { f.form = json_form(e.format) }
         if format == .Csv { f.csv = csv_form(e.format) catch { _ => fail bad_table(e.url, "invalid CSV format description") } }
-        if want_counts { set_same(mut f, e, t, spec, sf) }
+        // Identity partitions supply values even when statistics are disabled.
+        if want_counts || t.typed { set_same(mut f, e, t, spec, sf, want_counts) }
         if format == .Positions { set_path(mut f, e, spec) }
         if has_hits { if hits.get_view(e.url) is .Some(h) {
             f.keep = [x.to_u64() for x in h.rows]
