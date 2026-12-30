@@ -1105,6 +1105,11 @@ priv fn Parser.expr_list(mut p: Parser) -> Vec<Expr> fails { SyntaxError } {
 pub fn Parser.expr(mut p: Parser) -> Expr fails { SyntaxError } {
     p.enter()?
     let beside: u64 = p.tall
+    if p.tokens[p.i].kind == .Word && p.tokens[p.i].text == "lambda" && p.at_lambda() {
+        let e: Expr = p.lambda_expr(beside)?
+        p.depth -= 1
+        return e
+    }
     let left: Expr = p.and_expr()?
     if p.is_word("or") {
         let (all, most): (Vec<Expr>, u64) = ([move left], p.tall)
@@ -1951,12 +1956,23 @@ pub fn takes_lambda(name: str) -> bool {
     }
 }
 
+/// `lambda x, y: body` as a standalone expression (e.g., in `CREATE MACRO` or parenthesized).
+@cold
+priv fn Parser.lambda_expr(mut p: Parser, beside: u64) -> Expr fails { SyntaxError } {
+    p.i += 1
+    let params: Vec<str> = p.param_names()?
+    p.expect_symbol(":")?
+    let body: Expr = p.expr()?
+    p.grow(beside, HEAVY)?
+    Expr.Lambda { params: move params, body: move body, arrow: .None }
+}
+
 /// `e` as a lambda, if it is `x -> body` or `(x, y) -> body`. Where a lambda goes, DuckDB never takes `->` for the
 /// operator of JSON. Everywhere else, the body included, it is that operator.
-priv fn Parser.arrow_lambda(p: Parser, e: Expr) -> Option<Expr> fails { SyntaxError } {
+priv fn arrow_lambda_of(text: str, e: Expr) -> Option<Expr> fails { SyntaxError } {
     let .Call { call } = e else { return .None }
     // The function has the same name, but not the same text.
-    if call.name != "json_extract" || !p.text[call.at..].starts_with("->") { return .None }
+    if call.name != "json_extract" || !text[call.at..].starts_with("->") { return .None }
     let of: Vec<Expr> = match call.args[0] {
         .Row { items } => items.clone(),
         .Call { call: row } if row.name == "row" => row.args.clone(),
@@ -1969,6 +1985,8 @@ priv fn Parser.arrow_lambda(p: Parser, e: Expr) -> Option<Expr> fails { SyntaxEr
     if params.len() == 0 || params.len() != of.len() { fail SyntaxError { at: call.at, what: "Invalid lambda parameters! Parameters must be unqualified comma-separated names like x or (x, y)." } }
     .Some(Expr.Lambda { params: move params, body: call.args[1].clone(), arrow: .Some(call.at) })
 }
+
+priv fn Parser.arrow_lambda(p: Parser, e: Expr) -> Option<Expr> fails { SyntaxError } { arrow_lambda_of(p.text, e)? }
 
 /// What a call takes: an expression, a lambda, or a value with a name, which goes to `named`.
 priv fn Parser.argument(mut p: Parser, mut c: Call) fails { SyntaxError } {
@@ -2201,6 +2219,7 @@ pub fn Parser.call(mut p: Parser, t: Token, before: u64 = 0) -> Call fails { Syn
             while p.more() { p.argument(mut c)? }
         }
         if takes_lambda(c.name) && before < 2 && c.args.len() + before > 1 && p.arrow_lambda(c.args[1 - before])? is .Some(e) { c.args[1 - before] = e.clone() }
+        if c.name == "invoke" && before == 0 && c.args.len() > 0 && p.arrow_lambda(c.args[0])? is .Some(e) { c.args[0] = e.clone() }
         if p.is_word("order") { c.order = p.order_by()? }
         c.ignore = p.nulls_said()
     }

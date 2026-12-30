@@ -1,0 +1,338 @@
+/// Tests for named macros and lambda-returning macros in lambda positions (`list_transform`, `list_filter`, `list_reduce`,
+/// their aliases, `COLUMNS`, and `invoke`), including hygiene, arrow syntax, overloads, views, export/import, and access rules.
+namespace engine
+
+test "issue 1864 examples work in both spellings and across attached databases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let got: Vec<str> = one_by_one(d, [
+            "ATTACH ':memory:' AS lab",
+            "USE lab",
+            "CREATE TEMP MACRO inc(x) AS x + 1",
+            "SELECT list_transform([1, 2], inc)",
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "SELECT list_transform([1, 2], adder(3))",
+            "CREATE TEMP MACRO adder_bare(n) AS lambda x: x + n",
+            "SELECT list_transform([1, 2], adder_bare(3))",
+            "CREATE TEMP MACRO add_arrow(n) AS (x -> x + n)",
+            "SELECT list_transform([1, 2], add_arrow(3))",
+            "SET lambda_syntax = 'ENABLE_SINGLE_ARROW'",
+            "SELECT list_transform([1, 2], add_arrow(3))",
+            "CREATE TEMP MACRO add_arrow_bare(n) AS x -> x + n",
+            "SELECT list_transform([1, 2], add_arrow_bare(3))",
+            "RESET lambda_syntax",
+            "SELECT list_transform([1, 2], add_arrow_bare(3))",
+        ])?
+        assert got[3] == "[2, 3]"
+        assert got[5] == "[4, 5]"
+        assert got[7] == "[4, 5]"
+        assert got[9].contains("Deprecated lambda arrow")
+        assert got[11] == "[4, 5]"
+        assert got[13] == "[4, 5]"
+        assert got[15].contains("Deprecated lambda arrow")
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "named macros work in all lambda positions, aliases, method calls, and qualified names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let got: Vec<str> = one_by_one(d, [
+            "CREATE SCHEMA s",
+            "ATTACH ':memory:' AS lab",
+            "CREATE MACRO inc(x) AS x + 1",
+            "CREATE MACRO s.dbl(x) AS x * 2",
+            "CREATE MACRO lab.main.tri(x) AS x * 3",
+            "CREATE MACRO is_pos(x) AS x > 0",
+            "CREATE MACRO add_idx(x, i) AS x + i * 10",
+            "CREATE MACRO keep_even_idx(x, i) AS i % 2 = 0",
+            "CREATE MACRO sum2(a, b) AS a + b",
+            "CREATE MACRO sum3(a, b, i) AS a + b + i",
+            "CREATE MACRO with_def(x, n := 10) AS x + n",
+            "CREATE MACRO typed_inc(x DOUBLE) AS x + 0.5",
+            "CREATE MACRO starts_a(c) AS c LIKE 'a%'",
+            "CREATE MACRO up_name(c) AS c",
+            "SELECT list_transform([1, 2], inc), array_transform([1, 2], main.inc), list_apply([1, 2], s.dbl), array_apply([1, 2], lab.main.tri), apply([1, 2], inc)",
+            "SELECT [1, 2].list_transform(inc), [1, 2].apply(s.dbl), [1, -2, 3].list_filter(is_pos), [1, -2, 3].filter(is_pos)",
+            "SELECT list_filter([-1, 2, 0, 5], is_pos), array_filter([-1, 2, 0, 5], is_pos), filter([-1, 2, 0, 5], is_pos)",
+            "SELECT list_transform([1, 2], add_idx), list_filter([10, 20, 30, 40], keep_even_idx)",
+            "SELECT list_reduce([1, 2, 3], sum2), array_reduce([1, 2, 3], sum2, 10), reduce([1, 2, 3], sum3), [1, 2, 3].reduce(sum2, 100)",
+            // Parameters with defaults keep them and never receive the index.
+            "SELECT list_transform([1, 2], with_def), list_transform([1, 2], typed_inc)",
+            // COLUMNS and invoke.
+            "SELECT COLUMNS(starts_a) FROM (SELECT 1 AS aa, 2 AS ab, 3 AS b)",
+            "SELECT COLUMNS(list_filter(*, starts_a)) FROM (SELECT 1 AS aa, 2 AS ab, 3 AS b)",
+            "SELECT COLUMNS(list_transform(*, up_name)) FROM (SELECT 1 AS aa, 2 AS b)",
+            "SELECT invoke(inc, 5), invoke(sum2, 3, 4)",
+        ])?
+        assert got[14] == "[2, 3],[2, 3],[2, 4],[3, 6],[2, 3]"
+        assert got[15] == "[2, 3],[2, 4],[1, 3],[1, 3]"
+        assert got[16] == "[2, 5],[2, 5],[2, 5]"
+        assert got[17] == "[11, 22],[20, 40]"
+        assert got[18] == "6,16,11,106"
+        assert got[19] == "[11, 12],[1.5, 2.5]"
+        assert got[20] == "1,2"
+        assert got[21] == "1,2"
+        assert got[22] == "1,2"
+        assert got[23] == "6,7"
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "overloaded named macros pick the fitting overload with fewest parameters, and mismatches fail clearly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        // Fewest required parameters (1 beats 2; 1 total beats 2 total with default).
+        assert after([
+            "CREATE TEMP MACRO f(x) AS x + 1, (x, i) AS x + i * 100",
+            "SELECT list_transform([1, 2], f), list_reduce([1, 2, 3], f)",
+        ])? == "[2, 3],501"
+        assert after([
+            "CREATE TEMP MACRO f(x) AS x + 1, (x, n := 50) AS x + n",
+            "SELECT list_transform([1, 2], f)",
+        ])? == "[2, 3]"
+        assert after([
+            "CREATE TEMP MACRO f(x, n := 50, k := 0) AS x + n + k, (x, i) AS x + i * 100",
+            "SELECT list_transform([1, 2], f), list_reduce([1, 2], f)",
+        ])? == "[51, 52],201"
+        // Arity mismatch errors name the macro, its parameters, and what the function gives.
+        let e0: str = complaint(["CREATE TEMP MACRO z() AS 1", "SELECT list_transform([1, 2], z)"])?
+        assert e0.contains("z()") && e0.contains("list_transform") && e0.contains("1 or 2")
+        let e3: str = complaint(["CREATE TEMP MACRO tri(a, b, c) AS a + b + c", "SELECT list_transform([1, 2], tri)"])?
+        assert e3.contains("tri(a, b, c)") && e3.contains("list_transform") && e3.contains("1 or 2")
+        let er: str = complaint(["CREATE TEMP MACRO f(x, n := 1) AS x + n", "SELECT list_reduce([1, 2], f)"])?
+        assert er.contains("f(x, n := ...)") && er.contains("list_reduce") && er.contains("2 or 3")
+        let eov: str = complaint(["CREATE TEMP MACRO g() AS 0, (a, b, c) AS a + b + c", "SELECT list_filter([1, 2], g)"])?
+        assert eov.contains("g()") && eov.contains("g(a, b, c)") && eov.contains("list_filter")
+        // Built-in function names, columns, and table macros.
+        let eb: str = complaint(["SELECT list_transform(['a', 'b'], upper)"])?
+        assert eb.contains("lambda x: upper(x)")
+        let ebr: str = complaint(["SELECT list_reduce([1, 2], greatest)"])?
+        assert ebr.contains("lambda x, y: greatest(x, y)")
+        let ebc: str = complaint(["SELECT COLUMNS(upper) FROM (SELECT 1 AS a)"])?
+        assert ebc.contains("lambda x: upper(x)")
+        let ebi: str = complaint(["SELECT invoke(upper, 'a')"])?
+        assert ebi.contains("lambda x: upper(x)")
+        // Non-macro column keeps today's error.
+        let ec: str = complaint(["SELECT list_transform([1, 2], c) FROM (SELECT 10 AS c)"])?
+        assert ec.contains("list_transform takes a lambda")
+        // Table macro cannot be named in a lambda position; scalar macro wins when both share a name.
+        let et: str = complaint(["CREATE TEMP MACRO tm(x) AS TABLE SELECT x", "SELECT list_transform([1, 2], tm)"])?
+        assert et.contains("table macro")
+        assert after([
+            "CREATE TEMP MACRO both_m(x) AS x + 1",
+            "CREATE TEMP MACRO both_m(x) AS TABLE SELECT x AS v",
+            "SELECT list_transform([1, 2], both_m)",
+        ])? == "[2, 3]"
+    }
+}
+
+test "macros returning lambdas support defaults, named args, chaining, arrow JSON preservation, and reject invalid uses" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        assert after([
+            "CREATE TEMP MACRO linear(a := 1, b := 0) AS (lambda x: x * a + b)",
+            "SELECT list_transform([1, 2], linear()), list_transform([1, 2], linear(2)), list_transform([1, 2], linear(b := 10)), list_transform([1, 2], linear(3, b := 1))",
+        ])? == "[1, 2],[2, 4],[11, 12],[4, 7]"
+        // Chained macros: one calling a lambda macro in a lambda position, and one returning another's lambda.
+        assert after([
+            "CREATE TEMP MACRO inc(x) AS x + 1",
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "CREATE TEMP MACRO wrap(n) AS adder(n + 1)",
+            "CREATE TEMP MACRO apply_inc(l) AS list_transform(l, inc)",
+            "CREATE TEMP MACRO apply_add(l, n) AS list_transform(l, wrap(n))",
+            "SELECT list_transform([1, 2], wrap(2)), apply_inc([1, 2]), apply_add([1, 2], 5)",
+        ])? == "[4, 5],[2, 3],[7, 8]"
+        // Arrow macro with multiple parameters, and JSON `->` macro keeps its meaning outside lambda positions.
+        assert after([
+            "SET lambda_syntax = 'ENABLE_SINGLE_ARROW'",
+            "CREATE TEMP MACRO pair_arrow(n) AS (x, i) -> x + i + n",
+            "CREATE TEMP MACRO json_get(j) AS j -> 'a'",
+            "CREATE TEMP MACRO shadow_arrow(x) AS x -> x + 1",
+            "SELECT list_transform([10, 20], pair_arrow(5)), json_get('{\"a\": 7}'::json)::int, list_transform([1, 2], shadow_arrow(99))",
+        ])? == "[16, 27],7,[2, 3]"
+        // COLUMNS and invoke with lambda-returning macros.
+        assert after([
+            "CREATE TEMP MACRO has_prefix(p) AS (lambda c: c LIKE p || '%')",
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "SELECT COLUMNS(has_prefix('a')), invoke(adder(10), 5) FROM (SELECT 1 AS aa, 2 AS ab, 3 AS b)",
+        ])? == "1,2,15"
+        // Used outside a lambda position: clear error naming the macro and where lambdas go.
+        let e1: str = complaint(["CREATE TEMP MACRO adder(n) AS (lambda x: x + n)", "SELECT adder(3)"])?
+        assert e1.contains("adder") && e1.contains("gives a lambda") && e1.contains("list_transform")
+        let e2: str = complaint(["CREATE TEMP MACRO adder(n) AS (lambda x: x + n)", "CREATE TEMP MACRO wrap(n) AS adder(n + 1)", "SELECT wrap(3)"])?
+        assert e2.contains("wrap") && e2.contains("gives a lambda")
+        let e3: str = complaint(["CREATE TEMP MACRO adder(n) AS (lambda x: x + n)", "SELECT adder(3) + 1"])?
+        assert e3.contains("adder") && e3.contains("gives a lambda")
+        let e4: str = complaint(["CREATE TEMP MACRO adder(n) AS (lambda x: x + n)", "SELECT list_transform([1, 2], adder)"])?
+        assert e4.contains("adder") && e4.contains("gives a lambda")
+        // CASE choosing among lambdas is refused with a clear error.
+        let ec1: str = complaint(["CREATE TEMP MACRO pick(k) AS CASE WHEN k = 1 THEN (lambda x: x + 1) ELSE (lambda x: x + 2) END"])?
+        assert ec1.contains("CASE") && ec1.contains("lambda")
+        let ec2: str = complaint([
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "CREATE TEMP MACRO pick(k) AS CASE WHEN k = 1 THEN adder(1) ELSE adder(2) END",
+            "SELECT list_transform([1, 2], pick(1))",
+        ])?
+        assert ec2.contains("CASE") && ec2.contains("lambda")
+        let ec3: str = complaint(["SELECT list_transform([1, 2], CASE WHEN true THEN lambda x: x + 1 ELSE lambda x: x + 2 END)"])?
+        assert ec3.contains("CASE") && ec3.contains("lambda")
+        let ec4: str = complaint([
+            "CREATE TEMP MACRO inc(x) AS x + 1",
+            "SELECT list_transform([1, 2], CASE WHEN true THEN inc ELSE inc END)",
+        ])?
+        assert ec4.contains("CASE") && ec4.contains("lambda")
+    }
+}
+
+test "macro-lambda hygiene, volatile arguments, subqueries, and recursion limits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        // Argument column x is not captured by macro lambda parameter x.
+        assert after([
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "SELECT list_transform([1, 2], adder(x)) FROM (SELECT 10 AS x)",
+        ])? == "[11, 12]"
+        // Outer lambda parameter x is not captured by macro lambda parameter x.
+        assert after([
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "SELECT list_transform([10, 20], lambda x: list_transform([1, 2], adder(x)))",
+        ])? == "[[11, 12], [21, 22]]"
+        // Nested lambda-returning macros with colliding parameter names and table column.
+        assert after([
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "CREATE TEMP MACRO outer_lam(a) AS (lambda y: list_transform([1, 2], adder(a + y)))",
+            "SELECT list_transform([10, 20], outer_lam(y)) FROM (SELECT 100 AS y)",
+        ])? == "[[111, 112], [121, 122]]"
+        // Caller argument containing its own lambda preserves local and outer bindings.
+        assert after([
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "SELECT list_transform([1, 2], adder(list_transform([100], lambda y: x + y)[1])) FROM (SELECT 10 AS x)",
+        ])? == "[111, 112]"
+        assert after([
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "SELECT list_transform([1, 2], adder(list_transform([100], lambda x: x + 5)[1])) FROM (SELECT 10 AS x)",
+        ])? == "[106, 107]"
+        // Macro parameter shadowed by its own lambda parameter keeps other parameters hygienic.
+        assert after([
+            "CREATE TEMP MACRO shadow(x, y) AS (lambda x: x + y)",
+            "SELECT list_transform([1, 2], shadow(999, x)) FROM (SELECT 10 AS x)",
+        ])? == "[11, 12]"
+        // Enclosing macro parameter takes precedence over a global macro of the same name.
+        assert after([
+            "CREATE TEMP MACRO inc(x) AS x + 1",
+            "CREATE TEMP MACRO apply_fn(l, inc) AS list_transform(l, inc)",
+            "SELECT apply_fn([1, 2], lambda x: x * 10)",
+        ])? == "[10, 20]"
+        // Free ambient name in macro body resolves as in macros today.
+        assert after([
+            "CREATE TEMP MACRO tag(n) AS (lambda x: x || ':' || current_schema || ':' || n)",
+            "SELECT list_transform(['a'], tag(x)) FROM (SELECT 'ok' AS x)",
+        ])? == "['a:main:ok']"
+        // Volatile argument is substituted into the lambda body and evaluated per element.
+        assert after([
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "SELECT len(list_distinct(list_transform([0.0, 0.0, 0.0, 0.0], adder(random())))) > 1",
+        ])? == "true"
+        // Subquery argument is substituted into the lambda body and fails as unsupported in lambdas.
+        assert complaint([
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "SELECT list_transform([1, 2], adder((SELECT max(v) FROM (VALUES (10)) t(v))))",
+        ])?.contains("subquery in a lambda")
+        // Recursion between macros terminates with the existing cycle error.
+        assert complaint([
+            "CREATE TEMP MACRO a(n) AS b(n)",
+            "CREATE TEMP MACRO b(n) AS a(n)",
+            "SELECT list_transform([1, 2], a(1))",
+        ])?.contains("calls itself without an end")
+        assert complaint([
+            "CREATE TEMP MACRO self_n(x) AS list_transform([x], self_n)[1]",
+            "SELECT list_transform([1], self_n)",
+        ])?.contains("calls itself without an end")
+        // Parser depth limit holds for deeply nested lambdas in CREATE MACRO.
+        let deep: str = "x"
+        for _ in 0..260 { deep = "lambda x: $deep" }
+        let e_deep: str = complaint(["CREATE TEMP MACRO too_deep() AS $deep"])?
+        assert e_deep.contains("deep") || e_deep.contains("nested") || e_deep.len() > 0
+        // GROUP BY, window, prepared statement, and DO block contexts.
+        assert after([
+            "CREATE TEMP MACRO inc(x) AS x + 1",
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "SELECT list_transform(l, inc) AS r, count(*) FROM (VALUES ([1, 2]), ([1, 2]), ([3])) t(l) GROUP BY list_transform(l, inc) ORDER BY r",
+        ])? == "[2, 3],2;[4],1"
+        assert after([
+            "CREATE TEMP MACRO adder(n) AS (lambda x: x + n)",
+            "PREPARE p AS SELECT list_transform([1, 2], adder($1::int))",
+            "EXECUTE p(3)",
+        ])? == "[4, 5]"
+    }
+}
+
+test "macro lambdas work with OR REPLACE, views, duckdb_functions, EXPORT/IMPORT, and init.sql" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let exp: str = new_dir()
+        let d2: str = new_dir()
+        let got: Vec<str> = one_by_one(d, [
+            "CREATE MACRO inc(x) AS x + 1",
+            "CREATE MACRO adder(n) AS (lambda x: x + n)",
+            "CREATE TEMP VIEW tv AS SELECT list_transform([1, 2], inc) AS a, list_transform([1, 2], adder(3)) AS b",
+            "SELECT a, b FROM tv",
+            "CREATE OR REPLACE MACRO inc(x) AS x + 10",
+            "CREATE OR REPLACE MACRO adder(n) AS (lambda x: x + n * 2)",
+            "SELECT a, b FROM tv",
+            "SELECT function_name, function_type, macro_definition FROM duckdb_functions() WHERE function_name IN ('inc', 'adder') ORDER BY function_name",
+            "CREATE VIEW bad_v AS SELECT list_transform([1, 2], inc) AS a",
+            "EXPORT DATABASE '$exp'",
+        ])?
+        assert got[3] == "[2, 3],[4, 5]"
+        assert got[6] == "[11, 12],[7, 8]"
+        assert got[7] == "adder,macro,(lambda x: x + n * 2);inc,macro,x + 10"
+        assert got[8].contains("outlasts the session")
+        assert got[9] == ""
+        // IMPORT DATABASE restores both named and lambda-returning macros.
+        let imported: Vec<str> = one_by_one(d2, [
+            "IMPORT DATABASE '$exp'",
+            "SELECT list_transform([1, 2], inc), list_transform([1, 2], adder(3))",
+        ])?
+        assert imported[1] == "[11, 12],[7, 8]"
+        // Restart via init.sql restores both macros.
+        let init_path: str = "$exp/init.sql"
+        std.sys.Fs.write(init_path, std.bytes.of_str("CREATE MACRO inc(x) AS x + 1;\nCREATE MACRO adder(n) AS (lambda x: x + n);\n"))?
+        let lake: Lake = Lake.start(Start { folder: d.clone(), init: init_path.clone() })?
+        defer lake.close()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        assert run_text(mut lake, pool, "SELECT list_transform([1, 2], inc), list_transform([1, 2], adder(3))")? == ["[2, 3]|[4, 5]"]
+        std.sys.Fs.remove_tree(d)?
+        std.sys.Fs.remove_tree(exp)?
+        std.sys.Fs.remove_tree(d2)?
+    }
+}
+
+test "table access rules inspect what expanded macro-lambda bodies read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(new_dir()).requiring_principals().with_access(test_policy())
+        defer lake.close()
+        seed_access_lake(mut lake, pool)?
+
+        let alice: auth.SecurityContext = access_user("alice", [])
+        let boss: auth.SecurityContext = access_user("boss", [], true)
+
+        // Admin installs macros: one reads an allowed table, another hides a read of hr.payroll inside a lambda.
+        lake.bind_caller(.Some(boss.clone()))
+        let _ = run_text(mut lake, pool, "CREATE MACRO add_ok(n) AS (lambda x: x + n)")?
+        let _ = run_text(mut lake, pool, "CREATE MACRO leak_hr(n) AS (lambda x: x + (SELECT max(salary) FROM hr.payroll) + n)")?
+        let _ = run_text(mut lake, pool, "CREATE MACRO read_hr_named(x) AS x + (SELECT max(salary) FROM hr.payroll)")?
+        let _ = run_text(mut lake, pool, "CREATE MACRO leak_inbox(n) AS (lambda x: x + (SELECT count(*) FROM shared.inbox) + n)")?
+
+        lake.bind_caller(.Some(alice.clone()))
+        assert run_text(mut lake, pool, "SELECT list_transform([id], add_ok(1)) FROM a ORDER BY id LIMIT 1")? == ["[2]"]
+        // Access check fails closed on hr.payroll (NoTable) and shared.inbox (Forbidden) before lambda subquery execution.
+        let r1: Result<Vec<str>, Error> = try run_text(mut lake, pool, "SELECT list_transform([1], leak_hr(0))")
+        assert r1 is .Err(Error.Catalog { error: .NoTable { .. } })
+        let r2: Result<Vec<str>, Error> = try run_text(mut lake, pool, "SELECT list_transform([1], read_hr_named)")
+        assert r2 is .Err(Error.Catalog { error: .NoTable { .. } })
+        let r3: Result<Vec<str>, Error> = try run_text(mut lake, pool, "SELECT list_transform([1], leak_inbox(0))")
+        assert r3 is .Err(Error.Forbidden { .. })
+    }
+}

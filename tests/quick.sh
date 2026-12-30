@@ -221,6 +221,7 @@ syntax/dynamic.py 1 20
 syntax/do_blocks.py 1 20
 syntax/lambda_syntax.py
 syntax/macro_names.py 1 40
+syntax/macro_lambdas.py 1 30
 syntax/expressions.py
 syntax/collate.py 1 300
 zones/clocks.py 1 100

@@ -44,7 +44,7 @@ EXECUTE recent(region := 'eu');
 
 - **Lifetime**: Everything lasts until the session ends. Put statements into [`init.sql`](storage.md#configuring-catalogs-with-initsql-and-attach) to have them in every session. `SET VARIABLE` there takes a constant, not a query.
 - **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views. Sequences that are [stored](tables.md#sequences) work there. Temporary ones don't, since every request starts from the same session.
-- **Macros**: Overloading by arity (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. Column references in arguments always resolve in the calling query. A macro with one aggregate can be called with `OVER (...)`. A scalar and a table macro may share a name: `DROP MACRO` drops the scalar one first, `DROP MACRO TABLE` the table one. `CREATE MACRO` rejects columns that are not parameters, but unlike DuckDB does not check tables, functions, and the subqueries in it.
+- **Macros**: Overloading by arity (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. Column references in arguments always resolve in the calling query. A macro with one aggregate can be called with `OVER (...)`. A scalar and a table macro may share a name: `DROP MACRO` drops the scalar one first, `DROP MACRO TABLE` the table one. `CREATE MACRO` rejects columns that are not parameters, but unlike DuckDB does not check tables, functions, and the subqueries in it. A scalar macro can also be passed by name or return a lambda in a lambda position (see [Nested types and lambdas](#nested-types-and-lambdas)); as with ordinary macro expansion, volatile and expensive arguments (such as `random()` or a subquery) are substituted into the expanded body rather than evaluated once before the call.
 - **Schemas**: Macros, types, and sequences can be created in one (`CREATE MACRO s.f(x) AS ...`) and are then only found by that name or after `USE s`. `DROP SCHEMA s` drops them. The schema does not have to exist for macros, types, and temporary sequences.
 - **Variables**: `$name` outside `PREPARE` reads the variable `name` and fails if it isn't set, where `getvariable('name')` gives `NULL`. `EXECUTE` takes named parameters without a value from the variables of the same names.
 - **Temporary tables**: Support everything that Iceberg tables do, including `UPDATE`, `MERGE`, `ALTER TABLE`, and indexes. Their files are kept in `temp_directory`, uncompressed unless `write.parquet.compression-codec` is set, and removed when the session ends.
@@ -190,6 +190,11 @@ Lists, structs, and maps can be compared, sorted, grouped, joined on, and unnest
 
 As in DuckDB 2.0.1, the deprecated arrow syntax, `list_transform(l, x -> x + 1)` or `list_reduce(l, (a, b) -> a + b)`, needs `SET lambda_syntax = 'ENABLE_SINGLE_ARROW'`. In the lambda argument of a list function and in `COLUMNS(...)`, `->` always introduces a lambda; everywhere else, including inside the lambda body, it extracts from JSON: `list_transform(l, x -> (x -> 'a'))`.
 
+As an extension over DuckDB 2.0.1, scalar macros can be used wherever a lambda is taken (`list_transform`, `list_filter`, `list_reduce`, their aliases, `COLUMNS`, and `invoke`):
+
+- **Named macro**: passing a bare or qualified scalar macro name (`list_transform([1, 2], inc)`) stands for a lambda over its parameters without defaults (defaults are kept; overloaded macros pick the fitting overload with fewest parameters). Built-in function names (`upper`) and table macros are not accepted.
+- **Macro returning a lambda**: `CREATE MACRO adder(n) AS (lambda x: x + n)` (with or without parentheses, or `x -> ...` when the caller's `lambda_syntax` allows arrows) expands hygienically in lambda positions (`list_transform([1, 2], adder(x))`) and fails elsewhere. `CASE` choosing among lambdas is not supported. Arguments are substituted into the expanded lambda body just as in ordinary macros (`adder(random())` evaluates `random()` per element; `adder((SELECT ...))` fails as a subquery in a lambda).
+
 ## Row pattern matching
 
 `MATCH_RECOGNIZE` (SQL:2016) matches a regular expression over ordered rows. This query finds V-shaped price movements:
@@ -305,6 +310,7 @@ What a DuckDB user may notice. See [Functions](functions.md#intentional-differen
 - `DECIMAL` sums and products past 38 digits that fit in 128 bits, and products with a scale above 38, as `DOUBLE`
 - Casts between `BIGNUM` and `DECIMAL`, `FLOAT`, `BOOLEAN`, and `BLOB`
 - `TIMESTAMP_NS` compared with a `TIMESTAMP` outside of its range
+- Named scalar macros (`list_transform(l, inc)`) and macros returning lambdas (`CREATE MACRO adder(n) AS (lambda x: x + n)`) in lambda positions
 
 ## Unsupported SQL features
 
