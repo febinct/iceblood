@@ -1,0 +1,124 @@
+/// table_inspector binds the schema itself, then walks DuckDB's private
+/// storage catalog. Inspect the caller's Iceberg snapshots for that scan.
+namespace engine
+
+priv fn database_inspector(fs: Vec<extension.Function>, name: str) -> bool {
+    if !same_name(name, "inspect_database") { return false }
+    let (current, named) = (false, false)
+    for f in fs {
+        if !same_name(f.name, name) || !f.sql_function() || !f.is_table() { continue }
+        if f.extension_name != "table_inspector" || !f.dynamic() || f.aggregate || f.optional != 0
+            || f.positional != f.args.len() || f.flags & (extension.VARIADIC | extension.TABLE_INPUT_MASK) != 0 { return false }
+        if f.args.len() == 0 { current = true }
+        else if f.args == [4u64] { named = true }
+        else { return false }
+    }
+    current && named
+}
+
+priv fn inspector_columns() -> Vec<(str, str)> {
+    [("database_name", "varchar"), ("schema_name", "varchar"), ("table_name", "varchar"),
+        ("persisted_data_bytes", "bigint"), ("index_bytes", "bigint")]
+}
+
+priv fn check_inspector_result(schema: extension.TableSchema, at: u64) fails { exec.Error } {
+    let fields: Vec<extension.Field> = []
+    for (name, typ) in inspector_columns() {
+        fields.push(extension.Field { name: name.clone(), kind: if typ == "bigint" { 2 } else { 4 } })
+    }
+    if fields != schema.fields { fail at_error(at, "unsupported inspect_database result schema") }
+}
+
+priv fn inspector_database(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>, lake: Lake) -> str
+    needs { objstore.Host } fails { exec.Error }
+{
+    if args.len() > 1 || named.len() > 0 { fail at_error(at, "inspect_database takes at most one positional argument") }
+    if args.len() == 0 { return lake.database() }
+    let b = new_binder([], known, lake.now())
+    let arg = bind_expr(mut b, args[0])?
+    if b.params.len() > 0 || b.pending.len() > 0 || !cache_expression(arg) || arg.draws() {
+        fail at_error(at, "inspect_database requires a constant database name")
+    }
+    let db = exec.constant(arg)?
+    if db.typ != .Text || db.op != .Const { fail at_error(at, "inspect_database requires a non-null text database name") }
+    only_like(lake.databases(), db.s) ?? fail at_error(at, "Catalog '${db.s}' does not exist")
+}
+
+/// Keep the database prefix on attached catalogs, even under USE. An
+/// unnamed --folder has no prefix until a database or schema is selected.
+priv fn inspector_spaces(db: str, mut lake: Lake, pool: objstore.Pool) -> (u64, Vec<Vec<str>>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let persistent = "inspect_database() requires a persistent database"
+    if lake.mount_called(db) is .Some(_) { fail said("inspect_database requires a native Iceberg catalog") }
+    if lake.folder_called(db) is .Some(k) {
+        if lake.folders[k].temp { fail said(persistent) }
+        let spaces: Vec<Vec<str>> = [[db.clone()]]
+        spaces.append_move(lake.namespaces_of(db, pool)?)
+        return (1, move spaces)
+    }
+    if db == lake.database() && lake.root.len() > 0 {
+        let spaces: Vec<Vec<str>> = [[]]
+        spaces.append_move(all_spaces([], mut lake, pool)?)
+        return (0, move spaces)
+    }
+    if lake.rest.len() == 0 { fail said(persistent) }
+    (1, lake.namespaces_of(db, pool)?)
+}
+
+priv fn inspector_add(bytes: u64, n: u64) -> u64 fails { Error } {
+    if n > std.i64.MAX.to_u64() - bytes { fail said("inspect_database size exceeds BIGINT") }
+    bytes + n
+}
+
+/// Count each live data file once. Search indexes have separate Puffin
+/// allocations, while lookup Bloom filters are already in the data files.
+priv fn inspector_sizes(t: tabular.Table, pool: objstore.Pool) -> (u64, u64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if t.external is .Some(_) { fail said("inspect_database cannot measure external tables") }
+    let files = scan.data_files(t, pool) catch { e => fail scan_error(e) }
+    let seen: Set<str> = Set.new()
+    let (data, indexes): (u64, u64) = (0, 0)
+    for f in files {
+        if !seen.insert(f.url.clone()) { continue }
+        if f.size >= tabular.MOST_COUNTED.to_u64() { fail said("inspect_database requires a known data file size") }
+        data = inspector_add(data, f.size)?
+    }
+    if t.statistics.len() > 0 {
+        let texts = scan.text_indexes(t, pool) catch { e => fail scan_error(e) }
+        let vectors = scan.vector_indexes(t, pool) catch { e => fail scan_error(e) }
+        for x in texts { for p in x.parts { indexes = inspector_add(indexes, p.bytes)? } }
+        for x in vectors { for p in x.parts { indexes = inspector_add(indexes, p.bytes)? } }
+        for f in t.fields {
+            if f.typ != .Geometry { continue }
+            let parts = scan.spatial_parts(t, f.id, files, pool) catch { e => fail scan_error(e) }
+            for p in parts { indexes = inspector_add(indexes, p.bytes)? }
+        }
+    }
+    (data, indexes)
+}
+
+priv fn inspector_query(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool) -> sql.Query
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let db = inspector_database(args, named, at, known, lake) catch { e => fail located(text, e) }
+    let (prefix, spaces) = inspector_spaces(db, mut lake, pool)?
+    let rows: Vec<Vec<sql.Expr>> = []
+    for space in spaces {
+        let schema = if space.len() == prefix { MAIN.clone() } else { space[space.len() - 1].clone() }
+        if std.text.lower(schema) is "information_schema" | "pg_catalog" { continue }
+        let names = lake.tables(space, pool)?
+        for path in names {
+            if !stays_inside(path) || is_place(path) || lake.mounted(path) is .Some(_) {
+                fail said("inspect_database requires a native Iceberg table")
+            }
+            check_trigger_source(path, lake)?
+        }
+        for t in open_tables(names, mut lake, pool)? {
+            let (data, indexes) = inspector_sizes(t.table, pool)?
+            rows.push([word(db), word(schema), word(t.path[t.path.len() - 1]), number_of(data), number_of(indexes)])
+        }
+    }
+    typed_values_query(inspector_columns(), move rows)
+}
