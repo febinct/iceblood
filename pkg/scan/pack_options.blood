@@ -1,0 +1,225 @@
+/// Options carried inside [[JsonForm]] for formats packed as JSON lines (`.Xml` and `.Xlsx`).
+///
+/// Every user-supplied string is hex-encoded when serialized into an entry's format text so
+/// embedded `\0`, `|`, `,`, or newline bytes never collide with field separators.
+namespace scan
+
+/// How XML attributes are turned into JSON fields.
+@derive(Copy, Eq, Show)
+pub enum XmlAttrMode {
+    Columns
+    Prefixed
+    Discard
+}
+
+/// How empty XML elements are represented in JSON.
+@derive(Copy, Eq, Show)
+pub enum XmlEmpty {
+    Null
+    Object
+    String
+}
+
+/// How XML namespace prefixes are handled on element and attribute names.
+@derive(Copy, Eq, Show)
+pub enum XmlNamespaces {
+    Strip
+    Keep
+}
+
+/// Converter options for XML files packed as newline-delimited JSON objects.
+@derive(Eq, Show)
+pub struct XmlPack {
+    /// Outer compression applied before XML decoding (`.None`, `.Gzip`, or `.Zstd`).
+    pub compression: Packing = .None,
+    /// Element name or `//name` selecting records; empty selects children of the root.
+    pub record_element: str = "",
+    /// Expected or enclosing root element name; empty accepts any root.
+    pub root_element: str = "",
+    pub attr_mode: XmlAttrMode = .Columns,
+    pub attr_prefix: str = "@",
+    /// Element names or `\0`-joined paths forced to JSON arrays even when appearing once.
+    /// Entries starting with `\0` match any depth by element name; others match by `\0`-joined path from record root.
+    pub force_list: Vec<str> = [],
+    /// `\0`-joined paths forced to JSON objects (`{"#text": ...}`) even when a row has scalar text only.
+    pub force_struct: Vec<str> = [],
+    /// `\0`-joined paths of known nested struct fields (depth >= 2) from sniffing or `columns`.
+    pub nested_known: Vec<str> = [],
+    /// `\0`-joined paths typed as `JSON` or `MAP`, where arbitrary children/repeats/structs are allowed.
+    pub allow_any: Vec<str> = [],
+    /// `\0`-joined `(parent, plain_attr_name)` paths where an attribute collides with a sibling child element anywhere in the table.
+    pub colliding_attrs: Vec<str> = [],
+    /// Text values turned into JSON null.
+    pub nullstr: Vec<str> = [],
+    pub all_varchar: bool = false,
+    pub empty_elements: XmlEmpty = .Null,
+    pub namespaces: XmlNamespaces = .Strip,
+    /// Schema/nesting depth limit (-1 for unlimited up to parser limit).
+    pub max_depth: i64 = -1,
+    /// Column names in output order, when fixed from sniffing or user `columns`.
+    pub column_order: Vec<str> = [],
+    /// Whether each file becomes a single `{"xml": "..."}` row (`read_xml_objects`).
+    pub objects: bool = false,
+    /// Enforce inferred/declared list and struct boundaries so repeats/structs never leak as JSON text into scalar columns.
+    pub check_schema: bool = false,
+    /// Reject elements or attributes not in `column_order` / `nested_known` (single-file inferred schema).
+    pub check_unknown: bool = false,
+}
+
+/// Header-row handling for XLSX sheets.
+@derive(Copy, Eq, Show)
+pub enum XlsxHeader {
+    Auto
+    Yes
+    No
+}
+
+/// Converter options for XLSX sheets packed as newline-delimited JSON objects.
+@derive(Eq, Show)
+pub struct XlsxPack {
+    /// Sheet name to read; empty reads the first sheet.
+    pub sheet: str = "",
+    /// Cell range such as `A1:D10`; empty reads the used range.
+    pub range: str = "",
+    pub header: XlsxHeader = .Auto,
+    pub all_varchar: bool = false,
+    pub empty_as_varchar: bool = false,
+    pub stop_at_empty: Option<bool> = .None,
+    pub ignore_errors: bool = false,
+}
+
+priv fn pack_hex_str(s: str) -> str { std.enc.hex_str(s) }
+
+priv fn pack_unhex_str(s: str) -> str fails { std.Malformed } {
+    std.bytes.to_str(std.enc.hex_decode_vec(s)?)?
+}
+
+/// Encodes a list of strings without ambiguity between `[]` (encoded as `"-"`) and `[""]` (encoded as `""`).
+priv fn pack_hex_list(xs: Vec<str>) -> str {
+    if xs.len() == 0 { return "-" }
+    std.text.join([std.enc.hex_str(x) for x in xs], ",")
+}
+
+priv fn pack_unhex_list(s: str) -> Vec<str> fails { std.Malformed } {
+    if s == "-" { return [] }
+    let out: Vec<str> = []
+    for item in s.split(",") { out.push(pack_unhex_str(item)?) }
+    out
+}
+
+priv fn encode_xml_pack(x: XmlPack) -> str {
+    let comp: str = match x.compression { .Gzip => "g", .Zstd => "z", _ => "" }
+    let attr: str = match x.attr_mode { .Columns => "c", .Prefixed => "p", .Discard => "d" }
+    let empty: str = match x.empty_elements { .Null => "n", .Object => "o", .String => "s" }
+    let ns: str = match x.namespaces { .Strip => "s", .Keep => "k" }
+    let flags: str = "${if x.all_varchar { "v" } else { "" }}${if x.objects { "o" } else { "" }}${if x.check_schema { "s" } else { "" }}${if x.check_unknown { "u" } else { "" }}"
+    let parts: Vec<str> = [
+        move comp,
+        pack_hex_str(x.record_element),
+        pack_hex_str(x.root_element),
+        move attr,
+        pack_hex_str(x.attr_prefix),
+        pack_hex_list(x.force_list),
+        pack_hex_list(x.force_struct),
+        pack_hex_list(x.nullstr),
+        move empty,
+        move ns,
+        "${x.max_depth}",
+        pack_hex_list(x.column_order),
+        move flags,
+        pack_hex_list(x.nested_known),
+        pack_hex_list(x.allow_any),
+        pack_hex_list(x.colliding_attrs),
+    ]
+    std.text.join(parts, "|")
+}
+
+priv fn decode_xml_pack(s: str) -> XmlPack fails { std.Malformed } {
+    let p: Vec<str> = s.split("|")
+    if p.len() != 16 { fail std.Malformed { at: s.len() } }
+    let comp: Packing = match p[0] {
+        "" => .None,
+        "g" => .Gzip,
+        "z" => .Zstd,
+        _ => fail std.Malformed { at: 0 },
+    }
+    let attr_mode: XmlAttrMode = match p[3] {
+        "c" => .Columns,
+        "p" => .Prefixed,
+        "d" => .Discard,
+        _ => fail std.Malformed { at: 0 },
+    }
+    let empty_elements: XmlEmpty = match p[8] {
+        "n" => .Null,
+        "o" => .Object,
+        "s" => .String,
+        _ => fail std.Malformed { at: 0 },
+    }
+    let namespaces: XmlNamespaces = match p[9] {
+        "s" => .Strip,
+        "k" => .Keep,
+        _ => fail std.Malformed { at: 0 },
+    }
+    let max_depth: i64 = std.text.parse_i64(p[10]) catch { _ => fail std.Malformed { at: 0 } }
+    XmlPack {
+        compression: comp,
+        record_element: pack_unhex_str(p[1])?,
+        root_element: pack_unhex_str(p[2])?,
+        attr_mode: attr_mode,
+        attr_prefix: pack_unhex_str(p[4])?,
+        force_list: pack_unhex_list(p[5])?,
+        force_struct: pack_unhex_list(p[6])?,
+        nested_known: pack_unhex_list(p[13])?,
+        allow_any: pack_unhex_list(p[14])?,
+        colliding_attrs: pack_unhex_list(p[15])?,
+        nullstr: pack_unhex_list(p[7])?,
+        all_varchar: p[12].contains("v"),
+        empty_elements: empty_elements,
+        namespaces: namespaces,
+        max_depth: max_depth,
+        column_order: pack_unhex_list(p[11])?,
+        objects: p[12].contains("o"),
+        check_schema: p[12].contains("s"),
+        check_unknown: p[12].contains("u"),
+    }
+}
+
+priv fn encode_xlsx_pack(x: XlsxPack) -> str {
+    let hdr: str = match x.header { .Auto => "a", .Yes => "y", .No => "n" }
+    let stop: str = match x.stop_at_empty { .None => "a", .Some(true) => "y", .Some(false) => "n" }
+    let flags: str = "${if x.all_varchar { "v" } else { "" }}${if x.empty_as_varchar { "e" } else { "" }}${if x.ignore_errors { "i" } else { "" }}"
+    let parts: Vec<str> = [
+        pack_hex_str(x.sheet),
+        pack_hex_str(x.range),
+        move hdr,
+        move stop,
+        move flags,
+    ]
+    std.text.join(parts, "|")
+}
+
+priv fn decode_xlsx_pack(s: str) -> XlsxPack fails { std.Malformed } {
+    let p: Vec<str> = s.split("|")
+    if p.len() != 5 { fail std.Malformed { at: s.len() } }
+    let header: XlsxHeader = match p[2] {
+        "a" => .Auto,
+        "y" => .Yes,
+        "n" => .No,
+        _ => fail std.Malformed { at: 0 },
+    }
+    let stop_at_empty: Option<bool> = match p[3] {
+        "a" => .None,
+        "y" => .Some(true),
+        "n" => .Some(false),
+        _ => fail std.Malformed { at: 0 },
+    }
+    XlsxPack {
+        sheet: pack_unhex_str(p[0])?,
+        range: pack_unhex_str(p[1])?,
+        header: header,
+        all_varchar: p[4].contains("v"),
+        empty_as_varchar: p[4].contains("e"),
+        stop_at_empty: stop_at_empty,
+        ignore_errors: p[4].contains("i"),
+    }
+}

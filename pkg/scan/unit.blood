@@ -306,6 +306,11 @@ priv fn unit_leaves(cols: Vec<Option<u64>>, nests: Vec<Nest>) -> Vec<Option<u64>
 priv fn resolve_columns(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) -> Vec<Option<u64>> { resolve_all(meta, df, spec).0 }
 
 priv fn resolve_all(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) -> (Vec<Option<u64>>, Vec<Nest>) {
+    let (cols, nests, _) = resolve_checked(meta, df, spec)
+    (move cols, move nests)
+}
+
+priv fn resolve_checked(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) -> (Vec<Option<u64>>, Vec<Nest>, Option<(u64, str)>) {
     let has_ids: bool = false
     if !df.by_name { for i in 1..meta.schema.len() { if meta.schema[i].field_id is .Some(_) { has_ids = true } } }
     let out: Vec<Option<u64>> = Vec.filled<Option<u64>>(spec.columns.len(), .None)
@@ -319,7 +324,7 @@ priv fn resolve_all(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) ->
         // The place of a row isn't in any file.
         if spec.is_made(c) { continue }
         let want: view Column = spec.columns[c]
-        if want.nested.len() > 0 || want.part is .Some(_) { continue }
+        if want.physical.len() > 0 || want.nested.len() > 0 || want.part is .Some(_) { continue }
         if has_ids && want.field_id >= 0 {
             links.push((c, by_id.lookup(want.field_id) ?? links.len()))
             by_id.insert(want.field_id, links.len() - 1)
@@ -334,6 +339,8 @@ priv fn resolve_all(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) ->
             by_alias.insert(a.clone(), links.len() - 1)
         }
     }
+    // Groups and repeated leaves where a link expects a single value, and leaves with the id of an earlier one.
+    let odd: Vec<Odd> = []
     let leaf: u64 = 0
     // The groups around the next element: how many of their children are still to come, and what their names start those of their
     // fields with, and their paths of [[tabular.path_name]]s, which only aliases are compared with.
@@ -355,13 +362,22 @@ priv fn resolve_all(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) ->
         let kids: i64 = (e.num_children ?? 0).to_i64()
         let path: str = if by_alias.len() == 0 { "" } else if own.len() > 0 { "$told${tabular.path_name(own[i])}" } else { "$told${tabular.path_name(e.name)}" }
         let name: view str = if own.len() > 0 { own[i] } else { e.name }
+        if kids > 0 || meta.leaves[leaf].repetition == .Repeated {
+            let inside: Option<bool> = .Some(around.len() > 0)
+            if has_ids && e.field_id is .Some(id) && by_id.lookup(id) is .Some(at) { odd.push(Odd { link: at, why: not_single(e, kids) }) }
+            if by_name.len() > 0 && by_name.lookup("$within$name") is .Some(at) { odd.push(Odd { link: at, inside: inside, why: not_single(e, kids) }) }
+            if by_alias.len() > 0 && by_alias.lookup(path) is .Some(at) { odd.push(Odd { link: at, inside: inside, why: not_single(e, kids) }) }
+        }
         if kids > 0 {
             around.push((kids, "$within$name.", "$path."))
             continue
         }
         // What a list or a map holds is no column of its own.
         if meta.leaves[leaf].repetition != .Repeated {
-            if has_ids && e.field_id is .Some(id) && by_id.lookup(id) is .Some(at) { set_all(links, at, leaf, .None, spec, mut out) }
+            if has_ids && e.field_id is .Some(id) && by_id.lookup(id) is .Some(at) {
+                if out[links[at].0] is .Some(_) { odd.push(Odd { link: at, twice: true, why: "is there more than once" }) }
+                set_all(links, at, leaf, .None, spec, mut out)
+            }
             let named: Option<u64> = if by_name.len() > 0 { by_name.lookup("$within$name") } else { .None }
             let mapped: Option<u64> = if by_alias.len() > 0 { by_alias.lookup(path) } else { .None }
             if (named is .Some(_) || mapped is .Some(_)) && (around.len() > 0 || met.lookup(name) is .None) {
@@ -371,12 +387,17 @@ priv fn resolve_all(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) ->
         }
         leaf += 1
     }
+    let es: Vec<Element> = if needs_paths(spec) { elements_of(meta.schema) } else { [] }
+    let index: Map<str, Option<u64>> = exact_index(meta.schema, es)
+    let error: Option<(u64, str)> = exact_leaves(meta, spec, df, es, index, mut out)
     match_loosely(meta, spec, mut out)
+    if error is .None && spec.strict_roots && spec.parquet_types.len() > 0 && df.format == .Parquet { error = resolve_roots(meta, df, spec, mut out) }
+    if error is .None && odd.len() > 0 && df.format == .Parquet { error = first_odd(odd, links, spec, df, out) }
     // Not where rows without the column have a default.
-    for c in 0..out.len() { if out[c] is .Some(k) && absent_value(df, c) == .Null && is_null_leaf(meta, k) { out[c] = .None } }
+    for c in 0..out.len() { if spec.columns[c].physical.len() == 0 && out[c] is .Some(k) && absent_value(df, c) == .Null && is_null_leaf(meta, k) { out[c] = .None } }
     for c in 0..df.same.len() { if df.same[c] { out[c] = .None } }
-    let nests: Vec<Nest> = find_nests(meta, own, spec, has_ids, if df.fars.len() > 0 && spec.nearest is .Some(x) { .Some(x.col) } else { .None }, mut out)
-    (move out, move nests)
+    let nests: Vec<Nest> = find_nests(meta, own, spec, index, has_ids, if df.fars.len() > 0 && spec.nearest is .Some(x) { .Some(x.col) } else { .None }, mut out)
+    (move out, move nests, move error)
 }
 
 /// Whether the type of leaf `k` is that of nulls, as writers give a column that has no value in a whole file. It is stored as numbers and
@@ -431,7 +452,7 @@ priv fn match_loosely(meta: parquet.FileMetaData, spec: ScanSpec, mut out: Vec<O
     let tops: Vec<u64> = []
     for c in 0..spec.columns.len() {
         let want: view Column = spec.columns[c]
-        if want.field_id > tabular.PLAIN_ID || out[c] is .Some(_) || want.nested.len() > 0 || want.part is .Some(_) { continue }
+        if want.mapped || want.physical.len() > 0 || want.field_id > tabular.PLAIN_ID || out[c] is .Some(_) || want.nested.len() > 0 || want.part is .Some(_) { continue }
         if names.len() == 0 {
             names = leaf_names(meta)
             let es: Vec<Element> = elements_of(meta.schema)
@@ -460,11 +481,13 @@ priv fn leaf_names(meta: parquet.FileMetaData) -> Vec<str> {
 
 /// The footer in `tail`, the end of a file, as far as a scan of `spec` needs it. See [[parquet.read_metadata_tail]].
 priv fn footer_for(tail: [u8], size: u64, df: DataFile, spec: ScanSpec) -> Result<parquet.FileMetaData, u64> fails { parquet.Error } {
+    if needs_paths(spec) { return parquet.read_metadata_tail_with_key(tail, size, df.encryption_key)? }
     parquet.read_metadata_choosing_with_key(tail, size, df.encryption_key, |m: parquet.FileMetaData| -> Vec<bool> { wanted_leaves(m, df, spec) })?
 }
 
 /// [[footer_for]] reusing a worker's [[parquet.SchemaCache]] across files of the same scan.
 priv fn footer_for_cached(tail: [u8], size: u64, df: DataFile, spec: ScanSpec, mut sc: parquet.SchemaCache, stamp: u64, reuse: bool) -> Result<parquet.FileMetaData, u64> fails { parquet.Error } {
+    if needs_paths(spec) { return parquet.read_metadata_tail_with_key(tail, size, df.encryption_key)? }
     parquet.read_metadata_choosing_with_key_cached(tail, size, df.encryption_key, mut sc, stamp, |m: parquet.FileMetaData| -> Vec<bool> { wanted_leaves(m, df, spec) }, reuse)?
 }
 
@@ -474,6 +497,7 @@ priv fn local_footer_for(data: [u8], df: DataFile, spec: ScanSpec, pool: objstor
     let cacheable: bool = df.frozen && df.encryption_key.len() == 0
     if cacheable && pool.footer(df.url) is .Some(kept) {
         let lacks: Option<Vec<bool>> = kept.with(|m: parquet.FileMetaData| -> Option<Vec<bool>> {
+            if needs_paths(spec) { return (if has_chunk_paths(m) { .None } else { .Some([]) }) }
             let want: Vec<bool> = wanted_leaves(m, df, spec)
             if m.has_leaves(.Some(want.clone())) { return .None }
             let had: Vec<str> = decoded_names(m)
@@ -504,7 +528,20 @@ priv fn leaves_wanted(meta: parquet.FileMetaData, l: Layout, spec: ScanSpec) -> 
     out
 }
 
+/// The scan numbers positions across row groups. Some writers leave the file total at zero.
+priv fn check_vector_position(meta: parquet.FileMetaData, url: str, last: u64) fails { ScanError } {
+    if last < meta.num_rows.to_u64() { return }
+    let rows: u64 = 0
+    for g in meta.row_groups { rows += g.num_rows.to_u64() }
+    if last >= rows { fail bad_table(url, "a deletion vector with position $last outside a file of $rows rows") }
+}
+
 priv fn check_kinds(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec) fails { ScanError } {
+    if df.validate_vector && df.deleted.max() is .Some(last) { check_vector_position(meta, df.url, last)? }
+    if l.narrow.len() > 0 && l.error is .None { check_narrow(meta, df, l, spec)? }
+    if needs_paths(spec) && wrong_chunk(meta) is .Some(path) { fail .Column { name: path.clone(), why: "has a mismatched Parquet column chunk in ${objstore.shown_url(df.url)}" } }
+    if l.error is .Some((c, why)) { fail .Column { name: spec.columns[c].name.clone(), why: "$why in ${objstore.shown_url(df.url)}" } }
+    if df.format == .Parquet && spec.parquet_types.len() > 0 { check_parquet_types(meta, df, l, spec)? }
     for n in l.nests {
         if n.misfit.len() > 0 { fail .Column { name: spec.columns[n.col].name.clone(), why: "has ${n.misfit} in ${objstore.shown_url(df.url)}" } }
         for p in n.pieces { if p.typed == .Unfit { fail .Column { name: spec.columns[n.col].name.clone(), why: "keeps ${if p.name.len() > 0 { "the field ${p.name}" } else { "values" }} of a variant in a way that none can have" } } }
@@ -515,7 +552,10 @@ priv fn check_kinds(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: S
             fail .Column { name: want.name.clone(), why: "has values in ${objstore.shown_url(df.url)} and is of the type of nulls in the first file. `union_by_name = true` finds a type for both" }
         }
         if want.of is .Some(t) && !(c < df.same.len() && df.same[c]) && want.nested.len() == 0 && !is_borrowed(l.nests, spec, c) { check_type(meta, df, l.cols[c], want, t)? }
-        if l.cols[c] is .Some(k) && !is_borrowed(l.nests, spec, c) { check_kind(meta, k, want)? } else if absent_value(df, c) == .Unread {
+        if l.cols[c] is .Some(k) && !is_borrowed(l.nests, spec, c) {
+            if want.physical.len() > 0 && absent_value(df, c) != .Null && is_null_leaf(meta, k) { continue }
+            check_kind(meta, k, want)?
+        } else if absent_value(df, c) == .Unread {
             fail .Column { name: spec.columns[c].name.clone(), why: "has a default or partition value of an unsupported type" }
         }
     }
@@ -861,6 +901,12 @@ priv fn plan_units_prepared(
 ) -> Vec<Unit> fails { parquet.Error } {
     let out: Vec<Unit> = []
     let first_row: u64 = first_row_at ?? 0
+    // Keep a stored null leaf for pruning against its own statistics. Materialize NULL
+    // without asking a reader for the destination type to decode its placeholder storage.
+    let nulls: Vec<u64> = []
+    for c in 0..cols.len() {
+        if spec.columns[c].physical.len() > 0 && cols[c] is .Some(k) && absent_value(df, c) != .Null && is_null_leaf(meta, k) { nulls.push(c) }
+    }
     let start_g: u64 = if first_row_at is .Some(_) { from } else { 0 }
     let kept: u64 = 0
     let ng: u64 = meta.row_groups.len()
@@ -931,13 +977,15 @@ priv fn plan_units_prepared(
                 filter = false
                 stats.proven += 1
             }
-            let col: UnitColumn = plan_column(meta, g, cols[c], file_len, bytes, at, filter, spec.columns[c].part is .Some(_), spec.columns[c].unit, opt, filter || !is_only_filtered(spec, df, c))?
+            let stored_null: bool = nulls.contains(c)
+            let col: UnitColumn = plan_column(meta, g, if stored_null { .None } else { cols[c] }, file_len, bytes, at, filter, spec.columns[c].part is .Some(_), spec.columns[c].unit, opt, filter || !is_only_filtered(spec, df, c))?
             col.spec.raw = spec.columns[c].kind == .Str
             col.used = filter || spec.columns[c].output
-            col.absent = absent_value(df, c)
+            if !stored_null { col.absent = absent_value(df, c) }
             u.columns.push(move col)
         }
         for n in nests {
+            for c in n.nulls { u.columns[c].absent = .Null }
             for s in n.shreds {
                 let col: UnitColumn = plan_column(meta, g, .Some(s.leaf), file_len, bytes, at, false, true, s.unit, opt)?
                 col.spec.raw = s.text

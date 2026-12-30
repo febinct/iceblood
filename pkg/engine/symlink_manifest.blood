@@ -45,13 +45,8 @@ pub struct SymlinkPending {
     priv part_entries: Vec<tabular.Entry>,
 }
 
-/// Whether any table in `tables` is a symlink table whose manifests have not been read yet.
-priv fn has_pending_symlinks(tables: Vec<TableInfo>) -> bool {
-    tables.any(|t: TableInfo| -> bool { t.symlink.len() > 0 })
-}
-
 /// Lists symlink manifest files under `ext.location`, validates their partition paths, and emits a stub [[TableInfo]]
-/// whose manifest bodies are read after predicate pushdown in [[resolve_symlinks]].
+/// whose manifest bodies are read after predicate pushdown in [[resolve_pending]].
 priv fn open_symlink_table(path: Vec<str>, table: tabular.Table, ext: tabular.External, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, objstore.Host } fails { Error } {
     may_open(lake)?
     let patterns: Vec<str> = allowed_patterns(lake.lockdown, [ext.location.clone()]) catch { e => fail located("", e) }
@@ -94,7 +89,7 @@ priv fn open_symlink_table(path: Vec<str>, table: tabular.Table, ext: tabular.Ex
         manifest_hive: move manifest_hive,
         part_entries: move part_entries,
     }
-    out.push(TableInfo { path: path.clone(), table: move stub_table, symlink: [move pending], origin: move origin })
+    out.push(TableInfo { path: path.clone(), table: move stub_table, pending: [.Symlink(move pending)], origin: move origin })
 }
 
 /// Builds the placeholder table with identity partition spec over `part_ids` and one partition-only entry per manifest.
@@ -188,47 +183,6 @@ priv fn manifest_part_source(location: str, full: str, top: Vec<tabular.Field>, 
 }
 
 // ---- Deferred resolution after predicate pushdown ----
-
-/// Resolves all pending symlink tables in `tables` using partition filters extracted from optimized statement `s`.
-/// Returns whether any symlink table was resolved (requiring one re-bind).
-priv fn resolve_symlinks(s: Statement, mut tables: Vec<TableInfo>, lake: Lake, pool: objstore.Pool, limits: Limits) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    if !has_pending_symlinks(tables) { return false }
-    let wants: Vec<Wants> = wants_of(s, tables)
-    let n: u64 = tables.len()
-    for k in 0..n {
-        if tables[k].symlink.len() == 0 { continue }
-        let items: Vec<SymlinkPending> = std.mem.take(mut tables[k].symlink)
-        let pending: SymlinkPending = items[0].clone()
-        let chosen: Vec<u64> = choose_manifests(tables[k].table, pending.part_entries, wants[k])
-        resolve_one_symlink(move pending, chosen, lake, pool, limits, mut tables, k)?
-    }
-    true
-}
-
-/// Indices of manifests that may satisfy at least one scan's partition predicates.
-///
-/// Neither `bind*` nor `optimize` inspects `TableInfo.files`, `TableInfo.only`, `TableInfo.table.snapshot`,
-/// or row counts (`optimize` takes only `Statement` and `ScanOptions`, never `tables` or `TableStats`), so
-/// no rewrite in the probe can treat a pending stub as empty or small. Consequently, `w.specs.len() == 0`
-/// holds only when the query algebraically eliminates every scan of the table (e.g., `WHERE false`, `LIMIT 0`,
-/// contradictory predicates, unreferenced CTE, or empty join partner), and the final re-bound and
-/// re-optimized plan (run with the same `now`, `regclasses`, `pg_wire`, and `ScanOptions`) eliminates it
-/// identically.
-priv fn choose_manifests(stub: tabular.Table, entries: Vec<tabular.Entry>, w: Wants) -> Vec<u64> {
-    if w.specs.len() == 0 { return [] }
-    let filters: Vec<Vec<tabular.Pred>> = scan.filters_of(stub, w.specs)
-    if filters.len() == 0 || stub.specs.len() == 0 || stub.specs[0].fields.len() == 0 {
-        return [i for i in 0..entries.len()]
-    }
-    let spec: view tabular.PartSpec = stub.specs[0]
-    let out: Vec<u64> = []
-    for i in 0..entries.len() {
-        if filters.any(|ps: Vec<tabular.Pred>| -> bool { tabular.entry_may_match(stub, spec, entries[i], ps) }) {
-            out.push(i)
-        }
-    }
-    out
-}
 
 /// One occurrence of a target path listed in a manifest.
 @derive(Copy)

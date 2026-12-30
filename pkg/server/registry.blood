@@ -42,6 +42,8 @@ pub struct Entry {
     priv need: u64 = 0,
     /// Who else may have its answer.
     priv alike: engine.ForOthers = .No,
+    /// Whether `--query-timeout` requested cancellation of this query.
+    priv timed_out: bool = false,
     /// When something last happened to it.
     priv touched_ns: u64,
 }
@@ -351,16 +353,42 @@ pub fn Registry.break_off(mut r: Registry, id: str, f: Fault, now: u64) {
     r.finish(id, false, now)
 }
 
-/// Cancels a query, and returns the slot that must stop.
-pub fn Registry.cancel(mut r: Registry, id: str, now: u64) -> Option<u64> {
+/// Cancels a query with `why`, and returns the slot that must stop.
+pub fn Registry.cancel_with(mut r: Registry, id: str, why: Fault, now: u64) -> Option<u64> {
     let i: u64 = r.find(id)?
     if r.entries[i].state is .Done | .Failed | .Cancelled { return .None }
     r.become(i, .Cancelled)
-    r.entries[i].fault = .Some(cancelled())
+    r.entries[i].fault = .Some(why.clone())
     r.entries[i].touched_ns = now
     r.free_at(i)
     r.entries[i].slot
 }
+
+/// Cancels a query, and returns the slot that must stop.
+pub fn Registry.cancel(mut r: Registry, id: str, now: u64) -> Option<u64> { r.cancel_with(id, cancelled(), now) }
+
+/// Marks a query on an engine as timed out by `--query-timeout`, and returns the slot to stop.
+/// Non-streaming entries stay `.Running` so an already-committed write is not reported as cancelled.
+pub fn Registry.timeout(mut r: Registry, id: str, now: u64) -> Option<u64> {
+    let .Some(i) = r.find(id) else {
+        if (try r.add(id, now, "")).is_ok() {
+            let _ = r.cancel_with(id, timed_out(), now)
+            if r.find(id) is .Some(j) { r.entries[j].timed_out = true }
+        }
+        return .None
+    }
+    if r.entries[i].state is .Done | .Failed | .Cancelled { return .None }
+    r.entries[i].timed_out = true
+    if r.entries[i].flow is .Some(_) {
+        r.become(i, .Cancelled)
+        r.entries[i].fault = .Some(timed_out())
+        r.entries[i].touched_ns = now
+        r.free_at(i)
+    }
+    r.entries[i].slot
+}
+
+pub fn Registry.is_timed_out(r: Registry, id: str) -> bool { if r.find(id) is .Some(i) { r.entries[i].timed_out } else { false } }
 
 /// Why the query gives no rows, once [[Registry.open]] has refused it: a client cancelled it, or its engine crashed.
 pub fn Registry.why(r: Registry, id: str) -> Fault { if r.find(id) is .Some(i) && r.entries[i].fault is .Some(f) { f.clone() } else { cancelled() } }

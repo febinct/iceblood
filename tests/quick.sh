@@ -17,6 +17,7 @@ xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" 
 remote/trips.py
 server/descriptor_table.py
 server/crashed.py
+server/query_limits.py
 server/full.py
 server/shared_pages.py
 server/held_texts.py 1 24
@@ -86,6 +87,9 @@ plain-parquet/file_bounds.py 1 200
 plain-parquet/footers.py 1 4
 plain-parquet/symlinks.py 1 5
 plain-parquet/symlink_mix.py 1 100
+sql-compare/csv_pruned.py 1 25
+sql-compare/xml_files.py 1 15
+sql-compare/xml_random.py 1 300
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100

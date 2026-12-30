@@ -14,12 +14,22 @@ pub struct Settings {
     pub codec: Option<client.Codec> = .None,
     /// The program's span that queries are part of, or empty.
     pub trace_parent: Option<str> = .None,
+    pub local: LocalOptions = LocalOptions {},
 }
 
-pub struct Database { settings: Settings }
+pub struct Database {
+    settings: Settings,
+    initialized: bool = false,
+    starting: bool = false,
+    /// Zero for a remote database or before init; one while a local engine is owned.
+    engine: Vec<LocalEngine>,
+}
 
 pub struct Connection {
     settings: Settings,
+    /// Database handle for a local connection, or 0 for a remote one.
+    database: u64 = 0,
+    local: bool = false,
     /// Clients with nothing to do. A query has one to itself while it runs. Empty before
     /// the connection is opened.
     pool: Vec<client.Client>,
@@ -146,6 +156,7 @@ priv fn query_options(s: Settings) -> client.QueryOptions {
 }
 
 pub fn Settings.get(s: Settings, key: str) -> Option<str> {
+    if s.local.get(key) is .Some(v) { return .Some(v) }
     match key {
         "uri" => .Some(s.url.clone())
         "adbc.iceblood.ca_file" => .Some(s.ca_file.clone())
@@ -168,18 +179,33 @@ priv fn no_option(key: str) -> client.Error { client.Error.new(.Unsupported, "th
 priv fn set_database_option(h: u64, key: str, value: str) needs { std.sys.Clock } fails { client.Error } {
     let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(h, "database")?
     let r: Result<(), client.Error> = try {
+        let locked: bool = d.engine.len() > 0 || d.starting
         match key {
-            "uri" => { d.settings.url = value.clone() }
-            "adbc.iceblood.token" => { d.settings.token = value.clone() }
-            "adbc.iceblood.ca_file" => { d.settings.ca_file = value.clone() }
-            _ => { if !d.settings.set(key, value)? { fail no_option(key) } }
+            "uri" => {
+                if locked { fail not_now("the local engine has already started") }
+                d.settings.url = value.clone()
+            }
+            "adbc.iceblood.token" => {
+                if locked { fail not_now("the local engine has already started") }
+                d.settings.token = value.clone()
+            }
+            "adbc.iceblood.ca_file" => {
+                if locked { fail not_now("the local engine has already started") }
+                d.settings.ca_file = value.clone()
+            }
+            _ => {
+                if is_local_option(key) {
+                    if locked { fail not_now("the local engine has already started") }
+                    let _ = d.settings.local.set(key, value)?
+                } else if !d.settings.set(key, value)? { fail no_option(key) }
+            }
         }
     }
     std.hot.box_restore(move lease, move d)
     r?
 }
 
-priv fn set_connection_option(h: u64, key: str, value: str) needs { client.Host } fails { client.Error } {
+priv fn set_connection_option(h: u64, key: str, value: str) needs { client.Host, std.sys.Process } fails { client.Error } {
     match key {
         "adbc.connection.autocommit" => return set_autocommit(h, parse_flag(value)?)?
         "adbc.connection.readonly" => {
@@ -220,14 +246,95 @@ priv fn statement_settings(h: u64) -> Settings needs { std.sys.Clock } fails { c
     s
 }
 
-/// Opens connection `h` to the server that `s` names.
-priv fn open_connection(h: u64, s: Settings) needs { client.Host, std.sys.Fs } fails { client.Error } {
-    if s.url.len() == 0 { fail wrong("the uri option isn't set; it is the server's address, such as http://localhost:8123") }
-    let pem: str = if s.ca_file.len() == 0 { "" } else {
+priv fn connection_local(h: u64) -> Option<u64> needs { std.sys.Clock } {
+    let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(h, "connection")
+    match move held {
+        .Err(_) => .None
+        .Ok(pair) => {
+            let (lease, c) = move pair
+            let out: Option<u64> = if c.local { .Some(c.database) } else { .None }
+            std.hot.box_restore(move lease, move c)
+            out
+        }
+    }
+}
+
+/// Validates options and starts a local engine when `uri` is unset or empty.
+priv fn init_database(h: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } fails { client.Error } {
+    let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(h, "database")?
+    let start_opts: Result<Option<LocalOptions>, client.Error> = try {
+        if d.initialized { fail not_now("the database is already initialized") }
+        if d.starting { fail not_now("the database is already initializing") }
+        validate_database_options(d.settings)?
+        if d.settings.url.len() > 0 {
+            d.initialized = true
+            .None
+        } else {
+            d.starting = true
+            .Some(d.settings.local.clone())
+        }
+    }
+    std.hot.box_restore(move lease, move d)
+    let .Some(opts) = start_opts? else { return }
+    let started: Result<LocalEngine, client.Error> = try start_local(opts)
+    match move started {
+        .Err(e) => {
+            if (try hold<Database>(h, "database")) is .Ok(pair) {
+                let (l2, d2) = move pair
+                d2.starting = false
+                std.hot.box_restore(move l2, move d2)
+            }
+            fail e
+        }
+        .Ok(eng) => {
+            let held: Result<(std.hot.BoxLease<Database>, Database), client.Error> = try hold<Database>(h, "database")
+            match move held {
+                .Err(e) => {
+                    stop_local(move eng)
+                    fail e
+                }
+                .Ok(pair) => {
+                    let (l2, d2) = move pair
+                    d2.engine.push_linear(move eng)
+                    d2.starting = false
+                    d2.initialized = true
+                    std.hot.box_restore(move l2, move d2)
+                }
+            }
+        }
+    }
+}
+
+priv fn close_database(h: u64) needs { std.sys.Clock, std.sys.Process } fails { client.Error } {
+    let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(h, "database")?
+    std.hot.box_retire(move lease)
+    let Database { engine, .. } = move d
+    Vec.drain_with<LocalEngine>(move engine) { move e => stop_local(move e) }
+}
+
+/// Opens connection `h` to the server that database `db_h` targets.
+priv fn open_connection(h: u64, db_h: u64) needs { client.Host, std.sys.Fs, std.sys.Process } fails { client.Error } {
+    let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(db_h, "database")?
+    let info_res: Result<(Settings, str, str, bool), client.Error> = try {
+        let s: Settings = d.settings.clone()
+        if d.engine.len() > 0 {
+            (s, "http://127.0.0.1:${d.engine[0].port}", d.engine[0].token.clone(), true)
+        } else if s.url.len() > 0 {
+            (s.clone(), s.url.clone(), s.token.clone(), false)
+        } else {
+            fail not_now("the database isn't initialized")
+        }
+    }
+    std.hot.box_restore(move lease, move d)
+    let (s, connect_url, connect_token, is_local) = info_res?
+    if is_local { check_local_alive(db_h)? }
+    let pem: str = if is_local || s.ca_file.len() == 0 { "" } else {
         std.sys.Fs.read_text(s.ca_file) catch { _ => fail wrong("the CA file ${s.ca_file} can't be read") }
     }
-    if s.ca_file.len() > 0 && !client.has_certificate(pem) { fail wrong("the CA file ${s.ca_file} has no certificate in PEM form") }
-    let (k, info): (client.Client, client.ServerInfo) = client.Client.connect(client.Config { url: s.url.clone(), token: s.token.clone(), ca_pem: pem })?
+    if !is_local && s.ca_file.len() > 0 && !client.has_certificate(pem) { fail wrong("the CA file ${s.ca_file} has no certificate in PEM form") }
+    let (k, info): (client.Client, client.ServerInfo) = client.Client.connect(client.Config { url: connect_url, token: connect_token, ca_pem: pem }) catch { e =>
+        fail if is_local { translate_local_io(db_h, e) } else { e }
+    }
     let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(h, "connection")
     match move held {
         .Err(e) => {
@@ -242,6 +349,8 @@ priv fn open_connection(h: u64, s: Settings) needs { client.Host, std.sys.Fs } f
                 fail no_transactions()
             }
             c.settings = inherited(s, c.settings)
+            c.database = if is_local { db_h } else { 0 }
+            c.local = is_local
             c.server = .Some(info)
             c.pool.push(move k)
             std.hot.box_restore(move lease, move c)
@@ -249,7 +358,7 @@ priv fn open_connection(h: u64, s: Settings) needs { client.Host, std.sys.Fs } f
     }
 }
 
-priv fn close_connection(h: u64) needs { client.Host } fails { client.Error } {
+priv fn close_connection(h: u64) needs { client.Host, std.sys.Process } fails { client.Error } {
     // Explicit rollback, instead of waiting for the server's idle timeout.
     let _ = try end_transaction(h, false)
     let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?

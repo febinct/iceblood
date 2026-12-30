@@ -1,0 +1,35 @@
+/// Query a pinned listing with a source-supplied physical schema.
+namespace engine
+
+test "exact source filters and aggregates agree with partition constants and initial defaults" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let files: Vec<str> = []
+        for (i, cols) in [(1i64, "9::int as p, 3::bigint as r"), (2, "null::bigint as p"), (3, "100::bigint as x, 12::bigint as P")] {
+            run_text(mut lake, pool, "copy (select $cols) to '$d/$i.parquet'")?
+            let size: u64 = std.sys.Fs.read("$d/$i.parquet")?.len()
+            files.push("{\"path\":\"$i.parquet\",\"size\":$size,\"partition\":{\"region\":7}}")
+        }
+        let fields: str = "{\"id\":1,\"name\":\"x\",\"type\":\"long\",\"initial-default\":7},{\"id\":2,\"name\":\"region\",\"type\":\"long\"}"
+        list_in(d, "t.json", "{\"schema\":{\"fields\":[$fields]},\"partitioned_by\":[\"region\"],\"files\":[${std.text.join(files, ",")}] }")?
+        run_text(mut lake, pool, "begin")?
+        // Supply the binding at open time without adding an option to read_listing.
+        let call = scan.SourceCall { url: "$d/t.json" }
+        let opened = open_kind(.Listing, [(call.clone(), .None)], pool)?
+        opened[0].table.fields = scan.exact_names(std.mem.take(mut opened[0].table.fields), [(1, "p"), (2, "r")])?
+        lake.sources.all.push(KeptSource { kind: .Listing, call: move call, opened: move opened, number: pool.listings.number(), used: 0, pinned: true })
+        let t: str = "read_listing('$d/t.json')"
+        for _ in 0..2u64 {
+            assert run_text(mut lake, pool, "select count(x), min(x), max(x), count(*) from $t where region = 7")? == ["2|7|9|3"]
+            assert run_text(mut lake, pool, "select region from $t where x is null")? == ["7"]
+            assert run_text(mut lake, pool, "select x from $t where x = 7")? == ["7"]
+            assert run_text(mut lake, pool, "select x from $t order by x desc nulls last limit 1")? == ["9"]
+        }
+        let _ = run_text(mut lake, pool, "rollback")?
+    }
+}

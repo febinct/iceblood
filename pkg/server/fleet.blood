@@ -73,6 +73,8 @@ pub struct Fleet {
     priv lack: u64 = 0,
     /// How much of `--cache-memory` `/dev/shm` didn't hold when [[broke]] last looked, in parts of a million.
     priv spare_ppm: u64 = 1_000_000,
+    /// Set once the server is shutting down so no new engine or temporary directory is kept.
+    priv closed: bool = false,
 }
 
 /// How much of `cache`, its part of the budget for data files, an engine may hold in private memory, for pages or for its query. What `/dev/shm`
@@ -109,6 +111,7 @@ pub fn fleet_size(queries: u64, early: u64, transactions: u64) -> u64 { queries 
 /// Picks an engine for a query: one that has nothing else, or a new one, or else one with the results in
 /// `held` still to send. `long` says that the query is known to be long.
 pub fn Fleet.pick(mut f: Fleet, held: Vec<Seat>, long: bool = false, now: u64 = 0) -> Pick needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if f.closed { return .Full }
     for k in 0..f.berths.len() { if f.berths[k].phase is .Up && !f.berths[k].busy && !f.berths[k].kept && !f.alive(k) { f.bury(k) } }
     choose(mut f.berths, held, long, now)
 }
@@ -266,7 +269,7 @@ pub fn Fleet.temp_of(f: Fleet, at: Seat) -> str { if f.home.len() > 0 { "${f.hom
 /// Makes that directory, which only this user can enter. Everything on the way to it is made here and didn't
 /// exist before, since in a directory that everyone may write to, somebody else could have made it.
 pub fn Fleet.open_temp(mut f: Fleet, at: Seat) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    if f.temp.len() == 0 { return "" }
+    if f.closed || f.temp.len() == 0 { return "" }
     // A system that clears out old temporary files may have taken it.
     if f.home.len() == 0 || !std.sys.Fs.exists(f.home)? {
         std.sys.Fs.make_dir_all(f.temp)?
@@ -323,6 +326,7 @@ pub fn Fleet.tidy(mut f: Fleet, usual: u64, held: Vec<Seat>, now: u64) needs { s
 
 /// Ends all engines, and removes their files.
 pub fn Fleet.clear_out(mut f: Fleet) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    f.closed = true
     for k in 0..f.engines.len_linear() { f.bury(k) }
     if f.home.len() > 0 { sweep_out(f.home) }
 }
@@ -375,7 +379,7 @@ priv fn launch(s: Site, temp: str) -> (std.sys.IoChild, u16, str) needs { std.sy
 /// Tells a new engine the secret (and encoded table access rules, when enabled), and hears its port.
 priv fn hello(mut child: std.sys.IoChild, secret: str, policy: auth.AccessPolicy) -> u16 needs { std.sys.Clock } fails { Fault } {
     let line: str = if policy.enabled { "$secret ${policy.encode_wire()}\n" } else { "$secret\n" }
-    child.write_all(std.bytes.of_str(line)) catch { _ => fail no_engine("it doesn't listen") }
+    child.write_all(std.bytes.of_str(line)) catch { e => if !(e.kind is .BrokenPipe) { fail no_engine("it doesn't listen") } }
     let heard: std.bytes.Bytes = std.bytes.Bytes.new()
     let until: u64 = std.sys.Clock.now() + START_NS
     while !std.bytes.ends_with(heard.view_of(), "\n") {
@@ -384,7 +388,9 @@ priv fn hello(mut child: std.sys.IoChild, secret: str, policy: auth.AccessPolicy
         let n: u64 = child.read_stdout_within(mut heard, until - now) catch { _ => fail no_engine("it took too long") }
         if n == 0 { fail no_engine("it ended at once") }
     }
-    let port: u64 = std.text.parse_u64(std.text.from_utf8_lossy(heard.view_of()).trim()) catch { _ => fail no_engine("it said something else than its port") }
+    let said: str = std.text.from_utf8_lossy(heard.view_of()).trim().clone()
+    if parse_child_error(said) is .Some(why) { fail no_engine(why) }
+    let port: u64 = std.text.parse_u64(said) catch { _ => fail no_engine("it said something else than its port") }
     port.to_u16()
 }
 
@@ -427,6 +433,10 @@ priv fn raise(s: Site, at: Seat) needs { std.sys.Fs, std.sys.Net, std.sys.Clock,
 
 priv fn settle(mut f: Fleet, at: Seat, mut box: Vec<std.sys.IoChild>, port: u16, secret: str) needs { std.sys.Fs, std.sys.Process } {
     let .Some(c) = box.try_pop() else { return }
+    if f.closed {
+        c.abort()
+        return
+    }
     objstore.offer_first(c.pid())
     if std.mem.replace(mut f.engines[at.engine].child, .Some(move c)) is .Some(old) { old.abort() }
     f.engines[at.engine].port = port

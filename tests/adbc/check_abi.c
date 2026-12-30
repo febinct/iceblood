@@ -21,7 +21,7 @@ _Static_assert(offsetof(struct ArrowSchema, release) == 56, "schema release");
 _Static_assert(sizeof(struct ArrowArray) == 80, "array");
 _Static_assert(offsetof(struct ArrowArray, release) == 64, "array release");
 
-static void check(AdbcDriverInitFunc init, int version, const char *uri) {
+static void check(AdbcDriverInitFunc init, int version, const char *uri, const char *iceblood) {
     struct AdbcDriver d = {0};
     struct AdbcError err = {0};
     struct AdbcDatabase db = {0};
@@ -41,11 +41,13 @@ static void check(AdbcDriverInitFunc init, int version, const char *uri) {
     }
     assert(d.DatabaseNew(&db, &err) == ADBC_STATUS_OK && db.private_data);
     err.private_data = &db;
+    assert(d.DatabaseSetOption(&db, "adbc.iceblood.token", "secret", &err) == ADBC_STATUS_OK);
     assert(d.DatabaseInit(&db, &err) == ADBC_STATUS_INVALID_ARGUMENT);
     assert(err.message && strstr(err.message, "uri") && err.release);
     err.release(&err);
     assert(!err.release && err.private_data == &db);
     memset(&err, 0, sizeof(err));
+    assert(d.DatabaseSetOption(&db, "adbc.iceblood.token", "", &err) == ADBC_STATUS_OK);
     assert(d.DatabaseSetOption(&db, "uri", uri, &err) == ADBC_STATUS_OK);
     assert(d.DatabaseInit(&db, &err) == ADBC_STATUS_OK);
     assert(d.ConnectionNew(&cn, &err) == ADBC_STATUS_OK);
@@ -70,11 +72,39 @@ static void check(AdbcDriverInitFunc init, int version, const char *uri) {
     assert(!child.release);
     assert(d.ConnectionRelease(&cn, &err) == ADBC_STATUS_OK && !cn.private_data);
     assert(d.DatabaseRelease(&db, &err) == ADBC_STATUS_OK && !db.private_data);
+
+    // Local engine query without uri (exercises Linux, macOS, and Windows CI).
+    if (iceblood && version == ADBC_VERSION_1_1_0) {
+        struct AdbcStatement st = {0};
+        int64_t affected = -1;
+        assert(d.DatabaseNew(&db, &err) == ADBC_STATUS_OK && db.private_data);
+        assert(d.DatabaseSetOption(&db, "adbc.iceblood.engine", iceblood, &err) == ADBC_STATUS_OK);
+        assert(d.DatabaseSetOption(&db, "adbc.iceblood.init", "none", &err) == ADBC_STATUS_OK);
+        assert(d.DatabaseInit(&db, &err) == ADBC_STATUS_OK);
+        assert(d.ConnectionNew(&cn, &err) == ADBC_STATUS_OK);
+        assert(d.ConnectionInit(&cn, &db, &err) == ADBC_STATUS_OK);
+        assert(d.StatementNew(&cn, &st, &err) == ADBC_STATUS_OK);
+        assert(d.StatementSetSqlQuery(&st, "select 42 as n", &err) == ADBC_STATUS_OK);
+        assert(d.StatementExecuteQuery(&st, &stream, &affected, &err) == ADBC_STATUS_OK);
+        assert(stream.get_schema(&stream, &schema) == 0);
+        assert(schema.n_children == 1 && strcmp(schema.children[0]->name, "n") == 0);
+        assert(stream.get_next(&stream, &rows) == 0 && rows.release);
+        assert(rows.length == 1 && rows.n_children == 1);
+        assert(((const int64_t *)rows.children[0]->buffers[1])[0] == 42);
+        rows.release(&rows);
+        assert(stream.get_next(&stream, &rows) == 0 && !rows.release);
+        stream.release(&stream);
+        schema.release(&schema);
+        assert(d.StatementRelease(&st, &err) == ADBC_STATUS_OK && !st.private_data);
+        assert(d.ConnectionRelease(&cn, &err) == ADBC_STATUS_OK && !cn.private_data);
+        assert(d.DatabaseRelease(&db, &err) == ADBC_STATUS_OK && !db.private_data);
+    }
+
     assert(d.release(&d, &err) == ADBC_STATUS_OK && !d.release);
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 3 || argc == 4);
 #ifdef _WIN32
     HMODULE lib = LoadLibraryA(argv[1]);
     assert(lib);
@@ -85,7 +115,8 @@ int main(int argc, char **argv) {
     AdbcDriverInitFunc init = (AdbcDriverInitFunc)dlsym(lib, "AdbcDriverInit");
 #endif
     assert(init);
-    check(init, ADBC_VERSION_1_0_0, argv[2]);
-    check(init, ADBC_VERSION_1_1_0, argv[2]);
+    const char *iceblood = argc == 4 ? argv[3] : NULL;
+    check(init, ADBC_VERSION_1_0_0, argv[2], iceblood);
+    check(init, ADBC_VERSION_1_1_0, argv[2], iceblood);
     return 0;
 }

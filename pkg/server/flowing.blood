@@ -58,6 +58,13 @@ priv fn end_stuck(mut d: Desk, s: Site, id: str) needs { std.sys.Fs, std.sys.Net
     front_cancel(mut d, s, id)
 }
 
+priv fn end_timed_out(mut d: Desk, s: Site, at: Seat, id: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let now: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { let _ = q.cancel_with(id, timed_out(), now) })
+    s.flowing.with(|mut v: Vec<Flowing>| { for y in mut v { if y.id == id { y.since = .Some(now) } } })
+    front_timeout_cancel(mut d, s, at, id)
+}
+
 @derive(Copy, Eq)
 priv enum Looks { Runs, Stuck, Over }
 
@@ -70,6 +77,10 @@ priv fn look_after(mut d: Desk, s: Site, x: Flowing) -> Looks needs { std.sys.Fs
         return .Over
     }
     let now: u64 = std.sys.Clock.now()
+    if s.cfg.query_timeout_ns > 0 && x.since is .None && std.u64.saturating_sub(now, x.began_ns) >= s.cfg.query_timeout_ns {
+        end_timed_out(mut d, s, x.at, x.id)
+        return .Runs
+    }
     let goes_on: Looks = if told is .Some(y) && y.stuck { .Stuck } else { .Runs }
     if x.since is .None && !s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(x.id) }) { return goes_on }
     let .Some(t) = x.since else {
@@ -148,6 +159,9 @@ priv fn read_state(status: u64, id: str, body: [u8]) -> Option<Told> {
     if reply.id != id || !(reply.state is "running" | "ready" | "done" | "failed" | "cancelled") { return .None }
     let runs: bool = reply.runs ?? false
     let failure: Option<sqlwire.Failure> = move reply.error
-    let f: Option<Fault> = if move failure is .Some(e) { .Some(from_failure(500, move e)) } else { .None }
+    let f: Option<Fault> = if move failure is .Some(e) {
+        let st: u64 = if reply.state == "cancelled" || e.sqlstate == .Some("57014") { 499 } else if e.sqlstate == .Some("54000") { 413 } else { 500 }
+        .Some(from_failure(st, move e))
+    } else { .None }
     .Some(Told { runs: runs, stuck: reply.stuck ?? false, need: reply.need ?? 0, fault: move f })
 }

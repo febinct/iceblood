@@ -28,7 +28,7 @@ print(pa.ipc.open_stream(reply).read_all())
 
 | Client | Use |
 |---|---|
-| [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Parameters, transactions, cancellation, and parallel result streams |
+| [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Runs a local engine when `uri` is omitted, or connects to `iceblood serve`. Parameters, transactions, cancellation, and parallel result streams |
 | [Python](python.md) and [Node.js](node.md) packages | Don't connect to a server; they run the engine themselves |
 | [PostgreSQL clients](postgresql.md) | psql, psycopg, asyncpg, and other drivers, with `--pg-listen` |
 | [Arrow Flight SQL](flight.md) | Flight SQL's ADBC driver and `pyarrow.flight`, with `--flight-listen` |
@@ -38,18 +38,27 @@ print(pa.ipc.open_stream(reply).read_all())
 
 ### ADBC driver
 
-The [ADBC driver](../pkg/adbc/README.md) is a native shared library:
+The [ADBC driver](../pkg/adbc/README.md) is a native shared library. Without `uri`, it starts and owns a local `iceblood` process; with `uri`, it connects to `iceblood serve`. From 0.5.0 on, the [release downloads](https://github.com/nicosuave/iceblood/releases/latest) contain it:
+
+| Download | Driver | `driver=` |
+|---|---|---|
+| `.deb`, `.rpm` | In the system's library folder | `"adbc_driver_iceblood"` |
+| `.tar.gz` for Linux and macOS | `libadbc_driver_iceblood.so`, `.dylib` on macOS | Its path |
+| `.zip` for Windows | `adbc_driver_iceblood.dll` | Its path |
+
+A local engine is the `iceblood` on the `PATH`, or the one that `ICEBLOOD_BINARY` or the option `adbc.iceblood.engine` names. To build the driver from source:
 
 ```sh
-blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
-pip install adbc_driver_manager pyarrow
+blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
 ```
+
+From Python, it needs `pip install adbc_driver_manager pyarrow`:
 
 ```python
 import adbc_driver_manager.dbapi as adbc
 import polars as pl
 
-options = {"uri": "http://localhost:8123"}
+options = {"uri": "http://localhost:8123"}  # or {"adbc.iceblood.folder": "/data/warehouse"} for a local engine
 with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so", db_kwargs=options, autocommit=True) as conn:
     with conn.cursor() as cur:
         cur.execute("SELECT id, total FROM shop.orders WHERE id > ? ORDER BY id", [1])
@@ -62,7 +71,7 @@ with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so", db_kwargs=option
     frame = pl.read_database("SELECT region, sum(total) AS total FROM shop.orders GROUP BY region", conn)
 ```
 
-For a server with a token or HTTPS, add `"adbc.iceblood.token"` and, for a private CA, `"adbc.iceblood.ca_file"`. See [all options](../pkg/adbc/README.md#options).
+For a remote server with a token or HTTPS, add `"adbc.iceblood.token"` and, for a private CA, `"adbc.iceblood.ca_file"`. For a local engine, set `"adbc.iceblood.folder"`, `"adbc.iceblood.init"`, `"adbc.iceblood.read_only"`, and memory or worker limits. See [all options](../pkg/adbc/README.md#options).
 
 ### Transactions
 
@@ -214,6 +223,8 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 | `--trials N` | a quarter of `--queries` | Waiting queries that are tried for half a second beside the running ones, at most 32. `0` turns that off, and the places for queries known to be short. See [sizing](#sizing) |
 | `--max-waiting N` | connection limit | Queries that may wait for their turn. Those on trial count too. More are refused with 503 `53300`. `0` refuses all that can't start at once |
 | `--wait-timeout SECONDS` | none | How long a query may wait for its turn, within 2 seconds, before it is refused with 503 `53300` |
+| `--query-timeout SECONDS` | none | How long a statement may run, from 1 to 86,400 (waiting for a turn doesn't count), before it is cancelled with 499 `57014` |
+| `--max-result MB` | none | Maximum uncompressed Arrow buffer bytes of one statement's result before it fails with 413 `54000`, or ends early once rows were sent |
 | `--transactions N` | `4` | Maximum open transactions (up to 64), each pinned to an engine process. Requires `--allow-writes` |
 | `--transaction-timeout SECONDS` | `3600` | Maximum duration of a transaction, at most 86400 |
 | `--total-memory MB` | `80% RAM - cache` | Memory that running queries divide, beside the cache |
@@ -232,7 +243,7 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 - **Read-only by default**: Write statements require `--allow-writes`, and direct file paths/URLs require `--allow-paths`. Without `--allow-paths`, paths in statements (`location`, `write.*.path`, `add_files`, `register_table`, `staging_location`) must resolve inside `--folder`, or inside the table's own location for catalog tables. Writes to paths outside it are refused even if table metadata names them. Clients cannot run `ATTACH` or `USE`—catalogs are fixed at server startup via `init.sql`, `--init`, or environment variables.
 - **Authentication**: Set `ICEBLOOD_TOKEN` to require `Authorization: Bearer <token>` on all requests, or name users, API keys and identity providers in [`--auth-config`](authentication.md), with who may read and who may write. One of them is mandatory when binding beyond loopback, unless `--oauth-issuer` is set. `/mcp` also takes [access tokens of the provider of `--oauth-issuer`](mcp.md#oauth), which count nowhere else. Whoever may query can read everything that the attached catalogs' credentials can, unless [`access`](authentication.md#table-access) names the tables of each caller.
 - **Origin validation**: Without a token or `--auth-config`, the server accepts only requests with a loopback `Host` (`localhost`, `127.0.0.0/8`, `[::1]`) and rejects foreign `Origin` and cross-site `Sec-Fetch-Site` headers with 403. This blocks cross-site requests and DNS rebinding from a local browser. Set either to serve under any other host name, including behind a reverse proxy. A foreign `Origin` can't use a password. `/mcp` rejects a foreign `Origin` with a token too.
-- **Untrusted SQL**: A query can use all the CPU and memory that the server allows it. Set `--engine-memory`, and on macOS and Windows run the server in a container or VM.
+- **Untrusted SQL**: A query can use all the CPU and memory that the server allows it. Set `--engine-memory`, and on macOS and Windows run the server in a container or VM. Set `--query-timeout` and `--max-result` to bound how long a statement runs and how much data it can return.
 
 ## Execution
 

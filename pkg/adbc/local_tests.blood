@@ -1,0 +1,94 @@
+namespace adbc
+
+test "local engine arguments follow the configured options" {
+    assert local_args(LocalOptions {}) == ["serve", "--as-child", "--allow-paths", "--allow-writes"]
+    assert local_args(LocalOptions { read_only: .Some(true) }) == ["serve", "--as-child", "--allow-paths"]
+    assert local_args(LocalOptions { read_only: .Some(false) }) == ["serve", "--as-child", "--allow-paths", "--allow-writes"]
+    assert local_args(LocalOptions { init: "none" }) == ["serve", "--as-child", "--allow-paths", "--allow-writes", "--no-init"]
+    let full = LocalOptions {
+        engine: "/opt/iceblood",
+        folder: "/data/warehouse",
+        init: "/etc/init.sql",
+        space: "shop",
+        workers: "4",
+        queries: "2",
+        memory: "2048",
+        cache_memory: "512",
+        disk_cache: "/var/cache/ib",
+        disk_cache_size: "4096",
+        temp: "/var/tmp/ib",
+        read_only: .Some(true),
+    }
+    assert local_args(full) == [
+        "serve", "--as-child", "--allow-paths",
+        "--folder", "/data/warehouse",
+        "--init", "/etc/init.sql",
+        "--namespace", "shop",
+        "--workers", "4",
+        "--queries", "2",
+        "--total-memory", "2048",
+        "--cache-memory", "512",
+        "--disk-cache", "/var/cache/ib",
+        "--disk-cache-size", "4096",
+        "--temp", "/var/tmp/ib",
+    ]
+}
+
+test "local engine program falls back from option to ICEBLOOD_BINARY to PATH" {
+    assert local_program("/custom/ib", .Some("/env/ib"), false) == "/custom/ib"
+    assert local_program("", .Some("/env/ib"), false) == "/env/ib"
+    assert local_program("", .Some(""), false) == "iceblood"
+    assert local_program("", .None, false) == "iceblood"
+    assert local_program("", .None, true) == "iceblood.exe"
+}
+
+test "database option validation rejects remote/local mixes and names the option" {
+    validate_database_options(Settings {})?
+    validate_database_options(Settings { url: "http://127.0.0.1:8123", token: "tok", ca_file: "/ca.pem" })?
+    validate_database_options(Settings { local: LocalOptions { folder: "/data", read_only: .Some(true) } })?
+    for (opt, value) in [
+        ("adbc.iceblood.engine", "/bin/iceblood"),
+        ("adbc.iceblood.folder", "/data"),
+        ("adbc.iceblood.init", "none"),
+        ("adbc.iceblood.namespace", "shop"),
+        ("adbc.iceblood.workers", "2"),
+        ("adbc.iceblood.queries", "2"),
+        ("adbc.iceblood.memory", "512"),
+        ("adbc.iceblood.cache_memory", "128"),
+        ("adbc.iceblood.disk_cache", "/cache"),
+        ("adbc.iceblood.disk_cache_size", "1024"),
+        ("adbc.iceblood.temp", "/tmp"),
+        ("adbc.iceblood.read_only", "false"),
+    ] {
+        let s = Settings { url: "http://127.0.0.1:8123" }
+        assert s.local.set(opt, value)?
+        let res: Result<(), client.Error> = try validate_database_options(s)
+        assert res is .Err(e) && e.kind == .Invalid && e.message.contains(opt)
+    }
+    let with_token: Result<(), client.Error> = try validate_database_options(Settings { token: "secret" })
+    assert with_token is .Err(e) && e.kind == .Invalid && e.message.contains("adbc.iceblood.token")
+    let with_ca: Result<(), client.Error> = try validate_database_options(Settings { ca_file: "/ca.pem" })
+    assert with_ca is .Err(e) && e.kind == .Invalid && e.message.contains("adbc.iceblood.ca_file")
+}
+
+test "child startup JSON parser distinguishes port, error, and invalid lines" {
+    assert parse_child_line("{\"port\":40123,\"version\":\"iceblood 0.4.2 (abcd1234)\"}") == .Port { port: 40123 }
+    assert parse_child_line("{\"error\":\"init failed\"}") == .Error { message: "init failed" }
+    assert parse_child_line("{\"port\":0}") == .Invalid
+    assert parse_child_line("{\"port\":70000}") == .Invalid
+    assert parse_child_line("usage: iceblood") == .Invalid
+    assert parse_child_line("") == .Invalid
+}
+
+test "local options round-trip through Settings.get except token" {
+    let s = Settings {}
+    assert s.get("adbc.iceblood.read_only") == .Some("false")
+    assert s.local.set("adbc.iceblood.folder", "/w")?
+    assert s.local.set("adbc.iceblood.read_only", "true")?
+    assert s.local.set("adbc.iceblood.workers", "4")?
+    assert s.get("adbc.iceblood.folder") == .Some("/w")
+    assert s.get("adbc.iceblood.read_only") == .Some("true")
+    assert s.get("adbc.iceblood.workers") == .Some("4")
+    assert s.get("adbc.iceblood.token") is .None
+    assert (try s.local.set("adbc.iceblood.read_only", "maybe")) is .Err(_)
+}

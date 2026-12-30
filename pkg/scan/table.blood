@@ -416,6 +416,9 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
             out.columns[c].limits = limits_told(f.typ, f.declared[0])
             out.columns[c].step = step_told(f.typ, f.declared[0])
         }
+        out.columns[c].physical = f.physical.clone()
+        out.columns[c].physical_type = f.typ
+        if f.physical.len() > 0 { out.columns[c].physical_width = tabular.fixed_width(f.label) }
         out.columns[c].aliases = t.aliases_of(f.id)
         out.columns[c].inside = .Some(f.inside)
         out.columns[c].mapped = t.mapped
@@ -438,6 +441,25 @@ priv fn bind(move given: ScanSpec, t: tabular.Table) -> ScanSpec fails { ScanErr
         for i in 0..preset.len() { if preset[i] { out.inner[i].within = [] } }
     }
     add_parts(mut out)
+    out.strict_roots = t.strict_roots
+    out.parquet_types = []
+    if t.parquet_types.len() > 0 {
+        let rules: Map<i32, u64> = Map.new()
+        for i in 0..t.parquet_types.len() {
+            let id: i32 = t.parquet_types[i].0
+            if rules.lookup(id) is .Some(_) { fail .Column { name: "$id", why: "has more than one Parquet type list" } }
+            rules.insert(id, i)
+        }
+        for c in 0..out.columns.len() {
+            let col: view Column = out.columns[c]
+            if rules.lookup(col.field_id) is .Some(i) {
+                if t.strict_roots && (col.field_id > tabular.PLAIN_ID || col.physical.len() > 0 || col.mapped || col.aliases.len() > 0 || col.inside == .Some(true) || col.part is .Some(_) || col.nested.len() > 0) {
+                    fail .Column { name: col.name.clone(), why: "needs a plain top-level field without aliases for strict root matching" }
+                }
+                out.parquet_types.push((c, t.parquet_types[i].1.clone()))
+            }
+        }
+    }
     // A nested column is put together from others only when it is delivered, so the sink can't be asked before.
     if out.columns.any({ (c: Column) -> bool => c.screened && (c.nested.len() > 0 || c.part is .Some(_)) }) {
         for c in mut out.columns {
@@ -574,7 +596,7 @@ priv fn absent_values(e: tabular.Entry, t: tabular.Table, spec: ScanSpec, sf: Sp
 
 /// Notes which columns have one value all through `e`, and takes it from the metadata: that of an identity
 /// partition, as Iceberg's own readers do (`PartitionUtil.constantsMap`), or the one both bounds agree on.
-priv fn set_same(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: ScanSpec, sf: SpecFields) {
+priv fn set_same(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: ScanSpec, sf: SpecFields, use_stats: bool = true) {
     if f.same.len() != spec.columns.len() { f.same = [false for _ in spec.columns] }
     if !sf.has_file_val && (!sf.has_part_specs || e.partition.len() == 0) && e.bounds.len() == 0 {
         for c in 0..spec.columns.len() {
@@ -591,7 +613,7 @@ priv fn set_same(mut f: DataFile, e: tabular.Entry, t: tabular.Table, spec: Scan
         let of: view tabular.Field = t.fields[fi]
         if sf.has_file_val && file_value(e, col.field_id) is .Some(_) { f.same[c] = true; continue }
         if of.typ == .Unknown || (sf.has_part_specs && e.partition.len() > 0 && tabular.is_partition(t, e, of)) { f.same[c] = f.absent[c] != .Unread; continue }
-        if e.bounds.len() == 0 { continue }
+        if !use_stats || e.bounds.len() == 0 { continue }
         let v: Const = match tabular.only_value(of, e) {
             .Some(.Null) => .Null,
             .Some(.Int(x)) => .Int(x),
@@ -787,7 +809,13 @@ priv fn plan_bare(move t: tabular.Table, move known: Option<Vec<tabular.Entry>>,
         stats.files_pruned += n - data.len()
     }
     // An index finds rows by file, and those of a file that is there twice may be deleted in one place only.
-    if spec.nearest is .Some(_) && by_url(data).1.len() > 0 { spec.nearest = .None }
+    // The index prepass clips deleted positions to the listed row count before a footer is available.
+    if spec.nearest is .Some(_) {
+        let (at, twins) = by_url(data)
+        if twins.len() > 0 || deletes.any(|d: tabular.Entry| -> bool {
+            d.validate_vector && d.referenced is .Some(url) && at.lookup(url) is .Some(i) && position_reaches(d, data[i])
+        }) { spec.nearest = .None }
+    }
     // Before the deletes, so that those of a file without a match aren't read.
     let fars: Map<str, Vec<(u64, i64)>> = Map.new()
     // An index of vectors has to know which rows are deleted: they would take the places of others.
@@ -833,9 +861,10 @@ priv fn plan_bare(move t: tabular.Table, move known: Option<Vec<tabular.Entry>>,
         let is_in: bool = e.inline.len() > 0
         let f = DataFile { url: e.url.clone(), size: e.size, format: format, frozen: !is_in && !objstore.may_change(e.url), absent: absent_values(e, t, spec, sf), no_nans: no_nans(e, spec, sf.has_float), seq: e.seq, rows: e.rows, foot: foot_of(e), inline: e.inline.clone(), encryption_key: e.encryption_key.bytes.clone(), by_name: e.by_name, first_row: e.first_row, same: [false for _ in spec.columns] }
         if numbers { f.start = starts.lookup(aged_url(e)) ?? 0 }
-        if format == .Json { f.form = json_form(e.format) }
+        if format == .Json { f.form = json_form(e.format) catch { _ => fail bad_table(e.url, "invalid JSON format description") } }
         if format == .Csv { f.csv = csv_form(e.format) catch { _ => fail bad_table(e.url, "invalid CSV format description") } }
-        if want_counts { set_same(mut f, e, t, spec, sf) }
+        // Identity partitions supply values even when statistics are disabled.
+        if want_counts || t.typed { set_same(mut f, e, t, spec, sf, want_counts) }
         if format == .Positions { set_path(mut f, e, spec) }
         if has_hits { if hits.get_view(e.url) is .Some(h) {
             f.keep = [x.to_u64() for x in h.rows]
@@ -1210,6 +1239,7 @@ priv fn count_files(mut p: Plan, t: tabular.Table, data: Vec<tabular.Entry>, del
     // A scan that skips nothing has no filters to compare with metadata.
     if p.spec.order is .Some(_) || p.spec.blind || !p.opt.takes(.Counts) { return }
     if p.spec.only is .Some(_) { return }
+    let index = CountDeletes.new(deletes)
     for i in 0..data.len() {
         let e: view tabular.Entry = data[i]
         if e.rows == 0 { continue }
@@ -1218,7 +1248,7 @@ priv fn count_files(mut p: Plan, t: tabular.Table, data: Vec<tabular.Entry>, del
         if some && deletes.len() > 0 { continue }
         // Nor which rows' words are left to count.
         if deletes.len() > 0 && p.files[i].tallies.any(|x: Tally| -> bool { x.of.len() > 0 }) { continue }
-        let .Some(blanks) = blanks_if_counted(p.files[i], t, e, p.spec, deletes, preds, some) else { continue }
+        let .Some(blanks) = blanks_if_counted(p.files[i], t, e, p.spec, deletes, index, preds, some) else { continue }
         p.files[i].live = .Some(if some { p.files[i].keep.len() } else { e.rows })
         p.files[i].blanks = move blanks
         for c in 0..p.spec.columns.len() { if p.spec.columns[c].counted && !p.files[i].same[c] { p.files[i].absent[c] = if p.spec.columns[c].kind == .Str { .Text([]) } else { .Int(0) } } }
@@ -1226,21 +1256,43 @@ priv fn count_files(mut p: Plan, t: tabular.Table, data: Vec<tabular.Entry>, del
 }
 
 /// [[blanks_of]] `f`, whose entry is `e`, if it needn't be opened. `some` says that only some rows are kept.
-priv fn blanks_if_counted(f: DataFile, t: tabular.Table, e: tabular.Entry, spec: ScanSpec, deletes: Vec<tabular.Entry>, preds: Vec<tabular.Pred>, some: bool) -> Option<Vec<u64>> {
+priv fn blanks_if_counted(f: DataFile, t: tabular.Table, e: tabular.Entry, spec: ScanSpec, deletes: Vec<tabular.Entry>, index: CountDeletes, preds: Vec<tabular.Pred>, some: bool) -> Option<Vec<u64>> {
     let blanks: Vec<u64> = blanks_of(f, e, spec, deletes.len() == 0 && !some)?
     if e.rows == 0 || !tabular.entry_all_match(t, e, preds) { return .None }
-    if deletes.any(|d: tabular.Entry| -> bool { d.content == .EqualityDeletes && key_reaches(t, d, e) }) { return .None }
+    if index.vectors.lookup(e.url) is .Some(i) && position_reaches(deletes[i], e) { return .None }
+    for i in index.keys { if key_reaches(t, deletes[i], e) { return .None } }
     .Some(blanks)
+}
+
+/// Deletes that may require a scan even for a count. Index the validated vectors once per listing.
+pub struct CountDeletes {
+    priv vectors: Map<str, u64>,
+    priv keys: Vec<u64>,
+}
+
+pub fn CountDeletes.new(deletes: Vec<tabular.Entry>) -> CountDeletes {
+    let out = CountDeletes { vectors: Map.new(), keys: [] }
+    for i in 0..deletes.len() {
+        let d: view tabular.Entry = deletes[i]
+        if d.content == .EqualityDeletes { out.keys.push(i) }
+        if d.validate_vector && d.referenced is .Some(url) { out.vectors.insert(url.clone(), i) }
+    }
+    out
 }
 
 /// Whether metadata is all that a scan by `spec` needs of file `e`, so that its footer isn't worth fetching early.
 pub fn counted_alone(t: tabular.Table, e: tabular.Entry, spec: ScanSpec, deletes: Vec<tabular.Entry>) -> bool {
+    CountDeletes.new(deletes).counted_alone(t, e, spec, deletes)
+}
+
+/// As [[counted_alone]], with the index of the same `deletes` reused across files.
+pub fn CountDeletes.counted_alone(index: CountDeletes, t: tabular.Table, e: tabular.Entry, spec: ScanSpec, deletes: Vec<tabular.Entry>) -> bool {
     if spec.order is .Some(_) || spec.blind || spec.only is .Some(_) || spec.search.len() > 0 || spec.nearest is .Some(_) { return false }
     let sf: SpecFields = spec_fields(t, spec)
     let absent: Vec<Const> = absent_values(e, t, spec, sf)
     let f = DataFile { url: e.url.clone(), size: e.size, absent: move absent, seq: e.seq }
     set_same(mut f, e, t, spec, sf)
-    blanks_if_counted(f, t, e, spec, deletes, predicates(spec, t), false) is .Some(_)
+    blanks_if_counted(f, t, e, spec, deletes, index, predicates(spec, t), false) is .Some(_)
 }
 
 /// How many nulls each column of `f` that is delivered has, if that and the one value of the others is all
@@ -1310,12 +1362,15 @@ priv fn find_vectors(mut p: Plan, data: Vec<tabular.Entry>, deletes: Vec<tabular
         for i in same {
             let e: view tabular.Entry = data[i]
             if d.seq < e.seq || d.spec_id != e.spec_id || d.partition != e.partition { continue }
-            if p.files[i].live is .Some(_) && d.rows > 0 && d.rows <= e.rows {
+            p.files[i].vector = true
+            if d.validate_vector {
+                // Keep the bitmap until the Parquet footer gives the physical row count.
+                p.files[i].live = .None
+                p.files[i].validate_vector = true
+            } else if p.files[i].live is .Some(_) && d.rows > 0 && d.rows <= e.rows {
                 p.files[i].live = .Some(e.rows - d.rows)
-                p.files[i].vector = true
                 continue
             }
-            p.files[i].vector = true
             if d.blob_len == 0 {
                 p.files[i].deleted = inline_positions(d, e)?
                 uncount(mut p.files[i], e.rows)

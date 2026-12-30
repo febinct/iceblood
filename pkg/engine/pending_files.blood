@@ -1,0 +1,394 @@
+/// Unified deferred file resolution for symlink manifest tables and CSV/JSON file sets.
+///
+/// Listing and metadata/constant extraction happen once when the table is opened; reading manifests or
+/// sniffing file contents waits until after the first bind + optimize pass so predicate pushdown on
+/// Hive partitions, `filename`, `file_index`, and other per-file constants prunes excluded files via
+/// the scan's own `scan.filters_of` and `tabular.entry_may_match` evaluator.
+namespace engine
+
+/// Per-file memory overhead charged against `--memory` for each pending listed file and constant slot.
+priv const PENDING_FILE_OVERHEAD: u64 = 320
+priv const PENDING_CONST_OVERHEAD: u64 = 48
+
+/// Deferred CSV file set awaiting partition/`filename` predicates before sniffing.
+pub struct CsvPending {
+    priv outer_path: Vec<str>,
+    priv place: str,
+    priv files: Vec<scan.PlainFile>,
+    /// Per-file flag: true when `files[i]` was deferred without stat/GET (resolved via `scan.find_files` only if selected).
+    priv lazy: Vec<bool> = [],
+    priv o: CsvOptions,
+    /// Settled output columns (known from `o.columns`, or from Phase 1 sniffing of `0..sampled_looks.len()`).
+    priv columns: Vec<CsvColumn>,
+    /// Non-empty only when `o.columns.len() == 0` and Phase 1 sniffed `0..sampled_looks.len()` of `unique`.
+    priv sampled_looks: Vec<CsvLook> = [],
+    /// Deduplication map for Mode 2 (`unique[dup_of[i]]` is file `i`).
+    priv unique: Vec<scan.PlainFile> = [],
+    priv dup_of: Vec<u64> = [],
+    priv more: Vec<Constant>,
+}
+
+/// Deferred JSON file set awaiting partition/`filename` predicates before sniffing/layout detection.
+pub struct JsonPending {
+    priv outer_path: Vec<str>,
+    priv place: str,
+    priv files: Vec<scan.PlainFile>,
+    /// Per-file flag: true when `files[i]` was deferred without stat/GET (resolved via `scan.find_files` only if selected).
+    priv lazy: Vec<bool> = [],
+    priv o: JsonOptions,
+    priv more: Vec<Constant>,
+}
+
+/// Any table whose file reads wait for partition/constant predicates from the optimizer.
+pub enum PendingTable {
+    Symlink(SymlinkPending)
+    Csv(CsvPending)
+    Json(JsonPending)
+}
+
+/// Whether any table in `tables` has unresolved deferred file reads.
+priv fn has_pending(tables: Vec<TableInfo>) -> bool {
+    tables.any(|t: TableInfo| -> bool { t.pending.len() > 0 })
+}
+
+/// Indices of entries that may satisfy at least one scan's predicates, or `.None` when all entries are kept.
+///
+/// Uses the scan's own `scan.filters_of` and `tabular.entry_may_match` evaluator; never a second evaluator.
+/// Neither `bind*` nor `optimize` inspects `TableInfo.files`, `TableInfo.only`, `TableInfo.table.snapshot`,
+/// or row counts, so `w.specs.len() == 0` holds only when the query algebraically eliminates every scan.
+priv fn choose_entries(stub: tabular.Table, entries: Vec<tabular.Entry>, w: Wants) -> Option<Vec<u64>> {
+    if w.specs.len() == 0 { return .Some([]) }
+    let filters: Vec<Vec<tabular.Pred>> = scan.filters_of(stub, w.specs)
+    if filters.len() == 0 || stub.specs.len() == 0 || stub.specs[0].fields.len() == 0 {
+        return .None
+    }
+    let spec: view tabular.PartSpec = stub.specs[0]
+    let out: Vec<u64> = []
+    for i in 0..entries.len() {
+        if filters.any(|ps: Vec<tabular.Pred>| -> bool { tabular.entry_may_match(stub, spec, entries[i], ps) }) {
+            out.push(i)
+        }
+    }
+    if out.len() == entries.len() { .None } else { .Some(move out) }
+}
+
+/// Indices of files in `0..count` whose constants in `more` may satisfy at least one scan's predicates,
+/// or `.None` when all files are kept (O(1) with zero allocations when unfiltered).
+priv fn choose_from_constants(stub: tabular.Table, mut more: Vec<Constant>, count: u64, w: Wants) -> Option<Vec<u64>> {
+    if w.specs.len() == 0 { return .Some([]) }
+    let filters: Vec<Vec<tabular.Pred>> = scan.filters_of(stub, w.specs)
+    if filters.len() == 0 || stub.specs.len() == 0 || stub.specs[0].fields.len() == 0 {
+        return .None
+    }
+    let spec: view tabular.PartSpec = stub.specs[0]
+    let entry = tabular.Entry {
+        content: .Data, url: "", format: "", spec_id: 0, partition: [.Null for _ in more], rows: 0, size: 0, seq: 0,
+        bounds: [], equality_ids: [], referenced: .None, blob_at: 0, blob_len: 0, counted: false,
+    }
+    let out: Vec<u64> = []
+    for i in 0..count {
+        for c in 0..more.len() { entry.partition[c] = std.mem.replace<tabular.Datum>(mut more[c].values[i], .Null) }
+        let keep: bool = filters.any(|ps: Vec<tabular.Pred>| -> bool { tabular.entry_may_match(stub, spec, entry, ps) })
+        for c in 0..more.len() { more[c].values[i] = std.mem.replace<tabular.Datum>(mut entry.partition[c], .Null) }
+        if keep { out.push(i) }
+    }
+    if out.len() == count { .None } else { .Some(move out) }
+}
+
+/// Estimates bytes held by pending CSV/JSON file metadata in `tables[from..]` and checks against `mem_limit`.
+priv fn charge_pending_tables(tables: Vec<TableInfo>, from: u64, mem_limit: u64) fails { Error } {
+    if mem_limit == std.u64.MAX { return }
+    let bytes: u64 = 0
+    for i in from..tables.len() {
+        if tables[i].pending.len() == 0 { continue }
+        match tables[i].pending[0] {
+            .Csv(cp) => { bytes = std.u64.saturating_add(bytes, pending_constants_bytes(cp.files, cp.more)) }
+            .Json(jp) => { bytes = std.u64.saturating_add(bytes, pending_constants_bytes(jp.files, jp.more)) }
+            .Symlink(_) => {}
+        }
+    }
+    if bytes > mem_limit {
+        fail .Memory { what: "out of memory: pending file list exceeds memory limit of ${mem_limit / 1_000_000} MB. More of --memory allows more" }
+    }
+}
+
+priv fn pending_constants_bytes(files: Vec<scan.PlainFile>, more: Vec<Constant>) -> u64 {
+    let bytes: u64 = 0
+    for f in files {
+        bytes = std.u64.saturating_add(bytes, PENDING_FILE_OVERHEAD + f.name.len() + f.url.len() + f.end.len())
+    }
+    for c in more {
+        bytes = std.u64.saturating_add(bytes, c.name.len() + PENDING_CONST_OVERHEAD)
+        for v in c.values {
+            let extra: u64 = match v { .Text(b) => b.len(), .Raw(b) => b.len(), _ => 0 }
+            bytes = std.u64.saturating_add(bytes, PENDING_CONST_OVERHEAD + extra)
+        }
+    }
+    bytes
+}
+
+/// Narrows `more` to `chosen` indices (or returns `more` untouched in O(1) when `chosen` is `.None`).
+priv fn filter_constants(move more: Vec<Constant>, chosen: Option<Vec<u64>>) -> Vec<Constant> {
+    let .Some(xs) = chosen else { return move more }
+    let out: Vec<Constant> = [Constant { name: c.name.clone(), typ: c.typ, hidden: c.hidden, values: Vec.with_capacity<tabular.Datum>(xs.len()), label: c.label.clone() } for c in more]
+    for idx in xs {
+        for c in 0..more.len() { out[c].values.push(std.mem.replace<tabular.Datum>(mut more[c].values[idx], .Null)) }
+    }
+    out
+}
+
+/// Builds the inner stub table (`path + "\0rows"`) and outer stub table (`path`) for a pending CSV or JSON scan.
+priv fn build_file_stub(path: Vec<str>, place: str, cols: Vec<(str, str)>, more: Vec<Constant>, origin: TableOrigin, move pending: PendingTable) -> (TableInfo, TableInfo) fails { exec.Error } {
+    let fields: Vec<tabular.Field> = Vec.with_capacity<tabular.Field>(cols.len() + more.len())
+    let items: Vec<sql.SelectItem> = Vec.with_capacity<sql.SelectItem>(cols.len() + more.len())
+    for i in 0..cols.len() {
+        let col_name: str = "\0c$i"
+        fields.push(tabular.Field { id: tabular.PLAIN_ID - i.to_i32(), name: col_name.clone(), typ: .Text, required: false, initial: .Null })
+        let expr: sql.Expr = if cols[i].1.len() > 0 {
+            .Cast { arg: .Column { path: [move col_name], at: 0 }, to: type_of_text(cols[i].1)? }
+        } else { .Column { path: [move col_name], at: 0 } }
+        items.push(sql.SelectItem { expr: move expr, alias: cols[i].0.clone(), text: "" })
+    }
+    for i in 0..more.len() {
+        let m: view Constant = more[i]
+        fields.push(tabular.Field { id: FIRST_CONSTANT - i.to_i32(), name: m.name.clone(), typ: m.typ, required: false, initial: .Null, hidden: m.hidden, label: m.label.clone() })
+        let read: sql.Expr = .Column { path: [m.name.clone()], at: 0 }
+        let put: Option<u64> = .None
+        for k in 0..items.len() { if std.text.eq_ignore_ascii_case(items[k].alias, m.name) { put = .Some(k) } }
+        if put is .Some(k) { items[k].expr = move read } else { items.push(sql.SelectItem { expr: move read, alias: m.name.clone(), text: "" }) }
+    }
+    let ids: Vec<i32> = [FIRST_CONSTANT - c.to_i32() for c in 0..more.len()]
+    let inner_path: Vec<str> = path.clone()
+    inner_path.push("\0rows")
+    let q: sql.Query = sql.select_from(move items, [.Table { path: inner_path.clone(), alias: "t", columns: [], at: 0 }], [])
+    let inner = TableInfo {
+        path: move inner_path,
+        table: scan.plain_table(place, fields, [], ids, false),
+        pending: [move pending],
+        origin: origin.clone(),
+    }
+    let outer = TableInfo {
+        path: path.clone(),
+        table: scan.plain_table(place, [], [], [], false),
+        instead: [move q],
+        hidden: [m.name.clone() for m in more if m.hidden],
+        origin: origin.clone(),
+    }
+    (move inner, move outer)
+}
+
+/// Resolves all pending tables (symlinks, CSV, JSON) in `tables` using filters from optimized probe statement `s`.
+/// Returns whether any pending table was resolved (requiring one re-bind).
+priv fn resolve_pending(s: Statement, mut tables: Vec<TableInfo>, mut lake: Lake, pool: objstore.Pool, limits: Limits, note_rejects: bool = true) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if !has_pending(tables) { return false }
+    let wants: Vec<Wants> = wants_of(s, tables)
+    let conditions: Vec<Vec<FileConditions>> = file_conditions(s, tables)
+    let n: u64 = tables.len()
+    let resolved_any: bool = false
+    for k in 0..n {
+        if tables[k].pending.len() == 0 { continue }
+        resolved_any = true
+        let items: Vec<PendingTable> = std.mem.take(mut tables[k].pending)
+        let item: PendingTable = items.pop() catch { std.NotFound => continue }
+        match move item {
+            .Symlink(sp) => {
+                let chosen: Vec<u64> = choose_entries(tables[k].table, sp.part_entries, wants[k]) ?? [i for i in 0..sp.part_entries.len()]
+                resolve_one_symlink(move sp, chosen, lake, pool, limits, mut tables, k)?
+            }
+            .Csv(cp) => {
+                let first: Option<Vec<u64>> = choose_from_constants(tables[k].table, mut cp.more, cp.files.len(), wants[k])
+                let chosen: Option<Vec<u64>> = narrow_by_conditions(s, conditions[k], cp.more, cp.files.len(), move first, pool, limits)?
+                resolve_one_csv(move cp, chosen, mut tables, k, mut lake, pool)?
+            }
+            .Json(jp) => {
+                let first: Option<Vec<u64>> = choose_from_constants(tables[k].table, mut jp.more, jp.files.len(), wants[k])
+                let chosen: Option<Vec<u64>> = narrow_by_conditions(s, conditions[k], jp.more, jp.files.len(), move first, pool, limits)?
+                resolve_one_json(move jp, chosen, mut tables, k, mut lake, pool)?
+            }
+        }
+    }
+    if resolved_any && note_rejects { lake.note_rejects(mut tables)? }
+    resolved_any
+}
+
+/// Finds the outer table slot matching `outer_path` in `tables`.
+priv fn find_outer_slot(tables: Vec<TableInfo>, outer_path: Vec<str>) -> Option<u64> {
+    for i in 0..tables.len() {
+        if tables[i].path == outer_path { return .Some(i) }
+    }
+    .None
+}
+
+/// Replaces the cached `lake.found_once` entry matching `inner_path` with the resolved `[inner, outer]` pair during CTAS.
+priv fn update_found_once(mut lake: Lake, inner_path: Vec<str>, inner: TableInfo, outer: TableInfo) {
+    if !lake.twice { return }
+    for i in 0..lake.found_once.len() {
+        if lake.found_once[i].tables.len() == 2 && lake.found_once[i].tables[0].path == inner_path {
+            lake.found_once[i].tables = [inner.clone(), outer.clone()]
+            return
+        }
+    }
+}
+
+/// Whether explicit pattern `p` looks like a single file path whose stat/GET can wait until after pruning.
+priv fn may_be_lazy_path(p: str) -> bool needs { std.sys.Fs } {
+    if p.len() == 0 || p.ends_with("/") || objstore.has_pattern(p) { return false }
+    let norm: str = if objstore.is_local(p) { objstore.slashed(p) } else { p.clone() }
+    let last: str = match (try norm.rfind("/")).ok() {
+        .Some(at) => norm[at + 1..norm.len()].clone(),
+        .None => norm.clone(),
+    }
+    if last.len() == 0 || last == "." || last == ".." || !last.contains(".") { return false }
+    if objstore.is_local(p) {
+        let local: str = objstore.local_path(norm).clone()
+        if (try std.sys.Fs.stat(local)).ok() is .Some(st) && st.kind is .Dir { return false }
+    }
+    true
+}
+
+/// Lists `patterns`, deferring stat/GET for explicit file paths when `allow_lazy` is true so excluded files
+/// never issue store requests or open syscalls.
+priv fn find_files_maybe_lazy(patterns: Vec<str>, ending: str, allow_empty: bool, pool: objstore.Pool, ld: Lockdown, allow_lazy: bool) -> (Vec<scan.PlainFile>, Vec<bool>)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if !allow_lazy || !patterns.any(|p: str| -> bool { may_be_lazy_path(p) }) {
+        let files: Vec<scan.PlainFile> = scan.find_files(patterns, ending, allow_empty, pool) catch { e => fail file_error(e) }
+        check_plain_files_exec(ld, files)?
+        return (move files, [])
+    }
+    let out: Vec<scan.PlainFile> = []
+    let lazy: Vec<bool> = []
+    for p in patterns {
+        if may_be_lazy_path(p) {
+            let norm: str = if objstore.is_local(p) { objstore.local_path(objstore.slashed(p)).clone() } else { p.clone() }
+            out.push(scan.PlainFile { name: norm.clone(), url: norm, size: 0, end: [] })
+            lazy.push(true)
+        } else {
+            let found: Vec<scan.PlainFile> = scan.find_files([p.clone()], ending, allow_empty, pool) catch { e => fail file_error(e) }
+            for f in move found {
+                out.push(move f)
+                lazy.push(false)
+            }
+        }
+    }
+    check_plain_files_exec(ld, out)?
+    (move out, move lazy)
+}
+
+/// Resolves any lazy files in `files` via `scan.find_files` once pruning has narrowed the list.
+priv fn resolve_lazy_files(mut files: Vec<scan.PlainFile>, lazy: Vec<bool>, ending: str, allow_empty: bool, pool: objstore.Pool, ld: Lockdown) needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+    if lazy.len() == 0 { return }
+    let idxs: Vec<u64> = []
+    let names: Vec<str> = []
+    for i in 0..files.len() {
+        if i < lazy.len() && lazy[i] {
+            idxs.push(i)
+            names.push(files[i].name.clone())
+        }
+    }
+    if idxs.len() == 0 { return }
+    let found: Vec<scan.PlainFile> = scan.find_files(names, ending, allow_empty, pool) catch { e => fail file_error(e) }
+    check_plain_files_exec(ld, found)?
+    if found.len() == idxs.len() {
+        for k in 0..idxs.len() { files[idxs[k]] = found[k].clone() }
+        return
+    }
+    // Fallback if a lazy path was a remote directory or missing under allow_empty.
+    let rebuilt: Vec<scan.PlainFile> = []
+    for i in 0..files.len() {
+        if i < lazy.len() && lazy[i] {
+            let sub: Vec<scan.PlainFile> = scan.find_files([files[i].name.clone()], ending, allow_empty, pool) catch { e => fail file_error(e) }
+            check_plain_files_exec(ld, sub)?
+            for f in move sub { rebuilt.push(move f) }
+        } else {
+            rebuilt.push(files[i].clone())
+        }
+    }
+    files = move rebuilt
+}
+
+/// Resolves one deferred CSV table by sniffing only the `chosen` files.
+priv fn resolve_one_csv(move cp: CsvPending, chosen: Option<Vec<u64>>, mut tables: Vec<TableInfo>, inner_slot: u64, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let origin: TableOrigin = tables[inner_slot].origin.clone()
+    let total_files: u64 = cp.files.len()
+    let selected_more: Vec<Constant> = filter_constants(move cp.more, chosen)
+    let selected_files: Vec<scan.PlainFile> = match chosen {
+        .None => std.mem.take(mut cp.files),
+        .Some(xs) => [cp.files[i].clone() for i in xs],
+    }
+    let selected_lazy: Vec<bool> = if cp.lazy.len() == 0 {
+        []
+    } else {
+        match chosen {
+            .None => cp.lazy.clone(),
+            .Some(xs) => [cp.lazy[i] for i in xs],
+        }
+    }
+    let pre_pruned: u64 = total_files - selected_files.len()
+    let before_lazy: u64 = selected_files.len()
+    resolve_lazy_files(mut selected_files, selected_lazy, ".csv", cp.o.files.allow_empty, pool, lake.lockdown) catch { e => fail located("", e) }
+    let use_more: Option<Vec<Constant>> = if selected_files.len() == before_lazy { .Some(move selected_more) } else { .None }
+    let (looks, columns): (Vec<CsvLook>, Vec<CsvColumn>) = if selected_files.len() == 0 {
+        ([], cp.columns.clone())
+    } else if cp.o.columns.len() > 0 {
+        let (ls, _) = look_at_csv_files(selected_files, cp.o, pool) catch { e => fail located("", e) }
+        (move ls, cp.columns.clone())
+    } else {
+        // Mode 2: Phase 1 sampled `0..sampled_looks.len()` of `unique`; sniff only selected files past that point.
+        let ls: Vec<CsvLook> = sniff_selected_csv_tail(cp.unique, cp.dup_of, cp.sampled_looks, cp.columns, cp.dup_of.len() > 1, chosen, cp.o, pool) catch { e => fail located("", e) }
+        (move ls, cp.columns.clone())
+    }
+    let (fallback_date, fallback_time): (str, str) = ("", "")
+    for l in cp.sampled_looks {
+        if fallback_date.len() == 0 { fallback_date = l.date.clone() }
+        if fallback_time.len() == 0 { fallback_time = l.time.clone() }
+    }
+    let built: Vec<TableInfo> = []
+    lay_csv(cp.outer_path, cp.place, selected_files, looks, columns, cp.o, false, mut built, .None, move use_more, fallback_date, fallback_time) catch { e => fail located("", e) }
+    for t in mut built { t.origin = origin.clone() }
+    built[0].pre_pruned = pre_pruned
+    if cp.o.rejects.wanted() {
+        let last: u64 = built.len() - 1
+        built[last].rejects.push(CsvRejects { files: move selected_files, looks: move looks, columns: move columns, o: cp.o.clone() })
+    }
+    let outer_slot: u64 = find_outer_slot(tables, cp.outer_path) ?? { fail said("internal error: missing outer CSV table") }
+    let outer: TableInfo = built.pop() catch { std.NotFound => fail said("internal error: missing built outer CSV table") }
+    let inner: TableInfo = built.pop() catch { std.NotFound => fail said("internal error: missing built inner CSV table") }
+    update_found_once(mut lake, inner.path, inner, outer)
+    tables[inner_slot] = move inner
+    tables[outer_slot] = move outer
+}
+
+/// Resolves one deferred JSON table by sniffing/detecting layout only on the `chosen` files.
+priv fn resolve_one_json(move jp: JsonPending, chosen: Option<Vec<u64>>, mut tables: Vec<TableInfo>, inner_slot: u64, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let origin: TableOrigin = tables[inner_slot].origin.clone()
+    let total_files: u64 = jp.files.len()
+    let selected_more: Vec<Constant> = filter_constants(move jp.more, chosen)
+    let selected_files: Vec<scan.PlainFile> = match chosen {
+        .None => std.mem.take(mut jp.files),
+        .Some(xs) => [jp.files[i].clone() for i in xs],
+    }
+    let selected_lazy: Vec<bool> = if jp.lazy.len() == 0 {
+        []
+    } else {
+        match chosen {
+            .None => jp.lazy.clone(),
+            .Some(xs) => [jp.lazy[i] for i in xs],
+        }
+    }
+    let pre_pruned: u64 = total_files - selected_files.len()
+    let before_lazy: u64 = selected_files.len()
+    let ending: str = if jp.o.xml is .Some(_) { ".xml" } else { ".json" }
+    resolve_lazy_files(mut selected_files, selected_lazy, ending, jp.o.files.allow_empty, pool, lake.lockdown) catch { e => fail located("", e) }
+    let use_more: Option<Vec<Constant>> = if selected_files.len() == before_lazy { .Some(move selected_more) } else { .None }
+    let built: Vec<TableInfo> = []
+    let _ = open_json_files(jp.outer_path, jp.place, selected_files, jp.o, pool, mut built, .None, move use_more, false, pool.memory_limit()) catch { e => fail located("", e) }
+    for t in mut built { t.origin = origin.clone() }
+    built[0].pre_pruned = pre_pruned
+    let outer_slot: u64 = find_outer_slot(tables, jp.outer_path) ?? { fail said("internal error: missing outer JSON table") }
+    let outer: TableInfo = built.pop() catch { std.NotFound => fail said("internal error: missing built outer JSON table") }
+    let inner: TableInfo = built.pop() catch { std.NotFound => fail said("internal error: missing built inner JSON table") }
+    update_found_once(mut lake, inner.path, inner, outer)
+    tables[inner_slot] = move inner
+    tables[outer_slot] = move outer
+}
