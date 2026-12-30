@@ -312,8 +312,8 @@ Table functions use the dynamic schema contract above. The adapters scan with on
 request all columns. Iceblood applies filters and projections. When a DuckDB chunk exceeds the
 requested capacity, the adapter keeps the remaining rows for the next fetch.
 
-A `DuckDB partial` warning names a skipped signature. Other unsupported registrations can prevent
-the entire extension from loading. An unsupported parameter, callback or private engine service can also fail when
+A `DuckDB partial` warning names a skipped signature or planning phase. Other unsupported
+registrations can prevent the entire extension from loading. An unsupported parameter, callback or private engine service can also fail when
 a statement binds or executes. Test the functions you intend to use. Use the separate adapter below for C++ binaries.
 Choose the adapter from the package footer. A download path can identify a newer engine than the binary targets.
 
@@ -550,8 +550,12 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   windows and UNION. Post-bind and optimizer callbacks can rewrite supported expressions
   in scans, filters, projections, joins, grouping sets, windows, set operations and CTEs.
   These include correlated aggregates, dependent ranges, dynamic window offsets and
-  list lambdas with captures. Nested lambdas and some packed list literals still skip
-  planning callbacks.
+  list lambdas with captures. Callbacks can inspect ordered `list` and `string_agg`
+  aggregates, including DISTINCT, FILTER and constant separators. These plans allow
+  inspection only. Their internal windows depend on the surrounding aggregate and
+  the order of equal values. Nested lambdas and some packed
+  list literals still skip planning callbacks. When a plan cannot be represented,
+  the warning identifies the skipped phase and the unsupported part of the plan.
   A replacement subtree must bind to its actual inputs and preserve the result schema.
   It can retain existing scans but cannot invent scan arguments. Structural replacements
   exclude recursive plans and plans with existing physical taps. Keyed recursion, offset

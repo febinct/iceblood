@@ -152,6 +152,12 @@ def checks(binary, bridge, library):
             for phase in ("post_bind", "pre_optimize", "optimize"):
                 assert f" {phase} callback 0" in observed.stderr, observed.stderr
                 assert f" {phase} unsupported " not in observed.stderr, observed.stderr
+            assert "skipped planning callbacks" not in observed.stderr, observed.stderr
+            assert "planner and optimizer hooks require" not in observed.stderr, observed.stderr
+        skipped = run("select random() is not null as x", [(True,)])
+        for phase in ("post_bind", "pre_optimize", "optimize"):
+            assert f" {phase} unsupported " in skipped.stderr, skipped.stderr
+            assert f"{phase}: skipped planning callbacks for unsupported expression" in skipped.stderr, skipped.stderr
         identity = run("select cpp_identity(i) from range(1) t(i)", [(0,)])
         assert " post_bind callback 0" in identity.stderr, identity.stderr
         assert " post_bind unsupported " not in identity.stderr, identity.stderr

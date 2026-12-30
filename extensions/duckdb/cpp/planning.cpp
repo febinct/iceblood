@@ -1182,7 +1182,7 @@ struct WindowData {
         return path.back();
     }
     void check_metadata() const {
-        if (bind || !partition_stats.empty() || distinct || exclude > 3 || range_start || range_end ||
+        if (bind || !partition_stats.empty() || exclude > 3 || range_start || range_end ||
             range_type.id() || start_boundary || end_boundary || !casts.empty() ||
             !argument_order.empty() || !stats.empty()) unsupported();
     }
@@ -1197,6 +1197,7 @@ template<class Base> struct WindowExpression final : Copyable<Base> {
     bool propagates_nulls() const override { return false; }
     Text render() const override {
         Text text = data.name() + "(";
+        if (data.distinct) text += "DISTINCT ";
         auto append = [&](const Owned &expr) {
             if (!expr) unsupported();
             text += at<Node>(expr.get()).render();
@@ -1252,6 +1253,7 @@ template<class Base> struct WindowExpression final : Copyable<Base> {
             out.order.push_back({key.direction, key.nulls, clone_expr<Base>(key.expression), {}});
         }
         out.skip = data.skip;
+        out.distinct = data.distinct;
         out.exclude = data.exclude;
         if (data.filter) out.filter = clone_expr<Base>(data.filter);
         out.start = data.start;
@@ -1269,7 +1271,7 @@ bool flag(View value);
 struct Frame {
     Text name, tail;
     uint8_t op, start, end;
-    bool skip, varies = false, fallback = false, second = false, filtered = false;
+    bool skip, varies = false, fallback = false, second = false, filtered = false, distinct = false;
     uint8_t exclude = 0;
     uint64_t start_tag = 0, end_tag = 0;
     std::vector<uint64_t> extra;
@@ -1313,7 +1315,11 @@ struct Frame {
         varies = flag(take(row, ':'));
         fallback = flag(take(row, ':'));
         second = flag(take(row, ':'));
-        filtered = flag(row);
+        if (row.find(':') != View::npos) {
+            filtered = flag(take(row, ':'));
+            distinct = flag(row);
+            if (!distinct || (name != "list" && name != "string_agg")) invalid();
+        } else filtered = flag(row);
         if ((varies && !has_offset()) || (fallback && op != 132 && op != 133) ||
             ((second || filtered) && op != 110)) invalid();
     }
@@ -1880,6 +1886,7 @@ struct Plan : PlanningTypes {
             data.start = frame.start;
             data.end = frame.end;
             data.skip = frame.skip;
+            data.distinct = frame.distinct;
             if (frame.from) data.from = offset_expr(m, *frame.from);
             if (frame.to) data.to = offset_expr(m, *frame.to);
             for (size_t k = 0; k < partitions; ++k) {
@@ -2512,7 +2519,8 @@ struct Plan : PlanningTypes {
                 bool(data.function) == bool(data.aggregate)) unsupported();
             if (data.aggregate) data.aggregate->check(frame.name, frame.arguments, type);
             else data.function->check(frame.name, frame.op, frame.arguments, type);
-            if (data.exclude != frame.exclude || bool(data.filter) != frame.filtered) unsupported();
+            if (data.exclude != frame.exclude || data.distinct != frame.distinct ||
+                bool(data.filter) != frame.filtered) unsupported();
             if (!frame.start_tag) check_offset(data.from, frame.from);
             if (!frame.end_tag) check_offset(data.to, frame.to);
             out += std::to_string(frame.result) + ":" + frame.name + ":" + std::to_string(frame.arg) + ":";
@@ -3102,9 +3110,6 @@ void publish_planning(Module &m) {
     auto state = std::static_pointer_cast<Planning>(m.planning_state);
     if (!state->pre_bind.empty() && !has_statement_parser(m))
         m.skip(m.name, "pre-bind observers require supported SELECT expressions");
-    if (!state->bound.empty() || !state->before.empty() || !state->after.empty())
-        m.skip(m.name, "planner and optimizer hooks require supported expressions and plans over scans, VALUES, "
-                       "joins, aggregates, windows, set operations, materialized CTEs or scalar subqueries");
     add_hook(m, "planning", [&m, state](const Text &action, const Text &key, const Text &payload) -> std::optional<Text> {
         if (action == "pre_bind" && key == "query") {
             remember_operator_query(m, payload);
@@ -3118,6 +3123,9 @@ void publish_planning(Module &m) {
         auto &callbacks = post ? state->bound : action == "pre_optimize" ? state->before : state->after;
         if (callbacks.empty()) return {};
         if (key == "unsupported") {
+            // Registration succeeded. Only an actual gap in this phase
+            // skips a callback. The host supplies a plan category, never SQL.
+            m.skip(action, "skipped planning callbacks for unsupported " + payload);
             trace(m, action, "unsupported", payload);
             return {};
         }

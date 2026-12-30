@@ -19,7 +19,7 @@ priv fn planning_window_name(c: exec.WindowCall) -> Option<str> {
         .RowNumber => "row_number", .Rank => "rank", .DenseRank => "dense_rank",
         .PercentRank => "percent_rank", .CumeDist => "cume_dist", .Ntile => "ntile",
         .Lag => "lag", .Lead => "lead", .FirstValue => "first_value", .LastValue => "last_value",
-        .NthValue => "nth_value", .Fill => "fill", .List => "list",
+        .NthValue => "nth_value", .Fill => "fill", .List => "list", .Join => "string_agg",
         .Aggregate(.CovarPop) => "covar_pop", .Aggregate(.CovarSamp) => "covar_samp",
         .Aggregate(.Count) if c.args.len() == 0 => "count_star",
         .Aggregate(k) => return planning_aggregate_name(k),
@@ -49,7 +49,13 @@ priv fn planning_window_input(s: Statement, ids: Vec<u64>, id: u64, mut w: Plann
 priv fn planning_window(s: Statement, ids: Vec<u64>, c: exec.WindowCall, mut w: PlanningText) -> Option<exec.WindowCall> {
     w.issue = "window ${planning_window_name(c) ?? "function"}"
     if c.args.len() > 2 || c.partition.len() > 4096 || c.order.len() > 4096 || c.keep.len() > 1 { return .None }
-    if c.fallback.len() > 1 || c.distinct || c.once || c.counted || c.rank.len() != 0 || c.loose { return .None }
+    if c.fallback.len() > 1 || c.rank.len() != 0 || c.loose { return .None }
+    if c.kind is .List | .Join {
+        // Bounded gathers also implement arg_min and top N. A plain list
+        // window cannot describe either one's truncation.
+        if c.args.len() != 1 || c.n != std.i64.MAX && !w.prefixes.contains(c.id) || c.varies { return .None }
+        if c.once || c.distinct { w.gather = true }
+    } else if c.distinct || c.once || c.counted { return .None }
     let tag = planning_tag(planning_column(s, c.id)?)?
     let name = planning_window_name(c)?
     let groups = c.from is .Group(_) | .Own { way: .Groups, .. } || c.to is .Group(_) | .Own { way: .Groups, .. }
@@ -57,8 +63,10 @@ priv fn planning_window(s: Statement, ids: Vec<u64>, c: exec.WindowCall, mut w: 
     let to = planning_edge(c.to, groups)?
     let hole: str = match c.hole { .Nothing => "0", .Row => "1", .Group => "2", .Ties => "3" }
     let tail = ":${c.partition.len()}:${c.order.len()}:$from:$to:${planning_flag(c.skip)}:${c.n}"
-    if c.hole != .Nothing || c.varies || c.fallback.len() != 0 || c.args.len() == 2 || c.keep.len() != 0 {
-        tail = "$tail:$hole:${planning_flag(c.varies)}:${c.fallback.len()}:${planning_flag(c.args.len() == 2)}:${c.keep.len()}"
+    let second = c.args.len() == 2 || c.kind == .Join
+    if c.hole != .Nothing || c.varies || c.fallback.len() != 0 || second || c.keep.len() != 0 || c.distinct {
+        tail = "$tail:$hole:${planning_flag(c.varies)}:${c.fallback.len()}:${planning_flag(second)}:${c.keep.len()}"
+        if c.distinct { tail = "$tail:1" }
     }
     let out = c.clone()
     if c.args.len() == 0 {
@@ -78,6 +86,7 @@ priv fn planning_window(s: Statement, ids: Vec<u64>, c: exec.WindowCall, mut w: 
             w.lines.push("${prefix}r$k$tail")
         }
     }
+    if c.kind == .Join && !planning_fixed(mut w, "4:x${objstore.hex(std.bytes.of_str(c.between))}") { return .None }
     if c.args.len() == 2 { out.args[1] = planning_window_input(s, ids, c.args[1], mut w)? }
     let offsets: u64 = 0
     for edge in [c.from, c.to] {

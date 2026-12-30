@@ -8,6 +8,10 @@ priv struct PlanningText {
     priv reply: bool = false,
     /// An earlier rewrite may have changed the row numbers of a chained positional join.
     priv changed: bool = false,
+    /// A sparse gather needs its consuming aggregate. Ordered DISTINCT
+    /// also depends on equal inputs remaining adjacent.
+    priv gather: bool = false,
+    priv prefixes: Vec<u64> = [],
     priv at: u64 = 0,
     priv issue: str = "result schema",
     priv active: Vec<(u64, Vec<u64>)> = [],
@@ -349,6 +353,14 @@ priv fn planning_tree(s: Statement, p: Plan, mut w: PlanningText, depth: u64) ->
         }
         .Project { input, items } => {
             if items.len() > 4096 || !planning_fixed(mut w, "P${items.len()}") { return .None }
+            // shorter_lists can trim an ordered list to its last referenced
+            // element. Show the original SQL window only if that cut is invisible.
+            if input is .Aggregate { input: .Window { calls, .. }, agg } {
+                for c in calls {
+                    if c.kind == .List && c.once && c.n > 0 && c.n != std.i64.MAX && !c.distinct &&
+                        c.order.len() != 0 && list_prefix(c, agg, items) == .Some(c.n) { w.prefixes.push(c.id) }
+                }
+            }
             let child = planning_tree(s, input, mut w, depth + 1)?
             let made = planning_items(s, child.outputs(), items, mut w)?
             .Some(.Project { input: move child, items: move made })
@@ -455,6 +467,10 @@ priv fn apply_projection(mut s: Statement, reply: str, rename: bool, optimized: 
     }
     let root = planning_root(s, mut w) ?? fail bad_planning_reply()
     if w.at != w.lines.len() || root.outputs() != s.output { fail bad_planning_reply() }
+    if w.gather {
+        let original = planning_projection(s) ?? fail bad_planning_reply()
+        if original != reply { fail bad_planning_reply() }
+    }
     if s.plan is .Rows { .. } {
         let .Project { input: source, items } = move root else { fail bad_planning_reply() }
         let .Rows { ids, rows } = move source else { fail bad_planning_reply() }

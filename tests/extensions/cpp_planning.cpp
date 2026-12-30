@@ -573,6 +573,17 @@ bool replace_tree(Statement &s, Index &next_table) {
 
 bool rewrite_tree(Statement &s) {
     auto &name = s.names.at(0);
+    if (name == "copy_gather" || name == "bad_gather") {
+        auto *window = find_node(*s.plan, 4);
+        if (!window || window->expressions.size() != 1) throw std::runtime_error("expected one gather");
+        auto &expr = window->expressions.at(0);
+        auto copy = checked_copy(expr);
+        if (!field<bool>(copy.get(), 201) || field<std::vector<Expr>>(copy.get(), 96).size() != 2)
+            throw std::runtime_error("expected DISTINCT and a separator");
+        if (name == "bad_gather") field<std::vector<OrderKey>>(copy.get(), 168).at(0).direction = 3;
+        expr = std::move(copy);
+        return true;
+    }
     if (name == "change_window" || name == "bad_window") {
         auto *window = find_node(*s.plan, 4);
         if (!window || window->expressions.size() != 1) throw std::runtime_error("expected one window");
