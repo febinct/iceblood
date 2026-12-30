@@ -13,6 +13,8 @@ python3 file_bounds.py path/to/iceblood [SEED [QUERIES]] # >64 local files with 
 python3 footers.py path/to/iceblood [SEED [ROUNDS]]     # first queries of 5 or 90 local files with short, long and damaged footers, each in a new process
 python3 mixed_sources.py path/to/iceblood [SEED [ROUNDS]] # random lists of local and HTTP Parquet files with few and many row groups across 1, 4, 8 and 16 workers
 python3 replaced_files.py path/to/iceblood SEED N  # filters, MIN/MAX, top-N and joins of one server over 3 to 80 files that are overwritten, renamed over, given their old times or removed between queries
+python3 symlinks.py path/to/iceblood SEED ROUNDS  # tables over symlink manifests, requests saved by partition conditions, limits and access rules
+python3 symlink_mix.py path/to/iceblood SEED N  # such tables read several times in one statement with other partition conditions, as the source of UPDATE, DELETE, MERGE and views, and in prepared statements
 python3 pieces.py path/to/iceblood SEED N [CLIENTS]  # row groups that go to 2 to 32 workers in pieces, through a page cache of 0 to 200 MB, 4 queries at once, over files with odd row groups and pages
 python3 drifted.py path/to/iceblood [--seed N] [--sets N]   # files whose columns differ in type, order, case and nesting, against DuckDB
 python3 null_columns.py path/to/iceblood [SEED [N [path/to/s3sim]]]  # files in which some columns, or fields of structs, have the type of nulls, against DuckDB; where the first file has only nulls, against what DuckDB answers with union_by_name
