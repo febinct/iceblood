@@ -298,6 +298,8 @@ static bool check_values(void) {
     duckdb_destroy_value(&value);
     ok &= blob.size == sizeof(bytes) && blob.data && !memcmp(blob.data, bytes, sizeof(bytes));
     duckdb_free(blob.data);
+    duckdb_time_struct fields = {12, 34, 56, 789012};
+    ok &= duckdb_to_time(fields).micros == 45296789012LL;
     duckdb_error_data error = duckdb_create_error_data(DUCKDB_ERROR_INVALID, "test");
     ok &= duckdb_error_data_has_error(error) && !duckdb_error_data_has_error(NULL);
     ok &= duckdb_error_data_error_type(NULL) == DUCKDB_ERROR_INVALID_TYPE;

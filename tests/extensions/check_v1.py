@@ -142,11 +142,13 @@ def main():
         from duck_bind_v1 import checks as bind_checks
         from duck_arrow_v1 import checks as arrow_checks
         from duck_replace_v1 import checks as replace_checks
+        from duck_files_v1 import checks as file_checks
         from duck_nested_v1 import checks as nested_checks
         from duck_query_v1 import checks as query_checks
         from duck_table_v1 import checks as table_checks
 
         unstable_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent, platform)
+        file_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
         nested_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
         table_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
         bind_checks(args.iceblood, bridge, args.duckdb_include, fixture.parent)
