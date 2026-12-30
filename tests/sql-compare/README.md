@@ -322,6 +322,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `near_unique.py BIN SEED N`: groups by texts of which nearly all are new and a few repeat an earlier row, up to 4M rows, against DuckDB, some of them joined, compared, ordered or grouped again.
 - `seen.py BIN SEED N`: texts made of several columns and of numbers whose values repeat, are all new, or change from one to the other, against DuckDB. Run it on a build of tiny.sh too.
 - `real_keys.py BIN SEED N`: `DOUBLE` keys in `GROUP BY`, joins and `DISTINCT`, and casts from `DOUBLE` to integers and decimals, against DuckDB. Run it on a build of tiny.sh too.
+- `long_lists.py BIN SEED N`: texts, lists, structs, maps and lists of lists beside `UNNEST` of 60,000 to 300,000 elements, after filters and row deletes, above other `UNNEST`s, with 4 workers and with 1 or little memory. A batch with 65,536 elements or more is shared out over workers, which then number its rows anew.
 - `unnests.py BIN SEED N`: `UNNEST` of lists made from texts and numbers that repeat or are all new, alone, side by side and with ordinality, against DuckDB. Run it on a build of tiny.sh too.
 - `extracts.py BIN SEED N`: JSON extractions above joins, `UNION ALL` and groupings, some from malformed documents that a join drops or keeps, against DuckDB and `--without extracts`. Run it on a build of tiny.sh too.
 - `events_mk.py OUT`: a wide events table partitioned by hour, in time order and sorted by event. `events_distinct.sql` groups it by event with two `count(distinct)` of strings.

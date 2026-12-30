@@ -253,6 +253,7 @@ sql-compare/groups_of_groups.py 1 6
 sql-compare/near_unique.py 1 30
 sql-compare/seen.py 1 100
 sql-compare/unnests.py 1 100
+sql-compare/long_lists.py 1 40
 sql-compare/real_keys.py 1 100
 sql-compare/truths.py 1 100
 sql-compare/argmax.py 1 120

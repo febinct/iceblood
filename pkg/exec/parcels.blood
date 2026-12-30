@@ -182,6 +182,10 @@ pub struct Load {
     priv regs: Vec<u32>,
     priv cols: Vec<u64>,
     priv trees: Vec<u64> = [],
+    /// Those of the trees that are read by row, not by slots that a register has.
+    priv by_row: Vec<u64> = [],
+    /// Whether a register from before the spread has the number of an element, which must then stay.
+    priv by_element: bool = false,
     priv spreads: Vec<(u64, u64, u32)> = [],
     priv chunks: Vec<u64> = [],
     priv list_only: Vec<bool> = [],
@@ -255,6 +259,9 @@ pub fn Compiler.spread_loads(c: Compiler, made: Vec<u64>, read: Vec<u64>) -> Vec
                 .Fetch { from: .Tree(t), .. } | .Slot { tree: t, .. } => {
                     if c.p.trees[t].by == .Batch {
                         if !load.trees.contains(t) { load.trees.push(t) }
+                        if x.args[0] == rows && !load.by_row.contains(t) { load.by_row.push(t) }
+                        let at: u32 = if x.op is .Slot { ask: .Place, .. } { x.args[1] } else { x.args[0] }
+                        if at != rows && before[at.to_u64()] && !(c.p.meta[at.to_u64()].names is .Slot { .. }) { load.by_element = true }
                     } else if c.p.trees[t].by == .Worker { able = false }
                 }
                 .Fetch { from: .Spread(k0), col, .. } => {
@@ -275,6 +282,8 @@ pub fn Compiler.spread_loads(c: Compiler, made: Vec<u64>, read: Vec<u64>) -> Vec
             }
             if r != rows.to_u64() { load.regs.push(r.to_u32()) }
         }
+        // The rows of a chunk are numbered anew.
+        if load.by_row.len() > 0 && load.chunks.len() > 0 { able = false }
         for (lr, _, _) in s.lists { load.list_only.push(read[lr.to_u64()] == i) }
         if able { out[k] = .Some(move load) }
     }
@@ -393,23 +402,24 @@ priv fn take_slots_names(mut s: scan.Slots, from: parquet.StrTable, mut into: pa
     }
 }
 
-/// Copies the flat scan columns `cols` for rows `rows` into `out`.
-priv fn copy_batch_cols(b: scan.Batch, names: [parquet.StrTable], cols: [u64], rows: [i64], n: u64, mut out: Parcel) {
+/// Copies the flat scan columns `cols` for rows `rows` into `out`: row `rows[i]` to place `i`, or to its own place with `keep`.
+priv fn copy_batch_cols(b: scan.Batch, names: [parquet.StrTable], cols: [u64], rows: [i64], n: u64, mut out: Parcel, keep: bool = false) {
     for c in cols {
         if b.ids[c].len() > 0 && b.ints[c].len() == 0 || names[c].len() > 0 && b.ids[c].len() > 0 {
             if out.names[c].len() == 0 { out.names[c] = parquet.StrTable.new() }
             let seen: Map<u64, u32> = Map.new()
             let ids: Vec<u32> = Vec.filled<u32>(BATCH, parquet.NULL_ID)
             for i in 0..n {
+                let to: u64 = if keep { rows[i].to_u64() } else { i }
                 let id: u32 = b.ids[c][rows[i].to_u64()]
                 if id < parquet.NULL_ID {
                     let key: u64 = id.to_u64()
                     if seen.lookup(key) is .Some(mapped) {
-                        ids[i] = mapped
+                        ids[to] = mapped
                     } else {
                         let mapped: u32 = out.names[c].intern(names[c].at(key))
                         let _ = seen.insert(key, mapped)
-                        ids[i] = mapped
+                        ids[to] = mapped
                     }
                 }
             }
@@ -417,12 +427,15 @@ priv fn copy_batch_cols(b: scan.Batch, names: [parquet.StrTable], cols: [u64], r
             out.batch.ids[c] = move ids
         }
         if b.ints[c].len() == 0 { continue }
-        out.batch.ints[c] = picked_rows(b.ints[c], rows)
-        out.batch.high[c] = if b.high[c].len() > 0 { picked_rows(b.high[c], rows) } else { [] }
+        out.batch.ints[c] = picked_rows(b.ints[c], rows, keep)
+        out.batch.high[c] = if b.high[c].len() > 0 { picked_rows(b.high[c], rows, keep) } else { [] }
         out.batch.has_nulls[c] = b.has_nulls[c]
         if b.has_nulls[c] {
             let valid: Vec<u64> = Vec.filled<u64>(WORDS, 0)
-            for i in 0..n { if bit(b.valid[c], rows[i].to_u64()) { valid[i >> 6] |= 1u64 << (i & 63) } }
+            for i in 0..n {
+                let to: u64 = if keep { rows[i].to_u64() } else { i }
+                if bit(b.valid[c], rows[i].to_u64()) { valid[to >> 6] |= 1u64 << (to & 63) }
+            }
             out.batch.valid[c] = move valid
         } else { out.batch.valid[c] = Vec.filled<u64>(WORDS, std.u64.MAX) }
         out.bytes += (out.batch.ints[c].len() + out.batch.high[c].len() + WORDS) * 8
@@ -563,6 +576,7 @@ priv fn Worker.spread_row_count(w: Worker, cx: Context, b: scan.Batch, names: [p
 
 /// Whether all nested trees in `load` are 2-part flat lists that can be sliced by outer row range.
 priv fn can_slice_trees(p: Prog, load: Load) -> bool {
+    if load.by_element { return false }
     let cols: Vec<u64> = []
     for t_idx in load.trees {
         let t: view Tree = p.trees[t_idx]
@@ -576,17 +590,55 @@ priv fn can_slice_trees(p: Prog, load: Load) -> bool {
     true
 }
 
-/// Copies only the list slots referenced by `regs` for tree `t_idx` and remaps those registers in place.
-priv fn slice_list_tree(src: [scan.Slots], t_idx: u64, p: Prog, mut regs: Vec<(u32, Reg)>) -> Vec<scan.Slots> {
+/// Appends elements `[first, first + have)` of `src` to `dst`. A list whose elements are not read carries only its length, so `vals` and
+/// `valid` are empty.
+priv fn append_elements(src: scan.Slots, first: u64, have: u64, mut dst: scan.Slots) {
+    if have == 0 { return }
+    let dst_first: u64 = dst.n
+    let end_len: u64 = dst_first + have
+    if src.vals.len() > 0 {
+        grow_to(mut dst.vals, end_len)
+        let _ = std.slice.copy_from<i64>(mut dst.vals.slice_mut(dst_first, end_len), src.vals[first..first + have])
+    }
+    if src.high.len() > 0 {
+        grow_to(mut dst.high, end_len)
+        let _ = std.slice.copy_from<i64>(mut dst.high.slice_mut(dst_first, end_len), src.high[first..first + have])
+    }
+    if dst.nulls {
+        let words: u64 = (end_len + 63) / 64
+        if dst.valid.len() < words {
+            dst.valid.reserve(words - dst.valid.len())
+            while dst.valid.len() < words { dst.valid.push(0) }
+        }
+        for e in 0..have {
+            if bit(src.valid, first + e) {
+                let de: u64 = dst_first + e
+                dst.valid[de >> 6] = dst.valid[de >> 6] | (1u64 << (de & 63))
+            }
+        }
+    }
+    dst.n = end_len
+}
+
+/// Copies only the list slots referenced by `regs` for tree `t_idx` and remaps those registers in place. Where the lists of `rows` are
+/// read by row, theirs are copied too, and all slots keep their numbers.
+priv fn slice_list_tree(src: [scan.Slots], t_idx: u64, p: Prog, rows: [i64], mut regs: Vec<(u32, Reg)>) -> Vec<scan.Slots> {
     let src0: view scan.Slots = src[0]
     let src1: view scan.Slots = src[1]
-    // A list whose elements are not read carries only its length, so `vals` and `valid` are empty.
-    let read: bool = src1.vals.len() > 0
-    let wide: bool = src1.high.len() > 0
-    let has_nulls: bool = src1.nulls && src1.valid.len() > 0
     let dst0 = scan.Slots {}
-    let dst1 = scan.Slots { nulls: has_nulls }
+    let dst1 = scan.Slots { nulls: src1.nulls && src1.valid.len() > 0 }
+    if rows.len() > 0 {
+        dst0 = scan.Slots { n: src0.n, vals: Vec.filled<i64>(src0.vals.len(), 0), lens: Vec.filled<i64>(src0.lens.len(), 0), nulls: src0.nulls, valid: src0.valid.clone() }
+    }
     let mapped: Map<i64, i64> = Map.new()
+    for r in rows {
+        if !has_slot(src0, r) || mapped.contains(r) { continue }
+        let at: u64 = r.to_u64()
+        dst0.vals[at] = dst1.n.to_i64()
+        dst0.lens[at] = src0.lens[at]
+        append_elements(src1, src0.vals[at].to_u64(), src0.lens[at].to_u64(), mut dst1)
+        let _ = mapped.insert(r, r)
+    }
     for pair in mut regs {
         let .Slot { tree, .. } = p.meta[pair.0.to_u64()].names else { continue }
         if tree != t_idx { continue }
@@ -598,38 +650,17 @@ priv fn slice_list_tree(src: [scan.Slots], t_idx: u64, p: Prog, mut regs: Vec<(u
                 continue
             }
             let at: u64 = old.to_u64()
-            let first: u64 = src0.vals[at].to_u64()
             let have: u64 = src0.lens[at].to_u64()
-            let dst_first: u64 = dst1.n
-            let nv: i64 = dst0.n.to_i64()
-            dst0.vals.push(dst_first.to_i64())
-            dst0.lens.push(have.to_i64())
-            dst0.n += 1
-            if have > 0 {
-                let end_len: u64 = dst_first + have
-                if read {
-                    grow_to(mut dst1.vals, end_len)
-                    let _ = std.slice.copy_from<i64>(mut dst1.vals.slice_mut(dst_first, end_len), src1.vals[first..first + have])
-                }
-                if wide {
-                    grow_to(mut dst1.high, end_len)
-                    let _ = std.slice.copy_from<i64>(mut dst1.high.slice_mut(dst_first, end_len), src1.high[first..first + have])
-                }
-                if has_nulls {
-                    let words: u64 = (end_len + 63) / 64
-                    if dst1.valid.len() < words {
-                        dst1.valid.reserve(words - dst1.valid.len())
-                        while dst1.valid.len() < words { dst1.valid.push(0) }
-                    }
-                    for e in 0..have {
-                        if bit(src1.valid, first + e) {
-                            let de: u64 = dst_first + e
-                            dst1.valid[de >> 6] = dst1.valid[de >> 6] | (1u64 << (de & 63))
-                        }
-                    }
-                }
-                dst1.n = end_len
+            let nv: i64 = if rows.len() > 0 { old } else { dst0.n.to_i64() }
+            if rows.len() > 0 {
+                dst0.vals[at] = dst1.n.to_i64()
+                dst0.lens[at] = have.to_i64()
+            } else {
+                dst0.vals.push(dst1.n.to_i64())
+                dst0.lens.push(have.to_i64())
+                dst0.n += 1
             }
+            append_elements(src1, src0.vals[at].to_u64(), have, mut dst1)
             let _ = mapped.insert(old, nv)
             pair.1.vals[i] = nv
         }
@@ -767,8 +798,10 @@ priv fn Worker.build_spread_parcel(w: Worker, cx: Context, b: scan.Batch, names:
         out.regs.push((r, move x))
     }
     let rows: [i64] = w.regs[p.rows.to_u64()].vals[r_from..r_to]
-    copy_batch_cols(b, names, load.cols, rows, m, mut out)
-    if load.cols.len() == 0 && load.chunks.len() == 0 {
+    // Nested columns have a slot for each row of the batch, so where one is read by row, the rows keep their numbers.
+    let keep: bool = load.by_row.len() > 0
+    copy_batch_cols(b, names, load.cols, rows, m, mut out, keep)
+    if keep || load.cols.len() == 0 && load.chunks.len() == 0 {
         out.rows = rows.to_vec()
         out.bytes += m * 8
     }
@@ -777,7 +810,8 @@ priv fn Worker.build_spread_parcel(w: Worker, cx: Context, b: scan.Batch, names:
     for t_idx in load.trees {
         let t: view Tree = p.trees[t_idx]
         if out.batch.nested[t.col].len() > 0 { continue }
-        let copied: Vec<scan.Slots> = if partial { slice_list_tree(b.nested[t.col], t_idx, p, mut out.regs) } else { b.nested[t.col].clone() }
+        let by_row: [i64] = if load.by_row.contains(t_idx) { rows } else { rows[0..0] }
+        let copied: Vec<scan.Slots> = if partial { slice_list_tree(b.nested[t.col], t_idx, p, by_row, mut out.regs) } else { b.nested[t.col].clone() }
         for q in 0..t.names.len() {
             if t.names[q] is .Scan(c) { take_slots_names(mut copied[q], names[c], mut out.names[c]) }
         }
@@ -862,9 +896,9 @@ priv fn Worker.build_spread_parcel(w: Worker, cx: Context, b: scan.Batch, names:
     out
 }
 
-priv fn picked_rows(xs: [i64], rows: [i64]) -> Vec<i64> {
+priv fn picked_rows(xs: [i64], rows: [i64], keep: bool) -> Vec<i64> {
     let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
-    for i in 0..rows.len() { out[i] = xs[rows[i].to_u64()] }
+    for i in 0..rows.len() { out[if keep { rows[i].to_u64() } else { i }] = xs[rows[i].to_u64()] }
     out
 }
 
