@@ -1,6 +1,6 @@
 # Table maintenance
 
-Iceberg tables accumulate small files, delete files, manifests, and snapshots with every write. Nothing cleans them up in the background: iceblood runs maintenance only when it is called, with the procedures of Iceberg's Spark extension (`CALL system.<procedure>(...)`, positional or named arguments).
+Iceberg tables accumulate small files, delete files, manifests, and snapshots with every write. Nothing cleans them up in the background: iceblood runs maintenance only when it is called, with the procedures of Iceberg's Spark extension (`CALL system.<procedure>(...)`) or DuckDB's Iceberg extension (`CALL iceberg_expire_snapshots(...)`, `CALL iceberg_rewrite_data_files(...)`, `CALL iceberg_rollback_to_snapshot(...)`), using positional or named arguments (`=>` or `:=`). The table argument accepts either a string (`'sales.orders'`) or an identifier (`sales.orders`, `"My Schema"."My Table"`).
 
 ## Maintenance schedule
 
@@ -64,6 +64,7 @@ The default strategy, `binpack`, preserves the row order. `strategy => 'sort'` a
 - **Selection**: Per partition, files outside the size bounds are rewritten if there are at least `min-input-files` of them or they exceed the target size together, and only if fewer files result, so repeated calls converge. Oversized files and files past a delete threshold are always rewritten.
 - **Filtering & partition evolution**: `where` restricts compaction to matching files. Files written under older partition specs are migrated to the current spec (or `output-spec-id`).
 - **Order & memory**: `binpack` encodes row groups while it reads and keeps the rows of each partition in table order, so it holds about as much as an `INSERT` of the same rows. `sort`, and files that move to another partitioned spec, sort all rows of a rewrite first, on disk past `--memory`.
+- **DuckDB spelling**: `CALL iceberg_rewrite_data_files(table_name, ...)` shares the same compaction engine and defaults, taking top-level named arguments (`target_file_size_bytes`, `min_file_size_bytes`, `max_file_size_bytes`, `min_input_files`, `max_files_to_rewrite`, `rewrite_all`, `output_spec_id`). Byte sizes accept integers or DuckDB byte strings (`'128MB'`, `'1 GiB'`). `max_files_to_rewrite` limits total input files per call using whole file groups only.
 - **Branches**: Pass `branch => 'dev'` (or target `orders.branch_dev`) for `rewrite_data_files`, `rewrite_position_delete_files`, and `rewrite_manifests`.
 - **Concurrent writers**: Safe alongside active writers—concurrent row deletes against a file being compacted are re-applied to the compacted output (and v3 row IDs are preserved). If a concurrent commit replaces a target file or introduces equality deletes during a partition-spec migration, compaction aborts cleanly without corrupting the table.
 - **Search indexes**: Text and IVF indexes are updated to cover the compacted files after the commit, which adds the time of indexing them. Set the table property `iceblood.index.follow = 'false'` to skip this (see [Inverted text indexes](search.md#inverted-text-indexes)).
@@ -87,6 +88,7 @@ CALL system.expire_snapshots(table => 'sales.orders', older_than => TIMESTAMP '2
 - **`older_than`** takes a constant. For a sliding window, set `history.expire.max-snapshot-age-ms` on the table and omit it.
 - **Effect**: Expired snapshots can't be read, rolled back to, or used as the start of a changelog. Tag a snapshot to keep it: `ALTER TABLE sales.orders CREATE TAG audit AS OF VERSION <id> RETAIN 180 DAYS`.
 - **`clean_expired_metadata => true`** also prunes schemas and partition specs that no kept snapshot, equality delete or partition field needs.
+- **DuckDB spelling**: `CALL iceberg_expire_snapshots(table_name, older_than => ..., retain_last => ..., snapshot_ids => ...)` returns `(deleted_snapshots, retained_snapshots)`.
 - Active search index files are kept when the snapshots that created them expire.
 
 ## Removing orphan files
@@ -108,7 +110,7 @@ SELECT committed_at, snapshot_id, operation FROM sales.orders.snapshots ORDER BY
 CALL system.rollback_to_timestamp('sales.orders', TIMESTAMP '2026-12-01 09:00:00');
 ```
 
-`rollback_to_snapshot('sales.orders', <id>)` does the same by id. Both accept only ancestors of the current snapshot, while `set_current_snapshot` accepts any. A rollback changes a pointer: no data is written or deleted, and the snapshots that were rolled back can be made current again until they expire.
+`rollback_to_snapshot('sales.orders', <id>)` (or `iceberg_rollback_to_snapshot(sales.orders, <id>)`) does the same by id. Both accept only ancestors of the current snapshot, while `set_current_snapshot` accepts any. A rollback changes a pointer: no data is written or deleted, and the snapshots that were rolled back can be made current again until they expire.
 
 To check first, read the old state with [`VERSION AS OF`](tables.md#time-travel-and-branching).
 

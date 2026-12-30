@@ -14,6 +14,7 @@ iceblood implements 573 functions of DuckDB 2.0.1: all but internal ones, `json_
 - **Struct casts**: Fields take the case of the target type, where DuckDB keeps that of the source.
 - **`random` and `uuid`**: `setseed` gives DuckDB's numbers with `--workers 1`. With more workers, the row that gets a number depends on scheduling.
 - **`COLLATE`**: `histogram` orders its keys by their bytes, where DuckDB follows the collation. `list_contains`, `list_position`, and `list_has_any` follow the collation of a language, where DuckDB compares bytes.
+- **Iceberg extension functions**: `iceberg_column_stats` formats `partition` with the partition spec's field names (`{'k': 1}`) instead of DuckDB 2.0.1's positional `r0`, `r1` names. `iceberg_rewrite_data_files` keeps iceblood's compaction defaults (supporting v1–v3 tables and historical `output_spec_id`) and applies `max_files_to_rewrite` to whole file groups only. Maintenance procedures (`iceberg_expire_snapshots`, `iceberg_rewrite_data_files`, `iceberg_rollback_to_snapshot`) must be invoked with `CALL`, not `FROM`.
 - **`version()`**: See [below](#version).
 
 ### Not supported

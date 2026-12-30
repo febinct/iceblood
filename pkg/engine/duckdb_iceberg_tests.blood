@@ -1,0 +1,272 @@
+/// DuckDB 2.0.1 Iceberg maintenance CALL procedures and read-only metadata table functions.
+namespace engine
+
+test "duckdb iceberg maintenance procedures and identifier table arguments" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create schema landing")?
+        told_in(d, "create table landing.sample (a int, b varchar)")?
+        for i in 1..7 { told_in(d, "insert into landing.sample values ($i, 'v$i')")? }
+
+        // Literal issue #1868: iceberg_rewrite_data_files with text table name, integer byte size, min_input_files.
+        let rw: Vec<str> = told_in(d, "CALL iceberg_rewrite_data_files('landing.sample', target_file_size_bytes => 134217728, min_input_files => 5)")?
+        assert rw.len() == 1 && rw[0].starts_with("6|1|")
+        assert told_in(d, "select count(*), sum(a) from landing.sample")? == ["6|21"]
+
+        // Literal issue #1866: iceberg_expire_snapshots with unquoted qualified identifier and TIMESTAMP literal.
+        let exp0: Vec<str> = told_in(d, "CALL iceberg_expire_snapshots(landing.sample, older_than => TIMESTAMP '2025-01-01', retain_last => 1)")?
+        assert exp0 == ["0|7"]
+        let exp1: Vec<str> = told_in(d, "CALL iceberg_expire_snapshots(landing.sample, older_than := TIMESTAMP '2099-01-01', retain_last := 1)")?
+        assert exp1 == ["6|1"]
+        assert told_in(d, "select count(*) from iceberg_snapshots(landing.sample)")? == ["1"]
+
+        // Literal issue #1867: iceberg_column_stats with unquoted qualified identifier.
+        let stats_live: Vec<str> = told_in(d, "SELECT column_name, column_type, lower_bound, upper_bound FROM iceberg_column_stats(landing.sample) WHERE status != 'DELETED' ORDER BY column_name")?
+        assert stats_live == ["a|INTEGER|1|6", "b|VARCHAR|v1|v6"]
+        // DELETED entries from the rewrite manifest are also reported (matching DuckDB 2.0.1).
+        assert told_in(d, "SELECT count(*) FROM iceberg_column_stats(landing.sample) WHERE status = 'DELETED'")? == ["12"]
+
+        // Native procedures accept unquoted & quoted identifier paths too.
+        told_in(d, "insert into landing.sample values (7, 'v7')")?
+        assert told_in(d, "CALL system.expire_snapshots(landing.sample, older_than => TIMESTAMP '2025-01-01')")? == ["0|0|0|0|0|0"]
+        assert told_in(d, "CALL system.expire_snapshots(table => landing.sample, older_than => TIMESTAMP '2025-01-01')")? == ["0|0|0|0|0|0"]
+
+        // iceberg_rollback_to_snapshot with identifier and named arguments.
+        let snaps: Vec<str> = told_in(d, "select snapshot_id from iceberg_snapshots(landing.sample) order by sequence_number")?
+        assert snaps.len() == 2
+        assert told_in(d, "CALL iceberg_rollback_to_snapshot(landing.sample, ${snaps[0]})")? == ["${snaps[1]}|${snaps[0]}"]
+        assert told_in(d, "select count(*) from landing.sample")? == ["6"]
+
+        // Quoted identifier preserving dots and case in both CALL and metadata table functions.
+        told_in(d, "create schema \"My.Schema\"")?
+        told_in(d, "create table \"My.Schema\".\"My Table\" (id int)")?
+        told_in(d, "insert into \"My.Schema\".\"My Table\" values (42)")?
+        assert told_in(d, "CALL iceberg_expire_snapshots(\"My.Schema\".\"My Table\", older_than => TIMESTAMP '2025-01-01')")? == ["0|1"]
+        assert told_in(d, "select column_name, lower_bound, upper_bound from iceberg_column_stats(\"My.Schema\".\"My Table\")")? == ["id|42|42"]
+
+        // NULL options count as omitted; unknown options name the known options.
+        assert told_in(d, "CALL iceberg_expire_snapshots(landing.sample, older_than => NULL, retain_last => NULL, snapshot_ids => NULL)")? == ["0|2"]
+        let bad_opt: str = refused(d, "CALL iceberg_expire_snapshots(landing.sample, bogus => 1)")?
+        assert bad_opt.contains("older_than") && bad_opt.contains("retain_last") && bad_opt.contains("snapshot_ids")
+        let bad_rw: str = refused(d, "CALL iceberg_rewrite_data_files(landing.sample, bogus => 1)")?
+        assert bad_rw.contains("target_file_size_bytes") && bad_rw.contains("max_files_to_rewrite") && bad_rw.contains("output_spec_id")
+
+        // Maintenance procedures are refused in FROM with a message directing the user to CALL.
+        for proc in ["iceberg_expire_snapshots('landing.sample')", "iceberg_rewrite_data_files('landing.sample')", "iceberg_rollback_to_snapshot('landing.sample', 1)"] {
+            let err: str = refused(d, "select * from $proc")?
+            assert err.contains("CALL")
+        }
+
+        // may_change treats DuckDB CALLs as writes and metadata table functions as read-only.
+        for w in ["CALL iceberg_expire_snapshots(landing.sample)", "CALL iceberg_rewrite_data_files('landing.sample')", "CALL iceberg_rollback_to_snapshot(landing.sample, 1)"] {
+            assert may_change(w)
+        }
+        for r in [
+            "select * from iceberg_column_stats(landing.sample)",
+            "select * from iceberg_metadata(landing.sample)",
+            "select * from iceberg_files(landing.sample)",
+            "select * from iceberg_manifests(landing.sample)",
+            "select * from iceberg_history(landing.sample)",
+            "select * from iceberg_refs(landing.sample)",
+            "select * from iceberg_schemas(landing.sample)",
+            "select * from iceberg_partition_specs(landing.sample)",
+            "select * from iceberg_partitions(landing.sample)",
+            "select * from iceberg_partition_stats(landing.sample)",
+            "select * from iceberg_snapshots(landing.sample)",
+        ] {
+            assert !may_change(r)
+        }
+
+        // Refused inside a transaction.
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        for s in ["CALL iceberg_expire_snapshots(landing.sample)", "CALL iceberg_rewrite_data_files(landing.sample)", "CALL iceberg_rollback_to_snapshot(landing.sample, ${snaps[0]})"] {
+            let _ = rows_of("begin", mut lake, pool)?
+            assert failure(s, mut lake, pool).contains("can't be rolled back")
+            let _ = rows_of("rollback", mut lake, pool)?
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "iceberg_rewrite_data_files byte sizes and whole-group max_files_to_rewrite" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table p (k int, v int) partitioned by (k)")?
+        // Two partitions (k=1 and k=2), each with 3 small files -> two groups of 3 files.
+        for i in 0..3 {
+            told_in(d, "insert into p values (1, $i)")?
+            told_in(d, "insert into p values (2, $i)")?
+        }
+        // Invalid byte size strings are rejected.
+        for bad in ["'128'", "'1PB'", "'-1MB'", "'abc'"] {
+            assert refused(d, "CALL iceberg_rewrite_data_files(p, target_file_size_bytes => $bad)")?.contains("byte size")
+        }
+        // max_files_to_rewrite => 2 is smaller than every group (3 files), so 0 files are rewritten.
+        assert told_in(d, "CALL iceberg_rewrite_data_files(p, target_file_size_bytes => '128MB', min_input_files => 2, max_files_to_rewrite => 2)")? == ["0|0|0|0|0"]
+        // max_files_to_rewrite => 4 rewrites whole groups only: 1 group of 3 files, NOT 4 files.
+        let r1: Vec<str> = told_in(d, "CALL iceberg_rewrite_data_files(p, target_file_size_bytes => '1.5 GiB', min_file_size_bytes => '1 MiB', max_file_size_bytes => '2 GiB', min_input_files => 2, max_files_to_rewrite => 4)")?
+        assert r1.len() == 1 && r1[0].starts_with("3|1|")
+        // Second call rewrites the remaining group of 3 files.
+        let r2: Vec<str> = told_in(d, "CALL iceberg_rewrite_data_files(p, min_input_files => 2, max_files_to_rewrite => 4)")?
+        assert r2.len() == 1 && r2[0].starts_with("3|1|")
+        assert told_in(d, "select k, count(*), sum(v) from p group by k order by k")? == ["1|3|3", "2|3|3"]
+
+        // rewrite_all => true rewrites single-file groups too; '100 bytes' parses as 100; output_spec_id accepts an existing spec.
+        let r3: Vec<str> = told_in(d, "CALL iceberg_rewrite_data_files(p, min_file_size_bytes => '100 bytes', rewrite_all => true, output_spec_id => 0)")?
+        assert r3.len() == 1 && r3[0].starts_with("2|2|")
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "all 11 duckdb iceberg metadata functions, options, types, and evolution" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        // Empty table returns 0 rows for file/snapshot functions and still exposes schemas/partition specs.
+        told_in(d, "create table empty_t (a int)")?
+        assert told_in(d, "select count(*) from iceberg_column_stats(empty_t)")? == ["0"]
+        assert told_in(d, "select count(*) from iceberg_metadata(empty_t)")? == ["0"]
+        assert told_in(d, "select count(*) from iceberg_files(empty_t)")? == ["0"]
+        assert told_in(d, "select count(*) from iceberg_manifests(empty_t)")? == ["0"]
+        assert told_in(d, "select count(*) from iceberg_snapshots(empty_t)")? == ["0"]
+        assert told_in(d, "select count(*) from iceberg_history(empty_t)")? == ["0"]
+        assert told_in(d, "select count(*) from iceberg_refs(empty_t)")? == ["0"]
+        assert told_in(d, "select count(*) from iceberg_partitions(empty_t)")? == ["0"]
+        assert told_in(d, "select count(*) from iceberg_partition_stats(empty_t)")? == ["0"]
+        assert told_in(d, "select schema_id, name, field_id, type, is_current from iceberg_schemas(empty_t)")? == ["0|a|1|INTEGER|true"]
+        assert told_in(d, "select spec_id, is_default, field_id from iceberg_partition_specs(empty_t)")? == ["0|true|NULL"]
+
+        // Rich partitioned table with nested types, nulls, evolution, and deletes.
+        told_in(d, "create table t (k int, i int, f float, dec decimal(10, 2), dt date, u uuid, b blob, st struct(x int, y varchar), ls int[], mp map(varchar, int)) partitioned by (k)")?
+        told_in(d, "insert into t values (1, 10, 0.1::float, 1.23, date '2025-01-02', '01020304-0506-0708-090a-0b0c0d0e0f10'::uuid, '\\x00\\xFF'::blob, {'x': 5, 'y': 'hi'}, [1, 2], map {'a': 1})")?
+        told_in(d, "insert into t values (NULL, 20, 1.5::float, 4.56, date '2025-12-31', '11121314-1516-1718-191a-1b1c1d1e1f20'::uuid, 'abc'::blob, {'x': 9, 'y': 'yo'}, [3], map {'b': 2})")?
+        let snap1: str = told_in(d, "select snapshot_id from iceberg_snapshots(t) order by sequence_number limit 1")?[0].clone()
+
+        // Partition formatting uses real field names (not DuckDB's accidental r0).
+        let parts: Vec<str> = told_in(d, "select distinct partition from iceberg_column_stats(t) order by partition")?
+        assert parts == ["{'k': 1}", "{'k': NULL}"]
+
+        // Nested struct/list/map rows are present with NULL bounds on composites; scalar bounds match DuckDB.
+        let cs_s1: Vec<str> = told_in(d, "select column_name, column_type, lower_bound, upper_bound from iceberg_column_stats(t, snapshot_from_id => $snap1) order by column_name, column_type")?
+        assert cs_s1.contains("i|INTEGER|10|10")
+        let f_rows: Vec<str> = [r.clone() for r in cs_s1 if r.starts_with("f|")]
+        if f_rows != ["f|FLOAT|0.1|0.1"] { fail said("unexpected f row: $f_rows") }
+        assert cs_s1.contains("dec|DECIMAL(10,2)|1.23|1.23")
+        assert cs_s1.contains("dt|DATE|2025-01-02|2025-01-02")
+        assert cs_s1.contains("u|UUID|01020304-0506-0708-090a-0b0c0d0e0f10|01020304-0506-0708-090a-0b0c0d0e0f10")
+        assert cs_s1.contains("b|BLOB|\\x00\\xFF|\\x00\\xFF")
+        assert cs_s1.contains("st|STRUCT(x INTEGER, y VARCHAR)|NULL|NULL")
+        assert cs_s1.contains("ls|INTEGER[]|NULL|NULL")
+        assert cs_s1.contains("mp|MAP(VARCHAR, INTEGER)|NULL|NULL")
+
+        // Type evolution (INT->BIGINT, FLOAT->DOUBLE), rename, drop, and overwrite (produces DELETED manifest entries).
+        told_in(d, "alter table t alter column i type bigint")?
+        told_in(d, "alter table t alter column f type double")?
+        told_in(d, "alter table t rename column dt to dt2")?
+        told_in(d, "alter table t drop column b")?
+        let evolved: Vec<str> = told_in(d, "select column_name, column_type, lower_bound from iceberg_column_stats(t) where partition = '{''k'': 1}' and column_name in ('i', 'f', 'dt2') order by column_name")?
+        assert evolved == ["dt2|DATE|2025-01-02", "f|DOUBLE|0.1", "i|BIGINT|10"]
+        assert told_in(d, "select count(*) from iceberg_column_stats(t) where column_name = 'b'")? == ["0"]
+
+        // Schemas & partition_specs & partition_stats & snapshots & metadata & history & refs & partitions & manifests & files.
+        assert told_in(d, "select count(distinct schema_id) from iceberg_schemas(t)")?[0] != "0"
+        assert told_in(d, "select spec_id, is_default, name, transform, source_column from iceberg_partition_specs(t)")? == ["0|true|k|identity|k"]
+        assert told_in(d, "select partition_field_name, partition_field_transform, partition_field_type, contains_null from iceberg_partition_stats(t) order by lower_bound nulls first")?[0].starts_with("k|identity|INTEGER|")
+        assert told_in(d, "select count(*) from iceberg_files(t)")? == ["2"]
+        assert told_in(d, "select count(*) from iceberg_manifests(t)")? == ["2"]
+        assert told_in(d, "select count(*) from iceberg_history(t)")? == ["2"]
+        assert told_in(d, "select name, type from iceberg_refs(t)")? == ["main|BRANCH"]
+        assert told_in(d, "select count(*) from iceberg_partitions(t)")? == ["2"]
+        assert told_in(d, "select distinct manifest_content, content, file_format from iceberg_metadata(t)")? == ["DATA|DATA|PARQUET"]
+
+        // Verify DuckDB 2.0.1 column names & types for iceberg_snapshots and iceberg_partition_stats.
+        let snap_desc: Vec<str> = told_in(d, "select column_name, column_type from (describe select * from iceberg_snapshots(t))")?
+        assert snap_desc == [
+            "sequence_number|UBIGINT",
+            "snapshot_id|UBIGINT",
+            "parent_id|BIGINT",
+            "timestamp_ms|TIMESTAMP_MS",
+            "manifest_list|VARCHAR",
+            "operation|VARCHAR",
+            "summary|MAP(VARCHAR, VARCHAR)",
+        ]
+        let pstats_desc: Vec<str> = told_in(d, "select column_name, column_type from (describe select * from iceberg_partition_stats(t))")?
+        assert pstats_desc[3] == "partition_field_id|UBIGINT"
+        assert pstats_desc[5] == "partition_source_columns|VARCHAR[]"
+
+        // Options: allow_moved_paths, version, version_name_format, metadata_compression_codec, expected_table_uuid.
+        assert told_in(d, "select count(*) from iceberg_metadata(t, allow_moved_paths => true, version => '?', version_name_format => 'v%s%s.metadata.json,%s%s.metadata.json', metadata_compression_codec => 'none')")? == ["2"]
+        assert refused(d, "select * from iceberg_metadata(t, version => '1')")?.contains("does not support reading a specific metadata version")
+        assert refused(d, "select * from iceberg_metadata(t, version_name_format => 'custom.json')")?.contains("custom version_name_format")
+        assert refused(d, "select * from iceberg_metadata(t, metadata_compression_codec => 'gzip')")?.contains("uncompressed metadata file")
+        assert refused(d, "select * from iceberg_metadata(t, expected_table_uuid => '00000000-0000-0000-0000-000000000000')")?.contains("UUID mismatch")
+        let bad_fn_opt: str = refused(d, "select * from iceberg_column_stats(t, bogus => 1)")?
+        assert bad_fn_opt.contains("snapshot_from_id") && bad_fn_opt.contains("allow_moved_paths")
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "damaged bounds never crash decode_bound_text" {
+    // Truncated, oversized, out-of-range, and invalid-UTF8 bounds all degrade safely to None (or lossy UTF-8 for Text).
+    for t in [
+        tabular.Type.Bool,
+        tabular.Type.Int,
+        tabular.Type.Long,
+        tabular.Type.Float,
+        tabular.Type.Double,
+        tabular.Type.Decimal { precision: 18, scale: 2 },
+        tabular.Type.Date,
+        tabular.Type.Time,
+        tabular.Type.Timestamp,
+        tabular.Type.TimestampTz,
+        tabular.Type.TimestampNs,
+        tabular.Type.TimestampTzNs,
+        tabular.Type.Uuid,
+    ] {
+        assert decode_bound_text(t, []) is .None
+        if !(t is .Decimal { .. }) { assert decode_bound_text(t, [1u8, 2u8, 3u8]) is .None }
+        assert decode_bound_text(t, [0u8; 32]) is .None
+    }
+    // 3-byte big-endian Decimal bound decodes cleanly (0x010203 = 66051 -> 660.51).
+    assert decode_bound_text(.Decimal { precision: 18, scale: 2 }, [1u8, 2u8, 3u8]) == .Some("660.51")
+    // Out-of-range TIME and overflowing DATE->TIMESTAMP_NS bounds return None.
+    assert decode_bound_text(.Time, [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]) is .None
+    assert decode_bound_text(.TimestampNs, [0xFFu8, 0xFF, 0xFF, 0x7F]) is .None
+    // Invalid UTF-8 does not panic.
+    assert decode_bound_text(.Text, [0xFFu8, 0xFE]) is .Some(_)
+    // Valid promoted bounds decode cleanly (INT -> BIGINT, DATE -> TIMESTAMP, 1-byte DECIMAL).
+    assert decode_bound_text(.Long, [42u8, 0, 0, 0]) == .Some("42")
+    assert decode_bound_text(.Timestamp, [0u8, 0, 0, 0]) == .Some("1970-01-01 00:00:00")
+    assert decode_bound_text(.Decimal { precision: 10, scale: 2 }, [123u8]) == .Some("1.23")
+}
+
+test "iceberg_column_stats enforces memory limit and skips unread columns" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let _ = rows_of("create table wide (c01 varchar, c02 varchar, c03 varchar, c04 varchar, c05 varchar, c06 varchar, c07 varchar, c08 varchar, c09 varchar, c10 varchar)", mut lake, pool)?
+        for i in 0..20 {
+            let _ = rows_of("insert into wide values ('aaaaaaaaaaaa$i', 'bbbbbbbbbbbb$i', 'cccccccccccc$i', 'dddddddddddd$i', 'eeeeeeeeeeee$i', 'ffffffffffff$i', 'gggggggggggg$i', 'hhhhhhhhhhhh$i', 'iiiiiiiiiiii$i', 'jjjjjjjjjjjj$i')", mut lake, pool)?
+        }
+        // Projected count(*) succeeds even under a tiny memory budget because no columns are materialized.
+        let tiny = Limits { scan: scan.ScanOptions { workers: 1 }, memory: 2048, dir: "$d/tmp" }
+        let a: Answer = execute("select count(*) from iceberg_column_stats(wide)", [], mut lake, pool, tiny)?
+        defer a.close()
+        assert a.rows() == 1 && a.show(0, 0) == "200"
+        // Full SELECT * fails cleanly with Error.Memory under the same tiny budget.
+        let hit_mem: bool = try {
+            let b: Answer = execute("select * from iceberg_column_stats(wide)", [], mut lake, pool, tiny)?
+            b.close()
+            false
+        } catch {
+            Error.Memory { .. } => true
+            e => fail e
+        }
+        assert hit_mem
+        std.sys.Fs.remove_tree(d)?
+    }
+}
