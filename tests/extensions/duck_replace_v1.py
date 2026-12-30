@@ -34,6 +34,8 @@ def queries(run, directory, batch):
           "(format probe, bias 3); select total as id from loaded", [(total + 3,)])
     run(f"copy (select i::bigint as n from range(0) t(i)) to '{path('empty.probe')}' (format probe)", [(0,)])
     assert (directory / "empty.probe").read_text() == "0\n"
+    run(f"select a.label as x, b.label as y from '{path('sums.probe')}' a cross join '{path('empty.probe')}' b",
+        [(str(directory / "sums.probe"), str(directory / "empty.probe"))])
     for stage, message in [("init", "start writer"), ("sink", "write rows"), ("finish", "finish writer")]:
         name = f"fail_{stage}.probe"
         run(f"copy (select 1::bigint as n) to '{path(name)}' (format probe)", error=f"failed to {message}")
@@ -64,6 +66,15 @@ def exercise(binary, bridge, fixture, folder):
 
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         queries(run, Path(tmp), batch)
+        # Neither a damaged table accepted by the hook nor a declined file may lose its metadata error.
+        broken = Path(tmp) / "broken.probe"
+        broken.mkdir()
+        (broken / "metadata").touch()
+        declined = Path(tmp) / "declined.data"
+        declined.touch()
+        for target in (broken, declined):
+            path = str(target).replace("'", "''")
+            run(f"select * from '{path}'", error=f"{target.name}/metadata")
     run('set enable_external_access = false; select * from "Mixed Case.probe"', error="external access is disabled")
     run("select * from unsafe_scan", error="invalid DuckDB replacement function name")
     run("select * from missing_probe_table", error="missing_probe_table")
