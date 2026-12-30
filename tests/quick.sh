@@ -133,6 +133,7 @@ sql-compare/inequality_joins.py 1 100
 sql-compare/few_spans.py 1 60
 sql-compare/cte_tags.py 1 200
 sql-compare/code_mix.py 1 150
+sql-compare/star_joins.py 1 300
 sql-compare/code_runs.py 1 60
 sql-compare/rare_tops.py 1 12 600000
 sql-compare/run_rows.py 1 150

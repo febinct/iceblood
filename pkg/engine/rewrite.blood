@@ -67,10 +67,15 @@ priv fn rewrite(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan 
             if shared.len() > 0 { down.append_cloned(weaker(keep, shared)) }
             filter_over(Plan.Match { input: rewrite(input, down, columns), spec: spec.clone() }, keep)
         }
-        .Unnest { input, .. } => {
+        .Unnest { input, lists, keep, .. } => {
             let mine: Vec<u64> = input.outputs()
-            let down: Vec<exec.Ex> = [e.clone() for e in preds if e.within(mine)]
-            filter_over(p.over([rewrite(input, down, columns)]), [e.clone() for e in preds if !e.within(mine)])
+            let (down, above): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
+            for e in preds {
+                if !e.within(mine) { above.push(e.clone()) } else if keep || !can_fail(e) { down.push(e.clone()) }
+                // Rows without elements are gone above, so there it can't fail for them.
+                else if lists.all(|l: exec.Ex| -> bool { l.op == .Col }) { down.push(where_some(lists, e)) } else { above.push(e.clone()) }
+            }
+            filter_over(p.over([rewrite(input, down, columns)]), above)
         }
         .Set { kind, left, right, ids, left_ids, right_ids } => {
             let l: Vec<exec.Ex> = []
@@ -86,6 +91,17 @@ priv fn rewrite(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan 
         .Secure { name, input } => filter_over(Plan.Secure { name: name.clone(), input: rewrite(input, [], columns) }, preds),
         _ => filter_over(p.clone(), preds),
     }
+}
+
+/// `e` where one of `lists` has elements, and false elsewhere.
+priv fn where_some(lists: Vec<exec.Ex>, e: exec.Ex) -> exec.Ex {
+    let whens: Vec<exec.Ex> = []
+    for l in lists {
+        whens.push(exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), exec.Ex { op: .Call(.CountOf), typ: .Int, args: [l.clone()] }))
+        whens.push(e.clone())
+    }
+    whens.push(exec.Ex.truth(false))
+    exec.Ex { op: .Case, typ: .Bool, args: whens }
 }
 
 /// A side of a set operation [[without_names]], and its columns `ids` as they are called there. It stays where two would be the same.
