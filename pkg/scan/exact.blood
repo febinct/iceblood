@@ -1,0 +1,150 @@
+/// Physical Parquet names supplied by a table source.
+namespace scan
+
+/// Binds each column and struct field by id to one literal name in its parent. List elements and map
+/// keys and values have positions. A struct field read alone needs the path from the file root too.
+pub fn exact_names(move fields: Vec<tabular.Field>, names: Vec<(i32, str)>) -> Vec<tabular.Field> fails { ScanError } {
+    let by_id: Map<i32, str> = Map.new()
+    for (id, name) in names {
+        if by_id.contains(id) { fail .Column { name: name.clone(), why: "has more than one physical name for field $id" } }
+        by_id.insert(id, name.clone())
+    }
+    let paths: Map<i32, Vec<str>> = Map.new()
+    for j in 0..fields.len() {
+        if fields[j].inside {
+            let .Some(path) = paths.lookup(fields[j].id) else { fail .Column { name: fields[j].name.clone(), why: "has no physical path from its parent" } }
+            fields[j].physical = move path
+        } else {
+            fields[j].physical = [physical_name(by_id, fields[j].id, fields[j].name)?]
+        }
+        for i in 0..fields[j].nested.len() {
+            if fields[j].nested[i].form != .Struct { continue }
+            for k in tabular.parts_of(fields[j].nested, i) {
+                let id: i32 = fields[j].nested[k].id
+                let name: str = physical_name(by_id, id, fields[j].nested[k].name)?
+                if i == 0 {
+                    let path: Vec<str> = fields[j].physical.clone()
+                    path.push(name.clone())
+                    paths.insert(id, move path)
+                }
+                fields[j].nested[k].physical = .Some(move name)
+            }
+        }
+    }
+    move fields
+}
+
+priv fn physical_name(names: Map<i32, str>, id: i32, field: str) -> str fails { ScanError } {
+    let .Some(name) = names.lookup(id) else { fail .Column { name: field.clone(), why: "has no physical name for field $id" } }
+    name
+}
+
+/// Raw names, before plain files disambiguate duplicates or fold case.
+priv fn exact_index(schema: Vec<parquet.SchemaElement>, es: Vec<Element>) -> Map<str, Option<u64>> {
+    let index: Map<str, Option<u64>> = Map.new()
+    for parent in 0..es.len() {
+        let k: u64 = parent + 1
+        while k < parent + es[parent].size {
+            let key: str = "$parent:${schema[k].name}"
+            let hit: Option<u64> = if index.contains(key) { .None } else { .Some(k) }
+            index.insert(move key, hit)
+            k += es[k].size
+        }
+    }
+    index
+}
+
+priv fn exact_child(index: Map<str, Option<u64>>, parent: u64, name: str) -> Result<Option<u64>, str> {
+    match index.lookup("$parent:$name") {
+        .None => .Ok(.None),
+        .Some(.None) => .Err("has more than one field named $name"),
+        .Some(hit) => .Ok(hit),
+    }
+}
+
+priv fn exact_element(schema: Vec<parquet.SchemaElement>, es: Vec<Element>, index: Map<str, Option<u64>>, path: Vec<str>) -> Result<Option<u64>, str> {
+    let at: u64 = 0
+    for name in path {
+        if at != 0 && (es[at].size == 1 || es[at].rep > 0 || told_form(schema[at]) is .Some(_)) { return .Err("needs a struct at ${schema[at].name}") }
+        match exact_child(index, at, name) {
+            .Err(why) => return .Err(why.clone()),
+            .Ok(.None) => return .Ok(.None),
+            .Ok(.Some(k)) => {
+                // A null parent makes every projection below it null, even one with a default.
+                if schema[k].logical == .Null { return .Ok(.Some(k)) }
+                at = k
+            }
+        }
+    }
+    .Ok(.Some(at))
+}
+
+/// Type widening for a declared schema. A shared physical representation alone doesn't suffice.
+priv fn exact_type(e: parquet.SchemaElement, want: tabular.Type) -> bool {
+    // The decoder restores the unsigned magnitude without also rescaling it.
+    if e.is_unsigned && want is .Decimal { scale, .. } && scale > 0 { return false }
+    let has: tabular.Type = plain_type(e, false)
+    if has == want { return true }
+    match (has, want) {
+        (.Int, .Long | .Double) | (.Float, .Double) | (.Date, .Timestamp | .TimestampNs) => true,
+        (.Timestamp | .TimestampNs | .TimestampTz | .TimestampTzNs, .Timestamp | .TimestampNs | .TimestampTz | .TimestampTzNs) => true,
+        (.Int, .Decimal { precision, scale }) => precision >= 10 + scale && scale <= parquet.MOST_DIGITS,
+        (.Long, .Decimal { precision, scale }) => precision >= 19 + scale && scale <= parquet.MOST_DIGITS,
+        (.Decimal { precision: a, scale: x }, .Decimal { precision: b, scale: y }) => y >= x && y - x <= parquet.MOST_DIGITS && b >= a + (y - x),
+        _ => false,
+    }
+}
+
+/// Errors survive footer selection so the scan can report them before pruning row groups.
+priv fn exact_leaves(meta: parquet.FileMetaData, spec: ScanSpec, df: DataFile, es: Vec<Element>, index: Map<str, Option<u64>>, mut cols: Vec<Option<u64>>) -> Option<(u64, str)> {
+    for c in 0..spec.columns.len() {
+        let col: view Column = spec.columns[c]
+        if col.physical.len() == 0 || col.nested.len() > 0 || c < df.same.len() && df.same[c] { continue }
+        match exact_element(meta.schema, es, index, col.physical) {
+            .Err(why) => return .Some((c, why.clone())),
+            .Ok(.None) => {},
+            .Ok(.Some(k)) => {
+                let e: view parquet.SchemaElement = meta.schema[k]
+                if es[k].rep > 0 || e.phys_type is .None || e.logical != .Null && !exact_type(e, col.physical_type) {
+                    return .Some((c, "needs ${type_name(col.physical_type)} at ${e.name}, found ${if es[k].rep > 0 { "a list" } else if e.phys_type is .None { shape_name(e, es[k].size) } else { type_name(plain_type(e, false)) }}"))
+                }
+                if e.logical == .Null && absent_value(df, c) == .Null { continue }
+                if e.logical != .Null && col.physical_width is .Some(width) && e.type_length != .Some(width) { return .Some((c, "needs fixed[$width] at ${e.name}")) }
+                cols[c] = .Some(es[k].leaf)
+            }
+        }
+    }
+    .None
+}
+
+priv fn needs_paths(spec: ScanSpec) -> bool { spec.columns.any(|c: Column| -> bool { c.physical.len() > 0 }) }
+
+/// Abbreviated footers omit chunk paths even for decoded leaves.
+priv fn has_chunk_paths(m: parquet.FileMetaData) -> bool {
+    for g in m.row_groups {
+        for c in g.columns {
+            let .Some(chunk) = c.meta_data else { return false }
+            if chunk.path_in_schema.len() == 0 { return false }
+        }
+    }
+    true
+}
+
+/// Check the chunk ordinals against the raw schema, including list and map wrappers.
+priv fn wrong_chunk(m: parquet.FileMetaData) -> Option<str> {
+    let es: Vec<Element> = elements_of(m.schema)
+    let ends: Vec<u64> = []
+    let path: Vec<str> = []
+    for i in 1..m.schema.len() {
+        while ends.len() > 0 && ends[ends.len() - 1] <= i { ends.truncate(ends.len() - 1) }
+        path.truncate(ends.len())
+        path.push(m.schema[i].name.clone())
+        if es[i].size > 1 { ends.push(i + es[i].size); continue }
+        let k: u64 = es[i].leaf
+        for g in m.row_groups {
+            if k < g.columns.len() && g.columns[k].meta_data is .Some(chunk) && chunk.path_in_schema == path && m.schema[i].phys_type == .Some(chunk.phys_type) { continue }
+            return .Some(std.text.join(path, "."))
+        }
+    }
+    .None
+}

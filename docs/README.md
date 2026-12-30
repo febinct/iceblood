@@ -63,6 +63,7 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 | [CSV files](csv.md) | Querying CSV files (`read_csv`, `sniff_csv`), dialect and type detection, and writing CSV and JSON with `COPY` |
 | [JSON files](json.md) | Querying JSON and NDJSON files (`read_json`, `read_ndjson`), schema inference, and options |
 | [Excel files](xlsx.md) | Querying Excel workbooks (`read_xlsx`), ranges, sheet selection, and options |
+| [XML files](xml.md) | Querying XML files (`read_xml`, `read_xml_objects`), schema inference, and options |
 
 ## Operations
 

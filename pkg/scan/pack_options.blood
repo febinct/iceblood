@@ -38,8 +38,17 @@ pub struct XmlPack {
     pub root_element: str = "",
     pub attr_mode: XmlAttrMode = .Columns,
     pub attr_prefix: str = "@",
-    /// Element names forced to JSON arrays even when appearing once.
+    /// Element names or `\0`-joined paths forced to JSON arrays even when appearing once.
+    /// Entries starting with `\0` match any depth by element name; others match by `\0`-joined path from record root.
     pub force_list: Vec<str> = [],
+    /// `\0`-joined paths forced to JSON objects (`{"#text": ...}`) even when a row has scalar text only.
+    pub force_struct: Vec<str> = [],
+    /// `\0`-joined paths of known nested struct fields (depth >= 2) from sniffing or `columns`.
+    pub nested_known: Vec<str> = [],
+    /// `\0`-joined paths typed as `JSON` or `MAP`, where arbitrary children/repeats/structs are allowed.
+    pub allow_any: Vec<str> = [],
+    /// `\0`-joined `(parent, plain_attr_name)` paths where an attribute collides with a sibling child element anywhere in the table.
+    pub colliding_attrs: Vec<str> = [],
     /// Text values turned into JSON null.
     pub nullstr: Vec<str> = [],
     pub all_varchar: bool = false,
@@ -51,6 +60,10 @@ pub struct XmlPack {
     pub column_order: Vec<str> = [],
     /// Whether each file becomes a single `{"xml": "..."}` row (`read_xml_objects`).
     pub objects: bool = false,
+    /// Enforce inferred/declared list and struct boundaries so repeats/structs never leak as JSON text into scalar columns.
+    pub check_schema: bool = false,
+    /// Reject elements or attributes not in `column_order` / `nested_known` (single-file inferred schema).
+    pub check_unknown: bool = false,
 }
 
 /// Header-row handling for XLSX sheets.
@@ -103,7 +116,7 @@ priv fn encode_xml_pack(x: XmlPack) -> str {
     let attr: str = match x.attr_mode { .Columns => "c", .Prefixed => "p", .Discard => "d" }
     let empty: str = match x.empty_elements { .Null => "n", .Object => "o", .String => "s" }
     let ns: str = match x.namespaces { .Strip => "s", .Keep => "k" }
-    let flags: str = "${if x.all_varchar { "v" } else { "" }}${if x.objects { "o" } else { "" }}"
+    let flags: str = "${if x.all_varchar { "v" } else { "" }}${if x.objects { "o" } else { "" }}${if x.check_schema { "s" } else { "" }}${if x.check_unknown { "u" } else { "" }}"
     let parts: Vec<str> = [
         move comp,
         pack_hex_str(x.record_element),
@@ -111,19 +124,23 @@ priv fn encode_xml_pack(x: XmlPack) -> str {
         move attr,
         pack_hex_str(x.attr_prefix),
         pack_hex_list(x.force_list),
+        pack_hex_list(x.force_struct),
         pack_hex_list(x.nullstr),
         move empty,
         move ns,
         "${x.max_depth}",
         pack_hex_list(x.column_order),
         move flags,
+        pack_hex_list(x.nested_known),
+        pack_hex_list(x.allow_any),
+        pack_hex_list(x.colliding_attrs),
     ]
     std.text.join(parts, "|")
 }
 
 priv fn decode_xml_pack(s: str) -> XmlPack fails { std.Malformed } {
     let p: Vec<str> = s.split("|")
-    if p.len() != 12 { fail std.Malformed { at: s.len() } }
+    if p.len() != 16 { fail std.Malformed { at: s.len() } }
     let comp: Packing = match p[0] {
         "" => .None,
         "g" => .Gzip,
@@ -136,18 +153,18 @@ priv fn decode_xml_pack(s: str) -> XmlPack fails { std.Malformed } {
         "d" => .Discard,
         _ => fail std.Malformed { at: 0 },
     }
-    let empty_elements: XmlEmpty = match p[7] {
+    let empty_elements: XmlEmpty = match p[8] {
         "n" => .Null,
         "o" => .Object,
         "s" => .String,
         _ => fail std.Malformed { at: 0 },
     }
-    let namespaces: XmlNamespaces = match p[8] {
+    let namespaces: XmlNamespaces = match p[9] {
         "s" => .Strip,
         "k" => .Keep,
         _ => fail std.Malformed { at: 0 },
     }
-    let max_depth: i64 = std.text.parse_i64(p[9]) catch { _ => fail std.Malformed { at: 0 } }
+    let max_depth: i64 = std.text.parse_i64(p[10]) catch { _ => fail std.Malformed { at: 0 } }
     XmlPack {
         compression: comp,
         record_element: pack_unhex_str(p[1])?,
@@ -155,13 +172,19 @@ priv fn decode_xml_pack(s: str) -> XmlPack fails { std.Malformed } {
         attr_mode: attr_mode,
         attr_prefix: pack_unhex_str(p[4])?,
         force_list: pack_unhex_list(p[5])?,
-        nullstr: pack_unhex_list(p[6])?,
-        all_varchar: p[11].contains("v"),
+        force_struct: pack_unhex_list(p[6])?,
+        nested_known: pack_unhex_list(p[13])?,
+        allow_any: pack_unhex_list(p[14])?,
+        colliding_attrs: pack_unhex_list(p[15])?,
+        nullstr: pack_unhex_list(p[7])?,
+        all_varchar: p[12].contains("v"),
         empty_elements: empty_elements,
         namespaces: namespaces,
         max_depth: max_depth,
-        column_order: pack_unhex_list(p[10])?,
-        objects: p[11].contains("o"),
+        column_order: pack_unhex_list(p[11])?,
+        objects: p[12].contains("o"),
+        check_schema: p[12].contains("s"),
+        check_unknown: p[12].contains("u"),
     }
 }
 

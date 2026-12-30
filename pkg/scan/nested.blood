@@ -44,6 +44,9 @@ priv struct Nest {
     priv paths: Vec<Vec<Option<str>>> = [],
     /// What the file has in place of the first part that it stores as something else, or empty.
     priv misfit: str = "",
+    priv exact: bool = false,
+    /// Borrow levels like a missing part, but suppress its initial default.
+    priv nulls: Vec<u64> = [],
 }
 
 /// How many single values it has.
@@ -169,7 +172,7 @@ priv fn child_named(schema: Vec<parquet.SchemaElement>, es: Vec<Element>, e: u64
     for k in children_of(es, e) {
         if if ids && p.id >= 0 { schema[k].field_id == .Some(p.id) } else { !p.mapped && schema[k].name == p.name || p.aliases.any(|a: str| -> bool { tabular.last_name(a) == tabular.path_name(schema[k].name) }) } { return .Some(k) }
     }
-    if p.id <= tabular.PLAIN_ID { for k in children_of(es, e) { if std.text.eq_ignore_ascii_case(schema[k].name, p.name) { return .Some(k) } } }
+    if !p.mapped && p.id <= tabular.PLAIN_ID { for k in children_of(es, e) { if std.text.eq_ignore_ascii_case(schema[k].name, p.name) { return .Some(k) } } }
     .None
 }
 
@@ -189,7 +192,7 @@ priv fn element_of(schema: Vec<parquet.SchemaElement>, own: Vec<str>, es: Vec<El
         // One that repeats without a list around it is a list by itself.
         let whole: bool = (es[i].rep == 0 || es[i].rep == 1 && schema[i].repetition == .Some(.Repeated)) && (c.inside is .None || c.inside == .Some(around.len() > 0))
         if whole && (if ids && c.field_id >= 0 { schema[i].field_id == .Some(c.field_id) } else { !c.mapped && name == c.name || c.aliases.contains(path) }) { return .Some(i) }
-        if near is .None && c.field_id <= tabular.PLAIN_ID && whole && std.text.eq_ignore_ascii_case(name, c.name) { near = .Some(i) }
+        if !c.mapped && near is .None && c.field_id <= tabular.PLAIN_ID && whole && std.text.eq_ignore_ascii_case(name, c.name) { near = .Some(i) }
         if es[i].size > 1 { around.push((i + es[i].size, "$name.", "$path.")) }
     }
     near
@@ -242,10 +245,10 @@ priv fn form_name(f: tabular.Form) -> str {
 /// place and those of all in it. `leaves` gets the leaf of each single value. For a missing one, it
 /// is one that tells whether what is around it is null.
 priv fn place_part(
-    schema: Vec<parquet.SchemaElement>, es: Vec<Element>, parts: Vec<tabular.Part>, i: u64, found: Option<u64>, near: u64, ids: bool, mut n: Nest, mut leaves: Vec<u64>,
+    schema: Vec<parquet.SchemaElement>, es: Vec<Element>, parts: Vec<tabular.Part>, i: u64, found: Option<u64>, near: u64, ids: bool, mut n: Nest, mut leaves: Vec<u64>, index: Map<str, Option<u64>> = Map.new(),
 ) {
     let p: view tabular.Part = parts[i]
-    // What is null in the whole file is as good as missing.
+    if n.exact && p.form == .Value && found is .Some(k) && schema[k].logical == .Null { n.nulls.push(n.from + n.before[i]) }
     let at: Option<u64> = if found is .Some(x) && schema[x].logical == .Null { .None } else { found }
     let e: u64 = at ?? near
     // The element of a list can be what repeats in it, which then isn't another list.
@@ -260,7 +263,11 @@ priv fn place_part(
                 names = metadata_of(schema, es, e)
                 fits = names is .Some(_)
             }
-            .Value => { if es[e].size != 1 || schema[e].phys_type is .None { fits = false } }
+            .Value => {
+                if es[e].size != 1 || schema[e].phys_type is .None { fits = false }
+                else if n.exact && p.fixed is .Some(width) && schema[e].type_length != .Some(width) { n.misfit = "a field ${schema[e].name} where the table requires fixed[$width]" }
+                else if n.exact && !exact_type(schema[e], p.typ) && n.misfit.len() == 0 { n.misfit = "${type_name(plain_type(schema[e], false))} at ${schema[e].name} where the table has ${type_name(p.typ)}" }
+            }
             .Struct => { if es[e].size == 1 { fits = false } }
             .List => {
                 around = if bare { .Some((e, e)) } else if keys is .Some(_) { keys } else { list_within(schema, es, e) }
@@ -288,15 +295,25 @@ priv fn place_part(
             leaves.push(es[names ?? e].leaf)
             if names is .Some(_) { n.roots.push((i, find_piece(schema, es, e, "", n.paths.clone(), mut n))) }
         }
-        .Struct => { for k in tabular.parts_of(parts, i) { place_part(schema, es, parts, k, child_named(schema, es, e, parts[k], ids), e, ids, mut n, mut leaves) } }
-        .List => { if around is .Some((r, x)) { place_part(schema, es, parts, i + 1, .Some(x), r, ids, mut n, mut leaves) } }
+        .Struct => {
+            for k in tabular.parts_of(parts, i) {
+                let child: Option<u64> = if parts[k].physical is .Some(name) {
+                    match exact_child(index, e, name) {
+                        .Ok(hit) => hit,
+                        .Err(why) => { n.misfit = why.clone(); .None },
+                    }
+                } else { child_named(schema, es, e, parts[k], ids) }
+                place_part(schema, es, parts, k, child, e, ids, mut n, mut leaves, index)
+            }
+        }
+        .List => { if around is .Some((r, x)) { place_part(schema, es, parts, i + 1, .Some(x), r, ids, mut n, mut leaves, index) } }
         .Map => {
             let .Some((r, _)) = around else { return }
             // Keys come first, whatever they are called.
             let kids: Vec<u64> = children_of(es, r)
             let k: u64 = 0
             for part in tabular.parts_of(parts, i) {
-                place_part(schema, es, parts, part, if k < kids.len() { .Some(kids[k]) } else { .None }, r, ids, mut n, mut leaves)
+                place_part(schema, es, parts, part, if k < kids.len() { .Some(kids[k]) } else { .None }, r, ids, mut n, mut leaves, index)
                 k += 1
             }
         }
@@ -317,7 +334,7 @@ priv fn least_repeated(es: Vec<Element>, e: u64) -> u64 {
 }
 
 /// How the file stores each nested column that it has. The leaves of their single values go in `cols`.
-priv fn find_nests(meta: parquet.FileMetaData, own: Vec<str>, spec: ScanSpec, ids: bool, known: Option<u64>, mut cols: Vec<Option<u64>>) -> Vec<Nest> {
+priv fn find_nests(meta: parquet.FileMetaData, own: Vec<str>, spec: ScanSpec, index: Map<str, Option<u64>>, ids: bool, known: Option<u64>, mut cols: Vec<Option<u64>>) -> Vec<Nest> {
     let out: Vec<Nest> = []
     if !spec.columns.any(|c: Column| -> bool { c.nested.len() > 0 }) { return out }
     let es: Vec<Element> = elements_of(meta.schema)
@@ -337,10 +354,17 @@ priv fn find_nests(meta: parquet.FileMetaData, own: Vec<str>, spec: ScanSpec, id
         from += k
         // Its values are known already.
         if known == .Some(c) { continue }
-        let .Some(e) = element_of(meta.schema, own, es, col, ids) else { continue }
+        n.exact = col.physical.len() > 0
+        let found: Option<u64> = if n.exact {
+            match exact_element(meta.schema, es, index, col.physical) {
+                .Ok(hit) => hit,
+                .Err(why) => { n.misfit = why.clone(); out.push(move n); continue },
+            }
+        } else { element_of(meta.schema, own, es, col, ids) }
+        let .Some(e) = found else { continue }
         if meta.schema[e].logical == .Null { continue }
         let leaves: Vec<u64> = []
-        place_part(meta.schema, es, col.nested, 0, .Some(e), e, ids, mut n, mut leaves)
+        place_part(meta.schema, es, col.nested, 0, .Some(e), e, ids, mut n, mut leaves, index)
         for i in 0..leaves.len() { cols[n.from + i] = .Some(leaves[i]) }
         n.more = more
         more += n.shreds.len()
