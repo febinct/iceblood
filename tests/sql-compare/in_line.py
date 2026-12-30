@@ -37,7 +37,8 @@ def query():
     aggs = ', '.join(r.sample(one, r.randint(1, 5)))
     cte = r.random() < .2
     of = 't' if cte else src
-    q = C([f'select {aggs} from {of}', f'select g, {aggs} from {of} group by g order by g', f'select g, {aggs} from {of} group by g order by g', f'select g%3 k, s, {aggs} from {of} group by k, s order by k, s'])
+    q = C([f'select {aggs} from {of}', f'select g, {aggs} from {of} group by g order by g', f'select g, {aggs} from {of} group by g order by g', f'select g%3 k, s, {aggs} from {of} group by k, s order by k, s',
+           f'select (id*31+v)*7919%{C([9000, 2000000])} k, {aggs} from {of} group by k order by k'])
     return f'with t as (from {src}) {q}' if cte else q
 
 
