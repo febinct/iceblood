@@ -31,6 +31,14 @@ priv struct Guessing {
     priv times: Vec<str> = [],
     priv own_dates: bool = false,
     priv own_times: bool = false,
+    /// XML schema inference mode: keeps all-null as VARCHAR, disables MAP heuristic, and respects `xml_attr_only`.
+    priv xml_mode: bool = false,
+    /// Infer numbers, booleans, dates, and timestamps from canonical XML text values without losing leading zeros/spaces/etc.
+    priv xml_scalars: bool = false,
+    /// Keep every leaf XML value as VARCHAR.
+    priv all_varchar: bool = false,
+    /// `\0`-joined paths populated solely from XML attributes (inferred as VARCHAR, matching webbed).
+    priv xml_attr_only: Map<str, bool> = Map.new(),
 }
 
 /// What the strings in one place could all be.
@@ -39,6 +47,9 @@ priv struct Fits {
     priv time: bool = true,
     priv uuid: bool = true,
     priv whole: bool = true,
+    priv xml_bool: bool = true,
+    priv xml_whole: bool = true,
+    priv xml_double: bool = true,
     /// A bit for each format that fits.
     priv dates: u64 = std.u64.MAX,
     priv times: u64 = std.u64.MAX,
@@ -51,8 +62,18 @@ priv struct Fits {
     priv mark: u8 = 0,
 }
 
+priv fn fits_take(mut f: Fits, s: str, g: Guessing) { f.take(s, g) }
+priv fn fits_is_done(f: Fits, g: Guessing) -> bool { f.is_done(g) }
+priv fn fits_typ(f: Fits, g: Guessing) -> str { f.typ(g) }
+
 /// Whether nothing is left that text could be.
-priv fn Fits.is_done(f: Fits) -> bool { !(f.time || f.uuid || f.whole || f.zoned) && f.dates == 0 && f.times == 0 }
+priv fn Fits.is_done(f: Fits, g: Guessing) -> bool {
+    if g.all_varchar { return true }
+    if g.xml_scalars {
+        return !(f.xml_bool || f.xml_whole || f.xml_double || f.time || f.zoned) && f.dates == 0 && f.times == 0
+    }
+    !(f.time || f.uuid || f.whole || f.zoned) && f.dates == 0 && f.times == 0
+}
 
 /// What was found in one place.
 priv struct Sampled {
@@ -117,7 +138,7 @@ priv fn take_sample(mut s: Sampled, d: json.Doc, b: [u8], n: u64, g: Guessing) {
         .Real | .Vast => { let _ = s.of(.Double) }
         .Text => {
             let k: u64 = s.of(.Text)
-            if !s.kinds[k].fits.is_done() { s.kinds[k].fits.take(std.text.from_utf8_lossy(d.said(b, n)), g) }
+            if !s.kinds[k].fits.is_done(g) { s.kinds[k].fits.take(std.text.from_utf8_lossy(d.said(b, n)), g) }
         }
         .Array => {
             let k: u64 = s.of(.List)
@@ -155,7 +176,74 @@ priv fn having(s: str, forms: Vec<str>, alive: u64) -> u64 {
     out
 }
 
+priv fn is_xml_ws_byte(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn is_xml_bool_text(s: str) -> bool {
+    let low: str = std.text.lower(s)
+    low is "true" | "false" | "yes" | "no"
+}
+
+/// Strict canonical signed 64-bit integer without leading zeros (except `0`), `+`, `-0`, or spaces.
+priv fn is_xml_whole_text(s: str) -> bool {
+    let b: [u8] = std.bytes.of_str(s)
+    if b.len() == 0 { return false }
+    let from: u64 = if b[0] == '-' { 1 } else { 0 }
+    if b.len() == from { return false }
+    if from == 1 && b.len() == 2 && b[1] == '0' { return false }
+    if b.len() > from + 1 && b[from] == '0' { return false }
+    for i in from..b.len() { if b[i] < '0' || b[i] > '9' { return false } }
+    let parsed: Option<i64> = try std.text.parse_i64(s)
+    parsed is .Some(_)
+}
+
+/// Strict canonical decimal `^-?(0|[1-9][0-9]*)\.[0-9]+$` (no `+`, exponent, leading zeros, or spaces).
+priv fn is_xml_decimal_text(s: str) -> bool {
+    let b: [u8] = std.bytes.of_str(s)
+    if b.len() < 3 { return false }
+    let from: u64 = if b[0] == '-' { 1 } else { 0 }
+    let dot: u64 = b.len()
+    for i in from..b.len() {
+        if b[i] == '.' { dot = i; break }
+    }
+    if dot == from || dot + 1 >= b.len() { return false }
+    if dot - from > 1 && b[from] == '0' { return false }
+    for i in from..dot { if b[i] < '0' || b[i] > '9' { return false } }
+    for i in dot + 1..b.len() { if b[i] < '0' || b[i] > '9' { return false } }
+    true
+}
+
 priv fn Fits.take(mut f: Fits, s: str, g: Guessing) {
+    if g.all_varchar { return }
+    if g.xml_scalars {
+        let b: [u8] = std.bytes.of_str(s)
+        if b.len() == 0 || is_xml_ws_byte(b[0]) || is_xml_ws_byte(b[b.len() - 1]) {
+            f.xml_bool = false
+            f.xml_whole = false
+            f.xml_double = false
+            f.time = false
+            f.uuid = false
+            f.whole = false
+            f.dates = 0
+            f.times = 0
+            f.zoned = false
+            return
+        }
+        if f.xml_bool { f.xml_bool = is_xml_bool_text(s) }
+        if f.xml_whole { f.xml_whole = is_xml_whole_text(s) }
+        if f.xml_double { f.xml_double = f.xml_whole || is_xml_whole_text(s) || is_xml_decimal_text(s) }
+        f.uuid = false
+        f.whole = false
+        if f.time { f.time = exec.text_fits(s, .Time) }
+        if f.dates != 0 { f.dates = having(s, g.dates, f.dates) }
+        if f.times != 0 { f.times = having(s, g.times, f.times) }
+        if !f.zoned && f.times == 0 && f.dates == 0 { return }
+        if std.text.lower(s) is "infinity" | "-infinity" | "epoch" {
+            f.zoned = false
+            return
+        }
+        if exec.text_fits(s, .TimestampTz) { if has_offset(s) { f.offset = true } else { f.plain = true } } else { f.zoned = false }
+        return
+    }
     // One more date or timestamp written the usual way fits what the last one did, but for a format of the query's, which may have
     // the month last.
     let b: [u8] = std.bytes.of_str(s)
@@ -186,6 +274,18 @@ priv fn has_offset(s: str) -> bool {
 }
 
 priv fn Fits.typ(f: Fits, g: Guessing) -> str {
+    if g.all_varchar { return "VARCHAR" }
+    if g.xml_scalars {
+        if f.xml_bool { return "BOOLEAN" }
+        if f.xml_whole { return "BIGINT" }
+        if f.xml_double { return "DOUBLE" }
+        if f.offset && f.plain && !g.own_times { return "VARCHAR" }
+        if f.dates != 0 { return "DATE" }
+        if f.zoned && f.offset && !g.own_times { return "TIMESTAMPTZ" }
+        if f.times != 0 { return "TIMESTAMP" }
+        if f.time { return "TIME" }
+        return "VARCHAR"
+    }
     // Neither type would be right for a mix of timestamps with and without an offset.
     if f.offset && f.plain && !g.own_times { return "VARCHAR" }
     if f.time { return "TIME" }
@@ -217,7 +317,9 @@ priv fn join_samples(mut s: Sampled, o: Sampled, g: Guessing) {
                 let f: Fits = s.kinds[k].fits
                 let y: Fits = x.fits
                 s.kinds[k].fits = Fits {
-                    time: f.time && y.time, uuid: f.uuid && y.uuid, whole: f.whole && y.whole, dates: f.dates & y.dates, times: f.times & y.times,
+                    time: f.time && y.time, uuid: f.uuid && y.uuid, whole: f.whole && y.whole,
+                    xml_bool: f.xml_bool && y.xml_bool, xml_whole: f.xml_whole && y.xml_whole, xml_double: f.xml_double && y.xml_double,
+                    dates: f.dates & y.dates, times: f.times & y.times,
                     offset: f.offset || y.offset, plain: f.plain || y.plain, zoned: f.zoned && y.zoned,
                 }
             }
@@ -249,7 +351,7 @@ priv fn plain_guess(name: str) -> Guess { Guess { name: name.clone() } }
 priv fn map_of(v: Guess) -> Guess { Guess { name: "MAP", inner: [v.clone()] } }
 
 /// The type of `s`, which is `depth` levels down.
-priv fn type_of_sample(s: Sampled, depth: u64, g: Guessing) -> Guess fails { exec.Error } {
+priv fn type_of_sample(s: Sampled, depth: u64, g: Guessing, path: str = "") -> Guess fails { exec.Error } {
     if depth >= g.depth || s.kinds.len() != 1 { return plain_guess("JSON") }
     let k: view Kindred = s.kinds[0]
     match k.what {
@@ -260,16 +362,23 @@ priv fn type_of_sample(s: Sampled, depth: u64, g: Guessing) -> Guess fails { exe
         .Double => plain_guess("DOUBLE"),
         .Shape => plain_guess("GEOMETRY"),
         .Text => {
+            if g.xml_mode && path.len() > 0 && g.xml_attr_only.lookup(path) is .Some(_) {
+                return plain_guess("VARCHAR")
+            }
             let name: str = k.fits.typ(g)
             Guess { name: name.clone(), forms: if name == "DATE" { forms_left(g.dates, k.fits.dates) } else if name == "TIMESTAMP" { forms_left(g.times, k.fits.times) } else { "" } }
         }
         .List => {
-            if depth > MOST_NESTED { fail unsupported("JSON with more than $MOST_NESTED levels, unless maximum_depth stops before that,") }
-            Guess { name: "LIST", inner: [type_of_sample(k.inner[0], depth + 1, g)?] }
+            if depth > MOST_NESTED {
+                fail unsupported(if g.xml_mode { "XML with more than $MOST_NESTED levels, unless max_depth stops before that," } else { "JSON with more than $MOST_NESTED levels, unless maximum_depth stops before that," })
+            }
+            Guess { name: "LIST", inner: [type_of_sample(k.inner[0], depth + 1, g, path)?] }
         }
         .Struct => {
-            if depth > MOST_NESTED { fail unsupported("JSON with more than $MOST_NESTED levels, unless maximum_depth stops before that,") }
-            s.guess_object(depth, g)?
+            if depth > MOST_NESTED {
+                fail unsupported(if g.xml_mode { "XML with more than $MOST_NESTED levels, unless max_depth stops before that," } else { "JSON with more than $MOST_NESTED levels, unless maximum_depth stops before that," })
+            }
+            s.guess_object(depth, g, path)?
         }
     }
 }
@@ -284,7 +393,7 @@ priv fn Sampled.merged(s: Sampled, depth: u64, g: Guessing) -> Guess fails { exe
     type_of_sample(all, depth + 1, g)?
 }
 
-priv fn Sampled.guess_object(s: Sampled, depth: u64, g: Guessing) -> Guess fails { exec.Error } {
+priv fn Sampled.guess_object(s: Sampled, depth: u64, g: Guessing, path: str = "") -> Guess fails { exec.Error } {
     let k: view Kindred = s.kinds[0]
     let maps: bool = g.many is .Some(_)
     if k.inner.len() == 0 { return if maps { map_of(plain_guess("JSON")) } else { plain_guess("JSON") } }
@@ -295,7 +404,10 @@ priv fn Sampled.guess_object(s: Sampled, depth: u64, g: Guessing) -> Guess fails
     for x in k.inner { share += x.count.to_f64() / (s.count - s.nulls).to_f64() }
     if nameless || maps && share / k.inner.len().to_f64() < g.rare { return map_of(s.merged(depth + 1, g)?) }
     let out = Guess { name: "STRUCT", keys: k.keys.clone() }
-    for x in k.inner { out.inner.push(type_of_sample(x, depth + 1, g)?) }
+    for i in 0..k.inner.len() {
+        let child_path: str = if path.len() == 0 { k.keys[i].clone() } else if g.xml_mode { "$path\0${k.keys[i]}" } else { "$path.${k.keys[i]}" }
+        out.inner.push(type_of_sample(k.inner[i], depth + 1, g, child_path)?)
+    }
     if g.many is .Some(n) && k.inner.len() >= n {
         let v: Guess = s.merged(depth + 1, g)?
         let total: f64 = 0.0
@@ -341,10 +453,10 @@ priv fn likeness_of(merged: Guess, t: Guess, depth: u64, g: Guessing) -> f64 {
 }
 
 /// The type as SQL writes it, and to `forms` those of each date and timestamp in it. Names of a struct that differ only in their case are an error, or left out if `lax`.
-priv fn guess_text(t: Guess, lax: bool, mut forms: Vec<str>) -> str fails { exec.Error } {
+priv fn guess_text(t: Guess, lax: bool, mut forms: Vec<str>, xml_mode: bool = false) -> str fails { exec.Error } {
     match t.name {
-        "LIST" => "${guess_text(t.inner[0], lax, mut forms)?}[]",
-        "MAP" => "MAP(VARCHAR, ${guess_text(t.inner[0], lax, mut forms)?})",
+        "LIST" => "${guess_text(t.inner[0], lax, mut forms, xml_mode)?}[]",
+        "MAP" => "MAP(VARCHAR, ${guess_text(t.inner[0], lax, mut forms, xml_mode)?})",
         "STRUCT" => {
             let seen: Map<str, bool> = Map.new()
             let out: str = ""
@@ -352,16 +464,19 @@ priv fn guess_text(t: Guess, lax: bool, mut forms: Vec<str>) -> str fails { exec
                 let low: str = std.text.lower(t.keys[i])
                 if seen.lookup(low) is .Some(_) {
                     if lax { continue }
+                    if xml_mode {
+                        fail unsupported("an element with fields that differ only in their case, such as ${t.keys[i]}, without ignore_errors = true,")
+                    }
                     fail unsupported("an object with keys that differ only in their case, such as ${t.keys[i]}, without ignore_errors = true or case_insensitive_keys = true,")
                 }
                 seen.insert(move low, true)
                 if out.len() > 0 { out.push(", ") }
-                out.push("\"${t.keys[i].replace("\"", "\"\"")}\" ${guess_text(t.inner[i], lax, mut forms)?}")
+                out.push("\"${t.keys[i].replace("\"", "\"\"")}\" ${guess_text(t.inner[i], lax, mut forms, xml_mode)?}")
             }
             "STRUCT($out)"
         }
-        // A column needs a type, and JSON takes what may still come.
-        "NULL" => "JSON",
+        // A column needs a type: XML defaults all-null columns to VARCHAR; JSON uses JSON.
+        "NULL" => if xml_mode { "VARCHAR" } else { "JSON" },
         _ => {
             if t.name is "DATE" | "TIMESTAMP" { forms.push(t.forms.clone()) }
             t.name.clone()

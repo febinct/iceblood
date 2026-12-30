@@ -1,0 +1,994 @@
+/// Pull tokenizer over XML 1.0 bytes without building a tree.
+///
+/// Emits `Start`, `Attr`, `End`, `Text`, and `Finish` tokens, returning slices directly into the
+/// input buffer whenever no entity decoding or line-ending normalization was needed.
+namespace xmlread
+
+/// Maximum allowed element nesting depth.
+pub const MAX_DEPTH: u64 = 256
+
+/// Chunk cap for plain text tokens so very large text nodes yield frequently and keep scratch bounded.
+priv const TEXT_CHUNK: u64 = 65_536
+
+@derive(Eq, Show)
+pub struct XmlError {
+    pub line: u64,
+    pub what: str,
+}
+
+@derive(Copy)
+pub enum Token {
+    /// Start tag, with namespace prefix (empty when absent) and local name.
+    Start { prefix: [u8], name: [u8] }
+    /// Attribute of the element just started.
+    Attr { prefix: [u8], name: [u8], value: [u8] }
+    /// End tag (emitted for both `</tag>` and self-closing `<tag/>`).
+    End { prefix: [u8], name: [u8] }
+    /// Character data (plain text or CDATA, with entities decoded and line endings normalized).
+    Text([u8])
+    /// End of document.
+    Finish
+}
+
+@derive(Copy, Eq)
+priv enum State {
+    Prolog
+    InStartTag
+    Content
+    Epilog
+    Done
+}
+
+@derive(Copy, Eq)
+priv struct Span {
+    priv from: u64,
+    priv to: u64,
+}
+
+/// Pull XML 1.0 tokenizer. Holds a zero-copy view of UTF-8 input (or owns transcoded UTF-8 for
+/// UTF-16 / ISO-8859-1 / windows-1252) and an explicit open-element stack without recursion.
+pub struct Reader {
+    priv raw: [u8],
+    priv owned: Vec<u8>,
+    priv has_owned: bool,
+    priv pos: u64,
+    pub line: u64,
+    /// Start byte offset in the active UTF-8 buffer of the token most recently returned.
+    pub last_start: u64,
+    /// Byte offset right after the most recently closed start tag `>`.
+    pub content_start: u64,
+    /// True when the most recent `End` token came from a self-closing `<tag/>`.
+    pub last_empty: bool,
+    priv max_depth: u64,
+    priv state: State,
+    priv saw_doctype: bool,
+    priv need_attr_ws: bool,
+    priv stack: Vec<Span>,
+    priv attrs: Vec<Span>,
+    priv scratch: Vec<u8>,
+}
+
+/// Creates a pull tokenizer over `src`. Validates BOM / XML declaration encoding and transcodes
+/// UTF-16, ISO-8859-1, and windows-1252 to UTF-8 up front; UTF-8 is read directly without copying.
+pub fn Reader.new(src: [u8], max_depth: u64 = MAX_DEPTH) -> Reader from { src } fails { XmlError } {
+    let prep: Prepared = prepare_input(src)?
+    Reader {
+        raw: prep.raw,
+        owned: move prep.owned,
+        has_owned: prep.has_owned,
+        pos: prep.start,
+        line: prep.line,
+        last_start: prep.start,
+        content_start: prep.start,
+        last_empty: false,
+        max_depth: if max_depth == 0 { MAX_DEPTH } else { max_depth },
+        state: .Prolog,
+        saw_doctype: false,
+        need_attr_ws: false,
+        stack: [],
+        attrs: [],
+        scratch: [],
+    }
+}
+
+/// Current byte offset into the active UTF-8 buffer.
+pub fn Reader.offset(r: Reader) -> u64 { r.pos }
+
+/// Active UTF-8 byte buffer length.
+pub fn Reader.len(r: Reader) -> u64 { if r.has_owned { r.owned.len() } else { r.raw.len() } }
+
+/// Active UTF-8 byte buffer (input slice for UTF-8, transcoded buffer for UTF-16/Latin-1/CP1252).
+pub fn Reader.utf8_bytes(r: Reader) -> [u8] from { r } { r.buf() }
+
+/// Current element nesting depth.
+pub fn Reader.depth(r: Reader) -> u64 { r.stack.len() }
+
+@inline(always)
+priv fn Reader.buf(r: Reader) -> [u8] from { r } {
+    if r.has_owned { r.owned.view_of() } else { r.raw }
+}
+
+@inline(always)
+priv fn Reader.push_span(mut r: Reader, from: u64, to: u64) {
+    let dst: Vec<u8> = std.mem.take(mut r.scratch)
+    dst.push_bytes(r.buf()[from..to])
+    r.scratch = move dst
+}
+
+/// Returns the next XML token, or `Token.Finish` at the end of a well-formed document.
+pub fn Reader.next(mut r: Reader) -> Token from { r } fails { XmlError } {
+    loop {
+        match r.state {
+            .Done => return .Finish,
+            .Prolog => {
+                r.skip_ws()
+                let n: u64 = r.len()
+                if r.pos >= n {
+                    fail XmlError { line: r.line, what: "unexpected end of XML document: no root element" }
+                }
+                if r.byte(r.pos) != '<' {
+                    fail XmlError { line: r.line, what: "unexpected character before root element" }
+                }
+                let next: u8 = r.byte_or(r.pos + 1, 0)
+                if next == '?' {
+                    r.skip_pi()?
+                    continue
+                }
+                if next == '!' {
+                    if r.starts_at(r.pos, "<!--") {
+                        r.skip_comment()?
+                        continue
+                    }
+                    if r.starts_at(r.pos, "<!DOCTYPE") {
+                        if r.saw_doctype {
+                            fail XmlError { line: r.line, what: "duplicate DOCTYPE declaration" }
+                        }
+                        r.saw_doctype = true
+                        r.skip_doctype()?
+                        continue
+                    }
+                    fail XmlError { line: r.line, what: "unexpected markup before root element" }
+                }
+                return r.read_start_tag()?
+            }
+            .InStartTag => {
+                let had_ws: bool = r.skip_ws() > 0
+                let n: u64 = r.len()
+                if r.pos >= n {
+                    fail XmlError { line: r.line, what: "unexpected end of XML document inside start tag" }
+                }
+                let c: u8 = r.byte(r.pos)
+                if c == '>' {
+                    r.pos += 1
+                    r.content_start = r.pos
+                    r.state = .Content
+                    continue
+                }
+                if c == '/' {
+                    if r.pos + 1 >= n || r.byte(r.pos + 1) != '>' {
+                        fail XmlError { line: r.line, what: "expected '>' after '/' in empty-element tag" }
+                    }
+                    r.last_start = r.pos
+                    r.last_empty = true
+                    r.pos += 2
+                    r.content_start = r.pos
+                    let top: Span = r.stack[r.stack.len() - 1]
+                    r.stack.truncate(r.stack.len() - 1)
+                    r.state = if r.stack.len() == 0 { .Epilog } else { .Content }
+                    let (prefix, name) = split_qname(r.buf()[top.from..top.to])
+                    return .End { prefix: prefix, name: name }
+                }
+                if r.need_attr_ws && !had_ws {
+                    fail XmlError { line: r.line, what: "missing whitespace before attribute" }
+                }
+                r.need_attr_ws = true
+                return r.read_attr()?
+            }
+            .Content => {
+                let n: u64 = r.len()
+                if r.pos >= n {
+                    fail XmlError { line: r.line, what: "unexpected end of XML document: unclosed element" }
+                }
+                if r.byte(r.pos) == '<' {
+                    let next: u8 = r.byte_or(r.pos + 1, 0)
+                    if next == '/' {
+                        return r.read_end_tag()?
+                    }
+                    if next == '?' {
+                        r.skip_pi()?
+                        continue
+                    }
+                    if next == '!' {
+                        if r.starts_at(r.pos, "<!--") {
+                            r.skip_comment()?
+                            continue
+                        }
+                        if r.starts_at(r.pos, "<![CDATA[") {
+                            let span_or_scratch: (bool, u64, u64) = r.read_cdata()?
+                            if span_or_scratch.0 {
+                                if r.scratch.len() == 0 { continue }
+                                return .Text(r.scratch.view_of())
+                            }
+                            if span_or_scratch.1 == span_or_scratch.2 { continue }
+                            return .Text(r.buf()[span_or_scratch.1..span_or_scratch.2])
+                        }
+                        fail XmlError { line: r.line, what: "unexpected '<!' markup inside element" }
+                    }
+                    return r.read_start_tag()?
+                }
+                let text_res: (bool, u64, u64) = r.read_text()?
+                if text_res.0 {
+                    if r.scratch.len() == 0 { continue }
+                    return .Text(r.scratch.view_of())
+                }
+                if text_res.1 == text_res.2 { continue }
+                return .Text(r.buf()[text_res.1..text_res.2])
+            }
+            .Epilog => {
+                r.skip_ws()
+                let n: u64 = r.len()
+                if r.pos >= n {
+                    r.state = .Done
+                    return .Finish
+                }
+                if r.byte(r.pos) == '<' {
+                    let next: u8 = r.byte_or(r.pos + 1, 0)
+                    if next == '?' {
+                        r.skip_pi()?
+                        continue
+                    }
+                    if next == '!' && r.starts_at(r.pos, "<!--") {
+                        r.skip_comment()?
+                        continue
+                    }
+                    fail XmlError { line: r.line, what: "unexpected second root element or markup after root element" }
+                }
+                fail XmlError { line: r.line, what: "unexpected content after root element" }
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn Reader.byte(r: Reader, i: u64) -> u8 {
+    if r.has_owned { r.owned[i] } else { r.raw[i] }
+}
+
+@inline(always)
+priv fn Reader.byte_or(r: Reader, i: u64, fallback: u8) -> u8 {
+    let n: u64 = r.len()
+    if i < n { r.byte(i) } else { fallback }
+}
+
+priv fn Reader.starts_at(r: Reader, i: u64, lit: [u8]) -> bool {
+    let b: [u8] = r.buf()
+    if i + lit.len() > b.len() { return false }
+    std.bytes.eq(b[i..i + lit.len()], lit)
+}
+
+/// Skips XML whitespace, updating `r.line`, and returns the number of bytes skipped.
+priv fn Reader.skip_ws(mut r: Reader) -> u64 {
+    let start: u64 = r.pos
+    let n: u64 = r.len()
+    while r.pos < n {
+        let c: u8 = r.byte(r.pos)
+        if !is_ws(c) { break }
+        if c == '\n' { r.line += 1 }
+        else if c == '\r' && (r.pos + 1 >= n || r.byte(r.pos + 1) != '\n') { r.line += 1 }
+        r.pos += 1
+    }
+    r.pos - start
+}
+
+/// Parses an XML 1.0 Name starting at `r.pos`, returning its byte span.
+priv fn Reader.read_name(mut r: Reader) -> Span fails { XmlError } {
+    let start: u64 = r.pos
+    let n: u64 = r.len()
+    if r.pos >= n {
+        fail XmlError { line: r.line, what: "expected XML name, found end of input" }
+    }
+    let c0: u8 = r.byte(r.pos)
+    if c0 < 0x80 {
+        if !is_ascii_name_start(c0) {
+            fail XmlError { line: r.line, what: "invalid XML name start character" }
+        }
+        r.pos += 1
+    } else {
+        let .Some((cp, w)) = decode_utf8(r.buf(), r.pos) else {
+            fail XmlError { line: r.line, what: "invalid UTF-8 in XML name" }
+        }
+        if !is_unicode_name_start(cp) {
+            fail XmlError { line: r.line, what: "invalid XML name start character" }
+        }
+        r.pos += w
+    }
+    while r.pos < n {
+        let c: u8 = r.byte(r.pos)
+        if c < 0x80 {
+            if !is_ascii_name_char(c) { break }
+            r.pos += 1
+        } else {
+            let .Some((cp, w)) = decode_utf8(r.buf(), r.pos) else {
+                fail XmlError { line: r.line, what: "invalid UTF-8 in XML name" }
+            }
+            if !is_unicode_name_char(cp) { break }
+            r.pos += w
+        }
+    }
+    Span { from: start, to: r.pos }
+}
+
+priv fn Reader.read_start_tag(mut r: Reader) -> Token from { r } fails { XmlError } {
+    r.last_start = r.pos
+    r.last_empty = false
+    // Skip '<'
+    r.pos += 1
+    if r.stack.len() >= r.max_depth {
+        fail XmlError { line: r.line, what: "XML nesting exceeds maximum depth of ${r.max_depth}" }
+    }
+    let span: Span = r.read_name()?
+    r.stack.push(span)
+    r.attrs.clear()
+    r.need_attr_ws = true
+    r.state = .InStartTag
+    let (prefix, name) = split_qname(r.buf()[span.from..span.to])
+    .Start { prefix: prefix, name: name }
+}
+
+priv fn Reader.read_end_tag(mut r: Reader) -> Token from { r } fails { XmlError } {
+    r.last_start = r.pos
+    r.last_empty = false
+    // Skip "</"
+    r.pos += 2
+    let err_line: u64 = r.line
+    let span: Span = r.read_name()?
+    let _ = r.skip_ws()
+    if r.pos >= r.len() || r.byte(r.pos) != '>' {
+        fail XmlError { line: r.line, what: "expected '>' in closing tag" }
+    }
+    r.pos += 1
+    if r.stack.len() == 0 {
+        fail XmlError { line: err_line, what: "unexpected closing tag" }
+    }
+    let top: Span = r.stack[r.stack.len() - 1]
+    r.stack.truncate(r.stack.len() - 1)
+    let matched: bool = std.bytes.eq(r.buf()[top.from..top.to], r.buf()[span.from..span.to])
+    if !matched {
+        fail XmlError { line: err_line, what: "mismatched closing tag" }
+    }
+    r.state = if r.stack.len() == 0 { .Epilog } else { .Content }
+    let (prefix, name) = split_qname(r.buf()[span.from..span.to])
+    .End { prefix: prefix, name: name }
+}
+
+priv fn Reader.read_attr(mut r: Reader) -> Token from { r } fails { XmlError } {
+    let name_line: u64 = r.line
+    let name_span: Span = r.read_name()?
+    // Enforce WFC: Unique Att Spec.
+    for prev in r.attrs {
+        if prev.to - prev.from == name_span.to - name_span.from
+            && std.bytes.eq(r.buf()[prev.from..prev.to], r.buf()[name_span.from..name_span.to])
+        {
+            fail XmlError { line: name_line, what: "duplicate attribute" }
+        }
+    }
+    r.attrs.push(name_span)
+    let _ = r.skip_ws()
+    if r.pos >= r.len() || r.byte(r.pos) != '=' {
+        fail XmlError { line: r.line, what: "expected '=' after attribute name" }
+    }
+    r.pos += 1
+    let _ = r.skip_ws()
+    if r.pos >= r.len() {
+        fail XmlError { line: r.line, what: "unexpected end of XML document before attribute value" }
+    }
+    let quote: u8 = r.byte(r.pos)
+    if quote != '"' && quote != '\'' {
+        fail XmlError { line: r.line, what: "expected quoted attribute value" }
+    }
+    r.pos += 1
+    let val_start: u64 = r.pos
+    let (used_scratch, val_end) = r.scan_attr_value(quote, val_start)?
+    let (prefix, name) = split_qname(r.buf()[name_span.from..name_span.to])
+    if used_scratch {
+        .Attr { prefix: prefix, name: name, value: r.scratch.view_of() }
+    } else {
+        .Attr { prefix: prefix, name: name, value: r.buf()[val_start..val_end] }
+    }
+}
+
+/// SIMD fast path for attribute values: finds quote, '&', '<', or byte < 32 (covering \t, \n, \r, and invalid controls).
+/// Also sets `saw_high` if any byte >= 0x80 is encountered.
+@overflow(wrap)
+priv fn attr_stop(b: [u8], from: u64, quote: u8, mut saw_high: bool) -> u64 {
+    let i: u64 = from
+    let qv = std.simd.u8x32.splat(quote)
+    let amp = std.simd.u8x32.splat('&')
+    let lt = std.simd.u8x32.splat('<')
+    let low = std.simd.u8x32.splat(32)
+    let high = std.simd.u8x32.splat(128)
+    while i + 32 <= b.len() {
+        let x = std.simd.u8x32.load(b, i)
+        let stop: u32 = ((x == qv) | (x == amp) | (x == lt) | (x < low)).bitmask()
+        if stop != 0 {
+            let off: u64 = std.u64.trailing_zeros(stop.to_u64())
+            if !saw_high {
+                let hm: u32 = (x >= high).bitmask()
+                let before_mask: u32 = if off == 0 { 0u32 } else { (1u32 << off.to_u32()) - 1u32 }
+                if (hm & before_mask) != 0 { saw_high = true }
+            }
+            return i + off
+        }
+        if !saw_high && (x >= high).bitmask() != 0 { saw_high = true }
+        i += 32
+    }
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == quote || c == '&' || c == '<' || c < 32 { return i }
+        if c >= 128 { saw_high = true }
+        i += 1
+    }
+    i
+}
+
+/// Scans an attribute value starting at `val_start` until `quote`.
+/// Returns `(used_scratch, val_end_in_buf)`. Leaves `r.pos` right past closing `quote`.
+priv fn Reader.scan_attr_value(mut r: Reader, quote: u8, val_start: u64) -> (bool, u64) fails { XmlError } {
+    let saw_high: bool = false
+    let stop: u64 = attr_stop(r.buf(), val_start, quote, mut saw_high)
+    let n: u64 = r.len()
+    if stop >= n {
+        fail XmlError { line: r.line, what: "unterminated attribute value" }
+    }
+    if r.byte(stop) == quote {
+        if saw_high {
+            if validate_non_ascii_xml(r.buf()[val_start..stop]) is .Some(_) {
+                fail XmlError { line: r.line, what: "invalid UTF-8 or disallowed XML character in attribute value" }
+            }
+        }
+        r.pos = stop + 1
+        return (false, stop)
+    }
+    // Slow path: attribute has entity reference or whitespace normalization.
+    r.scratch.clear()
+    if saw_high {
+        if validate_non_ascii_xml(r.buf()[val_start..stop]) is .Some(_) {
+            fail XmlError { line: r.line, what: "invalid UTF-8 or disallowed XML character in attribute value" }
+        }
+    }
+    r.push_span(val_start, stop)
+    r.pos = stop
+    loop {
+        if r.pos >= n {
+            fail XmlError { line: r.line, what: "unterminated attribute value" }
+        }
+        let c: u8 = r.byte(r.pos)
+        if c == quote {
+            r.pos += 1
+            return (true, 0)
+        }
+        if c == '<' {
+            fail XmlError { line: r.line, what: "'<' is not allowed in attribute value" }
+        }
+        if c == '&' {
+            r.decode_entity()?
+        } else if c == '\r' {
+            r.line += 1
+            r.pos += 1
+            if r.pos < n && r.byte(r.pos) == '\n' { r.pos += 1 }
+            r.scratch.push(' ')
+        } else if c == '\n' {
+            r.line += 1
+            r.pos += 1
+            r.scratch.push(' ')
+        } else if c == '\t' {
+            r.pos += 1
+            r.scratch.push(' ')
+        } else if c < 32 {
+            fail XmlError { line: r.line, what: "disallowed control character in attribute value" }
+        }
+        let seg_start: u64 = r.pos
+        let seg_high: bool = false
+        let next: u64 = attr_stop(r.buf(), seg_start, quote, mut seg_high)
+        if seg_high {
+            if validate_non_ascii_xml(r.buf()[seg_start..next]) is .Some(_) {
+                fail XmlError { line: r.line, what: "invalid UTF-8 or disallowed XML character in attribute value" }
+            }
+        }
+        r.push_span(seg_start, next)
+        r.pos = next
+    }
+}
+
+/// SIMD fast path for character data: stops at `<`, `&`, `\r`, `]`, or control byte `< 32` other than `\t`/`\n`.
+/// Counts `\n` in `lines` and flags `saw_high` if any byte >= 0x80 is seen. Caps scan at `limit`.
+@overflow(wrap)
+priv fn text_stop(b: [u8], from: u64, limit: u64, mut lines: u64, mut saw_high: bool) -> u64 {
+    let i: u64 = from
+    let lt = std.simd.u8x32.splat('<')
+    let amp = std.simd.u8x32.splat('&')
+    let cr = std.simd.u8x32.splat('\r')
+    let rbrack = std.simd.u8x32.splat(']')
+    let low = std.simd.u8x32.splat(32)
+    let tab = std.simd.u8x32.splat('\t')
+    let lf = std.simd.u8x32.splat('\n')
+    let high = std.simd.u8x32.splat(128)
+    while i + 32 <= limit {
+        let x = std.simd.u8x32.load(b, i)
+        let lf_mask: u32 = (x == lf).bitmask()
+        let bad_ctrl: u32 = (x < low).bitmask() & ~(lf_mask | (x == tab).bitmask())
+        let stop: u32 = (x == lt).bitmask() | (x == amp).bitmask() | (x == cr).bitmask() | (x == rbrack).bitmask() | bad_ctrl
+        if stop != 0 {
+            let off: u64 = std.u64.trailing_zeros(stop.to_u64())
+            let before_mask: u32 = if off == 0 { 0u32 } else { (1u32 << off.to_u32()) - 1u32 }
+            lines += std.u32.popcount(lf_mask & before_mask).to_u64()
+            if !saw_high && ((x >= high).bitmask() & before_mask) != 0 { saw_high = true }
+            return i + off
+        }
+        lines += std.u32.popcount(lf_mask).to_u64()
+        if !saw_high && (x >= high).bitmask() != 0 { saw_high = true }
+        i += 32
+    }
+    while i < limit {
+        let c: u8 = b[i]
+        if c == '<' || c == '&' || c == '\r' || c == ']' { return i }
+        if c < 32 {
+            if c == '\n' { lines += 1 }
+            else if c != '\t' { return i }
+        } else if c >= 128 {
+            saw_high = true
+        }
+        i += 1
+    }
+    i
+}
+
+/// Reads character data starting at `r.pos`. Returns `(used_scratch, start, end)`.
+priv fn Reader.read_text(mut r: Reader) -> (bool, u64, u64) fails { XmlError } {
+    let start: u64 = r.pos
+    let n: u64 = r.len()
+    let limit: u64 = std.num.min(n, start + TEXT_CHUNK)
+    // Do not split a multi-byte UTF-8 character at the chunk limit.
+    if limit < n {
+        let backed: u64 = 0
+        while backed < 3 && limit > start + 1 && (r.byte(limit) & 0xc0) == 0x80 {
+            limit -= 1
+            backed += 1
+        }
+    }
+    let start_line: u64 = r.line
+    let saw_high: bool = false
+    let cur: u64 = start
+    // Fast zero-copy loop over plain text (handling isolated ']' that is not ']]>').
+    loop {
+        let ln_cur: u64 = r.line
+        let stop: u64 = text_stop(r.buf(), cur, limit, mut ln_cur, mut saw_high)
+        r.line = ln_cur
+        if stop >= limit || r.byte(stop) == '<' {
+            if saw_high {
+                if validate_non_ascii_xml(r.buf()[start..stop]) is .Some(bad_off) {
+                    let ln: u64 = start_line + count_lines(r.buf()[start..start + bad_off])
+                    fail XmlError { line: ln, what: "invalid UTF-8 or disallowed XML character in text" }
+                }
+            }
+            r.pos = stop
+            return (false, start, stop)
+        }
+        let c: u8 = r.byte(stop)
+        if c == ']' {
+            if stop + 2 < n && r.byte(stop + 1) == ']' && r.byte(stop + 2) == '>' {
+                fail XmlError { line: r.line, what: "']]>' is not allowed in character data" }
+            }
+            cur = stop + 1
+            if cur >= limit {
+                if saw_high {
+                    if validate_non_ascii_xml(r.buf()[start..cur]) is .Some(bad_off) {
+                        let ln: u64 = start_line + count_lines(r.buf()[start..start + bad_off])
+                        fail XmlError { line: ln, what: "invalid UTF-8 or disallowed XML character in text" }
+                    }
+                }
+                r.pos = cur
+                return (false, start, cur)
+            }
+            continue
+        }
+        if c != '&' && c != '\r' {
+            fail XmlError { line: r.line, what: "disallowed control character in text" }
+        }
+        // Switch to scratch decoding.
+        if saw_high {
+            if validate_non_ascii_xml(r.buf()[start..stop]) is .Some(bad_off) {
+                let ln: u64 = start_line + count_lines(r.buf()[start..start + bad_off])
+                fail XmlError { line: ln, what: "invalid UTF-8 or disallowed XML character in text" }
+            }
+        }
+        r.scratch.clear()
+        r.push_span(start, stop)
+        r.pos = stop
+        break
+    }
+    // Decoded path until `<` or chunk limit.
+    loop {
+        if r.pos >= n || r.byte(r.pos) == '<' { return (true, 0, 0) }
+        if r.scratch.len() >= TEXT_CHUNK { return (true, 0, 0) }
+        let c: u8 = r.byte(r.pos)
+        if c == '&' {
+            r.decode_entity()?
+        } else if c == '\r' {
+            r.line += 1
+            r.pos += 1
+            if r.pos < n && r.byte(r.pos) == '\n' { r.pos += 1 }
+            r.scratch.push('\n')
+        } else if c == ']' {
+            if r.pos + 2 < n && r.byte(r.pos + 1) == ']' && r.byte(r.pos + 2) == '>' {
+                fail XmlError { line: r.line, what: "']]>' is not allowed in character data" }
+            }
+            r.scratch.push(']')
+            r.pos += 1
+        } else if c < 32 && c != '\t' && c != '\n' {
+            fail XmlError { line: r.line, what: "disallowed control character in text" }
+        }
+        let seg_start: u64 = r.pos
+        let seg_line: u64 = r.line
+        let seg_high: bool = false
+        let seg_lim: u64 = std.num.min(n, seg_start + TEXT_CHUNK)
+        if seg_lim < n {
+            let backed: u64 = 0
+            while backed < 3 && seg_lim > seg_start + 1 && (r.byte(seg_lim) & 0xc0) == 0x80 {
+                seg_lim -= 1
+                backed += 1
+            }
+        }
+        let ln_seg: u64 = r.line
+        let next: u64 = text_stop(r.buf(), seg_start, seg_lim, mut ln_seg, mut seg_high)
+        r.line = ln_seg
+        if seg_high {
+            if validate_non_ascii_xml(r.buf()[seg_start..next]) is .Some(bad_off) {
+                let ln: u64 = seg_line + count_lines(r.buf()[seg_start..seg_start + bad_off])
+                fail XmlError { line: ln, what: "invalid UTF-8 or disallowed XML character in text" }
+            }
+        }
+        r.push_span(seg_start, next)
+        r.pos = next
+    }
+}
+
+/// Decodes `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#dec;`, and `&#xhex;` at `r.pos` into `r.scratch`.
+priv fn Reader.decode_entity(mut r: Reader) fails { XmlError } {
+    let err_line: u64 = r.line
+    let n: u64 = r.len()
+    // Skip '&'
+    r.pos += 1
+    let start: u64 = r.pos
+    if start >= n {
+        fail XmlError { line: err_line, what: "unterminated entity reference" }
+    }
+    if r.byte(start) == '#' {
+        r.pos += 1
+        if r.pos >= n {
+            fail XmlError { line: err_line, what: "unterminated numeric character reference" }
+        }
+        let hex_mode: bool = r.byte(r.pos) == 'x'
+        if hex_mode { r.pos += 1 }
+        let dig_start: u64 = r.pos
+        let cp: u32 = 0
+        while r.pos < n && r.byte(r.pos) != ';' {
+            let c: u8 = r.byte(r.pos)
+            let d: u32 = if hex_mode {
+                if c >= '0' && c <= '9' { (c - '0').to_u32() }
+                else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+                else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 }
+                else { fail XmlError { line: err_line, what: "invalid hexadecimal character reference" } }
+            } else {
+                if c >= '0' && c <= '9' { (c - '0').to_u32() }
+                else { fail XmlError { line: err_line, what: "invalid decimal character reference" } }
+            }
+            if cp <= 0x10ffff {
+                cp = if hex_mode { (cp << 4) | d } else { cp * 10 + d }
+            }
+            r.pos += 1
+        }
+        if r.pos >= n || r.byte(r.pos) != ';' || r.pos == dig_start {
+            fail XmlError { line: err_line, what: "malformed numeric character reference" }
+        }
+        r.pos += 1
+        if !is_xml_char(cp) {
+            fail XmlError { line: err_line, what: "numeric character reference is not a valid XML 1.0 character" }
+        }
+        push_utf8(cp, mut r.scratch)
+        return
+    }
+    // Named entity: only the five XML 1.0 predefined entities are allowed (longest is 4 bytes).
+    while r.pos < n && r.byte(r.pos) != ';' && r.pos - start <= 6 {
+        let c: u8 = r.byte(r.pos)
+        if !is_ascii_name_char(c) {
+            fail XmlError { line: err_line, what: "invalid entity reference" }
+        }
+        r.pos += 1
+    }
+    if r.pos >= n || r.byte(r.pos) != ';' {
+        fail XmlError { line: err_line, what: "unknown or unterminated entity reference" }
+    }
+    let end: u64 = r.pos
+    r.pos += 1
+    let ent: [u8] = r.buf()[start..end]
+    let decoded: u8 = if std.bytes.eq(ent, "amp") { '&' }
+        else if std.bytes.eq(ent, "lt") { '<' }
+        else if std.bytes.eq(ent, "gt") { '>' }
+        else if std.bytes.eq(ent, "quot") { '"' }
+        else if std.bytes.eq(ent, "apos") { '\'' }
+        else { fail XmlError { line: err_line, what: "unknown XML entity reference" } }
+    r.scratch.push(decoded)
+}
+
+/// Reads a `<![CDATA[...]]>` section starting at `r.pos`. Returns `(used_scratch, start, end)`.
+priv fn Reader.read_cdata(mut r: Reader) -> (bool, u64, u64) fails { XmlError } {
+    // Skip "<![CDATA["
+    r.pos += 9
+    let start: u64 = r.pos
+    let start_line: u64 = r.line
+    let n: u64 = r.len()
+    let has_cr: bool = false
+    let saw_high: bool = false
+    let i: u64 = start
+    while i < n {
+        let c: u8 = r.byte(i)
+        if c == ']' && i + 2 < n && r.byte(i + 1) == ']' && r.byte(i + 2) == '>' {
+            if saw_high {
+                if validate_non_ascii_xml(r.buf()[start..i]) is .Some(bad_off) {
+                    let ln: u64 = start_line + count_lines(r.buf()[start..start + bad_off])
+                    fail XmlError { line: ln, what: "invalid UTF-8 or disallowed XML character in CDATA" }
+                }
+            }
+            r.pos = i + 3
+            if !has_cr {
+                return (false, start, i)
+            }
+            r.scratch.clear()
+            let k: u64 = start
+            while k < i {
+                let ch: u8 = r.byte(k)
+                if ch == '\r' {
+                    r.scratch.push('\n')
+                    k += 1
+                    if k < i && r.byte(k) == '\n' { k += 1 }
+                } else {
+                    r.scratch.push(ch)
+                    k += 1
+                }
+            }
+            return (true, 0, 0)
+        }
+        if c == '\n' { r.line += 1 }
+        else if c == '\r' {
+            has_cr = true
+            if i + 1 >= n || r.byte(i + 1) != '\n' { r.line += 1 }
+        } else if c < 32 && c != '\t' {
+            fail XmlError { line: r.line, what: "disallowed control character in CDATA" }
+        } else if c >= 128 {
+            saw_high = true
+        }
+        i += 1
+    }
+    fail XmlError { line: start_line, what: "unterminated CDATA section" }
+}
+
+/// Skips `<!-- ... -->`, rejecting `--` inside comments (including `--->`).
+priv fn Reader.skip_comment(mut r: Reader) fails { XmlError } {
+    let start_line: u64 = r.line
+    r.pos += 4
+    let start: u64 = r.pos
+    let n: u64 = r.len()
+    let saw_high: bool = false
+    while r.pos < n {
+        let c: u8 = r.byte(r.pos)
+        if c == '-' && r.pos + 1 < n && r.byte(r.pos + 1) == '-' {
+            if r.pos + 2 >= n || r.byte(r.pos + 2) != '>' {
+                fail XmlError { line: r.line, what: "'--' is not allowed inside XML comment" }
+            }
+            if saw_high {
+                if validate_non_ascii_xml(r.buf()[start..r.pos]) is .Some(bad_off) {
+                    let ln: u64 = start_line + count_lines(r.buf()[start..start + bad_off])
+                    fail XmlError { line: ln, what: "invalid UTF-8 or disallowed XML character in comment" }
+                }
+            }
+            r.pos += 3
+            return
+        }
+        if c == '\n' { r.line += 1 }
+        else if c == '\r' && (r.pos + 1 >= n || r.byte(r.pos + 1) != '\n') { r.line += 1 }
+        else if c < 32 && c != '\t' {
+            fail XmlError { line: r.line, what: "disallowed control character in comment" }
+        } else if c >= 128 {
+            saw_high = true
+        }
+        r.pos += 1
+    }
+    fail XmlError { line: start_line, what: "unterminated XML comment" }
+}
+
+/// Skips `<?target ... ?>`, rejecting `[Xx][Mm][Ll]` targets.
+priv fn Reader.skip_pi(mut r: Reader) fails { XmlError } {
+    let start_line: u64 = r.line
+    r.pos += 2
+    let target: Span = r.read_name()?
+    if eq_ascii_lower(r.buf()[target.from..target.to], "xml") {
+        fail XmlError { line: start_line, what: "XML declaration is only allowed at the start of the document" }
+    }
+    let n: u64 = r.len()
+    if r.pos + 1 < n && r.byte(r.pos) == '?' && r.byte(r.pos + 1) == '>' {
+        r.pos += 2
+        return
+    }
+    if r.skip_ws() == 0 {
+        fail XmlError { line: r.line, what: "expected whitespace or '?>' after processing instruction target" }
+    }
+    let body_start: u64 = r.pos
+    let body_line: u64 = r.line
+    let saw_high: bool = false
+    while r.pos < n {
+        let c: u8 = r.byte(r.pos)
+        if c == '?' && r.pos + 1 < n && r.byte(r.pos + 1) == '>' {
+            if saw_high {
+                if validate_non_ascii_xml(r.buf()[body_start..r.pos]) is .Some(bad_off) {
+                    let ln: u64 = body_line + count_lines(r.buf()[body_start..body_start + bad_off])
+                    fail XmlError { line: ln, what: "invalid UTF-8 or disallowed XML character in processing instruction" }
+                }
+            }
+            r.pos += 2
+            return
+        }
+        if c == '\n' { r.line += 1 }
+        else if c == '\r' && (r.pos + 1 >= n || r.byte(r.pos + 1) != '\n') { r.line += 1 }
+        else if c < 32 && c != '\t' {
+            fail XmlError { line: r.line, what: "disallowed control character in processing instruction" }
+        } else if c >= 128 {
+            saw_high = true
+        }
+        r.pos += 1
+    }
+    fail XmlError { line: start_line, what: "unterminated processing instruction" }
+}
+
+/// Skips `<!DOCTYPE ...>`, refusing any `<!ENTITY` declaration or parameter entity reference.
+priv fn Reader.skip_doctype(mut r: Reader) fails { XmlError } {
+    let start_line: u64 = r.line
+    let doc_start: u64 = r.pos
+    // Skip "<!DOCTYPE"
+    r.pos += 9
+    if r.skip_ws() == 0 {
+        fail XmlError { line: start_line, what: "expected whitespace after <!DOCTYPE" }
+    }
+    let _ = r.read_name()?
+    let n: u64 = r.len()
+    let in_subset: bool = false
+    let quote: u8 = 0
+    let saw_high: bool = false
+    while r.pos < n {
+        let c: u8 = r.byte(r.pos)
+        if c >= 128 { saw_high = true }
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            else if c == '\n' { r.line += 1 }
+            else if c == '\r' && (r.pos + 1 >= n || r.byte(r.pos + 1) != '\n') { r.line += 1 }
+            else if c < 32 && c != '\t' {
+                fail XmlError { line: r.line, what: "disallowed control character in DOCTYPE" }
+            }
+            r.pos += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            quote = c
+            r.pos += 1
+            continue
+        }
+        if !in_subset {
+            if c == '[' {
+                in_subset = true
+                r.pos += 1
+                continue
+            }
+            if c == '>' {
+                if saw_high {
+                    if validate_non_ascii_xml(r.buf()[doc_start..r.pos]) is .Some(bad_off) {
+                        let ln: u64 = start_line + count_lines(r.buf()[doc_start..doc_start + bad_off])
+                        fail XmlError { line: ln, what: "invalid UTF-8 or disallowed XML character in DOCTYPE" }
+                    }
+                }
+                r.pos += 1
+                return
+            }
+            if c == '<' {
+                fail XmlError { line: r.line, what: "unexpected '<' in DOCTYPE" }
+            }
+        } else {
+            if c == ']' {
+                in_subset = false
+                r.pos += 1
+                let _ = r.skip_ws()
+                if r.pos >= n || r.byte(r.pos) != '>' {
+                    fail XmlError { line: r.line, what: "expected '>' after DOCTYPE internal subset" }
+                }
+                if saw_high {
+                    if validate_non_ascii_xml(r.buf()[doc_start..r.pos]) is .Some(bad_off) {
+                        let ln: u64 = start_line + count_lines(r.buf()[doc_start..doc_start + bad_off])
+                        fail XmlError { line: ln, what: "invalid UTF-8 or disallowed XML character in DOCTYPE" }
+                    }
+                }
+                r.pos += 1
+                return
+            }
+            if c == '%' {
+                fail XmlError { line: r.line, what: "XML parameter entity references in DOCTYPE are not allowed" }
+            }
+            if c == '<' {
+                if r.starts_at(r.pos, "<!--") {
+                    r.skip_comment()?
+                    continue
+                }
+                if r.byte_or(r.pos + 1, 0) == '?' {
+                    r.skip_pi()?
+                    continue
+                }
+                if r.starts_at(r.pos, "<!ENTITY") && (r.pos + 8 >= n || is_ws(r.byte(r.pos + 8))) {
+                    fail XmlError { line: r.line, what: "XML entity declarations are not allowed" }
+                }
+                if r.starts_at(r.pos, "<!ELEMENT") || r.starts_at(r.pos, "<!ATTLIST") || r.starts_at(r.pos, "<!NOTATION") {
+                    r.skip_decl_markup()?
+                    continue
+                }
+                fail XmlError { line: r.line, what: "invalid markup in DOCTYPE internal subset" }
+            }
+        }
+        if c == '\n' { r.line += 1 }
+        else if c == '\r' && (r.pos + 1 >= n || r.byte(r.pos + 1) != '\n') { r.line += 1 }
+        else if c < 32 && c != '\t' {
+            fail XmlError { line: r.line, what: "disallowed control character in DOCTYPE" }
+        }
+        r.pos += 1
+    }
+    fail XmlError { line: start_line, what: "unterminated DOCTYPE declaration" }
+}
+
+/// Skips a single `<!ELEMENT ...>`, `<!ATTLIST ...>`, or `<!NOTATION ...>` inside a DOCTYPE subset.
+priv fn Reader.skip_decl_markup(mut r: Reader) fails { XmlError } {
+    let start_line: u64 = r.line
+    let n: u64 = r.len()
+    let quote: u8 = 0
+    r.pos += 2
+    while r.pos < n {
+        let c: u8 = r.byte(r.pos)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            else if c == '\n' { r.line += 1 }
+            else if c == '\r' && (r.pos + 1 >= n || r.byte(r.pos + 1) != '\n') { r.line += 1 }
+            else if c < 32 && c != '\t' {
+                fail XmlError { line: r.line, what: "disallowed control character in DOCTYPE declaration" }
+            }
+            r.pos += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            quote = c
+            r.pos += 1
+            continue
+        }
+        if c == '%' {
+            fail XmlError { line: r.line, what: "XML parameter entity references in DOCTYPE are not allowed" }
+        }
+        if c == '>' {
+            r.pos += 1
+            return
+        }
+        if c == '<' {
+            fail XmlError { line: r.line, what: "unexpected '<' in DOCTYPE declaration" }
+        }
+        if c == '\n' { r.line += 1 }
+        else if c == '\r' && (r.pos + 1 >= n || r.byte(r.pos + 1) != '\n') { r.line += 1 }
+        else if c < 32 && c != '\t' {
+            fail XmlError { line: r.line, what: "disallowed control character in DOCTYPE declaration" }
+        }
+        r.pos += 1
+    }
+    fail XmlError { line: start_line, what: "unterminated DOCTYPE declaration" }
+}
