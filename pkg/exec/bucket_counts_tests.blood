@@ -1,0 +1,126 @@
+/// Unit tests for hash-bucket counting (Pass 1) and bucket-bitset filtering (Pass 2).
+namespace exec
+
+/// Builds a 1-column text table in `cx` from `rows` (`None` = NULL) and returns `(table_id, col_id)`.
+priv fn make_text_table(mut cx: Context, rows: Vec<Option<str>>) -> (u64, u64) {
+    let n: u64 = rows.len()
+    let dict: parquet.StrTable = parquet.StrTable.new()
+    let vals: Vec<i64> = Vec.with_capacity<i64>(n)
+    let valid: Vec<u64> = Vec.filled<u64>((n + 63) / 64, 0)
+    let has_null: bool = false
+    for i in 0..n {
+        match rows[i] {
+            .Some(s) => {
+                vals.push(dict.intern(std.bytes.of_str(s)).to_i64())
+                valid[i >> 6] = valid[i >> 6] | (1u64 << (i & 63))
+            }
+            .None => {
+                vals.push(0)
+                has_null = true
+            }
+        }
+    }
+    cx.dicts.push(move dict)
+    let dict_id: u64 = cx.dicts.len() - 1
+    let col = Col { typ: .Text, vals: move vals, nulls: has_null, valid: if has_null { move valid } else { [] }, dict: dict_id }
+    let tid: u64 = cx.add(Rows { n: n, cols: [move col] }, [1])
+    (tid, 1)
+}
+
+test "count buckets matches exact per-bucket totals in private and shared modes with NULLs" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rows: Vec<Option<str>> = []
+        for i in 0u64..10_000 {
+            if i % 10 == 0 { rows.push(.None) }
+            else if i % 5 == 0 { rows.push(.Some("")) }
+            else if i % 3 == 0 { rows.push(.Some("https://example.com/hot/page/with/long/path")) }
+            else { rows.push(.Some("https://example.com/item/${i % 250}/detail")) }
+        }
+        let bits: u64 = 6
+        let shift: u64 = 64 - bits
+        let want: Vec<i64> = Vec.filled<i64>(1u64 << bits, 0)
+        for r in rows {
+            let b: u64 = match r {
+                .None => null_bucket_index(bits),
+                .Some(s) => parquet.hash_string(std.bytes.of_str(s)) >> shift,
+            }
+            want[b] = want[b] + 1
+        }
+        for shared in [false, true] {
+            let cx: Context = Context.new(4)
+            let (tid, col) = make_text_table(mut cx, rows)
+            let out: u64 = run_tables(mut cx, Pipeline {
+                source: .Table { table: tid }, steps: [],
+                finish: .CountBuckets { key: col, bits: bits, out_id: 10, shared: shared },
+            })?
+            cx.load(out)?
+            assert cx.rows(out) == (1u64 << bits)
+            let got: [i64] = cx.stored(out, 10).vals
+            for b in 0..(1u64 << bits) { assert got[b] == want[b] }
+            assert cx.bucket_bytes() == 0
+            cx.close()
+        }
+    }
+}
+
+test "u16 bucket counters never overflow past 65535 in private or shared mode" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let hot: str = "https://example.com/very-frequent-url-exceeding-u16-max"
+        let n: u64 = 75_000
+        let rows: Vec<Option<str>> = [.Some(hot.clone()) for _ in 0..n]
+        let bits: u64 = 4
+        let hot_b: u64 = parquet.hash_string(std.bytes.of_str(hot)) >> (64 - bits)
+        for shared in [false, true] {
+            let cx: Context = Context.new(1)
+            let (tid, col) = make_text_table(mut cx, rows)
+            let out: u64 = run_tables(mut cx, Pipeline {
+                source: .Table { table: tid }, steps: [],
+                finish: .CountBuckets { key: col, bits: bits, out_id: 10, shared: shared },
+            })?
+            cx.load(out)?
+            let got: [i64] = cx.stored(out, 10).vals
+            assert got[hot_b] == n.to_i64()
+            let total: i64 = 0
+            for v in got { total += v }
+            assert total == n.to_i64()
+            cx.close()
+        }
+    }
+}
+
+test "in-buckets filter keeps exact matching buckets and NULL flag and frees memory on drop" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let keep_s: str = "https://example.com/kept-bucket-target-string"
+        let drop_s: str = "https://example.com/other-bucket-target-string"
+        let bits: u64 = 16
+        let keep_b: u64 = parquet.hash_string(std.bytes.of_str(keep_s)) >> (64 - bits)
+        let drop_b: u64 = parquet.hash_string(std.bytes.of_str(drop_s)) >> (64 - bits)
+        assert keep_b != drop_b
+
+        let rows: Vec<Option<str>> = []
+        for i in 0u64..300 {
+            if i % 3 == 0 { rows.push(.None) }
+            else if i % 3 == 1 { rows.push(.Some(keep_s.clone())) }
+            else { rows.push(.Some(drop_s.clone())) }
+        }
+        for keep_null in [false, true] {
+            let cx: Context = Context.new(2)
+            let (tid, col) = make_text_table(mut cx, rows)
+            let words: Vec<u64> = Vec.filled<u64>((1u64 << bits) / 64, 0)
+            words[keep_b >> 6] = words[keep_b >> 6] | (1u64 << (keep_b & 63))
+            let bf_id: u64 = cx.add_bucket_filter(BucketFilter.new(bits, keep_null, move words))
+            assert cx.bucket_bytes() > 0
+            let pred = Ex { op: .InBuckets, typ: .Bool, args: [Ex.col(col, .Text)], v: bf_id.to_i64() }
+            let out: u64 = run_tables(mut cx, Pipeline {
+                source: .Table { table: tid },
+                steps: [.Filter { all: [move pred] }],
+                finish: .Collect { ids: [col] },
+            })?
+            cx.drop_bucket_filter(bf_id)
+            assert cx.bucket_bytes() == 0
+            cx.load(out)?
+            assert cx.rows(out) == if keep_null { 200 } else { 100 }
+            cx.close()
+        }
+    }
+}

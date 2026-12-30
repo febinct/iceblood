@@ -83,10 +83,14 @@ def http_ask(port, method, path, body=None, timeout=30, **headers):
         c.close()
 
 
-def http_rows(port, sql, **headers):
+def http_table(port, sql, **headers):
     st, _, data = http_ask(port, "POST", "/v1/query", sql, **headers)
     assert st == 200, (st, data[:400])
-    return pa.ipc.open_stream(data).read_all().to_pylist()
+    return pa.ipc.open_stream(data).read_all()
+
+
+def http_rows(port, sql, **headers):
+    return http_table(port, sql, **headers).to_pylist()
 
 
 def http_error(port, sql, **headers):
@@ -521,9 +525,85 @@ def test_pg_and_flight():
     print("ok    postgresql and flight", flush=True)
 
 
+def test_max_result_under_limit():
+    # With --max-result 1 (1,000,000 bytes) on one engine, results just under the limit must pass.
+    with Server("--queries", "1", "--trials", "0", "--max-result", "1", "--allow-writes") as srv:
+        # 8,000 rows: `id, s` is ~864 KB (< 1 MB), while `big` is ~3.23 MB (> 1 MB).
+        http_rows(
+            srv.port,
+            "CREATE TABLE small_t AS "
+            "SELECT range::INTEGER AS id, repeat('a', 400) AS big, repeat('b', 100) AS s FROM range(8000)",
+        )
+
+        # (a) ORDER BY x OFFSET n without LIMIT where rows before OFFSET exceed --max-result (~2.45 MB),
+        #     but the remaining 2,000 rows leaving the statement are ~816 KB (< 1 MB).
+        t = http_table(srv.port, "SELECT id, big FROM small_t ORDER BY id OFFSET 6000")
+        assert t.num_rows == 2000 and t.column("id")[0].as_py() == 6000 and t.column("id")[-1].as_py() == 7999, t.num_rows
+        st, err = http_error(srv.port, "SELECT id, big FROM small_t ORDER BY id OFFSET 5000")
+        assert st == 413 and err["sqlstate"] == "54000", (st, err)
+
+        # (b) Sort key not in the select list: `big` is ~3.23 MB, output `id, s` is ~864 KB (< 1 MB).
+        t = http_table(srv.port, "SELECT id, s FROM small_t ORDER BY big, id")
+        assert t.num_rows == 8000 and t.column("id")[0].as_py() == 0 and t.column("id")[-1].as_py() == 7999, t.num_rows
+        t = http_table(srv.port, "SELECT id, s FROM small_t ORDER BY big || lpad(id::VARCHAR, 6, '0')")
+        assert t.num_rows == 8000 and t.column("id")[0].as_py() == 0 and t.column("id")[-1].as_py() == 7999, t.num_rows
+
+        # (c) UNION ALL of several branches: 3 branches total ~842 KB (table scans) and ~874 KB (range).
+        union_scan = (
+            "SELECT id, s FROM small_t WHERE id < 2600 "
+            "UNION ALL SELECT id, s FROM small_t WHERE id >= 2600 AND id < 5200 "
+            "UNION ALL SELECT id, s FROM small_t WHERE id >= 5200 AND id < 7800"
+        )
+        t = http_table(srv.port, union_scan)
+        assert t.num_rows == 7800, t.num_rows
+        union_range = (
+            "SELECT range::BIGINT AS a, repeat('c', 100) AS s FROM range(2600) "
+            "UNION ALL SELECT range::BIGINT AS a, repeat('c', 100) AS s FROM range(2600) "
+            "UNION ALL SELECT range::BIGINT AS a, repeat('c', 100) AS s FROM range(2600)"
+        )
+        t = http_table(srv.port, union_range)
+        assert t.num_rows == 7800, t.num_rows
+        # Adding a fourth branch crosses 1 MB (~1.12 MB) and must fail.
+        st, err = http_error(
+            srv.port,
+            union_scan + " UNION ALL SELECT id, s FROM small_t WHERE id < 2600",
+        )
+        assert st == 413 and err["sqlstate"] == "54000", (st, err)
+
+        # (d) DISTINCT and GROUP BY whose input (~16.2 MB) is far larger than the result (~810-870 KB).
+        t = http_table(
+            srv.port,
+            "SELECT DISTINCT (range % 7500)::INTEGER AS k, repeat('d', 100) AS s FROM range(150000)",
+        )
+        assert t.num_rows == 7500, t.num_rows
+        t = http_table(
+            srv.port,
+            "SELECT (range % 7500)::INTEGER AS k, max(repeat('d', 100)) AS s, count(*) AS c FROM range(150000) GROUP BY 1",
+        )
+        assert t.num_rows == 7500, t.num_rows
+        http_rows(
+            srv.port,
+            "CREATE TABLE dup_t AS SELECT (range % 7500)::INTEGER AS k, repeat('d', 100) AS s FROM range(60000)",
+        )
+        t = http_table(srv.port, "SELECT DISTINCT k, s FROM dup_t")
+        assert t.num_rows == 7500, t.num_rows
+        t = http_table(srv.port, "SELECT k, max(s) AS s, count(*) AS c FROM dup_t GROUP BY k")
+        assert t.num_rows == 7500, t.num_rows
+
+        # (e) Same query run three times on one engine: counters start over each run (3 x 864 KB > 1 MB).
+        for _ in range(3):
+            t = http_table(srv.port, "SELECT id, s FROM small_t")
+            assert t.num_rows == 8000, t.num_rows
+        for _ in range(3):
+            t = http_table(srv.port, "SELECT id, s FROM small_t ORDER BY id")
+            assert t.num_rows == 8000, t.num_rows
+    print("ok    max-result just under limit", flush=True)
+
+
 test_cli_validation()
 test_query_timeout_and_queue()
 test_streamed_and_max_result()
+test_max_result_under_limit()
 test_mcp_task_timeout()
 test_pg_and_flight()
 print("all passed", flush=True)

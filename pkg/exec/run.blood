@@ -172,7 +172,10 @@ pub fn run(mut cx: Context, mut p: Pipeline, pool: objstore.Pool, opt: scan.Scan
     let (built, keys) = cx.split_build(p, i)?
     let (first, cut) = cx.before_join(p, i, built.len(), keys)?
     cx.keep_pieces(p, i, built, first, .None, out is .Some(_))?
-    let (made, stats) = run_stretches(mut cx, mut first, cut, pool, opt)?
+    let paused: u64 = cx.pause_result_limit()
+    let got: Result<(Vec<u64>, scan.ScanStats), Error> = try run_stretches(mut cx, mut first, cut, pool, opt)
+    cx.resume_result_limit(paused)
+    let (made, stats) = got?
     Ran { table: cx.join_pieces(p, i, built, made, .None, flags_of(pool), out)?[0], stats: stats }
 }
 
@@ -182,7 +185,9 @@ priv fn run_stretches(mut cx: Context, mut p: Pipeline, cut: Option<Cut>, pool: 
     cx.load_builds(p)?
     let (from, stop) = stretch(p)?
     let held_maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+    let paused: u64 = if from > 0 { cx.pause_result_limit() } else { 0 }
     let scanned: Result<(Vec<Worker>, scan.ScanStats), Error> = try cx.scan_words(mut p, stop, if from == 0 { cut.clone() } else { .None }, pool, opt, if from == 0 { outlet } else { .None }, mut held_maps)
+    if from > 0 { cx.resume_result_limit(paused) }
     let (ws, stats) = match move scanned {
         .Ok(pair) => pair,
         .Err(e) => {
@@ -249,6 +254,7 @@ pub fn Context.scan_words(mut cx: Context, mut p: Pipeline, stop: u64, cut: Opti
         let old: Vec<std.ReadMap> = std.mem.replace<Vec<std.ReadMap>>(mut held_maps, Vec.new_linear<std.ReadMap>())
         scan.close_maps(move old)
         cx.words = true
+        cx.reset_result_count()
         if outlet is .Some(o) { o.restart() }
         r = try cx.scan_once(mut p, stop, cut, pool, opt, outlet, mut held_maps)
         cx.words = false
@@ -260,12 +266,14 @@ pub fn Context.scan_once(mut cx: Context, mut p: Pipeline, stop: u64, cut: Optio
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     cx.begin_for(p, stop, cut, pool.halted(), outlet)?
+    cx.init_shared_buckets()
     cx.share_told()
     cx.share_values()
     let sets: DistinctSets = DistinctSets.new(cx, [0])
     let r: Result<(Vec<Worker>, scan.ScanStats), Error> = try cx.scan_into(mut p, pool, opt, outlet, sets, mut held_maps)
     sets.close()
     cx.told = []
+    if r is .Err(_) { cx.clear_shared_buckets() }
     r?
 }
 
@@ -289,6 +297,7 @@ pub fn Context.run_here(mut cx: Context, p: Pipeline, stop: u64, cut: Option<Cut
     if known { cx.words = false } else if !cx.words && met_large_key(r) {
         if p.source is .Table { table } { cx.join_pieces_up(table) }
         cx.words = true
+        cx.reset_result_count()
         if outlet is .Some(o) { o.restart() }
         r = try cx.run_once(p, stop, cut, flags, outlet)
         cx.words = false
@@ -298,12 +307,14 @@ pub fn Context.run_here(mut cx: Context, p: Pipeline, stop: u64, cut: Option<Cut
 
 pub fn Context.run_once(mut cx: Context, p: Pipeline, stop: u64, cut: Option<Cut>, flags: Flags, outlet: Option<view Outlet> = .None) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     cx.begin_for(p, stop, cut, flags.halt, outlet)?
+    cx.init_shared_buckets()
     cx.share_told()
     cx.share_values()
     let sets: DistinctSets = DistinctSets.new(cx, [0])
     let r: Result<Vec<Worker>, Error> = try cx.run_into(p, flags, sets, outlet)
     sets.close()
     cx.told = []
+    if r is .Err(_) { cx.clear_shared_buckets() }
     r?
 }
 
@@ -395,11 +406,15 @@ priv fn only_values(p: Pipeline, id: u64) -> bool {
 /// Whether `p` only groups by the text column `id` (or `CASE`/`COALESCE` of it with constants and nulls) or counts its distinct values,
 /// besides at most asking whether it is null or empty.
 priv fn only_copied(p: Pipeline, id: u64) -> bool {
-    let .Aggregate { aggs, .. } = p.finish else { return false }
+    let aggs: Vec<Agg> = match p.finish {
+        .Aggregate { aggs, .. } => aggs.clone(),
+        .CountBuckets { .. } => [],
+        _ => { return false }
+    }
     let ids: Vec<u64> = [id]
     for s in p.steps {
         let fine: bool = match s {
-            .Filter { all } => all.all(|e: Ex| -> bool { ids.all(|x: u64| -> bool { asks_presence(e, x) }) }),
+            .Filter { all } => all.all(|e: Ex| -> bool { ids.all(|x: u64| -> bool { asks_presence(e, x) || (e.op == .InBuckets && e.args.len() == 1 && copies_column(e.args[0], ids)) }) }),
             .Compute { items } => for (out_id, e) in items {
                 if ids.all(|x: u64| -> bool { asks_presence(e, x) }) { continue }
                 if copies_column(e, ids) {
@@ -499,6 +514,7 @@ priv fn only_measured(p: Pipeline, id: u64, skip_col: Option<u64> = .None) -> Op
         .Heap { ids, keys, by, first, .. } => {
             if ids.contains(id) || keys.contains(id) || by.contains(id) || (if first is .Some(k) { k.id == id } else { false }) { return .None }
         }
+        .CountBuckets { key, .. } => { if key == id { return .None } }
     }
     match asked {
         .Some(.Length) => .Some(.Chars),
@@ -818,12 +834,18 @@ priv fn run_cut(mut cx: Context, p: Pipeline, cut: Option<Cut>, flags: Flags, ou
         let (built, keys) = cx.split_build(p, i)?
         let (first, by) = cx.before_join(p, i, built.len(), keys)?
         cx.keep_pieces(p, i, built, first, cut, outlet is .Some(_))?
-        let made: Vec<u64> = run_cut(mut cx, first, by, flags)?
+        let paused: u64 = cx.pause_result_limit()
+        let got: Result<Vec<u64>, Error> = try run_cut(mut cx, first, by, flags)
+        cx.resume_result_limit(paused)
+        let made: Vec<u64> = got?
         return cx.join_pieces(p, i, built, made, cut, flags, outlet)?
     }
     cx.load_builds(p)?
     let (from, stop) = stretch(p)?
-    let ws: Vec<Worker> = cx.run_here(p, stop, if from == 0 { cut.clone() } else { .None }, flags, if from == 0 { outlet } else { .None })?
+    let paused: u64 = if from > 0 { cx.pause_result_limit() } else { 0 }
+    let got_ws: Result<Vec<Worker>, Error> = try cx.run_here(p, stop, if from == 0 { cut.clone() } else { .None }, flags, if from == 0 { outlet } else { .None })
+    if from > 0 { cx.resume_result_limit(paused) }
+    let ws: Vec<Worker> = got_ws?
     end_stretch(mut cx, p, from, move ws, cut, flags, outlet)?
 }
 
@@ -1087,7 +1109,7 @@ pub fn Context.finish(mut cx: Context, move all: Vec<Worker>, held_maps: Option<
     let was_ordered: bool = cx.progs[0].ordered is .Some(_)
     let lead: Option<(u64, SortKey)> = cx.progs[0].first.clone()
     let lined: bool = cx.progs[0].lined && cx.progs[0].sink is .Collect
-    let out: Vec<u64> = if spilled { cx.finish_disk(move ws)? } else if cx.progs[0].sink is .Group { [cx.finish_groups(move ws, held_maps)?] } else { [cx.finish_rows(move ws)] }
+    let out: Vec<u64> = if spilled { cx.finish_disk(move ws)? } else if cx.progs[0].sink is .CountBuckets { [cx.finish_buckets(move ws)] } else if cx.progs[0].sink is .Group { [cx.finish_groups(move ws, held_maps)?] } else { [cx.finish_rows(move ws)] }
     if spilled && was_ordered { cx.ordered_failed = true }
     if lead is .Some(_) { for t in out { cx.stores[cx.tables[t].store].lead = lead.clone() } }
     if lined { for t in out { cx.keep_line(t) } }

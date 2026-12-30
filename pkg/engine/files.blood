@@ -131,7 +131,7 @@ priv fn Lake.found_before(l: Lake, name: str, args: Vec<sql.Expr>, named: Vec<(s
 
 /// Opens the files that `names` have, and answers its functions. `view` is the view whose query has them, or empty.
 /// Files that `seen` lacks are looked for one table at a time.
-priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>, seen: scan.Sighted, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>, seen: scan.Sighted, mut lake: Lake, pool: objstore.Pool, mem_limit: u64 = std.u64.MAX) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let out: Vec<TableInfo> = []
     let sets: Vec<FileSet> = []
     let sources: Vec<SourceTable> = []
@@ -140,11 +140,11 @@ priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>,
         may_open(lake)?
         let from: Vec<str> = allowed_patterns(lake.lockdown, p) catch { e => fail located(text, e) }
         if is_json_file(from[0]) {
-            let _ = open_json(p, from, JsonOptions {}, pool, mut out, lake.lockdown) catch { e => fail located(text, e) }
+            let _ = open_json(p, from, JsonOptions {}, pool, mut out, lake.lockdown, true, mem_limit) catch { e => fail located(text, e) }
             continue
         }
         if is_csv_file(from[0]) {
-            open_csv(p, from, CsvOptions {}, pool, mut out, lake.lockdown) catch { e => fail located(text, e) }
+            open_csv(p, from, CsvOptions {}, pool, mut out, lake.lockdown, true, mem_limit) catch { e => fail located(text, e) }
             continue
         }
         open_set(p, from, FileOptions {}, RowsAsked { number: names.numbered, group: names.grouped, bytes: lake.reads_bytes() }, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown) catch { e => fail located(text, e) }
@@ -167,9 +167,10 @@ priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>,
         let kept: sql.Kept = if lake.kept.types.len() > 0 { kept_context_of(lake) } else { sql.Kept {} }
         if pl_vars.len() == 0 && pl_params.len() == 0 && looks_into_files(name) && lake.found_before(name, given, named, at, view, mut out) { continue }
         let before: u64 = out.len()
-        open_call(name, given, named, at, view, RowsAsked { number: names.numbered, group: names.grouped, bytes: lake.reads_bytes() }, known, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown, pl_vars, pl_params, kept) catch { e => fail located(text, e) }
+        open_call(name, given, named, at, view, RowsAsked { number: names.numbered, group: names.grouped, bytes: lake.reads_bytes() }, known, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown, pl_vars, pl_params, kept, mem_limit) catch { e => fail located(text, e) }
         if lake.twice && pl_vars.len() == 0 && pl_params.len() == 0 && looks_into_files(name) { lake.found_once.push(ReaderFound { view: view.clone(), name: name.clone(), args: given.clone(), named: named.clone(), at: at, tables: [t.clone() for t in out[before..]] }) }
     }
+    charge_pending_tables(out, 0, mem_limit)?
     lake.note_rejects(mut out)?
     if sources.len() > 0 { open_sources(sources, mut lake, pool, mut out) catch { e => fail located(text, e) } }
     out
@@ -177,7 +178,7 @@ priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>,
 
 /// The names and patterns of each table of Parquet files in `names`. Whatever is wrong with them is said later.
 priv fn all_sets(names: Names, known: Vec<exec.Ex>, ld: Lockdown) -> Vec<Vec<str>> {
-    let out: Vec<Vec<str>> = [[ld.at_home(p[0])] for p in names.paths if is_file(p) && !is_json_file(p[0])]
+    let out: Vec<Vec<str>> = [[ld.at_home(p[0])] for p in names.paths if is_file(p) && !is_json_file(p[0]) && !is_csv_file(p[0])]
     for c in names.calls {
         let .Function { name, args, at, .. } = c else { continue }
         if !(name is "read_parquet" | "parquet_scan" | "read_files" | "read_single_parquet_file") || args.len() != 1 { continue }
@@ -194,7 +195,7 @@ priv fn may_open(lake: Lake) fails { Error } {
 
 priv fn file_error(e: scan.ScanError) -> exec.Error { .Scan { error: e.clone() } }
 
-priv fn open_call(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, view: Vec<str>, asked: RowsAsked, known: Vec<exec.Ex>, seen: scan.Sighted, mentioned: Option<Vec<str>>, pool: objstore.Pool, mut sets: Vec<FileSet>, mut out: Vec<TableInfo>, ld: Lockdown, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], kept: sql.Kept = sql.Kept {})
+priv fn open_call(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, view: Vec<str>, asked: RowsAsked, known: Vec<exec.Ex>, seen: scan.Sighted, mentioned: Option<Vec<str>>, pool: objstore.Pool, mut sets: Vec<FileSet>, mut out: Vec<TableInfo>, ld: Lockdown, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], kept: sql.Kept = sql.Kept {}, mem_limit: u64 = std.u64.MAX)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let b: Binder = new_binder([], known)
@@ -202,7 +203,7 @@ priv fn open_call(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, a
     b.pl_params = pl_params.clone()
     if reader_of_one(name) is .Some(reader) {
         let path: str = single_path(mut b, name, args, at)?
-        return open_call(reader, [.Text { value: move path }], named, at, view, asked, known, seen, mentioned, pool, mut sets, mut out, ld, pl_vars, pl_params, kept)?
+        return open_call(reader, [.Text { value: move path }], named, at, view, asked, known, seen, mentioned, pool, mut sets, mut out, ld, pl_vars, pl_params, kept, mem_limit)?
     }
     if name == "glob" {
         if args.len() != 1 || named.len() > 0 { fail at_error(at, "glob takes a pattern, or a list of them") }
@@ -230,10 +231,10 @@ priv fn open_call(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, a
     if name == "read_files" && args.len() == 1 {
         let paths: Vec<str> = allowed_patterns(ld, paths_of(mut b, args[0], "a list of files", at)?)?
         let reader: str = if paths.all(is_json_file) { "read_json" } else if paths.all(is_csv_file) { "read_csv" } else { "read_parquet" }
-        return open_call(reader, args, named, at, view, asked, known, seen, mentioned, pool, mut sets, mut out, ld, pl_vars, pl_params, kept)?
+        return open_call(reader, args, named, at, view, asked, known, seen, mentioned, pool, mut sets, mut out, ld, pl_vars, pl_params, kept, mem_limit)?
     }
-    if is_csv_reader(name) { return open_csv_call(mut b, name, args, named, at, call_path(at, view), pool, mut out, ld, kept)? }
-    if is_json_reader(name) { return open_json_call(mut b, name, args, named, at, call_path(at, view), pool, mut out, ld, kept)? }
+    if is_csv_reader(name) { return open_csv_call(mut b, name, args, named, at, call_path(at, view), pool, mut out, ld, kept, mem_limit)? }
+    if is_json_reader(name) { return open_json_call(mut b, name, args, named, at, call_path(at, view), pool, mut out, ld, kept, mem_limit)? }
     if !(name == "read_parquet" || name == "parquet_scan") { fail at_error(at, "there is no table function $name") }
     if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
     let o = FileOptions {}
