@@ -992,7 +992,6 @@ priv fn sniff_xml_inner(
                 if frames.len() == 0 { continue }
                 let top_i: u64 = frames.len() - 1
                 if frames[top_i].capturing_raw { continue }
-                if top_i == 0 && (kids_stack.len() > frames[0].kids_from || attr_stack.len() > frames[0].attrs_from) { continue }
                 if !frames[top_i].has_text && !is_all_xml_ws(t) {
                     frames[top_i].has_text = true
                 }
@@ -1036,29 +1035,6 @@ priv fn sniff_xml_inner(
                                 fits[pid].saw_text = true
                                 fit_mark_varchar(mut fits[pid])
                             }
-                        } else if !has_attrs && !has_kids {
-                            if f.has_text {
-                                let tpid: u32 = paths.intern_str(0, "#text")
-                                grow_sniff_flags(
-                                    paths.entries.len(),
-                                    mut kid_gen, mut kid_cnt, mut col_seen, mut rep_seen, mut struct_seen,
-                                    mut nested_seen, mut scalar_seen, mut attr_seen, mut elem_seen, mut fits, mut other_temp,
-                                )
-                                let ti: u64 = tpid.to_u64()
-                                if !col_seen[ti] {
-                                    col_seen[ti] = true
-                                    out.column_order.push("#text")
-                                    out.col_events.push(("#text", false))
-                                }
-                                if !elem_seen[ti] {
-                                    elem_seen[ti] = true
-                                    out.elem_paths.push("#text")
-                                }
-                                let txt: [u8] = text_buf[f.text_from..text_buf.len()]
-                                if !is_null_text(txt, opt.nullstr) {
-                                    fit_take_text(mut fits[ti], txt, opt, mut other_temp[ti], mut other_temp_bytes)
-                                }
-                            }
                         } else {
                             for ai in f.attrs_from..attr_stack.len() {
                                 let a: AttrSpan = attr_stack[ai]
@@ -1095,6 +1071,29 @@ priv fn sniff_xml_inner(
                                 if kid_cnt[cid] > 1 && !rep_seen[cid] {
                                     rep_seen[cid] = true
                                     out.repeated.push(paths.entries[cid].name.clone())
+                                }
+                            }
+                            // The record's own text, beside its attributes and children if it has any.
+                            if f.has_text {
+                                let tpid: u32 = paths.intern_str(0, "#text")
+                                grow_sniff_flags(
+                                    paths.entries.len(),
+                                    mut kid_gen, mut kid_cnt, mut col_seen, mut rep_seen, mut struct_seen,
+                                    mut nested_seen, mut scalar_seen, mut attr_seen, mut elem_seen, mut fits, mut other_temp,
+                                )
+                                let ti: u64 = tpid.to_u64()
+                                if !col_seen[ti] {
+                                    col_seen[ti] = true
+                                    out.column_order.push("#text")
+                                    out.col_events.push(("#text", false))
+                                }
+                                if !elem_seen[ti] {
+                                    elem_seen[ti] = true
+                                    out.elem_paths.push("#text")
+                                }
+                                let txt: [u8] = text_buf[f.text_from..text_buf.len()]
+                                if !is_null_text(txt, opt.nullstr) {
+                                    fit_take_text(mut fits[ti], txt, opt, mut other_temp[ti], mut other_temp_bytes)
                                 }
                             }
                         }
@@ -1208,7 +1207,7 @@ priv fn sniff_xml_inner(
                         } else {
                             kid_cnt[fpid] += 1
                         }
-                        if frames.len() == 1 { text_buf.clear() }
+                        if frames.len() == 1 { text_buf.truncate(f.text_from) }
                     }
                     continue
                 }
@@ -1445,8 +1444,6 @@ priv fn unpack_xml_inner(
                 if frames.len() == 0 { continue }
                 let top_i: u64 = frames.len() - 1
                 if frames[top_i].capturing_raw || frames[top_i].skip_subtree { continue }
-                // For record root that already has children or attrs, direct text is never emitted; skip copying.
-                if top_i == 0 && (runs.len() > frames[0].runs_from || attrs.len() > frames[0].attrs_from) { continue }
                 if !frames[top_i].own_text_non_ws && !is_all_xml_ws(t) {
                     frames[top_i].own_text_non_ws = true
                 }
@@ -1511,13 +1508,13 @@ priv fn unpack_xml_inner(
                                 runs[last_ri].poisoned = true
                                 runs[last_ri].count += 1
                                 attrs.truncate(f.attrs_from)
-                                if frames.len() == 1 { text_buf.clear() }
+                                if frames.len() == 1 { text_buf.truncate(f.text_from) }
                                 continue
                             }
                             if runs[last_ri].poisoned {
                                 runs[last_ri].count += 1
                                 attrs.truncate(f.attrs_from)
-                                if frames.len() == 1 { text_buf.clear() }
+                                if frames.len() == 1 { text_buf.truncate(f.text_from) }
                                 continue
                             }
                         }
@@ -1597,8 +1594,8 @@ priv fn unpack_xml_inner(
                                 })
                             }
                         }
-                        // Direct child of record root: record root has children now so it won't emit `#text`; drop `text_buf`!
-                        if frames.len() == 1 { text_buf.clear() }
+                        // A record's text is its own, without that of its children.
+                        if frames.len() == 1 { text_buf.truncate(f.text_from) }
                     }
                     continue
                 }
@@ -1807,7 +1804,7 @@ priv fn emit_record(
 }
 
 /// Serializes `f`'s attributes, grouped child runs (with repeated / `force_list` as arrays), and
-/// (for non-record elements) `#text` into `out` in O(fields) without heap allocations.
+/// `#text` into `out` in O(fields) without heap allocations.
 priv fn emit_object(
     url: str,
     f: XmlFrame,
@@ -1911,8 +1908,8 @@ priv fn emit_object(
         })
     }
 
-    // 4. `#text` for child elements with attributes/children alongside non-whitespace text.
-    if !is_record && f.own_text_non_ws {
+    // 4. `#text` for elements with attributes/children alongside non-whitespace text.
+    if f.own_text_non_ws {
         let tpid: u32 = paths.intern_str(f.path_id, "#text")
         es.ensure(paths.entries.len(), opt.column_order.len())
         let ti: u64 = tpid.to_u64()
