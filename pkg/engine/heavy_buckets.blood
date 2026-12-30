@@ -42,8 +42,8 @@ priv const MIN_BUCKET_LOAD_RATIO: f64 = 4.0
 priv const MAX_BUCKET_ROUND1_SHARE: f64 = 0.05
 /// Maximum share of total rows allowed for Round 2 before falling back to the ordinary plan.
 priv const MAX_BUCKET_ROUND2_SHARE: f64 = 0.30
-/// Multiplier on estimated hash-table bytes vs `--memory` when gating on memory pressure (0.0 = also use when ample).
-priv const BUCKET_MEM_RATIO: f64 = 0.0
+/// Multiplier on `--memory` below which the estimated hash table fits in one pass (0.0 = also use when ample).
+priv const BUCKET_MEM_RATIO: f64 = 0.78
 
 /// Sampled statistics for the single text/binary key.
 @derive(Copy)
@@ -106,10 +106,10 @@ priv fn heavy_buckets(mut r: Runner, p: Plan, keys: Vec<exec.SortKey>, want: u64
         note_bucket_giveup(mut r, "remote object storage")
         return p.clone()
     }
-    // Skip keys known from exact metadata to have very few distinct values.
+    // Skip keys known from recorded NDV sketches to have very few distinct values.
     if key_expr.op == .Col {
         if known.lookup(key_expr.v.to_u64()) is .Some(c) {
-            if !c.assumed && c.distinct <= std.num.max(want.to_f64() * 4.0, 4_096.0) {
+            if c.counted && c.distinct <= std.num.max(want.to_f64() * 4.0, 4_096.0) {
                 note_bucket_giveup(mut r, "low metadata cardinality (${c.distinct.to_u64()})")
                 return p.clone()
             }
@@ -125,6 +125,19 @@ priv fn heavy_buckets(mut r: Runner, p: Plan, keys: Vec<exec.SortKey>, want: u64
     }
 
     let mem_limit: u64 = r.ctx.memory_limit()
+    let w_extra: u64 = std.num.min(std.u64.saturating_sub(r.ctx.worker_count(), 1), 8)
+    let worker_factor: f64 = 1.0 + 0.15 * w_extra.to_f64()
+    if BUCKET_MEM_RATIO > 0.0 {
+        if mem_limit == std.u64.MAX {
+            note_bucket_giveup(mut r, "no memory limit")
+            return p.clone()
+        }
+        // Skip sampling when even every input row as a distinct ~400-byte string would still fit in memory.
+        if est_rows * 512.0 * worker_factor < mem_limit.to_f64() * BUCKET_MEM_RATIO {
+            note_bucket_giveup(mut r, "input fits in memory limit (${est_rows.to_u64()} rows)")
+            return p.clone()
+        }
+    }
     let .Some((bits, shared)) = choose_bucket_bits(est_rows, want, r.ctx.worker_count(), mem_limit) else {
         note_bucket_giveup(mut r, "insufficient memory budget for bucket arrays")
         return p.clone()
@@ -135,7 +148,7 @@ priv fn heavy_buckets(mut r: Runner, p: Plan, keys: Vec<exec.SortKey>, want: u64
         return p.clone()
     }
     if BUCKET_MEM_RATIO > 0.0 {
-        if mem_limit == std.u64.MAX || sample.est_table_bytes < mem_limit.to_f64() * BUCKET_MEM_RATIO {
+        if sample.est_table_bytes < mem_limit.to_f64() * BUCKET_MEM_RATIO {
             note_bucket_giveup(mut r, "estimated table fits in memory (${(sample.est_table_bytes / 1_048_576.0).to_u64()} MB)")
             return p.clone()
         }
@@ -272,10 +285,11 @@ priv fn choose_bucket_bits(est_rows: f64, want: u64, workers: u64, mem_limit: u6
     target = std.num.clamp(target, 4, MAX_BUCKET_BITS)
 
     let cap: u64 = if mem_limit == std.u64.MAX { 512 << 20 } else { mem_limit / 8 }
+    let priv_cap: u64 = std.num.min(cap, 48 << 20)
     let min_priv: u64 = std.num.min(MIN_BUCKET_SHARED_BITS, target)
     let b: u64 = target
     while b >= min_priv {
-        if bucket_private_bytes(b, w) <= cap { return .Some((b, false)) }
+        if bucket_private_bytes(b, w) <= priv_cap { return .Some((b, false)) }
         if b == 0 { break }
         b -= 1
     }
@@ -368,9 +382,11 @@ priv fn sample_bucket_key(
     let row_counts: Vec<i64> = read_i64_col(r.ctx, sample_t, rows_id)
     let n_s: u64 = 0
     let singletons: u64 = 0
+    let doubletons: u64 = 0
     for v in row_counts {
         if v > 0 { n_s += v.to_u64() }
         if v == 1 { singletons += 1 }
+        if v == 2 { doubletons += 1 }
     }
     if n_s < MIN_BUCKET_SAMPLE {
         note_bucket_giveup(mut r, "too few surviving sample rows ($n_s)")
@@ -416,9 +432,12 @@ priv fn sample_bucket_key(
         return .None
     }
 
-    // Estimate hash-table memory footprint across workers from singleton share and average text length.
-    let est_ndv: f64 = std.num.max(n_dist.to_f64(), est_rows * (singletons.to_f64() / n_s.to_f64()) * 0.5)
-    let est_table_bytes: f64 = est_ndv * (avg_len + 48.0)
+    // Estimate hash-table memory footprint across workers from singleton/doubleton share and average text length.
+    let rare: u64 = std.num.max(singletons, (singletons + doubletons) / 2)
+    let est_ndv: f64 = std.num.max(n_dist.to_f64(), est_rows * (rare.to_f64() / n_s.to_f64()))
+    let w_extra: u64 = std.num.min(std.u64.saturating_sub(r.ctx.worker_count(), 1), 8)
+    let worker_factor: f64 = 1.0 + 0.15 * w_extra.to_f64()
+    let est_table_bytes: f64 = est_ndv * (avg_len + 96.0) * worker_factor
 
     .Some(BucketSample {
         n_s: n_s, n_dist: n_dist, c_max: c_max, c_nth: c_nth,

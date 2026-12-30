@@ -96,6 +96,8 @@ pub struct BucketState {
     priv counts: Vec<u16> = [],
     /// Exact overflow counts beyond `0xffff` per bucket, so counters never overflow.
     priv over: Map<u32, u64> = Map.new(),
+    /// Reusable batch hash buffer (`BATCH` entries = 16 KiB in L1) for hoisted SIMD hashing in Pass 1 and Pass 2.
+    priv hashes: Vec<u64> = [],
     /// Reusable batch bucket-index buffer (`BATCH` entries = 8 KiB in L1) decoupling hashing from counter increments.
     priv bks: Vec<u32> = [],
     /// Shared-mode direct-mapped write combiner (1024 slots = 8 KiB) to avoid atomic contention on hot buckets.
@@ -108,6 +110,7 @@ pub struct BucketState {
     priv dict_hash: Vec<u64> = [],
     /// Precomputed `(id, hash)` pairs for rows that passed `InBuckets` in the current batch (Pass 2).
     priv kept_hashes: Vec<(u64, u64)> = [],
+    priv hash_reg: u64 = std.u64.MAX,
     priv hash_from: Names = .None,
     priv hash_era: u64 = std.u64.MAX,
     priv hash_file: u64 = std.u64.MAX,
@@ -117,7 +120,7 @@ pub struct BucketState {
 }
 
 pub fn BucketState.bytes(b: BucketState) -> u64 {
-    b.counts.cap() * 2 + b.over.len() * 24 + b.bks.cap() * 4 + b.hot_b.cap() * 4 + b.hot_c.cap() * 4
+    b.counts.cap() * 2 + b.over.len() * 24 + b.hashes.cap() * 8 + b.bks.cap() * 4 + b.hot_b.cap() * 4 + b.hot_c.cap() * 4
         + b.dict_buckets.cap() * 4 + b.dict_pass.cap() + b.dict_hash.cap() * 8 + b.kept_hashes.cap() * 16
 }
 
@@ -132,6 +135,7 @@ pub fn BucketState.clear_dict(mut b: BucketState) {
 
 /// Ensures Pass 1 counters are allocated for `w` and accounts their bytes against `cx.gathered`.
 priv fn Worker.ensure_buckets(mut w: Worker, cx: Context, p: Prog) {
+    if w.bucket.hashes.len() < BATCH { w.bucket.hashes = Vec.filled<u64>(BATCH, 0) }
     if w.bucket.bks.len() < BATCH { w.bucket.bks = Vec.filled<u32>(BATCH, 0) }
     if p.bucket_shared {
         if w.bucket.hot_b.len() == 0 {
@@ -236,16 +240,16 @@ pub fn Worker.take_buckets(mut w: Worker, cx: Context, p: Prog, names: [parquet.
         .Scan(c) => {
             let t: view parquet.StrTable = names[c]
             let lasting: u64 = t.stable()
-            hash_table_buckets(t, maps, reg.vals[0..n], reg.nulls, reg.valid, lasting, shift, null_b, mut w.bucket.dict_buckets, mut w.bucket.bks.slice_mut(0, n))
+            hash_table_buckets(t, maps, reg.vals[0..n], reg.nulls, reg.valid, lasting, shift, null_b, mut w.bucket.dict_buckets, mut w.bucket.hashes.slice_mut(0, n), mut w.bucket.bks.slice_mut(0, n))
         }
         .Shared(d) => {
             let t: view parquet.StrTable = cx.dicts[d]
             let lasting: u64 = t.len()
-            hash_table_buckets(t, .None, reg.vals[0..n], reg.nulls, reg.valid, lasting, shift, null_b, mut w.bucket.dict_buckets, mut w.bucket.bks.slice_mut(0, n))
+            hash_table_buckets(t, .None, reg.vals[0..n], reg.nulls, reg.valid, lasting, shift, null_b, mut w.bucket.dict_buckets, mut w.bucket.hashes.slice_mut(0, n), mut w.bucket.bks.slice_mut(0, n))
         }
         .Own(d) => {
             let t: view parquet.StrTable = w.own[d]
-            hash_table_buckets(t, maps, reg.vals[0..n], reg.nulls, reg.valid, 0, shift, null_b, mut w.bucket.dict_buckets, mut w.bucket.bks.slice_mut(0, n))
+            hash_table_buckets(t, maps, reg.vals[0..n], reg.nulls, reg.valid, 0, shift, null_b, mut w.bucket.dict_buckets, mut w.bucket.hashes.slice_mut(0, n), mut w.bucket.bks.slice_mut(0, n))
         }
         _ => { return }
     }
@@ -262,17 +266,16 @@ pub fn Worker.take_buckets(mut w: Worker, cx: Context, p: Prog, names: [parquet.
 @overflow(wrap)
 priv fn hash_table_buckets(
     t: parquet.StrTable, maps: Option<[std.ReadMap]>, vals: [i64], nulls: bool, valid: [u64],
-    lasting: u64, shift: u64, null_b: u64, mut dict_b: Vec<u32>, mut out: [u32],
-) requires vals.len() == out.len() {
+    lasting: u64, shift: u64, null_b: u64, mut dict_b: Vec<u32>, mut hashes: [u64], mut out: [u32],
+) requires vals.len() == out.len() && vals.len() == hashes.len() {
     let n: u64 = vals.len()
     if lasting > 0 && dict_b.len() < lasting {
         dict_b.reserve(lasting - dict_b.len())
         while dict_b.len() < lasting { dict_b.push(NO_BUCKET) }
     }
     if !nulls && lasting == 0 {
-        for i in 0..n {
-            out[i] = (parquet.hash_string(t.at_mapped(maps, vals[i].to_u64())) >> shift).to_u32()
-        }
+        t.hash_ids(vals, mut hashes, maps)
+        for i in 0..n { out[i] = (hashes[i] >> shift).to_u32() }
         return
     }
     if !nulls {
@@ -427,7 +430,8 @@ pub fn Context.finish_buckets(mut cx: Context, move given: Vec<Worker>) -> u64 n
             })
             for w in active {
                 if w.bucket.over.len() > 0 {
-                    for (bk, extra) in w.bucket.over {
+                    for bk in w.bucket.over.keys() {
+                        let extra: u64 = w.bucket.over.lookup(bk) ?? 0
                         let idx: u64 = bk.to_u64()
                         if idx < size { out[idx] = out[idx] + extra.to_i64() }
                     }
@@ -460,6 +464,7 @@ pub fn Worker.eval_in_buckets(
     let from: Names = cx.progs[w.branch].meta[r].names
 
     w.bucket.kept_hashes.clear()
+    w.bucket.hash_reg = if from is .Scan(_) { r } else { std.u64.MAX }
     w.bucket.hash_from = from
     w.bucket.hash_era = w.era
     w.bucket.hash_file = b.file
@@ -471,18 +476,19 @@ pub fn Worker.eval_in_buckets(
         return
     }
 
+    if w.bucket.hashes.len() < BATCH { w.bucket.hashes = Vec.filled<u64>(BATCH, 0) }
     match from {
         .Scan(c) => {
             let t: view parquet.StrTable = names[c]
-            filter_table_buckets(t, maps, reg.vals[0..n], reg.nulls, reg.valid, reg.bad, reg.err, t.stable(), words, shift, keep_null, mut w.bucket.dict_pass, mut w.bucket.dict_hash, mut w.bucket.kept_hashes, mut d.vals.slice_mut(0, n))
+            filter_table_buckets(t, maps, reg.vals[0..n], reg.nulls, reg.valid, reg.bad, reg.err, t.stable(), words, shift, keep_null, true, mut w.bucket.dict_pass, mut w.bucket.dict_hash, mut w.bucket.hashes.slice_mut(0, n), mut w.bucket.kept_hashes, mut d.vals.slice_mut(0, n))
         }
         .Shared(k) => {
             let t: view parquet.StrTable = cx.dicts[k]
-            filter_table_buckets(t, .None, reg.vals[0..n], reg.nulls, reg.valid, reg.bad, reg.err, t.len(), words, shift, keep_null, mut w.bucket.dict_pass, mut w.bucket.dict_hash, mut w.bucket.kept_hashes, mut d.vals.slice_mut(0, n))
+            filter_table_buckets(t, .None, reg.vals[0..n], reg.nulls, reg.valid, reg.bad, reg.err, t.len(), words, shift, keep_null, false, mut w.bucket.dict_pass, mut w.bucket.dict_hash, mut w.bucket.hashes.slice_mut(0, n), mut w.bucket.kept_hashes, mut d.vals.slice_mut(0, n))
         }
         .Own(k) => {
             let t: view parquet.StrTable = w.own[k]
-            filter_table_buckets(t, maps, reg.vals[0..n], reg.nulls, reg.valid, reg.bad, reg.err, 0, words, shift, keep_null, mut w.bucket.dict_pass, mut w.bucket.dict_hash, mut w.bucket.kept_hashes, mut d.vals.slice_mut(0, n))
+            filter_table_buckets(t, maps, reg.vals[0..n], reg.nulls, reg.valid, reg.bad, reg.err, 0, words, shift, keep_null, false, mut w.bucket.dict_pass, mut w.bucket.dict_hash, mut w.bucket.hashes.slice_mut(0, n), mut w.bucket.kept_hashes, mut d.vals.slice_mut(0, n))
         }
         _ => { std.slice.fill<i64>(mut d.vals.slice_mut(0, n), 0) }
     }
@@ -492,9 +498,9 @@ pub fn Worker.eval_in_buckets(
 @overflow(wrap)
 priv fn filter_table_buckets(
     t: parquet.StrTable, maps: Option<[std.ReadMap]>, vals: [i64], nulls: bool, valid: [u64], bad: bool, err: [u64],
-    lasting: u64, words: [u64], shift: u64, keep_null: i64,
-    mut dict_pass: Vec<u8>, mut dict_hash: Vec<u64>, mut kept_hashes: Vec<(u64, u64)>, mut out: [i64],
-) {
+    lasting: u64, words: [u64], shift: u64, keep_null: i64, record_hashes: bool,
+    mut dict_pass: Vec<u8>, mut dict_hash: Vec<u64>, mut hashes: [u64], mut kept_hashes: Vec<(u64, u64)>, mut out: [i64],
+) requires vals.len() == hashes.len() && vals.len() == out.len() {
     let n: u64 = vals.len()
     if lasting > 0 && dict_pass.len() < lasting {
         let more: u64 = lasting - dict_pass.len()
@@ -506,13 +512,13 @@ priv fn filter_table_buckets(
         }
     }
     if !nulls && !bad && lasting == 0 {
+        t.hash_ids(vals, mut hashes, maps)
         for i in 0..n {
-            let id: u64 = vals[i].to_u64()
-            let h: u64 = parquet.hash_string(t.at_mapped(maps, id))
+            let h: u64 = hashes[i]
             let bk: u64 = h >> shift
             let hit: u64 = (words[bk >> 6] >> (bk & 63)) & 1
             out[i] = hit.to_i64()
-            if hit != 0 { kept_hashes.push((id, h)) }
+            if hit != 0 && record_hashes { kept_hashes.push((vals[i].to_u64(), h)) }
         }
         return
     }
@@ -531,7 +537,7 @@ priv fn filter_table_buckets(
             if st != 0 {
                 if st == 2 {
                     out[i] = 1
-                    kept_hashes.push((id, dict_hash[id]))
+                    if record_hashes { kept_hashes.push((id, dict_hash[id])) }
                 } else {
                     out[i] = 0
                 }
@@ -543,13 +549,13 @@ priv fn filter_table_buckets(
             dict_hash[id] = h
             dict_pass[id] = if hit != 0 { 2 } else { 1 }
             out[i] = hit.to_i64()
-            if hit != 0 { kept_hashes.push((id, h)) }
+            if hit != 0 && record_hashes { kept_hashes.push((id, h)) }
         } else {
             let h: u64 = parquet.hash_string(t.at_mapped(maps, id))
             let bk: u64 = h >> shift
             let hit: u64 = (words[bk >> 6] >> (bk & 63)) & 1
             out[i] = hit.to_i64()
-            if hit != 0 { kept_hashes.push((id, h)) }
+            if hit != 0 && record_hashes { kept_hashes.push((id, h)) }
         }
     }
 }
@@ -578,7 +584,10 @@ pub fn intern_with_bucket_hashes(
             }
             scan += 1
         }
-        if !found { h = parquet.hash_string(s) }
+        if !found {
+            p = klen
+            h = parquet.hash_string(s)
+        }
         out.push(into.intern_hashed(s, h, maps).to_i64())
     }
     true
