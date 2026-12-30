@@ -328,6 +328,8 @@ pub struct Worker {
     priv all_single: bool = true,
     /// Whether this bare-key part already ran its early loose-mode check.
     priv bare_checked: bool = false,
+    /// Per-worker hash-bucket counting / filtering state (Pass 1 & Pass 2).
+    priv bucket: BucketState = BucketState {},
 }
 
 /// More groups than this no longer fit the cache.
@@ -438,7 +440,7 @@ pub fn Worker.new(cx: Context, branch: u64, move from: Spare = Spare {}) -> Work
             w.states.push(State.new(p.states[s]))
             if grids && p.states[s].kind == .Count && !p.states[s].two && !p.states[s].real && p.shares(s) { w.states[s].open_grid() }
         }
-    } else {
+    } else if p.sink is .Collect | .Top {
         for r in p.outs { w.cols.push(Col.new(p.meta[r.to_u64()].typ, 0)) }
     }
     w
@@ -574,7 +576,7 @@ priv fn is_large_key(e: Error) -> bool { e is .Retry(.WideKey) }
 pub fn Worker.exec(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64, maps: Option<[std.ReadMap]> = .None, mid: Option<view MidBatch> = .None) -> u64 {
     let n: u64 = w.exec_only(cx, halt, b, names, pc, stop, rows, maps, mid)
     if stop == cx.progs[w.branch].ins.len() && n > 0 && w.error is .None {
-        w.take(cx, b, names, n)
+        w.take(cx, b, names, n, maps)
         if w.ticks.len() > 0 { w.tick(w.ticks.len() - 1, 0) }
     }
     n
@@ -1104,6 +1106,13 @@ pub fn Reg.pick(mut r: Reg, from: Reg, at: Reg, n: u64) {
 
 pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], x: Ins, n: u64, maps: Option<[std.ReadMap]> = .None) {
     if x.op is .Text(t) { return w.eval_text(cx, names, x, t, n, maps) }
+    if x.op is .InBuckets(bf_id) {
+        let at: u64 = x.dst.to_u64()
+        let d: Reg = std.mem.replace<Reg>(mut w.regs[at], Reg.empty())
+        w.eval_in_buckets(cx, b, names, x.args[0].to_u64(), bf_id, mut d, n, maps)
+        w.regs[at] = move d
+        return
+    }
     if x.op is .Recall(k) { return w.with_memo(cx, x, k, false, n) }
     if x.op is .Remember(k) { return w.with_memo(cx, x, k, true, n) }
     let at: u64 = x.dst.to_u64()
@@ -1230,6 +1239,7 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
         .Rank(k) => { d.rank(regs[a], cx.progs[w.branch].cuts[k], n) }
         .Curve { bits, hilbert } => { d.curve(regs, x.args, bits, hilbert, n) }
         .Bucket { n: count, t } => { d.bucket(regs[a], count, t, n) }
+        .InBuckets(_) => {}
         .Conv(how) => {
             d.convert(how, regs[a], n)
             // A cast to an integer promises one of 64 bits.
@@ -2420,7 +2430,10 @@ priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from
         for i in 0..n { all.push(w.regs[r].vals[i].to_u64()) }
         new.clear()
         new.reserve(n)
-        store_all(w.storing[out], mut into, names[c], all, lasting, mut new, maps)
+        let reused: bool = w.bucket.kept_hashes.len() > 0 && w.bucket.hash_reg == r && w.bucket.hash_from == from && w.bucket.hash_era == w.era
+        if !(reused && intern_with_bucket_hashes(w.storing[out], mut into, names[c], all, w.bucket.kept_hashes, mut new, maps)) {
+            store_all(w.storing[out], mut into, names[c], all, lasting, mut new, maps)
+        }
         w.own[out] = move into
         let _ = std.slice.copy_from<i64>(mut d.vals.slice_mut(0, n), new[0..n])
         w.copy_ids = move all
@@ -2468,10 +2481,11 @@ priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from
     new.clear()
     new.reserve(ids.len())
     let how: Storing = w.storing[out]
+    let reused: bool = w.bucket.kept_hashes.len() > 0 && w.bucket.hash_reg == r && w.bucket.hash_from == from && w.bucket.hash_era == w.era
     match from {
-        .Scan(c) => store_all(how, mut into, names[c], ids, lasting, mut new, maps),
-        .Shared(k) => store_all(how, mut into, cx.dicts[k], ids, lasting, mut new, maps),
-        .Own(k) => store_all(how, mut into, w.own[k], ids, lasting, mut new, maps),
+        .Scan(c) => if !(reused && intern_with_bucket_hashes(how, mut into, names[c], ids, w.bucket.kept_hashes, mut new, maps)) { store_all(how, mut into, names[c], ids, lasting, mut new, maps) },
+        .Shared(k) => if !(reused && intern_with_bucket_hashes(how, mut into, cx.dicts[k], ids, w.bucket.kept_hashes, mut new, .None)) { store_all(how, mut into, cx.dicts[k], ids, lasting, mut new, maps) },
+        .Own(k) => if !(reused && intern_with_bucket_hashes(how, mut into, w.own[k], ids, w.bucket.kept_hashes, mut new, maps)) { store_all(how, mut into, w.own[k], ids, lasting, mut new, maps) },
         .None | .Slot { .. } => into.intern_from(names[0], Vec.filled<u64>(ids.len(), 0), mut new, maps),
     }
     w.own[out] = move into
@@ -2513,7 +2527,7 @@ priv fn copy_string(mut w: Worker, cx: Context, names: [parquet.StrTable], from:
 
 // ---- The end of the pipeline ----
 
-pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], rows: u64) {
+pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], rows: u64, maps: Option<[std.ReadMap]> = .None) {
     let p: view Prog = cx.progs[w.branch]
     let n: u64 = rows
     if p.sink is .Top && p.order.len() == 0 {
@@ -2556,6 +2570,9 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
     }
     match p.sink {
         .Touch => {}
+        .CountBuckets => {
+            w.take_buckets(cx, p, names, maps, n)
+        }
         .Collect | .Top => {
             if p.keeps.len() > 0 { w.keep_parts(cx, b, names, n) }
             for k in 0..p.outs.len() {
@@ -2982,6 +2999,7 @@ priv fn Worker.run_batch(mut s: Worker, shared: Work, b: scan.Batch, names: [par
     if !done { s.next_texts(shared.cx, maps) }
     if s.ticks.len() > 0 { s.tick(0, if b.screened { 0 } else if s.passing > 0 { s.passing } else { n }) }
     s.era += 1
+    if b.screened && s.bucket.hash_file == b.file && s.bucket.hash_rank == b.unit_rank && s.bucket.hash_row == b.unit_row { s.bucket.hash_era = s.era + 1 }
     if done { for i in 0..again.len() { if again[i] { let _ = s.exec_same(shared.cx, shared.halt, b, names, i, i + 1, n, maps) } } }
     s.batch_fed = 0
     s.reported_fed = 0
@@ -3130,7 +3148,7 @@ priv fn Worker.settle_held(mut s: Worker, shared: Work, col: u64, file: u64, hom
 impl scan.Sink<Work> for Worker {
     fn outgrown(mut s: Self, shared: Work, size: u64) -> bool {
         // Strings that come back in the next row group are looked up and worked on once, so they stay while there is room.
-        if size <= std.num.max(SCANNED_TEXTS, shared.cx.disk.memory / shared.cx.workers / 16) { return false }
+        if !(shared.cx.progs[s.branch].sink is .CountBuckets && size == std.u64.MAX) && size <= std.num.max(SCANNED_TEXTS, shared.cx.disk.memory / shared.cx.workers / 16) { return false }
         if s.ready { s.renumbered(shared.cx) }
         true
     }

@@ -1,0 +1,128 @@
+/// Heavy-buckets single-key text/binary top-N `GROUP BY ... ORDER BY count(*) DESC LIMIT n` execution.
+namespace engine
+
+/// Runs `text` on `dir` with an explicit memory limit (bytes), temporary spill dir, lowered bucket row floor, and shortcut mask `off`.
+priv fn told_mem(dir: str, text: str, memory: u64, off: u64 = 0, bucket_rows: f64 = 20_000.0) -> Vec<str>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError }
+{
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(dir)
+    lake.bucket_rows = bucket_rows
+    let a: Answer = execute(text, [], mut lake, pool, Limits {
+        memory: memory, dir: "$dir/temp", scan: scan.ScanOptions { workers: 2, off: off },
+    })?
+    [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()]
+}
+
+/// Runs `text` on `dir` with `memory` limit and returns the error message.
+priv fn refused_mem(dir: str, text: str, memory: u64) -> str
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError }
+{
+    let done: Vec<str> = told_mem(dir, text, memory) catch {
+        Error.Query { what, .. } => return what.clone()
+        Error.Unsupported { what } => return what.clone()
+        Error.Overflow { what } => return what.clone()
+        Error.Value { what } => return what.clone()
+        _ => ?
+    }
+    "succeeded with ${done.len()} rows"
+}
+
+test "bucket sizing respects memory cap across 1 to 192 workers" {
+    for workers in [1u64, 4, 36, 192] {
+        for mem in [64u64 << 20, 256 << 20, 1_024 << 20, 4_096 << 20] {
+            let .Some((bits, shared)) = choose_bucket_bits(100_000_000.0, 10, workers, mem) else {
+                assert false
+                continue
+            }
+            let used: u64 = if shared { bucket_shared_bytes(bits, workers) } else { bucket_private_bytes(bits, workers) }
+            assert used <= mem / 8
+        }
+    }
+    // 192 workers under 256 MiB must switch to shared-atomic mode rather than allocating 192 * 2 MiB.
+    let .Some((_, shared_192)) = choose_bucket_bits(100_000_000.0, 10, 192, 256 << 20) else { assert false; return }
+    assert shared_192
+    // Impossibly tiny memory limit returns None.
+    assert choose_bucket_bits(10_000_000.0, 10, 4, 1024) is .None
+}
+
+test "bucket selection computes exact upper bound m and Round 2 floor" {
+    let counts: Vec<i64> = Vec.filled<i64>(16, 5)
+    counts[3] = 500
+    counts[7] = 400
+    let null_b: u64 = exec.null_bucket_index(4)
+    counts[null_b] = 600
+    let total: u64 = 0
+    for v in counts { total += v.to_u64() }
+
+    let (k1, _, m1, words1, keep_null1) = select_round1_buckets(counts, 4, 2, total)
+    assert k1 >= 2 && keep_null1
+    let max_omitted: i64 = 0
+    for b in 0u64..16 {
+        let kept: bool = ((words1[b >> 6] >> (b & 63)) & 1) != 0
+        if !kept && counts[b] > max_omitted { max_omitted = counts[b] }
+    }
+    assert m1 == max_omitted
+
+    let (k2, rows2, m2, words2, keep_null2) = select_round2_buckets(counts, 4, 400)
+    assert k2 == 3 && rows2 == 1500 && m2 == 5 && keep_null2
+    assert ((words2[3 >> 6] >> (3 & 63)) & 1) == 1
+    assert ((words2[7 >> 6] >> (7 & 63)) & 1) == 1
+    assert ((words2[null_b >> 6] >> (null_b & 63)) & 1) == 1
+}
+
+test "heavy buckets matches ordinary plan under memory limit across shapes, NULLs, BLOBs, and errors" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        // 40,000 rows: skewed long URLs (~45+ bytes), heavy NULLs, nullable column `nv`, and value `v`.
+        told_in(d, "create table t as select case when range % 40 = 0 then null when range % 10 = 0 then 'https://example.com/hot-article/category-' || ((range // 10) % 15) || '/index.html' else 'https://example.com/unique-page/id-' || (range // 2) || '/detail.html' end u, (range % 100)::int v, case when range % 3 = 0 then null else (range % 50)::int end nv from range(40000)")?
+        let off: u64 = scan.shortcut_bit("heavy-keys") ?? 0
+        let tight: u64 = 1_200_000
+
+        for q in [
+            "select u, count(*) c from t group by u order by c desc, u nulls last limit 10",
+            "select 1, u, count(*) c from t group by 1, u order by c desc, u nulls first limit 10",
+            "select u, count(*) c, sum(v), avg(v), min(v), max(v) from t group by u order by c desc, u nulls last limit 6 offset 2",
+            "select u, count(nv) c from t group by u order by c desc, u nulls last limit 8",
+            "select u, count(*) c from t group by u having count(*) > 20 and sum(v) > 500 order by c desc, u nulls last limit 8",
+            "select u::blob b, count(*) c from t group by b order by c desc, b nulls last limit 8",
+            "select u, count(*) c from (select u from t union all select u from t) group by u order by c desc, u nulls last limit 8",
+            "select u, count(*) c from t group by u order by c asc, u nulls last limit 5",
+            "select u, count(*) c from t group by u order by c desc limit 0",
+        ] {
+            assert told_mem(d, q, tight)? == told_mem(d, q, tight, off)?
+        }
+
+        // EXPLAIN reports candidate when enabled, and omits it under `--without heavy-keys`.
+        let q1: str = "select u, count(*) c from t group by u order by c desc, u nulls last limit 10"
+        let exp_on: str = std.text.join(told_in(d, "explain $q1")?, "\n")
+        let exp_off: str = std.text.join(told_in(d, "explain $q1", off)?, "\n")
+        assert exp_on.contains("heavy buckets: candidate")
+        assert !exp_off.contains("heavy buckets:")
+
+        // Under a tight memory limit EXPLAIN ANALYZE reports bucket counting used; without a limit it gives up before sampling.
+        let ana_tight: str = std.text.join(told_mem(d, "explain analyze $q1", tight)?, "\n")
+        assert ana_tight.contains("heavy buckets:") && ana_tight.contains("buckets") && ana_tight.contains("round")
+        let ana_ample: str = std.text.join(told_mem(d, "explain analyze $q1", std.u64.MAX)?, "\n")
+        assert ana_ample.contains("heavy buckets: given up (no memory limit)")
+
+        // Collated nocase keys fold to lower(u) during binding; compare lowercased key so 'A'/'a' tie choice is ignored.
+        let q_nc: str = "select lower(k), c from (select u collate nocase k, count(*) c from t group by 1 order by c desc, k nulls last limit 8) x"
+        assert told_mem(d, q_nc, tight)? == told_mem(d, q_nc, tight, off)?
+
+        // Failing casts or overflows on omitted rows must still raise their error (input_safe / prove_other_keys_safe).
+        told_in(d, "create table boom as select case when range % 20 = 0 then 'https://example.com/hot/page-' || ((range // 20) % 5) || '/index.html' else 'https://example.com/rare/page-' || range || '/index.html' end u, case when range = 39999 then 'not-an-int' else (range % 10)::text end s, case when range = 39999 then 2147483647::int else (range % 10)::int end z from range(40000)")?
+        for q_err in [
+            "select u, count(*) c, sum(z + 1) from boom group by u order by c desc limit 5",
+            "select u, count(*) c, count(s::int) from boom group by u order by c desc limit 5",
+            "select u, count(*) c, sum(x) from (select u, s::int x from boom) t group by u order by c desc limit 5",
+            "select u, count(*) c, sum(x) from (select u, s::int x from boom union all select u, s::int x from boom) t group by u order by c desc limit 5",
+        ] {
+            let msg: str = refused_mem(d, q_err, tight)?
+            assert msg.contains("can't be cast") || msg.contains("out of range") || msg.contains("verflow")
+        }
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
