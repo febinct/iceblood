@@ -377,6 +377,11 @@ COPY formats use the native callbacks above. Registered primitive settings are a
 through SQL and the client context. Overloads of the same arity retain their declared
 integer and floating-point widths.
 
+The v1 file service lets trusted readers such as `read_stat` and `zarr` open regular local
+files for reading, seek and inspect file sizes. It rejects remote URLs, special files,
+extension package paths and write requests. These calls use the operating system permissions
+of the process hosting the package. Iceblood's SQL path restrictions do not apply to them.
+
 A stable C alias can refer to an explicitly supplied package. For example, the `arrow`
 alias delegates to `nanoarrow`. This uses the already loaded dependency for the alias's
 installation and load requests without downloading anything.
@@ -589,6 +594,22 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   the namespace. Iceblood reads `_duck_schema.table_versions` in the caller's
   transaction. A staged migration is visible until rollback. The package's separate
   connection in DuckDB sees only committed versions. This support covers inspection.
+- Load `duck_schema` before `filesystem_metadata`. In a writable session database,
+  Iceblood creates the version 1 cache table and records its migration.
+  `fs_metadata_schema_version()` reads the current history. Use `catalog_name` to
+  inspect another database. Persistent folders require an existing migration.
+- With `dqtest`, use `CALL dq_init()` or a direct scan of `dq_init()` to create
+  the test and result tables and their indexes in a session database. Check the
+  returned status for DDL errors. The changes participate in the caller's transaction.
+- With `dryrun`, pass a single SELECT over explicit Parquet paths to `dryrun(sql)`.
+  Iceblood estimates compressed column and footer bytes from file metadata without
+  running the SELECT. Joins and set operations use conservative row group estimates.
+- With `table_inspector`, use `inspect_database()` or pass a persistent Iceberg
+  database name. Sizes measure live data files and separate search index parts.
+  Bloom filters embedded in data files count toward data bytes.
+- With `erpl_odata`, `odp_odata_list_subscriptions()` reads version 2 rows from
+  `erpl_web.odp_subscriptions` in a writable persistent local database. A missing
+  table returns no rows. Listing never creates or migrates subscription state.
 - With `delta_export`, run `CALL delta_export()` or
   `SELECT table_name, status FROM delta_export(tables := ['inventory.stock'])`.
   Put the DuckLake metadata tables in the default database or attach one
