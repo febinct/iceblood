@@ -58,7 +58,7 @@ iceblood's versions are releases or commits of this repository.
 | TPC-H SF100 | 600 million lineitem rows; 24.3 GB of Parquet, one file per table, written by DuckDB 2.0.1: Zstandard, 65,536 rows per row group, no page index |
 | TPC-H SF10 | 60 million lineitem rows, from the same generator |
 | ClickBench | 99,997,497 rows; ClickHouse's official 100-file Parquet set, converted once by the suite with PyArrow 26.0.0 (text as UTF-8, real dates and timestamps): 10.9 GB, Zstandard, 250,000 rows per row group, no page index |
-| Runs, first run | ClickBench: per round, each query three times, each in a new process, including opening the table. Reported: the median of the rounds' medians |
+| Runs, first run | ClickBench and TPC-H SF100: per round, each query three times, each in a new process, including opening the table. Reported: the median of the rounds' medians |
 | Runs, warm | Per round, each query once untimed and three times timed. Reported: the median of the three rounds' medians |
 | Processes, warm | One per engine and round for all queries. **`clickhouse-local` and blood_sql get a new process for each query**, which also makes the untimed run |
 | Rounds | 3, on TPC-H SF100 a fourth for the rows whose totals differed by more than 5%. Round 2 has the engine order of round 1 backwards; round 3 starts a third of the way into it |
@@ -87,7 +87,7 @@ blood_sql reads the files instead of mapping them. Mapping is its default and ta
 
 The other engines' rows of a table are from one session, in which they took turns, except ClickHouse's of ClickBench, warm: they were measured later the same day, 15:41 to 16:01 UTC; the others 06:53 to 09:37.
 
-iceblood 0.4.1 was released after those sessions. Its rows were measured afterwards, 21:10 UTC to 00:26 UTC the next day, in at least three rounds with the same procedure, and Pivot ran again beside it as a check. The rule was set before: the rows count only if Pivot's times are within 3% of the first session's by the geometric mean, 5% on TPC-H SF100, where its totals vary more; otherwise all engines are measured again. In the first run of ClickBench, Pivot without decompressed pages decides, because its times with them varied by 29% in the first session. Each report states the differences. The tables show Pivot's times from the first session.
+In the first run of TPC-H SF100, iceblood 0.4.1 took turns with the other engines. It was released after the sessions of the other tables. There its rows were measured afterwards, 21:10 UTC to 00:26 UTC the next day, in at least three rounds with the same procedure, and Pivot ran again beside it as a check. The rule was set before: the rows count only if Pivot's times are within 3% of the first session's by the geometric mean, 5% on TPC-H SF100, where its totals vary more; otherwise all engines are measured again. In the first run of ClickBench, Pivot without decompressed pages decides, because its times with them varied by 29% in the first session. Each report states the differences. The tables show Pivot's times from the first session.
 
 Lakeserve's condition cache remembers which blocks of 8,192 rows a filter matched nowhere, so that a repeated query skips them. That is part of a result, which the suite doesn't allow to be kept. ClickHouse's query condition cache does the same and is off as well.  Pivot has no such cache. DataFusion's filter pushdown and reordering are the settings of `clickbench_pushdown` in its own `benchmarks/bench.sh`, which has no such row for TPC-H.
 
