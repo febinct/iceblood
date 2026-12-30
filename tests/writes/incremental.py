@@ -527,6 +527,14 @@ def run_main_suite(round_idx, counts):
             True,
         ),
         (
+            "mv_a_sum",
+            "A",
+            "SELECT k, count(*) AS cnt, sum(x) AS sx, avg(x) AS ax FROM t1 GROUP BY k",
+            R.choice(["", mv_v3]),
+            True,
+            False,
+        ),
+        (
             "mv_a_exact",
             "A",
             "SELECT g, count(*) AS cnt, sum(x) AS sx, avg(dec) AS ad, min(dec) AS mnd, max(dec) AS mxd "
@@ -733,13 +741,19 @@ def run_main_suite(round_idx, counts):
         if step == "small_insert":
             run_ice("INSERT INTO t1 VALUES " + ", ".join(rand_t1_row(alloc_id()) for _ in range(3)), folder=sub)
         elif step == "mixed_del_ins_edge":
-            # Delete -0.0 specifically (keeping +0.0!), delete an extreme value, insert into another group!
+            # Delete -0.0 specifically (keeping +0.0!), delete a unique extreme min/max in mv_a_exact, insert into another group!
             run_ice("DELETE FROM t1 WHERE id = 1", folder=sub)
+            ext_id = alloc_id()
             run_ice(
-                f"INSERT INTO t1 VALUES ({alloc_id()}, 4, 'delta', 50, 5.00, 2.0, true, "
+                f"INSERT INTO t1 VALUES ({ext_id}, 4, 'delta', -999999, -9999.99, NULL, true, "
                 f"TIMESTAMP '2026-06-15 12:30:45', INTERVAL '24 hours', 'A', {{'a': 9, 'b': 'q'}}, [9])",
                 folder=sub,
             )
+            # Refresh mv_a_exact and mv_a_ungroup so -9999.99 / -999999 becomes the stored extreme, then delete it!
+            for vname_ext in ("mv_a_exact", "mv_a_ungroup"):
+                _, rre = run_ice(f"REFRESH MATERIALIZED VIEW {vname_ext} INCREMENTAL", folder=sub)
+                record_strategy(counts, vname_ext, rre[0][0], folder=sub)
+            run_ice(f"DELETE FROM t1 WHERE id = {ext_id}", folder=sub)
             run_ice("DELETE FROM t1 WHERE id = 4", folder=sub)  # removes NaN row in k=2!
         elif step == "update_and_merge":
             # Update key & payload in t1, and MERGE into t2!
@@ -788,7 +802,7 @@ def run_main_suite(round_idx, counts):
         elif step == "truncate_and_refill":
             # Full table wipe -> refresh -> refill -> refresh!
             run_ice("DELETE FROM t1", folder=sub)
-            for vname, _, qsql, _, _, approx in [views[0], views[2], views[4], views[12]]:
+            for vname, _, qsql, _, _, approx in [v for v in views if v[0] in ("mv_a_all", "mv_a_ungroup", "mv_b_aggs", "mv_c_filter")]:
                 _, rr = run_ice(f"REFRESH MATERIALIZED VIEW {vname}", folder=sub)
                 record_strategy(counts, vname, rr[0][0], folder=sub)
                 check_mv_matches_live(vname, qsql, folder=sub, approx_float=approx)
@@ -824,7 +838,8 @@ def run_main_suite(round_idx, counts):
     _, rr_rb = run_ice("REFRESH MATERIALIZED VIEW mv_a_exact", folder=sub)
     assert rr_rb[0][0] == "full" and "rolled back" in rr_rb[0][1], f"expected full/rolled back, got {rr_rb}"
     record_strategy(counts, "mv_a_exact", rr_rb[0][0], folder=sub)
-    check_mv_matches_live("mv_a_exact", views[1][2], folder=sub)
+    mv_a_exact_sql = next(v[2] for v in views if v[0] == "mv_a_exact")
+    check_mv_matches_live("mv_a_exact", mv_a_exact_sql, folder=sub)
 
     # Test snapshot expiry -> Class D fallback with clear reason!
     run_ice("INSERT INTO t1 VALUES " + ", ".join(rand_t1_row(alloc_id()) for _ in range(4)), folder=sub)
@@ -835,7 +850,7 @@ def run_main_suite(round_idx, counts):
     _, rr_exp = run_ice("REFRESH MATERIALIZED VIEW mv_a_exact", folder=sub)
     assert rr_exp[0][0] == "full" and "expired" in rr_exp[0][1], f"expected full/expired, got {rr_exp}"
     record_strategy(counts, "mv_a_exact", rr_exp[0][0], folder=sub)
-    check_mv_matches_live("mv_a_exact", views[1][2], folder=sub)
+    check_mv_matches_live("mv_a_exact", mv_a_exact_sql, folder=sub)
 
     # Test source column rename and type promotion (INT -> BIGINT) on a dedicated table!
     run_ice("CREATE TABLE evo (id INT, k INT, val INT)", folder=sub)

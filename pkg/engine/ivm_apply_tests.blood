@@ -113,7 +113,7 @@ priv fn assert_storage_equals_query(storage_name: str, n_vis: u64, query_text: s
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let lim = Limits { scan: scan.ScanOptions { workers: 2 } }
-    let a_live: Answer = execute(query_text, [], mut lake, pool, lim.clone())?
+    let a_live: Answer = execute(query_text, [], mut lake, pool, lim)?
     let live_rows: Vec<str> = [std.text.join([a_live.show(r, c) for c in 0..n_vis], "|") for r in 0..a_live.rows()]
     a_live.close()
     live_rows.sort()
@@ -358,5 +358,106 @@ test "Class C handles telescoping joins, self-joins, duplicates, -0.0 vs +0.0, c
         assert a_chk.show(0, 0) == "0" && a_chk.show(0, 1) == "2"
         a_chk.close()
         assert_storage_equals_query("mv_odd", 3, q_odd, mut lake, pool)?
+    }
+}
+
+test "join delta places dTi on build side and runtime filters prune untouched partner files" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        // Create a 16-file table `big` with disjoint key ranges [b*1000 .. (b+1)*1000) and a small table `dim`.
+        ivm_exec(mut lake, pool, "CREATE TABLE big (k INT, v BIGINT)")?
+        for b in 0..16i64 {
+            let lo: i64 = b * 1000
+            ivm_exec(mut lake, pool, "INSERT INTO big SELECT range::INT, range * 3 FROM range($lo, ${lo + 1000})")?
+        }
+        ivm_exec(mut lake, pool, "CREATE TABLE dim (k INT, tag VARCHAR)")?
+        ivm_exec(mut lake, pool, "INSERT INTO dim VALUES (500, 'a'), (5500, 'b')")?
+
+        let q: str = "SELECT big.k, big.v, dim.tag FROM big JOIN dim ON big.k = dim.k"
+        let (raw_s, tables, vol) = bind_raw_for_ivm(q, mut lake, pool)?
+        let cls: IvmClass = classify_ivm(raw_s, tables, vol)
+        let .RowsNoGroups(lp) = cls else { assert false; return }
+
+        let o_big_0: ledger.Open = open_target(["big"], mut lake, pool)?
+        let o_dim_0: ledger.Open = open_target(["dim"], mut lake, pool)?
+        let rec_big: RecordedSource = ivm_rec(o_big_0)
+        let rec_dim: RecordedSource = ivm_rec(o_dim_0)
+
+        // Insert 1 single row into `dim` hitting only file 12 of `big` (k = 12345).
+        ivm_exec(mut lake, pool, "INSERT INTO dim VALUES (12345, 'new')")?
+
+        let o_big_1: ledger.Open = open_target(["big"], mut lake, pool)?
+        let o_dim_1: ledger.Open = open_target(["dim"], mut lake, pool)?
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 } }
+        let .Delta(sd_big) = extract_source_delta(o_big_1, rec_big, pool, lim)? else { assert false; return }
+        let .Delta(sd_dim) = extract_source_delta(o_dim_1, rec_dim, pool, lim)? else { assert false; return }
+        assert sd_big.unchanged && !sd_dim.unchanged
+
+        // Build the delta plan directly and inspect EXPLAIN + execution reads!
+        let deltas: Vec<Option<SourceDelta>> = []
+        for t in tables {
+            if t.path == ["big"] { deltas.push(.Some(sd_big.clone())) }
+            else if t.path == ["dim"] { deltas.push(.Some(sd_dim.clone())) }
+            else { deltas.push(.None) }
+        }
+        let db: DeltaBuilder = DeltaBuilder.new(tables, deltas, lp.stmt.columns)
+        let .Some(dp) = db.linear_delta(lp.stmt.plan) else { assert false; return }
+        let out_ids: Vec<u64> = [remap_id(id, dp.map) for id in lp.stmt.output]
+        let delta_stmt = Statement {
+            plan: move dp.plan,
+            output: move out_ids,
+            columns: move db.cols,
+            ..lp.stmt.clone()
+        }
+        let opt_s: Statement = optimize(delta_stmt, lim.scan)
+        let prep = Prepared { statement: move opt_s, tables: move db.tables }
+        pool.fs_log_start()
+        let a: Answer = prep.run(pool, lim.scan)?
+        let fs_events: Vec<objstore.FsEvent> = pool.fs_log_stop()
+        assert a.rows() == 1
+        assert a.show(0, 0) == "12345" && a.show(0, 2) == "new"
+        a.close()
+        // Verify runtime filter pruning: `big` has 16 data files, and `dTi` (1 row, k=12345) should prune nearly all of them!
+        let big_files: Set<str> = Set.new()
+        for ev in fs_events {
+            if ev.path.contains("/big/data/") && ev.path.ends_with(".parquet") {
+                let _ = big_files.insert(ev.path.clone())
+            }
+        }
+        assert big_files.len() <= 2
+    }
+}
+
+test "incremental refresh respects low --memory budget with spilling" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        let tight = Limits { memory: 16 * 1024 * 1024, dir: d.clone(), scan: scan.ScanOptions { workers: 2 } }
+        let a0: Answer = execute("CREATE TABLE m (id INT, k INT, x BIGINT, s VARCHAR)", [], mut lake, pool, tight)?
+        a0.close()
+        for b in 0..4i64 {
+            let lo: i64 = b * 5000
+            let a1: Answer = execute("INSERT INTO m SELECT range::INT, (range % 500)::INT, range, 'val_' || range::VARCHAR FROM range($lo, ${lo + 5000})", [], mut lake, pool, tight)?
+            a1.close()
+        }
+        let a2: Answer = execute("CREATE MATERIALIZED VIEW mv_mem AS SELECT k, count(*) AS cnt, sum(x) AS sx, min(x) AS mn FROM m GROUP BY k", [], mut lake, pool, tight)?
+        a2.close()
+        let a3: Answer = execute("INSERT INTO m SELECT range::INT, (range % 500)::INT, range, 'new_' || range::VARCHAR FROM range(30000, 31000)", [], mut lake, pool, tight)?
+        a3.close()
+        let a4: Answer = execute("DELETE FROM m WHERE id % 40 = 0", [], mut lake, pool, tight)?
+        a4.close()
+        let a5: Answer = execute("REFRESH MATERIALIZED VIEW mv_mem INCREMENTAL", [], mut lake, pool, tight)?
+        assert a5.show(0, 0) == "incremental"
+        a5.close()
+        assert_storage_equals_query("mv_mem", 4, "SELECT k, count(*) AS cnt, sum(x) AS sx, min(x) AS mn FROM m GROUP BY k", mut lake, pool)?
     }
 }
