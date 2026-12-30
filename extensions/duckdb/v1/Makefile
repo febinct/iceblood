@@ -14,6 +14,6 @@ all:
 	dir=$$(mktemp -d "$(dir $(OUT)).duckv1.XXXXXX"); \
 	trap 'rm -f "$$dir/unsupported.inc"; rmdir "$$dir"' EXIT; \
 	python3 unsupported.py "$(DUCKDB_INCLUDE)" > "$$dir/unsupported.inc"; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -fPIC -fvisibility=hidden \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -pthread -fPIC -fvisibility=hidden \
 	    -I../../../include -I"$$dir" -I"$(DUCKDB_INCLUDE)" \
-	    bridge.c config.c replacements.c copy.c query.c prepare.c appender.c arrow.c tables.c vectors.c aggregates.c types.c $(LDFLAGS) $(SHARED) -lm -o "$(OUT)"
+	    bridge.c files.c config.c replacements.c copy.c query.c prepare.c appender.c arrow.c tables.c vectors.c aggregates.c types.c $(LDFLAGS) $(SHARED) -lm -o "$(OUT)"

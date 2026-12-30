@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "bridge.h"
 #include "copy.h"
+#include "files.h"
 #include "replacements.h"
 #include "runtime.h"
 
@@ -375,6 +376,8 @@ typedef struct {
     struct _duckdb_client_context handle;
     idx_t id;
     ib_duck_config *config;
+    ib_duck_files *files;
+    ib_duck_resource resource;
 } client_context;
 
 ib_duck_config *ib_duck_loading_config(duckdb_connection con) {
@@ -385,7 +388,7 @@ ib_duck_config *ib_duck_context_config(duckdb_client_context ctx) {
     return ctx ? ((client_context *)ctx)->config : NULL;
 }
 
-duckdb_client_context ib_duck_client_context(duckdb_connection con, ib_duck_config *config) {
+static duckdb_client_context new_context(duckdb_connection con, ib_duck_config *config, ib_duck_files *files) {
     handle *h = connection_handle(active.owner, con);
     if (con && !h) {
         ib_duck_error("invalid DuckDB connection for client context");
@@ -398,7 +401,21 @@ duckdb_client_context ib_duck_client_context(duckdb_connection con, ib_duck_conf
         ctx->id = h->connection_id;
         ctx->config = &active.owner->config;
     }
+    ctx->files = files;
+    ib_duck_track(files, &ctx->resource, ctx, -1);
     return &ctx->handle;
+}
+
+duckdb_client_context ib_duck_client_context(duckdb_connection con, ib_duck_config *config) {
+    return new_context(con, config, NULL);
+}
+
+duckdb_client_context ib_duck_table_context(ib_duck_config *config, ib_duck_files *files) {
+    return new_context(NULL, config, files);
+}
+
+ib_duck_files *ib_duck_context_files(duckdb_client_context ctx) {
+    return ((client_context *)ctx)->files;
 }
 
 static void connection_get_client_context(duckdb_connection con, duckdb_client_context *out) {
@@ -418,8 +435,8 @@ static idx_t client_context_get_connection_id(duckdb_client_context ctx) {
 }
 
 static void destroy_client_context(duckdb_client_context *ctx) {
-    if (ctx) {
-        free(*ctx);
+    if (ctx && *ctx) {
+        ib_duck_release(&((client_context *)*ctx)->resource);
         *ctx = NULL;
     }
 }
@@ -972,6 +989,7 @@ static void aggregate_function_set_destructor(duckdb_aggregate_function fn, duck
 typedef struct {
     struct _duckdb_error_data handle;
     duckdb_error_type type;
+    bool reported;
     char message[];
 } error_data;
 
@@ -980,8 +998,14 @@ duckdb_error_data ib_duck_error_data(duckdb_error_type type, const char *message
     error_data *err = allocate(sizeof(*err) + strlen(message) + 1);
     if (!err) return NULL;
     err->type = type;
+    err->reported = true;
     strcpy(err->message, message);
     return &err->handle;
+}
+
+duckdb_error_data ib_duck_empty_error(void) {
+    // A filesystem error accessor always returns an owned snapshot.
+    return allocate(sizeof(error_data) + 1);
 }
 
 static void destroy_error_data(duckdb_error_data *err) {
@@ -1000,7 +1024,7 @@ static const char *error_data_message(duckdb_error_data err) {
 }
 
 static bool error_data_has_error(duckdb_error_data err) {
-    return err != NULL;
+    return err && ((error_data *)err)->reported;
 }
 
 static duckdb_error_data valid_utf8_check(const char *str, idx_t len) {
@@ -1097,6 +1121,7 @@ static void fill_api(duckdb_ext_api_v1 *api) {
     INSTALL(register_table_function);
     ib_duck_types_api(api);
     ib_duck_config_api(api);
+    ib_duck_files_api(api);
     ib_duck_vectors_api(api);
     ib_duck_table_api(api);
     ib_duck_query_api(api);

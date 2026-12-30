@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "copy.h"
+#include "files.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,7 @@ typedef struct scan {
     duckdb_logical_type types[1024];
     idx_t count;
     payload bind, global, local;
+    ib_duck_files files;
     duckdb_data_chunk chunk;
     idx_t offset;
 } scan;
@@ -35,6 +37,7 @@ static void release_scan(void *owner) {
     replace(&s->local, NULL, NULL);
     replace(&s->global, NULL, NULL);
     replace(&s->bind, NULL, NULL);
+    ib_duck_release_files(&s->files);
     for (idx_t i = 0; i < s->count; ++i) {
         ib_duck_destroy_type(&s->types[i]);
         free((void *)s->columns[i].name);
@@ -55,7 +58,7 @@ static scan *bound(duckdb_bind_info info) {
 }
 
 static void table_function_get_client_context(duckdb_bind_info info, duckdb_client_context *out) {
-    if (info && out) *out = ib_duck_client_context(NULL, bound(info)->fn->config);
+    if (info && out) *out = ib_duck_table_context(bound(info)->fn->config, &bound(info)->files);
 }
 
 static void *bind_get_extra_info(duckdb_bind_info info) {

@@ -1553,7 +1553,13 @@ static char *sql_string(duckdb_value handle) {
     return out;
 }
 
+static duckdb_time to_time(duckdb_time_struct fields) {
+    int64_t seconds = (fields.hour * 60 + fields.min) * 60 + fields.sec;
+    return (duckdb_time){seconds * 1000000 + fields.micros};
+}
+
 void ib_duck_types_api(duckdb_ext_api_v1 *api) {
+    api->duckdb_to_time = to_time;
     api->duckdb_create_logical_type = ib_duck_type;
     api->duckdb_get_type_id = ib_duck_type_id;
     api->duckdb_geometry_type_get_crs = geometry_crs;
