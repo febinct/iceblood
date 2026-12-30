@@ -28,7 +28,7 @@ print(pa.ipc.open_stream(reply).read_all())
 
 | Client | Use |
 |---|---|
-| [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Parameters, transactions, cancellation, and parallel result streams |
+| [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Runs a local engine when `uri` is omitted, or connects to `iceblood serve`. Parameters, transactions, cancellation, and parallel result streams |
 | [Python](python.md) and [Node.js](node.md) packages | Don't connect to a server; they run the engine themselves |
 | [PostgreSQL clients](postgresql.md) | psql, psycopg, asyncpg, and other drivers, with `--pg-listen` |
 | [Arrow Flight SQL](flight.md) | Flight SQL's ADBC driver and `pyarrow.flight`, with `--flight-listen` |
@@ -38,7 +38,7 @@ print(pa.ipc.open_stream(reply).read_all())
 
 ### ADBC driver
 
-The [ADBC driver](../pkg/adbc/README.md) is a native shared library:
+The [ADBC driver](../pkg/adbc/README.md) is a native shared library. Without `uri`, it starts and owns a local `iceblood` process; with `uri`, it connects to `iceblood serve`:
 
 ```sh
 blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
@@ -49,7 +49,7 @@ pip install adbc_driver_manager pyarrow
 import adbc_driver_manager.dbapi as adbc
 import polars as pl
 
-options = {"uri": "http://localhost:8123"}
+options = {"uri": "http://localhost:8123"}  # omit uri (or pass adbc.iceblood.folder, etc.) for a local engine
 with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so", db_kwargs=options, autocommit=True) as conn:
     with conn.cursor() as cur:
         cur.execute("SELECT id, total FROM shop.orders WHERE id > ? ORDER BY id", [1])
@@ -62,7 +62,7 @@ with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so", db_kwargs=option
     frame = pl.read_database("SELECT region, sum(total) AS total FROM shop.orders GROUP BY region", conn)
 ```
 
-For a server with a token or HTTPS, add `"adbc.iceblood.token"` and, for a private CA, `"adbc.iceblood.ca_file"`. See [all options](../pkg/adbc/README.md#options).
+For a remote server with a token or HTTPS, add `"adbc.iceblood.token"` and, for a private CA, `"adbc.iceblood.ca_file"`. For a local engine, set `"adbc.iceblood.folder"`, `"adbc.iceblood.init"`, `"adbc.iceblood.read_only"`, and memory or worker limits. See [all options](../pkg/adbc/README.md#options).
 
 ### Transactions
 

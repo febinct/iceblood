@@ -230,6 +230,17 @@ body that ends early as a failure, never as a short result. `GET /v1/query/ID` t
 `state` is `running` (no stream can be read yet), `ready`, `done`, `failed` or `cancelled`. It is kept for 60 seconds after the end,
 or less on a busy server, which forgets the queries that ended longest ago once it knows 1,024.
 
+## Child server mode (`--as-child`)
+
+Bindings that manage a local engine process can start `iceblood serve --as-child` with normal engine flags (`--folder`, `--init`, `--no-init`, `--namespace`, `--workers`, `--queries`, `--total-memory`, `--cache-memory`, `--disk-cache`, `--disk-cache-size`, `--temp`, `--allow-paths`, `--allow-writes`) and speak the HTTP/1.1 protocol above over loopback:
+
+- **Token**: write a single non-empty bearer token line (`<token>\n`) to standard input (never pass it in argv or the environment). `ICEBLOOD_TOKEN` is ignored; an empty token exits with code 2.
+- **Listener**: binds `127.0.0.1:0` only. `--listen`, `--pg-listen`, `--flight-listen`, `--cert`, `--key`, `--auth-config`, `ICEBLOOD_AUTH_CONFIG`, `--oauth-*`, and `--public-url` are refused.
+- **Startup handshake**: writes exactly one JSON line to standard output and nothing else (`listening on` is suppressed):
+  - Ready: `{"port":40123,"version":"iceblood 0.4.2 (abcd1234)"}`
+  - Failure: `{"error":"..."}` followed by a non-zero exit.
+- **Lifecycle**: keep standard input open while the server is needed. When standard input reaches EOF (including if the parent dies with `SIGKILL`), the front terminates its engine subprocesses, removes its temporary directories and `/dev/shm` cache, and exits 0.
+
 ## Versions
 
 `/v1/` changes only by addition: new headers, JSON fields and types. A client ignores what it doesn't

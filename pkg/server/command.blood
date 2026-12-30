@@ -161,6 +161,7 @@ priv struct ServeOptions {
     @cli.Command(last_wins: true) pub auth_config: Option<str>,
     @cli.Command(hidden: true) pub requires_caller: bool,
     @cli.Command(hidden: true) pub enforce_access: bool,
+    @cli.Command(hidden: true) pub as_child: bool,
     @cli.Command(last_wins: true) pub temp: Option<str>,
     @cli.Command(last_wins: true, hidden: true) pub keep_disk: Option<str>,
     @cli.Command(last_wins: true) pub cert: Option<str>,
@@ -365,14 +366,83 @@ priv fn most_conns(want: u64, files: Option<u64>, engines: u64) -> u64 {
 /// The first argument of an engine, which [[launch]] starts.
 priv const ENGINE: str = "--as-engine"
 
+/// The first argument of a front started as a child process by a local driver.
+priv const CHILD: str = "--as-child"
+
 /// How an engine is told [[Config.keep_disk]].
 priv const KEEP_DISK: str = "--keep-disk"
 
+priv fn child_ready_json(port: u16, ver: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"port\":$port,\"version\":")
+    std.json.push_str(mut out, ver)
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out.view_of()).clone()
+}
+
+priv fn child_error_json(msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out.view_of()).clone()
+}
+
+priv fn parse_child_error(line: str) -> Option<str> {
+    if !line.starts_with("{") { return .None }
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(line))
+    let err: std.json.Cursor = (try cur.field("error")).ok()?
+    (try err.as_str()).ok()
+}
+
+priv fn check_child_options(o: ServeOptions) needs { std.sys.Env } fails { BadArg } {
+    for (flag, found) in [
+        ("--listen", o.listen is .Some(_)), ("--pg-listen", o.pg_listen is .Some(_)), ("--flight-listen", o.flight_listen is .Some(_)),
+        ("--cert", o.cert is .Some(_)), ("--key", o.key is .Some(_)), ("--auth-config", o.auth_config is .Some(_)),
+        ("--oauth-issuer", o.oauth_issuer is .Some(_)), ("--public-url", o.public_url is .Some(_)), ("--oauth-audience", o.oauth_audience.len() > 0),
+    ] {
+        if found { fail BadArg { msg: "$flag can't be used with --as-child" } }
+    }
+    if (std.sys.Env.var("ICEBLOOD_AUTH_CONFIG") ?? "").len() > 0 {
+        fail BadArg { msg: "ICEBLOOD_AUTH_CONFIG can't be used with --as-child" }
+    }
+}
+
+priv fn read_child_token() -> str needs { std.sys.Stdio } fails { BadArg } {
+    let heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let end: u64 = std.bytes.find_byte(heard.view_of(), 0, heard.len(), '\n')
+        if end < heard.len() {
+            let line: str = std.text.from_utf8_lossy(heard.view_range(0, end)).trim().clone()
+            if line.len() == 0 { fail BadArg { msg: "missing token on standard input" } }
+            return line
+        }
+        if heard.len() > 8192 { fail BadArg { msg: "the token on standard input is too long" } }
+        if (std.sys.Stdio.read_in(mut heard) ?? 0) == 0 {
+            let line: str = std.text.from_utf8_lossy(heard.view_of()).trim().clone()
+            if line.len() == 0 { fail BadArg { msg: "missing token on standard input" } }
+            return line
+        }
+    }
+}
+
+priv fn report_engine(announced: std.sync.Atomic<bool>, msg: str) needs { std.sys.Stdio } {
+    if announced.load(.Acquire) { complain(msg) }
+    else { std.sys.Stdio.write_out(std.bytes.of_str(child_error_json(msg))) ?? () }
+}
+
 /// Serves as an engine of the server that started it: the secret comes in on standard input, the port goes
 /// out, and the end of standard input ends it.
-priv fn run_engine(o: ServeOptions) -> u8
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory } fails { BadArg }
+priv fn run_engine(xs: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
 {
+    let announced = std.sync.Atomic.new(false)
+    let o: ServeOptions = serve_options(xs, false) catch {
+        cli.Usage { message, code, .. } => {
+            report_engine(announced, message)
+            return if code == 0 { 2 } else { code }
+        }
+    }
     let heard: std.bytes.Bytes = std.bytes.Bytes.new()
     while !std.bytes.ends_with(heard.view_of(), "\n") { if (std.sys.Stdio.read_in(mut heard) ?? 0) == 0 { return 1 } }
     let line: str = std.text.from_utf8_lossy(heard.view_of()).trim().clone()
@@ -381,10 +451,18 @@ priv fn run_engine(o: ServeOptions) -> u8
     } else {
         (line, "")
     }
-    let a: Args = configure(o, secret, true)?
+    let a: Args = configure(o, secret, true) catch {
+        BadArg { msg } => { report_engine(announced, msg); return 2 }
+    }
     if o.enforce_access || policy_raw.len() > 0 {
-        let pol: auth.AccessPolicy = auth.decode_access_wire(policy_raw) ?? fail BadArg { msg: "missing or invalid access policy for engine" }
-        if o.enforce_access && !pol.enabled { fail BadArg { msg: "engine requires an enabled access policy" } }
+        let .Some(pol) = auth.decode_access_wire(policy_raw) else {
+            report_engine(announced, "missing or invalid access policy for engine")
+            return 2
+        }
+        if o.enforce_access && !pol.enabled {
+            report_engine(announced, "engine requires an enabled access policy")
+            return 2
+        }
         a.cfg.auth.access = move pol
     }
     a.cfg.address = "127.0.0.1:0"
@@ -420,12 +498,12 @@ priv fn run_engine(o: ServeOptions) -> u8
             std.sys.Process.exit(0)
         }
         let code: u8 = try {
-            serve_as_engine(a, share_traces(out), parting)?
+            serve_as_engine(a, share_traces(out), parting, announced)?
             0
         } catch {
-            BadArg { msg } => { complain(msg); 2 }
-            ServeError.Engine { why } => { complain(why); 1 }
-            ServeError.Listen { why } => { complain("can't serve: $why"); 1 }
+            BadArg { msg } => { report_engine(announced, msg); 2 }
+            ServeError.Engine { why } => { report_engine(announced, why); 1 }
+            ServeError.Listen { why } => { report_engine(announced, "can't serve: $why"); 1 }
         }
         // The task above waits in a read that nothing can wake.
         std.sys.Process.exit(code)
@@ -435,7 +513,7 @@ priv fn run_engine(o: ServeOptions) -> u8
     0
 }
 
-priv fn serve_as_engine(a: Args, move out: Option<std.sync.Shared<otlp.Exporter>>, parting: Parting)
+priv fn serve_as_engine(a: Args, move out: Option<std.sync.Shared<otlp.Exporter>>, parting: Parting, announced: std.sync.Atomic<bool>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory } fails { BadArg, ServeError }
 {
     let slots: Vec<Slot> = open_slots(a) catch { e => {
@@ -444,7 +522,10 @@ priv fn serve_as_engine(a: Args, move out: Option<std.sync.Shared<otlp.Exporter>
     } }
     let clear: Option<tls.TlsServer> = .None
     defer { if move clear is .Some(t) { t.close() } }
-    serve(a.cfg, clear, move slots, move out, |port: u16| { std.sys.Stdio.write_out(std.bytes.of_str("$port\n")) ?? () }, .Some(parting), clear, .None, clear)?
+    serve(a.cfg, clear, move slots, move out, |port: u16| {
+        announced.store(true, .Release)
+        std.sys.Stdio.write_out(std.bytes.of_str("$port\n")) ?? ()
+    }, .Some(parting), clear, .None, clear)?
 }
 
 /// Runs `iceblood serve` with the options in `xs`. Returns the process's exit code, which it does
@@ -457,11 +538,20 @@ pub fn mcp_command(xs: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
 }
 
 priv fn start(xs: Vec<str>, stdio: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory } {
+    if xs.len() > 0 && xs[0] == ENGINE { return run_engine(xs[1..xs.len()].to_vec()) }
+    let child: bool = !stdio && xs.len() > 0 && xs[0] == CHILD
+    let parse_xs: Vec<str> = if child { xs[1..xs.len()].to_vec() } else { xs.clone() }
     try {
-        if xs.len() > 0 && xs[0] == ENGINE { return run_engine(serve_options(xs[1..xs.len()].to_vec(), false)?)? }
-        let options = serve_options(xs, stdio)?
-        let a: Args = configure(options, std.sys.Env.var("ICEBLOOD_TOKEN") ?? "")?
+        let options = serve_options(parse_xs, stdio)?
+        if !stdio && options.as_child { child = true }
+        if child { check_child_options(options)? }
+        let token: str = if child { read_child_token()? } else { std.sys.Env.var("ICEBLOOD_TOKEN") ?? "" }
+        let a: Args = configure(options, token)?
         a.cfg.stdio = stdio
+        if child {
+            a.cfg.address = "127.0.0.1:0"
+            a.cfg.child = true
+        }
         let secret: Option<tls.TlsServer> = open_tls(a, "http/1.1")?
         defer { if move secret is .Some(t) { t.close() } }
         let (pg_secret, pg_cert_hash) = open_pg_tls(a)?
@@ -470,7 +560,7 @@ priv fn start(xs: Vec<str>, stdio: bool) -> u8 needs { std.sys.Fs, std.sys.Net, 
         defer { if move flight_secret is .Some(t) { t.close() } }
         a.cfg.program = std.sys.Process.self_path() catch { _ => fail BadArg { msg: "can't find this program's own file" } }
         a.cfg.engine_args = ["serve", ENGINE]
-        a.cfg.engine_args.append_cloned(xs)
+        a.cfg.engine_args.append_cloned(parse_xs)
         if a.cfg.auth.has_auth() { a.cfg.engine_args.push("--requires-caller") }
         if a.cfg.auth.access.enabled { a.cfg.engine_args.push("--enforce-access") }
         // What depends on the machine's memory is worked out once.
@@ -505,9 +595,13 @@ priv fn start(xs: Vec<str>, stdio: bool) -> u8 needs { std.sys.Fs, std.sys.Net, 
             // One process is enough: the engines run the same program, and what it maps stays in memory for them.
             let loader: std.tasks.Task<(), std.tasks.NoError> = fork { let _ = objstore.load_program() }
             let got: Result<(), ServeError> = try serve(a.cfg, secret, Vec.new_linear<Slot>(), share_traces(out), |port: u16| {
-                std.sys.Stdio.eprintln("iceblood: listening on $scheme://$host$port")
-                if pg_addr_msg.len() > 0 { std.sys.Stdio.eprintln("iceblood: listening for PostgreSQL on $pg_addr_msg") }
-                if flight_place.len() > 0 { std.sys.Stdio.eprintln("iceblood: listening for Arrow Flight on $flight_place") }
+                if child {
+                    std.sys.Stdio.write_out(std.bytes.of_str(child_ready_json(port, version.text()))) ?? ()
+                } else {
+                    std.sys.Stdio.eprintln("iceblood: listening on $scheme://$host$port")
+                    if pg_addr_msg.len() > 0 { std.sys.Stdio.eprintln("iceblood: listening for PostgreSQL on $pg_addr_msg") }
+                    if flight_place.len() > 0 { std.sys.Stdio.eprintln("iceblood: listening for Arrow Flight on $flight_place") }
+                }
             }, .None, pg_secret, pg_cert_hash, flight_secret)
             end_traces(out)
             sender.join_ok()
@@ -518,12 +612,26 @@ priv fn start(xs: Vec<str>, stdio: bool) -> u8 needs { std.sys.Fs, std.sys.Net, 
         0
     } catch {
         cli.Usage { message, code, kind, .. } => {
-            if kind is .Help { .. } { std.sys.Stdio.eprintln(if stdio { MCP_USAGE } else { USAGE }) }
-            else { std.sys.Stdio.eprintln(message) }
-            code
+            if child {
+                std.sys.Stdio.write_out(std.bytes.of_str(child_error_json(message))) ?? ()
+                if code == 0 { 2 } else { code }
+            } else {
+                if kind is .Help { .. } { std.sys.Stdio.eprintln(if stdio { MCP_USAGE } else { USAGE }) }
+                else { std.sys.Stdio.eprintln(message) }
+                code
+            }
         }
-        BadArg { msg } => { complain(msg); 2 }
-        ServeError.Engine { why } => { complain(why); 1 }
-        ServeError.Listen { why } => { complain("can't serve: $why"); 1 }
+        BadArg { msg } => {
+            if child { std.sys.Stdio.write_out(std.bytes.of_str(child_error_json(msg))) ?? () } else { complain(msg) }
+            2
+        }
+        ServeError.Engine { why } => {
+            if child { std.sys.Stdio.write_out(std.bytes.of_str(child_error_json(why))) ?? () } else { complain(why) }
+            1
+        }
+        ServeError.Listen { why } => {
+            if child { std.sys.Stdio.write_out(std.bytes.of_str(child_error_json("can't serve: $why"))) ?? () } else { complain("can't serve: $why") }
+            1
+        }
     }
 }
