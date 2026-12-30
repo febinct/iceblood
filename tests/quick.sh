@@ -218,6 +218,7 @@ sql-compare/ordered_unions.py 1 100
 sql-compare/sides_fused.py 1 100
 sql-compare/sides.py 1 100
 sql-compare/empties.py 1 150
+sql-compare/empty_runs.py 1 100
 sql-compare/range_joins.py 1 100
 sql-compare/computed_keys.py 1 100
 sql-compare/shared_keys.py 1 80
