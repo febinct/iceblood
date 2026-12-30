@@ -190,9 +190,6 @@ priv fn create_matview_of(j: Job, c: sql.CreateMaterializedView, grace_ms: Optio
     lake.luck = luck
     let storage_cols: Vec<ledger.NewColumn> = columns_for(p.statement, origins(p), c.columns, false)?
     let view_cols: Vec<ledger.NewColumn> = columns_for(p.statement, Map.new(), c.columns, true)?
-    let extra_cols: Vec<ledger.NewColumn> = extra_storage_columns(p.statement)
-    let all_storage_cols: Vec<ledger.NewColumn> = storage_cols.clone()
-    all_storage_cols.append_cloned(extra_cols)
     // Shared volatility check (rule 6): non-provable definitions require a GRACE PERIOD.
     let q_names: Names = names_in(q_bound)
     let regclasses: Option<str> = if p.statement.regclasses.len() > 0 { .Some(p.statement.regclasses.clone()) } else { .None }
@@ -217,6 +214,9 @@ priv fn create_matview_of(j: Job, c: sql.CreateMaterializedView, grace_ms: Optio
     let own: Vec<str> = tables_through(c.query, mut lake, pool)?
     if own.contains(std.text.join(full_name(c.name, lake), ".")) { fail said("materialized view ${std.text.join(c.name, ".")} would read itself") }
     let stored_text: str = if c.columns.len() == 0 { c.text.clone() } else { "SELECT * FROM (${c.text}\n) AS v(${std.text.join(["\"${col.replace("\"", "\"\"")}\"" for col in c.columns], ", ")})" }
+    let extra_cols: Vec<ledger.NewColumn> = extra_storage_columns_for(j, c.name, stored_text, mut lake, pool)
+    let all_storage_cols: Vec<ledger.NewColumn> = storage_cols.clone()
+    all_storage_cols.append_cloned(extra_cols)
 
     // Inherit partitioning/properties from old storage table on OR REPLACE when not given anew.
     let parts: Vec<sql.PartDef> = c.parts.clone()
@@ -428,7 +428,7 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: La
     if storage.table.version < 2 { fail .Unsupported { what: "refreshing a materialized view whose storage table has format version 1" } }
     // 4. Open ALL sources ONCE (with `allow_grace = false` so nested MVs only use storage if strictly fresh).
     let vi: ViewInfo = view_at(name, v, mut lake)?
-    let (opened, deps, extra_non_det) = open_for_refresh(name, vi, j, mut lake, pool)?
+    let (raw_opened, opened, deps, extra_non_det) = open_for_refresh(name, vi, j, mut lake, pool)?
     // 5. Inspect current storage refresh-state (walking past `replace` snapshots).
     let (last_state, last_context, last_snap, _) = extract_storage_refresh(storage.table, storage_path, mut lake, pool)
     let settings: RefreshSettings = current_refresh_settings(lake)
@@ -467,7 +467,7 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: La
             storage: storage.clone(),
             storage_path: storage_path.clone(),
             view_info: vi.clone(),
-            opened: opened.clone(),
+            opened: raw_opened.clone(),
             last_state: move last_state,
             last_context: move last_context,
             last_refresh_snap: last_snap,
@@ -476,8 +476,9 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: La
             settings: move settings,
             deterministic: non_det_reason is .None,
             non_det_reason: non_det_reason.clone(),
+            force_incremental: mode == .Incremental,
         }
-        match try_incremental_refresh(j, input, mut lake, pool) {
+        match try_incremental_refresh(j, input, mut lake, pool)? {
             .Applied { rows_added, rows_removed } => return ("incremental", .None, rows_added, rows_removed),
             .Fallback { reason } => {
                 if mode == .Incremental { fail said("cannot refresh ${std.text.join(name, ".")} incrementally: $reason") }
@@ -488,7 +489,7 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: La
         fallback_reason = .Some("FULL requested")
     }
     // 8. Full refresh: overwrite storage table with rows computed from the exact `opened` sources.
-    let (added, removed) = execute_full_refresh(j, name, vi, opened, mut storage, next_state, next_context, fallback_reason, mut lake, pool)?
+    let (added, removed) = execute_full_refresh(j, name, vi, raw_opened, opened, mut storage, next_state, next_context, fallback_reason, mut lake, pool)?
     ("full", move fallback_reason, added, removed)
 }
 
@@ -508,7 +509,7 @@ priv fn populate_storage_once(
     defer { lake.mv_owner_path = move prev_owner }
     let refresh_start_ms: i64 = objstore.wall_ms().to_i64()
     let vi: ViewInfo = view_at(mv_name, synthetic_v, mut lake)?
-    let (opened, deps, _) = open_for_refresh(mv_name, vi, j, mut lake, pool)?
+    let (raw_opened, opened, deps, _) = open_for_refresh(mv_name, vi, j, mut lake, pool)?
     let next_state = RefreshState {
         refresh_start_timestamp_ms: refresh_start_ms,
         view_uuid: synthetic_v.uuid.clone(),
@@ -520,19 +521,20 @@ priv fn populate_storage_once(
         storage_schema_id: .Some(storage.table.schema_id),
         settings: current_refresh_settings(lake),
     }
-    execute_full_refresh(j, mv_name, vi, opened, mut storage, next_state, next_context, fallback_reason, mut lake, pool)?
+    execute_full_refresh(j, mv_name, vi, raw_opened, opened, mut storage, next_state, next_context, fallback_reason, mut lake, pool)?
 }
 
 /// Opens all sources of materialized view `mv_name` ONCE for a refresh:
 /// - Records `DepGraph` BEFORE resolving nested MVs (so nested MVs are recorded as `view` + their tables, never their storage tables).
-/// - Then resolves nested MVs with `allow_grace = false` so strictly fresh nested MVs may serve from storage.
+/// - Returns both `raw_opened` (before nested-MV storage substitution, used by incremental refresh and IVM full refresh)
+///   and `opened` (after strict nested-MV substitution with `allow_grace = false`).
 priv fn open_for_refresh(
     mv_name: Vec<str>,
     vi: ViewInfo,
     j: Job,
     mut lake: Lake,
     pool: objstore.Pool,
-) -> (Vec<TableInfo>, DepGraph, Option<str>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+) -> (Vec<TableInfo>, Vec<TableInfo>, DepGraph, Option<str>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let q: sql.Query = sql.Query { zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone(), ..vi.query.clone() }
     let wrapper = TableInfo {
         path: mv_name.clone(),
@@ -546,6 +548,7 @@ priv fn open_for_refresh(
     let extra_non_det: Option<str> = if deps.non_det is .None && deps.unprovable is .None && deps.maybe_user {
         if probe_uses_caller(vi, tables, lake) { .Some("query depends on current_user") } else { .None }
     } else { .None }
+    let raw_opened: Vec<TableInfo> = tables.clone()
     // Resolve nested MVs STRICTLY (`allow_grace = false`), starting from `wrapper`'s direct children.
     let inner_names: Names = names_in(q)
     let qualified_outer = Names { paths: [], calls: [], numbered: false }
@@ -556,7 +559,7 @@ priv fn open_for_refresh(
         if !qualified_outer.paths.contains(full) { qualified_outer.paths.push(move full) }
     }
     let _ = resolve_matviews(qualified_outer, mut tables, storage_map, mut lake, pool, false)
-    (move tables, move deps, move extra_non_det)
+    (move raw_opened, move tables, move deps, move extra_non_det)
 }
 
 /// Counts live rows currently in `storage` (for `rows_removed` of full refresh).
@@ -572,7 +575,7 @@ priv fn count_storage_rows(j: Job, storage: ledger.Open, mut lake: Lake, pool: o
     // With position or equality deletes, run `SELECT count(*)` over the pinned storage snapshot.
     let _ = snap
     let dummy: Vec<str> = ["\0mv_old"]
-    let q: sql.Query = sql.select_from([named_item(.Call { call: sql.Call { name: "count", args: [sql.every_column()], at: 0 } }, "n")], [sql.TableRef.Table { path: dummy.clone(), alias: "", columns: [], at: 0 }], [])
+    let q: sql.Query = sql.select_from([named_item(.Call { call: sql.Call { name: "count", args: [], at: 0, star: true } }, "n")], [sql.TableRef.Table { path: dummy.clone(), alias: "", columns: [], at: 0 }], [])
     let ts: Vec<TableInfo> = [TableInfo { path: move dummy, table: storage.table.clone(), origin: .Builtin }]
     let s: Statement = optimize(bind_with_tables(q, mut ts, [], [], lake.now(), exec.Luck.seeded(0), false, lake.caller, [], [], .None, lake.pg_wire) catch { e => fail located(j.text, e) }, j.limits.scan)
     let p = Prepared { statement: move s, tables: move ts }
@@ -584,10 +587,13 @@ priv fn count_storage_rows(j: Job, storage: ledger.Open, mut lake: Lake, pool: o
 
 /// Runs a full streaming refresh over the ALREADY-OPENED `opened` sources and commits one `overwrite`
 /// snapshot to `storage` (always committing even when 0 rows before and 0 rows after).
+/// For Class A/B views whose storage table carries hidden IVM state columns, populates visible + hidden
+/// columns together and orders rows by group keys so subsequent incremental refreshes prune storage files.
 priv fn execute_full_refresh(
     j: Job,
     mv_name: Vec<str>,
     vi: ViewInfo,
+    raw_opened: Vec<TableInfo>,
     opened: Vec<TableInfo>,
     mut storage: ledger.Open,
     next_state: RefreshState,
@@ -597,35 +603,41 @@ priv fn execute_full_refresh(
     pool: objstore.Pool,
 ) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let old_rows: u64 = count_storage_rows(j, storage, mut lake, pool)?
-    // Prepare the filling query bound directly against `opened` (NEVER re-opening sources!).
-    let target_cols: Vec<str> = if vi.matview is .Some(mv) && mv.schema_columns.len() > 0 && mv.schema_columns.len() < storage.table.fields.filter(|x: tabular.Field| -> bool { !x.inside }).len() {
-        mv.schema_columns.clone()
+    let fields: Vec<tabular.Field> = []
+    let p: Prepared = if try_build_ivm_full_stmt(j, mv_name, raw_opened, storage, lake) is .Some((ivm_s, ivm_tables)) {
+        fields = columns_in(storage)
+        Prepared { statement: Statement { by_number: .Some([]), ..optimize(ivm_s, j.limits.scan) }, tables: move ivm_tables }
     } else {
-        []
+        // Prepare the filling query bound directly against `opened` (NEVER re-opening sources!).
+        let target_cols: Vec<str> = if vi.matview is .Some(mv) && mv.schema_columns.len() > 0 && mv.schema_columns.len() < storage.table.fields.filter(|x: tabular.Field| -> bool { !x.inside }).len() {
+            mv.schema_columns.clone()
+        } else {
+            []
+        }
+        let f: Filling = filling(storage, target_cols, false, mut lake, pool)?
+        fields = f.fields.clone()
+        let outer_q: sql.Query = whole_of(mv_name)
+        let q: sql.Query = with_defaults(outer_q, f) catch { e => fail located(j.text, e) }
+        q = into_columns(with_columns(q, f), f)
+        q.zone = j.zone.clone()
+        q.arrows = j.arrows
+        q.collation = j.collation.clone()
+        let tables: Vec<TableInfo> = opened.clone()
+        let names: Names = names_in(vi.query)
+        let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, j.text, [], mut lake, pool, j.limits.scan)?
+        let need_reg: bool = query_uses_regclass(q, tables, [], lake) || regclass_in_filling(f)
+        let regclasses: Option<str> = maybe_regclasses(need_reg, mut lake, pool)?
+        let now: i64 = lake.now()
+        if has_pending(tables) {
+            let probe: Statement = bind_into(q, tables, [], f, Returned { items: [], table: "", schema: [] }, now, exec.Luck.seeded(0), pivots, lake.caller, [], [], regclasses, lake.pg_wire) catch { e => fail located(j.text, e) }
+            let opt_probe: Statement = optimize(probe)
+            let _ = resolve_pending(opt_probe, mut tables, mut lake, pool, j.limits)?
+        }
+        let s: Statement = bind_into(q, tables, [], f, Returned { items: [], table: "", schema: [] }, now, lake.lucky(), pivots, lake.caller, [], [], regclasses, lake.pg_wire) catch { e => fail located(j.text, e) }
+        lake.sow(s)
+        s.numbers = lake.numbering()
+        Prepared { statement: Statement { by_number: .Some([]), ..optimize(s, j.limits.scan) }, tables: move tables }
     }
-    let f: Filling = filling(storage, target_cols, false, mut lake, pool)?
-    let fields: Vec<tabular.Field> = f.fields.clone()
-    let outer_q: sql.Query = whole_of(mv_name)
-    let q: sql.Query = with_defaults(outer_q, f) catch { e => fail located(j.text, e) }
-    q = into_columns(with_columns(q, f), f)
-    q.zone = j.zone.clone()
-    q.arrows = j.arrows
-    q.collation = j.collation.clone()
-    let tables: Vec<TableInfo> = opened.clone()
-    let names: Names = names_in(vi.query)
-    let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, j.text, [], mut lake, pool, j.limits.scan)?
-    let need_reg: bool = query_uses_regclass(q, tables, [], lake) || regclass_in_filling(f)
-    let regclasses: Option<str> = maybe_regclasses(need_reg, mut lake, pool)?
-    let now: i64 = lake.now()
-    if has_pending(tables) {
-        let probe: Statement = bind_into(q, tables, [], f, Returned { items: [], table: "", schema: [] }, now, exec.Luck.seeded(0), pivots, lake.caller, [], [], regclasses, lake.pg_wire) catch { e => fail located(j.text, e) }
-        let opt_probe: Statement = optimize(probe)
-        let _ = resolve_pending(opt_probe, mut tables, mut lake, pool, j.limits)?
-    }
-    let s: Statement = bind_into(q, tables, [], f, Returned { items: [], table: "", schema: [] }, now, lake.lucky(), pivots, lake.caller, [], [], regclasses, lake.pg_wire) catch { e => fail located(j.text, e) }
-    lake.sow(s)
-    s.numbers = lake.numbering()
-    let p = Prepared { statement: Statement { by_number: .Some([]), ..optimize(s, j.limits.scan) }, tables: move tables }
     lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(j.text, e) }
 
     // Stream rows to new Parquet files under `--memory`.

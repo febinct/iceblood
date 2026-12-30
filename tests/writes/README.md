@@ -9,6 +9,7 @@
   are left over. `--v2` leaves out version 3, for catalogs that can't take it.
 - `views_random.py ICEBLOOD SEED STEPS`: random `CREATE OR REPLACE VIEW`, views over views, comments on views and their columns, tables replaced
   under them and `DROP SCHEMA .. CASCADE`, in the REST catalog that `ICEBERG_CATALOG_URI` names, against DuckDB.
+- `incremental.py ICEBLOOD [SEED [ROUNDS]]`: random Iceberg materialized views of every incremental class (A merge, B recompute, C rows, D full) over v2 CoW, v2 MoR with equality deletes, and v3 tables with edge values (NULLs, duplicates, NaN, -0.0, infinities, decimals, collations, intervals, timestamps, nested types), multi-refresh chains, compaction, partition evolution, rollback, expiry, renames, type promotion, `REFRESH ... INCREMENTAL`, killed refreshes, and concurrent refreshes + writer, compared with the live query (names, `typeof()`, exact multiset) and DuckDB 2.0.1.
 - `ddl_random.py ICEBLOOD SEED STEPS [--catalog]`: random `CREATE TABLE AS`, `CREATE OR REPLACE`, `ALTER`, `DROP` and
   changes of rows, compared with DuckDB after every statement, and read by PyIceberg and DuckDB's Iceberg extension at
   the end. With `--catalog` the catalog needs a namespace `default`.

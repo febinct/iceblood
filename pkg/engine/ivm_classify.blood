@@ -164,7 +164,9 @@ pub fn classify_ivm(raw: Statement, tables: Vec<TableInfo>, volatile: bool) -> I
     }
 
     // Validate all scans (Iceberg tables only, no virtual/metadata columns) and determinism of all expressions.
-    if check_scans_and_determinism(body, tables) is .Some(why) {
+    let used_in_exprs: Set<u64> = Set.new()
+    collect_value_uses(body, out_ids, mut used_in_exprs)
+    if check_scans_and_determinism(body, tables, used_in_exprs) is .Some(why) {
         return .FullRefresh { reason: why }
     }
 
@@ -261,8 +263,74 @@ priv fn strip_top_order(move p: Plan, move out: Vec<u64>) -> Result<(Plan, Vec<u
     }
 }
 
+/// Collects column IDs referenced by outputs, filters, projections, join conditions, aggregates,
+/// unnest, or window arguments/partitions (excluding internal `in_place` window-order-only references).
+priv fn collect_value_uses(p: Plan, out_ids: Vec<u64>, mut used: Set<u64>) {
+    for id in out_ids { let _ = used.insert(id) }
+    collect_plan_uses(p, mut used)
+}
+
+priv fn collect_plan_uses(p: Plan, mut used: Set<u64>) {
+    match p {
+        .Scan { filter, .. } => {
+            for e in filter { for c in e.column_list() { let _ = used.insert(c) } }
+        }
+        .Filter { input, all } => {
+            for e in all { for c in e.column_list() { let _ = used.insert(c) } }
+            collect_plan_uses(input, mut used)
+        }
+        .Project { input, items } => {
+            for (id, e) in items {
+                // Only count as used if it's not an unused passthrough or if the projected id is itself used.
+                if used.contains(id) || !(e.op == .Col && e.v.to_u64() == id) {
+                    for c in e.column_list() { let _ = used.insert(c) }
+                }
+            }
+            collect_plan_uses(input, mut used)
+        }
+        .Join { left, right, join } => {
+            for e in join.on { for c in e.column_list() { let _ = used.insert(c) } }
+            collect_plan_uses(left, mut used)
+            collect_plan_uses(right, mut used)
+        }
+        .Aggregate { input, agg } => {
+            for (_, e) in agg.keys { for c in e.column_list() { let _ = used.insert(c) } }
+            for a in agg.aggs {
+                for e in a.arg { for c in e.column_list() { let _ = used.insert(c) } }
+                for e in a.filter { for c in e.column_list() { let _ = used.insert(c) } }
+            }
+            collect_plan_uses(input, mut used)
+        }
+        .Window { input, calls } => {
+            for c in calls {
+                for a in c.args { let _ = used.insert(a) }
+                for part in c.partition { let _ = used.insert(part) }
+                for k in c.keep { let _ = used.insert(k) }
+            }
+            collect_plan_uses(input, mut used)
+        }
+        .Unnest { input, lists, .. } => {
+            for e in lists { for c in e.column_list() { let _ = used.insert(c) } }
+            collect_plan_uses(input, mut used)
+        }
+        .Set { left, right, ids, left_ids, right_ids, .. } => {
+            for i in 0..ids.len() {
+                if used.contains(ids[i]) {
+                    let _ = used.insert(left_ids[i])
+                    let _ = used.insert(right_ids[i])
+                }
+            }
+            collect_plan_uses(left, mut used)
+            collect_plan_uses(right, mut used)
+        }
+        _ => {
+            for child in p.inputs() { collect_plan_uses(child, mut used) }
+        }
+    }
+}
+
 /// Validates every scan and expression in `p` for Iceberg eligibility and determinism.
-priv fn check_scans_and_determinism(p: Plan, tables: Vec<TableInfo>) -> Option<str> {
+priv fn check_scans_and_determinism(p: Plan, tables: Vec<TableInfo>, used: Set<u64>) -> Option<str> {
     match p {
         .One => .None,
         .Rows { rows, .. } => {
@@ -277,19 +345,24 @@ priv fn check_scans_and_determinism(p: Plan, tables: Vec<TableInfo>) -> Option<s
         .Recurse { .. } => .Some("recursive CTE"),
         .Cut { .. } => .Some("query has LIMIT or OFFSET"),
         .Region { .. } => .Some("unexpected optimized region"),
-        .Scan { table, fields, filter, extra, .. } => {
+        .Scan { table, ids, fields, filter, extra } => {
             if table >= tables.len() { return .Some("unknown table") }
             let t: view TableInfo = tables[table]
             if !is_ivm_iceberg_table(t) {
                 return .Some("${plain_name(t.path)} is not an Iceberg table")
             }
-            for f in fields {
-                if f == PLACE || f >= t.table.fields.len() || t.table.fields[f].id < 0 || t.table.fields[f].inside {
+            for i in 0..fields.len() {
+                if i < ids.len() && !used.contains(ids[i]) { continue }
+                let f: u64 = fields[i]
+                if f == PLACE { continue }
+                if f >= t.table.fields.len() || t.table.fields[f].id < 0 {
                     return .Some("query reads virtual columns")
                 }
             }
-            for (_, f) in extra {
-                if f == PLACE || f >= t.table.fields.len() || t.table.fields[f].id < 0 || t.table.fields[f].inside {
+            for (cid, f) in extra {
+                if !used.contains(cid) { continue }
+                if f == PLACE { continue }
+                if f >= t.table.fields.len() || t.table.fields[f].id < 0 {
                     return .Some("query reads virtual columns")
                 }
             }
@@ -298,16 +371,16 @@ priv fn check_scans_and_determinism(p: Plan, tables: Vec<TableInfo>) -> Option<s
         }
         .Filter { input, all } => {
             for e in all { if !is_deterministic_ex(e) { return .Some("non-deterministic filter") } }
-            check_scans_and_determinism(input, tables)
+            check_scans_and_determinism(input, tables, used)
         }
         .Project { input, items } => {
             for (_, e) in items { if !is_deterministic_ex(e) { return .Some("non-deterministic expression") } }
-            check_scans_and_determinism(input, tables)
+            check_scans_and_determinism(input, tables, used)
         }
         .Join { left, right, join } => {
             for e in join.on { if !is_deterministic_ex(e) { return .Some("non-deterministic join condition") } }
-            if check_scans_and_determinism(left, tables) is .Some(w) { return .Some(w) }
-            check_scans_and_determinism(right, tables)
+            if check_scans_and_determinism(left, tables, used) is .Some(w) { return .Some(w) }
+            check_scans_and_determinism(right, tables, used)
         }
         .Aggregate { input, agg } => {
             for (_, e) in agg.keys { if !is_deterministic_ex(e) { return .Some("non-deterministic GROUP BY expression") } }
@@ -315,20 +388,20 @@ priv fn check_scans_and_determinism(p: Plan, tables: Vec<TableInfo>) -> Option<s
                 for e in a.arg { if !is_deterministic_ex(e) { return .Some("non-deterministic aggregate argument") } }
                 for e in a.filter { if !is_deterministic_ex(e) { return .Some("non-deterministic aggregate FILTER") } }
             }
-            check_scans_and_determinism(input, tables)
+            check_scans_and_determinism(input, tables, used)
         }
-        .Window { input, .. } => check_scans_and_determinism(input, tables),
+        .Window { input, .. } => check_scans_and_determinism(input, tables, used),
         .Sort { input, limit, offset, .. } => {
             if limit is .Some(_) || offset > 0 { return .Some("query has LIMIT or OFFSET") }
-            check_scans_and_determinism(input, tables)
+            check_scans_and_determinism(input, tables, used)
         }
         .Unnest { input, lists, .. } => {
             for e in lists { if !is_deterministic_ex(e) { return .Some("non-deterministic UNNEST expression") } }
-            check_scans_and_determinism(input, tables)
+            check_scans_and_determinism(input, tables, used)
         }
         .Set { left, right, .. } => {
-            if check_scans_and_determinism(left, tables) is .Some(w) { return .Some(w) }
-            check_scans_and_determinism(right, tables)
+            if check_scans_and_determinism(left, tables, used) is .Some(w) { return .Some(w) }
+            check_scans_and_determinism(right, tables, used)
         }
         .Shared { .. } => .Some("unresolved CTE"),
     }
@@ -400,12 +473,15 @@ pub fn check_linear(p: Plan, tables: Vec<TableInfo>) -> Result<(), str> {
 // ---- Class A: MERGE GROUPS ----
 
 priv fn try_classify_merge(stmt: Statement, tables: Vec<TableInfo>) -> Option<MergePlan> {
-    let (agg_plan, top_items): (Plan, Vec<(u64, exec.Ex)>) = match stmt.plan {
-        .Project { input, items } if input is .Aggregate { .. } => (input.clone(), items.clone()),
-        .Aggregate { .. } => (stmt.plan.clone(), []),
-        _ => return .None,
+    // Peel one or more consecutive `Project` nodes above `Plan.Aggregate`, composing them into `top_items`.
+    let cur: Plan = stmt.plan.clone()
+    let layers: Vec<Vec<(u64, exec.Ex)>> = []
+    while cur is .Project { input, items } {
+        layers.push(items.clone())
+        cur = input.clone()
     }
-    let .Aggregate { input: base, agg } = agg_plan else { return .None }
+    let .Aggregate { input: base, agg } = cur else { return .None }
+    let top_items: Vec<(u64, exec.Ex)> = compose_project_layers(layers, stmt.output, stmt.columns)
     if agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() == 0 { return .None }
     if check_linear(base, tables) is .Err(_) { return .None }
 
@@ -471,7 +547,7 @@ priv fn try_classify_merge(stmt: Statement, tables: Vec<TableInfo>) -> Option<Me
                 hidden.push(HiddenCol { name: "${prefix}cnt_$i", typ: .Int, role: .AggCount(i) })
                 spec.count_col = .Some(cidx)
                 let sum_typ: exec.Type = sum_storage_type(mk, arg_typ, out_typ)
-                if direct_of.lookup(a.id) is .Some(vis_i) && stmt.types[vis_i] == sum_typ {
+                if direct_of.lookup(a.id) is .Some(vis_i) && stmt.types[vis_i].kept() == sum_typ.kept() {
                     spec.state_col = .Some(vis_i)
                 } else {
                     let sidx: u64 = n_vis + hidden.len()
@@ -566,7 +642,8 @@ priv fn is_exact_merge_num(t: exec.Type) -> bool {
 
 priv fn is_merge_extreme_type(t: exec.Type) -> bool {
     match t {
-        .Bool | .Int | .Whole(_) | .Decimal { .. } | .Double | .Single | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Text | .Blob | .Uuid => true,
+        .Bool | .Int | .Whole(.I8) | .Whole(.I16) | .Whole(.I32) | .Whole(.I128) | .Whole(.U8) | .Whole(.U16) | .Whole(.U32)
+        | .Decimal { .. } | .Double | .Single | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Text | .Blob | .Uuid => true,
         _ => false,
     }
 }
@@ -574,7 +651,10 @@ priv fn is_merge_extreme_type(t: exec.Type) -> bool {
 priv fn sum_storage_type(mk: MergeAggKind, arg_typ: exec.Type, out_typ: exec.Type) -> exec.Type {
     match mk {
         .SumFloat | .AvgFloat => .Double,
-        .SumExact => out_typ,
+        .SumExact => match out_typ {
+            .Decimal { precision, scale: 0 } if precision > 38 => .Whole(.I128),
+            _ => out_typ,
+        },
         .AvgExact => match arg_typ {
             .Decimal { scale, .. } => .Decimal { precision: 38, scale: scale },
             _ => .Whole(.I128),
@@ -609,15 +689,15 @@ priv fn try_classify_recompute(stmt: Statement, tables: Vec<TableInfo>) -> Recom
 priv fn try_recompute_aggregate(stmt: Statement, tables: Vec<TableInfo>) -> RecomputeMatch {
     let cur: Plan = stmt.plan.clone()
     let proj_chain: Vec<Vec<(u64, exec.Ex)>> = []
-    // Peel at most: Project -> Filter (HAVING) -> Project -> Aggregate.
-    if cur is .Project { input, items } {
+    // Peel Project* -> optional Filter (HAVING) -> Project* -> Aggregate.
+    while cur is .Project { input, items } {
         proj_chain.push(items.clone())
         cur = input.clone()
     }
     if cur is .Filter { input, .. } {
         cur = input.clone()
     }
-    if cur is .Project { input, items } {
+    while cur is .Project { input, items } {
         proj_chain.push(items.clone())
         cur = input.clone()
     }
@@ -629,17 +709,11 @@ priv fn try_recompute_aggregate(stmt: Statement, tables: Vec<TableInfo>) -> Reco
         return .Refused { reason: if agg.sets.len() > 0 { "grouping sets have no common key" } else { "aggregate without GROUP BY" } }
     }
 
-    // All aggregates must be deterministic.
-    for a in agg.aggs {
-        if !is_deterministic_agg(a) {
-            return .Refused { reason: "non-deterministic aggregate" }
-        }
-    }
-
     // Handle `gather_groups` pattern: `Plan.Window { input: Project { input: base, .. }, calls }` directly under Aggregate.
     let base: Plan = agg_in.clone()
     let key_exprs: Vec<exec.Ex> = [agg.keys[pos].1.clone() for pos in common_pos]
     let key_out_ids: Vec<u64> = [agg.keys[pos].0 for pos in common_pos]
+    let gather_ids: Vec<u64> = []
     if agg_in is .Window { input: win_in, calls } {
         // Verify every gather window partitions by at least all common keys.
         let common_col_ids: Vec<u64> = []
@@ -652,8 +726,16 @@ priv fn try_recompute_aggregate(stmt: Statement, tables: Vec<TableInfo>) -> Reco
                     return .Refused { reason: "window below aggregate lacks common group key" }
                 }
             }
+            gather_ids.push(wc.id)
         }
         base = win_in.clone()
+    }
+
+    // All aggregates must be deterministic (`.Any` is allowed only as the gather-window collector).
+    for a in agg.aggs {
+        if !is_deterministic_agg(a, gather_ids) {
+            return .Refused { reason: "non-deterministic aggregate" }
+        }
     }
 
     // Check that `base` is keyable for `key_exprs` (linear, or outer/semi/anti joins with keys from left side only).
@@ -732,7 +814,7 @@ priv fn try_recompute_window(stmt: Statement, tables: Vec<TableInfo>) -> Recompu
             for (kid, ke) in agg.keys { if kid == cid { mapped_exprs.push(ke.clone()) } }
         }
         for a in agg.aggs {
-            if !is_deterministic_agg(a) { return .Refused { reason: "non-deterministic aggregate" } }
+            if !is_deterministic_agg(a, []) { return .Refused { reason: "non-deterministic aggregate" } }
         }
         if agg_in is .Window { .. } {
             return .Refused { reason: "nested window below aggregate and window" }
@@ -772,12 +854,15 @@ priv fn common_grouping_keys(agg: AggInfo) -> Vec<u64> {
 }
 
 /// Allowlist of deterministic aggregates for Class B.
-priv fn is_deterministic_agg(a: exec.Agg) -> bool {
+/// `.Any` is permitted only when it collects the constant-per-group output of a `gather_groups` window (`list`, `string_agg`, etc.).
+priv fn is_deterministic_agg(a: exec.Agg, gather_ids: Vec<u64>) -> bool {
     match a.kind {
         .Count | .Sum | .Min | .Max | .Avg | .StddevSamp | .VarSamp | .StddevPop | .VarPop
         | .BitAnd | .BitOr | .BitXor | .Product | .CloseSum | .CloseAvg | .Skewness
         | .Kurtosis | .KurtosisPop | .CovarPop | .CovarSamp | .AboutDistinct | .Near(_)
-        | .LeastBy | .MostBy | .FirstBy(_) | .LastBy(_) | .Quantile(_) | .Any | .First => true,
+        | .LeastBy | .MostBy | .FirstBy(_) | .LastBy(_) | .Quantile(_) => true,
+        .Any => a.arg.len() == 1 && a.arg[0].op == .Col && gather_ids.contains(a.arg[0].v.to_u64()),
+        _ => false,
     }
 }
 
@@ -845,6 +930,21 @@ pub fn check_keyable_base(p: Plan, keys: Vec<exec.Ex>, tables: Vec<TableInfo>) -
 }
 
 // ---- Output / hidden column mapping helpers ----
+
+/// Composes a stack of outer-to-inner `Project` item lists into one `items` list targeting `output`.
+priv fn compose_project_layers(layers: Vec<Vec<(u64, exec.Ex)>>, output: Vec<u64>, cols: Vec<ColumnInfo>) -> Vec<(u64, exec.Ex)> {
+    if layers.len() == 0 { return [] }
+    if layers.len() == 1 { return layers[0].clone() }
+    let out: Vec<(u64, exec.Ex)> = []
+    for oid in output {
+        let e: exec.Ex = exec.Ex.col(oid, cols[oid].typ)
+        for items in layers {
+            e = subst_items(e, items)
+        }
+        out.push((oid, move e))
+    }
+    out
+}
 
 /// Maps each source column ID directly passed through `top_items` into `output` to its visible output index.
 priv fn direct_output_map(output: Vec<u64>, top_items: Vec<(u64, exec.Ex)>, cols: Vec<ColumnInfo>) -> Map<u64, u64> {
