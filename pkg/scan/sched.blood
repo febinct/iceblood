@@ -2209,13 +2209,15 @@ priv fn unit_announce_ranges(u: Unit, spec: ScanSpec, mut out: Vec<objstore.Rang
     true
 }
 
-priv fn net_ahead_is_disk(net: Local) -> bool {
-    if net.scan >= net.aheads.len() { return false }
+priv fn net_ahead_mode(net: Local) -> u64 {
+    if net.scan >= net.aheads.len() { return DISK_UNKNOWN }
     match net.aheads[net.scan] {
-        .Some(a) => footer_ahead_is_disk(a),
-        .None => false,
+        .Some(a) => footer_ahead_mode(a),
+        .None => DISK_UNKNOWN,
     }
 }
+
+priv fn net_ahead_is_disk(net: Local) -> bool { net_ahead_mode(net) == DISK_COLD }
 
 priv fn stop_net_ahead(net: Local) needs { std.sys.Fs } {
     if net.scan < net.aheads.len() {
@@ -3091,10 +3093,12 @@ priv fn learn_footer(mut net: Local, lock: std.sync.Mutex<State>, path: str, pla
     if net.scan < net.aheads.len() {
         if net.aheads[net.scan] is .Some(a) {
             mode = footer_ahead_mode(a)
-            if mode == DISK_COLD && ahead_limit > 0 { announce_plan_ahead(a, lock, plan, i + 1, ahead_limit, pool) }
-            if take_footer_ahead(a, i) is .Some(entry) {
-                adopt_ahead_file(mut net, path, plan, pool, i, move entry)
-                pre_announced = true
+            if mode == DISK_COLD {
+                if ahead_limit > 0 { announce_plan_ahead(a, lock, plan, i + 1, ahead_limit, pool) }
+                if take_footer_ahead(a, i) is .Some(entry) {
+                    adopt_ahead_file(mut net, path, plan, pool, i, move entry)
+                    pre_announced = true
+                }
             }
         }
     }
@@ -3102,7 +3106,7 @@ priv fn learn_footer(mut net: Local, lock: std.sync.Mutex<State>, path: str, pla
     if !pre_announced { open_file(mut net, path, plan, pool, i) catch { _ => return } }
     let linux: bool = std.os.linux()
     let announce: bool = linux && !pre_announced && mode == DISK_COLD
-    let measure_io: bool = linux && !pre_announced && mode != DISK_COLD
+    let measure_io: bool = linux && !pre_announced && mode == DISK_UNKNOWN
     let end: Vec<u8> = std.mem.take(mut net.end)
     let sc: parquet.SchemaCache = std.mem.replace<parquet.SchemaCache>(mut net.schema_cache, parquet.SchemaCache.new())
     let reuse: bool = plan.files.len() > 1
@@ -3333,15 +3337,16 @@ priv fn plan_local<C, S: Sink<C>>(
                 let raw: Vec<u8> = []
                 if at.total > 0 {
                     open_file(mut net, from.at, plan, pool, i)?
-                    let was_disk: bool = net_ahead_is_disk(net)
-                    if std.os.linux() && was_disk && at.offs.len() > 1 {
+                    let mode: u64 = net_ahead_mode(net)
+                    if std.os.linux() && mode == DISK_COLD && at.offs.len() > 1 {
                         net.file[0].with(|fd: std.os.Fd| {
                             for j in 0..at.offs.len() { objstore.Files.expect(fd, at.offs[j], at.lens[j]) }
                         })
                     }
-                    let began: u64 = if std.os.linux() && !was_disk { std.sys.Clock.now() } else { 0 }
+                    let probe: bool = std.os.linux() && mode == DISK_UNKNOWN
+                    let began: u64 = if probe { std.sys.Clock.now() } else { 0 }
                     if !read_into(mut raw, net, from.at, pool, at) { fail .Store { error: .Local { path: from.at.clone() } } }
-                    if std.os.linux() && !was_disk && note_net_ahead_io(net, std.sys.Clock.now() - began, at.total) {
+                    if probe && note_net_ahead_io(net, std.sys.Clock.now() - began, at.total) {
                         lock.with(|mut s: State| { s.from_disk = true })
                     }
                 }
@@ -3816,16 +3821,20 @@ priv fn is_told(raw: Vec<u8>, at: objstore.ReadPlan, r: objstore.Range, size: u6
 priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut u: Unit, at: objstore.ReadPlan) -> bool needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let raw: Vec<u8> = std.mem.take(mut w.raw)
     open_file(mut net, path, plan, pool, u.file)?
-    let was_disk: bool = net_ahead_is_disk(net)
+    let mode: u64 = net_ahead_mode(net)
+    let was_disk: bool = mode == DISK_COLD
     if std.os.linux() && was_disk && !u.asked_for && at.offs.len() > 1 {
         net.file[0].with(|fd: std.os.Fd| {
             for j in 0..at.offs.len() { objstore.Files.expect(fd, at.offs[j], at.lens[j]) }
         })
     }
-    net.file[0].with(|fd: std.os.Fd| { read_soon(fd, lock, plan.spec, u.file, pool.workers()) })
-    let began: u64 = if !was_disk { std.sys.Clock.now() } else { 0 }
+    if was_disk || !std.os.linux() {
+        net.file[0].with(|fd: std.os.Fd| { read_soon(fd, lock, plan.spec, u.file, pool.workers()) })
+    }
+    let probe: bool = mode == DISK_UNKNOWN
+    let began: u64 = if probe { std.sys.Clock.now() } else { 0 }
     if !read_into(mut raw, net, path, pool, at) { fail .Store { error: .Local { path: path.clone() } } }
-    if !was_disk && note_net_ahead_io(net, std.sys.Clock.now() - began, at.total) {
+    if probe && note_net_ahead_io(net, std.sys.Clock.now() - began, at.total) {
         let newly: bool = lock.with(|mut s: State| -> bool {
             let prev: bool = s.from_disk
             s.from_disk = true

@@ -621,20 +621,24 @@ priv fn local_end_ahead(
 ) -> EndRead needs { std.sys.Fs, objstore.Host } {
     let f: view PlainFile = files[i]
     let path: str = objstore.local_path(f.url).clone()
-    if take_footer_ahead(ahead, i) is .Some(entry) {
-        let AheadFd { fd: shared, was_open, .. } = move entry
-        let res: EndRead = shared.with(|fd: std.os.Fd| -> EndRead {
-            read_end(fd, f.size, mut end, split_large, false, false, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { (try footer_naming_cached(tail, f.size, mentioned, ids, mut sc, reuse)).ok() })
-        })
-        if res is .Got { bytes, .. } {
-            if !was_open {
-                pool.note_fs("OPEN", path, 0, 0)
-                if files.len() <= objstore.MOST_OPEN { pool.opened.keep(f.url, shared) }
+    let linux: bool = std.os.linux()
+    let mode: u64 = if linux { footer_ahead_mode(ahead) } else { DISK_WARM }
+    if mode == DISK_COLD {
+        if take_footer_ahead(ahead, i) is .Some(entry) {
+            let AheadFd { fd: shared, was_open, .. } = move entry
+            let res: EndRead = shared.with(|fd: std.os.Fd| -> EndRead {
+                read_end(fd, f.size, mut end, split_large, false, false, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { (try footer_naming_cached(tail, f.size, mentioned, ids, mut sc, reuse)).ok() })
+            })
+            if res is .Got { bytes, .. } {
+                if !was_open {
+                    pool.note_fs("OPEN", path, 0, 0)
+                    if files.len() <= objstore.MOST_OPEN { pool.opened.keep(f.url, shared) }
+                }
+                pool.note_fs("READ", path, bytes, f.size - bytes)
             }
-            pool.note_fs("READ", path, bytes, f.size - bytes)
+            objstore.release_file(move shared)
+            return res
         }
-        objstore.release_file(move shared)
-        return res
     }
     let (shared, was_open): (std.sync.Shared<std.os.Fd>, bool) = match pool.opened.file(f.url) {
         .Some(existing) => (move existing, true),
@@ -644,10 +648,8 @@ priv fn local_end_ahead(
             (std.sync.Shared.new<std.os.Fd>(move fd), false)
         }
     }
-    let linux: bool = std.os.linux()
-    let mode: u64 = if linux { footer_ahead_mode(ahead) } else { DISK_WARM }
     let announce: bool = linux && mode == DISK_COLD
-    let measure_io: bool = linux && mode != DISK_COLD
+    let measure_io: bool = linux && mode == DISK_UNKNOWN
     let res: EndRead = shared.with(|fd: std.os.Fd| -> EndRead {
         read_end(fd, f.size, mut end, split_large, announce, measure_io, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { (try footer_naming_cached(tail, f.size, mentioned, ids, mut sc, reuse)).ok() })
     })

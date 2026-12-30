@@ -11,12 +11,15 @@ priv const FOOTER_BURST: u64 = 8
 /// Maximum bytes of unit ranges announced at once when a local file is planned.
 priv const MAX_ANNOUNCE_BYTES: u64 = 16_777_216
 
-/// Minimum elapsed time (ns) before a local read is classified as slow.
-priv const DISK_MIN_NS: u64 = 60_000
+/// Minimum elapsed time (ns) before a local unit read is classified as coming from disk.
+priv const DISK_MIN_NS: u64 = 70_000
 /// Minimum elapsed time (ns) for the un-announced two-read footer probe (`PAR1` + tail).
-priv const DISK_FOOTER_MIN_NS: u64 = 80_000
+/// Warm 64 KiB page-cache reads take ~2-15 us; cold disk reads exceed 90 us.
+priv const DISK_FOOTER_MIN_NS: u64 = 90_000
 /// Elapsed time (ns) at which a single read is unmistakably from disk (e.g. virtual disk with 0.3-1 ms latency).
-priv const DISK_SURE_NS: u64 = 250_000
+priv const DISK_SURE_NS: u64 = 500_000
+/// Number of fast probes on the first files before locking the scan into [[DISK_WARM]].
+priv const WARM_PROBE_LIMIT: u64 = 3
 
 priv const DISK_UNKNOWN: u64 = 0
 priv const DISK_WARM: u64 = 1
@@ -24,9 +27,10 @@ priv const DISK_COLD: u64 = 2
 priv const DISK_STOPPED: u64 = 3
 
 /// Whether a read of `bytes` taking `elapsed_ns` came from disk rather than the OS page cache.
-/// Matches `LocalFiles.fill`'s 1.5 GB/s threshold with a floor so tiny warm reads stay warm.
+/// Requires both the latency floor `min_ns` and throughput below 1 GB/s (under multi-core load,
+/// warm page-cache copies can dip near 1.2-1.5 GB/s, whereas cold disk reads sit well below 1 GB/s).
 priv fn is_from_disk(elapsed_ns: u64, bytes: u64, min_ns: u64 = DISK_MIN_NS) -> bool {
-    elapsed_ns >= min_ns && elapsed_ns * 3 > bytes * 2
+    elapsed_ns >= min_ns && elapsed_ns > bytes
 }
 
 /// Announces the start (`PAR1`) and end (last [[FIRST_END]] bytes) of a local Parquet file so both
@@ -109,38 +113,33 @@ priv fn footer_ahead_mark_warm(a: FooterAhead) {
 
 priv fn footer_ahead_mark_disk(a: FooterAhead) {
     a.disk.with(|x: std.sync.Atomic<u64>| {
-        loop {
-            let cur: u64 = x.load(.Relaxed)
-            if cur >= DISK_COLD { return }
-            let (_, ok) = x.compare_exchange(cur, DISK_COLD, .AcqRel, .Relaxed)
-            if ok { return }
-        }
+        let _ = x.compare_exchange(DISK_UNKNOWN, DISK_COLD, .AcqRel, .Relaxed)
     })
 }
 
-/// Records an un-announced I/O timing and returns whether lookahead should now treat files as cold
-/// (coming from disk). A single read >= [[DISK_SURE_NS]] triggers immediately; otherwise at least
-/// two slow reads making up at least a quarter of probes are required so isolated scheduling blips
-/// on warm page-cache files do not trigger speculative `fadvise`.
+/// Records an un-announced I/O timing from the first probe files and returns whether lookahead
+/// should treat files as cold (coming from disk). Once [[WARM_PROBE_LIMIT]] probes finish fast,
+/// the scan locks into [[DISK_WARM]] so remaining files pay no timer or `fadvise` overhead.
+/// A single read >= [[DISK_SURE_NS]] or two slow probes while still [[DISK_UNKNOWN]] flip to [[DISK_COLD]].
 priv fn footer_ahead_note_io(a: FooterAhead, elapsed_ns: u64, bytes: u64, min_ns: u64 = DISK_MIN_NS) -> bool {
     let mode: u64 = footer_ahead_mode(a)
     if mode == DISK_COLD { return true }
-    if mode == DISK_STOPPED { return false }
+    if mode != DISK_UNKNOWN { return false }
     let slow: bool = is_from_disk(elapsed_ns, bytes, min_ns)
-    if slow && elapsed_ns >= DISK_SURE_NS {
+    if slow && elapsed_ns >= DISK_SURE_NS && elapsed_ns > bytes * 2 {
         footer_ahead_mark_disk(a)
-        return true
+        return footer_ahead_is_disk(a)
     }
     let prev: u64 = a.probes.with(|p: std.sync.Atomic<u64>| -> u64 {
         p.fetch_add(if slow { 1u64 << 32 } else { 1u64 }, .Relaxed)
     })
     let fast_n: u64 = (prev & 0xffff_ffff) + (if slow { 0 } else { 1 })
     let slow_n: u64 = (prev >> 32) + (if slow { 1 } else { 0 })
-    if slow && slow_n >= 2 && slow_n * 4 >= fast_n + slow_n {
+    if slow && slow_n >= 2 {
         footer_ahead_mark_disk(a)
-        return true
+        return footer_ahead_is_disk(a)
     }
-    if !slow && mode == DISK_UNKNOWN { footer_ahead_mark_warm(a) }
+    if !slow && fast_n >= WARM_PROBE_LIMIT { footer_ahead_mark_warm(a) }
     false
 }
 
