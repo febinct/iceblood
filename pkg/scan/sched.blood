@@ -335,6 +335,8 @@ priv struct State {
     priv from_disk: bool = false,
     /// Per-file flag recording whether dictionary hints were already advised ahead for this file.
     priv dict_advised: Vec<bool> = [],
+    /// Per-file flag recording whether a one-shot cold-disk probe has already run in [[run_mapped]].
+    priv disk_probed: Vec<bool> = [],
     /// Set once a worker found that the sink wants no more rows, which ends the scan for all.
     priv enough: bool = false,
     priv error: Option<ScanError>,
@@ -3030,8 +3032,14 @@ priv fn run_local_range<C, S: Sink<C>>(
         }
     }
     let idx: u64 = 0
+    let advised_todo: bool = false
     while idx < todo.len() {
         if pool.stopped() { break }
+        if !advised_todo && lock.with(|mut s: State| -> bool { s.from_disk }) {
+            advised_todo = true
+            let paged_todo: u64 = local_paged(mut net, pool, f.url, f.frozen)
+            expect_todo_units(mut net, from.at, plan, pool, range.file, mut todo, idx, paged_todo)
+        }
         let u: Unit = std.mem.replace<Unit>(mut todo[idx], empty_unit())
         idx += 1
         let left: Option<Unit> = run_local_body(mut w, shared, mut net, from.at, plan, pool, lock, move u)?
@@ -3282,9 +3290,17 @@ priv const MOST_DICT_EXPECT: u64 = 33_554_432
 /// Small dictionary threshold for advising the cheapest untried fallback column on the first `workers` row groups.
 priv const SMALL_DICT_HINT: u64 = 16_384
 
+priv fn ensure_flag(mut xs: Vec<bool>, idx: u64) {
+    let need: u64 = idx + 1
+    if xs.len() < need {
+        xs.reserve(need - xs.len())
+        while xs.len() < need { xs.push(false) }
+    }
+}
+
 priv fn mark_dict_advised(lock: std.sync.Mutex<State>, file: u64) {
     lock.with(|mut s: State| {
-        while s.dict_advised.len() <= file { s.dict_advised.push(false) }
+        ensure_flag(mut s.dict_advised, file)
         s.dict_advised[file] = true
     })
 }
@@ -3296,7 +3312,7 @@ priv fn expect_file_ranges(mut net: Local, path: str, plan: Plan, pool: objstore
     let sorted: Vec<objstore.Range> = ranges.clone()
     sorted.sort_by { (a: objstore.Range, b: objstore.Range) -> Ordering => a.off.cmp(b.off) }
     // Hints are best-effort; an open failure is handled when the file is actually read.
-    open_file(mut net, path, plan, pool, file) catch { _ => return }
+    if (try open_file(mut net, path, plan, pool, file)) is .Err(_) { return }
     net.file[0].with(|fd: std.os.Fd| {
         let cur_off: u64 = sorted[0].off
         let cur_end: u64 = sorted[0].off + sorted[0].len
@@ -3412,7 +3428,7 @@ priv fn expect_remaining_dicts(mut net: Local, path: str, plan: Plan, pool: objs
     let room: u64 = std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1))
     let (should, ready_ranges, range_groups): (bool, Vec<objstore.Range>, Vec<(u64, u64)>) = lock.with(|mut s: State| -> (bool, Vec<objstore.Range>, Vec<(u64, u64)>) {
         s.from_disk = true
-        while s.dict_advised.len() <= file { s.dict_advised.push(false) }
+        ensure_flag(mut s.dict_advised, file)
         if s.dict_advised[file] { return (false, [], []) }
         s.dict_advised[file] = true
         let rr: Vec<objstore.Range> = []
@@ -3644,9 +3660,22 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
                     let all: objstore.ReadPlan = objstore.ReadPlan.identity(data.len())
                     narrow(mut r, plan.spec, paged, parquet.Source { bytes: data, verify: always(plan), kept: pool.pages }, all)
                     update_narrowed_rows(lock, mut r)
-                    // Finding the pages tells how large the dictionaries are.
-                    parts = if find_pages(mut r, data, all) { cuts_of_few(lock, plan, r) } else { 1 }
-                    if f.frozen { note_pages(r, f.url, pool) }
+                    // Only walk page headers when enough live rows remain to split; if cold, advise the columns first so
+                    // `find_pages` doesn't fault them in one page header at a time.
+                    if cuts_of_few(lock, plan, r) > 1 {
+                        if lock.with(|mut s: State| -> bool { s.from_disk }) {
+                            let walk_ranges: Vec<objstore.Range> = []
+                            let walk_total: u64 = 0
+                            let has_cache: bool = paged != 0 && !plan.opt.verify && pool.pages.len() > 0 && pool.pages[0].held() > 0
+                            for c in 0..r.columns.len() { push_uncached_col(r, c, has_cache, pool, paged, mut walk_ranges, mut walk_total) }
+                            expect_file_ranges(mut net, path, plan, pool, r.file, walk_ranges)
+                        }
+                        // Finding the pages tells how large the dictionaries are.
+                        parts = if find_pages(mut r, data, all) { cuts_of_few(lock, plan, r) } else { 1 }
+                        if f.frozen { note_pages(r, f.url, pool) }
+                    } else {
+                        parts = 1
+                    }
                 }
             }
             if parts > 1 {
@@ -3672,23 +3701,178 @@ priv fn read_all(fd: std.os.Fd, at: objstore.ReadPlan, mut out: [u8]) -> bool ne
     true
 }
 
-/// Asks the disk for what the next `most` units of a file read, once a read has been seen to come from there. Without that it
-/// idles whenever all workers decode. Pages in the page cache are left alone, as each costs a look-up.
-priv fn read_soon(fd: std.os.Fd, lock: std.sync.Mutex<State>, file: u64, most: u64) needs { objstore.Host } {
+/// Maximum total bytes advised in one mapped/lookahead burst.
+priv const MOST_MAPPED_EXPECT: u64 = MOST_READ
+/// Small filter column threshold: low-cardinality integer filter columns at or below this size are unlikely to eliminate
+/// whole pages of another filter column unless their own range is selective.
+priv const SMALL_FILTER_COL: u64 = 65_536
+
+/// Appends the uncached ranges of column `c` in `u` to `out`, respecting `MOST_MAPPED_EXPECT`.
+priv fn push_uncached_col(u: Unit, c: u64, has_cache: bool, pool: objstore.Pool, paged: u64, mut out: Vec<objstore.Range>, mut total: u64) {
+    if total >= MOST_MAPPED_EXPECT { return }
+    let mine: Vec<objstore.Range> = []
+    let _ = want_column(u, c, mut mine)
+    for r in mine {
+        if r.len == 0 || total + r.len > MOST_MAPPED_EXPECT { continue }
+        if has_cache && pool.pages[0].has(paged, r.off) { continue }
+        out.push(r)
+        total += r.len
+    }
+}
+
+/// Appends the byte ranges of a planned Parquet `Unit` `u` that are guaranteed not to be spared by a filter or LIMIT.
+/// Skips `brief`/ordered scans, skips pages already in `pool.pages[0]`, and only advises payload columns when there is no
+/// selective filter (unfiltered, or integer range filters expected to touch >= 90% of payload pages).
+priv fn safe_unit_ranges(u: Unit, plan: Plan, pool: objstore.Pool, paged: u64, mut out: Vec<objstore.Range>, mut total: u64) {
+    if u.avro is .Some(_) || u.orc.len() > 0 || plan.spec.brief || plan.spec.order is .Some(_) || total >= MOST_MAPPED_EXPECT { return }
+    let has_cache: bool = paged != 0 && !plan.opt.verify && pool.pages.len() > 0 && pool.pages[0].held() > 0
+    let screened: bool = u.asks || plan.spec.columns.any(|col: Column| -> bool { col.screened })
+    let has_text_filter: bool = false
+    let has_sieve_or_members: bool = plan.spec.members.len() > 0 || plan.spec.sieves.len() > 0
+    let filter_cols: Vec<u64> = []
+    for c in 0..u.columns.len() {
+        let col: view UnitColumn = u.columns[c]
+        if col.missing || !col.used { continue }
+        let is_within: bool = false
+        if c < plan.spec.columns.len() {
+            let sc: view Column = plan.spec.columns[c]
+            if sc.within.len() > 0 || sc.only_null { is_within = true }
+            if sc.kind == .Str && (sc.one_of.len() > 0 || sc.holds is .Some(_) || sc.within.len() > 0 || has_sieve(plan.spec, c)) {
+                has_text_filter = true
+            }
+        }
+        if col.filter || is_within { filter_cols.push(c) }
+    }
+    if filter_cols.len() == 0 && !screened && !has_text_filter {
+        for c in 0..u.columns.len() { push_uncached_col(u, c, has_cache, pool, paged, mut out, mut total) }
+        return
+    }
+    // Always advise the single cheapest filter column (or sole filter column).
+    if filter_cols.len() == 1 {
+        push_uncached_col(u, filter_cols[0], has_cache, pool, paged, mut out, mut total)
+    } else if filter_cols.len() > 1 {
+        let cheapest: u64 = filter_cols[0]
+        let cheap_bytes: u64 = column_bytes(u, u.columns[cheapest])
+        for c in filter_cols {
+            let b: u64 = column_bytes(u, u.columns[c])
+            if b < cheap_bytes {
+                cheapest = c
+                cheap_bytes = b
+            }
+        }
+        push_uncached_col(u, cheapest, has_cache, pool, paged, mut out, mut total)
+        // Advise additional filter columns only when no other filter column is a text filter or large selective column.
+        for c in filter_cols {
+            if c == cheapest { continue }
+            let col_bytes: u64 = column_bytes(u, u.columns[c])
+            let other_blocks: bool = screened
+            if !other_blocks {
+                for o in filter_cols {
+                    if o == c { continue }
+                    if o < plan.spec.columns.len() && plan.spec.columns[o].kind == .Str {
+                        other_blocks = true
+                        break
+                    }
+                    if column_bytes(u, u.columns[o]) > SMALL_FILTER_COL {
+                        other_blocks = true
+                        break
+                    }
+                }
+            }
+            if other_blocks { continue }
+            if u.columns[c].pages.len() > 1 && u.pass_ppm < 100_000 && !u.split { continue }
+            if col_bytes > 0 { push_uncached_col(u, c, has_cache, pool, paged, mut out, mut total) }
+        }
+    }
+    // Advise payload columns only when no text filter / screen / membership filter is present and statistics show
+    // >= 90% of payload pages will be touched anyway.
+    if !screened && !has_text_filter && !has_sieve_or_members && u.pass_ppm >= 100_000 && expected_coverage_ppm(u) >= 900_000 {
+        for c in 0..u.columns.len() {
+            if !u.columns[c].filter { push_uncached_col(u, c, has_cache, pool, paged, mut out, mut total) }
+        }
+    }
+}
+
+/// Advises safe ranges for upcoming units in a [[LocalRange]]'s `todo` list that have no unchecked dictionary hints.
+priv fn expect_todo_units(mut net: Local, path: str, plan: Plan, pool: objstore.Pool, file: u64, mut todo: Vec<Unit>, from_idx: u64, paged: u64) needs { std.sys.Fs, objstore.Host } {
+    if plan.spec.brief || plan.spec.order is .Some(_) { return }
+    let wanted: Vec<objstore.Range> = []
+    let total: u64 = 0
+    for j in from_idx..todo.len() {
+        if todo[j].asked_for || todo[j].hints.len() > 0 { continue }
+        safe_unit_ranges(todo[j], plan, pool, paged, mut wanted, mut total)
+        todo[j].asked_for = true
+        if total >= MOST_MAPPED_EXPECT { break }
+    }
+    expect_file_ranges(mut net, path, plan, pool, file, wanted)
+}
+
+/// Asks the disk for what the next `most` units of a file read (after pruning, skipping units with pending dictionary hints),
+/// once a read has been seen to come from there. Without that it idles whenever all workers decode.
+priv fn read_soon(mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, file: u64, most: u64, paged: u64) needs { std.sys.Fs, objstore.Host } {
+    if plan.spec.brief || plan.spec.order is .Some(_) { return }
     let wanted: Vec<objstore.Range> = lock.with(|mut s: State| -> Vec<objstore.Range> {
         let out: Vec<objstore.Range> = []
         if !s.from_disk { return out }
+        let total: u64 = 0
         let n: u64 = s.ready.len()
         for i in std.u64.saturating_sub(n, most)..n {
-            if s.ready[i].file != file || s.ready[i].asked_for { continue }
-            for c in 0..s.ready[i].columns.len() { let _ = want_column(s.ready[i], c, mut out) }
+            if s.ready[i].file != file || s.ready[i].asked_for || s.ready[i].hints.len() > 0 { continue }
+            safe_unit_ranges(s.ready[i], plan, pool, paged, mut out, mut total)
             s.ready[i].asked_for = true
+            if total >= MOST_MAPPED_EXPECT { break }
         }
         out
     })
-    if wanted.len() == 0 { return }
-    let at: objstore.ReadPlan = objstore.plan_reads(wanted, 65_536, MOST_READ)
-    for i in 0..at.offs.len() { objstore.Files.expect(fd, at.offs[i], at.lens[i]) }
+    expect_file_ranges(mut net, path, plan, pool, file, wanted)
+}
+
+/// Advises the current mapped unit `r` and up to `most` next ready units of `r.file` once the file is known to come from disk.
+/// If `from_disk` is not yet known, performs a single 4 KiB `pread` probe once per file per scan so warm runs pay at most
+/// one ~1 us syscall and zero `fadvise64` calls, while cold runs with a cached footer still detect disk latency immediately.
+priv fn expect_mapped(mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut r: Unit, paged: u64) needs { std.sys.Fs, objstore.Host } {
+    if r.avro is .Some(_) || r.orc.len() > 0 || plan.spec.brief || plan.spec.order is .Some(_) { return }
+    let (cold, should_probe): (bool, bool) = lock.with(|mut s: State| -> (bool, bool) {
+        if s.from_disk { return (true, false) }
+        ensure_flag(mut s.disk_probed, r.file)
+        if s.disk_probed[r.file] { return (false, false) }
+        s.disk_probed[r.file] = true
+        (false, true)
+    })
+    if !cold {
+        if !should_probe { return }
+        let probe_ranges: Vec<objstore.Range> = []
+        let probe_total: u64 = 0
+        safe_unit_ranges(r, plan, pool, paged, mut probe_ranges, mut probe_total)
+        if probe_ranges.len() == 0 { return }
+        let pr: objstore.Range = probe_ranges[0]
+        let plen: u64 = std.num.min(pr.len, 4096)
+        if plen == 0 { return }
+        if (try open_file(mut net, path, plan, pool, r.file)) is .Err(_) { return }
+        let buf: Vec<u8> = Vec.filled(plen, 0)
+        let began: u64 = std.perf.now_ns()
+        let ok: bool = net.file[0].with(|fd: std.os.Fd| -> bool { objstore.read_whole(fd, pr.off, mut buf[0..plen]) })
+        let took_ns: u64 = std.perf.now_ns() - began
+        if !ok || took_ns < 200_000 { return }
+        lock.with(|mut s: State| { s.from_disk = true })
+    }
+    let wanted: Vec<objstore.Range> = []
+    let total: u64 = 0
+    if !r.asked_for {
+        safe_unit_ranges(r, plan, pool, paged, mut wanted, mut total)
+        r.asked_for = true
+    }
+    let most: u64 = pool.workers()
+    lock.with(|mut s: State| {
+        let n: u64 = s.ready.len()
+        for i in std.u64.saturating_sub(n, most)..n {
+            if total >= MOST_MAPPED_EXPECT { break }
+            if s.ready[i].file != r.file || s.ready[i].asked_for || s.ready[i].hints.len() > 0 { continue }
+            safe_unit_ranges(s.ready[i], plan, pool, paged, mut wanted, mut total)
+            s.ready[i].asked_for = true
+        }
+    })
+    expect_file_ranges(mut net, path, plan, pool, r.file, wanted)
 }
 
 /// Opens the file number `file`, at `path`, unless it is the one that this worker has open.
@@ -3781,12 +3965,13 @@ priv fn is_told(raw: Vec<u8>, at: objstore.ReadPlan, r: objstore.Range, size: u6
 priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut u: Unit, at: objstore.ReadPlan) -> bool needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let raw: Vec<u8> = std.mem.take(mut w.raw)
     open_file(mut net, path, plan, pool, u.file)?
-    net.file[0].with(|fd: std.os.Fd| { read_soon(fd, lock, u.file, pool.workers()) })
-    let began: u64 = std.sys.Clock.now()
-    if !read_into(mut raw, net, path, pool, at) { fail .Store { error: .Local { path: path.clone() } } }
-    if at.total >= 262_144 && (std.sys.Clock.now() - began) * 3 > at.total * 2 { lock.with(|mut s: State| { s.from_disk = true }) }
-    let src = parquet.Source { bytes: raw[0..at.total], verify: always(plan), kept: pool.pages }
     let paged: u64 = local_paged(mut net, pool, plan.files[u.file].url, plan.files[u.file].frozen)
+    read_soon(mut net, path, plan, pool, lock, u.file, pool.workers(), paged)
+    let began: u64 = std.perf.now_ns()
+    if !read_into(mut raw, net, path, pool, at) { fail .Store { error: .Local { path: path.clone() } } }
+    let took_ns: u64 = std.perf.now_ns() - began
+    if is_slow_local_read(at.total, took_ns) || (at.total > 0 && at.total < 65_536 && took_ns >= 200_000) { lock.with(|mut s: State| { s.from_disk = true }) }
+    let src = parquet.Source { bytes: raw[0..at.total], verify: always(plan), kept: pool.pages }
     if paged != 0 { learn_pages(mut u, plan.files[u.file].url, pool, src.bytes, at) }
     let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, at, src, at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
     tidy_held_maps(mut w, shared, mut net, net.held.len())
@@ -3805,7 +3990,7 @@ priv fn map_file(mut net: Local, path: str, pool: objstore.Pool) -> bool needs {
     true
 }
 
-priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut r: Unit) needs { std.sys.Fs, std.sys.Clock } fails { ScanError } {
+priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut r: Unit) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let opened: bool = map_file(mut net, path, pool)?
     let data: [u8] = net.map[0].view_of()
     let at: objstore.ReadPlan = objstore.ReadPlan.identity(data.len())
@@ -3819,6 +4004,7 @@ priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, p
     }
     let before_bytes: u64 = w.stats.cursors.bytes_read
     let paged: u64 = local_paged(mut net, pool, plan.files[r.file].url, plan.files[r.file].frozen)
+    expect_mapped(mut net, path, plan, pool, lock, mut r, paged)
     if paged != 0 && r.orc.len() == 0 && (pool.pages[0].held() > 0 || pool.data.shares_pages()) { learn_pages(mut r, plan.files[r.file].url, pool, data, at) }
     let before_maps: u64 = net.held.len()
     w.kept_maps.clear()

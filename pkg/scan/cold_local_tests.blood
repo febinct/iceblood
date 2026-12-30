@@ -147,3 +147,93 @@ test "large footers (>= 2 MiB) are read in one pread without mapping" {
       }
     }
 }
+
+/// Builds a local Parquet file with `groups_n` row groups whose chunks exceed `ALWAYS_READ` (1 MiB) so `run_local` chooses `run_mapped`.
+priv fn make_mapped_groups_file(groups_n: u64) -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null, nested: [] },
+        tabular.Field { id: 2, name: "pay", typ: .Long, required: true, initial: .Null, nested: [] },
+    ]
+    // Uncompressed 160k i64 rows = 1.28 MiB per column chunk (> ALWAYS_READ 1 MiB) so `run_mapped` runs.
+    let rows: u64 = 160_000
+    let opt = pqwrite.Options { codec: .None, deltas: false, page_rows: 160_000, dict_values: 0, page_index: false }
+    let groups: Vec<(u64, Vec<pqwrite.Entries>)> = []
+    for g in 0..groups_n {
+        let keys: Vec<i64> = [(g * rows + i).to_i64() for i in 0u64..rows]
+        let pay: Vec<i64> = [(i * 3).to_i64() for i in 0u64..rows]
+        groups.push((rows, [pqwrite.Entries { rows: rows, vals: keys }, pqwrite.Entries { rows: rows, vals: pay }]))
+    }
+    write_parquet_groups(fields, groups, opt)?
+}
+
+test "cold mapped units advise needed ranges, skip spared payloads and LIMIT scans, and stay silent warm" {
+    let rec: std.sync.Shared<std.sync.Mutex<RecordedIo>> = std.sync.Shared.new<std.sync.Mutex<RecordedIo>>(std.sync.Mutex.new<RecordedIo>(RecordedIo {}))
+    defer std.sync.Shared.release_mutex<RecordedIo>(move rec)
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+      provide { RecordFiles(rec) } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-coldmap-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let data: Vec<u8> = make_mapped_groups_file(2)?
+        let path: str = "$dir/mapped.parquet"
+        pool.put(path, data)?
+        let meta: parquet.FileMetaData = parquet.read_metadata_slice(data)?
+        let (k0_off, k0_len) = parquet.chunk_span(meta, 0, 0, data.len())?
+        let (p0_off, p0_len) = parquet.chunk_span(meta, 0, 1, data.len())?
+        assert k0_len > 1_048_576 && p0_len > 1_048_576
+
+        // 1. Unfiltered cold scan: advises both columns for mapped units.
+        let unfilt = ScanSpec {
+            columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
+            ranges: [],
+        }
+        pool.note_cold(path)
+        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear(); r.delay_ns = 0 }) })
+        let r_unfilt: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], unfilt.clone(), ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_unfilt.sink.n == 320_000
+        let unfilt_bytes: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 {
+            m.with(|mut r: RecordedIo| -> u64 {
+                let s: u64 = 0
+                for x in r.expects { s += x.1 }
+                s
+            })
+        })
+        assert unfilt_bytes >= k0_len + p0_len
+
+        // 2. Warm unfiltered scan: issues ZERO fadvise calls.
+        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear(); r.delay_ns = 0 }) })
+        let r_warm: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], unfilt.clone(), ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_warm.sink.n == 320_000
+        let warm_n: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+        assert warm_n == 0
+
+        // 3. Selective filter (`k = 5`, 1 row in RG 0): advises ONLY filter column `k`, NEVER payload `pay`.
+        let sel = ScanSpec {
+            columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
+            ranges: [IntRange { col: 0, lo: 5, hi: 5 }],
+        }
+        pool.note_cold(path)
+        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear() }) })
+        let r_sel: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], sel, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_sel.sink.n == 1
+        let sel_expects: Vec<(u64, u64)> = rec.with(|m: std.sync.Mutex<RecordedIo>| -> Vec<(u64, u64)> { m.with(|mut r: RecordedIo| -> Vec<(u64, u64)> { r.expects.clone() }) })
+        assert sel_expects.any(|x: (u64, u64)| -> bool { x.0 <= k0_off && x.0 + x.1 >= k0_off + k0_len })
+        assert !sel_expects.any(|x: (u64, u64)| -> bool { x.0 < p0_off + p0_len && x.0 + x.1 > p0_off })
+
+        // 4. Brief (LIMIT) cold scan: issues ZERO fadvise calls so bytes spared by LIMIT are never read.
+        let brief = ScanSpec {
+            columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
+            ranges: [],
+            brief: true,
+        }
+        pool.note_cold(path)
+        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear() }) })
+        let r_brief: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path, size: data.len(), frozen: true }], brief, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_brief.sink.n == 320_000
+        let brief_n: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+        assert brief_n == 0
+
+        std.sys.Fs.remove_tree(dir)?
+      }
+    }
+}
