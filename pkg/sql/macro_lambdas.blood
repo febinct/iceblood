@@ -1,0 +1,242 @@
+/// Expanding macros that stand for or return lambdas in lambda positions (`list_transform`, `list_filter`, `list_reduce`,
+/// their aliases, `COLUMNS`, and `invoke`), before binding so everything after sees an ordinary `.Lambda`.
+namespace sql
+
+/// Where an expression stands for a lambda, and how many parameters the surrounding function gives it.
+priv struct LambdaSlot {
+    priv caller: str,
+    priv min: u64,
+    priv max: u64,
+}
+
+/// Whether an expression is being expanded in a lambda position, a macro tail, or an ordinary expression position.
+priv enum LambdaWant {
+    None
+    /// The top-level body of a macro called outside a lambda position: propagates a returned lambda to the outermost call for the error message.
+    Tail
+    /// Directly in the lambda argument of a function or `COLUMNS`.
+    Slot(LambdaSlot)
+}
+
+/// Whether `space` is empty or names the built-in function namespace (`main`, `pg_catalog`, `system.main`, `system.pg_catalog`).
+priv fn is_builtin_space(space: Vec<str>) -> bool {
+    space.len() == 0
+        || space.len() == 1 && std.text.lower(space[0]) is "main" | "pg_catalog"
+        || space.len() == 2 && std.text.lower(space[0]) == "system" && std.text.lower(space[1]) is "main" | "pg_catalog"
+}
+
+/// Whether `e` is a `.Lambda` or a `CASE` choosing among lambdas.
+priv fn is_case_of_lambdas(e: Expr) -> bool {
+    match e {
+        .Lambda { .. } => true,
+        .Case { whens, other, .. } => {
+            for i in 0..whens.len() / 2 { if is_case_of_lambdas(whens[2 * i + 1]) { return true } }
+            for x in other { if is_case_of_lambdas(x) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// How many parameters of `g` have no default value.
+priv fn required_params(g: MacroForm) -> u64 {
+    let n: u64 = 0
+    for p in g.params { if p.usual.len() == 0 { n += 1 } }
+    n
+}
+
+/// Parameter list of `g` formatted for error messages, e.g. `f(x, n := ...)`.
+priv fn macro_form_signature(name: str, g: MacroForm) -> str {
+    let parts: Vec<str> = [if p.usual.len() > 0 { "${p.name} := ..." } else { p.name.clone() } for p in g.params]
+    "$name(${std.text.join(parts, ", ")})"
+}
+
+/// Describes what arguments `slot.caller` passes to its lambda.
+priv fn slot_gives_text(slot: LambdaSlot) -> str {
+    if slot.caller == "COLUMNS" { return "COLUMNS gives 1 argument (column name)" }
+    if slot.caller == "invoke" { return "invoke gives ${slot.min} argument${if slot.min == 1 { "" } else { "s" }}" }
+    if slot.min == 2 && slot.max == 3 { return "${slot.caller} gives 2 or 3 arguments (accumulator and element, or accumulator, element, and index)" }
+    "${slot.caller} gives 1 or 2 arguments (element, or element and index)"
+}
+
+/// Error message when a macro returns a lambda outside a lambda position.
+priv fn lambda_macro_outside_error(shown: str) -> str {
+    "$shown gives a lambda, which can only be used as the lambda argument of a list function (such as list_transform, list_filter, or list_reduce), COLUMNS, or invoke"
+}
+
+/// Expands `e` under `want` (either a lambda position, a macro tail, or normal expression).
+priv fn expand_for_lambda(mut f: Filling, e: Expr, want: LambdaWant) -> Expr fails { SyntaxError } {
+    match want {
+        .None => return f.over(e)?,
+        .Tail => {
+            match e {
+                .Call { call } => {
+                    f.down(HEAVY)?
+                    let out: Expr = expand_called(mut f, call, .Tail)?
+                    f.under -= HEAVY
+                    return out
+                }
+                .Case { operand, whens, other } => {
+                    f.down(HEAVY)?
+                    let out: Expr = expand_case_lambda(mut f, operand, whens, other, .Tail)?
+                    f.under -= HEAVY
+                    return out
+                }
+                _ => return f.over(e)?,
+            }
+        }
+        .Slot(slot) => {
+            match e {
+                .Column { path, at } => {
+                    f.down(HEAVY)?
+                    let out: Expr = expand_named_macro_or_col(mut f, path, at, slot)?
+                    f.under -= HEAVY
+                    return out
+                }
+                .Call { call } => {
+                    f.down(HEAVY)?
+                    let out: Expr = expand_called(mut f, call, want)?
+                    f.under -= HEAVY
+                    return out
+                }
+                .Case { operand, whens, other } => {
+                    f.down(HEAVY)?
+                    let out: Expr = expand_case_lambda(mut f, operand, whens, other, want)?
+                    f.under -= HEAVY
+                    return out
+                }
+                _ => return f.over(e)?,
+            }
+        }
+    }
+}
+
+/// Expands `CASE` in a lambda or macro-tail position, rejecting any branch that evaluates to a lambda.
+priv fn expand_case_lambda(mut f: Filling, operand: Vec<Expr>, whens: Vec<Expr>, other: Vec<Expr>, want: LambdaWant) -> Expr fails { SyntaxError } {
+    let first: Vec<Expr> = f.each(operand)?
+    let middle: Vec<Expr> = []
+    for i in 0..whens.len() / 2 {
+        middle.push(f.over(whens[2 * i])?)
+        let res: Expr = expand_for_lambda(mut f, whens[2 * i + 1], want)?
+        if res is .Lambda { .. } { fail SyntaxError { at: f.call ?? 0, what: "CASE cannot choose among lambdas" } }
+        middle.push(move res)
+    }
+    let rest: Vec<Expr> = []
+    for x in other {
+        let res: Expr = expand_for_lambda(mut f, x, want)?
+        if res is .Lambda { .. } { fail SyntaxError { at: f.call ?? 0, what: "CASE cannot choose among lambdas" } }
+        rest.push(move res)
+    }
+    Expr.Case { operand: move first, whens: move middle, other: move rest }
+}
+
+/// Expands a bare or qualified name in a lambda position if it names a scalar macro (and is not an enclosing macro parameter).
+priv fn expand_named_macro_or_col(mut f: Filling, path: Vec<str>, at: u64, slot: LambdaSlot) -> Expr fails { SyntaxError } {
+    // An enclosing macro parameter takes precedence over a global macro of the same name.
+    if path.len() == 1 && f.args.any(|a: (str, Expr, Bulk)| -> bool { std.text.eq_ignore_ascii_case(a.0, path[0]) }) {
+        return f.over(.Column { path: path.clone(), at: at })?
+    }
+    if path.len() == 0 || std.text.eq_ignore_ascii_case(path[path.len() - 1], "try") {
+        return f.over(.Column { path: path.clone(), at: at })?
+    }
+    let shown: str = std.text.join(path, ".")
+    if f.kept.find_macro_index(path, false) is .Some(i) {
+        let m: Macro = f.kept.macros[i].clone()
+        return expand_named_macro(mut f, m, shown, at, slot)?
+    }
+    if f.kept.find_macro_index(path, true) is .Some(_) {
+        fail SyntaxError { at: f.call ?? at, what: "$shown is a table macro, not a scalar macro, so it cannot be used as a lambda" }
+    }
+    f.over(.Column { path: path.clone(), at: at })?
+}
+
+/// Expands scalar macro `m` referenced by name `shown` in `slot` as a synthetic `.Lambda` over its required parameters.
+priv fn expand_named_macro(mut f: Filling, m: Macro, shown: str, at: u64, slot: LambdaSlot) -> Expr fails { SyntaxError } {
+    f.filled = true
+    let err_at: u64 = f.call ?? at
+    if f.depth >= MAX_CALLS { fail SyntaxError { at: err_at, what: "${m.name} calls itself without an end" } }
+    let best: Option<u64> = .None
+    let best_req: u64 = 0
+    let best_total: u64 = 0
+    for k in 0..m.forms.len() {
+        let g: view MacroForm = m.forms[k]
+        let req: u64 = required_params(g)
+        if req < slot.min || req > slot.max { continue }
+        if best is .None || req < best_req || req == best_req && g.params.len() < best_total {
+            best = .Some(k)
+            best_req = req
+            best_total = g.params.len()
+        }
+    }
+    let .Some(chosen) = best else {
+        let gives: str = slot_gives_text(slot)
+        if m.forms.len() == 1 {
+            let g: view MacroForm = m.forms[0]
+            let req: u64 = required_params(g)
+            let sig: str = macro_form_signature(shown, g)
+            fail SyntaxError { at: err_at, what: "macro $sig has $req required parameter${if req == 1 { "" } else { "s" }}, but $gives" }
+        }
+        let sigs: Vec<str> = [macro_form_signature(shown, g) for g in m.forms]
+        fail SyntaxError { at: err_at, what: "no overload of macro $shown (${std.text.join(sigs, ", ")}) fits ${slot.caller}, which ${gives[slot.caller.len() + 1..]}" }
+    }
+    let form: MacroForm = m.forms[chosen].clone()
+    // As `lambda x: m(x)` is written by hand, so the arguments are told apart from the names in the body as for any call.
+    let params: Vec<str> = [p.name.clone() for p in form.params if p.usual.len() == 0]
+    let synth = Call { name: m.name.clone(), args: [Expr.Column { path: [p.clone()], at: at } for p in params], at: at }
+    let around: Outer = f.scope(form, synth)?
+    let body: Expr = expand_for_lambda(mut f, form.value[0], .Tail)?
+    leave_macro_scope(mut f, move around)
+    if body is .Lambda { .. } { fail SyntaxError { at: err_at, what: lambda_macro_outside_error(shown) } }
+    Expr.Lambda { params: move params, body: move body, arrow: .None }
+}
+
+/// Expands arguments of a built-in call that takes a lambda (`list_transform`, `list_filter`, `list_reduce`, aliases, or `invoke`).
+priv fn expand_builtin_lambda_args(mut f: Filling, call: Call) -> Vec<Expr> fails { SyntaxError } {
+    if call.name == "invoke" {
+        let k: u64 = call.args.len() - 1
+        let slot = LambdaSlot { caller: "invoke", min: k, max: k }
+        let out: Vec<Expr> = [expand_for_lambda(mut f, call.args[0], .Slot(slot))?]
+        for i in 1..call.args.len() { out.push(f.over(call.args[i])?) }
+        return out
+    }
+    let folds: bool = call.name.ends_with("reduce")
+    let slot = LambdaSlot { caller: call.name.clone(), min: if folds { 2 } else { 1 }, max: if folds { 3 } else { 2 } }
+    let out: Vec<Expr> = [f.over(call.args[0])?, expand_for_lambda(mut f, call.args[1], .Slot(slot))?]
+    for i in 2..call.args.len() { out.push(f.over(call.args[i])?) }
+    out
+}
+
+/// If `body` in `CREATE MACRO` is an arrow expression `lhs -> rhs`:
+/// - When `lhs` is a tuple/row or an unbound parameter name, converts it directly to `.Lambda` and returns `(lambda, .None)`.
+/// - When `lhs` is a single parameter name of the macro (ambiguous with JSON `->`), keeps `body` as `json_extract` and returns `(body, .Some(arrow_at))`.
+priv fn macro_body_arrow(text: str, params: Vec<MacroParam>, body: Expr) -> (Expr, Option<u64>) fails { SyntaxError } {
+    let .Call { call } = body else { return (body.clone(), .None) }
+    if call.name != "json_extract" || call.args.len() != 2 || !text[call.at..].starts_with("->") { return (body.clone(), .None) }
+    match call.args[0] {
+        .Row { .. } => {
+            if arrow_lambda_of(text, body)? is .Some(lam) { return (lam, .None) }
+            return (body.clone(), .None)
+        }
+        .Call { call: row } if row.name == "row" => {
+            if arrow_lambda_of(text, body)? is .Some(lam) { return (lam, .None) }
+            return (body.clone(), .None)
+        }
+        .Column { path, .. } if path.len() == 1 => {
+            let is_param: bool = params.any(|q: MacroParam| -> bool { std.text.eq_ignore_ascii_case(q.name, path[0]) }) || is_ambient(path[0])
+            if is_param { return (body.clone(), .Some(call.at)) }
+            if arrow_lambda_of(text, body)? is .Some(lam) { return (lam, .None) }
+            return (body.clone(), .None)
+        }
+        _ => (body.clone(), .None),
+    }
+}
+
+/// Converts a macro form's ambiguous arrow body (`param -> body`) to `.Lambda` when called in a lambda position.
+priv fn arrow_form_as_lambda(form: MacroForm) -> Option<Expr> {
+    let .Some(arr_at) = form.arrow else { return .None }
+    let .Call { call } = form.value[0] else { return .None }
+    if call.args.len() != 2 { return .None }
+    let .Column { path, .. } = call.args[0] else { return .None }
+    if path.len() != 1 { return .None }
+    .Some(Expr.Lambda { params: [path[0].clone()], body: call.args[1].clone(), arrow: .Some(arr_at) })
+}

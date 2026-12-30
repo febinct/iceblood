@@ -37,9 +37,50 @@ priv fn check_arrow(b: Binder, arrow: Option<u64>) fails { exec.Error } {
     }
 }
 
+/// Whether `name` is the name of a built-in function.
+priv fn is_builtin_function_name(name: str) -> bool {
+    let low: str = std.text.lower(name)
+    if low.len() == 0 || low.contains(" ") { return false }
+    FUNCTION_NAMES.starts_with("$low ") || FUNCTION_NAMES.ends_with(" $low") || FUNCTION_NAMES.contains(" $low ")
+}
+
+/// Whether `e` is a `CASE` expression whose result branches contain a lambda.
+priv fn is_lambda_case(e: sql.Expr) -> bool {
+    match e {
+        .Case { whens, other, .. } => {
+            for i in 0..whens.len() / 2 {
+                if whens[2 * i + 1] is .Lambda { .. } || is_lambda_case(whens[2 * i + 1]) { return true }
+            }
+            for x in other { if x is .Lambda { .. } || is_lambda_case(x) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// If `e` is a bare or built-in-qualified name of a built-in function (e.g. `upper`), returns an error hint telling the caller to write a lambda.
+priv fn builtin_lambda_hint(e: sql.Expr, caller: str) -> Option<str> {
+    let .Column { path, .. } = e else { return .None }
+    if path.len() == 0 { return .None }
+    let fn_name: str = if path.len() == 1 { path[0].clone() }
+        else if path.len() == 2 && std.text.lower(path[0]) is "main" | "pg_catalog" { path[1].clone() }
+        else if path.len() == 3 && std.text.lower(path[0]) == "system" && std.text.lower(path[1]) is "main" | "pg_catalog" { path[2].clone() }
+        else { return .None }
+    if !is_builtin_function_name(fn_name) { return .None }
+    let shown: str = std.text.join(path, ".")
+    if caller.ends_with("reduce") {
+        return .Some("$caller takes a lambda, not a built-in function name; write `lambda x, y: $shown(x, y)`")
+    }
+    .Some("$caller takes a lambda, not a built-in function name; write `lambda x: $shown(x)`")
+}
+
 /// Binds the body of lambda `e`, whose parameters have these roles and types.
 priv fn bind_body_of(mut b: Binder, e: sql.Expr, roles: Vec<u64>, types: Vec<exec.Type>, name: str, at: u64) -> exec.Ex fails { exec.Error } {
-    let .Lambda { params, body, .. } = e else { fail at_error(at, "$name takes a lambda, as in `lambda x: x + 1`") }
+    let .Lambda { params, body, .. } = e else {
+        if is_lambda_case(e) { fail at_error(at, "CASE cannot choose among lambdas") }
+        if builtin_lambda_hint(e, name) is .Some(msg) { fail at_error(at, msg) }
+        fail at_error(at, "$name takes a lambda, as in `lambda x: x + 1`")
+    }
     let before: u64 = b.given.len()
     let level: u64 = b.depth
     let prev_frame: u64 = b.lambda_frame

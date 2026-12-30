@@ -348,7 +348,7 @@ priv fn Filling.within_other(mut f: Filling, e: Expr) -> Expr fails { SyntaxErro
     match e {
         .Column { .. } | .Call { .. } | .Binary { .. } | .Cast { .. } => f.within(e)?,
         .Star { table, drop, swap, rename } => .Star { table: table.clone(), drop: drop.clone(), swap: f.shown(swap)?, rename: rename.clone() },
-        .Columns { which, spread } => .Columns { which: f.over(which)?, spread: spread },
+        .Columns { which, spread } => .Columns { which: expand_for_lambda(mut f, which, .Slot(LambdaSlot { caller: "COLUMNS", min: 1, max: 1 }))?, spread: spread },
         .Number { .. } | .Text { .. } | .Bool(_) | .Null => e.clone(),
         .Parameter { index, .. } => {
             if index >= f.values.len() { return e.clone() }
@@ -392,11 +392,7 @@ priv fn Filling.within_other(mut f: Filling, e: Expr) -> Expr fails { SyntaxErro
             let x: Expr = f.over(arg)?
             .Like { arg: move x, pattern: f.over(pattern)?, escape: escape.clone(), fold: fold, negated: negated }
         }
-        .Case { operand, whens, other } => {
-            let first: Vec<Expr> = f.each(operand)?
-            let middle: Vec<Expr> = f.each(whens)?
-            .Case { operand: move first, whens: move middle, other: f.each(other)? }
-        }
+        .Case { operand, whens, other } => expand_case_lambda(mut f, operand, whens, other, .Tail)?,
         .Row { items } => .Row { items: f.each(items)? },
         .Lambda { params, body, arrow } => {
             // A parameter of its own hides the macro's.
@@ -406,7 +402,7 @@ priv fn Filling.within_other(mut f: Filling, e: Expr) -> Expr fails { SyntaxErro
             let b: Expr = f.over(body)?
             f.lambdas -= 1
             f.args = move around
-            .Lambda { params: params.clone(), body: move b, arrow: arrow }
+            .Lambda { params: params.clone(), body: move b, arrow: if arrow is .Some(a) { .Some(f.place(a)) } else { .None } }
         }
     }
 }
@@ -420,16 +416,22 @@ priv fn Filling.divided(mut f: Filling, op: BinaryOp, left: Expr, right: Expr) -
     .Call { call: Call { name: DIVIDED, args: [.Text { value: d.told() }, .Text { value: by }, left.clone(), right.clone()], at: 0 } }
 }
 
-pub fn Filling.called(mut f: Filling, call: Call) -> Expr fails { SyntaxError } {
+pub fn Filling.called(mut f: Filling, call: Call) -> Expr fails { SyntaxError } { expand_called(mut f, call, .None)? }
+
+priv fn expand_called(mut f: Filling, call: Call, want: LambdaWant) -> Expr fails { SyntaxError } {
     if call.method && call.args[0] is .Column { path, .. } {
         // `s.f(x)` calls macro f of schema s, if there is one, and else f with column s before x.
         let whole: Vec<str> = path.clone()
         whole.push(call.name.clone())
         let qualified: bool = f.kept.find_macro_index(whole, false) is .Some(_) || f.kept.find_macro_index(whole, true) is .Some(_) && f.kept.find_macro_index([call.name.clone()], false) is .None
-        if qualified { return f.called(Call { name: call.name.clone(), space: path.clone(), args: call.args[1..].to_vec(), method: false, built_in: false, ..call.clone() })? }
+        if qualified { return expand_called(mut f, Call { name: call.name.clone(), space: path.clone(), args: call.args[1..].to_vec(), method: false, built_in: false, ..call.clone() }, want)? }
     }
+    let full: Vec<str> = call.space.clone()
+    full.push(call.name.clone())
+    let found_macro: Option<Macro> = if call.built_in { built_in_macro(call.name) } else { f.macro_for_path(full) }
+    let builtin_lambda: bool = found_macro is .None && is_builtin_space(call.space) && (takes_lambda(call.name) && call.args.len() >= 2 || call.name == "invoke" && call.args.len() >= 1)
     let c = Call {
-        args: f.each(call.args)?,
+        args: if builtin_lambda { expand_builtin_lambda_args(mut f, call)? } else { f.each(call.args)? },
         named: f.named(call.named)?,
         order: f.order(call.order)?,
         filter: f.each(call.filter)?,
@@ -437,16 +439,22 @@ pub fn Filling.called(mut f: Filling, call: Call) -> Expr fails { SyntaxError } 
         ..call.clone()
     }
     if c.name is "json_transform" | "json_transform_strict" | "from_json" | "from_json_strict" && c.args.len() == 2 && f.kept.types.len() > 0 { c.args[1] = f.structure_said(c.args[1]) }
-    let full: Vec<str> = c.space.clone()
-    full.push(c.name.clone())
-    if (if c.built_in { built_in_macro(c.name) } else { f.macro_for_path(full) }) is .Some(m) {
+    if found_macro is .Some(m) {
         let shown: str = if c.space.len() > 0 { "${std.text.join(c.space, ".")}.${c.name}" } else { c.name.clone() }
         if c.star || c.order.len() > 0 || c.over.len() == 0 && (c.distinct || c.filter.len() > 0) { fail SyntaxError { at: call.at, what: "$shown is a macro, so only values can be in its parentheses and nothing after them" } }
         let form: MacroForm = f.enter_macro(m, c)?
         if form.value.len() == 0 { fail SyntaxError { at: call.at, what: "$shown makes a table, so it goes after FROM" } }
         let around: Outer = f.scope(form, c)?
-        let out: Expr = f.over(form.value[0])?
-        f.leave_macro(move around)
+        let inner_want: LambdaWant = if c.over.len() > 0 { .None } else if want is .Slot(_) { want.clone() } else { .Tail }
+        let out: Expr = if want is .Slot(_) && c.over.len() == 0 && arrow_form_as_lambda(form) is .Some(lam) {
+            f.over(lam)?
+        } else {
+            expand_for_lambda(mut f, form.value[0], inner_want)?
+        }
+        leave_macro_scope(mut f, move around)
+        if out is .Lambda { .. } && (want is .None || c.over.len() > 0) {
+            fail SyntaxError { at: f.call ?? call.at, what: lambda_macro_outside_error(shown) }
+        }
         if c.over.len() > 0 { return Expr.Call { call: Call { name: OVER, args: [move out], named: [], at: f.place(call.at), ..c } } }
         return out
     }
@@ -588,7 +596,7 @@ pub fn Filling.scope(mut f: Filling, form: MacroForm, c: Call) -> Outer fails { 
     before
 }
 
-priv fn Filling.leave_macro(mut f: Filling, move o: Outer) {
+priv fn leave_macro_scope(mut f: Filling, move o: Outer) {
     f.args = o.args.clone()
     f.call = o.call
     f.depth = o.depth
@@ -597,6 +605,8 @@ priv fn Filling.leave_macro(mut f: Filling, move o: Outer) {
     f.tables = o.tables
     f.around = o.around.clone()
 }
+
+priv fn Filling.leave_macro(mut f: Filling, move o: Outer) { leave_macro_scope(mut f, move o) }
 
 pub fn Filling.query(mut f: Filling, q: Query) -> Query fails { SyntaxError } {
     let around: u64 = f.named.len()
