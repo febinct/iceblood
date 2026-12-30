@@ -1,0 +1,275 @@
+/// Unit tests for dictionary code-run counting, filtered totals, and per-code histograms.
+namespace parquet
+
+/// Builds a dictionary-only chunk with `dict_len` entries of `width` bytes (4 or 8),
+/// optional nulls, and `pages` dictionary-encoded data pages whose codes lie in `0..used_len`.
+priv fn dict_chunk(seed: u64, dict_len: u64, used_len: u64, w: u64, most: u64, bits: u64, width: u64, optional: bool, all_null: bool = false) -> (Vec<u8>, u64, Vec<PageRef>, u64) {
+    let file: Vec<u8> = [0]
+    let body: Vec<u8> = []
+    for v in values(seed, dict_len, bits, width) { push_value(mut body, v, width) }
+    push_page(mut file, 2, dict_len, 0, body)
+    let first: u64 = file.len()
+    let refs: Vec<PageRef> = []
+    let total_rows: u64 = 0
+    for page in 0..2u64 {
+        let rows: u64 = 2500 + page * 1337
+        total_rows += rows
+        let from: u64 = file.len()
+        let data: Vec<u8> = []
+        let there: u64 = rows
+        if optional {
+            if all_null {
+                // Single RLE run of 0s covering all `rows` rows.
+                let levels: Vec<u8> = []
+                let hdr: u64 = rows << 1
+                while hdr >= 0x80 {
+                    levels.push(((hdr & 0x7f) | 0x80).to_u8())
+                    hdr >>= 7
+                }
+                levels.push(hdr.to_u8())
+                levels.push(0)
+                push_value(mut data, levels.len().to_i64(), 4)
+                data.push_bytes(levels)
+                there = 0
+            } else {
+                let (levels, set) = random_runs(seed + page * 17, rows, 1, 30)
+                push_value(mut data, levels.len().to_i64(), 4)
+                data.push_bytes(levels)
+                there = 0
+                for x in set[0..rows] { there += x.to_u64() }
+            }
+        }
+        if there > 0 {
+            let (codes, _) = random_runs_below(seed * 7 + page + 1, there, w, used_len, most)
+            data.push(w.to_u8())
+            data.push_bytes(codes)
+        }
+        push_page(mut file, 0, rows, 8, data)
+        refs.push(PageRef { rows: rows, at: from, len: file.len() - from, fetched: true })
+    }
+    (file, first, refs, total_rows)
+}
+
+/// Like `random_runs`, but constrains every generated code to `< limit` (testing non-power-of-two dicts and unused entries).
+@overflow(wrap)
+priv fn random_runs_below(seed: u64, n: u64, w: u64, limit: u64, most: u64) -> (Vec<u8>, Vec<u32>) {
+    if w == 0 { return ([], Vec.filled<u32>(n, 0)) }
+    let x: u64 = seed * 2 + 1
+    let out: Vec<u8> = []
+    let vals: Vec<u32> = []
+    let width: u64 = (w + 7) / 8
+    while vals.len() < n {
+        x = x * 6364136223846793005 + 1442695040888963407
+        let left: u64 = n - vals.len()
+        if (x >> 62) == 0 {
+            // RLE run (both short 1-byte header and long >127-row varint header).
+            let rlen: u64 = std.num.min(left, 1 + ((x >> 32) % 300))
+            let v: u32 = ((x >> 16) % limit).to_u32()
+            let hdr: u64 = rlen << 1
+            while hdr >= 0x80 {
+                out.push(((hdr & 0x7f) | 0x80).to_u8())
+                hdr >>= 7
+            }
+            out.push(hdr.to_u8())
+            for b in 0..width { out.push(((v >> (b * 8).to_u32()) & 255).to_u8()) }
+            for _ in 0..rlen { vals.push(v) }
+        } else {
+            let max_g: u64 = std.num.max(1, std.num.min(most, (left + 7) / 8))
+            let groups: u64 = 1 + ((x >> 40) % max_g)
+            let hdr: u64 = (groups << 1) | 1
+            while hdr >= 0x80 {
+                out.push(((hdr & 0x7f) | 0x80).to_u8())
+                hdr >>= 7
+            }
+            out.push(hdr.to_u8())
+            for _ in 0..groups {
+                let gvals: [u32; 8] = [0u32; 8]
+                for k in 0..8u64 {
+                    x = x * 6364136223846793005 + 1442695040888963407
+                    let v: u32 = ((x >> 20) % limit).to_u32()
+                    gvals[k] = v
+                    if vals.len() < n { vals.push(v) }
+                }
+                let acc: u64 = 0
+                let bits: u64 = 0
+                for k in 0..8u64 {
+                    acc |= gvals[k].to_u64() << bits
+                    bits += w
+                    while bits >= 8 {
+                        out.push((acc & 255).to_u8())
+                        acc >>= 8
+                        bits -= 8
+                    }
+                }
+            }
+        }
+    }
+    (out, vals)
+}
+
+test "filtered code-run counts, totals, and histograms match row-by-row decoding across bit widths" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    // Covers bw = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, power-of-two and non-power-of-two dicts,
+    // unused entries (used_len < dict_len), and dict_len > HIST_SUM_LIMIT (5000).
+    let shapes: Vec<(u64, u64, u64, u64)> = [
+        (1, 1, 0, 1),
+        (1, 1, 1, 5),
+        (2, 2, 1, 20),
+        (3, 2, 2, 12),
+        (5, 4, 3, 15),
+        (13, 10, 4, 25),
+        (31, 25, 5, 8),
+        (64, 50, 6, 16),
+        (100, 80, 7, 12),
+        (200, 150, 8, 30),
+        (256, 256, 8, 30),
+        (400, 300, 9, 10),
+        (3000, 2000, 12, 8),
+        (5000, 4000, 13, 8),
+        (65536, 4000, 16, 8),
+        (70000, 4000, 17, 4),
+    ]
+    let seed: u64 = 300
+    for (dict_len, used_len, w, most) in shapes {
+        for (bits, width) in [(32u64, 4u64), (64, 8)] {
+            for optional in [false, true] {
+                seed += 1
+                let (file, first, refs, rows) = dict_chunk(seed, dict_len, used_len, w, most, bits, width, optional)
+                let spec = ChunkSpec { codec: .Uncompressed, phys_type: if width == 4 { .Int32 } else { .Int64 }, optional: optional, rows: rows }
+                let src = Source { bytes: file, kept: none }
+                let read: ColumnCursor = cursor_open_pages(file, spec, (1, first - 1), refs.clone())?
+                let cnt_cur: ColumnCursor = cursor_open_pages(file, spec, (1, first - 1), refs.clone())?
+                let tot_cur: ColumnCursor = cursor_open_pages(file, spec, (1, first - 1), refs.clone())?
+                let hist_cur: ColumnCursor = cursor_open_pages(file, spec, (1, first - 1), refs.clone())?
+
+                let n_dict: u64 = cursor_dictionary(mut cnt_cur, src)? ?? 0
+                assert n_dict == dict_len
+                let _ = cursor_dictionary(mut tot_cur, src)?
+                // Build a deterministic predicate over dictionary entries (varies selectivity including 0%, 100%, mixed).
+                let passes: Vec<u8> = []
+                for i in 0..dict_len {
+                    let keep: bool = if seed % 5 == 0 { true } else if seed % 5 == 1 { false } else { (i * 7 + seed) % 3 != 0 }
+                    passes.push(if keep { 1u8 } else { 0u8 })
+                }
+                let dict_vals: Vec<i64> = [cursor_dictionary_int(cnt_cur, i) for i in 0..dict_len]
+                // Build a value-to-pass lookup by checking the same value predicate via dict index:
+                // Since random `values()` can theoretically repeat a value, test by checking the exact per-code truth.
+                cursor_set_passing(mut cnt_cur, passes.clone())
+                cursor_set_passing(mut tot_cur, passes.clone())
+
+                let hist: Vec<u32> = []
+                let got_nulls: u64 = cursor_code_counts(mut hist_cur, src, rows, mut hist)?
+                assert hist.len() == dict_len
+                // Unused entries must have zero count.
+                for i in used_len..dict_len { assert hist[i] == 0 }
+
+                // Compute reference from row-by-row decoding and cross-check histogram against it.
+                let ref_nulls: u64 = 0
+                let ref_non_null: u64 = 0
+                let ref_sum = Total {}
+                let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+                let valid: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+                let at: u64 = 0
+                while at < rows {
+                    let n: u64 = std.num.min(BATCH, rows - at)
+                    let nulls: bool = cursor_read_i64(mut read, src, n, mut out, mut valid)?
+                    for i in 0..n {
+                        if nulls && !bitset_test(valid, i) {
+                            ref_nulls += 1
+                            continue
+                        }
+                        ref_non_null += 1
+                        ref_sum.count += 1
+                        ref_sum.add(out[i] >> 63, out[i].to_u64())
+                    }
+                    at += n
+                }
+                assert got_nulls == ref_nulls
+
+                // Verify histogram reproduces exact non-null count and unfiltered 128-bit sum.
+                let hist_all = Total {}
+                let want_pass = Total {}
+                for i in 0..dict_len {
+                    let c: u64 = hist[i].to_u64()
+                    if c == 0 { continue }
+                    hist_all.count += c
+                    total_add_mul(mut hist_all, dict_vals[i], c)
+                    if passes[i] != 0 {
+                        want_pass.count += c
+                        total_add_mul(mut want_pass, dict_vals[i], c)
+                    }
+                }
+                assert hist_all.count == ref_non_null
+                assert hist_all == ref_sum
+
+                let got_cnt: u64 = cursor_count_passing(mut cnt_cur, src, rows)?
+                let got_tot: Total = cursor_total_passing(mut tot_cur, src, rows)?
+                assert got_cnt == want_pass.count
+                assert got_tot == want_pass
+            }
+        }
+    }
+}
+
+test "all-null dictionary chunk returns zero passing and full null count" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    for dict_len in [0u64, 5u64] {
+        let (file, first, refs, rows) = dict_chunk(901, dict_len, 0, 3, 4, 32, 4, true, true)
+        let spec = ChunkSpec { codec: .Uncompressed, phys_type: .Int32, optional: true, rows: rows }
+        let src = Source { bytes: file, kept: none }
+        let c1: ColumnCursor = cursor_open_pages(file, spec, (1, first - 1), refs.clone())?
+        let c2: ColumnCursor = cursor_open_pages(file, spec, (1, first - 1), refs.clone())?
+        let c3: ColumnCursor = cursor_open_pages(file, spec, (1, first - 1), refs.clone())?
+        let _ = cursor_dictionary(mut c1, src)?
+        let _ = cursor_dictionary(mut c2, src)?
+        cursor_set_passing(mut c1, Vec.filled<u8>(dict_len, 1))
+        cursor_set_passing(mut c2, Vec.filled<u8>(dict_len, 1))
+        assert cursor_count_passing(mut c1, src, rows)? == 0
+        assert cursor_total_passing(mut c2, src, rows)? == Total {}
+        let hist: Vec<u32> = []
+        assert cursor_code_counts(mut c3, src, rows, mut hist)? == rows
+        assert hist.len() == dict_len
+        for x in hist { assert x == 0 }
+    }
+}
+
+test "out-of-bounds dictionary codes fail cleanly in count_passing, total_passing, and code_counts" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    // Each case: (dict_len, rle_stream_bytes) with at least one code >= dict_len across bw=0,1,3,8,12,16,17.
+    let cases: Vec<(u64, Vec<u8>)> = [
+        (0, [0]),                                                    // bw=0, empty dict
+        (1, [1, 16, 1]),                                             // bw=1, RLE run val=1
+        (1, [1, 3, 0x80]),                                           // bw=1, bit-packed val=1
+        (5, [3, 3, 0x00, 0x00, 0xe0]),                               // bw=3, bit-packed code 7 >= 5
+        (70, [7, 3, 0x46, 0, 0, 0, 0, 0, 0]),                        // bw=7 (padded table), code 70 >= 70
+        (200, [8, 3, 200, 0, 0, 0, 0, 0, 0, 0]),                     // bw=8, bit-packed code 200 >= 200
+        (100, [12, 3, 0x64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),       // bw=12, bit-packed code 100 >= 100
+        (1000, [16, 3, 0xe8, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), // bw=16, code 1000 >= 1000
+        (5000, [17, 16, 0x88, 0x13, 0x00]),                          // bw=17, RLE run val=5000 >= 5000
+    ]
+    for (dict_len, codes) in cases {
+        let file: Vec<u8> = [0]
+        let dict_body: Vec<u8> = []
+        for i in 0..dict_len { push_value(mut dict_body, (i + 1).to_i64(), 8) }
+        push_page(mut file, 2, dict_len, 0, dict_body)
+        let from: u64 = file.len()
+        push_page(mut file, 0, 8, 8, codes)
+        let spec = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 8 }
+        let page: Vec<PageRef> = [PageRef { rows: 8, at: from, len: file.len() - from, fetched: true }]
+        let src = Source { bytes: file, kept: none }
+        let c1: ColumnCursor = cursor_open_pages(file, spec, (1, from - 1), page.clone())?
+        let c2: ColumnCursor = cursor_open_pages(file, spec, (1, from - 1), page.clone())?
+        let c3: ColumnCursor = cursor_open_pages(file, spec, (1, from - 1), page.clone())?
+        let _ = cursor_dictionary(mut c1, src)?
+        let _ = cursor_dictionary(mut c2, src)?
+        cursor_set_passing(mut c1, Vec.filled<u8>(dict_len, 1))
+        cursor_set_passing(mut c2, Vec.filled<u8>(dict_len, 1))
+        assert_err_eq(try { let _ = cursor_count_passing(mut c1, src, 8)?; .Ok(true) } catch { e => .Err(e) }, .InvalidDictionary)
+        assert_err_eq(try { let _ = cursor_total_passing(mut c2, src, 8)?; .Ok(true) } catch { e => .Err(e) }, .InvalidDictionary)
+        let hist: Vec<u32> = []
+        assert_err_eq(try { let _ = cursor_code_counts(mut c3, src, 8, mut hist)?; .Ok(true) } catch { e => .Err(e) }, .InvalidDictionary)
+    }
+}

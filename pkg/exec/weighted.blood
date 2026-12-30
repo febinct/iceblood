@@ -1,0 +1,113 @@
+/// Row-group totals (including filtered `COUNT(*)`) and weighted dictionary-entry grouping
+/// for `Crew`, without duplicating or altering the main batch grouping code.
+namespace exec
+
+/// Answers [[scan.Sink.totals]] for a single-branch worker, supporting both stateful sums/counts
+/// (`p.summed`) and zero-state `COUNT(*)` (`p.totals_ok`).
+priv fn worker_totals(mut s: Worker, shared: Work, rows: u64, group: scan.RowGroupTotals) -> bool {
+    if s.error is .Some(_) || shared.outlet is .Some(_) || !shared.cx.progs[s.branch].totals_ok { return false }
+    let .Values(of) = group else { return true }
+    if rows == 0 { return true }
+    let p: view Prog = shared.cx.progs[s.branch]
+    if p.states.len() > 0 && of.len() == 0 { return false }
+    if !s.ready { s = Worker.new(shared.cx, s.branch) }
+    if s.ticks.len() > 0 { s.tick(0, rows) }
+    let _ = s.groups.assign(s.regs, p.grouped_by(), 1, mut s.gid)
+    for i in 0..s.states.len() { s.states[i].add_total(of[p.summed[i]], rows, s.rows) }
+    if p.counts {
+        grow_with(mut s.rows, 1, 0)
+        s.rows[0] += rows.to_i64()
+    }
+    s.fed += rows
+    if s.ticks.len() > 0 { s.tick(s.ticks.len() - 1, 0) }
+    true
+}
+
+/// Answers [[scan.Sink.weighted]] / [[scan.Sink.weighted_mapped]] for a single-column `GROUP BY`
+/// worker where each row `i` of `b` represents `weights[i]` identical rows.
+@overflow(wrap)
+priv fn worker_weighted(
+    mut s: Worker, shared: Work, b: scan.Batch, names: [parquet.StrTable], weights: [u64], maps: Option<[std.ReadMap]>,
+) -> bool {
+    if s.error is .Some(_) || shared.outlet is .Some(_) { return false }
+    let p: view Prog = shared.cx.progs[s.branch]
+    let .Some(col) = p.weighted_col else { return false }
+    if p.weighted_tested && !(col < b.tested.len() && b.tested[col]) { return false }
+    if weights.len() == 0 { return true }
+    let n: u64 = b.n
+    if n == 0 || weights.len() != n { return n == 0 }
+    let total_weight: u64 = 0
+    for w in weights { total_weight += w }
+    if total_weight == 0 { return true }
+    if !s.ready { s = Worker.new(shared.cx, s.branch) }
+    s.scanned_rows += total_weight
+    s.next_texts(shared.cx, maps)
+    let has_ticks: bool = s.ticks.len() > 0
+    if has_ticks { s.tick(0, total_weight) }
+    let before_rows: Vec<u64> = if has_ticks { [t.rows for t in s.ticks] } else { [] }
+    let at: u64 = p.rows.to_u64()
+    s.regs[at].reset()
+    s.passing = 0
+    s.all_rows = true
+    s.lifted = false
+    for i in 0..n { s.regs[at].vals[i] = i.to_i64() }
+    let k: u64 = s.exec_only(shared.cx, shared.halt, b, names, 0, p.ins.len(), n, maps, .None)
+    s.all_rows = false
+    if has_ticks {
+        for x in p.ins { if x.op is .Stage(st) { s.ticks[st].rows = before_rows[st] + total_weight } }
+    }
+    if s.error is .Some(_) || k == 0 { return true }
+    if k != n { return false }
+    let by: view Vec<u32> = p.grouped_by()
+    s.check_key(by[0], n)
+    for st in p.states { s.check(st.arg, n) }
+    if s.error is .Some(_) { return true }
+    s.groups.only_counts = false
+    if s.loose > 0 { s.groups.add_all(s.regs, by, n, mut s.gid) } else if !s.groups.assign(s.regs, by, n, mut s.gid) {
+        s.finish_part(shared.cx)
+        let _ = s.groups.assign(s.regs, by, n, mut s.gid)
+    }
+    let groups: u64 = s.groups.n
+    for si in 0..s.states.len() {
+        let r: view Reg = s.regs[p.states[si].arg.to_u64()]
+        if r.nulls { s.states[si].start_counting(s.rows) }
+        s.states[si].grow(groups)
+        let is_sum: bool = p.states[si].kind == .SumInt
+        if is_sum && (!s.states[si].wide || s.states[si].bound > 0) { s.states[si].spill() }
+        if s.states[si].counted {
+            if r.nulls {
+                for i in 0..n {
+                    if ((r.valid[i >> 6] >> (i & 63)) & 1) == 1 {
+                        s.states[si].count[s.gid[i].to_u64()] += weights[i].to_i64()
+                    }
+                }
+            } else {
+                for i in 0..n { s.states[si].count[s.gid[i].to_u64()] += weights[i].to_i64() }
+            }
+        }
+        if is_sum {
+            for i in 0..n {
+                if r.nulls && ((r.valid[i >> 6] >> (i & 63)) & 1) == 0 { continue }
+                let g: u64 = s.gid[i].to_u64()
+                if Wide.of(r.vals[i]).mul(Wide { hi: 0, lo: weights[i] }) is .Some(prod) {
+                    s.states[si].add_wide(g, prod)
+                } else {
+                    s.states[si].over = true
+                }
+            }
+        }
+    }
+    if p.counts {
+        grow_with(mut s.rows, groups, 0)
+        for i in 0..n { s.rows[s.gid[i].to_u64()] += weights[i].to_i64() }
+    }
+    s.fed += n
+    s.batch_fed = n
+    s.took += n
+    if groups > s.limit { if s.took > MOST_TAKEN { s.set_aside(shared.cx) } } else if s.half == 0 && groups > s.limit / 2 { s.half = s.groups.asked }
+    let tight: bool = is_set(shared.tight)
+    s.hand_in_groups(shared.cx, shared.sets.ledger_of(s.branch))
+    s.relieve(shared.cx, tight, maps, shared.shared_page_room())
+    if has_ticks { s.tick(s.ticks.len() - 1, 0) }
+    true
+}

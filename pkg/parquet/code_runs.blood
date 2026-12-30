@@ -1,0 +1,834 @@
+/// Counting and summing dictionary-encoded columns directly from RLE and bit-packed code runs.
+///
+/// Serves filtered aggregates (`count(*)`, `count(col)`, `sum(col)`, `avg(col)`) and single-column
+/// `GROUP BY` over all-dictionary row groups without materializing selection bitmaps or per-row values.
+namespace parquet
+
+/// Maximum dictionary length for which [[cursor_total_passing]] builds an L1-resident histogram
+/// before reducing over passing dictionary entries.
+priv const HIST_SUM_LIMIT: u64 = 4096
+
+/// Whether [[cursor_total_passing]] can sum a dictionary-encoded integer column.
+pub fn cursor_dict_adds_up(c: ColumnCursor) -> bool {
+    c.pt is .Int32 | .Int64 && !c.leveled && !c.rowed && !c.loose && c.wants is .None && c.dict_high.len() == 0
+}
+
+/// Whether [[cursor_code_counts]] can deliver a dictionary-encoded text column.
+pub fn cursor_dict_texts(c: ColumnCursor) -> bool {
+    c.pt == .ByteArray && !c.raw && !c.loose && !c.leveled && !c.rowed && c.wants is .None && c.change == .None
+}
+
+/// Whether `c` has a loaded dictionary with `dict_len` entries.
+pub fn cursor_dict_len(c: ColumnCursor) -> u64 { c.dict_len }
+
+/// Whether dictionary entry `i` passed the predicate installed via [[cursor_set_passing]].
+@inline
+pub fn cursor_passing_at(c: ColumnCursor, i: u64) -> bool { i < c.passes.len() && c.passes[i] != 0 }
+
+/// Whether `c` rewrites values via `loose` conversions (`words_from`, `real_from`, var-len decimals).
+pub fn cursor_is_loose(c: ColumnCursor) -> bool { c.loose }
+
+/// Whether `c` has physical type `Boolean`.
+pub fn cursor_is_bool(c: ColumnCursor) -> bool { c.pt == .Boolean }
+
+/// Adds `x * count` (signed 64-bit times unsigned 64-bit, exact in 128 bits) to `t`.
+@inline
+@overflow(wrap)
+priv fn total_add_mul(mut t: Total, x: i64, count: u64) {
+    let neg: bool = x < 0
+    let mag: u64 = if neg { 0u64 - x.to_u64() } else { x.to_u64() }
+    let p: std.u64.Wide = std.u64.mul_wide(mag, count)
+    if neg {
+        let nlo: u64 = 0u64 - p.lo
+        let nhi: u64 = if p.lo == 0u64 { 0u64 - p.hi } else { p.hi ^ std.u64.MAX }
+        t.add(nhi.to_i64(), nlo)
+    } else {
+        t.add(p.hi.to_i64(), p.lo)
+    }
+}
+
+/// Counts passing rows among the next `n` rows of an all-dictionary column whose dictionary entries
+/// have been marked via [[cursor_set_passing]]. Null rows do not pass.
+@overflow(wrap)
+pub fn cursor_count_passing(mut c: ColumnCursor, file: Source, n: u64) -> u64 fails { Error } {
+    let total: u64 = 0
+    let left: u64 = n
+    while left > 0 {
+        let rows: u64 = cursor_segment(mut c, file, left)?
+        if c.mode != .Dict || c.passes.len() < c.dict_len { fail .InvalidDictionary }
+        let nn: u64 = cursor_non_null(c, rows)
+        if nn > 0 {
+            let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+            total += count_passing_codes(src, mut c.rle, nn, c.passes, c.dict_len, mut c.codes)?
+        }
+        cursor_advance(mut c, rows)
+        left -= rows
+    }
+    total
+}
+
+/// Counts and sums passing rows among the next `n` rows of an all-dictionary integer column whose
+/// dictionary entries have been marked via [[cursor_set_passing]]. Null rows do not pass.
+@overflow(wrap)
+pub fn cursor_total_passing(mut c: ColumnCursor, file: Source, n: u64) -> Total fails { Error }
+    requires cursor_dict_adds_up(c) && n <= std.u32.MAX.to_u64()
+{
+    if c.dict_loaded && c.dict_len <= HIST_SUM_LIMIT {
+        let counts: Vec<u32> = Vec.filled<u32>(c.dict_len, 0)
+        let left: u64 = n
+        while left > 0 {
+            let rows: u64 = cursor_segment(mut c, file, left)?
+            if c.mode != .Dict || c.passes.len() < c.dict_len || c.dict_high.len() > 0 { fail .InvalidDictionary }
+            let nn: u64 = cursor_non_null(c, rows)
+            if nn > 0 {
+                let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+                count_codes_hist(src, mut c.rle, nn, mut counts.slice_mut(0, c.dict_len), mut c.codes)?
+            }
+            cursor_advance(mut c, rows)
+            left -= rows
+        }
+        let out = Total {}
+        let words: bool = dict_in_words(c)
+        for i in 0..c.dict_len {
+            let cnt: u64 = counts[i].to_u64()
+            if cnt == 0 || c.passes[i] == 0 { continue }
+            let v: i64 = if words { c.sc.dict_i64[i] } else { c.sc.dict_i32[i].to_i64() }
+            out.count += cnt
+            total_add_mul(mut out, v, cnt)
+        }
+        return out
+    }
+    let out = Total {}
+    let left: u64 = n
+    while left > 0 {
+        let rows: u64 = cursor_segment(mut c, file, left)?
+        if c.mode != .Dict || c.passes.len() < c.dict_len || c.dict_high.len() > 0 { fail .InvalidDictionary }
+        let nn: u64 = cursor_non_null(c, rows)
+        if nn > 0 {
+            let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+            total_passing_codes(src, mut c.rle, nn, c.passes, c.dict_len, dict_in_words(c), c.sc.dict_i64, c.sc.dict_i32, mut c.codes, mut out)?
+        }
+        cursor_advance(mut c, rows)
+        left -= rows
+    }
+    out
+}
+
+/// Counts occurrences of each dictionary code across the next `n` rows of an all-dictionary column.
+/// Stores per-code counts in `counts[0..c.dict_len]` and returns the number of null rows.
+@overflow(wrap)
+pub fn cursor_code_counts(mut c: ColumnCursor, file: Source, n: u64, mut counts: Vec<u32>) -> u64 fails { Error }
+    requires n <= std.u32.MAX.to_u64()
+{
+    let ready: bool = false
+    let nulls: u64 = 0
+    let left: u64 = n
+    while left > 0 {
+        let rows: u64 = cursor_segment(mut c, file, left)?
+        if c.mode != .Dict { fail .InvalidDictionary }
+        if !ready {
+            counts.clear()
+            if c.dict_len > 0 { push_zeros(mut counts, c.dict_len) }
+            ready = true
+        }
+        let nn: u64 = cursor_non_null(c, rows)
+        nulls += rows - nn
+        if nn > 0 {
+            let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+            count_codes_hist(src, mut c.rle, nn, mut counts.slice_mut(0, c.dict_len), mut c.codes)?
+        }
+        cursor_advance(mut c, rows)
+        left -= rows
+    }
+    nulls
+}
+
+// ---------------------------------------------------------------------------
+// Direct counting of passing codes from RLE/bit-packed streams
+// ---------------------------------------------------------------------------
+
+/// Counts 1-bits in `src[at..at + len]`.
+@inline(always)
+@overflow(wrap)
+priv fn count_ones_bytes(src: [u8], at: u64, len: u64) -> u64 requires at + len <= src.len() {
+    let ones: u64 = 0
+    let i: u64 = 0
+    while i + 8 <= len {
+        ones += popcount64(std.bytes.load_u64_le(src, at + i))
+        i += 8
+    }
+    while i < len {
+        ones += popcount64(src[at + i].to_u64())
+        i += 1
+    }
+    ones
+}
+
+/// Counts passing 1-bit codes across `groups` groups (8 codes/byte). Returns `.None` on OOB code.
+@overflow(wrap)
+priv fn count_packed_w1(src: [u8], at: u64, groups: u64, passes: [u8], dict_len: u64) -> Option<u64>
+    requires dict_len >= 1 && dict_len <= passes.len() && at + groups <= src.len()
+{
+    let p0: bool = passes[0] != 0
+    if dict_len == 1 {
+        let i: u64 = 0
+        while i + 8 <= groups {
+            if std.bytes.load_u64_le(src, at + i) != 0 { return .None }
+            i += 8
+        }
+        while i < groups {
+            if src[at + i] != 0 { return .None }
+            i += 1
+        }
+        return .Some(if p0 { groups * 8 } else { 0 })
+    }
+    let p1: bool = passes[1] != 0
+    if p0 && p1 { return .Some(groups * 8) }
+    if !p0 && !p1 { return .Some(0) }
+    let ones: u64 = count_ones_bytes(src, at, groups)
+    .Some(if p1 { ones } else { groups * 8 - ones })
+}
+
+/// Counts passing codes across `groups` groups of `w`-bit codes (`2..=6`, `dict_len <= 64`) using SIMD swizzle + popcount.
+@overflow(wrap)
+priv fn count_packed_small<K: UnpackKind>(u: ByteUnpack16, tp: SmallPass, src: [u8], at: u64, w: u64, groups: u64) -> Option<u64>
+    requires w >= 2 && w <= 6 && tp.lim >= 1 && at + groups * w + 16 <= src.len()
+{
+    let vmax64 = std.simd.u8x64.splat(0)
+    let vmax16 = std.simd.u8x16.splat(0)
+    let step: u64 = 2 * w
+    let buf: [u8; 64] = [0u8; 64]
+    let total: u64 = 0
+    let chunks: u64 = groups / 8
+    for c in 0..chunks {
+        let p: u64 = at + c * 8 * w
+        if K.single() {
+            std.simd.u8x16.store(byte_unpack16_one(u, src, p), mut buf[0..64], 0)
+            std.simd.u8x16.store(byte_unpack16_one(u, src, p + step), mut buf[0..64], 16)
+            std.simd.u8x16.store(byte_unpack16_one(u, src, p + step * 2), mut buf[0..64], 32)
+            std.simd.u8x16.store(byte_unpack16_one(u, src, p + step * 3), mut buf[0..64], 48)
+        } else {
+            std.simd.u8x16.store(byte_unpack16_two(u, src, p), mut buf[0..64], 0)
+            std.simd.u8x16.store(byte_unpack16_two(u, src, p + step), mut buf[0..64], 16)
+            std.simd.u8x16.store(byte_unpack16_two(u, src, p + step * 2), mut buf[0..64], 32)
+            std.simd.u8x16.store(byte_unpack16_two(u, src, p + step * 3), mut buf[0..64], 48)
+        }
+        let codes: simd<u8, 64> = std.simd.u8x64.load(buf[0..64], 0)
+        vmax64 = std.simd.u8x64.max(vmax64, codes)
+        total += popcount64(small_pass_test64(tp, codes))
+    }
+    let g: u64 = chunks * 8
+    while g + 2 <= groups {
+        let p: u64 = at + g * w
+        let codes: simd<u8, 16> = if K.single() { byte_unpack16_one(u, src, p) } else { byte_unpack16_two(u, src, p) }
+        vmax16 = std.simd.u8x16.max(vmax16, codes)
+        total += popcount64(small_pass_test16(tp, codes))
+        g += 2
+    }
+    if g < groups {
+        let p: u64 = at + g * w
+        let lo8 = std.simd.u8x16.from_array([255u8, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        let codes: simd<u8, 16> = (if K.single() { byte_unpack16_one(u, src, p) } else { byte_unpack16_two(u, src, p) }) & lo8
+        vmax16 = std.simd.u8x16.max(vmax16, codes)
+        total += popcount64(small_pass_test16(tp, codes) & 0xff)
+    }
+    if (vmax64 >= std.simd.u8x64.splat(tp.lim)).any() || (vmax16 >= std.simd.u8x16.splat(tp.lim)).any() { return .None }
+    .Some(total)
+}
+
+/// Counts passing codes across `groups` groups of constant width `W` (`7..=16`).
+@inline(never)
+@overflow(wrap)
+priv fn count_packed_const<W: WideWidth>(src: [u8], at: u64, groups: u64, passes: [u8], dict_len: u64) -> Option<u64>
+    requires at + groups * W.w() + 16 <= src.len() && dict_len <= passes.len()
+{
+    if groups == 0 { return .Some(0) }
+    let w: u64 = W.w()
+    let hi_off: u64 = (4 * w) >> 3
+    let hi_bit: u64 = (4 * w) & 7
+    let mask: u64 = (1u64 << w) - 1
+    let bytes: u64 = groups * w
+    // The rest shrinks by a group at a time, so that its length alone bounds the loops: with a counted loop beside the
+    // bounds checks, LLVM divides 128-bit numbers for the trip count, and Windows has no function for that.
+    let rest: [u8] = src[at..at + bytes + 16]
+    let full_table: u64 = 1u64 << w
+    let total: u64 = 0
+    if passes.len() >= full_table {
+        let table: [u8] = passes[0..full_table]
+        let err: u64 = 0
+        while rest.len() >= w + 16 {
+            let lo: u64 = std.bytes.load_u64_le(rest, 0)
+            let hi: u64 = std.bytes.load_u64_le(rest, hi_off) >> hi_bit
+            let b0: u64 = table[lo & mask].to_u64()
+            let b1: u64 = table[(lo >> w) & mask].to_u64()
+            let b2: u64 = table[(lo >> (w * 2)) & mask].to_u64()
+            let b3: u64 = table[(lo >> (w * 3)) & mask].to_u64()
+            let b4: u64 = table[hi & mask].to_u64()
+            let b5: u64 = table[(hi >> w) & mask].to_u64()
+            let b6: u64 = table[(hi >> (w * 2)) & mask].to_u64()
+            let b7: u64 = table[(hi >> (w * 3)) & mask].to_u64()
+            err |= b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+            total += ((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7))
+            rest = rest[w..rest.len()]
+        }
+        return if (err & PASS_INVALID.to_u64()) == 0 { .Some(total) } else { .None }
+    }
+    let live: [u8] = passes[0..dict_len]
+    while rest.len() >= w + 16 {
+        let lo: u64 = std.bytes.load_u64_le(rest, 0)
+        let hi: u64 = std.bytes.load_u64_le(rest, hi_off) >> hi_bit
+        let c0: u64 = lo & mask
+        let c1: u64 = (lo >> w) & mask
+        let c2: u64 = (lo >> (w * 2)) & mask
+        let c3: u64 = (lo >> (w * 3)) & mask
+        let c4: u64 = hi & mask
+        let c5: u64 = (hi >> w) & mask
+        let c6: u64 = (hi >> (w * 2)) & mask
+        let c7: u64 = (hi >> (w * 3)) & mask
+        if c0 >= dict_len || c1 >= dict_len || c2 >= dict_len || c3 >= dict_len || c4 >= dict_len || c5 >= dict_len || c6 >= dict_len || c7 >= dict_len {
+            return .None
+        }
+        total += ((live[c0].to_u64() + live[c1].to_u64()) + (live[c2].to_u64() + live[c3].to_u64()))
+            + ((live[c4].to_u64() + live[c5].to_u64()) + (live[c6].to_u64() + live[c7].to_u64()))
+        rest = rest[w..rest.len()]
+    }
+    .Some(total)
+}
+
+/// Fallback for widths `2..=6` when `dict_len > 64`.
+@overflow(wrap)
+priv fn count_packed_narrow(src: [u8], at: u64, w: u64, groups: u64, passes: [u8], dict_len: u64) -> Option<u64>
+    requires w >= 2 && w <= 6 && dict_len <= passes.len() && at + groups * w + 16 <= src.len()
+{
+    let mask: u64 = (1u64 << w) - 1
+    let live: [u8] = passes[0..dict_len]
+    let s: [u8] = src[at..at + groups * w + 16]
+    let total: u64 = 0
+    let p: u64 = 0
+    for _ in 0..groups {
+        let lo: u64 = std.bytes.load_u64_le(s, p)
+        for i in 0..8u64 {
+            let c: u64 = (lo >> (i * w)) & mask
+            if c >= dict_len { return .None }
+            total += live[c].to_u64()
+        }
+        p += w
+    }
+    .Some(total)
+}
+
+/// Dispatches bit-packed passing count for widths `1..=16`, using precomputed `u` and `tp` when `w <= 6 && dict_len <= 64`.
+@inline(always)
+@overflow(wrap)
+priv fn count_packed_passing(src: [u8], at: u64, w: u64, groups: u64, passes: [u8], dict_len: u64, u: ByteUnpack16, tp: SmallPass) -> Option<u64>
+    requires w >= 1 && w <= 16 && dict_len >= 1 && dict_len <= passes.len()
+{
+    if w == 1 {
+        if at + groups > src.len() { return .None }
+        return count_packed_w1(src, at, groups, passes, dict_len)
+    }
+    if at + groups * w + 16 > src.len() { return .None }
+    if w <= 6 && dict_len <= 64 {
+        return if w == 2 || w == 4 { count_packed_small<SingleByte>(u, tp, src, at, w, groups) } else { count_packed_small<PairByte>(u, tp, src, at, w, groups) }
+    }
+    match w {
+        7 => count_packed_const<W7>(src, at, groups, passes, dict_len)
+        8 => count_packed_const<W8>(src, at, groups, passes, dict_len)
+        9 => count_packed_const<W9>(src, at, groups, passes, dict_len)
+        10 => count_packed_const<W10>(src, at, groups, passes, dict_len)
+        11 => count_packed_const<W11>(src, at, groups, passes, dict_len)
+        12 => count_packed_const<W12>(src, at, groups, passes, dict_len)
+        13 => count_packed_const<W13>(src, at, groups, passes, dict_len)
+        14 => count_packed_const<W14>(src, at, groups, passes, dict_len)
+        15 => count_packed_const<W15>(src, at, groups, passes, dict_len)
+        16 => count_packed_const<W16>(src, at, groups, passes, dict_len)
+        _ => count_packed_narrow(src, at, w, groups, passes, dict_len)
+    }
+}
+
+/// Fast loop for 1-byte RLE/bit-packed headers (`bw` in `1..=16`), returning `(done, passing)`.
+@overflow(wrap)
+priv fn short_count_passing_runs(src: [u8], mut st: RleState, n: u64, passes: [u8], dict_len: u64, u: ByteUnpack16, tp: SmallPass) -> (u64, u64) fails { Error }
+    requires st.bw >= 1 && st.bw <= 16 && dict_len >= 1 && dict_len <= passes.len()
+{
+    let w: u64 = st.bw
+    let width: u64 = (w + 7) / 8
+    let keep: u32 = std.u32.MAX >> (32 - width * 8).to_u32()
+    let pad: u64 = if w == 1 { 0 } else { 16 }
+    let pos: u64 = st.pos
+    let done: u64 = 0
+    let total: u64 = 0
+    while pos + 5 <= src.len() {
+        let hdr: u64 = src[pos].to_u64()
+        let k: u64 = hdr >> 1
+        if hdr >= 128 || k == 0 { break }
+        if hdr & 1 == 0 {
+            if done + k > n { break }
+            let v: u64 = (std.bytes.load_u32_le(src, pos + 1) & keep).to_u64()
+            if v >= dict_len { fail .InvalidDictionary }
+            if passes[v] != 0 { total += k }
+            pos += 1 + width
+            done += k
+        } else {
+            if pos + 1 + k * w + pad > src.len() || done + k * 8 > n { break }
+            let .Some(hit) = count_packed_passing(src, pos + 1, w, k, passes, dict_len, u, tp) else { fail .InvalidDictionary }
+            total += hit
+            pos += 1 + k * w
+            done += k * 8
+        }
+    }
+    st.pos = pos
+    (done, total)
+}
+
+/// Counts passing codes in the next `n` entries of an RLE/bit-packed dictionary stream.
+@overflow(wrap)
+priv fn count_passing_codes(src: [u8], mut st: RleState, n: u64, passes: [u8], dict_len: u64, mut codes: Vec<u32>) -> u64 fails { Error }
+    requires dict_len <= passes.len() && codes.len() >= BATCH
+{
+    if n == 0 { return 0 }
+    if dict_len == 0 { fail .InvalidDictionary }
+    if st.bw == 0 { return if passes[0] != 0 { n } else { 0 } }
+    let w: u64 = st.bw
+    let pad: u64 = if w == 1 { 0 } else { 16 }
+    let use_small: bool = w <= 6 && dict_len <= 64
+    let u: ByteUnpack16 = byte_unpack16_of(if use_small { w } else { 1 })
+    let tp: SmallPass = small_pass_of(passes[0..if use_small { dict_len } else { 1 }])
+    let total: u64 = 0
+    let left: u64 = n
+    while left > 0 {
+        if st.run_left > 0 {
+            let take: u64 = if left < st.run_left { left } else { st.run_left }
+            let v: u64 = st.run_val.to_u64()
+            if v >= dict_len { fail .InvalidDictionary }
+            if passes[v] != 0 { total += take }
+            st.run_left -= take
+            left -= take
+            continue
+        }
+        if st.lit_left == 0 {
+            if w <= 16 && st.pos + 5 <= src.len() && src[st.pos] < 128 {
+                let (done, hit) = short_count_passing_runs(src, mut st, left, passes, dict_len, u, tp)?
+                left -= done
+                total += hit
+                if left == 0 { break }
+            }
+            rle_next_run(src, mut st)?
+            continue
+        }
+        if w <= 16 {
+            let take: u64 = if left < st.lit_left { left } else { st.lit_left }
+            let base: u64 = st.pos
+            let idx: u64 = st.lit_idx
+            let k: u64 = 0
+            while k < take && ((idx + k) & 7) != 0 {
+                let code: u64 = unpack1(src, base, (idx + k) * w, w).to_u64()
+                if code >= dict_len { fail .InvalidDictionary }
+                if passes[code] != 0 { total += 1 }
+                k += 1
+            }
+            let at: u64 = base + (idx + k) / 8 * w
+            let room: u64 = if src.len() - at >= pad { (src.len() - at - pad) / w } else { 0 }
+            let want: u64 = (take - k) / 8
+            let g: u64 = if want < room { want } else { room }
+            if g > 0 {
+                let .Some(hit) = count_packed_passing(src, at, w, g, passes, dict_len, u, tp) else { fail .InvalidDictionary }
+                total += hit
+                k += g * 8
+            }
+            while k < take {
+                let code: u64 = unpack1(src, base, (idx + k) * w, w).to_u64()
+                if code >= dict_len { fail .InvalidDictionary }
+                if passes[code] != 0 { total += 1 }
+                k += 1
+            }
+            rle_use_literals(mut st, take)
+            left -= take
+            continue
+        }
+        let take: u64 = std.num.min(std.num.min(left, st.lit_left), BATCH)
+        rle_fill(src, mut st, take, mut codes.slice_mut(0, take))?
+        if codes_max(codes[0..take]).to_u64() >= dict_len { fail .InvalidDictionary }
+        for code in codes[0..take] { total += passes[code.to_u64()].to_u64() }
+        left -= take
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Direct sum of passing codes (fallback when dictionary > HIST_SUM_LIMIT)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn total_passing_codes(
+    src: [u8], mut st: RleState, n: u64, passes: [u8], dict_len: u64, in_words: bool, dict_i64: [i64], dict_i32: [i32], mut codes: Vec<u32>, mut out: Total,
+) fails { Error }
+    requires dict_len <= passes.len() && codes.len() >= BATCH
+{
+    if n == 0 { return }
+    if dict_len == 0 { fail .InvalidDictionary }
+    if st.bw == 0 {
+        if passes[0] != 0 {
+            let v: i64 = if in_words { dict_i64[0] } else { dict_i32[0].to_i64() }
+            out.count += n
+            total_add_mul(mut out, v, n)
+        }
+        return
+    }
+    let left: u64 = n
+    while left > 0 {
+        if st.run_left > 0 {
+            let take: u64 = if left < st.run_left { left } else { st.run_left }
+            let v_idx: u64 = st.run_val.to_u64()
+            if v_idx >= dict_len { fail .InvalidDictionary }
+            if passes[v_idx] != 0 {
+                let v: i64 = if in_words { dict_i64[v_idx] } else { dict_i32[v_idx].to_i64() }
+                out.count += take
+                total_add_mul(mut out, v, take)
+            }
+            st.run_left -= take
+            left -= take
+            continue
+        }
+        if st.lit_left == 0 {
+            rle_next_run(src, mut st)?
+            continue
+        }
+        let take: u64 = std.num.min(std.num.min(left, st.lit_left), BATCH)
+        rle_fill(src, mut st, take, mut codes.slice_mut(0, take))?
+        if codes_max(codes[0..take]).to_u64() >= dict_len { fail .InvalidDictionary }
+        let hit: u64 = 0
+        let (high, low): (i64, i64) = (0, 0)
+        if in_words {
+            for code in codes[0..take] {
+                let ci: u64 = code.to_u64()
+                if passes[ci] != 0 {
+                    let v: i64 = dict_i64[ci]
+                    hit += 1
+                    high += v >> 32
+                    low += v & 0xffff_ffff
+                }
+            }
+        } else {
+            for code in codes[0..take] {
+                let ci: u64 = code.to_u64()
+                if passes[ci] != 0 {
+                    let v: i64 = dict_i32[ci].to_i64()
+                    hit += 1
+                    high += v >> 32
+                    low += v & 0xffff_ffff
+                }
+            }
+        }
+        out.count += hit
+        out.add(high >> 32, high.to_u64() << 32)
+        out.add(0, low.to_u64())
+        left -= take
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-code histogram from RLE/bit-packed streams
+// ---------------------------------------------------------------------------
+
+/// Accumulates 1-bit packed groups into `counts`.
+@overflow(wrap)
+priv fn hist_packed_w1(src: [u8], at: u64, groups: u64, mut counts: [u32]) -> bool
+    requires counts.len() >= 1 && at + groups <= src.len()
+{
+    if counts.len() == 1 {
+        let i: u64 = 0
+        while i + 8 <= groups {
+            if std.bytes.load_u64_le(src, at + i) != 0 { return false }
+            i += 8
+        }
+        while i < groups {
+            if src[at + i] != 0 { return false }
+            i += 1
+        }
+        counts[0] += (groups * 8).to_u32()
+        return true
+    }
+    let ones: u64 = count_ones_bytes(src, at, groups)
+    counts[1] += ones.to_u32()
+    counts[0] += (groups * 8 - ones).to_u32()
+    true
+}
+
+/// Accumulates `w`-bit packed groups (`2..=7`) directly into `counts` from one `u64` load per 8-code group.
+@inline(never)
+@overflow(wrap)
+priv fn hist_packed_le7(src: [u8], at: u64, w: u64, groups: u64, mut counts: [u32]) -> bool
+    requires w >= 2 && w <= 7 && at + groups * w + 8 <= src.len()
+{
+    let dl: u64 = counts.len()
+    let mask: u64 = (1u64 << w) - 1
+    let safe_all: bool = (1u64 << w) <= dl
+    let s: [u8] = src[at..at + groups * w + 8]
+    let p: u64 = 0
+    if safe_all {
+        for _ in 0..groups {
+            let lo: u64 = std.bytes.load_u64_le(s, p)
+            counts[lo & mask] += 1
+            counts[(lo >> w) & mask] += 1
+            counts[(lo >> (w * 2)) & mask] += 1
+            counts[(lo >> (w * 3)) & mask] += 1
+            counts[(lo >> (w * 4)) & mask] += 1
+            counts[(lo >> (w * 5)) & mask] += 1
+            counts[(lo >> (w * 6)) & mask] += 1
+            counts[(lo >> (w * 7)) & mask] += 1
+            p += w
+        }
+        return true
+    }
+    for _ in 0..groups {
+        let lo: u64 = std.bytes.load_u64_le(s, p)
+        let c0: u64 = lo & mask
+        let c1: u64 = (lo >> w) & mask
+        let c2: u64 = (lo >> (w * 2)) & mask
+        let c3: u64 = (lo >> (w * 3)) & mask
+        let c4: u64 = (lo >> (w * 4)) & mask
+        let c5: u64 = (lo >> (w * 5)) & mask
+        let c6: u64 = (lo >> (w * 6)) & mask
+        let c7: u64 = (lo >> (w * 7)) & mask
+        if c0 >= dl || c1 >= dl || c2 >= dl || c3 >= dl || c4 >= dl || c5 >= dl || c6 >= dl || c7 >= dl { return false }
+        counts[c0] += 1; counts[c1] += 1; counts[c2] += 1; counts[c3] += 1
+        counts[c4] += 1; counts[c5] += 1; counts[c6] += 1; counts[c7] += 1
+        p += w
+    }
+    true
+}
+
+/// Accumulates 8-bit packed groups directly into `counts`.
+@inline(never)
+@overflow(wrap)
+priv fn hist_packed_w8(src: [u8], at: u64, groups: u64, mut counts: [u32]) fails { Error }
+    requires at + groups * 8 <= src.len()
+{
+    let dl: u64 = counts.len()
+    let ss: [u8] = src[at..at + groups * 8]
+    if dl < 256 { check_dict_oob_simd(ss, 8, dl)? }
+    let j: u64 = 0
+    while j < ss.len() {
+        counts[ss[j].to_u64()] += 1
+        counts[ss[j + 1].to_u64()] += 1
+        counts[ss[j + 2].to_u64()] += 1
+        counts[ss[j + 3].to_u64()] += 1
+        counts[ss[j + 4].to_u64()] += 1
+        counts[ss[j + 5].to_u64()] += 1
+        counts[ss[j + 6].to_u64()] += 1
+        counts[ss[j + 7].to_u64()] += 1
+        j += 8
+    }
+}
+
+/// Accumulates 16-bit packed groups directly into `counts`.
+@inline(never)
+@overflow(wrap)
+priv fn hist_packed_w16(src: [u8], at: u64, groups: u64, mut counts: [u32]) fails { Error }
+    requires at + groups * 16 <= src.len()
+{
+    let dl: u64 = counts.len()
+    let ss: [u8] = src[at..at + groups * 16]
+    if dl < 65536 { check_dict_oob_simd(ss, 16, dl)? }
+    let j: u64 = 0
+    while j < ss.len() {
+        counts[std.bytes.load_u16_le(ss, j).to_u64()] += 1
+        counts[std.bytes.load_u16_le(ss, j + 2).to_u64()] += 1
+        counts[std.bytes.load_u16_le(ss, j + 4).to_u64()] += 1
+        counts[std.bytes.load_u16_le(ss, j + 6).to_u64()] += 1
+        j += 8
+    }
+}
+
+/// Accumulates constant-width `W` (`9..=15`) packed groups directly into `counts`.
+@inline(never)
+@overflow(wrap)
+priv fn hist_packed_const<W: WideWidth>(src: [u8], at: u64, groups: u64, mut counts: [u32]) -> bool
+    requires at + groups * W.w() + 16 <= src.len()
+{
+    let w: u64 = W.w()
+    let dl: u64 = counts.len()
+    let hi_off: u64 = (4 * w) >> 3
+    let hi_bit: u64 = (4 * w) & 7
+    let mask: u64 = (1u64 << w) - 1
+    let safe_all: bool = (1u64 << w) <= dl
+    let s: [u8] = src[at..at + groups * w + 16]
+    let p: u64 = 0
+    if safe_all {
+        for _ in 0..groups {
+            let lo: u64 = std.bytes.load_u64_le(s, p)
+            let hi: u64 = std.bytes.load_u64_le(s, p + hi_off) >> hi_bit
+            counts[lo & mask] += 1
+            counts[(lo >> w) & mask] += 1
+            counts[(lo >> (w * 2)) & mask] += 1
+            counts[(lo >> (w * 3)) & mask] += 1
+            counts[hi & mask] += 1
+            counts[(hi >> w) & mask] += 1
+            counts[(hi >> (w * 2)) & mask] += 1
+            counts[(hi >> (w * 3)) & mask] += 1
+            p += w
+        }
+        return true
+    }
+    for _ in 0..groups {
+        let lo: u64 = std.bytes.load_u64_le(s, p)
+        let hi: u64 = std.bytes.load_u64_le(s, p + hi_off) >> hi_bit
+        let c0: u64 = lo & mask
+        let c1: u64 = (lo >> w) & mask
+        let c2: u64 = (lo >> (w * 2)) & mask
+        let c3: u64 = (lo >> (w * 3)) & mask
+        let c4: u64 = hi & mask
+        let c5: u64 = (hi >> w) & mask
+        let c6: u64 = (hi >> (w * 2)) & mask
+        let c7: u64 = (hi >> (w * 3)) & mask
+        if c0 >= dl || c1 >= dl || c2 >= dl || c3 >= dl || c4 >= dl || c5 >= dl || c6 >= dl || c7 >= dl { return false }
+        counts[c0] += 1; counts[c1] += 1; counts[c2] += 1; counts[c3] += 1
+        counts[c4] += 1; counts[c5] += 1; counts[c6] += 1; counts[c7] += 1
+        p += w
+    }
+    true
+}
+
+/// Dispatches bit-packed histogram accumulation for widths `1..=16`.
+@inline(always)
+@overflow(wrap)
+priv fn hist_packed_groups(src: [u8], at: u64, w: u64, groups: u64, mut counts: [u32]) fails { Error }
+    requires w >= 1 && w <= 16 && counts.len() >= 1
+{
+    if w == 1 {
+        if at + groups > src.len() || !hist_packed_w1(src, at, groups, mut counts) { fail .InvalidDictionary }
+        return
+    }
+    if w == 8 {
+        if at + groups * 8 > src.len() { fail .Truncated }
+        hist_packed_w8(src, at, groups, mut counts)?
+        return
+    }
+    if w == 16 {
+        if at + groups * 16 > src.len() { fail .Truncated }
+        hist_packed_w16(src, at, groups, mut counts)?
+        return
+    }
+    if w <= 7 {
+        if at + groups * w + 8 > src.len() || !hist_packed_le7(src, at, w, groups, mut counts) { fail .InvalidDictionary }
+        return
+    }
+    if at + groups * w + 16 > src.len() { fail .Truncated }
+    let ok: bool = match w {
+        9 => hist_packed_const<W9>(src, at, groups, mut counts)
+        10 => hist_packed_const<W10>(src, at, groups, mut counts)
+        11 => hist_packed_const<W11>(src, at, groups, mut counts)
+        12 => hist_packed_const<W12>(src, at, groups, mut counts)
+        13 => hist_packed_const<W13>(src, at, groups, mut counts)
+        14 => hist_packed_const<W14>(src, at, groups, mut counts)
+        15 => hist_packed_const<W15>(src, at, groups, mut counts)
+        _ => false
+    }
+    if !ok { fail .InvalidDictionary }
+}
+
+/// Fast loop for 1-byte headers (`bw` in `1..=16`), returning how many codes were accumulated.
+@overflow(wrap)
+priv fn short_hist_runs(src: [u8], mut st: RleState, n: u64, mut counts: [u32]) -> u64 fails { Error }
+    requires st.bw >= 1 && st.bw <= 16 && counts.len() >= 1
+{
+    let w: u64 = st.bw
+    let width: u64 = (w + 7) / 8
+    let keep: u32 = std.u32.MAX >> (32 - width * 8).to_u32()
+    let pad: u64 = if w == 1 || w == 8 || w == 16 { 0 } else if w <= 7 { 8 } else { 16 }
+    let dl: u64 = counts.len()
+    let pos: u64 = st.pos
+    let done: u64 = 0
+    while pos + 5 <= src.len() {
+        let hdr: u64 = src[pos].to_u64()
+        let k: u64 = hdr >> 1
+        if hdr >= 128 || k == 0 { break }
+        if hdr & 1 == 0 {
+            if done + k > n { break }
+            let v: u64 = (std.bytes.load_u32_le(src, pos + 1) & keep).to_u64()
+            if v >= dl { fail .InvalidDictionary }
+            counts[v] += k.to_u32()
+            pos += 1 + width
+            done += k
+        } else {
+            if pos + 1 + k * w + pad > src.len() || done + k * 8 > n { break }
+            hist_packed_groups(src, pos + 1, w, k, mut counts)?
+            pos += 1 + k * w
+            done += k * 8
+        }
+    }
+    st.pos = pos
+    done
+}
+
+/// Accumulates per-code counts for the next `n` entries of an RLE/bit-packed dictionary stream.
+@overflow(wrap)
+priv fn count_codes_hist(src: [u8], mut st: RleState, n: u64, mut counts: [u32], mut codes: Vec<u32>) fails { Error }
+    requires codes.len() >= BATCH
+{
+    if n == 0 { return }
+    let dl: u64 = counts.len()
+    if dl == 0 { fail .InvalidDictionary }
+    if st.bw == 0 {
+        counts[0] += n.to_u32()
+        return
+    }
+    let w: u64 = st.bw
+    let pad: u64 = if w == 1 || w == 8 || w == 16 { 0 } else if w <= 7 { 8 } else { 16 }
+    let left: u64 = n
+    while left > 0 {
+        if st.run_left > 0 {
+            let take: u64 = if left < st.run_left { left } else { st.run_left }
+            let v: u64 = st.run_val.to_u64()
+            if v >= dl { fail .InvalidDictionary }
+            counts[v] += take.to_u32()
+            st.run_left -= take
+            left -= take
+            continue
+        }
+        if st.lit_left == 0 {
+            if w <= 16 && st.pos + 5 <= src.len() && src[st.pos] < 128 {
+                let done: u64 = short_hist_runs(src, mut st, left, mut counts)?
+                left -= done
+                if left == 0 { break }
+            }
+            rle_next_run(src, mut st)?
+            continue
+        }
+        if w <= 16 {
+            let take: u64 = if left < st.lit_left { left } else { st.lit_left }
+            let base: u64 = st.pos
+            let idx: u64 = st.lit_idx
+            let k: u64 = 0
+            while k < take && ((idx + k) & 7) != 0 {
+                let code: u64 = unpack1(src, base, (idx + k) * w, w).to_u64()
+                if code >= dl { fail .InvalidDictionary }
+                counts[code] += 1
+                k += 1
+            }
+            let at: u64 = base + (idx + k) / 8 * w
+            let room: u64 = if src.len() - at >= pad { (src.len() - at - pad) / w } else { 0 }
+            let want: u64 = (take - k) / 8
+            let g: u64 = if want < room { want } else { room }
+            if g > 0 {
+                hist_packed_groups(src, at, w, g, mut counts)?
+                k += g * 8
+            }
+            while k < take {
+                let code: u64 = unpack1(src, base, (idx + k) * w, w).to_u64()
+                if code >= dl { fail .InvalidDictionary }
+                counts[code] += 1
+                k += 1
+            }
+            rle_use_literals(mut st, take)
+            left -= take
+            continue
+        }
+        let take: u64 = std.num.min(std.num.min(left, st.lit_left), BATCH)
+        rle_fill(src, mut st, take, mut codes.slice_mut(0, take))?
+        if codes_max(codes[0..take]).to_u64() >= dl { fail .InvalidDictionary }
+        for code in codes[0..take] { counts[code.to_u64()] += 1 }
+        left -= take
+    }
+}

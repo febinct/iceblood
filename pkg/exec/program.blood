@@ -359,6 +359,12 @@ pub struct Prog {
     priv lifts: Vec<(u64, u64)> = [],
     /// The scan's column that each state counts or adds up, if that is all that there is to do. See [[scan.Sink.adds_up]].
     priv summed: Vec<u64> = [],
+    /// Whether [[scan.Sink.totals]] may consume ungrouped row-group totals (including `COUNT(*)` with zero states).
+    priv totals_ok: bool = false,
+    /// Scan column index for single-column `GROUP BY` weighted dictionary delivery, or `.None`.
+    priv weighted_col: Option<u64> = .None,
+    /// Whether weighted delivery requires `Batch.tested[col]` to skip a scan-applied filter (`p.skips`).
+    priv weighted_tested: bool = false,
     /// Whether a batch of which nearly all rows pass may be computed whole, see [[Worker.leave_near]].
     priv near: bool = false,
     /// The comparisons that make up the screen, if it only compares integer columns with each other.
@@ -2094,6 +2100,10 @@ pub fn Compiler.liveness(mut c: Compiler) {
     c.p.again = c.needed_after(read)
     c.p.lifts = c.p.lifted()
     c.p.summed = c.p.adds_up()
+    c.p.totals_ok = c.p.can_total()
+    let (wcol, wtested) = c.p.can_weight()
+    c.p.weighted_col = wcol
+    c.p.weighted_tested = wtested
     c.p.near = c.p.takes_near()
     c.p.loads = c.loads(made, read)
     c.p.spread_loads = c.spread_loads(made, read)
@@ -2133,6 +2143,88 @@ priv fn Prog.adds_up(p: Prog) -> Vec<u64> {
         out.push(c)
     }
     out
+}
+
+/// See [[Prog.totals_ok]]: true when [[Prog.summed]] is non-empty, or when the pipeline is an ungrouped
+/// `COUNT(*)` with zero states and no filters, joins, or non-fetch instructions.
+priv fn Prog.can_total(p: Prog) -> bool {
+    if p.summed.len() > 0 { return true }
+    if !(p.sink is .Group) || !p.counts || p.states.len() > 0 || p.grouped_by().len() + p.sets_of.len() + p.joins.len() + p.trees.len() + p.spreads.len() + p.lambdas.len() + p.screen > 0 || p.ranked is .Some(_) || p.leading is .Some(_) || p.ordered is .Some(_) || p.notes is .Some(_) { return false }
+    for x in p.ins {
+        let .Fetch { from: .Batch, .. } = x.op else {
+            if x.op is .Stage(_) { continue }
+            return false
+        }
+        if x.cond is .Some(_) || x.args[0] != p.rows { return false }
+    }
+    true
+}
+
+/// Whether `p.skips` covers every instruction in `0..stop` on a single scan column, returning that column.
+priv fn skips_cover_col(p: Prog, stop: u64) -> Option<u64> {
+    if stop == 0 || p.skips.len() == 0 { return .None }
+    let target: Option<u64> = .None
+    let i: u64 = 0
+    while i < stop {
+        if p.ins[i].op is .Stage(_) {
+            i += 1
+            continue
+        }
+        let moved: bool = for (from, to, col) in p.skips {
+            if i == from && to <= stop {
+                if target is .Some(prev) && prev != col { break false }
+                target = .Some(col)
+                i = to
+                break true
+            }
+        } else { false }
+        if !moved { return .None }
+    }
+    target
+}
+
+/// See [[Prog.weighted_col]] and [[Prog.weighted_tested]]: true for single-column `GROUP BY` over one scan
+/// column with at most `COUNT(*)` / `COUNT(col)` / `SUM(col)` / `AVG(col)` and no unskipped filters or joins.
+priv fn Prog.can_weight(p: Prog) -> (Option<u64>, bool) {
+    if !(p.sink is .Group) || p.grouped_by().len() != 1 || p.keys.len() != 1 || !(p.keys[0] is .Key(0)) || p.by.len() > 0 || p.unfold.len() > 0 || p.outs.len() != 1 { return (.None, false) }
+    if p.sets_of.len() + p.grouping.len() + p.joins.len() + p.trees.len() + p.spreads.len() + p.lambdas.len() + p.heaps.len() > 0 { return (.None, false) }
+    if p.ranked is .Some(_) || p.leading is .Some(_) || p.ordered is .Some(_) || p.notes is .Some(_) || p.limit > 0 || p.offset > 0 { return (.None, false) }
+    let col: Option<u64> = .None
+    let need_tested: bool = false
+    if p.screen > 0 {
+        if p.rerun { return (.None, false) }
+        let .Some(sc) = skips_cover_col(p, p.screen) else { return (.None, false) }
+        col = .Some(sc)
+        need_tested = true
+    }
+    let fetched: Vec<u32> = []
+    let copied: Vec<u32> = []
+    for i in p.screen..p.ins.len() {
+        let x: view Ins = p.ins[i]
+        match x.op {
+            .Stage(_) => {}
+            .Fetch { from: .Batch, col: c, .. } => {
+                if x.cond is .Some(_) || x.args[0] != p.rows { return (.None, false) }
+                if col is .Some(prev) && prev != c { return (.None, false) }
+                col = .Some(c)
+                fetched.push(x.dst)
+            }
+            .Text(t) => {
+                if x.cond is .Some(_) || p.calls[t].op != .Copy || x.args.len() != 1 || !fetched.contains(x.args[0]) { return (.None, false) }
+                copied.push(x.dst)
+            }
+            _ => { return (.None, false) }
+        }
+    }
+    let .Some(c) = col else { return (.None, false) }
+    let key_reg: u32 = p.grouped_by()[0]
+    if !fetched.contains(key_reg) && !copied.contains(key_reg) { return (.None, false) }
+    if p.meta[key_reg.to_u64()].typ is .Nested(_) | .Interval { return (.None, false) }
+    for s in p.states {
+        if s.distinct || s.only is .Some(_) || !(s.kind is .Count | .SumInt) { return (.None, false) }
+        if !fetched.contains(s.arg) && !(s.kind == .Count && copied.contains(s.arg)) { return (.None, false) }
+    }
+    (.Some(c), need_tested)
 }
 
 /// See [[Prog.near]]. Nothing may depend on what other rows there are, or be slow for each of them, or note why it failed.
