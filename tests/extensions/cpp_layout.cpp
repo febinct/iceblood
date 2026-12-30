@@ -26,6 +26,7 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/execution/index/index_type_set.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/main/http/http_transport_manager.hpp"
@@ -527,6 +528,16 @@ FIELD(ProfilingNode, children, patch ? 216 : 200);
 FIELD(OperatorMetrics, extra_info, patch ? 120 : 104);
 static_assert(uint8_t(PhysicalOperatorType::RESULT_COLLECTOR) == 78);
 FIELD(BoundTableFunction, get_metrics, 96);
+FIELD(BoundTableFunction, pushdown_complex_filter, 104);
+FIELD(BoundTableFunction, filter_pushdown, 274);
+static_assert(uint8_t(TableFilterType::EXPRESSION_FILTER) == 9);
+SIZE(ExpressionFilter, 48);
+FIELD(ExpressionFilter, filter_type, 8);
+FIELD(ExpressionFilter, expr, 16);
+FIELD(ExpressionFilter, column_indexes, 24);
+SIZE(TableFilterSet, 72);
+FIELD(TableFilterSet, filters, 0);
+FIELD(TableFilterSet, multi_column_filters, 48);
 SIZE(TableFunctionGetMetricsInput, 40);
 FIELD(QueryProfiler, query_metrics, patch ? 96 : 88);
 FIELD(QueryMetrics, bytes_read, 64);

@@ -2,6 +2,7 @@
 #include "operator.hpp"
 #include <cstdlib>
 #include "planning.hpp"
+#include "scan_filter_writer.hpp"
 #include "planning_types.hpp"
 #include "planning_lambda.hpp"
 #include "profiling.hpp"
@@ -859,7 +860,7 @@ struct AggregateCall : AggregateFunction {
 };
 static_assert(sizeof(AggregateCall) == 472 && sizeof(AggregateFunction) == 416);
 
-template<class Base, class Data> struct Compound final : Copyable<Base> {
+template<class Base, class Data> struct Compound : Copyable<Base> {
     Data data;
     Compound(uint8_t op, LogicalType type, Data args)
         : Copyable<Base>(op, std::is_same_v<Data, LogicalArgs> ? (op == 50 || op == 51 ? 30 : 34) :
@@ -3040,6 +3041,116 @@ struct Plan : PlanningTypes {
         return result;
     }
 };
+}
+
+// DuckDB 2.0 uses ExpressionFilter with a single local slot (#0) for
+// predicates grouped by scan column. A complex filter callback instead
+// takes bound column references in a LogicalGet.
+namespace {
+struct ExpressionFilter {
+    virtual ~ExpressionFilter() = default;
+    virtual Owned expression(const Node &) const { unsupported(); }
+    virtual void serialize(void *) const { unsupported(); }
+    uint8_t kind = 9;
+    Owned expr;
+    std::vector<uint64_t> columns;
+};
+struct ScanFilters {
+    std::map<uint64_t, std::unique_ptr<ExpressionFilter>> filters;
+    std::vector<Owned> multi;
+};
+static_assert(sizeof(ExpressionFilter) == 48 && sizeof(ScanFilters) == 72);
+
+// Airport converts comparisons to its own legacy comparison objects, but
+// forwards null checks unchanged. Both paths serialize the bound leaves.
+template<class Base> struct FlightNullTest final : Compound<Base, LogicalArgs> {
+    using Compound<Base, LogicalArgs>::Compound;
+    std::unique_ptr<Node> copy() const override {
+        LogicalArgs args;
+        args.children.push_back(clone_expr<Base>(this->data.children.at(0)));
+        return std::make_unique<FlightNullTest>(this->type, this->result, std::move(args));
+    }
+    void serialize(void *writer) const override {
+        const auto &column = at<Copyable<Base>>(this->data.children.at(0).get());
+        ScanFilterWriter(writer).null_test(this->type == 15, column);
+    }
+};
+
+Owned scan_test(Module &m, LogicalType type, uint64_t tag, View op, View raw, Owned column, bool flight) {
+    auto boolean = plan_leaf(m, IB_BOOL);
+    if (op == "null" || op == "valid") {
+        if (!raw.empty()) invalid();
+        LogicalArgs args;
+        args.children.push_back(std::move(column));
+        auto kind = op == "null" ? 14 : 15;
+        if (!flight) return compound(m, kind, boolean, std::move(args), {});
+        if (m.version == "v2.0.0") return Owned(new FlightNullTest<Node>(kind, boolean, std::move(args)));
+        return Owned(new FlightNullTest<CurrentNode>(kind, boolean, std::move(args)));
+    }
+    constexpr View ops[] = {"eq", "ne", "lt", "gt", "le", "ge"};
+    auto i = std::find(std::begin(ops), std::end(ops), op) - std::begin(ops);
+    if (i == 6 || raw.empty() || raw == "n") invalid();
+    ScalarCall cmp(comparison_names[i], type, boolean, false);
+    cmp.children.push_back(std::move(column));
+    auto value = literal(m, tag, raw);
+    cmp.children.push_back(flight ? filter_constant(m, value, tag) : make_constant_expression(m, value, {}));
+    return compound(m, comparison_types[i], boolean, std::move(cmp), {});
+}
+}
+
+std::shared_ptr<void> push_scan_filters(Module &m, void *client, const tables::Bound &bound, tables::Owned &bind,
+                                        const Types &types, const std::vector<Text> &names, ib_string filters) {
+    if (bound.path.empty()) return {};
+    const auto &name = bound.path.back();
+    if (name != "airport_take_flight" && name != "vgi_table_scan") return {};
+    using Push = void (*)(void *, Scan &, void *, std::vector<Owned> &);
+    auto push = at<Push>(&bound.callbacks, 104);
+    const bool simple = at<uint8_t>(&bound.callbacks, 274) != 0;
+    trace(m, "filters", name.c_str(), push ? "complex" : simple ? "simple" : "disabled");
+    if (name == "airport_take_flight" ? !push : (push || !simple)) return {};
+    std::vector<Owned> predicates;
+    auto result = std::make_shared<ScanFilters>();
+    View payload(filters.data, filters.size);
+    size_t count = 0;
+    while (!payload.empty()) {
+        if (++count > 256) invalid();
+        auto line = take(payload, '\n');
+        size_t index = number(take(line, ':'));
+        auto field = decode(take(line, ':'));
+        uint64_t tag = number(take(line, ':'));
+        auto op = take(line, ':');
+        if (index >= types.size() || field != names[index] || !(plan_leaf(m, tag) == types[index]))
+            throw std::runtime_error("scan predicate schema changed");
+        auto column = push ? filter_column(m, types[index], index, field, tag)
+                           : make_expr<list_planning::Reference>(m, types[index], 0, field);
+        auto test = scan_test(m, types[index], tag, op, line, std::move(column), push != nullptr);
+        if (push) {
+            predicates.push_back(std::move(test));
+        } else {
+            auto &filter = result->filters[index];
+            if (!filter) filter = std::make_unique<ExpressionFilter>();
+            if (filter->expr) {
+                LogicalArgs args;
+                args.children.push_back(std::move(filter->expr));
+                args.children.push_back(std::move(test));
+                test = compound(m, 50, plan_leaf(m, IB_BOOL), std::move(args), {});
+            }
+            filter->expr = std::move(test);
+        }
+    }
+    if (!push) return result;
+    Scan get(name, types, names);
+    get.callbacks = bound.callbacks;
+    get.definition = bound.definition;
+    get.signature.args = bound.arguments;
+    get.signature.positional = bound.positional;
+    get.signature.named = bound.keywords;
+    get.signature.extra = bound.extra;
+    get.bind.reset(bind.release());
+    push(client, get, get.bind.get(), predicates);
+    if (!get.bind) unsupported();
+    bind.reset(static_cast<tables::State *>(get.bind.release()));
+    return {};
 }
 
 // A VGI storage entry supplies the bound native-delegation marker. Only

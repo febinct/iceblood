@@ -1,0 +1,48 @@
+/// At this point column numbers still refer to the declared scan schema,
+/// including columns used only by the residual filter. No SQL is rendered.
+namespace engine
+
+priv fn scan_predicate(x: exec.ExtensionScan, fields: Vec<extension.Field>, e: exec.Ex) -> Option<str> {
+    let negated = e.op == .Not && e.args.len() == 1
+    let term: view exec.Ex = if negated { e.args[0] } else { e }
+    let null_test = term.op == .IsNull && term.args.len() == 1
+    if !null_test && (negated || term.args.len() != 2) { return .None }
+    let flip = !null_test && term.args[1].op == .Col
+    let column: view exec.Ex = term.args[if flip { 1u64 } else { 0 }]
+    if column.op != .Col { return .None }
+    let op = match term.op {
+        .Eq => "eq", .NotEq => "ne", .Less => if flip { "gt" } else { "lt" },
+        .LessEq => if flip { "ge" } else { "le" },
+        .IsNull => if negated { "valid" } else { "null" },
+        _ => return .None,
+    }
+    for (id, ordinal, typ) in x.columns {
+        if id != column.v.to_u64() || ordinal >= fields.len() || column.typ != typ { continue }
+        let f: view extension.Field = fields[ordinal]
+        if f.type_alias.len() != 0 || !(f.kind is 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16) { return .None }
+        let value: str = ""
+        if !null_test {
+            let c: view exec.Ex = term.args[if flip { 0u64 } else { 1 }]
+            if c.op != .Const || c.typ != typ || c.s.len() > 65536 { return .None }
+            if typ == .Double && !std.f64.from_bits(c.value().lo).is_finite() { return .None }
+            value = planning_slot(c, f.kind)?
+        }
+        return .Some("$ordinal:${objstore.hex(std.bytes.of_str(f.name))}:${f.kind}:$op:$value\n")
+    }
+    .None
+}
+
+priv fn scan_predicates(x: exec.ExtensionScan, all: Vec<exec.Ex>) -> str {
+    let .Some(schema) = x.schema else { return "" }
+    if x.limit is .Some(_) || x.offset != 0 || x.copy is .Some(_) || x.session_only { return "" }
+    if all.any(|e: exec.Ex| -> bool { e.draws() || e.risky() }) { return "" }
+    let lines: Vec<str> = []
+    let room: u64 = 1048576
+    for e in all {
+        let .Some(line) = scan_predicate(x, schema.fields, e) else { continue }
+        if line.len() > room || lines.len() == 256 { break }
+        room -= line.len()
+        lines.push(move line)
+    }
+    std.text.join(lines, "")
+}

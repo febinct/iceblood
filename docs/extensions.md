@@ -309,7 +309,8 @@ selected value constructors and conversions. Extensions that need arbitrary Duck
 formatting of nested or temporal values can fail.
 
 Table functions use the dynamic schema contract above. The adapters scan with one worker and
-request all columns. Iceblood applies filters and projections. When a DuckDB chunk exceeds the
+request all columns. Iceblood applies projections and rechecks filters, including predicates
+sent to remote services by the C++ adapter. When a DuckDB chunk exceeds the
 requested capacity, the adapter keeps the remaining rows for the next fetch.
 
 A `DuckDB partial` warning names a skipped signature or planning phase. Other unsupported
@@ -512,6 +513,13 @@ up to 1 GiB, including framing, with a 512 MiB limit per variable-length value.
   Table replacements can return a query or a constant projection over a dummy scan. Iceblood
   binds the generated SQL for its schema and materializes it at execution. Outer CTEs,
   correlated plans, arbitrary operators, and asynchronous scans are unsupported.
+- Airport's `airport_take_flight` and VGI's `vgi_table_scan` can send predicates to the
+  remote service. A VGI worker must enable filter pushdown. A filter directly above a scan
+  can push comparisons between a column and a constant, `IS NULL` and `IS NOT NULL`,
+  including multiple conditions joined by `AND`. Supported columns are booleans, integers
+  through 64 bits, floating-point numbers, VARCHAR, DATE, TIME and TIMESTAMP. Disjunctions,
+  casts on columns and computed expressions stay local. Iceblood rechecks the full filter
+  even when the service returns unfiltered rows.
 - Packages can open local files for reading or writing, seek, sync, inspect metadata,
   list or create directories, create parent directories recursively and scan globs. For example, `select count(*) from read_lines('logs/*.txt')`
   scans matching text files. Path expansion honors the file opener's home and search path.

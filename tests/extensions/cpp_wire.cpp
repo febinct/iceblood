@@ -81,6 +81,33 @@ void descriptor() {
     assert(!std::strcmp(reply.schema.types[2].fields[0].name, ""));
 }
 
+void scan_filters() {
+    Pair p;
+    ib_dynamic_table table{};
+    ib_function fn{};
+    fn.kind = IB_TABLE;
+    fn.user = &table;
+    fn.flags = IB_DYNAMIC_SCHEMA | IB_SCAN_FILTERS;
+    ib_extension module{};
+    const std::string predicates = "0:6964:2:ge:2\n2:717479:2:valid:\n";
+    Request request{Op::Init};
+    request.count = 1;
+    request.filters = {predicates.data(), predicates.size()};
+    send_request(p.fd[0], request);
+    Storage frame;
+    Request received;
+    assert(receive_request(p.fd[1], received, frame));
+    validate_arguments(received, fn, module);
+    assert(std::string(received.filters.data, received.filters.size) == predicates);
+    received.op = Op::Scalar;
+    rejects([&] { validate_arguments(received, fn, module); });
+    received.op = Op::Init;
+    fn.flags = IB_DYNAMIC_SCHEMA;
+    rejects([&] { validate_arguments(received, fn, module); });
+    request.filters.size = (1 << 20) + 1;
+    rejects([&] { encode(request); });
+}
+
 void settings() {
     Pair p;
     const uint64_t signature[]{IB_BIGINT, IB_VARCHAR};
@@ -941,6 +968,7 @@ void failures() {
 
 int main() {
     descriptor();
+    scan_filters();
     settings();
     private_callbacks();
     copy_frames();

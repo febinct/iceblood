@@ -28,6 +28,7 @@ void *callback_user(const ib_function &fn) {
 struct Frame {
     char error[IB_ERROR_SIZE]{};
     std::vector<ib_nested_type> input_types;
+    ib_scan_input scan{};
     ib_call_with_arguments wide{};
     ib_call_with_names &named = wide.base;
     ib_call_with_types &extended = named.base;
@@ -146,6 +147,10 @@ class Worker {
         if ((constants || resolve) && r.argc < 64 && (r.other >> r.argc))
             throw std::runtime_error("invalid constant argument mask");
         if (constants || bind) call.other = &r.other;
+        if (table && r.op == Op::Init && (fn.flags & IB_SCAN_FILTERS)) {
+            frame.scan = {r.other, r.filters};
+            call.other = &frame.scan;
+        }
         if (bind) call.out = reinterpret_cast<ib_vector *>(&reply.schema);
 
         ib_callback callback = nullptr;

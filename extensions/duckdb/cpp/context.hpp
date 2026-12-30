@@ -20,6 +20,8 @@ struct Allocator {
     void *private_data;
 };
 Allocator *allocator();
+std::unique_ptr<void, Destroy> filter_column(const Module &, LogicalType, uint64_t, const std::string &, uint64_t);
+std::unique_ptr<void, Destroy> filter_constant(const Module &, const Value &, uint64_t);
 std::unique_ptr<void, Destroy> make_column_ref(const Module &, LogicalType, uint64_t, const std::string &name);
 
 // A connection, the manager and shared_from_this() must all refer to the

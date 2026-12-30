@@ -68,11 +68,11 @@ priv fn check_presence(args: Vec<Column>, optional: u64, present: u64, extra: Ve
     }
 }
 
-priv fn bind_schema(f: NativeFunction, args: Vec<Column>, present: u64, state: u64, mut initialized: bool) -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
+priv fn bind_schema(f: NativeFunction, args: Vec<Column>, present: u64, state: u64, mut initialized: bool, filters: str = "") -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
     if f.flags & DYNAMIC_SCHEMA == 0 { fail .Message { what: "expected a dynamic extension table" } }
     check_arguments(f, args, 1, present)?
     let t = at<NativeDynamic>(f.user).read()
-    invoke_schema(f, if state == 0 { f.scalar } else { f.init }, t.user, args, present, state, mut initialized)?
+    invoke_schema(f, if state == 0 { f.scalar } else { f.init }, t.user, args, present, state, mut initialized, 0, [], filters)?
 }
 
 priv fn raw_resolve(address: u64, args: Vec<Column>, constants: u64, present: u64, expressions: Vec<str>) -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
@@ -86,8 +86,10 @@ priv fn raw_resolve(address: u64, args: Vec<Column>, constants: u64, present: u6
 }
 
 /// Dynamic scans and scalar resolvers share the borrowed one-row schema frame.
-priv fn invoke_schema(f: NativeFunction, callback: u64, user: u64, args: Vec<Column>, mask: u64, state: u64, mut initialized: bool, present: u64 = 0, expressions: Vec<str> = []) -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
-    let start: u64 = FRAME_BYTES + SCHEMA_BYTES + 8
+priv fn invoke_schema(f: NativeFunction, callback: u64, user: u64, args: Vec<Column>, mask: u64, state: u64, mut initialized: bool, present: u64 = 0, expressions: Vec<str> = [], filters: str = "") -> TableSchema needs { CallApi, std.Unsafe } fails { Error } {
+    let scan = f.kind == 3 && state != 0 && f.flags & SCAN_FILTERS != 0
+    if filters.len() > 1048576 || !scan && filters.len() != 0 { fail .Message { what: "invalid scan filter input" } }
+    let start: u64 = FRAME_BYTES + SCHEMA_BYTES + 8 + (if scan { 16 + (filters.len() + 7) / 8 * 8 } else { 0 })
     let extra: u64 = if args.len() == 0 { 0 } else { extra_size(args[0].supplemental)? }
     let end: u64 = start + extra + label_bytes(expressions, args.len(), f.flags & EXPRESSION_NAMES != 0)?
     let head: u64 = end + tail_bytes(args.len())
@@ -96,6 +98,11 @@ priv fn invoke_schema(f: NativeFunction, callback: u64, user: u64, args: Vec<Col
     let out: u64 = p + FRAME_BYTES
     let other: u64 = out + SCHEMA_BYTES
     at<u64>(other).write(mask)
+    if scan {
+        let data = if filters.len() > 0 { other + 24 } else { 0 }
+        at<NativeString>(other + 8).write(NativeString { data, size: filters.len() })
+        put_bytes(data, std.bytes.of_str(filters))
+    }
     let frame = NativeCall {
         count: 1, argc: args.len(), args: if args.len() == 0 { 0 } else { p + head },
         out, state, other, user, present, error: p + CALL_BYTES,
@@ -123,7 +130,7 @@ priv struct DynamicCursor {
     priv copy_from: bool = false,
 }
 
-priv fn raw_open_dynamic(address: u64, args: Vec<Column>, present: u64) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+priv fn raw_open_dynamic(address: u64, args: Vec<Column>, present: u64, filters: str) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
     let f = at<NativeFunction>(address).read()
     let p = new_block(FRAME_BYTES + f.state_size)?
     let state: u64 = p + FRAME_BYTES
@@ -132,7 +139,7 @@ priv fn raw_open_dynamic(address: u64, args: Vec<Column>, present: u64) -> u64 n
         if initialized { destroy_state_for_table(f, state) }
         else { CallApi.free(at<u8>(p)) }
     }
-    let schema = bind_schema(f, args, present, state, mut initialized)?
+    let schema = bind_schema(f, args, present, state, mut initialized, filters)?
     match std.hot.try_box_new_shared<DynamicCursor>(DynamicCursor { state, schema: move schema }) {
         .Ok(key) => key,
         .Err(_) => fail .Message { what: "too many dynamic table cursors" },
@@ -152,8 +159,8 @@ pub fn describe_table(address: u64, args: Vec<Column>, present: u64, most: u64) 
     move schema
 }
 
-pub fn open_dynamic(address: u64, args: Vec<Column>, present: u64, schema: TableSchema, most: u64) -> u64 fails { Error } {
-    let .Started(key) = send_call(.OpenDynamic, address, 0, present, args, 1, most)? else { fail .Message { what: "missing table state" } }
+pub fn open_dynamic(address: u64, args: Vec<Column>, present: u64, schema: TableSchema, most: u64, filters: str = "") -> u64 fails { Error } {
+    let .Started(key) = send_call(.OpenDynamic(filters.clone()), address, 0, present, args, 1, most)? else { fail .Message { what: "missing table state" } }
     errdefer destroy(address, key)
     let (lease, cursor) = hold_cursor(key)?
     let same: bool = same_schema(cursor.schema, schema)

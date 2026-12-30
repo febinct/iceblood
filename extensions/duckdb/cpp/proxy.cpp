@@ -169,6 +169,8 @@ int32_t Function::invoke(Op op, ib_call &call) {
     if (bind || op == Op::Combine ||
         ((op == Op::Scalar || op == Op::Init) && (fn.flags & IB_CONSTANT_ARGUMENTS) && call.other))
         req.other = word(call.other);
+    if (dynamic && op == Op::Init && (fn.flags & IB_SCAN_FILTERS))
+        req.filters = static_cast<const ib_scan_input *>(call.other)->filters;
     req.count = call.count;
     req.argc = call.argc;
     req.args = call.args;

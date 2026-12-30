@@ -23,6 +23,7 @@ struct Request {
     const ib_copy *copy = nullptr; // COPY init only
     const char *const *expressions = nullptr;
     const uint8_t *tail = nullptr;
+    ib_string filters{}; // borrowed for dynamic table init
 };
 
 struct Reply {

@@ -1,5 +1,6 @@
 #include "tables.hpp"
 #include "opaque.hpp"
+#include "planning.hpp"
 #include "parser.hpp"
 #include "profiling.hpp"
 #include "aliases.hpp"
@@ -219,6 +220,7 @@ struct Cursor {
     std::deque<std::string> buffers;
     std::vector<Value> arguments;
     std::unique_ptr<Relation> relation;
+    std::shared_ptr<void> filters;
     Owned bind, global;
     std::unique_ptr<Chunk> input;
     Owned local;
@@ -248,6 +250,7 @@ struct Cursor {
                 bound.callbacks = scan.function.callbacks;
             } else {
                 bound.callbacks = at<Behavior>(s.function, behavior_offset);
+                if (fn.desc.flags & IB_SCAN_FILTERS) bound.path.back() = at<std::string>(s.function, 8);
                 bind.reset(static_cast<State *>(s.bind.release()));
                 results = std::move(s.types);
             }
@@ -272,6 +275,11 @@ struct Cursor {
             // wire type ids, and a column may be selected more than once.
             full_types.resize(at<PlannedScan>(plan.get()).returned.size());
             for (size_t i = 0; i < types.size(); ++i) full_types[scan_ids[i]] = types[i];
+        }
+        if (execute && !plan && bind && (fn.desc.flags & IB_SCAN_FILTERS)) {
+            auto input = static_cast<const ib_scan_input *>(call.other);
+            if (input->filters.size)
+                filters = push_scan_filters(*fn.module, context.client(), bound, bind, results, names, input->filters);
         }
         if (execute && !projection.empty()) {
             chunk = std::make_unique<Chunk>(projection, &types);
@@ -399,7 +407,11 @@ struct Cursor {
     }
 
     InitInput initialization() const {
-        if (!plan) return InitInput(binding(), columns.size());
+        if (!plan) {
+            InitInput in(binding(), columns.size());
+            in.filters = filters.get();
+            return in;
+        }
         auto &scan = at<PlannedScan>(plan.get());
         InitInput in(binding(), scan.columns.empty() ? 1 : 0);
         for (auto &c : scan.columns) {
@@ -562,13 +574,16 @@ bool plan_only(const Function &fn) {
     return !callbacks.bind && !callbacks.replace && !callbacks.bind_operator;
 }
 
-void register_table(Module &, Function &fn, const void *raw) {
+void register_table(Module &m, Function &fn, const void *raw) {
     const auto &callbacks = at<Behavior>(raw, behavior_offset);
     // A dispatcher can select the entire bound function, including its
     // scan and initializers, from the arguments. Check those after bind.
     if (plan_only(fn)) check_scan(callbacks);
     fn.desc.kind = IB_TABLE;
     fn.desc.flags |= IB_DYNAMIC_SCHEMA | (fn.has_options() ? IB_TYPED_OPTIONS : 0);
+    if ((m.name == "airport" && fn.name == "airport_take_flight") ||
+        (m.name == "vgi" && (fn.name == "vgi_table_scan" || is_storage_scan(fn))))
+        fn.desc.flags |= IB_SCAN_FILTERS;
     for (size_t i = 0; i < fn.declared.size(); ++i) {
         if (logical_id(fn.declared[i]) != 103) continue;
         if ((fn.desc.flags & IB_TABLE_INPUT_MASK) || i >= fn.table.base.positional ||

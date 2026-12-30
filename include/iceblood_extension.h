@@ -124,6 +124,13 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
    OVER is required. Each call gets a complete partition in window order,
    including NULLs. The window frame does not restrict these functions. */
 #define IB_WINDOW (UINT64_C(1) << 37)
+/* Dynamic table init only. other points to ib_scan_input instead of a
+   standalone presence mask. The host rechecks all predicates. Each optional
+   conjunct is "ordinal:hex_name:type:op:value\n" in schema order numbering
+   from zero. op is eq/ne/lt/gt/le/ge, or null/valid with an empty value.
+   value is the vector word printed as signed decimal, or x followed by hex UTF-8
+   for VARCHAR. All filter storage is borrowed until init returns. */
+#define IB_SCAN_FILTERS (UINT64_C(1) << 38)
 /* Type aliases on a function signature. Append :<result>:<arg0>:... to
    the name, with UTF-8 names encoded in hex. An empty field denotes no
    alias. Lists of aliases use the SQL [] suffix. Vector tags keep their
@@ -192,6 +199,7 @@ static inline uint64_t ib_nested_type_id(uint64_t index) { return IB_NESTED(inde
 #define IB_ERROR_SIZE 512
 
 typedef struct { const char *data; uint64_t size; } ib_string;
+typedef struct { uint64_t present; ib_string filters; } ib_scan_input;
 typedef struct { uint64_t lo, hi; } ib_wide;
 typedef struct { int64_t micros; int32_t days, months; } ib_interval;
 typedef struct { const char *name; uint64_t type; } ib_field;
@@ -313,7 +321,8 @@ typedef struct {
 
    The scalar callback describes a scan without opening it. Both scalar and
    init receive count = 1, all argument slots (NULL for omitted arguments),
-   a const uint64_t presence mask at other (bit i for argument i), and a
+   a const uint64_t presence mask at other (first field of ib_scan_input
+   for IB_SCAN_FILTERS init, bit i for argument i), and a
    zeroed ib_table_schema at (ib_table_schema *)out. Fill that schema on
    success. Output type indexes refer to its own types array. The host copies
    it before release, and checks it again at open. The scalar callback has

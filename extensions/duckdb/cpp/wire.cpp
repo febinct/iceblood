@@ -21,7 +21,7 @@ constexpr uint64_t max_sql = 1ULL << 20;
 constexpr uint64_t max_params = 65535;
 constexpr size_t max_catalog = 65536; // includes the host's double NUL
 enum class Tag : uint64_t {
-    Load = 0x49424350500300, Request, Reply, Query, Result, Geometry, QueryPlan, DescribePlan,
+    Load = 0x49424350500400, Request, Reply, Query, Result, Geometry, QueryPlan, DescribePlan,
     Extract, Describe, QueryParams, DescribeParams, Catalog
 };
 
@@ -164,6 +164,9 @@ void validate_arguments(const Request &r, const ib_function &fn, const ib_extens
     const bool names = (fn.kind == IB_SCALAR || fn.kind == IB_AGGREGATE) &&
                        (fn.flags & IB_EXPRESSION_NAMES) && (r.op == Op::Scalar || r.op == Op::Init);
     check(names == (r.expressions != nullptr));
+    if (r.filters.size)
+        check(r.filters.size <= max_sql && r.filters.data && fn.kind == IB_TABLE && r.op == Op::Init &&
+              (fn.flags & IB_DYNAMIC_SCHEMA) && (fn.flags & IB_SCAN_FILTERS));
     check((r.copy != nullptr) == (fn.kind == IB_COPY && r.op == Op::Init));
     if (fn.kind == IB_COPY) {
         check(!r.tail);
@@ -987,6 +990,9 @@ Message encode(const Request &req) {
             w.name(req.expressions[i], max_sql);
         }
     }
+    check(req.filters.size <= max_sql);
+    w.word(req.filters.size);
+    w.bytes(req.filters.data, req.filters.size);
     validate_catalog(req.catalog);
     w.word(req.catalog.size());
     w.bytes(req.catalog.data(), req.catalog.size());
@@ -1033,6 +1039,8 @@ bool receive_request(int fd, Request &req, Storage &storage) {
         }
         req.expressions = names;
     }
+    req.filters.size = r.word(max_sql);
+    req.filters.data = req.filters.size ? reinterpret_cast<const char *>(r.bytes(req.filters.size)) : nullptr;
     auto length = r.word(max_catalog - 2);
     req.catalog.assign(reinterpret_cast<const char *>(r.bytes(length)), length);
     validate_catalog(req.catalog);

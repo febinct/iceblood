@@ -1,4 +1,5 @@
 #include "context.hpp"
+#include "scan_filter_writer.hpp"
 #include "profiling.hpp"
 #include "expression_node.hpp"
 #include "catalog.hpp"
@@ -248,7 +249,7 @@ template<class Base> struct Reference final : Copyable<Base> {
 // An aggregate binder runs before the executor has an input chunk.
 // A physical BoundReference would dereference that absent chunk when
 // a package tries EvaluateScalar on a nonconstant argument.
-template<class Base> struct ColumnRef final : Copyable<Base> {
+template<class Base> struct ColumnRef : Copyable<Base> {
     uint64_t table = 0, column, depth = 0;
     ColumnRef(LogicalType type, uint64_t i) : Copyable<Base>(228, 28, type), column(i) {}
     std::string render() const override { return "#" + std::to_string(column); }
@@ -260,7 +261,7 @@ template<class Base> struct ColumnRef final : Copyable<Base> {
 };
 static_assert(sizeof(ColumnRef<Node>) == 96 && sizeof(ColumnRef<CurrentNode>) == 96);
 
-template<class Base> struct Constant final : Copyable<Base> {
+template<class Base> struct Constant : Copyable<Base> {
     Value value;
     explicit Constant(const Value &v) : Copyable<Base>(75, 31, v.type), value(v) {}
     bool scalar() const override { return true; }
@@ -276,6 +277,19 @@ template<class Base> struct Constant final : Copyable<Base> {
     std::unique_ptr<Node> copy() const override { return std::make_unique<Constant>(*this); }
 };
 static_assert(sizeof(Constant<Node>) == 120 && sizeof(Constant<CurrentNode>) == 120);
+
+template<class Base> struct FilterColumn final : ColumnRef<Base> {
+    uint64_t tag;
+    FilterColumn(LogicalType t, uint64_t i, uint64_t tag) : ColumnRef<Base>(t, i), tag(tag) {}
+    std::unique_ptr<Node> copy() const override { return std::make_unique<FilterColumn>(*this); }
+    void serialize(void *writer) const override { ScanFilterWriter(writer).column(this->column, this->alias, tag); }
+};
+template<class Base> struct FilterConstant final : Constant<Base> {
+    uint64_t tag;
+    FilterConstant(const Value &v, uint64_t tag) : Constant<Base>(v), tag(tag) {}
+    std::unique_ptr<Node> copy() const override { return std::make_unique<FilterConstant>(*this); }
+    void serialize(void *writer) const override { ScanFilterWriter(writer).constant(this->value, tag); }
+};
 
 struct CallData {
     alignas(8) unsigned char function[400]{};
@@ -360,6 +374,20 @@ struct FunctionState : State {
     // the adapter. Both supported layouts have the same public prefix.
     alignas(8) unsigned char tail[216]{};
 };
+}
+
+std::unique_ptr<void, Destroy> filter_column(const Module &m, LogicalType type, uint64_t i, const std::string &name, uint64_t tag) {
+    std::unique_ptr<Node> ref;
+    if (m.version == "v2.0.0") ref = std::make_unique<FilterColumn<Node>>(type, i, tag);
+    else ref = std::make_unique<FilterColumn<CurrentNode>>(type, i, tag);
+    ref->alias = name;
+    return std::unique_ptr<void, Destroy>(ref.release());
+}
+std::unique_ptr<void, Destroy> filter_constant(const Module &m, const Value &v, uint64_t tag) {
+    std::unique_ptr<Node> expr;
+    if (m.version == "v2.0.0") expr = std::make_unique<FilterConstant<Node>>(v, tag);
+    else expr = std::make_unique<FilterConstant<CurrentNode>>(v, tag);
+    return std::unique_ptr<void, Destroy>(expr.release());
 }
 
 std::unique_ptr<void, Destroy> make_column_ref(const Module &m, LogicalType type, uint64_t i, const std::string &name) {
