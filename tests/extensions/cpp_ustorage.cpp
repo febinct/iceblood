@@ -230,7 +230,13 @@ struct Options {
     std::optional<std::string> path;
     std::unordered_map<std::string, Value> options;
 };
-struct Info { char header[16]; std::string name, path; };
+struct Info {
+    char header[16];
+    std::string name, path;
+    State expression;
+    char parsed[sizeof(std::unordered_map<std::string, State>)];
+    std::unordered_map<std::string, Value> options;
+};
 }
 
 namespace duckdb {
@@ -242,6 +248,7 @@ struct StorageExtension {
         [](int *state, void *client, void *db, const std::string &name, Info &info, Options &options) {
             assert(*state == 117 && client && db && !name.empty() && name == info.name);
             assert(options.type == "shelf" && options.access == 2);
+            assert(!info.options.count("read_only") && !options.options.count("read_only"));
             if (info.path == "prefixed") assert(options.path == "ShElF:prefixed");
             else assert(options.path == info.path);
             if (info.path == "typed") {

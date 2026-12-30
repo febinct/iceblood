@@ -255,10 +255,8 @@ struct Attachment {
         }
         info.options = options.options;
         if (*options.original_path == info.path) info.options["type"] = text_value(m, type);
-        auto &ro = info.options["read_only"];
-        ro.type = make_type(m, IB_BOOL);
-        ro.is_null = false;
-        ro.data.lo = 1;
+        // AccessMode belongs to AttachOptions. Inserting read_only into the
+        // catalog options makes providers such as VGI forward it to the worker.
         db = make_storage_database(m, info.name, *options.original_path, &provider);
         auto *state = provider.info.get();
         catalog = provider.attach(state, client, db.get(), at<std::string>(db.get(), 32), info, options);
