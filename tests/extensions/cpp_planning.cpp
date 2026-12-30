@@ -239,10 +239,17 @@ void scalar_plans(Schema &schema) {
 struct TableRef {
     uint8_t kind = 2; // subquery
     std::string sql;
+    void *sample = nullptr;
+    Index location = 0;
+    std::shared_ptr<void> dependency;
+    Names columns;
+    void *subquery = nullptr; // This fixture supplies its own SQL without a SELECT tree.
     explicit TableRef(std::string sql) : sql(std::move(sql)) { ++counts.live; }
     virtual ~TableRef() { --counts.live; }
     virtual std::string render() const { return sql; }
 };
+
+static_assert(sizeof(TableRef) == 112);
 
 struct LogicalOperator {
     uint8_t kind;

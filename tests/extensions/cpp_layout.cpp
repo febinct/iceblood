@@ -70,6 +70,8 @@
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -709,6 +711,14 @@ FIELD(ReplacementScan, data, 8);
 SIZE(ReplacementScanInput, 80);
 FIELD(ReplacementScanInput, catalog_name, 56);
 FIELD(ClientConfig, replacement_scans, 176);
+static_assert(uint8_t(TableReferenceType::SUBQUERY) == 2 && uint8_t(TableReferenceType::TABLE_FUNCTION) == 5);
+static_assert(uint8_t(StatementType::SELECT_STATEMENT) == 1 && uint8_t(QueryNodeType::SELECT_NODE) == 1);
+static_assert(uint8_t(ExpressionType::FUNCTION) == 140 && uint8_t(ExpressionClass::FUNCTION) == 9);
+FIELD(SubqueryRef, subquery, 104);
+FIELD(SelectStatement, node, 120);
+FIELD(SelectNode, from_table, 144);
+FIELD(BaseExpression, alias, 16);
+FIELD(FunctionArgument, name, 0);
 SIZE(TableFunctionRef, 144);
 FIELD(TableRef, alias, 16);
 FIELD(TableRef, sample, 48);

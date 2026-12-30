@@ -1712,6 +1712,33 @@ struct Reader {
 };
 }
 
+// bind_replace can wrap its table call in SELECTs, e.g. to exclude
+// indicator columns. The table binder accepts child aliases as option
+// names, but FunctionArgument::ToString prints only the argument name.
+// Fill that field on the owned tree before asking the package to render it.
+void name_table_arguments(void *reference) {
+    auto *source = static_cast<Source *>(reference);
+    while (source && source->kind == 2) {
+        auto &stmt = at<Derived>(source).query;
+        if (!stmt || stmt->kind != 1) return;
+        auto *node = at<duckdb::SelectStatement>(stmt.get()).node.get();
+        if (!node || at<Query>(node).kind != 1) return;
+        source = at<Projection>(node).from.get();
+    }
+    if (!source || source->kind != 5) return;
+    auto &call = at<TableCall>(source).call;
+    if (!call || call->type != 140 || call->kind != 9) return;
+    for (auto &arg : at<Call>(call.get()).arguments) {
+        if (!arg.item) throw std::runtime_error("missing C++ replacement argument");
+        if (arg.item->type == 75 && arg.item->kind == 7 && at<Literal>(arg.item.get()).tag == 8)
+            throw std::runtime_error("cannot render a C++ POINTER argument");
+        // Equality has its own name binding rule: (column = value).
+        if (!arg.name.empty() || arg.item->type == 25 || arg.item->alias.empty()) continue;
+        if (arg.item->alias.find('\0') != Text::npos) throw std::runtime_error("invalid C++ replacement argument name");
+        arg.name = arg.item->alias;
+    }
+}
+
 std::optional<std::string> parsed_expression_name(const std::string &sql) {
     if (sql.size() >= UINT32_MAX || sql.find('\0') != sql.npos) return {};
     try {

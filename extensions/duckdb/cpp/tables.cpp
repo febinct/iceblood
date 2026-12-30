@@ -1,5 +1,6 @@
 #include "tables.hpp"
 #include "opaque.hpp"
+#include "parser.hpp"
 #include "profiling.hpp"
 #include "aliases.hpp"
 #include "context.hpp"
@@ -38,13 +39,14 @@ struct QueryRows {
 // table and column aliases still belong to the Iceblood binder. Keep the
 // returned vectors in host format, including their original shape indexes.
 struct Replacement : QueryRows {
-    void bind(const State *ref, bool execute) {
+    void bind(State *ref, bool execute) {
         switch (at<uint8_t>(ref, 8)) {
         case 1: case 2: case 3: case 5: case 6: case 9: // table, subquery, join, function, values, pivot
             break;
         default:
             throw std::runtime_error("unsupported C++ table reference");
         }
+        name_table_arguments(ref);
         using Render = std::string (*)(const State *);
         auto from = at<Render>(at<void *>(ref), 2 * sizeof(void *))(ref);
         if (from.empty()) throw std::runtime_error("empty C++ table replacement");

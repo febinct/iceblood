@@ -18,6 +18,44 @@ struct Dialect {
     virtual ~Dialect() { destroyed = true; }
 };
 
+void replacement_arguments() {
+    auto statement = select_statement(
+        "select * from (select * from read_csv_auto(['x'], delim := '|', header := true)) t");
+    assert(statement);
+    auto expected = statement->ToString();
+    auto from = [](void *stmt) { return at<void *>(at<void *>(stmt, 120), 144); };
+    auto *outer = from(statement.get());
+    auto *table = from(at<void *>(outer, 104));
+    struct Argument {
+        std::string name;
+        void *expression;
+    };
+    auto &args = at<std::vector<Argument>>(at<void *>(table, 104), 120);
+    assert(args.size() == 3);
+    // A package constructing a call from aliased expressions can leave
+    // FunctionArgument::name empty. Keep the explicitly named option too.
+    args[1].name.clear();
+    name_table_arguments(outer);
+    assert(statement->ToString() == expected);
+    args[2].name.clear();
+    name_table_arguments(table);
+    assert(statement->ToString() == expected);
+
+    auto rejects = [&](const char *what) {
+        try {
+            name_table_arguments(outer);
+            assert(false);
+        } catch (const std::runtime_error &e) {
+            assert(e.what() == std::string(what));
+        }
+    };
+    args[1].name.clear();
+    at<std::string>(args[1].expression, 16).push_back('\0');
+    rejects("invalid C++ replacement argument name");
+    at<uint8_t>(args[1].expression, 56) = 8;
+    rejects("cannot render a C++ POINTER argument");
+}
+
 void read_only() {
     auto select = simple_select("select t.a as a, 42, null, 'q''uote' from main.t as t");
     assert(select);
@@ -204,6 +242,7 @@ void check_grammar_actions();
 int main() {
     check_peg();
     check_grammar_actions();
+    replacement_arguments();
     read_only();
     check(true);
     check(false);
