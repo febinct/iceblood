@@ -7,15 +7,17 @@ namespace scan
 
 priv const JSON_FORMAT: str = "json\0"
 
-/// How a compressed file is packed.
+/// How a file is packed or converted into JSON lines.
 @derive(Copy, Eq, Show)
 pub enum Packing {
     None
     Gzip
     Zstd
+    Xml
+    Xlsx
 }
 
-/// How to read a JSON file.
+/// How to read a JSON file (or an XML/XLSX file unpacked to JSON lines).
 @derive(Eq, Show)
 pub struct JsonForm {
     pub layout: json.Layout = .Auto,
@@ -32,6 +34,10 @@ pub struct JsonForm {
     pub known: Vec<str> = [],
     /// About how many bytes a row takes.
     pub width: u64 = 200,
+    /// Options when `packing == .Xml`.
+    pub xml: XmlPack = XmlPack {},
+    /// Options when `packing == .Xlsx`.
+    pub xlsx: XlsxPack = XlsxPack {},
 }
 
 /// What the name of every column begins with. Without a key it is all of a row.
@@ -46,47 +52,95 @@ pub fn json_row(a: JsonAs) -> str { "$JSON_ROW${letter_of(a)}" }
 
 /// The form as the format of an [[tabular.Entry]].
 pub fn JsonForm.name(f: JsonForm) -> str {
-    let pack: str = match f.packing { .None => "", .Gzip => "gzip", .Zstd => "zstd" }
+    let pack: str = match f.packing { .None => "", .Gzip => "gzip", .Zstd => "zstd", .Xml => "xml", .Xlsx => "xlsx" }
     let out: str = "$JSON_FORMAT${f.layout.name()}\0$pack\0${if f.lax { "l" } else { "" }}${if f.any_case { "c" } else { "" }}${if f.records { "r" } else { "" }}${if f.geo { "g" } else { "" }}\0${f.width}"
+    if f.packing == .Xml { out.push("\0${encode_xml_pack(f.xml)}") }
+    else if f.packing == .Xlsx { out.push("\0${encode_xlsx_pack(f.xlsx)}") }
     for k in f.known { out.push("\0$k") }
     out
 }
 
-priv fn json_form(name: str) -> JsonForm {
+priv fn json_form(name: str) -> JsonForm fails { std.Malformed } {
     let parts: Vec<str> = name.split("\0")
-    if parts.len() < 5 { return JsonForm {} }
+    if parts.len() < 5 { fail std.Malformed { at: name.len() } }
+    let packing: Packing = match parts[2] { "gzip" => .Gzip, "zstd" => .Zstd, "xml" => .Xml, "xlsx" => .Xlsx, _ => .None }
+    let xml_opt = XmlPack {}
+    let xlsx_opt = XlsxPack {}
+    let known_from: u64 = 5
+    if packing == .Xml {
+        if parts.len() < 6 { fail std.Malformed { at: name.len() } }
+        xml_opt = decode_xml_pack(parts[5])?
+        known_from = 6
+    } else if packing == .Xlsx {
+        if parts.len() < 6 { fail std.Malformed { at: name.len() } }
+        xlsx_opt = decode_xlsx_pack(parts[5])?
+        known_from = 6
+    }
     JsonForm {
         layout: json.layout_called(parts[1]) ?? .Auto,
-        packing: match parts[2] { "gzip" => .Gzip, "zstd" => .Zstd, _ => .None },
+        packing: packing,
         lax: parts[3].contains("l"), any_case: parts[3].contains("c"), records: parts[3].contains("r"), geo: parts[3].contains("g"),
-        known: [parts[k].clone() for k in 5..parts.len()], width: std.text.parse_u64(parts[4]) ?? 200,
+        known: [parts[k].clone() for k in known_from..parts.len()], width: std.text.parse_u64(parts[4]) ?? 200,
+        xml: move xml_opt,
+        xlsx: move xlsx_opt,
     }
 }
 
 /// About how many rows a file that nothing is known about has, if its format says that.
 pub fn rows_guessed(e: tabular.Entry) -> Option<u64> {
-    let (packing, width): (Packing, u64) = if e.format.starts_with(JSON_FORMAT) {
-        let f: JsonForm = json_form(e.format)
-        (f.packing, f.width)
+    let (compressed, width): (bool, u64) = if e.format.starts_with(JSON_FORMAT) {
+        let f: JsonForm = json_form(e.format) catch { std.Malformed { .. } => return .None }
+        let is_comp: bool = match f.packing {
+            .Gzip | .Zstd | .Xlsx => true,
+            .Xml => f.xml.compression != .None,
+            .None => false,
+        }
+        (is_comp, f.width)
     } else if e.format.starts_with(CSV_FORMAT) {
         let f: CsvForm = csv_form(e.format) catch { std.Malformed { .. } => return .None }
-        (f.packing, f.width)
+        (f.packing != .None, f.width)
     } else { return .None }
     // Text packs to about a sixth.
-    .Some((if packing == .None { e.size } else { std.u64.saturating_mul(e.size, 6) }) / std.num.max(width, 1) + 1)
+    .Some((if !compressed { e.size } else { std.u64.saturating_mul(e.size, 6) }) / std.num.max(width, 1) + 1)
 }
 
 /// A sane file of `n` bytes unpacks to less.
 priv fn most_unpacked(n: u64) -> u64 { std.num.min(268_435_456 + std.u64.saturating_mul(n, 200), 1 << 34) }
 
-/// What is in the packed file `b`.
-pub fn unpack_file(url: str, how: Packing, b: [u8]) -> Vec<u8> fails { ScanError } {
+priv fn is_halted(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+/// What is in the packed file `b`. For `.Xml` and `.Xlsx`, converts rows into newline-delimited
+/// JSON objects according to `form`, bounded by `most_unpacked`, `mem_limit`, and cancellation via `halt`.
+pub fn unpack_file(
+    url: str,
+    how: Packing,
+    b: [u8],
+    form: JsonForm = JsonForm {},
+    mem_limit: u64 = std.u64.MAX,
+    halt: Option<view std.sync.Atomic<bool>> = .None,
+) -> Vec<u8> fails { ScanError } {
+    if halt is .Some(flag) {
+        if is_halted(flag) { fail .Cancelled }
+    }
+    let most: u64 = std.num.min(most_unpacked(b.len()), mem_limit)
+    if how == .Xml {
+        fail .Packed { url: objstore.shown_url(url), what: "XML reading is not built yet" }
+    }
+    if how == .Xlsx {
+        fail .Packed { url: objstore.shown_url(url), what: "XLSX reading is not built yet" }
+    }
     let out: Vec<u8> = []
-    let most: u64 = most_unpacked(b.len())
     let ok: bool = match how {
-        .None => { out.push_bytes(b); true }
+        .None => {
+            if b.len() > mem_limit {
+                fail .Packed { url: objstore.shown_url(url), what: "file exceeds memory limit of ${mem_limit / 1_000_000} MB" }
+            }
+            out.push_bytes(b)
+            true
+        }
         .Gzip => (try std.compress.gzip.decompress_into(b, most, mut out)) is .Ok(_),
         .Zstd => (try std.compress.zstd.decompress_into(b, most, mut out)) is .Ok(_),
+        .Xml | .Xlsx => false,
     }
     if !ok { fail .Packed { url: objstore.shown_url(url), what: "it isn't packed with ${if how == .Gzip { "gzip" } else { "Zstandard" }}, is damaged, or unpacks to more than $most bytes, which can be read once it is unpacked" } }
     out
@@ -360,14 +414,14 @@ priv fn write_pages(mut pages: Vec<parquet.PageMaker>, n: u64, mut g: parquet.Ro
 
 /// Runs a part, of which `at` lays out the bytes. Says whether that was all of it: where its last row goes on past
 /// them, the part is left with only that to do.
-priv fn run_json<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, mut p: AvroPart, bytes: [u8], at: objstore.ReadPlan) -> bool needs { std.sys.Fs } fails { ScanError } {
+priv fn run_json<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, pool: objstore.Pool, i: u64, mut p: AvroPart, bytes: [u8], at: objstore.ReadPlan) -> bool needs { std.sys.Fs } fails { ScanError } {
     let url: str = plan.src[i].at.clone()
     let f: view DataFile = plan.files[i]
     let form: JsonForm = f.form.clone()
     let r: objstore.Range = avro_range(p, f.size)
     let .Some(k) = at.locate(r.off, r.len) else { fail .Json { url: objstore.shown_url(url), line: 0, row: 0, at: 0, what: "it is shorter than it was" } }
     if form.packing != .None {
-        let b: Vec<u8> = unpack_file(url, form.packing, bytes[k..k + r.len])?
+        let b: Vec<u8> = unpack_file(url, form.packing, bytes[k..k + r.len], form, pool.memory_limit(), .Some(pool.halted()))?
         p.to = b.len()
         return run_json_part(mut w, shared, plan, i, mut p, form, b, true, b)?
     }

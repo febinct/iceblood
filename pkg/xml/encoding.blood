@@ -1,0 +1,288 @@
+/// Input encoding detection and conversion to UTF-8.
+///
+/// UTF-8 (with and without BOM) is read natively without copying.
+/// UTF-16LE/BE (by BOM) and ISO-8859-1 / windows-1252 (by XML declaration) are transcoded up front.
+/// Other encodings are refused by name.
+namespace xmlread
+
+/// Mapping for windows-1252 bytes 0x80..0x9F to Unicode scalar values; 0 means undefined.
+priv const CP1252_HIGH: [u32; 32] = [
+    0x20ac, 0,      0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021,
+    0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0,      0x017d, 0,
+    0,      0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0,      0x017e, 0x0178,
+]
+
+/// Result of preparing raw XML bytes for tokenization.
+priv struct Prepared {
+    /// Native UTF-8 slice into the caller's input (after any UTF-8 BOM); empty if `has_owned`.
+    priv raw: [u8],
+    /// Transcoded UTF-8 bytes when conversion was required.
+    priv owned: Vec<u8>,
+    priv has_owned: bool,
+    /// Byte offset past the XML declaration (0 if none).
+    priv start: u64,
+    /// Line number at `start`.
+    priv line: u64,
+}
+
+/// Detects BOM and XML declaration encoding, validates the XML declaration if present, and
+/// converts UTF-16 / ISO-8859-1 / windows-1252 to UTF-8.
+priv fn prepare_input(src: [u8]) -> Prepared from { src } fails { XmlError } {
+    // Reject UTF-32 BOMs by name before checking 2-byte UTF-16 BOMs.
+    if src.len() >= 4 {
+        if src[0] == 0x00 && src[1] == 0x00 && src[2] == 0xfe && src[3] == 0xff {
+            fail XmlError { line: 1, what: "unsupported XML encoding 'UTF-32BE'" }
+        }
+        if src[0] == 0xff && src[1] == 0xfe && src[2] == 0x00 && src[3] == 0x00 {
+            fail XmlError { line: 1, what: "unsupported XML encoding 'UTF-32LE'" }
+        }
+    }
+    // UTF-8 BOM: native, zero-copy.
+    if src.len() >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf {
+        let rest: [u8] = src[3..]
+        let (start, line, enc) = parse_xml_decl(rest)?
+        if enc.len() > 0 && !is_utf8_name(enc) {
+            fail XmlError { line: 1, what: "XML encoding '$enc' conflicts with UTF-8 BOM" }
+        }
+        return Prepared { raw: rest, owned: [], has_owned: false, start: start, line: line }
+    }
+    // UTF-16 BOM (LE or BE): convert to UTF-8 first.
+    if src.len() >= 2 && ((src[0] == 0xff && src[1] == 0xfe) || (src[0] == 0xfe && src[1] == 0xff)) {
+        let be: bool = src[0] == 0xfe
+        let body: [u8] = src[2..]
+        if body.len() % 2 != 0 {
+            fail XmlError { line: 1, what: "truncated UTF-16 input (odd byte count)" }
+        }
+        let units: Vec<u16> = []
+        units.reserve(body.len() / 2)
+        for i in 0..body.len() / 2 {
+            let (a, b): (u16, u16) = (body[2 * i].to_u16(), body[2 * i + 1].to_u16())
+            units.push(if be { (a << 8) | b } else { (b << 8) | a })
+        }
+        let s: str = std.utf16.utf16_to_utf8_strict(units) catch {
+            _ => fail XmlError { line: 1, what: "invalid UTF-16 byte sequence" }
+        }
+        let owned: Vec<u8> = std.bytes.of_str(s)
+        let (start, line, enc) = parse_xml_decl(owned)?
+        if enc.len() > 0 && !is_utf16_name(enc, be) {
+            fail XmlError { line: 1, what: "XML encoding '$enc' conflicts with UTF-16${if be { "BE" } else { "LE" }} BOM" }
+        }
+        return Prepared { raw: src[..0], owned: move owned, has_owned: true, start: start, line: line }
+    }
+    // No BOM: check for UTF-16/UTF-32 without BOM (leading NUL byte in ASCII declaration or tag).
+    if src.len() >= 2 && (src[0] == 0 || src[1] == 0) {
+        fail XmlError { line: 1, what: "invalid byte (NUL) at start of XML document; UTF-16 requires a BOM" }
+    }
+    let (start, line, enc) = parse_xml_decl(src)?
+    if enc.len() == 0 || is_utf8_name(enc) {
+        return Prepared { raw: src, owned: [], has_owned: false, start: start, line: line }
+    }
+    if is_ascii_name(enc) {
+        for i in 0..src.len() {
+            if src[i] >= 0x80 {
+                let ln: u64 = 1 + count_lines(src[..i])
+                fail XmlError { line: ln, what: "non-ASCII byte in US-ASCII XML document" }
+            }
+        }
+        return Prepared { raw: src, owned: [], has_owned: false, start: start, line: line }
+    }
+    if is_latin1_name(enc) {
+        let owned: Vec<u8> = convert_latin1(src)
+        return Prepared { raw: src[..0], owned: move owned, has_owned: true, start: start, line: line }
+    }
+    if is_cp1252_name(enc) {
+        let owned: Vec<u8> = convert_cp1252(src)?
+        return Prepared { raw: src[..0], owned: move owned, has_owned: true, start: start, line: line }
+    }
+    fail XmlError { line: 1, what: "unsupported XML encoding '$enc'" }
+}
+
+priv fn is_utf8_name(enc: str) -> bool {
+    let low: str = std.text.lower(enc)
+    low == "utf-8" || low == "utf8"
+}
+
+priv fn is_ascii_name(enc: str) -> bool {
+    let low: str = std.text.lower(enc)
+    low == "us-ascii" || low == "ascii"
+}
+
+priv fn is_utf16_name(enc: str, be: bool) -> bool {
+    let low: str = std.text.lower(enc)
+    low == "utf-16" || low == "utf16" || (if be { low == "utf-16be" } else { low == "utf-16le" })
+}
+
+priv fn is_latin1_name(enc: str) -> bool {
+    let low: str = std.text.lower(enc)
+    low == "iso-8859-1" || low == "iso8859-1" || low == "iso_8859-1" || low == "latin1" || low == "latin-1"
+}
+
+priv fn is_cp1252_name(enc: str) -> bool {
+    let low: str = std.text.lower(enc)
+    low == "windows-1252" || low == "cp1252"
+}
+
+priv fn convert_latin1(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve(src.len() + src.len() / 8)
+    for c in src {
+        if c < 0x80 {
+            out.push(c)
+        } else {
+            out.push(0xc0 | (c >> 6))
+            out.push(0x80 | (c & 0x3f))
+        }
+    }
+    out
+}
+
+priv fn convert_cp1252(src: [u8]) -> Vec<u8> fails { XmlError } {
+    let out: Vec<u8> = []
+    out.reserve(src.len() + src.len() / 8)
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < src.len() {
+        let c: u8 = src[i]
+        if c == '\n' { line += 1 }
+        else if c == '\r' && (i + 1 >= src.len() || src[i + 1] != '\n') { line += 1 }
+        if c < 0x80 {
+            out.push(c)
+        } else if c < 0xa0 {
+            let cp: u32 = CP1252_HIGH[(c - 0x80).to_u64()]
+            if cp == 0 {
+                fail XmlError { line: line, what: "invalid windows-1252 byte" }
+            }
+            push_utf8(cp, mut out)
+        } else {
+            out.push(0xc0 | (c >> 6))
+            out.push(0x80 | (c & 0x3f))
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parses an optional XML declaration at offset 0 of `b` (ASCII-compatible bytes).
+/// Returns `(next_offset, line, encoding_name)`.
+priv fn parse_xml_decl(b: [u8]) -> (u64, u64, str) fails { XmlError } {
+    // Only `<?xml` followed by whitespace or `?` starts an XML declaration; `<?xmlfoo` is a PI.
+    if b.len() < 5 || b[0] != '<' || b[1] != '?' || b[2] != 'x' || b[3] != 'm' || b[4] != 'l' {
+        return (0, 1, "")
+    }
+    if b.len() > 5 && !is_ws(b[5]) && b[5] != '?' {
+        // E.g. `<?xml-stylesheet ...?>` is a normal processing instruction.
+        if is_ascii_name_char(b[5]) || b[5] >= 0x80 {
+            return (0, 1, "")
+        }
+    }
+    let pos: u64 = 5
+    let line: u64 = 1
+    let ws0: u64 = skip_decl_ws(b, mut pos, mut line)
+    if ws0 == 0 {
+        fail XmlError { line: line, what: "malformed XML declaration" }
+    }
+    // 1. version (required)
+    let (k1, v1) = read_decl_attr(b, mut pos, mut line)?
+    if !std.bytes.eq(k1, "version") {
+        fail XmlError { line: line, what: "XML declaration must begin with version" }
+    }
+    if !is_valid_version(v1) {
+        fail XmlError { line: line, what: "unsupported XML version" }
+    }
+    let enc: str = ""
+    let saw_standalone: bool = false
+    let ws_after: u64 = skip_decl_ws(b, mut pos, mut line)
+    // 2. optional encoding
+    if pos + 1 < b.len() && !(b[pos] == '?' && b[pos + 1] == '>') {
+        if ws_after == 0 { fail XmlError { line: line, what: "missing whitespace in XML declaration" } }
+        let (k2, v2) = read_decl_attr(b, mut pos, mut line)?
+        if std.bytes.eq(k2, "encoding") {
+            if !is_valid_enc_name(v2) {
+                fail XmlError { line: line, what: "invalid encoding name in XML declaration" }
+            }
+            enc = std.bytes.to_str(v2) catch { _ => fail XmlError { line: line, what: "invalid encoding name in XML declaration" } }
+        } else if std.bytes.eq(k2, "standalone") {
+            if !std.bytes.eq(v2, "yes") && !std.bytes.eq(v2, "no") {
+                fail XmlError { line: line, what: "standalone in XML declaration must be 'yes' or 'no'" }
+            }
+            saw_standalone = true
+        } else {
+            fail XmlError { line: line, what: "unexpected attribute in XML declaration" }
+        }
+        ws_after = skip_decl_ws(b, mut pos, mut line)
+    }
+    // 3. optional standalone (if encoding was seen)
+    if pos + 1 < b.len() && !(b[pos] == '?' && b[pos + 1] == '>') {
+        if saw_standalone || ws_after == 0 {
+            fail XmlError { line: line, what: "malformed XML declaration" }
+        }
+        let (k3, v3) = read_decl_attr(b, mut pos, mut line)?
+        if !std.bytes.eq(k3, "standalone") {
+            fail XmlError { line: line, what: "unexpected attribute in XML declaration" }
+        }
+        if !std.bytes.eq(v3, "yes") && !std.bytes.eq(v3, "no") {
+            fail XmlError { line: line, what: "standalone in XML declaration must be 'yes' or 'no'" }
+        }
+        let _ = skip_decl_ws(b, mut pos, mut line)
+    }
+    if pos + 1 >= b.len() || b[pos] != '?' || b[pos + 1] != '>' {
+        fail XmlError { line: line, what: "unterminated or malformed XML declaration" }
+    }
+    (pos + 2, line, move enc)
+}
+
+priv fn skip_decl_ws(b: [u8], mut pos: u64, mut line: u64) -> u64 {
+    let start: u64 = pos
+    while pos < b.len() && is_ws(b[pos]) {
+        if b[pos] == '\n' { line += 1 }
+        else if b[pos] == '\r' && (pos + 1 >= b.len() || b[pos + 1] != '\n') { line += 1 }
+        pos += 1
+    }
+    pos - start
+}
+
+priv fn read_decl_attr(b: [u8], mut pos: u64, mut line: u64) -> ([u8], [u8]) from { b } fails { XmlError } {
+    let k_start: u64 = pos
+    while pos < b.len() && b[pos] >= 'a' && b[pos] <= 'z' { pos += 1 }
+    if pos == k_start { fail XmlError { line: line, what: "malformed XML declaration" } }
+    let key: [u8] = b[k_start..pos]
+    let _ = skip_decl_ws(b, mut pos, mut line)
+    if pos >= b.len() || b[pos] != '=' { fail XmlError { line: line, what: "expected '=' in XML declaration" } }
+    pos += 1
+    let _ = skip_decl_ws(b, mut pos, mut line)
+    if pos >= b.len() || (b[pos] != '"' && b[pos] != '\'') {
+        fail XmlError { line: line, what: "expected quoted value in XML declaration" }
+    }
+    let quote: u8 = b[pos]
+    pos += 1
+    let v_start: u64 = pos
+    while pos < b.len() && b[pos] != quote {
+        if b[pos] < 0x20 || b[pos] >= 0x80 {
+            fail XmlError { line: line, what: "invalid character in XML declaration" }
+        }
+        pos += 1
+    }
+    if pos >= b.len() { fail XmlError { line: line, what: "unterminated XML declaration" } }
+    let val: [u8] = b[v_start..pos]
+    pos += 1
+    (key, val)
+}
+
+priv fn is_valid_version(v: [u8]) -> bool {
+    // XML 1.0 accepts 1.0 (and expat accepts 1.1).
+    v.len() == 3 && v[0] == '1' && v[1] == '.' && (v[2] == '0' || v[2] == '1')
+}
+
+/// XML 1.0 §4.3.3 EncName ::= [A-Za-z] ([A-Za-z0-9._] | '-')*
+priv fn is_valid_enc_name(v: [u8]) -> bool {
+    if v.len() == 0 { return false }
+    let c0: u8 = v[0]
+    if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) { return false }
+    for i in 1..v.len() {
+        let c: u8 = v[i]
+        let ok: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}

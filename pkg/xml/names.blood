@@ -1,0 +1,164 @@
+/// XML 1.0 (5th Edition) character classes, UTF-8 codepoint helpers, and QName splitting.
+namespace xmlread
+
+/// XML 1.0 §2.3 whitespace: #x20 | #x9 | #xD | #xA.
+@inline(always)
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Fast ASCII check for XML 1.0 NameStartChar.
+@inline(always)
+priv fn is_ascii_name_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':'
+}
+
+/// Fast ASCII check for XML 1.0 NameChar.
+@inline(always)
+priv fn is_ascii_name_char(c: u8) -> bool {
+    is_ascii_name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.'
+}
+
+/// XML 1.0 §2.2 Char production:
+/// #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
+@inline
+priv fn is_xml_char(cp: u32) -> bool {
+    if cp < 0x20 { return cp == 0x09 || cp == 0x0a || cp == 0x0d }
+    if cp <= 0xd7ff { return true }
+    if cp >= 0xe000 && cp <= 0xfffd { return true }
+    cp >= 0x10000 && cp <= 0x10ffff
+}
+
+/// XML 1.0 (5th Ed.) §2.3 NameStartChar for non-ASCII Unicode scalar values.
+priv fn is_unicode_name_start(cp: u32) -> bool {
+    (cp >= 0xc0 && cp <= 0xd6)
+        || (cp >= 0xd8 && cp <= 0xf6)
+        || (cp >= 0xf8 && cp <= 0x2ff)
+        || (cp >= 0x370 && cp <= 0x37d)
+        || (cp >= 0x37f && cp <= 0x1fff)
+        || (cp >= 0x200c && cp <= 0x200d)
+        || (cp >= 0x2070 && cp <= 0x218f)
+        || (cp >= 0x2c00 && cp <= 0x2fef)
+        || (cp >= 0x3001 && cp <= 0xd7ff)
+        || (cp >= 0xf900 && cp <= 0xfdcf)
+        || (cp >= 0xfdf0 && cp <= 0xfffd)
+        || (cp >= 0x10000 && cp <= 0xeffff)
+}
+
+/// XML 1.0 (5th Ed.) §2.3 NameChar for non-ASCII Unicode scalar values.
+priv fn is_unicode_name_char(cp: u32) -> bool {
+    is_unicode_name_start(cp)
+        || cp == 0xb7
+        || (cp >= 0x300 && cp <= 0x36f)
+        || (cp >= 0x203f && cp <= 0x2040)
+}
+
+/// Decodes one UTF-8 scalar value starting at `b[i]`, returning `(codepoint, byte_len)` or `.None` if malformed.
+priv fn decode_utf8(b: [u8], i: u64) -> Option<(u32, u64)> {
+    if i >= b.len() { return .None }
+    let b0: u8 = b[i]
+    if b0 < 0x80 { return .Some((b0.to_u32(), 1)) }
+    if b0 >= 0xc2 && b0 <= 0xdf {
+        if i + 1 >= b.len() { return .None }
+        let b1: u8 = b[i + 1]
+        if (b1 & 0xc0) != 0x80 { return .None }
+        let cp: u32 = ((b0 & 0x1f).to_u32() << 6) | (b1 & 0x3f).to_u32()
+        return .Some((cp, 2))
+    }
+    if b0 >= 0xe0 && b0 <= 0xef {
+        if i + 2 >= b.len() { return .None }
+        let b1: u8 = b[i + 1]
+        let b2: u8 = b[i + 2]
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 { return .None }
+        if b0 == 0xe0 && b1 < 0xa0 { return .None }
+        if b0 == 0xed && b1 >= 0xa0 { return .None }
+        let cp: u32 = ((b0 & 0x0f).to_u32() << 12) | ((b1 & 0x3f).to_u32() << 6) | (b2 & 0x3f).to_u32()
+        return .Some((cp, 3))
+    }
+    if b0 >= 0xf0 && b0 <= 0xf4 {
+        if i + 3 >= b.len() { return .None }
+        let b1: u8 = b[i + 1]
+        let b2: u8 = b[i + 2]
+        let b3: u8 = b[i + 3]
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 { return .None }
+        if b0 == 0xf0 && b1 < 0x90 { return .None }
+        if b0 == 0xf4 && b1 >= 0x90 { return .None }
+        let cp: u32 = ((b0 & 0x07).to_u32() << 18) | ((b1 & 0x3f).to_u32() << 12) | ((b2 & 0x3f).to_u32() << 6) | (b3 & 0x3f).to_u32()
+        return .Some((cp, 4))
+    }
+    .None
+}
+
+/// Appends valid Unicode scalar `cp` encoded as UTF-8 to `out`.
+priv fn push_utf8(cp: u32, mut out: Vec<u8>) {
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xc0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xe0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+/// Validates that `slice` is valid UTF-8 and contains no U+FFFE or U+FFFF (caller already checked ASCII `< 0x20`).
+/// Returns the byte offset of the first invalid byte on failure.
+priv fn validate_non_ascii_xml(slice: [u8]) -> Option<u64> {
+    if (try std.bytes.validate_utf8(slice)) is .Err(e) {
+        return .Some(e.at)
+    }
+    // Check for disallowed U+FFFE (EF BF BE) and U+FFFF (EF BF BF).
+    let i: u64 = 0
+    while i + 2 < slice.len() {
+        if slice[i] == 0xef && slice[i + 1] == 0xbf && (slice[i + 2] == 0xbe || slice[i + 2] == 0xbf) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Splits a QName into `(prefix, local)`. If there is no colon, or it is at the first or last byte,
+/// `prefix` is empty and `local` is the full name so reconstructing `prefix:local` is always lossless.
+priv fn split_qname(qname: [u8]) -> ([u8], [u8]) from { qname } {
+    let i: u64 = 0
+    while i < qname.len() {
+        if qname[i] == ':' {
+            if i > 0 && i + 1 < qname.len() {
+                return (qname[..i], qname[i + 1..])
+            }
+            break
+        }
+        i += 1
+    }
+    (qname[..0], qname)
+}
+
+/// Counts line breaks (`\n`, or `\r` not followed by `\n`) in `slice`.
+priv fn count_lines(slice: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < slice.len() {
+        let c: u8 = slice[i]
+        if c == '\n' { n += 1 }
+        else if c == '\r' && (i + 1 >= slice.len() || slice[i + 1] != '\n') { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// Case-insensitive ASCII comparison between `a` and lowercase ASCII `lit`.
+priv fn eq_ascii_lower(a: [u8], lit: [u8]) -> bool {
+    if a.len() != lit.len() { return false }
+    for i in 0..a.len() {
+        let c: u8 = a[i]
+        let low: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low != lit[i] { return false }
+    }
+    true
+}

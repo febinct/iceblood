@@ -1,0 +1,180 @@
+namespace xmlread
+
+priv fn collect(src: [u8]) -> Vec<str> fails { XmlError } {
+    let r: Reader = Reader.new(src)?
+    let out: Vec<str> = []
+    loop {
+        match r.next()? {
+            .Start { prefix, name } => out.push("S:${std.text.from_utf8_lossy(prefix)}:${std.text.from_utf8_lossy(name)}"),
+            .Attr { prefix, name, value } => out.push("A:${std.text.from_utf8_lossy(prefix)}:${std.text.from_utf8_lossy(name)}=${std.text.from_utf8_lossy(value)}"),
+            .End { prefix, name } => out.push("E:${std.text.from_utf8_lossy(prefix)}:${std.text.from_utf8_lossy(name)}"),
+            .Text(t) => out.push("T:${std.text.from_utf8_lossy(t)}"),
+            .Finish => {
+                out.push("F")
+                return out
+            }
+        }
+    }
+}
+
+priv fn expect_err(src: [u8], want_line: u64) -> str {
+    match (try collect(src)) {
+        .Ok(_) => "UNEXPECTED_OK",
+        .Err(e) => {
+            if want_line > 0 && e.line != want_line { return "WRONG_LINE:${e.line}:${e.what}" }
+            e.what
+        }
+    }
+}
+
+test "elements, namespaces, attributes, empty tags, and entities tokenize cleanly" {
+    let xml_doc: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- lead -->\n<?pi arg?>\n<ns:root a=\"1\" ns:b='x&amp;y&#65;&#x42;'>\n  <empty k=\"v\"/>\n  <text>hi &lt;world&gt; &quot;&apos; <![CDATA[<raw &amp;>]]></text>\n</ns:root>\n<!-- tail -->"
+    let got: Vec<str> = collect(xml_doc)?
+    let want: Vec<str> = [
+        "S:ns:root",
+        "A::a=1",
+        "A:ns:b=x&yAB",
+        "T:\n  ",
+        "S::empty",
+        "A::k=v",
+        "E::empty",
+        "T:\n  ",
+        "S::text",
+        "T:hi <world> \"' ",
+        "T:<raw &amp;>",
+        "E::text",
+        "T:\n",
+        "E:ns:root",
+        "F",
+    ]
+    assert got == want
+}
+
+test "attribute whitespace and line endings follow XML 1.0 normalization" {
+    let doc: str = "<a x=\"p\tq\nr\r\ns\rt&#10;&#13;&#9;\">u\r\nv\rw<![CDATA[x\r\ny\rz]]></a>"
+    let got: Vec<str> = collect(doc)?
+    assert got == ["S::a", "A::x=p q r s t\n\r\t", "T:u\nv\nw", "T:x\ny\nz", "E::a", "F"]
+}
+
+test "SIMD fast path handles long plain text and long attribute values over 32 bytes" {
+    let long_text: str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_plain"
+    let long_attr: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_attr"
+    let doc: str = "<r k=\"$long_attr\">$long_text<c>a]b]]c</c></r>"
+    let got: Vec<str> = collect(doc)?
+    assert got == ["S::r", "A::k=$long_attr", "T:$long_text", "S::c", "T:a]b]]c", "E::c", "E::r", "F"]
+}
+
+test "encodings: UTF-8 BOM, UTF-16LE/BE BOM, ISO-8859-1, windows-1252, and refusals by name" {
+    // UTF-8 with BOM
+    let utf8_bom: Vec<u8> = [0xef, 0xbb, 0xbf]
+    utf8_bom.push_bytes("<a>café</a>")
+    assert collect(utf8_bom)? == ["S::a", "T:café", "E::a", "F"]
+
+    // UTF-16LE with BOM: <a>é</a>
+    let u16le: Vec<u8> = [0xff, 0xfe]
+    for cp in [0x3cu16, 0x61, 0x3e, 0xe9, 0x3c, 0x2f, 0x61, 0x3e] {
+        u16le.push((cp & 0xff).to_u8())
+        u16le.push((cp >> 8).to_u8())
+    }
+    assert collect(u16le)? == ["S::a", "T:é", "E::a", "F"]
+
+    // UTF-16BE with BOM: <a>€</a>
+    let u16be: Vec<u8> = [0xfe, 0xff]
+    for cp in [0x3cu16, 0x61, 0x3e, 0x20ac, 0x3c, 0x2f, 0x61, 0x3e] {
+        u16be.push((cp >> 8).to_u8())
+        u16be.push((cp & 0xff).to_u8())
+    }
+    assert collect(u16be)? == ["S::a", "T:€", "E::a", "F"]
+
+    // ISO-8859-1 by declaration: 0xE9 -> é
+    let latin1: Vec<u8> = []
+    latin1.push_bytes("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>")
+    latin1.push(0xe9)
+    latin1.push_bytes("</a>")
+    assert collect(latin1)? == ["S::a", "T:é", "E::a", "F"]
+
+    // windows-1252 by declaration: 0x80 -> €, 0xE9 -> é
+    let cp1252: Vec<u8> = []
+    cp1252.push_bytes("<?xml version=\"1.0\" encoding=\"windows-1252\"?><a>")
+    cp1252.push(0x80)
+    cp1252.push(0xe9)
+    cp1252.push_bytes("</a>")
+    assert collect(cp1252)? == ["S::a", "T:€é", "E::a", "F"]
+
+    // Unsupported encoding refused by name
+    let sjis: str = "<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a/>"
+    let err: str = expect_err(sjis, 1)
+    assert err.contains("Shift_JIS")
+
+    // UTF-32 BOM refused by name
+    let u32be: Vec<u8> = [0x00, 0x00, 0xfe, 0xff, 0, 0, 0, 60]
+    assert expect_err(u32be, 1).contains("UTF-32")
+}
+
+test "DOCTYPE without entities is skipped; entity declarations and parameter entities are refused" {
+    assert collect("<!DOCTYPE root SYSTEM \"r.dtd\"><root/>")? == ["S::root", "E::root", "F"]
+    assert collect("<!DOCTYPE root [<!ELEMENT root EMPTY><!-- ok -->]><root/>")? == ["S::root", "E::root", "F"]
+
+    let xxe: str = "<?xml version=\"1.0\"?>\n<!DOCTYPE r [\n<!ENTITY a \"hello\">\n]><r>&a;</r>"
+    assert expect_err(xxe, 3).contains("entity")
+
+    let ext: str = "<!DOCTYPE r [<!ENTITY ext SYSTEM \"file:///etc/passwd\">]><r>&ext;</r>"
+    assert expect_err(ext, 1).contains("entity")
+
+    let pe: str = "<!DOCTYPE r [%pe;]><r/>"
+    assert expect_err(pe, 1).contains("entity")
+}
+
+test "depth limit 256 succeeds at 256 and fails at 257 without recursion" {
+    let ok_doc: Vec<u8> = []
+    for _ in 0..256u64 { ok_doc.push_bytes("<a>") }
+    for _ in 0..256u64 { ok_doc.push_bytes("</a>") }
+    let toks: Vec<str> = collect(ok_doc)?
+    assert toks.len() == 513
+
+    let deep_doc: Vec<u8> = []
+    for _ in 0..257u64 { deep_doc.push_bytes("<a>") }
+    for _ in 0..257u64 { deep_doc.push_bytes("</a>") }
+    assert expect_err(deep_doc, 1).contains("depth")
+}
+
+test "malformed XML reports accurate line numbers and refuses all invalid forms" {
+    // Bad nesting
+    assert expect_err("<a>\n<b>\n</a>\n</b>", 3).contains("mismatched")
+    // Cut-off document
+    assert expect_err("<a>\n<b>", 2).contains("unclosed")
+    // Second root element
+    assert expect_err("<a/>\n\n<b/>", 3).contains("second root")
+    // Empty document
+    assert expect_err("   \n  ", 2).contains("no root")
+    // Duplicate attribute
+    assert expect_err("<a\n x=\"1\"\n x=\"2\"/>", 3).contains("duplicate")
+    // Missing whitespace between attributes
+    assert expect_err("<a x=\"1\"y=\"2\"/>", 1).contains("whitespace")
+    // Literal < in attribute
+    assert expect_err("<a x=\"<\"/>", 1).contains("'<'")
+    // ]]> in text
+    assert expect_err("<a>\n]]></a>", 2).contains("]]>")
+    // -- in comment
+    assert expect_err("<!-- a\n-- b --><a/>", 2).contains("--")
+    // XML declaration not at start
+    assert expect_err(" <?xml version=\"1.0\"?><a/>", 1).contains("start")
+    // Unknown entity
+    assert expect_err("<a>&nope;</a>", 1).contains("entity")
+    // Invalid numeric entity (NUL, surrogate, uppercase X)
+    assert expect_err("<a>&#0;</a>", 1).contains("valid XML")
+    assert expect_err("<a>&#xD800;</a>", 1).contains("valid XML")
+    assert expect_err("<a>&#X41;</a>", 1).contains("decimal")
+    // Invalid UTF-8 byte in text
+    let bad_utf8: Vec<u8> = []
+    bad_utf8.push_bytes("<a>\nok\n")
+    bad_utf8.push(0xff)
+    bad_utf8.push_bytes("</a>")
+    assert expect_err(bad_utf8, 3).contains("UTF-8")
+    // Control byte 0x01 in text
+    let bad_ctrl: Vec<u8> = []
+    bad_ctrl.push_bytes("<a>\n")
+    bad_ctrl.push(0x01)
+    bad_ctrl.push_bytes("</a>")
+    assert expect_err(bad_ctrl, 2).contains("control")
+}
