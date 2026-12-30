@@ -1,0 +1,741 @@
+/// Converts XML documents into canonical newline-delimited JSON objects (one per record)
+/// and provides structural sniffing over sampled XML records.
+///
+/// Built directly on [[xmlread.Reader]] without recursion, bounded by `most_unpacked`, `--memory`,
+/// and periodic cancellation checks. Errors always report file and line and never dump content.
+namespace scan
+
+/// Structural summary of sampled XML records from one file.
+pub struct XmlSniff {
+    /// Top-level column keys in order of first appearance.
+    pub column_order: Vec<str> = [],
+    /// Element dot-paths seen more than once inside any sampled parent.
+    pub repeated: Vec<str> = [],
+    /// Element dot-paths seen with attributes or child elements in any sampled record.
+    pub structs: Vec<str> = [],
+    /// Field dot-paths seen populated from XML attributes.
+    pub attr_paths: Vec<str> = [],
+    /// Field dot-paths seen populated from XML element text/children.
+    pub elem_paths: Vec<str> = [],
+    /// Number of sampled records seen.
+    pub records: u64 = 0,
+    /// Document root element name (for error messages when `record_element` matches nothing).
+    pub root_seen: str = "",
+    /// Whether `root_element` matched (always true when `root_element` is empty and a root was seen).
+    pub matched_root: bool = false,
+}
+
+priv struct XmlAttr {
+    priv name: str,
+    priv value: str,
+}
+
+priv struct XmlChild {
+    priv name: str,
+    priv json: Vec<u8>,
+}
+
+priv struct XmlFrame {
+    priv name: str,
+    priv path: str,
+    priv attrs: Vec<XmlAttr> = [],
+    priv children: Vec<XmlChild> = [],
+    priv text: Vec<u8> = [],
+    priv all_text: Vec<u8> = [],
+    priv capturing_raw: bool = false,
+    priv raw_start: u64 = 0,
+    priv raw_set: bool = false,
+    priv raw_depth: u64 = 0,
+}
+
+priv struct SniffFrame {
+    priv name: str,
+    priv path: str,
+    priv attrs: Vec<str> = [],
+    priv child_counts: Map<str, u64> = Map.new(),
+    priv child_order: Vec<str> = [],
+    priv has_text: bool = false,
+    priv capturing_raw: bool = false,
+    priv raw_depth: u64 = 0,
+}
+
+priv fn xml_error(url: str, e: xmlread.XmlError) -> ScanError {
+    .Packed { url: objstore.shown_url(url), what: "line ${e.line}: ${e.what}" }
+}
+
+priv fn check_halt(halt: Option<view std.sync.Atomic<bool>>) fails { ScanError } {
+    if halt is .Some(flag) {
+        if is_halted(flag) { fail .Cancelled }
+    }
+}
+
+priv fn xml_format_name(prefix: [u8], name: [u8], mode: XmlNamespaces) -> str {
+    let local: str = std.text.from_utf8_lossy(name)
+    if mode == .Keep && prefix.len() > 0 {
+        "${std.text.from_utf8_lossy(prefix)}:$local"
+    } else {
+        local
+    }
+}
+
+priv fn is_xmlns_attr(prefix: [u8], name: [u8]) -> bool {
+    std.bytes.eq(prefix, "xmlns") || (prefix.len() == 0 && std.bytes.eq(name, "xmlns"))
+}
+
+priv fn strip_record_target(spec: str) -> str {
+    if spec.starts_with("//") { spec[2..].clone() } else { spec.clone() }
+}
+
+priv fn is_all_xml_ws(b: [u8]) -> bool {
+    for c in b {
+        if !(c == ' ' || c == '\t' || c == '\n' || c == '\r') { return false }
+    }
+    true
+}
+
+priv fn is_null_text(b: [u8], nulls: Vec<str>) -> bool {
+    for n in nulls {
+        if std.bytes.eq(b, std.bytes.of_str(n)) { return true }
+    }
+    false
+}
+
+priv fn is_forced_list(name: str, path: str, force_list: Vec<str>) -> bool {
+    for f in force_list {
+        if f.starts_with("*") {
+            if f[1..] == name { return true }
+        } else if f == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_forced_struct(path: str, force_struct: Vec<str>) -> bool {
+    for f in force_struct {
+        if f == path { return true }
+    }
+    false
+}
+
+/// Decompresses outer `.gz`/`.zst` wrapper if `opt.compression != .None`, bounded by `most_unpacked` and `mem_limit`.
+priv fn xml_outer_bytes(url: str, raw: [u8], opt: XmlPack, mem_limit: u64, halt: Option<view std.sync.Atomic<bool>>) -> Option<Vec<u8>> fails { ScanError } {
+    if opt.compression == .None { return .None }
+    check_halt(halt)?
+    let most: u64 = std.num.min(most_unpacked(raw.len()), mem_limit)
+    let out: Vec<u8> = []
+    let ok: bool = match opt.compression {
+        .Gzip => (try std.compress.gzip.decompress_into(raw, most, mut out)) is .Ok(_),
+        .Zstd => (try std.compress.zstd.decompress_into(raw, most, mut out)) is .Ok(_),
+        _ => false,
+    }
+    if !ok {
+        fail .Packed { url: objstore.shown_url(url), what: "it isn't packed with ${if opt.compression == .Gzip { "gzip" } else { "Zstandard" }}, is damaged, or unpacks to more than $most bytes" }
+    }
+    .Some(move out)
+}
+
+/// Structurally sniffs up to `max_records` records from `raw`, discovering column order,
+/// repeated child paths (which must be lists in all records), struct paths, and attribute-only paths.
+pub fn sniff_xml_bytes(
+    url: str,
+    raw: [u8],
+    opt: XmlPack,
+    lax: bool,
+    max_records: u64,
+    mem_limit: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+) -> XmlSniff fails { ScanError } {
+    let decomp: Option<Vec<u8>> = xml_outer_bytes(url, raw, opt, mem_limit, halt)?
+    if decomp is .Some(plain) {
+        sniff_xml_inner(url, plain, opt, lax, max_records, halt)?
+    } else {
+        sniff_xml_inner(url, raw, opt, lax, max_records, halt)?
+    }
+}
+
+priv fn sniff_xml_inner(
+    url: str,
+    xml_bytes: [u8],
+    opt: XmlPack,
+    lax: bool,
+    max_records: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+) -> XmlSniff fails { ScanError } {
+    let out = XmlSniff {}
+    let r: xmlread.Reader = xmlread.Reader.new(xml_bytes) catch {
+        e => {
+            if lax { return out }
+            fail xml_error(url, e)
+        }
+    }
+    let target: str = strip_record_target(opt.record_element)
+    let depth: u64 = 0
+    let root_depth: u64 = 0
+    let in_root: bool = false
+    let frames: Vec<SniffFrame> = []
+    let steps: u64 = 0
+    let col_seen: Map<str, bool> = Map.new()
+    let rep_seen: Map<str, bool> = Map.new()
+    let struct_seen: Map<str, bool> = Map.new()
+    let attr_seen: Map<str, bool> = Map.new()
+    let elem_seen: Map<str, bool> = Map.new()
+
+    loop {
+        steps += 1
+        if (steps & 1023) == 0 { check_halt(halt)? }
+        let tok: xmlread.Token = r.next() catch {
+            e => {
+                if lax { return out }
+                fail xml_error(url, e)
+            }
+        }
+        match tok {
+            .Start { prefix, name } => {
+                depth += 1
+                let ename: str = xml_format_name(prefix, name, opt.namespaces)
+                if depth == 1 && out.root_seen.len() == 0 { out.root_seen = ename.clone() }
+                if frames.len() > 0 {
+                    let top_i: u64 = frames.len() - 1
+                    if frames[top_i].capturing_raw { continue }
+                    let ppath: str = frames[top_i].path.clone()
+                    let cpath: str = if ppath.len() == 0 { ename.clone() } else { "$ppath.$ename" }
+                    let cap_raw: bool = opt.max_depth >= 0 && (depth - root_depth) >= opt.max_depth.to_u64()
+                    frames.push(SniffFrame { name: move ename, path: move cpath, capturing_raw: cap_raw, raw_depth: depth })
+                    continue
+                }
+                if !in_root {
+                    let matches_root: bool = if opt.root_element.len() == 0 { depth == 1 } else { ename == opt.root_element }
+                    if matches_root {
+                        in_root = true
+                        root_depth = depth
+                        out.matched_root = true
+                        // When record_element names the root itself, the root is a single record.
+                        if target.len() > 0 && ename == target {
+                            let cap_raw: bool = opt.max_depth == 1
+                            frames.push(SniffFrame { name: move ename, path: "", capturing_raw: cap_raw, raw_depth: depth })
+                        }
+                    }
+                    continue
+                }
+                let start_rec: bool = if target.len() > 0 { ename == target } else { depth == root_depth + 1 }
+                if start_rec {
+                    let cap_raw: bool = opt.max_depth == 1
+                    frames.push(SniffFrame { name: move ename, path: "", capturing_raw: cap_raw, raw_depth: depth })
+                }
+            }
+            .Attr { prefix, name, value: _ } => {
+                if frames.len() == 0 || opt.attr_mode == .Discard { continue }
+                let top_i: u64 = frames.len() - 1
+                if frames[top_i].capturing_raw { continue }
+                if is_xmlns_attr(prefix, name) { continue }
+                frames[top_i].attrs.push(xml_format_name(prefix, name, opt.namespaces))
+            }
+            .Text(t) => {
+                if frames.len() == 0 { continue }
+                let top_i: u64 = frames.len() - 1
+                if !frames[top_i].capturing_raw && !frames[top_i].has_text && !is_all_xml_ws(t) {
+                    frames[top_i].has_text = true
+                }
+            }
+            .End { prefix: _, name: _ } => {
+                if frames.len() > 0 {
+                    let top_i: u64 = frames.len() - 1
+                    if frames[top_i].capturing_raw && depth > frames[top_i].raw_depth {
+                        depth -= 1
+                        continue
+                    }
+                    let f: SniffFrame = frames.pop() catch { std.NotFound => break }
+                    depth -= 1
+                    if frames.len() == 0 {
+                        // Record finished.
+                        out.records += 1
+                        if f.capturing_raw {
+                            if col_seen.lookup(f.name) is .None {
+                                col_seen.insert(f.name.clone(), true)
+                                out.column_order.push(f.name.clone())
+                            }
+                            if elem_seen.lookup(f.name) is .None {
+                                elem_seen.insert(f.name.clone(), true)
+                                out.elem_paths.push(f.name.clone())
+                            }
+                        } else if f.attrs.len() == 0 && f.child_order.len() == 0 {
+                            if f.has_text {
+                                if col_seen.lookup("#text") is .None {
+                                    col_seen.insert("#text", true)
+                                    out.column_order.push("#text")
+                                }
+                                if elem_seen.lookup("#text") is .None {
+                                    elem_seen.insert("#text", true)
+                                    out.elem_paths.push("#text")
+                                }
+                            }
+                        } else {
+                            for an in f.attrs {
+                                let has_child: bool = f.child_counts.lookup(an) is .Some(_)
+                                let key: str = attr_key_name(an, has_child, opt)
+                                if col_seen.lookup(key) is .None {
+                                    col_seen.insert(key.clone(), true)
+                                    out.column_order.push(key.clone())
+                                }
+                                if attr_seen.lookup(key) is .None {
+                                    attr_seen.insert(key.clone(), true)
+                                    out.attr_paths.push(move key)
+                                }
+                            }
+                            for cn in f.child_order {
+                                if col_seen.lookup(cn) is .None {
+                                    col_seen.insert(cn.clone(), true)
+                                    out.column_order.push(cn.clone())
+                                }
+                                if elem_seen.lookup(cn) is .None {
+                                    elem_seen.insert(cn.clone(), true)
+                                    out.elem_paths.push(cn.clone())
+                                }
+                                if f.child_counts.lookup(cn) is .Some(cnt) && cnt > 1 {
+                                    if rep_seen.lookup(cn) is .None {
+                                        rep_seen.insert(cn.clone(), true)
+                                        out.repeated.push(cn.clone())
+                                    }
+                                }
+                            }
+                        }
+                        if in_root && depth < root_depth { in_root = false }
+                        if out.records >= max_records { return out }
+                    } else {
+                        // Child element inside a record finished.
+                        let is_struct: bool = !f.capturing_raw && (f.attrs.len() > 0 || f.child_order.len() > 0)
+                        if is_struct {
+                            if struct_seen.lookup(f.path) is .None {
+                                struct_seen.insert(f.path.clone(), true)
+                                out.structs.push(f.path.clone())
+                            }
+                            for an in f.attrs {
+                                let has_child: bool = f.child_counts.lookup(an) is .Some(_)
+                                let key: str = attr_key_name(an, has_child, opt)
+                                let apath: str = "${f.path}.$key"
+                                if attr_seen.lookup(apath) is .None {
+                                    attr_seen.insert(apath.clone(), true)
+                                    out.attr_paths.push(move apath)
+                                }
+                            }
+                            for cn in f.child_order {
+                                let cpath: str = "${f.path}.$cn"
+                                if elem_seen.lookup(cpath) is .None {
+                                    elem_seen.insert(cpath.clone(), true)
+                                    out.elem_paths.push(cpath.clone())
+                                }
+                                if f.child_counts.lookup(cn) is .Some(cnt) && cnt > 1 {
+                                    if rep_seen.lookup(cpath) is .None {
+                                        rep_seen.insert(cpath.clone(), true)
+                                        out.repeated.push(move cpath)
+                                    }
+                                }
+                            }
+                            if f.has_text {
+                                let tpath: str = "${f.path}.#text"
+                                if elem_seen.lookup(tpath) is .None {
+                                    elem_seen.insert(tpath.clone(), true)
+                                    out.elem_paths.push(move tpath)
+                                }
+                            }
+                        }
+                        let parent_i: u64 = frames.len() - 1
+                        let prev: u64 = frames[parent_i].child_counts.lookup(f.name) ?? 0
+                        if prev == 0 { frames[parent_i].child_order.push(f.name.clone()) }
+                        frames[parent_i].child_counts.insert(f.name.clone(), prev + 1)
+                    }
+                    continue
+                }
+                depth -= 1
+                if in_root && depth < root_depth { in_root = false }
+            }
+            .Finish => return out,
+        }
+    }
+    out
+}
+
+priv fn attr_key_name(name: str, has_child_collision: bool, opt: XmlPack) -> str {
+    match opt.attr_mode {
+        .Prefixed => "${opt.attr_prefix}$name",
+        .Columns => if has_child_collision { "${opt.attr_prefix}$name" } else { name.clone() },
+        .Discard => "",
+    }
+}
+
+/// Converts XML bytes (optionally wrapped in gzip/zstd) into canonical newline-delimited JSON objects.
+/// Enforces `most_unpacked`, `mem_limit`, and periodic cancellation checks via `halt`.
+pub fn unpack_xml(
+    url: str,
+    raw: [u8],
+    opt: XmlPack,
+    lax: bool,
+    mem_limit: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+    max_records: u64 = std.u64.MAX,
+) -> Vec<u8> fails { ScanError } {
+    let most: u64 = std.num.min(most_unpacked(raw.len()), mem_limit)
+    let decomp: Option<Vec<u8>> = xml_outer_bytes(url, raw, opt, mem_limit, halt)?
+    if decomp is .Some(plain) {
+        unpack_xml_inner(url, plain, opt, lax, most, halt, max_records)?
+    } else {
+        unpack_xml_inner(url, raw, opt, lax, most, halt, max_records)?
+    }
+}
+
+priv fn unpack_xml_inner(
+    url: str,
+    xml_bytes: [u8],
+    opt: XmlPack,
+    lax: bool,
+    most: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+    max_records: u64,
+) -> Vec<u8> fails { ScanError } {
+    let out: Vec<u8> = []
+    let r: xmlread.Reader = xmlread.Reader.new(xml_bytes) catch {
+        e => {
+            if lax { return out }
+            fail xml_error(url, e)
+        }
+    }
+    if opt.objects {
+        // Validate full XML well-formedness before emitting the single file row.
+        let steps: u64 = 0
+        loop {
+            steps += 1
+            if (steps & 1023) == 0 { check_halt(halt)? }
+            let tok: xmlread.Token = r.next() catch {
+                e => {
+                    if lax { return out }
+                    fail xml_error(url, e)
+                }
+            }
+            if tok is .Finish { break }
+        }
+        out.push_bytes("{\"xml\":")
+        json.put_text(r.utf8_bytes(), mut out)
+        out.push_bytes("}\n")
+        if out.len() > most {
+            fail .Packed { url: objstore.shown_url(url), what: "unpacked XML exceeds limit of $most bytes" }
+        }
+        return out
+    }
+
+    let target: str = strip_record_target(opt.record_element)
+    let depth: u64 = 0
+    let root_depth: u64 = 0
+    let in_root: bool = false
+    let matched_root: bool = false
+    let frames: Vec<XmlFrame> = []
+    let records_emitted: u64 = 0
+    let steps: u64 = 0
+
+    loop {
+        steps += 1
+        if (steps & 1023) == 0 { check_halt(halt)? }
+        let tok: xmlread.Token = r.next() catch {
+            e => {
+                if lax { return out }
+                fail xml_error(url, e)
+            }
+        }
+        // Record the byte offset right after `>` once a capturing_raw frame moves past its attributes.
+        if frames.len() > 0 {
+            let ti: u64 = frames.len() - 1
+            if frames[ti].capturing_raw && !frames[ti].raw_set && !(tok is .Attr { .. }) {
+                frames[ti].raw_start = r.content_start
+                frames[ti].raw_set = true
+            }
+        }
+        match tok {
+            .Start { prefix, name } => {
+                depth += 1
+                let ename: str = xml_format_name(prefix, name, opt.namespaces)
+                if frames.len() > 0 {
+                    let top_i: u64 = frames.len() - 1
+                    if frames[top_i].capturing_raw { continue }
+                    let ppath: str = frames[top_i].path.clone()
+                    let cpath: str = if ppath.len() == 0 { ename.clone() } else { "$ppath.$ename" }
+                    let cap_raw: bool = opt.max_depth >= 0 && (depth - root_depth) >= opt.max_depth.to_u64()
+                    frames.push(XmlFrame { name: move ename, path: move cpath, capturing_raw: cap_raw, raw_depth: depth })
+                    continue
+                }
+                if !in_root {
+                    let matches_root: bool = if opt.root_element.len() == 0 { depth == 1 } else { ename == opt.root_element }
+                    if matches_root {
+                        in_root = true
+                        root_depth = depth
+                        matched_root = true
+                        if target.len() > 0 && ename == target {
+                            let cap_raw: bool = opt.max_depth == 1
+                            frames.push(XmlFrame { name: move ename, path: "", capturing_raw: cap_raw, raw_depth: depth })
+                        }
+                    }
+                    continue
+                }
+                let start_rec: bool = if target.len() > 0 { ename == target } else { depth == root_depth + 1 }
+                if start_rec {
+                    let cap_raw: bool = opt.max_depth == 1
+                    frames.push(XmlFrame { name: move ename, path: "", capturing_raw: cap_raw, raw_depth: depth })
+                }
+            }
+            .Attr { prefix, name, value } => {
+                if frames.len() == 0 || opt.attr_mode == .Discard { continue }
+                let top_i: u64 = frames.len() - 1
+                if frames[top_i].capturing_raw { continue }
+                if is_xmlns_attr(prefix, name) { continue }
+                frames[top_i].attrs.push(XmlAttr { name: xml_format_name(prefix, name, opt.namespaces), value: std.text.from_utf8_lossy(value) })
+            }
+            .Text(t) => {
+                if frames.len() == 0 { continue }
+                let top_i: u64 = frames.len() - 1
+                if frames[top_i].capturing_raw { continue }
+                if frames[top_i].text.len() + t.len() > most {
+                    fail .Packed { url: objstore.shown_url(url), what: "unpacked XML exceeds limit of $most bytes" }
+                }
+                frames[top_i].text.push_bytes(t)
+                // Propagate descendant text into ancestor child elements for mixed-content `#text`.
+                if frames.len() > 1 {
+                    for fi in 1..frames.len() {
+                        if frames[fi].all_text.len() + t.len() > most {
+                            fail .Packed { url: objstore.shown_url(url), what: "unpacked XML exceeds limit of $most bytes" }
+                        }
+                        frames[fi].all_text.push_bytes(t)
+                    }
+                }
+            }
+            .End { prefix: _, name: _ } => {
+                if frames.len() > 0 {
+                    let top_i: u64 = frames.len() - 1
+                    if frames[top_i].capturing_raw && depth > frames[top_i].raw_depth {
+                        depth -= 1
+                        continue
+                    }
+                    let f: XmlFrame = frames.pop() catch { std.NotFound => break }
+                    depth -= 1
+                    if frames.len() == 0 {
+                        if f.capturing_raw {
+                            emit_raw_record(f, r, opt, mut out)
+                        } else {
+                            emit_record_json(f, opt, mut out)
+                        }
+                        out.push('\n')
+                        if out.len() > most {
+                            fail .Packed { url: objstore.shown_url(url), what: "unpacked XML exceeds limit of $most bytes" }
+                        }
+                        records_emitted += 1
+                        if in_root && depth < root_depth { in_root = false }
+                        if records_emitted >= max_records { return out }
+                    } else {
+                        let val_json: Vec<u8> = serialize_child_frame(f, r, opt)
+                        if val_json.len() > most {
+                            fail .Packed { url: objstore.shown_url(url), what: "unpacked XML exceeds limit of $most bytes" }
+                        }
+                        let parent_i: u64 = frames.len() - 1
+                        frames[parent_i].children.push(XmlChild { name: f.name.clone(), json: move val_json })
+                    }
+                    continue
+                }
+                depth -= 1
+                if in_root && depth < root_depth { in_root = false }
+            }
+            .Finish => break,
+        }
+    }
+    if opt.root_element.len() > 0 && !matched_root && !lax {
+        fail .Packed { url: objstore.shown_url(url), what: "root_element '${opt.root_element}' matched no element" }
+    }
+    out
+}
+
+priv fn emit_raw_record(f: XmlFrame, r: xmlread.Reader, opt: XmlPack, mut out: Vec<u8>) {
+    out.push('{')
+    json.put_text(std.bytes.of_str(f.name), mut out)
+    out.push(':')
+    if r.last_empty {
+        emit_empty_value(opt.empty_elements, mut out)
+    } else {
+        let b: [u8] = r.utf8_bytes()
+        let start: u64 = std.num.min(f.raw_start, b.len())
+        let end: u64 = std.num.min(r.last_start, b.len())
+        if end >= start { json.put_text(b[start..end], mut out) } else { json.put_text("", mut out) }
+    }
+    out.push('}')
+}
+
+priv fn emit_empty_value(mode: XmlEmpty, mut out: Vec<u8>) {
+    match mode {
+        .Null => out.push_bytes("null"),
+        .String => out.push_bytes("\"\""),
+        .Object => out.push_bytes("{}"),
+    }
+}
+
+priv fn emit_scalar_text(t: [u8], opt: XmlPack, mut out: Vec<u8>) {
+    if t.len() == 0 || is_all_xml_ws(t) {
+        emit_empty_value(opt.empty_elements, mut out)
+    } else if is_null_text(t, opt.nullstr) {
+        out.push_bytes("null")
+    } else {
+        json.put_text(t, mut out)
+    }
+}
+
+priv fn serialize_child_frame(f: XmlFrame, r: xmlread.Reader, opt: XmlPack) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if f.capturing_raw {
+        if r.last_empty {
+            emit_empty_value(opt.empty_elements, mut out)
+        } else {
+            let b: [u8] = r.utf8_bytes()
+            let start: u64 = std.num.min(f.raw_start, b.len())
+            let end: u64 = std.num.min(r.last_start, b.len())
+            if end >= start { json.put_text(b[start..end], mut out) } else { json.put_text("", mut out) }
+        }
+        return out
+    }
+    if f.attrs.len() == 0 && f.children.len() == 0 {
+        if is_forced_struct(f.path, opt.force_struct) {
+            if f.text.len() == 0 || is_all_xml_ws(f.text) {
+                if opt.empty_elements == .Object { out.push_bytes("{}") } else { out.push_bytes("null") }
+            } else {
+                out.push_bytes("{\"#text\":")
+                emit_scalar_text(f.text, opt, mut out)
+                out.push('}')
+            }
+            return out
+        }
+        emit_scalar_text(f.text, opt, mut out)
+        return out
+    }
+    // Struct element: attributes, grouped children, and optional `#text`.
+    emit_object_fields(f, opt, false, mut out)
+    out
+}
+
+priv fn emit_record_json(f: XmlFrame, opt: XmlPack, mut out: Vec<u8>) {
+    if f.attrs.len() == 0 && f.children.len() == 0 {
+        if !is_all_xml_ws(f.text) {
+            out.push_bytes("{\"#text\":")
+            emit_scalar_text(f.text, opt, mut out)
+            out.push('}')
+        } else {
+            out.push_bytes("{}")
+        }
+        return
+    }
+    emit_object_fields(f, opt, true, mut out)
+}
+
+priv struct FieldJson {
+    priv key: str,
+    priv val: Vec<u8>,
+}
+
+/// Serializes `f`'s attributes, grouped children (with repeated / `force_list` as arrays), and
+/// (for non-record elements) `#text` as a canonical JSON object with no duplicate keys.
+/// For top-level records (`is_record`), keys are ordered by `opt.column_order` first.
+priv fn emit_object_fields(f: XmlFrame, opt: XmlPack, is_record: bool, mut out: Vec<u8>) {
+    // Group children by name in order of first appearance.
+    let child_names: Vec<str> = []
+    let child_groups: Vec<Vec<u64>> = []
+    let child_map: Map<str, u64> = Map.new()
+    for i in 0..f.children.len() {
+        let cname: str = f.children[i].name.clone()
+        if child_map.lookup(cname) is .Some(idx) {
+            child_groups[idx].push(i)
+        } else {
+            let idx: u64 = child_names.len()
+            child_map.insert(cname.clone(), idx)
+            child_names.push(move cname)
+            child_groups.push([i])
+        }
+    }
+
+    let fields: Vec<FieldJson> = []
+    let key_seen: Map<str, bool> = Map.new()
+
+    // 1. Attributes
+    for a in f.attrs {
+        let has_child: bool = child_map.lookup(a.name) is .Some(_)
+        let key: str = attr_key_name(a.name, has_child, opt)
+        if key.len() == 0 || key_seen.lookup(key) is .Some(_) { continue }
+        key_seen.insert(key.clone(), true)
+        let v: Vec<u8> = []
+        let vb: [u8] = std.bytes.of_str(a.value)
+        if is_null_text(vb, opt.nullstr) {
+            v.push_bytes("null")
+        } else {
+            json.put_text(vb, mut v)
+        }
+        fields.push(FieldJson { key: move key, val: move v })
+    }
+
+    // 2. Children
+    for gi in 0..child_names.len() {
+        let cname: str = child_names[gi].clone()
+        if key_seen.lookup(cname) is .Some(_) { continue }
+        key_seen.insert(cname.clone(), true)
+        let cpath: str = if f.path.len() == 0 { cname.clone() } else { "${f.path}.$cname" }
+        let idxs: view Vec<u64> = child_groups[gi]
+        let as_list: bool = idxs.len() > 1 || is_forced_list(cname, cpath, opt.force_list)
+        let v: Vec<u8> = []
+        if as_list {
+            v.push('[')
+            for k in 0..idxs.len() {
+                if k > 0 { v.push(',') }
+                v.push_bytes(f.children[idxs[k]].json)
+            }
+            v.push(']')
+        } else {
+            v.push_bytes(f.children[idxs[0]].json)
+        }
+        fields.push(FieldJson { key: move cname, val: move v })
+    }
+
+    // 3. `#text` for child elements with attributes/children alongside non-whitespace text.
+    if !is_record && !is_all_xml_ws(f.text) && key_seen.lookup("#text") is .None {
+        let txt: [u8] = if f.children.len() > 0 { f.all_text.view_of() } else { f.text.view_of() }
+        let v: Vec<u8> = []
+        emit_scalar_text(txt, opt, mut v)
+        fields.push(FieldJson { key: "#text", val: move v })
+    }
+
+    out.push('{')
+    let emitted: u64 = 0
+    if is_record && opt.column_order.len() > 0 {
+        let used: Vec<bool> = Vec.filled<bool>(fields.len(), false)
+        for want in opt.column_order {
+            for fi in 0..fields.len() {
+                if !used[fi] && fields[fi].key == want {
+                    used[fi] = true
+                    if emitted > 0 { out.push(',') }
+                    json.put_text(std.bytes.of_str(fields[fi].key), mut out)
+                    out.push(':')
+                    out.push_bytes(fields[fi].val)
+                    emitted += 1
+                    break
+                }
+            }
+        }
+        for fi in 0..fields.len() {
+            if used[fi] { continue }
+            if emitted > 0 { out.push(',') }
+            json.put_text(std.bytes.of_str(fields[fi].key), mut out)
+            out.push(':')
+            out.push_bytes(fields[fi].val)
+            emitted += 1
+        }
+    } else {
+        for fi in 0..fields.len() {
+            if emitted > 0 { out.push(',') }
+            json.put_text(std.bytes.of_str(fields[fi].key), mut out)
+            out.push(':')
+            out.push_bytes(fields[fi].val)
+            emitted += 1
+        }
+    }
+    out.push('}')
+}

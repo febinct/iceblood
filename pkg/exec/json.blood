@@ -256,7 +256,7 @@ priv fn json_call(f: JsonOp, t: TextCall, a: [u8], b: [u8], c: [u8], x: i64, mut
 }
 
 priv fn taking(t: TextCall) -> Taking {
-    Taking { strict: if t.v >= FROM_FILE { t.v & FILE_STRICT != 0 } else { t.v > 0 }, all: t.v == 2 || t.v & FILE_KEYS != 0, lacks: t.v >= FROM_FILE, raw: t.v & FILE_RAW != 0, any_case: t.v & FILE_CASE != 0, digits: t.v & FILE_DIGITS != 0, nulls: t.w == NULL_VALUES }
+    Taking { strict: if t.v >= FROM_FILE { t.v & FILE_STRICT != 0 } else { t.v > 0 }, all: t.v == 2 || t.v & FILE_KEYS != 0, lacks: t.v >= FROM_FILE, raw: t.v & FILE_RAW != 0, any_case: t.v & FILE_CASE != 0, digits: t.v & FILE_DIGITS != 0, xml: t.v & FILE_XML != 0, nulls: t.w == NULL_VALUES }
 }
 
 /// Runs the [[JsonOp.To]] `t` on the value `at`.
@@ -543,6 +543,8 @@ priv struct Taking {
     nulls: bool = false,
     /// Whether text is asked for as [[DIGITS]] has it.
     digits: bool = false,
+    /// Whether values came from an XML file with inferred types.
+    xml: bool = false,
 }
 
 /// `w` of a [[JsonOp.To]] that reads text as a list of JSON, whose nulls are values.
@@ -558,6 +560,7 @@ pub const FILE_RAW: i64 = 4
 pub const FILE_CASE: i64 = 16
 /// Whether the text that is asked for is on its way to a whole number: see [[DIGITS]].
 pub const FILE_DIGITS: i64 = 32
+pub const FILE_XML: i64 = 64
 
 /// The [[tabular.Part.detail]] of text that becomes a whole number of 64 bits or more. True and false are 1 and 0 in it, and numbers with a
 /// point or an exponent are rounded as doubles are, half to even.
@@ -613,10 +616,16 @@ priv fn take_single(b: [u8], s: json.Span, t: Type, how: Taking, forms: [u8], pl
         }
         _ => {}
     }
-    let got: Outcome = if forms.len() > 0 && kind == .Text && t is .Date | .Timestamp { take_moment(b, s, t, forms, place, mut out) } else { take_other(b, s, kind, t, how.strict, mut out) }
+    let got: Outcome = if forms.len() > 0 && kind == .Text && t is .Date | .Timestamp {
+        if how.xml && how.strict && !xml_text_clean(b, s, t) { .Fail } else { take_moment(b, s, t, forms, place, mut out) }
+    } else {
+        take_other(b, s, kind, t, how.strict, how.xml, mut out)
+    }
     if got is .Big(_) && t == .Int { got = .Fail }
     if got is .Fail && how.strict {
-        why = if t is .Bool | .Int | .Double { "Failed to cast value to numerical: ${json_shown(b, s)}" }
+        why = if how.xml {
+            "XML value does not fit inferred column type ${t.name()}: increase sample_size (or set sample_size = -1), set all_varchar = true, specify columns, or set ignore_errors = true"
+        } else if t is .Bool | .Int | .Double { "Failed to cast value to numerical: ${json_shown(b, s)}" }
             else if t is .Decimal { .. } { "Failed to cast value to decimal: ${json_shown(b, s)}" }
             else { "Unable to cast '${json_shown(b, s)}' to ${t.name()}" }
         return .Fail
@@ -749,10 +758,57 @@ priv fn plain_whole(raw: [u8]) -> i64 {
     if raw.len() > 0 && raw[0] == '-' { 0 - v } else { v }
 }
 
-priv fn take_other(b: [u8], s: json.Span, kind: json.Kind, t: Type, strict: bool, mut out: Vec<u8>) -> Outcome {
+priv fn is_ascii_ws_byte(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn xml_text_clean(b: [u8], s: json.Span, t: Type) -> bool {
+    let said: Vec<u8> = said_of(b, s)
+    if said.len() == 0 || is_ascii_ws_byte(said[0]) || is_ascii_ws_byte(said[said.len() - 1]) { return false }
+    if t == .Int { return xml_strict_whole(said) }
+    if t == .Double { return xml_strict_whole(said) || xml_strict_decimal(said) }
+    if t == .Bool {
+        let low: str = std.text.from_utf8_lossy(said).ascii_lower_str()
+        return low is "true" | "false" | "yes" | "no"
+    }
+    true
+}
+
+priv fn xml_strict_whole(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    let from: u64 = if b[0] == '-' { 1 } else { 0 }
+    if b.len() == from { return false }
+    if from == 1 && b.len() == 2 && b[1] == '0' { return false }
+    if b.len() > from + 1 && b[from] == '0' { return false }
+    for i in from..b.len() { if b[i] < '0' || b[i] > '9' { return false } }
+    true
+}
+
+priv fn xml_strict_decimal(b: [u8]) -> bool {
+    if b.len() < 3 { return false }
+    let from: u64 = if b[0] == '-' { 1 } else { 0 }
+    let dot: u64 = b.len()
+    for i in from..b.len() {
+        if b[i] == '.' { dot = i; break }
+    }
+    if dot == from || dot + 1 >= b.len() { return false }
+    if dot - from > 1 && b[from] == '0' { return false }
+    for i in from..dot { if b[i] < '0' || b[i] > '9' { return false } }
+    for i in dot + 1..b.len() { if b[i] < '0' || b[i] > '9' { return false } }
+    true
+}
+
+priv fn take_other(b: [u8], s: json.Span, kind: json.Kind, t: Type, strict: bool, xml_strict: bool, mut out: Vec<u8>) -> Outcome {
     if kind == .Text {
         let said: Vec<u8> = []
         json.put_said(b, s, mut said)
+        if strict && xml_strict && (t is .Int | .Double | .Bool | .Date | .Timestamp | .TimestampTz | .Time) {
+            if said.len() == 0 || is_ascii_ws_byte(said[0]) || is_ascii_ws_byte(said[said.len() - 1]) { return .Fail }
+            if t == .Int && !xml_strict_whole(said) { return .Fail }
+            if t == .Double && !(xml_strict_whole(said) || xml_strict_decimal(said)) { return .Fail }
+            if t == .Bool {
+                let low: str = std.text.from_utf8_lossy(said).ascii_lower_str()
+                if !(low is "true" | "false" | "yes" | "no") { return .Fail }
+            }
+        }
         if strict && (t == .Int && !is_whole(said) || t == .Double && is_padded(std.text.trim(std.text.from_utf8_lossy(said)))) { return .Fail }
         return recast(.Text, Wide.of(0), said, t, mut out)
     }

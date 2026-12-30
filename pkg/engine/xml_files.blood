@@ -1,0 +1,353 @@
+/// XML files that a query names itself: `FROM 'items.xml'`, `read_xml`, and `read_xml_objects`.
+///
+/// XML documents are unpacked into canonical newline-delimited JSON objects by `pkg/scan/xml.blood`
+/// (`scan.Packing.Xml`) and flow through the existing JSON reader pipeline (`open_json_files`).
+namespace engine
+
+/// Whether a table's name is that of an XML file (optionally `.gz` or `.zst`).
+priv fn is_xml_file(path: str) -> bool {
+    let low: str = low_name(path)
+    for end in [".gz", ".zst"] { if low.ends_with(end) { low = low[..low.len() - end.len()].clone() } }
+    low.ends_with(".xml")
+}
+
+priv fn is_xml_reader(name: str) -> bool { name is "read_xml" | "read_xml_objects" }
+
+priv const XML_OPTIONS: str = "record_element, row_tag, root_element, attr_mode, attr_prefix, force_list, nullstr, all_varchar, empty_elements, namespaces, max_depth, columns, ignore_errors, sample_size, maximum_sample_files, compression, filename, hive_partitioning, hive_types, hive_types_autocast, union_by_name, allow_empty, schema, streaming, maximum_file_size and auto_detect"
+
+priv const XML_OBJECTS_OPTIONS: str = "filename, hive_partitioning, hive_types, hive_types_autocast, union_by_name, allow_empty, ignore_errors, compression, maximum_file_size, streaming and auto_detect"
+
+/// Opens `FROM 'a.xml'` with default XML options.
+priv fn open_xml_default(path: Vec<str>, patterns: Vec<str>, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown, defer_sniff: bool = false, mem_limit: u64 = std.u64.MAX) -> (Vec<scan.PlainFile>, Vec<JsonColumn>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let o = JsonOptions { layout: .Lines, records: .Yes, xml: .Some(scan.XmlPack {}) }
+    open_json(path, patterns, o, pool, mut out, ld, defer_sniff, mem_limit)?
+}
+
+/// Opens `read_xml(...)` or `read_xml_objects(...)`.
+priv fn open_xml_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, path: Vec<str>, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown, kept: sql.Kept = sql.Kept {}, mem_limit: u64 = std.u64.MAX)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
+    let objects: bool = name == "read_xml_objects"
+    let xpack = scan.XmlPack { objects: objects }
+    let o = JsonOptions { layout: .Lines, records: .Yes }
+    let given: Vec<Mapped> = []
+    for (key, e) in named {
+        if key == "schema" {
+            if objects { fail at_error(at, "$name has no option schema") }
+            given = given_schema(mut b, e, at)?
+        } else {
+            set_xml_option(mut o, mut xpack, mut b, key, e, name, at, kept)?
+        }
+    }
+    o.xml = .Some(move xpack)
+    let patterns: Vec<str> = allowed_patterns(ld, paths_of(mut b, args[0], name, at)?)?
+    if given.len() > 0 { return open_given_json(path, patterns, given, o, name, at, pool, mut out, ld)? }
+    let _ = open_json(path, patterns, o, pool, mut out, ld, true, mem_limit)?
+}
+
+priv fn option_text_or_list(mut b: Binder, e: sql.Expr, key: str, name: str, at: u64) -> Vec<str> fails { exec.Error } {
+    if e is .Call { call } && call.name is "list_value" | "array_value" {
+        let out: Vec<str> = []
+        for a in call.args {
+            let x: exec.Ex = option_value(mut b, a)?
+            if x.op == .Null { fail at_error(at, "$key of $name can't contain NULL") }
+            out.push(option_text(x, key, name, at)?)
+        }
+        return out
+    }
+    let x: exec.Ex = option_value(mut b, e)?
+    if x.op == .Null { fail at_error(at, "$key of $name can't be NULL") }
+    [option_text(x, key, name, at)?]
+}
+
+priv fn validate_record_element(spec: str, key: str, name: str, at: u64) fails { exec.Error } {
+    if spec.len() == 0 { return }
+    let body: str = if spec.starts_with("//") { spec[2..].clone() } else { spec.clone() }
+    if body.len() == 0 {
+        fail at_error(at, "$key of $name only accepts an element name or '//name'")
+    }
+    for i in 0..body.len() {
+        let c: u8 = body.byte(i)
+        if c is '/' | '[' | ']' | '@' | '*' | '(' | ')' | '|' | ' ' | '\t' | '\n' | '\r' {
+            fail at_error(at, "$key of $name only accepts an element name or '//name', not '$spec'")
+        }
+    }
+}
+
+priv fn set_xml_option(mut o: JsonOptions, mut xp: scan.XmlPack, mut b: Binder, key: str, e: sql.Expr, name: str, at: u64, kept: sql.Kept) fails { exec.Error } {
+    if key is "filename" | "hive_partitioning" | "hive_types" | "hive_types_autocast" | "union_by_name" | "allow_empty" {
+        return set_file_option(mut o.files, mut b, key, e, name, at)?
+    }
+    if key == "columns" {
+        if xp.objects { fail at_error(at, "$name has no option columns") }
+        o.columns = option_columns(mut b, e, "columns", name, at, false, kept)?
+        return
+    }
+    if key == "force_list" {
+        if xp.objects { fail at_error(at, "$name has no option $key. It has $XML_OBJECTS_OPTIONS") }
+        let items: Vec<str> = option_text_or_list(mut b, e, key, name, at)?
+        for item in items { xp.force_list.push("*$item") }
+        return
+    }
+    if key == "nullstr" {
+        if xp.objects { fail at_error(at, "$name has no option $key. It has $XML_OBJECTS_OPTIONS") }
+        xp.nullstr = option_text_or_list(mut b, e, key, name, at)?
+        return
+    }
+    if key == "file_row_number" { fail at_error(at, "$name has no option file_row_number: only Parquet files have it") }
+    let x: exec.Ex = option_value(mut b, e)?
+    if x.op == .Null { fail at_error(at, "$key of $name can't be NULL") }
+    if xp.objects && !(key is "ignore_errors" | "compression" | "maximum_file_size" | "streaming" | "auto_detect") {
+        fail at_error(at, "$name has no option $key. It has $XML_OBJECTS_OPTIONS")
+    }
+    match key {
+        "record_element" | "row_tag" => {
+            let v: str = option_text(x, key, name, at)?
+            validate_record_element(v, key, name, at)?
+            xp.record_element = move v
+        }
+        "root_element" => {
+            xp.root_element = option_text(x, key, name, at)?
+        }
+        "attr_mode" => {
+            xp.attr_mode = match std.text.lower(option_text(x, key, name, at)?) {
+                "columns" => .Columns,
+                "prefixed" => .Prefixed,
+                "discard" => .Discard,
+                _ => fail at_error(at, "attr_mode of $name is 'columns', 'prefixed' or 'discard'"),
+            }
+        }
+        "attr_prefix" => {
+            xp.attr_prefix = option_text(x, key, name, at)?
+        }
+        "empty_elements" => {
+            xp.empty_elements = match std.text.lower(option_text(x, key, name, at)?) {
+                "null" => .Null,
+                "object" => .Object,
+                "string" => .String,
+                _ => fail at_error(at, "empty_elements of $name is 'null', 'object' or 'string'"),
+            }
+        }
+        "namespaces" => {
+            xp.namespaces = match std.text.lower(option_text(x, key, name, at)?) {
+                "strip" => .Strip,
+                "keep" => .Keep,
+                "expand" => fail at_error(at, "namespaces = 'expand' is not supported by $name; use 'strip' or 'keep'"),
+                _ => fail at_error(at, "namespaces of $name is 'strip' or 'keep'"),
+            }
+        }
+        "max_depth" => {
+            let v: i64 = option_whole(x, key, name, at)?
+            if v < -1 { fail at_error(at, "max_depth of $name is a non-negative integer, or -1 for no limit") }
+            xp.max_depth = v
+        }
+        "compression" => {
+            o.packing = match std.text.lower(option_text(x, key, name, at)?) {
+                "auto" | "auto_detect" | "infer" => .None,
+                "none" | "uncompressed" => .Some(.None),
+                "gzip" => .Some(.Gzip),
+                "zstd" => .Some(.Zstd),
+                other => fail at_error(at, "$name can't unpack $other. compression is none, gzip, zstd or auto"),
+            }
+        }
+        "sample_size" => {
+            o.rows = option_count(x, key, name, at)?
+            if o.rows == 0 { fail at_error(at, "sample_size of $name is positive, or -1 for all rows") }
+        }
+        "maximum_sample_files" | "sample_files" => {
+            o.most_files = option_count(x, key, name, at)?
+            if o.most_files == 0 { fail at_error(at, "maximum_sample_files of $name is positive, or -1 for all files") }
+        }
+        "maximum_file_size" => {
+            let v: i64 = option_whole(x, key, name, at)?
+            if v < 0 { fail at_error(at, "maximum_file_size of $name must be non-negative") }
+        }
+        "all_varchar" | "ignore_errors" | "streaming" | "auto_detect" => {
+            let v: exec.Ex = cast(x, .Bool)?
+            if v.op != .Const { fail at_error(at, "$key of $name has to be true or false") }
+            let on: bool = v.v != 0
+            match key {
+                "all_varchar" => { xp.all_varchar = on }
+                "ignore_errors" => { o.lax = on }
+                // Accepted for webbed compatibility; do nothing.
+                _ => {}
+            }
+        }
+        _ => fail at_error(at, "$name has no option $key. It has $XML_OPTIONS"),
+    }
+}
+
+/// Outer compression for an XML file (`.None`, `.Gzip`, or `.Zstd`).
+priv fn xml_compression(f: scan.PlainFile, said: Option<scan.Packing>) -> scan.Packing fails { scan.ScanError } {
+    packing_named(f, said)?
+}
+
+/// Populates `force_list` and `force_struct` from user-declared SQL column types when skipping sniffing.
+priv fn xml_hints_from_columns(columns: Vec<(str, str)>, mut xp: scan.XmlPack) fails { exec.Error } {
+    xp.column_order = [c.0.clone() for c in columns]
+    for (cname, typ_str) in columns {
+        let t: sql.TypeName = type_of_text(typ_str)?
+        collect_type_hints(cname, t, mut xp)
+    }
+}
+
+priv fn collect_type_hints(path: str, t: sql.TypeName, mut xp: scan.XmlPack) {
+    if t.lists > 0 {
+        if !xp.force_list.contains(path) { xp.force_list.push(path.clone()) }
+    }
+    let low: str = std.text.lower(t.name)
+    if low == "struct" || low == "row" {
+        if !xp.force_struct.contains(path) { xp.force_struct.push(path.clone()) }
+        for (fname, ftyp) in t.inside {
+            collect_type_hints("$path.$fname", ftyp, mut xp)
+        }
+    }
+}
+
+/// Result of sniffing sampled XML files.
+priv struct XmlLooked {
+    priv looked: Looked = Looked {},
+    priv pack: scan.XmlPack = scan.XmlPack {},
+    priv attr_only: Vec<str> = [],
+    priv records: u64 = 0,
+}
+
+/// Sniffs up to `most` XML files in parallel: first discovering structure (column order, repeated
+/// elements, struct elements, attribute-only paths), then sampling canonical JSON lines for type inference.
+priv fn look_into_xml(files: Vec<scan.PlainFile>, most: u64, o: JsonOptions, base: scan.XmlPack, pool: objstore.Pool, mem_limit: u64) -> XmlLooked
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let n: u64 = std.num.min(most, files.len())
+    let eff_mem: u64 = std.num.min(mem_limit, pool.memory_limit())
+    let workers: u64 = std.num.min(pool.workers(), n)
+    if workers == 0 { return XmlLooked { pack: base.clone() } }
+
+    // Phase 1: structural sniff per file in parallel.
+    let sniff_parts: Vec<Result<Vec<scan.XmlSniff>, scan.ScanError>> = std.tasks.run_workers<Result<Vec<scan.XmlSniff>, scan.ScanError>>(workers, |k: u64| -> Result<Vec<scan.XmlSniff>, scan.ScanError> {
+        try sniff_xml_share(files, n, k, workers, o, base, pool, eff_mem)
+    })
+    let merged: scan.XmlPack = base.clone()
+    let col_seen: Map<str, bool> = Map.new()
+    let rep_seen: Map<str, bool> = Map.new()
+    let struct_seen: Map<str, bool> = Map.new()
+    let attr_seen: Map<str, bool> = Map.new()
+    let elem_seen: Map<str, bool> = Map.new()
+    let all_attrs: Vec<str> = []
+    let total_records: u64 = 0
+    let any_matched_root: bool = false
+    let first_root: str = ""
+
+    for r in move sniff_parts { match move r {
+        .Ok(sniffs) => {
+            for s in move sniffs {
+                total_records += s.records
+                if s.matched_root { any_matched_root = true }
+                if first_root.len() == 0 && s.root_seen.len() > 0 { first_root = s.root_seen.clone() }
+                for c in s.column_order {
+                    if col_seen.lookup(c) is .None {
+                        col_seen.insert(c.clone(), true)
+                        merged.column_order.push(c.clone())
+                    }
+                }
+                for p in s.repeated {
+                    if rep_seen.lookup(p) is .None {
+                        rep_seen.insert(p.clone(), true)
+                        if !merged.force_list.contains(p) { merged.force_list.push(p.clone()) }
+                    }
+                }
+                for p in s.structs {
+                    if struct_seen.lookup(p) is .None {
+                        struct_seen.insert(p.clone(), true)
+                        if !merged.force_struct.contains(p) { merged.force_struct.push(p.clone()) }
+                    }
+                }
+                for p in s.attr_paths {
+                    if attr_seen.lookup(p) is .None {
+                        attr_seen.insert(p.clone(), true)
+                        all_attrs.push(p.clone())
+                    }
+                }
+                for p in s.elem_paths {
+                    if elem_seen.lookup(p) is .None { elem_seen.insert(p.clone(), true) }
+                }
+            }
+        }
+        .Err(e) => fail file_error(e),
+    } }
+
+    if base.root_element.len() > 0 && !any_matched_root && !o.lax {
+        fail wrong("root_element '${base.root_element}' matched no element")
+    }
+    if total_records == 0 && base.record_element.len() > 0 && !o.files.allow_empty && !o.lax {
+        let root_note: str = if first_root.len() > 0 { " (root element is <$first_root>)" } else { "" }
+        fail wrong("read_xml: record_element '${base.record_element}' matched no element$root_note. Pass allow_empty = true or columns to read a file with no matching records")
+    }
+
+    let attr_only: Vec<str> = [p.clone() for p in all_attrs if elem_seen.lookup(p) is .None]
+    if total_records == 0 {
+        return XmlLooked { pack: move merged, attr_only: move attr_only, records: 0 }
+    }
+
+    // Phase 2: emit canonical JSON lines for the sampled records and infer types with json_shape.
+    let g: Guessing = o.guess.clone()
+    g.xml_mode = true
+    g.xml_scalars = !merged.all_varchar
+    g.all_varchar = merged.all_varchar
+    g.xml_attr_only = attr_only.clone()
+    g.many = .None
+    g.rare = 0.0
+    let o_sample: JsonOptions = o.clone()
+    o_sample.guess = move g
+
+    let parts: Vec<Result<Looked, scan.ScanError>> = std.tasks.run_workers<Result<Looked, scan.ScanError>>(workers, |k: u64| -> Result<Looked, scan.ScanError> {
+        try sample_xml_share(files, n, k, workers, o_sample, merged, pool, eff_mem)
+    })
+    let out = Looked {}
+    for r in move parts { match move r {
+        .Ok(l) => {
+            join_samples(mut out.shape, l.shape, o_sample.guess)
+            out.layouts.append_copy(l.layouts)
+            out.rows += l.rows
+            out.bytes += l.bytes
+        }
+        .Err(e) => fail file_error(e),
+    } }
+    XmlLooked { looked: move out, pack: move merged, attr_only: move attr_only, records: total_records }
+}
+
+priv fn sniff_xml_share(files: Vec<scan.PlainFile>, n: u64, k: u64, workers: u64, o: JsonOptions, base: scan.XmlPack, pool: objstore.Pool, mem_limit: u64) -> Vec<scan.XmlSniff>
+    needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } requires workers > 0
+{
+    let out: Vec<scan.XmlSniff> = []
+    for i in n * k / workers..n * (k + 1) / workers {
+        let f: view scan.PlainFile = files[i]
+        let xp: scan.XmlPack = base.clone()
+        xp.compression = xml_compression(f, o.packing)?
+        let raw: Vec<u8> = scan.read_head(k, f, std.u64.MAX, pool)?
+        out.push(scan.sniff_xml_bytes(f.url, raw, xp, o.lax, o.rows, mem_limit, .Some(pool.halted()))?)
+    }
+    out
+}
+
+priv fn sample_xml_share(files: Vec<scan.PlainFile>, n: u64, k: u64, workers: u64, o: JsonOptions, merged: scan.XmlPack, pool: objstore.Pool, mem_limit: u64) -> Looked
+    needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } requires workers > 0
+{
+    let l = Looked {}
+    for i in n * k / workers..n * (k + 1) / workers {
+        let f: view scan.PlainFile = files[i]
+        let xp: scan.XmlPack = merged.clone()
+        xp.compression = xml_compression(f, o.packing)?
+        let raw: Vec<u8> = scan.read_head(k, f, std.u64.MAX, pool)?
+        let b: Vec<u8> = scan.unpack_xml(f.url, raw, xp, o.lax, mem_limit, .Some(pool.halted()), o.rows)?
+        let shape = Sampled {}
+        let (rows, end): (u64, Option<u64>) = look_at(f.url, b, true, .Lines, o, mut shape)?
+        l.layouts.push((i, .Lines))
+        join_samples(mut l.shape, shape, o.guess)
+        l.rows += rows
+        l.bytes += end ?? b.len()
+    }
+    l
+}

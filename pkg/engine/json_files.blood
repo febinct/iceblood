@@ -49,6 +49,8 @@ priv struct JsonOptions {
     /// Whether the files may be GeoJSON. If the query doesn't say, their names do.
     priv geo: Option<bool> = .None,
     priv guess: Guessing = Guessing {},
+    /// Set when reading XML files via `read_xml`, `read_xml_objects`, or `FROM 'a.xml'`.
+    priv xml: Option<scan.XmlPack> = .None,
 }
 
 priv const JSON_OPTIONS: str = "filename, hive_partitioning, hive_types, hive_types_autocast, union_by_name, allow_empty, ignore_errors, format, array, compression, maximum_object_size, columns, auto_detect, sample_size, maximum_sample_files, records, dateformat, timestampformat, geojson, maximum_depth, field_appearance_threshold, map_inference_threshold, convert_strings_to_integers, case_insensitive_keys and schema"
@@ -342,9 +344,9 @@ priv fn feature_columns(t: Guess, lax: bool) -> Vec<JsonColumn> fails { exec.Err
     out
 }
 
-priv fn guessed_column(key: str, name: str, t: Guess, lax: bool) -> JsonColumn fails { exec.Error } {
+priv fn guessed_column(key: str, name: str, t: Guess, lax: bool, xml_mode: bool = false) -> JsonColumn fails { exec.Error } {
     let out = JsonColumn { key: key.clone(), name: name.clone(), typ: "" }
-    out.typ = guess_text(t, lax, mut out.forms)?
+    out.typ = guess_text(t, lax, mut out.forms, xml_mode)?
     out
 }
 
@@ -375,26 +377,31 @@ priv fn json_field(mut fields: Vec<tabular.Field>, i: u64, key: Option<str>, ins
 priv fn open_json(path: Vec<str>, patterns: Vec<str>, given: JsonOptions, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown, defer_sniff: bool = false, mem_limit: u64 = std.u64.MAX) -> (Vec<scan.PlainFile>, Vec<JsonColumn>)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    let (files, lazy) = find_files_maybe_lazy(patterns, ".json", given.files.allow_empty, pool, ld, defer_sniff && (given.columns.len() > 0 || given.objects))?
+    let is_xml: bool = given.xml is .Some(_)
+    let is_xml_obj: bool = if given.xml is .Some(x) { x.objects } else { false }
+    let (files, lazy) = find_files_maybe_lazy(patterns, if is_xml { ".xml" } else { ".json" }, given.files.allow_empty, pool, ld, defer_sniff && (given.columns.len() > 0 || given.objects || is_xml_obj))?
     let columns: Vec<JsonColumn> = open_json_files(path, std.text.join(patterns, ", "), files, given, pool, mut out, .None, .None, defer_sniff, mem_limit, move lazy)?
     (files, columns)
 }
 
-/// Opens already-resolved JSON `files` as a table at `path`, optionally supplying partition constants directly.
+/// Opens already-resolved JSON (or XML packed as JSON lines) `files` as a table at `path`, optionally supplying partition constants directly.
 /// When `defer_sniff` is true and columns are known (`columns` given or `objects`), defers layout/sample reads
 /// until after predicate pushdown so excluded files are never opened.
 priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, given: JsonOptions, pool: objstore.Pool, mut out: Vec<TableInfo>, move given_hive: Option<Vec<Constant>> = .None, move precomputed_more: Option<Vec<Constant>> = .None, defer_sniff: bool = false, mem_limit: u64 = std.u64.MAX, move lazy: Vec<bool> = []) -> Vec<JsonColumn>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let o: JsonOptions = given.clone()
-    let look: bool = o.look && o.columns.len() == 0 && !o.objects
-    if !look && !o.objects && o.columns.len() == 0 { fail wrong("with auto_detect = false, read_json needs its columns in the option columns") }
+    let is_xml: bool = o.xml is .Some(_)
+    let is_xml_obj: bool = if o.xml is .Some(x) { x.objects } else { false }
+    let origin: TableOrigin = if is_xml { .AdminOnly { what: "reading XML files" } } else { .AdminOnly { what: "reading JSON files" } }
+    let look: bool = o.look && o.columns.len() == 0 && !o.objects && !is_xml_obj
+    if !look && !o.objects && !is_xml_obj && o.columns.len() == 0 { fail wrong("with auto_detect = false, read_json needs its columns in the option columns") }
     if o.columns.len() > 1 {
         if o.records == .No { fail wrong("read_json can only have one column with records = false") }
         o.records = .Yes
     }
-    if defer_sniff && (o.columns.len() > 0 || o.objects) && files.len() > 0 {
-        let col_specs: Vec<(str, str)> = if o.objects { [("json", "VARCHAR")] } else { o.columns.clone() }
+    if defer_sniff && (o.columns.len() > 0 || o.objects || is_xml_obj) && files.len() > 0 {
+        let col_specs: Vec<(str, str)> = if is_xml_obj { [("xml", "VARCHAR")] } else if o.objects { [("json", "VARCHAR")] } else { o.columns.clone() }
         let more: Vec<Constant> = if move precomputed_more is .Some(m) {
             move m
         } else {
@@ -405,12 +412,12 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
             outer_path: path.clone(), place: place.clone(), files: files.clone(), lazy: move lazy, o: given.clone(),
             more: move more,
         }
-        let (inner, outer) = build_file_stub(path, place, col_specs, stub_more, .AdminOnly { what: "reading JSON files" }, .Json(move pending))?
+        let (inner, outer) = build_file_stub(path, place, col_specs, stub_more, origin, .Json(move pending))?
         out.push(move inner)
         out.push(move outer)
         return []
     }
-    settle_geo(mut o, files)
+    if !is_xml { settle_geo(mut o, files) }
     o.guess.own_dates = o.date.len() > 0
     // The columns that a query names may be in the features' properties, or not.
     if o.guess.geo && o.columns.len() > 0 && o.records == .Yes { o.records = .Auto }
@@ -419,13 +426,46 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
     o.guess.times = if o.time.len() > 0 { [o.time.clone()] } else { usual_forms(TIME_FORMS[..])? }
     // The columns of files that are matched by name may be in any of them.
     let most: u64 = if o.files.by_name { std.u64.MAX } else { o.most_files }
-    let deep: bool = look || !o.objects && o.records == .Auto
-    let l: Looked = if files.len() > 0 && (deep || o.layout == .Auto) { look_into(files, most, o, deep, pool)? } else { Looked {} }
+    let deep: bool = look || !o.objects && !is_xml_obj && o.records == .Auto
+    let l = Looked {}
+    let xml_pack = scan.XmlPack {}
+    if o.xml is .Some(xp) {
+        xml_pack = xp.clone()
+        if is_xml_obj {
+            // Single `xml` VARCHAR column per file; no sniffing needed.
+        } else if o.columns.len() > 0 {
+            xml_hints_from_columns(o.columns, mut xml_pack)?
+        } else if files.len() > 0 {
+            let xl: XmlLooked = look_into_xml(files, most, o, xml_pack, pool, mem_limit)?
+            l = move xl.looked
+            xml_pack = move xl.pack
+            o.guess.xml_mode = true
+            o.guess.xml_scalars = !xml_pack.all_varchar
+            o.guess.all_varchar = xml_pack.all_varchar
+            o.guess.xml_attr_only = move xl.attr_only
+            o.guess.many = .None
+            o.guess.rare = 0.0
+        }
+    } else if files.len() > 0 && (deep || o.layout == .Auto) {
+        l = look_into(files, most, o, deep, pool)?
+    }
     let columns: Vec<JsonColumn> = []
-    let records: bool = o.records == .Yes || files.len() == 0 && o.records != .No && !o.objects
+    let records: bool = o.records == .Yes || is_xml || files.len() == 0 && o.records != .No && !o.objects
     let features: bool = false
     let members: Vec<str> = []
-    if deep && files.len() > 0 {
+    if is_xml_obj {
+        columns.push(JsonColumn { key: "xml", name: "xml", typ: "VARCHAR" })
+    } else if is_xml && look {
+        if files.len() > 0 && l.rows > 0 {
+            let t: Guess = type_of_sample(l.shape, 0, o.guess)?
+            if t.name == "STRUCT" {
+                for i in 0..t.keys.len() { columns.push(guessed_column(t.keys[i], t.keys[i], t.inner[i], o.lax, true)?) }
+            }
+        }
+        if columns.len() == 0 {
+            columns.push(JsonColumn { key: "xml", name: "xml", typ: "VARCHAR" })
+        }
+    } else if deep && files.len() > 0 && !is_xml {
         let t: Guess = type_of_sample(l.shape, 0, o.guess)?
         features = o.guess.geo && o.records == .Auto && is_feature(t)
         if o.records == .Auto { records = t.name == "STRUCT" || o.columns.len() > 1 }
@@ -439,15 +479,25 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
     if o.objects { columns.push(JsonColumn { key: "", name: "json", typ: "" }) }
     if look { numbered_names(mut columns) }
     let how: i64 = exec.FROM_FILE
-    if !o.lax { how += exec.FILE_STRICT + (if look && files.len() == 1 { exec.FILE_KEYS } else { 0 }) }
+    if !o.lax { how += exec.FILE_STRICT + (if !is_xml && look && files.len() == 1 { exec.FILE_KEYS } else { 0 }) }
+    if is_xml && look { how += exec.FILE_XML }
     if o.guess.any_case { how += exec.FILE_CASE }
     // DuckDB reads all numbers as text once it needs the digits of one.
     if o.columns.any(|c: (str, str)| -> bool { let t: str = std.text.lower(c.1); t.contains("decimal") || t.contains("numeric") }) { how += exec.FILE_RAW }
     // As in DuckDB, a file on its own may have no keys that its sample hasn't, but one of several may.
-    let known: Vec<str> = if look && records && !features && !o.lax && files.len() == 1 { [c.key.clone() for c in columns] } else { [] }
+    let known: Vec<str> = if !is_xml && look && records && !features && !o.lax && files.len() == 1 { [c.key.clone() for c in columns] } else { [] }
     // Keys with a zero byte in them can't be told apart in a list of names.
     if known.any(|k: str| -> bool { k.contains("\0") }) { known = [] }
-    let form = scan.JsonForm { layout: o.layout, lax: o.lax, any_case: o.guess.any_case, records: records, geo: o.guess.geo, known: known, width: if l.rows > 0 { l.bytes / l.rows + 1 } else { 200 } }
+    let form = scan.JsonForm {
+        layout: if is_xml { .Lines } else { o.layout },
+        lax: o.lax,
+        any_case: o.guess.any_case,
+        records: records,
+        geo: o.guess.geo,
+        known: known,
+        width: if l.rows > 0 { l.bytes / l.rows + 1 } else { 200 },
+        xml: xml_pack.clone(),
+    }
     let more: Vec<Constant> = if move precomputed_more is .Some(m) {
         move m
     } else {
@@ -473,16 +523,22 @@ priv fn open_json_files(path: Vec<str>, place: str, files: Vec<scan.PlainFile>, 
     let entries: Vec<tabular.Entry> = []
     for i in 0..files.len() {
         let mine: scan.JsonForm = form.clone()
-        mine.packing = packing_named(files[i], o.packing) catch { e => fail file_error(e) }
-        for (k, layout) in l.layouts { if k == i { mine.layout = layout } }
+        if is_xml {
+            mine.packing = .Xml
+            mine.layout = .Lines
+            mine.xml.compression = xml_compression(files[i], o.packing) catch { e => fail file_error(e) }
+        } else {
+            mine.packing = packing_named(files[i], o.packing) catch { e => fail file_error(e) }
+            for (k, layout) in l.layouts { if k == i { mine.layout = layout } }
+        }
         entries.push(files[i].entry_as(mine.name(), [c.values[i].clone() for c in more]))
     }
     let ids: Vec<i32> = [FIRST_CONSTANT - c.to_i32() for c in 0..more.len()]
     let at: Vec<str> = path.clone()
     at.push("\0rows")
     let q: sql.Query = sql.select_from(move items, [.Table { path: at.clone(), alias: "t", columns: [], at: 0 }], [])
-    out.push(TableInfo { path: move at, table: scan.plain_table(place, fields, [], ids, false), files: move entries, origin: .AdminOnly { what: "reading JSON files" } })
-    out.push(TableInfo { path: path.clone(), table: scan.plain_table(place, [], [], [], false), instead: [move q], hidden: [c.name.clone() for c in more if c.hidden], origin: .AdminOnly { what: "reading JSON files" } })
+    out.push(TableInfo { path: move at, table: scan.plain_table(place, fields, [], ids, false), files: move entries, origin: origin.clone() })
+    out.push(TableInfo { path: path.clone(), table: scan.plain_table(place, [], [], [], false), instead: [move q], hidden: [c.name.clone() for c in more if c.hidden], origin: move origin })
     columns
 }
 
