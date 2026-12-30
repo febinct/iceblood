@@ -285,6 +285,8 @@ def gen_webbed_doc(rng):
 
     has_case_dup = rng.random() < 0.15
     has_dot_col = rng.random() < 0.1
+    has_rec_text = rng.random() < 0.2
+    rec_text_pool = rng.choice(["str", "int", "dbl"]) if has_rec_text else None
     force_list = None
     if rng.random() < 0.35:
         fl_choices = [c[0] for c in col_specs if c[1] in ("scalar", "repeat")]
@@ -324,6 +326,8 @@ def gen_webbed_doc(rng):
                 an = f"{p}{ak}" if (use_ns and rng.random() < 0.5) else ak
                 a_str += f' {an}="{av}"'
         parts.append(f"<{rec_tag}{a_str}>")
+        if has_rec_text and rng.random() < 0.8:
+            parts.append(rng.choice(SCALAR_POOLS[rec_text_pool]))
         for cname, ckind, pool_name in col_specs:
             if rng.random() < 0.15 and ri > 0:
                 continue
@@ -563,6 +567,45 @@ def schema_diff_is_documented(ice_desc, d_desc, opts, xml_text, diff_counts):
     return True
 
 
+def expected_record_own_texts(xml_text, opts):
+    """Computes each record's direct own text (excluding child element text) via Python ElementTree."""
+    root = ET.fromstring(xml_text)
+    rec_opt = opts.get("record_element", "")
+    target = rec_opt[2:] if rec_opt.startswith("//") else rec_opt
+    keep_ns = opts.get("namespaces") == "keep"
+
+    def local_or_pref(tag):
+        if tag.startswith("{"):
+            uri, local = tag[1:].split("}", 1)
+            return f"ns:{local}" if (keep_ns and uri == "http://example.com/ns") else local
+        return tag
+
+    if target:
+        recs = []
+
+        def walk(el):
+            if local_or_pref(el.tag) == target:
+                recs.append(el)
+                return
+            for ch in el:
+                walk(ch)
+
+        walk(root)
+    else:
+        recs = list(root)
+
+    ns = opts.get("nullstr")
+    nulls = set(ns) if isinstance(ns, list) else ({ns} if ns is not None else set())
+    out = []
+    for rec in recs:
+        own = (rec.text or "") + "".join(ch.tail or "" for ch in rec)
+        if not own or own.strip() == "" or own in nulls:
+            out.append(None)
+        else:
+            out.append(own)
+    return out
+
+
 def check_webbed_random_300(d, rng, webbed_con):
     if webbed_con is None:
         return
@@ -586,6 +629,7 @@ def check_webbed_random_300(d, rng, webbed_con):
         "lossless_varchar": 0,
         "mixed_text_or_nullstr": 0,
         "namespaces_keep": 0,
+        "record_own_text": 0,
         "webbed_mixed_crash": 0,
     }
     exact_matches = 0
@@ -625,16 +669,43 @@ def check_webbed_random_300(d, rng, webbed_con):
 
         assert len(ice_rows) == len(d_rows), f"doc {i} row count mismatch: ice={len(ice_rows)} webbed={len(d_rows)}\nxml={xml_text}"
 
-        if not schema_diff_is_documented(ice_desc, d_desc, opts, xml_text, diff_counts):
+        # Documented diff: Text of records — iceblood exposes record own text in column "#text",
+        # whereas webbed drops it (or emits an all-null "content" column when nothing else exists).
+        rec_texts = expected_record_own_texts(xml_text, opts)
+        had_rec_text_diff = False
+        cmp_ice_desc = ice_desc
+        cmp_d_desc = d_desc
+        cmp_d_rows = d_rows
+        if any(t is not None for t in rec_texts):
+            assert any(c == "#text" for c, _ in ice_desc) and not any(c == "#text" for c, _ in d_desc), (
+                f"doc {i} expected extra #text column for record own text:\n  ice={ice_desc}\n  webbed={d_desc}\n  xml={xml_text}"
+            )
+            # Verify #text holds each record's exact own text (accounting for inferred numeric types).
+            for r_idx, want_t in enumerate(rec_texts):
+                got_t = ice_rows[r_idx]["#text"]
+                if want_t is None:
+                    assert got_t is None, f"doc {i} row {r_idx} expected NULL #text, got {got_t!r}"
+                elif isinstance(got_t, (int, float)) and not isinstance(got_t, bool):
+                    assert float(got_t) == float(want_t), f"doc {i} row {r_idx} #text mismatch: got {got_t!r} want {want_t!r}"
+                else:
+                    assert str(got_t) == want_t, f"doc {i} row {r_idx} #text mismatch: got {got_t!r} want {want_t!r}"
+            cmp_ice_desc = [(c, t) for c, t in ice_desc if c != "#text"]
+            if d_desc == [("content", "VARCHAR")] and all(r == (None,) for r in d_rows) and len(cmp_ice_desc) == 0:
+                cmp_d_desc = []
+                cmp_d_rows = [() for _ in d_rows]
+            diff_counts["record_own_text"] += 1
+            had_rec_text_diff = True
+
+        if not schema_diff_is_documented(cmp_ice_desc, cmp_d_desc, opts, xml_text, diff_counts):
             raise AssertionError(
                 f"doc {i} UNDOCUMENTED schema mismatch:\n  ice={ice_desc}\n  webbed={d_desc}\n  opts={opts}\n  xml={xml_text}"
             )
 
-        if ice_desc == d_desc:
-            # Compare every single cell value!
+        if cmp_ice_desc == cmp_d_desc:
+            # Compare every single remaining cell value!
             before_diffs = sum(diff_counts.values())
-            for r_idx, (ir_dict, dr_tup) in enumerate(zip(ice_rows, d_rows)):
-                for c_idx, (col, ctype) in enumerate(ice_desc):
+            for r_idx, (ir_dict, dr_tup) in enumerate(zip(ice_rows, cmp_d_rows)):
+                for c_idx, (col, ctype) in enumerate(cmp_ice_desc):
                     iv = norm_ice_val(ir_dict[col], ctype)
                     dv = norm_val_for_json(dr_tup[c_idx])
                     if not values_match_with_known_diffs(iv, dv, opts, diff_counts):
@@ -643,7 +714,7 @@ def check_webbed_random_300(d, rng, webbed_con):
                             f"  ice={iv!r} (raw={ir_dict[col]!r})\n  webbed={dv!r} (raw={dr_tup[c_idx]!r})\n"
                             f"  opts={opts}\n  xml={xml_text}"
                         )
-            if sum(diff_counts.values()) == before_diffs:
+            if not had_rec_text_diff and sum(diff_counts.values()) == before_diffs:
                 exact_matches += 1
             else:
                 documented_matches += 1
