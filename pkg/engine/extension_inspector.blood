@@ -2,18 +2,14 @@
 /// storage catalog. Inspect the caller's Iceberg snapshots for that scan.
 namespace engine
 
+priv fn inspector_overload(f: extension.Function) -> bool {
+    f.extension_name == "table_inspector" && same_name(f.name, "inspect_database") && f.sql_function() &&
+        f.dynamic() && !f.aggregate && f.optional == 0 && f.positional == f.args.len() &&
+        f.flags & (extension.VARIADIC | extension.TABLE_INPUT_MASK) == 0 && (f.args.len() == 0 || f.args == [4u64])
+}
+
 priv fn database_inspector(fs: Vec<extension.Function>, name: str) -> bool {
-    if !same_name(name, "inspect_database") { return false }
-    let (current, named) = (false, false)
-    for f in fs {
-        if !same_name(f.name, name) || !f.sql_function() || !f.is_table() { continue }
-        if f.extension_name != "table_inspector" || !f.dynamic() || f.aggregate || f.optional != 0
-            || f.positional != f.args.len() || f.flags & (extension.VARIADIC | extension.TABLE_INPUT_MASK) != 0 { return false }
-        if f.args.len() == 0 { current = true }
-        else if f.args == [4u64] { named = true }
-        else { return false }
-    }
-    current && named
+    same_name(name, "inspect_database") && fs.any(inspector_overload)
 }
 
 priv fn inspector_columns() -> Vec<(str, str)> {
@@ -29,19 +25,35 @@ priv fn check_inspector_result(schema: extension.TableSchema, at: u64) fails { e
     if fields != schema.fields { fail at_error(at, "unsupported inspect_database result schema") }
 }
 
-priv fn inspector_database(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>, lake: Lake) -> str
+/// Resolve the call before doing any catalog I/O. Another package can
+/// provide overloads, including a lateral scan requiring the outer scope.
+priv fn inspector_database(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>, lake: Lake) -> Option<str>
     needs { objstore.Host } fails { exec.Error }
 {
-    if args.len() > 1 || named.len() > 0 { fail at_error(at, "inspect_database takes at most one positional argument") }
-    if args.len() == 0 { return lake.database() }
+    if args.len() + named.len() > 1 { return .None }
     let b = new_binder([], known, lake.now())
-    let arg = bind_expr(mut b, args[0])?
-    if b.params.len() > 0 || b.pending.len() > 0 || !cache_expression(arg) || arg.draws() {
+    let xs: Vec<exec.Ex> = []
+    let names: Vec<str> = []
+    if args.len() + named.len() == 1 {
+        if named.len() > 0 { names.push(named[0].0.clone()) }
+        let e = if named.len() > 0 { named[0].1.clone() } else { args[0].clone() }
+        if e is .Scalar { .. } { return .None }
+        // Let the full binder resolve names that aren't constants here.
+        let .Ok(arg) = try bind_expr(mut b, e) else { return .None }
+        xs.push(move arg)
+    }
+    b.extensions = [f.clone() for f in lake.extensions if f.cast_kind != 0 || same_name(f.name, "inspect_database")]
+    let (k, _, _) = resolve_extension(mut b, "inspect_database", at, true, mut xs, names)?
+    if !inspector_overload(b.extensions[k]) { return .None }
+    if named.len() > 0 { fail at_error(at, "inspect_database takes only positional arguments") }
+    if xs.len() == 0 { return .Some(lake.database()) }
+    if b.params.len() > 0 || b.pending.len() > 0 || !cache_expression(xs[0]) || xs[0].draws() {
         fail at_error(at, "inspect_database requires a constant database name")
     }
-    let db = exec.constant(arg)?
+    let db = exec.constant(xs[0])?
     if db.typ != .Text || db.op != .Const { fail at_error(at, "inspect_database requires a non-null text database name") }
-    only_like(lake.databases(), db.s) ?? fail at_error(at, "Catalog '${db.s}' does not exist")
+    let name = only_like(lake.databases(), db.s) ?? fail at_error(at, "Catalog '${db.s}' does not exist")
+    .Some(move name)
 }
 
 /// Keep the database prefix on attached catalogs, even under USE. An
@@ -99,10 +111,11 @@ priv fn inspector_sizes(t: tabular.Table, pool: objstore.Pool) -> (u64, u64)
     (data, indexes)
 }
 
-priv fn inspector_query(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool) -> sql.Query
+priv fn inspector_query(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool) -> Option<sql.Query>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    let db = inspector_database(args, named, at, known, lake) catch { e => fail located(text, e) }
+    let selected = inspector_database(args, named, at, known, lake) catch { e => fail located(text, e) }
+    let .Some(db) = move selected else { return .None }
     let (prefix, spaces) = inspector_spaces(db, mut lake, pool)?
     let rows: Vec<Vec<sql.Expr>> = []
     for space in spaces {
@@ -120,5 +133,5 @@ priv fn inspector_query(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u6
             rows.push([word(db), word(schema), word(t.path[t.path.len() - 1]), number_of(data), number_of(indexes)])
         }
     }
-    typed_values_query(inspector_columns(), move rows)
+    .Some(typed_values_query(inspector_columns(), move rows))
 }

@@ -20,7 +20,7 @@ def checks(binary, bridge, package):
         run("select count(*) from inspect_database()", [(0,)])
         run("select * from inspect_database('missing')", error="Catalog 'missing' does not exist")
         run("select * from inspect_database(null)", error="non-null text database name")
-        run("select * from inspect_database('x', 'y')", error="at most one positional argument")
+        run("select * from inspect_database('x', 'y')", error="no overload of inspect_database")
         count = "select count(*) as id from inspect_database()"
         script(binary, plugin, [
             "create table docs(body varchar)",
