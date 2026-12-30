@@ -67,6 +67,8 @@ pub struct Cache {
     priv verified: std.sync.Mutex<Set<Key>>,
     /// Exact sum of `Shard.bytes` across all shards (held plus admitted-not-yet-landed).
     priv held_bytes: std.sync.Atomic<u64>,
+    /// See [[Cache.set_aside]].
+    priv aside: std.sync.Atomic<u64>,
     /// The bytes of all pages asked for across the cache, which is the shared time for LIRS gaps.
     priv now: std.sync.Atomic<u64>,
     priv trim_hand: std.sync.Atomic<u64>,
@@ -100,6 +102,7 @@ pub fn Cache.new(cap: u64) -> Cache {
         files: std.sync.Mutex.new<Map<str, u64>>(Map.new()),
         verified: std.sync.Mutex.new<Set<Key>>(Set.new()),
         held_bytes: std.sync.Atomic.new(0u64),
+        aside: std.sync.Atomic.new(0u64),
         now: std.sync.Atomic.new(TICK),
         trim_hand: std.sync.Atomic.new(0u64),
         cap: std.sync.Atomic.new(cap),
@@ -127,6 +130,21 @@ pub fn Cache.close(move c: Cache) {
 
 /// Bytes held.
 pub fn Cache.held(c: Cache) -> u64 { c.held_bytes.load(.Acquire) }
+
+/// Keeps room for `n` bytes of pages that were taken out, so that no others move in before they are back.
+pub fn Cache.set_aside(c: Cache, n: u64) { c.aside.store(n, .Release) }
+
+/// The most that it may hold.
+pub fn Cache.limit(c: Cache) -> u64 { c.cap.load(.Acquire) }
+
+/// Bytes of pages that were taken out.
+pub fn Cache.away(c: Cache) -> u64 { c.aside.load(.Acquire) }
+
+/// What pages that are here may take.
+priv fn Cache.usable(c: Cache) -> u64 { std.u64.saturating_sub(c.cap.load(.Acquire), c.aside.load(.Acquire)) }
+
+/// Bytes that it may still take, with the room of pages that were taken out.
+pub fn Cache.vacant(c: Cache) -> u64 { std.u64.saturating_sub(c.cap.load(.Acquire), c.held()) }
 
 /// How many pages it has let in so far.
 pub fn Cache.pages_let_in(c: Cache) -> u64 { c.let_in.load(.Acquire) }
@@ -362,8 +380,8 @@ priv fn try_reserve(c: Cache, n: u64) -> bool {
     let parts: u64 = std.num.max(c.parts.load(.Relaxed), 1)
     let had: u64 = c.held_bytes.load(.Acquire)
     loop {
-        let cap: u64 = c.cap.load(.Acquire)
-        if n == 0 || n > cap / parts || had > cap - n { return false }
+        let cap: u64 = c.usable()
+        if n == 0 || n > c.cap.load(.Acquire) / parts || n > cap || had > cap - n { return false }
         let (found, ok) = c.held_bytes.compare_exchange(had, had + n, .AcqRel, .Acquire)
         if ok { return true }
         had = found
@@ -400,7 +418,7 @@ pub fn Cache.admit(c: Cache, file: u64, at: u64, n: u64) -> bool {
     let left: u64 = std.u64.saturating_sub(tries, used)
     let step: u64 = 1
     while step < SHARDS && left > 0 {
-        let cap: u64 = c.cap.load(.Acquire)
+        let cap: u64 = c.usable()
         if n <= cap && c.held_bytes.load(.Acquire) <= cap - n { break }
         let other: u64 = (s + step) & (SHARDS - 1)
         let evicted: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
@@ -460,7 +478,7 @@ priv fn evict_outdone(mut k: Shard, c: Cache, need: u64, by: (u64, u64), tries: 
     let steps: u64 = 0
     let (gap, latest) = by
     while looked < tries && steps < k.pages.len() {
-        let cap: u64 = c.cap.load(.Acquire)
+        let cap: u64 = c.usable()
         if need <= cap && c.held_bytes.load(.Acquire) <= cap - need { break }
         steps += 1
         k.hand = if k.hand + 1 < k.pages.len() { k.hand + 1 } else { 0 }

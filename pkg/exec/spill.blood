@@ -1001,6 +1001,8 @@ pub struct MidBatch {
     priv goal: Option<view Goal> = .None,
     priv spill: Option<view SpillOut> = .None,
     priv maps: Option<[std.ReadMap]> = .None,
+    /// The cache whose pages workers take out.
+    priv pages: Option<view pages.Cache> = .None,
     priv shared_limit: u64 = 0,
     priv start_evicts: u64 = 0,
     priv shared_held: Option<view std.sync.Atomic<u64>> = .None,
@@ -1927,13 +1929,13 @@ priv const MANY_PIECES: u64 = 32
 /// Counts what the worker gathered, and says whether it should write that out. Rows spread unevenly over workers, so each may
 /// take what others leave until all together have more than the budget. From then on everything goes to disk in the end, what
 /// is still in memory too, so holding more than a worker's share gains nothing. While the process is near its limit, `tight`, a quarter of it is enough.
-pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool, extra_mapped: u64 = 0, from: u64 = 0) -> bool {
+pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool, extra_mapped: u64 = 0, from: u64 = 0, lent: u64 = 0) -> bool {
     let mine: u64 = w.gathered(p)
     let weight: u64 = w.weight(p, mine)
     let was: u64 = cx.gathered.fetch_add(weight, .Relaxed)
     let _ = cx.gathered.fetch_sub(w.counted, .Relaxed)
     if !cx.spilling.load(.Relaxed) {
-        if !tight && std.u64.saturating_sub(std.u64.saturating_add(was, weight), w.counted) + extra_mapped <= cx.budget(p) {
+        if !tight && std.u64.saturating_sub(std.u64.saturating_add(was, weight), w.counted) + extra_mapped <= std.u64.saturating_add(cx.budget(p), lent) {
             w.counted = weight
             return false
         }
@@ -1945,7 +1947,7 @@ pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool, extr
             weight = w.weight(p, mine)
             let now: u64 = cx.gathered.fetch_add(weight, .Relaxed)
             let _ = cx.gathered.fetch_sub(before, .Relaxed)
-            if !cx.spilling.load(.Relaxed) && std.u64.saturating_sub(std.u64.saturating_add(now, weight), before) + extra_mapped <= cx.budget(p) {
+            if !cx.spilling.load(.Relaxed) && std.u64.saturating_sub(std.u64.saturating_add(now, weight), before) + extra_mapped <= std.u64.saturating_add(cx.budget(p), lent) {
                 w.counted = weight
                 return false
             }
@@ -2017,23 +2019,54 @@ priv fn Worker.update_mapped(mut w: Worker, cx: Context) -> u64 {
 /// Whether this worker holds any private decompressed pages checked out from `pages.Cache`.
 priv fn Worker.has_own_pages(w: Worker, p: Prog) -> bool { p.held.any(|h: (u64, u64)| -> bool { w.own[h.1].has_own_pages() }) }
 
-/// Whether the pages that all workers hold take more than [[PAGES_PART]], or are likely to by the end of the scan.
-priv fn Worker.outgrows_pages(mut w: Worker, cx: Context, p: Prog, extra_mapped: u64 = 0) -> bool {
-    let (gathered, all): (u64, u64) = (cx.gathered.load(.Relaxed) + extra_mapped, cx.budget(p))
+/// Updates [[Context.taken]] with what the pages take that this worker has out of the cache, and returns what those of all workers do.
+/// The cache keeps their room: otherwise pages that it had no room for would move in, and these couldn't go back.
+priv fn Worker.update_taken(mut w: Worker, cx: Context, p: Prog, kept: Option<view pages.Cache>) -> u64 {
+    let now: u64 = 0
+    for h in p.held { now += w.own[h.1].own_page_bytes() }
+    if now == w.counted_taken { return cx.taken.load(.Relaxed) }
+    let was: u64 = cx.taken.fetch_add(now, .Relaxed)
+    let _ = cx.taken.fetch_sub(w.counted_taken, .Relaxed)
+    let total: u64 = std.u64.saturating_sub(std.u64.saturating_add(was, now), w.counted_taken)
+    w.counted_taken = now
+    if kept is .Some(c) { c.set_aside(total) }
+    total
+}
+
+/// What of [[Context.gathered]] takes no more memory than it did before: pages out of the cache, while it has room for them. Copying their strings would
+/// take memory beside them. Only where the strings may stay in the pages to the end, as the merge copies them otherwise.
+priv fn Worker.lent_room(mut w: Worker, cx: Context, p: Prog, kept: Option<view pages.Cache>) -> u64 {
+    let taken: u64 = w.update_taken(cx, p, kept)
+    if kept is .Some(c) { if p.best is .Some(_) { return std.num.min(taken, c.vacant()) } }
+    0
+}
+
+/// Whether pages will fit once there are `times` as many rows, when workers have gathered `whole` bytes, `lent` of them in pages of a cache that holds
+/// `most_lent`, and may gather `all`. What they had gathered of ClickBench's URLs early on was about a third too little for the rows seen. The first
+/// row groups may be all in a cache that has no room for the rest.
+priv fn pages_will_fit(whole: u64, lent: u64, most_lent: u64, times: f64, all: u64) -> bool {
+    let in_cache: f64 = std.num.min(lent.to_f64() * times, (most_lent / 3 * 2).to_f64())
+    whole.to_f64() * times - in_cache <= (all / PAGES_PART / 8 * 5).to_f64()
+}
+
+/// Whether the pages that all workers hold take more than [[PAGES_PART]], or are likely to by the end of the scan. `lent` bytes of them don't count.
+priv fn Worker.outgrows_pages(mut w: Worker, cx: Context, p: Prog, extra_mapped: u64 = 0, lent: u64 = 0, most_lent: u64 = 0) -> bool {
+    let (whole, all): (u64, u64) = (cx.gathered.load(.Relaxed) + extra_mapped, cx.budget(p))
+    let gathered: u64 = std.u64.saturating_sub(whole, lent)
     let more: u64 = std.u64.saturating_sub(std.num.max(w.scanned_rows, w.passed + w.fed), w.told_rows)
     let seen: u64 = cx.holding_rows.fetch_add(more, .Relaxed) + more
     w.told_rows += more
-    if gathered <= all / TELLING_PART { return false }
+    // Told by the whole, so that it is known as early if texts have to be copied after all.
+    if whole <= all / TELLING_PART { return false }
     if w.pages_fit is .None || extra_mapped > 0 {
-        // What workers had gathered of ClickBench's URLs by then was about a third too little for the rows seen.
-        w.pages_fit = .Some(gathered.to_f64() / std.num.max(seen, 1).to_f64() * p.given.to_f64() <= (all / PAGES_PART / 8 * 5).to_f64())
+        w.pages_fit = .Some(pages_will_fit(whole, lent, most_lent, p.given.to_f64() / std.num.max(seen, 1).to_f64(), all))
     }
     w.pages_fit == .Some(false) || gathered > all / PAGES_PART
 }
 
 /// Makes room between batches, or mid-batch after instruction `from`, when the workers have gathered what they may, or memory is `tight`.
 /// Live shared `/dev/shm` mappings that fit within `shared_room` without cache evictions stay zero-copy instead of being copied into private RAM.
-pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std.ReadMap]> = .None, shared_room: u64 = 0, from: u64 = 0) {
+pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std.ReadMap]> = .None, shared_room: u64 = 0, kept: Option<view pages.Cache> = .None, from: u64 = 0) {
     let p: view Prog = cx.progs[w.branch]
     if w.own.len() > 0 { w.drop_made(cx, from, maps) }
     if p.room == std.u64.MAX || w.error is .Some(_) { return }
@@ -2048,17 +2081,19 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std
     let mapped: u64 = w.update_mapped(cx)
     let live_shared: bool = shared_room > 0 && mapped <= shared_room
     let extra: u64 = if live_shared { 0 } else { mapped }
+    let lent: u64 = if w.holds_pages(p) { w.lent_room(cx, p, kept) } else { 0 }
     // Private pages (and shared mappings under eviction pressure) take more than the strings in them, so those are copied before anything goes to disk.
-    if w.holds_pages(p) && (tight || cx.spilling.load(.Relaxed) || ((!live_shared || w.has_own_pages(p)) && w.outgrows_pages(cx, p, extra))) {
+    if w.holds_pages(p) && (tight || cx.spilling.load(.Relaxed) || ((!live_shared || w.has_own_pages(p)) && w.outgrows_pages(cx, p, extra, lent, if kept is .Some(c) { c.limit() } else { 0 }))) {
         if w.awaits_pages(p) || (maps is .None && w.own.any(|t: parquet.StrTable| -> bool { t.has_mapped() })) {
             w.stalled = w.awaits_pages(p)
             return
         }
         w.end_holding(maps)
         let _ = w.update_mapped(cx)
+        lent = w.lent_room(cx, p, kept)
     }
     let post_extra: u64 = if live_shared { 0 } else { w.update_mapped(cx) }
-    if !able || !w.over_budget(cx, p, tight, post_extra, from) { return }
+    if !able || !w.over_budget(cx, p, tight, post_extra, from, lent) { return }
     // Whoever runs the pipeline has another way, which sorts the rows and goes to disk with them.
     if w.states.any(|s: State| -> bool { s.spec.keeps() }) { return w.stop(.Retry(.Quantile)) }
     if p.sink is .Collect && p.order.len() > 0 {
@@ -2075,6 +2110,7 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std
         }
         w.end_holding(maps)
         let _ = w.update_mapped(cx)
+        let _ = w.update_taken(cx, p, kept)
     }
     w.flush(cx, from, maps)
 }
