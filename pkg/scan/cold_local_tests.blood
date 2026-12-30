@@ -1,24 +1,26 @@
-/// Tests for cold local Parquet read-ahead (large footer pread and dictionary hint fadvise).
+/// Tests for cold local Parquet read-ahead (large footer pread, dictionary hint fadvise, and mapped unit fadvise).
+/// Uses [[std.sim.SimClock]] so every timing decision is deterministic and independent of machine speed.
 namespace scan
 
 priv struct RecordedIo {
     priv expects: Vec<(u64, u64)> = [],
     priv fills: Vec<(u64, u64)> = [],
-    priv delay_ns: u64 = 0,
+    /// Simulated per-read latency advanced on [[std.sim.ClockCtrl]] in [[RecordFiles.fill]].
+    priv step_ns: u64 = 0,
+    /// Optional per-offset simulated latencies `(off, ns)` overriding `step_ns` for specific reads.
+    priv at_ns: Vec<(u64, u64)> = [],
 }
 
-priv layer RecordFiles(rec: std.sync.Shared<std.sync.Mutex<RecordedIo>>): objstore.Files needs { std.sys.Fs } {
+priv layer RecordFiles(rec: std.sync.Shared<std.sync.Mutex<RecordedIo>>): objstore.Files needs { std.sys.Fs, std.sim.ClockCtrl } {
     fn fill(fd: std.os.Fd, from: u64, mut out: [u8]) -> Option<u64> {
-        let delay: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 {
+        let step: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 {
             m.with(|mut r: RecordedIo| -> u64 {
                 r.fills.push((from, out.len()))
-                r.delay_ns
+                for p in r.at_ns { if p.0 == from { return p.1 } }
+                r.step_ns
             })
         })
-        if delay > 0 {
-            let until: u64 = std.perf.now_ns() + delay
-            while std.perf.now_ns() < until {}
-        }
+        if step > 0 { std.sim.ClockCtrl.advance(step) }
         let got: std.bytes.Bytes = std.bytes.Bytes.new()
         while got.len() < out.len() {
             if (std.sys.Fs.read_at(fd, from + got.len(), out.len() - got.len(), mut got) catch { std.sys.IoError { .. } => 0 }) == 0 { break }
@@ -33,6 +35,17 @@ priv layer RecordFiles(rec: std.sync.Shared<std.sync.Mutex<RecordedIo>>): objsto
         })
     }
     fn ending(_path: str, _size: u64, _most: u64) -> Vec<u8> { [] }
+}
+
+priv fn reset_io(rec: std.sync.Shared<std.sync.Mutex<RecordedIo>>, step_ns: u64, at_ns: Vec<(u64, u64)> = []) {
+    rec.with(|m: std.sync.Mutex<RecordedIo>| {
+        m.with(|mut r: RecordedIo| {
+            r.expects.clear()
+            r.fills.clear()
+            r.step_ns = step_ns
+            r.at_ns = at_ns.clone()
+        })
+    })
 }
 
 priv fn make_dict_groups_file(groups_n: u64) -> Vec<u8> fails { pqwrite.WriteError } {
@@ -54,60 +67,79 @@ test "cold local scans advise hinted dictionary pages and warm scans issue zero 
     let rec: std.sync.Shared<std.sync.Mutex<RecordedIo>> = std.sync.Shared.new<std.sync.Mutex<RecordedIo>>(std.sync.Mutex.new<RecordedIo>(RecordedIo {}))
     defer std.sync.Shared.release_mutex<RecordedIo>(move rec)
     provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
-      provide { RecordFiles(rec) } {
-        let dir: str = "${std.sys.temp_dir()}/iceblood-colddict-${std.Uuid.v4()?.text()}"
-        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
-        defer pool.close()
-        let data: Vec<u8> = make_dict_groups_file(6)?
-        let path: str = "$dir/many.parquet"
-        pool.put(path, data)?
-        let meta: parquet.FileMetaData = parquet.read_metadata_slice(data)?
-        let expected_dicts: Vec<(u64, u64)> = []
-        for g in 0..6 {
-            let .Some(cm) = meta.row_groups[g].columns[0].meta_data else { assert false; return }
-            let .Some(off) = cm.dictionary_page_offset else { assert false; return }
-            let .Some(len) = parquet.dictionary_length(meta, g, 0) else { assert false; return }
-            expected_dicts.push((off.to_u64(), len))
+      provide { std.sim.SimClockStore, std.sim.SimClock } {
+        provide { RecordFiles(rec) } {
+            let dir: str = "${std.sys.temp_dir()}/iceblood-colddict-${std.Uuid.v4()?.text()}"
+            let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+            defer pool.close()
+            let pool1: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+            defer pool1.close()
+            let data: Vec<u8> = make_dict_groups_file(6)?
+            let path: str = "$dir/many.parquet"
+            pool.put(path, data)?
+            let meta: parquet.FileMetaData = parquet.read_metadata_slice(data)?
+            let expected_dicts: Vec<(u64, u64)> = []
+            for g in 0..6 {
+                let .Some(cm) = meta.row_groups[g].columns[0].meta_data else { assert false; return }
+                let .Some(off) = cm.dictionary_page_offset else { assert false; return }
+                let .Some(len) = parquet.dictionary_length(meta, g, 0) else { assert false; return }
+                expected_dicts.push((off.to_u64(), len))
+            }
+            let spec = ScanSpec {
+                columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
+                ranges: [IntRange { col: 0, lo: 150, hi: 150 }],
+            }
+
+            // 1. Warm scan (1 us per read on the simulated clock): must issue ZERO Files.expect calls.
+            reset_io(rec, 1_000)
+            let r_warm: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
+            assert r_warm.sink.n == 0 && r_warm.stats.dict_pruned == 6
+            let warm_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+            assert warm_expects == 0
+
+            // 2. Single slow preemption spike (500 us) on dictionary 0, fast (1 us) on the rest: median of first 3 is warm -> ZERO Files.expect calls.
+            reset_io(rec, 1_000, [(expected_dicts[0].0, 500_000)])
+            let r_spike: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: false }], spec.clone(), ScanOptions { workers: 1 }), pool1, (), RowCount {})?
+            assert r_spike.sink.n == 0 && r_spike.stats.dict_pruned == 6
+            let spike_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+            assert spike_expects == 0
+
+            // 2b. Fast dictionary 0 (1 us) followed by two slow dictionaries (150 us each): median of first 3 is slow -> advises remaining 3.
+            reset_io(rec, 150_000, [(expected_dicts[0].0, 1_000)])
+            let r_med: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: false }], spec.clone(), ScanOptions { workers: 1 }), pool1, (), RowCount {})?
+            assert r_med.sink.n == 0 && r_med.stats.dict_pruned == 6
+            let med_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+            assert med_expects == 3
+
+            // 3. Cold scan (marked cold via pool.note_cold, as a slow footer read does): advises all 6 dictionary pages.
+            pool.note_cold(path)
+            reset_io(rec, 1_000)
+            let r_cold: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: false }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
+            assert r_cold.sink.n == 0 && r_cold.stats.dict_pruned == 6
+            let cold_expects: Vec<(u64, u64)> = rec.with(|m: std.sync.Mutex<RecordedIo>| -> Vec<(u64, u64)> { m.with(|mut r: RecordedIo| -> Vec<(u64, u64)> { r.expects.clone() }) })
+            assert cold_expects.len() == 6
+            for d in expected_dicts { assert cold_expects.contains(d) }
+
+            // 4. After warming the process page cache (2-hit admission), even a cold-marked scan skips cached dictionary pages.
+            reset_io(rec, 1_000)
+            for _ in 0..2 {
+                let _ = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
+            }
+            pool.note_cold(path)
+            reset_io(rec, 1_000)
+            let r_cached: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
+            assert r_cached.sink.n == 0 && r_cached.stats.dict_pruned == 6
+            let cached_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+            assert cached_expects == 0
+
+            // 5. Unmarked cold file whose dictionary reads take 150 us (>= 100 us): median of first 3 triggers on the 2nd slow read and advises the remaining 4.
+            reset_io(rec, 150_000)
+            let r_slow: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: false }], spec, ScanOptions { workers: 1 }), pool1, (), RowCount {})?
+            assert r_slow.sink.n == 0 && r_slow.stats.dict_pruned == 6
+            let slow_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+            assert slow_expects == 4
+            std.sys.Fs.remove_tree(dir)?
         }
-        let spec = ScanSpec {
-            columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
-            ranges: [IntRange { col: 0, lo: 150, hi: 150 }],
-        }
-
-        // 1. Warm scan (not marked cold, fast reads): must issue ZERO Files.expect calls.
-        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear(); r.delay_ns = 0 }) })
-        let r_warm: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
-        assert r_warm.sink.n == 0 && r_warm.stats.dict_pruned == 6
-        let warm_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
-        assert warm_expects == 0
-
-        // 2. Cold scan (marked cold via pool.note_cold, as a slow footer read does): advises all 6 dictionary pages.
-        pool.note_cold(path)
-        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear() }) })
-        let r_cold: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: false }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
-        assert r_cold.sink.n == 0 && r_cold.stats.dict_pruned == 6
-        let cold_expects: Vec<(u64, u64)> = rec.with(|m: std.sync.Mutex<RecordedIo>| -> Vec<(u64, u64)> { m.with(|mut r: RecordedIo| -> Vec<(u64, u64)> { r.expects.clone() }) })
-        assert cold_expects.len() == 6
-        for d in expected_dicts { assert cold_expects.contains(d) }
-
-        // 3. After warming the process page cache (2-hit admission), even a cold-marked scan skips cached dictionary pages.
-        for _ in 0..2 {
-            let _ = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
-        }
-        pool.note_cold(path)
-        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear() }) })
-        let r_cached: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
-        assert r_cached.sink.n == 0 && r_cached.stats.dict_pruned == 6
-        let cached_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
-        assert cached_expects == 0
-
-        // 4. Unmarked cold file whose first dictionary read is slow (>= 200 us) detects disk latency and advises remaining dictionaries.
-        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear(); r.delay_ns = 300_000 }) })
-        let r_slow: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: false }], spec, ScanOptions { workers: 1 }), pool, (), RowCount {})?
-        assert r_slow.sink.n == 0 && r_slow.stats.dict_pruned == 6
-        let slow_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
-        assert slow_expects >= 4
-        std.sys.Fs.remove_tree(dir)?
       }
     }
 }
@@ -116,34 +148,38 @@ test "large footers (>= 2 MiB) are read in one pread without mapping" {
     let rec: std.sync.Shared<std.sync.Mutex<RecordedIo>> = std.sync.Shared.new<std.sync.Mutex<RecordedIo>>(std.sync.Mutex.new<RecordedIo>(RecordedIo {}))
     defer std.sync.Shared.release_mutex<RecordedIo>(move rec)
     provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
-      provide { RecordFiles(rec) } {
-        let dir: str = "${std.sys.temp_dir()}/iceblood-largefoot-${std.Uuid.v4()?.text()}"
-        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
-        defer pool.close()
-        // Build a valid Parquet file with a > 2 MiB footer (100 columns x 320 tiny row groups).
-        let fields: Vec<tabular.Field> = [tabular.Field { id: (c + 1).to_i32(), name: "col_long_name_for_large_footer_$c", typ: .Long, required: true, initial: .Null, nested: [] } for c in 0u64..100]
-        let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
-        let f: pqwrite.File = pqwrite.File.new(s)
-        let sc: pqwrite.Scratch = pqwrite.Scratch.new()
-        let words: parquet.StrTable = parquet.StrTable.new()
-        let opt = pqwrite.Options { codec: .None, deltas: false, page_rows: 16, page_index: false }
-        let sample: Vec<pqwrite.Chunk> = [pqwrite.encode_chunk(s.leaves[c], pqwrite.Entries { rows: 2, vals: [1, 2] }, words, opt, mut sc)? for c in 0u64..100]
-        for _ in 0..320 { f.add_group(s, 2, sample, opt) }
-        f.finish(s, opt)
-        let data: Vec<u8> = f.take()
-        let flen: u64 = parquet.footer_length(data)
-        assert flen >= parquet.LARGE_FOOTER
-        let path: str = "$dir/bigfoot.parquet"
-        pool.put(path, data)?
-        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.fills.clear(); r.expects.clear() }) })
-        let metas: Vec<parquet.FileMetaData> = read_footers([PlainFile { name: path.clone(), url: path.clone(), size: data.len(), end: [] }], pool, false, .Some(["col_long_name_for_large_footer_0"]))?
-        assert metas.len() == 1 && metas[0].row_groups.len() == 320 && metas[0].num_rows == 640
-        // Should have read the 8-byte tail + the contiguous footer body via Files.fill (pread).
-        let big_fills: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 {
-            m.with(|mut r: RecordedIo| -> u64 { r.fills.count(|x: (u64, u64)| -> bool { x.1 == flen - 8 }) })
-        })
-        assert big_fills == 1
-        std.sys.Fs.remove_tree(dir)?
+      provide { std.sim.SimClockStore, std.sim.SimClock } {
+        provide { RecordFiles(rec) } {
+            let dir: str = "${std.sys.temp_dir()}/iceblood-largefoot-${std.Uuid.v4()?.text()}"
+            let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+            defer pool.close()
+            // Build a valid Parquet file with a > 2 MiB footer (100 columns x 320 tiny row groups).
+            let fields: Vec<tabular.Field> = [tabular.Field { id: (c + 1).to_i32(), name: "col_long_name_for_large_footer_$c", typ: .Long, required: true, initial: .Null, nested: [] } for c in 0u64..100]
+            let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+            let f: pqwrite.File = pqwrite.File.new(s)
+            let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+            let words: parquet.StrTable = parquet.StrTable.new()
+            let opt = pqwrite.Options { codec: .None, deltas: false, page_rows: 16, page_index: false }
+            let sample: Vec<pqwrite.Chunk> = [pqwrite.encode_chunk(s.leaves[c], pqwrite.Entries { rows: 2, vals: [1, 2] }, words, opt, mut sc)? for c in 0u64..100]
+            for _ in 0..320 { f.add_group(s, 2, sample, opt) }
+            f.finish(s, opt)
+            let data: Vec<u8> = f.take()
+            let flen: u64 = parquet.footer_length(data)
+            assert flen >= parquet.LARGE_FOOTER
+            let path: str = "$dir/bigfoot.parquet"
+            pool.put(path, data)?
+            // Simulated 3 ms footer read -> slow enough to mark the file cold on the pool.
+            reset_io(rec, 3_000_000)
+            let metas: Vec<parquet.FileMetaData> = read_footers([PlainFile { name: path.clone(), url: path.clone(), size: data.len(), end: [] }], pool, false, .Some(["col_long_name_for_large_footer_0"]))?
+            assert metas.len() == 1 && metas[0].row_groups.len() == 320 && metas[0].num_rows == 640
+            // Should have read the 8-byte tail + the contiguous footer body via Files.fill (pread).
+            let big_fills: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 {
+                m.with(|mut r: RecordedIo| -> u64 { r.fills.count(|x: (u64, u64)| -> bool { x.1 == flen - 8 }) })
+            })
+            assert big_fills == 1
+            assert pool.take_cold(path)
+            std.sys.Fs.remove_tree(dir)?
+        }
       }
     }
 }
@@ -170,70 +206,85 @@ test "cold mapped units advise needed ranges, skip spared payloads and LIMIT sca
     let rec: std.sync.Shared<std.sync.Mutex<RecordedIo>> = std.sync.Shared.new<std.sync.Mutex<RecordedIo>>(std.sync.Mutex.new<RecordedIo>(RecordedIo {}))
     defer std.sync.Shared.release_mutex<RecordedIo>(move rec)
     provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
-      provide { RecordFiles(rec) } {
-        let dir: str = "${std.sys.temp_dir()}/iceblood-coldmap-${std.Uuid.v4()?.text()}"
-        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
-        defer pool.close()
-        let data: Vec<u8> = make_mapped_groups_file(2)?
-        let path: str = "$dir/mapped.parquet"
-        pool.put(path, data)?
-        let meta: parquet.FileMetaData = parquet.read_metadata_slice(data)?
-        let (k0_off, k0_len) = parquet.chunk_span(meta, 0, 0, data.len())?
-        let (p0_off, p0_len) = parquet.chunk_span(meta, 0, 1, data.len())?
-        assert k0_len > 1_048_576 && p0_len > 1_048_576
+      provide { std.sim.SimClockStore, std.sim.SimClock } {
+        provide { RecordFiles(rec) } {
+            let dir: str = "${std.sys.temp_dir()}/iceblood-coldmap-${std.Uuid.v4()?.text()}"
+            let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+            defer pool.close()
+            let data: Vec<u8> = make_mapped_groups_file(2)?
+            let path: str = "$dir/mapped.parquet"
+            pool.put(path, data)?
+            let meta: parquet.FileMetaData = parquet.read_metadata_slice(data)?
+            let (k0_off, k0_len) = parquet.chunk_span(meta, 0, 0, data.len())?
+            let (p0_off, p0_len) = parquet.chunk_span(meta, 0, 1, data.len())?
+            assert k0_len > 1_048_576 && p0_len > 1_048_576
 
-        // 1. Unfiltered cold scan: advises both columns for mapped units.
-        let unfilt = ScanSpec {
-            columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
-            ranges: [],
-        }
-        pool.note_cold(path)
-        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear(); r.delay_ns = 0 }) })
-        let r_unfilt: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], unfilt.clone(), ScanOptions { workers: 1 }), pool, (), RowCount {})?
-        assert r_unfilt.sink.n == 320_000
-        let unfilt_bytes: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 {
-            m.with(|mut r: RecordedIo| -> u64 {
-                let s: u64 = 0
-                for x in r.expects { s += x.1 }
-                s
+            // 1. Unfiltered cold scan (marked cold): advises both columns for mapped units.
+            let unfilt = ScanSpec {
+                columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
+                ranges: [],
+            }
+            pool.note_cold(path)
+            reset_io(rec, 1_000)
+            let r_unfilt: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], unfilt.clone(), ScanOptions { workers: 1 }), pool, (), RowCount {})?
+            assert r_unfilt.sink.n == 320_000
+            let unfilt_bytes: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 {
+                m.with(|mut r: RecordedIo| -> u64 {
+                    let s: u64 = 0
+                    for x in r.expects { s += x.1 }
+                    s
+                })
             })
-        })
-        assert unfilt_bytes >= k0_len + p0_len
+            assert unfilt_bytes >= k0_len + p0_len
 
-        // 2. Warm unfiltered scan: issues ZERO fadvise calls.
-        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear(); r.delay_ns = 0 }) })
-        let r_warm: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], unfilt.clone(), ScanOptions { workers: 1 }), pool, (), RowCount {})?
-        assert r_warm.sink.n == 320_000
-        let warm_n: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
-        assert warm_n == 0
+            // 2. Warm unfiltered scan (1 us simulated probe): issues ZERO fadvise calls regardless of host speed.
+            reset_io(rec, 1_000)
+            let r_warm: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], unfilt.clone(), ScanOptions { workers: 1 }), pool, (), RowCount {})?
+            assert r_warm.sink.n == 320_000
+            let warm_n: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+            assert warm_n == 0
 
-        // 3. Selective filter (`k = 5`, 1 row in RG 0): advises ONLY filter column `k`, NEVER payload `pay`.
-        let sel = ScanSpec {
-            columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
-            ranges: [IntRange { col: 0, lo: 5, hi: 5 }],
+            // 3. Unmarked cold scan (250 us simulated 4 KiB probe): detects disk latency and advises mapped columns.
+            reset_io(rec, 250_000)
+            let r_probe: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], unfilt.clone(), ScanOptions { workers: 1 }), pool, (), RowCount {})?
+            assert r_probe.sink.n == 320_000
+            let probe_bytes: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 {
+                m.with(|mut r: RecordedIo| -> u64 {
+                    let s: u64 = 0
+                    for x in r.expects { s += x.1 }
+                    s
+                })
+            })
+            assert probe_bytes >= k0_len + p0_len
+
+            // 4. Selective filter (`k = 5`, 1 row in RG 0): advises ONLY filter column `k`, NEVER payload `pay`.
+            let sel = ScanSpec {
+                columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
+                ranges: [IntRange { col: 0, lo: 5, hi: 5 }],
+            }
+            pool.note_cold(path)
+            reset_io(rec, 1_000)
+            let r_sel: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], sel, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+            assert r_sel.sink.n == 1
+            let sel_expects: Vec<(u64, u64)> = rec.with(|m: std.sync.Mutex<RecordedIo>| -> Vec<(u64, u64)> { m.with(|mut r: RecordedIo| -> Vec<(u64, u64)> { r.expects.clone() }) })
+            assert sel_expects.any(|x: (u64, u64)| -> bool { x.0 <= k0_off && x.0 + x.1 >= k0_off + k0_len })
+            assert !sel_expects.any(|x: (u64, u64)| -> bool { x.0 < p0_off + p0_len && x.0 + x.1 > p0_off })
+
+            // 5. Brief (LIMIT) cold scan: issues ZERO fadvise calls so bytes spared by LIMIT are never read.
+            let brief = ScanSpec {
+                columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
+                ranges: [],
+                brief: true,
+            }
+            pool.note_cold(path)
+            reset_io(rec, 1_000)
+            let r_brief: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path, size: data.len(), frozen: true }], brief, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+            assert r_brief.sink.n == 320_000
+            let brief_n: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+            assert brief_n == 0
+
+            std.sys.Fs.remove_tree(dir)?
         }
-        pool.note_cold(path)
-        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear() }) })
-        let r_sel: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], sel, ScanOptions { workers: 1 }), pool, (), RowCount {})?
-        assert r_sel.sink.n == 1
-        let sel_expects: Vec<(u64, u64)> = rec.with(|m: std.sync.Mutex<RecordedIo>| -> Vec<(u64, u64)> { m.with(|mut r: RecordedIo| -> Vec<(u64, u64)> { r.expects.clone() }) })
-        assert sel_expects.any(|x: (u64, u64)| -> bool { x.0 <= k0_off && x.0 + x.1 >= k0_off + k0_len })
-        assert !sel_expects.any(|x: (u64, u64)| -> bool { x.0 < p0_off + p0_len && x.0 + x.1 > p0_off })
-
-        // 4. Brief (LIMIT) cold scan: issues ZERO fadvise calls so bytes spared by LIMIT are never read.
-        let brief = ScanSpec {
-            columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
-            ranges: [],
-            brief: true,
-        }
-        pool.note_cold(path)
-        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear() }) })
-        let r_brief: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path, size: data.len(), frozen: true }], brief, ScanOptions { workers: 1 }), pool, (), RowCount {})?
-        assert r_brief.sink.n == 320_000
-        let brief_n: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
-        assert brief_n == 0
-
-        std.sys.Fs.remove_tree(dir)?
       }
     }
 }

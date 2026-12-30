@@ -11,6 +11,7 @@ python3 changed_files.py path/to/iceblood path/to/s3sim [SEED [ROUNDS]]   # file
 python3 open_files.py path/to/iceblood [SEED [ROUNDS]]   # short queries of many local files that stay open and change between them
 python3 file_bounds.py path/to/iceblood [SEED [QUERIES]] # >64 local files with all types, filters, top-N, and in-place rewrites in a session and a server, against DuckDB
 python3 footers.py path/to/iceblood [SEED [ROUNDS]]     # first queries of 5 or 90 local files with short, long and damaged footers, each in a new process
+python3 cold_reads.py path/to/iceblood                  # cold and warm local Parquet I/O (large footer pread without mmap, dictionary and mapped read-ahead) against DuckDB
 python3 mixed_sources.py path/to/iceblood [SEED [ROUNDS]] # random lists of local and HTTP Parquet files with few and many row groups across 1, 4, 8 and 16 workers
 python3 replaced_files.py path/to/iceblood SEED N  # filters, MIN/MAX, top-N and joins of one server over 3 to 80 files that are overwritten, renamed over, given their old times or removed between queries
 python3 pieces.py path/to/iceblood SEED N [CLIENTS]  # row groups that go to 2 to 32 workers in pieces, through a page cache of 0 to 200 MB, 4 queries at once, over files with odd row groups and pages

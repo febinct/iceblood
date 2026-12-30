@@ -95,8 +95,10 @@ priv struct Local {
     priv dict_scan: u64 = 0xffff_ffff_ffff_ffff,
     priv dict_tried: Vec<u64> = [],
     priv dict_pruned: Vec<u64> = [],
-    /// Consecutive slow small dictionary reads on this worker, to detect cold disk without false positives.
-    priv slow_dicts: u64 = 0,
+    /// Worker-local cache skipping [[record_small_read]] mutex checks once sampling for `(small_scan, small_file)` has finished.
+    priv small_scan: u64 = 0xffff_ffff_ffff_ffff,
+    priv small_file: u64 = 0xffff_ffff_ffff_ffff,
+    priv small_done: bool = false,
 }
 
 priv fn new_scan_metas() -> std.sync.Shared<std.sync.Mutex<Vec<ScanMeta>>> {
@@ -337,6 +339,11 @@ priv struct State {
     priv dict_advised: Vec<bool> = [],
     /// Per-file flag recording whether a one-shot cold-disk probe has already run in [[run_mapped]].
     priv disk_probed: Vec<bool> = [],
+    /// Per-file sample counts of the first [[COLD_SAMPLE_N]] small local reads (dictionaries and `< 64 KiB` chunks)
+    /// and how many took at least [[COLD_SMALL_NS]]. Cold detection requires the median to be slow (`slow >= 2` of 3),
+    /// ignoring isolated scheduler preemptions on loaded warm servers.
+    priv small_seen: Vec<u64> = [],
+    priv small_slow: Vec<u64> = [],
     /// Set once a worker found that the sink wants no more rows, which ends the scan for all.
     priv enough: bool = false,
     priv error: Option<ScanError>,
@@ -3271,15 +3278,18 @@ priv fn check_local_dictionary<C, S: Sink<C>>(
     let at: objstore.ReadPlan = objstore.plan_reads([h.page], 0, MOST_READ)
     open_file(mut net, path, plan, pool, file)?
     let raw: Vec<u8> = std.mem.take(mut w.raw)
-    let began: u64 = std.perf.now_ns()
+    if raw.len() < at.total { raw = Vec.filled(at.total + at.total / 4, 0) }
+    let need_sample: bool = net.small_scan != net.scan || net.small_file != file || !net.small_done
+    let began: u64 = if need_sample { std.sys.Clock.now() } else { 0 }
     let read_ok: bool = read_into(mut raw, net, path, pool, at)
-    let took_ns: u64 = std.perf.now_ns() - began
+    let took_ns: u64 = if need_sample { std.sys.Clock.now() - began } else { 0 }
     if !read_ok {
         w.raw = move raw
         fail .Store { error: .Local { path: path.clone() } }
     }
-    let slow_dict: bool = if took_ns >= 200_000 { true } else if took_ns >= 50_000 { net.slow_dicts += 1; net.slow_dicts >= 2 } else { net.slow_dicts = 0; false }
-    if slow_dict { expect_remaining_dicts(mut net, path, plan, pool, lock, file) }
+    if need_sample && record_small_read(mut net, lock, file, took_ns) {
+        expect_remaining_dicts(mut net, path, plan, pool, lock, file)
+    }
     let out: Option<bool> = run_dict_check(mut w, shared, plan, pool, rows, h.col, spec, raw[0..at.total], 0, at.total, false, .None)
     w.raw = move raw
     out
@@ -3289,6 +3299,10 @@ priv fn check_local_dictionary<C, S: Sink<C>>(
 priv const MOST_DICT_EXPECT: u64 = 33_554_432
 /// Small dictionary threshold for advising the cheapest untried fallback column on the first `workers` row groups.
 priv const SMALL_DICT_HINT: u64 = 16_384
+/// Small-read (`< 64 KiB` or dictionary) cold-disk detection: sample the first [[COLD_SAMPLE_N]] reads of a file
+/// across workers and treat the file as cold iff their median is at least [[COLD_SMALL_NS]] (2 of the first 3).
+priv const COLD_SAMPLE_N: u64 = 3
+priv const COLD_SMALL_NS: u64 = 100_000
 
 priv fn ensure_flag(mut xs: Vec<bool>, idx: u64) {
     let need: u64 = idx + 1
@@ -3296,6 +3310,42 @@ priv fn ensure_flag(mut xs: Vec<bool>, idx: u64) {
         xs.reserve(need - xs.len())
         while xs.len() < need { xs.push(false) }
     }
+}
+
+priv fn ensure_u64(mut xs: Vec<u64>, idx: u64) {
+    let need: u64 = idx + 1
+    if xs.len() < need {
+        xs.reserve(need - xs.len())
+        while xs.len() < need { xs.push(0) }
+    }
+}
+
+/// Records one small local read (`took_ns`) for `file` into the first [[COLD_SAMPLE_N]] samples.
+/// Returns `true` on the transition that proves the median of those samples is at least [[COLD_SMALL_NS]]
+/// and marks `s.from_disk = true`.
+priv fn record_small_read(mut net: Local, lock: std.sync.Mutex<State>, file: u64, took_ns: u64) -> bool {
+    if net.small_scan != net.scan || net.small_file != file {
+        net.small_scan = net.scan
+        net.small_file = file
+        net.small_done = false
+    }
+    if net.small_done { return false }
+    let (became_cold, done): (bool, bool) = lock.with(|mut s: State| -> (bool, bool) {
+        if s.from_disk { return (false, true) }
+        ensure_u64(mut s.small_seen, file)
+        ensure_u64(mut s.small_slow, file)
+        if s.small_seen[file] >= COLD_SAMPLE_N { return (false, true) }
+        s.small_seen[file] += 1
+        if took_ns >= COLD_SMALL_NS { s.small_slow[file] += 1 }
+        let need: u64 = (COLD_SAMPLE_N + 1) / 2
+        if s.small_slow[file] >= need {
+            s.from_disk = true
+            return (true, true)
+        }
+        (false, s.small_seen[file] >= COLD_SAMPLE_N)
+    })
+    net.small_done = done
+    became_cold
 }
 
 priv fn mark_dict_advised(lock: std.sync.Mutex<State>, file: u64) {
@@ -3850,9 +3900,9 @@ priv fn expect_mapped(mut net: Local, path: str, plan: Plan, pool: objstore.Pool
         if plen == 0 { return }
         if (try open_file(mut net, path, plan, pool, r.file)) is .Err(_) { return }
         let buf: Vec<u8> = Vec.filled(plen, 0)
-        let began: u64 = std.perf.now_ns()
+        let began: u64 = std.sys.Clock.now()
         let ok: bool = net.file[0].with(|fd: std.os.Fd| -> bool { objstore.read_whole(fd, pr.off, mut buf[0..plen]) })
-        let took_ns: u64 = std.perf.now_ns() - began
+        let took_ns: u64 = std.sys.Clock.now() - began
         if !ok || took_ns < 200_000 { return }
         lock.with(|mut s: State| { s.from_disk = true })
     }
@@ -3967,10 +4017,15 @@ priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pat
     open_file(mut net, path, plan, pool, u.file)?
     let paged: u64 = local_paged(mut net, pool, plan.files[u.file].url, plan.files[u.file].frozen)
     read_soon(mut net, path, plan, pool, lock, u.file, pool.workers(), paged)
-    let began: u64 = std.perf.now_ns()
+    if raw.len() < at.total { raw = Vec.filled(at.total + at.total / 4, 0) }
+    let began: u64 = std.sys.Clock.now()
     if !read_into(mut raw, net, path, pool, at) { fail .Store { error: .Local { path: path.clone() } } }
-    let took_ns: u64 = std.perf.now_ns() - began
-    if is_slow_local_read(at.total, took_ns) || (at.total > 0 && at.total < 65_536 && took_ns >= 200_000) { lock.with(|mut s: State| { s.from_disk = true }) }
+    let took_ns: u64 = std.sys.Clock.now() - began
+    if is_slow_local_read(at.total, took_ns) {
+        lock.with(|mut s: State| { s.from_disk = true })
+    } else if at.total > 0 && at.total < 65_536 {
+        let _ = record_small_read(mut net, lock, u.file, took_ns)
+    }
     let src = parquet.Source { bytes: raw[0..at.total], verify: always(plan), kept: pool.pages }
     if paged != 0 { learn_pages(mut u, plan.files[u.file].url, pool, src.bytes, at) }
     let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, at, src, at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))

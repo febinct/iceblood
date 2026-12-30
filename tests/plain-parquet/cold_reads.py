@@ -1,11 +1,11 @@
 """cold_reads.py ICEBLOOD: verifies cold and warm local Parquet I/O patterns (large footer pread, dictionary hint fadvise, mapped unit fadvise).
 
 Creates two local Parquet files:
-- `big_footer.parquet`: > 2 MiB footer across 220 row groups and 64 columns with a dictionary-encoded filter column `k`.
+- `big_footer.parquet`: > 2 MiB footer across 220 row groups and 96 columns with a dictionary-encoded filter column `k`.
 - `mapped.parquet`: 3 row groups whose uncompressed column chunks exceed ALWAYS_READ (1 MiB) so `run_local` chooses `run_mapped`.
 
-Compares every query answer against DuckDB, and on Linux with `strace` reports the `pread64`, `fadvise64`, and `mmap` calls for each file
-and checks that large footers are read via contiguous `pread64` without `mmap` and that repeated warm runs issue zero `fadvise64` calls."""
+Compares every query answer against DuckDB, and on Linux with `strace` prints the `pread64`, `fadvise64`, and `mmap` calls for cold and
+warm runs and checks that large footers are read via contiguous `pread64` without `mmap`."""
 import os, re, shutil, struct, subprocess, sys, tempfile
 
 import duckdb
@@ -105,7 +105,7 @@ def run_query(sql, workers, trace_file=None):
     return p.returncode, rows, p.stderr, stats
 
 
-def check_sql(label, sql, target, workers, expect_no_mmap=False, expect_zero_fadv_warm=True):
+def check_sql(label, sql, target, workers, expect_no_mmap=False):
     global bad
     want = db.execute(sql).fetchall()
     want_rows = sorted(','.join('NULL' if x is None else str(x) for x in r) for r in want)
@@ -127,9 +127,6 @@ def check_sql(label, sql, target, workers, expect_no_mmap=False, expect_zero_fad
         if expect_no_mmap and (cm > 0 or wm > 0):
             bad += 1
             print(f'FAIL {label}: expected 0 mmap for large footer pread, got cold={cm} warm={wm}')
-        if expect_zero_fadv_warm and wf > 0:
-            bad += 1
-            print(f'FAIL {label}: expected 0 warm fadvise64 calls, got {wf}')
 
 
 try:
