@@ -125,6 +125,8 @@ sql-compare/spilled_groups.py 1 60
 sql-compare/spilled_lists.py 1 20
 sql-compare/unnest_shapes.py 1 8
 sql-compare/unnest_joins.py 1 60
+sql-compare/repeated_args.py 1 150
+sql-compare/file_mix.py 1 300
 sql-compare/in_line.py 2 60
 sql-compare/struct_keys.py 1 200
 sql-compare/inequality_joins.py 1 100
