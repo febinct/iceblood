@@ -490,7 +490,7 @@ priv struct Unfilled {
 }
 
 /// `l.kept` populated with the current database, schema, search path, and attached databases.
-priv fn Lake.kept_context(l: Lake) -> sql.Kept {
+priv fn kept_context_of(l: Lake) -> sql.Kept {
     let kept: sql.Kept = l.kept.clone()
     kept.database = l.database()
     kept.schema = std.text.join(l.here(), ".")
@@ -498,6 +498,8 @@ priv fn Lake.kept_context(l: Lake) -> sql.Kept {
     kept.databases = l.databases()
     kept
 }
+
+priv fn Lake.kept_context(l: Lake) -> sql.Kept { kept_context_of(l) }
 
 /// Whether `expand_statement` needs to walk `s` for session macros/variables/options/sequences or `values`.
 fn Lake.needs_expand(l: Lake, text: str, values: Vec<sql.Expr>) -> bool {
@@ -623,11 +625,35 @@ priv fn keep_value(j: Job, name: str, value: sql.Expr, mut lake: Lake, pool: obj
     // What takes only lists or structs that are written out, such as the files or columns of a reader, can then take it.
     if a.types[0] is .Nested(_) {
         let shape: Vec<tabular.Part> = a.shape(0)
+        let raw: [u8] = a.words(0).at(a.column(0).vals[0].to_u64())
         let list: bool = shape[0].form == .List && shape[1].form == .Value
         // The shape has VARCHAR for TIMETZ, which only the cast can restore.
-        if typ == exec.part_name(shape, 0) && (list || shape[0].form == .Struct && !tabular.is_tuple(shape, 0)) {
-            let values: Vec<sql.Expr> = written_parts(shape, a.words(0).at(a.column(0).vals[0].to_u64()))?
-            if values.len() > 0 && values.len() <= WRITTEN { whole = .Call { call: sql.Call { name: if list { "list_value" } else { "struct_pack" }, args: move values, at: 0 } } }
+        if typ == exec.part_name(shape, 0) {
+            if list || shape[0].form == .Struct && !tabular.is_tuple(shape, 0) {
+                let values: Vec<sql.Expr> = written_parts(shape, raw)?
+                if values.len() > 0 && values.len() <= WRITTEN { whole = .Call { call: sql.Call { name: if list { "list_value" } else { "struct_pack" }, args: move values, at: 0 } } }
+            } else if shape[0].form == .Map {
+                let values: Vec<sql.Expr> = written_parts(shape, raw)?
+                if values.len() > 0 && values.len() <= WRITTEN * 2 {
+                    let (keys, of): (Vec<sql.Expr>, Vec<sql.Expr>) = ([], [])
+                    for i in 0..values.len() { if i % 2 == 0 { keys.push(values[i].clone()) } else { of.push(values[i].clone()) } }
+                    whole = cast_to(own_call("map", [own_call("list_value", keys), own_call("list_value", of)]), typ)?
+                }
+            } else if shape[0].form == .List && shape[1].form == .Struct && !tabular.is_union(shape, 1) {
+                let entries: Vec<(u64, Option<Vec<u8>>)> = exec.nested_entries(shape, raw)
+                if entries.len() > 0 && entries.len() <= WRITTEN {
+                    let inner: Vec<tabular.Part> = exec.part_at(shape, 1)
+                    let elem_typ: str = exec.part_name(inner, 0)
+                    let items: Vec<sql.Expr> = []
+                    for (_, body) in entries {
+                        items.push(match body {
+                            .None => cast_to(.Null, elem_typ) catch { Error.Unsupported { .. } => sql.Expr.Null, e => fail e },
+                            .Some(b) => parts_expr(inner, b, elem_typ)?,
+                        })
+                    }
+                    whole = cast_to(own_call("list_value", items), typ)?
+                }
+            }
         }
     }
     lake.set_variable(name, whole)
