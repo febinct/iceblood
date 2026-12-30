@@ -1,0 +1,374 @@
+/// Wire-protocol schema description, SQL type strings, and metadata-only row count estimates.
+namespace engine
+
+/// Column schema, CAST-compatible SQL type names, and planner row estimate for `POST /v1/schema`.
+pub struct WireSchema {
+    pub names: Vec<str>,
+    pub types: Vec<exec.Type>,
+    pub said: Vec<str>,
+    pub shapes: Vec<Vec<tabular.Part>>,
+    /// Estimated result row count when known without reading data files and safe to expose to the caller.
+    pub estimated_rows: Option<u64>,
+}
+
+/// Describes a statement's result columns, SQL type strings, and metadata-only row estimate without running it.
+pub fn describe_wire(given: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool) -> WireSchema needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let text: str = given.clone()
+    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let known: Vec<exec.Ex> = constants_of(values, wanted)?
+    if s is .DoBlock { .. } {
+        check_statement(lake, s)?
+        return WireSchema { names: ["Success"], types: [.Bool], said: ["BOOLEAN"], shapes: [], estimated_rows: .None }
+    }
+    lake.forget_numbers()
+    let (resolved, own_text, _): (sql.Statement, str, bool) = resolve_statement(move s, text, Limits {}, false, mut lake, pool)?
+    s = move resolved
+    text = move own_text
+    check_statement(lake, s)?
+    check_write_access(lake, s)?
+    if s is .Stepped { steps, of } { s = without_steps(steps, of, text, known, mut lake, pool)? }
+    match s {
+        .Query { query } => {
+            let p: Prepared = prepare_query(query, text, known, mut lake, pool)?
+            let (names, types, shapes) = p.columns()
+            let said: Vec<str> = p.statement.said.clone()
+            let est: Option<u64> = estimate_wire_rows(p, lake, pool)
+            WireSchema { names: move names, types: move types, said: move said, shapes: move shapes, estimated_rows: est }
+        }
+        .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases | .ShowIndexes { .. } => {
+            let (names, types, shapes) = shape_shown(s)
+            WireSchema { names: move names, types: move types, said: [], shapes: move shapes, estimated_rows: .None }
+        }
+        .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } | .Truncate { .. } => {
+            WireSchema { names: ["Count"], types: [.Int], said: ["BIGINT"], shapes: [], estimated_rows: .None }
+        }
+        .Change { with, returning, of } => {
+            if returning.len() == 0 {
+                return WireSchema { names: ["Count"], types: [.Int], said: ["BIGINT"], shapes: [], estimated_rows: .None }
+            }
+            let j = Job { text: text.clone(), known: move known, limits: Limits {}, with: with.clone(), returning: returning.clone() }
+            let (p, first): (Prepared, u64) = prepare_change(j, of, mut lake, pool)?
+            let (names, types, shapes) = p.columns()
+            let n: u64 = p.statement.said.len()
+            let said: Vec<str> = if first <= n { p.statement.said[first..n].to_vec() } else { [] }
+            WireSchema { names: names[first..names.len()].to_vec(), types: types[first..types.len()].to_vec(), said: move said, shapes: move shapes, estimated_rows: .None }
+        }
+        .CreateTable { make } if make.query.len() > 0 => {
+            WireSchema { names: ["Count"], types: [.Int], said: ["BIGINT"], shapes: [], estimated_rows: .None }
+        }
+        .Maintain { task } => {
+            let (names, types) = upkeep_columns(task)?
+            WireSchema { names: move names, types: move types, said: [], shapes: [], estimated_rows: .None }
+        }
+        .Copy { copy } => {
+            let none: Lake = Lake.folder(".")
+            let p: Prepared = prepare(no_copy_answer(copy_plan(with_target(copy, text, known, mut lake, pool)?, text)?), mut none, pool)?
+            let (names, types, shapes) = p.columns()
+            WireSchema { names: move names, types: move types, said: p.statement.said.clone(), shapes: move shapes, estimated_rows: .None }
+        }
+        .Explain { .. } => {
+            WireSchema { names: ["explain_key", "explain_value"], types: [.Text, .Text], said: ["VARCHAR", "VARCHAR"], shapes: [], estimated_rows: .None }
+        }
+        _ => WireSchema { names: ["Success"], types: [.Bool], said: ["BOOLEAN"], shapes: [], estimated_rows: .None },
+    }
+}
+
+/// Runs `text` like [[execute]], recording `Statement.said` into `said_out` before opening a streaming [[exec.Flow]]
+/// so streaming queries with `Iceblood-Types: sql` emit the exact SQL types on all streams.
+pub fn execute_noting_said(
+    text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, limits: Limits,
+    flow: Option<view std.sync.Shared<exec.Flow>>, said_out: Option<view std.sync.Shared<std.sync.Mutex<Vec<str>>>>,
+) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Some(cell) = said_out else { return execute(text, values, mut lake, pool, limits, flow)? }
+    let .Some(_) = flow else {
+        let a: Answer = execute(text, values, mut lake, pool, limits, .None)?
+        std.sync.Shared.with_mutex<Vec<str>, ()>(cell, |mut s: Vec<str>| { s = a.said.clone() })
+        return a
+    }
+    let most: Limits = lake.limits(limits)
+    if most.trial > 0 && (most.time == 0 || most.time > most.trial) { most.time = most.trial }
+    let want_trace: bool = !pool.trace.is_on() && lake.follows && (!(lake.profiling.format is .Off | .NoOutput) || should_record_log(lake, "HTTP", .Debug))
+    // Fast path for plain queries that may stream via `run_flowing`: bind once, publish `said`, then run with `flow`.
+    if most.time == 0 && lake.turn is .None && !want_trace && !lists_sequences(text) && !lake.kept.sequences.any(|sq: sequence.Sequence| -> bool { sq.mark == 0 }) {
+        let parsed: Result<(sql.Statement, u64), sql.SyntaxError> = try sql.parse_statement(text)
+        if parsed is .Ok((stmt, wanted)) && stmt is .Query { .. } && !should_profile_stmt(lake, stmt) {
+            most.memory = pool.limit_memory(most.memory)
+            let got: Result<Answer, Error> = try {
+                lake.sources.next_statement()
+                lake.forget_names()
+                lake.forget_numbers()
+                lake.notices.clear()
+                lake.recall = .None
+                let known: Vec<exec.Ex> = constants_of(values, wanted)?
+                let (resolved, own_text, _): (sql.Statement, str, bool) = resolve_statement(move stmt, text, most, true, mut lake, pool)?
+                let .Query { query } = resolved else { fail .Unsupported { what: "resolved non-query" } }
+                check_statement(lake, .Query { query: query.clone() })?
+                let j = Job { text: own_text.clone(), known: known.clone(), limits: most.clone(), zone: lake.kept.zone.clone(), arrows: lake.kept.arrows, collation: lake.kept.collation.clone(), bucket_rows: lake.bucket_rows }
+                lake.recalls = most.alike
+                defer lake.recalls = false
+                let p: Prepared = prepare_query(query, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)?
+                std.sync.Shared.with_mutex<Vec<str>, ()>(cell, |mut s: Vec<str>| { s = p.statement.said.clone() })
+                if lake.numbers.len() > 0 {
+                    shown_there(j.run_asked(p, pool)?, lake)
+                } else {
+                    let_out(flow)
+                    ensure_join_cache(mut lake)
+                    let a: Answer = j.run_asked_cached(p, mut lake.join_cache, pool, flow)?
+                    shown_there(move a, lake)
+                }
+            }
+            match move got {
+                .Ok(a) => {
+                    if pool.finish() is .Some(what) {
+                        a.close()
+                        fail over_limit(what, most)
+                    }
+                    return move a
+                }
+                .Err(e) => { fail if pool.out_of_memory() is .Some(what) { over_limit(what, most) } else { e } }
+            }
+        }
+    }
+    let a: Answer = execute(text, values, mut lake, pool, limits, flow)?
+    std.sync.Shared.with_mutex<Vec<str>, ()>(cell, |mut s: Vec<str>| { s = a.said.clone() })
+    a
+}
+
+// ---------------------------------------------------------------------------
+// Metadata-only planner row estimation
+// ---------------------------------------------------------------------------
+
+/// Estimates the output row count of `p` from metadata already loaded by planning, without reading data files.
+/// Returns `.None` when any referenced table is behind a secure view or has unknown row count.
+priv fn estimate_wire_rows(p: Prepared, _lake: Lake, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, objstore.Host } {
+    if has_secure_barrier(p) { return .None }
+    let s: view Statement = p.statement
+    let table_rows: Vec<Option<u64>> = [known_table_rows(t, pool) for t in p.tables]
+    let est = WireEstimator {
+        tables: p.tables.clone(),
+        shared: s.shared.clone(),
+        table_rows: move table_rows,
+        known: Map.new(),
+        guesses: Map.new(),
+    }
+    let (rows, _) = est.plan_rows(s.plan)?
+    if std.f64.is_nan(rows) || std.f64.is_infinite(rows) || rows < 0.0 || rows >= 18446744073709551615.0 { return .None }
+    .Some(rows.round().to_u64())
+}
+
+/// Whether `p` reads through any `CREATE SECURE VIEW` barrier.
+priv fn has_secure_barrier(p: Prepared) -> bool {
+    if p.tables.any(|t: TableInfo| -> bool { t.view.any(|v: ViewInfo| -> bool { v.secure }) }) { return true }
+    let s: view Statement = p.statement
+    if plan_has_secure(s.plan) { return true }
+    for q in s.shared { if plan_has_secure(q) { return true } }
+    for q in s.params { if plan_has_secure(q.plan) { return true } }
+    false
+}
+
+priv fn plan_has_secure(p: Plan) -> bool {
+    if p is .Secure { .. } { return true }
+    for child in p.inputs() { if plan_has_secure(child) { return true } }
+    false
+}
+
+/// Row count of `t` known from metadata without reading data files, or `.None` if unknown.
+priv fn known_table_rows(t: TableInfo, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, objstore.Host } {
+    if t.held.len() > 0 || t.lent is .Some(_) { return .Some(t.rows_here()) }
+    if t.only is .Some(fs) { return counted_entries_rows(fs) }
+    if t.files.len() > 0 { return counted_entries_rows(t.files) }
+    if t.source is .Some(_) || t.view.len() > 0 { return .None }
+    let .Some(snap) = t.table.snapshot else {
+        // Empty Iceberg table with no snapshot yet.
+        return if t.table.external is .None { .Some(0) } else { .None }
+    }
+    if snap.rows is .Some(n) && n >= 0 { return .Some(n.to_u64()) }
+    // Snapshot summary omitted `total-records`: fall back to the Iceberg manifest list (metadata only, no data files).
+    if snap.list.len() > 0 && (try scan.check_named(t.table, snap.list)).is_ok() {
+        let got: Result<Vec<Vec<u8>>, objstore.StoreError> = try pool.read_frozen([snap.list.clone()])
+        if got is .Ok(bodies) && bodies.len() == 1 {
+            if (try manifests_in(snap.list, bodies[0])) is .Ok(ms) { return listed_rows(ms) }
+        }
+    }
+    .None
+}
+
+/// Sum of row counts for already-counted data entries; `.None` if any data entry's row count is unknown.
+priv fn counted_entries_rows(entries: [tabular.Entry]) -> Option<u64> {
+    let total: u64 = 0
+    for e in entries {
+        if e.content != .Data { continue }
+        if !e.counted { return .None }
+        total = std.u64.saturating_add(total, e.rows)
+    }
+    .Some(total)
+}
+
+priv struct WireEstimator {
+    priv tables: Vec<TableInfo>,
+    priv shared: Vec<Plan>,
+    priv table_rows: Vec<Option<u64>>,
+    priv known: Map<u64, tabular.ColumnStats>,
+    priv guesses: Map<u64, Option<(f64, f64)>>,
+}
+
+priv fn WireEstimator.plan_rows(mut e: WireEstimator, p: Plan) -> Option<(f64, f64)> {
+    match p {
+        .One => .Some((1.0, 1.0)),
+        .Rows { ids, rows } => {
+            let n: f64 = rows.len().to_f64()
+            for id in ids { e.known.insert(id, tabular.ColumnStats { distinct: std.num.max(n, 1.0), bounded: false, lo: 0, hi: 0 }) }
+            .Some((n, n))
+        }
+        .Held { table, ids, .. } => {
+            let n: f64 = e.tables[table].rows_here().to_f64()
+            for id in ids { e.known.insert(id, tabular.ColumnStats { distinct: std.num.max(n, 1.0), bounded: false, lo: 0, hi: 0 }) }
+            .Some((n, n))
+        }
+        .Scan { table, ids, fields, filter, extra } => {
+            let raw_u64: u64 = e.table_rows[table]?
+            let raw: f64 = raw_u64.to_f64()
+            let t: tabular.Table = e.tables[table].table.clone()
+            for i in 0..ids.len() {
+                let f: u64 = fields[i]
+                if f != PLACE && f < t.fields.len() { e.note_field(ids[i], t, t.fields[f], raw) }
+            }
+            for (id, f) in extra {
+                if f != PLACE && f < t.fields.len() { e.note_field(id, t, t.fields[f], raw) }
+            }
+            if raw == 0.0 { return .Some((0.0, 0.0)) }
+            if filter.len() == 0 { return .Some((raw, raw)) }
+            let n: f64 = raw
+            let zero: bool = false
+            for cond in filter {
+                if cond.op == .Null || (cond.op == .Const && cond.is_false()) { zero = true }
+                n = n * share_by_shape(cond, e.known)
+            }
+            .Some((if zero { 0.0 } else { std.num.max(n, 1.0) }, raw))
+        }
+        .Filter { input, all } => {
+            let (n, raw) = e.plan_rows(input)?
+            if n == 0.0 { return .Some((0.0, raw)) }
+            let zero: bool = false
+            for cond in all {
+                if cond.op == .Null || (cond.op == .Const && cond.is_false()) { zero = true }
+                n = n * share_by_shape(cond, e.known)
+            }
+            .Some((if zero { 0.0 } else { std.num.max(n, 1.0) }, raw))
+        }
+        .Project { input, items } => {
+            let (n, raw) = e.plan_rows(input)?
+            for (id, ex) in items { e.note_expr(id, ex, std.num.max(n, 1.0)) }
+            .Some((n, raw))
+        }
+        .Aggregate { input, agg } => {
+            let (n, _) = e.plan_rows(input)?
+            if agg.keys.len() == 0 {
+                let sets: f64 = if agg.sets.len() > 0 { agg.sets.len().to_f64() } else { 1.0 }
+                return .Some((sets, sets))
+            }
+            if n == 0.0 { return .Some((0.0, 0.0)) }
+            let groups: f64 = 1.0
+            for (id, ex) in agg.keys {
+                e.note_expr(id, ex, n)
+                if e.known.lookup(id) is .Some(c) { groups = groups * std.num.max(c.distinct, 1.0) }
+            }
+            let out: f64 = std.num.min(groups, n)
+            .Some((out, out))
+        }
+        .Cut { input, .. } => e.plan_rows(input),
+        .Sort { input, limit, offset, .. } => {
+            let (n, raw) = e.plan_rows(input)?
+            let kept: f64 = std.num.max(n - offset.to_f64(), 0.0)
+            if limit is .Some(k) { kept = std.num.min(kept, k.to_f64()) }
+            .Some((kept, raw))
+        }
+        .Window { input, .. } => e.plan_rows(input),
+        .Match { input, spec } => {
+            let (n, raw) = e.plan_rows(input)?
+            if n == 0.0 { return .Some((0.0, 0.0)) }
+            if spec.one && !spec.each { .Some((std.num.max(n * MATCHED, 1.0), std.num.max(raw * MATCHED, 1.0))) } else { .Some((n, raw)) }
+        }
+        .Unnest { input, .. } => {
+            let (n, raw) = e.plan_rows(input)?
+            .Some((n * 4.0, raw * 4.0))
+        }
+        .Set { kind, left, right, ids, left_ids, .. } => {
+            let (a, _) = e.plan_rows(left)?
+            let (b, _) = e.plan_rows(right)?
+            let n: f64 = match kind {
+                .UnionAll => a + b,
+                .Intersect | .IntersectAll => std.num.min(a, b),
+                _ => a,
+            }
+            for i in 0..ids.len() { e.note_expr(ids[i], exec.Ex.col(left_ids[i], .Int), std.num.max(n, 1.0)) }
+            .Some((n, n))
+        }
+        .Shared { query, ids, from } => {
+            let res: Option<(f64, f64)> = if e.guesses.lookup(query) is .Some(was) {
+                was
+            } else {
+                // Guard against cycles and avoid repeated walks over shared DAGs.
+                e.guesses.insert(query, .None)
+                let computed: Option<(f64, f64)> = if query < e.shared.len() {
+                    let sub: Plan = e.shared[query].clone()
+                    e.plan_rows(sub)
+                } else { .None }
+                e.guesses.insert(query, computed)
+                computed
+            }
+            let (n, raw) = res?
+            for i in 0..ids.len() { if e.known.contains(from[i]) { e.note_expr(ids[i], exec.Ex.col(from[i], .Int), std.num.max(n, 1.0)) } }
+            .Some((n, raw))
+        }
+        .Recurse { base, .. } => {
+            let (n, _) = e.plan_rows(base)?
+            .Some((n * 10.0, n * 10.0))
+        }
+        .Join { left, right, join } => {
+            let (a, _) = e.plan_rows(left)?
+            let (b, _) = e.plan_rows(right)?
+            if join.kind == .Inner && (a == 0.0 || b == 0.0) { return .Some((0.0, 0.0)) }
+            let n: f64 = std.num.max(a, b)
+            .Some((n, n))
+        }
+        .Region { inner } => {
+            let most: f64 = 0.0
+            let share: f64 = 1.0
+            for q in inner.parts {
+                let (n, raw) = e.plan_rows(q)?
+                if n == 0.0 { return .Some((0.0, 0.0)) }
+                most = std.num.max(most, raw)
+                if raw > 0.0 { share = share * (n / raw) }
+            }
+            for h in inner.hung {
+                let (n, raw) = e.plan_rows(h.plan)?
+                if h.join.kind == .Semi {
+                    if n == 0.0 { return .Some((0.0, 0.0)) }
+                    if raw > 0.0 { share = share * std.num.min(n / raw, 0.5) }
+                }
+                if h.join.kind == .Anti && n > 0.0 { share = share * 0.5 }
+            }
+            if most == 0.0 { .Some((0.0, 0.0)) } else { .Some((std.num.max(most * share, 1.0), most)) }
+        }
+        .Secure { .. } | .Stored { .. } => .None,
+    }
+}
+
+priv fn WireEstimator.note_field(mut e: WireEstimator, id: u64, t: tabular.Table, f: tabular.Field, raw: f64) {
+    let ndv: Option<u64> = t.distinct_of(f.id)
+    let distinct: f64 = if ndv is .Some(n) { std.num.min(std.num.max(n.to_f64(), 1.0), std.num.max(raw, 1.0)) } else { std.num.max(raw, 1.0) }
+    e.known.insert(id, tabular.ColumnStats { distinct: distinct, bounded: false, lo: 0, hi: 0, counted: ndv is .Some(_), assumed: ndv is .None })
+}
+
+priv fn WireEstimator.note_expr(mut e: WireEstimator, id: u64, ex: exec.Ex, rows: f64) {
+    let c = tabular.ColumnStats { distinct: rows, bounded: false, lo: 0, hi: 0, assumed: true }
+    if ex.op == .Col {
+        if e.known.lookup(ex.v.to_u64()) is .Some(old) {
+            c = old
+            c.distinct = std.num.min(c.distinct, rows)
+        }
+    }
+    if ex.op is .Call(.Year) { c.distinct = std.num.min(10.0, rows) }
+    e.known.insert(id, c)
+}
