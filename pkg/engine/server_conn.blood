@@ -1,0 +1,192 @@
+/// Live client pool for attached iceblood servers.
+/// Each connected mount owns a `std.hot` slot holding its [[client.Client]] and [[client.ServerInfo]] so copies of [[Lake]] never duplicate sockets or pollers.
+namespace engine
+
+/// Connected client and its cached `/v1/server` capabilities.
+priv struct LiveServer {
+    priv conn: client.Client,
+    priv info: client.ServerInfo,
+}
+
+/// Linear container stored in `std.hot` (0 or 1 live connection).
+priv struct ServerSlot {
+    priv live: Vec<LiveServer>,
+}
+
+/// Closes a [[LiveServer]] cleanly, consuming its linear [[client.Client]].
+priv fn drop_live_server(move ls: LiveServer) needs { std.sys.Net, std.sys.Poll } {
+    let LiveServer { conn, .. } = move ls
+    conn.close()
+}
+
+/// Closes and retires a `std.hot` server slot if it is still live. Idempotent across copies of `Lake`.
+priv fn close_server_slot(slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if slot == 0 { return }
+    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
+    if move (std.hot.try_box_lease<ServerSlot>(slot, key)) is .Claimed { value: held } {
+        let (lease, box_val) = move held
+        let ServerSlot { live } = move box_val
+        live.drain_with(drop_live_server)
+        std.hot.box_retire(move lease)
+    }
+}
+
+/// Closes all server connections that were detached or replaced since the last network operation.
+pub fn Lake.reap_servers(mut l: Lake) needs { std.sys.Net, std.sys.Poll } {
+    if l.retired_servers.len() == 0 { return }
+    let gone: Vec<u64> = std.mem.take(mut l.retired_servers)
+    for slot in gone { close_server_slot(slot) }
+}
+
+/// Closes every live and retired server connection owned by `l`. Called on session exit ([[Lake.leave]]).
+pub fn Lake.close_servers(mut l: Lake) needs { std.sys.Net, std.sys.Poll } {
+    l.reap_servers()
+    for i in 0..l.mounts.len() {
+        let old_slot: u64 = if l.mounts[i].target is .Server(sm) { sm.slot } else { 0 }
+        if old_slot == 0 { continue }
+        close_server_slot(old_slot)
+        if l.mounts[i].target is .Server(sm) {
+            l.mounts[i].target = .Server(ServerMount { config: sm.config.clone(), allow_http: sm.allow_http, slot: 0 })
+        }
+    }
+}
+
+/// Leases the live client for mount `k`, connecting and checking `/v1/server` on first use.
+/// Always restore with [[restore_server_lease]] or discard with [[drop_server_lease]].
+priv fn lease_server(mut lake: Lake, k: u64, pool: objstore.Pool) -> (std.hot.BoxLease<ServerSlot>, LiveServer) needs { objstore.Host } fails { Error } {
+    lake.reap_servers()
+    let .Server(sm) = lake.mounts[k].target else { fail said("${lake.mounts[k].name} is not an attached iceblood server") }
+    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
+    if sm.slot != 0 {
+        match move (std.hot.try_box_lease<ServerSlot>(sm.slot, key)) {
+            .Claimed { value: held } => {
+                let (lease, box_val) = move held
+                let ServerSlot { live } = move box_val
+                if live.try_pop() is .Some(ls) {
+                    live.drain_with(drop_live_server)
+                    return (move lease, move ls)
+                }
+                live.drain_with(drop_live_server)
+                // Slot existed but had no live connection; retire and reconnect cleanly.
+                std.hot.box_retire(move lease)
+            }
+            .Busy => fail said("attached server ${lake.mounts[k].name} is busy with another request")
+            .Invalid => {}
+        }
+    }
+    let (conn, info): (client.Client, client.ServerInfo) = client.Client.connect_interruptible(sm.config, || pool.stopped()) catch { e => fail client_error(e, lake.mounts[k].name, "") }
+    let slot_val = ServerSlot { live: Vec.new_linear<LiveServer>() }
+    let handle: u64 = match std.hot.try_box_new_shared<ServerSlot>(move slot_val) {
+        .Ok(h) => h
+        .Err(back) => {
+            let ServerSlot { live } = move back
+            live.drain_with(drop_live_server)
+            conn.close()
+            fail said("too many open attached server connections")
+        }
+    }
+    lake.mounts[k].target = .Server(ServerMount { config: sm.config.clone(), allow_http: sm.allow_http, slot: handle })
+    match move (std.hot.try_box_lease<ServerSlot>(handle, key)) {
+        .Claimed { value: held } => {
+            let (lease, empty_box) = move held
+            let ServerSlot { live } = move empty_box
+            live.drain_with(drop_live_server)
+            (move lease, LiveServer { conn: move conn, info: move info })
+        }
+        .Busy => {
+            conn.close()
+            fail said("can't lease newly created server connection")
+        }
+        .Invalid => {
+            conn.close()
+            fail said("can't lease newly created server connection")
+        }
+    }
+}
+
+/// Returns `ls` to its `std.hot` slot for reuse by subsequent statements.
+priv fn restore_server_lease(move lease: std.hot.BoxLease<ServerSlot>, move ls: LiveServer) {
+    let live: Vec<LiveServer> = Vec.new_linear<LiveServer>()
+    live.push_linear(move ls)
+    std.hot.box_restore(move lease, ServerSlot { live: move live })
+}
+
+/// Leases an already-connected server by its `std.hot` handle (used during `COMMIT`/`ROLLBACK` or `Lake.leave`).
+priv fn lease_server_slot(slot: u64) -> Option<(std.hot.BoxLease<ServerSlot>, LiveServer)> needs { std.sys.Net, std.sys.Poll } {
+    if slot == 0 { return .None }
+    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
+    if move (std.hot.try_box_lease<ServerSlot>(slot, key)) is .Claimed { value: held } {
+        let (lease, box_val) = move held
+        let ServerSlot { live } = move box_val
+        if live.try_pop() is .Some(ls) {
+            live.drain_with(drop_live_server)
+            return .Some((move lease, move ls))
+        }
+        std.hot.box_restore(move lease, ServerSlot { live: move live })
+    }
+    .None
+}
+
+/// Translates a `client.Error` from a transaction commit/rollback into an `engine.Error`,
+/// preserving `08007` (unknown commit outcome) as [[ledger.LedgerError.Unsure]].
+priv fn commit_client_error(e: client.Error, server_name: str) -> Error {
+    if e.sqlstate == "08007" { return .Ledger { error: .Unsure { name: [server_name.clone()] } } }
+    client_error(e, server_name, "")
+}
+
+/// Translates a `client.Error` from server `name` into an `engine.Error` without leaking tokens.
+/// If `line > 0` and `orig_text` is non-empty, maps `(line, column)` back through `edits`.
+priv fn client_error(e: client.Error, server_name: str, orig_text: str, rewritten: str = "", edits: Vec<TextEdit> = []) -> Error {
+    if e.kind == .Cancelled || e.sqlstate == "57014" { return .Scan { error: .Cancelled } }
+    if e.sqlstate == "08007" {
+        if e.message.starts_with("outcome unknown") { return .Ledger { error: .Unsure { name: [server_name.clone()] } } }
+        return .Disk { what: e.message.clone() }
+    }
+    if e.sqlstate == "40001" { return .Ledger { error: .Conflict { name: [server_name.clone()] } } }
+    if e.sqlstate == "54000" { return .ResultTooLarge }
+    if e.sqlstate == "53200" { return .Memory { what: e.message.clone() } }
+    if e.sqlstate == "22003" { return .Overflow { what: e.message.clone() } }
+    if e.sqlstate == "22000" || e.kind == .Data { return .Value { what: e.message.clone() } }
+    if e.sqlstate == "0A000" || e.kind == .Unsupported { return .Unsupported { what: e.message.clone() } }
+    if e.sqlstate == "25006" { return .ReadOnly }
+    if e.kind == .Unauthenticated || e.kind == .Unauthorized || e.sqlstate == "28000" || e.sqlstate == "42501" {
+        return .Forbidden { what: e.message.clone() }
+    }
+    if e.sqlstate == "42P01" {
+        let missing: Vec<str> = extract_missing_table(e.message, server_name)
+        return .Catalog { error: .NoTable { name: move missing } }
+    }
+    if e.sqlstate == "3F000" {
+        return .Catalog { error: .NoSpace { name: [server_name.clone()] } }
+    }
+    if e.kind == .State && e.sqlstate.len() > 0 {
+        return .Raised { code: e.sqlstate.clone(), what: e.message.clone() }
+    }
+    let clean: str = strip_error_position(e.message, e.line, e.column)
+    if e.line > 0 {
+        let (ml, mc): (u64, u64) = if orig_text.len() > 0 && rewritten.len() > 0 {
+            map_server_position(orig_text, rewritten, edits, e.line, e.column)
+        } else { (e.line, e.column) }
+        return .Query { line: ml, column: mc, what: move clean }
+    }
+    .Query { line: 0, column: 0, what: move clean }
+}
+
+/// Removes the trailing ` (line L, column C)` suffix appended by `client.read_error` so mapped positions aren't shown twice.
+priv fn strip_error_position(msg: str, line: u64, col: u64) -> str {
+    if line == 0 { return msg.clone() }
+    let suffix: str = " (line $line, column $col)"
+    if msg.ends_with(suffix) { msg[0..msg.len() - suffix.len()].clone() } else { msg.clone() }
+}
+
+/// Extracts the missing table path from a server's `there is no table ...` message, prefixed with `server_name`.
+priv fn extract_missing_table(msg: str, server_name: str) -> Vec<str> {
+    let prefix: str = "there is no table "
+    if msg.starts_with(prefix) {
+        let rest: str = msg[prefix.len()..msg.len()].clone()
+        let out: Vec<str> = [server_name.clone()]
+        for p in rest.split(".") { if p.len() > 0 { out.push(p.clone()) } }
+        return out
+    }
+    [server_name.clone(), msg.clone()]
+}

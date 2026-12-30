@@ -116,6 +116,7 @@ priv fn execute_in_time(text: str, values: Vec<Value>, mut lake: Lake, pool: obj
 }
 
 priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, most: Limits, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    lake.reap_servers()
     lake.sources.next_statement()
     lake.forget_names()
     lake.forget_numbers()
@@ -174,7 +175,7 @@ priv fn run_filled(move s: sql.Statement, wanted: u64, text: str, values: Vec<Va
     if lists_sequences(text) { lake.learn_all(pool)? }
     let known: Vec<exec.Ex> = constants_of(values, wanted)?
     let (resolved, own_text, indirect): (sql.Statement, str, bool) = resolve_statement(move s, text, most, true, mut lake, pool)?
-    run_resolved_statement(resolved, own_text, known, indirect, mut lake, pool, most, flow)?
+    run_resolved_statement(resolved, own_text, known, indirect, mut lake, pool, most, flow, values)?
 }
 
 /// Whether a statement may list the sequences that there are.
@@ -189,10 +190,10 @@ priv fn shown_there(move a: Answer, lake: Lake) -> Answer {
     a
 }
 
-priv fn run_parsed(s: sql.Statement, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn run_parsed(s: sql.Statement, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits, flow: Option<view std.sync.Shared<exec.Flow>> = .None, values: Vec<Value> = []) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if s is .Execute { call, .. } {
         let (of, own) = lake.executing(call, text, limits, pool)?
-        return run_parsed(of, own, known, mut lake, pool, limits, flow)?
+        return run_parsed(of, own, known, mut lake, pool, limits, flow, values)?
     }
     check_statement(lake, s)?
     let j = Job { text: text.clone(), known: known.clone(), limits: limits.clone(), zone: lake.kept.zone.clone(), arrows: lake.kept.arrows, collation: lake.kept.collation.clone(), bucket_rows: lake.bucket_rows }
@@ -202,6 +203,16 @@ priv fn run_parsed(s: sql.Statement, text: str, known: Vec<exec.Ex>, mut lake: L
         return nothing(j, pool)?
     }
     lake.rejects.now.clear()
+    if has_servers(lake) {
+        let plan: RoutePlan = route_detailed(lake, text, false)?
+        if plan.route is .Remote { writes, .. } {
+            if lake.turn is .None { return run_remote_statement(j, s, values, plan, mut lake, pool)? }
+            return run_remote_statement(j, s, values, plan, mut lake, pool) catch { e => {
+                if !(lake.turn is .Some(t) && t.reads && writes) { lake.break_turn() }
+                fail e
+            } }
+        }
+    }
     if lake.turn is .None { return run_spelled(j, s, mut lake, pool, flow)? }
     // Without the statement that is refused here, COMMIT would make a part of the changes. An index is none.
     let index: bool = s is .CreateIndex { .. } | .DropIndex { .. } | .Reindex { .. }
@@ -428,6 +439,14 @@ pub fn columns_of(given: str, values: Vec<Value>, mut lake: Lake, pool: objstore
     text = move own_text
     check_statement(lake, s)?
     check_write_access(lake, s)?
+    if has_servers(lake) {
+        let plan: RoutePlan = route_detailed(lake, text, false)?
+        if plan.route is .Remote { sql: sent_sql, writes, .. } && plan.server_idx is .Some(k) {
+            check_remote_access(lake, s, plan, writes)?
+            let (names, types, _, shapes) = server_schema_columns(mut lake, k, sent_sql, text, plan.edits, values, pool)?
+            return (move names, move types, move shapes)
+        }
+    }
     if s is .Stepped { steps, of } { s = without_steps(steps, of, text, known, mut lake, pool)? }
     match s {
         .Query { query } => prepare_query(query, text, known, mut lake, pool)?.columns(),
