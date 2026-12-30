@@ -218,7 +218,7 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 | `--transaction-timeout SECONDS` | `3600` | Maximum duration of a transaction, at most 86400 |
 | `--total-memory MB` | `80% RAM - cache` | Memory that running queries divide, beside the cache |
 | `--memory MB` | off | Fixed memory for each query instead |
-| `--engine-memory MB` | Physical memory | Private memory of each engine process, enforced with `RLIMIT_DATA` (Linux only), which counts reserved address space, not resident memory: set it well above `--memory`. Minimum 1000; `0` disables the limit |
+| `--engine-memory MB` | 3 times physical memory, and `--total-memory` | Private memory of each engine process, enforced with `RLIMIT_DATA` (Linux only), which counts reserved address space, not resident memory: set it well above `--memory`. Minimum 1000; `0` disables the limit |
 | `--cache-memory MB` | `25% RAM` | Total object-store block cache budget across all engine processes |
 | `--disk-cache DIR` | off | Persistent local disk cache directory shared across engines and restarts |
 | `--disk-cache-size MB` | `10000` | Maximum disk cache size |
