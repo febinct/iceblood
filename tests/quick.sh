@@ -125,6 +125,8 @@ sql-compare/struct_keys.py 1 200
 sql-compare/inequality_joins.py 1 100
 sql-compare/few_spans.py 1 60
 sql-compare/cte_tags.py 1 200
+sql-compare/rare_tops.py 1 12 600000
+sql-compare/shared_unnests.py 2 20 200000
 sql-compare/text_extremes.py 1 100
 sql-compare/ranked_texts.py 1 40
 sql-compare/by_several.py 1 60
