@@ -1,0 +1,129 @@
+/// filesystem_metadata uses a private Connection both for the migration
+/// at load and for version reads. Keep its public binder, but perform both
+/// operations on the host and read the same history as duck_schema_version.
+namespace engine
+
+priv const FS_METADATA_VERSION: u64 = 1
+
+priv fn filesystem_metadata_inspection(fs: Vec<extension.Function>, name: str) -> bool {
+    if !same_name(name, "fs_metadata_schema_version") { return false }
+    let found = false
+    for f in fs {
+        if !same_name(f.name, name) || !f.sql_function() || !f.is_table() { continue }
+        if found || f.extension_name != "filesystem_metadata" || f.aggregate || !f.dynamic() ||
+            f.flags & (extension.VARIADIC | extension.TABLE_INPUT_MASK) != 0 || f.positional != 0 ||
+            f.args != [4u64] || f.names != ["catalog_name"] || f.optional != 1 || !f.is_option(0) { return false }
+        found = true
+    }
+    found
+}
+
+priv fn check_filesystem_metadata_result(schema: extension.TableSchema, at: u64) fails { exec.Error } {
+    if schema.fields != [
+        extension.Field { name: "catalog_name", kind: 4 }, extension.Field { name: "schema_name", kind: 4 },
+        extension.Field { name: "table_name", kind: 4 }, extension.Field { name: "current_version", kind: 2 },
+        extension.Field { name: "target_version", kind: 2 }, extension.Field { name: "up_to_date", kind: 1 },
+    ] { fail at_error(at, "unsupported fs_metadata_schema_version result schema") }
+}
+
+priv fn filesystem_metadata_database(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, known: Vec<exec.Ex>, lake: Lake)
+    -> str needs { objstore.Host } fails { exec.Error }
+{
+    if !duck_schema_inspection(lake.extensions, "duck_schema_version") {
+        fail at_error(at, "Extension 'duck_schema' is required for schema management")
+    }
+    if args.len() > 0 || named.len() > 1 || named.len() == 1 && !same_name(named[0].0, "catalog_name") {
+        fail at_error(at, "fs_metadata_schema_version accepts only the named argument catalog_name")
+    }
+    if named.len() == 0 { return lake.database() }
+    let b = new_binder([], known, lake.now())
+    let .Some(db) = version_argument(mut b, "catalog_name", named[0].1, at, true)? else { return lake.database() }
+    only_like(lake.databases(), db) ?? fail at_error(at, "Catalog '$db' does not exist")
+}
+
+priv fn filesystem_metadata_history(db: str, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let req = SchemaVersionRequest { database: db.clone(), schema: .Some("_fs_metadata"), table: .Some("dir_metadata") }
+    let history = duck_schema_history(req, mut lake, pool, mut out)?
+    let path: Vec<str> = [db.clone(), "_duck_schema", "table_versions"]
+    for t in out {
+        if t.path != path { continue }
+        if t.source is .Some(_) || t.storage is .Some(_) || t.view.len() + t.instead.len() + t.held.len() > 0 || t.lent is .Some(_) {
+            fail said("fs_metadata_schema_version requires a physical version history table")
+        }
+    }
+    move history
+}
+
+priv fn filesystem_metadata_query(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, text: str, known: Vec<exec.Ex>,
+    mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let db = filesystem_metadata_database(args, named, at, known, lake) catch { e => fail located(text, e) }
+    let history = filesystem_metadata_history(db, mut lake, pool, mut out)?
+    let target = sql.Expr.Cast { arg: number_of(FS_METADATA_VERSION), to: sql.TypeName { name: "bigint", params: [] } }
+    let current = column_at(["current_version"])
+    let items: Vec<sql.SelectItem> = [
+        named_item(column_at(["target_catalog"]), "catalog_name"),
+        named_item(column_at(["target_schema"]), "schema_name"),
+        named_item(column_at(["target_table"]), "table_name"),
+        named_item(current, "current_version"), named_item(target, "target_version"),
+        named_item(.Binary { op: .Eq, left: move current, right: move target }, "up_to_date"),
+    ]
+    sql.select_from(move items, [.Derived { query: move history, alias: "history", columns: [] }], [])
+}
+
+/// Only session-owned databases can roll back creation of both schemas
+/// and both tables together. Persistent catalogs supply their own history.
+/// A later ATTACH or USE never triggers a migration on a read.
+pub fn initialize_filesystem_metadata(fs: Vec<extension.Function>, key: u64, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if !filesystem_metadata_inspection(fs, "fs_metadata_schema_version") || !duck_schema_inspection(fs, "duck_schema_version") { return }
+    let (lake, limits, _) = nested_snapshot(key)?
+    let db = lake.database()
+    if nested_session_read_only(lake) || lake.reads_only(db) || !lake.open { return }
+    let existing = false
+    if lake.has_tables() {
+        let path: Vec<str> = [db.clone(), "_duck_schema", "table_versions"]
+        if !session_database_table(lake, path) { return }
+        let tables: Vec<TableInfo> = []
+        let history = filesystem_metadata_history(db, mut lake, pool, mut tables)?
+        if tables.any(|t: TableInfo| -> bool { t.table.triggers.len() > 0 }) { fail said("cannot migrate a version history with triggers") }
+        existing = tables.len() > 0
+        let s = bind(history, tables, []) catch { e => fail located("", e) }
+        let p = Prepared { statement: optimize(s, limits.scan), tables: move tables }
+        let a = p.run_within(pool, limits.scan, limits.memory, limits.dir)?
+        defer a.close()
+        if a.rows() != 1 || a.names.len() != 8 || a.is_null(0, 3) { fail said("invalid duck_schema version row") }
+        let current = a.column(3).vals[0]
+        if current == FS_METADATA_VERSION.to_i64() { return }
+        if current > FS_METADATA_VERSION.to_i64() { fail said("Catalog '$db' has a newer metadata schema version $current") }
+    }
+    let result = nested_query(filesystem_metadata_migration(db, existing), move lake, pool, limits)?
+    result.close()
+}
+
+/// The v1 cache schema and duck_schema's version record are a single
+/// registration batch. Stored SQL is data, never executed from history.
+priv fn filesystem_metadata_migration(db: str, existing: bool) -> str {
+    let catalog_name = quoted_name(db)
+    let history = "$catalog_name._duck_schema.table_versions"
+    let stats = "struct(size_bytes ubigint, file_count ubigint, mtime_sec bigint, mtime_nsec bigint, created_at_sec bigint, oldest_file_mtime_sec bigint, latest_file_mtime_sec bigint, size_p50 ubigint, size_p75 ubigint, size_p90 ubigint, size_p99 ubigint, size_p100 ubigint)"
+    let listing = "struct(subdir_names varchar, created_at_ns bigint, modified_at_ns bigint, file_size_bytes ubigint, file_count ubigint, file_created_at_ns bigint, file_modified_at_ns bigint, oldest_file_modified_at_ns bigint, latest_file_modified_at_ns bigint, size_sketch blob)"
+    let cache = "create table $catalog_name._fs_metadata.dir_metadata (path varchar primary key, stats $stats not null, listing $listing, recursive_size_sketch blob, scan_id bigint not null)"
+    let schema = "create schema if not exists $catalog_name._fs_metadata"
+    let forward = sql_text("$schema; $cache")
+    let rollback = sql_text("drop table if exists $catalog_name._fs_metadata.dir_metadata")
+    let statements: Vec<str> = [
+        "create schema if not exists $catalog_name._duck_schema",
+        "create table if not exists $history (target_schema varchar not null, target_table varchar not null, version bigint not null, roll_forward_sql varchar not null, rollback_sql varchar not null, roll_forward_source varchar, rollback_source varchar, table_definition varchar, status varchar not null, description varchar, applied_at timestamp not null, rolled_back_at timestamp, primary key (target_schema, target_table, version))",
+        move schema, cache.clone(),
+    ]
+    if existing {
+        statements.push("delete from $history where target_schema = '_fs_metadata' and target_table = 'dir_metadata' and version > 0")
+    }
+    statements.push("insert into $history (target_schema, target_table, version, roll_forward_sql, rollback_sql, table_definition, status, description, applied_at) values ('_fs_metadata', 'dir_metadata', $FS_METADATA_VERSION, $forward, $rollback, ${sql_text(cache)}, 'APPLIED', 'create _fs_metadata.dir_metadata table', current_timestamp)")
+    std.text.join(statements, "; ")
+}
