@@ -1,0 +1,623 @@
+/// `GROUP BY text_or_binary_key [, constants...] ORDER BY count(*) DESC LIMIT n` via hash-bucket counts.
+///
+/// A group cannot have more rows than its hash bucket. So:
+/// 1. Check shape (exactly one non-constant text/binary key without collation, unfiltered non-distinct
+///    `count(*)` or `count(col)` descending, no grouping sets or volatile expressions, local or cached input,
+///    and safe expressions on omitted rows), then take a small spread sample to verify skew, distinctness,
+///    and text length.
+/// 2. Pass 1 (`exec.Finish.CountBuckets`): hash every row's key in place and count rows per `2^bits` hash bucket
+///    in fixed arrays (no text copied, no hash table built). NULL maps to a fixed bucket of its own hash.
+/// 3. Pass 2 (`exec.Op.InBuckets`): pick the `K` fullest buckets and run the ordinary aggregation over only the
+///    rows whose key hashes into one of them (testing the bucket bitset before copying or looking up any text,
+///    and passing the computed hash on to the string table).
+/// 4. Let `c` be the `n`-th largest surviving group count (`n = limit + offset`, after `HAVING`) and `m` the
+///    largest count of any omitted bucket. If `m == 0` or (`surviving >= n` and `c > m`), the answer is final.
+/// 5. Otherwise, if `c > 0`, run one second round with all buckets whose count is `>= c` (which guarantees
+///    `c2 >= c > m2`). If fewer than `n` groups survived with `m > 0`, `c == 0`, or Round 2 holds too many rows,
+///    free the bucket arrays and fall back to the ordinary plan.
+namespace engine
+
+/// Minimum estimated input rows before bucket-counting is considered.
+priv const MIN_BUCKET_ROWS: f64 = 2_000_000.0
+/// Target rows read across files/row groups for the skew and text-length sample.
+priv const BUCKET_SAMPLE_ROWS: u64 = 4_096
+/// Minimum surviving sample rows required to trust sample skew.
+priv const MIN_BUCKET_SAMPLE: u64 = 256
+/// Minimum frequency of the heaviest key in the sample.
+priv const MIN_BUCKET_SAMPLE_MAX: u64 = 4
+/// Minimum distinct groups required in the sample (`max(want, MIN_BUCKET_SAMPLE_DIST)`).
+priv const MIN_BUCKET_SAMPLE_DIST: u64 = 32
+/// Minimum distinct-to-total ratio in the sample (keeps low-cardinality texts on today's plan).
+priv const MIN_BUCKET_DISTINCT_RATIO: f64 = 0.05
+/// Minimum average byte length of distinct key texts in the sample.
+priv const MIN_BUCKET_AVG_LEN: f64 = 20.0
+/// Default, maximum, and floor bucket bit widths (`2^20` to `2^22` buckets in normal builds).
+priv const DEFAULT_BUCKET_BITS: u64 = 20
+priv const MAX_BUCKET_BITS: u64 = 22
+priv const MIN_BUCKET_SHARED_BITS: u64 = 18
+priv const MIN_BUCKET_FIT_BITS: u64 = 16
+/// Minimum ratio of expected `want`-th group count to expected bucket load (`est_rows / 2^bits`).
+priv const MIN_BUCKET_LOAD_RATIO: f64 = 4.0
+/// Maximum share of total rows selected for Round 1 (before headroom for heavy top-`want` buckets).
+priv const MAX_BUCKET_ROUND1_SHARE: f64 = 0.05
+/// Maximum share of total rows allowed for Round 2 before falling back to the ordinary plan.
+priv const MAX_BUCKET_ROUND2_SHARE: f64 = 0.30
+/// Multiplier on estimated hash-table bytes vs `--memory` when gating on memory pressure (0.0 = also use when ample).
+priv const BUCKET_MEM_RATIO: f64 = 0.0
+
+/// Sampled statistics for the single text/binary key.
+@derive(Copy)
+priv struct BucketSample {
+    priv n_s: u64,
+    priv n_dist: u64,
+    priv c_max: i64,
+    priv c_nth: i64,
+    priv avg_len: f64,
+    priv est_table_bytes: f64,
+}
+
+/// Describes a heavy-buckets candidate in `EXPLAIN` (before run-time feedback).
+priv fn heavy_buckets_explain(p: Plan, columns: Vec<ColumnInfo>) -> Option<str> {
+    match p {
+        .Sort { input, keys, limit: .Some(n), offset } if keys.len() > 0 && keys[0].descending => {
+            let want: u64 = std.u64.saturating_add(n, offset)
+            if want == 0 || want > MAX_HEAVY_WANT { return .None }
+            let (shape, key_idx) = extract_bucket_shape(input, keys[0].id)?
+            if !can_heavy_input(shape.input) || draws_in(input) { return .None }
+            let _ = find_order_count(shape.agg, shape.count_id)?
+            let e: view exec.Ex = shape.agg.keys[key_idx].1
+            let label: str = if e.op == .Col && e.v.to_u64() < columns.len() && columns[e.v.to_u64()].name.len() > 0 {
+                columns[e.v.to_u64()].name.clone()
+            } else { e.describe() }
+            .Some("heavy buckets: candidate on $label (limit $want, decided at run time)")
+        }
+        _ => {
+            for child in p.inputs() {
+                if heavy_buckets_explain(child, columns) is .Some(line) { return .Some(line) }
+            }
+            .None
+        }
+    }
+}
+
+/// Tries to evaluate `p` (under `Sort` by `keys` with `limit + offset == want`) by counting hash buckets first.
+/// Returns `.Stored { .. }` on success or `p` unchanged when given up.
+priv fn heavy_buckets(mut r: Runner, p: Plan, keys: Vec<exec.SortKey>, want: u64, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if want == 0 || want > MAX_HEAVY_WANT || keys.len() == 0 || !keys[0].descending { return p.clone() }
+    let .Some((shape, key_idx)) = extract_bucket_shape(p, keys[0].id) else { return p.clone() }
+    if !can_heavy_input(shape.input) || draws_in(p) { return p.clone() }
+    let .Some(agg_idx) = find_order_count(shape.agg, shape.count_id) else { return p.clone() }
+    let count_arg: Option<exec.Ex> = if shape.agg.aggs[agg_idx].arg.len() == 1 { .Some(shape.agg.aggs[agg_idx].arg[0].clone()) } else { .None }
+    let key_expr: exec.Ex = shape.agg.keys[key_idx].1.clone()
+
+    // Snapshot column stats without polluting the runner's estimates.
+    let saved_known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let (est_rows, raw_rows) = estimate(mut r, shape.input)
+    let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    r.known = move saved_known
+
+    if est_rows < MIN_BUCKET_ROWS {
+        note_bucket_giveup(mut r, "too few rows (${est_rows.to_u64()})")
+        return p.clone()
+    }
+    if !all_local_or_cached(r, shape.input, pool) {
+        note_bucket_giveup(mut r, "remote object storage")
+        return p.clone()
+    }
+    // Skip keys known from exact metadata to have very few distinct values.
+    if key_expr.op == .Col {
+        if known.lookup(key_expr.v.to_u64()) is .Some(c) {
+            if !c.assumed && c.distinct <= std.num.max(want.to_f64() * 4.0, 4_096.0) {
+                note_bucket_giveup(mut r, "low metadata cardinality (${c.distinct.to_u64()})")
+                return p.clone()
+            }
+        }
+    }
+    if !above_safe(shape, known) {
+        note_bucket_giveup(mut r, "expression may fail on omitted groups")
+        return p.clone()
+    }
+    if !input_safe(shape.input, key_expr.column_list(), known) || !prove_other_keys_safe(mut r, shape, key_idx, known, pool)? {
+        note_bucket_giveup(mut r, "other aggregate or expression may fail on omitted rows")
+        return p.clone()
+    }
+
+    let mem_limit: u64 = r.ctx.memory_limit()
+    let .Some((bits, shared)) = choose_bucket_bits(est_rows, want, r.ctx.worker_count(), mem_limit) else {
+        note_bucket_giveup(mut r, "insufficient memory budget for bucket arrays")
+        return p.clone()
+    }
+
+    // Stage 2: spread sample across files/row groups to check skew, distinctness, and text length.
+    let .Some(sample) = sample_bucket_key(mut r, shape, key_expr, count_arg, want, est_rows, raw_rows, bits, pool)? else {
+        return p.clone()
+    }
+    if BUCKET_MEM_RATIO > 0.0 {
+        if mem_limit == std.u64.MAX || sample.est_table_bytes < mem_limit.to_f64() * BUCKET_MEM_RATIO {
+            note_bucket_giveup(mut r, "estimated table fits in memory (${(sample.est_table_bytes / 1_048_576.0).to_u64()} MB)")
+            return p.clone()
+        }
+    }
+
+    let key_label: str = heavy_key_label(r, key_expr)
+    let total_buckets: u64 = 1u64 << bits
+
+    // Pass 1: count rows per hash bucket without copying texts or building a hash table.
+    let (t1, cnt_col) = run_bucket_pass1(mut r, shape.input, key_expr, bits, shared, pool)?
+    let counts_view: [i64] = r.ctx.stored(t1, cnt_col).vals
+    let total_rows: u64 = 0
+    for v in counts_view { if v > 0 { total_rows = std.u64.saturating_add(total_rows, v.to_u64()) } }
+    if total_rows == 0 {
+        discard_if_alone(mut r.ctx, t1)
+        note_bucket_giveup(mut r, "empty input on $key_label")
+        return p.clone()
+    }
+
+    // Choose Round 1's K fullest buckets and exact upper bound `m1` on all omitted buckets.
+    let (k1, k1_rows, m1, words1, keep_null1) = select_round1_buckets(counts_view, bits, want, total_rows)
+    if k1 == 0 || (m1 > 0 && k1_rows.to_f64() > total_rows.to_f64() * MAX_BUCKET_ROUND2_SHARE) {
+        discard_if_alone(mut r.ctx, t1)
+        note_bucket_giveup(mut r, "heavy buckets of $key_label hold too many rows (${k1_rows} of ${total_rows})")
+        return p.clone()
+    }
+
+    // Pass 2 (Round 1): run ordinary aggregation over only rows whose key falls in the K kept buckets.
+    let bf1: u64 = r.ctx.add_bucket_filter(exec.BucketFilter.new(bits, keep_null1, move words1))
+    let r1: Result<(u64, i64, u64), exec.Error> = try run_bucket_step2(mut r, shape, keys, want, key_expr, bf1, pool)
+    r.ctx.drop_bucket_filter(bf1)
+    let (out1, c1, kept1) = match move r1 {
+        .Ok(res) => res,
+        .Err(e) => {
+            discard_if_alone(mut r.ctx, t1)
+            fail e
+        }
+    }
+
+    // Final if no omitted bucket exists (`m1 == 0`), or at least `want` groups survived with `c1 > m1` strictly.
+    if m1 == 0 || (kept1 >= want && c1 > m1) {
+        discard_if_alone(mut r.ctx, t1)
+        note_bucket_used(mut r, "$key_label, kept $k1 of $total_buckets buckets (1 round, ${k1_rows} rows, c=$c1 > m=$m1)")
+        return .Stored { table: out1, ids: shape.out_ids.clone() }
+    }
+
+    // Round 1 was not final: free Round 1's output before deciding Round 2 or fallback.
+    discard_if_alone(mut r.ctx, out1)
+    if kept1 < want || c1 <= 0 {
+        discard_if_alone(mut r.ctx, t1)
+        note_bucket_giveup(mut r, "fewer than $want groups survived with positive count after $k1 buckets of $key_label (kept=$kept1, c=$c1, m=$m1)")
+        return p.clone()
+    }
+
+    // Round 2: take ALL buckets with count >= c1 (guarantees m2 < c1 <= c2).
+    let (k2, k2_rows, m2, words2, keep_null2) = select_round2_buckets(r.ctx.stored(t1, cnt_col).vals, bits, c1)
+    // Free Pass 1's bucket array BEFORE running Round 2 (or falling back).
+    discard_if_alone(mut r.ctx, t1)
+    if k2 == 0 || (m2 > 0 && k2_rows.to_f64() > total_rows.to_f64() * MAX_BUCKET_ROUND2_SHARE) {
+        note_bucket_giveup(mut r, "round 2 needs $k2 of $total_buckets buckets (${k2_rows} of ${total_rows} rows) of $key_label (c=$c1)")
+        return p.clone()
+    }
+
+    let bf2: u64 = r.ctx.add_bucket_filter(exec.BucketFilter.new(bits, keep_null2, move words2))
+    let r2: Result<(u64, i64, u64), exec.Error> = try run_bucket_step2(mut r, shape, keys, want, key_expr, bf2, pool)
+    r.ctx.drop_bucket_filter(bf2)
+    let (out2, c2, _) = r2?
+    note_bucket_used(mut r, "$key_label, kept $k2 of $total_buckets buckets (2 rounds, ${k2_rows} rows, c=$c2 > m=$m2)")
+    .Stored { table: out2, ids: shape.out_ids.clone() }
+}
+
+priv fn note_bucket_used(mut r: Runner, detail: str) {
+    let line: str = "heavy buckets: $detail"
+    r.trace.push(line.clone())
+    r.notes.push(move line)
+}
+
+priv fn note_bucket_giveup(mut r: Runner, reason: str) {
+    r.notes.push("heavy buckets: given up ($reason)")
+}
+
+/// Unwraps `Project` and `Filter` (`HAVING`) above an `Aggregate` that groups by exactly one non-constant
+/// uncollated text or binary key (constant keys beside it are allowed).
+priv fn extract_bucket_shape(p: Plan, order_id: u64) -> Option<(HeavyShape, u64)> {
+    let out_ids: Vec<u64> = p.outputs()
+    let above: Vec<AboveAgg> = []
+    let has_having: bool = false
+    let cur: Plan = p.clone()
+    let cur_id: u64 = order_id
+    while true {
+        match cur {
+            .Project { input, items } => {
+                let next_id: Option<u64> = .None
+                for (id, e) in items {
+                    if id == cur_id {
+                        if e.op != .Col { return .None }
+                        next_id = .Some(e.v.to_u64())
+                    }
+                }
+                cur_id = next_id?
+                above.push(.Project(items.clone()))
+                cur = input.clone()
+            }
+            .Filter { input, all } => {
+                has_having = true
+                above.push(.Filter(all.clone()))
+                cur = input.clone()
+            }
+            .Aggregate { input, agg } => {
+                if agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() == 0 { return .None }
+                let non_const: Vec<u64> = [i for i in 0..agg.keys.len() if !agg.keys[i].1.is_const()]
+                if non_const.len() != 1 { return .None }
+                let key_idx: u64 = non_const[0]
+                if !(agg.keys[key_idx].1.typ is .Text | .Blob) { return .None }
+                let shape = HeavyShape {
+                    input: input.clone(), agg: agg.clone(), count_id: cur_id,
+                    above: move above, has_having: has_having, out_ids: move out_ids,
+                }
+                return .Some((move shape, key_idx))
+            }
+            _ => { return .None }
+        }
+    }
+    .None
+}
+
+/// Chooses `(bits, shared)` for Pass 1 from row estimate, limit, worker count, and memory limit so that
+/// ALL workers' bucket arrays plus the merged array never exceed roughly an eighth of `--memory`.
+priv fn choose_bucket_bits(est_rows: f64, want: u64, workers: u64, mem_limit: u64) -> Option<(u64, bool)> {
+    let w: u64 = std.num.max(workers, 1)
+    let target: u64 = DEFAULT_BUCKET_BITS
+    if est_rows >= 40_000_000.0 || want >= 500 { target = std.num.min(DEFAULT_BUCKET_BITS + 1, MAX_BUCKET_BITS) }
+    if est_rows >= 160_000_000.0 || want >= 2_000 { target = std.num.min(DEFAULT_BUCKET_BITS + 2, MAX_BUCKET_BITS) }
+    target = std.num.clamp(target, 4, MAX_BUCKET_BITS)
+
+    let cap: u64 = if mem_limit == std.u64.MAX { 512 << 20 } else { mem_limit / 8 }
+    let min_priv: u64 = std.num.min(MIN_BUCKET_SHARED_BITS, target)
+    let b: u64 = target
+    while b >= min_priv {
+        if bucket_private_bytes(b, w) <= cap { return .Some((b, false)) }
+        if b == 0 { break }
+        b -= 1
+    }
+    // Many workers (e.g. 192) or tight limit: use a single shared atomic array with 8 KiB per-worker combiners.
+    let min_fit: u64 = std.num.min(MIN_BUCKET_FIT_BITS, target)
+    if w > 2 {
+        let sb: u64 = target
+        while sb >= min_fit {
+            if bucket_shared_bytes(sb, w) <= cap { return .Some((sb, true)) }
+            if sb == 0 { break }
+            sb -= 1
+        }
+    }
+    let pb: u64 = min_priv
+    while pb >= 4 {
+        if bucket_private_bytes(pb, w) <= cap { return .Some((pb, false)) }
+        if pb == 0 { break }
+        pb -= 1
+    }
+    let sb2: u64 = min_fit
+    while sb2 >= 4 {
+        if bucket_shared_bytes(sb2, w) <= cap { return .Some((sb2, true)) }
+        if sb2 == 0 { break }
+        sb2 -= 1
+    }
+    .None
+}
+
+priv fn bucket_private_bytes(bits: u64, workers: u64) -> u64 {
+    let n: u64 = 1u64 << bits
+    std.u64.saturating_add(std.u64.saturating_mul(workers, n * 2), n * 8)
+}
+
+priv fn bucket_shared_bytes(bits: u64, workers: u64) -> u64 {
+    let n: u64 = 1u64 << bits
+    // Shared atomic array + merged output array + 8 KiB per-worker write combiner.
+    std.u64.saturating_add(n * 16, std.u64.saturating_mul(workers, 8_192))
+}
+
+// ---- Stage 2: spread sample for skew, distinctness, and text length ----
+
+priv fn sample_bucket_key(
+    mut r: Runner, shape: HeavyShape, key_expr: exec.Ex, count_arg: Option<exec.Ex>,
+    want: u64, est_rows: f64, raw_rows: f64, bits: u64, pool: objstore.Pool,
+) -> Option<BucketSample>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let mark: exec.Mark = r.ctx.mark()
+    defer r.ctx.drop_piece(mark)
+
+    let sel: f64 = std.num.clamp(est_rows / std.num.max(raw_rows, 1.0), 0.125, 1.0)
+    let raw_target: u64 = std.num.min((BUCKET_SAMPLE_ROWS.to_f64() / sel).to_u64(), BUCKET_SAMPLE_ROWS * 4)
+
+    let key_id: u64 = new_id(mut r, key_expr.typ)
+    let items: Vec<(u64, exec.Ex)> = [(key_id, key_expr.clone())]
+    let out_ids: Vec<u64> = [key_id]
+    let arg_id: Option<u64> = .None
+    if count_arg is .Some(arg) {
+        let aid: u64 = new_id(mut r, arg.typ)
+        items.push((aid, arg.clone()))
+        out_ids.push(aid)
+        arg_id = .Some(aid)
+    }
+    let proj: Plan = .Project { input: shape.input.clone(), items: move items }
+    let shared_read: Vec<Vec<u64>> = [[] for _ in r.shared]
+    let thin: Plan = prune(proj, out_ids, mut shared_read)
+    let .Some(sampled_pipe) = build_spread_sample(mut r, thin, raw_target, pool)? else {
+        note_bucket_giveup(mut r, "input cannot be sampled cheaply")
+        return .None
+    }
+
+    let rows_id: u64 = new_id(mut r, .Int)
+    let aggs: Vec<exec.Agg> = [exec.Agg { id: rows_id, kind: .Count, arg: [] }]
+    let ord_id: u64 = rows_id
+    if arg_id is .Some(aid) {
+        ord_id = new_id(mut r, .Int)
+        let arg_t: exec.Type = if count_arg is .Some(a) { a.typ } else { .Int }
+        aggs.push(exec.Agg { id: ord_id, kind: .Count, arg: [exec.Ex.col(aid, arg_t)] })
+    }
+    let sample_t: u64 = finish(mut r, sampled_pipe, .Aggregate {
+        keys: [key_id], aggs: move aggs, sets: [], grouping: [],
+    }, pool)?
+    r.ctx.load(sample_t)?
+    let n_dist: u64 = r.ctx.rows(sample_t)
+    if n_dist == 0 {
+        note_bucket_giveup(mut r, "empty sample")
+        return .None
+    }
+
+    let row_counts: Vec<i64> = read_i64_col(r.ctx, sample_t, rows_id)
+    let n_s: u64 = 0
+    let singletons: u64 = 0
+    for v in row_counts {
+        if v > 0 { n_s += v.to_u64() }
+        if v == 1 { singletons += 1 }
+    }
+    if n_s < MIN_BUCKET_SAMPLE {
+        note_bucket_giveup(mut r, "too few surviving sample rows ($n_s)")
+        return .None
+    }
+
+    let ord_counts: Vec<i64> = if ord_id == rows_id { row_counts.clone() } else { read_i64_col(r.ctx, sample_t, ord_id) }
+    ord_counts.sort()
+    let c_max: i64 = ord_counts[n_dist - 1]
+    let c_nth: i64 = if n_dist >= want { ord_counts[n_dist - want] } else { ord_counts[0] }
+
+    if c_max.to_u64() < MIN_BUCKET_SAMPLE_MAX {
+        note_bucket_giveup(mut r, "insufficient skew in sample (max=$c_max of $n_s rows)")
+        return .None
+    }
+    let min_dist: u64 = if MIN_BUCKET_SAMPLE_DIST > 0 { std.num.max(want, MIN_BUCKET_SAMPLE_DIST) } else { 0 }
+    if n_dist <= min_dist && MIN_BUCKET_SAMPLE_DIST > 0 {
+        note_bucket_giveup(mut r, "low distinct count in sample ($n_dist of $n_s rows)")
+        return .None
+    }
+    let dist_ratio: f64 = n_dist.to_f64() / n_s.to_f64()
+    if dist_ratio < MIN_BUCKET_DISTINCT_RATIO {
+        note_bucket_giveup(mut r, "low cardinality in sample ($n_dist distinct of $n_s rows)")
+        return .None
+    }
+
+    let avg_len: f64 = sample_avg_text_len(r.ctx, sample_t, key_id)
+    if avg_len < MIN_BUCKET_AVG_LEN {
+        note_bucket_giveup(mut r, "short key texts in sample (avg ${avg_len.to_u64()} bytes)")
+        return .None
+    }
+
+    // Skew check: the `want`-th sampled count scaled up must sit well above expected bucket load `est_rows / 2^bits`.
+    let avg_load: f64 = est_rows / (1u64 << bits).to_f64()
+    let est_nth: f64 = if c_nth > 0 { c_nth.to_f64() / n_s.to_f64() * est_rows } else { 0.0 }
+    let est_max: f64 = c_max.to_f64() / n_s.to_f64() * est_rows
+    if want <= 20 && c_nth <= 1 && MIN_BUCKET_SAMPLE_MAX > 2 {
+        note_bucket_giveup(mut r, "insufficient top-$want skew in sample (nth=$c_nth, max=$c_max of $n_s rows)")
+        return .None
+    }
+    if est_nth < avg_load * MIN_BUCKET_LOAD_RATIO && !(want > 20 && est_max >= avg_load * MIN_BUCKET_LOAD_RATIO * 2.0) {
+        note_bucket_giveup(mut r, "top-$want count near expected bucket load (est_c=${est_nth.to_u64()}, avg_load=${avg_load.to_u64()})")
+        return .None
+    }
+
+    // Estimate hash-table memory footprint across workers from singleton share and average text length.
+    let est_ndv: f64 = std.num.max(n_dist.to_f64(), est_rows * (singletons.to_f64() / n_s.to_f64()) * 0.5)
+    let est_table_bytes: f64 = est_ndv * (avg_len + 48.0)
+
+    .Some(BucketSample {
+        n_s: n_s, n_dist: n_dist, c_max: c_max, c_nth: c_nth,
+        avg_len: avg_len, est_table_bytes: est_table_bytes,
+    })
+}
+
+/// Computes the average byte length of non-null key strings in `table`.
+priv fn sample_avg_text_len(cx: exec.Context, table: u64, col_id: u64) -> f64 {
+    let n: u64 = cx.rows(table)
+    if n == 0 { return 0.0 }
+    let c: view exec.Col = cx.stored(table, col_id)
+    let names: view parquet.StrTable = cx.words(c)
+    let total: u64 = 0
+    let non_null: u64 = 0
+    for i in 0..n {
+        if !c.has(i) { continue }
+        total += names.at(c.vals[i].to_u64()).len()
+        non_null += 1
+    }
+    if non_null == 0 { 0.0 } else { total.to_f64() / non_null.to_f64() }
+}
+
+// ---- Pass 1: count rows per hash bucket ----
+
+priv fn run_bucket_pass1(mut r: Runner, input: Plan, key_expr: exec.Ex, bits: u64, shared: bool, pool: objstore.Pool) -> (u64, u64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let cnt_id: u64 = new_id(mut r, .Int)
+    let (plan, key_id): (Plan, u64) = if key_expr.op == .Col {
+        (input.clone(), key_expr.v.to_u64())
+    } else {
+        let kid: u64 = new_id(mut r, key_expr.typ)
+        (.Project { input: input.clone(), items: [(kid, key_expr.clone())] }, kid)
+    }
+    let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+    let thin: Plan = prune(plan, [key_id], mut read)
+    let saved_known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let pipe: Pipe = lower(mut r, thin, [], pool)?
+    r.known = move saved_known
+    let t1: u64 = finish(mut r, pipe, .CountBuckets { key: key_id, bits: bits, out_id: cnt_id, shared: shared }, pool)?
+    r.ctx.load(t1)?
+    (t1, cnt_id)
+}
+
+// ---- Bucket selection ----
+
+/// Selects the `K` fullest buckets from `counts[0..2^bits]` for Round 1, returning
+/// `(k, kept_rows, m, bitset_words, keep_null)` where `m` is the exact maximum count of any omitted bucket.
+@overflow(wrap)
+priv fn select_round1_buckets(counts: [i64], bits: u64, want: u64, total_rows: u64) -> (u64, u64, i64, Vec<u64>, bool) {
+    let b_len: u64 = counts.len()
+    let cap_top: u64 = std.num.min(b_len, std.num.clamp(want * 16, 256, 4_096))
+    let room: u64 = cap_top * 2
+    let top: Vec<(i64, u32)> = Vec.with_capacity<(i64, u32)>(std.num.min(room, b_len))
+    let bar: i64 = 0
+    let m_rest: i64 = 0
+
+    for b in 0..b_len {
+        let v: i64 = counts[b]
+        if v <= 0 { continue }
+        if v <= bar {
+            if v > m_rest { m_rest = v }
+            continue
+        }
+        top.push((v, b.to_u32()))
+        if top.len() == room {
+            top.sort()
+            let cut: u64 = top.len() - cap_top
+            let dropped: i64 = top[cut - 1].0
+            if dropped > m_rest { m_rest = dropped }
+            let kept: Vec<(i64, u32)> = top[cut..top.len()].to_vec()
+            top = move kept
+            bar = top[0].0
+        }
+    }
+    if top.len() == 0 { return (0, 0, 0, [], false) }
+    top.sort()
+    if top.len() > cap_top {
+        let cut: u64 = top.len() - cap_top
+        let dropped: i64 = top[cut - 1].0
+        if dropped > m_rest { m_rest = dropped }
+        let kept: Vec<(i64, u32)> = top[cut..top.len()].to_vec()
+        top = move kept
+    }
+
+    // `top` is ascending; read from the end (largest first).
+    let n_top: u64 = top.len()
+    let min_k: u64 = std.num.min(want, n_top)
+    let nth: i64 = top[n_top - min_k].0
+    let avg: f64 = total_rows.to_f64() / b_len.to_f64()
+    let target: i64 = std.num.max(1, std.num.min(nth - (avg * 4.0).to_i64(), nth * 3 / 4))
+    let row_budget: u64 = std.num.max((total_rows.to_f64() * MAX_BUCKET_ROUND1_SHARE).to_u64(), 4_096)
+    let max_budget: u64 = (total_rows.to_f64() * MAX_BUCKET_ROUND2_SHARE).to_u64()
+
+    let k: u64 = 0
+    let cum: u64 = 0
+    while k < n_top {
+        let v: i64 = top[n_top - 1 - k].0
+        if k == min_k && cum > row_budget {
+            row_budget = std.num.min(cum + cum / 2, max_budget)
+        }
+        if k >= min_k {
+            if v < target { break }
+            if cum + v.to_u64() > row_budget { break }
+        }
+        cum += v.to_u64()
+        k += 1
+    }
+    let m: i64 = if k < n_top { top[n_top - 1 - k].0 } else { m_rest }
+
+    let words: Vec<u64> = Vec.filled<u64>((b_len + 63) / 64, 0)
+    for i in 0..k {
+        let bk: u64 = top[n_top - 1 - i].1.to_u64()
+        words[bk >> 6] = words[bk >> 6] | (1u64 << (bk & 63))
+    }
+    let null_b: u64 = exec.null_bucket_index(bits)
+    let keep_null: bool = ((words[null_b >> 6] >> (null_b & 63)) & 1) != 0
+    (k, cum, m, move words, keep_null)
+}
+
+/// Selects ALL buckets with `counts[b] >= floor` for Round 2, returning
+/// `(k, kept_rows, m, bitset_words, keep_null)` where `m < floor` strictly.
+@overflow(wrap)
+priv fn select_round2_buckets(counts: [i64], bits: u64, floor: i64) -> (u64, u64, i64, Vec<u64>, bool) {
+    let b_len: u64 = counts.len()
+    let words: Vec<u64> = Vec.filled<u64>((b_len + 63) / 64, 0)
+    let k: u64 = 0
+    let rows: u64 = 0
+    let m: i64 = 0
+    for b in 0..b_len {
+        let v: i64 = counts[b]
+        if v >= floor {
+            words[b >> 6] = words[b >> 6] | (1u64 << (b & 63))
+            k += 1
+            rows = std.u64.saturating_add(rows, v.to_u64())
+        } else if v > m {
+            m = v
+        }
+    }
+    let null_b: u64 = exec.null_bucket_index(bits)
+    let keep_null: bool = ((words[null_b >> 6] >> (null_b & 63)) & 1) != 0
+    (k, rows, m, move words, keep_null)
+}
+
+// ---- Pass 2: filtered ordinary aggregation ----
+
+priv fn run_bucket_step2(
+    mut r: Runner, shape: HeavyShape, keys: Vec<exec.SortKey>, want: u64,
+    key_expr: exec.Ex, bf_id: u64, pool: objstore.Pool,
+) -> (u64, i64, u64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let filtered_in: Plan = push_bucket_filter(shape.input, key_expr, bf_id, r.columns)
+    let agg_t: u64 = if !shape.has_having {
+        let best = build_step2_best(shape, keys, want)
+        aggregate(mut r, filtered_in, shape.agg, [], .None, pool, best)?
+    } else {
+        aggregate(mut r, filtered_in, shape.agg, [], .None, pool, .None)?
+    }
+
+    let out_t: u64 = if shape.above.len() == 0 {
+        agg_t
+    } else {
+        let cur: Plan = .Stored { table: agg_t, ids: Plan.Aggregate { input: .One, agg: shape.agg.clone() }.outputs() }
+        let idx: u64 = shape.above.len()
+        while idx > 0 {
+            idx -= 1
+            cur = match shape.above[idx] {
+                .Project(items) => Plan.Project { input: move cur, items: items.clone() },
+                .Filter(all) => Plan.Filter { input: move cur, all: all.clone() },
+            }
+        }
+        let pipe: Pipe = lower(mut r, cur, [], pool)?
+        let collected: u64 = store(mut r, pipe, shape.out_ids, pool)?
+        discard_if_alone(mut r.ctx, agg_t)
+        collected
+    }
+
+    let surviving: u64 = r.ctx.rows(out_t)
+    if surviving < want { return (out_t, 0, surviving) }
+    let c: i64 = nth_largest_count(mut r.ctx, out_t, keys[0].id, want, pool)?
+    (out_t, c, surviving)
+}
+
+/// Pushes `InBuckets(key_expr, bf_id)` down into every `UNION ALL` branch so each branch filters
+/// its own scan with zero-copy lent pages before unioning.
+priv fn push_bucket_filter(input: Plan, key_expr: exec.Ex, bf_id: u64, columns: Vec<ColumnInfo>) -> Plan {
+    match input {
+        .Set { kind: .UnionAll, left, right, ids, left_ids, right_ids } if ids.len() == left_ids.len() && ids.len() == right_ids.len() => {
+            let l_key: exec.Ex = key_expr.replace(ids, [exec.Ex.col(id, columns[id].typ) for id in left_ids])
+            let r_key: exec.Ex = key_expr.replace(ids, [exec.Ex.col(id, columns[id].typ) for id in right_ids])
+            .Set {
+                kind: .UnionAll,
+                left: push_bucket_filter(left, l_key, bf_id, columns),
+                right: push_bucket_filter(right, r_key, bf_id, columns),
+                ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone(),
+            }
+        }
+        _ => .Filter { input: input.clone(), all: [exec.Ex { op: .InBuckets, typ: .Bool, args: [key_expr.clone()], v: bf_id.to_i64() }] },
+    }
+}
