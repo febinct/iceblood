@@ -1,0 +1,149 @@
+/// Tests for cold local Parquet read-ahead (large footer pread and dictionary hint fadvise).
+namespace scan
+
+priv struct RecordedIo {
+    priv expects: Vec<(u64, u64)> = [],
+    priv fills: Vec<(u64, u64)> = [],
+    priv delay_ns: u64 = 0,
+}
+
+priv layer RecordFiles(rec: std.sync.Shared<std.sync.Mutex<RecordedIo>>): objstore.Files needs { std.sys.Fs } {
+    fn fill(fd: std.os.Fd, from: u64, mut out: [u8]) -> Option<u64> {
+        let delay: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 {
+            m.with(|mut r: RecordedIo| -> u64 {
+                r.fills.push((from, out.len()))
+                r.delay_ns
+            })
+        })
+        if delay > 0 {
+            let until: u64 = std.perf.now_ns() + delay
+            while std.perf.now_ns() < until {}
+        }
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        while got.len() < out.len() {
+            if (std.sys.Fs.read_at(fd, from + got.len(), out.len() - got.len(), mut got) catch { std.sys.IoError { .. } => 0 }) == 0 { break }
+        }
+        let n: u64 = got.len()
+        if n > 0 { let _ = std.slice.copy_from<u8>(mut out[0..n], got.view_of()) }
+        .Some(n)
+    }
+    fn expect(_fd: std.os.Fd, from: u64, len: u64) {
+        rec.with(|m: std.sync.Mutex<RecordedIo>| {
+            m.with(|mut r: RecordedIo| { r.expects.push((from, len)) })
+        })
+    }
+    fn ending(_path: str, _size: u64, _most: u64) -> Vec<u8> { [] }
+}
+
+priv fn make_dict_groups_file(groups_n: u64) -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null, nested: [] },
+        tabular.Field { id: 2, name: "pay", typ: .Long, required: true, initial: .Null, nested: [] },
+    ]
+    let opt = pqwrite.Options { codec: .Zstd, deltas: false, page_rows: 256, page_index: false }
+    let groups: Vec<(u64, Vec<pqwrite.Entries>)> = []
+    for g in 0..groups_n {
+        let keys: Vec<i64> = [((mix_u64(i + g * 1000) % 4) * 100).to_i64() for i in 0u64..1024]
+        let pay: Vec<i64> = [mix_u64(i + g * 1000 + 50000).to_i64() for i in 0u64..1024]
+        groups.push((1024, [pqwrite.Entries { rows: 1024, vals: keys }, pqwrite.Entries { rows: 1024, vals: pay }]))
+    }
+    write_parquet_groups(fields, groups, opt)?
+}
+
+test "cold local scans advise hinted dictionary pages and warm scans issue zero fadvise calls" {
+    let rec: std.sync.Shared<std.sync.Mutex<RecordedIo>> = std.sync.Shared.new<std.sync.Mutex<RecordedIo>>(std.sync.Mutex.new<RecordedIo>(RecordedIo {}))
+    defer std.sync.Shared.release_mutex<RecordedIo>(move rec)
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+      provide { RecordFiles(rec) } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-colddict-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let data: Vec<u8> = make_dict_groups_file(6)?
+        let path: str = "$dir/many.parquet"
+        pool.put(path, data)?
+        let meta: parquet.FileMetaData = parquet.read_metadata_slice(data)?
+        let expected_dicts: Vec<(u64, u64)> = []
+        for g in 0..6 {
+            let .Some(cm) = meta.row_groups[g].columns[0].meta_data else { assert false; return }
+            let .Some(off) = cm.dictionary_page_offset else { assert false; return }
+            let .Some(len) = parquet.dictionary_length(meta, g, 0) else { assert false; return }
+            expected_dicts.push((off.to_u64(), len))
+        }
+        let spec = ScanSpec {
+            columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
+            ranges: [IntRange { col: 0, lo: 150, hi: 150 }],
+        }
+
+        // 1. Warm scan (not marked cold, fast reads): must issue ZERO Files.expect calls.
+        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear(); r.delay_ns = 0 }) })
+        let r_warm: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
+        assert r_warm.sink.n == 0 && r_warm.stats.dict_pruned == 6
+        let warm_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+        assert warm_expects == 0
+
+        // 2. Cold scan (marked cold via pool.note_cold, as a slow footer read does): advises all 6 dictionary pages.
+        pool.note_cold(path)
+        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear() }) })
+        let r_cold: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: false }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
+        assert r_cold.sink.n == 0 && r_cold.stats.dict_pruned == 6
+        let cold_expects: Vec<(u64, u64)> = rec.with(|m: std.sync.Mutex<RecordedIo>| -> Vec<(u64, u64)> { m.with(|mut r: RecordedIo| -> Vec<(u64, u64)> { r.expects.clone() }) })
+        assert cold_expects.len() == 6
+        for d in expected_dicts { assert cold_expects.contains(d) }
+
+        // 3. After warming the process page cache (2-hit admission), even a cold-marked scan skips cached dictionary pages.
+        for _ in 0..2 {
+            let _ = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
+        }
+        pool.note_cold(path)
+        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear() }) })
+        let r_cached: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec.clone(), ScanOptions { workers: 2 }), pool, (), RowCount {})?
+        assert r_cached.sink.n == 0 && r_cached.stats.dict_pruned == 6
+        let cached_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+        assert cached_expects == 0
+
+        // 4. Unmarked cold file whose first dictionary read is slow (>= 200 us) detects disk latency and advises remaining dictionaries.
+        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.expects.clear(); r.delay_ns = 300_000 }) })
+        let r_slow: ScanResult<RowCount> = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: false }], spec, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_slow.sink.n == 0 && r_slow.stats.dict_pruned == 6
+        let slow_expects: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 { m.with(|mut r: RecordedIo| -> u64 { r.expects.len() }) })
+        assert slow_expects >= 4
+        std.sys.Fs.remove_tree(dir)?
+      }
+    }
+}
+
+test "large footers (>= 2 MiB) are read in one pread without mapping" {
+    let rec: std.sync.Shared<std.sync.Mutex<RecordedIo>> = std.sync.Shared.new<std.sync.Mutex<RecordedIo>>(std.sync.Mutex.new<RecordedIo>(RecordedIo {}))
+    defer std.sync.Shared.release_mutex<RecordedIo>(move rec)
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+      provide { RecordFiles(rec) } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-largefoot-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        // Build a valid Parquet file with a > 2 MiB footer (100 columns x 320 tiny row groups).
+        let fields: Vec<tabular.Field> = [tabular.Field { id: (c + 1).to_i32(), name: "col_long_name_for_large_footer_$c", typ: .Long, required: true, initial: .Null, nested: [] } for c in 0u64..100]
+        let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+        let f: pqwrite.File = pqwrite.File.new(s)
+        let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+        let words: parquet.StrTable = parquet.StrTable.new()
+        let opt = pqwrite.Options { codec: .None, deltas: false, page_rows: 16, page_index: false }
+        let sample: Vec<pqwrite.Chunk> = [pqwrite.encode_chunk(s.leaves[c], pqwrite.Entries { rows: 2, vals: [1, 2] }, words, opt, mut sc)? for c in 0u64..100]
+        for _ in 0..320 { f.add_group(s, 2, sample, opt) }
+        f.finish(s, opt)
+        let data: Vec<u8> = f.take()
+        let flen: u64 = parquet.footer_length(data)
+        assert flen >= parquet.LARGE_FOOTER
+        let path: str = "$dir/bigfoot.parquet"
+        pool.put(path, data)?
+        rec.with(|m: std.sync.Mutex<RecordedIo>| { m.with(|mut r: RecordedIo| { r.fills.clear(); r.expects.clear() }) })
+        let metas: Vec<parquet.FileMetaData> = read_footers([PlainFile { name: path.clone(), url: path.clone(), size: data.len(), end: [] }], pool, false, .Some(["col_long_name_for_large_footer_0"]))?
+        assert metas.len() == 1 && metas[0].row_groups.len() == 320 && metas[0].num_rows == 640
+        // Should have read the 8-byte tail + the contiguous footer body via Files.fill (pread).
+        let big_fills: u64 = rec.with(|m: std.sync.Mutex<RecordedIo>| -> u64 {
+            m.with(|mut r: RecordedIo| -> u64 { r.fills.count(|x: (u64, u64)| -> bool { x.1 == flen - 8 }) })
+        })
+        assert big_fills == 1
+        std.sys.Fs.remove_tree(dir)?
+      }
+    }
+}

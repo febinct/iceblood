@@ -324,7 +324,7 @@ pub fn read_footers(files: Vec<PlainFile>, pool: objstore.Pool, whole: bool = fa
     // By file, a large footer that all workers decoded together.
     let large: Vec<Option<parquet.FileMetaData>> = [.None for _ in 0..files.len()]
     if !whole && mentioned is .Some(names) && files.len() < pool.workers() {
-        for i in 0..files.len() { if objstore.is_local(files[i].url) && files[i].size >= parquet.LARGE_FOOTER { large[i] = large_footer(files[i].url, names, ids, pool)? } }
+        for i in 0..files.len() { if objstore.is_local(files[i].url) && files[i].size >= parquet.LARGE_FOOTER { large[i] = large_footer(files[i].url, files[i].size, names, ids, pool)? } }
     }
     let done: Vec<bool> = [m is .Some(_) for m in large]
     let parts: Vec<Result<Vec<parquet.FileMetaData>, ScanError>> = std.tasks.run_workers<Result<Vec<parquet.FileMetaData>, ScanError>>(n, |k: u64| -> Result<Vec<parquet.FileMetaData>, ScanError> {
@@ -450,7 +450,7 @@ priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool
             let f: view PlainFile = files[mine[j]]
             if objstore.is_local(f.url) {
                 let got: Option<parquet.FileMetaData> = if whole { .None } else { local_end(f, mentioned, ids, pool, mut end) }
-                read[j] = .Some(if move got is .Some(m) { move m } else { local_footer(f.url, whole, mentioned, ids, pool)? })
+                read[j] = .Some(if move got is .Some(m) { move m } else { local_footer(f.url, f.size, whole, mentioned, ids, pool)? })
                 continue
             }
             let r: Result<parquet.FileMetaData, u64> = try { if whole { parquet.read_metadata_tail(ends[j], f.size)? } else { footer_naming(ends[j], f.size, mentioned, ids)? } } catch { e => fail parquet_error(f.url, e) }
@@ -488,35 +488,66 @@ priv fn fetch_ends(files: Vec<PlainFile>, mine: Vec<u64>, want: Vec<(u64, u64)>,
     for i in 0..want.len() { ends[want[i].0] = std.mem.take(mut got[i]) }
 }
 
+/// Whether a contiguous read of `bytes` taking `took_ns` was slow enough to have come from disk rather than the OS page cache.
+/// Uses the same 1.5 GB/s threshold as [[run_read]] plus a 500 us floor so warm cache copies never trigger false positives.
+priv fn is_slow_local_read(bytes: u64, took_ns: u64) -> bool {
+    bytes >= 65_536 && took_ns >= 500_000 && took_ns * 3 > bytes * 2
+}
+
+/// Maximum size of a one-shot footer read buffer, bounded by `--memory`.
+priv const MOST_COPIED_LARGE: u64 = 67_108_864
+
+priv fn footer_copy_cap(pool: objstore.Pool) -> u64 {
+    let lim: u64 = pool.memory_limit()
+    if lim == std.u64.MAX { MOST_COPIED_LARGE } else { std.num.min(MOST_COPIED_LARGE, lim / 4) }
+}
+
 /// The footer of a local file read by [[read_end]]. `.None` if that finds none, which [[local_footer]] then reads or reports.
 priv fn local_end(f: PlainFile, mentioned: Option<Vec<str>>, ids: Vec<i32>, pool: objstore.Pool, mut end: Vec<u8>) -> Option<parquet.FileMetaData> needs { std.sys.Fs, objstore.Host } {
     let path: str = objstore.local_path(f.url).clone()
     // [[local_footer]] meets the same failures again and reports them.
     let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
     defer std.sys.Fs.close_quiet(move fd)
-    let got: Option<(parquet.FileMetaData, u64)> = read_end(fd, f.size, mut end, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { .Some(footer_naming(tail, f.size, mentioned, ids) catch { _ => return .None }) })
-    let .Some((m, n)) = move got else { return .None }
+    let cap: u64 = std.num.max(MOST_COPIED, footer_copy_cap(pool))
+    let got: Option<(parquet.FileMetaData, u64, u64)> = read_end(fd, f.size, mut end, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { .Some(footer_naming(tail, f.size, mentioned, ids) catch { _ => return .None }) }, cap)
+    let .Some((m, n, io_ns)) = move got else { return .None }
+    if is_slow_local_read(n, io_ns) { pool.note_cold(f.url) }
     pool.note_fs("OPEN", path, 0, 0)
     pool.note_fs("READ", path, n, f.size - n)
     .Some(move m)
 }
 
-/// The footer of the open Parquet file `fd` of `size` bytes and how many bytes were read for it, into `end`, which grows to hold them. Mapping
+/// The footer of the open Parquet file `fd` of `size` bytes, how many bytes were read for it, and the I/O time in ns, into `end`,
+/// which grows to hold them up to [[MOST_COPIED]]; larger footers up to `most` use a temporary buffer so `end` doesn't stay oversized across files. Mapping
 /// each of many files takes longer than decoding their footers: every worker's `mmap` and `munmap` wait for one lock of the process, and each
 /// `munmap` interrupts the other cores. `.None` if the footer is long or anything is unusual.
-priv fn read_end(fd: std.os.Fd, size: u64, mut end: Vec<u8>, decode: |[u8]| -> Option<Result<parquet.FileMetaData, u64>> from {}) -> Option<(parquet.FileMetaData, u64)> needs { std.sys.Fs, objstore.Host } {
+priv fn read_end(fd: std.os.Fd, size: u64, mut end: Vec<u8>, decode: |[u8]| -> Option<Result<parquet.FileMetaData, u64>> from {}, most: u64 = MOST_COPIED) -> Option<(parquet.FileMetaData, u64, u64)> needs { std.sys.Fs, objstore.Host } {
     let magic: Vec<u8> = [0, 0, 0, 0]
     if size < 12 || !objstore.read_whole(fd, 0, mut magic[0..4]) || magic != [80, 65, 82, 49] { return .None }
     // Not as many as the file before needed, which may be the only one with a long footer.
     let n: u64 = std.num.min(size, FIRST_END)
     for _ in 0..2 {
-        if end.len() < n { end = Vec.filled(n, 0) }
-        if !objstore.read_whole(fd, size - n, mut end[0..n]) { return .None }
-        let .Some(read) = decode(end[0..n]) else { return .None }
+        let io_ns: u64 = 0
+        let read_res: Option<Result<parquet.FileMetaData, u64>> = if n <= MOST_COPIED {
+            if end.len() < n { end = Vec.filled(n, 0) }
+            let began: u64 = std.perf.now_ns()
+            let ok: bool = objstore.read_whole(fd, size - n, mut end[0..n])
+            io_ns = std.perf.now_ns() - began
+            if !ok { return .None }
+            decode(end[0..n])
+        } else {
+            let tmp: Vec<u8> = Vec.filled(n, 0)
+            let began: u64 = std.perf.now_ns()
+            let ok: bool = objstore.read_whole(fd, size - n, mut tmp[0..n])
+            io_ns = std.perf.now_ns() - began
+            if !ok { return .None }
+            decode(tmp[0..n])
+        }
+        let .Some(read) = move read_res else { return .None }
         match move read {
-            .Ok(m) => return .Some((move m, n)),
+            .Ok(m) => return .Some((move m, n, io_ns)),
             .Err(more) => {
-                if more > MOST_COPIED || more > size { return .None }
+                if more > most || more > size { return .None }
                 n = more
             }
         }
@@ -524,11 +555,54 @@ priv fn read_end(fd: std.os.Fd, size: u64, mut end: Vec<u8>, decode: |[u8]| -> O
     .None
 }
 
-/// The longest footer that is read into memory instead of mapped.
+/// The longest footer that is kept in the reusable `end` buffer.
 priv const MOST_COPIED: u64 = 1_048_576
 
-priv fn local_footer(url: str, whole: bool, mentioned: Option<Vec<str>>, ids: Vec<i32>, pool: objstore.Pool) -> parquet.FileMetaData needs { std.sys.Fs } fails { ScanError } {
+priv fn local_footer(url: str, size: u64, whole: bool, mentioned: Option<Vec<str>>, ids: Vec<i32>, pool: objstore.Pool) -> parquet.FileMetaData needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let path: str = objstore.local_path(url).clone()
+    let cap: u64 = footer_copy_cap(pool)
+    if size >= 12 {
+        if (try std.sys.Fs.open(path, .Read)) is .Ok(fd) {
+            let tail8: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+            let got_tail: bool = objstore.read_whole(fd, size - 8, mut tail8[0..8])
+            let foot: u64 = if got_tail { parquet.footer_length(tail8) } else { 0 }
+            let need_magic: bool = whole || mentioned is .None || foot < FEW_BYTES
+            let magic_ok: bool = if !need_magic { true } else {
+                let m4: Vec<u8> = [0, 0, 0, 0]
+                objstore.read_whole(fd, 0, mut m4[0..4]) && (m4 == [80, 65, 82, 49] || m4 == [80, 65, 82, 69])
+            }
+            if got_tail && foot >= 8 && foot <= size && foot <= cap && magic_ok {
+                let buf: Vec<u8> = Vec.filled(foot, 0)
+                let _ = std.slice.copy_from<u8>(mut buf[foot - 8..foot], tail8[0..8])
+                let began: u64 = std.perf.now_ns()
+                let ok: bool = foot == 8 || objstore.read_whole(fd, size - foot, mut buf[0..foot - 8])
+                let took_ns: u64 = std.perf.now_ns() - began
+                std.sys.Fs.close_quiet(move fd)
+                if ok {
+                    if is_slow_local_read(foot, took_ns) { pool.note_cold(url) }
+                    if pool.fs_log_on() {
+                        pool.note_fs("OPEN", path, 0, 0)
+                        pool.note_fs("READ", path, foot, size - foot)
+                    }
+                    return try {
+                        if whole {
+                            let .Ok(got) = parquet.read_metadata_tail(buf, size)? else { fail parquet.Error.InvalidFooterLength }
+                            got
+                        } else if mentioned is .None || foot < FEW_BYTES {
+                            let .Ok(got) = parquet.read_metadata_for(buf, size, .None)? else { fail parquet.Error.InvalidFooterLength }
+                            got
+                        } else {
+                            let .Ok(got) = footer_naming(buf, size, mentioned, ids)? else { fail parquet.Error.InvalidFooterLength }
+                            got
+                        }
+                    } catch { e => fail parquet_error(url, e) }
+                }
+            } else {
+                if got_tail && foot >= FEW_BYTES && foot <= size { objstore.Files.expect(fd, size - foot, foot) }
+                std.sys.Fs.close_quiet(move fd)
+            }
+        }
+    }
     let m: std.ReadMap = open_map(path)?
     defer close_map(move m)
     let data: [u8] = m.view_of()
@@ -546,15 +620,44 @@ priv fn local_footer(url: str, whole: bool, mentioned: Option<Vec<str>>, ids: Ve
 }
 
 /// The footer of a local file with the statistics of the columns `named` (or matching `ids`), decoded by all workers, or nothing if it isn't large.
-priv fn large_footer(url: str, named: Vec<str>, ids: Vec<i32>, pool: objstore.Pool) -> Option<parquet.FileMetaData> needs { std.sys.Fs, std.tasks.Tasks } fails { ScanError } {
+priv fn large_footer(url: str, size: u64, named: Vec<str>, ids: Vec<i32>, pool: objstore.Pool) -> Option<parquet.FileMetaData> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     let path: str = objstore.local_path(url).clone()
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail .Store { error: .Local { path: path.clone(), kind: .Some(e.kind) } } }
+    let tail8: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let got_tail: bool = size >= 12 && objstore.read_whole(fd, size - 8, mut tail8[0..8])
+    let foot: u64 = if got_tail { parquet.footer_length(tail8) } else { 0 }
+    if !got_tail || foot < parquet.LARGE_FOOTER || foot > size {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let cap: u64 = footer_copy_cap(pool)
+    if foot <= cap {
+        let buf: Vec<u8> = Vec.filled(foot, 0)
+        let _ = std.slice.copy_from<u8>(mut buf[foot - 8..foot], tail8[0..8])
+        let began: u64 = std.perf.now_ns()
+        let ok: bool = objstore.read_whole(fd, size - foot, mut buf[0..foot - 8])
+        let took_ns: u64 = std.perf.now_ns() - began
+        std.sys.Fs.close_quiet(move fd)
+        if !ok { return .None }
+        if is_slow_local_read(foot - 8, took_ns) { pool.note_cold(url) }
+        if pool.fs_log_on() {
+            pool.note_fs("OPEN", path, 0, 0)
+            pool.note_fs("READ", path, foot, size - foot)
+        }
+        let read: Result<parquet.FileMetaData, u64> = parquet.read_metadata_split(buf, size, pool.workers(), |s: parquet.FileMetaData| -> Vec<bool> { leaves_matching(s, named, ids) }) catch { e => fail parquet_error(url, e) }
+        return match move read {
+            .Ok(got) => if got.row_groups.len() == 1 { .None } else { .Some(move got) },
+            .Err(_) => .None,
+        }
+    }
+    objstore.Files.expect(fd, size - foot, foot)
+    std.sys.Fs.close_quiet(move fd)
     let m: std.ReadMap = open_map(path)?
     defer close_map(move m)
     let data: [u8] = m.view_of()
-    let foot: u64 = parquet.footer_length(data)
-    if foot < parquet.LARGE_FOOTER || foot > data.len() { return .None }
+    if foot > data.len() { return .None }
     if pool.fs_log_on() {
-        let bytes: u64 = std.num.min(foot + 8, data.len())
+        let bytes: u64 = std.num.min(foot, data.len())
         pool.note_fs("OPEN", path, 0, 0)
         pool.note_fs("READ", path, bytes, data.len() - bytes)
     }
