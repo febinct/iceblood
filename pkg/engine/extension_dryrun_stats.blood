@@ -1,0 +1,129 @@
+/// Compressed column chunks for each row group not excluded by its bounds.
+namespace engine
+
+priv struct DryEstimate {
+    priv bytes: i64 = 0,
+    priv metadata: i64 = 0,
+    priv groups: u64 = 0,
+    priv total: u64 = 0,
+    priv files: u64 = 0,
+    priv missing: bool = false,
+}
+
+priv struct DryTest {
+    priv column: str,
+    priv op: sql.BinaryOp,
+    priv literal: str,
+}
+
+/// A cast of a literal is useful only if the target type and value
+/// are recognizable without evaluating the expression.
+priv fn dry_literal(e: sql.Expr) -> Option<str> {
+    match e {
+        .Text { value } => .Some(value.clone()),
+        .Number { text } => .Some(text.clone()),
+        .Bool(v) => .Some(if v { "true" } else { "false" }),
+        .Negate(.Number { text }) => .Some("-$text"),
+        .Cast { arg, to } if to.lists == 0 => {
+            let s = dry_literal(arg)?
+            let t = (try named_alone(to)).ok()?
+            if t is .Text | .Blob || t.is_number() && (try std.num.parse_f64(s)) is .Ok(_) { .Some(move s) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn dry_filter(e: sql.Expr, mut tests: Vec<DryTest>) -> bool {
+    let .Binary { op, left, right } = e else { return false }
+    if op == .And { return dry_filter(left, mut tests) && dry_filter(right, mut tests) }
+    if !(op is .Eq | .Greater | .GreaterEq | .Less | .LessEq) { return false }
+    if left is .Column { path, .. } && dry_literal(right) is .Some(v) {
+        tests.push(DryTest { column: std.text.lower(path[path.len() - 1]), op, literal: move v })
+    } else if right is .Column { path, .. } && dry_literal(left) is .Some(v) {
+        let reverse: sql.BinaryOp = match op {
+            .Less => .Greater, .LessEq => .GreaterEq, .Greater => .Less, .GreaterEq => .LessEq, _ => .Eq,
+        }
+        tests.push(DryTest { column: std.text.lower(path[path.len() - 1]), op: reverse, literal: move v })
+    } else { return false }
+    true
+}
+
+priv fn dry_bound(e: parquet.SchemaElement, raw: Vec<u8>) -> Option<str> {
+    let kind = leaf_type(e)
+    if kind == "BLOB" { return .Some(exec.show_bytes(.Blob, raw)) }
+    let .Text { value } = bound(e, kind, true, raw) else { return .None }
+    let t: exec.Type = match kind {
+        "DATE" => .Date, "TIME" => .Time, "TIMESTAMP" => .Timestamp, "TIMESTAMP_NS" => .TimestampNs,
+        "TIMESTAMP WITH TIME ZONE" => .TimestampTz, "TIMESTAMPTZ_NS" => .TimestampTzNs,
+        _ => return .Some(value.clone()),
+    }
+    .Some(exec.show_value(t, (try std.text.parse_i64(value)).ok()?))
+}
+
+priv fn dry_compare(literal: str, limit: str) -> Option<std.Ordering> {
+    if limit.len() == 0 { return .None }
+    if (try std.text.parse_i64(literal)) is .Ok(i) && (try std.text.parse_i64(limit)) is .Ok(j) { return .Some(i.cmp(j)) }
+    let a = (try std.num.parse_f64(literal)).ok()
+    let b = (try std.num.parse_f64(limit)).ok()
+    if a is .None && b is .None { return .Some(literal.cmp(limit)) }
+    if a is .Some(x) && b is .Some(y) && x.is_finite() && y.is_finite() {
+        return .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal })
+    }
+    .None
+}
+
+priv fn dry_pruned(p: DryTest, e: parquet.SchemaElement, d: parquet.ColumnMetaData) -> Option<bool> {
+    let .Some(s) = d.statistics else { return .None }
+    if !(s.has_min_value || s.has_legacy_min) || !(s.has_max_value || s.has_legacy_max) { return .None }
+    let min = if s.has_min_value { dry_bound(e, s.min_value)? } else { dry_bound(e, s.legacy_min)? }
+    let lo = dry_compare(p.literal, min)?
+    let max = if s.has_max_value { dry_bound(e, s.max_value)? } else { dry_bound(e, s.legacy_max)? }
+    let hi = dry_compare(p.literal, max)?
+    .Some(match p.op {
+        .Eq => lo == .Less || hi == .Greater,
+        .Less => lo != .Greater,
+        .LessEq => lo == .Less,
+        .Greater => hi != .Less,
+        .GreaterEq => hi == .Greater,
+        _ => false,
+    })
+}
+
+priv fn dry_bytes(sum: i64, n: i64) -> i64 fails { exec.Error } {
+    if n < 0 || sum > std.i64.MAX - n { fail wrong("invalid Parquet byte count for dryrun") }
+    sum + n
+}
+
+priv fn dry_file(plan: DryScan, file: scan.PlainFile, m: parquet.FileMetaData, mut estimate: DryEstimate) fails { exec.Error } {
+    if m.footer_at > file.size { fail wrong("invalid Parquet footer offset") }
+    estimate.metadata = dry_bytes(estimate.metadata, (file.size - m.footer_at).to_i64())?
+    estimate.total += m.row_groups.len()
+    let before = estimate.groups
+    let all = plan.columns.contains("*")
+    let leaves: Vec<u64> = [i for i in 1..m.schema.len() if (m.schema[i].num_children ?? 0) <= 0]
+    for group in m.row_groups {
+        if group.columns.len() != leaves.len() { fail wrong("Parquet row group does not match schema") }
+        let bytes: i64 = 0
+        let checked: u64 = 0
+        let pruned = false
+        for k in 0..leaves.len() {
+            let .Some(d) = group.columns[k].meta_data else { fail wrong("missing Parquet column metadata") }
+            if d.path_in_schema.len() == 0 { fail wrong("missing Parquet column path") }
+            let column = std.text.lower(d.path_in_schema[0])
+            if all || plan.columns.contains(column) { bytes = dry_bytes(bytes, d.total_compressed_size)? }
+            if plan.complex || d.path_in_schema.len() != 1 { continue }
+            for p in plan.tests {
+                if p.column != column { continue }
+                if dry_pruned(p, m.schema[leaves[k]], d) is .Some(skip) {
+                    if skip { pruned = true }
+                    checked += 1
+                }
+            }
+        }
+        if !plan.complex && !pruned && checked < plan.tests.len() { estimate.missing = true }
+        if pruned { continue }
+        estimate.bytes = dry_bytes(estimate.bytes, bytes)?
+        estimate.groups += 1
+    }
+    if estimate.groups > before { estimate.files += 1 }
+}

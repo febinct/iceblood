@@ -1,0 +1,136 @@
+/// The dryrun package opens a private DuckDB connection during bind. Use the
+/// caller's Parquet reader and access checks instead. Only the outer argument
+/// is bound. Expressions of the SELECT being estimated never run.
+namespace engine
+
+priv fn dryrun_table(f: extension.Function) -> bool {
+    f.extension_name == "dryrun" && f.name == "dryrun" && f.sql_function() && f.dynamic() && !f.aggregate &&
+        f.args == [4u64] && f.positional == 1 && f.optional == 0 && f.flags & (extension.VARIADIC | extension.TABLE_INPUT_MASK) == 0
+}
+
+priv struct DryScan {
+    priv paths: Vec<str> = [],
+    priv columns: Vec<str>,
+    priv tests: Vec<DryTest> = [],
+    priv complex: bool = false,
+    priv notes: Vec<str> = [],
+}
+
+priv fn dry_note(mut scan: DryScan, note: str) {
+    if !scan.notes.contains(note) { scan.notes.push(note.clone()) }
+}
+
+priv fn dry_path(mut scan: DryScan, path: str) fails { exec.Error } {
+    let low = std.text.lower(path)
+    if low.contains(".parquet") {
+        if (low.starts_with("https://") || low.starts_with("http://")) && path.contains("*") {
+            fail wrong("dryrun does not support HTTP/HTTPS globbing; use explicit file URLs or read_parquet([...])")
+        }
+        if !scan.paths.contains(path) { scan.paths.push(path.clone()) }
+    } else if low.contains(".csv") || low.contains(".json") {
+        fail wrong("dryrun only supports Parquet scans in v1")
+    } else { dry_note(mut scan, "catalog table scan not analyzable in v1") }
+}
+
+priv fn dry_paths(mut scan: DryScan, arg: sql.Expr) fails { exec.Error } {
+    match arg {
+        .Text { value } => dry_path(mut scan, value)?,
+        .Call { call } if call.name is "list_value" | "array_value" => {
+            for e in call.args { dry_paths(mut scan, e)? }
+        }
+        _ => fail wrong("dryrun requires explicit Parquet file paths"),
+    }
+}
+
+priv fn dry_source(mut scan: DryScan, t: sql.TableRef) fails { exec.Error } {
+    match t {
+        .Table { path, .. } if path.len() == 1 => dry_path(mut scan, path[0])?,
+        .Function { name, args, .. } => {
+            let low = std.text.lower(name)
+            if low is "read_parquet" | "parquet_scan" && args.len() == 1 { dry_paths(mut scan, args[0])? }
+            else if sql.is_csv_reader(low) || sql.is_json_reader(low) { fail wrong("dryrun only supports Parquet scans in v1") }
+            else { dry_note(mut scan, "table function not analyzable") }
+        }
+        .Join { left, right, .. } => {
+            dry_note(mut scan, "join scan bytes estimated independently per Parquet leaf")
+            dry_source(mut scan, left)?
+            dry_source(mut scan, right)?
+        }
+        _ => dry_note(mut scan, "table reference not analyzable in v1"),
+    }
+}
+
+priv fn dry_body(mut scan: DryScan, body: sql.Body, ordered: bool, branch: bool) fails { exec.Error } {
+    match body {
+        .Nested { query } => dry_body(mut scan, query.body, ordered || query.order.len() > 0, branch)?,
+        .Set { left, right, .. } => {
+            dry_note(mut scan, "set operation scan bytes estimated as sum of Parquet leaf scans")
+            // A predicate in one branch can't prune a file read by another.
+            dry_body(mut scan, left, false, true)?
+            dry_body(mut scan, right, false, true)?
+        }
+        .Select { select } => {
+            if select.from.len() > 1 { dry_note(mut scan, "join scan bytes estimated independently per Parquet leaf") }
+            for t in select.from { dry_source(mut scan, t)? }
+            if !scan.columns.contains("*") {
+                if select.group.len() > 0 { dry_note(mut scan, "grouping expressions included in required columns with low confidence") }
+                if select.having.len() > 0 { dry_note(mut scan, "having expression included in required columns with low confidence") }
+                if select.qualify.len() > 0 { dry_note(mut scan, "qualify expression included in required columns with low confidence") }
+                if ordered { dry_note(mut scan, "order expressions included in required columns with low confidence") }
+                if select.on.len() > 0 { dry_note(mut scan, "distinct expressions included in required columns with low confidence") }
+            }
+            if !branch {
+                for e in select.filter {
+                    if !dry_filter(e, mut scan.tests) {
+                        scan.complex = true
+                        dry_note(mut scan, "filter not analyzable, assumed all row groups")
+                    }
+                }
+            }
+        }
+        .Values { .. } => fail wrong("dryrun requires a SELECT over Parquet file paths"),
+    }
+}
+
+priv fn dry_query(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, known: Vec<exec.Ex>, at: u64) -> DryScan fails { exec.Error } {
+    let bad = at_error(at, "dryrun requires a non-NULL constant SQL string")
+    if args.len() != 1 || named.len() != 0 || has_query(args[0]) { fail bad }
+    let b = new_binder([], known)
+    b.calls.push(new_calls("an argument of a table function"))
+    let x = bind_expr(mut b, args[0])?
+    if x.typ != .Text || !cache_expression(x) || x.draws() || !x.within([]) { fail bad }
+    let v = exec.constant(x)?
+    if v.op != .Const { fail bad }
+    let statements = sql.split(v.s) catch { sql.SyntaxError { what, .. } => fail at_error(at, what) }
+    if statements.len() != 1 { fail at_error(at, "dryrun only supports exactly one SQL statement") }
+    let q = sql.parse(v.s) catch { sql.SyntaxError { what, .. } => fail at_error(at, "dryrun only supports read-only SELECT queries: $what") }
+    let names = names_in(q)
+    let scan = DryScan { columns: move names.columns }
+    dry_body(mut scan, q.body, q.order.len() > 0, false)?
+    if scan.paths.len() == 0 { fail at_error(at, "dryrun v1 requires Parquet file paths in the query text") }
+    move scan
+}
+
+priv fn dryrun_view(args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, known: Vec<exec.Ex>, at: u64, ld: Lockdown, pool: objstore.Pool) -> sql.Query
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let plan = dry_query(args, named, known, at)?
+    let patterns = allowed_patterns(ld, plan.paths)?
+    let files = scan.find_files(patterns, ".parquet", false, pool) catch { e => fail file_error(e) }
+    check_plain_files_exec(ld, files)?
+    let metas = scan.read_footers(files, pool, true) catch { e => fail file_error(e) }
+    let estimate = DryEstimate {}
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..files.len() {
+        if seen.contains(files[i].name) { continue }
+        seen.insert(files[i].name.clone(), true)
+        dry_file(plan, files[i], metas[i], mut estimate)?
+    }
+    let confidence = if plan.complex { "low" } else if plan.tests.len() > 0 { "medium" } else if plan.notes.len() > 0 { "low" } else { "high" }
+    if estimate.missing { dry_note(mut plan, "some filter stats unavailable, assumed matching row groups") }
+    typed_values_query([
+        ("estimated_bytes", "bigint"), ("estimated_files", "bigint"), ("estimated_row_groups", "bigint"),
+        ("total_row_groups", "bigint"), ("confidence", "varchar"), ("notes", "varchar"), ("estimated_metadata_bytes", "bigint"),
+    ], [[figure(estimate.bytes), number_of(estimate.files), number_of(estimate.groups), number_of(estimate.total),
+        word(confidence), word(std.text.join(plan.notes, "; ")), figure(estimate.metadata)]])
+}
