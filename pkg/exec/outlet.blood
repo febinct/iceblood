@@ -227,8 +227,15 @@ pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet, tight: bool, from
     let room: u64 = std.num.max(p.room / 2, std.num.min(p.room, LEAST_GATHERED))
     let most: u64 = std.num.min(room, o.most) / (if short && w.fed >= o.partitions() * WORTH_PILING { TIGHT } else { 1 })
     let kept_bytes: u64 = if from == 0 { 0 } else { kept_own_size(w, w.kept_before(p, from).0) }
-    if w.error is .Some(_) || w.fed == 0 || (!(if w.in_run { w.is_group(o) } else { w.fed + BATCH > o.opt.group_rows }) && std.u64.saturating_sub(w.gathered(p), kept_bytes) <= std.num.max(most, w.floor * 2)) { return }
-    w.hand_all(cx, o, short, from)
+    let exact: bool = o.opt.full_groups && o.form is .None && o.flow is .None && o.splits.len() == 0
+    let by_rows: bool = if exact { w.fed >= o.opt.group_rows } else if w.in_run { w.is_group(o) } else { w.fed + BATCH > o.opt.group_rows }
+    let by_mem: bool = std.u64.saturating_sub(w.gathered(p), kept_bytes) > std.num.max(most, w.floor * 2)
+    if w.error is .Some(_) || w.fed == 0 || (!by_rows && !by_mem) { return }
+    if exact && w.in_run {
+        w.leave_into_line(cx, o, from, by_mem, true)
+        return
+    }
+    w.hand_all(cx, o, short, from, exact && !by_mem)
 }
 
 /// Sends what workers still have at the end: with partitions all of it, else what makes a row group worth reading. The rest is the
@@ -250,7 +257,12 @@ pub fn Context.hand_last(cx: Context, mut ws: Vec<Worker>, o: Outlet) needs { st
 
 /// Whether what the worker gathered has a quarter of a row group's rows, or takes an eighth of the bytes that it may. Many workers have
 /// half a row group each at the end on average, and putting those rows into one table takes longer than reading a few more row groups.
-priv fn Worker.is_worth_sending(w: Worker, cx: Context, o: Outlet) -> bool { w.fed > 0 && (o.flow is .Some(_) || w.fed >= o.opt.group_rows / 4 || w.gathered(cx.progs[w.branch]) >= o.most / 8) }
+priv fn Worker.is_worth_sending(w: Worker, cx: Context, o: Outlet) -> bool {
+    if w.fed == 0 { return false }
+    if o.flow is .Some(_) { return true }
+    if o.opt.full_groups && o.form is .None { return w.fed >= o.opt.group_rows }
+    w.fed >= o.opt.group_rows / 4 || w.gathered(cx.progs[w.branch]) >= o.most / 8
+}
 
 /// Bytes of rows that a worker may gather for a row group whatever the limit. With fewer, row groups get too small.
 priv const LEAST_GATHERED: u64 = 16_777_216
@@ -261,8 +273,40 @@ priv const TIGHT: u64 = 4
 /// Rows of each partition that are worth putting on piles, on average.
 priv const WORTH_PILING: u64 = 32
 
-/// Sends all that the worker gathered.
-pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = false, keep_from: u64 = 0) {
+/// Copies rows `rows` out of `src_cols` (and `lead_cols` for indices `< lead`) into fresh columns,
+/// dictionaries and nested parts so they survive [[Worker.forget]].
+priv fn save_worker_tail(w: Worker, cx: Context, p: Prog, names: [Names], kept: [bool], lead: u64, lead_cols: [Col], src_cols: [Col], rows: Vec<u32>) -> (Vec<Col>, Vec<Kept>, Vec<parquet.StrTable>) {
+    let tail_own: Vec<parquet.StrTable> = [parquet.StrTable.in_line() for _ in 0..w.own.len()]
+    let tail_cols: Vec<Col> = []
+    for c in 0..p.outs.len() {
+        let src: view Col = if c < lead { lead_cols[c] } else { src_cols[c] }
+        let sub: Col = src.take_rows(rows)
+        if names[c] is .Own(d) && !kept[d] && !p.keeps.any(|kp: Keep| -> bool { kp.col == c }) {
+            let there: Vec<u64> = if sub.nulls { [i for i in 0..sub.vals.len() if sub.has(i)] } else { [] }
+            let ids: Vec<u64> = if sub.nulls { [sub.vals[i].to_u64() for i in there] } else { [v.to_u64() for v in sub.vals] }
+            let fresh: Vec<i64> = []
+            tail_own[d].gather_from(w.own[d], ids, mut fresh)
+            if sub.nulls { for i in 0..there.len() { sub.vals[there[i]] = fresh[i] } } else { sub.vals = move fresh }
+        }
+        tail_cols.push(move sub)
+    }
+    let tail_apart: Vec<Kept> = copy_kept_tail(w, cx, p, src_cols, rows, mut tail_cols)
+    (move tail_cols, move tail_apart, move tail_own)
+}
+
+/// Restores rows saved by [[save_worker_tail]] onto `w` after [[Worker.forget]].
+priv fn restore_worker_tail(mut w: Worker, kept: [bool], move tail_cols: Vec<Col>, move tail_apart: Vec<Kept>, move tail_own: Vec<parquet.StrTable>, rem: u64) {
+    let own: Vec<parquet.StrTable> = move tail_own
+    for d in 0..w.own.len() {
+        if !kept[d] { w.own[d] = std.mem.replace<parquet.StrTable>(mut own[d], parquet.StrTable.gone()) }
+    }
+    w.cols = move tail_cols
+    w.apart = move tail_apart
+    w.fed = rem
+}
+
+/// Sends all that the worker gathered, or with `keep_tail` only exact full row groups while keeping the trailing remainder.
+pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = false, keep_from: u64 = 0, keep_tail: bool = false) {
     let p: view Prog = cx.progs[w.branch]
     if w.error is .Some(_) || w.fed == 0 { return }
     if o.shut.load(.Acquire) { return w.stop(.Disk { what: "the rows can't be written" }) }
@@ -293,7 +337,34 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
         r.cols.push(lead[c].clone())
         names.push(names[c])
     }
-    if n == 0 || (o.splits.len() > 0 && o.lead > 0) { o.put(.Group { rows: 0, chunks: [], lead: std.mem.take(mut lead), part: [] }) }
+    let rem: u64 = if keep_tail { n % o.opt.group_rows } else { 0 }
+    let tail_cols: Vec<Col> = []
+    let tail_apart: Vec<Kept> = []
+    let tail_own: Vec<parquet.StrTable> = []
+    if rem > 0 {
+        let take: u64 = n - rem
+        let keep_rows: Vec<u32> = if order.len() > 0 { order[take..n].to_vec() } else { [i.to_u32() for i in take..n] }
+        let (tc, ta, to) = save_worker_tail(w, cx, p, names, kept, o.lead, lead, r.cols, keep_rows)
+        tail_cols = move tc
+        tail_apart = move ta
+        tail_own = move to
+        if chosen {
+            let keep_lead: Vec<u32> = []
+            if order.len() == 0 {
+                for i in 0..take { keep_lead.push(i.to_u32()) }
+            } else {
+                let held_mark: Vec<bool> = Vec.filled<bool>(r.n, false)
+                for row in order[take..n] { held_mark[row.to_u64()] = true }
+                for i in 0..r.n { if !held_mark[i] { keep_lead.push(i.to_u32()) } }
+                order.truncate(take)
+            }
+            lead = [x.take_rows(keep_lead) for x in lead]
+        }
+        n = take
+    }
+    if (n == 0 && (lead.len() == 0 || lead[0].vals.len() > 0)) || (o.splits.len() > 0 && o.lead > 0) {
+        if lead.len() > 0 && lead[0].vals.len() > 0 { o.put(.Group { rows: 0, chunks: [], lead: std.mem.take(mut lead), part: [] }) }
+    }
     if n > 0 && o.splits.len() > 0 {
         let files: Vec<scan.Write> = []
         let all: bool = o.pile_up(cx, mut r, order, names, w.own, cx.dicts, if tight { o.room / TIGHT } else { o.room }, mut files)
@@ -306,7 +377,7 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
     let parts: u64 = (n + o.opt.group_rows - 1) / o.opt.group_rows
     let sc: pqwrite.Scratch = pqwrite.Scratch.new()
     let first: Place = if w.in_run { w.from } else { Place {} }
-    if w.in_run { o.note_sent(first) }
+    if w.in_run && parts > 0 { o.note_sent(first) }
     let sent: u64 = 0
     for k in 0..parts {
         if o.form is .Some(f) {
@@ -341,8 +412,9 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
             sent += 1
         }
     }
-    if w.in_run { w.from = nth_place(first, std.num.max(sent, 1)) }
+    if w.in_run && sent > 0 { w.from = nth_place(first, sent) }
     w.forget(cx, keep_from)
+    if rem > 0 { restore_worker_tail(mut w, kept, move tail_cols, move tail_apart, move tail_own, rem) }
     w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
 }
 

@@ -1,6 +1,7 @@
-"""sizes.py ICEBLOOD SEED TABLES: tables with random write.parquet.row-group-size-bytes, page-size-bytes, page-row-limit and dict-size-bytes, filled in
-storage order, sorted and partitioned, then changed and compacted. The headers of all pages are read here, and none may be over a limit. PyArrow and
-DuckDB read the files, and iceblood and PyIceberg the tables, against the rows that DuckDB made."""
+"""sizes.py ICEBLOOD SEED TABLES: tables with random write.parquet.row-group-size-bytes, row-group-limit, row-group-size, page-size-bytes, page-row-limit
+and dict-size-bytes, filled in storage order, sorted and partitioned, then changed and compacted. The headers of all pages are read here, and none may be
+over a limit; when row-group-limit or row-group-size is set and nothing else ended a row group, at most one row group per file may be under it. PyArrow
+and DuckDB read the files, and iceblood and PyIceberg the tables, against the rows that DuckDB made."""
 import glob,os,random,shutil,subprocess,sys,tempfile
 import duckdb,pyarrow as pa,pyarrow.parquet as pq
 from pyiceberg.table import StaticTable
@@ -33,11 +34,15 @@ def header(b,at):
     return (h:=struct()) and (at,h)
 def look(f,lim,seen):
     """Holds each row group, page and dictionary of `f` against its limit."""
-    b=open(f,'rb').read(); m=pq.ParquetFile(f).metadata
+    b=open(f,'rb').read(); m=pq.ParquetFile(f).metadata; under=0; byte_hit=False
     for g in range(m.num_row_groups):
         r=m.row_group(g); cs=[r.column(c) for c in range(r.num_columns)]
         size=sum(c.total_uncompressed_size if lim['plain'] else c.total_compressed_size for c in cs); seen['groups']+=1
         if size>lim['group'] and r.num_rows>100: sys.exit(f'{f}: row group {g} has {size} bytes, {r.num_rows} rows, the limit is {lim["group"]} (seed {SEED})')
+        if lim['rg_rows'] is not None:
+            if r.num_rows>lim['rg_rows']: sys.exit(f'{f}: row group {g} has {r.num_rows} rows, the limit is {lim["rg_rows"]} (seed {SEED})')
+            if r.num_rows<lim['rg_rows']: under+=1
+            if size*2>=lim['group']: byte_hit=True
         for c in cs:
             at=c.dictionary_page_offset or c.data_page_offset; end=at+c.total_compressed_size; flat='list' not in c.path_in_schema
             while at<end:
@@ -49,16 +54,28 @@ def look(f,lim,seen):
                 # A page ends with the value that reaches the limit. Levels, and the lengths and blocks of differences, come on top.
                 if h[2]>lim['page']+n//2+400 and n>1: sys.exit(f'{f}: a page of {c.path_in_schema} has {h[2]} bytes, {n} values, the limit is {lim["page"]} (seed {SEED})')
                 if flat and n>lim['rows']: sys.exit(f'{f}: a page of {c.path_in_schema} has {n} rows, the limit is {lim["rows"]} (seed {SEED})')
+    if lim['rg_rows'] is not None and not byte_hit and len(b)<128*1024*1024 and under>1:
+        sys.exit(f'{f}: {under} of {m.num_row_groups} row groups are under row-group limit {lim["rg_rows"]} without hitting byte limit {lim["group"]} (seed {SEED})')
 seen=dict(groups=0,pages=0,dicts=0)
 for k in range(TABLES):
     n=rnd.choice([1,150,30000,300000,600000]); v=rnd.choice([2,3])
-    lim=dict(group=rnd.choice([1000,200_000,3_000_000,134_217_728]),page=rnd.choice([1,1000,50_000,1_048_576]) if n<=30000 else rnd.choice([5000,50_000,1_048_576,8_000_000]),rows=rnd.choice([50,1000,20_000,1_000_000]),dict=rnd.choice([100,10_000,2_097_152]),plain=rnd.random()<.3)
+    rg_choices=[None,1000,7500,50_000,400_000] if n<=30000 else [None,25_000,150_000,400_000,800_000]
+    rg_lim=rnd.choice(rg_choices); rg_sz=rnd.choice(rg_choices)
+    if k==0 and rg_lim is None and rg_sz is None: rg_lim=400_000
+    rg_rows=min(x for x in (rg_lim,rg_sz) if x is not None) if (rg_lim is not None or rg_sz is not None) else None
+    lim=dict(group=rnd.choice([1000,200_000,3_000_000,134_217_728]),page=rnd.choice([1,1000,50_000,1_048_576]) if n<=30000 else rnd.choice([5000,50_000,1_048_576,8_000_000]),rows=rnd.choice([50,1000,20_000,1_000_000]),dict=rnd.choice([100,10_000,2_097_152]),plain=rnd.random()<.3,rg_rows=rg_rows)
     if n>30000: lim['group']=max(lim['group'],200_000)
-    dels=dict(lim,group=rnd.choice([2000,1_000_000]),rows=rnd.choice([200,7000]))
+    if rg_rows is not None and rnd.random()<.5: lim['group']=134_217_728
+    del_rg=rnd.choice([None,200,5000])
+    dels=dict(lim,group=rnd.choice([2000,1_000_000]),rows=rnd.choice([200,7000]),rg_rows=del_rg if del_rg is not None else rg_rows)
     props={'row-group-size-bytes':lim['group'],'page-size-bytes':lim['page'],'page-row-limit':lim['rows'],'dict-size-bytes':lim['dict'],'row-group-size-track-uncompressed':str(lim['plain']).lower()}
+    if rg_lim is not None: props['row-group-limit']=rg_lim
+    if rg_sz is not None: props['row-group-size']=rg_sz
     codec=rnd.choice([None,'zstd','snappy','none'])
     if codec: props['compression-codec']=codec
-    ps=', '.join([f"'write.parquet.{a}' = '{b}'" for a,b in props.items()]+[f"'write.delete.parquet.row-group-size-bytes' = '{dels['group']}'",f"'write.delete.parquet.page-row-limit' = '{dels['rows']}'",f"'format-version' = '{v}'"])
+    del_props=[f"'write.delete.parquet.row-group-size-bytes' = '{dels['group']}'",f"'write.delete.parquet.page-row-limit' = '{dels['rows']}'"]
+    if del_rg is not None: del_props.append(f"'write.delete.parquet.{rnd.choice(['row-group-limit','row-group-size'])}' = '{del_rg}'")
+    ps=', '.join([f"'write.parquet.{a}' = '{b}'" for a,b in props.items()]+del_props+[f"'format-version' = '{v}'"])
     src=f'{W}/src.parquet'; con.execute(f"CREATE OR REPLACE TABLE T AS SELECT {COLS} FROM (SELECT i, (hash(i + {k}) >> 2)::BIGINT AS h FROM range({n}) t(i))"); con.execute(f"COPY T TO '{src}'")
     part=rnd.choice(['',' PARTITIONED BY (p)']); order=rnd.choice(['',' ORDER BY words',' ORDER BY few, id'])
     ice(f"CREATE TABLE t{k}{part} WITH ({ps}) AS SELECT * FROM '{src}'{order}")

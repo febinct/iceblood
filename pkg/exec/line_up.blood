@@ -79,10 +79,16 @@ pub fn Outlet.relieve(o: Outlet) -> bool {
     true
 }
 
+/// Bytes that waiting runs may hold together, and that one gathered row group may take in [[Outlet.find_runs]].
+priv fn Outlet.line_limit(o: Outlet) -> u64 {
+    if o.opt.full_groups && o.form is .None { std.num.min(o.room / 2, std.u64.saturating_mul(o.units, QUEUE_UNIT)) } else { o.room / 2 }
+}
+
 /// The remainder that takes most, if all together take too much. Where it was, a gap stays.
 priv fn Outlet.take_largest(o: Outlet) -> Option<Vec<Remainder>> {
+    let limit: u64 = o.line_limit()
     o.line_up.with(|mut l: LineUp| -> Option<Vec<Remainder>> {
-        if l.size().1 < o.room / 2 { return .None }
+        if l.size().1 < limit { return .None }
         let k: u64 = 0
         for i in 1..l.waiting.len() { if l.waiting[i].bytes >= l.waiting[k].bytes { k = i } }
         let at: Place = l.waiting[k].at
@@ -132,6 +138,8 @@ priv fn LineUp.size(l: LineUp) -> (u64, u64) { l.waiting.fold((0, 0), |n: (u64, 
 /// Finds the rows in the line that nothing can join any more, as runs of stretches that follow each other, each of at most `most` rows. All
 /// branches are settled if `rank` is none.
 priv fn Outlet.find_runs(o: Outlet, branch: u64, rank: Option<u64>, most: u64) {
+    let exact: bool = o.opt.full_groups && o.form is .None
+    let max_bytes: u64 = if exact { o.line_limit() } else { o.most }
     o.line_up.with(|mut l: LineUp| -> () {
         l.note_settled(branch, rank ?? 0)
         let out: Vec<Vec<Remainder>> = []
@@ -150,6 +158,59 @@ priv fn Outlet.find_runs(o: Outlet, branch: u64, rank: Option<u64>, most: u64) {
         for given in move all {
             let s: Remainder = move given
             let b: u64 = s.at.group >> RANK_BITS
+            if exact {
+                if rank is .Some(_) && (b > ended || s.at.group >= (if b < l.settled.len() { l.settled[b] } else { 0 })) {
+                    if run.len() > 0 {
+                        left.append_move(std.mem.take(mut run))
+                        rows = 0
+                        bytes = 0
+                    }
+                    left.push(move s)
+                    continue
+                }
+                if s.rows == 0 {
+                    if run.len() > 0 {
+                        out.push(std.mem.take(mut run))
+                        rows = 0
+                        bytes = 0
+                    }
+                    continue
+                }
+                loop {
+                    if run.len() > 0 && bytes + s.bytes > max_bytes {
+                        out.push(std.mem.take(mut run))
+                        rows = 0
+                        bytes = 0
+                    }
+                    if rows + s.rows < most {
+                        rows += s.rows
+                        bytes += s.bytes
+                        run.push(move s)
+                        break
+                    }
+                    if rows + s.rows == most {
+                        run.push(move s)
+                        out.push(std.mem.take(mut run))
+                        rows = 0
+                        bytes = 0
+                        break
+                    }
+                    let need: u64 = most - rows
+                    let was_empty: bool = run.len() == 0
+                    let at: Place = s.at
+                    let Remainder { pile, .. } = move s
+                    let .Some(p) = move pile else { break }
+                    let tail: Pile = p.split_at(need)
+                    let (head_bytes, tail_n, tail_bytes): (u64, u64, u64) = (p.bytes, tail.n, tail.bytes)
+                    run.push(Remainder { at: at, pile: .Some(move p), rows: need, bytes: head_bytes })
+                    out.push(std.mem.take(mut run))
+                    rows = 0
+                    bytes = 0
+                    let next_at: Place = if was_empty { Place { group: at.group, row: at.row + 1 } } else { at }
+                    s = Remainder { at: next_at, pile: .Some(move tail), rows: tail_n, bytes: tail_bytes }
+                }
+                continue
+            }
             // Between the rows of two branches others can come until the first one is done, and those between them of which nothing waits.
             if rank is .Some(_) && b != last && b > ended {
                 left.append_move(std.mem.take(mut run))
@@ -176,23 +237,32 @@ priv fn Outlet.find_runs(o: Outlet, branch: u64, rank: Option<u64>, most: u64) {
                 continue
             }
             let n: u64 = s.rows
-            if (n == 0 || rows + n > most || bytes + s.bytes > o.most) && run.len() > 0 {
+            if n == 0 {
+                if run.len() > 0 {
+                    if behind { keep_gap(mut left, run[0].at, fresh) }
+                    fresh = false
+                    out.push(std.mem.take(mut run))
+                    rows = 0
+                    bytes = 0
+                } else if behind {
+                    keep_gap(mut left, s.at, fresh)
+                    fresh = false
+                }
+                continue
+            }
+            if (rows + n > most || bytes + s.bytes > o.most) && run.len() > 0 {
                 if behind { keep_gap(mut left, run[0].at, fresh) }
                 fresh = false
                 out.push(std.mem.take(mut run))
                 rows = 0
                 bytes = 0
-            } else if n == 0 && behind {
-                keep_gap(mut left, s.at, fresh)
-                fresh = false
             }
-            if n == 0 { continue }
             rows += n
             bytes += s.bytes
             run.push(move s)
         }
         if rank is .None && run.len() > 0 { out.push(std.mem.take(mut run)) }
-        put_by(mut left, mut out, move run, stretch > 0 && rows >= most / 4 * 3, fresh)
+        put_by(mut left, mut out, move run, !exact && stretch > 0 && rows >= most / 4 * 3, fresh)
         l.waiting = move left
         for r in out { l.leaving.push(r[0].at) }
         l.runs.append_move(move out)
@@ -253,11 +323,13 @@ priv fn Outlet.tell_upto(o: Outlet) {
 /// that at the end of the query all have some to encode, in [[Outlet.send_waiting]]. If the scan `ends`, with no more row groups than workers, that is soon.
 /// The same goes for the stretches `behind` that, see [[scan.Sink.settled]]: one row group that comes late doesn't hold up all others.
 pub fn Outlet.settle(o: Outlet, branch: u64, rank: u64, workers: u64, ends: bool, behind: Vec<(u64, u64)> = []) -> bool {
+    let limit: u64 = o.line_limit()
+    let need_rows: u64 = if o.opt.full_groups && o.form is .None { o.opt.group_rows } else { o.opt.group_rows * workers }
     if !o.line_up.with(|mut l: LineUp| -> bool {
         l.note_settled(branch, rank)
         l.note_behind(branch, behind)
         let (rows, bytes): (u64, u64) = l.size()
-        l.asked || !ends && (l.runs.len() > 0 || rows >= o.opt.group_rows * workers) || bytes >= std.num.min(o.room / 2, WAITING_BYTES * workers) || l.waiting.len() >= LONGEST_LINE
+        l.asked || !ends && (l.runs.len() > 0 || rows >= need_rows) || bytes >= std.num.min(limit, WAITING_BYTES * workers) || l.waiting.len() >= LONGEST_LINE
     }) { return true }
     o.find_runs(branch, .Some(rank), o.opt.group_rows)
     // One row group that was late can settle many runs. Each worker that comes by takes one of them, so that not one has to encode them all.
@@ -284,7 +356,8 @@ priv fn Outlet.next_run(o: Outlet) -> Option<(Vec<Remainder>, u64, u64)> {
 pub fn Outlet.send_waiting(o: Outlet, workers: u64) needs { std.tasks.Tasks } {
     // With little left, all workers get some of it, in row groups of at least a quarter of the size, see [[Worker.is_worth_sending]].
     let (rows, _) = o.line_up.with(|mut l: LineUp| -> (u64, u64) { l.size() })
-    o.find_runs(0, .None, std.num.clamp(rows / std.num.max(workers, 1), o.opt.group_rows / 4, o.opt.group_rows))
+    let most: u64 = if o.opt.full_groups && o.form is .None { o.opt.group_rows } else { std.num.clamp(rows / std.num.max(workers, 1), o.opt.group_rows / 4, o.opt.group_rows) }
+    o.find_runs(0, .None, most)
     let ks: Vec<u64> = o.line_up.with(|mut l: LineUp| -> Vec<u64> { [k for k in 0..l.runs.len()] })
     let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(ks, 1, |_: u64| -> bool { if o.next_run() is .Some((run, _, _)) { o.send_run(move run) } else { true } })
 }
@@ -367,26 +440,53 @@ pub fn Worker.leave_run(mut w: Worker, cx: Context, o: Outlet) {
         return
     }
     let p: view Prog = cx.progs[w.branch]
+    let exact: bool = o.opt.full_groups && o.form is .None && o.flow is .None && o.splits.len() == 0
+    if exact {
+        w.leave_into_line(cx, o, 0, true, false)
+        w.in_run = false
+        return
+    }
     if w.fed >= o.opt.group_rows / 2 || w.gathered(p) >= o.most / 2 {
         w.hand_all(cx, o)
         w.in_run = false
         return
     }
     w.in_run = false
+    w.leave_into_line(cx, o, 0, true, false)
+}
+
+/// Moves gathered rows from `w` into [[LineUp]]. When `!by_mem` and `w.fed` exceeds a multiple of
+/// `group_rows`, leaves the exact full row groups in [[LineUp]] and keeps the trailing remainder on `w`.
+pub fn Worker.leave_into_line(mut w: Worker, cx: Context, o: Outlet, keep_from: u64, by_mem: bool, relieve: bool) {
     if o.shut.load(.Acquire) { return w.stop(.Disk { what: "the rows can't be written" }) }
+    let p: view Prog = cx.progs[w.branch]
+    let (kept, _) = w.kept_before(p, keep_from)
     let names: Vec<Names> = [p.meta[x.to_u64()].names for x in p.outs]
     let types: Vec<Type> = [c.typ for c in w.cols]
+    let rem: u64 = if !by_mem && w.fed > o.opt.group_rows { w.fed % o.opt.group_rows } else { 0 }
+    let take: u64 = w.fed - rem
+    let tail_cols: Vec<Col> = []
+    let tail_apart: Vec<Kept> = []
+    let tail_own: Vec<parquet.StrTable> = []
+    if rem > 0 {
+        let keep_rows: Vec<u32> = [i.to_u32() for i in take..w.fed]
+        let (tc, ta, to) = save_worker_tail(w, cx, p, names, kept, 0, [], w.cols, keep_rows)
+        tail_cols = move tc
+        tail_apart = move ta
+        tail_own = move to
+        for c in mut w.cols { c.truncate(take) }
+    }
     let out: Pile = Pile.new([], types)
     let nested: Vec<u64> = out.take_kept(mut w, cx, p)
-    // Texts go along with the table they are in, unless that is another column's too or most of it is of rows that were dropped.
+    // Texts go along with the table they are in, unless that is another column's too, kept for earlier instructions, or most of it is of rows that were dropped.
     let copied: Vec<bool> = []
     for c in 0..w.cols.len() {
         copied.push(match names[c] {
-            .Own(d) => w.has_strays(p, d) || names[..c].any(|x: Names| -> bool { x is .Own(e) && e == d }),
+            .Own(d) => kept[d] || w.has_strays(p, d) || names[..c].any(|x: Names| -> bool { x is .Own(e) && e == d }),
             .Shared(_) => true,
             _ => false,
         })
-        if copied[c] && !nested.contains(c) { out.add(c, w.cols[c], table_of(w.own, cx.dicts, names[c]), 0, w.fed) }
+        if copied[c] && !nested.contains(c) { out.add(c, w.cols[c], table_of(w.own, cx.dicts, names[c]), 0, take) }
     }
     for c in 0..w.cols.len() {
         if copied[c] || nested.contains(c) { continue }
@@ -395,8 +495,12 @@ pub fn Worker.leave_run(mut w: Worker, cx: Context, o: Outlet) {
         fit_values(mut out.cols[c])
     }
     w.cols = [Col.new(t, 0) for t in types]
-    out.n = w.fed
+    out.n = take
     w.fed = 0
     o.leave_rows(w.from, move out)
-    w.forget(cx)
+    if relieve { w.from = nth_place(w.from, std.num.max((take + o.opt.group_rows - 1) / o.opt.group_rows, 1)) }
+    w.forget(cx, keep_from)
+    if rem > 0 { restore_worker_tail(mut w, kept, move tail_cols, move tail_apart, move tail_own, rem) }
+    w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
+    if relieve && !o.relieve() { w.stop(.Disk { what: "the rows can't be written" }) }
 }
