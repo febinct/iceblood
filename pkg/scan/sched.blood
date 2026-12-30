@@ -74,6 +74,8 @@ priv struct Local {
     priv file_at: str = "",
     /// For the ends of local files, one after another: see [[read_end]].
     priv end: Vec<u8> = [],
+    /// Reused decoded schema, leaves, and column choice across files decoded by this worker.
+    priv schema_cache: parquet.SchemaCache = parquet.SchemaCache.new(),
     /// The local file mapped last, likewise. At most one. On macOS a mapping can take over a millisecond.
     priv map: Vec<std.ReadMap>,
     priv map_at: str = "",
@@ -2909,10 +2911,14 @@ priv fn learn_footer(mut net: Local, path: str, plan: Plan, pool: objstore.Pool,
     // What fails here is read again and reported by [[plan_mapped]].
     open_file(mut net, path, plan, pool, i) catch { _ => return }
     let end: Vec<u8> = std.mem.take(mut net.end)
+    let sc: parquet.SchemaCache = std.mem.replace<parquet.SchemaCache>(mut net.schema_cache, parquet.SchemaCache.new())
+    let reuse: bool = plan.files.len() > 1
+    let stamp: u64 = if reuse && f.same.len() == 0 && f.fars.len() == 0 && f.absent.len() == 0 { (net.scan + 1) * 2 + (if f.by_name { 1 } else { 0 }) } else { 0 }
     let got: Option<(parquet.FileMetaData, u64)> = net.file[0].with(|fd: std.os.Fd| -> Option<(parquet.FileMetaData, u64)> {
-        read_end(fd, f.size, mut end, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { .Some(footer_for(tail, f.size, f, plan.spec) catch { _ => return .None }) })
+        read_end(fd, f.size, mut end, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { .Some(footer_for_cached(tail, f.size, f, plan.spec, mut sc, stamp, reuse) catch { _ => return .None }) })
     })
     net.end = move end
+    net.schema_cache = move sc
     let .Some((m, n)) = move got else { return }
     pool.note_fs("READ", path, n, f.size - n)
     let own: std.sync.Shared<parquet.FileMetaData> = std.sync.Shared.new<parquet.FileMetaData>(move m)

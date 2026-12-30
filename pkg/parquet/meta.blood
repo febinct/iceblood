@@ -1057,6 +1057,25 @@ priv fn decode_column_chunk(data: [u8], mut cur: ThriftCursor, depth: u64, wante
     let ci_at: i64 = 0
     let ci_len: i32 = 0
     let last_id: i16 = 0
+    if !wanted {
+        let end: u64 = std.num.min(cur.end, data.len())
+        if cur.pos + 2 <= end && data[cur.pos] == 0x26 {
+            let p0: u64 = cur.pos
+            cur.pos = p0 + 1
+            if (try thrift_read_i64(data, mut cur)) is .Ok(off) && cur.pos < end && data[cur.pos] == 0x1c {
+                file_offset = off
+                cur.pos += 1
+                skip_column_metadata(data, mut cur, depth + 1)?
+                if cur.pos < end && data[cur.pos] == CT_STOP {
+                    cur.pos += 1
+                    return ColumnChunk { file_path: .None, file_offset: file_offset, meta_data: .None, offset_index_offset: 0, offset_index_length: 0, column_index_offset: 0, column_index_length: 0 }
+                }
+                last_id = 3
+            } else {
+                cur.pos = p0
+            }
+        }
+    }
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
         if fh.wire_type == CT_STOP {
@@ -1075,7 +1094,7 @@ priv fn decode_column_chunk(data: [u8], mut cur: ThriftCursor, depth: u64, wante
         } else if fh.field_id == 2 && fh.wire_type == CT_I64 {
             file_offset = thrift_read_i64(data, mut cur)?
         } else if fh.field_id == 3 && fh.wire_type == CT_STRUCT {
-            if wanted { meta_data = .Some(decode_column_metadata(data, mut cur, depth + 1, whole)?) } else { thrift_skip_struct(data, mut cur, depth + 1)? }
+            if wanted { meta_data = .Some(decode_column_metadata(data, mut cur, depth + 1, whole)?) } else { skip_column_metadata(data, mut cur, depth + 1)? }
         } else if fh.field_id == 4 && fh.wire_type == CT_I64 {
             oi_at = thrift_read_i64(data, mut cur)?
         } else if fh.field_id == 5 && fh.wire_type == CT_I32 {
@@ -1265,6 +1284,21 @@ priv struct Extent {
     priv skip_kv: bool = false,
 }
 
+/// Decoded schema, leaves, and column choice remembered from the last footer a worker parsed,
+/// reused when the next footer's Thrift schema bytes match byte-for-byte.
+pub struct SchemaCache {
+    priv schema_bytes: Vec<u8> = [],
+    priv schema: Vec<SchemaElement> = [],
+    priv leaves: Vec<LeafColumn> = [],
+    priv wanted: Option<Vec<bool>> = .None,
+    priv stamp: u64 = 0,
+}
+
+pub fn SchemaCache.new() -> SchemaCache { SchemaCache {} }
+
+/// Maximum raw schema bytes retained in [[SchemaCache]].
+priv const MAX_CACHED_SCHEMA_BYTES: u64 = 262_144
+
 priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } { parse_footer(footer_bytes, Extent { whole: true })? }
 
 priv fn parse_footer(footer_bytes: [u8], x: Extent) -> FileMetaData fails { Error } { parse_choosing(footer_bytes, x, |_: FileMetaData| -> Vec<bool> { [] })? }
@@ -1275,20 +1309,37 @@ pub fn read_metadata_choosing(tail: [u8], file_len: u64, choose: |FileMetaData| 
     read_metadata_choosing_with_key(tail, file_len, [], choose)?
 }
 
+/// [[read_metadata_choosing]] reusing a worker's [[SchemaCache]] when schema bytes match the previous footer.
+/// `stamp` identifies the `choose` predicate (`0` disables caching `choose`'s output while still reusing schema and leaves).
+pub fn read_metadata_choosing_cached(tail: [u8], file_len: u64, mut cache: SchemaCache, stamp: u64, choose: |FileMetaData| -> Vec<bool> from {}) -> Result<FileMetaData, u64> fails { Error } {
+    read_metadata_choosing_with_key_cached(tail, file_len, [], mut cache, stamp, choose)?
+}
+
 /// [[read_metadata_choosing]] with an optional AES-GCM encryption key for `PARE` encrypted files.
 pub fn read_metadata_choosing_with_key(tail: [u8], file_len: u64, key: [u8], choose: |FileMetaData| -> Vec<bool> from {}) -> Result<FileMetaData, u64> fails { Error } {
+    let empty: SchemaCache = SchemaCache {}
+    read_metadata_choosing_with_key_cached(tail, file_len, key, mut empty, 0, choose, false)?
+}
+
+/// [[read_metadata_choosing_with_key]] reusing a worker's [[SchemaCache]].
+pub fn read_metadata_choosing_with_key_cached(tail: [u8], file_len: u64, key: [u8], mut cache: SchemaCache, stamp: u64, choose: |FileMetaData| -> Vec<bool> from {}, use_cache: bool = true) -> Result<FileMetaData, u64> fails { Error } {
     let .Ok((from, to, encrypted)) = footer_in_any(tail, file_len)? else { return .Err(footer_length(tail)) }
     if encrypted {
         let (plain, fc) = decrypt_footer(tail[from..to], key)?
-        let meta: FileMetaData = parse_choosing(plain, Extent { chooses: true, skip_kv: true }, choose)?
+        let meta: FileMetaData = parse_choosing_in(plain, Extent { chooses: true, skip_kv: true }, choose, .None, mut cache, use_cache, stamp)?
         meta.crypto = .Some(move fc)
         return .Ok(placed(move meta, file_len, to - from)?)
     }
-    .Ok(placed(parse_choosing(tail[from..to], Extent { chooses: true, skip_kv: true }, choose)?, file_len, to - from)?)
+    .Ok(placed(parse_choosing_in(tail[from..to], Extent { chooses: true, skip_kv: true }, choose, .None, mut cache, use_cache, stamp)?, file_len, to - from)?)
 }
 
 /// `ahead` has the first row groups if they are decoded already, in the same extent.
 priv fn parse_choosing(footer_bytes: [u8], extent: Extent, choose: |FileMetaData| -> Vec<bool> from {}, move ahead: Option<AheadGroups> = .None) -> FileMetaData fails { Error } {
+    let empty: SchemaCache = SchemaCache {}
+    parse_choosing_in(footer_bytes, extent, choose, move ahead, mut empty, false, 0)?
+}
+
+priv fn parse_choosing_in(footer_bytes: [u8], extent: Extent, choose: |FileMetaData| -> Vec<bool> from {}, move ahead: Option<AheadGroups>, mut cache: SchemaCache, use_cache: bool, stamp: u64) -> FileMetaData fails { Error } {
     let x: Extent = extent.clone()
     let decoded: Option<AheadGroups> = move ahead
     // Whether every row group is known to pass [[group_fits]].
@@ -1298,6 +1349,12 @@ priv fn parse_choosing(footer_bytes: [u8], extent: Extent, choose: |FileMetaData
     let has_version: bool = false
     let schema: Vec<SchemaElement> = Vec.new()
     let has_schema: bool = false
+    let schema_start: u64 = 0
+    let schema_end: u64 = 0
+    let base_leaves: Vec<LeafColumn> = Vec.new()
+    let has_base_leaves: bool = false
+    let schema_hit: bool = false
+    let picked_for_cache: Option<Vec<bool>> = .None
     let num_rows: i64 = 0
     let has_num_rows: bool = false
     let row_groups: Vec<RowGroup> = Vec.new()
@@ -1321,16 +1378,28 @@ priv fn parse_choosing(footer_bytes: [u8], extent: Extent, choose: |FileMetaData
                 fail .InvalidThrift
             }
             has_schema = true
-            let (et, cnt) = thrift_read_list_header(footer_bytes, mut cur)?
-            if et != CT_STRUCT {
-                fail .InvalidThrift
-            }
-            if cnt > MAX_SCHEMA_ELEMENTS - schema.len() {
-                fail .SizeLimit { what: "schema elements", size: cnt, most: MAX_SCHEMA_ELEMENTS }
-            }
-            schema.reserve(capped_reserve(cnt))
-            for _ in 0..cnt {
-                schema.push(decode_schema_element(footer_bytes, mut cur, 1)?)
+            schema_start = cur.pos
+            let cached_len: u64 = cache.schema_bytes.len()
+            if use_cache && cached_len > 0 && cached_len <= footer_bytes.len() - schema_start && std.slice.eq(footer_bytes[schema_start..schema_start + cached_len], cache.schema_bytes) {
+                cur.pos = schema_start + cached_len
+                schema_end = cur.pos
+                schema = cache.schema.clone()
+                base_leaves = cache.leaves.clone()
+                has_base_leaves = true
+                schema_hit = true
+            } else {
+                let (et, cnt) = thrift_read_list_header(footer_bytes, mut cur)?
+                if et != CT_STRUCT {
+                    fail .InvalidThrift
+                }
+                if cnt > MAX_SCHEMA_ELEMENTS - schema.len() {
+                    fail .SizeLimit { what: "schema elements", size: cnt, most: MAX_SCHEMA_ELEMENTS }
+                }
+                schema.reserve(capped_reserve(cnt))
+                for _ in 0..cnt {
+                    schema.push(decode_schema_element(footer_bytes, mut cur, 1)?)
+                }
+                schema_end = cur.pos
             }
         } else if fh.field_id == 3 && fh.wire_type == CT_I64 {
             num_rows = thrift_read_i64(footer_bytes, mut cur)?
@@ -1340,18 +1409,31 @@ priv fn parse_choosing(footer_bytes: [u8], extent: Extent, choose: |FileMetaData
                 fail .InvalidThrift
             }
             has_row_groups = true
-            if x.chooses && has_schema {
-                let seen = FileMetaData { version: version, leaves: build_leaves(schema, [])?, schema: move schema, num_rows: num_rows, row_groups: [], key_value_metadata: [], created_by: .None }
-                x.wanted = .Some(choose(seen))
-                let FileMetaData { schema: back, .. } = move seen
-                schema = move back
-            }
             let (et, cnt) = thrift_read_list_header(footer_bytes, mut cur)?
             if et != CT_STRUCT {
                 fail .InvalidThrift
             }
             if cnt > MAX_ROW_GROUPS - row_groups.len() {
                 fail .SizeLimit { what: "row groups", size: cnt, most: MAX_ROW_GROUPS }
+            }
+            if x.chooses && has_schema && cnt > 0 {
+                if schema_hit && stamp != 0 && cache.stamp == stamp && cache.wanted is .Some(w) {
+                    x.wanted = .Some(w.clone())
+                } else {
+                    if !has_base_leaves {
+                        base_leaves = build_leaves(schema, [])?
+                        has_base_leaves = true
+                    }
+                    let seen = FileMetaData { version: version, leaves: move base_leaves, schema: move schema, num_rows: num_rows, row_groups: [], key_value_metadata: [], created_by: .None }
+                    let picked: Vec<bool> = choose(seen)
+                    let FileMetaData { schema: back, leaves: back_leaves, .. } = move seen
+                    schema = move back
+                    base_leaves = move back_leaves
+                    if use_cache && stamp != 0 {
+                        picked_for_cache = .Some(picked.clone())
+                    }
+                    x.wanted = .Some(move picked)
+                }
             }
             if std.mem.replace(mut decoded, .None) is .Some(a) {
                 if a.from == cur.pos && a.groups.len() <= cnt {
@@ -1421,7 +1503,25 @@ priv fn parse_choosing(footer_bytes: [u8], extent: Extent, choose: |FileMetaData
     if rows < num_rows { fail .WrongRowCount { rows: rows, said: num_rows } }
     // Where a filter without a length ends, only what follows it tells, which may be of any column.
     if !fit && x.wanted is .Some(_) && row_groups.any(|g: RowGroup| -> bool { g.columns.any(is_open_ended) }) { return parse_footer(footer_bytes, Extent { skip_kv: x.skip_kv })? }
-    let leaves = build_leaves(schema, col_orders)?
+    if !has_base_leaves {
+        base_leaves = build_leaves(schema, [])?
+    }
+    if use_cache && has_schema && schema_end > schema_start && schema_end - schema_start <= MAX_CACHED_SCHEMA_BYTES {
+        if !schema_hit {
+            cache.schema_bytes = footer_bytes[schema_start..schema_end].to_vec()
+            cache.schema = schema.clone()
+            cache.leaves = base_leaves.clone()
+            cache.wanted = move picked_for_cache
+            cache.stamp = if cache.wanted is .Some(_) { stamp } else { 0 }
+        } else if picked_for_cache is .Some(w) {
+            cache.wanted = .Some(move w)
+            cache.stamp = stamp
+        }
+    }
+    let leaves: Vec<LeafColumn> = move base_leaves
+    if col_orders.len() == leaves.len() {
+        for i in 0..leaves.len() { leaves[i].has_type_defined_order = col_orders[i] }
+    }
     for i in 0..(if fit { 0 } else { row_groups.len() }) {
         if row_groups[i].columns.len() != leaves.len() {
             fail .InvalidThrift

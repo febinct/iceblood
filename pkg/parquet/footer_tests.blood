@@ -189,3 +189,463 @@ test "structs are skipped to the same place at once and a field at a time" {
     }
     assert skipped > 1000 && refused > 1000
 }
+
+/// Wraps raw Thrift `FileMetaData` bytes in a valid minimal Parquet file (`PAR1` + footer + len + `PAR1`).
+priv fn wrap_tail(footer: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(footer.len() + 12)
+    out.push_bytes(std.bytes.of_str("PAR1"))
+    out.push_bytes(footer)
+    let n: u32 = footer.len().to_u32()
+    out.push((n & 0xff).to_u8())
+    out.push(((n >> 8) & 0xff).to_u8())
+    out.push(((n >> 16) & 0xff).to_u8())
+    out.push(((n >> 24) & 0xff).to_u8())
+    out.push_bytes(std.bytes.of_str("PAR1"))
+    out
+}
+
+priv struct ColSpec {
+    priv name: str,
+    priv phys: u64,
+    priv converted: Option<u64> = .None,
+    priv field_id: Option<u64> = .None,
+    priv type_len: Option<u64> = .None,
+    priv all_null: bool = false,
+    priv dict_enc: bool = false,
+    priv is_null_type: bool = false,
+}
+
+/// Builds a synthetic footer for testing schema reuse and per-file metadata differences.
+priv fn make_test_footer(
+    cols: Vec<ColSpec>,
+    nested: bool,
+    groups: u64,
+    created_by: Option<str>,
+    col_orders: Option<Vec<bool>>,
+    geo_json: Option<str>,
+) -> Vec<u8> {
+    let w = FooterMaker {}
+    w.i32(1, 2)
+    let top_children: u64 = cols.len() + (if nested { 2 } else { 0 })
+    let schema_len: u64 = 1 + cols.len() + (if nested { 6 } else { 0 })
+    w.list(2, CT_STRUCT, schema_len)
+    w.item()
+    w.text(4, "root")
+    w.i32(5, top_children)
+    w.close()
+    for c in cols {
+        w.item()
+        w.i32(1, c.phys)
+        if c.type_len is .Some(tl) { w.i32(2, tl) }
+        w.i32(3, 1)
+        w.text(4, c.name)
+        if c.converted is .Some(ct) { w.i32(6, ct) }
+        if c.field_id is .Some(fid) { w.i32(9, fid) }
+        if c.is_null_type {
+            // LogicalType.UNKNOWN (field 11, empty struct)
+            w.field(10, CT_STRUCT)
+            w.item()
+            w.field(11, CT_STRUCT)
+            w.item()
+            w.close()
+            w.close()
+        }
+        w.close()
+    }
+    let total_leaves: u64 = cols.len() + (if nested { 3 } else { 0 })
+    if nested {
+        // Struct column `st` with two leaf fields `x` (INT32) and `y` (BYTE_ARRAY)
+        w.item()
+        w.i32(3, 1)
+        w.text(4, "st")
+        w.i32(5, 2)
+        w.close()
+        w.item()
+        w.i32(1, 1)
+        w.i32(3, 1)
+        w.text(4, "x")
+        w.close()
+        w.item()
+        w.i32(1, 6)
+        w.i32(3, 1)
+        w.text(4, "y")
+        w.close()
+        // List column `lst` -> repeated `list` -> optional `element` (INT64)
+        w.item()
+        w.i32(3, 1)
+        w.text(4, "lst")
+        w.i32(5, 1)
+        w.i32(6, 3)
+        w.close()
+        w.item()
+        w.i32(3, 2)
+        w.text(4, "list")
+        w.i32(5, 1)
+        w.close()
+        w.item()
+        w.i32(1, 2)
+        w.i32(3, 1)
+        w.text(4, "element")
+        w.close()
+    }
+    w.i64(3, groups * 10)
+    w.list(4, CT_STRUCT, groups)
+    for g in 0..groups {
+        w.item()
+        w.list(1, CT_STRUCT, total_leaves)
+        for k in 0..total_leaves {
+            let phys: u64 = if k < cols.len() { cols[k].phys } else if k == cols.len() { 1 } else if k == cols.len() + 1 { 6 } else { 2 }
+            let cname: str = if k < cols.len() { cols[k].name } else { "nested_$k" }
+            let is_all_null: bool = k < cols.len() && cols[k].all_null
+            let is_dict: bool = k < cols.len() && cols[k].dict_enc
+            w.item()
+            w.i64(2, 4 + g * 1000 + k * 64)
+            w.field(3, CT_STRUCT)
+            w.item()
+            w.i32(1, phys)
+            w.list(2, CT_I32, if is_dict { 2 } else { 1 })
+            put_uvarint(mut w.out, if is_dict { 16 } else { 0 })
+            if is_dict { put_uvarint(mut w.out, 0) }
+            w.list(3, CT_BINARY, 1)
+            w.letters(cname)
+            w.i32(4, 0)
+            w.i64(5, 10)
+            w.i64(6, 64)
+            w.i64(7, 64)
+            w.i64(9, 4 + g * 1000 + k * 64 + (if is_dict { 16 } else { 0 }))
+            if is_dict { w.i64(11, 4 + g * 1000 + k * 64) }
+            w.field(12, CT_STRUCT)
+            w.item()
+            w.i64(3, if is_all_null { 10 } else { 0 })
+            if !is_all_null {
+                if phys == 1 {
+                    w.text(5, "\x0a\x00\x00\x00")
+                    w.text(6, "\x01\x00\x00\x00")
+                } else if phys == 2 {
+                    w.text(5, "\x64\x00\x00\x00\x00\x00\x00\x00")
+                    w.text(6, "\x01\x00\x00\x00\x00\x00\x00\x00")
+                } else if phys == 6 {
+                    w.text(5, "zzz")
+                    w.text(6, "aaa")
+                }
+            }
+            w.close()
+            if is_dict {
+                w.list(13, CT_STRUCT, 2)
+                w.item(); w.i32(1, 2); w.i32(2, 0); w.i32(3, 1); w.close()
+                w.item(); w.i32(1, 0); w.i32(2, 8); w.i32(3, 1); w.close()
+            }
+            w.close()
+            w.close()
+        }
+        w.i64(2, total_leaves * 64)
+        w.i64(3, 10)
+        w.close()
+    }
+    if geo_json is .Some(js) {
+        w.list(5, CT_STRUCT, 1)
+        w.item()
+        w.text(1, "geo")
+        w.text(2, js)
+        w.close()
+    }
+    if created_by is .Some(by) { w.text(6, by) }
+    if col_orders is .Some(orders) {
+        w.list(7, CT_STRUCT, orders.len())
+        for td in orders {
+            w.item()
+            if td {
+                w.field(1, CT_STRUCT)
+                w.item()
+                w.close()
+            }
+            w.close()
+        }
+    }
+    w.out.push(CT_STOP)
+    wrap_tail(w.out)
+}
+
+priv fn assert_meta_eq(a: FileMetaData, b: FileMetaData) {
+    assert a.version == b.version
+    assert a.schema == b.schema
+    assert a.leaves == b.leaves
+    assert a.num_rows == b.num_rows
+    assert a.row_groups == b.row_groups
+    assert a.key_value_metadata == b.key_value_metadata
+    assert a.created_by == b.created_by
+    assert a.footer_at == b.footer_at
+    assert a.counts_nulls == b.counts_nulls
+    assert a.geo_fault == b.geo_fault
+    assert a.bounds == b.bounds
+    assert a.crypto == b.crypto
+    assert a == b
+}
+
+test "schema cache reuse matches fresh decode across differing schemas and per-file metadata" {
+    let base: Vec<ColSpec> = [
+        ColSpec { name: "a", phys: 1 },
+        ColSpec { name: "b", phys: 2 },
+        ColSpec { name: "ts", phys: 2, converted: .Some(10) },
+        ColSpec { name: "g", phys: 6 },
+    ]
+    let valid_geo: str = "{\"version\":\"1.1.0\",\"primary_column\":\"g\",\"columns\":{\"g\":{\"encoding\":\"WKB\",\"geometry_types\":[]}}}"
+    let bad_geo: str = "{\"version\":\"3.0\"}"
+    let cases: Vec<(Vec<u8>, u64, Vec<str>)> = [
+        // 1. Base file with type-defined orders and modern writer
+        (make_test_footer(base, false, 1, .Some("parquet-cpp-arrow version 15.0"), .Some([true, true, true, true]), .None), 1, ["a", "ts"]),
+        // 2. Same schema bytes, old parquet-mr writer (counts_nulls = false)
+        (make_test_footer(base, false, 2, .Some("parquet-mr version 1.8.0"), .Some([true, true, true, true]), .None), 1, ["a", "ts"]),
+        // 3. Same schema bytes, Parquet.Net 4.25 (drop_time_bounds clears `ts` statistics!)
+        (make_test_footer(base, false, 2, .Some("Parquet.Net 4.25"), .Some([true, true, true, true]), .None), 1, ["a", "ts"]),
+        // 4. Same schema bytes, differing column orders (mixed, then absent)
+        (make_test_footer(base, false, 1, .Some("parquet-cpp-arrow"), .Some([false, true, false, true]), .None), 1, ["a", "ts"]),
+        (make_test_footer(base, false, 1, .Some("parquet-cpp-arrow"), .None, .None), 1, ["a", "ts"]),
+        // 5. Same schema bytes, valid GeoParquet metadata (mutates schema logical type & fills bounds)
+        (make_test_footer(base, false, 1, .Some("parquet-cpp-arrow"), .Some([true, true, true, true]), .Some(valid_geo)), 6, ["g"]),
+        // 6. Same schema bytes right after geo, with NO geo metadata (cache.schema must stay clean!)
+        (make_test_footer(base, false, 1, .Some("parquet-cpp-arrow"), .Some([true, true, true, true]), .None), 6, ["g"]),
+        // 7. Same schema bytes, malformed GeoParquet metadata (sets geo_fault)
+        (make_test_footer(base, false, 1, .Some("parquet-cpp-arrow"), .Some([true, true, true, true]), .Some(bad_geo)), 6, ["g"]),
+        // 8. Same schema bytes, 0 row groups followed by 2 row groups
+        (make_test_footer(base, false, 0, .Some("parquet-cpp-arrow"), .Some([true, true, true, true]), .None), 2, ["b"]),
+        (make_test_footer(base, false, 2, .Some("parquet-cpp-arrow"), .Some([true, true, true, true]), .None), 2, ["b"]),
+        // 9. Same schema bytes with stamp = 0 (must re-run choose)
+        (make_test_footer(base, false, 1, .Some("parquet-cpp-arrow"), .Some([true, true, true, true]), .None), 0, ["a", "b", "g"]),
+        // 10. Different column order
+        (make_test_footer([base[1].clone(), base[0].clone(), base[3].clone(), base[2].clone()], false, 2, .Some("parquet-cpp-arrow"), .Some([true, true, true, true]), .None), 1, ["a", "ts"]),
+        // 11. Fewer columns
+        (make_test_footer([base[0].clone(), base[3].clone()], false, 1, .Some("parquet-cpp-arrow"), .None, .None), 1, ["a"]),
+        // 12. More columns + different types (DOUBLE, FIXED_LEN_BYTE_ARRAY)
+        (make_test_footer([
+            ColSpec { name: "a", phys: 5 },
+            ColSpec { name: "b", phys: 2 },
+            ColSpec { name: "ts", phys: 7, type_len: .Some(16) },
+            ColSpec { name: "g", phys: 6 },
+            ColSpec { name: "extra", phys: 1 },
+        ], false, 2, .Some("parquet-cpp-arrow"), .None, .None), 1, ["a", "extra"]),
+        // 13. Equal names in different case
+        (make_test_footer([
+            ColSpec { name: "A", phys: 1 },
+            ColSpec { name: "B", phys: 2 },
+            ColSpec { name: "TS", phys: 2, converted: .Some(10) },
+            ColSpec { name: "G", phys: 6 },
+        ], false, 1, .Some("parquet-cpp-arrow"), .None, .None), 1, ["a", "ts"]),
+        // 14. Nested columns (struct + list), repeated twice to exercise cache hit on nested schema
+        (make_test_footer([base[0].clone()], true, 2, .Some("parquet-cpp-arrow"), .None, .None), 3, ["a", "x"]),
+        (make_test_footer([base[0].clone()], true, 1, .Some("parquet-mr version 1.8.0"), .Some([true, false, true, false]), .None), 3, ["a", "x"]),
+        // 15. Field IDs present, then changed, then absent
+        (make_test_footer([ColSpec { name: "a", phys: 1, field_id: .Some(10) }, ColSpec { name: "b", phys: 2, field_id: .Some(20) }], false, 1, .Some("parquet-cpp-arrow"), .None, .None), 4, ["a"]),
+        (make_test_footer([ColSpec { name: "a", phys: 1, field_id: .Some(10) }, ColSpec { name: "b", phys: 2, field_id: .Some(21) }], false, 1, .Some("parquet-cpp-arrow"), .None, .None), 4, ["a"]),
+        // 16. Dictionary-encoded and all-null columns (with Null logical type)
+        (make_test_footer([
+            ColSpec { name: "d", phys: 6, dict_enc: true },
+            ColSpec { name: "n", phys: 1, all_null: true, is_null_type: true },
+        ], false, 2, .Some("parquet-cpp-arrow"), .Some([true, false]), .None), 5, ["d"]),
+        (make_test_footer([
+            ColSpec { name: "d", phys: 6, dict_enc: true },
+            ColSpec { name: "n", phys: 1, all_null: true, is_null_type: true },
+        ], false, 2, .Some("parquet-cpp-arrow"), .Some([false, true]), .None), 5, ["d"]),
+    ]
+
+    let cache: SchemaCache = SchemaCache.new()
+    for i in 0..cases.len() {
+        let (tail, stamp, want_names) = cases[i].clone()
+        let .Ok(got) = read_metadata_choosing_cached(tail, tail.len(), mut cache, stamp, |m: FileMetaData| -> Vec<bool> {
+            [want_names.any(|w: str| -> bool { std.text.lower(leaf.name) == std.text.lower(w) }) for leaf in m.leaves]
+        })? else { assert false; continue }
+        let .Ok(fresh) = read_metadata_choosing(tail, tail.len(), |m: FileMetaData| -> Vec<bool> {
+            [want_names.any(|w: str| -> bool { std.text.lower(leaf.name) == std.text.lower(w) }) for leaf in m.leaves]
+        })? else { assert false; continue }
+        assert_meta_eq(got, fresh)
+        // Confirm Parquet.Net actually dropped time bounds and GeoParquet actually populated bounds / didn't leak.
+        if i == 2 {
+            let .Some(ts_md) = got.row_groups[0].columns[2].meta_data else { assert false; continue }
+            let .Some(st) = ts_md.statistics else { assert false; continue }
+            assert st.min_value.len() == 0 && st.max_value.len() == 0
+        }
+        if i == 5 { assert got.schema[4].geo == .Some("OGC:CRS84") && got.geo_fault.len() == 0 }
+        if i == 6 { assert got.schema[4].geo == .None && got.geo_fault.len() == 0 }
+        if i == 7 { assert got.geo_fault.len() > 0 }
+    }
+}
+
+/// Writes a compact list header using the 4-bit short form when `n < 15` and `short_hdr` is true.
+priv fn write_list_hdr(mut w: FooterMaker, id: i64, kind: u8, n: u64, short_hdr: bool) {
+    w.field(id, CT_LIST)
+    if short_hdr && n < 15 {
+        w.out.push(((n << 4).to_u8()) | kind)
+    } else {
+        w.out.push(0xf0 | kind)
+        put_uvarint(mut w.out, n)
+    }
+}
+
+/// Builds a rich `ColumnMetaData` struct payload exercising scalars, bools, short/long binaries,
+/// short/long lists, `Statistics`, `encoding_stats`, `SizeStatistics`, long field headers, and unknown fields.
+priv fn make_column_metadata_bytes(mut r: std.rand.Rng, short_lists: bool, weird: bool) -> Vec<u8> {
+    let w = FooterMaker {}
+    w.i32(1, r.below(8))
+    let enc_n: u64 = if short_lists { 1 + r.below(5) } else { 15 + r.below(5) }
+    write_list_hdr(mut w, 2, CT_I32, enc_n, short_lists)
+    for _ in 0..enc_n { put_uvarint(mut w.out, r.below(1000)) }
+    let path_n: u64 = 1 + r.below(3)
+    write_list_hdr(mut w, 3, CT_BINARY, path_n, short_lists)
+    for j in 0..path_n { w.letters("col_$j") }
+    w.i32(4, r.below(8))
+    w.i64(5, 1 + r.below(1 << 30))
+    w.i64(6, r.below(1 << 40))
+    w.i64(7, r.below(1 << 40))
+    if likely(mut r) {
+        let kv_n: u64 = 1 + r.below(3)
+        write_list_hdr(mut w, 8, CT_STRUCT, kv_n, short_lists)
+        for _ in 0..kv_n {
+            w.item()
+            w.text(1, "k")
+            w.text(2, std.text.repeat("x", r.below(200)))
+            w.close()
+        }
+    }
+    w.i64(9, r.below(1 << 48))
+    if likely(mut r) { w.i64(11, r.below(1 << 48)) }
+    // Statistics (field 12) including bools (fields 7, 8) and short/2-byte-length binaries
+    w.field(12, CT_STRUCT)
+    w.item()
+    w.i64(3, r.below(1000))
+    w.text(5, std.text.repeat("a", if weird { 200 } else { r.below(140) }))
+    w.text(6, std.text.repeat("z", r.below(40)))
+    w.field(7, if r.below(2) == 0 { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+    w.field(8, if r.below(2) == 0 { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+    w.close()
+    // PageEncodingStats (field 13)
+    let es_n: u64 = if short_lists { 1 + r.below(4) } else { 15 + r.below(3) }
+    write_list_hdr(mut w, 13, CT_STRUCT, es_n, short_lists)
+    for _ in 0..es_n {
+        w.item()
+        w.i32(1, r.below(4))
+        w.i32(2, r.below(9))
+        w.i32(3, 1 + r.below(500))
+        w.close()
+    }
+    if likely(mut r) { w.i64(14, 4 + r.below(1 << 40)); w.i32(15, 1 + r.below(1 << 20)) }
+    // SizeStatistics (field 16) with nested CT_LIST<CT_I64>
+    if likely(mut r) {
+        w.field(16, CT_STRUCT)
+        w.item()
+        w.i64(1, r.below(100_000))
+        write_list_hdr(mut w, 2, CT_I64, 2, short_lists)
+        put_uvarint(mut w.out, r.below(1000))
+        put_uvarint(mut w.out, r.below(1000))
+        w.close()
+    }
+    if weird {
+        // Long field header (delta == 0, explicit i16 field id 40) + CT_DOUBLE
+        w.out.push(CT_DOUBLE)
+        put_uvarint(mut w.out, 80)
+        for _ in 0..8 { w.out.push(0x42) }
+    }
+    w.out.push(CT_STOP)
+    std.mem.take(mut w.out)
+}
+
+/// Reference general `ColumnChunk` decoder (wanted = false) using `thrift_skip_struct`.
+priv fn decode_chunk_general(data: [u8], mut cur: ThriftCursor, depth: u64) -> ColumnChunk fails { Error } {
+    if depth > MAX_THRIFT_DEPTH { fail .DepthLimit }
+    let file_path: Option<str> = .None
+    let file_offset: i64 = 0
+    let oi_at: i64 = 0
+    let oi_len: i32 = 0
+    let ci_at: i64 = 0
+    let ci_len: i32 = 0
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            return ColumnChunk { file_path: move file_path, file_offset: file_offset, meta_data: .None, offset_index_offset: oi_at, offset_index_length: oi_len, column_index_offset: ci_at, column_index_length: ci_len }
+        }
+        if fh.field_id == 1 && fh.wire_type == CT_BINARY { file_path = .Some(thrift_read_str(data, mut cur)?) }
+        else if fh.field_id == 2 && fh.wire_type == CT_I64 { file_offset = thrift_read_i64(data, mut cur)? }
+        else if fh.field_id == 3 && fh.wire_type == CT_STRUCT { thrift_skip_struct(data, mut cur, depth + 1)? }
+        else if fh.field_id == 4 && fh.wire_type == CT_I64 { oi_at = thrift_read_i64(data, mut cur)? }
+        else if fh.field_id == 5 && fh.wire_type == CT_I32 { oi_len = thrift_read_i32(data, mut cur)? }
+        else if fh.field_id == 6 && fh.wire_type == CT_I64 { ci_at = thrift_read_i64(data, mut cur)? }
+        else if fh.field_id == 7 && fh.wire_type == CT_I32 { ci_len = thrift_read_i32(data, mut cur)? }
+        else { thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)? }
+    }
+}
+
+test "column metadata skipper matches general skipper on whole, cut, and mutated inputs" {
+    let r: std.rand.Rng = std.rand.seeded(42)
+    let (ok_count, err_count): (u64, u64) = (0, 0)
+    // 1. Whole, every prefix cut, and depth boundaries on realistic ColumnMetaData payloads.
+    for i in 0..40u64 {
+        let b: Vec<u8> = make_column_metadata_bytes(mut r, i % 3 != 0, i % 4 == 0)
+        for d in [0u64, 2, MAX_THRIFT_DEPTH - 3, MAX_THRIFT_DEPTH - 2, MAX_THRIFT_DEPTH - 1, MAX_THRIFT_DEPTH, MAX_THRIFT_DEPTH + 1] {
+            let (cf, cg) = (ThriftCursor.new(0, b.len()), ThriftCursor.new(0, b.len()))
+            let rf: bool = (try skip_column_metadata(b, mut cf, d)) is .Ok(_)
+            let rg: bool = (try thrift_skip_struct(b, mut cg, d)) is .Ok(_)
+            assert rf == rg
+            if rf { assert cf == cg; ok_count += 1 } else { err_count += 1 }
+        }
+        // Every prefix truncation of the first 12 payloads
+        if i < 12 {
+            for cut in 0..b.len() {
+                let s: [u8] = b[0..cut]
+                let (cf, cg) = (ThriftCursor.new(0, s.len()), ThriftCursor.new(0, s.len()))
+                let rf: bool = (try skip_column_metadata(s, mut cf, 2)) is .Ok(_)
+                let rg: bool = (try thrift_skip_struct(s, mut cg, 2)) is .Ok(_)
+                assert rf == rg
+                if rf { assert cf == cg } else { err_count += 1 }
+            }
+        }
+        // Byte mutations
+        for _ in 0..15 {
+            let m: Vec<u8> = b.clone()
+            for _ in 0..1 + r.below(3) { m[r.below(m.len())] = r.below(256).to_u8() }
+            if r.below(4) == 0 { m.truncate(r.below(m.len())) }
+            let (cf, cg) = (ThriftCursor.new(0, m.len()), ThriftCursor.new(0, m.len()))
+            let rf: bool = (try skip_column_metadata(m, mut cf, 2)) is .Ok(_)
+            let rg: bool = (try thrift_skip_struct(m, mut cg, 2)) is .Ok(_)
+            assert rf == rg
+            if rf { assert cf == cg; ok_count += 1 } else { err_count += 1 }
+        }
+        // Full ColumnChunk (fast path 0x26 + 0x1c + CT_STOP, with page indexes, with file_path, cut & mutated)
+        let w = FooterMaker {}
+        if i % 5 == 0 { w.text(1, "part.parquet") }
+        w.i64(2, 4 + i * 1024)
+        w.field(3, CT_STRUCT)
+        w.out.push_bytes(b)
+        if i % 2 == 0 {
+            w.i64(4, 1000); w.i32(5, 64)
+            w.i64(6, 2000); w.i32(7, 128)
+        }
+        w.out.push(CT_STOP)
+        let chunk: Vec<u8> = std.mem.take(mut w.out)
+        for turn in 0..10u64 {
+            let c: Vec<u8> = chunk.clone()
+            if turn > 0 {
+                for _ in 0..1 + r.below(2) { c[r.below(c.len())] = r.below(256).to_u8() }
+                if turn % 3 == 0 { c.truncate(r.below(c.len())) }
+            }
+            let (cf, cg) = (ThriftCursor.new(0, c.len()), ThriftCursor.new(0, c.len()))
+            let rf = try decode_column_chunk(c, mut cf, 1, false, false)
+            let rg = try decode_chunk_general(c, mut cg, 1)
+            match (rf, rg) {
+                (.Ok(a), .Ok(b_chunk)) => { assert a == b_chunk && cf == cg; ok_count += 1 }
+                (.Err(_), .Err(_)) => { err_count += 1 }
+                _ => { assert false }
+            }
+        }
+    }
+    // 2. Random Thrift-like byte streams at depth 2.
+    for seed in 0..10_000u64 {
+        let rr: std.rand.Rng = std.rand.seeded(seed + 101)
+        let b: Vec<u8> = [match rr.below(4) { 0 => (rr.below(4) * 16 + rr.below(13)).to_u8(), 1 => 0, 2 => rr.below(256).to_u8(), _ => rr.below(20).to_u8() } for _ in 0..1 + rr.below(48)]
+        let (cf, cg) = (ThriftCursor.new(0, b.len()), ThriftCursor.new(0, b.len()))
+        let rf: bool = (try skip_column_metadata(b, mut cf, 2)) is .Ok(_)
+        let rg: bool = (try thrift_skip_struct(b, mut cg, 2)) is .Ok(_)
+        assert rf == rg
+        if rf { assert cf == cg; ok_count += 1 } else { err_count += 1 }
+    }
+    assert ok_count > 500 && err_count > 1000
+}
