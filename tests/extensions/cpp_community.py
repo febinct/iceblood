@@ -1018,6 +1018,16 @@ def run(args, path, folder):
                 results[counter] += 1
         except (ValueError, subprocess.TimeoutExpired) as e:
             results["errors"].append([sql, str(e)])
+    if name == "read_stat":
+        # The signed reader may continue after a failed open. Each bad input
+        # must produce a query error in its own process, including during bind.
+        truncated = Path(folder, "truncated.dta")
+        truncated.write_bytes(Path(folder, "input.dta").read_bytes()[:64])
+        for bad in (Path(folder, "missing.dta"), truncated):
+            sql = "select * from read_stat('" + str(bad).replace("'", "''") + "')"
+            p = subprocess.run([*command, sql], capture_output=True, text=True, timeout=30, env=env)
+            if p.returncode != 1 or "DuckDB extension error" not in p.stderr:
+                results["errors"].append([sql, p.returncode, p.stderr[-1024:]])
     return results
 
 
