@@ -1,0 +1,84 @@
+/// Unit tests for weighted dictionary batch delivery and filtered row-group totals on `Sink`.
+namespace scan
+
+@derive(Copy, Eq)
+priv enum WeightMode { Batches, Weighted, RejectDelivery }
+
+@derive(Copy)
+priv struct CheckWeighted {
+    priv rows: u64 = 0,
+    priv sum: i64 = 0,
+    priv weighted_calls: u64 = 0,
+    priv batch_calls: u64 = 0,
+}
+
+impl Sink<WeightMode> for CheckWeighted {
+    fn weighted(mut s: Self, how: WeightMode, b: Batch, _names: [parquet.StrTable], weights: [u64]) -> bool {
+        if weights.len() == 0 { return how != .Batches }
+        if how == .RejectDelivery { return false }
+        s.weighted_calls += 1
+        for i in 0..b.n {
+            let w: u64 = weights[i]
+            s.rows += w
+            if !b.has_nulls[0] || ((b.valid[0][i >> 6] >> (i & 63)) & 1) == 1 {
+                s.sum += b.ints[0][i] * w.to_i64()
+            }
+        }
+        true
+    }
+    fn batch(mut s: Self, _how: WeightMode, b: Batch, _names: [parquet.StrTable]) {
+        s.batch_calls += 1
+        for i in 0..b.n {
+            if b.sel[i >> 6] & (1u64 << (i & 63)) == 0 { continue }
+            s.rows += 1
+            if !b.has_nulls[0] || ((b.valid[0][i >> 6] >> (i & 63)) & 1) == 1 {
+                s.sum += b.ints[0][i]
+            }
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) {
+        s.rows += other.rows
+        s.sum += other.sum
+        s.weighted_calls += other.weighted_calls
+        s.batch_calls += other.batch_calls
+    }
+    fn fork(_s: Self) -> Self { CheckWeighted {} }
+}
+
+test "a dictionary row group delivers weighted entries or batches and rejects broken sinks" {
+    // 12 rows over 3 distinct values (dict_len * 2 <= rows) so weighted delivery activates.
+    let vals: Vec<i64> = [0, 0, 7, 0, 11, 7, 0, 11, 7, 0, 0, 11]
+    let bytes = tiny_parquet(vals)?
+    let meta = parquet.read_metadata_slice(bytes)?
+    let spec = ScanSpec {
+        columns: [Column { field_id: 1, name: "id", kind: .Int }],
+        ranges: [IntRange { col: 0, lo: std.i64.MIN, hi: std.i64.MAX, but: .Some(0) }],
+        totals: true,
+    }
+    let df = DataFile { url: "f.parquet", size: bytes.len() }
+    let at = objstore.ReadPlan.identity(bytes.len())
+    let units = plan_units(0, df, bytes.len(), meta, bytes, at, spec, KeySets {}, ScanOptions {}, mut ScanStats {})?
+    assert units.len() == 1
+    let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+    let src = parquet.Source { bytes: bytes, kept: kept }
+    provide { std.sys.MemFs } {
+        for how in [WeightMode.Batches, .Weighted, .RejectDelivery] {
+            let w = new_worker<CheckWeighted>(spec, CheckWeighted {})
+            let unit = units[0].clone()
+            let result: Result<(), parquet.Error> = try run_unit(mut w, how, spec, KeySets {}, [], mut unit, 0, src, at, src, at, .Whole)
+            if how == .RejectDelivery {
+                assert result is .Err(.InvalidQuery { .. })
+            } else {
+                assert result is .Ok(_)
+                // Passing rows: three 7s and three 11s => 6 rows, sum = 54.
+                assert w.sink.rows == 6 && w.sink.sum == 54 && w.stats.rows_out == 6
+                if how == .Weighted {
+                    assert w.sink.weighted_calls == 1 && w.sink.batch_calls == 0
+                } else {
+                    assert w.sink.weighted_calls == 0 && w.sink.batch_calls >= 1
+                }
+            }
+        }
+    }
+}

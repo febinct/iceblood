@@ -163,3 +163,54 @@ priv fn dictionary_passes(mut cur: parquet.ColumnCursor, bytes: parquet.Source, 
     if some * 2 <= n || r.but is .Some(_) { parquet.cursor_set_passing(mut cur, move out) }
     .Some(some > 0)
 }
+
+/// Ensures every entry in `cur`'s dictionary is marked in `cur`'s passing table for column `c`,
+/// regardless of selectivity, so code-run counting can scan the column directly. Returns false when
+/// the column's predicate cannot be evaluated per dictionary entry (e.g. wide values or unsupported text filters).
+priv fn ensure_dictionary_passes(mut cur: parquet.ColumnCursor, bytes: parquet.Source, spec: ScanSpec, c: u64, max_dict: u64) -> bool {
+    if parquet.cursor_has_passing(cur) { return true }
+    let .Ok(.Some(n)) = try parquet.cursor_dictionary(mut cur, bytes) else { return false }
+    if n > max_dict { return false }
+    let col: view Column = spec.columns[c]
+    if col.kind == .Str {
+        if has_sieve(spec, c) || col.holds is .Some(_) { return false }
+        if col.one_of.len() > 0 {
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            for i in 0..n {
+                let x: [u8] = parquet.cursor_dictionary_text(cur, i)
+                out.push(if any_between(col, x, x) { 1 } else { 0 })
+            }
+            parquet.cursor_set_passing(mut cur, move out)
+            return true
+        }
+        if col.within.len() > 0 && col.within.len() <= MAX_RANGES && !col.within_or_null {
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            for i in 0..n {
+                let x: [u8] = parquet.cursor_dictionary_text(cur, i)
+                out.push(if tabular.in_texts(col.within, x) { 1 } else { 0 })
+            }
+            parquet.cursor_set_passing(mut cur, move out)
+            return true
+        }
+        return false
+    }
+    let .Some(r) = range_of(spec, c) else { return false }
+    if parquet.cursor_dictionary_wide(cur) { return false }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let at: u64 = 0
+    let xs: Vec<i64> = Vec<i64> { items: std.buf.filled<i64>(parquet.BATCH, 0) }
+    let sel: Vec<u64> = Vec<u64> { items: std.buf.filled<u64>(parquet.BATCH_WORDS, 0) }
+    while at < n {
+        let take: u64 = std.num.min(parquet.BATCH, n - at)
+        parquet.cursor_dictionary_ints(cur, at, mut xs.slice_mut(0, take))
+        parquet.sel_all(take, mut sel)
+        parquet.and_range_i64(xs, take, r.lo, r.hi, mut sel)
+        if r.but is .Some(v) { parquet.and_not_i64(xs, take, v, mut sel) }
+        for m in spec.members { if m.col == c { m.keep(xs, take, mut sel) } }
+        for s in spec.sieves { if s.col == c { s.keep(xs, take, mut sel) } }
+        for i in 0..take { out.push(((sel[i >> 6] >> (i & 63)) & 1).to_u8()) }
+        at += take
+    }
+    parquet.cursor_set_passing(mut cur, move out)
+    true
+}
