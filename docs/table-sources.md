@@ -138,9 +138,9 @@ The table model that all formats share is [pkg/tabular](../pkg/tabular/table.blo
 
 | Kind | Names |
 |---|---|
-| Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
+| Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds`, `ParquetType` |
 | Values and schemas | `tabular.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `parse_text`, `framed_vector`, `deletion_vector_of`, `PLAIN_ID` |
-| Contract | `scan.SourceCall`, `OpenTable`, `Contents`, `SourceView`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `inline_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `no_version`, `Cell`, `ScanError` |
+| Contract | `scan.SourceCall`, `OpenTable`, `Contents`, `SourceView`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `exact_names`, `source_file`, `inline_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `no_version`, `Cell`, `ScanError` |
 
 `Entry` has two more fields for sources that know more of a file. `footer_size` is the exact size of a Parquet footer, which is then read with one request. `by_name` says that the file was made elsewhere: its columns are found by name even if it has field ids. `scan.inline_file` makes an entry of a Parquet file in memory, for rows that a format keeps in its metadata.
 
@@ -218,11 +218,56 @@ Options of `ATTACH` other than `TYPE`, `READ_ONLY`, `READ_WRITE`, `DEFAULT_SCHEM
 |---|---|
 | Columns | `tabular.Field` with an ID, name, and type. A struct is followed by its fields, named `struct.field`, with `inside` set. `tabular.parse_fields` reads them from an Iceberg schema in JSON. For a format with its own schema language, translate it to that JSON, nested types included, and number the fields if the format doesn't |
 | Data files with Parquet field IDs | Columns are matched by `Field.id` |
-| Data files without field IDs | Columns are matched by name, then by `aliases`, a list of names in files per field ID. This covers physical column names. `.` leads into a struct in them, so names with dots go through `tabular.path_name`; `tabular.parse_names` reads them from an Iceberg name mapping |
+| Data files without field IDs | Columns are matched by name, then by `aliases`, a list of names in files per field ID. Use aliases for additional spellings. `.` leads into a struct in them, so names with dots go through `tabular.path_name`; `tabular.parse_names` reads them from an Iceberg name mapping |
 | Matching by name only | With IDs from `tabular.PLAIN_ID` (-1001) down, columns are matched by name and `aliases` even if files have field IDs, and by name in any case if that finds none. Use them if the format doesn't define what field IDs in its files mean |
 | Partition columns | Field IDs in `partitioned_by`. Data files don't have to contain them |
 | Columns added later | Read as `NULL` from files that lack them, or as `Field.initial` |
 | Columns whose type was widened | `Field.typ` is the current type. Files with an older one are converted, see below |
+
+### Restricting Parquet types
+
+For plain fields matched by name, set `table.strict_roots = true` to require each requested field with a type rule to be a single primitive directly under the file root. A missing field still uses its default. Exact spelling takes precedence, then a unique case-insensitive match. Duplicate matches, groups and repeated fields fail before footer statistics are used. This option is for plain top-level columns without aliases or ID mapping.
+
+Set `table.parquet_types` in `open` after calling `scan.source_table`. Each entry pairs a primitive field ID with the representations the source accepts. Use the same ID for a struct field read alone or through its parent. For a list element, map key or map value use its `tabular.Part.id`. Give each primitive a distinct ID.
+
+```blood
+table.parquet_types = [
+    (1, [tabular.ParquetType { physical: .Int64, logical: .Decimal, precision: 18, scale: 2 }]),
+    (2, [tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: true }, unit: .Micros }]),
+    (3, [tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: false }, unit: .Micros }]),
+    (4, [tabular.ParquetType { physical: .ByteArray }]),
+    (5, [tabular.ParquetType { physical: .Int64 }, tabular.ParquetType { physical: .Int32 }]),
+]
+```
+
+Field 5 can be a `long` widened from an unannotated `INT32`. Each listed representation still has to pass the reader's checks. An unlisted ID keeps the usual conversions. An empty list for an ID refuses every resolved leaf. Binding rejects duplicate IDs in the rule list. Include every permitted representation for a field in one entry.
+
+- `physical` and `logical` match the decoded Parquet schema. Omitting `logical` requires both LogicalType and ConvertedType to be absent. For integers, `unsigned` defaults to false. For fixed-length bytes, set `length: .Some(n)` to require a width.
+- Decimals match both precision and scale. Times and timestamps match the unit. Timestamps require a TIMESTAMP LogicalType with the specified `isAdjustedToUTC` flag. An omitted flag and a legacy TIMESTAMP_MICROS ConvertedType alone both fail this check, even for local time.
+- The scan checks resolved leaves before row group pruning. Footer measurement checks the requested fields before using counts or bounds, including when the footer is cached. A mismatch raises `ScanError.Column`. Tables with rules bypass the separate cache of computed bounds for all fields. Files with source-provided row counts may consequently have fewer bounds available for pruning.
+- With `table.mapped`, a field without a matching ID or physical alias cannot fall back to its logical name, even by case-insensitive lookup. This also applies to nested fields.
+- Footer measurement uses the scan’s defaults and identity partitions. It omits physical bounds for a partition constant and never infers all nulls for an absent field with a non-null default. Source tables with mappings, defaults or partitions also bypass cached bounds.
+- Missing fields, Parquet NULL leaves treated as absent, and leaves borrowed only for a missing field's levels keep their existing semantics. The rules do not force a footer read for pruned files, partition constants or queries answered entirely from source metadata. Supply only statistics the source can vouch for, and change the snapshot version if its rules change.
+
+### Exact Parquet names
+
+A source-supplied identity partition takes precedence over a file column of the same name, even with counts disabled. The scan does not require the shadowed column to have the partition field's type.
+
+When a format identifies a column by its physical name, pass the result of `scan.exact_names` to `source_table` in `open`. The schema keeps its logical names and IDs for SQL, predicates, partition values and source statistics.
+
+```blood
+let fields: Vec<tabular.Field> = tabular.parse_fields(schema)?
+let bound: Vec<tabular.Field> = scan.exact_names(move fields, [(1, "col-abc"), (2, "col-def"), (3, "a.b")])?
+let t: tabular.Table = scan.source_table(location, bound, [], [])
+```
+
+Here field 1 is `customer_id`, field 2 is a struct, and field 3 is a child of that struct. Only `col-abc` supplies `customer_id`, even if the file has a column named `customer_id` with ID 1. A file with only `COL-ABC` lacks the field. Field 3 is the literal name `a.b` directly inside `col-def`.
+
+- `exact_names` requires a complete mapping. Supply one `(field ID, raw name)` per top-level column and per struct field, including partition columns and fields of structs in lists and maps. List elements, map keys and map values are positional. Missing mappings and duplicate IDs in the mapping fail in `exact_names`.
+- Matching is case-sensitive at each level. File IDs, aliases and logical names cannot supply a missing field. A known identity partition value takes precedence over file values and footer bounds. Otherwise a missing field reads as its initial default or `NULL`. A present Parquet `UNKNOWN` (null) field reads as `NULL` even with an initial default.
+- Projection, filters and footer bounds use the same paths. Scanning a field with duplicate physical matches or an incompatible stored type raises `ScanError.Column`. Exact scans decode full Parquet footers to verify chunk paths and physical types.
+- A declared `fixed[n]` requires `FIXED_LEN_BYTE_ARRAY(n)`. Unsigned integers can widen to a decimal of sufficient precision only at scale zero. The decoder cannot rescale them while restoring the unsigned value.
+- Leave `fields` unchanged for the default ID and name lookup above.
 
 ### Type widening
 
@@ -348,7 +393,7 @@ For a format that keeps checkpoints and a log of commits in a directory such as 
 | Resolve `version` or `timestamp` | `open` | The names in the log directory, and commit times from the commits or from `Found.changed`. Pin the version in the state. If the table is there but the version isn't, or the time is before the first commit, fail with `scan.no_version(call.url, "version 7")`, not with `no_table` |
 | No commits and no checkpoint | `open` | `scan.no_table(call.url)` |
 | Protocol and table features | `open` | A `ScanError.Table` with `tabular.Error.Unsupported` for each feature that changes how data is read and that the source doesn't implement |
-| Schema | `open` | [Iceberg's JSON](https://iceberg.apache.org/spec/#appendix-c-json-serialization) for `tabular.parse_fields`. Physical column names go into `aliases` |
+| Schema | `open` | [Iceberg's JSON](https://iceberg.apache.org/spec/#appendix-c-json-serialization) for `tabular.parse_fields`. Use [exact names](#exact-parquet-names) for physical column names that identify fields |
 | Commits after the checkpoint | `open`, as they may change the schema | `pool.read_all`, all in one call (see [Recreated tables](#recreated-tables)). Keep the parsed actions in the state for `list` and for later statements |
 | Checkpoints in Parquet, with all their parts | `open` | `scan.read_rows` with a schema of only the fields needed |
 | Replay | `open` | The last action wins for each pair of data file and deletion vector. Keep the live files in the state, and apply later commits to them. `list` can't change the state and also runs for repeated statements on fewer than 256 files, so a replay there would be repeated |

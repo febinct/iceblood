@@ -71,15 +71,16 @@ priv fn little8(v: i64) -> Vec<u8> { [((v >> (8 * i)) & 255).to_u8() for i in 0i
 /// Computes file-wide bounds for leaf `k` of `meta`, interpreted as table field `f` / scan column `c`,
 /// taking values through the same `bounds_usable`, `ends_of`, and `all_null` checks as row-group pruning.
 /// Returns `.None` if any row group's column chunk metadata for leaf `k` is not decoded in `meta`.
-priv fn compute_leaf_bound(meta: parquet.FileMetaData, k: u64, c: Column, f: tabular.Field, rows: u64) -> Option<parquet.ColumnBound> {
+priv fn compute_leaf_bound(meta: parquet.FileMetaData, k: u64, c: Column, f: tabular.Field, rows: u64, element: Option<u64> = .None) -> Option<parquet.ColumnBound> {
     let leaf: view parquet.LeafColumn = meta.leaves[k]
     // Find schema element of leaf `k` to verify type compatibility (`reads_as`) and narrow integer limits.
-    let at: u64 = 0
-    let seen: u64 = 0
-    for i in 0..meta.schema.len() {
-        if meta.schema[i].phys_type is .None { continue }
-        if seen == k { at = i; break }
-        seen += 1
+    let at: u64 = element ?? {
+        let seen: u64 = 0
+        for i in 0..meta.schema.len() {
+            if meta.schema[i].phys_type is .None { continue }
+            if seen == k { break i }
+            seen += 1
+        } else { return .None }
     }
     let out = parquet.ColumnBound { lo: .None, hi: .None, values: rows.to_i64(), nulls: if leaf.levels == 0 { 0 } else { -1 }, nans: -1 }
     if !reads_as(plain_type(meta.schema[at], f.typ == .Text), f.typ) { return .Some(move out) }
@@ -272,7 +273,13 @@ priv fn put_bound(mut e: tabular.Entry, field_id: i32, cb: parquet.ColumnBound) 
 /// Returns indices of files whose kept footer failed `check_kinds` for `specs`: callers must not call `measure_all`
 /// on them (which would attach bounds for other columns and prune them before the scan reports the schema error).
 pub fn fill_cached_bounds(t: tabular.Table, mut files: Vec<tabular.Entry>, specs: Vec<ScanSpec>, order_ids: Vec<i32>, extra_ids: Vec<i32>, need_rows: bool, pool: objstore.Pool) -> Vec<u64> {
+    // The fast path reuses bounds without consulting the schema. Let measure_all check the kept footer instead.
+    if t.parquet_types.len() > 0 { return [] }
+    // A missing leaf is cached as all nulls. A source can supply a different value for each file.
+    if t.typed && (t.mapped || t.fields.any(|f: tabular.Field| -> bool { f.initial != .Null }) || t.specs.any(|s: tabular.PartSpec| -> bool { s.fields.len() > 0 })) { return [] }
     let bad: Vec<u64> = []
+    // Cached bounds can come from abbreviated footers without chunk paths. Use measure_all for exact names.
+    if t.fields.any(|f: tabular.Field| -> bool { f.physical.len() > 0 }) { return bad }
     let want_all: bool = extra_ids.len() > 0
     let (fields, cols, tags, all_extra_supported) = needed_bound_fields(t, specs, order_ids, extra_ids)
     let mark_counted: bool = !want_all || all_extra_supported

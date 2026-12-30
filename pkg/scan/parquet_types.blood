@@ -1,0 +1,63 @@
+/// Source restrictions on Parquet leaves, before any conversion to the table type.
+namespace scan
+
+priv fn accepts_leaf(a: tabular.ParquetType, e: parquet.SchemaElement) -> bool {
+    if e.phys_type != .Some(a.physical) || e.logical != a.logical || e.is_unsigned != a.unsigned { return false }
+    if a.length is .Some(_) && a.length != e.type_length { return false }
+    match a.logical {
+        .None => e.annotation == 0 && e.converted_type is .None,
+        .Timestamp { .. } => e.annotation == 8 && !e.missing_utc && e.unit == a.unit,
+        .Time => e.unit == a.unit,
+        .Decimal => e.precision == .Some(a.precision) && e.scale == .Some(a.scale),
+        _ => true,
+    }
+}
+
+priv fn check_parquet_types(meta: parquet.FileMetaData, df: DataFile, l: Layout, spec: ScanSpec) fails { ScanError } {
+    let leaves: Vec<u64> = [i for i in 0..meta.schema.len() if meta.schema[i].phys_type is .Some(_)]
+    for (c, allowed) in spec.parquet_types {
+        let .Some(k) = l.cols[c] else { continue }
+        if is_borrowed(l.nests, spec, c) { continue }
+        let col: view Column = spec.columns[c]
+        let e: view parquet.SchemaElement = meta.schema[leaves[k]]
+        if allowed.any(|a: tabular.ParquetType| -> bool { accepts_leaf(a, e) }) { continue }
+        let detail: str = match e.logical {
+            .Decimal => "(${e.precision ?? 0}, ${e.scale ?? 0})",
+            .Timestamp { .. } | .Time => " ${e.unit}",
+            _ => "",
+        }
+        fail .Column { name: col.name.clone(), why: "has disallowed Parquet type ${stored_as(meta.schema, leaves[k])}$detail in ${objstore.shown_url(df.url)}" }
+    }
+}
+
+/// A group or an ambiguous name is not an absent column. Check the original root names before
+/// plain file disambiguation, including roots for which the scan did not find a leaf.
+priv fn resolve_roots(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec, mut cols: Vec<Option<u64>>) -> Option<(u64, str)> {
+    let es = elements_of(meta.schema)
+    let exact: Map<str, Option<u64>> = Map.new()
+    let folded: Map<str, Option<u64>> = Map.new()
+    for k in children_of(es, 0) {
+        let name: view str = meta.schema[k].name
+        let low = std.text.lower(name)
+        let same: Option<u64> = if exact.contains(name) { .None } else { .Some(k) }
+        let other: Option<u64> = if folded.contains(low) { .None } else { .Some(k) }
+        exact.insert(name.to_owned(), same)
+        folded.insert(move low, other)
+    }
+    for (c, _) in spec.parquet_types {
+        if c < df.same.len() && df.same[c] { continue }
+        let name: view str = spec.columns[c].name
+        let hit = exact.lookup(name)
+        if hit is .None { hit = folded.lookup(std.text.lower(name)) }
+        match hit {
+            .None => cols[c] = .None,
+            .Some(.None) => return .Some((c, "is there more than once")),
+            .Some(.Some(k)) => {
+                if meta.schema[k].phys_type is .None { return .Some((c, "is a group")) }
+                if es[k].rep > 0 { return .Some((c, "is repeated")) }
+                cols[c] = .Some(es[k].leaf)
+            }
+        }
+    }
+    .None
+}
