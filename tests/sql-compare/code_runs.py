@@ -106,9 +106,10 @@ for s in steps:
 tables.append(('default.u', 'u', ice_kinds))
 
 
+# An empty text on its own is an empty line in CSV.
 def plain(v):
     if v == '-0': return '0'
-    if v is None or v in ('', 'NULL'): return 'NULL'
+    if v is None or v == 'NULL': return 'NULL'
     try:
         return '%.13g' % (float(v) + 0.0) if '.' in str(v) or 'e' in str(v) else str(int(v))
     except (TypeError, ValueError):
@@ -162,7 +163,7 @@ for idx in range(N):
         runs.append(['--memory', '2'])
     for more in runs:
         p = ice(q.replace('{}', ours), *more)
-        got = sorted(tuple(plain(v) for v in r) for r in list(csv.reader(io.StringIO(p.stdout)))[1:] if r and not r[0].startswith('time_us='))
+        got = sorted(tuple(plain(v) for v in r or ['']) for r in list(csv.reader(io.StringIO(p.stdout)))[1:] if not r or not r[0].startswith('time_us='))
         if p.returncode or got != want:
             bad += 1
             print('BAD', more, q.replace('{}', ours), kinds, got[:3], want[:3], p.stderr[-300:], flush=True)
