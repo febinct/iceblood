@@ -1,0 +1,295 @@
+/// The same source contract applies to scan layouts and statistics.
+namespace scan
+
+priv fn restricted_table(typ: tabular.Type, allowed: Vec<tabular.ParquetType>) -> tabular.Table {
+    let f = tabular.Field { id: tabular.PLAIN_ID, name: "i", typ: typ, required: false, initial: .Null }
+    let t = source_table("table", [f], [], [])
+    t.parquet_types = [(tabular.PLAIN_ID, allowed.clone())]
+    t
+}
+
+priv fn check_source_leaf(t: tabular.Table, meta: parquet.FileMetaData) fails { ScanError } {
+    let f: view tabular.Field = t.fields[0]
+    let c = Column { name: f.name.clone(), field_id: f.id, kind: if f.nested.len() > 0 { .Str } else { kind_of(f.typ) }, unit: unit_of(f.typ), scale: if f.typ is .Decimal { scale, .. } { scale } else { 0 } }
+    let spec = bind(ScanSpec { columns: [move c], ranges: [] }, t)?
+    let df = DataFile { url: "data.parquet", size: 1 }
+    check_kinds(meta, df, layout_for(meta, df, spec), spec)?
+}
+
+test "timestamp restrictions distinguish local time, instants and legacy annotations" {
+    for utc in [true, false] {
+        let t = restricted_table(if utc { .TimestampTz } else { .Timestamp }, [tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: utc }, unit: .Micros }])
+        for stored in [true, false] {
+            for unit in [parquet.TimeUnit.Micros, .Millis] {
+                let leaf = parquet.SchemaElement { logical: .Timestamp { utc: stored }, annotation: 8, utc: stored, ..parquet.schema_leaf("i", .Optional, .Int64, unit, .None) }
+                let m = parquet.make_metadata([parquet.schema_group("root", .Required, 1, .None), leaf])?
+                assert ((try check_source_leaf(t, m)) is .Ok(_)) == (utc == stored && unit == .Micros)
+                m.schema[1].missing_utc = true
+                assert (try check_source_leaf(t, m)) is .Err(.Column { .. })
+                m.schema[1].missing_utc = false
+                m.schema[1].annotation = 0
+                m.schema[1].converted_type = .Some(10)
+                assert (try check_source_leaf(t, m)) is .Err(.Column { .. })
+            }
+        }
+    }
+}
+
+test "a binary source field requires unannotated bytes even under a physical alias" {
+    let t = restricted_table(.Binary, [tabular.ParquetType { physical: .ByteArray }])
+    t.aliases = [(tabular.PLAIN_ID, ["s"])]
+    t.mapped = true
+    let m = text_meta([])
+    assert (try check_source_leaf(t, m)) is .Err(.Column { .. })
+    m.schema[1].logical = .None
+    check_source_leaf(t, m)?
+    m.schema[1].annotation = 99
+    assert (try check_source_leaf(t, m)) is .Err(.Column { .. })
+    t.parquet_types = []
+    check_source_leaf(t, m)?
+}
+
+test "decimal restrictions allow only listed widening and still check the reader" {
+    let exact = tabular.ParquetType { physical: .Int64, logical: .Decimal, precision: 18, scale: 2 }
+    let t = restricted_table(.Decimal { precision: 18, scale: 2 }, [exact.clone()])
+    for (precision, scale) in [(18i32, 2i32), (18, 4), (12, 2), (12, 1)] {
+        let leaf = parquet.SchemaElement { name: "i", unit: .Digits(scale.to_u32()), ..decimal_of(.Int64, precision, scale) }
+        let m = parquet.make_metadata([parquet.schema_group("root", .Required, 1, .None), leaf])?
+        t.parquet_types = [(tabular.PLAIN_ID, [exact.clone()])]
+        assert ((try check_source_leaf(t, m)) is .Ok(_)) == (precision == 18 && scale == 2)
+        t.parquet_types = [(tabular.PLAIN_ID, [exact.clone(), tabular.ParquetType { precision: precision, scale: scale, ..exact.clone() }])]
+        assert ((try check_source_leaf(t, m)) is .Ok(_)) == (scale <= 2)
+    }
+}
+
+test "a list element is checked by its own id in scans and footer planning" {
+    let t = restricted_table(.Other, [])
+    t.fields[0].nested = [tabular.Part { form: .List, id: tabular.PLAIN_ID, size: 2 }, tabular.Part { form: .Value, id: 42, name: "element", typ: .Long }]
+    let m = parquet.make_metadata([parquet.schema_group("root", .Required, 1, .None), parquet.schema_leaf("i", .Repeated, .Int32, .None, .None)])?
+    let e = source_file("data.parquet", 1, .None, [])
+    t.parquet_types = [(42, [tabular.ParquetType { physical: .Int64 }])]
+    assert (try check_source_leaf(t, m)) is .Err(.Column { .. })
+    assert (try measure_checked(t, m, mut e, .Some([tabular.PLAIN_ID]))) is .Err(.Column { .. })
+    t.parquet_types[0].1.push(tabular.ParquetType { physical: .Int32 })
+    check_source_leaf(t, m)?
+    measure_checked(t, m, mut e, .Some([tabular.PLAIN_ID]))?
+}
+
+test "a rejected footer cannot publish counts or bounds" {
+    let t = restricted_table(.Long, [tabular.ParquetType { physical: .Int32 }])
+    let m = uncounted(true)?
+    m.num_rows = 4
+    let e = source_file("data.parquet", 1, .None, [])
+    assert (try measure_checked(t, m, mut e, .Some([tabular.PLAIN_ID]))) is .Err(.Column { .. })
+    assert !e.counted && e.bounds.len() == 0
+    t.parquet_types[0].1.push(tabular.ParquetType { physical: .Int64 })
+    measure_checked(t, m, mut e, .Some([tabular.PLAIN_ID]))?
+    assert e.counted && e.rows == 4 && e.bounds.len() == 1 && e.bounds[0].nulls == 0
+}
+
+test "a cached timestamp footer is checked again for a stricter source" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-types-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let data = write_parquet_groups(
+            [tabular.Field { id: 7, name: "physical", typ: .Timestamp, required: true, initial: .Null }],
+            [(2, [pqwrite.Entries { rows: 2, vals: [1, 2] }])], pqwrite.Options {},
+        )?
+        let path: str = "$dir/t.parquet"
+        pool.put(path, data)?
+        let t = source_table(dir, [tabular.Field { id: 7, name: "renamed", typ: .TimestampTz, required: true, initial: .Null }], [], [])
+        let spec = ScanSpec { columns: [Column { field_id: 7, name: "renamed", kind: .Int, unit: .Micros }], ranges: [] }
+        for strict in [false, true, false] {
+            t.parquet_types = if strict { [(7, [tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: true }, unit: .Micros }])] } else { [] }
+            let files: Vec<tabular.Entry> = [source_file(path, data.len(), .None, [])]
+            let measured = try measure_all(t, mut files, [0], [7], pool)
+            assert (measured is .Err(.Column { .. })) == strict
+            assert files[0].counted != strict
+            assert pool.footers_kept() > 0
+            let plan = plan_table(t, .Some([source_file(path, data.len(), .Some(2), [])]), spec.clone(), pool, ScanOptions { workers: 1 })?
+            let result = try run_plan<(), RowCount>(move plan, pool, (), RowCount {})
+            if strict { assert result is .Err(.Column { .. }) } else { assert result is .Ok(r) && r.sink.n == 2 }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a struct field has one rule through the struct and by itself, never on borrowed levels" {
+    let whole = tabular.Field { id: 1, name: "s", typ: .Other, required: false, initial: .Null, nested: [
+        tabular.Part { form: .Struct, id: 1, size: 2 },
+        tabular.Part { form: .Value, id: 2, name: "x", typ: .Long },
+    ] }
+    let child = tabular.Field { id: 2, name: "s.x", typ: .Long, required: false, initial: .Null, inside: true }
+    let t = source_table("table", [whole, child], [], [])
+    t.parquet_types = [(2, [tabular.ParquetType { physical: .Int64 }])]
+    for id in [2i32, 3i32] {
+        let m = parquet.make_metadata([
+            parquet.schema_group("root", .Required, 1, .None), parquet.schema_group("old", .Optional, 1, .Some(1)),
+            parquet.schema_leaf("old_child", .Optional, .Int32, .None, .Some(id)),
+        ])?
+        let e = source_file("data.parquet", 1, .None, [])
+        assert ((try check_source_leaf(t, m)) is .Err(.Column { .. })) == (id == 2)
+        for selected in [1i32, 2i32] {
+            assert ((try measure_checked(t, m, mut e, .Some([selected]))) is .Err(.Column { .. })) == (id == 2)
+        }
+    }
+}
+
+test "a restricted scan resolves the same schema again when matching switches to names" {
+    let m = parquet.make_metadata([
+        parquet.schema_group("root", .Required, 2, .None),
+        parquet.schema_leaf("old", .Required, .Int64, .None, .Some(1)),
+        parquet.schema_leaf("i", .Required, .Int32, .None, .Some(2)),
+    ])?
+    let t = source_table("table", [tabular.Field { id: 1, name: "i", typ: .Long, required: true, initial: .Null }], [], [])
+    t.parquet_types = [(1, [tabular.ParquetType { physical: .Int64 }])]
+    let spec = bind(ScanSpec { columns: [Column { field_id: 1, name: "i", kind: .Int }], ranges: [] }, t)?
+    let last: Vec<Layout> = []
+    for by_name in [false, true, false] {
+        let df = DataFile { url: "data.parquet", size: 1, by_name: by_name }
+        laid_out(mut last, m, df, spec)
+        assert ((try check_kinds(m, df, last[0], spec)) is .Err(.Column { .. })) == by_name
+    }
+}
+
+test "mapped columns never fall back to a logical name in scans or footers" {
+    let m = uncounted(true)?
+    m.num_rows = 4
+    let t = restricted_table(.Long, [tabular.ParquetType { physical: .Int64 }])
+    t.aliases = [(tabular.PLAIN_ID, ["physical"])]
+    for name in ["i", "I"] {
+        t.fields[0].name = name.clone()
+        for mapped in [false, true] {
+            t.mapped = mapped
+            let s = bind(ScanSpec { columns: [Column { field_id: tabular.PLAIN_ID, name: name.clone(), kind: .Int }], ranges: [] }, t)?
+            let cols = resolve_columns(m, DataFile { url: "", size: 0 }, s)
+            assert (cols[0] is .None) == mapped
+            let e = source_file("data.parquet", 1, .None, [])
+            measure_checked(t, m, mut e, .None)?
+            assert e.bounds[0].nulls == (if mapped { 4 } else { 0 })
+        }
+    }
+}
+
+test "footer measurement preserves non-null defaults and partition values" {
+    let m = uncounted(true)?
+    m.num_rows = 4
+    let t = restricted_table(.Long, [tabular.ParquetType { physical: .Int64 }])
+    t.fields[0].name = "missing"
+    for restricted in [true, false] {
+        if !restricted { t.parquet_types = [] }
+        for part in [false, true] {
+            let table = source_table("table", t.fields, [], if part { [tabular.PLAIN_ID] } else { [] })
+            table.parquet_types = t.parquet_types.clone()
+            if !part { table.fields[0].initial = .Int(7) }
+            let e = source_file("data.parquet", 1, .None, if part { [.Int(7)] } else { [] })
+            measure_checked(table, m, mut e, .None)?
+            assert e.counted && e.bounds.len() == 0
+        }
+    }
+}
+
+test "footer measurement checks only the physical leaves supplying values" {
+    let m = uncounted(true)?
+    m.schema[1].field_id = .Some(7)
+    m.num_rows = 4
+    let t = source_table("table", [tabular.Field { id: 7, name: "i", typ: .Date, required: false, initial: .Null }], [], [7])
+    t.parquet_types = [(7, [tabular.ParquetType { physical: .Int32, logical: .Date }])]
+    let e = source_file("data.parquet", 1, .None, [.Int(7)])
+    measure_checked(t, m, mut e, .None)?
+    assert e.rows == 4 && e.bounds.len() == 0
+    e.partition = [.Unsaid]
+    assert (try measure_checked(t, m, mut e, .None)) is .Err(.Column { .. })
+}
+
+test "map keys and values have independent Parquet restrictions" {
+    let t = restricted_table(.Other, [])
+    t.fields[0].nested = [
+        tabular.Part { form: .Map, id: tabular.PLAIN_ID, size: 3 },
+        tabular.Part { form: .Value, id: 2, name: "key", typ: .Long },
+        tabular.Part { form: .Value, id: 3, name: "value", typ: .Long },
+    ]
+    let m = parquet.make_metadata([
+        parquet.schema_group("root", .Required, 1, .None),
+        parquet.SchemaElement { annotation: 2, logical: .Map, ..parquet.schema_group("i", .Optional, 1, .None) },
+        parquet.schema_group("key_value", .Repeated, 2, .None),
+        parquet.schema_leaf("key", .Required, .Int32, .None, .Some(2)),
+        parquet.schema_leaf("value", .Optional, .Int64, .None, .Some(3)),
+    ])?
+    t.parquet_types = [(2, [tabular.ParquetType { physical: .Int32 }]), (3, [tabular.ParquetType { physical: .Int64 }])]
+    check_source_leaf(t, m)?
+    for i in 0..2 {
+        let bad = t.clone()
+        bad.parquet_types[i].1 = []
+        let e = source_file("data.parquet", 1, .None, [])
+        assert (try check_source_leaf(bad, m)) is .Err(.Column { .. })
+        assert (try measure_checked(bad, m, mut e, .None)) is .Err(.Column { .. })
+    }
+    t.mapped = true
+    t.aliases = [(tabular.PLAIN_ID, ["absent"])]
+    t.parquet_types = [(2, []), (3, [])]
+    check_source_leaf(t, m)?
+}
+
+test "a restricted source reads widened values and shadowing partition constants" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-source-${std.Uuid.v4()?.text()}"
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let data = write_parquet_groups(
+            [tabular.Field { id: 7, name: "i", typ: .Int, required: true, initial: .Null }],
+            [(3, [pqwrite.Entries { rows: 3, vals: [1, 2, 3] }])], pqwrite.Options {},
+        )?
+        let path: str = "$dir/t.parquet"
+        pool.put(path, data)?
+        for (part, mapped) in [(false, false), (true, false), (false, true)] {
+            let id: i32 = if mapped { tabular.PLAIN_ID } else { 7 }
+            let f = tabular.Field { id: id, name: "i", typ: .Long, required: false, initial: if mapped { .Int(7) } else { .Null } }
+            let t = source_table(dir, [f.clone()], [], if part { [7] } else { [] })
+            t.mapped = mapped
+            if mapped { t.aliases = [(id, ["other"])] }
+            t.parquet_types = [(id, [tabular.ParquetType { physical: .Int64 }])]
+            if !part { t.parquet_types[0].1.push(tabular.ParquetType { physical: .Int32 }) }
+            for counted in [true, false] {
+                let files: Vec<tabular.Entry> = [source_file(path, data.len(), if counted { .Some(3) } else { .None }, if part { [.Int(9)] } else { [] })]
+                if !counted { measure_all(t, mut files, [0], [id], pool)? }
+                let spec = ScanSpec { columns: [Column { field_id: id, name: "i", kind: .Int }, Column { field_id: -1, name: "", kind: .Int }], ranges: [IntRange { col: 0, lo: 2, hi: 10 }], place: .Some(1) }
+                let r = run<SideWants, SideSink>(.Listed { table: t.clone(), files: move files, seen: 1 }, spec, pool, ScanOptions { workers: 1 }, SideWants { fields: [f.clone()] }, SideSink { rows: [RowSink { rows: [] }] })?
+                let values: Vec<i64> = [row[0].int() ?? 0 for (_, row) in r.sink.rows[0].rows]
+                values.sort()
+                assert values == (if part { [9, 9, 9] } else if mapped { [7, 7, 7] } else { [2, 3] })
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "strict primitive roots distinguish absent fields from ambiguous names, groups and lists" {
+    let t = restricted_table(.Long, [tabular.ParquetType { physical: .Int64 }])
+    let i = parquet.schema_leaf("i", .Optional, .Int64, .None, .None)
+    let upper = parquet.schema_leaf("I", .Optional, .Int64, .None, .None)
+    let other = parquet.schema_leaf("other", .Optional, .Int64, .None, .None)
+    let group = parquet.schema_group("I", .Optional, 1, .None)
+    let repeated = parquet.schema_leaf("i", .Repeated, .Int64, .None, .None)
+    let m = parquet.make_metadata([parquet.schema_group("root", .Required, 1, .None), group.clone(), other.clone()])?
+    check_source_leaf(t, m)?
+    t.strict_roots = true
+    let first = parquet.schema_leaf("I", .Optional, .Int32, .None, .None)
+    let exact = parquet.make_metadata([parquet.schema_group("root", .Required, 2, .None), first, i.clone()])?
+    check_source_leaf(t, exact)?
+    let cases: Vec<(u64, Vec<parquet.SchemaElement>, bool)> = [
+        (1u64, [other.clone()], true), (1, [upper.clone()], true), (2, [i.clone(), upper.clone()], true),
+        (2, [i.clone(), i.clone()], false), (2, [upper.clone(), upper.clone()], false),
+        (1, [group.clone(), other.clone()], false), (1, [repeated.clone()], false),
+    ]
+    for (children, fields, ok) in cases {
+        let schema: Vec<parquet.SchemaElement> = [parquet.schema_group("root", .Required, children, .None)]
+        schema.append_cloned(fields)
+        let meta = parquet.make_metadata(schema)?
+        let e = source_file("data.parquet", 1, .None, [])
+        assert ((try check_source_leaf(t, meta)) is .Ok(_)) == ok
+        assert ((try measure_checked(t, meta, mut e, .None)) is .Ok(_)) == ok
+        if !ok { assert !e.counted && e.bounds.len() == 0 }
+    }
+}

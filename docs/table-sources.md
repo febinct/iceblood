@@ -138,7 +138,7 @@ The table model that all formats share is [pkg/tabular](../pkg/tabular/table.blo
 
 | Kind | Names |
 |---|---|
-| Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
+| Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds`, `ParquetType` |
 | Values and schemas | `tabular.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `parse_text`, `framed_vector`, `deletion_vector_of`, `PLAIN_ID` |
 | Contract | `scan.SourceCall`, `OpenTable`, `Contents`, `SourceView`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `inline_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `no_version`, `Cell`, `ScanError` |
 
@@ -223,6 +223,31 @@ Options of `ATTACH` other than `TYPE`, `READ_ONLY`, `READ_WRITE`, `DEFAULT_SCHEM
 | Partition columns | Field IDs in `partitioned_by`. Data files don't have to contain them |
 | Columns added later | Read as `NULL` from files that lack them, or as `Field.initial` |
 | Columns whose type was widened | `Field.typ` is the current type. Files with an older one are converted, see below |
+
+### Restricting Parquet types
+
+For plain fields matched by name, set `table.strict_roots = true` to require each requested field with a type rule to be a single primitive directly under the file root. A missing field still uses its default. Exact spelling takes precedence, then a unique case-insensitive match. Duplicate matches, groups and repeated fields fail before footer statistics are used. This option is for plain top-level columns without aliases or ID mapping.
+
+Set `table.parquet_types` in `open` after calling `scan.source_table`. Each entry pairs a primitive field ID with the representations the source accepts. Use the same ID for a struct field read alone or through its parent. For a list element, map key or map value use its `tabular.Part.id`. Give each primitive a distinct ID.
+
+```blood
+table.parquet_types = [
+    (1, [tabular.ParquetType { physical: .Int64, logical: .Decimal, precision: 18, scale: 2 }]),
+    (2, [tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: true }, unit: .Micros }]),
+    (3, [tabular.ParquetType { physical: .Int64, logical: .Timestamp { utc: false }, unit: .Micros }]),
+    (4, [tabular.ParquetType { physical: .ByteArray }]),
+    (5, [tabular.ParquetType { physical: .Int64 }, tabular.ParquetType { physical: .Int32 }]),
+]
+```
+
+Field 5 can be a `long` widened from an unannotated `INT32`. Each listed representation still has to pass the reader's checks. An unlisted ID keeps the usual conversions. An empty list for an ID refuses every resolved leaf. Binding rejects duplicate IDs in the rule list. Include every permitted representation for a field in one entry.
+
+- `physical` and `logical` match the decoded Parquet schema. Omitting `logical` requires both LogicalType and ConvertedType to be absent. For integers, `unsigned` defaults to false. For fixed-length bytes, set `length: .Some(n)` to require a width.
+- Decimals match both precision and scale. Times and timestamps match the unit. Timestamps require a TIMESTAMP LogicalType with the specified `isAdjustedToUTC` flag. An omitted flag and a legacy TIMESTAMP_MICROS ConvertedType alone both fail this check, even for local time.
+- The scan checks resolved leaves before row group pruning. Footer measurement checks the requested fields before using counts or bounds, including when the footer is cached. A mismatch raises `ScanError.Column`. Tables with rules bypass the separate cache of computed bounds for all fields. Files with source-provided row counts may consequently have fewer bounds available for pruning.
+- With `table.mapped`, a field without a matching ID or physical alias cannot fall back to its logical name, even by case-insensitive lookup. This also applies to nested fields.
+- Footer measurement uses the scan’s defaults and identity partitions. It omits physical bounds for a partition constant and never infers all nulls for an absent field with a non-null default. Source tables with mappings, defaults or partitions also bypass cached bounds.
+- Missing fields, Parquet NULL leaves treated as absent, and leaves borrowed only for a missing field's levels keep their existing semantics. The rules do not force a footer read for pruned files, partition constants or queries answered entirely from source metadata. Supply only statistics the source can vouch for, and change the snapshot version if its rules change.
 
 ### Type widening
 
