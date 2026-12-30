@@ -53,13 +53,13 @@ priv struct JsonOptions {
 
 priv const JSON_OPTIONS: str = "filename, hive_partitioning, hive_types, hive_types_autocast, union_by_name, allow_empty, ignore_errors, format, array, compression, maximum_object_size, columns, auto_detect, sample_size, maximum_sample_files, records, dateformat, timestampformat, geojson, maximum_depth, field_appearance_threshold, map_inference_threshold, convert_strings_to_integers, case_insensitive_keys and schema"
 
-priv fn open_json_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, path: Vec<str>, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown, mem_limit: u64 = std.u64.MAX)
+priv fn open_json_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, path: Vec<str>, pool: objstore.Pool, mut out: Vec<TableInfo>, ld: Lockdown, kept: sql.Kept = sql.Kept {}, mem_limit: u64 = std.u64.MAX)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
     let o = JsonOptions { objects: name.contains("_objects"), layout: if name.starts_with("read_ndjson") { .Lines } else { .Auto } }
     let given: Vec<Mapped> = []
-    for (key, e) in named { if key == "schema" { given = given_schema(mut b, e, at)? } else { o.set(mut b, key, e, name, at)? } }
+    for (key, e) in named { if key == "schema" { given = given_schema(mut b, e, at)? } else { o.set(mut b, key, e, name, at, kept)? } }
     let patterns: Vec<str> = allowed_patterns(ld, paths_of(mut b, args[0], name, at)?)?
     if given.len() > 0 { return open_given_json(path, patterns, given, o, name, at, pool, mut out, ld)? }
     let _ = open_json(path, patterns, o, pool, mut out, ld, true, mem_limit)?
@@ -67,9 +67,9 @@ priv fn open_json_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec
 
 priv fn set_json_option(mut o: JsonOptions, mut b: Binder, key: str, e: sql.Expr, name: str, at: u64) fails { exec.Error } { o.set(mut b, key, e, name, at)? }
 
-priv fn JsonOptions.set(mut o: JsonOptions, mut b: Binder, key: str, e: sql.Expr, name: str, at: u64) fails { exec.Error } {
+priv fn JsonOptions.set(mut o: JsonOptions, mut b: Binder, key: str, e: sql.Expr, name: str, at: u64, kept: sql.Kept = sql.Kept {}) fails { exec.Error } {
     if key is "filename" | "hive_partitioning" | "hive_types" | "hive_types_autocast" | "union_by_name" | "allow_empty" { return set_file_option(mut o.files, mut b, key, e, name, at)? }
-    if key == "columns" { return o.set_columns(mut b, e, name, at)? }
+    if key == "columns" { return o.set_columns(mut b, e, name, at, kept)? }
     if key == "file_row_number" { fail at_error(at, "$name has no option file_row_number: only Parquet files have it") }
     let x: exec.Ex = option_value(mut b, e)?
     if x.op == .Null { fail at_error(at, "$key of $name can't be NULL") }
@@ -170,27 +170,14 @@ priv fn option_form(f: str, key: str, at: u64) -> str fails { exec.Error } {
     }
 }
 
-priv fn JsonOptions.set_columns(mut o: JsonOptions, mut b: Binder, e: sql.Expr, name: str, at: u64) fails { exec.Error } {
+priv fn JsonOptions.set_columns(mut o: JsonOptions, mut b: Binder, e: sql.Expr, name: str, at: u64, kept: sql.Kept = sql.Kept {}) fails { exec.Error } {
     if o.objects { fail at_error(at, "$name has no option columns") }
-    let wrong: str = "columns of $name takes a struct of types, such as {'id': 'BIGINT', 'name': 'VARCHAR'}"
-    let .Call { call } = e else { fail at_error(at, wrong) }
-    if call.name != "struct_pack" || call.args.len() == 0 { fail at_error(at, wrong) }
-    for i in 0..call.args.len() / 2 {
-        let .Text { value: key } = call.args[2 * i] else { fail at_error(at, wrong) }
-        let typ: str = option_type_text(mut b, call.args[2 * i + 1], wrong, at)?
-        o.columns.push((key.clone(), typ.clone()))
-    }
+    o.columns = option_columns(mut b, e, "columns", name, at, false, kept)?
 }
 
-/// The type that `text` is, as the statement of a query.
+/// The type that `text` is, parsed strictly as a SQL type name.
 priv fn type_of_text(text: str) -> sql.TypeName fails { exec.Error } {
-    let q: sql.Query = sql.parse("SELECT CAST(NULL AS $text)") catch { _ => fail wrong("there is no type $text") }
-    if q.body is .Select { select } {
-        if select.items.len() == 1 && select.from.len() == 0 && select.filter.len() == 0 {
-            if select.items[0].expr is .Cast { arg: .Null, to } { return to.clone() }
-        }
-    }
-    fail wrong("there is no type $text")
+    sql.parse_type_name(text) catch { _ => fail wrong("there is no type $text") }
 }
 
 // ---- Looking into files ----

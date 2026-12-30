@@ -30,8 +30,8 @@ Detection follows DuckDB's sniffer on a sample from the start of the file:
 |---|---|
 | `delim` (`sep`), `quote`, `escape`, `comment`, `new_line` | Dialect characters. `delim` may have up to 4 bytes. For `delim`, `quote` and `escape`, `''` or `NULL` means none, and none is detected |
 | `header`, `skip` | Whether the first row holds column names, and lines to skip before it |
-| `columns` | Explicit column name-to-type map for the whole file. Types can be those of `CREATE TYPE`, as in `types` |
-| `names`, `types` (`dtypes`, `column_types`) | Column names, and types by position or by name |
+| `columns` | Explicit column name-to-type schema for the whole file: a `STRUCT`, a `MAP(VARCHAR, VARCHAR)` in entry order, or a `LIST` of two-text-field structs or rows (`name`, `type`). Types can be those of `CREATE TYPE`, as in `types` |
+| `names`, `types` (`dtypes`, `column_types`) | Column names, and types by position or by name (accepts the same schema forms as `columns` in addition to a list of types) |
 | `auto_detect`, `all_varchar`, `auto_type_candidates` | Disable detection, read all columns as `VARCHAR`, or restrict the inferred types. Without detection, date and timestamp formats are not detected either |
 | `sample_size`, `files_to_sniff` | Rows sampled per file (default: `20480`, `-1` for a full scan) and maximum files sampled (default: `10`, `-1` for all) |
 | `nullstr`, `allow_quoted_nulls`, `force_not_null` | Strings read as `NULL`, whether they count inside quotes, and columns that are never `NULL` |

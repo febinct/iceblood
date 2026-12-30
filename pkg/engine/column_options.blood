@@ -1,0 +1,247 @@
+/// Ordered column schemas for `read_csv` (`columns`, `types`/`dtypes`/`column_types`) and `read_json` (`columns`).
+/// Accepts a STRUCT of `{name: type}`, a `MAP(VARCHAR, VARCHAR)` in entry order, or a LIST of 2-field structs/rows
+/// `(name, type)` (with a 2-field struct named `type` and `name` in that order resolved by field name).
+namespace engine
+
+/// Context for validating one `columns` / `types` option.
+priv struct ColumnOpt {
+    priv key: str,
+    priv name: str,
+    priv at: u64,
+    priv map_csv: bool,
+    priv kept: sql.Kept,
+}
+
+/// Whether a `tabular.Part` holds plain or collated `VARCHAR` text.
+priv fn is_text_part(p: tabular.Part) -> bool {
+    p.form == .Value && p.typ == .Text && (p.detail.len() == 0 || exec.collation_told(p.detail) is .Some(_))
+}
+
+/// Whether a `tabular.Part` is an untyped NULL placeholder (e.g. from `[]`, `MAP {}`, or all-NULL fields).
+priv fn is_null_part(p: tabular.Part) -> bool {
+    p.form == .Value && p.typ is .Unknown | .Other
+}
+
+/// Decodes raw UTF-8 text from a non-null `.Text` part body returned by [[exec.nested_entries]].
+priv fn part_text(body: [u8]) -> str {
+    if body.len() >= 4 { std.text.from_utf8_lossy(body[4..]) } else { "" }
+}
+
+/// Evaluates a constant reader option expression (supporting literals, `getvariable`, `$1`, and DO block variables).
+/// Refuses subqueries and non-constant expressions.
+priv fn eval_option_const(mut b: Binder, e: sql.Expr, at: u64) -> exec.Ex fails { exec.Error } {
+    if has_query(e) { fail at_error(at, "a table function's arguments can't have a query in them") }
+    if b.pl_vars.len() > 0 {
+        if e is .Column { path, at: cat } {
+            if bind_pl_var(mut b, path, cat)? is .Some(v) { return v }
+        }
+    }
+    let x: exec.Ex = option_value(mut b, e)?
+    if x.op is .Const | .Null { return x }
+    exec.constant_in(erased_ex(x, []), b.shapes)?
+}
+
+/// Resolves and validates one SQL type text without ever parsing it as anything other than a type.
+/// Preserves the full spelling of valid types; resolves session `CREATE TYPE` aliases when present.
+priv fn check_option_type(mut b: Binder, raw: str, entry: str, opt: ColumnOpt) -> str fails { exec.Error } {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.len() == 0 { fail at_error(opt.at, "${opt.key} of ${opt.name}: $entry has an empty type") }
+    let to: sql.TypeName = sql.parse_type_name(trimmed) catch { _ => fail at_error(opt.at, "${opt.key} of ${opt.name}: $entry has unknown type \"$raw\"") }
+    let final_typ: str = trimmed.clone()
+    let resolved: sql.TypeName = to.clone()
+    if opt.kept.types.len() > 0 {
+        let f: sql.Filling = sql.Filling.new(opt.kept, [])
+        resolved = f.typed(to) catch { _ => fail at_error(opt.at, "${opt.key} of ${opt.name}: $entry has unknown type \"$raw\"") }
+        if resolved != to { final_typ = resolved.written() }
+    }
+    let _ = type_with_lists(mut b, resolved) catch { e => fail at_error(opt.at, "${opt.key} of ${opt.name}: $entry has unknown type \"$raw\": ${reason(located("", e))}") }
+    if opt.map_csv { csv_type_name(final_typ) } else { final_typ }
+}
+
+/// Validates and appends `(col_name, raw_typ)` at 1-based `pos` into `out`.
+priv fn push_column_entry(mut b: Binder, col_name: str, raw_typ: str, pos: u64, opt: ColumnOpt, mut out: Vec<(str, str)>) fails { exec.Error } {
+    if col_name.len() == 0 { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos has an empty column name") }
+    if out.any(|x: (str, str)| -> bool { std.text.eq_ignore_ascii_case(x.0, col_name) }) {
+        fail at_error(opt.at, "${opt.key} of ${opt.name} has $col_name twice (entry $pos)")
+    }
+    let entry: str = "entry $pos (\"$col_name\")"
+    let typ: str = check_option_type(mut b, raw_typ, entry, opt)?
+    out.push((col_name.clone(), move typ))
+}
+
+/// Extracts `(name, type)` pairs from a `columns` / `types` option expression.
+/// Accepts a STRUCT, a `MAP(VARCHAR, VARCHAR)`, or a LIST of 2-field structs/rows.
+priv fn option_columns(mut b: Binder, e: sql.Expr, key: str, name: str, at: u64, map_csv: bool, kept: sql.Kept) -> Vec<(str, str)> fails { exec.Error } {
+    if has_query(e) { fail at_error(at, "a table function's arguments can't have a query in them") }
+    let opt = ColumnOpt { key: key.clone(), name: name.clone(), at: at, map_csv: map_csv, kept: kept.clone() }
+    if e is .Call { call } && call.name == "struct_pack" {
+        return option_columns_struct_ast(mut b, call, opt)?
+    }
+    let x: exec.Ex = eval_option_const(mut b, e, at)?
+    option_columns_const(mut b, x, opt)?
+}
+
+/// Handles a syntactic `struct_pack` option, preserving bare type identifiers like `{'id': INT}`.
+priv fn option_columns_struct_ast(mut b: Binder, call: sql.Call, opt: ColumnOpt) -> Vec<(str, str)> fails { exec.Error } {
+    let wrong: str = "${opt.key} of ${opt.name} takes a struct of types, a MAP(VARCHAR, VARCHAR), or a list of (name, type) pairs"
+    if call.args.len() == 0 { fail at_error(opt.at, "${opt.key} of ${opt.name} can't be empty") }
+    let out: Vec<(str, str)> = []
+    for i in 0..call.args.len() / 2 {
+        let pos: u64 = i + 1
+        let .Text { value: k } = call.args[2 * i] else { fail at_error(opt.at, wrong) }
+        let v_expr: view sql.Expr = call.args[2 * i + 1]
+        if has_query(v_expr) { fail at_error(opt.at, "a table function's arguments can't have a query in them") }
+        let typ: str = match v_expr {
+            .Null => fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos (\"$k\") has a NULL type"),
+            .Text { value } => value.clone(),
+            .Column { path, at: cat } => {
+                if b.pl_vars.len() > 0 && bind_pl_var(mut b, path, cat)? is .Some(v) {
+                    if v.op == .Null { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos (\"$k\") has a NULL type") }
+                    let plain: exec.Ex = if is_collated(v.typ) { uncollated(v) } else { move v }
+                    if plain.op != .Const || plain.typ != .Text { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos (\"$k\") type has to be text") }
+                    plain.s.clone()
+                } else { std.text.join(path, ".") }
+            }
+            _ => {
+                let x: exec.Ex = eval_option_const(mut b, v_expr, opt.at)?
+                if x.op == .Null { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos (\"$k\") has a NULL type") }
+                let plain: exec.Ex = if is_collated(x.typ) { uncollated(x) } else { move x }
+                if plain.op != .Const || plain.typ != .Text { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos (\"$k\") type has to be text") }
+                plain.s.clone()
+            }
+        }
+        push_column_entry(mut b, k, typ, pos, opt, mut out)?
+    }
+    out
+}
+
+/// Extracts `(name, type)` pairs from an evaluated constant `exec.Ex`.
+priv fn option_columns_const(mut b: Binder, x: exec.Ex, opt: ColumnOpt) -> Vec<(str, str)> fails { exec.Error } {
+    let wrong: str = "${opt.key} of ${opt.name} takes a struct of types, a MAP(VARCHAR, VARCHAR), or a list of (name, type) pairs"
+    if x.op == .Null { fail at_error(opt.at, "${opt.key} of ${opt.name} can't be NULL") }
+    if x.op != .Const { fail at_error(opt.at, wrong) }
+    let .Nested(shape_idx) = x.typ else { fail at_error(opt.at, wrong) }
+    let shape: Vec<tabular.Part> = b.shapes[shape_idx.to_u64()].clone()
+    let raw: Vec<u8> = exec.bytes_of(x.typ, x.s)
+    match shape[0].form {
+        .Struct => option_columns_from_struct(mut b, shape, raw, opt, wrong)?,
+        .Map => option_columns_from_map(mut b, shape, raw, opt)?,
+        .List => option_columns_from_list(mut b, shape, raw, opt, wrong)?,
+        _ => fail at_error(opt.at, wrong),
+    }
+}
+
+priv fn option_columns_from_struct(mut b: Binder, shape: Vec<tabular.Part>, raw: [u8], opt: ColumnOpt, wrong: str) -> Vec<(str, str)> fails { exec.Error } {
+    if tabular.is_union(shape, 0) || tabular.is_tuple(shape, 0) { fail at_error(opt.at, wrong) }
+    let entries: Vec<(u64, Option<Vec<u8>>)> = exec.nested_entries(shape, raw)
+    if entries.len() == 0 { fail at_error(opt.at, "${opt.key} of ${opt.name} can't be empty") }
+    let out: Vec<(str, str)> = []
+    for i in 0..entries.len() {
+        let pos: u64 = i + 1
+        let (k, body) = entries[i].clone()
+        let col_name: str = shape[k].name.clone()
+        let .Some(bytes) = body else { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos (\"$col_name\") has a NULL type") }
+        if !is_text_part(shape[k]) { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos (\"$col_name\") type has to be VARCHAR, not ${exec.part_name(shape, k)}") }
+        push_column_entry(mut b, col_name, part_text(bytes), pos, opt, mut out)?
+    }
+    out
+}
+
+priv fn option_columns_from_map(mut b: Binder, shape: Vec<tabular.Part>, raw: [u8], opt: ColumnOpt) -> Vec<(str, str)> fails { exec.Error } {
+    let inner: Vec<u64> = tabular.parts_of(shape, 0)
+    if inner.len() != 2 { fail at_error(opt.at, "${opt.key} of ${opt.name} takes MAP(VARCHAR, VARCHAR)") }
+    let kp: view tabular.Part = shape[inner[0]]
+    let vp: view tabular.Part = shape[inner[1]]
+    let key_ok: bool = is_text_part(kp) || is_null_part(kp)
+    let val_ok: bool = is_text_part(vp) || is_null_part(vp)
+    if !key_ok || !val_ok {
+        fail at_error(opt.at, "${opt.key} of ${opt.name} takes MAP(VARCHAR, VARCHAR), not ${exec.part_name(shape, 0)}")
+    }
+    let entries: Vec<(u64, Option<Vec<u8>>)> = exec.nested_entries(shape, raw)
+    if entries.len() == 0 { fail at_error(opt.at, "${opt.key} of ${opt.name} can't be an empty map") }
+    let out: Vec<(str, str)> = []
+    for i in 0..entries.len() / 2 {
+        let pos: u64 = i + 1
+        let .Some(kbytes) = entries[2 * i].1 else { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos has a NULL column name") }
+        let col_name: str = part_text(kbytes)
+        let .Some(vbytes) = entries[2 * i + 1].1 else { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos (\"$col_name\") has a NULL type") }
+        push_column_entry(mut b, col_name, part_text(vbytes), pos, opt, mut out)?
+    }
+    out
+}
+
+priv fn option_columns_from_list(mut b: Binder, shape: Vec<tabular.Part>, raw: [u8], opt: ColumnOpt, wrong: str) -> Vec<(str, str)> fails { exec.Error } {
+    let items: Vec<(u64, Option<Vec<u8>>)> = exec.nested_entries(shape, raw)
+    if is_null_part(shape[1]) {
+        if items.len() == 0 { fail at_error(opt.at, "${opt.key} of ${opt.name} can't be an empty list") }
+        fail at_error(opt.at, "${opt.key} of ${opt.name}: entry 1 is NULL")
+    }
+    if shape[1].form != .Struct || tabular.is_union(shape, 1) {
+        fail at_error(opt.at, "$wrong, not ${exec.part_name(shape, 0)}")
+    }
+    let fields: Vec<u64> = tabular.parts_of(shape, 1)
+    if fields.len() != 2 {
+        fail at_error(opt.at, "${opt.key} of ${opt.name}: each list element must have 2 text fields (name and type), not ${fields.len()}")
+    }
+    let (name_slot, type_slot): (u64, u64) = (0, 1)
+    if !tabular.is_tuple(shape, 1) {
+        let (f0, f1): (str, str) = (shape[fields[0]].name.clone(), shape[fields[1]].name.clone())
+        if std.text.eq_ignore_ascii_case(f0, "type") && std.text.eq_ignore_ascii_case(f1, "name") {
+            name_slot = 1
+            type_slot = 0
+        }
+    }
+    let np: view tabular.Part = shape[fields[name_slot]]
+    let tp: view tabular.Part = shape[fields[type_slot]]
+    let name_ok: bool = is_text_part(np) || is_null_part(np)
+    let type_ok: bool = is_text_part(tp) || is_null_part(tp)
+    if !name_ok || !type_ok {
+        fail at_error(opt.at, "${opt.key} of ${opt.name}: each list element must have two VARCHAR fields (name and type), not ${exec.part_name(shape, 1)}")
+    }
+    if items.len() == 0 { fail at_error(opt.at, "${opt.key} of ${opt.name} can't be an empty list") }
+    let elem_shape: Vec<tabular.Part> = exec.part_at(shape, 1)
+    let out: Vec<(str, str)> = []
+    for i in 0..items.len() {
+        let pos: u64 = i + 1
+        let .Some(ibytes) = items[i].1 else { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos is NULL") }
+        let pair: Vec<(u64, Option<Vec<u8>>)> = exec.nested_entries(elem_shape, ibytes)
+        let .Some(nbytes) = pair[name_slot].1 else { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos has a NULL column name") }
+        let col_name: str = part_text(nbytes)
+        let .Some(tbytes) = pair[type_slot].1 else { fail at_error(opt.at, "${opt.key} of ${opt.name}: entry $pos (\"$col_name\") has a NULL type") }
+        push_column_entry(mut b, col_name, part_text(tbytes), pos, opt, mut out)?
+    }
+    out
+}
+
+/// Parses `types` / `dtypes` / `column_types` of `read_csv`: either named `(column, type)` pairs
+/// (STRUCT, `MAP(VARCHAR, VARCHAR)`, or LIST of 2-field structs/rows) or positional type names
+/// (a single text or a LIST of texts).
+priv fn option_types(mut b: Binder, e: sql.Expr, key: str, name: str, at: u64, kept: sql.Kept) -> (Vec<(str, str)>, Vec<str>) fails { exec.Error } {
+    if has_query(e) { fail at_error(at, "a table function's arguments can't have a query in them") }
+    let opt = ColumnOpt { key: key.clone(), name: name.clone(), at: at, map_csv: true, kept: kept.clone() }
+    if e is .Call { call } && call.name == "struct_pack" {
+        return (option_columns_struct_ast(mut b, call, opt)?, [])
+    }
+    let x: exec.Ex = eval_option_const(mut b, e, at)?
+    if x.op == .Null { fail at_error(at, "$key of $name can't be NULL") }
+    let plain: exec.Ex = if is_collated(x.typ) { uncollated(x) } else { x.clone() }
+    if plain.op == .Const && plain.typ == .Text {
+        return ([], [check_option_type(mut b, plain.s, "entry 1", opt)?])
+    }
+    if x.op == .Const && x.typ is .Nested(shape_idx) {
+        let shape: Vec<tabular.Part> = b.shapes[shape_idx.to_u64()].clone()
+        if shape[0].form == .List && is_text_part(shape[1]) {
+            let raw: Vec<u8> = exec.bytes_of(x.typ, x.s)
+            let items: Vec<(u64, Option<Vec<u8>>)> = exec.nested_entries(shape, raw)
+            if items.len() == 0 { fail at_error(at, "$key of $name can't be an empty list") }
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                let pos: u64 = i + 1
+                let .Some(bytes) = items[i].1 else { fail at_error(at, "$key of $name: entry $pos has a NULL type") }
+                out.push(check_option_type(mut b, part_text(bytes), "entry $pos", opt)?)
+            }
+            return ([], move out)
+        }
+    }
+    (option_columns_const(mut b, x, opt)?, [])
+}

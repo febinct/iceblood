@@ -1,0 +1,216 @@
+/// Ordered column schemas for `read_csv`, `sniff_csv`, and `read_json` (`columns`, `types`/`dtypes`/`column_types`).
+namespace engine
+
+priv fn with_step(xs: Vec<str>, last: str) -> Vec<str> {
+    let out: Vec<str> = xs.clone()
+    out.push(last.clone())
+    out
+}
+
+priv fn check_after(qs: Vec<str>, want: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Env, objstore.Host, std.tasks.Tasks } fails { Error, objstore.StoreError } {
+    assert after(qs)? == want
+}
+
+priv fn check_session(qs: Vec<str>, want: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Env, objstore.Host, std.tasks.Tasks } fails { Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+    defer pool.close()
+    let lake: Lake = Lake.start(Start { folder: "", bare: true })?
+    defer lake.close()
+    let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
+    let out: str = ""
+    for text in qs {
+        if set_up(text, mut lake)? { continue }
+        let a: Answer = execute(text, [], mut lake, pool, lim)?
+        defer a.close()
+        let rows: Vec<str> = [std.text.join([a.show(r, c) for c in 0..a.names.len()], ",") for r in 0..a.rows()]
+        out = std.text.join(rows, ";")
+    }
+    assert out == want
+}
+
+test "ordered columns from MAP and LIST via SET VARIABLE, table round-trip, literals, params, and DO blocks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        std.sys.Fs.write("$d/people.csv", b"1,ann,1.5\n2,bob,2.5\n")?
+        std.sys.Fs.write("$d/people.ndjson", b"{\"z_id\": 1, \"m_name\": \"ann\", \"a_score\": 1.5}\n{\"z_id\": 2, \"m_name\": \"bob\", \"a_score\": 2.5}\n")?
+
+        let setup: Vec<str> = [
+            "CREATE TEMP TABLE layout AS SELECT * FROM (VALUES (1, 'z_id', 'INT'), (2, 'm_name', 'VARCHAR'), (3, 'a_score', 'DOUBLE')) t(pos, name, typ)",
+        ]
+
+        // 0. Exact issue #1862 script (ATTACH ':memory:' AS lab; USE lab; ...).
+        check_session([
+            "ATTACH ':memory:' AS lab",
+            "USE lab",
+            "CREATE TABLE layout AS SELECT * FROM (VALUES (1,'id','INT'), (2,'name','VARCHAR'), (3,'score','DOUBLE')) t(pos,name,typ)",
+            "SET VARIABLE cols = (SELECT map_from_entries(list((name,typ) ORDER BY pos)) FROM layout)",
+            "SELECT getvariable('cols'), typeof(getvariable('cols'))",
+        ], "{id=INT, name=VARCHAR, score=DOUBLE},MAP(VARCHAR, VARCHAR)")?
+        check_session([
+            "ATTACH ':memory:' AS lab",
+            "USE lab",
+            "CREATE TABLE layout AS SELECT * FROM (VALUES (1,'id','INT'), (2,'name','VARCHAR'), (3,'score','DOUBLE')) t(pos,name,typ)",
+            "SET VARIABLE cols = (SELECT map_from_entries(list((name,typ) ORDER BY pos)) FROM layout)",
+            "FROM read_csv('$d/people.csv', header=false, columns=getvariable('cols')) ORDER BY id",
+        ], "1,ann,1.5;2,bob,2.5")?
+
+        // 1. Issue #1862: MAP(VARCHAR, VARCHAR) from table rows in pos order (non-alphabetical names prove order).
+        let q_map: Vec<str> = setup.clone()
+        q_map.push("SET VARIABLE cols = (SELECT map_from_entries(list((name, typ) ORDER BY pos)) FROM layout)")
+        check_after(with_step(q_map, "SELECT typeof(getvariable('cols')), map_keys(getvariable('cols'))"), "MAP(VARCHAR, VARCHAR),[z_id, m_name, a_score]")?
+        check_after(with_step(q_map, "SELECT z_id, m_name, a_score, typeof(z_id), typeof(a_score) FROM read_csv('$d/people.csv', header = false, columns = getvariable('cols')) ORDER BY z_id"), "1,ann,1.5,INTEGER,DOUBLE;2,bob,2.5,INTEGER,DOUBLE")?
+
+        // 2. Round-trip MAP through a table and back into SET VARIABLE.
+        let q_table: Vec<str> = setup.clone()
+        q_table.push("CREATE TEMP TABLE saved AS SELECT map_from_entries(list((name, typ) ORDER BY pos)) AS m FROM layout")
+        q_table.push("SET VARIABLE cols = (SELECT m FROM saved)")
+        check_after(with_step(q_table, "SELECT typeof(getvariable('cols')), map_keys(getvariable('cols'))"), "MAP(VARCHAR, VARCHAR),[z_id, m_name, a_score]")?
+        check_after(with_step(q_table, "FROM read_csv('$d/people.csv', header = false, columns = getvariable('cols')) ORDER BY z_id"), "1,ann,1.5;2,bob,2.5")?
+
+        // 3. LIST of tuples/rows and LIST of structs (including reversed type/name field order).
+        let q_rows: Vec<str> = setup.clone()
+        q_rows.push("SET VARIABLE cols = (SELECT list((name, typ) ORDER BY pos) FROM layout)")
+        check_after(with_step(q_rows, "FROM read_csv('$d/people.csv', header = false, columns = getvariable('cols')) ORDER BY z_id"), "1,ann,1.5;2,bob,2.5")?
+
+        let q_structs: Vec<str> = setup.clone()
+        q_structs.push("SET VARIABLE cols = (SELECT list({'name': name, 'type': typ} ORDER BY pos) FROM layout)")
+        check_after(with_step(q_structs, "FROM read_csv('$d/people.csv', header = false, columns = getvariable('cols')) ORDER BY z_id"), "1,ann,1.5;2,bob,2.5")?
+
+        let q_rev: Vec<str> = setup.clone()
+        q_rev.push("SET VARIABLE cols = (SELECT list({'type': typ, 'name': name} ORDER BY pos) FROM layout)")
+        check_after(with_step(q_rev, "FROM read_csv('$d/people.csv', header = false, columns = getvariable('cols')) ORDER BY z_id"), "1,ann,1.5;2,bob,2.5")?
+
+        // 4. Constant MAP and LIST expressions written directly.
+        check_after(["FROM read_csv('$d/people.csv', header = false, columns = MAP {'z_id': 'INT', 'm_name': 'VARCHAR', 'a_score': 'DOUBLE'}) ORDER BY z_id"], "1,ann,1.5;2,bob,2.5")?
+        check_after(["FROM read_csv('$d/people.csv', header = false, columns = map_from_entries([('z_id', 'INT'), ('m_name', 'VARCHAR'), ('a_score', 'DOUBLE')])) ORDER BY z_id"], "1,ann,1.5;2,bob,2.5")?
+        check_after(["FROM read_csv('$d/people.csv', header = false, columns = [('z_id', 'INT'), ('m_name', 'VARCHAR'), ('a_score', 'DOUBLE')]) ORDER BY z_id"], "1,ann,1.5;2,bob,2.5")?
+        check_after(["FROM read_csv('$d/people.csv', header = false, columns = [{'name': 'z_id', 'type': 'INT'}, {'name': 'm_name', 'type': 'VARCHAR'}, {'name': 'a_score', 'type': 'DOUBLE'}]) ORDER BY z_id"], "1,ann,1.5;2,bob,2.5")?
+        check_after(["FROM read_csv('$d/people.csv', header = false, columns = [{'TYPE': 'INT', 'NAME': 'z_id'}, {'TYPE': 'VARCHAR', 'NAME': 'm_name'}, {'TYPE': 'DOUBLE', 'NAME': 'a_score'}]) ORDER BY z_id"], "1,ann,1.5;2,bob,2.5")?
+        check_after(["FROM read_csv('$d/people.csv', header = false, columns = [{'k': 'z_id', 'v': 'INT'}, {'k': 'm_name', 'v': 'VARCHAR'}, {'k': 'a_score', 'v': 'DOUBLE'}]) ORDER BY z_id"], "1,ann,1.5;2,bob,2.5")?
+
+        // 5. Prepared statement parameter `$1`.
+        let prep: str = "PREPARE p AS FROM read_csv('$d/people.csv', header = false, columns = $$1) ORDER BY z_id"
+        check_after([prep.clone(), "EXECUTE p(MAP {'z_id': 'INT', 'm_name': 'VARCHAR', 'a_score': 'DOUBLE'})"], "1,ann,1.5;2,bob,2.5")?
+        check_after([prep.clone(), "EXECUTE p([('z_id', 'INT'), ('m_name', 'VARCHAR'), ('a_score', 'DOUBLE')])"], "1,ann,1.5;2,bob,2.5")?
+        check_after([prep.clone(), "EXECUTE p([{'type': 'INT', 'name': 'z_id'}, {'type': 'VARCHAR', 'name': 'm_name'}, {'type': 'DOUBLE', 'name': 'a_score'}])"], "1,ann,1.5;2,bob,2.5")?
+
+        // 6. DO block variables (direct reference and `EXECUTE ... USING`).
+        check_after([
+            "DO $$$$ DECLARE cols MAP(VARCHAR, VARCHAR) := MAP {'z_id': 'INT', 'm_name': 'VARCHAR', 'a_score': 'DOUBLE'}; BEGIN CREATE TEMP TABLE r1 AS FROM read_csv('$d/people.csv', header = false, columns = cols); END $$$$",
+            "SELECT z_id, m_name, a_score FROM r1 ORDER BY z_id",
+        ], "1,ann,1.5;2,bob,2.5")?
+        check_after([
+            "DO $$$$ DECLARE cols STRUCT(name VARCHAR, type VARCHAR)[] := [{'name': 'z_id', 'type': 'INT'}, {'name': 'm_name', 'type': 'VARCHAR'}, {'name': 'a_score', 'type': 'DOUBLE'}]; BEGIN EXECUTE 'CREATE TEMP TABLE r2 AS FROM read_csv(''$d/people.csv'', header = false, columns = $$1)' USING cols; END $$$$",
+            "SELECT z_id, m_name, a_score FROM r2 ORDER BY z_id",
+        ], "1,ann,1.5;2,bob,2.5")?
+        check_after([
+            "DO $$$$ DECLARE t VARCHAR := 'DOUBLE'; BEGIN CREATE TEMP TABLE r3 AS FROM read_csv('$d/people.csv', header = false, columns = {'z_id': 'INT', 'm_name': 'VARCHAR', 'a_score': t}); END $$$$",
+            "SELECT z_id, m_name, a_score FROM r3 ORDER BY z_id",
+        ], "1,ann,1.5;2,bob,2.5")?
+
+        // 7. read_json and read_ndjson with MAP, LIST of rows, LIST of structs, variable, $1, and DO block var.
+        check_after(with_step(q_map, "SELECT z_id, m_name, a_score, typeof(z_id) FROM read_json('$d/people.ndjson', columns = getvariable('cols')) ORDER BY z_id"), "1,ann,1.5,INTEGER;2,bob,2.5,INTEGER")?
+        check_after(["FROM read_ndjson('$d/people.ndjson', columns = [{'type': 'INT', 'name': 'z_id'}, {'type': 'VARCHAR', 'name': 'm_name'}]) ORDER BY z_id"], "1,ann;2,bob")?
+        check_after(["PREPARE jp AS FROM read_json_auto('$d/people.ndjson', columns = $$1) ORDER BY z_id", "EXECUTE jp([('z_id', 'INT'), ('a_score', 'DOUBLE')])"], "1,1.5;2,2.5")?
+        check_after([
+            "DO $$$$ DECLARE jcols MAP(VARCHAR, VARCHAR) := MAP {'z_id': 'INT', 'm_name': 'VARCHAR'}; BEGIN CREATE TEMP TABLE jr AS FROM read_json('$d/people.ndjson', columns = jcols); END $$$$",
+            "SELECT z_id, m_name FROM jr ORDER BY z_id",
+        ], "1,ann;2,bob")?
+    }
+}
+
+test "types/dtypes/column_types, special names, complex types, sniff_csv, store_rejects, and COPY FROM" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        std.sys.Fs.write("$d/header.csv", b"a,b,c\n001,2.50,good\n002,bad,bad\n")?
+        std.sys.Fs.write("$d/rich.csv", b"12.34,\"{'a': 7}\",\"[1, 2]\",good\n")?
+
+        // types / dtypes / column_types with MAP, LIST of pairs, LIST of structs, and positional list.
+        assert after(["SELECT a, typeof(a), b, typeof(b) FROM read_csv('$d/header.csv', types = MAP {'a': 'VARCHAR', 'b': 'VARCHAR'}) ORDER BY a"])? == "001,VARCHAR,2.50,VARCHAR;002,VARCHAR,bad,VARCHAR"
+        assert after(["SELECT a, typeof(a) FROM read_csv('$d/header.csv', dtypes = [('a', 'VARCHAR')]) WHERE a = '001'"])? == "001,VARCHAR"
+        assert after(["SELECT a, typeof(a) FROM read_csv('$d/header.csv', column_types = [{'type': 'VARCHAR', 'name': 'a'}]) WHERE a = '001'"])? == "001,VARCHAR"
+        assert after(["SET VARIABLE ts = ['VARCHAR', 'VARCHAR']", "SELECT a, typeof(a), b, typeof(b) FROM read_csv('$d/header.csv', types = getvariable('ts')) WHERE a = '001'"])? == "001,VARCHAR,2.50,VARCHAR"
+
+        // Complex types (DECIMAL(9,2), STRUCT(a INT), INT[], enums) and names with quotes, dots, spaces.
+        assert after([
+            "CREATE TYPE mood AS ENUM ('good', 'so \"so\"')",
+            "CREATE TEMP TABLE spec AS SELECT * FROM (VALUES (1, 'a.b', 'DECIMAL(9,2)'), (2, 'c \"d\"', 'STRUCT(a INT)'), (3, 'e''f g', 'INT[]'), (4, 'h=i,j', 'mood')) t(pos, name, typ)",
+            "SET VARIABLE cols = (SELECT map_from_entries(list((name, typ) ORDER BY pos)) FROM spec)",
+            "SELECT \"a.b\", typeof(\"a.b\"), \"c \"\"d\"\"\", typeof(\"c \"\"d\"\"\"), \"e'f g\", typeof(\"e'f g\"), \"h=i,j\", typeof(\"h=i,j\") FROM read_csv('$d/rich.csv', header = false, columns = getvariable('cols'))",
+        ])? == "12.34,DECIMAL(9,2),{'a': 7},STRUCT(a INTEGER),[1, 2],INTEGER[],good,ENUM('good', 'so \"so\"')"
+
+        // sniff_csv with MAP and LIST columns.
+        assert after(["SELECT HasHeader, len(Columns) FROM sniff_csv('$d/rich.csv', header = false, columns = MAP {'a': 'DECIMAL(9,2)', 'b': 'VARCHAR', 'c': 'VARCHAR', 'd': 'VARCHAR'})"])? == "false,4"
+
+        // store_rejects with MAP columns.
+        assert after([
+            "SELECT a, b FROM read_csv('$d/header.csv', header = true, columns = MAP {'a': 'VARCHAR', 'b': 'DOUBLE', 'c': 'VARCHAR'}, store_rejects = true)",
+            "SELECT line, column_name, error_type FROM reject_errors",
+        ])? == "3,b,CAST"
+
+        // COPY FROM keeps working.
+        assert after([
+            "CREATE TEMP TABLE loaded (a VARCHAR, b VARCHAR, c VARCHAR)",
+            "COPY loaded FROM '$d/header.csv' (HEADER true)",
+            "SELECT count(*) FROM loaded",
+        ])? == "2"
+    }
+}
+
+test "ordered columns reject invalid schemas and subqueries with entry-naming errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        std.sys.Fs.write("$d/a.csv", b"1,2\n")?
+        std.sys.Fs.write("$d/a.json", b"{\"a\": 1}\n")?
+
+        let cases: Vec<(str, str)> = [
+            // Subquery refused.
+            ("FROM read_csv('$d/a.csv', columns = (SELECT MAP {'a': 'INT'}))", "query"),
+            ("FROM read_json('$d/a.json', columns = (SELECT MAP {'a': 'INT'}))", "query"),
+            // NULL option / name / type / element.
+            ("FROM read_csv('$d/a.csv', columns = NULL)", "NULL"),
+            ("FROM read_csv('$d/a.csv', columns = {'a': NULL})", "entry 1"),
+            ("FROM read_csv('$d/a.csv', columns = MAP {'a': NULL::VARCHAR})", "entry 1"),
+            ("FROM read_csv('$d/a.csv', columns = [(NULL::VARCHAR, 'INT')])", "entry 1"),
+            ("FROM read_csv('$d/a.csv', columns = [('a', NULL::VARCHAR)])", "entry 1"),
+            ("FROM read_csv('$d/a.csv', columns = [{'name': 'a', 'type': 'INT'}, NULL])", "entry 2"),
+            ("FROM read_csv('$d/a.csv', columns = [{'type': NULL::VARCHAR, 'name': 'a'}])", "entry 1"),
+            // Empty name.
+            ("FROM read_csv('$d/a.csv', columns = MAP {'': 'INT'})", "entry 1"),
+            ("FROM read_csv('$d/a.csv', columns = [('a', 'INT'), ('', 'VARCHAR')])", "entry 2"),
+            // Duplicate name ignoring case.
+            ("FROM read_csv('$d/a.csv', columns = MAP {'a': 'INT', 'A': 'VARCHAR'})", "twice"),
+            ("FROM read_csv('$d/a.csv', columns = [('a', 'INT'), ('A', 'VARCHAR')])", "twice"),
+            ("FROM read_json('$d/a.json', columns = {'a': 'INT', 'A': 'VARCHAR'})", "twice"),
+            // Unknown type, and SQL injection in type text refused.
+            ("FROM read_csv('$d/a.csv', columns = MAP {'a': 'NOTYPE'})", "entry 1"),
+            ("FROM read_csv('$d/a.csv', columns = [('a', 'INT'), ('b', 'INT) AS x')])", "entry 2"),
+            ("FROM read_csv('$d/a.csv', columns = [('a', 'INT) FROM t')])", "entry 1"),
+            ("FROM read_json('$d/a.json', columns = [('a', 'NOTYPE')])", "notype"),
+            // Empty map or list.
+            ("FROM read_csv('$d/a.csv', columns = MAP {})", "empty"),
+            ("FROM read_csv('$d/a.csv', columns = MAP([]::VARCHAR[], []::VARCHAR[]))", "empty"),
+            ("FROM read_csv('$d/a.csv', columns = [])", "empty"),
+            ("FROM read_csv('$d/a.csv', columns = []::TUPLE(VARCHAR, VARCHAR)[])", "empty"),
+            ("FROM read_csv('$d/a.csv', types = MAP {})", "empty"),
+            // Wrong list / map types.
+            ("FROM read_csv('$d/a.csv', columns = ['INT', 'VARCHAR'])", "list"),
+            ("FROM read_csv('$d/a.csv', columns = [('a', 'INT', 'extra')])", "2 text fields"),
+            ("FROM read_csv('$d/a.csv', columns = [(1, 'INT')])", "VARCHAR"),
+            ("FROM read_csv('$d/a.csv', columns = MAP {1: 'INT'})", "MAP(VARCHAR, VARCHAR)"),
+            ("FROM read_csv('$d/a.csv', types = ['INT', NULL])", "entry 2"),
+            ("FROM read_csv('$d/a.csv', types = ['NOTYPE'])", "entry 1"),
+            ("FROM read_json_objects('$d/a.json', columns = MAP {'a': 'INT'})", "no option columns"),
+        ]
+        for (q, want) in cases {
+            let err: str = complaint([q.clone()])?
+            assert err.contains(want)
+        }
+    }
+}
