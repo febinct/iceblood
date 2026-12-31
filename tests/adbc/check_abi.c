@@ -1,5 +1,6 @@
 // Call the built driver through Apache's declarations. The driver manager fills missing slots,
 // so do this part without it. In particular, check that 1.0 callers can use shorter structs.
+#define _DEFAULT_SOURCE  // usleep
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -8,6 +9,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 _Static_assert(ADBC_DRIVER_1_0_0_SIZE == 29 * 8, "1.0 driver");
@@ -57,7 +59,7 @@ static void check(AdbcDriverInitFunc init, int version, const char *uri, const c
     assert(schema.n_children == 1 && strcmp(schema.children[0]->name, "table_type") == 0);
     assert(strcmp(schema.children[0]->format, "u") == 0);
     assert(stream.get_next(&stream, &rows) == 0 && rows.release);
-    assert(rows.length == 1 && rows.n_children == 1);
+    assert(rows.length == 2 && rows.n_children == 1);
     struct ArrowArray child = *rows.children[0];
     rows.children[0]->release = NULL;  // Move the child out. It must survive its parent and stream.
     rows.release(&rows);
@@ -66,19 +68,19 @@ static void check(AdbcDriverInitFunc init, int version, const char *uri, const c
     stream.release(&stream);
     schema.release(&schema);
     assert(!stream.release && !schema.release);
-    assert(child.n_buffers == 3 && ((const int32_t *)child.buffers[1])[1] == 5);
-    assert(memcmp(child.buffers[2], "table", 5) == 0);
+    assert(child.n_buffers == 3 && ((const int32_t *)child.buffers[1])[1] == 5 && ((const int32_t *)child.buffers[1])[2] == 9);
+    assert(memcmp(child.buffers[2], "tableview", 9) == 0);
     child.release(&child);
     assert(!child.release);
     assert(d.ConnectionRelease(&cn, &err) == ADBC_STATUS_OK && !cn.private_data);
     assert(d.DatabaseRelease(&db, &err) == ADBC_STATUS_OK && !db.private_data);
 
-    // Local engine query without uri (exercises Linux, macOS, and Windows CI).
-    if (iceblood && version == ADBC_VERSION_1_1_0) {
+    // Queries without uri: by the engine in this process, then by one in its own.
+    for (int apart = 0; version == ADBC_VERSION_1_1_0 && apart < (iceblood ? 2 : 1); apart++) {
         struct AdbcStatement st = {0};
         int64_t affected = -1;
         assert(d.DatabaseNew(&db, &err) == ADBC_STATUS_OK && db.private_data);
-        assert(d.DatabaseSetOption(&db, "adbc.iceblood.engine", iceblood, &err) == ADBC_STATUS_OK);
+        if (apart) assert(d.DatabaseSetOption(&db, "adbc.iceblood.engine", iceblood, &err) == ADBC_STATUS_OK);
         assert(d.DatabaseSetOption(&db, "adbc.iceblood.init", "none", &err) == ADBC_STATUS_OK);
         assert(d.DatabaseInit(&db, &err) == ADBC_STATUS_OK);
         assert(d.ConnectionNew(&cn, &err) == ADBC_STATUS_OK);
@@ -118,5 +120,13 @@ int main(int argc, char **argv) {
     const char *iceblood = argc == 4 ? argv[3] : NULL;
     check(init, ADBC_VERSION_1_0_0, argv[2], iceblood);
     check(init, ADBC_VERSION_1_1_0, argv[2], iceblood);
+    // Some driver managers unload a driver once it is released. The engine's idle threads must outlive that.
+#ifdef _WIN32
+    FreeLibrary(lib);
+    Sleep(500);
+#else
+    dlclose(lib);
+    usleep(500000);
+#endif
     return 0;
 }
