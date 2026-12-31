@@ -168,6 +168,8 @@ def test_random_three_runs(src):
 
         out = f"{W}/rnd_{rnd}"
         first_files = None
+        # The order in which rows of a partition arrive cuts its files, which only matters where files of an earlier run stay.
+        varies = "part" in mode and conflict != "overwrite_or_ignore" and any(o.startswith(("FILE_SIZE_BYTES", "ROW_GROUPS_PER_FILE")) for o in opts)
         for rep in range(1, 4):
             sql = f"COPY ({query}) TO '{out}' ({', '.join(opts)})"
             must_ice(sql, "--workers", str(workers))
@@ -179,7 +181,7 @@ def test_random_three_runs(src):
             if conflict == "append":
                 if first_files is None:
                     first_files = len(vis)
-                elif len(vis) != first_files * rep:
+                elif not varies and len(vis) != first_files * rep:
                     fail(f"round {rnd} rep {rep}: append file count {len(vis)} != {first_files * rep} for {sql}")
                 expected = collections.Counter({row: cnt * rep for row, cnt in want.items()})
                 if got != expected:
@@ -187,7 +189,7 @@ def test_random_three_runs(src):
             else:
                 if first_files is None:
                     first_files = vis
-                elif vis != first_files:
+                elif not varies and vis != first_files:
                     fail(f"round {rnd} rep {rep}: file names changed {vis} != {first_files} for {sql}")
                 if got != want:
                     fail(f"round {rnd} rep {rep}: rows mismatch ({sum(got.values())} vs {sum(want.values())}) for {sql}")
