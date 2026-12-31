@@ -1,0 +1,184 @@
+/// Which nodes belong to the cluster, as the coordinator sees it.
+///
+/// A node says `Hello` when its front starts or reconnects, and beats once a second. One that hasn't beaten for a lease is
+/// gone, and the queries with tasks on it fail. Every start of a node's front has a higher epoch: a hello with a higher epoch
+/// than the one known means the node restarted, and its tasks of the old epoch are lost, even if it never missed a beat.
+///
+/// Only nodes built from the same commit, with the same codec version, take part: fragment, split and exchange encodings
+/// are private to a build. Nodes of another architecture are refused unless the policy allows them, which waits for a
+/// cross-architecture hash test.
+namespace cluster
+
+/// Bumped whenever a control message, fragment, split or exchange encoding changes.
+pub const CODEC_VERSION: u64 = 1
+
+/// How long a node may stay silent before it is gone, by default.
+pub const LEASE_NS: u64 = 30_000_000_000
+
+/// What a node says of itself when its front connects to the coordinator.
+@derive(std.Json, Eq, Show)
+pub struct Hello {
+    /// Stays the same across restarts of the node.
+    pub node: str,
+    /// Differs for every start of its front.
+    pub instance: str,
+    /// Higher at every start of its front.
+    pub epoch: u64,
+    pub commit: str,
+    pub codec: u64,
+    /// `uname -m` style: `x86_64` or `arm64`.
+    pub arch: str,
+    /// Where its engines take exchange connections.
+    pub address: str,
+    pub cores: u64,
+    pub memory: u64,
+    pub cache: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeState {
+    Active
+    /// Takes no new tasks and finishes the ones it has.
+    Draining
+    /// Missed its lease, or its front restarted. Its tasks are lost.
+    Gone
+    Refused
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// Built from another commit.
+    OtherCommit
+    OtherCodec
+    OtherArch
+    /// An epoch lower than the one known for the node, or the known one from another instance: a stale or a duplicated node.
+    OldEpoch
+    /// No node name or instance.
+    BadHello
+}
+
+/// What the coordinator requires of nodes.
+pub struct Policy {
+    pub commit: str,
+    pub codec: u64 = CODEC_VERSION,
+    pub arch: str,
+    pub mixed_arch: bool = false,
+    pub lease_ns: u64 = LEASE_NS,
+}
+
+pub struct Node {
+    pub hello: Hello,
+    pub state: NodeState,
+    /// When it last said anything.
+    pub seen_ns: u64,
+    pub refusal: Option<Refusal> = .None,
+}
+
+@derive(Eq, Show)
+pub enum Admit {
+    Joined
+    /// The same instance and epoch again, after a lost connection. Its tasks live on.
+    Rejoined
+    /// A new start of a known node. Tasks of `lost_epoch` are gone.
+    Restarted { lost_epoch: u64 }
+    Refused(Refusal)
+}
+
+pub struct Members {
+    priv policy: Policy,
+    priv nodes: Vec<Node>,
+}
+
+pub fn Members.new(move policy: Policy) -> Members { Members { policy: policy, nodes: [] } }
+
+priv fn Members.find(m: Members, node: str) -> Option<u64> {
+    for i in 0..m.nodes.len() { if m.nodes[i].hello.node == node { return .Some(i) } }
+    .None
+}
+
+/// Why the policy refuses `h`, if it does.
+priv fn refusal_of(p: Policy, h: Hello) -> Option<Refusal> {
+    if h.node.len() == 0 || h.instance.len() == 0 { return .Some(.BadHello) }
+    if h.commit != p.commit { return .Some(.OtherCommit) }
+    if h.codec != p.codec { return .Some(.OtherCodec) }
+    if h.arch != p.arch && !p.mixed_arch { return .Some(.OtherArch) }
+    .None
+}
+
+/// Takes the hello of a node that connects at `now`.
+pub fn Members.hello(mut m: Members, h: Hello, now: u64) -> Admit {
+    let known: Option<u64> = m.find(h.node)
+    if known is .Some(i) {
+        let was: view Node = m.nodes[i]
+        // A stale or duplicated node never replaces the one known. A refused one may come back fixed.
+        if was.state != .Refused {
+            if h.epoch < was.hello.epoch { return .Refused(.OldEpoch) }
+            if h.epoch == was.hello.epoch && h.instance != was.hello.instance { return .Refused(.OldEpoch) }
+        }
+    }
+    if refusal_of(m.policy, h) is .Some(r) {
+        let node: Node = Node { hello: h.clone(), state: .Refused, seen_ns: now, refusal: .Some(r) }
+        if known is .Some(i) { if m.nodes[i].state == .Refused { m.nodes[i] = node } } else { m.nodes.push(node) }
+        return .Refused(r)
+    }
+    let .Some(i) = known else {
+        m.nodes.push(Node { hello: h.clone(), state: .Active, seen_ns: now })
+        return .Joined
+    }
+    let lost: u64 = m.nodes[i].hello.epoch
+    let state: NodeState = m.nodes[i].state
+    // After a lease ran out its tasks failed, so the same epoch coming back has lost them too.
+    let same: bool = lost == h.epoch && state is .Active | .Draining
+    m.nodes[i] = Node { hello: h.clone(), state: .Active, seen_ns: now }
+    if same { return .Rejoined }
+    if state == .Refused { return .Joined }
+    .Restarted { lost_epoch: lost }
+}
+
+/// Takes a heartbeat. False if the coordinator doesn't know `node` at `epoch` as a member: the node has to say hello again.
+pub fn Members.beat(mut m: Members, node: str, epoch: u64, now: u64) -> bool {
+    let .Some(i) = m.find(node) else { return false }
+    let n: view Node = m.nodes[i]
+    if n.hello.epoch != epoch || n.state == .Gone || n.state == .Refused { return false }
+    if now > m.nodes[i].seen_ns { m.nodes[i].seen_ns = now }
+    true
+}
+
+/// Marks nodes gone whose lease ran out by `now`, and returns them.
+pub fn Members.expire(mut m: Members, now: u64) -> Vec<str> {
+    let gone: Vec<str> = []
+    let lease: u64 = m.policy.lease_ns
+    for n in mut m.nodes {
+        if !(n.state is .Active | .Draining) { continue }
+        if now > n.seen_ns && now - n.seen_ns > lease {
+            n.state = .Gone
+            gone.push(n.hello.node.clone())
+        }
+    }
+    gone
+}
+
+/// Lets a node finish its tasks without new ones. False if it isn't active.
+pub fn Members.drain(mut m: Members, node: str) -> bool {
+    let .Some(i) = m.find(node) else { return false }
+    if m.nodes[i].state != .Active { return false }
+    m.nodes[i].state = .Draining
+    true
+}
+
+/// The nodes that may get new tasks, by name.
+pub fn Members.active(m: Members) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in m.nodes { if n.state == .Active { out.push(n.hello.node.clone()) } }
+    out.sort()
+    out
+}
+
+/// The state of `node`, if it is known.
+pub fn Members.state_of(m: Members, node: str) -> Option<NodeState> {
+    let .Some(i) = m.find(node) else { return .None }
+    .Some(m.nodes[i].state)
+}
+
+/// Every node known, in the order they first came, for `system.nodes`.
+pub fn Members.nodes(m: Members) -> view Vec<Node> { m.nodes }

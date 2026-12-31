@@ -1,0 +1,131 @@
+/// Commands reach a task's node exactly once and in order, whatever the network does.
+namespace cluster
+
+priv fn cmd(task: str, seq: u64, kind: Kind = .AddSplits) -> Command { Command { task: task.clone(), seq: seq, kind: kind, payload: [] } }
+
+priv fn seqs(cs: Vec<Command>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in cs { out.push(c.seq) }
+    out
+}
+
+test "commands are numbered per task from 1" {
+    let o: Outbox = Outbox.new()
+    assert o.send("t1", .Create, []).seq == 1
+    assert o.send("t1", .AddSplits, []).seq == 2
+    assert o.send("t2", .Create, []).seq == 1
+    assert o.unapplied() == 3
+}
+
+test "commands in order are applied as they come" {
+    let i: Inbox = Inbox.new()
+    assert seqs(i.take(cmd("t", 1, .Create), 0)) == [1]
+    assert seqs(i.take(cmd("t", 2), 0)) == [2]
+    assert i.inventory() == [Applied { task: "t", seq: 2 }]
+}
+
+test "a command had before is dropped" {
+    let i: Inbox = Inbox.new()
+    assert i.take(cmd("t", 1, .Create), 0).len() == 1
+    assert i.take(cmd("t", 1, .Create), 0).len() == 0
+}
+
+test "an early command waits for those before it, then all are applied in order" {
+    let i: Inbox = Inbox.new()
+    assert i.take(cmd("t", 3), 0).len() == 0
+    assert i.take(cmd("t", 2), 0).len() == 0
+    assert i.take(cmd("t", 2), 0).len() == 0
+    assert seqs(i.take(cmd("t", 1, .Create), 0)) == [1, 2, 3]
+    assert i.inventory() == [Applied { task: "t", seq: 3 }]
+}
+
+test "after a cancel nothing of the task is applied, even a late create" {
+    let i: Inbox = Inbox.new(100)
+    assert i.take(cmd("t", 3), 0).len() == 0
+    assert i.take(cmd("t", 2, .Cancel), 0).len() == 0
+    // 2 ends the task, so 3 isn't applied.
+    assert seqs(i.take(cmd("t", 1, .Create), 0)) == [1, 2]
+    assert i.ended("t")
+    assert i.take(cmd("t", 1, .Create), 50).len() == 0
+    assert i.inventory().len() == 0
+}
+
+test "a tombstone is forgotten once it expires" {
+    let i: Inbox = Inbox.new(100)
+    assert i.take(cmd("t", 1, .Abort), 0).len() == 1
+    i.sweep(100)
+    assert i.ended("t") == false
+}
+
+test "acknowledged commands aren't sent again on reconnect, the others are" {
+    let o: Outbox = Outbox.new()
+    for _ in 0..3 { let _ = o.send("a", .AddSplits, []) }
+    for _ in 0..2 { let _ = o.send("b", .AddSplits, []) }
+    o.ack("a", 1)
+    assert o.unapplied() == 4
+    // The node applied a up to 2 and nothing of b.
+    let again: Vec<Command> = o.resend([Applied { task: "a", seq: 2 }])
+    assert again.len() == 3
+    assert again[0].task == "a" && again[0].seq == 3
+    assert seqs([c.clone() for c in again if c.task == "b"]) == [1, 2]
+    o.forget("a")
+    assert o.unapplied() == 2
+}
+
+/// A network that drops, duplicates and reorders what is in flight, and breaks the connection now and then. After each break
+/// the node reconnects with its inventory and the coordinator sends again what is missing. In the end every command of every
+/// task is applied once, in order, and nothing after a task's end.
+test "drops, duplicates, reordering and reconnects change nothing" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    for _ in 0..40 {
+        let o: Outbox = Outbox.new()
+        let i: Inbox = Inbox.new()
+        let tasks: u64 = 1 + r.below(4)
+        let sent: Vec<Vec<Kind>> = []
+        for _ in 0..tasks { sent.push([]) }
+        let wire: Vec<Command> = []
+        let applied: Vec<Vec<Command>> = []
+        for _ in 0..tasks { applied.push([]) }
+        let steps: u64 = 20 + r.below(60)
+        for step in 0..steps + 200 {
+            let sending: bool = step < steps
+            if sending {
+                let t: u64 = r.below(tasks)
+                let n: u64 = sent[t].len()
+                let ended: bool = n > 0 && sent[t][n - 1] is .Cancel | .Abort
+                if !ended {
+                    let kind: Kind = if n == 0 { .Create } else if r.below(15) == 0 { .Cancel } else { .AddSplits }
+                    sent[t].push(kind)
+                    wire.push(o.send("t$t", kind, []))
+                }
+            }
+            // The network: deliver one in flight at random, maybe twice, maybe not at all.
+            if wire.len() > 0 {
+                let k: u64 = r.below(wire.len())
+                let c: Command = wire.remove(k)?
+                let fate: u64 = r.below(10)
+                if fate == 0 { wire.push(c.clone()) }
+                if fate != 1 {
+                    for a in move i.take(c, step) {
+                        let t: u64 = std.num.parse_u64(a.task[1..a.task.len()]) catch { _ => 0 }
+                        applied[t].push(a)
+                    }
+                }
+            }
+            // A broken connection loses what is in flight; the node reconnects with its inventory.
+            if r.below(25) == 0 || (!sending && wire.len() == 0 && o.unapplied() > 0) {
+                wire.clear()
+                for c in move o.resend(i.inventory()) { wire.push(c) }
+            }
+            for a in i.inventory() { o.ack(a.task, a.seq) }
+        }
+        for t in 0..tasks {
+            let want: u64 = sent[t].len()
+            assert applied[t].len() == want
+            for n in 0..want {
+                assert applied[t][n].seq == n + 1
+                assert applied[t][n].kind == sent[t][n]
+            }
+        }
+    }
+}

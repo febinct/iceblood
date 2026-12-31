@@ -1,0 +1,196 @@
+/// Commands from the coordinator to the tasks on a node, applied exactly once and in order.
+///
+/// Each task has its own sequence, from 1. The coordinator keeps every command in its [[Outbox]] until the node reports it
+/// applied. When a connection breaks, the node reconnects with its [[Inbox.inventory]], and the coordinator sends again only
+/// what the node hasn't applied ([[Outbox.resend]]). The node applies a command only when every lower one of its task has
+/// been applied, holds those that come early, and drops those it has had, so duplicates and reordering change nothing.
+///
+/// A task that ended leaves a tombstone for a while, so a command for it that comes late, a `Create` above all, doesn't start
+/// it again.
+namespace cluster
+
+/// How long a node remembers a task that ended, by default.
+pub const TOMBSTONE_NS: u64 = 900_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Create
+    AddSplits
+    NoMoreSplits
+    Cancel
+    Abort
+}
+
+@derive(Eq, Show)
+pub struct Command {
+    pub task: str,
+    pub seq: u64,
+    pub kind: Kind,
+    /// The encoded fragment or splits.
+    pub payload: Vec<u8>,
+}
+
+/// How far a node has applied the commands of a task.
+@derive(Eq, Show)
+pub struct Applied {
+    pub task: str,
+    pub seq: u64,
+}
+
+priv struct Sent {
+    priv task: str,
+    priv next: u64 = 1,
+    /// Not yet reported applied, in order.
+    priv pending: Vec<Command> = [],
+}
+
+/// The coordinator's side for one node.
+pub struct Outbox {
+    priv tasks: Vec<Sent>,
+}
+
+pub fn Outbox.new() -> Outbox { Outbox { tasks: [] } }
+
+priv fn Outbox.find(o: Outbox, task: str) -> Option<u64> {
+    for i in 0..o.tasks.len() { if o.tasks[i].task == task { return .Some(i) } }
+    .None
+}
+
+/// Numbers a command for `task` and keeps it until it is applied. Returns what to send.
+pub fn Outbox.send(mut o: Outbox, task: str, kind: Kind, move payload: Vec<u8>) -> Command {
+    let i: u64 = o.find(task) ?? {
+        o.tasks.push(Sent { task: task.clone() })
+        o.tasks.len() - 1
+    }
+    let seq: u64 = o.tasks[i].next
+    o.tasks[i].next = seq + 1
+    let c: Command = Command { task: task.clone(), seq: seq, kind: kind, payload: payload }
+    o.tasks[i].pending.push(c.clone())
+    c
+}
+
+/// Takes the node's report that it applied the commands of `task` up to `seq`.
+pub fn Outbox.ack(mut o: Outbox, task: str, seq: u64) {
+    let .Some(i) = o.find(task) else { return }
+    o.tasks[i].pending.retain(|c: Command| -> bool { c.seq > seq })
+}
+
+/// Commands that haven't been applied yet, for any task.
+pub fn Outbox.unapplied(o: Outbox) -> u64 {
+    let n: u64 = 0
+    for t in o.tasks { n += t.pending.len() }
+    n
+}
+
+/// What to send again to a node that reconnected and has applied what `inventory` says. A task it doesn't list has applied
+/// nothing. In order per task.
+pub fn Outbox.resend(mut o: Outbox, inventory: Vec<Applied>) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for t in mut o.tasks {
+        let done: u64 = 0
+        for a in inventory { if a.task == t.task { done = a.seq } }
+        t.pending.retain(|c: Command| -> bool { c.seq > done })
+    }
+    for t in o.tasks { for c in t.pending { out.push(c.clone()) } }
+    out
+}
+
+/// Forgets a task whose end the node has applied.
+pub fn Outbox.forget(mut o: Outbox, task: str) {
+    o.tasks.retain(|t: Sent| -> bool { t.task != task })
+}
+
+priv struct Got {
+    priv task: str,
+    priv applied: u64 = 0,
+    /// Commands above `applied + 1`, waiting for the ones before them.
+    priv early: Vec<Command> = [],
+}
+
+priv struct Tomb {
+    priv task: str,
+    priv until_ns: u64,
+}
+
+/// A node's side for one coordinator.
+pub struct Inbox {
+    priv tasks: Vec<Got>,
+    priv tombs: Vec<Tomb>,
+    priv tomb_ns: u64,
+}
+
+pub fn Inbox.new(tomb_ns: u64 = TOMBSTONE_NS) -> Inbox { Inbox { tasks: [], tombs: [], tomb_ns: tomb_ns } }
+
+priv fn Inbox.find(i: Inbox, task: str) -> Option<u64> {
+    for k in 0..i.tasks.len() { if i.tasks[k].task == task { return .Some(k) } }
+    .None
+}
+
+/// Whether `task` ended and is remembered as ended.
+pub fn Inbox.ended(i: Inbox, task: str) -> bool {
+    for t in i.tombs { if t.task == task { return true } }
+    false
+}
+
+/// Takes a command that arrived, and returns those that are now to be applied, in order: none if it came early, was had
+/// before, or is for a task that ended. A `Cancel` or `Abort` that is applied ends the task.
+pub fn Inbox.take(mut i: Inbox, move c: Command, now: u64) -> Vec<Command> {
+    if i.ended(c.task) { return [] }
+    let k: u64 = i.find(c.task) ?? {
+        i.tasks.push(Got { task: c.task.clone() })
+        i.tasks.len() - 1
+    }
+    let applied: u64 = i.tasks[k].applied
+    if c.seq <= applied { return [] }
+    if c.seq > applied + 1 {
+        if !i.tasks[k].early.any(|e: Command| -> bool { e.seq == c.seq }) { i.tasks[k].early.push(c) }
+        return []
+    }
+    let out: Vec<Command> = [c]
+    let next: u64 = applied + 2
+    loop {
+        let early: Vec<Command> = std.mem.take(mut i.tasks[k].early)
+        let found: bool = false
+        let rest: Vec<Command> = []
+        for e in move early {
+            if e.seq == next && !found {
+                out.push(e)
+                found = true
+            } else if e.seq > next {
+                rest.push(e)
+            }
+        }
+        i.tasks[k].early = rest
+        if !found { break }
+        next += 1
+    }
+    i.tasks[k].applied = next - 1
+    // Nothing after an end is applied: the task is gone.
+    for n in 0..out.len() {
+        if out[n].kind is .Cancel | .Abort {
+            let task: str = out[n].task.clone()
+            out.truncate(n + 1)
+            i.end(task, now)
+            break
+        }
+    }
+    out
+}
+
+/// Ends `task`: it is forgotten, and commands for it are refused until its tombstone expires.
+pub fn Inbox.end(mut i: Inbox, task: str, now: u64) {
+    i.tasks.retain(|t: Got| -> bool { t.task != task })
+    if !i.ended(task) { i.tombs.push(Tomb { task: task.clone(), until_ns: now + i.tomb_ns }) }
+}
+
+/// Forgets tombstones that expired by `now`.
+pub fn Inbox.sweep(mut i: Inbox, now: u64) {
+    i.tombs.retain(|t: Tomb| -> bool { t.until_ns > now })
+}
+
+/// What the node has applied, for its hello after a reconnect.
+pub fn Inbox.inventory(i: Inbox) -> Vec<Applied> {
+    let out: Vec<Applied> = []
+    for t in i.tasks { out.push(Applied { task: t.task.clone(), seq: t.applied }) }
+    out
+}

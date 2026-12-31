@@ -1,0 +1,129 @@
+/// Who is let into the cluster, and when a node counts as gone.
+namespace cluster
+
+priv const S: u64 = 1_000_000_000
+
+priv fn policy() -> Policy { Policy { commit: "abc", arch: "arm64" } }
+
+priv fn hi(node: str, epoch: u64, instance: str = "i1") -> Hello {
+    Hello { node: node.clone(), instance: instance.clone(), epoch: epoch, commit: "abc", codec: CODEC_VERSION, arch: "arm64", address: "10.0.0.1:7000", cores: 8, memory: 1 << 34, cache: 0 }
+}
+
+test "nodes of the same build join and are active" {
+    let m: Members = Members.new(policy())
+    assert m.hello(hi("a", 1), 0) == .Joined
+    assert m.hello(hi("b", 1), 0) == .Joined
+    assert m.active() == ["a", "b"]
+    assert m.state_of("a") == .Some(.Active)
+}
+
+test "nodes of another commit, codec or architecture are refused and listed as refused" {
+    let m: Members = Members.new(policy())
+    let c: Hello = hi("a", 1)
+    c.commit = "def"
+    assert m.hello(c, 0) == .Refused(.OtherCommit)
+    let k: Hello = hi("b", 1)
+    k.codec = CODEC_VERSION + 1
+    assert m.hello(k, 0) == .Refused(.OtherCodec)
+    let x: Hello = hi("c", 1)
+    x.arch = "x86_64"
+    assert m.hello(x, 0) == .Refused(.OtherArch)
+    assert m.active().len() == 0
+    assert m.state_of("a") == .Some(.Refused) && m.state_of("c") == .Some(.Refused)
+    assert m.nodes().len() == 3
+}
+
+test "another architecture joins only when the policy allows mixed ones" {
+    let p: Policy = policy()
+    p.mixed_arch = true
+    let m: Members = Members.new(p)
+    let x: Hello = hi("c", 1)
+    x.arch = "x86_64"
+    assert m.hello(x, 0) == .Joined
+}
+
+test "a hello without a name or instance is refused" {
+    let m: Members = Members.new(policy())
+    assert m.hello(hi("", 1), 0) == .Refused(.BadHello)
+    assert m.hello(hi("a", 1, ""), 0) == .Refused(.BadHello)
+}
+
+test "a refused node that comes back fixed joins" {
+    let m: Members = Members.new(policy())
+    let c: Hello = hi("a", 1)
+    c.commit = "old"
+    assert m.hello(c, 0) == .Refused(.OtherCommit)
+    assert m.hello(hi("a", 1), S) == .Joined
+    assert m.active() == ["a"]
+    assert m.nodes().len() == 1
+}
+
+test "the same instance and epoch again is a reconnect that keeps its tasks" {
+    let m: Members = Members.new(policy())
+    assert m.hello(hi("a", 1), 0) == .Joined
+    assert m.hello(hi("a", 1), 5 * S) == .Rejoined
+}
+
+test "a higher epoch is a restart, and the tasks of the old one are lost" {
+    let m: Members = Members.new(policy())
+    assert m.hello(hi("a", 3), 0) == .Joined
+    assert m.hello(hi("a", 4, "i2"), S) == .Restarted { lost_epoch: 3 }
+    assert m.beat("a", 3, 2 * S) == false
+    assert m.beat("a", 4, 2 * S)
+}
+
+test "a lower epoch, or the same epoch from another instance, never replaces the node known" {
+    let m: Members = Members.new(policy())
+    assert m.hello(hi("a", 5), 0) == .Joined
+    assert m.hello(hi("a", 4), S) == .Refused(.OldEpoch)
+    assert m.hello(hi("a", 5, "other"), S) == .Refused(.OldEpoch)
+    assert m.state_of("a") == .Some(.Active)
+    assert m.nodes()[0].hello.instance == "i1"
+}
+
+test "a node is gone once it is silent for longer than the lease, not at the lease" {
+    let m: Members = Members.new(policy())
+    assert m.hello(hi("a", 1), 0) == .Joined
+    assert m.hello(hi("b", 1), 0) == .Joined
+    assert m.beat("b", 1, 20 * S)
+    assert m.expire(LEASE_NS).len() == 0
+    assert m.expire(LEASE_NS + 1) == ["a"]
+    assert m.state_of("a") == .Some(.Gone)
+    // Gone once, not again.
+    assert m.expire(LEASE_NS + 2).len() == 0
+    assert m.expire(20 * S + LEASE_NS + 1) == ["b"]
+}
+
+test "a gone node can't beat, and coming back with the same epoch loses its tasks" {
+    let m: Members = Members.new(policy())
+    assert m.hello(hi("a", 1), 0) == .Joined
+    assert m.expire(LEASE_NS + 1) == ["a"]
+    assert m.beat("a", 1, LEASE_NS + 2) == false
+    assert m.hello(hi("a", 1), LEASE_NS + 3) == .Restarted { lost_epoch: 1 }
+    assert m.active() == ["a"]
+}
+
+test "a beat from the past doesn't move a node's last sign of life back" {
+    let m: Members = Members.new(policy())
+    assert m.hello(hi("a", 1), 10 * S) == .Joined
+    assert m.beat("a", 1, 5 * S)
+    assert m.expire(10 * S + LEASE_NS).len() == 0
+}
+
+test "a draining node gets no new tasks but still has a lease" {
+    let m: Members = Members.new(policy())
+    assert m.hello(hi("a", 1), 0) == .Joined
+    assert m.hello(hi("b", 1), 0) == .Joined
+    assert m.drain("a")
+    assert m.drain("a") == false
+    assert m.active() == ["b"]
+    assert m.beat("b", 1, LEASE_NS)
+    assert m.expire(LEASE_NS + 1) == ["a"]
+}
+
+test "an unknown node can't beat or drain" {
+    let m: Members = Members.new(policy())
+    assert m.beat("x", 1, 0) == false
+    assert m.drain("x") == false
+    assert m.state_of("x") == .None
+}
