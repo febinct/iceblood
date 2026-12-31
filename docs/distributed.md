@@ -131,9 +131,9 @@ tables for servers that have none of the session's `USE`.
 | Pull request | What Layer 1 and 2 need of it | State |
 |---|---|---|
 | [#1924](https://github.com/nicosuave/iceblood/pull/1924) | reading tables Trino or Spark wrote on SeaweedFS | merged |
-| [#1937](https://github.com/nicosuave/iceblood/pull/1937) | `filename`, `_row_id` through `iceberg_scan` | open |
-| [#1938](https://github.com/nicosuave/iceblood/pull/1938) | the specification's tables as tests | open |
-| [#1941](https://github.com/nicosuave/iceblood/pull/1941) | a server reading only its slice's files | open |
+| [#1937](https://github.com/nicosuave/iceblood/pull/1937) | `filename`, `_row_id` through `iceberg_scan` | merged, with [#1974](https://github.com/nicosuave/iceblood/pull/1974) |
+| [#1938](https://github.com/nicosuave/iceblood/pull/1938) | the specification's tables as tests | merged |
+| [#1941](https://github.com/nicosuave/iceblood/pull/1941) | a server reading only its slice's files | merged |
 
 ## Testing and robustness
 
