@@ -79,19 +79,23 @@ QUERIES = [
     "SELECT k FROM s.t WHERE g = 'a' ORDER BY k DESC LIMIT 9500",
 ]
 # Not scattered: no exact partial result, or no aggregate right over the scan. They must still be right.
+# Shapes that stay on one node, each with the reason `EXPLAIN ANALYZE` must give.
 LOCAL = [
-    "SELECT count(DISTINCT g) FROM s.t",
-    "SELECT avg(DISTINCT v) FROM s.t",
-    "SELECT a.g, count(*) FROM s.t a JOIN s.t b ON a.k = b.k GROUP BY a.g ORDER BY a.g",
-    # A top-N of more rows than a node sends, and a limit without an order, which has no one answer.
-    "SELECT k FROM s.t ORDER BY k LIMIT 20000",
-    # The big table on a side whose rows a join doesn't keep alone, inside a subquery that is checked, or read twice.
-    "SELECT d.label, count(t.k) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label",
+    ("SELECT count(DISTINCT g) FROM s.t", "a DISTINCT aggregate"),
+    ("SELECT avg(DISTINCT v) FROM s.t", "a DISTINCT aggregate"),
+    ("SELECT g, count(*) FROM s.t GROUP BY ROLLUP (g) ORDER BY g", "grouping sets"),
+    ("SELECT a.g, count(*) FROM s.t a JOIN s.t b ON a.k = b.k GROUP BY a.g ORDER BY a.g", "each table it reads may give a row more than once"),
+    # A top-N of more rows than a node sends.
+    ("SELECT k FROM s.t ORDER BY k LIMIT 20000", "LIMIT and OFFSET of 20000 rows, over the 10000"),
+    # The big table on a side whose rows a join doesn't keep alone, inside a subquery that is checked, or read twice: the
+    # small table is the one left to split, and it has one file.
+    ("SELECT d.label, count(t.k) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label", "s.dim, the table to split, has 1 data file"),
     # count(*) counts the small side's unmatched rows, which every node would add again if this were scattered.
-    "SELECT d.label, count(*) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label",
-    "SELECT count(*) FROM s.t t FULL JOIN s.dim d ON t.h = d.h",
-    "SELECT count(*) FROM s.dim d WHERE EXISTS (SELECT 1 FROM s.t t WHERE t.h = d.h)",
-    "SELECT count(*) FROM s.dim d WHERE d.h NOT IN (SELECT h FROM s.t)",
+    ("SELECT d.label, count(*) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label", "s.dim, the table to split, has 1 data file"),
+    ("SELECT count(*) FROM s.t t FULL JOIN s.dim d ON t.h = d.h", "each table it reads may give a row more than once"),
+    ("SELECT count(*) FROM s.dim d WHERE EXISTS (SELECT 1 FROM s.t t WHERE t.h = d.h)", "s.dim, the table to split, has 1 data file"),
+    ("SELECT count(*) FROM s.dim d WHERE d.h NOT IN (SELECT h FROM s.t)", "s.dim, the table to split, has 1 data file"),
+    ("SELECT sum(v) FROM s.wide", "a sum of decimals of 30 digits"),
 ]
 
 
@@ -109,6 +113,8 @@ def main():
               "CREATE TABLE s.keys (g VARCHAR)", "INSERT INTO s.keys VALUES ('a'), ('c'), (NULL)",
               # One large file and eight small ones, to be split by bytes, not by count.
               # Hashes don't compress, so the first file is larger than all the others together.
+              "CREATE TABLE s.wide (v DECIMAL(30, 2))", "INSERT INTO s.wide VALUES (1.5)", "INSERT INTO s.wide VALUES (2.5)",
+              "CREATE TABLE s.many (k BIGINT, v BIGINT) PARTITIONED BY (k)", "INSERT INTO s.many SELECT i, i * 3 FROM range(24000) r(i)",
               "CREATE TABLE s.skew AS SELECT i AS k, 'p' || (i % 7) AS g, i * 3 AS v, md5(i::VARCHAR) AS m FROM range(60000) r(i)"]
     for b in range(8): setup.append(f"INSERT INTO s.skew SELECT i, 'p' || (i % 7), i * 3, md5(i::VARCHAR) FROM range({100000 + b * 50}, {100000 + (b + 1) * 50}) r(i)")
     for q in setup:
@@ -123,7 +129,7 @@ def main():
     check('the table has many data files', int(files.splitlines()[1]) >= 9, files)
 
     # Answers, three times over the same nodes.
-    for q in QUERIES + LOCAL:
+    for q in QUERIES + [q for q, _ in LOCAL]:
         _, want, _ = cli(wh, q)
         for r in range(3):
             code, got, err = cli(wh, q, init)
@@ -139,9 +145,22 @@ def main():
         check(f'scattered over the three nodes: {q}', sorted(n for n, _ in frags) == ['n1', 'n2', 'n3'], plan[-800:] or err)
         check(f'each file goes to one node: {q}', len(named) == len(set(named)) and len(named) >= 9, named)
         check(f'every fragment pins one snapshot: {q}', len({re.search(r'AT \(VERSION => (\d+)\)', s).group(1) for _, s in frags if 'AT (VERSION' in s}) == 1 and all('AT (VERSION' in s for _, s in frags), frags)
-    for q in LOCAL:
+    for q, why in LOCAL:
         _, plan, _ = cli(wh, 'EXPLAIN ANALYZE ' + q, init)
         check(f'not scattered: {q}', 'REMOTE n' not in plan, plan[-400:])
+        notes = [l for l in plan.splitlines() if l.startswith('scatter: ')]
+        check(f'says why: {why}', any(why in l for l in notes), notes or plan[:400])
+
+    # A table of more files than one fragment names: each node gets its share as several fragments, and the answer is the
+    # same. Its 24,000 names come to about 1.5 MB a node, more than a fragment's SQL may have.
+    for q in ["SELECT count(*), sum(v), min(k), max(k) FROM s.many WHERE v % 7 = 1",
+              "SELECT k, v FROM s.many WHERE k % 5 = 2 ORDER BY v DESC, k LIMIT 4"]:
+        _, want, _ = cli(wh, q)
+        code, got, err = cli(wh, q, init)
+        check(f'many files, the single-node answer: {q}', code == 0 and got == want, err or f'{got!r} != {want!r}')
+        _, plan, _ = cli(wh, 'EXPLAIN ANALYZE ' + q, init)
+        frags = re.findall(r'REMOTE (n\d)', plan)
+        check(f'many files, more fragments than nodes, on every node: {q}', len(frags) > 3 and set(frags) == {'n1', 'n2', 'n3'}, frags or plan[-400:])
 
     # Files split by their bytes: the large one alone on a node, and no node with more than an even share and one file.
     q = "SELECT g, count(*), sum(v), max(m) FROM s.skew GROUP BY g ORDER BY g"
