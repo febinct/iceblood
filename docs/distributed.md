@@ -509,13 +509,13 @@ derive.
 | C4 | Eliminated joins with a skippable filter | [Joins](#joins) |
 | C5 | Ack-delay backpressure deadlocks across stage boundaries | [Transport](#transport) |
 | C6 | Cleanup and retry on `LedgerError.Unsure` | [Writes](#writes) |
-| M1 | Scattered scans with gather: placement rules, `.Listed` planning, splits with deletes and row starts, the fragment spec, generator and converter, remote-table summaries, the small-result channel, self-describing exchange, task admission on nodes | scans, filters, projections, `_rowid`, tables with all three delete kinds, and TPC-H Q1/Q6 equal single node on 4 nodes; the codec corpus test passes |
+| M1 | The adaptive loop reads tables in its own `Context`; fragments reference `Context` by number | [Remote tables](#remote-tables), [Fragments](#fragments) |
 | M2 | Raw dictionary ids hashed for `Names.Scan`/`Slot` | [Self-describing payload](#self-describing-payload) |
-| M3 | Joins: kind table, replicate nulls and any, broadcast and partitioned, runtime filters, key filters and key runs built on nodes and merged exactly, exact filters for eliminated joins | 22 TPC-H queries equal at SF10; the targeted join tests pass |
+| M3 | Order-dependent scans and file numbering | [Placement](#placement), [Splits](#splits) |
 | M4 | `relation()` often returns `.Table` | [Placement](#placement) |
 | M5 | Float sums and `random()` | [Goals](#goals-and-non-goals), [Process-wide state](#process-wide-state) |
-| M6 | Scheduling: rendezvous placement with delete grouping, split weights and credits, row-group splits, skew reports, distributed manifest planning above 256 manifests | warm reruns hit cache on the same nodes; skew reported; planning time on a 100k-file table drops with nodes |
-| M7 | Operations: query retry, cluster memory limit, credential proxying and STS sessions, traces, Kubernetes example; then task retry from stage outputs | fault suite passes; a node killed mid-query costs its tasks, not the query |
+| M6 | Distinct aggregates and grouping sets | [Aggregation](#aggregation), [Hashing](#hashing-across-processes) |
+| M7 | Credentials and the shared secret | [Credentials](#credentials), [Control plane](#cluster-membership-and-control-plane) |
 | M8 | Engine subprocess model | [Process model](#process-model) |
 | M9 | N× files, lost sort order, uniqueness checks | [Writes](#writes) |
 | M10 | Transactions with pending state | [Placement](#placement) |
