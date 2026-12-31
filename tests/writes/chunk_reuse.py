@@ -275,7 +275,8 @@ for rnd in range(ROUNDS):
     codec = CODECS[rnd % len(CODECS)]
     part_kind = rnd % 3  # 0: unpartitioned, 1: identity(grp), 2: bucket(4, id)
     part_sql = "" if part_kind == 0 else ("PARTITIONED BY (grp)" if part_kind == 1 else "PARTITIONED BY (bucket(4, id))")
-    props = [f"'format-version' = '{ver}'"]
+    # Small row groups by the table's own limit, since only groups of an ordinary size are reused.
+    props = [f"'format-version' = '{ver}'", "'write.parquet.row-group-size-bytes' = '4096'"]
     if codec:
         props.append(f"'write.parquet.compression-codec' = '{codec}'")
     if rnd % 3 == 1:
@@ -472,6 +473,18 @@ with open(p_dmg, "r+b") as f:
     f.write(b"\xff" * min(32, cm1.total_compressed_size))
 r_dmg = run_ice(ICE_BIN, folder_dmg, "UPDATE dmg SET upd = 1")
 assert r_dmg[0] == "ERR", f"expected corrupt source chunk to fail UPDATE, got: {r_dmg}"
+
+# 10) A table of many small files: their rows are merged into ordinary row groups, not kept as one tiny group for each file
+folder_many = os.path.join(W, "many")
+os.makedirs(folder_many, exist_ok=True)
+assert run_ice(ICE_BIN, folder_many, "CREATE TABLE m (a BIGINT, b VARCHAR, c INT)")[0] == "OK"
+assert run_ice(ICE_BIN, folder_many, ";".join(f"INSERT INTO m SELECT i, 'v' || i, 0 FROM range({k * 50}, {k * 50 + 50}) t(i)" for k in range(120)))[0] == "OK"
+assert run_ice(ICE_BIN, folder_many, "UPDATE m SET c = 1")[0] == "OK"
+st_many = StaticTable.from_metadata(current_metadata(folder_many, "m"))
+left = [t.file.file_path.removeprefix("file://") for t in st_many.scan().plan_files()]
+n_groups = sum(pq.ParquetFile(p).metadata.num_row_groups for p in left)
+assert n_groups <= 40, f"120 small files became {n_groups} row groups"
+assert run_ice(ICE_BIN, folder_many, "SELECT count(*), sum(a), sum(c) FROM m")[1] == [["6000", str(sum(range(6000))), "6000"]]
 
 print(
     f"seed {SEED} rounds {ROUNDS} reused_update {total_update_reused} "

@@ -317,8 +317,8 @@ priv fn rg_size_ok(
     let bytes_big: bool = opt.group_bytes < std.u64.MAX && est_bytes * 2 >= opt.group_bytes
     if rows_big || bytes_big { return true }
     let is_last: bool = g + 1 == meta.row_groups.len()
-    if !is_compaction { return is_last }
-    total_files == 1 && is_last
+    // The end of a file with larger row groups before it. A table of many small files would otherwise become one file of as many tiny row groups.
+    is_last && (total_files == 1 || !is_compaction && g > 0)
 }
 
 /// Builds a [[scan.ScanSpec]] for resolving every flat field of `s.fields` against a source Parquet footer.
@@ -610,6 +610,22 @@ priv fn push_fallback(mut segs: Vec<Segment>, fi: u64, g: u64) {
     }
     segs.push(.Fallback([(fi, g, g + 1)]))
 }
+
+/// Whether reuse beats rewriting everything in one query: each fallback range is a query of its own, one after the other, which
+/// neither merges small row groups across files nor shares its start-up costs.
+priv fn worth_reusing(segs: Vec<Segment>) -> bool {
+    let (groups, runs): (u64, u64) = (0, 0)
+    for s in segs {
+        match s {
+            .Reuse(jobs) => { groups += jobs.len() }
+            .Fallback(rs) => { runs += rs.len() }
+        }
+    }
+    runs <= std.num.max(groups, FEW_RUNS)
+}
+
+/// Fallback ranges that are always few enough for [[worth_reusing]].
+priv const FEW_RUNS: u64 = 16
 
 /// Appends `job` to the trailing `.Reuse` segment or starts a new one.
 priv fn push_reuse(mut segs: Vec<Segment>, move job: RgJob) {
@@ -972,7 +988,7 @@ priv fn try_reuse_update(
         }
         file_whole[fi] = all_rg_reused
     }
-    if !any_reusable { return .None }
+    if !any_reusable || !worth_reusing(segments) { return .None }
     let span: u64 = pool.trace.begin("write files")
     defer pool.trace.end(span)
     let stripped_plan: Plan = strip_scan_filters(p.statement.plan, own)
@@ -1407,7 +1423,7 @@ priv fn try_reuse_recast(
             rg_base += rg_rows
         }
     }
-    if !any_reusable { return false }
+    if !any_reusable || !worth_reusing(segments) { return false }
     let span: u64 = pool.trace.begin("write files")
     defer pool.trace.end(span)
     k.part = part.clone()
