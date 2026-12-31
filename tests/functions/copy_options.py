@@ -101,7 +101,7 @@ def check_large_limits(folder, ours, duck):
                (((i * 2654435761) % 80000) * 1.25)::DOUBLE AS dbl,
                'item_' || ((i * 2654435761) % 80000)::VARCHAR || '_0123456789abcdef' AS txt
         FROM range(300000) t(i)
-    ) TO '{src}'""")
+    ) TO '{src}' (ROW_GROUP_SIZE 300000)""")
 
     def encodings_of(path):
         rows = run(duck, f"SELECT path_in_schema, encodings FROM parquet_metadata('{path}');")
