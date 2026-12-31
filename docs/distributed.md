@@ -1,6 +1,6 @@
 # Distributed execution: design
 
-Status: proposal, revision 3. Only the control-plane state (`pkg/cluster`, M0) is implemented. Tracking issue:
+Status: proposal, revision 4. Only the control-plane state (`pkg/cluster`, M0) is implemented. Tracking issue:
 febinct/iceblood#9.
 
 iceblood runs a query in one process ([architecture.md](architecture.md#current-limitations): "There is no distributed
@@ -8,16 +8,17 @@ execution or shuffle"). This document describes how one query spreads over a coo
 Trino- and StarRocks-style, while keeping the single-node engine as the unit of execution on each node.
 
 Revision 2 followed an adversarial review against the code. Every rule below that exists because of a concrete failure is
-marked with the review item it closes (`C1`–`C6` critical, `M1`–`M12` major). Revision 3 settles six design risks with
-measurements and with how other engines solve them (`R1`–`R6`); [Measurements](#measurements) has the numbers and
-[Review log](#review-log) lists every item.
+marked with the review item it closes (`C1`–`C6` critical, `M1`–`M12` major). Revision 3 settled six design risks with
+measurements and with how other engines solve them (`R1`–`R6`). Revision 4 follows a second review against the code
+(`S1`–`S15`) and a complete measurement of what the planner does with intermediate tables. [Measurements](#measurements)
+has the numbers and [Review log](#review-log) lists every item.
 
 References (commits pinned):
 
 | Engine | Commit | What we take |
 |---|---|---|
 | Trino | `a6bdca3c` | Fragmenting at exchanges, partial/final aggregation and its adaptive skip, `replicateNullsAndAny`, the join distribution rule, split weights, task lifecycle, the V2 control plane (sequenced commands, inventory on reconnect, leases), Iceberg commit fragments |
-| StarRocks | `0613236` | Windowed-ack push exchange, rendezvous placement of file splits for cache affinity, global runtime filters with fixed builder counts, AUTO streaming pre-aggregation, batch deploy |
+| StarRocks | `0613236` | Rendezvous placement of file splits for cache affinity, global runtime filters with fixed builder counts, AUTO streaming pre-aggregation, batch deploy |
 | Spark | AQE (`sql/core/.../adaptive/`) | Re-planning between materialized stages from statistics, rows only through capped side channels (scalar subqueries, dynamic partition pruning); task retry from stage outputs |
 | DuckDB | serialization specs (`src/include/duckdb/storage/serialization/*.json`) | A spec beside the code, generated codecs, numbered properties with defaults, versioned compatibility |
 | Iceberg on Spark | `SparkDistributedDataScan` | Manifest planning on executors for large tables |
@@ -119,59 +120,106 @@ otherwise:
 
 ## Stage model
 
-Settles `R1` (no pipelining) and prepares `R5` (fault tolerance).
+Settles `R1` (no pipelining) and, with [Transport](#transport), `R5` (fault tolerance).
 
-iceblood already runs a query as stages that each end in a materialized table, and plans the next one from it. The cluster
-keeps that: **a stage finishes before the stages that read it start** (blocking exchanges), as Spark and Flink batch do by
-default and as Spark AQE requires. Within a stage the pipeline still streams scan → filter → probe → partial aggregate
-without materializing anything, so the cost of blocking falls on hash exchanges between stages.
+iceblood runs a query as stages that each end in a materialized table, and plans the next one from it. The cluster keeps
+that: **a stage finishes before the stages that read it start** (blocking exchanges), as Spark and Flink batch do by
+default and as Spark AQE requires. Within one `exec.Pipeline` the scan, filters, probes and partial aggregation still stream
+without materializing. Pipelines that iceblood already runs side by side (`run_together`, `run_branches`, a join's build
+beside its probe through `Context.beside`) are one stage and are placed together.
 
-Why not Trino's pipelined exchanges:
+Each task writes its output to **spool files on its own node**, partitioned for its consumers. Consumers pull them after
+the producing stage finished ([Transport](#transport)). So:
 
-- The adaptive loop re-plans from what a stage produced; Spark's experimental pipelined shuffle states that pipelined
-  exchanges "give up AQE coalescing and skew optimization".
-- Blocking outputs are complete files on the producing nodes, which is what makes task retry possible (see
-  [Failures](#failures-and-memory)); Trino needs a separate spooling exchange manager for that.
-- Fewer stages hold resources at once.
+- no receiver has to exist while a producer runs, which removes the admission deadlock of push (`S3`);
+- a finished stage's output survives its producer task, so a failed consumer can read it again and a failed producer can
+  run again (`R5`);
+- the coordinator re-plans between stages from the producers' statistics.
 
-The price is latency on deep join pipelines and interactive top-N queries. A later option is Flink's hybrid shuffle
-(FLIP-235): consumers may start reading a producer's spilled output early, which keeps outputs recoverable.
+The price is latency on deep join pipelines and interactive top-N queries, and disk writes for every exchange. A later
+option is Flink's hybrid shuffle (FLIP-235): consumers read a producer's spool while it is still being written.
 
 ## Remote tables
 
-A scattered stage leaves its result on the nodes. In the coordinator's `Context` it becomes a **remote table** (`M1`):
+A scattered stage leaves its result spooled on the nodes. In the coordinator's `Context` it becomes a **remote table**: a
+store kind of its own, with a summary and no rows.
 
 ```
-Remote { exchange, rows, bytes, types, ndv: Vec<u64>, bounds: Vec<(min, max)>, null_counts, layout: Gathered | Hashed{keys, buckets} | Broadcast }
+Remote { exchange, rows, bytes, types, null_counts, bounds: Vec<(min, max)>, distinct: Vec<Hll>, layout: Spooled { tasks, partitioning } }
 ```
 
-Revision 3 replaces "gather whatever the planner reads" after measuring what it reads (`R2`, [Measurements](#measurements)).
-The engine's uses of an intermediate table in `pkg/engine` are, by kind:
+### Access contract
 
-| Kind | Calls | Methods | For a remote table |
-|---|---:|---|---|
-| Statistics | ~230 | `rows` (169), `empty`, `memory`, `on_disk`, `spilled`, `is_full`, `stored` | answered from the `Remote` summary |
-| Where the table lives | ~95 | `load`, `hold`/`unhold`, `put_away`, `keep_only`, `drop_piece`, `mark` | commands to the nodes that hold it, or nothing |
-| Metadata | ~28 | `alias`, `rename` | renumbering in the summary |
-| **Data** | ~14 | `key_filter`, `key_runs`, `value` | below |
+Rewritten after `S1`. Revision 3 classified engine calls by grepping three methods; the review found many more. Revision 4
+starts from the complete list: 114 of the 251 public `Context` methods are called from `pkg/engine`, plus the exec
+functions that take a whole table. Every one of them, on a remote table, does one of four things:
 
-The data reads, as Spark AQE treats them:
+1. **Answers from the summary**: row counts, bytes, bounds, `is_full`, `table_row_bytes`, `type_of`, `place`.
+2. **Has a distributed form** (the table below): nodes compute a mergeable result over their part, the coordinator merges.
+3. **Is a table operator with a fragment kind** (below).
+4. **Fails.** Every other data accessor on a remote table fails with the method's name. The stage that produced the table
+   then has to be `Local`: the planner learns this at planning time from a static list of which plan shapes reach which
+   accessors, and `EXPLAIN` names the call. A remote store with no rows must never answer like an empty table: `key_filter`
+   over no rows returns an exact empty set and would prune everything (`S1`).
 
-1. **Key filters and key runs** over a join's build table (`region.blood` 536/554/828, `set_keys.blood`, `key_runs.blood`,
-   `asof.blood`, `anti_bounds.blood`): 99 % of the data reads measured. They are built **on the nodes** from their part of the
-   build table and merged on the coordinator, exactly: a key filter is a set of keys and merges by union, key runs merge by
-   union of ranges. This is the same channel as [runtime filters](#joins), and it is exact, which the eliminated joins of `C4`
-   need. They grow with the data (384,160 keys at SF1, so tens of millions at SF100), so they are never gathered as rows.
-2. **Small results** (`value` in `outer_rows`, `heavy_keys`, `leaders`, `winners`, `near`): a scalar, cells of a top-N table, or
-   row places of a few winners. They go to the coordinator over a **small-result channel** capped at `small_result_max_rows`
-   (10,000) and `small_result_max_bytes` (1 MB); above either cap the producing stage stays `Local`.
-3. **Whole-table scans by the planner**: `late_joins.repeats` reads every row to see whether a column repeats. When its
-   table is remote it becomes a node-side check (each node reports whether its part repeats and its keys' sketch; a key in two
-   parts is a repeat) or, simpler in v1, the stage stays `Local` above `small_result_max_rows`.
-4. Anything else that reads rows of a remote table keeps its producer `Local`; `EXPLAIN` names the call.
+What the planner reads, measured over TPC-H and TPC-DS SF1 ([Measurements](#measurements)), and its distributed form:
 
-The `Remote` summary carries exact row counts, bytes, per-column null counts and min/max, and HyperLogLog sketches for
-distinct counts, merged from the producing tasks (Spark `MapOutputStatistics` plus column statistics).
+| Method | Queries | Max rows | Distributed form |
+|---|---:|---:|---|
+| `key_filter` | 117 | 384,160 | two-phase key set ([below](#two-phase-key-sets)) |
+| `key_runs` | 116 | 384,160 | union of node runs, then `merge_runs`; a node's `[]` ("no information") counts as its whole `[lo, hi]` |
+| `key_ends` | 33 | 306,745 | min of mins, max of maxes |
+| `few_texts` | 23 | 65,298 | union of node lists; above `most` the answer is `None`, as on one node |
+| `text_count` | 18 | 65,298 | exact: after a hash exchange on the text, the sum of node counts; otherwise `Local` |
+| `key_sieve`, `key_places` | 11 | 11,552 | Bloom filter of coordinator-fixed size and seed, merged by OR; places by the coordinator's shift |
+| `once_each_row` | 8 | 150,000 | after a hash exchange on the column, the OR of node answers; without one, `false` (unknown), never `true` |
+| `sample` | 1 | 499,071 | per-node samples of size proportional to node rows, concatenated |
+| `value`, `constant`, `stored` | 3, 14, 2 | 100 | [small results](#small-results) |
+| `quantiles_many`, `mad`, `comes_often`, `sampled_values`, `text_ends`, `show`, `words` | 0 | | not reached by the suites: fail by default until given a form |
+
+Dictionary and numbering operations (`unify_texts`, `write_nests`, `note_grouped`, `alias`, `rename`, `detach_dicts`)
+reorganize a process's string dictionaries and column numbers. On a remote table they act on the summary's numbering only;
+`write_nests` rewrites values in place and so runs on the nodes, as part of the producing fragment. Lifecycle operations
+(`load`, `hold`, `put_away`, `keep_only`, `mark`, `drop_piece`) become commands to the nodes that spool the table:
+`mark`/`drop_piece` truncate `stores`, `tables` and `dicts` by index, so a remote entry is released with them.
+
+**The contract is enforced by a test mode, not by grep** (`S1`): `loopback_remote`, a `Context` option for tests, makes the
+output of every stage that placement would scatter a remote table on one machine, with tasks run in the same process. TPC-H
+and TPC-DS at SF1 and SF10 and `tests/sql-compare` run in that mode and must give the same answers; any accessor without a
+form fails the test with its name. A new call site upstream adds fails CI on the next merge instead of slipping through.
+
+### Two-phase key sets
+
+`S2`: a `KeyFilter` (`pkg/exec/table.blood:404`) is a dense bitmap relative to the table's own `lo`, a sorted `far` list,
+or bounds only, and which one is chosen depends on the table's row count, `MAX_LISTED`, `MAX_SET_WORDS` and memory
+(`table.blood:612`). Built per node and unioned, eight parts of a table that is dense on one node can each come out as
+bounds only, and the union is inexact; join elimination (`region.blood:814`) is then silently lost.
+
+So the coordinator fixes the shape first, from the producing stage's summary (global bounds, row count, distinct sketch),
+using the same thresholds as `key_filter` does for the whole table: a bitmap with base `lo` and the word count over
+`[lo, hi]`, or a `far` list, or bounds only. Nodes build exactly that shape over their part, and the coordinator ORs bitmaps,
+merges lists, and falls back to bounds if a list exceeds `MAX_LISTED`. The result equals what one node would build from the
+whole table. A seeded test splits random tables into 1–8 parts and compares.
+
+### Small results
+
+Scalars, a few cells of a top-N table, row places of winners: capped at `small_result_max_rows` (10,000) and
+`small_result_max_bytes` (1 MB). The cap is checked **at planning time from estimates** (`S6`); a result that turns out
+larger at run time is gathered anyway up to the query's memory, and the query fails only past that. A stage is never run
+again because its result was too big.
+
+### Table operators
+
+Exec functions that take whole tables (`S11`), measured: `exec.sort` (118 of 121 queries, up to 319,404 rows),
+`window_any` (15), `leading_rows` (3), `set_op` (1). Each gets a fragment kind of its own or stays `Local`:
+
+| Operator | Fragment kind |
+|---|---|
+| `sort` with a limit | top-N per task, merged on the coordinator |
+| `sort` without a limit | range-partitioned sort ([Sort](#sort-top-n-limit)) |
+| `window_any` with `PARTITION BY` | hash exchange on the partition keys, the operator per owner |
+| `set_op` | hash exchange on all columns, the operator per owner |
+| `leading_rows`, `gather_lists`, `set_join`, `match_rows`, `pour_sorted` | `Local` in v1 |
 
 ## Fragments
 
@@ -203,6 +251,9 @@ Instead, as DuckDB does for its plans (`scripts/generate_serialization.py` over 
 - **A hand-written converter** in `pkg/cluster` maps `exec.Pipeline` and friends to the generated types and back. When
   upstream changes an engine type, only the converter stops compiling, and the compiler says where.
 - A pipeline with a step that has no spec, or a converter that refuses a value, stays `Local`.
+- **Converters destructure every field** of the engine types they read (`let Join { kind, keys, … } = j`), so a field
+  upstream adds stops the converter from compiling instead of being dropped with its default (`S10`). A fuzz test sets each
+  field to a value other than its default and checks the round trip.
 - Tests: round trip of every spec type; and a corpus test that converts every pipeline `tests/sql-compare`, TPC-H and TPC-DS
   produce, encodes, decodes, converts back and compares with the original.
 
@@ -238,30 +289,35 @@ SplitFile   { data: tabular.Entry, file_no: u64, row_start: u64, deletes: Vec<u3
   candidates, first below 1.1 × the mean assigned bytes, else the least loaded. Data files that share equality-delete files
   are placed by the url of their first delete file instead.
 - Within a task, row-group and page splitting (`cuts_of_few`, units in `pkg/scan/sched.blood`) is unchanged.
+- **A planned-split entry into `pkg/scan`** (`S7`): today `scan.run(rel)` goes through `plan_bare` and `apply_deletes`,
+  which would read delete manifests again on every node and rebuild per-file state. Tasks enter after planning instead, with
+  the per-file state the coordinator already built (`deleted`, `keyed`, `live`, `keep`, `fars`) carried in the `SplitFile`.
 
 ## Manifest planning on large tables
 
-Settles `R3` (the coordinator plans every manifest). For a table whose current snapshot lists more than
-`distributed_planning_manifests` (default 256) manifests, manifest planning is itself a scattered stage: the splits are
-manifests, nodes decode and prune them with the scan's filters and send back the surviving data and delete entries, and the
-coordinator assigns `file_no`/`row_start` and builds the delete index from those (Iceberg's `SparkDistributedDataScan` with
-`read.data-planning-mode`, StarRocks `plan_mode`). Smaller tables keep planning on the coordinator. Manifests decoded once are
-cached per snapshot on the coordinator.
+`R3` (the coordinator plans every manifest) is **deferred** after `S7`: `plan_bare` turns off manifest pruning when the
+scan counts rows (`pkg/scan/table.blood:782`), `starts_of` needs `seq` and `rows` of every data file for `_rowid`, delete
+manifests are always decoded, and several steps need the global file list (`without_dead`, `order_limit_files`,
+`set_rivals`, `count_together`, the index searches). A design for it has to keep all of these; until then manifests are
+planned on the coordinator and cached per snapshot.
 
 ## Exchanges
 
 ### Transport
 
-Push, with windowed acks (StarRocks `sink_buffer.cpp`): a producer sends `Batch{exchange, bucket, seq, eos, payload}`
-with at most 4 unacknowledged batches per destination.
+Rewritten after `S3` and `S5`: **pull from spool files**, as Spark reads shuffle files and Trino reads output buffers,
+not push.
 
-**Receivers never delay acks** (`C5`). A consumer stage starts only after its producers finish, and aggregation owners merge
-only after every piece is in (`read_saved`, `MergeJob`, `pkg/exec/apart.blood`), so ack-based backpressure across a stage
-boundary would park producers forever. A receiver stores incoming batches as `Held` chunks in memory and lets its governor
-(`pkg/objstore/govern.blood`) move them to spill files under pressure, the way a local spill does; it fails the query only
-when memory and spill space are both exhausted. Producers block only on their own in-flight window.
-
-Batches are LZ4-compressed when that saves at least a third (the `packed_texts.blood` rule).
+- A producer task writes its output as spool files on its node, one per consumer partition, in the
+  [self-describing payload](#self-describing-payload) format, and reports `(task, attempt, partition → bytes, rows)` when it
+  finishes.
+- Consumers pull `GET /v1/spool/{query}/{exchange}/{task}/{attempt}/{partition}` from the producers' engines after the
+  producing stage finished, with at most 4 requests in flight per producer and 32 MB in memory, spilling the rest.
+- **Attempts, not determinism** (`S5`): task outputs are not deterministic (morsel order, float sums, adaptive
+  pass-through and spilling all vary), so a retried task's output is never mixed with its first attempt's. The coordinator
+  names one attempt per producer task in the consumer's command, and a consumer reads exactly that attempt.
+- Spool files are deleted when the query ends, and by each node's sweeper when a query is unknown to the coordinator.
+- Batches are LZ4-compressed when that saves at least a third (the `packed_texts.blood` rule).
 
 ### Self-describing payload
 
@@ -303,6 +359,11 @@ Two phases (Trino `PushPartialAggregationThroughExchange`, StarRocks local+globa
 3. With fewer than `gather_max_groups` (default 32,768, merge.blood's `SPLIT_GROUPS`: "not worth splitting among workers")
    expected groups, there is no hash exchange: every task sends its whole `Part` to the coordinator.
 
+**Partial aggregates are complete** (`S4`): pruning that is only right for whole groups runs at the owners, never on
+task partials: `Agg.keep`, `rival` and `among`, the count floors of `Prog.decider` (`pkg/exec/count_bins.blood`,
+`merge.blood`), and `CountBuckets.shared`, which counts across one process. A group whose count on one node is below a floor
+can be above it in total.
+
 **Adaptive partial aggregation**: a task whose partial table reduces rows by less than 20 % after 1.5 × its partial memory
 passes input rows through as one-row states and re-probes periodically (Trino `PartialAggregationController`: ratio 0.8;
 StarRocks AUTO).
@@ -331,6 +392,9 @@ Rule (Trino `DetermineJoinDistributionType`, size-based branch):
 2. Else swap sides if the swapped kind allows broadcast and the probe side is that small → broadcast. Swapping never
    produces a `Build*` kind.
 3. Else partitioned if the kind allows it, swapping so the build is at least 8 × smaller; else `Local`.
+
+A partitioned join with `notes` marks the build rows it matched in each owner's build index; the pipeline that reads the
+unmatched ones (`Source.Missed`) runs on those same owners, one task per owner (`S8`).
 
 Probe rows with a NULL key in a probe-outer join never match; they are spread round-robin instead of hashed, so they don't
 pile onto one owner.
@@ -396,6 +460,9 @@ These are shared within one process today. When a stage is scattered they get a 
 | `Pipeline.ranked`, `Pipeline.ordered` | `pkg/exec/pipeline.blood` | stage stays `Local` |
 | Equality-delete sets | `pkg/scan` | per process, bounded by placement |
 | `random()` seed | `pkg/exec/expr.blood:223` (`Draw`) | reseeded per task from `(query seed, task)` |
+| Sequences (`Shelf`, `Context.lend`/`lent`) | `pkg/exec/counts.blood` | a stage that calls `nextval` stays `Local` (`S9`); later the coordinator leases ranges |
+| `BestGroups`, which `heavy_keys` reads | `pkg/exec`, `pkg/engine/heavy_keys.blood:897` | off when scattered, so `heavy_keys` stays `Local` |
+| Partial-aggregate pruning (`Agg.keep`/`rival`/`among`, count floors, `CountBuckets.shared`) | `pkg/exec` | owners only (`S4`) |
 | Speculative execution on cached metadata | `pkg/objstore/vouched.blood` | the coordinator confirms the snapshot before releasing results, as today |
 | Page, block and key caches | `pkg/pages`, `pkg/objstore` | per host; placement keeps them warm |
 
@@ -416,13 +483,12 @@ caller may read.
 ## Failures and memory
 
 - v1: any task failure, lost node or expired lease fails the query (Trino pipelined mode).
-- Later (`R5`): stage outputs are complete files on the producing nodes ([Stage model](#stage-model)), so a failed task
-  runs again on another node, and a consumer that can't fetch a lost output resubmits the producing tasks (Spark lineage and
-  `FetchFailed`). That needs deterministic task outputs, which fixed splits and per-task seeds give. Long queries can keep
-  their outputs in object storage instead of local disk, as Trino's exchange manager does.
 - A read-only query is retried once, on a fresh snapshot, when a file vanished after a concurrent commit or a transport error
   happened before any row reached the client (StarRocks `ExecuteExceptionHandler`). Writes retry only as
   [above](#writes).
+- Later (`R5`): a failed task runs again as a new attempt on another node; a consumer that can't fetch a producer's spool
+  asks the coordinator, which runs that producer task again and names the new attempt (Spark `FetchFailed`). Long queries
+  can spool to object storage instead of local disk, as Trino's exchange manager does.
 - Memory: each node's broker and governor keep their roles. The coordinator enforces `query_max_memory` as the sum of task
   reports and kills the largest query when the cluster is over (simplified Trino `ClusterMemoryManager`).
 
@@ -458,13 +524,13 @@ runtime filter effects and cache hit rate. `system.nodes`, `system.tasks`. Trace
 | # | Milestone | Done when |
 |---|---|---|
 | M0 | Cluster foundations: `--cluster` modes, mTLS, control connections, epochs, `system.nodes`, commit/codec check | 4 nodes join and heartbeat; a killed node is `gone` within the lease; a restarted coordinator gets a new epoch and nodes rejoin; a node on another commit is refused |
-| M1 | Scattered scans with gather: placement rules, `.Listed` planning, splits with deletes and row starts, the fragment spec, generator and converter, remote-table summaries, the small-result channel, self-describing exchange, task admission on nodes | scans, filters, projections, `_rowid`, tables with all three delete kinds, and TPC-H Q1/Q6 equal single node on 4 nodes; the codec corpus test passes |
+| M1 | Scattered scans with gather: placement rules, `.Listed` planning, splits with deletes, row starts and per-file state through a planned-split entry, the fragment spec, generator and converter, remote tables with the access contract, the `loopback_remote` test mode, spool files and pull, task admission on nodes | scans, filters, projections, `_rowid`, tables with all three delete kinds, and TPC-H Q1/Q6 equal single node on 4 nodes; `loopback_remote` passes TPC-H, TPC-DS and sql-compare for the supported shapes |
 | M2 | Partitioned aggregation: 512 buckets, owner merge, adaptive partial aggregation, grouping sets, distinct-aggregate rewrite | ClickBench and TPC-H aggregations equal; high-cardinality `GROUP BY` scales with nodes |
-| M3 | Joins: kind table, replicate nulls and any, broadcast and partitioned, runtime filters, key filters and key runs built on nodes and merged exactly, exact filters for eliminated joins | 22 TPC-H queries equal at SF10; the targeted join tests pass |
+| M3 | Joins: kind table, replicate nulls and any, broadcast and partitioned, `Missed` on the build owners, two-phase key sets, key runs, Bloom sieves, exact filters for eliminated joins | 22 TPC-H queries equal at SF10; the targeted join tests and the key-set split test pass |
 | M4 | Top-N, sort, limit, windows with `PARTITION BY` | TPC-DS equal at SF10 |
 | M5 | Writes: partition exchange before sinks, one commit, query-id idempotency, `Unsure` handling, cleanup | interop reads equal; fault tests show no duplicate or corrupt commits |
-| M6 | Scheduling: rendezvous placement with delete grouping, split weights and credits, row-group splits, skew reports, distributed manifest planning above 256 manifests | warm reruns hit cache on the same nodes; skew reported; planning time on a 100k-file table drops with nodes |
-| M7 | Operations: query retry, cluster memory limit, credential proxying and STS sessions, traces, Kubernetes example; then task retry from stage outputs | fault suite passes; a node killed mid-query costs its tasks, not the query |
+| M6 | Scheduling: rendezvous placement with delete grouping, split weights and credits, row-group splits, skew reports | warm reruns hit cache on the same nodes; skew reported |
+| M7 | Operations: query retry, cluster memory limit, credential proxying and STS sessions, traces, Kubernetes example; then task attempts from spool files | fault suite passes; a node killed mid-query costs its tasks, not the query |
 
 ## Open questions
 
@@ -493,6 +559,24 @@ ran.
 
 No read touched a table over 500,000 rows (TPC-DS SF1 `store_sales` has 2.9 M). Never reached: `asof`, `anti_bounds`,
 `heavy_keys`, `leaders`, `near`, `outer_rows`.
+
+**Everything the planner does with intermediate tables (`S1`)**: a note before each of 324 engine call sites to
+`Context` methods other than plain statistics and to exec table operators. 258 compiled, 208 survived the borrow checker,
+66 sat inside expressions and weren't probed. Over the same 121 queries, 66 sites fired:
+
+| Kind | Methods that fired (queries) |
+|---|---|
+| Data reads | `key_filter` (117), `key_runs` (116), `key_ends` (33), `few_texts` (23), `text_count` (18), `constant` (14), `key_sieve`/`key_places` (11), `once_each_row` (8), `value` (3), `stored` (2), `sample` (1) |
+| Table operators | `sort` (118), `window_any` (15), `leading_rows` (3), `set_op` (1) |
+| Dictionaries and numbering | `alias` (120), `note_grouped` (120), `write_nests` (118), `unify_texts` (113), `rename` (95) |
+| Lifecycle and statistics | `is_full` (117), `hold`/`table_row_bytes` (92), `load` (2), `files_of` (2), `type_of` (5), `place` (13), `windows_spill`/`share_of` (13) |
+| Sequences | `lend` (121, with no rows) |
+
+Largest table at a data read: 499,071 rows (`sample`); at a table operator: 505,037 (`leading_rows`). 142 measured sites
+never fired and 116 call sites weren't measured; the `loopback_remote` test mode covers them.
+
+The first measurement above probed only `key_filter`, `key_runs` and `value`, and its conclusion that the planner reads
+nothing else was wrong.
 
 **Deriving encoders (`R4`)**: `@derive(std.Json)` on `exec.Pipeline`, `Source`, `Step`, `Finish`, `Join`, followed through
 what they contain: 51 types derived in `exec`, `scan`, `engine`, `parquet`, `tabular`, `sql`, `regex`, `csv`, `puffin`, 32
@@ -527,3 +611,14 @@ derive.
 | R4 | The fragment codec has to follow the engine's types | [The fragment codec](#the-fragment-codec), [Measurements](#measurements) |
 | R5 | Losing a node fails the query | [Failures and memory](#failures-and-memory), [Stage model](#stage-model) |
 | R6 | All nodes on one build | [Control plane](#cluster-membership-and-control-plane) |
+| S1 | The remote-table classification missed most data reads; an unadapted accessor answers like an empty table | [Access contract](#access-contract) |
+| S2 | Key filters built per node don't merge exactly | [Two-phase key sets](#two-phase-key-sets) |
+| S3 | Push exchanges deadlock on task admission | [Stage model](#stage-model), [Transport](#transport) |
+| S4 | Pruning hints on partial aggregates drop groups | [Aggregation](#aggregation), [Process-wide state](#process-wide-state) |
+| S5 | Retry relied on deterministic task outputs | [Transport](#transport), [Failures](#failures-and-memory) |
+| S6 | Small-result caps known only after the stage ran | [Small results](#small-results) |
+| S7 | Splits go back through `plan_bare`; distributed manifest planning breaks `_rowid` | [Splits](#splits), [Manifest planning](#manifest-planning-on-large-tables) |
+| S8 | `Source.Missed` needs the build owners | [Joins](#joins) |
+| S9 | Sequences are per process | [Process-wide state](#process-wide-state) |
+| S10 | Converters drop new fields with defaults | [The fragment codec](#the-fragment-codec) |
+| S11 | Table operators have no fragment form | [Table operators](#table-operators) |
