@@ -62,6 +62,15 @@ QUERIES = [
     "SELECT g, h, sum(x), avg(x), avg(v), count(*), min(d) FROM s.t WHERE d <= DATE '2026-04-01' GROUP BY g, h ORDER BY g, h",
     "SELECT g, avg(v) AS a FROM s.t GROUP BY g HAVING avg(v) > 490 ORDER BY g",
     "SELECT avg(x) FROM s.t WHERE g = 'none'",
+    # Joins where each row of the big table makes at most one row: the small side is read whole by every node.
+    "SELECT d.label, count(*), sum(t.v), avg(t.x) FROM s.t t JOIN s.dim d ON t.h = d.h GROUP BY d.label ORDER BY d.label",
+    "SELECT d.label, count(*), count(d.w) FROM s.t t LEFT JOIN s.dim d ON t.h = d.h AND d.w > 15 GROUP BY d.label ORDER BY d.label",
+    "SELECT count(*), sum(v) FROM s.t t WHERE EXISTS (SELECT 1 FROM s.dim d WHERE d.h = t.h AND d.w < 25)",
+    "SELECT count(*) FROM s.t t WHERE NOT EXISTS (SELECT 1 FROM s.dim d WHERE d.h = t.h)",
+    "SELECT g, count(*) FROM s.t WHERE g IN (SELECT g FROM s.keys) GROUP BY g ORDER BY g",
+    "SELECT count(*) FROM s.t WHERE g NOT IN (SELECT g FROM s.keys)",
+    "SELECT count(*) FROM s.t WHERE g NOT IN (SELECT g FROM s.keys WHERE g IS NOT NULL)",
+    "SELECT d.label, k.g, count(*) FROM s.t t JOIN s.dim d ON t.h = d.h JOIN s.keys k ON t.g = k.g GROUP BY 1, 2 ORDER BY 1, 2",
 ]
 # Not scattered: no exact partial result, or no aggregate right over the scan. They must still be right.
 LOCAL = [
@@ -69,6 +78,13 @@ LOCAL = [
     "SELECT avg(DISTINCT v) FROM s.t",
     "SELECT a.g, count(*) FROM s.t a JOIN s.t b ON a.k = b.k GROUP BY a.g ORDER BY a.g",
     "SELECT g, v FROM s.t ORDER BY v DESC, k LIMIT 5",
+    # The big table on a side whose rows a join doesn't keep alone, inside a subquery that is checked, or read twice.
+    "SELECT d.label, count(t.k) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label",
+    # count(*) counts the small side's unmatched rows, which every node would add again if this were scattered.
+    "SELECT d.label, count(*) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label",
+    "SELECT count(*) FROM s.t t FULL JOIN s.dim d ON t.h = d.h",
+    "SELECT count(*) FROM s.dim d WHERE EXISTS (SELECT 1 FROM s.t t WHERE t.h = d.h)",
+    "SELECT count(*) FROM s.dim d WHERE d.h NOT IN (SELECT h FROM s.t)",
 ]
 
 
@@ -79,7 +95,11 @@ def main():
              "CREATE TABLE s.t (k BIGINT, g VARCHAR, h INT, v BIGINT, x DECIMAL(12, 2), d DATE, w VARCHAR)"]
     for b in range(9):
         setup.append(f"INSERT INTO s.t SELECT i, ['a','b','c','d'][1 + i % 4], (i % 3)::INT, (i * 7) % 1000, (i % 97) * 1.25, DATE '2026-01-01' + (i % 120)::INT, 'w' || (i % 50) FROM range({b * 4000}, {(b + 1) * 4000}) r(i)")
-    setup += ["DELETE FROM s.t WHERE k % 37 = 0", "UPDATE s.t SET v = v + 1 WHERE k % 41 = 0"]
+    setup += ["DELETE FROM s.t WHERE k % 37 = 0", "UPDATE s.t SET v = v + 1 WHERE k % 41 = 0",
+              # A small side for joins, read whole by every node; its NULL key matters to NOT IN.
+              "CREATE TABLE s.dim (h INT, label VARCHAR, w INT)",
+              "INSERT INTO s.dim VALUES (0, 'zero', 10), (1, 'one', 20), (5, 'five', 30), (NULL, 'none', 40)",
+              "CREATE TABLE s.keys (g VARCHAR)", "INSERT INTO s.keys VALUES ('a'), ('c'), (NULL)"]
     for q in setup:
         code, _, err = cli(wh, q)
         if code: sys.exit(f'setup failed: {q}: {err}')
