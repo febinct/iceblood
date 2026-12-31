@@ -63,7 +63,7 @@ for k in range(TABLES):
     rg_lim=rnd.choice(rg_choices); rg_sz=rnd.choice(rg_choices)
     if k==0 and rg_lim is None and rg_sz is None: rg_lim=400_000
     rg_rows=min(x for x in (rg_lim,rg_sz) if x is not None) if (rg_lim is not None or rg_sz is not None) else None
-    lim=dict(group=rnd.choice([1000,200_000,3_000_000,134_217_728]),page=rnd.choice([1,1000,50_000,1_048_576]) if n<=30000 else rnd.choice([5000,50_000,1_048_576,8_000_000]),rows=rnd.choice([50,1000,20_000,1_000_000]),dict=rnd.choice([100,10_000,2_097_152]),plain=rnd.random()<.3,rg_rows=rg_rows)
+    lim=dict(group=rnd.choice([1000,200_000,3_000_000,134_217_728]),page=rnd.choice([1,1000,50_000,1_048_576]) if n<=30000 else rnd.choice([5000,50_000,1_048_576,8_000_000]),rows=rnd.choice([50,1000,20_000,1_000_000]),dict=rnd.choice([100,10_000,2_097_152,33_554_432]),plain=rnd.random()<.3,rg_rows=rg_rows)
     if n>30000: lim['group']=max(lim['group'],200_000)
     if rg_rows is not None and rnd.random()<.5: lim['group']=134_217_728
     del_rg=rnd.choice([None,200,5000])
@@ -93,4 +93,34 @@ for k in range(TABLES):
     for say in [f'DELETE FROM {{}} WHERE few % 3 = 1',f"UPDATE {{}} SET words = 'new ' || id WHERE few < 100"]: con.execute(say.format('T')); ice(say.format(f't{k}'))
     check('changes'); ice(f"CALL rewrite_data_files('t{k}', options => map('rewrite-all', 'true'))"); check('compaction')
     ice(f'DROP TABLE t{k}'); shutil.rmtree(f'{W}/t{k}',ignore_errors=True)
+# Explicit check for dictionaries above 65,536 entries when write.parquet.dict-size-bytes is set.
+src_big=f'{W}/big_dict.parquet'
+con.execute(f"""COPY (
+    SELECT ((i * 2654435761) % 80000)::BIGINT AS k,
+           (((i * 2654435761) % 80000) / 100.0)::DECIMAL(7,2) AS amt,
+           'key_' || ((i * 2654435761) % 80000)::VARCHAR || '_payload_padding' AS s,
+           {{'x': 'nested_' || ((i * 2654435761) % 80000)::VARCHAR}} AS st
+    FROM range(300000) t(i)
+) TO '{src_big}'""")
+ice(f"""CREATE TABLE big_dict WITH (
+    'write.parquet.row-group-limit' = '300000',
+    'write.parquet.dict-size-bytes' = '33554432',
+    'iceblood.parquet.delta-encodings' = 'false'
+) AS SELECT * FROM '{src_big}'""")
+big_files=glob.glob(f'{W}/big_dict/data/**/*.parquet',recursive=True)
+assert len(big_files)==1, big_files
+bdata=open(big_files[0],'rb').read(); bm=pq.ParquetFile(big_files[0]).metadata
+assert bm.num_row_groups==1 and bm.row_group(0).num_rows==300000
+dict_counts={}
+for ci in range(bm.row_group(0).num_columns):
+    col=bm.row_group(0).column(ci)
+    if col.dictionary_page_offset is not None:
+        _,h=header(bdata,col.dictionary_page_offset)
+        if h[1]==2: dict_counts[col.path_in_schema]=h[7][1]
+for col_name in ('k','amt','s','st.x'):
+    if dict_counts.get(col_name,0)<=65536: sys.exit(f'big_dict {col_name} expected >65536 dict entries, got {dict_counts}')
+ice(f"COPY (SELECT * FROM big_dict) TO '{W}/big_dict_back.parquet' (OVERWRITE)")
+bad=con.execute(f"SELECT count(*) FROM ((SELECT * FROM '{src_big}' EXCEPT ALL SELECT * FROM '{W}/big_dict_back.parquet') UNION ALL (SELECT * FROM '{W}/big_dict_back.parquet' EXCEPT ALL SELECT * FROM '{src_big}'))").fetchone()[0]
+if bad: sys.exit(f'big_dict round-trip differed by {bad} rows')
+ice('DROP TABLE big_dict')
 shutil.rmtree(W); print(f"{TABLES} tables, {seen['groups']} row groups, {seen['pages']} pages and {seen['dicts']} dictionaries within their limits, all rows right")

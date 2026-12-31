@@ -53,6 +53,8 @@ pub struct Outlet {
     /// Whether row groups say where their rows are from, and what waits for that, see [[LineUp]].
     priv in_order: bool,
     priv line_up: std.sync.Mutex<LineUp>,
+    /// Shared memory budget for large dictionary construction across workers.
+    priv dict_budget: pqwrite.DictBudget,
 }
 
 /// Row groups that one consumer takes, in the order they were sent, or several consumers that don't mind which they get.
@@ -85,7 +87,8 @@ pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, le
     let units: u64 = std.num.max(held / QUEUE_UNIT, 1)
     let made: Vec<Strand> = Vec.new_linear<Strand>()
     for _ in 0..lanes { made.push_linear(Strand { queue: std.sync.Mutex.new<Vec<(u64, Sent)>>([]), full: std.sync.Semaphore.new(0) }) }
-    Outlet { flow: .None, form: form.clone(), guess: opt.first_guess(), homes: std.sync.Mutex.new<Map<str, u64>>(Map.new()), lanes: move made, each: each, cuts: std.sync.Atomic.new(0u64), units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), tools: std.sync.Mutex.new<Vec<pqwrite.Scratch>>([]), room: room, free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false), whole: std.sync.Atomic.new(false), in_order: false, line_up: std.sync.Mutex.new<LineUp>(LineUp {}) }
+    let dict_limit: u64 = if held == std.u64.MAX { std.u64.MAX } else { std.num.max(std.u64.saturating_mul(held, 2), 16_777_216) }
+    Outlet { flow: .None, form: form.clone(), guess: opt.first_guess(), homes: std.sync.Mutex.new<Map<str, u64>>(Map.new()), lanes: move made, each: each, cuts: std.sync.Atomic.new(0u64), units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), tools: std.sync.Mutex.new<Vec<pqwrite.Scratch>>([]), room: room, free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false), whole: std.sync.Atomic.new(false), in_order: false, line_up: std.sync.Mutex.new<LineUp>(LineUp {}), dict_budget: pqwrite.DictBudget.new(dict_limit) }
 }
 
 /// Has row groups say where their rows are from, for [[pqwrite.File.append_group]], and rests join those that they belong beside.
@@ -232,10 +235,10 @@ pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet, tight: bool, from
     let by_mem: bool = std.u64.saturating_sub(w.gathered(p), kept_bytes) > std.num.max(most, w.floor * 2)
     if w.error is .Some(_) || w.fed == 0 || (!by_rows && !by_mem) { return }
     if exact && w.in_run {
-        w.leave_into_line(cx, o, from, by_mem, true)
+        leave_into_line(mut w, cx, o, from, by_mem, true)
         return
     }
-    w.hand_all(cx, o, short, from, exact && !by_mem)
+    hand_all_rows(mut w, cx, o, short, from, exact && !by_mem)
 }
 
 /// Sends what workers still have at the end: with partitions all of it, else what makes a row group worth reading. The rest is the
@@ -305,8 +308,13 @@ priv fn restore_worker_tail(mut w: Worker, kept: [bool], move tail_cols: Vec<Col
     w.fed = rem
 }
 
+/// Sends all that the worker gathered.
+pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = false, keep_from: u64 = 0) {
+    hand_all_rows(mut w, cx, o, tight, keep_from, false)
+}
+
 /// Sends all that the worker gathered, or with `keep_tail` only exact full row groups while keeping the trailing remainder.
-pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = false, keep_from: u64 = 0, keep_tail: bool = false) {
+priv fn hand_all_rows(mut w: Worker, cx: Context, o: Outlet, tight: bool, keep_from: u64, keep_tail: bool) {
     let p: view Prog = cx.progs[w.branch]
     if w.error is .Some(_) || w.fed == 0 { return }
     if o.shut.load(.Acquire) { return w.stop(.Disk { what: "the rows can't be written" }) }
@@ -400,9 +408,9 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
             let made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try {
                 let out: Vec<pqwrite.Chunk> = []
                 for c in o.lead..r.cols.len() {
-                    if w.put_kept(cx, p, o.schema, c - o.lead, c, r.cols[c], order, (from, to), o.opt, mut sc, mut out)? { continue }
+                    if w.put_kept(cx, p, o.schema, c - o.lead, c, r.cols[c], order, (from, to), o.opt, mut sc, mut out, .Some(o.dict_budget))? { continue }
                     let t: Option<view parquet.StrTable> = table_of(w.own, cx.dicts, names[c])
-                    put_column(o.schema, c - o.lead, r.cols[c], t ?? none, order, (from, to), o.opt, mut sc, mut out)?
+                    put_column(o.schema, c - o.lead, r.cols[c], t ?? none, order, (from, to), o.opt, mut sc, mut out, .Some(o.dict_budget))?
                 }
                 out
             }
@@ -420,29 +428,29 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
 
 /// Encodes column `c` of `s`, a chunk for each single value of it: that of `x` in the rows `at.0..at.1` of `order`,
 /// or in those rows when that is empty.
-pub fn put_column(s: pqwrite.Schema, c: u64, x: Col, words: parquet.StrTable, order: Vec<u32>, at: (u64, u64), opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>) fails { pqwrite.WriteError } {
+pub fn put_column(s: pqwrite.Schema, c: u64, x: Col, words: parquet.StrTable, order: Vec<u32>, at: (u64, u64), opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>, budget: Option<view pqwrite.DictBudget> = .None) fails { pqwrite.WriteError } {
     if s.is_split(c) {
         let sp: pqwrite.Splitter = s.splitter(c)
         for i in at.0..at.1 {
             let r: u64 = row_at(order, i)
             sp.add(s, c, if x.has(r) { .Some(words.at(x.vals[r].to_u64())) } else { .None })?
         }
-        for k in 0..sp.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sp.entries[k], sp.words[k], opt, mut sc)?) }
+        for k in 0..sp.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sp.entries[k], sp.words[k], opt, mut sc, budget)?) }
         return
     }
-    if s.fields[c].nested.len() == 0 || s.fields[c].typ.is_rich() { return out.push(pqwrite.encode_chunk(s.leaves[out.len()], entries_of_rows(x, order, at), words, opt, mut sc)?) }
-    let sh: pqwrite.Shredder = pqwrite.Shredder.new(s.fields[c])
-    let drawn: Vec<u64> = pqwrite.drawn_rows(at.1 - at.0)
+    if s.fields[c].nested.len() == 0 || s.fields[c].typ.is_rich() { return out.push(pqwrite.encode_chunk(s.leaves[out.len()], entries_of_rows(x, order, at), words, opt, mut sc, budget)?) }
+    let sh: pqwrite.Shredder = pqwrite.Shredder.new(s.fields[c], opt)
+    let drawn: Vec<u64> = pqwrite.drawn_rows(at.1 - at.0, opt.max_text_dict_values())
     if drawn.len() > 0 {
-        let (some, next): (pqwrite.Shredder, pqwrite.Shredder) = (pqwrite.Shredder.new(s.fields[c]), pqwrite.Shredder.new(s.fields[c]))
+        let (some, next): (pqwrite.Shredder, pqwrite.Shredder) = (pqwrite.Shredder.new(s.fields[c], opt), pqwrite.Shredder.new(s.fields[c], opt))
         for i in drawn {
             shred_row(mut some, x, words, row_at(order, at.0 + i))?
             shred_row(mut next, x, words, row_at(order, std.num.min(at.0 + i + 1, at.1 - 1)))?
         }
-        sh.foresee(some, next, at.1 - at.0)
+        sh.foresee(some, next, at.1 - at.0, drawn.len())
     }
     for i in at.0..at.1 { shred_row(mut sh, x, words, row_at(order, i))? }
-    for k in 0..sh.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sh.entries[k], sh.words[k], opt, mut sc)?) }
+    for k in 0..sh.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sh.entries[k], sh.words[k], opt, mut sc, budget)?) }
 }
 
 @inline
@@ -689,7 +697,7 @@ priv fn encode_sorted(cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, at:
         for c in 0..cols.len() {
             let x: view Col = r.cols[cols[c]]
             let words: view parquet.StrTable = if x.typ.is_bytes() { cx.dicts[x.dict] } else { none }
-            put_column(o.schema, c, x, words, order, some, o.opt, mut sc, mut chunks)?
+            put_column(o.schema, c, x, words, order, some, o.opt, mut sc, mut chunks, .Some(o.dict_budget))?
         }
         if q.fits(chunks, o.opt, o.guess) { out.push(Packed { rows: some.1 - some.0, chunks: move chunks }) }
     }

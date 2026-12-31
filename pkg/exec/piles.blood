@@ -17,6 +17,9 @@ pub struct Pile {
     priv nests: Vec<PiledNest> = [],
     /// What it took when it was put back last.
     priv bytes: u64 = 0,
+    /// Dictionary limits for interning nested text parts on this pile.
+    priv max_values: u64 = pqwrite.DICT_VALUES,
+    priv max_bytes: u64 = 1_048_576,
 }
 
 /// The piles that nobody is adding to.
@@ -35,8 +38,8 @@ pub struct Piles {
     priv late: Vec<scan.Write> = [],
 }
 
-pub fn Pile.new(part: Vec<tabular.Datum>, types: Vec<Type>) -> Pile {
-    Pile { part: part.clone(), cols: [Col.new(t, 0) for t in types], words: [parquet.StrTable.new() for _ in types] }
+pub fn Pile.new(part: Vec<tabular.Datum>, types: Vec<Type>, max_values: u64 = pqwrite.DICT_VALUES, max_bytes: u64 = 1_048_576) -> Pile {
+    Pile { part: part.clone(), cols: [Col.new(t, 0) for t in types], words: [parquet.StrTable.new() for _ in types], max_values: max_values, max_bytes: max_bytes }
 }
 
 /// Rows from which on a pile's columns are so large that the system only hands out their pages once they are written to.
@@ -79,7 +82,7 @@ pub fn Pile.add(mut p: Pile, c: u64, x: Col, words: Option<view parquet.StrTable
 pub fn Pile.encode(p: Pile, o: Outlet, at: (u64, u64), mut sc: pqwrite.Scratch) -> Vec<pqwrite.Chunk> fails { pqwrite.WriteError } {
     let out: Vec<pqwrite.Chunk> = []
     let lead: u64 = o.piled_lead()
-    for c in lead..p.cols.len() { if !p.put_nest(o.schema, c - lead, c, at, o.opt, mut sc, mut out)? { put_column(o.schema, c - lead, p.cols[c], p.words[c], [], at, o.opt, mut sc, mut out)? } }
+    for c in lead..p.cols.len() { if !p.put_nest(o.schema, c - lead, c, at, o.opt, mut sc, mut out, .Some(o.dict_budget))? { put_column(o.schema, c - lead, p.cols[c], p.words[c], [], at, o.opt, mut sc, mut out, .Some(o.dict_budget))? } }
     out
 }
 
@@ -115,7 +118,7 @@ pub fn Outlet.take_pile(o: Outlet, part: Vec<tabular.Datum>, types: Vec<Type>) -
         if p is .Some(x) { s.bytes -= x.bytes }
         (at, move p)
     })
-    (at, match move found { .Some(p) => move p, .None => Pile.new(part, types) })
+    (at, match move found { .Some(p) => move p, .None => Pile.new(part, types, o.opt.max_text_dict_values(), o.opt.dict_bytes) })
 }
 
 /// Puts a pile back. If all take more than `room` together, returns the largest, to be encoded, or if that is small and `may_wait`
@@ -248,7 +251,7 @@ priv fn Outlet.send_joined(o: Outlet, cx: Context, all: Piles, i: u64) needs { s
         return
     }
     let types: Vec<Type> = if ps.len() > 0 { [c.typ for c in ps[0].cols] } else { all.types.clone() }
-    let out: Pile = Pile.new(all.parts[i], types)
+    let out: Pile = Pile.new(all.parts[i], types, o.opt.max_text_dict_values(), o.opt.dict_bytes)
     for a in all.aside[i] {
         let x: Pile = read_aside(cx.disk, all.files[a.file], a, all.parts[i], types)?
         if !o.append_joined(mut out, x) { return }
@@ -270,7 +273,7 @@ priv fn Outlet.append_joined(o: Outlet, mut out: Pile, x: Pile) -> bool {
     while from < x.n {
         if out.n >= o.opt.group_rows || (out.n > 0 && out.size() >= o.joined_room()) {
             let types: Vec<Type> = [c.typ for c in out.cols]
-            let full: Pile = std.mem.replace<Pile>(mut out, Pile.new(out.part, types))
+            let full: Pile = std.mem.replace<Pile>(mut out, Pile.new(out.part, types, o.opt.max_text_dict_values(), o.opt.dict_bytes))
             if !o.send_pile(full) { return false }
         }
         let take: u64 = std.num.min(x.n - from, o.opt.group_rows - out.n)
@@ -284,7 +287,7 @@ priv fn Outlet.append_joined(o: Outlet, mut out: Pile, x: Pile) -> bool {
 priv fn Outlet.make_way(o: Outlet, mut p: Pile, n: u64) -> bool {
     if p.n == 0 || p.n + n <= o.opt.group_rows && p.size() < o.joined_room() { return true }
     let types: Vec<Type> = [c.typ for c in p.cols]
-    let full: Pile = std.mem.replace<Pile>(mut p, Pile.new(p.part, types))
+    let full: Pile = std.mem.replace<Pile>(mut p, Pile.new(p.part, types, o.opt.max_text_dict_values(), o.opt.dict_bytes))
     o.send_pile(full)
 }
 
@@ -312,7 +315,7 @@ pub fn Pile.add_part(mut p: Pile, x: Pile, from: u64, to: u64) {
 /// Splits `p` at row `at`, keeping `0..at` in `p` and returning `at..p.n`.
 pub fn Pile.split_at(mut p: Pile, at: u64) -> Pile requires at < p.n {
     let types: Vec<Type> = [c.typ for c in p.cols]
-    let tail: Pile = Pile.new(p.part, types)
+    let tail: Pile = Pile.new(p.part, types, p.max_values, p.max_bytes)
     tail.add_part(p, at, p.n)
     tail.bytes = tail.size()
     for c in mut p.cols { c.truncate(at) }
