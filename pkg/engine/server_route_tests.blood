@@ -112,13 +112,29 @@ test "Lake.route table of 65+ statements in both modes" {
             RouteCase { sql: "SELECT * FROM prod.sales.orders WHERE id = ? AND region = ?", part: "prod:SELECT * FROM sales.orders WHERE id = ? AND region = ?", whole: "prod:SELECT * FROM sales.orders WHERE id = ? AND region = ?" },
             RouteCase { sql: "SELECT * FROM prod.sales.orders WHERE id = $$1 AND region = $$2", part: "prod:SELECT * FROM sales.orders WHERE id = $$1 AND region = $$2", whole: "prod:SELECT * FROM sales.orders WHERE id = $$1 AND region = $$2" },
             RouteCase { sql: "SELECT * FROM prod/*keep*/.sales.orders", part: "prod:SELECT * FROM /*keep*/sales.orders", whole: "prod:SELECT * FROM /*keep*/sales.orders" },
-            // 26-31: Name conflicts (alias, CTE, column called `prod`) -> Local
+            // 26-37: Name conflicts — ONLY real ambiguity -> Local; non-conflicts (1-part column, trailing/middle field, column alias, quoted & mixed case) -> Remote!
+            RouteCase { sql: "SELECT id, prod FROM prod.t", part: "prod:SELECT id, prod FROM t", whole: "prod:SELECT id, prod FROM t" },
+            RouteCase { sql: "SELECT s.prod FROM prod.t", part: "prod:SELECT s.prod FROM t", whole: "prod:SELECT s.prod FROM t" },
+            RouteCase { sql: "SELECT t.s.prod FROM prod.t", part: "prod:SELECT t.s.prod FROM t", whole: "prod:SELECT t.s.prod FROM t" },
+            RouteCase { sql: "SELECT id AS prod FROM prod.t", part: "prod:SELECT id AS prod FROM t", whole: "prod:SELECT id AS prod FROM t" },
+            RouteCase { sql: "SELECT a.prod.b FROM prod.t", part: "prod:SELECT a.prod.b FROM t", whole: "prod:SELECT a.prod.b FROM t" },
+            RouteCase { sql: "SELECT prod.t.s.prod FROM prod.t", part: "prod:SELECT t.s.prod FROM t", whole: "prod:SELECT t.s.prod FROM t" },
+            RouteCase { sql: "SELECT \"PROD\", s.\"Prod\", t.s.\"prod\", id AS \"PROD\" FROM \"Prod\".t", part: "prod:SELECT \"PROD\", s.\"Prod\", t.s.\"prod\", id AS \"PROD\" FROM t", whole: "prod:SELECT \"PROD\", s.\"Prod\", t.s.\"prod\", id AS \"PROD\" FROM t" },
+            RouteCase { sql: "SELECT id, Prod FROM PROD.t AS x(prod)", part: "prod:SELECT id, Prod FROM t AS x(prod)", whole: "prod:SELECT id, Prod FROM t AS x(prod)" },
+            RouteCase { sql: "WITH c(prod) AS (SELECT id FROM prod.t) SELECT prod FROM c", part: "prod:WITH c(prod) AS (SELECT id FROM t) SELECT prod FROM c", whole: "prod:WITH c(prod) AS (SELECT id FROM t) SELECT prod FROM c" },
+            RouteCase { sql: "CREATE TABLE prod.t (prod BIGINT)", part: "prod!:CREATE TABLE t (prod BIGINT)", whole: "prod!:CREATE TABLE t (prod BIGINT)" },
+            RouteCase { sql: "UPDATE prod.t SET prod = 2 WHERE id = 1", part: "prod!:UPDATE t SET prod = 2 WHERE id = 1", whole: "prod!:UPDATE t SET prod = 2 WHERE id = 1" },
+            RouteCase { sql: "SELECT * FROM prod.t AT (VERSION => (SELECT max(id) FROM prod.other))", part: "prod:SELECT * FROM t AT (VERSION => (SELECT max(id) FROM other))", whole: "prod:SELECT * FROM t AT (VERSION => (SELECT max(id) FROM other))" },
+            // Real ambiguities -> Local
             RouteCase { sql: "SELECT prod.id FROM prod.sales.orders AS prod", part: "", whole: "" },
+            RouteCase { sql: "SELECT \"Prod\".id FROM \"PROD\".sales.orders AS \"prod\"", part: "", whole: "" },
             RouteCase { sql: "WITH prod AS (SELECT 1 AS id) SELECT * FROM prod JOIN prod.sales.orders ON prod.id = orders.id", part: "", whole: "" },
-            RouteCase { sql: "SELECT prod FROM prod.sales.orders", part: "", whole: "" },
-            RouteCase { sql: "SELECT id AS prod FROM prod.sales.orders", part: "", whole: "" },
-            RouteCase { sql: "SELECT o.prod FROM prod.sales.orders o", part: "", whole: "" },
+            RouteCase { sql: "WITH \"Prod\" AS (SELECT 1 AS id) SELECT * FROM \"Prod\" JOIN \"PROD\".sales.orders ON \"Prod\".id = orders.id", part: "", whole: "" },
             RouteCase { sql: "SELECT prod.field FROM prod.sales.orders", part: "", whole: "" },
+            RouteCase { sql: "SELECT prod.x FROM prod.t", part: "", whole: "" },
+            RouteCase { sql: "SELECT \"PROD\".x FROM \"Prod\".t", part: "", whole: "" },
+            RouteCase { sql: "SELECT prod.x FROM prod.x", part: "", whole: "" },
+            RouteCase { sql: "SELECT prod.* FROM prod.t", part: "", whole: "" },
             // 32-42: Local session dependencies (files, URLs, macros, types, variables, sequences, session fns)
             RouteCase { sql: "SELECT * FROM read_parquet('a.parquet')", part: "", whole: "prod:SELECT * FROM read_parquet('a.parquet')" },
             RouteCase { sql: "SELECT * FROM prod.t JOIN read_parquet('a.parquet') p ON prod.t.id = p.id", part: "", whole: "prod:SELECT * FROM t JOIN read_parquet('a.parquet') p ON t.id = p.id" },
@@ -148,6 +164,9 @@ test "Lake.route table of 65+ statements in both modes" {
             RouteCase { sql: "SHOW TABLES", part: "", whole: "prod:SHOW TABLES" },
             RouteCase { sql: "SHOW SCHEMAS", part: "", whole: "prod:SHOW SCHEMAS" },
             RouteCase { sql: "DESCRIBE prod.sales.orders", part: "", whole: "prod:DESCRIBE sales.orders" },
+            RouteCase { sql: "SUMMARIZE prod.sales.orders", part: "prod:SUMMARIZE sales.orders", whole: "prod:SUMMARIZE sales.orders" },
+            RouteCase { sql: "SUMMARIZE SELECT id FROM prod.sales.orders", part: "prod:SUMMARIZE SELECT id FROM sales.orders", whole: "prod:SUMMARIZE SELECT id FROM sales.orders" },
+            RouteCase { sql: "SHOW INDEXES FROM prod.sales.orders", part: "prod:SHOW INDEXES FROM sales.orders", whole: "prod:SHOW INDEXES FROM sales.orders" },
             RouteCase { sql: "EXPLAIN SELECT * FROM prod.sales.orders", part: "", whole: "prod:EXPLAIN SELECT * FROM sales.orders" },
             RouteCase { sql: "SELECT * FROM information_schema.tables", part: "", whole: "prod:SELECT * FROM information_schema.tables" },
             // 59-70: Writes (single-server vs cross-source)
@@ -291,4 +310,90 @@ test "map_server_position maps error positions back across deleted and inserted 
         assert rewritten2 == "SELECT id FROM sales.orders WHERE bad_col = 1"
         assert map_server_position(orig2, rewritten2, plan2.edits, 1, 35) == (1, 29)
     }
+}
+
+test "client_error translates prefixed error messages structurally without leaking remote paths" {
+    // 1. 42P01 folder-server missing table (`there is no table at /tmp/.../wh/nosuch`) -> `there is no table prod.nosuch`
+    let e1: Error = client_error(
+        client.Error { kind: .State, status: 404, sqlstate: "42P01", message: "there is no table at /tmp/secret_dir/wh/nosuch" },
+        "prod", "SELECT * FROM prod.nosuch", "SELECT * FROM nosuch", [], [["prod", "nosuch"]], [],
+    )
+    assert e1 is .Catalog { error: .NoTable { name: n1 } } && n1 == ["prod", "nosuch"]
+    assert reason(e1) == "there is no table prod.nosuch"
+    assert !reason(e1).contains("/tmp/")
+
+    // 2. 42P01 with schema (`FROM prod.sales.nosuch`) -> preserves schema, no remote path
+    let e2: Error = client_error(
+        client.Error { kind: .State, status: 404, sqlstate: "42P01", message: "there is no table at /tmp/secret_dir/wh/sales/nosuch" },
+        "prod", "SELECT * FROM prod.sales.nosuch", "SELECT * FROM sales.nosuch", [], [["prod", "sales", "nosuch"]], [],
+    )
+    assert reason(e2) == "there is no table prod.sales.nosuch"
+    assert !reason(e2).contains("/tmp/")
+
+    // 3. 42P01 catalog-server missing table (`there is no table sales.nosuch`) -> `there is no table prod.sales.nosuch`
+    let e3: Error = client_error(
+        client.Error { kind: .State, status: 404, sqlstate: "42P01", message: "there is no table sales.nosuch" },
+        "prod", "SELECT * FROM prod.sales.nosuch", "SELECT * FROM sales.nosuch", [], [["prod", "sales", "nosuch"]], [],
+    )
+    assert reason(e3) == "there is no table prod.sales.nosuch"
+
+    // 4. 42P01 multi-table query (`prod.t AT (VERSION => (SELECT max(id) FROM prod.other))`) -> matches `prod.other`
+    let e4: Error = client_error(
+        client.Error { kind: .State, status: 404, sqlstate: "42P01", message: "there is no table at /tmp/secret_dir/wh/other" },
+        "prod", "", "", [], [["prod", "t"], ["prod", "other"]], [],
+    )
+    assert reason(e4) == "there is no table prod.other"
+    assert !reason(e4).contains("/tmp/")
+
+    // 5. 42P01 missing version (`<url> has no snapshot 99`) -> strips remote URL path
+    let e5: Error = client_error(
+        client.Error { kind: .State, status: 404, sqlstate: "42P01", message: "/tmp/secret_dir/wh/t has no snapshot 99" },
+        "prod", "", "", [], [["prod", "t"]], [],
+    )
+    assert reason(e5) == "prod.t has no snapshot 99"
+    assert !reason(e5).contains("/tmp/")
+
+    // 6. 3F000 missing schema -> preserves written schema name
+    let e6: Error = client_error(
+        client.Error { kind: .State, status: 404, sqlstate: "3F000", message: "there is no schema missing_s" },
+        "prod", "", "", [], [], [["prod", "missing_s"]],
+    )
+    assert e6 is .Catalog { error: .NoSpace { name: n6 } } && n6 == ["prod", "missing_s"]
+    assert reason(e6) == "there is no schema prod.missing_s"
+
+    // 7. 42P07 table exists -> strips remote path
+    let e7: Error = client_error(
+        client.Error { kind: .State, status: 409, sqlstate: "42P07", message: "/tmp/secret_dir/wh/sales/orders exists already" },
+        "prod", "", "", [], [["prod", "sales", "orders"]], [],
+    )
+    assert e7 is .Ledger { error: .Exists { name: n7 } } && n7 == ["prod", "sales", "orders"]
+    assert reason(e7) == "prod.sales.orders exists already"
+    assert !reason(e7).contains("/tmp/")
+
+    // 8. 40001 conflict -> names the written table when unique
+    let e8: Error = client_error(
+        client.Error { kind: .State, status: 409, sqlstate: "40001", message: "another writer changed w_test at the same time" },
+        "prod", "", "", [], [["prod", "w_test"]], [],
+    )
+    assert e8 is .Ledger { error: .Conflict { name: n8, .. } } && n8 == ["prod", "w_test"]
+
+    // 9. 08007 lost commit -> LedgerError.Unsure
+    let e9: Error = commit_client_error(
+        client.Error { kind: .Io, sqlstate: "08007", message: "outcome unknown: connection closed" },
+        "prod",
+    )
+    assert e9 is .Ledger { error: .Unsure { name: n9 } } && n9 == ["prod"]
+
+    // 10. 22003 overflow and 0A000 unsupported -> no double prefix
+    let e10: Error = client_error(
+        client.Error { kind: .Data, status: 400, sqlstate: "22003", message: "out of range: 99999999999999999999" },
+        "prod", "",
+    )
+    assert reason(e10) == "out of range: 99999999999999999999"
+
+    let e11: Error = client_error(
+        client.Error { kind: .Unsupported, status: 501, sqlstate: "0A000", message: "not supported yet: foo" },
+        "prod", "",
+    )
+    assert reason(e11) == "not supported yet: foo"
 }

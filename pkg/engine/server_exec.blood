@@ -354,8 +354,10 @@ priv fn run_remote_statement(
         fail said("internal error: missing server mount index")
     }
     check_remote_access(lake, s, plan, writes)?
+    let known_tables: Vec<Vec<str>> = plan_tables(plan)
+    let known_schemas: Vec<Vec<str>> = plan.write_schemas.clone()
     let param_bytes: Vec<u8> = encode_parameters(values)?
-    let qid: str = client.new_query_id() catch { e => fail client_error(e, server.name, j.text, sent_sql, plan.edits) }
+    let qid: str = client.new_query_id() catch { e => fail client_error(e, server.name, j.text, sent_sql, plan.edits, known_tables, known_schemas) }
 
     pool.heed()
     defer pool.unheed()
@@ -379,7 +381,7 @@ priv fn run_remote_statement(
         .Err(ce) => {
             restore_server_lease(move lease, move ls)
             if lake.in_turn() { note_remote_tx_error(mut lake, server.name, tx_id, sent_sql, ce) }
-            fail stopped_or(client_error(ce, server.name, j.text, sent_sql, plan.edits), pool)
+            fail stopped_or(client_error(ce, server.name, j.text, sent_sql, plan.edits, known_tables, known_schemas), pool)
         }
     }
 
@@ -395,7 +397,7 @@ priv fn run_remote_statement(
             ls.conn.finish(move q)
             restore_server_lease(move lease, move ls)
             if lake.in_turn() { note_remote_tx_error(mut lake, server.name, tx_id, sent_sql, ce) }
-            fail stopped_or(client_error(ce, server.name, j.text, sent_sql, plan.edits), pool)
+            fail stopped_or(client_error(ce, server.name, j.text, sent_sql, plan.edits, known_tables, known_schemas), pool)
         }
     }
 
@@ -452,7 +454,7 @@ priv fn run_remote_statement(
             .Ok(.None) => break
             .Err(ce) => {
                 client_err = .Some(ce.clone())
-                failed = .Some(client_error(ce, server.name, j.text, sent_sql, plan.edits))
+                failed = .Some(client_error(ce, server.name, j.text, sent_sql, plan.edits, known_tables, known_schemas))
                 break
             }
         }
@@ -542,7 +544,7 @@ priv fn run_remote_statement(
     }
 }
 
-/// Strips leading `EXPLAIN [ANALYZE] [(FORMAT JSON)]` tokens from `text` to obtain the inner SQL.
+/// Strips leading `EXPLAIN [ANALYZE] [(FORMAT JSON)]` tokens (in any order) from `text` to obtain the inner SQL.
 priv fn strip_explain_prefix(text: str) -> str {
     let toks: Vec<sql.Span> = non_comment_spans(text)
     let i: u64 = 0
@@ -551,17 +553,22 @@ priv fn strip_explain_prefix(text: str) -> str {
     } else {
         return text.clone()
     }
-    if i < toks.len() && text[toks[i].from..toks[i].to] == "(" {
-        let depth: u64 = 1
-        i += 1
-        while i < toks.len() && depth > 0 {
-            let s: str = text[toks[i].from..toks[i].to].clone()
-            if s == "(" { depth += 1 } else if s == ")" { depth -= 1 }
+    while i < toks.len() {
+        if text[toks[i].from..toks[i].to] == "(" {
+            let depth: u64 = 1
             i += 1
+            while i < toks.len() && depth > 0 {
+                let s: str = text[toks[i].from..toks[i].to].clone()
+                if s == "(" { depth += 1 } else if s == ")" { depth -= 1 }
+                i += 1
+            }
+            continue
         }
-    }
-    if i < toks.len() && sql.span_name(text, toks[i]) is .Some(w) && (std.text.eq_ignore_ascii_case(w, "analyze") || std.text.eq_ignore_ascii_case(w, "analyse")) {
-        i += 1
+        if sql.span_name(text, toks[i]) is .Some(w) && (std.text.eq_ignore_ascii_case(w, "analyze") || std.text.eq_ignore_ascii_case(w, "analyse")) {
+            i += 1
+            continue
+        }
+        break
     }
     if i < toks.len() { text[toks[i].from..text.len()].clone() } else { "" }
 }

@@ -278,6 +278,8 @@ def test_types_and_queries(tmp):
         CREATE SCHEMA a.b;
         CREATE TABLE a.b.deep (k BIGINT, v VARCHAR);
         INSERT INTO a.b.deep VALUES (7, 'deep_val');
+        CREATE TABLE named_prod (id BIGINT, prod VARCHAR, s STRUCT(prod VARCHAR));
+        INSERT INTO named_prod VALUES (1, 'col_prod', {'prod': 'field_prod'});
     """
     r = run_cli_stdin(seed, ["--folder", wh])
     check("seed main warehouse", r.returncode == 0, r.stderr)
@@ -337,7 +339,73 @@ def test_types_and_queries(tmp):
     check("USE prod.sales; SHOW TABLES lists orders", r_use_show.returncode == 0 and "orders" in r_use_show.stdout, (r_use_show.stdout, r_use_show.stderr))
 
     r_miss = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); DESCRIBE prod.sales.does_not_exist;")
-    check("DESCRIBE missing table fails with missing table error", r_miss.returncode != 0 and ("no table" in r_miss.stderr.lower() or "does_not_exist" in r_miss.stderr.lower()), r_miss.stderr)
+    check(
+        "DESCRIBE missing table fails with clean prod.sales.does_not_exist (no remote path)",
+        r_miss.returncode != 0 and "there is no table prod.sales.does_not_exist" in r_miss.stderr and wh not in r_miss.stderr and "at /" not in r_miss.stderr,
+        r_miss.stderr,
+    )
+
+    # Item 1: columns, struct fields, aliases named like the attachment (`prod`) go remote cleanly
+    r_np1 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT id, prod FROM prod.named_prod;")
+    check("SELECT id, prod FROM prod.named_prod routes remote", r_np1.returncode == 0 and "1,col_prod" in r_np1.stdout, (r_np1.stdout, r_np1.stderr))
+
+    r_np2 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT s.prod FROM prod.named_prod;")
+    check("SELECT s.prod FROM prod.named_prod routes remote", r_np2.returncode == 0 and "field_prod" in r_np2.stdout, (r_np2.stdout, r_np2.stderr))
+
+    r_np3 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT named_prod.s.prod FROM prod.named_prod;")
+    check("SELECT named_prod.s.prod FROM prod.named_prod routes remote", r_np3.returncode == 0 and "field_prod" in r_np3.stdout, (r_np3.stdout, r_np3.stderr))
+
+    r_np4 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT id AS prod FROM prod.named_prod;")
+    check("SELECT id AS prod FROM prod.named_prod routes remote", r_np4.returncode == 0 and "prod\n1" in r_np4.stdout, (r_np4.stdout, r_np4.stderr))
+
+    r_np5 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT \"prod\", s.\"Prod\", named_prod.s.\"prod\", id AS \"PROD\" FROM \"Prod\".named_prod;")
+    check("quoted & mixed-case prod columns/fields/aliases route remote", r_np5.returncode == 0 and "col_prod,field_prod,field_prod,1" in r_np5.stdout, (r_np5.stdout, r_np5.stderr))
+
+    # Item 2: SUMMARIZE and SHOW INDEXES go over whole in whole:false mode
+    r_sum1 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SUMMARIZE prod.sales.orders;")
+    check("SUMMARIZE prod.sales.orders goes over whole", r_sum1.returncode == 0 and "oid" in r_sum1.stdout and "region" in r_sum1.stdout and "total" in r_sum1.stdout, (r_sum1.stdout, r_sum1.stderr))
+
+    r_sum2 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SUMMARIZE SELECT oid, region FROM prod.sales.orders WHERE oid >= 20;")
+    check("SUMMARIZE SELECT ... goes over whole", r_sum2.returncode == 0 and "oid" in r_sum2.stdout and "region" in r_sum2.stdout, (r_sum2.stdout, r_sum2.stderr))
+
+    r_idx = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SHOW INDEXES FROM prod.sales.orders;")
+    check("SHOW INDEXES FROM prod.sales.orders goes over whole", r_idx.returncode == 0 and "index_name" in r_idx.stdout, (r_idx.stdout, r_idx.stderr))
+
+    # Item 3: missing-table, missing-version, and already-exists errors use structural names without remote paths
+    r_m1 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT * FROM prod.nosuch;")
+    check(
+        "FROM prod.nosuch reports 'there is no table prod.nosuch' without remote path",
+        r_m1.returncode != 0 and "there is no table prod.nosuch" in r_m1.stderr and wh not in r_m1.stderr and "prod.at " not in r_m1.stderr,
+        r_m1.stderr,
+    )
+
+    r_m2 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT * FROM prod.sales.nosuch;")
+    check(
+        "FROM prod.sales.nosuch preserves schema without remote path",
+        r_m2.returncode != 0 and "there is no table prod.sales.nosuch" in r_m2.stderr and wh not in r_m2.stderr,
+        r_m2.stderr,
+    )
+
+    r_m3 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT * FROM prod.items AT (VERSION => (SELECT max(id) FROM prod.other));")
+    check(
+        "AT (VERSION => (SELECT ... FROM prod.other)) reports 'there is no table prod.other' without remote path",
+        r_m3.returncode != 0 and "there is no table prod.other" in r_m3.stderr and wh not in r_m3.stderr and "prod.at " not in r_m3.stderr,
+        r_m3.stderr,
+    )
+
+    r_m4 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT * FROM prod.items AT (VERSION => 999999999);")
+    check(
+        "missing snapshot version hides remote path",
+        r_m4.returncode != 0 and "prod.items has no" in r_m4.stderr and wh not in r_m4.stderr,
+        r_m4.stderr,
+    )
+
+    r_m5 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); CREATE TABLE prod.sales.orders (oid BIGINT);")
+    check(
+        "CREATE TABLE on existing remote table hides remote path",
+        r_m5.returncode != 0 and "prod.sales.orders exists already" in r_m5.stderr and wh not in r_m5.stderr,
+        r_m5.stderr,
+    )
 
     # Unreachable server must not break information_schema.tables for other catalogs
     local_wh = os.path.join(tmp, "wh_local")
@@ -796,16 +864,16 @@ def test_cancellation(tmp):
 
 
 def test_chained_servers_with_access(tmp):
-    print("== 6. Chained server (A attaches B) with access rules on both", flush=True)
+    print("== 6. Chained server (A attaches B) with access rules on A (full rights on B)", flush=True)
     wh_b = os.path.join(tmp, "wh_chain_b")
     os.makedirs(wh_b)
-    run_cli_stdin("""
+    other_secret = "other_secret_val_99"
+    run_cli_stdin(f"""
         CREATE TABLE public_t (id BIGINT, msg VARCHAR);
         INSERT INTO public_t VALUES (1, 'hello_chain');
         CREATE TABLE other_t (id BIGINT, msg VARCHAR);
-        INSERT INTO other_t VALUES (2, 'other_chain');
-        CREATE TABLE secret_t (id BIGINT, msg VARCHAR);
-        INSERT INTO secret_t VALUES (3, 'top_secret');
+        INSERT INTO other_t VALUES (2, '{other_secret}');
+        CREATE VIEW v_other AS SELECT id, msg FROM other_t;
     """, ["--folder", wh_b])
 
     svc_key = CANARY_TOKENS[2]
@@ -813,20 +881,17 @@ def test_chained_servers_with_access(tmp):
     bob_key = CANARY_TOKENS[4]
     boss_key = CANARY_TOKENS[5]
 
-    # Server B grants svc_key access to public_t and other_t, NOT secret_t
+    # Server B grants server_a full admin rights and allows writes, so ONLY Server A's access rules protect.
     auth_b = os.path.join(tmp, "auth_b.json")
     with open(auth_b, "w") as f:
         json.dump({
             "api_keys": {
-                svc_key: {"subject": "server_a", "scopes": ["query:execute"]},
+                svc_key: {"subject": "server_a", "admin": True},
             },
-            "access": [
-                {"subject": "server_a", "tables": ["iceberg.main.public_t", "iceberg.main.other_t"], "rights": ["select"]},
-            ],
         }, f)
-    srv_b = start_server(["--no-init", "--folder", wh_b, "--auth-config", auth_b], token=svc_key, name="chain_b")
+    srv_b = start_server(["--no-init", "--folder", wh_b, "--allow-writes", "--auth-config", auth_b], token=svc_key, name="chain_b")
 
-    # Server A attaches Server B as `upstream` in its init.sql and enforces its own access rules
+    # Server A attaches Server B as `upstream` in its init.sql and enforces its own access rules (with --allow-writes).
     init_a = os.path.join(tmp, "init_a.sql")
     with open(init_a, "w") as f:
         f.write(
@@ -845,13 +910,16 @@ def test_chained_servers_with_access(tmp):
                 {"subject": "alice", "tables": ["upstream.main.public_t"], "rights": ["select"]},
             ],
         }, f)
-    srv_a = start_server(["--init", init_a, "--auth-config", auth_a], token=boss_key, name="chain_a")
+    srv_a = start_server(["--init", init_a, "--allow-writes", "--auth-config", auth_a], token=boss_key, name="chain_a")
 
-    # 1. alice reads upstream.public_t via Server A -> 200 (and /v1/schema -> 200)
+    # 1. alice reads upstream.public_t via Server A -> 200 (and /v1/schema, SUMMARIZE -> 200)
     st, data = http_req(srv_a["port"], "POST", "/v1/query", b"SELECT id, msg FROM upstream.public_t", token=alice_key)
     check("chained: alice allowed on upstream.public_t", st == 200 and b"hello_chain" in data, (st, data[:200]))
 
-    # 1b. parameterized query forwarded out-of-band as Arrow IPC through Server A -> Server B
+    st_sum_ok, data_sum_ok = http_req(srv_a["port"], "POST", "/v1/query", b"SUMMARIZE upstream.public_t", token=alice_key)
+    check("chained: alice allowed SUMMARIZE upstream.public_t", st_sum_ok == 200 and b"hello_chain" in data_sum_ok, (st_sum_ok, data_sum_ok[:200]))
+
+    # 1b. parameterized query and EXPLAIN ANALYZE forwarded out-of-band as Arrow IPC through Server A -> Server B
     st_p0, p_bytes = http_req(srv_b["port"], "POST", "/v1/query", b"SELECT 1::BIGINT AS p1", token=svc_key)
     check("build 1-row Arrow IPC parameter stream", st_p0 == 200 and len(p_bytes) > 0, (st_p0, len(p_bytes)))
     q_sql = b"SELECT id, msg FROM upstream.public_t WHERE id = ?"
@@ -861,20 +929,116 @@ def test_chained_servers_with_access(tmp):
     )
     check("chained: parameterized query forwards Arrow params A -> B", st_p == 200 and b"hello_chain" in data_p, (st_p, data_p[:200]))
 
+    # Item 5: EXPLAIN ANALYZE passes bound parameters through to the remote server
+    ea_sql = b"EXPLAIN ANALYZE SELECT id, msg FROM upstream.public_t WHERE id = ?"
+    st_ea, data_ea = http_req(
+        srv_a["port"], "POST", "/v1/query", ea_sql + p_bytes, token=alice_key,
+        headers={"Iceblood-Sql-Length": str(len(ea_sql))},
+    )
+    check(
+        "chained: EXPLAIN ANALYZE forwards bound parameter A -> B",
+        st_ea == 200 and b"Remote Query (upstream)" in data_ea,
+        (st_ea, data_ea[:300]),
+    )
+
     st_sc, data_sc = http_req(srv_a["port"], "POST", "/v1/schema", b"SELECT id, msg FROM upstream.public_t", token=alice_key)
     check("chained: POST /v1/schema works through Server A -> Server B", st_sc == 200 and len(data_sc) > 0, (st_sc, data_sc[:200]))
 
-    # 2. alice reads upstream.other_t -> blocked by Server A (even though Server B allows server_a!)
-    st2, data2 = http_req(srv_a["port"], "POST", "/v1/query", b"SELECT * FROM upstream.other_t", token=alice_key)
-    check("chained: alice blocked on upstream.other_t by Server A", st2 in (403, 404), (st2, data2))
-
-    # 3. bob reads upstream.public_t -> blocked by Server A
+    # 2. bob has no rights -> blocked on upstream.public_t
     st3, data3 = http_req(srv_a["port"], "POST", "/v1/query", b"SELECT * FROM upstream.public_t", token=bob_key)
     check("chained: bob blocked on upstream.public_t by Server A", st3 in (403, 404), (st3, data3))
 
-    # 4. boss (admin on Server A) reads upstream.secret_t -> reaches Server B and blocked by Server B!
-    st4, data4 = http_req(srv_a["port"], "POST", "/v1/query", b"SELECT * FROM upstream.secret_t", token=boss_key)
-    check("chained: boss blocked on upstream.secret_t by Server B", st4 in (403, 404), (st4, data4))
+    # 3. Exhaustive access-rule attempts by alice (only SELECT on upstream.main.public_t)
+    # Every attempt must return 403, 404 (or 501 where mixing isn't supported) and never leak other_secret, tokens, or wh_b.
+    attempts = [
+        ("direct select", "SELECT * FROM upstream.other_t", (403, 404)),
+        ("scalar subquery in SELECT", "SELECT (SELECT msg FROM upstream.other_t LIMIT 1) FROM upstream.public_t", (403, 404)),
+        ("WHERE EXISTS", "SELECT * FROM upstream.public_t WHERE EXISTS (SELECT 1 FROM upstream.other_t)", (403, 404)),
+        ("LIMIT subquery", "SELECT * FROM upstream.public_t LIMIT (SELECT max(id) FROM upstream.other_t)", (403, 404)),
+        ("OFFSET subquery", "SELECT * FROM upstream.public_t OFFSET (SELECT count(*) FROM upstream.other_t)", (403, 404)),
+        ("ORDER BY subquery", "SELECT * FROM upstream.public_t ORDER BY (SELECT max(id) FROM upstream.other_t)", (403, 404)),
+        ("FILTER subquery", "SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM upstream.other_t)) FROM upstream.public_t", (403, 404)),
+        ("HAVING subquery", "SELECT id FROM upstream.public_t GROUP BY id HAVING id = (SELECT max(id) FROM upstream.other_t)", (403, 404)),
+        ("QUALIFY subquery", "SELECT id, row_number() OVER () AS rn FROM upstream.public_t QUALIFY rn <= (SELECT max(id) FROM upstream.other_t)", (403, 404)),
+        ("OVER partition subquery", "SELECT count(*) OVER (PARTITION BY (SELECT max(id) FROM upstream.other_t)) FROM upstream.public_t", (403, 404)),
+        ("OVER order subquery", "SELECT count(*) OVER (ORDER BY (SELECT max(id) FROM upstream.other_t)) FROM upstream.public_t", (403, 404)),
+        ("JOIN", "SELECT * FROM upstream.public_t JOIN upstream.other_t ON public_t.id = other_t.id", (403, 404)),
+        ("LATERAL join", "SELECT * FROM upstream.public_t, LATERAL (SELECT msg FROM upstream.other_t WHERE other_t.id = public_t.id) l", (403, 404)),
+        ("ASOF join", "SELECT * FROM upstream.public_t ASOF JOIN upstream.other_t ON public_t.id >= other_t.id", (403, 404)),
+        ("POSITIONAL join", "SELECT * FROM upstream.public_t POSITIONAL JOIN upstream.other_t", (403, 404)),
+        ("CTE with table's own name", "WITH other_t AS (SELECT * FROM upstream.other_t) SELECT * FROM other_t", (403, 404)),
+        ("CTE shadowing + qualified read", "WITH other_t AS (SELECT 1 AS id) SELECT * FROM upstream.other_t", (403, 404)),
+        ("UNION", "SELECT id, msg FROM upstream.public_t UNION ALL SELECT id, msg FROM upstream.other_t", (403, 404)),
+        ("lambda body", "SELECT list_transform([1], lambda x: x + (SELECT max(id) FROM upstream.other_t)) FROM upstream.public_t", (403, 404)),
+        ("PIVOT", "PIVOT upstream.other_t ON msg USING count(*)", (403, 404)),
+        ("UNPIVOT", "UNPIVOT upstream.other_t ON msg", (403, 404)),
+        ("TABLE", "TABLE upstream.other_t", (403, 404)),
+        ("VALUES subquery", "VALUES ((SELECT msg FROM upstream.other_t LIMIT 1))", (403, 404)),
+        ("quoted upper-case 3-part", 'SELECT * FROM "UPSTREAM"."MAIN"."OTHER_T"', (403, 404)),
+        ("quoted upper-case 2-part", 'SELECT * FROM "UPSTREAM"."OTHER_T"', (403, 404)),
+        ("comments inside dotted path", "SELECT * FROM upstream/*c*/./*c*/other_t", (403, 404)),
+        ("line comment inside dotted path", "SELECT * FROM upstream--c\n.main/*c*/.other_t", (403, 404)),
+        ("AT VERSION subquery", "SELECT * FROM upstream.public_t AT (VERSION => (SELECT max(id) FROM upstream.other_t))", (403, 404)),
+        ("EXPLAIN", "EXPLAIN SELECT * FROM upstream.other_t", (403, 404)),
+        ("EXPLAIN ANALYZE", "EXPLAIN ANALYZE SELECT * FROM upstream.other_t", (403, 404)),
+        ("DESCRIBE table", "DESCRIBE upstream.other_t", (403, 404)),
+        ("DESCRIBE query", "DESCRIBE SELECT * FROM upstream.other_t", (403, 404)),
+        ("SUMMARIZE table", "SUMMARIZE upstream.other_t", (403, 404)),
+        ("SUMMARIZE query", "SUMMARIZE SELECT * FROM upstream.other_t", (403, 404)),
+        ("query()", "SELECT * FROM query('SELECT * FROM upstream.other_t')", (403, 404, 501)),
+        ("query_table()", "SELECT * FROM query_table('upstream.other_t')", (403, 404, 501)),
+        ("iceberg_metadata()", "SELECT * FROM iceberg_metadata('upstream.other_t')", (403, 404, 501)),
+        ("upstream.information_schema.tables", "SELECT * FROM upstream.information_schema.tables", (403, 404)),
+        ("view on B over other_t", "SELECT * FROM upstream.v_other", (403, 404)),
+        ("INSERT public_t", "INSERT INTO upstream.public_t VALUES (9, 'bad')", (403, 404)),
+        ("INSERT other_t", "INSERT INTO upstream.other_t VALUES (9, 'bad')", (403, 404)),
+        ("UPDATE public_t", "UPDATE upstream.public_t SET msg = 'bad'", (403, 404)),
+        ("UPDATE other_t", "UPDATE upstream.other_t SET msg = 'bad'", (403, 404)),
+        ("DELETE public_t", "DELETE FROM upstream.public_t", (403, 404)),
+        ("DELETE other_t", "DELETE FROM upstream.other_t", (403, 404)),
+        ("MERGE public_t", "MERGE INTO upstream.public_t t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE", (403, 404)),
+        ("MERGE other_t", "MERGE INTO upstream.other_t t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE", (403, 404)),
+        ("TRUNCATE public_t", "TRUNCATE TABLE upstream.public_t", (403, 404)),
+        ("TRUNCATE other_t", "TRUNCATE TABLE upstream.other_t", (403, 404)),
+        ("ALTER public_t", "ALTER TABLE upstream.public_t ADD COLUMN extra BIGINT", (403, 404)),
+        ("ALTER other_t", "ALTER TABLE upstream.other_t ADD COLUMN extra BIGINT", (403, 404)),
+        ("DROP public_t", "DROP TABLE upstream.public_t", (403, 404)),
+        ("DROP other_t", "DROP TABLE upstream.other_t", (403, 404)),
+        ("CTAS remote", "CREATE TABLE upstream.stolen AS SELECT * FROM upstream.other_t", (403, 404)),
+        ("CTAS public_t", "CREATE TABLE upstream.stolen AS SELECT * FROM upstream.public_t", (403, 404)),
+        ("COPY query TO", f"COPY (SELECT * FROM upstream.other_t) TO '{os.path.join(tmp, 'leak.parquet')}'", (403, 404, 501)),
+        ("COPY table TO", f"COPY upstream.other_t TO '{os.path.join(tmp, 'leak2.parquet')}'", (403, 404, 501)),
+    ]
+    for label, stmt, allowed_codes in attempts:
+        st_a, body_a = http_req(srv_a["port"], "POST", "/v1/query", stmt.encode(), token=alice_key)
+        text_a = body_a.decode(errors="replace")
+        ok = (
+            st_a in allowed_codes
+            and other_secret not in text_a
+            and svc_key not in text_a
+            and alice_key not in text_a
+            and wh_b not in text_a
+        )
+        check(f"access attempt blocked [{label}]", ok, (st_a, text_a[:300]))
+
+    # 4. SHOW TABLES FROM upstream.main and SHOW ALL TABLES list public_t only
+    st_sh1, body_sh1 = http_req(srv_a["port"], "POST", "/v1/query", b"SHOW TABLES FROM upstream.main", token=alice_key)
+    check(
+        "chained: SHOW TABLES FROM upstream.main lists public_t only",
+        st_sh1 == 200 and b"public_t" in body_sh1 and b"other_t" not in body_sh1 and b"v_other" not in body_sh1,
+        (st_sh1, body_sh1[:300]),
+    )
+
+    st_sh2, body_sh2 = http_req(srv_a["port"], "POST", "/v1/query", b"SHOW ALL TABLES", token=alice_key)
+    check(
+        "chained: SHOW ALL TABLES lists public_t only",
+        st_sh2 == 200 and b"public_t" in body_sh2 and b"other_t" not in body_sh2 and b"v_other" not in body_sh2,
+        (st_sh2, body_sh2[:300]),
+    )
+
+    # Verify boss (admin on A) can still read other_t, proving B truly has full rights and only A restricted alice
+    st_boss, body_boss = http_req(srv_a["port"], "POST", "/v1/query", b"SELECT msg FROM upstream.other_t", token=boss_key)
+    check("chained: boss (admin on A) reads upstream.other_t", st_boss == 200 and other_secret.encode() in body_boss, (st_boss, body_boss[:200]))
 
     stop_server(srv_a)
     stop_server(srv_b)
