@@ -1,7 +1,7 @@
 # Distributed execution: design
 
-Status: proposal, revision 4. Only the control-plane state (`pkg/cluster`, M0) is implemented. Tracking issue:
-febinct/iceblood#9.
+Status: revision 5. Layer 1 (scattered aggregates over attached servers) is implemented on febinct/iceblood `cluster/m0`;
+the control-plane state (`pkg/cluster`) too. Tracking issue: febinct/iceblood#9.
 
 iceblood runs a query in one process ([architecture.md](architecture.md#current-limitations): "There is no distributed
 execution or shuffle"). This document describes how one query spreads over a coordinator and N nodes on different machines,
@@ -23,6 +23,90 @@ References (commits pinned):
 | DuckDB | serialization specs (`src/include/duckdb/storage/serialization/*.json`) | A spec beside the code, generated codecs, numbered properties with defaults, versioned compatibility |
 | Iceberg on Spark | `SparkDistributedDataScan` | Manifest planning on executors for large tables |
 | iceblood | `114b4984` | Everything below the cut |
+
+## Revision 5: upstream first, in layers
+
+Upstream ([#1927](https://github.com/nicosuave/iceblood/issues/1927)) builds its own distributed execution and takes no
+external one, and since revision 4 it has grown the parts that one needs: attached servers (#1915), plans cut into
+fragments that run on them as SQL (#1926), and rows streamed to them inside a transaction (#1940, #1954). Revision 5 builds
+on those instead of beside them.
+
+### Principles
+
+1. **Upstream first.** A fix or capability that is useful without distribution goes upstream as a small pull request before
+   the fork builds on it, and the fork drops its copy once it is merged.
+2. **Upstream's parts before our own.** Fragments are `plan_sql` text over `Plan.Remote`; results come back through
+   `exec.Source.Remote`; rows go out through `/v1/upload` and `iceblood_upload`. The structural design below (Layer 3) is
+   kept only for what those can't do.
+3. **A thin fork.** Fork-only code is in files of its own (`pkg/cluster`, `pkg/engine/scatter.blood`,
+   `tests/scatter`); its hooks into upstream files are few and listed in [Hooks](#hooks), so a merge knows where it can
+   conflict.
+4. **Merge upstream often, test after each merge**: `tests/scatter/run.py`, `blood test pkg/cluster`,
+   `tests/conformance/verification.py`.
+5. **Test as it runs.** A change to what a query reads is tested in `iceblood serve` with several statements in one session,
+   not only with the CLI's one statement per process: a server's sessions share caches (`iceberg.Listings`), and the first
+   version of upstream #1941 was right in the CLI and wrong in a server.
+6. **Every fix has a test that fails without it.**
+7. **Follow upstream's distributed work.** Where it lands, the fork takes it and retires its own; what carries over are the
+   correctness rules of the reviews below and the tests.
+
+### Layers
+
+| Layer | What | Built from | State |
+|---|---|---|---|
+| 1 | Aggregates of one table scattered over servers by its files | `Plan.Remote`, `plan_sql`, concurrent union branches | built, `tests/scatter/run.py` |
+| 2 | Joins with small sides, `avg`, top-N, more shapes over the same scatter | Layer 1 and `/v1/upload`, `iceblood_upload` | next |
+| 3 | Hash exchanges between nodes, big joins, distributed writes | the structural design of revisions 2–4, below | later, or upstream's |
+
+### Layer 1, as built
+
+`SET scatter_servers = 'n1,n2,n3'`, each attached with `ATTACH '…' AS n1 (TYPE iceblood)` and opening the same tables (one
+`--folder`, or the same catalog under the same name). In `run_statement`, after `read_stats` and parameter substitution, an
+aggregate of `count`, `sum`, `min` and `max` right over a scan of a local Iceberg table (`pkg/engine/scatter.blood`):
+
+- takes the table's data files from `TableStats.files` (only when the list is whole: no `unread`, not `partly`);
+- gives server `k` of `n` the files `i` with `i % n = k`, as a slice: `to_sql` writes the scan as
+  `FROM t AS q AT (VERSION => <statement's snapshot>) WHERE … AND q.filename IN (…)`;
+- makes each server's partial aggregate a `Plan.Remote`, and the final aggregate one over their `UNION ALL`: counts add up,
+  sums too, least and most stay so. Federation runs the branches at once.
+
+Each server applies its files' deletes, and reads only them: a filter on `filename` drops other files before their footers
+are read (upstream #1941). A commit after planning stays unseen, by the pinned snapshot. A name in `scatter_servers` that
+isn't attached is an error. Shapes not handled stay as they are: `avg`, `DISTINCT`, filters of aggregates, grouping sets,
+decimal sums over 18 digits, aggregates not right over a scan.
+
+`tests/scatter/run.py` starts three nodes on one warehouse with a 9-file table with deletes and an update, and checks 12
+shapes three times each against one node, that the scattered ones are on all nodes with each file once and one snapshot,
+that the others aren't scattered, that a later commit stays unseen, and the error for an unattached name: 45 checks.
+
+### Layer 2
+
+In order:
+
+1. **`avg`** as a sum and a count, divided after the final aggregate (upstream's `means_early` does the split).
+2. **Aggregates over a join with a small side** (a dimension table, a filtered build): the small side is read once on the
+   coordinator and uploaded to each server in the server's transaction (`POST /v1/upload/b/0`, `--allow-writes`), and each
+   fragment joins its slice of the big table with `iceblood_upload('b')`, so the join runs on the nodes and only partial
+   groups come back. The join-kind rules of [Joins](#joins) decide which joins may: a build side that outputs its own rows
+   (`Right`, `Full`, `Build*`) can't, and `NOT IN` needs the build's NULLs and one row on every node.
+3. **Top-N** over a scan: each server's `ORDER BY … LIMIT n`, merged on the coordinator.
+4. **Filters and projections above the aggregate**, and the aggregate under a `Project` or `Sort`, which TPC-H's shapes need.
+5. **Splits by size**, not by count, and many more files than servers (StarRocks' rendezvous placement, [Splits](#splits)).
+
+### Hooks
+
+Fork lines in upstream files, for merges: `pkg/engine/plan.blood` (`Statement.scatter`), `pkg/engine/kept.blood` (the
+setting), `pkg/engine/session.blood` (copying the setting, opening endpoints, calling `scattered`), `pkg/engine/to_sql.blood`
+(`SqlWriter.slices` and their emission in `emit_scan`). About 31 lines.
+
+### Upstream dependencies
+
+| Pull request | What Layer 1 and 2 need of it | State |
+|---|---|---|
+| [#1924](https://github.com/nicosuave/iceblood/pull/1924) | reading tables Trino or Spark wrote on SeaweedFS | merged |
+| [#1937](https://github.com/nicosuave/iceblood/pull/1937) | `filename`, `_row_id` through `iceberg_scan` | open |
+| [#1938](https://github.com/nicosuave/iceblood/pull/1938) | the specification's tables as tests | open |
+| [#1941](https://github.com/nicosuave/iceblood/pull/1941) | a server reading only its slice's files | open |
 
 ## Terms
 
@@ -49,6 +133,9 @@ v1 goals:
 Non-goals for v1: task retry or spooled exchanges, row-level `UPDATE`/`DELETE`/`MERGE` on nodes, inserts with uniqueness
 checks, statements inside an open transaction with pending writes, recursive CTEs, elastic scaling mid-query, more than one
 coordinator per query, nodes on different commits.
+
+> The sections from here to [Plan](#plan) are the structural design of revisions 2–4: Layer 3, and the correctness
+> rules that Layers 1 and 2 follow too.
 
 ## Process model
 
