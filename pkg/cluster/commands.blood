@@ -12,6 +12,10 @@ namespace cluster
 /// How long a node remembers a task that ended, by default.
 pub const TOMBSTONE_NS: u64 = 900_000_000_000
 
+/// Commands a task holds that came before their turn. More are dropped, and the node asks for them again ([[Inbox.lagging]]):
+/// the coordinator keeps them all until they are applied, so dropping loses nothing.
+pub const MAX_EARLY: u64 = 1024
+
 @derive(Copy, Eq, Show)
 pub enum Kind {
     Create
@@ -117,9 +121,18 @@ pub struct Inbox {
     priv tasks: Vec<Got>,
     priv tombs: Vec<Tomb>,
     priv tomb_ns: u64,
+    /// Whether an early command was dropped since the coordinator was last asked to send again.
+    priv dropped: bool,
 }
 
-pub fn Inbox.new(tomb_ns: u64 = TOMBSTONE_NS) -> Inbox { Inbox { tasks: [], tombs: [], tomb_ns: tomb_ns } }
+pub fn Inbox.new(tomb_ns: u64 = TOMBSTONE_NS) -> Inbox { Inbox { tasks: [], tombs: [], tomb_ns: tomb_ns, dropped: false } }
+
+/// Whether the node has to send its [[Inbox.inventory]] so that the coordinator sends again what it dropped. Asking clears it.
+pub fn Inbox.lagging(mut i: Inbox) -> bool {
+    let was: bool = i.dropped
+    i.dropped = false
+    was
+}
 
 priv fn Inbox.find(i: Inbox, task: str) -> Option<u64> {
     for k in 0..i.tasks.len() { if i.tasks[k].task == task { return .Some(k) } }
@@ -143,7 +156,12 @@ pub fn Inbox.take(mut i: Inbox, move c: Command, now: u64) -> Vec<Command> {
     let applied: u64 = i.tasks[k].applied
     if c.seq <= applied { return [] }
     if c.seq > applied + 1 {
-        if !i.tasks[k].early.any(|e: Command| -> bool { e.seq == c.seq }) { i.tasks[k].early.push(c) }
+        if i.tasks[k].early.any(|e: Command| -> bool { e.seq == c.seq }) { return [] }
+        if i.tasks[k].early.len() >= MAX_EARLY {
+            i.dropped = true
+            return []
+        }
+        i.tasks[k].early.push(c)
         return []
     }
     let out: Vec<Command> = [c]
