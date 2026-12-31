@@ -1,6 +1,7 @@
 # Distributed execution: design
 
-Status: revision 5. Layer 1 (scattered aggregates over attached servers) is implemented on febinct/iceblood `cluster/m0`;
+Status: revision 5. Layers 1 and 2 (scattered aggregates, joins with small sides and top-N over attached servers) are
+implemented on febinct/iceblood `cluster/m0`;
 the control-plane state (`pkg/cluster`) too. Tracking issue: febinct/iceblood#9.
 
 iceblood runs a query in one process ([architecture.md](architecture.md#current-limitations): "There is no distributed
@@ -55,7 +56,7 @@ on those instead of beside them.
 | Layer | What | Built from | State |
 |---|---|---|---|
 | 1 | Aggregates of one table scattered over servers by its files | `Plan.Remote`, `plan_sql`, concurrent union branches | built, `tests/scatter/run.py` |
-| 2 | Joins with small sides, `avg`, top-N, more shapes over the same scatter | Layer 1 and `/v1/upload`, `iceblood_upload` | next |
+| 2 | `avg`, joins with small sides, top-N, parts of plans, splits by bytes | Layer 1, shared storage | built, same test |
 | 3 | Hash exchanges between nodes, big joins, distributed writes | the structural design of revisions 2–4, below | later, or upstream's |
 
 ### Layer 1, as built
@@ -79,25 +80,45 @@ decimal sums over 18 digits, aggregates not right over a scan.
 shapes three times each against one node, that the scattered ones are on all nodes with each file once and one snapshot,
 that the others aren't scattered, that a later commit stays unseen, and the error for an unattached name: 45 checks.
 
-### Layer 2
+### Layer 2, as built
 
-In order:
+Built on Layer 1's `scatter_union` (`pkg/engine/scatter.blood`): a plan run by each server over its slice, under columns of
+its own, and the union of what they give.
 
-1. **`avg`** as a sum and a count, divided after the final aggregate (upstream's `means_early` does the split).
-2. **Aggregates over a join with a small side** (a dimension table, a filtered build): the small side is read once on the
-   coordinator and uploaded to each server in the server's transaction (`POST /v1/upload/b/0`, `--allow-writes`), and each
-   fragment joins its slice of the big table with `iceblood_upload('b')`, so the join runs on the nodes and only partial
-   groups come back. The join-kind rules of [Joins](#joins) decide which joins may: a build side that outputs its own rows
-   (`Right`, `Full`, `Build*`) can't, and `NOT IN` needs the build's NULLs and one row on every node.
-3. **Top-N** over a scan: each server's `ORDER BY … LIMIT n`, merged on the coordinator.
-4. **Filters and projections above the aggregate**, and the aggregate under a `Project` or `Sort`, which TPC-H's shapes need.
-5. **Splits by size**, not by count, and many more files than servers (StarRocks' rendezvous placement, [Splits](#splits)).
+- **Averages** split by upstream's `means_apart` into a sum and a count, merged, divided once after the final aggregate.
+- **Joins with small sides, from shared storage.** The table to slice is the largest that each of its rows makes at most one
+  row of the input (`sliced_once`): scanned once, through filters, projections, either side of an inner join, the left of a
+  left, semi, anti or mark join, a part of a region; never in a join a region hangs, a full join, or an `ASOF` one. Every
+  other table of the input is read whole by every server, at its snapshot, from the storage they share. This replaced the
+  plan to upload small sides: it needs no transport and leaves the servers read-only. Uploads remain the way for small sides
+  that aren't in storage: rows computed on the coordinator.
+- **Top-N**: `ORDER BY … LIMIT n OFFSET m` as each server's first `n + m` rows, ordered again and cut, for `n + m` up to
+  10,000. Ties on every key may resolve differently from one server, as SQL allows.
+- **Parts of plans**: a plan that can't be scattered whole is searched for parts that can, each of which makes its own rows
+  exactly: an aggregate subquery of a query that reads its table twice (TPC-H Q17, Q18).
+- **Splits by bytes**: the largest file first, each to the server with the fewest bytes yet; no server gets more than an even
+  share and one file.
+- **Guards**: no `DISTINCT` or `FILTER` aggregates, grouping sets, decimal sums over 18 digits, or aggregates with pruning
+  hints (`keep`, `rival`, `among`: review `S4`).
+
+TPC-H at SF1 with a 10-file `lineitem`: all 22 queries equal one node; 13 are scattered (Q1, 3, 5, 6, 7, 8, 10, 12, 14,
+17, 18, 19, 20). Q2, 11, 13, 16 and 22 read no split table; Q4, 15 and 21 read `lineitem` where slicing it would be wrong;
+Q9's sum is too wide.
+
+`tests/scatter/run.py`, three nodes, 131 checks: the Layer 1 shapes; averages in five shapes; inner, left, `EXISTS`,
+`NOT EXISTS`, `IN`, `NOT IN` with and without NULLs, three tables; five top-N shapes; a skewed table; tables named alone
+after `USE`; and as many shapes that must stay on one node. Each rule was broken once on purpose and the test failed:
+letting a hung join hold the sliced table, giving servers `n` rows and not `n + m`, splitting by turns.
+
+What is left for Layer 3 in TPC-H: reading a big table twice (Q21) or as the inner side of a check (Q4), which need rows
+exchanged between servers.
 
 ### Hooks
 
 Fork lines in upstream files, for merges: `pkg/engine/plan.blood` (`Statement.scatter`), `pkg/engine/kept.blood` (the
 setting), `pkg/engine/session.blood` (copying the setting, opening endpoints, calling `scattered`), `pkg/engine/to_sql.blood`
-(`SqlWriter.slices` and their emission in `emit_scan`). About 31 lines.
+(`SqlWriter.slices` and their emission in `emit_scan`). About 33 lines; `Statement.scatter_paths` holds the whole names of
+tables for servers that have none of the session's `USE`.
 
 ### Upstream dependencies
 
