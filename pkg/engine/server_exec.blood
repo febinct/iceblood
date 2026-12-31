@@ -1,0 +1,426 @@
+/// Remote query and write execution against attached iceblood servers,
+/// Arrow parameter encoding, spilling result accumulation via [[exec.ArrowReader]],
+/// and coordinated remote transaction lifecycle.
+namespace engine
+
+/// Active transaction on one attached iceblood server within a local [[Turn]].
+priv struct RemoteTurn {
+    priv name: str,
+    priv slot: u64,
+    priv tx: client.Transaction,
+    priv wrote: bool = false,
+}
+
+/// Encodes bound parameter `values` as a 1-row Arrow IPC stream matching `pkg/server/values.blood`.
+priv fn encode_parameters(values: Vec<Value>) -> Vec<u8> fails { Error } {
+    if values.len() == 0 { return [] }
+    let fields: Vec<arrow.Field> = Vec.with_capacity<arrow.Field>(values.len())
+    let cols: Vec<arrow.Array> = Vec.with_capacity<arrow.Array>(values.len())
+    for i in 0..values.len() {
+        let name: str = "p${i + 1}"
+        let (dt, arr): (arrow.DataType, arrow.Array) = encode_one_param(values[i])?
+        fields.push(arrow.Field.new(name, move dt, true))
+        cols.push(move arr)
+    }
+    let schema: arrow.Schema = arrow.Schema.new(move fields)
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), move cols) catch { e => fail said("can't encode parameters: $e") }
+    let stream: std.bytes.Bytes = arrow.write_stream(schema, [move batch]) catch { e => fail said("can't encode parameters: $e") }
+    stream.view_of().to_vec()
+}
+
+priv fn encode_one_param(v: Value) -> (arrow.DataType, arrow.Array) fails { Error } {
+    match v {
+        .Null => (.Null, arrow.Array.Null(arrow.NullArray.new(1))),
+        .Bool(x) => {
+            let b = arrow.BooleanBuilder.with_capacity(1)
+            b.append(x)
+            (.Boolean, b.finish())
+        }
+        .Int(w) => {
+            if w.narrow() is .Some(n) {
+                let b = arrow.Int64Builder.with_capacity(1)
+                b.append(n)
+                (.Int64, b.finish())
+            } else {
+                let dt = arrow.DataType.Decimal128 { precision: 38, scale: 0 }
+                let raw = std.bytes.Bytes.with_capacity(16)
+                raw.push_u64_le(w.lo)
+                raw.push_u64_le(w.hi.to_u64())
+                let arr: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move raw), arrow.NullBuffer.none(1), 0, 1) catch { e => fail said("can't encode integer parameter: $e") }
+                (move dt, arrow.Array.Primitive(move arr))
+            }
+        }
+        .Decimal(w, precision, scale) => {
+            let p: u8 = std.num.clamp(precision, std.num.max(scale, 1), 38).to_u8()
+            let s: i8 = scale.to_i8()
+            let dt = arrow.DataType.Decimal128 { precision: p, scale: s }
+            let raw = std.bytes.Bytes.with_capacity(16)
+            raw.push_u64_le(w.lo)
+            raw.push_u64_le(w.hi.to_u64())
+            let arr: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move raw), arrow.NullBuffer.none(1), 0, 1) catch { e => fail said("can't encode decimal parameter: $e") }
+            (move dt, arrow.Array.Primitive(move arr))
+        }
+        .Double(x) => {
+            let b = arrow.Float64Builder.with_capacity(1)
+            b.append(x)
+            (.Float64, b.finish())
+        }
+        .Single(x) => {
+            let b = arrow.Float32Builder.with_capacity(1)
+            b.append(x)
+            (.Float32, b.finish())
+        }
+        .Date(d) => {
+            let b = arrow.Int32Builder.with_capacity(1)
+            b.append(d.to_i32())
+            let dt = arrow.DataType.Date32
+            let arr: arrow.Array = b.finish_as(dt.clone()) catch { e => fail said("can't encode date parameter: $e") }
+            (move dt, move arr)
+        }
+        .Timestamp(us) => {
+            let b = arrow.Int64Builder.with_capacity(1)
+            b.append(us)
+            let dt = arrow.DataType.Timestamp { unit: .Microsecond, timezone: .None }
+            let arr: arrow.Array = b.finish_as(dt.clone()) catch { e => fail said("can't encode timestamp parameter: $e") }
+            (move dt, move arr)
+        }
+        .TimestampTz(us) => {
+            let b = arrow.Int64Builder.with_capacity(1)
+            b.append(us)
+            let dt = arrow.DataType.Timestamp { unit: .Microsecond, timezone: .Some("UTC") }
+            let arr: arrow.Array = b.finish_as(dt.clone()) catch { e => fail said("can't encode timestamptz parameter: $e") }
+            (move dt, move arr)
+        }
+        .TimestampNs(ns) => {
+            let b = arrow.Int64Builder.with_capacity(1)
+            b.append(ns)
+            let dt = arrow.DataType.Timestamp { unit: .Nanosecond, timezone: .None }
+            let arr: arrow.Array = b.finish_as(dt.clone()) catch { e => fail said("can't encode timestamp_ns parameter: $e") }
+            (move dt, move arr)
+        }
+        .TimestampTzNs(ns) => {
+            let b = arrow.Int64Builder.with_capacity(1)
+            b.append(ns)
+            let dt = arrow.DataType.Timestamp { unit: .Nanosecond, timezone: .Some("UTC") }
+            let arr: arrow.Array = b.finish_as(dt.clone()) catch { e => fail said("can't encode timestamptz_ns parameter: $e") }
+            (move dt, move arr)
+        }
+        .Text(s) | .Json(s) | .Bit(s) => {
+            let b = arrow.StringBuilder.with_capacity(1, s.len())
+            b.append(s) catch { e => fail said("can't encode text parameter: $e") }
+            (.Utf8, b.finish())
+        }
+        .Blob(bs) => {
+            let b = arrow.BinaryBuilder.with_capacity(1, bs.len())
+            b.append(bs) catch { e => fail said("can't encode binary parameter: $e") }
+            (.Binary, b.finish())
+        }
+        .Uuid(raw) => {
+            let dt = arrow.DataType.FixedSizeBinary { byte_width: 16 }
+            let buf = std.bytes.Bytes.with_capacity(16)
+            buf.push_bytes(raw)
+            let arr: arrow.FixedSizeBinaryArray = arrow.FixedSizeBinaryArray.from_parts(16, arrow.Buffer.from_bytes(move buf), arrow.NullBuffer.none(1), 0, 1) catch { e => fail said("can't encode uuid parameter: $e") }
+            (move dt, arrow.Array.FixedSizeBinary(move arr))
+        }
+        .Time(us) => {
+            let b = arrow.Int64Builder.with_capacity(1)
+            b.append(us)
+            let dt = arrow.DataType.Time64 { unit: .Microsecond }
+            let arr: arrow.Array = b.finish_as(dt.clone()) catch { e => fail said("can't encode time parameter: $e") }
+            (move dt, move arr)
+        }
+        .TimeTz(_) => fail .Unsupported { what: "sending a TIMETZ parameter to an attached iceblood server" },
+        .Interval(sp) => {
+            let .Some((months, days, nanos)) = exec.span_parts(sp.wide()) else { fail .Overflow { what: "interval parameter out of range" } }
+            let dt = arrow.DataType.IntervalMonthDayNano
+            let raw = std.bytes.Bytes.with_capacity(16)
+            raw.push_u32_le(months.to_u32())
+            raw.push_u32_le(days.to_u32())
+            raw.push_u64_le(nanos.to_u64())
+            let arr: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move raw), arrow.NullBuffer.none(1), 0, 1) catch { e => fail said("can't encode interval parameter: $e") }
+            (move dt, arrow.Array.Primitive(move arr))
+        }
+    }
+}
+
+/// Enforces all local access, read-only, and guard rules BEFORE contacting an attached server.
+priv fn check_remote_access(lake: Lake, s: sql.Statement, plan: RoutePlan, writes: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_statement(lake, s)?
+    if writes {
+        if !lake.writes { fail .ReadOnly }
+        lake.guard(s)?
+    } else {
+        check_write_access(lake, s)?
+    }
+    for p in plan.read_tables {
+        check_table_right(lake, p, .Select)?
+    }
+}
+
+/// Ensures an open local transaction has a corresponding remote transaction on mount `k`,
+/// enforcing the single-writer-database rule and refusing servers with `transactions == false`.
+priv fn ensure_remote_tx(mut lake: Lake, k: u64, writes: bool, mut ls: exec.LiveServer, pool: objstore.Pool) -> str needs { objstore.Host } fails { Error } {
+    let .Some(t) = lake.turn else { return "" }
+    let name: str = lake.mounts[k].name.clone()
+    let slot: u64 = if lake.mounts[k].target is .Server(sm) { sm.slot } else { 0 }
+    if t.broken { fail said("Current transaction is aborted (please ROLLBACK)") }
+    if writes && t.reads { fail said("Cannot write to $name - transaction is launched in read-only mode") }
+    if writes {
+        let local_wrote: bool = lake.turn_dropped.len() > 0 || lake.turn_changed.any(|c: HeldTable| -> bool { !lake.is_temp_place(c.open.name) })
+        if local_wrote {
+            fail said("a transaction can't change both local tables and $name: only one database can be written in a transaction")
+        }
+        for rt in t.remotes {
+            if rt.wrote && !std.text.eq_ignore_ascii_case(rt.name, name) {
+                fail said("a transaction can't change both ${rt.name} and $name: only one database can be written in a transaction")
+            }
+        }
+    }
+    for i in 0..t.remotes.len() {
+        if std.text.eq_ignore_ascii_case(t.remotes[i].name, name) {
+            let id: str = t.remotes[i].tx.id.clone()
+            if writes && !t.remotes[i].wrote {
+                let .Some(turn) = std.mem.replace<Option<Turn>>(mut lake.turn, .None) else { return id }
+                turn.remotes[i].wrote = true
+                lake.turn = .Some(move turn)
+            }
+            return id
+        }
+    }
+    if !ls.info.transactions {
+        fail said("server $name does not support transactions (start it with --allow-writes)")
+    }
+    let id: str = ls.conn.begin_until(|| pool.stopped()) catch { e => fail client_error(e, name, "") }
+    let .Some(turn) = std.mem.replace<Option<Turn>>(mut lake.turn, .None) else { return id }
+    turn.remotes.push(RemoteTurn { name: name, slot: slot, tx: client.Transaction { id: id.clone() }, wrote: writes })
+    lake.turn = .Some(move turn)
+    id
+}
+
+/// Returns the active remote transaction id for mount `k`, if any (without starting a new one).
+priv fn active_remote_tx_id(lake: Lake, name: str) -> str {
+    let .Some(t) = lake.turn else { return "" }
+    for rt in t.remotes {
+        if std.text.eq_ignore_ascii_case(rt.name, name) { return rt.tx.id.clone() }
+    }
+    ""
+}
+
+/// Marks the remote transaction on `name` failed and aborts the enclosing local transaction.
+priv fn note_remote_tx_error(mut lake: Lake, name: str, tx_id: str, sent_sql: str, e: client.Error) {
+    let .Some(t) = std.mem.replace<Option<Turn>>(mut lake.turn, .None) else { return }
+    for i in 0..t.remotes.len() {
+        if std.text.eq_ignore_ascii_case(t.remotes[i].name, name) {
+            t.remotes[i].tx.failed(tx_id, sent_sql, e)
+        }
+    }
+    t.broken = true
+    lake.turn = .Some(move t)
+}
+
+/// Commits or rolls back one remote transaction during `COMMIT`, `ROLLBACK`, or `Lake.leave`.
+priv fn end_remote_turn(mut rt: RemoteTurn, commit: bool) needs { objstore.Host } fails { Error } {
+    if rt.slot == 0 {
+        if commit && rt.wrote { fail .Ledger { error: .Unsure { name: [rt.name.clone()] } } }
+        return
+    }
+    let .Some(leased) = lease_server_slot(rt.slot) else {
+        if commit && rt.wrote { fail .Ledger { error: .Unsure { name: [rt.name.clone()] } } }
+        return
+    }
+    let (lease, ls) = move leased
+    let res: Result<(), client.Error> = try ls.conn.end(mut rt.tx, commit)
+    restore_server_lease(move lease, move ls)
+    if res is .Err(e) { fail commit_client_error(e, rt.name) }
+}
+
+/// A reader of the result whose schema message is `message`, with the types that an answer has, and the names of its SQL types.
+priv fn told_reader(message: [u8]) -> (exec.ArrowReader, Vec<str>) fails { exec.Error } {
+    let typed: exec.ArrowReader = exec.ArrowReader.start(message)?
+    let (_, types, shapes) = typed.columns()
+    (exec.ArrowReader.start(message, true)?, exec.format_said_types(types, shapes, typed.enums()))
+}
+
+/// Creates a minimal [[Runner]] wrapping a pre-built [[exec.Context]] for an [[Answer]].
+priv fn remote_runner(move ctx: exec.Context, opt: scan.ScanOptions) -> Runner {
+    Runner {
+        ctx: move ctx, opt: opt, tables: [], scans: [], trace: [], stats: [],
+        columns: [], shared: [], made: [], uses: [], scanned: [], once: [], params: [],
+        values: [], known: Map.new(), wholes: Map.new(), kept: [], ahead: [], sure: [],
+        begun: false, twins: [], profile: [], unseen: [],
+    }
+}
+
+/// Whether a whole-routed statement requires server row order to be preserved across streams.
+priv fn statement_needs_order(s: sql.Statement) -> bool {
+    match s {
+        .Query { query } => query_needs_order(query),
+        _ => true,
+    }
+}
+
+priv fn query_needs_order(q: sql.Query) -> bool {
+    if q.order.len() > 0 || q.limit.len() > 0 || q.offset.len() > 0 { return true }
+    match q.body {
+        .Values { .. } => true,
+        .Nested { query } => query_needs_order(query),
+        _ => false,
+    }
+}
+
+/// Runs a statement routed whole to an attached iceblood server using the shared streaming
+/// [[exec.run_remote_query]] pipeline source (`told: true`), gaining automatic
+/// `--memory` spilling, `--max-result`, cancellation, parallel multi-stream decoding,
+/// direct `Flow` streaming, and connection pooling.
+priv fn run_remote_statement(
+    j: Job,
+    s: sql.Statement,
+    values: Vec<Value>,
+    plan: RoutePlan,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    flow: Option<view std.sync.Shared<exec.Flow>> = .None,
+) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Remote { server, sql: sent_sql, writes } = plan.route else {
+        fail said("internal error: run_remote_statement called on local route")
+    }
+    let .Some(k) = plan.server_idx else {
+        fail said("internal error: missing server mount index")
+    }
+    check_remote_access(lake, s, plan, writes)?
+    let known_tables: Vec<Vec<str>> = plan_tables(plan)
+    let known_schemas: Vec<Vec<str>> = plan.write_schemas.clone()
+    let param_bytes: Vec<u8> = encode_parameters(values)?
+
+    pool.heed()
+    defer pool.unheed()
+
+    let (lease, ls) = lease_server(mut lake, k, pool) catch { e => fail stopped_or(e, pool) }
+    let tx_id: str = ensure_remote_tx(mut lake, k, writes, mut ls, pool) catch { e => {
+        restore_server_lease(move lease, move ls)
+        fail stopped_or(e, pool)
+    } }
+    let max_streams: u64 = std.num.min(std.num.min(std.num.max(j.limits.scan.workers, 1), ls.info.max_streams), 8)
+    restore_server_lease(move lease, move ls)
+
+    let .Server(sm) = lake.mounts[k].target else {
+        fail said("${server.name} is not an attached iceblood server")
+    }
+
+    let ctx: exec.Context = exec.Context.new(j.limits.scan.workers)
+    if j.limits.memory != std.u64.MAX {
+        ctx.limit_memory(j.limits.memory, j.limits.dir)
+        ctx.limit_files(j.limits.scan.spilled)
+        pool.spills_to(ctx.temporary())
+    }
+    if j.limits.max_result > 0 { ctx.limit_result(j.limits.max_result) }
+
+    let ordered: bool = statement_needs_order(s)
+    let rem = exec.RemoteSource {
+        server: server.name.clone(),
+        config: sm.config.clone(),
+        pool_slot: sm.slot,
+        sql: sent_sql.clone(),
+        parameters: move param_bytes,
+        transaction: tx_id.clone(),
+        ids: [],
+        types: [],
+        told: true,
+        ordered: ordered,
+        max_streams: std.num.max(max_streams, 1),
+        sql_types: true,
+    }
+
+    let use_flow: Option<view std.sync.Shared<exec.Flow>> = if !ordered && s is .Query { .. } { flow } else { .None }
+    let ran: Result<(u64, Vec<u64>, exec.RemoteStats), exec.Error> = try exec.run_remote_query(mut ctx, rem, pool, .None, use_flow)
+    let too_large: bool = ctx.result_too_large() || (use_flow is .Some(f) && f.with(|x: exec.Flow| -> bool { x.is_too_large() }))
+    match move ran {
+        .Err(e) => {
+            ctx.close_quickly()
+            if too_large { fail .ResultTooLarge }
+            if e is .Remote { error: ce, .. } {
+                if lake.in_turn() { note_remote_tx_error(mut lake, server.name, tx_id, sent_sql, ce) }
+                fail stopped_or(client_error(ce, server.name, j.text, sent_sql, plan.edits, known_tables, known_schemas), pool)
+            }
+            fail stopped_or(located(j.text, e), pool)
+        }
+        .Ok(done) => {
+            let (table, ids, st) = move done
+            if too_large {
+                ctx.close_quickly()
+                fail .ResultTooLarge
+            }
+            if j.limits.whole && ctx.on_disk(table) {
+                ctx.load(table) catch { e => {
+                    ctx.close_quickly()
+                    fail located("", e)
+                } }
+                ctx.close_quickly()
+            }
+            let runner: Runner = remote_runner(move ctx, j.limits.scan)
+            let names: Vec<str> = std.mem.take(mut st.names)
+            let types: Vec<exec.Type> = std.mem.take(mut st.types)
+            let said: Vec<str> = std.mem.take(mut st.said)
+            runner.remote_stats.push(move st)
+            Answer {
+                names: move names,
+                types: move types,
+                said: move said,
+                runner: move runner,
+                table: table,
+                ids: move ids,
+            }
+        }
+    }
+}
+
+/// Strips leading `EXPLAIN [ANALYZE] [(FORMAT JSON)]` tokens (in any order) from `text` to obtain the inner SQL.
+priv fn strip_explain_prefix(text: str) -> str {
+    let toks: Vec<sql.Span> = non_comment_spans(text)
+    let i: u64 = 0
+    if i < toks.len() && sql.span_name(text, toks[i]) is .Some(w) && std.text.eq_ignore_ascii_case(w, "explain") {
+        i += 1
+    } else {
+        return text.clone()
+    }
+    while i < toks.len() {
+        if text[toks[i].from..toks[i].to] == "(" {
+            let depth: u64 = 1
+            i += 1
+            while i < toks.len() && depth > 0 {
+                let s: str = text[toks[i].from..toks[i].to].clone()
+                if s == "(" { depth += 1 } else if s == ")" { depth -= 1 }
+                i += 1
+            }
+            continue
+        }
+        if sql.span_name(text, toks[i]) is .Some(w) && (std.text.eq_ignore_ascii_case(w, "analyze") || std.text.eq_ignore_ascii_case(w, "analyse")) {
+            i += 1
+            continue
+        }
+        break
+    }
+    if i < toks.len() { text[toks[i].from..text.len()].clone() } else { "" }
+}
+
+/// Strips a leading `DESCRIBE` or `DESC` keyword from `text` to obtain the inner query or table text.
+priv fn strip_describe_prefix(text: str) -> str {
+    let toks: Vec<sql.Span> = non_comment_spans(text)
+    if toks.len() < 2 { return "" }
+    if sql.span_name(text, toks[0]) is .Some(w) && (std.text.eq_ignore_ascii_case(w, "describe") || std.text.eq_ignore_ascii_case(w, "desc")) {
+        return text[toks[1].from..text.len()].clone()
+    }
+    ""
+}
+
+/// Formats `EXPLAIN` output for a statement that routes to an attached iceblood server,
+/// enforcing access and guard rules first. Returns `.None` if the statement runs locally.
+priv fn remote_explain(j: Job, of: sql.Statement, lake: Lake) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !has_servers(lake) { return .None }
+    let inner_text: str = strip_explain_prefix(j.text)
+    if inner_text.len() == 0 { return .None }
+    let plan: RoutePlan = route_detailed(lake, inner_text, false)?
+    let .Remote { server, sql: sent_sql, writes } = plan.route else { return .None }
+    check_remote_access(lake, of, plan, writes)?
+    .Some(plan_under("Remote Query (${server.name})", sent_sql))
+}
