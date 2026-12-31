@@ -1,0 +1,1082 @@
+/// Translates a bound, optimized logical `Plan` subtree over remote tables into one SQL SELECT statement.
+///
+/// Whenever exact semantic equivalence cannot be guaranteed, translation returns `.None`.
+/// Internal plan state handling:
+/// - `ColumnInfo.tally`: refused (synthesized per-row FTS word counts have no SQL table column).
+/// - `ColumnInfo.words` / `few_words`: refused (UUID/short-text 128-bit integer encoding is scan-internal).
+/// - `ColumnInfo.paths`: ignored (scan-only projection hint for shredded VARIANT fields; remote execution
+///   reads the column normally and preserves all field values).
+/// - `Region.made`: handled (safe early arithmetic computed in the region's SELECT list after its joins).
+/// - `Region.spelled`: refused (pairs with `ColumnInfo.words` to decode 128-bit codes via `TextOfWords`).
+/// - `Agg.keep` / `rival` / `among`: ignored (prune-only hints; the filtering operator remains above).
+/// - `JoinInfo.latest`: ignored only inside an enclosing `Aggregate` (where extra non-latest pairs cannot
+///   change the aggregate); refused if the join itself is the root or outside an aggregate.
+namespace engine
+
+/// `p` as one SELECT for a server that has the tables `names`, or `.None` if some part of it can't be told exactly.
+/// Column `i` of the result is `p.outputs()[i]`.
+priv fn plan_sql(p: Plan, columns: Vec<ColumnInfo>, tables: Vec<TableInfo>, names: Vec<Option<Vec<str>>>) -> Option<str> {
+    match plan_sql_why(p, columns, tables, names) {
+        .Ok(sql) => .Some(move sql),
+        .Err(_) => .None,
+    }
+}
+
+/// Same as [[plan_sql]], returning the reason for refusal on error (used by tests and diagnostics).
+priv fn plan_sql_why(p: Plan, columns: Vec<ColumnInfo>, tables: Vec<TableInfo>, names: Vec<Option<Vec<str>>>) -> Result<str, str> {
+    let outs: Vec<u64> = p.outputs()
+    if outs.len() == 0 { return .Err("plan has no output columns") }
+    let w = SqlWriter { columns: columns.clone(), tables: tables.clone(), names: names.clone() }
+    let .Some(sql) = emit_plan(mut w, p, 0, true) else { return .Err(if w.why.len() > 0 { w.why } else { "untranslatable plan" }) }
+    if sql.len() > MAX_SQL_LEN { return .Err("sql exceeds 1 MB limit") }
+    .Ok(move sql)
+}
+
+priv struct SqlWriter {
+    priv columns: Vec<ColumnInfo>,
+    priv tables: Vec<TableInfo>,
+    priv names: Vec<Option<Vec<str>>>,
+    priv next_q: u64 = 0,
+    priv in_agg: bool = false,
+    priv why: str = "",
+}
+
+priv fn next_alias(mut w: SqlWriter) -> str {
+    let a: str = "\"q${w.next_q}\""
+    w.next_q += 1
+    a
+}
+
+priv fn refuse(mut w: SqlWriter, msg: str) -> Option<str> {
+    if w.why.len() == 0 { w.why = msg.clone() }
+    .None
+}
+
+priv fn check_len(mut w: SqlWriter, move s: str) -> Option<str> {
+    if s.len() > MAX_SQL_LEN { return refuse(mut w, "sql exceeds 1 MB limit") }
+    .Some(move s)
+}
+
+/// Checks `ColumnInfo` internal state and type validity for an output/referenced column.
+priv fn check_col_info(mut w: SqlWriter, id: u64) -> bool {
+    if id >= w.columns.len() {
+        let _ = refuse(mut w, "column #$id out of bounds")
+        return false
+    }
+    let c: view ColumnInfo = w.columns[id]
+    if c.tally.len() > 0 {
+        let _ = refuse(mut w, "column has tally")
+        return false
+    }
+    if c.words is .Some(_) || c.few_words {
+        let _ = refuse(mut w, "column has words")
+        return false
+    }
+    // `c.paths` is a scan-only projection hint for shredded VARIANTs; ignored safely.
+    if c.typ != .Null && sql_type(c.typ) is .None {
+        let _ = refuse(mut w, "unsupported column type ${c.typ.name()}")
+        return false
+    }
+    true
+}
+
+/// Wraps `sub` as a derived table `(sub) AS "qN"` and returns `(from_clause, col_map)` mapping `outs[i] -> "qN"."c<i>"`.
+priv fn wrap_input(mut w: SqlWriter, p: Plan, depth: u64) -> Option<(str, Map<u64, str>, Vec<u64>)> {
+    let outs: Vec<u64> = p.outputs()
+    let sub: str = emit_plan(mut w, p, depth + 1, false)?
+    let alias: str = next_alias(mut w)
+    let cols: Map<u64, str> = Map.new()
+    for i in 0..outs.len() { cols.insert(outs[i], "$alias.\"c$i\"") }
+    .Some(("($sub) AS $alias", move cols, move outs))
+}
+
+/// Builds the SELECT list for `outs` using `cols`, casting to exact `ColumnInfo.typ` when `force_cast`.
+priv fn select_list(mut w: SqlWriter, outs: Vec<u64>, cols: Map<u64, str>, force_cast: bool) -> Option<str> {
+    if outs.len() == 0 { return .Some("1 AS \"c0\"") }
+    let items: Vec<str> = []
+    for i in 0..outs.len() {
+        let id: u64 = outs[i]
+        if !check_col_info(mut w, id) { return .None }
+        let .Some(expr) = cols.lookup(id) else { return refuse(mut w, "missing column #$id") }
+        let t: exec.Type = w.columns[id].typ
+        let shown: str = if force_cast && t != .Null {
+            let .Some(c) = cast_sql(expr, t, mut w.why) else { return .None }
+            c
+        } else { expr.clone() }
+        items.push("$shown AS \"c$i\"")
+    }
+    .Some(std.text.join(items, ", "))
+}
+
+/// Translates `e` within `w` at `depth`.
+priv fn emit_ex(mut w: SqlWriter, e: exec.Ex, cols: Map<u64, str>, depth: u64) -> Option<str> {
+    let s: str = ex_to_sql(e, cols, Map.new(), depth, mut w.why)?
+    check_len(mut w, move s)
+}
+
+/// Formats `expr` cast to `target` when the SQL expression's inferred type could differ from `target`.
+priv fn typed_output_ex(mut w: SqlWriter, e: exec.Ex, cols: Map<u64, str>, target: exec.Type, depth: u64) -> Option<str> {
+    let s: str = emit_ex(mut w, e, cols, depth)?
+    if target == .Null { return .Some(s) }
+    if e.op == .Const || e.op == .Null || e.op == .Cast && e.typ == target { return .Some(s) }
+    cast_sql(s, target, mut w.why)
+}
+
+// ---- Plan dispatch (exhaustive, no catch-all) ----
+
+priv fn emit_plan(mut w: SqlWriter, p: Plan, depth: u64, top: bool) -> Option<str> {
+    if depth > MAX_SQL_DEPTH { return refuse(mut w, "plan nesting depth exceeded") }
+    let sql: str = match p {
+        .One => "SELECT 1 AS \"c0\"",
+        .Rows { ids, rows } => emit_rows(mut w, ids, rows, depth)?,
+        .Scan { table, ids, fields, filter, extra } => emit_scan(mut w, table, ids, fields, filter, extra, depth, top)?,
+        .Filter { input, all } => emit_filter(mut w, input, all, depth, top)?,
+        .Project { input, items } => emit_project(mut w, input, items, depth, top)?,
+        .Join { left, right, join } => emit_join(mut w, left, right, join, depth, top)?,
+        .Region { inner } => emit_region(mut w, inner, depth, top)?,
+        .Aggregate { input, agg } => emit_aggregate(mut w, input, agg, depth, top)?,
+        .Sort { input, keys, limit, offset } => emit_sort(mut w, input, keys, limit, offset, depth, top)?,
+        .Set { kind, left, right, ids, left_ids, right_ids } => emit_set(mut w, kind, left, right, ids, left_ids, right_ids, depth)?,
+        .Window { input, calls } => emit_window(mut w, input, calls, depth, top)?,
+        .Held { .. } => return refuse(mut w, "Held plan"),
+        .Stored { .. } => return refuse(mut w, "Stored plan"),
+        .Shared { .. } => return refuse(mut w, "Shared CTE"),
+        .Recurse { .. } => return refuse(mut w, "Recurse plan"),
+        .Secure { .. } => return refuse(mut w, "Secure view"),
+        .Cut { .. } => return refuse(mut w, "Cut dynamic limit/offset"),
+        .Match { .. } => return refuse(mut w, "Match pattern recognition"),
+        .Unnest { .. } => return refuse(mut w, "Unnest plan"),
+    }
+    check_len(mut w, move sql)
+}
+
+// ---- Rows ----
+
+priv fn emit_rows(mut w: SqlWriter, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>, depth: u64) -> Option<str> {
+    for id in ids { if !check_col_info(mut w, id) { return .None } }
+    if rows.len() == 0 {
+        if ids.len() == 0 { return .Some("SELECT 1 AS \"c0\" WHERE FALSE") }
+        let items: Vec<str> = []
+        for i in 0..ids.len() {
+            let t: exec.Type = w.columns[ids[i]].typ
+            let cell: str = if t == .Null { "NULL" } else { cast_sql("NULL", t, mut w.why)? }
+            items.push("$cell AS \"c$i\"")
+        }
+        return .Some("SELECT ${std.text.join(items, ", ")} WHERE FALSE")
+    }
+    let empty: Map<u64, str> = Map.new()
+    if ids.len() == 0 {
+        let tuples: Vec<str> = ["(1)" for _ in rows]
+        let alias: str = next_alias(mut w)
+        return .Some("SELECT 1 AS \"c0\" FROM (VALUES ${std.text.join(tuples, ", ")}) AS $alias(\"c0\")")
+    }
+    if rows.len() == 1 {
+        if rows[0].len() != ids.len() { return refuse(mut w, "Rows width mismatch") }
+        let items: Vec<str> = []
+        for i in 0..ids.len() {
+            let expr: str = typed_output_ex(mut w, rows[0][i], empty, w.columns[ids[i]].typ, depth + 1)?
+            items.push("$expr AS \"c$i\"")
+        }
+        return .Some("SELECT ${std.text.join(items, ", ")}")
+    }
+    let tuples: Vec<str> = []
+    for r in rows {
+        if r.len() != ids.len() { return refuse(mut w, "Rows width mismatch") }
+        let cells: Vec<str> = []
+        for i in 0..ids.len() {
+            cells.push(typed_output_ex(mut w, r[i], empty, w.columns[ids[i]].typ, depth + 1)?)
+        }
+        tuples.push("(${std.text.join(cells, ", ")})")
+    }
+    let alias: str = next_alias(mut w)
+    let col_names: Vec<str> = ["\"k$i\"" for i in 0..ids.len()]
+    let proj: Vec<str> = []
+    for i in 0..ids.len() {
+        let t: exec.Type = w.columns[ids[i]].typ
+        let ref_: str = "$alias.\"k$i\""
+        let out: str = if t == .Null { ref_ } else { cast_sql(ref_, t, mut w.why)? }
+        proj.push("$out AS \"c$i\"")
+    }
+    .Some("SELECT ${std.text.join(proj, ", ")} FROM (VALUES ${std.text.join(tuples, ", ")}) AS $alias(${std.text.join(col_names, ", ")})")
+}
+
+// ---- Scan ----
+
+/// Resolves the SQL expression reading field `field_idx` of `table` on alias `alias` with exact kept type `target`.
+priv fn scan_field_sql(mut w: SqlWriter, table: u64, field_idx: u64, alias: str, target: exec.Type) -> Option<str> {
+    if field_idx == PLACE || field_idx >= w.tables[table].table.fields.len() {
+        return refuse(mut w, "virtual or invalid scan field")
+    }
+    let t: view tabular.Table = w.tables[table].table
+    let f: view tabular.Field = t.fields[field_idx]
+    if f.hidden || f.name.len() == 0 || f.id is tabular.COUNT_ID | tabular.GROUP_ID | tabular.FILE_ID | tabular.FIRST_ROW_ID | tabular.FILE_SEQ_ID | tabular.ROW_ID {
+        return refuse(mut w, "hidden or virtual scan column ${f.name}")
+    }
+    // Refuse columns with table-level collations, since equality/ordering semantics depend on the collation.
+    for (cid, _) in t.collations { if cid == f.id { return refuse(mut w, "collated scan column ${f.name}") } }
+    let base: str = if f.inside {
+        nested_field_sql(mut w, t.fields, field_idx, alias)?
+    } else {
+        let .Some(qn) = quote_ident(f.name) else { return refuse(mut w, "unquotable column name") }
+        "$alias.$qn"
+    }
+    scan_type_cast(mut w, f, move base, target)
+}
+
+/// Checks compatibility between the table's stored field `f` and the plan's kept column type `target`,
+/// adding an explicit cast whenever widening (e.g. INT -> BIGINT, FLOAT -> DOUBLE) is required.
+priv fn scan_type_cast(mut w: SqlWriter, f: tabular.Field, move base: str, target: exec.Type) -> Option<str> {
+    if f.declared.len() > 0 {
+        let d: str = std.text.lower(f.declared[0])
+        if target == .Int && d is "tinyint" | "smallint" | "int" | "integer" | "utinyint" | "usmallint" | "uinteger" {
+            return .Some("CAST($base AS BIGINT)")
+        }
+        // Iceberg stores INTERVAL and JSON as VARCHAR with `declared` metadata. On the remote server, SQL reads
+        // them as their declared type, while the local Scan outputs raw `.Text` before the `as_declared` cast above.
+        if d == "interval" && target == .Text { return .Some("CAST($base AS VARCHAR)") }
+        if d == "interval" && target == .Interval { return .Some(move base) }
+        if d == "json" && target == .Text { return .Some("CAST($base AS VARCHAR)") }
+        if d == "json" && target == .Json { return .Some(move base) }
+        return refuse(mut w, "declared column type $d")
+    }
+    match (f.typ, target) {
+        (.Bool, .Bool) | (.Long, .Int) | (.Double, .Double) | (.Date, .Date) | (.Time, .Time)
+        | (.Timestamp, .Timestamp) | (.TimestampTz, .TimestampTz) | (.TimestampNs, .TimestampNs)
+        | (.TimestampTzNs, .TimestampTzNs) | (.Text, .Text) | (.Binary, .Blob) | (.Uuid, .Uuid)
+        | (.Json, .Json) | (.Interval, .Interval) => .Some(move base),
+        (.Int, .Int) => .Some("CAST($base AS BIGINT)"),
+        (.Float, .Double) => .Some("CAST($base AS DOUBLE)"),
+        (.Decimal { precision: fp, scale: fs }, .Decimal { precision: tp, scale: ts }) if fs == ts && tp >= 1 && tp <= 38 => {
+            if fp == tp { .Some(move base) } else { .Some("CAST($base AS DECIMAL($tp, $ts))") }
+        }
+        _ => refuse(mut w, "scan field type ${f.typ} vs ${target.name()}"),
+    }
+}
+
+/// Resolves a nested struct field (`f.inside == true`) to nested `STRUCT_EXTRACT(...)` calls from its root column.
+priv fn nested_field_sql(mut w: SqlWriter, fields: Vec<tabular.Field>, idx: u64, alias: str) -> Option<str> {
+    let target: view tabular.Field = fields[idx]
+    // Find the preceding top-level struct column whose prefix matches `target.name`.
+    let k: u64 = idx
+    while k > 0 {
+        k -= 1
+        if fields[k].inside { continue }
+        let root: view tabular.Field = fields[k]
+        if root.nested.len() > 0 {
+            let path: Vec<str> = []
+            if find_part_path(root.nested, 0, target.id, target.name, root.name, mut path) {
+                let .Some(r_ident) = quote_ident(root.name) else { return refuse(mut w, "unquotable root struct name") }
+                let expr: str = "$alias.$r_ident"
+                for step in path {
+                    let .Some(sq) = quote_text(step) else { return refuse(mut w, "unquotable struct field name") }
+                    expr = "STRUCT_EXTRACT($expr, $sq)"
+                }
+                return .Some(move expr)
+            }
+        }
+        // Fallback for synthetic schemas without populated `nested` trees when `target.name` is `<root>.<sub...>`.
+        if target.name.starts_with("${root.name}.") && root.typ == .Other {
+            let rest: str = target.name[root.name.len() + 1..].clone()
+            let .Some(r_ident) = quote_ident(root.name) else { return refuse(mut w, "unquotable root struct name") }
+            let expr: str = "$alias.$r_ident"
+            for step in rest.split(".") {
+                if step.len() == 0 { return refuse(mut w, "empty nested field segment") }
+                let .Some(sq) = quote_text(step) else { return refuse(mut w, "unquotable struct field name") }
+                expr = "STRUCT_EXTRACT($expr, $sq)"
+            }
+            return .Some(move expr)
+        }
+        break
+    }
+    refuse(mut w, "unresolved nested scan field ${target.name}")
+}
+
+priv fn find_part_path(parts: Vec<tabular.Part>, i: u64, want_id: i32, want_name: str, prefix: str, mut out: Vec<str>) -> bool {
+    if parts[i].form != .Struct { return false }
+    for k in tabular.parts_of(parts, i) {
+        let p: view tabular.Part = parts[k]
+        let full: str = "$prefix.${p.name}"
+        out.push(p.name.clone())
+        if (want_id > tabular.PLAIN_ID && p.id == want_id) || full == want_name { return true }
+        if find_part_path(parts, k, want_id, want_name, full, mut out) { return true }
+        out.truncate(out.len() - 1)
+    }
+    false
+}
+
+priv fn emit_scan(mut w: SqlWriter, table: u64, ids: Vec<u64>, fields: Vec<u64>, filter: Vec<exec.Ex>, extra: Vec<(u64, u64)>, depth: u64, top: bool) -> Option<str> {
+    if table >= w.names.len() || table >= w.tables.len() { return refuse(mut w, "table index out of bounds") }
+    let .Some(remote_path) = w.names[table] else { return refuse(mut w, "table not on remote server") }
+    if remote_path.len() == 0 { return refuse(mut w, "empty remote table path") }
+    let ti: view TableInfo = w.tables[table]
+    if ti.held.len() > 0 || ti.lent is .Some(_) || ti.instead.len() > 0 || ti.view.len() > 0 || ti.rejects.len() > 0 || ti.pending.len() > 0 {
+        return refuse(mut w, "non-base table scan")
+    }
+    if ids.len() != fields.len() { return refuse(mut w, "scan ids/fields mismatch") }
+    let quoted_parts: Vec<str> = []
+    for part in remote_path {
+        let .Some(q) = quote_ident(part) else { return refuse(mut w, "unquotable table path") }
+        quoted_parts.push(move q)
+    }
+    let table_sql: str = std.text.join(quoted_parts, ".")
+    let alias: str = next_alias(mut w)
+    let scan_cols: Map<u64, str> = Map.new()
+    for i in 0..ids.len() {
+        if !check_col_info(mut w, ids[i]) { return .None }
+        let expr: str = scan_field_sql(mut w, table, fields[i], alias, w.columns[ids[i]].typ)?
+        scan_cols.insert(ids[i], move expr)
+    }
+    for (id, f_idx) in extra {
+        if !check_col_info(mut w, id) { return .None }
+        let expr: str = scan_field_sql(mut w, table, f_idx, alias, w.columns[id].typ)?
+        scan_cols.insert(id, move expr)
+    }
+    let sel: str = select_list(mut w, ids, scan_cols, top)?
+    let where_sql: str = if filter.len() > 0 {
+        let preds: Vec<str> = []
+        for f in filter { preds.push(emit_ex(mut w, f, scan_cols, depth + 1)?) }
+        " WHERE ${std.text.join(preds, " AND ")}"
+    } else { "" }
+    .Some("SELECT $sel FROM $table_sql AS $alias$where_sql")
+}
+
+// ---- Filter & Project ----
+
+priv fn emit_filter(mut w: SqlWriter, input: Plan, all: Vec<exec.Ex>, depth: u64, top: bool) -> Option<str> {
+    if all.len() == 0 { return emit_plan(mut w, input, depth + 1, top) }
+    // Wrap input in a derived table so outer predicates never execute ahead of inner filters or failing projections.
+    let (from_sql, cols, outs) = wrap_input(mut w, input, depth)?
+    let sel: str = select_list(mut w, outs, cols, top)?
+    let preds: Vec<str> = []
+    for e in all { preds.push(emit_ex(mut w, e, cols, depth + 1)?) }
+    .Some("SELECT $sel FROM $from_sql WHERE ${std.text.join(preds, " AND ")}")
+}
+
+priv fn emit_project(mut w: SqlWriter, input: Plan, items: Vec<(u64, exec.Ex)>, depth: u64, top: bool) -> Option<str> {
+    for (id, _) in items { if !check_col_info(mut w, id) { return .None } }
+    if input is .One {
+        if items.len() == 0 { return .Some("SELECT 1 AS \"c0\"") }
+        let empty: Map<u64, str> = Map.new()
+        let out: Vec<str> = []
+        for i in 0..items.len() {
+            let (id, e) = items[i]
+            let expr: str = typed_output_ex(mut w, e, empty, w.columns[id].typ, depth + 1)?
+            out.push("$expr AS \"c$i\"")
+        }
+        return .Some("SELECT ${std.text.join(out, ", ")}")
+    }
+    // Skip a pure identity projection so nesting stays shallow.
+    let in_outs: Vec<u64> = input.outputs()
+    if items.len() == in_outs.len() && items.len() > 0 {
+        let same: bool = for i in 0..items.len() {
+            let (id, e) = items[i]
+            if e.op != .Col || e.v.to_u64() != in_outs[i] || w.columns[id].typ != w.columns[in_outs[i]].typ {
+                break false
+            }
+        } else { true }
+        if same { return emit_plan(mut w, input, depth + 1, top) }
+    }
+    let (from_sql, cols, _) = wrap_input(mut w, input, depth)?
+    if items.len() == 0 { return .Some("SELECT 1 AS \"c0\" FROM $from_sql") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let (id, e) = items[i]
+        let expr: str = if top || needs_result_cast(w.columns[id].typ) {
+            typed_output_ex(mut w, e, cols, w.columns[id].typ, depth + 1)?
+        } else {
+            emit_ex(mut w, e, cols, depth + 1)?
+        }
+        out.push("$expr AS \"c$i\"")
+    }
+    .Some("SELECT ${std.text.join(out, ", ")} FROM $from_sql")
+}
+
+// ---- Join & Region ----
+
+/// Verifies `JoinInfo` flags that are never translatable or require enclosing context.
+priv fn check_join_flags(mut w: SqlWriter, join: JoinInfo) -> bool {
+    if join.depend { let _ = refuse(mut w, "dependent join"); return false }
+    if join.nearest || join.lone { let _ = refuse(mut w, "ASOF join"); return false }
+    if join.positional { let _ = refuse(mut w, "POSITIONAL join"); return false }
+    if join.latest is .Some(_) && !w.in_agg { let _ = refuse(mut w, "latest join outside aggregate"); return false }
+    if join.single && join.kind != .Left { let _ = refuse(mut w, "single flag on non-Left join"); return false }
+    if join.null_aware && !(join.kind is .Anti | .Mark) { let _ = refuse(mut w, "null_aware flag on ${join.kind} join"); return false }
+    true
+}
+
+/// For a `null_aware` Anti/Mark join, extracts either `.Some((left_ex, right_ex))` for a single equality separating
+/// the two sides, or `.None` when `on` is `[Op.Null]` (meaning `NULL [NOT] IN (SELECT ...)`). Fails otherwise.
+priv fn split_null_aware(mut w: SqlWriter, on: Vec<exec.Ex>, right_outs: Vec<u64>) -> Option<Option<(exec.Ex, exec.Ex)>> {
+    if on.len() != 1 {
+        let _ = refuse(mut w, "null_aware join with ${on.len()} conditions")
+        return .None
+    }
+    let e: view exec.Ex = on[0]
+    if e.op == .Null { return .Some(.None) }
+    if e.op != .Eq || e.args.len() != 2 {
+        let _ = refuse(mut w, "null_aware join without Eq")
+        return .None
+    }
+    let (a, b): (exec.Ex, exec.Ex) = (e.args[0].clone(), e.args[1].clone())
+    if a.within(right_outs) && !b.touches(right_outs) { return .Some(.Some((move b, move a))) }
+    if b.within(right_outs) && !a.touches(right_outs) { return .Some(.Some((move a, move b))) }
+    let _ = refuse(mut w, "null_aware join key does not separate sides")
+    .None
+}
+
+/// Translates a `JoinInfo` condition list `on` with `cols`.
+priv fn join_on_sql(mut w: SqlWriter, on: Vec<exec.Ex>, cols: Map<u64, str>, depth: u64) -> Option<str> {
+    if on.len() == 0 { return .Some("TRUE") }
+    let parts: Vec<str> = []
+    for e in on { parts.push(emit_ex(mut w, e, cols, depth)?) }
+    .Some(std.text.join(parts, " AND "))
+}
+
+/// Merges `right` column mappings into a copy of `left`.
+priv fn merge_cols(left: Map<u64, str>, right: Map<u64, str>, right_outs: Vec<u64>) -> Map<u64, str> {
+    let out: Map<u64, str> = left.clone()
+    for id in right_outs {
+        if right.lookup(id) is .Some(s) { out.insert(id, s.clone()) }
+    }
+    out
+}
+
+/// Applies one join (`join`, `right`) on top of `(left_from, left_cols, left_outs)`, returning a complete SELECT
+/// yielding the join's output columns. For a `single` Left join, `keep_right` names the single right-side column
+/// needed above (if known), or `.None` to require `right.outputs().len() == 1`.
+priv fn emit_join_step(mut w: SqlWriter, left_from: str, left_cols: Map<u64, str>, left_outs: Vec<u64>, right: Plan, join: JoinInfo, depth: u64, top: bool, keep_right: Option<u64> = .None) -> Option<str> {
+    if !check_join_flags(mut w, join) { return .None }
+    let (right_from, right_cols, right_outs) = wrap_input(mut w, right, depth)?
+    let both_cols: Map<u64, str> = merge_cols(left_cols, right_cols, right_outs)
+    match join.kind {
+        .Inner | .Full => {
+            let on_sql: str = join_on_sql(mut w, join.on, both_cols, depth + 1)?
+            let outs: Vec<u64> = left_outs.clone()
+            outs.append_copy(right_outs)
+            let sel: str = select_list(mut w, outs, both_cols, top)?
+            let kw: str = if join.kind == .Inner { "INNER JOIN" } else { "FULL OUTER JOIN" }
+            .Some("SELECT $sel FROM $left_from $kw $right_from ON $on_sql")
+        }
+        .Left => {
+            if join.single {
+                // Scalar correlated subquery enforces the at-most-one-match runtime error of `join.single`.
+                let r_id: u64 = match keep_right {
+                    .Some(id) => id,
+                    .None => if right_outs.len() == 1 { right_outs[0] } else { return refuse(mut w, "single Left join with ${right_outs.len()} right columns") },
+                }
+                let on_sql: str = join_on_sql(mut w, join.on, both_cols, depth + 1)?
+                let .Some(r_expr) = right_cols.lookup(r_id) else { return refuse(mut w, "missing right column") }
+                let sub_cols: Map<u64, str> = left_cols.clone()
+                sub_cols.insert(r_id, "(SELECT $r_expr FROM $right_from WHERE $on_sql)")
+                let outs: Vec<u64> = left_outs.clone()
+                outs.push(r_id)
+                let sel: str = select_list(mut w, outs, sub_cols, top)?
+                return .Some("SELECT $sel FROM $left_from")
+            }
+            let on_sql: str = join_on_sql(mut w, join.on, both_cols, depth + 1)?
+            let outs: Vec<u64> = left_outs.clone()
+            outs.append_copy(right_outs)
+            let sel: str = select_list(mut w, outs, both_cols, top)?
+            .Some("SELECT $sel FROM $left_from LEFT OUTER JOIN $right_from ON $on_sql")
+        }
+        .Semi => {
+            let on_sql: str = join_on_sql(mut w, join.on, both_cols, depth + 1)?
+            let sel: str = select_list(mut w, left_outs, left_cols, top)?
+            .Some("SELECT $sel FROM $left_from WHERE EXISTS (SELECT 1 FROM $right_from WHERE $on_sql)")
+        }
+        .Anti => {
+            let sel: str = select_list(mut w, left_outs, left_cols, top)?
+            if !join.null_aware {
+                let on_sql: str = join_on_sql(mut w, join.on, both_cols, depth + 1)?
+                return .Some("SELECT $sel FROM $left_from WHERE NOT EXISTS (SELECT 1 FROM $right_from WHERE $on_sql)")
+            }
+            let pair: Option<(exec.Ex, exec.Ex)> = split_null_aware(mut w, join.on, right_outs)?
+            match pair {
+                .None => .Some("SELECT $sel FROM $left_from WHERE NOT EXISTS (SELECT 1 FROM $right_from)"),
+                .Some((l_ex, r_ex)) => {
+                    let l_sql: str = emit_ex(mut w, l_ex, left_cols, depth + 1)?
+                    let r_sql: str = emit_ex(mut w, r_ex, right_cols, depth + 1)?
+                    .Some("SELECT $sel FROM $left_from WHERE (($l_sql) NOT IN (SELECT $r_sql FROM $right_from))")
+                }
+            }
+        }
+        .Mark => {
+            if !check_col_info(mut w, join.mark) { return .None }
+            let mark_sql: str = if !join.null_aware {
+                let on_sql: str = join_on_sql(mut w, join.on, both_cols, depth + 1)?
+                "EXISTS (SELECT 1 FROM $right_from WHERE $on_sql)"
+            } else {
+                let pair: Option<(exec.Ex, exec.Ex)> = split_null_aware(mut w, join.on, right_outs)?
+                match pair {
+                    .None => "(CASE WHEN EXISTS (SELECT 1 FROM $right_from) THEN CAST(NULL AS BOOLEAN) ELSE FALSE END)",
+                    .Some((l_ex, r_ex)) => {
+                        let l_sql: str = emit_ex(mut w, l_ex, left_cols, depth + 1)?
+                        let r_sql: str = emit_ex(mut w, r_ex, right_cols, depth + 1)?
+                        "(($l_sql) IN (SELECT $r_sql FROM $right_from))"
+                    }
+                }
+            }
+            let out_cols: Map<u64, str> = left_cols.clone()
+            out_cols.insert(join.mark, move mark_sql)
+            let outs: Vec<u64> = left_outs.clone()
+            outs.push(join.mark)
+            let sel: str = select_list(mut w, outs, out_cols, top)?
+            .Some("SELECT $sel FROM $left_from")
+        }
+    }
+}
+
+priv fn emit_join(mut w: SqlWriter, left: Plan, right: Plan, join: JoinInfo, depth: u64, top: bool) -> Option<str> {
+    let (left_from, left_cols, left_outs) = wrap_input(mut w, left, depth)?
+    emit_join_step(mut w, left_from, left_cols, left_outs, right, join, depth, top)
+}
+
+priv fn emit_region(mut w: SqlWriter, reg: Region, depth: u64, top: bool) -> Option<str> {
+    if reg.spelled.len() > 0 { return refuse(mut w, "Region has spelled columns") }
+    if reg.parts.len() == 0 { return refuse(mut w, "empty Region") }
+    // 1. Inner-join all `reg.parts`.
+    let from_parts: Vec<str> = []
+    let cur_cols: Map<u64, str> = Map.new()
+    let cur_outs: Vec<u64> = []
+    for part in reg.parts {
+        let (p_from, p_cols, p_outs) = wrap_input(mut w, part, depth)?
+        from_parts.push(move p_from)
+        for id in p_outs {
+            if p_cols.lookup(id) is .Some(s) { cur_cols.insert(id, s.clone()) }
+            cur_outs.push(id)
+        }
+    }
+    let parts_all: Vec<exec.Ex> = []
+    let post_all: Vec<exec.Ex> = []
+    for e in reg.all {
+        if e.within(cur_outs) { parts_all.push(e.clone()) } else { post_all.push(e.clone()) }
+    }
+    let cur_from: str = std.text.join(from_parts, " INNER JOIN ")
+    // `INNER JOIN` needs `ON TRUE` between every pair when joining > 1 parts.
+    if reg.parts.len() > 1 {
+        let joined: str = from_parts[0].clone()
+        for i in 1..from_parts.len() { joined = "$joined INNER JOIN ${from_parts[i]} ON TRUE" }
+        cur_from = move joined
+    }
+    // If there are hung joins AND inner-join filters (or multiple parts), materialize inner join + parts_all first
+    // so rows dropped by inner predicates never reach hung joins (preserving failing-expression order).
+    if reg.hung.len() > 0 && (parts_all.len() > 0 || reg.parts.len() > 1) {
+        let sel: str = select_list(mut w, cur_outs, cur_cols, false)?
+        let where_sql: str = if parts_all.len() > 0 {
+            let ps: Vec<str> = []
+            for e in parts_all { ps.push(emit_ex(mut w, e, cur_cols, depth + 1)?) }
+            " WHERE ${std.text.join(ps, " AND ")}"
+        } else { "" }
+        let inner_sql: str = "SELECT $sel FROM $cur_from$where_sql"
+        let alias: str = next_alias(mut w)
+        cur_from = "($inner_sql) AS $alias"
+        cur_cols = Map.new()
+        for i in 0..cur_outs.len() { cur_cols.insert(cur_outs[i], "$alias.\"c$i\"") }
+        parts_all = []
+    }
+    // 2. Apply each hung join in order.
+    for hi in 0..reg.hung.len() {
+        let h: view Hung = reg.hung[hi]
+        let keep_single: Option<u64> = if h.join.kind == .Left && h.join.single {
+            let used: Vec<u64> = needed_from_hung(reg, hi, post_all)
+            if used.len() == 1 { .Some(used[0]) } else { return refuse(mut w, "single Left join needs ${used.len()} right columns") }
+        } else { .None }
+        let step_sql: str = emit_join_step(mut w, cur_from, cur_cols, cur_outs, h.plan, h.join, depth + 1, false, keep_single)?
+        if h.join.kind == .Left {
+            if keep_single is .Some(rid) { cur_outs.push(rid) } else { cur_outs.append_copy(h.plan.outputs()) }
+        } else if h.join.kind == .Mark { cur_outs.push(h.join.mark) }
+        let alias: str = next_alias(mut w)
+        cur_from = "($step_sql) AS $alias"
+        cur_cols = Map.new()
+        for i in 0..cur_outs.len() { cur_cols.insert(cur_outs[i], "$alias.\"c$i\"") }
+    }
+    // 3. Apply remaining predicates (`parts_all` when no hung joins, plus `post_all` over Left/Mark columns).
+    let rem_all: Vec<exec.Ex> = parts_all
+    rem_all.append_move(move post_all)
+    // 4. Evaluate `reg.made` early arithmetic expressions after joins (using `cur_cols`).
+    for (id, e) in reg.made {
+        if !check_col_info(mut w, id) { return .None }
+        let expr: str = typed_output_ex(mut w, e, cur_cols, w.columns[id].typ, depth + 1)?
+        cur_cols.insert(id, move expr)
+    }
+    let sel: str = select_list(mut w, reg.ids, cur_cols, top)?
+    let where_sql: str = if rem_all.len() > 0 {
+        let ps: Vec<str> = []
+        for e in rem_all { ps.push(emit_ex(mut w, e, cur_cols, depth + 1)?) }
+        " WHERE ${std.text.join(ps, " AND ")}"
+    } else { "" }
+    .Some("SELECT $sel FROM $cur_from$where_sql")
+}
+
+/// Returns the columns of `reg.hung[hi].plan` referenced anywhere after `hi` (later hung joins, `post_all`, `reg.made`, `reg.ids`).
+priv fn needed_from_hung(reg: Region, hi: u64, post_all: Vec<exec.Ex>) -> Vec<u64> {
+    let want: Vec<u64> = reg.ids.clone()
+    for (_, e) in reg.made { e.columns(mut want) }
+    for e in post_all { e.columns(mut want) }
+    for j in hi + 1..reg.hung.len() {
+        for e in reg.hung[j].join.on { e.columns(mut want) }
+    }
+    let out: Vec<u64> = []
+    for id in reg.hung[hi].plan.outputs() {
+        if want.contains(id) && !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+// ---- Aggregate ----
+
+priv fn emit_aggregate(mut w: SqlWriter, input: Plan, agg: AggInfo, depth: u64, top: bool) -> Option<str> {
+    let saved_in_agg: bool = w.in_agg
+    w.in_agg = true
+    let wrapped: Option<(str, Map<u64, str>, Vec<u64>)> = wrap_input(mut w, input, depth)
+    w.in_agg = saved_in_agg
+    let (in_from, in_cols, in_outs) = wrapped?
+    // Pre-compute grouping key expressions in a derived table `"qK"` so GROUP BY / GROUPING SETS / GROUPING()
+    // always reference unambiguous column aliases (never ordinals or duplicated expressions).
+    let src_from: str = in_from
+    let src_cols: Map<u64, str> = in_cols
+    let key_refs: Vec<str> = []
+    if agg.keys.len() > 0 {
+        let pre: Vec<str> = []
+        for i in 0..in_outs.len() {
+            let id: u64 = in_outs[i]
+            let .Some(s) = src_cols.lookup(id) else { return refuse(mut w, "missing agg input col") }
+            pre.push("$s AS \"i$i\"")
+        }
+        for k in 0..agg.keys.len() {
+            let (kid, ke) = agg.keys[k]
+            if !check_col_info(mut w, kid) { return .None }
+            let expr: str = typed_output_ex(mut w, ke, src_cols, w.columns[kid].typ, depth + 1)?
+            pre.push("$expr AS \"k$k\"")
+        }
+        let k_alias: str = next_alias(mut w)
+        src_from = "(SELECT ${std.text.join(pre, ", ")} FROM $src_from) AS $k_alias"
+        src_cols = Map.new()
+        for i in 0..in_outs.len() { src_cols.insert(in_outs[i], "$k_alias.\"i$i\"") }
+        for k in 0..agg.keys.len() { key_refs.push("$k_alias.\"k$k\"") }
+    }
+    let items: Vec<str> = []
+    let pos: u64 = 0
+    for k in 0..agg.keys.len() {
+        let (kid, _) = agg.keys[k]
+        let expr: str = if top && w.columns[kid].typ != .Null { cast_sql(key_refs[k], w.columns[kid].typ, mut w.why)? } else { key_refs[k].clone() }
+        items.push("$expr AS \"c$pos\"")
+        pos += 1
+    }
+    for a in agg.aggs {
+        if !check_col_info(mut w, a.id) { return .None }
+        let expr: str = emit_agg_call(mut w, a, src_cols, depth + 1)?
+        let t: exec.Type = w.columns[a.id].typ
+        let typed: str = if t != .Null { cast_sql(expr, t, mut w.why)? } else { expr }
+        items.push("$typed AS \"c$pos\"")
+        pos += 1
+    }
+    for (gid, key_pos) in agg.grouping {
+        if !check_col_info(mut w, gid) { return .None }
+        if key_pos >= key_refs.len() { return refuse(mut w, "GROUPING key out of bounds") }
+        items.push("CAST(GROUPING(${key_refs[key_pos]}) AS BIGINT) AS \"c$pos\"")
+        pos += 1
+    }
+    if items.len() == 0 { items.push("COUNT(*) AS \"c0\"") }
+    let group_sql: str = if agg.sets.len() > 0 {
+        let sets_sql: Vec<str> = []
+        for s in agg.sets {
+            let ks: Vec<str> = []
+            for p in s {
+                if p >= key_refs.len() { return refuse(mut w, "GROUPING SETS key out of bounds") }
+                ks.push(key_refs[p].clone())
+            }
+            sets_sql.push("(${std.text.join(ks, ", ")})")
+        }
+        " GROUP BY GROUPING SETS (${std.text.join(sets_sql, ", ")})"
+    } else if key_refs.len() > 0 {
+        " GROUP BY ${std.text.join(key_refs, ", ")}"
+    } else { "" }
+    .Some("SELECT ${std.text.join(items, ", ")} FROM $src_from$group_sql")
+}
+
+priv fn emit_agg_call(mut w: SqlWriter, a: exec.Agg, cols: Map<u64, str>, depth: u64) -> Option<str> {
+    // `a.keep`, `a.rival`, and `a.among` are pruning hints; the filtering operator stays above.
+    let dist: str = if a.distinct { "DISTINCT " } else { "" }
+    let call: str = match a.kind {
+        .Count => {
+            if a.arg.len() == 0 {
+                if a.distinct { return refuse(mut w, "COUNT(DISTINCT *)") }
+                "COUNT(*)"
+            } else if a.arg.len() == 1 {
+                let x: str = emit_ex(mut w, a.arg[0], cols, depth)?
+                "COUNT($dist$x)"
+            } else { return refuse(mut w, "COUNT arity") }
+        }
+        .Sum | .Min | .Max | .Avg | .StddevSamp | .VarSamp | .StddevPop | .VarPop
+        | .BitAnd | .BitOr | .BitXor | .Product | .CloseSum | .CloseAvg | .Skewness | .Kurtosis | .KurtosisPop => {
+            if a.arg.len() != 1 { return refuse(mut w, "unary aggregate arity") }
+            let x: str = emit_ex(mut w, a.arg[0], cols, depth)?
+            let name: str = agg_sql_name(a.kind)?
+            "$name($dist$x)"
+        }
+        .Any => {
+            if a.arg.len() != 1 || a.distinct { return refuse(mut w, "unsupported Any aggregate") }
+            let x: str = emit_ex(mut w, a.arg[0], cols, depth)?
+            "ANY_VALUE($x)"
+        }
+        .First => {
+            if a.arg.len() != 1 || a.distinct || a.filter.len() > 0 { return refuse(mut w, "unsupported First aggregate") }
+            let x: str = emit_ex(mut w, a.arg[0], cols, depth)?
+            "FIRST($x)"
+        }
+        .CovarPop | .CovarSamp => {
+            if a.arg.len() != 2 { return refuse(mut w, "covar arity") }
+            let x: str = emit_ex(mut w, a.arg[0], cols, depth)?
+            let y: str = emit_ex(mut w, a.arg[1], cols, depth)?
+            let name: str = if a.kind == .CovarPop { "COVAR_POP" } else { "COVAR_SAMP" }
+            "$name($dist$x, $y)"
+        }
+        .LeastBy | .MostBy => {
+            if a.arg.len() != 2 || a.distinct || a.second is .Some(_) || a.rest.len() > 0 { return refuse(mut w, "unsupported arg_min/arg_max") }
+            let x: str = emit_ex(mut w, a.arg[0], cols, depth)?
+            let y: str = emit_ex(mut w, a.arg[1], cols, depth)?
+            let name: str = if a.kind == .MostBy { "ARG_MAX" } else { "ARG_MIN" }
+            "$name($x, $y)"
+        }
+        .FirstBy(nf) | .LastBy(nf) => emit_ordered_first(mut w, a, a.kind is .LastBy(_), nf, cols, depth)?,
+        .AboutDistinct => return refuse(mut w, "approximate aggregate AboutDistinct"),
+        .Near(_) => return refuse(mut w, "approximate aggregate Near"),
+        .Quantile(_) => return refuse(mut w, "Quantile aggregate"),
+    }
+    if a.filter.len() == 0 { return .Some(move call) }
+    let fs: Vec<str> = []
+    for f in a.filter { fs.push(emit_ex(mut w, f, cols, depth)?) }
+    .Some("$call FILTER (WHERE ${std.text.join(fs, " AND ")})")
+}
+
+priv fn agg_sql_name(k: exec.AggKind) -> Option<str> {
+    match k {
+        .Count => .Some("COUNT"),
+        .Sum => .Some("SUM"),
+        .Min => .Some("MIN"),
+        .Max => .Some("MAX"),
+        .Avg => .Some("AVG"),
+        .StddevSamp => .Some("STDDEV_SAMP"),
+        .VarSamp => .Some("VAR_SAMP"),
+        .StddevPop => .Some("STDDEV_POP"),
+        .VarPop => .Some("VAR_POP"),
+        .BitAnd => .Some("BIT_AND"),
+        .BitOr => .Some("BIT_OR"),
+        .BitXor => .Some("BIT_XOR"),
+        .Product => .Some("PRODUCT"),
+        .CloseSum => .Some("FSUM"),
+        .CloseAvg => .Some("FAVG"),
+        .Skewness => .Some("SKEWNESS"),
+        .Kurtosis => .Some("KURTOSIS"),
+        .KurtosisPop => .Some("KURTOSIS_POP"),
+        .CovarPop => .Some("COVAR_POP"),
+        .CovarSamp => .Some("COVAR_SAMP"),
+        .Any | .First | .AboutDistinct | .Near(_) | .LeastBy | .MostBy | .FirstBy(_) | .LastBy(_) | .Quantile(_) => .None,
+    }
+}
+
+/// Emits `FIRST(val ORDER BY k1 DIR NULLS ..., ...)` for `.FirstBy` / `.LastBy`.
+priv fn emit_ordered_first(mut w: SqlWriter, a: exec.Agg, down1: bool, nf1: bool, cols: Map<u64, str>, depth: u64) -> Option<str> {
+    if a.distinct || a.arg.len() < 2 { return refuse(mut w, "unsupported FirstBy/LastBy") }
+    let val: str = emit_ex(mut w, a.arg[0], cols, depth)?
+    let order_specs: Vec<(exec.Ex, bool, bool)> = [(a.arg[1].clone(), down1, nf1)]
+    if a.second is .Some((d2, n2)) {
+        if a.arg.len() != 3 || a.rest.len() > 0 { return refuse(mut w, "malformed FirstBy second") }
+        order_specs.push((a.arg[2].clone(), d2, n2))
+    } else if a.rest.len() > 0 {
+        if a.arg.len() != 2 + a.rest.len() { return refuse(mut w, "malformed FirstBy rest") }
+        for i in 0..a.rest.len() { order_specs.push((a.arg[2 + i].clone(), a.rest[i].0, a.rest[i].1)) }
+    } else if a.arg.len() != 2 {
+        return refuse(mut w, "malformed FirstBy arity")
+    }
+    let keys: Vec<str> = []
+    for (kex, down, nf) in order_specs {
+        // `by_text` / `by_several` insert a dummy constant `0` as the first key when ordering by text.
+        if kex.op == .Const && order_specs.len() > 1 { continue }
+        if kex.op == .Const { return refuse(mut w, "constant ORDER BY key in FirstBy") }
+        let ks: str = emit_ex(mut w, kex, cols, depth)?
+        let dir: str = if down { "DESC" } else { "ASC" }
+        let nul: str = if nf { "NULLS FIRST" } else { "NULLS LAST" }
+        keys.push("$ks $dir $nul")
+    }
+    if keys.len() == 0 { return refuse(mut w, "empty ORDER BY in FirstBy") }
+    .Some("FIRST($val ORDER BY ${std.text.join(keys, ", ")})")
+}
+
+// ---- Sort ----
+
+priv fn format_sort_key(mut w: SqlWriter, k: exec.SortKey, cols: Map<u64, str>) -> Option<str> {
+    let .Some(expr) = cols.lookup(k.id) else { return refuse(mut w, "missing sort key #${k.id}") }
+    let dir: str = if k.descending { "DESC" } else { "ASC" }
+    let nul: str = if k.nulls_first { "NULLS FIRST" } else { "NULLS LAST" }
+    .Some("$expr $dir $nul")
+}
+
+priv fn emit_sort(mut w: SqlWriter, input: Plan, keys: Vec<exec.SortKey>, limit: Option<u64>, offset: u64, depth: u64, top: bool) -> Option<str> {
+    if keys.len() == 0 && limit is .None && offset == 0 { return emit_plan(mut w, input, depth + 1, top) }
+    let (from_sql, cols, outs) = wrap_input(mut w, input, depth)?
+    let sel: str = select_list(mut w, outs, cols, top)?
+    let order_sql: str = if keys.len() > 0 {
+        let ks: Vec<str> = []
+        for k in keys { ks.push(format_sort_key(mut w, k, cols)?) }
+        " ORDER BY ${std.text.join(ks, ", ")}"
+    } else { "" }
+    let limit_sql: str = if limit is .Some(n) { " LIMIT $n" } else { "" }
+    let offset_sql: str = if offset > 0 { " OFFSET $offset" } else { "" }
+    .Some("SELECT $sel FROM $from_sql$order_sql$limit_sql$offset_sql")
+}
+
+// ---- Set operations ----
+
+priv fn emit_set(mut w: SqlWriter, kind: exec.SetKind, left: Plan, right: Plan, ids: Vec<u64>, left_ids: Vec<u64>, right_ids: Vec<u64>, depth: u64) -> Option<str> {
+    if ids.len() == 0 || ids.len() != left_ids.len() || ids.len() != right_ids.len() {
+        return refuse(mut w, "malformed Set columns")
+    }
+    for id in ids { if !check_col_info(mut w, id) { return .None } }
+    let (l_from, l_cols, _) = wrap_input(mut w, left, depth)?
+    let (r_from, r_cols, _) = wrap_input(mut w, right, depth)?
+    let l_items: Vec<str> = []
+    let r_items: Vec<str> = []
+    for i in 0..ids.len() {
+        let t: exec.Type = w.columns[ids[i]].typ
+        let .Some(le) = l_cols.lookup(left_ids[i]) else { return refuse(mut w, "missing left Set column") }
+        let .Some(re) = r_cols.lookup(right_ids[i]) else { return refuse(mut w, "missing right Set column") }
+        let lc: str = if t != .Null { cast_sql(le, t, mut w.why)? } else { le.clone() }
+        let rc: str = if t != .Null { cast_sql(re, t, mut w.why)? } else { re.clone() }
+        l_items.push("$lc AS \"c$i\"")
+        r_items.push("$rc AS \"c$i\"")
+    }
+    let op_sql: str = match kind {
+        .UnionAll => "UNION ALL",
+        .Intersect => "INTERSECT",
+        .IntersectAll => "INTERSECT ALL",
+        .Except => "EXCEPT",
+        .ExceptAll => "EXCEPT ALL",
+    }
+    let alias: str = next_alias(mut w)
+    let out_items: Vec<str> = ["$alias.\"c$i\" AS \"c$i\"" for i in 0..ids.len()]
+    .Some("SELECT ${std.text.join(out_items, ", ")} FROM ((SELECT ${std.text.join(l_items, ", ")} FROM $l_from) $op_sql (SELECT ${std.text.join(r_items, ", ")} FROM $r_from)) AS $alias")
+}
+
+// ---- Window ----
+
+priv fn emit_window(mut w: SqlWriter, input: Plan, calls: Vec<exec.WindowCall>, depth: u64, top: bool) -> Option<str> {
+    let (from_sql, cols, outs) = wrap_input(mut w, input, depth)?
+    let items: Vec<str> = []
+    let pos: u64 = 0
+    for id in outs {
+        if !check_col_info(mut w, id) { return .None }
+        let .Some(expr) = cols.lookup(id) else { return refuse(mut w, "missing window input column") }
+        let shown: str = if top && w.columns[id].typ != .Null { cast_sql(expr, w.columns[id].typ, mut w.why)? } else { expr.clone() }
+        items.push("$shown AS \"c$pos\"")
+        pos += 1
+    }
+    for c in calls {
+        if !check_col_info(mut w, c.id) { return .None }
+        let call_expr: str = emit_window_call(mut w, c, cols)?
+        let t: exec.Type = w.columns[c.id].typ
+        let shown: str = if t != .Null { cast_sql(call_expr, t, mut w.why)? } else { call_expr }
+        items.push("$shown AS \"c$pos\"")
+        pos += 1
+    }
+    if items.len() == 0 { items.push("1 AS \"c0\"") }
+    .Some("SELECT ${std.text.join(items, ", ")} FROM $from_sql")
+}
+
+priv fn col_ref(mut w: SqlWriter, cols: Map<u64, str>, id: u64) -> Option<str> {
+    match cols.lookup(id) {
+        .Some(s) => .Some(s.clone()),
+        .None => refuse(mut w, "missing window column #$id"),
+    }
+}
+
+priv fn emit_window_call(mut w: SqlWriter, c: exec.WindowCall, cols: Map<u64, str>) -> Option<str> {
+    if c.rank.len() > 0 || c.distinct || c.loose || c.once {
+        return refuse(mut w, "unsupported window flags")
+    }
+    if c.keep.len() > 0 && !(c.kind is .Aggregate(_)) { return refuse(mut w, "FILTER on non-aggregate window") }
+    if c.keep.len() > 1 { return refuse(mut w, "multiple window filters") }
+    if c.skip && !(c.kind is .Lag | .Lead | .FirstValue | .LastValue | .NthValue) {
+        return refuse(mut w, "IGNORE NULLS on unsupported window function")
+    }
+    let n_expr: Option<str> = if c.varies {
+        if c.offsets.len() == 0 { return refuse(mut w, "missing dynamic window offset") }
+        .Some(col_ref(mut w, cols, c.offsets[c.offsets.len() - 1])?)
+    } else { .None }
+    let nulls_clause: str = if c.skip { " IGNORE NULLS" } else { "" }
+    let (fn_sql, takes_frame): (str, bool) = match c.kind {
+        .RowNumber => {
+            if c.args.len() != 0 { return refuse(mut w, "ROW_NUMBER arity") }
+            ("ROW_NUMBER()", false)
+        }
+        .Rank => {
+            if c.args.len() != 0 { return refuse(mut w, "RANK arity") }
+            ("RANK()", false)
+        }
+        .DenseRank => {
+            if c.args.len() != 0 { return refuse(mut w, "DENSE_RANK arity") }
+            ("DENSE_RANK()", false)
+        }
+        .PercentRank => {
+            if c.args.len() != 0 { return refuse(mut w, "PERCENT_RANK arity") }
+            ("PERCENT_RANK()", false)
+        }
+        .CumeDist => {
+            if c.args.len() != 0 { return refuse(mut w, "CUME_DIST arity") }
+            ("CUME_DIST()", false)
+        }
+        .Ntile => {
+            let n_sql: str = n_expr ?? "CAST(${c.n} AS BIGINT)"
+            ("NTILE($n_sql)", false)
+        }
+        .Lag | .Lead => {
+            if c.args.len() != 1 { return refuse(mut w, "LAG/LEAD arity") }
+            let name: str = if c.kind == .Lag { "LAG" } else { "LEAD" }
+            let a: str = col_ref(mut w, cols, c.args[0])?
+            let n_sql: str = n_expr ?? "CAST(${c.n} AS BIGINT)"
+            if c.fallback.len() == 1 {
+                let fb: str = col_ref(mut w, cols, c.fallback[0])?
+                ("$name($a, $n_sql, $fb)$nulls_clause", false)
+            } else if c.fallback.len() == 0 {
+                ("$name($a, $n_sql)$nulls_clause", false)
+            } else { return refuse(mut w, "LAG/LEAD fallback arity") }
+        }
+        .FirstValue => {
+            if c.args.len() != 1 { return refuse(mut w, "FIRST_VALUE arity") }
+            let a: str = col_ref(mut w, cols, c.args[0])?
+            ("FIRST_VALUE($a)$nulls_clause", true)
+        }
+        .LastValue => {
+            if c.args.len() != 1 { return refuse(mut w, "LAST_VALUE arity") }
+            let a: str = col_ref(mut w, cols, c.args[0])?
+            ("LAST_VALUE($a)$nulls_clause", true)
+        }
+        .NthValue => {
+            if c.args.len() != 1 { return refuse(mut w, "NTH_VALUE arity") }
+            let a: str = col_ref(mut w, cols, c.args[0])?
+            let n_sql: str = n_expr ?? "CAST(${c.n} AS BIGINT)"
+            ("NTH_VALUE($a, $n_sql)$nulls_clause", true)
+        }
+        .Aggregate(ak) => {
+            let .Some(name) = agg_sql_name(ak) else { return refuse(mut w, "unsupported window aggregate $ak") }
+            let call: str = if ak == .Count && c.args.len() == 0 {
+                "COUNT(*)"
+            } else if ak is .CovarPop | .CovarSamp {
+                if c.args.len() != 2 { return refuse(mut w, "window covar arity") }
+                let a: str = col_ref(mut w, cols, c.args[0])?
+                let b: str = col_ref(mut w, cols, c.args[1])?
+                "$name($a, $b)"
+            } else {
+                if c.args.len() != 1 { return refuse(mut w, "window aggregate arity") }
+                let a: str = col_ref(mut w, cols, c.args[0])?
+                "$name($a)"
+            }
+            if c.keep.len() == 1 {
+                let k: str = col_ref(mut w, cols, c.keep[0])?
+                ("$call FILTER (WHERE $k)", true)
+            } else { (move call, true) }
+        }
+        .AcceptKeys | .Fill | .List | .Join | .Ranked(_) => return refuse(mut w, "unsupported window kind ${c.kind}"),
+    }
+    let spec: Vec<str> = []
+    if c.partition.len() > 0 {
+        let ps: Vec<str> = []
+        for pid in c.partition { ps.push(col_ref(mut w, cols, pid)?) }
+        spec.push("PARTITION BY ${std.text.join(ps, ", ")}")
+    }
+    if c.order.len() > 0 {
+        let os: Vec<str> = []
+        for k in c.order { os.push(format_sort_key(mut w, k, cols)?) }
+        spec.push("ORDER BY ${std.text.join(os, ", ")}")
+    }
+    if takes_frame {
+        let frame_sql: str = emit_window_frame(mut w, c, cols)?
+        spec.push(move frame_sql)
+    }
+    .Some("$fn_sql OVER (${std.text.join(spec, " ")})")
+}
+
+priv fn emit_window_frame(mut w: SqlWriter, c: exec.WindowCall, cols: Map<u64, str>) -> Option<str> {
+    let is_rows: bool = c.from is .Row(_) | .Own { way: .Rows, .. } || c.to is .Row(_) | .Own { way: .Rows, .. }
+    let is_groups: bool = c.from is .Group(_) | .Own { way: .Groups, .. } || c.to is .Group(_) | .Own { way: .Groups, .. }
+    let is_range: bool = c.from is .Near { .. } | .Own { way: .Keys, .. } || c.to is .Near { .. } | .Own { way: .Keys, .. }
+    if (if is_rows { 1u64 } else { 0u64 }) + (if is_groups { 1u64 } else { 0u64 }) + (if is_range { 1u64 } else { 0u64 }) > 1 {
+        return refuse(mut w, "mixed window frame units")
+    }
+    if is_rows && (c.from == .Peers || c.to == .Peers) { return refuse(mut w, "ROWS frame with Peers edge") }
+    let unit: str = if is_rows { "ROWS" } else if is_groups { "GROUPS" } else { "RANGE" }
+    let from_sql: str = emit_frame_edge(mut w, c.from, c, cols)?
+    let to_sql: str = emit_frame_edge(mut w, c.to, c, cols)?
+    let excl: str = match c.hole {
+        .Nothing => " EXCLUDE NO OTHERS",
+        .Row => " EXCLUDE CURRENT ROW",
+        .Group => " EXCLUDE GROUP",
+        .Ties => " EXCLUDE TIES",
+    }
+    .Some("$unit BETWEEN $from_sql AND $to_sql$excl")
+}
+
+priv fn emit_frame_edge(mut w: SqlWriter, edge: exec.FrameEdge, c: exec.WindowCall, cols: Map<u64, str>) -> Option<str> {
+    match edge {
+        .Start => .Some("UNBOUNDED PRECEDING"),
+        .End => .Some("UNBOUNDED FOLLOWING"),
+        .Peers => .Some("CURRENT ROW"),
+        .Row(n) | .Group(n) => {
+            if n == 0 { .Some("CURRENT ROW") }
+            else if n == std.i64.MIN { refuse(mut w, "frame offset overflow") }
+            else if n < 0 { .Some("${0 - n} PRECEDING") }
+            else { .Some("$n FOLLOWING") }
+        }
+        .Near { by, months } => emit_range_near(mut w, by, months, c),
+        .Own { way, back, at } => {
+            if at >= c.offsets.len() { return refuse(mut w, "window offset index out of bounds") }
+            if way == .Keys && c.order.len() != 1 { return refuse(mut w, "RANGE Own without single ORDER BY key") }
+            let o: str = col_ref(mut w, cols, c.offsets[at])?
+            .Some("$o ${if back { "PRECEDING" } else { "FOLLOWING" }}")
+        }
+    }
+}
+
+priv fn emit_range_near(mut w: SqlWriter, by: i64, months: i64, c: exec.WindowCall) -> Option<str> {
+    if c.order.len() != 1 { return refuse(mut w, "RANGE offset without single ORDER BY key") }
+    let key_id: u64 = c.order[0].id
+    if key_id >= w.columns.len() { return refuse(mut w, "window order key out of bounds") }
+    let kt: exec.Type = w.columns[key_id].typ
+    if kt == .Double {
+        if months != 0 { return refuse(mut w, "RANGE months on DOUBLE") }
+        let d: f64 = std.f64.from_bits(by.to_u64())
+        if !std.f64.is_finite(d) { return refuse(mut w, "non-finite RANGE offset") }
+        let back: bool = (by.to_u64() >> 63) == 1
+        let mag: f64 = d.abs()
+        let lit: str = double_const_sql(mag.to_bits().to_i64(), mut w.why)?
+        return .Some("$lit ${if back { "PRECEDING" } else { "FOLLOWING" }}")
+    }
+    if (months < 0 && by > 0) || (months > 0 && by < 0) { return refuse(mut w, "mixed-sign RANGE interval") }
+    if by == std.i64.MIN || months == std.i64.MIN { return refuse(mut w, "RANGE offset overflow") }
+    let back: bool = months < 0 || (months == 0 && by < 0)
+    let ab: i64 = if by < 0 { 0 - by } else { by }
+    let am: i64 = if months < 0 { 0 - months } else { months }
+    let dir: str = if back { "PRECEDING" } else { "FOLLOWING" }
+    match kt {
+        .Int => if am == 0 { .Some("CAST($ab AS BIGINT) $dir") } else { refuse(mut w, "RANGE months on BIGINT") },
+        .Decimal { precision, scale } if precision >= 1 && precision <= 38 && am == 0 => {
+            let digits: str = exec.Wide.of(ab).show(scale)
+            .Some("CAST('$digits' AS DECIMAL($precision, $scale)) $dir")
+        }
+        .Date => {
+            if am == 0 { return .Some("CAST($ab AS BIGINT) $dir") }
+            let sp = exec.Span { months: am, days: ab, micros: 0 }
+            let s: str = exec.show_span(sp)
+            if exec.parse_span(std.bytes.of_str(s)) != .Some(sp) { return refuse(mut w, "RANGE date interval failed round-trip") }
+            .Some("CAST('$s' AS INTERVAL) $dir")
+        }
+        .Timestamp | .TimestampTz => {
+            let sp = exec.Span { months: am, days: 0, micros: ab }
+            let s: str = exec.show_span(sp)
+            if exec.parse_span(std.bytes.of_str(s)) != .Some(sp) { return refuse(mut w, "RANGE timestamp interval failed round-trip") }
+            .Some("CAST('$s' AS INTERVAL) $dir")
+        }
+        _ => refuse(mut w, "unsupported RANGE key type ${kt.name()}"),
+    }
+}
