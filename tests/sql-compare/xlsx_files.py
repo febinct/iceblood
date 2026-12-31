@@ -643,13 +643,13 @@ def check_million_rows(root):
     # Measure DuckDB in a subprocess so we get isolated peak RSS too
     d_script = (
         "import duckdb, resource, time\n"
-        "c = duckdb.connect(); c.execute('INSTALL excel; LOAD excel; SET enable_progress_bar = false')\n"
+        "c = duckdb.connect(); c.execute('INSTALL excel; LOAD excel; SET enable_progress_bar = false;')\n"
         f"t0 = time.monotonic(); res = c.execute({sql!r}).fetchall(); dt = time.monotonic() - t0\n"
         "rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "print(res[0][0], int(res[0][1]), int(res[0][2]), f'{dt:.2f}', rss)\n"
     )
     dr = subprocess.run([sys.executable, "-c", d_script], capture_output=True, text=True, timeout=300, check=True)
-    d_cnt, d_sid, d_sv, duck_s, duck_rss = dr.stdout.splitlines()[-1].split()
+    d_cnt, d_sid, d_sv, duck_s, duck_rss = dr.stdout.strip().split()
     i_cnt, i_sid, i_sv = int(float(i_rows[0][0])), int(float(i_rows[0][1])), int(float(i_rows[0][2]))
     assert (i_cnt, i_sid, i_sv) == (int(d_cnt), int(d_sid), int(d_sv)), f"1M mismatch: {(i_cnt, i_sid, i_sv)} vs {(d_cnt, d_sid, d_sv)}"
 
