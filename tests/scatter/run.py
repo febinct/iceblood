@@ -71,13 +71,20 @@ QUERIES = [
     "SELECT count(*) FROM s.t WHERE g NOT IN (SELECT g FROM s.keys)",
     "SELECT count(*) FROM s.t WHERE g NOT IN (SELECT g FROM s.keys WHERE g IS NOT NULL)",
     "SELECT d.label, k.g, count(*) FROM s.t t JOIN s.dim d ON t.h = d.h JOIN s.keys k ON t.g = k.g GROUP BY 1, 2 ORDER BY 1, 2",
+    # Top-N: each node's first rows of its slice, in order again. Orders without ties, so that one answer is right.
+    "SELECT g, v FROM s.t ORDER BY v DESC, k LIMIT 5",
+    "SELECT k, g FROM s.t ORDER BY k LIMIT 10 OFFSET 7",
+    "SELECT k, v, x FROM s.t WHERE h = 2 ORDER BY x DESC, k DESC LIMIT 12",
+    "SELECT t.k, d.label FROM s.t t JOIN s.dim d ON t.h = d.h WHERE d.w > 15 ORDER BY t.v, t.k LIMIT 8",
+    "SELECT k FROM s.t WHERE g = 'a' ORDER BY k DESC LIMIT 9500",
 ]
 # Not scattered: no exact partial result, or no aggregate right over the scan. They must still be right.
 LOCAL = [
     "SELECT count(DISTINCT g) FROM s.t",
     "SELECT avg(DISTINCT v) FROM s.t",
     "SELECT a.g, count(*) FROM s.t a JOIN s.t b ON a.k = b.k GROUP BY a.g ORDER BY a.g",
-    "SELECT g, v FROM s.t ORDER BY v DESC, k LIMIT 5",
+    # A top-N of more rows than a node sends, and a limit without an order, which has no one answer.
+    "SELECT k FROM s.t ORDER BY k LIMIT 20000",
     # The big table on a side whose rows a join doesn't keep alone, inside a subquery that is checked, or read twice.
     "SELECT d.label, count(t.k) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label",
     # count(*) counts the small side's unmatched rows, which every node would add again if this were scattered.

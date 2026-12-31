@@ -23,6 +23,9 @@ priv struct Slice {
 
 priv const SCATTER_SETTING: str = "scatter_servers"
 
+/// The most rows of a top-N that each server sends: its `LIMIT` and `OFFSET` together.
+priv const SCATTER_TOP_ROWS: u64 = 10000
+
 /// The servers that [[SCATTER_SETTING]] names, in its order.
 priv fn scatter_servers(l: Lake) -> Vec<str> {
     for (name, value) in l.kept.options {
@@ -40,10 +43,9 @@ priv fn scatter_servers(l: Lake) -> Vec<str> {
 /// `p` with every aggregate over a scan that can be scattered over `servers` scattered, and the rest as it was.
 priv fn scattered(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<str>>) -> Plan {
     if servers.len() == 0 { return p.clone() }
-    if p is .Aggregate { .. } {
-        if scatter_aggregate(mut r, p, servers, paths) is .Some(q) { return q }
-        return p.clone()
-    }
+    if p is .Aggregate { .. } { if scatter_aggregate(mut r, p, servers, paths) is .Some(q) { return q } }
+    if p is .Sort { limit: .Some(_), .. } { if scatter_top(mut r, p, servers, paths) is .Some(q) { return q } }
+    // What can't be scattered as a whole may have parts that can: each of them makes its own rows exactly.
     let kids: Vec<Plan> = p.inputs()
     if kids.len() == 0 { return p.clone() }
     let next: Vec<Plan> = []
@@ -51,11 +53,9 @@ priv fn scattered(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<str>
     p.over(move next)
 }
 
-/// The final aggregate over the union of each server's partial one, if `p` is an aggregate whose scan can be split.
+/// The final aggregate over the union of each server's partial one, if `p` is an aggregate whose input can be split.
 priv fn scatter_aggregate(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<str>>) -> Option<Plan> {
     let .Aggregate { input, agg: asked } = p else { return .None }
-    let table: u64 = sliced_table(r, input)?
-    let read: Vec<u64> = scatter_scanned(input)
     if asked.sets.len() > 0 || asked.grouping.len() > 0 { return .None }
     for a in asked.aggs {
         if a.distinct || a.filter.len() > 0 { return .None }
@@ -69,40 +69,13 @@ priv fn scatter_aggregate(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<
         let (apart, s) = means_apart(mut r, asked)?
         (move apart, .Some(move s))
     } else { (asked.clone(), .None) }
-    let files: Vec<str> = slice_files(r, table)?
-    let n: u64 = std.num.min(servers.len(), files.len())
-    if n < 2 { return .None }
-    // Every table that the servers read goes by its whole name, as they have none of this session's `USE`, at its snapshot.
-    let snapshots: Vec<(u64, i64)> = []
-    for t in read {
-        if t >= paths.len() || paths[t].len() == 0 || t >= r.tables.len() { return .None }
-        let .Some(snap) = r.tables[t].table.snapshot else { return .None }
-        if r.tables[t].remote is .Some(_) { return .None }
-        snapshots.push((t, snap.id))
-    }
-    let names: Vec<Option<Vec<str>>> = [if read.contains(i) { .Some(paths[i].clone()) } else { .None } for i in 0..r.tables.len()]
-    // Each server's partial aggregate, with columns of its own.
-    let parts: Vec<Plan> = []
-    for k in 0..n {
-        let keys: Vec<(u64, exec.Ex)> = []
-        for (id, e) in agg.keys { keys.push((new_id(mut r, r.columns[id].typ), e.clone())) }
-        let aggs: Vec<exec.Agg> = []
-        for a in agg.aggs { aggs.push(exec.Agg { id: new_id(mut r, r.columns[a.id].typ), kind: a.kind, arg: a.arg.clone() }) }
-        let part: Plan = Plan.Aggregate { input: input.clone(), agg: AggInfo { keys: move keys, aggs: move aggs } }
-        let mine: Vec<str> = [files[i].clone() for i in 0..files.len() if i % n == k]
-        let slices: Vec<Slice> = [Slice { table: t, snapshot: snap, files: if t == table { mine.clone() } else { [] } } for (t, snap) in snapshots]
-        let .Ok((sql, opaque)) = plan_sql_with_ctes_opaque(part, r.columns, r.tables, names, r.shared, [], slices) else { return .None }
-        let (est, raw) = estimate_remote_plan(part, r.tables)
-        parts.push(Plan.Remote { server: servers[k].clone(), sql: move sql, ids: part.outputs(), estimate: est / n.to_f64(), raw: raw, subplan: .Some(Box.new(move part)), opaque: move opaque })
-    }
-    // Their union, two at a time.
-    let all: Plan = parts[0].clone()
-    let ids: Vec<u64> = parts[0].outputs()
-    for k in 1..parts.len() {
-        let next: Vec<u64> = [new_id(mut r, r.columns[id].typ) for id in ids]
-        all = Plan.Set { kind: .UnionAll, left: move all, right: parts[k].clone(), ids: next.clone(), left_ids: ids.clone(), right_ids: parts[k].outputs() }
-        ids = move next
-    }
+    // The partial aggregate, with columns of its own.
+    let keys: Vec<(u64, exec.Ex)> = []
+    for (id, e) in agg.keys { keys.push((new_id(mut r, r.columns[id].typ), e.clone())) }
+    let aggs: Vec<exec.Agg> = []
+    for a in agg.aggs { aggs.push(exec.Agg { id: new_id(mut r, r.columns[a.id].typ), kind: a.kind, arg: a.arg.clone() }) }
+    let part: Plan = Plan.Aggregate { input: input.clone(), agg: AggInfo { keys: move keys, aggs: move aggs } }
+    let (all, ids) = scatter_union(mut r, input, part, servers, paths)?
     // The final aggregate gives the columns the first one gave: counts add up, sums too, and the least and the most stay so.
     let keys: Vec<(u64, exec.Ex)> = []
     for i in 0..agg.keys.len() {
@@ -125,6 +98,63 @@ priv fn scatter_aggregate(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<
         items.push((id, made ?? exec.Ex.col(id, r.columns[id].typ)))
     }
     .Some(Plan.Project { input: move merged, items: move items })
+}
+
+/// The first rows of an order, `p`, as each server's first rows of its slice, put in order once more: a row that comes after
+/// the first `limit + offset` of its server can't be among the first of all.
+priv fn scatter_top(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<str>>) -> Option<Plan> {
+    let .Sort { input, keys, limit: .Some(limit), offset } = p else { return .None }
+    if keys.len() == 0 || limit + offset > SCATTER_TOP_ROWS { return .None }
+    let ids: Vec<u64> = input.outputs()
+    for k in keys { if !ids.contains(k.id) { return .None } }
+    let part: Plan = Plan.Sort { input: input.clone(), keys: keys.clone(), limit: .Some(limit + offset), offset: 0 }
+    let (all, got) = scatter_union(mut r, input, part, servers, paths)?
+    let merged_keys: Vec<exec.SortKey> = []
+    for k in keys {
+        let i: u64 = ids.find_index(|x: u64| -> bool { x == k.id })?
+        merged_keys.push(exec.SortKey { id: got[i], descending: k.descending, nulls_first: k.nulls_first })
+    }
+    let merged: Plan = Plan.Sort { input: move all, keys: move merged_keys, limit: .Some(limit), offset: offset }
+    .Some(Plan.Project { input: move merged, items: [(ids[i], exec.Ex.col(got[i], r.columns[got[i]].typ)) for i in 0..ids.len()] })
+}
+
+/// `part`, a plan over `input`, run by each of `servers` over a slice of the files of `input`'s table to split, and the
+/// union of what they give, with columns of its own in the order of `part`'s. None if `input` can't be split.
+priv fn scatter_union(mut r: Runner, input: Plan, part: Plan, servers: Vec<str>, paths: Vec<Vec<str>>) -> Option<(Plan, Vec<u64>)> {
+    let table: u64 = sliced_table(r, input)?
+    let read: Vec<u64> = scatter_scanned(input)
+    let files: Vec<str> = slice_files(r, table)?
+    let n: u64 = std.num.min(servers.len(), files.len())
+    if n < 2 { return .None }
+    // Every table that the servers read goes by its whole name, as they have none of this session's `USE`, at its snapshot.
+    let snapshots: Vec<(u64, i64)> = []
+    for t in read {
+        if t >= paths.len() || paths[t].len() == 0 || t >= r.tables.len() { return .None }
+        let .Some(snap) = r.tables[t].table.snapshot else { return .None }
+        if r.tables[t].remote is .Some(_) { return .None }
+        snapshots.push((t, snap.id))
+    }
+    let names: Vec<Option<Vec<str>>> = [if read.contains(i) { .Some(paths[i].clone()) } else { .None } for i in 0..r.tables.len()]
+    let outs: Vec<u64> = part.outputs()
+    let parts: Vec<Plan> = []
+    for k in 0..n {
+        // Each server's part under columns of its own.
+        let mine: Plan = Plan.Project { input: part.clone(), items: [(new_id(mut r, r.columns[o].typ), exec.Ex.col(o, r.columns[o].typ)) for o in outs] }
+        let files_k: Vec<str> = [files[i].clone() for i in 0..files.len() if i % n == k]
+        let slices: Vec<Slice> = [Slice { table: t, snapshot: snap, files: if t == table { files_k.clone() } else { [] } } for (t, snap) in snapshots]
+        let .Ok((sql, opaque)) = plan_sql_with_ctes_opaque(mine, r.columns, r.tables, names, r.shared, [], slices) else { return .None }
+        let (est, raw) = estimate_remote_plan(mine, r.tables)
+        parts.push(Plan.Remote { server: servers[k].clone(), sql: move sql, ids: mine.outputs(), estimate: est / n.to_f64(), raw: raw, subplan: .Some(Box.new(move mine)), opaque: move opaque })
+    }
+    // Their union, two at a time.
+    let all: Plan = parts[0].clone()
+    let ids: Vec<u64> = parts[0].outputs()
+    for k in 1..parts.len() {
+        let next: Vec<u64> = [new_id(mut r, r.columns[id].typ) for id in ids]
+        all = Plan.Set { kind: .UnionAll, left: move all, right: parts[k].clone(), ids: next.clone(), left_ids: ids.clone(), right_ids: parts[k].outputs() }
+        ids = move next
+    }
+    .Some((move all, move ids))
 }
 
 /// The tables that `p` scans, each once.
