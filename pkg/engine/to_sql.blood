@@ -52,9 +52,10 @@ priv fn plan_sql_with_ctes_opaque(
     names: Vec<Option<Vec<str>>>,
     shared: Vec<Plan>,
     bundled: Vec<u64>,
+    slices: Vec<Slice> = [],
 ) -> Result<(str, Vec<bool>), str> {
     let outs: Vec<u64> = p.outputs()
-    let w = SqlWriter { columns: columns, tables: tables, names: names, shared: shared }
+    let w = SqlWriter { columns: columns, tables: tables, names: names, shared: shared, slices: slices.clone() }
     let cte_defs: Vec<str> = []
     for q in bundled {
         if q >= w.shared.len() { return .Err("shared CTE index out of bounds") }
@@ -86,6 +87,8 @@ priv struct SqlWriter {
     priv next_q: u64 = 0,
     priv in_agg: bool = false,
     priv why: str = "",
+    /// Scans to read at a snapshot and from some of their files only: see [[Slice]].
+    priv slices: Vec<Slice> = [],
 }
 
 priv fn next_alias(mut w: SqlWriter) -> str {
@@ -443,12 +446,19 @@ priv fn emit_scan(mut w: SqlWriter, table: u64, ids: Vec<u64>, fields: Vec<u64>,
         scan_cols.insert(id, move expr)
     }
     let sel: str = select_list(mut w, ids, scan_cols, top)?
-    let where_sql: str = if filter.len() > 0 {
-        let preds: Vec<str> = []
-        for f in filter { preds.push(emit_ex(mut w, f, scan_cols, depth + 1)?) }
-        " WHERE ${std.text.join(preds, " AND ")}"
-    } else { "" }
-    .Some("SELECT $sel FROM $table_sql AS $alias$where_sql")
+    let preds: Vec<str> = []
+    for f in filter { preds.push(emit_ex(mut w, f, scan_cols, depth + 1)?) }
+    let at_sql: str = ""
+    for sl in w.slices {
+        if sl.table != table { continue }
+        if sl.files.len() == 0 { return refuse(mut w, "empty slice") }
+        at_sql = " AT (VERSION => ${sl.snapshot})"
+        let named: Vec<str> = []
+        for u in sl.files { named.push(quote_text(u)?) }
+        preds.push("$alias.filename IN (${std.text.join(named, ", ")})")
+    }
+    let where_sql: str = if preds.len() > 0 { " WHERE ${std.text.join(preds, " AND ")}" } else { "" }
+    .Some("SELECT $sel FROM $table_sql AS $alias$at_sql$where_sql")
 }
 
 // ---- Filter & Project ----
