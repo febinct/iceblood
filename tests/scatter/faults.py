@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Scattered queries while nodes and their storage fail, against the same queries on one node.
+
+Each node reads the warehouse through an s3sim of its own, so that one node's storage can be slowed down or made to fail
+(`/_sim/set`). Whatever fails, a scattered query gives the single-node answer or fails with an error: never another answer,
+and never hangs. Slow storage and storage that fails now and then are retried to the answer; a node that stops fails the
+queries it was in, and one that comes back is used again; a commit while fragments run goes through and leaves their answer
+as it was. Faults that come in the middle of a query wait for a fragment to read, not for a time, and the test checks the
+query was still running. That fragments read the snapshot planned, whatever commits come first, is `run.py`'s to check.
+
+Usage: python3 tests/scatter/faults.py /path/to/iceblood /path/to/s3sim
+"""
+import os, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
+
+if len(sys.argv) < 3: sys.exit('usage: python3 tests/scatter/faults.py ICEBLOOD S3SIM')
+BIN, S3SIM = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+WH = 's3://wh/lake'
+# A server whose storage always fails gives up after about 70 s of retries; a scattered query asks a few more times.
+LIMIT_S = 180
+FAILED = 0
+PROCS = []
+
+
+def check(label, ok, detail: object = '') -> None:
+    global FAILED
+    if not ok: FAILED += 1
+    print(f"{'ok    ' if ok else 'FAIL  '}{label}" + ('' if ok else f': {str(detail)[:600]}'), flush=True)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def wait_http(url):
+    for _ in range(200):
+        try:
+            urllib.request.urlopen(url, timeout=1).read()
+            return
+        except OSError:
+            time.sleep(0.05)
+    sys.exit(f'{url} did not come up')
+
+
+def store_env(port):
+    return dict(os.environ, AWS_ENDPOINT_URL=f'http://127.0.0.1:{port}', AWS_ACCESS_KEY_ID='k', AWS_SECRET_ACCESS_KEY='s', AWS_REGION='us-east-1')
+
+
+def start_store(root):
+    port = free_port()
+    p = subprocess.Popen([S3SIM, '--port', str(port), root], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    PROCS.append(p)
+    wait_http(f'http://127.0.0.1:{port}/_sim/stats')
+    return port
+
+
+def knobs(port, **k):
+    q = '&'.join(f"{a.replace('_', '-')}={b}" for a, b in k.items())
+    urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/_sim/set?{q}', method='POST'), timeout=5).read()
+
+
+class Node:
+    def __init__(self, root):
+        self.store = start_store(root)
+        self.port = free_port()
+        self.proc = None
+        self.start()
+
+    def start(self):
+        self.proc = subprocess.Popen([BIN, 'serve', '--folder', WH, '--listen', f'127.0.0.1:{self.port}', '--no-init'],
+                                     env=store_env(self.store), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        PROCS.append(self.proc)
+        wait_http(f'http://127.0.0.1:{self.port}/v1/server')
+
+    def kill(self):
+        # The front and its engines, as a machine that goes away.
+        p = self.proc
+        assert p is not None
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        p.wait(timeout=10)
+
+
+def cli(store, sql, init=None):
+    """(exit code, rows, error, seconds); exit code None when it didn't end in time."""
+    args = [BIN, '--folder', WH] + (['--init', init] if init else ['--no-init']) + [sql]
+    t = time.time()
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=LIMIT_S, env=store_env(store))
+    except subprocess.TimeoutExpired:
+        return None, '', 'no answer in time', time.time() - t
+    rows = '\n'.join(l for l in p.stdout.splitlines() if not l.startswith('time_us='))
+    return p.returncode, rows, p.stderr.strip(), time.time() - t
+
+
+def right_or_failed(label, got, want, exact=False):
+    """Never another answer and never a hang; with `exact`, the answer itself."""
+    code, rows, err, secs = got
+    if code is None: check(f'{label}: ends', False, f'still running after {LIMIT_S} s'); return
+    if code == 0: check(f'{label}: the single-node answer', rows == want, f'{rows!r} != {want!r}')
+    else: check(f'{label}: an answer, not an error' if exact else f'{label}: fails with an error, not another answer', not exact and len(err) > 0, err)
+    print(f'        {"answered" if code == 0 else "failed: " + err[:160]} in {secs:.1f} s', flush=True)
+
+
+QUERIES = [
+    "SELECT g, count(*), sum(v), avg(x), min(d), max(d) FROM s.t GROUP BY g ORDER BY g",
+    "SELECT d.label, count(*), sum(t.v) FROM s.t t JOIN s.dim d ON t.h = d.h GROUP BY d.label ORDER BY d.label",
+    "SELECT k, v FROM s.t ORDER BY v DESC, k LIMIT 7",
+]
+
+
+def asked(store):
+    """Whether the store has been asked for anything since its last reset: a server keeps the data files it has read, so
+    a fragment may read only its table's metadata."""
+    log = urllib.request.urlopen(f'http://127.0.0.1:{store}/_sim/log', timeout=5).read().decode()
+    return any(l.split()[1:2] == ['GET'] for l in log.splitlines())
+
+
+def during(store, q, init, stores, act):
+    """Runs `q` and, once one of `stores` is asked for something by a fragment, `act()`; checks that `q` was still running then.
+    Gives `q`'s result. Waiting for a read, not for a time, keeps the fault in the middle of the query however fast it is."""
+    for st in stores:
+        urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{st}/_sim/reset', method='POST'), timeout=5).read()
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault('r', cli(store, q, init)))
+    t.start()
+    while t.is_alive() and not any(asked(st) for st in stores): time.sleep(0.02)
+    running = t.is_alive()
+    act()
+    t.join()
+    check('the query is still running when the fault comes, its fragments reading', running, f"it ended in {out['r'][3]:.1f} s")
+    return out['r']
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix='iceblood-faults-')
+    root = os.path.join(tmp, 'store')
+    os.makedirs(os.path.join(root, 'wh'))
+    coord_store = start_store(root)
+    setup = ["CREATE TABLE s.t (k BIGINT, g VARCHAR, h INT, v BIGINT, x DECIMAL(12, 2), d DATE)"]
+    for b in range(9):
+        setup.append(f"INSERT INTO s.t SELECT i, ['a','b','c','d'][1 + i % 4], (i % 3)::INT, (i * 7) % 1000, (i % 97) * 1.25, DATE '2026-01-01' + (i % 120)::INT FROM range({b * 20000}, {(b + 1) * 20000}) r(i)")
+    setup += ["DELETE FROM s.t WHERE k % 37 = 0",
+              "CREATE TABLE s.dim (h INT, label VARCHAR)", "INSERT INTO s.dim VALUES (0, 'zero'), (1, 'one'), (NULL, 'none')"]
+    for q in setup:
+        code, _, err, _ = cli(coord_store, q)
+        if code: sys.exit(f'setup failed: {q}: {err}')
+    nodes = [Node(root) for _ in range(3)]
+    init = os.path.join(tmp, 'init.sql')
+    with open(init, 'w') as f:
+        for i, n in enumerate(nodes): f.write(f"ATTACH 'http://127.0.0.1:{n.port}' AS n{i + 1} (TYPE iceblood);\n")
+        f.write("SET scatter_servers = 'n1, n2, n3';\n")
+    want = {q: cli(coord_store, q)[1] for q in QUERIES}
+
+    def each(label, exact=False):
+        for q in QUERIES: right_or_failed(f'{label} | {q[:60]}', cli(coord_store, q, init), want[q], exact)
+
+    _, plan, _, _ = cli(coord_store, 'EXPLAIN ANALYZE ' + QUERIES[0], init)
+    check('the queries scatter over the three nodes', all(f'REMOTE n{i}' in plan for i in (1, 2, 3)), plan[-600:])
+    each('healthy', exact=True)
+
+    knobs(nodes[1].store, latency_us=150000, jitter_us=50000)
+    each('one node slow', exact=True)
+    knobs(nodes[1].store, latency_us=0, jitter_us=0)
+
+    knobs(nodes[1].store, fail_every=3)
+    each('one node: every third read 503')
+    knobs(nodes[1].store, fail_every=1)
+    each('one node: every read 503')
+    knobs(nodes[1].store, fail_every=0)
+    each('storage healthy again', exact=True)
+
+    nodes[2].kill()
+    each('a node down')
+    nodes[2].start()
+    each('the node back', exact=True)
+
+    # A node that goes away while its fragment runs: slow storage keeps the fragment going for a while.
+    knobs(nodes[2].store, latency_us=1500000)
+    q = QUERIES[0]
+    right_or_failed(f'a node killed mid-query | {q[:60]}', during(coord_store, q, init, [nodes[2].store], nodes[2].kill), want[q])
+    knobs(nodes[2].store, latency_us=0)
+    nodes[2].start()
+    each('after the kill, the node back', exact=True)
+
+    # A commit while fragments run: they read the snapshot planned before it.
+    q = "SELECT count(*), sum(v) FROM s.t"
+    before = cli(coord_store, q)[1]
+    for n in nodes: knobs(n.store, latency_us=1500000)
+    committed = []
+    def commit():
+        code, _, err, _ = cli(coord_store, "INSERT INTO s.t SELECT i, 'z', 0, 1, 1.0, DATE '2026-01-01' FROM range(900000, 901000) r(i)")
+        committed.append((code, err))
+    code, rows, err, _ = during(coord_store, q, init, [n.store for n in nodes], commit)
+    check('a commit while fragments run goes through', committed[0][0] == 0, committed[0][1])
+    for n in nodes: knobs(n.store, latency_us=0)
+    check('a commit while fragments run: the answer of the snapshot before it', code == 0 and rows == before, err or f'{rows!r} != {before!r}')
+    after = cli(coord_store, q)[1]
+    check('after the commit, its rows are in', cli(coord_store, q, init)[1] == after and after != before, after)
+
+
+try:
+    main()
+finally:
+    for p in PROCS:
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError): p.kill()
+print('all passed' if FAILED == 0 else f'{FAILED} failed')
+sys.exit(1 if FAILED else 0)
