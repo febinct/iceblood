@@ -4,6 +4,8 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 ## Benchmarks
 
+As of December 31, 2026, iceblood is the fastest Iceberg engine in [ClickBench](https://benchmark.clickhouse.com/#storage=+iceberg&category=-joke), ClickHouse's public benchmark: first on all nine machines by its combined score.
+
 ### Local Parquet: TPC-H SF100
 
 <!-- results of README.md -->
@@ -69,6 +71,18 @@ ATTACH 'sales' AS prod (
     URI 'https://catalog.example.com/api/catalog'
 );
 USE prod.shop;
+```
+
+### Join with a running server
+
+```sql
+ATTACH 'https://sql.example.com' AS far (TYPE iceblood, TOKEN getenv('TOKEN'));
+
+SELECT c.name, sum(o.total)
+FROM customers c
+JOIN far.shop.orders o ON o.customer = c.id
+WHERE o.day >= DATE '2026-12-01'
+GROUP BY c.name;
 ```
 
 ### Apply a change feed
