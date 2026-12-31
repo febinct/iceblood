@@ -1,6 +1,6 @@
 # Distributed execution: design
 
-Status: revision 5. Layers 1 and 2 (scattered aggregates, joins with small sides and top-N over attached servers) are
+Status: revision 6. Layers 1 and 2 (scattered aggregates, joins with small sides and top-N over attached servers) are
 implemented on febinct/iceblood `cluster/m0`;
 the control-plane state (`pkg/cluster`) too. Tracking issue: febinct/iceblood#9.
 
@@ -23,6 +23,8 @@ References (commits pinned):
 | Spark | AQE (`sql/core/.../adaptive/`) | Re-planning between materialized stages from statistics, rows only through capped side channels (scalar subqueries, dynamic partition pruning); task retry from stage outputs |
 | DuckDB | serialization specs (`src/include/duckdb/storage/serialization/*.json`) | A spec beside the code, generated codecs, numbered properties with defaults, versioned compatibility |
 | Iceberg on Spark | `SparkDistributedDataScan` | Manifest planning on executors for large tables |
+| FoundationDB | `fdbrpc/sim2.cpp`, `flow/include/flow/Buggify.h`, `fdbserver/workloads/` | Deterministic simulation of a whole cluster in one process, BUGGIFY, swizzle-clogging, workloads composed with faults, the unseed check, recovery as the normal path, Ratekeeper |
+| TigerBeetle | `src/vopr.zig`, `src/testing/`, `docs/TIGER_STYLE.md` | Swarm testing, faults limited to survivable ones, safety then liveness phases, an auditor of acceptable outcomes, a canary that must fail, limits on everything, assertion density, nondeterminism injected by one place |
 | iceblood | `114b4984` | Everything below the cut |
 
 ## Revision 5: upstream first, in layers
@@ -48,7 +50,11 @@ on those instead of beside them.
    not only with the CLI's one statement per process: a server's sessions share caches (`iceberg.Listings`), and the first
    version of upstream #1941 was right in the CLI and wrong in a server.
 6. **Every fix has a test that fails without it.**
-7. **Follow upstream's distributed work.** Where it lands, the fork takes it and retires its own; what carries over are the
+7. **Simulation first** (revision 6): a change to the distributed path is tested on a simulated cluster, from one seed that
+   reproduces it, under randomized faults, against the single-node answer: [Testing and robustness](#testing-and-robustness).
+8. **A limit on everything, and no silent one**: every bound has a name, a value and a reason that `EXPLAIN` shows when it
+   keeps a query on one server.
+9. **Follow upstream's distributed work.** Where it lands, the fork takes it and retires its own; what carries over are the
    correctness rules of the reviews below and the tests.
 
 ### Layers
@@ -128,6 +134,76 @@ tables for servers that have none of the session's `USE`.
 | [#1937](https://github.com/nicosuave/iceblood/pull/1937) | `filename`, `_row_id` through `iceberg_scan` | open |
 | [#1938](https://github.com/nicosuave/iceblood/pull/1938) | the specification's tables as tests | open |
 | [#1941](https://github.com/nicosuave/iceblood/pull/1941) | a server reading only its slice's files | open |
+
+## Testing and robustness
+
+Revision 6 takes FoundationDB's and TigerBeetle's way of testing, which both build into the system rather than around it.
+
+### What both do
+
+- **One seed reproduces a whole cluster run.** FoundationDB runs every role as an actor on a simulated network, disk and
+  clock in one process (`Sim2`); TigerBeetle's VOPR runs a cluster on one thread with time in ticks. A failure prints its
+  seed, and the seed replays it exactly. Simulated time skips idle waits, so hours of failures take seconds.
+- **Faults are randomized per run.** FoundationDB's BUGGIFY turns code sites into deliberate misbehavior in simulation only
+  (each site on for a run with 25 % chance, firing 25 % of the times it is reached); swizzle-clogging clogs connections one by
+  one and unclogs them in another order. TigerBeetle's swarm testing draws every fault rate per seed (packet loss 0–30 %,
+  storage faults 0–10 %, …), so each seed is different weather.
+- **Only faults the system should survive.** TigerBeetle's ClusterFaultAtlas never makes data unrecoverable, so every
+  failure is a bug and none is expected.
+- **Safety, then liveness.** After a budget of faults, TigerBeetle heals a random core and requires it to converge in a
+  bounded time.
+- **Oracles.** FoundationDB's workloads check cheap invariants (Cycle: a ring of keys stays a ring); TigerBeetle's auditor
+  rebuilds the expected state and keeps, for an ambiguous request, the set of acceptable outcomes.
+- **Determinism is itself checked**: FoundationDB runs a seed twice and compares a final random draw ("unseed").
+- **The infrastructure is tested too**: TigerBeetle runs a canary fuzzer that must fail.
+- **Volume**: FoundationDB runs tens of thousands of simulations a night (Joshua); TigerBeetle's fleet of about 1,000 cores
+  soaks every release over a weekend.
+
+### What iceblood has for it
+
+Blood's `std.sim` is such a simulator already: a network (`SimNetStore`, `NetFaults`: resets, `EAGAIN`, short I/O,
+delay and jitter, connect timeouts), a clock (`ClockCtrl.advance`) and a disk (`SimFsFaults`: `EIO` on the n-th write,
+sync or read, `ENOSPC`, dropped dirty pages, sub-sector tears), all drawn from a tape whose choice `0` is the healthy path,
+so a failing run **shrinks** to the fewest faults that still fail. `pkg/objstore` runs its network loop on it
+(`faults_tests.blood`), the server has model tests that explore every interleaving (`fleet_model_tests.blood`), and
+`apps/s3sim` is an object store with latency, tail and stall knobs.
+
+### What the distributed layer takes
+
+| Idea | Source | Now | Next |
+|---|---|---|---|
+| Differential oracle: the scattered answer equals one server's at the same snapshot | FDB, TB | `tests/scatter/run.py`, fixed shapes | random queries from a seed: aggregates, joins, top-N, `NOT IN` with NULLs |
+| A rule broken on purpose must fail the tests | TB canary | by hand, once per rule | a planted bug the harness must always catch |
+| Faults on real processes | TB Vortex | none | a node killed mid-query, a slow node, one node's object store failing, a commit while fragments run: exact or a typed error, never wrong, never hung |
+| Simulated cluster from one seed | FDB `Sim2`, TB VOPR | `pkg/cluster` property tests | coordinator, servers and `s3sim` in one process on `std.sim`; seed and commit printed on failure |
+| Swarm faults and BUGGIFY | FDB, TB | none | per-seed fault rates; sites in `scatter.blood`: one file per server, shuffled server order, tiny result batches, slow reads |
+| Survivable faults only | TB | none | object store: 503, timeouts, slow and short reads, corrupt bytes caught by size or checksum; catalog: commit conflicts and ambiguous commits |
+| Safety then liveness | TB | none | after K ticks of faults heal a core; every query ends, done or with a typed error, with no leaked lease or queue entry |
+| Determinism check | FDB unseed | none | each seed run twice, event hashes compared |
+
+### Architecture it confirms or adds
+
+- **One place injects all nondeterminism** (TigerBeetle: the primary assigns timestamps). The coordinator already does:
+  the snapshot is pinned with `AT (VERSION => …)`, it assigns files, and fragments refuse `random()` and time-zone
+  functions. A server's answer is a function of its fragment and its files.
+- **Recovery is the normal path** (FoundationDB). A failed fragment fails the query today; next, the query runs again under
+  a new epoch and answers from the old one are dropped (`pkg/cluster` has the epochs).
+- **Admission at the front door** (FoundationDB's Ratekeeper): servers report queue depth on heartbeats, and the
+  coordinator holds new fragments while a server is over its depth.
+- **A limit on everything** (TigerBeetle): named bounds with reasons. Today: `SCATTER_TOP_ROWS`, `MAX_REFUSED`,
+  `MAX_EARLY`. A silent one found: `plan_sql` refuses SQL over 1 MiB, and a slice's `filename IN (…)` grows with its files
+  (about 200 bytes each), so past about 5,000 files per server a fragment is refused and the query runs on one server
+  without saying why. Next: a named maximum that `EXPLAIN` reports, and slices written more compactly.
+- **Assertion density** (TigerBeetle): pair assertions on the merge (a partial result's columns and rows checked when sent
+  and when merged) and negative-space ones (no fragment answers twice, no answer after a cancel, an epoch never decreases).
+
+### Order
+
+1. Faults on real processes in `tests/scatter`.
+2. Random queries for the differential oracle.
+3. The named limits, the 1 MiB one first, and the assertions.
+4. The simulated cluster on `std.sim`: swarm faults, BUGGIFY sites, liveness phase, determinism check.
+5. Running again under a new epoch; admission from heartbeats.
 
 ## Terms
 
