@@ -1,0 +1,54 @@
+/// The pure parts of scattering, over many random cases: how files go to servers, and to fragments.
+namespace engine
+
+/// `n` files of random sizes and name lengths from seed `seed`, sorted by name as [[slice_files]] gives them.
+priv fn scatter_test_files(seed: u64, n: u64) -> Vec<(str, u64)> {
+    // A generator of 31 bits, whose products fit in 64: Blood traps what overflows.
+    let x: u64 = (seed * 7919 + 1) % 2147483648
+    let out: Vec<(str, u64)> = []
+    for i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let size: u64 = match x % 4 { 0 => 0, 1 => (x >> 4) % 100, 2 => (x >> 4) % 100000, _ => (x >> 2) % 100000000 }
+        let pad: str = std.text.repeat("p", (x >> 8) % 60)
+        out.push(("s3://b/t/data/$pad-${100000 + i}.parquet", size))
+    }
+    out.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) }
+    out
+}
+
+test "files go to servers by bytes, each to one, none over an even share and one file" {
+    for seed in 0..300 {
+        let files: Vec<(str, u64)> = scatter_test_files(seed, seed % 41 + 1)
+        for n in [1u64, 2, 3, 5, 8] {
+            // by_size asserts its bound itself; here too, and that ties of no bytes are shared out.
+            let owner: Vec<u64> = by_size(files, n)
+            assert owner.len() == files.len()
+            let count: Vec<u64> = [0 for _ in 0..n]
+            for k in owner { count[k] += 1 }
+            if files.len() >= n { for c in count { assert c > 0 } }
+        }
+    }
+}
+
+test "fragments name each file once, within their budget" {
+    for seed in 0..300 {
+        let files: Vec<(str, u64)> = scatter_test_files(seed, seed % 97 + 1)
+        let n: u64 = seed % 4 + 1
+        let owner: Vec<u64> = by_size(files, n)
+        for budget in [1u64, 60, 200, 1000, 1_000_000] {
+            let frags: Vec<(u64, Vec<str>)> = scatter_fragments(files, owner, n, budget)
+            let names: Vec<str> = []
+            for (_, fs) in frags { for f in fs { names.push(f.clone()) } }
+            names.sort()
+            assert names == [f.0.clone() for f in files]
+            if budget == 1_000_000 { assert frags.len() == std.num.min(n, files.len()) }
+            if budget == 1 { assert frags.len() == files.len() }
+        }
+    }
+}
+
+test "two fragments' names fit in what a fragment's SQL may have" {
+    assert SCATTER_NAMES_BYTES * 2 <= MAX_SQL_LEN
+    assert SCATTER_FRAGMENTS_MAX >= 2
+    assert SCATTER_TOP_ROWS > 0
+}

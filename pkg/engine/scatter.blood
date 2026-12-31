@@ -94,6 +94,7 @@ priv fn scatter_aggregate(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<
     for a in agg.aggs { aggs.push(exec.Agg { id: new_id(mut r, r.columns[a.id].typ), kind: a.kind, arg: a.arg.clone() }) }
     let part: Plan = Plan.Aggregate { input: input.clone(), agg: AggInfo { keys: move keys, aggs: move aggs } }
     let (all, ids) = match scatter_union(mut r, input, part, servers, paths) { .Ok(x) => x, .Err(why) => { return .Err(why) } }
+    assert ids.len() == agg.keys.len() + agg.aggs.len()
     // The final aggregate gives the columns the first one gave: counts add up, sums too, and the least and the most stay so.
     let keys: Vec<(u64, exec.Ex)> = []
     for i in 0..agg.keys.len() {
@@ -128,6 +129,7 @@ priv fn scatter_top(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<st
     for k in keys { if !ids.contains(k.id) { return .Err("an order by what its input doesn't give") } }
     let part: Plan = Plan.Sort { input: input.clone(), keys: keys.clone(), limit: .Some(limit + offset), offset: 0 }
     let (all, got) = match scatter_union(mut r, input, part, servers, paths) { .Ok(x) => x, .Err(why) => { return .Err(why) } }
+    assert got.len() == ids.len()
     let merged_keys: Vec<exec.SortKey> = []
     for k in keys {
         let .Some(i) = ids.find_index(|x: u64| -> bool { x == k.id }) else { return .Err("an order by what its input doesn't give") }
@@ -149,24 +151,7 @@ priv fn scatter_union(mut r: Runner, input: Plan, part: Plan, servers: Vec<str>,
     let n: u64 = std.num.min(servers.len(), files.len())
     if n < 2 { return .Err("$name, the table to split, has ${files.len()} data file${if files.len() == 1 { "" } else { "s" }}") }
     let owner: Vec<u64> = by_size(files, n)
-    // Each server's files, in fragments that name [[SCATTER_NAMES_BYTES]] at most; a file of a longer name goes alone.
-    let frags: Vec<(u64, Vec<str>)> = []
-    for k in 0..n {
-        let chunk: Vec<str> = []
-        let bytes: u64 = 0
-        for i in 0..files.len() {
-            if owner[i] != k { continue }
-            // The name quoted, and the comma after it.
-            let b: u64 = files[i].0.len() + 4
-            if chunk.len() > 0 && bytes + b > SCATTER_NAMES_BYTES {
-                frags.push((k, std.mem.take(mut chunk)))
-                bytes = 0
-            }
-            bytes += b
-            chunk.push(files[i].0.clone())
-        }
-        if chunk.len() > 0 { frags.push((k, move chunk)) }
-    }
+    let frags: Vec<(u64, Vec<str>)> = scatter_fragments(files, owner, n, SCATTER_NAMES_BYTES)
     if frags.len() > SCATTER_FRAGMENTS_MAX { return .Err("the ${files.len()} files of $name would take ${frags.len()} fragments, over $SCATTER_FRAGMENTS_MAX") }
     // Every table that the servers read goes by its whole name, as they have none of this session's `USE`, at its snapshot.
     let snapshots: Vec<(u64, i64)> = []
@@ -190,6 +175,8 @@ priv fn scatter_union(mut r: Runner, input: Plan, part: Plan, servers: Vec<str>,
         let (est, raw) = estimate_remote_plan(mine, r.tables)
         parts.push(Plan.Remote { server: servers[k].clone(), sql: move sql, ids: mine.outputs(), estimate: est / frags.len().to_f64(), raw: raw, subplan: .Some(Box.new(move mine)), opaque: move opaque })
     }
+    assert parts.len() == frags.len()
+    for q in parts { assert q.outputs().len() == outs.len() }
     // Their union, two at a time.
     let all: Plan = parts[0].clone()
     let ids: Vec<u64> = parts[0].outputs()
@@ -198,6 +185,7 @@ priv fn scatter_union(mut r: Runner, input: Plan, part: Plan, servers: Vec<str>,
         all = Plan.Set { kind: .UnionAll, left: move all, right: parts[k].clone(), ids: next.clone(), left_ids: ids.clone(), right_ids: parts[k].outputs() }
         ids = move next
     }
+    assert ids.len() == outs.len()
     .Ok((move all, move ids))
 }
 
@@ -271,16 +259,74 @@ priv fn by_size(files: Vec<(str, u64)>, n: u64) -> Vec<u64> {
         let by: Ordering = files[b].1.cmp(files[a].1)
         if by != .Equal { by } else { files[a].0.cmp(files[b].0) }
     } }
+    assert n > 0
     let load: Vec<u64> = [0 for _ in 0..n]
+    let count: Vec<u64> = [0 for _ in 0..n]
     let owner: Vec<u64> = [0 for _ in 0..files.len()]
     for i in order {
+        // The fewest bytes, and of those the fewest files, so that files of no bytes are shared out too.
         let least: u64 = 0
-        for k in 1..n { if load[k] < load[least] { least = k } }
+        for k in 1..n { if load[k] < load[least] || (load[k] == load[least] && count[k] < count[least]) { least = k } }
         owner[i] = least
         load[least] += files[i].1
+        count[least] += 1
     }
+    // No server more than an even share and one file, by what `owner` gives, not by the tally that chose it:
+    // bytes * n <= total + n * largest.
+    let total: u64 = 0
+    let largest: u64 = 0
+    let given: Vec<u64> = [0 for _ in 0..n]
+    for i in 0..files.len() {
+        assert owner[i] < n
+        given[owner[i]] += files[i].1
+        total += files[i].1
+        largest = std.num.max(largest, files[i].1)
+    }
+    for k in 0..n { assert given[k] * n <= total + n * largest }
     owner
 }
+
+/// The files of each of `n` servers, as `owner` gives them, in fragments that name `budget` bytes at most, a file of a longer
+/// name alone; in the servers' order and the files'. Every file is in one fragment, and every fragment has a file.
+priv fn scatter_fragments(files: Vec<(str, u64)>, owner: Vec<u64>, n: u64, budget: u64) -> Vec<(u64, Vec<str>)> {
+    assert owner.len() == files.len()
+    let frags: Vec<(u64, Vec<u64>)> = []
+    let sizes: Vec<u64> = []
+    for k in 0..n {
+        let chunk: Vec<u64> = []
+        let bytes: u64 = 0
+        for i in 0..files.len() {
+            assert owner[i] < n
+            if owner[i] != k { continue }
+            let b: u64 = scatter_named_bytes(files[i].0)
+            if chunk.len() > 0 && bytes + b > budget {
+                frags.push((k, std.mem.take(mut chunk)))
+                sizes.push(bytes)
+                bytes = 0
+            }
+            bytes += b
+            chunk.push(i)
+        }
+        if chunk.len() > 0 { frags.push((k, move chunk)); sizes.push(bytes) }
+    }
+    // Every file once, in a fragment of its server; no fragment empty, nor over the budget but with one file.
+    let seen: Vec<u64> = [0 for _ in 0..files.len()]
+    for j in 0..frags.len() {
+        let (k, fs) = frags[j]
+        assert fs.len() > 0
+        assert sizes[j] <= budget || fs.len() == 1
+        if j > 0 { assert frags[j - 1].0 <= k }
+        for i in fs {
+            assert owner[i] == k
+            seen[i] += 1
+        }
+    }
+    for c in seen { assert c == 1 }
+    [(k, [files[i].0.clone() for i in fs]) for (k, fs) in frags]
+}
+
+/// What naming file `name` adds to a fragment: the name quoted, and the comma after it.
+priv fn scatter_named_bytes(name: str) -> u64 { name.len() + 4 }
 
 /// The data files of local Iceberg table `table` at its snapshot and their bytes, sorted by name, if all of them are known.
 priv fn slice_files(r: Runner, table: u64) -> Result<Vec<(str, u64)>, str> {
