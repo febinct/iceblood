@@ -248,6 +248,13 @@ priv fn remote_said_types(types: [exec.Type], shapes: [Vec<tabular.Part>], enums
     out
 }
 
+/// A reader of the result whose schema message is `message`, with the types that an answer has, and the names of its SQL types.
+priv fn told_reader(message: [u8]) -> (exec.ArrowReader, Vec<str>) fails { exec.Error } {
+    let typed: exec.ArrowReader = exec.ArrowReader.start(message)?
+    let (_, types, shapes) = typed.columns()
+    (exec.ArrowReader.start(message, true)?, remote_said_types(types, shapes, typed.enums()))
+}
+
 /// Creates a minimal [[Runner]] wrapping a pre-built [[exec.Context]] for an [[Answer]].
 priv fn remote_runner(move ctx: exec.Context, opt: scan.ScanOptions) -> Runner {
     Runner {
@@ -258,13 +265,11 @@ priv fn remote_runner(move ctx: exec.Context, opt: scan.ScanOptions) -> Runner {
     }
 }
 
-/// Appends decoded `batch` columns into `mem_cols`/`mem_dicts`, converting `.Enum` ordinals to text labels.
+/// Appends decoded `batch` columns of the types `raw_types` into `mem_cols`/`mem_dicts`.
 @overflow(wrap)
 priv fn append_remote_batch(
     batch: exec.Rows,
     b_dicts: Vec<parquet.StrTable>,
-    enum_cols: [Option<u32>],
-    enums: [Vec<str>],
     mut mem_cols: Vec<exec.Col>,
     mut mem_dicts: Vec<parquet.StrTable>,
 ) -> u64 {
@@ -273,21 +278,6 @@ priv fn append_remote_batch(
     let added_bytes: u64 = 0
     for c in 0..batch.cols.len() {
         let col: view exec.Col = batch.cols[c]
-        if enum_cols[c] is .Some(ek) {
-            let labels: view Vec<str> = enums[ek.to_u64()]
-            let vals: Vec<i64> = Vec.filled<i64>(n, 0)
-            for i in 0..n {
-                if !col.has(i) { continue }
-                let ord: u64 = col.vals[i].to_u64()
-                let label: str = if ord < labels.len() { labels[ord].clone() } else { "" }
-                vals[i] = mem_dicts[c].add(std.bytes.of_str(label)).to_i64()
-                added_bytes += label.len()
-            }
-            let txt_col = exec.Col { typ: .Text, vals: move vals, nulls: col.nulls, valid: col.valid.clone(), dict: 0 }
-            added_bytes += txt_col.bytes()
-            mem_cols[c].join(txt_col)
-            continue
-        }
         if col.typ.is_bytes() {
             let vals: Vec<i64> = Vec.filled<i64>(n, 0)
             for i in 0..n {
@@ -373,7 +363,7 @@ priv fn run_remote_statement(
         sent_sql,
         param_bytes,
         qid,
-        client.QueryOptions { max_streams: max_streams, transaction: tx_id.clone() },
+        client.QueryOptions { max_streams: max_streams, transaction: tx_id.clone(), sql_types: true },
         || pool.stopped(),
     )
     let q: client.Query = match move q_res {
@@ -401,8 +391,8 @@ priv fn run_remote_statement(
         }
     }
 
-    let reader_res: Result<exec.ArrowReader, exec.Error> = try exec.ArrowReader.start(first_msg.bytes.view_of())
-    let reader: exec.ArrowReader = match move reader_res {
+    let reader_res: Result<(exec.ArrowReader, Vec<str>), exec.Error> = try told_reader(first_msg.bytes.view_of())
+    let (reader, said_types) = match move reader_res {
         .Ok(r) => move r
         .Err(ae) => {
             ls.conn.finish(move q)
@@ -411,25 +401,10 @@ priv fn run_remote_statement(
         }
     }
 
-    let (names, raw_types, shapes) = reader.columns()
-    let enums: Vec<Vec<str>> = reader.enums()
-    let said_types: Vec<str> = remote_said_types(raw_types, shapes, enums)
+    let (names, types, shapes) = reader.columns()
     let ncols: u64 = names.len()
-    let types: Vec<exec.Type> = Vec.with_capacity<exec.Type>(ncols)
-    let kept_types: Vec<exec.Type> = Vec.with_capacity<exec.Type>(ncols)
-    let enum_cols: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(ncols)
+    let kept_types: Vec<exec.Type> = [t.kept() for t in types]
     let ids: Vec<u64> = [c for c in 0..ncols]
-    for c in 0..ncols {
-        if raw_types[c] is .Enum(ek) {
-            types.push(.Text)
-            kept_types.push(.Text)
-            enum_cols.push(.Some(ek))
-        } else {
-            types.push(raw_types[c])
-            kept_types.push(raw_types[c].kept())
-            enum_cols.push(.None)
-        }
-    }
 
     let ctx: exec.Context = exec.Context.new(j.limits.scan.workers)
     ctx.shapes = shapes.clone()
@@ -484,7 +459,7 @@ priv fn run_remote_statement(
                 }
                 let bn: u64 = b_rows.n
                 if bn > 0 {
-                    mem_bytes += append_remote_batch(b_rows, b_dicts, enum_cols, enums, mut mem_cols, mut mem_dicts)
+                    mem_bytes += append_remote_batch(b_rows, b_dicts, mut mem_cols, mut mem_dicts)
                     mem_rows += bn
                     total_rows += bn
                     if mem_bytes >= spill_at && mem_rows > 0 {

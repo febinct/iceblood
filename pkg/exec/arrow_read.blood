@@ -120,6 +120,8 @@ priv struct BatchCursor {
     priv stream: u64,
     /// Remaining decompression budget for this batch.
     priv room: u64,
+    /// Remaining decoded output allocation budget for this batch.
+    priv out_room: u64,
 }
 
 // FlatBuffer MessageHeader discriminants
@@ -159,6 +161,8 @@ priv const TAG_LARGE_LIST_VIEW: u8 = 26
 priv const MAX_BATCH_ROWS: u64 = 0x7fff_ffff
 /// Maximum total decompressed bytes per batch (512 MiB).
 priv const MAX_UNPACKED_BYTES: u64 = 536_870_912
+/// Maximum total decoded output vector bytes allocated per batch (1 GiB).
+priv const MAX_BATCH_OUT_BYTES: u64 = 1_073_741_824
 /// Maximum FlatBuffer schema node budget to prevent DAG-bomb schemas.
 priv const MAX_SCHEMA_BUDGET: u64 = 65_536
 priv const MIN_SCHEMA_BUDGET: u64 = 64
@@ -198,13 +202,42 @@ priv fn add_checked(a: u64, b: u64) -> u64 fails { Error } {
     a + b
 }
 
-/// Reads the schema message that starts a stream.
-pub fn ArrowReader.start(message: [u8]) -> ArrowReader fails { Error } {
+/// Charges `bytes` of decoded output memory against the batch's output budget BEFORE allocating.
+priv fn charge_out(mut cur: BatchCursor, bytes: u64) fails { Error } {
+    if bytes > cur.out_room {
+        fail bad_overflow("decoded batch output exceeds ${MAX_BATCH_OUT_BYTES} byte limit")
+    }
+    cur.out_room -= bytes
+}
+
+/// `f` without the SQL types whose values an answer gives as text, wherever they are in it. See [[ArrowReader.start]].
+priv fn left_as_text(f: WireField) -> WireField {
+    let out: WireField = f.clone()
+    if is_wire_text(f.typ) {
+        let up: str = ascii_upper(f.sql_type.trim())
+        if up.starts_with("ENUM(") || up is "TIME WITH TIME ZONE" | "TIMETZ" | "TIME_NS" | "BIGNUM" | "VARINT" | "UHUGEINT" { out.sql_type = "" }
+        return out
+    }
+    out.typ = match f.typ {
+        .List { item } => .List { item: std.Box.new(left_as_text(item.view())) },
+        .LargeList { item } => .LargeList { item: std.Box.new(left_as_text(item.view())) },
+        .FixedSizeList { item, size } => .FixedSizeList { item: std.Box.new(left_as_text(item.view())), size: size },
+        .Map { entries } => .Map { entries: std.Box.new(left_as_text(entries.view())) },
+        .Struct { fields } => .Struct { fields: [left_as_text(x) for x in fields] },
+        _ => return out,
+    }
+    out
+}
+
+/// Reads the schema message that starts a stream. With `told`, values of ENUM, TIMETZ, TIME_NS, UHUGEINT and BIGNUM stay the text
+/// that they are on the wire, also within nested types: that is how the engine's own answers have them.
+pub fn ArrowReader.start(message: [u8], told: bool = false) -> ArrowReader fails { Error } {
     let parsed: Option<arrow.EncapsulatedMessage> = arrow.parse_encapsulated_message(message, 0, READ_OPTS) catch { e => fail map_arrow_err(e) }
     let .Some(m) = parsed else { fail bad_arrow("empty schema message") }
     if m.header_type != MSG_SCHEMA { fail bad_arrow("expected Schema message") }
     if m.body_len != 0 { fail bad_arrow("Schema message must have empty body") }
     let fields: Vec<WireField> = parse_schema_fb(message[m.fb_start..m.fb_start + m.fb_len])?
+    if told { fields = [left_as_text(f) for f in fields] }
     let dict_types: Vec<(i64, WireType)> = []
     for f in fields { collect_dict_types(f.typ, mut dict_types, 0)? }
     let names: Vec<str> = []
@@ -892,6 +925,7 @@ priv fn open_batch_cursor(rb: arrow.FbTable, body: u64, body_len: u64, stream: u
         codec: codec,
         stream: stream,
         room: MAX_UNPACKED_BYTES,
+        out_room: MAX_BATCH_OUT_BYTES,
     }
     (rows_i.to_u64(), move cursor)
 }
@@ -977,6 +1011,8 @@ priv fn read_validity(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n
     if declared_nulls == -1 && buf_len(b) == 0 { return (false, []) }
     if buf_len(b) < need_bytes { fail bad_arrow("validity bitmap too short") }
     let src: [u8] = buf_view(b, message)
+    let nw: u64 = (n + 63) / 64
+    charge_out(mut cur, mul_checked(nw, 8)?)?
     let words: Vec<u64> = unpack_validity_words(src, n)
     let any_null: bool = has_zero_bit(words, n)
     if any_null && !nullable { fail bad_arrow("null value in non-nullable field") }
@@ -1039,7 +1075,7 @@ priv fn decode_top_column(mut r: ArrowReader, message: [u8], mut cur: BatchCurso
     }
     let (col, words) = decode_scalar_wire(mut r, message, mut cur, spec.field, spec.logical, spec.kept, expected)?
     if spec.convert {
-        return convert_scalar_column(move col, move words, spec, r.enums)?
+        return convert_scalar_column(mut cur, move col, move words, spec, r.enums)?
     }
     (move col, move words)
 }
@@ -1048,7 +1084,9 @@ priv fn decode_scalar_wire(mut r: ArrowReader, message: [u8], mut cur: BatchCurs
     let (n, declared_nulls) = next_node(mut cur)?
     if n != expected { fail bad_arrow("column \"${f.name}\" length $n != batch length $expected") }
     if f.typ == .Null {
-        let valid: Vec<u64> = if n > 0 { Vec.filled<u64>((n + 63) / 64, 0) } else { [] }
+        let nw: u64 = if n > 0 { (n + 63) / 64 } else { 0 }
+        charge_out(mut cur, add_checked(mul_checked(n, 8)?, mul_checked(nw, 8)?)?)?
+        let valid: Vec<u64> = if n > 0 { Vec.filled<u64>(nw, 0) } else { [] }
         return (Col { typ: .Null, vals: Vec.filled<i64>(n, 0), nulls: n > 0, valid: move valid }, empty_words())
     }
     let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
@@ -1056,6 +1094,7 @@ priv fn decode_scalar_wire(mut r: ArrowReader, message: [u8], mut cur: BatchCurs
         .Dictionary { key, id, .. } => decode_dict_column(mut r, message, mut cur, key, id, n, nulls, move valid, kept)?
         .Bool => {
             let b: Buf = next_sized_buf(mut r, message, mut cur, (n + 7) / 8)?
+            charge_out(mut cur, mul_checked(n, 8)?)?
             let vals: Vec<i64> = Vec.filled<i64>(n, 0)
             unpack_bools(buf_view(b, message), n, mut vals.slice_mut(0, n))
             if nulls { arrow_zero_nulls(mut vals.slice_mut(0, n), valid, n) }
@@ -1063,16 +1102,19 @@ priv fn decode_scalar_wire(mut r: ArrowReader, message: [u8], mut cur: BatchCurs
         }
         .Int8 => decode_fixed_int(mut r, message, mut cur, 1, true, n, nulls, move valid, kept)?
         .Int16 => decode_fixed_int(mut r, message, mut cur, 2, true, n, nulls, move valid, kept)?
-        .Int32 | .Date32 => decode_fixed_int(mut r, message, mut cur, 4, true, n, nulls, move valid, kept)?
-        .Int64 | .Float64 | .Time64Us | .Time64Ns => decode_bulk_i64(mut r, message, mut cur, n, nulls, move valid, kept)?
+        .Int32 => decode_fixed_int(mut r, message, mut cur, 4, true, n, nulls, move valid, kept)?
+        .Date32 => decode_date_col(mut r, message, mut cur, n, nulls, move valid, kept, f.name)?
+        .Int64 | .Float64 => decode_bulk_i64(mut r, message, mut cur, n, nulls, move valid, kept)?
+        .Time64Us => decode_time_col(mut r, message, mut cur, n, nulls, move valid, kept, DAY_MICROS, "TIME", f.name)?
+        .Time64Ns => decode_time_col(mut r, message, mut cur, n, nulls, move valid, kept, DAY_NANOS, "TIME_NS", f.name)?
         .UInt8 => decode_fixed_int(mut r, message, mut cur, 1, false, n, nulls, move valid, kept)?
         .UInt16 => decode_fixed_int(mut r, message, mut cur, 2, false, n, nulls, move valid, kept)?
         .UInt32 => decode_fixed_int(mut r, message, mut cur, 4, false, n, nulls, move valid, kept)?
         .UInt64 => decode_u64_col(mut r, message, mut cur, n, nulls, move valid, kept)?
         .Float32 => decode_f32_col(mut r, message, mut cur, n, nulls, move valid, kept)?
-        .Timestamp { unit, .. } => decode_timestamp_col(mut r, message, mut cur, unit, n, nulls, move valid, kept)?
-        .Decimal128 { .. } => decode_decimal128_col(mut r, message, mut cur, n, nulls, move valid, kept)?
-        .IntervalMdn => decode_interval_col(mut r, message, mut cur, n, nulls, move valid, kept)?
+        .Timestamp { unit, .. } => decode_timestamp_col(mut r, message, mut cur, unit, n, nulls, move valid, kept, f.name)?
+        .Decimal128 { precision, scale } => decode_decimal128_col(mut r, message, mut cur, precision.to_u32(), scale.to_u32(), logical, n, nulls, move valid, kept, f.name)?
+        .IntervalMdn => decode_interval_col(mut r, message, mut cur, n, nulls, move valid, kept, f.name)?
         .Utf8 => decode_var_bytes_col(mut r, message, mut cur, false, true, n, nulls, move valid, kept, f.name)?
         .LargeUtf8 => decode_var_bytes_col(mut r, message, mut cur, true, true, n, nulls, move valid, kept, f.name)?
         .Binary => decode_var_bytes_col(mut r, message, mut cur, false, false, n, nulls, move valid, kept, f.name)?
@@ -1084,17 +1126,54 @@ priv fn decode_scalar_wire(mut r: ArrowReader, message: [u8], mut cur: BatchCurs
 }
 
 // ---------------------------------------------------------------------------
-// Fixed-Width & Bulk-Copy Kernels
+// Fixed-Width, Domain Validation & Bulk-Copy Kernels
 // ---------------------------------------------------------------------------
+
+/// Single vectorizable pass finding `(min, max)` over `vals[0..n]` (starting at `0`, which is in
+/// domain for every temporal and decimal type and matches zeroed null slots).
+@overflow(wrap)
+priv fn minmax_i64(xs: [i64], n: u64) -> (i64, i64) requires n <= xs.len() {
+    let lo: i64 = 0
+    let hi: i64 = 0
+    for i in 0..n {
+        let v: i64 = xs[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    (lo, hi)
+}
 
 priv fn decode_bulk_i64(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type) -> (Col, parquet.StrTable) fails { Error } {
     let b: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, 8)?)?
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
     if n > 0 {
         copy_i64_le(buf_view(b, message), n, mut vals.slice_mut(0, n))
         if nulls { arrow_zero_nulls(mut vals.slice_mut(0, n), valid, n) }
     }
     (Col { typ: kept, vals: move vals, nulls: nulls, valid: move valid }, empty_words())
+}
+
+priv fn decode_date_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type, col_name: str) -> (Col, parquet.StrTable) fails { Error } {
+    let (col, words) = decode_fixed_int(mut r, message, mut cur, 4, true, n, nulls, move valid, kept)?
+    if n > 0 {
+        let (lo, hi) = minmax_i64(col.vals, n)
+        if lo < 0 - FAR_DAY || hi > FAR_DAY {
+            fail bad_overflow("column \"$col_name\" DATE value out of range")
+        }
+    }
+    (move col, move words)
+}
+
+priv fn decode_time_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type, max_val: i64, label: str, col_name: str) -> (Col, parquet.StrTable) fails { Error } {
+    let (col, words) = decode_bulk_i64(mut r, message, mut cur, n, nulls, move valid, kept)?
+    if n > 0 {
+        let (lo, hi) = minmax_i64(col.vals, n)
+        if lo < 0 || hi > max_val {
+            fail bad_overflow("column \"$col_name\" $label value out of range")
+        }
+    }
+    (move col, move words)
 }
 
 @overflow(wrap)
@@ -1114,6 +1193,7 @@ priv fn unpack_bools(src: [u8], n: u64, mut dst: [i64]) requires (n + 7) / 8 <= 
 
 priv fn decode_fixed_int(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, width: u64, signed: bool, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type) -> (Col, parquet.StrTable) fails { Error } {
     let b: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, width)?)?
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
     if n > 0 {
         let src: [u8] = buf_view(b, message)
@@ -1141,6 +1221,7 @@ priv fn unpack_int(src: [u8], width: u64, signed: bool, n: u64, mut dst: [i64]) 
 /// so `Col.at(i)` yields the unsigned `Wide { hi: 0, lo }` rather than sign-extending.
 priv fn decode_u64_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type) -> (Col, parquet.StrTable) fails { Error } {
     let b: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, 8)?)?
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
     let needs_high: bool = false
     if n > 0 {
@@ -1148,12 +1229,16 @@ priv fn decode_u64_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, 
         if nulls { arrow_zero_nulls(mut vals.slice_mut(0, n), valid, n) }
         for i in 0..n { if vals[i] < 0 { needs_high = true; break } }
     }
-    let high: Vec<i64> = if needs_high { Vec.filled<i64>(n, 0) } else { [] }
+    let high: Vec<i64> = if needs_high {
+        charge_out(mut cur, mul_checked(n, 8)?)?
+        Vec.filled<i64>(n, 0)
+    } else { [] }
     (Col { typ: kept, vals: move vals, high: move high, nulls: nulls, valid: move valid }, empty_words())
 }
 
 priv fn decode_f32_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type) -> (Col, parquet.StrTable) fails { Error } {
     let b: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, 4)?)?
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
     if n > 0 {
         unpack_f32(buf_view(b, message), n, mut vals.slice_mut(0, n))
@@ -1167,41 +1252,115 @@ priv fn unpack_f32(src: [u8], n: u64, mut dst: [i64]) requires n * 4 <= src.len(
     for i in 0..n { dst[i] = std.f32.from_bits(std.bytes.load_u32_le(src, i * 4)).to_f64().to_bits().to_i64() }
 }
 
-priv fn decode_timestamp_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, unit: arrow.TimeUnit, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type) -> (Col, parquet.StrTable) fails { Error } {
+priv fn decode_timestamp_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, unit: arrow.TimeUnit, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type, col_name: str) -> (Col, parquet.StrTable) fails { Error } {
     if unit is .Microsecond | .Nanosecond {
-        return decode_bulk_i64(mut r, message, mut cur, n, nulls, move valid, kept)?
+        let (col, words) = decode_bulk_i64(mut r, message, mut cur, n, nulls, move valid, kept)?
+        if n > 0 {
+            let (lo, _) = minmax_i64(col.vals, n)
+            if lo == std.i64.MIN {
+                fail bad_overflow("column \"$col_name\" TIMESTAMP value out of range")
+            }
+        }
+        return (move col, move words)
     }
     let b: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, 8)?)?
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
     let scale: i64 = if unit == .Second { 1_000_000 } else { 1000 }
     let src: [u8] = buf_view(b, message)
     for i in 0..n {
         if nulls && !bit(valid, i) { continue }
         let v: i64 = std.bytes.load_i64_le(src, i * 8)
+        if v == std.i64.MIN { fail bad_overflow("column \"$col_name\" Timestamp($unit) value out of range") }
         if is_far(v, FAR) {
             vals[i] = v
         } else {
-            let scaled: i64 = std.i64.checked_mul(v, scale) catch { _ => fail bad_overflow("Timestamp($unit) value out of range") }
-            if is_far(scaled, FAR) { fail bad_overflow("Timestamp($unit) value out of range") }
+            let scaled: i64 = std.i64.checked_mul(v, scale) catch { _ => fail bad_overflow("column \"$col_name\" Timestamp($unit) value out of range") }
+            if is_far(scaled, FAR) || scaled == std.i64.MIN { fail bad_overflow("column \"$col_name\" Timestamp($unit) value out of range") }
             vals[i] = scaled
         }
     }
     (Col { typ: kept, vals: move vals, nulls: nulls, valid: move valid }, empty_words())
 }
 
-priv fn decode_decimal128_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type) -> (Col, parquet.StrTable) fails { Error } {
+/// Vectorizable unpack + narrow-domain check for Decimal128 with precision <= 18 (`high` stays empty).
+@overflow(wrap)
+priv fn unpack_decimal_narrow(src: [u8], n: u64, nulls: bool, valid: [u64], mut dst: [i64]) -> (i64, i64, bool)
+    requires n * 16 <= src.len() && n <= dst.len() && (!nulls || (n + 63) / 64 <= valid.len())
+{
+    let lo_min: i64 = 0
+    let lo_max: i64 = 0
+    let bad: i64 = 0
+    if !nulls {
+        for i in 0..n {
+            let lo: i64 = std.bytes.load_i64_le(src, i * 16)
+            let hi: i64 = std.bytes.load_i64_le(src, i * 16 + 8)
+            dst[i] = lo
+            bad |= hi ^ (lo >> 63)
+            if lo < lo_min { lo_min = lo }
+            if lo > lo_max { lo_max = lo }
+        }
+    } else {
+        for i in 0..n {
+            if ((valid[i >> 6] >> (i & 63)) & 1) == 0 { continue }
+            let lo: i64 = std.bytes.load_i64_le(src, i * 16)
+            let hi: i64 = std.bytes.load_i64_le(src, i * 16 + 8)
+            dst[i] = lo
+            bad |= hi ^ (lo >> 63)
+            if lo < lo_min { lo_min = lo }
+            if lo > lo_max { lo_max = lo }
+        }
+    }
+    (lo_min, lo_max, bad != 0)
+}
+
+priv fn decode_decimal128_col(
+    mut r: ArrowReader, message: [u8], mut cur: BatchCursor,
+    precision: u32, scale: u32, logical: Type, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type, col_name: str,
+) -> (Col, parquet.StrTable) fails { Error } {
     let b: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, 16)?)?
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
-    let high: Vec<i64> = []
+    if n == 0 {
+        return (Col { typ: kept, vals: move vals, nulls: nulls, valid: move valid }, empty_words())
+    }
     let src: [u8] = buf_view(b, message)
+    let is_huge: bool = logical == .Whole(.I128)
+    let is_ubig: bool = logical == .Whole(.U64)
+    if !is_huge && !is_ubig && precision <= 18 {
+        let (lo_min, lo_max, overflow_wide) = unpack_decimal_narrow(src, n, nulls, valid, mut vals.slice_mut(0, n))
+        let limit: i64 = pow10(precision)
+        if overflow_wide || lo_min <= 0 - limit || lo_max >= limit {
+            fail bad_overflow("column \"$col_name\" value out of range for DECIMAL($precision, $scale)")
+        }
+        return (Col { typ: kept, vals: move vals, nulls: nulls, valid: move valid }, empty_words())
+    }
+    let max_pos: Wide = if !is_huge && !is_ubig {
+        let p10: Wide = Wide.pow10(precision) ?? fail bad_overflow("column \"$col_name\" invalid DECIMAL precision $precision")
+        p10.sub(Wide.of(1)) ?? p10
+    } else { Wide { hi: std.i64.MAX, lo: std.u64.MAX } }
+    let min_neg: Wide = if !is_huge && !is_ubig {
+        Wide.of(0).sub(max_pos) ?? Wide { hi: std.i64.MIN, lo: 0 }
+    } else { Wide { hi: std.i64.MIN, lo: 0 } }
+    let high: Vec<i64> = []
     let wide: bool = false
+    let bad: bool = false
     for i in 0..n {
         if nulls && !bit(valid, i) { continue }
         let lo: i64 = std.bytes.load_i64_le(src, i * 16)
         let hi: i64 = std.bytes.load_i64_le(src, i * 16 + 8)
+        if is_ubig {
+            if hi != 0 { bad = true }
+        } else if !is_huge {
+            let u: u64 = lo.to_u64()
+            if hi > max_pos.hi || (hi == max_pos.hi && u > max_pos.lo) || hi < min_neg.hi || (hi == min_neg.hi && u < min_neg.lo) {
+                bad = true
+            }
+        }
         vals[i] = lo
         if hi != (lo >> 63) {
             if !wide {
+                charge_out(mut cur, mul_checked(n, 8)?)?
                 high = Vec.filled<i64>(n, 0)
                 for k in 0..i { if !nulls || bit(valid, k) { high[k] = vals[k] >> 63 } }
                 wide = true
@@ -1211,25 +1370,37 @@ priv fn decode_decimal128_col(mut r: ArrowReader, message: [u8], mut cur: BatchC
             high[i] = hi
         }
     }
+    if bad {
+        if is_ubig { fail bad_overflow("column \"$col_name\" value out of range for UBIGINT") }
+        fail bad_overflow("column \"$col_name\" value out of range for DECIMAL($precision, $scale)")
+    }
     (Col { typ: kept, vals: move vals, high: move high, nulls: nulls, valid: move valid }, empty_words())
 }
 
-priv fn decode_interval_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type) -> (Col, parquet.StrTable) fails { Error } {
+priv fn decode_interval_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type, col_name: str) -> (Col, parquet.StrTable) fails { Error } {
     let b: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, 16)?)?
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
     let high: Vec<i64> = []
     let src: [u8] = buf_view(b, message)
     let wide: bool = false
+    let min_m: i64 = 0
+    let min_d: i64 = 0
+    let min_ns: i64 = 0
     for i in 0..n {
         if nulls && !bit(valid, i) { continue }
         let months: i64 = std.bytes.load_i32_le(src, i * 16).to_i64()
         let days: i64 = std.bytes.load_i32_le(src, i * 16 + 4).to_i64()
         let nanos: i64 = std.bytes.load_i64_le(src, i * 16 + 8)
+        if months < min_m { min_m = months }
+        if days < min_d { min_d = days }
+        if nanos < min_ns { min_ns = nanos }
         let w: Wide = Span { months: months, days: days, micros: nanos / 1000 }.wide()
         let lo: i64 = w.lo.to_i64()
         vals[i] = lo
         if w.hi != (lo >> 63) {
             if !wide {
+                charge_out(mut cur, mul_checked(n, 8)?)?
                 high = Vec.filled<i64>(n, 0)
                 for k in 0..i { if !nulls || bit(valid, k) { high[k] = vals[k] >> 63 } }
                 wide = true
@@ -1238,6 +1409,9 @@ priv fn decode_interval_col(mut r: ArrowReader, message: [u8], mut cur: BatchCur
         } else if wide {
             high[i] = w.hi
         }
+    }
+    if min_m <= -2_147_483_648 || min_d <= -2_147_483_648 || min_ns == std.i64.MIN {
+        fail bad_overflow("column \"$col_name\" INTERVAL value out of range")
     }
     (Col { typ: kept, vals: move vals, high: move high, nulls: nulls, valid: move valid }, empty_words())
 }
@@ -1331,6 +1505,7 @@ priv fn decode_var_bytes_col(
         // Bulk copy fast path: copy the contiguous data slice once and widen offsets.
         let base: u64 = load_off(offsets, 0, large)
         let stop: u64 = load_off(offsets, n, large)
+        charge_out(mut cur, add_checked(stop - base, mul_checked(n, 16)?)?)?
         let bytes: Vec<u8> = data[base..stop].to_vec()
         let ends: Vec<u64> = Vec.filled<u64>(n, 0)
         let vals: Vec<i64> = Vec.filled<i64>(n, 0)
@@ -1345,10 +1520,11 @@ priv fn decode_var_bytes_col(
     let non_null: u64 = 0
     for i in 0..n {
         if bit(valid, i) {
-            total_bytes += load_off(offsets, i + 1, large) - load_off(offsets, i, large)
+            total_bytes = add_checked(total_bytes, load_off(offsets, i + 1, large) - load_off(offsets, i, large))?
             non_null += 1
         }
     }
+    charge_out(mut cur, add_checked(total_bytes, add_checked(mul_checked(non_null, 8)?, mul_checked(n, 8)?)?)?)?
     let bytes: Vec<u8> = Vec.with_capacity<u8>(total_bytes)
     let ends: Vec<u64> = Vec.with_capacity<u64>(non_null)
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
@@ -1385,9 +1561,10 @@ priv fn decode_utf8_view_col(
         let s: [u8] = utf8_view_slice(views, i, vbufs, message)?
         if !std.bytes.is_valid_utf8(s) { fail bad_arrow("column \"$col_name\" contains invalid UTF-8") }
         total_bytes = add_checked(total_bytes, s.len())?
-        if total_bytes > MAX_UNPACKED_BYTES { fail bad_overflow("Utf8View total string bytes exceed limit") }
+        if total_bytes > cur.out_room { fail bad_overflow("Utf8View total string bytes exceed limit") }
         non_null += 1
     }
+    charge_out(mut cur, add_checked(total_bytes, add_checked(mul_checked(non_null, 8)?, mul_checked(n, 8)?)?)?)?
     let bytes: Vec<u8> = Vec.with_capacity<u8>(total_bytes)
     let ends: Vec<u64> = Vec.with_capacity<u64>(non_null)
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
@@ -1428,7 +1605,9 @@ priv fn decode_fsb_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, 
     }
     let src: [u8] = buf_view(b, message)
     let non_null: u64 = if !nulls { n } else { arrow_count_valid(valid, n) }
-    let bytes: Vec<u8> = Vec.with_capacity<u8>(mul_checked(non_null, width)?)
+    let byte_len: u64 = mul_checked(non_null, width)?
+    charge_out(mut cur, add_checked(byte_len, add_checked(mul_checked(non_null, 8)?, mul_checked(n, 8)?)?)?)?
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(byte_len)
     let ends: Vec<u64> = Vec.with_capacity<u64>(non_null)
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
     for i in 0..n {
@@ -1507,18 +1686,22 @@ priv fn decode_dict_column(
     let kb: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, key.byte_width())?)?
     let .Some(didx) = find_decoded_dict(r.dicts, cur.stream, id) else { fail bad_arrow("dictionary id $id missing for stream ${cur.stream}") }
     let dlen: u64 = r.dicts[didx].col.vals.len()
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let keys: Vec<u64> = read_dict_keys(buf_view(kb, message), key, n, nulls, valid, dlen)?
     let dcol: view Col = r.dicts[didx].col
     let out_nulls: bool = nulls
     let out_valid: Vec<u64> = move valid
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
     let has_high: bool = dcol.high.len() > 0
+    if has_high { charge_out(mut cur, mul_checked(n, 8)?)? }
     let high: Vec<i64> = if has_high { Vec.filled<i64>(n, 0) } else { [] }
     for i in 0..n {
         if out_nulls && !bit(out_valid, i) { continue }
         let k: u64 = keys[i]
         if !dcol.has(k) {
             if !out_nulls {
+                charge_out(mut cur, mul_checked((n + 63) / 64, 8)?)?
                 out_nulls = true
                 out_valid = ones(n)
             }
@@ -1528,6 +1711,7 @@ priv fn decode_dict_column(
         vals[i] = dcol.vals[k]
         if has_high { high[i] = dcol.high[k] }
     }
+    if dcol.typ.is_bytes() { charge_out(mut cur, r.dicts[didx].words.size())? }
     let words: parquet.StrTable = if dcol.typ.is_bytes() { r.dicts[didx].words.clone() } else { empty_words() }
     (Col { typ: kept, vals: move vals, high: move high, nulls: out_nulls, valid: move out_valid }, move words)
 }
@@ -1536,7 +1720,7 @@ priv fn decode_dict_column(
 // `iceblood:type` Scalar Conversions
 // ---------------------------------------------------------------------------
 
-priv fn convert_scalar_column(move col: Col, move words: parquet.StrTable, spec: ColSpec, enums: [Vec<str>]) -> (Col, parquet.StrTable) fails { Error } {
+priv fn convert_scalar_column(mut cur: BatchCursor, move col: Col, move words: parquet.StrTable, spec: ColSpec, enums: [Vec<str>]) -> (Col, parquet.StrTable) fails { Error } {
     let n: u64 = col.vals.len()
     match spec.logical {
         .Json => {
@@ -1550,11 +1734,12 @@ priv fn convert_scalar_column(move col: Col, move words: parquet.StrTable, spec:
             out.typ = .Json
             (move out, move words)
         }
-        .Uuid => convert_text_bytes(col, words, .Uuid, spec.field.name)?
-        .Bit => convert_text_bytes(col, words, .Bit, spec.field.name)?
-        .Bignum => convert_text_bytes(col, words, .Bignum, spec.field.name)?
+        .Uuid => convert_text_bytes(mut cur, col, words, .Uuid, spec.field.name)?
+        .Bit => convert_text_bytes(mut cur, col, words, .Bit, spec.field.name)?
+        .Bignum => convert_text_bytes(mut cur, col, words, .Bignum, spec.field.name)?
         .Enum(k) => {
             let labels: view Vec<str> = enums[k.to_u64()]
+            charge_out(mut cur, mul_checked(n, 8)?)?
             let vals: Vec<i64> = Vec.filled<i64>(n, 0)
             for i in 0..n {
                 if !col.has(i) { continue }
@@ -1568,13 +1753,13 @@ priv fn convert_scalar_column(move col: Col, move words: parquet.StrTable, spec:
             }
             (Col { typ: .Int, vals: move vals, nulls: col.nulls, valid: col.valid.clone() }, empty_words())
         }
-        .TimeTz => convert_text_i64(col, words, .TimeTz, spec.field.name)?
-        .TimeNs => convert_text_i64(col, words, .TimeNs, spec.field.name)?
-        .Vast => convert_text_wide(col, words, .Vast, spec.kept, spec.field.name)?
+        .TimeTz => convert_text_i64(mut cur, col, words, .TimeTz, spec.field.name)?
+        .TimeNs => convert_text_i64(mut cur, col, words, .TimeNs, spec.field.name)?
+        .Vast => convert_text_wide(mut cur, col, words, .Vast, spec.kept, spec.field.name)?
         .Whole(w) => {
             if is_wire_text(spec.field.typ) {
-                if w == .I128 || w == .U64 { return convert_text_wide(col, words, .Whole(w), spec.kept, spec.field.name)? }
-                return convert_text_i64(col, words, .Whole(w), spec.field.name)?
+                if w == .I128 || w == .U64 { return convert_text_wide(mut cur, col, words, .Whole(w), spec.kept, spec.field.name)? }
+                return convert_text_i64(mut cur, col, words, .Whole(w), spec.field.name)?
             }
             // Narrowing/widening check over integer values already in `col`.
             let code: i64 = spec.logical.code()
@@ -1599,6 +1784,7 @@ priv fn convert_scalar_column(move col: Col, move words: parquet.StrTable, spec:
             (move out, empty_words())
         }
         .Single => {
+            charge_out(mut cur, mul_checked(n, 8)?)?
             let vals: Vec<i64> = Vec.filled<i64>(n, 0)
             for i in 0..n {
                 if !col.has(i) { continue }
@@ -1609,6 +1795,7 @@ priv fn convert_scalar_column(move col: Col, move words: parquet.StrTable, spec:
         }
         .TimestampS | .TimestampMs => {
             let unit: i64 = if spec.logical == .TimestampS { 1_000_000 } else { 1000 }
+            charge_out(mut cur, mul_checked(n, 8)?)?
             let vals: Vec<i64> = Vec.filled<i64>(n, 0)
             for i in 0..n {
                 if !col.has(i) { continue }
@@ -1622,8 +1809,9 @@ priv fn convert_scalar_column(move col: Col, move words: parquet.StrTable, spec:
     }
 }
 
-priv fn convert_text_bytes(col: Col, words: parquet.StrTable, t: Type, name: str) -> (Col, parquet.StrTable) fails { Error } {
+priv fn convert_text_bytes(mut cur: BatchCursor, col: Col, words: parquet.StrTable, t: Type, name: str) -> (Col, parquet.StrTable) fails { Error } {
     let n: u64 = col.vals.len()
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let bytes: Vec<u8> = []
     let ends: Vec<u64> = []
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
@@ -1634,6 +1822,7 @@ priv fn convert_text_bytes(col: Col, words: parquet.StrTable, t: Type, name: str
             if s.len() == 0 { .None } else { parse_bits(std.bytes.of_str(s)) }
         } else { parse_bytes(t, s) }
         let .Some(b) = parsed else { fail bad_arrow("column \"$name\" cannot parse '$s' as ${t.name()}") }
+        charge_out(mut cur, add_checked(b.len(), 8)?)?
         bytes.push_bytes(b)
         vals[i] = ends.len().to_i64()
         ends.push(bytes.len())
@@ -1643,8 +1832,9 @@ priv fn convert_text_bytes(col: Col, words: parquet.StrTable, t: Type, name: str
     (Col { typ: t.kept(), vals: move vals, nulls: col.nulls, valid: col.valid.clone() }, move tbl)
 }
 
-priv fn convert_text_i64(col: Col, words: parquet.StrTable, t: Type, name: str) -> (Col, parquet.StrTable) fails { Error } {
+priv fn convert_text_i64(mut cur: BatchCursor, col: Col, words: parquet.StrTable, t: Type, name: str) -> (Col, parquet.StrTable) fails { Error } {
     let n: u64 = col.vals.len()
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
     for i in 0..n {
         if !col.has(i) { continue }
@@ -1656,8 +1846,9 @@ priv fn convert_text_i64(col: Col, words: parquet.StrTable, t: Type, name: str) 
     (Col { typ: t.kept(), vals: move vals, nulls: col.nulls, valid: col.valid.clone() }, empty_words())
 }
 
-priv fn convert_text_wide(col: Col, words: parquet.StrTable, t: Type, kept: Type, name: str) -> (Col, parquet.StrTable) fails { Error } {
+priv fn convert_text_wide(mut cur: BatchCursor, col: Col, words: parquet.StrTable, t: Type, kept: Type, name: str) -> (Col, parquet.StrTable) fails { Error } {
     let n: u64 = col.vals.len()
+    charge_out(mut cur, mul_checked(n, 8)?)?
     let vals: Vec<i64> = Vec.filled<i64>(n, 0)
     let high: Vec<i64> = []
     let wide: bool = false
@@ -1669,6 +1860,7 @@ priv fn convert_text_wide(col: Col, words: parquet.StrTable, t: Type, kept: Type
         vals[i] = lo
         if w.hi != (lo >> 63) {
             if !wide {
+                charge_out(mut cur, mul_checked(n, 8)?)?
                 high = Vec.filled<i64>(n, 0)
                 for k in 0..i { if col.has(k) { high[k] = vals[k] >> 63 } }
                 wide = true
@@ -1679,4 +1871,90 @@ priv fn convert_text_wide(col: Col, words: parquet.StrTable, t: Type, kept: Type
         }
     }
     (Col { typ: kept, vals: move vals, high: move high, nulls: col.nulls, valid: col.valid.clone() }, empty_words())
+}
+
+// ---------------------------------------------------------------------------
+// Kernel Exercise (for Fuzz Target & Property Tests)
+// ---------------------------------------------------------------------------
+
+/// Exercises result printing (`show_*`, `push_shown`, `show_nested`), row comparison
+/// (`compare_rows_at`), and hashing (`hash_row`, `hash_bytes`, `total_of`) across decoded rows
+/// so any decoded value that violates an `exec` kernel invariant is caught.
+@overflow(wrap)
+pub fn arrow_exercise_batch(
+    types: [Type], shapes: [Vec<tabular.Part>], enums: [Vec<str>],
+    rows: Rows, dicts: [parquet.StrTable], max_rows: u64 = 256,
+) -> u64 {
+    let n: u64 = std.num.min(rows.n, max_rows)
+    let ncols: u64 = rows.cols.len()
+    let chk: u64 = n ^ (ncols << 16)
+    let col_ids: Vec<u64> = [c for c in 0..ncols]
+    let keys: Vec<SortKey> = [SortKey { id: c, descending: false, nulls_first: false } for c in 0..ncols]
+    let show_buf: Vec<u8> = []
+    let work: Rows = Rows { n: rows.n, cols: [Col { dict: c, ..rows.cols[c].clone() } for c in 0..ncols] }
+    let dvec: Vec<parquet.StrTable> = [dicts[c].clone() for c in 0..ncols]
+    for c in 0..ncols {
+        let col: view Col = work.cols[c]
+        assert col.vals.len() == rows.n
+        assert col.high.len() == 0 || col.high.len() == rows.n
+        if types[c] is .Decimal { precision, .. } && precision <= 18 {
+            assert col.high.len() == 0
+        }
+    }
+    for i in 0..n {
+        chk ^= hash_row(work, col_ids, i)
+        assert alike(work, col_ids, i, i)
+        assert compare_rows_at(work, col_ids, i, work, col_ids, i, keys, dvec) == .Equal
+        if i + 1 < n {
+            let ab: std.Ordering = compare_rows_at(work, col_ids, i, work, col_ids, i + 1, keys, dvec)
+            let ba: std.Ordering = compare_rows_at(work, col_ids, i + 1, work, col_ids, i, keys, dvec)
+            let rev: std.Ordering = match ab { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+            assert ba == rev
+            chk ^= match ab { .Less => 1, .Equal => 2, .Greater => 3 }
+        }
+        for c in 0..ncols {
+            let col: view Col = work.cols[c]
+            if !col.has(i) {
+                assert col.vals[i] == 0
+                if col.high.len() > 0 { assert col.high[i] == 0 }
+                continue
+            }
+            let lt: Type = types[c]
+            if col.typ is .Nested(k) {
+                let raw: [u8] = dicts[c].at(col.vals[i].to_u64())
+                let s: str = show_nested(shapes[k.to_u64()], raw)
+                chk ^= s.len() ^ hash_bytes(raw)
+            } else if lt == .Bignum {
+                let raw: [u8] = dicts[c].at(col.vals[i].to_u64())
+                let s: str = show_bytes(.Bignum, raw)
+                chk ^= s.len() ^ hash_bytes(raw)
+            } else if col.typ.is_bytes() {
+                let raw: [u8] = dicts[c].at(col.vals[i].to_u64())
+                let s: str = show_bytes(col.typ, raw)
+                chk ^= s.len() ^ hash_bytes(raw)
+            } else {
+                let w: Wide = col.at(i)
+                let s: str = show_wide(col.typ, w)
+                chk ^= s.len()
+                if col.high.len() == 0 {
+                    show_buf.clear()
+                    push_shown(col.typ, col.vals[i], mut show_buf)
+                    chk ^= show_buf.len()
+                }
+                if lt == .Interval {
+                    let sp: Span = Span.of(w)
+                    let tot: Wide = total_of(sp)
+                    let pl: Wide = plain_span(sp)
+                    chk ^= tot.lo ^ pl.lo
+                } else if lt is .Enum(ek) {
+                    let idx: u64 = col.vals[i].to_u64()
+                    assert idx < enums[ek.to_u64()].len()
+                    chk ^= enums[ek.to_u64()][idx].len()
+                } else if lt is .TimeNs | .TimeTz | .Single | .Whole(_) | .Vast | .RegClass | .RegType {
+                    chk ^= show_kind(lt, w).len()
+                }
+            }
+        }
+    }
+    chk
 }

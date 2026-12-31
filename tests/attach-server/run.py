@@ -296,6 +296,21 @@ def test_types_and_queries(tmp):
     )
     check("all protocol types match direct query", direct.returncode == 0 and via_attach.returncode == 0 and direct.stdout == via_attach.stdout, (direct.stdout, via_attach.stdout, via_attach.stderr))
 
+    # The SQL types survive, in DESCRIBE and in answers, also through a second server
+    typed = "SELECT '{\"k\": 1}'::JSON AS j, 'b'::ENUM('a', 'b') AS e, '101'::BIT AS bits, [1::TINYINT, NULL] AS small, {'n': 1::INTEGER, 'j': '[2]'::JSON} AS st, MAP {'x': 1.5::FLOAT} AS m, '12:30:00+02'::TIMETZ AS tz, '12:30:00.123456789'::TIME_NS AS tn, 5::HUGEINT AS h, 340282366920938463463374607431768211455::UHUGEINT AS uh, 12345678901234567890123456789012345678901234567890::BIGNUM AS big, ['01:00:00+02'::TIMETZ] AS tzs, NULL::TIMETZ AS none, 'x' AS t FROM {P}sales.orders LIMIT 1"
+    att = f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); "
+    hop_init = os.path.join(tmp, "hop.sql")
+    with open(hop_init, "w") as f: f.write(att)
+    hop = start_server(["--init", hop_init], name="hop")
+    over = f"ATTACH 'http://127.0.0.1:{hop['port']}' AS far (TYPE iceblood); "
+    for what in ("DESCRIBE " + typed, typed, "DESCRIBE {P}items"):
+        near = run_cli(what.replace("{P}", ""), ["--folder", wh], mode="jsonlines")
+        once = run_cli(att + what.replace("{P}", "prod."), mode="jsonlines")
+        check(f"types over one server: {what[:24]}", near.returncode == 0 and near.stdout == once.stdout, (near.stdout, near.stderr, once.stdout, once.stderr))
+        twice = run_cli(over + what.replace("{P}", "far.prod."), mode="jsonlines")
+        check(f"types over two servers: {what[:24]}", near.stdout == twice.stdout, (near.stdout, twice.stdout, twice.stderr))
+    stop_server(hop)
+
     # Empty result set
     empty_direct = run_cli("SELECT * FROM items WHERE id < 0", ["--folder", wh])
     empty_attach = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT * FROM prod.items WHERE id < 0;")
