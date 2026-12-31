@@ -1,0 +1,1125 @@
+/// Expression translation from bound `exec.Ex` to exact SQL text.
+///
+/// Every operator, function, and type goes through an explicit whitelist using exhaustive matches
+/// (no catch-all), so any new enum member must be decided before it can translate.
+namespace engine
+
+/// Maximum nesting depth of plan nodes and expressions.
+priv const MAX_SQL_DEPTH: u64 = 64
+
+/// Maximum generated SQL text length in bytes (1 MiB).
+priv const MAX_SQL_LEN: u64 = 1_048_576
+
+/// Translates `e` into SQL text with `cols` mapping each referenced column number to its SQL expression,
+/// or `.None` if any part of `e` cannot be represented with identical semantics.
+priv fn ex_sql(e: exec.Ex, cols: Map<u64, str>) -> Option<str> {
+    let why: str = ""
+    let out: str = ex_to_sql(e, cols, Map.new(), 0, mut why)?
+    if out.len() > MAX_SQL_LEN { return .None }
+    .Some(move out)
+}
+
+priv fn fail_sql(mut why: str, msg: str) -> Option<str> {
+    if why.len() == 0 { why = msg.clone() }
+    .None
+}
+
+// ---- Quoting and types ----
+
+/// Whether `s` is valid UTF-8 without NUL bytes and can be carried verbatim in a SQL single-quoted literal or identifier.
+priv fn is_quotable(s: str) -> bool {
+    let b: [u8] = std.bytes.of_str(s)
+    if !std.bytes.is_valid_utf8(b) { return false }
+    for c in b { if c == 0 { return false } }
+    true
+}
+
+/// Double-quoted SQL identifier, or `.None` if empty or unquotable.
+priv fn quote_ident(s: str) -> Option<str> {
+    if s.len() == 0 || !is_quotable(s) { return .None }
+    .Some("\"${s.replace("\"", "\"\"")}\"")
+}
+
+/// Single-quoted SQL text literal with quotes doubled, or `.None` if the byte sequence cannot be carried literally.
+priv fn quote_text(s: str) -> Option<str> {
+    if !is_quotable(s) { return .None }
+    .Some("'${s.replace("'", "''")}'")
+}
+
+/// Whether `t` depends on session time-zone rules when converted to/from wall-clock types or text.
+priv fn is_tz_type(t: exec.Type) -> bool { t is .TimestampTz | .TimestampTzNs }
+
+/// Exact SQL type name for a kept/register `exec.Type`, or `.None` if the type cannot be spelled unambiguously in SQL.
+priv fn sql_type(t: exec.Type) -> Option<str> {
+    match t {
+        .Null => .None,
+        .Bool => .Some("BOOLEAN"),
+        .Int => .Some("BIGINT"),
+        // `erased` represents HUGEINT (`Whole(.I128)`) as `Decimal { precision: 39, scale: 0 }`.
+        // UHUGEINT (`Vast`) ops are never whitelisted, so any kept 39,0 value in a whitelisted expression is HUGEINT.
+        .Decimal { precision: 39, scale: 0 } => .Some("HUGEINT"),
+        .Decimal { precision, scale } => if precision >= 1 && precision <= 38 && scale <= precision { .Some("DECIMAL($precision, $scale)") } else { .None },
+        .Double => .Some("DOUBLE"),
+        .Date => .Some("DATE"),
+        .Timestamp => .Some("TIMESTAMP"),
+        .TimestampTz => .Some("TIMESTAMP WITH TIME ZONE"),
+        .TimestampNs => .Some("TIMESTAMP_NS"),
+        .TimestampTzNs => .Some("TIMESTAMPTZ_NS"),
+        .Time => .Some("TIME"),
+        .Text => .Some("VARCHAR"),
+        .Blob => .Some("BLOB"),
+        .Uuid => .Some("UUID"),
+        .Json => .Some("JSON"),
+        .Bit => .Some("BIT"),
+        .Interval => .Some("INTERVAL"),
+        .Nested(_) | .Whole(_) | .Vast | .Bignum | .Single | .TimestampS | .TimestampMs | .TimeNs | .TimeTz | .Enum(_) | .Collated(_) | .RegClass | .RegType => .None,
+    }
+}
+
+/// `CAST(expr AS <type>)`, failing if `t` has no SQL type.
+priv fn cast_sql(expr: str, t: exec.Type, mut why: str) -> Option<str> {
+    let .Some(tn) = sql_type(t) else { return fail_sql(mut why, "unsupported type ${t.name()}") }
+    .Some("CAST($expr AS $tn)")
+}
+
+// ---- Exact constants ----
+
+/// Hex-encodes raw bytes as `x'...'`, which iceblood's lexer turns directly into a BLOB constant.
+priv fn hex_blob_literal(raw: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len() * 2 + 3)
+    out.push('x')
+    out.push('\'')
+    for b in raw {
+        out.push(digits[(b >> 4).to_u64()])
+        out.push(digits[(b & 15).to_u64()])
+    }
+    out.push('\'')
+    std.text.from_utf8_lossy(out)
+}
+
+/// Formats a DOUBLE constant so parsing it back reproduces the exact 64-bit IEEE pattern (including NaN, ±Inf, -0.0).
+priv fn double_const_sql(bits: i64, mut why: str) -> Option<str> {
+    let u: u64 = bits.to_u64()
+    let x: f64 = std.f64.from_bits(u)
+    if x != x { return .Some("CAST('NaN' AS DOUBLE)") }
+    if x == std.f64.INFINITY { return .Some("CAST('Infinity' AS DOUBLE)") }
+    if x == 0.0 - std.f64.INFINITY { return .Some("CAST('-Infinity' AS DOUBLE)") }
+    if x == 0.0 {
+        return .Some(if (u >> 63) == 1 { "CAST('-0.0' AS DOUBLE)" } else { "CAST('0.0' AS DOUBLE)" })
+    }
+    let s: str = "$x"
+    let .Some(back) = (try std.num.parse_f64(s)).ok() else { return fail_sql(mut why, "double literal failed round-trip") }
+    if back.to_bits() != u { return fail_sql(mut why, "double literal lost precision") }
+    .Some("CAST('$s' AS DOUBLE)")
+}
+
+/// Formats `e` (an `Op.Const`) with an explicit cast to its exact type and round-trip verification.
+priv fn const_to_sql(e: exec.Ex, mut why: str) -> Option<str> {
+    match e.typ {
+        .Null => .Some("NULL"),
+        .Bool => .Some(if e.v != 0 { "TRUE" } else { "FALSE" }),
+        .Int => {
+            if e.v == std.i64.MIN { .Some("CAST('-9223372036854775808' AS BIGINT)") } else { .Some("CAST(${e.v} AS BIGINT)") }
+        }
+        .Decimal { precision: 39, scale: 0 } => {
+            let digits: str = e.value().show(0)
+            let .Some(back) = exec.parse_kind(digits, .Whole(.I128)) else { return fail_sql(mut why, "hugeint literal failed round-trip") }
+            if back != e.value() { return fail_sql(mut why, "hugeint literal mismatch") }
+            .Some("CAST('$digits' AS HUGEINT)")
+        }
+        .Decimal { precision, scale } => {
+            if precision < 1 || precision > 38 || scale > precision { return fail_sql(mut why, "unsupported decimal(${precision},${scale})") }
+            let digits: str = e.value().show(scale)
+            let .Some(back) = exec.parse_value(std.bytes.of_str(digits), e.typ) else { return fail_sql(mut why, "decimal literal failed round-trip") }
+            if back != e.value() { return fail_sql(mut why, "decimal literal mismatch") }
+            .Some("CAST('$digits' AS DECIMAL($precision, $scale))")
+        }
+        .Double => double_const_sql(e.v, mut why),
+        .Date => {
+            let s: str = exec.show_date(e.v)
+            let .Some(back) = exec.parse_value(std.bytes.of_str(s), .Date) else { return fail_sql(mut why, "date literal failed round-trip") }
+            if back != exec.Wide.of(e.v) { return fail_sql(mut why, "date literal mismatch") }
+            .Some("CAST('$s' AS DATE)")
+        }
+        .Time => {
+            let s: str = exec.show_value(.Time, e.v)
+            let .Some(back) = exec.parse_value(std.bytes.of_str(s), .Time) else { return fail_sql(mut why, "time literal failed round-trip") }
+            if back != exec.Wide.of(e.v) { return fail_sql(mut why, "time literal mismatch") }
+            .Some("CAST('$s' AS TIME)")
+        }
+        .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => {
+            let s: str = exec.show_value(e.typ, e.v)
+            let .Some(tn) = sql_type(e.typ) else { return fail_sql(mut why, "unsupported timestamp type") }
+            let .Some(back) = exec.parse_value(std.bytes.of_str(s), e.typ) else { return fail_sql(mut why, "timestamp literal failed round-trip") }
+            if back != exec.Wide.of(e.v) { return fail_sql(mut why, "timestamp literal mismatch") }
+            .Some("CAST('$s' AS $tn)")
+        }
+        .Interval => {
+            let sp: exec.Span = e.span()
+            let s: str = exec.show_span(sp)
+            let .Some(back) = exec.parse_span(std.bytes.of_str(s)) else { return fail_sql(mut why, "interval literal failed round-trip") }
+            if back != sp { return fail_sql(mut why, "interval literal mismatch") }
+            .Some("CAST('$s' AS INTERVAL)")
+        }
+        .Text => {
+            let .Some(q) = quote_text(e.s) else { return fail_sql(mut why, "unquotable text literal") }
+            .Some("CAST($q AS VARCHAR)")
+        }
+        .Blob => {
+            let .Some(raw) = exec.parse_bytes(.Blob, e.s) else { return fail_sql(mut why, "invalid blob constant") }
+            .Some(hex_blob_literal(raw))
+        }
+        .Uuid => {
+            let .Some(raw) = exec.parse_bytes(.Uuid, e.s) else { return fail_sql(mut why, "invalid uuid constant") }
+            let s: str = exec.show_bytes(.Uuid, raw)
+            .Some("CAST('$s' AS UUID)")
+        }
+        .Json => {
+            let .Some(q) = quote_text(e.s) else { return fail_sql(mut why, "unquotable json literal") }
+            .Some("CAST($q AS JSON)")
+        }
+        .Bit => {
+            let .Some(raw) = exec.parse_bytes(.Bit, e.s) else { return fail_sql(mut why, "invalid bit constant") }
+            let shown: str = exec.show_bytes(.Bit, raw)
+            if !is_quotable(shown) { return fail_sql(mut why, "unquotable bit constant") }
+            .Some("CAST('$shown' AS BIT)")
+        }
+        .Nested(_) | .Whole(_) | .Vast | .Bignum | .Single | .TimestampS | .TimestampMs | .TimeNs | .TimeTz | .Enum(_) | .Collated(_) | .RegClass | .RegType => {
+            fail_sql(mut why, "unsupported constant type ${e.typ.name()}")
+        }
+    }
+}
+
+// ---- Op translation ----
+
+/// Translates `e` into SQL text with `cols` for column numbers and `lets` for safe `Op.Let` bindings.
+priv fn ex_to_sql(e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if depth > MAX_SQL_DEPTH { return fail_sql(mut why, "expression nesting depth exceeded") }
+    let next: u64 = depth + 1
+    match e.op {
+        .Col => {
+            let id: u64 = e.v.to_u64()
+            match cols.lookup(id) {
+                .Some(s) => .Some(s.clone()),
+                .None => fail_sql(mut why, "missing column #$id"),
+            }
+        }
+        .Const => const_to_sql(e, mut why),
+        .Null => if e.typ == .Null { .Some("NULL") } else { cast_sql("NULL", e.typ, mut why) },
+        .Param => fail_sql(mut why, "unfilled scalar subquery parameter"),
+        .Arg => match lets.lookup(e.v) {
+            .Some(s) => .Some(s.clone()),
+            .None => fail_sql(mut why, "unbound lambda/let parameter"),
+        },
+        .Let => let_to_sql(e, cols, lets, next, mut why),
+        .And => {
+            if e.args.len() == 0 { return .Some("TRUE") }
+            let parts: Vec<str> = []
+            for a in e.args { parts.push(ex_to_sql(a, cols, lets, next, mut why)?) }
+            .Some("(${std.text.join(parts, " AND ")})")
+        }
+        .Or => {
+            if e.args.len() == 0 { return .Some("FALSE") }
+            let parts: Vec<str> = []
+            for a in e.args { parts.push(ex_to_sql(a, cols, lets, next, mut why)?) }
+            .Some("(${std.text.join(parts, " OR ")})")
+        }
+        .Not => {
+            if e.args.len() != 1 { return fail_sql(mut why, "Not arity") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, next, mut why)?
+            .Some("(NOT ($a))")
+        }
+        .Eq | .NotEq | .Less | .LessEq | .Same => {
+            if e.args.len() != 2 { return fail_sql(mut why, "comparison arity") }
+            if !can_compare_type(e.args[0].typ) || !can_compare_type(e.args[1].typ) { return fail_sql(mut why, "unsupported comparison type") }
+            let l: str = ex_to_sql(e.args[0], cols, lets, next, mut why)?
+            let r: str = ex_to_sql(e.args[1], cols, lets, next, mut why)?
+            let sym: str = match e.op {
+                .Eq => "=",
+                .NotEq => "<>",
+                .Less => "<",
+                .LessEq => "<=",
+                _ => "IS NOT DISTINCT FROM",
+            }
+            .Some("($l $sym $r)")
+        }
+        .Add | .Sub | .Mul | .Mod => arith_to_sql(e, cols, lets, next, mut why),
+        .Div => {
+            if e.args.len() != 2 || e.typ != .Double { return fail_sql(mut why, "unsupported Div") }
+            let l: str = ex_to_sql(e.args[0], cols, lets, next, mut why)?
+            let r: str = ex_to_sql(e.args[1], cols, lets, next, mut why)?
+            // Cast both operands to DOUBLE so floating-point division never depends on `integer_division`.
+            .Some("(CAST($l AS DOUBLE) / CAST($r AS DOUBLE))")
+        }
+        .IntDiv => {
+            if e.args.len() != 2 { return fail_sql(mut why, "IntDiv arity") }
+            let l: str = ex_to_sql(e.args[0], cols, lets, next, mut why)?
+            let r: str = ex_to_sql(e.args[1], cols, lets, next, mut why)?
+            match e.typ {
+                .Int => .Some("(CAST($l AS BIGINT) // CAST($r AS BIGINT))"),
+                .Decimal { precision: 39, scale: 0 } => .Some("(CAST($l AS HUGEINT) // CAST($r AS HUGEINT))"),
+                .Double => .Some("(CAST($l AS DOUBLE) // CAST($r AS DOUBLE))"),
+                _ => fail_sql(mut why, "unsupported IntDiv type ${e.typ.name()}"),
+            }
+        }
+        .Neg => {
+            if e.args.len() != 1 || !is_arith_type(e.typ) { return fail_sql(mut why, "unsupported Neg") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, next, mut why)?
+            .Some("(-($a))")
+        }
+        .Concat => {
+            if e.args.len() != 2 || e.typ != .Text || e.args[0].typ != .Text || e.args[1].typ != .Text { return fail_sql(mut why, "unsupported Concat") }
+            let l: str = ex_to_sql(e.args[0], cols, lets, next, mut why)?
+            let r: str = ex_to_sql(e.args[1], cols, lets, next, mut why)?
+            .Some("($l || $r)")
+        }
+        .IsNull => {
+            if e.args.len() != 1 { return fail_sql(mut why, "IsNull arity") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, next, mut why)?
+            .Some("($a IS NULL)")
+        }
+        .Case => {
+            if e.args.len() < 3 || e.args.len() % 2 == 0 { return fail_sql(mut why, "malformed Case") }
+            let parts: Vec<str> = ["CASE"]
+            let pairs: u64 = (e.args.len() - 1) / 2
+            for i in 0..pairs {
+                let w: str = ex_to_sql(e.args[i * 2], cols, lets, next, mut why)?
+                let t: str = ex_to_sql(e.args[i * 2 + 1], cols, lets, next, mut why)?
+                parts.push("WHEN $w THEN $t")
+            }
+            let el: str = ex_to_sql(e.args[e.args.len() - 1], cols, lets, next, mut why)?
+            parts.push("ELSE $el END")
+            let body: str = "(${std.text.join(parts, " ")})"
+            if e.typ != .Null && needs_result_cast(e.typ) { cast_sql(body, e.typ, mut why) } else { .Some(move body) }
+        }
+        .Coalesce => {
+            if e.args.len() == 0 { return fail_sql(mut why, "empty Coalesce") }
+            let parts: Vec<str> = []
+            for a in e.args { parts.push(ex_to_sql(a, cols, lets, next, mut why)?) }
+            let body: str = "COALESCE(${std.text.join(parts, ", ")})"
+            if e.typ != .Null && needs_result_cast(e.typ) { cast_sql(body, e.typ, mut why) } else { .Some(move body) }
+        }
+        .Cast => cast_op_to_sql(e, cols, lets, next, mut why),
+        .Like => like_to_sql(e, cols, lets, next, mut why),
+        .In => {
+            if e.args.len() < 2 || !can_compare_type(e.args[0].typ) { return fail_sql(mut why, "unsupported In") }
+            let target: str = ex_to_sql(e.args[0], cols, lets, next, mut why)?
+            let items: Vec<str> = []
+            for a in e.args[1..] {
+                if !can_compare_type(a.typ) { return fail_sql(mut why, "unsupported In element type") }
+                items.push(ex_to_sql(a, cols, lets, next, mut why)?)
+            }
+            .Some("($target IN (${std.text.join(items, ", ")}))")
+        }
+        .Try => {
+            if e.args.len() != 1 { return fail_sql(mut why, "two-argument Try") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, next, mut why)?
+            .Some("TRY($a)")
+        }
+        .Call(f) => func_to_sql(f, e, cols, lets, next, mut why),
+        .Rank => fail_sql(mut why, "internal operator Rank"),
+        .Curve => fail_sql(mut why, "internal operator Curve"),
+        .Bucket => fail_sql(mut why, "internal operator Bucket"),
+        .InBuckets => fail_sql(mut why, "internal operator InBuckets"),
+        .Pack => fail_sql(mut why, "internal operator Pack"),
+        .MapList => fail_sql(mut why, "lambda operator MapList"),
+        .FoldList => fail_sql(mut why, "lambda operator FoldList"),
+    }
+}
+
+priv fn can_compare_type(t: exec.Type) -> bool { t == .Null || sql_type(t) is .Some(_) }
+
+priv fn is_arith_type(t: exec.Type) -> bool {
+    match t {
+        .Int | .Double => true,
+        .Decimal { precision: 39, scale: 0 } => true,
+        .Decimal { precision, scale } => precision >= 1 && precision <= 38 && scale <= precision,
+        _ => false,
+    }
+}
+
+/// Whether the SQL type inferred for CASE/COALESCE might differ from `t` (e.g. decimal precision).
+priv fn needs_result_cast(t: exec.Type) -> bool { t is .Decimal { .. } }
+
+/// Handles `Op.Let` (generated by `NULLIF`, `BETWEEN`, `GREATEST`, `LEAST`) by inlining bindings only when
+/// each bound value cannot fail (or is evaluated unconditionally first) and does not blow up expression size.
+priv fn let_to_sql(e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() < 3 || e.args.len() % 2 == 0 { return fail_sql(mut why, "malformed Let") }
+    let next_lets: Map<i64, str> = lets.clone()
+    let pairs: u64 = (e.args.len() - 1) / 2
+    for i in 0..pairs {
+        let p: view exec.Ex = e.args[1 + i * 2]
+        let v: view exec.Ex = e.args[2 + i * 2]
+        if p.op != .Arg { return fail_sql(mut why, "malformed Let binding") }
+        // A risky bound expression must not be moved into a branch that might be skipped or evaluated twice.
+        if v.risky() && !always_evaluated_once(e.args[0], p.v) { return fail_sql(mut why, "risky Let binding") }
+        let s: str = ex_to_sql(v, cols, next_lets, depth, mut why)?
+        if s.len() > MAX_SQL_LEN / 4 { return fail_sql(mut why, "expanded Let too large") }
+        next_lets.insert(p.v, move s)
+    }
+    ex_to_sql(e.args[0], cols, next_lets, depth, mut why)
+}
+
+/// Whether parameter `param` is guaranteed to be evaluated unconditionally by `e` (e.g. first WHEN of CASE or left side of AND).
+priv fn always_evaluated_once(e: exec.Ex, param: i64) -> bool {
+    match e.op {
+        .Arg => e.v == param,
+        .Case => e.args.len() >= 3 && always_evaluated_once(e.args[0], param),
+        .And | .Or => e.args.len() > 0 && always_evaluated_once(e.args[0], param),
+        .Not | .Neg | .IsNull | .Cast => e.args.len() == 1 && always_evaluated_once(e.args[0], param),
+        .Eq | .NotEq | .Less | .LessEq | .Same | .Add | .Sub | .Mul | .Div | .IntDiv | .Mod | .Concat => {
+            e.args.len() == 2 && (always_evaluated_once(e.args[0], param) || always_evaluated_once(e.args[1], param))
+        }
+        _ => false,
+    }
+}
+
+/// Arithmetic (`+`, `-`, `*`, `%`) including date arithmetic (`Date +/- Int`, `Date - Date`) and exact decimal precision.
+priv fn arith_to_sql(e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 2 { return fail_sql(mut why, "arithmetic arity") }
+    let sym: str = match e.op { .Add => "+", .Sub => "-", .Mul => "*", _ => "%" }
+    // Date +/- BIGINT -> Date; Date - Date -> BIGINT.
+    if e.typ == .Date && e.op is .Add | .Sub && e.args[0].typ == .Date && e.args[1].typ == .Int {
+        let l: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+        let r: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+        return .Some("($l $sym CAST($r AS BIGINT))")
+    }
+    if e.typ == .Int && e.op == .Sub && e.args[0].typ == .Date && e.args[1].typ == .Date {
+        let l: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+        let r: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+        return .Some("($l - $r)")
+    }
+    if !is_arith_type(e.typ) || !is_arith_type(e.args[0].typ) || !is_arith_type(e.args[1].typ) {
+        return fail_sql(mut why, "unsupported arithmetic types")
+    }
+    // For decimal Add/Sub, the binder casts operands up to `e.typ`, which would make re-binding widen precision by 1.
+    // Unwrap a purely widening same-scale decimal cast so re-binding produces `<= e.typ` without extra overflow checks.
+    let a0: exec.Ex = if e.op is .Add | .Sub { unwrap_widening_decimal(e.args[0], e.typ) } else { e.args[0].clone() }
+    let a1: exec.Ex = if e.op is .Add | .Sub { unwrap_widening_decimal(e.args[1], e.typ) } else { e.args[1].clone() }
+    let l: str = ex_to_sql(a0, cols, lets, depth, mut why)?
+    let r: str = ex_to_sql(a1, cols, lets, depth, mut why)?
+    .Some("($l $sym $r)")
+}
+
+priv fn unwrap_widening_decimal(a: exec.Ex, target: exec.Type) -> exec.Ex {
+    let .Decimal { precision: tp, scale: ts } = target else { return a.clone() }
+    if tp > 38 || a.op != .Cast || a.typ != target || a.args.len() != 1 { return a.clone() }
+    if a.args[0].typ is .Decimal { precision: ip, scale: is_ } && is_ == ts && ip < tp { return a.args[0].clone() }
+    a.clone()
+}
+
+priv fn cast_op_to_sql(e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 1 { return fail_sql(mut why, "Cast arity") }
+    let from: exec.Type = e.args[0].typ
+    let to: exec.Type = e.typ
+    if sql_type(to) is .None { return fail_sql(mut why, "unsupported Cast target ${to.name()}") }
+    if from != .Null && sql_type(from) is .None { return fail_sql(mut why, "unsupported Cast source ${from.name()}") }
+    // Casts between zoned and non-zoned/text/date/time types depend on the session's time zone.
+    if (is_tz_type(from) || is_tz_type(to)) && !(is_tz_type(from) && is_tz_type(to)) {
+        return fail_sql(mut why, "time-zone-dependent cast ${from.name()} -> ${to.name()}")
+    }
+    let inner: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+    cast_sql(inner, to, mut why)
+}
+
+priv fn like_to_sql(e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 1 || e.args[0].typ != .Text { return fail_sql(mut why, "unsupported Like") }
+    if e.w != 0 && e.w != 1 { return fail_sql(mut why, "unsupported Like flags") }
+    let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+    let .Some(pat) = quote_text(e.s) else { return fail_sql(mut why, "unquotable Like pattern") }
+    let kw: str = if e.w == 1 { "ILIKE" } else { "LIKE" }
+    if e.v == 0 { return .Some("($a $kw $pat)") }
+    if e.v < 1 || e.v > 127 { return fail_sql(mut why, "unsupported Like escape") }
+    let esc: str = std.text.from_utf8_lossy([e.v.to_u8()])
+    let .Some(eq) = quote_text(esc) else { return fail_sql(mut why, "unquotable Like escape") }
+    .Some("($a $kw $pat ESCAPE $eq)")
+}
+
+// ---- Function translation ----
+
+priv fn func_to_sql(f: exec.Func, e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    match f {
+        .Year | .Month | .Day | .Quarter | .Dow | .Hour | .Minute | .Second => {
+            if e.args.len() != 1 || is_tz_type(e.args[0].typ) { return fail_sql(mut why, "time-zone-dependent date part") }
+            if !(e.args[0].typ is .Date | .Timestamp | .Time) { return fail_sql(mut why, "unsupported date part arg") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let name: str = match f {
+                .Year => "YEAR",
+                .Month => "MONTH",
+                .Day => "DAY",
+                .Quarter => "QUARTER",
+                .Dow => "DAYOFWEEK",
+                .Hour => "HOUR",
+                .Minute => "MINUTE",
+                _ => "SECOND",
+            }
+            .Some("$name($a)")
+        }
+        .TruncYear | .TruncQuarter | .TruncMonth | .TruncWeek | .TruncDay => {
+            if e.args.len() != 1 || is_tz_type(e.args[0].typ) || e.typ != .Timestamp { return fail_sql(mut why, "time-zone-dependent date_trunc") }
+            if !(e.args[0].typ is .Date | .Timestamp) { return fail_sql(mut why, "unsupported date_trunc arg") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let unit: str = match f {
+                .TruncYear => "year",
+                .TruncQuarter => "quarter",
+                .TruncMonth => "month",
+                .TruncWeek => "week",
+                _ => "day",
+            }
+            .Some("DATE_TRUNC('$unit', $a)")
+        }
+        .Abs => {
+            if e.args.len() != 1 || !is_arith_type(e.typ) { return fail_sql(mut why, "unsupported Abs") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("ABS($a)")
+        }
+        .Round => {
+            if e.args.len() != 2 || e.args[1].op != .Const || e.args[1].typ != .Int || !is_arith_type(e.typ) { return fail_sql(mut why, "unsupported Round") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("ROUND($a, ${e.args[1].v})")
+        }
+        .Floor => {
+            if e.args.len() != 1 || !is_arith_type(e.typ) { return fail_sql(mut why, "unsupported Floor") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("FLOOR($a)")
+        }
+        .Ceil => {
+            if e.args.len() != 1 || !is_arith_type(e.typ) { return fail_sql(mut why, "unsupported Ceil") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("CEIL($a)")
+        }
+        .Sqrt | .Ln | .Exp => {
+            if e.args.len() != 1 || e.typ != .Double { return fail_sql(mut why, "unsupported real math func") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let name: str = match f { .Sqrt => "SQRT", .Ln => "LN", _ => "EXP" }
+            .Some("$name(CAST($a AS DOUBLE))")
+        }
+        .Power => {
+            if e.args.len() != 2 || e.typ != .Double { return fail_sql(mut why, "unsupported Power") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("POWER(CAST($a AS DOUBLE), CAST($b AS DOUBLE))")
+        }
+        .Length | .Upper | .Lower | .Trim | .LeftTrim | .RightTrim => {
+            if e.args.len() != 1 || e.args[0].typ != .Text { return fail_sql(mut why, "unsupported unary text func") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let name: str = match f {
+                .Length => "LENGTH",
+                .Upper => "UPPER",
+                .Lower => "LOWER",
+                .Trim => "TRIM",
+                .LeftTrim => "LTRIM",
+                _ => "RTRIM",
+            }
+            .Some("$name($a)")
+        }
+        .Substring => {
+            if !(e.args.len() is 2 | 3) || e.args[0].typ != .Text { return fail_sql(mut why, "unsupported Substring") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            if e.args.len() == 2 { return .Some("SUBSTRING($a, $b)") }
+            let c: str = ex_to_sql(e.args[2], cols, lets, depth, mut why)?
+            .Some("SUBSTRING($a, $b, $c)")
+        }
+        .Replace => {
+            if e.args.len() != 3 || e.args[0].typ != .Text { return fail_sql(mut why, "unsupported Replace") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            let c: str = ex_to_sql(e.args[2], cols, lets, depth, mut why)?
+            .Some("REPLACE($a, $b, $c)")
+        }
+        .StartsWith | .Contains | .EndsWith => {
+            if e.args.len() != 2 || e.args[0].typ != .Text || e.args[1].typ != .Text { return fail_sql(mut why, "unsupported text predicate") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            let name: str = match f { .StartsWith => "STARTS_WITH", .Contains => "CONTAINS", _ => "ENDS_WITH" }
+            .Some("$name($a, $b)")
+        }
+        .JoinTexts => {
+            if e.args.len() < 2 || e.args[0].typ != .Text { return fail_sql(mut why, "unsupported JoinTexts") }
+            let parts: Vec<str> = []
+            for a in e.args {
+                if is_tz_type(a.typ) || (a.typ != .Null && sql_type(a.typ) is .None) { return fail_sql(mut why, "unsupported JoinTexts arg") }
+                parts.push(ex_to_sql(a, cols, lets, depth, mut why)?)
+            }
+            .Some("CONCAT_WS(${std.text.join(parts, ", ")})")
+        }
+        .Word(w) => word_to_sql(w, e, cols, lets, depth, mut why),
+        .Maths(m) => maths_to_sql(m, e, cols, lets, depth, mut why),
+        .Moment(m) => moment_to_sql(m, e, cols, lets, depth, mut why),
+        .Spans(s) => span_to_sql(s, e, cols, lets, depth, mut why),
+        .Json(j) => json_to_sql(j, e, cols, lets, depth, mut why),
+        .Draw(_) => fail_sql(mut why, "random/volatile function"),
+        .HasWords | .CountWords | .WhichTexts => fail_sql(mut why, "full-text function $f"),
+        .CountOf | .ItemAt | .ValueOf | .FieldOf | .Holds | .Distance(_) | .ScannedDistance | .KeysOf | .ValuesOf
+        | .MapOf | .EntriesOf | .MapOfEntries | .MergeMaps | .JoinItems | .JoinLists | .SliceOf | .StepOf | .Thinned
+        | .Flatten | .SortList | .DistinctList | .HasAny | .HasAll | .Spread(_) | .Common | .RepeatList | .ZipLists => {
+            fail_sql(mut why, "nested/list/map function $f")
+        }
+        .HashOf => fail_sql(mut why, "internal HashOf"),
+        .Statistic(_) => fail_sql(mut why, "statistic function $f"),
+        .Reshape | .OrderOf | .FromOrder | .PlainOf => fail_sql(mut why, "internal encoding function $f"),
+        .ShapeOfText | .ShapeOfBytes | .ShapeOfJson | .ShapeJson | .ShapeKind | .ShapePlace | .ShapeEdge
+        | .ShapesMeet | .ShapesTouch | .ShapeHolds | .ShapesNear => fail_sql(mut why, "geometry function $f"),
+        .VarOf | .VarOfJson | .VarField | .VarItem | .VarTo | .VarJson | .VarString | .VarKind | .VarType
+        | .VarKeys | .VarCount | .VarHas | .VarHolds | .VarOfPairs | .VarBytes => fail_sql(mut why, "variant function $f"),
+    }
+}
+
+priv fn call_sql(name: str, args: Vec<exec.Ex>, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for a in args { parts.push(ex_to_sql(a, cols, lets, depth, mut why)?) }
+    .Some("$name(${std.text.join(parts, ", ")})")
+}
+
+priv fn word_to_sql(w: exec.Word, e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    match w {
+        .Left => if e.args.len() == 2 { call_sql("LEFT", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Left arity") },
+        .Right => if e.args.len() == 2 { call_sql("RIGHT", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Right arity") },
+        .PlaceOf => if e.args.len() == 2 { call_sql("STRPOS", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "PlaceOf arity") },
+        .SplitPart => if e.args.len() == 3 { call_sql("SPLIT_PART", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "SplitPart arity") },
+        .Reverse => if e.args.len() == 1 { call_sql("REVERSE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Reverse arity") },
+        .Repeat => if e.args.len() == 2 && e.typ is .Text | .Blob { call_sql("REPEAT", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Repeat arity") },
+        .PadLeft => if e.args.len() == 3 { call_sql("LPAD", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "PadLeft arity") },
+        .PadRight => if e.args.len() == 3 { call_sql("RPAD", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "PadRight arity") },
+        .Chr => if e.args.len() == 1 { call_sql("CHR", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Chr arity") },
+        .Ascii => if e.args.len() == 1 { call_sql("ASCII", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Ascii arity") },
+        .Unicode => if e.args.len() == 1 { call_sql("UNICODE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Unicode arity") },
+        .Translate => if e.args.len() == 3 { call_sql("TRANSLATE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Translate arity") },
+        .TrimOf => if e.args.len() == 2 { call_sql("TRIM", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "TrimOf arity") },
+        .LeftTrimOf => if e.args.len() == 2 { call_sql("LTRIM", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "LeftTrimOf arity") },
+        .RightTrimOf => if e.args.len() == 2 { call_sql("RTRIM", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "RightTrimOf arity") },
+        .Overlay => if e.args.len() is 3 | 4 { call_sql("OVERLAY", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Overlay arity") },
+        .Hex | .HexNumber => if e.args.len() == 1 { call_sql("HEX", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Hex arity") },
+        .Bits | .BitsNumber => if e.args.len() == 1 { call_sql("BIN", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Bits arity") },
+        .FromHex => if e.args.len() == 1 { call_sql("FROM_HEX", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "FromHex arity") },
+        .FromBits => if e.args.len() == 1 { call_sql("FROM_BINARY", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "FromBits arity") },
+        .ToBase64 => if e.args.len() == 1 { call_sql("TO_BASE64", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "ToBase64 arity") },
+        .FromBase64 => if e.args.len() == 1 { call_sql("FROM_BASE64", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "FromBase64 arity") },
+        .Encode => if e.args.len() == 1 { call_sql("ENCODE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Encode arity") },
+        .Decode => if e.args.len() is 1 | 2 { call_sql("DECODE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Decode arity") },
+        .ByteCount => {
+            if e.args.len() != 1 { return fail_sql(mut why, "ByteCount arity") }
+            call_sql(if e.args[0].typ == .Blob { "OCTET_LENGTH" } else { "STRLEN" }, e.args, cols, lets, depth, mut why)
+        }
+        .BitCount => if e.args.len() == 1 { call_sql("BIT_LENGTH", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "BitCount arity") },
+        .Levenshtein => if e.args.len() == 2 { call_sql("LEVENSHTEIN", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Levenshtein arity") },
+        .Md5 => if e.args.len() == 1 { call_sql("MD5", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Md5 arity") },
+        .Sha1 => if e.args.len() == 1 { call_sql("SHA1", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Sha1 arity") },
+        .Sha256 => if e.args.len() == 1 { call_sql("SHA256", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Sha256 arity") },
+        .EscapeRegex => if e.args.len() == 1 { call_sql("REGEXP_ESCAPE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "EscapeRegex arity") },
+        .UrlEncode => if e.args.len() == 1 { call_sql("URL_ENCODE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "UrlEncode arity") },
+        .UrlDecode => if e.args.len() == 1 { call_sql("URL_DECODE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "UrlDecode arity") },
+        .Compose => if e.args.len() == 1 { call_sql("NFC_NORMALIZE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "Compose arity") },
+        .StripAccents => if e.args.len() == 1 { call_sql("STRIP_ACCENTS", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "StripAccents arity") },
+        .Like => {
+            if e.args.len() != 4 || e.args[2].op != .Const || e.args[3].op != .Const { return fail_sql(mut why, "unsupported dynamic Like") }
+            let esc_code: i64 = e.args[2].v
+            let fold: i64 = e.args[3].v
+            if !(fold is 0 | 1) { return fail_sql(mut why, "unsupported dynamic Like fold") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let p: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            let kw: str = if fold == 1 { "ILIKE" } else { "LIKE" }
+            if esc_code == 0 { return .Some("($a $kw $p)") }
+            if esc_code < 1 || esc_code > 127 { return fail_sql(mut why, "unsupported dynamic Like escape") }
+            let esc: str = std.text.from_utf8_lossy([esc_code.to_u8()])
+            let .Some(eq) = quote_text(esc) else { return fail_sql(mut why, "unquotable Like escape") }
+            .Some("($a $kw $p ESCAPE $eq)")
+        }
+        .Glob => {
+            if e.args.len() != 2 { return fail_sql(mut why, "Glob arity") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("($a GLOB $b)")
+        }
+        .DayName => {
+            if e.args.len() != 1 || e.args[0].op != .Call(.Dow) || e.args[0].args.len() != 1 { return fail_sql(mut why, "unsupported DayName") }
+            let inner: view exec.Ex = e.args[0].args[0]
+            if !(inner.typ is .Date | .Timestamp) { return fail_sql(mut why, "time-zone-dependent DayName") }
+            let a: str = ex_to_sql(inner, cols, lets, depth, mut why)?
+            .Some("DAYNAME($a)")
+        }
+        .MonthName => {
+            if e.args.len() != 1 || e.args[0].op != .Call(.Month) || e.args[0].args.len() != 1 { return fail_sql(mut why, "unsupported MonthName") }
+            let inner: view exec.Ex = e.args[0].args[0]
+            if !(inner.typ is .Date | .Timestamp) { return fail_sql(mut why, "time-zone-dependent MonthName") }
+            let a: str = ex_to_sql(inner, cols, lets, depth, mut why)?
+            .Some("MONTHNAME($a)")
+        }
+        .Regex(r) => regex_to_sql(r, e, cols, lets, depth, mut why),
+        .ReadWhole => read_whole_to_sql(e, cols, lets, depth, mut why),
+        .ReadSingle => {
+            if e.args.len() != 2 || e.typ != .Double { return fail_sql(mut why, "unsupported ReadSingle") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("CAST(CAST($a AS FLOAT) AS DOUBLE)")
+        }
+        .ShowSingle => {
+            if e.args.len() != 1 || e.typ != .Text { return fail_sql(mut why, "unsupported ShowSingle") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("CAST(CAST($a AS FLOAT) AS VARCHAR)")
+        }
+        .Zone(_) => fail_sql(mut why, "time-zone function $w"),
+        .SortKey | .TagKey => fail_sql(mut why, "collation function $w"),
+        .PartAt | .SplitAll | .CodeAt | .Stem | .DamerauLevenshtein | .Hamming | .Jaccard | .Jaro | .JaroWinkler
+        | .FormatBytes | .FormatDecimalBytes | .Bar | .ToBase | .FileName | .DirName | .DirPath | .PathParts
+        | .LeftSeen | .RightSeen | .SubstringSeen | .LengthSeen | .WriteMoment | .ReadMoment | .Series
+        | .Format | .Print | .JoinPaths | .QuoteIdent | .QuoteLiteral | .PgFormat | .ReadSize
+        | .HashText | .HashUuid | .UuidOfNumber | .NumberOfUuid | .WordsOfId | .WordOfText | .WordsOfText
+        | .KeyOfId(_) | .IdOfKey(_) | .TextOfWords(_) | .SameBytes | .ReadVast
+        | .ReadNanos | .ReadZoned | .ShowVast | .ShowNanos | .ShowZoned | .NameAt | .NumberOf
+        | .Md5Lower | .Md5Upper | .XxHash | .XxHashNumber | .BigEndian | .UuidVersion | .UuidMoment
+        | .Raise | .RaiseOverflow | .Bit(_) | .Bignum(_) | .PgReg(_) => fail_sql(mut why, "unsupported word function $w"),
+    }
+}
+
+/// `Word.ReadWhole(text, code)` parses text into a narrow integer type (emitted by `CAST(txt AS INTEGER)` etc.).
+priv fn read_whole_to_sql(e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 2 || e.args[1].op != .Const || e.args[1].typ != .Int { return fail_sql(mut why, "unsupported ReadWhole") }
+    let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+    let code: i64 = e.args[1].v
+    if e.typ is .Decimal { precision: 39, scale: 0 } && code == 4 { return .Some("CAST($a AS HUGEINT)") }
+    if e.typ is .Decimal { precision: 20, scale: 0 } && code == 8 { return .Some("CAST($a AS UBIGINT)") }
+    if e.typ != .Int { return fail_sql(mut why, "unsupported ReadWhole target ${e.typ.name()}") }
+    let narrow: str = match code {
+        0 => "TINYINT",
+        1 => "SMALLINT",
+        2 => "INTEGER",
+        3 => return .Some("CAST($a AS BIGINT)"),
+        5 => "UTINYINT",
+        6 => "USMALLINT",
+        7 => "UINTEGER",
+        _ => return fail_sql(mut why, "unsupported ReadWhole code $code"),
+    }
+    .Some("CAST(CAST($a AS $narrow) AS BIGINT)")
+}
+
+priv fn regex_opts_str(flags: i64, w: exec.RegexCall) -> Option<str> {
+    if (flags & exec.REGEX_LOWERED) != 0 { return .None }
+    let allowed: i64 = exec.REGEX_FOLD | exec.REGEX_DOT_ALL | exec.REGEX_LITERAL
+        | (if w == .Found { exec.REGEX_WHOLE } else { 0 })
+        | (if w == .Replace { exec.REGEX_EVERY } else { 0 })
+        | (if w == .Extract { exec.REGEX_KEEP } else { 0 })
+    if (flags & ~allowed) != 0 { return .None }
+    let out: str = ""
+    if (flags & exec.REGEX_FOLD) != 0 { out.push("i") }
+    if (flags & exec.REGEX_DOT_ALL) != 0 { out.push("s") }
+    if (flags & exec.REGEX_LITERAL) != 0 { out.push("l") }
+    if w == .Replace && (flags & exec.REGEX_EVERY) != 0 { out.push("g") }
+    if w == .Extract && (flags & exec.REGEX_KEEP) != 0 { out.push("k") }
+    .Some(move out)
+}
+
+priv fn regex_to_sql(r: exec.RegexCall, e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    match r {
+        .Found => {
+            if e.args.len() != 3 || e.args[2].op != .Const || e.args[2].typ != .Int { return fail_sql(mut why, "unsupported regex Found") }
+            let flags: i64 = e.args[2].v
+            let .Some(opts) = regex_opts_str(flags, r) else { return fail_sql(mut why, "unsupported regex flags") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let p: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            let name: str = if (flags & exec.REGEX_WHOLE) != 0 { "REGEXP_FULL_MATCH" } else { "REGEXP_MATCHES" }
+            if opts.len() == 0 { .Some("$name($a, $p)") } else { .Some("$name($a, $p, '$opts')") }
+        }
+        .Replace => {
+            if e.args.len() != 4 || e.args[3].op != .Const || e.args[3].typ != .Int { return fail_sql(mut why, "unsupported regex Replace") }
+            let .Some(opts) = regex_opts_str(e.args[3].v, r) else { return fail_sql(mut why, "unsupported regex Replace flags") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let p: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            let rep: str = ex_to_sql(e.args[2], cols, lets, depth, mut why)?
+            if opts.len() == 0 { .Some("REGEXP_REPLACE($a, $p, $rep)") } else { .Some("REGEXP_REPLACE($a, $p, $rep, '$opts')") }
+        }
+        .Extract => {
+            if e.args.len() != 4 || e.args[2].op != .Const || e.args[2].typ != .Int { return fail_sql(mut why, "unsupported regex Extract") }
+            let .Some(opts) = regex_opts_str(e.args[2].v, r) else { return fail_sql(mut why, "unsupported regex Extract flags") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let p: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            let grp: str = ex_to_sql(e.args[3], cols, lets, depth, mut why)?
+            if opts.len() == 0 { .Some("REGEXP_EXTRACT($a, $p, $grp)") } else { .Some("REGEXP_EXTRACT($a, $p, $grp, '$opts')") }
+        }
+        .All | .Groups | .AllGroups | .Split => fail_sql(mut why, "nested regex call $r"),
+    }
+}
+
+priv fn maths_to_sql(m: exec.Maths, e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    match m {
+        .Sin => call_real1("SIN", e, cols, lets, depth, mut why),
+        .Cos => call_real1("COS", e, cols, lets, depth, mut why),
+        .Tan => call_real1("TAN", e, cols, lets, depth, mut why),
+        .Cot => call_real1("COT", e, cols, lets, depth, mut why),
+        .Asin => call_real1("ASIN", e, cols, lets, depth, mut why),
+        .Acos => call_real1("ACOS", e, cols, lets, depth, mut why),
+        .Atan => call_real1("ATAN", e, cols, lets, depth, mut why),
+        .Atan2 => call_real2("ATAN2", e, cols, lets, depth, mut why),
+        .Sinh => call_real1("SINH", e, cols, lets, depth, mut why),
+        .Cosh => call_real1("COSH", e, cols, lets, depth, mut why),
+        .Tanh => call_real1("TANH", e, cols, lets, depth, mut why),
+        .Asinh => call_real1("ASINH", e, cols, lets, depth, mut why),
+        .Acosh => call_real1("ACOSH", e, cols, lets, depth, mut why),
+        .Atanh => call_real1("ATANH", e, cols, lets, depth, mut why),
+        .Log2 => call_real1("LOG2", e, cols, lets, depth, mut why),
+        .Log10 => call_real1("LOG10", e, cols, lets, depth, mut why),
+        .LogOf => call_real2("LOG", e, cols, lets, depth, mut why),
+        .Cbrt => call_real1("CBRT", e, cols, lets, depth, mut why),
+        .Gamma => call_real1("GAMMA", e, cols, lets, depth, mut why),
+        .LogGamma => call_real1("LGAMMA", e, cols, lets, depth, mut why),
+        .Degrees => call_real1("DEGREES", e, cols, lets, depth, mut why),
+        .Radians => call_real1("RADIANS", e, cols, lets, depth, mut why),
+        .Even => call_real1("EVEN", e, cols, lets, depth, mut why),
+        .NextAfter => call_real2("NEXTAFTER", e, cols, lets, depth, mut why),
+        .FloorRest => call_real2("FMOD", e, cols, lets, depth, mut why),
+        .CutReal | .EvenReal | .NearReal => {
+            if e.args.len() != 2 || e.typ != .Double { return fail_sql(mut why, "unsupported real rounding $m") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            let name: str = match m { .CutReal => "TRUNC", .EvenReal => "ROUND_EVEN", _ => "ROUND" }
+            .Some("$name(CAST($a AS DOUBLE), CAST($b AS BIGINT))")
+        }
+        .SignOf => {
+            if e.args.len() != 1 || e.typ != .Int { return fail_sql(mut why, "unsupported SignOf") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("CAST(SIGN(CAST($a AS DOUBLE)) AS BIGINT)")
+        }
+        .IsNegative => {
+            if e.args.len() != 1 || e.typ != .Bool { return fail_sql(mut why, "unsupported IsNegative") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("SIGNBIT(CAST($a AS DOUBLE))")
+        }
+        .Sign => {
+            if e.args.len() != 1 || e.typ != .Int { return fail_sql(mut why, "unsupported Sign") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("CAST(SIGN($a) AS BIGINT)")
+        }
+        .Factorial => if e.args.len() == 1 && is_int_or_huge(e.typ) { call_sql("FACTORIAL", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Factorial") },
+        .Choose => if e.args.len() == 2 && is_int_or_huge(e.typ) { call_sql("BINOM", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Choose") },
+        .Gcd => if e.args.len() == 2 && is_int_or_huge(e.typ) { call_sql("GCD", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Gcd") },
+        .Lcm => if e.args.len() == 2 && is_int_or_huge(e.typ) { call_sql("LCM", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Lcm") },
+        .BitAnd | .BitOr | .ShiftLeft | .ShiftRight => {
+            if e.args.len() != 2 || e.typ != .Int { return fail_sql(mut why, "unsupported bitwise $m") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            let sym: str = match m { .BitAnd => "&", .BitOr => "|", .ShiftLeft => "<<", _ => ">>" }
+            .Some("(CAST($a AS BIGINT) $sym CAST($b AS BIGINT))")
+        }
+        .BitXor => {
+            if e.args.len() != 2 || e.typ != .Int { return fail_sql(mut why, "unsupported BitXor") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("XOR(CAST($a AS BIGINT), CAST($b AS BIGINT))")
+        }
+        .BitNot => {
+            if e.args.len() != 1 || e.typ != .Int { return fail_sql(mut why, "unsupported BitNot") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("(~(CAST($a AS BIGINT)))")
+        }
+        .OneBits => {
+            if e.args.len() != 1 || e.typ != .Int { return fail_sql(mut why, "unsupported OneBits") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("BIT_COUNT(CAST($a AS BIGINT))")
+        }
+        .Within => within_to_sql(e, cols, lets, depth, mut why),
+        .ToSingle => {
+            if e.args.len() != 1 || e.typ != .Double { return fail_sql(mut why, "unsupported ToSingle") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("CAST(CAST($a AS FLOAT) AS DOUBLE)")
+        }
+        .CutWhole | .EvenWhole | .NearWhole => whole_round_to_sql(m, e, cols, lets, depth, mut why),
+        .OnesOf => ones_of_to_sql(e, cols, lets, depth, mut why),
+        .LeftWithin => left_within_to_sql(e, cols, lets, depth, mut why),
+        .RightWithin => right_within_to_sql(e, cols, lets, depth, mut why),
+        .NextSingle | .EvenRatio | .HashShort | .HashLong | .HashHuge | .HashReal | .HashSingle | .HashWith
+        | .NearSingle | .SingleOf | .SingleOfVast | .BitsOfSingle | .WholeOfReal | .VastOf | .OfVast | .VastOfReal
+        | .RealOfVast | .VastAdd | .VastSub | .VastMul | .VastDiv | .VastRest | .VastAnd | .VastOr | .VastXor
+        | .VastNot | .VastLeft | .VastRight | .VastOfHalves | .WordMul
+        | .WordAdd | .Mean | .Letters => fail_sql(mut why, "internal math op $m"),
+    }
+}
+
+priv fn is_int_or_huge(t: exec.Type) -> bool { t == .Int || (t is .Decimal { precision: 39, scale: 0 }) }
+
+priv fn call_real1(name: str, e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 1 || e.typ != .Double { return fail_sql(mut why, "unsupported $name") }
+    let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+    .Some("$name(CAST($a AS DOUBLE))")
+}
+
+priv fn call_real2(name: str, e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 2 || e.typ != .Double { return fail_sql(mut why, "unsupported $name") }
+    let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+    let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+    .Some("$name(CAST($a AS DOUBLE), CAST($b AS DOUBLE))")
+}
+
+/// `Maths.Within(x, code)` enforces narrow integer bounds after `erased()` turns `Whole(_)` into `.Int`.
+priv fn within_to_sql(e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 2 || e.args[1].op != .Const || e.args[1].typ != .Int { return fail_sql(mut why, "unsupported Within") }
+    let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+    let code: i64 = e.args[1].v
+    if e.typ is .Decimal { precision: 39, scale: 0 } && code == 4 { return .Some("CAST($a AS HUGEINT)") }
+    if e.typ is .Decimal { precision: 20, scale: 0 } && code == 8 { return .Some("CAST($a AS UBIGINT)") }
+    if e.typ != .Int { return fail_sql(mut why, "unsupported Within target ${e.typ.name()}") }
+    let narrow: str = match code {
+        0 => "TINYINT",
+        1 => "SMALLINT",
+        2 => "INTEGER",
+        3 => return .Some("CAST($a AS BIGINT)"),
+        5 => "UTINYINT",
+        6 => "USMALLINT",
+        7 => "UINTEGER",
+        _ => return fail_sql(mut why, "unsupported Within code $code"),
+    }
+    .Some("CAST(CAST($a AS $narrow) AS BIGINT)")
+}
+
+priv fn whole_round_to_sql(m: exec.Maths, e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 3 { return fail_sql(mut why, "whole round arity") }
+    let name: str = match m { .CutWhole => "TRUNC", .EvenWhole => "ROUND_EVEN", _ => "ROUND" }
+    if e.args[0].typ is .Decimal { scale, .. } && e.args[1].op == .Const && e.args[1].typ == .Int && e.args[2].op == .Const && e.args[2].typ == .Int {
+        let drop: i64 = e.args[1].v
+        let back: i64 = e.args[2].v
+        let places: i64 = scale.to_i64() - drop
+        if back != std.num.max(0 - places, 0) { return fail_sql(mut why, "non-standard decimal round") }
+        let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+        return cast_sql("$name($a, $places)", e.typ, mut why)
+    }
+    if e.typ == .Int && e.args[0].typ == .Int && e.args[1] == e.args[2] {
+        let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+        let d: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+        return .Some("$name(CAST($a AS BIGINT), -($d))")
+    }
+    fail_sql(mut why, "unsupported whole rounding $m")
+}
+
+/// `Maths.OnesOf(x, bits)`: popcount of the lowest `bits` bits (emitted by `bit_count` for integer widths).
+priv fn ones_of_to_sql(e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 2 || e.args[1].op != .Const || e.args[1].typ != .Int || e.typ != .Int {
+        return fail_sql(mut why, "unsupported OnesOf")
+    }
+    let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+    match e.args[1].v {
+        8 => .Some("CAST(BIT_COUNT((CAST($a AS BIGINT) & CAST(255 AS BIGINT))) AS BIGINT)"),
+        16 => .Some("CAST(BIT_COUNT((CAST($a AS BIGINT) & CAST(65535 AS BIGINT))) AS BIGINT)"),
+        32 => .Some("CAST(BIT_COUNT((CAST($a AS BIGINT) & CAST(4294967295 AS BIGINT))) AS BIGINT)"),
+        64 => .Some("CAST(BIT_COUNT(CAST($a AS BIGINT)) AS BIGINT)"),
+        128 => .Some("CAST(BIT_COUNT(CAST($a AS HUGEINT)) AS BIGINT)"),
+        _ => fail_sql(mut why, "unsupported OnesOf width ${e.args[1].v}"),
+    }
+}
+
+/// `Maths.LeftWithin(x, by, code | (bits << 8))`: checked left shift at an integer width.
+priv fn left_within_to_sql(e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 3 || e.args[2].op != .Const || e.args[2].typ != .Int || e.typ != .Int {
+        return fail_sql(mut why, "unsupported LeftWithin")
+    }
+    let code: i64 = e.args[2].v & 255
+    let narrow: str = match code {
+        0 => "TINYINT",
+        1 => "SMALLINT",
+        2 => "INTEGER",
+        3 => "BIGINT",
+        5 => "UTINYINT",
+        6 => "USMALLINT",
+        7 => "UINTEGER",
+        _ => return fail_sql(mut why, "unsupported LeftWithin code $code"),
+    }
+    let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+    let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+    .Some("CAST((CAST($a AS $narrow) << CAST($b AS $narrow)) AS BIGINT)")
+}
+
+/// `Maths.RightWithin(x, by, bits)`: arithmetic right shift returning 0 when `by < 0` or `by >= bits`.
+priv fn right_within_to_sql(e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.args.len() != 3 || e.args[2].op != .Const || e.args[2].typ != .Int || e.typ != .Int {
+        return fail_sql(mut why, "unsupported RightWithin")
+    }
+    let bits: i64 = e.args[2].v
+    if !(bits is 8 | 16 | 32 | 64) { return fail_sql(mut why, "unsupported RightWithin width $bits") }
+    let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+    let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+    if bits == 64 { return .Some("(CAST($a AS BIGINT) >> CAST($b AS BIGINT))") }
+    .Some("(CASE WHEN (CAST($b AS BIGINT) < CAST(0 AS BIGINT)) OR (CAST($b AS BIGINT) >= CAST($bits AS BIGINT)) THEN CAST(0 AS BIGINT) ELSE (CAST($a AS BIGINT) >> CAST($b AS BIGINT)) END)")
+}
+
+priv fn unit_sql_name(u: exec.Unit) -> Option<str> {
+    match u {
+        .Micro => .Some("microsecond"),
+        .Milli => .Some("millisecond"),
+        .Second => .Some("second"),
+        .Minute => .Some("minute"),
+        .Hour => .Some("hour"),
+        .Day => .Some("day"),
+        .Week => .Some("week"),
+        .Month => .Some("month"),
+        .Quarter => .Some("quarter"),
+        .IsoYear => .Some("isoyear"),
+        .Year => .Some("year"),
+        .Decade => .Some("decade"),
+        .Century => .Some("century"),
+        .Millennium => .Some("millennium"),
+        .WeekDay => .Some("dow"),
+        .IsoDay => .Some("isodow"),
+        .YearDay => .Some("doy"),
+        .YearWeek => .Some("yearweek"),
+        .Era => .Some("era"),
+        .Nano | .Nothing | .SinceMilli | .SinceMicro | .SinceNano | .SinceMonth | .JulianDay | .Clock | .MonthEnd | .MonthDays => .None,
+    }
+}
+
+priv fn trunc_unit_sql_name(u: exec.Unit) -> Option<str> {
+    match u {
+        .Micro | .Milli | .Second | .Minute | .Hour | .Day | .Week | .Month | .Quarter | .IsoYear | .Year | .Decade | .Century | .Millennium => unit_sql_name(u),
+        .Nano | .WeekDay | .IsoDay | .YearDay | .YearWeek | .Era | .Nothing | .SinceMilli | .SinceMicro | .SinceNano | .SinceMonth | .JulianDay | .Clock | .MonthEnd | .MonthDays => .None,
+    }
+}
+
+priv fn moment_to_sql(m: exec.Moment, e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    for a in e.args { if is_tz_type(a.typ) { return fail_sql(mut why, "time-zone-dependent moment $m") } }
+    if is_tz_type(e.typ) { return fail_sql(mut why, "time-zone-dependent moment result $m") }
+    match m {
+        .Part(u) => {
+            if e.args.len() != 1 || !(e.args[0].typ is .Date | .Timestamp | .Time) { return fail_sql(mut why, "unsupported Moment.Part") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            match u {
+                .SinceMilli => .Some("EPOCH_MS($a)"),
+                .SinceMicro => .Some("EPOCH_US($a)"),
+                .SinceNano => .Some("EPOCH_NS($a)"),
+                .MonthEnd => .Some("LAST_DAY($a)"),
+                .MonthDays => .Some("DAYS_IN_MONTH($a)"),
+                _ => {
+                    let .Some(un) = unit_sql_name(u) else { return fail_sql(mut why, "unsupported Moment.Part unit $u") }
+                    .Some("DATE_PART('$un', $a)")
+                }
+            }
+        }
+        .Start(u) => {
+            if e.args.len() != 1 || !(e.args[0].typ is .Date | .Timestamp) || e.typ != .Timestamp { return fail_sql(mut why, "unsupported Moment.Start") }
+            let .Some(un) = trunc_unit_sql_name(u) else { return fail_sql(mut why, "unsupported Moment.Start unit $u") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("DATE_TRUNC('$un', $a)")
+        }
+        .Crossed(u) | .Passed(u) => {
+            if e.args.len() != 2 { return fail_sql(mut why, "Moment diff arity") }
+            let .Some(un) = trunc_unit_sql_name(u) else { return fail_sql(mut why, "unsupported Moment diff unit $u") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            let name: str = if m is .Passed(_) { "DATE_SUB" } else { "DATE_DIFF" }
+            .Some("$name('$un', $a, $b)")
+        }
+        .DayOf => if e.args.len() == 3 && e.typ == .Date { call_sql("MAKE_DATE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported DayOf") },
+        .DayPlus => {
+            if e.args.len() != 2 || e.typ != .Date { return fail_sql(mut why, "unsupported DayPlus") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("($a + CAST($b AS BIGINT))")
+        }
+        .DayMinus => {
+            if e.args.len() != 2 || e.typ != .Date { return fail_sql(mut why, "unsupported DayMinus") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("($a - CAST($b AS BIGINT))")
+        }
+        .ClockOf => if e.args.len() == 3 && e.typ == .Time { call_sql("MAKE_TIME", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported ClockOf") },
+        .Join => {
+            if e.args.len() != 2 || e.args[0].typ != .Date || e.args[1].typ != .Time || e.typ != .Timestamp { return fail_sql(mut why, "unsupported Moment.Join") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("($a + $b)")
+        }
+        .Stepped(_) | .OfSeconds | .OfMillis | .Same | .OfNumber | .Finite | .Bucket | .MonthBucket
+        | .WholeSecond | .WholeMilli | .WholeMicro | .ClockNanos | .ClockMicros | .Zoned | .ZonedClock
+        | .ZonedAhead | .ZonedBits | .ZonedAs | .JoinZoned => fail_sql(mut why, "unsupported moment op $m"),
+    }
+}
+
+priv fn span_to_sql(s: exec.SpanOp, e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    for a in e.args { if is_tz_type(a.typ) { return fail_sql(mut why, "time-zone-dependent span $s") } }
+    if is_tz_type(e.typ) { return fail_sql(mut why, "time-zone-dependent span result $s") }
+    match s {
+        .Add => {
+            if e.args.len() != 2 || e.typ != .Interval { return fail_sql(mut why, "unsupported Span.Add") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("($a + $b)")
+        }
+        .Sub => {
+            if e.args.len() != 2 || e.typ != .Interval { return fail_sql(mut why, "unsupported Span.Sub") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("($a - $b)")
+        }
+        .Neg => {
+            if e.args.len() != 1 || e.typ != .Interval { return fail_sql(mut why, "unsupported Span.Neg") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("(-($a))")
+        }
+        .ShiftMoment => {
+            if e.args.len() != 2 || !(e.args[0].typ is .Date | .Timestamp) || e.args[1].typ != .Interval || e.typ != .Timestamp {
+                return fail_sql(mut why, "unsupported Span.ShiftMoment")
+            }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("($a + $b)")
+        }
+        .ShiftClock => {
+            if e.args.len() != 2 || e.args[0].typ != .Time || e.args[1].typ != .Interval || e.typ != .Time {
+                return fail_sql(mut why, "unsupported Span.ShiftClock")
+            }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("($a + $b)")
+        }
+        .Between => {
+            if e.args.len() != 2 || e.args[0].typ != .Timestamp || e.args[1].typ != .Timestamp || e.typ != .Interval {
+                return fail_sql(mut why, "unsupported Span.Between")
+            }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            let b: str = ex_to_sql(e.args[1], cols, lets, depth, mut why)?
+            .Some("($a - $b)")
+        }
+        .Age => {
+            if e.args.len() != 2 || !(e.args[0].typ is .Date | .Timestamp) || !(e.args[1].typ is .Date | .Timestamp) || e.typ != .Interval {
+                return fail_sql(mut why, "unsupported Span.Age")
+            }
+            call_sql("AGE", e.args, cols, lets, depth, mut why)
+        }
+        .Part(u) => {
+            if e.args.len() != 1 || e.args[0].typ != .Interval { return fail_sql(mut why, "unsupported Span.Part") }
+            let .Some(un) = trunc_unit_sql_name(u) else { return fail_sql(mut why, "unsupported Span.Part unit $u") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("DATE_PART('$un', $a)")
+        }
+        .Start(u) => {
+            if e.args.len() != 1 || e.args[0].typ != .Interval || e.typ != .Interval { return fail_sql(mut why, "unsupported Span.Start") }
+            let .Some(un) = trunc_unit_sql_name(u) else { return fail_sql(mut why, "unsupported Span.Start unit $u") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("DATE_TRUNC('$un', $a)")
+        }
+        .Make | .Months | .Days | .Micros | .First | .Rest | .Total | .Plain | .Times | .TimesReal | .Over
+        | .ShiftNanos | .Apart | .Gap | .Epoch | .Hash => fail_sql(mut why, "unsupported span op $s"),
+    }
+}
+
+priv fn json_to_sql(j: exec.JsonOp, e: exec.Ex, cols: Map<u64, str>, lets: Map<i64, str>, depth: u64, mut why: str) -> Option<str> {
+    if e.v == exec.LENIENT && j is .At | .SaidAt | .SingleAt | .Count | .Kind | .Has { return fail_sql(mut why, "lenient json lookup") }
+    match j {
+        .Check => {
+            if e.args.len() != 1 || e.typ != .Json { return fail_sql(mut why, "unsupported Json.Check") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            .Some("CAST($a AS JSON)")
+        }
+        .At => if e.args.len() == 2 && e.typ == .Json { call_sql("JSON_EXTRACT", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Json.At") },
+        .SaidAt => if e.args.len() == 2 && e.typ == .Text { call_sql("JSON_EXTRACT_STRING", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Json.SaidAt") },
+        .SingleAt => if e.args.len() == 2 && e.typ == .Text { call_sql("JSON_VALUE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Json.SingleAt") },
+        .Count => if e.args.len() is 1 | 2 && e.typ == .Int { call_sql("JSON_ARRAY_LENGTH", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Json.Count") },
+        .Kind => if e.args.len() is 1 | 2 && e.typ == .Text { call_sql("JSON_TYPE", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Json.Kind") },
+        .Has => if e.args.len() == 2 && e.typ == .Bool { call_sql("JSON_EXISTS", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Json.Has") },
+        .Valid => if e.args.len() == 1 && e.typ == .Bool { call_sql("JSON_VALID", e.args, cols, lets, depth, mut why) } else { fail_sql(mut why, "unsupported Json.Valid") },
+        .To => {
+            if e.args.len() != 1 || e.v != 2 || e.w != 0 || e.args[0].typ != .Json || is_tz_type(e.typ) { return fail_sql(mut why, "unsupported Json.To") }
+            let a: str = ex_to_sql(e.args[0], cols, lets, depth, mut why)?
+            cast_sql(a, e.typ, mut why)
+        }
+        .Keys | .Broken | .Holds | .Structure | .Pretty | .Sorted | .Present | .Patch | .Deep | .Diff
+        | .Set | .Insert | .Replace | .Remove | .Make | .Many | .Each | .Tree => fail_sql(mut why, "unsupported json op $j"),
+    }
+}
