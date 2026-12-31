@@ -55,6 +55,7 @@ mcp/oauth.py
 server/auth.py
 attach-server/run.py
 attach-server/shapes.py
+attach-server/writes.py
 server/flight.py
 server/three_ways.py 1 2
 server/access.py
@@ -74,6 +75,7 @@ pgwire/run.py
 pgwire/differential.py
 pgwire/drivers.py
 server/streamed.py 1 15
+server/uploads.py
 server/numbered.py
 server/wakeups.py 400
 python/check.py
