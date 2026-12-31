@@ -123,9 +123,10 @@ priv fn scatter_top(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<st
 priv fn scatter_union(mut r: Runner, input: Plan, part: Plan, servers: Vec<str>, paths: Vec<Vec<str>>) -> Option<(Plan, Vec<u64>)> {
     let table: u64 = sliced_table(r, input)?
     let read: Vec<u64> = scatter_scanned(input)
-    let files: Vec<str> = slice_files(r, table)?
+    let files: Vec<(str, u64)> = slice_files(r, table)?
     let n: u64 = std.num.min(servers.len(), files.len())
     if n < 2 { return .None }
+    let owner: Vec<u64> = by_size(files, n)
     // Every table that the servers read goes by its whole name, as they have none of this session's `USE`, at its snapshot.
     let snapshots: Vec<(u64, i64)> = []
     for t in read {
@@ -140,7 +141,7 @@ priv fn scatter_union(mut r: Runner, input: Plan, part: Plan, servers: Vec<str>,
     for k in 0..n {
         // Each server's part under columns of its own.
         let mine: Plan = Plan.Project { input: part.clone(), items: [(new_id(mut r, r.columns[o].typ), exec.Ex.col(o, r.columns[o].typ)) for o in outs] }
-        let files_k: Vec<str> = [files[i].clone() for i in 0..files.len() if i % n == k]
+        let files_k: Vec<str> = [files[i].0.clone() for i in 0..files.len() if owner[i] == k]
         let slices: Vec<Slice> = [Slice { table: t, snapshot: snap, files: if t == table { files_k.clone() } else { [] } } for (t, snap) in snapshots]
         let .Ok((sql, opaque)) = plan_sql_with_ctes_opaque(mine, r.columns, r.tables, names, r.shared, [], slices) else { return .None }
         let (est, raw) = estimate_remote_plan(mine, r.tables)
@@ -212,15 +213,34 @@ priv fn sliced_table(r: Runner, input: Plan) -> Option<u64> {
     .Some(t)
 }
 
-/// The data files of local Iceberg table `table` at its snapshot, sorted, if all of them are known.
-priv fn slice_files(r: Runner, table: u64) -> Option<Vec<str>> {
+/// Which of `n` servers reads each of `files`, by their bytes: the largest first, each to the server with the fewest bytes yet,
+/// the first of those on a tie. No server gets more than an even share and one file.
+priv fn by_size(files: Vec<(str, u64)>, n: u64) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..files.len()]
+    order.sort_by { (a: u64, b: u64) -> Ordering => {
+        let by: Ordering = files[b].1.cmp(files[a].1)
+        if by != .Equal { by } else { files[a].0.cmp(files[b].0) }
+    } }
+    let load: Vec<u64> = [0 for _ in 0..n]
+    let owner: Vec<u64> = [0 for _ in 0..files.len()]
+    for i in order {
+        let least: u64 = 0
+        for k in 1..n { if load[k] < load[least] { least = k } }
+        owner[i] = least
+        load[least] += files[i].1
+    }
+    owner
+}
+
+/// The data files of local Iceberg table `table` at its snapshot and their bytes, sorted by name, if all of them are known.
+priv fn slice_files(r: Runner, table: u64) -> Option<Vec<(str, u64)>> {
     if table >= r.tables.len() || table >= r.stats.len() { return .None }
     let t: view TableInfo = r.tables[table]
     if t.remote is .Some(_) || t.table.snapshot is .None || t.files.len() + t.instead.len() + t.view.len() + t.held.len() + t.pending.len() > 0 { return .None }
     let st: view TableStats = r.stats[table]
     if st.unread.len() > 0 || st.partly { return .None }
-    let out: Vec<str> = [e.url.clone() for e in st.files if e.content == .Data]
-    out.sort()
+    let out: Vec<(str, u64)> = [(e.url.clone(), e.size) for e in st.files if e.content == .Data]
+    out.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) }
     .Some(move out)
 }
 

@@ -106,7 +106,11 @@ def main():
               # A small side for joins, read whole by every node; its NULL key matters to NOT IN.
               "CREATE TABLE s.dim (h INT, label VARCHAR, w INT)",
               "INSERT INTO s.dim VALUES (0, 'zero', 10), (1, 'one', 20), (5, 'five', 30), (NULL, 'none', 40)",
-              "CREATE TABLE s.keys (g VARCHAR)", "INSERT INTO s.keys VALUES ('a'), ('c'), (NULL)"]
+              "CREATE TABLE s.keys (g VARCHAR)", "INSERT INTO s.keys VALUES ('a'), ('c'), (NULL)",
+              # One large file and eight small ones, to be split by bytes, not by count.
+              # Hashes don't compress, so the first file is larger than all the others together.
+              "CREATE TABLE s.skew AS SELECT i AS k, 'p' || (i % 7) AS g, i * 3 AS v, md5(i::VARCHAR) AS m FROM range(60000) r(i)"]
+    for b in range(8): setup.append(f"INSERT INTO s.skew SELECT i, 'p' || (i % 7), i * 3, md5(i::VARCHAR) FROM range({100000 + b * 50}, {100000 + (b + 1) * 50}) r(i)")
     for q in setup:
         code, _, err = cli(wh, q)
         if code: sys.exit(f'setup failed: {q}: {err}')
@@ -138,6 +142,18 @@ def main():
     for q in LOCAL:
         _, plan, _ = cli(wh, 'EXPLAIN ANALYZE ' + q, init)
         check(f'not scattered: {q}', 'REMOTE n' not in plan, plan[-400:])
+
+    # Files split by their bytes: the large one alone on a node, and no node with more than an even share and one file.
+    q = "SELECT g, count(*), sum(v), max(m) FROM s.skew GROUP BY g ORDER BY g"
+    _, want, _ = cli(wh, q)
+    code, got, err = cli(wh, q, init)
+    _, plan, _ = cli(wh, 'EXPLAIN ANALYZE ' + q, init)
+    loads = [[os.path.getsize(f) for f in re.findall(r"'([^']*\.parquet)'", sql)] for _, sql in re.findall(r'REMOTE (n\d): (.*)', plan)]
+    sizes = [x for l in loads for x in l]
+    big = max(sizes) if sizes else 0
+    check('a skewed table scatters and is right', code == 0 and got == want and len(loads) == 3, err or f'{got!r} != {want!r}')
+    check('the largest file is alone on its node', [len(l) for l in loads if big in l] == [1], loads)
+    check('no node reads more than an even share and one file', max(sum(l) for l in loads) <= sum(sizes) / 3 + big, loads)
 
     # Names the query leaves unqualified after USE: the nodes have no USE of this session, so fragments name tables in full.
     for q in ["USE s; SELECT g, count(*), avg(v) FROM t GROUP BY g ORDER BY g", "USE s; SELECT count(*), sum(x) FROM t WHERE h = 1"]:
