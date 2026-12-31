@@ -396,7 +396,7 @@ def test_types_and_queries(tmp):
     r_m4 = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT * FROM prod.items AT (VERSION => 999999999);")
     check(
         "missing snapshot version hides remote path",
-        r_m4.returncode != 0 and "prod.items has no" in r_m4.stderr and wh not in r_m4.stderr,
+        r_m4.returncode != 0 and "items has no snapshot" in r_m4.stderr and wh not in r_m4.stderr,
         r_m4.stderr,
     )
 
